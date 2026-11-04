@@ -20,6 +20,8 @@ namespace VansGraphics
     class VansVKDevice;
     class VansVKCommandBuffer;
     class VansTexture;
+    struct VansFrameSubmitNode;
+    enum class VansGIWorldFrameAccess { Trace, Lighting, Sample };
     struct alignas(16) GIWorldParameters
     {
         glm::vec4 terrain{0};
@@ -62,6 +64,8 @@ namespace VansGraphics
         void Initialize(VansVKDevice& device,VansScene& scene,const GIWorldSettings& settings,bool hardware,uint32_t rayCapacity,
             const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
         VansGIWorldUploadWork RecordUpdates(VansVKCommandBuffer& command);
+        void AppendFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages,
+            VansGIWorldFrameAccess access) const;
         // 上帧反馈完成之后、安排本帧探针之前发布 CPU 索引；GPU 上传在同帧 trace 之前。
         const GIWorldDirtyRegions* PrepareUpdates();
         bool QueueSourceChanges(GIVoxelSourceChanges changes);
@@ -69,7 +73,6 @@ namespace VansGraphics
         GIWorldSourceUpdateStats SourceUpdateStats() const { return m_SourceUpdateStats; }
         GIWorldCpuWorkStats CpuWorkStats() const { return m_CpuWorkStats; }
         size_t SourceTemplateCount() const { return m_SourceTemplates.size(); }
-        uint32_t RecordScatterRanges(VansVKCommandBuffer& command,const std::array<uint32_t,kGIMaximumRegionCount>& rayCounts);
         const VansVKBuffer& ScatterBuffer() const { return m_Buffers[7]; }
         bool ApplyHeightPatch(uint32_t x,uint32_t z,uint32_t w,uint32_t h,
             const std::vector<uint8_t>& pixels,GIWorldHeightData::Patch& changed);
@@ -87,6 +90,7 @@ namespace VansGraphics
             std::vector<Vans::VansShaderCookProgram>& programs,std::string& error);
         VkDescriptorSetLayout Layout() const { return m_Layout; }
         VkDescriptorSet Descriptor() const { return m_Sets.empty()?VK_NULL_HANDLE:m_Sets[0]; }
+        VansComputeShader& Geometry() { return *m_Geometry; }
         VansComputeShader& Trace() { return *m_Trace; }
         VansComputeShader& Lighting() { return *m_Lighting; }
         VansComputeShader& Visibility() { return *m_Visibility; }
@@ -97,7 +101,7 @@ namespace VansGraphics
         uint64_t BufferCapacityBytes() const;
         VansGIMemoryUsage GetMemoryUsage() const;
         uint32_t PendingBricks() const { return m_PendingBricks; }
-        bool HasPendingUpdates() const { return m_SourceDirty || m_InstanceGeneration!=m_PublishedInstanceGeneration || !m_CaptureBatches.empty() || m_BuildFuture.valid() || m_ReadyBuild || m_RetiredBuild || m_PendingBricks || m_PendingMaterialBegin!=SIZE_MAX || m_MaterialRefreshPending; }
+        bool HasPendingUpdates() const { return m_SourceDirty || m_InstanceGeneration!=m_PublishedInstanceGeneration || m_SourceValidityDirty || !m_CaptureBatches.empty() || m_BuildFuture.valid() || m_ReadyBuild || m_RetiredBuild || m_PendingBricks || m_PendingMaterialBegin!=SIZE_MAX || m_MaterialRefreshPending; }
         bool CoarseReady() const { return m_Builder.LevelCount() && !m_PendingCoarseBricks &&
             (uint32_t(m_Parameters.grid.w)&(1u<<(m_Builder.LevelCount()-1u)))!=0u; }
     private:
@@ -148,6 +152,12 @@ namespace VansGraphics
         using SourceChanges=std::map<std::string,std::shared_ptr<const InstanceSource>>;
         SourceChanges m_SourceChanges;
         SourceChunks m_SourceChunks;
+        // 已发布几何正在退出/替换时的查询租约；CPU 构建页表始终保持原始就绪状态。
+        std::map<std::string,std::vector<GIWorldBounds>> m_SourceInvalidations;
+        std::vector<GIWorldPageGPU> m_SourceQueryPages;
+        bool m_SourceValidityDirty=false,m_SourceOverlayActive=false;
+        uint32_t m_SourceInvalidatedReadyPages=0;
+        void RecordSourceQueryValidity(VansVKCommandBuffer& command,VansGIWorldUploadWork& work);
         uint64_t m_InstanceGeneration=0;
         uint64_t m_PublishedInstanceGeneration=0;
         GIWorldSourceUpdateStats m_SourceUpdateStats;
@@ -211,7 +221,7 @@ namespace VansGraphics
         std::vector<VkDescriptorSet> m_Sets;
         std::string m_ShaderFolder;
         std::filesystem::path m_ShaderArtifactRoot;
-        std::unique_ptr<VansComputeShader> m_Trace,m_Lighting,m_Visibility,m_Bias,m_Atlas,m_State;
+        std::unique_ptr<VansComputeShader> m_Trace,m_Lighting,m_Visibility,m_Bias,m_Atlas,m_State,m_Geometry;
         VansGIWorldQueryPublication m_QueryPublication;
         void PublishQueryChanges(VansGIWorldQueryChanges changes);
     };

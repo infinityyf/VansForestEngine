@@ -266,7 +266,10 @@ namespace VansGraphics
 				continue;
 			}
 			material->m_PassShaders[passName] = passShader;
-			bindAutomaticCustomPass(shaderName, passShader);
+			// 辅助 pass 只绑定自己的出口，不能由 capture/shadow 覆盖主表面路由。
+			if (passName == VansPass::GBUFFER || passName == VansPass::FORWARD_OPAQUE_PRE_ATMOSPHERE ||
+				passName == VansPass::FORWARD_TRANSPARENT)
+				bindAutomaticCustomPass(shaderName, passShader);
 		}
 
 	}

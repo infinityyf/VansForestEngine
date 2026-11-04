@@ -8,6 +8,8 @@
 #include "../VansRenderBounds.h"
 #include "../VansRenderRuntimeConfig.h"
 #include "VansGrassWorkset.h"
+#include "VansTreeWind.h"
+#include "../../WeatherCore/VansWind.h"
 #include "../../AssetCore/VansModelLod.h"
 #include <glm/glm.hpp>
 #include <array>
@@ -37,6 +39,7 @@ namespace VansGraphics
 
 	class VansMesh;
 	class VansMaterial;
+    class VansTexture;
 
 	// PCG 已确定完整变换；GPU 只模拟和绘制，不再生成或重新分配位置。
 	struct GrassInstance
@@ -100,12 +103,9 @@ namespace VansGraphics
 	{
 		float deltaTime;
 		float time;
-		float windStrength;
-		float windFrequency;
-		float windSpeed;       // animation rate of wind pattern (scrolling speed of noise)
-		float windBendMult;    // overall bend amplification multiplier
-		float windDirX;
-		float windDirY;
+        float windSpeedMetersPerSecond;
+        float windDirX;
+        float windDirZ;
 		float stiffness;
 		float damping;
 		float softness;        // 0.0 = rigid (hard), 1.0 = fully soft
@@ -122,7 +122,7 @@ namespace VansGraphics
 		uint32_t boneCount;    // bones per instance — must match m_BoneCountPerInstance
 		uint32_t workgroupOffset;
 	};
-	static_assert(sizeof(GrassSimPushConstants) == 72);
+	static_assert(sizeof(GrassSimPushConstants) == 60);
 
 	// Push constants for VS-skinning draw (grass vertex shader)
 	struct GrassDrawPushConstants
@@ -140,8 +140,9 @@ namespace VansGraphics
         float transmissionStrength;
         uint32_t instanceCount;
         float indirectDiffuseStrength;
+        uint32_t visibleOffset;
     };
-    static_assert(sizeof(GrassDrawPushConstants) == 52);
+    static_assert(sizeof(GrassDrawPushConstants) == 56);
     static_assert(offsetof(GrassDrawPushConstants, indirectDiffuseStrength) == 48);
 
 	// P0: Push constants for GPU cull compute pass
@@ -162,8 +163,11 @@ namespace VansGraphics
 		int      hizEnabled;           // 是否启用 Hi-Z 剪除
 		uint32_t shadowEnabled;       // 当前绘制需求是否包含草阴影
 		uint32_t workgroupOffset;
+		uint32_t lodCount;
+		float lodMidDistance;
+		float lodFarDistance;
 	};
-	static_assert(sizeof(GrassCullPushConstants) == 40);
+	static_assert(sizeof(GrassCullPushConstants) == 52);
 
 	// 程序化草叶模板使用的轻量顶点，语义顺序与标准导入 Mesh 保持一致：
 	// vec3 position (loc 0)、vec2 uv (loc 1)、vec3 normal (loc 2)。
@@ -180,28 +184,43 @@ namespace VansGraphics
 		VansMesh* mesh = nullptr;
 		VansMaterial* material = nullptr;
 		bool proceduralBlade = false;
+        uint32_t lod=0;
+        VansMesh* skinningSource=nullptr;
 	};
 
-	enum class TreePartType : uint32_t { Trunk = 0, Leaves = 1, Custom = 2 };
+	enum class TreePartType : uint32_t { Trunk = 0, Leaves = 1, Custom = 2, Billboard = 3 };
+    enum class TreeDrawPurpose { MainAndShadow,MainOnly,ShadowOnly };
 	struct TreePartConfig
 	{
 		VansMesh* mesh = nullptr;
 		VansMaterial* material = nullptr;
 		TreePartType type = TreePartType::Custom;
         uint32_t lod = 0;
+        glm::vec4 billboardAnchorRadius{};
+        glm::vec4 billboardLayout{};
+        TreeDrawPurpose purpose=TreeDrawPurpose::MainAndShadow;
+        VansTexture* visibilityPositive=nullptr;
+        VansTexture* visibilityNegative=nullptr;
 	};
 
 	struct TreeInstanceGPU
 	{
 		glm::mat4 modelMatrix = glm::mat4(1.0f);
 		glm::vec4 boundsSphere = glm::vec4(0.0f); // xyz center, w radius
+        glm::vec4 staticBoundsSphere = glm::vec4(0.0f);
 		uint32_t speciesIndex = 0;
 		uint32_t regionIndex = 0; // visibility group index for GPU cull output
 		uint32_t randomSeed = 0;
 		uint32_t padding = 0; // std430 数组步长保持 16 字节对齐；LOD 历史单独存放。
 	};
 
-	static_assert(sizeof(TreeInstanceGPU)==96 && offsetof(TreeInstanceGPU,padding)==92);
+	static_assert(sizeof(TreeInstanceGPU)==112 && offsetof(TreeInstanceGPU,padding)==108);
+    struct TreeLodStateGPU
+    {
+        glm::uvec4 quality{0,0,~0u,~0u}; // current/previous LOD, current/previous atlas view
+        glm::vec4 temporal{}; // transition seconds, initialized, reserved
+    };
+    static_assert(sizeof(TreeLodStateGPU)==32);
 
 	struct TreeSpeciesCullInfo
 	{
@@ -218,8 +237,10 @@ namespace VansGraphics
         int hizMipCount;
         float lodMidDistance,lodFarDistance,hysteresis;
         uint32_t cullingEnabled,shadowCascadeCount,shadowViewValid;
+        float maximumRenderDistance,billboardMaximumScreenHeight,billboardRadiusRatio;
+        float renderDeltaSeconds;
     };
-    static_assert(sizeof(TreeCullPushConstants)==48);
+    static_assert(sizeof(TreeCullPushConstants)==64);
 
 	struct GrassShadowPushConstants
 	{
@@ -230,12 +251,28 @@ namespace VansGraphics
 	};
 	static_assert(sizeof(GrassShadowPushConstants) == 16);
 
+    struct TreeWindPushConstants
+    {
+        glm::vec4 directionSpeed{};
+        glm::vec4 phase{},phaseDelta{};
+        float deltaTime=0;
+        uint32_t boneCount=0,instanceCount=0,cooperative=0;
+        float warmupSeconds=TreeWindWarmupSeconds;
+        uint32_t frameSerial=0,padding[2]{};
+    };
+    static_assert(sizeof(TreeWindPushConstants)==80);
 	struct TreeDrawPushConstants
 	{
 		int materialIndex;
 		int objectIndex;
 		uint32_t visibleOffset;
 		uint32_t alphaTestEnabled;
+        uint32_t windBoneCount=0;
+        float windFullDistance=0,windExitDistance=0;
+        float windWarmupSeconds=TreeWindWarmupSeconds;
+        glm::vec4 windDirectionSpeed{},previousWindDirectionSpeed{};
+        glm::vec4 windPhase{},previousWindPhase{};
+        glm::vec4 billboardAnchorRadius{},billboardLayout{};
 	};
 
 	struct TreeShadowPushConstants
@@ -245,7 +282,14 @@ namespace VansGraphics
 		uint32_t visibleOffset;
 		int cascadeIndex;
 		uint32_t alphaTestEnabled;
+        uint32_t windBoneCount=0;
+        float windFullDistance=0,windExitDistance=0;
+        float windWarmupSeconds=TreeWindWarmupSeconds;
+        uint32_t padding[3]{};
+        glm::vec4 windDirectionSpeed{},previousWindDirectionSpeed{};
+        glm::vec4 windPhase{},previousWindPhase{};
 	};
+    static_assert(sizeof(TreeDrawPushConstants)==128 && sizeof(TreeShadowPushConstants)==112);
 
 	class VansMesh;
 	class VansMaterial;
@@ -253,6 +297,7 @@ namespace VansGraphics
 	// Per-config GPU resources
 	struct GrassRenderConfigGPU
 	{
+        uint32_t lod=0;
 		// Mesh — always valid; points to the system's template blade or an external mesh.
 		VansMesh* mesh = nullptr;
 
@@ -276,19 +321,26 @@ namespace VansGraphics
 
 	struct TreeDrawConfigGPU
 	{
+        std::shared_ptr<const VansVKBuffer> windVertexBuffer;
 		VansMesh* mesh = nullptr;
 		VansMaterial* material = nullptr;
 		int materialIndex = -1;
 		uint32_t speciesIndex = 0;
 		uint32_t partIndex = 0;
 		TreePartType partType = TreePartType::Custom;
+        TreeDrawPurpose purpose=TreeDrawPurpose::MainAndShadow;
+        glm::vec4 billboardAnchorRadius{},billboardLayout{};
 		uint32_t visibilityGroupIndex = 0;
+        VansTexture* visibilityPositive=nullptr;
+        VansTexture* visibilityNegative=nullptr;
 		int32_t submeshIndex = -1;
 		uint32_t visibleOffset = 0;
 		uint32_t instanceCapacity = 0;
-		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> indirectDrawBuffers;
-		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> shadowIndirectDrawBuffers;
+		VkDeviceSize indirectDrawOffset = 0;
+		VkDeviceSize shadowIndirectDrawOffset = 0;
 		std::array<VkDescriptorSet, VansCommandRecordingConfig::MaximumFramesInFlight> drawDescSets{};
+        std::array<VkImageView,VansCommandRecordingConfig::MaximumFramesInFlight> temporalHintViews{};
+        std::array<uint64_t,VansCommandRecordingConfig::MaximumFramesInFlight> temporalHintGenerations{};
 	};
 
 	class VansVegetationSystem
@@ -304,6 +356,15 @@ namespace VansGraphics
 			std::vector<GrassInstanceRange> grassRanges);
 		void SetRenderConfigs(const std::vector<GrassRenderConfig>& configs) { m_RenderConfigs = configs; }
 		void SetTreeParts(const std::vector<TreePartConfig>& parts) { m_TreeParts = parts; }
+        void SetTreeMaximumRenderDistance(float distance){m_TreeMaximumRenderDistance=distance;}
+        void SetTreeBillboardRadiusRatio(float ratio){m_TreeBillboardRadiusRatio=ratio;}
+        // Render preparation publishes this once before parallel command recording.
+        void PrepareWindFrame(const VansTreeWindFrame& wind)
+        { m_TreeWindPrevious=m_TreeWindCurrent;m_TreeWindCurrent=wind; }
+        // Called after the frame-slot fence, before culling/simulation recording.
+        // Reserves only the conservative LOD0 neighbourhood; TreeCull remains LOD authority.
+        void PrepareTreeWindView(const glm::vec3& cameraPosition,uint32_t frameSlot);
+        void PrepareTreeTemporalView(VkImageView hints,uint64_t generation,uint32_t frameSlot);
         void SetTreeLodSettings(const std::vector<float>& distances,float hysteresis)
         {
             if(distances.size()<Vans::MinimumModelLodLevelCount || distances.size()>Vans::MaximumModelLodLevelCount)
@@ -326,13 +387,7 @@ namespace VansGraphics
 		bool CastsShadows() const { return m_CastShadows; }
 
 		// ── Per-frame update: dispatches bone sim compute pass ─────────
-		void Update(VansVKCommandBuffer& computeCmd, float deltaTime, float time,
-		            const glm::vec2& windDirection = glm::vec2(1.0f, 0.0f),
-		            float windStrength = 4.0f, float windFrequency = 0.5f,
-		            float windSpeed = 1.5f, float windBendMult = 5.0f,
-		            float stiffness = 15.0f, float damping = 0.92f,
-		            float softness = 0.2f,
-		            float lodFullDist = 15.0f, float lodFadeDist = 20.0f,
+		void Update(VansVKCommandBuffer& computeCmd, float deltaTime, float time, const Vans::VansWindSample& wind,
 		            bool useCullVisibilityMask = false,
 		            bool sameQueueGraphicsConsumer = true, uint32_t frameSlot = 0u);
 
@@ -370,7 +425,7 @@ namespace VansGraphics
 		void ResolveGrassStateTransfer(bool submitted);
 		void RetireGrassStateTransfer(VansVKDevice& device);
 		bool PrepareTreeCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
-		void DispatchTreeCull(VansVKCommandBuffer& computeCmd, bool shadowViewValid, uint32_t frameSlot);
+		void DispatchTreeCull(VansVKCommandBuffer& computeCmd, bool shadowViewValid, uint32_t frameSlot,float renderDeltaSeconds);
 		void CopyTreeCullCounts(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
 
 		// ── Draw: issues one indirect indexed draw per render config ───
@@ -416,17 +471,10 @@ namespace VansGraphics
 			m_RestTipBendDegrees=tipDegrees;m_RestRootBendDegrees=rootDegrees;m_SubBladeScatterSeed=scatterSeed;
 		}
 
-		// ── Runtime simulation parameters (updated from JSON at load time) ─────
-		void SetSimParams(glm::vec2 windDir, float windStrength, float windFrequency,
-		                  float windSpeed, float windBendMult,
-		                  float stiffness, float damping, float softness,
-		                  float lodFullDist, float lodFadeDist)
-		{
-			m_SimWindDirection = windDir;
-			m_SimWindStrength  = windStrength;
-			m_SimWindFrequency = windFrequency;
-			m_SimWindSpeed     = windSpeed;
-			m_SimWindBendMult  = windBendMult;
+		// 植物模拟配置由 Collection 在 Init/发布前写入，Update 直接消费。
+        void SetSimParams(float stiffness, float damping, float softness,
+                          float lodFullDist, float lodFadeDist)
+        {
 			m_SimStiffness     = stiffness;
 			m_SimDamping       = damping;
 			m_SimSoftness      = softness;
@@ -434,23 +482,7 @@ namespace VansGraphics
 			m_SimLodFadeDist   = lodFadeDist;
 		}
 
-		const glm::vec2& GetWindDirection()  const { return m_SimWindDirection; }
-		float GetWindStrength()   const { return m_SimWindStrength; }
-		float GetWindFrequency()  const { return m_SimWindFrequency; }
-		float GetWindSpeed()      const { return m_SimWindSpeed; }
-		float GetWindBendMult()   const { return m_SimWindBendMult; }
-		float GetStiffness()      const { return m_SimStiffness; }
-		float GetDamping()        const { return m_SimDamping; }
-		float GetSoftness()       const { return m_SimSoftness; }
-		float GetLodFullDist()    const { return m_SimLodFullDist; }
-		float GetLodFadeDist()    const { return m_SimLodFadeDist; }
-
-		// ── Initial lean direction (must be set before Init()) ─────────
-		void SetInitWindDirection(glm::vec2 dir, float deviationDeg = 35.0f)
-		{
-			m_InitWindDir       = glm::length(dir) > 0.0001f ? glm::normalize(dir) : glm::vec2(1.0f, 0.0f);
-			m_InitLeanDeviation = glm::radians(deviationDeg);
-		}
+        void SetRestLeanDeviation(float degrees) { m_InitLeanDeviation = glm::radians(degrees); }
 
 		// ── Global camera descriptor set (set=0 in bone sim compute) ────
 		void SetGlobalDescriptorSet(VkDescriptorSetLayout layout, VkDescriptorSet set)
@@ -491,7 +523,14 @@ namespace VansGraphics
 			emit(m_VisibilityBuffer, FrameBufferConsumer::ComputeOnly);
 			emit(m_VisibleCountBuffer, FrameBufferConsumer::ComputeOnly);
 			emit(m_VisibleIndexBuffer, FrameBufferConsumer::Draw);
-			emit(m_TreeLodStateBuffer, FrameBufferConsumer::ComputeOnly);
+			emit(m_TreeLodStateBuffer, FrameBufferConsumer::Draw);
+            if(m_TreeWindBoneCount) {
+                emit(m_TreeWindStateBuffer,FrameBufferConsumer::ComputeOnly);
+                emit(m_TreeWindPoseBuffer,FrameBufferConsumer::Draw);
+                emit(m_TreeWindOwnerBuffer,FrameBufferConsumer::Draw);
+                emit(m_TreeWindFrames.at(frameSlot).entries,FrameBufferConsumer::ReadOnlyDraw);
+                emit(m_TreeWindFrames.at(frameSlot).slotMap,FrameBufferConsumer::ReadOnlyDraw);
+            }
 			emit(m_TreeFrames.at(frameSlot).visibleCounts, FrameBufferConsumer::ComputeOnly);
 			emit(m_TreeFrames.at(frameSlot).visibleIndices, FrameBufferConsumer::Draw);
 			for (const GrassRenderConfigGPU& config : m_RenderConfigsGPU)
@@ -499,11 +538,7 @@ namespace VansGraphics
 				emit(config.indirectDrawBuffer, FrameBufferConsumer::Draw);
 				emit(config.shadowIndirectDrawBuffer, FrameBufferConsumer::Draw);
 			}
-			for (const TreeDrawConfigGPU& config : m_TreeDrawConfigsGPU)
-			{
-				emit(config.indirectDrawBuffers.at(frameSlot), FrameBufferConsumer::Draw);
-				emit(config.shadowIndirectDrawBuffers.at(frameSlot), FrameBufferConsumer::Draw);
-			}
+			emit(m_TreeFrames.at(frameSlot).indirectDrawCommands, FrameBufferConsumer::Draw);
 			ForEachGrassTransferBuffer(visit);
 		}
 
@@ -519,7 +554,10 @@ namespace VansGraphics
 		// ── Per-config GPU data (for render node to iterate) ──────────
 		const std::vector<GrassRenderConfigGPU>& GetRenderConfigsGPU() const { return m_RenderConfigsGPU; }
 		const std::vector<TreeDrawConfigGPU>& GetTreeDrawConfigsGPU() const { return m_TreeDrawConfigsGPU; }
-		bool HasTrees() const { return m_TreeEnabled && !m_TreeInstancesCPU.empty() && !m_TreeDrawConfigsGPU.empty(); }
+        const VansRenderAABB& WorldShadowBounds() const { return m_WorldShadowBounds; }
+        void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,
+            std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets,uint32_t frameSlot);
+        bool HasTrees() const { return m_TreeEnabled && !m_TreeInstancesCPU.empty() && !m_TreeDrawConfigsGPU.empty(); }
 
 		// Bone sim descriptor sets (used by render node)
 		VkDescriptorSetLayout m_BoneSimLayout      = VK_NULL_HANDLE;
@@ -572,12 +610,16 @@ namespace VansGraphics
 		void WriteCullDescriptors();
 
 		// ── Per-config helpers ──────────────────────────────────────────
-		void GenerateBoneWeights(GrassRenderConfigGPU& cfg, VansMesh* mesh);
+		void GenerateBoneWeights(GrassRenderConfigGPU& cfg, VansMesh* mesh, const VansMesh* reference);
 		void WriteDrawDescriptors(GrassRenderConfigGPU& cfg);
 		void CreateTreeDescriptorSets();
 		void WriteTreeCullDescriptors();
 		void WriteTreeDrawDescriptors(TreeDrawConfigGPU& cfg, uint32_t frameSlot);
 		void LoadTreeShaders(VkDevice device);
+        void InitializeTreeWind();
+        void InitializeTreeWindVertices(TreeDrawConfigGPU& config);
+        void UpdateTreeWind(VansVKCommandBuffer& command,float deltaTime,bool sameQueue,uint32_t frameSlot);
+        void CleanupTreeWind(VkDevice device);
 
 		// ── Configuration ───────────────────────────────────────────────
 		uint32_t m_InstanceCount        = 0;
@@ -592,7 +634,6 @@ namespace VansGraphics
 		float m_RestRootBendDegrees = 0;
 		float    m_SubBladeScatterRadiusMin = 0.0f;
 		float    m_SubBladeScatterRadiusMax = 0.0f;
-		glm::vec2 m_InitWindDir         = glm::vec2(1.0f, 0.0f);
 		float     m_InitLeanDeviation   = 0.0f;
 		float     m_CullDistance        = 0.0f;  // P0: 最大绘制距离，超出则剔除
 		float     m_SubBladeLodMidDist  = 0.0f;   // P1: 中距离子叶片 LOD 阈值
@@ -610,11 +651,6 @@ namespace VansGraphics
 		bool m_GrassStateTransferAccepted = false;
 
 		// ── Per-frame simulation parameters ─────────────────────────────
-		glm::vec2 m_SimWindDirection  = glm::vec2(1.0f, 0.0f);
-		float     m_SimWindStrength   = 4.0f;
-		float     m_SimWindFrequency  = 0.5f;
-		float     m_SimWindSpeed      = 1.5f;
-		float     m_SimWindBendMult   = 5.0f;
 		float     m_SimStiffness      = 15.0f;
 		float     m_SimDamping        = 0.92f;
 		float     m_SimSoftness       = 0.2f;
@@ -638,22 +674,48 @@ namespace VansGraphics
 		bool m_CastShadows = false;
 		bool m_TreeEnabled = false;
 		std::vector<TreeInstanceGPU> m_TreeInstancesCPU;
+        VansRenderAABB m_WorldShadowBounds;
 		std::vector<TreeSpeciesCullInfo> m_TreeSpeciesInfosCPU;
 		std::vector<TreeDrawConfigGPU> m_TreeDrawConfigsGPU;
 		VansVKBuffer m_TreeInstanceBuffer;
+        VansVKBuffer m_TreeWindBoneBuffer,m_TreeWindStateBuffer,m_TreeWindPoseBuffer;
+        VansVKBuffer m_TreeWindOwnerBuffer;
+        std::shared_ptr<const VansVKBuffer> m_TreeStaticWindVertexBuffer;
+        struct TreeWindFrameBuffers
+        {
+            VansVKBuffer entries,slotMap;
+            uint32_t count=0,serial=0;
+            bool prepared=false;
+        };
+        std::array<TreeWindFrameBuffers,VansCommandRecordingConfig::MaximumFramesInFlight> m_TreeWindFrames;
+        std::vector<uint32_t> m_TreeWindSlots,m_TreeWindFreeSlots;
+        std::optional<glm::vec3> m_TreeWindViewPosition;
+        double m_TreeWindViewRadius=0;
+        std::vector<glm::uvec2> m_TreeWindEntries;
+        uint32_t m_TreeWindCapacity=0,m_TreeWindFrameSerial=0;
+        VkDescriptorSetLayout m_TreeWindLayout=VK_NULL_HANDLE;
+        std::vector<VkDescriptorSet> m_TreeWindSets;
+        VansComputeShader* m_TreeWindShader=nullptr;
+        uint32_t m_TreeWindBoneCount=0;
+        VansTreeWindFrame m_TreeWindCurrent,m_TreeWindPrevious;
 		VansVKBuffer m_TreeLodStateBuffer;
 		struct TreeFrameBuffers
 		{
 			VansVKBuffer visibleCounts;
 			VansVKBuffer visibleIndices;
+			VansVKBuffer indirectDrawCommands;
 		};
 		std::array<TreeFrameBuffers, VansCommandRecordingConfig::MaximumFramesInFlight> m_TreeFrames;
+		std::vector<VkBufferCopy> m_TreeIndirectCountCopies;
 		VansVKBuffer m_TreeSpeciesInfoBuffer;
 		VkDescriptorSetLayout m_TreeDrawLayout = VK_NULL_HANDLE;
 		VkDescriptorSetLayout m_TreeCullLayout = VK_NULL_HANDLE;
 		std::vector<VkDescriptorSet> m_TreeCullDescSets;
 		VansGraphicsShader* m_GrassShadowShader = nullptr;
+        float m_TreeMaximumRenderDistance=0;
+        float m_TreeBillboardRadiusRatio=1;
 		VansGraphicsShader* m_TreeGBufferShader = nullptr;
+        VansGraphicsShader* m_TreeBillboardShader = nullptr;
 		VansGraphicsShader* m_TreeShadowShader = nullptr;
 		VansComputeShader* m_TreeCullShader = nullptr;
 
@@ -663,6 +725,7 @@ namespace VansGraphics
 		VansVKBuffer m_BoneMatrixBuffer;
 		VansVKBuffer m_LodFactorsBuffer;
 		VansVKBuffer m_VisibleIndexBuffer;
+        uint32_t m_GrassLodCount=1;
 		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_GrassWorkBuffers;
 		std::array<uint32_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_GrassWorkgroupCounts{};
 		std::array<std::vector<GrassInstanceRange>, VansCommandRecordingConfig::MaximumFramesInFlight> m_GrassWorkRanges;

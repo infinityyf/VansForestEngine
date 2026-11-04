@@ -369,13 +369,13 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
     } authoringGuard;
     try
     {
-        VansIOAudit::Reset();
         auto& project=VansProjectManager::Get();
         project.CloseProject();
         VansProjectOpenRequest request;
         request.m_ProjectRootPath=projectPath;
         request.m_Options.m_UpdateRecentProjects=false;
         request.m_Options.m_LoadProjectSettings=false;
+        request.m_Options.m_AssetLoadMode=VansProjectAssetLoadMode::Catalog;
         Require(project.OpenProject(request).m_Opened,"read-only existing project open");
         auto* database=project.GetAssetDatabase();Require(database!=nullptr,"material test asset database");
         auto& repository=project.GetAssetObjectRepository();
@@ -463,6 +463,9 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             {"settings",VansSerializedValue::Object({})}});
         auto documents=VansAssetDocumentRegistry::Get().CreateInMemory(path,root,metaRoot,false,error);
         Require(bool(documents),error.c_str());
+        // Audit the authoring-edit transaction. Large project discovery is a
+        // separate operation and must not exhaust this bounded edit capture.
+        VansIOAudit::Reset();
         auto mask=root;auto parameters=cloth.m_Params;parameters.alphaMode=VansClothAlphaMode::Mask;
         parameters.sheenWeight=.63f;parameters.anisotropy=.4f;
         SetSerializedObjectField(mask,"parameters",WriteClothMaterialParameters(parameters));
@@ -523,6 +526,28 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             Require(bool(VansAssetDocumentEditService::Redo(documents->sourceDocument)),"Mask redo");apply(true);
         }
         const auto beforeFailure=manager->CaptureRenderMaterialFrameData({&cloth});
+        {
+            auto gpuCandidate=mask;auto gpuParameters=parameters;gpuParameters.gpuSkinning=false;
+            SetSerializedObjectField(gpuCandidate,"parameters",WriteClothMaterialParameters(gpuParameters));
+            VansSerializedValue preparedGpu;
+            Require(PrepareClothMaterialAuthoringEdit(api,gpuCandidate,preparedGpu,error),"GPU skin cache authoring preparation");
+            Require(bool(VansAssetDocumentEditService::ReplaceRoot(documents->sourceDocument,preparedGpu)),"GPU skin cache authoring edit");
+            const auto applyGpu=[&](bool enabled)
+            {
+                const auto before=manager->CaptureRenderMaterialFrameData({&cloth});
+                const auto geometryRevision=scene.GetRayTracingGeometryRevision();materialDescriptorWrites=0;
+                Require(api.ApplyRuntimeMaterialPreviewChange(BuildRuntimeMaterialPreviewChange(path,
+                    documents->sourceDocument.SerializedRootSnapshot())),"GPU skin cache runtime preview");
+                const auto after=manager->CaptureRenderMaterialFrameData({&cloth});
+                Require(cloth.m_Params.gpuSkinning==enabled && before.cloth.bytes==after.cloth.bytes &&
+                    before.clothLightingRevision==after.clothLightingRevision && geometryRevision==scene.GetRayTracingGeometryRevision() &&
+                    materialDescriptorWrites==0,"GPU skin cache policy changed lighting or rebuilt material descriptors");
+            };
+            applyGpu(false);
+            Require(bool(VansAssetDocumentEditService::Undo(documents->sourceDocument)),"GPU skin cache Undo");applyGpu(true);
+            Require(bool(VansAssetDocumentEditService::Redo(documents->sourceDocument)),"GPU skin cache Redo");applyGpu(false);
+            Require(bool(VansAssetDocumentEditService::Undo(documents->sourceDocument)),"GPU skin cache restore");applyGpu(true);
+        }
         const auto beforeGeometry=scene.GetRayTracingGeometryRevision();
         RuntimeMaterialPreviewChange invalid;invalid.assetPath=path.string();
         invalid.parameters={{"alphaMode",std::string("opaque")},{"roughness",.25f}};
@@ -551,6 +576,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             {"gi_texture_refresh",true},{"immutable_material_snapshot",true},{"latest_import_metadata",true},
             {"real_material_descriptors_updated_in_place",true},{"unchanged_snapshot_preserves_descriptors",true},
             {"native_seven_binding_image_updates_checked",true},
+            {"gpu_skin_cache_undo_redo",true},{"gpu_policy_preserves_gi_and_material_payload",true},
             {"guid_identity_with_duplicate_file_stems",true},
             {"authoring_writes",0},{"new_project_or_assets_created",false},
             {"scope","real Vulkan images, production EngineAPI and RenderThread; no rendered frame or UI clicks"}};

@@ -19,12 +19,12 @@ struct VansVKGIReceiverVisibility
 
     VansGIReceiverVisibility state;
     // 每个 4x4 锚点的当前帧偏移占 32 字节，不进入遮挡历史。
-    VansVKBuffer bias, current, history, work, anchors, world, worldClaims;
+    VansVKBuffer bias, current, history, work, anchors;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets;
     VansComputeShader* prepareShader = nullptr;
     VansComputeShader* reprojectShader = nullptr;
-    VansComputeShader* worldShader = nullptr;
+    VansComputeShader* invalidateShader = nullptr;
     bool enabled = true;
 
     template <typename Visitor>
@@ -35,8 +35,6 @@ struct VansVKGIReceiverVisibility
         visit("GIReceiverVisibilityHistory", history.GetNativeBuffer());
         visit("GIReceiverVisibilityWork", work.GetNativeBuffer());
         visit("GIReceiverVisibilityAnchors", anchors.GetNativeBuffer());
-        visit("GIReceiverVisibilityWorld", world.GetNativeBuffer());
-        visit("GIReceiverVisibilityWorldClaims", worldClaims.GetNativeBuffer());
     }
 private:
     void RefreshMemory() const;

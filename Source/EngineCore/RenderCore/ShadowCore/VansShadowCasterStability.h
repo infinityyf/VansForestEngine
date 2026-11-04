@@ -1,0 +1,62 @@
+#pragma once
+#include "../VansRenderProxyHandle.h"
+#include <GLM/glm.hpp>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace VansGraphics
+{
+    // Render-consume 所有：刚体网格也可能由动画挂点/脚本移动，不能仅按无蒙皮判为静态。
+    // 每个代理槽保留一条观察，generation 或场景变化时重置；容量跟随代理分配器的槽高水位。
+    class VansShadowCasterStability final
+    {
+    public:
+        void ResetForScene(std::uint64_t epoch)
+        {
+            if (m_Epoch==epoch) return;
+            m_Slots.clear();m_Epoch=epoch;
+        }
+        bool Observe(VansRenderProxyHandle handle,const glm::mat4& frozenModel)
+        {
+            if (!handle.IsValid()) return false;
+            if (handle.index>=m_Slots.size()) m_Slots.resize(std::size_t(handle.index)+1);
+            auto& slot=m_Slots[handle.index];
+            if (slot.generation!=handle.generation)
+            {
+                slot={};slot.generation=handle.generation;slot.model=frozenModel;
+                return true;
+            }
+            if (!slot.dynamic && std::memcmp(&slot.model,&frozenModel,sizeof(glm::mat4))!=0)
+                slot.dynamic=true;
+            // 一旦运动就在本代场景中沿用每帧绘制；返回旧姿态也不反复重建整级静态深度。
+            return !slot.dynamic;
+        }
+        // The distant cache can readmit an edited/static object after it settles.
+        // Observe() deliberately remains conservative for the existing realtime CSM cache.
+        bool ObserveSettled(VansRenderProxyHandle handle,const glm::mat4& frozenModel)
+        {
+            if (!handle.IsValid()) return false;
+            if (handle.index>=m_Slots.size()) m_Slots.resize(std::size_t(handle.index)+1);
+            auto& slot=m_Slots[handle.index];
+            if (slot.generation!=handle.generation)
+            {slot={};slot.generation=handle.generation;slot.model=frozenModel;return true;}
+            if (std::memcmp(&slot.model,&frozenModel,sizeof(glm::mat4))!=0)
+            {slot.dynamic=true;slot.model=frozenModel;slot.settledSamples=0;return false;}
+            if (!slot.dynamic) return true;
+            constexpr std::uint32_t settledObservations=16u;
+            if (slot.settledSamples<settledObservations) ++slot.settledSamples;
+            return slot.settledSamples>=settledObservations;
+        }
+    private:
+        struct Slot
+        {
+            glm::mat4 model{1.0f};
+            std::uint32_t generation=0;
+            bool dynamic=false;
+            std::uint32_t settledSamples=0;
+        };
+        std::vector<Slot> m_Slots;
+        std::uint64_t m_Epoch=0;
+    };
+}

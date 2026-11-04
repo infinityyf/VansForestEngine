@@ -6,6 +6,7 @@
 #include "../../PcgCore/VansPcgCollisionPlan.h"
 #include "../../TerrainCore/VansTerrainAsset.h"
 #include "../../ProjectSystem/VansProjectManager.h"
+#include "../../Util/VansLog.h"
 #include <algorithm>
 namespace VansGraphics
 {
@@ -46,6 +47,11 @@ bool VansSceneEnvironmentNodeBuilder::BuildVegetationNode(
     scene.RegistRenderNode(node.get(),RenderNodeType::VEGETATION_NODE);
     scene.SetVegetationCollection(std::move(collection));
     scene.SetCommittedPcgCollisionPlan(std::move(collisions));
+    uint64_t grassInstances=0,treeInstances=0;
+    for(const auto& update:plan.updates)for(const auto& entry:update.batches)
+        (entry.second->plant->category==Vans::VansPlantCategory::Tree?treeInstances:grassInstances)+=entry.second->points.size();
+    VANS_LOG("[Vegetation] Committed recipe='"<<recipe.name<<"' grassInstances="<<grassInstances
+        <<" treeInstances="<<treeInstances<<" totalInstances="<<grassInstances+treeInstances);
     node.release();
     return true;
 }

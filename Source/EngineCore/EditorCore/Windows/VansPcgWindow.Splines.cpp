@@ -1,4 +1,6 @@
+#include "../VansEditorWidgets.h"
 #include "VansPcgWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAssetEditorAPI.h"
 #include "../../EngineAPILayer/Public/IPcgEditorAPI.h"
 #include "../../EngineAPILayer/Public/IRenderEditorAPI.h"
@@ -41,7 +43,7 @@ void VansPcgWindow::ShowSplines(Vans::EditorAPI::IEngineEditorAPI& api,Vans::Edi
     if (snapshot.dirty) {ImGui::SameLine();ImGui::TextUnformatted("*");}
     if (!snapshot.message.empty()) ImGui::TextWrapped("%s",snapshot.message.c_str());
     for (const auto& warning:snapshot.warnings) ImGui::TextWrapped("%s",warning.c_str());
-    if (ImGui::CollapsingHeader("Field quality"))
+    if (VansEditorWidgets::SectionHeader("Field quality"))
     {
         if (m_SplineFieldSettingsState!=snapshot.documentState)
         {
@@ -57,7 +59,7 @@ void VansPcgWindow::ShowSplines(Vans::EditorAPI::IEngineEditorAPI& api,Vans::Edi
 		{PcgSplineCommandRequest request;request.command=PcgSplineCommand::ConfigureFields;request.fieldSettings=m_SplineFieldSettings;report(pcgAPI.ExecutePcgSplineCommand(request));}
         ImGui::EndDisabled();
     }
-    if (ImGui::CollapsingHeader("Runtime control textures"))
+    if (VansEditorWidgets::SectionHeader("Runtime control textures"))
     {
         RenderTextureFilter filter;filter.category="pcg_splines";
         for(const auto& preview:renderAPI.QueryRenderTexturePreviews(filter)) if(preview.texture&&preview.width&&preview.height)
@@ -95,7 +97,7 @@ void VansPcgWindow::ShowSplines(Vans::EditorAPI::IEngineEditorAPI& api,Vans::Edi
     if (ImGui::Button(kind==PcgSplineKind::Road?"Add road":kind==PcgSplineKind::River?"Add river":"Add spline decal"))
         command(kind==PcgSplineKind::Road?PcgSplineCommand::AddRoad:
             kind==PcgSplineKind::River?PcgSplineCommand::AddRiver:PcgSplineCommand::AddDecal);
-    if (ImGui::BeginTable("SplineEditor",2,ImGuiTableFlags_Resizable|ImGuiTableFlags_BordersInnerV))
+    if (ImGui::BeginTable("SplineEditor",2,ImGuiTableFlags_Resizable|(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
     {
         ImGui::TableSetupColumn("Splines",ImGuiTableColumnFlags_WidthFixed,190);
         ImGui::TableSetupColumn("Properties",ImGuiTableColumnFlags_WidthStretch);
@@ -215,7 +217,7 @@ void VansPcgWindow::ShowSplines(Vans::EditorAPI::IEngineEditorAPI& api,Vans::Edi
                 live(ImGui::DragFloat("Downstream fade (m)",&m_SplineDraft.fadeOutDistance,.1f,0,10000));
                 if (ImGui::Checkbox("Normal flow",&m_SplineDraft.normalFlowEnabled)) submit(PcgSplineEditPhase::Apply);
             }
-			if (kind!=PcgSplineKind::Decal && ImGui::CollapsingHeader("Continuity diagnostics"))
+			if (kind!=PcgSplineKind::Decal && VansEditorWidgets::SectionHeader("Continuity diagnostics"))
 			{
 				ImGui::Text("Coordinate: offset %.3f m, sign %+.0f",
 					selected->coordinateOffset,selected->coordinateSign);
@@ -227,7 +229,7 @@ void VansPcgWindow::ShowSplines(Vans::EditorAPI::IEngineEditorAPI& api,Vans::Edi
             if (ImGui::Button("Duplicate")) command(PcgSplineCommand::Duplicate);
             ImGui::SameLine();if (ImGui::Button("Reverse point order")) command(PcgSplineCommand::Reverse);
             ImGui::SameLine();if (ImGui::Button("Delete spline")) command(PcgSplineCommand::Remove);
-            ImGui::Separator();
+            VansGraphics::VansEditorWidgets::TaskSpacing();
             for (std::size_t i=0;i<m_SplineDraft.points.size();++i)
             {
                 auto& point=m_SplineDraft.points[i];

@@ -1,12 +1,12 @@
 #pragma once
 #include "../AssetCore/Serialization/VansSerializedValue.h"
+#include "VansSceneRenderSettingsConfig.h"
 #include <array>
 
 namespace Vans
 {
-// 场景配置与编辑器 DTO 使用同一个作者字段写出器，避免环境 schema 分叉。
-template <typename EnvironmentSettings>
-VansSerializedValue WriteSceneEnvironmentSettings(const EnvironmentSettings& settings)
+// 场景与编辑器共用领域环境值和唯一作者字段写出器。
+inline VansSerializedValue WriteSceneEnvironmentSettings(const VansSceneEnvironmentSettingsConfig& settings)
 {
 		auto float3 = [](const std::array<float, 3>& value)
 		{

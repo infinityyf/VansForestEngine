@@ -7,10 +7,10 @@ namespace VansGraphics
 {
     struct alignas(16) VansSSGIRegionParameters
     {
-        // w 保存图集每行探针数；尺寸在区域资源创建后保持不变。
+        // w 为 std140 对齐保留位；图集尺寸由 Shader 查询物理纹理。
         glm::vec4 volumeMin;
         glm::vec4 volumeSizeAndBias;
-        // w 保存图集探针行数。
+        // xyz 为追踪距离、淡出起点和区域淡出距离，w 为对齐保留位。
         glm::vec4 traceParams;
         glm::vec4 gridDimensionsAndPriority;
     };

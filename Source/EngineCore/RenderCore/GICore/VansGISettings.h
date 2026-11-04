@@ -1,6 +1,7 @@
 #pragma once
 #include "VansGIWorldSettings.h"
 #include "../../../../EngineAssets/Shaders/GI/GIRegionCapacity.h"
+#include "../../../../EngineAssets/Shaders/GI/GIProbeSamplingPolicy.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -15,6 +16,8 @@ namespace VansGraphics
 {
     inline constexpr uint32_t kGIMaximumRegionCount = GI_MAX_REGION_COUNT;
     static_assert(kGIMaximumRegionCount < 32u && kGIMaximumRegionCount % 4u == 0u);
+    inline uint32_t NormalizeGIProbeRayCount(uint32_t rays)
+    { return rays <= GI_PROBE_STARTUP_RAYS ? GI_PROBE_STARTUP_RAYS : GI_PROBE_REFRESH_RAYS; }
 
 	enum class GIProbeRegionMode : uint32_t
 	{
@@ -51,7 +54,7 @@ namespace VansGraphics
 		// 在硬件场景几何之外查询地形与 PCG；世界场关闭时该区域不参与 GI。
 		bool worldOnly = false;
 		GIProbeRegionMode mode = GIProbeRegionMode::RegularGrid;
-        bool followView = false; // 世界场区域使用固定容量的滚动网格。
+        bool followView = false; // 规则网格使用固定容量的相机工作集，与几何源开关独立。
 
 		glm::vec3 center = glm::vec3(0.0f, 6.0f, 0.0f);
 		glm::vec3 size = glm::vec3(40.0f);
@@ -59,7 +62,7 @@ namespace VansGraphics
 		float probeSpacing = 0.5f;
 		bool overrideGridDimensions = false;
 
-		uint32_t raysPerProbe = 256;
+		uint32_t raysPerProbe = GI_PROBE_REFRESH_RAYS;
 
 		GIProbeTraceSettings trace;
 		float normalBias = 0.25f;
@@ -81,7 +84,7 @@ namespace VansGraphics
 		glm::uvec3 gridDimensions = glm::uvec3(80u);
 		float probeSpacing = 0.5f;
 
-		uint32_t raysPerProbe = 256;
+		uint32_t raysPerProbe = GI_PROBE_REFRESH_RAYS;
 
 		GIProbeTraceSettings trace;
 		float normalBias = 0.25f;
@@ -94,18 +97,17 @@ namespace VansGraphics
         bool scrolling = false;
         glm::uvec3 scrollOffset = glm::uvec3(0u);
         glm::vec3 blendCenter = glm::vec3(0.0f);
-        uint32_t scrollEpoch = 0u;
 	};
 
 	struct GIProbePlacementSettings
 	{
-		// Shared refinement limits and frame budgets; each region owns its placement mode.
+		// 布局只由空间精度决定；帧预算只限制更新工作，不截断物理探针。
 		// 可配置的细分终止间距；0.5 m 仅为默认值，不是算法硬下限。
 		float minProbeSpacing = 0.5f;
 		float maxProbeSpacing = 4.0f;
 		// 父层真实采光的最大单元边长；小于等于该尺寸的覆盖节点保留独立数据。
 		float parentProbeMaxSize = 5.0f;
-		uint32_t maxProbeCount = 65536u;
+		uint32_t residentAtlasMiB = 512u; // 图集与积分历史的驻留缓存，不限制逻辑布局数量。
 		uint32_t maxProbeUpdatesPerFrame = 4096u;
 		uint32_t maxRaysPerFrame = 65536u;
 	};
@@ -135,7 +137,7 @@ namespace VansGraphics
 			? std::max(settings.maxProbeSpacing, settings.minProbeSpacing) : std::max(4.0f, settings.minProbeSpacing);
 		settings.parentProbeMaxSize = std::isfinite(settings.parentProbeMaxSize) && settings.parentProbeMaxSize > 0.0f
 			? std::max(settings.parentProbeMaxSize, settings.minProbeSpacing) : std::max(5.0f, settings.minProbeSpacing);
-		settings.maxProbeCount = std::max(settings.maxProbeCount, 8u);
+		settings.residentAtlasMiB = std::max(settings.residentAtlasMiB, 1u);
 		settings.maxProbeUpdatesPerFrame = std::max(settings.maxProbeUpdatesPerFrame, 1u);
 		settings.maxRaysPerFrame = std::max(settings.maxRaysPerFrame, 1u);
 	}
@@ -145,9 +147,9 @@ namespace VansGraphics
 	{
 		if (left.maxProbeUpdatesPerFrame != right.maxProbeUpdatesPerFrame ||
             left.maxRaysPerFrame != right.maxRaysPerFrame) return false;
-		return left.minProbeSpacing == right.minProbeSpacing && left.maxProbeSpacing == right.maxProbeSpacing &&
+		return left.residentAtlasMiB == right.residentAtlasMiB && left.minProbeSpacing == right.minProbeSpacing && left.maxProbeSpacing == right.maxProbeSpacing &&
 			left.parentProbeMaxSize == right.parentProbeMaxSize &&
-			left.maxProbeCount == right.maxProbeCount && left.maxProbeUpdatesPerFrame == right.maxProbeUpdatesPerFrame &&
+			left.maxProbeUpdatesPerFrame == right.maxProbeUpdatesPerFrame &&
 			left.maxRaysPerFrame == right.maxRaysPerFrame;
 	}
 
@@ -162,8 +164,6 @@ namespace VansGraphics
 		float maxIndirectRadiance = 2.0f;
 		float maxProbeRadiance = 8.0f;
 		// 每次完整球面更新保留的历史比例，与帧率和等待间隔无关。
-		float irradianceHysteresis = 0.97f;
-		float distanceHysteresis = 0.95f;
 		float distanceSharpness = 12.0f;
 		float volumeFadeDistance = 1.0f;
 		bool showProbeGizmos = false;
@@ -200,14 +200,14 @@ namespace VansGraphics
 		resolved.enabled = region.enabled;
 		resolved.worldOnly = region.worldOnly;
 		resolved.mode = region.mode;
-        resolved.scrolling = region.worldOnly && region.followView;
+        resolved.scrolling = region.followView;
 		resolved.center = region.center;
 		resolved.probeSpacing = std::max(region.probeSpacing, 0.001f);
 		resolved.gridDimensions = ResolveGIGridDimensions(region);
         if (resolved.scrolling) resolved.gridDimensions = glm::clamp(resolved.gridDimensions, glm::uvec3(8), glm::uvec3(256));
 		resolved.volumeSize = glm::vec3(resolved.gridDimensions) * resolved.probeSpacing;
 		resolved.volumeMin = resolved.center - resolved.volumeSize * 0.5f;
-		resolved.raysPerProbe = std::clamp(region.raysPerProbe, 2u, 4096u);
+		resolved.raysPerProbe = NormalizeGIProbeRayCount(region.raysPerProbe);
 		resolved.trace = region.trace;
         NormalizeGIProbeTraceSettings(resolved.trace);
 		resolved.normalBias = std::max(region.normalBias, 0.0f);
@@ -231,8 +231,6 @@ namespace VansGraphics
 		});
 	}
 
-    // 固定几何射线独立于调度；小样本配置也必须保留动态光照方向。
-    inline uint32_t GIProbeFixedRayCount(uint32_t rays) { return std::min(32u, rays / 2u); }
     inline uint64_t GIProbeRayCapacity(uint64_t probes, uint32_t rays, const GIProbePlacementSettings& budget)
     { return std::min(uint64_t(budget.maxRaysPerFrame), std::min(probes, uint64_t(budget.maxProbeUpdatesPerFrame)) * rays); }
 
@@ -284,7 +282,7 @@ namespace VansGraphics
 			region.size = region.overrideGridDimensions
 				? glm::vec3(region.gridDimensions) * region.probeSpacing
 				: glm::max(region.size, glm::vec3(region.probeSpacing));
-			region.raysPerProbe = std::clamp(region.raysPerProbe, 2u, 4096u);
+			region.raysPerProbe = NormalizeGIProbeRayCount(region.raysPerProbe);
 			NormalizeGIProbeTraceSettings(region.trace);
 			region.normalBias = std::max(region.normalBias, 0.0f);
 			region.volumeFadeDistance = std::max(region.volumeFadeDistance, 0.0f);
@@ -293,8 +291,6 @@ namespace VansGraphics
 		settings.selectedRegionIndex = std::min<uint32_t>(
 			settings.selectedRegionIndex,
 			static_cast<uint32_t>(settings.regions.size() - 1u));
-		settings.irradianceHysteresis = std::clamp(settings.irradianceHysteresis, 0.0f, 0.999f);
-		settings.distanceHysteresis = std::clamp(settings.distanceHysteresis, 0.0f, 0.999f);
 		settings.distanceSharpness = std::clamp(settings.distanceSharpness, 8.0f, 16.0f);
 		settings.probeOnlyDeferredExposure = std::max(settings.probeOnlyDeferredExposure, 0.001f);
 

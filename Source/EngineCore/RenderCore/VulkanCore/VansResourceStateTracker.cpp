@@ -3,6 +3,7 @@
 #include "VansFrameSubmitOrchestrator.h"
 
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 
 namespace
@@ -11,7 +12,8 @@ namespace
 	{
 		size_t nodeIndex = 0;
 		VansGraphics::VansQueueRole queue = VansGraphics::VansQueueRole::Graphics;
-		VansGraphics::VansSubmitResourceAccess access;
+		const VansGraphics::VansSubmitResourceAccess* access = nullptr;
+		size_t stateIndex = 0;
 	};
 
 }
@@ -78,39 +80,55 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 	const std::vector<VansFrameSubmitNode>& nodes,
 	std::string* error)
 {
-	m_States.clear();
+	size_t stateCount = 0;
 	auto fail = [&](const std::string& message)
 	{
+		m_States.resize(stateCount);
 		if (error != nullptr)
 			*error = message;
 		return false;
 	};
 
-	std::unordered_map<VansSyncPoint, size_t> syncProducers;
+	std::pmr::unordered_map<VansSyncPoint, size_t> syncProducers{ &m_ScratchAllocator };
+	syncProducers.reserve(nodes.size());
 	for (size_t nodeIndex = 0; nodeIndex < nodes.size(); ++nodeIndex)
 	{
 		for (VansSyncPoint point : nodes[nodeIndex].signals)
 			syncProducers.emplace(point, nodeIndex);
 	}
 
-	std::vector<std::vector<size_t>> dependencyEdges(nodes.size());
-	std::unordered_map<VansQueueRole, size_t> previousQueueNode;
+	m_DependencyEdges.resize(nodes.size());
+	for (auto& edges : m_DependencyEdges) edges.clear();
+	std::pmr::unordered_map<VansQueueRole, size_t> previousQueueNode{ &m_ScratchAllocator };
 	for (size_t nodeIndex = 0; nodeIndex < nodes.size(); ++nodeIndex)
 	{
 		const auto previous = previousQueueNode.find(nodes[nodeIndex].queue);
 		if (previous != previousQueueNode.end())
-			dependencyEdges[previous->second].push_back(nodeIndex);
+			m_DependencyEdges[previous->second].push_back(nodeIndex);
 		previousQueueNode[nodes[nodeIndex].queue] = nodeIndex;
 		for (const VansSubmitSyncWait& wait : nodes[nodeIndex].waits)
 		{
 			const auto producer = syncProducers.find(wait.point);
 			if (producer != syncProducers.end())
-				dependencyEdges[producer->second].push_back(nodeIndex);
+				m_DependencyEdges[producer->second].push_back(nodeIndex);
 		}
 	}
 
-	std::unordered_map<std::string, ResourceAccessState> lastAccesses;
-	std::unordered_map<std::string, size_t> stateIndices;
+	// 本次校验只读节点与资源名；视图和访问指针仅在调用内有效，
+	// 对外诊断状态仍独占字符串。
+	std::pmr::unordered_map<std::string_view, ResourceAccessState> lastAccesses{ &m_ScratchAllocator };
+	lastAccesses.reserve(m_States.capacity());
+	std::pmr::vector<std::pmr::unordered_map<size_t, bool>> dependencyPaths{ &m_ScratchAllocator };
+	dependencyPaths.resize(nodes.size());
+	const auto hasDependencyPath = [&](size_t producer, size_t consumer)
+	{
+		auto& targets = dependencyPaths[producer];
+		const auto found = targets.find(consumer);
+		if (found != targets.end()) return found->second;
+		const bool reachable = HasSubmitDependencyPath(producer, consumer, m_DependencyEdges);
+		targets.emplace(consumer, reachable);
+		return reachable;
+	};
 	for (size_t nodeIndex = 0; nodeIndex < nodes.size(); ++nodeIndex)
 	{
 		const VansFrameSubmitNode& node = nodes[nodeIndex];
@@ -127,16 +145,17 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 			if (access.write && access.hostReadable && node.fence == VK_NULL_HANDLE)
 				return fail("host-readable resource writer has no completion fence: " + access.name);
 
-			const auto previous = lastAccesses.find(access.name);
+			auto previous = lastAccesses.find(access.name);
 			if (previous != lastAccesses.end())
 			{
 				const ResourceAccessState& prior = previous->second;
-				if ((prior.access.physical.IsValid() || access.physical.IsValid()) &&
-					!(prior.access.physical == access.physical))
+				const VansSubmitResourceAccess& priorAccess = *prior.access;
+				if ((priorAccess.physical.IsValid() || access.physical.IsValid()) &&
+					!(priorAccess.physical == access.physical))
 					return fail("submit graph uses inconsistent physical resource identity: " + access.name);
-				const bool hazard = prior.access.write || access.write;
+				const bool hazard = priorAccess.write || access.write;
 				if (hazard && prior.queue != node.queue
-					&& !HasSubmitDependencyPath(prior.nodeIndex, nodeIndex, dependencyEdges))
+					&& !hasDependencyPath(prior.nodeIndex, nodeIndex))
 				{
 					return fail("cross-queue resource hazard has no sync path: " + access.name
 						+ " (" + nodes[prior.nodeIndex].name + " -> " + node.name + ")");
@@ -157,24 +176,31 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 					if (directWait && !stageCovered)
 						return fail("sync wait stage does not cover resource consumer: " + access.name);
 				}
-				if (access.image && prior.access.image
-					&& prior.access.layout != access.layout
+				if (access.image && priorAccess.image
+					&& priorAccess.layout != access.layout
 					&& prior.queue != node.queue)
 				{
 					return fail("cross-queue image layout contract mismatch: " + access.name);
 				}
 			}
 
-			lastAccesses[access.name] = ResourceAccessState{ nodeIndex, node.queue, access };
-			auto stateIndex = stateIndices.find(access.name);
-			if (stateIndex == stateIndices.end())
+			if (previous == lastAccesses.end())
 			{
-				stateIndices.emplace(access.name, m_States.size());
-				m_States.emplace_back();
-				stateIndex = stateIndices.find(access.name);
+				previous = lastAccesses.emplace(access.name,
+					ResourceAccessState{ nodeIndex, node.queue, &access, stateCount }).first;
+				if (stateCount == m_States.size()) m_States.emplace_back();
+				auto& state = m_States[stateCount++];
+				state.name = access.name;
+				state.persistent = false;
+				state.hostReadable = false;
 			}
-			VansTrackedResourceState& state = m_States[stateIndex->second];
-			state.name = access.name;
+			else
+			{
+				previous->second.nodeIndex = nodeIndex;
+				previous->second.queue = node.queue;
+				previous->second.access = &access;
+			}
+			VansTrackedResourceState& state = m_States[previous->second.stateIndex];
 			state.lastStages = access.stages;
 			state.lastAccess = access.access;
 			state.currentLayout = access.image ? access.layout : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -185,6 +211,7 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 		}
 	}
 
+	m_States.resize(stateCount);
 	return true;
 }
 

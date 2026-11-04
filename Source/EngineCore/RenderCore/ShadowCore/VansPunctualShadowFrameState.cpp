@@ -5,7 +5,6 @@
 #include "../../Util/VansProfiler.h"
 
 #include <algorithm>
-#include <unordered_set>
 
 namespace
 {
@@ -25,19 +24,20 @@ VansGraphics::VansPunctualShadowFrameState::VansPunctualShadowFrameState()
 }
 
 bool VansGraphics::VansPunctualShadowFrameState::ValidateFrameInput(
-	const VansRenderSceneFrameSnapshot& snapshot) const
+	const VansRenderSceneFrameSnapshot& snapshot)
 {
 	if (!snapshot.sceneReady)
 		return true;
 	if (!snapshot.light.IsComplete() || !snapshot.punctualShadow.IsComplete())
 		return false;
 
-	std::unordered_set<std::uint32_t> stableLightIds;
-	stableLightIds.reserve(snapshot.punctualShadow.lights.size());
+	m_InputLightIds.clear();
+	m_InputLightIds.reserve(snapshot.punctualShadow.lights.size());
 	for (const VansPunctualShadowLightInput& input : snapshot.punctualShadow.lights)
 	{
-		if (input.stableLightId == 0 || !stableLightIds.insert(input.stableLightId).second)
+		if (input.stableLightId == 0)
 			return false;
+		m_InputLightIds.push_back(input.stableLightId);
 		switch (input.type)
 		{
 		case VansPunctualShadowLightType::Point:
@@ -54,13 +54,19 @@ bool VansGraphics::VansPunctualShadowFrameState::ValidateFrameInput(
 		}
 	}
 
-	std::unordered_set<VansRenderProxyHandle, VansRenderProxyHandleHash> casterHandles;
-	casterHandles.reserve(snapshot.punctualShadow.casters.size());
-	for (const VansRenderPunctualShadowCasterInput& caster : snapshot.punctualShadow.casters)
+	std::sort(m_InputLightIds.begin(), m_InputLightIds.end());
+	if (std::adjacent_find(m_InputLightIds.begin(), m_InputLightIds.end()) != m_InputLightIds.end())
+		return false;
+	m_InputCasterIds.clear();
+	m_InputCasterIds.reserve(snapshot.shadowCasters.size());
+	for (const VansRenderShadowCasterInput& caster : snapshot.shadowCasters)
 	{
-		if (!caster.proxy.IsValid() || !casterHandles.insert(caster.proxy).second)
-			return false;
+		if (!caster.proxy.IsValid()) return false;
+		m_InputCasterIds.push_back(MakeRenderProxyStableId(caster.proxy));
 	}
+	std::sort(m_InputCasterIds.begin(), m_InputCasterIds.end());
+	if (std::adjacent_find(m_InputCasterIds.begin(), m_InputCasterIds.end()) != m_InputCasterIds.end())
+		return false;
 	return true;
 }
 
@@ -76,6 +82,10 @@ bool VansGraphics::VansPunctualShadowFrameState::PrepareFrame(
 	{
 		m_Manager.Reset();
 		m_Casters.clear();
+		m_CasterGeneration = 0;
+		m_CasterBoundsIndex.Build({});
+		m_CasterBoundsEntries.clear();
+		m_CasterCandidates.clear();
 		m_SceneEpoch = snapshot.sceneEpoch;
 		m_HasSceneEpoch = true;
 	}
@@ -88,97 +98,101 @@ bool VansGraphics::VansPunctualShadowFrameState::PrepareFrame(
 		return true;
 	}
 
-	UpdateCasterState(snapshot.punctualShadow.casters);
+	UpdateCasterState(snapshot.shadowCasters);
 	m_Manager.PrepareFrame(
 		snapshot.punctualShadow.camera,
 		snapshot.punctualShadow.lights,
 		frameIndex);
 	ResolveLightMetaIndices(snapshot.punctualShadow.lights, snapshot.light);
 	snapshot.punctualShadowJobs = m_Manager.GetRenderJobs();
-	BuildCasterLists(snapshot.punctualShadow.casters, snapshot.punctualShadowJobs);
+	BuildCasterLists(snapshot.shadowCasters, snapshot.punctualShadowJobs);
 	snapshot.features.hasPunctualShadowJobs = !snapshot.punctualShadowJobs.empty();
 	PublishDebugSnapshot();
 	return true;
 }
 
 void VansGraphics::VansPunctualShadowFrameState::UpdateCasterState(
-	const std::vector<VansRenderPunctualShadowCasterInput>& casters)
+	const std::vector<VansRenderShadowCasterInput>& casters)
 {
-	std::unordered_map<
-		VansRenderProxyHandle,
-		VansRenderPunctualShadowCasterInput,
-		VansRenderProxyHandleHash> current;
-	current.reserve(casters.size());
+	if (++m_CasterGeneration == 0)
+	{
+		for (auto& previous : m_Casters) previous.second.seenGeneration = 0;
+		m_CasterGeneration = 1;
+	}
 	bool requiresGlobalInvalidation = false;
 
-	for (const VansRenderPunctualShadowCasterInput& caster : casters)
+	for (const VansRenderShadowCasterInput& caster : casters)
 	{
-		const auto previous = m_Casters.find(caster.proxy);
-		if (!caster.hasBounds)
+		auto insertion = m_Casters.try_emplace(caster.proxy);
+		auto& history = insertion.first->second;
+		if (!caster.hasBounds || (!insertion.second && !history.input.hasBounds))
 		{
+			// An older unbounded caster could have written into any resident view.
 			requiresGlobalInvalidation = true;
 		}
-		else if (previous == m_Casters.end())
+		else if (insertion.second)
 		{
 			m_Manager.InvalidateCastersInBounds(
 				{}, ToShadowAABB(caster.bounds.aabb), VansShadowDirty_CasterGeometry);
 		}
-		else if (caster.dynamic || RenderBoundsChanged(previous->second.bounds, caster.bounds))
+		else if (caster.dynamic || RenderBoundsChanged(history.input.bounds, caster.bounds))
 		{
 			m_Manager.InvalidateCastersInBounds(
-				ToShadowAABB(previous->second.bounds.aabb),
+				ToShadowAABB(history.input.bounds.aabb),
 				ToShadowAABB(caster.bounds.aabb),
 				caster.dynamic ? VansShadowDirty_DynamicCaster : VansShadowDirty_CasterTransform);
 		}
-		else if (previous->second.shadowCasterMask != caster.shadowCasterMask)
+		else if (history.input.shadowCasterMask != caster.shadowCasterMask)
 		{
 			const VansShadowAABB bounds = ToShadowAABB(caster.bounds.aabb);
 			m_Manager.InvalidateCastersInBounds(
 				bounds, bounds, VansShadowDirty_CasterMaterial);
 		}
-		current.emplace(caster.proxy, caster);
+		history.input = caster;
+		history.seenGeneration = m_CasterGeneration;
 	}
 
-	for (const auto& previous : m_Casters)
+	for (auto previous = m_Casters.begin(); previous != m_Casters.end();)
 	{
-		if (current.find(previous.first) != current.end())
+		if (previous->second.seenGeneration == m_CasterGeneration)
+		{
+			++previous;
 			continue;
-		if (previous.second.hasBounds)
-		{
+		}
+		const auto& removed = previous->second.input;
+		if (removed.hasBounds)
 			m_Manager.InvalidateCastersInBounds(
-				ToShadowAABB(previous.second.bounds.aabb), {}, VansShadowDirty_CasterGeometry);
-		}
+				ToShadowAABB(removed.bounds.aabb), {}, VansShadowDirty_CasterGeometry);
 		else
-		{
 			requiresGlobalInvalidation = true;
-		}
+		previous = m_Casters.erase(previous);
 	}
 	if (requiresGlobalInvalidation)
 		m_Manager.InvalidateAllCasters(VansShadowDirty_CasterGeometry);
-	m_Casters.swap(current);
 }
 
 void VansGraphics::VansPunctualShadowFrameState::BuildCasterLists(
-	const std::vector<VansRenderPunctualShadowCasterInput>& casters,
-	std::vector<VansPunctualShadowRenderJob>& jobs) const
+	const std::vector<VansRenderShadowCasterInput>& casters,
+	std::vector<VansPunctualShadowRenderJob>& jobs)
 {
 	VANS_PROFILE_SCOPE("Shadow::SelectJobCandidates", Vans::ProfileCategory::RenderPrepare);
 	if (jobs.empty())
 		return;
-	std::vector<VansRenderBoundsIndex::Entry> entries;
-	entries.reserve(casters.size());
+	m_CasterBoundsEntries.clear();
+	m_CasterBoundsEntries.reserve(casters.size());
 	for (std::uint32_t i = 0; i < casters.size(); ++i)
-		entries.push_back({ i, casters[i].bounds, casters[i].hasBounds,
+		m_CasterBoundsEntries.push_back({ i, casters[i].bounds, casters[i].hasBounds,
 			casters[i].shadowCasterMask });
-	VansRenderBoundsIndex index;
-	index.Build(std::move(entries));
-	std::vector<std::uint32_t> candidates;
+	{
+		VANS_PROFILE_SCOPE("Shadow::UpdateBoundsIndex", Vans::ProfileCategory::RenderPrepare);
+		m_CasterBoundsIndex.Update(m_CasterBoundsEntries);
+	}
 	for (VansPunctualShadowRenderJob& job : jobs)
 	{
-		index.QueryClipFrustum(job.worldToShadow, job.shadowCasterMask, candidates);
+		m_CasterBoundsIndex.QueryClipFrustum(job.worldToShadow, job.shadowCasterMask, m_CasterCandidates);
 		job.casterHandles.clear();
-		job.casterHandles.reserve(candidates.size());
-		for (std::uint32_t casterIndex : candidates)
+		job.casterHandles.reserve(m_CasterCandidates.size());
+		for (std::uint32_t casterIndex : m_CasterCandidates)
 		{
 			job.casterHandles.push_back(casters[casterIndex].proxy);
 		}

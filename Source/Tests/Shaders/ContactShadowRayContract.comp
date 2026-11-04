@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/ScreenSpaceShadow/ScreenSpaceContactShadow.glsl"
+// 契约端重建 Q/w，用于核对生产 BuildContactShadowRay 的齐次端点。
+vec2 ContractDepthTravel(ContactShadowRay ray, float fraction)
+{
+    float inverseW = mix(ray.inverseW.x, ray.inverseW.y, fraction);
+    return vec2(mix(ray.depthOverW.x, ray.depthOverW.y, fraction),
+                mix(ray.travelOverW.x, ray.travelOverW.y, fraction)) / max(inverseW, 1e-8);
+}
+layout(local_size_x=32) in;
+struct Input { mat4 matrix; vec4 position; vec4 normal; vec4 parameters; uvec4 extent; };
+struct Output { vec4 projection; vec4 gradientBiasClearance; vec4 depths; vec4 comparisons; vec4 planeDistances; };
+layout(std430,set=0,binding=0) readonly buffer Inputs { Input inputs[]; };
+layout(std430,set=0,binding=1) writeonly buffer Outputs { Output outputs[]; };
+void main()
+{
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=inputs.length())return;
+    Input v=inputs[i];
+    const vec3 directions[3]=vec3[](normalize(vec3(.7,.2,.1)),normalize(vec3(-.5,.1,.9)),vec3(0,0,1));
+    ContactShadowRay ray;
+    bool valid=BuildContactShadowRay(mat4(1),v.matrix,v.position.xyz,v.normal.xyz,directions[v.extent.z],
+        v.parameters.x,v.parameters.y,v.parameters.z,ivec2(v.extent.xy),ray);
+    outputs[i].gradientBiasClearance=vec4(0);
+    if(!valid)return;
+    outputs[i].projection=vec4(ray.startUV,ray.startUV+ray.deltaUV);
+    outputs[i].gradientBiasClearance=vec4(ray.pixelSpan,1,0,0);
+    const float fractions[4]=float[](0,.33,.67,1);
+    const float sceneOffsets[4]=float[](-.04,.12,-.2,0);
+    uint intervalMask=0;
+    for(int j=0;j<4;++j)
+    {
+        vec2 point=ContractDepthTravel(ray,fractions[j]);
+        vec2 uv=ray.startUV+ray.deltaUV*fractions[j];
+        outputs[i].depths[j]=point.x;
+        outputs[i].comparisons[j]=point.y;
+        outputs[i].planeDistances[j]=ContactShadowReceiverPlaneDistance(ray,uv,point.x);
+        for(int k=0;k<4;++k)
+        {
+            float nearDepth;
+            if(ContactShadowDepthInterval(ray,fractions[j],.03,point.x+sceneOffsets[k],.001,.08,nearDepth))
+                intervalMask|=1u<<uint(j*4+k);
+        }
+    }
+    outputs[i].gradientBiasClearance.z=float(intervalMask);
+}

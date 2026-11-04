@@ -1,8 +1,12 @@
+#include "AnimationRenderBindingContractTests.h"
+#include "MeshGeometryGpuContractTests.h"
 #define VK_NO_PROTOTYPES
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/GeometryCore/VansMeshGeometryReadback.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKMemoryAllocator.h"
+#include "../EngineCore/RenderCore/WaterCore/VansWaterGeometryClipmap.h"
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -81,7 +85,47 @@ namespace
     }
 }
 
-bool TestMeshGeometryGpuContract(bool deviceOnly)
+void TestWaterMeshResidencyGpu(VansGraphics::VansVKDevice& device, int meshDim)
+{
+    using namespace VansGraphics;
+    Check(meshDim >= 17 && meshDim <= 257 && (meshDim & 1) != 0,
+        "Residency diagnostic requires the actual odd mesh dimension in [17,257]");
+    auto& allocator = VansVKMemoryAllocator::Get();
+    const auto before = allocator.QueryMemorySnapshot();
+    Check(before.available, "VMA allocation statistics unavailable");
+    struct OwnedClipmap
+    {
+        VkDevice device;
+        VansWaterGeometryClipmap mesh;
+        ~OwnedClipmap() { mesh.Shutdown(device); }
+    } owned{device.GetLogicDevice()};
+    VansWaterGeometryConfig config;
+    config.m_MeshDim = meshDim;
+    Check(owned.mesh.Initialize(&device, config), "Real water mesh initialization failed");
+    Check(owned.mesh.GetMeshDim() == meshDim, "Diagnostic mesh dimension was clamped");
+    const auto during = allocator.QueryMemorySnapshot();
+    Check(during.allocationCount == before.allocationCount + 2,
+        "Water VB/IB measurement contains unexpected allocations");
+    const auto bytes = during.allocationBytes - before.allocationBytes;
+    const auto localBytes = during.deviceLocalAllocationBytes - before.deviceLocalAllocationBytes;
+    const uint64_t requested = uint64_t(meshDim) * meshDim * sizeof(glm::vec2) +
+        uint64_t(meshDim - 1) * (meshDim - 1) * 6 * sizeof(uint32_t);
+    Check(bytes >= requested, "Allocation statistics omitted water mesh storage");
+    std::cout << "WATER_MESH_RESIDENCY meshDim=" << meshDim
+        << " allocations=2 requestedBytes=" << requested << " allocatedBytes=" << bytes
+        << " deviceLocalBytes=" << localBytes << " allDeviceLocal=" << (bytes == localBytes)
+        << std::endl;
+    owned.mesh.Shutdown(owned.device);
+    const auto after = allocator.QueryMemorySnapshot();
+    Check(after.allocationCount == before.allocationCount &&
+        after.allocationBytes == before.allocationBytes &&
+        after.deviceLocalAllocationBytes == before.deviceLocalAllocationBytes,
+        "Water mesh residency diagnostic leaked allocations");
+    std::cout << "WATER_MESH_RESIDENCY_PASS allocationLifecycle=restored" << std::endl;
+}
+
+bool TestMeshGeometryGpuContract(bool deviceOnly,
+    const std::function<void(VansGraphics::VansVKDevice&)>& additionalChecks, unsigned viewportSize)
 {
     try
     {
@@ -99,9 +143,10 @@ bool TestMeshGeometryGpuContract(bool deviceOnly)
         Check(glfwInit() == GLFW_TRUE, "GLFW initialization failed");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-        window.handle = glfwCreateWindow(64, 64, "Forest mesh geometry contract", nullptr, nullptr);
+        Check(viewportSize >= 64 && viewportSize <= 2048, "Invalid fixture viewport size");
+        window.handle = glfwCreateWindow(viewportSize, viewportSize, "Forest mesh geometry contract", nullptr, nullptr);
         Check(window.handle != nullptr, "Hidden Vulkan window creation failed");
-        auto device = std::make_unique<VansVKDevice>(VkExtent2D{64, 64}, &window);
+        auto device = std::make_unique<VansVKDevice>(VkExtent2D{viewportSize, viewportSize}, &window);
         Check(device->IsInitialized(), "Native engine Vulkan device initialization failed");
         Messenger messenger{device->GetInstance()};
         const auto createMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
@@ -115,6 +160,8 @@ bool TestMeshGeometryGpuContract(bool deviceOnly)
         info.pfnUserCallback = Validation;
         Check(createMessenger(messenger.instance, &info, nullptr, &messenger.handle) == VK_SUCCESS, "Validation messenger creation failed");
         CheckBufferRecreation(*device);
+        TestAnimationRenderBindingGpu(*device);
+        if (additionalChecks) additionalChecks(*device);
         if (!deviceOnly)
         {
             struct Vertex { glm::vec3 position, normal; };

@@ -70,8 +70,10 @@ void main()
         imageStore(outputGI, pixel, vec4(0.0));
         return;
     }
-    vec3 dx = SSGI_SurfaceDerivative(centerPosition, atrousTilePosition[centerIndex - 1], atrousTilePosition[centerIndex + 1]);
-    vec3 dy = SSGI_SurfaceDerivative(centerPosition, atrousTilePosition[centerIndex - tileSize], atrousTilePosition[centerIndex + tileSize]);
+    vec3 dx = SSGI_SurfaceDerivative(centerPosition, atrousTilePosition[centerIndex - 1], atrousTilePosition[centerIndex + 1],
+        centerNormal, atrousTileNormal[centerIndex - 1].xyz, atrousTileNormal[centerIndex + 1].xyz);
+    vec3 dy = SSGI_SurfaceDerivative(centerPosition, atrousTilePosition[centerIndex - tileSize], atrousTilePosition[centerIndex + tileSize],
+        centerNormal, atrousTileNormal[centerIndex - tileSize].xyz, atrousTileNormal[centerIndex + tileSize].xyz);
     vec3 geometricNormal = SSGI_NormalFromDerivatives(dx, dy, centerNormal);
     float centerMaterialID = atrousTileMaterialID[centerIndex];
     vec3 sum = center.rgb * 4.0;

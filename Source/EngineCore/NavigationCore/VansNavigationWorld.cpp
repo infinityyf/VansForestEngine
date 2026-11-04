@@ -957,6 +957,17 @@ void VansNavigationWorld::Update(double deltaSeconds)
 		motion.acceleration = config.acceleration;
 		if (snapshot.state == VansNavigationMoveState::Following)
 		{
+			const auto waitForFollow = [&]()
+			{
+				if (++agent.followWaitFrames > m_Settings.query.maximumQueryFrames)
+				{
+					snapshot.path.failure = VansNavigationPathFailure::QueryDeadlineExceeded;
+					Finish(agent, VansNavigationMoveResult::Failed);
+					return;
+				}
+				snapshot.desiredSpeed = 0;
+				agent.registration.motor->Submit(motion);
+			};
 			const float localTargetChange=glm::distance(snapshot.goal,snapshot.path.requestedEnd);
 			if(localTargetChange>0)
 			{
@@ -975,11 +986,7 @@ void VansNavigationWorld::Update(double deltaSeconds)
                         m_Queries.ReserveLocalQueryBudget(repairIterations,0);
                     }
                     if(repairBudget<1 || pending)
-                    {
-                        if(++agent.followWaitFrames>m_Settings.query.maximumQueryFrames)
-                        { snapshot.path.failure=VansNavigationPathFailure::QueryDeadlineExceeded; Finish(agent,VansNavigationMoveResult::Failed); continue; }
-                        snapshot.desiredSpeed=0; agent.registration.motor->Submit(motion); continue;
-                    }
+                    { waitForFollow(); continue; }
                     if(failure==VansNavigationPathFailure::DataUnavailable)
                     { WaitForData(agent,true); continue; }
                     if(failure!=VansNavigationPathFailure::None) Queue(agent,VansNavigationRequestReason::TargetMoved);
@@ -991,21 +998,13 @@ void VansNavigationWorld::Update(double deltaSeconds)
 			if (!profile) { Finish(agent, VansNavigationMoveResult::Failed); continue; }
             const auto followBudget=(std::min)(m_Settings.query.maximumIterationsPerSlice,m_Queries.RemainingIterationBudget());
             if(followBudget<1)
-            {
-                if(++agent.followWaitFrames>m_Settings.query.maximumQueryFrames)
-                { snapshot.path.failure=VansNavigationPathFailure::QueryDeadlineExceeded; Finish(agent,VansNavigationMoveResult::Failed); continue; }
-                snapshot.desiredSpeed=0; agent.registration.motor->Submit(motion); continue;
-            }
+            { waitForFollow(); continue; }
             int followIterations=0;
 			auto steering = agent.query->FollowCorridor(motor.position,
 				(std::max)(profile->agentRadius * 2.0f, profile->cellSize * 2.0f), agent.options.heightTolerance,followBudget,followIterations);
             m_Queries.ReserveLocalQueryBudget(followIterations,0);
             if(steering.pending)
-            {
-                if(++agent.followWaitFrames>m_Settings.query.maximumQueryFrames)
-                { snapshot.path.failure=VansNavigationPathFailure::QueryDeadlineExceeded; Finish(agent,VansNavigationMoveResult::Failed); continue; }
-                snapshot.desiredSpeed=0; agent.registration.motor->Submit(motion); continue;
-            }
+            { waitForFollow(); continue; }
             agent.followWaitFrames=0;
 			if (steering.valid && agent.optimizationRemaining <= 0 &&
 				m_Queries.ReserveLocalQueryBudget(agent.query->CorridorOptimizationIterationBudget(),1))

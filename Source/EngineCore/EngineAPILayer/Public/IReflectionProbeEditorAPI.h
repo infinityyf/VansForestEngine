@@ -1,6 +1,6 @@
 #pragma once
 
-#include "EngineDTOs.h"
+#include "ReflectionProbeDTOs.h"
 
 #include <cstdint>
 

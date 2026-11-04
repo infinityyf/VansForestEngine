@@ -93,8 +93,11 @@ void VansCameraControlArbiter::Resolve(VansCamera& camera)
 	assert(m_FrameStage == FrameStage::BaseCaptured);
 	m_UserLookSuppressed = m_Runtime.IsUserLookSuppressed();
 	const bool hadContributions = m_Runtime.ContributionCount() != 0;
-	m_LastResolvedView = m_Runtime.ResolveAndConsumeView(
-		Vans::VansCameraRuntime::MainView()).snapshot;
+    const auto resolved = m_Runtime.ResolveAndConsumeView(Vans::VansCameraRuntime::MainView());
+    if (resolved.exclusiveShotOwner != m_LastExclusiveShotOwner)
+        camera.NotifyCameraCut();
+    m_LastExclusiveShotOwner = resolved.exclusiveShotOwner;
+    m_LastResolvedView = resolved.snapshot;
 	m_HasLastResolvedView = true;
 	if (hadContributions)
 	{
@@ -106,6 +109,8 @@ void VansCameraControlArbiter::Resolve(VansCamera& camera)
 
 void VansCameraControlArbiter::Clear(VansCamera* camera)
 {
+    if (camera && m_LastExclusiveShotOwner.IsValid()) camera->NotifyCameraCut();
+    m_LastExclusiveShotOwner = {};
 	if (camera && m_AppliedControl) camera->ApplyView(m_BaseView);
 	m_Runtime.Clear();
 	m_TransientOwners.clear();

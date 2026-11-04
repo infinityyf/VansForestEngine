@@ -1,0 +1,63 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySurfaceResolve.glsl"
+layout(local_size_x=1) in;
+layout(std430,set=0,binding=0) writeonly buffer Results { uvec4 results[]; };
+layout(push_constant) uniform Params { uint operation; uint resolveStateOffset; uint querySource; };
+TransparencyTransport TransparencyQuerySurfacePrefix(vec2 uv,VansTransparencySurfaceRecordGPU record,uint phase)
+{
+    if(record.stableToken==71u) return TransparencyTransport(vec3(0.3),vec3(VANS_TRANSPARENCY_MIN_PREFIX_TRANSMITTANCE));
+    vec3 T=exp(-uintBitsToFloat(record.rayDistanceBits)*vec3(0.01,0.03,0.05));
+    return TransparencyTransport(vec3(0.03,0.01,0.02)*(1.0-T),T);
+}
+TransparencyTransport TransparencyEvaluateUnqueriedSurface(VansTransparencySurfaceRecordGPU record,vec2 uv,TransparencyTransport prefix)
+{ return TransparencyUnpackSurface(record); }
+TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU record,vec2 uv,uint phase,uint querySource,TransparencyTransport prefix,out bool nativeAlpha)
+{
+    nativeAlpha=all(equal(TransparencyUnpackSurface(record).transmittance,vec3(1.0-unpackHalf2x16(record.transmittanceBAndBlendAlpha).y))); return TransparencyUnpackSurface(record); }
+void main()
+{
+    uvec2 pixel=uvec2(gl_GlobalInvocationID.xy);
+    if(pixel.x>=transparencyFrame.width || pixel.y>=transparencyFrame.height)return;
+    vec2 uv=(vec2(pixel)+0.5)/vec2(transparencyFrame.width,transparencyFrame.height);
+    vec3 B=uintBitsToFloat(uvec3(0x3f800001u+pixel.x,0x40000001u,0x40400001u));
+    bool writeColor;
+    if(operation==0u)
+    {
+        TransparencyResolveSurfacePixel(pixel,uv,vec4(B,0.6),writeColor,VANS_TRANSPARENCY_RESOLVE_BUILD_SUFFIX,querySource,resolveStateOffset);
+        return;
+    }
+    bool peeling=transparencyFrame.peelCursorOffset!=0u;
+    uint base=pixel.x*150u;
+    if(operation==2u)
+    {
+        vec4 finalColor=TransparencyResolveSurfacePixel(pixel,uv,vec4(B,0.6),writeColor,VANS_TRANSPARENCY_RESOLVE_QUERY_SUFFIX,querySource,resolveStateOffset);
+        results[base+148u]=floatBitsToUint(finalColor);
+        results[base+149u]=uvec4(writeColor?1u:0u,0u,0u,0u);
+        return;
+    }
+    TransparencyRetainedRange range=TransparencyGetRetainedRange(pixel);
+    bool resident=querySource==VANS_TRANSPARENCY_QUERY_RESIDENT_RECORDS;
+    uint count=resident?range.frontCount+range.protectedCount:TransparencyGetSuffixRange(pixel).count;
+    vec3 saved=B;bool valid=resident?TransparencyReadResidentBackground(pixel,saved):TransparencyGetSuffixRange(pixel).count==count;
+    vec3 outside;bool outsideValid=resident?TransparencyReadResidentBackground(uvec2(transparencyFrame.width,0u),outside):
+        TransparencySuffixPixel(uvec2(transparencyFrame.width,0u))!=VANS_TRANSPARENCY_EMPTY_KEY;
+    results[base]=uvec4(count,range.status,valid?1u:0u,outsideValid?1u:0u);
+    results[base+1u]=floatBitsToUint(vec4(saved,0.0));
+    for(uint layer=0u;layer<count;++layer)
+    {
+        vec3 color;uvec2 key=uvec2(VANS_TRANSPARENCY_EMPTY_KEY);
+        if(resident){VansTransparencySurfaceRecordGPU record=TransparencyReadRetainedSurface(range,layer);key=uvec2(record.orderedDepth,record.stableToken);}
+        bool found=resident?TransparencyReadResidentSuffix(range,pixel,uv,layer,color):
+            TransparencyReadSuffix(TransparencySuffixEntry(pixel,layer),key,color);
+        results[base+2u+2u*layer]=uvec4(key,found?1u:0u,0u);
+        results[base+3u+2u*layer]=floatBitsToUint(vec4(color,0.0));
+    }
+    if(peeling)return;
+    TransparencyRetainedRange unavailable=range;unavailable.status=TRANSPARENCY_RANGE_REPLAY;
+    vec3 rejected;bool partial=resident?TransparencyReadResidentSuffix(unavailable,pixel,uv,0u,rejected):
+        TransparencySuffixEntry(pixel,count)!=VANS_TRANSPARENCY_EMPTY_KEY;
+    vec4 finalColor=TransparencyResolveSurfacePixel(pixel,uv,vec4(B,0.6),writeColor,VANS_TRANSPARENCY_RESOLVE_QUERY_SUFFIX,querySource,resolveStateOffset);
+    results[base+148u]=floatBitsToUint(finalColor);
+    results[base+149u]=uvec4(writeColor?1u:0u,partial?1u:0u,0u,0u);
+}

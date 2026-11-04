@@ -11,6 +11,7 @@ namespace VansGraphics
 {
 class VansCamera;
 class VansRenderSystem;
+class VansRenderProfileCapture;
 class VansScene;
 class VansVKDevice;
 } // namespace VansGraphics
@@ -66,6 +67,8 @@ class VansRuntimeHost final
 	void RollbackSceneSession();
 	void ShutdownGraphics();
 	void SetError(std::string message);
+	void BeginProfileFrame();
+	void EndProfileFrame();
 
 	VansRuntimeServices m_Services;
 	VansRuntimeLifecycleState m_State = VansRuntimeLifecycleState::Stopped;
@@ -80,6 +83,10 @@ class VansRuntimeHost final
 	std::unique_ptr<VansGraphics::VansScene> m_Scene;
 	std::unique_ptr<VansGraphics::VansCamera> m_Camera;
 	std::unique_ptr<VansScriptContext> m_ScriptContext;
+	std::unique_ptr<VansGraphics::VansRenderProfileCapture> m_ProfileCapture;
+	bool m_ProfileFrameOpen = false;
+	bool m_ProfileCaptureFrame = false;
+	bool m_ProfileCloseRequested = false;
 	bool m_FrameExecutionStarted = false;
 	bool m_SurfaceResizePending = false;
 };

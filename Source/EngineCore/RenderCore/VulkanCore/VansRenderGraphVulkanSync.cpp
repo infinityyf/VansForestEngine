@@ -102,6 +102,13 @@ namespace VansGraphics
 			state.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			state.imageLayoutRelevant = false;
 			break;
+		case VansRenderResourceUsage::VertexInputRead:
+        case VansRenderResourceUsage::VertexInputStorageRead:
+			state.stageMask = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | (usage==VansRenderResourceUsage::VertexInputStorageRead ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0u);
+			state.accessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | (usage==VansRenderResourceUsage::VertexInputStorageRead ? VK_ACCESS_SHADER_READ_BIT : 0u);
+			state.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			state.imageLayoutRelevant = false;
+			break;
 		case VansRenderResourceUsage::AccelerationStructureBuildRead:
 			state.stageMask = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
 				| VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
@@ -148,6 +155,8 @@ namespace VansGraphics
 		case VansRenderResourceUsage::TransferDst:
 			return VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 		case VansRenderResourceUsage::IndirectArgumentRead:
+		case VansRenderResourceUsage::VertexInputRead:
+        case VansRenderResourceUsage::VertexInputStorageRead:
 		case VansRenderResourceUsage::AccelerationStructureBuildRead:
 		case VansRenderResourceUsage::AccelerationStructureBuildWrite:
 		case VansRenderResourceUsage::Present:
@@ -196,6 +205,8 @@ namespace VansGraphics
 		switch (usage)
 		{
 		case VansRenderResourceUsage::IndirectArgumentRead:
+		case VansRenderResourceUsage::VertexInputRead:
+        case VansRenderResourceUsage::VertexInputStorageRead:
 		case VansRenderResourceUsage::AccelerationStructureBuildRead:
 		case VansRenderResourceUsage::AccelerationStructureBuildWrite:
 			return false;

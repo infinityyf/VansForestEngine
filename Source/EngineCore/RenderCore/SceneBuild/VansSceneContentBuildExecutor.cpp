@@ -1,6 +1,5 @@
 #include "VansSceneContentBuildExecutor.h"
 
-#include "../../SceneCore/VansSceneRuntimeProjection.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../AssetCore/VansAssetObjectRepository.h"
 #include "../../Util/VansLog.h"
@@ -30,40 +29,6 @@ void ApplyOptionalValue(const std::optional<T>& source, T& destination)
 		destination = *source;
 	}
 }
-
-
-
-}
-
-VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromDocument(
-	VansScene& scene,
-	const Vans::VansSerializedValue& sceneDocument,
-	const std::filesystem::path& sceneSourcePath,
-	VansVKDevice& device)
-{
-	const auto failure = [](VansSceneContentBuildFailure reason, std::string error)
-	{
-		return VansSceneContentBuildResult{ false, reason, std::move(error) };
-	};
-
-	VkDevice nativeDevice = device.GetLogicDevice();
-
-	const std::string projectRoot = ResolveProjectRootFromScenePath(sceneSourcePath);
-	Vans::VansSceneContentBuildPlan buildPlan;
-	std::string planError;
-	if (!Vans::VansSceneRuntimeProjection::BuildRuntimeSceneContentPlan(
-		sceneDocument,
-		projectRoot,
-		buildPlan,
-		planError))
-	{
-		VANS_LOG_ERROR("[VansScene] " << planError << ": " << sceneSourcePath.string());
-		return failure(
-			VansSceneContentBuildFailure::ProjectionFailed,
-			std::move(planError));
-	}
-
-	return BuildFromPlan(scene, nativeDevice, device, buildPlan, sceneSourcePath, projectRoot);
 }
 
 VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
@@ -83,6 +48,9 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 	const Vans::VansSceneRenderSettingsConfig& renderSettings = buildPlan.renderSettings;
 	scene.SetEnvironmentSettings(renderSettings.environment);
 	scene.SetRainSettings(renderSettings.rain);
+    std::string windError;
+    if (!scene.ApplyWindSettings(renderSettings.wind, windError))
+        return failure(VansSceneContentBuildFailure::DomainInitializationFailed, windError);
 	ApplyPostProcessSettings(*scene.GetMaterialManager(), renderSettings.postProcess);
 	ApplyMainCameraHiZCullSettings(scene, renderSettings.mainCameraHiZCulling);
 	if (Vans::VansProjectManager::Get().IsProjectLoaded())
@@ -323,7 +291,7 @@ void VansSceneContentBuildExecutor::ApplyGISettings(
 		ApplyOptionalValue(config->placement.minProbeSpacing, giSettings.placement.minProbeSpacing);
 		ApplyOptionalValue(config->placement.maxProbeSpacing, giSettings.placement.maxProbeSpacing);
 		ApplyOptionalValue(config->placement.parentProbeMaxSize, giSettings.placement.parentProbeMaxSize);
-		ApplyOptionalValue(config->placement.maxProbeCount, giSettings.placement.maxProbeCount);
+		ApplyOptionalValue(config->placement.residentAtlasMiB, giSettings.placement.residentAtlasMiB);
 		ApplyOptionalValue(config->placement.maxProbeUpdatesPerFrame, giSettings.placement.maxProbeUpdatesPerFrame);
 		ApplyOptionalValue(config->placement.maxRaysPerFrame, giSettings.placement.maxRaysPerFrame);
 		ApplyOptionalValue(config->ambientSkyCache.enabled, giSettings.ambientSkyCache.enabled);
@@ -378,10 +346,6 @@ void VansSceneContentBuildExecutor::ApplyGISettings(
 			giSettings.maxIndirectRadiance = std::max(*config->maxIndirectRadiance, 0.0f);
 		if (config->maxProbeRadiance.has_value())
 			giSettings.maxProbeRadiance = std::max(*config->maxProbeRadiance, 0.0f);
-		if (config->irradianceHysteresis.has_value())
-			giSettings.irradianceHysteresis = *config->irradianceHysteresis;
-		if (config->distanceHysteresis.has_value())
-			giSettings.distanceHysteresis = *config->distanceHysteresis;
 		if (config->distanceSharpness.has_value())
 			giSettings.distanceSharpness = *config->distanceSharpness;
 		ApplyOptionalValue(config->showProbeGizmos, giSettings.showProbeGizmos);
@@ -456,13 +420,4 @@ void VansSceneContentBuildExecutor::ApplyProjectMainCameraHiZCullSettings(
 	scene.SetMainCameraHiZCullSettings(settings);
 }
 
-std::string VansSceneContentBuildExecutor::ResolveProjectRootFromScenePath(
-	const std::filesystem::path& sceneSourcePath)
-{
-	const std::filesystem::path projectRootPath = sceneSourcePath.parent_path().parent_path();
-	std::string projectRoot = projectRootPath.string();
-	if (!projectRoot.empty() && projectRoot.back() != '/' && projectRoot.back() != '\\')
-		projectRoot.push_back(std::filesystem::path::preferred_separator);
-	return projectRoot;
-}
 }

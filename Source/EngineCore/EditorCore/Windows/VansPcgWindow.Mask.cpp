@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansPcgWindow.h"
 #include "../../EngineAPILayer/Public/IPcgEditorAPI.h"
 #include <imgui.h>
@@ -61,7 +62,7 @@ void VansPcgWindow::ShowMaskCanvas(Vans::EditorAPI::IPcgEditorAPI& api,const Van
         if (send) {const auto result=api.ApplyPcgBrushInput(input);m_CanvasDragging=result.strokeActive;
             if (!result.success) m_Message=result.message;}
     }
-    if (ImGui::CollapsingHeader("Mask data and mapping")) {
+    if (VansEditorWidgets::SectionHeader("Mask data and mapping")) {
         ImGui::BeginDisabled(!brush.canvasEditable || brush.strokeActive);
         const auto run=[&](PcgMaskDataAction action) {
             m_MaskDataDraft.action=action;m_Message=api.EditPcgMaskData(m_MaskDataDraft).message;

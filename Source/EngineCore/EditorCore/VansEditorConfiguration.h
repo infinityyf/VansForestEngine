@@ -14,7 +14,12 @@ namespace VansGraphics
 struct VansEditorFontConfiguration
 {
 	float sizePixels = 0.0f;
+	float headingSizePixels = 0.0f;
+	float captionSizePixels = 0.0f;
+	float monospaceSizePixels = 0.0f;
 	std::vector<std::string> primaryCandidates;
+	std::vector<std::string> emphasisCandidates;
+	std::vector<std::string> monospaceCandidates;
 	std::vector<std::string> fallbackCandidates;
 };
 
@@ -40,7 +45,26 @@ struct VansEditorStyleConfiguration
 	float popupBorderSize = 0.0f;
 	float tabBorderSize = 0.0f;
 	std::array<float, 2> windowTitleAlign{};
-	std::array<float, 2> separatorTextAlign{};
+	float rowHeight = 0.0f;
+	float headerHeight = 0.0f;
+	float toolbarHeight = 0.0f;
+	float labelRatio = 0.0f;
+	float labelMinimum = 0.0f;
+	float labelMaximum = 0.0f;
+	float stackedPropertyWidth = 0.0f;
+	float hierarchyWidth = 0.0f;
+	float inspectorWidth = 0.0f;
+	float browserTreeWidth = 0.0f;
+	float assetTileWidth = 0.0f;
+	float assetTileHeight = 0.0f;
+	float assetIconSize = 0.0f;
+	float bottomPanelHeight = 0.0f;
+	std::array<float, 2> animationPreviewSize{};
+	float bindingListWidth = 0.0f;
+	float bindingColumnsMinimum = 0.0f;
+	float startupContentWidth = 0.0f;
+	float startupColumnsMinimum = 0.0f;
+	float startupPanelHeight = 0.0f;
 };
 
 struct VansEditorToolbarConfiguration

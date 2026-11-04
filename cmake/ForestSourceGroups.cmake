@@ -8,6 +8,7 @@ function(forest_collect_engine_sources)
         ${FOREST_EDITOR_CORE_SOURCES}
         ${FOREST_PACKAGING_CORE_SOURCES}
         ${FOREST_CONTRACT_TEST_SOURCES}
+        ${FOREST_PROFILER_DISABLED_TEST_SOURCES}
     )
     list(LENGTH manifest_sources manifest_source_count)
     list(REMOVE_DUPLICATES manifest_sources)
@@ -47,6 +48,7 @@ function(forest_collect_engine_sources)
     set(FOREST_PACKAGING_CORE_SOURCES ${FOREST_PACKAGING_CORE_SOURCES} PARENT_SCOPE)
     set(FOREST_RUNTIME_EXPORT_SOURCES ${FOREST_RUNTIME_EXPORT_SOURCES} PARENT_SCOPE)
     set(FOREST_CONTRACT_TEST_SOURCES ${FOREST_CONTRACT_TEST_SOURCES} PARENT_SCOPE)
+    set(FOREST_PROFILER_DISABLED_TEST_SOURCES ${FOREST_PROFILER_DISABLED_TEST_SOURCES} PARENT_SCOPE)
 endfunction()
 
 function(forest_apply_source_groups target_name)

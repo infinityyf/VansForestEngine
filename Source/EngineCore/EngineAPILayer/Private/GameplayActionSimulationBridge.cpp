@@ -24,47 +24,6 @@ namespace Vans::EditorAPI
 {
 namespace
 {
-const char* ActionState(VansActionInstanceState state)
-{
-	switch (state)
-	{
-	case VansActionInstanceState::Created: return "Created";
-	case VansActionInstanceState::Queued: return "Queued";
-	case VansActionInstanceState::Resolving: return "Resolving";
-	case VansActionInstanceState::BuildingContext: return "BuildingContext";
-	case VansActionInstanceState::Validating: return "Validating";
-	case VansActionInstanceState::Preparing: return "Preparing";
-	case VansActionInstanceState::Committing: return "Committing";
-	case VansActionInstanceState::Committed: return "Committed";
-	case VansActionInstanceState::Running: return "Running";
-	case VansActionInstanceState::Waiting: return "Waiting";
-	case VansActionInstanceState::Transitioning: return "Transitioning";
-	case VansActionInstanceState::Ending: return "Ending";
-	case VansActionInstanceState::Ended: return "Ended";
-	}
-	return "Unknown";
-}
-
-const char* ActionError(VansActionError error)
-{
-	return VansActionErrorCategoryName(error);
-}
-
-const char* EndReason(VansActionEndReason reason)
-{
-	switch (reason)
-	{
-	case VansActionEndReason::Completed: return "Completed";
-	case VansActionEndReason::Failed: return "Failed";
-	case VansActionEndReason::Cancelled: return "Cancelled";
-	case VansActionEndReason::Interrupted: return "Interrupted";
-	case VansActionEndReason::TimedOut: return "TimedOut";
-	case VansActionEndReason::CommitFailed: return "CommitFailed";
-	case VansActionEndReason::OwnerDestroyed: return "OwnerDestroyed";
-	}
-	return "Unknown";
-}
-
 std::string Handle(VansGenerationHandle handle)
 {
 	return handle ? std::to_string(handle.index) + ":" + std::to_string(handle.generation) : "None";
@@ -78,9 +37,9 @@ GAFDebugActionSnapshot ActionSnapshot(
 	result.handle = Handle(source.handle.value);
 	const auto definition = assets.Actions().Resolve(source.action);
 	result.actionId = definition ? definition->name : std::to_string(source.action.value);
-	result.state = ActionState(source.state);
-	result.endReason = EndReason(source.endReason);
-	result.error = ActionError(source.error);
+	result.state = Vans::VansActionInstanceStateName(source.state);
+	result.endReason = VansActionEndReasonName(source.endReason);
+	result.error = VansActionErrorCategoryName(source.error);
 	result.elapsedSeconds = source.elapsedSeconds;
 	result.correlationId = std::to_string(source.correlationId);
 	result.executor = source.executor.executor;
@@ -109,7 +68,7 @@ GAFDebugActionSnapshot ActionSnapshot(
 		result.recentEvents.push_back(std::to_string(event.sequence) + " " + event.stableName);
 	for (const auto& trace : source.trace)
 		result.trace.push_back(std::to_string(trace.elapsedSeconds) + " " +
-			ActionState(trace.state) + " " + trace.message);
+			Vans::VansActionInstanceStateName(trace.state) + " " + trace.message);
 	return result;
 }
 
@@ -220,7 +179,7 @@ GAFSimulationResult GameplayActionSimulationBridge::Simulate(
 	}
 	result.actionReference = request.actionReference;
 	if (result.actionReference.empty() && document.assetType == AssetType::ActionDefinition)
-		result.actionReference = ReadSerializedStringField(sourceDocument, "id");
+		result.actionReference = ReadSerializedStringField(sourceDocument, "actionId");
 	if (result.actionReference.empty())
 	{
 		result.message = "Select an Action reference when simulating a non-Action asset";
@@ -366,7 +325,7 @@ GAFSimulationResult GameplayActionSimulationBridge::Simulate(
 	activation.context = std::move(context);
 	const VansActionResult canActivate = host->CanActivate(activation.spec, activation.context);
 	result.canActivate = static_cast<bool>(canActivate);
-	result.error = ActionError(canActivate.error);
+	result.error = VansActionErrorCategoryName(canActivate.error);
 	result.reasonCode = canActivate.StableReasonCode();
 	result.message = canActivate.message;
 	result.disposition = result.canActivate ? "Allowed" : "Rejected";
@@ -378,7 +337,7 @@ GAFSimulationResult GameplayActionSimulationBridge::Simulate(
 		result.activated = static_cast<bool>(activated);
 		actionHandle = activated.action;
 		targetDataTransferred = static_cast<bool>(activated.action);
-		result.error = ActionError(activated.error);
+		result.error = VansActionErrorCategoryName(activated.error);
 		result.reasonCode = activated.StableReasonCode();
 		result.message = activated.message;
 		result.disposition = activated ?

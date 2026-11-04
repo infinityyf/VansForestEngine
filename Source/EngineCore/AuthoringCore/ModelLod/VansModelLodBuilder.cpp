@@ -7,12 +7,8 @@
 #include "../../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../../Util/VansFileFingerprint.h"
 #include <meshoptimizer.h>
-#include <assimp/Importer.hpp>
-#include <assimp/postprocess.h>
-#include <assimp/scene.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
-#include <functional>
 #include <sstream>
 #include <iomanip>
 #include <limits>
@@ -38,47 +34,21 @@ Json Describe(const VansModelLodAsset& result)
     for(const auto& level:result.levels){Json parts=Json::array();for(const auto& p:level.parts)
         parts.push_back({{"model",p.model.ToString()},{"material",p.material.ToString()},{"submesh",p.submesh},{"sourcePart",p.sourcePart},{"triangles",p.triangleCount},{"error",p.error}});
         levels.push_back({{"parts",parts}});}
-    return {{"buildKey",result.buildKey},{"centerRadius",result.centerRadius},{"levels",levels}};
+    return {{"buildKey",result.buildKey},{"centerRadius",result.centerRadius},{"sourceBounds",result.sourceBounds},{"rootRadiusXZ",result.rootRadiusXZ},{"levels",levels}};
 }
 VansModelLodAsset ReadResult(const Json& value)
 {
     VansModelLodAsset r;r.buildKey=value.at("buildKey");r.centerRadius=value.at("centerRadius").get<std::array<float,4>>();
+    r.sourceBounds=value.at("sourceBounds").get<std::array<float,6>>();r.rootRadiusXZ=value.at("rootRadiusXZ");
     for(const auto& l:value.at("levels")){VansModelLodLevel level;
         for(const auto& p:l.at("parts"))level.parts.push_back({Guid(p.at("model")),Guid(p.at("material")),p.at("submesh"),p.at("sourcePart"),p.at("triangles"),p.at("error")});
         r.levels.push_back(std::move(level));}return r;
 }
-bool ReadGeometry(const std::filesystem::path& path,float scale,int submesh,bool multiMesh,Part& part,std::string& error)
-{
-    Assimp::Importer importer;
-    const auto* scene=importer.ReadFile(path.string(),aiProcess_Triangulate|aiProcess_FlipUVs|aiProcess_GenSmoothNormals|
-        aiProcess_JoinIdenticalVertices|aiProcess_ImproveCacheLocality|aiProcess_SortByPType|aiProcess_ValidateDataStructure);
-    if(!scene || !scene->mRootNode){error=importer.GetErrorString();return false;}
-    if(scene->HasAnimations()){error="Model LOD currently requires a static model without animation.";return false;}
-    int ordinal=0;bool valid=true;
-    std::function<void(const aiNode*,aiMatrix4x4)> visit=[&](const aiNode* node,aiMatrix4x4 parent){
-        const auto transform=parent*node->mTransformation;aiMatrix3x3 normalTransform(transform);normalTransform.Inverse().Transpose();
-        for(unsigned m=0;m<node->mNumMeshes;++m){
-            if(multiMesh && node->mName.length==0)continue;const auto* mesh=scene->mMeshes[node->mMeshes[m]];
-            const int index=ordinal++;if(submesh>=0 && submesh!=index)continue;
-            if(mesh->HasBones()){valid=false;error="Skinned meshes cannot be passed to the static model LOD builder.";return;}
-            const uint32_t base=uint32_t(part.vertices.size());
-            for(unsigned i=0;i<mesh->mNumVertices;++i){
-                const auto p=(transform*mesh->mVertices[i])*scale;auto n=normalTransform*(mesh->HasNormals()?mesh->mNormals[i]:aiVector3D(0,1,0));n.NormalizeSafe();
-                const auto uv=mesh->HasTextureCoords(0)?mesh->mTextureCoords[0][i]:aiVector3D(0,0,0);
-                part.vertices.push_back({{p.x,p.y,p.z},{n.x,n.y,n.z},{uv.x,uv.y}});
-            }
-            for(unsigned f=0;f<mesh->mNumFaces;++f){const auto& face=mesh->mFaces[f];if(face.mNumIndices!=3)continue;
-                for(unsigned k=0;k<3;++k)part.indices.push_back(base+face.mIndices[k]);}
-        }
-        for(unsigned i=0;i<node->mNumChildren;++i)visit(node->mChildren[i],transform);
-    };visit(scene->mRootNode,aiMatrix4x4());
-    if(!valid)return false;
-    if(part.indices.empty()){error="Selected model part has no triangles.";return false;}return true;
-}
+
 }
 bool VansModelLodBuilder::Build(VansAssetDatabase& database,
     const std::vector<VansModelLodSourcePart>& sources,const VansModelLodSettings& settings,
-    VansModelLodBuildMode mode,VansModelLodAsset& result,std::string& error)
+    VansModelLodBuildMode mode,VansModelLodGeometryPurpose purpose,VansModelLodAsset& result,std::string& error)
 {
     error.clear();
     try {
@@ -91,7 +61,8 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
         if(sources.empty() || sources.size()>64 || !std::isfinite(settings.maximumError) || settings.maximumError<=0 || settings.maximumError>.25f || !validRatios) {error="Invalid model LOD ratios or error limit.";return false;}
         VansScopedIOContext io(VansIODomain::Authoring,"Authoring.BuildModelLod",true);
         const bool publish=mode==VansModelLodBuildMode::Publish;
-        Json fingerprint={{"compiler",VANS_MODEL_LOD_COMPILER_FINGERPRINT},{"ratios",settings.ratios},{"maximumError",settings.maximumError}};
+        Json fingerprint={{"compiler",VANS_MODEL_LOD_COMPILER_FINGERPRINT},{"ratios",settings.ratios},{"maximumError",settings.maximumError},
+            {"preserveVegetationWind",purpose==VansModelLodGeometryPurpose::VegetationWind}};
         std::vector<Part> parts(sources.size());std::vector<std::filesystem::path> paths;std::vector<float> scales;std::vector<bool> multiMeshes;std::vector<int> selections;
         std::vector<std::pair<std::filesystem::path,uint64_t>> inputs;
         const auto fileHash=[&](const std::filesystem::path& path){VansFileFingerprint f;if(!ComputeFileFingerprint(path,f,&error))throw std::runtime_error(error);return f.contentHash;};
@@ -110,22 +81,11 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
                 {"material",source.material.ToString()},{"submesh",source.submesh},{"alphaTest",source.alphaTest}};
             inputs.emplace_back(model->sourcePath,sourceHash["source"].get<uint64_t>());
             inputs.emplace_back(model->metaPath,sourceHash["meta"].get<uint64_t>());
-            if(model->sourcePath.extension()==".gltf") {
-                std::string jsonBytes;if(!VansFileStorage::ReadAllBytes(model->sourcePath,jsonBytes,error))return false;
-                const auto gltf=Json::parse(jsonBytes);
-                for(const auto& buffer:gltf.value("buffers",Json::array())) {
-                    std::string uri=buffer.value("uri",std::string{});
-                    if(uri.empty() || uri.rfind("data:",0)==0)continue;
-                    // 与 glTF 文件 URI 一致，解码相对路径中的百分号字符。
-                    std::string decoded;
-                    for(size_t c=0;c<uri.size();++c) {
-                        if(uri[c]=='%' && c+2<uri.size()) {decoded+=char(std::stoul(uri.substr(c+1,2),nullptr,16));c+=2;}
-                        else decoded+=uri[c];
-                    }
-                    const auto dependency=model->sourcePath.parent_path()/std::filesystem::u8path(decoded);
-                    const auto hash=fileHash(dependency);inputs.emplace_back(dependency,hash);
-                    sourceHash["buffers"].push_back({{"uri",uri},{"hash",hash}});
-                }
+            std::vector<std::filesystem::path> externalBuffers;
+            if(!GeometryExternalBuffers(model->sourcePath,externalBuffers,error))return false;
+            for(const auto& file:externalBuffers) {
+                const auto hash=fileHash(file);inputs.emplace_back(file,hash);
+                sourceHash["buffers"].push_back({{"uri",file.lexically_relative(model->sourcePath.parent_path()).generic_string()},{"hash",hash}});
             }
             fingerprint["parts"].push_back(std::move(sourceHash));
         }
@@ -146,11 +106,17 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
         if(cached)built=ReadResult(manifest.at("result"));
         else {
             glm::vec3 lo(std::numeric_limits<float>::max()),hi(-std::numeric_limits<float>::max());
+            float maximumDisplacement=0;
             for(size_t i=0;i<parts.size();++i){if(!ReadGeometry(paths[i],scales[i],selections[i],multiMeshes[i],parts[i],error))return false;
+                maximumDisplacement=std::max(maximumDisplacement,parts[i].maximumDisplacement);
+                if(purpose==VansModelLodGeometryPurpose::Static){parts[i].windBones.clear();parts[i].maximumDisplacement=0;}
                 for(const auto& v:parts[i].vertices){lo=glm::min(lo,v.position);hi=glm::max(hi,v.position);}}
             const glm::vec3 center=(lo+hi)*.5f;float radius=0;
             for(const auto& part:parts)for(const auto& v:part.vertices)radius=std::max(radius,glm::length(v.position-center));
-            radius*=1.04f;built.buildKey=key;built.centerRadius={center.x,center.y,center.z,radius};
+            radius=(radius+maximumDisplacement)*1.04f;built.buildKey=key;built.centerRadius={center.x,center.y,center.z,radius};
+            built.sourceBounds={lo.x,lo.y,lo.z,hi.x,hi.y,hi.z};
+            for(const auto& part:parts)for(const auto& vertex:part.vertices)
+                built.rootRadiusXZ=std::max(built.rootRadiusXZ,glm::length(glm::vec2(vertex.position.x,vertex.position.z)));
             VansStagedFileTransaction transaction;Json files=Json::array();
             const auto stage=[&](const std::string& name,const std::string& data){
                 if(publish){VansStagedFile file;if(!VansFileStorage::StageWriteBytes(directory/name,data,file,error))throw std::runtime_error(error);
@@ -164,16 +130,41 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
             };
             const Json modelSettings={{"loadMultiMesh",true},{"scaleFactor",1},{"generateTangents",true},{"buildRayTracingData",false},{"keepCpuMeshData",false}};
             for(size_t level=0;level<settings.ratios.size();++level){VansModelLodLevel lod;
-                for(size_t i=0;i<parts.size();++i){const auto& part=parts[i];std::vector<uint32_t> indices(part.indices.size());float errorValue=0;
-                    const float weights[]={.25f,.25f,.25f,.1f,.1f};
-                    size_t count=meshopt_simplifyWithAttributes(indices.data(),part.indices.data(),part.indices.size(),&part.vertices[0].position.x,part.vertices.size(),sizeof(Vertex),
-                        &part.vertices[0].normal.x,sizeof(Vertex),weights,5,nullptr,std::max(size_t(3),size_t(part.indices.size()*settings.ratios[level])/3*3),
-                        settings.maximumError,meshopt_SimplifyPrune,&errorValue);
-                    if(count<3)throw std::runtime_error("Simplification removed an entire model part.");indices.resize(count);
-                    meshopt_optimizeVertexCache(indices.data(),indices.data(),count,part.vertices.size());
-                    std::vector<Vertex> vertices(part.vertices.size());const size_t verticesUsed=meshopt_optimizeVertexFetch(vertices.data(),indices.data(),count,part.vertices.data(),part.vertices.size(),sizeof(Vertex));vertices.resize(verticesUsed);
-                    const auto id=resource("lod"+std::to_string(level+1)+"_part"+std::to_string(i)+".glb",EncodeGlb(vertices,indices),VansAssetType::Model,modelSettings);
-                    lod.parts.push_back({id,sources[i].material,0,uint32_t(i),uint32_t(count/3),errorValue});
+                for(size_t i=0;i<parts.size();++i) {
+                    const auto& part=parts[i];std::vector<Vertex> vertices;std::vector<uint32_t> indices;
+                    std::vector<SubmeshRange> meshes;float errorValue=0;
+                    for(const auto& sourceMesh:part.meshes) {
+                        const auto* sourceVertices=part.vertices.data()+sourceMesh.firstVertex;
+                        std::vector<uint32_t> localIndices(sourceMesh.indexCount),simplified(sourceMesh.indexCount);
+                        for(size_t j=0;j<localIndices.size();++j)localIndices[j]=part.indices[sourceMesh.firstIndex+j]-sourceMesh.firstVertex;
+                        const float weights[]={.25f,.25f,.25f,.1f,.1f};std::vector<unsigned char> locks;
+                        if(!part.windBones.empty()) {
+                            locks.resize(sourceMesh.vertexCount);
+                            for(size_t v=0;v<locks.size();++v)locks[v]=sourceVertices[v].wind.motion[2]>0.f&&sourceVertices[v].wind.mask[2]<=1.e-6f?1u:0u;
+                        }
+                        float meshError=0;
+                        // 断开叶卡的整组裁剪可能跨过最小非空几何约束；收紧误差后重新求解，
+                        // 不发布空子网格，也不把原网格作为运行时兼容表示。
+                        size_t count=0;
+                        for(unsigned attempt=0;attempt<=12 && count<3;++attempt) {
+                            const float errorLimit=attempt==12?0.f:std::ldexp(settings.maximumError,-int(attempt));
+                            count=meshopt_simplifyWithAttributes(simplified.data(),localIndices.data(),localIndices.size(),
+                                &sourceVertices[0].position.x,sourceMesh.vertexCount,sizeof(Vertex),&sourceVertices[0].normal.x,sizeof(Vertex),
+                                weights,5,locks.empty()?nullptr:locks.data(),std::max(size_t(3),size_t(localIndices.size()*settings.ratios[level])/3*3),
+                                errorLimit,meshopt_SimplifyPrune,&meshError);
+                        }
+                        if(count<3)throw std::runtime_error("Simplification removed an entire source submesh.");
+                        simplified.resize(count);meshopt_optimizeVertexCache(simplified.data(),simplified.data(),count,sourceMesh.vertexCount);
+                        std::vector<Vertex> compact(sourceMesh.vertexCount);
+                        const auto used=meshopt_optimizeVertexFetch(compact.data(),simplified.data(),count,sourceVertices,sourceMesh.vertexCount,sizeof(Vertex));
+                        const uint32_t vertexBase=uint32_t(vertices.size()),indexBase=uint32_t(indices.size());
+                        vertices.insert(vertices.end(),compact.begin(),compact.begin()+used);
+                        for(auto index:simplified)indices.push_back(vertexBase+index);
+                        meshes.push_back({vertexBase,uint32_t(used),indexBase,uint32_t(count)});errorValue=std::max(errorValue,meshError);
+                    }
+                    const auto id=resource("lod"+std::to_string(level+1)+"_part"+std::to_string(i)+".glb",
+                        EncodeGlb(vertices,indices,part.windBones,part.maximumDisplacement,meshes),VansAssetType::Model,modelSettings);
+                    lod.parts.push_back({id,sources[i].material,meshes.size()>1?-1:0,uint32_t(i),uint32_t(indices.size()/3),errorValue});
                 }built.levels.push_back(std::move(lod));
             }
             manifest={{"fingerprint",fingerprint},{"files",files},{"result",Describe(built)}};stage("build.json",manifest.dump(2));

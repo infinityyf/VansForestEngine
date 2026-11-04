@@ -32,6 +32,7 @@ void VansShaderManager::RegisterShader(VansShaderEntry entry)
     }
     it->second.pipelineDesc = BuildPipelineDesc(entry, entry.relativePath);
     it->second.entry = std::move(entry);
+    ++m_SourceRegistryRevision;
 }
 
 void VansShaderManager::RegisterGraphicsShader(const std::string& shaderName, VansShaderEntry entry)
@@ -97,6 +98,26 @@ VansShader* VansShaderManager::FindShader(const std::string& shaderName) const
 VansGraphicsShader* VansShaderManager::FindGraphicsShader(const std::string& shaderName) const
 {
     return dynamic_cast<VansGraphicsShader*>(FindShader(shaderName));
+}
+
+bool VansShaderManager::MatchesRegisteredVertexProgram(const VansShader& shader,
+    std::initializer_list<const char*> referenceNames) const
+{
+    const auto vertex = shader.m_ShaderModuleDataMap.find(VK_SHADER_STAGE_VERTEX_BIT);
+    if (vertex == shader.m_ShaderModuleDataMap.end() || vertex->second.m_ShaderSPIRVCode.empty())
+        return false;
+
+    for (const char* name : referenceNames)
+    {
+        const auto* referenceShader = FindGraphicsShader(name);
+        if (!referenceShader) continue;
+        if (referenceShader == &shader) return true;
+        const auto reference = referenceShader->m_ShaderModuleDataMap.find(VK_SHADER_STAGE_VERTEX_BIT);
+        if (reference != referenceShader->m_ShaderModuleDataMap.end() &&
+            reference->second.m_ShaderSPIRVCode == vertex->second.m_ShaderSPIRVCode)
+            return true;
+    }
+    return false;
 }
 
 VansComputeShader* VansShaderManager::FindComputeShader(const std::string& shaderName) const
@@ -203,6 +224,7 @@ bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::st
         ApplyGraphicsState(*graphics, record.pipelineDesc);
 
     record.shader = std::move(shader);
+    ++m_SourceRegistryRevision;
     record.status = VansShaderStatus::Valid;
     record.lastError.clear();
     return true;
@@ -382,13 +404,16 @@ bool VansShaderManager::ExportCookedShaderArtifacts(
 
 void VansShaderManager::ReleaseLoadedShaderAssets()
 {
+    bool changed = false;
     for (auto& pair : m_Shaders)
     {
         VansShaderRecord& record = pair.second;
+        changed = changed || record.shader != nullptr;
         record.shader.reset();
         record.status = VansShaderStatus::Unloaded;
         record.lastError.clear();
     }
+    if (changed) ++m_SourceRegistryRevision;
 }
 
 void VansShaderManager::Clear()
@@ -398,13 +423,15 @@ void VansShaderManager::Clear()
 		<< " misses=" << stats.misses
 		<< " compiles=" << stats.compiles
 		<< " failures=" << stats.compileFailures);
+    const bool changed = !m_Shaders.empty();
     m_Shaders.clear();
     m_MaterialPasses.clear();
+    if (changed) ++m_SourceRegistryRevision;
 }
 
 void VansShaderManager::RemoveUnpublishedShaderAtIdle(const std::string& shaderName)
 {
     VANS_ASSERT_RENDER_THREAD();
-    m_Shaders.erase(shaderName);
+    if (m_Shaders.erase(shaderName) != 0) ++m_SourceRegistryRevision;
 }
 }

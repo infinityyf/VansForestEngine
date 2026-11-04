@@ -104,6 +104,9 @@ namespace VansGraphics
 		static constexpr const char* FORWARD_OPAQUE_PRE_ATMOSPHERE = "forwardOpaquePreAtmosphere";
 
 		static constexpr const char* FORWARD_TRANSPARENT = "transparent";   // forward transparent
+		static constexpr const char* TRANSPARENCY_CAPTURE = "transparencyCapture";
+        static constexpr const char* HAIR_QUERY_CAPTURE = "hairQueryCapture";
+        static constexpr const char* HAIR_QUERY_CAPTURE_SKY = "hairQueryCaptureSky";
 
 
 		static constexpr const char* DEFERRED         = "deferred";         // deferred lighting resolve
@@ -116,6 +119,8 @@ namespace VansGraphics
 
 		static constexpr const char* HAIR_LIGHTING    = "hairLighting";
 		static constexpr const char* HAIR_LIGHTING_SKY = "hairLightingSky";
+        static constexpr const char* HAIR_LIGHTING_MEDIA = "hairLightingMedia";
+        static constexpr const char* HAIR_LIGHTING_MEDIA_SKY = "hairLightingMediaSky";
 
 		static constexpr const char* HAIR_COMPOSITE   = "hairComposite";
 
@@ -443,17 +448,9 @@ namespace VansGraphics
 
 
 
-		bool HasRuntimeRenderTexture(const std::string& name) const;
-
-
-
 		bool RemoveRuntimeRenderTexture(const std::string& name);
 
 
-
-
-
-		bool UnregisterRuntimeRenderTexture(const std::string& name);
 
 
 

@@ -17,6 +17,8 @@ namespace Vans::EditorAPI
 		virtual ApplyUpscalerSettingsResult ApplyUpscalerSettings(
 			const UpscalerSettingsSnapshot& settings) = 0;
 		virtual CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const = 0;
+		virtual TransparencySettingsSnapshot GetTransparencySettings() const = 0;
+		virtual ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) = 0;
         virtual ProjectRenderPassSettingsSnapshot GetProjectRenderPassSettings() const = 0;
         virtual ApplyProjectRenderPassSettingsResult ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) = 0;
 		virtual ApplyCommandRecordingSettingsResult SetCommandRecordingSettings(

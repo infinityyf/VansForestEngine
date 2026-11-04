@@ -1,7 +1,11 @@
 #pragma once
 #include "VansEditorSelectionService.h"
 
-namespace Vans::EditorAPI { class IEngineEditorAPI; }
+namespace Vans::EditorAPI
+{
+class IEngineEditorAPI;
+struct EditorSceneBounds;
+}
 namespace Vans
 {
 // 窗口之间只传递取景请求，不互相持有相机或窗口指针。

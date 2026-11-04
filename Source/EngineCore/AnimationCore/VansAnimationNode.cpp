@@ -2,8 +2,6 @@
 #include "MotionMatching/VansMotionMatching.h"
 #include "VansPoseMath.h"
 #include "../PhysicsCore/VansRagdollSystem.h"
-#include "../RenderCore/VansRenderNode.h"
-#include "../RenderCore/VulkanCore/VansMesh.h"
 #include "../RuntimeCore/VansCharacterMotion.h"
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include "../Util/VansLog.h"
@@ -19,7 +17,6 @@
 #include <cstring>
 #include <cmath>
 #include <unordered_map>
-#include <unordered_set>
 
 using namespace VansGraphics;
 
@@ -326,22 +323,6 @@ bool VansAnimationNode::ExchangeRetargetSourceController(
 }
 
 // ════════════════════════════════════════════════════════════════
-//  关联 RenderNode
-// ════════════════════════════════════════════════════════════════
-
-void VansAnimationNode::SetRenderNode(VansRenderNode* renderNode)
-{
-	m_RenderNodes = { renderNode };
-	RebuildNodeTransformBindings();
-}
-
-void VansAnimationNode::SetRenderNodes(const std::vector<VansRenderNode*>& nodes)
-{
-	m_RenderNodes = nodes;
-	RebuildNodeTransformBindings();
-}
-
-// ════════════════════════════════════════════════════════════════
 //  骨骼
 // ════════════════════════════════════════════════════════════════
 
@@ -406,7 +387,6 @@ bool VansAnimationNode::ExchangeController(
 	m_Controller = std::move(controller);
 	VANS_LOG("[VansAnimationNode] " << m_Name << ": controller '"
 		<< m_Controller->GetName() << "' bound");
-	RebuildNodeTransformBindings();
 	return true;
 }
 
@@ -414,7 +394,7 @@ bool VansAnimationNode::ExchangeController(
 //  播放控制（委托给 Controller）
 // ════════════════════════════════════════════════════════════════
 
-void VansAnimationNode::Play(VansAnimationEvaluationPurpose purpose)
+void VansAnimationNode::Play(VansAnimationFrameContext context)
 {
 	if (m_Controller)
 	{
@@ -423,11 +403,14 @@ void VansAnimationNode::Play(VansAnimationEvaluationPurpose purpose)
 	if (m_RetargetEnabled && m_SourceController)
 		m_SourceController->Play();
 	if (m_Controller)
-		Update({ purpose, 0.0f });
+	{
+		context.deltaTime = 0.0f;
+		Update(context);
+	}
 }
 
 void VansAnimationNode::Play(
-	const std::string& stateName, VansAnimationEvaluationPurpose purpose)
+	const std::string& stateName, VansAnimationFrameContext context)
 {
 	if (m_Controller)
 	{
@@ -436,7 +419,10 @@ void VansAnimationNode::Play(
 	if (m_RetargetEnabled && m_SourceController)
 		m_SourceController->Play(stateName);
 	if (m_Controller)
-		Update({ purpose, 0.0f });
+	{
+		context.deltaTime = 0.0f;
+		Update(context);
+	}
 }
 
 void VansAnimationNode::Pause()
@@ -856,60 +842,6 @@ void VansAnimationNode::ClearBoneOverride(const std::string& boneName)
 //  每帧更新
 // ════════════════════════════════════════════════════════════════
 
-void VansAnimationNode::RebuildNodeTransformBindings()
-{
-	m_NodeTransformBindings.clear();
-	if (!m_Controller || m_RenderNodes.empty())
-		return;
-
-	std::unordered_set<std::string> animatedPaths;
-	std::unordered_set<std::string> animatedNames;
-	for (const auto& [clipName, clip] : m_Controller->GetClipsMap())
-	{
-		for (const NodeTransformChannel& channel : clip.nodeTransformChannels)
-		{
-			if (!channel.nodePath.empty())
-				animatedPaths.insert(channel.nodePath);
-			if (!channel.nodeName.empty())
-				animatedNames.insert(channel.nodeName);
-		}
-	}
-	if (animatedPaths.empty() && animatedNames.empty())
-		return;
-
-	for (VansRenderNode* renderNode : m_RenderNodes)
-	{
-		if (!renderNode || renderNode->m_TransformID == UINT32_MAX)
-			continue;
-
-		const VansMesh* mesh = renderNode->m_Mesh;
-		const std::string nodePath = mesh ? mesh->m_SourceNodePath : std::string();
-		const std::string nodeName = mesh ? mesh->m_SourceNodeName : std::string();
-		const bool matchesPath = !nodePath.empty() && animatedPaths.count(nodePath) > 0;
-		const bool matchesName = !nodeName.empty() && animatedNames.count(nodeName) > 0;
-		if (!matchesPath && !matchesName)
-			continue;
-
-		NodeTransformBinding binding;
-		binding.nodeName = nodeName;
-		binding.nodePath = nodePath;
-		binding.transformID = renderNode->m_TransformID;
-		binding.renderNode = renderNode;
-		m_NodeTransformBindings.push_back(binding);
-
-		renderNode->m_HasSkeletonBone = false;
-		renderNode->m_AnimationEnabled = false;
-		renderNode->m_VertexDeformationState = VansVertexDeformationState{};
-		renderNode->MarkAnimationDescriptorDirty();
-	}
-
-	if (!m_NodeTransformBindings.empty())
-	{
-		VANS_LOG("[VansAnimationNode] " << m_Name << ": bound "
-			<< m_NodeTransformBindings.size() << " node transform channel(s)");
-	}
-}
-
 void VansAnimationNode::ApplySampledNodeTransforms()
 {
 	if (!m_Controller || m_NodeTransformBindings.empty())
@@ -925,7 +857,7 @@ void VansAnimationNode::ApplySampledNodeTransforms()
 		? Vans::VansTransformStore::Read(m_TransformID).GetModelMatrix()
 		: glm::mat4(1.0f);
 
-	for (const NodeTransformBinding& binding : m_NodeTransformBindings)
+	for (const VansAnimationNodeTransformBinding& binding : m_NodeTransformBindings)
 	{
 		const SampledNodeTransform* sampled = nullptr;
 		for (const SampledNodeTransform& candidate : sampledTransforms)
@@ -1057,7 +989,7 @@ void VansAnimationNode::PrepareAnimationFrame(
 			targetInput.approachDirectionWorld = sourceInput.approachDirectionWorld;
 			targetInput.contacts = sourceInput.contacts;
 			m_Controller->SetAnimationExternalInput(std::move(targetInput));
-			if (m_RetargetDesc.debugDraw && !m_RetargetPoseAuditLogged)
+			if (NeedsRetargetPoseAudit())
 			{
 				const glm::mat4* auditOwnerWorld = nullptr;
 				glm::mat4 ownerWorldForAudit(1.0f);
@@ -1067,20 +999,13 @@ void VansAnimationNode::PrepareAnimationFrame(
 					auditOwnerWorld = &ownerWorldForAudit;
 				}
 
-				int enabledRenderNodes = 0;
-				for (const auto* renderNode : m_RenderNodes)
-				{
-					if (renderNode && renderNode->IsEnabled())
-						++enabledRenderNodes;
-				}
-
 				LogRetargetPoseAudit(
 					m_Name,
 					m_Skeleton,
 					targetModelTransforms,
 					auditOwnerWorld,
-					static_cast<int>(m_RenderNodes.size()),
-					enabledRenderNodes);
+					context.retargetAuditRenderNodeCount,
+					context.retargetAuditEnabledRenderNodeCount);
 				m_RetargetPoseAuditLogged = true;
 			}
 			m_ForwardedTargetEventCount=0;m_TargetOverlayEventsPrepared=false;

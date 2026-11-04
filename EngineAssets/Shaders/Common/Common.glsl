@@ -261,7 +261,6 @@ float RadicalInverse_VdC(uint bits)
 struct RayTracePayload
 {
     float hitDistance;
-    uint geometryOnly;
     vec4 normalHit;
     vec4 albedoRoughness;
     vec4 emissiveRadiance;
@@ -485,9 +484,10 @@ HiZTraceResult TraceHiZ_UV_Bounded(
     vec3 startWS,
     vec3 dirWS,
     float maxDistWorld,
-    float traceStride,           // 保留接口但当前未使用
+    float traceStride,           // 从已偏移原点跳过的 mip0 像素数
     float thicknessThreshold,    // 米，命中点前后允许的深度误差
-    int iterationBudget
+    int iterationBudget,
+    float cellBoundaryAdvance     // mip0 像素；仅为跨过浮点 cell 边界
 ) {
     dirWS = normalize(dirWS);
 
@@ -559,10 +559,11 @@ HiZTraceResult TraceHiZ_UV_Bounded(
     float invZ1 = 1.0 / max(endSS.z, 1e-6);
     float invZDelta = invZ1 - invZ0;
 
-    // 起始 t：跳过 1~traceStride 个 mip0 像素以避免自相交。
-    float t = max(traceStride, 1.0) / maxPixelExtent;
-    // 低角度射线对 t 偏移非常敏感，较大的 epsilon 会周期性跳过细小 cell，表现为横向条纹。
-    float tEpsilon = 0.05 / maxPixelExtent;
+    // 原点的法线偏移已由调用方处理；强制跳过整像素会漏掉近场遮挡。
+    // SSR/接触阴影仍显式传入 1；SSGI 可从实际偏移原点开始。
+    float t = max(traceStride, 0.0) / maxPixelExtent;
+    // cell 前进量由消费者明确指定，不能把宽度误差当作真实空隙。
+    float tEpsilon = cellBoundaryAdvance / maxPixelExtent;
 
     int mipLevel = 0;
     const int kMaxIterations = 512;
@@ -669,7 +670,8 @@ HiZTraceResult TraceHiZ_UV(
         maxDistWorld,
         traceStride,
         thicknessThreshold,
-        512);
+        512,
+        0.05);
 }
 
 // --- 新增：ReSTIR 蓄水池 Buffer ---

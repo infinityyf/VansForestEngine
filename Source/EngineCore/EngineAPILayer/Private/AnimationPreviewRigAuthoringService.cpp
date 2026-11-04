@@ -62,8 +62,7 @@ namespace Vans::EditorAPI
 			result.available = true;
 			result.space = space;
 			result.position = ToDTO(transform.position);
-			result.rotationDegrees = ToDTO(
-				glm::degrees(glm::eulerAngles(transform.rotation)));
+            result.rotation={transform.rotation.x,transform.rotation.y,transform.rotation.z,transform.rotation.w};
 			result.scale = ToDTO(transform.scale);
 			return result;
 		}
@@ -74,21 +73,21 @@ namespace Vans::EditorAPI
 			std::string& error)
 		{
 			const glm::vec3 position = ToNative(snapshot.position);
-			const glm::vec3 rotationDegrees = ToNative(snapshot.rotationDegrees);
+            const glm::quat rotation(snapshot.rotation.w,snapshot.rotation.x,snapshot.rotation.y,snapshot.rotation.z);
 			const glm::vec3 scale = ToNative(snapshot.scale);
 			auto finite = [](const glm::vec3& value)
 			{
 				return std::isfinite(value.x) && std::isfinite(value.y)
 					&& std::isfinite(value.z);
 			};
-			if (!finite(position) || !finite(rotationDegrees) || !finite(scale))
+            if (!finite(position) || !IsUnitQuaternion(snapshot.rotation) || !finite(scale))
 			{
 				error = "Transform contains a non-finite value";
 				return false;
 			}
 			VansLocalTransform transform;
 			transform.position = position;
-			transform.rotation = glm::quat(glm::radians(rotationDegrees));
+            transform.rotation=rotation;
 			transform.scale = scale;
 			matrix = transform.ToMatrix();
 			return true;

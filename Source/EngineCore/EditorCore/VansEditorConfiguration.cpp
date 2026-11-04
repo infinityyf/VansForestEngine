@@ -146,9 +146,15 @@ bool VansEditorConfiguration::Decode(
 
 	VansEditorConfiguration next;
 	const Json& fonts = root["fonts"];
-	if (!RequireExactFields(fonts, { "sizePixels", "primaryCandidates", "fallbackCandidates" }, "fonts", error) ||
+	if (!RequireExactFields(fonts, { "sizePixels", "headingSizePixels", "captionSizePixels", "monospaceSizePixels",
+		"primaryCandidates", "emphasisCandidates", "monospaceCandidates", "fallbackCandidates" }, "fonts", error) ||
 		!ReadFiniteFloat(fonts, "sizePixels", next.fonts.sizePixels, "fonts", error, true) ||
+		!ReadFiniteFloat(fonts, "headingSizePixels", next.fonts.headingSizePixels, "fonts", error, true) ||
+		!ReadFiniteFloat(fonts, "captionSizePixels", next.fonts.captionSizePixels, "fonts", error, true) ||
+		!ReadFiniteFloat(fonts, "monospaceSizePixels", next.fonts.monospaceSizePixels, "fonts", error, true) ||
 		!ReadFontCandidates(fonts, "primaryCandidates", next.fonts.primaryCandidates, error) ||
+		!ReadFontCandidates(fonts, "emphasisCandidates", next.fonts.emphasisCandidates, error) ||
+		!ReadFontCandidates(fonts, "monospaceCandidates", next.fonts.monospaceCandidates, error) ||
 		!ReadFontCandidates(fonts, "fallbackCandidates", next.fonts.fallbackCandidates, error))
 		return false;
 
@@ -159,7 +165,11 @@ bool VansEditorConfiguration::Decode(
 		"framePadding", "itemSpacing", "itemInnerSpacing", "indentSpacing",
 		"scrollbarSize", "grabMinSize", "windowBorderSize", "childBorderSize",
 		"frameBorderSize", "popupBorderSize", "tabBorderSize", "windowTitleAlign",
-		"separatorTextAlign" }, "style", error) ||
+		"rowHeight", "headerHeight", "toolbarHeight", "labelRatio",
+		"labelMinimum", "labelMaximum", "stackedPropertyWidth", "hierarchyWidth", "inspectorWidth",
+		"browserTreeWidth", "assetTileWidth", "assetTileHeight", "assetIconSize", "bottomPanelHeight",
+		"animationPreviewSize", "bindingListWidth", "bindingColumnsMinimum",
+		"startupContentWidth", "startupColumnsMinimum", "startupPanelHeight" }, "style", error) ||
 		!ReadFiniteFloat(style, "windowRounding", next.style.windowRounding, "style", error) ||
 		!ReadFiniteFloat(style, "childRounding", next.style.childRounding, "style", error) ||
 		!ReadFiniteFloat(style, "frameRounding", next.style.frameRounding, "style", error) ||
@@ -179,9 +189,34 @@ bool VansEditorConfiguration::Decode(
 		!ReadFiniteFloat(style, "frameBorderSize", next.style.frameBorderSize, "style", error) ||
 		!ReadFiniteFloat(style, "popupBorderSize", next.style.popupBorderSize, "style", error) ||
 		!ReadFiniteFloat(style, "tabBorderSize", next.style.tabBorderSize, "style", error) ||
-		!ReadVector2(style, "windowTitleAlign", next.style.windowTitleAlign, "style", error) ||
-		!ReadVector2(style, "separatorTextAlign", next.style.separatorTextAlign, "style", error))
+		!ReadVector2(style, "windowTitleAlign", next.style.windowTitleAlign, "style", error))
 		return false;
+	for (const auto& field : {
+		std::pair<const char*, float*>{"rowHeight", &next.style.rowHeight},
+		{"headerHeight", &next.style.headerHeight}, {"toolbarHeight", &next.style.toolbarHeight},
+		{"labelRatio", &next.style.labelRatio}, {"labelMinimum", &next.style.labelMinimum},
+		{"labelMaximum", &next.style.labelMaximum}, {"stackedPropertyWidth", &next.style.stackedPropertyWidth},
+		{"hierarchyWidth", &next.style.hierarchyWidth}, {"inspectorWidth", &next.style.inspectorWidth},
+		{"browserTreeWidth", &next.style.browserTreeWidth}, {"assetTileWidth", &next.style.assetTileWidth},
+		{"assetTileHeight", &next.style.assetTileHeight}, {"assetIconSize", &next.style.assetIconSize},
+		{"bottomPanelHeight", &next.style.bottomPanelHeight},
+		{"bindingListWidth", &next.style.bindingListWidth}, {"bindingColumnsMinimum", &next.style.bindingColumnsMinimum},
+		{"startupContentWidth", &next.style.startupContentWidth}, {"startupColumnsMinimum", &next.style.startupColumnsMinimum},
+		{"startupPanelHeight", &next.style.startupPanelHeight}})
+		if (!ReadFiniteFloat(style, field.first, *field.second, "style", error, true)) return false;
+	if (!ReadVector2(style, "animationPreviewSize", next.style.animationPreviewSize, "style", error) ||
+		next.style.animationPreviewSize[0] <= 0.0f || next.style.animationPreviewSize[1] <= 0.0f)
+	{
+		if (error.empty()) error = "style.animationPreviewSize must be positive";
+		return false;
+	}
+	if (next.style.startupColumnsMinimum > next.style.startupContentWidth ||
+		next.style.labelRatio >= 1.0f || next.style.labelMinimum > next.style.labelMaximum ||
+		next.style.assetIconSize > next.style.assetTileWidth || next.style.assetIconSize > next.style.assetTileHeight)
+	{
+		error = "style label range, ratio, asset tile or startup dimensions are invalid";
+		return false;
+	}
 
 	const Json& toolbar = root["toolbar"];
 	if (!RequireExactFields(toolbar, { "buttonWidth", "buttonHeight", "buttonSpacing" }, "toolbar", error) ||

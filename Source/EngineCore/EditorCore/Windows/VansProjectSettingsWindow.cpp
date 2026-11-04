@@ -1,4 +1,7 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "VansProjectSettingsWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IGAFEditorAPI.h"
 #include "../../EngineAPILayer/Public/IProjectEditorAPI.h"
 #include "../../EngineAPILayer/Public/IRenderEditorAPI.h"
@@ -48,9 +51,9 @@ namespace
 			return;
 
 		if (result.success)
-			ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f), "%s", result.message.c_str());
+			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Success), "%s", result.message.c_str());
 		else
-			ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.40f, 1.0f), "%s", result.message.c_str());
+			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", result.message.c_str());
 	}
 
 	bool DrawStringList(const char* id, std::vector<std::string>& values, const char* newValue)
@@ -138,7 +141,7 @@ void VansProjectSettingsWindow::DrawGAFSettings(
 {
 	if (!m_GAFConfiguration.available)
 	{
-		ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.40f, 1.0f), "%s",
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s",
 			m_GAFConfiguration.message.c_str());
 		if (ImGui::Button("Reload")) ReloadGAF(editorAPI, m_GAFProjectRoot);
 		return;
@@ -160,10 +163,10 @@ void VansProjectSettingsWindow::DrawGAFSettings(
 	if (ImGui::Button("Reload GAF Configuration")) ReloadGAF(editorAPI, m_GAFProjectRoot);
 	if (!m_GAFResult.message.empty())
 		ImGui::TextColored(m_GAFResult.success
-			? ImVec4(0.45f, 0.85f, 0.55f, 1.0f)
-			: ImVec4(0.95f, 0.45f, 0.40f, 1.0f), "%s", m_GAFResult.message.c_str());
+			? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success)
+			: VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error), "%s", m_GAFResult.message.c_str());
 	ImGui::TextDisabled("%s", m_GAFConfiguration.settingsDirectory.c_str());
-	ImGui::Separator();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 
 	if (!ImGui::BeginTabBar("GAFProjectConfigurationTabs")) return;
 	if (ImGui::BeginTabItem("Runtime"))
@@ -176,12 +179,12 @@ void VansProjectSettingsWindow::DrawGAFSettings(
 		ImGui::SetNextItemWidth(-1.0f);
 		if (ImGui::InputText("Template Directory", directory, sizeof(directory)))
 			m_GAFConfiguration.templateDirectory = directory;
-		ImGui::SeparatorText("Performance Budgets");
+		VansEditorWidgets::GroupHeader("Performance Budgets");
 		const auto budget = [](const char* label, std::uint32_t& value)
 		{
 			const std::uint32_t step = 1;
 			ImGui::SetNextItemWidth(180.0f);
-			if (ImGui::InputScalar(label, ImGuiDataType_U32, &value, &step) && value == 0) value = 1;
+			if (VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::InputScalar(label, ImGuiDataType_U32, &value, &step); }) && value == 0) value = 1;
 		};
 		budget("Active Actions Per Host", m_GAFConfiguration.performance.maximumActiveActionsPerHost);
 		budget("Tasks Per Action", m_GAFConfiguration.performance.maximumTasksPerAction);
@@ -199,33 +202,33 @@ void VansProjectSettingsWindow::DrawGAFSettings(
 		budget("Effect Pulses Per Tick",
 			m_GAFConfiguration.performance.maximumEffectPulsesPerTick);
 		budget("Payload Bytes", m_GAFConfiguration.performance.maximumPayloadBytes);
-		ImGui::SeparatorText("Default Tag Roots");
+		VansEditorWidgets::GroupHeader("Default Tag Roots");
 		DrawStringList("TagRoots", m_GAFConfiguration.defaultTagRoots, "Gameplay");
 		ImGui::EndTabItem();
 	}
 	if (ImGui::BeginTabItem("Registries"))
 	{
-		ImGui::SeparatorText("Node Types");
+		VansEditorWidgets::GroupHeader("Node Types");
 		DrawStringList("NodeTypes", m_GAFConfiguration.allowedNodeTypes, "Action.Graph.NewNode");
-		ImGui::SeparatorText("Modules");
+		VansEditorWidgets::GroupHeader("Modules");
 		DrawStringList("Modules", m_GAFConfiguration.allowedModules, "Project.Module");
-		ImGui::SeparatorText("Capabilities");
+		VansEditorWidgets::GroupHeader("Capabilities");
 		DrawStringList("Capabilities", m_GAFConfiguration.allowedCapabilities, "Project.Capability");
-		ImGui::SeparatorText("Policies");
+		VansEditorWidgets::GroupHeader("Policies");
 		DrawStringList("Policies", m_GAFConfiguration.allowedPolicies, "Core.Policy");
-		ImGui::SeparatorText("Guards");
+		VansEditorWidgets::GroupHeader("Guards");
 		DrawStringList("Guards", m_GAFConfiguration.allowedGuards, "Project.Guard");
-		ImGui::SeparatorText("Drivers");
+		VansEditorWidgets::GroupHeader("Drivers");
 		DrawStringList("Drivers", m_GAFConfiguration.allowedDrivers, "Project.Driver");
-		ImGui::SeparatorText("Signals");
+		VansEditorWidgets::GroupHeader("Signals");
 		DrawStringList("Signals", m_GAFConfiguration.allowedSignals, "Project.Signal");
-		ImGui::SeparatorText("Value Types");
+		VansEditorWidgets::GroupHeader("Value Types");
 		DrawStringList("ValueTypes", m_GAFConfiguration.allowedValueTypes, "Project.Value");
 		ImGui::EndTabItem();
 	}
 	if (ImGui::BeginTabItem("Validation"))
 	{
-		ImGui::SeparatorText("Severity Overrides");
+		VansEditorWidgets::GroupHeader("Severity Overrides");
 		for (std::size_t index = 0; index < m_GAFConfiguration.severityOverrides.size();)
 		{
 			auto& entry = m_GAFConfiguration.severityOverrides[index];
@@ -254,11 +257,11 @@ void VansProjectSettingsWindow::DrawGAFSettings(
 		}
 		if (ImGui::SmallButton("+##Severity"))
 			m_GAFConfiguration.severityOverrides.push_back({ "GAF-NEW-RULE", "Warning" });
-		ImGui::SeparatorText("Save Blocking Codes");
+		VansEditorWidgets::GroupHeader("Save Blocking Codes");
 		DrawStringList("SaveCodes", m_GAFConfiguration.saveBlockingCodes, "GAF-NEW-SAVE-RULE");
-		ImGui::SeparatorText("Cook Blocking Codes");
+		VansEditorWidgets::GroupHeader("Cook Blocking Codes");
 		DrawStringList("CookCodes", m_GAFConfiguration.cookBlockingCodes, "GAF-NEW-COOK-RULE");
-		ImGui::SeparatorText("CI Blocking Codes");
+		VansEditorWidgets::GroupHeader("CI Blocking Codes");
 		DrawStringList("CICodes", m_GAFConfiguration.ciBlockingCodes, "GAF-NEW-CI-RULE");
 		ImGui::EndTabItem();
 	}
@@ -314,7 +317,7 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 	static std::array<char, 260> s_RenderSettings{};
 	static std::array<char, 260> s_PhysicsSettings{};
 	static std::array<char, 260> s_CollisionLayers{};
-	static Vans::EditorAPI::VansProjectPhysicsTiming s_PhysicsTiming;
+	static VansEngine::VansPhysicsTiming s_PhysicsTiming;
 	static Vans::EditorAPI::ProjectConfigEditResult s_LastEditResult;
 
 	if (s_LastProjectRoot != snapshot.projectRootPath)
@@ -340,7 +343,7 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		? "Unsaved project configuration changes"
 		: "Project configuration is saved");
 	DrawEditResult(s_LastEditResult);
-	ImGui::Separator();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 
 	if (ImGui::BeginTabBar("ProjectSettingsTabs"))
 	{
@@ -349,7 +352,7 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			ImGui::Text("Name: %s", snapshot.projectName.c_str());
 			ImGui::Text("Root: %s", snapshot.projectRootPath.c_str());
 			ImGui::Text("Engine: %s", snapshot.engineVersion.c_str());
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 
 			ImGui::SetNextItemWidth(-1.0f);
 			ImGui::InputText("Default Scene", s_DefaultScene.data(), s_DefaultScene.size());
@@ -442,12 +445,12 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 				m_UpscalerEdit.desiredBackend == Vans::EditorAPI::UpscalerBackend::FSR;
 			ImGui::BeginDisabled(!fsrSelected);
 			ImGui::SetNextItemWidth(180.0f);
-			if (ImGui::SliderFloat(
+			if (VansGraphics::VansEditorWidgets::PropertyRow("FSR RCAS Sharpness", [&] { return ImGui::SliderFloat(
 				"FSR RCAS Sharpness",
 				&m_UpscalerEdit.fsrSharpness,
 				0.0f,
 				1.0f,
-				"%.2f"))
+				"%.2f"); }))
 			{
 				m_UpscalerEditDirty = true;
 			}
@@ -460,7 +463,7 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 				static_cast<int>(m_UpscalerEdit.outputHeight)
 			};
 			ImGui::SetNextItemWidth(180.0f);
-			if (ImGui::InputInt2("Final Output Resolution", outputResolution))
+			if (VansGraphics::VansEditorWidgets::PropertyRow("Final Output Resolution", [&] { return ImGui::InputInt2("Final Output Resolution", outputResolution); }))
 			{
 				m_UpscalerEdit.outputWidth = static_cast<std::uint32_t>(
 					std::max(outputResolution[0], 0));
@@ -491,8 +494,8 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			{
 				ImGui::TextColored(
 					m_UpscalerApplySucceeded
-						? ImVec4(0.45f, 0.85f, 0.55f, 1.0f)
-						: ImVec4(0.95f, 0.45f, 0.40f, 1.0f),
+						? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success)
+						: VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error),
 					"%s",
 					m_UpscalerApplyMessage.c_str());
 			}
@@ -540,7 +543,7 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 				ImGui::TextWrapped("Availability: %s", capability.unavailableReason.c_str());
 			}
 
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			Vans::EditorAPI::CommandRecordingSettingsSnapshot commandRecording =
 				renderAPI.GetCommandRecordingSettings();
 			const auto applyCommandRecording = [this, &renderAPI](
@@ -558,7 +561,7 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			}
 			int framesInFlight = static_cast<int>(commandRecording.framesInFlight);
 			ImGui::SetNextItemWidth(120.0f);
-			if (ImGui::SliderInt("Frames In Flight", &framesInFlight, 1, 2))
+			if (VansGraphics::VansEditorWidgets::PropertyRow("Frames In Flight", [&] { return ImGui::SliderInt("Frames In Flight", &framesInFlight, 1, 2); }))
 			{
 				commandRecording.framesInFlight = static_cast<std::uint32_t>(framesInFlight);
 				applyCommandRecording(commandRecording);
@@ -576,8 +579,8 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			if (!m_CommandRecordingApplyMessage.empty())
 				ImGui::TextColored(
 					m_CommandRecordingApplySucceeded
-						? ImVec4(0.45f, 0.85f, 0.55f, 1.0f)
-						: ImVec4(0.95f, 0.45f, 0.40f, 1.0f),
+						? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success)
+						: VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error),
 					"%s", m_CommandRecordingApplyMessage.c_str());
 			ImGui::TextDisabled(
 				commandRecording.asyncComputeEnabled
@@ -588,6 +591,40 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 							? "设备没有独立 Compute Queue，已自动使用兼容渲染路径。"
 							: "设备没有独立 Compute Queue。")));
 			ImGui::TextDisabled("共享 GPU 资源会在上一帧退役后复用。");
+			VansGraphics::VansEditorWidgets::TaskSpacing();
+			ImGui::TextUnformatted("Transparency");
+			const auto liveTransparency = renderAPI.GetTransparencySettings();
+			const auto transparencyProjectRoot = projectAPI.GetProjectRootPath();
+			if (!m_TransparencyEditInitialized || m_TransparencyProjectRoot != transparencyProjectRoot)
+			{
+				m_TransparencyEdit = liveTransparency;
+				m_TransparencyProjectRoot = transparencyProjectRoot;
+				m_TransparencyEditInitialized = true;
+				m_TransparencyApplyMessage.clear();
+			}
+			ImGui::BeginDisabled(!liveTransparency.available);
+			ImGui::Checkbox("Unified Transparency", &m_TransparencyEdit.enabled);
+			ImGui::SetNextItemWidth(180.0f);
+			ImGui::InputScalar("Capture Budget (MiB)", ImGuiDataType_U32, &m_TransparencyEdit.captureBudgetMiB);
+			ImGui::TextDisabled("Budget includes all frames in flight.");
+			if (ImGui::Button("Apply Transparency Settings"))
+			{
+				const auto result = renderAPI.ApplyTransparencySettings(m_TransparencyEdit);
+				m_TransparencyApplySucceeded = result.accepted;
+				m_TransparencyApplyMessage = result.message;
+			}
+			ImGui::SameLine();
+			if (ImGui::Button("Reload Transparency Settings"))
+			{
+				m_TransparencyEdit = liveTransparency;
+				m_TransparencyApplyMessage.clear();
+			}
+			ImGui::EndDisabled();
+			ImGui::TextDisabled("Applied: %s, %u MiB", liveTransparency.enabled ? "Enabled" : "Disabled", liveTransparency.captureBudgetMiB);
+			if (!m_TransparencyApplyMessage.empty())
+				ImGui::TextColored(m_TransparencyApplySucceeded
+					? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success)
+					: VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error), "%s", m_TransparencyApplyMessage.c_str());
 			ImGui::EndTabItem();
 		}
 
@@ -609,7 +646,7 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
             ImGui::SameLine();
             if(ImGui::Button("Reload Pass List")){m_ProjectPassGuids=state.assetGuids;m_ProjectPassApplyMessage.clear();}
             ImGui::EndDisabled();
-            if(!m_ProjectPassApplyMessage.empty())ImGui::TextColored(m_ProjectPassApplySucceeded?ImVec4(.45f,.85f,.55f,1):ImVec4(.95f,.45f,.4f,1),"%s",m_ProjectPassApplyMessage.c_str());
+            if(!m_ProjectPassApplyMessage.empty())ImGui::TextColored(m_ProjectPassApplySucceeded?VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success):VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error),"%s",m_ProjectPassApplyMessage.c_str());
             ImGui::Text("%u passes | %u drawn instances | generation %llu | %.2f MiB payload",state.passCount,state.draws,
                 static_cast<unsigned long long>(state.generation),state.allocatedBytes/(1024.0*1024.0));
             if(!state.runtimeError.empty())ImGui::TextWrapped("%s",state.runtimeError.c_str());
@@ -638,22 +675,22 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		if (ImGui::BeginTabItem("Physics"))
 		{
 			ImGui::SetNextItemWidth(160.0f);
-			ImGui::InputFloat("Fixed Timestep", &s_PhysicsTiming.fixedTimeStep, 0.001f, 0.008333f, "%.6f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Fixed Timestep", [&] { return ImGui::InputFloat("Fixed Timestep", &s_PhysicsTiming.fixedTimeStep, 0.001f, 0.008333f, "%.6f"); });
 			const float simulationHz = s_PhysicsTiming.fixedTimeStep > 0.0f
 				? 1.0f / s_PhysicsTiming.fixedTimeStep : 0.0f;
 			ImGui::TextDisabled("%.2f Hz", simulationHz);
 			ImGui::SetNextItemWidth(160.0f);
-			ImGui::InputScalar("Maximum Substeps", ImGuiDataType_U32,
-				&s_PhysicsTiming.maximumSubsteps);
+			VansGraphics::VansEditorWidgets::PropertyRow("Maximum Substeps", [&] { return ImGui::InputScalar("Maximum Substeps", ImGuiDataType_U32,
+				&s_PhysicsTiming.maximumSubsteps); });
 			ImGui::TextDisabled("Maximum catch-up window: %.2f ms",
 				1000.0f * s_PhysicsTiming.fixedTimeStep *
 				static_cast<float>(s_PhysicsTiming.maximumSubsteps));
 			ImGui::SetNextItemWidth(160.0f);
-			ImGui::InputFloat("Cloth Frame Time", &s_PhysicsTiming.clothFrameTime,
-				0.001f, 0.01f, "%.6f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Cloth Fixed Time Step", [&] { return ImGui::InputFloat("Cloth Fixed Time Step", &s_PhysicsTiming.clothFixedTimeStep,
+				0.001f, 0.01f, "%.6f"); });
 			ImGui::SetNextItemWidth(160.0f);
-			ImGui::InputScalar("Cloth Substeps", ImGuiDataType_U32,
-				&s_PhysicsTiming.clothSubsteps);
+			VansGraphics::VansEditorWidgets::PropertyRow("Cloth Maximum Steps", [&] { return ImGui::InputScalar("Cloth Maximum Steps", ImGuiDataType_U32,
+				&s_PhysicsTiming.clothMaximumSteps); });
 			if (ImGui::Button("Apply Physics"))
 			{
 				s_LastEditResult = projectAPI.SetProjectPhysicsTiming(s_PhysicsTiming);
@@ -662,9 +699,9 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			}
 			DrawEditResult(s_LastEditResult);
 
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			const std::vector<std::string> layerNames = sceneInteractionAPI.GetRuntimeCollisionLayerNames();
-			if (ImGui::BeginTable("ProjectCollisionLayers", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+			if (ImGui::BeginTable("ProjectCollisionLayers", 2, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg))
 			{
 				ImGui::TableSetupColumn("Index");
 				ImGui::TableSetupColumn("Layer");
@@ -694,7 +731,7 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			{
 				ImGui::TextDisabled("No project config diagnostics");
 			}
-			else if (ImGui::BeginTable("ProjectConfigDiagnostics", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+			else if (ImGui::BeginTable("ProjectConfigDiagnostics", 3, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg))
 			{
 				ImGui::TableSetupColumn("Severity");
 				ImGui::TableSetupColumn("Field");

@@ -1,4 +1,6 @@
+#include "../VansEditorWidgets.h"
 #include "VansRenderTexturePreviewWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IRenderEditorAPI.h"
 #include "imgui.h"
@@ -9,7 +11,7 @@ void VansGraphics::VansRenderTexturePreviewWindow::DrawBrowser(Vans::EditorAPI::
     ImGui::InputText("Search resource / owner",m_TextureSearch,sizeof(m_TextureSearch));
     Vans::EditorAPI::RenderTextureFilter filter;filter.name=m_TextureSearch;
     const auto sources=api.QueryAvailableRenderTextures(filter);
-    if(ImGui::BeginChild("RenderTextureSources",ImVec2(0,180),true))
+    if(ImGui::BeginChild("RenderTextureSources",ImVec2(0,180),false))
     {
         for(const auto& source:sources)
         {
@@ -48,7 +50,7 @@ void VansGraphics::VansRenderTexturePreviewWindow::DrawBrowser(Vans::EditorAPI::
     for(const auto& preview:api.QueryRegisteredRenderTexturePreviews())
     {
         ImGui::PushID(std::to_string(preview.registration).c_str());
-        ImGui::Separator();ImGui::Text("%s",preview.name.c_str());ImGui::SameLine();
+        VansGraphics::VansEditorWidgets::TaskSpacing();ImGui::Text("%s",preview.name.c_str());ImGui::SameLine();
         if(ImGui::SmallButton("Unpin")){api.UnregisterRenderTexturePreview(preview.registration);m_OwnedRegistrations.erase(std::remove(m_OwnedRegistrations.begin(),m_OwnedRegistrations.end(),preview.registration),m_OwnedRegistrations.end());ImGui::PopID();continue;}
         ImGui::TextWrapped("%s",preview.resourceKey.c_str());
         ImGui::Text("Generation %llu | frame %llu | %s",static_cast<unsigned long long>(preview.generation),static_cast<unsigned long long>(preview.frameSerial),preview.status.c_str());

@@ -113,21 +113,6 @@ namespace
 		};
 	}
 
-	float ComputeCascadeNormalBias(int cascade, float worldUnitsPerTexel)
-	{
-		const float multipliers[4] = { 1.5f, 2.0f, 2.5f, 3.0f };
-		return worldUnitsPerTexel * multipliers[(std::min)(cascade, 3)];
-	}
-
-	float ComputeCascadeFilterRadius(int cascade)
-	{
-		// Maximum PCSS footprint.  The actual radius is derived from blocker /
-		// receiver separation in world units.  Far cascades use a smaller texel
-		// cap because each texel already spans a larger world-space footprint.
-		const float radius[4] = { 24.0f, 20.0f, 16.0f, 12.0f };
-		return radius[(std::min)(cascade, 3)];
-	}
-
 	float ComputeCascadeBlendBand(const float* cascadeSplits, int cascade, float nearPlane, float farPlane)
 	{
 		const float prevSplit = (cascade > 0) ? (std::max)(cascadeSplits[cascade - 1], nearPlane) : nearPlane;
@@ -220,8 +205,9 @@ namespace
 		result.viewProj = lightProj * lightView;
 		result.worldUnitsPerTexel = worldUnitsPerTexel;
 		result.lightDepthRange = (std::max)(maxZ - minZ, 0.001f);
-		result.normalBias = ComputeCascadeNormalBias(cascadeIndex, worldUnitsPerTexel);
-		result.filterRadiusTexels = ComputeCascadeFilterRadius(cascadeIndex);
+		// 法线偏移统一为四分之一世界 texel，不随级联额外放大。
+		result.normalBias = worldUnitsPerTexel * 0.25f;
+		result.filterRadiusTexels = kVansRenderBootstrapSettings.cascadeFilterRadiusTexels[cascadeIndex];
 		return result;
 	}
 

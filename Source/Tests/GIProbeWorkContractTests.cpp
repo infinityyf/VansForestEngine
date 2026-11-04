@@ -1,7 +1,7 @@
 #include "../EngineCore/RenderCore/BRDFData/VansTextureRadianceChange.h"
 #include <chrono>
 #include <cstdlib>
-#include "../EngineCore/RenderCore/GICore/VansGIProbeWorkScheduler.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeWork.h"
 #include "../EngineCore/RenderCore/GICore/VansGIFrameCost.h"
 #include "../EngineCore/RenderCore/GICore/VansGIMemoryPublication.h"
 #include "../EngineCore/RenderCore/GICore/VansGIFrameWorkPublication.h"
@@ -110,7 +110,7 @@ namespace
     {
         auto storage = std::make_unique<Vans::ProfileFrame>(); auto& frame = *storage;
         Check(!BuildGIFrameCostSnapshot(frame, false).hasFrame, "Empty profiler frame became a zero-cost GI sample");
-        frame.frameIndex = 37; frame.gpuExpected = true; frame.gpuComplete = true;
+        frame.frameIndex = 37; frame.gpuStatus = Vans::VansProfileGpuStatus::Complete;
         const auto noScopes = BuildGIFrameCostSnapshot(frame, true);
         Check(noScopes.hasFrame && !noScopes.cpuValid && !noScopes.gpuValid,
             "A completed frame without GI scopes became a measured zero cost");
@@ -145,10 +145,10 @@ namespace
             result.stages[size_t(GICostStage::ProbeRadiance)].samples == 2 &&
             result.stages[size_t(GICostStage::WorldUpload)].samples == 1 &&
             result.stages[size_t(GICostStage::ScreenTrace)].samples == 0, "GI stage union or absent sample semantics differ");
-        frame.gpuComplete = false; result = BuildGIFrameCostSnapshot(frame, true);
+        frame.gpuStatus = Vans::VansProfileGpuStatus::Pending; result = BuildGIFrameCostSnapshot(frame, true);
         Check(!result.gpuValid && result.cpuValid && result.gpuScopedMilliseconds == 0 &&
             result.stages[size_t(GICostStage::ProbeUpdate)].samples == 0, "Unretired GPU frame published cost");
-        frame.gpuComplete = true; frame.droppedGpuEvents = 1;
+        frame.gpuStatus = Vans::VansProfileGpuStatus::Complete; frame.droppedGpuEvents = 1;
         Check(!BuildGIFrameCostSnapshot(frame, true).gpuValid, "Dropped GPU samples published partial cost");
         frame.droppedGpuEvents = 0;
         frame.events[0].endUs = std::numeric_limits<double>::quiet_NaN();
@@ -196,43 +196,32 @@ namespace
         std::cout << "[GIFrameCost] PASS: resolved identity, nested/overlap unions, independent queues, absent/zero, incomplete/dropped/invalid rejection, paused capture and API ownership\n";
     }
 
-    void LightingNotificationBenchmark()
-    {
-        if (!std::getenv("FORESTENGINE_GI_LIGHTING_BENCHMARK")) return;
-        for(uint32_t count : {1024u,65536u,262144u})
-        {
-            VansGIProbeWorkScheduler scheduler; std::string error;
-            GIProbeWorkRegion region; region.raysPerProbe=64; region.probeIndices.resize(count);
-            for(uint32_t i=0;i<count;++i) region.probeIndices[i]=i;
-            Check(scheduler.Configure({std::move(region)},256,16384,error),"Lighting benchmark configuration failed");
-            auto complete=[&]()
-            {
-                for(const auto& entry:scheduler.NextFrame()[0].entries)
-                    Check(scheduler.RetireFeedback(0,entry,{entry.probeIndex,GIProbeComplete,entry.elapsedSeconds,entry.cycleIndex}),"Lighting benchmark feedback failed");
-            };
-            for(uint32_t i=0;i<count/256u;++i) complete();
-            double notificationSeconds=0.0;
-            const auto started=std::chrono::steady_clock::now();
-            for(uint32_t frame=0;frame<1024;++frame)
-            {
-                const auto before=std::chrono::steady_clock::now();
-                scheduler.NotifyGlobalLighting(1.0f);
-                const auto after=std::chrono::steady_clock::now();
-                notificationSeconds+=std::chrono::duration<double>(after-before).count();
-                complete();
-            }
-            const auto seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
-            std::cout<<"[GILightingBenchmark] placed="<<count<<" updatesPerFrame=256 frames=1024 notificationMeanMs="
-                <<notificationSeconds*1000.0/1024.0<<" totalMeanMs="<<seconds*1000.0/1024.0<<"\n";
-        }
-    }
-
     void ScreenLightingHistoryOwnership()
     {
+        VansSSGIHistory cadence;
+        const std::array<float,8> expectedPhases{4,5,6,7,4,5,6,7};
+        for(float expected:expectedPhases)
+        {
+            Check(cadence.PrepareFrame(17,13,{}).lightingMaximum.w==expected,"SSGI representative phase did not cover four accepted frames");
+            cadence.ResolveRecordedFrame(true);
+        }
+        cadence.PrepareFrame(17,13,{});cadence.ResolveRecordedFrame(false);
+        const auto cancelledCadence=cadence.PrepareFrame(17,13,{});
+        Check(cancelledCadence.frameParams.x==0 && cancelledCadence.lightingMaximum.w==4,"Rejected SSGI phase did not invalidate history or changed sampling phase");
+        cadence.ResolveRecordedFrame(true);
+        Check(cadence.PrepareFrame(17,13,{}).lightingMaximum.w==5,"Rejected SSGI frame advanced the representative phase");
+        cadence.ResolveRecordedFrame(false);
+        cadence.Reset();
+        for(float expected:{4.f,5.f,6.f,7.f})
+        {
+            cadence.Invalidate();const auto current=cadence.PrepareFrame(17,13,{});
+            Check(current.frameParams.x==0 && current.lightingMaximum.w==expected,"Continuous camera cuts starved representative sampling");
+            cadence.ResolveRecordedFrame(true);
+        }
         VansSSGIHistory history;
         Check(!history.HasHistory() && history.WriteIndex()==0, "New SSGI history must be unavailable");
         const auto first=history.PrepareFrame(0,0,{.01f,-.02f});
-        Check(first.screenSize==glm::vec4(1) && first.frameParams==glm::vec4(0,.01f,-.02f,0), "SSGI parameter contract is invalid");
+        Check(first.screenSize==glm::vec4(1) && first.frameParams==glm::vec4(0,.01f,-.02f,0) && first.lightingMaximum.w==4, "SSGI parameter contract is invalid");
         bool rejected=false;
         try { history.PrepareFrame(1,1,{}); } catch(const std::logic_error&) { rejected=true; }
         Check(rejected,"An unresolved SSGI frame was silently replaced");
@@ -243,12 +232,12 @@ namespace
         history.NotifyLighting(change,4); history.SetProbeLightingPending(true);
         auto local=history.PrepareFrame(17,13,{});
         Check(history.WriteIndex()==1 && local.frameParams.x==1 && local.frameParams.w==2 &&
-            local.lightingMinimum==glm::vec4(-5,-6,-7,1) && local.lightingMaximum==glm::vec4(5,6,7,0),
+            local.lightingMinimum==glm::vec4(-5,-6,-7,1) && local.lightingMaximum==glm::vec4(5,6,7,5),
             "Local light response discarded the surface history or lost its gather reach");
         history.ResolveRecordedFrame(true);
         change.local=VansGILightingBounds{{20,30,40},{21,31,41}}; history.NotifyLighting(change,0);
         local=history.PrepareFrame(17,13,{});
-        Check(local.lightingMinimum==glm::vec4(-5,-6,-7,1) && local.lightingMaximum==glm::vec4(21,31,41,0),
+        Check(local.lightingMinimum==glm::vec4(-5,-6,-7,1) && local.lightingMaximum==glm::vec4(21,31,41,6),
             "Unconsumed old and new light response bounds were not merged");
         history.ResolveRecordedFrame(true);
         change.global=true;
@@ -256,14 +245,14 @@ namespace
         {
             const auto write=history.WriteIndex(); history.NotifyLighting(change,0);
             const auto parameters=history.PrepareFrame(17,13,{});
-            Check(parameters.frameParams.x==1 && parameters.frameParams.w==1,"Continuous lighting disabled screen history");
+            Check(parameters.frameParams.x==1 && parameters.frameParams.w==1 && parameters.lightingMaximum.w==float(4u+((3u+i)&3u)) && (uint32_t(parameters.lightingMaximum.w)&1u)==write,"Continuous lighting disabled screen history or changed its accepted cache phase");
             history.ResolveRecordedFrame(true);
             Check(history.WriteIndex()==(write^1u),"Continuous lighting restarted the physical ping-pong");
         }
-        const auto failedWrite=history.WriteIndex(); history.PrepareFrame(17,13,{}); history.ResolveRecordedFrame(false);
+        const auto failedWrite=history.WriteIndex(); const auto failedPhase=history.PrepareFrame(17,13,{}).lightingMaximum.w; history.ResolveRecordedFrame(false);
         Check(!history.HasHistory() && history.WriteIndex()==failedWrite,"Failed submission advanced or validated SSGI history");
         auto recovery=history.PrepareFrame(17,13,{});
-        Check(recovery.frameParams.x==0 && recovery.frameParams.w==1,"Failed submission consumed the light response request");
+        Check(recovery.frameParams.x==0 && recovery.frameParams.w==1 && recovery.lightingMaximum.w==failedPhase,"Failed submission consumed the light response request");
         history.ResolveRecordedFrame(true);
         history.SetProbeLightingPending(false);
         for(uint32_t i=0;i<3;++i)
@@ -295,82 +284,6 @@ namespace
         pulse.PrepareFrame(17,13,{}); pulse.ResolveRecordedFrame(false);
         Check(pulse.PrepareFrame(17,13,{}).lightingMinimum.w==1.0f,"Failed submission consumed an unrendered lighting pulse");
         pulse.ResolveRecordedFrame(true);
-    }
-
-    void IndependentLightingPublication()
-    {
-        VansGIProbeWorkScheduler scheduler;std::string error;
-        Check(scheduler.Configure({GIProbeWorkRegion{64,{0,1,2},4}},3,192,error),"Independent lighting fixture failed");
-        auto apply=[&](const GIProbeWorkEntry& entry,uint32_t status)
-        { Check(scheduler.RetireFeedback(0,entry,{entry.probeIndex,status,entry.elapsedSeconds,entry.cycleIndex},true),"Independent lighting feedback failed"); };
-        for(auto entry:scheduler.NextFrame(.02)[0].entries)apply(entry,GIProbeComplete);
-        scheduler.NotifyGlobalLighting(.01f);
-        auto issued=scheduler.NextFrame(.02)[0].entries;
-        for(const auto& entry:issued)Check(entry.flags==0u && std::abs(entry.primaryLightingChange-.01f)<1e-6f && std::abs(entry.primaryAgeSeconds-.02f)<1e-6f,"Small global change discarded history or publication age");
-        apply(issued[0],GIProbePrimaryPublished|GIProbeScatterVoxelPage);
-        apply(issued[1],GIProbeComplete);apply(issued[2],GIProbeVoxelPage);
-        Check(scheduler.HasPendingLightingUpdates(),"Partial/failed work retired all lighting requests");
-        scheduler.NotifyGlobalLighting(.02f);
-        Check(scheduler.NotifyLocalLighting(0,{0,0},.03f,error),"Local contribution failed");
-        issued=scheduler.NextFrame(.1)[0].entries;
-        Check(std::abs(issued[0].primaryLightingChange-.05f)<1e-6f && std::abs(issued[0].scatterLightingChange-.06f)<1e-6f,
-            "Component source changes were duplicated or consumed together");
-        Check(std::abs(issued[0].primaryAgeSeconds-.1f)<1e-6f && std::abs(issued[0].scatterAgeSeconds-.12f)<1e-6f,
-            "Failed scattering used dispatch age instead of successful publication age");
-        Check(std::abs(issued[1].primaryLightingChange-.02f)<1e-6f && std::abs(issued[2].primaryLightingChange-.03f)<1e-6f,
-            "Successful and failed primary publication consumed the same source history");
-        for(auto entry:issued)apply(entry,GIProbeComplete);
-        Check(!scheduler.HasPendingLightingUpdates(),"Full publications retained a source change");
-        scheduler.NotifyGlobalLighting(.002f);
-        Check(scheduler.NotifyLocalLighting(0,{1},1.0f,error),"Simultaneous world color change failed");
-        issued=scheduler.NextFrame(.02)[0].entries;
-        Check(issued[1].primaryLightingChange==1.f && issued[1].scatterLightingChange==1.f &&
-            issued[0].primaryLightingChange<.003f,"Small global change masked a local abrupt change");
-        auto corrupt=issued[0];corrupt.scatterAgeSeconds+=.01f;
-        Check(!scheduler.RetireFeedback(0,corrupt,{corrupt.probeIndex,GIProbeComplete,corrupt.elapsedSeconds,corrupt.cycleIndex}),
-            "Changed work payload consumed a source request");
-        for(auto entry:issued)apply(entry,GIProbeComplete);
-        scheduler.NotifyGlobalLighting(.001f);
-        issued=scheduler.NextFrame(2.0)[0].entries;
-        for(auto entry:issued)
-        {
-            Check(std::abs(entry.primaryLightingChange-.001f)<1e-6f && std::abs(entry.primaryAgeSeconds-2.0f)<1e-6f,
-                "Low budget interval lost physical age or magnified source change");
-            apply(entry,GIProbeComplete);
-        }
-        Check(scheduler.NotifyLocalLighting(0,{2},.01f,error),"Local recycle fixture failed");
-        Check(scheduler.UpdatePlacedProbes(0,{0,1,2,3},{},error,{2}),"Lighting recycle failed");
-        Check(!scheduler.HasPendingLightingUpdates(),"New/recycled slots inherited old position's light response");
-        bool invalid=false;try {scheduler.NotifyGlobalLighting(-1);}catch(const std::invalid_argument&){invalid=true;}
-        Check(invalid && !scheduler.HasPendingLightingUpdates(),"Invalid source change mutated pending state");
-        std::cout<<"[GIProbeWork] independent source changes, accepted publication ages, partial failures and recycled identities PASS\n";
-    }
-
-    void PendingLightingPropagation()
-    {
-        VansGIProbeWorkScheduler scheduler; std::string error;
-        Check(scheduler.Configure({GIProbeWorkRegion{64,{0,1},4}},2,128,error),"Lighting publication fixture failed");
-        auto complete=[&](uint32_t status=GIProbeComplete)
-        {
-            const auto work=scheduler.NextFrame()[0].entries;
-            for(const auto& entry:work)
-                Check(scheduler.RetireFeedback(0,entry,{entry.probeIndex,status,entry.elapsedSeconds,entry.cycleIndex},true),"Publication feedback was rejected");
-        };
-        Check(!scheduler.HasPendingLightingUpdates(),"Unrelated cold probes prolonged an explicit light response");
-        complete(); Check(!scheduler.HasPendingLightingUpdates(),"Complete publications retained a pending light request");
-        for(int i=0;i<5;++i) Check(scheduler.NotifyLocalLighting(0,{0,0,1},1.0f,error),"Repeated lighting notification failed");
-        complete(GIProbePrimaryPublished|GIProbeScatterVoxelPage);
-        Check(scheduler.HasPendingLightingUpdates(),"Primary-only publication falsely completed scattering response");
-        complete(); Check(!scheduler.HasPendingLightingUpdates(),"Repeated notifications inflated pending publication counts");
-        Check(scheduler.NotifyLocalLighting(0,{0},1.0f,error),"Local publication invalidation failed");
-        Check(scheduler.UpdatePlacedProbes(0,{1},{},error) && !scheduler.HasPendingLightingUpdates(),"Removed probe retained a pending request");
-        Check(scheduler.UpdatePlacedProbes(0,{1,2},{},error) && !scheduler.HasPendingLightingUpdates(),"New unrelated placement prolonged a light response");
-        complete(); scheduler.NotifyGlobalLighting(1.0f); scheduler.ResetGeometry(); complete(GIProbeVoxelPage);
-        Check(scheduler.HasPendingLightingUpdates(),"Failed query consumed lighting publication");
-        complete(); Check(!scheduler.HasPendingLightingUpdates(),"Geometry recovery failed to retire lighting request");
-        Check(scheduler.NotifyLocalLighting(0,{1},1.0f,error),"Recycled lighting fixture failed");
-        Check(scheduler.UpdatePlacedProbes(0,{1,2},{},error,{1}) && !scheduler.HasPendingLightingUpdates(),"Recycled slot inherited an old position's light request");
-        Check(scheduler.UpdatePlacedProbes(0,{}, {},error) && !scheduler.HasPendingLightingUpdates(),"Empty region retained pending publications");
     }
 
     void ReceiverGeometryOwnership()
@@ -649,579 +562,6 @@ namespace
         try { tracker.Update(invalid); } catch (const std::invalid_argument&) { rejected = true; }
         Check(rejected && !tracker.Update(frame).Any(), "Invalid light frame changed committed tracker state");
 
-        // 单探针预算、连续局部变化必须给远处保留普通轮转，且不重置其几何/辐射。
-        VansGIProbeWorkScheduler scheduler;
-        std::string error;
-        Check(scheduler.Configure({GIProbeWorkRegion{64,{0,1,2,3}}},1,64,error), "Light response budget fixture failed");
-        for (int i = 0; i < 4; ++i)
-        {
-            const auto work = scheduler.NextFrame()[0].entries[0];
-            Check(scheduler.RetireFeedback(0,work,{work.probeIndex,GIProbeComplete,work.elapsedSeconds,work.cycleIndex}), "Light response fixture feedback failed");
-        }
-        frame = {}; frame.pointLights.push_back(point); tracker = {};
-        tracker.Update(frame);
-        std::array<uint32_t,4> visits{};
-        for (int i = 0; i < 32; ++i)
-        {
-            frame.pointLights[0].m_Intensity = float(i + 2);
-            const auto changed = tracker.Update(frame);
-            std::vector<uint32_t> dirty;
-            for (uint32_t probe = 0; probe < 4; ++probe)
-                if (changed.local->IntersectsProbe(glm::vec3(float(probe) * 100.0f,0,0), 5.0f)) dirty.push_back(probe);
-            Check(scheduler.NotifyLocalLighting(0,dirty,1.0f,error), "Continuous lighting invalidation failed");
-            const auto batch = scheduler.NextFrame();
-            Check(batch[0].entries.size()==1 && batch[0].RayCount()==64, "Local response exceeded the shared budget");
-            const auto work = batch[0].entries[0];
-            Check(work.flags==0u && work.primaryLightingChange==(work.probeIndex==0 ? 1.0f : 0.0f), "Local response reset unrelated or geometry history");
-            ++visits[work.probeIndex];
-            Check(scheduler.RetireFeedback(0,work,{work.probeIndex,GIProbeComplete,work.elapsedSeconds,work.cycleIndex}), "Continuous lighting feedback failed");
-        }
-        Check(visits[1]>=4 && visits[2]>=4 && visits[3]>=4, "Continuous lighting changes starved ordinary probe updates");
-        std::cout << "[GIProbeWork] light-owned semantic changes, old/new bounds, cookies/IES and bounded fair local response PASS\n";
-    }
-
-    void LocalLightingEdits()
-    {
-        VansGIProbeWorkScheduler scheduler;std::string error;
-        Check(scheduler.Configure({GIProbeWorkRegion{64,{0,2,4,6}},GIProbeWorkRegion{64,{1,3,5,7}}},8,512,error),"Lighting fixture configuration failed");
-        auto first=scheduler.NextFrame();
-        Check(!scheduler.NotifyLocalLighting(0,{2},1.0f,error),"Lighting edit accepted pending feedback");
-        for(size_t r=0;r<first.size();++r)for(auto entry:first[r].entries)
-            Check(scheduler.RetireFeedback(r,entry,{entry.probeIndex,1,entry.elapsedSeconds,entry.cycleIndex}),"Lighting fixture feedback failed");
-        const auto coverage=scheduler.RegionCoverage(0);
-        Check(!scheduler.NotifyLocalLighting(0,{0,9},1.0f,error) && !scheduler.NotifyLocalLighting(2,{0},1.0f,error),"Invalid lighting address accepted");
-        for(int i=0;i<40;++i)Check(scheduler.NotifyLocalLighting(0,{2,6,2},1.0f,error),"Repeated local edit rejected");
-        Check(scheduler.PlacedProbes(0)==std::vector<uint32_t>({0,2,4,6}) && scheduler.RegionCoverage(0).minCompletedUpdates==coverage.minCompletedUpdates,
-            "Color edit changed layout or completed history");
-        for(int frame=0;frame<3;++frame)
-        {
-            const auto batch=scheduler.NextFrame();
-            for(size_t r=0;r<batch.size();++r)
-            {
-                std::set<uint32_t> unique;
-                for(auto entry:batch[r].entries)
-                {
-                    Check(unique.insert(entry.probeIndex).second && entry.cycleIndex==uint32_t(frame+1),"Color priority duplicated or reset probe sequence");
-                    const bool dirty=frame==0 && r==0 && (entry.probeIndex==2 || entry.probeIndex==6);
-                    Check(entry.flags==0u && entry.primaryLightingChange==(dirty?1.0f:0.0f),"Color edit lost targeted reset, retained duplicate request or reset unrelated region");
-                    Check(scheduler.RetireFeedback(r,entry,{entry.probeIndex,1,entry.elapsedSeconds,entry.cycleIndex}),"Local edit feedback failed");
-                }
-                Check(unique.size()==4,"Color edit changed full frame capacity");
-            }
-        }
-        scheduler.ResetGeometry();
-        scheduler.NotifyGlobalLighting(1.0f);
-        const auto geometry=scheduler.NextFrame();
-        for(size_t r=0;r<geometry.size();++r)for(const auto& entry:geometry[r].entries)
-        {
-            Check(entry.flags==GIWorkResetGeometry,"Lighting request downgraded pending geometry invalidation");
-            Check(scheduler.RetireFeedback(r,entry,{entry.probeIndex,GIProbeComplete,entry.elapsedSeconds,entry.cycleIndex}),"Geometry reset feedback failed");
-        }
-        scheduler.NotifyGlobalLighting(1.0f);
-        const auto lighting=scheduler.NextFrame();
-        for(const auto& region:lighting)for(const auto& entry:region.entries)
-            Check(entry.flags==0u && entry.primaryLightingChange==1.0f,"Global light change reset geometry history");
-        std::cout<<"[GIProbeWork] targeted lighting invalidation, duplicates, atomic rejection and indoor isolation PASS\n";
-    }
-
-    void CompleteBudgetWork()
-    {
-        std::vector<GIProbeWorkRegion> regions(kGIMaximumRegionCount);
-        for (size_t r=0;r<regions.size();++r) regions[r].raysPerProbe = r%3==0 ? 256u : r%3==1 ? 1024u : 33u;
-        for (auto& region : regions) for (uint32_t i = 0; i < 97; ++i) region.probeIndices.push_back(i * 3u);
-        VansGIProbeWorkScheduler scheduler; std::string error;
-        Check(scheduler.Configure(regions, 9, 1536, error), "mixed complete probe configuration failed");
-        std::array<std::map<uint32_t,uint32_t>,kGIMaximumRegionCount> visits;
-        for (uint32_t frame = 0; frame < 1200; ++frame)
-        {
-            uint64_t rays = 0, updates = 0;
-            const auto& batch = scheduler.NextFrame(.01);
-            for (size_t r = 0; r < batch.size(); ++r)
-            {
-                rays += batch[r].RayCount(); updates += batch[r].entries.size();
-                Check(batch[r].raysPerProbeUpdate == regions[r].raysPerProbe, "probe update omitted directions");
-                Check(batch[r].RayCount() <= scheduler.RegionRayCapacity(r) &&
-                    batch[r].entries.size() <= scheduler.RegionCapacity(r), "allocation capacity exceeded");
-                std::set<uint32_t> ids;
-                for (const auto& entry : batch[r].entries)
-                {
-                    Check(ids.insert(entry.probeIndex).second, "duplicate update in one frame");
-                    auto& ordinal = visits[r][entry.probeIndex];
-                    Check(entry.cycleIndex == ordinal && entry.flags == (ordinal == 0u ? GIWorkResetGeometry : 0u),
-                        "budget delay changed full-sphere rotation sequence");
-                    Check(entry.elapsedSeconds > 0.0f && std::isfinite(entry.elapsedSeconds), "invalid temporal duration");
-                    ++ordinal;
-                    Check(scheduler.RetireFeedback(r, entry, {entry.probeIndex,1,entry.elapsedSeconds,entry.cycleIndex}),
-                        "complete lighting feedback rejected");
-                    Check(!scheduler.RetireFeedback(r, entry, {entry.probeIndex,1,entry.elapsedSeconds,entry.cycleIndex}),
-                        "duplicate feedback accepted");
-                }
-            }
-            Check(rays <= 1536 && updates <= 9, "shared frame budget exceeded");
-        }
-        for (const auto& region : visits) Check(region.size() == 97, "region or offscreen probe starved");
-        Check(!scheduler.Configure({GIProbeWorkRegion{256,{4,4}}}, 9,512,error), "duplicate addresses accepted");
-        Check(!scheduler.Configure({GIProbeWorkRegion{256,{4}}}, 9,255,error), "partial probe budget accepted");
-        Check(scheduler.Configure({GIProbeWorkRegion{256,{4}}}, 9,256,error), "exact probe budget rejected");
-        auto old = scheduler.NextFrame()[0].entries[0];
-        bool rejected=false;try { scheduler.NotifyGlobalLighting(1.0f); } catch(const std::logic_error&) { rejected=true; }
-        Check(rejected,"Global lighting notification consumed in-flight work");
-        scheduler.ResetGeometry(); scheduler.NotifyGlobalLighting(1.0f); auto fresh = scheduler.NextFrame()[0].entries[0];
-        Check(fresh.flags == GIWorkResetGeometry && fresh.cycleIndex != old.cycleIndex, "reset reused stale sequence");
-        Check(!scheduler.RetireFeedback(0, old, {4,1,old.elapsedSeconds,old.cycleIndex}), "pre-reset feedback accepted");
-    }
-
-    void EditedPlacement()
-    {
-        VansGIProbeWorkScheduler scheduler;std::string error;
-        Check(scheduler.Configure({GIProbeWorkRegion{32,{1,4},4}},4,128,error),"Dynamic placement configuration failed");
-        const auto issued=scheduler.NextFrame()[0].entries;
-        Check(!scheduler.UpdatePlacedProbes(0,{1,2,4},{},error),"Placement changed before feedback retired");
-        for(auto e:issued)Check(scheduler.RetireFeedback(0,e,{e.probeIndex,1,e.elapsedSeconds,e.cycleIndex}),"Placement fixture feedback failed");
-        Check(scheduler.UpdatePlacedProbes(0,{1,2,4},{4},error),"Localized placement update failed");
-        auto work=scheduler.NextFrame()[0];Check(work.RayCount()==96 && scheduler.RegionCapacity(0)==4,"Dynamic placement exceeded or shrank its capacity");
-        for(auto e:work.entries)
-        {
-            Check(e.flags==(e.probeIndex==1?0u:GIWorkResetGeometry),"Placement lost unrelated history or failed to reset changed lighting");
-            Check(scheduler.RetireFeedback(0,e,{e.probeIndex,1,e.elapsedSeconds,e.cycleIndex}),"Edited placement feedback failed");
-        }
-        Check(scheduler.UpdatePlacedProbes(0,{}, {},error),"Removing all placed probes failed");
-        Check(scheduler.NextFrame()[0].entries.empty() && scheduler.RegionCapacity(0)==4,"Empty active list lost reserved capacity");
-        Check(scheduler.UpdatePlacedProbes(0,{1,2,3,4},{},error),"Digging terrain could not reactivate probes");
-        for(auto e:scheduler.NextFrame()[0].entries)
-        {
-            Check(e.flags==GIWorkResetGeometry && e.cycleIndex>work.entries.back().cycleIndex,"Reactivated address reused stale identity/history");
-            Check(!scheduler.RetireFeedback(0,issued[0],{issued[0].probeIndex,1,issued[0].elapsedSeconds,issued[0].cycleIndex}),"Retired terrain placement feedback accepted");
-            Check(scheduler.RetireFeedback(0,e,{e.probeIndex,1,e.elapsedSeconds,e.cycleIndex}),"Reactivated feedback failed");
-        }
-        Check(!scheduler.UpdatePlacedProbes(0,{0,1,2,3,4},{},error),"Placement overflow accepted");
-        Check(scheduler.PlacedProbes(0)==std::vector<uint32_t>({1,2,3,4}),"Rejected placement mutated work addresses");
-        GIProbeWorkRegion large;large.raysPerProbe=32;large.maxPlacedProbes=101;
-        for(uint32_t i=0;i<100;++i)large.probeIndices.push_back(i);
-        Check(scheduler.Configure({large},100,3200,error),"Priority fixture configure failed");
-        for(auto e:scheduler.NextFrame()[0].entries)Check(scheduler.RetireFeedback(0,e,{e.probeIndex,1,e.elapsedSeconds,e.cycleIndex}),"Priority initial completion failed");
-        large.probeIndices.push_back(100);
-        Check(scheduler.UpdatePlacedProbes(0,large.probeIndices,{99},error),"Priority edit failed");
-        const auto batch=scheduler.NextFrame()[0];std::set<uint32_t> unique;
-        for(auto e:batch.entries)unique.insert(e.probeIndex);
-        Check(unique.size()==batch.entries.size() && unique.count(99) && unique.count(100),"Dirty priority duplicated work or starved new probes");
-    }
-
-    void ScrollingPlacement()
-    {
-        VansGIScrollingGrid grid;std::string error;
-        Check(grid.Initialize({9,10,11},1,{0,0,0},error),error.c_str());
-        GIProbeWorkRegion region;region.raysPerProbe=32;
-        for(uint32_t id=0;id<grid.ProbeCount();++id)region.probeIndices.push_back(id);
-        VansGIProbeWorkScheduler scheduler;
-        Check(scheduler.Configure({region},16,512,error),error.c_str());
-        std::vector<GIProbeWorkEntry> old(grid.ProbeCount());
-        for(uint32_t frame=0;frame<62;++frame)
-            for(const auto e:scheduler.NextFrame()[0].entries)
-            { old[e.probeIndex]=e;Check(scheduler.RetireFeedback(0,e,{e.probeIndex,1,e.elapsedSeconds,e.cycleIndex}),"Scrolling initial feedback failed"); }
-        const uint32_t capacity=scheduler.RegionCapacity(0);
-        std::vector<uint32_t> entering;
-        Check(grid.Move({1.01f,0,0},entering,error),error.c_str());
-        Check(scheduler.UpdatePlacedProbes(0,region.probeIndices,{},error,entering),error.c_str());
-        Check(scheduler.RegionCoverage(0).updated==grid.ProbeCount()-entering.size() && scheduler.RegionCapacity(0)==capacity,
-            "Recycled probes retained old coverage or resized frame resources");
-        std::set<uint32_t> pending(entering.begin(),entering.end());
-        for(uint32_t frame=0;frame<80;++frame)
-        {
-            const auto batch=scheduler.NextFrame()[0];
-            Check(batch.entries.size()<=16 && batch.RayCount()<=512,"Scrolling escaped shared ray/update budget");
-            for(const auto e:batch.entries)
-            {
-                const bool fresh=pending.erase(e.probeIndex)!=0;
-                Check(e.flags==(fresh?GIWorkResetGeometry:0u),"Scroll reset unchanged probe or failed to reset new world position");
-                const auto stale=old[e.probeIndex];
-                Check(!scheduler.RetireFeedback(0,stale,{stale.probeIndex,1,stale.elapsedSeconds,stale.cycleIndex}),"Scroll accepted feedback from old world identity");
-                Check(scheduler.RetireFeedback(0,e,{e.probeIndex,1,e.elapsedSeconds,e.cycleIndex}),"Scrolling feedback failed");
-            }
-        }
-        Check(pending.empty() && scheduler.RegionCoverage(0).updated==grid.ProbeCount(),"Scrolling new planes starved under fixed budget");
-        std::cout << "[GIProbeWork] scrolling: recycled=" << entering.size() << " retained=" << grid.ProbeCount()-entering.size()
-            << " raysPerFrame<=512 staleFeedbackRejected=1 PASS\n";
-    }
-
-    void BalancedWorldSweeps()
-    {
-        std::vector<GIProbeWorkRegion> regions(2);
-        for(uint32_t i=0;i<65856;++i)regions[0].probeIndices.push_back(i);
-        for(uint32_t i=0;i<4800;++i)regions[1].probeIndices.push_back(i);
-        VansGIProbeWorkScheduler scheduler;std::string error;
-        Check(scheduler.Configure(regions,4096,65536,error,true),"Balanced world scheduler configuration failed");
-        for(uint32_t frame=0;frame<277;++frame)
-        {
-            uint64_t rays=0;
-            const auto& batch=scheduler.NextFrame();
-            for(size_t r=0;r<batch.size();++r)
-            {
-                rays+=batch[r].RayCount();
-                for(const auto& e:batch[r].entries)
-                    Check(scheduler.RetireFeedback(r,e,{e.probeIndex,1,e.elapsedSeconds,e.cycleIndex}),"Balanced feedback failed");
-            }
-            Check(rays<=65536,"Balanced world work exceeded shared budget");
-            Check(batch[0].entries.size()>=237&&batch[1].entries.size()<=19,"Small outdoor region stole the indoor update budget");
-        }
-        Check(scheduler.RegionCoverage(0).minCompletedUpdates>=1&&scheduler.RegionCoverage(1).minCompletedUpdates>=1,
-            "Balanced regions did not complete the same sweep");
-    }
-
-    void WorldPrewarmBudget()
-    {
-        const auto run=[](bool warm)
-        {
-            std::vector<GIProbeWorkRegion> regions(4);
-            const uint32_t counts[]={65856,6912,6912,6912},rays[]={256,256,128,64};
-            for(size_t r=0;r<4;++r)
-            {
-                regions[r].raysPerProbe=rays[r];
-                if(warm && r)regions[r].prewarmSpacing=float(1u<<(2u*uint32_t(r)));
-                for(uint32_t id=0;id<counts[r];++id)regions[r].probeIndices.push_back(id);
-            }
-            VansGIProbeWorkScheduler scheduler;std::string error;
-            Check(scheduler.Configure(regions,4096,65536,error,true),"World prewarm configure failed");
-            const auto step=[&](std::set<uint32_t>* pending)
-            {
-                const auto& batch=scheduler.NextFrame();uint64_t rayCount=0,updates=0,warmRays=0;
-                for(size_t r=0;r<batch.size();++r)
-                {
-                    rayCount+=batch[r].RayCount();updates+=batch[r].entries.size();std::set<uint32_t> unique;
-                    warmRays+=uint64_t(batch[r].prewarmUpdates)*batch[r].raysPerProbeUpdate;
-                    for(const auto e:batch[r].entries)
-                    {
-                        Check(unique.insert(e.probeIndex).second,"Prewarm duplicated a regular update in one frame");
-                        if(r==1 && pending)pending->erase(e.probeIndex);
-                        Check(scheduler.RetireFeedback(r,e,{e.probeIndex,GIProbeComplete,e.elapsedSeconds,e.cycleIndex}),"Prewarm feedback failed");
-                    }
-                }
-                Check(rayCount<=65536 && updates<=4096,"Prewarm exceeded shared work/ray budget");
-                Check(warmRays<=8192 && (warm || warmRays==0),"Prewarm exceeded its reserved fraction or ran while disabled");
-            };
-            for(uint32_t frame=0;frame<1000;++frame)step(nullptr);
-            std::vector<uint32_t> entering;for(uint32_t id=counts[1]-288;id<counts[1];++id)entering.push_back(id);
-            Check(scheduler.UpdatePlacedProbes(1,regions[1].probeIndices,{},error,entering),"Prewarm plane recycle failed");
-            std::set<uint32_t> pending(entering.begin(),entering.end());uint32_t latency=0;
-            while(!pending.empty() && latency<128){step(&pending);++latency;}
-            Check(pending.empty(),"New world plane did not publish within the bounded fixture interval");
-            if(warm)
-            {
-                const auto indoorBefore=scheduler.RegionCoverage(0).minCompletedUpdates;
-                const auto farBefore=scheduler.RegionCoverage(3).minCompletedUpdates;
-                for(uint32_t frame=0;frame<700;++frame)
-                {
-                    if(frame%4==0)
-                    {
-                        entering.clear();const uint32_t start=512+(frame/4*128)%(counts[1]-1024);
-                        for(uint32_t id=start;id<start+128;++id)entering.push_back(id);
-                        Check(scheduler.UpdatePlacedProbes(1,regions[1].probeIndices,{},error,entering),"Continuous prewarm recycle failed");
-                    }
-                    step(nullptr);
-                }
-                Check(scheduler.RegionCoverage(0).minCompletedUpdates>indoorBefore && scheduler.RegionCoverage(3).minCompletedUpdates>farBefore,
-                    "Continuous near prewarm starved indoor or far regular sweeps");
-                Check(scheduler.RegionCoverage(0).oldestAttemptAge<400 && scheduler.RegionCoverage(3).oldestAttemptAge<400,
-                    "Prewarm broke the retained-region update-age bound");
-            }
-            return latency;
-        };
-        const auto baseline=run(false),prewarm=run(true);
-        Check(prewarm<=12 && prewarm*2<baseline,"Global prewarm did not accelerate the new near plane");
-
-        VansGIProbeWorkScheduler scheduler;std::string error;GIProbeWorkRegion first,late;
-        first.raysPerProbe=late.raysPerProbe=32;late.maxPlacedProbes=32;late.prewarmSpacing=4;
-        for(uint32_t id=0;id<64;++id)first.probeIndices.push_back(id);
-        Check(scheduler.Configure({first,late},1,32,error,true),"Late activation configure failed");
-        const auto finish=[&](uint32_t* ordinary)
-        {
-            const auto& batch=scheduler.NextFrame();
-            for(size_t r=0;r<batch.size();++r)for(auto e:batch[r].entries)
-            {if(r==0 && ordinary)++*ordinary;Check(scheduler.RetireFeedback(r,e,{e.probeIndex,GIProbeComplete,e.elapsedSeconds,e.cycleIndex}),"Late activation feedback failed");}
-        };
-        for(uint32_t frame=0;frame<640;++frame)finish(nullptr);
-        for(uint32_t id=0;id<32;++id)late.probeIndices.push_back(id);
-        Check(scheduler.UpdatePlacedProbes(1,late.probeIndices,{},error),"Late activation failed");
-        uint32_t ordinary=0;for(uint32_t frame=0;frame<16;++frame)finish(&ordinary);
-        Check(ordinary>=6,"Late region tried to catch up on nonexistent historical work");
-        for(uint32_t frame=0;frame<104;++frame)finish(nullptr);
-        Check(scheduler.RegionCoverage(1).updated==32,"Single-probe budget starved prewarm or normal work");
-        GIProbeWorkRegion retries{32,{0,1,2,3},4,4.0f};
-        Check(scheduler.Configure({retries},2,64,error,true),"Prewarm retry configure failed");
-        uint64_t issuedWarm=0;
-        for(uint32_t frame=0;frame<40;++frame)
-        {
-            const auto batch=scheduler.NextFrame()[0];issuedWarm+=batch.prewarmUpdates;
-            std::set<uint32_t> unique;
-            for(auto e:batch.entries)
-            {
-                Check(unique.insert(e.probeIndex).second,"Prewarm retry duplicated a work item");
-                const uint32_t status=e.probeIndex==0 && frame<24?GIProbeVoxelPage:GIProbeComplete;
-                Check(scheduler.RetireFeedback(0,e,{e.probeIndex,status,e.elapsedSeconds,e.cycleIndex},true),"Prewarm incomplete feedback failed");
-            }
-            Check(issuedWarm<=uint64_t(frame+1)*2/8,"Tiny work budget exceeded cumulative prewarm credit");
-        }
-        Check(scheduler.RegionCoverage(0).updated==4 && scheduler.RegionCoverage(0).incompleteAttempts>0,
-            "Page readiness did not resume prewarm or blocked other probes");
-        GIProbeWorkRegion cold{32,{},16,4.0f};for(uint32_t id=0;id<16;++id)cold.probeIndices.push_back(id);
-        Check(scheduler.Configure({cold},8,256,error,true),"Readiness gate configure failed");
-        for(uint32_t frame=0;frame<13;++frame)
-        {
-            const bool ready=frame>=10;scheduler.SetPrewarmReady(ready);
-            const auto batch=scheduler.NextFrame()[0];
-            Check(batch.entries.size()==8 && (ready || batch.prewarmUpdates==0),"Unready sources wasted extra prewarm budget or blocked ordinary work");
-            if(frame==10)Check(batch.prewarmUpdates==1,"Published coarse field did not resume prewarm");
-            for(auto e:batch.entries)Check(scheduler.RetireFeedback(0,e,{e.probeIndex,ready?GIProbeComplete:GIProbeVoxelPage,e.elapsedSeconds,e.cycleIndex},true),
-                "Readiness gate feedback failed");
-        }
-        Check(scheduler.RegionCoverage(0).updated==16,"Coarse publication failed to drain cold prewarm requests");
-        late.prewarmSpacing=std::numeric_limits<float>::quiet_NaN();
-        Check(!scheduler.Configure({late},1,32,error,true),"Invalid prewarm scale accepted");
-        std::cout<<"[GIProbeWork] global prewarm: near plane baseline="<<baseline<<" frames prewarm="<<prewarm
-            <<" frames; continuous movement retains indoor/far sweeps; late empty activation and tiny budget PASS\n";
-    }
-
-    void RejectedFeedbackRetirement()
-    {
-        VansGIProbeWorkScheduler scheduler;
-        std::string error;
-        Check(scheduler.Configure({{32,{0,1}}},2,64,error),"Rejected feedback fixture configure failed");
-        scheduler.NotifyGlobalLighting(.25f);
-        const auto issued=scheduler.NextFrame(.1)[0].entries;
-        Check(!scheduler.RetireFeedback(0,issued[0],{0,0u,issued[0].elapsedSeconds,issued[0].cycleIndex},true),
-            "Unwritten completed feedback was accepted");
-        Check(scheduler.RetireFeedback(0,issued[1],{1,GIProbeComplete,issued[1].elapsedSeconds,issued[1].cycleIndex}),
-            "Valid neighbouring feedback was rejected");
-        // 此时对应 fence 已完成，坏记录也不能遗留在途身份并阻断下一帧改灯。
-        scheduler.NotifyGlobalLighting(.125f);
-        const auto retry=scheduler.NextFrame(.2)[0].entries;
-        Check(retry[0].flags==GIWorkResetGeometry && retry[1].flags==0u &&
-            retry[0].primaryLightingChange==.375f && retry[0].scatterLightingChange==.375f &&
-            retry[1].primaryLightingChange==.125f && retry[1].scatterLightingChange==.125f,
-            "Rejected feedback consumed lighting or reset an unaffected probe");
-        Check(scheduler.RegionCoverage(0).updated==1 && scheduler.RegionCoverage(0).maxCompletedUpdates==1,
-            "Rejected feedback advanced completed coverage");
-        for(const auto& entry:retry)
-            Check(scheduler.RetireFeedback(0,entry,{entry.probeIndex,GIProbeComplete,entry.elapsedSeconds,entry.cycleIndex}),
-                "Rejected feedback did not recover on the next publication");
-        Check(!scheduler.HasPendingLightingUpdates(),"Recovered feedback retained a lighting request");
-        for(bool warm:{false,true})
-        {
-            VansGIProbeWorkScheduler pending;
-            Check(pending.Configure({{32,{0},1,1.0f}},1,32,error),"Malformed feedback fixture configure failed");
-            if(warm)
-                for(const auto& entry:pending.NextFrame(.1)[0].entries)
-                    Check(pending.RetireFeedback(0,entry,{0,GIProbeComplete,entry.elapsedSeconds,entry.cycleIndex}),
-                        "Malformed feedback fixture prewarm failed");
-            pending.NotifyGlobalLighting(.25f);
-            Check(pending.NotifyLocalLighting(0,{0},.125f,error),"Malformed feedback fixture local lighting failed");
-            const auto entry=pending.NextFrame(.1)[0].entries[0];
-            const std::array<GIProbeFeedback,8> malformed{{
-                {0,0u,entry.elapsedSeconds,entry.cycleIndex},
-                {1,GIProbeComplete,entry.elapsedSeconds,entry.cycleIndex},
-                {0,GIProbeComplete,entry.elapsedSeconds+.1f,entry.cycleIndex},
-                {0,GIProbeComplete,entry.elapsedSeconds,entry.cycleIndex+1u},
-                {0,GIProbeComplete,std::numeric_limits<float>::quiet_NaN(),entry.cycleIndex},
-                {0,GIProbeComplete|GIProbeVoxelPage,entry.elapsedSeconds,entry.cycleIndex},
-                {0,1024u,entry.elapsedSeconds,entry.cycleIndex},
-                {0,GIProbePrimaryPublished|GIProbeVoxelPage,entry.elapsedSeconds,entry.cycleIndex}
-            }};
-            for(const auto& bad:malformed)
-            {
-                auto attempt=pending;
-                Check(!attempt.RetireFeedback(0,entry,bad,true),"Malformed completed feedback accepted");
-                Check(!attempt.RetireFeedback(0,entry,{0,GIProbeComplete,entry.elapsedSeconds,entry.cycleIndex}),
-                    "Retired GPU issue accepted another completion");
-                attempt.NotifyGlobalLighting(.125f);
-                Check(attempt.NotifyLocalLighting(0,{0},.125f,error),"Rejected feedback blocked local lighting");
-                Check(attempt.UpdatePlacedProbes(0,{0},{},error),"Rejected feedback blocked placement reconciliation");
-                const auto next=attempt.NextFrame(.2)[0].entries[0];
-                const auto coverage=attempt.RegionCoverage(0);
-                Check(next.flags==GIWorkResetGeometry && next.primaryLightingChange==.625f &&
-                    next.scatterLightingChange==.625f && std::abs(next.primaryAgeSeconds-.3f)<1e-6f &&
-                    std::abs(next.scatterAgeSeconds-.3f)<1e-6f && coverage.updated==uint64_t(warm) &&
-                    coverage.incompleteAttempts==0u && coverage.primaryOnlyPublications==0u && coverage.pageFailures==0u,
-                    "Rejected feedback consumed pending lighting, publication age or completion statistics");
-                Check(attempt.RetireFeedback(0,next,{0,GIProbeComplete,next.elapsedSeconds,next.cycleIndex}) &&
-                    !attempt.HasPendingLightingUpdates(),"Malformed feedback failed to recover");
-            }
-        }
-        std::cout<<"[GIProbeWork] rejected feedback retirement: cold/warm identity, lighting, placement and isolated recovery PASS\n";
-    }
-
-    void ActiveUpdateAges()
-    {
-        VansGIProbeWorkScheduler scheduler;std::string error;
-        Check(scheduler.Configure({{32,{1,2,3},4}},1,32,error),"Age fixture configure failed");
-        for(uint32_t frame=0;frame<9;++frame)
-            for(const auto e:scheduler.NextFrame()[0].entries)
-                Check(scheduler.RetireFeedback(0,e,{e.probeIndex,e.probeIndex==1?uint32_t(GIProbeVoxelBudget):uint32_t(GIProbeComplete),e.elapsedSeconds,e.cycleIndex},true),
-                    "Age fixture completion failed");
-        auto coverage=scheduler.RegionCoverage(0);
-        Check(coverage.placed==3 && coverage.attempted==3 && coverage.updated==2 && coverage.incompleteAttempts==3 &&
-            coverage.oldestAttemptAge==2 && coverage.oldestCompletionAge==1 && coverage.oldestUnpublishedAge==9 &&
-            coverage.stepFailures==3 && coverage.heightFailures==0 && coverage.pageFailures==0 && coverage.coverageFailures==0,
-            "Audit did not distinguish scheduled unknown probes from successful lighting");
-        Check(scheduler.UpdatePlacedProbes(0,{2,3,4},{},error,{4}),"Age fixture recycle failed");
-        coverage=scheduler.RegionCoverage(0);
-        Check(coverage.attempted==2 && coverage.updated==2 && coverage.incompleteAttempts==0 && coverage.oldestUnpublishedAge==0,
-            "Removed probes or old world identities leaked into active age statistics");
-        for(const auto e:scheduler.NextFrame()[0].entries)
-            Check(scheduler.RetireFeedback(0,e,{e.probeIndex,1,e.elapsedSeconds,e.cycleIndex}),"Age fixture prewarm failed");
-        coverage=scheduler.RegionCoverage(0);
-        Check(coverage.attempted==3 && coverage.updated==3 && coverage.oldestCompletionAge==2,
-            "New placement age started at scene creation or lost retained completion history");
-        std::cout<<"[GIProbeWork] active ages: unknown retries, success, removal and recycled identity PASS\n";
-        // 非法记录各自在独立批次中退役；原调度器继续验证合法的不完整反馈统计。
-        for(uint32_t reason:{2u,4u,8u,16u,30u})
-        {
-            const auto e=scheduler.NextFrame()[0].entries[0];
-            Check(!VansGIProbeWorkScheduler(scheduler).RetireFeedback(0,e,{e.probeIndex,reason,e.elapsedSeconds,e.cycleIndex}),"Hardware feedback accepted a world failure");
-            Check(!VansGIProbeWorkScheduler(scheduler).RetireFeedback(0,e,{e.probeIndex,reason|1u,e.elapsedSeconds,e.cycleIndex},true),"Mixed success/failure feedback accepted");
-            Check(!VansGIProbeWorkScheduler(scheduler).RetireFeedback(0,e,{e.probeIndex,512u,e.elapsedSeconds,e.cycleIndex},true),"Unknown failure bit accepted");
-            Check(!VansGIProbeWorkScheduler(scheduler).RetireFeedback(0,e,{e.probeIndex,0u,e.elapsedSeconds,e.cycleIndex},true),"Unwritten feedback accepted as an incomplete query");
-            Check(scheduler.RetireFeedback(0,e,{e.probeIndex,reason,e.elapsedSeconds,e.cycleIndex},true),"World failure reason rejected");
-        }
-        coverage=scheduler.RegionCoverage(0);
-        Check(coverage.heightFailures==2 && coverage.pageFailures==2 && coverage.stepFailures==5 && coverage.coverageFailures==2,
-            "Failure reason accounting changed across placement or combined causes");
-        for(uint32_t reason:{32u,64u,128u,256u,480u})
-        {
-            const auto e=scheduler.NextFrame()[0].entries[0];
-            Check(!VansGIProbeWorkScheduler(scheduler).RetireFeedback(0,e,{e.probeIndex,reason,e.elapsedSeconds,e.cycleIndex}),"Hardware feedback accepted auxiliary world-query failure");
-            Check(scheduler.RetireFeedback(0,e,{e.probeIndex,reason,e.elapsedSeconds,e.cycleIndex},true),"Auxiliary world-query failure rejected");
-        }
-        coverage=scheduler.RegionCoverage(0);
-        Check(coverage.heightFailures==2 && coverage.pageFailures==2 && coverage.stepFailures==5 && coverage.coverageFailures==2 &&
-            coverage.scatterHeightFailures==2 && coverage.scatterPageFailures==2 && coverage.scatterStepFailures==2 && coverage.scatterCoverageFailures==2,
-            "Auxiliary failures contaminated primary geometry diagnostics or lost combined reasons");
-        const auto e=scheduler.NextFrame()[0].entries[0];
-        Check(scheduler.RetireFeedback(0,e,{e.probeIndex,GIProbeVoxelPage|GIProbeScatterVoxelBudget,e.elapsedSeconds,e.cycleIndex},true),
-            "Combined primary and auxiliary failure rejected");
-        coverage=scheduler.RegionCoverage(0);
-        Check(coverage.pageFailures==3 && coverage.scatterStepFailures==3,"Combined primary/auxiliary failure was not counted independently");
-        VansGIProbeWorkScheduler partial;Check(partial.Configure({{256,{0}}},1,256,error),"Partial scheduler setup failed");
-        constexpr uint32_t status=GIProbePrimaryPublished|GIProbeScatterVoxelPage;
-        auto request=partial.NextFrame()[0].entries[0];
-        Check(!VansGIProbeWorkScheduler(partial).RetireFeedback(0,request,{0,status,request.elapsedSeconds,request.cycleIndex},true),"Cold primary-only publication accepted");
-        Check(partial.RetireFeedback(0,request,{0,GIProbeComplete,request.elapsedSeconds,request.cycleIndex}),"Partial fixture prewarm failed");
-        partial.NotifyGlobalLighting(1.0f);
-        for(uint32_t i=0;i<4;++i)
-        {
-            request=partial.NextFrame()[0].entries[0];
-            Check(request.flags==0u && request.primaryLightingChange==(i==0?1.0f:0.0f) && request.scatterLightingChange==1.0f,"Partial publication replayed the consumed primary lighting reset");
-            Check(!VansGIProbeWorkScheduler(partial).RetireFeedback(0,request,{0,status|GIProbeVoxelPage,request.elapsedSeconds,request.cycleIndex},true),"Primary failure was published as valid");
-            Check(!VansGIProbeWorkScheduler(partial).RetireFeedback(0,request,{0,status,request.elapsedSeconds,request.cycleIndex}),"Hardware accepted partial world publication");
-            Check(partial.RetireFeedback(0,request,{0,status,request.elapsedSeconds,request.cycleIndex},true),"Valid partial world publication rejected");
-            Check(!partial.RetireFeedback(0,request,{0,status,request.elapsedSeconds,request.cycleIndex},true),"Replayed partial feedback accepted");
-        }
-        const auto partialCoverage=partial.RegionCoverage(0);
-        Check(partialCoverage.minCompletedUpdates==1&&partialCoverage.primaryOnlyPublications==4&&partialCoverage.incompleteAttempts==4&&
-            partialCoverage.oldestCompletionAge==4&&partialCoverage.scatterPageFailures==4,"Partial publication hid stale full lighting or inflated completion");
-        partial.ResetGeometry();request=partial.NextFrame()[0].entries[0];
-        Check(!VansGIProbeWorkScheduler(partial).RetireFeedback(0,request,{0,status,request.elapsedSeconds,request.cycleIndex},true),"Geometry reset accepted old scattering");
-        Check(partial.RetireFeedback(0,request,{0,GIProbeScatterVoxelPage,request.elapsedSeconds,request.cycleIndex},true),"Geometry failure rejected");
-        request=partial.NextFrame()[0].entries[0];Check(request.flags==GIWorkResetGeometry,"Geometry failure consumed reset request");
-        Check(partial.RetireFeedback(0,request,{0,GIProbeComplete,request.elapsedSeconds,request.cycleIndex}),"Full recovery rejected");
-        Check(partial.RegionCoverage(0).minCompletedUpdates==2,"Recovery lost complete update accounting");
-        std::cout<<"[GIProbeWork] primary-only feedback: strict validity, reset consumption, full age, repeated failure and recovery PASS\n";
-    }
-
-    void AllPlacedCoverage()
-    {
-        // 小预算、整除/非整除数量、队尾回绕及持续静态光照都必须反复覆盖所有地址。
-        for (uint32_t budget : {64u, 256u, 2048u})
-        for (uint32_t count : {1u, 127u, 128u})
-        {
-            GIProbeWorkRegion region; region.raysPerProbe = 64;
-            for (uint32_t i = 0; i < count; ++i) region.probeIndices.push_back(i * 7u);
-            VansGIProbeWorkScheduler scheduler; std::string error;
-            Check(scheduler.Configure({region}, 32, budget, error), "all placed setup failed");
-            const uint32_t perFrame = (std::min)({count, 32u, budget / 64u});
-            const uint32_t cycleFrames = (count + perFrame - 1u) / perFrame;
-            for (uint32_t frame = 0; frame < cycleFrames * 3u; ++frame)
-            {
-                const auto& batch = scheduler.NextFrame()[0];
-                Check(batch.RayCount() == perFrame * 64u && batch.entries.size() == perFrame, "complete work lost budget or directions");
-                std::set<uint32_t> ids;
-                for (const auto& entry : batch.entries)
-                {
-                    Check(ids.insert(entry.probeIndex).second, "wrapped queue updated same probe twice in a frame");
-                    Check(scheduler.RetireFeedback(0, entry, {entry.probeIndex,1u,entry.elapsedSeconds,entry.cycleIndex}),
-                        "completion feedback rejected");
-                }
-            }
-            const auto coverage = scheduler.RegionCoverage(0);
-            Check(coverage.placed == count && coverage.updated == count && coverage.minCompletedUpdates >= 3u,
-                "placed probe did not complete three updates under static lighting");
-        }
-
-        // 旧策略会让 1024-ray 区域永远错过只剩 768 rays 的帧尾，下一帧又先处理廉价区域。
-        VansGIProbeWorkScheduler mixed; std::string error;
-        Check(mixed.Configure({{256,{0,1}}, {1024,{4,8}}}, 2, 1024, error), "mixed cost setup failed");
-        for (uint32_t frame = 0; frame < 12; ++frame)
-        {
-            const auto& work = mixed.NextFrame();
-            uint64_t rays = 0;
-            for (size_t r = 0; r < work.size(); ++r)
-            {
-                rays += work[r].RayCount();
-                for (const auto& entry : work[r].entries)
-                    Check(mixed.RetireFeedback(r, entry, {entry.probeIndex,1,entry.elapsedSeconds,entry.cycleIndex}), "mixed feedback rejected");
-            }
-            Check(rays <= 1024, "fairness exceeded the ray budget");
-        }
-        for (size_t r = 0; r < 2; ++r)
-            Check(mixed.RegionCoverage(r).minCompletedUpdates >= 3, "mixed-cost region starved");
-
-        // DustV3 的实际容量/预算：每帧 256 个完整 probe，256 帧覆盖全部 65536 个。
-        // 每帧重置光照也不能重置游标；取消提交不算完成，仍必须继续轮到所有地址。
-        for (bool resetEveryFrame : {false, true})
-        {
-            GIProbeWorkRegion region; region.raysPerProbe = 256;
-            for (uint32_t i = 0; i < 65536; ++i) region.probeIndices.push_back(i);
-            VansGIProbeWorkScheduler scheduler;
-            Check(scheduler.Configure({region}, 4096, 65536, error), "DustV3 budget setup failed");
-            for (uint32_t frame = 0; frame < 768; ++frame)
-            {
-                if (resetEveryFrame) scheduler.NotifyGlobalLighting(1.0f);
-                const auto& batch = scheduler.NextFrame()[0];
-                Check(batch.entries.size() == 256 && batch.RayCount() == 65536, "DustV3 frame budget changed");
-                if (frame == 0)
-                    Check(scheduler.RegionCoverage(0).updated == 0, "issued work counted as GPU completion");
-                for (const auto& entry : batch.entries)
-                {
-                    Check(entry.flags == (frame < 256 ? GIWorkResetGeometry : 0u) && entry.primaryLightingChange==(resetEveryFrame?1.0f:0.0f), "lighting reset lost its pending work");
-                    Check(scheduler.RetireFeedback(0, entry, {entry.probeIndex,1,entry.elapsedSeconds,entry.cycleIndex}), "DustV3 completion rejected");
-                }
-                if ((frame + 1u) % 256u == 0u)
-                {
-                    const auto coverage = scheduler.RegionCoverage(0);
-                    Check(coverage.updated == 65536 && coverage.minCompletedUpdates == (frame + 1u) / 256u &&
-                        coverage.maxCompletedUpdates == coverage.minCompletedUpdates, "DustV3 all-placed coverage interval exceeded");
-                }
-            }
-        }
-        VansGIProbeWorkScheduler retry;
-        Check(retry.Configure({{256,{}}, {256,{4}}},1,256,error), "empty region setup failed");
-        const auto dropped = retry.NextFrame()[1].entries[0];
-        const auto fresh = retry.NextFrame()[1].entries[0];
-        Check(fresh.flags == GIWorkResetGeometry && fresh.cycleIndex != dropped.cycleIndex, "lost completion suppressed retry");
-        Check(!retry.RetireFeedback(1,dropped,{4,1,dropped.elapsedSeconds,dropped.cycleIndex}), "stale completion accepted");
-        Check(!retry.RetireFeedback(1,fresh,{4,0,fresh.elapsedSeconds,fresh.cycleIndex}), "unfinished GPU work counted as complete");
-        retry.NotifyGlobalLighting(.25f);
-        const auto recovered = retry.NextFrame()[1].entries[0];
-        Check(recovered.cycleIndex != fresh.cycleIndex && recovered.flags == GIWorkResetGeometry,
-            "Rejected GPU work did not issue a fresh recovery");
-        Check(!retry.RetireFeedback(1,fresh,{4,1,fresh.elapsedSeconds,fresh.cycleIndex}), "Retired feedback consumed the new issue");
-        Check(retry.RetireFeedback(1,recovered,{4,1,recovered.elapsedSeconds,recovered.cycleIndex}), "retry completion rejected");
-        Check(retry.RegionCoverage(1).minCompletedUpdates == 1, "dropped work inflated coverage");
-        retry.NotifyGlobalLighting(1.0f);
-        const auto pending=retry.NextFrame()[1].entries[0];
-        Check(retry.RetireFeedback(1,pending,{4,GIProbeVoxelPage,pending.elapsedSeconds,pending.cycleIndex},true),"World unknown feedback was not consumed");
-        Check(retry.RegionCoverage(1).minCompletedUpdates==1,"World unknown feedback inflated completion count");
-        Check(retry.NextFrame()[1].entries[0].primaryLightingChange==1.0f,"World unknown feedback lost the reset request");
-        std::cout << "[GIProbeWork] all placed repeated coverage, mixed-cost fairness, DustV3 65536 probes / 256-frame sweep, reset and completion retry PASS\n";
     }
 
     void TracePolicyOwnership()
@@ -1250,29 +590,6 @@ namespace
         Check(!scene->AreGIProbeResourcesDirty() && GIProbeTraceSettingsEqual(scene->GetGISettings().regions[0].trace, changed.regions[0].trace),
             "Query edit did not preserve scene resource ownership");
 
-        VansGIProbeWorkScheduler scheduler;
-        std::string error;
-        Check(scheduler.Configure({GIProbeWorkRegion{64,{0,1}},GIProbeWorkRegion{64,{0,1}}},4,256,error),
-            "Query reset fixture failed");
-        const auto initial = scheduler.NextFrame();
-        for (size_t region = 0; region < initial.size(); ++region)
-            for (const auto& entry : initial[region].entries)
-                Check(scheduler.RetireFeedback(region,entry,{entry.probeIndex,GIProbeComplete,entry.elapsedSeconds,entry.cycleIndex}),
-                    "Query reset initial feedback failed");
-        scheduler.NotifyGlobalLighting(.5f);
-        scheduler.ResetGeometry(0);
-        bool rejected = false;
-        try { scheduler.ResetGeometry(2); } catch (const std::out_of_range&) { rejected = true; }
-        Check(rejected, "Invalid query region was accepted");
-        const auto work = scheduler.NextFrame();
-        for (size_t region = 0; region < work.size(); ++region)
-            for (const auto& entry : work[region].entries)
-            {
-                Check(((entry.flags & GIWorkResetGeometry) != 0u) == (region == 0),
-                    "Query reset changed another region's geometry history");
-                Check(entry.primaryLightingChange > 0 && entry.scatterLightingChange > 0,
-                    "Query reset discarded unconsumed lighting changes");
-            }
     }
 
     void AmbientSkyBudgetOwnership()
@@ -1374,7 +691,6 @@ namespace
             settings.placement.minProbeSpacing = 0.125f;
             settings.placement.maxProbeSpacing = 3.25f;
             settings.placement.parentProbeMaxSize = 2.75f;
-            settings.placement.maxProbeCount = 90001;
             settings.placement.maxProbeUpdatesPerFrame = 777;
             settings.placement.maxRaysPerFrame = 23456;
             Check(api.ApplyGISettings(settings), "GI authoring settings Apply failed");
@@ -1392,7 +708,7 @@ namespace
             Check(applied.world.enabled==enabled&&applied.world.voxelSize==.5f&&applied.world.coverageDistance==128&&applied.world.extinctionScale==1.25f&&
                 applied.world.levelCount==4&&applied.world.maxBricks==2048&&applied.world.bricksPerFrame==32&&applied.world.maxTraceSteps==384,"World GI controls did not reach native settings");
             Check((applied.regions[0].mode == GIProbeRegionMode::Adaptive) == enabled && applied.placement.minProbeSpacing == 0.125f
-                && applied.placement.maxProbeSpacing == 3.25f && applied.placement.parentProbeMaxSize == 2.75f && applied.placement.maxProbeCount == 90001
+                && applied.placement.maxProbeSpacing == 3.25f && applied.placement.parentProbeMaxSize == 2.75f
                 && applied.placement.maxProbeUpdatesPerFrame == 777 && applied.placement.maxRaysPerFrame == 23456,
                 "GI placement controls did not reach native settings");
             Check(!applied.regions[0].overrideGridDimensions && applied.regions[0].size == initial.regions[0].size
@@ -1420,7 +736,7 @@ namespace
                 throw std::runtime_error("GI saved settings failed production decode: " + error);
             Check(config.globalIllumination.has_value(), "GI saved settings missing after production decode");
             const auto& decoded = *config.globalIllumination;
-            for (int invalid = 0; invalid < 16; ++invalid)
+            for (int invalid = 0; invalid < 17; ++invalid)
             {
                 auto rejected = json["settings"];
                 auto& gi = rejected["globalIllumination"];
@@ -1440,6 +756,7 @@ namespace
                 if (invalid == 13) gi["ambientSkyCache"]["cellUpdatesPerFrame"] = -1;
                 if (invalid == 14) gi["ambientSkyCache"]["cellUpdatesPerFrame"] = 1.5;
                 if (invalid == 15) gi["ambientSkyCache"]["cellUpdatesPerFrame"] = uint64_t(UINT32_MAX) + 1;
+                if (invalid == 16) gi["placement"]["maxProbeCount"] = 65536;
                 Vans::VansSceneRenderSettingsConfig rejectedConfig;
                 Check(!Vans::VansSceneRenderSettingsConfigReader::Read(Vans::DecodeSerializedValueJson(rejected), rejectedConfig, error) && !error.empty(),
                     "Invalid or obsolete GI placement config was silently accepted");
@@ -1458,7 +775,7 @@ namespace
             Check(decoded.world.enabled==enabled&&decoded.world.voxelSize==.5f&&decoded.world.coverageDistance==128&&decoded.world.extinctionScale==1.25f&&
                 decoded.world.levelCount==4&&decoded.world.maxBricks==2048&&decoded.world.bricksPerFrame==32&&decoded.world.maxTraceSteps==384,"World GI settings lost values during explicit save/reload");
             Check((decoded.regions[0].mode == "adaptive") == enabled && decoded.placement.minProbeSpacing == 0.125f
-                && decoded.placement.maxProbeSpacing == 3.25f && decoded.placement.parentProbeMaxSize == 2.75f && decoded.placement.maxProbeCount == 90001
+                && decoded.placement.maxProbeSpacing == 3.25f && decoded.placement.parentProbeMaxSize == 2.75f
                 && decoded.placement.maxProbeUpdatesPerFrame == 777 && decoded.placement.maxRaysPerFrame == 23456,
                 "GI placement lost values during explicit save/reload");
             Check(decoded.regions.size() == 2 && decoded.regions[0].size.has_value() && !decoded.regions[0].gridDimensions.has_value()
@@ -1477,11 +794,10 @@ bool TestGIProbeWorkContract(const Vans::VansSerializedValue& environment)
 {
     try
     {
-        RejectedFeedbackRetirement();
         FrameCostOwnership();
         MemoryPublicationOwnership();
         WorkPublicationOwnership();
-        TextureLightingContentOwnership(); TextureRadianceMeasurement(); LightingNotificationBenchmark(); ScreenLightingHistoryOwnership(); PendingLightingPropagation(); IndependentLightingPublication(); ReceiverGeometryOwnership(); LightingResponseMagnitude(); LightingChangeOwnership(); LocalLightingEdits(); CompleteBudgetWork(); EditedPlacement(); ScrollingPlacement(); BalancedWorldSweeps(); WorldPrewarmBudget(); ActiveUpdateAges(); AllPlacedCoverage(); TracePolicyOwnership(); AmbientSkyBudgetOwnership(); ConfigurationOwnership(environment);
+        TextureLightingContentOwnership(); TextureRadianceMeasurement(); ScreenLightingHistoryOwnership(); ReceiverGeometryOwnership(); LightingResponseMagnitude(); LightingChangeOwnership(); TracePolicyOwnership(); AmbientSkyBudgetOwnership(); ConfigurationOwnership(environment);
         std::cout << "[GIProbeWork] PASS: complete probe sequence, cost-aware budgets, native API controls, independent ownership and explicit save/reload\n";
         return true;
     }

@@ -1,4 +1,7 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "VansBoneMaskEditorWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../../AssetCore/VansAssetGuid.h"
@@ -348,7 +351,7 @@ void VansBoneMaskEditorWindow::DrawSkeletonTree()
 	ImGui::Checkbox("Lock Selection", &m_LockSelection);
 	ImGui::SameLine();
 	ImGui::Checkbox("Weighted Only", &m_ShowOnlyWeighted);
-	ImGui::Separator();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 	if (!m_Skeleton.available)
 	{
 		ImGui::TextDisabled("Choose a Preview Skeleton model.");
@@ -579,14 +582,14 @@ void VansBoneMaskEditorWindow::DrawRulesPanel()
 		}
 	}
 
-	ImGui::SeparatorText("Templates");
+	VansEditorWidgets::GroupHeader("Templates");
 	for (const char* name : { "Upper Body", "Lower Body", "Left Arm", "Right Arm", "Left Hand", "Right Hand" })
 	{
 		if (ImGui::SmallButton(name)) ApplyTemplate(name);
 		if (std::strcmp(name, "Right Hand") != 0) ImGui::SameLine();
 	}
 
-	ImGui::SeparatorText("Branch Rules");
+	VansEditorWidgets::GroupHeader("Branch Rules");
 	if (ImGui::Button("+ Include")) AddRule(VansBoneMaskRuleMode::Include);
 	ImGui::SameLine();
 	if (ImGui::Button("+ Exclude")) AddRule(VansBoneMaskRuleMode::Exclude);
@@ -598,7 +601,7 @@ void VansBoneMaskEditorWindow::DrawRulesPanel()
 	}
 	if (m_SelectedRule >= 0 && m_SelectedRule < static_cast<int>(m_Asset.branchRules.size()))
 	{
-		ImGui::SeparatorText("Selected Rule");
+		VansEditorWidgets::GroupHeader("Selected Rule");
 		auto& rule = m_Asset.branchRules[m_SelectedRule];
 		int mode = rule.mode == VansBoneMaskRuleMode::Include ? 0 : 1;
 		if (ImGui::Combo("Mode", &mode, "Include\0Exclude\0"))
@@ -653,7 +656,7 @@ void VansBoneMaskEditorWindow::DrawRulesPanel()
 		}
 	}
 
-	ImGui::SeparatorText("Explicit Weight Brush");
+	VansEditorWidgets::GroupHeader("Explicit Weight Brush");
 	if (m_SelectedBones.empty())
 		ImGui::TextDisabled("Select one or more bones (Ctrl-click for multi-select).");
 	else
@@ -686,13 +689,13 @@ void VansBoneMaskEditorWindow::DrawRulesPanel()
 
 void VansBoneMaskEditorWindow::DrawDiagnostics()
 {
-	ImGui::SeparatorText("Compile Diagnostics");
+	VansEditorWidgets::GroupHeader("Compile Diagnostics");
 	if (!m_LastError.empty())
-		ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.3f, 1.0f), "%s", m_LastError.c_str());
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_LastError.c_str());
 	if (!m_Skeleton.available)
 	{
 		if (!m_Skeleton.error.empty())
-			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "%s", m_Skeleton.error.c_str());
+			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_Skeleton.error.c_str());
 		else
 			ImGui::TextDisabled("Preview compilation waits for a skeleton model.");
 		return;
@@ -700,14 +703,14 @@ void VansBoneMaskEditorWindow::DrawDiagnostics()
 	ImGui::Text("Bones: %zu   Active: %zu   Root Weight: %.3f",
 		m_Compiled.weights.size(), m_Compiled.activeBones.size(), m_Compiled.rootWeight);
 	if (m_Compiled.allZero)
-		ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), "Warning: the compiled mask is all zero.");
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Warning), "Warning: the compiled mask is all zero.");
 	if (m_Compiled.rootWeight > 0.0001f)
-		ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Warning),
 			"Root is weighted; Layers using Ignore Root Motion should verify this intentionally.");
 	for (const auto& diagnostic : m_Compiled.diagnostics)
 	{
 		const ImVec4 color = diagnostic.severity == VansBoneMaskDiagnosticSeverity::Error
-			? ImVec4(1.0f, 0.32f, 0.28f, 1.0f) : ImVec4(1.0f, 0.72f, 0.25f, 1.0f);
+			? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error) : VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Warning);
 		ImGui::TextColored(color, "%s%s%s",
 			diagnostic.ruleId.empty() ? "" : "[",
 			diagnostic.ruleId.empty() ? "" : diagnostic.ruleId.c_str(),
@@ -732,7 +735,7 @@ void VansBoneMaskEditorWindow::DrawToolbar(Vans::EditorAPI::IEngineEditorAPI& ed
 	if (ImGui::Button("Compile")) Recompile();
 	ImGui::SameLine();
 	const bool dirty = m_WorkingDirty || (m_Document && m_Document->IsDirty());
-	ImGui::TextColored(dirty ? ImVec4(1.0f, 0.72f, 0.25f, 1.0f) : ImVec4(0.45f, 0.85f, 0.55f, 1.0f),
+	ImGui::TextColored(dirty ? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Warning) : VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success),
 		dirty ? "Unsaved" : "Saved");
 }
 
@@ -785,9 +788,9 @@ void VansBoneMaskEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& edi
 		else if (ImGui::IsKeyPressed(ImGuiKey_Y, false)) Redo();
 	}
 	DrawToolbar(editorAPI);
-	ImGui::Separator();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 	if (ImGui::BeginTable("BoneMaskWorkspace", 3,
-		ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV,
+		ImGuiTableFlags_Resizable | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize),
 		ImVec2(0.0f, ImGui::GetContentRegionAvail().y * 0.72f)))
 	{
 		ImGui::TableSetupColumn("Tree", ImGuiTableColumnFlags_WidthFixed, 285.0f);

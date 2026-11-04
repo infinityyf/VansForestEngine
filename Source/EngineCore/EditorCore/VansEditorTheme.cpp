@@ -3,13 +3,35 @@
 
 #include "../Util/VansLog.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include <Windows.h>
 
 #include <array>
 #include <filesystem>
+#include <cmath>
 
 namespace
 {
+VansGraphics::VansEditorStyleConfiguration g_EditorMetrics;
+float g_EditorContentScale = 1.0f;
+
+// 原生键盘导航继续画自己的焦点；鼠标编辑也需要焦点轮廓，不能靠常态输入框代替。
+void DrawEditingFocus(ImGuiContext* context, ImGuiContextHook*)
+{
+	if (!context->NavDisableHighlight || !context->NavIdIsAlive || context->ActiveId == 0 ||
+		context->ActiveId != context->NavId || context->ActiveIdWindow != context->NavWindow)
+		return;
+	ImGuiWindow* window = context->NavWindow;
+	if (!window || window->Hidden || window->SkipItems) return;
+	ImRect rectangle = ImGui::WindowRectRelToAbs(window, window->NavRectRel[context->NavLayer]);
+	if (rectangle.IsInverted() || !rectangle.Overlaps(window->ClipRect)) return;
+	window->DrawList->PushClipRect(window->ClipRect.Min, window->ClipRect.Max, true);
+	window->DrawList->AddRect(rectangle.Min, rectangle.Max,
+		ImGui::GetColorU32(VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Accent)),
+		0.0f, 0, 2.0f * g_EditorContentScale);
+	window->DrawList->PopClipRect();
+}
+
 std::filesystem::path ResolveSystemFont(std::string_view candidate)
 {
 	const std::filesystem::path configured(candidate);
@@ -24,43 +46,62 @@ std::filesystem::path ResolveSystemFont(std::string_view candidate)
 }
 }
 
-void VansGraphics::VansEditorTheme::Apply(const VansEditorConfiguration& configuration)
+void VansGraphics::VansEditorTheme::Apply(const VansEditorConfiguration& configuration, float contentScale)
 {
+	IM_ASSERT(std::isfinite(contentScale) && contentScale > 0.0f);
 	ImGuiIO& io = ImGui::GetIO();
 
-	ImFont* primaryFont = nullptr;
-	for (const std::string& candidate : configuration.fonts.primaryCandidates)
+	// 每个字体角色都合并中文；字体句柄由当前 ImGui atlas 持有。
+	const auto loadRole = [&](const std::vector<std::string>& candidates, float size)
 	{
-		const std::string path = ResolveSystemFont(candidate).string();
-		primaryFont = io.Fonts->AddFontFromFileTTF(path.c_str(), configuration.fonts.sizePixels);
-		if (primaryFont)
-			break;
-	}
-	if (!primaryFont)
-		primaryFont = io.Fonts->AddFontDefault();
-
-	ImFontConfig chineseFontConfig;
-	chineseFontConfig.MergeMode = true;
-	chineseFontConfig.PixelSnapH = true;
-
-	const ImWchar* chineseGlyphRanges = io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
-	ImFont* fallbackFont = nullptr;
-	for (const std::string& candidate : configuration.fonts.fallbackCandidates)
-	{
-		const std::string path = ResolveSystemFont(candidate).string();
-		fallbackFont = io.Fonts->AddFontFromFileTTF(
-			path.c_str(),
-			configuration.fonts.sizePixels,
-			&chineseFontConfig,
-			chineseGlyphRanges);
-		if (fallbackFont)
-			break;
-	}
-
-	if (!fallbackFont)
-	{
-		VANS_LOG_WARN("[ImGui] Failed to load a Chinese fallback font. UTF-8 Chinese text may render as '?'");
-	}
+		size *= contentScale;
+		ImFont* font = nullptr;
+		for (const std::string& candidate : candidates)
+		{
+			const std::string path = ResolveSystemFont(candidate).string();
+			if (!std::filesystem::is_regular_file(path)) continue;
+			font = io.Fonts->AddFontFromFileTTF(path.c_str(), size);
+			if (font) break;
+		}
+		if (!font) { ImFontConfig fallback; fallback.SizePixels = size; font = io.Fonts->AddFontDefault(&fallback); }
+		ImFontConfig chinese;
+		chinese.MergeMode = true;
+		chinese.PixelSnapH = true;
+		bool merged = false;
+		for (const std::string& candidate : configuration.fonts.fallbackCandidates)
+		{
+			const std::string path = ResolveSystemFont(candidate).string();
+			if (!std::filesystem::is_regular_file(path)) continue;
+			if (io.Fonts->AddFontFromFileTTF(path.c_str(), size, &chinese,
+				io.Fonts->GetGlyphRangesChineseSimplifiedCommon())) { merged = true; break; }
+		}
+		if (!merged) VANS_LOG_WARN("[ImGui] Chinese fallback is unavailable for a configured font role");
+		return font;
+	};
+	io.FontDefault = loadRole(configuration.fonts.primaryCandidates, configuration.fonts.sizePixels);
+	loadRole(configuration.fonts.emphasisCandidates, configuration.fonts.sizePixels);
+	loadRole(configuration.fonts.emphasisCandidates, configuration.fonts.headingSizePixels);
+	loadRole(configuration.fonts.primaryCandidates, configuration.fonts.captionSizePixels);
+	loadRole(configuration.fonts.monospaceCandidates, configuration.fonts.monospaceSizePixels);
+	g_EditorContentScale = contentScale;
+	ImGuiContext* context = ImGui::GetCurrentContext();
+	const ImGuiID owner = ImHashStr("ForestEditorEditingFocus");
+	for (const auto& hook : context->Hooks)
+		if (hook.Owner == owner) ImGui::RemoveContextHook(context, hook.HookId);
+	ImGuiContextHook focus;
+	focus.Type = ImGuiContextHookType_EndFramePre;
+	focus.Owner = owner;
+	focus.Callback = DrawEditingFocus;
+	ImGui::AddContextHook(context, &focus);
+	g_EditorMetrics = configuration.style;
+	for (float* value : {&g_EditorMetrics.rowHeight, &g_EditorMetrics.headerHeight, &g_EditorMetrics.toolbarHeight,
+		&g_EditorMetrics.labelMinimum, &g_EditorMetrics.labelMaximum, &g_EditorMetrics.stackedPropertyWidth,
+		&g_EditorMetrics.hierarchyWidth, &g_EditorMetrics.inspectorWidth, &g_EditorMetrics.browserTreeWidth,
+		&g_EditorMetrics.assetTileWidth, &g_EditorMetrics.assetTileHeight, &g_EditorMetrics.assetIconSize,
+		&g_EditorMetrics.bottomPanelHeight, &g_EditorMetrics.animationPreviewSize[0], &g_EditorMetrics.animationPreviewSize[1],
+		&g_EditorMetrics.bindingListWidth, &g_EditorMetrics.bindingColumnsMinimum,
+		&g_EditorMetrics.startupContentWidth, &g_EditorMetrics.startupColumnsMinimum,
+		&g_EditorMetrics.startupPanelHeight}) *value *= contentScale;
 
 	io.Fonts->Build();
 
@@ -91,56 +132,56 @@ void VansGraphics::VansEditorTheme::Apply(const VansEditorConfiguration& configu
 	style.TabBorderSize = configuredStyle.tabBorderSize;
 
 	style.WindowTitleAlign = ImVec2(configuredStyle.windowTitleAlign[0], configuredStyle.windowTitleAlign[1]);
-	style.SeparatorTextAlign = ImVec2(configuredStyle.separatorTextAlign[0], configuredStyle.separatorTextAlign[1]);
 
+	ImGui::GetStyle().ScaleAllSizes(contentScale);
 	ImVec4* c = style.Colors;
-	c[ImGuiCol_WindowBg] = ImVec4(0.067f, 0.067f, 0.067f, 1.00f);
-	c[ImGuiCol_ChildBg] = ImVec4(0.067f, 0.067f, 0.067f, 1.00f);
-	c[ImGuiCol_PopupBg] = ImVec4(0.082f, 0.082f, 0.090f, 0.98f);
-	c[ImGuiCol_MenuBarBg] = ImVec4(0.055f, 0.055f, 0.055f, 1.00f);
-	c[ImGuiCol_Border] = ImVec4(0.16f, 0.16f, 0.18f, 0.50f);
+	c[ImGuiCol_WindowBg] = Color(VansEditorColor::Surface1);
+	c[ImGuiCol_ChildBg] = Color(VansEditorColor::Surface1);
+	c[ImGuiCol_PopupBg] = Color(VansEditorColor::Surface2);
+	c[ImGuiCol_MenuBarBg] = Color(VansEditorColor::Surface0);
+	c[ImGuiCol_Border] = Color(VansEditorColor::ControlBorder);
 	c[ImGuiCol_BorderShadow] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-	c[ImGuiCol_FrameBg] = ImVec4(0.09f, 0.09f, 0.10f, 1.00f);
-	c[ImGuiCol_FrameBgHovered] = ImVec4(0.14f, 0.14f, 0.16f, 1.00f);
-	c[ImGuiCol_FrameBgActive] = ImVec4(0.10f, 0.28f, 0.50f, 0.80f);
-	c[ImGuiCol_TitleBg] = ImVec4(0.047f, 0.047f, 0.047f, 1.00f);
-	c[ImGuiCol_TitleBgActive] = ImVec4(0.059f, 0.059f, 0.059f, 1.00f);
-	c[ImGuiCol_TitleBgCollapsed] = ImVec4(0.047f, 0.047f, 0.047f, 0.75f);
-	c[ImGuiCol_Tab] = ImVec4(0.067f, 0.067f, 0.075f, 1.00f);
-	c[ImGuiCol_TabHovered] = ImVec4(0.15f, 0.33f, 0.55f, 0.80f);
-	c[ImGuiCol_TabActive] = ImVec4(0.12f, 0.28f, 0.48f, 1.00f);
-	c[ImGuiCol_TabUnfocused] = ImVec4(0.055f, 0.055f, 0.060f, 1.00f);
-	c[ImGuiCol_TabUnfocusedActive] = ImVec4(0.08f, 0.08f, 0.09f, 1.00f);
-	c[ImGuiCol_Button] = ImVec4(0.13f, 0.13f, 0.15f, 1.00f);
-	c[ImGuiCol_ButtonHovered] = ImVec4(0.15f, 0.33f, 0.55f, 0.80f);
-	c[ImGuiCol_ButtonActive] = ImVec4(0.11f, 0.27f, 0.48f, 1.00f);
-	c[ImGuiCol_Header] = ImVec4(0.10f, 0.10f, 0.12f, 1.00f);
-	c[ImGuiCol_HeaderHovered] = ImVec4(0.15f, 0.33f, 0.55f, 0.80f);
-	c[ImGuiCol_HeaderActive] = ImVec4(0.12f, 0.28f, 0.48f, 1.00f);
+	c[ImGuiCol_FrameBg] = Color(VansEditorColor::Surface3);
+	c[ImGuiCol_FrameBgHovered] = Color(VansEditorColor::Surface4);
+	c[ImGuiCol_FrameBgActive] = Color(VansEditorColor::Surface3);
+	c[ImGuiCol_TitleBg] = Color(VansEditorColor::Surface0);
+	c[ImGuiCol_TitleBgActive] = Color(VansEditorColor::Surface2);
+	c[ImGuiCol_TitleBgCollapsed] = Color(VansEditorColor::Surface0);
+	c[ImGuiCol_Tab] = Color(VansEditorColor::Surface1);
+	c[ImGuiCol_TabHovered] = Color(VansEditorColor::Surface4);
+	c[ImGuiCol_TabActive] = Color(VansEditorColor::AccentSoft);
+	c[ImGuiCol_TabUnfocused] = Color(VansEditorColor::Surface0);
+	c[ImGuiCol_TabUnfocusedActive] = Color(VansEditorColor::Surface2);
+	c[ImGuiCol_Button] = Color(VansEditorColor::Surface2);
+	c[ImGuiCol_ButtonHovered] = Color(VansEditorColor::Surface4);
+	c[ImGuiCol_ButtonActive] = Color(VansEditorColor::AccentSoft);
+	c[ImGuiCol_Header] = Color(VansEditorColor::Surface2);
+	c[ImGuiCol_HeaderHovered] = Color(VansEditorColor::Surface4);
+	c[ImGuiCol_HeaderActive] = Color(VansEditorColor::AccentSoft);
 	c[ImGuiCol_ScrollbarBg] = ImVec4(0.05f, 0.05f, 0.05f, 0.60f);
 	c[ImGuiCol_ScrollbarGrab] = ImVec4(0.22f, 0.22f, 0.24f, 1.00f);
 	c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.32f, 0.32f, 0.34f, 1.00f);
 	c[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.42f, 0.42f, 0.44f, 1.00f);
-	c[ImGuiCol_SliderGrab] = ImVec4(0.22f, 0.46f, 0.73f, 1.00f);
-	c[ImGuiCol_SliderGrabActive] = ImVec4(0.28f, 0.52f, 0.80f, 1.00f);
-	c[ImGuiCol_CheckMark] = ImVec4(0.28f, 0.56f, 0.88f, 1.00f);
-	c[ImGuiCol_Separator] = ImVec4(0.22f, 0.22f, 0.24f, 0.50f);
-	c[ImGuiCol_SeparatorHovered] = ImVec4(0.18f, 0.38f, 0.62f, 0.78f);
-	c[ImGuiCol_SeparatorActive] = ImVec4(0.14f, 0.34f, 0.58f, 1.00f);
-	c[ImGuiCol_ResizeGrip] = ImVec4(0.22f, 0.46f, 0.73f, 0.20f);
-	c[ImGuiCol_ResizeGripHovered] = ImVec4(0.22f, 0.46f, 0.73f, 0.67f);
-	c[ImGuiCol_ResizeGripActive] = ImVec4(0.22f, 0.46f, 0.73f, 0.95f);
-	c[ImGuiCol_DockingPreview] = ImVec4(0.15f, 0.35f, 0.60f, 0.70f);
-	c[ImGuiCol_DockingEmptyBg] = ImVec4(0.04f, 0.04f, 0.04f, 1.00f);
-	c[ImGuiCol_Text] = ImVec4(0.86f, 0.86f, 0.88f, 1.00f);
-	c[ImGuiCol_TextDisabled] = ImVec4(0.46f, 0.46f, 0.48f, 1.00f);
-	c[ImGuiCol_TextSelectedBg] = ImVec4(0.18f, 0.40f, 0.68f, 0.43f);
-	c[ImGuiCol_NavHighlight] = ImVec4(0.22f, 0.46f, 0.73f, 1.00f);
-	c[ImGuiCol_DragDropTarget] = ImVec4(0.22f, 0.46f, 0.73f, 0.90f);
+	c[ImGuiCol_SliderGrab] = Color(VansEditorColor::Accent);
+	c[ImGuiCol_SliderGrabActive] = Color(VansEditorColor::AccentHover);
+	c[ImGuiCol_CheckMark] = Color(VansEditorColor::Accent);
+	c[ImGuiCol_Separator] = Color(VansEditorColor::Line);
+	c[ImGuiCol_SeparatorHovered] = Color(VansEditorColor::AccentHover);
+	c[ImGuiCol_SeparatorActive] = Color(VansEditorColor::Accent);
+	c[ImGuiCol_ResizeGrip] = Color(VansEditorColor::Line);
+	c[ImGuiCol_ResizeGripHovered] = Color(VansEditorColor::AccentHover);
+	c[ImGuiCol_ResizeGripActive] = Color(VansEditorColor::Accent);
+	c[ImGuiCol_DockingPreview] = Color(VansEditorColor::AccentSoft);
+	c[ImGuiCol_DockingEmptyBg] = Color(VansEditorColor::Surface0);
+	c[ImGuiCol_Text] = Color(VansEditorColor::Text);
+	c[ImGuiCol_TextDisabled] = Color(VansEditorColor::Muted);
+	c[ImGuiCol_TextSelectedBg] = Color(VansEditorColor::AccentSoft);
+	c[ImGuiCol_NavHighlight] = Color(VansEditorColor::Accent);
+	c[ImGuiCol_DragDropTarget] = Color(VansEditorColor::Accent);
 	c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.00f, 0.00f, 0.00f, 0.58f);
-	c[ImGuiCol_TableHeaderBg] = ImVec4(0.08f, 0.08f, 0.10f, 1.00f);
-	c[ImGuiCol_TableBorderStrong] = ImVec4(0.16f, 0.16f, 0.18f, 1.00f);
-	c[ImGuiCol_TableBorderLight] = ImVec4(0.12f, 0.12f, 0.14f, 1.00f);
+	c[ImGuiCol_TableHeaderBg] = Color(VansEditorColor::Surface2);
+	c[ImGuiCol_TableBorderStrong] = Color(VansEditorColor::Line);
+	c[ImGuiCol_TableBorderLight] = Color(VansEditorColor::Line);
 	c[ImGuiCol_TableRowBg] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
 	c[ImGuiCol_TableRowBgAlt] = ImVec4(1.00f, 1.00f, 1.00f, 0.02f);
 }
@@ -150,24 +191,13 @@ void VansGraphics::VansEditorTheme::PushToolbarActionColors(VansEditorToolbarAct
 	ImVec4 base;
 	ImVec4 hovered;
 	ImVec4 active;
-	switch (action)
-	{
-	case VansEditorToolbarAction::Play:
-		base = ImVec4(0.13f, 0.45f, 0.13f, 1.00f);
-		hovered = ImVec4(0.18f, 0.60f, 0.18f, 1.00f);
-		active = ImVec4(0.10f, 0.36f, 0.10f, 1.00f);
-		break;
-	case VansEditorToolbarAction::Pause:
-		base = ImVec4(0.50f, 0.40f, 0.05f, 1.00f);
-		hovered = ImVec4(0.70f, 0.55f, 0.08f, 1.00f);
-		active = ImVec4(0.40f, 0.32f, 0.04f, 1.00f);
-		break;
-	case VansEditorToolbarAction::Stop:
-		base = ImVec4(0.45f, 0.10f, 0.10f, 1.00f);
-		hovered = ImVec4(0.65f, 0.14f, 0.14f, 1.00f);
-		active = ImVec4(0.36f, 0.08f, 0.08f, 1.00f);
-		break;
-	}
+	const auto semantic = action == VansEditorToolbarAction::Play ? VansEditorColor::Success
+		: action == VansEditorToolbarAction::Pause ? VansEditorColor::Warning : VansEditorColor::Error;
+	base = Color(VansEditorColor::Surface3);
+	hovered = Color(VansEditorColor::Surface4);
+	active = Color(VansEditorColor::AccentSoft);
+	ImGui::PushStyleColor(ImGuiCol_Text, Color(semantic));
+
 	ImGui::PushStyleColor(ImGuiCol_Button, base);
 	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hovered);
 	ImGui::PushStyleColor(ImGuiCol_ButtonActive, active);
@@ -175,5 +205,55 @@ void VansGraphics::VansEditorTheme::PushToolbarActionColors(VansEditorToolbarAct
 
 void VansGraphics::VansEditorTheme::PopToolbarActionColors()
 {
-	ImGui::PopStyleColor(3);
+	ImGui::PopStyleColor(4);
+}
+
+namespace VansGraphics
+{
+ImVec4 VansEditorTheme::FromSRGB(unsigned rgb, float alpha)
+{
+	const auto linear = [](unsigned value)
+	{
+		const float srgb = value / 255.0f;
+		return srgb <= 0.04045f ? srgb / 12.92f : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
+	};
+	return ImVec4(linear((rgb >> 16) & 255), linear((rgb >> 8) & 255), linear(rgb & 255), alpha);
+}
+ImVec4 VansEditorTheme::Color(VansEditorColor color)
+{
+	const auto hex = [](unsigned value, float alpha = 1.0f)
+	{ return FromSRGB(value, alpha); };
+	switch (color)
+	{
+	case VansEditorColor::Surface0: return hex(0x191B1E);
+	case VansEditorColor::Surface1: return hex(0x222529);
+	case VansEditorColor::Surface2: return hex(0x292D32);
+	case VansEditorColor::Surface3: return hex(0x16191D);
+	case VansEditorColor::Surface4: return hex(0x343A42);
+	case VansEditorColor::Line: return hex(0x111316);
+	case VansEditorColor::ControlBorder: return hex(0x414850);
+	case VansEditorColor::Accent: return hex(0xA3CEFF);
+	case VansEditorColor::AccentHover: return hex(0xBEDDFF);
+	case VansEditorColor::AccentPressed: return hex(0x78B4F5);
+	case VansEditorColor::AccentSoft: return hex(0xA3CEFF, 0.12f);
+	case VansEditorColor::Text: return hex(0xE4E7EB);
+	case VansEditorColor::Secondary: return hex(0xADB4BD);
+	case VansEditorColor::Muted: return hex(0x8B949E);
+	case VansEditorColor::Disabled: return hex(0x5A5F6A);
+	case VansEditorColor::Error: return hex(0xF06670);
+	case VansEditorColor::Warning: return hex(0xE3B341);
+	case VansEditorColor::Success: return hex(0x57AB5A);
+	case VansEditorColor::Info: return hex(0x539BF5);
+	case VansEditorColor::OnAccent: return hex(0x0E0F12);
+	}
+	return hex(0xE8EAEE);
+}
+ImFont* VansEditorTheme::Font(VansEditorFont role)
+{
+	auto& fonts = ImGui::GetIO().Fonts->Fonts;
+	const int index = static_cast<int>(role);
+	return index < fonts.Size ? fonts[index] : ImGui::GetFont();
+}
+const VansEditorStyleConfiguration& VansEditorTheme::Metrics() { return g_EditorMetrics; }
+float VansEditorTheme::ContentScale() { return g_EditorContentScale; }
 }

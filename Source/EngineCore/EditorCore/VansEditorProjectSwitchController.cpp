@@ -77,7 +77,8 @@ VansGraphics::VansEditorProjectSwitchController::Execute(
 	result.projectOpenResult = operations.openProject(request);
 	if (!result.projectOpenResult.success)
 	{
-		operations.logError("[Editor] Pending project load failed: " + request.projectPath);
+        operations.logError("[Editor] Pending project load failed: "+request.projectPath+
+            (result.projectOpenResult.message.empty() ? "" : ": "+result.projectOpenResult.message));
 		result.outcome = VansEditorProjectSwitchOutcome::OpenFailed;
 		return result;
 	}

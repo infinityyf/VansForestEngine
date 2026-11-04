@@ -6,6 +6,8 @@
 #include <functional>
 #include <memory>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 struct ImDrawData;
 
@@ -21,6 +23,12 @@ namespace VansGraphics
 		std::uint64_t deviceLocalAllocationBytes = 0;
 		std::uint64_t deviceLocalBlockBytes = 0;
 	};
+
+    struct VansDisplayCapture
+    {
+        uint32_t width=0,height=0;
+        std::vector<uint8_t> rgb;
+    };
 
 	enum GRAPHICS_API
 	{
@@ -80,6 +88,8 @@ namespace VansGraphics
 		virtual void InitializeGpuProfiler() {}
 		// 低频诊断：由 RenderThread 在有序事务中读取 backend 管理的内存。
 		virtual VansGpuMemorySnapshot QueryGpuMemorySnapshot() const { return {}; }
+        virtual bool CaptureFinalDisplay(VansDisplayCapture&,std::string& error)
+        {error="Display capture is unavailable on this graphics backend.";return false;}
 
 		//获取底层device指针
 		virtual void* GetNativeGraphicsDevice() = 0;

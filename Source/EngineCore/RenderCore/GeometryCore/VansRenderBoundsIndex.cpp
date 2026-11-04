@@ -1,10 +1,88 @@
 #include "VansRenderBoundsIndex.h"
+#include "../../Util/VansProfiler.h"
 
 #include <algorithm>
 #include <limits>
 #include <utility>
 
 using namespace VansGraphics;
+
+namespace
+{
+bool SameQueryBounds(const VansRenderBounds& a, const VansRenderBounds& b)
+{
+	// Exact comparisons: an epsilon could retain a caster outside a frustum edge.
+	return a.valid == b.valid && a.obb.valid == b.obb.valid &&
+		a.aabb.min == b.aabb.min && a.aabb.max == b.aabb.max &&
+		a.obb.center == b.obb.center && a.obb.axisX == b.obb.axisX &&
+		a.obb.axisY == b.obb.axisY && a.obb.axisZ == b.obb.axisZ &&
+		a.obb.halfExtent == b.obb.halfExtent;
+}
+}
+
+void VansRenderBoundsIndex::Update(const std::vector<Entry>& entries)
+{
+	bool rebuild = entries.size() != m_Entries.size();
+	for (std::size_t i = 0; !rebuild && i < entries.size(); ++i)
+	{
+		const Entry& a = entries[i];
+		const Entry& b = m_Entries[i];
+		rebuild = a.sourceIndex != b.sourceIndex ||
+			(a.hasBounds && a.bounds.IsValid()) != (b.hasBounds && b.bounds.IsValid());
+	}
+	if (rebuild)
+	{
+		VANS_PROFILE_SCOPE("BoundsIndex::Rebuild", Vans::ProfileCategory::RenderPrepare);
+		Build(entries);
+		return;
+	}
+	bool changed = false;
+	for (std::size_t i = 0; i < entries.size(); ++i)
+	{
+		const Entry& a = entries[i];
+		const Entry& b = m_Entries[i];
+		if (a.hasBounds != b.hasBounds || a.categoryMask != b.categoryMask ||
+			!SameQueryBounds(a.bounds, b.bounds))
+		{
+			m_Entries[i] = a;
+			changed = true;
+		}
+	}
+	if (changed)
+	{
+		VANS_PROFILE_SCOPE("BoundsIndex::Refit", Vans::ProfileCategory::RenderPrepare);
+		RefitNodes();
+	}
+}
+
+void VansRenderBoundsIndex::RefitNodes()
+{
+	// BuildNode appends parents before children, so reverse order is bottom-up.
+	for (std::size_t i = m_Nodes.size(); i > 0; --i)
+	{
+		Node& node = m_Nodes[i - 1];
+		node.bounds = {};
+		node.categoryMask = 0;
+		if (node.leaf)
+		{
+			for (std::uint32_t j = node.begin; j < node.end; ++j)
+			{
+				const Entry& entry = m_Entries[m_Bounded[j]];
+				node.bounds.min = glm::min(node.bounds.min, entry.bounds.aabb.min);
+				node.bounds.max = glm::max(node.bounds.max, entry.bounds.aabb.max);
+				node.categoryMask |= entry.categoryMask;
+			}
+		}
+		else
+		{
+			const Node& left = m_Nodes[node.left];
+			const Node& right = m_Nodes[node.right];
+			node.bounds.min = glm::min(left.bounds.min, right.bounds.min);
+			node.bounds.max = glm::max(left.bounds.max, right.bounds.max);
+			node.categoryMask = left.categoryMask | right.categoryMask;
+		}
+	}
+}
 
 void VansRenderBoundsIndex::Build(std::vector<Entry> entries)
 {
@@ -70,9 +148,31 @@ std::uint32_t VansRenderBoundsIndex::BuildNode(std::uint32_t begin, std::uint32_
 	return index;
 }
 
-void VansRenderBoundsIndex::QueryClipFrustum(const glm::mat4& worldToClip,
-	std::uint32_t categoryMask,
+template<typename BoundsTest, typename EntryTest>
+void VansRenderBoundsIndex::QueryNode(std::uint32_t nodeIndex, std::uint32_t categoryMask,
+	const BoundsTest& testBounds, const EntryTest& testEntry,
 	std::vector<std::uint32_t>& sourceIndices) const
+{
+	const Node& node = m_Nodes[nodeIndex];
+	if ((node.categoryMask & categoryMask) == 0u || !testBounds(node.bounds))
+		return;
+	if (!node.leaf)
+	{
+		QueryNode(node.left, categoryMask, testBounds, testEntry, sourceIndices);
+		QueryNode(node.right, categoryMask, testBounds, testEntry, sourceIndices);
+		return;
+	}
+	for (std::uint32_t i = node.begin; i < node.end; ++i)
+	{
+		const Entry& entry = m_Entries[m_Bounded[i]];
+		if ((entry.categoryMask & categoryMask) != 0u && testEntry(entry))
+			sourceIndices.push_back(entry.sourceIndex);
+	}
+}
+
+template<typename BoundsTest, typename EntryTest>
+void VansRenderBoundsIndex::Query(std::uint32_t categoryMask, const BoundsTest& testBounds,
+	const EntryTest& testEntry, std::vector<std::uint32_t>& sourceIndices) const
 {
 	sourceIndices.clear();
 	for (std::uint32_t entryIndex : m_Unbounded)
@@ -82,30 +182,33 @@ void VansRenderBoundsIndex::QueryClipFrustum(const glm::mat4& worldToClip,
 			sourceIndices.push_back(entry.sourceIndex);
 	}
 	if (!m_Nodes.empty())
-		QueryNode(0, worldToClip, categoryMask, sourceIndices);
+		QueryNode(0, categoryMask, testBounds, testEntry, sourceIndices);
 	std::sort(sourceIndices.begin(), sourceIndices.end());
 }
 
-void VansRenderBoundsIndex::QueryNode(std::uint32_t nodeIndex,
-	const glm::mat4& worldToClip, std::uint32_t categoryMask,
+void VansRenderBoundsIndex::QueryClipFrustum(const glm::mat4& worldToClip,
+	std::uint32_t categoryMask, std::vector<std::uint32_t>& sourceIndices) const
+{
+	const VansRenderClipFrustum frustum(worldToClip);
+	Query(categoryMask, [&](const VansRenderAABB& bounds) {
+		return frustum.IntersectsAABB(bounds.min, bounds.max);
+	}, [&](const Entry& entry) {
+		return frustum.Intersects(entry.bounds);
+	}, sourceIndices);
+}
+
+void VansRenderBoundsIndex::QueryXZRadius(const glm::vec2& position, float radius,
 	std::vector<std::uint32_t>& sourceIndices) const
 {
-	const Node& node = m_Nodes[nodeIndex];
-	if ((node.categoryMask & categoryMask) == 0u)
-		return;
-	if (!RenderAABBIntersectsClipFrustum(node.bounds.min, node.bounds.max, worldToClip))
-		return;
-	if (!node.leaf)
-	{
-		QueryNode(node.left, worldToClip, categoryMask, sourceIndices);
-		QueryNode(node.right, worldToClip, categoryMask, sourceIndices);
-		return;
-	}
-	for (std::uint32_t i = node.begin; i < node.end; ++i)
-	{
-		const Entry& entry = m_Entries[m_Bounded[i]];
-		if ((entry.categoryMask & categoryMask) != 0u &&
-			RenderBoundsIntersectsClipFrustum(entry.bounds, worldToClip))
-			sourceIndices.push_back(entry.sourceIndex);
-	}
+	const double radiusSquared = static_cast<double>(radius) * radius;
+	const auto withinDistance = [&](const VansRenderAABB& bounds) {
+		const double dx = std::max({static_cast<double>(bounds.min.x) - position.x, 0.0,
+			static_cast<double>(position.x) - bounds.max.x});
+		const double dz = std::max({static_cast<double>(bounds.min.z) - position.y, 0.0,
+			static_cast<double>(position.y) - bounds.max.z});
+		return dx * dx + dz * dz <= radiusSquared;
+	};
+	Query(0xffffffffu, withinDistance, [&](const Entry& entry) {
+		return withinDistance(entry.bounds.aabb);
+	}, sourceIndices);
 }

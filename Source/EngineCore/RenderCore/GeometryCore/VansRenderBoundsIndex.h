@@ -7,7 +7,7 @@
 
 namespace VansGraphics
 {
-	// Per-snapshot spatial index for conservative view queries. Query results retain
+	// Spatial index for conservative view queries. Query results retain
 	// the source order so draw and shadow selection remain deterministic.
 	class VansRenderBoundsIndex final
 	{
@@ -21,7 +21,12 @@ namespace VansGraphics
 		};
 
 		void Build(std::vector<Entry> entries);
+		// Reuse unchanged topology; refit exact changed bounds/masks. Structural
+		// changes rebuild the bounded/unbounded partition before any query.
+		void Update(const std::vector<Entry>& entries);
 		void QueryClipFrustum(const glm::mat4& worldToClip, std::uint32_t categoryMask,
+			std::vector<std::uint32_t>& sourceIndices) const;
+		void QueryXZRadius(const glm::vec2& position, float radius,
 			std::vector<std::uint32_t>& sourceIndices) const;
 
 	private:
@@ -37,8 +42,13 @@ namespace VansGraphics
 		};
 
 		std::uint32_t BuildNode(std::uint32_t begin, std::uint32_t end);
-		void QueryNode(std::uint32_t nodeIndex, const glm::mat4& worldToClip,
-			std::uint32_t categoryMask,
+		void RefitNodes();
+		template<typename BoundsTest, typename EntryTest>
+		void Query(std::uint32_t categoryMask, const BoundsTest& testBounds,
+			const EntryTest& testEntry, std::vector<std::uint32_t>& sourceIndices) const;
+		template<typename BoundsTest, typename EntryTest>
+		void QueryNode(std::uint32_t nodeIndex, std::uint32_t categoryMask,
+			const BoundsTest& testBounds, const EntryTest& testEntry,
 			std::vector<std::uint32_t>& sourceIndices) const;
 
 		std::vector<Entry> m_Entries;

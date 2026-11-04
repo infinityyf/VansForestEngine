@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace VansGraphics
@@ -116,6 +117,7 @@ namespace VansGraphics
 		std::uint64_t m_NextLogicFrameValue = 0;
 		std::uint64_t m_NextWorkSerialValue = 0;
 		VansRenderFrameId m_CurrentFrameId;
+        std::optional<std::pair<std::uint64_t, std::uint64_t>> m_LastPreparedCamera;
 		VansRenderWorkSerial m_CurrentWorkSerial;
 		std::optional<VansRenderFrameId> m_LastAcceptedFrameId;
 		VansSurfaceEpoch m_SurfaceEpoch;

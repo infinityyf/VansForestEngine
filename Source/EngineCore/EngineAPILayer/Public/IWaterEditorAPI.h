@@ -1,6 +1,6 @@
 #pragma once
 
-#include "EngineDTOs.h"
+#include "WaterDTOs.h"
 
 namespace Vans::EditorAPI
 {

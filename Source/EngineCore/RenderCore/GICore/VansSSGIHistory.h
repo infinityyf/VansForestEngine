@@ -13,6 +13,7 @@ namespace VansGraphics
         glm::vec4 frameParams{0.0f};
         // xyz 为局部范围；w 为本次光源变化的时域响应权重。
         glm::vec4 lightingMinimum{0.0f};
+        // w 为 4+采样相位（0..3）；低位同时调度缓存交替更新，历史有效性只由 frameParams.x 表示。
         glm::vec4 lightingMaximum{0.0f};
     };
     static_assert(sizeof(VansSSGIHistoryParameters) == 64);
@@ -67,6 +68,7 @@ namespace VansGraphics
             }
             if (m_Response.Any())
                 result.lightingMinimum.w = glm::max(0.125f,glm::max(m_NewResponseWeight,m_PreviousResponseWeight));
+            result.lightingMaximum.w=float(4u+m_SamplingPhase);
             return result;
         }
 
@@ -86,6 +88,7 @@ namespace VansGraphics
             }
             m_Recorded = false;
             m_WriteIndex ^= 1u;
+            m_SamplingPhase = (m_SamplingPhase + 1u) & 3u;
             // 出射辐射延迟一帧；突变脉冲消费后只保留一帧，不能在 probe 追赶期间持续关闭降噪。
             m_PreviousResponseWeight = m_NewResponseWeight;
             m_NewResponseWeight = 0.0f;
@@ -97,7 +100,7 @@ namespace VansGraphics
         }
 
     private:
-        uint32_t m_WriteIndex = 0u, m_ResponseFrames = 0u;
+        uint32_t m_WriteIndex = 0u, m_ResponseFrames = 0u, m_SamplingPhase = 0u;
         bool m_HistoryValid = false, m_Recorded = false, m_ProbeLightingPending = false;
         float m_NewResponseWeight = 0.0f, m_PreviousResponseWeight = 0.0f;
         VansGILightingChanges m_Response;

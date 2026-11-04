@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define GI_WORK_SET 1
+#define GI_WORK_BINDING 14
+#include "../GI/GIProbeWorkData.glsl"
+#include "../GI/GILightingWorkData.glsl"
+layout(local_size_x=128,local_size_y=1,local_size_z=1) in;
+shared uint sums[GI_LIGHTING_BIN_COUNT];
+void main()
+{
+    uint lane=gl_LocalInvocationID.x;
+    uint count=lightingMeta[GI_LIGHTING_COUNTS_OFFSET+lane];
+    sums[lane]=count;
+    barrier();
+    for(uint step=1u;step<GI_LIGHTING_BIN_COUNT;step<<=1u)
+    {
+        uint value=lane>=step?sums[lane-step]:0u;
+        barrier();
+        sums[lane]+=value;
+        barrier();
+    }
+    lightingMeta[GI_LIGHTING_OFFSETS_OFFSET+lane]=sums[lane]-count;
+}

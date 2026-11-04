@@ -1,6 +1,7 @@
 #include "VansAssetsFileWatcher.h"
 
 #include "../../EventCore/VansEventBus.h"
+#include "../../Util/VansProfiler.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -134,6 +135,7 @@ namespace Vans
 
 		m_WatchThread = std::thread([this, pollInterval]()
 		{
+			VANS_PROFILE_THREAD("Asset Watcher");
 			while (m_Watching.load(std::memory_order_acquire))
 			{
 				std::this_thread::sleep_for(pollInterval);

@@ -13,9 +13,12 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <new>
+#include <atomic>
 
 namespace VansEngine
 {
+
+    namespace { std::atomic<std::uint64_t> nextCollisionIdentity{1}; }
 	using namespace physx;
 
     bool VansPhysicsNode::ResetMotion(const glm::vec3& position, const glm::vec3& rotationDegrees,
@@ -258,7 +261,7 @@ namespace VansEngine
             if (m_Properties.bodyType == PhysicsBodyType::Kinematic || needsKinematicUpgrade)
             {
                 dynamicActor->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
-                if (!m_Properties.hitRegion.empty())
+                if (!m_Properties.hitRegion.empty() || m_Properties.secondaryMotionProxy)
                     dynamicActor->setRigidBodyFlag(PxRigidBodyFlag::eUSE_KINEMATIC_TARGET_FOR_SCENE_QUERIES, true);
             }
             
@@ -299,6 +302,7 @@ namespace VansEngine
 
         // 将 VansPhysicsNode* 存入 userData，供碰撞回调使用
         m_Actor->userData = this;
+        m_CollisionIdentity = nextCollisionIdentity.fetch_add(1, std::memory_order_relaxed);
 
         // Set actor name for debugging
         m_Actor->setName(m_Name.c_str());
@@ -354,7 +358,8 @@ namespace VansEngine
         PxFilterData filterData;
         if (!VansCollisionFilter::Build(
             m_Properties.layerName,
-            m_Properties.isTrigger ? VansCollisionFilter::Trigger : VansCollisionFilter::None,
+            (m_Properties.isTrigger ? VansCollisionFilter::Trigger : VansCollisionFilter::None) |
+                (m_Properties.secondaryMotionProxy ? VansCollisionFilter::SecondaryMotionProxy : VansCollisionFilter::None),
             0u,
             filterData))
             return false;

@@ -4,8 +4,8 @@
 #include "../BRDF/AmbientSkyTransmittance.glsl"
 #if HAIR_HAS_GI_PROBES
 #include "../GI/GIProbeStateData.glsl"
-layout(set=1, binding=5) uniform sampler2D hairGIIrradiance[GI_MAX_REGION_COUNT];
-layout(set=1, binding=6) uniform sampler2D hairGIVisibility[GI_MAX_REGION_COUNT];
+layout(set=1, binding=5) uniform sampler2DArray hairGIIrradiance[GI_MAX_REGION_COUNT];
+layout(set=1, binding=6) uniform sampler2DArray hairGIVisibility[GI_MAX_REGION_COUNT];
 layout(set=1, binding=7, std430) readonly buffer HairGIProbeStateBuffer
 {
     GIProbeState states[];

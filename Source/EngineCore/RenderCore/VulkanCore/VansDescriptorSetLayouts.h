@@ -2,6 +2,7 @@
 #include <vulkan/vulkan.h>
 #include <array>
 #include <vector>
+#include "../../../../EngineAssets/Shaders/GI/GILightingWorkLayout.glsl"
 
 namespace VansGraphics
 {
@@ -66,7 +67,13 @@ namespace VansGraphics
 		GLOBAL_BINDING_SURFACE_WEATHER_RIPPLE    = 42,
         GLOBAL_BINDING_PROJECT_RENDER_TEXTURES = 43,
 		GLOBAL_BINDING_CLOTH_LIGHTING_LUT        = 44,
-		GLOBAL_BINDING_BINDLESS_TEXTURES        = 50,  // Variable count
+		GLOBAL_BINDING_TRANSPARENCY_PARAMETERS = 45,
+		GLOBAL_BINDING_TRANSPARENCY_KEYS = 46,
+		GLOBAL_BINDING_TRANSPARENCY_RECORDS = 47,
+		GLOBAL_BINDING_TRANSPARENCY_METADATA = 48,
+		GLOBAL_BINDING_RAIN_TRANSPORT_PARAMETERS = 49,
+		GLOBAL_BINDING_BINDLESS_TEXTURES        = 50,
+        GLOBAL_BINDING_TRANSPARENCY_MEASUREMENT = 51,
 	};
 
 	// ====================================================================
@@ -88,6 +95,7 @@ namespace VansGraphics
 		VERTEX_DEFORMATION_BINDING_BONE_SSBO = 1,
 		VERTEX_DEFORMATION_BINDING_BONEWEIGHT_SSBO = 2,
 		VERTEX_DEFORMATION_BINDING_PREVIOUS_BONE_SSBO = 3,
+        VERTEX_DEFORMATION_BINDING_PREVIOUS_WORLD_SSBO = 4,
 	};
 
 	// ====================================================================
@@ -215,7 +223,15 @@ namespace VansGraphics
 	enum VegetationTreeDrawBinding : uint32_t
 	{
 		VEG_TREE_DRAW_BINDING_INSTANCES       = 0, // SSBO TreeInstanceGPU[]
-		VEG_TREE_DRAW_BINDING_VISIBLE_INDICES = 1, // SSBO uint[] compact visible tree indices
+		VEG_TREE_DRAW_BINDING_WIND_VERTICES = 2,
+        VEG_TREE_DRAW_BINDING_WIND_POSES = 3,
+        VEG_TREE_DRAW_BINDING_WIND_SLOTS = 4,
+        VEG_TREE_DRAW_BINDING_WIND_OWNERS = 5,
+        VEG_TREE_DRAW_BINDING_TEMPORAL_HINT = 6,
+        VEG_TREE_DRAW_BINDING_LOD_STATE = 7,
+        VEG_TREE_DRAW_BINDING_VISIBILITY_POSITIVE = 8,
+        VEG_TREE_DRAW_BINDING_VISIBILITY_NEGATIVE = 9,
+        VEG_TREE_DRAW_BINDING_VISIBLE_INDICES = 1, // SSBO uint[] compact visible tree indices
 	};
 
 	// ====================================================================
@@ -275,14 +291,17 @@ namespace VansGraphics
         DEFERRED_BINDING_DECAL_COLOR = 30,
         DEFERRED_BINDING_DECAL_NORMAL = 31,
         DEFERRED_BINDING_DECAL_ROUGHNESS = 32,
+		DEFERRED_BINDING_GI_PROBE_LAYOUT = 33,
+		DEFERRED_BINDING_GI_RECEIVER_VISIBILITY = 34,
 		DEFERRED_BINDING_AMBIENT_SKY_CACHE_X = 35,
 		DEFERRED_BINDING_AMBIENT_SKY_CACHE_Y = 36,
 		DEFERRED_BINDING_AMBIENT_SKY_CACHE_Z = 37,
 		DEFERRED_BINDING_AMBIENT_SKY_CACHE_PARAMS = 38,
+        DEFERRED_BINDING_TREE_LOCAL_VISIBILITY = 39,
 	};
 
 	// --- Atmosphere Compute Pass ---
-	// 该布局由五个大气 Compute Shader 共用；编号必须与 Set 1 的 SPIR-V
+	// 该布局仅由大气 LUT 生产者共用；编号必须与 Set 1 的 SPIR-V
 	// 反射一致，禁止由 feature 在运行时重新拼一份匿名 binding 表。
 	enum AtmospherePassBinding : uint32_t
 	{
@@ -291,15 +310,28 @@ namespace VansGraphics
 		ATMOSPHERE_BINDING_SKY_VIEW_LUT = 2,
 		ATMOSPHERE_BINDING_AERIAL_SCATTERING = 3,
 		ATMOSPHERE_BINDING_AERIAL_OPTICAL_DEPTH = 4,
-		ATMOSPHERE_BINDING_RAW_OPAQUE_SCENE_COLOR = 5,
-		ATMOSPHERE_BINDING_SCENE_DEPTH = 6,
-		ATMOSPHERE_BINDING_SCENE_COLOR_OUTPUT = 7,
-		ATMOSPHERE_BINDING_WATER_NORMAL = 8,
-		ATMOSPHERE_BINDING_WATER_POSITION_DEPTH = 9,
 		ATMOSPHERE_BINDING_AERIAL_CLEAR_SCATTERING_OUTPUT = 10,
-		ATMOSPHERE_BINDING_AERIAL_CLEAR_SCATTERING_INPUT = 11,
-		ATMOSPHERE_BINDING_COUNT = 12,
 	};
+
+    // 统一 SceneMedia Resolve 的两个阶段共用同一布局、各自独立帧槽 set。
+    enum SceneMediaResolveBinding : uint32_t
+    {
+        SCENE_MEDIA_BINDING_SURFACE_COLOR = 0,
+        SCENE_MEDIA_BINDING_HAIR_STATISTICS = 1,
+        SCENE_MEDIA_BINDING_CLOUD_PARAMETERS = 2,
+        SCENE_MEDIA_BINDING_CLOUD_MAIN_NOISE = 3,
+        SCENE_MEDIA_BINDING_CLOUD_DETAIL_NOISE = 4,
+        SCENE_MEDIA_BINDING_RAW_BACKGROUND = 5,
+        SCENE_MEDIA_BINDING_DEPTH = 6,
+        SCENE_MEDIA_BINDING_BACKGROUND_COLOR = 7,
+        SCENE_MEDIA_BINDING_WATER_NORMAL = 8,
+        SCENE_MEDIA_BINDING_WATER_POSITION_DEPTH = 9,
+        SCENE_MEDIA_BINDING_MEDIA_INJECTION = 10,
+        SCENE_MEDIA_BINDING_CLEAR_AERIAL = 11,
+        SCENE_MEDIA_BINDING_HAIR_DEPTHS = 12,
+        SCENE_MEDIA_BINDING_GBUFFER_POSITION = 13,
+        SCENE_MEDIA_BINDING_VIEW_BACKGROUND = 14,
+    };
 
 	// --- Post-Process Pass（Final Composite，Subpass 1）---
 	enum PostProcessPassBinding : uint32_t
@@ -374,7 +406,7 @@ namespace VansGraphics
 		TERRAIN_BINDING_ROUGHNESS_ARRAY     = 5,  // descriptorCount = 8
 		TERRAIN_BINDING_PARAMS_UBO          = 6,
 		TERRAIN_BINDING_TESSELLATION_PARAMS = 7,
-		TERRAIN_BINDING_HEIGHT_DETAIL_PARAMS = 8,
+		TERRAIN_BINDING_MATERIAL_PARAMS = 8,
 		TERRAIN_BINDING_INTERACTION_PARAMS = 9,
 		TERRAIN_BINDING_INTERACTION_ALBEDO = 10,
 		TERRAIN_BINDING_INTERACTION_NORMAL = 11,
@@ -449,6 +481,10 @@ namespace VansGraphics
 		SSS_BINDING_CASCADE_DEPTH = 5,
 		SSS_BINDING_CASCADE_COMPARE = 6,
 		SSS_BINDING_CASCADE_MIN_MAX = 7,
+        SSS_BINDING_WORLD_SHADOW = 8,
+        SSS_BINDING_WORLD_SHADOW_PARAMS = 9,
+        SSS_BINDING_RECEIVER_MATERIAL = 10,
+        SSS_BINDING_TERRAIN_HEIGHT_OFFSET = 11,
 	};
 
 	enum CascadeShadowMinMaxPassBinding : uint32_t
@@ -508,6 +544,8 @@ namespace VansGraphics
 		SSR_TAA_BINDING_RESULT_B       = 3,
 		SSR_TAA_BINDING_RESULT         = 4,
 		SSR_TAA_BINDING_MOTION_VECTOR  = 5,
+		SSR_TAA_BINDING_NORMAL         = 6,
+		SSR_TAA_BINDING_ROUGHNESS      = 7,
 	};
 
 	// --- TileLight Build Compute Pass (Set 1, write access) ---
@@ -600,7 +638,10 @@ namespace VansGraphics
 		GIPL_BINDING_GI_VISIBILITY    = 11,
 		GIPL_BINDING_IRRADIANCE_ATLAS = 12,
 		GIPL_BINDING_PROBE_STATE      = 13,
+        GIPL_BINDING_RADIANCE_ATLAS   = 24,
         GIPL_BINDING_RECT_EMISSIVE    = 16,
+        GIPL_BINDING_LIGHTING_META    = GI_LIGHTING_META_BINDING,
+        GIPL_BINDING_LIGHTING_ORDER   = GI_LIGHTING_ORDER_BINDING,
 	};
 
 	// --- GI Visibility Atlas Update Compute Pass ---
@@ -613,7 +654,7 @@ namespace VansGraphics
 		GI_VISIBILITY_BINDING_PROBE_STATE  = 4,
 		GI_VISIBILITY_BINDING_WORK = 5,
 		GI_VISIBILITY_BINDING_LAYOUT = 6,
-        GI_VISIBILITY_BINDING_RADIANCE_HISTORY = 7,
+        GI_VISIBILITY_BINDING_RADIANCE_ATLAS = 7,
         GI_VISIBILITY_BINDING_SCATTER = 8,
 	};
 
@@ -662,6 +703,8 @@ namespace VansGraphics
 		WATER_COMP_BINDING_VOLUME_DEPTH  = 10,
 		WATER_COMP_BINDING_SCENE_COLOR   = 11,
 		WATER_COMP_BINDING_CASCADE_SHADOW = 12,
+		WATER_COMP_BINDING_SKY_SPECULAR = 13, // Water 私有实时天空，不重绑全局 IBL。
+		WATER_COMP_BINDING_SSR_PARAMS = 14, // 借用当前帧既有 SSR 参数，无第二份快照。
 	};
 
 	// --- Hair Composite Pass（Set 1）---
@@ -872,31 +915,6 @@ namespace VansGraphics
 		// Set 2: Per-Object (geometry passes only)
 		// ==============================================
 
-		// ==============================================
-		// Convenience: build pipeline layout arrays
-		// ==============================================
-
-		// For graphics geometry passes (3 sets: Global + Pass + Object)
-		static std::array<VkDescriptorSetLayout, DS_COUNT> BuildGraphicsGeometryLayouts(
-			VkDescriptorSetLayout globalLayout,
-			VkDescriptorSetLayout passLayout,
-			VkDescriptorSetLayout objectLayout);
-
-		// For fullscreen passes (2 sets: Global + Pass, no Object)
-		static std::vector<VkDescriptorSetLayout> BuildFullscreenPassLayouts(
-			VkDescriptorSetLayout globalLayout,
-			VkDescriptorSetLayout passLayout);
-
-		// For compute dispatches (2 sets: Global + Pass)
-		static std::vector<VkDescriptorSetLayout> BuildComputeLayouts(
-			VkDescriptorSetLayout globalLayout,
-			VkDescriptorSetLayout passLayout);
-
-		// For ray tracing (2 sets: Global + Pass)
-		static std::vector<VkDescriptorSetLayout> BuildRayTracingLayouts(
-			VkDescriptorSetLayout globalLayout,
-			VkDescriptorSetLayout passLayout);
-
 		// Cleanup
 		static void DestroyLayout(VkDevice device, VkDescriptorSetLayout& layout);
 
@@ -931,6 +949,7 @@ namespace VansGraphics
 		static void CreateAndAllocate_SSGIAtrous(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
 		static void CreateAndAllocate_AmbientSkyCache(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static bool CreateAndAllocate_Atmosphere(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
+        static bool CreateAndAllocate_SceneMediaResolve(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
 		static void CreateAndAllocate_SSR_Trace(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_SSR_Resolve(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_SSR_TemporalAA(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
@@ -949,6 +968,7 @@ namespace VansGraphics
 		static void CreateAndAllocate_VegetationBoneSim(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_VegetationDraw(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_VegetationCull(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
+		static void CreateAndAllocate_VegetationTreeWind(VkDescriptorSetLayout& outLayout,std::vector<VkDescriptorSet>& outSets,uint32_t setCount);
 		static void CreateAndAllocate_VegetationTreeDraw(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_VegetationTreeCull(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_TileLightBuild(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);

@@ -1023,41 +1023,40 @@ GAFProjectConfigurationResult GameplayActionAuthoringBridge::ApplyProjectConfigu
 		result.message = "GAF project lists contain an empty or duplicate entry";
 		return result;
 	}
-	VansGAFProjectConfiguration configuration;
+	// 保留当前内存配置，只替换编辑器实际暴露的字段。
+	const auto* active = projectManager.GetGAFProjectConfiguration();
+	VansGAFProjectConfiguration configuration = active ? *active : VansGAFProjectConfiguration{};
 	configuration.settings.defaultTagRoots = source.defaultTagRoots;
 	configuration.settings.deterministicCook = source.deterministicCook;
 	configuration.settings.stripEditorMetadata = source.stripEditorMetadata;
 	configuration.settings.treatCookWarningsAsErrors = source.treatCookWarningsAsErrors;
 	configuration.settings.templateDirectory = source.templateDirectory;
 	configuration.settings.performance = source.performance;
-	configuration.allowlist.nodeTypes.insert(source.allowedNodeTypes.begin(), source.allowedNodeTypes.end());
-	configuration.allowlist.modules.insert(source.allowedModules.begin(), source.allowedModules.end());
-	configuration.allowlist.capabilities.insert(source.allowedCapabilities.begin(), source.allowedCapabilities.end());
-	configuration.allowlist.policies.insert(source.allowedPolicies.begin(), source.allowedPolicies.end());
-	configuration.allowlist.guards.insert(source.allowedGuards.begin(), source.allowedGuards.end());
-	configuration.allowlist.drivers.insert(source.allowedDrivers.begin(), source.allowedDrivers.end());
-	configuration.allowlist.signals.insert(source.allowedSignals.begin(), source.allowedSignals.end());
-	configuration.allowlist.valueTypes.insert(source.allowedValueTypes.begin(), source.allowedValueTypes.end());
-	std::unordered_set<std::string> overrideCodes;
+	configuration.allowlist.nodeTypes = { source.allowedNodeTypes.begin(), source.allowedNodeTypes.end() };
+	configuration.allowlist.modules = { source.allowedModules.begin(), source.allowedModules.end() };
+	configuration.allowlist.capabilities = { source.allowedCapabilities.begin(), source.allowedCapabilities.end() };
+	configuration.allowlist.policies = { source.allowedPolicies.begin(), source.allowedPolicies.end() };
+	configuration.allowlist.guards = { source.allowedGuards.begin(), source.allowedGuards.end() };
+	configuration.allowlist.drivers = { source.allowedDrivers.begin(), source.allowedDrivers.end() };
+	configuration.allowlist.signals = { source.allowedSignals.begin(), source.allowedSignals.end() };
+	configuration.allowlist.valueTypes = { source.allowedValueTypes.begin(), source.allowedValueTypes.end() };
+	configuration.validation.severityOverrides.clear();
 	for (const GAFNamedString& entry : source.severityOverrides)
 	{
-		if (entry.name.empty() || !overrideCodes.insert(entry.name).second)
+		if (entry.name.empty() ||
+			!configuration.validation.severityOverrides.emplace(entry.name, entry.value).second)
 		{
 			result.message = "GAF severity overrides contain an empty or duplicate code";
 			return result;
 		}
-		configuration.validation.severityOverrides.emplace(entry.name, entry.value);
 	}
-	configuration.validation.saveBlockingCodes.insert(
-		source.saveBlockingCodes.begin(), source.saveBlockingCodes.end());
-	configuration.validation.cookBlockingCodes.insert(
-		source.cookBlockingCodes.begin(), source.cookBlockingCodes.end());
-	configuration.validation.ciBlockingCodes.insert(
-		source.ciBlockingCodes.begin(), source.ciBlockingCodes.end());
-	std::unordered_set<std::string> templateKinds;
+	configuration.validation.saveBlockingCodes = { source.saveBlockingCodes.begin(), source.saveBlockingCodes.end() };
+	configuration.validation.cookBlockingCodes = { source.cookBlockingCodes.begin(), source.cookBlockingCodes.end() };
+	configuration.validation.ciBlockingCodes = { source.ciBlockingCodes.begin(), source.ciBlockingCodes.end() };
+	configuration.templates.clear();
 	for (const GAFProjectTemplateSnapshot& sourceTemplate : source.templates)
 	{
-		if (sourceTemplate.assetKind.empty() || !templateKinds.insert(sourceTemplate.assetKind).second)
+		if (sourceTemplate.assetKind.empty() || configuration.templates.count(sourceTemplate.assetKind) != 0)
 		{
 			result.message = "GAF templates contain an empty or duplicate asset kind";
 			return result;

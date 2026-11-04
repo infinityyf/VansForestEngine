@@ -37,6 +37,7 @@ private:
 	Vans::VansCameraViewSnapshot m_BaseView;
 	Vans::VansCameraViewSnapshot m_LastResolvedView;
 	Vans::VansCameraRuntime m_Runtime;
+    Vans::VansCameraContributionOwner m_LastExclusiveShotOwner;
 	std::vector<Vans::VansCameraContributionOwner> m_TransientOwners;
 	bool m_AppliedControl = false;
 	bool m_HasLastResolvedView = false;

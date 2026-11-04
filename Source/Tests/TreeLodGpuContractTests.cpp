@@ -88,10 +88,11 @@ bool RunTreeLodGpuContractTests()
             std::array<TreeInstanceGPU,count> trees{};
             const std::array<float,count> distances{10,80,250,1000,63,500};
             for(uint32_t i=0;i<count;++i){trees[i].modelMatrix=glm::translate(glm::mat4(1),glm::vec3(i==5?10000.f:0.f,0,-distances[i]));
-                trees[i].boundsSphere=glm::vec4(glm::vec3(trees[i].modelMatrix[3]),1);}
+                trees[i].boundsSphere=glm::vec4(glm::vec3(trees[i].modelMatrix[3]),1);
+                trees[i].staticBoundsSphere=trees[i].boundsSphere;}
             std::array<uint32_t,lods*3> counts{};
             std::array<uint32_t,count*lods*3> indices{};
-            std::array<uint32_t,count> lodStates{};
+            std::array<TreeLodStateGPU,count> lodStates{};
             std::array<TreeSpeciesCullInfo,lods> infos{};
             for(uint32_t i=0;i<lods;++i)infos[i]={i*count,count,{0,0}};
             VansRenderLightFrameData lightFrame;
@@ -145,7 +146,7 @@ bool RunTreeLodGpuContractTests()
             Require(vkCreateCommandPool(r.device,&cp,nullptr,&r.commands)==VK_SUCCESS,"Command pool failed");
             VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=r.commands;ca.commandBufferCount=1;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             VkCommandBuffer command{};Require(vkAllocateCommandBuffers(r.device,&ca,&command)==VK_SUCCESS,"Command buffer failed");
-            TreeCullPushConstants pc{};pc.shadowDistance=120;pc.instanceCount=count;pc.lodCount=lods;pc.lodMidDistance=60;pc.lodFarDistance=180;pc.hysteresis=.1f;pc.cullingEnabled=1;pc.shadowCascadeCount=2;
+            TreeCullPushConstants pc{};pc.billboardMaximumScreenHeight=240;pc.billboardRadiusRatio=1;pc.shadowDistance=120;pc.instanceCount=count;pc.lodCount=lods;pc.lodMidDistance=60;pc.lodFarDistance=180;pc.hysteresis=.1f;pc.cullingEnabled=1;pc.shadowCascadeCount=2;
             bool first=true;
             const auto dispatch=[&](){
                 counts.fill(0);Require(r.buffers[2].SetBufferData(counts.data(),0,sizeof(counts)),"Count reset failed");
@@ -165,11 +166,11 @@ bool RunTreeLodGpuContractTests()
                 std::memcpy(counts.data(),r.buffers[2].GetMappedPtr(),sizeof(counts));
             };
             dispatch();
-            Require(counts==std::array<uint32_t,9>{2,1,2,0,2,1,0,2,1},"Near/mid/far bins, frustum or shadow grouping mismatch");
-			const auto* gpuLods=static_cast<const uint32_t*>(r.buffers[6].GetMappedPtr());
-			Require(gpuLods[3]==2,"1000m tree disappeared instead of using LOD2");
-			lodStates[4]=1;Require(r.buffers[6].SetBufferData(lodStates.data(),0,sizeof(lodStates)),"LOD state upload failed");dispatch();
-			Require(counts[0]==1 && counts[1]==2 && gpuLods[4]==1,"Distance boundary hysteresis failed");
+            Require(counts==std::array<uint32_t,9>{2,1,2,2,1,0,2,1,0},"Near/mid/far bins, frustum or shadow grouping mismatch");
+			const auto* gpuLods=static_cast<const TreeLodStateGPU*>(r.buffers[6].GetMappedPtr());
+			Require(gpuLods[3].quality.x==2,"1000m tree disappeared instead of using LOD2");
+			lodStates[4].quality.x=1;Require(r.buffers[6].SetBufferData(lodStates.data(),0,sizeof(lodStates)),"LOD state upload failed");dispatch();
+			Require(counts[0]==1 && counts[1]==2 && gpuLods[4].quality.x==1,"Distance boundary hysteresis failed");
             pc.cullingEnabled=0;dispatch();Require(counts[0]+counts[1]+counts[2]==count,"Disabled frustum culling dropped trees");
             sun.m_ShadowMatrix[0]=glm::orthoRH_NO(-10.f,10.f,-10.f,10.f,.1f,100.f);
             sun.m_ShadowMatrix[1]=glm::orthoRH_NO(-10.f,10.f,-10.f,10.f,100.f,1200.f);
@@ -178,10 +179,11 @@ bool RunTreeLodGpuContractTests()
                 lightFrame, {}, {}, lightPayload) &&
                 r.buffers[5].SetBufferData(lightPayload.data(),0,lightPayload.size()),
                 "Cascade light upload failed");
-			lodStates.fill(0);
+			lodStates.fill(TreeLodStateGPU{});
 			Require(r.buffers[6].SetBufferData(lodStates.data(),0,sizeof(lodStates)),"Tree LOD reset failed");
             pc.shadowDistance=1200;pc.shadowViewValid=1;pc.cullingEnabled=1;dispatch();
-            Require(counts==std::array<uint32_t,9>{2,1,2,0,2,1,0,0,2},
+            // Billboard LOD2 contributes static LOD1 geometry to the shadow lists.
+            Require(counts==std::array<uint32_t,9>{2,1,2,2,1,0,0,2,0},
                 "Per-cascade shadow candidate counts mismatch");
             auto* gpuIndices=static_cast<const uint32_t*>(r.buffers[3].GetMappedPtr());
             const auto cascadeIds=[&](uint32_t cascade){

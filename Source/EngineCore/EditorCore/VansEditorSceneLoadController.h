@@ -36,6 +36,7 @@ namespace VansGraphics
 	{
 		bool success = false;
 		std::uint64_t contentRevision = 0;
+        Vans::EditorAPI::RuntimeSceneLoadFinalState finalState=Vans::EditorAPI::RuntimeSceneLoadFinalState::Unchanged;
 	};
 
 	struct VansEditorSceneLoadOperations
@@ -48,6 +49,7 @@ namespace VansGraphics
 		std::function<void(const std::string&)> markLoaded;
 		std::function<void()> commitPreparedDocument;
 		std::function<void()> detachEditorViewportCameras;
+        std::function<void()> pauseRuntimePhysics;
 		std::function<void(bool)> setTimePaused;
 		std::function<void()> installRuntimeVehiclePhysicsStepCallback;
 		std::function<void()> startRuntimePhysicsIfNeeded;

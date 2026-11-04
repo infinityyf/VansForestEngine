@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/EngineDTOs.h"
 
 namespace VansGraphics
 {

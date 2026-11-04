@@ -94,42 +94,106 @@ void VansScene::ResolveAnimationTargetBindings(VansAnimationNode& node)
 	controller->SetAnimationExternalInput(std::move(input));
 }
 
+VansAnimationFrameContext VansScene::CreateAnimationFrameContext(
+	VansAnimationNode& node, VansAnimationEvaluationPurpose purpose, float deltaTime) const
+{
+	VansAnimationFrameContext context{purpose, deltaTime};
+	if (node.NeedsRetargetPoseAudit())
+	{
+		const auto& renderNodes = GetAnimationRenderNodes(&node);
+		context.retargetAuditRenderNodeCount = static_cast<int>(renderNodes.size());
+		for (const auto* renderNode : renderNodes)
+			if (renderNode && renderNode->IsEnabled()) ++context.retargetAuditEnabledRenderNodeCount;
+	}
+	return context;
+}
+
 bool VansScene::EvaluateAnimationBatch(const std::vector<VansAnimationNode*>& nodes, float deltaTime, bool gameplay)
 {
-	// 按依赖入度分层，不在每一层重新扫描全部动画组件。
-	std::unordered_map<VansAnimationNode*, std::size_t> indices;
-	indices.reserve(nodes.size());
-	for (std::size_t index = 0; index < nodes.size(); ++index) indices.emplace(nodes[index], index);
-	std::vector<std::vector<std::size_t>> dependents(nodes.size());
-	std::vector<std::size_t> pending(nodes.size(), 0);
-	std::vector<bool> completed(nodes.size(), false);
-	std::vector<std::size_t> level;
-	level.reserve(nodes.size());
-	for (std::size_t index = 0; index < nodes.size(); ++index)
-	{
-		const auto dependencies = GetAnimationTargetDependencies(*nodes[index]);
-		pending[index] = dependencies.size();
-		for (auto* dependency : dependencies)
-		{
-			const auto source = indices.find(dependency);
-			if (source != indices.end()) dependents[source->second].push_back(index);
-		}
-		if (pending[index] == 0) level.push_back(index);
-	}
-	std::size_t completedCount = 0;
-	std::vector<std::size_t> nextLevel;
-	nextLevel.reserve(nodes.size());
-	const VansAnimationFrameContext context{ gameplay ? VansAnimationEvaluationPurpose::Gameplay :
-		VansAnimationEvaluationPurpose::EditorPreview, deltaTime };
-	while (completedCount < nodes.size())
-	{
-		if (level.empty())
-		{
-			// 无法排序的组件不读取历史目标。仍评估输入动画，失效约束有明确诊断。
-			for (std::size_t index = 0; index < nodes.size(); ++index)
+    // Resolve current target identities without retaining RuntimeWorld pointers.
+    // Pose values remain live; only the structural execution order is cached.
+    auto& inputs = m_AnimationDependencyInputs;
+    inputs.clear();
+    for (const auto* node : nodes)
+    {
+        inputs.push_back(node->GetTransformID());
+        inputs.push_back(static_cast<std::uint32_t>(node->GetTargetBindings().size()));
+        for (const auto& binding : node->GetTargetBindings())
+            inputs.push_back(FindAnimationTargetTransform(binding.targetEntityGuid));
+    }
+    auto& plan = m_AnimationEvaluationPlan;
+    const auto topology = m_TransformGraph.GetTopologyRevision();
+    const auto membership = m_SkeletonAnchorRegistry.GetMembershipRevision();
+    if (plan.nodes != nodes || plan.transformInputs != inputs ||
+        plan.topology != topology || plan.skeletonMembership != membership)
+    {
+        AnimationEvaluationPlan next;
+        next.nodes = nodes;
+        next.transformInputs = inputs;
+        next.topology = topology;
+        next.skeletonMembership = membership;
+        std::unordered_map<VansAnimationNode*, std::size_t> indices;
+        indices.reserve(nodes.size());
+        for (std::size_t index = 0; index < nodes.size(); ++index) indices.emplace(nodes[index], index);
+        std::vector<std::vector<std::size_t>> dependents(nodes.size());
+        std::vector<std::size_t> pending(nodes.size(), 0), level;
+        std::vector<bool> completed(nodes.size(), false);
+        for (std::size_t index = 0; index < nodes.size(); ++index)
+        {
+            const auto dependencies = GetAnimationTargetDependencies(*nodes[index]);
+            pending[index] = dependencies.size();
+            for (auto* dependency : dependencies)
+            {
+                const auto source = indices.find(dependency);
+                if (source != indices.end()) dependents[source->second].push_back(index);
+            }
+            if (pending[index] == 0) level.push_back(index);
+        }
+        while (!level.empty())
+        {
+            next.layers.push_back(std::move(level));
+            level.clear();
+            for (const auto index : next.layers.back())
+            {
+                completed[index] = true;
+                for (const auto dependent : dependents[index])
+                    if (--pending[dependent] == 0) level.push_back(dependent);
+            }
+        }
+        for (std::size_t index = 0; index < nodes.size(); ++index)
+            if (!completed[index]) next.unresolved.push_back(index);
+        plan = std::move(next);
+    }
+    const auto purpose = gameplay ? VansAnimationEvaluationPurpose::Gameplay :
+        VansAnimationEvaluationPurpose::EditorPreview;
+    for (std::size_t layer = 0; layer < plan.layers.size(); ++layer)
+    {
+        m_AnimationWorldQueryRequests.clear();
+        m_AnimationWorldQueryResults.clear();
+        for (const auto index : plan.layers[layer])
+        {
+            auto* node = nodes[index];
+            ResolveAnimationTargetBindings(*node);
+            node->PrepareAnimationFrame(CreateAnimationFrameContext(*node, purpose, deltaTime));
+            node->GatherAnimationWorldQueries();
+            const auto& queries = node->GetAnimationWorldQueries();
+            m_AnimationWorldQueryRequests.insert(m_AnimationWorldQueryRequests.end(), queries.begin(), queries.end());
+        }
+        VansAnimationWorldQueryBatch::Execute(m_AnimationWorldQueryRequests, m_AnimationWorldQueryResults);
+        for (const auto index : plan.layers[layer])
+        {
+            auto* node = nodes[index];
+            node->ResolveAnimationWorldQueries(m_AnimationWorldQueryResults);
+            if (gameplay) ApplyRagdollPose(*node);
+        }
+        if (layer + 1 < plan.layers.size() || !plan.unresolved.empty()) m_TransformGraph.Resolve();
+    }
+    if (!plan.unresolved.empty())
+    {
+			for (const auto index : plan.unresolved)
 			{
 				auto* node = nodes[index];
-				if (completed[index] || !node->GetController()) continue;
+				if (!node->GetController()) continue;
 				auto input = node->GetController()->GetAnimationExternalInput();
 				input.targets.clear();
 				for (const auto& binding : node->GetTargetBindings())
@@ -140,42 +204,15 @@ bool VansScene::EvaluateAnimationBatch(const std::vector<VansAnimationNode*>& no
 					input.targets.push_back(std::move(target));
 				}
 				node->GetController()->SetAnimationExternalInput(std::move(input));
-				node->PrepareAnimationFrame(context);
+				node->PrepareAnimationFrame(CreateAnimationFrameContext(*node, purpose, deltaTime));
 				node->GatherAnimationWorldQueries();
 				std::vector<VansWorldQueryResult> results;
 				VansAnimationWorldQueryBatch::Execute(node->GetAnimationWorldQueries(), results);
 				node->ResolveAnimationWorldQueries(results);
 				if (gameplay) ApplyRagdollPose(*node);
 			}
-			return false;
-		}
-		m_AnimationWorldQueryRequests.clear();
-		m_AnimationWorldQueryResults.clear();
-		for (const auto index : level)
-		{
-			auto* node = nodes[index];
-			ResolveAnimationTargetBindings(*node);
-			node->PrepareAnimationFrame(context);
-			node->GatherAnimationWorldQueries();
-			const auto& queries = node->GetAnimationWorldQueries();
-			m_AnimationWorldQueryRequests.insert(m_AnimationWorldQueryRequests.end(), queries.begin(), queries.end());
-		}
-		VansAnimationWorldQueryBatch::Execute(m_AnimationWorldQueryRequests, m_AnimationWorldQueryResults);
-		nextLevel.clear();
-		for (const auto index : level)
-		{
-			auto* node = nodes[index];
-			node->ResolveAnimationWorldQueries(m_AnimationWorldQueryResults);
-			if (gameplay) ApplyRagdollPose(*node);
-			completed[index] = true;
-			++completedCount;
-			for (const auto dependent : dependents[index])
-				if (--pending[dependent] == 0) nextLevel.push_back(dependent);
-		}
-		// 仅在依赖层之间刷新附件，使下游动画组件读取同帧 owner 变换。
-		if (completedCount < nodes.size()) m_TransformGraph.Resolve();
-		level.swap(nextLevel);
-	}
-	return true;
+        return false;
+    }
+    return true;
 }
 }

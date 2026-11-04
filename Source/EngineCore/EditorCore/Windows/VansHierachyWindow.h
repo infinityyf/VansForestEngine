@@ -11,10 +11,11 @@ class VansHierachuWindow final : public VansBaseWindowComponent
 public:
     VansHierachuWindow();
     ~VansHierachuWindow() override;
+    void Update(Vans::EditorAPI::IEngineEditorAPI&) override;
     void ShowWindow(Vans::EditorAPI::IEngineEditorAPI&) override;
 private:
-    struct HierarchyIndex;
-    std::unique_ptr<HierarchyIndex> m_Hierarchy;
+    struct View;
+    std::unique_ptr<View> m_View;
     std::uint64_t m_SelectionRevision = 0;
 };
 }

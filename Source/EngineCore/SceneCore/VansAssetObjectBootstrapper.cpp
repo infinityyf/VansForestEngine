@@ -13,10 +13,8 @@
 #include "../AnimationCore/Storage/VansBoneMaskStorage.h"
 #include "../AnimationCore/Storage/VansRetargetProfileStorage.h"
 #include "../AssetCore/Serialization/VansAssetMetaJsonCodec.h"
-#include "../AssetCore/Serialization/VansClothProfileJsonCodec.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../AssetCore/Serialization/VansSkinProfileJsonCodec.h"
-#include "../AssetCore/Storage/VansClothProfileStorage.h"
 #include "../AssetCore/Storage/VansAssetMetaStorage.h"
 #include "../AssetCore/Storage/VansFileStorage.h"
 #include "../AssetCore/Storage/VansMaterialAuthoringAssetStorage.h"
@@ -605,12 +603,6 @@ bool VansAssetObjectBootstrapper::PublishSerialized(
 		return ReadAudioDuckingRulesAsset(sourceRoot, *asset, error) &&
 			PublishDecoded(record, contentHash, std::move(asset), std::move(dependencies), repository, error);
 	}
-	if (record.type == VansAssetType::ClothProfile)
-	{
-		auto asset = std::make_shared<VansEngine::VansClothProfile>();
-		return VansEngine::VansClothProfileJsonCodec::Decode(orderedJson, record.sourcePath, *asset, error) &&
-			PublishDecoded(record, contentHash, std::move(asset), std::move(dependencies), repository, error);
-	}
 	if (record.type == VansAssetType::Particle)
 	{
 		auto asset = std::make_shared<VansGraphics::VansParticleAsset>();
@@ -901,11 +893,6 @@ VansAssetObjectBootstrapResult VansAssetObjectBootstrapper::Publish(
 				[&](VansAudioDuckingRulesAsset& asset, std::string& loadError)
 				{ return VansAudioDuckingRulesAssetStorage::Load(record.sourcePath, asset, loadError); },
 				{}, published, error);
-		else if (record.type == VansAssetType::ClothProfile)
-			success = EnsurePublished<VansEngine::VansClothProfile>(record, repository,
-				[&](VansEngine::VansClothProfile& asset, std::string& loadError)
-				{ return VansEngine::VansClothProfileStorage::Load(record.sourcePath, asset, loadError); },
-				{}, published, error);
 		else if (record.type == VansAssetType::Particle)
 			success = EnsurePublished<VansGraphics::VansParticleAsset>(record, repository,
 				[&](VansGraphics::VansParticleAsset& asset, std::string& loadError)
@@ -1061,7 +1048,6 @@ bool VansAssetObjectBootstrapper::Supports(VansAssetType type)
 	case VansAssetType::AudioReverbPreset:
 	case VansAssetType::AudioBusSnapshot:
 	case VansAssetType::AudioDuckingRules:
-	case VansAssetType::ClothProfile:
 	case VansAssetType::Particle:
 	case VansAssetType::UIScreen:
 	case VansAssetType::UIComponent:

@@ -1,4 +1,4 @@
-﻿#include "../../../Graphics/Vulkan/VansVKFunctions.h"
+#include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKCommandBuffer.h"
 #include "VansVKBuffer.h"
 #include "VansVKImage.h"
@@ -126,7 +126,7 @@ void VansGraphics::VansVKCommandBuffer::ClearColor(VansVKImage& image, const VkC
 		&image_subresource_range);
 }
 
-void VansGraphics::VansVKCommandBuffer::ClearColorImage(VansVKImage& image, VkImageLayout layout, const VkClearColorValue& value)
+void VansGraphics::VansVKCommandBuffer::ClearColorImage(VansVKImage& image, VkImageLayout layout, const VkClearColorValue& value, uint32_t layerCount)
 {
 	VkImageSubresourceRange image_subresource_range =
 	{
@@ -134,7 +134,7 @@ void VansGraphics::VansVKCommandBuffer::ClearColorImage(VansVKImage& image, VkIm
 		0,
 		1,
 		0,
-		1,
+		layerCount,
 	};
 	VansGraphics::vkCmdClearColorImage(
 		m_VansVKCommandBuffer,
@@ -188,18 +188,9 @@ void VansGraphics::VansVKCommandBuffer::ClearDepthStencil(VansVKImage& image, co
 		&image_subresource_range);
 }
 
-void VansGraphics::VansVKCommandBuffer::ClearAttachment(std::vector<VkClearAttachment>& attachments, std::vector<VkClearRect>& rests)
+void VansGraphics::VansVKCommandBuffer::ClearAttachment(const VkClearAttachment& attachment, const VkClearRect& rect)
 {
-	if (attachments.empty() || rests.empty())
-	{
-		return;
-	}
-	VansGraphics::vkCmdClearAttachments(
-		m_VansVKCommandBuffer,
-		static_cast<uint32_t>(attachments.size()), 
-		attachments.data(),
-		static_cast<uint32_t>(rests.size()), 
-		rests.data());
+	VansGraphics::vkCmdClearAttachments(m_VansVKCommandBuffer, 1, &attachment, 1, &rect);
 }
 
 
@@ -214,23 +205,22 @@ void VansGraphics::VansVKCommandBuffer::UpdatePushConstants(VansVKGraphicsPipeli
 		data);
 }
 
-void VansGraphics::VansVKCommandBuffer::SetViewport(uint32_t first_viewport, const std::vector<VkViewport>& viewports)
+void VansGraphics::VansVKCommandBuffer::SetViewport(uint32_t firstViewport, std::initializer_list<VkViewport> viewports)
 {
-
 	VansGraphics::vkCmdSetViewport(
 		m_VansVKCommandBuffer,
-		first_viewport,
-		static_cast<uint32_t>(viewports.size()), 
-		viewports.data());
+		firstViewport,
+		static_cast<uint32_t>(viewports.size()),
+		viewports.begin());
 }
 
-void VansGraphics::VansVKCommandBuffer::SetScissor(uint32_t first_scissor, const std::vector<VkRect2D>& scissors)
+void VansGraphics::VansVKCommandBuffer::SetScissor(uint32_t firstScissor, std::initializer_list<VkRect2D> scissors)
 {
 	VansGraphics::vkCmdSetScissor(
 		m_VansVKCommandBuffer,
-		first_scissor,
-		static_cast<uint32_t>(scissors.size()), 
-		scissors.data());
+		firstScissor,
+		static_cast<uint32_t>(scissors.size()),
+		scissors.begin());
 }
 
 void VansGraphics::VansVKCommandBuffer::BeginRenderPass(const VkRenderPassBeginInfo& render_pass_begin_info, VkSubpassContents contents)
@@ -298,6 +288,11 @@ void VansGraphics::VansVKCommandBuffer::DrawMesh(VansMesh& mesh, VansVKGraphicsP
 void VansGraphics::VansVKCommandBuffer::DrawIndexedIndirect(VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
 	VansGraphics::vkCmdDrawIndexedIndirect(m_VansVKCommandBuffer, buffer, offset, drawCount, stride);
+}
+
+void VansGraphics::VansVKCommandBuffer::CopyBufferRegions(VkBuffer srcBuffer, VkBuffer dstBuffer, const std::vector<VkBufferCopy>& regions)
+{
+    if (!regions.empty()) VansGraphics::vkCmdCopyBuffer(m_VansVKCommandBuffer, srcBuffer, dstBuffer, uint32_t(regions.size()), regions.data());
 }
 
 void VansGraphics::VansVKCommandBuffer::CopyBuffer(VkBuffer srcBuffer, VkBuffer dstBuffer, VkDeviceSize srcOffset, VkDeviceSize dstOffset, VkDeviceSize size)
@@ -455,7 +450,7 @@ void VansGraphics::VansVKCommandBuffer::DispatchComputeIndirect(
 	VansComputeShader& shader,
 	VkBuffer indirectBuffer,
 	VkDeviceSize indirectOffset,
-	const std::vector<VkDescriptorSet>& descriptor_sets)
+	const std::vector<VkDescriptorSet>& descriptor_sets, const void* pushConstantData, uint32_t pushConstantSize)
 {
 	VansVKComputePipeline* pipeline = shader.GetComputePipeline();
 	if (pipeline == nullptr || pipeline->m_VansPipelineLayout == VK_NULL_HANDLE)
@@ -483,6 +478,9 @@ void VansGraphics::VansVKCommandBuffer::DispatchComputeIndirect(
 		descriptor_sets.data(),
 		0,
 		nullptr);
+    if (pushConstantData != nullptr && pushConstantSize > 0)
+        VansGraphics::vkCmdPushConstants(m_VansVKCommandBuffer,pipeline->m_VansPipelineLayout,
+            VK_SHADER_STAGE_COMPUTE_BIT,0,pushConstantSize,pushConstantData);
 	VansGraphics::vkCmdDispatchIndirect(m_VansVKCommandBuffer, indirectBuffer, indirectOffset);
 }
 
@@ -785,6 +783,13 @@ void VansGraphics::VansVKCommandBuffer::UpdateRayTracingPushConstants(
 		data);
 }
 
+void VansGraphics::VansVKCommandBuffer::TraceRaysIndirect(VansVKRayTracingPipeline& pipeline, VkDeviceAddress argumentAddress)
+{
+    VansGraphics::vkCmdTraceRaysIndirectKHR(m_VansVKCommandBuffer,
+        &pipeline.m_RaygenShaderBindingTable,&pipeline.m_MissShaderBindingTable,
+        &pipeline.m_HitShaderBindingTable,&pipeline.m_CallableShaderBindingTable,argumentAddress);
+}
+
 void VansGraphics::VansVKCommandBuffer::TraceRays(
 	VansVKRayTracingPipeline& rayTracingPipeline,
 	uint32_t width,
@@ -1004,6 +1009,7 @@ bool VansGraphics::VansVKCommandBuffer::WaitForFence(VkDevice& device, const VkF
 
 bool VansGraphics::VansVKCommandBuffer::SubmitCommands(VkQueue& queue, VkDevice& device, const std::vector<VkCommandBuffer>& command_buffers, const std::vector<VansGraphics::WaitSemaphoreInfo>& wait_semaphore_infos, const std::vector<VansGraphics::SignalSemaphoreInfo>& signal_semaphores, const VkFence& fence, bool wait_fence, VkResult* submit_result)
 {
+    VANS_PROFILE_SCOPE("SubmitGraph::SubmitCommands", Vans::ProfileCategory::VulkanSubmit);
 	if (submit_result != nullptr)
 		*submit_result = VK_SUCCESS;
 	//semaphores should be waited

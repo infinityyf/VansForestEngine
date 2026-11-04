@@ -17,6 +17,7 @@ layout(location = 1) patch out vec2 tcsPatchOffset;
 layout(location = 2) patch out float tcsPatchScale;
 layout(location = 3) patch out uint tcsPatchEdgeFlags;
 layout(location = 4) patch out vec2 tcsPatchMorphRange;
+layout(location = 5) out vec3 tcsShadowWorldPosition[];
 
 uint TerrainControlEdge(vec2 a, vec2 b)
 {
@@ -43,15 +44,13 @@ vec3 TerrainControlWorldPosition(vec2 localPosition)
         worldHeight);
 }
 
-float TerrainEdgeTessLevel(vec2 localA, vec2 localB)
+float TerrainEdgeTessLevel(vec2 localA, vec2 localB, vec3 worldA, vec3 worldB)
 {
     uint patchEdge = TerrainControlEdge(localA, localB);
     uint disabledEdges = (vsOutEdgeFlags[0] >> 8u) & TerrainEdgeMask;
     if ((patchEdge & disabledEdges) != 0u)
         return 1.0;
 
-    vec3 worldA = TerrainControlWorldPosition(localA);
-    vec3 worldB = TerrainControlWorldPosition(localB);
     vec3 midpoint = (worldA + worldB) * 0.5;
     float distanceFade = 1.0 - smoothstep(
         tessParams.tessDistance * 0.8,
@@ -77,6 +76,9 @@ void main()
     gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
     tcsOutLocalXZ[gl_InvocationID] = vsOutLocalXZ[gl_InvocationID];
 
+    tcsShadowWorldPosition[gl_InvocationID] = TerrainControlWorldPosition(vsOutLocalXZ[gl_InvocationID]);
+    barrier();
+
     if (gl_InvocationID == 0)
     {
         tcsPatchOffset = vsOutOffset[0];
@@ -84,9 +86,9 @@ void main()
         tcsPatchEdgeFlags = vsOutEdgeFlags[0];
         tcsPatchMorphRange = vsOutMorphRange[0];
 
-        gl_TessLevelOuter[0] = TerrainEdgeTessLevel(vsOutLocalXZ[1], vsOutLocalXZ[2]);
-        gl_TessLevelOuter[1] = TerrainEdgeTessLevel(vsOutLocalXZ[2], vsOutLocalXZ[0]);
-        gl_TessLevelOuter[2] = TerrainEdgeTessLevel(vsOutLocalXZ[0], vsOutLocalXZ[1]);
+        gl_TessLevelOuter[0] = TerrainEdgeTessLevel(vsOutLocalXZ[1], vsOutLocalXZ[2], tcsShadowWorldPosition[1], tcsShadowWorldPosition[2]);
+        gl_TessLevelOuter[1] = TerrainEdgeTessLevel(vsOutLocalXZ[2], vsOutLocalXZ[0], tcsShadowWorldPosition[2], tcsShadowWorldPosition[0]);
+        gl_TessLevelOuter[2] = TerrainEdgeTessLevel(vsOutLocalXZ[0], vsOutLocalXZ[1], tcsShadowWorldPosition[0], tcsShadowWorldPosition[1]);
         gl_TessLevelInner[0] = max(
             gl_TessLevelOuter[0],
             max(gl_TessLevelOuter[1], gl_TessLevelOuter[2]));

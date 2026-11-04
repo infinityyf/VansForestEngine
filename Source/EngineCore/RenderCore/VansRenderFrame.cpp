@@ -1,4 +1,5 @@
 #include "VansRenderFrame.h"
+#include "../Util/VansProfiler.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -15,14 +16,14 @@ namespace
 	bool HasPunctualShadowInput(
 		const VansGraphics::VansRenderPunctualShadowFrameInput& input)
 	{
-		return input.prepared || !input.lights.empty() || !input.casters.empty();
+		return input.prepared || !input.lights.empty();
 	}
 
-	bool ValidatePunctualShadowInput(
-		const VansGraphics::VansRenderPunctualShadowFrameInput& input,
-		const VansGraphics::VansRenderLightFrameData& light)
+	bool ValidateShadowInput(const VansGraphics::VansRenderSceneFrameSnapshot& scene)
 	{
 		using namespace VansGraphics;
+		const auto& input = scene.punctualShadow;
+		const auto& light = scene.light;
 		std::unordered_set<std::uint32_t> stableLightIds;
 		stableLightIds.reserve(input.lights.size());
 		for (const VansPunctualShadowLightInput& shadowLight : input.lights)
@@ -49,8 +50,8 @@ namespace
 		}
 
 		std::unordered_set<VansRenderProxyHandle, VansRenderProxyHandleHash> casterHandles;
-		casterHandles.reserve(input.casters.size());
-		for (const VansRenderPunctualShadowCasterInput& caster : input.casters)
+		casterHandles.reserve(scene.shadowCasters.size());
+		for (const VansRenderShadowCasterInput& caster : scene.shadowCasters)
 		{
 			if (!caster.proxy.IsValid() || !casterHandles.insert(caster.proxy).second)
 				return false;
@@ -117,14 +118,14 @@ bool VansGraphics::VansRenderFrameBuilder::SetScene(
 				!scene.particles.empty() || !scene.rectLightVideos.empty() ||
 				scene.materials.prepared ||
 				scene.gi.prepared || scene.postProcess.prepared ||
-				!scene.mainCameraCullInputs.empty() ||
+				!scene.mainCameraCullInputs.empty() || !scene.shadowCasters.empty() ||
 				!scene.punctualShadowJobs.empty() || scene.features.Any())) ||
 		(scene.sceneReady &&
 			(!scene.light.IsComplete() || !scene.punctualShadow.IsComplete() ||
 				!scene.gi.prepared || !scene.postProcess.prepared ||
 				!validMaterialFrame ||
 				scene.features.hasPunctualShadowJobs ||
-				!ValidatePunctualShadowInput(scene.punctualShadow, scene.light))) ||
+				!ValidateShadowInput(scene))) ||
 		std::any_of(
 			scene.transforms.begin(),
 			scene.transforms.end(),
@@ -141,6 +142,30 @@ bool VansGraphics::VansRenderFrameBuilder::SetScene(
 			}) ||
 		!scene.punctualShadowJobs.empty())
 		return false;
+
+	if (!scene.shadowCasters.empty())
+	{
+		VANS_PROFILE_SCOPE("Shadow::PrepareCascadeVisibility", Vans::ProfileCategory::RenderPrepare);
+		std::optional<std::array<VansRenderClipFrustum, kVansRenderBootstrapSettings.cascadeCount>> frusta;
+		if (!scene.light.directionalLights.empty())
+		{
+			const auto& matrices = scene.light.directionalLights.front().m_ShadowMatrix;
+			frusta = std::array{VansRenderClipFrustum(matrices[0]), VansRenderClipFrustum(matrices[1]),
+				VansRenderClipFrustum(matrices[2]), VansRenderClipFrustum(matrices[3])};
+		}
+		for (auto& caster : scene.shadowCasters)
+		{
+			if (!frusta || !caster.hasBounds)
+			{
+				caster.directionalCascadeMask = VansRenderShadowCasterInput::AllDirectionalCascades;
+				continue;
+			}
+			caster.directionalCascadeMask = 0;
+			for (std::size_t cascade = 0; cascade < frusta->size(); ++cascade)
+				if ((*frusta)[cascade].Intersects(caster.bounds))
+					caster.directionalCascadeMask |= static_cast<std::uint8_t>(1u << cascade);
+		}
+	}
 
 	m_Scene = std::move(scene);
 	return true;

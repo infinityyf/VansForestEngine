@@ -1,4 +1,6 @@
+#include "../VansEditorWidgets.h"
 #include "VansSkeletonDebugWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../VansEditorSelectionService.h"
 #include "../VansEditorDebugViewState.h"
@@ -31,7 +33,7 @@ namespace VansGraphics
 		Vans::EditorAPI::IAnimationEditorAPI& animationAPI = editorAPI;
 		const auto snapshot = animationAPI.GetSkeletonDebugSnapshot(selectedGuid);
 
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		if (!snapshot.available)
 		{
 			ImGui::TextDisabled("No runtime skeletons.");

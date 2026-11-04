@@ -1,7 +1,7 @@
 #pragma once
 
 #include "VansEditorWindowCatalog.h"
-#include "../EngineAPILayer/Public/EngineDTOs.h"
+#include "../EngineAPILayer/Public/AssetAuthoringDTOs.h"
 
 #include <array>
 #include <functional>

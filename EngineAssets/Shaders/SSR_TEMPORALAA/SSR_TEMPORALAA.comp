@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
+#include "../Common/SSRResolution.h"
 
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -10,7 +11,75 @@ layout( set = 1, binding = 1 ) uniform sampler2D inputPosition;
 layout( set = 1, binding = 2, rgba32f ) uniform image2D aaResultA;
 layout( set = 1, binding = 3, rgba32f ) uniform image2D aaResultB;
 layout( set = 1, binding = 4, rgba32f ) uniform image2D aaResult;
+layout(set = 1, binding = 6) uniform sampler2D inputNormal;
+layout(set = 1, binding = 7) uniform sampler2D inputRoughness;
 layout( set = 1, binding = 5 ) uniform sampler2D inputMotionVector;  // Screen-space motion vectors from GBuffer + sky overlay.
+
+ivec2 SSRCurrentSource(ivec2 tracePixel, ivec2 fullSize)
+{
+    return VansSSRSourcePixel(tracePixel, fullSize, uint(FrameIndex));
+}
+
+bool SSRCompatibleSurface(sampler2D positions, ivec2 sourcePixel,
+    float centerDepth, vec3 centerNormal, float centerRoughness,
+    out float depthDifference, out float normalSimilarity)
+{
+    float sourceDepth = texelFetch(positions, sourcePixel, 0).w;
+    vec3 sourceNormal = texelFetch(inputNormal, sourcePixel, 0).xyz;
+    float sourceRoughness = texelFetch(inputRoughness, sourcePixel, 0).a;
+    depthDifference = abs(centerDepth - sourceDepth);
+    normalSimilarity = 0.0;
+    if (centerDepth <= 0.0 || sourceDepth <= 0.0 ||
+        isnan(sourceDepth) || isinf(sourceDepth) || length(sourceNormal) < 0.5)
+        return false;
+    normalSimilarity = dot(centerNormal, normalize(sourceNormal));
+    return normalSimilarity >= mix(0.985, 0.94, centerRoughness) &&
+        depthDifference <= max(centerDepth * mix(0.02, 0.04, centerRoughness), 0.08) &&
+        abs(centerRoughness - sourceRoughness) <= 0.15;
+}
+
+// Only SSR's intermediate color is coarse. Geometry, motion and both histories
+// retain their original pixel grid. Missing/incompatible samples keep IBL fallback.
+vec4 SSRCurrentAtFullPixel(sampler2D currentColor, sampler2D positions,
+    ivec2 fullPixel, ivec2 fullSize)
+{
+    float depth = texelFetch(positions, fullPixel, 0).w;
+    vec3 normal = texelFetch(inputNormal, fullPixel, 0).xyz;
+    float roughness = texelFetch(inputRoughness, fullPixel, 0).a;
+    if (depth <= 0.0 || isnan(depth) || isinf(depth) || length(normal) < 0.5)
+        return vec4(0.0);
+    normal = normalize(normal);
+    uint frame = uint(FrameIndex);
+    ivec2 phase = ivec2(int(frame & 1u), int((frame >> 1u) & 1u));
+    phase %= int(VANS_SSR_DOWNSAMPLE_FACTOR);
+    vec2 gridPosition = (vec2(fullPixel) - vec2(phase)) / float(VANS_SSR_DOWNSAMPLE_FACTOR);
+    ivec2 base = ivec2(floor(gridPosition));
+    vec2 fraction = fract(gridPosition);
+    ivec2 traceSize = ivec2(VansSSRTraceExtent(uint(fullSize.x)), VansSSRTraceExtent(uint(fullSize.y)));
+    vec3 color = vec3(0.0);
+    float validWeight = 0.0, availableWeight = 0.0;
+    for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 2; ++x)
+    {
+        float spatialWeight = (x == 0 ? 1.0 - fraction.x : fraction.x) *
+                              (y == 0 ? 1.0 - fraction.y : fraction.y);
+        ivec2 samplePixel = base + ivec2(x, y);
+        if (spatialWeight <= 0.0 || any(lessThan(samplePixel, ivec2(0))) ||
+            any(greaterThanEqual(samplePixel, traceSize))) continue;
+        float difference, similarity;
+        if (!SSRCompatibleSurface(positions, SSRCurrentSource(samplePixel, fullSize),
+            depth, normal, roughness, difference, similarity)) continue;
+        float weight = spatialWeight * exp(-difference / max(depth * 0.015, 0.03)) *
+            pow(max(similarity, 0.0), mix(64.0, 12.0, roughness));
+        vec4 sampleColor = texelFetch(currentColor, samplePixel, 0);
+        float confidence = clamp(sampleColor.a, 0.0, 1.0);
+        availableWeight += weight;
+        validWeight += weight * confidence;
+        color += sampleColor.rgb * (weight * confidence);
+    }
+    if (validWeight <= 1e-6 || availableWeight <= 1e-6) return vec4(0.0);
+    return vec4(color / validWeight, clamp(validWeight / availableWeight, 0.0, 1.0));
+}
 
 // Sample the unified GBuffer/sky motion-vector target.
 // Returns vec2 velocity in UV-space (current - previous).
@@ -34,21 +103,24 @@ void ResolverAABB(sampler2D currColor, sampler2D positionTexture, float AABBScal
     );
     vec4 SampleColors[9];
     float centerDepth = texelFetch(positionTexture, pixelCoord, 0).w;
+    vec3 centerNormal = texelFetch(inputNormal, pixelCoord, 0).xyz;
+    if (length(centerNormal) >= 0.5) centerNormal = normalize(centerNormal);
+    float centerRoughness = texelFetch(inputRoughness, pixelCoord, 0).a;
+    ivec2 currentSize = ivec2(VansSSRTraceExtent(uint(screenSize.x)), VansSSRTraceExtent(uint(screenSize.y)));
+    ivec2 currentPixel = pixelCoord / int(VANS_SSR_DOWNSAMPLE_FACTOR);
     int validSampleCount = 0;
 
     for(uint i = 0; i < 9; i++)
     {
-        ivec2 sampleCoord = pixelCoord + SampleOffset[i];
-        bool validCoord = all(greaterThanEqual(sampleCoord, ivec2(0))) && all(lessThan(sampleCoord, screenSize));
+        ivec2 sampleCoord = currentPixel + SampleOffset[i];
+        bool validCoord = all(greaterThanEqual(sampleCoord, ivec2(0))) && all(lessThan(sampleCoord, currentSize));
         SampleColors[i] = vec4(0.0);
         if (!validCoord)
             continue;
 
-        float sampleDepth = texelFetch(positionTexture, sampleCoord, 0).w;
-        float depthDiff = abs(centerDepth - sampleDepth);
-        float depthThreshold = max(centerDepth * 0.03, 0.08);
-        if (centerDepth <= 0.0 || sampleDepth <= 0.0 || depthDiff > depthThreshold)
-            continue;
+        float depthDifference, normalSimilarity;
+        if (!SSRCompatibleSurface(positionTexture, SSRCurrentSource(sampleCoord, screenSize),
+            centerDepth, centerNormal, centerRoughness, depthDifference, normalSimilarity)) continue;
 
         // 使用 texelFetch，避免 texture() 双线性采样在墙/地交界处直接混入相邻表面 SSR。
         SampleColors[i] = texelFetch(currColor, sampleCoord, 0);
@@ -61,7 +133,7 @@ void ResolverAABB(sampler2D currColor, sampler2D positionTexture, float AABBScal
         validSampleCount++;
     }
 
-    vec4 centerColor = texelFetch(currColor, pixelCoord, 0);
+    vec4 centerColor = SSRCurrentAtFullPixel(currColor, positionTexture, pixelCoord, screenSize);
     centerColor.rgb = KarisTonemap(centerColor.rgb);
     if (validSampleCount == 0)
     {

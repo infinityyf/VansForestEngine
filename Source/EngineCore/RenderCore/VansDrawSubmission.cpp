@@ -1,3 +1,4 @@
+#include "Animation/VansClothRenderBinding.h"
 #include "VansDrawSubmission.h"
 
 #include "VansMaterial.h"
@@ -13,7 +14,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
+#include <numeric>
 #include <tuple>
 
 namespace
@@ -31,6 +34,63 @@ namespace
 		for (VkDescriptorSet descriptorSet : descriptorSets)
 			HashCombine(result, descriptorSet);
 		return result;
+	}
+
+	// 仅显式诊断时抽样；普通路径在编译期移除逐步骤计时，仍执行同一份构建算法。
+	template<bool Profile, typename Work>
+	decltype(auto) ProfileDrawPacketStep(const char* name, Work&& work)
+	{
+		if constexpr (Profile)
+		{
+			Vans::VansCpuScopeTimer timer(name, Vans::ProfileCategory::CommandRecord);
+			return std::forward<Work>(work)();
+		}
+		else
+			return std::forward<Work>(work)();
+	}
+
+	template<bool Profile>
+	bool BuildGeometryPacket(VkDevice& device, VansGraphics::VansMesh& mesh,
+		VansGraphics::VansGraphicsShader& shader,
+		const std::vector<VkDescriptorSetLayout>& layouts,
+		const std::vector<VkDescriptorSet>& sets,
+		VansGraphics::GlobalStateData globalState, VansGraphics::VansDrawPacket& packet)
+	{
+		if (!ProfileDrawPacketStep<Profile>("DrawPacketSample::ValidateBindings", [&]
+		{
+			if (shader.GetPushConstantSize() != 0 || layouts.empty() || layouts.size() != sets.size()) return false;
+			for (std::size_t i = 0; i < sets.size(); ++i) if (!sets[i] || !layouts[i]) return false;
+			return true;
+		})) return false;
+		globalState.vertexInputAttributeDescriptions = &mesh.m_VertexInputAttributeDescriptions;
+		globalState.vertexInputBindingDescriptions = &mesh.m_VertexInputBindingDescriptions;
+		auto* pipeline = ProfileDrawPacketStep<Profile>("DrawPacketSample::Pipeline", [&]
+		{
+			return shader.GetGraphicsPipeline(device, globalState, layouts);
+		});
+		if (!pipeline || !pipeline->GetNativePipeline() || !pipeline->GetNativePipelineLayout()) return false;
+		const auto buffers = ProfileDrawPacketStep<Profile>("DrawPacketSample::GeometryParameters", [&]
+		{
+			const auto vertex = mesh.GetVertexBufferParameter();
+			const auto index = mesh.GetIndexBufferParameter();
+			return std::make_pair(vertex, index);
+		});
+		ProfileDrawPacketStep<Profile>("DrawPacketSample::ResetAndCopyBindings", [&]
+		{
+			packet.Reset();
+			packet.pipeline = pipeline->GetNativePipeline();
+			packet.pipelineLayout = pipeline->GetNativePipelineLayout();
+			packet.descriptorSets = sets;
+		});
+		const auto& vertex = buffers.first;
+		const auto& index = buffers.second;
+		packet.geometry = {vertex.Buffer,vertex.MemoryOffset,index.Buffer,index.MemoryOffset,index.IndexType,mesh.GetIndexCount(),0,0};
+		packet.pipelineHash = pipeline->GetDescriptorKey().hash;
+		packet.descriptorHash = ProfileDrawPacketStep<Profile>("DrawPacketSample::DescriptorHash", [&]
+		{
+			return BuildDescriptorHash(sets);
+		});
+		return true;
 	}
 
 	bool DescriptorSetsLess(
@@ -114,6 +174,14 @@ bool VansGraphics::VansGeometryKey::operator==(const VansGeometryKey& rhs) const
 		&& vertexBase == rhs.vertexBase;
 }
 
+void VansGraphics::VansDrawPacket::Reset()
+{
+	auto storage = std::move(descriptorSets);
+	*this = {};
+	descriptorSets = std::move(storage);
+	descriptorSets.clear();
+}
+
 void VansGraphics::VansDrawSubmissionList::Clear()
 {
 	packets.clear();
@@ -146,17 +214,15 @@ bool VansGraphics::VansDrawSubmission::BuildPacket(
 				"VansDrawSubmission.glsl and descriptor-backed pass data.");
 		return false;
 	}
-	if (descriptorSetLayouts.empty() || descriptorSetLayouts.size() != descriptorSets.size())
-		return false;
-	for (std::size_t index = 0; index < descriptorSets.size(); ++index)
-	{
-		if (descriptorSetLayouts[index] == VK_NULL_HANDLE || descriptorSets[index] == VK_NULL_HANDLE)
-			return false;
-	}
-
+	// 公共几何入口在任何 pipeline 查询或 packet 写入前完整校验绑定。
 	if (!BuildGeometryPacket(device, *drawMesh, shader, descriptorSetLayouts, descriptorSets, globalState, packet))
 		return false;
 
+    if (node.m_ClothRenderBinding)
+    {
+        if (!node.m_ClothRenderBinding->ApplyGeometry(packet)) return false;
+        packet.descriptorHash=BuildDescriptorHash(packet.descriptorSets);
+    }
 	const int materialIndex = node.m_Material->GetGlobalMaterialIndex();
 	if (materialIndex < 0 && RequiresGlobalMaterialIndex(node.m_Material->m_MaterialType))
 	{
@@ -180,20 +246,25 @@ bool VansGraphics::VansDrawSubmission::BuildGeometryPacket(VkDevice& device, Van
     GlobalStateData globalState, VansDrawPacket& packet)
 {
     VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
-    if (shader.GetPushConstantSize() != 0 || layouts.empty() || layouts.size() != sets.size()) return false;
-    for (std::size_t i = 0; i < sets.size(); ++i) if (!sets[i] || !layouts[i]) return false;
-    globalState.vertexInputAttributeDescriptions = &mesh.m_VertexInputAttributeDescriptions;
-    globalState.vertexInputBindingDescriptions = &mesh.m_VertexInputBindingDescriptions;
-    auto* pipeline = shader.GetGraphicsPipeline(device, globalState, layouts);
-    if (!pipeline || !pipeline->GetNativePipeline() || !pipeline->GetNativePipelineLayout()) return false;
-    const auto vertex = mesh.GetVertexBufferParameter();
-    const auto index = mesh.GetIndexBufferParameter();
-    packet = {};
-    packet.pipeline = pipeline->GetNativePipeline(); packet.pipelineLayout = pipeline->GetNativePipelineLayout();
-    packet.descriptorSets = sets;
-    packet.geometry = {vertex.Buffer,vertex.MemoryOffset,index.Buffer,index.MemoryOffset,index.IndexType,mesh.GetIndexCount(),0,0};
-    packet.pipelineHash = pipeline->GetDescriptorKey().hash; packet.descriptorHash = BuildDescriptorHash(sets);
-    return true;
+    static const bool profileSamples = []
+    {
+        const char* value = std::getenv("FORESTENGINE_DRAW_PACKET_PROFILE");
+        const bool enabled = value && value[0] == '1' && value[1] == '\0';
+        if (enabled)
+            VANS_LOG("[DrawPacketProfile] Sampling one geometry packet per 127 calls per thread; diagnostic timings only.");
+        return enabled;
+    }();
+    if (profileSamples)
+    {
+        // 跨帧连续采样，不给每个 packet 增加事件；抽样不能冒充全帧耗时。
+        thread_local std::uint64_t sampleOrdinal = 0;
+        if (sampleOrdinal++ % 127u == 0)
+            return ProfileDrawPacketStep<true>("DrawPacketSample::Geometry", [&]
+            {
+                return ::BuildGeometryPacket<true>(device, mesh, shader, layouts, sets, globalState, packet);
+            });
+    }
+    return ::BuildGeometryPacket<false>(device, mesh, shader, layouts, sets, globalState, packet);
 }
 
 bool VansGraphics::VansDrawSubmission::AreBatchCompatible(
@@ -207,51 +278,91 @@ bool VansGraphics::VansDrawSubmission::AreBatchCompatible(
 		&& lhs.descriptorSets == rhs.descriptorSets;
 }
 
-bool VansGraphics::VansDrawSubmission::Finalize(
-	VansVKDrawInstanceArena& uploadArena,
-	VansDrawSortPolicy sortPolicy,
-	VansDrawSubmissionList& submission)
+void VansGraphics::VansDrawSubmission::SortPackets(
+	VansDrawSortPolicy sortPolicy, VansDrawSubmissionList& submission, VansDrawSortCache* sortCache)
 {
-	VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
-	submission.batches.clear();
-	submission.instanceData.clear();
-	if (submission.packets.empty())
+	if (sortPolicy == VansDrawSortPolicy::PreserveOrder || submission.packets.size() < 2)
+		return;
+	const bool compareDepth = sortPolicy == VansDrawSortPolicy::StateThenFrontToBack;
+	const auto less = [compareDepth](const VansDrawPacket& a, const VansDrawPacket& b)
 	{
-		submission.stats = {};
-		return true;
+		return StateLess(a, b, compareDepth);
+	};
+	auto& packets = submission.packets;
+	auto& order = (sortCache ? *sortCache : submission.m_SortCache).m_Order;
+	bool reusable = order.size() == packets.size();
+	{
+		VANS_PROFILE_SCOPE("DrawSubmission::ValidateOrder", Vans::ProfileCategory::CommandRecord);
+		// Reject a rotated/replaced state-group order before walking a long
+		// still-sorted prefix. Passing this check never replaces full validation.
+		if (reusable)
+			reusable = less(packets[order.front()], packets[order.back()]);
+		for (std::size_t i = 1; reusable && i < order.size(); ++i)
+			// Require strict order. Equal keys must keep the original std::sort
+			// behavior instead of acquiring an order from a previous frame/view.
+			reusable = less(packets[order[i - 1]], packets[order[i]]);
 	}
-
-	if (sortPolicy != VansDrawSortPolicy::PreserveOrder)
+	if (!reusable)
 	{
 		VANS_PROFILE_SCOPE("DrawSubmission::Sort", Vans::ProfileCategory::CommandRecord);
-		const bool compareDepth = sortPolicy == VansDrawSortPolicy::StateThenFrontToBack;
-		std::sort(submission.packets.begin(), submission.packets.end(),
-			[compareDepth](const VansDrawPacket& lhs, const VansDrawPacket& rhs)
+		order.resize(packets.size());
+		std::iota(order.begin(), order.end(), std::size_t{0});
+		std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b)
+		{
+			return less(packets[a], packets[b]);
+		});
+		for (std::size_t i = 1; i < order.size(); ++i)
+		{
+			if (!less(packets[order[i - 1]], packets[order[i]]))
 			{
-				return StateLess(lhs, rhs, compareDepth);
-			});
+				std::sort(packets.begin(), packets.end(), less);
+				order.clear();
+				return;
+			}
+		}
 	}
+	VANS_PROFILE_SCOPE("DrawSubmission::ApplyOrder", Vans::ProfileCategory::CommandRecord);
+	auto& scratch = submission.m_SortScratch;
+	scratch.resize(packets.size());
+	for (std::size_t i = 0; i < order.size(); ++i)
+		scratch[i] = std::move(packets[order[i]]);
+	packets.swap(scratch);
+}
 
+void VansGraphics::VansDrawSubmission::BuildBatches(VansDrawSubmissionList& submission)
+{
+	submission.batches.clear();
+	submission.instanceData.clear();
 	submission.instanceData.reserve(submission.packets.size());
 	submission.batches.reserve(submission.packets.size());
 	const VansDrawPacket* previous = nullptr;
-	for (const VansDrawPacket& packet : submission.packets)
+	for (std::size_t index = 0; index < submission.packets.size(); ++index)
 	{
+		const VansDrawPacket& packet = submission.packets[index];
 		if (previous == nullptr || !AreBatchCompatible(*previous, packet))
-		{
-			VansDrawBatch batch;
-			batch.pipeline = packet.pipeline;
-			batch.pipelineLayout = packet.pipelineLayout;
-			batch.descriptorSets = packet.descriptorSets;
-			batch.geometry = packet.geometry;
-			batch.firstInstance = static_cast<std::uint32_t>(submission.instanceData.size());
-			submission.batches.push_back(batch);
-		}
+			submission.batches.push_back({index, static_cast<std::uint32_t>(submission.instanceData.size()), 0});
 		submission.instanceData.push_back(packet.instanceData);
 		++submission.batches.back().instanceCount;
 		previous = &packet;
 	}
+	submission.stats.packetCount = static_cast<std::uint32_t>(submission.packets.size());
+	submission.stats.batchCount = static_cast<std::uint32_t>(submission.batches.size());
+	submission.stats.instanceCount = static_cast<std::uint32_t>(submission.instanceData.size());
+	submission.stats.instancedBatchCount = static_cast<std::uint32_t>(std::count_if(
+		submission.batches.begin(), submission.batches.end(),
+		[](const VansDrawBatch& batch) { return batch.instanceCount > 1; }));
+}
 
+bool VansGraphics::VansDrawSubmission::Finalize(
+	VansVKDrawInstanceArena& uploadArena,
+	VansDrawSortPolicy sortPolicy,
+	VansDrawSubmissionList& submission,
+	VansDrawSortCache* sortCache)
+{
+	VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
+	SortPackets(sortPolicy, submission, sortCache);
+	BuildBatches(submission);
+	if (submission.packets.empty()) return true;
 	std::uint32_t gpuBase;
 	{
 		VANS_PROFILE_SCOPE("DrawSubmission::UploadInstances", Vans::ProfileCategory::CommandRecord);
@@ -260,17 +371,11 @@ bool VansGraphics::VansDrawSubmission::Finalize(
 	if (gpuBase == VansVKDrawInstanceArena::InvalidRecordOffset)
 	{
 		submission.batches.clear();
+		submission.stats = {};
 		return false;
 	}
 	for (VansDrawBatch& batch : submission.batches)
 		batch.firstInstance += gpuBase;
-
-	submission.stats.packetCount = static_cast<std::uint32_t>(submission.packets.size());
-	submission.stats.batchCount = static_cast<std::uint32_t>(submission.batches.size());
-	submission.stats.instanceCount = static_cast<std::uint32_t>(submission.instanceData.size());
-	submission.stats.instancedBatchCount = static_cast<std::uint32_t>(std::count_if(
-		submission.batches.begin(), submission.batches.end(),
-		[](const VansDrawBatch& batch) { return batch.instanceCount > 1; }));
 	return true;
 }
 
@@ -280,37 +385,59 @@ void VansGraphics::VansDrawSubmission::Record(
 	std::size_t batchBegin,
 	std::size_t batchEnd)
 {
+    RecordBatches(commandBuffer,submission,submission.batches,batchBegin,batchEnd);
+}
+
+void VansGraphics::VansDrawSubmission::RecordBatches(VansVKCommandBuffer& commandBuffer,
+    const VansDrawSubmissionList& submission,const std::vector<VansDrawBatch>& batches,
+    std::size_t batchBegin,std::size_t batchEnd)
+{
 #ifdef _DEBUG
 	assert(g_CurrentFramePhase == VansFramePhase::GPURecord ||
 		g_CurrentFramePhase == VansFramePhase::ParallelGPURecord);
 #endif
-	const std::size_t clampedEnd = (std::min)(batchEnd, submission.batches.size());
+	const std::size_t clampedEnd = (std::min)(batchEnd, batches.size());
+	VkBuffer boundVertex=VK_NULL_HANDLE,boundIndex=VK_NULL_HANDLE;
+	VkDeviceSize boundVertexOffset=0u,boundIndexOffset=0u;
+	VkIndexType boundIndexType=VK_INDEX_TYPE_UINT32;
+	VkPipeline boundPipeline=VK_NULL_HANDLE;
+	VkPipelineLayout boundPipelineLayout=VK_NULL_HANDLE,boundDescriptorLayout=VK_NULL_HANDLE;
+	const std::vector<VkDescriptorSet>* boundDescriptors=nullptr;
 	for (std::size_t batchIndex = batchBegin; batchIndex < clampedEnd; ++batchIndex)
 	{
-		const VansDrawBatch& batch = submission.batches[batchIndex];
-		if (batch.pipeline == VK_NULL_HANDLE || batch.pipelineLayout == VK_NULL_HANDLE ||
-			batch.descriptorSets.empty() ||
-			batch.geometry.vertexBuffer == VK_NULL_HANDLE ||
-			batch.geometry.indexBuffer == VK_NULL_HANDLE)
+		const VansDrawBatch& batch = batches[batchIndex];
+		if (batch.packetIndex >= submission.packets.size()) continue;
+		const VansDrawPacket& packet = submission.packets[batch.packetIndex];
+		if (packet.pipeline == VK_NULL_HANDLE || packet.pipelineLayout == VK_NULL_HANDLE ||
+			packet.descriptorSets.empty() ||
+			packet.geometry.vertexBuffer == VK_NULL_HANDLE ||
+			packet.geometry.indexBuffer == VK_NULL_HANDLE)
 			continue;
-		commandBuffer.BindVertexBuffers(
-			0, 1, &batch.geometry.vertexBuffer, &batch.geometry.vertexOffset);
-		commandBuffer.BindIndexBuffer(
-			batch.geometry.indexBuffer,
-			batch.geometry.indexOffset,
-			batch.geometry.indexType);
-		commandBuffer.BindGraphicsPipeline(batch.pipeline, batch.pipelineLayout);
-		commandBuffer.BindDescriptorSets(
-			VK_PIPELINE_BIND_POINT_GRAPHICS,
-			batch.pipelineLayout,
-			0,
-			batch.descriptorSets,
-			{});
+		if(boundVertex!=packet.geometry.vertexBuffer || boundVertexOffset!=packet.geometry.vertexOffset)
+		{
+			commandBuffer.BindVertexBuffers(0, 1, &packet.geometry.vertexBuffer, &packet.geometry.vertexOffset);
+			boundVertex=packet.geometry.vertexBuffer;boundVertexOffset=packet.geometry.vertexOffset;
+		}
+		if(boundIndex!=packet.geometry.indexBuffer || boundIndexOffset!=packet.geometry.indexOffset || boundIndexType!=packet.geometry.indexType)
+		{
+			commandBuffer.BindIndexBuffer(packet.geometry.indexBuffer,packet.geometry.indexOffset,packet.geometry.indexType);
+			boundIndex=packet.geometry.indexBuffer;boundIndexOffset=packet.geometry.indexOffset;boundIndexType=packet.geometry.indexType;
+		}
+		if(boundPipeline!=packet.pipeline || boundPipelineLayout!=packet.pipelineLayout)
+		{
+			commandBuffer.BindGraphicsPipeline(packet.pipeline, packet.pipelineLayout);
+			boundPipeline=packet.pipeline;boundPipelineLayout=packet.pipelineLayout;
+		}
+		if(boundDescriptorLayout!=packet.pipelineLayout || !boundDescriptors || *boundDescriptors!=packet.descriptorSets)
+		{
+			commandBuffer.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,packet.pipelineLayout,0,packet.descriptorSets,{});
+			boundDescriptorLayout=packet.pipelineLayout;boundDescriptors=&packet.descriptorSets;
+		}
 		commandBuffer.DrawIndexed(
-			batch.geometry.indexCount,
+			packet.geometry.indexCount,
 			batch.instanceCount,
-			batch.geometry.firstIndex,
-			batch.geometry.vertexBase,
+			packet.geometry.firstIndex,
+			packet.geometry.vertexBase,
 			batch.firstInstance);
 	}
 }

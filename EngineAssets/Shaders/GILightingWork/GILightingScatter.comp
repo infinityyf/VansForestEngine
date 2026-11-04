@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define GI_WORK_SET 1
+#define GI_WORK_BINDING 14
+#include "../GI/GIProbeWorkData.glsl"
+#include "../GI/GILightingWorkData.glsl"
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+void main()
+{
+    uint ray=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x;
+    uint total=giProbeWork.header.x*giProbeWork.header.y;
+    if(ray>=total)return;
+    uint key=GI_LightingOrderLoad(ray);
+    uint local=atomicAdd(lightingMeta[GI_LIGHTING_CURSORS_OFFSET+key],1u);
+    GI_LightingOrderStore(total+lightingMeta[GI_LIGHTING_OFFSETS_OFFSET+key]+local,ray);
+}

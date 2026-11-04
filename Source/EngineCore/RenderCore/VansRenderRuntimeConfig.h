@@ -6,6 +6,11 @@
 
 namespace VansGraphics
 {
+	struct VansTransparencyConfig
+	{
+		bool enabled = false;
+		std::uint32_t captureBudgetMiB = 256;
+	};
 	struct VansCommandRecordingConfig
 	{
 		static constexpr std::uint32_t MaximumFramesInFlight = 2;
@@ -80,5 +85,6 @@ namespace VansGraphics
 		VansAtmosphereQualityConfig atmosphere;
 		VansNearMediaQualityConfig nearMedia;
 		VansCloudShadowQualityConfig cloudShadow;
+		VansTransparencyConfig transparency;
 	};
 }

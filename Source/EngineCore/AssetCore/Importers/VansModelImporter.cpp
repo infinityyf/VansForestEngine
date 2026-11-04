@@ -1,4 +1,5 @@
 #include "VansModelImporter.h"
+#include "VansVegetationWindReader.h"
 #include "VansAssimpSkeletonTopology.h"
 
 #include "VansModelImportReport.h"
@@ -270,6 +271,15 @@ VansModelImportResult VansModelImporter::Import(const std::filesystem::path& sou
     result.asset.sourcePath = std::filesystem::absolute(sourcePath).lexically_normal();
     result.asset.importSettings = settings;
 
+    VansVegetationWindData wind;
+    std::string windError;
+    if (!ReadVegetationWindGlb(sourcePath, wind, windError) ||
+        (!wind.Empty() && settings.scaleFactor != 1.f))
+    {
+        result.messages.push_back({VansImportMessageSeverity::Error, sourcePath.string(),
+            windError.empty() ? "Wind models are authored in metres and require scaleFactor=1" : windError});
+        return result;
+    }
     unsigned flags = aiProcess_Triangulate | aiProcess_JoinIdenticalVertices |
         aiProcess_ImproveCacheLocality | aiProcess_SortByPType | aiProcess_ValidateDataStructure;
     if (settings.generateNormalsIfMissing) flags |= aiProcess_GenSmoothNormals;
@@ -357,6 +367,11 @@ VansModelImportResult VansModelImporter::Import(const std::filesystem::path& sou
         const std::string fingerprint = "mesh:" + meshName + ":v" + std::to_string(source->mNumVertices) + ":f" + std::to_string(source->mNumFaces);
         VansMeshAsset mesh;
         mesh.id = StableId(meta, fingerprint);
+        if (!RemapVegetationWindMesh(wind, *source, mesh.vegetationWind, windError))
+        {
+            result.messages.push_back({VansImportMessageSeverity::Error, sourcePath.string(),windError});
+            return result;
+        }
         mesh.vertices.reserve(source->mNumVertices);
 
         std::array<float, 3> minimum{ std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max() };

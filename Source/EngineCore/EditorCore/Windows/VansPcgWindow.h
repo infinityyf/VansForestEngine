@@ -1,5 +1,10 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/PcgEditorDTOs.h"
+#include "../../EngineAPILayer/Public/PcgSplineDTOs.h"
+#include <array>
+#include <cstdint>
+#include <string>
 
 namespace Vans::EditorAPI { class IAssetEditorAPI; class IPcgEditorAPI; }
 

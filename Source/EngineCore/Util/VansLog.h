@@ -7,8 +7,7 @@
 //   VANS_LOG_ERROR("shader compile failed: " << err);
 //
 // * Thread-safe
-// * Writes every entry to a timestamped file inside a LOG/ folder
-//   next to the executable.
+// * 日志写入当前工作目录下的 LOG/ForestEngine.log，首次初始化时覆盖旧文件。
 // * Broadcasts entries to registered sinks such as the editor console.
 // -----------------------------------------------------------------------
 

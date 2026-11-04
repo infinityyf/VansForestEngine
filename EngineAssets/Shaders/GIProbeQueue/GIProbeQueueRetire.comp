@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "../GI/GIProbeQueueRoot.glsl"
+#include "../GI/GIProbeFeedbackStatus.glsl"
+layout(set=0,binding=8,std430) readonly buffer QueueFeedback { uvec4 values[]; } queueFeedback[GI_MAX_REGION_COUNT];
+layout(local_size_x=128) in;
+void main()
+{
+    uint region=gl_WorkGroupID.y,index=gl_GlobalInvocationID.x;
+    if(region>=queueInput.value.frame.z || index>=queueWorks[nonuniformEXT(region)].header.x)return;
+    GIProbeWorkEntry work=queueWorks[nonuniformEXT(region)].entries[index];
+    uint probe=work.scheduling.x,frame=queueInput.value.frame.x;
+    GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[probe];
+    uvec4 feedback=queueFeedback[nonuniformEXT(region)].values[index];
+    bool identity=control.service.x==frame && control.service.w==index &&
+        feedback.x==probe && feedback.zw==work.scheduling.yz;
+    uint rays=(work.scheduling.w&GI_WORK_STARTUP)!=0u?100u:queueWorks[nonuniformEXT(region)].header.y;
+    bool deferred=(work.scheduling.w&GI_WORK_DEFERRED)!=0u;
+    bool reused=(work.scheduling.w&GI_WORK_REUSE_GEOMETRY)!=0u;
+    GIProbeState published=queueStates[nonuniformEXT(region)].values[probe];
+    bool publication=published.metadata.x==1u && published.metadata.y==frame && published.metadata.z==rays;
+    bool complete=identity && publication && (feedback.y&GI_FEEDBACK_COMPLETE)!=0u &&
+        (feedback.y&(GI_FEEDBACK_PRIMARY_FAILURE_MASK|GI_FEEDBACK_SCATTER_FAILURE_MASK))==0u;
+    if(complete)
+    {
+        control.service.y=work.service.x;
+        control.demand.x=0u;
+        if(rays==queueInput.value.regions[region].work.w)control.demand.y=0u;
+        if(control.service.y>=max(control.requests.z,queueInput.value.frame.y))control.demand.z=0u;
+        atomicAdd(queueStats.regions[region].jobs.y,1u);
+        if(work.service.z!=0u && (work.service.w&GI_QUEUE_VISIBLE)!=0u)
+            atomicMax(queueStats.regions[region].demand.w,frame-work.service.z);
+    }
+    else atomicAdd(queueStats.regions[region].jobs.z,1u);
+    uint physical=GI_AtlasPhysicalProbe(region,probe);
+    if(!deferred && !reused && physical!=GI_INVALID_ADDRESS)
+    {
+        GIProbeGeometryIdentity geometry=queueIdentities[nonuniformEXT(region)].values[physical];
+        if(geometry.identity==uvec4(probe,rays,work.scheduling.z,frame))control.service.z=frame;
+    }
+    queueControls[nonuniformEXT(region)].values[probe]=control;
+    if(deferred)return;
+    atomicAdd(queueStats.regions[region].rays.w,rays);
+    if(reused){atomicAdd(queueStats.regions[region].jobs.w,1u);return;}
+    atomicAdd(queueStats.regions[region].rays.x,rays);
+    uint flags=queueInput.value.regions[region].shape.y;
+    if((flags&GI_QUEUE_HARDWARE)!=0u)atomicAdd(queueStats.regions[region].rays.y,rays);
+    if((flags&GI_QUEUE_WORLD)!=0u)atomicAdd(queueStats.regions[region].rays.z,rays);
+}

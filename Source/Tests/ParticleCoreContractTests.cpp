@@ -18,6 +18,10 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <cstring>
+#include "../EngineCore/RenderCore/Particles/VansParticleRenderHistory.h"
+#include "../EngineCore/RenderCore/Particles/VansParticleSurfaceMotion.h"
+#include "../EngineCore/RenderCore/Particles/VansParticleRenderAsset.h"
 #include <unordered_set>
 #include <glm/gtc/packing.hpp>
 
@@ -818,6 +822,69 @@ bool TestVFXServiceLifetime()
     std::cout << "[ParticleVFX] drainOwnership=1 completedActionToken=1 staleToken=1 cleanup=1\n";
     return true;
 }
+bool TestParticleMotionHistory()
+{
+    const auto check=[](bool value,const char* message) { if(!value) std::cerr<<"[ParticleMotionHistory] "<<message<<'\n';return value; };
+    using namespace VansGraphics;
+    VansParticlePool pool;pool.Resize(4);pool.m_AliveCount=3;pool.m_SpawnSequence={11,22,33,0};
+    pool.SwapRemoveAt(0);
+    if(!check(pool.m_SpawnSequence[0]==33 && pool.m_AliveCount==2,"Surface identity was not preserved by swap removal")) return false;
+    VansParticleEmitter definition;definition.m_MaxParticles=4;definition.m_RendererConfig.m_Type=VansParticleRendererType::Billboard;
+    VansParticleEmitterRuntime emitter(definition);emitter.EmitBurst(3,glm::mat4(1));
+    std::vector<VansParticleInstanceData> firstInstances,nextInstances;std::vector<std::uint64_t> firstIds,nextIds;
+    emitter.FillInstanceData(firstInstances,firstIds);emitter.ResetSimulation();emitter.EmitBurst(3,glm::mat4(1));emitter.FillInstanceData(nextInstances,nextIds);
+    if(!check(firstInstances.size()==3 && firstIds.size()==3 && nextIds.size()==3 &&
+        *std::min_element(nextIds.begin(),nextIds.end())>*std::max_element(firstIds.begin(),firstIds.end()) &&
+        std::memcmp(firstInstances.data(),nextInstances.data(),firstInstances.size()*sizeof(VansParticleInstanceData))==0,
+        "Simulation reset reused a surface identity or changed the original instance payload")) return false;
+    VansParticleRendererConfig card;card.m_LightingMode=VansParticleLightingMode::SpriteCard;
+    VansParticleInstanceData stable{},aged{};stable.m_Color=aged.m_Color=glm::vec4(1);stable.m_Padding.y=glm::packHalf2x16({0,.1f});aged.m_Padding.y=glm::packHalf2x16({0,.5f});
+    if(!check(!VansParticleSurfaceInputsChanged(card,stable,aged),"Unused age permanently marked a stable card reactive")) return false;
+    card.m_Card.breakup=VansParticleCardBreakup::Zoom;card.m_Card.breakupZoomScale=0;stable.m_Padding.y=glm::packHalf2x16({.5f,.1f});aged.m_Padding.y=glm::packHalf2x16({.5f,.5f});
+    if(!check(!VansParticleSurfaceInputsChanged(card,stable,aged),"Static zoom UVs permanently marked a card reactive")) return false;
+    card.m_Card.breakupZoomScale=1;
+    if(!check(VansParticleSurfaceInputsChanged(card,stable,aged),"Animated texture input did not reject history")) return false;
+    VansParticleRenderHistory history;const Vans::VansGenerationHandle handle{4,2};
+    auto asset=std::make_shared<VansParticleRenderAsset>();auto replacement=std::make_shared<VansParticleRenderAsset>();
+    VansParticleInstanceData a{};a.m_WorldPosition={1,2,3};a.m_Size=2;
+    history.BeginFrame({4,5,6},false);auto& first=history.Stage(handle,0,asset);
+    first.surfaces.push_back({33,a});first.surfaces.push_back({11,a});
+    VansParticleRenderHistory::RibbonPoint point;point.ribbon=7;point.sequence=9;point.count=2;point.vertices[0]={1,2,3};point.vertices[1]={2,3,4};first.points.push_back(point);
+    history.SealFrame();history.ResolveRecordedFrame(true);
+    const auto* previous=history.Previous(handle,0,asset);
+    if(!check(previous && previous->FindSurface(11) && !previous->FindSurface(22) && previous->FindSurface(33)->m_WorldPosition==a.m_WorldPosition,
+        "History used dense pool or render-sort order as a particle identity")) return false;
+    if(!check(previous->FindPoint(point) && previous->FindPoint(point)->vertices[1]==point.vertices[1],"Ribbon actual expanded geometry was not retained")) return false;
+    if(!check(!history.Previous({4,3},0,asset) && !history.Previous(handle,1,asset) && !history.Previous(handle,0,replacement),"Runtime generation, emitter or asset history aliased")) return false;
+    history.BeginFrame({50,60,70},false);auto& rejected=history.Stage(handle,0,asset);a.m_WorldPosition={20,30,40};rejected.surfaces.push_back({33,a});history.SealFrame();history.ResolveRecordedFrame(false);
+    previous=history.Previous(handle,0,asset);
+    if(!check(previous && previous->FindSurface(33)->m_WorldPosition==glm::vec3(1,2,3) && history.PreviousCameraPosition()==glm::vec3(4,5,6),"Rejected submission advanced particle or camera history")) return false;
+    history.BeginFrame({100,200,300},true);
+    if(!check(!history.Previous(handle,0,asset) && history.PreviousCameraPosition()==glm::vec3(100,200,300),
+        "A camera discontinuity mixed previous particle geometry or camera position into the current view")) return false;
+    history.Stage(handle,0,asset).surfaces.push_back({33,a});history.SealFrame();history.ResolveRecordedFrame(false);
+    previous=history.Previous(handle,0,asset);
+    if(!check(previous && previous->FindSurface(33)->m_WorldPosition==glm::vec3(1,2,3) && history.PreviousCameraPosition()==glm::vec3(4,5,6),
+        "A rejected camera discontinuity destroyed the last accepted particle history")) return false;
+    history.BeginFrame({100,200,300},true);history.Stage(handle,0,asset).surfaces.push_back({33,a});history.SealFrame();history.ResolveRecordedFrame(true);
+    previous=history.Previous(handle,0,asset);
+    if(!check(previous && previous->FindSurface(33)->m_WorldPosition==a.m_WorldPosition && history.PreviousCameraPosition()==glm::vec3(100,200,300),
+        "An accepted camera discontinuity did not establish the next particle history")) return false;
+    history.ResolveRecordedFrame(true);
+    if(!check(!history.Previous(handle,0,asset),"An accepted frame without prepared geometry retained stale history")) return false;
+    std::vector<VansPolylinePoint> points={{{0,0,0},1,{1,1,1,1},0},{{1,0,0},2,{1,1,1,1},1},{{0.1f,0.01f,0},1,{1,1,1,1},2},{{0,0,0},1,{1,1,1,1},3}};
+    VansPolylineMesh native,tracked;std::vector<std::uint32_t> sources;
+    const auto plain=VansPolylineMeshBuilder::Append(points,{0,0,5},{1,0,0},{0,1,0},native);
+    const auto mapped=VansPolylineMeshBuilder::Append(points,{0,0,5},{1,0,0},{0,1,0},tracked,&sources);
+    if(!check(plain.verticesAdded==mapped.verticesAdded && native.indices==tracked.indices && native.vertices.size()==tracked.vertices.size() &&
+        std::memcmp(native.vertices.data(),tracked.vertices.data(),native.vertices.size()*sizeof(VansPolylineVertex))==0 && sources.size()==tracked.vertices.size(),
+        "Ribbon source correspondence changed original vertex or index bytes")) return false;
+    for(auto source:sources) if(!check(source<points.size(),"Ribbon vertex has no source point")) return false;
+    history.Clear();
+    std::cout<<"[ParticleMotionHistory] acceptedFrame=1 rejectedFrameStable=1 cameraReset=1 rejectedResetStable=1 identityReuseGuard=1 ribbonGeometryExact=1\n";
+    return true;
+}
+
 bool TestPolylineGeometry()
 {
     using namespace VansGraphics;
@@ -1446,5 +1513,5 @@ bool TestParticleCoreContract()
     if (!check(manager.ActiveCount() == 0 && !manager.Resolve(b),
         "Shutdown did not join simulation and invalidate all instances")) return false;
     std::cout << "[ParticleCore] immutableDefinition=1 isolatedInstances=1 renderSortBoundary=1 pausedSnapshot=1 frozenDispatch=1 staleHandle=1 atomicBatch=1 boundedSeek=1 boundedPrewarm=1 overlapTiming=1 commandPayloadGuard=1 ownerThreadGuard=1 releaseInFlightGuard=1 deterministicRotation=1 zeroCapacityGuard=1 seekReset=1 shutdown=1\n";
-    return TestParticleAlphaFade() && TestParticleSourceRandomInit() && TestParticleCollectionAlphaClock() && TestParticleInitializationAge() && TestDustV3SmokeEnvelope() && TestSurfaceEmissionPoints() && TestRibbonSimulation() && TestPolylineGeometry() && TestVFXServiceLifetime() && TestParticleAuthoring() && TestParticleDebugSnapshot();
+    return TestParticleMotionHistory() && TestParticleAlphaFade() && TestParticleSourceRandomInit() && TestParticleCollectionAlphaClock() && TestParticleInitializationAge() && TestDustV3SmokeEnvelope() && TestSurfaceEmissionPoints() && TestRibbonSimulation() && TestPolylineGeometry() && TestVFXServiceLifetime() && TestParticleAuthoring() && TestParticleDebugSnapshot();
 }

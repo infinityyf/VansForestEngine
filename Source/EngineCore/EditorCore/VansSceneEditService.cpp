@@ -105,28 +105,29 @@ class VansReplaceSceneRootCommand final : public VansSceneEditCommand
 {
 public:
     VansReplaceSceneRootCommand(VansSerializedValue root, SceneEditLifecycleHooks hooks)
-        : m_After(std::move(root)), m_Hooks(std::move(hooks)) {}
+        : m_After(std::move(root)), m_Hooks(std::move(hooks)) {managesPrefabHistory=true;}
 private:
     SceneEditResult Execute(VansSceneDocument& d) override
     {
-        m_Before = d.SerializedRootSnapshot(); m_BeforeState = d.CurrentStateId();
+        m_Before = d.AuthoringRootSnapshot(); m_BeforeState = d.CurrentStateId();
         m_AfterState = d.ApplyEditedSerializedRoot(m_After);
+        m_After=d.AuthoringRootSnapshot();
         if (m_Hooks.afterExecute && !m_Hooks.afterExecute())
-        { d.RestoreEditedSerializedRoot(m_Before, m_BeforeState); if (m_Hooks.afterUndo) m_Hooks.afterUndo(); return {false, "Scene preview failed"}; }
+        { d.RestoreAuthoringRoot(m_Before, m_BeforeState); if (m_Hooks.afterUndo) m_Hooks.afterUndo(); return {false, "Scene preview failed"}; }
         SceneEditResult result{true, {}}; result.runtimeChangeApplied = static_cast<bool>(m_Hooks.afterExecute); return result;
     }
     SceneEditResult Undo(VansSceneDocument& d) override
     {
-        d.RestoreEditedSerializedRoot(m_Before, m_BeforeState);
+        d.RestoreAuthoringRoot(m_Before, m_BeforeState);
         if (m_Hooks.afterUndo && !m_Hooks.afterUndo())
-        { d.RestoreEditedSerializedRoot(m_After, m_AfterState); if (m_Hooks.afterRedo) m_Hooks.afterRedo(); return {false, "Scene undo preview failed"}; }
+        { d.RestoreAuthoringRoot(m_After, m_AfterState); if (m_Hooks.afterRedo) m_Hooks.afterRedo(); return {false, "Scene undo preview failed"}; }
         SceneEditResult result{true, {}}; result.runtimeChangeApplied = static_cast<bool>(m_Hooks.afterUndo); return result;
     }
     SceneEditResult Redo(VansSceneDocument& d) override
     {
-        d.RestoreEditedSerializedRoot(m_After, m_AfterState);
+        d.RestoreAuthoringRoot(m_After, m_AfterState);
         if (m_Hooks.afterRedo && !m_Hooks.afterRedo())
-        { d.RestoreEditedSerializedRoot(m_Before, m_BeforeState); if (m_Hooks.afterUndo) m_Hooks.afterUndo(); return {false, "Scene redo preview failed"}; }
+        { d.RestoreAuthoringRoot(m_Before, m_BeforeState); if (m_Hooks.afterUndo) m_Hooks.afterUndo(); return {false, "Scene redo preview failed"}; }
         SceneEditResult result{true, {}}; result.runtimeChangeApplied = static_cast<bool>(m_Hooks.afterRedo); return result;
     }
     VansSerializedValue m_Before, m_After;
@@ -420,12 +421,11 @@ VansSerializedValue TransformVec3(float x, float y, float z)
 
 VansSerializedValue TransformQuat(const glm::quat& value)
 {
-    const glm::quat normalized = glm::normalize(value);
     return VansSerializedValue::Array({
-        VansSerializedValue::Float(normalized.x),
-        VansSerializedValue::Float(normalized.y),
-        VansSerializedValue::Float(normalized.z),
-        VansSerializedValue::Float(normalized.w)
+        VansSerializedValue::Float(value.x),
+        VansSerializedValue::Float(value.y),
+        VansSerializedValue::Float(value.z),
+        VansSerializedValue::Float(value.w)
     });
 }
 
@@ -491,6 +491,9 @@ SceneEditResult ApplyEntityTransform(
     if (entityGuid.empty())
         return { false, "Scene entity id must not be empty" };
 
+    if(!EditorAPI::IsUnitQuaternion(transform.rotation))
+        return {false,"Scene Transform requires a finite unit quaternion"};
+
     VansSerializedValue* entities = FindObjectField(root, "entities");
     if (!entities || entities->kind != VansSerializedValue::Kind::Array)
         return { false, "Scene document has no entities array" };
@@ -520,10 +523,7 @@ SceneEditResult ApplyEntityTransform(
 
             SetSerializedObjectField(*data, "position",
                 TransformVec3(transform.position.x, transform.position.y, transform.position.z));
-            const glm::quat rotation = glm::quat(glm::radians(glm::vec3(
-                transform.rotationDegrees.x,
-                transform.rotationDegrees.y,
-                transform.rotationDegrees.z)));
+            const glm::quat rotation(transform.rotation.w,transform.rotation.x,transform.rotation.y,transform.rotation.z);
             SetSerializedObjectField(*data, "rotation", TransformQuat(rotation));
             SetSerializedObjectField(*data, "scale",
                 TransformVec3(transform.scale.x, transform.scale.y, transform.scale.z));

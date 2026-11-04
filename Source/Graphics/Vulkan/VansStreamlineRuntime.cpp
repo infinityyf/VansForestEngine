@@ -6,6 +6,7 @@
 #include <sl.h>
 #include <sl_dlss.h>
 #include <sl_security.h>
+#include "VansStreamlineMatrix.h"
 #endif
 
 #include <array>
@@ -78,16 +79,6 @@ namespace
 		}
 	}
 
-	sl::float4x4 ToRowMajor(const glm::mat4& value)
-	{
-		sl::float4x4 result{};
-		for (std::uint32_t row = 0; row < 4; ++row)
-		{
-			result[row] = sl::float4(
-				value[0][row], value[1][row], value[2][row], value[3][row]);
-		}
-		return result;
-	}
 
 	sl::Resource ToResource(
 		const VansGraphics::VansStreamlineImageResource& source)
@@ -449,6 +440,7 @@ namespace VansGraphics
 		sl::Resource motion = ToResource(dispatch.motionVectors);
 		sl::Resource output = ToResource(dispatch.output);
 		sl::Resource exposure = ToResource(dispatch.exposure);
+        sl::Resource biasCurrentColorHint=ToResource(dispatch.biasCurrentColorHint);
 		const sl::Extent renderExtent{ 0, 0, dispatch.renderWidth, dispatch.renderHeight };
 		const sl::Extent outputExtent{ 0, 0, dispatch.outputWidth, dispatch.outputHeight };
 		const sl::Extent exposureExtent{ 0, 0, 1, 1 };
@@ -470,6 +462,11 @@ namespace VansGraphics
 			tags.emplace_back(&exposure, sl::kBufferTypeExposure,
 				tagLifetime, &exposureExtent);
 		}
+        // This public tag preserves the supplied Vulkan state in the SDK.
+        // TransparencyHint drops that state; do not publish a tag with an
+        // unenforceable resource-lifetime/layout contract.
+        if(dispatch.biasCurrentColorHint.image!=VK_NULL_HANDLE)
+            tags.emplace_back(&biasCurrentColorHint,sl::kBufferTypeBiasCurrentColorHint,tagLifetime,&renderExtent);
 		auto* commandBuffer = reinterpret_cast<sl::CommandBuffer*>(dispatch.commandBuffer);
 		auto* setTags = reinterpret_cast<PFun_slSetTagForFrame*>(m_SetTagForFrame);
 		if (setTags(*frameToken, viewport, tags.data(),
@@ -481,10 +478,10 @@ namespace VansGraphics
 		const glm::mat4 clipToPrevious =
 			dispatch.previousViewProjection * glm::inverse(currentViewProjection);
 		sl::Constants constants{};
-		constants.cameraViewToClip = ToRowMajor(dispatch.projection);
-		constants.clipToCameraView = ToRowMajor(glm::inverse(dispatch.projection));
-		constants.clipToPrevClip = ToRowMajor(clipToPrevious);
-		constants.prevClipToClip = ToRowMajor(glm::inverse(clipToPrevious));
+		constants.cameraViewToClip = ToStreamlineRowVectorMatrix(dispatch.projection);
+		constants.clipToCameraView = ToStreamlineRowVectorMatrix(glm::inverse(dispatch.projection));
+		constants.clipToPrevClip = ToStreamlineRowVectorMatrix(clipToPrevious);
+		constants.prevClipToClip = ToStreamlineRowVectorMatrix(glm::inverse(clipToPrevious));
 		constants.jitterOffset = sl::float2(
 			dispatch.jitterPixels.x, dispatch.jitterPixels.y);
 		constants.mvecScale = sl::float2(

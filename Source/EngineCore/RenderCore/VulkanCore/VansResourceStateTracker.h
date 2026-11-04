@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory_resource>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -95,6 +96,9 @@ namespace VansGraphics
 		std::string BuildDebugSummary() const;
 
 	private:
+		// 验证仍逐次重算；只复用容器节点和边数组，不保留输入视图或可达结果。
+		std::pmr::unsynchronized_pool_resource m_ScratchAllocator;
+		std::vector<std::vector<size_t>> m_DependencyEdges;
 		std::vector<VansTrackedResourceState> m_States;
 	};
 }

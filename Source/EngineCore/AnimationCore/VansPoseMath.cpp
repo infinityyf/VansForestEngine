@@ -11,6 +11,13 @@
 
 namespace VansGraphics::VansPoseMath
 {
+    bool BuildReferenceModelTransforms(const Skeleton& skeleton,std::vector<glm::mat4>& output,std::string* error)
+    {
+        std::vector<glm::mat4> locals;locals.reserve(skeleton.bones.size());
+        for(const auto& bone:skeleton.bones)locals.push_back(bone.localTransform);
+        return BuildModelTransforms(locals,skeleton,output,error);
+    }
+
 	namespace
 	{
 		constexpr float kTransformEpsilon = 1.0e-6f;

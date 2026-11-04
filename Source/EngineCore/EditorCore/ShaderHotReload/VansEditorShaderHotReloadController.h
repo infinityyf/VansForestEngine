@@ -42,8 +42,6 @@ namespace Vans
 		};
 
 		static std::wstring PathKey(const std::filesystem::path& path);
-		static std::string BuildRegistryFingerprint(
-			const std::vector<EditorAPI::ShaderProgramSourceSnapshot>& snapshots);
 		static std::filesystem::path FindShaderRoot(const std::filesystem::path& sourcePath);
 
 		void RefreshProgramRegistry(EditorAPI::IShaderEditorAPI& engineAPI);
@@ -58,7 +56,8 @@ namespace Vans
 		std::unordered_map<std::string, ProgramState> m_Programs;
 		std::unordered_map<std::wstring, std::unordered_set<std::string>> m_FileDependents;
 		std::unordered_map<std::wstring, PendingFile> m_PendingFiles;
-		std::string m_RegistryFingerprint;
+		std::uint64_t m_RegistryRevision = 0;
+		bool m_HasRegistryRevision = false;
 		bool m_Initialized = false;
 	};
 }

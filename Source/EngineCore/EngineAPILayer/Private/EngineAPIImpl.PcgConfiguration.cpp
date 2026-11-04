@@ -128,6 +128,7 @@ PcgPlantConfiguration EngineAPIImpl::GetPcgPlantConfiguration(const std::string&
     VansPlantTypeAsset plant;
     if (!VansPlantTypeAssetCodec::Decode(document->sourceDocument.SerializedRootSnapshot(),plant,result.message)) return result;
     ReadHistory(*document,result);
+    result.defaultLodRatios=DefaultPlantModelLodSettings(plant.category).ratios;
     result.name=plant.name;result.tree=plant.category==VansPlantCategory::Tree;
     result.grassFields=ToPublicFields(plant.grass,VansPlantGrassConfigurationFields,result.tree);
     result.renderFields=ToPublicFields(plant.render,VansPlantRenderConfigurationFields,result.tree);
@@ -173,6 +174,7 @@ PcgLayerConfiguration EngineAPIImpl::GetPcgLayerConfiguration(const PcgBrushTarg
     result.name=layer->name;result.enabled=layer->enabled;result.locked=layer->locked;
     result.plantGuid=layer->plant.IsValid()?layer->plant.ToString():"";
     result.source=static_cast<PcgSourceMode>(layer->source);result.seed=layer->seed;result.treeTargetCount=layer->targetCount;
+    result.fixedFilter=static_cast<PcgFixedFilter>(layer->fixedFilter);
     result.maxCandidates=layer->budget.maxCandidates;result.maxInstances=layer->budget.maxInstances;
     result.placementFields=ToPublicFields(layer->placement,VansPcgPlacementConfigurationFields,false);
     result.regionName=region->name;result.regionEnabled=region->enabled;
@@ -223,7 +225,9 @@ PcgEditorOperationResult EngineAPIImpl::ApplyPcgPlantConfiguration(const PcgPlan
         const auto old=std::find_if(previous.variants.begin(),previous.variants.end(),[&](const auto& v){return v.id==item.id;});
         if(old!=previous.variants.end() && old->lodSettings.ratios==item.lodSettings.ratios && old->lodSettings.maximumError==item.lodSettings.maximumError &&
             old->parts.size()==item.parts.size() && std::equal(old->parts.begin(),old->parts.end(),item.parts.begin(),[](const auto& a,const auto& b){
-                return a.mesh==b.mesh&&a.material==b.material&&a.submesh==b.submesh&&a.kind==b.kind;}))item.lod=old->lod;
+                return a.mesh==b.mesh&&a.material==b.material&&a.submesh==b.submesh&&a.kind==b.kind;})) {
+            item.lod=old->lod;item.billboard=old->billboard;item.shadowProxy=old->shadowProxy;item.giProxy=old->giProxy;
+        }
         plant.variants.push_back(std::move(item));
     }
     VansSerializedValue root;
@@ -251,6 +255,7 @@ PcgEditorOperationResult EngineAPIImpl::ApplyPcgLayerConfiguration(const PcgBrus
     layer->name=configuration.name;layer->enabled=configuration.enabled;layer->locked=configuration.locked;
     if (!ReadGuid(configuration.plantGuid,layer->plant,error)) return {false,error};
     layer->source=static_cast<VansPcgSourceMode>(configuration.source);layer->seed=configuration.seed;layer->targetCount=configuration.treeTargetCount;
+    layer->fixedFilter=static_cast<VansPcgFixedFilter>(configuration.fixedFilter);
     layer->budget={configuration.maxCandidates,configuration.maxInstances};
     if(!FromPublicFields(configuration.placementFields,layer->placement,VansPcgPlacementConfigurationFields,false,error))
         return {false,error};

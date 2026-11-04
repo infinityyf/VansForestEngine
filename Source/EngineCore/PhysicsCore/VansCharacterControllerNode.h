@@ -99,6 +99,7 @@ namespace VansEngine
 		// 已将 gameplay intent 与动画 Root Motion 合成为一条待碰撞位移；本节点
 		// 不解释 Motion Matching 状态或重新选择位移权威。
 		void SetMotionIntent(const Vans::VansCharacterMotionIntent& intent);
+		void ClearMotionIntent();
 		void SetMotionDynamics(const Vans::VansCharacterAccelerationModel& model) { m_Locomotion.SetDynamics(model); }
 		void SetFacingYaw(float yaw);
 		void AcquireGameplayMovementBlock();

@@ -1,4 +1,5 @@
 #pragma once
+#include <initializer_list>
 #include <vector>
 #if defined _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -105,14 +106,14 @@ namespace VansGraphics
 	public :
 		void ClearColor(VansVKImage& image, const VkClearColorValue& value);
 
-		void ClearColorImage(VansVKImage& image, VkImageLayout layout, const VkClearColorValue& value);
+		void ClearColorImage(VansVKImage& image, VkImageLayout layout, const VkClearColorValue& value, uint32_t layerCount = 1);
 
 		void ClearMRTColor(const std::vector<VansVKImage>& images, const std::vector<VkClearColorValue>& values);
 
 		void ClearDepthStencil(VansVKImage& image, const VkClearDepthStencilValue& value);
 
 		//用于subpass中对attachment进行clear,只能应用于renderpass中
-		void ClearAttachment(std::vector<VkClearAttachment>& attachments, std::vector<VkClearRect>& rests);
+		void ClearAttachment(const VkClearAttachment& attachment, const VkClearRect& rect);
 
 
 		void BindMesh(VansMesh& mesh, uint32_t fist_bind, GlobalStateData& global_state_data);
@@ -124,13 +125,13 @@ namespace VansGraphics
 
 		void UpdatePushConstants(VansVKGraphicsPipeline& pipeline, VkShaderStageFlags flags, uint32_t offset, uint32_t size, const void* data);
 
-		void SetViewport(uint32_t first_viewport,const std::vector<VkViewport>& viewports);
+		void SetViewport(uint32_t firstViewport, std::initializer_list<VkViewport> viewports);
 
 		//设置在viewport中的裁剪区域
 		//The viewport defines a part of an attachment (image) to which the clip's space will be
 		//mapped.The scissor test allows us to additionally confine a drawing to the specified
 		//rectangle within the specified viewport dimensions
-		void SetScissor(uint32_t first_scissor, const std::vector<VkRect2D>& scissors);
+		void SetScissor(uint32_t firstScissor, std::initializer_list<VkRect2D> scissors);
 
 		void BeginRenderPass(const VkRenderPassBeginInfo& render_pass_begin_info, VkSubpassContents contents = VK_SUBPASS_CONTENTS_INLINE);
 
@@ -156,7 +157,7 @@ namespace VansGraphics
 		void DispatchCompute(VansComputeShader& shader, uint32_t x_size, uint32_t y_size, uint32_t z_size,
 			const std::vector<VkDescriptorSet>& descriptor_sets, const void* pushConstantData, uint32_t pushConstantSize);
 		void DispatchComputeIndirect(VansComputeShader& shader, VkBuffer indirectBuffer, VkDeviceSize indirectOffset,
-			const std::vector<VkDescriptorSet>& descriptor_sets);
+			const std::vector<VkDescriptorSet>& descriptor_sets, const void* pushConstantData = nullptr, uint32_t pushConstantSize = 0);
 
 		//blit
 		void BlitImage(VansVKImage& source, int source_mip, VansVKImage& target, int target_mip);
@@ -201,6 +202,7 @@ namespace VansGraphics
 			uint32_t size,
 			const void* data);
 
+        void TraceRaysIndirect(VansVKRayTracingPipeline& rayTracingPipeline, VkDeviceAddress argumentAddress);
 		void TraceRays(
 			VansVKRayTracingPipeline& rayTracingPipeline,
 			uint32_t width,
@@ -238,6 +240,7 @@ namespace VansGraphics
 		void DrawIndexedIndirect(VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount, uint32_t stride);
 
 		// ── Buffer copy (GPU-side) ──
+		void CopyBufferRegions(VkBuffer srcBuffer, VkBuffer dstBuffer, const std::vector<VkBufferCopy>& regions);
 		void CopyBuffer(VkBuffer srcBuffer, VkBuffer dstBuffer, VkDeviceSize srcOffset, VkDeviceSize dstOffset, VkDeviceSize size);
 
 		void FillBuffer(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, uint32_t data);

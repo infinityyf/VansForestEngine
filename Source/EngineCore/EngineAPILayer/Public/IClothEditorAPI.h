@@ -1,0 +1,41 @@
+#pragma once
+#include "EditorMathDTOs.h"
+#include "../../AssetCore/Serialization/VansSerializedValue.h"
+#include "../../PhysicsCore/Cloth/VansClothSettings.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace Vans::EditorAPI
+{
+struct ClothAuthoringMesh
+{
+    struct Sphere { Vec3 center;float radius=0; };
+    std::string fingerprint;
+    std::vector<Vec3> positions;
+    std::vector<Vec3> worldPositions;
+    std::vector<std::uint32_t> triangles,capsuleSpherePairs;
+    std::vector<Sphere> collisionSpheres;
+    std::string diagnostic;
+};
+struct ClothEditorStatus
+{
+    bool configured = false, preview = false, simulating = false;
+    std::uint32_t steps = 0, substeps = 0, contacts = 0, presentationCorrections = 0;
+    std::uint32_t nativeIterations = 0;
+    double droppedSeconds = 0;
+    float maximumStretchRatio = 1, maximumPresentationCorrection = 0;
+    std::string diagnostic;
+};
+class IClothEditorAPI
+{
+public:
+    virtual ~IClothEditorAPI() = default;
+    virtual bool GetClothAuthoringMesh(const std::string& entityGuid, ClothAuthoringMesh& mesh, std::string& error) const = 0;
+    virtual bool SetClothPreview(const std::string& entityGuid, bool playing, bool reset, std::string& error) = 0;
+    virtual bool ValidateClothData(const std::string& entityGuid,const VansSerializedValue& data,std::string& error) const = 0;
+    virtual bool BakeClothSimulationMesh(const std::string& entityGuid,const VansSerializedValue& draft,
+        const VansEngine::VansClothSimulationBakeSettings& settings,VansSerializedValue& baked,std::string& error) const = 0;
+    virtual ClothEditorStatus GetClothStatus(const std::string& entityGuid) const = 0;
+};
+}

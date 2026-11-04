@@ -30,8 +30,10 @@ layout (location = 2) out vec4 outGBuffer1;
 layout (location = 3) out vec4 outGBuffer2;
 layout (location = 4) out vec2 outMotionVector;
 
+layout(location=5) out float outTreeLocalVisibility;
 void main() 
-{ 
+{
+    outTreeLocalVisibility=1.0; 
     VansDrawData drawData = VansGetDrawData();
     int materialIndex = nonuniformEXT(drawData.materialIndex);
     //从globalbuffer里获取pbr参数

@@ -17,8 +17,6 @@
 
 namespace VansGraphics
 {
-	class VansRenderNode;
-
 	enum class VansAnimationEvaluationPurpose : std::uint8_t
 	{
 		Gameplay,
@@ -29,6 +27,8 @@ namespace VansGraphics
 	{
 		VansAnimationEvaluationPurpose purpose;
 		float deltaTime;
+		int retargetAuditRenderNodeCount = 0;
+		int retargetAuditEnabledRenderNodeCount = 0;
 
 		bool AllowsOwnerMotion() const
 		{
@@ -36,10 +36,17 @@ namespace VansGraphics
 		}
 	};
 
+	struct VansAnimationNodeTransformBinding
+	{
+		std::string nodeName;
+		std::string nodePath;
+		uint32_t transformID = UINT32_MAX;
+	};
+
 	// Scene animation entity stored in VansScene::m_AnimationNodes.
-	// A node owns CPU skeleton/pose state, binds one or more VansRenderNode meshes,
+	// A node owns CPU skeleton/pose state and sampled node transforms,
 	// and delegates clip/state-machine playback to VansAnimationController.
-	// RenderCore owns the Vulkan resources that publish this pose to rendering.
+	// RenderCore owns render associations and the Vulkan resources for this pose.
 	class VansAnimationNode : public VansNode
 	{
 	public:
@@ -47,11 +54,14 @@ namespace VansGraphics
 		VansAnimationNode(const std::string& name);
 		~VansAnimationNode();
 
-		// Render node binding
-		void SetRenderNode(VansRenderNode* renderNode);
-		void SetRenderNodes(const std::vector<VansRenderNode*>& nodes);
-		VansRenderNode* GetRenderNode() const { return m_RenderNodes.empty() ? nullptr : m_RenderNodes[0]; }
-		const std::vector<VansRenderNode*>& GetRenderNodes() const { return m_RenderNodes; }
+		void SetNodeTransformBindings(std::vector<VansAnimationNodeTransformBinding> bindings)
+		{
+			m_NodeTransformBindings = std::move(bindings);
+		}
+		bool NeedsRetargetPoseAudit() const
+		{
+			return m_RetargetDesc.debugDraw && !m_RetargetPoseAuditLogged;
+		}
 
 		// Skeleton
 		void SetSkeleton(const Skeleton& skeleton);
@@ -112,9 +122,9 @@ namespace VansGraphics
 			std::unique_ptr<VansAnimationController>& previousController);
 
 		// Playback control, delegated to the active controller.
-		void Play(VansAnimationEvaluationPurpose purpose);
+		void Play(VansAnimationFrameContext context);
 		void Play(const std::string& stateName,
-			VansAnimationEvaluationPurpose purpose);
+			VansAnimationFrameContext context);
 		void Pause();
 		void Resume();
 		void Stop();
@@ -183,9 +193,6 @@ namespace VansGraphics
 	private:
 		std::string m_Name;
 
-		// Bound render node(s)
-		std::vector<VansRenderNode*> m_RenderNodes;
-
 		// Target skeleton driven by this node.
 		Skeleton m_Skeleton;
 
@@ -220,21 +227,13 @@ namespace VansGraphics
 		// Bone overrides
 		std::unordered_map<std::string, glm::mat4> m_BoneOverrides;
 
-		struct NodeTransformBinding
-		{
-			std::string nodeName;
-			std::string nodePath;
-			uint32_t transformID = UINT32_MAX;
-			VansRenderNode* renderNode = nullptr;
-		};
-		std::vector<NodeTransformBinding> m_NodeTransformBindings;
+		std::vector<VansAnimationNodeTransformBinding> m_NodeTransformBindings;
 
 		// CPU-side fallback bone matrix storage used when no controller exists.
 		BoneMatricesSSBO m_BoneMatricesSSBO;
 
 		// Internal helpers
 		void ApplyRootMotionToTransform(const glm::vec3& deltaPos, const glm::quat& deltaRot);
-		void RebuildNodeTransformBindings();
 		void ApplySampledNodeTransforms();
 		void SyncRetargetParameters();
 		void ForwardTargetOverlayEvents();

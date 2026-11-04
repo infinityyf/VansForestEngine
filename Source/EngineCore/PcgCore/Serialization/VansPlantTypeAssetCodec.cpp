@@ -7,6 +7,38 @@ namespace
 {
 using Value = VansSerializedValue;
 using Fields = std::vector<std::pair<std::string, Value>>;
+void ReadLodResources(PcgValue::Reader& reader,const std::string& path,VansModelLodAsset& asset,std::string& error)
+{
+    reader.String("buildKey",asset.buildKey);reader.Vector("centerRadius",asset.centerRadius);
+    reader.Vector("sourceBounds",asset.sourceBounds);reader.Float("rootRadiusXZ",asset.rootRadiusXZ);
+    const auto* levels=reader.Array("levels");
+    if(levels)for(const auto& value:*levels) {
+        VansModelLodLevel level;PcgValue::Reader item(&value,path+".levels",error);
+        const auto* parts=item.Array("parts");
+        if(parts)for(const auto& source:*parts) {
+            VansModelLodPart part;PcgValue::Reader p(&source,path+".levels.parts",error);
+            p.Reference("model","model",part.model);p.Reference("material","material",part.material);
+            p.IntegerField("submesh",part.submesh);p.IntegerField("sourcePart",part.sourcePart);
+            p.IntegerField("triangles",part.triangleCount);p.Float("error",part.error);p.Finish();level.parts.push_back(part);
+        }
+        item.Finish();asset.levels.push_back(std::move(level));
+    }
+}
+Fields WriteLodResources(const VansModelLodAsset& asset)
+{
+    std::vector<Value> levels;
+    for(const auto& level:asset.levels) {
+        std::vector<Value> parts;
+        for(const auto& p:level.parts)parts.push_back(Value::Object({
+            {"model",PcgValue::Reference(p.model,"model")},{"material",PcgValue::Reference(p.material,"material")},
+            {"submesh",Value::Int(p.submesh)},{"sourcePart",Value::Int(p.sourcePart)},
+            {"triangles",Value::Int(p.triangleCount)},{"error",Value::Float(p.error)}}));
+        levels.push_back(Value::Object({{"parts",Value::Array(std::move(parts))}}));
+    }
+    return {{"buildKey",Value::String(asset.buildKey)},{"centerRadius",PcgValue::Vector(asset.centerRadius)},
+        {"sourceBounds",PcgValue::Vector(asset.sourceBounds)},{"rootRadiusXZ",Value::Float(asset.rootRadiusXZ)},
+        {"levels",Value::Array(std::move(levels))}};
+}
 }
 
 bool VansPlantTypeAssetCodec::Decode(const Value& root, VansPlantTypeAsset& asset, std::string& error)
@@ -29,7 +61,7 @@ bool VansPlantTypeAssetCodec::Decode(const Value& root, VansPlantTypeAsset& asse
 	const auto* variants = reader.Array("variants");
 	if (variants) for (std::size_t index = 0; index < variants->size(); ++index)
 	{
-		VansPlantVariant variant;
+		VansPlantVariant variant;variant.lodSettings=DefaultPlantModelLodSettings(decoded.category);
 		const std::string path = "plant.variants[" + std::to_string(index) + "]";
 		PcgValue::Reader item(&(*variants)[index], path, error);
 		item.String("id", variant.id);
@@ -66,29 +98,31 @@ bool VansPlantTypeAssetCodec::Decode(const Value& root, VansPlantTypeAsset& asse
 			variant.parts.push_back(std::move(part));
 		}
 
-        if (decoded.category == VansPlantCategory::Tree) {
+        if(decoded.category==VansPlantCategory::Tree||variant.geometry==VansPlantGeometry::Mesh) {
             auto lod=item.Object("lod");
-            lod.FloatVector("ratios",variant.lodSettings.ratios,
-                MinimumModelLodLevelCount,MaximumModelLodLevelCount);
+            lod.FloatVector("ratios",variant.lodSettings.ratios,MinimumModelLodLevelCount,MaximumModelLodLevelCount);
             lod.Float("maximumError",variant.lodSettings.maximumError);
-            lod.String("buildKey",variant.lod.buildKey);
-            lod.Vector("centerRadius",variant.lod.centerRadius);
-            const auto* levels=lod.Array("levels");
-            if (levels) for (const auto& value:*levels) {
-                VansModelLodLevel level;
-                PcgValue::Reader levelReader(&value,path+".lod.levels",error);
-                const auto* values=levelReader.Array("parts");
-                if (values) for (const auto& valuePart:*values) {
-                    VansModelLodPart part;
-                    PcgValue::Reader p(&valuePart,path+".lod.levels.parts",error);
-                    p.Reference("model","model",part.model);p.Reference("material","material",part.material);
-                    p.IntegerField("submesh",part.submesh);p.IntegerField("sourcePart",part.sourcePart);
-                    p.IntegerField("triangles",part.triangleCount);p.Float("error",part.error);p.Finish();
-                    level.parts.push_back(part);
-                }
-                levelReader.Finish();variant.lod.levels.push_back(std::move(level));
+            ReadLodResources(lod,path+".lod",variant.lod,error);lod.Finish();
+        }
+        if(decoded.category==VansPlantCategory::Tree) {
+            if(const auto* value=item.OptionalField("giProxy")) {
+                PcgValue::Reader proxy(value,path+".giProxy",error);
+                ReadLodResources(proxy,path+".giProxy",variant.giProxy,error);proxy.Finish();
             }
-            lod.Finish();
+            if(const auto* value=item.OptionalField("shadowProxy")) {
+                PcgValue::Reader proxy(value,path+".shadowProxy",error);
+                ReadLodResources(proxy,path+".shadowProxy",variant.shadowProxy,error);proxy.Finish();
+            }
+            if(const auto* value=item.OptionalField("billboard")) {
+                VansPlantBillboardAsset b;PcgValue::Reader billboard(value,path+".billboard",error);
+                billboard.String("buildKey",b.buildKey);billboard.Reference("model","model",b.model);
+                billboard.Reference("material","material",b.material);billboard.IntegerField("resolution",b.resolution);
+                billboard.Reference("visibilityPositive","texture",b.visibilityPositive);
+                billboard.Reference("visibilityNegative","texture",b.visibilityNegative);
+                billboard.IntegerField("azimuths",b.layout[0]);billboard.IntegerField("elevations",b.layout[1]);
+                billboard.IntegerField("columns",b.layout[2]);billboard.IntegerField("rows",b.layout[3]);
+                billboard.Vector("anchorRadius",b.anchorRadius);billboard.Finish();variant.billboard=std::move(b);
+            }
         }
 		item.Finish();
 		decoded.variants.push_back(std::move(variant));
@@ -128,20 +162,26 @@ bool VansPlantTypeAssetCodec::Encode(const VansPlantTypeAsset& asset, Value& roo
         if (variant.collision) variants.back().objectFields.emplace_back("collision", Value::Object({
             {"mesh", PcgValue::Reference(variant.collision->mesh, "model")},
             {"layer", Value::String(variant.collision->layer)}}));
-        if (asset.category == VansPlantCategory::Tree) {
-            std::vector<Value> levels;
-            for (const auto& level:variant.lod.levels) {
-                std::vector<Value> entries;
-                for (const auto& part:level.parts) entries.push_back(Value::Object({
-                    {"model",PcgValue::Reference(part.model,"model")},{"material",PcgValue::Reference(part.material,"material")},
-                    {"submesh",Value::Int(part.submesh)},{"sourcePart",Value::Int(part.sourcePart)},
-                    {"triangles",Value::Int(part.triangleCount)},{"error",Value::Float(part.error)}}));
-                levels.push_back(Value::Object({{"parts",Value::Array(std::move(entries))}}));
+        if(asset.category==VansPlantCategory::Tree||variant.geometry==VansPlantGeometry::Mesh) {
+            auto lod=WriteLodResources(variant.lod);
+            lod.emplace_back("ratios",PcgValue::FloatVector(variant.lodSettings.ratios));
+            lod.emplace_back("maximumError",Value::Float(variant.lodSettings.maximumError));
+            variants.back().objectFields.emplace_back("lod",Value::Object(std::move(lod)));
+        }
+        if(asset.category==VansPlantCategory::Tree) {
+            variants.back().objectFields.emplace_back("giProxy",Value::Object(WriteLodResources(variant.giProxy)));
+            variants.back().objectFields.emplace_back("shadowProxy",Value::Object(WriteLodResources(variant.shadowProxy)));
+            if(variant.billboard) {
+                const auto& b=*variant.billboard;
+                variants.back().objectFields.emplace_back("billboard",Value::Object({
+                    {"buildKey",Value::String(b.buildKey)},{"model",PcgValue::Reference(b.model,"model")},
+                    {"material",PcgValue::Reference(b.material,"material")},{"resolution",Value::Int(b.resolution)},
+                    {"visibilityPositive",PcgValue::Reference(b.visibilityPositive,"texture")},
+                    {"visibilityNegative",PcgValue::Reference(b.visibilityNegative,"texture")},
+                    {"azimuths",Value::Int(b.layout[0])},{"elevations",Value::Int(b.layout[1])},
+                    {"columns",Value::Int(b.layout[2])},{"rows",Value::Int(b.layout[3])},
+                    {"anchorRadius",PcgValue::Vector(b.anchorRadius)}}));
             }
-            variants.back().objectFields.emplace_back("lod",Value::Object({
-                {"ratios",PcgValue::FloatVector(variant.lodSettings.ratios)},{"maximumError",Value::Float(variant.lodSettings.maximumError)},
-                {"buildKey",Value::String(variant.lod.buildKey)},{"centerRadius",PcgValue::Vector(variant.lod.centerRadius)},
-                {"levels",Value::Array(std::move(levels))}}));
         }
 
 	}

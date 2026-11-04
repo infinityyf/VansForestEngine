@@ -4,6 +4,9 @@
 #include "VertexFeatureFlags.glsl"
 #include "SkeletalSkinning.glsl"
 
+layout(std430, set = 3, binding = 4) readonly buffer VansClothPreviousWorldBuffer
+{ vec4 positions[]; } VansClothPreviousWorld;
+
 struct VansVertexSurface
 {
     vec4 position;
@@ -48,6 +51,14 @@ void VansApplyPreviousVertexPositionDeformation(inout vec4 position, uint featur
 {
     if (VansHasVertexFeature(featureMask, VANS_VERTEX_FEATURE_SKELETAL_SKINNING))
         position = VansBuildPreviousSkinMatrix() * position;
+}
+
+vec4 VansGetPreviousWorldPosition(vec4 position, uint featureMask, mat4 previousModel)
+{
+    if (VansHasVertexFeature(featureMask, VANS_VERTEX_FEATURE_CLOTH))
+        return VansClothPreviousWorld.positions[gl_VertexIndex];
+    VansApplyPreviousVertexPositionDeformation(position, featureMask);
+    return previousModel * position;
 }
 
 #endif

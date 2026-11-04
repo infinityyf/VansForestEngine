@@ -26,7 +26,10 @@ void main()
     if(i==39u)
     {
         results[78]=vec4(GIWorldScatterFootprint(0.0),GIWorldScatterFootprint(2.0),GIWorldScatterFootprint(8.0),gwGrid.x);
-        results[79]=vec4(0);return;
+        results[79]=vec4(float(GIWorldTraceHeight(vec3(-4,2,-4),vec3(0,-1,0),0,10).kind),
+            float(GIWorldTraceVoxels(vec3(-1,.5,.5),vec3(1,0,0),0,4,true).kind),
+            float(GIWorldTraceVoxels(vec3(.1,.5,.5),vec3(1,0,0),0,.8,true).kind),
+            float(GIWorldTraceHeight(vec3(0,2,0),vec3(0,-1,0),0,10).kind));return;
     }
     if(i==38u)
     {

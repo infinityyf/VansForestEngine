@@ -18,6 +18,14 @@ forest_collect_engine_sources()
 include(ForestPcgSplineCompiler)
 include(ForestModelLod)
 
+add_custom_target(ForestEngineBuiltInAssets
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/EngineAssets"
+        "${CMAKE_CURRENT_BINARY_DIR}/EngineAssets"
+    COMMENT "Copying ForestEngine built-in assets"
+    VERBATIM
+)
+
 add_library(ForestRuntimeCore STATIC
     ${FOREST_RUNTIME_CORE_SOURCES}
 )
@@ -86,7 +94,7 @@ target_link_libraries(ForestEditor
 )
 
 forest_copy_runtime_dlls(ForestEditor)
-forest_copy_engine_assets(ForestEditor)
+add_dependencies(ForestEditor ForestEngineBuiltInAssets)
 
 add_executable(ForestPackageTool
     Source/Application/ForestPackageToolEntry.cpp
@@ -164,8 +172,24 @@ target_link_libraries(ForestContractTests
 if(MSVC)
     target_compile_options(ForestContractTests PRIVATE /bigobj)
 endif()
+forest_copy_runtime_dlls(ForestContractTests)
+add_dependencies(ForestContractTests ForestEngineBuiltInAssets)
 include(cmake/ForestCTestRegistry.cmake)
 forest_register_contract_tests(ForestContractTests)
+
+# 同一生产实现按关闭宏独立编译、链接；不以 enabled RuntimeCore 冒充关闭路径。
+add_executable(ForestProfilerDisabledContract
+    ${FOREST_PROFILER_DISABLED_TEST_SOURCES}
+    Source/EngineCore/Util/VansProfiler.cpp
+    Source/EngineCore/Util/VansProfiler.Export.cpp
+    Source/EngineCore/RenderCore/VulkanCore/VansGpuProfiler.cpp
+    Source/EngineCore/EditorCore/Windows/VansProfilerWindow.cpp
+)
+forest_apply_common_settings(ForestProfilerDisabledContract)
+target_compile_definitions(ForestProfilerDisabledContract PRIVATE VANS_PROFILER_ENABLED=0)
+target_include_directories(ForestProfilerDisabledContract PRIVATE "$<TARGET_PROPERTY:ForestExternalImGui,INTERFACE_INCLUDE_DIRECTORIES>")
+add_test(NAME ForestProfilerDisabledContract COMMAND ForestProfilerDisabledContract)
+set_tests_properties(ForestProfilerDisabledContract PROPERTIES LABELS "contract;cpu;profiler" TIMEOUT 30)
 
 add_custom_target(ForestGamePackageBinaries
     DEPENDS
@@ -180,4 +204,5 @@ add_custom_target(ForestEngineComplete ALL
         ForestAssetTool
         ForestGamePackageBinaries
         ForestContractTests
+        ForestProfilerDisabledContract
 )

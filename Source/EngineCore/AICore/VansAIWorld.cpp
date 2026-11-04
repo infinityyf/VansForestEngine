@@ -658,6 +658,14 @@ void VansAIWorld::Update(double deltaSeconds)
 			runtime.timeSinceTargetVisible = 0.0f;
 		}
 
+		const auto releaseNavigationRequests = [&]()
+		{
+			std::string error;
+			if (runtime.moveRequest.IsValid()) m_NavigationWorld->Stop(runtime.moveRequest, runtime.requestOwner, error);
+			runtime.moveRequest = {};
+			if (runtime.patrolQuery.IsValid()) m_NavigationWorld->ReleaseQuery(runtime.patrolQuery, runtime.requestOwner, error);
+			runtime.patrolQuery = {};
+		};
 		if (decisionDue)
 		{
 			VANS_PROFILE_SCOPE("AI::Decision", Vans::ProfileCategory::Script);
@@ -702,11 +710,7 @@ void VansAIWorld::Update(double deltaSeconds)
 				if (!selected) break;
 				const std::string previous = runtime.currentState;
 				runtime.currentState = selected->targetState;
-				std::string error;
-				if (runtime.moveRequest.IsValid()) m_NavigationWorld->Stop(runtime.moveRequest, runtime.requestOwner, error);
-				runtime.moveRequest = {};
-				if(runtime.patrolQuery.IsValid()) m_NavigationWorld->ReleaseQuery(runtime.patrolQuery,runtime.requestOwner,error);
-                runtime.patrolQuery={};
+				releaseNavigationRequests();
 				runtime.hasPatrolDestination = false;
 				runtime.patrolWaitRemaining = 0.0f;
 				VANS_LOG("[AI] Entity=" << header.owner.index << " state '"
@@ -724,14 +728,6 @@ void VansAIWorld::Update(double deltaSeconds)
 			}
 		}
 
-		auto abortMove = [&]()
-		{
-			std::string error;
-			if (runtime.moveRequest.IsValid()) m_NavigationWorld->Stop(runtime.moveRequest, runtime.requestOwner, error);
-			runtime.moveRequest = {};
-            if(runtime.patrolQuery.IsValid()) m_NavigationWorld->ReleaseQuery(runtime.patrolQuery,runtime.requestOwner,error);
-            runtime.patrolQuery={};
-		};
 		auto requestMove = [&](const glm::vec3& goal, float arrivalRadius, std::optional<float> facingYaw)
 		{
 			VansNavigationMoveOptions options;
@@ -744,14 +740,14 @@ void VansAIWorld::Update(double deltaSeconds)
 		const VansAIStateDefinition* state = runtime.behavior->FindState(runtime.currentState);
 		if (!state || state->task == VansAITaskKind::Hold)
 		{
-			abortMove();
+			releaseNavigationRequests();
 		}
 		else if (state->task == VansAITaskKind::Patrol)
 		{
 			if (!state->patrol)
 			{
 				RecordError(runtime, header.owner, "Patrol state is missing taskConfig");
-				abortMove();
+				releaseNavigationRequests();
 			}
 			else
 			{
@@ -803,7 +799,7 @@ void VansAIWorld::Update(double deltaSeconds)
 			if (!targetController)
 			{
 				runtime.diagnostic = "No enabled target matched Gameplay Tag '" + ai.targetTag + "'";
-				abortMove();
+				releaseNavigationRequests();
 			}
 			else
 			{

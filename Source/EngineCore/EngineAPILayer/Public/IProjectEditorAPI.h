@@ -1,6 +1,7 @@
 #pragma once
 
 #include "EngineDTOs.h"
+#include "../../PhysicsCore/VansPhysicsTiming.h"
 
 #include <string>
 #include <vector>
@@ -24,9 +25,9 @@ namespace Vans::EditorAPI
 		virtual ProjectConfigEditResult SetProjectAssetDirectory(
 			const std::string& key, const std::string& relativePath) = 0;
 		virtual ProjectConfigEditResult SaveProjectDocuments() = 0;
-		virtual VansProjectPhysicsTiming GetProjectPhysicsTiming() const = 0;
+		virtual VansEngine::VansPhysicsTiming GetProjectPhysicsTiming() const = 0;
 		virtual ProjectConfigEditResult SetProjectPhysicsTiming(
-			const VansProjectPhysicsTiming& timing) = 0;
+			const VansEngine::VansPhysicsTiming& timing) = 0;
 		virtual bool SetCurrentProjectScenePath(const std::string& scenePath) = 0;
 		virtual std::string GetProjectRootPath() const = 0;
 	};

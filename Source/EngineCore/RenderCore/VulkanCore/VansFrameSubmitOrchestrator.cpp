@@ -4,6 +4,7 @@
 #include "../../Util/VansProfiler.h"
 
 #include <algorithm>
+#include <exception>
 #include <iomanip>
 #include <queue>
 #include <sstream>
@@ -172,8 +173,12 @@ void VansGraphics::VansFrameSubmitOrchestrator::Shutdown()
 	if (!WaitForCompletion() && m_Device != VK_NULL_HANDLE)
 		VansGraphics::vkDeviceWaitIdle(m_Device);
 	DestroySemaphorePool();
-	m_PendingFence = VK_NULL_HANDLE;
+	m_PendingFences.clear();
 	m_Nodes.clear();
+	m_SubmittedNodeCount = 0;
+    m_OutcomeSubmittedNodeCount = 0;
+	m_FrameFinalized = false;
+	m_FrameStartResources.reset();
 	m_LastError.clear();
 	m_DeviceLost = false;
 	m_Device = VK_NULL_HANDLE;
@@ -188,19 +193,25 @@ void VansGraphics::VansFrameSubmitOrchestrator::Reset()
 {
 	// Reset 只开始构建下一张图，不得回收尚由 GPU 使用的同步资源。
 	m_Nodes.clear();
+	m_SubmittedNodeCount = 0;
+    m_OutcomeSubmittedNodeCount = 0;
+	m_FrameFinalized = false;
+	m_FrameStartResources.reset();
 	m_LastError.clear();
 	m_SubmittedTimelinePoints.clear();
 }
 
 void VansGraphics::VansFrameSubmitOrchestrator::AddNode(VansFrameSubmitNode node)
 {
+    if (m_FrameFinalized) { Fail("cannot append nodes after frame finalization"); return; }
 	m_Nodes.emplace_back(std::move(node));
 }
 void VansGraphics::VansFrameSubmitOrchestrator::AddExternalPrerequisite(VansQueueTimelinePoint completion)
 {
 	if (!completion) return;
-	for (auto& node : m_Nodes)
+	for (std::size_t index = m_SubmittedNodeCount; index < m_Nodes.size(); ++index)
 	{
+		auto& node = m_Nodes[index];
 		auto existing = std::find_if(node.externalWaits.begin(), node.externalWaits.end(),
 			[&](const auto& wait) { return wait.timeline && wait.semaphore == completion.semaphore; });
 		if (existing == node.externalWaits.end())
@@ -210,12 +221,19 @@ void VansGraphics::VansFrameSubmitOrchestrator::AddExternalPrerequisite(VansQueu
 }
 void VansGraphics::VansFrameSubmitOrchestrator::AddQueueReadResources(VansQueueRole queue, const std::vector<VansSubmitResourceAccess>& resources)
 {
-    for (auto& node:m_Nodes) if (node.queue==queue)
-        node.resources.insert(node.resources.end(),resources.begin(),resources.end());
+    for (std::size_t index = m_SubmittedNodeCount; index < m_Nodes.size(); ++index)
+        if (m_Nodes[index].queue == queue)
+            m_Nodes[index].resources.insert(m_Nodes[index].resources.end(), resources.begin(), resources.end());
 }
 
 bool VansGraphics::VansFrameSubmitOrchestrator::Validate(std::string* error) const
 {
+	return ValidateRecordedNodes(true, error);
+}
+
+bool VansGraphics::VansFrameSubmitOrchestrator::ValidateRecordedNodes(bool final, std::string* error) const
+{
+    VANS_PROFILE_SCOPE("SubmitGraph::Validate", Vans::ProfileCategory::VulkanSubmit);
 	auto setError = [&](const std::string& message)
 	{
 		if (error != nullptr)
@@ -230,7 +248,7 @@ bool VansGraphics::VansFrameSubmitOrchestrator::Validate(std::string* error) con
 		return setError("cross-frame resource ledger has no usable queue timeline");
 	if (m_Nodes.empty())
 		return setError("frame submit graph contains no nodes");
-	if (HasPendingWork() || !m_ActiveEdgeSemaphores.empty())
+	if ((HasPendingWork() && m_SubmittedNodeCount == 0) || !m_ActiveEdgeSemaphores.empty() || m_FrameFinalized)
 		return setError("previous frame still owns active sync semaphores");
 
 	std::unordered_map<VansSyncPoint, size_t, EnumHash> producers;
@@ -251,6 +269,7 @@ bool VansGraphics::VansFrameSubmitOrchestrator::Validate(std::string* error) con
 			if (commandBuffer == VK_NULL_HANDLE)
 				return setError("frame submit node contains a null command buffer: " + node.name);
 		}
+
 		for (const VansExternalSemaphoreWait& wait : node.externalWaits)
 		{
 			if (wait.semaphore == VK_NULL_HANDLE || wait.stages == 0)
@@ -287,15 +306,24 @@ bool VansGraphics::VansFrameSubmitOrchestrator::Validate(std::string* error) con
 				return setError(std::string("sync dependency is not topologically ordered: ") + ToString(wait.point));
 		}
 	}
+	if (!final)
+	{
+		if (m_QueueTimelines == nullptr || !m_QueueTimelines->IsReady())
+			return setError("recorded prefix requires queue timelines");
+		for (const auto& node : m_Nodes)
+			if (node.fence == VK_NULL_HANDLE) return setError("recorded prefix node requires its own completion fence: " + node.name);
+	}
 	if (m_Nodes.back().fence == VK_NULL_HANDLE)
 		return setError("frame submit graph requires a completion fence on the final node");
 	std::string resourceError;
-	if (!m_ResourceStateTracker.ValidateAndBuild(m_Nodes, &resourceError))
-		return setError(resourceError);
+	{
+		VANS_PROFILE_SCOPE("SubmitGraph::ResourceValidation", Vans::ProfileCategory::VulkanSubmit);
+		if (!m_ResourceStateTracker.ValidateAndBuild(m_Nodes, &resourceError))
+			return setError(resourceError);
+	}
 
-	// The final completion fence is also the lifetime proof for every frame-local
-	// edge semaphore and command buffer. Reject disconnected work instead of
-	// relying on an implicit queue-idle assumption.
+	// 保留图末对所有命令/边的覆盖检查；跨队列 Fence signal 的完成
+	// 另由实际提交的 Fence 全集证明，不能从图末 Fence 推断。
 	const size_t finalNodeIndex = m_Nodes.size() - 1u;
 	std::vector<std::vector<size_t>> dependencyEdges(m_Nodes.size());
 	std::unordered_map<VkQueue, size_t> previousQueueNode;
@@ -309,7 +337,7 @@ bool VansGraphics::VansFrameSubmitOrchestrator::Validate(std::string* error) con
 		for (const VansSubmitSyncWait& wait : m_Nodes[nodeIndex].waits)
 			dependencyEdges[producers.at(wait.point)].push_back(nodeIndex);
 	}
-	for (size_t nodeIndex = 0; nodeIndex < finalNodeIndex; ++nodeIndex)
+	for (size_t nodeIndex = 0; final && nodeIndex < finalNodeIndex; ++nodeIndex)
 	{
 		if (!HasSubmitDependencyPath(nodeIndex, finalNodeIndex, dependencyEdges))
 			return setError("frame submit node is not covered by the final completion fence: "
@@ -361,6 +389,61 @@ std::string VansGraphics::VansFrameSubmitOrchestrator::BuildDebugSummary() const
 	return stream.str();
 }
 
+std::string VansGraphics::VansFrameSubmitOrchestrator::BuildCrossFrameWaitSummary() const
+{
+    std::ostringstream output;
+    output << "SubmittedNodes=" << m_SubmittedNodeCount << " ledgerSnapshot="
+        << (m_FrameStartResources.has_value() ? "true" : "false") << '\n';
+    for (std::size_t index = 0; index < m_SubmittedNodeCount; ++index)
+    {
+        const auto& node = m_Nodes[index];
+        output << "Node name=" << std::quoted(node.name) << " queue=" << ToString(node.queue);
+        if (const auto point = GetSubmittedTimelinePoint(node.name))
+            output << " semaphore=" << point->semaphore << " value=" << point->value;
+        output << '\n';
+        for (const auto& wait : node.externalWaits)
+            output << " ExternalWait semaphore=" << wait.semaphore << " value=" << wait.value
+                << " timeline=" << wait.timeline << " stages=0x" << std::hex << wait.stages << std::dec << '\n';
+        for (const auto& wait : node.waits)
+        {
+            output << " SemanticWait point=" << ToString(wait.point);
+            for (const auto& producer : m_Nodes)
+                if (std::find(producer.signals.begin(), producer.signals.end(), wait.point) != producer.signals.end())
+                    if (const auto point = GetSubmittedTimelinePoint(producer.name))
+                        output << " producer=" << std::quoted(producer.name) << " semaphore=" << point->semaphore
+                            << " value=" << point->value;
+            output << " stages=0x" << std::hex << wait.stages << std::dec << '\n';
+        }
+        std::vector<VansCrossFrameResourceWait> combined;
+        for (const auto& resource : node.resources)
+        {
+            if (!m_FrameStartResources) continue;
+            std::vector<VansCrossFrameResourceWait> waits;
+            m_FrameStartResources->CollectWaits(resource.physical, resource.write, resource.stages, waits);
+            for (const auto& wait : waits)
+            {
+                auto existing = std::find_if(combined.begin(), combined.end(),
+                    [&](const auto& item) { return item.semaphore == wait.semaphore; });
+                if (existing == combined.end()) combined.push_back(wait);
+                else
+                {
+                    existing->value = std::max(existing->value, wait.value);
+                    existing->stages |= wait.stages;
+                }
+            }
+            for (const auto& wait : waits)
+                output << " ResourceWait resource=" << std::quoted(resource.name)
+                    << " image=" << resource.physical.image << " buffer=" << resource.physical.buffer
+                    << " write=" << resource.write << " semaphore=" << wait.semaphore << " value=" << wait.value
+                    << " stages=0x" << std::hex << wait.stages << std::dec << '\n';
+        }
+        for (const auto& wait : combined)
+            output << " ResourceWaitCombined semaphore=" << wait.semaphore << " value=" << wait.value
+                << " stages=0x" << std::hex << wait.stages << std::dec << '\n';
+    }
+    return output.str();
+}
+
 std::optional<VansGraphics::VansQueueTimelinePoint>
 VansGraphics::VansFrameSubmitOrchestrator::GetSubmittedTimelinePoint(
 	const std::string& nodeName) const
@@ -373,172 +456,164 @@ VansGraphics::VansFrameSubmitOrchestrator::GetSubmittedTimelinePoint(
 	return std::nullopt;
 }
 
+bool VansGraphics::VansFrameSubmitOrchestrator::ContainsNode(const char* name) const
+{
+    return std::any_of(m_Nodes.begin(), m_Nodes.end(), [name](const auto& node) { return node.name == name; });
+}
+
 bool VansGraphics::VansFrameSubmitOrchestrator::Execute()
 {
-	m_LastError.clear();
-	m_SubmittedTimelinePoints.clear();
-	if (m_DeviceLost)
-		return Fail("frame submit graph cannot continue after device loss");
-	std::string validationError;
-	if (!Validate(&validationError))
-		return Fail(validationError);
-	std::unordered_map<VansSyncPoint, size_t, EnumHash> producers;
-	for (size_t nodeIndex = 0; nodeIndex < m_Nodes.size(); ++nodeIndex)
+    return ExecuteRecordedNodes(true);
+}
+
+bool VansGraphics::VansFrameSubmitOrchestrator::ExecuteRecordedPrefix()
+{
+    return ExecuteRecordedNodes(false);
+}
+
+bool VansGraphics::VansFrameSubmitOrchestrator::ExecuteRecordedNodes(bool final)
+{
+    VANS_PROFILE_SCOPE("SubmitGraph::Execute", Vans::ProfileCategory::VulkanSubmit);
+    m_LastError.clear();
+    if (m_DeviceLost) return Fail("frame submit graph cannot continue after device loss");
+    std::string error;
+    if (!ValidateRecordedNodes(final, &error)) return Fail(error);
+    if (m_SubmittedNodeCount == m_Nodes.size()) return Fail("frame graph has no newly recorded nodes");
+    const bool timelines = m_QueueTimelines != nullptr;
+    m_PendingFences.reserve(m_Nodes.size());
+    m_SubmittedTimelinePoints.reserve(m_Nodes.size());
+    std::unordered_map<VansSyncPoint, size_t, EnumHash> producers;
+    for (size_t index = 0; index < m_Nodes.size(); ++index)
+        for (const auto point : m_Nodes[index].signals) producers.emplace(point, index);
+    std::vector<WaitEdge> edges;
+    if (!timelines)
+    {
+        for (size_t consumer = 0; consumer < m_Nodes.size(); ++consumer)
+            for (const auto& wait : m_Nodes[consumer].waits)
+            {
+                WaitEdge edge{producers.at(wait.point), consumer, wait.point, wait.stages};
+                if (!CreateEdgeSemaphore(edge.semaphore))
+                {
+                    RecycleEdgeSemaphores();
+                    return Fail(std::string("failed to create semaphore for sync point: ") + ToString(wait.point));
+                }
+                edges.push_back(edge);
+            }
+    }
+    if (!m_FrameStartResources)
+    {
+        VANS_PROFILE_SCOPE("SubmitGraph::FrameResourceSnapshot", Vans::ProfileCategory::VulkanSubmit);
+        m_FrameStartResources = m_CrossFrameResourceLedger ? *m_CrossFrameResourceLedger : VansCrossFrameResourceLedger{};
+    }
+    const auto abort = [&](const std::string& message)
+    {
+        if (m_SubmittedNodeCount != 0)
+        {
+            const auto idle = VansGraphics::vkDeviceWaitIdle(m_Device);
+            m_DeviceLost = m_DeviceLost || idle == VK_ERROR_DEVICE_LOST;
+            if (m_CrossFrameResourceLedger)
+            {
+                if (idle == VK_SUCCESS) m_CrossFrameResourceLedger->Clear();
+                else m_CrossFrameResourceLedger->Poison();
+            }
+            if (idle == VK_SUCCESS && !m_PendingFences.empty())
+            {
+                const auto reset = VansGraphics::vkResetFences(m_Device,
+                    static_cast<uint32_t>(m_PendingFences.size()), m_PendingFences.data());
+                m_DeviceLost = m_DeviceLost || reset == VK_ERROR_DEVICE_LOST;
+            }
+        }
+        m_PendingFences.clear();
+        m_FrameFinalized = true;
+        DestroyActiveEdgeSemaphores();
+        return Fail(message);
+    };
+    for (size_t index = m_SubmittedNodeCount; index < m_Nodes.size(); ++index)
+    {
+        VANS_PROFILE_SCOPE("SubmitGraph::PrepareNode", Vans::ProfileCategory::VulkanSubmit);
+        const auto& node = m_Nodes[index];
+        std::vector<WaitSemaphoreInfo> waits;
+        auto signals = node.externalSignals;
+        const auto appendWait = [&](VkSemaphore semaphore, VkPipelineStageFlags stages, uint64_t value, bool timeline)
+        {
+            auto found = std::find_if(waits.begin(), waits.end(), [&](const auto& item)
+                {return item.semaphore == semaphore && item.timeline == timeline;});
+            if (found == waits.end()) waits.push_back({semaphore, stages, value, timeline});
+            else { found->waiting_stage |= stages; found->value = std::max(found->value, value); }
+        };
+        for (const auto& wait : node.externalWaits) appendWait(wait.semaphore, wait.stages, wait.value, wait.timeline);
+        if (timelines)
+        {
+            for (const auto& wait : node.waits)
+            {
+                const auto completion = GetSubmittedTimelinePoint(m_Nodes[producers.at(wait.point)].name);
+                if (!completion) return abort("sync producer was not submitted: " + node.name);
+                appendWait(completion->semaphore, wait.stages, completion->value, true);
+            }
+        }
+        else
+        {
+            for (const auto& edge : edges)
+            {
+                if (edge.consumerNode == index) appendWait(edge.semaphore, edge.stages, 0, false);
+                if (edge.producerNode == index) signals.push_back({edge.semaphore, 0, false});
+            }
+        }
+        if (m_CrossFrameResourceLedger)
+        {
+            std::vector<VansCrossFrameResourceWait> resources;
+            for (const auto& access : node.resources)
+                m_FrameStartResources->CollectWaits(access.physical, access.write, access.stages, resources);
+            for (const auto& wait : resources) appendWait(wait.semaphore, wait.stages, wait.value, true);
+        }
+        auto queue = ResolveQueue(node.queue);
+        const auto point = timelines ? m_QueueTimelines->NextSignal(queue) : VansQueueTimelinePoint{};
+        if (timelines && !point) return abort("frame phase has no queue timeline: " + node.name);
+        if (point) signals.push_back({point.semaphore, point.value, true});
+        VkResult result = VK_SUCCESS;
+        if (!VansVKCommandBuffer::SubmitCommands(queue, m_Device, node.commandBuffers, waits, signals, node.fence, false, &result))
+        {
+            m_DeviceLost = m_DeviceLost || result == VK_ERROR_DEVICE_LOST;
+            return abort("queue submit failed for node: " + node.name);
+        }
+        // 只有成功提交才推进计数、资源账本和语义完成点；后段不会重放这些节点。
+        ++m_SubmittedNodeCount;
+        if (node.fence) m_PendingFences.push_back(node.fence);
+        if (point)
+        {
+            VANS_PROFILE_SCOPE("SubmitGraph::PublishResourceAccess", Vans::ProfileCategory::VulkanSubmit);
+            m_QueueTimelines->CommitSignal(queue, point.value);
+            m_SubmittedTimelinePoints.emplace_back(node.name, point);
+            if (m_CrossFrameResourceLedger)
+                for (const auto& access : node.resources)
+                    m_CrossFrameResourceLedger->PublishAccess(access.physical, access.write, queue, point.semaphore, point.value);
+        }
+
+    }
+    m_FrameFinalized = final;
+    return true;
+}
+
+bool VansGraphics::VansFrameSubmitOrchestrator::WaitForSubmittedWork()
+{
+	if (!HasPendingWork()) return true;
+	VANS_PROFILE_WAIT("Vulkan::WaitFence.FrameGraph");
+	const VkResult waitResult = VansGraphics::vkWaitForFences(
+		m_Device, static_cast<uint32_t>(m_PendingFences.size()), m_PendingFences.data(), VK_TRUE, UINT64_MAX);
+	if (waitResult != VK_SUCCESS)
 	{
-		for (VansSyncPoint point : m_Nodes[nodeIndex].signals)
-			producers.emplace(point, nodeIndex);
+		m_DeviceLost = m_DeviceLost || waitResult == VK_ERROR_DEVICE_LOST;
+		return Fail("failed to wait for submitted frame graph");
 	}
-
-	std::vector<WaitEdge> edges;
-	for (size_t consumerIndex = 0; consumerIndex < m_Nodes.size(); ++consumerIndex)
-	{
-		for (const VansSubmitSyncWait& wait : m_Nodes[consumerIndex].waits)
-		{
-			WaitEdge edge;
-			edge.producerNode = producers.at(wait.point);
-			edge.consumerNode = consumerIndex;
-			edge.point = wait.point;
-			edge.stages = wait.stages;
-			if (!CreateEdgeSemaphore(edge.semaphore))
-			{
-				RecycleEdgeSemaphores(); // 尚未提交，全部信号量仍未 signaled。
-				return Fail(std::string("failed to create semaphore for sync point: ") + ToString(wait.point));
-			}
-			edges.emplace_back(edge);
-		}
-	}
-
-	bool anySubmitSucceeded = false;
-	std::vector<VkFence> submittedFences;
-	std::vector<std::pair<std::string, VansQueueTimelinePoint>> submittedPoints;
-	const VansCrossFrameResourceLedger previousFrameResources =
-		m_CrossFrameResourceLedger != nullptr
-			? *m_CrossFrameResourceLedger : VansCrossFrameResourceLedger{};
-	const auto abortPartialSubmit = [&](const std::string& message)
-	{
-		// Consumers with persistent state must know which nodes actually ran,
-		// even when a later node fails and the submitted work is retired here.
-		m_SubmittedTimelinePoints = std::move(submittedPoints);
-		if (anySubmitSucceeded)
-		{
-			const VkResult idleResult = VansGraphics::vkDeviceWaitIdle(m_Device);
-			m_DeviceLost = m_DeviceLost || idleResult == VK_ERROR_DEVICE_LOST;
-			if (m_CrossFrameResourceLedger != nullptr)
-			{
-				if (idleResult == VK_SUCCESS)
-					m_CrossFrameResourceLedger->Clear();
-				else
-					m_CrossFrameResourceLedger->Poison();
-			}
-			if (idleResult == VK_SUCCESS && !submittedFences.empty())
-			{
-				const VkResult resetResult = VansGraphics::vkResetFences(m_Device,
-					static_cast<uint32_t>(submittedFences.size()), submittedFences.data());
-				m_DeviceLost = m_DeviceLost || resetResult == VK_ERROR_DEVICE_LOST;
-			}
-		}
-		// A partial submit may leave a signaled binary edge with no consumer.
-		DestroyActiveEdgeSemaphores();
-		return Fail(message);
-	};
-	for (size_t nodeIndex = 0; nodeIndex < m_Nodes.size(); ++nodeIndex)
-	{
-		const VansFrameSubmitNode& node = m_Nodes[nodeIndex];
-		std::vector<WaitSemaphoreInfo> waits;
-		std::vector<SignalSemaphoreInfo> signals = node.externalSignals;
-		waits.reserve(node.externalWaits.size() + node.waits.size());
-
-		for (const VansExternalSemaphoreWait& externalWait : node.externalWaits)
-			waits.push_back({ externalWait.semaphore, externalWait.stages,
-				externalWait.value, externalWait.timeline });
-		for (const WaitEdge& edge : edges)
-		{
-			if (edge.consumerNode == nodeIndex)
-				waits.push_back({ edge.semaphore, edge.stages, 0 });
-			if (edge.producerNode == nodeIndex)
-				signals.push_back({ edge.semaphore, 0 });
-		}
-
-		VkQueue queue = ResolveQueue(node.queue);
-		if (m_CrossFrameResourceLedger != nullptr)
-		{
-			std::vector<VansCrossFrameResourceWait> resourceWaits;
-			for (const VansSubmitResourceAccess& resource : node.resources)
-				previousFrameResources.CollectWaits(resource.physical, resource.write,
-					resource.stages, resourceWaits);
-			for (const VansCrossFrameResourceWait& resourceWait : resourceWaits)
-			{
-				auto existing = std::find_if(waits.begin(), waits.end(),
-					[&](const WaitSemaphoreInfo& wait)
-					{
-						return wait.semaphore == resourceWait.semaphore && wait.timeline;
-					});
-				if (existing == waits.end())
-					waits.push_back({ resourceWait.semaphore, resourceWait.stages,
-						resourceWait.value, true });
-				else
-				{
-					existing->value = std::max(existing->value, resourceWait.value);
-					existing->waiting_stage |= resourceWait.stages;
-				}
-			}
-		}
-		VansQueueTimelinePoint timelinePoint;
-		if (m_QueueTimelines != nullptr)
-		{
-			timelinePoint = m_QueueTimelines->NextSignal(queue);
-			if (!timelinePoint)
-				return abortPartialSubmit("frame submit node has no queue timeline signal: " + node.name);
-			signals.push_back({ timelinePoint.semaphore, timelinePoint.value, true });
-		}
-		VkResult submitResult = VK_SUCCESS;
-		if (!VansVKCommandBuffer::SubmitCommands(
-			queue,
-			m_Device,
-			node.commandBuffers,
-			waits,
-			signals,
-			node.fence,
-			false,
-			&submitResult))
-		{
-			m_DeviceLost = m_DeviceLost || submitResult == VK_ERROR_DEVICE_LOST;
-			return abortPartialSubmit("queue submit failed for node: " + node.name);
-		}
-		anySubmitSucceeded = true;
-		if (timelinePoint)
-		{
-			m_QueueTimelines->CommitSignal(queue, timelinePoint.value);
-			submittedPoints.emplace_back(node.name, timelinePoint);
-			if (m_CrossFrameResourceLedger != nullptr)
-			{
-				for (const VansSubmitResourceAccess& resource : node.resources)
-					m_CrossFrameResourceLedger->PublishAccess(resource.physical,
-						resource.write, queue, timelinePoint.semaphore, timelinePoint.value);
-			}
-		}
-		if (node.fence != VK_NULL_HANDLE)
-			submittedFences.push_back(node.fence);
-	}
-
-	m_PendingFence = m_Nodes.back().fence;
-	m_SubmittedTimelinePoints = std::move(submittedPoints);
 	return true;
 }
 
 bool VansGraphics::VansFrameSubmitOrchestrator::WaitForCompletion()
 {
 	if (!HasPendingWork()) return true;
-	VANS_PROFILE_WAIT("Vulkan::WaitFence.FrameGraph");
-	const VkResult waitResult = VansGraphics::vkWaitForFences(
-		m_Device, 1, &m_PendingFence, VK_TRUE, UINT64_MAX);
-	if (waitResult != VK_SUCCESS)
-	{
-		m_DeviceLost = m_DeviceLost || waitResult == VK_ERROR_DEVICE_LOST;
-		return Fail("failed to retire submitted frame graph");
-	}
+	if (!WaitForSubmittedWork()) return false;
 	RecycleEdgeSemaphores();
-	m_PendingFence = VK_NULL_HANDLE;
+	m_PendingFences.clear();
 	return true;
 }
 
@@ -635,7 +710,12 @@ const char* VansGraphics::ToString(VansSyncPoint point)
 	case VansSyncPoint::VegetationReady: return "VegetationReady";
 	case VansSyncPoint::DepthReady: return "DepthReady";
 	case VansSyncPoint::GBufferMaterialReady: return "GBufferMaterialReady";
-	case VansSyncPoint::GTAORawReady: return "GTAORawReady";
+	case VansSyncPoint::GTAOReady: return "GTAOReady";
+	case VansSyncPoint::HZBReady: return "HZBReady";
+	case VansSyncPoint::SSRReady: return "SSRReady";
+	case VansSyncPoint::GITraceReady: return "GITraceReady";
+	case VansSyncPoint::GIDataReady: return "GIDataReady";
+	case VansSyncPoint::AtmosphereReady: return "AtmosphereReady";
 	case VansSyncPoint::ShadowMapsReady: return "ShadowMapsReady";
 	case VansSyncPoint::TileLightReady: return "TileLightReady";
 	case VansSyncPoint::ScreenLightingReady: return "ScreenLightingReady";

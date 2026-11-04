@@ -1,8 +1,7 @@
-﻿#pragma once
+#pragma once
 #include "../RenderCore/VansCamera.h"
 #include "../RenderCore/VansGraphicsDevice.h"
 #include "../../Application/VansBasicWindow.h"
-#include "Windows/VansBaseWindowComponent.h"
 #include "VansEditorWindowCatalog.h"
 #include "VansEditorWindowRegistry.h"
 #include "VansEditorPackageSession.h"
@@ -13,6 +12,7 @@
 #include "VansEditorDebugViewState.h"
 #include <glm/mat4x4.hpp>
 #include <cstdint>
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -57,7 +57,6 @@ namespace VansGraphics
 	class VansScriptorWindow;
 	class VansConsoleWindow;
 	class VansProfilerWindow;
-	class VansClothProfileEditorWindow;
 	class VansWaterWindow;
 	class VansWeatherWindow;
 	class VansTerrainWindow;

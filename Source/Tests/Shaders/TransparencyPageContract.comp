@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyFrame.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyCapture.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform Params { VansTransparencyResolveParamsGPU region; };
+layout(std430,set=0,binding=0) writeonly buffer Results { uvec4 results[]; };
+void main()
+{
+    if(any(greaterThanEqual(gl_GlobalInvocationID.xy,uvec2(region.width,region.height)))) return;
+    uvec2 pixel=gl_GlobalInvocationID.xy+uvec2(region.x,region.y);
+    uint dense=TransparencyDensePixel(pixel,transparencyFrame);
+    if(dense==VANS_TRANSPARENCY_EMPTY_KEY) return;
+    results[pixel.y*transparencyFrame.width+pixel.x]=uvec4(dense,pixel,1u);
+}

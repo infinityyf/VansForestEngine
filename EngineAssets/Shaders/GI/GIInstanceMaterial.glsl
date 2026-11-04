@@ -22,6 +22,15 @@ layout(set = GI_INSTANCE_MATERIAL_SET, binding = 7, std430) readonly buffer Inst
 #define GI_PURE_EMISSIVE_FLAG 0x40000000u
 #define GI_PBR_EMISSIVE_FLAG 0x80000000u
 
+// 只有已知不透明 PBR 实体的背面能证明 Probe 落在实体内部。
+// 裁剪薄片、布料和未知材质不提供封闭实体证据，仍保留原有双面照明。
+float GIProbeHitFacing(GIInstanceMaterial material, bool frontFace)
+{
+    if (material.packedTextureIndex == 0xffffffffu || material.alphaCutoff > 0.0 ||
+        (material.packedTextureIndex & GI_CLOTH_FLAG) != 0u) return 0.0;
+    return frontFace ? 1.0 : -1.0;
+}
+
 bool GIRejectMaterialFace(GIInstanceMaterial material, bool frontFace)
 {
     return material.packedTextureIndex != 0xffffffffu && !frontFace &&

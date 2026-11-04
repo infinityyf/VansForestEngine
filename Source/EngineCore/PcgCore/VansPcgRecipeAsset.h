@@ -6,6 +6,7 @@
 namespace Vans
 {
 enum class VansPcgSourceMode { Density, Count, Fixed };
+enum class VansPcgFixedFilter { Coverage, HardExclusions };
 enum class VansPcgSurfaceKind { Unassigned, Plane, Terrain };
 enum class VansPcgOverrideKind { Remove, Transform, Lock };
 
@@ -42,6 +43,7 @@ struct VansPcgLayer
 	VansAssetGuid exclusionMask;
 	std::uint32_t seed = 0;
 	VansPcgSourceMode source = VansPcgSourceMode::Density;
+    VansPcgFixedFilter fixedFilter = VansPcgFixedFilter::Coverage;
 	VansPcgPlacementSettings placement;
 	std::uint32_t targetCount = 0;
 	VansPcgGenerationBudget budget;

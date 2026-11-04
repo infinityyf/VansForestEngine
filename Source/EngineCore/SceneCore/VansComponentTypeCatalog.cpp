@@ -1,5 +1,7 @@
 #include "../NavigationCore/VansNavigationRuntimeComponents.h"
 #include "VansComponentTypeCatalog.h"
+#include "VansSceneHairPhysicsConfig.h"
+#include "VansSceneClothConfig.h"
 
 #include "../AssetCore/Serialization/VansSerializedValue.h"
 #include "../GameplayActionSchema/VansGameplayActionHostAuthoring.h"
@@ -106,6 +108,7 @@ Value DefaultPhysics()
 		{ "mass", Value::Float(1.0) },
 		{ "layer", Value::String("Default") },
 		{ "isTrigger", Value::Bool(false) },
+		{ "secondaryMotionProxy", Value::Bool(false) },
 		{ "canCharacterStepUp", Value::Bool(true) },
 		{ "material", Value::Object({
 			{ "staticFriction", Value::Float(0.5) },
@@ -130,7 +133,7 @@ Value DefaultAnimation()
 		{ "name", Value::String("Animation") },
 		{ "root_motion", Value::Bool(false) },
 		{ "extract_graph_root_motion", Value::Bool(true) },
-		{ "animator", Value::String("") }
+		{ "animator", Value::Object({ { "guid", Value::String("") } }) }
 	});
 }
 
@@ -283,10 +286,7 @@ Value DefaultParticle()
 
 Value DefaultCloth()
 {
-	return Value::Object({
-		{ "profile", GuidReference() },
-		{ "physicsAttachOffsetY", Value::Float(0.0) }
-	});
+    return VansDefaultClothData();
 }
 
 Value DefaultVehicle()
@@ -367,12 +367,13 @@ Value DefaultScript()
 }
 }
 
-const std::array<VansComponentTypeDescriptor, 32>& VansComponentTypeCatalog::All()
+const std::array<VansComponentTypeDescriptor, 33>& VansComponentTypeCatalog::All()
 {
-	static const std::array<VansComponentTypeDescriptor, 32> descriptors = []
+	static const std::array<VansComponentTypeDescriptor, 33> descriptors = []
 	{
-		std::array<VansComponentTypeDescriptor, 32> result{{
-		{ "Transform", "transform", VansRuntimeComponentType_Transform },
+		std::array<VansComponentTypeDescriptor, 33> result{{
+		{ "Transform", "transform", VansRuntimeComponentType_Transform,
+            VansComponentTypeTrait::None, true, false, true },
 		{ "ModelRenderer", "render", VansRuntimeComponentType_Render,
 			VansComponentTypeTrait::None, true, true, true, &DefaultModelRenderer, { "render" } },
 		{ "LODGroup", "lod_group", VansInvalidComponentTypeId,
@@ -407,6 +408,8 @@ const std::array<VansComponentTypeDescriptor, 32>& VansComponentTypeCatalog::All
 			VansComponentTypeTrait::Particle, true, true, false, &DefaultParticle },
 		{ "Cloth", "cloth", VansRuntimeComponentType_Cloth,
 			VansComponentTypeTrait::None, true, true, false, &DefaultCloth },
+        { "HairPhysics", "hair_physics", VansRuntimeComponentType_HairPhysics,
+            VansComponentTypeTrait::None, true, true, true, &VansDefaultHairPhysicsData },
 		{ "Vehicle", "vehicle", VansRuntimeComponentType_Vehicle,
 			VansComponentTypeTrait::None, true, true, false, &DefaultVehicle },
 		{ "ActionHost", "action_host", VansRuntimeComponentType_ActionHost,
@@ -416,7 +419,7 @@ const std::array<VansComponentTypeDescriptor, 32>& VansComponentTypeCatalog::All
 			VansComponentTypeTrait::None, true, true, false, &DefaultScript,
 			{ "luascript" }, {}, { "luascript" } },
 		{ "MultiMeshRoot", "multimeshroot", VansInvalidComponentTypeId,
-			VansComponentTypeTrait::MultiMeshRoot },
+			VansComponentTypeTrait::MultiMeshRoot, true, false, true },
 		{ "Timeline", "timeline", VansRuntimeComponentType_Timeline },
 		{ "NavigationAgent", "navigation_agent", VansRuntimeComponentType_NavigationAgent,
             VansComponentTypeTrait::Navigation, true, true, true, &DefaultNavigationAgent },
@@ -483,10 +486,8 @@ const std::array<VansComponentTypeDescriptor, 32>& VansComponentTypeCatalog::All
 		setAssetRules("Particle", {
 			{ "data", "asset", "Particle", Storage::GuidObject } });
 		setAssetRules("Animation", {
-			{ "data", "animator", "AnimatorController", Storage::GuidString },
-			{ "ragdoll", "profile", "RagdollProfile", Storage::GuidString } });
-		setAssetRules("Cloth", {
-			{ "data", "profile", "ClothProfile", Storage::GuidObject } });
+			{ "data", "animator", "AnimatorController", Storage::GuidObject },
+			{ "ragdoll", "profile", "RagdollProfile", Storage::GuidObject } });
 		setAssetRules("ActionHost", {
 			{ "actionsets", "", "ActionSet", Storage::GuidObject },
 			{ "autoactivate", "", "ActionDefinition", Storage::GuidObject },

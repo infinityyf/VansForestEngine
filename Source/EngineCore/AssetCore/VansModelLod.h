@@ -37,6 +37,8 @@ struct VansModelLodAsset
 {
     std::string buildKey;
     std::array<float, 4> centerRadius{};
+    std::array<float,6> sourceBounds{}; // unexpanded source min XYZ, max XYZ, in imported metres
+    float rootRadiusXZ=0;
     // 原始模型仍由调用者持有；这里只存有界数量的简化级。
     std::vector<VansModelLodLevel> levels;
 };

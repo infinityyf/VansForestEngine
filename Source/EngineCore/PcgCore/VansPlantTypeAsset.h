@@ -15,6 +15,10 @@ namespace Vans
 enum class VansPlantCategory { Grass, Tree };
 enum class VansPlantGeometry { Unassigned, Mesh, ProceduralBlade };
 enum class VansPlantPartKind { Surface, Trunk, Leaves };
+inline VansModelLodSettings DefaultPlantModelLodSettings(VansPlantCategory category)
+{
+    return category==VansPlantCategory::Tree?VansModelLodSettings{{.18f},.04f}:VansModelLodSettings{{.5f,.18f},.04f};
+}
 
 struct VansPlantPart
 {
@@ -33,6 +37,18 @@ struct VansPlantCollisionPrototype
 	std::string layer;
 };
 
+// Published flat PBR terminal; absence denotes an unbaked authoring draft.
+// Layout is azimuth count, interior elevation count, atlas columns, atlas rows.
+struct VansPlantBillboardAsset
+{
+    std::string buildKey;
+    VansAssetGuid model,material;
+    VansAssetGuid visibilityPositive,visibilityNegative;
+    std::uint32_t resolution=2048;
+    std::array<std::uint32_t,4> layout{8,5,8,8};
+    std::array<float,4> anchorRadius{};
+};
+
 struct VansPlantVariant
 {
 	std::string id;
@@ -48,6 +64,9 @@ struct VansPlantVariant
 	std::vector<VansPlantPart> parts;
 	VansModelLodSettings lodSettings;
 	VansModelLodAsset lod;
+    VansModelLodAsset shadowProxy;
+    VansModelLodAsset giProxy;
+	std::optional<VansPlantBillboardAsset> billboard;
 	std::optional<VansPlantCollisionPrototype> collision;
 };
 
@@ -73,11 +92,6 @@ struct VansPlantGrassSettings
 	std::uint32_t scatterSeed = 0;
 	float scatterRadiusMin = 0;
 	float scatterRadiusMax = 0;
-	std::array<float, 2> windDirection{};
-	float windStrength = 0;
-	float windFrequency = 0;
-	float windSpeed = 0;
-	float windBendMultiplier = 0;
 	float stiffness = 0;
 	float damping = 0;
 	float softness = 0;
@@ -92,28 +106,25 @@ struct VansPlantRenderSettings
 	bool cullingEnabled = false;
 	bool hizEnabled = false;
 	float cullDistance = 0;
+    float maximumRenderDistance = 0; // Tree only; zero keeps canopy silhouettes across the terrain.
 	float hizBias = 0;
 	bool castShadows = false;
+    bool giEnabled = true;
 	std::vector<float> lodDistances{60.f, 180.f};
 	float lodHysteresis = 0.1f;
 
 };
 
-inline const std::array<VansPcgConfigurationFieldDescriptor<VansPlantGrassSettings>, 21> VansPlantGrassConfigurationFields{
+inline const std::array<VansPcgConfigurationFieldDescriptor<VansPlantGrassSettings>, 16> VansPlantGrassConfigurationFields{
 	VansPcgConfigurationFieldDescriptor<VansPlantGrassSettings>{ "boneCount", "Bones", "", &VansPlantGrassSettings::boneCount, .01f, 0, 64, true, true, false, 0, 0, 0 },
 	{ "subBladeCount", "Blades per instance", "", &VansPlantGrassSettings::subBladeCount, .01f, 1, 32, true, true, false, 0, 0, 1 },
 	{ "scatterSeed", "Sub-blade scatter seed", "", &VansPlantGrassSettings::scatterSeed, .01f, 0, 0, false, false, false, 0, 0, 7 },
-	{ "windDirection", "Wind direction", "", &VansPlantGrassSettings::windDirection, .01f, 0, 0, false, false, false, 0, 0, 2 },
 	{ "bladeHeight", "Blade height (m)", "", &VansPlantGrassSettings::bladeHeight, .01f, 0, 0, true, false, false, 0, 0, 3 },
 	{ "leanDeviation", "Lean deviation (degrees)", "", &VansPlantGrassSettings::leanDeviation, .01f, 0, 0, true, false, false, 0, 0, 4 },
 	{ "restTipBendDegrees", "Rest tip bend (degrees)", "", &VansPlantGrassSettings::restTipBendDegrees, .01f, 0, 90, true, true, false, 0, 0, 5 },
 	{ "restRootBendDegrees", "Rest root bend (degrees)", "", &VansPlantGrassSettings::restRootBendDegrees, .01f, 0, 90, true, true, false, 0, 0, 6 },
 	{ "scatterRadiusMin", "Scatter radius minimum (m)", "", &VansPlantGrassSettings::scatterRadiusMin, .01f, 0, 0, true, false, false, 0, 0, 8 },
 	{ "scatterRadiusMax", "Scatter radius maximum (m)", "", &VansPlantGrassSettings::scatterRadiusMax, .01f, 0, 0, true, false, false, 0, 0, 9 },
-	{ "windStrength", "Wind strength", "", &VansPlantGrassSettings::windStrength, .01f, 0, 0, true, false, false, 0, 0, 10 },
-	{ "windFrequency", "Wind frequency", "", &VansPlantGrassSettings::windFrequency, .01f, 0, 0, true, false, false, 0, 0, 11 },
-	{ "windSpeed", "Wind speed", "", &VansPlantGrassSettings::windSpeed, .01f, 0, 0, true, false, false, 0, 0, 12 },
-	{ "windBendMultiplier", "Wind bend multiplier", "", &VansPlantGrassSettings::windBendMultiplier, .01f, 0, 0, true, false, false, 0, 0, 13 },
 	{ "stiffness", "Stiffness", "", &VansPlantGrassSettings::stiffness, .01f, 0, 0, true, false, false, 0, 0, 14 },
 	{ "damping", "Damping", "", &VansPlantGrassSettings::damping, .01f, 0, 1, true, true, false, 0, 0, 15 },
 	{ "softness", "Softness", "", &VansPlantGrassSettings::softness, .01f, 0, 1, true, true, false, 0, 0, 16 },
@@ -123,14 +134,16 @@ inline const std::array<VansPcgConfigurationFieldDescriptor<VansPlantGrassSettin
 	{ "subBladeLodFarDistance", "Sub-blade far LOD distance", "", &VansPlantGrassSettings::subBladeLodFarDistance, .01f, 0, 0, true, false, false, 0, 0, 20 }
 };
 
-inline const std::array<VansPcgConfigurationFieldDescriptor<VansPlantRenderSettings>, 7> VansPlantRenderConfigurationFields{
+inline const std::array<VansPcgConfigurationFieldDescriptor<VansPlantRenderSettings>, 9> VansPlantRenderConfigurationFields{
 	VansPcgConfigurationFieldDescriptor<VansPlantRenderSettings>{ "cullingEnabled", "Culling", "", &VansPlantRenderSettings::cullingEnabled, .01f, 0, 0, false, false, false, 0, 0, 0 },
 	{ "hizEnabled", "Hi-Z", "", &VansPlantRenderSettings::hizEnabled, .01f, 0, 0, false, false, false, 0, 0, 4 },
 	{ "cullDistance", "Cull distance", "Shadow distance", &VansPlantRenderSettings::cullDistance, .01f, 0, 0, true, false, false, 0, 0, 1 },
+    {"maximumRenderDistance","Maximum render distance (0 = unlimited)","",&VansPlantRenderSettings::maximumRenderDistance,1.f,0,100000,true,true,false,0,0,7,VansPcgConfigurationFieldPersistence::TreeOnly},
+    {"giEnabled","Contribute to near GI","",&VansPlantRenderSettings::giEnabled,.01f,0,0,false,false,false,0,0,8,VansPcgConfigurationFieldPersistence::TreeOnly},
 	{ "hizBias", "Hi-Z bias", "", &VansPlantRenderSettings::hizBias, .01f, 0, 0, true, false, false, 0, 0, 5 },
 	{ "castShadows", "Cast directional shadows (first 2 cascades)", "", &VansPlantRenderSettings::castShadows, .01f, 0, 0, false, false, false, 0, 0, 6 },
 	{ "lodDistances", "LOD distance (m)", "", &VansPlantRenderSettings::lodDistances, 1.f, 1, 100000, true, true, true,
-		MinimumModelLodLevelCount, MaximumModelLodLevelCount, 2, VansPcgConfigurationFieldPersistence::TreeOnly },
+		2, 2, 2, VansPcgConfigurationFieldPersistence::TreeOnly },
 	{ "lodHysteresis", "Tree LOD hysteresis", "", &VansPlantRenderSettings::lodHysteresis, .01f, 0, .3f, true, true, false,
 		0, 0, 3, VansPcgConfigurationFieldPersistence::TreeOnly }
 };

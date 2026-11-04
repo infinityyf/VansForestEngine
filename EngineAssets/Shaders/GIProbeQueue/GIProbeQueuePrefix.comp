@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "../GI/GIProbeQueueRoot.glsl"
+layout(local_size_x=256) in;
+shared uint totals[256];
+void main()
+{
+    uint bucket=gl_LocalInvocationIndex,total=0u;
+    uint groups=(queueInput.value.frame.w+127u)/128u;
+    for(uint group=0u;group<groups;++group)
+    {
+        uint address=queueInput.value.storage.y+group*256u+bucket,count=queueStorage.words[address];
+        queueStorage.words[address]=total;total+=count;
+    }
+    totals[bucket]=total;
+    barrier();
+    if(bucket!=0u)return;
+    uint prefix=0u;
+    for(uint b=0u;b<256u;++b){queueStorage.words[queueInput.value.storage.w+b]=prefix;prefix+=totals[b];}
+    queueStats.frame.w=prefix;
+}

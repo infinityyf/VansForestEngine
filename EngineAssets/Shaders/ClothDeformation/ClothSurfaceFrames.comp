@@ -1,0 +1,24 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ClothGpuMesh.glsl"
+layout(local_size_x=64) in;
+void main()
+{
+    uint p=gl_GlobalInvocationID.x;if(p>=Word(0u).x)return;
+    uvec4 offsets=Word(1u),range=Word(offsets.y+p);
+    precise vec3 normal=vec3(0);
+    for(uint i=0;i<range.y;++i)
+    {
+        uvec3 ids=Word(offsets.x+Incidence(offsets.z,range.x+i)).xyz;
+        normal+=cross(particles[ids.y].xyz-particles[ids.x].xyz,particles[ids.z].xyz-particles[ids.x].xyz);
+    }
+    uvec3 ids=Word(offsets.x+range.w).xyz;
+    vec3 a=particles[ids.x].xyz,b=particles[ids.y].xyz,c=particles[ids.z].xyz;
+    uint r=offsets.w+p*3u;
+    mat3 rest=mat3(meshWords[r].xyz,meshWords[r+1u].xyz,meshWords[r+2u].xyz);
+    mat3 root=mat3(model);for(uint axis=0;axis<3u;++axis)root[axis]/=meshWords[4u][axis];
+    mat3 fallback=SurfaceFrame(cross(b-a,c-a),b-a,root*rest);
+    mat3 current=SurfaceFrame(normal,particles[range.z].xyz-particles[p].xyz,fallback);
+    precise mat3 rotation=current*transpose(rest);
+    for(uint axis=0;axis<3u;++axis)frames[p*3u+axis]=vec4(rotation[axis],0);
+}

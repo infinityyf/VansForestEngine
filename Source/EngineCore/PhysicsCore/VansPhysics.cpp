@@ -389,8 +389,8 @@ namespace VansEngine
 		const VansPhysicsTiming defaultTiming;
 		m_FixedTimeStep.store(defaultTiming.fixedTimeStep);
 		m_MaximumSubsteps.store(defaultTiming.maximumSubsteps);
-		m_ClothFrameTime.store(defaultTiming.clothFrameTime);
-		m_ClothSubsteps.store(defaultTiming.clothSubsteps);
+		m_ClothFixedTimeStep.store(defaultTiming.clothFixedTimeStep);
+		m_ClothMaximumSteps.store(defaultTiming.clothMaximumSteps);
 		m_Accumulator = 0.0;
 		m_ShouldExit = false;
 		m_IsPaused = false;
@@ -447,19 +447,19 @@ namespace VansEngine
 		{
 			VANS_LOG_WARN("[PhysX] Ignore invalid timing: fixedTimeStep=" << timing.fixedTimeStep
 				<< " maximumSubsteps=" << timing.maximumSubsteps
-				<< " clothFrameTime=" << timing.clothFrameTime
-				<< " clothSubsteps=" << timing.clothSubsteps);
+				<< " clothFixedTimeStep=" << timing.clothFixedTimeStep
+				<< " clothMaximumSteps=" << timing.clothMaximumSteps);
 			return false;
 		}
 
 		m_MaximumSubsteps.store(timing.maximumSubsteps);
 		m_FixedTimeStep.store(timing.fixedTimeStep);
-		m_ClothSubsteps.store(timing.clothSubsteps);
-		m_ClothFrameTime.store(timing.clothFrameTime);
+		m_ClothMaximumSteps.store(timing.clothMaximumSteps);
+		m_ClothFixedTimeStep.store(timing.clothFixedTimeStep);
 		VANS_LOG("[PhysX] Timing set: fixedTimeStep=" << timing.fixedTimeStep
 			<< "s maximumSubsteps=" << timing.maximumSubsteps
-			<< " clothFrameTime=" << timing.clothFrameTime
-			<< "s clothSubsteps=" << timing.clothSubsteps);
+			<< " clothFixedTimeStep=" << timing.clothFixedTimeStep
+			<< "s clothMaximumSteps=" << timing.clothMaximumSteps);
 		return true;
 	}
 
@@ -468,8 +468,8 @@ namespace VansEngine
 		VansPhysicsTiming timing;
 		timing.fixedTimeStep = m_FixedTimeStep.load();
 		timing.maximumSubsteps = m_MaximumSubsteps.load();
-		timing.clothFrameTime = m_ClothFrameTime.load();
-		timing.clothSubsteps = m_ClothSubsteps.load();
+		timing.clothFixedTimeStep = m_ClothFixedTimeStep.load();
+		timing.clothMaximumSteps = m_ClothMaximumSteps.load();
 		return timing;
 	}
 
@@ -527,7 +527,11 @@ namespace VansEngine
 			{
 				VANS_PROFILE_SCOPE("PhysicsThread::FixedStep", Vans::ProfileCategory::Physics);
 				{
-					std::lock_guard<std::mutex> lock(m_SimulationMutex);
+					std::unique_lock<std::mutex> lock(m_SimulationMutex, std::defer_lock);
+					{
+						VANS_PROFILE_WAIT("PhysicsThread::WaitSimulationLock");
+						lock.lock();
+					}
 					
                     // Execute Pre-Simulate Callback (e.g. Vehicle Updates)
                     if (m_PreSimulateCallback)
@@ -542,7 +546,7 @@ namespace VansEngine
 						m_Native->scene->simulate(timing.fixedTimeStep);
 					}
 					{
-						VANS_PROFILE_SCOPE("PhysX::fetchResults", Vans::ProfileCategory::Physics);
+						VANS_PROFILE_WAIT("PhysX::fetchResults");
 						m_Native->scene->fetchResults(true); // Block until simulation is done
 					}
 					

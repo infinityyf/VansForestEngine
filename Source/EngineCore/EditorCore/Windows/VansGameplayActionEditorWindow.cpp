@@ -1,4 +1,7 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "VansGameplayActionEditorWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAssetEditorAPI.h"
 #include "../../EngineAPILayer/Public/IGAFEditorAPI.h"
 
@@ -25,12 +28,12 @@ ImVec4 DiagnosticColor(Vans::EditorAPI::GAFEditorDiagnosticSeverity severity)
 	switch (severity)
 	{
 	case Vans::EditorAPI::GAFEditorDiagnosticSeverity::Warning:
-		return ImVec4(0.95f, 0.72f, 0.24f, 1.0f);
+		return VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Warning);
 	case Vans::EditorAPI::GAFEditorDiagnosticSeverity::Error:
 	case Vans::EditorAPI::GAFEditorDiagnosticSeverity::Fatal:
-		return ImVec4(0.95f, 0.30f, 0.28f, 1.0f);
+		return VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error);
 	default:
-		return ImVec4(0.55f, 0.75f, 0.92f, 1.0f);
+		return VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Info);
 	}
 }
 
@@ -167,7 +170,7 @@ void VansGameplayActionEditorWindow::DrawToolbar(
 	if (ImGui::Button("Refresh")) Refresh(editorAPI);
 	ImGui::SameLine();
 	const ImVec4 stateColor = m_Document.cookable
-		? ImVec4(0.32f, 0.78f, 0.48f, 1.0f) : ImVec4(0.95f, 0.30f, 0.28f, 1.0f);
+		? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success) : VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error);
 	ImGui::TextColored(stateColor, "%s", m_Document.cookable ? "Cook ready" : "Cook blocked");
 	ImGui::SameLine();
 	ImGui::TextDisabled("Hash %016llx",
@@ -178,7 +181,7 @@ void VansGameplayActionEditorWindow::DrawDiagnostics() const
 {
 	if (m_Document.diagnostics.empty())
 	{
-		ImGui::TextColored(ImVec4(0.32f, 0.78f, 0.48f, 1.0f), "No validation issues");
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Success), "No validation issues");
 		return;
 	}
 	for (const auto& diagnostic : m_Document.diagnostics)
@@ -210,11 +213,11 @@ void VansGameplayActionEditorWindow::DrawOverview()
 		row("State", m_Document.dirty ? "Modified" : "Saved");
 		ImGui::EndTable();
 	}
-	ImGui::SeparatorText("Dependencies");
+	VansEditorWidgets::GroupHeader("Dependencies");
 	if (m_Document.dependencies.empty()) ImGui::TextDisabled("None");
 	for (const std::string& dependency : m_Document.dependencies)
 		ImGui::BulletText("%s", dependency.c_str());
-	ImGui::SeparatorText("Diagnostics");
+	VansEditorWidgets::GroupHeader("Diagnostics");
 	DrawDiagnostics();
 }
 
@@ -245,7 +248,7 @@ void VansGameplayActionEditorWindow::DrawProperty(
 	if (field.required)
 	{
 		ImGui::SameLine();
-		ImGui::TextColored(ImVec4(0.95f, 0.42f, 0.36f, 1.0f), "*");
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "*");
 	}
 	if (!field.diagnostics.empty())
 	{
@@ -546,7 +549,7 @@ void VansGameplayActionEditorWindow::DrawStructuredChildren(
 {
 	if (!ImGui::BeginTable(tableId.c_str(), 2,
 		ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
-		ImGuiTableFlags_BordersInnerH)) return;
+		ImGuiTableFlags_None)) return;
 	ImGui::TableSetupColumn("Field", ImGuiTableColumnFlags_WidthFixed, 170.0f);
 	ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
 	for (const auto& child : children) DrawProperty(editorAPI, assetAPI, child);
@@ -563,10 +566,10 @@ void VansGameplayActionEditorWindow::DrawProperties(
 		if (field.visible && seen.insert(field.group).second) groups.push_back(field.group);
 	for (const std::string& group : groups)
 	{
-		if (!ImGui::CollapsingHeader(group.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) continue;
+		if (!VansEditorWidgets::SectionHeader(group.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) continue;
 		ImGui::PushID(group.c_str());
 		if (ImGui::BeginTable("##fields", 2,
-			ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerH))
+			ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_None))
 		{
 			ImGui::TableSetupColumn("Field", ImGuiTableColumnFlags_WidthFixed, 190.0f);
 			ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
@@ -619,7 +622,7 @@ void VansGameplayActionEditorWindow::DrawGraph(
 		m_Document.graph.nodes.size(), m_Document.graph.edges.size());
 
 	if (!ImGui::BeginTable("##gaf-graph-workbench", 3,
-		ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
+		ImGuiTableFlags_Resizable | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) |
 		ImGuiTableFlags_SizingStretchProp)) return;
 	ImGui::TableSetupColumn("Palette", ImGuiTableColumnFlags_WidthFixed, 190.0f);
 	ImGui::TableSetupColumn("Canvas", ImGuiTableColumnFlags_WidthStretch);
@@ -639,7 +642,7 @@ void VansGameplayActionEditorWindow::DrawGraph(
 		if (activeCategory != nodeType.category)
 		{
 			activeCategory = nodeType.category;
-			ImGui::SeparatorText(activeCategory.c_str());
+			VansEditorWidgets::GroupHeader(activeCategory.c_str());
 		}
 		ImGui::PushID(nodeType.type.c_str());
 		ImGui::BeginDisabled(!nodeType.allowed);
@@ -718,10 +721,10 @@ void VansGameplayActionEditorWindow::DrawGraph(
 			? IM_COL32(55, 77, 74, 255) : node.nodeKind == "Transaction"
 			? IM_COL32(82, 66, 58, 255) : IM_COL32(61, 66, 77, 255);
 		drawList->AddRectFilled(position, ImVec2(position.x + nodeSize.x, position.y + nodeSize.y),
-			bodyColor, 5.0f);
+			bodyColor, ImGui::GetStyle().FrameRounding);
 		drawList->AddRect(position, ImVec2(position.x + nodeSize.x, position.y + nodeSize.y),
 			selected ? IM_COL32(244, 194, 92, 255) : entry ? IM_COL32(92, 210, 142, 255)
-			: IM_COL32(112, 121, 138, 255), 5.0f, 0, selected ? 2.5f : 1.5f);
+			: IM_COL32(112, 121, 138, 255), ImGui::GetStyle().FrameRounding, 0, selected ? 2.5f : 1.5f);
 		drawList->AddLine(ImVec2(position.x, position.y + 27.0f),
 			ImVec2(position.x + nodeSize.x, position.y + 27.0f), IM_COL32(125, 132, 145, 180));
 		const auto type = std::find_if(m_GraphCatalog.begin(), m_GraphCatalog.end(),
@@ -808,7 +811,7 @@ void VansGameplayActionEditorWindow::DrawGraph(
 		ImGui::EndTable();
 		return;
 	}
-	ImGui::SeparatorText("Connect");
+	VansEditorWidgets::GroupHeader("Connect");
 	char outputBuffer[128]{};
 	std::snprintf(outputBuffer, sizeof(outputBuffer), "%s", m_GraphConnectOutput.c_str());
 	if (ImGui::InputTextWithHint("##output-pin", "Output pin", outputBuffer,
@@ -844,7 +847,7 @@ void VansGameplayActionEditorWindow::DrawGraph(
 		return;
 	}
 	ImGui::EndDisabled();
-	ImGui::SeparatorText("Properties");
+	VansEditorWidgets::GroupHeader("Properties");
 	if (nodeType != m_GraphCatalog.end())
 	{
 		for (const auto& property : nodeType->properties)
@@ -941,7 +944,7 @@ void VansGameplayActionEditorWindow::DrawGraph(
 			ImGui::PopID();
 		}
 	}
-	ImGui::SeparatorText("Connections");
+	VansEditorWidgets::GroupHeader("Connections");
 	for (const auto& edge : m_Document.graph.edges)
 	{
 		if (edge.from != selected->guid && edge.to != selected->guid) continue;
@@ -998,7 +1001,7 @@ void VansGameplayActionEditorWindow::DrawGraphPropertyEditor(
 	ImGui::SameLine();
 	if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
 	if (!m_LastError.empty())
-		ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.28f, 1.0f), "%s", m_LastError.c_str());
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_LastError.c_str());
 	ImGui::EndPopup();
 }
 
@@ -1009,7 +1012,7 @@ void VansGameplayActionEditorWindow::DrawDiff(
 		m_Diff = editorAPI.DiffGAFAsset(m_Path, m_BaselineCanonicalJson);
 	if (!m_Diff.success)
 	{
-		ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.28f, 1.0f), "%s", m_Diff.message.c_str());
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_Diff.message.c_str());
 		return;
 	}
 	if (m_Diff.entries.empty())
@@ -1018,7 +1021,7 @@ void VansGameplayActionEditorWindow::DrawDiff(
 		return;
 	}
 	if (ImGui::BeginTable("##gaf-diff", 2,
-		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
+		(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
 	{
 		ImGui::TableSetupColumn("Change", ImGuiTableColumnFlags_WidthFixed, 90.0f);
 		ImGui::TableSetupColumn("Field");
@@ -1067,7 +1070,7 @@ void VansGameplayActionEditorWindow::DrawStructuredEditor(
 	ImGui::SameLine();
 	if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
 	if (!m_LastError.empty())
-		ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.28f, 1.0f), "%s", m_LastError.c_str());
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_LastError.c_str());
 	ImGui::EndPopup();
 }
 
@@ -1133,14 +1136,14 @@ void VansGameplayActionEditorWindow::ShowWindow(
 	DrawMenuBar(gafAPI);
 	if (!m_Document.success)
 	{
-		ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.28f, 1.0f), "%s", m_LastError.c_str());
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_LastError.c_str());
 	}
 	else
 	{
 		DrawToolbar(gafAPI);
 		if (!m_LastError.empty())
-			ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.28f, 1.0f), "%s", m_LastError.c_str());
-		ImGui::Separator();
+			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_LastError.c_str());
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		if (ImGui::BeginTabBar("##gaf-tabs"))
 		{
 			if (ImGui::BeginTabItem("Overview")) { DrawOverview(); ImGui::EndTabItem(); }

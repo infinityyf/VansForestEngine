@@ -83,6 +83,7 @@ namespace VansEngine
 
         // ── Trigger 模式 ────────────────────────────────────────────
         bool isTrigger = false;             // 为 true 时作为触发器，不产生物理碰撞响应
+        bool secondaryMotionProxy = false;  // Explicitly include a trigger in hair/secondary-motion contact.
         bool canCharacterStepUp = true;
         std::string hitRegion;              // 人体分区标识；空值表示普通碰撞体
     };
@@ -136,6 +137,7 @@ namespace VansEngine
         bool HasActor() const;
         bool IsInScene() const;
         const void* GetActorIdentity() const { return m_Actor; }
+        std::uint64_t GetCollisionIdentity() const { return m_CollisionIdentity; }
         uint32_t GetTransformID() const { return m_TransformID; }
 
         // Name
@@ -174,6 +176,7 @@ namespace VansEngine
         std::shared_ptr<const Vans::VansTriangleMeshData> m_UncookedGeometry;
         // PhysX objects
         physx::PxRigidActor* m_Actor = nullptr;
+        std::uint64_t m_CollisionIdentity = 0;
         physx::PxMaterial* m_Material = nullptr;
         physx::PxShape* m_Shape = nullptr;
         glm::vec3 m_AppliedShapeScale = glm::vec3(1.0f);

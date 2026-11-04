@@ -28,10 +28,10 @@ namespace VansGraphics
         bool available = false;
         uint32_t regionCount = 0;
         std::array<VansGIRegionMemory, kGIMaximumRegionCount> regions{};
-        VansGIMemoryUsage world, shared, previews;
+        VansGIMemoryUsage world, shared, frameScratch, previews;
         uint64_t ActiveAllocationBytes() const
         {
-            uint64_t bytes = world.AllocationBytes() + shared.AllocationBytes() + previews.AllocationBytes();
+            uint64_t bytes = world.AllocationBytes() + shared.AllocationBytes() + frameScratch.AllocationBytes() + previews.AllocationBytes();
             for (uint32_t i = 0; i < regionCount; ++i) bytes += regions[i].storage.AllocationBytes();
             return bytes;
         }

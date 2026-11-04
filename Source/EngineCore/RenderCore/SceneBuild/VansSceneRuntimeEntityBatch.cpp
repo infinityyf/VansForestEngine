@@ -1,8 +1,10 @@
 #include "VansSceneAssembly.h"
+#include "../VansRenderNode.h"
 #include "../../SceneCore/VansSceneObjectBuildPlan.h"
 #include "../../ScriptCore/VansScriptContext.h"
 #include <unordered_map>
 #include <unordered_set>
+#include <stdexcept>
 #include "../../RuntimeCore/VansThreadContract.h"
 
 Vans::VansSceneEntityBatchResult VansGraphics::VansSceneAssembly::CreateEntityBatch(
@@ -104,9 +106,37 @@ Vans::VansSceneEntityBatchResult VansGraphics::VansSceneAssembly::CreateEntityBa
 		}
 	}
 
+    const auto existingNodes = m_Scene.CollectSSBOManagedRenderNodes();
+    const std::unordered_set<VansRenderNode*> existingRenderNodes(existingNodes.begin(), existingNodes.end());
     VansSceneObjectBuildResult objectBuild =
         BuildObjectsInternal(device, buildPlan, projectRoot);
     if(objectBuild.m_Built) objectBuild=InitializeDomainsInternal();
+    if (objectBuild.m_Built)
+    {
+        // The EngineAPI caller has reached the existing render idle boundary.
+        // Initial scene loading prepares these resources globally; incremental
+        // authoring batches must initialize only the nodes they just created.
+        try
+        {
+            for (auto* node : m_Scene.CollectSSBOManagedRenderNodes())
+            {
+                if (!node || existingRenderNodes.count(node)) continue;
+                const auto slot = m_Scene.AllocateTransformSlot();
+                if (slot == TransformSlotAllocator::INVALID_SLOT)
+                    throw std::runtime_error("Runtime entity transform capacity exhausted");
+                node->m_TransfromIndex = static_cast<int>(slot);
+                node->BeforeDrawCall();
+                if (!m_Scene.SetInstanceTransformData(node->GetPreparedModelData(), slot))
+                    throw std::runtime_error("Runtime entity transform initialization failed");
+                node->CreateDescriptorSets(m_Scene.m_Camera, m_Scene.m_LightManager, m_Scene.m_MaterialManager);
+            }
+        }
+        catch (const std::exception& exception)
+        {
+            objectBuild.m_Built = false;
+            objectBuild.m_Error = exception.what();
+        }
+    }
     bool success = objectBuild.m_Built;
     for (const auto& object : buildPlan.objects)
         success = (m_Scene.FindObjectByGuid(object.entityGuid) != nullptr) && success;

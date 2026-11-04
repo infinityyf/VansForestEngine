@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
+#include "../Common/SSRResolution.h"
 #include "../Common/SSRRay.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -27,7 +28,8 @@ layout(set = 1, binding = 7, std430) readonly buffer SSRTraceControlBuffer
 
 void main() 
 {
-    ivec2 screenSize = ivec2(ScreenParams.xy);
+    ivec2 fullSize = ivec2(ScreenParams.xy);
+    ivec2 screenSize = ivec2(VansSSRTraceExtent(uint(fullSize.x)), VansSSRTraceExtent(uint(fullSize.y)));
 
     uint compactTileIndex = gl_WorkGroupID.x;
     if (compactTileIndex >= rayCount)
@@ -45,7 +47,9 @@ void main()
     ivec2 tileCoord = ivec2(
         int(linearTile % tileGridWidth),
         int(linearTile / tileGridWidth));
-    ivec2 pixelCoord = tileCoord * 8 + ivec2(gl_LocalInvocationID.xy);
+    ivec2 tracePixel = tileCoord * 8 + ivec2(gl_LocalInvocationID.xy);
+    if (any(greaterThanEqual(tracePixel, screenSize))) return;
+    ivec2 pixelCoord = VansSSRSourcePixel(tracePixel, fullSize, uint(FrameIndex));
 
     vec3 normal = texelFetch(inputNormal, pixelCoord, 0).xyz;
     vec3 position = texelFetch(inputPosition, pixelCoord, 0).xyz;
@@ -65,7 +69,7 @@ void main()
 
     // SSR HIZ 和 GBuffer 均来自当前帧，追踪投影也必须使用当前帧矩阵。
     // 只有 resolve 阶段采样上一帧 scene color 时才做 hit position → last-frame UV 重投影。
-    HiZTraceResult traceResult = TraceHiZ_UV(
+    HiZTraceResult traceResult = TraceHiZ_UV_Bounded(
         inputHIZ,
         ViewMatrix,
         ProjectionMatrix,
@@ -73,7 +77,9 @@ void main()
         traceDirection,
         FarPlane, // maxDistWorld: 尽量追踪到远裁剪面 / 屏幕边缘，避免固定距离导致远景反射范围缩小
         1.0,     // traceStride: 初始步长（像素）
-        1.0      // thicknessThreshold: 1.0m 厚度阈值（线性深度）
+        1.0,     // thicknessThreshold: 1.0m 厚度阈值（线性深度）
+        192,
+        0.05
     );
 
     if (traceResult.hit)
@@ -86,6 +92,6 @@ void main()
         traceHitInfo.w = 0.5;
     }
 
-    imageStore(traceHit, pixelCoord, traceHitInfo);
-    imageStore(tracePDF, pixelCoord, vec4(tracePDFValue, 0.0, 0.0, 0.0));
+    imageStore(traceHit, tracePixel, traceHitInfo);
+    imageStore(tracePDF, tracePixel, vec4(tracePDFValue, 0.0, 0.0, 0.0));
 }

@@ -39,8 +39,7 @@ layout(std430, set = 1, binding = 1) writeonly buffer VisibilityBuffer
 // ── Visible count (atomic counter) — reset to 0 before dispatch ─────────────
 layout(std430, set = 1, binding = 2) buffer VisibleCountBuffer
 {
-    uint visibleCount;
-    uint shadowCount;
+    uint counts[];
 };
 
 // ── Visible index list (write) — compact list of visible instance indices ────
@@ -73,6 +72,9 @@ layout(push_constant) uniform CullPushConstants
     int   hizEnabled;        // 是否启用 Hi-Z 遮挡剔除
     uint  shadowEnabled;     // 当前绘制需求是否包含草阴影
     uint  workgroupOffset;
+    uint lodCount;
+    float lodMidDistance;
+    float lodFarDistance;
 } pc;
 
 // ── 视锥裁剪: 从 VP 矩阵提取六个平面 ───────────────────────────────────────
@@ -102,24 +104,28 @@ void main()
     GrassInstance inst = instances[instanceID];
 
     vec3 correctedPos = grassRoot(inst);
+    float dist=distance(correctedPos.xz,cameraPosition.xz);
+    float dither=fract(float(inst.randomSeed)*0.6180339887)*6.0-3.0;
+    uint lod=0u;
+    if(pc.lodMidDistance>0.0 && dist+dither>pc.lodMidDistance)lod=1u;
+    if(pc.lodFarDistance>0.0 && dist+dither>pc.lodFarDistance)lod=2u;
+    lod=min(lod,pc.lodCount-1u);
+    uint shadowLod=min(lod,1u);
     // 关闭剔除仍输出完整压缩列表，所有部件共享这一结果。
     if (pc.cullDistance < 0.0)
     {
         visibilityFlags[instanceID] = 1u;
-        uint slot = atomicAdd(visibleCount, pc.subBladeCount) / pc.subBladeCount;
-        visibleIndices[slot] = instanceID;
+        uint slot = atomicAdd(counts[lod], pc.subBladeCount) / pc.subBladeCount;
+        visibleIndices[lod*pc.instanceCount+slot] = instanceID;
 		if (pc.shadowEnabled != 0u)
 		{
-			uint shadowSlot = atomicAdd(shadowCount, pc.subBladeCount) / pc.subBladeCount;
-			visibleIndices[pc.instanceCount + shadowSlot] = instanceID;
+			uint shadowSlot = atomicAdd(counts[pc.lodCount+shadowLod], pc.subBladeCount) / pc.subBladeCount;
+			visibleIndices[(pc.lodCount+shadowLod)*pc.instanceCount + shadowSlot] = instanceID;
 		}
         return;
     }
 
     // ── 距离剔除 ─────────────────────────────────────────────────────
-    vec2 camXZ  = vec2(cameraPosition.x, cameraPosition.z);
-    vec2 instXZ = grassRoot(inst).xz;
-    float dist  = distance(instXZ, camXZ);
 
     if (dist > pc.cullDistance)
     {
@@ -130,8 +136,8 @@ void main()
     // 阴影列表只做距离筛选，不受主相机视锥和遮挡影响。
     if (pc.shadowEnabled != 0u)
     {
-        uint shadowSlot = atomicAdd(shadowCount, pc.subBladeCount) / pc.subBladeCount;
-        visibleIndices[pc.instanceCount + shadowSlot] = instanceID;
+        uint shadowSlot = atomicAdd(counts[pc.lodCount+shadowLod], pc.subBladeCount) / pc.subBladeCount;
+        visibleIndices[(pc.lodCount+shadowLod)*pc.instanceCount + shadowSlot] = instanceID;
     }
 
     // ── 视锥剔除 ─────────────────────────────────────────────────────
@@ -163,6 +169,6 @@ void main()
     visibilityFlags[instanceID] = 1;
     // atomicAdd 返回旧值作为插入位置，累加 subBladeCount 使 visibleCount
     // 直接等于 indirect draw 所需的 instanceCount (= 可见数 × 子叶片数)
-    uint slot = atomicAdd(visibleCount, pc.subBladeCount) / pc.subBladeCount;
-    visibleIndices[slot] = instanceID;
+    uint slot = atomicAdd(counts[lod], pc.subBladeCount) / pc.subBladeCount;
+    visibleIndices[lod*pc.instanceCount+slot] = instanceID;
 }

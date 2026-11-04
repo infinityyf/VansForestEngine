@@ -29,6 +29,8 @@ class VansDerivedArtifactLayout
 public:
     static VansDerivedArtifactLocation ModelLodAuthoringAssetSet(
         const std::filesystem::path& assetsRoot,std::string_view buildKey);
+    static VansDerivedArtifactLocation PlantBillboardAuthoringAssetSet(
+        const std::filesystem::path& assetsRoot,std::string_view buildKey);
     static VansDerivedArtifactLocation PcgSplineRegenerableCache(
         const std::filesystem::path& projectRoot,VansAssetGuid splineGuid);
     static VansDerivedArtifactLocation ImportedRuntimeCache(

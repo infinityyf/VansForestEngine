@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansReflectionProbeWindow.h"
 
 #include "../VansEditorWindow.h"
@@ -30,7 +31,7 @@ namespace
 	bool EditVec3(const char* label, Vans::EditorAPI::Vec3& value, float speed)
 	{
 		float values[3] = { value.x, value.y, value.z };
-		if (!ImGui::DragFloat3(label, values, speed))
+		if (!VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragFloat3(label, values, speed); }))
 			return false;
 
 		value = { values[0], values[1], values[2] };
@@ -61,7 +62,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 
 	bool changed = false;
 
-	if (ImGui::CollapsingHeader("Scene Gizmos", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Scene Gizmos", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		changed |= ImGui::Checkbox("Show Probe Gizmos", &settings.editor.showProbeGizmos);
 		changed |= ImGui::Checkbox("Show Influence Volumes", &settings.editor.showInfluenceVolumes);
@@ -71,7 +72,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 
 	}
 
-	if (ImGui::CollapsingHeader("Viewport Diagnostics", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Viewport Diagnostics", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		const char* debugViews[] = {
 			"None", "Influence", "Probe Color", "SSR Confidence",
@@ -88,9 +89,9 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		}
 		if (settings.editor.debugView >= 8)
 		{
-			if (settings.editor.debugView <= 10) changed |= ImGui::SliderFloat("Diagnostic Roughness", &settings.editor.debugRoughness, 0.0f, 1.0f, "%.2f");
+			if (settings.editor.debugView <= 10) changed |= VansGraphics::VansEditorWidgets::PropertyRow("Diagnostic Roughness", [&] { return ImGui::SliderFloat("Diagnostic Roughness", &settings.editor.debugRoughness, 0.0f, 1.0f, "%.2f"); });
 			if (settings.editor.debugView != 11)
-				changed |= ImGui::SliderFloat("Diagnostic Exposure (EV)", &settings.editor.debugExposureEV, -10.0f, 10.0f, "%.1f");
+				changed |= VansGraphics::VansEditorWidgets::PropertyRow("Diagnostic Exposure (EV)", [&] { return ImGui::SliderFloat("Diagnostic Exposure (EV)", &settings.editor.debugExposureEV, -10.0f, 10.0f, "%.1f"); });
 			if (settings.editor.debugView <= 11) ImGui::TextWrapped("Uses geometric normals and fixed roughness. No surface textures, BRDF, AO, SSR, fog or bloom. Captured scene lighting remains in the cubemap.");
 			if (settings.editor.debugView >= 12)
 				ImGui::TextWrapped("Actual opaque lighting contribution, including material properties. Compare all three at the same EV. No auto exposure, fog or bloom.");
@@ -109,24 +110,24 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 	{
 		placementScene = settings.scenePath; placementDraft = settings.placement; placementDirty = false;
 	}
-	if (ImGui::CollapsingHeader("Placement", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Placement", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		placementDirty |= ImGui::Checkbox("Automatic Reflection Placement", &placementDraft.enabled);
 		placementDirty |= EditVec3("Volume Min", placementDraft.volumeMin, 0.25f);
 		placementDirty |= EditVec3("Volume Max", placementDraft.volumeMax, 0.25f);
-		placementDirty |= ImGui::DragFloat("Surface Analysis Cell (m)", &placementDraft.cellSize, 0.1f, 0.05f, 100.0f, "%.2f");
-		placementDirty |= ImGui::DragFloat("Surface Clearance (m)", &placementDraft.minCaptureClearance, 0.01f, 0.001f, 10.0f, "%.3f");
-		placementDirty |= ImGui::DragFloat("Indoor Spacing (m)", &placementDraft.indoorSpacing, 0.1f, 0.05f, 1000.0f, "%.2f");
-		placementDirty |= ImGui::DragFloat("Corridor Spacing (m)", &placementDraft.corridorSpacing, 0.1f, 0.05f, 1000.0f, "%.2f");
-		placementDirty |= ImGui::DragFloat("Outdoor Spacing (m)", &placementDraft.outdoorSpacing, 0.1f, 0.05f, 1000.0f, "%.2f");
+		placementDirty |= VansGraphics::VansEditorWidgets::PropertyRow("Surface Analysis Cell (m)", [&] { return ImGui::DragFloat("Surface Analysis Cell (m)", &placementDraft.cellSize, 0.1f, 0.05f, 100.0f, "%.2f"); });
+		placementDirty |= VansGraphics::VansEditorWidgets::PropertyRow("Surface Clearance (m)", [&] { return ImGui::DragFloat("Surface Clearance (m)", &placementDraft.minCaptureClearance, 0.01f, 0.001f, 10.0f, "%.3f"); });
+		placementDirty |= VansGraphics::VansEditorWidgets::PropertyRow("Indoor Spacing (m)", [&] { return ImGui::DragFloat("Indoor Spacing (m)", &placementDraft.indoorSpacing, 0.1f, 0.05f, 1000.0f, "%.2f"); });
+		placementDirty |= VansGraphics::VansEditorWidgets::PropertyRow("Corridor Spacing (m)", [&] { return ImGui::DragFloat("Corridor Spacing (m)", &placementDraft.corridorSpacing, 0.1f, 0.05f, 1000.0f, "%.2f"); });
+		placementDirty |= VansGraphics::VansEditorWidgets::PropertyRow("Outdoor Spacing (m)", [&] { return ImGui::DragFloat("Outdoor Spacing (m)", &placementDraft.outdoorSpacing, 0.1f, 0.05f, 1000.0f, "%.2f"); });
 		float targetCoverage = 100.0f * (1.0f - placementDraft.refinementThreshold);
-		if (ImGui::SliderFloat("Coverage Target (%)", &targetCoverage, 90.0f, 100.0f, "%.1f"))
+		if (VansGraphics::VansEditorWidgets::PropertyRow("Coverage Target (%)", [&] { return ImGui::SliderFloat("Coverage Target (%)", &targetCoverage, 90.0f, 100.0f, "%.1f"); }))
 		{ placementDraft.refinementThreshold = 1.0f - targetCoverage * 0.01f; placementDirty = true; }
 		int resolution = static_cast<int>(placementDraft.uniformProbeResolution);
-		if (ImGui::InputInt("Capture Resolution", &resolution))
+		if (VansGraphics::VansEditorWidgets::PropertyRow("Capture Resolution", [&] { return ImGui::InputInt("Capture Resolution", &resolution); }))
 		{ placementDraft.uniformProbeResolution = static_cast<std::uint32_t>(std::clamp(resolution, 32, 512)); placementDirty = true; }
 		int count = static_cast<int>(placementDraft.maxProbeCount);
-		if (ImGui::InputInt("Probe Budget", &count))
+		if (VansGraphics::VansEditorWidgets::PropertyRow("Probe Budget", [&] { return ImGui::InputInt("Probe Budget", &count); }))
 		{ placementDraft.maxProbeCount = static_cast<std::uint32_t>(std::clamp(count, 1, 4096)); placementDirty = true; }
 		ImGui::BeginDisabled(!placementDirty);
 		if (ImGui::Button("Apply Placement"))
@@ -163,19 +164,19 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		ImGui::TextDisabled("Apply updates the preview. Store Runtime Config in Scene stages the applied settings; Save Scene writes the file.");
 	}
 
-	if (ImGui::CollapsingHeader("Lighting", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Lighting", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		int maxBlend = static_cast<int>(settings.lighting.maxBlendCount);
-		if (ImGui::SliderInt("Max Blend Count", &maxBlend, 1, 4))
+		if (VansGraphics::VansEditorWidgets::PropertyRow("Max Blend Count", [&] { return ImGui::SliderInt("Max Blend Count", &maxBlend, 1, 4); }))
 		{
 			settings.lighting.maxBlendCount = static_cast<std::uint32_t>(maxBlend);
 			changed = true;
 		}
-		changed |= ImGui::DragFloat("SSR Roughness Fade Start", &settings.lighting.ssrRoughnessFadeStart, 0.01f, 0.0f, 1.0f, "%.2f");
-		changed |= ImGui::DragFloat("SSR Roughness Fade End", &settings.lighting.ssrRoughnessFadeEnd, 0.01f, 0.0f, 1.0f, "%.2f");
+		changed |= VansGraphics::VansEditorWidgets::PropertyRow("SSR Roughness Fade Start", [&] { return ImGui::DragFloat("SSR Roughness Fade Start", &settings.lighting.ssrRoughnessFadeStart, 0.01f, 0.0f, 1.0f, "%.2f"); });
+		changed |= VansGraphics::VansEditorWidgets::PropertyRow("SSR Roughness Fade End", [&] { return ImGui::DragFloat("SSR Roughness Fade End", &settings.lighting.ssrRoughnessFadeEnd, 0.01f, 0.0f, 1.0f, "%.2f"); });
 	}
 
-	if (ImGui::CollapsingHeader("Bake", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Bake", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		ImGui::Text("Texture Pages: %u", settings.texturePageCount);
 		ImGui::Text("Texture Data: %.2f MiB", double(settings.residentTextureBytes) / (1024.0 * 1024.0));
@@ -189,10 +190,10 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			probeAPI.SaveReflectionProbeConfiguration();
 	}
 
-	if (ImGui::CollapsingHeader("Probes", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Probes", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		ImGui::Text("Probe Count: %d", static_cast<int>(settings.probes.size()));
-		if (ImGui::BeginTable("ReflectionProbeTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
+		if (ImGui::BeginTable("ReflectionProbeTable", 5, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
 		{
 			ImGui::TableSetupColumn("Index", ImGuiTableColumnFlags_WidthFixed, 45.0f);
 			ImGui::TableSetupColumn("Name");
@@ -237,7 +238,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		if (settings.editor.selectedProbeIndex >= 0
 			&& settings.editor.selectedProbeIndex < static_cast<int>(settings.probes.size()))
 		{
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			const int selectedIndex = settings.editor.selectedProbeIndex;
 			auto& probe = settings.probes[selectedIndex];
 			ImGui::Text("Selected: %s", probe.name.c_str());
@@ -254,12 +255,12 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			}
 			else
 			{
-				changed |= ImGui::DragFloat("Radius", &probe.radius, 0.1f, 0.01f, 10000.0f, "%.2f");
+				changed |= VansGraphics::VansEditorWidgets::PropertyRow("Radius", [&] { return ImGui::DragFloat("Radius", &probe.radius, 0.1f, 0.01f, 10000.0f, "%.2f"); });
 			}
-			changed |= ImGui::DragFloat("Blend Distance", &probe.blendDistance, 0.05f, 0.001f, 1000.0f, "%.2f");
-			changed |= ImGui::DragFloat("Intensity", &probe.intensity, 0.05f, 0.0f, 100.0f, "%.2f");
-			changed |= ImGui::DragFloat("Specular Intensity", &probe.specularIntensity, 0.05f, 0.0f, 100.0f, "%.2f");
-			changed |= ImGui::DragFloat("Priority", &probe.priority, 0.05f, -1000.0f, 1000.0f, "%.2f");
+			changed |= VansGraphics::VansEditorWidgets::PropertyRow("Blend Distance", [&] { return ImGui::DragFloat("Blend Distance", &probe.blendDistance, 0.05f, 0.001f, 1000.0f, "%.2f"); });
+			changed |= VansGraphics::VansEditorWidgets::PropertyRow("Intensity", [&] { return ImGui::DragFloat("Intensity", &probe.intensity, 0.05f, 0.0f, 100.0f, "%.2f"); });
+			changed |= VansGraphics::VansEditorWidgets::PropertyRow("Specular Intensity", [&] { return ImGui::DragFloat("Specular Intensity", &probe.specularIntensity, 0.05f, 0.0f, 100.0f, "%.2f"); });
+			changed |= VansGraphics::VansEditorWidgets::PropertyRow("Priority", [&] { return ImGui::DragFloat("Priority", &probe.priority, 0.05f, -1000.0f, 1000.0f, "%.2f"); });
 			ImGui::EndDisabled();
 
 			if (probe.type != 2)
@@ -286,14 +287,14 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 				}
 			}
 
-			if (probe.type != 2 && ImGui::CollapsingHeader("Cubemap Preview", ImGuiTreeNodeFlags_DefaultOpen))
+			if (probe.type != 2 && VansEditorWidgets::SectionHeader("Cubemap Preview", ImGuiTreeNodeFlags_DefaultOpen))
 			{
 				changed |= ImGui::Checkbox("Preview Cubemap", &settings.editor.previewCubemap);
 				const char* faces[] = { "+X", "-X", "+Y", "-Y", "+Z", "-Z" };
 				settings.editor.previewFace = std::clamp(settings.editor.previewFace, 0, 5);
 				if (ImGui::Combo("Face", &settings.editor.previewFace, faces, IM_ARRAYSIZE(faces)))
 					changed = true;
-				changed |= ImGui::SliderFloat("Roughness", &settings.editor.previewRoughness, 0.0f, 1.0f, "%.2f");
+				changed |= VansGraphics::VansEditorWidgets::PropertyRow("Roughness", [&] { return ImGui::SliderFloat("Roughness", &settings.editor.previewRoughness, 0.0f, 1.0f, "%.2f"); });
 
 				if (settings.editor.previewCubemap)
 				{
@@ -325,7 +326,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		}
 	}
 
-	if (!settings.validationErrors.empty() && ImGui::CollapsingHeader("Validation", ImGuiTreeNodeFlags_DefaultOpen))
+	if (!settings.validationErrors.empty() && VansEditorWidgets::SectionHeader("Validation", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		for (const std::string& error : settings.validationErrors)
 			ImGui::TextWrapped("%s", error.c_str());

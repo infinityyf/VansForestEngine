@@ -10,6 +10,7 @@
 
 #include "VansVKImage.h"
 #include "VansPipelineDescriptor.h"
+#include "VansVKBuffer.h"
 
 namespace VansGraphics
 {
@@ -291,6 +292,7 @@ namespace VansGraphics
 		VkStridedDeviceAddressRegionKHR m_HitShaderBindingTable{};
 
 		VkStridedDeviceAddressRegionKHR m_CallableShaderBindingTable{}; // 未使用
+        VansVKBuffer m_ShaderBindingTable;
 
 	public:
 
@@ -306,6 +308,7 @@ namespace VansGraphics
 
 		~VansVKRayTracingPipeline()
 		{
+            m_ShaderBindingTable.DestroyVulkanBuffer(m_Device);
 			DestroyPipelineLayout(m_Device);
 			DestroyPipeline(m_Device);
 		}

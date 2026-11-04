@@ -26,7 +26,6 @@ namespace Vans
 	{
 		using json = nlohmann::json;
 		constexpr std::uint32_t kArtifactSchemaVersion = 1;
-		constexpr const char* kCompilerArguments = "-V --target-env vulkan1.2 -Os";
 		constexpr std::uint64_t kMaxStageBytes = 64ull * 1024ull * 1024ull;
 		std::mutex g_ArtifactWriteMutex;
 		std::filesystem::path g_RuntimeCookedArtifactRoot;
@@ -147,8 +146,11 @@ namespace Vans
 		{
 			static const std::string fingerprint = []()
 			{
+				const std::wstring arguments = std::wstring(VansShaderCompiler::SpirvArgument) + L" " +
+					std::wstring(VansShaderCompiler::TargetArguments);
 				std::ostringstream stream;
-				stream << "glslangValidator|" << kCompilerArguments << "|artifact-schema=" << kArtifactSchemaVersion;
+				stream << "glslangValidator|" << std::string(arguments.begin(), arguments.end())
+					<< "|artifact-schema=" << kArtifactSchemaVersion;
 				if (const char* overrideValue = std::getenv("FORESTENGINE_SHADER_COMPILER_FINGERPRINT"))
 				{
 					stream << "|override=" << overrideValue;

@@ -16,6 +16,7 @@ namespace Vans
 		VansProjectAtmosphereQualitySettings atmosphereQualitySettings;
 		VansProjectNearMediaQualitySettings nearMediaQualitySettings;
 		VansProjectCloudShadowQualitySettings cloudShadowQualitySettings;
+		VansProjectTransparencySettings transparencySettings;
 		VansProjectMainCameraHiZCullSettings mainCameraHiZCullSettings;
 		VansCameraLensLimits cameraLensLimits;
 	};

@@ -43,7 +43,6 @@ enum class VansAssetType
 	CameraRigProfile,
 	CameraShakeProfile,
 	GAFEditorLayout,
-    ClothProfile,
     SkinProfile,
     PostProcessProfile,
     RagdollProfile,

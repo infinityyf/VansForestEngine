@@ -1,6 +1,6 @@
 #pragma once
 
-#include "EngineDTOs.h"
+#include "AssetCatalogDTOs.h"
 
 #include <string>
 #include <vector>

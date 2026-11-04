@@ -20,10 +20,10 @@ float DepthAt(ivec2 p)
     return texelFetch(depthInput, p, 0).r;
 }
 
-vec4 CalculateEdges(ivec2 pixel, float depth)
+vec4 CalculateEdges(ivec2 pixel, float depth, ivec2 stride)
 {
-    vec4 neighbours = vec4(DepthAt(pixel + ivec2(-1, 0)), DepthAt(pixel + ivec2(1, 0)),
-                           DepthAt(pixel + ivec2(0, -1)), DepthAt(pixel + ivec2(0, 1)));
+    vec4 neighbours = vec4(DepthAt(pixel + ivec2(-stride.x, 0)), DepthAt(pixel + ivec2(stride.x, 0)),
+                           DepthAt(pixel + ivec2(0, -stride.y)), DepthAt(pixel + ivec2(0, stride.y)));
     vec4 delta = neighbours - depth;
     vec2 slope = vec2(delta.y - delta.x, delta.w - delta.z) * 0.5;
     vec4 adjusted = delta + vec4(slope.x, -slope.x, slope.y, -slope.y);
@@ -31,7 +31,7 @@ vec4 CalculateEdges(ivec2 pixel, float depth)
     return edges * vec4(greaterThan(neighbours, vec4(0.0)));
 }
 
-float HorizonSample(vec2 uv, vec3 center, vec3 view, float baseline, float mip)
+float HorizonSample(vec2 uv, vec3 sampleRay, vec3 center, vec3 view, float baseline, float mip)
 {
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return baseline;
     int level = clamp(int(round(mip)), 0, gtaoParams.mipCount - 1);
@@ -39,8 +39,8 @@ float HorizonSample(vec2 uv, vec3 center, vec3 view, float baseline, float mip)
     ivec2 pixel = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
     float depth = texelFetch(depthInput, pixel, level).r;
     if (depth <= 0.0) return baseline;
-    // Position and fetched depth must refer to exactly the same texel centre.
-    vec3 delta = GTAOViewPosition((vec2(pixel) + 0.5) / vec2(size), depth) - center;
+    // mip 提供预滤波深度；射线位置仍沿基础分辨率的采样方向，不能跳到粗 mip 中心。
+    vec3 delta = sampleRay * (depth / max(-sampleRay.z, 1e-8)) - center;
     float distance = length(delta);
     if (distance <= 1e-6) return baseline;
     float falloff = max(gtaoParams.radiusMeters * gtaoParams.falloffFraction, 1e-5);
@@ -70,9 +70,13 @@ vec2 SpatialNoise(ivec2 pixel)
 float IntegrateGTAO(ivec2 pixel, float depth, vec3 normal)
 {
     const float pi = 3.14159265358979323846;
-    ivec2 size = imageSize(rawOutput);
+    ivec2 size = textureSize(positionInput, 0);
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
-    vec3 center = GTAOViewPosition(uv, depth * 0.99999);
+    vec3 centerRay = (InverseProjectionMatrix * vec4(uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 1.0, 1.0)).xyz;
+    vec3 center = centerRay * (depth * 0.99999 / max(-centerRay.z, 1e-8));
+    // 反投影对屏幕坐标是仿射的。每步共享双侧射线增量，保持非对称/抖动投影。
+    vec3 rayStepX = InverseProjectionMatrix[0].xyz * (2.0 / float(size.x));
+    vec3 rayStepY = InverseProjectionMatrix[1].xyz * (-2.0 / float(size.y));
     vec3 view = normalize(-center);
     vec3 n = normalize(mat3(ViewMatrix) * normal);
     vec2 noise = SpatialNoise(pixel);
@@ -103,10 +107,14 @@ float IntegrateGTAO(ivec2 pixel, float depth, vec3 normal)
         {
             float jitter = fract(noise.y + float(slice + step * gtaoParams.stepsPerSide) * 0.6180339887498948);
             float distance = pow((float(step) + jitter) / float(gtaoParams.stepsPerSide), gtaoParams.sampleDistributionPower);
-            vec2 offset = radiusOffset * min(1.0, max(distance, 1.3 / radiusPixels));
+            // XeGTAO 的最小距离是整体偏移；max 会把近处样本压到同一圆环。
+            vec2 offset = radiusOffset * (distance + 1.3 / radiusPixels);
             float mip = max(0.0, log2(max(length(offset), 1.0)) - gtaoParams.depthMipSamplingOffset);
-            horizon.x = max(horizon.x, HorizonSample(uv + offset / vec2(size), center, view, baseline.x, mip));
-            horizon.y = max(horizon.y, HorizonSample(uv - offset / vec2(size), center, view, baseline.y, mip));
+            // 基础像素中心对齐，避免 mip0 深度与重建射线不匹配。
+            offset = round(offset);
+            vec3 rayOffset = rayStepX * offset.x + rayStepY * offset.y;
+            horizon.x = max(horizon.x, HorizonSample(uv + offset / vec2(size), centerRay + rayOffset, center, view, baseline.x, mip));
+            horizon.y = max(horizon.y, HorizonSample(uv - offset / vec2(size), centerRay - rayOffset, center, view, baseline.y, mip));
         }
         float h0 = -acos(clamp(horizon.y, -1.0, 1.0));
         float h1 = acos(clamp(horizon.x, -1.0, 1.0));
@@ -116,19 +124,26 @@ float IntegrateGTAO(ivec2 pixel, float depth, vec3 normal)
         float arc1 = (cosNormal + 2.0 * h1 * sin(normalAngle) - cos(2.0 * h1 - normalAngle)) * 0.25;
         visibility += projectedLength * (arc0 + arc1);
     }
-    return clamp(visibility / float(gtaoParams.sliceCount), 0.0, 1.0);
+    // 有限切片的正负估计误差必须一起进入重建；提前截掉 >1 的值会使斜面偏暗。
+    // Raw 为 RG16F，无需 XeGTAO 的 UNORM 缩放编码，最终范围由降噪输出约束。
+    return max(visibility / float(gtaoParams.sliceCount), 0.0);
 }
 
 void main()
 {
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(pixel, imageSize(rawOutput)))) return;
+    ivec2 aoPixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(aoPixel, imageSize(rawOutput)))) return;
+    // 图像尺寸给出工作网格步幅；原图投影/半径不随 AO 中间图改变。
+    ivec2 inputSize = textureSize(positionInput, 0);
+    ivec2 aoSize = imageSize(rawOutput);
+    ivec2 stride = (inputSize + aoSize - 1) / aoSize;
+    ivec2 pixel = min(aoPixel * stride, inputSize - 1);
     vec4 position = texelFetch(positionInput, pixel, 0);
     vec3 normal = texelFetch(normalInput, pixel, 0).xyz;
     if (position.w <= 0.0 || dot(normal, normal) < 0.25)
     {
-        imageStore(rawOutput, pixel, vec4(1.0));
-        imageStore(edgeOutput, pixel, vec4(0.0));
+        imageStore(rawOutput, aoPixel, vec4(1.0));
+        imageStore(edgeOutput, aoPixel, vec4(0.0));
         return;
     }
     normal = normalize(normal);
@@ -140,6 +155,6 @@ void main()
     }
     else
         visibility = vec2(IntegrateGTAO(pixel, position.w, normal));
-    imageStore(rawOutput, pixel, vec4(visibility, 1.0, 1.0));
-    imageStore(edgeOutput, pixel, vec4(float(GTAOPackEdges(CalculateEdges(pixel, position.w)))));
+    imageStore(rawOutput, aoPixel, vec4(visibility, 1.0, 1.0));
+    imageStore(edgeOutput, aoPixel, vec4(float(GTAOPackEdges(CalculateEdges(pixel, position.w, stride)))));
 }

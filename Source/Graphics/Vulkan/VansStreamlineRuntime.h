@@ -56,6 +56,7 @@ namespace VansGraphics
 		VansStreamlineImageResource motionVectors;
 		VansStreamlineImageResource output;
 		VansStreamlineImageResource exposure;
+        VansStreamlineImageResource biasCurrentColorHint;
 		std::uint32_t renderWidth = 0;
 		std::uint32_t renderHeight = 0;
 		std::uint32_t outputWidth = 0;

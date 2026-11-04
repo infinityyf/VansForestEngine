@@ -12,8 +12,9 @@ layout(location = 1) in vec3 inWorldPos;
 layout(location = 2) in vec4 motionCurrentClip;
 layout(location = 3) in vec4 motionPreviousClip;
 layout(location = 4) in vec2 inHeightDetailGradient;
+layout(location = 5) in float inShadowHeightOffset;
 
 void main()
 {
-    TerrainWriteDeferred(inUV, inWorldPos, motionCurrentClip, motionPreviousClip, inHeightDetailGradient);
+    TerrainWriteDeferred(inUV, inWorldPos, motionCurrentClip, motionPreviousClip, inHeightDetailGradient, inShadowHeightOffset);
 }

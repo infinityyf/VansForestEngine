@@ -1,5 +1,7 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
+#include <cstddef>
+#include <cstdint>
 #include "VansConsole.h"
 #include <vector>
 

@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "../GI/GIProbeQueueRoot.glsl"
+layout(local_size_x=128) in;
+shared uvec4 remaining;
+shared uvec2 worldLighting;
+shared uint scratchRemaining;
+shared GIQueueCandidate prefetched[128];
+shared uint candidateIndices[128];
+shared bool regionServiced;
+bool HasWorkBudget()
+{
+    return remaining.x>0u && remaining.w>0u && scratchRemaining>0u;
+}
+bool Admit(uint candidateIndex,GIQueueCandidate candidate)
+{
+    uint rays=candidate.work.scheduling.y;
+    if(rays==0u || remaining.x==0u || rays>remaining.w || candidate.cost.x>remaining.y ||
+        candidate.cost.y>remaining.z || any(greaterThan(candidate.cost.zw,worldLighting)))return false;
+    uint region=GI_QueueRegion(candidateIndex),probe=candidate.work.scheduling.x;
+    GIProbeQueueRegion info=queueInput.value.regions[region];
+    if(info.work.w>scratchRemaining || queueWorks[nonuniformEXT(region)].header.x>=info.work.z ||
+        queueControls[nonuniformEXT(region)].values[probe].service.x==queueInput.value.frame.x)return false;
+    uint workIndex=queueWorks[nonuniformEXT(region)].header.x++;
+    queueWorks[nonuniformEXT(region)].entries[workIndex]=candidate.work;
+    queueControls[nonuniformEXT(region)].values[probe].service.x=queueInput.value.frame.x;
+    queueControls[nonuniformEXT(region)].values[probe].service.w=workIndex;
+    remaining-=uvec4(1,candidate.cost.xy,rays);worldLighting-=candidate.cost.zw;scratchRemaining-=info.work.w;
+    queueStats.regions[region].jobs.x++;
+    queueStats.regions[region].lighting.zw+=candidate.cost.xy;
+    queueStats.regions[region].reservations.xyz+=uvec3(candidate.cost.zw,info.work.w);
+    queueStats.regions[region].reservations.w+=(candidate.work.service.w&GI_QUEUE_VISIBLE)!=0u?1u:0u;
+    return true;
+}
+void main()
+{
+    uint lane=gl_LocalInvocationIndex;
+    if(lane==0u)
+    {
+        remaining=queueInput.value.limits;worldLighting=queueInput.value.worldLimits.xy;
+        scratchRemaining=queueInput.value.events.z;
+    }
+    barrier();
+    uint regionCount=queueInput.value.frame.z,frame=queueInput.value.frame.x;
+    for(uint pass=0u;pass<regionCount && HasWorkBudget();++pass)
+    {
+        uint region=(pass+frame%max(regionCount,1u))%regionCount;
+        GIProbeQueueRegion info=queueInput.value.regions[region];
+        if(lane==0u)regionServiced=false;
+        barrier();
+        for(uint first=0u;first<info.work.x && !regionServiced && HasWorkBudget();first+=128u)
+        {
+            uint ordinal=first+lane;
+            if(ordinal<info.work.x)prefetched[lane]=GI_QueueCandidate(info.shape.z+ordinal);
+            barrier();
+            if(lane==0u)
+                for(uint item=0u;item<min(128u,info.work.x-first) && HasWorkBudget();++item)
+                    if(Admit(info.shape.z+first+item,prefetched[item]))
+                    {
+                        queueStorage.cursors[region].x=(queueStorage.cursors[region].y+first+item+1u)%info.work.x;
+                        regionServiced=true;break;
+                    }
+            barrier();
+        }
+        // 所有线程退出本区域循环后，才能复用 regionServiced 和预取数组。
+        barrier();
+    }
+    // 并行读取候选，仍按原优先级顺序执行准入；耗尽预算后整组结束。
+    uint candidates=queueStats.frame.w;
+    for(uint first=0u;first<candidates && HasWorkBudget();first+=128u)
+    {
+        uint index=first+lane;
+        if(index<candidates)
+        {
+            candidateIndices[lane]=queueStorage.words[queueInput.value.storage.z+index];
+            prefetched[lane]=GI_QueueCandidate(candidateIndices[lane]);
+        }
+        barrier();
+        if(lane==0u)
+            for(uint item=0u;item<min(128u,candidates-first) && HasWorkBudget();++item)
+                Admit(candidateIndices[item],prefetched[item]);
+        barrier();
+    }
+    if(lane!=0u)return;
+    uint base=0u;
+    for(uint region=0u;region<regionCount;++region)
+    {
+        uint count=queueWorks[nonuniformEXT(region)].header.x,stride=queueWorks[nonuniformEXT(region)].header.y;
+        queueWorks[nonuniformEXT(region)].arena=uvec4(base,base*2u,frame,0);
+        queueWorks[nonuniformEXT(region)].probeCommand=uvec4(count,1,1,0);
+        queueWorks[nonuniformEXT(region)].lightingCommand=uvec4((count*stride+63u)/64u,1,1,0);
+        queueWorks[nonuniformEXT(region)].prefixCommand=uvec4(count>0u?1u:0u,1,1,0);
+        base+=count*stride;
+    }
+}

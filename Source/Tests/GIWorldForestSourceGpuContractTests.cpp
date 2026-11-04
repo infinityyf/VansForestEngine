@@ -69,8 +69,8 @@ namespace
         void Finish(Json& report)
         {
             auto& profiler=Vans::VansProfiler::Get();profiler.EndFrame();active=false;
-            const auto& frame=profiler.GetTimeline();Json stages=Json::object();
-            if(frame.frameDurationUs<=0 || frame.frameIndex==lastFrame)return;
+            const auto& frame=profiler.GetLatestGpuTimeline();Json stages=Json::object();
+            if(frame.mainWorkUs<=0 || frame.frameIndex==lastFrame)return;
             lastFrame=frame.frameIndex;
             Check(!frame.overflow && frame.droppedCpuEvents==0,"Capture profiling lost CPU events");
             for(uint32_t i=0;i<frame.eventCount;++i)

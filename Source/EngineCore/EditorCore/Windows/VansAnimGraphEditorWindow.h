@@ -1,6 +1,6 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
-#include "../../EngineAPILayer/Public/EngineDTOs.h"
+#include "../../EngineAPILayer/Public/AnimationAuthoringDTOs.h"
 #include "../../EngineAPILayer/Public/AnimationClipEventAuthoring.h"
 #include <imgui_node_editor.h>
 #include <memory>

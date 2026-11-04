@@ -94,6 +94,8 @@ enum class VansActionInstanceState : std::uint8_t
 	Ended
 };
 
+const char* VansActionInstanceStateName(VansActionInstanceState state);
+
 struct VansActionTraceEntry
 {
 	double elapsedSeconds = 0.0;

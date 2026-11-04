@@ -1,0 +1,21 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "../GI/GIProbeQueueRoot.glsl"
+layout(local_size_x=128) in;
+shared uint buckets[128];
+void main()
+{
+    uint lane=gl_LocalInvocationIndex,index=gl_GlobalInvocationID.x,bucket=256u;
+    if(index<queueInput.value.frame.w)
+    {GIQueueCandidate candidate=GI_QueueCandidate(index);if(candidate.work.scheduling.y!=0u)bucket=candidate.work.service.w&255u;}
+    buckets[lane]=bucket;
+    barrier();
+    if(bucket==256u)return;
+    uint rank=0u;for(uint i=0u;i<lane;++i)rank+=buckets[i]==bucket?1u:0u;
+    uint destination=queueStorage.words[queueInput.value.storage.w+bucket]+
+        queueStorage.words[queueInput.value.storage.y+gl_WorkGroupID.x*256u+bucket]+rank;
+    queueStorage.words[queueInput.value.storage.z+destination]=index;
+}

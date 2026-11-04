@@ -18,10 +18,16 @@ namespace Vans
     VansJobGroup::VansJobGroup(uint32_t jobCount)
         : m_Remaining(jobCount)
     {
+#if VANS_PROFILER_ENABLED
+        if (VansProfiler::Get().IsCaptureEnabled()) m_ProfileFlowId = VansCpuProfiler::AllocateIdentity();
+#endif
     }
 
     void VansJobGroup::Done()
     {
+#if VANS_PROFILER_ENABLED
+        if (m_ProfileFlowId) VansCpuProfiler::Get().RecordFlow("JobSystem::GroupDone", m_ProfileFlowId);
+#endif
         const uint32_t previous = m_Remaining.fetch_sub(1, std::memory_order_acq_rel);
         if (previous == 1)
         {
@@ -32,6 +38,12 @@ namespace Vans
 
     void VansJobGroup::Wait()
     {
+#if VANS_PROFILER_ENABLED
+        auto& cpuProfiler = VansCpuProfiler::Get();
+        auto logicalFrame = cpuProfiler.GetBoundFrameIndex();
+        const VansProfileTaskContext trace{logicalFrame, m_ProfileFlowId};
+        VansProfileTaskScope wait(trace, "JobSystem::GroupWait", true);
+#endif
         std::unique_lock<std::mutex> lock(m_Mutex);
         m_Condition.wait(lock, [this]
         {
@@ -109,11 +121,38 @@ namespace Vans
 
     void VansJobSystem::QueueJob(Job job)
     {
+        VansProfileTaskContext trace;
+#if VANS_PROFILER_ENABLED
+        trace = CaptureProfileTask();
+#endif
         {
             std::lock_guard<std::mutex> lock(m_WorkerQueueMutex);
-            m_WorkerQueue.push(job);
+            m_WorkerQueue.push_back({std::move(job), trace});
         }
         m_WorkerCondition.notify_one();
+    }
+
+    namespace
+    {
+        void ExecuteGroupedJob(const VansJobSystem::Job& job, VansJobGroup& group)
+        {
+            try
+            {
+                if (job)
+                {
+                    job();
+                }
+            }
+            catch (const std::exception& e)
+            {
+                group.SetError(e.what());
+            }
+            catch (...)
+            {
+                group.SetError("unknown worker exception");
+            }
+            group.Done();
+        }
     }
 
     std::shared_ptr<VansJobGroup> VansJobSystem::QueueJobGroup(const std::vector<Job>& jobs)
@@ -128,55 +167,57 @@ namespace Vans
         {
             for (const Job& job : jobs)
             {
-                try
-                {
-                    if (job)
-                    {
-                        job();
-                    }
-                }
-                catch (const std::exception& e)
-                {
-                    group->SetError(e.what());
-                }
-                catch (...)
-                {
-                    group->SetError("unknown worker exception");
-                }
-                group->Done();
+#if VANS_PROFILER_ENABLED
+                const auto trace = CaptureProfileTask(group->GetProfileFlowId());
+                VansProfileTaskScope task(trace);
+#endif
+                ExecuteGroupedJob(job, *group);
             }
             return group;
         }
 
+        // Prepare owned callables before publication. Workers never contend with
+        // callable copies or observe a partially constructed group.
+        std::vector<PendingJob> pending;
+        pending.reserve(jobs.size());
         for (const Job& job : jobs)
         {
-            QueueJob([job, group]()
+            VansProfileTaskContext trace;
+#if VANS_PROFILER_ENABLED
+            trace = CaptureProfileTask(group->GetProfileFlowId());
+#endif
+            pending.push_back({[job, group]()
             {
-                try
-                {
-                    if (job)
-                    {
-                        job();
-                    }
-                }
-                catch (const std::exception& e)
-                {
-                    group->SetError(e.what());
-                }
-                catch (...)
-                {
-                    group->SetError("unknown worker exception");
-                }
-                group->Done();
-            });
+                ExecuteGroupedJob(job, *group);
+            }, trace});
         }
+        {
+            std::lock_guard<std::mutex> lock(m_WorkerQueueMutex);
+            const auto previousSize = m_WorkerQueue.size();
+            try
+            {
+                for (auto& job : pending) m_WorkerQueue.push_back(std::move(job));
+            }
+            catch (...)
+            {
+                // Allocation failure must not publish work whose group was not returned.
+                while (m_WorkerQueue.size() > previousSize) m_WorkerQueue.pop_back();
+                throw;
+            }
+        }
+        if (pending.size() == 1) m_WorkerCondition.notify_one();
+        else m_WorkerCondition.notify_all();
         return group;
     }
 
     void VansJobSystem::QueueMainThreadJob(Job job)
     {
         std::lock_guard<std::mutex> lock(m_MainThreadQueueMutex);
-        m_MainThreadQueue.push(job);
+        VansProfileTaskContext trace;
+#if VANS_PROFILER_ENABLED
+        trace = CaptureProfileTask();
+#endif
+        m_MainThreadQueue.push({job, trace});
     }
 
     void VansJobSystem::ProcessMainThreadJobs()
@@ -184,7 +225,7 @@ namespace Vans
         VANS_PROFILE_SCOPE("JobSystem::ProcessMainThreadJobsInternal", Vans::ProfileCategory::JobSystem);
 
         // Copy the queue to avoid blocking for too long
-        std::queue<Job> jobsToRun;
+        std::queue<PendingJob> jobsToRun;
         {
             std::lock_guard<std::mutex> lock(m_MainThreadQueueMutex);
             if (m_MainThreadQueue.empty()) return;
@@ -193,11 +234,15 @@ namespace Vans
 
         while (!jobsToRun.empty())
         {
-            Job job = jobsToRun.front();
+            Job job = jobsToRun.front().job;
+            const auto trace = jobsToRun.front().trace;
             jobsToRun.pop();
             if (job)
             {
                 VANS_PROFILE_SCOPE("JobSystem::RunMainThreadJob", Vans::ProfileCategory::JobSystem);
+#if VANS_PROFILER_ENABLED
+                VansProfileTaskScope task(trace);
+#endif
                 job();
             }
         }
@@ -210,9 +255,10 @@ namespace Vans
         while (m_Running)
         {
             Job job;
+            VansProfileTaskContext trace;
             {
-                // 无任务的条件变量等待不属于任何一帧，不能用帧 scope 持有采样缓冲。
-                // Worker 轨道中的空白区间表示空闲；任务及依赖等待仍独立采样。
+                // 无任务的条件变量等待没有录制 scope；任务及依赖等待独立采样。
+                // 轨道空白仅表示没有已录制事件，不能据此推断 OS Idle/Running。
                 std::unique_lock<std::mutex> lock(m_WorkerQueueMutex);
                 m_WorkerCondition.wait(lock, [this] {
                     return !m_WorkerQueue.empty() || !m_Running;
@@ -226,14 +272,18 @@ namespace Vans
                 if (!m_WorkerQueue.empty())
                 {
                     VANS_PROFILE_SCOPE("JobSystem::DequeueJob", Vans::ProfileCategory::JobSystem);
-                    job = m_WorkerQueue.front();
-                    m_WorkerQueue.pop();
+                    job = std::move(m_WorkerQueue.front().job);
+                    trace = m_WorkerQueue.front().trace;
+                    m_WorkerQueue.pop_front();
                 }
             }
 
             if (job)
             {
                 VANS_PROFILE_SCOPE("JobSystem::RunJob", Vans::ProfileCategory::JobSystem);
+#if VANS_PROFILER_ENABLED
+                VansProfileTaskScope task(trace);
+#endif
                 job();
             }
         }

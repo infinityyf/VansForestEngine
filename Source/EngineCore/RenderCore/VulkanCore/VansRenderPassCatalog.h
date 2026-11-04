@@ -13,7 +13,9 @@ namespace VansGraphics
         HasHair,
 		HasDecal,
 		HasForwardOpaquePreAtmosphere,
-		HasRainPrecipitation
+		HasRainPrecipitation,
+		UsesDirectTransparency,
+		UsesUnifiedTransparency
 	};
 
 	namespace VansRenderPassNames
@@ -34,13 +36,15 @@ namespace VansGraphics
 		constexpr const char* TileLightBuild = "Tile Light Build";
 		constexpr const char* HZB = "HZB";
 		constexpr const char* PunctualShadowDebug = "Punctual Shadow Debug Preview";
+        constexpr const char* WorldShadowCache = "World Shadow Cache";
 		constexpr const char* ScreenSpaceShadow = "Screen Space Shadow";
 		constexpr const char* GTAODepth = "GTAO Depth";
         constexpr const char* GTAOMain = "GTAO Main";
 		constexpr const char* GTAODenoise = "GTAO Denoise";
 		constexpr const char* GIData = "GI Data";
 		constexpr const char* SSR = "SSR";
-		constexpr const char* RayTracing = "Ray Tracing";
+		constexpr const char* GITrace = "GI Geometry Trace";
+		constexpr const char* GIProbeUpdate = "GI Probe Update";
 		constexpr const char* AtmosphereStaticLuts = "Atmosphere Static LUTs";
 		constexpr const char* CloudShadow = "Cloud Shadow";
 		constexpr const char* AtmosphereViewLuts = "Atmosphere View LUTs";
@@ -53,13 +57,16 @@ namespace VansGraphics
 		constexpr const char* WaterCompositePreAtmosphere = "Water Composite Pre Atmosphere";
 		constexpr const char* RainPrecipitation = "Rain Precipitation";
 		constexpr const char* ForwardOpaquePreAtmosphere = "Forward Opaque Pre Atmosphere";
-		constexpr const char* AtmosphereComposite = "Atmosphere Composite";
+		constexpr const char* SceneMediaBackgroundResolve = "Scene Media Background Resolve";
 		constexpr const char* HairVisibility = "Hair Visibility";
 		constexpr const char* HairDebug = "HairDebug";
 		constexpr const char* HairDepthResolve = "Hair Depth Resolve";
 		constexpr const char* HairLighting = "Hair Lighting";
 		constexpr const char* TransparentSceneColorPrepare = "Transparent SceneColor Prepare";
 		constexpr const char* TransparentPostProcess = "Transparent PostProcess";
+        constexpr const char* TransparencyRawCapture = "Transparency Raw Capture";
+		constexpr const char* TransparencyCapture = "Transparency Capture";
+		constexpr const char* TransparencyResolve = "Transparency Resolve";
 		constexpr const char* TemporalUpscale = "Temporal Upscale";
 		constexpr const char* DisplayPostProcess = "Display PostProcess";
 		constexpr const char* RuntimeUI = "Runtime UI";

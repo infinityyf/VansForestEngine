@@ -237,7 +237,7 @@ namespace
 		}
 	}
 
-	void CollectUIReference(
+	void CollectIndexedAssetReference(
 		const VansSerializedValue& reference,
 		VansAssetType expectedType,
 		const std::string& chain,
@@ -276,7 +276,7 @@ namespace
 			return;
 		}
 		for (std::size_t index = 0; index < references->arrayItems.size(); ++index)
-			CollectUIReference(references->arrayItems[index], expectedType,
+			CollectIndexedAssetReference(references->arrayItems[index], expectedType,
 				std::string("UI.") + fieldName + "[" + std::to_string(index) + "]",
 				recordsByGuid, result);
 	}
@@ -323,7 +323,7 @@ namespace
 			const std::unordered_set<std::string> before = result.requiredAssets;
 			const VansSerializedValue* xaml = FindObjectField(memoryDocument->root, "xaml");
 			if (xaml != nullptr)
-				CollectUIReference(*xaml, VansAssetType::UIXaml,
+				CollectIndexedAssetReference(*xaml, VansAssetType::UIXaml,
 					"UI.xaml", recordsByGuid, result);
 			if (type == VansAssetType::UIScreen)
 			{
@@ -441,30 +441,6 @@ namespace
         }
     }
 
-	void CollectMaterialReference(
-		const VansSerializedValue& reference,
-		VansAssetType expectedType,
-		const std::string& chain,
-		const std::unordered_map<std::string, VansAssetRecord>& recordsByGuid,
-		VansSceneAssetDependencyBuildResult& result)
-	{
-		VansAssetGuid guid;
-		if (!TryReadAssetGuidReference(reference, guid))
-		{
-			AppendDependencyError(result, chain + " must contain exactly one valid guid");
-			return;
-		}
-		const std::string guidText = guid.ToString();
-		const auto record = recordsByGuid.find(guidText);
-		if (record == recordsByGuid.end() || record->second.state == VansAssetState::Missing ||
-			record->second.type != expectedType)
-		{
-			AppendDependencyError(result, chain + " resolves to a missing or wrong-type asset: " + guidText);
-			return;
-		}
-		InsertRequiredAsset(guidText, expectedType, result);
-	}
-
 	void CollectMaterialDependencies(
 		const VansMaterialAuthoringAsset& material,
 		const std::unordered_map<std::string, VansAssetRecord>& recordsByGuid,
@@ -493,7 +469,7 @@ namespace
 				{
 					const std::string guidText = textureGuid.ToString();
 					logTexture(slot, guidText);
-					CollectMaterialReference(texture, VansAssetType::Texture,
+					CollectIndexedAssetReference(texture, VansAssetType::Texture,
 						"Material '" + material.guid + "'.textures['" + slot + "']",
 						recordsByGuid, result);
 					if (material.materialType == "cloth")
@@ -527,7 +503,7 @@ namespace
 				{
 					const std::string guidText = textureGuid.ToString();
 					logTexture(ReadSerializedStringField(entry, "slot"), guidText);
-					CollectMaterialReference(*texture, VansAssetType::Texture,
+					CollectIndexedAssetReference(*texture, VansAssetType::Texture,
 						"Material '" + material.guid + "'.textures['" +
 						ReadSerializedStringField(entry, "slot") + "']",
 						recordsByGuid, result);
@@ -540,17 +516,17 @@ namespace
 		{
 			if (values.kind != VansSerializedValue::Kind::Object) return;
 			for (const auto& [name, reference] : values.objectFields)
-				CollectMaterialReference(reference, expectedType,
+				CollectIndexedAssetReference(reference, expectedType,
 					"Material '" + material.guid + "'." + fieldName + "['" + name + "']",
 					recordsByGuid, result);
 		};
 		if (material.shader.kind != VansSerializedValue::Kind::Null)
-			CollectMaterialReference(material.shader, VansAssetType::Shader,
+			CollectIndexedAssetReference(material.shader, VansAssetType::Shader,
 				"Material '" + material.guid + "'.shader", recordsByGuid, result);
 		collectObjectValues(material.shaderPasses, VansAssetType::Shader, "shaderPasses");
 		collectObjectValues(material.customTextures, VansAssetType::Texture, "customTextures");
 		if (const VansSerializedValue* skinProfile = FindObjectField(material.parameters, "skinProfile"))
-			CollectMaterialReference(*skinProfile, VansAssetType::SkinProfile,
+			CollectIndexedAssetReference(*skinProfile, VansAssetType::SkinProfile,
 				"Material '" + material.guid + "'.parameters.skinProfile", recordsByGuid, result);
 	}
 
@@ -1354,18 +1330,15 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 
 
 	const std::vector<VansAssetRecord> allRecords = database.All();
-	std::unordered_map<std::string, VansAssetType> assetTypesByGuid;
 	std::unordered_map<std::string, VansAssetRecord> assetRecordsByGuid;
 	for (const VansAssetRecord& record : allRecords)
 	{
-		assetTypesByGuid.emplace(record.guid.ToString(), record.type);
 		assetRecordsByGuid.emplace(record.guid.ToString(), record);
 	}
 	if (builtInAssetDatabase != nullptr)
 	{
 		for (const VansAssetRecord& record : builtInAssetDatabase->All())
 		{
-			assetTypesByGuid.emplace(record.guid.ToString(), record.type);
 			assetRecordsByGuid.emplace(record.guid.ToString(), record);
 		}
 	}
@@ -1375,8 +1348,9 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
         { result.errors.push_back("/prefabAssets must be an array of Prefab GUIDs"); return result; }
         for (const auto& reference : declared->arrayItems)
         {
-            const auto found = assetTypesByGuid.find(reference.stringValue);
-            if (reference.kind != VansSerializedValue::Kind::String || found == assetTypesByGuid.end() || found->second != VansAssetType::Prefab)
+            const auto found = assetRecordsByGuid.find(reference.stringValue);
+            if (reference.kind != VansSerializedValue::Kind::String ||
+                found == assetRecordsByGuid.end() || found->second.type != VansAssetType::Prefab)
             { result.errors.push_back("Missing or invalid dynamic Prefab asset: " + reference.stringValue); return result; }
             result.requiredAssets.insert(reference.stringValue);
         }
@@ -1388,8 +1362,12 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
     {
         std::string pending;
         for (const auto& guid : result.requiredAssets)
-            if (assetTypesByGuid[guid] == VansAssetType::Prefab && !expandedPrefabs.count(guid))
+        {
+            const auto record = assetRecordsByGuid.find(guid);
+            if (record != assetRecordsByGuid.end() && record->second.type == VansAssetType::Prefab &&
+                !expandedPrefabs.count(guid))
             { pending = guid; break; }
+        }
         if (pending.empty()) break;
         expandedPrefabs.insert(pending);
         VansAssetGuid guid; VansAssetGuid::TryParse(pending, guid);
@@ -1505,6 +1483,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 				if (resource.maskPixels) pcgPixelTextures.insert(guid);
 				else if (resource.type == VansAssetType::Model) result.requiredModels.insert(guid);
 				else if (resource.type == VansAssetType::Material) result.requiredMaterials.insert(guid);
+                else if (resource.type == VansAssetType::Texture) result.requiredTextures.insert(guid);
 			}
 		}
 	}
@@ -1830,6 +1809,28 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 	if (!result.errors.empty())
 		return result;
 
+	const auto appendTextureRequest = [&](VansSceneTextureResourceRequest& request,
+		const VansAssetMeta& meta)
+	{
+		std::string importError;
+		if (!ApplyTextureImportSettings(request, meta, importError))
+		{
+			AppendDependencyError(result, "Texture " + request.assetGuid +
+				" has invalid import settings: " + importError);
+			return;
+		}
+		request.retainRgba8Pixels =
+			rectLightEmissiveTextures.count(request.assetGuid) != 0;
+		if (request.retainRgba8Pixels && !SupportsRectLightEmissive(request))
+		{
+			AppendDependencyError(result,
+				"RectLight emissive texture " + request.assetGuid +
+				" must be a 2D, uncompressed, four-channel low8 texture");
+			return;
+		}
+		result.resourcePlan.textures.push_back(std::move(request));
+	};
+
 	for (const VansAssetRecord& record : database.All())
 	{
 		if (record.state == VansAssetState::Missing)
@@ -1949,23 +1950,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 			request.path = texturePath;
 			request.artifactPath = record.artifactPath.string();
 			request.textureType = isCubemap ? SceneTextureCube : SceneTexture2D;
-			std::string importError;
-			if (!ApplyTextureImportSettings(request, meta, importError))
-			{
-				AppendDependencyError(result, "Texture " + record.guid.ToString() +
-					" has invalid import settings: " + importError);
-				continue;
-			}
-			request.retainRgba8Pixels =
-				rectLightEmissiveTextures.count(record.guid.ToString()) != 0;
-			if (request.retainRgba8Pixels && !SupportsRectLightEmissive(request))
-			{
-				AppendDependencyError(result,
-					"RectLight emissive texture " + record.guid.ToString() +
-					" must be a 2D, uncompressed, four-channel low8 texture");
-				continue;
-			}
-			result.resourcePlan.textures.push_back(std::move(request));
+			appendTextureRequest(request, meta);
 		}
 		else if (record.type == VansAssetType::Shader)
 		{
@@ -2081,23 +2066,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 				request.path.clear();
 				request.artifactPath = record->artifactPath.string();
 				request.textureType = SceneTexture2D;
-				std::string importError;
-				if (!ApplyTextureImportSettings(request, meta, importError))
-				{
-					AppendDependencyError(result, "Texture " + record->guid.ToString() +
-						" has invalid import settings: " + importError);
-					break;
-				}
-				request.retainRgba8Pixels =
-					rectLightEmissiveTextures.count(record->guid.ToString()) != 0;
-				if (request.retainRgba8Pixels && !SupportsRectLightEmissive(request))
-				{
-					AppendDependencyError(result,
-						"RectLight emissive texture " + record->guid.ToString() +
-						" must be a 2D, uncompressed, four-channel low8 texture");
-					break;
-				}
-				result.resourcePlan.textures.push_back(std::move(request));
+				appendTextureRequest(request, meta);
 				break;
 			}
 			case VansAssetType::UIXaml:

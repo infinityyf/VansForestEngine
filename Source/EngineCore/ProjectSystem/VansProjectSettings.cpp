@@ -21,6 +21,7 @@ namespace Vans
 		m_AtmosphereQualitySettings = {};
 		m_NearMediaQualitySettings = {};
 		m_CloudShadowQualitySettings = {};
+		m_TransparencySettings = {};
 		m_MainCameraHiZCullSettings = {};
 		m_CameraLensLimits = {};
 		m_NavigationSettings = {};
@@ -163,6 +164,18 @@ namespace Vans
 		return true;
 	}
 
+	bool VansProjectSettings::SetTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error)
+	{
+		if (settings.captureBudgetMiB == 0u)
+		{
+			error = "transparency.captureBudgetMiB must be positive";
+			return false;
+		}
+		m_TransparencySettings = settings;
+		error.clear();
+		return true;
+	}
+
 	bool VansProjectSettings::ApplyRenderSettingsData(
 		const VansProjectRenderSettingsData& renderSettings,
 		std::string& error)
@@ -185,6 +198,7 @@ namespace Vans
 		candidate.m_AtmosphereQualitySettings = renderSettings.atmosphereQualitySettings;
 		candidate.m_NearMediaQualitySettings = renderSettings.nearMediaQualitySettings;
 		candidate.m_CloudShadowQualitySettings = renderSettings.cloudShadowQualitySettings;
+		if (!candidate.SetTransparencySettings(renderSettings.transparencySettings, error)) return false;
 		candidate.SetMainCameraHiZCullSettings(renderSettings.mainCameraHiZCullSettings);
 		if (!candidate.SetCameraLensLimits(renderSettings.cameraLensLimits, error))
 			return false;
@@ -216,6 +230,7 @@ namespace Vans
 		settings.atmosphereQualitySettings = m_AtmosphereQualitySettings;
 		settings.nearMediaQualitySettings = m_NearMediaQualitySettings;
 		settings.cloudShadowQualitySettings = m_CloudShadowQualitySettings;
+		settings.transparencySettings = m_TransparencySettings;
 		settings.mainCameraHiZCullSettings = m_MainCameraHiZCullSettings;
 		settings.cameraLensLimits = m_CameraLensLimits;
 		return settings;

@@ -10,6 +10,9 @@ const uint GI_FEEDBACK_SCATTER_SHIFT = 4u;
 const uint GI_FEEDBACK_PRIMARY_FAILURE_MASK = 30u;
 const uint GI_FEEDBACK_SCATTER_FAILURE_MASK = GI_FEEDBACK_PRIMARY_FAILURE_MASK << GI_FEEDBACK_SCATTER_SHIFT;
 const uint GI_FEEDBACK_PRIMARY_PUBLISHED = 512u;
+const uint GI_FEEDBACK_GEOMETRY_REUSED = 1024u;
+const uint GI_FEEDBACK_DEFERRED = 2048u;
+const uint GI_FEEDBACK_STARTUP = 4096u;
 float GI_TraceFailureDistance(uint status) { return -2.0-float(status); }
 uint GI_TraceFailureStatus(float distance) { return uint(max(-distance-2.0,0.0)); }
 // 照明阶段只写辐射有效性，不覆盖主命中。主照明和散射使用反馈的同一组位。

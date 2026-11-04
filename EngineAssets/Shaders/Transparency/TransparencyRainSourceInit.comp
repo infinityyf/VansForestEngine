@@ -1,0 +1,15 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "TransparencyRainData.glsl"
+layout(local_size_x=256) in;
+void main()
+{
+    uint pixel=(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x)*gl_WorkGroupSize.x+gl_LocalInvocationIndex;
+    if (pixel>=rainTransport.header.width*rainTransport.header.height) return;
+    if (pixel==0u) for(uint i=0u;i<VANS_TRANSPARENCY_RAIN_SOURCE_STATE_WORDS;++i)
+        transparencyMetadata[rainTransport.header.stateOffset+i]=0u;
+    transparencyMetadata[rainTransport.header.headOffset+pixel]=VANS_TRANSPARENCY_EMPTY_KEY;
+    uint base=rainTransport.header.streakKeyOffset+pixel*VANS_TRANSPARENCY_RAIN_STREAK_KEY_PAIRS;
+    transparencyFrontKeys[base]=uvec2(VANS_TRANSPARENCY_EMPTY_KEY);
+    transparencyFrontKeys[base+1u]=uvec2(0u,packHalf2x16(vec2(0.0,1.0)));
+}

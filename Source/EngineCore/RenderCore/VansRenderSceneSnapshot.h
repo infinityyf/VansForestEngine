@@ -1,4 +1,6 @@
 #pragma once
+#include "../WeatherCore/VansWind.h"
+#include "VegetationCore/VansTreeWind.h"
 #include "../TerrainCore/VansTerrainInteraction.h"
 #include "BRDFData/VansLightCookie.h"
 #include "Particles/VansParticleRenderAsset.h"
@@ -7,6 +9,8 @@
 #include "SkyLightingCore/VansSkyLightingTypes.h"
 
 #include "VansRenderBounds.h"
+#include "VansRenderBootstrapSettings.h"
+#include "VansRenderSerial.h"
 #include "VansRenderWorld.h"
 #include "VansProjectRenderPassState.h"
 #include "BRDFData/VansLightFrameTypes.h"
@@ -26,6 +30,7 @@
 #include <string>
 #include <vector>
 
+namespace VansEngine {struct VansClothPreparedMesh;}
 namespace VansGraphics
 {
 	enum class VansMainCameraCullClass : std::uint8_t
@@ -73,30 +78,35 @@ namespace VansGraphics
 		bool hasDecal = false;
 		bool hasForwardOpaquePreAtmosphere = false;
 		bool hasRainPrecipitation = false;
+		bool usesUnifiedTransparency = false;
+        bool usesResolvedTemporalSurfaces=false;
 
 		bool Any() const
 		{
 			return hasPunctualShadowJobs || hasWater || hasHair || hasDecal ||
-				hasForwardOpaquePreAtmosphere || hasRainPrecipitation;
+				hasForwardOpaquePreAtmosphere || hasRainPrecipitation || usesUnifiedTransparency;
 		}
 	};
 
-	struct VansRenderPunctualShadowCasterInput final
+	struct VansRenderShadowCasterInput final
 	{
+		static_assert(kVansRenderBootstrapSettings.cascadeCount <= 8u);
+		static constexpr std::uint8_t AllDirectionalCascades =
+			static_cast<std::uint8_t>((1u << kVansRenderBootstrapSettings.cascadeCount) - 1u);
 		VansRenderProxyHandle proxy;
 		VansRenderBounds bounds;
 		uint32_t shadowCasterMask = 0xffffffffu;
+		std::uint8_t directionalCascadeMask = AllDirectionalCascades; // Derived when the frame packet is built.
 		bool dynamic = false;
 		bool hasBounds = false;
 	};
 
-	// Main 只发布灯光与 caster 的值输入。Atlas 分配、驻留、dirty 状态、
+	// Main 只发布灯光与相机的值输入。Atlas 分配、驻留、dirty 状态、
 	// job 生成和提交确认全部由 backend-owned shadow state 处理。
 	struct VansRenderPunctualShadowFrameInput final
 	{
 		VansPunctualShadowCameraData camera;
 		std::vector<VansPunctualShadowLightInput> lights;
-		std::vector<VansRenderPunctualShadowCasterInput> casters;
 		bool prepared = false;
 
 		bool IsComplete() const
@@ -142,13 +152,27 @@ namespace VansGraphics
 	{
 		std::uint32_t animationNodeIndex = 0;
 		BoneMatricesSSBO boneMatrices{};
+        bool resetHistory = false;
 	};
 
+    struct VansRenderClothGeometry final
+    {
+        VansRenderBounds bounds;
+        glm::mat4 model{1};
+        std::shared_ptr<const VansEngine::VansClothPreparedMesh> mesh;
+        // GPU skin-cache frames publish only immutable simulation particles.
+        std::vector<glm::vec4> simulationParticles;
+        std::vector<glm::vec4> currentWorldPositions;
+        std::vector<std::uint16_t> simulatedVertices;
+    };
 	struct VansRenderClothFrameData final
 	{
-		std::uint32_t clothRuntimeIndex = 0;
-		std::uint64_t vertexVersion = 0;
-		std::vector<std::uint16_t> simulatedVertices;
+        std::string entityGuid;
+        Vans::VansGenerationHandle instance;
+        glm::mat4 model{1};
+        VansRenderFrameId historyResetFrame;
+        VansRenderBounds bounds;
+        std::shared_ptr<const VansRenderClothGeometry> geometry;
 	};
 
     struct VansRenderParticleFrameData final
@@ -246,12 +270,15 @@ namespace VansGraphics
 		VansRenderGIFrameData gi;
 		VansRenderPostProcessFrameData postProcess;
 		VansSurfaceWeatherFrameData surfaceWeather;
+		Vans::VansWindSample wind;
+        VansTreeWindFrame treeWind;
 		std::vector<VansRenderTerrainRegionUpload> terrainUploads;
 		Vans::VansTerrainInteraction terrainInteraction;
 		std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> splineFieldUpdate;
 		std::vector<std::shared_ptr<const Vans::VansPcgBatchUpdate>> vegetationUpdates;
 		VansMainCameraHiZCullSettings mainCameraHiZCullSettings;
 		std::vector<VansRenderMainCameraCullInput> mainCameraCullInputs;
+		std::vector<VansRenderShadowCasterInput> shadowCasters;
 		VansRenderPunctualShadowFrameInput punctualShadow;
 		// RenderThread 接管快照所有权后可在录制前填充 jobs；Main 发布时必须为空。
 		std::vector<VansPunctualShadowRenderJob> punctualShadowJobs;

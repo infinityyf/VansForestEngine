@@ -8,32 +8,9 @@
 
 #include "../Common/Common.glsl"
 
-struct Vertex
-{
-    f16vec3 position;
-    f16vec2 uv;
-    f16vec3 normal;
-    f16vec3 tangent;
-    f16vec3 bitangent;
-};
-
+#include "../GI/GITraceGeometry.glsl"
 layout(location = 0) rayPayloadInEXT RayTracePayload prd;
 hitAttributeEXT vec2 attribs;
-
-layout(set = 0, binding = 3, std430, scalar) buffer VertexBuffers
-{
-    Vertex vertices[];
-} vertexBuffers[];
-
-layout(set = 0, binding = 4, std430) buffer IndexBuffers
-{
-    uint indices[];
-} indexBuffers[];
-
-layout(set = 0, binding = 5, std430) buffer InstanceDataBuffer
-{
-    uint instances[];
-} instanceData;
 
 #include "../GI/GIInstanceMaterial.glsl"
 
@@ -55,41 +32,29 @@ void main()
     prd.hitDistance = gl_HitTEXT;
     prd.albedoRoughness = vec4(0.0);
     prd.emissiveRadiance = vec4(0.0);
-    if (prd.geometryOnly != 0u)
-    {
-        prd.normalHit = vec4(0.0, 0.0, 0.0, gl_HitKindEXT == gl_HitKindBackFacingTriangleEXT ? -1.0 : 1.0);
-        return;
-    }
-
     uint instanceID = gl_InstanceID;
+    bool frontFace = gl_HitKindEXT != gl_HitKindBackFacingTriangleEXT;
+    float facing = GIProbeHitFacing(instanceMaterialData.materials[instanceID], frontFace);
     uint primitiveID = gl_PrimitiveID;
 
-    uint modelIndex = instanceData.instances[instanceID];
-
-    uint indexBase = primitiveID * 3;
-    uint i0 = indexBuffers[modelIndex].indices[indexBase + 0];
-    uint i1 = indexBuffers[modelIndex].indices[indexBase + 1];
-    uint i2 = indexBuffers[modelIndex].indices[indexBase + 2];
-
-    Vertex v0 = vertexBuffers[modelIndex].vertices[i0];
-    Vertex v1 = vertexBuffers[modelIndex].vertices[i1];
-    Vertex v2 = vertexBuffers[modelIndex].vertices[i2];
-
+    uint modelIndex = giTraceInstances.instances[instanceID];
+    uvec3 triangle = GITraceTriangle(modelIndex,primitiveID);
     vec3 barycentrics = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
-
-    vec3 normal =
-        vec3(v0.normal) * barycentrics.x +
-        vec3(v1.normal) * barycentrics.y +
-        vec3(v2.normal) * barycentrics.z;
+    vec3 normal = GITraceInterpolatedAttribute(modelIndex,triangle,barycentrics,2u);
+    if(dot(normal,normal)<1e-12)
+    {
+        vec3 a=GITraceAttribute(modelIndex,triangle.x,0u);
+        vec3 b=GITraceAttribute(modelIndex,triangle.y,0u);
+        vec3 c=GITraceAttribute(modelIndex,triangle.z,0u);
+        normal=cross(b-a,c-a);
+    }
     mat3 normalMat = transpose(mat3(gl_WorldToObjectEXT));
     vec3 worldNormal = normalize(normalMat * normal);
-    bool frontFace = gl_HitKindEXT != gl_HitKindBackFacingTriangleEXT;
     if (!frontFace)
         worldNormal = -worldNormal;
 
-    // xyz is the shading normal used by hit shading; w preserves the
-    // geometric facing classification for relocation/state updates.
-    prd.normalHit = vec4(worldNormal, frontFace ? 1.0 : -1.0);
+    // xyz 保留着色法线；w 仅记录封闭不透明实体的正背面证据。
+    prd.normalHit = vec4(worldNormal, facing);
 
     // texture/material payloads are emitted one per TLAS instance.  modelIndex
     // identifies a shared BLAS and is therefore wrong whenever a mesh has more
@@ -99,10 +64,7 @@ void main()
     bool pureEmissive = (packedTextureIndex & GI_PURE_EMISSIVE_FLAG) != 0u;
     bool pbrEmissive = (packedTextureIndex & GI_PBR_EMISSIVE_FLAG) != 0u;
     bool cloth = (packedTextureIndex & GI_CLOTH_FLAG) != 0u;
-    vec2 uv =
-        vec2(v0.uv) * barycentrics.x +
-        vec2(v1.uv) * barycentrics.y +
-        vec2(v2.uv) * barycentrics.z;
+    vec2 uv = GITraceInterpolatedAttribute(modelIndex,triangle,barycentrics,1u).xy;
 
     // 非 PBR 材质在 CPU 收集阶段写入 0xFFFFFFFF。这里给中性材质兜底，
     // 避免越界访问 bindless texture array 导致 GPU device lost。

@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansProjectSettingsWindow.h"
 #include "../../EngineAPILayer/Public/INavigationEditorAPI.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
@@ -232,7 +233,7 @@ void VansProjectSettingsWindow::DrawNavigationSettings(Vans::EditorAPI::INavigat
     ImGui::EndDisabled();
     if(!m_NavigationApplyMessage.empty()) ImGui::TextWrapped("%s",m_NavigationApplyMessage.c_str());
 
-    ImGui::Separator();
+    VansGraphics::VansEditorWidgets::TaskSpacing();
     ImGui::TextUnformatted("Scene Navigation Build");
     const auto preview=api.GetNavigationBuildPreview();
     const auto* maps=Vans::FindObjectField(current.document,"maps");

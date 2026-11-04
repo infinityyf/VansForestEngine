@@ -28,7 +28,7 @@ public:
     void SetRenderAnchor(const glm::vec3& position) { m_RenderRootPosition = position; }
     void ClearParticles() { m_ParticlePool.m_AliveCount = 0; m_RootAttached = false; }
     void FillInstanceData(std::vector<VansParticleInstanceData>& outBuffer,
-        float effectAge = 0, float effectSeconds = 0) const;
+        std::vector<std::uint64_t>& identities, float effectAge = 0, float effectSeconds = 0) const;
     void FillVolumetricInstanceData(std::vector<VansVolumetricParticleInstanceData>& outBuffer) const;
     void FillRibbonData(std::vector<VansParticleRibbonStrip>& strips) const;
 private:

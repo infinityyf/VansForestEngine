@@ -197,6 +197,33 @@ bool TestGIWorldContract()
             check(glm::dot(n,GIWorldDecodeNormal(GIWorldEncodeNormal(n)))>.999f,"Packed voxel normal error");
         auto model=std::make_shared<GIWorldTemplate>();
         check(BakeGIWorldTemplate({triangle},.25f,1024,*model,error),"Template failed");
+        const auto changedRegions=[](const GIWorldSettings& settings,const std::vector<GIWorldInstance>& before,
+            const std::vector<GIWorldInstance>& after)
+        {
+            VansGIWorldBuilder oldWorld,newWorld;
+            oldWorld.Reset(settings,before,glm::vec3(0));newWorld.Reset(settings,after,glm::vec3(0));
+            const uint32_t levels=std::max(oldWorld.LevelCount(),newWorld.LevelCount());
+            return GIWorldChangedInstanceRegions(before,after,settings.voxelSize*float(1u<<(levels-1u)));
+        };
+        {
+            auto tree=std::make_shared<GIWorldTemplate>();
+            tree->voxelSize=.25f;tree->minimum={-.25f,0,-.25f};tree->maximum={.25f,2,.25f};
+            GIWorldTemplateLevel coarse;coarse.voxelSize=4;coarse.minimum={-4,0,-4};coarse.maximum={4,4,4};
+            tree->coarseLevels.push_back(coarse);
+            coarse.voxelSize=32;coarse.minimum={-32,0,-32};coarse.maximum={32,32,32};tree->coarseLevels.push_back(coarse);
+            const auto entering=MakeGIWorldInstance(tree,glm::translate(glm::mat4(1),glm::vec3(20,0,0)));
+            const GIWorldBounds room{{-1,0,-1},{1,2,1}},usedMipEdge{{16.5f,0,0},{16.5f,1,0}};
+            const GIWorldDirtyRegions local(GIWorldChangedInstanceRegions({}, {entering},4));
+            check(!local.Intersects(room),"Unused optical mip invalidated a distant stable room");
+            check(local.Intersects(usedMipEdge),"Selected optical mip extent was omitted");
+            check(GIWorldDirtyRegions(GIWorldChangedInstanceRegions({entering}, {},4)).Intersects(usedMipEdge),
+                "Source removal lost its old selected mip extent");
+            check(GIWorldDirtyRegions(GIWorldChangedInstanceRegions({}, {entering},32)).Intersects(room),
+                "A genuinely selected coarser world level was not invalidated");
+            tree->minimum.x=-8;
+            check(GIWorldDirtyRegions(GIWorldChangedInstanceRegions({}, {entering},4)).Intersects(
+                {{12.5f,0,0},{12.5f,1,0}}),"Weak fine-mip edge lost after coarse optical quantization");
+        }
         {
             auto settings=edited.world;settings.maxBricks=1024;
             using Bricks=std::map<GIWorldCell,std::array<GIWorldVoxel,512>>;
@@ -223,7 +250,7 @@ bool TestGIWorldContract()
                     if(edit%3==0)next.push_back(next.back());
                 }
                 if(edit==23)next.clear();
-                const GIWorldDirtyRegions changed(GIWorldChangedInstanceRegions(previous,next));
+                const GIWorldDirtyRegions changed(changedRegions(settings,previous,next));
                 const auto reference=rebuild(next);
                 Bricks incremental;
                 for(const auto& page:reference)
@@ -239,10 +266,10 @@ bool TestGIWorldContract()
                 previous=std::move(next);published=std::move(incremental);
             }
             check(reused>0 && updated>0 && published.empty(),"Source edit did not exercise retained, dirty and deleted pages");
-            check(GIWorldChangedInstanceRegions({near,far,near},{near,near,far}).empty(),"Reordering identical instances dirtied the field");
-            check(!GIWorldChangedInstanceRegions({near,near},{near}).empty(),"Duplicate removal lost an optical density change");
-            // 最大光学 mip 可伸出细模型边界；所有被覆盖页都必须进入失效范围。
-            const GIWorldDirtyRegions changed(GIWorldChangedInstanceRegions({}, {near}));
+            check(changedRegions(settings,{near,far,near},{near,near,far}).empty(),"Reordering identical instances dirtied the field");
+            check(!changedRegions(settings,{near,near},{near}).empty(),"Duplicate removal lost an optical density change");
+            // 实际使用的光学 mip 可伸出细模型边界；所有被覆盖页都必须进入失效范围。
+            const GIWorldDirtyRegions changed(changedRegions(settings,{}, {near}));
             for(const auto& page:rebuild({near}))check(changed.IntersectsPage(page.first,settings.voxelSize),
                 "Coarse mip extent was excluded from changed instance bounds");
             std::cout<<"GI instance edits: 24 full-rebuild oracles; reused="<<reused<<" rebuilt="<<updated<<'\n';
@@ -252,11 +279,11 @@ bool TestGIWorldContract()
             auto settings=edited.world;settings.maxBricks=1024;
             const auto instance=[&](float x){return MakeGIWorldInstance(model,glm::translate(glm::mat4(1),glm::vec3(x,0,0)));};
             const std::vector<GIWorldInstance> before{instance(-40),instance(0),instance(40)},after{instance(-42),instance(0),instance(42)};
-            const GIWorldDirtyRegions dirty(GIWorldChangedInstanceRegions(before,after));
+            const GIWorldDirtyRegions dirty(changedRegions(settings,before,after));
             check(!dirty.Intersects({glm::vec3(-2),glm::vec3(2)}),"Separated edits dirtied the unchanged middle");
-            // 最大 32 m 光学 mip 的右边界在 x=-8；恰好 8 m 仍应触发光照刷新。
-            check(!dirty.Intersects({glm::vec3(0),glm::vec3(0)},7),"Separated edits reset an unreachable middle probe");
-            check(dirty.Intersects({glm::vec3(0),glm::vec3(0)},8),"Dirty-region distance omitted a reachable coarse mip");
+            // 当前世界最粗 4 m mip 的右边界在 x=-36；未使用的 32 m mip 不应扩展到 -8。
+            check(!dirty.Intersects({glm::vec3(0),glm::vec3(0)},35),"Separated edits reset an unreachable middle probe");
+            check(dirty.Intersects({glm::vec3(0),glm::vec3(0)},36),"Dirty-region distance omitted a reachable selected mip");
             std::map<GIWorldCell,std::array<GIWorldVoxel,512>> old;
             VansGIWorldBuilder full;full.Reset(settings,before,glm::vec3(0));GIWorldBrick brick;
             while(full.BuildNext(brick))old.emplace(brick.key,brick.voxels);

@@ -1,0 +1,53 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "../Common/Common.glsl"
+#include "../GI/GIRegionCapacity.h"
+#include "../GI/GIProbeStateData.glsl"
+#include "../GI/GIProbeUpdateCommon.glsl"
+#define GI_WORK_SET 1
+#define GI_WORK_BINDING 14
+#include "../GI/GIProbeWorkData.glsl"
+layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
+layout(set=1,binding=0,std430) readonly buffer HitDistances { float distance[]; } hitDistances;
+layout(set=1,binding=1,std430) readonly buffer HitNormals { f16vec4 normal[]; } hitNormals;
+layout(set=1,binding=13,std430) readonly buffer ProbeStates { GIProbeState states[]; } probeStates[GI_MAX_REGION_COUNT];
+#define GI_LAYOUT_SET 1
+#define GI_LAYOUT_BINDING 15
+#include "../GI/GIProbeLayoutData.glsl"
+#include "../Lights/LightsData.glsl"
+#include "../GI/GIProbeDispatch.glsl"
+#include "../GI/GILightingWorkData.glsl"
+
+void main()
+{
+    uint ray=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x;
+    uint rays=giProbeWork.header.y,total=giProbeWork.header.x*rays;
+    if(ray>=total)return;
+    uint localRay=ray%rays;
+    uint directionCount=GI_WorkRayCount(ray/rays);
+    bool deferred=(giProbeWork.entries[ray/rays].scheduling.w&GI_WORK_DEFERRED)!=0u || localRay>=directionCount;
+    float t=deferred?-2.0:hitDistances.distance[GI_WorkRayOffset(ray/rays)+localRay];
+    uint key=0u;
+    if(t>=-1.5)
+    {
+        key=1u;
+        if(t>=0.0)
+        {
+            uvec4 work=giProbeWork.entries[ray/rays].scheduling;
+            ivec3 counts=ivec3(giDispatch.dispatchParams.xyz);
+            vec3 minimum=giDispatch.regionParams.xyz-vec3(counts)*giDispatch.gridParams.xyz*0.5;
+            vec3 origin=GI_LayoutProbePosition(giProbeWork.header.z,work.x,counts,minimum,giDispatch.gridParams.xyz)+
+                probeStates[nonuniformEXT(giProbeWork.header.z)].states[work.x].relocationAndConfidence.xyz;
+            vec3 position=origin+GI_ProbeRayDirection(localRay,directionCount)*t;
+            float cellSize=max(max(giDispatch.gridParams.x,max(giDispatch.gridParams.y,giDispatch.gridParams.z))*2.0,1.0);
+            uvec3 cell=floatBitsToUint(floor(position/cellSize));
+            uint bucket=GI_Hash(cell.x*73856093u^cell.y*19349663u^cell.z*83492791u)&31u;
+            uint facing=dot(vec3(hitNormals.normal[GI_WorkRayOffset(ray/rays)+localRay].xyz),uDirectionLight.direction.xyz)>0.0?1u:0u;
+            // 哈希碰撞只影响分组效果，不裁剪任何射线或有效贡献。
+            key=2u+bucket*2u+facing;
+        }
+    }
+    GI_LightingOrderStore(ray,key);
+    atomicAdd(lightingMeta[GI_LIGHTING_COUNTS_OFFSET+key],1u);
+}

@@ -2,6 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../../Common/Common.glsl"
 
+// 边缘重建参考 Intel XeGTAO（MIT，见 ../LICENSE.XeGTAO.txt）。
+// 半网格三次 3x3 后融合原尺寸双边上采样；保留 Raw，不增加纹理或 dispatch。
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 1, binding = 0) uniform sampler2D rawInput;
 layout(set = 1, binding = 1) uniform sampler2D edgeInput;
@@ -10,83 +12,158 @@ layout(set = 1, binding = 3) uniform sampler2D materialInput;
 layout(set = 1, binding = 4) uniform sampler2D positionInput;
 layout(set = 1, binding = 5, rg16f) uniform writeonly image2D result;
 
-const int filterRadius = 3;
-const int tileSize = 8 + 2 * filterRadius;
-const int tileCount = tileSize * tileSize;
-shared vec2 aoTile[tileCount];
-shared vec4 surfaceTile[tileCount];
-shared vec4 edgeTile[tileCount];
-shared uint grassTile[tileCount];
+// 8x8 半网格输出，左/上三层滤波 halo，右/下再加一层供上采样。
+const int tileSize = 15;
+shared vec2 rawTile[225];
+shared vec2 firstTile[169];
+shared vec2 secondTile[121];
+shared vec2 finalTile[81];
+shared vec4 edgeTile[225];
+shared vec3 normalTile[225];
+shared float depthTile[225];
+shared uint surfaceTile[225];
 
 int Index(ivec2 p) { return p.y * tileSize + p.x; }
 vec4 UnpackEdges(uint value)
 {
     return vec4((value >> 6) & 3u, (value >> 4) & 3u, (value >> 2) & 3u, value & 3u) / 3.0;
 }
-float Connection(ivec2 a, ivec2 b)
+
+float Compatible(int a, int b)
 {
-    vec4 ea = edgeTile[Index(a)], eb = edgeTile[Index(b)];
-    if (b.x < a.x) return ea.x * eb.y;
-    if (b.x > a.x) return ea.y * eb.x;
-    if (b.y < a.y) return ea.z * eb.w;
-    return ea.w * eb.z;
+    if (surfaceTile[a] == 0u || surfaceTile[a] != surfaceTile[b]) return 0.0;
+    // 只阻断近乎垂直/背向的硬法线；不再用 dot^8 隔离普通法线贴图细节。
+    return smoothstep(0.0, 0.25, dot(normalTile[a], normalTile[b]));
 }
+
+vec4 SurfaceConnections(ivec2 p)
+{
+    int c = Index(p);
+    return vec4(Compatible(c, Index(clamp(p + ivec2(-1, 0), ivec2(0), ivec2(14)))),
+                Compatible(c, Index(clamp(p + ivec2(1, 0), ivec2(0), ivec2(14)))),
+                Compatible(c, Index(clamp(p + ivec2(0, -1), ivec2(0), ivec2(14)))),
+                Compatible(c, Index(clamp(p + ivec2(0, 1), ivec2(0), ivec2(14)))));
+}
+
+vec2 Value(ivec2 p, int passIndex)
+{
+    if (passIndex == 0) return rawTile[Index(p)];
+    if (passIndex == 1) return firstTile[(p.y - 1) * 13 + p.x - 1];
+    return secondTile[(p.y - 2) * 11 + p.x - 2];
+}
+
+vec2 Filter(ivec2 p, int passIndex)
+{
+    vec4 e = edgeTile[Index(p)];
+    // 邻居只需要指向当前/对角的边，避免读取 tile 外的无用边。
+    ivec2 l = p + ivec2(-1, 0), r = p + ivec2(1, 0);
+    ivec2 t = p + ivec2(0, -1), b = p + ivec2(0, 1);
+    int il = Index(l), ir = Index(r), it = Index(t), ib = Index(b);
+    e *= vec4(edgeTile[il].y, edgeTile[ir].x, edgeTile[it].w, edgeTile[ib].z);
+    // 对角由两条 L 形路径共同支持；材料/硬法线隔离作用于路径的每一段。
+    float tl = 0.425 * (e.x * edgeTile[il].z + e.z * edgeTile[it].x);
+    float tr = 0.425 * (e.y * edgeTile[ir].z + e.z * edgeTile[it].y);
+    float bl = 0.425 * (e.x * edgeTile[il].w + e.w * edgeTile[ib].x);
+    float br = 0.425 * (e.y * edgeTile[ir].w + e.w * edgeTile[ib].y);
+    float centerWeight = passIndex == 2 ? 1.2 : 0.24;
+    vec2 sum = Value(p, passIndex) * centerWeight
+             + Value(l, passIndex) * e.x + Value(r, passIndex) * e.y
+             + Value(t, passIndex) * e.z + Value(b, passIndex) * e.w
+             + Value(p + ivec2(-1,-1), passIndex) * tl + Value(p + ivec2(1,-1), passIndex) * tr
+             + Value(p + ivec2(-1,1), passIndex) * bl + Value(p + ivec2(1,1), passIndex) * br;
+    return sum / (centerWeight + dot(e, vec4(1.0)) + tl + tr + bl + br);
+}
+
+// 四个 AO 样本的完整表面门控；没有相容样本时返回无遮蔽，避免轮廓污染。
+vec2 Upsample(ivec2 pixel, ivec2 base, ivec2 origin, ivec2 aoSize, ivec2 stride)
+{
+    vec4 position = texelFetch(positionInput, pixel, 0);
+    vec3 normal = texelFetch(normalInput, pixel, 0).xyz;
+    float n2 = dot(normal, normal);
+    if (position.w <= 0.0 || n2 < 0.25) return vec2(1.0);
+    normal *= inversesqrt(n2);
+    uint surface = int(round(texelFetch(materialInput, pixel, 0).z)) == MATERIAL_ID_GRASS ? 2u : 1u;
+    vec2 coordinate = vec2(pixel) / vec2(stride);
+    ivec2 low = ivec2(floor(coordinate));
+    vec2 fraction = fract(coordinate);
+    vec2 sum = vec2(0.0);float weightSum = 0.0;
+    for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 2; ++x)
+    {
+        float weight = (x == 0 ? 1.0 - fraction.x : fraction.x) *
+                       (y == 0 ? 1.0 - fraction.y : fraction.y);
+        if (weight <= 0.0) continue;
+        ivec2 samplePixel = min(low + ivec2(x, y), aoSize - 1);
+        int guide = Index(samplePixel - origin);
+        if (surfaceTile[guide] != surface) continue;
+        weight *= smoothstep(0.0, 0.25, dot(normal, normalTile[guide]));
+        weight *= exp(-abs(depthTile[guide] - position.w) / max(position.w * 0.01, 0.002));
+        ivec2 local = samplePixel - base;
+        sum += finalTile[local.y * 9 + local.x] * weight;
+        weightSum += weight;
+    }
+    return weightSum > 1e-6 ? sum / weightSum : vec2(1.0);
+}
+
 void main()
 {
-    ivec2 size = imageSize(result);
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - filterRadius;
-    int thread = int(gl_LocalInvocationID.y) * 8 + int(gl_LocalInvocationID.x);
-    for (int i = thread; i < tileCount; i += 64)
+    ivec2 size = textureSize(rawInput, 0);
+    ivec2 fullSize = imageSize(result);
+    ivec2 stride = (fullSize + size - 1) / size;
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 origin = base - 3;
+    int thread = int(gl_LocalInvocationIndex);
+    for (int i = thread; i < 225; i += 64)
     {
-        ivec2 p = clamp(tileOrigin + ivec2(i % tileSize, i / tileSize), ivec2(0), size - 1);
-        vec3 n = texelFetch(normalInput, p, 0).xyz;
-        surfaceTile[i] = vec4(n / max(length(n), 1e-6), texelFetch(positionInput, p, 0).w);
-        aoTile[i] = texelFetch(rawInput, p, 0).rg;
-        edgeTile[i] = UnpackEdges(uint(round(texelFetch(edgeInput, p, 0).r)));
-        grassTile[i] = uint(int(round(texelFetch(materialInput, p, 0).z)) == MATERIAL_ID_GRASS);
+        ivec2 p = clamp(origin + ivec2(i % 15, i / 15), ivec2(0), size - 1);
+        ivec2 fullPixel = min(p * stride, fullSize - 1);
+        vec3 n = texelFetch(normalInput, fullPixel, 0).xyz;
+        float n2 = dot(n, n);
+        normalTile[i] = n * inversesqrt(max(n2, 1e-8));
+        float depth = texelFetch(positionInput, fullPixel, 0).w;
+        depthTile[i] = depth;
+        bool valid = depth > 0.0 && n2 >= 0.25;
+        bool grass = int(round(texelFetch(materialInput, fullPixel, 0).z)) == MATERIAL_ID_GRASS;
+        surfaceTile[i] = valid ? (grass ? 2u : 1u) : 0u;
+        rawTile[i] = valid ? texelFetch(rawInput, p, 0).rg : vec2(1.0);
     }
     barrier();
-    if (any(greaterThanEqual(pixel, size))) return;
-    ivec2 center = ivec2(gl_LocalInvocationID.xy) + filterRadius;
-    int c = Index(center);
-    if (surfaceTile[c].w <= 0.0)
+    for (int i = thread; i < 225; i += 64)
     {
-        imageStore(result, pixel, vec4(1.0));
-        return;
+        ivec2 local = ivec2(i % 15, i / 15);
+        ivec2 p = clamp(origin + local, ivec2(0), size - 1);
+        edgeTile[i] = UnpackEdges(uint(round(texelFetch(edgeInput, p, 0).r))) * SurfaceConnections(local);
     }
-    vec2 sum = aoTile[c];
-    float weightSum = 1.0;
-    // 复用各象限上一行/列的连接权重，对所有最短路径取平均。
-    // 扩大到 7x7，但不再为每个样本重新遍历两条完整路径。
-    const float kernel[4] = float[](1.0, 0.88249690, 0.60653066, 0.32465247);
-    for (int sy = -1; sy <= 1; sy += 2)
-        for (int sx = -1; sx <= 1; sx += 2)
-        {
-            float previousRow[4];
-            for (int y = 0; y <= filterRadius; ++y)
-            {
-                float previous = 0.0;
-                for (int x = 0; x <= filterRadius; ++x)
-                {
-                    ivec2 samplePixel = center + ivec2(x * sx, y * sy);
-                    float edgeWeight = 1.0;
-                    if (x + y > 0)
-                    {
-                        float horizontal = x > 0 ? previous * Connection(samplePixel - ivec2(sx, 0), samplePixel) : 0.0;
-                        float vertical = y > 0 ? previousRow[x] * Connection(samplePixel - ivec2(0, sy), samplePixel) : 0.0;
-                        edgeWeight = (float(x) * horizontal + float(y) * vertical) / float(x + y);
-                    }
-                    previousRow[x] = previous = edgeWeight;
-                    if ((x == 0 && y == 0) || (x == 0 && sx > 0) || (y == 0 && sy > 0)) continue;
-                    int s = Index(samplePixel);
-                    if (surfaceTile[s].w <= 0.0 || grassTile[c] != grassTile[s]) continue;
-                    float normalWeight = pow(max(dot(surfaceTile[c].xyz, surfaceTile[s].xyz), 0.0), 8.0);
-                    float weight = kernel[x] * kernel[y] * normalWeight * edgeWeight;
-                    sum += aoTile[s] * weight;
-                    weightSum += weight;
-                }
-            }
-        }
-    imageStore(result, pixel, vec4(clamp(sum / weightSum, 0.0, 1.0), 1.0, 1.0));
+    barrier();
+    for (int i = thread; i < 169; i += 64)
+    {
+        ivec2 p = ivec2(i % 13, i / 13) + 1;
+        p = clamp(origin + p, ivec2(0), size - 1) - origin;
+        firstTile[i] = surfaceTile[Index(p)] == 0u ? vec2(1.0) : Filter(p, 0);
+    }
+    barrier();
+    for (int i = thread; i < 121; i += 64)
+    {
+        ivec2 p = ivec2(i % 11, i / 11) + 2;
+        p = clamp(origin + p, ivec2(0), size - 1) - origin;
+        secondTile[i] = surfaceTile[Index(p)] == 0u ? vec2(1.0) : Filter(p, 1);
+    }
+    barrier();
+    for (int i = thread; i < 81; i += 64)
+    {
+        ivec2 p = ivec2(i % 9, i / 9) + 3;
+        p = clamp(origin + p, ivec2(0), size - 1) - origin;
+        finalTile[i] = surfaceTile[Index(p)] == 0u ? vec2(1.0) : Filter(p, 2);
+    }
+    barrier(); // 不产生输出的末尾线程仍参与所有共享存储屏障。
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) return;
+    for (int y = 0; y < stride.y; ++y)
+    for (int x = 0; x < stride.x; ++x)
+    {
+        ivec2 fullPixel = pixel * stride + ivec2(x, y);
+        if (any(greaterThanEqual(fullPixel, fullSize))) continue;
+        vec2 visibility = Upsample(fullPixel, base, origin, size, stride);
+        imageStore(result, fullPixel, vec4(clamp(visibility, 0.0, 1.0), 1.0, 1.0));
+    }
 }

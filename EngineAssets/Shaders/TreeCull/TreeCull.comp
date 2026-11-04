@@ -6,15 +6,9 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-struct TreeInstanceGPU
-{
-    mat4 modelMatrix;
-    vec4 boundsSphere;
-    uint speciesIndex;
-    uint regionIndex;
-    uint randomSeed;
-    uint padding;
-};
+#include "../Tree/TreeInstance.glsl"
+#include "../Tree/TreeLodState.glsl"
+#include "../Tree/TreeBillboardViews.glsl"
 
 struct TreeSpeciesCullInfo
 {
@@ -46,9 +40,9 @@ layout(std430, set = 1, binding = 3) readonly buffer TreeSpeciesInfos
 
 layout(set = 1, binding = 4) uniform sampler2D hizDepth;
 
-layout(std430, set = 1, binding = 5) buffer TreeLodState
+layout(std430, set = 1, binding = 5) buffer TreeLodHistory
 {
-    uint lodStates[];
+    TreeLodState lodStates[];
 };
 
 layout(push_constant) uniform TreeCullPC
@@ -65,6 +59,8 @@ layout(push_constant) uniform TreeCullPC
     uint cullingEnabled;
     uint shadowCascadeCount;
     uint shadowViewValid;
+    float maximumRenderDistance,billboardMaximumScreenHeight,billboardRadiusRatio;
+    float renderDeltaSeconds;
 } pc;
 
 #include "../Common/VegetationCulling.glsl"
@@ -90,21 +86,44 @@ void main()
     TreeInstanceGPU inst = instances[instanceID];
     vec3 center=inst.boundsSphere.xyz;
     float radius=inst.boundsSphere.w;
-    // 按相机到树根的三维距离切换，最后一级不会再因距离被裁掉。
+    // Root distance is the quality authority; screen size protects close/tall silhouettes.
     float cameraDistance=distance(inst.modelMatrix[3].xyz,cameraPosition.xyz);
-    uint lod=min(lodStates[instanceID],pc.lodCount-1u);
+    TreeLodState state=lodStates[instanceID];
+    uint previousLod=state.quality.x;
+    uint lod=min(previousLod,pc.lodCount-1u);
     float thresholds[2]=float[2](pc.lodMidDistance,pc.lodFarDistance);
     while(lod+1u<pc.lodCount && cameraDistance>thresholds[lod]*(1.0+pc.hysteresis))++lod;
     while(lod>0u && cameraDistance<thresholds[lod-1u]*(1.0-pc.hysteresis))--lod;
-    lodStates[instanceID]=lod;
+    float staticRadius=inst.staticBoundsSphere.w*pc.billboardRadiusRatio;
+    float nearestDepth=max(abs((ViewMatrix*vec4(center,1)).z)-staticRadius,.01);
+    float screenHeight=2160.*abs(ProjectionMatrix[1][1])*staticRadius/nearestDepth;
+    if(lod==2u && screenHeight>pc.billboardMaximumScreenHeight*(1.+pc.hysteresis))lod=1u;
+    if(lod==1u && cameraDistance>pc.lodFarDistance*(1.+pc.hysteresis) &&
+       screenHeight<pc.billboardMaximumScreenHeight*(1.-pc.hysteresis))lod=2u;
+    uint previousView=state.quality.z,view=previousView;
+    if(lod==2u) {
+        vec3 delta=cameraPosition.xyz-inst.staticBoundsSphere.xyz;
+        vec3 direction=dot(delta,delta)>1.e-12?normalize(inverse(mat3(inst.modelMatrix))*delta):vec3(0,0,1);
+        view=TreeBillboardSelectView(direction,previousView);
+    }
+    bool changed=previousLod!=lod || (lod==2u && previousView!=view);
+    state.temporal.x=state.temporal.y<=0. || changed?TreeLodTransitionSeconds:max(0.,state.temporal.x-max(pc.renderDeltaSeconds,0.));
+    state.temporal.y=1.;state.quality=uvec4(lod,previousLod,view,previousView);
+    lodStates[instanceID]=state;
+    if(pc.cullingEnabled!=0u && pc.maximumRenderDistance>0. && cameraDistance>pc.maximumRenderDistance)return;
+    vec4 mainSphere=lod==0u?inst.boundsSphere:inst.staticBoundsSphere;
+    center=mainSphere.xyz;radius=mainSphere.w;
     // 每级阴影独立保留视野外投影者，并使用不高于主画面的网格精度。
-    uint shadowLod=min(lod+1u,pc.lodCount-1u);
+    // LOD0 shadows share its wind pose; all farther casters use static LOD1.
+    // The terminal camera-facing plane must never be used as sun-caster geometry.
+    uint shadowLod=min(lod,1u);
+    vec4 shadowSphere=shadowLod==0u?inst.boundsSphere:inst.staticBoundsSphere;
     if(pc.shadowCascadeCount>0u &&
        distance(inst.modelMatrix[3].xz,cameraPosition.xz)<=pc.shadowDistance) {
         TreeSpeciesCullInfo shadowInfo=speciesInfos[shadowLod];
         for(uint cascade=0u;cascade<pc.shadowCascadeCount;++cascade) {
             if(pc.cullingEnabled!=0u && pc.shadowViewValid!=0u &&
-               !sphereIntersectsClipFrustum(uDirectionLight.shadowMatrix[cascade], center, radius))
+               !sphereIntersectsClipFrustum(uDirectionLight.shadowMatrix[cascade], shadowSphere.xyz, shadowSphere.w))
                 continue;
             uint shadowSlot=atomicAdd(visibleCounts[(cascade+1u)*pc.lodCount+shadowLod],1u);
             if(shadowSlot<shadowInfo.maxCount)

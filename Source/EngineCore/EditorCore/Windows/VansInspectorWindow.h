@@ -4,12 +4,17 @@
 
 #include <memory>
 
+namespace Vans::EditorAPI
+{
+class IAudioEditorAPI;
+}
+
 namespace VansGraphics
 {
 class VansInspectorWindow final : public VansBaseWindowComponent
 {
 public:
-    VansInspectorWindow();
+    explicit VansInspectorWindow(Vans::EditorAPI::IAudioEditorAPI& audioAPI);
     ~VansInspectorWindow() override;
 
 private:

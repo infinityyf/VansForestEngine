@@ -6,13 +6,7 @@
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 1, binding = 0, rgba16f) uniform readonly image3D localMediaCurrent;
 layout(set = 1, binding = 1) uniform sampler3D localMediaHistory;
-layout(set = 1, binding = 2) uniform LocalMediaParams
-{
-    vec4 depthRangeAndGrid;
-    vec4 sliceHistoryAndVolumeCount;
-    vec4 localFogTileGridAndLimits;
-    vec4 lightTransmittance;
-} uLocal;
+#include "NearMediaParams.glsl"
 layout(set = 1, binding = 12, rgba16f) uniform writeonly image3D localMediaResolved;
 
 #if VANS_NEAR_MEDIA_WITH_PARTICLE_REACTIVE_HISTORY

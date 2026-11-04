@@ -1,6 +1,8 @@
 #pragma once
 
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/EngineDTOs.h"
+#include <cstdint>
 
 #include <memory>
 #include <array>
@@ -51,7 +53,11 @@ namespace VansGraphics
 		void DrawSessionControls(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		void DrawParameters(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		void DrawGraphSetsAndSlots(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
-		bool DrawTransformIKEditor(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
+		void DrawTransformIKEditor(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
+		void DrawGoalFields(int id, Vans::EditorAPI::AnimationGoalDefinitionDTO& goal);
+		void DrawIKGraphEditor(Vans::EditorAPI::IEngineEditorAPI& api);
+		void DrawPreviewHistory(Vans::EditorAPI::IEngineEditorAPI& api);
+		std::size_t m_SelectedBinding = 0;
 		bool ApplyAnimatorWorkingCopy(Vans::EditorAPI::IEngineEditorAPI& editorAPI, bool recordEdit);
 		bool ApplyRigWorkingCopy(Vans::EditorAPI::IEngineEditorAPI& api,
 			const Vans::EditorAPI::AnimationRigDocumentDTO& document);
@@ -63,7 +69,7 @@ namespace VansGraphics
 			Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		bool SaveAnimationSetup(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
 		void ReloadSceneTargetEdits(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
-		void DrawSocketAndAttachmentEditor(Vans::EditorAPI::IEngineEditorAPI& editorAPI, bool inlineAnchorVisible);
+		void DrawSocketAndAttachmentEditor(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
 		void DrawSocketTransform(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		bool DrawAttachmentPoseEditor(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		void DrawAttachmentTransform(Vans::EditorAPI::IEngineEditorAPI& editorAPI, bool showPose);

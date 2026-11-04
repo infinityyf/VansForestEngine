@@ -1,4 +1,7 @@
+#include "../VansEditorWidgets.h"
+#include "../VansEditorTheme.h"
 #include "VansScriptorWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IProjectEditorAPI.h"
 #include "../../AssetCore/Storage/VansFileStorage.h"
@@ -107,13 +110,14 @@ void VansGraphics::VansScriptorWindow::DrawScriptorContents(
     if (m_NeedsRefresh)
         RefreshFileList();
 
-    ImGui::Separator();
+    VansGraphics::VansEditorWidgets::TaskSpacing();
 
     // ---- Left: file list  ---- Right: preview ----
-    float listWidth = 220.0f;
+    const float listWidth = std::min(220.0f * VansEditorTheme::ContentScale(),
+        ImGui::GetContentRegionAvail().x * 0.35f);
 
     // File list panel
-    ImGui::BeginChild("ScriptList", ImVec2(listWidth, 0), true);
+    ImGui::BeginChild("ScriptList", ImVec2(listWidth, 0), false);
     for (size_t i = 0; i < m_LuaFiles.size(); ++i)
     {
         const auto& path = m_LuaFiles[i];
@@ -144,7 +148,8 @@ void VansGraphics::VansScriptorWindow::DrawScriptorContents(
     ImGui::SameLine();
 
     // Editor panel ?editable text view of the selected file
-    ImGui::BeginChild("ScriptEditor", ImVec2(0, 0), true);
+    ImGui::PushFont(VansEditorTheme::Font(VansEditorFont::Monospace));
+    ImGui::BeginChild("ScriptEditor", ImVec2(0, 0), false);
 
     // Ctrl+Scroll wheel to adjust font scale while hovering the editor
     if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows))
@@ -173,13 +178,13 @@ void VansGraphics::VansScriptorWindow::DrawScriptorContents(
         // Filename header (show * if dirty)
         std::string header = m_SelectedScript.filename().string();
         if (m_Dirty) header += " *";
-        ImGui::TextColored(ImVec4(0.5f, 0.8f, 1.0f, 1.0f), "%s", header.c_str());
+        ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "%s", header.c_str());
 
         // Ctrl+S shortcut
         if (m_Dirty && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S))
             SaveCurrentFile(scriptLifecycleAPI);
 
-        ImGui::Separator();
+        VansGraphics::VansEditorWidgets::TaskSpacing();
 
         // Reserve space at the bottom for the Save/Revert bar
         float bottomBarHeight = ImGui::GetFrameHeightWithSpacing() + 4.0f;
@@ -187,18 +192,16 @@ void VansGraphics::VansScriptorWindow::DrawScriptorContents(
         avail.y -= bottomBarHeight;
 
         // Editable text area
-        if (ImGui::InputTextMultiline("##source", &m_EditBuffer[0], EDIT_BUF_SIZE,
+        ImGui::InputTextMultiline("##source", &m_EditBuffer[0], EDIT_BUF_SIZE,
             avail, ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackEdit,
             [](ImGuiInputTextCallbackData* data) -> int {
                 auto* self = static_cast<VansScriptorWindow*>(data->UserData);
                 self->m_Dirty = true;
                 return 0;
-            }, this))
-        {
-        }
+            }, this);
 
         // Bottom bar: Save / Revert
-        ImGui::Separator();
+        ImGui::Spacing();
         if (m_Dirty)
         {
             if (ImGui::Button("Save"))
@@ -220,6 +223,7 @@ void VansGraphics::VansScriptorWindow::DrawScriptorContents(
     // Reset font scale before ending the child so it doesn't leak
     ImGui::SetWindowFontScale(1.0f);
     ImGui::EndChild();
+    ImGui::PopFont();
 
     ImGui::End();
 }

@@ -28,20 +28,6 @@ std::optional<std::string> ReadOptionalStringField(const VansSerializedValue& ob
 		: std::nullopt;
 }
 
-std::optional<std::string> ReadOptionalAssetReferenceField(const VansSerializedValue& object, const char* key)
-{
-	const VansSerializedValue* found = FindObjectField(object, key);
-	if (!found)
-		return std::nullopt;
-	if (found->kind == VansSerializedValue::Kind::Object)
-	{
-		const std::string guid = ReadSerializedStringField(*found, "guid");
-		if (!guid.empty())
-			return guid;
-	}
-	return std::nullopt;
-}
-
 std::optional<float> ReadOptionalFloatField(const VansSerializedValue& object, const char* key)
 {
 	const VansSerializedValue* found = FindObjectField(object, key);
@@ -82,28 +68,6 @@ std::optional<std::array<float, 3>> ReadOptionalFloat3Field(
 	};
 }
 
-std::vector<VansSceneClothCollisionSphereConfig> ReadCollisionSpheres(
-	const VansSerializedValue& clothNode)
-{
-	std::vector<VansSceneClothCollisionSphereConfig> result;
-	const VansSerializedValue* found = ReadArrayField(clothNode, "collisionSpheres");
-	if (!found)
-		return result;
-
-	result.reserve(found->arrayItems.size());
-	for (const VansSerializedValue& sphere : found->arrayItems)
-	{
-		if (sphere.kind != VansSerializedValue::Kind::Object)
-			continue;
-
-		VansSceneClothCollisionSphereConfig config;
-		config.objectRef = ReadOptionalStringField(sphere, "objectRef").value_or("");
-		config.radius = ReadOptionalFloatField(sphere, "radius");
-		result.push_back(config);
-	}
-	return result;
-}
-
 std::optional<VansScenePhysicsMaterialConfig> ReadMaterial(const VansSerializedValue& physicsNode)
 {
 	const VansSerializedValue* material = ReadObjectField(physicsNode, "material");
@@ -141,8 +105,6 @@ VansScenePhysicsComponentsConfig VansScenePhysicsComponentReader::ReadComponents
 
 	if (const VansSerializedValue* physicsNode = ReadObjectField(components, "physics"))
 		config.physics = ReadPhysicsNode(*physicsNode);
-	if (const VansSerializedValue* clothNode = ReadObjectField(components, "cloth"))
-		config.cloth = ReadClothNode(*clothNode);
 	if (const VansSerializedValue* characterController = ReadObjectField(components, "charController"))
 		config.characterController = ReadCharacterController(*characterController);
 	return config;
@@ -154,11 +116,6 @@ VansScenePhysicsComponentsConfig VansScenePhysicsComponentReader::ReadAuthoringC
 	VansScenePhysicsComponentsConfig config;
 	if (const VansSerializedValue* physics = FindAuthoringComponent(entity, "Physics"))
 		config.physics = ReadAuthoringPhysicsComponent(*physics);
-	if (const VansSerializedValue* cloth = FindAuthoringComponent(entity, "Cloth"))
-	{
-		if (const VansSerializedValue* data = ReadObjectField(*cloth, "data"))
-			config.cloth = ReadClothNode(*data);
-	}
 	if (const VansSerializedValue* controller = FindAuthoringComponent(entity, "CharacterController"))
 	{
 		if (const VansSerializedValue* data = ReadObjectField(*controller, "data"))
@@ -200,23 +157,11 @@ VansScenePhysicsNodeConfig VansScenePhysicsComponentReader::ReadPhysicsNode(
 	config.capsuleHalfHeight = ReadOptionalFloatField(physicsNode, "capsuleHalfHeight");
 	config.layer = ReadOptionalStringField(physicsNode, "layer");
 	config.isTrigger = ReadOptionalBoolField(physicsNode, "isTrigger");
+	config.secondaryMotionProxy = ReadOptionalBoolField(physicsNode, "secondaryMotionProxy");
 	config.canCharacterStepUp = ReadOptionalBoolField(physicsNode, "canCharacterStepUp");
 	config.hitRegion = ReadOptionalStringField(physicsNode, "hitRegion");
 	config.mesh = ReadOptionalStringField(physicsNode, "mesh");
 	config.name = ReadOptionalStringField(physicsNode, "name");
-	return config;
-}
-
-VansSceneClothNodeConfig VansScenePhysicsComponentReader::ReadClothNode(
-	const VansSerializedValue& clothNode)
-{
-	VansSceneClothNodeConfig config;
-	if (clothNode.kind != VansSerializedValue::Kind::Object)
-		return config;
-
-	config.profileGuid = ReadOptionalAssetReferenceField(clothNode, "profile");
-	config.physicsAttachOffsetY = ReadOptionalFloatField(clothNode, "physicsAttachOffsetY");
-	config.collisionSpheres = ReadCollisionSpheres(clothNode);
 	return config;
 }
 

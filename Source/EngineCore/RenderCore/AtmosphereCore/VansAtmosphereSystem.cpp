@@ -6,7 +6,6 @@
 #include "../VansScene.h"
 #include "../VansShaderManager.h"
 #include "../VulkanCore/VansDescriptorSetLayouts.h"
-#include "../VulkanCore/VansRenderPass.h"
 #include "../VulkanCore/VansShader.h"
 #include "../VulkanCore/VansVKCommandBuffer.h"
 #include "../VulkanCore/VansVKDescriptorManager.h"
@@ -123,9 +122,8 @@ bool VansAtmosphereSystem::Initialize(
 	m_MultiScatteringShader = VansShaderManager::Get().FindComputeShader("AtmosphereMultiScattering");
 	m_SkyViewShader = VansShaderManager::Get().FindComputeShader("AtmosphereSkyView");
 	m_AerialPerspectiveShader = VansShaderManager::Get().FindComputeShader("AtmosphereAerialPerspective");
-	m_CompositeShader = VansShaderManager::Get().FindComputeShader("AtmosphereComposite");
 	if (!m_TransmittanceShader || !m_MultiScatteringShader || !m_SkyViewShader ||
-		!m_AerialPerspectiveShader || !m_CompositeShader)
+		!m_AerialPerspectiveShader)
 	{
 		VANS_LOG_ERROR("[Atmosphere] Required compute shaders are not registered");
 		Shutdown();
@@ -317,7 +315,6 @@ bool VansAtmosphereSystem::CreateDescriptorResources()
 		return false;
 	std::copy(sets.begin(), sets.end(), m_PassSets.begin());
 
-	auto* renderPasses = VansRenderPassManager::GetInstance();
 	descriptors->BeginDescriptorUpdate();
 	for (VkDescriptorSet passSet : m_PassSets)
 	{
@@ -331,81 +328,25 @@ bool VansAtmosphereSystem::CreateDescriptorResources()
 		{{ m_AerialScattering.GetSampler(), m_AerialScattering.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
 	descriptors->WriteImageDescriptor(passSet, ATMOSPHERE_BINDING_AERIAL_OPTICAL_DEPTH, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 		{{ m_AerialOpticalDepth.GetSampler(), m_AerialOpticalDepth.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-	descriptors->WriteImageDescriptor(passSet, ATMOSPHERE_BINDING_SCENE_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ renderPasses->GetDepth(0).GetSampler(),
-		   renderPasses->GetDepth(0).GetImageView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }});
-	descriptors->WriteImageDescriptor(passSet, ATMOSPHERE_BINDING_SCENE_COLOR_OUTPUT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-		{{ renderPasses->GetColor().GetSampler(),
-		   renderPasses->GetColor().GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-	descriptors->WriteImageDescriptor(passSet, ATMOSPHERE_BINDING_WATER_NORMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ renderPasses->GetWaterGBufNormal().GetSampler(),
-		   renderPasses->GetWaterGBufNormal().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
-	descriptors->WriteImageDescriptor(passSet, ATMOSPHERE_BINDING_WATER_POSITION_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ renderPasses->GetWaterGBufLinearDepth().GetSampler(),
-		   renderPasses->GetWaterGBufLinearDepth().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
 	descriptors->WriteImageDescriptor(passSet, ATMOSPHERE_BINDING_AERIAL_CLEAR_SCATTERING_OUTPUT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-		{{ m_AerialClearScattering.GetSampler(), m_AerialClearScattering.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-	descriptors->WriteImageDescriptor(passSet, ATMOSPHERE_BINDING_AERIAL_CLEAR_SCATTERING_INPUT, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{{ m_AerialClearScattering.GetSampler(), m_AerialClearScattering.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
 	}
 	descriptors->CommitDescriptorUpdates();
-	m_SceneDepthTargetSlots.fill(0u);
-	m_SceneDepthTargetGenerations.fill(renderPasses->GetGBufferFrameTargetGeneration());
-	RefreshRawOpaqueSceneColorDescriptors();
 	return true;
 }
 
 bool VansAtmosphereSystem::SelectFrameGlobalDescriptorSet(
-	VkDescriptorSet globalSet, std::uint32_t frameSlot,
-	std::uint32_t gbufferTargetSlot)
+    VkDescriptorSet globalSet, std::uint32_t frameSlot)
 {
-	auto* renderPasses = VansRenderPassManager::GetInstance();
-	if (!m_Initialized || globalSet == VK_NULL_HANDLE || renderPasses == nullptr ||
-		frameSlot >= m_PassSets.size() ||
-		gbufferTargetSlot >= renderPasses->GetGBufferFrameTargetCount())
-		return false;
-	const std::uint64_t targetGeneration = renderPasses->GetGBufferFrameTargetGeneration();
-	if (m_SceneDepthTargetSlots[frameSlot] != gbufferTargetSlot ||
-		m_SceneDepthTargetGenerations[frameSlot] != targetGeneration)
-	{
-		auto* descriptors = VansVKDescriptorManager::GetInstance();
-		if (descriptors == nullptr)
-			return false;
-		VansVKImage& depth = renderPasses->GetDepth(gbufferTargetSlot);
-		descriptors->BeginDescriptorUpdate();
-		descriptors->WriteImageDescriptor(m_PassSets[frameSlot],
-			ATMOSPHERE_BINDING_SCENE_DEPTH,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ depth.GetSampler(), depth.GetImageView(),
-				VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }});
-		descriptors->CommitDescriptorUpdates();
-		m_SceneDepthTargetSlots[frameSlot] = gbufferTargetSlot;
-		m_SceneDepthTargetGenerations[frameSlot] = targetGeneration;
-	}
-	m_GlobalSet = globalSet;
-	m_FrameResourceSlot = frameSlot;
-	return true;
+    if (!m_Initialized || globalSet == VK_NULL_HANDLE || frameSlot >= m_PassSets.size()) return false;
+    m_GlobalSet = globalSet;
+    m_FrameResourceSlot = frameSlot;
+    return true;
 }
 
-void VansAtmosphereSystem::RefreshRawOpaqueSceneColorDescriptors()
+VkDescriptorImageInfo VansAtmosphereSystem::GetClearAerialScatteringDescriptor()
 {
-	auto* renderPasses = VansRenderPassManager::GetInstance();
-	if (renderPasses == nullptr || renderPasses->GetRawOpaqueSceneColorTargetCount() == 0)
-		return;
-	auto* descriptors = VansVKDescriptorManager::GetInstance();
-	descriptors->BeginDescriptorUpdate();
-	for (std::uint32_t slot = 0; slot < m_PassSets.size(); ++slot)
-	{
-		if (m_PassSets[slot] == VK_NULL_HANDLE)
-			continue;
-		VansVKImage& image = renderPasses->GetRawOpaqueSceneColor(
-			std::min(slot, renderPasses->GetRawOpaqueSceneColorTargetCount() - 1u));
-		descriptors->WriteImageDescriptor(m_PassSets[slot],
-			ATMOSPHERE_BINDING_RAW_OPAQUE_SCENE_COLOR,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
-	}
-	descriptors->CommitDescriptorUpdates();
+    return { m_AerialClearScattering.GetSampler(), m_AerialClearScattering.GetImageView(), VK_IMAGE_LAYOUT_GENERAL };
 }
 
 void VansAtmosphereSystem::BindGlobalDescriptors(
@@ -703,7 +644,6 @@ void VansAtmosphereSystem::DiscardRecordedFrame()
 	m_MultiScatteringReady = false;
 	m_SkyViewReady = false;
 	m_AerialReady = false;
-	m_FinalColorReady = false;
 }
 
 void VansAtmosphereSystem::RecordViewLutUpdates(
@@ -742,56 +682,6 @@ void VansAtmosphereSystem::RecordViewLutUpdates(
 	m_AerialReady = true;
 }
 
-void VansAtmosphereSystem::RecordComposite(VansVKCommandBuffer& commandBuffer)
-{
-	if (!m_Initialized || !m_AerialReady || m_GlobalSet == VK_NULL_HANDLE)
-		return;
-	auto* renderPasses = VansRenderPassManager::GetInstance();
-	VansVKImage& color = renderPasses->GetColor();
-	VkImageMemoryBarrier toGeneral{};
-	toGeneral.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-	toGeneral.srcAccessMask = m_FinalColorReady
-		? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0;
-	toGeneral.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-	// The previous frame leaves SceneColor in its idle GENERAL layout. Preserve
-	// that layout at the next composite instead of assuming the last sampled layout.
-	toGeneral.oldLayout = m_FinalColorReady
-		? color.GetImageLayout() : VK_IMAGE_LAYOUT_UNDEFINED;
-	toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	toGeneral.image = color.GetImage();
-	toGeneral.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-	commandBuffer.PipelineBarrier(
-		m_FinalColorReady
-			? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
-			: VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		{}, {}, { toGeneral });
-	color.SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);
-
-	commandBuffer.EnsureComputeShader(
-		*m_CompositeShader,
-		{ m_Scene->GetGlobalDescriptorSetLayout(), m_PassLayout });
-	commandBuffer.DispatchCompute(
-		*m_CompositeShader,
-		DivideRoundUp(m_RenderWidth, 8u),
-		DivideRoundUp(m_RenderHeight, 8u), 1u,
-		{ m_GlobalSet, m_PassSets.at(m_FrameResourceSlot) });
-
-	VkImageMemoryBarrier toSample = toGeneral;
-	toSample.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-	toSample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-	toSample.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-	toSample.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	commandBuffer.PipelineBarrier(
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-		{}, {}, { toSample });
-	color.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	m_FinalColorReady = true;
-}
-
 bool VansAtmosphereSystem::ReinitializeViewResources(
 	const VansAtmosphereQualityConfig& quality,
 	std::uint32_t renderWidth,
@@ -813,7 +703,6 @@ bool VansAtmosphereSystem::ReinitializeViewResources(
 	m_StaticLutsDirty = true;
 	m_SkyViewReady = false;
 	m_AerialReady = false;
-	m_FinalColorReady = false;
 	return true;
 }
 
@@ -839,8 +728,6 @@ void VansAtmosphereSystem::DestroyDescriptorResources()
 		descriptors->DestroyDescriptorSet(sets);
 		m_PassSets.fill(VK_NULL_HANDLE);
 	}
-	m_SceneDepthTargetSlots.fill(0u);
-	m_SceneDepthTargetGenerations.fill(0u);
 	if (m_PassLayout != VK_NULL_HANDLE)
 	{
 		descriptors->ReleaseDescriptorSetLayout(m_PassLayout);
@@ -874,7 +761,6 @@ void VansAtmosphereSystem::Shutdown()
 	m_TransmittanceReady = false;
 	m_MultiScatteringReady = false;
 	m_HasUploadedStaticParams = false;
-	m_FinalColorReady = false;
 	m_GlobalSet = VK_NULL_HANDLE;
 	m_Device = nullptr;
 	m_Scene = nullptr;

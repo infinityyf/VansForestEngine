@@ -50,6 +50,8 @@ namespace Vans
 		void InitializeGroundVelocity();
 
 		void SetIntent(const VansCharacterMotionIntent& intent);
+		// 释放自动运动意图及尚未消费的帧计划；后续 SetIntent 可恢复自动解析。
+		void ClearIntent();
 		void SetDynamics(const VansCharacterAccelerationModel& model)
 		{
 			if (m_Intent.accelerationModel) m_Intent.accelerationModel = model;

@@ -25,8 +25,10 @@ layout(location = 2) out vec4 outGBuffer1;  // .x = subsurface amount, .y = ao, 
 layout(location = 3) out vec4 outGBuffer2;  // .xyz = world pos, .w = -linearDepth
 layout(location = 4) out vec2 outMotionVector;
 
+layout(location=5) out float outTreeLocalVisibility;
 void main()
 {
+    outTreeLocalVisibility=1.0;
     VansDrawData drawData = VansGetDrawData();
     int mi = nonuniformEXT(drawData.materialIndex);
     MaterialPayload mat = materialDataBuffer.materials[mi];

@@ -17,10 +17,9 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     const VkDeviceSize bytes = 16 + VkDeviceSize(width) * height * sizeof(VansGIReceiverVisibility::Record);
     if (!command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
         throw std::runtime_error("Failed to begin GI receiver visibility initialization");
-    for (auto* buffer : {&receiver.current, &receiver.history, &receiver.world, &receiver.bias})
+    for (auto* buffer : {&receiver.current, &receiver.history, &receiver.bias})
     {
-        const VkDeviceSize allocation = buffer == &receiver.bias ? 16 + VkDeviceSize(width) * height * 32 :
-            (buffer == &receiver.world ? VansGIReceiverVisibility::WorldBytes : bytes);
+        const VkDeviceSize allocation = buffer == &receiver.bias ? 16 + VkDeviceSize(width) * height * 32 : bytes;
         if (!buffer->CreatVulkanBuffer(logicalDevice, allocation, VK_FORMAT_R32_UINT, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
             throw std::runtime_error("Failed to allocate GI receiver visibility history");
         command.FillBuffer(buffer->GetNativeBuffer(), 0, allocation, 0u);
@@ -39,28 +38,27 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     if (!receiver.work.CreatVulkanBuffer(logicalDevice, VansGIReceiverVisibility::WorkBytes, VK_FORMAT_R32_UINT,
         usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) throw std::runtime_error("Failed to allocate GI receiver visibility work");
     if (!receiver.anchors.CreatVulkanBuffer(logicalDevice, VkDeviceSize(width) * height * 4, VK_FORMAT_R32_UINT,
-        usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
-        !receiver.worldClaims.CreatVulkanBuffer(logicalDevice, VkDeviceSize(VansGIReceiverVisibility::WorldCapacity) * 4,
-            VK_FORMAT_R32_UINT, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
         throw std::runtime_error("Failed to allocate GI receiver visibility cache indices");
     const VkShaderStageFlags stages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR;
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     for (uint32_t i = 0; i < 4; ++i) bindings.push_back({i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr});
     bindings.push_back({4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stages, nullptr});
-    for (uint32_t i : {6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u})
+    bindings.push_back({16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, stages, nullptr});
+    for (uint32_t i : {6u, 7u, 8u, 9u, 10u, 11u, 12u, 15u})
         bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (i == 7u || i == 8u) ? kGIMaximumRegionCount : 1u, stages, nullptr});
 	if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(
 		bindings, receiver.layout, receiver.sets, VansCommandRecordingConfig::MaximumFramesInFlight))
         throw std::runtime_error("Failed to create GI receiver visibility descriptors");
     receiver.prepareShader = VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityPrepare");
     receiver.reprojectShader = VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityReproject");
-    receiver.worldShader = VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityWorldCache");
-    if (!receiver.prepareShader || !receiver.reprojectShader || !receiver.worldShader)
+    receiver.invalidateShader = VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityInvalidate");
+    if (!receiver.prepareShader || !receiver.reprojectShader || !receiver.invalidateShader)
         throw std::runtime_error("GI receiver visibility shaders are unavailable");
     receiver.state.frame = 0;
     receiver.enabled = std::getenv("FOREST_DISABLE_GI_RECEIVER_VISIBILITY") == nullptr;
     VANS_LOG("[GIReceiverVisibility] cache=" << width << "x" << height << ", rayBudget=" << VansGIReceiverVisibility::RayBudget
-        << ", historyBytes=" << bytes * 2 << ", worldBytes=" << VansGIReceiverVisibility::WorldBytes
+        << ", historyBytes=" << bytes * 2
         << ", anchorBytes=" << receiver.anchors.GetBufferSize() << ", enabled=" << receiver.enabled);
     RefreshMemory();
 }
@@ -70,7 +68,7 @@ void VansGraphics::VansVKGIReceiverVisibility::Destroy(VkDevice device)
     auto* descriptors = VansVKDescriptorManager::GetInstance();
     descriptors->DestroyDescriptorSet(sets);
     descriptors->ReleaseDescriptorSetLayout(layout);
-    for (auto* buffer : {&bias, &current, &history, &work, &anchors, &world, &worldClaims})
+    for (auto* buffer : {&bias, &current, &history, &work, &anchors})
         buffer->DestroyVulkanBuffer(device);
     state.frame = 0;
     RefreshMemory();
@@ -81,7 +79,7 @@ void VansGraphics::VansVKGIReceiverVisibility::RefreshMemory() const
 {
     if (!m_MemoryPublication) return;
     VansGIMemoryUsage usage;
-    for (const auto* buffer : {&bias, &current, &history, &work, &anchors, &world, &worldClaims})
+    for (const auto* buffer : {&bias, &current, &history, &work, &anchors})
     {
         usage.bufferCapacityBytes += buffer->GetBufferSize();
         usage.bufferAllocationBytes += buffer->GetAllocationSize();

@@ -1549,6 +1549,22 @@ bool AppendAuthoringEntityToContentPlan(
 	objectConfig.multiMeshRoot = ReadAuthoringMultiMeshRootComponent(entity);
 	objectConfig.lodGroup = ReadAuthoringLodGroupComponent(entity);
 	objectConfig.physicsComponents = VansScenePhysicsComponentReader::ReadAuthoringComponents(entity);
+    if (const auto* cloth = FindComponent(entity, "Cloth"))
+    {
+        const auto* data = FindSerializedObjectField(*cloth, "data");
+        VansSceneClothConfig config;
+        if (!data || !VansReadClothData(*data, config, outError)) return false;
+        objectConfig.cloth = std::move(config);
+        objectConfig.clothEnabled = ReadSerializedBoolField(*cloth, "enabled", true);
+    }
+    if (const auto* hair = FindComponent(entity, "HairPhysics"))
+    {
+        const auto* data = FindSerializedObjectField(*hair, "data");
+        VansSceneHairPhysicsConfig config;
+        if (!data || !VansReadHairPhysicsData(*data, config, outError)) return false;
+        config.enabled = ReadSerializedBoolField(*hair, "enabled", true);
+        objectConfig.hairPhysics = std::move(config);
+    }
 	objectConfig.vehicleObject = VansSceneVehicleComponentReader::ReadAuthoringComponents(entity);
 	objectConfig.lightComponents = ReadAuthoringLightComponents(entity);
 	if (!ReadAuthoringCameraMediaComponents(
@@ -1661,6 +1677,14 @@ bool VansSceneRuntimeProjection::ProjectAuthoringEntity(
 		if (state.localVolumetricFogComponent || state.navigationData)
 			EraseSerializedObjectField(state.unprojectedData, "data");
 
+        if(type=="Cloth")
+        {
+            const auto* clothData=FindSerializedObjectField(component,"data");
+            VansSceneClothConfig decoded;std::string error;
+            if(!clothData || !VansReadClothData(*clothData,decoded,error))return false;
+            state.clothData=*clothData;
+            EraseSerializedObjectField(state.unprojectedData,"data");
+        }
 		const VansSerializedValue* data = FindSerializedObjectField(component, "data");
 		if (type == "Transform" && enabled && data)
 		{
@@ -1683,16 +1707,27 @@ bool VansSceneRuntimeProjection::ProjectAuthoringEntity(
 				if (rotation->kind == VansSerializedValue::Kind::Array &&
 					rotation->arrayItems.size() == 4)
 				{
-					transform.rotationDegrees = ProjectEntityRotationDegrees({
-						static_cast<float>(ReadSerializedNumber(rotation->arrayItems[0])),
-						static_cast<float>(ReadSerializedNumber(rotation->arrayItems[1])),
-						static_cast<float>(ReadSerializedNumber(rotation->arrayItems[2])),
-						static_cast<float>(ReadSerializedNumber(rotation->arrayItems[3])) }, yawOnly, characterController);
+                    std::array<float,4> q{
+                        static_cast<float>(ReadSerializedNumber(rotation->arrayItems[0])),
+                        static_cast<float>(ReadSerializedNumber(rotation->arrayItems[1])),
+                        static_cast<float>(ReadSerializedNumber(rotation->arrayItems[2])),
+                        static_cast<float>(ReadSerializedNumber(rotation->arrayItems[3]))};
+                    if(yawOnly || characterController)
+                    {
+                        const auto degrees=ProjectEntityRotationDegrees(q,yawOnly,characterController);
+                        const auto native=glm::quat(glm::radians(glm::vec3(degrees[0],degrees[1],degrees[2])));
+                        q={native.x,native.y,native.z,native.w};
+                    }
+                    transform.rotation=q;
 				}
 				else
-					transform.rotationDegrees = readFloat3(rotation);
+                    if(const auto degrees=readFloat3(rotation))
+                    {
+                        const auto q=glm::quat(glm::radians(glm::vec3((*degrees)[0],(*degrees)[1],(*degrees)[2])));
+                        transform.rotation=std::array<float,4>{q.x,q.y,q.z,q.w};
+                    }
 			}
-			if (transform.position || transform.rotationDegrees || transform.scale)
+            if (transform.position || transform.rotation || transform.scale)
 				outProjection.transform = std::move(transform);
 			if (auto* residual = FindObjectField(state.unprojectedData, "data"))
 			{

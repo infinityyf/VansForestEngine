@@ -1,5 +1,6 @@
 #ifndef VANS_ATMOSPHERE_VIEW_COMMON_GLSL
 #define VANS_ATMOSPHERE_VIEW_COMMON_GLSL
+#include "../Common/CameraReconstruction.glsl"
 
 vec3 AtmosphereWorldDirectionFromUv(vec2 uv)
 {
@@ -22,14 +23,5 @@ bool AtmosphereHasSurfaceDepth(float deviceDepth)
     return deviceDepth < 1.0;
 }
 
-vec3 AtmosphereWorldPositionFromDeviceDepth(vec2 uv, float deviceDepth)
-{
-    vec2 ndc = uv * 2.0 - 1.0;
-    ndc.y *= -1.0;
-    vec4 viewPosition = InverseProjectionMatrix *
-        vec4(ndc, deviceDepth, 1.0);
-    viewPosition /= max(abs(viewPosition.w), 1.0e-6);
-    return (InverseViewMatrix * vec4(viewPosition.xyz, 1.0)).xyz;
-}
 
 #endif

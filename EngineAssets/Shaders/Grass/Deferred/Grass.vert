@@ -36,7 +36,7 @@ void main()
     uint localInstIdx = gl_InstanceIndex / pc.subBladeCount;
 
     // Remap to global instance index
-    uint globalInstIdx = instanceRemap[localInstIdx];
+    uint globalInstIdx = instanceRemap[pc.visibleOffset + localInstIdx];
 
     // Instance data
     GrassInstance inst = instances[globalInstIdx];

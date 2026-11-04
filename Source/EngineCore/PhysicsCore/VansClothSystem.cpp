@@ -88,28 +88,13 @@ namespace VansEngine
             return false;
         }
 
-        // Create a single solver that manages all registered cloth instances.
-        m_Solver = m_Factory->createSolver();
-        if (!m_Solver)
-        {
-            VANS_LOG_ERROR("[NvCloth] createSolver() failed.");
-            NvClothDestroyFactory(m_Factory);
-            m_Factory = nullptr;
-            return false;
-        }
-
         VANS_LOG("[NvCloth] Initialized (CPU solver).");
         return true;
     }
 
     void VansClothSystem::Shutdown()
     {
-        const bool hadResources = m_Solver || m_Factory;
-        if (m_Solver)
-        {
-            delete m_Solver;
-            m_Solver = nullptr;
-        }
+        const bool hadResources = m_Factory != nullptr;
         if (m_Factory)
         {
             NvClothDestroyFactory(m_Factory);
@@ -119,21 +104,4 @@ namespace VansEngine
             VANS_LOG("[NvCloth] Shutdown complete.");
     }
 
-    void VansClothSystem::SimulateStep(float dt)
-    {
-		VANS_ASSERT_MAIN_THREAD();
-		VANS_ASSERT_FRAME_PHASE(VansFramePhase::RenderPrep);
-        if (!m_Solver || m_Solver->getNumCloths() == 0)
-            return;
-
-        // beginSimulation returns false when there is nothing to simulate.
-        if (m_Solver->beginSimulation(dt))
-        {
-            // simulateChunk(0) executes the single available chunk on the calling thread.
-            // For a multi-threaded setup, call getSimulationChunkCount() and dispatch chunks
-            // across worker threads, then call endSimulation() on any thread.
-            m_Solver->simulateChunk(0);
-            m_Solver->endSimulation();
-        }
-    }
 }

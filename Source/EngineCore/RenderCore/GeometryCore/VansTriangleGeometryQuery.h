@@ -64,6 +64,7 @@ namespace VansGraphics
         VansGeometrySurfaceMeasure MeasureSurface(const glm::vec3& minimum, const glm::vec3& maximum) const;
         static bool ClipSurfaceToBox(const VansGeometryTriangle& triangle, const glm::vec3& minimum,
             const glm::vec3& maximum, glm::vec3& centroid, float& area);
+        static glm::dvec3 ClosestPointOnTriangle(const VansGeometryTriangle& triangle,const glm::dvec3& point);
 
     private:
         struct Node

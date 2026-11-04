@@ -53,6 +53,8 @@ namespace VansGraphics::VansPoseMath
 	                          const Skeleton& skeleton,
 	                          std::vector<glm::mat4>& outModelTransforms,
 	                          std::string* error = nullptr);
+    bool BuildReferenceModelTransforms(const Skeleton& skeleton,
+        std::vector<glm::mat4>& outModelTransforms,std::string* error=nullptr);
 	bool BuildModelTransforms(const VansAnimationFrameVector<glm::mat4>& localTransforms,
 	                          const Skeleton& skeleton,
 	                          VansAnimationFrameVector<glm::mat4>& outModelTransforms,

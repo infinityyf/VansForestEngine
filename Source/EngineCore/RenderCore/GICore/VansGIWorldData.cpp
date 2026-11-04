@@ -258,12 +258,13 @@ namespace VansGraphics
             }
             if(level.cells.empty())level.minimum=level.maximum=glm::vec3(0);
         }
-        void TransformedBounds(const GIWorldTemplateLevel& model,const glm::mat4& transform,glm::vec3& lo,glm::vec3& hi)
+        void TransformedBounds(const glm::vec3& minimum,const glm::vec3& maximum,
+            const glm::mat4& transform,glm::vec3& lo,glm::vec3& hi)
         {
             lo=glm::vec3(FLT_MAX);hi=glm::vec3(-FLT_MAX);
             for(uint32_t c=0;c<8;++c)
             {
-                glm::vec3 p;for(int a=0;a<3;++a)p[a]=(c&(1u<<a))?model.maximum[a]:model.minimum[a];
+                glm::vec3 p;for(int a=0;a<3;++a)p[a]=(c&(1u<<a))?maximum[a]:minimum[a];
                 p=glm::vec3(transform*glm::vec4(p,1));lo=glm::min(lo,p);hi=glm::max(hi,p);
             }
         }
@@ -420,7 +421,8 @@ namespace VansGraphics
             std::map<GIWorldCell,std::vector<uint32_t>>& candidates,std::vector<GIWorldCell>& pages) const
         {
             const auto& instance=instances[index];const float size=settings.voxelSize*float(1u<<level)*8;
-            Bounds box;TransformedBounds(instance.model->SelectLevel(size/8,instance.transform),instance.transform,box.lo,box.hi);
+            const auto& model=instance.model->SelectLevel(size/8,instance.transform);
+            Bounds box;TransformedBounds(model.minimum,model.maximum,instance.transform,box.lo,box.hi);
             if(clip){box.lo=glm::max(box.lo,clip->lo);box.hi=glm::min(box.hi,clip->hi);}
             if(glm::any(glm::greaterThan(box.lo,box.hi)))return true;
             const glm::ivec3 a(glm::floor(box.lo/size)),b(glm::floor(box.hi/size));
@@ -441,7 +443,7 @@ namespace VansGraphics
     const std::vector<GIWorldInstance>& VansGIWorldBuilder::Instances() const
     {static const std::vector<GIWorldInstance> empty;return m_Sources?m_Sources->instances:empty;}
     std::vector<GIWorldBounds> GIWorldChangedInstanceRegions(
-        const std::vector<GIWorldInstance>& previous,const std::vector<GIWorldInstance>& next)
+        const std::vector<GIWorldInstance>& previous,const std::vector<GIWorldInstance>& next,float maximumWorldVoxelSize)
     {
         using Key=std::pair<uintptr_t,std::array<uint32_t,16>>;
         struct Entry { int64_t count=0; const GIWorldInstance* instance=nullptr; };
@@ -462,12 +464,17 @@ namespace VansGraphics
         {
             const auto& instance=*item.second.instance;
             GIWorldBounds bounds{glm::vec3(FLT_MAX),glm::vec3(-FLT_MAX)};
-            auto include=[&](const GIWorldTemplateLevel& model)
+            // 只合并旧/新世界实际可选的 mip，再做一次世界空间变换。
+            // 保留细级边缘：弱光学量在粗 mip 中舍入为零时，父级范围可能收缩。
+            // 未使用的粗 mip 会把远处植被的局部变化扩成整片 probe 清除。
+            const auto& selected=instance.model->SelectLevel(maximumWorldVoxelSize,instance.transform);
+            glm::vec3 minimum=instance.model->minimum,maximum=instance.model->maximum;
+            if(&selected!=instance.model.get())for(const auto& level:instance.model->coarseLevels)
             {
-                glm::vec3 lo,hi;TransformedBounds(model,instance.transform,lo,hi);
-                bounds.minimum=glm::min(bounds.minimum,lo);bounds.maximum=glm::max(bounds.maximum,hi);
-            };
-            include(*instance.model);for(const auto& level:instance.model->coarseLevels)include(level);
+                minimum=glm::min(minimum,level.minimum);maximum=glm::max(maximum,level.maximum);
+                if(&level==&selected)break;
+            }
+            TransformedBounds(minimum,maximum,instance.transform,bounds.minimum,bounds.maximum);
             changed.push_back(bounds);
         }
         return changed;
@@ -540,7 +547,8 @@ namespace VansGraphics
                 // 光学 mip 可以扩展模型边界，索引必须覆盖所有被选中的 mip。
                 for(uint32_t level=0;level<source->levelCount;++level)
                 {
-                    glm::vec3 lo,hi;TransformedBounds(instance.model->SelectLevel(settings.voxelSize*float(1u<<level),instance.transform),instance.transform,lo,hi);
+                    const auto& model=instance.model->SelectLevel(settings.voxelSize*float(1u<<level),instance.transform);
+                    glm::vec3 lo,hi;TransformedBounds(model.minimum,model.maximum,instance.transform,lo,hi);
                     bounds.lo=glm::min(bounds.lo,lo);bounds.hi=glm::max(bounds.hi,hi);
                 }
             }

@@ -1,4 +1,7 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "VansPostProcessWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IPlayModeEditorAPI.h"
@@ -26,7 +29,7 @@ namespace
 		float maxValue,
 		const char* format)
 	{
-		const bool changed = ImGui::DragFloat(label, value, speed, minValue, maxValue, format);
+		const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragFloat(label, value, speed, minValue, maxValue, format); });
 		TrackCommandMergeBoundary();
 		return changed;
 	}
@@ -46,7 +49,7 @@ namespace
 		int maxValue,
 		const char* format)
 	{
-		const bool changed = ImGui::DragInt(label, value, speed, minValue, maxValue, format);
+		const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragInt(label, value, speed, minValue, maxValue, format); });
 		TrackCommandMergeBoundary();
 		return changed;
 	}
@@ -60,10 +63,10 @@ namespace
 
 	bool ColorEdit3Tracked(const char* label, float* value)
 	{
-		const bool changed = ImGui::ColorEdit3(
+		const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::ColorEdit3(
 			label,
 			value,
-			ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+			ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR); });
 		TrackCommandMergeBoundary();
 		return changed;
 	}
@@ -130,16 +133,17 @@ void VansGraphics::VansPostProcessWindow::ShowWindow(
 		return;
 	}
 
-	ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.45f, 1.0f), "LIVE");
-	ImGui::SameLine();
-	ImGui::TextDisabled(canPersist
+	VansEditorWidgets::StatusLabel("Live post process", VansEditorColor::Success);
+	ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Secondary));
+	ImGui::TextWrapped("%s", canPersist
 		? "Changes are applied immediately and stored in the scene document. Use Ctrl+S to save."
 		: "Play mode changes affect the active runtime only and are not saved.");
-	ImGui::Separator();
+	ImGui::PopStyleColor();
+	VansEditorWidgets::VansScrollableBody properties("PostProcessProperties", ImGui::GetFrameHeightWithSpacing());
 
 	bool changed = false;
 
-	if (ImGui::CollapsingHeader("Exposure", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Exposure", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		changed |= CheckboxTracked("Auto Exposure", &settings.enableAutoExposure);
 		changed |= DragFloatTracked("Compensation (EV)", &settings.exposureCompensation, 0.05f, -16.0f, 16.0f, "%+.2f EV");
@@ -151,7 +155,7 @@ void VansGraphics::VansPostProcessWindow::ShowWindow(
 		EndOptionalSection(settings.enableAutoExposure);
 	}
 
-	if (ImGui::CollapsingHeader("Bloom", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Bloom", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		changed |= CheckboxTracked("Enable Bloom", &settings.enableBloom);
 		BeginOptionalSection(settings.enableBloom);
@@ -189,7 +193,7 @@ void VansGraphics::VansPostProcessWindow::ShowWindow(
 		EndOptionalSection(settings.enableBloom);
 	}
 
-	if (ImGui::CollapsingHeader("Depth of Field", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Depth of Field", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		changed |= CheckboxTracked("Enable DOF", &settings.enableDOF);
 		BeginOptionalSection(settings.enableDOF);
@@ -202,7 +206,7 @@ void VansGraphics::VansPostProcessWindow::ShowWindow(
 		EndOptionalSection(settings.enableDOF);
 	}
 
-	if (ImGui::CollapsingHeader("Tone Mapping", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Tone Mapping", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		const char* toneMapperNames[] = { "Linear", "ACES", "Reinhard" };
 		changed |= ComboTracked("Operator", &settings.toneMapperType, toneMapperNames, 3);
@@ -210,7 +214,7 @@ void VansGraphics::VansPostProcessWindow::ShowWindow(
 			changed |= DragFloatTracked("White Point", &settings.whitePoint, 0.1f, 0.1f, 64.0f, "%.2f");
 	}
 
-	if (ImGui::CollapsingHeader("Color Grading", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Color Grading", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		changed |= CheckboxTracked("Enable Color Grading", &settings.enableColorGrading);
 		BeginOptionalSection(settings.enableColorGrading);
@@ -233,7 +237,7 @@ void VansGraphics::VansPostProcessWindow::ShowWindow(
 	if (g_CommandMergeBoundaryReached || !ImGui::IsAnyItemActive())
 		FlushPendingSceneCommit(runtimeHistoryAPI, sceneSettingsAPI, canPersist);
 
-	ImGui::Separator();
+	properties.Close();
 	if (ImGui::Button("Reset to Defaults"))
 	{
 		Vans::EditorAPI::PostProcessSettingsSnapshot defaults;

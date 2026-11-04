@@ -909,13 +909,13 @@ ParticleJsonValue EncodeUpdateVelocity(const VansUpdateVelocityOverLifetime& mod
 
 void DecodeUpdateVelocity(const ParticleJsonValue& root, VansUpdateVelocityOverLifetime& module)
 {
-    module.m_Drag = root.value("drag", 0.1f);
+    module.m_Drag = root.value("drag", module.m_Drag);
     if (!root.contains("turbulence")) return;
     const auto& turbulence = root["turbulence"];
-    module.m_TurbulenceEnabled = turbulence.value("enabled", false);
-    module.m_TurbulenceStrength = turbulence.value("strength", 0.5f);
-    module.m_TurbulenceFrequency = turbulence.value("frequency", 1.0f);
-    module.m_TurbulenceScrollSpeed = turbulence.value("scrollSpeed", 0.2f);
+    module.m_TurbulenceEnabled = turbulence.value("enabled", module.m_TurbulenceEnabled);
+    module.m_TurbulenceStrength = turbulence.value("strength", module.m_TurbulenceStrength);
+    module.m_TurbulenceFrequency = turbulence.value("frequency", module.m_TurbulenceFrequency);
+    module.m_TurbulenceScrollSpeed = turbulence.value("scrollSpeed", module.m_TurbulenceScrollSpeed);
 }
 
 ParticleJsonValue EncodeUpdateRotation(const VansUpdateRotationOverLifetime& module)

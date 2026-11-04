@@ -1,0 +1,58 @@
+#pragma once
+
+namespace Vans::EditorAPI
+{
+	// 工具侧资产分类；与 VansAssetType 的序号不同，跨域转换必须显式映射。
+	enum class AssetType
+	{
+		Unknown,
+		Model,
+		Texture,
+		IESProfile,
+		Material,
+		Shader,
+		Audio,
+		Video,
+		Scene,
+		Particle,
+		AnimationClip,
+		AnimatorController,
+		AnimationRig,
+		RetargetProfile,
+		BoneMask,
+		Timeline,
+		ActionDefinition,
+		ActionSet,
+		GameplayEffect,
+		GameplayCue,
+		AttributeSet,
+		TargetingPolicy,
+		GameplayTagTree,
+		PayloadSchema,
+		ActionGraph,
+		CameraRigProfile,
+		CameraShakeProfile,
+		GAFEditorLayout,
+		SkinProfile,
+		PostProcessProfile,
+		RagdollProfile,
+		AudioReverbPreset,
+		AudioBusSnapshot,
+		AudioDuckingRules,
+		UIScreen,
+		UIComponent,
+		UIThemeTokens,
+		UILocalization,
+		UIXaml,
+		VegetationConfig,
+		Terrain,
+		PlantType,
+		PcgMask,
+		PcgSpline,
+		DamageProfile,
+        Prefab,
+        RenderPass,
+        NavigationMesh,
+        AIBehavior
+	};
+}

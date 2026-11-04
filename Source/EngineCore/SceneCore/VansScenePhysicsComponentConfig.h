@@ -32,23 +32,11 @@ struct VansScenePhysicsNodeConfig
 	std::optional<float> capsuleHalfHeight;
 	std::optional<std::string> layer;
 	std::optional<bool> isTrigger;
+	std::optional<bool> secondaryMotionProxy;
 	std::optional<bool> canCharacterStepUp;
 	std::optional<std::string> hitRegion;
 	std::optional<std::string> mesh;
 	std::optional<std::string> name;
-};
-
-struct VansSceneClothCollisionSphereConfig
-{
-	std::string objectRef;
-	std::optional<float> radius;
-};
-
-struct VansSceneClothNodeConfig
-{
-	std::optional<std::string> profileGuid;
-	std::optional<float> physicsAttachOffsetY;
-	std::vector<VansSceneClothCollisionSphereConfig> collisionSpheres;
 };
 
 struct VansSceneCharacterControllerConfig
@@ -84,7 +72,6 @@ struct VansSceneCharacterControllerConfig
 struct VansScenePhysicsComponentsConfig
 {
 	std::optional<VansScenePhysicsNodeConfig> physics;
-	std::optional<VansSceneClothNodeConfig> cloth;
 	std::optional<VansSceneCharacterControllerConfig> characterController;
 };
 }

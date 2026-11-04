@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cwctype>
-#include <sstream>
 
 namespace Vans
 {
@@ -83,28 +82,13 @@ namespace Vans
 		m_Programs.clear();
 		m_FileDependents.clear();
 		m_PendingFiles.clear();
-		m_RegistryFingerprint.clear();
+		m_HasRegistryRevision = false;
 		m_Initialized = false;
 	}
 
 	std::wstring VansEditorShaderHotReloadController::PathKey(const std::filesystem::path& path)
 	{
 		return LocalPathKey(path);
-	}
-
-	std::string VansEditorShaderHotReloadController::BuildRegistryFingerprint(
-		const std::vector<EditorAPI::ShaderProgramSourceSnapshot>& snapshots)
-	{
-		std::ostringstream stream;
-		for (const auto& program : snapshots)
-		{
-			stream << program.programId << '|' << program.sourceFolder << '|'
-				<< program.artifactRoot << '|' << program.rayTracing;
-			for (const auto& stage : program.stages)
-				stream << '|' << stage.stage << ':' << stage.sourcePath << ':' << stage.entryPoint;
-			stream << '\n';
-		}
-		return stream.str();
 	}
 
 	std::filesystem::path VansEditorShaderHotReloadController::FindShaderRoot(
@@ -126,12 +110,13 @@ namespace Vans
 
 	void VansEditorShaderHotReloadController::RefreshProgramRegistry(EditorAPI::IShaderEditorAPI& engineAPI)
 	{
-		const auto snapshots = engineAPI.QueryShaderProgramSources();
-		const std::string fingerprint = BuildRegistryFingerprint(snapshots);
-		if (fingerprint == m_RegistryFingerprint)
+		const auto revision = engineAPI.GetShaderProgramSourceRevision();
+		if (m_HasRegistryRevision && revision == m_RegistryRevision)
 			return;
 
-		m_RegistryFingerprint = fingerprint;
+		const auto snapshots = engineAPI.QueryShaderProgramSources();
+		m_RegistryRevision = revision;
+		m_HasRegistryRevision = true;
 		m_Programs.clear();
 		m_FileDependents.clear();
 		m_PendingFiles.clear();

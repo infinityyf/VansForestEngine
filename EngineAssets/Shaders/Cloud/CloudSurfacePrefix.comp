@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../Common/CameraData.glsl"
+#include "../Atmosphere/AtmosphereCommon.glsl"
+#include "../Atmosphere/AtmosphereViewCommon.glsl"
+#include "../Atmosphere/AtmosphereMediaComposition.glsl"
+#include "../Transparency/TransparencyRetained.glsl"
+#include "../Transparency/TransparencyMediaPrefix.glsl"
+#include "../Common/CloudParameters.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=1,binding=3) uniform sampler3D cloudMainNoise;
+layout(set=1,binding=4) uniform sampler3D cloudDetailNoise;
+layout(set=1,binding=6) uniform sampler2D cloudSceneDepth;
+layout(set=1,binding=10) uniform sampler3D localMediaInjection;
+layout(set=1,binding=11) uniform sampler3D atmosphereClearAerialScattering;
+layout(push_constant) uniform Constants { VansTransparencyResolveParamsGPU resolveRegion; };
+#include "../Atmosphere/AtmosphereBackgroundPath.glsl"
+#include "CloudSceneTerminal.glsl"
+#include "CloudViewPrefix.glsl"
+
+// 同一像素的有序 cuts 只遍历一次；每条有效低分辨率射线只步进一次。
+TransparencyRetainedRange cutRange;
+uint CutSlot(uint index)
+{
+    uint count = cutRange.frontCount+cutRange.protectedCount;
+    uint layer = transparencyFrame.peelCursorOffset == 0u ? index : count-1u-index;
+    return layer < cutRange.frontCount ? cutRange.frontStart+layer : cutRange.protectedStart+layer-cutRange.frontCount;
+}
+float QueryCutDistance(uint index)
+{
+    float distance = uintBitsToFloat(transparencyRecords[CutSlot(index)].rayDistanceBits);
+    return distance;
+}
+uint CutPrefixOffset(uint index)
+{
+    return transparencyFrame.mediaPrefixOffsetWords+CutSlot(index)*VANS_TRANSPARENCY_MEDIA_QUERY_WORDS;
+}
+bool PrepareQueryCuts(uvec2 pixel,out uint count)
+{
+    cutRange=TransparencyGetRetainedRange(pixel);
+    count=cutRange.frontCount+cutRange.protectedCount;
+    return cutRange.status==TRANSPARENCY_RANGE_COMPLETE;
+}
+bool QueryCutRequired(uint index)
+{
+    return transparencyFrame.suffixEntryCount != 0u ||
+        (transparencyRecords[CutSlot(index)].kindAndFlags&VANS_TRANSPARENCY_KIND_MASK)!=VANS_TRANSPARENCY_KIND_HAIR;
+}
+void PrepareQueryCut(uint index) { uint slot=CutSlot(index); transparencyRecords[slot].mediaPrefixIndex=slot; }
+#include "CloudViewPrefixQuery.glsl"

@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,7 +25,12 @@ namespace VansGraphics
 		VegetationReady,
 		DepthReady,
 		GBufferMaterialReady,
-		GTAORawReady,
+		GTAOReady,
+		HZBReady,
+		SSRReady,
+		GITraceReady,
+		GIDataReady,
+		AtmosphereReady,
 		ShadowMapsReady,
 		TileLightReady,
 		ScreenLightingReady,
@@ -143,16 +149,35 @@ namespace VansGraphics
 
 		bool Validate(std::string* error = nullptr) const;
 		bool Execute();
+		// 提交当前已录制的前段，保留同一帧图，随后只追加新节点。
+		bool ExecuteRecordedPrefix();
+		bool IsEmpty() const { return m_Nodes.empty(); }
+		bool HasSubmittedNodes() const { return m_SubmittedNodeCount != 0; }
+        // 帧结果只消费新提交；保留全部节点/Fence/timeline 事实供 GPU 退役与诊断使用。
+        bool ConsumeSubmittedWorkForOutcome()
+        {
+            const bool changed=m_SubmittedNodeCount>m_OutcomeSubmittedNodeCount;
+            m_OutcomeSubmittedNodeCount=m_SubmittedNodeCount;
+            return changed;
+        }
+        bool ContainsNode(const char* name) const;
+		// Wait for host feedback without retiring fences, leases or edge semaphores.
+		bool WaitForSubmittedWork();
 		// 提交与完成分离；调用方在复用资源前退役，fence 重置由资源所有者负责。
 		bool WaitForCompletion();
-		bool HasPendingWork() const { return m_PendingFence != VK_NULL_HANDLE; }
+		bool HasPendingWork() const { return !m_PendingFences.empty(); }
 		std::string BuildDebugSummary() const;
+        // Read-only, on-demand reconstruction from the actual frozen ledger.
+        // Reports requirements and published points; it does not time GPU stalls.
+        std::string BuildCrossFrameWaitSummary() const;
 		const std::string& GetLastError() const { return m_LastError; }
 		bool WasDeviceLost() const { return m_DeviceLost; }
 		std::optional<VansQueueTimelinePoint> GetSubmittedTimelinePoint(
 			const std::string& nodeName) const;
 
 	private:
+		bool ValidateRecordedNodes(bool final, std::string* error) const;
+		bool ExecuteRecordedNodes(bool final);
 		VkQueue ResolveQueue(VansQueueRole role) const;
 		bool CreateEdgeSemaphore(VkSemaphore& semaphore);
 		void RecycleEdgeSemaphores();
@@ -163,8 +188,13 @@ namespace VansGraphics
 		VkDevice m_Device = VK_NULL_HANDLE;
 		VkQueue m_GraphicsQueue = VK_NULL_HANDLE;
 		VkQueue m_ComputeQueue = VK_NULL_HANDLE;
-		VkFence m_PendingFence = VK_NULL_HANDLE;
+		// 图末命令完成不代表其他队列的 Fence signal 已完成；退役实际提交的全集。
+		std::vector<VkFence> m_PendingFences;
 		std::vector<VansFrameSubmitNode> m_Nodes;
+		std::size_t m_SubmittedNodeCount = 0;
+        std::size_t m_OutcomeSubmittedNodeCount = 0;
+		bool m_FrameFinalized = false;
+		std::optional<VansCrossFrameResourceLedger> m_FrameStartResources;
 		std::vector<VkSemaphore> m_ActiveEdgeSemaphores;
 		std::vector<VkSemaphore> m_AvailableEdgeSemaphores;
 		VansQueueTimelines* m_QueueTimelines = nullptr;

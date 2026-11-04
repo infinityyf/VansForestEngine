@@ -1,6 +1,6 @@
 #pragma once
 
-#include "EngineDTOs.h"
+#include "ParticleDTOs.h"
 
 namespace Vans::EditorAPI
 {

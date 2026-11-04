@@ -38,9 +38,10 @@ public:
 	void AddClothComponent(
 		VansEntityHandle entity,
 		std::string stableGuid,
-		VansEngine::VansClothNode* clothNode,
-		std::string profileAssetGuid,
+        VansRuntimeClothComponent component,
 		bool enabled);
+    void AddHairPhysicsComponent(VansEntityHandle entity, std::string stableGuid,
+        VansRuntimeHairPhysicsComponent component, bool enabled);
 	void AddCharacterControllerComponent(
 		VansEntityHandle entity,
 		std::string stableGuid,

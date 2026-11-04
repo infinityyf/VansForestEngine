@@ -15,6 +15,7 @@ struct VansRenderBootstrapSettings
 	std::uint32_t cascadeShadowMapSize = 2048;
 	std::uint32_t cascadeCount = 4;
 	std::array<float, 4> cascadeSplits = {10.0f, 35.0f, 120.0f, 350.0f};
+	std::array<float, 4> cascadeFilterRadiusTexels = {24.0f, 20.0f, 16.0f, 12.0f};
 	std::uint32_t punctualShadowAtlasWidth = 4096;
 	std::uint32_t punctualShadowAtlasHeight = 4096;
 };

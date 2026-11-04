@@ -13,6 +13,76 @@ namespace
 {
 using PostProcessProfileJson = nlohmann::ordered_json;
 
+using Vans::VansSerializedValue;
+
+VansSerializedValue EncodeExposure(const VansPostProcessProfile& profile)
+{
+	return VansSerializedValue::Object({
+		{ "enableAutoExposure", VansSerializedValue::Bool(profile.m_EnableAutoExposure) },
+		{ "exposureCompensation", VansSerializedValue::Float(profile.m_ExposureCompensation) },
+		{ "minEV100", VansSerializedValue::Float(profile.m_MinEV100) },
+		{ "maxEV100", VansSerializedValue::Float(profile.m_MaxEV100) },
+		{ "adaptationSpeedUp", VansSerializedValue::Float(profile.m_AdaptationSpeedUp) },
+		{ "adaptationSpeedDown", VansSerializedValue::Float(profile.m_AdaptationSpeedDown) }
+	});
+}
+
+VansSerializedValue EncodeBloom(const VansPostProcessProfile& profile)
+{
+	return VansSerializedValue::Object({
+		{ "enable", VansSerializedValue::Bool(profile.m_EnableBloom) },
+		{ "threshold", VansSerializedValue::Float(profile.m_BloomThreshold) },
+		{ "knee", VansSerializedValue::Float(profile.m_BloomKnee) },
+		{ "intensity", VansSerializedValue::Float(profile.m_BloomIntensity) },
+		{ "scatter", VansSerializedValue::Float(profile.m_BloomScatter) },
+		{ "clamp", VansSerializedValue::Float(profile.m_BloomClamp) },
+		{ "tintR", VansSerializedValue::Float(profile.m_BloomTintR) },
+		{ "tintG", VansSerializedValue::Float(profile.m_BloomTintG) },
+		{ "tintB", VansSerializedValue::Float(profile.m_BloomTintB) },
+		{ "shapeMode", VansSerializedValue::Int(profile.m_BloomShapeMode) },
+		{ "shapeIntensity", VansSerializedValue::Float(profile.m_BloomShapeIntensity) },
+		{ "shapeBlend", VansSerializedValue::Float(profile.m_BloomShapeBlend) },
+		{ "shapeAngleDeg", VansSerializedValue::Float(profile.m_BloomShapeAngleDeg) },
+		{ "anamorphicStretch", VansSerializedValue::Float(profile.m_BloomAnamorphicStretch) },
+		{ "streakCount", VansSerializedValue::Int(profile.m_BloomStreakCount) },
+		{ "streakLength", VansSerializedValue::Float(profile.m_BloomStreakLength) },
+		{ "streakAttenuation", VansSerializedValue::Float(profile.m_BloomStreakAttenuation) }
+	});
+}
+
+VansSerializedValue EncodeDepthOfField(const VansPostProcessProfile& profile)
+{
+	return VansSerializedValue::Object({
+		{ "enable", VansSerializedValue::Bool(profile.m_EnableDOF) },
+		{ "focusDistance", VansSerializedValue::Float(profile.m_FocusDistance) },
+		{ "focalLengthMm", VansSerializedValue::Float(profile.m_FocalLengthMm) },
+		{ "fStop", VansSerializedValue::Float(profile.m_FStop) },
+		{ "sensorHeightMm", VansSerializedValue::Float(profile.m_SensorHeightMm) },
+		{ "maxCoC", VansSerializedValue::Float(profile.m_MaxCoC) },
+		{ "blurTransmissionBackground", VansSerializedValue::Bool(profile.m_DOFBlurTransmissionBackground) }
+	});
+}
+
+VansSerializedValue EncodeToneMapping(const VansPostProcessProfile& profile)
+{
+	return VansSerializedValue::Object({
+		{ "type", VansSerializedValue::Int(profile.m_ToneMapperType) },
+		{ "whitePoint", VansSerializedValue::Float(profile.m_WhitePoint) }
+	});
+}
+
+VansSerializedValue EncodeColorGrading(const VansPostProcessProfile& profile)
+{
+	return VansSerializedValue::Object({
+		{ "enable", VansSerializedValue::Bool(profile.m_EnableColorGrading) },
+		{ "contrast", VansSerializedValue::Float(profile.m_Contrast) },
+		{ "saturation", VansSerializedValue::Float(profile.m_Saturation) },
+		{ "hueShift", VansSerializedValue::Float(profile.m_HueShift) },
+		{ "temperature", VansSerializedValue::Float(profile.m_Temperature) },
+		{ "tint", VansSerializedValue::Float(profile.m_Tint) }
+	});
+}
+
 const PostProcessProfileJson& SectionOrEmpty(const PostProcessProfileJson& root, const char* key)
 {
 	static const PostProcessProfileJson empty = PostProcessProfileJson::object();
@@ -24,64 +94,42 @@ const PostProcessProfileJson& SectionOrEmpty(const PostProcessProfileJson& root,
 Vans::VansSerializedValue VansPostProcessProfileJsonCodec::Encode(
 	const VansPostProcessProfile& profile)
 {
-	const VansPostProcessProfile& p = profile;
-	PostProcessProfileJson root;
-	root["general"]["enablePostProcess"] = p.m_EnablePostProcess;
-	root["general"]["enableHDR"] = p.m_EnableHDR;
+	return VansSerializedValue::Object({
+		{ "general", VansSerializedValue::Object({
+			{ "enablePostProcess", VansSerializedValue::Bool(profile.m_EnablePostProcess) },
+			{ "enableHDR", VansSerializedValue::Bool(profile.m_EnableHDR) }
+		}) },
+		{ "exposure", EncodeExposure(profile) },
+		{ "bloom", EncodeBloom(profile) },
+		{ "toneMapping", EncodeToneMapping(profile) },
+		{ "colorGrading", EncodeColorGrading(profile) },
+		{ "dof", EncodeDepthOfField(profile) },
+		{ "motionBlur", VansSerializedValue::Object({
+			{ "enable", VansSerializedValue::Bool(profile.m_EnableMotionBlur) },
+			{ "shutter", VansSerializedValue::Float(profile.m_ShutterScale) },
+			{ "samples", VansSerializedValue::Int(profile.m_MotionBlurSamples) }
+		}) },
+		{ "chromaticAberration", VansSerializedValue::Object({
+			{ "enable", VansSerializedValue::Bool(profile.m_EnableChromaticAberration) },
+			{ "intensity", VansSerializedValue::Float(profile.m_ChromaticAberrationIntensity) }
+		}) },
+		{ "aa", VansSerializedValue::Object({
+			{ "enableSharpen", VansSerializedValue::Bool(profile.m_EnableSharpen) },
+			{ "sharpenIntensity", VansSerializedValue::Float(profile.m_SharpenIntensity) }
+		}) }
+	});
+}
 
-	root["exposure"]["enableAutoExposure"] = p.m_EnableAutoExposure;
-	root["exposure"]["exposureCompensation"] = p.m_ExposureCompensation;
-	root["exposure"]["minEV100"] = p.m_MinEV100;
-	root["exposure"]["maxEV100"] = p.m_MaxEV100;
-	root["exposure"]["adaptationSpeedUp"] = p.m_AdaptationSpeedUp;
-	root["exposure"]["adaptationSpeedDown"] = p.m_AdaptationSpeedDown;
-
-	root["bloom"]["enable"] = p.m_EnableBloom;
-	root["bloom"]["threshold"] = p.m_BloomThreshold;
-	root["bloom"]["knee"] = p.m_BloomKnee;
-	root["bloom"]["intensity"] = p.m_BloomIntensity;
-	root["bloom"]["scatter"] = p.m_BloomScatter;
-	root["bloom"]["clamp"] = p.m_BloomClamp;
-	root["bloom"]["tintR"] = p.m_BloomTintR;
-	root["bloom"]["tintG"] = p.m_BloomTintG;
-	root["bloom"]["tintB"] = p.m_BloomTintB;
-	root["bloom"]["shapeMode"] = p.m_BloomShapeMode;
-	root["bloom"]["shapeIntensity"] = p.m_BloomShapeIntensity;
-	root["bloom"]["shapeBlend"] = p.m_BloomShapeBlend;
-	root["bloom"]["shapeAngleDeg"] = p.m_BloomShapeAngleDeg;
-	root["bloom"]["anamorphicStretch"] = p.m_BloomAnamorphicStretch;
-	root["bloom"]["streakCount"] = p.m_BloomStreakCount;
-	root["bloom"]["streakLength"] = p.m_BloomStreakLength;
-	root["bloom"]["streakAttenuation"] = p.m_BloomStreakAttenuation;
-
-	root["toneMapping"]["type"] = p.m_ToneMapperType;
-	root["toneMapping"]["whitePoint"] = p.m_WhitePoint;
-
-	root["colorGrading"]["enable"] = p.m_EnableColorGrading;
-	root["colorGrading"]["contrast"] = p.m_Contrast;
-	root["colorGrading"]["saturation"] = p.m_Saturation;
-	root["colorGrading"]["hueShift"] = p.m_HueShift;
-	root["colorGrading"]["temperature"] = p.m_Temperature;
-	root["colorGrading"]["tint"] = p.m_Tint;
-
-	root["dof"]["enable"] = p.m_EnableDOF;
-	root["dof"]["focusDistance"] = p.m_FocusDistance;
-	root["dof"]["focalLengthMm"] = p.m_FocalLengthMm;
-	root["dof"]["fStop"] = p.m_FStop;
-	root["dof"]["sensorHeightMm"] = p.m_SensorHeightMm;
-	root["dof"]["maxCoC"] = p.m_MaxCoC;
-	root["dof"]["blurTransmissionBackground"] = p.m_DOFBlurTransmissionBackground;
-
-	root["motionBlur"]["enable"] = p.m_EnableMotionBlur;
-	root["motionBlur"]["shutter"] = p.m_ShutterScale;
-	root["motionBlur"]["samples"] = p.m_MotionBlurSamples;
-
-	root["chromaticAberration"]["enable"] = p.m_EnableChromaticAberration;
-	root["chromaticAberration"]["intensity"] = p.m_ChromaticAberrationIntensity;
-
-	root["aa"]["enableSharpen"] = p.m_EnableSharpen;
-	root["aa"]["sharpenIntensity"] = p.m_SharpenIntensity;
-	return Vans::DecodeSerializedValueJson(root);
+Vans::VansSerializedValue VansPostProcessProfileJsonCodec::EncodeSceneSettings(
+	const VansPostProcessProfile& profile)
+{
+	return VansSerializedValue::Object({
+		{ "exposure", EncodeExposure(profile) },
+		{ "bloom", EncodeBloom(profile) },
+		{ "dof", EncodeDepthOfField(profile) },
+		{ "toneMapping", EncodeToneMapping(profile) },
+		{ "colorGrading", EncodeColorGrading(profile) }
+	});
 }
 
 bool VansPostProcessProfileJsonCodec::Decode(

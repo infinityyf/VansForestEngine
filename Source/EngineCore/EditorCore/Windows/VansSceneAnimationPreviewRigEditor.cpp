@@ -1,4 +1,5 @@
 #include "VansSceneAnimationPreviewWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAnimationEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAnimationPreviewEditorAPI.h"
 #include "../../AuthoringCore/VansAssetDocumentRegistry.h"
@@ -232,15 +233,6 @@ void VansSceneAnimationPreviewWindow::DrawRigConstraintEditor(IEngineEditorAPI& 
 		if (m_RotationDraftDirty) ImGui::TextDisabled("Rotation profile draft has unapplied edits");
 		ImGui::TreePop();
 	}
-	auto asset = Vans::VansAssetDocumentRegistry::Get().Find(m_RigSnapshot.rigAssetPath);
-	if (asset)
-	{
-		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanUndo(asset->sourceDocument));
-		if (ImGui::Button("Undo Rig Edit")) ChangeRigHistory(api, false);
-		ImGui::EndDisabled(); ImGui::SameLine();
-		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanRedo(asset->sourceDocument));
-		if (ImGui::Button("Redo Rig Edit")) ChangeRigHistory(api, true);
-		ImGui::EndDisabled();
-	}
+
 }
 }

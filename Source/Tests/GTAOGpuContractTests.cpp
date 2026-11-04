@@ -326,7 +326,8 @@ namespace
             auto& image = images[slot];
             image.components = slot == Depth || slot == Edges ? 1u : (slot == Raw || slot == Result ? 2u : 4u);
             image.half = slot == Raw || slot == Result;
-            image.levels = slot == Depth ? 5u : 1u;
+            image.levels = slot == Depth ? std::min(VansGTAOParameters::MaximumDepthMipLevels,
+                1u + uint32_t(std::floor(std::log2(float(std::max(Width, Height)))))) : 1u;
             image.format = image.half ? VK_FORMAT_R16G16_SFLOAT : (image.components == 1 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT);
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; info.imageType = VK_IMAGE_TYPE_2D; info.format = image.format;
             info.extent = {Width, Height, 1}; info.mipLevels = image.levels; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -378,6 +379,13 @@ namespace
         camera.cameraParams = glm::vec4(0.1f,100.0f,30.0f,1.0f);
         camera.screenParams = glm::vec4(Width,Height,1.0f/Width,1.0f/Height);
         parameters.mipCount = int32_t(images[Depth].levels);
+        // 仅测试进程允许比较质量档位，生产参数仍由 VansGTAOParameters 唯一定义。
+        if (const auto value = std::getenv("FORESTENGINE_GTAO_TEST_SLICES"))
+            parameters.sliceCount = std::clamp(std::atoi(value), 1, 32);
+        if (const auto value = std::getenv("FORESTENGINE_GTAO_TEST_STEPS"))
+            parameters.stepsPerSide = std::clamp(std::atoi(value), 1, 32);
+        if (const auto value = std::getenv("FORESTENGINE_GTAO_TEST_MIP_OFFSET"))
+            parameters.depthMipSamplingOffset = std::clamp(float(std::atof(value)), 0.0f, 6.0f);
     }
 
     void SaveVisibility(const char* name, const Fixture& gpu, const std::vector<glm::vec4>& values)
@@ -393,6 +401,49 @@ namespace
             output.write(reinterpret_cast<const char*>(&pixel), 1);
         }
         Expect(output.good(), "Cannot write GTAO visibility capture");
+    }
+
+    void TestTiltedPlanes()
+    {
+        Fixture gpu(257, 193); gpu.Initialize();
+        gpu.camera.projectionMatrix = glm::perspectiveRH_ZO(glm::radians(12.0f), float(gpu.Width)/gpu.Height, 0.1f, 100.0f);
+        gpu.camera.inverseProjectionMatrix = glm::inverse(gpu.camera.projectionMatrix);
+        gpu.parameters.radiusMeters = 0.25f;
+        // 固定两切片以放大正负角度积分误差，避免高档位误差小于 FP16 量化。
+        gpu.parameters.sliceCount = 2;
+        for (float degrees : {0.0f, 30.0f, 60.0f, 75.0f})
+        {
+            gpu.Plane();
+            const float angle = glm::radians(degrees);
+            const glm::vec3 n(std::sin(angle), 0, std::cos(angle));
+            for (uint32_t i = 0; i < gpu.Count; ++i)
+            {
+                const glm::vec3 ray = glm::vec3(gpu.position[i]) / gpu.position[i].w;
+                const float depth = -2.0f * n.z / glm::dot(n, ray);
+                gpu.position[i] = glm::vec4(ray * depth, depth);
+                gpu.normal[i] = glm::vec4(n, 0);
+            }
+            gpu.Frame();
+            const auto raw = gpu.Read(Raw), filtered = gpu.Read(Result);
+            double sum = 0, filteredSum = 0, variance = 0;
+            uint32_t count = 0, overshoots = 0;
+            for (uint32_t y = 24; y + 24 < gpu.Height; ++y)
+                for (uint32_t x = 24; x + 24 < gpu.Width; ++x)
+                {
+                    const auto i = y * gpu.Width + x;
+                    Expect(std::isfinite(raw[i].x) && std::isfinite(filtered[i].x), "Tilted plane produced nonfinite AO");
+                    sum += raw[i].x; filteredSum += filtered[i].x;
+                    variance += (1.0 - filtered[i].x) * (1.0 - filtered[i].x);
+                    overshoots += raw[i].x > 1.0f; ++count;
+                }
+            std::cout << "unoccluded tilt=" << degrees << " rawMean=" << sum/count
+                << " filteredMean=" << filteredSum/count << " rmse=" << std::sqrt(variance/count)
+                << " rawOvershoots=" << overshoots << '\n';
+            Expect(sum/count > 0.99 && sum/count < 1.01, "Unoccluded tilted plane has biased raw visibility");
+            Expect(filteredSum/count > 0.99 && std::sqrt(variance/count) < 0.015, "Unoccluded tilted plane retained dark noise");
+            if (degrees >= 60) Expect(overshoots > 0, "Raw GTAO clipped the positive angular-estimator error before denoising");
+        }
+        std::cout << "independent unoccluded tilted-plane reference: PASS\n";
     }
 
     void TestSpatialQuality()
@@ -434,16 +485,21 @@ namespace
         std::cout << "contact quality: samples=" << samples << " rmse=" << std::sqrt(squaredError/samples)
             << " spatialNoise=" << std::sqrt(squaredNoise/samples) << " bias=" << meanError/samples << '\n';
         // 沿接触线减去每行均值，隔离颗粒与正常的 AO 渐变；不靠减弱 AO 通过验收。
+        // 排除屏幕边界：参考解在边界也因屏外遮挡缺失而变化，不能将其算成噪声。
+        // 此处墙深度为 2m，投影搜索半径约 90px，另留 3px 的降噪 halo。
+        const uint32_t noiseMargin = uint32_t(std::ceil(gpu.parameters.radiusMeters
+            * gpu.camera.projectionMatrix[0][0] * gpu.Width * 0.5f / 2.0f + 1.3f)) + 3;
+        Expect(2 * noiseMargin + 32 < gpu.Width, "Noise ROI does not contain enough fully supported pixels");
         double rowVariance = 0;
         for (uint32_t y = 90; y < 145; ++y)
         {
             double sum = 0, sumSquared = 0;
-            for (uint32_t x = 8; x + 8 < gpu.Width; ++x)
+            for (uint32_t x = noiseMargin; x + noiseMargin < gpu.Width; ++x)
             {
                 const double value = filtered[y * gpu.Width + x].x;
                 sum += value; sumSquared += value * value;
             }
-            const double count = gpu.Width - 16;
+            const double count = gpu.Width - 2 * noiseMargin;
             rowVariance += std::max(0.0, sumSquared/count - (sum/count)*(sum/count));
         }
         const double rowNoise = std::sqrt(rowVariance / 55);
@@ -451,6 +507,112 @@ namespace
         Expect(rowNoise < 0.0065, "Contact shadow retained clustered spatial noise");
         Expect(std::sqrt(squaredError/samples) < 0.125 && std::abs(meanError/samples) < 0.085,
             "Denoise weakened contact occlusion relative to the high-sample reference");
+    }
+
+    void TestAnalyticContact()
+    {
+        Fixture gpu(321, 241); gpu.Initialize();
+        gpu.camera.projectionMatrix = glm::perspectiveRH_ZO(glm::radians(60.0f), float(gpu.Width)/gpu.Height, 0.1f, 100.0f);
+        gpu.camera.inverseProjectionMatrix = glm::inverse(gpu.camera.projectionMatrix);
+        gpu.Plane();
+        // 独立几何基准：有限硬半径内，一个无限平面遮挡另一平面的余弦半球。
+        // 投影到单位圆盘后，遮挡是圆弓面积；不复用 GTAO 的切片或 horizon 公式。
+        gpu.parameters.falloffFraction = 0.001f;
+        for (uint32_t i = 0; i < gpu.Count; ++i)
+        {
+            const glm::vec3 ray = glm::vec3(gpu.position[i]) / gpu.position[i].w;
+            const float floorDepth = ray.y < 0 ? -0.30f/ray.y : 100.0f;
+            const float depth = std::min(2.0f, floorDepth);
+            gpu.position[i] = glm::vec4(ray * depth, depth);
+            gpu.normal[i] = floorDepth < 2 ? glm::vec4(0,1,0,0) : glm::vec4(0,0,1,0);
+        }
+        gpu.Frame(); const auto production = gpu.Read(Result);
+        gpu.parameters.sliceCount = 32; gpu.parameters.stepsPerSide = 32;
+        gpu.Frame(); const auto converged = gpu.Read(Result);
+        double error = 0, appliedError = 0, convergedError = 0, nearContact = 0;
+        uint32_t count = 0, nearCount = 0;
+        for (uint32_t y = 8; y + 8 < gpu.Height; ++y)
+            for (uint32_t x = 80; x + 80 < gpu.Width; ++x)
+            {
+                const uint32_t i = y * gpu.Width + x;
+                const double gap = gpu.position[i].y + 0.30;
+                if (gpu.normal[i].z != 1 || gap < 0.025 || gap > 0.45) continue;
+                const double s = std::clamp(gap / gpu.parameters.radiusMeters, 0.0, 1.0);
+                const double expected = 1.0 - (std::acos(s) - s * std::sqrt(1-s*s)) / 3.141592653589793;
+                error += std::pow(production[i].x - expected, 2);
+                // 默认不透明材质的 Deferred 使用 AO^2；不把低预算 Raw 误当最终合成。
+                appliedError += std::pow(production[i].x * production[i].x - expected, 2);
+                convergedError += std::pow(converged[i].x - expected, 2); ++count;
+                if (gap < 0.07) { nearContact += production[i].x; ++nearCount; }
+            }
+        Expect(count > 1000 && nearCount > 100, "Analytic contact reference lacks samples");
+        std::cout << "analytic finite-radius contact: productionRMSE=" << std::sqrt(error/count)
+            << " appliedRMSE=" << std::sqrt(appliedError/count)
+            << " convergedRMSE=" << std::sqrt(convergedError/count) << " nearVisibility=" << nearContact/nearCount << '\n';
+        Expect(std::sqrt(appliedError/count) < 0.10 && std::sqrt(convergedError/count) < 0.045,
+            "GTAO disagrees with independent cosine-weighted finite-radius geometry");
+        Expect(nearContact/nearCount > 0.4 && nearContact/nearCount < 0.7,
+            "Smoothing removed or over-darkened the contact shadow");
+    }
+
+    void TestFusedDenoise()
+    {
+        for (const auto dimensions : {glm::uvec2(1,1), glm::uvec2(9,7), glm::uvec2(33,25)})
+        {
+            Fixture gpu(dimensions.x, dimensions.y); gpu.Initialize(); gpu.Plane();
+            for (uint32_t i=0; i<gpu.Count; ++i)
+            {
+                const uint32_t x=i%gpu.Width, y=i/gpu.Width;
+                gpu.normal[i]=glm::vec4(glm::normalize(glm::vec3(0.45f*std::sin(float(x)), 0.35f*std::cos(float(y)), 1)),0);
+                if (x>gpu.Width/2 && y>gpu.Height/2) gpu.material[i].z=8;
+                if (x==gpu.Width-1 && y==gpu.Height-1 && gpu.Count>1) gpu.position[i]=glm::vec4(0);
+            }
+            gpu.Frame(); const auto packedEdges=gpu.Read(Edges);
+            for (uint32_t i=0; i<gpu.Count; ++i)
+                gpu.raw[i]=glm::vec4(0.6f+float((i*73)%101)/100.0f, float((i*37)%101)/100.0f,0,0);
+            const auto actual=gpu.Filter();
+            auto index=[&](int x,int y){return uint32_t(std::clamp(y,0,int(gpu.Height)-1))*gpu.Width+uint32_t(std::clamp(x,0,int(gpu.Width)-1));};
+            auto valid=[&](uint32_t i){return gpu.position[i].w>0;};
+            auto compatible=[&](uint32_t a,uint32_t b)
+            {
+                if (!valid(a)||!valid(b)||(gpu.material[a].z==8)!=(gpu.material[b].z==8)) return 0.0f;
+                float t=std::clamp(glm::dot(glm::normalize(glm::vec3(gpu.normal[a])),glm::normalize(glm::vec3(gpu.normal[b])))/0.25f,0.0f,1.0f);
+                return t*t*(3-2*t);
+            };
+            std::vector<glm::vec4> edges(gpu.Count);
+            std::vector<glm::vec2> values(gpu.Count), next(gpu.Count);
+            for (uint32_t i=0;i<gpu.Count;++i)
+            {
+                int x=int(i%gpu.Width), y=int(i/gpu.Width); uint32_t bits=uint32_t(std::round(packedEdges[i].x));
+                edges[i]=glm::vec4((bits>>6)&3,(bits>>4)&3,(bits>>2)&3,bits&3)/3.0f;
+                edges[i]*=glm::vec4(compatible(i,index(x-1,y)),compatible(i,index(x+1,y)),compatible(i,index(x,y-1)),compatible(i,index(x,y+1)));
+                values[i]=valid(i)?glm::vec2(glm::unpackHalf1x16(glm::packHalf1x16(gpu.raw[i].x)),glm::unpackHalf1x16(glm::packHalf1x16(gpu.raw[i].y))):glm::vec2(1);
+            }
+            // 标量全图三次执行作为融合/halo/barrier 的独立调度基准，不复用 GPU tile。
+            for (int pass=0;pass<3;++pass)
+            {
+                for (uint32_t i=0;i<gpu.Count;++i)
+                {
+                    if (!valid(i)) {next[i]=glm::vec2(1);continue;}
+                    int x=int(i%gpu.Width),y=int(i/gpu.Width);
+                    auto l=index(x-1,y),r=index(x+1,y),t=index(x,y-1),b=index(x,y+1);
+                    auto e=edges[i]*glm::vec4(edges[l].y,edges[r].x,edges[t].w,edges[b].z);
+                    glm::vec4 d=0.425f*glm::vec4(e.x*edges[l].z+e.z*edges[t].x,e.y*edges[r].z+e.z*edges[t].y,
+                        e.x*edges[l].w+e.w*edges[b].x,e.y*edges[r].w+e.w*edges[b].y);
+                    const float center=pass==2?1.2f:0.24f;
+                    next[i]=(values[i]*center+values[l]*e.x+values[r]*e.y+values[t]*e.z+values[b]*e.w
+                        +values[index(x-1,y-1)]*d.x+values[index(x+1,y-1)]*d.y
+                        +values[index(x-1,y+1)]*d.z+values[index(x+1,y+1)]*d.w)
+                        /(center+e.x+e.y+e.z+e.w+d.x+d.y+d.z+d.w);
+                }
+                values.swap(next);
+            }
+            for (uint32_t i=0;i<gpu.Count;++i)
+                for (int channel=0;channel<2;++channel)
+                    Expect(std::abs(actual[i][channel]-std::clamp(values[i][channel],0.0f,1.0f))<0.001f,
+                        "Fused denoise differs from independent full-image passes at a tile/image boundary");
+        }
+        std::cout << "fused denoise versus three full-image passes, odd sizes and dual channels: PASS\n";
     }
 
     void BenchmarkPasses()
@@ -462,7 +624,7 @@ namespace
         gpu.Frame();
         constexpr uint32_t runs = 64;
         VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        query.queryType = VK_QUERY_TYPE_TIMESTAMP; query.queryCount = 2 * runs + 1;
+        query.queryType = VK_QUERY_TYPE_TIMESTAMP; query.queryCount = 3 * runs + 1;
         Require(vkCreateQueryPool(gpu.device, &query, nullptr, &gpu.timestamps), "create timestamp pool");
         VkPhysicalDeviceProperties properties{}; vkGetPhysicalDeviceProperties(gpu.physical, &properties);
         Expect(properties.limits.timestampComputeAndGraphics, "Compute timestamps unavailable");
@@ -470,23 +632,31 @@ namespace
         vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 0);
         for (uint32_t run = 0; run < runs; ++run)
         {
+            for (uint32_t mip = 0; mip < gpu.images[Depth].levels; ++mip)
+            {
+                gpu.parameters.sourceMip = int32_t(mip)-1;
+                gpu.Dispatch(0, gpu.depthSets[mip], mip);
+            }
+            vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 3 * run + 1);
             gpu.Dispatch(1, gpu.mainSet);
-            vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 2 * run + 1);
+            vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 3 * run + 2);
             gpu.Dispatch(2, gpu.denoiseSet);
-            vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 2 * run + 2);
+            vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 3 * run + 3);
         }
         gpu.Submit();
-        std::array<uint64_t, 2 * runs + 1> times{};
+        std::array<uint64_t, 3 * runs + 1> times{};
         Require(vkGetQueryPoolResults(gpu.device, gpu.timestamps, 0, query.queryCount, sizeof(times),
             times.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "read timestamps");
-        std::vector<double> main, denoise;
+        std::vector<double> depth, main, denoise;
         for (uint32_t run = 16; run < runs; ++run)
         {
-            main.push_back((times[2*run+1]-times[2*run]) * properties.limits.timestampPeriod / 1e6);
-            denoise.push_back((times[2*run+2]-times[2*run+1]) * properties.limits.timestampPeriod / 1e6);
+            depth.push_back((times[3*run+1]-times[3*run]) * properties.limits.timestampPeriod / 1e6);
+            main.push_back((times[3*run+2]-times[3*run+1]) * properties.limits.timestampPeriod / 1e6);
+            denoise.push_back((times[3*run+3]-times[3*run+2]) * properties.limits.timestampPeriod / 1e6);
         }
-        std::sort(main.begin(), main.end()); std::sort(denoise.begin(), denoise.end());
-        std::cout << "1920x1080 GPU median (48 warm samples): main=" << main[main.size()/2]
+        std::sort(depth.begin(), depth.end()); std::sort(main.begin(), main.end()); std::sort(denoise.begin(), denoise.end());
+        std::cout << "1920x1080 GPU median (48 warm samples): depth=" << depth[depth.size()/2]
+            << " ms main=" << main[main.size()/2]
             << " ms denoise=" << denoise[denoise.size()/2] << " ms\n";
     }
 }
@@ -549,8 +719,11 @@ bool TestGTAOGpuContract()
                 "Denoise crossed a hard normal edge");
             std::cout << "depth/normal/material edges and independent front/back channels: PASS\n";
         }
-        TestSpatialQuality();
         BenchmarkPasses();
+        TestSpatialQuality();
+        TestTiltedPlanes();
+        TestAnalyticContact();
+        TestFusedDenoise();
         Expect(validationErrors==0,"GTAO Vulkan validation errors");
         std::cout << "GTAO production GPU contract: PASS\n"; return true;
     }

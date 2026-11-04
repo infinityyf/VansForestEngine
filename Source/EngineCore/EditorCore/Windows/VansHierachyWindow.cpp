@@ -1,4 +1,7 @@
+#include "../VansEditorWidgets.h"
 #include "VansHierachyWindow.h"
+#include "../Hierarchy/VansHierarchyViewModel.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorRuntimePreviewProjector.h"
 #include "../VansPrefabEditService.h"
 
@@ -22,11 +25,9 @@
 
 #include "imgui.h"
 
-#include <functional>
+#include <algorithm>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,13 +56,6 @@ bool AcceptSceneEntityDrop(std::string& entityGuid)
 
     entityGuid = handle.entityGuid.empty() ? handle.guid : handle.entityGuid;
     return !entityGuid.empty();
-}
-
-std::string AnchorHierarchyKey(
-	const std::string& animationComponentGuid,
-	const std::string& anchorGuid)
-{
-	return "@anchor/" + animationComponentGuid + "/" + anchorGuid;
 }
 
 bool IsSelectedHandle(const Vans::EditorObjectHandle& handle)
@@ -191,26 +185,55 @@ void ReparentDroppedEntity(
 }
 }
 
-struct VansHierachuWindow::HierarchyIndex
-{
-    Vans::SceneDocumentSnapshot snapshot;
-    std::unordered_map<std::string, std::vector<std::size_t>> children;
-    std::unordered_set<std::string> entitiesWithAnimation;
-    std::unordered_map<std::string, std::string> parentKeys, anchorOwners;
-    std::vector<std::string> ids, names;
-};
 
-VansHierachuWindow::VansHierachuWindow() : m_Hierarchy(std::make_unique<HierarchyIndex>()) {}
+struct VansHierachuWindow::View
+{
+    Vans::VansHierarchyViewModel model;
+    std::string documentToken, revealTarget, dragSource, focusTarget;
+    float contentWidth = 0, measuredFontSize = 0, measuredIndent = 0, measuredPadding = 0;
+    ImFont* measuredFont = nullptr;
+    bool widthDirty = true;
+};
+VansHierachuWindow::VansHierachuWindow() : m_View(std::make_unique<View>()) {}
 VansHierachuWindow::~VansHierachuWindow() = default;
+
+void VansHierachuWindow::Update(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
+{
+    VANS_PROFILE_SCOPE("Editor::HierarchyUpdate", Vans::ProfileCategory::Editor);
+    const auto token=VansEditorWindow::ActiveDocumentToken();
+    if(m_View->documentToken!=token)
+    {
+        *m_View=View{};m_View->documentToken=token;m_SelectionRevision=0;
+    }
+    const auto* document=VansEditorWindow::GetSceneDocument();
+    m_View->model.SetDocument(document?document->CreateSnapshot():Vans::SceneDocumentSnapshot{});
+    const auto selection=Vans::VansEditorSelectionService::Get().Snapshot();
+    if(selection.revision!=m_SelectionRevision)
+    {
+        m_SelectionRevision=selection.revision;
+        m_View->revealTarget=selection.source=="Hierarchy"?std::string{}:
+            Vans::VansHierarchyViewModel::ObjectKey(selection.active);
+    }
+    Vans::EditorAPI::IAnimationEditorAPI& animationAPI = editorAPI;
+    Vans::EditorAPI::SceneSkeletonHierarchySnapshot skeletons;
+    for(const auto& owner:m_View->model.AnimationEntities())
+        if(m_View->model.IsExpanded(owner) || !m_View->revealTarget.empty())
+        {
+            auto value=animationAPI.GetSceneSkeletonHierarchy(owner);
+            for(auto& rig:value.rigs)skeletons.rigs.push_back(std::move(rig));
+        }
+    m_View->model.SetSkeletons(std::move(skeletons));
+    if(!m_View->revealTarget.empty())m_View->model.Reveal(m_View->revealTarget);
+    if (m_View->model.UpdateVisibleRows()) m_View->widthDirty = true;
+}
 
 void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 {
-	Vans::EditorAPI::IAnimationEditorAPI& animationAPI = editorAPI;
 	Vans::EditorAPI::IPlayModeEditorAPI& playModeAPI = editorAPI;
 	Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI = editorAPI;
     Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI = editorAPI;
     VANS_PROFILE_SCOPE("Editor::HierarchyWindow", Vans::ProfileCategory::Editor);
-    if (!ImGui::Begin("Hierarchy"))
+    if (!ImGui::Begin("Hierarchy", nullptr, ImGuiWindowFlags_HorizontalScrollbar))
     {
         ImGui::End();
         return;
@@ -223,12 +246,11 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
         Vans::VansSceneViewCommands::RequestFrameSelection();
 
     const Vans::VansSceneDocument* document = VansEditorWindow::GetSceneDocument();
-    const auto snapshot = document ? document->CreateSnapshot() : Vans::SceneDocumentSnapshot{};
+    const auto& snapshot = m_View->model.Document();
     const Vans::VansSerializedValue& sceneRoot = snapshot.Root();
     const Vans::VansSerializedValue* entities = Vans::FindObjectField(sceneRoot, "entities");
     if (!entities || entities->kind != Vans::VansSerializedValue::Kind::Array)
     {
-        *m_Hierarchy = HierarchyIndex{};
         ImGui::TextDisabled("No Scene document loaded");
         ImGui::End();
         return;
@@ -334,7 +356,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
         ImGui::EndDisabled();
         ImGui::EndPopup();
     }
-    ImGui::Separator();
+    VansEditorWidgets::TaskSpacing();
 
     if (ImGui::Selectable("Scene Settings", Vans::VansEditorSelectionService::Get().IsSceneSelected()))
         Vans::VansEditorSelectionService::Get().SelectScene("Hierarchy");
@@ -345,108 +367,16 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
 			ReparentDroppedEntity(runtimeSceneAPI, sceneInteractionAPI, droppedEntityGuid, std::nullopt, reparentPolicy);
         ImGui::EndDragDropTarget();
     }
-    ImGui::Separator();
+    VansEditorWidgets::TaskSpacing();
 
-    // Hold the immutable root so identity also catches prefab refresh and document replacement.
-    if (&m_Hierarchy->snapshot.Root() != &snapshot.Root())
-    {
-        *m_Hierarchy = HierarchyIndex{};
-        m_Hierarchy->snapshot = snapshot;
-        m_Hierarchy->ids.resize(entities->arrayItems.size());
-        m_Hierarchy->names.resize(entities->arrayItems.size());
-        auto& children = m_Hierarchy->children;
-        auto& entitiesWithAnimation = m_Hierarchy->entitiesWithAnimation;
-        auto& parentKeys = m_Hierarchy->parentKeys;
-        auto& anchorOwners = m_Hierarchy->anchorOwners;
-        for (std::size_t index = 0; index < entities->arrayItems.size(); ++index)
-        {
-            const Vans::VansSerializedValue& entity = entities->arrayItems[index];
-            const std::string entityGuid = Vans::ReadSerializedStringField(entity, "id");
-            m_Hierarchy->ids[index] = entityGuid;
-            m_Hierarchy->names[index] = Vans::ReadSerializedStringField(entity, "name", "Unnamed Entity");
-            const Vans::VansSerializedValue* components = Vans::FindObjectField(entity, "components");
-            if (components && components->kind == Vans::VansSerializedValue::Kind::Array)
-            {
-                for (const Vans::VansSerializedValue& component : components->arrayItems)
-                {
-                    if (Vans::ReadSerializedStringField(component, "type") == "Animation")
-                    {
-                        entitiesWithAnimation.insert(entityGuid);
-                        break;
-                    }
-                }
-            }
-            const Vans::VansSerializedValue* parentValue = Vans::FindObjectField(entity, "parent");
-            std::string hierarchyParent;
-            if (parentValue && !parentValue->IsNull())
-            {
-                Vans::VansSceneParentReference parent;
-                std::string error;
-                if (Vans::TryReadSceneParentReference(*parentValue, parent, error))
-                {
-                    hierarchyParent = parent.IsAnchor()
-                        ? AnchorHierarchyKey(parent.animationComponentGuid.ToString(), parent.anchorGuid.ToString())
-                        : parent.entityGuid.ToString();
-                    if (parent.IsAnchor()) anchorOwners[hierarchyParent] = parent.entityGuid.ToString();
-                }
-            }
-            children[hierarchyParent].push_back(index);
-            parentKeys[entityGuid] = hierarchyParent;
-        }
-    }
-    const auto& children = m_Hierarchy->children;
-    const auto& entitiesWithAnimation = m_Hierarchy->entitiesWithAnimation;
-    const auto& anchorOwners = m_Hierarchy->anchorOwners;
 
-    const auto selection = Vans::VansEditorSelectionService::Get().Snapshot();
-    const bool reveal = selection.revision != m_SelectionRevision && selection.source != "Hierarchy";
-    m_SelectionRevision = selection.revision;
-    std::unordered_set<std::string> revealAncestors;
-    std::string revealTarget;
-    if (reveal)
-    {
-        auto parentKeys = m_Hierarchy->parentKeys;
-        const auto& active = selection.active;
-        const auto addRigPaths = [&](const std::string& entity)
-        {
-			const auto skeleton = animationAPI.GetSceneSkeletonHierarchy(entity);
-            for (const auto& rig : skeleton.rigs)
-            {
-                for (const auto& bone : rig.bones)
-                    parentKeys[AnchorHierarchyKey(rig.animationComponentGuid, bone.guid)] =
-                        bone.parentIndex >= 0 && bone.parentIndex < static_cast<int>(rig.bones.size())
-                        ? AnchorHierarchyKey(rig.animationComponentGuid, rig.bones[bone.parentIndex].guid) : rig.entityGuid;
-                for (const auto& socket : rig.sockets)
-                    parentKeys[AnchorHierarchyKey(rig.animationComponentGuid, socket.guid)] =
-                        socket.parentBoneIndex >= 0 && socket.parentBoneIndex < static_cast<int>(rig.bones.size())
-                        ? AnchorHierarchyKey(rig.animationComponentGuid, rig.bones[socket.parentBoneIndex].guid) : rig.entityGuid;
-            }
-        };
-        if (active.domain == Vans::EditorObjectDomain::SceneEntity)
-            revealTarget = active.entityGuid.empty() ? active.guid : active.entityGuid;
-        else if (active.domain == Vans::EditorObjectDomain::SceneSubObject)
-        {
-            addRigPaths(active.entityGuid);
-            revealTarget = AnchorHierarchyKey(active.componentGuid, active.subObjectGuid);
-        }
-        std::unordered_set<std::string> visited;
-        std::string key = revealTarget;
-        while (!key.empty() && visited.insert(key).second)
-        {
-            if (!parentKeys.count(key))
-            {
-                const auto owner = anchorOwners.find(key);
-                if (owner != anchorOwners.end()) addRigPaths(owner->second);
-            }
-            const auto parent = parentKeys.find(key);
-            if (parent == parentKeys.end()) break;
-            key = parent->second;
-            if (!key.empty()) revealAncestors.insert(key);
-        }
-    }
     const auto revealRow = [&](const std::string& key)
     {
-        if (reveal && key == revealTarget) ImGui::SetScrollHereY(.5f);
+        if (key==m_View->revealTarget)
+        {
+            ImGui::SetScrollHereY(.5f);
+            m_View->revealTarget.clear();
+        }
     };
     const auto selectRow = [&](const Vans::EditorObjectHandle& handle)
     {
@@ -458,161 +388,56 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) Vans::VansSceneViewCommands::RequestFrameSelection();
     };
 
-	std::function<void(const std::string&)> drawChildren;
-	struct RigRows
-	{
-		std::vector<std::vector<int>> children;
-		std::vector<std::vector<const Vans::EditorAPI::SceneSkeletonHierarchySocket*>> sockets;
-	};
-	std::function<void(const Vans::EditorAPI::SceneSkeletonHierarchyRig&, const RigRows&, int)> drawBone;
-	drawBone = [&](const Vans::EditorAPI::SceneSkeletonHierarchyRig& rig, const RigRows& rows, int boneIndex)
-	{
-		if (boneIndex < 0 || boneIndex >= static_cast<int>(rig.bones.size()))
-			return;
-		const auto& bone = rig.bones[static_cast<std::size_t>(boneIndex)];
-		if (bone.guid.empty())
-			return;
-		const auto& childBones = rows.children[static_cast<std::size_t>(boneIndex)];
-		const auto& sockets = rows.sockets[static_cast<std::size_t>(boneIndex)];
-		const std::string boneKey = AnchorHierarchyKey(rig.animationComponentGuid, bone.guid);
-		const bool hasChildren = !childBones.empty() || !sockets.empty()
-			|| children.find(boneKey) != children.end();
-
-		Vans::EditorObjectHandle handle;
-		handle.domain = Vans::EditorObjectDomain::SceneSubObject;
-		handle.guid = bone.guid;
-		handle.entityGuid = rig.entityGuid;
-		handle.componentGuid = rig.animationComponentGuid;
-		handle.componentType = "Animation";
-		handle.subObjectKind = Vans::SceneSubObjectKind::Bone;
-		handle.subObjectGuid = bone.guid;
-		handle.subObjectName = bone.name;
-		handle.displayName = bone.name;
-
-		ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow;
-		if (!hasChildren)
-			flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-		if (IsSelectedHandle(handle))
-			flags |= ImGuiTreeNodeFlags_Selected;
-		const std::string nodeId = "bone/" + rig.animationComponentGuid + "/" + bone.guid;
-		if (revealAncestors.count(boneKey)) ImGui::SetNextItemOpen(true);
-		const bool open = ImGui::TreeNodeEx(nodeId.c_str(), flags, "%s", bone.name.c_str());
-		revealRow(boneKey);
-		selectRow(handle);
-		if (ImGui::BeginPopupContextItem((nodeId + "/context").c_str()))
-		{
-			if (ImGui::MenuItem("Create Empty Child"))
-				createEmptyObject(ParentReferenceFromHandle(handle));
-			ImGui::EndPopup();
-		}
-		if (ImGui::BeginDragDropTarget())
-		{
-			std::string droppedEntityGuid;
-			if (AcceptSceneEntityDrop(droppedEntityGuid))
-			{
-				Vans::VansSceneParentReference parent;
-				parent.kind = Vans::VansSceneParentKind::Bone;
-				if (Vans::VansAssetGuid::TryParse(rig.entityGuid, parent.entityGuid)
-					&& Vans::VansAssetGuid::TryParse(rig.animationComponentGuid, parent.animationComponentGuid)
-					&& Vans::VansAssetGuid::TryParse(bone.guid, parent.anchorGuid))
-				{
-					ReparentDroppedEntity(runtimeSceneAPI, sceneInteractionAPI, droppedEntityGuid, std::move(parent), reparentPolicy);
-				}
-			}
-			ImGui::EndDragDropTarget();
-		}
-		if (!open || !hasChildren)
-			return;
-		for (const int childBone : childBones)
-			drawBone(rig, rows, childBone);
-		for (const auto* socket : sockets)
-		{
-			const std::string socketKey = AnchorHierarchyKey(rig.animationComponentGuid, socket->guid);
-			const bool socketHasChildren = children.find(socketKey) != children.end();
-			Vans::EditorObjectHandle socketHandle;
-			socketHandle.domain = Vans::EditorObjectDomain::SceneSubObject;
-			socketHandle.guid = socket->guid;
-			socketHandle.entityGuid = rig.entityGuid;
-			socketHandle.componentGuid = rig.animationComponentGuid;
-			socketHandle.componentType = "Animation";
-			socketHandle.subObjectKind = Vans::SceneSubObjectKind::Socket;
-			socketHandle.subObjectGuid = socket->guid;
-			socketHandle.subObjectName = socket->name;
-			socketHandle.displayName = socket->name;
-			ImGuiTreeNodeFlags socketFlags = ImGuiTreeNodeFlags_SpanAvailWidth
-				| ImGuiTreeNodeFlags_OpenOnArrow;
-			if (!socketHasChildren)
-				socketFlags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-			if (IsSelectedHandle(socketHandle))
-				socketFlags |= ImGuiTreeNodeFlags_Selected;
-			const std::string socketId = "socket/" + rig.animationComponentGuid + "/" + socket->guid;
-			if (revealAncestors.count(socketKey)) ImGui::SetNextItemOpen(true);
-			const bool socketOpen = ImGui::TreeNodeEx(
-				socketId.c_str(), socketFlags, "[Socket] %s", socket->name.c_str());
-			revealRow(socketKey);
-			selectRow(socketHandle);
-			if (ImGui::BeginPopupContextItem((socketId + "/context").c_str()))
-			{
-				if (ImGui::MenuItem("Create Empty Child"))
-					createEmptyObject(ParentReferenceFromHandle(socketHandle));
-				ImGui::EndPopup();
-			}
-			if (ImGui::BeginDragDropTarget())
-			{
-				std::string droppedEntityGuid;
-				if (AcceptSceneEntityDrop(droppedEntityGuid))
-				{
-					Vans::VansSceneParentReference parent;
-					parent.kind = Vans::VansSceneParentKind::Socket;
-					if (Vans::VansAssetGuid::TryParse(rig.entityGuid, parent.entityGuid)
-						&& Vans::VansAssetGuid::TryParse(rig.animationComponentGuid, parent.animationComponentGuid)
-						&& Vans::VansAssetGuid::TryParse(socket->guid, parent.anchorGuid))
-					{
-						ReparentDroppedEntity(runtimeSceneAPI, sceneInteractionAPI, droppedEntityGuid, std::move(parent), reparentPolicy);
-					}
-				}
-				ImGui::EndDragDropTarget();
-			}
-			if (socketOpen && socketHasChildren)
-			{
-				drawChildren(socketKey);
-				ImGui::TreePop();
-			}
-		}
-		drawChildren(boneKey);
-		ImGui::TreePop();
-	};
-
-    drawChildren = [&](const std::string& parent)
+    using Model=Vans::VansHierarchyViewModel;
+    const auto treeRow=[&](const Model::Node& node)
     {
-        const auto found = children.find(parent);
-        if (found == children.end())
-            return;
-
-        for (const std::size_t index : found->second)
+        ImGuiTreeNodeFlags flags=ImGuiTreeNodeFlags_SpanAvailWidth|ImGuiTreeNodeFlags_OpenOnArrow|
+            ImGuiTreeNodeFlags_NoTreePushOnOpen;
+        if(!node.HasChildren())flags|=ImGuiTreeNodeFlags_Leaf;
+        if(IsSelectedHandle(node.handle))flags|=ImGuiTreeNodeFlags_Selected;
+        const bool focusRequested=node.key==m_View->focusTarget;
+        if(focusRequested)ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemOpen(m_View->model.IsExpanded(node.key),ImGuiCond_Always);
+        const bool open=ImGui::TreeNodeEx(node.key.c_str(),flags,
+            node.kind==Model::Kind::Socket?"[Socket] %s":"%s",node.name.c_str());
+        if(node.HasChildren() && open!=m_View->model.IsExpanded(node.key))m_View->model.SetExpanded(node.key,open);
+        if(focusRequested) {ImGui::SetScrollHereY(.5f);m_View->focusTarget.clear();}
+        // 扁平绘制不使用 ImGui TreePush；父子键盘导航仍按模型中的稳定关系进行。
+        if(ImGui::IsItemFocused() && !ImGui::IsItemToggledOpen())
         {
-            const Vans::VansSerializedValue& entity = entities->arrayItems[index];
-            const std::string& id = m_Hierarchy->ids[index];
-            const std::string& name = m_Hierarchy->names[index];
-			const bool hasRig = entitiesWithAnimation.find(id) != entitiesWithAnimation.end();
-            const bool hasChildren = children.find(id) != children.end() || hasRig;
-
-            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow;
-            if (!hasChildren)
-                flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-            Vans::EditorObjectHandle rowHandle;
-            rowHandle.domain = Vans::EditorObjectDomain::SceneEntity;
-            rowHandle.guid = rowHandle.entityGuid = id;
-            if (Vans::VansEditorSelectionService::Get().Contains(rowHandle))
-                flags |= ImGuiTreeNodeFlags_Selected;
-
-            if (revealAncestors.count(id)) ImGui::SetNextItemOpen(true);
-            const bool open = ImGui::TreeNodeEx(id.c_str(), flags, "%s", name.c_str());
-            revealRow(id);
-            selectRow(rowHandle);
-
+            if(ImGui::IsKeyPressed(ImGuiKey_LeftArrow,false) && (!node.HasChildren() || !open))
+                m_View->focusTarget=node.parent;
+            else if(ImGui::IsKeyPressed(ImGuiKey_RightArrow,false) && open && !node.children.empty())
+                m_View->focusTarget=m_View->model.Nodes()[node.children.front()].key;
+        }
+        revealRow(node.key);selectRow(node.handle);
+    };
+    const auto drawAnchor=[&](const Model::Node& node)
+    {
+        treeRow(node);
+        if(ImGui::BeginPopupContextItem((node.key+"/context").c_str()))
+        {
+            if(ImGui::MenuItem("Create Empty Child"))createEmptyObject(ParentReferenceFromHandle(node.handle));
+            ImGui::EndPopup();
+        }
+        if(ImGui::BeginDragDropTarget())
+        {
+            std::string child;
+            if(AcceptSceneEntityDrop(child))
+                if(auto parent=ParentReferenceFromHandle(node.handle))
+                    ReparentDroppedEntity(runtimeSceneAPI,sceneInteractionAPI,child,std::move(parent),reparentPolicy);
+            ImGui::EndDragDropTarget();
+        }
+    };
+    const auto drawEntity=[&](const Model::Node& node)->bool
+    {
+        const auto& id=node.key;
+        const auto& name=node.name;
+        const auto& rowHandle=node.handle;
+        treeRow(node);
             if (!id.empty() && ImGui::BeginDragDropSource())
             {
+                m_View->dragSource=id;
                 Vans::EditorObjectHandle handle;
                 handle.domain = Vans::EditorObjectDomain::SceneEntity;
                 handle.guid = id;
@@ -802,18 +627,14 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                     duplicateEntity();
                     ImGui::CloseCurrentPopup();
                     ImGui::EndPopup();
-                    if (open && hasChildren)
-                        ImGui::TreePop();
-                    return;
+                    return false;
                 }
                 if (ImGui::MenuItem("Delete"))
                 {
                     deleteEntity();
                     ImGui::CloseCurrentPopup();
                     ImGui::EndPopup();
-                    if (open && hasChildren)
-                        ImGui::TreePop();
-                    return;
+                    return false;
                 }
                 ImGui::EndPopup();
             }
@@ -823,44 +644,61 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                 ImGui::IsKeyPressed(ImGuiKey_Delete, false))
             {
                 deleteEntity();
-                if (open && hasChildren)
-                    ImGui::TreePop();
-                return;
+                return false;
             }
 
-            if (open && hasChildren)
-            {
-				if (hasRig)
-				{
-					const Vans::EditorAPI::SceneSkeletonHierarchySnapshot skeletonHierarchy =
-						animationAPI.GetSceneSkeletonHierarchy(id);
-					for (const auto& rig : skeletonHierarchy.rigs)
-					{
-						RigRows rows;
-						rows.children.resize(rig.bones.size());
-						rows.sockets.resize(rig.bones.size());
-						// 按原数组顺序建邻接表；递归绘制不再逐骨扫描整副骨架。
-						for (int index = 0; index < static_cast<int>(rig.bones.size()); ++index)
-						{
-							const int parent = rig.bones[static_cast<std::size_t>(index)].parentIndex;
-							if (parent >= 0 && parent < static_cast<int>(rig.bones.size()))
-								rows.children[static_cast<std::size_t>(parent)].push_back(index);
-						}
-						for (const auto& socket : rig.sockets)
-							if (socket.parentBoneIndex >= 0 && socket.parentBoneIndex < static_cast<int>(rig.bones.size()))
-								rows.sockets[static_cast<std::size_t>(socket.parentBoneIndex)].push_back(&socket);
-						for (int boneIndex = 0; boneIndex < static_cast<int>(rig.bones.size()); ++boneIndex)
-							if (rig.bones[static_cast<std::size_t>(boneIndex)].parentIndex < 0)
-								drawBone(rig, rows, boneIndex);
-					}
-				}
-                drawChildren(id);
-                ImGui::TreePop();
-            }
-        }
+        return true;
     };
-
-    drawChildren({});
+    const auto& rows=m_View->model.VisibleRows();
+    const auto& style = ImGui::GetStyle();
+    if (m_View->widthDirty || m_View->measuredFont != ImGui::GetFont() ||
+        m_View->measuredFontSize != ImGui::GetFontSize() || m_View->measuredIndent != style.IndentSpacing ||
+        m_View->measuredPadding != style.FramePadding.x)
+    {
+        m_View->contentWidth = 0;
+        for (const auto& row : rows)
+        {
+            const auto& node = m_View->model.Nodes()[row.node];
+            const float prefix = node.kind == Model::Kind::Socket ? ImGui::CalcTextSize("[Socket] ").x : 0;
+            m_View->contentWidth = std::max(m_View->contentWidth, row.depth * style.IndentSpacing +
+                ImGui::GetFontSize() + style.FramePadding.x * 2 + prefix + ImGui::CalcTextSize(node.name.c_str()).x);
+        }
+        m_View->measuredFont = ImGui::GetFont();
+        m_View->measuredFontSize = ImGui::GetFontSize();
+        m_View->measuredIndent = style.IndentSpacing;
+        m_View->measuredPadding = style.FramePadding.x;
+        m_View->widthDirty = false;
+    }
+    // 与 Console 的范围保留方式一致，长名称离开视窗后横向滚动范围仍然稳定。
+    const auto rowsOrigin = ImGui::GetCursorPos();
+    ImGui::Dummy(ImVec2(m_View->contentWidth, 0));
+    ImGui::SetCursorPos(rowsOrigin);
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(rows.size()),ImGui::GetTextLineHeightWithSpacing());
+    const auto includeKey=[&](const std::string& key)
+    {
+        if(auto row=m_View->model.FindVisibleRow(key))clipper.IncludeItemByIndex(static_cast<int>(*row));
+    };
+    includeKey(m_View->revealTarget);
+    includeKey(m_View->focusTarget);
+    for(const auto& object:Vans::VansEditorSelectionService::Get().Snapshot().objects)
+        includeKey(Model::ObjectKey(object));
+    if(ImGui::GetDragDropPayload())includeKey(m_View->dragSource);
+    else m_View->dragSource.clear();
+    bool continueDrawing=true;
+    while(continueDrawing && clipper.Step())
+        for(int index=clipper.DisplayStart;index<clipper.DisplayEnd;++index)
+        {
+            const auto& row=rows[static_cast<std::size_t>(index)];
+            const auto& node=m_View->model.Nodes()[row.node];
+            const float indent=row.depth*ImGui::GetStyle().IndentSpacing;
+            if(indent>0)ImGui::Indent(indent);
+            if(node.kind==Model::Kind::Entity)continueDrawing=drawEntity(node);
+            else drawAnchor(node);
+            if(indent>0)ImGui::Unindent(indent);
+            if(!continueDrawing)break;
+        }
+    clipper.End();
     ImGui::InvisibleButton("HierarchyEmptyDrop", ImVec2(-1, std::max(32.0f, ImGui::GetContentRegionAvail().y)));
     if (ImGui::BeginDragDropTarget())
     {

@@ -7,7 +7,6 @@
 #include "../../SceneCore/VansScenePhysicsComponentConfig.h"
 
 class VansScriptCharacterControllerComponent;
-class VansScriptClothComponent;
 class VansScriptPhysicsComponent;
 
 namespace VansGraphics
@@ -16,7 +15,6 @@ namespace VansGraphics
 	{
 		bool success = false;
 		VansScriptPhysicsComponent* physics = nullptr;
-		VansScriptClothComponent* cloth = nullptr;
 		VansScriptCharacterControllerComponent* characterController = nullptr;
 		std::string error;
 	};
@@ -24,7 +22,7 @@ namespace VansGraphics
 	class VansScenePhysicsComponentBuilder
 	{
 	public:
-		static VansScenePhysicsBuildResult BuildPhysicsClothAndCharacter(
+		static VansScenePhysicsBuildResult BuildPhysicsAndCharacter(
 			VansScene& scene,
 			VansScriptObject& object,
 			const Vans::VansScenePhysicsComponentsConfig& components,
@@ -37,13 +35,6 @@ namespace VansGraphics
 			const Vans::VansScenePhysicsNodeConfig& config,
 			VansRenderNode* associatedRenderNode,
 			uint32_t standaloneTransformID,
-			std::string& error);
-
-		static std::unique_ptr<VansEngine::VansClothNode> CreateClothNode(
-			VansScene& scene,
-			const Vans::VansSceneClothNodeConfig& config,
-			VansRenderNode* associatedRenderNode,
-			std::string& profileGuid,
 			std::string& error);
 
 		static std::unique_ptr<VansEngine::VansCharacterControllerNode> CreateCharacterControllerNode(

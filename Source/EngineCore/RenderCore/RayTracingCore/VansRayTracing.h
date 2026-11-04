@@ -1,5 +1,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
+#include "VansGIFrameAccess.h"
+#include "../VansRenderRuntimeConfig.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -15,17 +17,20 @@
 #include "../../RenderCore/VulkanCore/VansShader.h"
 #include "../../RenderCore/GICore/VansGISettings.h"
 #include "../GICore/VansGIProbeDispatchParameters.h"
+#include "../GICore/VansGIProbeAtlasResidency.h"
 #include "../GICore/VansGIMemoryPublication.h"
 #include "../GICore/VansGIFrameWorkPublication.h"
 #include "../../RenderCore/GICore/VansGIInstanceMaterial.h"
-#include "../../RenderCore/GICore/VansGIProbeWorkScheduler.h"
+#include "../../RenderCore/GICore/VansGIProbeWork.h"
+#include "../GICore/VansGIProbeQueue.h"
 #include "../../RenderCore/GICore/VansGILightingChangeTracker.h"
 #include "../../RenderCore/GICore/VansGIProbeLayout.h"
 #include "../../RenderCore/GICore/VansGIWorld.h"
-#include "../../RenderCore/GICore/VansGIScrollingGrid.h"
+#include "../../RenderCore/GICore/VansGIProbeClipmap.h"
 #include "../../ScriptCore/VansCommonUtils.h"
 namespace VansGraphics
 {
+    class VansRayTracingGeometry;
 	inline constexpr uint32_t GIRTPreviewModeCount = 12u;
 
 	class VansScene;
@@ -33,6 +38,8 @@ namespace VansGraphics
 	class VansSSGIHistory;
 	struct VansRenderLightFrameData;
 	struct VansRenderMaterialFrameData;
+    struct VansFrameSubmitNode;
+
 }
 namespace VansGraphics
 {
@@ -49,6 +56,18 @@ namespace VansGraphics
 		glm::vec4 updateParams;     // x = update frame, yz = reserved, w = rays per complete probe
 	};
 	static_assert(sizeof(GIRTPreviewPushConstant) == 64, "GI RT preview push constant layout must match GLSL");
+
+    // 既有 GI owner 的借用绑定数据；逻辑区域数仍由实际资源发布决定。
+    struct VansGIConsumerDescriptors
+    {
+        std::vector<VkDescriptorImageInfo> irradiance;
+        std::vector<VkDescriptorImageInfo> visibility;
+        std::vector<VkDescriptorBufferInfo> probeState;
+        std::vector<VkDescriptorBufferInfo> previousProbeState;
+        VkDescriptorBufferInfo layout{};
+        std::vector<VkDescriptorBufferInfo> scheduleControls;
+        VkDescriptorBufferInfo queueInput{};
+    };
 
 	class VansRayTracing
 	{
@@ -68,16 +87,20 @@ namespace VansGraphics
         // 调用点必须已通过现有提交 fence 确认 GPU 完成；这些函数不会新增等待。
         void CompleteGIProbeUpdate(VkFence completionFence);
         void DiscardGIProbeUpdate();
+        void SetProbeViewPrediction(const glm::mat4& viewProjection,glm::vec3 position)
+        {m_State->m_QueueFrame.viewProjection=viewProjection;m_State->m_QueueFrame.viewPosition=glm::vec4(position,1.f);}
         VansRayTracing(std::shared_ptr<VansGIMemoryPublication> memory,
             std::shared_ptr<VansGIFrameWorkPublication> work)
             : m_MemoryPublication(std::move(memory)), m_WorkPublication(std::move(work)) {}
 
 		void DispatchRayTracing(VansVKDevice* device, VansVKCommandBuffer* commandBuffer, VansScene* scene);
+        void AppendFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages,
+            VansGIFrameAccess access) const;
 		bool PrepareClothMaterialUpdates(const VansRenderMaterialFrameData& frame);
 		void InvalidateClothTextureDescriptors();
 		
 		bool CreateRayTracingResource(VansVKDevice* device, VansVKCommandBuffer* commandBuffer,
-			VansScene* scene, const VansGISettings& settings, const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
+			VansScene* scene, const VansRayTracingGeometry& geometry, const VansGISettings& settings, const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
 		const std::string& GetResourceError() const { return m_ResourceError; }
 		const VansGISettings& GetAppliedSettings() const { return m_State->settings; }
 
@@ -100,6 +123,7 @@ namespace VansGraphics
         void PrepareWorldUpdates();
         bool HasPendingWorldUpdates() const { return m_State->world && m_State->world->HasPendingUpdates(); }
         void InvalidateWorldGeometry(const GIWorldDirtyRegions& changed);
+        void InvalidateSceneGeometry(const GIWorldDirtyRegions& changed);
         bool ApplyWorldHeightPatch(uint32_t x,uint32_t z,uint32_t w,uint32_t h,
             const std::vector<uint8_t>& pixels);
         bool ApplyWorldColorPatch(uint32_t map,uint32_t x,uint32_t y,uint32_t w,uint32_t h,
@@ -114,11 +138,15 @@ namespace VansGraphics
 		{
 			return m_State->m_GIRTPreviewTextures[std::min(mode, GIRTPreviewModeCount - 1u)];
 		}
+        std::optional<VansGIConsumerDescriptors> BuildGIConsumerDescriptors() const;
 		uint32_t GetGIRegionCount() const { return static_cast<uint32_t>(m_State->m_GIRegions.size()); }
 		VansTexture* GetGIRegionIrradianceAtlas(uint32_t regionIndex) const;
 		VansTexture* GetGIRegionVisibilityAtlas(uint32_t regionIndex) const;
+        // Raster/receiver consumers observe the last complete GI update publication.
 		const VansVKBuffer* GetGIRegionProbeStateBuffer(uint32_t regionIndex) const;
-        const VansVKBuffer* GetGIRegionIrradianceHistoryBuffer(uint32_t regionIndex) const;
+        const VansVKBuffer* GetGIRegionWorkingProbeStateBuffer(uint32_t regionIndex) const;
+        const VansVKBuffer& GetGIWorkingProbeLayoutBuffer() const { return m_State->m_ProbeLayoutBuffer; }
+        VansTexture* GetGIRegionRadianceAtlas(uint32_t regionIndex) const;
         const VansVKBuffer* GetGIRegionPreviousProbeStateBuffer(uint32_t regionIndex) const;
         uint64_t CopyPublishedProbeStateHistory(VansVKCommandBuffer& command);
         bool DispatchReceiverBias(VansVKDevice* device, VansVKCommandBuffer& command,
@@ -127,7 +155,7 @@ namespace VansGraphics
             VansScene* scene, VkDescriptorSetLayout layout, VkDescriptorSet descriptor, VansGIReceiverFrameWork& work);
 
 		
-		const VansVKBuffer& GetGIProbeLayoutBuffer() const { return m_State->m_ProbeLayoutBuffer; }
+		const VansVKBuffer& GetGIProbeLayoutBuffer() const { return m_State->m_SamplingProbeLayoutBuffer; }
 		uint32_t GetGIRegionPhysicalProbeCount(uint32_t index) const
 		{ return index < m_State->m_GIRegions.size() ? m_State->m_GIRegions[index].physicalProbeCount : 0u; }
 		bool UsesSparseGI() const { return m_State->m_HasAdaptiveRegions; }
@@ -155,34 +183,32 @@ namespace VansGraphics
 		struct GIRegionRuntime
 		{
 			GIResolvedRegion resolved;
-            VansGIScrollingGrid scrollingGrid;
+            uint32_t clipmapLevel = UINT32_MAX;
 			glm::uvec3 storageDimensions{1u};
 			uint32_t physicalProbeCount = 0u;
 			VansGIProbeDispatchParameters constants{};
 
 			VansTexture* rayTracingResult = nullptr;
 			VansTexture* irradianceAtlas = nullptr;
+            VansTexture* radianceAtlas = nullptr;
 			VansTexture* visibilityAtlas = nullptr;
 
-			VansVKBuffer hitPositionResult;
-			VansVKBuffer hitNormalResult;
-			VansVKBuffer hitAlbedoRoughnessResult;
-			VansVKBuffer hitEmissionResult;
-			VansVKBuffer hitRadianceBuffer;
-            VansVKBuffer irradianceHistoryBuffer;
+            VansVKBuffer lightingWorkMetadata;
+
+            VansVKBuffer geometryIdentities, geometryHitCache, geometryMaterialCache, geometryScatterCache;
 			VansVKBuffer probeStateBuffer;
+            VansVKBuffer samplingProbeStateBuffer;
 			VansVKBuffer previousProbeStateBuffer;
 			VansVKBuffer workBuffer;
+            VansVKBuffer queueControl;
+            std::vector<uint32_t> placedProbes;
+            uint32_t workCapacity=0,directionStride=400;
             VansVKBuffer feedbackBuffer;
-            VansVKBuffer feedbackReadback;
-            // 显式诊断时才分配；在已有完成 fence 后读取真实 GPU 状态。
-            VansVKBuffer stateAuditReadback;
-            bool stateAuditPending = false;
-            uint32_t stateAuditFrame = 0;
-			GIProbeRegionWork work;
             std::vector<uint32_t> pendingStateClears;
+            std::vector<uint32_t> samplingStateChanges, historyStateChanges;
+            bool fullHistoryCopy = true;
 
-			bool rayTracingDescriptorSetIsDirty = true;
+			std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> rayTracingDescriptorSetIsDirty{{true,true}};
 			bool giPointLightDescriptorSetIsDirty = true;
 			bool giVisibilityDescriptorSetIsDirty = true;
 			bool giProbeStateDescriptorSetIsDirty = true;
@@ -194,15 +220,48 @@ namespace VansGraphics
 			std::unique_ptr<VansGIWorld> world;
 			bool hasHardwareGeometry = false;
 			std::vector<GIRegionRuntime> m_GIRegions;
-			VansGIProbeWorkScheduler m_WorkScheduler;
-            std::chrono::steady_clock::time_point m_LastGIUpdateTime{};
+			VansGIProbeClipmap m_Clipmap;
+            VansVKDevice* queueDevice=nullptr;
+            GIProbeQueueFrame m_QueueFrame;
+            std::vector<uint8_t> m_QueueInputData;
+            std::vector<GIProbeQueueEvent> m_QueueEvents;
+            VansVKBuffer m_QueueInput,m_QueueStorage,m_QueueStats;
+            std::array<VansComputeShader*,5> m_QueueShaders{};
+            VansComputeShader* m_QueueRetireShader=nullptr;
+            VkDescriptorSetLayout m_QueueLayout=VK_NULL_HANDLE;
+            std::vector<VkDescriptorSet> m_QueueSets;
+            struct QueueReadback
+            {
+                VansVKBuffer buffer;
+                VkFence fence=VK_NULL_HANDLE;
+                uint32_t serial=0;
+                bool pending=false;
+            };
+            std::vector<QueueReadback> m_QueueReadbacks;
+            uint32_t m_QueueSlot=0,m_QueueSerial=0,m_QueueGlobalLighting=0;
+            uint32_t m_LastGpuLightingPending=0,m_LastLightingInputFrame=0;
 			VansGIProbeLayout m_ProbeLayout;
+            VansGIProbeAtlasResidency m_AtlasResidency;
+            std::vector<glm::uvec4> m_PendingResidencyData;
+            uint32_t m_ResidencyDataOffset=0, m_ResidencyDataWords=0;
+            bool m_ResidencyChanged=false;
 			VansVKBuffer m_ProbeLayoutBuffer;
+            VansVKBuffer m_SamplingProbeLayoutBuffer;
+            VansVKBuffer m_ProbeAdmission;
+            // One bounded frame arena. Region headers carry disjoint ray/order ranges.
+            struct ProbeScratch
+            {
+                VansVKBuffer hitPositionResult, hitNormalResult, hitAlbedoRoughnessResult;
+                VansVKBuffer hitEmissionResult, hitRadianceBuffer, lightingWorkOrder;
+            } m_ProbeScratch;
+            VansTexture* m_EmptyGIIrradiance = nullptr;
+            VansTexture* m_EmptyGIVisibility = nullptr;
+            VansVKBuffer m_EmptyGIProbeState;
 			std::vector<glm::uvec4> m_PendingLayoutRegionData;
             std::vector<glm::uvec4> m_PendingScrollData;
             uint32_t m_ScrollDataOffset = 0;
+            bool m_FullSamplingPublication = true, m_LayoutParametersChanged = false;
 			bool m_HasAdaptiveRegions = false;
-            bool m_GIStateAuditEnabled = false;
 			VkFence m_GIFeedbackFence = VK_NULL_HANDLE;
             VansGIProbeFrameWork m_RecordedGIFrameWork;
             bool m_GIFrameWorkComplete = false;
@@ -214,7 +273,7 @@ namespace VansGraphics
 			VansRayTracingShader* m_VansRayTracingShader = nullptr;
 			VansRayTracingShader* m_ReceiverVisibilityShader = nullptr;
             VansRayTracingShader* m_ReceiverBiasShader = nullptr;
-            VansVKBuffer m_ReceiverGeometryData;
+            VansVKBuffer m_TraceGeometryData;
 
 			VkDescriptorSetLayout m_RayTracingSetLayout = VK_NULL_HANDLE;
 			std::vector<VkDescriptorSet> m_RayTracingDescriptorSets;
@@ -246,6 +305,8 @@ namespace VansGraphics
 			VansVKBuffer m_TLASInstanceGIEmissionBuffer;
 
 			VansComputeShader* m_RayTracingPointLighting = nullptr;
+            VansComputeShader* m_ProbeGeometryShader = nullptr;
+            std::array<VansComputeShader*, 3> m_GILightingWorkShaders{};
 
 			VansComputeShader* m_GIVisibilityUpdateShader = nullptr;
 			VansComputeShader* m_GIProbeStateShader = nullptr;
@@ -253,6 +314,7 @@ namespace VansGraphics
 			VansComputeShader* m_GIRTPreviewShader = nullptr;
 			std::array<GIRTPreviewPushConstant, GIRTPreviewModeCount> m_GIRTPreviewConstants{};
 			uint32_t m_GIRTPreviewRequestFrames = 0;
+            bool m_GIRTPreviewRecorded = false;
 			bool m_GIRTPreviewDescriptorSetIsDirty = true;
 
 			//GI 可见度计算
@@ -265,8 +327,19 @@ namespace VansGraphics
 		};
 		std::unique_ptr<RuntimeState> m_State = std::make_unique<RuntimeState>();
 		std::string m_ResourceError;
+        void InitializeEmptyGIResources(VansVKDevice& device, VansVKCommandBuffer& command);
+        void InitializeProbeQueue(VansVKDevice& device,VansVKCommandBuffer& command);
+        void DestroyProbeQueue(VkDevice device);
+        void RecordProbeQueue(VansVKCommandBuffer& command);
+        void RecordProbeQueueRetirement(VansVKCommandBuffer& command);
+        void PrepareProbeQueueInput(VkFence completionFence);
+        bool ApplyProbePlacements(std::vector<GIProbePlacementUpdate> updates,std::string& error);
+        bool ApplyPlacedProbes(size_t region,std::vector<uint32_t> probes,const std::vector<uint32_t>& dirty,
+            std::string& error,const std::vector<uint32_t>& recycled={});
+        void QueueProbeGeometryReset(uint32_t regions=~0u)
+        {m_State->m_PendingQueryRegionResets|=regions;}
 		void InitializeSceneResources(VansVKDevice* device, VansVKCommandBuffer* commandBuffer,
-			VansScene* scene, const VansGISettings& settings, const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
+			VansScene* scene, const VansRayTracingGeometry& geometry, const VansGISettings& settings, const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
 		void ReleaseSceneResources(VkDevice device, bool releaseSharedPipeline);
 
 		void CreateRayTraceDescriptorSets(VansVKDevice* device, int blasMeshCount);
@@ -283,6 +356,7 @@ namespace VansGraphics
 		void BindRayTracingData(VansVKDevice* device, VansScene* scene, uint32_t regionIndex);
 
 		void BindGIPointLightData(uint32_t regionIndex);
+        void DispatchProbeGeometryCache(VansVKCommandBuffer& command, VansScene& scene, uint32_t region, bool commit);
 
 		void BindGIVisibilityData(VansMaterialManager* materialManager, uint32_t regionIndex);
 		void BindGIProbeStateData(uint32_t regionIndex);
@@ -293,6 +367,8 @@ namespace VansGraphics
 
 		void InvalidateLocalLighting(const VansGILightingBounds& bounds, float changeAmount, bool worldOnly);
 
+        void UpdateAtlasResidency(glm::vec3 center);
+        void PublishGISamplingState(VansVKDevice* device, VansVKCommandBuffer& command);
 		void DestroyRegionRuntime(VkDevice device, GIRegionRuntime& region);
 		const GIRegionRuntime* GetPreviewRegion(const VansGISettings& settings) const;
 

@@ -16,6 +16,8 @@ layout(location = 1) out vec4 outGbuffer0;
 layout(location = 2) out vec4 outGbuffer1;
 layout(location = 3) out vec4 outGbuffer2;
 layout(location = 4) out vec2 outMotionVector;
+layout(location = 5) out float outTreeLocalVisibility;
+layout(location = 6) out float outTerrainShadowHeightOffset;
 
 vec3 TerrainHeightfieldNormal(vec2 heightUV, vec2 heightDetailGradient)
 {
@@ -64,7 +66,8 @@ void TerrainWriteDeferred(
     vec3 worldPosition,
     vec4 currentClip,
     vec4 previousClip,
-    vec2 heightDetailGradient)
+    vec2 heightDetailGradient,
+    float shadowHeightOffset)
 {
     vec4 splat0 = texture(splatMap0, terrainUV);
     vec4 splat1 = texture(splatMap1, terrainUV);
@@ -158,9 +161,12 @@ void TerrainWriteDeferred(
     // existing terrain sentinel, so no other PBR material is affected.
     outNormal = vec4(finalNormal, puddleAmount);
     outGbuffer0 = vec4(blendedAlbedo, blendedRoughness);
-    outGbuffer1 = vec4(0.0, blendedAO, float(MATERIAL_ID_PBR), -1024.0);
+    // 材质微遮蔽下限不改变 GTAO 的接触遮蔽，也不修改直接光或 GI 强度。
+    outGbuffer1 = vec4(0.0, max(blendedAO, terrainMaterialParams.ambientOcclusionFloor), float(MATERIAL_ID_PBR), -1024.0);
     float linearDepth = (ViewMatrix * vec4(worldPosition, 1.0)).z;
     outGbuffer2 = vec4(worldPosition, -linearDepth);
+    outTreeLocalVisibility=1.0;
+    outTerrainShadowHeightOffset = shadowHeightOffset;
     outMotionVector = VansMotionVectorFromClip(currentClip, previousClip);
 }
 

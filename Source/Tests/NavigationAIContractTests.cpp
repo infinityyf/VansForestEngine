@@ -40,6 +40,7 @@
 #include "../EngineCore/PhysicsCore/VansPhysics.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsNativeAccess.h"
 #include "../EngineCore/PhysicsCore/VansCollisionLayerManager.h"
+#include "../EngineCore/PhysicsCore/Serialization/VansCollisionLayerJsonCodec.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsNode.h"
 #include "../EngineCore/PhysicsCore/VansTerrainPhysicsNode.h"
 #include "../EngineCore/NavigationCore/Detail/VansNavigationHeightfieldInput.h"
@@ -749,6 +750,7 @@ bool CheckPhysicsNavigationSourceEquivalence()
             "Neutral mesh allocation budget does not include indices")) return false;
     }
     for(const bool hasGrandparent:{false,true})
+    for(const bool explicitCollection:{false,true})
     {
     VansSceneContentBuildPlan scene; VansSceneObjectBuildConfig parent;
     parent.entityGuid=VansAssetGuid::FromStableName("NavigationEquivalence","Parent").ToString(); parent.transform=VansSceneTransformConfig{};
@@ -770,6 +772,13 @@ bool CheckPhysicsNavigationSourceEquivalence()
     child.parent=VansSceneParentReference{}; VansEntityGuid::TryParse(parent.entityGuid,child.parent->entityGuid);
     child.navigationSurface=VansSceneNavigationSurfaceConfig{}; child.navigationSurface->runtime.boundsHalfExtentsMeters={5,5,5};
     child.componentGuids["navigation_surface"]="Equivalence.Surface";
+    if (explicitCollection)
+    {
+        child.navigationSource=VansSceneNavigationSourceConfig{};
+        child.componentGuids["navigation_source"]=VansAssetGuid::FromStableName("NavigationEquivalence","Source").ToString();
+        child.navigationSurface->runtime.collection=VansNavigationCollection::ExplicitSources;
+        child.navigationSurface->runtime.sources.push_back({child.entityGuid,child.componentGuids.at("navigation_source")});
+    }
     child.navigationLink=VansSceneNavigationLinkConfig{};
     child.componentGuids["navigation_link"]="Equivalence.Link";
     VansNavigationSettings settings; VansNavigationSourceSnapshot offline,live; VansNavigationBuildInput offlineInput,liveInput;
@@ -792,9 +801,20 @@ bool CheckPhysicsNavigationSourceEquivalence()
     runtime.AddComponent(owner,VansRuntimeComponentType_Physics,VansRuntimePhysicsComponent{&node},child.componentGuids.at("physics"));
     runtime.AddComponent(owner,VansRuntimeComponentType_Transform,VansRuntimeTransformComponent{childTransform},"Equivalence.Transform");
     runtime.AddComponent(owner,VansRuntimeComponentType_NavigationSurface,child.navigationSurface->runtime,"Equivalence.Surface");
+    if(explicitCollection) runtime.AddComponent(owner,VansRuntimeComponentType_NavigationSource,
+        child.navigationSource->runtime,child.componentGuids.at("navigation_source"));
     runtime.AddComponent(owner,VansRuntimeComponentType_NavigationLink,child.navigationLink->runtime,"Equivalence.Link");
+    VansPhysicsNode unrelated;
+    if (explicitCollection)
+    {
+        VansTransform unrelatedPose; unrelatedPose.m_Position={200,0,200};
+        unrelated.Initialize(properties,allocate(unrelatedPose));
+        const auto ignored=runtime.CreateEntity({VansAssetGuid::FromStableName("NavigationEquivalence","Unselected").ToString(),"Unselected",{},true});
+        runtime.AddComponent(ignored,VansRuntimeComponentType_Physics,VansRuntimePhysicsComponent{&unrelated},"Unselected.Physics");
+    }
     VansRuntimeNavigationSources provider; std::uint64_t observation=0,offlineHash=0,liveHash=0;
     if(!Expect(provider.Capture(runtime,settings,{}, {},live,observation,error) &&
+        (!explicitCollection || live.sources.size()==1) &&
         VansNavigationSourceCollector::Collect(offline,settings,"World",offlineInput,error) &&
         VansNavigationSourceCollector::Collect(live,settings,"World",liveInput,error) &&
         ComputeNavigationBuildInputHash(offlineInput.profiles.front(),offlineHash,error) &&
@@ -3639,6 +3659,74 @@ bool CheckNarrowPassageCCT(VansEngine::VansPhysicsSystem& physics,const Vans::Va
     std::cout<<"[NavigationNarrowCCT] PASS: actual two-way CCT passage, identity priority in both directions, cross-Profile collision, pause/resume, bounded timeout, zero penetration and 30/60/120 Hz arrival\n";
     return true;
 }
+class VansNavigationContractProject
+{
+public:
+    bool Open()
+    {
+        using namespace Vans;
+        auto& project = VansProjectManager::Get();
+        if (project.GetGAFProjectConfiguration()) return true;
+        if (!Expect(!project.IsProjectLoaded(), "Navigation fixture cannot replace a loaded project")) return false;
+        const auto temporary = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
+        const auto candidate = temporary / ("ForestNavigationLuaProject-" + VansAssetGuid::New().ToString());
+        if (!Expect(candidate.parent_path() == temporary && std::filesystem::create_directory(candidate),
+            "Navigation fixture could not create its owned temporary directory")) return false;
+        m_Directory = candidate;
+        std::filesystem::create_directories(m_Directory / "Scenes");
+        std::filesystem::create_directories(m_Directory / "Assets");
+        VansScopedIOContext fixtureIO(VansIODomain::Authoring, "Navigation.LuaContractBootstrap", true);
+        VansProjectConfig config;
+        config.SetDefaults("NavigationLuaContract");
+        if (!Expect(config.SaveToFile((m_Directory / "ForestProject.json").string()),
+            "Navigation fixture could not save its project config")) return false;
+        VansGAFProjectConfiguration gaf;
+        std::string error;
+        if (!Expect(VansGAFProjectConfiguration::Load(
+            std::filesystem::path(project.GetPathResolver().GetEngineRoot()) / "EngineAssets/GAF/ProjectSettings",
+            gaf, error), error)) return false;
+        // 作者态验证与当前真实 Physics/CCT 夹具使用同一份碰撞层事实。
+        auto& runtimeLayers = VansEngine::VansCollisionLayerManager::Get();
+        m_CollisionLayers.layerCount = runtimeLayers.GetLayerCount();
+        for (int index = 0; index < m_CollisionLayers.layerCount; ++index)
+        {
+            m_CollisionLayers.layerNames[index] = runtimeLayers.GetLayerName(index);
+            m_CollisionLayers.collisionMasks[index] = runtimeLayers.GetCollisionMask(index);
+        }
+        m_RestoreCollisionLayers = true;
+        VansProjectOpenRequest request;
+        request.m_ProjectRootPath = m_Directory.generic_string();
+        request.m_Options.m_UpdateRecentProjects = false;
+        request.m_Options.m_AssetLoadMode = VansProjectAssetLoadMode::None;
+        request.m_Options.m_LoadProjectSettings = false;
+        const auto result = project.OpenProject(request);
+        m_Opened = result.m_Opened;
+        const bool ready = Expect(m_Opened, result.m_Message) && Expect(project.SetGAFProjectConfiguration(gaf, error), error) &&
+            Expect(project.SetCollisionLayerDocument(DecodeSerializedValueJson(
+                VansEngine::VansCollisionLayerJsonCodec::Encode(m_CollisionLayers)), error), error);
+        runtimeLayers.ApplyConfig(m_CollisionLayers);
+        return ready;
+    }
+
+    ~VansNavigationContractProject()
+    {
+        if (m_Opened) Vans::VansProjectManager::Get().CloseProject();
+        if (m_RestoreCollisionLayers) VansEngine::VansCollisionLayerManager::Get().ApplyConfig(m_CollisionLayers);
+        if (!m_Directory.empty())
+        {
+            std::error_code error;
+            std::filesystem::remove_all(m_Directory, error);
+            if (error) std::cerr << "Navigation fixture cleanup failed: " << error.message() << '\n';
+        }
+    }
+
+private:
+    std::filesystem::path m_Directory;
+    VansEngine::VansCollisionLayerConfig m_CollisionLayers;
+    bool m_Opened = false;
+    bool m_RestoreCollisionLayers = false;
+};
+
 bool CheckStandaloneLuaDriver(VansEngine::VansPhysicsNode& floor,VansEngine::VansPhysicsNode& wall,
     VansEngine::VansCharacterControllerNode& controller, VansEngine::VansPhysicsSystem& physics,
     const Vans::VansCharacterMotionSettings& motionSettings)
@@ -3647,21 +3735,8 @@ bool CheckStandaloneLuaDriver(VansEngine::VansPhysicsNode& floor,VansEngine::Van
     using namespace VansGraphics;
     std::string error;
     auto& project = VansProjectManager::Get();
-    bool openedFixture = false;
-    VansRuntimePhaseGuard projectCleanup([&]() { if (openedFixture) project.CloseProject(); });
-    if (!project.GetGAFProjectConfiguration())
-    {
-        auto workspace = std::filesystem::current_path();
-        for (int depth = 0; depth < 8 && !std::filesystem::exists(workspace / "TestV2Project/ForestProject.json"); ++depth)
-            workspace = workspace.parent_path();
-        VansProjectOpenRequest open;
-        open.m_ProjectRootPath = (workspace / "TestV2Project").generic_string();
-        open.m_Options.m_UpdateRecentProjects = false;
-        open.m_Options.m_AssetLoadMode = Vans::VansProjectAssetLoadMode::None;
-        const auto result = project.OpenProject(open);
-        if (!Expect(result.m_Opened, result.m_Message.c_str())) return false;
-        openedFixture = true;
-    }
+    VansNavigationContractProject projectFixture;
+    if (!projectFixture.Open()) return false;
     const auto guid = VansAssetGuid::FromStableName("NavigationContract", "StandaloneLuaMesh");
     auto& assets = project.GetAssetObjectRepository();
     if(!Expect(!assets.ResolveLatest<VansNavigationMeshAsset>(guid),"Lua fixture asset identity is already used")) return false;
@@ -4004,17 +4079,9 @@ bool CheckStandaloneLuaDriver(VansEngine::VansPhysicsNode& floor,VansEngine::Van
 bool CheckStandaloneLuaLinkDriver(VansEngine::VansPhysicsSystem& physics)
 {
     using namespace Vans; using namespace VansGraphics; using namespace VansEngine;
-    std::string error; auto& project=VansProjectManager::Get(); bool opened=false;
-    VansRuntimePhaseGuard projectCleanup([&](){if(opened) project.CloseProject();});
-    if(!project.GetGAFProjectConfiguration())
-    {
-        auto workspace=std::filesystem::current_path();
-        for(int depth=0;depth<8 && !std::filesystem::exists(workspace/"TestV2Project/ForestProject.json");++depth) workspace=workspace.parent_path();
-        VansProjectOpenRequest request; request.m_ProjectRootPath=(workspace/"TestV2Project").generic_string();
-        request.m_Options.m_UpdateRecentProjects=false; request.m_Options.m_AssetLoadMode=VansProjectAssetLoadMode::None;
-        const auto result=project.OpenProject(request);
-        if(!Expect(result.m_Opened,result.m_Message.c_str())) return false; opened=true;
-    }
+    std::string error; auto& project=VansProjectManager::Get();
+    VansNavigationContractProject projectFixture;
+    if (!projectFixture.Open()) return false;
     enum class Case { Forward,Reverse,Timeout,Cancel,Pause,Abort,Unsubscribe,DisableAgent,DisableLink,WithdrawMap,UnloadScene,Blocked,EventOnly,Overflow,
         CancelRequested,PauseRequested,AbortRequested,UnsubscribeRequested,DisableAgentRequested,DisableLinkRequested,
         WithdrawMapRequested,UnloadSceneRequested,BlockedRequested,ReplaceRequested,ReplaceTraversing };
@@ -6314,9 +6381,144 @@ bool CheckExclusiveQueryContexts(const std::shared_ptr<Vans::VansNavigationMap>&
 }
 }
 
+bool RunNavigationSourceCaptureContractTests()
+{
+    using namespace Vans;
+    VANS_INIT_MAIN_THREAD(); VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    VansRuntimeWorld runtime;
+    struct TransformCleanup
+    {
+        std::vector<std::uint32_t> ids;
+        ~TransformCleanup() { for(auto id:ids) VansTransformStore::Release(id); }
+    } transforms;
+    const auto addTransform=[&](VansEntityHandle owner,const std::string& id)
+    {
+        const auto transform=VansTransformStore::Allocate(); transforms.ids.push_back(transform);
+        VansTransform pose; pose.m_Position=glm::vec3(0); pose.m_Rotation=glm::vec3(0); pose.m_Scale=glm::vec3(1);
+        VansTransformStore::Write(transform,pose);
+        runtime.AddComponent(owner,VansRuntimeComponentType_Transform,VansRuntimeTransformComponent{transform},id+".Transform");
+    };
+    const auto rootA=runtime.CreateEntity({"Selection.RootA","RootA",{},true});
+    const auto rootB=runtime.CreateEntity({"Selection.RootB","RootB",{},true});
+    addTransform(rootA,"Selection.RootA"); addTransform(rootB,"Selection.RootB");
+    VansNavigationSettings settings;
+    auto runtimeMap=settings.maps.front(); runtimeMap.id="RuntimeSelection";
+    runtimeMap.updateMode=VansNavigationMapUpdateMode::Runtime; settings.maps.push_back(runtimeMap);
+    VansRuntimeNavigationSurfaceComponent first,second;
+    first.collection=VansNavigationCollection::ExplicitSources;
+    second.collection=VansNavigationCollection::Hierarchy; second.mapId=runtimeMap.id;
+    const auto firstHandle=runtime.AddComponent(rootA,VansRuntimeComponentType_NavigationSurface,first,"Selection.SurfaceA");
+    const auto secondHandle=runtime.AddComponent(rootB,VansRuntimeComponentType_NavigationSurface,second,"Selection.SurfaceB");
+    std::vector<VansEntityHandle> owners;
+    std::vector<VansComponentHandle> components;
+    constexpr std::size_t sourceCount=4096,referenceCount=267;
+    for(std::size_t i=0;i<sourceCount;++i)
+    {
+        const auto id="Selection.Source"+std::to_string(i);
+        const auto owner=runtime.CreateEntity({id,id,i%2?rootB:rootA,true});
+        addTransform(owner,id);
+        VansRuntimeNavigationSourceComponent source; source.cpuMeshGuid="Selection.Mesh";
+        components.push_back(runtime.AddComponent(owner,VansRuntimeComponentType_NavigationSource,source,id+".Component"));
+        owners.push_back(owner);
+    }
+    const auto reference=[](std::size_t i)
+    {
+        const auto id="Selection.Source"+std::to_string(i);
+        return VansNavigationSourceReference{id,id+".Component"};
+    };
+    auto* surfaces=runtime.GetOrRegisterStorage<VansRuntimeNavigationSurfaceComponent>(VansRuntimeComponentType_NavigationSurface);
+    auto* a=surfaces->Get(firstHandle); auto* b=surfaces->Get(secondHandle);
+    for(std::size_t i=0;i<referenceCount;++i) a->sources.push_back(reference(i*13%sourceCount));
+    // Duplicate entries and partial identity matches must not change membership.
+    a->sources.push_back(a->sources.front()); a->sources.push_back({reference(1).entityGuid,reference(2).componentGuid});
+    a->sources.push_back({reference(2).entityGuid,reference(1).componentGuid});
+    std::reverse(a->sources.begin(),a->sources.end());
+    const auto explicitReferences=a->sources;
+    runtime.SetComponentEnabled(secondHandle,false);
+    auto mesh=std::make_shared<VansTriangleMeshData>();
+    mesh->positions={0,0,0,1,0,0,0,0,1}; mesh->indices={0,1,2};
+    std::size_t resolutions=0;
+    const VansNavigationCpuMeshAccess meshes=[&](const std::string& id,std::shared_ptr<const VansTriangleMeshData>& out,std::string&)
+    { ++resolutions; out=mesh; return id=="Selection.Mesh"; };
+    const auto selected=[](const VansNavigationSourceRecord& source,const VansNavigationSourceSnapshot& snapshot)
+    {
+        for(const auto& surface:snapshot.surfaces)
+        {
+            const auto& value=surface.surface;
+            if(!surface.enabled || (!value.collisionLayers.empty() &&
+                std::find(value.collisionLayers.begin(),value.collisionLayers.end(),source.collisionLayer)==value.collisionLayers.end())) continue;
+            if(value.collection==VansNavigationCollection::Hierarchy && surface.ownerId!=source.ownerId &&
+                std::find(source.ancestors.begin(),source.ancestors.end(),surface.ownerId)==source.ancestors.end()) continue;
+            if(value.collection==VansNavigationCollection::ExplicitSources && !ReferencesNavigationSource(value,source.ownerId,source.id)) continue;
+            return true;
+        }
+        return false;
+    };
+    VansRuntimeNavigationSources provider; VansNavigationSourceSnapshot snapshot;
+    std::uint64_t observation=0; std::string error;
+    for(int pass=0;pass<8;++pass)
+    {
+        if(pass==1) { a->sources.erase(a->sources.begin()+3); a->sources.push_back(reference(4095)); }
+        if(pass==2) { a->collisionLayers={"RejectedLayer"}; runtime.SetComponentEnabled(secondHandle,true); }
+        if(pass==3) { a->collisionLayers.clear(); a->collection=VansNavigationCollection::All; }
+        if(pass==4) { a->collection=VansNavigationCollection::Hierarchy; runtime.SetComponentEnabled(secondHandle,false); runtime.SetParent(owners[0],rootB); }
+        if(pass==5) { runtime.SetComponentEnabled(firstHandle,false); }
+        if(pass==6) { runtime.SetComponentEnabled(firstHandle,true); a->collection=VansNavigationCollection::ExplicitSources; a->sources=explicitReferences; }
+        if(pass==7)
+        {
+            runtime.SetComponentEnabled(components[13],false);
+            runtime.GetOrRegisterStorage<VansRuntimeNavigationSourceComponent>(VansRuntimeComponentType_NavigationSource)->Get(components[26])->mode=VansNavigationSourceMode::Exclude;
+            runtime.DestroyEntity(owners[39]);
+        }
+        resolutions=0;
+        if(!Expect(provider.Capture(runtime,settings,meshes,{},snapshot,observation,error),error)) return false;
+        std::size_t expected=0;
+        for(const auto& source:snapshot.sources)
+        {
+            const bool include=source.enabled && source.isStatic && !source.isTrigger && selected(source,snapshot) &&
+                !(source.sourceEnabled && source.source.mode==VansNavigationSourceMode::Exclude);
+            expected+=include;
+            if(!Expect(static_cast<bool>(source.geometry)==include,"Frame-local source selection differs from linear membership oracle")) return false;
+        }
+        if(!Expect(resolutions==expected && snapshot.sources.size()==sourceCount-(pass==7?1:0),
+            "Capture skipped a live source or resolved an unselected CPU mesh")) return false;
+        const auto previousObservation=observation;
+        if(!Expect(provider.Capture(runtime,settings,meshes,{},snapshot,observation,error) && observation==previousObservation,
+            "Unchanged source capture changed observation")) return false;
+    }
+    // Environment records join the same observation filter without owning runtime components.
+    a->sources=explicitReferences;
+    VansNavigationSourceRecord environment; environment.id="Selection.Environment.Component";
+    environment.ownerId="Selection.Environment"; environment.collisionLayer="Default";
+    if(!Expect(provider.Capture(runtime,settings,meshes,{environment},snapshot,observation,error),error)) return false;
+    const auto unselectedObservation=observation; environment.boundsMaximum.x=3;
+    if(!Expect(provider.Capture(runtime,settings,meshes,{environment},snapshot,observation,error) && observation==unselectedObservation,
+        "Unselected environment changed Navigation observation")) return false;
+    a->sources.push_back({environment.ownerId,environment.id});
+    if(!Expect(provider.Capture(runtime,settings,meshes,{environment},snapshot,observation,error),error)) return false;
+    const auto selectedObservation=observation; environment.boundsMaximum.x=5;
+    if(!Expect(provider.Capture(runtime,settings,meshes,{environment},snapshot,observation,error) && observation!=selectedObservation,
+        "Selected environment change was hidden by the frame-local index")) return false;
+    a->sources=explicitReferences;
+    std::vector<double> milliseconds;
+    for(int frame=0;frame<13;++frame)
+    {
+        const auto begin=std::chrono::steady_clock::now();
+        if(!provider.Capture(runtime,settings,meshes,{},snapshot,observation,error)) return Expect(false,error);
+        const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        if(frame>=2) milliseconds.push_back(ms);
+    }
+    std::sort(milliseconds.begin(),milliseconds.end());
+    std::cout<<"[NavigationSourceCapture] PASS: linear selection oracle, pair identity, membership/layer/parent/enable changes, deletion and environment observation\n";
+    std::cout<<"[NavigationSourceCaptureBenchmark] owners="<<snapshot.sources.size()<<" references="<<a->sources.size()
+        <<" medianMs="<<milliseconds[milliseconds.size()/2]<<" minMs="<<milliseconds.front()<<" maxMs="<<milliseconds.back()<<'\n';
+    return true;
+}
+
 bool RunNavigationAIContractTests()
 {
 	using namespace Vans;
+	if (!RunNavigationSourceCaptureContractTests()) return false;
 	if (!CheckNavigationAuthoringPreview() || !CheckNavigationSettingsCodec() || !CheckNavigationPrefabReferences() || !CheckPhysicsNavigationSourceEquivalence() || !CheckCommittedPcgCollisionSources() || !CheckNavigationSourceCollection() || !CheckNavigationCompressedLayers() || !CheckNavigationCarveBackend()) return false;
 	if (!Expect(VansAssetDatabase::Classify("test.vnavmesh") ==
 		VansAssetType::NavigationMesh, "Navigation asset classification failed") ||

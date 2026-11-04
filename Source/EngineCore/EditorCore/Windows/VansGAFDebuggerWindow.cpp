@@ -1,4 +1,7 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "VansGAFDebuggerWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IGAFEditorAPI.h"
 #include "../../EngineAPILayer/Public/IPlayModeEditorAPI.h"
 
@@ -12,6 +15,7 @@
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <string_view>
 
 namespace VansGraphics
 {
@@ -72,7 +76,7 @@ void VansGAFDebuggerWindow::ShowWindow(
 		}
 		if (ImGui::BeginTabItem("Simulator"))
 		{
-			ImGui::SeparatorText("Source Asset");
+			VansEditorWidgets::GroupHeader("Source Asset");
 			ImGui::SetNextItemWidth(-1.0f);
 			ImGui::InputTextWithHint("##simulation-source-path",
 				"Action, Action Set, or Action Graph source path",
@@ -92,7 +96,7 @@ void VansGAFDebuggerWindow::DrawRuntimeDebugger(
 	m_DebugSnapshot = editorAPI.GetGAFRuntimeDebugSnapshot();
 	const Vans::EditorAPI::GAFCombatDebugSnapshot combatSnapshot =
 		editorAPI.GetGAFCombatDebugSnapshot();
-	ImGui::SeparatorText("Combat Window Visualization");
+	VansEditorWidgets::GroupHeader("Combat Window Visualization");
 	ImGui::Checkbox("Scene Overlay", &g_CombatOverlayEnabled);
 	ImGui::SameLine();
 	ImGui::BeginDisabled(!g_CombatOverlayEnabled);
@@ -123,13 +127,13 @@ void VansGAFDebuggerWindow::DrawRuntimeDebugger(
 	Vans::EditorAPI::GAFDebugCommand queryBreakpoints;
 	queryBreakpoints.kind = Vans::EditorAPI::GAFDebugCommandKind::Query;
 	m_DebugBreakpoints = editorAPI.ControlGAFDebugger(queryBreakpoints).breakpoints;
-	ImGui::SeparatorText("Breakpoints");
+	VansEditorWidgets::GroupHeader("Breakpoints");
 	const char* breakpointKinds[] = {
 		"Action", "State", "Node", "Event", "Error", "Attribute", "Window"
 	};
 	ImGui::SetNextItemWidth(135.0f);
 	if (ImGui::Combo("##breakpoint-kind", &m_DebugBreakpointKind,
-		"Action\0State\0Node\0Event\0Error\0Attribute\0Window\0"))
+		breakpointKinds, static_cast<int>(std::size(breakpointKinds))))
 		m_DebugBreakpointExpression.fill('\0');
 	ImGui::SameLine();
 	if (m_DebugBreakpointKind == static_cast<int>(Vans::EditorAPI::GAFDebugBreakpointKind::State))
@@ -139,11 +143,10 @@ void VansGAFDebuggerWindow::DrawRuntimeDebugger(
 			"Transitioning", "Ending", "Ended" };
 		int selected = 0;
 		for (int index = 0; index < static_cast<int>(std::size(states)); ++index)
-			if (m_DebugBreakpointExpression.data() == std::string(states[index])) selected = index;
+			if (std::string_view(m_DebugBreakpointExpression.data()) == states[index]) selected = index;
 		ImGui::SetNextItemWidth((std::max)(160.0f, ImGui::GetContentRegionAvail().x - 280.0f));
 		if (ImGui::Combo("##breakpoint-expression", &selected,
-			"Created\0Queued\0Resolving\0BuildingContext\0Validating\0Preparing\0Committing\0"
-			"Committed\0Running\0Waiting\0Transitioning\0Ending\0Ended\0"))
+			states, static_cast<int>(std::size(states))))
 			std::snprintf(m_DebugBreakpointExpression.data(), m_DebugBreakpointExpression.size(),
 				"%s", states[selected]);
 		if (m_DebugBreakpointExpression[0] == '\0')
@@ -156,13 +159,10 @@ void VansGAFDebuggerWindow::DrawRuntimeDebugger(
 			"Timeout", "Cancelled", "Resource", "Budget", "Internal" };
 		int selected = 0;
 		for (int index = 0; index < static_cast<int>(std::size(errors)); ++index)
-			if (m_DebugBreakpointExpression.data() == std::string(errors[index])) selected = index;
+			if (std::string_view(m_DebugBreakpointExpression.data()) == errors[index]) selected = index;
 		ImGui::SetNextItemWidth((std::max)(160.0f, ImGui::GetContentRegionAvail().x - 280.0f));
 		if (ImGui::Combo("##breakpoint-expression", &selected,
-			"DefinitionMissing\0DefinitionInvalid\0NotGranted\0RequirementsFailed\0TargetInvalid\0"
-			"CostUnavailable\0CooldownActive\0ConcurrencyBlocked\0ServiceMissing\0"
-			"CommitFailed\0ExecutionFailed\0Cancelled\0TimedOut\0InternalInvariant\0InvalidState\0"
-			"ConcurrencyRejected\0ConcurrencyQueueExpired\0BudgetExceeded\0"))
+			errors, static_cast<int>(std::size(errors))))
 			std::snprintf(m_DebugBreakpointExpression.data(), m_DebugBreakpointExpression.size(),
 				"%s", errors[selected]);
 		if (m_DebugBreakpointExpression[0] == '\0')
@@ -262,8 +262,8 @@ void VansGAFDebuggerWindow::DrawRuntimeDebugger(
 		ImGui::PopID();
 	}
 	for (const std::string& hit : m_DebugSnapshot.breakpointHits)
-		ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.25f, 1.0f), "%s", hit.c_str());
-	ImGui::SeparatorText("Trace");
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Warning), "%s", hit.c_str());
+	VansEditorWidgets::GroupHeader("Trace");
 	ImGui::SetNextItemWidth((std::max)(240.0f, ImGui::GetContentRegionAvail().x - 330.0f));
 	ImGui::InputText("##trace-path", m_TracePath.data(), m_TracePath.size());
 	ImGui::SameLine();
@@ -336,7 +336,7 @@ void VansGAFDebuggerWindow::DrawRuntimeDebugger(
 		}
 	}
 	if (!m_DebugMessage.empty())
-		ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.40f, 1.0f), "%s", m_DebugMessage.c_str());
+		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_DebugMessage.c_str());
 	if (!m_DebugSnapshot.available)
 	{
 		ImGui::TextDisabled("%s", m_DebugSnapshot.message.c_str());
@@ -387,13 +387,13 @@ void VansGAFDebuggerWindow::DrawRuntimeDebugger(
 		}
 		if (!hostMatches) continue;
 		const std::string hostLabel = "Owner " + host.owner + "##" + host.owner;
-		if (!ImGui::CollapsingHeader(hostLabel.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) continue;
+		if (!VansEditorWidgets::SectionHeader(hostLabel.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) continue;
 		ImGui::Text("%s   Cues %zu", host.enabled ? "Enabled" : "Disabled", host.activeCueCount);
 		const auto drawValues = [](const char* label,
 			const std::vector<Vans::EditorAPI::GAFDebugNamedValue>& values)
 		{
 			if (values.empty() || !ImGui::TreeNode(label)) return;
-			if (ImGui::BeginTable(label, 2, ImGuiTableFlags_BordersInnerH |
+			if (ImGui::BeginTable(label, 2, ImGuiTableFlags_None |
 				ImGuiTableFlags_SizingStretchProp))
 			{
 				for (const auto& value : values)
@@ -455,7 +455,7 @@ void VansGAFDebuggerWindow::DrawSimulator(
 	Vans::EditorAPI::IGAFEditorAPI& editorAPI)
 {
 	using namespace Vans::EditorAPI;
-	ImGui::SeparatorText("Action");
+	VansEditorWidgets::GroupHeader("Action");
 	ImGui::SetNextItemWidth(-1.0f);
 	ImGui::InputTextWithHint("##simulation-action", "Current Action, GUID, or asset path",
 		m_SimulationAction.data(), m_SimulationAction.size());
@@ -465,7 +465,7 @@ void VansGAFDebuggerWindow::DrawSimulator(
 		m_SimulationRequest.mode = mode == 0
 			? GAFSimulationMode::CanActivate : GAFSimulationMode::Execute;
 	if (ImGui::BeginTable("##simulation-entities", 4,
-		ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_BordersInnerV))
+		ImGuiTableFlags_SizingStretchSame | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
 	{
 		ImGui::TableSetupColumn("Owner index");
 		ImGui::TableSetupColumn("Owner generation");
@@ -487,7 +487,7 @@ void VansGAFDebuggerWindow::DrawSimulator(
 		ImGui::EndTable();
 	}
 
-	ImGui::SeparatorText("Target");
+	VansEditorWidgets::GroupHeader("Target");
 	int targetKind = static_cast<int>(m_SimulationRequest.targetKind);
 	ImGui::SetNextItemWidth(180.0f);
 	if (ImGui::Combo("Type", &targetKind, "None\0Entity\0Location\0Ray\0Entity Set\0"))
@@ -551,7 +551,7 @@ void VansGAFDebuggerWindow::DrawSimulator(
 				static_cast<std::uint32_t>(m_SimulationRequest.targetEntities.size() + 2), 1 });
 	}
 
-	ImGui::SeparatorText("Initial State");
+	VansEditorWidgets::GroupHeader("Initial State");
 	for (std::size_t index = 0; index < m_SimulationRequest.initializers.size(); ++index)
 	{
 		ImGui::PushID(static_cast<int>(index));
@@ -624,13 +624,13 @@ void VansGAFDebuggerWindow::DrawSimulator(
 	if (!m_SimulationResult.success)
 	{
 		if (!m_SimulationResult.message.empty())
-			ImGui::TextColored(ImVec4(0.95f, 0.30f, 0.28f, 1.0f), "%s",
+			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s",
 				m_SimulationResult.message.c_str());
 		return;
 	}
 	ImGui::SameLine();
 	const ImVec4 outcomeColor = m_SimulationResult.canActivate
-		? ImVec4(0.32f, 0.78f, 0.48f, 1.0f) : ImVec4(0.95f, 0.45f, 0.30f, 1.0f);
+		? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success) : VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error);
 	ImGui::TextColored(outcomeColor, "%s  %s  %s", m_SimulationResult.actionReference.c_str(),
 		m_SimulationResult.disposition.c_str(), m_SimulationResult.error.c_str());
 	if (!m_SimulationResult.message.empty())
@@ -652,7 +652,7 @@ void VansGAFDebuggerWindow::DrawSimulator(
 				ImGui::BulletText("%s = %s", attribute.name.c_str(), attribute.value.c_str());
 			for (const auto& action : host.actions)
 			{
-				ImGui::SeparatorText(action.actionId.c_str());
+				VansEditorWidgets::GroupHeader(action.actionId.c_str());
 				ImGui::Text("%s  %.3fs  %s", action.state.c_str(),
 					action.elapsedSeconds, action.error.c_str());
 				for (const auto& target : action.targets) ImGui::BulletText("Target: %s", target.c_str());

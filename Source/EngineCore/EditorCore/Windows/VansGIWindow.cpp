@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansGIWindow.h"
 
 #include "../VansEditorWindow.h"
@@ -44,7 +45,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		draftSettings = settings;
 		draftInitialized = true;
 	}
-	if (ImGui::CollapsingHeader("GI Measured Cost"))
+	if (VansEditorWidgets::SectionHeader("GI Measured Cost"))
 	{
 		const auto cost = giAPI.GetGIFrameCost();
 		if (!cost.capturing) ImGui::TextDisabled("Capture is stopped. Enable capture in Profiler for new samples.");
@@ -58,7 +59,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			else ImGui::TextDisabled("CPU cost unavailable: no usable GI samples in this frame.");
 			ImGui::TextDisabled("Union within each queue/thread, summed across queues/threads.");
 			ImGui::TextDisabled("Nested rows are included. These intervals are not frame critical-path time.");
-			if (ImGui::BeginTable("GICostStages", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
+			if (ImGui::BeginTable("GICostStages", 3, ImGuiTableFlags_RowBg | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
 			{
 				ImGui::TableSetupColumn("Stage"); ImGui::TableSetupColumn("CPU / GPU"); ImGui::TableSetupColumn("ms / samples");
 				ImGui::TableHeadersRow();
@@ -76,7 +77,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			ImGui::TextDisabled("-- means no usable sample for this stage, not zero cost.");
 		}
 	}
-	if (ImGui::CollapsingHeader("GI Completed Work"))
+	if (VansEditorWidgets::SectionHeader("GI Completed Work"))
 	{
 		const auto completed = giAPI.GetGIFrameWork();
         const auto& work = completed.probes;
@@ -105,7 +106,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 				bytes("  Voxel materials",world.materialBytes);
 				ImGui::Text("World buffer update commands: %u",world.updateCommands);
 			}
-			if (ImGui::BeginTable("GICompletedRegions", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
+			if (ImGui::BeginTable("GICompletedRegions", 6, ImGuiTableFlags_RowBg | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
 			{
 				for (const auto* label : {"Region", "Updates / slots", "Prewarm", "Primary rays", "HW / world primary", "Rejected feedback"})
 					ImGui::TableSetupColumn(label);
@@ -129,7 +130,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
         if (!consumers.available) ImGui::TextDisabled("No completed screen GI frame is available.");
         else
         {
-            ImGui::Separator();
+            VansGraphics::VansEditorWidgets::TaskSpacing();
             ImGui::Text("Screen GI completed render frame: %llu", static_cast<unsigned long long>(consumers.renderFrameNumber));
             if (consumers.profilerFrameIndex != UINT64_MAX)
                 ImGui::Text("Screen GI profiler frame: %llu", static_cast<unsigned long long>(consumers.profilerFrameIndex));
@@ -138,9 +139,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
             const auto& receiver = consumers.receiver;
             count("Receiver stable anchors", receiver.stableAnchors);
             count("Receiver prepared anchors", receiver.preparedAnchors);
-            count("Receiver maintenance records", receiver.maintainedRecords);
-            count("Receiver claim anchors", receiver.claimedAnchors);
-            count("Receiver publication records", receiver.publishedRecords);
+            count("Receiver invalidation anchors", receiver.invalidatedAnchors);
             count("Bias invocations / hardware", receiver.biasHardwareInvocations);
             count("Bias invocations / world", receiver.biasWorldInvocations);
             count("Visibility invocations / hardware", receiver.visibilityHardwareInvocations);
@@ -158,14 +157,14 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
         }
 	}
     const auto memory = giAPI.GetGIMemorySnapshot();
-    if (ImGui::CollapsingHeader("GI Resource Memory"))
+    if (VansEditorWidgets::SectionHeader("GI Resource Memory"))
     {
         if (!memory.Available()) ImGui::TextDisabled("No published GI resources.");
         const auto mib = [](uint64_t bytes) { return double(bytes) / (1024.0 * 1024.0); };
         ImGui::Text("Active allocations: %.3f MiB; pending retirement: %.3f MiB",
             mib(memory.ActiveAllocationBytes()), mib(memory.retiredAllocationBytes));
         ImGui::Text("Published + retired peak: %.3f MiB", mib(memory.publishedRetainedPeakBytes));
-        if (ImGui::BeginTable("GIResourceOwners", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
+        if (ImGui::BeginTable("GIResourceOwners", 4, ImGuiTableFlags_RowBg | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
         {
             for (const char* label : {"Owner", "Requested buffer MiB", "Buffer allocation MiB", "Image allocation MiB"})
                 ImGui::TableSetupColumn(label);
@@ -179,13 +178,14 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
             };
             row("World", memory.probes.world);
             row("Shared probe data", memory.probes.shared);
+            row("Frame probe scratch", memory.probes.frameScratch);
             row("Probe previews", memory.probes.previews);
             row("Receiver visibility", memory.receiver);
             row("SSGI", memory.ssgi);
             row("Ambient specular sky", memory.ambientSky);
             ImGui::EndTable();
         }
-        if (ImGui::BeginTable("GIResourceRegions", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
+        if (ImGui::BeginTable("GIResourceRegions", 6, ImGuiTableFlags_RowBg | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
         {
             for (const auto* label : {"Region", "Physical probes", "Ray capacity", "Requested buffer MiB", "Buffer allocation MiB", "Image allocation MiB"})
                 ImGui::TableSetupColumn(label);
@@ -262,7 +262,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 
 	const auto drawGIRTPreview = [&]()
 	{
-		if (ImGui::CollapsingHeader("GI / SSGI Probe Cache Preview", ImGuiTreeNodeFlags_DefaultOpen))
+		if (VansEditorWidgets::SectionHeader("GI / SSGI Probe Cache Preview", ImGuiTreeNodeFlags_DefaultOpen))
 		{
 			static int zSlice = 0;
 			static int rayIndex = -1;
@@ -352,7 +352,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 	};
 
 	drawGIRTPreview();
-	if (ImGui::CollapsingHeader("Terrain and PCG GI"))
+	if (VansEditorWidgets::SectionHeader("Terrain and PCG GI"))
 	{
 		auto& world = draftSettings.world;
 		ImGui::Checkbox("Enable Terrain and PCG GI", &world.enabled);
@@ -370,7 +370,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		ImGui::TextDisabled("Trees and shrubs use whole-model voxels. Grass only receives GI.");
 		ImGui::TextDisabled("Disabled: no world GI resources or updates. Apply uses the safe resource transaction.");
 	}
-	if (ImGui::CollapsingHeader("Ambient Sky Reflection Visibility"))
+	if (VansEditorWidgets::SectionHeader("Ambient Sky Reflection Visibility"))
 	{
 		auto& sky = draftSettings.ambientSkyCache;
 		ImGui::Checkbox("Enable Ambient Sky Cache", &sky.enabled);
@@ -384,21 +384,21 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		ImGui::TextDisabled("The cache traces the terrain and vegetation GIWorld and falls back to full sky visibility while coverage is unavailable.");
 	}
 
-	if (ImGui::CollapsingHeader("Placement", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Placement", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		auto& placement = draftSettings.placement;
 		ImGui::TextDisabled("Refinement limits are shared by adaptive regions; frame budgets cover all regions.");
 		ImGui::DragFloat("Minimum Probe Spacing (m)", &placement.minProbeSpacing, 0.01f, 0.001f, 100.0f, "%.3f");
 		ImGui::DragFloat("Maximum Probe Spacing (m)", &placement.maxProbeSpacing, 0.05f, 0.001f, 1000.0f, "%.3f");
 		ImGui::DragFloat("Parent GI Maximum Cell Size (m)", &placement.parentProbeMaxSize, 0.05f, 0.001f, 1000.0f, "%.3f");
-		ImGui::InputScalar("Probe Budget", ImGuiDataType_U32, &placement.maxProbeCount);
+		ImGui::InputScalar("Resident Atlas Cache (MiB)", ImGuiDataType_U32, &placement.residentAtlasMiB);
 		ImGui::InputScalar("Probe Updates Per Frame", ImGuiDataType_U32, &placement.maxProbeUpdatesPerFrame);
 		ImGui::InputScalar("Rays Per Frame", ImGuiDataType_U32, &placement.maxRaysPerFrame);
 		ImGui::TextDisabled("GI placement is independent of reflection placement. 0.5 m is a configurable default.");
 		ImGui::TextDisabled("Apply changes the runtime preview. Store Runtime GI in Scene stages the applied settings; Save Scene writes the file.");
 	}
 
-	if (ImGui::CollapsingHeader("Probe Volume", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Probe Volume", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		int placementMode = static_cast<int>(draftRegion.mode);
         if (ImGui::Combo("Placement Mode", &placementMode, "Uniform\0Adaptive\0"))
@@ -408,10 +408,10 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
         }
         ImGui::Checkbox("Enabled", &draftRegion.enabled);
 		ImGui::Checkbox("Terrain / PCG Region", &draftRegion.worldOnly);
-        ImGui::BeginDisabled(!draftRegion.worldOnly || draftRegion.mode == Vans::EditorAPI::GIRegionPlacementMode::Adaptive);
+        ImGui::BeginDisabled(draftRegion.mode == Vans::EditorAPI::GIRegionPlacementMode::Adaptive);
         ImGui::Checkbox("Follow View", &draftRegion.followView);
         ImGui::EndDisabled();
-		ImGui::TextDisabled("Active only with Terrain and PCG GI. Ordinary regions keep their original lighting.");
+		ImGui::TextDisabled("Follow View uses a fixed rolling grid. Terrain / PCG selects additional geometry sources.");
 		int gridDimensions[3] = {
 			static_cast<int>(draftRegion.gridDimensions.x),
 			static_cast<int>(draftRegion.gridDimensions.y),
@@ -429,7 +429,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		{
 			draftRegion.probeSpacing = std::max(draftRegion.probeSpacing, 0.001f);
 		}
-        ImGui::BeginDisabled(draftRegion.worldOnly && draftRegion.followView);
+        ImGui::BeginDisabled(draftRegion.followView);
 		ImGui::DragFloat3("Region Center", &draftRegion.regionCenter.x, 0.05f);
         ImGui::EndDisabled();
 		ImGui::DragFloat("Normal Bias", &draftRegion.normalBias, 0.005f, 0.0f, 10.0f, "%.3f");
@@ -478,23 +478,20 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		}
 	}
 
-	if (ImGui::CollapsingHeader("Update", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Update", ImGuiTreeNodeFlags_DefaultOpen))
 	{
-		int raysPerProbe = static_cast<int>(draftRegion.raysPerProbe);
-		if (ImGui::DragInt("Rays Per Probe", &raysPerProbe, 1.0f, 2, 4096))
-			draftRegion.raysPerProbe = static_cast<std::uint32_t>(std::clamp(raysPerProbe, 2, 4096));
+		int samplingResolution = draftRegion.raysPerProbe <= 100u ? 0 : 1;
+		if (ImGui::Combo("Directional Resolution", &samplingResolution, "10 x 10\0" "20 x 20\0"))
+			draftRegion.raysPerProbe = samplingResolution == 0 ? 100u : 400u;
 
 		ImGui::DragFloat("Max Indirect Radiance", &draftSettings.maxIndirectRadiance, 0.05f, 0.0f, 1000.0f, "%.3f");
 		ImGui::DragFloat("Max Probe Radiance", &draftSettings.maxProbeRadiance, 0.05f, 0.0f, 1000.0f, "%.3f");
-		ImGui::DragFloat("Irradiance Hysteresis", &draftSettings.irradianceHysteresis, 0.001f, 0.0f, 0.999f, "%.3f");
-		ImGui::DragFloat("Distance Hysteresis", &draftSettings.distanceHysteresis, 0.001f, 0.0f, 0.999f, "%.3f");
 		ImGui::DragFloat("Distance Sharpness", &draftSettings.distanceSharpness, 0.1f, 8.0f, 16.0f, "%.2f");
 
-        ImGui::TextDisabled("Each scheduled probe traces and integrates all directions. Frame budgets apply to every layout.");
-        ImGui::TextDisabled("Hysteresis is history retained per complete probe update.");
+        ImGui::TextDisabled("Directional resolution controls each complete estimate. Cached geometry can be relit without retracing.");
 	}
 
-	if (ImGui::CollapsingHeader("Visualization", ImGuiTreeNodeFlags_DefaultOpen))
+	if (VansEditorWidgets::SectionHeader("Visualization", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		draftSettings.showProbeGizmos = settings.showProbeGizmos;
 		draftSettings.showProbeVolume = settings.showProbeVolume;
@@ -515,12 +512,12 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		ImGui::TextDisabled("Display changes apply immediately. Stride 1 shows every probe.");
 
 		ImGui::DragFloat("DDGI Atlas Exposure", &draftSettings.debugExposure, 0.05f, 0.001f, 64.0f, "%.3f");
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		ImGui::Checkbox("Deferred: DDGI Probe Irradiance Only", &draftSettings.probeOnlyDeferredOutput);
 		ImGui::DragFloat("Deferred Probe Display Exposure", &draftSettings.probeOnlyDeferredExposure, 0.05f, 0.001f, 64.0f, "%.3f");
 		ImGui::TextDisabled("Directly displays the per-pixel DDGI atlas sample. SSGI, sky, direct lighting and BRDF are skipped.");
 
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		const auto debugSnapshot = giAPI.GetGIProbeDebugSnapshot();
 		if (debugSnapshot && debugSnapshot->available)
 		{

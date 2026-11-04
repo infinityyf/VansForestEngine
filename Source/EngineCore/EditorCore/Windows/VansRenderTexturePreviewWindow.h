@@ -1,5 +1,7 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/EngineDTOs.h"
+#include <cstdint>
 #include <string>
 #include <vector>
 namespace Vans::EditorAPI { class IRenderEditorAPI; }

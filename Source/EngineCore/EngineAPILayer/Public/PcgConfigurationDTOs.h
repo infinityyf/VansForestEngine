@@ -67,9 +67,11 @@ struct PcgPlantConfiguration
     std::string guid,name,message;
     uint64_t documentState=0;
     std::vector<PcgPlantVariant> variants;
+    std::vector<float> defaultLodRatios;
     std::vector<PcgConfigurationField> grassFields,renderFields;
 };
 enum class PcgSourceMode { Density, Count, Fixed };
+enum class PcgFixedFilter { Coverage, HardExclusions };
 enum class PcgSurfaceKind { Unassigned, Plane, Terrain };
 struct PcgLayerConfiguration
 {
@@ -78,6 +80,7 @@ struct PcgLayerConfiguration
     std::string message,name,plantGuid;
     bool enabled=false,locked=false;
     PcgSourceMode source=PcgSourceMode::Density;
+    PcgFixedFilter fixedFilter=PcgFixedFilter::Coverage;
     uint32_t seed=0,treeTargetCount=0;
     uint64_t maxCandidates=0,maxInstances=0;
     std::vector<PcgConfigurationField> placementFields;

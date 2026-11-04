@@ -66,8 +66,8 @@ namespace VansEngine
 
 		std::atomic<float> m_FixedTimeStep{ 1.0f / 60.0f };
 		std::atomic<std::uint32_t> m_MaximumSubsteps{ 8 };
-		std::atomic<float> m_ClothFrameTime{ 0.03f };
-		std::atomic<std::uint32_t> m_ClothSubsteps{ 8 };
+		std::atomic<float> m_ClothFixedTimeStep{ 1.0f / 120.0f };
+		std::atomic<std::uint32_t> m_ClothMaximumSteps{ 8 };
 		double m_Accumulator = 0.0;
 		PhysicsStepCallback m_PreSimulateCallback;
 	};

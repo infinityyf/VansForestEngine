@@ -22,7 +22,7 @@ namespace VansGraphics
 				!GISettingsResourceLayoutEquals(rayTracingContext.GetAppliedSettings(), settings);
 			if (rebuild)
 			{
-				if (!rayTracingContext.CreateRayTracingResource(this, &m_MaintenanceGraphicsCommandBuffer, m_Scene, settings, materials))
+				if (!rayTracingContext.CreateRayTracingResource(this, &m_MaintenanceGraphicsCommandBuffer, m_Scene, m_Scene->GetRayTracingGeometry(), settings, materials))
 					return false;
 				if (auto* materials = m_Scene->GetMaterialManager())
 				{
@@ -70,9 +70,9 @@ namespace VansGraphics
 			throw std::runtime_error("Failed to apply the GI render snapshot");
 	}
 
-	void VansVKDevice::UpdateRayTracing(VansVKCommandBuffer& computeCmd)
+	void VansVKDevice::UpdateGITrace(VansVKCommandBuffer& computeCmd)
 	{
-        // Feedback 只依赖上帧 RayTracing 节点完成；不要求上帧最终 Graphics fence
+        // Feedback 只依赖上帧 GIProbeUpdate 完成；不要求上帧最终 Graphics fence
         // 已退役。这样调度器仍按原顺序消费反馈，未来可让 Graphics 尾段在途。
         if (const VkFence feedbackFence = rayTracingContext.GetPendingGIProbeFeedbackFence();
             feedbackFence != VK_NULL_HANDLE)
@@ -84,10 +84,11 @@ namespace VansGraphics
             rayTracingContext.CompleteGIProbeUpdate(feedbackFence);
         }
         rayTracingContext.SetWorldViewCenter(m_CurrentRenderView.position);
+        rayTracingContext.SetProbeViewPrediction(m_CurrentRenderView.projection*m_CurrentRenderView.view,m_CurrentRenderView.position);
 		VansMaterialManager* materialManager = m_Scene->GetMaterialManager();
 		rayTracingContext.PrepareGIProbeUpdate(
 			m_CurrentRenderSceneSnapshot.light, materialManager->m_SSGI.history,
-            m_AsyncComputeEnabled ? CurrentFrameContext().rayTracingFence : CurrentFrameContext().graphicsFence,
+            m_AsyncComputeEnabled ? CurrentFrameContext().giProbeUpdateFence : CurrentFrameContext().graphicsFence,
             m_GILightingContentChanges);
         m_GILightingContentChanges = {};
 		const VkCommandBuffer commandBuffer = computeCmd.GetVKCommandBuffer();
@@ -98,9 +99,20 @@ namespace VansGraphics
 			VANS_GPU_SCOPE_LANE(commandBuffer, GIProfileScope(GICostStage::ProbeTrace), queueLane);
 			rayTracingContext.DispatchRayTracing(this, &computeCmd, m_Scene);
 		}
-		{
-			VANS_GPU_SCOPE_LANE(commandBuffer, GIProfileScope(GICostStage::ProbeUpdate), queueLane);
-			rayTracingContext.UpdateGIProbe(this, &computeCmd, materialManager);
-		}
+	}
+
+    void VansVKDevice::UpdateGIProbe(VansVKCommandBuffer& computeCmd)
+    {
+        // 追踪与照明可由不同命令缓冲提交，保留命中数据及上传的显式可见性。
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        computeCmd.PipelineBarrier(
+            VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {ready});
+        const auto queueLane = m_AsyncComputeEnabled
+            ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics;
+        VANS_GPU_SCOPE_LANE(computeCmd.GetVKCommandBuffer(), GIProfileScope(GICostStage::ProbeUpdate), queueLane);
+        rayTracingContext.UpdateGIProbe(this, &computeCmd, m_Scene->GetMaterialManager());
 	}
 }

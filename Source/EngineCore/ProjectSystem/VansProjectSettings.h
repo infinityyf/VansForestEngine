@@ -22,6 +22,7 @@ namespace Vans
 	using VansProjectAtmosphereQualitySettings = VansGraphics::VansAtmosphereQualityConfig;
 	using VansProjectNearMediaQualitySettings = VansGraphics::VansNearMediaQualityConfig;
 	using VansProjectCloudShadowQualitySettings = VansGraphics::VansCloudShadowQualityConfig;
+	using VansProjectTransparencySettings = VansGraphics::VansTransparencyConfig;
 
 	struct VansProjectMainCameraHiZCullSettings
 	{
@@ -79,6 +80,8 @@ namespace Vans
 		const VansProjectAtmosphereQualitySettings& GetAtmosphereQualitySettings() const { return m_AtmosphereQualitySettings; }
 		const VansProjectNearMediaQualitySettings& GetNearMediaQualitySettings() const { return m_NearMediaQualitySettings; }
 		const VansProjectCloudShadowQualitySettings& GetCloudShadowQualitySettings() const { return m_CloudShadowQualitySettings; }
+		const VansProjectTransparencySettings& GetTransparencySettings() const { return m_TransparencySettings; }
+		bool SetTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error);
 		bool SetRenderOutputSettings(
 			const VansProjectRenderOutputSettings& settings,
 			std::string* error = nullptr);
@@ -90,7 +93,8 @@ namespace Vans
 				m_RenderOutputSettings,
 				m_AtmosphereQualitySettings,
 				m_NearMediaQualitySettings,
-				m_CloudShadowQualitySettings
+				m_CloudShadowQualitySettings,
+				m_TransparencySettings
 			};
 		}
 		bool SetCommandRecordingSettings(
@@ -112,6 +116,7 @@ private:
 		VansProjectAtmosphereQualitySettings m_AtmosphereQualitySettings;
 		VansProjectNearMediaQualitySettings m_NearMediaQualitySettings;
 		VansProjectCloudShadowQualitySettings m_CloudShadowQualitySettings;
+		VansProjectTransparencySettings m_TransparencySettings;
 		VansProjectMainCameraHiZCullSettings m_MainCameraHiZCullSettings;
 		VansCameraLensLimits m_CameraLensLimits;
 		VansNavigationSettings m_NavigationSettings;

@@ -73,11 +73,12 @@ bool ApplyClothMaterialParameter(VansClothMaterialParameters& value, const std::
         value.*(field.member) = color;
         return true;
     }
-    if (name == "doubleSided")
+    if (name == "doubleSided" || name == "gpuSkinning")
     {
         if (input.kind != VansSerializedValue::Kind::Bool)
-        { error = "Cloth doubleSided must be boolean"; return false; }
-        value.doubleSided = input.boolValue;
+        { error = "Cloth " + name + " must be boolean"; return false; }
+        if(name=="doubleSided")value.doubleSided = input.boolValue;
+        else value.gpuSkinning = input.boolValue;
         return true;
     }
     if (name == "alphaMode")
@@ -126,6 +127,7 @@ VansSerializedValue WriteClothMaterialParameters(const VansClothMaterialParamete
     SetSerializedObjectField(result, "alphaMode", VansSerializedValue::String(
         value.alphaMode == VansClothAlphaMode::Mask ? "mask" : "opaque"));
     SetSerializedObjectField(result, "doubleSided", VansSerializedValue::Bool(value.doubleSided));
+    SetSerializedObjectField(result, "gpuSkinning", VansSerializedValue::Bool(value.gpuSkinning));
     return result;
 }
 

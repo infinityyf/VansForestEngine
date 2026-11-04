@@ -1,7 +1,10 @@
+#include "../VansEditorConfiguration.h"
 #include "VansSceneWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
+#include "../VansEditorWidgets.h"
 #include "backends/imgui_impl_glfw.h"
 #include "ImGuizmo.h"
 #include <cmath>
@@ -94,32 +97,30 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
             ImGui::Spacing();
             ImGui::Indent(4.0f);
+            const float toolbarPadding = std::max(ImGui::GetStyle().FramePadding.y,
+                (VansEditorTheme::Metrics().toolbarHeight - ImGui::GetFontSize() - ImGui::GetStyle().ItemSpacing.y) * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, toolbarPadding));
 
-            if (ImGui::RadioButton("T (Translate)##gizmo",
+            if (VansEditorWidgets::ModeButton("T (Translate)##gizmo",
                 m_Gizmos.m_Mode == GizmoMode::Translate))
                 m_Gizmos.m_Mode = GizmoMode::Translate;
-            ImGui::SameLine();
+            VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("R (Rotate)").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 
-            if (ImGui::RadioButton("R (Rotate)##gizmo",
+            if (VansEditorWidgets::ModeButton("R (Rotate)##gizmo",
                 m_Gizmos.m_Mode == GizmoMode::Rotate))
                 m_Gizmos.m_Mode = GizmoMode::Rotate;
-            ImGui::SameLine();
+            VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("S (Scale)").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 
-            if (ImGui::RadioButton("S (Scale)##gizmo",
+            if (VansEditorWidgets::ModeButton("S (Scale)##gizmo",
                 m_Gizmos.m_Mode == GizmoMode::Scale))
                 m_Gizmos.m_Mode = GizmoMode::Scale;
-            ImGui::SameLine();
-
-            ImGui::Text("|");
-            ImGui::SameLine();
+            VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("World").x + ImGui::GetFrameHeight() + 16.0f);
 
             bool isWorld = (m_Gizmos.m_Space == GizmoSpace::World);
             if (ImGui::Checkbox("World##gizmo", &isWorld))
                 m_Gizmos.m_Space = isWorld ? GizmoSpace::World : GizmoSpace::Local;
 
-			ImGui::SameLine();
-			ImGui::Text("|");
-			ImGui::SameLine();
+			VansEditorWidgets::SameLineIfFits(250.0f);
 			const char* backendNames[] = { "Off", "FSR", "DLSS" };
 			const char* qualityNames[] = {
 				"Native AA", "Quality", "Balanced", "Performance", "Ultra Performance" };
@@ -135,7 +136,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 				renderAPI.ApplyUpscalerSettings(upscalerSettings);
 			}
 
-			ImGui::SameLine();
+			VansEditorWidgets::SameLineIfFits(120.0f);
 			int quality = static_cast<int>(upscalerSettings.desiredQuality);
 			ImGui::SetNextItemWidth(120.0f);
 			ImGui::BeginDisabled(
@@ -148,7 +149,6 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 			}
 			ImGui::EndDisabled();
 
-			ImGui::SameLine();
 			ImGui::TextDisabled("%ux%u -> %ux%u  bias %.2f",
 				upscalerSettings.renderWidth,
 				upscalerSettings.renderHeight,
@@ -164,6 +164,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 					backendNames[static_cast<int>(upscalerSettings.effectiveBackend)]);
 			}
 
+            ImGui::PopStyleVar();
             ImGui::Unindent(4.0f);
             ImGui::Spacing();
             ImGui::PopStyleVar();
@@ -353,7 +354,11 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
                 m_Camera->GetProjectiveMatrix()*m_Camera->GetViewMatrix(),
                 {imageScreenPos.x,imageScreenPos.y},{drawSize.x,drawSize.y},
                 sceneImageHovered && !previewHandleActive && !terrainBrushActive && !pcgBrushActive && !splineToolActive);
-			if (!previewHandleActive && !terrainBrushActive && !pcgBrushActive && !splineToolActive && !navigationPicking)
+            const bool clothPicking=m_Camera && DrawClothAuthoring(editorAPI,
+                m_Camera->GetProjectiveMatrix()*m_Camera->GetViewMatrix(),
+                {imageScreenPos.x,imageScreenPos.y},{drawSize.x,drawSize.y},
+                sceneImageHovered && !previewHandleActive && !terrainBrushActive && !pcgBrushActive && !splineToolActive && !navigationPicking);
+			if (!previewHandleActive && !terrainBrushActive && !pcgBrushActive && !splineToolActive && !navigationPicking && !clothPicking)
 			{
 				m_Gizmos.HandleHotkeys();
 				m_Gizmos.Draw(editorAPI, m_SceneEdits, m_Camera, imageScreenPos, drawSize,
@@ -930,7 +935,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
             }
 
             const bool canPick = playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit &&
-                !terrainBrushActive && !pcgBrushActive && !splineToolActive && !navigationPicking &&
+                !terrainBrushActive && !pcgBrushActive && !splineToolActive && !navigationPicking && !clothPicking &&
                 !previewHandleActive && !ImGuizmo::IsOver() && !ImGuizmo::IsUsing() &&
                 !ImGui::IsMouseDown(ImGuiMouseButton_Right) && !ImGui::GetIO().KeyAlt &&
                 !ImGui::GetIO().AppFocusLost && !ImGui::GetDragDropPayload();

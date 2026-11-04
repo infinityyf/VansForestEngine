@@ -13,11 +13,11 @@ namespace VansGraphics
         GIFrameCostSnapshot result;
         result.capturing = capturing;
         result.frameIndex = frame.frameIndex;
-        result.hasFrame = frame.eventCount != 0 || frame.gpuExpected;
+        result.hasFrame = frame.eventCount != 0 || frame.gpuStatus != Vans::VansProfileGpuStatus::NotRequested;
         if (!result.hasFrame || frame.eventCount > Vans::ProfileFrame::MAX_EVENTS ||
             frame.trackCount > Vans::ProfileFrame::MAX_TRACKS || frame.overflow) return result;
         result.cpuValid = frame.droppedCpuEvents == 0;
-        result.gpuValid = frame.gpuExpected && frame.gpuComplete && frame.droppedGpuEvents == 0;
+        result.gpuValid = frame.gpuStatus == Vans::VansProfileGpuStatus::Complete && frame.droppedGpuEvents == 0;
         struct Interval { uint32_t track; size_t stage; double begin, end; };
         std::vector<Interval> intervals;
         intervals.reserve(frame.eventCount);
@@ -30,12 +30,12 @@ namespace VansGraphics
             const auto stage = std::find_if(GICostStages.begin(), GICostStages.end(),
                 [&](const auto& item) { return name == item.scope; });
             if (stage == GICostStages.end()) continue;
-            const bool valid = gpu == stage->gpu && event.trackId > 0 && event.trackId <= frame.trackCount &&
-                frame.tracks[event.trackId - 1].trackId == event.trackId &&
-                frame.tracks[event.trackId - 1].type == (gpu ? Vans::ProfileTrackType::GpuQueue : Vans::ProfileTrackType::CpuThread) &&
+            const auto* track = Vans::FindProfileTrack(frame, event.trackId);
+            const bool valid = gpu == stage->gpu && track &&
+                track->type == (gpu ? Vans::ProfileTrackType::GpuQueue : Vans::ProfileTrackType::CpuThread) &&
                 std::isfinite(event.startUs) && std::isfinite(event.endUs) && event.endUs >= event.startUs &&
                 std::isfinite(event.endUs - event.startUs) &&
-                (event.flags & Vans::ProfileEventFlagOverflow) == 0;
+                (event.flags & (Vans::ProfileEventFlagOverflow | Vans::ProfileEventFlagOpen | Vans::ProfileEventFlagTruncated)) == 0;
             if (!valid)
             {
                 if (stage->gpu) result.gpuValid = false; else result.cpuValid = false;

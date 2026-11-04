@@ -17,15 +17,24 @@ vec3 SSGI_NormalFromDerivatives(vec3 dx, vec3 dy, vec3 fallback)
     return dot(n, fallback) < 0.0 ? -n : n;
 }
 
-vec3 SSGI_SurfaceDerivative(vec4 center, vec4 negative, vec4 positive)
+vec3 SSGI_SurfaceDerivative(vec4 center, vec4 negative, vec4 positive,
+    vec3 normal, vec3 negativeNormal, vec3 positiveNormal)
 {
     vec3 a = center.xyz - negative.xyz;
     vec3 b = positive.xyz - center.xyz;
     float la = dot(a, a);
     float lb = dot(b, b);
-    // 屏幕边界的重复 texel 和天空不能抢占最短导数。
+    // Prefer a compatible surface over a shorter sample on an adjoining wall.
+    // If neither normal matches (e.g. isolated normal-map detail), retain the
+    // position estimate instead of turning the material normal into geometry.
+    float na = dot(negativeNormal, negativeNormal), nb = dot(positiveNormal, positiveNormal);
     bool va = negative.w > 0.0 && la > 1e-20;
     bool vb = positive.w > 0.0 && lb > 1e-20;
+    bool sameNegative = va && na > 1e-6 &&
+        dot(normal, negativeNormal) * inversesqrt(na) >= 0.82;
+    bool samePositive = vb && nb > 1e-6 &&
+        dot(normal, positiveNormal) * inversesqrt(nb) >= 0.82;
+    if (sameNegative || samePositive) { va = sameNegative; vb = samePositive; }
     return va && (!vb || la < lb) ? a : (vb ? b : vec3(0.0));
 }
 

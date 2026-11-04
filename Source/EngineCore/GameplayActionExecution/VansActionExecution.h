@@ -52,6 +52,8 @@ enum class VansActionEndReason : std::uint8_t
 	OwnerDestroyed
 };
 
+const char* VansActionEndReasonName(VansActionEndReason reason);
+
 struct VansActionEvent
 {
 	VansActionFieldId type;

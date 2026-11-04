@@ -1,4 +1,6 @@
+#include "../VansEditorWidgets.h"
 #include "VansAIDebugWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IAIEditorAPI.h"
@@ -79,11 +81,11 @@ void VansAIDebugWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		if (!agent.diagnostic.empty())
 			ImGui::TextWrapped("Diagnostic: %s", agent.diagnostic.c_str());
 
-		ImGui::SeparatorText("Blackboard");
+		VansEditorWidgets::GroupHeader("Blackboard");
 		ImGui::Text("Entries: %d%s", static_cast<int>(agent.totalBlackboardEntries),
 			agent.blackboardTruncated ? " (view truncated)" : "");
 		if (ImGui::BeginTable("AIBlackboard", 4,
-			ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
+			(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg |
 			ImGuiTableFlags_SizingStretchProp))
 		{
 			ImGui::TableSetupColumn("Name");

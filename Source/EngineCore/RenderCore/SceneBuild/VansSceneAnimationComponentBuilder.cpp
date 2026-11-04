@@ -1,5 +1,5 @@
 #include "VansSceneAnimationComponentBuilder.h"
-#include "../Animation/VansAnimationGpuBinding.h"
+#include "../Animation/VansAnimationRenderBinding.h"
 
 #include "../VulkanCore/VansMesh.h"
 #include "../VulkanCore/VansVKDevice.h"
@@ -535,8 +535,8 @@ namespace VansGraphics
 		if (animConfig.motionModel)
 			animNode->SetCharacterMotionSettings(*animConfig.motionModel);
 		animNode->SetSkeleton(meshAsset->m_AnimImportResult.skeleton);
-		animNode->SetRenderNodes(group.childNodes);
-		auto gpuBinding = std::make_unique<VansAnimationGpuBinding>();
+		auto gpuBinding = std::make_unique<VansAnimationRenderBinding>();
+		gpuBinding->SetRenderNodes(group.childNodes, *animNode);
 		if (!gpuBinding->Initialize(device, VansCommandRecordingConfig::MaximumFramesInFlight,
 			animNode->GetBoneSSBO(), nodeName) ||
 			!gpuBinding->UploadSkinWeights(meshAsset->m_SubMeshBoneData, nodeName))
@@ -546,7 +546,7 @@ namespace VansGraphics
 			delete animNode;
 			return nullptr;
 		}
-		VansAnimationGpuBinding* gpuBindingView = gpuBinding.get();
+		VansAnimationRenderBinding* gpuBindingView = gpuBinding.get();
 		animNode->SetTransformID(group.sharedTransformID);
 		if (!animNode->SetController(std::move(controller)))
 		{
@@ -555,6 +555,8 @@ namespace VansGraphics
 			delete animNode;
 			return nullptr;
 		}
+
+		gpuBinding->RebuildNodeTransformBindings(*animNode);
 
 		if (retargetRequested)
 		{
@@ -718,9 +720,10 @@ namespace VansGraphics
 			return nullptr;
 		}
 		if (animConfig.autoPlay)
-			animNode->Play(scene.GetLoadMode() == VansSceneLoadMode::Runtime
+			animNode->Play(scene.CreateAnimationFrameContext(*animNode,
+				scene.GetLoadMode() == VansSceneLoadMode::Runtime
 				? VansAnimationEvaluationPurpose::Gameplay
-				: VansAnimationEvaluationPurpose::EditorPreview);
+				: VansAnimationEvaluationPurpose::EditorPreview));
 
 		VANS_LOG("[LoadAnimComp] Created animation component '" << nodeName
 			<< "' with " << animNode->GetController()->GetClipNames().size() << " clip(s), "

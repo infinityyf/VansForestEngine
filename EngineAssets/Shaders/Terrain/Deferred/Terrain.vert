@@ -18,6 +18,7 @@ layout(location = 1) out vec3 outWorldPos;
 layout(location = 2) out vec4 motionCurrentClip;
 layout(location = 3) out vec4 motionPreviousClip;
 layout(location = 4) out vec2 outHeightDetailGradient;
+layout(location = 5) out float outShadowHeightOffset;
 
 void main()
 {
@@ -38,4 +39,5 @@ void main()
     outUV = heightUV;
     outWorldPos = worldPos;
     outHeightDetailGradient = vec2(0.0);
+    outShadowHeightOffset = 0.0;
 }

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #if defined _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
 #elif defined __linux
@@ -11,6 +11,7 @@
 #include "../VansAsset.h"
 #include "../../AssetCore/VansSkeletalMeshImportSettings.h"
 #include "../../AssetCore/VansTriangleMeshData.h"
+#include "../../AssetCore/VansVegetationWindData.h"
 #include "VansVKBuffer.h"
 #include "../../AnimationCore/VansAnimationTypes.h"
 #include "VansSubMesh.h"
@@ -73,6 +74,8 @@ namespace VansGraphics
 
 	private:
 		VansVKBuffer m_VertexBuffer;
+		Vans::VansVegetationWindData m_VegetationWind;
+		std::shared_ptr<const VansVKBuffer> m_VegetationWindVertexBuffer;
 
 		//VansVKBuffer m_VertexPositionBuffer;
 
@@ -103,9 +106,15 @@ namespace VansGraphics
 
 		IndexBufferParameters GetIndexBufferParameter();
 
+		const Vans::VansVegetationWindData& GetVegetationWindData() const { return m_VegetationWind; }
+		// 仅由 GPU 资源创建线程调用；批次持有不可变快照，网格重载不改写旧描述符的数据。
+		std::shared_ptr<const VansVKBuffer> CaptureVegetationWindVertexBuffer(VkDevice device);
+
 		uint32_t GetMeshVertexStride() { return m_VertexDataSize; }
 
-		uint32_t GetMeshVertexCount() { return m_VertexCount; }
+		uint32_t GetMeshVertexCount() const { return m_VertexCount; }
+		std::uint64_t GetGeometryContentRevision() const { return m_GeometryContentRevision; }
+		void NotifyGeometryContentChanged();
 
 		uint32_t GetIndexCount() { return m_IndexCount; }
 
@@ -131,9 +140,7 @@ namespace VansGraphics
 
 		VansVKBuffer& GetIndexBuffer() { return m_IndexBuffer; }
 
-		int GetBLASIndex() { return m_BLASIndex; }
 
-		void SetBLASIndex(int index) { m_BLASIndex = index; }
 
 		~VansMesh()
 		{
@@ -185,6 +192,7 @@ namespace VansGraphics
 		int m_VertexCount = 0;
 
 		int m_IndexCount = 0;
+		std::uint64_t m_GeometryContentRevision = 0;
 
 	public:
 
@@ -297,7 +305,6 @@ namespace VansGraphics
 		VansVKBuffer m_BLASScratchBuffer;
 
 		//用于记录这个blas在整体中的索引
-		int m_BLASIndex = -1;
 
 		void ResetLocalBounds();
 		void ExpandLocalBounds(const glm::vec3& point);

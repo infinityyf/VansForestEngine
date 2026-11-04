@@ -1,5 +1,7 @@
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include "VansScene.h"
+#include "../SceneCore/VansSceneRuntimeProjection.h"
+#include <exception>
 #include "SceneBuild/VansSceneContentBuildExecutor.h"
 #include "SceneBuild/VansSceneMaterialBuilder.h"
 #include "SceneBuild/VansSceneProjectResourceBuilder.h"
@@ -403,9 +405,43 @@ bool VansGraphics::VansScene::EnsureProjectAssetDependencies(Vans::VansAssetData
     return VansSceneResourceBatchExecutor::Execute(*this, plan);
 }
 
+bool VansGraphics::VansScene::PrepareSceneForRendering(
+    const Vans::VansSerializedValue& sceneDocument,
+    const std::filesystem::path& sceneSourcePath,
+    VansPreparedSceneContent& prepared,
+    std::string& error) const
+{
+    VANS_ASSERT_MAIN_THREAD();
+    error.clear();
+    if (sceneSourcePath.empty())
+    {
+        error = "Scene source path is empty";
+        return false;
+    }
+    try
+    {
+        VansPreparedSceneContent candidate;
+        candidate.sourcePath = sceneSourcePath;
+        candidate.projectRoot = sceneSourcePath.parent_path().parent_path().string();
+        if (!candidate.projectRoot.empty() && candidate.projectRoot.back() != '/' && candidate.projectRoot.back() != '\\')
+            candidate.projectRoot.push_back(std::filesystem::path::preferred_separator);
+        auto content = std::make_shared<Vans::VansSceneContentBuildPlan>();
+        if (!Vans::VansSceneRuntimeProjection::BuildRuntimeSceneContentPlan(
+            sceneDocument, candidate.projectRoot, *content, error))
+            return false;
+        candidate.content = std::move(content);
+        prepared = std::move(candidate);
+        return true;
+    }
+    catch (const std::exception& failure)
+    {
+        error = failure.what();
+        return false;
+    }
+}
+
 VansGraphics::VansSceneLoadResult VansGraphics::VansScene::LoadSceneForRendering(
-	const Vans::VansSerializedValue& sceneDocument,
-	const std::filesystem::path& sceneSourcePath,
+	const VansPreparedSceneContent& prepared,
 	VansVKDevice* device,
 	VansSceneLoadMode mode)
 {
@@ -415,6 +451,9 @@ VansGraphics::VansSceneLoadResult VansGraphics::VansScene::LoadSceneForRendering
 		return VansSceneLoadResult{ false, reason, std::move(error) };
 	};
 
+    const auto& sceneSourcePath = prepared.sourcePath;
+    if (!prepared.content || !prepared.content->valid)
+        return failure(VansSceneLoadFailure::ContentPreparationFailed, "Scene content was not prepared");
     if (sceneSourcePath.empty())
     {
         VANS_LOG_ERROR("[VansScene] LoadSceneForRendering requires a non-empty scene path");
@@ -438,7 +477,8 @@ VansGraphics::VansSceneLoadResult VansGraphics::VansScene::LoadSceneForRendering
     m_RuntimeResourceDevice = device;
 	device->RequestUpscalerHistoryReset(VansUpscalerResetReason::SceneChange);
 
-    bool rebuildRenderingDataAfterUnload = false;
+    // UnloadScene 同时释放共享渲染输入；Empty 重试也必须按实际资源恢复。
+    bool rebuildRenderingDataAfterUnload = m_MaterialManager.m_BRDFIntegralLUT == nullptr;
     if (m_SceneState == VansSceneState::Ready)
     {
         m_SceneState = VansSceneState::Unloading;
@@ -485,9 +525,10 @@ VansGraphics::VansSceneLoadResult VansGraphics::VansScene::LoadSceneForRendering
 		return failure(reason, std::move(error));
 	};
 
+    auto nativeDevice=device->GetLogicDevice();
 	const VansSceneContentBuildResult contentBuild =
-		VansSceneContentBuildExecutor::BuildFromDocument(
-			*this, sceneDocument, sceneSourcePath, *device);
+		VansSceneContentBuildExecutor::BuildFromPlan(
+            *this,nativeDevice,*device,*prepared.content,sceneSourcePath,prepared.projectRoot);
     if (!contentBuild.m_Built)
     {
         VANS_LOG_ERROR("[VansScene] Scene content build failed, unloading partially built scene");

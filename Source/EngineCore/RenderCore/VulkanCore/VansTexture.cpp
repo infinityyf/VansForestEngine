@@ -1632,11 +1632,12 @@ namespace VansGraphics
 	bool VansTexture::InitTextureWithoutData(VansVKCommandBuffer& command_buffer, int width, int height, int slice, VkFormat format, VkImageViewType viewType, bool generateMip, bool enableRandomWrite, VkSamplerAddressMode addressMode, uint32_t mipLevelLimit)
 	{
 		VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
+		const bool isArray = viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 		const bool is3D = viewType == VK_IMAGE_VIEW_TYPE_3D;
 		const bool isCube = viewType == VK_IMAGE_VIEW_TYPE_CUBE;
 		if (!vkDevice || width <= 0 || height <= 0 || slice <= 0 ||
-			(!is3D && !isCube && viewType != VK_IMAGE_VIEW_TYPE_2D) ||
-			(!is3D && slice != 1) || (isCube && width != height))
+			(!is3D && !isCube && !isArray && viewType != VK_IMAGE_VIEW_TYPE_2D) ||
+			(!is3D && !isArray && slice != 1) || (isCube && width != height))
 		{
 			RecordTextureUploadFailure();
 			return false;
@@ -1652,11 +1653,11 @@ namespace VansGraphics
         if (mipLevelLimit != 0)
             mipLevels = static_cast<int>((std::min)(static_cast<uint32_t>(mipLevels), mipLevelLimit));
 
-		VkExtent3D extent = { (uint32_t)width, (uint32_t)height, (uint32_t)slice };
-		if (!m_Image.CreateVulkanImage(device, extent, format, mipLevels, 1,
+		VkExtent3D extent = { (uint32_t)width, (uint32_t)height, is3D ? (uint32_t)slice : 1u };
+		if (!m_Image.CreateVulkanImage(device, extent, format, mipLevels, isArray ? uint32_t(slice) : 1u,
 			is3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
 			VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-			VK_SAMPLE_COUNT_1_BIT, isCube, true, true, addressMode))
+			VK_SAMPLE_COUNT_1_BIT, isCube, true, true, addressMode, false, VK_COMPARE_OP_LESS_OR_EQUAL, viewType))
 		{
 			RecordTextureUploadFailure();
 			return false;

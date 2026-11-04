@@ -1,4 +1,7 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "VansTimelineEditorWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../Timeline/VansTimelineTrackDescriptorRegistry.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
@@ -697,8 +700,8 @@ void VansTimelineEditorWindow::DrawTimeline()
 					const bool selected = m_Selection.kind == SelectionKind::Section && m_Selection.id == section.id;
 					const ImVec2 minimum(std::max(clipMin.x, x0), y + 4.0f), maximum(std::min(clipMax.x, x1), y + m_RowHeight - 4.0f);
 					if (maximum.x <= minimum.x) continue;
-					draw->AddRectFilled(minimum, maximum, TrackColor(track, selected || selectedTrack, track.locked), 3.0f);
-					draw->AddRect(minimum, maximum, selected ? IM_COL32(249, 241, 185, 255) : IM_COL32(20, 22, 26, 255), 3.0f, 0, selected ? 2.0f : 1.0f);
+					draw->AddRectFilled(minimum, maximum, TrackColor(track, selected || selectedTrack, track.locked), ImGui::GetStyle().FrameRounding);
+					draw->AddRect(minimum, maximum, selected ? IM_COL32(249, 241, 185, 255) : IM_COL32(20, 22, 26, 255), ImGui::GetStyle().FrameRounding, 0, selected ? 2.0f : 1.0f);
 					draw->PushClipRect(minimum, maximum, true);
 					draw->AddText(ImVec2(minimum.x + 6.0f, minimum.y + 4.0f), IM_COL32(245, 247, 250, 255), section.name.c_str());
 					draw->PopClipRect();
@@ -720,8 +723,8 @@ void VansTimelineEditorWindow::DrawTimeline()
 				const ImVec2 minimum(std::max(clipMin.x, x0), y + 3.0f), maximum(std::min(clipMax.x, x1), y + m_RowHeight - 3.0f);
 				if (maximum.x > minimum.x)
 				{
-					draw->AddRectFilled(minimum, maximum, TrackColor(track, selected, track.locked), 3.0f);
-					draw->AddRect(minimum, maximum, selected ? IM_COL32(249, 241, 185, 255) : IM_COL32(20, 22, 26, 255), 3.0f, 0, selected ? 2.0f : 1.0f);
+					draw->AddRectFilled(minimum, maximum, TrackColor(track, selected, track.locked), ImGui::GetStyle().FrameRounding);
+					draw->AddRect(minimum, maximum, selected ? IM_COL32(249, 241, 185, 255) : IM_COL32(20, 22, 26, 255), ImGui::GetStyle().FrameRounding, 0, selected ? 2.0f : 1.0f);
 					draw->AddText(ImVec2(minimum.x + 6.0f, minimum.y + 4.0f), IM_COL32(245, 247, 250, 255), section.name.c_str());
 					if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
 						ImGui::GetIO().MousePos.x >= minimum.x && ImGui::GetIO().MousePos.x <= maximum.x &&
@@ -1039,18 +1042,18 @@ void VansTimelineEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& edi
 	}
 	DrawToolbar();
 	HandleShortcuts();
-	ImGui::Separator();
+	VansEditorWidgets::TaskSpacing();
 	const float width = ImGui::GetContentRegionAvail().x;
 	const float outlinerWidth = std::max(220.0f, width * 0.23f);
 	const float inspectorWidth = std::max(260.0f, width * 0.25f);
 	const float canvasWidth = std::max(240.0f, width - outlinerWidth - inspectorWidth - 16.0f);
-	if (ImGui::BeginChild("Timeline.Outliner", ImVec2(outlinerWidth, -28.0f), true)) DrawOutliner();
+	if (ImGui::BeginChild("Timeline.Outliner", ImVec2(outlinerWidth, -28.0f), false)) DrawOutliner();
 	ImGui::EndChild(); ImGui::SameLine();
-	if (ImGui::BeginChild("Timeline.Canvas", ImVec2(canvasWidth, -28.0f), true)) DrawTimeline();
+	if (ImGui::BeginChild("Timeline.Canvas", ImVec2(canvasWidth, -28.0f), false)) DrawTimeline();
 	ImGui::EndChild(); ImGui::SameLine();
-	if (ImGui::BeginChild("Timeline.Inspector", ImVec2(0.0f, -28.0f), true)) DrawInspector();
+	if (ImGui::BeginChild("Timeline.Inspector", ImVec2(0.0f, -28.0f), false)) DrawInspector();
 	ImGui::EndChild();
-	if (!m_LastError.empty()) ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "%s", m_LastError.c_str());
+	if (!m_LastError.empty()) ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_LastError.c_str());
 	else ImGui::Text("%s%s | %s | tick %lld", m_Edit.IsDirty() ? "Modified | " : "",
 		m_Path.c_str(), FormatTick(m_Playhead).c_str(), static_cast<long long>(m_Playhead));
 	ImGui::End();

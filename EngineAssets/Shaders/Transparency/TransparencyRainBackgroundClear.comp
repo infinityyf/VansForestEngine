@@ -1,0 +1,13 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "TransparencyRainParameters.glsl"
+layout(local_size_x=256) in;
+layout(push_constant) uniform RainBackgroundRegion { VansTransparencyResolveParamsGPU region; };
+void main()
+{
+    if(!RainSourceOverflow()) return;
+    uint pixel=(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x)*gl_WorkGroupSize.x+gl_LocalInvocationIndex;
+    if(pixel>=region.width*region.height) return;
+    uint base=rainTransport.header.nodeOffset+pixel*3u;
+    for(uint i=0u;i<3u;++i) transparencyMetadata[base+i]=0u;
+}

@@ -11,6 +11,7 @@
 #include "../EngineCore/RenderCore/VansCamera.h"
 #include "../EngineCore/RenderCore/VansGraphicsDevice.h"
 #include "../EngineCore/RenderCore/VansRenderSystem.h"
+#include "../EngineCore/RenderCore/VansRenderProfileCapture.h"
 #include "../EngineCore/RenderCore/VansScene.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
@@ -27,6 +28,7 @@
 #include "../EngineCore/Util/VansInputManager.h"
 #include "../EngineCore/Util/VansJobSystem.h"
 #include "../EngineCore/Util/VansLog.h"
+#include "../EngineCore/Util/VansProfiler.h"
 #include "../EngineCore/VansTimer.h"
 
 #include <mutex>
@@ -293,7 +295,9 @@ void VansRuntimeHost::RollbackSceneSession()
 void VansRuntimeHost::ShutdownGraphics()
 {
 	m_SurfaceResizePending = false;
-	VansEngine::VansPhysicsSystem::GetInstance().SetPreSimulateCallback(nullptr);
+	// 只加载包的无窗口路径未启动 Physics，不触碰其主线程回调。
+	if (m_Services.IsStarted())
+		VansEngine::VansPhysicsSystem::GetInstance().SetPreSimulateCallback(nullptr);
 
 	if (m_RenderSystem)
 	{
@@ -545,12 +549,22 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 	}
 	m_State = VansRuntimeLifecycleState::GraphicsReady;
 	m_LastError.clear();
+	const auto profileOptions = VansGraphics::VansRenderProfileCaptureOptions::FromEnvironment();
+	if (!profileOptions.outputDirectory.empty())
+	{
+		// GPU 查询池在既有渲染线程控制点初始化；普通 Runtime 不启用自动采样。
+		m_RenderSystem->InitializeGpuProfiler();
+		m_ProfileCapture = std::make_unique<VansGraphics::VansRenderProfileCapture>(profileOptions);
+	}
 	graphicsGuard.Commit();
 	return true;
 }
 
 bool VansRuntimeHost::LoadCurrentScene()
 {
+	EndProfileFrame();
+	if (m_ProfileCapture)
+		m_ProfileCapture->PrepareFrame(false, std::chrono::steady_clock::now());
 	if (!IsGraphicsReady() || !m_Scene || !m_Device)
 	{
 		SetError("Runtime window/graphics are not initialized");
@@ -641,8 +655,12 @@ bool VansRuntimeHost::LoadCurrentScene()
 	m_ScriptContext->VansScriptSetup();
 	VANS_LOG("[ForestRuntime] Runtime script context ready");
 
+    VansGraphics::VansPreparedSceneContent prepared;
+    std::string preparationError;
+    if(!m_Scene->PrepareSceneForRendering(sceneDocument,scenePath,prepared,preparationError))
+    {SetError("Scene content preparation failed: "+preparationError);return false;}
 	const VansGraphics::VansSceneLoadResult sceneLoad = m_Scene->LoadSceneForRendering(
-		sceneDocument, scenePath, m_Device.get(), VansGraphics::VansSceneLoadMode::Runtime);
+        prepared,m_Device.get(),VansGraphics::VansSceneLoadMode::Runtime);
 	if (!sceneLoad.m_Loaded || !m_Scene->IsSceneReady())
 	{
 		std::string message = "Scene failed to become ready: " + scenePath.string();
@@ -678,6 +696,34 @@ bool VansRuntimeHost::LoadCurrentScene()
 	return true;
 }
 
+void VansRuntimeHost::BeginProfileFrame()
+{
+#if VANS_PROFILER_ENABLED
+	if (!m_ProfileCapture) return;
+	// Tick 未跟随 RenderFrame 时也要结束 CPU-only 帧；这类帧不能成为有效 GPU/FPS 样本。
+	EndProfileFrame();
+	const bool ready = IsSceneReady() && m_Scene && m_Scene->IsSceneReady() && !m_Scene->IsSceneSwitching();
+	m_ProfileCaptureFrame = m_ProfileCapture->PrepareFrame(ready, std::chrono::steady_clock::now());
+	Vans::VansProfiler::Get().SetCaptureEnabled(m_ProfileCaptureFrame);
+	if (ready)
+	{
+		Vans::VansProfiler::Get().BeginFrame();
+		m_ProfileFrameOpen = true;
+	}
+#endif
+}
+
+void VansRuntimeHost::EndProfileFrame()
+{
+#if VANS_PROFILER_ENABLED
+	if (!m_ProfileFrameOpen) return;
+	Vans::VansProfiler::Get().EndFrame();
+	m_ProfileFrameOpen = false;
+	if (m_ProfileCapture && m_RenderSystem)
+		m_ProfileCloseRequested |= m_ProfileCapture->FinishFrame(m_ProfileCaptureFrame, *m_RenderSystem);
+#endif
+}
+
 bool VansRuntimeHost::Tick(float)
 {
 	if (!IsProjectReady())
@@ -686,6 +732,8 @@ bool VansRuntimeHost::Tick(float)
 		return false;
 	}
 
+	BeginProfileFrame();
+	VANS_PROFILE_SCOPE("Runtime::Tick", Vans::ProfileCategory::Frame);
 	Vans::VansJobSystem::Get().ProcessMainThreadJobs();
 	Vans::VansEventBus::Get().Flush(Vans::VansEventLane::MainThread);
 	VansGraphics::VansTimer::Update();
@@ -709,6 +757,8 @@ bool VansRuntimeHost::Tick(float)
 
 bool VansRuntimeHost::RenderFrame()
 {
+	VansRuntimePhaseGuard profileGuard([this] { EndProfileFrame(); });
+	VANS_PROFILE_SCOPE("Runtime::RenderFrame", Vans::ProfileCategory::Frame);
 	if (!IsGraphicsReady() || !IsSceneReady() || !m_Window || !m_Device || !m_RenderSystem || !m_Camera)
 	{
 		SetError("Runtime scene is not ready to render");
@@ -751,6 +801,16 @@ bool VansRuntimeHost::RenderFrame()
 
 void VansRuntimeHost::Shutdown()
 {
+	EndProfileFrame();
+	if (m_ProfileCapture)
+	{
+		if(m_RenderSystem)m_ProfileCapture->DumpIncomplete(*m_RenderSystem);
+		m_ProfileCapture.reset();
+#if VANS_PROFILER_ENABLED
+		Vans::VansProfiler::Get().SetCaptureEnabled(false);
+#endif
+	}
+	m_ProfileCloseRequested = false;
 	if (!IsProjectReady() && !m_Services.HasActiveResources())
 	{
 		Vans::VansShaderArtifactCache::ResetRuntimeConfiguration();
@@ -779,6 +839,6 @@ void VansRuntimeHost::Shutdown()
 
 bool VansRuntimeHost::ShouldClose() const
 {
-	return !m_Window || m_Window->ShouldClose();
+	return m_ProfileCloseRequested || !m_Window || m_Window->ShouldClose();
 }
 } // namespace Vans

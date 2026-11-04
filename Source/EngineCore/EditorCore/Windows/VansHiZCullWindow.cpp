@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansHiZCullWindow.h"
 
 #include "../VansEditorWindow.h"
@@ -48,7 +49,7 @@ void VansHiZCullWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 	}
 
 	ImGui::Checkbox("Visualize Culled Bounds", &m_DebugViewState.hiZCullDebugVisualization);
-	ImGui::Separator();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 
 	ImGui::Text("Enabled: %s", snapshot.enabled ? "Yes" : "No");
 	ImGui::SameLine();
@@ -60,7 +61,7 @@ void VansHiZCullWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			"Excludes draw calls that do not pass through main-camera HiZ, such as shadows, terrain, vegetation, particles, and post-process passes.");
 	}
 
-	if (ImGui::BeginTable("HiZCullStats", 2, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg))
+	if (ImGui::BeginTable("HiZCullStats", 2, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg))
 	{
 		ImGui::TableSetupColumn("Metric");
 		ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, 96.0f);
@@ -86,7 +87,7 @@ void VansHiZCullWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 	ImGui::Text("Culled Nodes");
 	const ImVec2 tableSize(0.0f, std::max(180.0f, ImGui::GetContentRegionAvail().y));
 	if (ImGui::BeginTable("HiZCulledNodes", 3,
-		ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
+		(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
 		tableSize))
 	{
 		ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 48.0f);

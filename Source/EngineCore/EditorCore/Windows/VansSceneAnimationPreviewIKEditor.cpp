@@ -1,4 +1,7 @@
+#include "../VansEditorConfiguration.h"
+#include "../VansEditorWidgets.h"
 #include "VansSceneAnimationPreviewWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAnimationEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAnimationPreviewEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAssetEditorAPI.h"
@@ -162,8 +165,7 @@ void VansSceneAnimationPreviewWindow::ReloadSceneTargetEdits(
 				transform.scale = {data["scale"][0], data["scale"][1], data["scale"][2]};
 				const glm::quat rotation(data["rotation"][3].get<float>(), data["rotation"][0].get<float>(),
 					data["rotation"][1].get<float>(), data["rotation"][2].get<float>());
-				const auto degrees = glm::degrees(glm::eulerAngles(rotation));
-				transform.rotationDegrees = {degrees.x,degrees.y,degrees.z};
+                transform.rotation={rotation.x,rotation.y,rotation.z,rotation.w};
 				previewAPI.SetAnimationPreviewAttachmentTransform({m_SessionId, m_RigSnapshot.attachmentRevision, guid,
 					RuntimeTransformSpace::Local, transform});
 				RefreshRigSnapshot(previewAPI);
@@ -216,20 +218,11 @@ bool VansSceneAnimationPreviewWindow::SaveAnimationSetup(IEngineEditorAPI& api)
 	return true;
 }
 
-bool VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& api)
+void VansSceneAnimationPreviewWindow::DrawGoalFields(int id, AnimationGoalDefinitionDTO& goal)
 {
-	IAssetEditorAPI& assetAPI = api;
-	IAnimationPreviewEditorAPI& previewAPI = api;
-	if (!ImGui::CollapsingHeader("Transform Target IK", ImGuiTreeNodeFlags_DefaultOpen)) return false;
-	auto* scene = VansEditorWindow::GetSceneDocument();
-	auto* sceneEdits = VansEditorWindow::GetSceneEditService();
-	auto* graph = TargetGraph(m_AnimatorDocument.get());
-	bool inlineAnchorVisible = false;
-	std::vector<int> visibleGoals;
-	const auto drawGoal = [&](int id, AnimationGoalDefinitionDTO& goal)
-	{
+
 		ImGui::PushID(id+81000);
-		ImGui::SeparatorText(goal.goalId.c_str());
+		VansEditorWidgets::GroupHeader(goal.goalId.c_str());
 		m_AnimatorDraftDirty |= EditText("Target Binding",goal.binding);
 		m_AnimatorDraftDirty |= ImGui::SliderFloat("Position Weight",&goal.fixedPositionWeight,0,1);
 		m_AnimatorDraftDirty |= ImGui::SliderFloat("Rotation Weight",&goal.fixedRotationWeight,0,1);
@@ -242,10 +235,38 @@ bool VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 			ImGui::EndCombo();
 		}
 		ImGui::PopID();
-	};
+}
+
+void VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& api)
+{
+	IAnimationPreviewEditorAPI& previewAPI = api;
+	VansEditorWidgets::GroupHeader("Transform Target IK");
+	auto* scene = VansEditorWindow::GetSceneDocument();
+	auto* sceneEdits = VansEditorWindow::GetSceneEditService();
+	auto* graph = TargetGraph(m_AnimatorDocument.get());
+	bool inlineAnchorVisible = false;
+	bool visibleGoal = false;
+
 	ImGui::TextWrapped("Choose a target, then Edit Position or Edit Rotation. The selected anchor's pose and IK weights appear here.");
+	if (m_SelectedBinding >= m_TargetBindings.size()) m_SelectedBinding = 0;
+	const bool columns = ImGui::GetContentRegionAvail().x >= VansEditorTheme::Metrics().bindingColumnsMinimum &&
+		ImGui::BeginTable("IKBindingColumns", 2, ImGuiTableFlags_Resizable | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize));
+	if (columns)
+	{
+		ImGui::TableSetupColumn("Bindings", ImGuiTableColumnFlags_WidthFixed, VansEditorTheme::Metrics().bindingListWidth);
+		ImGui::TableSetupColumn("Details", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableNextColumn();
+	}
+	for (std::size_t i = 0; i < m_TargetBindings.size(); ++i)
+	{
+		ImGui::PushID(static_cast<int>(i) + 71000);
+		if (ImGui::Selectable(m_TargetBindings[i].id.c_str(), m_SelectedBinding == i)) m_SelectedBinding = i;
+		ImGui::PopID();
+	}
+	if (columns) ImGui::TableNextColumn();
 	for (std::size_t i=0; i<m_TargetBindings.size(); ++i)
 	{
+		if (i != m_SelectedBinding) continue;
 		ImGui::PushID(static_cast<int>(i)+72000);
 		auto& binding = m_TargetBindings[i];
 		EditText("Binding", binding.id);
@@ -278,24 +299,23 @@ bool VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 		if (!inlineAnchorVisible && m_TransformTarget == TransformTarget::Attachment
 			&& !binding.targetEntityGuid.empty() && m_SelectedAttachmentGuid == binding.targetEntityGuid)
 		{
-			ImGui::SeparatorText("Anchor Pose");
+			VansEditorWidgets::GroupHeader("Anchor Pose");
 			inlineAnchorVisible = DrawAttachmentPoseEditor(api);
 			if (inlineAnchorVisible && graph)
 			{
 				for (auto& [id, node] : graph->nodes)
 					if (node->GetType() == VansAnimGraphNodeType::Goal && node->m_Goal.binding == binding.id)
 					{
-						drawGoal(id, node->m_Goal);
-						visibleGoals.push_back(id);
+						DrawGoalFields(id, node->m_Goal);
+						visibleGoal = true;
 					}
-				if (!visibleGoals.empty())
+				if (visibleGoal)
 				{
 					ImGui::TextWrapped("Rotation Weight: 0 keeps animation orientation; 1 follows the anchor. Weight Parameter controls the overall IK influence.");
 					if (ImGui::Button("Apply IK Weights")) ApplyAnimatorWorkingCopy(api, true);
 					if (m_AnimatorDraftDirty) ImGui::TextDisabled("IK settings have unapplied edits.");
 				}
 			}
-			if (inlineAnchorVisible && ImGui::Button("Save Animation Setup")) SaveAnimationSetup(api);
 			if (!inlineAnchorVisible) ImGui::TextWrapped("The target is unavailable for editing. Check the binding diagnostic above.");
 		}
 		ImGui::PopID();
@@ -321,16 +341,22 @@ bool VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 		}
 	}
 	ImGui::EndDisabled();
+	if (columns) ImGui::EndTable();
 	for (const auto& diagnostic : m_RigSnapshot.constraintDiagnostics) ImGui::TextWrapped("%s",diagnostic.c_str());
-	DrawRigConstraintEditor(api);
+}
+
+void VansSceneAnimationPreviewWindow::DrawIKGraphEditor(IEngineEditorAPI& api)
+{
+	IAnimationPreviewEditorAPI& previewAPI = api;
+	auto* graph = TargetGraph(m_AnimatorDocument.get());
 	if (graph)
 	{
 
 		for (auto& [id,node] : graph->nodes)
 			if (node->GetType() == VansAnimGraphNodeType::Goal
-				&& std::find(visibleGoals.begin(), visibleGoals.end(), id) == visibleGoals.end())
+				)
 			{
-				drawGoal(id, node->m_Goal);
+				DrawGoalFields(id, node->m_Goal);
 			}
 		auto rig = previewAPI.GetAnimationPreviewWorkingRigDocument(m_SessionId);
 		if (rig.success && ImGui::BeginCombo("IK Chain",m_NewChainId.empty()?"Choose chain...":m_NewChainId.c_str()))
@@ -473,30 +499,75 @@ bool VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 		if (ImGui::Button("Apply IK Graph")) ApplyAnimatorWorkingCopy(api,true);
 		if (m_AnimatorDraftDirty) ImGui::TextDisabled("IK graph has unapplied edits");
 	}
-	ImGui::Separator();
-	if (ImGui::Button("Save Animation Setup")) SaveAnimationSetup(api);
-	ImGui::SameLine();
-	if (ImGui::Button("Reload Animator Working Copy") && LoadAnimatorDocument(api)) ApplyAnimatorWorkingCopy(api,false);
-	ImGui::TextDisabled("Saves the current Scene, selected Animator and target Rig working copies.");
+}
+
+void VansSceneAnimationPreviewWindow::DrawPreviewHistory(IEngineEditorAPI& api)
+{
+	IAssetEditorAPI& assetAPI = api;
+	auto* sceneEdits = VansEditorWindow::GetSceneEditService();
+	auto asset = Vans::VansAssetDocumentRegistry::Get().Find(m_RigSnapshot.rigAssetPath);
+	const auto historyGroup = [](const char* scope)
+	{
+		ImGui::BeginGroup();
+		ImGui::TextDisabled("%s", scope);
+	};
+	const float groupWidth = ImGui::CalcTextSize("UndoRedo").x + ImGui::GetStyle().FramePadding.x * 4.0f + ImGui::GetStyle().ItemSpacing.x;
+	historyGroup("Rig");
+	if (asset)
+	{
+		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanUndo(asset->sourceDocument));
+		if (VansEditorWidgets::HistoryButton("Undo Rig Edit", "Undo")) ChangeRigHistory(api, false);
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanRedo(asset->sourceDocument));
+		if (VansEditorWidgets::HistoryButton("Redo Rig Edit", "Redo")) ChangeRigHistory(api, true);
+		ImGui::EndDisabled();
+	}
+	else ImGui::TextDisabled("No Rig working copy");
+	ImGui::EndGroup();
+	VansEditorWidgets::SameLineIfFits(groupWidth);
+	historyGroup("Scene");
 	if (sceneEdits)
 	{
 		ImGui::BeginDisabled(!sceneEdits->CanUndo());
-		if (ImGui::Button("Undo Scene Edit")) {m_Message=sceneEdits->Undo().message;ReloadSceneTargetEdits(api);}
-		ImGui::EndDisabled();ImGui::SameLine();ImGui::BeginDisabled(!sceneEdits->CanRedo());
-		if (ImGui::Button("Redo Scene Edit")) {m_Message=sceneEdits->Redo().message;ReloadSceneTargetEdits(api);}
+		if (VansEditorWidgets::HistoryButton("Undo Scene Edit", "Undo")) {m_Message=sceneEdits->Undo().message;ReloadSceneTargetEdits(api);}
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		ImGui::BeginDisabled(!sceneEdits->CanRedo());
+		if (VansEditorWidgets::HistoryButton("Redo Scene Edit", "Redo")) {m_Message=sceneEdits->Redo().message;ReloadSceneTargetEdits(api);}
 		ImGui::EndDisabled();
 	}
+	else ImGui::TextDisabled("No Scene history");
+	ImGui::EndGroup();
+	VansEditorWidgets::SameLineIfFits(groupWidth);
+	historyGroup("Animator");
 	auto document=Vans::VansAssetDocumentRegistry::Get().Find(assetAPI.ResolveAssetGuid(m_SelectedAnimatorGuid).sourcePath);
 	if(document)
 	{
 		bool reload=false;
 		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanUndo(document->sourceDocument));
-		if(ImGui::Button("Undo Animator Edit")) reload=bool(Vans::VansAssetDocumentEditService::Undo(document->sourceDocument));
-		ImGui::EndDisabled();ImGui::SameLine();ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanRedo(document->sourceDocument));
-		if(ImGui::Button("Redo Animator Edit")) reload=bool(Vans::VansAssetDocumentEditService::Redo(document->sourceDocument));
+		if(VansEditorWidgets::HistoryButton("Undo Animator Edit", "Undo")) reload=bool(Vans::VansAssetDocumentEditService::Undo(document->sourceDocument));
+		ImGui::EndDisabled();
+		ImGui::SameLine();
+		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanRedo(document->sourceDocument));
+		if(VansEditorWidgets::HistoryButton("Redo Animator Edit", "Redo")) reload=bool(Vans::VansAssetDocumentEditService::Redo(document->sourceDocument));
 		ImGui::EndDisabled();
 		if(reload && LoadAnimatorDocument(api)) ApplyAnimatorWorkingCopy(api,false);
 	}
-	return inlineAnchorVisible;
+	else ImGui::TextDisabled("No Animator working copy");
+	ImGui::EndGroup();
+	VansEditorWidgets::TaskSpacing();
+	const bool dirty = m_RigSnapshot.rigRevision > 0;
+	ImGui::BeginDisabled(!dirty);
+	if (ImGui::Button("Save Rig Changes")) SaveRigChanges(api, "Animation Rig changes saved");
+	ImGui::EndDisabled();
+	VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Save Animation Setup").x + ImGui::GetStyle().FramePadding.x * 2);
+	if (VansEditorWidgets::PrimaryButton("Save Animation Setup")) SaveAnimationSetup(api);
+	VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Reload Animator Working Copy").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+	if (ImGui::Button("Reload Animator Working Copy") && LoadAnimatorDocument(api)) ApplyAnimatorWorkingCopy(api,false);
+	VansEditorWidgets::StatusLabel(dirty ? "Rig Modified" : "Rig Saved",
+		dirty ? VansEditorColor::Warning : VansEditorColor::Success);
+	ImGui::TextWrapped("Save Rig Changes: Rig only. Save Animation Setup: Scene, selected Animator and target Rig working copies.");
 }
+
 }

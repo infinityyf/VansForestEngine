@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansAssetGuid.h"
+#include "VansVegetationWindData.h"
 
 #include <array>
 #include <cstdint>
@@ -55,6 +56,7 @@ struct VansMeshAsset
     std::vector<VansModelVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<VansMeshPrimitiveAsset> primitives;
+    VansVegetationWindData vegetationWind;
 };
 
 struct VansModelNodeAsset

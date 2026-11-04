@@ -44,6 +44,7 @@ struct VansTerrainAssetSettings
 	float terrainSize = 1024.0f;
 	float maxHeight = 500.0f;
 	float heightOffset = -23.0f;
+	float ambientOcclusionFloor = 0.0f; // 材质遮蔽下限；GTAO 接触遮蔽仍独立生效。
 	float lodBaseDistance = 64.0f;
 	float lodRangeRatio = 2.0f;
 	float morphStartRatio = 0.70f;

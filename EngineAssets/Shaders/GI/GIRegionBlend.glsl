@@ -43,6 +43,9 @@ vec3 GI_BlendRegionLighting(vec3 worldPosition, GIReceiverNormals normals, float
         order[slot] = region; weights[slot] = weight; ++count;
     }
     vec3 lighting = vec3(0.0);
+#ifdef GI_RECEIVER_VISIBILITY
+    vec3 correction = vec3(0.0);
+#endif
     float remaining = 1.0;
     float skyWeight = 1.0;
     float resolvedWeight = 0.0;
@@ -51,12 +54,18 @@ vec3 GI_BlendRegionLighting(vec3 worldPosition, GIReceiverNormals normals, float
         vec4 sampleValue = GI_SAMPLE_REGION(order[slot], worldPosition, normals, normalBiasScale);
         float weight = remaining * weights[slot] * clamp(sampleValue.a, 0.0, 1.0);
         lighting += weight * sampleValue.rgb;
+#ifdef GI_RECEIVER_VISIBILITY
+        correction += weight * receiverLightingCorrection;
+#endif
         resolvedWeight += weight;
         remaining -= weight;
         // 缺少发布数据只允许查询有效粗级，不能因此把已覆盖的封闭区域照成天空。
         skyWeight *= 1.0 - weights[slot];
     }
     // 反弹只混合已发布场景光照；归一化避免每轮反馈重复吸收区域 fade。
+#ifdef GI_RECEIVER_VISIBILITY
+    receiverLightingCorrection = correction;
+#endif
     // 没有有效数据时不注入无遮挡天空，合法黑色仍有发布权重。
     if (GI_BLEND_NORMALIZE_FEEDBACK)
         return resolvedWeight > 0.0 ? lighting / resolvedWeight : vec3(0.0);

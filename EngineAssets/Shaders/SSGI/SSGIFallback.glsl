@@ -7,9 +7,14 @@ vec3 SSGI_EvaluateFallback(vec3 worldPosition, GIReceiverNormals normals, float 
 {
     vec3 front = GI_BlendRegionLighting(worldPosition, normals, 1.0);
     if (vegetationTranslucency <= 0.001) return front;
+    vec3 previousFront = front - receiverLightingCorrection;
     vec3 back = GI_BlendRegionLighting(worldPosition,
         GIReceiverNormals(-normals.geometric, -normals.shading), 1.0);
-    return mix(front, max(front, back), clamp(vegetationTranslucency * 0.7, 0.0, 0.7));
+    vec3 previousBack = back - receiverLightingCorrection;
+    float blend = clamp(vegetationTranslucency * 0.7, 0.0, 0.7);
+    vec3 current = mix(front, max(front, back), blend);
+    receiverLightingCorrection = current - mix(previousFront, max(previousFront, previousBack), blend);
+    return current;
 }
 
 #endif

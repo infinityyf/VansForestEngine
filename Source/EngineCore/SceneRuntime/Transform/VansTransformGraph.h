@@ -112,6 +112,7 @@ public:
 	bool Resolve();
 	void Clear();
 	const std::string& GetLastError() const { return m_LastError; }
+	std::uint64_t GetTopologyRevision() const { return m_TopologyRevision; }
 
 private:
 	struct Node
@@ -120,12 +121,14 @@ private:
 		VansLocalTransform local;
 		bool importWorldBeforeResolve = false;
 		bool anchorWasUnresolved = false;
+		bool resolved = false;
+		glm::mat4 localMatrix{1.0f}, anchorModel{1.0f};
+		VansTransform observedParent{}, observedChild{};
+		std::uint32_t parentGeneration = 0, childGeneration = 0;
 	};
 
 	bool ValidateTransformId(std::uint32_t transformId) const;
 	bool WouldCreateCycle(std::uint32_t childTransformId, std::uint32_t parentTransformId) const;
-	bool ResolveParentWorld(const Node& node, glm::mat4& outParentWorld) const;
-	bool ImportLocalFromCurrentWorld(Node& node);
 	void RebuildTopologicalOrder();
 	static bool WriteResolvedWorld(std::uint32_t transformId, const glm::mat4& worldTransform);
 
@@ -133,5 +136,6 @@ private:
 	std::unordered_map<std::uint32_t, Node> m_Nodes;
 	std::vector<std::uint32_t> m_TopologicalOrder;
 	std::string m_LastError;
+	std::uint64_t m_TopologyRevision = 1;
 };
 }

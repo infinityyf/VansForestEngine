@@ -8,6 +8,7 @@
 #include "../VansScene.h"
 #include "../VansShaderManager.h"
 #include "../../Util/VansProfiler.h"
+#include "../../Util/VansLog.h"
 
 #include <algorithm>
 #include <memory>
@@ -20,7 +21,7 @@ namespace VansGraphics
         auto& manager = *m_Scene->GetMaterialManager();
         if (!GetDeviceFeatures().shaderStorageImageExtendedFormats)
             throw std::runtime_error("GTAO requires storage image extended formats (RG16F)");
-        auto create = [&](const char* name, VkFormat format, uint32_t mipLimit)
+        auto create = [&](const char* name, VkFormat format, uint32_t mipLimit, bool halfSize = false)
         {
             VkFormatProperties properties{};
             vkGetPhysicalDeviceFormatProperties(GetPhysicalDevice(), format, &properties);
@@ -29,7 +30,9 @@ namespace VansGraphics
                 throw std::runtime_error(std::string("Unsupported GTAO storage/sampled format: ") + name);
             auto texture = std::make_unique<VansTexture>();
             if (!texture->InitTextureWithoutData(m_MaintenanceGraphicsCommandBuffer,
-                m_RenderWidth, m_RenderHeight, 1, format, VK_IMAGE_VIEW_TYPE_2D, mipLimit > 1, true,
+                halfSize ? m_RenderWidth / 2u + m_RenderWidth % 2u : m_RenderWidth,
+                halfSize ? m_RenderHeight / 2u + m_RenderHeight % 2u : m_RenderHeight,
+                1, format, VK_IMAGE_VIEW_TYPE_2D, mipLimit > 1, true,
                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, mipLimit))
                 throw std::runtime_error(std::string("GTAO texture allocation failed: ") + name);
             const uint32_t levels = texture->GetImage().GetImageCreateInfo().mipLevels;
@@ -39,11 +42,14 @@ namespace VansGraphics
         manager.m_GTAOParameters = VansGTAOParameters{};
         manager.m_GTAOParameters.mipCount = static_cast<int32_t>(create(
             VansMaterialManager::RT_GTAO_DEPTH, VK_FORMAT_R32_SFLOAT, VansGTAOParameters::MaximumDepthMipLevels));
-        create(VansMaterialManager::RT_GTAO_RAW, VK_FORMAT_R16G16_SFLOAT, 1);
+        create(VansMaterialManager::RT_GTAO_RAW, VK_FORMAT_R16G16_SFLOAT, 1, true);
         create(VansMaterialManager::RT_GTAO_RESULT, VK_FORMAT_R16G16_SFLOAT, 1);
+        VANS_LOG("[GTAO] Search=" << (m_RenderWidth / 2u + m_RenderWidth % 2u) << "x"
+            << (m_RenderHeight / 2u + m_RenderHeight % 2u) << " result=" << m_RenderWidth << "x" << m_RenderHeight
+            << " fusedDenoiseUpsample=1");
         // Packed four 2-bit connections. FP32 stores this integer exactly and uses
         // the framework's float sampler without integer/linear-filter conflicts.
-        create(VansMaterialManager::RT_GTAO_EDGES, VK_FORMAT_R32_SFLOAT, 1);
+        create(VansMaterialManager::RT_GTAO_EDGES, VK_FORMAT_R32_SFLOAT, 1, true);
 		constexpr uint32_t frameSetCount = VansCommandRecordingConfig::MaximumFramesInFlight;
         VansDescriptorSetLayoutFactory::CreateAndAllocate_GTAODepth(
             manager.m_GTAODepthSetLayout, manager.m_GTAODepthDescriptorSets,
@@ -123,18 +129,22 @@ namespace VansGraphics
         MarkFeatureDescriptorCurrent(m_GTAODescSetGeneration);
     }
 
-    void VansVKDevice::UpdateGTAODepth(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer)
+    void VansVKDevice::UpdateGTAODepth(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, bool asyncCompute)
     {
-        VANS_GPU_SCOPE(commandBuffer.GetVKCommandBuffer(), "GTAO.Depth");
+        VANS_GPU_SCOPE_LANE(commandBuffer.GetVKCommandBuffer(), "GTAO.Depth",
+            asyncCompute ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics);
         UpdateGTAODescriptorSets(renderPassManager);
         auto& manager = *m_Scene->GetMaterialManager();
 		const uint32_t targetSlot = GetCurrentGBufferTargetSlot();
 		const uint32_t mipCount = static_cast<uint32_t>(manager.m_GTAOParameters.mipCount);
-        VkMemoryBarrier inputBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        inputBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        inputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        commandBuffer.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { inputBarrier });
+        if (!asyncCompute)
+        {
+            VkMemoryBarrier inputBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            inputBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            inputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            commandBuffer.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { inputBarrier });
+        }
         commandBuffer.EnsureComputeShader(*manager.m_GTAODepthShader,
             { m_Scene->GetGlobalDescriptorSetLayout(), manager.m_GTAODepthSetLayout });
         for (uint32_t mip = 0; mip < mipCount; ++mip)
@@ -154,15 +164,19 @@ namespace VansGraphics
         }
     }
 
-    void VansVKDevice::UpdateGTAOMain(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer)
+    void VansVKDevice::UpdateGTAOMain(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, bool asyncCompute)
     {
-        VANS_GPU_SCOPE(commandBuffer.GetVKCommandBuffer(), "GTAO.Main");
+        VANS_GPU_SCOPE_LANE(commandBuffer.GetVKCommandBuffer(), "GTAO.Main",
+            asyncCompute ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics);
         UpdateGTAODescriptorSets(renderPassManager);
         auto& manager = *m_Scene->GetMaterialManager();
         manager.m_GTAOMainShader->SetPushConstantData(&manager.m_GTAOParameters);
         commandBuffer.EnsureComputeShader(*manager.m_GTAOMainShader,
             { m_Scene->GetGlobalDescriptorSetLayout(), manager.m_GTAOMainSetLayout });
-        commandBuffer.DispatchCompute(*manager.m_GTAOMainShader, (m_RenderWidth + 7) / 8, (m_RenderHeight + 7) / 8, 1,
+        // AO 工作网格为半尺寸；降噪在同一 dispatch 内覆盖全部原尺寸输出。
+        const uint32_t aoWidth = m_RenderWidth / 2u + m_RenderWidth % 2u;
+        const uint32_t aoHeight = m_RenderHeight / 2u + m_RenderHeight % 2u;
+        commandBuffer.DispatchCompute(*manager.m_GTAOMainShader, (aoWidth + 7) / 8, (aoHeight + 7) / 8, 1,
             { m_Scene->GetGlobalDescriptorSet(), manager.m_GTAOMainDescriptorSets[GetCurrentGBufferTargetSlot()] });
         VkMemoryBarrier rawBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         rawBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -171,22 +185,24 @@ namespace VansGraphics
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { rawBarrier });
     }
 
-    void VansVKDevice::DenoiseGTAO(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer)
+    void VansVKDevice::DenoiseGTAO(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, bool asyncCompute)
     {
         UpdateGTAODescriptorSets(renderPassManager);
         auto& manager = *m_Scene->GetMaterialManager();
         commandBuffer.EnsureComputeShader(*manager.m_GTAODenoiseShader,
             { m_Scene->GetGlobalDescriptorSetLayout(), manager.m_GTAODenoiseSetLayout });
-        commandBuffer.DispatchCompute(*manager.m_GTAODenoiseShader, (m_RenderWidth + 7) / 8, (m_RenderHeight + 7) / 8, 1,
+        // AO 工作网格为半尺寸；降噪在同一 dispatch 内覆盖全部原尺寸输出。
+        const uint32_t aoWidth = m_RenderWidth / 2u + m_RenderWidth % 2u;
+        const uint32_t aoHeight = m_RenderHeight / 2u + m_RenderHeight % 2u;
+        commandBuffer.DispatchCompute(*manager.m_GTAODenoiseShader, (aoWidth + 7) / 8, (aoHeight + 7) / 8, 1,
             { m_Scene->GetGlobalDescriptorSet(), manager.m_GTAODenoiseDescriptorSets[GetCurrentGBufferTargetSlot()] });
-        VkMemoryBarrier outputBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        outputBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        outputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        // A compute-only queue cannot use FRAGMENT_SHADER in a barrier. Its
-        // semaphore provides the compute -> Deferred visibility dependency.
-        const bool graphicsQueue = &commandBuffer != &CurrentAsyncFrameCommands().graphicsScreen;
-        commandBuffer.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            graphicsQueue ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            { outputBarrier });
+        if (!asyncCompute)
+        {
+            VkMemoryBarrier outputBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            outputBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            outputBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            commandBuffer.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, { outputBarrier });
+        }
     }
 }

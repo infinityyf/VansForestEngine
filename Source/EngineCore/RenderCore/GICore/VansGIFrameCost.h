@@ -9,7 +9,7 @@ namespace VansGraphics
 {
     enum class GICostStage : uint8_t
     {
-        ProbeTrace, ProbeUpdate, ProbeRadiance, ProbeAtlas, ProbeState, Receiver,
+        ProbeTrace, ProbeHardwareTrace, ProbeWorldTrace, ProbeUpdate, ProbeRadiance, ProbeAtlas, ProbeState, Receiver,
         ScreenTrace, ScreenReconstruct, ScreenTemporal, ScreenFilter1, ScreenFilter2,
         AmbientSky, WorldUpload, ProbePrepare, WorldPublish, WorldBuild, WorldCapture,
         WorldRecord, FeedbackWait, Count
@@ -18,6 +18,8 @@ namespace VansGraphics
     // 同一个目录定义生产计时名称与诊断阶段；不在 Editor 或预算消费者复制名称匹配规则。
     inline constexpr std::array<GICostStageDescription, size_t(GICostStage::Count)> GICostStages{{
         {"DDGI.RayTrace", "Probe trace / transfers", true},
+        {"DDGI.HardwareTrace", "  Hardware geometry trace", true},
+        {"DDGI.WorldTrace", "  GIWorld geometry trace", true},
         {"DDGI.Update", "Probe lighting / integration", true},
         {"DDGI.RadianceShade", "  Hit lighting / scattering", true},
         {"DDGI.AtlasPrefilter", "  Atlas integration", true},

@@ -38,7 +38,9 @@ namespace VansGraphics
 		IndirectArgumentRead,
 		AccelerationStructureBuildRead,
 		AccelerationStructureBuildWrite,
-		Present
+		Present,
+		VertexInputRead,
+        VertexInputStorageRead
 	};
 
 	class VansRenderGraphIntern
@@ -641,6 +643,7 @@ namespace VansGraphics
 			case VansRenderResourceUsage::TransferSrc: return "TransferSrc";
 			case VansRenderResourceUsage::TransferDst: return "TransferDst";
 			case VansRenderResourceUsage::IndirectArgumentRead: return "IndirectArgumentRead";
+			case VansRenderResourceUsage::VertexInputRead: return "VertexInputRead";
 			case VansRenderResourceUsage::AccelerationStructureBuildRead: return "AccelerationStructureBuildRead";
 			case VansRenderResourceUsage::AccelerationStructureBuildWrite: return "AccelerationStructureBuildWrite";
 			case VansRenderResourceUsage::Present: return "Present";
@@ -807,7 +810,8 @@ namespace VansGraphics
 		VkSemaphore renderFinishedSemaphore = VK_NULL_HANDLE;
 
 		VkFence graphicsFence = VK_NULL_HANDLE;
-		VkFence gtaoRawFence = VK_NULL_HANDLE;
+		VkFence gtaoFence = VK_NULL_HANDLE;
+		VkFence graphicsSSRFence = VK_NULL_HANDLE;
 		VkFence graphicsScreenFence = VK_NULL_HANDLE;
 		VkFence shadowMapsFence = VK_NULL_HANDLE;
 		VkFence gbufferFence = VK_NULL_HANDLE;
@@ -816,12 +820,14 @@ namespace VansGraphics
 		VkFence earlyAuxFence = VK_NULL_HANDLE;
 		VkFence asyncAtmosphereFence = VK_NULL_HANDLE;
 		VkFence asyncHZBFence = VK_NULL_HANDLE;
-		VkFence rayTracingFence = VK_NULL_HANDLE;
+		VkFence giTraceFence = VK_NULL_HANDLE;
+		VkFence giProbeUpdateFence = VK_NULL_HANDLE;
 		VkFence giDataFence = VK_NULL_HANDLE;
 
 		bool frameSubmitSucceeded = true;
 		bool surfaceResizeRequired = false;
-		bool gtaoRawRecorded = false;
+		bool gtaoRecorded = false;
+		bool graphicsSSRRecorded = false;
 		bool graphicsScreenRecorded = false;
 		bool shadowMapsRecorded = false;
 		bool gbufferRecorded = false;
@@ -835,7 +841,8 @@ namespace VansGraphics
 		bool fsrReactiveMaskWritten = false;
 		bool fsrTransparencyMaskWritten = false;
 		bool asyncHZBRecorded = false;
-		bool rayTracingRecorded = false;
+		bool giTraceRecorded = false;
+		bool giProbeUpdateRecorded = false;
 		bool giDataRecorded = false;
 		uint64_t lastDeferredDeleteFlushCount = 0;
 		uint64_t pendingDeferredDeleteCount = 0;

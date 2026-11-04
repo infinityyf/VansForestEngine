@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "TransparencyFrame.glsl"
+#include "TransparencyResolveState.glsl"
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=1,binding=0) uniform sampler2D originalDepth;
+layout(set=1,binding=1) uniform sampler2D originalMotion;
+layout(set=1,binding=2,r32f) uniform writeonly image2D outputDepth;
+layout(set=1,binding=3,rg16f) uniform writeonly image2D outputMotion;
+layout(set=1,binding=4,r16f) uniform writeonly image2D outputCoverage;
+layout(set=1,binding=5,r16f) uniform writeonly image2D outputReactive;
+layout(push_constant) uniform TransparencyResolveConstants { VansTransparencyResolveParamsGPU resolveRegion; };
+void main()
+{
+    uvec2 local=gl_GlobalInvocationID.xy;
+    if(any(greaterThanEqual(local,uvec2(resolveRegion.width,resolveRegion.height)))) return;
+    ivec2 pixel=ivec2(local+uvec2(resolveRegion.x,resolveRegion.y));
+    if(resolveRegion.compositionMode==VANS_TRANSPARENCY_OUTPUT_TEMPORAL_INITIALIZE)
+    {
+        imageStore(outputDepth,pixel,vec4(texelFetch(originalDepth,pixel,0).r));
+        imageStore(outputMotion,pixel,vec4(texelFetch(originalMotion,pixel,0).rg,0.0,0.0));
+        imageStore(outputCoverage,pixel,vec4(0.0));imageStore(outputReactive,pixel,vec4(0.0));
+        return;
+    }
+    uint dense=TransparencyDensePixel(uvec2(pixel),transparencyFrame);
+    if(dense==VANS_TRANSPARENCY_EMPTY_KEY) return;
+    uint pixels=transparencyFrame.frontKeyCapacity/VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
+    uint words=uint(transparencyMetadata.length());
+    if(resolveRegion.resolveStateOffsetWords==0u || pixels>words/VANS_TRANSPARENCY_RESOLVE_STATE_WORDS ||
+        resolveRegion.resolveStateOffsetWords>words-pixels*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS)
+    {
+        atomicOr(transparencyMetadata[transparencyFrame.metadataStatsOffset+VANS_TRANSPARENCY_STAT_CAPTURE_ERRORS],1u);
+        return;
+    }
+    TransparencyResolveState state=TransparencyLoadResolveState(resolveRegion.resolveStateOffsetWords+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS);
+    if((state.flags&(TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_COMPLETE))!=(TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_COMPLETE)) return;
+    bool selected=(state.temporal.policy&TRANSPARENCY_TEMPORAL_SELECTED)!=0u;
+    bool valid=(state.temporal.policy&VANS_TRANSPARENCY_MOTION_VALID)!=0u;
+    float reactive=clamp(state.temporal.reactive,0.0,1.0);
+    if(selected)
+    {
+        imageStore(outputDepth,pixel,vec4(state.temporal.depth));
+        imageStore(outputMotion,pixel,vec4(valid ? state.temporal.motion : texelFetch(originalMotion,pixel,0).rg,0.0,0.0));
+        if(!valid) reactive=1.0;
+    }
+    imageStore(outputCoverage,pixel,vec4(clamp(state.temporal.coverage,0.0,1.0)));
+    imageStore(outputReactive,pixel,vec4(reactive));
+}

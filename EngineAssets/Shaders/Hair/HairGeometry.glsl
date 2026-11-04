@@ -3,6 +3,9 @@
 #include "../Common/ModelData.glsl"
 #include "../Common/VansDrawSubmission.glsl"
 #include "../Common/VertexDeformation.glsl"
+#ifdef VANS_TRANSPARENCY_GEOMETRY_MOTION
+#include "../Transparency/TransparencyMotion.glsl"
+#endif
 
 layout(location = 0) in vec4 position;
 layout(location = 1) in vec2 uv;
@@ -37,4 +40,7 @@ void main()
     bitangentWS = normalize(mat3(modelMatrix) * surface.bitangent);
     positionWS = worldPos.xyz;
     fragUV = uv;
+#ifdef VANS_TRANSPARENCY_GEOMETRY_MOTION
+    TransparencyExportGeometryMotion(worldPos,position,uint(drawData.transformIndex),drawData.vertexFeatureMask);
+#endif
 }

@@ -1,9 +1,11 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define VANS_CASCADE_NUMERIC_BIAS_TEXELS 0.5
 
 #include "../Common/CameraData.glsl"
 #include "../Common/Common.glsl"
 #include "../Lights/LightsData.glsl"
+#include "ScreenSpaceContactShadow.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -25,6 +27,33 @@ layout(set = 1, binding = 6) uniform sampler2DArrayShadow cascadeCompare;
 // Four cascades are packed horizontally. Mip zero stores min/max for each
 // 4x4 D32 block; every following mip conservatively reduces another 2x2.
 layout(set = 1, binding = 7) uniform sampler2D cascadeMinMax;
+layout(set=1,binding=8) uniform sampler2DArrayShadow worldShadowDepth;
+layout(std140,set=1,binding=9) uniform WorldShadowView {
+    mat4 viewProjection;vec4 lightDirection;vec4 sampling;uvec4 state;
+} worldShadow;
+layout(set=1,binding=10) uniform sampler2D receiverMaterialInput;
+layout(set=1,binding=11) uniform sampler2D terrainShadowHeightOffsetInput;
+
+// Called exclusively beyond the CSM terminal split: no cache UBO/texture read in near pixels.
+float SampleWorldShadow(vec3 positionWS,vec3 normalWS,float viewDepth,float lastSplit)
+{
+    if(worldShadow.state.x==0u)return 1.;
+    float texelWorld=worldShadow.sampling.x;
+    vec3 p=positionWS+normalWS*texelWorld*.5;
+    vec4 clip=worldShadow.viewProjection*vec4(p,1);
+    vec3 ndc=clip.xyz/clip.w;
+    vec2 uv=vec2(ndc.x*.5+.5,.5-ndc.y*.5);
+    float margin=2./float(worldShadow.state.z);
+    if(any(lessThanEqual(uv,vec2(margin))) || any(greaterThanEqual(uv,vec2(1.-margin))) || ndc.z<=0. || ndc.z>=1.)return 1.;
+    float bias=texelWorld*.25*worldShadow.sampling.y;
+    float result=0.;
+    for(int y=0;y<2;++y)for(int x=0;x<2;++x)
+        result+=texture(worldShadowDepth,vec4(uv+(vec2(x,y)-.5)*1.5/float(worldShadow.state.z),float(worldShadow.state.y),ndc.z-bias));
+    // The transition band is wholly OUTSIDE CSM, keeping the existing near path unchanged.
+    return mix(1.,result*.25,smoothstep(lastSplit,lastSplit+max(lastSplit*.08,8.),viewDepth));
+}
+
+#include "ShadowReceiverSurface.glsl"
 
 vec2 QueryCascadeMinMax(vec2 uv, int cascadeIdx, float radiusTexels, ivec2 shadowSize)
 {
@@ -56,52 +85,35 @@ vec2 QueryCascadeMinMax(vec2 uv, int cascadeIdx, float radiusTexels, ivec2 shado
     return depthRange;
 }
 
-float SampleResolvedCascadeMap(
-    vec3 positionWS, vec3 normalWS, int cascadeIdx, out float projectionValid)
+float SampleResolvedCascadeMap(vec3 positionWS, vec3 geometricNormalWS,
+    int cascadeIdx, out float projectionValid)
 {
-    CascadeProjection p = ProjectCascade(positionWS, cascadeIdx);
-    projectionValid = p.valid;
-    if (p.valid <= 0.0)
-        return 1.0;
-
     ivec2 size = textureSize(cascadeDepth, 0).xy;
-    float receiverDepth = p.depth - ComputeCascadeReceiverBias(normalWS, cascadeIdx);
-    float maxRadiusTexels = max(uDirectionLight.cascadeFilterRadius[cascadeIdx], 2.0);
+    CascadeReceiver receiver = BuildCascadeReceiver(positionWS, geometricNormalWS, cascadeIdx, size);
+    CascadeProjection p = receiver.projection;
+    projectionValid = p.valid;
+    if (projectionValid <= 0.0) return 1.0;
+    float maxRadius = max(uDirectionLight.cascadeFilterRadius[cascadeIdx], 2.0);
     float depthRange = 1.0 / max(uDirectionLight.cascadeDepthScale[cascadeIdx], 1e-6);
-    float worldUnitsPerTexel = max(uDirectionLight.cascadeTexelSize[cascadeIdx], 1e-6);
-    float tanAngularRadius = tan(CascadeSunAngularRadius());
-    float receiverDistanceFromNear = max(p.depth, 0.0) * depthRange;
-    float searchRadiusTexels = clamp(
-        receiverDistanceFromNear * tanAngularRadius / worldUnitsPerTexel,
-        2.0, maxRadiusTexels);
+    float texelWorld = max(uDirectionLight.cascadeTexelSize[cascadeIdx], 1e-6);
+    float angularRadius = tan(CascadeSunAngularRadius());
+    float searchRadius = clamp(max(p.depth, 0.0) * depthRange * angularRadius / texelWorld, 2.0, maxRadius);
+    projectionValid *= CascadeFootprintConfidence(p.uv, size, searchRadius);
+    if (projectionValid <= 0.0) return 1.0;
 
-    projectionValid *= CascadeFootprintConfidence(p.uv, size, searchRadiusTexels);
-    if (projectionValid <= 0.0)
-        return 1.0;
+    // 覆盖所有可能的 PCSS 采样，并将接收平面的深度变化纳入保守分类。
+    float queryRadius = maxRadius + 1.0;
+    vec2 classifiedRange = QueryCascadeMinMax(p.uv, cascadeIdx, queryRadius, size);
+    float centerDepth = CascadeReceiverDepth(receiver, vec2(0.0));
+    float depthVariation = dot(abs(receiver.depthGradient), vec2(queryRadius));
+    if (centerDepth + depthVariation <= classifiedRange.x) return 1.0;
+    if (centerDepth - depthVariation > classifiedRange.y) return 0.0;
 
-    // The queried footprint includes the maximum possible PCSS kernel plus a
-    // comparison-filter texel. Uniform min/max means no blocker/PCF samples are
-    // required and the classification is conservative.
-    vec2 classifiedRange = QueryCascadeMinMax(
-        p.uv, cascadeIdx, maxRadiusTexels + 1.0, size);
-    if (receiverDepth <= classifiedRange.x)
-        return 1.0;
-    if (receiverDepth > classifiedRange.y)
-        return 0.0;
-
-    float blockerCount = 0.0;
-    float averageBlockerDepth = FindCascadeAverageBlockerDepth(
-        cascadeDepth, p, cascadeIdx, receiverDepth, searchRadiusTexels, blockerCount);
-    if (blockerCount <= 0.0)
-        return 1.0;
-
-    float blockerSeparationWorld = max(p.depth - averageBlockerDepth, 0.0) * depthRange;
-    float filterRadiusTexels = clamp(
-        blockerSeparationWorld * tanAngularRadius / worldUnitsPerTexel,
-        0.75, maxRadiusTexels);
-    projectionValid *= CascadeFootprintConfidence(p.uv, size, filterRadiusTexels);
-    return FilterCascadePCFComparison(
-        cascadeCompare, p, cascadeIdx, receiverDepth, filterRadiusTexels, size);
+    float separation = FindCascadeAverageBlockerSeparation(cascadeDepth, receiver,
+        cascadeIdx, searchRadius);
+    float radius = clamp(separation * depthRange * angularRadius / texelWorld, 0.75, maxRadius);
+    projectionValid *= CascadeFootprintConfidence(p.uv, size, radius);
+    return FilterCascadePCFComparison(cascadeDepth, cascadeCompare, receiver, cascadeIdx, radius, size);
 }
 
 float ResolveCascadeShadow(vec3 positionWS, vec3 normalWS, float viewDepth)
@@ -178,101 +190,19 @@ float ResolveCascadeShadow(vec3 positionWS, vec3 normalWS, float viewDepth)
     return mix(1.0, shadow, lastCascadeFade);
 }
 
-float EdgeFade(vec2 uv)
-{
-    vec2 p = uv * uSSS.screenSize.xy;
-    vec2 d = min(p, uSSS.screenSize.xy - p);
-    return clamp(min(d.x, d.y) / max(uSSS.fadeParams.x, 1.0), 0.0, 1.0);
-}
-
-float TraceDirectionalScreenShadow(vec3 originWS, vec3 normalWS, float receiverDepth)
-{
-    vec3 lightDirWS = normalize(uDirectionLight.direction.xyz);
-    float ndotl = dot(normalWS, lightDirWS);
-    float normalFade = smoothstep(-0.08, 0.18, ndotl);
-
-    float maxDistance = uSSS.directionalRayParams.x;
-    float thickness = uSSS.directionalRayParams.y;
-    float normalBias = uSSS.directionalRayParams.z;
-    int maxSteps = max(int(uSSS.directionalRayParams.w), 1);
-
-    vec3 rayOrigin = originWS + normalWS * normalBias;
-    vec3 rayEnd = rayOrigin + lightDirWS * maxDistance;
-    vec3 startSS;
-    vec3 endSS;
-    if (!HiZ_ProjectToScreenChecked(ViewMatrix, ProjectionMatrix, rayOrigin, startSS))
-    {
-        return 1.0;
-    }
-    vec2 startUV = startSS.xy;
-
-    if (any(lessThan(startUV, vec2(0.0))) || any(greaterThan(startUV, vec2(1.0))))
-        return 1.0;
-
-    bool hasEndProjection = HiZ_ProjectToScreenChecked(ViewMatrix, ProjectionMatrix, rayEnd, endSS);
-    float pixelSpan = hasEndProjection ? length((endSS.xy - startUV) * uSSS.screenSize.xy) : float(maxSteps);
-    int steps = clamp(int(pixelSpan * 0.75), 6, maxSteps);
-
-    float shadow = 1.0;
-    float minTravel = max(normalBias * 1.5, 0.02);
-    // This pass has no dedicated temporal accumulation.  A frame-varying seed
-    // turns the ray-march error into visible shimmer at the CSM edge, so use a
-    // stable spatial seed instead.
-    float jitter = RandomInterLeaved(startUV * uSSS.screenSize.xy);
-    for (int i = 1; i <= steps; ++i)
-    {
-        float t = (float(i) + jitter) / float(steps);
-        t = clamp(t, 0.0, 1.0);
-        float travel = t * maxDistance;
-
-        vec3 rayWS = mix(rayOrigin, rayEnd, t);
-        vec3 raySS;
-        if (!HiZ_ProjectToScreenChecked(ViewMatrix, ProjectionMatrix, rayWS, raySS))
-            break;
-
-        vec2 uv = raySS.xy;
-        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
-            break;
-
-        float rayDepth = raySS.z;
-        if (travel < minTravel)
-            continue;
-
-        ivec2 hizSize = textureSize(hizDepth, 0);
-        ivec2 hizTexel = clamp(ivec2(uv * vec2(hizSize)), ivec2(0), hizSize - ivec2(1));
-        float sceneDepth = texelFetch(hizDepth, hizTexel, 0).r;
-        if (sceneDepth <= 0.0 || sceneDepth >= 99999.0)
-            continue;
-
-        float dz = rayDepth - sceneDepth;
-        float depthBias = max(0.004, normalBias * 0.2);
-        float localThickness = thickness * (1.0 + rayDepth * 0.01) * mix(1.0, 1.8, t);
-        float receiverSeparation = abs(sceneDepth - receiverDepth);
-        bool hit = dz > depthBias && dz < localThickness && receiverSeparation > normalBias * 0.2;
-        if (hit)
-        {
-            float hitWeight = 1.0 - smoothstep(depthBias, localThickness, dz);
-            float distanceFade = 1.0 - smoothstep(0.65, 1.0, t);
-            shadow = min(shadow, 1.0 - hitWeight * distanceFade);
-            break;
-        }
-    }
-
-    float fade = EdgeFade(startUV);
-    fade *= 1.0 - smoothstep(uSSS.fadeParams.y * 0.8, uSSS.fadeParams.y, receiverDepth);
-    float strength = clamp(uSSS.fadeParams.z, 0.0, 1.0);
-    return mix(1.0, shadow, fade * strength * normalFade);
-}
+#include "DirectionalContactShadow.glsl"
 
 void main()
 {
     ivec2 outSize = imageSize(outShadow);
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    LoadShadowSurfacePositions(textureSize(gbuffer2Input, 0));
     if (any(greaterThanEqual(pix, outSize)))
         return;
 
     vec2 uv = (vec2(pix) + 0.5) / vec2(outSize);
-    vec4 posData = texture(gbuffer2Input, uv);
+    int surfaceIndex = int(gl_LocalInvocationID.y + 1u) * 10 + int(gl_LocalInvocationID.x + 1u);
+    vec4 posData = shadowSurfacePositions[surfaceIndex];
     float receiverDepth = posData.w;
     if (receiverDepth <= 0.0)
     {
@@ -287,8 +217,34 @@ void main()
         return;
     }
     normalWS = normalize(normalWS);
+    float receiverFootprint;
+    vec3 geometricNormalWS = ShadowGeometricNormal(posData, normalWS, receiverFootprint);
 
-	float cascadeVisibility = ResolveCascadeShadow(posData.xyz, normalWS, receiverDepth);
-    float screenVisibility = TraceDirectionalScreenShadow(posData.xyz, normalWS, receiverDepth);
+    // 普通不透明表面的几何背面不能接收太阳直射。
+    // 法线贴图和朝光偏移不能越过墙体后暴露外侧光照。
+    // 薄片、透射材质继续保留原有的双面阴影可见性。
+    if (dot(geometricNormalWS, uDirectionLight.direction.xyz) <= 0.0 &&
+        int(round(texelFetch(receiverMaterialInput, pix, 0).z)) == MATERIAL_ID_PBR)
+    {
+        imageStore(outShadow, pix, vec4(0.0));
+        return;
+    }
+
+    vec3 cascadePositionWS = posData.xyz;
+    if (texelFetch(receiverMaterialInput, pix, 0).w == -1024.0)
+        cascadePositionWS.y -= texelFetch(terrainShadowHeightOffsetInput, pix, 0).r;
+
+    float lastSplit=uDirectionLight.cascadeSplits[CASCADE_COUNT-1];
+    float cascadeVisibility;
+    if(receiverDepth>lastSplit)
+        cascadeVisibility=SampleWorldShadow(posData.xyz,normalWS,receiverDepth,lastSplit);
+    else
+        cascadeVisibility=ResolveCascadeShadow(cascadePositionWS,geometricNormalWS,receiverDepth);
+    if (cascadeVisibility <= 0.0)
+    {
+        imageStore(outShadow, pix, vec4(0.0));
+        return;
+    }
+    float screenVisibility = TraceDirectionalScreenShadow(posData.xyz, normalWS, geometricNormalWS, receiverDepth, receiverFootprint);
 	imageStore(outShadow, pix, vec4(min(cascadeVisibility, screenVisibility), 0.0, 0.0, 0.0));
 }

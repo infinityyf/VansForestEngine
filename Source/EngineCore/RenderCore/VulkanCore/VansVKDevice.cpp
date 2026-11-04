@@ -309,8 +309,8 @@ namespace VansGraphics
 		{
 			if (!resetIfValid(slot.graphicsCommandBuffer.m_CommandBufferFinishSubmitFence))
 				return false;
-			for (VansVKCommandBuffer* buffer : slot.asyncCommands.All())
-				if (!resetIfValid(buffer->m_CommandBufferFinishSubmitFence))
+			for (const auto& entry : slot.asyncCommands.Entries())
+				if (!resetIfValid(entry.buffer.m_CommandBufferFinishSubmitFence))
 					return false;
 			slot.gpuWorkPending = false;
 		}
@@ -341,7 +341,7 @@ namespace VansGraphics
 			<< " graphicsFamily=" << m_QueueCapabilities.graphicsFamily
 			<< " computeFamily=" << m_QueueCapabilities.computeFamily
 			<< " dedicatedCompute=" << (m_QueueCapabilities.hasDedicatedAsyncComputeQueue ? "true" : "false")
-			<< " schedule=ComputeScreenAfterGI");
+			<< " schedule=GraphicsScreenParallelWithGI");
 	}
 
 	VkDeviceAddress VansVKDevice::GetAccelerationAddress(VkAccelerationStructureDeviceAddressInfoKHR* addressInfo)
@@ -479,7 +479,8 @@ namespace VansGraphics
 			GetGraphicsQueueFamilyIndex(),
 			GetComputeQueueFamilyIndex(),
 			m_Features12.hostQueryReset == VK_TRUE,
-			m_CalibratedTimestampsEnabled);
+			m_CalibratedTimestampsEnabled,
+			GetInstance());
 #endif
 	}
 
@@ -848,20 +849,14 @@ namespace VansGraphics
 			VK_COMMAND_BUFFER_LEVEL_PRIMARY,
 			1
 		};
-		static constexpr std::array<const char*, 11> names = {
-			"ShadowMaps", "GBuffer", "GBufferMaterial", "GTAORaw",
-			"ComputeScreen", "Vegetation", "EarlyAux", "AsyncAtmosphere",
-			"AsyncHZB", "RayTracing", "GIData"
-		};
-		const auto buffers = commands.All();
-		for (std::size_t i = 0; i < buffers.size(); ++i)
+		for (const auto& entry : commands.Entries())
 		{
-			const uint32_t queueFamily = i < 4
+			const uint32_t queueFamily = entry.queue == VansQueueRole::Graphics
 				? m_GraphicsQueueFamilyIndex : m_ComputeQueueFamilyIndex;
-			if (!buffers[i]->CreateVulkanCommandBuffer(*this, queueFamily, params) ||
-				!CreateVKFence(false, buffers[i]->m_CommandBufferFinishSubmitFence))
+			if (!entry.buffer.CreateVulkanCommandBuffer(*this, queueFamily, params) ||
+				!CreateVKFence(false, entry.buffer.m_CommandBufferFinishSubmitFence))
 			{
-				VANS_LOG_ERROR("create " << names[i] << " frame command buffer failed");
+				VANS_LOG_ERROR("create " << entry.createName << " frame command buffer failed");
 				DestroyAsyncFrameCommands(commands);
 				return false;
 			}
@@ -871,10 +866,10 @@ namespace VansGraphics
 
 	void VansVKDevice::DestroyAsyncFrameCommands(VansAsyncFrameCommands& commands)
 	{
-		for (VansVKCommandBuffer* buffer : commands.All())
+		for (const auto& entry : commands.Entries())
 		{
-			DestroyVKFence(buffer->m_CommandBufferFinishSubmitFence);
-			buffer->DestroyVulkanCommandBuffer(m_VansVKLogicDevice);
+			DestroyVKFence(entry.buffer.m_CommandBufferFinishSubmitFence);
+			entry.buffer.DestroyVulkanCommandBuffer(m_VansVKLogicDevice);
 		}
 	}
 
@@ -1134,9 +1129,10 @@ namespace VansGraphics
 			return false;
 		}
 
-		m_RawResolution = resolution;
 		if (!InitVulkanLogicDevice())
 		{
+			// 完整初始化标记尚未发布，析构不会接管已创建的 Vulkan/SDK 资源。
+			VulkanDestroy();
 			return false;
 		}
 
@@ -1205,6 +1201,7 @@ namespace VansGraphics
 	bool VansVKDevice::VulkanDestroy()
 	{
 		DrainDeferredDeletesAfterDeviceIdle();
+        if (m_TransparencyCapture.GetLayout() || m_TransparencyCapture.GetMeasurementLayout() || m_TransparencyResolveLayout) DestroyTransparencyResources();
 		// Normal shutdown already released these on the render thread. Keep this
 		// idempotent fallback for construction failures before RenderThread startup.
 		CleanupUpscalerResources();

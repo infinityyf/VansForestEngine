@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,12 @@ namespace Vans
 		std::uint64_t revision = 0;
 		std::string source;
 	};
+
+    struct ClothVertexSelection
+    {
+        std::string entityGuid,geometryFingerprint;
+        std::optional<std::uint32_t> vertex;
+    };
 
 	class VansEditorSelectionService
 	{
@@ -49,9 +56,15 @@ namespace Vans
 		std::filesystem::path AssetPath() const;
 		bool IsSceneSelected() const;
 
+        const std::optional<ClothVertexSelection>& ClothVertices() const { return m_ClothVertices; }
+        void BeginClothVertices(const std::string& entityGuid,const std::string& fingerprint);
+        void SelectClothVertex(std::uint32_t vertex);
+        void EndClothVertices() { m_ClothVertices.reset(); }
+
 	private:
 		static bool SameObject(const EditorObjectHandle& left, const EditorObjectHandle& right);
 
 		EditorSelectionSnapshot m_Snapshot;
+        std::optional<ClothVertexSelection> m_ClothVertices;
 	};
 }

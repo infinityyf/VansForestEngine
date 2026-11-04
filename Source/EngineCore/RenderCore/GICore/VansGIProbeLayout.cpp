@@ -1,4 +1,6 @@
 #include "VansGIProbeLayout.h"
+#include "VansGIProbeAtlasResidency.h"
+#include <numeric>
 
 #include <glm/gtc/type_precision.hpp>
 #include <map>
@@ -15,7 +17,7 @@ namespace VansGraphics
     {
         if (layout && layout->Regions().size() != regions.size())
             throw std::invalid_argument("GI layout region order does not match runtime regions");
-        std::vector<glm::uvec4> data(4, glm::uvec4(0));
+        std::vector<glm::uvec4> data(VansGIProbeAtlasResidency::HeaderWords, glm::uvec4(0));
         auto append = [&](const void* source, size_t bytes)
         {
             const uint32_t offset = uint32_t(data.size());
@@ -26,7 +28,7 @@ namespace VansGraphics
         uint32_t adaptiveMask = 0u;
         if (layout) for (uint32_t i = 0; i < regions.size(); ++i)
             if (IsAdaptiveGIRegion(regions[i])) adaptiveMask |= 1u << i;
-        data[0] = {adaptiveMask, uint32_t(regions.size()), 4u, 0u};
+        data[0] = {adaptiveMask, uint32_t(regions.size()), VansGIProbeAtlasResidency::HeaderWords, 0u};
         for (uint32_t i = 0; i < regions.size(); ++i)
         {
             const auto& source = regions[i];
@@ -65,7 +67,7 @@ namespace VansGraphics
             for (const auto& region : regions)
             {
                 const glm::uvec4 address(region.scrollOffset, region.scrolling ? 1u : 0u);
-                const glm::uvec4 center(glm::floatBitsToUint(region.blendCenter), region.scrollEpoch);
+                const glm::uvec4 center(glm::floatBitsToUint(region.blendCenter), 0u);
                 append(&address, sizeof(address)); append(&center, sizeof(center));
             }
         }
@@ -392,8 +394,6 @@ namespace VansGraphics
                         std::map<ParentPositionKey, uint32_t> parentDelta;
                         PopulateEmptyCoverage(index, parentDelta);
                         const auto parentCountAfter = CountParentReferences(parentDelta);
-                        if (uint64_t(countAfter) + parentCountAfter > settings.maxProbeCount)
-                            throw std::runtime_error("GI coarse and parent coverage exceeds probe budget; no partial layout was published");
                         CommitReferences(updates, countAfter);
                         CommitParentReferences(parentDelta, parentCountAfter);
                         Enqueue(index);
@@ -449,7 +449,6 @@ namespace VansGraphics
                     }
                     // 在局部构建树上暂存完整平衡事务，按消元后的独立有效位置计费；不估算虚拟角点开销。
                     const size_t previousCellCount = cells.size();
-                    const auto previousCoverageSplits = stats.coverageSplits;
                     for (const auto& split : splits)
                     {
                         cells[split.parent].firstChild = uint32_t(cells.size());
@@ -461,12 +460,6 @@ namespace VansGraphics
                     std::vector<ReferenceUpdate> updates;
                     const auto countAfter = EvaluateReferences(delta, updates);
                     const auto parentCountAfter = CountParentReferences(parentDelta);
-                    if (uint64_t(countAfter) + parentCountAfter > settings.maxProbeCount)
-                    {
-                        for (const auto& split : splits) cells[split.parent].firstChild = GIInvalidAddress;
-                        cells.resize(previousCellCount); stats.coverageSplits = previousCoverageSplits;
-                        ++stats.budgetLimitedSplits; continue;
-                    }
                     CommitReferences(updates, countAfter);
                     CommitParentReferences(parentDelta, parentCountAfter);
                     for (size_t child = previousCellCount; child < cells.size(); ++child) Enqueue(uint32_t(child));
@@ -691,21 +684,36 @@ namespace VansGraphics
             }
             builder.stats.parentPositions = builder.parentPositionCount;
             builder.stats.parentCells = result.m_ParentCells.size();
-            // 最终物理地址按区域稳定分组；每区先原叶源、再父层源，统一图集与调度。
-            std::vector<uint32_t> remap(result.m_Positions.size());
-            std::vector<GIProbeLayoutPosition> ordered;
-            ordered.reserve(result.m_Positions.size());
-            for (uint32_t region = 0; region < result.m_Regions.size(); ++region)
-                for (uint32_t address = 0; address < result.m_Positions.size(); ++address)
-                    if (result.m_Positions[address].metadata.x == region)
-                    { remap[address] = uint32_t(ordered.size()); ordered.push_back(result.m_Positions[address]); }
+            // 组内先放粗层覆盖，再按 Morton 空间顺序分页，避免一个页跨越整栋建筑。
+            std::vector<uint32_t> remap(result.m_Positions.size()), order(result.m_Positions.size());
+            std::iota(order.begin(),order.end(),0u);
+            std::vector<float> coarse(result.m_Regions.size(),0.f);
+            for(const auto& p:result.m_Positions)coarse[p.metadata.x]=std::max(coarse[p.metadata.x],p.positionAndSpacing.w);
+            const auto morton=[&](const GIProbeLayoutPosition& p)
+            {
+                const auto origin=glm::vec3(result.m_Regions[p.metadata.x].volumeMinAndRootSpacing);
+                const auto q=glm::uvec3(glm::max(glm::vec3(0),glm::floor((glm::vec3(p.positionAndSpacing)-origin)/builder.settings.minProbeSpacing+.5f)));
+                uint64_t key=0;for(uint32_t bit=0;bit<21;++bit)for(uint32_t axis=0;axis<3;++axis)key|=uint64_t((q[axis]>>bit)&1u)<<(bit*3+axis);
+                return key;
+            };
+            std::vector<uint64_t> keys;keys.reserve(order.size());
+            for(const auto& p:result.m_Positions)keys.push_back(morton(p));
+            std::sort(order.begin(),order.end(),[&](uint32_t a,uint32_t b)
+            {
+                const auto& x=result.m_Positions[a];const auto& y=result.m_Positions[b];
+                if(x.metadata.x!=y.metadata.x)return x.metadata.x<y.metadata.x;
+                const bool cx=x.positionAndSpacing.w>=coarse[x.metadata.x],cy=y.positionAndSpacing.w>=coarse[y.metadata.x];
+                if(cx!=cy)return cx;
+                return keys[a]!=keys[b]?keys[a]<keys[b]:a<b;
+            });
+            std::vector<GIProbeLayoutPosition> ordered;ordered.reserve(order.size());
+            for(auto address:order){remap[address]=uint32_t(ordered.size());ordered.push_back(result.m_Positions[address]);}
             result.m_Positions = std::move(ordered);
             for (auto* records : {&result.m_Leaves, &result.m_ParentCells})
                 for (auto& record : *records) for (auto& address : record.probes)
                     if (address != GIInvalidAddress) address = remap[address];
-            if (result.m_Positions.size() != uint64_t(builder.referencedPositions) + builder.parentPositionCount ||
-                result.m_Positions.size() > builder.settings.maxProbeCount)
-                throw std::logic_error("GI parent physical budget differs from published sources");
+            if (result.m_Positions.size() != uint64_t(builder.referencedPositions) + builder.parentPositionCount)
+                throw std::logic_error("GI physical source count differs from published sources");
             // 从最终 stencil 的真实查询源推导局部距离范围，不能使用最小 cell 代替跨层覆盖。
             std::vector<float> visibilityRanges(result.m_Positions.size(), 0.0f);
             for (const auto* records : {&result.m_Leaves, &result.m_ParentCells})

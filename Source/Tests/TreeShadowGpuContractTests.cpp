@@ -1,5 +1,7 @@
 #define VK_NO_PROTOTYPES
 #include "TreeShadowGpuContractTests.h"
+#include "../EngineCore/AssetCore/VansVegetationWindData.h"
+#include <glm/gtc/matrix_transform.hpp>
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/BRDFData/VansLight.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationSystem.h"
@@ -24,7 +26,8 @@ struct Resources
 {
     VansVKDevice& device;
     VansVKImage depth;
-    VansVKBuffer readback, lights, materials, leaves, instances, visible, vertices;
+    VansVKBuffer readback, lights, materials, leaves, instances, visible, vertices, windVertices, windPoses;
+    VansVKBuffer camera,windSlots,windOwners;
     VansTexture texture;
     VansGraphicsShader shader;
     VkRenderPass pass = VK_NULL_HANDLE;
@@ -44,7 +47,7 @@ struct Resources
         for (auto layout : {globalLayout, emptyLayout, treeLayout})
             if (layout) manager->ReleaseDescriptorSetLayout(layout);
         depth.DestroyVulkanImage(logic);
-        for (auto* buffer : {&readback, &lights, &materials, &leaves, &instances, &visible, &vertices})
+        for (auto* buffer : {&readback, &lights, &materials, &leaves, &instances, &visible, &vertices, &windVertices, &windPoses,&camera,&windSlots,&windOwners})
             buffer->DestroyVulkanBuffer(logic);
     }
 };
@@ -122,7 +125,19 @@ void VerifyTreeShadowGpu(VansGraphics::VansVKDevice& device)
     const uint32_t index = 0;
     Buffer(device, r.instances, sizeof(instance), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &instance);
     Buffer(device, r.visible, sizeof(index), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &index);
-    struct Vertex { glm::vec4 position; glm::vec2 uv; glm::vec3 normal, tangent, bitangent; };
+    std::array<Vans::VansVegetationWindVertex,3> windVertices{};
+    for(auto& vertex:windVertices)vertex.weights[0]=1.f;
+    const std::array<glm::mat4,2> windPoses{glm::translate(glm::mat4(1),glm::vec3(.8f,0,0)),glm::mat4(1)};
+    Buffer(device,r.windVertices,sizeof(windVertices),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,windVertices.data());
+    Buffer(device,r.windPoses,sizeof(windPoses),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,windPoses.data());
+    const uint32_t windSlot=0;
+    const std::array<uint32_t,4> windOwner{1,1,0x3f800000u,0x3f800000u};
+    Buffer(device,r.windSlots,sizeof(windSlot),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,&windSlot);
+    Buffer(device,r.windOwners,sizeof(windOwner),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,windOwner.data());
+    std::array<glm::vec4,64> cameraData{};
+    cameraData[0]={0,0,5,1};
+    Buffer(device,r.camera,sizeof(cameraData),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,cameraData.data());
+    struct Vertex { glm::vec4 position; glm::vec2 uv; glm::vec3 normal; glm::vec4 tangent; };
     const std::array<Vertex, 3> vertices{{{{-1,-1,0,1},{0,0}}, {{3,-1,0,1},{2,0}}, {{-1,3,0,1},{0,2}}}};
     Buffer(device, r.vertices, sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices.data());
     const std::array<glm::vec4, 3> texels{{{1,1,1,0}, {1,1,1,.5f}, {1,1,1,1}}};
@@ -134,10 +149,15 @@ void VerifyTreeShadowGpu(VansGraphics::VansVKDevice& device)
     Check(manager->CreateDesciptorSetLayout({}, r.emptyLayout), "Tree shadow empty layout");
     const std::vector<VkDescriptorSetLayoutBinding> treeBindings{
         {0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
-        {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
+        {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
+        {2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
+        {3,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
+        {4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
+        {5,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
     Check(manager->CreateDesciptorSetLayout(treeBindings, r.treeLayout) &&
         manager->AllocateDescriptorSet({r.treeLayout}, r.trees), "Tree shadow instance descriptors");
     manager->BeginDescriptorUpdate();
+    manager->WriteBufferDescriptor(r.globals[0],0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,{{r.camera.GetNativeBuffer(),0,sizeof(cameraData)}});
     manager->WriteBufferDescriptor(r.globals[0], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{r.lights.GetNativeBuffer(),0,lightBytes.size()}});
     manager->WriteBufferDescriptor(r.globals[0], 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{r.materials.GetNativeBuffer(),0,sizeof(pbr)}});
     manager->WriteBufferDescriptor(r.globals[0], 17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{r.leaves.GetNativeBuffer(),0,sizeof(leaf)}});
@@ -146,6 +166,10 @@ void VerifyTreeShadowGpu(VansGraphics::VansVKDevice& device)
         std::vector<VkDescriptorImageInfo>(10, {texture.GetSampler(),texture.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}));
     manager->WriteBufferDescriptor(r.trees[0], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{r.instances.GetNativeBuffer(),0,sizeof(instance)}});
     manager->WriteBufferDescriptor(r.trees[0], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{r.visible.GetNativeBuffer(),0,sizeof(index)}});
+    manager->WriteBufferDescriptor(r.trees[0],2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{r.windVertices.GetNativeBuffer(),0,sizeof(windVertices)}});
+    manager->WriteBufferDescriptor(r.trees[0],3,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{r.windPoses.GetNativeBuffer(),0,128}});
+    manager->WriteBufferDescriptor(r.trees[0],4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{r.windSlots.GetNativeBuffer(),0,sizeof(windSlot)}});
+    manager->WriteBufferDescriptor(r.trees[0],5,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{r.windOwners.GetNativeBuffer(),0,sizeof(windOwner)}});
     manager->CommitDescriptorUpdates();
     VansShaderEntry entry;
     entry.name = "TreeShadowGPU"; entry.relativePath = "EngineAssets/Shaders/Tree/Shadow";
@@ -161,18 +185,17 @@ void VerifyTreeShadowGpu(VansGraphics::VansVKDevice& device)
         {0,0,VK_FORMAT_R32G32B32A32_SFLOAT,offsetof(Vertex,position)},
         {1,0,VK_FORMAT_R32G32_SFLOAT,offsetof(Vertex,uv)},
         {2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,normal)},
-        {3,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,tangent)},
-        {4,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,bitangent)}};
+        {3,0,VK_FORMAT_R32G32B32A32_SFLOAT,offsetof(Vertex,tangent)}};
     GlobalStateData state; state.currentRenderPass = r.pass;
     state.viewport = {0,0,width,1,0,1}; state.scissor = {{0,0},{width,1}};
     state.vertexInputBindingDescriptions = &bindings; state.vertexInputAttributeDescriptions = &attributes;
     auto* pipeline = r.shader.GetGraphicsPipeline(logic, state, {r.globalLayout,r.emptyLayout,r.emptyLayout,r.treeLayout});
     Check(pipeline && pipeline->GetNativePipeline(), "Tree shadow graphics pipeline");
-    struct Case { int material; float cutoff, ordinaryCutoff; uint32_t leaf, expected; };
-    const std::array<Case, 9> cases{{
+    struct Case { int material; float cutoff, ordinaryCutoff; uint32_t leaf, expected; bool wind=false; };
+    const std::array<Case, 10> cases{{
         {0,.5f,0,1,6}, {0,.75f,.25f,1,4}, {0,.25f,.75f,1,6},
         {1,.75f,.25f,1,4}, {1,.25f,.75f,1,6},
-        {1,0,.75f,1,7}, {1,1,.25f,1,4}, {0,.75f,.25f,0,7}, {1,1,1,0,7}}};
+        {1,0,.75f,1,7}, {1,1,.25f,1,4}, {0,.75f,.25f,0,7}, {1,1,1,0,7}, {0,.75f,0,0,6,true}}};
     for (const auto& test : cases)
     {
         leaf[0].scattering.w = leaf[1].scattering.w = .5f;
@@ -193,7 +216,9 @@ void VerifyTreeShadowGpu(VansGraphics::VansVKDevice& device)
         vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline->GetNativePipelineLayout(),3,1,r.trees.data(),0,nullptr);
         const auto vertexBuffer = r.vertices.GetNativeBuffer(); const VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cb,0,1,&vertexBuffer,&offset);
-        const TreeShadowPushConstants push{test.material,0,0,0,test.leaf};
+        TreeShadowPushConstants push{test.material,0,0,0,test.leaf};
+        push.windBoneCount=test.wind?1u:0u;
+        push.windFullDistance=100.f;push.windExitDistance=200.f;
         vkCmdPushConstants(cb,pipeline->GetNativePipelineLayout(),VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
         vkCmdDraw(cb,3,1,0,0); vkCmdEndRenderPass(cb);
         VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1}; copy.imageExtent = {width,1,1};
@@ -218,5 +243,5 @@ void VerifyTreeShadowGpu(VansGraphics::VansVKDevice& device)
         Check(mask == test.expected, "Production TreeShadow must use leaf cutoff and preserve solid trunks");
     }
     Check(command.ResetCommandBuffer(false), "Tree shadow reset");
-    std::cout << "[TreeShadowGPU] PASS: production VS/FS depth, alpha endpoints/equality, material slots, edits and trunks\n";
+    std::cout << "[TreeShadowGPU] PASS: production VS/FS depth, alpha endpoints/equality, material slots, edits, trunks and wind skinning\n";
 }

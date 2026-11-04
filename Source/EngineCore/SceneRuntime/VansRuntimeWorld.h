@@ -4,7 +4,9 @@
 #include "VansEntityCommandBuffer.h"
 #include "VansEntityRegistry.h"
 
+#include <algorithm>
 #include <memory>
+#include <initializer_list>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -54,6 +56,26 @@ public:
 	VansEntityRegistry& Entities() { return m_Entities; }
 	const VansEntityRegistry& Entities() const { return m_Entities; }
 	VansEntityCommandBuffer& Commands() { return m_Commands; }
+
+	// Same live entity-slot order as CollectAliveEntities, without scanning
+	// entities which have none of the requested components. Disabled owners
+	// and components remain observable by consumers such as Audio.
+	template <typename T>
+	std::vector<VansEntityHandle> CollectComponentOwners(
+		std::initializer_list<std::uint16_t> types) const
+	{
+		std::vector<VansEntityHandle> owners;
+		for (std::uint16_t type : types)
+		{
+			const auto* storage = FindStorage<T>(type);
+			if (storage)
+				for (const auto& header : storage->Headers())
+					if (IsAlive(header.owner)) owners.push_back(header.owner);
+		}
+		std::sort(owners.begin(), owners.end(), [](auto a, auto b) { return a.index < b.index; });
+		owners.erase(std::unique(owners.begin(), owners.end()), owners.end());
+		return owners;
+	}
 
 	template <typename T>
 	VansComponentStorage<T>* RegisterStorage(std::uint16_t typeId)

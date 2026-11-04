@@ -1,0 +1,15 @@
+#version 450
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+layout(set=0,binding=0,r8) uniform image2D reactive;
+layout(set=0,binding=1,r8) uniform writeonly image2D composition;
+layout(set=0,binding=2) uniform sampler2D surfaceCoverage;
+layout(set=0,binding=3) uniform sampler2D surfaceReactive;
+layout(push_constant) uniform TemporalMaskExtent { uvec2 extent; } parameters;
+void main()
+{
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(uvec2(pixel),parameters.extent))) return;
+    float value=max(imageLoad(reactive,pixel).r,texelFetch(surfaceReactive,pixel,0).r);
+    imageStore(reactive,pixel,vec4(value));
+    imageStore(composition,pixel,vec4(max(value,texelFetch(surfaceCoverage,pixel,0).r)));
+}

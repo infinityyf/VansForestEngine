@@ -64,9 +64,9 @@ namespace VansGraphics
         glm::uvec2 occupancy{0};
     };
     struct GIWorldBounds { glm::vec3 minimum{0},maximum{0}; };
-    // 比较实例多重集合，包含增删、移动、重复实例和光学 mip 的保守范围。
+    // 比较实例多重集合；范围覆盖旧/新世界实际可选的光学 mip，不含未使用的粗 mip。
     std::vector<GIWorldBounds> GIWorldChangedInstanceRegions(
-        const std::vector<GIWorldInstance>& previous,const std::vector<GIWorldInstance>& next);
+        const std::vector<GIWorldInstance>& previous,const std::vector<GIWorldInstance>& next,float maximumWorldVoxelSize);
     // 保留离散的新旧占用范围；后台构造扁平树，页/探针查询不分配内存。
     class GIWorldDirtyRegions
     {

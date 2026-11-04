@@ -43,6 +43,7 @@ public:
     // 非法点只断开所在曲线段，其余有效段继续追加；返回值记录本次实际追加和拒绝数量。
     [[nodiscard]] static VansPolylineBuildResult Append(const std::vector<VansPolylinePoint>& points,
         const glm::vec3& cameraPosition, const glm::vec3& cameraRight,
-        const glm::vec3& cameraUp, VansPolylineMesh& output);
+        const glm::vec3& cameraUp, VansPolylineMesh& output,
+        std::vector<std::uint32_t>* sourcePointIndices = nullptr);
 };
 }

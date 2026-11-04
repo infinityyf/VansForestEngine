@@ -67,6 +67,9 @@ std::vector<std::string> ValidateTerrainAsset(const VansTerrainAsset& asset, boo
 		!std::isfinite(asset.settings.heightDetailFadeStart) ||
 		asset.settings.heightDetailFadeStart < 0.0f || asset.settings.heightDetailFadeStart >= 1.0f)
 		diagnostics.emplace_back("Terrain material height detail settings are invalid");
+	if (!std::isfinite(asset.settings.ambientOcclusionFloor) ||
+		asset.settings.ambientOcclusionFloor < 0.0f || asset.settings.ambientOcclusionFloor > 1.0f)
+		diagnostics.emplace_back("Terrain material ambient occlusion floor must be in [0,1]");
 	const auto& wetness = asset.settings.wetSurface;
 	if (!std::isfinite(wetness.albedoScale) || wetness.albedoScale < 0.0f || wetness.albedoScale > 1.0f ||
 		!std::isfinite(wetness.roughness) || wetness.roughness < 0.0f || wetness.roughness > 1.0f)

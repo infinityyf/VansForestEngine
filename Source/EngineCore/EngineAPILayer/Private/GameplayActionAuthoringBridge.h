@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../Public/EngineDTOs.h"
+#include "../Public/GAFEditorDTOs.h"
 
 #include <string>
 

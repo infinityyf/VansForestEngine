@@ -3,7 +3,6 @@
 #include "VansSceneAnimationComponentBuilder.h"
 #include "VansSceneAudioReverbZoneComponentBuilder.h"
 #include "VansSceneCameraMediaComponentBuilder.h"
-#include "VansSceneClothAnimationBindingExecutor.h"
 #include "VansSceneLightComponentBuilder.h"
 #include "VansSceneLodGroupComponentBuilder.h"
 #include "VansSceneMultiMeshGroupBuilder.h"
@@ -74,7 +73,7 @@ void ApplyRuntimeComponentGuids(
 	VansScriptObject& object,
 	const std::unordered_map<std::string, std::string>& componentGuids)
 {
-	for (VansScriptComponent* component : object.m_Components)
+	for (VansScriptComponent* component : object.GetComponents())
 	{
 		if (!component)
 			continue;
@@ -471,17 +470,6 @@ void QueuePhysicsRuntimeComponents(
 			physicsBuild.physics->m_PhysicsNode,
 			physicsBuild.physics->IsEnabled());
 		registrationChecks.push_back({ physicsBuild.physics, Vans::VansRuntimeComponentType_Physics });
-	}
-
-	if (physicsBuild.cloth)
-	{
-		runtimeWorld.Commands().AddClothComponent(
-			entity,
-			physicsBuild.cloth->m_ComponentGuid,
-			physicsBuild.cloth->m_ClothNode,
-			physicsBuild.cloth->m_ProfileAssetGuid,
-			physicsBuild.cloth->IsEnabled());
-		registrationChecks.push_back({ physicsBuild.cloth, Vans::VansRuntimeComponentType_Cloth });
 	}
 
 	if (physicsBuild.characterController)
@@ -1281,7 +1269,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 		}
 
 		runtimeComponentBuildResults.physics =
-			VansScenePhysicsComponentBuilder::BuildPhysicsClothAndCharacter(
+			VansScenePhysicsComponentBuilder::BuildPhysicsAndCharacter(
 				m_Scene,
 				*obj,
 				objectConfig.physicsComponents,
@@ -1429,6 +1417,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 				"Runtime entity '" + objectConfig.name +
 					"': " + runtimePublish.error);
 		}
+		pendingObject->BindComponentMembershipRevision(m_Scene.m_SceneComponentMembershipRevision);
 		m_SceneObjects.push_back(pendingObject.release());
 		++m_SceneObjectCollectionGeneration;
 	}
@@ -1775,17 +1764,36 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 		}
 	}
 
-	// === Pass 5: Cloth animation binding ===
-	const VansSceneClothAnimationBindingResult clothBinding =
-		VansSceneClothAnimationBindingExecutor::Execute(m_Scene);
-	if (!clothBinding.success)
-	{
-		VANS_LOG_ERROR("[SceneBuild] Could not bind Cloth animation: "
-			<< clothBinding.error);
-		return failure(
-			VansSceneObjectBuildFailure::ClothBindingFailed,
-			clothBinding.error);
-	}
+    // 发丝约束使用世界单位；先解析骨骼挂接和父级缩放，不能用尚未发布的局部 TRS 建立 rest 长度。
+    m_TransformGraph.Resolve();
+    for (const auto& config : objectBuildPlan.objects)
+    {
+        if (!config.cloth) continue;
+        const auto guid = config.componentGuids.find("cloth");
+        if (guid == config.componentGuids.end())
+            return failure(VansSceneObjectBuildFailure::ComponentBuildFailed, "Cloth component identity is missing");
+        std::string error;
+        if (!m_Scene.ConfigureCloth(config.entityGuid, guid->second, *config.cloth, config.clothEnabled, error))
+            return failure(VansSceneObjectBuildFailure::ClothBindingFailed, error);
+    }
+    for (const auto& config : objectBuildPlan.objects)
+    {
+        if (!config.hairPhysics) continue;
+        const auto entity = m_RuntimeWorld->Entities().FindByGuid(config.entityGuid);
+        const auto guid = config.componentGuids.find("hair_physics");
+        if (!entity.IsValid() || guid == config.componentGuids.end())
+            return failure(VansSceneObjectBuildFailure::ComponentBuildFailed, "HairPhysics owner or component identity is missing");
+        std::string error;
+        if (!m_Scene.ConfigureHairPhysics(config.entityGuid, *config.hairPhysics, error))
+            return failure(VansSceneObjectBuildFailure::ComponentBuildFailed, error);
+        m_RuntimeWorld->Commands().AddHairPhysicsComponent(entity, guid->second,
+            Vans::VansRuntimeHairPhysicsComponent{*config.hairPhysics}, config.hairPhysics->enabled);
+    }
+    m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
+    for (const auto& config : objectBuildPlan.objects)
+        if (config.hairPhysics && !m_RuntimeWorld->FindComponentByGuid(
+            config.componentGuids.at("hair_physics"), Vans::VansRuntimeComponentType_HairPhysics).IsValid())
+            return failure(VansSceneObjectBuildFailure::ComponentBuildFailed, "HairPhysics typed component publication failed");
     return VansSceneObjectBuildResult{true,VansSceneObjectBuildFailure::None,{}};
 }
 

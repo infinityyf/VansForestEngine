@@ -27,7 +27,7 @@
 #include "../EngineCore/AnimationCore/VansAnimationSampler.h"
 #include "../EngineCore/AnimationCore/VansAnimatorRuntimeCompiler.h"
 #include "../EngineCore/AnimationCore/VansAnimatorValidator.h"
-#include "../EngineCore/RenderCore/Animation/VansAnimationGpuBinding.h"
+#include "../EngineCore/RenderCore/Animation/VansAnimationRenderBinding.h"
 #include <fstream>
 #include "../EngineCore/AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../EngineCore/AssetCore/VansAssetDocument.h"
@@ -2661,7 +2661,7 @@ bool RunLeonSourceGraphComparison()
 		desc.limbChains=profile.limbChains;desc.controlBones=profile.controlBones;desc.boneMappings=profile.boneMappings;desc.outputModelRotation=profile.outputModelRotation;
 		VansAnimationNode node("Native Source Events");node.SetSkeleton(targetSkeleton);
 		if(!node.SetController(std::move(targetController))||!node.ConfigureRetargetSource(skeleton,std::move(eventController),desc,error))return Check(false,error.c_str());
-		node.Play(VansAnimationEvaluationPurpose::EditorPreview);node.Update({VansAnimationEvaluationPurpose::EditorPreview,0});
+		node.Play({VansAnimationEvaluationPurpose::EditorPreview, 0.0f});node.Update({VansAnimationEvaluationPurpose::EditorPreview,0});
 		auto* parameters=node.GetController();parameters->SetInt("LeonShotEpoch",1);parameters->SetFloat("LeonNativeShotEventTime",.4f);
 		parameters->SetBool("LeonShotActive",true);parameters->SetFloat("LeonNativeShotWeight",1);parameters->SetFloat("LeonNativeShotTime",.4f);
 		parameters->SetBool("LeonBaseLoop",false);parameters->SetFloat("LeonBaseTimeA",.4f);parameters->SetFloat("LeonBaseTimeB",.4f);
@@ -2736,10 +2736,10 @@ bool RunPoseHistoryBlendContract()
 	using namespace VansGraphics;
 	std::vector<std::vector<VertexBoneData>> skin(1,std::vector<VertexBoneData>(1));std::string paletteError;
 	skin[0][0].boneIDs[0]=static_cast<int>(MAX_BONES)-1;skin[0][0].weights[0]=1;
-	if(!VansAnimationGpuBinding::ValidateSkinWeights(skin,paletteError))return false;
+	if(!VansAnimationRenderBinding::ValidateSkinWeights(skin,paletteError))return false;
 	skin[0][0].boneIDs[0]=MAX_BONES;
-	if(!Check(!VansAnimationGpuBinding::ValidateSkinWeights(skin,paletteError),"CPU skeleton expansion allowed an out-of-range rendered bone"))return false;
-	skin[0][0].weights[0]=0;if(!VansAnimationGpuBinding::ValidateSkinWeights(skin,paletteError))return false;
+	if(!Check(!VansAnimationRenderBinding::ValidateSkinWeights(skin,paletteError),"CPU skeleton expansion allowed an out-of-range rendered bone"))return false;
+	skin[0][0].weights[0]=0;if(!VansAnimationRenderBinding::ValidateSkinWeights(skin,paletteError))return false;
 	// 深层共享子图共有 2^48 条路径，校验只需遍历节点与不同的速率上下文。
 	VansAnimGraph diamond;auto leaf=std::make_unique<AnimGraphClipNode>();leaf->m_ClipName="pose";int current=diamond.AddNode(std::move(leaf));
 	for(int i=0;i<48;++i){const int blend=diamond.AddNode(std::make_unique<AnimGraphBlendNode>());diamond.AddLink(current,0,blend,0);diamond.AddLink(current,0,blend,1);current=blend;}
@@ -2922,7 +2922,7 @@ bool RunIndependentCharacterMotionContract()
 	VansAnimationNode node("Independent Motion");node.SetSkeleton(skeleton);node.SetTransformID(id);
 	VansRetargetRuntimeDesc desc;desc.translationScaleMode=VansRetargetTranslationScaleMode::Explicit;desc.translationScale=1;
 	if(!node.SetController(std::move(target))||!node.ConfigureRetargetSource(skeleton,std::move(source),desc,error))return Check(false,error.c_str());
-	node.Play(VansAnimationEvaluationPurpose::EditorPreview);auto* active=node.GetCharacterMotionController();auto* parameters=node.GetController();
+	node.Play({VansAnimationEvaluationPurpose::EditorPreview, 0.0f});auto* active=node.GetCharacterMotionController();auto* parameters=node.GetController();
 	parameters->SetInt("Revision",1);parameters->SetFloat("Time",0);parameters->SetFloat("Alpha",1);node.Update({VansAnimationEvaluationPurpose::EditorPreview,0});
 	const auto revision=active->GetFinalPoseView(skeleton).revision;
 	parameters->SetInt("Revision",2);parameters->SetFloat("Time",.25f);parameters->SetFloat("Alpha",.5f);
@@ -2962,7 +2962,7 @@ bool RunRetargetControllerRoutingContract()
 	if(!node.SetController(std::move(target))||!node.ConfigureRetargetSource(skeleton,std::move(source),desc,error))return Check(false,error.c_str());
 	if(!Check(node.FindClipByAlias("preservedOnly")&&node.FindClipByAlias("sourceOnly")&&!node.FindClipByAlias("missing")&&node.UsesRetargetSource(),
 		"Cross-controller Clip lookup changed motion owner or hid a pending authored Clip"))return false;
-	node.Play(VansAnimationEvaluationPurpose::EditorPreview);node.Update({VansAnimationEvaluationPurpose::EditorPreview,.25f});
+	node.Play({VansAnimationEvaluationPurpose::EditorPreview, 0.0f});node.Update({VansAnimationEvaluationPurpose::EditorPreview,.25f});
 	if(!Check(node.UsesRetargetSource() && node.GetCharacterMotionController()==sourceView,"Initial retarget graph owner is not source"))return false;
 	if(!Check(glm::distance(node.GetRootMotionDelta(),glm::vec3(.5f,0,0))<1.e-4f,"Source root delta did not use compiled target units"))return false;
 	Vans::VansCharacterTrajectory trajectory;node.PrepareCharacterMotionFrame(.25f,trajectory);node.Update({VansAnimationEvaluationPurpose::EditorPreview,.25f});

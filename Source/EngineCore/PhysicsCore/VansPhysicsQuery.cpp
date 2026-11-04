@@ -6,6 +6,7 @@
 #include "VansCharacterControllerNode.h"
 #include "VansCollisionLayerManager.h"
 #include "VansRagdollSystem.h"
+#include "../Util/VansProfiler.h"
 
 #include <PxPhysicsAPI.h>
 #include <characterkinematic/PxControllerManager.h>
@@ -448,7 +449,12 @@ namespace VansEngine
 		VansPhysicsQueryHit& hit)
 	{
 		auto& physics = VansPhysicsSystem::GetInstance();
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+		std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+		{
+			VANS_PROFILE_WAIT("PhysicsQuery::WaitSimulationLock.RaycastClosest");
+			lock.lock();
+		}
+		VANS_PROFILE_SCOPE("PhysicsQuery::RaycastClosestLocked", Vans::ProfileCategory::Physics);
 		return RaycastClosestLocked(request, hit);
 	}
 
@@ -505,7 +511,12 @@ namespace VansEngine
 		const physx::PxU32 capacity = static_cast<physx::PxU32>(
 			(std::min)(maxHits, static_cast<std::size_t>((std::numeric_limits<physx::PxU32>::max)())));
 		std::vector<physx::PxRaycastHit> nativeHits(capacity);
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+		std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+		{
+			VANS_PROFILE_WAIT("PhysicsQuery::WaitSimulationLock.RaycastAll");
+			lock.lock();
+		}
+		VANS_PROFILE_SCOPE("PhysicsQuery::RaycastAllLocked", Vans::ProfileCategory::Physics);
 		physx::PxSceneReadLock sceneReadLock(*scene);
 		const ControllerActors controllers = CollectControllerActors(
 			VansPhysicsNativeAccess::ControllerManager(physics));
@@ -545,7 +556,12 @@ namespace VansEngine
 		physx::PxScene* scene = VansPhysicsNativeAccess::Scene(physics);
 		if (scene == nullptr)
 			return false;
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+		std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+		{
+			VANS_PROFILE_WAIT("PhysicsQuery::WaitSimulationLock.SweepSphereClosest");
+			lock.lock();
+		}
+		VANS_PROFILE_SCOPE("PhysicsQuery::SweepSphereClosestLocked", Vans::ProfileCategory::Physics);
 		physx::PxSceneReadLock sceneReadLock(*scene);
 		const ControllerActors controllers = CollectControllerActors(
 			VansPhysicsNativeAccess::ControllerManager(physics));
@@ -572,7 +588,12 @@ namespace VansEngine
 	bool VansPhysicsQuery::SweepCapsuleClosest(const VansPhysicsCapsuleSweepRequest& request,VansPhysicsQueryHit& hit)
 	{
 		auto& physics=VansPhysicsSystem::GetInstance();
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+		std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+		{
+			VANS_PROFILE_WAIT("PhysicsQuery::WaitSimulationLock.SweepCapsuleClosest");
+			lock.lock();
+		}
+		VANS_PROFILE_SCOPE("PhysicsQuery::SweepCapsuleClosestLocked", Vans::ProfileCategory::Physics);
 		return SweepCapsuleClosestLocked(request,hit);
 	}
 
@@ -631,7 +652,12 @@ namespace VansEngine
 	bool VansPhysicsQuery::OverlapCapsuleAny(const VansPhysicsCapsuleOverlapRequest& request)
 	{
 		auto& physics=VansPhysicsSystem::GetInstance();
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+		std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+		{
+			VANS_PROFILE_WAIT("PhysicsQuery::WaitSimulationLock.OverlapCapsuleAny");
+			lock.lock();
+		}
+		VANS_PROFILE_SCOPE("PhysicsQuery::OverlapCapsuleAnyLocked", Vans::ProfileCategory::Physics);
 		return OverlapCapsuleAnyLocked(request);
 	}
 
@@ -668,7 +694,12 @@ namespace VansEngine
 		physx::PxScene* scene = VansPhysicsNativeAccess::Scene(physics);
 		if (scene == nullptr)
 			return;
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+		std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+		{
+			VANS_PROFILE_WAIT("PhysicsQuery::WaitSimulationLock.CastClosestBatch");
+			lock.lock();
+		}
+		VANS_PROFILE_SCOPE("PhysicsQuery::CastClosestBatchLocked", Vans::ProfileCategory::Physics);
 		physx::PxSceneReadLock sceneReadLock(*scene);
 		const ControllerActors controllers = CollectControllerActors(
 			VansPhysicsNativeAccess::ControllerManager(physics));
@@ -731,7 +762,12 @@ namespace VansEngine
 		auto& physics = VansPhysicsSystem::GetInstance();
 		auto* scene = VansPhysicsNativeAccess::Scene(physics);
 		if (!scene) return 0;
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+		std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+		{
+			VANS_PROFILE_WAIT("PhysicsQuery::WaitSimulationLock.ApplyRadialImpulse");
+			lock.lock();
+		}
+		VANS_PROFILE_SCOPE("PhysicsQuery::ApplyRadialImpulseLocked", Vans::ProfileCategory::Physics);
 		physx::PxSceneWriteLock writeLock(*scene);
 		const auto controllers = CollectControllerActors(VansPhysicsNativeAccess::ControllerManager(physics));
 		auto filter = request.filter;
@@ -801,7 +837,12 @@ namespace VansEngine
 		const physx::PxU32 capacity = static_cast<physx::PxU32>(
 			(std::min)(maxHits, static_cast<std::size_t>((std::numeric_limits<physx::PxU32>::max)())));
 		std::vector<physx::PxOverlapHit> nativeHits(capacity);
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+		std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+		{
+			VANS_PROFILE_WAIT("PhysicsQuery::WaitSimulationLock.OverlapSphere");
+			lock.lock();
+		}
+		VANS_PROFILE_SCOPE("PhysicsQuery::OverlapSphereLocked", Vans::ProfileCategory::Physics);
 		physx::PxSceneReadLock sceneReadLock(*scene);
 		const ControllerActors controllers = CollectControllerActors(
 			VansPhysicsNativeAccess::ControllerManager(physics));

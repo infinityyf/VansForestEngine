@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/GAFEditorDTOs.h"
 
 #include <array>
 #include <cstddef>

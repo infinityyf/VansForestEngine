@@ -3,6 +3,7 @@
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationCollection.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationSystem.h"
 #include "../EngineCore/RenderCore/VansScene.h"
+#include "../EngineCore/RenderCore/VansCameraFrameData.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
@@ -33,6 +34,93 @@ struct Window final : INativeWindowProvider
     void* GetNativeWindowHandle() const override { return handle; }
     ~Window() { if (handle) glfwDestroyWindow(handle); glfwTerminate(); }
 };
+
+// 观察引擎实际录制的参数，继续转交原 Vulkan 函数执行。
+struct SimPushCapture
+{
+    inline static SimPushCapture* active = nullptr;
+    PFN_vkCmdPushConstants native = vkCmdPushConstants;
+    GrassSimPushConstants value{};
+    uint32_t calls = 0;
+    bool valid = true;
+    SimPushCapture() { active = this; vkCmdPushConstants = Record; }
+    ~SimPushCapture() { vkCmdPushConstants = native; active = nullptr; }
+    static VKAPI_ATTR void VKAPI_CALL Record(VkCommandBuffer command, VkPipelineLayout layout,
+        VkShaderStageFlags stages, uint32_t offset, uint32_t size, const void* data)
+    {
+        ++active->calls;
+        active->valid &= stages == VK_SHADER_STAGE_COMPUTE_BIT && offset == 0 && size == sizeof(value);
+        if (size == sizeof(value)) std::memcpy(&active->value, data, size);
+        active->native(command, layout, stages, offset, size, data);
+    }
+};
+
+void VerifySimulation(VansVKDevice& device, VansVegetationSystem& system, const Vans::VansPlantTypeAsset& plant)
+{
+    struct Camera
+    {
+        VkDevice device;
+        VansVKBuffer buffer;
+        VkDescriptorSetLayout layout{};
+        VkDescriptorPool pool{};
+        ~Camera()
+        {
+            if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
+            if (layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
+            buffer.DestroyVulkanBuffer(device);
+        }
+    } camera{device.GetLogicDevice()};
+    VansCameraDataGPU data{};
+    Require(camera.buffer.CreatVulkanBuffer(camera.device, sizeof(data), VK_FORMAT_UNDEFINED,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        && camera.buffer.SetBufferData(&data, 0, sizeof(data)), "Simulation camera upload failed");
+    VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    layout.bindingCount = 1; layout.pBindings = &binding;
+    Require(vkCreateDescriptorSetLayout(camera.device, &layout, nullptr, &camera.layout) == VK_SUCCESS, "Simulation camera layout failed");
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
+    VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool.maxSets = 1; pool.poolSizeCount = 1; pool.pPoolSizes = &size;
+    Require(vkCreateDescriptorPool(camera.device, &pool, nullptr, &camera.pool) == VK_SUCCESS, "Simulation camera pool failed");
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = camera.pool; allocate.descriptorSetCount = 1; allocate.pSetLayouts = &camera.layout;
+    VkDescriptorSet set{};
+    Require(vkAllocateDescriptorSets(camera.device, &allocate, &set) == VK_SUCCESS, "Simulation camera set failed");
+    VkDescriptorBufferInfo buffer{camera.buffer.GetNativeBuffer(), 0, sizeof(data)};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; write.pBufferInfo = &buffer;
+    vkUpdateDescriptorSets(camera.device, 1, &write, 0, nullptr);
+    system.SetGlobalDescriptorSet(camera.layout, set);
+    auto& command = device.GetImmediateGraphicsCommandBuffer();
+    for (uint32_t tick = 0; tick < 3; ++tick)
+    {
+        const bool useMask = tick == 0;
+        const bool sameQueue = tick != 1;
+        const uint32_t slot = tick % 2;
+        Require(command.ResetCommandBuffer(false) && command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+            "Simulation begin failed");
+        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        ready.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {ready});
+        SimPushCapture capture;
+        const Vans::VansWindSample wind{{-.6f,0.f,.8f},2.75f};
+        system.Update(command, 1.f / 60.f, float(tick) + 3.25f, wind, useMask, sameQueue, slot);
+        const auto& grass = plant.grass;
+        const GrassSimPushConstants expected{1.f / 60.f, float(tick) + 3.25f,
+            wind.speedMetersPerSecond, wind.direction[0], wind.direction[2], grass.stiffness, grass.damping, grass.softness,
+            grass.simulationFullDistance, grass.simulationFadeDistance, int(grass.subBladeCount), grass.bladeHeight,
+            useMask ? 1u : 0u, grass.boneCount, 0u};
+        Require(capture.valid && capture.calls == 1 && std::memcmp(&capture.value, &expected, sizeof(expected)) == 0,
+            "Plant simulation configuration did not reach the actual GPU command intact");
+        Require(command.EndCommandBufferRecord(), "Simulation end failed");
+        const VkCommandBuffer native = command.GetVKCommandBuffer();
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO}; submit.commandBufferCount = 1; submit.pCommandBuffers = &native;
+        Require(vkQueueSubmit(device.GetGraphicsQueue(), 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+            vkQueueWaitIdle(device.GetGraphicsQueue()) == VK_SUCCESS, "Simulation submit failed");
+    }
+    system.SetGlobalDescriptorSet(VK_NULL_HANDLE, VK_NULL_HANDLE);
+}
 }
 
 bool RunGrassPoolGpuContractTests()
@@ -91,9 +179,9 @@ bool RunGrassPoolGpuContractTests()
             auto plant = std::make_shared<Vans::VansPlantTypeAsset>();
             plant->category = Vans::VansPlantCategory::Grass;
             plant->grass.boneCount = 3; plant->grass.subBladeCount = 1;
-            plant->grass.bladeHeight = 1; plant->grass.windDirection = {1,0};
-            plant->grass.stiffness = 15; plant->grass.damping = .92f;
-            plant->grass.simulationFullDistance = 100; plant->grass.simulationFadeDistance = 200;
+            plant->grass.bladeHeight = 1;
+            plant->grass.stiffness = 21; plant->grass.damping = .87f; plant->grass.softness = .43f;
+            plant->grass.simulationFullDistance = 83; plant->grass.simulationFadeDistance = 137;
             plant->render.cullingEnabled = true; plant->render.cullDistance = 100;
             Vans::VansPlantVariant variant;
             variant.id = "main"; variant.geometry = Vans::VansPlantGeometry::ProceduralBlade;
@@ -122,7 +210,7 @@ bool RunGrassPoolGpuContractTests()
             VansVegetationCollection collection;
             std::string error;
             const auto residency = [&](float x) {
-                Require(collection.UpdateResidency(scene,*device,x,-5,glm::mat4(1),0,error),error);
+                Require(collection.UpdateResidency(scene,*device,glm::vec3(x,0,-5),glm::mat4(1),0,error),error);
             };
             const auto onlyPool = [&] {
                 VansVegetationSystem* result = nullptr;
@@ -187,6 +275,7 @@ bool RunGrassPoolGpuContractTests()
             Require(std::memcmp(mapped+128u*sizeof(GrassInstance),before.data()+128u*sizeof(GrassInstance),63u*sizeof(GrassInstance))==0,
                 "Local edit changed its neighbour");
             Require(!original->HasGrassStateTransfer(), "Accepted uploads were not retired");
+            VerifySimulation(*device, *original, *plant);
             auto failed=update;
             auto pending=std::make_shared<Vans::VansPcgBatchSource>(*edited);
             pending->points[0].position[1]=4; failed.batches[first->key]=pending;
@@ -211,7 +300,7 @@ bool RunGrassPoolGpuContractTests()
             Require(collection.BatchCount()==1, "Residency reentry lost the grass pool");
             Require(validationErrors==0, "Grass pool Vulkan validation errors");
             std::cout << "GRASS_POOL_GPU_CONTRACT_PASS localReuse=1 deferredUpload=1 orderedEdits=1 cancelledRecording=1"
-                " lateFailureAtomic=1 removeReentry=1 growth=1 residencyReentry=1 validationMessenger="
+                " lateFailureAtomic=1 removeReentry=1 growth=1 residencyReentry=1 simulationPushConstants=3 validationMessenger="
                 << (messenger.handle != VK_NULL_HANDLE) << " validationErrors=" << validationErrors << std::endl;
         }
         shaders.Clear();

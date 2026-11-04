@@ -45,7 +45,7 @@ namespace VansGraphics
 			const VkDescriptorImageInfo& localScattering,
 			const VkDescriptorImageInfo& localOpticalDepth);
 		bool SelectFrameGlobalDescriptorSet(VkDescriptorSet globalSet,
-			std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
+			std::uint32_t frameSlot);
 
 		bool RecordStaticLutUpdates(
 			VansVKCommandBuffer& commandBuffer,
@@ -53,8 +53,8 @@ namespace VansGraphics
 		void CommitStaticLutUpdate() { m_StaticLutsDirty = false; }
 		void DiscardRecordedFrame();
 		void RecordViewLutUpdates(VansVKCommandBuffer& commandBuffer);
-		void RecordComposite(VansVKCommandBuffer& commandBuffer);
-		void RefreshRawOpaqueSceneColorDescriptors();
+		bool IsViewMediaReady() const { return m_Initialized && m_AerialReady && m_GlobalSet != VK_NULL_HANDLE; }
+		VkDescriptorImageInfo GetClearAerialScatteringDescriptor();
 
 		bool IsInitialized() const { return m_Initialized; }
 		struct ResourceImages
@@ -127,14 +127,11 @@ namespace VansGraphics
 
 		VkDescriptorSetLayout m_PassLayout = VK_NULL_HANDLE;
 		std::array<VkDescriptorSet, VansCommandRecordingConfig::MaximumFramesInFlight> m_PassSets{};
-		std::array<std::uint32_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_SceneDepthTargetSlots{};
-		std::array<std::uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_SceneDepthTargetGenerations{};
 		VkDescriptorSet m_GlobalSet = VK_NULL_HANDLE;
 		VansComputeShader* m_TransmittanceShader = nullptr;
 		VansComputeShader* m_MultiScatteringShader = nullptr;
 		VansComputeShader* m_SkyViewShader = nullptr;
 		VansComputeShader* m_AerialPerspectiveShader = nullptr;
-		VansComputeShader* m_CompositeShader = nullptr;
 
 		std::uint64_t m_AppliedEnvironmentGeneration = 0;
 		VansAtmosphereStaticParamsGPU m_LastUploadedStaticParams{};
@@ -144,7 +141,6 @@ namespace VansGraphics
 		bool m_MultiScatteringReady = false;
 		bool m_SkyViewReady = false;
 		bool m_AerialReady = false;
-		bool m_FinalColorReady = false;
 		bool m_Initialized = false;
 	};
 }

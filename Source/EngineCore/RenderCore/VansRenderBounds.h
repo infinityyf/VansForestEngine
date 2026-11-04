@@ -49,6 +49,17 @@ namespace VansGraphics
 		bool IsValid() const { return valid && obb.IsValid() && aabb.IsValid(); }
 	};
 
+	class VansRenderClipFrustum
+	{
+	public:
+		explicit VansRenderClipFrustum(const glm::mat4& worldToClip);
+		bool Intersects(const VansRenderBounds& bounds) const;
+		bool IntersectsAABB(const glm::vec3& boundsMin, const glm::vec3& boundsMax) const;
+
+	private:
+		std::array<glm::vec4, 6> m_Planes;
+	};
+
 	VansRenderBounds MakeRenderBoundsFromLocalAABB(
 		const glm::vec3& localMin,
 		const glm::vec3& localMax,

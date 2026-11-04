@@ -1,4 +1,5 @@
 #include "VansRenderSystem.h"
+#include <exception>
 
 #include "VansCamera.h"
 #include "VansGraphicsDevice.h"
@@ -152,8 +153,11 @@ bool VansGraphics::VansRenderSystem::BeginFrame(VansCamera& camera)
 	if (width == 0 || height == 0)
 		return false;
 	VansRenderViewSnapshot view = camera.BuildRenderViewSnapshot(width, height);
-	if (m_CurrentFrameId.Value() == 0)
+    const auto cameraSource = std::make_pair(view.cameraIdentity, view.cameraCutSerial);
+    if (!m_LastPreparedCamera)
 		view.historyReset = view.historyReset | VansRenderViewHistoryReset::FirstFrame;
+    else if (cameraSource != *m_LastPreparedCamera)
+        view.historyReset = view.historyReset | VansRenderViewHistoryReset::CameraCut;
 	VansRenderFrameTimingSnapshot timing;
 	timing.elapsedSeconds = VansTimer::GetFrameTime();
 	timing.deltaSeconds = VansTimer::GetLastFrameDelta();
@@ -187,6 +191,7 @@ bool VansGraphics::VansRenderSystem::BeginFrame(VansCamera& camera)
 		return false;
 	}
 	m_CurrentWorkSerial = VansRenderWorkSerial(m_NextWorkSerialValue++);
+    m_LastPreparedCamera = cameraSource;
 	m_OpenSubmission.emplace(
 		m_CurrentWorkSerial,
 		std::move(sourceOutput->mutationsBeforeFrame),
@@ -604,12 +609,21 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 					}
 				}
 			}
+			catch (const std::exception& failure)
+			{
+				prepareResult = {
+					VansRenderSubmissionPrepareStatus::FatalProtocolViolation,
+					failure.what()
+				};
+				VANS_LOG_ERROR("[RenderSystem] Frame execution failed: " << failure.what());
+			}
 			catch (...)
 			{
 				prepareResult = {
 					VansRenderSubmissionPrepareStatus::FatalProtocolViolation,
 					"Unhandled exception escaped render-thread frame execution"
 				};
+				VANS_LOG_ERROR("[RenderSystem] Frame execution failed with an unknown exception.");
 			}
 			Vans::VansProfiler::Get().EndRenderFrame(item.profilerFrameIndex, frameSubmitted);
 

@@ -3,13 +3,11 @@
 #define GI_WORLD_SET 0
 #include "../../../EngineAssets/Shaders/GIWorld/GIWorldScatterData.glsl"
 layout(local_size_x=64) in;
-layout(push_constant) uniform Parameters { uvec4 value; } parameters;
+layout(push_constant) uniform Parameters { uvec4 bases[4];uvec4 counts[4]; } parameters;
 void main()
 {
     uint region=gl_GlobalInvocationID.x/8u,ray=gl_GlobalInvocationID.x%8u;
-    if(region>=GI_MAX_REGION_COUNT)return;
-    uint begin=GIWorldScatterAddress(region,0u);
-    uint end=region==GI_MAX_REGION_COUNT-1u?parameters.value.x:GIWorldScatterAddress(region+1u,0u);
-    if(ray>=end-begin)return;
-    gwScatterEvents[GIWorldScatterAddress(region,ray)]=vec4(region,ray,begin+ray,100.125+float(begin+ray));
+    if(region>=GI_MAX_REGION_COUNT || ray>=parameters.counts[region/4u][region%4u])return;
+    uint begin=parameters.bases[region/4u][region%4u];
+    gwScatterEvents[begin+ray]=vec4(region,ray,begin+ray,100.125+float(begin+ray));
 }

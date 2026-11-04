@@ -111,7 +111,7 @@ public:
 	// 按稳定实例 ID 采样 Mask；灰度只决定保留与否，不改变实例的位置或模型。
 	static bool PassesMask(const VansPcgPlacementSettings& settings,
 		const VansPcgMask& densityMask, const VansPcgMask* exclusionMask,
-		float x, float z, std::uint64_t id, double acceptance = 1);
+		float x, float z, std::uint64_t id, double acceptance = 1,bool hardExclusionsOnly=false);
 	// outputBounds 是当前待更新块，邻域由用户间距确定；输出只归属该块。
 	// 输入须来自同一不可变快照。纯计算不读取场景、材质、海拔或地形权重。
 	static VansPcgGenerationResult GenerateDensity(const VansPcgDistributionSettings& settings,

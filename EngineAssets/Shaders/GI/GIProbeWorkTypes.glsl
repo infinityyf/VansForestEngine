@@ -1,0 +1,6 @@
+#ifndef GI_PROBE_WORK_TYPES_GLSL
+#define GI_PROBE_WORK_TYPES_GLSL
+const uint GI_WORK_RESET_GEOMETRY=1u,GI_WORK_REUSE_GEOMETRY=2u,GI_WORK_DEFERRED=4u;
+const uint GI_WORK_STARTUP=8u;
+struct GIProbeWorkEntry { uvec4 scheduling;uvec4 service; };
+#endif

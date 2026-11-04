@@ -1008,13 +1008,10 @@ namespace VansGraphics
 
 		auto* descriptors = VansVKDescriptorManager::GetInstance();
 		auto& rayTracing = device.GetRayTracingContext();
-		auto* irradianceAtlas = rayTracing.GetGIRegionIrradianceAtlas(0u);
-		auto* visibilityAtlas = rayTracing.GetGIRegionVisibilityAtlas(0u);
-		const VansVKBuffer* probeState = rayTracing.GetGIRegionProbeStateBuffer(0u);
-		if (!irradianceAtlas || !visibilityAtlas ||
-			!probeState || probeState->GetNativeBuffer() == VK_NULL_HANDLE)
+		const auto giDescriptors = rayTracing.BuildGIConsumerDescriptors();
+		if (!giDescriptors)
 		{
-			VANS_LOG_ERROR("Reflection probe capture requires sky diffuse and DDGI atlas/state resources.");
+			VANS_LOG_ERROR("Reflection probe capture requires initialized GI consumer resources.");
 			return fail();
 		}
 
@@ -1043,24 +1040,11 @@ namespace VansGraphics
 		descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{ skyDiffuseEnvironment.GetSampler(), skyDiffuseEnvironment.GetImageView(),
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
-        std::vector<VkDescriptorImageInfo> irradianceInfos, visibilityInfos;
-        std::vector<VkDescriptorBufferInfo> stateInfos;
-        for (uint32_t slot = 0; slot < kGIMaximumRegionCount; ++slot)
-        {
-            const uint32_t index = slot < rayTracing.GetGIRegionCount() ? slot : 0u;
-            auto* irradiance = rayTracing.GetGIRegionIrradianceAtlas(index);
-            auto* visibility = rayTracing.GetGIRegionVisibilityAtlas(index);
-            const auto* state = rayTracing.GetGIRegionProbeStateBuffer(index);
-            irradianceInfos.push_back({irradiance->GetImage().GetSampler(), irradiance->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
-            visibilityInfos.push_back({visibility->GetImage().GetSampler(), visibility->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
-            stateInfos.push_back({state->GetNativeBuffer(), 0, state->GetBufferSize()});
-        }
-        descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, irradianceInfos);
-        descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, visibilityInfos);
-        descriptors->WriteBufferDescriptor(m_State->m_CaptureDescriptorSet, 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stateInfos);
-        const auto& layoutBuffer = rayTracing.GetGIProbeLayoutBuffer();
+        descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->irradiance);
+        descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->visibility);
+        descriptors->WriteBufferDescriptor(m_State->m_CaptureDescriptorSet, 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState);
         descriptors->WriteBufferDescriptor(m_State->m_CaptureDescriptorSet, 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            {{layoutBuffer.GetNativeBuffer(), 0, layoutBuffer.GetBufferSize()}});
+            {giDescriptors->layout});
 		descriptors->CommitDescriptorUpdates();
 
 		const VkExtent3D extent{ m_State->m_CaptureResolution, m_State->m_CaptureResolution, 1u };

@@ -8,6 +8,8 @@
 #include "IAssetAuthoringEditorAPI.h"
 #include "IAssetEditorAPI.h"
 #include "IAudioEditorAPI.h"
+#include "IHairPhysicsEditorAPI.h"
+#include "IClothEditorAPI.h"
 #include "IGAFEditorAPI.h"
 #include "IGIEditorAPI.h"
 #include "IMotionMatchingEditorAPI.h"
@@ -44,6 +46,8 @@ namespace Vans::EditorAPI
 		public IAssetAuthoringEditorAPI,
 		public IAssetEditorAPI,
 		public IAudioEditorAPI,
+        public IHairPhysicsEditorAPI,
+        public IClothEditorAPI,
 		public IGAFEditorAPI,
 		public IGIEditorAPI,
 		public IMotionMatchingEditorAPI,

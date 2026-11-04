@@ -1,0 +1,48 @@
+#ifndef GI_PROBE_SAMPLING_GLSL_INCLUDED
+#define GI_PROBE_SAMPLING_GLSL_INCLUDED
+#include "GIOctahedral.glsl"
+#include "GIProbeSamplingPolicy.h"
+
+// Fixed octahedral texel centers: a complete 10x10 startup or 20x20 refresh.
+// No probe index, frame index, random rotation or geometry-only directions.
+uint GI_ProbeRayResolution(uint rays) { return rays == GI_PROBE_STARTUP_RAYS ? 10u : 20u; }
+vec3 GI_ProbeRayDirection(uint ray, uint rays)
+{
+    uint size = GI_ProbeRayResolution(rays);
+    return GI_OctahedralDecode((vec2(ray % size, ray / size) + 0.5) / float(size));
+}
+
+// Exact spherical areas of octahedral texels, mirrored across the two axes.
+// Each quad is split along its octahedron fold, then each triangle uses
+// 2*atan2(abs(dot(a,cross(b,c))), 1+dot(a,b)+dot(b,c)+dot(c,a)).
+// Precomputed once: integration does not evaluate atan per ray and per update.
+const float GI_PROBE_SOLID_ANGLE_10[25] = float[](
+    0.07645700978, 0.1275092582, 0.1422699083, 0.09933840342, 0.06061533993,
+    0.1275092582, 0.1914564344, 0.164852281, 0.1063781272, 0.09933840342,
+    0.1422699083, 0.164852281, 0.1358994274, 0.164852281, 0.1422699083,
+    0.09933840342, 0.1063781272, 0.164852281, 0.1914564344, 0.1275092582,
+    0.06061533993, 0.09933840342, 0.1422699083, 0.1275092582, 0.07645700978
+);
+const float GI_PROBE_SOLID_ANGLE_20[100] = float[](
+    0.01369268112, 0.01855719026, 0.02427161395, 0.02958472989, 0.03242525179, 0.03133243516, 0.02691468773, 0.02119298214, 0.01586516773, 0.01227001562,
+    0.01855719026, 0.02564994815, 0.03364860213, 0.04000431223, 0.04143784213, 0.03707437922, 0.02946302514, 0.02176770841, 0.01661498885, 0.01586516773,
+    0.02427161395, 0.03364860213, 0.04320658037, 0.04870825844, 0.04668118968, 0.03850565624, 0.02865941722, 0.02188657261, 0.02176770841, 0.02119298214,
+    0.02958472989, 0.04000431223, 0.04870825844, 0.05083333716, 0.04491019856, 0.03475523648, 0.02717272017, 0.02865941722, 0.02946302514, 0.02691468773,
+    0.03242525179, 0.04143784213, 0.04668118968, 0.04491019856, 0.037281583, 0.03066813071, 0.03475523648, 0.03850565624, 0.03707437922, 0.03133243516,
+    0.03133243516, 0.03707437922, 0.03850565624, 0.03475523648, 0.03066813071, 0.037281583, 0.04491019856, 0.04668118968, 0.04143784213, 0.03242525179,
+    0.02691468773, 0.02946302514, 0.02865941722, 0.02717272017, 0.03475523648, 0.04491019856, 0.05083333716, 0.04870825844, 0.04000431223, 0.02958472989,
+    0.02119298214, 0.02176770841, 0.02188657261, 0.02865941722, 0.03850565624, 0.04668118968, 0.04870825844, 0.04320658037, 0.03364860213, 0.02427161395,
+    0.01586516773, 0.01661498885, 0.02176770841, 0.02946302514, 0.03707437922, 0.04143784213, 0.04000431223, 0.03364860213, 0.02564994815, 0.01855719026,
+    0.01227001562, 0.01586516773, 0.02119298214, 0.02691468773, 0.03133243516, 0.03242525179, 0.02958472989, 0.02427161395, 0.01855719026, 0.01369268112
+);
+float GI_ProbeRaySolidAngle(uint ray, uint rays)
+{
+    uint size = GI_ProbeRayResolution(rays), halfSize = size / 2u;
+    uvec2 p = uvec2(ray % size, ray / size);
+    // Mirror to the positive quadrant, measured outwards from its center.
+    p = uvec2(p.x < halfSize ? halfSize - 1u - p.x : p.x - halfSize,
+              p.y < halfSize ? halfSize - 1u - p.y : p.y - halfSize);
+    uint index = p.y * halfSize + p.x;
+    return size == 10u ? GI_PROBE_SOLID_ANGLE_10[index] : GI_PROBE_SOLID_ANGLE_20[index];
+}
+#endif

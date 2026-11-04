@@ -9,6 +9,8 @@
 #include "VansSceneParticleComponentConfig.h"
 #include "VansSceneParentReference.h"
 #include "VansScenePhysicsComponentConfig.h"
+#include "VansSceneHairPhysicsConfig.h"
+#include "VansSceneClothConfig.h"
 #include "VansSceneRenderNodeConfig.h"
 #include "VansSceneLodGroupComponentConfig.h"
 #include "VansSceneTimelineComponentConfig.h"
@@ -42,6 +44,9 @@ struct VansSceneObjectBuildConfig
 	bool renderEnabled = true;
 	std::optional<VansSceneMultiMeshRootConfig> multiMeshRoot;
 	VansScenePhysicsComponentsConfig physicsComponents;
+    std::optional<VansSceneHairPhysicsConfig> hairPhysics;
+    std::optional<VansSceneClothConfig> cloth;
+    bool clothEnabled = true;
 	VansSceneVehicleObjectConfig vehicleObject;
 	VansSceneLightComponentConfig lightComponents;
 	VansSceneCameraMediaComponentConfig cameraMediaComponents;

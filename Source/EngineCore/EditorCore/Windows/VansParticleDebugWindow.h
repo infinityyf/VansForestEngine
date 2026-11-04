@@ -1,5 +1,7 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/EngineDTOs.h"
+#include <string>
 #include <glm/mat4x4.hpp>
 #include <imgui.h>
 

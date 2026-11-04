@@ -332,21 +332,13 @@ void PushResult(lua_State* state, const Vans::VansActionResult& result)
 	lua_setfield(state, -2, "queued");
 }
 
-const char* StateName(Vans::VansActionInstanceState state)
-{
-	static constexpr const char* names[] = { "Created", "Queued", "Resolving", "BuildingContext",
-		"Validating", "Preparing", "Committing", "Committed", "Running", "Waiting",
-		"Transitioning", "Ending", "Ended" };
-	return names[static_cast<std::size_t>(state)];
-}
-
 void PushActionView(lua_State* state, const Vans::VansActionInstanceSnapshot& view)
 {
 	lua_createtable(state, 0, 11);
 	PushHandle(state, view.handle.value); lua_setfield(state, -2, "handle");
 	const std::string actionId = std::to_string(view.action.value);
 	lua_pushlstring(state, actionId.data(), actionId.size()); lua_setfield(state, -2, "action_id");
-	lua_pushstring(state, StateName(view.state)); lua_setfield(state, -2, "state");
+	lua_pushstring(state, Vans::VansActionInstanceStateName(view.state)); lua_setfield(state, -2, "state");
 	lua_pushinteger(state, static_cast<lua_Integer>(view.endReason)); lua_setfield(state, -2, "end_reason");
 	lua_pushinteger(state, static_cast<lua_Integer>(view.error)); lua_setfield(state, -2, "error_code");
 	lua_pushnumber(state, view.elapsedSeconds); lua_setfield(state, -2, "elapsed_seconds");

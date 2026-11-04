@@ -1,4 +1,5 @@
 #include "VansEditorRuntimePreviewProjector.h"
+#include "VansSceneEditService.h"
 
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../MaterialCore/VansClothMaterialParameters.h"
@@ -252,17 +253,20 @@ EditorAPI::RuntimeEntityPreviewChange TranslateRuntimeEntityPreview(
 	EditorAPI::RuntimeEntityPreviewChange change;
 	change.nameEdits.push_back({ projection.entityGuid, projection.name });
 	change.activeEdits.push_back({ projection.entityGuid, projection.active });
+    EditorAPI::RuntimeClothComponentEdit cloth{projection.entityGuid,{},std::nullopt,true};
 	for (const VansSceneAuthoringComponentProjection& component : projection.components)
 	{
 		if (component.guid.empty()) continue;
-		change.componentEnabled.push_back({
-			projection.entityGuid, component.guid, component.type, component.enabled });
+        if(component.type!="Cloth") change.componentEnabled.push_back({
+            projection.entityGuid,component.guid,component.type,component.enabled});
 		if (component.localVolumetricFogComponent)
 			change.localVolumetricFogEdits.push_back({
 				projection.entityGuid, component.guid, *component.localVolumetricFogComponent });
 		if(component.navigationData) change.navigationEdits.push_back({
 			projection.entityGuid,component.guid,component.type,*component.navigationData});
+        if(component.clothData) cloth={projection.entityGuid,component.guid,*component.clothData,component.enabled};
 	}
+    change.clothComponentEdits.push_back(std::move(cloth));
 	if (projection.transform)
 	{
 		change.hasTransform = true;
@@ -275,9 +279,10 @@ EditorAPI::RuntimeEntityPreviewChange TranslateRuntimeEntityPreview(
 			change.transform.position = toVec3(*projection.transform->position);
 			change.transform.writePosition = true;
 		}
-		if (projection.transform->rotationDegrees)
+        if (projection.transform->rotation)
 		{
-			change.transform.rotationDegrees = toVec3(*projection.transform->rotationDegrees);
+            const auto& q=*projection.transform->rotation;
+            change.transform.rotation={q[0],q[1],q[2],q[3]};
 			change.transform.writeRotation = true;
 		}
 		if (projection.transform->scale)
@@ -367,10 +372,20 @@ bool RequiresRuntimeEntityRebuild(const VansSerializedValue& before, const VansS
         }
         return false;
     };
-    if (removedField(removedField, before, after)) return true;
+    // Cloth owns complete component upsert/removal, including fields and pins
+    // removed by Undo. Other components retain their established rebuild rules.
+    const auto withoutCloth=[](VansSerializedValue entity)
+    {
+        if(auto* components=FindObjectField(entity,"components"))
+            components->arrayItems.erase(std::remove_if(components->arrayItems.begin(),components->arrayItems.end(),
+                [](const auto& component){return ReadSerializedStringField(component,"type")=="Cloth";}),components->arrayItems.end());
+        return entity;
+    };
+    const auto oldEntity=withoutCloth(before),newEntity=withoutCloth(after);
+    if (removedField(removedField,oldEntity,newEntity)) return true;
     VansSceneAuthoringEntityProjection oldProjection, newProjection;
-    if (!VansSceneRuntimeProjection::ProjectAuthoringEntity(before, oldProjection) ||
-        !VansSceneRuntimeProjection::ProjectAuthoringEntity(after, newProjection) ||
+    if (!VansSceneRuntimeProjection::ProjectAuthoringEntity(oldEntity, oldProjection) ||
+        !VansSceneRuntimeProjection::ProjectAuthoringEntity(newEntity, newProjection) ||
         oldProjection.entityGuid != newProjection.entityGuid ||
         oldProjection.components.size() != newProjection.components.size()) return true;
     for (std::size_t i = 0; i < oldProjection.components.size(); ++i)
@@ -387,6 +402,39 @@ bool RequiresRuntimeEntityRebuild(const VansSerializedValue& before, const VansS
         EraseSerializedObjectField(newFields, field);
     }
     return !SerializedValuesEqual(oldFields, newFields);
+}
+
+SceneEditResult CommitRuntimeEntityPreview(EditorAPI::ISceneInteractionEditorAPI& api,
+    VansSceneEditService& edits,VansSceneDocument& document,const VansSerializedValue& entity)
+{
+    const auto guid=ReadSerializedStringField(entity,"id");
+    auto candidate=document.SerializedRootSnapshot();
+    auto* entities=FindObjectField(candidate,"entities");
+    if(!entities)return {false,"Scene document has no entities"};
+    const auto found=std::find_if(entities->arrayItems.begin(),entities->arrayItems.end(),
+        [&](const auto& value){return ReadSerializedStringField(value,"id")==guid;});
+    if(found==entities->arrayItems.end() || RequiresRuntimeEntityRebuild(*found,entity))
+        return {false,"Entity edit requires structural reconstruction"};
+    const auto transformData=[](const VansSerializedValue& value)->const VansSerializedValue*
+    {
+        const auto* components=FindObjectField(value,"components");
+        if(components)for(const auto& component:components->arrayItems)
+            if(ReadSerializedStringField(component,"type")=="Transform")return FindObjectField(component,"data");
+        return nullptr;
+    };
+    const auto* oldTransform=transformData(*found);const auto* newTransform=transformData(entity);
+    const bool writesTransform=bool(oldTransform)!=bool(newTransform) ||
+        (oldTransform && !SerializedValuesEqual(*oldTransform,*newTransform));
+    *found=entity;
+    const auto apply=[api=&api,document=&document,guid,writesTransform]()
+    {
+        auto change=BuildRuntimeEntityPreviewChangeFromSceneRoot(document->SerializedRootSnapshot(),guid);
+        // A component-only command must not rewrite an unchanged Transform
+        // through quaternion/Euler conversion or disturb its running pose.
+        if(!writesTransform)change.hasTransform=false;
+        return api->ApplyRuntimeEntityPreviewChange(change);
+    };
+    return edits.ReplaceRoot(std::move(candidate),{apply,apply,apply});
 }
 
 bool RestoreRuntimeChildHierarchy(EditorAPI::ISceneInteractionEditorAPI& api,

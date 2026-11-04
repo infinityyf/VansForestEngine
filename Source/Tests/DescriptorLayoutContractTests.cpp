@@ -1,5 +1,6 @@
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDescriptorManager.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansDescriptorSetLayouts.h"
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -8,9 +9,11 @@ namespace
 {
 using namespace VansGraphics;
 uint64_t creates = 0, destroys = 0;
-VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, const VkDescriptorSetLayoutCreateInfo*,
+std::vector<VkDescriptorSetLayoutBinding> createdBindings;
+VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, const VkDescriptorSetLayoutCreateInfo* info,
     const VkAllocationCallbacks*, VkDescriptorSetLayout* result)
 {
+    createdBindings.assign(info->pBindings, info->pBindings + info->bindingCount);
     *result = reinterpret_cast<VkDescriptorSetLayout>(uintptr_t(++creates));
     return VK_SUCCESS;
 }
@@ -95,6 +98,30 @@ bool TestDescriptorLayoutSharingContract()
         Check(manager->CreateDesciptorSetLayout(bindings,shared) && shared == saved, "Repeated effect recreated its layout");
         const auto stats = manager->GetDiagnostics();
         Check(stats.sharedLayoutCount == 7 && stats.layoutCacheHits == 257, "Layout cache grew per instance");
+        // 检查实际 Deferred 工厂到 Vulkan 边界的布局，冻结当前 Shader ABI。
+        VkDescriptorSetLayout deferred{};
+        std::vector<VkDescriptorSet> sets;
+        VansDescriptorSetLayoutFactory::CreateAndAllocate_DeferredLighting(deferred, sets, 0);
+        Check(deferred && sets.empty() && createdBindings.size() == 32, "Deferred layout lost bindings or filled reserved slots");
+        uint32_t index = 0;
+        for (uint32_t binding = 0; binding <= 39; ++binding)
+        {
+            if (binding == 13 || (binding >= 23 && binding <= 29)) continue;
+            const auto& value = createdBindings.at(index++);
+            const auto type = binding == 5 || binding == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
+                binding == 22 || binding == 33 || binding == 34 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+                binding == 18 || binding == 19 || binding == 38 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER :
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            const uint32_t count = binding == 9 ? 2u : binding >= 20 && binding <= 22 ? 16u : 1u;
+            Check(value.binding == binding && value.descriptorType == type && value.descriptorCount == count &&
+                value.stageFlags == VK_SHADER_STAGE_FRAGMENT_BIT && !value.pImmutableSamplers,
+                "Deferred binding/type/count/stage/sampler differs from the supported Shader ABI");
+        }
+        std::cout << "[DeferredLayout]";
+        for (const auto& value : createdBindings)
+            std::cout << ' ' << value.binding << ':' << value.descriptorType << ':' << value.descriptorCount << ':' << value.stageFlags;
+        std::cout << '\n';
+        manager->ReleaseDescriptorSetLayout(deferred);
         manager->DestroyDescriptorPool();
         Check(destroys == creates && manager->GetDiagnostics().sharedLayoutCount == 0, "Device teardown leaked or double-destroyed layouts");
         std::cout << "[DescriptorSharing] PASS: 256 equivalent instances; reordered bindings; independent release; incompatible flags/types/counts/stages; repeated effects; device cleanup\n";

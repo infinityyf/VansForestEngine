@@ -30,6 +30,11 @@ bool Finite(const glm::quat& value)
 		&& std::isfinite(value.y) && std::isfinite(value.z);
 }
 
+bool SameTransform(const VansTransform& a, const VansTransform& b)
+{
+	return a.m_Position == b.m_Position && a.m_Rotation == b.m_Rotation && a.m_Scale == b.m_Scale;
+}
+
 bool ValidLocalTransform(const VansLocalTransform& value)
 {
 	return Finite(value.position) && Finite(value.rotation) && Finite(value.scale)
@@ -130,6 +135,8 @@ bool VansTransformGraph::SetParent(
 	if (mode == VansTransformReparentMode::Snap)
 		node.local = {};
 	node.importWorldBeforeResolve = mode == VansTransformReparentMode::KeepWorld;
+	node.resolved = false;
+	node.localMatrix = node.local.ToMatrix();
 	RebuildTopologicalOrder();
 	return true;
 }
@@ -172,6 +179,8 @@ bool VansTransformGraph::SetAnchor(
 	if (mode == VansTransformReparentMode::Snap)
 		node.local = {};
 	node.importWorldBeforeResolve = mode == VansTransformReparentMode::KeepWorld;
+	node.resolved = false;
+	node.localMatrix = node.local.ToMatrix();
 	RebuildTopologicalOrder();
 	return true;
 }
@@ -204,6 +213,8 @@ bool VansTransformGraph::SetAnchorWithLocalTransform(
 	node.local.rotation = glm::normalize(node.local.rotation);
 	node.importWorldBeforeResolve = false;
 	node.anchorWasUnresolved = false;
+	node.resolved = false;
+	node.localMatrix = node.local.ToMatrix();
 	RebuildTopologicalOrder();
 	return true;
 }
@@ -269,6 +280,8 @@ bool VansTransformGraph::SetLocalTransform(
 	found->second.local = localTransform;
 	found->second.local.rotation = glm::normalize(found->second.local.rotation);
 	found->second.importWorldBeforeResolve = false;
+	found->second.resolved = false;
+	found->second.localMatrix = found->second.local.ToMatrix();
 	return true;
 }
 
@@ -309,36 +322,6 @@ void VansTransformGraph::MarkWorldDirty(std::uint32_t transformId)
 		found->second.importWorldBeforeResolve = true;
 }
 
-bool VansTransformGraph::ResolveParentWorld(const Node& node, glm::mat4& outParentWorld) const
-{
-	if (!ValidateTransformId(node.link.childTransformId) ||
-		!ValidateTransformId(node.link.parentTransformId))
-		return false;
-	outParentWorld = Vans::VansTransformStore::Read(
-		node.link.parentTransformId).GetModelMatrix();
-	if (!node.link.usesAnchor)
-		return true;
-	if (!m_AnchorProvider)
-		return false;
-	glm::mat4 anchorModel(1.0f);
-	std::uint64_t poseRevision = 0;
-	if (!m_AnchorProvider->ResolveModelSpaceTransform(
-		node.link.anchor, anchorModel, poseRevision))
-		return false;
-	outParentWorld *= anchorModel;
-	return true;
-}
-
-bool VansTransformGraph::ImportLocalFromCurrentWorld(Node& node)
-{
-	glm::mat4 parentWorld(1.0f);
-	if (!ResolveParentWorld(node, parentWorld))
-		return false;
-	const glm::mat4 childWorld = Vans::VansTransformStore::Read(
-		node.link.childTransformId).GetModelMatrix();
-	return VansLocalTransform::TryFromMatrix(glm::inverse(parentWorld) * childWorld, node.local);
-}
-
 bool VansTransformGraph::Resolve()
 {
 	m_LastError.clear();
@@ -357,9 +340,16 @@ bool VansTransformGraph::Resolve()
 			staleLinks.push_back(transformId);
 			continue;
 		}
-		glm::mat4 parentWorld(1.0f);
-		if (!ResolveParentWorld(node, parentWorld))
+		const auto& parent = VansTransformStore::Read(node.link.parentTransformId);
+		const auto& child = VansTransformStore::Read(transformId);
+		const auto parentGeneration = VansTransformStore::GetGeneration(node.link.parentTransformId);
+		const auto childGeneration = VansTransformStore::GetGeneration(transformId);
+		glm::mat4 anchorModel(1.0f);
+		std::uint64_t poseRevision = 0;
+		if (node.link.usesAnchor && (!m_AnchorProvider || !m_AnchorProvider->ResolveModelSpaceTransform(
+			node.link.anchor, anchorModel, poseRevision)))
 		{
+			node.resolved = false;
 			allResolved = false;
 			if (!node.anchorWasUnresolved)
 			{
@@ -370,21 +360,38 @@ bool VansTransformGraph::Resolve()
 			continue;
 		}
 		node.anchorWasUnresolved = false;
+		// Write() intentionally does not imply MarkDirty(). Observe actual TRS
+		// values so direct physics/authoring writes retain their existing semantics.
+		if (node.resolved && !node.importWorldBeforeResolve &&
+			node.parentGeneration == parentGeneration && node.childGeneration == childGeneration &&
+			SameTransform(node.observedParent, parent) && SameTransform(node.observedChild, child) &&
+			node.anchorModel == anchorModel)
+			continue;
+		const glm::mat4 parentWorld = parent.GetModelMatrix() * anchorModel;
 		if (node.importWorldBeforeResolve)
 		{
-			if (!ImportLocalFromCurrentWorld(node))
+			if (!VansLocalTransform::TryFromMatrix(glm::inverse(parentWorld) * child.GetModelMatrix(), node.local))
 			{
 				allResolved = false;
 				m_LastError = "A world transform could not be converted to local TRS";
 				continue;
 			}
 			node.importWorldBeforeResolve = false;
+			node.localMatrix = node.local.ToMatrix();
 		}
-		if (!WriteResolvedWorld(transformId, parentWorld * node.local.ToMatrix()))
+		if (!WriteResolvedWorld(transformId, parentWorld * node.localMatrix))
 		{
 			allResolved = false;
 			m_LastError = "A resolved world transform cannot be represented as TRS";
+			node.resolved = false;
+			continue;
 		}
+		node.observedParent = parent;
+		node.observedChild = VansTransformStore::Read(transformId);
+		node.anchorModel = anchorModel;
+		node.parentGeneration = parentGeneration;
+		node.childGeneration = childGeneration;
+		node.resolved = true;
 	}
 	if (!staleLinks.empty())
 	{
@@ -397,6 +404,7 @@ bool VansTransformGraph::Resolve()
 
 void VansTransformGraph::Clear()
 {
+	++m_TopologyRevision;
 	m_Nodes.clear();
 	m_TopologicalOrder.clear();
 	m_LastError.clear();
@@ -404,6 +412,7 @@ void VansTransformGraph::Clear()
 
 void VansTransformGraph::RebuildTopologicalOrder()
 {
+	++m_TopologyRevision;
 	m_TopologicalOrder.clear();
 	m_TopologicalOrder.reserve(m_Nodes.size());
 	std::unordered_map<std::uint32_t, std::uint32_t> indegree;

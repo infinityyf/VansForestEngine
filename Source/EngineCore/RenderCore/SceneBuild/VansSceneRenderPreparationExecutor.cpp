@@ -16,6 +16,7 @@ bool VansSceneRenderPreparationExecutor::PrepareAfterSceneContentLoaded(VansScen
 
 	device.PrepareInstanceTransformData();
 	scene.CreateGlobalDescriptorSet(device.GetLogicDevice());
+    if (!scene.PrepareClothRenderResources()) return false;
 	if (!scene.InitializeEnvironmentRendering(device))
 	{
 		VANS_LOG_ERROR("[SceneRenderPreparation] Atmosphere system initialization failed");

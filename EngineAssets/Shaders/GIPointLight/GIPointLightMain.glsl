@@ -5,6 +5,7 @@
 #include "../Common/Common.glsl"
 #include "../GI/GIProbeStateData.glsl"
 #include "../GI/GIProbeUpdateCommon.glsl"
+#include "../GI/GIProbeHit.glsl"
 #define GI_WORK_SET 1
 #define GI_WORK_BINDING 14
 #include "../GI/GIProbeWorkData.glsl"
@@ -26,8 +27,9 @@ layout(set = 1, binding = 4) uniform samplerCube environmentMap;
 layout(set = 1, binding = 8) uniform sampler2D shadowMap;
 layout(set = 1, binding = 9) uniform sampler2DShadow punctualShadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT];
 layout(set = 1, binding = 10, std430) readonly buffer pbrDataBuffer { f16vec4 albedoRoughness[]; } pbrInfo;
-layout(set = 1, binding = 11) uniform sampler2D giVisibilityAtlas[GI_MAX_REGION_COUNT];
-layout(set = 1, binding = 12) uniform sampler2D giIrradianceAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 11) uniform sampler2DArray giVisibilityAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 12) uniform sampler2DArray giIrradianceAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 24) uniform sampler2DArray giRadianceAtlas[GI_MAX_REGION_COUNT];
 layout(set = 1, binding = 16) uniform sampler2DArray rectLightEmissive;
 layout(set = 1, binding = 13, std430) readonly buffer ProbeStateBuffer
 {
@@ -39,6 +41,10 @@ layout(set = 1, binding = 13, std430) readonly buffer ProbeStateBuffer
 #define GI_LAYOUT_BINDING 15
 #include "../GI/GIProbeLayoutData.glsl"
 #include "../GI/GIProbeCommon.glsl"
+#include "../GI/GIProbeRadiance.glsl"
+#ifdef GI_WORLD_ENABLED
+#include "../GI/GIProbeGeometryTypes.glsl"
+#endif
 
 #ifdef GI_WORLD_ENABLED
 vec4 GI_SampleWorldBounceRegion(uint region, vec3 p, GIReceiverNormals n, float biasScale)
@@ -63,40 +69,52 @@ vec4 GI_SampleWorldBounceRegion(uint region, vec3 p, GIReceiverNormals n, float 
 #endif
 
 #include "../GI/GIProbeDispatch.glsl"
+#define GI_LIGHTING_WORK_READONLY readonly
+#include "../GI/GILightingWorkData.glsl"
 
 
 void main()
 {
     ivec3 probeCounts = ivec3(giDispatch.dispatchParams.xyz);
     uint raysPerUpdate = giProbeWork.header.y;
-    uint rayLinear = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint invocation = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint totalRays = giProbeWork.header.x * raysPerUpdate;
+    if (invocation >= totalRays) return;
+    // 执行顺序改变，全部结果、随机输入及积分仍使用原射线索引。
+    uint rayLinear = GI_LightingOrderLoad(totalRays + invocation);
     uint activeLinear = rayLinear / raysPerUpdate;
     if (activeLinear >= giProbeWork.header.x) return;
     uint localRay = rayLinear % raysPerUpdate;
-    uint resultIndex = rayLinear;
+    uint resultIndex = GI_WorkRayOffset(activeLinear)+localRay;
+    uvec4 work = giProbeWork.entries[activeLinear].scheduling;
+    if((work.w&GI_WORK_DEFERRED)!=0u)return;
+    uint directionCount=GI_WorkRayCount(activeLinear);
+    if(localRay>=directionCount)return;
 #ifdef GI_WORLD_ENABLED
     float worldTransmission = float(rayRadiance.radiance[resultIndex].w);
     if (hitPositionInfoBuffer.hitDistance[resultIndex] < -1.5) { rayRadiance.radiance[resultIndex] = f16vec4(0); return; }
 #endif
-    // 几何射线不执行材质照明或 DDGI 二次查询。
-    if (localRay < GI_FixedRayCount(raysPerUpdate))
-    { rayRadiance.radiance[resultIndex] = f16vec4(0.0); return; }
-    uvec4 work = giProbeWork.entries[activeLinear].scheduling;
-    ivec3 probeIndex = GI_WorkProbeCoordinate(work.x, probeCounts);
     vec3 volumeSize = vec3(probeCounts) * giDispatch.gridParams.xyz;
     vec3 volumeMin = giDispatch.regionParams.xyz - volumeSize * 0.5;
-    GIProbeRayDirectionContext context = GI_BuildProbeRayDirectionContext(probeIndex, probeCounts, raysPerUpdate, work.z);
-    bool fixedRay;
-    vec3 rayDirection = GI_ProbeRayDirectionPrepared(context, localRay, fixedRay);
+    vec3 rayDirection = GI_ProbeRayDirection(localRay, directionCount);
     float hitT = hitPositionInfoBuffer.hitDistance[resultIndex];
     vec3 origin = GI_LayoutProbePosition(giProbeWork.header.z, work.x, probeCounts, volumeMin, giDispatch.gridParams.xyz) +
         giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[work.x].relocationAndConfidence.xyz;
     vec4 hitPos = vec4(origin + rayDirection * max(hitT, 0.0), hitT < 0.0 ? 0.0 : 1.0);
-    // 动态射线保留原有背面翻转法线后的材质照明，几何固定射线才跳过照明。
+    // 每个八面体方向同时提供几何与光照，没有额外的几何专用射线。
         vec3 newRadiance;
+        float transportCoverage=1.0;
         if (hitPos.w < 0.5)
         {
-            newRadiance = SampleSkyRadiance(environmentMap, rayDirection);
+            vec4 propagated;
+            bool inside=GI_SampleFiniteMissRadiance(origin+rayDirection*giDispatch.traceParams.x,rayDirection,propagated);
+            newRadiance=inside?propagated.rgb:SampleSkyRadiance(environmentMap,rayDirection);
+            transportCoverage=inside?propagated.a:1.0;
+        }
+        else if(GI_ProbeClosedBackface(float(hitNormalInfoBuffer.hitNormal[resultIndex].w)))
+        {
+            // 封闭背面不向外辐射；沿途植被的散射仍在下方独立计算，不能一并丢弃。
+            newRadiance=vec3(0);
         }
         else
         {
@@ -106,8 +124,8 @@ void main()
             vec3 directDiffuse = vec3(0.0);
             // Hit geometry is transient: direct lighting must be evaluated for
             // this ray, not recovered from a prior frame's unrelated surface.
-            // 动态球面射线的等效角足迹投射到命中距离，避免离屏纹理随相机改变。
-            float footprintMeters = hitT * sqrt(4.0 * PI / float(max(raysPerUpdate - GI_FixedRayCount(raysPerUpdate), 1u)));
+            // 八面体 texel 的立体角不同；命中足迹使用当前方向实际覆盖的立体角。
+            float footprintMeters = hitT * sqrt(GI_ProbeRaySolidAngle(localRay, directionCount));
             uint primaryFailure=CalculateDirectDiffuse(hitPos.xyz, hitNormal, footprintMeters, rectLightEmissive, shadowMap, punctualShadowMap,
                 albedoRoughness, directDiffuse);
 #ifdef GI_WORLD_ENABLED
@@ -139,14 +157,14 @@ void main()
         }
 
 		// A single extreme emissive/sky/direct sample must never contaminate a
-		// probe tile for its entire temporal history.
+		// probe tile or contaminate subsequent transport.
 #ifdef GI_WORLD_ENABLED
         vec3 primary=GIWorldCompositeRadiance(newRadiance,worldTransmission,vec3(0),giDispatch.lightingParams.y);
         vec3 scatteredRadiance=vec3(0);
-        vec4 scatter=gwScatterEvents[GIWorldScatterAddress(giProbeWork.header.z,resultIndex)];
+        vec4 scatter=gwScatterEvents[resultIndex];
         if(scatter.w>=0.0 && any(greaterThan(scatter.rgb,vec3(0))))
         {
-            uint seed=GI_HashCombine(GI_HashCombine(work.x,giProbeWork.header.z),GI_HashCombine(localRay,work.z));
+            uint seed=GI_HashCombine(GI_ProbeOriginSeed(origin),localRay);
             vec3 position=origin+rayDirection*scatter.w;
             vec3 sun=max(uDirectionLight.color.rgb*uDirectionLight.intensity,vec3(0));
             bool hasSun=any(greaterThan(sun,vec3(0)));
@@ -179,11 +197,11 @@ void main()
             scatteredRadiance=GIWorldSparseScatterRadiance(scatter.rgb,incomingRadiance,visibility,sourceProbability,giDispatch.lightingParams.y);
         }
         // 保持原来逐射线总辐射的上限；分量在图集积分后合成，避免未知散射冻结主光照。
-        gwScatterEvents[GIWorldScatterAddress(giProbeWork.header.z,resultIndex)]=
+        gwScatterEvents[resultIndex]=
             vec4(min(scatteredRadiance,max(vec3(65504.0)-primary,vec3(0))),0);
         newRadiance=primary;
 #else
         newRadiance = min(max(newRadiance, vec3(0.0)), vec3(giDispatch.lightingParams.y));
 #endif
-		rayRadiance.radiance[resultIndex] = f16vec4(newRadiance, 1.0);
+		rayRadiance.radiance[resultIndex] = f16vec4(newRadiance, transportCoverage);
 }

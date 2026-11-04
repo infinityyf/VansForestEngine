@@ -38,6 +38,14 @@ namespace VansGraphics
 		VkDescriptorImageInfo GetResultDescriptor();
 		VkDescriptorImageInfo GetDepthDescriptor();
 		VkDescriptorImageInfo GetOpticalDepthDescriptor();
+		struct SamplingResources
+		{
+			VkDescriptorBufferInfo parameters{};
+			VkDescriptorImageInfo mainNoise{};
+			VkDescriptorImageInfo detailNoise{};
+            std::array<VkImage,2> noiseImages{};
+		};
+		SamplingResources GetSamplingResources(std::uint32_t slot);
 		struct ViewResourceImages
 		{
 			VkImage radiance = VK_NULL_HANDLE;

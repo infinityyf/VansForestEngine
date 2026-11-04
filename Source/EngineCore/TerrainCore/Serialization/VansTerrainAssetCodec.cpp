@@ -94,6 +94,7 @@ bool VansTerrainAssetCodec::DecodeDefinition(
 	if (!ReadNumber(root, "terrainSize", settings.terrainSize) ||
 		!ReadNumber(root, "maxHeight", settings.maxHeight) ||
 		!ReadNumber(root, "heightOffset", settings.heightOffset) ||
+		!ReadNumber(root, "ambientOcclusionFloor", settings.ambientOcclusionFloor) ||
 		!ReadNumber(*lod, "baseDistance", settings.lodBaseDistance) ||
 		!ReadNumber(*lod, "rangeRatio", settings.lodRangeRatio) ||
 		!ReadNumber(*lod, "morphStartRatio", settings.morphStartRatio) ||
@@ -181,6 +182,7 @@ bool VansTerrainAssetCodec::EncodeDefinition(
 		{ "terrainSize", VansSerializedValue::Float(settings.terrainSize) },
 		{ "maxHeight", VansSerializedValue::Float(settings.maxHeight) },
 		{ "heightOffset", VansSerializedValue::Float(settings.heightOffset) },
+		{ "ambientOcclusionFloor", VansSerializedValue::Float(settings.ambientOcclusionFloor) },
 		{ "lod", VansSerializedValue::Object({
 			{ "baseDistance", VansSerializedValue::Float(settings.lodBaseDistance) },
 			{ "rangeRatio", VansSerializedValue::Float(settings.lodRangeRatio) },

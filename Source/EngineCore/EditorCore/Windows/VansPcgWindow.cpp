@@ -1,4 +1,6 @@
+#include "../VansEditorWidgets.h"
 #include "VansPcgWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IAssetEditorAPI.h"
 #include "../../EngineAPILayer/Public/IPcgEditorAPI.h"
@@ -45,7 +47,7 @@ void VansPcgWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api)
 			if (m_Category!=category) {report(pcgAPI.SelectPcgBrushTarget({},false));pcgAPI.SelectPcgSpline({},{},false);m_Category=category;}
 			ShowLayerActions(pcgAPI,assetAPI,snapshot,category);
 			auto brush=pcgAPI.GetPcgBrushSnapshot();
-            if (ImGui::BeginTable("PlantLayers",2,ImGuiTableFlags_Resizable|ImGuiTableFlags_BordersInnerV))
+            if (ImGui::BeginTable("PlantLayers",2,ImGuiTableFlags_Resizable|(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
             {
                 ImGui::TableSetupColumn("Layers",ImGuiTableColumnFlags_WidthFixed,200);
                 ImGui::TableSetupColumn("Configuration",ImGuiTableColumnFlags_WidthStretch);
@@ -81,7 +83,7 @@ void VansPcgWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api)
                     ImGui::Text("Fixed: %zu  Added: %zu",layer.fixedCount,layer.addedCount);
                     ImGui::Text("Bounds: %.2f, %.2f to %.2f, %.2f",layer.boundsMin[0],layer.boundsMin[1],layer.boundsMax[0],layer.boundsMax[1]);
 					ShowConfiguration(pcgAPI,assetAPI,layer);
-                    ImGui::Separator();
+                    VansGraphics::VansEditorWidgets::TaskSpacing();
                     const auto chooseMask=[&](const char* label,const std::string& guid) {
                         if (guid.empty()) return;
                         if (ImGui::RadioButton(label,brush.target.maskGuid==guid))

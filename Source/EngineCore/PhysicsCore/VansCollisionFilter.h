@@ -16,6 +16,7 @@ public:
 		Trigger = 1u << 0u,
 		RagdollSelfCollision = 1u << 1u,
 		RagdollSelectiveCollision = 1u << 2u,
+		SecondaryMotionProxy = 1u << 3u,
 	};
 
 	static bool Build(

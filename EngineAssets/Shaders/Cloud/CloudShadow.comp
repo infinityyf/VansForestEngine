@@ -5,25 +5,7 @@
 #include "../Atmosphere/AtmosphereCommon.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout(set = 1, binding = 2) uniform CloudParamsUBO
-{
-    float planetBottomRadius; float cloudMinHeight; float cloudMaxHeight; float density;
-    float coverage; float sunBrightness; float atmosphereShadowStrength; float mainTileMeters;
-    float detailTileMeters; float mainHeightScale; float detailHeightScale; float thresholdLowCoverage;
-    float thresholdHighCoverage; float densityRemapLow; float densityRemapHigh; float mainErosionStrength;
-    float detailErosionStrength; float edgeErosionStrength; float verticalShapePower; float detailErosionLow;
-    float detailErosionHigh; float detailEdgeStrength; float _opticalPadding; float sigmaTRef;
-    float viewAbsorption; float lightAbsorption; float singleScatteringAlbedo; float forwardEccentricity;
-    float backwardEccentricity; float msAttenuation; float msContribution; float msEccentricity;
-    float scatteringTintR; float scatteringTintG; float scatteringTintB; float scatterSourceODScale;
-    float scatterSourceCurvePow; float aoUpwardScale; float ambientBottomStrength; float ambientTopStrength;
-    float ambientDuskWarmth; float boundaryConfidence; float boundaryWrap; float phiFwdIntensity;
-    float phiFwdDepthPow; float phiFwdDepthBias; float phiFwdMSBuildScale; float phiFwdCompress;
-    float phiFwdMaxDistance; float phiFwdConeRatio; float phiFwdMinStep; float lightStepCount;
-    float boundaryGradientStep; float boundaryGradientStrength; float shadingDebugMode; float _cloudPadding;
-    vec4 shadowClipmapParameters;
-	vec4 shadowRayMarchParameters;
-} uCloud;
+#include "../Common/CloudParameters.glsl"
 layout(set = 1, binding = 3) uniform sampler3D cloudMainNoise;
 layout(set = 1, binding = 4) uniform sampler3D cloudDetailNoise;
 layout(set = 1, binding = 5, rgba16f) uniform writeonly image2DArray cloudShadowOutput;

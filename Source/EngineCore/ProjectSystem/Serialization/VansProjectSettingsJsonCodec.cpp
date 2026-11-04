@@ -111,6 +111,34 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 			settings.upscalerSettings, error))
 			return false;
 
+		settings.transparencySettings = {};
+		if (root.contains("transparency"))
+		{
+			const auto& transparency = root.at("transparency");
+			if (!transparency.is_object() || !transparency.contains("enabled") || !transparency.at("enabled").is_boolean())
+			{
+				error = "transparency requires a boolean enabled field";
+				return false;
+			}
+			settings.transparencySettings.enabled = transparency.at("enabled").get<bool>();
+			for (const auto& field : transparency.items())
+				if (field.key() != "enabled" && field.key() != "captureBudgetMiB")
+				{
+					error = "Unknown transparency field: " + field.key();
+					return false;
+				}
+			if (transparency.contains("captureBudgetMiB"))
+			{
+				const auto& budget = transparency.at("captureBudgetMiB");
+				if ((!budget.is_number_unsigned() && !budget.is_number_integer()) ||
+					budget.get<std::uint64_t>() == 0u || budget.get<std::uint64_t>() > UINT32_MAX)
+				{
+					error = "transparency.captureBudgetMiB must be a positive 32-bit integer";
+					return false;
+				}
+				settings.transparencySettings.captureBudgetMiB = budget.get<std::uint32_t>();
+			}
+		}
 		if (root.contains("outputResolution"))
 		{
 			if (!root["outputResolution"].is_object())
@@ -293,6 +321,8 @@ nlohmann::json VansProjectSettingsJsonCodec::EncodeRenderSettings(
 {
 	nlohmann::json root;
 	root["schemaVersion"] = 2;
+	root["transparency"] = {{"enabled", settings.transparencySettings.enabled},
+		{"captureBudgetMiB", settings.transparencySettings.captureBudgetMiB}};
 	root["projectRenderPasses"] = nlohmann::json::array();
 	for (const auto& guid : settings.projectRenderPasses)
 		root["projectRenderPasses"].push_back({ { "guid", guid.ToString() } });
@@ -383,19 +413,19 @@ bool VansProjectSettingsJsonCodec::DecodePhysicsSettings(
 			|| !root.at("simulation").at("fixedTimeStep").is_number()
 			|| !root.at("simulation").contains("maximumSubsteps")
 			|| !root.at("simulation").at("maximumSubsteps").is_number_integer()
-			|| !root.at("simulation").contains("clothFrameTime")
-			|| !root.at("simulation").at("clothFrameTime").is_number()
-			|| !root.at("simulation").contains("clothSubsteps")
-			|| !root.at("simulation").at("clothSubsteps").is_number_integer()
+			|| !root.at("simulation").contains("clothFixedTimeStep")
+			|| !root.at("simulation").at("clothFixedTimeStep").is_number()
+			|| !root.at("simulation").contains("clothMaximumSteps")
+			|| !root.at("simulation").at("clothMaximumSteps").is_number_integer()
 			|| !root.contains("queryProfiles") || !root.at("queryProfiles").is_object())
 		{
-			error = "Physics settings require simulation { fixedTimeStep, maximumSubsteps, clothFrameTime, clothSubsteps } and queryProfiles";
+			error = "Physics settings require simulation { fixedTimeStep, maximumSubsteps, clothFixedTimeStep, clothMaximumSteps } and queryProfiles";
 			return false;
 		}
 		const auto& simulation = root.at("simulation");
 		for (const auto& item : simulation.items())
 			if (item.key() != "fixedTimeStep" && item.key() != "maximumSubsteps" &&
-				item.key() != "clothFrameTime" && item.key() != "clothSubsteps")
+				item.key() != "clothFixedTimeStep" && item.key() != "clothMaximumSteps")
 			{
 				error = "Physics simulation settings contain unknown field '" + item.key() + "'";
 				return false;
@@ -410,19 +440,19 @@ bool VansProjectSettingsJsonCodec::DecodePhysicsSettings(
 			return false;
 		}
 		settings.timing.maximumSubsteps = static_cast<std::uint32_t>(maximumSubsteps);
-		settings.timing.clothFrameTime = simulation.at("clothFrameTime").get<float>();
-		const std::int64_t clothSubsteps = simulation.at("clothSubsteps").get<std::int64_t>();
-		if (clothSubsteps <= 0 || clothSubsteps > static_cast<std::int64_t>(
-			VansEngine::VansPhysicsTiming::kMaximumSupportedClothSubsteps))
+		settings.timing.clothFixedTimeStep = simulation.at("clothFixedTimeStep").get<float>();
+		const std::int64_t clothMaximumSteps = simulation.at("clothMaximumSteps").get<std::int64_t>();
+		if (clothMaximumSteps <= 0 || clothMaximumSteps > static_cast<std::int64_t>(
+			VansEngine::VansPhysicsTiming::kMaximumSupportedClothSteps))
 		{
-			error = "Physics clothSubsteps must be in [1, " + std::to_string(
-				VansEngine::VansPhysicsTiming::kMaximumSupportedClothSubsteps) + "]";
+			error = "Physics clothMaximumSteps must be in [1, " + std::to_string(
+				VansEngine::VansPhysicsTiming::kMaximumSupportedClothSteps) + "]";
 			return false;
 		}
-		settings.timing.clothSubsteps = static_cast<std::uint32_t>(clothSubsteps);
+		settings.timing.clothMaximumSteps = static_cast<std::uint32_t>(clothMaximumSteps);
 		if (!settings.timing.IsValid())
 		{
-			error = "Physics fixedTimeStep and clothFrameTime must be finite and positive";
+			error = "Physics fixedTimeStep and clothFixedTimeStep must be finite and positive";
 			return false;
 		}
 		settings.queryProfiles.clear();
@@ -472,8 +502,8 @@ nlohmann::json VansProjectSettingsJsonCodec::EncodePhysicsSettings(
 	root["simulation"] = {
 		{ "fixedTimeStep", settings.timing.fixedTimeStep },
 		{ "maximumSubsteps", settings.timing.maximumSubsteps },
-		{ "clothFrameTime", settings.timing.clothFrameTime },
-		{ "clothSubsteps", settings.timing.clothSubsteps }
+		{ "clothFixedTimeStep", settings.timing.clothFixedTimeStep },
+		{ "clothMaximumSteps", settings.timing.clothMaximumSteps }
 	};
 	root["queryProfiles"] = nlohmann::json::object();
 	for (const auto& [name, layers] : settings.queryProfiles)

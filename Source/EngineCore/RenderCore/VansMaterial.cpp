@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_set>
@@ -715,7 +716,20 @@ void VansGraphics::VansMaterialManager::ClearRuntimeMaterialInstances()
 
 bool VansGraphics::VansMaterialManager::RegisterRuntimeRenderTexture(const std::string& name, VansTexture* texture, bool replaceExisting)
 {
-	return m_RuntimeRenderTextureManager.Add(name, texture, replaceExisting);
+	const bool registered = m_RuntimeRenderTextureManager.Add(name, texture, replaceExisting);
+	static const bool profileResourceIdentities = []
+	{
+		const char* value = std::getenv("FORESTENGINE_RENDER_RESOURCE_PROFILE");
+		return value && value[0] == '1' && value[1] == '\0';
+	}();
+	// 仅在注册时输出真实资源身份，关联外部验证器的 VkImage 告警；默认关闭。
+	if (registered && profileResourceIdentities && texture && texture->GetImage().GetImage() != VK_NULL_HANDLE)
+	{
+		auto& image = texture->GetImage();
+		VANS_LOG("[RenderResourceIdentity] name='" << name << "' image=" << image.GetImage()
+			<< " view=" << image.GetImageView() << " trackedLayout=" << image.GetImageLayout());
+	}
+	return registered;
 }
 
 VansTexture* VansGraphics::VansMaterialManager::GetRuntimeRenderTexture(const std::string& name) const
@@ -723,19 +737,9 @@ VansTexture* VansGraphics::VansMaterialManager::GetRuntimeRenderTexture(const st
 	return m_RuntimeRenderTextureManager.Get(name);
 }
 
-bool VansGraphics::VansMaterialManager::HasRuntimeRenderTexture(const std::string& name) const
-{
-	return m_RuntimeRenderTextureManager.Has(name);
-}
-
 bool VansGraphics::VansMaterialManager::RemoveRuntimeRenderTexture(const std::string& name)
 {
 	return m_RuntimeRenderTextureManager.Remove(name);
-}
-
-bool VansGraphics::VansMaterialManager::UnregisterRuntimeRenderTexture(const std::string& name)
-{
-	return m_RuntimeRenderTextureManager.Unregister(name);
 }
 
 void VansGraphics::VansMaterialManager::ClearRuntimeRenderTextures()
@@ -1894,7 +1898,7 @@ bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(
         float scalar;
         bool boolean;
         std::string text;
-        if (key == "doubleSided" && ReadMaterialBool(value, boolean))
+        if ((key == "doubleSided" || key == "gpuSkinning") && ReadMaterialBool(value, boolean))
             input = Vans::VansSerializedValue::Bool(boolean);
         else if (key == "alphaMode" && ReadMaterialString(value, text))
             input = Vans::VansSerializedValue::String(text);
@@ -2023,23 +2027,6 @@ bool VansGraphics::VansClothMaterial::RefreshClothTextureDescriptors()
     manager->CommitDescriptorUpdates();
     return true;
 }
-
-//void VansGraphics::VansMaterial::CreatePBRMaterialDataBuffer(VkDevice& logic_device)
-//{
-//	VkDeviceSize bufferSize = sizeof(m_BasePBRParam);
-//	m_BasePBRDataBuffer.CreatVulkanBuffer(
-//		logic_device, bufferSize, VK_FORMAT_R32_SFLOAT,
-//		VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
-//		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-//	);
-//}
-//
-//void VansGraphics::VansMaterial::UpdatePBRUniformData()
-//{
-//	uint32_t offset = 0;
-//	uint32_t size = sizeof(VansBasePBRParam);
-//	m_BasePBRDataBuffer.SetBufferData(&m_BasePBRParam, offset, size);
-//}
 
 void VansGraphics::VansTransparentMaterial::CreateTransparentDescriptorLayout(const std::vector<VkDescriptorSetLayoutBinding>& bindings)
 {

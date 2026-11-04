@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyScreenRay.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyProjectiveRay.glsl"
+layout(local_size_x=64) in;
+struct Input {vec4 uv;vec4 origin;vec4 direction;};
+struct Output {uvec4 visits;vec4 clipping;};
+layout(std430,set=0,binding=0) readonly buffer Inputs {Input inputs[];};
+layout(std430,set=0,binding=1) writeonly buffer Outputs {Output outputs[];};
+layout(push_constant) uniform Params {uint count;} params;
+void main()
+{
+    uint i=gl_GlobalInvocationID.x;if(i>=params.count)return;
+    Input v=inputs[i];Output o;
+    TransparencyScreenRay ray=TransparencyBeginScreenRay(v.uv.xy,v.uv.zw,ivec2(16,8));
+    uint hash=2166136261u,count=0u;
+    while(ray.valid)
+    {
+        hash=(hash^uint(ray.pixel.y*16+ray.pixel.x))*16777619u;++count;
+        if(count>25u){hash=0u;break;}
+        TransparencyAdvanceScreenRay(ray);
+    }
+    float a=100.0/99.9,b=-0.1*a;
+    vec4 clipOrigin=vec4(v.origin.xy,-a*v.origin.z+b,-v.origin.z);
+    vec4 clipDirection=vec4(v.direction.xy,-a*v.direction.z,-v.direction.z);
+    float minimumDistance=v.origin.w,maximumDistance=v.direction.w;
+    bool clipped=TransparencyClipProjectiveRay(clipOrigin,clipDirection,minimumDistance,maximumDistance);
+    o.clipping=vec4(minimumDistance,maximumDistance,clipped?1.0:0.0,0.0);
+    o.visits=uvec4(count,hash,0u,0u);outputs[i]=o;
+}

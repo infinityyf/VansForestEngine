@@ -1,0 +1,70 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyRecords.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyHairTransport.glsl"
+
+layout(local_size_x = 64) in;
+struct CaseInput
+{
+    vec4 surfaceC;
+    vec4 surfaceT;
+    vec4 nearS;
+    vec4 nearTau;
+    vec4 farS;
+    vec4 farTau;
+    vec4 background;
+    uvec4 keyArgs;
+};
+struct CaseOutput
+{
+    vec4 applied;
+    vec4 cameraFactored;
+    vec4 segmentS;
+    vec4 segmentT;
+    uvec4 statusAndKey;
+    VansTransparencySurfaceRecordGPU record;
+    vec4 hairApplied;
+    vec4 rainFactored;
+    vec4 hairLocalApplied;
+};
+layout(std430, set=0, binding=0) readonly buffer Inputs { CaseInput inputs[]; };
+layout(std430, set=0, binding=1) writeonly buffer Outputs { CaseOutput outputs[]; };
+layout(push_constant) uniform Params { uint count; } params;
+
+// 测试域的两个有序表面插入原三个 march cell；实际查询列表/过滤尚未接线。
+// 调用生产 cell 积分核，源项分开累计，表面 C 不乘散射比例/入射权重/volumeStrength。
+
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.count) return;
+    CaseInput inputValue = inputs[index];
+    TransparencyTransport surface = TransparencyTransport(inputValue.surfaceC.rgb, inputValue.surfaceT.rgb);
+    TransparencyTransport prefix = TransparencyTransport(inputValue.nearS.rgb, exp(-inputValue.nearTau.rgb));
+    TransparencyTransport backgroundMedia = TransparencyTransport(inputValue.farS.rgb, exp(-inputValue.farTau.rgb));
+    CaseOutput result;
+    result.applied = vec4(TransparencyApply(surface, inputValue.background.rgb), 0.0);
+    result.cameraFactored = vec4(TransparencyApply(TransparencySurfaceInCameraSpace(surface, prefix, inputValue.keyArgs.z),
+        TransparencyApply(backgroundMedia, inputValue.background.rgb)), 0.0);
+    TransparencyTransport segment;
+    uint status = TransparencyExtractMediaSegment(inputValue.nearS.rgb, inputValue.nearTau.rgb,
+        inputValue.farS.rgb, inputValue.farTau.rgb, segment);
+    result.segmentS = vec4(segment.radiance, 0.0);
+    result.segmentT = vec4(segment.transmittance, 0.0);
+    uvec2 key;
+    bool validKey = TransparencyMakeDepthKey(uintBitsToFloat(inputValue.keyArgs.x), inputValue.keyArgs.y, key);
+    bool packed = TransparencyPackSurface(key, inputValue.keyArgs.z, index,
+        surface, inputValue.surfaceC.a, inputValue.surfaceT.a, vec2(0.25, -0.125), inputValue.background.w, 1u, result.record);
+    result.statusAndKey = uvec4(status, validKey ? 1u : 0u, packed ? 1u : 0u, 0u);
+    TransparencyTransport hair = TransparencyHairMeanTransport(vec4(inputValue.farS.rgb,inputValue.surfaceC.w),inputValue.nearTau.w);
+    result.hairApplied = vec4(TransparencyApply(hair,inputValue.background.rgb),hair.transmittance.x);
+    VansTransparencySurfaceRecordGPU hairRecord = result.record;
+    hairRecord.kindAndFlags = VANS_TRANSPARENCY_KIND_HAIR;
+    hairRecord.payloadIndex = floatBitsToUint(inputValue.nearTau.w);
+    TransparencyTransport localHair = TransparencyEvaluateHairInLocalSpace(hairRecord);
+    result.hairLocalApplied = vec4(TransparencyApply(localHair,inputValue.background.rgb),localHair.transmittance.x);
+    result.rainFactored=vec4(TransparencyApply(TransparencySurfaceInCameraSpace(surface,
+        TransparencyTransport(inputValue.farS.rgb,vec3(inputValue.farTau.w)),0u),inputValue.background.rgb),0.0);
+    outputs[index] = result;
+}

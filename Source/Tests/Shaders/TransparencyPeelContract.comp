@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySurfaceResolve.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyHairTransport.glsl"
+layout(local_size_x=1, local_size_y=1) in;
+layout(push_constant) uniform Params { uint resolveStateOffset; };
+struct PixelResult { vec4 color; uvec4 flags; uvec4 tokens; };
+layout(std430, set=0, binding=0) writeonly buffer Results { PixelResult results[]; };
+
+TransparencyTransport TransparencyQuerySurfacePrefix(vec2 uv, VansTransparencySurfaceRecordGPU surface,uint phase)
+{
+    float distance = uintBitsToFloat(surface.rayDistanceBits);
+    vec3 transmittance = exp(-distance * vec3(0.01, 0.03, 0.05));
+    return TransparencyTransport(vec3(0.03, 0.01, 0.02) * (vec3(1.0)-transmittance), transmittance);
+}
+TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU surface,vec2 uv,uint phase,uint querySource,TransparencyTransport prefix,out bool nativeAlpha)
+{
+    if((surface.kindAndFlags&VANS_TRANSPARENCY_KIND_MASK)==VANS_TRANSPARENCY_KIND_HAIR)
+    { nativeAlpha=true;return TransparencyHairMeanTransport(vec4(0.03,0.01,0.02,1.0),uintBitsToFloat(surface.payloadIndex)); }
+    nativeAlpha=all(equal(TransparencyUnpackSurface(surface).transmittance,vec3(1.0-unpackHalf2x16(surface.transmittanceBAndBlendAlpha).y)));
+    return TransparencyUnpackSurface(surface);
+}
+void main()
+{
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= transparencyFrame.width || pixel.y >= transparencyFrame.height) return;
+    TransparencyRetainedRange range = TransparencyGetRetainedRange(pixel);
+    bool writeColor;
+    vec4 value = TransparencyResolveSurfacePixel(pixel, (vec2(pixel)+0.5)/vec2(transparencyFrame.width, transparencyFrame.height),
+        vec4(0.2, 0.3, 0.4, 0.6), writeColor,VANS_TRANSPARENCY_RESOLVE_SURFACES,VANS_TRANSPARENCY_QUERY_STORED_SUFFIX,resolveStateOffset);
+    uvec4 tokens = uvec4(VANS_TRANSPARENCY_EMPTY_KEY);
+    for (uint i=0u; i<range.frontCount; ++i) tokens[i] = TransparencyReadRetainedSurface(range, i).stableToken;
+    uint index = (transparencyFrame.peelIndex*transparencyFrame.height+pixel.y)*transparencyFrame.width+pixel.x;
+    results[index] = PixelResult(value, uvec4(range.frontCount, writeColor ? 1u : 0u, transparencyFrame.peelIndex, range.status), tokens);
+}

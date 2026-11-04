@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../Public/EngineDTOs.h"
+#include "../Public/AssetAuthoringDTOs.h"
 
 #include <cstddef>
 #include <cstdint>

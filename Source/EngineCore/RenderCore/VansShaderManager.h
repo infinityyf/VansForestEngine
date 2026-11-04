@@ -9,8 +9,10 @@
 #include "VansMaterial.h"
 
 #include <functional>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -90,6 +92,8 @@ namespace VansGraphics
         const VansPipelineProgramDesc* FindPipelineDesc(const std::string& shaderName) const;
         VansShader* FindShader(const std::string& shaderName) const;
         VansGraphicsShader* FindGraphicsShader(const std::string& shaderName) const;
+        bool MatchesRegisteredVertexProgram(const VansShader& shader,
+            std::initializer_list<const char*> referenceNames) const;
         VansComputeShader* FindComputeShader(const std::string& shaderName) const;
         VansRayTracingShader* FindRayTracingShader(const std::string& shaderName) const;
 
@@ -104,6 +108,8 @@ namespace VansGraphics
 			std::string& error);
 
         void ForEachShader(const std::function<void(const VansShaderRecord&)>& fn) const;
+        // 注册/源元数据的变更事实；纯 SPIR-V 替换不会改变源依赖关系。
+        std::uint64_t GetSourceRegistryRevision() const { return m_SourceRegistryRevision.load(std::memory_order_acquire); }
         std::vector<VansShader*> GetLoadedShaderAssets() const;
 		bool ExportCookedShaderArtifacts(const std::string& destinationRoot, std::string& error) const;
         bool ConfigureGraphicsShader(VansGraphicsShader& shader, const std::string& shaderName, const std::string& fullPath) const;
@@ -123,6 +129,7 @@ namespace VansGraphics
         void ApplyGraphicsState(VansGraphicsShader& shader, const VansPipelineProgramDesc& desc) const;
 
         std::unordered_map<std::string, VansShaderRecord> m_Shaders;
+        std::atomic<std::uint64_t> m_SourceRegistryRevision{1};
         std::unordered_map<int, std::unordered_map<std::string, std::string>> m_MaterialPasses;
 
         static const std::unordered_map<std::string, std::string> s_EmptyPassMap;

@@ -76,7 +76,19 @@ std::vector<VansAssetGuid> VansPlantTypeAsset::Dependencies() const
 		if (part.mesh.IsValid()) result.push_back(part.mesh);
 		if (part.material.IsValid()) result.push_back(part.material);
 	}
+    for (const auto& variant:variants) if(variant.billboard) {
+        result.push_back(variant.billboard->model);result.push_back(variant.billboard->material);
+        result.push_back(variant.billboard->visibilityPositive);result.push_back(variant.billboard->visibilityNegative);
+    }
     for (const auto& variant:variants) for(const auto& level:variant.lod.levels) for(const auto& part:level.parts) {
+        if(part.model.IsValid())result.push_back(part.model);
+        if(part.material.IsValid())result.push_back(part.material);
+    }
+    for(const auto& variant:variants)for(const auto& level:variant.shadowProxy.levels)for(const auto& part:level.parts) {
+        if(part.model.IsValid())result.push_back(part.model);
+        if(part.material.IsValid())result.push_back(part.material);
+    }
+    for(const auto& variant:variants)for(const auto& level:variant.giProxy.levels)for(const auto& part:level.parts) {
         if(part.model.IsValid())result.push_back(part.model);
         if(part.material.IsValid())result.push_back(part.material);
     }
@@ -95,11 +107,12 @@ std::vector<std::string> ValidatePlantTypeAsset(const VansPlantTypeAsset& asset,
 		errors.push_back("Plant category is invalid");
 	if (requireReady && asset.name.empty()) errors.push_back("Plant name is required");
 	finiteNonnegative(asset.render.cullDistance, "render.cullDistance");
+    finiteNonnegative(asset.render.maximumRenderDistance,"render.maximumRenderDistance");
 	finiteNonnegative(asset.render.hizBias, "render.hizBias");
 	if (asset.render.cullingEnabled && asset.render.cullDistance <= 0)
 		errors.push_back("Enabled plant culling requires a positive distance");
     if(asset.category==VansPlantCategory::Tree) {
-            if(!ValidLodDistances(asset.render.lodDistances)||!std::isfinite(asset.render.lodHysteresis)||
+            if(asset.render.lodDistances.size()!=2||!ValidLodDistances(asset.render.lodDistances)||!std::isfinite(asset.render.lodHysteresis)||
                 asset.render.lodHysteresis<0||asset.render.lodHysteresis>.3f)
                 errors.push_back("Tree render has invalid LOD distances or hysteresis");
     }
@@ -136,28 +149,48 @@ std::vector<std::string> ValidatePlantTypeAsset(const VansPlantTypeAsset& asset,
 			if (requireReady && (variant.bladeWidth <= 0 || variant.parts.size() != 1))
 				errors.push_back(label + " requires a blade width and exactly one material part");
 		}
-        if(asset.category==VansPlantCategory::Tree) {
+        if(asset.category==VansPlantCategory::Tree||variant.geometry==VansPlantGeometry::Mesh) {
+            const auto expected=asset.category==VansPlantCategory::Tree?1u:2u;
             const auto& settings=variant.lodSettings;
-            if(!ValidLodRatios(settings.ratios)||settings.ratios.size()!=asset.render.lodDistances.size()||
+            if(!ValidLodRatios(settings.ratios)||settings.ratios.size()!=expected||
                 !std::isfinite(settings.maximumError)||settings.maximumError<=0||settings.maximumError>.25f)
                 errors.push_back(label+" has invalid LOD build settings");
-            VansPlantTreeRuntimeBounds runtimeBounds;
-            std::string boundsError;
-            if((requireReady && variant.geometry==VansPlantGeometry::Mesh) || !variant.lod.levels.empty())
-                if(!ResolvePlantTreeRuntimeBounds(variant,runtimeBounds,boundsError))
-                    errors.push_back(label+" "+boundsError);
-            if(!variant.lod.levels.empty()) {
-                if(variant.lod.levels.size()!=settings.ratios.size()||variant.lod.buildKey.empty())
-                    errors.push_back(label+" has incomplete LOD resources");
-                for(const auto& level:variant.lod.levels) {
-                    if(level.parts.size()!=variant.parts.size())errors.push_back(label+" LOD parts do not match source parts");
+            const auto validateLod=[&](const VansModelLodAsset& lod,size_t count,const std::string& purpose) {
+                const bool required=requireReady&&variant.geometry==VansPlantGeometry::Mesh;
+                if(lod.levels.empty()) {if(required)errors.push_back(label+" requires baked "+purpose);return;}
+                if(lod.levels.size()!=count||lod.buildKey.empty())errors.push_back(label+" has incomplete "+purpose);
+                if(!std::all_of(lod.centerRadius.begin(),lod.centerRadius.end(),[](float v){return std::isfinite(v);})||lod.centerRadius[3]<=0)
+                    errors.push_back(label+" has invalid "+purpose+" bounds");
+                if(required && (!std::all_of(lod.sourceBounds.begin(),lod.sourceBounds.end(),[](float v){return std::isfinite(v);})||
+                    lod.sourceBounds[3]<lod.sourceBounds[0]||lod.sourceBounds[4]<lod.sourceBounds[1]||lod.sourceBounds[5]<lod.sourceBounds[2]||
+                    !std::isfinite(lod.rootRadiusXZ)||lod.rootRadiusXZ<=0))
+                    errors.push_back(label+" has invalid "+purpose+" source dimensions");
+                for(const auto& level:lod.levels) {
+                    if(level.parts.size()!=variant.parts.size())errors.push_back(label+" "+purpose+" parts do not match source parts");
                     std::unordered_set<uint32_t> sources;
-                    for(const auto& part:level.parts) if(!part.model.IsValid()||!part.material.IsValid()||part.submesh<0||part.sourcePart>=variant.parts.size()||
+                    for(const auto& part:level.parts)if(!part.model.IsValid()||!part.material.IsValid()||part.submesh< -1||part.sourcePart>=variant.parts.size()||
                         !sources.insert(part.sourcePart).second||part.triangleCount==0||!std::isfinite(part.error)||part.error<0)
-                        errors.push_back(label+" has invalid LOD part resources");
+                        errors.push_back(label+" has invalid "+purpose+" part resources");
+                }
+            };
+            validateLod(variant.lod,expected,"mesh LODs");
+            if(asset.category==VansPlantCategory::Tree) {
+                VansPlantTreeRuntimeBounds runtimeBounds;std::string boundsError;
+                if((requireReady&&variant.geometry==VansPlantGeometry::Mesh)||!variant.lod.levels.empty())
+                    if(!ResolvePlantTreeRuntimeBounds(variant,runtimeBounds,boundsError))errors.push_back(label+" "+boundsError);
+                validateLod(variant.shadowProxy,1,"static shadow proxy");
+                validateLod(variant.giProxy,1,"near GI proxy");
+                if(requireReady&&variant.geometry==VansPlantGeometry::Mesh&&!variant.billboard)errors.push_back(label+" requires a baked LOD2 billboard");
+                if(variant.billboard) {
+                    const auto& b=*variant.billboard;
+                    if(b.buildKey.empty()||!b.model.IsValid()||!b.material.IsValid()||!b.visibilityPositive.IsValid()||!b.visibilityNegative.IsValid()||b.resolution<512||b.resolution>4096||
+                        b.layout!=std::array<uint32_t,4>{8,5,8,8}||
+                        !std::all_of(b.anchorRadius.begin(),b.anchorRadius.end(),[](float v){return std::isfinite(v);})||b.anchorRadius[3]<=0)
+                        errors.push_back(label+" has invalid billboard resources or bounds");
                 }
             }
         }
+
 		std::unordered_set<std::string> partIds;
 		for (const auto& part : variant.parts)
 		{
@@ -185,13 +218,10 @@ std::vector<std::string> ValidatePlantTypeAsset(const VansPlantTypeAsset& asset,
 		for (const auto& field : std::vector<std::pair<const char*, float>>{
 			{ "bladeHeight", grass.bladeHeight }, { "leanDeviation", grass.leanDeviation },
 			{ "scatterRadiusMin", grass.scatterRadiusMin }, { "scatterRadiusMax", grass.scatterRadiusMax },
-			{ "windStrength", grass.windStrength }, { "windFrequency", grass.windFrequency },
-			{ "windSpeed", grass.windSpeed }, { "windBendMultiplier", grass.windBendMultiplier },
 			{ "stiffness", grass.stiffness }, { "damping", grass.damping }, { "softness", grass.softness },
 			{ "simulationFullDistance", grass.simulationFullDistance }, { "simulationFadeDistance", grass.simulationFadeDistance },
 			{ "subBladeLodMidDistance", grass.subBladeLodMidDistance }, { "subBladeLodFarDistance", grass.subBladeLodFarDistance } })
 			finiteNonnegative(field.second, std::string("grass.") + field.first);
-		if (!std::isfinite(grass.windDirection[0]) || !std::isfinite(grass.windDirection[1])) errors.push_back("Grass wind direction must be finite");
 		if (grass.boneCount > 64 || grass.subBladeCount == 0 || grass.subBladeCount > 32)
 			errors.push_back("Grass bone/sub-blade counts exceed supported geometry limits");
 		if (grass.scatterRadiusMax < grass.scatterRadiusMin || grass.simulationFadeDistance < grass.simulationFullDistance ||

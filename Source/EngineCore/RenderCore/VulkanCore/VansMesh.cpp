@@ -1,5 +1,7 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansMesh.h"
+#include "../../AssetCore/Importers/VansVegetationWindReader.h"
+#include <atomic>
 #include "VansVKCommandBuffer.h"
 #include "VansVKDevice.h"
 #include "../../Util/VansFileFingerprint.h"
@@ -146,8 +148,8 @@ namespace
 	}
 
 	constexpr std::array<char, 8> kMeshCacheMagic = { 'V', 'A', 'N', 'S', 'M', 'S', 'H', '\0' };
-	// v7: 导入时合并完全相同顶点，并按后变换顶点缓存重排三角形索引。
-	constexpr uint32_t kMeshCacheVersion = 7;
+	// Current cache includes the typed vegetation wind hierarchy and remapped vertex stream.
+	constexpr uint32_t kMeshCacheVersion = 8;
 	constexpr uint32_t kMeshCacheFlagMultiMesh = 1u << 0;
 	constexpr uint64_t kMeshCacheMaxVectorItems = 256ull * 1024ull * 1024ull;
 
@@ -539,6 +541,7 @@ bool VansGraphics::VansMesh::UploadRawMeshToGpu(
 	const char* context,
 	bool keepImportDataAfterUpload)
 {
+	NotifyGeometryContentChanged();
 	const char* label = context ? context : "VansMesh";
 	if (commandbuffer == nullptr || m_MeshRawData.empty() || m_MeshTriangleIndex.empty())
 	{
@@ -733,11 +736,17 @@ bool VansGraphics::VansMesh::TryLoadMeshCache(
 			!ReadVector(in, mesh.m_MeshRawData) ||
 			!ReadVector(in, mesh.m_MeshRawPositionData) ||
 			!ReadVector(in, mesh.m_MeshRawTexCoordData) ||
-			!ReadVector(in, mesh.m_MeshTriangleIndex))
+			!ReadVector(in, mesh.m_MeshTriangleIndex) ||
+            !ReadVector(in, mesh.m_VegetationWind.bones) ||
+            !ReadVector(in, mesh.m_VegetationWind.vertices) ||
+            !ReadPod(in, mesh.m_VegetationWind.maximumDisplacement))
 		{
 			return false;
 		}
 
+        std::string windError;
+        if (!Vans::ValidateVegetationWindData(mesh.m_VegetationWind, windError) ||
+            (!mesh.m_VegetationWind.Empty() && mesh.m_VegetationWind.vertices.size()!=size_t(mesh.m_VertexCount))) return false;
 		mesh.ConfigureVertexInputLayout(import_tangent);
 		if (chunk.vertexDataSize != 0 && chunk.vertexDataSize != mesh.m_VertexDataSize)
 			return false;
@@ -943,7 +952,10 @@ bool VansGraphics::VansMesh::SaveMeshCache(
 			&& WriteVector(out, mesh.m_MeshRawData)
 			&& WriteVector(out, mesh.m_MeshRawPositionData)
 			&& WriteVector(out, mesh.m_MeshRawTexCoordData)
-			&& WriteVector(out, mesh.m_MeshTriangleIndex);
+			&& WriteVector(out, mesh.m_MeshTriangleIndex)
+            && WriteVector(out, mesh.m_VegetationWind.bones)
+            && WriteVector(out, mesh.m_VegetationWind.vertices)
+            && WritePod(out, mesh.m_VegetationWind.maximumDisplacement);
 	};
 
 	if (expectMultiMesh)
@@ -1080,8 +1092,39 @@ void ProcessNode(aiNode* node, const aiScene* scene, const aiMatrix4x4& parentTr
 
 
 
+void VansGraphics::VansMesh::NotifyGeometryContentChanged()
+{
+    m_VegetationWindVertexBuffer.reset();
+    static std::atomic<std::uint64_t> next{1};
+    m_GeometryContentRevision=next.fetch_add(1,std::memory_order_relaxed);
+}
+
+std::shared_ptr<const VansVKBuffer> VansGraphics::VansMesh::CaptureVegetationWindVertexBuffer(VkDevice device)
+{
+    if(device==VK_NULL_HANDLE || device!=m_LogicalDevice)
+        throw std::runtime_error("Wind vertex buffer requires the mesh's Vulkan device");
+    if(m_VegetationWindVertexBuffer)return m_VegetationWindVertexBuffer;
+    const Vans::VansVegetationWindVertex empty;
+    const auto& wind=m_VegetationWind;
+    const size_t bytes=wind.Empty()?sizeof(empty):wind.vertices.size()*sizeof(empty);
+    if(bytes>size_t(std::numeric_limits<int>::max()))
+        throw std::runtime_error("Vegetation wind buffer exceeds upload capacity");
+    // 所有批次共享静态顶点数据；最后一个网格/在途批次释放后再销毁底层分配。
+    auto buffer=std::shared_ptr<VansVKBuffer>(new VansVKBuffer,[device](VansVKBuffer* value) mutable {
+        value->DestroyVulkanBuffer(device);
+        delete value;
+    });
+    if(!buffer->CreatVulkanBuffer(device,bytes,VK_FORMAT_R32_SFLOAT,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
+        !buffer->SetBufferData(wind.Empty()?static_cast<const void*>(&empty):wind.vertices.data(),0,bytes))
+        throw std::runtime_error("Vegetation wind vertex buffer upload failed");
+    m_VegetationWindVertexBuffer=std::move(buffer);
+    return m_VegetationWindVertexBuffer;
+}
+
 VansGraphics::VansMesh::VansMesh(bool needCPUData, bool supportRayTracing)
 {
+    NotifyGeometryContentChanged();
 	m_MeshRawPositionDataEnableCPURead = needCPUData;
 	m_SupportRayTracing = supportRayTracing;
 }
@@ -1189,6 +1232,7 @@ bool VansGraphics::VansMesh::CopyTriangleMeshData(
 
 void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue, VansVKCommandBuffer* commandbuffer, const std::string& file_name, bool import_tangent, const std::string& cachePath, bool trustCacheWithoutSource, float scaleFactor)
 {
+	NotifyGeometryContentChanged();
 	VANS_LOG("Load Mesh : " << file_name);
 	m_LogicalDevice = logic_device;
 	m_MeshRawDataCPULoaded = false;
@@ -1232,6 +1276,30 @@ void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue, Va
 
 	m_IndexCount = m_MeshTriangleIndex.size();
 
+    Vans::VansVegetationWindData sourceWind;
+    std::string windError;
+    if (!Vans::ReadVegetationWindGlb(file_name, sourceWind, windError) ||
+        (!sourceWind.Empty() && scaleFactor!=1.f)) throw std::runtime_error("Wind import: "+windError);
+    if (!sourceWind.Empty())
+    {
+        std::vector<uint32_t> ids;
+        std::function<void(const aiNode*)> collect=[&](const aiNode* node) {
+            for(unsigned m=0;m<node->mNumMeshes;++m) {
+                const auto* part=scene->mMeshes[node->mMeshes[m]];
+                if(!part->HasTextureCoords(1)) throw std::runtime_error("Wind model lost TEXCOORD_1");
+                for(unsigned v=0;v<part->mNumVertices;++v) {
+                    const auto id=part->mTextureCoords[1][v].x;
+                    if(!std::isfinite(id) || id<0 || id>=float(sourceWind.vertices.size()) || std::floor(id)!=id)
+                        throw std::runtime_error("Wind model has invalid record identity");
+                    ids.push_back(uint32_t(id));
+                }
+            }
+            for(unsigned c=0;c<node->mNumChildren;++c) collect(node->mChildren[c]);
+        };
+        collect(scene->mRootNode);
+        if(!Vans::SelectVegetationWindVertices(sourceWind,ids,m_VegetationWind,windError))
+            throw std::runtime_error(windError);
+    }
 	ConfigureVertexInputLayout(import_tangent);
 	SaveMeshCache(cachePath, file_name, import_tangent, false, scaleFactor);
 	if (!HasMeshGpuUploadTarget(logic_device, queue, commandbuffer))
@@ -1350,6 +1418,7 @@ void VansGraphics::VansMesh::InitFromRawData(
 	const std::vector<VkVertexInputAttributeDescription>& attribs,
 	const std::vector<float>& rawPositionData)
 {
+	NotifyGeometryContentChanged();
 	m_LogicalDevice = device;
 	m_VertexCount   = static_cast<int>(vertexCount);
 	m_IndexCount    = static_cast<int>(indexCount);
@@ -1362,6 +1431,7 @@ void VansGraphics::VansMesh::InitFromRawData(
 	if (!rawPositionData.empty())
 	{
 		m_MeshRawPositionData = rawPositionData;
+		// 程序化上传不保留 CPU 索引表，不借用先前导入几何的索引作为覆盖证明。
 		RebuildLocalBoundsFromRawPositions();
 	}
 	else

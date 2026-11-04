@@ -38,7 +38,7 @@ namespace VansGraphics
     struct VansGIReceiverFrameWork
     {
         uint64_t stableAnchors=0, preparedAnchors=0;
-        uint64_t maintainedRecords=0, claimedAnchors=0, publishedRecords=0;
+        uint64_t invalidatedAnchors=0;
         uint64_t biasHardwareInvocations=0, biasWorldInvocations=0;
         uint64_t visibilityHardwareInvocations=0, visibilityWorldInvocations=0;
         uint64_t clearBytes=0, historyCopyBytes=0;

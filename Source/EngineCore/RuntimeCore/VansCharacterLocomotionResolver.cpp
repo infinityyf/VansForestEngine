@@ -73,6 +73,14 @@ namespace Vans
 		SeedVelocity(velocity);
 	}
 
+	void VansCharacterLocomotionResolver::ClearIntent()
+	{
+		m_Intent = {};
+		m_FramePrepared = false;
+		m_FrameDeltaTime = 0.0f;
+		m_MotionStepper = {};
+	}
+
 	void VansCharacterLocomotionResolver::SetIntent(
 		const VansCharacterMotionIntent& intent)
 	{

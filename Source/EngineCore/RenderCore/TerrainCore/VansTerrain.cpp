@@ -41,10 +41,13 @@ namespace VansGraphics
         {
             VkDevice device = m_Device->GetLogicDevice();
             m_ParamsUBO.DestroyVulkanBuffer(device);
-            m_InstanceBuffer.DestroyVulkanBuffer(device);
-            m_TessParamsUBO.DestroyVulkanBuffer(device);
-            m_HeightDetailUBO.DestroyVulkanBuffer(device);
-            for (auto& buffer : m_InteractionUBOs) buffer.DestroyVulkanBuffer(device);
+            for (auto& frame : m_FrameResources)
+            {
+                frame.instances.DestroyVulkanBuffer(device);
+                frame.tessellationParams.DestroyVulkanBuffer(device);
+                frame.materialParams.DestroyVulkanBuffer(device);
+                frame.interactionParams.DestroyVulkanBuffer(device);
+            }
         }
 
         if (m_DescriptorSetLayout != VK_NULL_HANDLE)
@@ -80,6 +83,8 @@ namespace VansGraphics
         {
             throw std::invalid_argument("Terrain material height detail settings are invalid.");
         }
+        if (!std::isfinite(settings.ambientOcclusionFloor) || settings.ambientOcclusionFloor < 0.0f || settings.ambientOcclusionFloor > 1.0f)
+            throw std::invalid_argument("Terrain material ambient occlusion floor must be in [0,1].");
         const auto& wetness=settings.wetSurface;
         if (!std::isfinite(wetness.albedoScale) || wetness.albedoScale<0 || wetness.albedoScale>1 ||
             !std::isfinite(wetness.roughness) || wetness.roughness<0 || wetness.roughness>1 ||
@@ -139,6 +144,7 @@ namespace VansGraphics
         m_EnableHeightDetail = settings.heightDetailEnabled;
         m_HeightDetailStrength = settings.heightDetailStrength;
         m_HeightDetailFadeStart = settings.heightDetailFadeStart;
+        m_AmbientOcclusionFloor = settings.ambientOcclusionFloor;
         m_WetSurface = settings.wetSurface;
         m_Puddle = settings.puddle;
         ConfigureLodSelector();
@@ -204,7 +210,6 @@ namespace VansGraphics
             m_BasePatchMesh->m_VertexInputBindingDescriptions.end(),
             m_TerrainInstanceInputBindingDescriptions.begin(),
             m_TerrainInstanceInputBindingDescriptions.end());
-        EnsureInstanceBufferCapacity(1);
 
         TerrainParamsGPU params{};
         params.layerCountPacked.x = static_cast<int>(m_LayerCount);
@@ -224,14 +229,17 @@ namespace VansGraphics
         if (!m_TerrainShader || !m_TerrainShadowShader || !m_TerrainTessShader)
             throw std::runtime_error("One or more managed terrain shaders are unavailable.");
 
-        m_TessParamsUBO.CreatVulkanBuffer(device->GetLogicDevice(), sizeof(TerrainTessellationParamsGPU),
-            VK_FORMAT_R32_SFLOAT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        UpdateTessellationUBO();
-        m_HeightDetailUBO.CreatVulkanBuffer(device->GetLogicDevice(), sizeof(TerrainHeightDetailParamsGPU),
-            VK_FORMAT_R32_SFLOAT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        UpdateHeightDetailUBO();
+        for (auto& frame : m_FrameResources)
+        {
+            if (!frame.tessellationParams.CreatVulkanBuffer(device->GetLogicDevice(), sizeof(TerrainTessellationParamsGPU),
+                    VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
+                !frame.materialParams.CreatVulkanBuffer(device->GetLogicDevice(), sizeof(TerrainMaterialParamsGPU),
+                    VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                throw std::runtime_error("Terrain frame parameter buffer allocation failed.");
+            UpdateFrameParameters(frame);
+        }
 
         VansDescriptorSetLayoutFactory::CreateAndAllocate_Terrain(m_DescriptorSetLayout, m_DescriptorSets,
             VansCommandRecordingConfig::MaximumFramesInFlight);
@@ -243,7 +251,8 @@ namespace VansGraphics
         for (std::size_t slot=0; slot<m_DescriptorSets.size(); ++slot)
         {
         const auto set=m_DescriptorSets[slot];
-        auto& interaction=m_InteractionUBOs[slot];
+        auto& frame=m_FrameResources.at(slot);
+        auto& interaction=frame.interactionParams;
         if (!interaction.CreatVulkanBuffer(device->GetLogicDevice(), sizeof(TerrainInteractionParamsGPU),
             VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
@@ -290,17 +299,16 @@ namespace VansGraphics
             {{ m_ParamsUBO.GetNativeBuffer(), 0, sizeof(TerrainParamsGPU) }});
         descriptorManager->WriteBufferDescriptor(set, TERRAIN_BINDING_TESSELLATION_PARAMS,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            {{ m_TessParamsUBO.GetNativeBuffer(), 0, sizeof(TerrainTessellationParamsGPU) }});
-        descriptorManager->WriteBufferDescriptor(set, TERRAIN_BINDING_HEIGHT_DETAIL_PARAMS,
+            {{ frame.tessellationParams.GetNativeBuffer(), 0, sizeof(TerrainTessellationParamsGPU) }});
+        descriptorManager->WriteBufferDescriptor(set, TERRAIN_BINDING_MATERIAL_PARAMS,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            {{ m_HeightDetailUBO.GetNativeBuffer(), 0, sizeof(TerrainHeightDetailParamsGPU) }});
+            {{ frame.materialParams.GetNativeBuffer(), 0, sizeof(TerrainMaterialParamsGPU) }});
         }
         descriptorManager->CommitDescriptorUpdates();
     }
 
-    void VansTerrain::UpdateInteraction(const Vans::VansTerrainInteraction& input)
+    void VansTerrain::UpdateInteraction(uint32_t slot, const Vans::VansTerrainInteraction& input)
     {
-        const auto slot=m_Device->GetFrameResourceSlot();
         TerrainInteractionParamsGPU params{};
         params.worldRect=input.window.worldRect;
         params.response={input.albedoStrength,input.normalStrength,input.maxDisplacementMeters,input.edgeFadeMeters};
@@ -347,7 +355,8 @@ namespace VansGraphics
         if (params.channels.z) m_InteractionHeightPadding=input.maxDisplacementMeters;
         if (!error.empty() && error!=m_InteractionError) VANS_LOG_WARN("[TerrainInteraction] " << error);
         m_InteractionError=std::move(error);
-        m_InteractionUBOs.at(slot).SetBufferData(&params,0,sizeof(params));
+        if (!m_FrameResources.at(slot).interactionParams.SetBufferData(&params,0,sizeof(params)))
+            throw std::runtime_error("Terrain interaction upload failed.");
         auto* descriptors=VansVKDescriptorManager::GetInstance();
         descriptors->BeginDescriptorUpdate();
         for (std::size_t i=0; i<3; ++i)
@@ -411,23 +420,25 @@ namespace VansGraphics
             indices.data(), static_cast<uint32_t>(indices.size()), bindings, attributes, rawPositions);
     }
 
-    void VansTerrain::EnsureInstanceBufferCapacity(uint32_t requiredCapacity)
+    void VansTerrain::EnsureInstanceBufferCapacity(TerrainFrameResources& frame, uint32_t requiredCapacity)
     {
         requiredCapacity = std::max(requiredCapacity, 1u);
-        if (requiredCapacity <= m_InstanceBufferCapacity)
+        if (requiredCapacity <= frame.instanceCapacity)
             return;
 
-        uint32_t newCapacity = std::max(m_InstanceBufferCapacity, 1u);
+        uint32_t newCapacity = std::max(frame.instanceCapacity, 1u);
         while (newCapacity < requiredCapacity)
             newCapacity *= 2u;
-        if (m_InstanceBufferCapacity > 0)
-            m_InstanceBuffer.DestroyVulkanBuffer(m_Device->GetLogicDevice());
+        if (frame.instanceCapacity > 0)
+            frame.instances.DestroyVulkanBuffer(m_Device->GetLogicDevice());
+        frame.instanceCapacity = 0;
 
-        m_InstanceBuffer.CreatVulkanBuffer(m_Device->GetLogicDevice(),
+        if (!frame.instances.CreatVulkanBuffer(m_Device->GetLogicDevice(),
             sizeof(TerrainInstanceData) * static_cast<VkDeviceSize>(newCapacity), VK_FORMAT_R32_SFLOAT,
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        m_InstanceBufferCapacity = newCapacity;
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            throw std::runtime_error("Terrain frame instance buffer allocation failed.");
+        frame.instanceCapacity = newCapacity;
     }
 
     TerrainInstanceData VansTerrain::BuildInstanceData(const TerrainLodPatch& patch) const
@@ -440,8 +451,10 @@ namespace VansGraphics
         return data;
     }
 
-    void VansTerrain::Update(const glm::vec3& cameraPosition, const glm::mat4& viewProjection)
+    void VansTerrain::Update(uint32_t frameSlot, const glm::vec3& cameraPosition, const glm::mat4& viewProjection)
     {
+        auto& frame = m_FrameResources.at(frameSlot);
+        UpdateFrameParameters(frame);
         m_LodSelector.Select(cameraPosition, m_EnableTessellation,
             m_TessellationDistance, m_SelectedPatches);
 
@@ -481,11 +494,6 @@ namespace VansGraphics
                 m_FarInstanceScratch.push_back(data);
         }
 
-        m_FarInstanceCount = static_cast<uint32_t>(m_FarInstanceScratch.size());
-        m_NearInstanceCount = static_cast<uint32_t>(m_NearInstanceScratch.size());
-        m_ShadowInstanceOffset = m_FarInstanceCount + m_NearInstanceCount;
-        m_ShadowInstanceCount = static_cast<uint32_t>(m_ShadowInstanceScratch.size());
-
         m_InstanceDataCPU.clear();
         m_InstanceDataCPU.reserve(
             m_FarInstanceScratch.size() + m_NearInstanceScratch.size() + m_ShadowInstanceScratch.size());
@@ -493,10 +501,15 @@ namespace VansGraphics
         m_InstanceDataCPU.insert(m_InstanceDataCPU.end(), m_NearInstanceScratch.begin(), m_NearInstanceScratch.end());
         m_InstanceDataCPU.insert(m_InstanceDataCPU.end(), m_ShadowInstanceScratch.begin(), m_ShadowInstanceScratch.end());
 
-        EnsureInstanceBufferCapacity(static_cast<uint32_t>(m_InstanceDataCPU.size()));
-        if (!m_InstanceDataCPU.empty())
-        m_InstanceBuffer.SetBufferData(m_InstanceDataCPU.data(), 0,
-            sizeof(TerrainInstanceData) * m_InstanceDataCPU.size());
+        EnsureInstanceBufferCapacity(frame, static_cast<uint32_t>(m_InstanceDataCPU.size()));
+        if (!m_InstanceDataCPU.empty() && !frame.instances.SetBufferData(m_InstanceDataCPU.data(), 0,
+                sizeof(TerrainInstanceData) * m_InstanceDataCPU.size()))
+            throw std::runtime_error("Terrain frame instance upload failed.");
+        frame.farCount = static_cast<uint32_t>(m_FarInstanceScratch.size());
+        frame.nearCount = static_cast<uint32_t>(m_NearInstanceScratch.size());
+        frame.shadowOffset = frame.farCount + frame.nearCount;
+        frame.shadowCount = static_cast<uint32_t>(m_ShadowInstanceScratch.size());
+        m_PreparedFrameSlot = frameSlot;
     }
 
     bool VansTerrain::RecordRegionUpload(
@@ -529,11 +542,12 @@ namespace VansGraphics
     void VansTerrain::Draw(VansVKCommandBuffer& cmd, GlobalStateData& globalState,
         std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets)
     {
-        sets.at(1)=m_DescriptorSets.at(m_Device->GetFrameResourceSlot());
+        const auto& frame = m_FrameResources.at(m_PreparedFrameSlot);
+        sets.at(1)=m_DescriptorSets.at(m_PreparedFrameSlot);
         auto bindGeometry = [&]()
         {
             VkBuffer vertexBuffers[] = { m_BasePatchMesh->GetVertexBufferParameter().Buffer };
-            VkBuffer instanceBuffers[] = { m_InstanceBuffer.GetNativeBuffer() };
+            VkBuffer instanceBuffers[] = { frame.instances.GetNativeBuffer() };
             VkDeviceSize offsets[] = { 0 };
             cmd.BindVertexBuffers(0, 1, vertexBuffers, offsets);
             cmd.BindVertexBuffers(1, 1, instanceBuffers, offsets);
@@ -542,34 +556,35 @@ namespace VansGraphics
             globalState.vertexInputBindingDescriptions = &m_BasePatchMesh->m_VertexInputBindingDescriptions;
         };
 
-        if (m_FarInstanceCount > 0)
+        if (frame.farCount > 0)
         {
             bindGeometry();
             cmd.EnsureGraphicsShader(*m_TerrainShader, globalState, layouts);
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_TerrainShader, 0, sets, {});
             cmd.BindGraphicsPipeline(*m_TerrainShader->GetGraphicsPipeline());
-            cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), m_FarInstanceCount, 0, 0, 0);
+            cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), frame.farCount, 0, 0, 0);
         }
 
-        if (m_EnableTessellation && m_NearInstanceCount > 0)
+        if (frame.nearCount > 0)
         {
             bindGeometry();
             cmd.EnsureGraphicsShader(*m_TerrainTessShader, globalState, layouts);
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_TerrainTessShader, 0, sets, {});
             cmd.BindGraphicsPipeline(*m_TerrainTessShader->GetGraphicsPipeline());
-            cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), m_NearInstanceCount, 0, 0, m_FarInstanceCount);
+            cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), frame.nearCount, 0, 0, frame.farCount);
         }
     }
 
     void VansTerrain::DrawShadow(VansVKCommandBuffer& cmd, GlobalStateData& globalState,
         std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets)
     {
-        sets.at(1)=m_DescriptorSets.at(m_Device->GetFrameResourceSlot());
-        if (m_ShadowInstanceCount == 0)
+        const auto& frame = m_FrameResources.at(m_PreparedFrameSlot);
+        sets.at(1)=m_DescriptorSets.at(m_PreparedFrameSlot);
+        if (frame.shadowCount == 0)
             return;
 
         VkBuffer vertexBuffers[] = { m_BasePatchMesh->GetVertexBufferParameter().Buffer };
-        VkBuffer instanceBuffers[] = { m_InstanceBuffer.GetNativeBuffer() };
+        VkBuffer instanceBuffers[] = { frame.instances.GetNativeBuffer() };
         VkDeviceSize offsets[] = { 0 };
         cmd.BindVertexBuffers(0, 1, vertexBuffers, offsets);
         cmd.BindVertexBuffers(1, 1, instanceBuffers, offsets);
@@ -586,17 +601,23 @@ namespace VansGraphics
             cmd.UpdatePushConstants(*m_TerrainShadowShader->GetGraphicsPipeline(),
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(cascadeIndex), &cascadeIndex);
         }
-        cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), m_ShadowInstanceCount,
-            0, 0, m_ShadowInstanceOffset);
+        cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), frame.shadowCount,
+            0, 0, frame.shadowOffset);
     }
 
-    void VansTerrain::UpdateTessellationUBO()
+    void VansTerrain::UpdateFrameParameters(TerrainFrameResources& frame)
     {
         TerrainTessellationParamsGPU params{};
         params.maxTessLevel = m_MaxTessellationLevel;
         params.tessDistance = m_TessellationDistance;
         params.targetEdgePixels = m_TessellationTargetPixels;
-        m_TessParamsUBO.SetBufferData(&params, 0, sizeof(params));
+        TerrainMaterialParamsGPU detail{};
+        detail.heightDetailStrength = m_EnableHeightDetail ? m_HeightDetailStrength : 0.0f;
+        detail.fadeStart = m_HeightDetailFadeStart;
+        detail.ambientOcclusionFloor = m_AmbientOcclusionFloor;
+        if (!frame.tessellationParams.SetBufferData(&params, 0, sizeof(params)) ||
+            !frame.materialParams.SetBufferData(&detail, 0, sizeof(detail)))
+            throw std::runtime_error("Terrain frame parameter upload failed.");
     }
 
     void VansTerrain::SetTessellationEnabled(bool value)
@@ -607,19 +628,16 @@ namespace VansGraphics
     void VansTerrain::SetTessellationDistance(float value)
     {
         m_TessellationDistance = std::max(value, 1.0f);
-        UpdateTessellationUBO();
     }
 
     void VansTerrain::SetMaxTessellationLevel(float value)
     {
         m_MaxTessellationLevel = std::clamp(value, 1.0f, 64.0f);
-        UpdateTessellationUBO();
     }
 
     void VansTerrain::SetTessellationTargetPixels(float value)
     {
         m_TessellationTargetPixels = std::max(value, 1.0f);
-        UpdateTessellationUBO();
     }
 
     void VansTerrain::SetLodBaseDistance(float value)
@@ -640,30 +658,24 @@ namespace VansGraphics
         ConfigureLodSelector();
     }
 
-    void VansTerrain::UpdateHeightDetailUBO()
+    void VansTerrain::SetAmbientOcclusionFloor(float value)
     {
-        TerrainHeightDetailParamsGPU params{};
-        params.heightDetailStrength = m_EnableHeightDetail ? m_HeightDetailStrength : 0.0f;
-        params.fadeStart = m_HeightDetailFadeStart;
-        m_HeightDetailUBO.SetBufferData(&params, 0, sizeof(params));
+        m_AmbientOcclusionFloor = std::clamp(value, 0.0f, 1.0f);
     }
 
     void VansTerrain::SetHeightDetailEnabled(bool value)
     {
         m_EnableHeightDetail = value;
-        UpdateHeightDetailUBO();
     }
 
     void VansTerrain::SetHeightDetailStrength(float value)
     {
         m_HeightDetailStrength = std::max(value, 0.0f);
-        UpdateHeightDetailUBO();
     }
 
     void VansTerrain::SetHeightDetailFadeStart(float value)
     {
         m_HeightDetailFadeStart = std::clamp(value, 0.0f, 0.95f);
-        UpdateHeightDetailUBO();
     }
 
     void VansTerrain::SetWetSurfaceResponse(
@@ -677,5 +689,29 @@ namespace VansGraphics
     void VansTerrain::SetPuddleResponse(const Vans::VansTerrainPuddleSettings& puddle)
     {
         m_Puddle=puddle;
+    }
+}
+
+void VansGraphics::VansTerrain::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,
+    const glm::mat4& viewProjection,const glm::mat4& tileViewProjection,
+    std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets)
+{
+    auto* shader=VansShaderManager::Get().FindGraphicsShader("TerrainWorldShadow");
+    if (!shader) throw std::runtime_error("Terrain world shadow shader unavailable");
+    layouts.at(1)=m_DescriptorSetLayout;sets.at(1)=m_DescriptorSets.at(m_PreparedFrameSlot);
+    std::vector<VkVertexInputBindingDescription> bindings;
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    state.vertexInputBindingDescriptions=&bindings;state.vertexInputAttributeDescriptions=&attributes;
+    cmd.EnsureGraphicsShader(*shader,state,layouts);cmd.BindGraphicsPipeline(*shader->GetGraphicsPipeline());
+    cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,*shader,0,sets,{});
+    struct alignas(16) VansTerrainWorldShadowPC {glm::mat4 viewProjection;glm::vec4 terrain;};
+    const VansTerrainWorldShadowPC pc{viewProjection,{m_TerrainSize,m_MaxHeight,m_HeightOffset,0}};
+    cmd.UpdatePushConstants(*shader->GetGraphicsPipeline(),VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),&pc);
+    const float size=m_TerrainSize/16.f;
+    for (uint32_t patch=0;patch<256;++patch)
+    {
+        const glm::vec3 lo((patch%16)*size-m_TerrainSize*.5f,m_HeightOffset,(patch/16)*size-m_TerrainSize*.5f);
+        const auto hi=lo+glm::vec3(size,m_MaxHeight,size);
+        if (RenderAABBIntersectsClipFrustum(lo,hi,tileViewProjection)) cmd.Draw(64u*64u*6u,1,0,patch);
     }
 }

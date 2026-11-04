@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "../GI/GIProbeQueueRoot.glsl"
+layout(local_size_x=128) in;
+void main()
+{
+    uint index=gl_GlobalInvocationID.x,frame=queueInput.value.frame.x;
+    if(index==0u)queueStats.frame=uvec4(frame,queueInput.value.frame.z,queueInput.value.frame.w,0u);
+    if(index<GI_MAX_REGION_COUNT)
+    {
+        queueStorage.cursors[index].y=queueStorage.cursors[index].x;
+        queueStats.regions[index]=GIProbeQueueRegionStats(uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0));
+    }
+    if(index<queueInput.value.frame.z)
+    {
+        queueWorks[nonuniformEXT(index)].header=uvec4(0,queueInput.value.regions[index].work.w,index,
+            (queueInput.value.regions[index].shape.y&GI_QUEUE_SPARSE)!=0u?1u:0u);
+        queueWorks[nonuniformEXT(index)].arena=uvec4(0,0,frame,0);
+        queueWorks[nonuniformEXT(index)].traceCommand=queueWorks[nonuniformEXT(index)].worldCommand=
+            queueWorks[nonuniformEXT(index)].commitCommand=uvec4(0,1,1,0);
+        queueWorks[nonuniformEXT(index)].probeCommand=queueWorks[nonuniformEXT(index)].lightingCommand=
+            queueWorks[nonuniformEXT(index)].prefixCommand=uvec4(0,1,1,0);
+    }
+    if(index>=queueInput.value.events.y)return;
+    uvec4 event=queueInput.payload[queueInput.value.events.x+index];
+    uint region=event.x,probe=event.y;
+    GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[probe];
+    if((event.z&1u)!=0u)
+    {
+        control=GIProbeQueueControl(uvec4(0),uvec4(0,0,frame,frame),uvec4(0,0,0,frame));
+        queueStates[nonuniformEXT(region)].values[probe]=GIProbeState(vec4(0),vec4(0),uvec4(0));
+        uint physical=GI_AtlasPhysicalProbe(region,probe);
+        if(physical!=GI_INVALID_ADDRESS)queueIdentities[nonuniformEXT(region)].values[physical]=
+            GIProbeGeometryIdentity(vec4(0),vec4(0),uvec4(0));
+    }
+    if((event.z&2u)!=0u)control.requests.z=frame;
+    if((event.z&4u)!=0u)control.requests.w=frame;
+    queueControls[nonuniformEXT(region)].values[probe]=control;
+}

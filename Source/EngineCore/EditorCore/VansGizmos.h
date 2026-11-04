@@ -4,11 +4,15 @@
 // are already declared when ImGuizmo's inline function signatures are parsed.
 #include "imgui.h"
 #include "ImGuizmo.h"
-#include "../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../EngineAPILayer/Public/ISceneInteractionEditorAPI.h"
 #include "../RenderCore/VansCamera.h"
 
 #include <string>
+
+namespace Vans::EditorAPI
+{
+	class IEngineEditorAPI;
+}
 
 namespace Vans
 {

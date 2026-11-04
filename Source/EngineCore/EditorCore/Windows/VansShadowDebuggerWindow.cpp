@@ -1,4 +1,6 @@
+#include "../VansEditorWidgets.h"
 #include "VansShadowDebuggerWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IRenderEditorAPI.h"
@@ -140,7 +142,7 @@ namespace
 		}
 
 		const int columns = light.lightKind == PunctualShadowLightKind::Point ? 3 : 1;
-		if (!ImGui::BeginTable("ShadowFacePreviews", columns, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingStretchSame))
+		if (!ImGui::BeginTable("ShadowFacePreviews", columns, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_SizingStretchSame))
 			return;
 
 		for (const auto& view : light.atlasViews)
@@ -224,7 +226,7 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 			m_RequestPreviewNextFrame = true;
 			ImGui::Checkbox("Overlay light/face labels", &m_ShowAtlasLabels);
 			DrawAtlas(snapshot, m_SelectedLight, m_ShowAtlasLabels);
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			DrawSelectedFaces(snapshot, m_SelectedLight);
 			ImGui::EndTabItem();
 		}
@@ -232,7 +234,7 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 		if (ImGui::BeginTabItem("Lights"))
 		{
 			if (ImGui::BeginTable("PunctualShadowLights", 11,
-				ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+				(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
 				ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
 				ImVec2(0.0f, 420.0f)))
 			{
@@ -290,7 +292,7 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 			m_RequestPreviewNextFrame = true;
 			ImGui::TextWrapped(
 				"Punctual fallback has no explicit camera-distance cutoff. The maximum distance below is the world-space ray length from a receiver toward its light. Camera distance still changes projected sampling density and screen visibility; the shader now preserves a world-space step floor to reduce distance-dependent disappearance.");
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			ImGui::DragFloat("Max ray distance (world units)", &m_DraftSettings.maxTraceDistance, 0.25f, 0.25f, 50.0f, "%.2f");
 			ImGui::DragFloat("Depth thickness", &m_DraftSettings.thickness, 0.005f, 0.005f, 1.0f, "%.3f");
 			ImGui::DragFloat("Normal bias", &m_DraftSettings.normalBias, 0.001f, 0.001f, 0.25f, "%.3f");
@@ -319,7 +321,7 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 			if (ImGui::Button("Use runtime values"))
 				m_DraftSettings = snapshot.screenSpaceSettings;
 
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			ImGui::Text("Runtime: %.2f units, %.3f thickness, %.3f bias, %u steps, %.2f strength",
 				snapshot.screenSpaceSettings.maxTraceDistance,
 				snapshot.screenSpaceSettings.thickness,

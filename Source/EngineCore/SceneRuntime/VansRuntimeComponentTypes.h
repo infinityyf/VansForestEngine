@@ -1,5 +1,8 @@
 #pragma once
 #include "../SceneCore/VansComponentTypeCatalog.h"
+#include "../SceneCore/VansSceneHairPhysicsConfig.h"
+#include "../SceneCore/VansSceneClothConfig.h"
+#include "../RuntimeCore/VansStableIdentity.h"
 
 #include "VansRuntimeHandle.h"
 
@@ -32,7 +35,6 @@ class VansVideoTexture;
 namespace VansEngine
 {
 class VansCharacterControllerNode;
-class VansClothNode;
 class VansAudioNode;
 class VansAudioSourceBinding;
 class VansPhysicsNode;
@@ -67,8 +69,13 @@ struct VansRuntimePhysicsComponent
 
 struct VansRuntimeClothComponent
 {
-	VansEngine::VansClothNode* clothNode = nullptr;
-	std::string profileAssetGuid;
+    VansSceneClothConfig config;
+    VansGenerationHandle instance;
+};
+
+struct VansRuntimeHairPhysicsComponent
+{
+    VansSceneHairPhysicsConfig config;
 };
 
 struct VansRuntimeCharacterControllerComponent

@@ -1,3 +1,6 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
+#include "../VansEditorConfiguration.h"
 #include "VansProjectSelector.h"
 #include "../../EngineAPILayer/Public/IProjectEditorAPI.h"
 #include "../../Util/VansLog.h"
@@ -26,13 +29,6 @@ bool ProjectConfigExists(const std::string& path)
 }
 
 namespace Vans {
-
-// -----------------------------------------------------------------------
-// Construction
-// -----------------------------------------------------------------------
-VansProjectSelector::VansProjectSelector()
-{
-}
 
 void VansProjectSelector::RefreshRecentProjects(EditorAPI::IProjectEditorAPI& projectAPI)
 {
@@ -66,64 +62,48 @@ ProjectSelectorResult VansProjectSelector::Render(EditorAPI::IProjectEditorAPI& 
 		ImGuiWindowFlags_NoMove |
 		ImGuiWindowFlags_NoCollapse |
 		ImGuiWindowFlags_NoBringToFrontOnFocus |
-		ImGuiWindowFlags_NoNavFocus |
-		ImGuiWindowFlags_NoScrollbar;
+		ImGuiWindowFlags_NoNavFocus;
 
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.10f, 0.10f, 0.12f, 1.0f));
 	ImGui::Begin("##ProjectSelector", nullptr, flags);
-	ImGui::PopStyleColor();
 
-	float windowW = ImGui::GetWindowWidth();
-	float windowH = ImGui::GetWindowHeight();
-
-	// ── Title ──────────────────────────────────────────────────
-	ImGui::SetCursorPosY(30.0f);
-	{
-		const char* title = "ForestEngine";
-		float titleW = ImGui::CalcTextSize(title).x;
-		ImGui::SetCursorPosX((windowW - titleW) * 0.5f);
-		ImGui::PushFont(nullptr);
-		ImGui::TextColored(ImVec4(0.45f, 0.75f, 0.35f, 1.0f), "%s", title);
-		ImGui::PopFont();
-	}
-	{
-		const char* subtitle = "Project Selector";
-		float subW = ImGui::CalcTextSize(subtitle).x;
-		ImGui::SetCursorPosX((windowW - subW) * 0.5f);
-		ImGui::TextColored(ImVec4(0.7f, 0.7f, 0.7f, 1.0f), "%s", subtitle);
-	}
-
-	ImGui::Spacing();
-	ImGui::Separator();
-	ImGui::Spacing();
-
-	// ── Two panels side by side ────────────────────────────────
-	float panelWidth = windowW * 0.5f - 20.0f;
-	float panelHeight = windowH - 150.0f;
+	const float scale = VansGraphics::VansEditorTheme::ContentScale();
+	const auto& metrics = VansGraphics::VansEditorTheme::Metrics();
+	const float windowW = ImGui::GetWindowWidth();
+	const float contentWidth = std::min(metrics.startupContentWidth, ImGui::GetContentRegionAvail().x);
+	const float contentX = (windowW - contentWidth) * 0.5f;
+	const bool stacked = contentWidth < metrics.startupColumnsMinimum;
+	const float gap = 32.0f * scale;
+	const float recentWidth = stacked ? contentWidth : (contentWidth - gap) * 0.42f;
+	const float actionWidth = stacked ? contentWidth : contentWidth - gap - recentWidth;
+	ImGui::SetCursorPos(ImVec2(contentX, std::max(24.0f * scale, ImGui::GetWindowHeight() * 0.09f)));
+	VansGraphics::VansEditorWidgets::ObjectHeading("ForestEngine", "Select a project to start working");
+	VansGraphics::VansEditorWidgets::TaskSpacing();
+	const float panelHeight = std::max(240.0f * scale,
+		std::min(metrics.startupPanelHeight, ImGui::GetContentRegionAvail().y - 80.0f * scale));
 
 	// Left: Recent Projects
-	ImGui::BeginChild("##RecentPanel", ImVec2(panelWidth, panelHeight), ImGuiChildFlags_Borders);
+	ImGui::SetCursorPosX(contentX);
+	ImGui::BeginChild("##RecentPanel", ImVec2(recentWidth, stacked ? 180.0f * scale : panelHeight));
 	RenderRecentProjectsList();
 	ImGui::EndChild();
 
-	ImGui::SameLine(0.0f, 20.0f);
+	if (!stacked) ImGui::SameLine(contentX + recentWidth + gap);
+	else ImGui::SetCursorPosX(contentX);
 
 	// Right: Open / Create tabs
-	ImGui::BeginChild("##ActionPanel", ImVec2(panelWidth, panelHeight), ImGuiChildFlags_Borders);
+	ImGui::BeginChild("##ActionPanel", ImVec2(actionWidth, panelHeight));
 	{
 		// Tab bar
 		if (ImGui::BeginTabBar("##ProjectTabs"))
 		{
 			if (ImGui::BeginTabItem("Open Project"))
 			{
-				m_ActiveTab = 0;
 				ImGui::Spacing();
 				RenderOpenProjectPanel();
 				ImGui::EndTabItem();
 			}
 			if (ImGui::BeginTabItem("Create Project"))
 			{
-				m_ActiveTab = 1;
 				ImGui::Spacing();
 				RenderCreateProjectPanel();
 				ImGui::EndTabItem();
@@ -137,15 +117,21 @@ ProjectSelectorResult VansProjectSelector::Render(EditorAPI::IProjectEditorAPI& 
 	if (!m_StatusMessage.empty())
 	{
 		ImGui::Spacing();
+		ImGui::SetCursorPosX(contentX);
 		ImVec4 color = m_StatusIsError
-			? ImVec4(1.0f, 0.3f, 0.3f, 1.0f)
-			: ImVec4(0.3f, 1.0f, 0.3f, 1.0f);
-		ImGui::TextColored(color, "%s", m_StatusMessage.c_str());
+			? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error)
+			: VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success);
+		ImGui::PushStyleColor(ImGuiCol_Text, color);
+		ImGui::PushTextWrapPos(contentX + contentWidth);
+		ImGui::TextWrapped("%s", m_StatusMessage.c_str());
+		ImGui::PopTextWrapPos();
+		ImGui::PopStyleColor();
 	}
 
 	// ── Bottom bar ─────────────────────────────────────────────
 	ImGui::Spacing();
-	if (ImGui::Button("Quit", ImVec2(100, 30)))
+	ImGui::SetCursorPosX(contentX);
+	if (ImGui::Button("Quit", ImVec2(100 * scale, 30 * scale)))
 	{
 		m_Result = ProjectSelectorResult::Cancelled;
 	}
@@ -160,9 +146,7 @@ ProjectSelectorResult VansProjectSelector::Render(EditorAPI::IProjectEditorAPI& 
 // -----------------------------------------------------------------------
 void VansProjectSelector::RenderRecentProjectsList()
 {
-	ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "Recent Projects");
-	ImGui::Separator();
-	ImGui::Spacing();
+	VansGraphics::VansEditorWidgets::GroupHeader("Recent Projects");
 
 	if (m_RecentProjects.empty())
 	{
@@ -183,10 +167,22 @@ void VansProjectSelector::RenderRecentProjectsList()
 			configPath += '/';
 
 		bool isSelected = (m_SelectedRecentIndex == static_cast<int>(i));
+		const float scale = VansGraphics::VansEditorTheme::ContentScale();
+		const float padding = 6.0f * scale;
+		const float textWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x - padding * 2.0f);
+		const float nameHeight = ImGui::CalcTextSize(entry.name.c_str(), nullptr, false, textWidth).y;
+		float pathHeight = 0.0f;
+		float dateHeight = 0.0f;
+		{
+			VansGraphics::VansEditorFontScope font(VansGraphics::VansEditorFont::Caption);
+			pathHeight = ImGui::CalcTextSize(entry.path.c_str(), nullptr, false, textWidth).y;
+			dateHeight = ImGui::GetTextLineHeight();
+		}
+		const float rowHeight = nameHeight + pathHeight + dateHeight + padding * 2.0f;
 
 		// Selectable row — single click selects, double click opens
 		if (ImGui::Selectable(("##entry" + std::to_string(i)).c_str(), isSelected,
-			ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0, 52)))
+			ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0, rowHeight)))
 		{
 			if (ProjectConfigExists(configPath))
 			{
@@ -208,27 +204,34 @@ void VansProjectSelector::RenderRecentProjectsList()
 			}
 		}
 
-		// Draw name + path on the selectable
-		ImVec2 itemMin = ImGui::GetItemRectMin();
-		ImGui::SameLine();
-		ImGui::SetCursorScreenPos(ImVec2(itemMin.x + 8.0f, itemMin.y + 4.0f));
-		ImGui::TextColored(ImVec4(0.9f, 0.9f, 0.9f, 1.0f), "%s", entry.name.c_str());
-		ImGui::SetCursorScreenPos(ImVec2(itemMin.x + 8.0f, itemMin.y + 24.0f));
-		ImGui::TextDisabled("%s", entry.path.c_str());
-		ImGui::SetCursorScreenPos(ImVec2(itemMin.x + 8.0f, itemMin.y + 40.0f));
-		ImGui::TextDisabled("%s", entry.lastOpened.c_str());
+		// 三行内容按实际文字高度布局，长路径不穿过相邻表单或下一条项目。
+		const ImVec2 itemMin = ImGui::GetItemRectMin();
+		const ImVec2 after = ImGui::GetCursorScreenPos();
+		ImGui::SetCursorScreenPos(ImVec2(itemMin.x + padding, itemMin.y + padding));
+		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + textWidth);
+		ImGui::TextWrapped("%s", entry.name.c_str());
+		{
+			VansGraphics::VansEditorFontScope font(VansGraphics::VansEditorFont::Caption);
+			ImGui::PushStyleColor(ImGuiCol_Text, VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Secondary));
+			ImGui::SetCursorScreenPos(ImVec2(itemMin.x + padding, itemMin.y + padding + nameHeight));
+			ImGui::TextWrapped("%s", entry.path.c_str());
+			ImGui::SetCursorScreenPos(ImVec2(itemMin.x + padding, itemMin.y + padding + nameHeight + pathHeight));
+			ImGui::TextUnformatted(entry.lastOpened.c_str());
+			ImGui::PopStyleColor();
+		}
+		ImGui::PopTextWrapPos();
+		ImGui::SetCursorScreenPos(after);
 
 		ImGui::PopID();
 	}
 
 	// Open selected button
 	ImGui::Spacing();
-	ImGui::Separator();
-	ImGui::Spacing();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 
 	bool hasSelection = m_SelectedRecentIndex >= 0 && m_SelectedRecentIndex < static_cast<int>(m_RecentProjects.size());
 	if (!hasSelection) ImGui::BeginDisabled();
-	if (ImGui::Button("Open Selected", ImVec2(180, 36)))
+	if (ImGui::Button("Open Selected", ImVec2(180 * VansGraphics::VansEditorTheme::ContentScale(), 36 * VansGraphics::VansEditorTheme::ContentScale())))
 	{
 		auto& entry = m_RecentProjects[m_SelectedRecentIndex];
 		std::string path = entry.path;
@@ -257,14 +260,15 @@ void VansProjectSelector::RenderRecentProjectsList()
 // -----------------------------------------------------------------------
 void VansProjectSelector::RenderOpenProjectPanel()
 {
-	ImGui::Text("Browse for an existing project folder:");
-	ImGui::Text("(Must contain a ForestProject.json)");
+	const float scale = VansGraphics::VansEditorTheme::ContentScale();
+	const float browseWidth = 90.0f * scale;
+	ImGui::TextWrapped("Browse for an existing project folder containing ForestProject.json.");
 	ImGui::Spacing();
 
-	ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 100.0f);
+	ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - browseWidth - ImGui::GetStyle().ItemSpacing.x));
 	ImGui::InputText("##BrowsePath", m_BufBrowsePath, sizeof(m_BufBrowsePath));
 	ImGui::SameLine();
-	if (ImGui::Button("Browse...##Open", ImVec2(90, 0)))
+	if (ImGui::Button("Browse...##Open", ImVec2(browseWidth, 0)))
 	{
 		std::string path;
 		OpenFolderBrowseDialog(path);
@@ -284,7 +288,7 @@ void VansProjectSelector::RenderOpenProjectPanel()
 
 	bool canOpen = (strlen(m_BufBrowsePath) > 0);
 	if (!canOpen) ImGui::BeginDisabled();
-	if (ImGui::Button("Open Project", ImVec2(200, 40)))
+	if (VansGraphics::VansEditorWidgets::PrimaryButton("Open Project", ImVec2(200 * scale, 40 * scale)))
 	{
 		std::string path(m_BufBrowsePath);
 		std::replace(path.begin(), path.end(), '\\', '/');
@@ -310,16 +314,18 @@ void VansProjectSelector::RenderOpenProjectPanel()
 // -----------------------------------------------------------------------
 void VansProjectSelector::RenderCreateProjectPanel()
 {
+	const float scale = VansGraphics::VansEditorTheme::ContentScale();
+	const float browseWidth = 90.0f * scale;
 	ImGui::Text("Project Name:");
 	ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
 	ImGui::InputText("##NewName", m_BufNewName, sizeof(m_BufNewName));
 
 	ImGui::Spacing();
 	ImGui::Text("Location:");
-	ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 100.0f);
+	ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - browseWidth - ImGui::GetStyle().ItemSpacing.x));
 	ImGui::InputText("##NewLocation", m_BufNewLocation, sizeof(m_BufNewLocation));
 	ImGui::SameLine();
-	if (ImGui::Button("Browse...##Create", ImVec2(90, 0)))
+	if (ImGui::Button("Browse...##Create", ImVec2(browseWidth, 0)))
 	{
 		std::string path;
 		OpenFolderBrowseDialog(path);
@@ -352,7 +358,7 @@ void VansProjectSelector::RenderCreateProjectPanel()
 
 	bool canCreate = (strlen(m_BufNewName) > 0) && (strlen(m_BufNewLocation) > 0);
 	if (!canCreate) ImGui::BeginDisabled();
-	if (ImGui::Button("Create Project", ImVec2(200, 40)))
+	if (VansGraphics::VansEditorWidgets::PrimaryButton("Create Project", ImVec2(200 * scale, 40 * scale)))
 	{
 		std::string loc(m_BufNewLocation);
 		std::replace(loc.begin(), loc.end(), '\\', '/');

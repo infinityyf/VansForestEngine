@@ -2,6 +2,7 @@
 #include "VansEditorConfiguration.h"
 #include "VansEditorAuthoringCommandController.h"
 #include "VansEditorTheme.h"
+#include "VansEditorWidgets.h"
 #include "VansEditorShellCommandController.h"
 #include "VansEditorShellMenu.h"
 #include "VansEditorPlayCommandController.h"
@@ -12,8 +13,11 @@
 #include "IVansEditorAPIHost.h"
 #include "../RenderCore/VansCamera.h"
 #include "../RenderCore/VansRenderSystem.h"
+#include "../RenderCore/VansRenderProfileCapture.h"
 #include "../RenderCore/VansGraphicsDevice.h"
 #include "../RuntimeUI/Public/VansUISystem.h"
+#include "../RuntimeUI/Public/VansUIEvents.h"
+#include "../EventCore/VansEventBus.h"
 #include "../VansTimer.h"
 #include "../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../EngineAPILayer/Public/IAnimationEditorAPI.h"
@@ -45,7 +49,6 @@
 #include "Windows/VansTimelineEditorWindow.h"
 #include "Windows/VansGameplayActionEditorWindow.h"
 #include "Windows/VansGAFDebuggerWindow.h"
-#include "Windows/VansClothProfileEditorWindow.h"
 #include "Windows/VansWaterWindow.h"
 #include "Windows/VansWeatherWindow.h"
 #include "Windows/VansTerrainWindow.h"
@@ -65,6 +68,9 @@
 #include "../Util/VansProfiler.h"
 #include "../Util/VansJobSystem.h"
 #include "../EventCore/VansEventBus.h"
+#include <array>
+#include <optional>
+#include <sstream>
 #include "../Util/VansInputManager.h"
 #include "../Util/VansLog.h"
 #include "../RuntimeCore/VansFramePhase.h"
@@ -109,22 +115,6 @@
 
 namespace
 {
-    class VansGpuMemoryReadTransaction final : public VansGraphics::IVansRenderThreadTransaction
-    {
-    public:
-        explicit VansGpuMemoryReadTransaction(VansGraphics::VansGpuMemorySnapshot& output)
-            : m_Output(output) {}
-
-        bool Execute(VansGraphics::VansGraphicsDevice& device) override
-        {
-            m_Output = device.QueryGpuMemorySnapshot();
-            return true;
-        }
-
-    private:
-        VansGraphics::VansGpuMemorySnapshot& m_Output;
-    };
-
     Vans::EditorAPI::IEngineEditorAPI& GetMutableEditorAPI();
 
 	class VansEditorRuntimeFramePort final :
@@ -278,18 +268,6 @@ namespace
 		error = result.message;
 		return result.success;
 	}
-
-    bool ReadAutomationBoolEnv(const char* name)
-    {
-        const char* value = std::getenv(name);
-        if (value == nullptr)
-            return false;
-        std::string normalized(value);
-        std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return normalized.empty() ||
-            (normalized != "0" && normalized != "false" && normalized != "off" && normalized != "no");
-    }
 
     Vans::EditorAPI::IEngineEditorAPI& GetMutableEditorAPI()
     {
@@ -1168,7 +1146,8 @@ void VansGraphics::VansEditorWindow::CreateWindowComponents()
 	m_WindowRegistry.Add<VansProjectSettingsWindow>();
 	auto& sceneWindow = m_WindowRegistry.Add<VansSceneWindow>(m_DebugViewState);
 	sceneWindow.SetSceneEditService(GetSceneEditService());
-	m_WindowRegistry.Add<VansInspectorWindow>();
+	m_WindowRegistry.Add<VansInspectorWindow>(
+        static_cast<Vans::EditorAPI::IAudioEditorAPI&>(GetMutableEditorAPI()));
 	m_WindowRegistry.Add<VansGBufferWindow>();
 	m_WindowRegistry.Add<VansRenderDebugWindow>();
 	m_WindowRegistry.Add<VansScriptorWindow>();
@@ -1181,7 +1160,6 @@ void VansGraphics::VansEditorWindow::CreateWindowComponents()
 	m_WindowRegistry.Add<VansGameplayActionEditorWindow>();
 	m_WindowRegistry.Add<VansGAFDebuggerWindow>();
 	m_WindowRegistry.Add<VansUIEditorWindow>();
-	m_WindowRegistry.Add<VansClothProfileEditorWindow>();
 	m_WindowRegistry.Add<VansWaterWindow>();
 	m_WindowRegistry.Add<VansWeatherWindow>();
 	m_WindowRegistry.Add<VansTerrainWindow>();
@@ -1275,7 +1253,7 @@ void VansGraphics::VansEditorWindow::ProcessPendingSceneLoad()
 			for (const auto& diagnostic : result.diagnostics)
 				VANS_LOG_ERROR("[Editor] Scene load " << diagnostic.code << ": " << diagnostic.message);
 		}
-		return VansEditorRuntimeSceneLoadStatus{result.success, result.contentRevision};
+		return VansEditorRuntimeSceneLoadStatus{result.success, result.contentRevision,result.finalState};
 	};
 	operations.markLoaded = [](const std::string& scenePath)
 	{
@@ -1294,6 +1272,7 @@ void VansGraphics::VansEditorWindow::ProcessPendingSceneLoad()
 	{
 		DetachEditorViewportCamerasFromSceneTransforms();
 	};
+	operations.pauseRuntimePhysics = [&runtimePhysicsAPI] { runtimePhysicsAPI.PauseRuntimePhysics(); };
 	operations.setTimePaused = [](bool paused) { VansTimer::SetTimePaused(paused); };
 	operations.installRuntimeVehiclePhysicsStepCallback = [&runtimePhysicsAPI]
 	{
@@ -1526,6 +1505,7 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
         if (io.ConfigFlags & ImGuiConfigFlags_DockingEnable)
         {
             ImGuiID dockspace_id = ImGui::GetID("MyDockSpace");
+            VansEditorWidgets::BuildInitialDockLayout(dockspace_id, ImGui::GetContentRegionAvail());
             ImGui::DockSpace(dockspace_id, ImVec2(0.0f, 0.0f), dockspace_flags);
         }
 
@@ -1729,6 +1709,8 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 
         //绘制所有窗口
         for (const auto& window : m_WindowRegistry.All())
+            window->Update(editorAPI);
+        for (const auto& window : m_WindowRegistry.All())
         {
             VANS_PROFILE_SCOPE(typeid(*window).name(), Vans::ProfileCategory::Editor);
             window->ShowWindow(editorAPI);
@@ -1769,7 +1751,9 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 	// the render-system work stream as well.
 	io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
 
-	VansEditorTheme::Apply(*m_EditorConfiguration);
+	float contentScaleX = 1.0f, contentScaleY = 1.0f;
+	glfwGetWindowContentScale(m_VansEditorWindow.m_VansGraphicsHandle, &contentScaleX, &contentScaleY);
+	VansEditorTheme::Apply(*m_EditorConfiguration, contentScaleX);
 
     //初始化GUI的graphics back end
     m_GUIBackEnd->InitBackEnd(*m_GraphicsDevice, m_VansEditorWindow.m_VansGraphicsHandle);
@@ -1785,6 +1769,9 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     // Initialize GPU profiler
 #if VANS_PROFILER_ENABLED
     renderSystem.InitializeGpuProfiler();
+    // 原生 Profiler 专项验证仅打开工具窗口，不写项目/画质/分辨率配置。
+    if (const char* directory = std::getenv("FORESTENGINE_PROFILER_VERIFY_DIR"); directory && *directory)
+        *VansEditorWindow::WindowOpenState(VansEditorWindowId::Profiler) = true;
 #endif
 
     //初始化脚本环境
@@ -1815,96 +1802,41 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 	}
 	bool automationPlayRequested = false;
 	bool automationPlayConfirmed = false;
+	std::string automationPlayUIAction;
+	if(const char* value=std::getenv("FORESTENGINE_AUTOPLAY_UI_ACTION"))automationPlayUIAction=value;
+	unsigned automationPlayReadyFrames=0;
+	bool automationPlayUIActionSent=false;
 	std::chrono::steady_clock::time_point automationPlayConfirmedAt{};
+	std::optional<std::array<float,6>> automationCameraPose;
+	std::optional<std::array<float,6>> automationPlayCameraPose;
+	bool automationCameraPoseApplied=false;
+	bool automationPlayCameraPoseLogged=false;
+	const auto readAutomationCameraPose=[&](const char* name,std::optional<std::array<float,6>>& output)
+	{
+		const char* value=std::getenv(name);
+		if(!value || !*value)return;
+		std::istringstream input(value);
+		std::array<float,6> pose{};
+		bool valid=true;
+		for(auto& component:pose)
+			if(!(input>>component) || !std::isfinite(component)){valid=false;break;}
+		input>>std::ws;
+		if(valid && input.eof())output=pose;
+		else
+		{
+			VANS_LOG_ERROR("[Editor] "<<name<<" requires six finite values: position XYZ, rotation XYZ in degrees");
+			glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+		}
+	};
+	readAutomationCameraPose("FORESTENGINE_EDITOR_PREVIEW_CAMERA_POSE",automationCameraPose);
+	readAutomationCameraPose("FORESTENGINE_AUTOPLAY_CAMERA_POSE",automationPlayCameraPose);
 
 #if VANS_PROFILER_ENABLED
-    // 默认关闭。先暖机，再检查连续窗口，最后导出多帧统计；启动帧不作性能证据。
-    std::string automationGpuProfileOutputDir;
-    if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_DUMP_DIR"))
-        automationGpuProfileOutputDir = value;
-
-    std::uint64_t automationGpuProfileWarmupFrames = 128u;
-    if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_WARMUP_FRAMES"))
-    {
-        char* end = nullptr;
-        const unsigned long long parsed = std::strtoull(value, &end, 10);
-        if (end != value && *end == '\0' && value[0] != '-')
-            automationGpuProfileWarmupFrames = parsed;
-    }
-
-    std::uint64_t automationGpuProfileReadyFrames = 0u;
-    auto automationGpuProfileReadyAt = automationStartedAt;
-    constexpr double automationGpuProfileMinimumWarmupSeconds = 30.0;
-    std::uint32_t automationGpuProfileLastStableWindows = 0;
-    std::uint64_t automationGpuProfileLastRestarts = 0;
-    bool automationGpuProfileDumped = false;
-    const bool automationGpuProfileExitAfterDump =
-        ReadAutomationBoolEnv("FORESTENGINE_GPU_PROFILE_EXIT_AFTER_DUMP");
+    VansRenderProfileCapture automationGpuProfile(VansRenderProfileCaptureOptions::FromEnvironment());
     const auto finishAutomationGpuProfileFrame = [&](bool capturedThisFrame)
     {
-        if (!capturedThisFrame || automationGpuProfileDumped)
-            return;
-
-        const auto& capture = Vans::VansProfiler::Get().GetStableCapture();
-        if (capture.GetStableWindows() != automationGpuProfileLastStableWindows
-            || capture.GetRestartCount() != automationGpuProfileLastRestarts)
-        {
-            automationGpuProfileLastStableWindows = capture.GetStableWindows();
-            automationGpuProfileLastRestarts = capture.GetRestartCount();
-            VANS_LOG("[Profiler] Stability windows=" << capture.GetStableWindows()
-                << "/3 restarts=" << capture.GetRestartCount()
-                << " missingFrames=" << capture.GetMissingFrames());
-        }
-        if (capture.GetPhase() != Vans::VansProfileCapture::Phase::Complete)
-            return;
-
-        const bool saved = capture.DumpJson(automationGpuProfileOutputDir.c_str());
-        automationGpuProfileDumped = true;
-        if (saved)
-        {
-            Vans::VansProfiler::Get().DumpFrameJson(automationGpuProfileOutputDir.c_str());
-            VansGraphics::VansGpuMemorySnapshot memorySnapshot{};
-            if (renderSystem.ExecuteRenderThreadTransaction(
-                    std::make_unique<VansGpuMemoryReadTransaction>(memorySnapshot))
-                && memorySnapshot.available)
-            {
-                const nlohmann::ordered_json memoryReport = {
-                    {"source", "VMA"},
-                    {"samplePoint", "afterStableCapture"},
-                    {"allocationCount", memorySnapshot.allocationCount},
-                    {"blockCount", memorySnapshot.blockCount},
-                    {"allocationBytes", memorySnapshot.allocationBytes},
-                    {"blockBytes", memorySnapshot.blockBytes},
-                    {"deviceLocalAllocationBytes", memorySnapshot.deviceLocalAllocationBytes},
-                    {"deviceLocalBlockBytes", memorySnapshot.deviceLocalBlockBytes}
-                };
-                std::ofstream memoryFile(
-                    std::filesystem::path(automationGpuProfileOutputDir) / "gpu_memory_snapshot.json",
-                    std::ios::binary);
-                if (memoryFile)
-                {
-                    memoryFile << memoryReport.dump(2) << '\n';
-                    memoryFile.flush();
-                }
-                if (!memoryFile)
-                    VANS_LOG_ERROR("[Profiler] VMA memory snapshot could not be saved");
-            }
-            else
-                VANS_LOG_ERROR("[Profiler] VMA memory snapshot is unavailable");
-            VANS_LOG("[Profiler] Stable capture saved samples=" << capture.GetSamples().size()
-                << " first=" << capture.GetSamples().front().frameIndex
-                << " last=" << capture.GetSamples().back().frameIndex
-                << " restarts=" << capture.GetRestartCount() << " to " << automationGpuProfileOutputDir);
-        }
-        else
-            VANS_LOG_ERROR("[Profiler] Stable capture report could not be saved");
-        // 导出后结束聚合和旧快照保留；继续运行时不留下自动验收开销。
-        Vans::VansProfiler::Get().CancelStableCapture();
-        if (automationGpuProfileExitAfterDump)
-        {
-            // 自动采样也走既有窗口关闭及完整卸载流程。
+        if (automationGpuProfile.FinishFrame(capturedThisFrame, renderSystem))
             glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
-        }
     };
 #endif
 
@@ -1924,14 +1856,6 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 			&& std::chrono::duration<double>(std::chrono::steady_clock::now()
 				- automationStartedAt).count() >= automationCloseSeconds)
 		{
-#if VANS_PROFILER_ENABLED
-            if (!automationGpuProfileOutputDir.empty() && !automationGpuProfileDumped)
-            {
-                const auto& capture = Vans::VansProfiler::Get().GetStableCapture();
-                capture.DumpJson(automationGpuProfileOutputDir.c_str());
-                VANS_LOG("[Profiler] Capture timeout; stability/measurement not completed, no performance acceptance");
-            }
-#endif
 			VANS_LOG("[Editor] Automation close timeout reached");
 			glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
 			continue;
@@ -1948,44 +1872,15 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         const bool profilerFrameActive = m_ProjectSession.IsLoaded();
 #if VANS_PROFILER_ENABLED
         bool automationGpuProfileCapture = false;
-        if (!automationGpuProfileOutputDir.empty() && !automationGpuProfileDumped)
+        if (automationGpuProfile.IsConfigured() && !automationGpuProfile.IsFinished())
         {
             auto& profilerEditorAPI = GetMutableEditorAPI();
-			Vans::EditorAPI::IRuntimeSceneEditorAPI& profilerRuntimeSceneAPI =
-				profilerEditorAPI;
-            const bool sceneReady = profilerFrameActive && profilerRuntimeSceneAPI.IsRuntimeSceneReady()
+            Vans::EditorAPI::IRuntimeSceneEditorAPI& profilerRuntimeSceneAPI = profilerEditorAPI;
+            const bool automationPlayReady = automationPlayObservationSeconds<=0 ||
+                (automationPlayConfirmed && (automationPlayUIAction.empty() || automationPlayUIActionSent));
+            const bool sceneReady = automationPlayReady && profilerFrameActive && profilerRuntimeSceneAPI.IsRuntimeSceneReady()
                 && !profilerRuntimeSceneAPI.IsRuntimeSceneSwitching();
-            if (sceneReady)
-            {
-                const auto now = std::chrono::steady_clock::now();
-                if (automationGpuProfileReadyFrames == 0)
-                {
-                    automationGpuProfileReadyAt = now;
-                    VANS_LOG("[Profiler] Scene ready; starting warmup, minimum 30 seconds and "
-                        << automationGpuProfileWarmupFrames << " frames");
-                }
-                ++automationGpuProfileReadyFrames;
-                const double readySeconds = std::chrono::duration<double>(now - automationGpuProfileReadyAt).count();
-                if (automationGpuProfileReadyFrames >= automationGpuProfileWarmupFrames
-                    && readySeconds >= automationGpuProfileMinimumWarmupSeconds)
-                {
-                    automationGpuProfileCapture = true;
-                    if (!Vans::VansProfiler::Get().GetStableCapture().IsActive())
-                    {
-                        Vans::VansProfiler::Get().SetPaused(false);
-                        Vans::VansProfiler::Get().StartStableCapture(Vans::VansProfileCapture::Settings{});
-                        VANS_LOG("[Profiler] Warmup finished after " << readySeconds << " seconds / "
-                            << automationGpuProfileReadyFrames << " frames; checking CPU/GPU timing stability");
-                    }
-                }
-            }
-            else
-            {
-                automationGpuProfileReadyFrames = 0u;
-                automationGpuProfileLastStableWindows = 0;
-                automationGpuProfileLastRestarts = 0;
-                Vans::VansProfiler::Get().CancelStableCapture();
-            }
+            automationGpuProfileCapture = automationGpuProfile.PrepareFrame(sceneReady, std::chrono::steady_clock::now());
         }
         Vans::VansProfiler::Get().SetCaptureEnabled(
             profilerFrameActive
@@ -2097,7 +1992,17 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 		// by immutable frame snapshots.  It is rare structural maintenance, so
 		// drain the ordered RT stream before touching those objects; steady-state
 		// gameplay keeps the one-frame overlap and never takes this barrier.
-		if ((m_ProjectSession.HasPendingRequest() || m_SceneLoadSession.HasPendingRequest() || HasPendingPrefabRequests()) &&
+		const bool pendingStructuralMaintenance = m_ProjectSession.HasPendingRequest() ||
+			m_SceneLoadSession.HasPendingRequest() || HasPendingPrefabRequests();
+#if VANS_PROFILER_ENABLED
+		if (pendingStructuralMaintenance)
+		{
+			// 同步重载的未就绪阶段不会跨越主循环；显式取消旧窗口，加载时间不计入新场景预热。
+			automationGpuProfile.PrepareFrame(false, std::chrono::steady_clock::now());
+			automationGpuProfileCapture = false;
+		}
+#endif
+		if (pendingStructuralMaintenance &&
 			!renderSystem.WaitForIdle())
 		{
 			VANS_LOG_ERROR("[Editor] Failed to drain render work before structural scene maintenance.");
@@ -2116,6 +2021,20 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             VANS_PROFILE_SCOPE("Resource::ProcessPendingSceneLoad", Vans::ProfileCategory::IO);
 			ProcessPendingSceneLoad();
 			ProcessPrefabRequests();
+		}
+		// Apply once to the loaded Editor viewport, outside the camera contribution window.
+		// No authoring document or runtime Play camera is changed by this diagnostic input.
+		if(automationCameraPose && !automationCameraPoseApplied && m_ProjectSession.IsLoaded() &&
+			!m_SceneLoadSession.HasPendingRequest() && runtimeSceneAPI.IsRuntimeSceneReady() &&
+			playModeAPI.GetPlayState()==Vans::EditorAPI::EnginePlayState::Edit)
+		{
+			const auto& pose=*automationCameraPose;
+			auto view=camera.CaptureView();
+			view.pose.position={pose[0],pose[1],pose[2]};
+			view.pose.rotationDegrees={pose[3],pose[4],pose[5]};
+			camera.ApplyView(view);automationCameraPoseApplied=true;
+			VANS_LOG("[Editor] Preview camera pose position="<<pose[0]<<','<<pose[1]<<','<<pose[2]
+				<<" rotation="<<pose[3]<<','<<pose[4]<<','<<pose[5]);
 		}
 		if (automationPlayObservationSeconds > 0.0
 			&& !automationPlayRequested
@@ -2140,6 +2059,30 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 			automationPlayConfirmedAt = std::chrono::steady_clock::now();
 			VANS_LOG("[Editor] Automation Play confirmed: "
 				<< m_SceneLoadSession.CurrentScenePath());
+		}
+		if(automationPlayConfirmed && !automationPlayUIAction.empty() && !automationPlayUIActionSent &&
+			++automationPlayReadyFrames>=3)
+		{
+			// 通过正式 UI Action 路径进入项目流程，不注入操作系统鼠标或键盘。
+			Vans::VansEventBus::Get().PublishNow(VansRuntime::VansUIActionEvent{
+				automationPlayUIAction,{{"source","native_play_automation"}}});
+			automationPlayUIActionSent=true;
+			VANS_LOG("[Editor] Automation dispatched Play UI action: "<<automationPlayUIAction);
+		}
+		if(automationPlayCameraPose && automationPlayConfirmed &&
+			(automationPlayUIAction.empty() || automationPlayUIActionSent) &&
+			!m_SceneLoadSession.HasPendingRequest() && runtimeSceneAPI.IsRuntimeSceneReady())
+		{
+			// 正式相机仲裁已结束；显式自动验收输入固定最终渲染视角，场景和角色继续运行。
+			const auto& pose=*automationPlayCameraPose;auto view=camera.CaptureView();
+			view.pose.position={pose[0],pose[1],pose[2]};view.pose.rotationDegrees={pose[3],pose[4],pose[5]};
+			camera.ApplyView(view);
+			if(!automationPlayCameraPoseLogged)
+			{
+				VANS_LOG("[Editor] Automation Play camera position="<<pose[0]<<','<<pose[1]<<','<<pose[2]
+					<<" rotation="<<pose[3]<<','<<pose[4]<<','<<pose[5]);
+				automationPlayCameraPoseLogged=true;
+			}
 		}
 		{
             VANS_PROFILE_SCOPE("Editor::ProcessRuntimeMultiMeshExpansion", Vans::ProfileCategory::IO);
@@ -2190,6 +2133,10 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 
     }
 
+#if VANS_PROFILER_ENABLED
+    // 所有退出原因都保留未完成采样，不把稳定性拒绝或 Play 观察结束变成无证据退出。
+    automationGpuProfile.DumpIncomplete(renderSystem);
+#endif
     m_Cameras.clear();
 
 }

@@ -16,6 +16,7 @@ bool VansRuntimeComponentTypeMatches(
 	case VansRuntimeComponentType_Render: return valueType == typeid(VansRuntimeRenderComponent);
 	case VansRuntimeComponentType_Physics: return valueType == typeid(VansRuntimePhysicsComponent);
 	case VansRuntimeComponentType_Cloth: return valueType == typeid(VansRuntimeClothComponent);
+    case VansRuntimeComponentType_HairPhysics: return valueType == typeid(VansRuntimeHairPhysicsComponent);
 	case VansRuntimeComponentType_CharacterController:
 		return valueType == typeid(VansRuntimeCharacterControllerComponent);
 	case VansRuntimeComponentType_DirectionalLight:

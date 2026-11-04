@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../WeatherCore/VansRain.h"
+#include "../WeatherCore/VansWind.h"
 
 namespace Vans
 {
@@ -242,7 +243,7 @@ struct VansSceneGIProbePlacementConfig
 	std::optional<float> minProbeSpacing;
 	std::optional<float> maxProbeSpacing;
 	std::optional<float> parentProbeMaxSize;
-	std::optional<uint32_t> maxProbeCount;
+	std::optional<uint32_t> residentAtlasMiB;
 	std::optional<uint32_t> maxProbeUpdatesPerFrame;
 	std::optional<uint32_t> maxRaysPerFrame;
 };
@@ -269,8 +270,6 @@ struct VansSceneGISettingsConfig
 	std::vector<VansSceneGIRegionSettingsConfig> regions;
 	std::optional<float> maxIndirectRadiance;
 	std::optional<float> maxProbeRadiance;
-	std::optional<float> irradianceHysteresis;
-	std::optional<float> distanceHysteresis;
 	std::optional<float> distanceSharpness;
 	std::optional<bool> showProbeGizmos;
 	std::optional<bool> showProbeVolume;
@@ -297,6 +296,7 @@ struct VansSceneRenderSettingsConfig
 {
 	VansSceneEnvironmentSettingsConfig environment;
 	VansRainSettings rain;
+	VansWindSettings wind;
 	std::optional<VansScenePostProcessSettingsConfig> postProcess;
 	std::optional<VansSceneGISettingsConfig> globalIllumination;
 	std::optional<VansSceneMainCameraHiZCullSettingsConfig> mainCameraHiZCulling;

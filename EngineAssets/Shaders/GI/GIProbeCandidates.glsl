@@ -28,6 +28,10 @@ GIProbeCandidates GI_GatherCellCandidates(uint region, uint cellAddress, vec3 sa
     {
         uint probe = GI_LayoutCellProbe(region, cellAddress, i);
         if (probe == GI_INVALID_ADDRESS) continue;
+        float weight=i < 4u ? lower[i] : upper[i - 4u];
+        // 缺页时使用完整粗层 stencil，避免只剩一个亮角点导致页边界光照偏移。
+        if(weight>0.0 && GI_AtlasPhysicalProbe(region,probe)==GI_INVALID_ADDRESS)
+            return GI_EmptyProbeCandidates(samplePos);
         result.probes[i] = probe;
         result.positions[i] = GI_LayoutPosition(region, probe).xyz;
         result.weights[i] = i < 4u ? lower[i] : upper[i - 4u];
@@ -59,10 +63,10 @@ GIProbeCandidates GI_GatherProbeCandidates(uint region, ivec3 counts,
         if (leaf != GI_INVALID_ADDRESS)
         {
             result = GI_GatherCellCandidates(region, leaf, samplePos);
-            // 已有叶的发布、朝向、遮挡或零照度仍交给原采样规则；不以最终权重触发回退。
+            // 完整驻留的叶保持原发布/遮挡语义；缺页才尝试粗层。
             if (GI_HasCandidateAddresses(result)) return result;
         }
-        // 仅空间 miss 读取父层；每次返回同一层最多八个真实来源，不累加父子光照。
+        // 空间 miss 或缺页读取父层；每次返回同一层最多八个真实来源，不累加父子光照。
         uint maximumDepth = min(GI_LayoutRegionWord(region, 3u).x, 24u);
         for (uint depth = 0u; node != GI_INVALID_ADDRESS && depth <= maximumDepth; ++depth)
         {

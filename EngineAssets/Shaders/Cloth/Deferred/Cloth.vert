@@ -34,12 +34,10 @@ void main()
     surface.bitangent = VansBuildBitangent(normal, tangentFrame.xyz, tangentFrame.w);
     VansApplyVertexDeformation(surface, drawData.vertexFeatureMask);
 
-    vec4 previousLocalPosition = position;
-    VansApplyPreviousVertexPositionDeformation(previousLocalPosition, drawData.vertexFeatureMask);
     vec4 worldPosition = ModelMatrix * surface.position;
     gl_Position = VPMatrix * worldPosition;
     motion_current_clip = UnjitteredVPMatrix * worldPosition;
-    motion_previous_clip = LastUnjitteredVPMatrix * PreviousModelMatrix * previousLocalPosition;
+    motion_previous_clip = LastUnjitteredVPMatrix * VansGetPreviousWorldPosition(position, drawData.vertexFeatureMask, PreviousModelMatrix);
     mat3 normalMatrix = mat3(NormalMatrix);
     normal_ws    = normalize(normalMatrix * surface.normal);
     // Tangent vectors follow the model's linear transform; only normals use

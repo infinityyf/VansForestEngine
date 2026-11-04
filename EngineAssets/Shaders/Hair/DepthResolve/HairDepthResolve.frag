@@ -8,5 +8,5 @@ void main()
     uint layer = hairLayerDepths[HairPixelBase(pixel, uint(textureSize(opaqueDepth, 0).x)) + HAIR_LAYER_COUNT - 1u];
     // Empty/partially occupied pixels retain opaque occlusion. Never modify main depth.
     float hairDepth = layer == 0xffffffffu ? 1.0 : uintBitsToFloat(layer);
-    gl_FragDepth = min(hairDepth, texelFetch(opaqueDepth, pixel, 0).r);
+    gl_FragDepth = min(hairDepth,texelFetch(opaqueDepth,pixel,0).r);
 }

@@ -6,6 +6,7 @@
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
 #include "../SSGI/SSGISurface.glsl"
+#include "../SSGI/SSGILightingConfidence.glsl"
 #include "../GI/GIReceiverOrigin.glsl"
 #include "../BRDF/ReflectionProbeData.glsl"
 
@@ -16,27 +17,18 @@ layout(set = 1, binding = 1) uniform sampler2D inputDepth;
 layout(set = 1, binding = 2) uniform sampler2D inputPosition;
 layout(set = 1, binding = 3) uniform sampler2D inputMaterial;
 layout(set = 1, binding = 4) uniform samplerCube inputSkyDiffuse;
-layout(set = 1, binding = 5, rgba16f) writeonly uniform image2D outputRadiance;
+layout(set = 1, binding = 5, rgba16f) uniform image2D outputRadiance;
 layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D outputSurface;
 
-struct SSGIRegionParams
-{
-    vec4 volumeMin;
-    vec4 volumeSizeAndBias;
-    vec4 traceParams;
-    vec4 gridDimensionsAndPriority;
-};
+#include "../GI/GIConsumerParameters.glsl"
 
 layout(set = 1, binding = 7) uniform SSGIProbeCacheInfo
 {
-    vec4 screenSize;
-    vec4 regionInfo;
-    SSGIRegionParams regions[GI_MAX_REGION_COUNT];
-    vec4 deferredProbeDebug;
+    GI_CONSUMER_PARAMETER_FIELDS
 };
 
-layout(set = 1, binding = 8) uniform sampler2D irradianceAtlas[GI_MAX_REGION_COUNT];
-layout(set = 1, binding = 9) uniform sampler2D visibilityAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 8) uniform sampler2DArray irradianceAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 9) uniform sampler2DArray visibilityAtlas[GI_MAX_REGION_COUNT];
 
 #include "../GI/GIProbeStateData.glsl"
 layout(set = 1, binding = 10, std430) readonly buffer ProbeStateBuffer
@@ -71,13 +63,14 @@ GIProbeState LoadScreenCacheProbeState(uint regionIndex, uint probeLinearIndex)
 const int SSGI_PROBE_CACHE_TILE_SIZE = 4;
 const int SSGI_PROBE_CACHE_TILE_SHIFT = 2;
 const float SSGI_TRACE_MAX_DISTANCE = 32.0;
-const float SSGI_TRACE_BASE_PIXEL_STEP = 1.5;
+// 世界原点已经偏移；不再按整像素切掉近场辐亮度。
+const float SSGI_TRACE_BASE_PIXEL_STEP = 0.0;
 const int SSGI_TRACE_ITERATION_BUDGET = 128;
 const float SSGI_STABLE_WORLD_SEED_SCALE = 16.0;
-// 四分之一分辨率缓存每个 texel 使用 4 条射线。相对于全分辨率仍只有
-// 0.25 ray / pixel，但可显著降低单个 4x4 screen probe 的块状方差。
-const uint SSGI_PROBE_RAY_COUNT = 4u;
-// 每帧前进四个方向，在完整 512 点序列上积累，避免每四帧重复同一组 16 条射线。
+// 四分之一分辨率缓存每个 texel 使用2条渐进R2射线，即0.125ray/pixel。
+// 保留原有历史重投影与时域滤波，降低每帧屏幕追踪量。
+const uint SSGI_PROBE_RAY_COUNT = 2u;
+// 每帧按实际射线数推进，在完整512点序列上积累。
 
 vec3 CosineWeightedDirection(vec2 u, mat3 TBN)
 {
@@ -127,20 +120,22 @@ vec3 ComputeCacheGeometricNormal(
     ivec2 downCoord = ivec2(pixelCoord.x, max(pixelCoord.y - 1, 0));
     ivec2 upCoord = ivec2(pixelCoord.x, min(pixelCoord.y + 1, imageSize.y - 1));
     vec4 center = vec4(centerPosition, 1.0);
-    vec3 dx = SSGI_SurfaceDerivative(center, texelFetch(inputPosition, leftCoord, 0), texelFetch(inputPosition, rightCoord, 0));
-    vec3 dy = SSGI_SurfaceDerivative(center, texelFetch(inputPosition, downCoord, 0), texelFetch(inputPosition, upCoord, 0));
+    vec3 dx = SSGI_SurfaceDerivative(center, texelFetch(inputPosition, leftCoord, 0), texelFetch(inputPosition, rightCoord, 0),
+        fallback, texelFetch(inputNormal, leftCoord, 0).xyz, texelFetch(inputNormal, rightCoord, 0).xyz);
+    vec3 dy = SSGI_SurfaceDerivative(center, texelFetch(inputPosition, downCoord, 0), texelFetch(inputPosition, upCoord, 0),
+        fallback, texelFetch(inputNormal, downCoord, 0).xyz, texelFetch(inputNormal, upCoord, 0).xyz);
     footprint = max(length(dx), length(dy));
     return SSGI_NormalFromDerivatives(dx, dy, fallback);
 }
 
 vec4 SampleRegionDDGI(uint regionIndex, vec3 worldPosition, GIReceiverNormals normal, float normalBiasScale)
 {
-    SSGIRegionParams region = regions[regionIndex];
+    GIRegionParams region = regions[regionIndex];
     GIProbeLighting value = GI_SampleProbeIrradianceAtlas(regionIndex, ivec3(region.gridDimensionsAndPriority.xyz),
         irradianceAtlas[nonuniformEXT(regionIndex)], visibilityAtlas[nonuniformEXT(regionIndex)],
         worldPosition, normal, region.volumeMin.xyz, region.volumeSizeAndBias.xyz,
-        region.volumeSizeAndBias.w * normalBiasScale, 1.0,
-        int(round(region.volumeMin.w)), int(round(region.traceParams.w)));
+        region.volumeSizeAndBias.w * normalBiasScale, 1.0);
+    receiverLightingCorrection = value.visibilityCorrection;
     return vec4(value.irradiance, value.published);
 }
 #define GI_SAMPLE_REGION SampleRegionDDGI
@@ -189,6 +184,37 @@ void main()
         ? clamp(normalData.w, 0.0, 1.0)
         : 0.0;
     GI_SetReceiverVisibility(anchorCoord, positionData, geometricNormal, float(materialId), anchorFootprint);
+    // 缓存只保留一个成功帧：相位由既有 SSGI 历史 owner 推进，拒绝帧后强制完整刷新。
+    // 同屏锚点的世界位置、法线、材质和遮挡证据一致时才保留；移动/显隐及强光变化立即更新。
+    uint schedule=uint(lightingMaximum.w);
+    uint parity=uint(cacheCoord.x+cacheCoord.y)&1u;
+    bool strongLighting=lightingMinimum.w>=.5 && SSGI_LightingResponseAt(worldPosition);
+    if(schedule>=4u && historyFrameParams.x>=.5 && !strongLighting && parity!=(schedule&1u))
+    {
+        vec4 previous=texelFetch(inputHistorySurface,anchorCoord,0);
+        float coordinate=max(max(abs(worldPosition.x),abs(worldPosition.y)),abs(worldPosition.z));
+        float tolerance=max(anchorFootprint*1.5,max(.00001,coordinate*2.3841858e-7));
+        bool stable=SSGI_HistorySurfaceMatches(previous,positionData,geometricNormal,shadingNormal,float(materialId),anchorFootprint) &&
+            dot(SSGI_DecodeNormal(vec2(uint(previous.w)&255u,(uint(previous.w)>>8u)&255u)/255.0),shadingNormal)>=.995 &&
+            length(previous.xyz-worldPosition)<=tolerance;
+        if(receiverRecordValid)
+        {
+            uint before=floatBitsToUint(receiverRecord.anchor.w);
+            stable=stable && all(equal(receiverRecord.metadata.zw,uvec2(before&65535u,before>>16u)));
+        }
+        if(stable)
+        {
+            vec4 retained=imageLoad(outputRadiance,cacheCoord);
+            if(abs(retained.a)>=.5 && !any(isnan(retained)) && !any(isinf(retained)))
+            {
+                // 纠正是事件而不是辐照度本身，保留旧 RGB 时不能再次传播上一帧的纠正脉冲。
+                retained.a=SSGI_EncodeLightingSignal(SSGI_DecodeLightingSignal(retained.a,true).x,0.0,true);
+                imageStore(outputRadiance,cacheCoord,retained);
+                imageStore(outputSurface,cacheCoord,vec4(geometricNormal,positionData.w));
+                return;
+            }
+        }
+    }
     vec3 fallbackIrradiance = SSGI_EvaluateFallback(
         worldPosition, GIReceiverNormals(geometricNormal, shadingNormal), vegetationTranslucency);
     vec3 accumulatedIrradiance = vec3(0.0);
@@ -224,7 +250,8 @@ void main()
             maxTraceDistance,
             SSGI_TRACE_BASE_PIXEL_STEP,
             0.02,
-            SSGI_TRACE_ITERATION_BUDGET);
+            SSGI_TRACE_ITERATION_BUDGET,
+            max(0.0001, 2.3841858e-7 * float(max(fullSize.x, fullSize.y))));
 
         if (traceResult.hit && historyFrameParams.x >= 0.5)
         {
@@ -273,11 +300,11 @@ void main()
     // Keep the cache surface depth identical to the full-resolution consumer:
     // all deferred GBuffer writers already publish positive linear depth in w.
     float linearDepth = max(positionData.w, NearPlane);
-    // 0 means invalid cache texel.  Valid entries encode 1 + screen confidence
-    // so reconstruction can preserve both validity and temporal confidence in
-    // the existing RGBA16F resource without allocating another texture.
+    // 只传递实际参与最终积分的 DDGI 贡献纠正，可靠屏幕命中不受无关缺项影响。
+    float lightingResponse = SSGI_ContributionResponse(irradiance,
+        receiverLightingCorrection * (1.0 - screenHitConfidence));
     imageStore(outputRadiance, cacheCoord,
-        vec4(max(irradiance, vec3(0.0)), 1.0 + screenHitConfidence));
+        vec4(max(irradiance, vec3(0.0)), SSGI_EncodeLightingSignal(screenHitConfidence, lightingResponse, true)));
     imageStore(outputSurface, cacheCoord,
         vec4(geometricNormal, linearDepth));
 }

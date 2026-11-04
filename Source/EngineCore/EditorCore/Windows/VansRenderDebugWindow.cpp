@@ -1,4 +1,7 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "VansRenderDebugWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IRenderEditorAPI.h"
 #include "imgui.h"
@@ -26,7 +29,7 @@ namespace
 			return;
 		}
 
-		if (ImGui::BeginTable(tableId, 2, ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable))
+		if (ImGui::BeginTable(tableId, 2, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_Resizable))
 		{
 			for (const auto& preview : previews)
 			{
@@ -52,7 +55,7 @@ namespace
 		ImGui::Text("Nearest depths + total optical depth; bounded storage.");
         ImGui::TextWrapped("White coverage = opaque; optical depth is scaled by 16. Depth: black = no sample, brighter = farther (log distance). Color uses C/(1+C) and gamma for inspection.");
         ImGui::TextWrapped("Previews refresh while this section is visible. No active Hair = no preview; after resize, wait one frame. Depth layers are nearest samples, not separate lit layers.");
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 
 		Vans::EditorAPI::RenderTextureFilter filter;
 		filter.category = "hair_debug";
@@ -76,7 +79,7 @@ namespace
 
 	void DrawPipelineRegistryStats(Vans::EditorAPI::IRenderEditorAPI& editorAPI)
 	{
-		if (!ImGui::CollapsingHeader("Pipeline Registry", ImGuiTreeNodeFlags_DefaultOpen))
+		if (!VansEditorWidgets::SectionHeader("Pipeline Registry", ImGuiTreeNodeFlags_DefaultOpen))
 		{
 			return;
 		}
@@ -87,7 +90,7 @@ namespace
 		ImGui::Text("Total Active: %llu", ToImGuiCount(stats.totalActiveCount));
 		ImGui::Text("Total Expired: %llu", ToImGuiCount(stats.totalExpiredCount));
 
-		if (ImGui::BeginTable("PipelineRegistryStatsTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+		if (ImGui::BeginTable("PipelineRegistryStatsTable", 4, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg))
 		{
 			ImGui::TableSetupColumn("Type");
 			ImGui::TableSetupColumn("Buckets");
@@ -104,15 +107,15 @@ namespace
 
 	void DrawRenderDocControls(Vans::EditorAPI::IRenderEditorAPI& editorAPI)
 	{
-		if (!ImGui::CollapsingHeader("RenderDoc Capture", ImGuiTreeNodeFlags_DefaultOpen))
+		if (!VansEditorWidgets::SectionHeader("RenderDoc Capture", ImGuiTreeNodeFlags_DefaultOpen))
 		{
 			return;
 		}
 
 		Vans::EditorAPI::RenderDocStatusSnapshot status = editorAPI.GetRenderDocStatus();
 		const ImVec4 statusColor = status.available
-			? ImVec4(0.30f, 0.85f, 0.45f, 1.0f)
-			: ImVec4(0.95f, 0.65f, 0.20f, 1.0f);
+			? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success)
+			: VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Warning);
 		ImGui::TextColored(statusColor, "%s", status.available ? "Injected / ready" : "Not injected");
 		ImGui::TextWrapped("%s", status.message.c_str());
 
@@ -145,7 +148,7 @@ namespace
 
 		if (status.frameCapturing)
 		{
-			ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.25f, 1.0f), "Capturing frame...");
+			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "Capturing frame...");
 		}
 		else if (ImGui::Button("Capture Next Frame"))
 		{
@@ -161,7 +164,7 @@ namespace
 
 	void DrawRenderBackendDiagnostics(Vans::EditorAPI::IRenderEditorAPI& editorAPI)
 	{
-		if (!ImGui::CollapsingHeader("Render Backend Diagnostics", ImGuiTreeNodeFlags_DefaultOpen))
+		if (!VansEditorWidgets::SectionHeader("Render Backend Diagnostics", ImGuiTreeNodeFlags_DefaultOpen))
 		{
 			return;
 		}
@@ -169,7 +172,7 @@ namespace
 		const Vans::EditorAPI::RenderBackendDiagnostics diagnostics =
 			editorAPI.GetRenderBackendDiagnostics(false);
 
-		if (ImGui::BeginTable("RenderBackendDiagnosticsTable", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+		if (ImGui::BeginTable("RenderBackendDiagnosticsTable", 2, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg))
 		{
 			ImGui::TableSetupColumn("Metric");
 			ImGui::TableSetupColumn("Value");
@@ -182,7 +185,7 @@ namespace
 				ImGui::TextUnformatted(label);
 				ImGui::TableNextColumn();
 				ImGui::TextColored(
-					value ? ImVec4(0.30f, 0.85f, 0.45f, 1.0f) : ImVec4(0.95f, 0.35f, 0.25f, 1.0f),
+					value ? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success) : VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error),
 					"%s",
 					value ? "true" : "false");
 			};
@@ -237,7 +240,7 @@ namespace
 			ImGui::EndTable();
 		}
 
-		if (ImGui::CollapsingHeader("RenderGraph Summary"))
+		if (VansEditorWidgets::SectionHeader("RenderGraph Summary"))
 		{
 			const Vans::EditorAPI::RenderBackendDiagnostics summaryDiagnostics =
 				editorAPI.GetRenderBackendDiagnostics(true);
@@ -275,7 +278,7 @@ void VansGraphics::VansRenderDebugWindow::ShowWindow(Vans::EditorAPI::IEngineEdi
 		if (ImGui::Begin("Render Debug", VansGraphics::VansEditorWindow::WindowOpenState(VansGraphics::VansEditorWindowId::RenderDebug)))
 		{
 			ImGui::TextWrapped("GTAO: white = unoccluded, black = fully occluded. Denoised visibility feeds Deferred before material AO. Grass R/G store front/back hemisphere visibility.");
-			if (ImGui::CollapsingHeader("Ambient Reflection Sky Cache", ImGuiTreeNodeFlags_DefaultOpen))
+			if (VansEditorWidgets::SectionHeader("Ambient Reflection Sky Cache", ImGuiTreeNodeFlags_DefaultOpen))
 			{
 				int mode = static_cast<int>(renderAPI.GetAmbientSkyCacheDebugMode());
 				const char* modes[] = { "Off", "Cached Visibility", "Cache Confidence", "Sky Residual" };
@@ -283,17 +286,17 @@ void VansGraphics::VansRenderDebugWindow::ShowWindow(Vans::EditorAPI::IEngineEdi
 					renderAPI.SetAmbientSkyCacheDebugMode(static_cast<std::uint32_t>(std::max(mode, 0)));
 				ImGui::TextDisabled("Only the uncovered sky residual is attenuated; SSR and local probes remain unchanged.");
 			}
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			Vans::EditorAPI::RenderTextureFilter filter;
 			filter.category = "render_debug";
-			if (ImGui::CollapsingHeader("Hair Intermediate Results"))
+			if (VansEditorWidgets::SectionHeader("Hair Intermediate Results"))
 				DrawHairPreviews(renderAPI);
 			DrawPreviewTable("RenderDebugTable", renderAPI.QueryRenderTexturePreviews(filter));
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			DrawRenderDocControls(renderAPI);
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			DrawRenderBackendDiagnostics(renderAPI);
-			ImGui::Separator();
+			VansGraphics::VansEditorWidgets::TaskSpacing();
 			DrawPipelineRegistryStats(renderAPI);
 		}
 		ImGui::End();

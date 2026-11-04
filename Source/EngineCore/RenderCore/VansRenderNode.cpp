@@ -1,6 +1,6 @@
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include "VansRenderNode.h"
-#include "Animation/VansAnimationGpuBinding.h"
+#include "Animation/VansAnimationRenderBinding.h"
 #include "PcgCore/VansPcgSplineFieldResources.h"
 #include "VansPostProcessProfile.h"
 #include "VansDrawSubmission.h"
@@ -16,6 +16,7 @@
 #include "../Util/VansProfiler.h"
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 using namespace VansGraphics;
@@ -23,6 +24,29 @@ using namespace VansGraphics;
 namespace
 {
 	std::atomic<std::uint64_t> g_RenderNodeDescriptorValidationFailures{ 0 };
+
+	bool SameVectorInput(const glm::vec3& a, const glm::vec3& b)
+	{
+		return std::memcmp(&a.x, &b.x, sizeof(float) * 3) == 0;
+	}
+
+	bool SameTransformInput(const Vans::VansTransform& a, const Vans::VansTransform& b)
+	{
+		return SameVectorInput(a.m_Position, b.m_Position) &&
+			SameVectorInput(a.m_Rotation, b.m_Rotation) && SameVectorInput(a.m_Scale, b.m_Scale);
+	}
+
+	std::array<glm::vec3, 5> LocalBoundsInputs(const VansMeshLocalOBB& local)
+	{
+		return { local.center, local.axes[0], local.axes[1], local.axes[2], local.halfExtent };
+	}
+
+	bool SameLocalBoundsInputs(const std::array<glm::vec3, 5>& a, const VansMeshLocalOBB& b)
+	{
+		return SameVectorInput(a[0], b.center) && SameVectorInput(a[1], b.axes[0]) &&
+			SameVectorInput(a[2], b.axes[1]) && SameVectorInput(a[3], b.axes[2]) &&
+			SameVectorInput(a[4], b.halfExtent);
+	}
 }
 
 VansGraphics::VansRenderNode::VansRenderNode(VkDevice& device, RenderNodeType typee)
@@ -165,6 +189,9 @@ void VansGraphics::VansRenderNode::UpdateAnimationDescriptorSetForSlot(std::uint
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_PREVIOUS_BONE_SSBO,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		{{ m_VertexDeformationState.gpuBinding->GetPreviousPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
+    descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_PREVIOUS_WORLD_SSBO,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        {{ m_VertexDeformationState.gpuBinding->GetCurrentPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
 	descriptors->CommitDescriptorUpdates();
 	m_AnimationDescriptorDirtySlots[slot] = false;
 }
@@ -182,54 +209,77 @@ void VansGraphics::VansRenderNode::RecreateDescriptorSets(
 void VansGraphics::VansRenderNode::ComputeModelDataFromTransform()
 {
 	const Vans::VansTransform& transform = Vans::VansTransformStore::Read(m_TransformID);
+	// Write 不要求同步推进 dirty revision；逐位核对实际输入，保留所有既有写入路径。
+	if (!m_ModelTransformValid || !SameTransformInput(m_ModelTransformInput, transform))
+	{
+		// Build model matrix
+		m_ModelData.ModelMatrix = glm::translate(glm::mat4x4(1.0f), transform.m_Position);
 	
-	// Build model matrix
-	m_ModelData.ModelMatrix = glm::translate(glm::mat4x4(1.0f), transform.m_Position);
+		glm::vec3 radians = glm::radians(transform.m_Rotation);
+		glm::mat4 rotX = glm::rotate(glm::mat4(1.0f), radians.x, glm::vec3(1, 0, 0));
+		glm::mat4 rotY = glm::rotate(glm::mat4(1.0f), radians.y, glm::vec3(0, 1, 0));
+		glm::mat4 rotZ = glm::rotate(glm::mat4(1.0f), radians.z, glm::vec3(0, 0, 1));
 	
-	glm::vec3 radians = glm::radians(transform.m_Rotation);
-	glm::mat4 rotX = glm::rotate(glm::mat4(1.0f), radians.x, glm::vec3(1, 0, 0));
-	glm::mat4 rotY = glm::rotate(glm::mat4(1.0f), radians.y, glm::vec3(0, 1, 0));
-	glm::mat4 rotZ = glm::rotate(glm::mat4(1.0f), radians.z, glm::vec3(0, 0, 1));
+		// XYZ order: first X, then Y, then Z
+		glm::mat4 rotationMatrix = rotZ * rotY * rotX;
+		m_ModelData.ModelMatrix = m_ModelData.ModelMatrix * rotationMatrix;
 	
-	// XYZ order: first X, then Y, then Z
-	glm::mat4 rotationMatrix = rotZ * rotY * rotX;
-	m_ModelData.ModelMatrix = m_ModelData.ModelMatrix * rotationMatrix;
-	
-	m_ModelData.ModelMatrix = glm::scale(m_ModelData.ModelMatrix, transform.m_Scale);
-	m_ModelData.NormalMatrix = glm::transpose(glm::inverse(m_ModelData.ModelMatrix));
+		m_ModelData.ModelMatrix = glm::scale(m_ModelData.ModelMatrix, transform.m_Scale);
+		m_ModelData.NormalMatrix = glm::transpose(glm::inverse(m_ModelData.ModelMatrix));
+		m_ModelTransformInput = transform;
+		m_ModelTransformValid = true;
+	}
+	// 贴花接收组与阈值独立于矩阵输入，必须每次刷新。
 	m_ModelData.Postion = glm::vec4(transform.m_Position, static_cast<float>(m_DecalReceiverId));
 	m_ModelData.Scale = glm::vec4(transform.m_Scale, m_DecalMinimumNormalDot);
 }
 
 void VansGraphics::VansRenderNode::UpdateWorldBoundsFromModelData()
 {
+    if (m_ClothWorldBounds)
+    { m_WorldBounds=*m_ClothWorldBounds;m_HasWorldBounds=m_WorldBounds.IsValid();return; }
 	m_HasWorldBounds = false;
 	m_WorldBounds = VansRenderBounds{};
 	if (m_Mesh == nullptr || !m_Mesh->HasLocalOBB() || m_HasSkeletonBone)
 		return;
 
 	const VansMeshLocalOBB& localOBB = m_Mesh->GetLocalOBB();
-	m_WorldBounds = MakeRenderBoundsFromLocalOBB(
-		localOBB.center,
-		localOBB.axes,
-		localOBB.halfExtent,
-		m_ModelData.ModelMatrix);
+	if (!m_ModelBoundsMemo.initialized ||
+		!SameLocalBoundsInputs(m_ModelBoundsMemo.localInputs, localOBB) ||
+		std::memcmp(&m_ModelBoundsInput, &m_ModelData.ModelMatrix, sizeof(glm::mat4)) != 0)
+	{
+		m_ModelBoundsMemo.result = MakeRenderBoundsFromLocalOBB(
+			localOBB.center, localOBB.axes, localOBB.halfExtent, m_ModelData.ModelMatrix);
+		m_ModelBoundsMemo.localInputs = LocalBoundsInputs(localOBB);
+		m_ModelBoundsInput = m_ModelData.ModelMatrix;
+		m_ModelBoundsMemo.initialized = true;
+	}
+	m_WorldBounds = m_ModelBoundsMemo.result;
 	m_HasWorldBounds = m_WorldBounds.IsValid();
 }
 
 void VansGraphics::VansRenderNode::UpdateWorldBoundsFromTransform()
 {
+    if (m_ClothWorldBounds)
+    { m_WorldBounds=*m_ClothWorldBounds;m_HasWorldBounds=m_WorldBounds.IsValid();return; }
 	m_HasWorldBounds = false;
 	m_WorldBounds = VansRenderBounds{};
 	if (m_Mesh == nullptr || !m_Mesh->HasLocalOBB() || m_HasSkeletonBone)
 		return;
 
 	const VansMeshLocalOBB& localOBB = m_Mesh->GetLocalOBB();
-	m_WorldBounds = MakeRenderBoundsFromLocalOBB(
-		localOBB.center,
-		localOBB.axes,
-		localOBB.halfExtent,
-		GetTransformMatrix());
+	const auto& transform = Vans::VansTransformStore::Read(m_TransformID);
+	if (!m_TransformBoundsMemo.initialized ||
+		!SameLocalBoundsInputs(m_TransformBoundsMemo.localInputs, localOBB) ||
+		!SameTransformInput(m_TransformBoundsInput, transform))
+	{
+		m_TransformBoundsMemo.result = MakeRenderBoundsFromLocalOBB(
+			localOBB.center, localOBB.axes, localOBB.halfExtent, transform.GetModelMatrix());
+		m_TransformBoundsMemo.localInputs = LocalBoundsInputs(localOBB);
+		m_TransformBoundsInput = transform;
+		m_TransformBoundsMemo.initialized = true;
+	}
+	m_WorldBounds = m_TransformBoundsMemo.result;
 	m_HasWorldBounds = m_WorldBounds.IsValid();
 }
 
@@ -249,6 +299,7 @@ bool VansGraphics::VansRenderNode::HasValidSkeletalSkinningResources() const
 std::uint32_t VansGraphics::VansRenderNode::BuildVertexFeatureMask() const
 {
 	std::uint32_t mask = m_VertexDeformationState.BuildFeatureMask();
+    if (m_ClothRenderBinding) return VANS_VERTEX_FEATURE_CLOTH;
 	if (HasValidSkeletalSkinningResources())
 		mask |= VANS_VERTEX_FEATURE_SKELETAL_SKINNING;
 	return mask;
@@ -913,46 +964,9 @@ void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialMana
 		return;
 	}
 
-	std::vector<VkDescriptorImageInfo> giIrradianceInfos;
-	std::vector<VkDescriptorImageInfo> giVisibilityInfos;
-	std::vector<VkDescriptorBufferInfo> giProbeStateInfos;
-	giIrradianceInfos.reserve(kGIMaximumRegionCount);
-	giVisibilityInfos.reserve(kGIMaximumRegionCount);
-	giProbeStateInfos.reserve(kGIMaximumRegionCount);
-	auto& rayTracing = runtimeDevice->GetRayTracingContext();
-	const uint32_t availableGIRegions = std::min(rayTracing.GetGIRegionCount(), kGIMaximumRegionCount);
-	for (uint32_t regionIndex = 0u; regionIndex < availableGIRegions; ++regionIndex)
-	{
-		VansTexture* irradianceAtlas = rayTracing.GetGIRegionIrradianceAtlas(regionIndex);
-		VansTexture* visibilityAtlas = rayTracing.GetGIRegionVisibilityAtlas(regionIndex);
-		const VansVKBuffer* probeState = rayTracing.GetGIRegionProbeStateBuffer(regionIndex);
-		if (irradianceAtlas == nullptr || visibilityAtlas == nullptr ||
-			probeState == nullptr || probeState->GetNativeBuffer() == VK_NULL_HANDLE)
-			continue;
-		giIrradianceInfos.push_back({
-			irradianceAtlas->GetImage().GetSampler(),
-			irradianceAtlas->GetImage().GetImageView(),
-			VK_IMAGE_LAYOUT_GENERAL });
-		giVisibilityInfos.push_back({
-			visibilityAtlas->GetImage().GetSampler(),
-			visibilityAtlas->GetImage().GetImageView(),
-			VK_IMAGE_LAYOUT_GENERAL });
-		giProbeStateInfos.push_back({
-			probeState->GetNativeBuffer(),
-			0,
-			probeState->GetBufferSize() });
-	}
-	if (giIrradianceInfos.empty() || giVisibilityInfos.empty() || giProbeStateInfos.empty())
-	{
-		m_DescriptorsetsDirty = true;
-		return;
-	}
-	while (giIrradianceInfos.size() < kGIMaximumRegionCount)
-	{
-		giIrradianceInfos.push_back(giIrradianceInfos.front());
-		giVisibilityInfos.push_back(giVisibilityInfos.front());
-		giProbeStateInfos.push_back(giProbeStateInfos.front());
-	}
+    const auto giDescriptors = runtimeDevice->GetRayTracingContext().BuildGIConsumerDescriptors();
+    if (!giDescriptors)
+        return;
 
 	auto* descMgr = VansVKDescriptorManager::GetInstance();
 	auto* rp = VansRenderPassManager::GetInstance();
@@ -964,25 +978,28 @@ void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialMana
 	const std::uint32_t frameSlot = static_cast<std::uint32_t>(setIndex / 2u);
 	const bool hasDecalTarget = setIndex % 2u == 0u && frameSlot < rp->GetDecalFrameTargetCount();
 
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetNormal(gbufferTargetSlot).GetSampler(), rp->GetNormal(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetGbuffer0(gbufferTargetSlot).GetSampler(), rp->GetGbuffer0(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetGbuffer1(gbufferTargetSlot).GetSampler(), rp->GetGbuffer1(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetGbuffer2(gbufferTargetSlot).GetSampler(), rp->GetGbuffer2(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+    auto& treeVisibility=rp->GetTreeLocalVisibility(gbufferTargetSlot);
+    descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex],DEFERRED_BINDING_TREE_LOCAL_VISIBILITY,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{treeVisibility.GetSampler(),treeVisibility.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetDepth(gbufferTargetSlot).GetSampler(), rp->GetDepth(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GTAO, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 		{ { gtaoResult->GetImage().GetSampler(), gtaoResult->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SSGI, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { ssgiFilterResult->GetImage().GetSampler(), ssgiFilterResult->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SSR, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 		{ { ssrAaResult->GetImage().GetSampler(), ssrAaResult->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SHADOW_MAP, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetCascadeShadowSampler(), rp->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], 9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_PUNCTUAL_SHADOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		rp->GetPunctualShadowDescriptorInfos());
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SCREEN_SPACE_SHADOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { screenSpaceShadow->GetImage().GetSampler(), screenSpaceShadow->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
@@ -1006,17 +1023,16 @@ void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialMana
 	descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_INFO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 		{ { materialManager.m_SSGI.params.GetNativeBuffer(), 0, materialManager.m_SSGI.params.GetBufferSize() } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_VISIBILITY, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		giVisibilityInfos);
+		giDescriptors->visibility);
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_IRRADIANCE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		giIrradianceInfos);
+		giDescriptors->irradiance);
     const auto& receiverVisibility = materialManager.m_GIReceiverVisibility.current;
-    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], 34u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_RECEIVER_VISIBILITY, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{receiverVisibility.GetNativeBuffer(), 0, receiverVisibility.GetBufferSize()}});
-    const auto& layoutBuffer = rayTracing.GetGIProbeLayoutBuffer();
-    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], 33u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{layoutBuffer.GetNativeBuffer(), 0, layoutBuffer.GetBufferSize()}});
+    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_PROBE_LAYOUT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        {giDescriptors->layout});
     descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex],
-        DEFERRED_BINDING_GI_PROBE_STATE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giProbeStateInfos);
+        DEFERRED_BINDING_GI_PROBE_STATE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState);
         for (uint32_t channel = 0; channel < 3; ++channel)
         {
             VansVKImage& image = !hasDecalTarget ? rp->GetEmptyDecal()

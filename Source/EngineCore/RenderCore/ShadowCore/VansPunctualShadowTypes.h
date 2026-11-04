@@ -96,8 +96,9 @@ namespace VansGraphics
 		VansShadowPolicy policy = VansShadowPolicy::Auto;
 		uint8_t priority = 128;
 		VansShadowResolution resolution = VansShadowResolution::Auto;
-		// 点光更新频率由 Atlas 归属决定：主 Atlas 每帧更新完整六面，
-		// 次 Atlas 仅在入驻时更新一次；此选项只控制聚光灯和矩形灯。
+		// 点光按 Atlas 管理：有效主图集缓存按六面成本错峰，最多复用一帧；
+		// 新分配、迁移和投影变化立即完整更新，次图集保留静态缓存。
+		// updateMode 继续控制聚光灯和矩形灯。
 		VansShadowUpdateMode updateMode = VansShadowUpdateMode::OnChange;
 		VansShadowFallback fallback = VansShadowFallback::ScreenSpace;
 

@@ -230,7 +230,6 @@ const char* ToString(EditorAPI::AssetType assetType)
 	case EditorAPI::AssetType::CameraShakeProfile: return "CameraShakeProfile";
 	case EditorAPI::AssetType::DamageProfile: return "DamageProfile";
 	case EditorAPI::AssetType::GAFEditorLayout: return "GAFEditorLayout";
-    case EditorAPI::AssetType::ClothProfile: return "ClothProfile";
     case EditorAPI::AssetType::SkinProfile: return "SkinProfile";
     case EditorAPI::AssetType::PostProcessProfile: return "PostProcessProfile";
     case EditorAPI::AssetType::RagdollProfile: return "RagdollProfile";
@@ -286,7 +285,6 @@ EditorAPI::AssetType EditorAssetTypeFromString(const std::string& value)
 	if (type == "camerashakeprofile") return EditorAPI::AssetType::CameraShakeProfile;
 	if (type == "damageprofile") return EditorAPI::AssetType::DamageProfile;
 	if (type == "gafeditorlayout") return EditorAPI::AssetType::GAFEditorLayout;
-    if (type == "clothprofile") return EditorAPI::AssetType::ClothProfile;
     if (type == "skinprofile") return EditorAPI::AssetType::SkinProfile;
     if (type == "postprocessprofile") return EditorAPI::AssetType::PostProcessProfile;
     if (type == "ragdollprofile") return EditorAPI::AssetType::RagdollProfile;

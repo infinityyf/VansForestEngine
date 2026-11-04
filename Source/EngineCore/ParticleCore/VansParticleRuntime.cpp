@@ -273,7 +273,7 @@ void VansParticleRuntime::Update(float deltaTime)
 void VansParticleRuntime::Capture()
 {
     auto& frame = m_Frames[m_Back];
-    frame.instances.clear(); frame.medium.clear(); frame.ribbons.clear(); frame.emitters.clear();
+    frame.instances.clear(); frame.surfaceIdentities.clear(); frame.medium.clear(); frame.ribbons.clear(); frame.emitters.clear();
     uint32_t alive = 0;
     float alpha = 1;
     if (m_State == VansParticlePlaybackState::Draining && m_Asset->m_DrainFade > 0)
@@ -293,7 +293,7 @@ void VansParticleRuntime::Capture()
         range.renderSortMode = renderer.m_RenderSortMode;
         if (renderer.m_Type != VansParticleRendererType::None)
         {
-            if (renderer.m_Type == VansParticleRendererType::Billboard) emitter->FillInstanceData(frame.instances,
+            if (renderer.m_Type == VansParticleRendererType::Billboard) emitter->FillInstanceData(frame.instances,frame.surfaceIdentities,
                 std::clamp(float(m_Time)/m_Asset->m_Duration,0.0f,1.0f),
                 std::max(0.f,float(m_Time)));
             if (renderer.m_Type == VansParticleRendererType::Ribbon) emitter->FillRibbonData(frame.ribbons);

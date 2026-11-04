@@ -91,18 +91,13 @@ bool VansGraphics::RenderBoundsChanged(
 		glm::any(glm::greaterThan(glm::abs(a.obb.halfExtent - b.obb.halfExtent), eps));
 }
 
-bool VansGraphics::RenderBoundsIntersectsClipFrustum(
-	const VansRenderBounds& bounds,
-	const glm::mat4& worldToClip)
+VansGraphics::VansRenderClipFrustum::VansRenderClipFrustum(const glm::mat4& worldToClip)
 {
-	if (!bounds.IsValid())
-		return true;
-
 	const glm::vec4 row0 = ClipRow(worldToClip, 0);
 	const glm::vec4 row1 = ClipRow(worldToClip, 1);
 	const glm::vec4 row2 = ClipRow(worldToClip, 2);
 	const glm::vec4 row3 = ClipRow(worldToClip, 3);
-	const glm::vec4 planes[6] = {
+	m_Planes = {
 		row3 + row0,
 		row3 - row0,
 		row3 + row1,
@@ -110,9 +105,15 @@ bool VansGraphics::RenderBoundsIntersectsClipFrustum(
 		row3 + row2,
 		row3 - row2
 	};
+}
+
+bool VansGraphics::VansRenderClipFrustum::Intersects(const VansRenderBounds& bounds) const
+{
+	if (!bounds.IsValid())
+		return true;
 
 	const VansRenderOBB& obb = bounds.obb;
-	for (const glm::vec4& plane : planes)
+	for (const glm::vec4& plane : m_Planes)
 	{
 		const glm::vec3 normal(plane);
 		const float distance = glm::dot(normal, obb.center) + plane.w;
@@ -126,30 +127,16 @@ bool VansGraphics::RenderBoundsIntersectsClipFrustum(
 	return true;
 }
 
-bool VansGraphics::RenderAABBIntersectsClipFrustum(
+bool VansGraphics::VansRenderClipFrustum::IntersectsAABB(
 	const glm::vec3& boundsMin,
-	const glm::vec3& boundsMax,
-	const glm::mat4& worldToClip)
+	const glm::vec3& boundsMax) const
 {
 	if (glm::any(glm::greaterThan(boundsMin, boundsMax)))
 		return true;
 
 	const glm::vec3 center = (boundsMin + boundsMax) * 0.5f;
 	const glm::vec3 halfExtent = (boundsMax - boundsMin) * 0.5f;
-	const glm::vec4 row0 = ClipRow(worldToClip, 0);
-	const glm::vec4 row1 = ClipRow(worldToClip, 1);
-	const glm::vec4 row2 = ClipRow(worldToClip, 2);
-	const glm::vec4 row3 = ClipRow(worldToClip, 3);
-	const glm::vec4 planes[6] = {
-		row3 + row0,
-		row3 - row0,
-		row3 + row1,
-		row3 - row1,
-		row3 + row2,
-		row3 - row2
-	};
-
-	for (const glm::vec4& plane : planes)
+	for (const glm::vec4& plane : m_Planes)
 	{
 		const glm::vec3 normal(plane);
 		const float distance = glm::dot(normal, center) + plane.w;
@@ -158,6 +145,17 @@ bool VansGraphics::RenderAABBIntersectsClipFrustum(
 			return false;
 	}
 	return true;
+}
+
+bool VansGraphics::RenderBoundsIntersectsClipFrustum(const VansRenderBounds& bounds, const glm::mat4& worldToClip)
+{
+	return VansRenderClipFrustum(worldToClip).Intersects(bounds);
+}
+
+bool VansGraphics::RenderAABBIntersectsClipFrustum(
+	const glm::vec3& boundsMin, const glm::vec3& boundsMax, const glm::mat4& worldToClip)
+{
+	return VansRenderClipFrustum(worldToClip).IntersectsAABB(boundsMin, boundsMax);
 }
 
 bool VansGraphics::ProjectRenderBoundsToScreen(
@@ -179,12 +177,19 @@ bool VansGraphics::ProjectRenderBoundsToScreen(
 
 	for (const glm::vec3& corner : bounds.corners)
 	{
+		// 单次投影同时给覆盖证明提供有限值检查，避免调用方重算八个角点。
+		for (int component = 0; component < 3; ++component)
+			if (!std::isfinite(corner[component])) return false;
 		const glm::vec4 viewPos = view * glm::vec4(corner, 1.0f);
+		for (int component = 0; component < 4; ++component)
+			if (!std::isfinite(viewPos[component])) return false;
 		const float linearDepth = -viewPos.z;
 		if (linearDepth <= std::max(nearPlane, 0.001f))
 			return false;
 
 		const glm::vec4 clip = projection * viewPos;
+		for (int component = 0; component < 4; ++component)
+			if (!std::isfinite(clip[component])) return false;
 		if (clip.w <= 0.0001f)
 			return false;
 

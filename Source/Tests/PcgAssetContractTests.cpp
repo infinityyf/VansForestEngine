@@ -56,6 +56,7 @@ VansPlantTypeAsset TreeFixture()
 	asset.name = "User tree";
 	asset.category = VansPlantCategory::Tree;
 	VansPlantVariant variant;
+	variant.lodSettings=DefaultPlantModelLodSettings(VansPlantCategory::Tree);
 	variant.id = "tree-a";
 	variant.name = "User model A";
 	variant.geometry = VansPlantGeometry::Mesh;
@@ -76,6 +77,7 @@ VansPlantTypeAsset TreeFixture()
 	{
 		treeVariant.lod.buildKey = "fixture-" + treeVariant.id;
 		treeVariant.lod.centerRadius = { 0, 1, 0, treeVariant.cullingRadius };
+        treeVariant.lod.sourceBounds={-2,0,-2,2,2,2};treeVariant.lod.rootRadiusXZ=2;
 		for (std::size_t level = 0; level < treeVariant.lodSettings.ratios.size(); ++level)
 		{
 			VansModelLodLevel lodLevel;
@@ -88,6 +90,14 @@ VansPlantTypeAsset TreeFixture()
 			treeVariant.lod.levels.push_back(std::move(lodLevel));
 		}
 	}
+    for(auto& v:asset.variants) {
+        v.shadowProxy=v.lod;v.shadowProxy.buildKey+="-shadow";v.giProxy=v.lod;
+        VansPlantBillboardAsset b;b.buildKey="fixture-billboard-"+v.id;
+        b.model=v.parts.front().mesh;b.material=v.parts.front().material;
+        b.visibilityPositive=VansAssetGuid::FromStableName("fixture-visibility",v.id+"positive");
+        b.visibilityNegative=VansAssetGuid::FromStableName("fixture-visibility",v.id+"negative");
+        b.resolution=2048;b.layout={8,5,8,8};b.anchorRadius=v.lod.centerRadius;v.billboard=b;
+    }
 	return asset;
 }
 
@@ -118,7 +128,7 @@ bool TestPlantSchema()
 		if(!Check(ValidatePlantTypeAsset(collidable,false).empty() && !ValidatePlantTypeAsset(collidable,true).empty(),
 			"An unassigned collision prototype must remain draft-only")) return false;
 	}
-	if (!Check(ValidatePlantTypeAsset(tree, true).empty() && tree.Dependencies().size() == 4 &&
+	if (!Check(ValidatePlantTypeAsset(tree, true).empty() && tree.Dependencies().size() == 8 &&
 		VansPlantTypeAssetCodec::Encode(tree, root, error) &&
 		VansPlantTypeAssetCodec::Decode(root, decoded, error) &&
 		decoded.Dependencies() == tree.Dependencies() && decoded.variants.size() == 2 &&
@@ -126,7 +136,7 @@ bool TestPlantSchema()
 		decoded.variants[1].parts[0].material == Guid("bark"),
 		"Plant round trip lost distinct model/part/material choices: " + error)) return false;
 	auto oneLevelTree = tree;
-	oneLevelTree.render.lodDistances = { 75 };
+	oneLevelTree.render.lodDistances = { 75, 180 };
 	for (auto& variant : oneLevelTree.variants)
 	{
 		variant.lodSettings.ratios = { .35f };
@@ -138,11 +148,11 @@ bool TestPlantSchema()
 		decoded.render.lodDistances == oneLevelTree.render.lodDistances &&
 		decoded.variants[0].lodSettings.ratios == oneLevelTree.variants[0].lodSettings.ratios &&
 		decoded.variants[0].lod.levels.size() == 1,
-		"One-level Tree LOD settings did not validate and round trip")) return false;
+		"Three-level Tree with one derived mesh and a Billboard did not round trip")) return false;
 	auto mismatchedLevels = oneLevelTree;
 	mismatchedLevels.variants[0].lodSettings.ratios = { .5f, .18f };
 	if (!Check(!ValidatePlantTypeAsset(mismatchedLevels, true).empty(),
-		"Per-variant LOD ratios escaped the shared distance count")) return false;
+		"Tree accepted more than one derived mesh before the terminal Billboard")) return false;
 	auto unbakedTree = tree;
 	for (auto& variant : unbakedTree.variants) variant.lod = {};
 	VansPlantTreeRuntimeBounds runtimeBounds;
@@ -255,7 +265,7 @@ bool TestPlantAuthoringLifecycle()
 	const auto* descriptor = VansAssetDocumentTypeRegistry::Get().Find(record->type);
 	Value root;
 	if (!Check(descriptor && VansPlantTypeAssetCodec::Encode(plant, root, error) &&
-		descriptor->validateBeforeSave(plantPath, root).empty() && descriptor->collectDependencies(plantPath, root).size() == 4,
+		descriptor->validateBeforeSave(plantPath, root).empty() && descriptor->collectDependencies(plantPath, root).size() == 8,
 		"Plant document registration failed")) return false;
 	auto openDocument = VansAssetDocumentRegistry::Get().GetOrOpen(plantPath);
 	if (!Check(openDocument && openDocument->sourceDocument.IsLoaded(),
@@ -652,7 +662,7 @@ bool TestRecipeAndExecution()
 	plant.category = VansPlantCategory::Grass;
 	plant.grass.boneCount = 3;
 	plant.grass.bladeHeight = 1;
-	for (auto& variant : plant.variants) variant.footprintRadius = 0;
+    for (auto& variant : plant.variants) {variant.footprintRadius=0;variant.billboard.reset();}
 	const auto plantGuid = Guid("recipe-plant");
 	if (!Check(repository.Publish<VansPlantTypeAsset>(plantGuid, VansAssetType::PlantType, generation++,
 		std::make_shared<const VansPlantTypeAsset>(plant), plant.Dependencies(), error).IsValid(), error)) return false;

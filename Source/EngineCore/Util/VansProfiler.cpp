@@ -1,21 +1,17 @@
 #include "VansProfiler.h"
-#include "VansLog.h"
 
 #if VANS_PROFILER_ENABLED
 
-#include "../RenderCore/VulkanCore/VansVKDevice.h"
-
-#include <nlohmann/json.hpp>
+#include "VansProfilerInternal.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -24,10 +20,22 @@
   #include <Windows.h>
 #endif
 
-using json = nlohmann::json;
-
 namespace
 {
+    void PublishNativeThreadName(const char* name)
+    {
+#ifdef _WIN32
+        // Match the profiler's bounded track label. A truncated UTF-8 sequence
+        // must not change the existing byte-oriented profiler name contract.
+        wchar_t wideName[48]{};
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1,
+            wideName, static_cast<int>(std::size(wideName))) > 0)
+            (void)SetThreadDescription(GetCurrentThread(), wideName);
+#else
+        (void)name;
+#endif
+    }
+
 #ifdef _WIN32
     int64_t NowNs()
     {
@@ -40,9 +48,7 @@ namespace
 
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
-        return static_cast<int64_t>(
-            static_cast<double>(now.QuadPart) * 1.0e9 /
-            static_cast<double>(frequency));
+        return Vans::ProfilerDetail::HostTicksToNs(now.QuadPart, frequency);
     }
 #else
     int64_t NowNs()
@@ -53,60 +59,79 @@ namespace
     }
 #endif
 
+    // 仅由 RenderThread 的成功 Present 通知写入；关闭详细 profiler 时也可采样。
+    // 默认不打开文件、不读取时钟。每 128 个间隔写一次，完整保留慢帧与提交间隙。
+    class VansPresentIntervalCapture final
+    {
+    public:
+        VansPresentIntervalCapture()
+        {
+            const char* path = std::getenv("FORESTENGINE_PRESENT_TIMING_JSONL");
+            if (path == nullptr || *path == '\0') return;
+            try
+            {
+                m_Output.open(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+                if (!m_Output)
+                {
+                    std::fputs("[ERROR] [PresentTiming] Cannot open requested interval output.\n", stderr);
+                    return;
+                }
+#ifdef _WIN32
+                const uint32_t processId = GetCurrentProcessId();
+#else
+                const uint32_t processId = 0;
+#endif
+                m_Output << "{\"event\":\"begin\",\"processId\":" << processId
+                    << ",\"chunkSize\":128,\"metric\":\"successful-vulkan-present-queue-interval\"}\n";
+                m_Output.flush();
+            }
+            catch (...)
+            {
+                std::fputs("[ERROR] [PresentTiming] Invalid interval output path.\n", stderr);
+            }
+        }
+
+        void Record()
+        {
+            if (!m_Output.is_open() || !m_Output.good()) return;
+            const int64_t now = NowNs();
+            if (m_LastNs == 0)
+            {
+                m_LastNs = m_ChunkStartNs = now;
+                return;
+            }
+            m_Intervals[m_Count++] = now - m_LastNs;
+            m_LastNs = now;
+            if (m_Count != m_Intervals.size()) return;
+            m_Output << "{\"event\":\"intervals\",\"chunk\":" << m_Chunk++
+                << ",\"startNs\":" << m_ChunkStartNs << ",\"endNs\":" << now
+                << ",\"intervalsNs\":[";
+            for (size_t index = 0; index < m_Intervals.size(); ++index)
+            {
+                if (index != 0) m_Output << ',';
+                m_Output << m_Intervals[index];
+            }
+            m_Output << "]}\n";
+            m_Output.flush();
+            if (!m_Output.good())
+                std::fputs("[ERROR] [PresentTiming] Interval output write failed.\n", stderr);
+            m_Count = 0;
+            m_ChunkStartNs = now;
+        }
+
+    private:
+        std::ofstream m_Output;
+        std::array<int64_t, 128> m_Intervals{};
+        size_t m_Count = 0;
+        uint64_t m_Chunk = 0;
+        int64_t m_LastNs = 0, m_ChunkStartNs = 0;
+    };
+
     double NsToUs(int64_t nanoseconds)
     {
         return static_cast<double>(nanoseconds) * 1.0e-3;
     }
 
-    int64_t GpuTimestampDelta(uint64_t value, uint64_t reference, uint32_t validBits)
-    {
-        if (validBits == 0u)
-            return 0;
-        if (validBits >= 64u)
-            return static_cast<int64_t>(value - reference);
-
-        const uint64_t mask = (uint64_t{ 1 } << validBits) - 1u;
-        const uint64_t signBit = uint64_t{ 1 } << (validBits - 1u);
-        uint64_t difference = (value - reference) & mask;
-        if ((difference & signBit) != 0u)
-            difference |= ~mask;
-        return static_cast<int64_t>(difference);
-    }
-
-    const char* CategoryName(Vans::ProfileCategory category)
-    {
-        switch (category)
-        {
-        case Vans::ProfileCategory::Frame:         return "Frame";
-        case Vans::ProfileCategory::Editor:        return "Editor";
-        case Vans::ProfileCategory::Script:        return "Script";
-        case Vans::ProfileCategory::Physics:       return "Physics";
-        case Vans::ProfileCategory::Animation:     return "Animation";
-        case Vans::ProfileCategory::Particles:     return "Particles";
-        case Vans::ProfileCategory::Audio:         return "Audio";
-        case Vans::ProfileCategory::Video:         return "Video";
-        case Vans::ProfileCategory::RuntimeUI:     return "RuntimeUI";
-        case Vans::ProfileCategory::RenderPrepare: return "RenderPrepare";
-        case Vans::ProfileCategory::CommandRecord: return "CommandRecord";
-        case Vans::ProfileCategory::VulkanSubmit:  return "VulkanSubmit";
-        case Vans::ProfileCategory::GPU:           return "GPU";
-        case Vans::ProfileCategory::JobSystem:     return "JobSystem";
-        case Vans::ProfileCategory::Wait:          return "Wait";
-        case Vans::ProfileCategory::IO:            return "IO";
-        default:                                   return "Other";
-        }
-    }
-
-    const char* TrackTypeName(Vans::ProfileTrackType type)
-    {
-        switch (type)
-        {
-        case Vans::ProfileTrackType::CpuThread: return "CpuThread";
-        case Vans::ProfileTrackType::GpuQueue:  return "GpuQueue";
-        case Vans::ProfileTrackType::Marker:    return "Marker";
-        default:                                return "Unknown";
-        }
-    }
 }
 
 Vans::VansCpuProfiler& Vans::VansCpuProfiler::Get()
@@ -123,341 +148,382 @@ Vans::VansCpuProfiler::ThreadContext& Vans::VansCpuProfiler::GetThreadContext()
 
 uint64_t Vans::VansCpuProfiler::GetCurrentThreadIdValue()
 {
+#ifdef _WIN32
+    // Native IDs allow exported tracks to be joined with ETW scheduling data.
+    return static_cast<uint64_t>(GetCurrentThreadId());
+#else
     return static_cast<uint64_t>(
         std::hash<std::thread::id>{}(std::this_thread::get_id()));
+#endif
 }
 
-uint64_t Vans::VansCpuProfiler::MakeToken(uint32_t bufferIndex, uint64_t frameIndex)
+uint64_t Vans::VansCpuProfiler::AllocateIdentity()
 {
-    return ((frameIndex + 1u) << 8u) | static_cast<uint64_t>(bufferIndex + 1u);
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-uint32_t Vans::VansCpuProfiler::TokenBufferIndex(uint64_t token)
-{
-    const uint32_t encoded = static_cast<uint32_t>(token & 0xffu);
-    return encoded == 0u ? FRAME_BUFFER_COUNT : encoded - 1u;
-}
+int64_t Vans::VansCpuProfiler::NowNs() { return ::NowNs(); }
 
-uint64_t Vans::VansCpuProfiler::TokenFrameIndex(uint64_t token)
+std::shared_ptr<Vans::VansCpuProfiler::ThreadBuffer> Vans::VansCpuProfiler::GetThreadBuffer()
 {
-    return token == INVALID_TOKEN ? INVALID_FRAME_INDEX : (token >> 8u) - 1u;
-}
-
-void Vans::VansCpuProfiler::CopyText(
-    char* destination,
-    uint32_t destinationSize,
-    const char* source)
-{
-    if (destination == nullptr || destinationSize == 0u)
-        return;
-    std::snprintf(destination, destinationSize, "%s", source != nullptr ? source : "?");
-}
-
-uint64_t Vans::VansCpuProfiler::FindFrameToken(uint64_t frameIndex) const
-{
-    if (frameIndex == INVALID_FRAME_INDEX)
-        return INVALID_TOKEN;
-
-    for (uint32_t bufferIndex = 0; bufferIndex < FRAME_BUFFER_COUNT; ++bufferIndex)
+    auto& context = GetThreadContext();
+    if (context.ownerId == m_OwnerId && context.buffer) return context.buffer;
+    std::lock_guard<std::mutex> lock(m_TrackMutex);
+    // 已退出的线程按实例身份退役；Windows TID 重用不能覆盖历史轨道。
+    m_Threads.erase(std::remove_if(m_Threads.begin(), m_Threads.end(), [](const auto& thread)
     {
-        if (m_FrameBuffers[bufferIndex].generation.load(std::memory_order_acquire) == frameIndex)
-            return MakeToken(bufferIndex, frameIndex);
+        std::lock_guard<std::mutex> guard(thread->mutex);
+        return thread->exited.load(std::memory_order_acquire) && thread->events.empty() && thread->depth == 0 && thread->lost.count == 0;
+    }), m_Threads.end());
+    if (m_Threads.size() >= MAX_CPU_THREADS) return {};
+    if (context.buffer) context.buffer->exited.store(true, std::memory_order_release);
+    auto thread = std::make_shared<ThreadBuffer>();
+    thread->track.trackId = m_NextTrackId++;
+    thread->track.threadId = GetCurrentThreadIdValue();
+    thread->track.color = 0xff62c96bu;
+    ProfilerDetail::CopyText(thread->track.name, sizeof(thread->track.name), "Thread");
+    m_Threads.push_back(thread);
+    context.buffer = thread;
+    context.ownerId = m_OwnerId;
+    return thread;
+}
+
+Vans::VansCpuProfiler::FrameBuffer* Vans::VansCpuProfiler::FindFrame(uint64_t frameIndex)
+{
+    if (frameIndex == INVALID_FRAME_INDEX) return nullptr;
+    for (auto& frame : m_FrameBuffers) if (frame.frameIndex == frameIndex) return &frame;
+    return nullptr;
+}
+
+void Vans::VansCpuProfiler::SetRecording(bool enabled)
+{
+    if (m_Recording.load(std::memory_order_acquire) == enabled) return;
+    if (enabled)
+    {
+        m_CaptureId.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lock(m_FrameMutex);
+        m_LastFrameStartNs = m_LastPresentNs = 0; m_LastPresentFrame = INVALID_FRAME_INDEX;
+        m_Recording.store(true, std::memory_order_release);
+        return;
     }
-    return INVALID_TOKEN;
-}
-
-Vans::VansCpuProfiler::FrameBuffer* Vans::VansCpuProfiler::ValidateToken(uint64_t token)
-{
-    const uint32_t bufferIndex = TokenBufferIndex(token);
-    if (bufferIndex >= FRAME_BUFFER_COUNT)
-        return nullptr;
-    FrameBuffer& buffer = m_FrameBuffers[bufferIndex];
-    return buffer.generation.load(std::memory_order_acquire) == TokenFrameIndex(token)
-        ? &buffer
-        : nullptr;
-}
-
-const Vans::VansCpuProfiler::FrameBuffer* Vans::VansCpuProfiler::ValidateToken(uint64_t token) const
-{
-    const uint32_t bufferIndex = TokenBufferIndex(token);
-    if (bufferIndex >= FRAME_BUFFER_COUNT)
-        return nullptr;
-    const FrameBuffer& buffer = m_FrameBuffers[bufferIndex];
-    return buffer.generation.load(std::memory_order_acquire) == TokenFrameIndex(token)
-        ? &buffer
-        : nullptr;
+    m_Recording.store(false, std::memory_order_release);
+    const auto now = NowNs();
+    m_ActiveFrame.store(INVALID_FRAME_INDEX, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(m_TrackMutex);
+    for (const auto& thread : m_Threads)
+    {
+        std::lock_guard<std::mutex> guard(thread->mutex);
+        for (uint32_t index = 0; index < thread->depth; ++index)
+        {
+            auto& event = thread->stack[index];
+            if ((event.flags & ProfileEventFlagTruncated) != 0) continue;
+            event.endUs = NsToUs(now);
+            event.flags = (event.flags & ~ProfileEventFlagOpen) | ProfileEventFlagTruncated;
+            AppendEvent(*thread, event);
+        }
+    }
 }
 
 bool Vans::VansCpuProfiler::BeginFrame(uint64_t frameIndex, int64_t frameStartNs)
 {
-    m_ActiveToken.store(INVALID_TOKEN, std::memory_order_release);
-
-    uint32_t selectedBuffer = FRAME_BUFFER_COUNT;
-    const uint32_t preferred = static_cast<uint32_t>(frameIndex % FRAME_BUFFER_COUNT);
-    for (uint32_t offset = 0; offset < FRAME_BUFFER_COUNT; ++offset)
+    SetRecording(true);
+    BindTraceContext(frameIndex, 0);
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    FrameBuffer* selected = nullptr;
+    for (auto& frame : m_FrameBuffers)
+        if (frame.frameIndex == INVALID_FRAME_INDEX) { selected = &frame; break; }
+    if (!selected)
     {
-        const uint32_t bufferIndex = (preferred + offset) % FRAME_BUFFER_COUNT;
-        FrameBuffer& buffer = m_FrameBuffers[bufferIndex];
-        if (buffer.generation.load(std::memory_order_acquire) == INVALID_FRAME_INDEX &&
-            buffer.activeScopes.load(std::memory_order_acquire) == 0u)
-        {
-            selectedBuffer = bufferIndex;
-            break;
-        }
+        selected = &*std::min_element(m_FrameBuffers.begin(), m_FrameBuffers.end(),
+            [](const auto& a, const auto& b) { return a.frameIndex < b.frameIndex; });
+        if (m_Gaps.size() < 256) m_Gaps.push_back({VansProfileGapReason::CpuFrames,
+            selected->info.frameStartNs, frameStartNs, selected->frameIndex, selected->frameIndex, 1});
     }
-
-    if (selectedBuffer >= FRAME_BUFFER_COUNT)
-        return false;
-
-    FrameBuffer& buffer = m_FrameBuffers[selectedBuffer];
-    buffer.eventCount.store(0u, std::memory_order_relaxed);
-    buffer.nextEventId.store(1u, std::memory_order_relaxed);
-    buffer.activeScopes.store(0u, std::memory_order_relaxed);
-    buffer.closed.store(false, std::memory_order_relaxed);
-    buffer.renderPending.store(false, std::memory_order_relaxed);
-    buffer.expectsGpu.store(false, std::memory_order_relaxed);
-    buffer.overflow.store(false, std::memory_order_relaxed);
-    buffer.startNs = frameStartNs;
-    buffer.endNs = frameStartNs;
-    buffer.generation.store(frameIndex, std::memory_order_release);
-    buffer.accepting.store(true, std::memory_order_release);
-
-    m_ActiveToken.store(MakeToken(selectedBuffer, frameIndex), std::memory_order_release);
+    *selected = FrameBuffer{};
+    selected->frameIndex = selected->info.frameIndex = frameIndex;
+    selected->info.captureId = m_CaptureId.load(std::memory_order_acquire);
+    selected->info.frameStartNs = frameStartNs;
+    selected->info.mainIntervalUs = m_LastFrameStartNs != 0 ? NsToUs(frameStartNs - m_LastFrameStartNs) : 0;
+    m_LastFrameStartNs = frameStartNs;
+    for (auto& frame : m_FrameBuffers)
+        if (frame.frameIndex != INVALID_FRAME_INDEX && frame.frameIndex + 1 == frameIndex
+            && frame.info.captureId == selected->info.captureId) frame.info.nextFrameStartNs = frameStartNs;
+    m_ActiveFrame.store(frameIndex, std::memory_order_release);
     return true;
 }
 
 void Vans::VansCpuProfiler::EndFrame(uint64_t frameIndex, int64_t frameEndNs)
 {
-    const uint64_t token = FindFrameToken(frameIndex);
-    FrameBuffer* buffer = ValidateToken(token);
-    if (buffer == nullptr)
-        return;
-
-    buffer->endNs = frameEndNs;
-    buffer->accepting.store(false, std::memory_order_release);
-    buffer->closed.store(true, std::memory_order_release);
-
-    uint64_t expected = token;
-    m_ActiveToken.compare_exchange_strong(
-        expected,
-        INVALID_TOKEN,
-        std::memory_order_release,
-        std::memory_order_relaxed);
+    if (GetBoundFrameIndex() == frameIndex && GetFlowId() == 0) BindTraceContext(INVALID_FRAME_INDEX, 0);
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    if (auto* frame = FindFrame(frameIndex))
+    {
+        frame->info.frameEndNs = frameEndNs;
+        frame->info.mainWorkUs = NsToUs(std::max<int64_t>(0, frameEndNs - frame->info.frameStartNs));
+        frame->closed = true;
+    }
+    uint64_t expected = frameIndex;
+    m_ActiveFrame.compare_exchange_strong(expected, INVALID_FRAME_INDEX, std::memory_order_acq_rel);
 }
 
 void Vans::VansCpuProfiler::MarkFrameHasRender(uint64_t frameIndex)
 {
-    FrameBuffer* buffer = ValidateToken(FindFrameToken(frameIndex));
-    if (buffer == nullptr)
-        return;
-    buffer->expectsGpu.store(true, std::memory_order_release);
-    buffer->renderPending.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    if (auto* frame = FindFrame(frameIndex))
+    {
+        frame->renderPending = true;
+        frame->info.gpuStatus = VansProfileGpuStatus::Pending;
+    }
+}
+
+uint64_t Vans::VansCpuProfiler::GetFrameCaptureId(uint64_t frameIndex)
+{
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    const auto* frame = FindFrame(frameIndex); return frame ? frame->info.captureId : 0;
 }
 
 void Vans::VansCpuProfiler::BindCurrentThreadToFrame(uint64_t frameIndex)
 {
-    GetThreadContext().boundToken = FindFrameToken(frameIndex);
+    BindTraceContext(frameIndex, 0);
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    if (auto* frame = FindFrame(frameIndex)) frame->info.renderStartNs = NowNs();
+}
+
+uint64_t Vans::VansCpuProfiler::GetBoundFrameIndex() const
+{
+    const auto& context = GetThreadContext();
+    return context.bindingOwnerId == m_OwnerId ? context.boundFrame : INVALID_FRAME_INDEX;
+}
+uint64_t Vans::VansCpuProfiler::GetFlowId() const
+{
+    const auto& context = GetThreadContext();
+    return context.bindingOwnerId == m_OwnerId ? context.flowId : 0;
+}
+uint64_t Vans::VansCpuProfiler::GetGroupFlowId() const
+{
+    const auto& context = GetThreadContext();
+    return context.bindingOwnerId == m_OwnerId ? context.groupFlowId : 0;
+}
+void Vans::VansCpuProfiler::BindTraceContext(uint64_t frameIndex, uint64_t flowId, uint64_t groupFlowId)
+{
+    // 上下文属于 TLS，不依赖事件缓冲注册成功；轨道溢出也能报告真实的逻辑归属。
+    auto& context = GetThreadContext();
+    context.bindingOwnerId = m_OwnerId; context.boundFrame = frameIndex;
+    context.flowId = flowId; context.groupFlowId = groupFlowId;
+}
+
+void Vans::VansCpuProfiler::RecordPresentQueued()
+{
+    const uint64_t frameIndex = GetBoundFrameIndex();
+    if (frameIndex == INVALID_FRAME_INDEX) return;
+    const auto now = NowNs();
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    if (auto* frame = FindFrame(frameIndex); frame && frame->renderPending)
+    {
+        frame->info.presentQueuedNs = now;
+        ++frame->info.presentCount;
+        frame->info.presentIntervalUs = m_LastPresentFrame != INVALID_FRAME_INDEX && frameIndex == m_LastPresentFrame + 1
+            && frame->info.presentCount == 1 && m_LastPresentCount == 1 && frame->info.captureId == m_LastPresentCapture ? NsToUs(now - m_LastPresentNs) : 0;
+        m_LastPresentCount = frame->info.presentCount;
+        m_LastPresentCapture = frame->info.captureId;
+        m_LastPresentFrame = frameIndex;
+        m_LastPresentNs = now;
+    }
 }
 
 void Vans::VansCpuProfiler::EndRenderFrame(uint64_t frameIndex)
 {
-    ThreadContext& context = GetThreadContext();
-    const uint64_t token = context.boundToken;
-    context.boundToken = INVALID_TOKEN;
-
-    FrameBuffer* buffer = ValidateToken(token);
-    if (buffer != nullptr && TokenFrameIndex(token) == frameIndex)
-        buffer->renderPending.store(false, std::memory_order_release);
+    const auto now = NowNs();
+    BindTraceContext(INVALID_FRAME_INDEX, 0);
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    if (auto* frame = FindFrame(frameIndex))
+    {
+        frame->info.renderEndNs = now;
+        frame->renderPending = false;
+    }
 }
 
 bool Vans::VansCpuProfiler::PeekReadyFrame(uint64_t& frameIndex) const
 {
-    uint64_t oldestFrame = INVALID_FRAME_INDEX;
-    for (const FrameBuffer& buffer : m_FrameBuffers)
-    {
-        const uint64_t generation = buffer.generation.load(std::memory_order_acquire);
-        if (generation == INVALID_FRAME_INDEX ||
-            !buffer.closed.load(std::memory_order_acquire) ||
-            buffer.renderPending.load(std::memory_order_acquire) ||
-            buffer.activeScopes.load(std::memory_order_acquire) != 0u)
-        {
-            continue;
-        }
-        oldestFrame = std::min(oldestFrame, generation);
-    }
-
-    if (oldestFrame == INVALID_FRAME_INDEX)
-        return false;
-    frameIndex = oldestFrame;
-    return true;
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    frameIndex = INVALID_FRAME_INDEX;
+    for (const auto& frame : m_FrameBuffers)
+        if (frame.closed && !frame.renderPending) frameIndex = std::min(frameIndex, frame.frameIndex);
+    return frameIndex != INVALID_FRAME_INDEX;
 }
 
-bool Vans::VansCpuProfiler::CollectReadyFrame(uint64_t frameIndex, ProfileFrame& frame)
+bool Vans::VansCpuProfiler::CollectReadyFrame(uint64_t frameIndex, ProfileFrame& output)
 {
-    const uint64_t token = FindFrameToken(frameIndex);
-    FrameBuffer* buffer = ValidateToken(token);
-    if (buffer == nullptr ||
-        !buffer->closed.load(std::memory_order_acquire) ||
-        buffer->renderPending.load(std::memory_order_acquire) ||
-        buffer->activeScopes.load(std::memory_order_acquire) != 0u)
-    {
-        return false;
-    }
-
-    std::memset(&frame, 0, sizeof(frame));
-    frame.frameIndex = frameIndex;
-    frame.frameDurationUs = NsToUs(std::max<int64_t>(0, buffer->endNs - buffer->startNs));
-    frame.timelineDurationUs = frame.frameDurationUs;
-    frame.fps = frame.frameDurationUs > 0.0 ? 1000000.0 / frame.frameDurationUs : 0.0;
-    frame.gpuExpected = buffer->expectsGpu.load(std::memory_order_acquire);
-
-    {
-        std::lock_guard<std::mutex> lock(m_TrackMutex);
-        frame.trackCount = std::min<uint32_t>(m_TrackCount, ProfileFrame::MAX_TRACKS);
-        for (uint32_t trackIndex = 0; trackIndex < frame.trackCount; ++trackIndex)
-            frame.tracks[trackIndex] = m_Tracks[trackIndex];
-    }
-
-    const uint32_t writtenEventCount = buffer->eventCount.load(std::memory_order_acquire);
-    frame.eventCount = std::min<uint32_t>(writtenEventCount, ProfileFrame::MAX_EVENTS);
-    frame.droppedCpuEvents = writtenEventCount > ProfileFrame::MAX_EVENTS
-        ? writtenEventCount - ProfileFrame::MAX_EVENTS
-        : 0u;
-    frame.overflow = buffer->overflow.load(std::memory_order_acquire) || frame.droppedCpuEvents != 0u;
-
-    for (uint32_t eventIndex = 0; eventIndex < frame.eventCount; ++eventIndex)
-    {
-        frame.events[eventIndex] = buffer->events[eventIndex];
-        frame.timelineDurationUs = std::max(
-            frame.timelineDurationUs,
-            frame.events[eventIndex].endUs);
-    }
-
-    buffer->accepting.store(false, std::memory_order_relaxed);
-    buffer->closed.store(false, std::memory_order_relaxed);
-    buffer->expectsGpu.store(false, std::memory_order_relaxed);
-    buffer->eventCount.store(0u, std::memory_order_relaxed);
-    buffer->generation.store(INVALID_FRAME_INDEX, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    auto* frame = FindFrame(frameIndex);
+    if (!frame || !frame->closed || frame->renderPending) return false;
+    static_cast<VansProfileFrameInfo&>(output) = frame->info;
+    output.trackCount = output.eventCount = 0;
+    *frame = FrameBuffer{};
     return true;
-}
-
-uint32_t Vans::VansCpuProfiler::RegisterTrack(
-    uint64_t threadId,
-    const char* name,
-    uint32_t color)
-{
-    std::lock_guard<std::mutex> lock(m_TrackMutex);
-    for (uint32_t trackIndex = 0; trackIndex < m_TrackCount; ++trackIndex)
-    {
-        ProfileTrack& track = m_Tracks[trackIndex];
-        if (track.threadId == threadId && track.type == ProfileTrackType::CpuThread)
-        {
-            CopyText(track.name, sizeof(track.name), name);
-            track.color = color;
-            return track.trackId;
-        }
-    }
-
-    if (m_TrackCount >= ProfileFrame::MAX_TRACKS)
-        return 0u;
-
-    ProfileTrack& track = m_Tracks[m_TrackCount];
-    track.trackId = m_TrackCount + 1u;
-    track.type = ProfileTrackType::CpuThread;
-    track.threadId = threadId;
-    track.color = color;
-    CopyText(track.name, sizeof(track.name), name);
-    ++m_TrackCount;
-    return track.trackId;
 }
 
 uint32_t Vans::VansCpuProfiler::RegisterCurrentThread(const char* name, uint32_t color)
 {
-    ThreadContext& context = GetThreadContext();
-    context.trackId = RegisterTrack(GetCurrentThreadIdValue(), name, color);
-    return context.trackId;
+    auto thread = GetThreadBuffer();
+    if (!thread) return 0;
+    std::lock_guard<std::mutex> lock(thread->mutex);
+    char label[sizeof(ProfileTrack::name)]{};
+    ProfilerDetail::CopyText(label, sizeof(label), name);
+    if (std::strcmp(label, thread->track.name) != 0) PublishNativeThreadName(label);
+    ProfilerDetail::CopyText(thread->track.name, sizeof(thread->track.name), label);
+    thread->track.color = color;
+    return thread->track.trackId;
 }
 
-bool Vans::VansCpuProfiler::Push(
-    const char* name,
-    ProfileCategory category,
-    uint16_t flags)
+bool Vans::VansCpuProfiler::Push(const char* name, ProfileCategory category, uint16_t flags)
 {
-    ThreadContext& context = GetThreadContext();
-    if (context.trackId == 0u)
-        context.trackId = RegisterCurrentThread("Thread");
-    if (context.trackId == 0u || context.depth >= MAX_DEPTH)
-        return false;
-
-    const bool boundToRenderFrame = context.boundToken != INVALID_TOKEN;
-    const uint64_t token = boundToRenderFrame
-        ? context.boundToken
-        : m_ActiveToken.load(std::memory_order_acquire);
-    FrameBuffer* buffer = ValidateToken(token);
-    if (buffer == nullptr)
-        return false;
-
-    buffer->activeScopes.fetch_add(1u, std::memory_order_acq_rel);
-    const bool tokenStillValid = ValidateToken(token) == buffer;
-    const bool frameAcceptsScope = boundToRenderFrame
-        ? buffer->renderPending.load(std::memory_order_acquire)
-        : buffer->accepting.load(std::memory_order_acquire);
-    if (!tokenStillValid || !frameAcceptsScope)
+    if (!m_Recording.load(std::memory_order_acquire)) return false;
+    auto thread = GetThreadBuffer();
+    if (!thread)
     {
-        buffer->activeScopes.fetch_sub(1u, std::memory_order_release);
+        const auto now = NowNs();
+        std::lock_guard<std::mutex> lock(m_FrameMutex);
+        const auto frame = GetBoundFrameIndex();
+        if (m_Gaps.size() < 256) m_Gaps.push_back({VansProfileGapReason::Threads, now, now, frame, frame, 1});
         return false;
     }
-
-    StackEntry& entry = context.stack[context.depth];
-    CopyText(entry.name, sizeof(entry.name), name);
-    entry.category = category;
-    entry.flags = flags;
-    entry.depth = static_cast<uint16_t>(context.depth);
-    entry.trackId = context.trackId;
-    entry.frameToken = token;
-    entry.startNs = NowNs();
-    entry.eventId = buffer->nextEventId.fetch_add(1u, std::memory_order_relaxed);
-    entry.parentEventId = context.depth > 0u &&
-        context.stack[context.depth - 1u].frameToken == token
-        ? context.stack[context.depth - 1u].eventId
-        : 0u;
-    ++context.depth;
+    const auto captureAtStart = m_CaptureId.load(std::memory_order_acquire);
+    const auto frameAtStart = GetBoundFrameIndex(), flowAtStart = GetFlowId(), groupAtStart = GetGroupFlowId();
+    const auto now = NowNs();
+    std::lock_guard<std::mutex> lock(thread->mutex);
+    if (!m_Recording.load(std::memory_order_acquire) || m_CaptureId.load(std::memory_order_acquire) != captureAtStart) return false;
+    if (thread->depth >= MAX_DEPTH)
+    {
+        ++thread->lost.count; thread->lost.startNs = thread->lost.startNs ? thread->lost.startNs : now;
+        thread->lost.endNs = now;
+        return false;
+    }
+    ProfileEvent event;
+    event.eventId = AllocateIdentity();
+    event.captureId = captureAtStart;
+    event.logicalFrameIndex = frameAtStart;
+    event.flowId = flowAtStart;
+    event.groupFlowId = groupAtStart;
+    if (thread->depth > 0)
+    {
+        const auto& parent = thread->stack[thread->depth - 1];
+        if (parent.captureId == event.captureId && !(parent.flags & ProfileEventFlagTruncated))
+        {
+            event.parentEventId = parent.eventId;
+            event.depth = parent.depth + 1;
+            // 默认子 scope 继承父归属；显式任务/依赖 flow 可切换到提交上下文。
+            if (event.flowId == parent.flowId) event.logicalFrameIndex = parent.logicalFrameIndex;
+        }
+    }
+    event.trackId = thread->track.trackId;
+    event.startUs = event.endUs = NsToUs(now);
+    event.category = category;
+    event.flags = flags;
+    ProfilerDetail::CopyText(event.name, sizeof(event.name), name);
+    thread->stack[thread->depth++] = event;
     return true;
+}
+
+void Vans::VansCpuProfiler::AppendEvent(ThreadBuffer& thread, const ProfileEvent& event)
+{
+    const auto noteLost = [&]
+    {
+        auto& gap = thread.lost;
+        gap.reason = VansProfileGapReason::CpuEvents;
+        if (gap.count == 0) { gap.startNs = static_cast<int64_t>(event.startUs * 1000); gap.firstFrame = event.logicalFrameIndex; }
+        gap.endNs = static_cast<int64_t>(event.endUs * 1000); gap.lastFrame = event.logicalFrameIndex; ++gap.count;
+    };
+    const auto previous = m_PendingEvents.fetch_add(1, std::memory_order_relaxed);
+    if (previous >= PENDING_EVENT_LIMIT || thread.events.size() >= ProfileFrame::MAX_EVENTS)
+    {
+        m_PendingEvents.fetch_sub(1, std::memory_order_relaxed); noteLost(); return;
+    }
+    try { thread.events.push_back(event); }
+    catch (...) { m_PendingEvents.fetch_sub(1, std::memory_order_relaxed); noteLost(); }
 }
 
 void Vans::VansCpuProfiler::Pop()
 {
-    ThreadContext& context = GetThreadContext();
-    if (context.depth == 0u)
-        return;
+    const auto& context = GetThreadContext();
+    if (context.ownerId != m_OwnerId || !context.buffer) return;
+    auto& thread = *context.buffer;
+    const auto now = NowNs();
+    std::lock_guard<std::mutex> lock(thread.mutex);
+    if (thread.depth == 0) return;
+    auto event = thread.stack[--thread.depth];
+    if (event.flags & ProfileEventFlagTruncated) return;
+    event.endUs = NsToUs(now);
+    AppendEvent(thread, event);
+}
 
-    --context.depth;
-    const StackEntry& entry = context.stack[context.depth];
-    FrameBuffer* buffer = ValidateToken(entry.frameToken);
-    if (buffer == nullptr)
-        return;
+void Vans::VansCpuProfiler::RecordFlow(const char* name, uint64_t flowId, uint64_t groupFlowId)
+{
+    if (!m_Recording.load(std::memory_order_acquire)) return;
+    const auto previous = GetFlowId(), previousGroup = GetGroupFlowId(), previousFrame = GetBoundFrameIndex();
+    const auto frame = previousFrame;
+    BindTraceContext(frame, flowId, groupFlowId);
+    if (Push(name, ProfileCategory::JobSystem, ProfileEventFlagFlow)) Pop();
+    BindTraceContext(previousFrame, previous, previousGroup);
+}
 
-    const int64_t endNs = NowNs();
-    const uint32_t eventIndex = buffer->eventCount.fetch_add(1u, std::memory_order_relaxed);
-    if (eventIndex < ProfileFrame::MAX_EVENTS)
+void Vans::VansCpuProfiler::DrainTrace(std::vector<ProfileEvent>& events,
+    std::vector<ProfileTrack>& tracks, std::vector<VansProfileGap>& gaps)
+{
+    events.clear(); tracks.clear(); gaps.clear();
+    std::lock_guard<std::mutex> lock(m_TrackMutex);
+    for (const auto& thread : m_Threads)
     {
-        ProfileEvent& event = buffer->events[eventIndex];
-        event.eventId = entry.eventId;
-        event.parentEventId = entry.parentEventId;
-        event.trackId = entry.trackId;
-        event.category = entry.category;
-        CopyText(event.name, sizeof(event.name), entry.name);
-        event.startUs = NsToUs(entry.startNs - buffer->startNs);
-        event.endUs = NsToUs(endNs - buffer->startNs);
-        event.depth = entry.depth;
-        event.flags = entry.flags;
+        std::lock_guard<std::mutex> guard(thread->mutex);
+        // 持锁后取该线程的开放区间端点；等待锁期间可能刚创建了新 scope。
+        const auto now = NowNs();
+        tracks.push_back(thread->track);
+        m_PendingEvents.fetch_sub(thread->events.size(), std::memory_order_relaxed);
+        events.insert(events.end(), thread->events.begin(), thread->events.end());
+        thread->events.clear();
+        if (thread->lost.count) { gaps.push_back(thread->lost); thread->lost = VansProfileGap{}; }
+        for (uint32_t index = 0; index < thread->depth; ++index)
+        {
+            auto event = thread->stack[index];
+            if (event.flags & ProfileEventFlagTruncated) continue;
+            event.endUs = NsToUs(now);
+            event.flags |= ProfileEventFlagOpen;
+            events.push_back(event);
+        }
     }
-    else
     {
-        buffer->overflow.store(true, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> guard(m_FrameMutex);
+        gaps.insert(gaps.end(), m_Gaps.begin(), m_Gaps.end()); m_Gaps.clear();
     }
+}
 
-    buffer->activeScopes.fetch_sub(1u, std::memory_order_release);
+Vans::VansProfileTaskContext Vans::CaptureProfileTask(uint64_t groupFlowId)
+{
+    if (!VansProfiler::Get().IsCaptureEnabled()) return {};
+    auto& cpu = VansCpuProfiler::Get();
+    VansProfileTaskContext context;
+    context.frameIndex = cpu.GetBoundFrameIndex();
+    context.flowId = VansCpuProfiler::AllocateIdentity();
+    context.groupFlowId = groupFlowId;
+    cpu.RecordFlow("JobSystem::Submit", context.flowId, context.groupFlowId);
+    return context;
+}
+Vans::VansProfileTaskScope::VansProfileTaskScope(const VansProfileTaskContext& context, const char* name, bool wait)
+{
+    if ((!context.flowId && !wait) || !VansProfiler::Get().IsCaptureEnabled()) return;
+    auto& cpu = VansCpuProfiler::Get();
+    m_PreviousFrame = cpu.GetBoundFrameIndex(); m_PreviousFlow = cpu.GetFlowId(); m_PreviousGroupFlow = cpu.GetGroupFlowId();
+    cpu.BindTraceContext(context.frameIndex, context.flowId, context.groupFlowId);
+    m_Bound = true;
+    m_Active = cpu.Push(name, wait ? ProfileCategory::Wait : ProfileCategory::JobSystem,
+        ProfileEventFlagFlow | (wait ? ProfileEventFlagWait : 0));
+}
+Vans::VansProfileTaskScope::~VansProfileTaskScope()
+{
+    auto& cpu = VansCpuProfiler::Get();
+    if (m_Active) cpu.Pop();
+    if (m_Bound) cpu.BindTraceContext(m_PreviousFrame, m_PreviousFlow, m_PreviousGroupFlow);
 }
 
 Vans::VansCpuScopeTimer::VansCpuScopeTimer(
@@ -474,827 +540,458 @@ Vans::VansCpuScopeTimer::~VansCpuScopeTimer()
         VansCpuProfiler::Get().Pop();
 }
 
-Vans::VansGpuProfiler& Vans::VansGpuProfiler::Get()
-{
-    static VansGpuProfiler profiler;
-    return profiler;
-}
-
-void Vans::VansGpuProfiler::CopyText(
-    char* destination,
-    uint32_t destinationSize,
-    const char* source)
-{
-    if (destination == nullptr || destinationSize == 0u)
-        return;
-    std::snprintf(destination, destinationSize, "%s", source != nullptr ? source : "?");
-}
-
-void Vans::VansGpuProfiler::Init(
-    void* device,
-    void* physDevice,
-    uint32_t graphicsQueueFamily,
-    uint32_t computeQueueFamily,
-    bool hostQueryResetEnabled,
-    bool calibratedTimestampsEnabled)
-{
-    Destroy();
-
-    if (!hostQueryResetEnabled)
-    {
-        VANS_LOG_WARN("[Profiler] GPU timestamp capture unavailable: hostQueryReset is not enabled.");
-        return;
-    }
-
-    const VkDevice vkDevice = static_cast<VkDevice>(device);
-    const VkPhysicalDevice vkPhysicalDevice = static_cast<VkPhysicalDevice>(physDevice);
-    if (vkDevice == VK_NULL_HANDLE || vkPhysicalDevice == VK_NULL_HANDLE)
-        return;
-
-    m_Device = device;
-    m_TimestampPeriodUs =
-        VansGraphics::VansVKDevice::GetTimestampPeriodMs(vkPhysicalDevice) * 1000.0;
-    m_CalibratedTimestampsEnabled = calibratedTimestampsEnabled;
-
-    const uint32_t queueFamilies[LANE_COUNT] = {
-        graphicsQueueFamily,
-        computeQueueFamily == VK_QUEUE_FAMILY_IGNORED
-            ? graphicsQueueFamily
-            : computeQueueFamily
-    };
-
-    VkQueryPoolCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-    createInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    createInfo.queryCount = QUERY_COUNT;
-
-    for (uint32_t lane = 0u; lane < LANE_COUNT; ++lane)
-    {
-        m_TimestampValidBits[lane] =
-            VansGraphics::VansVKDevice::GetQueueFamilyTimestampValidBits(
-                vkPhysicalDevice,
-                queueFamilies[lane]);
-        m_LaneSupported[lane] = m_TimestampValidBits[lane] != 0u;
-        if (!m_LaneSupported[lane])
-            continue;
-
-        for (uint32_t frameSlot = 0u; frameSlot < FRAME_SLOT_COUNT; ++frameSlot)
-        {
-            VkQueryPool pool = VK_NULL_HANDLE;
-            if (!VansGraphics::VansVKDevice::CreateQueryPool(vkDevice, createInfo, pool))
-            {
-                VANS_LOG_WARN("[Profiler] Failed to create GPU timestamp query pool.");
-                Destroy();
-                return;
-            }
-            m_Pools[lane][frameSlot] = pool;
-        }
-    }
-}
-
-void Vans::VansGpuProfiler::Destroy()
-{
-    if (m_Device != nullptr)
-    {
-        const VkDevice vkDevice = static_cast<VkDevice>(m_Device);
-        for (uint32_t lane = 0u; lane < LANE_COUNT; ++lane)
-        {
-            for (uint32_t frameSlot = 0u; frameSlot < FRAME_SLOT_COUNT; ++frameSlot)
-            {
-                VkQueryPool pool = static_cast<VkQueryPool>(m_Pools[lane][frameSlot]);
-                if (pool != VK_NULL_HANDLE)
-                    VansGraphics::VansVKDevice::DestroyQueryPool(vkDevice, pool);
-                m_Pools[lane][frameSlot] = nullptr;
-            }
-        }
-    }
-
-    m_Device = nullptr;
-    m_TimestampPeriodUs = 0.0;
-    m_CalibratedTimestampsEnabled = false;
-    m_ActiveFrameSlot = INVALID_SLOT;
-    std::memset(m_TimestampValidBits, 0, sizeof(m_TimestampValidBits));
-    std::memset(m_LaneSupported, 0, sizeof(m_LaneSupported));
-    for (FrameSlot& slot : m_FrameSlots)
-        slot = FrameSlot{};
-}
-
-bool Vans::VansGpuProfiler::IsInitialized() const
-{
-    return m_Device != nullptr &&
-        (m_Pools[0][0] != nullptr || m_Pools[1][0] != nullptr);
-}
-
-bool Vans::VansGpuProfiler::IsFrameCaptureActive() const
-{
-    return m_ActiveFrameSlot < FRAME_SLOT_COUNT;
-}
-
-void Vans::VansGpuProfiler::SubmitDroppedFrame(uint64_t frameIndex, uint32_t droppedEvents)
-{
-    VansGpuResolvedFrame result{};
-    result.frameIndex = frameIndex;
-    result.droppedEvents = std::max<uint32_t>(1u, droppedEvents);
-    result.overflow = true;
-    VansProfiler::Get().SubmitGpuFrame(result);
-}
-
-void Vans::VansGpuProfiler::BeginFrame(uint64_t frameIndex)
-{
-    m_ActiveFrameSlot = INVALID_SLOT;
-    if (!IsInitialized() || frameIndex == VansCpuProfiler::INVALID_FRAME_INDEX)
-        return;
-
-    for (uint32_t frameSlot = 0u; frameSlot < FRAME_SLOT_COUNT; ++frameSlot)
-    {
-        if (m_FrameSlots[frameSlot].state != FrameSlotState::Free)
-            continue;
-
-        // 复用前在 host 上清除旧 availability；GPU 上尚未执行的 reset 会让
-        // 非阻塞查询误读上次时间戳。Free 只来自未使用槽或最终提交已退役的槽。
-        for (uint32_t lane = 0; lane < LANE_COUNT; ++lane)
-            if (m_LaneSupported[lane])
-                VansGraphics::VansVKDevice::ResetQueryPool(static_cast<VkDevice>(m_Device),
-                    static_cast<VkQueryPool>(m_Pools[lane][frameSlot]), 0, QUERY_COUNT);
-        m_FrameSlots[frameSlot] = FrameSlot{};
-        m_FrameSlots[frameSlot].state = FrameSlotState::Recording;
-        m_FrameSlots[frameSlot].frameIndex = frameIndex;
-        m_ActiveFrameSlot = frameSlot;
-        return;
-    }
-
-    SubmitDroppedFrame(frameIndex);
-}
-
-uint64_t Vans::VansGpuProfiler::GetRecordingFrameIndex() const
-{
-    return m_ActiveFrameSlot < FRAME_SLOT_COUNT
-        ? m_FrameSlots[m_ActiveFrameSlot].frameIndex
-        : VansCpuProfiler::INVALID_FRAME_INDEX;
-}
-
-void Vans::VansGpuProfiler::MarkSubmittedFrameRetired(uint64_t frameIndex)
-{
-    if (frameIndex == VansCpuProfiler::INVALID_FRAME_INDEX)
-        return;
-    for (FrameSlot& frame : m_FrameSlots)
-    {
-        if ((frame.state == FrameSlotState::Pending ||
-             frame.state == FrameSlotState::Recording) &&
-            frame.frameIndex == frameIndex)
-        {
-            frame.submissionRetired = true;
-            return;
-        }
-    }
-}
-
-void Vans::VansGpuProfiler::ReclaimDiscardedFramesAtDeviceIdle()
-{
-    for (FrameSlot& frame : m_FrameSlots)
-        if (frame.state == FrameSlotState::Retired)
-            frame = FrameSlot{};
-}
-
-void Vans::VansGpuProfiler::BeginQueue(void* cmd, VansGpuQueueLane lane)
-{
-    if (cmd == nullptr || m_ActiveFrameSlot >= FRAME_SLOT_COUNT)
-        return;
-
-    const uint32_t laneIndex = static_cast<uint32_t>(lane);
-    if (laneIndex >= LANE_COUNT || !m_LaneSupported[laneIndex])
-        return;
-
-    FrameSlot& frame = m_FrameSlots[m_ActiveFrameSlot];
-    if (frame.state != FrameSlotState::Recording || frame.laneBegun[laneIndex])
-        return;
-
-    const VkQueryPool pool = static_cast<VkQueryPool>(m_Pools[laneIndex][m_ActiveFrameSlot]);
-    if (pool == VK_NULL_HANDLE)
-        return;
-
-    frame.laneBegun[laneIndex] = true;
-}
-
-bool Vans::VansGpuProfiler::Push(void* cmd, const char* name, VansGpuQueueLane lane)
-{
-    if (cmd == nullptr || m_ActiveFrameSlot >= FRAME_SLOT_COUNT)
-        return false;
-
-    const uint32_t laneIndex = static_cast<uint32_t>(lane);
-    if (laneIndex >= LANE_COUNT || !m_LaneSupported[laneIndex])
-        return false;
-
-    FrameSlot& frame = m_FrameSlots[m_ActiveFrameSlot];
-    if (frame.state != FrameSlotState::Recording || !frame.laneBegun[laneIndex])
-        return false;
-
-    const uint32_t scopeIndex = frame.scopeCount[laneIndex];
-    const uint32_t stackDepth = frame.stackDepth[laneIndex];
-    if (scopeIndex >= MAX_GPU_SCOPES ||
-        stackDepth >= MAX_STACK_DEPTH ||
-        frame.nextQuery[laneIndex] + 1u >= QUERY_COUNT)
-    {
-        frame.overflow = true;
-        ++frame.droppedEvents;
-        return false;
-    }
-
-    ScopeSlot& scope = frame.scopes[laneIndex][scopeIndex];
-    CopyText(scope.name, sizeof(scope.name), name);
-    scope.beginQuery = frame.nextQuery[laneIndex]++;
-    scope.endQuery = frame.nextQuery[laneIndex]++;
-    scope.eventId = laneIndex * MAX_GPU_SCOPES + scopeIndex + 1u;
-    scope.parentEventId = stackDepth > 0u
-        ? frame.scopes[laneIndex][frame.scopeStack[laneIndex][stackDepth - 1u]].eventId
-        : 0u;
-    scope.depth = static_cast<uint16_t>(stackDepth);
-    scope.closed = false;
-
-    frame.scopeStack[laneIndex][stackDepth] = scopeIndex;
-    frame.stackDepth[laneIndex] = stackDepth + 1u;
-    frame.scopeCount[laneIndex] = scopeIndex + 1u;
-
-    VkDebugUtilsLabelEXT label{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
-    label.pLabelName = scope.name;
-    label.color[0] = lane == VansGpuQueueLane::Compute ? 0.35f : 0.20f;
-    label.color[1] = 0.65f;
-    label.color[2] = lane == VansGpuQueueLane::Compute ? 0.90f : 0.40f;
-    label.color[3] = 1.0f;
-    VansGraphics::VansVKDevice::CmdBeginDebugLabel(
-        static_cast<VkCommandBuffer>(cmd), label);
-
-    VansGraphics::VansVKDevice::CmdWriteTimestamp(
-        static_cast<VkCommandBuffer>(cmd),
-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        static_cast<VkQueryPool>(m_Pools[laneIndex][m_ActiveFrameSlot]),
-        scope.beginQuery);
-    return true;
-}
-
-void Vans::VansGpuProfiler::Pop(void* cmd, VansGpuQueueLane lane)
-{
-    if (cmd == nullptr || m_ActiveFrameSlot >= FRAME_SLOT_COUNT)
-        return;
-
-    const uint32_t laneIndex = static_cast<uint32_t>(lane);
-    if (laneIndex >= LANE_COUNT)
-        return;
-
-    FrameSlot& frame = m_FrameSlots[m_ActiveFrameSlot];
-    if (frame.state != FrameSlotState::Recording || frame.stackDepth[laneIndex] == 0u)
-        return;
-
-    const uint32_t newDepth = frame.stackDepth[laneIndex] - 1u;
-    frame.stackDepth[laneIndex] = newDepth;
-    const uint32_t scopeIndex = frame.scopeStack[laneIndex][newDepth];
-    ScopeSlot& scope = frame.scopes[laneIndex][scopeIndex];
-    scope.closed = true;
-
-    VansGraphics::VansVKDevice::CmdWriteTimestamp(
-        static_cast<VkCommandBuffer>(cmd),
-        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-        static_cast<VkQueryPool>(m_Pools[laneIndex][m_ActiveFrameSlot]),
-        scope.endQuery);
-    VansGraphics::VansVKDevice::CmdEndDebugLabel(static_cast<VkCommandBuffer>(cmd));
-}
-
-bool Vans::VansGpuProfiler::TryResolveFrame(
-    uint32_t frameSlotIndex,
-    VansGpuResolvedFrame& result)
-{
-    FrameSlot& frame = m_FrameSlots[frameSlotIndex];
-    if (frame.state != FrameSlotState::Pending || !frame.submissionRetired)
-        return false;
-
-    // 查询池只属于 Init 时保存的设备；帧末不再接收外部类型擦除的句柄或句柄地址。
-    const VkDevice vkDevice = static_cast<VkDevice>(m_Device);
-    bool hasQueries = false;
-    uint32_t commonValidBits = 64u;
-    uint64_t referenceTimestamp = 0u;
-    bool hasReference = false;
-
-    for (uint32_t lane = 0u; lane < LANE_COUNT; ++lane)
-    {
-        const uint32_t queryCount = frame.nextQuery[lane];
-        if (queryCount == 0u)
-            continue;
-
-        hasQueries = true;
-        commonValidBits = std::min(commonValidBits, m_TimestampValidBits[lane]);
-        const VkResult queryResult = VansGraphics::VansVKDevice::GetQueryPoolResults(
-            vkDevice,
-            static_cast<VkQueryPool>(m_Pools[lane][frameSlotIndex]),
-            0u,
-            queryCount,
-            sizeof(QueryValue) * queryCount,
-            m_QueryResults[lane],
-            sizeof(QueryValue),
-            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-        if (queryResult != VK_SUCCESS && queryResult != VK_NOT_READY)
-        {
-            // 错误不能证明 GPU 已完成；隔离该槽直到既有设备卸载，禁止 host reset 复用。
-            frame.state = FrameSlotState::Retired;
-            result = VansGpuResolvedFrame{};
-            result.frameIndex = frame.frameIndex;
-            result.droppedEvents = std::max<uint32_t>(1u, frame.droppedEvents);
-            result.overflow = true;
-            return true;
-        }
-
-        for (uint32_t queryIndex = 0u; queryIndex < queryCount; ++queryIndex)
-        {
-            if (m_QueryResults[lane][queryIndex].available == 0u)
-                return false;
-        }
-
-        if (!hasReference && frame.scopeCount[lane] > 0u)
-        {
-            referenceTimestamp =
-                m_QueryResults[lane][frame.scopes[lane][0].beginQuery].value;
-            hasReference = true;
-        }
-    }
-
-    result = VansGpuResolvedFrame{};
-    result.frameIndex = frame.frameIndex;
-    result.droppedEvents = frame.droppedEvents;
-    result.overflow = frame.overflow;
-    if (!hasQueries || !hasReference)
-        return true;
-
-    int64_t earliestTick = 0;
-    bool hasEarliestTick = false;
-    for (uint32_t lane = 0u; lane < LANE_COUNT; ++lane)
-    {
-        for (uint32_t scopeIndex = 0u; scopeIndex < frame.scopeCount[lane]; ++scopeIndex)
-        {
-            const ScopeSlot& scope = frame.scopes[lane][scopeIndex];
-            if (!scope.closed)
-                continue;
-            const int64_t beginTick = GpuTimestampDelta(
-                m_QueryResults[lane][scope.beginQuery].value,
-                referenceTimestamp,
-                commonValidBits);
-            if (!hasEarliestTick || beginTick < earliestTick)
-            {
-                earliestTick = beginTick;
-                hasEarliestTick = true;
-            }
-        }
-    }
-
-    if (m_CalibratedTimestampsEnabled && hasEarliestTick &&
-        commonValidBits != 0u && m_TimestampPeriodUs > 0.0)
-    {
-        uint64_t originTicks = referenceTimestamp + static_cast<uint64_t>(earliestTick);
-        if (commonValidBits < 64u)
-            originTicks &= (uint64_t{ 1 } << commonValidBits) - 1u;
-        result.timelineOriginTicks = originTicks;
-        result.timestampValidBits = commonValidBits;
-        result.timestampPeriodUs = m_TimestampPeriodUs;
-        result.timelineComparable = true;
-    }
-
-    for (uint32_t lane = 0u; lane < LANE_COUNT; ++lane)
-    {
-        for (uint32_t scopeIndex = 0u; scopeIndex < frame.scopeCount[lane]; ++scopeIndex)
-        {
-            const ScopeSlot& scope = frame.scopes[lane][scopeIndex];
-            if (!scope.closed)
-            {
-                ++result.droppedEvents;
-                result.overflow = true;
-                continue;
-            }
-            if (result.eventCount >= VansGpuResolvedFrame::MAX_EVENTS)
-            {
-                ++result.droppedEvents;
-                result.overflow = true;
-                continue;
-            }
-
-            ProfileEvent& event = result.events[result.eventCount++];
-            event.eventId = scope.eventId;
-            event.parentEventId = scope.parentEventId;
-            event.trackId = lane + 1u;
-            event.category = ProfileCategory::GPU;
-            CopyText(event.name, sizeof(event.name), scope.name);
-            const int64_t beginTick = GpuTimestampDelta(
-                m_QueryResults[lane][scope.beginQuery].value,
-                referenceTimestamp,
-                commonValidBits);
-            const int64_t endTick = GpuTimestampDelta(
-                m_QueryResults[lane][scope.endQuery].value,
-                referenceTimestamp,
-                commonValidBits);
-            event.startUs = static_cast<double>(beginTick - earliestTick) * m_TimestampPeriodUs;
-            event.endUs = static_cast<double>(endTick - earliestTick) * m_TimestampPeriodUs;
-            event.depth = scope.depth;
-            event.flags = ProfileEventFlagGpu;
-            result.durationUs = std::max(result.durationUs, event.endUs);
-            ++result.laneEventCount[lane];
-        }
-    }
-    return true;
-}
-
-void Vans::VansGpuProfiler::PollPendingFrames()
-{
-    if (!IsInitialized())
-        return;
-
-    for (uint32_t frameSlot = 0u; frameSlot < FRAME_SLOT_COUNT; ++frameSlot)
-    {
-        if (m_FrameSlots[frameSlot].state != FrameSlotState::Pending)
-            continue;
-
-        VansGpuResolvedFrame result{};
-        if (!TryResolveFrame(frameSlot, result))
-            continue;
-
-        VansProfiler::Get().SubmitGpuFrame(result);
-        if (m_FrameSlots[frameSlot].state != FrameSlotState::Retired)
-            m_FrameSlots[frameSlot] = FrameSlot{};
-    }
-}
-
-void Vans::VansGpuProfiler::EndFrame(bool submitted)
-{
-    if (m_ActiveFrameSlot < FRAME_SLOT_COUNT)
-    {
-        FrameSlot& frame = m_FrameSlots[m_ActiveFrameSlot];
-        bool hasScopes = false;
-        for (uint32_t lane = 0u; lane < LANE_COUNT; ++lane)
-            hasScopes = hasScopes || frame.scopeCount[lane] != 0u;
-
-        if (hasScopes)
-        {
-            if (submitted)
-                frame.state = FrameSlotState::Pending;
-            else
-            {
-                SubmitDroppedFrame(frame.frameIndex, frame.droppedEvents);
-                // Partial submits may still reference this pool. Reclaim only at device idle.
-                frame.state = FrameSlotState::Retired;
-            }
-        }
-        else
-        {
-            VansGpuResolvedFrame result{};
-            result.frameIndex = frame.frameIndex;
-            result.overflow = frame.overflow;
-            result.droppedEvents = frame.droppedEvents;
-            VansProfiler::Get().SubmitGpuFrame(result);
-            frame = FrameSlot{};
-        }
-        m_ActiveFrameSlot = INVALID_SLOT;
-    }
-
-    PollPendingFrames();
-}
-
-Vans::VansGpuScopeQuery::VansGpuScopeQuery(
-    void* cmd,
-    const char* name,
-    VansGpuQueueLane lane)
-    : m_Cmd(cmd),
-      m_Lane(lane)
-{
-    m_Active = VansGpuProfiler::Get().Push(cmd, name, lane);
-}
-
-Vans::VansGpuScopeQuery::~VansGpuScopeQuery()
-{
-    if (m_Active)
-        VansGpuProfiler::Get().Pop(m_Cmd, m_Lane);
-}
-
 Vans::VansProfiler& Vans::VansProfiler::Get()
 {
     static VansProfiler profiler;
     return profiler;
 }
 
+size_t Vans::VansProfileTrace::GetStorageBytes() const
+{
+    return sessionId.capacity() + events.size() * (sizeof(ProfileEvent) + 256u) + frames.size() * (sizeof(VansProfileFrameInfo) + 32u)
+        + tracks.capacity() * sizeof(ProfileTrack) + gaps.size() * (sizeof(VansProfileGap) + 32u);
+}
+
+const Vans::ProfileTrack* Vans::FindProfileTrack(const ProfileFrame& frame, uint32_t trackId)
+{
+    for (uint32_t index = 0; index < frame.trackCount; ++index)
+        if (frame.tracks[index].trackId == trackId) return &frame.tracks[index];
+    return nullptr;
+}
+
+std::vector<Vans::VansProfileEventStatistics> Vans::ComputeProfileStatistics(
+    const ProfileEvent* events, size_t count, double beginUs, double endUs)
+{
+    std::vector<VansProfileEventStatistics> result(count);
+    std::unordered_map<uint64_t, size_t> lookup;
+    std::unordered_map<size_t, std::vector<std::pair<double, double>>> children;
+    for (size_t index = 0; index < count; ++index)
+    {
+        const auto& event = events[index];
+        const double duration = std::max(0.0, std::min(event.endUs, endUs) - std::max(event.startUs, beginUs));
+        const bool intersects = duration > 0 || (event.startUs == event.endUs && event.startUs >= beginUs && event.startUs < endUs);
+        result[index] = {duration, duration, intersects ? 1u : 0u};
+        if (event.eventId) lookup.emplace(event.eventId, index);
+    }
+    for (size_t index = 0; index < count; ++index)
+    {
+        const auto& child = events[index];
+        const auto found = lookup.find(child.parentEventId);
+        if (found == lookup.end() || found->second == index) continue;
+        const auto& parent = events[found->second];
+        if (child.trackId != parent.trackId || child.clockDomain != parent.clockDomain || child.clockId != parent.clockId) continue;
+        const double begin = std::max({parent.startUs, child.startUs, beginUs});
+        const double end = std::min({parent.endUs, child.endUs, endUs});
+        if (end > begin) children[found->second].emplace_back(begin, end);
+    }
+    for (auto& entry : children)
+    {
+        auto& intervals = entry.second;
+        std::sort(intervals.begin(), intervals.end());
+        double covered = 0, lastEnd = -std::numeric_limits<double>::infinity();
+        for (const auto& interval : intervals)
+        {
+            covered += std::max(0.0, interval.second - std::max(lastEnd, interval.first));
+            lastEnd = std::max(lastEnd, interval.second);
+        }
+        result[entry.first].selfUs = std::max(0.0, result[entry.first].inclusiveUs - covered);
+    }
+    return result;
+}
+
+Vans::VansProfileEventProjection Vans::ProjectProfileEvent(double beginUs, double endUs,
+    double viewBeginUs, double viewEndUs, double width)
+{
+    if (!std::isfinite(beginUs) || !std::isfinite(endUs) || endUs < beginUs ||
+        !std::isfinite(viewBeginUs) || !std::isfinite(viewEndUs) || viewEndUs <= viewBeginUs || !std::isfinite(width) || width <= 0 ||
+        endUs < viewBeginUs || beginUs > viewEndUs) return {};
+    const double scale = width / (viewEndUs - viewBeginUs);
+    return {std::max(0.0, (beginUs - viewBeginUs) * scale),
+        std::min(width, (endUs - viewBeginUs) * scale), true};
+}
+
 void Vans::VansProfiler::BeginFrame()
 {
+    if (!IsCaptureEnabled())
+    {
+        if (!IsPaused() && m_HasPendingData.exchange(false, std::memory_order_acq_rel)) ProcessCompletedFrames();
+        return;
+    }
+    // 先取边界，收集/绘图开销也属于实际 Main 工作窗口。
+    const auto now = NowNs();
     ProcessCompletedFrames();
     m_ActiveFrameIndex.store(INVALID_FRAME_INDEX, std::memory_order_release);
-    if (!IsCaptureEnabled())
-        return;
-
+    if (!IsCaptureEnabled()) return;
     RegisterCurrentThread("Main Thread", 0xff62c96bu);
     const uint64_t frameIndex = m_NextFrameIndex++;
-    if (VansCpuProfiler::Get().BeginFrame(frameIndex, NowNs()))
+    if (m_Trace.sessionId.empty())
+    {
+        const auto wallNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+#ifdef _WIN32
+        const auto process = GetCurrentProcessId();
+#else
+        const auto process = 0;
+#endif
+        // 会话内事件用递增身份；跨运行以 UTC 起点、PID 和单调起点组成不透明会话身份。
+        m_Trace.sessionId = std::to_string(wallNs) + ":" + std::to_string(process) + ":" + std::to_string(now);
+    }
+    for (auto& previous : m_Trace.frames)
+        if (previous.frameIndex + 1 == frameIndex && previous.frameEndNs
+            && previous.captureId == VansCpuProfiler::Get().GetCaptureId()) previous.nextFrameStartNs = now;
+    if (VansCpuProfiler::Get().BeginFrame(frameIndex, now))
         m_ActiveFrameIndex.store(frameIndex, std::memory_order_release);
 }
 
 void Vans::VansProfiler::EndFrame()
 {
-    const uint64_t frameIndex = m_ActiveFrameIndex.exchange(
-        INVALID_FRAME_INDEX,
-        std::memory_order_acq_rel);
-    if (frameIndex != INVALID_FRAME_INDEX)
-        VansCpuProfiler::Get().EndFrame(frameIndex, NowNs());
+    const auto frame = m_ActiveFrameIndex.exchange(INVALID_FRAME_INDEX, std::memory_order_acq_rel);
+    if (frame != INVALID_FRAME_INDEX)
+    {
+        VansCpuProfiler::Get().EndFrame(frame, NowNs());
+        m_HasPendingData.store(true, std::memory_order_release);
+    }
 }
-
 void Vans::VansProfiler::MarkCurrentFrameHasRender()
 {
-    const uint64_t frameIndex = GetActiveFrameIndex();
-    if (frameIndex != INVALID_FRAME_INDEX)
-        VansCpuProfiler::Get().MarkFrameHasRender(frameIndex);
+    const auto frame = GetActiveFrameIndex();
+    if (frame != INVALID_FRAME_INDEX) VansCpuProfiler::Get().MarkFrameHasRender(frame);
 }
-
-uint64_t Vans::VansProfiler::GetActiveFrameIndex() const
-{
-    return m_ActiveFrameIndex.load(std::memory_order_acquire);
-}
-
+uint64_t Vans::VansProfiler::GetActiveFrameIndex() const { return m_ActiveFrameIndex.load(std::memory_order_acquire); }
 void Vans::VansProfiler::BeginRenderFrame(uint64_t frameIndex)
 {
+    if (frameIndex == INVALID_FRAME_INDEX) return;
     VansCpuProfiler::Get().BindCurrentThreadToFrame(frameIndex);
     VansGpuProfiler::Get().BeginFrame(frameIndex);
 }
-
 void Vans::VansProfiler::EndRenderFrame(uint64_t frameIndex, bool submitted)
 {
+    if (frameIndex == INVALID_FRAME_INDEX) { VansGpuProfiler::Get().EndFrame(submitted); return; }
     VansGpuProfiler::Get().EndFrame(submitted);
     VansCpuProfiler::Get().EndRenderFrame(frameIndex);
+    m_HasPendingData.store(true, std::memory_order_release);
+}
+void Vans::VansProfiler::RecordPresentQueued()
+{
+    static VansPresentIntervalCapture intervals;
+    intervals.Record();
+    VansCpuProfiler::Get().RecordPresentQueued();
 }
 
 void Vans::VansProfiler::SubmitGpuFrame(const VansGpuResolvedFrame& frame)
 {
-    if (frame.frameIndex == INVALID_FRAME_INDEX)
-        return;
-
+    if (frame.frameIndex == INVALID_FRAME_INDEX) return;
     std::lock_guard<std::mutex> lock(m_GpuResultMutex);
     if (m_GpuResultCount == GPU_RESULT_QUEUE_COUNT)
     {
-        m_GpuResultHead = (m_GpuResultHead + 1u) % GPU_RESULT_QUEUE_COUNT;
+        const auto& lost = m_GpuResultQueue[m_GpuResultHead];
+        const auto now = NowNs();
+        if (m_GpuResultGaps.size() == 256) m_GpuResultGaps.pop_front();
+        m_GpuResultGaps.push_back({VansProfileGapReason::GpuResults, now, now, lost.frameIndex, lost.frameIndex, 1});
+        m_GpuResultHead = (m_GpuResultHead + 1) % GPU_RESULT_QUEUE_COUNT;
         --m_GpuResultCount;
     }
-    const uint32_t writeIndex =
-        (m_GpuResultHead + m_GpuResultCount) % GPU_RESULT_QUEUE_COUNT;
-    m_GpuResultQueue[writeIndex] = frame;
+    m_GpuResultQueue[(m_GpuResultHead + m_GpuResultCount) % GPU_RESULT_QUEUE_COUNT] = frame;
     ++m_GpuResultCount;
+    m_HasPendingData.store(true, std::memory_order_release);
 }
 
 bool Vans::VansProfiler::TryPopGpuFrame(VansGpuResolvedFrame& frame)
 {
     std::lock_guard<std::mutex> lock(m_GpuResultMutex);
-    if (m_GpuResultCount == 0u)
-        return false;
+    if (!m_GpuResultCount) return false;
     frame = m_GpuResultQueue[m_GpuResultHead];
-    m_GpuResultHead = (m_GpuResultHead + 1u) % GPU_RESULT_QUEUE_COUNT;
+    m_GpuResultHead = (m_GpuResultHead + 1) % GPU_RESULT_QUEUE_COUNT;
     --m_GpuResultCount;
     return true;
 }
 
-Vans::VansProfiler::FrameAssembly& Vans::VansProfiler::AcquireAssembly(uint64_t frameIndex)
+void Vans::VansProfiler::IngestEvent(const ProfileEvent& event)
 {
-    for (FrameAssembly& assembly : m_Assemblies)
+    const auto found = m_EventLookup.find(event.eventId);
+    if (found != m_EventLookup.end()) *found->second = event;
+    else
     {
-        if (assembly.occupied && assembly.frameIndex == frameIndex)
-            return assembly;
+        m_Trace.events.push_back(event);
+        m_EventLookup[event.eventId] = &m_Trace.events.back();
     }
-    for (FrameAssembly& assembly : m_Assemblies)
+}
+
+void Vans::VansProfiler::AddGap(const VansProfileGap& gap)
+{
+    if (!gap.count) return;
+    if (!m_Trace.gaps.empty())
     {
-        if (!assembly.occupied)
+        auto& last = m_Trace.gaps.back();
+        if (last.reason == gap.reason && gap.startNs <= last.endNs && gap.firstFrame <= last.lastFrame + 1)
         {
-            std::memset(&assembly, 0, sizeof(assembly));
-            assembly.occupied = true;
-            assembly.frameIndex = frameIndex;
-            assembly.gpu.frameIndex = INVALID_FRAME_INDEX;
-            return assembly;
+            last.endNs = std::max(last.endNs, gap.endNs); last.lastFrame = std::max(last.lastFrame, gap.lastFrame);
+            last.count += gap.count; return;
         }
     }
-
-    uint32_t replacementIndex = 0u;
-    uint64_t oldestFrame = INVALID_FRAME_INDEX;
-    for (uint32_t index = 0u; index < ASSEMBLY_COUNT; ++index)
+    if (m_Trace.gaps.size() == 256)
     {
-        if (static_cast<int32_t>(index) == m_PublishedAssembly)
+        ++m_Trace.evictedGapRanges;
+        m_Trace.lossMetadataBeforeNs = std::max(m_Trace.lossMetadataBeforeNs, m_Trace.gaps.front().endNs);
+        m_Trace.gaps.pop_front();
+    }
+    m_Trace.gaps.push_back(gap);
+}
+
+void Vans::VansProfiler::TrimHistory()
+{
+    while (m_Trace.frames.size() > VansProfileTrace::FRAME_LIMIT) m_Trace.frames.pop_front();
+    VansProfileGap evicted{VansProfileGapReason::HistoryEvicted};
+    while (m_Trace.events.size() > VansProfileTrace::EVENT_LIMIT || m_Trace.GetStorageBytes() + sizeof(VansProfileGap) + 32u > VansProfileTrace::BYTE_LIMIT)
+    {
+        if (m_Trace.events.empty()) break;
+        if (m_Trace.events.front().flags & ProfileEventFlagOpen)
+        {
+            const auto open = m_Trace.events.front();
+            m_Trace.events.pop_front(); m_Trace.events.push_back(open); m_EventLookup[open.eventId] = &m_Trace.events.back();
             continue;
-        if (m_Assemblies[index].frameIndex < oldestFrame)
-        {
-            oldestFrame = m_Assemblies[index].frameIndex;
-            replacementIndex = index;
         }
+        const auto& event = m_Trace.events.front();
+        if (!evicted.count) { evicted.startNs = static_cast<int64_t>(event.startUs * 1000); evicted.firstFrame = event.logicalFrameIndex; }
+        if (event.clockDomain == VansProfileClockDomain::Host)
+        {
+            evicted.endNs = std::max(evicted.endNs, static_cast<int64_t>(event.endUs * 1000));
+            m_Trace.retainedStartNs = std::max(m_Trace.retainedStartNs, evicted.endNs);
+        }
+        evicted.lastFrame = event.logicalFrameIndex; ++evicted.count; ++m_Trace.evictedEvents;
+        m_EventLookup.erase(event.eventId); m_Trace.events.pop_front();
     }
-
-    FrameAssembly& assembly = m_Assemblies[replacementIndex];
-    std::memset(&assembly, 0, sizeof(assembly));
-    assembly.occupied = true;
-    assembly.frameIndex = frameIndex;
-    assembly.gpu.frameIndex = INVALID_FRAME_INDEX;
-    return assembly;
+    AddGap(evicted);
+    // 轨道元数据也有界；只保留仍有事件的实例，活跃线程下次 Drain 会重新发布标签。
+    if (m_Trace.tracks.size() > 512)
+    {
+        std::unordered_map<uint32_t, bool> used;
+        for (const auto& event : m_Trace.events) used[event.trackId] = true;
+        m_Trace.tracks.erase(std::remove_if(m_Trace.tracks.begin(), m_Trace.tracks.end(),
+            [&](const auto& track) { return !used.count(track.trackId); }), m_Trace.tracks.end());
+    }
 }
 
 void Vans::VansProfiler::BuildTrackEventRanges(ProfileFrame& frame)
 {
-    for (uint32_t trackIndex = 0u; trackIndex < frame.trackCount; ++trackIndex)
+    std::sort(frame.events.begin(), frame.events.begin() + frame.eventCount, [](const auto& a, const auto& b)
     {
-        frame.tracks[trackIndex].firstEventIndex = 0u;
-        frame.tracks[trackIndex].eventCount = 0u;
-    }
-
-    for (uint32_t eventIndex = 0u; eventIndex < frame.eventCount; ++eventIndex)
+        if (a.trackId != b.trackId) return a.trackId < b.trackId;
+        if (a.startUs != b.startUs) return a.startUs < b.startUs;
+        return a.depth < b.depth;
+    });
+    for (uint32_t index = 0; index < frame.trackCount; ++index)
     {
-        const uint32_t trackId = frame.events[eventIndex].trackId;
-        if (trackId == 0u || trackId > frame.trackCount)
-            continue;
-        ProfileTrack& track = frame.tracks[trackId - 1u];
-        if (track.eventCount == 0u)
-            track.firstEventIndex = eventIndex;
-        ++track.eventCount;
-    }
-}
-
-void Vans::VansProfiler::ComposeAssembly(FrameAssembly& assembly)
-{
-    if (!assembly.occupied || !assembly.hasCpu || assembly.composed)
-        return;
-    if (assembly.frame.gpuExpected && !assembly.hasGpu)
-        return;
-
-    ProfileFrame& frame = assembly.frame;
-    frame.gpuComplete = frame.gpuExpected && assembly.hasGpu;
-    if (assembly.hasGpu)
-    {
-        frame.gpuDurationUs = assembly.gpu.durationUs;
-        frame.gpuTimelineOriginTicks = assembly.gpu.timelineOriginTicks;
-        frame.gpuTimestampValidBits = assembly.gpu.timestampValidBits;
-        frame.gpuTimestampPeriodUs = assembly.gpu.timestampPeriodUs;
-        frame.gpuTimelineComparable = assembly.gpu.timelineComparable;
-        frame.timelineDurationUs = std::max(frame.timelineDurationUs, frame.gpuDurationUs);
-        frame.droppedGpuEvents = assembly.gpu.droppedEvents;
-        frame.overflow = frame.overflow || assembly.gpu.overflow;
-
-        uint32_t laneTrackId[2] = {};
-        static constexpr const char* laneNames[2] = {
-            "GPU Graphics Queue",
-            "GPU Compute Queue"
-        };
-        static constexpr uint32_t laneColors[2] = {
-            0xff7a8cffu,
-            0xff62c96bu
-        };
-
-        for (uint32_t lane = 0u; lane < 2u; ++lane)
-        {
-            if (assembly.gpu.laneEventCount[lane] == 0u ||
-                frame.trackCount >= ProfileFrame::MAX_TRACKS)
+        auto& track = frame.tracks[index]; track.eventCount = 0; track.firstEventIndex = 0;
+        for (uint32_t eventIndex = 0; eventIndex < frame.eventCount; ++eventIndex)
+            if (frame.events[eventIndex].trackId == track.trackId)
             {
-                continue;
+                if (!track.eventCount) track.firstEventIndex = eventIndex;
+                ++track.eventCount;
             }
-            ProfileTrack& track = frame.tracks[frame.trackCount];
-            track.trackId = frame.trackCount + 1u;
-            track.type = ProfileTrackType::GpuQueue;
-            track.threadId = lane + 1u;
-            track.color = laneColors[lane];
-            std::snprintf(track.name, sizeof(track.name), "%s", laneNames[lane]);
-            laneTrackId[lane] = track.trackId;
-            ++frame.trackCount;
-        }
+    }
+}
 
-        for (uint32_t eventIndex = 0u; eventIndex < assembly.gpu.eventCount; ++eventIndex)
+void Vans::VansProfiler::BuildFrameSnapshot(uint64_t frameIndex, ProfileFrame& output) const
+{
+    static_cast<VansProfileFrameInfo&>(output) = VansProfileFrameInfo{};
+    output.eventCount = output.trackCount = 0;
+    const auto frame = std::find_if(m_Trace.frames.begin(), m_Trace.frames.end(),
+        [&](const auto& item) { return item.frameIndex == frameIndex; });
+    if (frame == m_Trace.frames.end()) return;
+    static_cast<VansProfileFrameInfo&>(output) = *frame;
+    output.overflow = output.overflow || output.frameStartNs < std::max(m_Trace.retainedStartNs, m_Trace.lossMetadataBeforeNs);
+    for (const auto& event : m_Trace.events)
+    {
+        if (event.logicalFrameIndex != frameIndex) continue;
+        if (output.eventCount == ProfileFrame::MAX_EVENTS)
+        { output.overflow = true; ++output.droppedCpuEvents; continue; }
+        output.events[output.eventCount++] = event;
+        if (!FindProfileTrack(output, event.trackId))
         {
-            const ProfileEvent& gpuEvent = assembly.gpu.events[eventIndex];
-            const uint32_t lane = gpuEvent.trackId > 0u ? gpuEvent.trackId - 1u : 2u;
-            if (lane >= 2u || laneTrackId[lane] == 0u)
-                continue;
-            if (frame.eventCount >= ProfileFrame::MAX_EVENTS)
+            const auto track = std::find_if(m_Trace.tracks.begin(), m_Trace.tracks.end(),
+                [&](const auto& item) { return item.trackId == event.trackId; });
+            if (track != m_Trace.tracks.end() && output.trackCount < ProfileFrame::MAX_TRACKS)
+                output.tracks[output.trackCount++] = *track;
+            else output.overflow = true;
+        }
+        if (event.clockDomain == VansProfileClockDomain::Host)
+            output.timelineDurationUs = std::max(output.timelineDurationUs, event.endUs - NsToUs(output.frameStartNs));
+    }
+    for (const auto& gap : m_Trace.gaps)
+        if (gap.reason != VansProfileGapReason::HistoryEvicted && gap.reason != VansProfileGapReason::CaptureStopped && gap.firstFrame <= frameIndex && gap.lastFrame >= frameIndex)
+        { output.overflow = true; if (gap.reason == VansProfileGapReason::CpuEvents) output.droppedCpuEvents += static_cast<uint32_t>(gap.count); }
+    BuildTrackEventRanges(output);
+}
+
+void Vans::VansProfiler::BuildWindowSnapshot(double beginUs, double endUs, ProfileFrame& output) const
+{
+    static_cast<VansProfileFrameInfo&>(output) = VansProfileFrameInfo{};
+    output.frameStartNs = static_cast<int64_t>(beginUs * 1000);
+    output.frameEndNs = static_cast<int64_t>(endUs * 1000);
+    output.timelineDurationUs = endUs - beginUs;
+    output.overflow = output.frameStartNs < std::max(m_Trace.retainedStartNs, m_Trace.lossMetadataBeforeNs);
+    output.eventCount = output.trackCount = 0;
+    for (const auto& event : m_Trace.events)
+    {
+        if (event.clockDomain != VansProfileClockDomain::Host || event.endUs < beginUs || event.startUs > endUs) continue;
+        if (output.eventCount == output.events.size())
+            output.events.resize(std::min(VansProfileTrace::EVENT_LIMIT, std::max<size_t>(output.events.size() * 2, output.eventCount + 1)));
+        output.events[output.eventCount++] = event;
+        if (!FindProfileTrack(output, event.trackId))
+        {
+            const auto track = std::find_if(m_Trace.tracks.begin(), m_Trace.tracks.end(), [&](const auto& item) { return item.trackId == event.trackId; });
+            if (track != m_Trace.tracks.end())
             {
-                ++frame.droppedGpuEvents;
-                frame.overflow = true;
-                continue;
+                if (output.trackCount == output.tracks.size()) output.tracks.resize(output.tracks.size() * 2);
+                output.tracks[output.trackCount++] = *track;
             }
-            ProfileEvent event = gpuEvent;
-            event.trackId = laneTrackId[lane];
-            frame.events[frame.eventCount++] = event;
+            else output.overflow = true;
         }
     }
-
-    std::sort(
-        frame.events,
-        frame.events + frame.eventCount,
-        [](const ProfileEvent& left, const ProfileEvent& right)
-        {
-            if (left.trackId != right.trackId)
-                return left.trackId < right.trackId;
-            if (left.startUs != right.startUs)
-                return left.startUs < right.startUs;
-            return left.depth < right.depth;
-        });
-    BuildTrackEventRanges(frame);
-    assembly.composed = true;
+    BuildTrackEventRanges(output);
 }
 
-void Vans::VansProfiler::PublishLatestReadyAssembly()
-{
-    if (IsPaused())
-        return;
-
-    int32_t latestIndex = -1;
-    uint64_t latestFrame = m_LastPublishedFrameIndex;
-    for (uint32_t index = 0u; index < ASSEMBLY_COUNT; ++index)
-    {
-        const FrameAssembly& assembly = m_Assemblies[index];
-        if (!assembly.occupied || !assembly.composed)
-            continue;
-        if (m_LastPublishedFrameIndex == INVALID_FRAME_INDEX || assembly.frameIndex > latestFrame)
-        {
-            latestFrame = assembly.frameIndex;
-            latestIndex = static_cast<int32_t>(index);
-        }
-    }
-
-    if (latestIndex < 0)
-        return;
-
-    m_PublishedAssembly = latestIndex;
-    m_LastPublishedFrameIndex = latestFrame;
-    for (uint32_t index = 0u; index < ASSEMBLY_COUNT; ++index)
-    {
-        if (static_cast<int32_t>(index) == m_PublishedAssembly)
-            continue;
-        if (m_Assemblies[index].occupied && m_Assemblies[index].frameIndex < latestFrame)
-        {
-            // 最新 UI 快照可先显示，但自动验收尚未消费的旧帧仍要等 CPU/GPU 配齐。
-            if (m_StableCapture.IsActive()
-                && m_Assemblies[index].frameIndex >= m_StableCapture.GetNextFrameIndex())
-                continue;
-            std::memset(&m_Assemblies[index], 0, sizeof(FrameAssembly));
-            m_Assemblies[index].frameIndex = INVALID_FRAME_INDEX;
-            m_Assemblies[index].gpu.frameIndex = INVALID_FRAME_INDEX;
-        }
-    }
-}
-
-void Vans::VansProfiler::StartStableCapture(const VansProfileCapture::Settings& settings)
-{
-    // 不接纳开关之前仍在 GPU ring 中的暖机帧。
-    m_StableCapture.Start(settings, m_NextFrameIndex);
-}
-
-void Vans::VansProfiler::CancelStableCapture()
-{
-    m_StableCapture.Cancel();
-}
+void Vans::VansProfiler::StartStableCapture(const VansProfileCapture::Settings& settings) { m_StableCapture.Start(settings, m_NextFrameIndex); }
+void Vans::VansProfiler::CancelStableCapture() { m_StableCapture.Cancel(); }
 
 void Vans::VansProfiler::ProcessCompletedFrames()
 {
-    uint64_t cpuFrameIndex = INVALID_FRAME_INDEX;
-    while (VansCpuProfiler::Get().PeekReadyFrame(cpuFrameIndex))
+    if (IsPaused()) return;
+    m_HasPendingData.store(false, std::memory_order_release);
+    VANS_PROFILE_SCOPE("Profiler::Collect", ProfileCategory::Other);
+    auto& cpu = VansCpuProfiler::Get();
+    cpu.DrainTrace(m_DrainedEvents, m_DrainedTracks, m_DrainedGaps);
+    for (const auto& track : m_DrainedTracks)
     {
-        FrameAssembly& assembly = AcquireAssembly(cpuFrameIndex);
-        if (!VansCpuProfiler::Get().CollectReadyFrame(cpuFrameIndex, assembly.frame))
-            break;
-        assembly.hasCpu = true;
-        assembly.frameIndex = cpuFrameIndex;
+        const auto found = std::find_if(m_Trace.tracks.begin(), m_Trace.tracks.end(), [&](const auto& item) { return item.trackId == track.trackId; });
+        if (found == m_Trace.tracks.end()) m_Trace.tracks.push_back(track); else *found = track;
     }
-
-    VansGpuResolvedFrame gpuFrame{};
-    while (TryPopGpuFrame(gpuFrame))
+    for (const auto& event : m_DrainedEvents) IngestEvent(event);
+    for (const auto& gap : m_DrainedGaps) AddGap(gap);
+    const auto findFrame = [&](uint64_t index) -> VansProfileFrameInfo&
     {
-        FrameAssembly& assembly = AcquireAssembly(gpuFrame.frameIndex);
-        assembly.gpu = gpuFrame;
-        assembly.hasGpu = true;
-    }
-
-    for (FrameAssembly& assembly : m_Assemblies)
-        ComposeAssembly(assembly);
-    if (m_StableCapture.IsActive() && !IsPaused())
+        const auto found = std::find_if(m_Trace.frames.begin(), m_Trace.frames.end(), [&](const auto& frame) { return frame.frameIndex == index; });
+        if (found != m_Trace.frames.end()) return *found;
+        const auto position = std::lower_bound(m_Trace.frames.begin(), m_Trace.frames.end(), index,
+            [](const auto& frame, uint64_t value) { return frame.frameIndex < value; });
+        VansProfileFrameInfo info; info.frameIndex = index;
+        return *m_Trace.frames.insert(position, info);
+    };
+    // 唯一固定大小工作区，不为每个历史帧复制 MAX_EVENTS 数组。
+    uint64_t index = INVALID_FRAME_INDEX;
+    while (cpu.PeekReadyFrame(index))
     {
-        // UI 只发布最新快照；验收在丢弃旧快照前按帧序接收全部完整结果。
-        std::array<const FrameAssembly*, ASSEMBLY_COUNT> ready{};
-        size_t count = 0;
-        for (const FrameAssembly& assembly : m_Assemblies)
-            if (assembly.occupied)
-                ready[count++] = &assembly;
-        std::sort(ready.begin(), ready.begin() + count,
-            [](const FrameAssembly* a, const FrameAssembly* b) { return a->frameIndex < b->frameIndex; });
-        const double nowSeconds = static_cast<double>(NowNs()) * 1.0e-9;
-        for (size_t index = 0; index < count; ++index)
+        if (!cpu.CollectReadyFrame(index, m_PublishedFrame)) break;
+        auto& frame = findFrame(index);
+        // GPU 结果可先于 CPU 到达，保留已解析的 backend 元数据。
+        const auto gpu = frame;
+        frame = static_cast<const VansProfileFrameInfo&>(m_PublishedFrame);
+        if (gpu.gpuStatus != VansProfileGpuStatus::NotRequested)
         {
-            const uint64_t expected = m_StableCapture.GetNextFrameIndex();
-            if (ready[index]->frameIndex < expected)
-                continue;
-            // CPU/GPU 完成可以错开。只保留原有有限 ring，不阻塞、不扩大 GPU 队列。
-            // 超出整轮 ring 容量仍未返回才交给采集器报告缺帧并重新稳定。
-            const bool expired = m_NextFrameIndex > expected
-                && m_NextFrameIndex - expected > ASSEMBLY_COUNT;
-            if (!ready[index]->composed)
-            {
-                if (expired) continue;
-                break;
-            }
-            if (ready[index]->frameIndex > expected && !expired)
-                break;
-            m_StableCapture.Observe(ready[index]->frame, nowSeconds);
+            frame.gpuStatus = gpu.gpuStatus;
+            frame.gpuDurationUs = gpu.gpuDurationUs; frame.gpuTimelineOriginTicks = gpu.gpuTimelineOriginTicks;
+            frame.gpuTimestampValidBits = gpu.gpuTimestampValidBits; frame.gpuTimestampPeriodUs = gpu.gpuTimestampPeriodUs;
+            frame.gpuTimelineComparable = gpu.gpuTimelineComparable; frame.cpuGpuTimelineCorrelated = gpu.cpuGpuTimelineCorrelated;
+            frame.gpuCalibrationMaxDeviationNs = gpu.gpuCalibrationMaxDeviationNs; frame.gpuCalibrationAgeNs = gpu.gpuCalibrationAgeNs;
+            frame.gpuCalibrationDeviceTicks = gpu.gpuCalibrationDeviceTicks; frame.gpuCalibrationHostNs = gpu.gpuCalibrationHostNs;
+            frame.gpuClockId = gpu.gpuClockId; frame.gpuTimelineOriginUs = gpu.gpuTimelineOriginUs;
+            frame.droppedGpuEvents = gpu.droppedGpuEvents; frame.overflow = frame.overflow || gpu.overflow;
         }
     }
-    PublishLatestReadyAssembly();
+    {
+        std::lock_guard<std::mutex> lock(m_GpuResultMutex);
+        for (const auto& gap : m_GpuResultGaps) { AddGap(gap); findFrame(gap.firstFrame).gpuStatus = VansProfileGpuStatus::Lost; }
+        m_GpuResultGaps.clear();
+    }
+    VansGpuResolvedFrame gpu;
+    while (TryPopGpuFrame(gpu))
+    {
+        auto& frame = findFrame(gpu.frameIndex);
+        if (frame.gpuStatus == VansProfileGpuStatus::Complete && gpu.status == VansProfileGpuStatus::Complete) continue;
+        if (!frame.captureId) frame.captureId = gpu.captureId;
+        frame.gpuStatus = gpu.overflow && gpu.status == VansProfileGpuStatus::Complete ? VansProfileGpuStatus::Lost : gpu.status;
+        frame.gpuDurationUs = gpu.durationUs; frame.gpuTimelineOriginTicks = gpu.timelineOriginTicks;
+        frame.gpuTimestampValidBits = gpu.timestampValidBits; frame.gpuTimestampPeriodUs = gpu.timestampPeriodUs;
+        frame.gpuTimelineComparable = gpu.timelineComparable; frame.cpuGpuTimelineCorrelated = gpu.hostCorrelated;
+        frame.gpuClockId = gpu.clockId ? gpu.clockId : VansCpuProfiler::AllocateIdentity(); frame.gpuCalibrationMaxDeviationNs = gpu.calibrationMaxDeviationNs;
+        frame.gpuCalibrationAgeNs = gpu.calibrationAgeNs;
+        frame.gpuCalibrationDeviceTicks = gpu.calibrationDeviceTicks; frame.gpuCalibrationHostNs = gpu.calibrationHostNs; frame.gpuTimelineOriginUs = gpu.timelineOriginUs;
+        frame.droppedGpuEvents = gpu.droppedEvents; frame.overflow = frame.overflow || gpu.overflow;
+        for (uint32_t lane = 0; lane < 2; ++lane)
+        {
+            const uint32_t trackId = 0xfffffff0u + lane;
+            if (std::none_of(m_Trace.tracks.begin(), m_Trace.tracks.end(), [&](const auto& track) { return track.trackId == trackId; }))
+            {
+                ProfileTrack track; track.trackId = trackId; track.threadId = lane + 1; track.type = ProfileTrackType::GpuQueue;
+                ProfilerDetail::CopyText(track.name, sizeof(track.name), lane == 0 ? "GPU Graphics Queue" : "GPU Compute Queue");
+                m_Trace.tracks.push_back(track);
+            }
+        }
+        std::unordered_map<uint64_t, uint64_t> gpuIds;
+        for (uint32_t eventIndex = 0; eventIndex < gpu.eventCount; ++eventIndex)
+            gpuIds[gpu.events[eventIndex].eventId] = VansCpuProfiler::AllocateIdentity();
+        for (uint32_t eventIndex = 0; eventIndex < gpu.eventCount; ++eventIndex)
+        {
+            auto event = gpu.events[eventIndex];
+            event.logicalFrameIndex = gpu.frameIndex;
+            event.trackId = 0xfffffff0u + (event.trackId - 1);
+            event.eventId = gpuIds[gpu.events[eventIndex].eventId];
+            event.parentEventId = event.parentEventId && gpuIds.count(event.parentEventId) ? gpuIds[event.parentEventId] : 0;
+            event.clockDomain = gpu.hostCorrelated ? VansProfileClockDomain::Host : VansProfileClockDomain::GpuDevice;
+            if (!gpu.hostCorrelated && !event.clockId) event.clockId = frame.gpuClockId;
+            if (!event.captureId) event.captureId = frame.captureId;
+            IngestEvent(event);
+        }
+        if (gpu.overflow || gpu.status == VansProfileGpuStatus::Failed || gpu.status == VansProfileGpuStatus::Lost)
+            AddGap({VansProfileGapReason::GpuQueries, frame.frameStartNs, frame.renderEndNs,
+                gpu.frameIndex, gpu.frameIndex, std::max<uint32_t>(1, gpu.droppedEvents)});
+    }
+    for (auto& frame : m_Trace.frames)
+        if (frame.gpuStatus == VansProfileGpuStatus::Pending && m_NextFrameIndex > frame.frameIndex + 8)
+        {
+            frame.gpuStatus = VansProfileGpuStatus::Lost;
+            AddGap({VansProfileGapReason::GpuResults, frame.frameStartNs, frame.renderEndNs, frame.frameIndex, frame.frameIndex, 1});
+        }
+    TrimHistory();
+    ++m_Trace.revision;
+    if (m_StableCapture.IsActive())
+    {
+        for (const auto& frame : m_Trace.frames)
+        {
+            const auto expected = m_StableCapture.GetNextFrameIndex();
+            if (frame.frameIndex < expected || frame.frameEndNs == 0) continue;
+            if (frame.gpuStatus == VansProfileGpuStatus::Pending) break;
+            BuildFrameSnapshot(frame.frameIndex, m_PublishedFrame);
+            // 稳定采样的 CPU 按 Main 现实窗口积分，GPU 仍按逻辑提交归属。
+            // 跨帧长 scope 可贡献其窗口交集，不等待整个 scope 结束。
+            uint32_t gpuCount = 0;
+            for (uint32_t eventIndex = 0; eventIndex < m_PublishedFrame.eventCount; ++eventIndex)
+                if (m_PublishedFrame.events[eventIndex].flags & ProfileEventFlagGpu)
+                    m_PublishedFrame.events[gpuCount++] = m_PublishedFrame.events[eventIndex];
+            m_PublishedFrame.eventCount = gpuCount;
+            const double begin = NsToUs(frame.frameStartNs), end = NsToUs(frame.frameEndNs);
+            for (const auto& event : m_Trace.events)
+            {
+                if ((event.flags & ProfileEventFlagGpu) || event.endUs <= begin || event.startUs >= end) continue;
+                if (m_PublishedFrame.eventCount == ProfileFrame::MAX_EVENTS) { m_PublishedFrame.overflow = true; break; }
+                m_PublishedFrame.events[m_PublishedFrame.eventCount++] = event;
+                if (!FindProfileTrack(m_PublishedFrame, event.trackId))
+                {
+                    const auto track = std::find_if(m_Trace.tracks.begin(), m_Trace.tracks.end(), [&](const auto& t) { return t.trackId == event.trackId; });
+                    if (track != m_Trace.tracks.end() && m_PublishedFrame.trackCount < ProfileFrame::MAX_TRACKS)
+                        m_PublishedFrame.tracks[m_PublishedFrame.trackCount++] = *track;
+                    else m_PublishedFrame.overflow = true;
+                }
+            }
+            for (const auto& gap : m_Trace.gaps)
+                if (gap.reason != VansProfileGapReason::HistoryEvicted && gap.reason != VansProfileGapReason::CaptureStopped
+                    && gap.startNs <= frame.frameEndNs && gap.endNs >= frame.frameStartNs) m_PublishedFrame.overflow = true;
+            // 失败/不可用帧必须推进并拒绝，不得用零 GPU 耗时充当有效样本。
+            m_StableCapture.Observe(m_PublishedFrame, static_cast<double>(frame.frameEndNs) * 1e-9);
+        }
+    }
+    const auto latest = std::find_if(m_Trace.frames.rbegin(), m_Trace.frames.rend(), [](const auto& frame) { return frame.frameEndNs != 0; });
+    if (latest != m_Trace.frames.rend()) BuildFrameSnapshot(latest->frameIndex, m_PublishedFrame);
 }
 
 Vans::VansProfileCapture::Statistics Vans::VansProfileCapture::Summarize(std::vector<double> values)
@@ -1341,6 +1038,16 @@ void Vans::VansProfileCapture::Cancel()
     m_Active = false;
 }
 
+void Vans::VansProfileCapture::BreakContinuity(uint64_t firstEligibleFrame)
+{
+    if (!m_Active || m_Phase == Phase::Complete) return;
+    ++m_ContinuityBreaks;
+    Restart();
+    m_FirstFrameIndex = firstEligibleFrame;
+    m_HasLastFrame = false;
+    m_LastObservedSeconds = 0;
+}
+
 void Vans::VansProfileCapture::Restart()
 {
     ++m_Restarts;
@@ -1381,8 +1088,7 @@ void Vans::VansProfileCapture::CollectGpuScopes(const ProfileFrame& frame)
         if ((event.flags & ProfileEventFlagGpu) == 0)
             continue;
         const char* trackName = "GPU";
-        if (event.trackId > 0 && event.trackId <= frame.trackCount)
-            trackName = frame.tracks[event.trackId - 1].name;
+        if (const auto* track = FindProfileTrack(frame, event.trackId)) trackName = track->name;
         auto& values = m_GpuScopes[std::string(trackName) + "/" + event.name];
         values.resize(sampleCount, 0.0);
         values.back() += event.endUs - event.startUs;
@@ -1398,37 +1104,23 @@ void Vans::VansProfileCapture::CollectCpuScopes(const ProfileFrame& frame)
         entry.second.exclusive.push_back(0.0);
         entry.second.calls.push_back(0.0);
     }
-    // CPU eventId 在帧内唯一；跨线程父子关系不能扣减到另一个线程的 self time。
-    std::unordered_map<uint32_t, const ProfileEvent*> events;
-    std::unordered_map<uint32_t, double> childDurations;
+    const double begin = frame.frameStartNs ? static_cast<double>(frame.frameStartNs) / 1000.0 : -std::numeric_limits<double>::infinity();
+    const double end = frame.frameEndNs ? static_cast<double>(frame.frameEndNs) / 1000.0 : std::numeric_limits<double>::infinity();
+    const auto statistics = ComputeProfileStatistics(frame.events.data(), frame.eventCount, begin, end);
     for (uint32_t index = 0; index < frame.eventCount; ++index)
     {
         const auto& event = frame.events[index];
-        if ((event.flags & ProfileEventFlagGpu) == 0)
-            events.emplace(event.eventId, &event);
-    }
-    for (const auto& entry : events)
-    {
-        const auto& child = *entry.second;
-        const auto parent = events.find(child.parentEventId);
-        if (parent != events.end() && parent->second->trackId == child.trackId)
-            childDurations[child.parentEventId] += std::max(0.0,
-                std::min(child.endUs, parent->second->endUs) - std::max(child.startUs, parent->second->startUs));
-    }
-    for (const auto& entry : events)
-    {
-        const auto& event = *entry.second;
-        auto& samples = m_CpuScopes[{event.trackId, event.name}];
-        samples.trackName = event.trackId > 0 && event.trackId <= frame.trackCount
-            ? frame.tracks[event.trackId - 1].name : "CPU";
+        if ((event.flags & ProfileEventFlagGpu) != 0 || statistics[index].calls == 0) continue;
+        auto& samples = m_CpuScopes[{event.trackId, event.category, event.name}];
+        const auto* track = FindProfileTrack(frame, event.trackId);
+        samples.trackName = track ? track->name : "CPU";
         samples.wait = samples.wait || (event.flags & ProfileEventFlagWait) != 0;
         samples.inclusive.resize(sampleCount, 0.0);
         samples.exclusive.resize(sampleCount, 0.0);
         samples.calls.resize(sampleCount, 0.0);
-        const double duration = std::max(0.0, event.endUs - event.startUs);
-        samples.inclusive.back() += duration;
-        samples.exclusive.back() += std::max(0.0, duration - childDurations[event.eventId]);
-        samples.calls.back() += 1.0;
+        samples.inclusive.back() += statistics[index].inclusiveUs;
+        samples.exclusive.back() += statistics[index].selfUs;
+        samples.calls.back() += statistics[index].calls;
     }
 }
 
@@ -1438,7 +1130,7 @@ void Vans::VansProfileCapture::Observe(const ProfileFrame& frame, double nowSeco
         || (m_HasLastFrame && frame.frameIndex <= m_LastFrameIndex))
         return;
     // 尚未完成的查询不能提前占用帧号，也不能作为零耗时样本。
-    if (frame.gpuExpected && !frame.gpuComplete)
+    if (frame.gpuStatus == VansProfileGpuStatus::Pending)
         return;
     const uint64_t expected = m_HasLastFrame ? m_LastFrameIndex + 1 : m_FirstFrameIndex;
     if (frame.frameIndex > expected)
@@ -1448,10 +1140,10 @@ void Vans::VansProfileCapture::Observe(const ProfileFrame& frame, double nowSeco
     }
     m_LastFrameIndex = frame.frameIndex;
     m_HasLastFrame = true;
-    bool valid = frame.gpuExpected && frame.gpuComplete && !frame.overflow
+    bool valid = frame.gpuStatus == Vans::VansProfileGpuStatus::Complete && !frame.overflow
         && frame.droppedCpuEvents == 0 && frame.droppedGpuEvents == 0
         && frame.eventCount <= ProfileFrame::MAX_EVENTS && frame.trackCount <= ProfileFrame::MAX_TRACKS
-        && std::isfinite(frame.frameDurationUs) && frame.frameDurationUs > 0.0
+        && std::isfinite(frame.mainWorkUs) && frame.mainWorkUs > 0.0
         && std::isfinite(frame.gpuDurationUs) && frame.gpuDurationUs > 0.0
         && std::isfinite(nowSeconds) && nowSeconds >= m_LastObservedSeconds;
     bool hasGpuEvent = false;
@@ -1473,18 +1165,19 @@ void Vans::VansProfileCapture::Observe(const ProfileFrame& frame, double nowSeco
     }
     m_LastObservedSeconds = nowSeconds;
     ++m_ObservedFrames;
-    Sample sample{ frame.frameIndex, nowSeconds, frame.frameDurationUs, frame.gpuDurationUs,
+    Sample sample{ frame.frameIndex, nowSeconds, frame.mainWorkUs, frame.gpuDurationUs,
         frame.gpuTimelineOriginTicks, frame.gpuTimestampValidBits,
         frame.gpuTimestampPeriodUs, frame.gpuTimelineComparable };
+    sample.presentQueuedNs = frame.presentQueuedNs;
+    sample.presentCount = frame.presentCount;
     if (m_Phase == Phase::Measuring)
     {
         for (uint32_t index = 0; index < frame.eventCount; ++index)
         {
             const ProfileEvent& event = frame.events[index];
-            if ((event.flags & ProfileEventFlagGpu) == 0u || event.trackId == 0u ||
-                event.trackId > frame.trackCount)
-                continue;
-            const ProfileTrack& track = frame.tracks[event.trackId - 1u];
+            const auto* trackPointer = FindProfileTrack(frame, event.trackId);
+            if ((event.flags & ProfileEventFlagGpu) == 0u || !trackPointer) continue;
+            const ProfileTrack& track = *trackPointer;
             // ComposeAssembly 将 Graphics/Compute 队列分别编码为 threadId 1/2。
             if (track.type != ProfileTrackType::GpuQueue ||
                 track.threadId == 0u || track.threadId > sample.gpuQueueSpans.size())
@@ -1492,12 +1185,12 @@ void Vans::VansProfileCapture::Observe(const ProfileFrame& frame, double nowSeco
             Sample::GpuQueueSpan& span = sample.gpuQueueSpans[track.threadId - 1u];
             if (!span.recorded)
             {
-                span = { true, event.startUs, event.endUs };
+                span = { true, event.startUs - frame.gpuTimelineOriginUs, event.endUs - frame.gpuTimelineOriginUs };
             }
             else
             {
-                span.firstUs = std::min(span.firstUs, event.startUs);
-                span.lastUs = std::max(span.lastUs, event.endUs);
+                span.firstUs = std::min(span.firstUs, event.startUs - frame.gpuTimelineOriginUs);
+                span.lastUs = std::max(span.lastUs, event.endUs - frame.gpuTimelineOriginUs);
             }
         }
     }
@@ -1545,137 +1238,19 @@ void Vans::VansProfileCapture::Observe(const ProfileFrame& frame, double nowSeco
         m_Phase = Phase::Measuring;
 }
 
-bool Vans::VansProfileCapture::DumpJson(const char* outputDir) const
-{
-    if (!m_Active || outputDir == nullptr || *outputDir == '\0')
-        return false;
-    const auto statisticsJson = [](const Statistics& stats)
-    {
-        return json{ {"minimum", stats.minimum}, {"maximum", stats.maximum}, {"mean", stats.mean},
-            {"median", stats.median}, {"p95", stats.p95}, {"p99", stats.p99} };
-    };
-    json report;
-    report["accepted"] = m_Phase == Phase::Complete;
-    report["phase"] = m_Phase == Phase::Complete ? "complete" : m_Phase == Phase::Measuring ? "measuring" : "settling";
-    report["units"] = "microseconds";
-    report["settings"] = { {"windowFrames", m_Settings.windowFrames}, {"stableWindows", m_Settings.stableWindows},
-        {"measurementFrames", m_Settings.measurementFrames}, {"minimumWindowSeconds", m_Settings.minimumWindowSeconds},
-        {"relativeDrift", m_Settings.relativeDrift}, {"maximumP95Spread", m_Settings.maximumP95Spread},
-        {"maximumSpikeRatio", m_Settings.maximumSpikeRatio} };
-    report["firstEligibleFrame"] = m_FirstFrameIndex;
-    report["observedFrames"] = m_ObservedFrames;
-    report["missingFrames"] = m_MissingFrames;
-    report["invalidFrames"] = m_InvalidFrames;
-    report["restarts"] = m_Restarts;
-    report["rejectedWindows"] = m_RejectedWindows;
-    report["discardedMeasurementSamples"] = m_DiscardedMeasurementSamples;
-    report["stableWindows"] = m_StableWindows;
-    report["sampleCount"] = m_Samples.size();
-    report["samples"] = json::array();
-    std::vector<double> cpu, gpu;
-    const auto queueSpanJson = [](const Sample::GpuQueueSpan& span) -> json
-    {
-        return span.recorded ? json{ {"firstUs", span.firstUs}, {"lastUs", span.lastUs} }
-            : json(nullptr);
-    };
-    for (const Sample& sample : m_Samples)
-    {
-        report["samples"].push_back({ {"frameIndex", sample.frameIndex}, {"observedSeconds", sample.observedSeconds},
-            {"cpuUs", sample.cpuUs}, {"gpuUs", sample.gpuUs},
-            {"gpuTimelineComparable", sample.gpuTimelineComparable},
-            {"gpuTimelineOriginTicks", sample.gpuTimelineOriginTicks},
-            {"gpuTimestampValidBits", sample.gpuTimestampValidBits},
-            {"gpuTimestampPeriodUs", sample.gpuTimestampPeriodUs},
-            {"gpuQueueSpansUs", { {"graphics", queueSpanJson(sample.gpuQueueSpans[0])},
-                {"compute", queueSpanJson(sample.gpuQueueSpans[1])} }} });
-        cpu.push_back(sample.cpuUs);
-        gpu.push_back(sample.gpuUs);
-    }
-    report["gpuCrossFrameTiming"] = { {"comparable", false}, {"pairCount", 0} };
-    bool comparable = m_Samples.size() > 1u;
-    uint32_t commonValidBits = 64u;
-    const double timestampPeriodUs = comparable ? m_Samples.front().gpuTimestampPeriodUs : 0.0;
-    for (const Sample& sample : m_Samples)
-    {
-        comparable = comparable && sample.gpuTimelineComparable
-            && sample.gpuTimestampValidBits != 0u
-            && sample.gpuTimestampPeriodUs == timestampPeriodUs
-            && std::isfinite(sample.gpuTimestampPeriodUs)
-            && sample.gpuTimestampPeriodUs > 0.0;
-        commonValidBits = std::min(commonValidBits, sample.gpuTimestampValidBits);
-    }
-    if (comparable)
-    {
-        std::vector<double> startIntervalsUs;
-        std::vector<double> scopeEnvelopeGapsUs;
-        startIntervalsUs.reserve(m_Samples.size() - 1u);
-        scopeEnvelopeGapsUs.reserve(m_Samples.size() - 1u);
-        for (size_t index = 1u; index < m_Samples.size(); ++index)
-        {
-            const Sample& previous = m_Samples[index - 1u];
-            const Sample& next = m_Samples[index];
-            const int64_t deltaTicks = GpuTimestampDelta(
-                next.gpuTimelineOriginTicks, previous.gpuTimelineOriginTicks, commonValidBits);
-            const double intervalUs = static_cast<double>(deltaTicks) * timestampPeriodUs;
-            if (next.frameIndex != previous.frameIndex + 1u || deltaTicks <= 0 ||
-                !std::isfinite(intervalUs))
-            {
-                comparable = false;
-                break;
-            }
-            startIntervalsUs.push_back(intervalUs);
-            scopeEnvelopeGapsUs.push_back(intervalUs - previous.gpuUs);
-        }
-        if (comparable)
-        {
-            report["gpuCrossFrameTiming"] = {
-                {"comparable", true},
-                {"pairCount", startIntervalsUs.size()},
-                {"startIntervalUs", statisticsJson(Summarize(std::move(startIntervalsUs)))},
-                {"scopeEnvelopeGapUs", statisticsJson(Summarize(scopeEnvelopeGapsUs))},
-                {"positiveGapPairs", std::count_if(scopeEnvelopeGapsUs.begin(), scopeEnvelopeGapsUs.end(),
-                    [](double gapUs) { return gapUs > 0.0; })}
-            };
-        }
-    }
-    report["cpuFrameUs"] = statisticsJson(Summarize(std::move(cpu)));
-    report["gpuTimestampSpanUs"] = statisticsJson(Summarize(std::move(gpu)));
-    report["baselineCpuFrameUs"] = statisticsJson(m_BaselineCpu);
-    report["baselineGpuTimestampSpanUs"] = statisticsJson(m_BaselineGpu);
-    report["gpuScopesUs"] = json::object();
-    for (const auto& scope : m_GpuScopes)
-        report["gpuScopesUs"][scope.first] = statisticsJson(Summarize(scope.second));
-    report["cpuScopes"] = json::array();
-    for (const auto& entry : m_CpuScopes)
-    {
-        const auto& scope = entry.second;
-        report["cpuScopes"].push_back({ {"trackId", entry.first.first}, {"track", scope.trackName},
-            {"name", entry.first.second}, {"wait", scope.wait},
-            {"inclusiveUs", statisticsJson(Summarize(scope.inclusive))},
-            {"exclusiveUs", statisticsJson(Summarize(scope.exclusive))},
-            {"callsPerFrame", statisticsJson(Summarize(scope.calls))} });
-    }
-    report["scopeAccounting"] = "Same-name scopes are summed per track per frame; absent scopes contribute zero. CPU exclusive time excludes direct children on the same thread. CPU scopes retain their recorded intervals, including waits extending beyond the main frame. Nested scopes and concurrent threads overlap; their sum is not frame time.";
-    report["gpuCrossFrameTimingScope"] = "Comparable only when calibrated timestamps were enabled on the logical device for every contiguous sample. The gap subtracts the previous frame's recorded GPU scope envelope from the next frame's first recorded scope; it does not measure display cadence or account for GPU work outside recorded scopes.";
-    report["acceptanceScope"] = "Timing stability only; verify scene, camera, DLSS initialization and background work separately before using this capture as a performance comparison.";
-    try
-    {
-        std::filesystem::create_directories(outputDir);
-        std::ofstream output(std::filesystem::path(outputDir) / "profile_capture.json");
-        output << report.dump(2);
-        output.close();
-        return !output.fail();
-    }
-    catch (const std::exception& error)
-    {
-        VANS_LOG_ERROR("[Profiler] Capture report failed: " << error.what());
-        return false;
-    }
-}
-
 void Vans::VansProfiler::SetCaptureEnabled(bool enabled)
 {
+    const bool wasRecording = IsCaptureEnabled();
     m_CaptureRequested.store(enabled, std::memory_order_release);
+    const bool recording = IsCaptureEnabled();
+    if (wasRecording && !recording) { m_StableCapture.BreakContinuity(m_NextFrameIndex); m_CaptureStoppedNs = NowNs(); m_HasPendingData.store(true, std::memory_order_release); }
+    if (!wasRecording && recording && m_CaptureStoppedNs)
+    {
+        AddGap({VansProfileGapReason::CaptureStopped, m_CaptureStoppedNs, NowNs(),
+            m_NextFrameIndex ? m_NextFrameIndex - 1 : 0, m_NextFrameIndex, 1});
+        m_CaptureStoppedNs = 0;
+    }
+    VansCpuProfiler::Get().SetRecording(recording);
 }
 
 bool Vans::VansProfiler::IsCaptureEnabled() const
@@ -1686,7 +1261,17 @@ bool Vans::VansProfiler::IsCaptureEnabled() const
 
 void Vans::VansProfiler::SetPaused(bool paused)
 {
+    const bool wasRecording = IsCaptureEnabled();
     m_Paused.store(paused, std::memory_order_release);
+    const bool recording = IsCaptureEnabled();
+    if (wasRecording && !recording) { m_StableCapture.BreakContinuity(m_NextFrameIndex); m_CaptureStoppedNs = NowNs(); m_HasPendingData.store(true, std::memory_order_release); }
+    if (!wasRecording && recording && m_CaptureStoppedNs)
+    {
+        AddGap({VansProfileGapReason::CaptureStopped, m_CaptureStoppedNs, NowNs(),
+            m_NextFrameIndex ? m_NextFrameIndex - 1 : 0, m_NextFrameIndex, 1});
+        m_CaptureStoppedNs = 0;
+    }
+    VansCpuProfiler::Get().SetRecording(recording);
 }
 
 bool Vans::VansProfiler::IsPaused() const
@@ -1701,101 +1286,21 @@ void Vans::VansProfiler::RegisterCurrentThread(const char* name, uint32_t color)
 
 const Vans::ProfileFrame& Vans::VansProfiler::GetTimeline() const
 {
-    if (m_PublishedAssembly < 0)
-        return m_EmptyFrame;
-    return m_Assemblies[static_cast<uint32_t>(m_PublishedAssembly)].frame;
+    return m_PublishedFrame;
 }
 
-void Vans::VansProfiler::PrintTimeline() const
+const Vans::ProfileFrame& Vans::VansProfiler::GetLatestGpuTimeline() const
 {
-    const ProfileFrame& frame = GetTimeline();
-    std::ostringstream stream;
-    stream << std::fixed << std::setprecision(3);
-    stream << "--- Frame " << frame.frameIndex
-        << " main: " << (frame.frameDurationUs * 0.001) << " ms"
-        << " GPU: " << (frame.gpuDurationUs * 0.001) << " ms"
-        << " FPS: " << frame.fps << " ---\n";
-
-    for (uint32_t eventIndex = 0u; eventIndex < frame.eventCount; ++eventIndex)
+    const auto found = std::find_if(m_Trace.frames.rbegin(), m_Trace.frames.rend(), [](const auto& frame)
+    { return frame.frameEndNs != 0 && frame.gpuStatus == VansProfileGpuStatus::Complete; });
+    if (found == m_Trace.frames.rend()) return m_PublishedFrame;
+    if (!m_GpuPublishedFrame) m_GpuPublishedFrame = std::make_unique<ProfileFrame>();
+    if (m_GpuPublishedRevision != m_Trace.revision || m_GpuPublishedFrame->frameIndex != found->frameIndex)
     {
-        const ProfileEvent& event = frame.events[eventIndex];
-        for (uint16_t depth = 0u; depth < event.depth; ++depth)
-            stream << "  ";
-        stream << "[Track " << event.trackId << "] " << event.name
-            << " start=" << event.startUs * 0.001
-            << "ms dur=" << (event.endUs - event.startUs) * 0.001 << "ms\n";
+        BuildFrameSnapshot(found->frameIndex, *m_GpuPublishedFrame);
+        m_GpuPublishedRevision = m_Trace.revision;
     }
-    VANS_LOG(stream.str());
-}
-
-void Vans::VansProfiler::DumpFrameJson(const char* outputDir) const
-{
-    const ProfileFrame& frame = GetTimeline();
-    json jsonFrame;
-    jsonFrame["frameIndex"] = frame.frameIndex;
-    jsonFrame["frameDurationUs"] = frame.frameDurationUs;
-    jsonFrame["timelineDurationUs"] = frame.timelineDurationUs;
-    jsonFrame["gpuDurationUs"] = frame.gpuDurationUs;
-    jsonFrame["gpuTimelineComparable"] = frame.gpuTimelineComparable;
-    jsonFrame["gpuTimelineOriginTicks"] = frame.gpuTimelineOriginTicks;
-    jsonFrame["gpuTimestampValidBits"] = frame.gpuTimestampValidBits;
-    jsonFrame["gpuTimestampPeriodUs"] = frame.gpuTimestampPeriodUs;
-    jsonFrame["fps"] = frame.fps;
-    jsonFrame["gpuExpected"] = frame.gpuExpected;
-    jsonFrame["gpuComplete"] = frame.gpuComplete;
-    jsonFrame["droppedCpuEvents"] = frame.droppedCpuEvents;
-    jsonFrame["droppedGpuEvents"] = frame.droppedGpuEvents;
-    jsonFrame["overflow"] = frame.overflow;
-
-    json jsonTracks = json::array();
-    for (uint32_t trackIndex = 0u; trackIndex < frame.trackCount; ++trackIndex)
-    {
-        const ProfileTrack& track = frame.tracks[trackIndex];
-        json jsonTrack;
-        jsonTrack["trackId"] = track.trackId;
-        jsonTrack["type"] = TrackTypeName(track.type);
-        jsonTrack["threadId"] = track.threadId;
-        jsonTrack["name"] = track.name;
-        jsonTrack["color"] = track.color;
-        jsonTrack["eventCount"] = track.eventCount;
-        jsonTracks.push_back(jsonTrack);
-    }
-    jsonFrame["tracks"] = jsonTracks;
-
-    json jsonEvents = json::array();
-    for (uint32_t eventIndex = 0u; eventIndex < frame.eventCount; ++eventIndex)
-    {
-        const ProfileEvent& event = frame.events[eventIndex];
-        json jsonEvent;
-        jsonEvent["eventId"] = event.eventId;
-        jsonEvent["parentEventId"] = event.parentEventId;
-        jsonEvent["trackId"] = event.trackId;
-        jsonEvent["category"] = CategoryName(event.category);
-        jsonEvent["name"] = event.name;
-        jsonEvent["startUs"] = event.startUs;
-        jsonEvent["endUs"] = event.endUs;
-        jsonEvent["durationUs"] = event.endUs - event.startUs;
-        jsonEvent["depth"] = event.depth;
-        jsonEvent["flags"] = event.flags;
-        jsonEvents.push_back(jsonEvent);
-    }
-    jsonFrame["events"] = jsonEvents;
-
-    const char* destinationDirectory = outputDir != nullptr ? outputDir : "LOG";
-    try
-    {
-        std::filesystem::create_directories(destinationDirectory);
-    }
-    catch (...)
-    {
-    }
-
-    std::ostringstream filename;
-    filename << destinationDirectory << "/profiler_frame_"
-        << std::setfill('0') << std::setw(6) << frame.frameIndex << ".json";
-    std::ofstream output(filename.str());
-    if (output.is_open())
-        output << jsonFrame.dump(2);
+    return *m_GpuPublishedFrame;
 }
 
 Vans::VansProfilerFrameScope::VansProfilerFrameScope(bool frameActive)
@@ -1809,6 +1314,71 @@ Vans::VansProfilerFrameScope::~VansProfilerFrameScope()
 {
     if (m_FrameActive)
         VansProfiler::Get().EndFrame();
+}
+
+#else
+// 编译关闭时保留公共边界的空实现，既无时钟/线程缓冲，也无后端查询依赖。
+namespace Vans
+{
+VansCpuProfiler& VansCpuProfiler::Get() { static VansCpuProfiler value; return value; }
+uint64_t VansCpuProfiler::AllocateIdentity() { return 0; }
+int64_t VansCpuProfiler::NowNs() { return 0; }
+bool VansCpuProfiler::BeginFrame(uint64_t, int64_t) { return false; }
+void VansCpuProfiler::EndFrame(uint64_t, int64_t) {}
+void VansCpuProfiler::MarkFrameHasRender(uint64_t) {}
+void VansCpuProfiler::BindCurrentThreadToFrame(uint64_t) {}
+void VansCpuProfiler::EndRenderFrame(uint64_t) {}
+void VansCpuProfiler::RecordPresentQueued() {}
+void VansCpuProfiler::SetRecording(bool) {}
+void VansCpuProfiler::DrainTrace(std::vector<ProfileEvent>& events, std::vector<ProfileTrack>& tracks, std::vector<VansProfileGap>& gaps)
+{ events.clear(); tracks.clear(); gaps.clear(); }
+uint64_t VansCpuProfiler::GetBoundFrameIndex() const { return INVALID_FRAME_INDEX; }
+uint64_t VansCpuProfiler::GetFrameCaptureId(uint64_t) { return 0; }
+uint64_t VansCpuProfiler::GetFlowId() const { return 0; }
+uint64_t VansCpuProfiler::GetGroupFlowId() const { return 0; }
+void VansCpuProfiler::BindTraceContext(uint64_t, uint64_t, uint64_t) {}
+void VansCpuProfiler::RecordFlow(const char*, uint64_t, uint64_t) {}
+bool VansCpuProfiler::PeekReadyFrame(uint64_t&) const { return false; }
+bool VansCpuProfiler::CollectReadyFrame(uint64_t, ProfileFrame&) { return false; }
+uint32_t VansCpuProfiler::RegisterCurrentThread(const char*, uint32_t) { return 0; }
+bool VansCpuProfiler::Push(const char*, ProfileCategory, uint16_t) { return false; }
+void VansCpuProfiler::Pop() {}
+VansCpuScopeTimer::VansCpuScopeTimer(const char*, ProfileCategory, uint16_t) {}
+VansCpuScopeTimer::~VansCpuScopeTimer() = default;
+VansProfileTaskContext CaptureProfileTask(uint64_t) { return {}; }
+VansProfileTaskScope::VansProfileTaskScope(const VansProfileTaskContext&, const char*, bool) {}
+VansProfileTaskScope::~VansProfileTaskScope() = default;
+size_t VansProfileTrace::GetStorageBytes() const { return 0; }
+const ProfileTrack* FindProfileTrack(const ProfileFrame&, uint32_t) { return nullptr; }
+std::vector<VansProfileEventStatistics> ComputeProfileStatistics(const ProfileEvent*, size_t, double, double) { return {}; }
+VansProfileEventProjection ProjectProfileEvent(double, double, double, double, double) { return {}; }
+VansProfiler& VansProfiler::Get() { static VansProfiler value; return value; }
+void VansProfiler::BeginFrame() {}
+void VansProfiler::EndFrame() {}
+void VansProfiler::MarkCurrentFrameHasRender() {}
+uint64_t VansProfiler::GetActiveFrameIndex() const { return INVALID_FRAME_INDEX; }
+void VansProfiler::BeginRenderFrame(uint64_t) {}
+void VansProfiler::EndRenderFrame(uint64_t, bool) {}
+void VansProfiler::RecordPresentQueued() {}
+void VansProfiler::SubmitGpuFrame(const VansGpuResolvedFrame&) {}
+void VansProfiler::SetCaptureEnabled(bool) {}
+bool VansProfiler::IsCaptureEnabled() const { return false; }
+void VansProfiler::SetPaused(bool) {}
+bool VansProfiler::IsPaused() const { return false; }
+void VansProfiler::RegisterCurrentThread(const char*, uint32_t) {}
+const ProfileFrame& VansProfiler::GetTimeline() const { return m_PublishedFrame; }
+const ProfileFrame& VansProfiler::GetLatestGpuTimeline() const { return m_PublishedFrame; }
+void VansProfiler::BuildFrameSnapshot(uint64_t, ProfileFrame& output) const { output.eventCount = output.trackCount = 0; }
+void VansProfiler::BuildWindowSnapshot(double, double, ProfileFrame& output) const { output.eventCount = output.trackCount = 0; }
+void VansProfiler::StartStableCapture(const VansProfileCapture::Settings&) {}
+void VansProfiler::CancelStableCapture() {}
+void VansProfileCapture::Start(const Settings&, uint64_t) {}
+void VansProfileCapture::Cancel() {}
+void VansProfileCapture::BreakContinuity(uint64_t) {}
+void VansProfileCapture::Observe(const ProfileFrame&, double) {}
+VansProfileCapture::Statistics VansProfileCapture::Summarize(std::vector<double>) { return {}; }
+VansProfilerFrameScope::VansProfilerFrameScope(bool) {}
+VansProfilerFrameScope::~VansProfilerFrameScope() = default;
 }
 
 #endif

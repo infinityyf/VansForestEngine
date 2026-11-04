@@ -108,6 +108,31 @@ bool VisitSceneObjectReferences(VansSerializedValue& entities,
         {
             const std::string componentPath = path + "/component[" + ReadSerializedStringField(component, "id") + "]";
             if (!VisitValue(component, componentPath, visitor, error)) return false;
+            if (ReadSerializedStringField(component, "type") == "Cloth")
+            {
+                auto* data = FindObjectField(component, "data");
+                auto* attachment = data ? FindObjectField(*data, "attachment") : nullptr;
+                auto* source = attachment ? FindObjectField(*attachment, "animationSource") : nullptr;
+                if (source && !source->IsNull())
+                {
+                    VansSceneObjectReference target{ReadSerializedStringField(*source, "entityGuid"),
+                        ReadSerializedStringField(*source, "componentGuid"), componentPath + "/data/attachment/animationSource"};
+                    if (!visitor(target, error)) return false;
+                    SetSerializedObjectField(*source, "entityGuid", VansSerializedValue::String(target.entityGuid));
+                    SetSerializedObjectField(*source, "componentGuid", VansSerializedValue::String(target.componentGuid));
+                }
+                auto* collision = data ? FindObjectField(*data, "collision") : nullptr;
+                auto* spheres = collision ? FindObjectField(*collision, "spheres") : nullptr;
+                if (spheres && spheres->kind == VansSerializedValue::Kind::Array)
+                    for (auto& sphere : spheres->arrayItems)
+                    {
+                        VansSceneObjectReference target{ReadSerializedStringField(sphere, "entityGuid"), {},
+                            componentPath + "/data/collision/spheres"};
+                        if (!visitor(target, error)) return false;
+                        SetSerializedObjectField(sphere, "entityGuid", VansSerializedValue::String(target.entityGuid));
+                    }
+                continue;
+            }
             // Timeline 的 binding 使用独立字段；不能依赖通用对象引用解析器。
             if (ReadSerializedStringField(component, "type") != "Timeline") continue;
             auto* data = FindObjectField(component, "data");

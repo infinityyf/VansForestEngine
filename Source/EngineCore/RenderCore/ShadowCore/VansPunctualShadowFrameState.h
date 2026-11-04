@@ -2,6 +2,7 @@
 
 #include "VansPunctualShadowManager.h"
 #include "../VansRenderSceneSnapshot.h"
+#include "../GeometryCore/VansRenderBoundsIndex.h"
 
 #include <atomic>
 #include <cstdint>
@@ -22,10 +23,10 @@ namespace VansGraphics
 		VansPunctualShadowFrameState& operator=(const VansPunctualShadowFrameState&) = delete;
 
 		bool PrepareFrame(VansRenderSceneFrameSnapshot& snapshot, std::uint64_t frameIndex);
-		const VansRenderPunctualShadowCasterInput* FindCaster(VansRenderProxyHandle proxy) const
+		const VansRenderShadowCasterInput* FindCaster(VansRenderProxyHandle proxy) const
 		{
 			const auto found = m_Casters.find(proxy);
-			return found != m_Casters.end() ? &found->second : nullptr;
+			return found != m_Casters.end() ? &found->second.input : nullptr;
 		}
 		void NotifyRenderJobsSubmitted();
 
@@ -44,21 +45,33 @@ namespace VansGraphics
 		std::uint32_t GetTotalAtlasPages() const;
 
 	private:
-		bool ValidateFrameInput(const VansRenderSceneFrameSnapshot& snapshot) const;
-		void UpdateCasterState(const std::vector<VansRenderPunctualShadowCasterInput>& casters);
+		bool ValidateFrameInput(const VansRenderSceneFrameSnapshot& snapshot);
+		void UpdateCasterState(const std::vector<VansRenderShadowCasterInput>& casters);
 		void BuildCasterLists(
-			const std::vector<VansRenderPunctualShadowCasterInput>& casters,
-			std::vector<VansPunctualShadowRenderJob>& jobs) const;
+			const std::vector<VansRenderShadowCasterInput>& casters,
+			std::vector<VansPunctualShadowRenderJob>& jobs);
 		void ResolveLightMetaIndices(
 			const std::vector<VansPunctualShadowLightInput>& inputs,
 			VansRenderLightFrameData& lightFrame) const;
 		void PublishDebugSnapshot();
 
 		VansPunctualShadowManager m_Manager;
+		VansRenderBoundsIndex m_CasterBoundsIndex;
+		std::vector<VansRenderBoundsIndex::Entry> m_CasterBoundsEntries;
+		std::vector<std::uint32_t> m_CasterCandidates;
+		struct CasterHistory
+		{
+			VansRenderShadowCasterInput input;
+			std::uint64_t seenGeneration = 0;
+		};
 		std::unordered_map<
 			VansRenderProxyHandle,
-			VansRenderPunctualShadowCasterInput,
+			CasterHistory,
 			VansRenderProxyHandleHash> m_Casters;
+		// Backend-owned scratch retains capacity; full proxy identity includes generation.
+		std::vector<std::uint32_t> m_InputLightIds;
+		std::vector<std::uint64_t> m_InputCasterIds;
+		std::uint64_t m_CasterGeneration = 0;
 		std::uint64_t m_SceneEpoch = 0;
 		bool m_HasSceneEpoch = false;
 

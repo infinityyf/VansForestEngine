@@ -7,14 +7,14 @@
 namespace VansGraphics
 {
 	class VansAnimationNode;
-	class VansAnimationGpuBinding;
+	class VansAnimationRenderBinding;
 	class VansVKBuffer;
 
 	struct VansVertexDeformationState
 	{
 		std::uint32_t featureMask = VANS_VERTEX_FEATURE_NONE;
 		VansAnimationNode* poseSource = nullptr;
-		VansAnimationGpuBinding* gpuBinding = nullptr;
+		VansAnimationRenderBinding* gpuBinding = nullptr;
 		std::uint32_t submeshIndex = 0;
 		VansVKBuffer* boneIDBuffer = nullptr;
 		VansVKBuffer* boneWeightBuffer = nullptr;

@@ -1,0 +1,3 @@
+#ifdef VANS_PARTICLE_CAPTURE
+layout(offset=VANS_TRANSPARENCY_PARTICLE_DRAW_OFFSET) uvec4 captureDraw;
+#endif

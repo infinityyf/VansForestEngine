@@ -23,6 +23,7 @@ namespace VansGraphics
 		std::uint32_t Upload(const std::vector<VansDrawInstanceDataGPU>& records);
 
 		bool IsReady() const;
+		bool CanUpload(std::size_t recordCount) const;
 		VansVKBuffer& GetBuffer() { return m_Buffer; }
 		const VansVKBuffer& GetBuffer() const { return m_Buffer; }
 

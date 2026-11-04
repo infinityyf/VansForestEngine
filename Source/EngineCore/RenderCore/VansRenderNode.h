@@ -19,6 +19,7 @@
 namespace VansGraphics
 {
 	struct VansDrawPacket;
+    class VansClothRenderBinding;
 	enum  RenderNodeType
 	{
 		NONE_NODE = 0,
@@ -59,6 +60,9 @@ namespace VansGraphics
 			std::string m_ParentGroupKey;
 
 			VansMesh* m_Mesh = nullptr;
+            VansClothRenderBinding* m_ClothRenderBinding = nullptr;
+            // Main-owned extraction bounds; consumers receive frame snapshots.
+            std::optional<VansRenderBounds> m_ClothWorldBounds;
 
 			// Optional visual geometry selected for the current draw submission. This
 			// is intentionally separate from m_Mesh: LOD only changes draw packets.
@@ -174,6 +178,20 @@ namespace VansGraphics
 		// Helper function to compute model matrix from transform
 		void ComputeModelDataFromTransform();
 		void UpdateWorldBoundsFromModelData();
+		// 只复用模型/法线矩阵计算；运动历史和实例保留分量仍在原帧边界更新。
+		Vans::VansTransform m_ModelTransformInput{};
+		bool m_ModelTransformValid = false;
+		// 两条既有矩阵路径分别保存完整输入和派生 bounds，不合并浮点计算顺序。
+		struct WorldBoundsMemo
+		{
+			std::array<glm::vec3, 5> localInputs{};
+			VansRenderBounds result;
+			bool initialized = false;
+		};
+		WorldBoundsMemo m_TransformBoundsMemo;
+		Vans::VansTransform m_TransformBoundsInput{};
+		WorldBoundsMemo m_ModelBoundsMemo;
+		glm::mat4 m_ModelBoundsInput{1.0f};
 
 	public:
 		void virtual CreateDescriptorSets(VansCamera* camera, VansLightManager& lightManager, VansMaterialManager& materialManager) {};

@@ -5,11 +5,14 @@
 #include "../EngineCore/RenderCore/VulkanCore/VansTexture.h"
 #include "../EngineCore/RenderCore/VansMaterial.h"
 #include "../EngineCore/RenderCore/GICore/VansGIInstanceMaterial.h"
+#include "../EngineCore/RenderCore/GICore/VansGIScrollingGrid.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeLayout.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <glm/gtc/packing.hpp>
+#include <glm/gtc/constants.hpp>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -53,21 +56,24 @@ struct Fixture
     PFN_vkDestroyDebugUtilsMessengerEXT destroyMessenger{};
     VkDescriptorSetLayout rootLayout{},passLayout{};
     void TestBias();
-    void TestZeroSupportFallback();
+    void TestLightingContribution();
     void TestResourceOwner();
+    void TestScrollingReuse();
+    void TestRegionTransition();
     std::vector<VkDescriptorSet> rootSets,passSets;
     VansRayTracingShader* trace{};
-    VansComputeShader *prepare{}, *reproject{}, *worldShader{};
-    VansVKBuffer *bias{}, *current{},*history{},*work{},*states{},*previous{},*info{},*layout{},*anchors{},*world{},*claims{};
+    VansComputeShader *prepare{}, *reproject{}, *invalidateShader{};
+    VansVKBuffer *bias{}, *current{},*history{},*work{},*states{},*previous{},*info{},*layout{},*anchors{};
     VansVKBuffer* instanceMaterials{};
-    static constexpr uint32_t Width=512,Height=512,CacheWidth=128,CacheHeight=128,Count=CacheWidth*CacheHeight;
+    static constexpr uint32_t Width=1024,Height=512,CacheWidth=Width/4,CacheHeight=Height/4,Count=CacheWidth*CacheHeight;
     static constexpr VkDeviceSize CacheBytes=16+Count*sizeof(Record);
-    struct State { glm::vec4 next{},published{};glm::uvec4 metadata{1,0,256,0}; };
-    std::array<State,32> probeStates{};
+    struct State { glm::vec4 next{0,0,0,1},published{};glm::uvec4 metadata{1,0,256,0}; };
+    std::array<State,512> probeStates{};
     VansSSGIParameters params{};
     glm::mat4 viewProjection{0.0f};
     VkQueryPool timing{};
     double lastGpuMilliseconds = 0.0;
+    bool surfaceHistoryValid = false;
     ~Fixture()
     {
         if(!device) return;
@@ -160,8 +166,8 @@ struct Fixture
     {
         std::vector<glm::vec4> pixels(Width * Height);
         for (uint32_t y = 0; y < Height; ++y) for (uint32_t x = 0; x < Width; ++x)
-            pixels[y * Width + x] = glm::vec4((float(x) - 256 + shift.x) * .001f, .2f,
-                (float(y) - 256 + shift.y) * .001f, 1);
+            pixels[y * Width + x] = glm::vec4((float(x) - float(Width)*.5f + shift.x) * .001f, .2f,
+                (float(y) - float(Height)*.5f + shift.y) * .001f, 1);
         BindInput(0, pixels);
         std::fill(pixels.begin(), pixels.end(), glm::vec4((oldShift - shift) / glm::vec2(Width, Height), 0, 0));
         BindInput(3, pixels);
@@ -171,15 +177,14 @@ struct Fixture
         viewProjection[3] = glm::vec4((.5f - shift.x) * 2.0f / Width,
             (shift.y - .5f) * 2.0f / Height, .5f, 1.0f);
     }
-    void WorldPhase(uint32_t frame, bool enabled, uint32_t operation, const VansGIReceiverInvalidation& invalidation = {})
+    void Invalidate(uint32_t frame, bool enabled, const VansGIReceiverInvalidation& invalidation)
     {
-        struct Push { glm::uvec4 frame, operation; VansGIReceiverInvalidation invalidation; } push{
-            glm::uvec4(CacheWidth, CacheHeight, frame, enabled ? 1u : 0u), glm::uvec4(operation, 0, 0, 0), invalidation};
-        static_assert(sizeof(Push) == 112);
-        Command().EnsureComputeShader(*worldShader, {rootLayout, passLayout});
-        uint32_t count = operation == 1u ? Count : VansGIReceiverVisibility::WorldCapacity;
-        if(operation == 0u && invalidation.Any()) count = std::max(count, Count);
-        Command().DispatchCompute(*worldShader, (count + 63) / 64, 1, 1,
+        if (!invalidation.Any() || frame == 0u || !enabled) return;
+        struct Push { glm::uvec4 frame; VansGIReceiverInvalidation invalidation; } push{
+            glm::uvec4(CacheWidth, CacheHeight, frame, enabled ? 1u : 0u), invalidation};
+        static_assert(sizeof(Push) == 96);
+        Command().EnsureComputeShader(*invalidateShader, {rootLayout, passLayout});
+        Command().DispatchCompute(*invalidateShader, (Count + 63) / 64, 1, 1,
             {rootSets[0], passSets[0]}, &push, sizeof(push));
         Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -200,7 +205,7 @@ struct Fixture
             VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_HOST_READ_BIT);
     }
     // 阶段控制仅供契约测试隔离贡献；正式管线通过独立调用接入，不提供运行期开关。
-    uint32_t Frame(uint32_t frame,bool enabled=true,bool stable=true,bool persistent=true,
+    uint32_t Frame(uint32_t frame,bool enabled=true,bool stable=true,
         bool traceRays=true,glm::vec2 jitter=glm::vec2(0),const VansGIReceiverInvalidation& invalidation={})
     {
         Begin();
@@ -211,13 +216,13 @@ struct Fixture
         Command().FillBuffer(work->GetNativeBuffer(),0,16,0);
         Command().FillBuffer(work->GetNativeBuffer(),16,VansGIReceiverVisibility::WorkBytes-16,0xffffffffu);
         Command().FillBuffer(anchors->GetNativeBuffer(),0,Count*4,0xffffffffu);
-        Command().FillBuffer(claims->GetNativeBuffer(),0,VansGIReceiverVisibility::WorldCapacity*4,0xffffffffu);
-        if (!persistent) Command().FillBuffer(world->GetNativeBuffer(),0,16,0);
         Barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_MEMORY_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
         struct Push { glm::uvec4 frame;glm::vec4 jitter; } push{
-            glm::uvec4(CacheWidth,CacheHeight,frame,enabled?1:0),glm::vec4(jitter,0,0)};
+            glm::uvec4(CacheWidth,CacheHeight,frame,enabled?1:0),
+            glm::vec4(jitter,surfaceHistoryValid && !invalidation.Any()?1.f:0.f,0)};
         static_assert(sizeof(Push)==32);
+        Invalidate(frame, enabled, invalidation);
         if (stable)
         {
             struct ReprojectPush { glm::uvec4 frame; glm::mat4 matrix; } project{push.frame, viewProjection};
@@ -227,7 +232,6 @@ struct Fixture
             Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
         }
-        if (persistent || invalidation.Any()) WorldPhase(frame, enabled, 0, invalidation);
         Command().EnsureComputeShader(*prepare,{rootLayout,passLayout});
         Command().DispatchCompute(*prepare,CacheWidth/8,CacheHeight/8,1,{rootSets[0],passSets[0]},&push,sizeof(push));
         Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
@@ -235,11 +239,6 @@ struct Fixture
         if(enabled && traceRays) Trace();
         Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        if (persistent)
-        {
-            WorldPhase(frame, enabled, 1);
-            WorldPhase(frame, enabled, 2);
-        }
         Snapshot();
         vkCmdWriteTimestamp(Command().GetVKCommandBuffer(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing, 1);
         End();
@@ -247,8 +246,19 @@ struct Fixture
         Check(vkGetQueryPoolResults(device->GetLogicDevice(), timing, 0, 2, sizeof(ticks), ticks,
             sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS, "receiver GPU timestamp readback");
         lastGpuMilliseconds = double(ticks[1] - ticks[0]) * VansVKDevice::GetTimestampPeriodMs(device->GetPhysicalDevice());
-        const auto rays=static_cast<uint32_t*>(work->GetMappedPtr())[1];
+        const auto* counters=static_cast<const uint32_t*>(work->GetMappedPtr());
+        const auto rays=counters[1]+std::min(counters[3],VansGIReceiverVisibility::UrgentRays-
+            std::min(counters[0],VansGIReceiverVisibility::UrgentRays));
         Check(rays<=VansGIReceiverVisibility::RayBudget,"ray budget overflow");
+        const auto* tasks=reinterpret_cast<const glm::uvec2*>(counters+4);
+        uint32_t selected=0;
+        const uint32_t highEnd=VansGIReceiverVisibility::FairRays+std::min(counters[0],VansGIReceiverVisibility::UrgentRays);
+        for(uint32_t lane=0;lane<VansGIReceiverVisibility::RayBudget;++lane)
+        {
+            const uint32_t index=lane<highEnd?lane:VansGIReceiverVisibility::RayBudget+lane-highEnd;
+            if(tasks[index].x!=~0u) ++selected;
+        }
+        Check(selected==rays,"selected task count differs from shared ray budget accounting");
         return rays;
     }
 };
@@ -277,13 +287,13 @@ void Fixture::Initialize()
     shaders.RegisterRayTracingShader("GIReceiverVisibilityTrace","EngineAssets/Shaders/GIReceiverVisibilityTrace");
     shaders.RegisterComputeShader("GIReceiverVisibilityPrepare","EngineAssets/Shaders/GIReceiverVisibilityPrepare",32);
     shaders.RegisterComputeShader("GIReceiverVisibilityReproject","EngineAssets/Shaders/GIReceiverVisibilityReproject",80);
-    shaders.RegisterComputeShader("GIReceiverVisibilityWorldCache","EngineAssets/Shaders/GIReceiverVisibilityWorldCache",112);
+    shaders.RegisterComputeShader("GIReceiverVisibilityInvalidate","EngineAssets/Shaders/GIReceiverVisibilityInvalidate",96);
     shaders.RegisterRayTracingShader("GIReceiverBias","EngineAssets/Shaders/GIReceiverBias");
     Check(shaders.LoadAll(std::filesystem::current_path().generic_string()+"/",
         std::filesystem::current_path()/"Library/Artifacts/Shaders",device->GetLogicDevice()),"production visibility shaders");
     trace=shaders.FindRayTracingShader("GIReceiverVisibilityTrace");prepare=shaders.FindComputeShader("GIReceiverVisibilityPrepare");
     reproject=shaders.FindComputeShader("GIReceiverVisibilityReproject");
-    worldShader=shaders.FindComputeShader("GIReceiverVisibilityWorldCache");
+    invalidateShader=shaders.FindComputeShader("GIReceiverVisibilityInvalidate");
     Begin();
     std::vector<glm::vec3> vertices;
     std::vector<uint32_t> indices;
@@ -343,8 +353,7 @@ void Fixture::Initialize()
     auto* model=Buffer(sizeof(modelIds),modelIds);instanceMaterials=Buffer(sizeof(materials),materials.data());
     bias=Buffer(16+Count*32);
     current=Buffer(CacheBytes);history=Buffer(CacheBytes);work=Buffer(VansGIReceiverVisibility::WorkBytes);
-    anchors=Buffer(Count*4);world=Buffer(VansGIReceiverVisibility::WorldBytes);
-    claims=Buffer(VansGIReceiverVisibility::WorldCapacity*4);
+    anchors=Buffer(Count*4);
     states=Buffer(sizeof(probeStates),probeStates.data());previous=Buffer(sizeof(probeStates),probeStates.data());
     info=Buffer(sizeof(params));layout=Buffer(1024);
     const auto ah=VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
@@ -358,7 +367,8 @@ void Fixture::Initialize()
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     for(uint32_t i=0;i<4;++i) bindings.push_back({i,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,stages,nullptr});
     bindings.push_back({4,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,stages,nullptr});
-    for(uint32_t i:{6u,7u,8u,9u,10u,11u,12u,13u,14u,15u}) bindings.push_back({i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,(i==7||i==8)?kGIMaximumRegionCount:1u,stages,nullptr});
+    bindings.push_back({16,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2,stages,nullptr});
+    for(uint32_t i:{6u,7u,8u,9u,10u,11u,12u,15u}) bindings.push_back({i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,(i==7||i==8)?kGIMaximumRegionCount:1u,stages,nullptr});
     Check(VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(bindings,passLayout,passSets),"pass descriptors");
     auto* descriptors=VansVKDescriptorManager::GetInstance();descriptors->BeginDescriptorUpdate();
     VkWriteDescriptorSetAccelerationStructureKHR asInfo{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};asInfo.accelerationStructureCount=1;asInfo.pAccelerationStructures=&tlas;
@@ -371,15 +381,17 @@ void Fixture::Initialize()
          {clothCoverage->GetImage().GetSampler(),clothCoverage->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
     BindBuffer(passSets[0],4,info,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);BindBuffer(passSets[0],6,layout);BindBuffer(passSets[0],7,states,kGIMaximumRegionCount);
     BindBuffer(passSets[0],8,previous,kGIMaximumRegionCount);BindBuffer(passSets[0],9,history);BindBuffer(passSets[0],10,current);BindBuffer(passSets[0],11,work);
-    glm::uvec4 biasMeshLayout[2]={glm::uvec4(12,0,~0u,~0u),glm::uvec4(1,0,0,0)};
+    glm::uvec4 biasMeshLayout[2]={glm::uvec4(28,0,6,10),glm::uvec4(0)};
     BindBuffer(rootSets[0],14,Buffer(sizeof(biasMeshLayout),biasMeshLayout));
     BindBuffer(passSets[0],15,bias);
-    BindBuffer(passSets[0],12,anchors);BindBuffer(passSets[0],13,world);BindBuffer(passSets[0],14,claims);
+    BindBuffer(passSets[0],12,anchors);
     std::vector<glm::vec4> image(Width*Height);
-    for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x) image[y*Width+x]=glm::vec4((float(x)-256)*.001f,.2f,(float(y)-256)*.001f,1);
+    for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x) image[y*Width+x]=glm::vec4((float(x)-float(Width)*.5f)*.001f,.2f,(float(y)-float(Height)*.5f)*.001f,1);
     auto* position=Texture(Width,Height,image);
     std::fill(image.begin(),image.end(),glm::vec4(0,1,0,0));auto* normal=Texture(Width,Height,image);
     std::fill(image.begin(),image.end(),glm::vec4(0));auto* material=Texture(Width,Height,image);auto* motion=Texture(Width,Height,image);
+    const VkDescriptorImageInfo emptySurface{motion->GetImage().GetSampler(),motion->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    descriptors->WriteImageDescriptor(passSets[0],16,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{emptySurface,emptySurface});
     VansTexture* images[]={position,normal,material,motion};
     for(uint32_t i=0;i<4;++i) descriptors->WriteImageDescriptor(passSets[0],i,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         {{images[i]->GetImage().GetSampler(),images[i]->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
@@ -388,9 +400,9 @@ void Fixture::Initialize()
     viewProjection[3]=glm::vec4(1.0f/Width,-1.0f/Height,.5f,1.0f);
     std::cout << "[GIReceiverVisibilityGPU] resources ready" << std::endl;
 }
-void Fixture::TestZeroSupportFallback()
+void Fixture::TestLightingContribution()
 {
-    std::ifstream file("Source/Tests/Shaders/GIReceiverZeroSupportFallback.comp.spv",std::ios::binary|std::ios::ate);
+    std::ifstream file("Source/Tests/Shaders/GIReceiverLightingcomp.spv",std::ios::binary|std::ios::ate);
     Check(bool(file),"fallback shader artifact");
     const auto bytes=static_cast<size_t>(file.tellg());std::vector<uint32_t> code(bytes/4);
     file.seekg(0);file.read(reinterpret_cast<char*>(code.data()),bytes);
@@ -441,10 +453,17 @@ void Fixture::TestZeroSupportFallback()
     records[2].metadata.w=255;
     records[3].metadata.z=0; // 未知遮挡仍用距离矩。
     records[6].metadata.w=1; // 可见 Probe 的 RGB 为黑，但支持权重非零。
-    records[7].metadata.x=1; // 不允许跨区域使用遮挡记录。
-    records[8].metadata.z=1;
+    records[7].metadata.x=1; // 同槽号属于不同区域，不能混用。
+    for(uint32_t p=0;p<8;++p) records[7].probes[p/4][p%4]=(1u<<28u)|p;
+    for(uint32_t p=0;p<8;++p) records[8].probes[p/4][p%4]=(1u<<28u)|p;
     for(auto& ids:records[11].probes)ids=glm::uvec4(24,25,26,27); // 候选身份不匹配。
 
+    for(uint32_t i=0;i<12;++i)
+    {
+        const uint32_t snapshot=records[i].metadata.z | (records[i].metadata.w<<16u);
+        std::memcpy(&records[i].anchor.w,&snapshot,sizeof(snapshot));
+    }
+    records[9].anchor.w=0.0f; // 新补测：距离矩估计被实际全遮挡纠正。
     auto close=[](glm::vec4 a,glm::vec4 b){return glm::all(glm::lessThanEqual(glm::abs(a-b),glm::vec4(2e-6f)));};
     for(uint32_t variant=0;variant<3;++variant)
     {
@@ -460,42 +479,201 @@ void Fixture::TestZeroSupportFallback()
             moments[y*64+x]=variant==1?glm::vec4(0):p%2==0?glm::vec4(10,100,0,0):glm::vec4(.1f,.02f,0,0);
         }
         auto* atlas=Texture(32,16,radiance);auto* visibility=Texture(64,32,moments);
+        auto atlasView=atlas->GetImage().CreateMipArrayView(device->GetLogicDevice(),0);
+        auto visibilityView=visibility->GetImage().CreateMipArrayView(device->GetLogicDevice(),0);
         descriptors->BeginDescriptorUpdate();
         descriptors->WriteImageDescriptor(passSets[0],0,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            {{atlas->GetImage().GetSampler(),atlas->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+            {{atlas->GetImage().GetSampler(),atlasView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
         descriptors->WriteImageDescriptor(passSets[0],1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            {{visibility->GetImage().GetSampler(),visibility->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+            {{visibility->GetImage().GetSampler(),visibilityView,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
         descriptors->CommitDescriptorUpdates();
         Begin();Barrier(VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_HOST_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
         auto cmd=Command().GetVKCommandBuffer();const VkDescriptorSet sets[]={rootSets[0],passSets[0]};
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.layout,0,2,sets,0,nullptr);vkCmdDispatch(cmd,1,1,1);
         Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT);End();
+        atlas->GetImage().DestroyImageView(device->GetLogicDevice(),atlasView);
+        visibility->GetImage().DestroyImageView(device->GetLogicDevice(),visibilityView);
         const auto* values=static_cast<const glm::vec4*>(work->GetMappedPtr());
         for(uint32_t i=0;i<12;++i)
         {
-            auto actual=values[i*4],strict=values[i*4+1],baseline=values[i*4+2];
-            Check(close(actual,strict.w>0?strict:baseline),"zero-support fallback or supported-path preservation");
+            auto actual=values[i*4],correction=values[i*4+1],baseline=values[i*4+2];
+            if(i==0 || i==8 || i==9 || i==10) Check(close(actual,glm::vec4(0)),"Known occlusion resurrected light");
+            if(i==3 || i==4 || i==7 || i==11) Check(close(actual,baseline),"Unknown evidence changed DDGI estimate");
+            if(i!=9) Check(close(correction,glm::vec4(0)),"Stable or unknown evidence fabricated a lighting correction");
+            if(i==9) Check(close(correction,glm::vec4(-glm::vec3(baseline),0)),"Measured correction differs from previous contribution");
             Check(values[i*4+3].x==(i==4?0.0f:1.0f) && values[i*4+3].y==float(records[i].metadata.z) &&
-                values[i*4+3].z==float(records[i].metadata.w),"fallback mutated visibility context");
+                values[i*4+3].z==float(records[i].metadata.w),"lighting evaluation mutated visibility context");
             if(i==5)Check(close(actual,glm::vec4(0)),"unpublished probes fabricated light/support");
             Check(std::abs(values[i*4+3].w-(i==5?0.f:1.f))<1e-5f,"Published support confused occlusion or legal black with an unpublished probe");
         }
         if(variant==0)
         {
-            Check(values[0].w>0 && values[0].x>0 && values[1].w==0,"all-blocked fallback did not restore original DDGI");
+            Check(close(values[0],glm::vec4(0)) && values[2].x>0,"Known all-blocked record must reject the leaking base estimate");
+            const glm::vec3 singleProbe=glm::vec3(2,.5f,.1f)/glm::pi<float>();
+            Check(glm::length(glm::vec3(values[4])-singleProbe)<2e-6f,"Single visible probe changed its irradiance");
             Check(values[6*4].w>0 && values[6*4].x==0,"legitimate black irradiance triggered fallback");
             Check(!close(values[1*4],values[1*4+2]),"partial visibility fixture must distinguish baseline from strict sampling");
         }
         if(variant==1)Check(close(values[0],glm::vec4(0)),"baseline distance moments were bypassed");
-        if(variant==2)Check(values[0].w>0 && values[0].x==0,"black published DDGI lost support");
+        if(variant==2)Check(values[2*4].w>0 && values[2*4].x==0,"Visible black published DDGI lost support");
         for(uint32_t i=0;i<4;++i)
         {
             Check(close(values[(12+i)*4],glm::vec4(glm::vec3(previewPixels[i]),1)),"GI RGB preview alpha is not opaque");
             Check(close(values[(12+i)*4+1],previewPixels[i]),"preview changed runtime RGBA metadata");
         }
     }
-    std::cout<<"[GIReceiverZeroSupportGPU] 36 sampling cases + RGB-only preview: PASS"<<std::endl;
+    std::cout<<"[GIReceiverLightingGPU] known/unknown/blocked/black/correction + RGB-only preview: PASS"<<std::endl;
+}
+
+void Fixture::TestRegionTransition()
+{
+    const auto saved=params;
+    params.screenSize=glm::vec4(Width,Height,1.f/Width,1.f/Height);
+    params.regionInfo.x=2;
+    params.regions[0].volumeMin=glm::vec4(-1,-1,-1,0);
+    params.regions[0].volumeSizeAndBias=glm::vec4(2,2,2,0);
+    params.regions[0].gridDimensionsAndPriority=glm::vec4(4,4,4,2);
+    params.regions[0].traceParams.z=.5f;
+    params.regions[1]=params.regions[0];
+    params.regions[1].volumeMin=glm::vec4(-2,-2,-2,0);
+    params.regions[1].volumeSizeAndBias=glm::vec4(4,4,4,0);
+    params.regions[1].gridDimensionsAndPriority=glm::vec4(2,2,2,1);
+    std::memcpy(info->GetMappedPtr(),&params,sizeof(params));
+    BindInput(0,std::vector<glm::vec4>(Width*Height,glm::vec4(.6f,0,0,1)));
+    Frame(0,true,false,false);
+    auto* records=reinterpret_cast<Record*>(static_cast<char*>(current->GetMappedPtr())+16);
+    uint32_t perRegion[2]{};
+    for(uint32_t i=0;i<16;++i)
+    {
+        const uint32_t key=records[0].probes[i/4][i%4];
+        if(key!=~0u && (key>>28u)<2u) ++perRegion[key>>28u];
+    }
+    std::cout<<"[GIReceiverRegionGPU] candidate counts="<<perRegion[0]<<","<<perRegion[1]<<std::endl;
+    Check(perRegion[0]==8 && perRegion[1]==8,"Clipmap blend must cache both eight-probe stencils in the existing 16 slots");
+    Frame(0,true,false,true);
+    Check(records[0].metadata.z==65535u,"Both region stencils must complete within the existing fair-ray budget");
+    Check(records[0].metadata.w==0xaaffu,"Coarse rays must use their own positions: half cross the wall while fine rays stay visible");
+    const std::vector<Record> boundary(records,records+Count);
+    // Keep the same surface and coarse probes while the fine volume leaves it.
+    params.regions[0].volumeMin.x=-1.5f;
+    std::memcpy(info->GetMappedPtr(),&params,sizeof(params));
+    Frame(1,true,false,false);
+    Check(records[0].metadata.x==1 && records[0].metadata.z==255u,
+        "Coarse visibility must survive becoming the primary region without retracing");
+    for(uint32_t i=0;i<8;++i) Check((records[0].probes[i/4][i%4]>>28u)==1u,"Coarse probe key lost region identity");
+    params.regions[0].volumeMin.x=-1;
+    std::memcpy(info->GetMappedPtr(),&params,sizeof(params));
+    auto* old=reinterpret_cast<Record*>(static_cast<char*>(history->GetMappedPtr())+16);
+    std::memcpy(old,boundary.data(),boundary.size()*sizeof(Record));
+    VansGIReceiverInvalidation fine;fine.regions.x=1u;
+    Frame(1,true,false,false,glm::vec2(0),fine);
+    Check(records[0].metadata.z==0xff00u,"Fine-region invalidation must preserve coarse visibility in the same record");
+    params=saved;std::memcpy(info->GetMappedPtr(),&params,sizeof(params));
+    std::memset(current->GetMappedPtr(),0,CacheBytes);std::memset(history->GetMappedPtr(),0,CacheBytes);
+    PlaneView(glm::vec2(0),glm::vec2(0));
+    std::cout<<"[GIReceiverRegionGPU] PASS: two stencils, fixed capacity/budget, primary transition reuse and per-region invalidation\n";
+}
+
+void Fixture::TestScrollingReuse()
+{
+    const auto savedParams=params;
+    const auto savedStates=probeStates;
+    std::array<uint8_t,1024> savedLayout;
+    std::memcpy(savedLayout.data(),layout->GetMappedPtr(),savedLayout.size());
+    VansGIScrollingGrid grid;std::string error;
+    Check(grid.Initialize({8,8,8},.5f,{.499f,0,0},error),error.c_str());
+    auto publishLayout=[&]()
+    {
+        GIResolvedRegion region;
+        region.scrolling=true;region.gridDimensions=grid.Dimensions();region.probeCount=grid.ProbeCount();
+        region.probeSpacing=grid.Spacing();region.volumeMin=grid.Minimum();region.volumeSize=glm::vec3(grid.Dimensions())*grid.Spacing();
+        region.scrollOffset=grid.RingOffset();region.blendCenter=grid.Center();region.normalBias=0;
+        const auto packet=BuildGIProbeLayoutGPUData({region},nullptr);
+        Check(packet.size()*sizeof(glm::uvec4)<=layout->GetBufferSize(),"Scrolling fixture layout overflow");
+        std::memcpy(layout->GetMappedPtr(),packet.data(),packet.size()*sizeof(glm::uvec4));
+        params.regionInfo.x=1;
+        params.regions[0].volumeMin=glm::vec4(region.volumeMin,0);
+        params.regions[0].volumeSizeAndBias=glm::vec4(region.volumeSize,0);
+        params.regions[0].gridDimensionsAndPriority=glm::vec4(region.gridDimensions,0);
+        params.regions[0].traceParams=glm::vec4(4,0,0,0);
+        std::memcpy(info->GetMappedPtr(),&params,sizeof(params));
+    };
+    probeStates.fill(State{});
+    std::memcpy(states->GetMappedPtr(),probeStates.data(),sizeof(probeStates));
+    std::memcpy(previous->GetMappedPtr(),probeStates.data(),sizeof(probeStates));
+    std::memset(history->GetMappedPtr(),0,CacheBytes);
+    publishLayout();PlaneView(glm::vec2(0),glm::vec2(0));
+    for(uint32_t frame=0;frame<8;++frame)Frame(frame);
+    Check(Frame(8)==0u,"Scrolling fixture failed to converge before motion");
+    auto* records=reinterpret_cast<Record*>(static_cast<char*>(current->GetMappedPtr())+16);
+    const std::vector<Record> before(records,records+Count);
+    uint32_t frame=9,recycled=0,overlapReceivers=0,enteringRays=0;double gpuMs=0;
+    // Millimetre crossings, negative coordinates and reversals retain the same world receivers.
+    for(const auto center:{glm::vec3(.501f,0,0),glm::vec3(.499f,0,0),glm::vec3(.501f,0,0),
+        glm::vec3(-.001f,-.001f,-.001f),glm::vec3(.001f,.001f,.001f)})
+    {
+        std::vector<uint32_t> entering;Check(grid.Move(center,entering,error),error.c_str());
+        Check(!entering.empty(),"Scrolling fixture did not cross the lattice");recycled+=uint32_t(entering.size());
+        publishLayout();Begin();
+        Barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+        for(uint32_t probe:entering)
+        {
+            const VkDeviceSize offset=VkDeviceSize(probe)*sizeof(State);
+            Command().FillBuffer(previous->GetNativeBuffer(),offset,sizeof(State),0);
+            // Immediate republication with an identical offset must still be recognized as recycled.
+            Command().UpdateBuffer(states->GetNativeBuffer(),offset,sizeof(State),&probeStates[probe]);
+        }
+        Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);End();
+        const uint32_t requested=Frame(frame++,true,true,false);
+        // 扩大的预算夹具包含少量覆盖区外表面；滚动后进入覆盖区时应当申请新射线。
+        // 重叠区必须保持原来的全部证据，不能用新覆盖区的工作误判为整体失效。
+        const auto* counters=static_cast<const uint32_t*>(work->GetMappedPtr());
+        const auto* tasks=reinterpret_cast<const glm::uvec2*>(counters+4);
+        const uint32_t highEnd=VansGIReceiverVisibility::FairRays+
+            std::min(counters[0],VansGIReceiverVisibility::UrgentRays);
+        for(uint32_t lane=0;lane<VansGIReceiverVisibility::RayBudget;++lane)
+        {
+            const uint32_t taskIndex=lane<highEnd?lane:VansGIReceiverVisibility::RayBudget+lane-highEnd;
+            const auto& task=tasks[taskIndex];
+            if(task.x!=~0u) Check(before[task.x].metadata.z==0u,
+                "Clipmap scroll requested rays for unchanged overlapping receivers");
+        }
+        enteringRays+=requested;
+        gpuMs+=lastGpuMilliseconds;
+        for(uint32_t i=0;i<Count;++i)
+        {
+            if(before[i].metadata.z==0u) continue;
+            ++overlapReceivers;
+            Check(records[i].metadata==before[i].metadata && records[i].surface==before[i].surface &&
+                std::memcmp(records[i].probes,before[i].probes,sizeof(Record::probes))==0,
+                "Clipmap scroll discarded visibility, changed probe identity or washed trace age in the overlap");
+        }
+    }
+    Check(overlapReceivers>Count*4u && enteringRays>0u,"Scrolling fixture did not cover both overlap and entering surfaces");
+    // 逐 Probe 回收仍必须撤销该身份，保留其他真实测量的原点和时间。
+    constexpr uint32_t target=(CacheHeight/2)*CacheWidth+CacheWidth/2;
+    const uint32_t changed=records[target].probes[0].x;
+    static_cast<State*>(previous->GetMappedPtr())[changed].metadata=glm::uvec4(0);
+    Frame(frame++,true,true,false);
+    uint32_t retained=0;
+    for(uint32_t i=0;i<Count;++i)
+        for(uint32_t bit=0;bit<16;++bit) if(records[i].metadata.z&(1u<<bit))
+        { Check(records[i].probes[bit/4][bit%4]!=changed,"Recycled probe retained stale screen visibility"); ++retained; }
+    Check(retained>0,"One recycled probe discarded unaffected screen history");
+    std::memset(previous->GetMappedPtr(),0,sizeof(probeStates));
+    Frame(frame,true,true,false);
+    for(uint32_t i=0;i<Count;++i)Check(records[i].metadata.z==0u,"Full recycle retained stale visibility");
+    std::cout<<"[GIReceiverScrollGPU] PASS: five boundary/reversal moves, recycled="<<recycled
+        <<", overlapRays=0, enteringRays="<<enteringRays<<", preservedReceivers="<<overlapReceivers<<", retainedBits="<<retained
+        <<", scrollGpuMeanMs="<<gpuMs/5.0<<std::endl;
+    params=savedParams;probeStates=savedStates;
+    std::memcpy(info->GetMappedPtr(),&params,sizeof(params));
+    std::memcpy(states->GetMappedPtr(),probeStates.data(),sizeof(probeStates));
+    std::memcpy(previous->GetMappedPtr(),probeStates.data(),sizeof(probeStates));
+    std::memcpy(layout->GetMappedPtr(),savedLayout.data(),savedLayout.size());
 }
 
 void Fixture::TestBias()
@@ -515,7 +693,7 @@ void Fixture::TestBias()
     {
         std::vector<glm::vec4> positions(Width*Height),normals(Width*Height,glm::vec4(1,0,0,0));
         for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x)
-            positions[y*Width+x]=glm::vec4(-gap,(float(x)-256)*.001f,(float(y)-256)*.001f,1);
+            positions[y*Width+x]=glm::vec4(-gap,(float(x)-float(Width)*.5f)*.001f,(float(y)-float(Height)*.5f)*.001f,1);
         BindInput(0,positions);BindInput(1,normals);BindInput(2,std::vector<glm::vec4>(Width*Height,glm::vec4(0)));
         std::memcpy(info->GetMappedPtr(),&params,sizeof(params));
         Begin();
@@ -532,7 +710,7 @@ void Fixture::TestBias()
         Check(vkGetQueryPoolResults(device->GetLogicDevice(),timing,0,2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS,"bias timestamps");
         milliseconds+=double(ticks[1]-ticks[0])*VansVKDevice::GetTimestampPeriodMs(device->GetPhysicalDevice());
         auto* values=reinterpret_cast<BiasRecord*>(static_cast<char*>(bias->GetMappedPtr())+16);
-        constexpr uint32_t target=64*CacheWidth+64;
+        constexpr uint32_t target=(CacheHeight/2)*CacheWidth+CacheWidth/2;
         float expectedDDGI=std::min(.25f,.8f*gap),expectedScreen=std::min(.05f,.8f*gap);
         Check(std::abs(values[target].limits.x-expectedDDGI)<1e-5f && std::abs(values[target].limits.y-expectedScreen)<1e-5f,
             "bias must preserve clear space and clamp the 2.87 cm gap before geometry");
@@ -542,12 +720,12 @@ void Fixture::TestBias()
             std::memset(layout->GetMappedPtr(),0,layout->GetBufferSize());
             for(auto& state:probeStates)state={};
             std::memcpy(states->GetMappedPtr(),probeStates.data(),sizeof(probeStates));
-            Frame(0,true,false,false);
+            Frame(0,true,false);
             auto* records=reinterpret_cast<Record*>(static_cast<char*>(current->GetMappedPtr())+16);
             Check(records[target].probes[0].x==1u && records[target].probes[0].y==2u,
                 "Prepare must choose the cell on the receiver side using measured bias");
             *static_cast<glm::uvec4*>(bias->GetMappedPtr())=glm::uvec4(0);
-            Frame(1,true,false,false);
+            Frame(1,true,false);
             Check(records[target].probes[0].x==2u && records[target].probes[0].y==3u,
                 "disabled bias module must restore the original candidate query");
         }
@@ -561,7 +739,7 @@ void Fixture::TestBias()
         std::memcpy(info->GetMappedPtr(),&params,sizeof(params));
         std::vector<glm::vec4> positions(Width*Height);
         for(uint32_t y=0;y<Height;++y)for(uint32_t x=0;x<Width;++x)
-            positions[y*Width+x]=glm::vec4(wall-gap,(float(x)-256)*.001f,(float(y)-256)*.001f,1);
+            positions[y*Width+x]=glm::vec4(wall-gap,(float(x)-float(Width)*.5f)*.001f,(float(y)-float(Height)*.5f)*.001f,1);
         BindInput(0,positions);
         BindInput(1,std::vector<glm::vec4>(Width*Height,glm::vec4(glm::normalize(glm::vec3(1,1,0)),0)));
         BindInput(2,std::vector<glm::vec4>(Width*Height,glm::vec4(0,0,variant==2?8:0,0)));
@@ -570,7 +748,7 @@ void Fixture::TestBias()
         Command().BindRayTracingPipeline(*pipeline);Command().BindRayTracingDescriptorSets(*pipeline,0,{rootSets[0],passSets[0]});
         Command().TraceRays(*pipeline,CacheWidth,CacheHeight,1);
         Barrier(VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT);End();
-        auto value=reinterpret_cast<BiasRecord*>(static_cast<char*>(bias->GetMappedPtr())+16)[64*CacheWidth+64];
+        auto value=reinterpret_cast<BiasRecord*>(static_cast<char*>(bias->GetMappedPtr())+16)[(CacheHeight/2)*CacheWidth+CacheWidth/2];
         if(variant==0)Check(std::abs(value.limits.x-.8f*gap)<1e-5f && std::abs(value.limits.y-.8f*gap*std::sqrt(2.0f))<1e-5f,
             "normal and shading offsets must use their own ray directions");
         if(variant==1)Check(value.limits.x==.25f && value.limits.y==.05f,"alpha cutout must preserve both offsets");
@@ -600,28 +778,26 @@ void Fixture::TestResourceOwner()
                 receiver.history.GetBufferSize() == receiver.current.GetBufferSize() &&
                 receiver.bias.GetBufferSize() == 16 + pixels * 32 &&
                 receiver.anchors.GetBufferSize() == pixels * 4 &&
-                receiver.world.GetBufferSize() == VansGIReceiverVisibility::WorldBytes &&
-                receiver.worldClaims.GetBufferSize() == uint64_t(VansGIReceiverVisibility::WorldCapacity) * 4 &&
                 receiver.work.GetBufferSize() == VansGIReceiverVisibility::WorkBytes,
                 "receiver owner changed native buffer capacities");
             Check(receiver.layout && receiver.sets.size() == VansCommandRecordingConfig::MaximumFramesInFlight &&
                 receiver.prepareShader == prepare && receiver.reprojectShader == reproject &&
-                receiver.worldShader == worldShader && receiver.state.frame == 0,
+                receiver.invalidateShader == invalidateShader && receiver.state.frame == 0,
                 "receiver owner changed descriptor, shader or history initialization");
             uint32_t resourceCount = 0;
             receiver.ForEachMutableBuffer([&](const char*, VkBuffer handle) {
                 Check(handle != VK_NULL_HANDLE, "receiver owner omitted a mutable buffer");
                 ++resourceCount;
             });
-            Check(resourceCount == 7, "receiver submission inventory differs from owned resources");
+            Check(resourceCount == 5, "receiver submission inventory differs from owned resources");
             // 从真实设备资源读回头尾，确认历史清零仍经生产创建入口执行。
-            auto* readback = Buffer(128);
-            std::memset(readback->GetMappedPtr(), 0xff, 128);
+            auto* readback = Buffer(96);
+            std::memset(readback->GetMappedPtr(), 0xff, 96);
             Begin();
             Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             uint64_t offset = 0;
-            for (auto* buffer : {&receiver.current, &receiver.history, &receiver.world, &receiver.bias})
+            for (auto* buffer : {&receiver.current, &receiver.history, &receiver.bias})
             {
                 Command().CopyBuffer(buffer->GetNativeBuffer(), readback->GetNativeBuffer(), 0, offset, 16);
                 Command().CopyBuffer(buffer->GetNativeBuffer(), readback->GetNativeBuffer(), buffer->GetBufferSize()-16, offset+16, 16);
@@ -631,7 +807,7 @@ void Fixture::TestResourceOwner()
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
             End();
             const auto* values = static_cast<const uint32_t*>(readback->GetMappedPtr());
-            for (uint32_t i = 0; i < 32; ++i) Check(values[i] == 0, "receiver history was not cleared");
+            for (uint32_t i = 0; i < 24; ++i) Check(values[i] == 0, "receiver history was not cleared");
             readback->DestroyVulkanBuffer(device->GetLogicDevice());
             receiver.state.frame = 37;
             receiver.Destroy(device->GetLogicDevice());
@@ -654,14 +830,14 @@ void Fixture::TestResourceOwner()
     const auto after = device->QueryGpuMemorySnapshot();
     Check(after.allocationCount == before.allocationCount && after.allocationBytes == before.allocationBytes,
         "receiver create/release retained native allocations");
-    std::cout << "[GIReceiverOwnerGPU] PASS: seven buffers, descriptor ownership, clear, resize, repeated release and zero retained allocation" << std::endl;
+    std::cout << "[GIReceiverOwnerGPU] PASS: five buffers, descriptor ownership, clear, resize, repeated release and zero retained allocation" << std::endl;
 }
 
 bool TestGIReceiverVisibilityGpuContract()
 {
     try
     {
-        Fixture gpu;gpu.Initialize();gpu.TestResourceOwner();
+        Fixture gpu;gpu.Initialize();gpu.TestRegionTransition();gpu.TestResourceOwner();
         struct Case { glm::vec3 P,N,Q; bool visible; };
         const std::vector<Case> cases={
             {{-1,0,0},{-1,0,0},{1,0,0},false},{{1,0,0},{1,0,0},{-1,0,0},false},
@@ -742,13 +918,12 @@ bool TestGIReceiverVisibilityGpuContract()
         // 保存真实 RT 生成的表面与遮挡，后续只改变历史布局或输入视图。
         std::vector<Record> baseline(records, records + Fixture::Count);
         auto* historyRecords = reinterpret_cast<Record*>(static_cast<char*>(gpu.history->GetMappedPtr()) + 16);
-        constexpr uint32_t target = 64u * Fixture::CacheWidth + 64u;
+        constexpr uint32_t target = (Fixture::CacheHeight/2) * Fixture::CacheWidth + Fixture::CacheWidth/2;
         auto seedHistory = [&]()
         {
             *static_cast<glm::uvec4*>(gpu.history->GetMappedPtr()) = glm::uvec4(1, Fixture::CacheWidth, Fixture::CacheHeight, 0);
             std::memcpy(historyRecords, baseline.data(), baseline.size() * sizeof(Record));
             for (uint32_t i = 0; i < Fixture::Count; ++i) historyRecords[i].metadata.y = 10;
-            std::memset(gpu.world->GetMappedPtr(), 0, VansGIReceiverVisibility::WorldBytes);
             for (auto& state : gpu.probeStates) state.published = glm::vec4(0);
             std::memcpy(gpu.states->GetMappedPtr(), gpu.probeStates.data(), sizeof(gpu.probeStates));
             std::memcpy(gpu.previous->GetMappedPtr(), gpu.probeStates.data(), sizeof(gpu.probeStates));
@@ -756,38 +931,25 @@ bool TestGIReceiverVisibilityGpuContract()
         seedHistory();
         VansGIReceiverInvalidation otherRegion;otherRegion.regions.x=2u;
         VansGIReceiverInvalidation thisRegion;thisRegion.regions.x=1u;
-        gpu.Frame(20, true, true, true, false, glm::vec2(0), otherRegion);
+        gpu.Frame(20, true, true, false, glm::vec2(0), otherRegion);
         Check(records[target].metadata.z == 255u && records[target].metadata.y == 10u,
             "another region's geometry publication must preserve screen history and its trace age");
         seedHistory();
-        gpu.Frame(20, true, true, true, false, glm::vec2(0), thisRegion);
+        gpu.Frame(20, true, true, false, glm::vec2(0), thisRegion);
         Check(records[target].metadata.z == 0u,
             "changed region must not recover stale visibility through stable or neighboring history");
         seedHistory();
-        auto* worldRecords = reinterpret_cast<Record*>(static_cast<char*>(gpu.world->GetMappedPtr()) + 16);
-        worldRecords[0] = baseline[target]; worldRecords[0].metadata.x = 0; worldRecords[0].metadata.y = 10;
-        worldRecords[1] = baseline[target]; worldRecords[1].metadata.x = 1; worldRecords[1].metadata.y = 10;
-        gpu.Begin();
-        gpu.Barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        gpu.WorldPhase(20, true, 0, otherRegion);
-        gpu.Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-        gpu.End();
-        Check(worldRecords[0].metadata.z == 255u && worldRecords[0].metadata.y == 10u &&
-            worldRecords[1].metadata.z == 0u && worldRecords[1].metadata.w == 0u,
-            "off-screen maintenance must invalidate only the changed region without washing other trace ages");
-        std::cout << "[GIReceiverVisibilityGPU] provider-scoped screen and off-screen invalidation passed\n";
+        std::cout << "[GIReceiverVisibilityGPU] provider-scoped screen invalidation passed\n";
         // 真实 RT 历史的半数线段经过正 X 区间；局部变化只应撤销这些候选。
         auto* layoutWords=static_cast<glm::uvec4*>(gpu.layout->GetMappedPtr());
         auto regularLayout=[&]()
         {
             std::memset(layoutWords,0,1024);
-            layoutWords[0]=glm::uvec4(0,1,4,0);
-            layoutWords[4]=glm::floatBitsToUint(glm::vec4(-2,-2,-2,2));
-            layoutWords[5]=glm::floatBitsToUint(glm::vec4(4,4,4,0));
-            layoutWords[6]=glm::uvec4(2,2,2,0);
-            layoutWords[7]=glm::uvec4(0,0,0,8);
+            layoutWords[0]=glm::uvec4(0,1,5,0);
+            layoutWords[5]=glm::floatBitsToUint(glm::vec4(-2,-2,-2,2));
+            layoutWords[6]=glm::floatBitsToUint(glm::vec4(4,4,4,0));
+            layoutWords[7]=glm::uvec4(2,2,2,0);
+            layoutWords[8]=glm::uvec4(0,0,0,8);
         };
         auto expectedMask=[&](bool reversed)
         {
@@ -801,7 +963,7 @@ bool TestGIReceiverVisibilityGpuContract()
             gpu.Begin();
             gpu.Barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_ACCESS_MEMORY_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
-            gpu.WorldPhase(20,true,0,change);
+            gpu.Invalidate(20,true,change);
             gpu.Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT);
             gpu.End();
@@ -809,13 +971,12 @@ bool TestGIReceiverVisibilityGpuContract()
         VansGIReceiverInvalidation local;local.regions.y=1;
         local.geometryMin=glm::vec4(.5f,-2,-2,1);local.geometryMax=glm::vec4(1.1f,2,2,0);
         seedHistory();regularLayout();
-        gpu.Frame(20,true,true,false,false,glm::vec2(0),local);
+        gpu.Frame(20,true,true,false,glm::vec2(0),local);
         Check(records[target].metadata.z==expectedMask(false) && records[target].metadata.y==10,
             "local content invalidation must preserve unaltered candidate rays and real trace age through screen search");
         for(bool residency:{false,true})
         {
             seedHistory();regularLayout();
-            worldRecords[0]=historyRecords[target];
             auto change=local;
             if(residency)
             {
@@ -823,36 +984,36 @@ bool TestGIReceiverVisibilityGpuContract()
                 change.geometryMin=change.geometryMax=glm::vec4(0);
             }
             maintain(change);
-            Check(historyRecords[target].metadata.z==expectedMask(false) && worldRecords[0].metadata.z==expectedMask(false) &&
-                worldRecords[0].metadata.w==(baseline[target].metadata.w&expectedMask(false)) && worldRecords[0].metadata.y==10,
-                "geometry and residency bounds must consistently filter screen and off-screen candidate masks");
+            Check(historyRecords[target].metadata.z==expectedMask(false) &&
+                historyRecords[target].metadata.w==(baseline[target].metadata.w&expectedMask(false)) && historyRecords[target].metadata.y==10,
+                "geometry and residency bounds must filter screen masks without washing trace age");
         }
         seedHistory();regularLayout();
         auto distantChange=local;distantChange.geometryMin=glm::vec4(100,100,100,1);distantChange.geometryMax=glm::vec4(101,101,101,0);
-        gpu.Frame(20,true,true,false,false,glm::vec2(0),distantChange);
+        gpu.Frame(20,true,true,false,glm::vec2(0),distantChange);
         Check(records[target].metadata.z==255 && records[target].metadata.y==10,
             "publication outside all receiver segments must retain complete history");
         seedHistory();regularLayout();
-        worldRecords[0]=historyRecords[target];worldRecords[0].anchor.y=1;
+        historyRecords[target+1]=historyRecords[target];historyRecords[target+1].anchor.y=1;
         distantChange=local;distantChange.geometryMin.y=100;distantChange.geometryMax.y=101;
         maintain(distantChange);
-        Check(historyRecords[target].metadata.z==255 && worldRecords[0].metadata.z==expectedMask(false),
+        Check(historyRecords[target].metadata.z==255 && historyRecords[target+1].metadata.z==expectedMask(false),
             "height-corrected terrain query must use conservative vertical bounds without invalidating ordinary surfaces");
         for(bool scrolling:{false,true})
         {
-            seedHistory();regularLayout();worldRecords[0]=historyRecords[target];
+            seedHistory();regularLayout();
             if(scrolling)
             {
-                layoutWords[3].w=25;layoutWords[25]=glm::uvec4(1,0,0,1);
+                layoutWords[3].w=26;layoutWords[26]=glm::uvec4(1,0,0,1);
             }
             else
             {
-                layoutWords[0].x=1;layoutWords[1].z=9;
+                layoutWords[0].x=1;layoutWords[1].z=10;
                 for(uint32_t p=0;p<8;++p)
-                    layoutWords[9+p*2]=glm::floatBitsToUint(glm::vec4((p&1u)?-1.f:1.f,(p&2u)?1.f:-1.f,(p&4u)?1.f:-1.f,2));
+                    layoutWords[10+p*2]=glm::floatBitsToUint(glm::vec4((p&1u)?-1.f:1.f,(p&2u)?1.f:-1.f,(p&4u)?1.f:-1.f,2));
             }
             maintain(local);
-            Check(historyRecords[target].metadata.z==expectedMask(true) && worldRecords[0].metadata.z==expectedMask(true),
+            Check(historyRecords[target].metadata.z==expectedMask(true),
                 "spatial invalidation must use adaptive positions and scrolling physical identities");
         }
         std::memset(layoutWords,0,1024);
@@ -861,83 +1022,94 @@ bool TestGIReceiverVisibilityGpuContract()
         for (uint32_t i = 0; i < 8; ++i)
             historyRecords[target].probes[i / 4][i % 4] = 7u - i;
         historyRecords[target].metadata.w = 0xaau;
-        gpu.Frame(20, true, false, false, false);
+        gpu.Frame(20, true, false, false);
         Check(records[target].metadata.z == 255u && records[target].metadata.w == 0x55u,
             "candidate reorder must remap visibility by probe identity");
         seedHistory();
-        for (uint32_t i=0;i<Fixture::Count;++i) historyRecords[i].anchor.z=glm::uintBitsToFloat(1u);
-        gpu.Frame(20, true, true, false, false);
-        Check(records[target].metadata.z==0u,"Old scrolling epoch reused visibility for another world position");
+        // A recycled slot can publish immediately at the same relocation offset.
+        // Its cleared previous state, rather than offset equality, rejects that identity.
+        static_cast<Fixture::State*>(gpu.previous->GetMappedPtr())[0] = {};
+        static_cast<Fixture::State*>(gpu.previous->GetMappedPtr())[0].metadata = glm::uvec4(0);
+        gpu.Frame(20, true, true, false);
+        Check(records[target].metadata.z==254u,"Recycled probe discarded unaffected history or reused its old visibility");
         seedHistory();
         historyRecords[target].metadata.z &= ~128u;
         historyRecords[target].metadata.w &= ~128u;
-        gpu.Frame(20, true, false, false, false);
+        gpu.Frame(20, true, false, false);
         Check(records[target].metadata.z == 127u && records[target].metadata.y == 10u,
             "missing candidate must retain known intersection and real trace age");
-        Check(gpu.Frame(21, true, false, false) == 1u && records[target].metadata.z == 255u &&
+        Check(gpu.Frame(21, true, false) == 1u && records[target].metadata.z == 255u &&
             records[target].metadata.y == 10u && records[target].surface == baseline[target].surface,
             "partial repair must trace only missing probe from the original anchor without refreshing old age");
+        // Oversubscribed stable-surface misses must leave this frame's disocclusion
+        // fully repaired. Unselected low-priority work must retain its measured bit.
+        seedHistory();
+        for(uint32_t i=0;i<Fixture::Count;++i)
+        {
+            historyRecords[i].metadata.z=1u;
+            historyRecords[i].metadata.w&=1u;
+        }
+        std::vector<glm::vec4> priorSurface(Fixture::Width*Fixture::Height,glm::vec4(0));
+        for(uint32_t y=0;y<Fixture::Height*3/4;++y) for(uint32_t x=0;x<Fixture::Width;++x)
+            priorSurface[y*Fixture::Width+x]=Surface(glm::vec3((float(x)-float(Fixture::Width)*.5f)*.001f,.2f,(float(y)-float(Fixture::Height)*.5f)*.001f),glm::vec3(0,1,0));
+        gpu.BindInput(16,priorSurface);
+        gpu.surfaceHistoryValid=true;
+        const uint32_t priorityRays=gpu.Frame(20,true,false);
+        uint32_t measured=0,unserved=0;
+        for(uint32_t i=0;i<Fixture::Count;++i)
+        {
+            Check((records[i].metadata.z&1u)!=0u && (records[i].metadata.w&1u)==(baseline[i].metadata.w&1u) &&
+                records[i].metadata.y==10u && records[i].surface==baseline[i].surface,
+                "unselected stable-surface repair discarded known visibility or changed its trace origin/age");
+            if(i/Fixture::CacheWidth>=Fixture::CacheHeight*3/4)
+                Check(records[i].metadata.z==255u,"stable cache misses starved true disocclusion");
+            else if(records[i].metadata.z!=255u) ++unserved;
+            for(uint32_t bit=1;bit<8;++bit) measured+=(records[i].metadata.z>>bit)&1u;
+        }
+        Check(unserved>0 && measured==priorityRays,"oversubscribed priority queues did not honor the actual ray budget");
+        seedHistory();
+        gpu.Frame(20,true,false,false,glm::vec2(0),thisRegion);
+        const auto* priorityCounters=static_cast<const uint32_t*>(gpu.work->GetMappedPtr());
+        Check(priorityCounters[2]==0u && priorityCounters[0]>VansGIReceiverVisibility::UrgentRays,
+            "geometry invalidation must retain urgent scheduling even on temporally stable surfaces");
+        gpu.surfaceHistoryValid=false;
+        std::cout << "[GIReceiverVisibilityGPU] disocclusion priority, partial queue truncation and preserved known rays passed\n";
         seedHistory();
         gpu.probeStates[0].published.x = .25f;
         std::memcpy(gpu.states->GetMappedPtr(), gpu.probeStates.data(), sizeof(gpu.probeStates));
-        gpu.Frame(20, true, false, false, false);
+        gpu.Frame(20, true, false, false);
         Check(records[target].metadata.z == 254u, "one moved probe must not invalidate the other seven");
         seedHistory();
         historyRecords[target - 1] = historyRecords[target];
         historyRecords[target].metadata.z = 0u;
         historyRecords[target].metadata.w = 0u;
-        gpu.Frame(20, true, false, false, false);
+        gpu.Frame(20, true, false, false);
         Check(records[target].metadata.z == 255u && records[target].metadata.y == 10u,
             "3x3 fallback must recover an eligible anchor outside the basic 2x2");
         seedHistory();
         historyRecords[target - 8] = historyRecords[target];
         historyRecords[target].metadata.z = 0;
-        gpu.Frame(20, true, true, false, false);
+        gpu.Frame(20, true, true, false);
         Check(records[target].metadata.z == 255u && records[target].surface == baseline[target].surface,
             "forward reprojection must recover a stable world anchor outside the history search neighborhood");
         seedHistory();
         historyRecords[target].surface.y += .1f;
-        gpu.Frame(20, true, true, false, false);
+        gpu.Frame(20, true, true, false);
         Check(records[target].metadata.z == 0u, "different plane must reject historical occlusion");
         seedHistory();
-        gpu.Frame(20); // 发布世界缓存。
-        std::vector<unsigned char> persistentSnapshot(VansGIReceiverVisibility::WorldBytes);
-        std::memcpy(persistentSnapshot.data(), gpu.world->GetMappedPtr(), persistentSnapshot.size());
-        std::memset(gpu.history->GetMappedPtr(), 0, Fixture::CacheBytes); // 视图历史已丢失。
-        gpu.Frame(21, true, true, true, false);
-        uint32_t recovered = 0;
-        for (uint32_t i = 0; i < Fixture::Count; ++i)
-        {
-            if (records[i].metadata.z == 0u) continue;
-            ++recovered;
-            Check(records[i].metadata.y == 10u, "persistent lookup must not refresh trace age");
-        }
-        Check(recovered > Fixture::Count / 2, "persistent cache must recover most of a recently visible plane");
-        // Probe 在离屏期间移动，下一帧状态已相同；缓存仍必须记得该位已失效。
-        std::memcpy(gpu.world->GetMappedPtr(), persistentSnapshot.data(), persistentSnapshot.size());
         gpu.BindInput(0, std::vector<glm::vec4>(Fixture::Width * Fixture::Height, glm::vec4(0)));
-        gpu.probeStates[0].published.x = .25f;
-        std::memcpy(gpu.states->GetMappedPtr(), gpu.probeStates.data(), sizeof(gpu.probeStates));
-        gpu.Frame(22);
+        gpu.Frame(20);
         gpu.PlaneView(glm::vec2(0), glm::vec2(0));
-        gpu.Frame(23, true, true, true, false);
-        uint32_t partialRecovered = 0;
+        gpu.Frame(21, true, true, false);
         for (uint32_t i = 0; i < Fixture::Count; ++i)
-            if (records[i].metadata.z != 0u)
-            {
-                ++partialRecovered;
-                Check((records[i].metadata.z & 1u) == 0u, "offscreen relocation must not resurrect an invalid probe bit");
-            }
-        Check(partialRecovered > Fixture::Count / 2, "offscreen relocation must preserve unaffected cached probes");
-        gpu.BindInput(0, std::vector<glm::vec4>(Fixture::Width * Fixture::Height, glm::vec4(0)));
-        gpu.Frame(0); // 模拟几何/场景 reset；清除持久缓存，且无表面可重新发布。
-        for (uint32_t i = 0; i < VansGIReceiverVisibility::WorldCapacity; ++i)
-            Check(worldRecords[i].metadata.z == 0u, "geometry reset must invalidate offscreen cache");
-        std::memcpy(gpu.world->GetMappedPtr(), persistentSnapshot.data(), persistentSnapshot.size());
-        gpu.Frame(251);
-        for (uint32_t i = 0; i < VansGIReceiverVisibility::WorldCapacity; ++i)
-            Check(worldRecords[i].metadata.z == 0u, "persistent cache must expire without lighting or visibility updates");
-        gpu.PlaneView(glm::vec2(0), glm::vec2(0));
+            Check(records[i].metadata.z == 0u, "Off-screen return resurrected stale visibility without a ray");
+        for (uint32_t frame = 22; frame < 25; ++frame) gpu.Frame(frame);
+        for (uint32_t i = 0; i < Fixture::Count; ++i)
+            Check(records[i].metadata.z == 255u, "Returned receivers did not converge within three repair frames");
+        seedHistory();
+        gpu.Frame(251, true, true, false);
+        for (uint32_t i = 0; i < Fixture::Count; ++i)
+            Check(records[i].metadata.z == 0u, "Expired screen evidence survived without actual measurement");
         seedHistory();
         uint32_t movingRays = 0, movingKnown = 0;
         double movingGpuMilliseconds = 0.0;
@@ -950,7 +1122,7 @@ bool TestGIReceiverVisibilityGpuContract()
             gpu.PlaneView(shift - jitter, previousShift - previousJitter);
             gpu.BindInput(3, std::vector<glm::vec4>(Fixture::Width * Fixture::Height,
                 glm::vec4((previousShift - shift) / glm::vec2(Fixture::Width, Fixture::Height), 0, 0)));
-            movingRays += gpu.Frame(20 + step, true, true, true, true,
+            movingRays += gpu.Frame(20 + step, true, true, true,
                 (previousJitter - jitter) / glm::vec2(Fixture::Width, Fixture::Height));
             movingGpuMilliseconds += gpu.lastGpuMilliseconds;
             for (uint32_t i = 0; i < Fixture::Count; ++i)
@@ -972,8 +1144,7 @@ bool TestGIReceiverVisibilityGpuContract()
             previousJitter = jitter;
         }
         Check(movingKnown > Fixture::Count * 10u, "continuous nonzero motion must retain high complete visibility coverage");
-        std::cout << "[GIReceiverVisibilityGPU] identity/partial/search/stable-anchor/persistent/reset/age checks passed; recovered="
-            << recovered << ", offscreenPartial=" << partialRecovered << ", movingRays=" << movingRays
+        std::cout << "[GIReceiverVisibilityGPU] identity/partial/search/stable-anchor/return/reset/age checks passed; movingRays=" << movingRays
             << ", movingComplete=" << movingKnown << "/" << Fixture::Count * 12u
             << ", movingGpuMeanMs=" << movingGpuMilliseconds / 12.0 << std::endl;
         gpu.PlaneView(glm::vec2(0), glm::vec2(0));
@@ -1002,21 +1173,44 @@ bool TestGIReceiverVisibilityGpuContract()
         gpu.PlaneView(glm::vec2(-3,999.2f),glm::vec2(-3,999.2f));
         std::memset(gpu.history->GetMappedPtr(),0,Fixture::CacheBytes);
         *static_cast<glm::uvec4*>(gpu.history->GetMappedPtr())=glm::uvec4(1,Fixture::CacheWidth,Fixture::CacheHeight,0);
-        constexpr uint32_t edgeIndex=64*Fixture::CacheWidth+64;
+        constexpr uint32_t edgeIndex=(Fixture::CacheHeight/2)*Fixture::CacheWidth+Fixture::CacheWidth/2;
         auto* oldEdge=reinterpret_cast<Record*>(static_cast<char*>(gpu.history->GetMappedPtr())+16)+edgeIndex;
         oldEdge->surface=Surface(glm::vec3(-.001f,.2f,.9992f),glm::vec3(0,1,0));
         oldEdge->surface.w-=float(1u<<16u); // 当前夹具的材质类型为 0。
         oldEdge->anchor=glm::vec4(.001f,0,0,0);oldEdge->metadata=glm::uvec4(0,1,1,0);
         for(auto& ids:oldEdge->probes)ids=glm::uvec4(~0u);oldEdge->probes[0].x=0;
-        gpu.Frame(2,true,false,false);
+        gpu.Frame(2,true,false);
         auto* newEdge=reinterpret_cast<Record*>(static_cast<char*>(gpu.current->GetMappedPtr())+16)+edgeIndex;
         Check(newEdge->metadata.z==1u && newEdge->metadata.w==1u,
             "Old fully blocked receiver remained black after moving outside the wall edge");
         Check(std::abs(newEdge->surface.z-1.0012f)<1e-5f,"Blocked receiver was retraced from its stale origin");
         std::cout<<"[GIReceiverVisibilityGPU] current receiver crosses occlusion edge: PASS"<<std::endl;
 
+        // 同一有限墙的内部区域：完整一致的邻域证据保留旧真实起点，不能
+        // 因半像素移动反复重测。邻域一旦缺项，仍恢复当前点确认。
+        gpu.params.regions[0].volumeMin=glm::vec4(-1,-1,-1,0);
+        gpu.params.regions[0].volumeSizeAndBias=glm::vec4(2,2,2,0);
+        std::memcpy(gpu.info->GetMappedPtr(),&gpu.params,sizeof(gpu.params));
+        gpu.PlaneView(glm::vec2(-100,0),glm::vec2(-100,0));
+        gpu.Frame(0,true,false);
+        const auto blockedOrigin=records[edgeIndex].surface;
+        Check(records[edgeIndex].metadata.z==1u && records[edgeIndex].metadata.w==0u,
+            "Stable-blocked fixture did not measure actual wall occlusion");
+        gpu.PlaneView(glm::vec2(-99.5f,.25f),glm::vec2(-100,0));
+        gpu.Frame(1,true,false);
+        Check(records[edgeIndex].surface==blockedOrigin && records[edgeIndex].metadata.y==0u,
+            "Stable fully blocked interior was remeasured solely because the camera moved");
+        historyRecords[edgeIndex+1].metadata.z=0u;
+        historyRecords[edgeIndex+1].metadata.w=0u;
+        gpu.PlaneView(glm::vec2(-99.5f,.25f),glm::vec2(-99.5f,.25f));
+        gpu.Frame(2,true,false);
+        Check(std::abs(records[edgeIndex].surface.x+.0975f)<1e-6f && records[edgeIndex].metadata.y==2u,
+            "Incomplete blocked neighborhood suppressed necessary current-origin confirmation");
+        std::cout<<"[GIReceiverVisibilityGPU] stable blocked interior and incomplete-neighbor confirmation: PASS"<<std::endl;
+
+        gpu.TestScrollingReuse();
         gpu.TestBias();
-        gpu.TestZeroSupportFallback();
+        gpu.TestLightingContribution();
         Check(errors==0u,"Vulkan validation failed");
         std::cout<<"[GIReceiverVisibilityGPU] cold-start coverage="<<Fixture::Count<<", traced="<<total<<", history/light/origin/reset/budget checks passed\n";
         return true;

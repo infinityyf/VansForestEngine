@@ -1,4 +1,5 @@
 #pragma once
+#include "VansLightCookieSettings.h"
 #include "../../../../EngineAssets/Shaders/Lights/LightCapacity.h"
 #include <array>
 #include <string>
@@ -13,22 +14,6 @@ namespace VansGraphics
         return kind == 0 ? 0 : kind == 1 ? LIGHT_COOKIE_POINT_OFFSET :
             kind == 2 ? LIGHT_COOKIE_SPOT_OFFSET : LIGHT_COOKIE_RECT_OFFSET;
     }
-
-    struct VansLightCookieSettings
-    {
-        bool enabled = false;
-        std::string textureGuid;
-        float strength = 1.0f;
-        float sizeX = 10.0f;
-        float sizeY = 10.0f;
-        float scaleX = 1.0f;
-        float scaleY = 1.0f;
-        float offsetX = 0.0f;
-        float offsetY = 0.0f;
-        float rotationDegrees = 0.0f;
-        bool repeat = false;
-        bool useAlpha = false;
-    };
 
     struct alignas(16) VansLightCookieGPU
     {

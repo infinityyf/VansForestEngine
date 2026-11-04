@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansSceneWindow.h"
 #include "../VansEditorDebugViewState.h"
 #include "../../EngineAPILayer/Public/INavigationEditorAPI.h"
@@ -92,7 +93,7 @@ void VansSceneWindow::DrawNavigationPreviewToolbar(INavigationEditorAPI& api)
     ImGui::InputInt("Tile snapshot limit",&state.maximumTiles);
     ImGui::InputInt("Triangle snapshot limit",&state.maximumTriangles);
     ImGui::InputInt("Link snapshot limit",&state.maximumLinks);
-    ImGui::Separator();
+    VansGraphics::VansEditorWidgets::TaskSpacing();
     if(ImGui::BeginCombo("Query",QueryName(state.request.kind)))
     {
         for(const auto kind:{NavigationPreviewQueryKind::Path,NavigationPreviewQueryKind::PointProjection,

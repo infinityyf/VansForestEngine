@@ -1,4 +1,5 @@
 #include "VansGBufferWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IRenderEditorAPI.h"
 #include "imgui.h"
@@ -17,7 +18,7 @@ namespace
 			return;
 		}
 
-		if (ImGui::BeginTable(tableId, 2, ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable))
+		if (ImGui::BeginTable(tableId, 2, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_Resizable))
 		{
 			for (const auto& preview : previews)
 			{

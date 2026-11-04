@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansLightWindow.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
@@ -49,7 +50,7 @@ namespace
         float maxValue,
         const char* format)
     {
-        const bool changed = ImGui::DragFloat(label, value, speed, minValue, maxValue, format);
+        const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragFloat(label, value, speed, minValue, maxValue, format); });
         TrackCommandMergeBoundary();
         return changed;
     }
@@ -62,14 +63,14 @@ namespace
         float maxValue,
         const char* format)
     {
-        const bool changed = ImGui::DragFloat3(label, value, speed, minValue, maxValue, format);
+        const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragFloat3(label, value, speed, minValue, maxValue, format); });
         TrackCommandMergeBoundary();
         return changed;
     }
 
     bool InputFloatTracked(const char* label, float* value)
     {
-        const bool changed = ImGui::InputFloat(label, value);
+        const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::InputFloat(label, value); });
         TrackCommandMergeBoundary();
         return changed;
     }
@@ -113,7 +114,7 @@ namespace
     bool EditColor3(const char* label, Vans::EditorAPI::Vec3& color)
     {
         float colorValue[3] = { color.x, color.y, color.z };
-        const bool changed = ImGui::ColorEdit3(label, colorValue);
+        const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::ColorEdit3(label, colorValue); });
         TrackCommandMergeBoundary();
         if (!changed)
         {
@@ -176,7 +177,7 @@ namespace
         changed |= ImGui::Combo("Shadow Policy", &shadow.policy, policies, 4);
         if (shadow.policy == 3)
             ImGui::TextDisabled("Near lights win; Max Distance controls the smooth priority falloff.");
-        changed |= ImGui::SliderInt("Shadow Priority", &shadow.priority, 0, 255);
+        changed |= VansGraphics::VansEditorWidgets::PropertyRow("Shadow Priority", [&] { return ImGui::SliderInt("Shadow Priority", &shadow.priority, 0, 255); });
 
         int resolutionIndex = shadow.resolution == 128 ? 1 : shadow.resolution == 256 ? 2 :
             shadow.resolution == 512 ? 3 : shadow.resolution == 1024 ? 4 : 0;
@@ -209,7 +210,7 @@ namespace
         changed |= DragFloatTracked("Source Radius", &shadow.sourceRadius, 0.002f, 0.0f, 10.0f, "%.3f");
         changed |= ImGui::Checkbox("Affects Volumetric Fog", &shadow.affectsFog);
         changed |= ImGui::Checkbox("Affects GI", &shadow.affectsGI);
-        changed |= ImGui::InputScalar("Shadow Caster Mask", ImGuiDataType_U32, &shadow.shadowCasterMask, nullptr, nullptr, "%08X", ImGuiInputTextFlags_CharsHexadecimal);
+        changed |= VansGraphics::VansEditorWidgets::PropertyRow("Shadow Caster Mask", [&] { return ImGui::InputScalar("Shadow Caster Mask", ImGuiDataType_U32, &shadow.shadowCasterMask, nullptr, nullptr, "%08X", ImGuiInputTextFlags_CharsHexadecimal); });
         TrackCommandMergeBoundary();
         return changed;
     }
@@ -285,8 +286,8 @@ namespace
 
 	bool EditColorArray3(const char* label, std::array<float, 3>& value)
 	{
-		const bool changed = ImGui::ColorEdit3(
-			label, value.data(), ImGuiColorEditFlags_Float);
+		const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::ColorEdit3(
+			label, value.data(), ImGuiColorEditFlags_Float); });
 		TrackCommandMergeBoundary();
 		return changed;
 	}
@@ -294,20 +295,20 @@ namespace
 
 namespace
 {
-bool DrawLightCookie(Vans::EditorAPI::LightCookieSettings& c)
+bool DrawLightCookie(VansGraphics::VansLightCookieSettings& c)
 {
     bool changed = false;
     if (!ImGui::TreeNode("Cookie")) return false;
     changed |= ImGui::Checkbox("Enabled", &c.enabled);
     ImGui::TextDisabled("Select the cookie texture in the light component Inspector.");
-    changed |= ImGui::SliderFloat("Strength", &c.strength, 0.0f, 1.0f);
-    changed |= ImGui::DragFloat("Width", &c.sizeX, 0.1f, 0.001f, 10000.0f);
-    changed |= ImGui::DragFloat("Height", &c.sizeY, 0.1f, 0.001f, 10000.0f);
-    changed |= ImGui::DragFloat("Scale X", &c.scaleX, 0.01f);
-    changed |= ImGui::DragFloat("Scale Y", &c.scaleY, 0.01f);
-    changed |= ImGui::DragFloat("Offset X", &c.offsetX, 0.01f);
-    changed |= ImGui::DragFloat("Offset Y", &c.offsetY, 0.01f);
-    changed |= ImGui::DragFloat("Rotation", &c.rotationDegrees, 1.0f);
+    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Strength", [&] { return ImGui::SliderFloat("Strength", &c.strength, 0.0f, 1.0f); });
+    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Width", [&] { return ImGui::DragFloat("Width", &c.sizeX, 0.1f, 0.001f, 10000.0f); });
+    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Height", [&] { return ImGui::DragFloat("Height", &c.sizeY, 0.1f, 0.001f, 10000.0f); });
+    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Scale X", [&] { return ImGui::DragFloat("Scale X", &c.scaleX, 0.01f); });
+    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Scale Y", [&] { return ImGui::DragFloat("Scale Y", &c.scaleY, 0.01f); });
+    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Offset X", [&] { return ImGui::DragFloat("Offset X", &c.offsetX, 0.01f); });
+    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Offset Y", [&] { return ImGui::DragFloat("Offset Y", &c.offsetY, 0.01f); });
+    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Rotation", [&] { return ImGui::DragFloat("Rotation", &c.rotationDegrees, 1.0f); });
     changed |= ImGui::Checkbox("Repeat", &c.repeat);
     changed |= ImGui::Checkbox("Use Alpha", &c.useAlpha);
     ImGui::TreePop();
@@ -326,6 +327,8 @@ void VansGraphics::VansLightWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
     g_ActiveSceneSettingsGroup = SceneSettingsGroup::None;
     g_SceneSettingsCommitMask = 0;
     ImGui::Begin("Light Info");
+	VansEditorWidgets::ObjectHeading("Scene lighting", "Lights / Sky / Atmosphere / Clouds");
+	VansEditorWidgets::VansScrollableBody properties("LightingProperties", 0.0f);
 
     Vans::EditorAPI::LightingSettingsSnapshot lightingSettings = sceneSettingsAPI.GetLightingSettings();
 
@@ -340,12 +343,12 @@ void VansGraphics::VansLightWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
         sceneSettingsAPI.ApplyLightingSettings(lightingSettings);
     }
 
-	ImGui::Separator();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 	// 天空数据源的作者控制独立于物理大气和 Reflection Probe 配置。
-    if (ImGui::CollapsingHeader("Sky Lighting", ImGuiTreeNodeFlags_DefaultOpen))
+    if (VansEditorWidgets::SectionHeader("Sky Lighting", ImGuiTreeNodeFlags_DefaultOpen))
     {
         auto environment = sceneSettingsAPI.GetEnvironmentSettings();
-        if (ImGui::DragFloat("Intensity", &environment.skyLighting.intensity, 0.01f, 0.0f, 1000.0f, "%.3f"))
+        if (VansGraphics::VansEditorWidgets::PropertyRow("Intensity", [&] { return ImGui::DragFloat("Intensity", &environment.skyLighting.intensity, 0.01f, 0.0f, 1000.0f, "%.3f"); }))
             sceneSettingsAPI.ApplyEnvironmentSettings(environment);
         if (ImGui::IsItemDeactivatedAfterEdit()) sceneSettingsAPI.CommitEnvironmentSettings();
     }
@@ -358,12 +361,13 @@ void VansGraphics::VansLightWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
         runtimeHistoryAPI.BreakCommandMergeGroup();
     }
 
+	properties.Close();
     ImGui::End();
 }
 
 bool VansGraphics::VansLightWindow::DrawDirectionalLights(std::vector<Vans::EditorAPI::DirectionalLightSettings>& directionLights)
 {
-    if (!ImGui::CollapsingHeader("Directional Lights", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!VansEditorWidgets::SectionHeader("Directional Lights", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return false;
     }
@@ -389,7 +393,7 @@ bool VansGraphics::VansLightWindow::DrawDirectionalLights(std::vector<Vans::Edit
 
 bool VansGraphics::VansLightWindow::DrawPointLights(std::vector<Vans::EditorAPI::PointLightSettings>& pointLights)
 {
-    if (!ImGui::CollapsingHeader("Point Lights", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!VansEditorWidgets::SectionHeader("Point Lights", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return false;
     }
@@ -418,7 +422,7 @@ bool VansGraphics::VansLightWindow::DrawPointLights(std::vector<Vans::EditorAPI:
 
 bool VansGraphics::VansLightWindow::DrawSpotLights(std::vector<Vans::EditorAPI::SpotLightSettings>& spotLights)
 {
-    if (!ImGui::CollapsingHeader("Spot Lights", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!VansEditorWidgets::SectionHeader("Spot Lights", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return false;
     }
@@ -463,7 +467,7 @@ bool VansGraphics::VansLightWindow::DrawSpotLights(std::vector<Vans::EditorAPI::
 
 bool VansGraphics::VansLightWindow::DrawRectLights(std::vector<Vans::EditorAPI::RectLightSettings>& rectLights)
 {
-    if (!ImGui::CollapsingHeader("Rect Lights", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!VansEditorWidgets::SectionHeader("Rect Lights", ImGuiTreeNodeFlags_DefaultOpen))
         return false;
 
     bool changed = false;
@@ -494,11 +498,11 @@ bool VansGraphics::VansLightWindow::DrawRectLights(std::vector<Vans::EditorAPI::
 void VansGraphics::VansLightWindow::DrawPhysicalAtmosphereParameters(
 	Vans::EditorAPI::ISceneSettingsEditorAPI& editorAPI)
 {
-	if (!ImGui::CollapsingHeader("Physical Atmosphere", ImGuiTreeNodeFlags_DefaultOpen))
+	if (!VansEditorWidgets::SectionHeader("Physical Atmosphere", ImGuiTreeNodeFlags_DefaultOpen))
 		return;
 	ImGui::PushID("PhysicalAtmosphere");
 
-	Vans::EditorAPI::EnvironmentSettings environment = editorAPI.GetEnvironmentSettings();
+	Vans::VansSceneEnvironmentSettingsConfig environment = editorAPI.GetEnvironmentSettings();
 	auto& planet = environment.planet;
 	auto& atmosphere = environment.physicalAtmosphere;
 	bool changed = false;
@@ -617,11 +621,11 @@ void VansGraphics::VansLightWindow::DrawPhysicalAtmosphereParameters(
 void VansGraphics::VansLightWindow::DrawHeightFogParameters(
 	Vans::EditorAPI::ISceneSettingsEditorAPI& editorAPI)
 {
-	if (!ImGui::CollapsingHeader("Near-Ground Height Fog", ImGuiTreeNodeFlags_DefaultOpen))
+	if (!VansEditorWidgets::SectionHeader("Near-Ground Height Fog", ImGuiTreeNodeFlags_DefaultOpen))
 		return;
 	ImGui::PushID("HeightFog");
 
-	Vans::EditorAPI::EnvironmentSettings environment = editorAPI.GetEnvironmentSettings();
+	Vans::VansSceneEnvironmentSettingsConfig environment = editorAPI.GetEnvironmentSettings();
 	auto& fog = environment.heightFog;
 	bool changed = false;
 	g_ActiveSceneSettingsGroup = SceneSettingsGroup::HeightFog;
@@ -672,14 +676,14 @@ void VansGraphics::VansLightWindow::DrawHeightFogParameters(
 }
 void VansGraphics::VansLightWindow::DrawCloudParameters(Vans::EditorAPI::ISceneSettingsEditorAPI& editorAPI)
 {
-    if (!ImGui::CollapsingHeader("Volumetric Clouds", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!VansEditorWidgets::SectionHeader("Volumetric Clouds", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return;
     }
 	ImGui::PushID("VolumetricClouds");
 
-    Vans::EditorAPI::EnvironmentSettings environment = editorAPI.GetEnvironmentSettings();
-    Vans::EditorAPI::CloudSettings& cloudParams = environment.volumetricClouds;
+    Vans::VansSceneEnvironmentSettingsConfig environment = editorAPI.GetEnvironmentSettings();
+    Vans::VansSceneVolumetricCloudSettingsConfig& cloudParams = environment.volumetricClouds;
     bool changed = false;
     g_ActiveSceneSettingsGroup = SceneSettingsGroup::Clouds;
 	changed |= CheckboxTracked("Enabled", &cloudParams.enabled);
@@ -702,19 +706,19 @@ void VansGraphics::VansLightWindow::DrawCloudParameters(Vans::EditorAPI::ISceneS
     changed |= DragFloatTracked("Coverage", &cloudParams.coverage, 0.005f, 0.0f, 1.0f, "%.3f");
     changed |= DragFloatTracked("Sun Brightness", &cloudParams.sunBrightness, 0.01f, 0.0f, 10.0f, "%.3f");
 
-    ImGui::Separator();
+    VansGraphics::VansEditorWidgets::TaskSpacing();
     changed |= DragFloatTracked("Main Tile", &cloudParams.mainTileMeters, 100.0f, 5000.0f, 200000.0f, "%.0f m");
     changed |= DragFloatTracked("Detail Tile", &cloudParams.detailTileMeters, 50.0f, 1000.0f, 50000.0f, "%.0f m");
     changed |= DragFloatTracked("Main Height Scale", &cloudParams.mainHeightScale, 0.01f, 0.0f, 8.0f, "%.2f");
     changed |= DragFloatTracked("Detail Height Scale", &cloudParams.detailHeightScale, 0.01f, 0.0f, 16.0f, "%.2f");
 
-    ImGui::Separator();
+    VansGraphics::VansEditorWidgets::TaskSpacing();
     changed |= DragFloatTracked("Overcast Threshold", &cloudParams.thresholdLowCoverage, 0.005f, 0.0f, 1.0f, "%.3f");
     changed |= DragFloatTracked("Clear Threshold", &cloudParams.thresholdHighCoverage, 0.005f, 0.0f, 1.0f, "%.3f");
     changed |= DragFloatTracked("Density Smooth Low", &cloudParams.densityRemapLow, 0.005f, 0.0f, 1.0f, "%.3f");
     changed |= DragFloatTracked("Density Smooth High", &cloudParams.densityRemapHigh, 0.005f, 0.01f, 1.0f, "%.3f");
 
-    ImGui::Separator();
+    VansGraphics::VansEditorWidgets::TaskSpacing();
     changed |= DragFloatTracked("Main Erosion", &cloudParams.mainErosionStrength, 0.01f, 0.0f, 5.0f, "%.3f");
     changed |= DragFloatTracked("Detail Erosion", &cloudParams.detailErosionStrength, 0.01f, 0.0f, 3.0f, "%.3f");
     changed |= DragFloatTracked("Edge Erosion", &cloudParams.edgeErosionStrength, 0.01f, 0.0f, 5.0f, "%.3f");
@@ -723,7 +727,7 @@ void VansGraphics::VansLightWindow::DrawCloudParameters(Vans::EditorAPI::ISceneS
     changed |= DragFloatTracked("Detail Erosion High", &cloudParams.detailErosionHigh, 0.005f, 0.01f, 1.0f, "%.3f");
     changed |= DragFloatTracked("Detail Edge Strength", &cloudParams.detailEdgeStrength, 0.01f, 0.0f, 3.0f, "%.3f");
 
-	ImGui::SeparatorText("Cloud Shadow");
+	VansEditorWidgets::GroupHeader("Cloud Shadow");
 	changed |= CheckboxTracked("Enabled##CloudShadow", &cloudParams.shadow.enabled);
 	changed |= DragFloatTracked("Atmosphere Strength",
 		&cloudParams.shadow.atmosphereStrength, 0.01f, 0.0f, 1.0f, "%.3f");
@@ -732,7 +736,7 @@ void VansGraphics::VansLightWindow::DrawCloudParameters(Vans::EditorAPI::ISceneS
 	ImGui::TextDisabled(
 		"Strength mixes physical cloud transmittance in irradiance space.");
 
-    ImGui::SeparatorText("HP Optical");
+    VansEditorWidgets::GroupHeader("HP Optical");
     changed |= DragFloatTracked("Sigma T Ref", &cloudParams.sigmaTRef, 0.005f, 0.0f, 1.0f, "%.3f");
     changed |= DragFloatTracked("View Absorption", &cloudParams.viewAbsorption, 0.01f, 0.0f, 5.0f, "%.3f");
     changed |= DragFloatTracked("Light Absorption", &cloudParams.lightAbsorption, 0.01f, 0.0f, 5.0f, "%.3f");
@@ -741,14 +745,14 @@ void VansGraphics::VansLightWindow::DrawCloudParameters(Vans::EditorAPI::ISceneS
     changed |= DragFloatTracked("Scattering Tint G", &cloudParams.scatteringTintG, 0.01f, 0.0f, 4.0f, "%.3f");
     changed |= DragFloatTracked("Scattering Tint B", &cloudParams.scatteringTintB, 0.01f, 0.0f, 4.0f, "%.3f");
 
-    ImGui::SeparatorText("HP Directional MS");
+    VansEditorWidgets::GroupHeader("HP Directional MS");
     changed |= DragFloatTracked("Forward Eccentricity", &cloudParams.forwardEccentricity, 0.005f, 0.0f, 0.95f, "%.3f");
     changed |= DragFloatTracked("Backward Eccentricity", &cloudParams.backwardEccentricity, 0.005f, 0.0f, 0.95f, "%.3f");
     changed |= DragFloatTracked("MS Attenuation", &cloudParams.msAttenuation, 0.005f, 0.0f, 1.0f, "%.3f");
     changed |= DragFloatTracked("MS Contribution", &cloudParams.msContribution, 0.005f, 0.0f, 1.0f, "%.3f");
     changed |= DragFloatTracked("MS Eccentricity", &cloudParams.msEccentricity, 0.005f, 0.0f, 1.0f, "%.3f");
 
-    ImGui::SeparatorText("HP Diffuse Field");
+    VansEditorWidgets::GroupHeader("HP Diffuse Field");
     changed |= DragFloatTracked("Scatter Source OD Scale", &cloudParams.scatterSourceODScale, 0.005f, 0.001f, 2.0f, "%.3f");
     changed |= DragFloatTracked("Scatter Source Curve", &cloudParams.scatterSourceCurvePow, 0.01f, 0.01f, 4.0f, "%.3f");
     changed |= DragFloatTracked("Phi Fwd Intensity", &cloudParams.phiFwdIntensity, 0.01f, 0.0f, 5.0f, "%.3f");
@@ -761,7 +765,7 @@ void VansGraphics::VansLightWindow::DrawCloudParameters(Vans::EditorAPI::ISceneS
     changed |= DragFloatTracked("Phi Fwd Min Step", &cloudParams.phiFwdMinStep, 5.0f, 1.0f, 1000.0f, "%.0f m");
     changed |= DragFloatTracked("Light Step Count", &cloudParams.lightStepCount, 1.0f, 1.0f, 16.0f, "%.0f");
 
-    ImGui::SeparatorText("HP Boundary / AO");
+    VansEditorWidgets::GroupHeader("HP Boundary / AO");
     changed |= DragFloatTracked("AO Upward Scale", &cloudParams.aoUpwardScale, 0.01f, 0.0f, 5.0f, "%.3f");
     changed |= DragFloatTracked("Ambient Bottom", &cloudParams.ambientBottomStrength, 0.01f, 0.0f, 2.0f, "%.3f");
     changed |= DragFloatTracked("Ambient Top", &cloudParams.ambientTopStrength, 0.01f, 0.0f, 2.0f, "%.3f");
@@ -771,7 +775,7 @@ void VansGraphics::VansLightWindow::DrawCloudParameters(Vans::EditorAPI::ISceneS
     changed |= DragFloatTracked("Boundary Gradient Step", &cloudParams.boundaryGradientStep, 10.0f, 50.0f, 2000.0f, "%.0f m");
     changed |= DragFloatTracked("Boundary Gradient Strength", &cloudParams.boundaryGradientStrength, 0.01f, 0.0f, 1.0f, "%.3f");
 
-    ImGui::SeparatorText("HP Debug");
+    VansEditorWidgets::GroupHeader("HP Debug");
     changed |= DragFloatTracked("Shading Debug Mode", &cloudParams.shadingDebugMode, 1.0f, 0.0f, 8.0f, "%.0f");
 	ImGui::PopID();
     g_ActiveSceneSettingsGroup = SceneSettingsGroup::None;

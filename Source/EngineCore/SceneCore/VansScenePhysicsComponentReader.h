@@ -14,7 +14,6 @@ public:
 
 	static VansScenePhysicsNodeConfig ReadPhysicsNode(const VansSerializedValue& physicsNode);
 	static VansScenePhysicsNodeConfig ReadAuthoringPhysicsComponent(const VansSerializedValue& component);
-	static VansSceneClothNodeConfig ReadClothNode(const VansSerializedValue& clothNode);
 	static VansSceneCharacterControllerConfig ReadCharacterController(
 		const VansSerializedValue& characterController);
 };

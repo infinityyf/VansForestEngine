@@ -30,15 +30,16 @@ void main()
     for (int y = begin.y; y < end.y; ++y)
         for (int x = begin.x; x < end.x; ++x)
             farthest = max(farthest, texelFetch(depthInput, ivec2(x, y), 0).r);
-    float threshold = max(gtaoParams.radiusMeters * gtaoParams.falloffFraction, 1e-5);
+    // XeGTAO 的深度预滤波范围：保持与 horizon 使用的有效世界半径一致。
+    float depthRadius = 0.75 * gtaoParams.radiusMeters;
+    float falloff = max(depthRadius * gtaoParams.falloffFraction, 1e-5);
     float sum = 0.0, weightSum = 0.0;
     for (int y = begin.y; y < end.y; ++y)
         for (int x = begin.x; x < end.x; ++x)
         {
             float z = texelFetch(depthInput, ivec2(x, y), 0).r;
             if (z <= 0.0) continue;
-            float delta = (z - farthest) / threshold;
-            float weight = clamp(1.0 - delta * delta, 0.0, 1.0);
+            float weight = clamp((depthRadius - (farthest - z)) / falloff, 0.0, 1.0);
             sum += z * weight;
             weightSum += weight;
         }

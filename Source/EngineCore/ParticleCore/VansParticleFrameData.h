@@ -34,6 +34,7 @@ struct VansParticleEmitterRange
 struct VansParticleFrameData
 {
     std::vector<VansParticleInstanceData> instances;
+    std::vector<std::uint64_t> surfaceIdentities; // Parallel to instances, never pool indices.
     std::vector<VansVolumetricParticleInstanceData> medium;
     std::vector<VansParticleRibbonStrip> ribbons;
     std::vector<VansParticleEmitterRange> emitters;

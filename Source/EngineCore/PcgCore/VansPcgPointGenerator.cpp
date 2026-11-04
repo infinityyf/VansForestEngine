@@ -169,7 +169,7 @@ Evaluation EvaluateCandidate(const VansPcgDistributionSettings& settings, const 
 
 bool VansPcgPointGenerator::PassesMask(const VansPcgPlacementSettings& settings,
 	const VansPcgMask& densityMask, const VansPcgMask* exclusionMask,
-	float x, float z, std::uint64_t id, double acceptance)
+	float x, float z, std::uint64_t id, double acceptance,bool hardExclusionsOnly)
 {
 	// 反转只作用于已定义的 Mask 范围，范围外不能把“无数据”变成全白。
 	if (!densityMask.bounds.Contains(x, z)) return false;
@@ -178,6 +178,7 @@ bool VansPcgPointGenerator::PassesMask(const VansPcgPlacementSettings& settings,
 	maskValue = std::clamp(maskValue * settings.maskMultiplier, 0.0, 1.0);
 	if (maskValue < settings.maskThreshold) maskValue = 0;
 	if (exclusionMask) maskValue *= 1 - exclusionMask->Sample(x, z);
+    if(hardExclusionsOnly)return maskValue>0;
 	return PcgRandom01(id, 2) < acceptance * maskValue;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "VansParticleRenderAsset.h"
+#include "VansParticleSurfaceBounds.h"
 #include "../VansRenderRuntimeConfig.h"
 #include "../VulkanCore/VansVKBuffer.h"
 #include "../VulkanCore/VansShader.h"
@@ -25,9 +26,17 @@ public:
 		std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
     void Draw(VansVKCommandBuffer& cmd, GlobalStateData& state,
         VkBuffer buffer, const VansParticleDrawItem& item) const;
+    bool BindCaptureHistory(VkBuffer buffer,VkDeviceSize offset,VkDeviceSize range,std::uint32_t frameSlot);
+    bool SupportsTransparencyCapture() const;
+    VansRenderOBB CaptureBillboardBounds(const void* instances, std::uint32_t count, const glm::mat4& view) const;
+    bool DrawCapture(VansVKCommandBuffer& cmd, GlobalStateData& state,
+        VkBuffer buffer, const VansParticleDrawItem& item, std::uint32_t firstToken) const;
 private:
+    bool Record(VansVKCommandBuffer& cmd, GlobalStateData& state, VkBuffer buffer,
+        const VansParticleDrawItem& item, bool capture, std::uint32_t firstToken) const;
     VansParticleRendererConfig m_Config;
     VansGraphicsShader* m_Shader = nullptr;
+    VansGraphicsShader* m_CaptureShader = nullptr;
     std::vector<VkDescriptorSet> m_Sets;
     std::vector<VkDescriptorSetLayout> m_Layouts;
     VkDescriptorSetLayout m_OwnedLayout = VK_NULL_HANDLE;

@@ -17,12 +17,6 @@ layout(push_constant) uniform GTAOParameters
     int mipCount;
 } gtaoParams;
 
-vec3 GTAOViewPosition(vec2 uv, float depth)
-{
-    vec4 ray = InverseProjectionMatrix * vec4(uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 1.0, 1.0);
-    return ray.xyz * (depth / max(-ray.z, 1e-8));
-}
-
 uint GTAOPackEdges(vec4 edges)
 {
     uvec4 bits = uvec4(round(clamp(edges, 0.0, 1.0) * 3.0));

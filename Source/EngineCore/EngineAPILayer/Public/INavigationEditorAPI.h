@@ -1,6 +1,6 @@
 #pragma once
 #include "../../AssetCore/Serialization/VansSerializedValue.h"
-#include "EngineDTOs.h"
+#include "EditorMathDTOs.h"
 #include <string>
 #include <cstddef>
 #include <cstdint>

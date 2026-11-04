@@ -16,10 +16,11 @@ struct VansGIReceiverVisibility
         glm::vec4 anchor;
     };
     static_assert(sizeof(Record) == 112);
-    static constexpr uint32_t RayBudget = 65536;
-    static constexpr uint64_t WorkBytes = 16 + uint64_t(RayBudget) * 8;
-    static constexpr uint32_t WorldCapacity = 65536;
-    static constexpr uint64_t WorldBytes = 16 + uint64_t(WorldCapacity) * sizeof(Record);
+    static constexpr uint32_t RayBudget = 131072;
+    static constexpr uint32_t FairRays = 1024 * 16;
+    static constexpr uint32_t UrgentRays = RayBudget - FairRays;
+    // Two staging queues share the same dispatched ray budget.
+    static constexpr uint64_t WorkBytes = 16 + uint64_t(RayBudget + UrgentRays) * 8;
     uint32_t frame = 0;
 
     // 硬件几何参与全部区域，GIWorld 只补充 worldOnly 区域。

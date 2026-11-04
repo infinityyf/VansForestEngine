@@ -1,5 +1,8 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/EditorMathDTOs.h"
+#include "../../EngineAPILayer/Public/PcgEditorDTOs.h"
+#include "../../EngineAPILayer/Public/PcgSplineDTOs.h"
 #include "../VansGizmos.h"
 #include "../VansEditorCameraController.h"
 #include <string>
@@ -64,6 +67,8 @@ namespace VansGraphics
         std::shared_ptr<NavigationToolState> m_NavigationTools;
         void DrawNavigationPreviewToolbar(Vans::EditorAPI::INavigationEditorAPI&);
         bool DrawNavigationPreview(Vans::EditorAPI::INavigationEditorAPI&,const glm::mat4& viewProjection,
+            glm::vec2 origin,glm::vec2 size,bool interactive);
+        bool DrawClothAuthoring(Vans::EditorAPI::IEngineEditorAPI&,const glm::mat4& viewProjection,
             glm::vec2 origin,glm::vec2 size,bool interactive);
 		void ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI) override;
 	};

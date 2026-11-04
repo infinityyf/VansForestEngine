@@ -16,6 +16,7 @@ namespace VansGraphics
         VansGraphicsDevice* m_RenderDevice;
 
         bool m_IsRightMouseDown;
+        std::uint64_t m_CameraCutSerial = 0;
 
         // ── Transform 绑定 ──────────────────────────────────────────────────
         // UINT32_MAX 表示未绑定 Transform（降级路径，直接修改 m_Position/m_Rotation）
@@ -24,6 +25,7 @@ namespace VansGraphics
     public:
 
         void SetRightMouseDown(bool down);
+        void NotifyCameraCut() { ++m_CameraCutSerial; }
 
         void HandleMouseMovement(float deltaX, float deltaY);
 

@@ -8,7 +8,7 @@ layout(push_constant) uniform GIProbeDispatchParameters
     vec4 frameParams;
     vec4 regionParams;
     vec4 lightingParams;
-    vec4 temporalParams;
+    vec4 visibilityParams;
     vec4 traceParams;      // 最大距离、主查询体素下限、散射入射体素下限、保留。
 } giDispatch;
 #endif

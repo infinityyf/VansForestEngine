@@ -7,6 +7,7 @@
 #include "../EngineCore/PcgCore/Serialization/VansPlantTypeAssetCodec.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationCollection.h"
 #include "../EngineCore/RenderCore/Lod/VansLodSelection.h"
+#include "../EngineCore/ScriptCore/VansScriptComponentView.h"
 #include "../EngineCore/SceneCore/VansSceneRuntimeProjection.h"
 #include "../EngineCore/SceneCore/VansSceneContentBuildPlan.h"
 #include <assimp/Importer.hpp>
@@ -18,10 +19,60 @@
 #include <sstream>
 #include <stdexcept>
 #include <cmath>
+#include <limits>
 #include <glm/gtc/matrix_transform.hpp>
+
+namespace
+{
+bool TestLodComponentMembershipView()
+{
+    std::uint64_t objectRevision=0,membershipRevision=0;
+    std::vector<std::unique_ptr<VansScriptObject>> owners;
+    std::vector<VansScriptObject*> objects;
+    VansScriptComponentView<VansScriptLodGroupComponent> view;
+    const auto matchesOriginal=[&]() {
+        std::vector<VansScriptLodGroupComponent*> expected;
+        for (auto* object:objects) if(object)
+            if(auto* component=object->GetComponent<VansScriptLodGroupComponent>()) expected.push_back(component);
+        return view.Refresh(objects,objectRevision,membershipRevision)==expected;
+    };
+    const auto addObject=[&]() {
+        owners.push_back(std::make_unique<VansScriptObject>());
+        owners.back()->BindComponentMembershipRevision(membershipRevision);
+        objects.push_back(owners.back().get());++objectRevision;
+        return owners.back().get();
+    };
+    for (unsigned i=0;i<2048;++i) addObject()->AddComponent(new VansScriptComponent);
+    if (!matchesOriginal() || !view.Refresh(objects,objectRevision,membershipRevision).empty()) return false;
+    const auto* stableData=view.Refresh(objects,objectRevision,membershipRevision).data();
+    for (unsigned frame=0;frame<128;++frame)
+        if (!matchesOriginal() || view.Refresh(objects,objectRevision,membershipRevision).data()!=stableData) return false;
+    // 首帧无 LOD 后，既有对象新增组件必须立即可见；重复/派生组件保留原首匹配语义。
+    auto* late=new VansScriptLodGroupComponent;
+    owners[123]->AddComponent(late);
+    if (!matchesOriginal() || view.Refresh(objects,objectRevision,membershipRevision).size()!=1) return false;
+    owners[123]->AddComponent(new VansScriptLodGroupComponent);
+    struct VansDerivedLodComponent final:VansScriptLodGroupComponent {};
+    auto* earlier=new VansDerivedLodComponent;
+    owners[3]->AddComponent(earlier);
+    earlier->SetEnabled(false);owners[3]->SetActive(false);
+    const auto& two=view.Refresh(objects,objectRevision,membershipRevision);
+    if (!matchesOriginal() || two.size()!=2 || two[0]!=earlier || two[1]!=late) return false;
+    // 删除 owner 后不再解引用其组件；切场景在删除组件前清空派生视图。
+    objects.erase(objects.begin()+123);++objectRevision;owners[123].reset();
+    if (!matchesOriginal() || view.Refresh(objects,objectRevision,membershipRevision).size()!=1) return false;
+    view.Clear();objects.clear();++objectRevision;owners.clear();
+    if (!matchesOriginal() || !view.Refresh(objects,objectRevision,membershipRevision).empty()) return false;
+    auto* restored=addObject();restored->AddComponent(new VansScriptLodGroupComponent);
+    if (!matchesOriginal() || view.Refresh(objects,objectRevision,membershipRevision).size()!=1) return false;
+    std::cout<<"LOD_COMPONENT_VIEW_PASS emptyFrames=128 objects=2048 lateAdd=1 duplicate=1 derived=1 disabled=1 deletion=1 sceneReset=1\n";
+    return true;
+}
+}
 
 bool RunModelLodContractTests()
 {
+    if (!TestLodComponentMembershipView()) return false;
     using namespace Vans;
     namespace fs=std::filesystem;
     const auto root=fs::temp_directory_path()/("ForestModelLOD-"+VansAssetGuid::New().ToString());
@@ -59,7 +110,7 @@ bool RunModelLodContractTests()
         VansModelLodSettings settings;VansModelLodAsset built;
         VansPlantTypeAsset inspectSource;inspectSource.name="Inspect Tree";inspectSource.category=VansPlantCategory::Tree;
         VansPlantVariant inspectVariant;inspectVariant.id="inspect-grid";inspectVariant.name="Inspect Grid";
-        inspectVariant.geometry=VansPlantGeometry::Mesh;inspectVariant.weight=1;
+        inspectVariant.lodSettings=DefaultPlantModelLodSettings(VansPlantCategory::Tree);inspectVariant.geometry=VansPlantGeometry::Mesh;inspectVariant.weight=1;
         inspectVariant.parts={{"surface",VansPlantPartKind::Surface,model,0,material}};
         inspectSource.variants={inspectVariant};
         VansPlantTypeAsset inspected;
@@ -67,7 +118,7 @@ bool RunModelLodContractTests()
         VansIOAudit::Reset();
         check(VansPlantLodOrchestrator::Build(database,inspectSource,VansModelLodBuildMode::Inspect,
             inspected,inspectSummaries,error),error);
-        check(inspected.variants[0].lod.levels.size()==2&&inspectSummaries.size()==1&&
+        check(inspected.variants[0].lod.levels.size()==1&&inspected.variants[0].billboard.has_value()&&inspectSummaries.size()==1&&
             inspectSummaries[0].triangleCounts.size()==2,"Plant LOD inspection lost orchestration results");
         const auto modelLodLocation=VansDerivedArtifactLayout::ModelLodAuthoringAssetSet(
             root/"Assets",inspected.variants[0].lod.buildKey);
@@ -80,7 +131,7 @@ bool RunModelLodContractTests()
             check(event.operation!=VansIOOperation::StageWrite,"Plant LOD dry-run wrote a derived artifact");
         check(!fs::exists(root/"Assets/Generated/ModelLOD"),"Plant LOD dry-run created the artifact root");
         check(VansModelLodBuilder::Build(database,sources,settings,
-            VansModelLodBuildMode::Publish,built,error),error);
+            VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::VegetationWind,built,error),error);
         check(built.levels.size()==2 && built.centerRadius[3]>0,"LOD levels/bounds missing");
         Assimp::Importer referenceImporter;
         const auto* reference=referenceImporter.ReadFile(source.string(),aiProcess_Triangulate|aiProcess_FlipUVs|aiProcess_CalcTangentSpace|aiProcess_GenSmoothNormals);
@@ -111,39 +162,40 @@ bool RunModelLodContractTests()
         const auto timestamp=fs::last_write_time(firstPath);
         VansIOAudit::Reset();VansModelLodAsset again;
         check(VansModelLodBuilder::Build(database,sources,settings,
-            VansModelLodBuildMode::Publish,again,error),error);
+            VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::VegetationWind,again,error),error);
         check(again.buildKey==built.buildKey && again.levels[0].parts[0].model==built.levels[0].parts[0].model &&
             fs::last_write_time(firstPath)==timestamp,"Cache did not reuse model identity and bytes");
         for(const auto& event:VansIOAudit::Snapshot())check(event.operation!=VansIOOperation::StageWrite,"Cache hit wrote an asset");
         check(VansFileStorage::WriteAtomicBytes(firstPath,"corrupt",error),error);
         check(VansModelLodBuilder::Build(database,sources,settings,
-            VansModelLodBuildMode::Publish,again,error),error);
+            VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::VegetationWind,again,error),error);
         check(fs::file_size(firstPath)>7 && again.buildKey==built.buildKey,"Corrupt derived asset was not rebuilt");
         check(VansFileStorage::WriteAtomicBytes(source,mesh.str()+"# source revision\n",error),error);
         check(VansModelLodBuilder::Build(database,sources,settings,
-            VansModelLodBuildMode::Publish,again,error),error);
+            VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::VegetationWind,again,error),error);
         check(again.buildKey!=built.buildKey,"Source edit did not invalidate derived models");
         auto oneLevel=settings;oneLevel.ratios={.4f};
         VansModelLodAsset oneLevelResult;
         check(VansModelLodBuilder::Build(database,sources,oneLevel,
-            VansModelLodBuildMode::Inspect,oneLevelResult,error) && oneLevelResult.levels.size()==1,
+            VansModelLodBuildMode::Inspect,VansModelLodGeometryPurpose::VegetationWind,oneLevelResult,error) && oneLevelResult.levels.size()==1,
             "A valid one-level LOD configuration was not built");
         auto invalid=settings;invalid.ratios={.2f,.5f};
         check(!VansModelLodBuilder::Build(database,sources,invalid,
-            VansModelLodBuildMode::Publish,again,error),"Invalid LOD ordering accepted");
+            VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::VegetationWind,again,error),"Invalid LOD ordering accepted");
         invalid.ratios.clear();
         check(!VansModelLodBuilder::Build(database,sources,invalid,
-            VansModelLodBuildMode::Publish,again,error),"An empty LOD configuration was accepted");
+            VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::VegetationWind,again,error),"An empty LOD configuration was accepted");
         invalid.ratios={.6f,.3f,.1f};
         check(!VansModelLodBuilder::Build(database,sources,invalid,
-            VansModelLodBuildMode::Publish,again,error),"LOD levels exceeded the runtime capacity");
+            VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::VegetationWind,again,error),"LOD levels exceeded the runtime capacity");
         VansPlantTypeAsset plant;plant.name="Tree";plant.category=VansPlantCategory::Tree;
         VansPlantVariant variant;variant.id="grid";variant.geometry=VansPlantGeometry::Mesh;variant.weight=1;
-        variant.parts={{"surface",VansPlantPartKind::Surface,model,0,material}};variant.lod=built;
+        variant.parts={{"surface",VansPlantPartKind::Surface,model,0,material}};
+        variant.lodSettings=DefaultPlantModelLodSettings(VansPlantCategory::Tree);variant.shadowProxy=inspected.variants[0].shadowProxy;variant.giProxy=inspected.variants[0].giProxy;variant.lod=inspected.variants[0].lod;variant.billboard=inspected.variants[0].billboard;
         plant.variants={variant};plant.render.lodDistances={50,200};
         VansSerializedValue encoded;VansPlantTypeAsset decoded;
         check(VansPlantTypeAssetCodec::Encode(plant,encoded,error) && VansPlantTypeAssetCodec::Decode(encoded,decoded,error),error);
-        check(decoded.render.lodDistances==plant.render.lodDistances && decoded.Dependencies().size()==4,"LOD references or shared distance policy lost");
+        check(decoded.render.lodDistances==plant.render.lodDistances && decoded.Dependencies().size()==6,"LOD references or shared distance policy lost");
         // 256 个生成 cell、两个树种，只能产生两个树种渲染组；实例数保持不变。
         using Collection=VansGraphics::VansVegetationCollection;
         Collection::CellSources cells;auto shared=std::make_shared<VansPlantTypeAsset>(plant);
@@ -187,6 +239,12 @@ bool RunModelLodContractTests()
         selection.previousLevel = 1;
         const auto held = VansGraphics::SelectLod(selection);
         check(held.level == 1, "LOD hysteresis did not hold the finer level near a transition");
+        // 投影非有限时，屏幕误差模式继续保守选择最精细层。
+        auto nonFiniteSelection = selection; nonFiniteSelection.mode = VansGraphics::VansLodSelectionMode::AutoScreenError;
+        nonFiniteSelection.previousLevel = -1; nonFiniteSelection.view[2][2] = std::numeric_limits<float>::max();
+        const auto invalidResult = VansGraphics::SelectLod(nonFiniteSelection);
+        check(invalidResult.valid && invalidResult.level == 0,
+            "Non-finite projected bounds did not retain finest screen-error LOD");
         VansSerializedValue lodEntity = VansSerializedValue::Object({
             {"id", VansSerializedValue::String(VansAssetGuid::New().ToString())},
             {"name", VansSerializedValue::String("LODEntity")},

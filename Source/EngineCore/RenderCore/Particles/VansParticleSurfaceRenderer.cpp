@@ -8,6 +8,8 @@
 #include "../VulkanCore/VansRenderPass.h"
 #include "../../ParticleCore/VansParticleInstanceData.h"
 #include "../../Util/VansLog.h"
+#include "../TransparencyCore/VansTransparencyGPU.h"
+#include <cstring>
 
 namespace VansGraphics
 {
@@ -34,6 +36,7 @@ bool VansParticleSurfaceRenderer::Initialize(VansScene& scene, const VansParticl
         : (config.m_Card.output == VansParticleCardOutput::HalfBlendAdd
             || config.m_Card.output == VansParticleCardOutput::BlendAdd) ? "HalfBlendAdd" : "Alpha") + (softCard ? "Soft" : "");
     m_Shader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset(program));
+    m_CaptureShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset(program+"Capture"));
     VansTexture* color = sixWay ? textures.positiveAxes : textures.color;
     if (!m_Shader || !color || (sixWay && !textures.negativeAxes) || (card && config.m_Card.lookupBlend > 0 && !textures.lookup)
         || (card && config.m_Card.breakup != VansParticleCardBreakup::None && !textures.breakup))
@@ -51,8 +54,9 @@ bool VansParticleSurfaceRenderer::Initialize(VansScene& scene, const VansParticl
     if (card) bindings.push_back({1,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr});
     if (softCard) bindings.push_back({2,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr});
     if (card) bindings.push_back({3,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr});
+    bindings.push_back({4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr});
     if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(bindings,m_OwnedLayout,m_OwnedSets,
-		softDepth ? VansCommandRecordingConfig::MaximumFramesInFlight : 1u)) return false;
+		VansCommandRecordingConfig::MaximumFramesInFlight)) return false;
     auto* manager = VansVKDescriptorManager::GetInstance();
     auto* passes = VansRenderPassManager::GetInstance();
     manager->BeginDescriptorUpdate();
@@ -94,13 +98,12 @@ bool VansParticleSurfaceRenderer::SelectFrameDescriptorSets(
 	if (globalSet == VK_NULL_HANDLE || passes == nullptr ||
 		frameSlot >= VansCommandRecordingConfig::MaximumFramesInFlight ||
 		gbufferTargetSlot >= passes->GetGBufferFrameTargetCount() ||
-		m_OwnedSets.size() != (softDepth
-			? VansCommandRecordingConfig::MaximumFramesInFlight : 1u))
+		m_OwnedSets.size() != VansCommandRecordingConfig::MaximumFramesInFlight)
 	{
 		if (m_Sets.size() == 2) m_Sets[1] = VK_NULL_HANDLE;
 		return false;
 	}
-	const std::uint32_t setSlot = softDepth ? frameSlot : 0u;
+	const std::uint32_t setSlot = frameSlot;
 	if (softDepth && m_DepthTargetSlots[setSlot] != gbufferTargetSlot)
 	{
 		auto* descriptors = VansVKDescriptorManager::GetInstance();
@@ -122,11 +125,37 @@ bool VansParticleSurfaceRenderer::SelectFrameDescriptorSets(
 	m_Sets[1] = m_OwnedSets[setSlot];
 	return true;
 }
+bool VansParticleSurfaceRenderer::BindCaptureHistory(VkBuffer buffer,VkDeviceSize offset,VkDeviceSize range,std::uint32_t slot)
+{
+    if(!buffer || !range || slot>=m_OwnedSets.size()) return false;
+    auto* descriptors=VansVKDescriptorManager::GetInstance();
+    descriptors->BeginDescriptorUpdate();
+    descriptors->WriteBufferDescriptor(m_OwnedSets[slot],4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{buffer,offset,range}});
+    descriptors->CommitDescriptorUpdates();return true;
+}
 void VansParticleSurfaceRenderer::Draw(VansVKCommandBuffer& cmd, GlobalStateData& state,
     VkBuffer buffer, const VansParticleDrawItem& item) const
 {
-    if (!m_Shader || !buffer || !item.indexCount || !item.instanceCount ||
-		m_Sets.size() != 2 || m_Sets[1] == VK_NULL_HANDLE) return;
+    Record(cmd, state, buffer, item, false, 0u);
+}
+bool VansParticleSurfaceRenderer::SupportsTransparencyCapture() const
+{
+    return m_CaptureShader && m_Sets.size() == 2u && m_Sets[1] != VK_NULL_HANDLE &&
+        m_CaptureShader->GetPipelineProgramDesc().graphicsState.primitiveTopology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+}
+VansRenderOBB VansParticleSurfaceRenderer::CaptureBillboardBounds(const void* instances, std::uint32_t count, const glm::mat4& view) const
+{ return VansBuildParticleSurfaceBounds(m_Config,instances,count,view); }
+bool VansParticleSurfaceRenderer::DrawCapture(VansVKCommandBuffer& cmd, GlobalStateData& state,
+    VkBuffer buffer, const VansParticleDrawItem& item, std::uint32_t firstToken) const
+{
+    return Record(cmd, state, buffer, item, true, firstToken);
+}
+bool VansParticleSurfaceRenderer::Record(VansVKCommandBuffer& cmd, GlobalStateData& state,
+    VkBuffer buffer, const VansParticleDrawItem& item, bool capture, std::uint32_t firstToken) const
+{
+    auto* shader = capture ? m_CaptureShader : m_Shader;
+    if (!shader || !buffer || !item.indexCount || !item.instanceCount ||
+		m_Sets.size() != 2 || m_Sets[1] == VK_NULL_HANDLE) return false;
     static std::vector<VkVertexInputBindingDescription> billboardBindings = {
         {0,16,VK_VERTEX_INPUT_RATE_VERTEX},{1,sizeof(VansParticleInstanceData),VK_VERTEX_INPUT_RATE_INSTANCE}
     };
@@ -149,12 +178,26 @@ void VansParticleSurfaceRenderer::Draw(VansVKCommandBuffer& cmd, GlobalStateData
     auto* savedAttributes = state.vertexInputAttributeDescriptions;
     state.vertexInputBindingDescriptions = item.ribbon ? &ribbonBindings : &billboardBindings;
     state.vertexInputAttributeDescriptions = item.ribbon ? &ribbonAttributes : &billboardAttributes;
-    auto* pipeline = cmd.EnsureGraphicsShader(*m_Shader,state,m_Layouts);
+    auto* pipeline = cmd.EnsureGraphicsShader(*shader,state,m_Layouts);
     state.vertexInputBindingDescriptions = savedBindings;
     state.vertexInputAttributeDescriptions = savedAttributes;
-    if (!pipeline) return;
+    if (!pipeline) return false;
     cmd.BindGraphicsPipeline(*pipeline);
     cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,*pipeline,0,m_Sets,{});
+    const auto push = [&](std::uint32_t bytes, const void* values)
+    {
+        if (!capture)
+        {
+            cmd.UpdatePushConstants(*pipeline, VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT, 0, bytes, values);
+            return;
+        }
+        std::array<std::uint32_t, VANS_TRANSPARENCY_PARTICLE_PUSH_BYTES/sizeof(std::uint32_t)> constants{};
+        std::memcpy(constants.data(), values, bytes);
+        const std::uint32_t identity[]{firstToken, item.indexCount/3u, item.motionOffsetWords, item.motionDataAvailable ? 1u : 0u};
+        std::memcpy(reinterpret_cast<std::uint8_t*>(constants.data())+VANS_TRANSPARENCY_PARTICLE_DRAW_OFFSET, identity, sizeof(identity));
+        cmd.UpdatePushConstants(*pipeline, VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,
+            0, sizeof(constants), constants.data());
+    };
     const auto& sixWay = m_Config.m_SixWayLighting;
     if (m_Config.m_LightingMode == VansParticleLightingMode::SixWayLit)
     {
@@ -163,7 +206,7 @@ void VansParticleSurfaceRenderer::Draw(VansVKCommandBuffer& cmd, GlobalStateData
             {sixWay.m_LightIntensity,sixWay.m_AmbientIntensity,sixWay.m_EmissiveIntensity,sixWay.m_AbsorptionStrength},
             {sixWay.m_LightmapRemapMin,sixWay.m_LightmapRemapMax,0.004f,0}, {0,-1,0,0},{1,1,1,1}
         };
-        cmd.UpdatePushConstants(*pipeline,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(constants),constants);
+        push(sizeof(constants), constants);
     }
     else if (m_Config.m_LightingMode == VansParticleLightingMode::SpriteCard)
     {
@@ -176,18 +219,19 @@ void VansParticleSurfaceRenderer::Draw(VansVKCommandBuffer& cmd, GlobalStateData
             {card.breakupZoomScale,card.breakupPreserveAlpha ? 1.f : 0.f,
                 card.lookupMultiply ? 1.f : 0.f,card.tintBeforeDesaturation ? 1.f : 0.f}
         };
-        cmd.UpdatePushConstants(*pipeline,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(constants),constants);
+        push(sizeof(constants), constants);
     }
     else
     {
         const glm::vec4 constants = item.ribbon ? glm::vec4(m_Config.m_Ribbon.softIntersection,0,0,0)
             : glm::vec4(m_Config.m_SpriteSheetEnabled ? m_Config.m_SpriteColumns : 1,m_Config.m_SpriteSheetEnabled ? m_Config.m_SpriteRows : 1,0,0);
-        cmd.UpdatePushConstants(*pipeline,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(constants),&constants);
+        push(sizeof(constants), &constants);
     }
     const VkBuffer buffers[] = {buffer,buffer};
     const VkDeviceSize offsets[] = {item.vertexOffset,item.instanceOffset};
     cmd.BindVertexBuffers(0,item.ribbon ? 1 : 2,buffers,offsets);
     cmd.BindIndexBuffer(buffer,item.indexOffset,VK_INDEX_TYPE_UINT32);
     cmd.DrawIndexed(item.indexCount,item.instanceCount,0,0,0);
+    return true;
 }
 }

@@ -839,6 +839,79 @@ bool TestGAFCuesAndEffectsContract()
 	const Vans::VansAttributeId healthId = attributeRegistry.Definitions().front().id;
 	const Vans::VansAttributeId powerId = attributeRegistry.Definitions()[1].id;
 
+	using BaseOp = Vans::VansEffectModifierOperation;
+	struct BaseCase
+	{
+		BaseOp operation;
+		double magnitude, instant, stacked;
+		bool ordered = false, invalid = false;
+	};
+	const BaseCase baseCases[] = {
+		{BaseOp::Add, 3.0, 106.0, 115.0},
+		{BaseOp::Multiply, 3.0, 600.0, 5400.0},
+		{BaseOp::Set, 3.0, 6.0, 9.0},
+		{BaseOp::Add, -200.0, 0.0, 0.0},
+		{BaseOp::Multiply, -200.0, 0.0, 24000000.0},
+		{BaseOp::Set, -200.0, 0.0, 0.0},
+		{BaseOp::Set, 0.0, 144.0, 2160.0, true},
+		{static_cast<BaseOp>(255), 3.0, 100.0, 100.0, false, true}
+	};
+	for (bool periodic : {false, true})
+		for (const auto& fixture : baseCases)
+		{
+			Vans::VansAttributeService baseAttributes(&attributeRegistry);
+			if (!baseAttributes.InitializeDefaults(error)) return false;
+			Vans::VansGameplayEffectService baseEffects(&baseAttributes, &tags, nullptr);
+			auto baseDefinition = std::make_shared<Vans::VansEffectDefinition>();
+			baseDefinition->name = "Effect.BaseOperationContract";
+			baseDefinition->id = Vans::VansMakeStableId<Vans::VansEffectIdTag>(baseDefinition->name);
+			baseDefinition->modifiers.push_back({powerId,
+				Vans::VansEffectModifierApplication::Base, BaseOp::Add, 1.0});
+			if (fixture.ordered)
+				baseDefinition->modifiers.insert(baseDefinition->modifiers.end(), {
+					{healthId, Vans::VansEffectModifierApplication::Base, BaseOp::Set, 10.0},
+					{healthId, Vans::VansEffectModifierApplication::Base, BaseOp::Add, 2.0},
+					{healthId, Vans::VansEffectModifierApplication::Base, BaseOp::Multiply, 3.0}});
+			else
+				baseDefinition->modifiers.push_back({healthId,
+					Vans::VansEffectModifierApplication::Base, fixture.operation, fixture.magnitude});
+			if (periodic)
+			{
+				baseDefinition->durationPolicy = Vans::VansEffectDurationPolicy::Duration;
+				baseDefinition->durationSeconds = 1.0;
+				baseDefinition->periodSeconds = 0.25;
+				baseDefinition->stackingPolicy = Vans::VansEffectStackingPolicy::AggregateByTarget;
+				baseDefinition->maximumStacks = 2;
+			}
+			Vans::VansEffectSpec baseSpec;
+			baseSpec.definition = baseDefinition;
+			baseSpec.source = 1;
+			baseSpec.level = 2.0;
+			const auto applied = baseEffects.Apply(baseSpec);
+			bool succeeded = bool(applied);
+			auto failure = applied.error;
+			std::string message = applied.message;
+			if (periodic)
+			{
+				baseSpec.level = 3.0;
+				if (!ExpectGAF(applied && baseEffects.Apply(baseSpec) &&
+					baseAttributes.Base(healthId) == 100.0 && baseAttributes.Base(powerId) == 4.0,
+					"Periodic base operation ran before its pulse")) return false;
+				const auto tick = baseEffects.Tick(0.25);
+				succeeded = bool(tick); failure = tick.error; message = tick.message;
+			}
+			if (!ExpectGAF(succeeded != fixture.invalid &&
+				baseAttributes.Base(healthId) == (periodic ? fixture.stacked : fixture.instant) &&
+				baseAttributes.Base(powerId) == (fixture.invalid ? 4.0 : periodic ? 9.0 : 6.0),
+				"Effect base operation, level, stack aggregation, ordering, clamp or rollback changed")) return false;
+			if (fixture.invalid && !ExpectGAF(failure == Vans::VansActionError::Execution &&
+				message == (periodic ? "Effect stack modifier references an unavailable Attribute" :
+					"Effect modifier references an unavailable Attribute") && baseEffects.ActiveCount() == 0,
+				"Invalid base operation changed its diagnostic or leaked an active Effect")) return false;
+			baseEffects.Clear();
+		}
+	std::cout << "EFFECT_BASE_OPERATION_PASS cases=16\n";
+
 	auto adapter = std::make_shared<ProbeCueAdapter>("Cue.Effect.Active");
 	Vans::VansGameplayCueRegistry cueRegistry;
 	if (!cueRegistry.Register(adapter, error) || !cueRegistry.Seal(false, error)) return false;
@@ -4978,7 +5051,7 @@ bool TestGAFDemoHallVehicleContract()
         Vans::VansTransformStore::Write(transformId,start);
         node.SwitchGraphSet("graph-set-vehicle");
         if (!ExpectGAF(node.GetActiveGraphSetId()=="graph-set-vehicle","Full Animator could not enter Vehicle GraphSet")) return false;
-        node.Play("SUV_Driving_Idle",VansGraphics::VansAnimationEvaluationPurpose::Gameplay);
+        node.Play("SUV_Driving_Idle",{VansGraphics::VansAnimationEvaluationPurpose::Gameplay, 0.0f});
         for (const char* direction : {"Enter","Exit"}) {
             const auto action=realHost->ActivateAction(Vans::VansMakeStableId<Vans::VansActionIdTag>(
                 std::string("Gameplay.DemoHall.Vehicle.")+direction),realContext);
@@ -5014,7 +5087,7 @@ bool TestGAFDemoHallVehicleContract()
                 const auto seatError=glm::length(targetHip-seat);
                 std::cout<<"Vehicle Survival pelvis error="<<seatError<<'\n';
                 if (!ExpectGAF(seatError<.15f,"Survival seat registration exceeds the bounded correction")) return false;
-                node.Play("SUV_Driving_Idle",VansGraphics::VansAnimationEvaluationPurpose::Gameplay);
+                node.Play("SUV_Driving_Idle",{VansGraphics::VansAnimationEvaluationPurpose::Gameplay, 0.0f});
                 const auto seatedRoot=Vans::VansTransformStore::Read(transformId);
                 for (int idleFrame=0;idleFrame<fps*10;++idleFrame)
                     node.Update({VansGraphics::VansAnimationEvaluationPurpose::Gameplay,1.0f/fps});
@@ -5059,7 +5132,7 @@ bool TestGAFDemoHallVehicleContract()
     survivalStart.m_Position=vectorFromJson(entrySamples.front()["root"]);
     survivalStart.m_Rotation={-90.f,entrySamples.front()["yawDegrees"].get<float>(),0.f};
     Vans::VansTransformStore::Write(transformId,survivalStart);
-    survivalNode.Play("SUV_Driving_Idle",VansGraphics::VansAnimationEvaluationPurpose::Gameplay);
+    survivalNode.Play("SUV_Driving_Idle",{VansGraphics::VansAnimationEvaluationPurpose::Gameplay, 0.0f});
     const auto survivalAction=realHost->ActivateAction(Vans::VansMakeStableId<Vans::VansActionIdTag>("Gameplay.DemoHall.Vehicle.Enter"),realContext);
     if (!ExpectGAF(static_cast<bool>(survivalAction),"Survival production vehicle entry did not activate")) return false;
     for (int frame=0;frame<360 && !realHost->ActiveActions().empty();++frame) {
@@ -5069,7 +5142,7 @@ bool TestGAFDemoHallVehicleContract()
     if (!ExpectGAF(realHost->ActiveActions().empty(),"Survival production vehicle entry did not finish")) return false;
     const auto seat=vectorFromJson(entrySamples.back()["pelvis"]);
     target->SetVector3("VehicleSeatPosition",seat);target->SetFloat("VehicleSeatedFit",1);
-    survivalNode.Play("SUV_Driving_Idle",VansGraphics::VansAnimationEvaluationPurpose::Gameplay);
+    survivalNode.Play("SUV_Driving_Idle",{VansGraphics::VansAnimationEvaluationPurpose::Gameplay, 0.0f});
     survivalNode.EnableRootMotion(false);
     auto seatedRoot=Vans::VansTransformStore::Read(transformId);
     const int survivalPelvis=survival.FindBoneIndex("pelvis");
@@ -5235,7 +5308,7 @@ bool TestGAFDemoHallVehicleContract()
     target->SetFloat("VehicleSteeringGrip",0);target->SetFloat("VehicleSeatedFit",0);
     for (const auto& phase:std::vector<std::string>{"Enter","Exit"}) {
         if (phase=="Exit") {
-            survivalNode.Play("SUV_Driving_Idle",VansGraphics::VansAnimationEvaluationPurpose::Gameplay);
+            survivalNode.Play("SUV_Driving_Idle",{VansGraphics::VansAnimationEvaluationPurpose::Gameplay, 0.0f});
         }
         const auto handle=realHost->ActivateAction(Vans::VansMakeStableId<Vans::VansActionIdTag>("Gameplay.DemoHall.Vehicle."+phase),realContext);
         if (!ExpectGAF(static_cast<bool>(handle),"Survival complete cycle action did not activate")) return false;
@@ -5262,7 +5335,7 @@ bool TestGAFDemoHallVehicleContract()
     target->SetFloat("VehicleSteeringGrip",1);target->SetFloat("VehiclePedalGrip",1);
     target->SetFloat("VehicleExteriorGrip",0);target->SetFloat("VehicleInteriorGrip",0);
     setSteeringTargets(glm::mat4(1));
-    survivalNode.Play("SUV_Driving_Idle",VansGraphics::VansAnimationEvaluationPurpose::Gameplay);
+    survivalNode.Play("SUV_Driving_Idle",{VansGraphics::VansAnimationEvaluationPurpose::Gameplay, 0.0f});
     nlohmann::ordered_json drivingSequence=nlohmann::ordered_json::array({capturePose("Driving",0,0)});
     for (int frame=1;frame<=300;++frame) {
         survivalNode.Update({VansGraphics::VansAnimationEvaluationPurpose::Gameplay,1.f/60});
@@ -5277,7 +5350,7 @@ bool TestGAFDemoHallVehicleContract()
     sourceTarget->SetFloat("VehicleSeatedFit",1);sourceTarget->SetVector3("VehicleSeatPosition",seat);
     auto sourceInput=sourceTarget->GetAnimationExternalInput();sourceInput.targets=target->GetAnimationExternalInput().targets;
     sourceTarget->SetAnimationExternalInput(std::move(sourceInput));node.EnableRootMotion(false);
-    node.Play("SUV_Driving_Idle",VansGraphics::VansAnimationEvaluationPurpose::Gameplay);
+    node.Play("SUV_Driving_Idle",{VansGraphics::VansAnimationEvaluationPurpose::Gameplay, 0.0f});
     const auto sourceFinal=node.GetFinalPoseView();const auto sourceOwner=Vans::VansTransformStore::Read(transformId).GetModelMatrix();
     for (const auto& contact:std::vector<std::pair<std::string,glm::vec3>>{
         {"pelvis",seat},{"hand_l",vehicleTargets[0].second},{"hand_r",vehicleTargets[1].second},
@@ -7523,9 +7596,9 @@ bool TestDemoHallCharacterFacingContract()
             const auto& rotation=transform->at("data").at("rotation");
             Vans::VansSceneAuthoringEntityProjection projection;
             if(!Vans::VansSceneRuntimeProjection::ProjectAuthoringEntity(Vans::DecodeSerializedValueJson(entity),projection) ||
-                !projection.transform || !projection.transform->rotationDegrees)
+                !projection.transform || !projection.transform->rotation)
                 return ExpectGAF(false,"Actual scene character rotation did not project");
-            const auto degrees=*projection.transform->rotationDegrees;
+            const auto q=*projection.transform->rotation;
             Vans::VansSceneContentBuildPlan runtimePlan;
             if(!Vans::VansSceneRuntimeProjection::BuildRuntimeSceneEntityPlan(
                 Vans::VansSerializedValue::Array({Vans::DecodeSerializedValueJson(entity)}),project.string(),
@@ -7533,9 +7606,12 @@ bool TestDemoHallCharacterFacingContract()
                 return ExpectGAF(false,error.empty()?"Actual runtime character did not project":error.c_str());
             if(!runtimePlan.objects.objects.front().transform)return ExpectGAF(false,"Runtime character transform is missing");
             const auto runtimeDegrees=runtimePlan.objects.objects.front().transform->rotation;
-            for(int axis=0;axis<3;++axis)
-                if(!ExpectGAF(std::abs(runtimeDegrees[axis]-degrees[axis])<1.e-5f,
+            const auto editorRotation=glm::mat4_cast(glm::quat(q[3],q[0],q[1],q[2]));
+            const auto runtimeRotation=glm::mat4_cast(glm::quat(glm::radians(glm::vec3(runtimeDegrees[0],runtimeDegrees[1],runtimeDegrees[2]))));
+            for(int column=0;column<3;++column)for(int row=0;row<3;++row)
+                if(!ExpectGAF(std::abs(editorRotation[column][row]-runtimeRotation[column][row])<1.e-6f,
                     "Editor and runtime character heading projection differ"))return false;
+            const auto degrees=runtimeDegrees;
             Vans::VansTransform initial;initial.m_Position=glm::vec3(0);initial.m_Scale=glm::vec3(1);
             initial.m_Rotation={degrees[0],degrees[1],degrees[2]};
             const auto authored=glm::mat4_cast(glm::normalize(glm::quat(rotation[3].get<float>(),rotation[0].get<float>(),rotation[1].get<float>(),rotation[2].get<float>())));

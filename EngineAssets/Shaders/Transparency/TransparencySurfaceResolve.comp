@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../Common/CameraData.glsl"
+#include "../Atmosphere/AtmosphereCommon.glsl"
+#include "../Atmosphere/AtmosphereViewCommon.glsl"
+#include "../Atmosphere/AtmosphereMediaComposition.glsl"
+#include "TransparencySurfaceResolve.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(rgba16f, set=1, binding=0) uniform readonly image2D transparencySceneColor;
+layout(push_constant) uniform TransparencyResolveConstants { VansTransparencyResolveParamsGPU resolveRegion; };
+
+#include "TransparencySurfaceMedia.glsl"
+#include "TransparencyHairResolve.glsl"
+#include "TransparencySurfaceEvaluation.glsl"
+void main()
+{
+    if (gl_GlobalInvocationID.x >= resolveRegion.width || gl_GlobalInvocationID.y >= resolveRegion.height) return;
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy + uvec2(resolveRegion.x, resolveRegion.y));
+    if (any(greaterThanEqual(pixel, imageSize(transparencySceneColor)))) return;
+    vec2 uv = (vec2(pixel)+0.5)/vec2(transparencyFrame.width, transparencyFrame.height);
+    bool writeColor;
+    TransparencyResolveSurfacePixel(uvec2(pixel), uv, imageLoad(transparencySceneColor, pixel), writeColor,resolveRegion.phase,resolveRegion.querySource,resolveRegion.resolveStateOffsetWords);
+}

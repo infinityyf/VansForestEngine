@@ -1,4 +1,5 @@
 #include "VansSceneProjectResourceBuilder.h"
+#include "../VansGBufferLayout.h"
 
 #include "../VansGraphicsDevice.h"
 #include "../VansShaderManager.h"
@@ -8,6 +9,7 @@
 #include "../../Util/VansLog.h"
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/VansDerivedArtifactLayout.h"
+#include "../../MaterialCore/VansDefaultMaterialTexture.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 
 #include <algorithm>
@@ -350,7 +352,7 @@ bool VansSceneProjectResourceBuilder::RegisterShaders(VansScene& scene,
         entry.colorAttachmentCount = shaderRequest.colorAttachmentCount;
         entry.colorAttachmentBlends = shaderRequest.colorAttachmentBlends;
         if (entry.colorAttachmentCount < 0 && shaderRequest.renderPath == "deferredSurface")
-            entry.colorAttachmentCount = 5;
+            entry.colorAttachmentCount = VansGBufferColorAttachmentCount;
         entry.polygonMode = ParsePolygonMode(shaderRequest.polygonMode, VK_POLYGON_MODE_FILL);
         entry.frontFace = ParseFrontFace(shaderRequest.frontFace, VK_FRONT_FACE_COUNTER_CLOCKWISE);
         entry.primitiveTopology = ParsePrimitiveTopology(shaderRequest.primitiveTopology, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
@@ -511,23 +513,11 @@ void VansSceneProjectResourceBuilder::ImportDefaultTexture(
 {
     VansTexture* defaultMetalTexture = new VansTexture();
     defaultMetalTexture->m_TextureType = TEXTURE_2D;
-    std::uint8_t pixel[4] = { 255, 255, 255, 255 };
-    if (name == "defaultMetal")
-    {
-        pixel[0] = 0;
-        pixel[1] = 0;
-        pixel[2] = 0;
-    }
-    else if (name == "defaultNormal")
-    {
-        pixel[0] = 128;
-        pixel[1] = 128;
-        pixel[2] = 255;
-    }
+    const auto pixel=Vans::DefaultMaterialTexturePixel(name);
     defaultMetalTexture->LoadFromMemory(
 		vkDevice.GetCommandBuffer(),
-        pixel,
-        sizeof(pixel),
+        pixel.data(),
+        pixel.size(),
         1,
         1,
         isSRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,

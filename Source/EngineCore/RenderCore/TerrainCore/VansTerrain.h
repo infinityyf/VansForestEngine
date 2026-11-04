@@ -53,14 +53,15 @@ namespace VansGraphics
         float padding;
     };
 
-    struct alignas(16) TerrainHeightDetailParamsGPU
+    struct alignas(16) TerrainMaterialParamsGPU
     {
         float heightDetailStrength = 0.03f;
         float fadeStart = 0.7f;
-        float padding[2]{};
+        float ambientOcclusionFloor = 0.0f;
+        float padding = 0.0f;
     };
 
-    static_assert(sizeof(TerrainHeightDetailParamsGPU) == 16, "Terrain height detail UBO must match std140");
+    static_assert(sizeof(TerrainMaterialParamsGPU) == 16, "Terrain material UBO must match std140");
 
     struct TerrainInstanceData
     {
@@ -94,14 +95,17 @@ namespace VansGraphics
         ~VansTerrain();
 
         void Init(VansVKDevice* device, const TerrainConfig& config);
-        void Update(const glm::vec3& cameraPosition, const glm::mat4& viewProjection);
-        void UpdateInteraction(const Vans::VansTerrainInteraction& input);
+        // The backend must retire this slot before any terrain CPU uploads.
+        void Update(uint32_t frameSlot, const glm::vec3& cameraPosition, const glm::mat4& viewProjection);
+        void UpdateInteraction(uint32_t frameSlot, const Vans::VansTerrainInteraction& input);
         const std::vector<VansSubmitResourceAccess>& InteractionReadResources() const { return m_InteractionReads; }
 
         void Draw(VansVKCommandBuffer& cmd, GlobalStateData& globalState,
             std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets);
         void DrawShadow(VansVKCommandBuffer& cmd, GlobalStateData& globalState,
             std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets);
+        void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,const glm::mat4& viewProjection,const glm::mat4& tileViewProjection,
+            std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets);
         bool RecordRegionUpload(
             VansVKCommandBuffer& cmd,
             std::uint32_t textureIndex,
@@ -141,6 +145,7 @@ namespace VansGraphics
         float GetHeightDetailStrength() const { return m_HeightDetailStrength; }
         float GetHeightDetailFadeStart() const { return m_HeightDetailFadeStart; }
 
+        void SetAmbientOcclusionFloor(float value);
         void SetHeightDetailEnabled(bool value);
         void SetHeightDetailStrength(float value);
         void SetHeightDetailFadeStart(float value);
@@ -153,13 +158,25 @@ namespace VansGraphics
         std::vector<VkDescriptorSet> m_DescriptorSets;
 
     private:
+        struct TerrainFrameResources
+        {
+            VansVKBuffer instances;
+            VansVKBuffer tessellationParams;
+            VansVKBuffer materialParams;
+            VansVKBuffer interactionParams;
+            uint32_t instanceCapacity = 0;
+            uint32_t farCount = 0;
+            uint32_t nearCount = 0;
+            uint32_t shadowOffset = 0;
+            uint32_t shadowCount = 0;
+        };
+
         void ValidateConfig(const TerrainConfig& config) const;
         void ConfigureLodSelector();
         void BuildPatchMesh();
-        void EnsureInstanceBufferCapacity(uint32_t requiredCapacity);
+        void EnsureInstanceBufferCapacity(TerrainFrameResources& frame, uint32_t requiredCapacity);
         TerrainInstanceData BuildInstanceData(const TerrainLodPatch& patch) const;
-        void UpdateTessellationUBO();
-        void UpdateHeightDetailUBO();
+        void UpdateFrameParameters(TerrainFrameResources& frame);
 
         VansVKDevice* m_Device = nullptr;
         Vans::VansAssetGuid m_AssetGuid;
@@ -174,9 +191,8 @@ namespace VansGraphics
         uint32_t m_LayerCount = 0;
 
         VansVKBuffer m_ParamsUBO;
-        VansVKBuffer m_TessParamsUBO;
-        VansVKBuffer m_HeightDetailUBO;
-        std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_InteractionUBOs;
+        std::array<TerrainFrameResources, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameResources;
+        uint32_t m_PreparedFrameSlot = 0;
         std::vector<VansSubmitResourceAccess> m_InteractionReads;
         float m_InteractionHeightPadding = 0.0f;
         std::string m_InteractionError;
@@ -189,17 +205,11 @@ namespace VansGraphics
         VansGraphicsShader* m_TerrainShadowShader = nullptr;
         VansGraphicsShader* m_TerrainTessShader = nullptr;
 
-        VansVKBuffer m_InstanceBuffer;
         std::vector<TerrainInstanceData> m_InstanceDataCPU;
         std::vector<TerrainInstanceData> m_FarInstanceScratch;
         std::vector<TerrainInstanceData> m_NearInstanceScratch;
         std::vector<TerrainInstanceData> m_ShadowInstanceScratch;
         std::vector<TerrainLodPatch> m_SelectedPatches;
-        uint32_t m_InstanceBufferCapacity = 0;
-        uint32_t m_FarInstanceCount = 0;
-        uint32_t m_NearInstanceCount = 0;
-        uint32_t m_ShadowInstanceOffset = 0;
-        uint32_t m_ShadowInstanceCount = 0;
 
         VansTerrainLodSelector m_LodSelector;
         float m_TerrainSize = 1024.0f;
@@ -217,6 +227,7 @@ namespace VansGraphics
         bool m_EnableHeightDetail = true;
         float m_HeightDetailStrength = 0.03f;
         float m_HeightDetailFadeStart = 0.7f;
+        float m_AmbientOcclusionFloor = 0.0f;
         Vans::VansTerrainWetSurfaceSettings m_WetSurface;
         Vans::VansTerrainPuddleSettings m_Puddle;
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../AssetCore/Serialization/VansSerializedValue.h"
-#include "../EngineAPILayer/Public/EngineDTOs.h"
+#include "../EngineAPILayer/Public/AssetTypes.h"
 
 #include <cstddef>
 #include <string>

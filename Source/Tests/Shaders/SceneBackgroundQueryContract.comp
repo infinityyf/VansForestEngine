@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Common/SceneBackgroundQuery.glsl"
+layout(local_size_x=64) in;
+struct Input { vec4 source;vec4 queryT;vec4 prefixS;vec4 prefixT;vec4 uv;vec4 environment; };
+layout(std430,set=0,binding=0) readonly buffer Inputs { Input inputs[]; };
+struct Output { vec4 background;vec4 composed; };
+layout(std430,set=0,binding=1) writeonly buffer Outputs { Output outputs[]; };
+layout(set=0,binding=2) uniform sampler2D backgroundColor;
+layout(push_constant) uniform Constants { uint count; };
+void main()
+{
+    uint i=gl_GlobalInvocationID.x;if(i>=count)return;
+    Input q=inputs[i];
+    vec3 B=SceneBackgroundQueryRadiance(backgroundColor,q.uv.xy,0.0,q.environment.rgb,
+        q.prefixS.rgb,q.prefixT.rgb,q.uv.w>0.0);
+    vec3 C=SceneBackgroundQuerySurface(q.source.rgb,q.queryT.rgb,q.source.w,B,q.prefixS.rgb,q.prefixT.rgb);
+    outputs[i].background=vec4(B,1.0);
+    outputs[i].composed=vec4(C+(1.0-q.source.w)*B,1.0);
+}

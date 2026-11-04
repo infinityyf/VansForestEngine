@@ -1,4 +1,6 @@
+#include "../VansEditorWidgets.h"
 #include "VansMotionMatchingDebugWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IMotionMatchingEditorAPI.h"
@@ -58,7 +60,7 @@ namespace VansGraphics
 		ImGui::Checkbox("Labels", &s_ShowLabels);
 		ImGui::EndDisabled();
 
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		const auto snapshot = motionMatchingAPI.GetMotionMatchingDebugSnapshot();
 		if (!snapshot.available)
 		{
@@ -180,7 +182,7 @@ namespace VansGraphics
 			if (ImGui::TreeNode("Top Candidates"))
 			{
 				if (ImGui::BeginTable("MMCandidates", 7,
-					ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+					(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
 				{
 					ImGui::TableSetupColumn("Clip");
 					ImGui::TableSetupColumn("Time");

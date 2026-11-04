@@ -60,7 +60,6 @@ namespace VansEngine
 class VansAudioManager;
 class VansAudioNode;
 class VansCharacterControllerNode;
-class VansClothNode;
 class VansPhysicsNode;
 class VansPhysicsVehicle;
 }
@@ -134,7 +133,6 @@ public:
 	// 该实体直接来源的模型资产。普通 ModelRenderer 与 MultiMeshRoot
 	// 都在场景构建时写入，工具不需要反查渲染节点或子实体。
 	std::string m_ModelAssetGuid;
-	std::vector<VansScriptComponent*> m_Components;
 	std::uint32_t m_TransformID = 0;
 	bool m_OwnsTransform = false;
 	bool m_Active = true;
@@ -142,6 +140,11 @@ public:
 	void SetActive(bool active);
 	bool IsActive() const { return m_Active; }
 	void AddComponent(VansScriptComponent* comp);
+    bool RemoveComponent(VansScriptComponent* comp);
+    const std::vector<VansScriptComponent*>& GetComponents() const { return m_Components; }
+    // Scene 拥有此对象，且其成员关系版本在对象销毁后才退役；只在 Main 访问。
+    void BindComponentMembershipRevision(std::uint64_t& revision) { m_ComponentMembershipRevision=&revision; }
+
 	std::uint32_t ReleaseOwnedTransform();
 
 	template<typename T>
@@ -156,6 +159,9 @@ public:
 	}
 
 	~VansScriptObject();
+private:
+    std::vector<VansScriptComponent*> m_Components;
+    std::uint64_t* m_ComponentMembershipRevision=nullptr;
 };
 
 class VansScriptRenderComponent : public VansScriptComponent
@@ -193,15 +199,7 @@ protected:
 	void OnDisable() override;
 };
 
-class VansScriptClothComponent : public VansScriptComponent
-{
-public:
-	VansEngine::VansClothNode* m_ClothNode = nullptr;
-	std::string m_ProfileAssetGuid;
-protected:
-	void OnEnable() override;
-	void OnDisable() override;
-};
+class VansScriptClothComponent : public VansScriptComponent {};
 
 class VansScriptVehicleComponent : public VansScriptComponent
 {
@@ -575,6 +573,7 @@ private:
 		float impulse);
 	void AssertLuaThread() const;
 	void RegisterLuaBindings();
+	void RegisterLuaAudioBindings();
 	void InstallLuaSearchPath();
 	void RefreshActiveProjectRoot();
 

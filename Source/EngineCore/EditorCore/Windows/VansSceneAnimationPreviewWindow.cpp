@@ -1,4 +1,8 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorConfiguration.h"
+#include "../VansEditorWidgets.h"
 #include "VansSceneAnimationPreviewWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../Animation/VansAnimationRigSaveService.h"
 #include "../VansEditorWindow.h"
@@ -16,6 +20,7 @@
 #include <ImGuizmo.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -32,12 +37,8 @@ namespace VansGraphics
 			glm::mat4 matrix(1.0f);
 			matrix = glm::translate(matrix, glm::vec3(
 				transform.position.x, transform.position.y, transform.position.z));
-			matrix = glm::rotate(matrix, glm::radians(transform.rotationDegrees.z),
-				glm::vec3(0.0f, 0.0f, 1.0f));
-			matrix = glm::rotate(matrix, glm::radians(transform.rotationDegrees.y),
-				glm::vec3(0.0f, 1.0f, 0.0f));
-			matrix = glm::rotate(matrix, glm::radians(transform.rotationDegrees.x),
-				glm::vec3(1.0f, 0.0f, 0.0f));
+            const auto& q=transform.rotation;
+            matrix*=glm::mat4_cast(glm::quat(q.w,q.x,q.y,q.z));
 			return glm::scale(matrix, glm::vec3(
 				transform.scale.x, transform.scale.y, transform.scale.z));
 		}
@@ -51,7 +52,7 @@ namespace VansGraphics
 					&& std::isfinite(value.z);
 			};
 			return transform.available && finite(transform.position)
-				&& finite(transform.rotationDegrees) && finite(transform.scale);
+                && Vans::EditorAPI::IsUnitQuaternion(transform.rotation) && finite(transform.scale);
 		}
 
 		bool EditTransform(
@@ -61,19 +62,23 @@ namespace VansGraphics
 			ImGui::PushID(id);
 			float position[3] = {
 				transform.position.x, transform.position.y, transform.position.z };
-			float rotation[3] = {
-				transform.rotationDegrees.x, transform.rotationDegrees.y,
-				transform.rotationDegrees.z };
+            const auto& q=transform.rotation;
+            const auto degrees=glm::degrees(glm::eulerAngles(glm::quat(q.w,q.x,q.y,q.z)));
+            float rotation[3]={degrees.x,degrees.y,degrees.z};
 			float scale[3] = { transform.scale.x, transform.scale.y, transform.scale.z };
 			bool changed = ImGui::DragFloat3("Position", position, 0.005f, 0.0f, 0.0f, "%.4f");
-			changed = ImGui::DragFloat3("Rotation", rotation, 0.25f, 0.0f, 0.0f,
-				"%.2f deg") || changed;
+            const bool rotationChanged=ImGui::DragFloat3("Rotation",rotation,.25f,0,0,"%.2f deg");
+            changed=rotationChanged || changed;
 			changed = ImGui::DragFloat3("Scale", scale, 0.005f, 0.001f, 1000.0f,
 				"%.4f") || changed;
 			if (changed)
 			{
 				transform.position = { position[0], position[1], position[2] };
-				transform.rotationDegrees = { rotation[0], rotation[1], rotation[2] };
+                if(rotationChanged)
+                {
+                    const auto value=glm::quat(glm::radians(glm::vec3(rotation[0],rotation[1],rotation[2])));
+                    transform.rotation={value.x,value.y,value.z,value.w};
+                }
 				transform.scale = { scale[0], scale[1], scale[2] };
 			}
 			ImGui::PopID();
@@ -369,7 +374,7 @@ namespace VansGraphics
 	void VansSceneAnimationPreviewWindow::DrawParameters(
 		Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI)
 	{
-		if (!m_AnimatorDocument || !ImGui::CollapsingHeader("Parameters",
+		if (!m_AnimatorDocument || !VansEditorWidgets::SectionHeader("Parameters",
 			ImGuiTreeNodeFlags_DefaultOpen))
 			return;
 		for (const auto& parameter : m_AnimatorDocument->parameters)
@@ -435,7 +440,7 @@ namespace VansGraphics
 	{
 		if (!m_AnimatorDocument)
 			return;
-		if (ImGui::CollapsingHeader("Graph Sets & Slots", ImGuiTreeNodeFlags_DefaultOpen))
+		if (VansEditorWidgets::SectionHeader("Graph Sets & Slots", ImGuiTreeNodeFlags_DefaultOpen))
 		{
 			const auto graphSet = std::find_if(
 				m_AnimatorDocument->graphSets.begin(), m_AnimatorDocument->graphSets.end(),
@@ -498,7 +503,7 @@ namespace VansGraphics
 			[&](const auto& socket) { return socket.guid == m_SelectedSocketGuid; });
 		if (found == m_RigSnapshot.sockets.end())
 			return;
-		ImGui::SeparatorText("Socket Transform");
+		VansEditorWidgets::GroupHeader("Socket Transform");
 		ImGui::Text("%s", found->name.c_str());
 		int space = m_SocketEditSpace == Vans::EditorAPI::RuntimeTransformSpace::World ? 1 : 0;
 		if (ImGui::Combo("Edit Space##Socket", &space, "Local (Bone)\0World\0"))
@@ -578,13 +583,13 @@ namespace VansGraphics
 	void VansSceneAnimationPreviewWindow::DrawSceneHandleControls()
 	{
 		ImGui::PushID("PreviewSceneHandle");
-		if (ImGui::RadioButton("Move (T)", m_GizmoOperation == GizmoOperation::Translate))
+		if (VansEditorWidgets::ModeButton("Move (T)", m_GizmoOperation == GizmoOperation::Translate))
 			m_GizmoOperation = GizmoOperation::Translate;
 		ImGui::SameLine();
-		if (ImGui::RadioButton("Rotate (R)", m_GizmoOperation == GizmoOperation::Rotate))
+		if (VansEditorWidgets::ModeButton("Rotate (R)", m_GizmoOperation == GizmoOperation::Rotate))
 			m_GizmoOperation = GizmoOperation::Rotate;
 		ImGui::SameLine();
-		if (ImGui::RadioButton("Scale (S)", m_GizmoOperation == GizmoOperation::Scale))
+		if (VansEditorWidgets::ModeButton("Scale (S)", m_GizmoOperation == GizmoOperation::Scale))
 			m_GizmoOperation = GizmoOperation::Scale;
 		ImGui::Checkbox("World Handle Axes", &m_GizmoWorldSpace);
 		ImGui::PopID();
@@ -596,7 +601,7 @@ namespace VansGraphics
 		Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI = editorAPI;
 		if (showPose)
 		{
-			ImGui::SeparatorText("Preview Object Transform");
+			VansEditorWidgets::GroupHeader("Preview Object Transform");
 			if (!DrawAttachmentPoseEditor(previewAPI)) return;
 		}
 		const auto found = std::find_if(m_RigSnapshot.attachments.begin(), m_RigSnapshot.attachments.end(),
@@ -734,7 +739,7 @@ namespace VansGraphics
 	}
 
 	void VansSceneAnimationPreviewWindow::DrawSocketAndAttachmentEditor(
-		Vans::EditorAPI::IEngineEditorAPI& editorAPI, bool inlineAnchorVisible)
+		Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 	{
 		Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI = editorAPI;
 		if (!m_RigSnapshot.available)
@@ -742,16 +747,16 @@ namespace VansGraphics
 			ImGui::TextDisabled("%s", m_RigSnapshot.diagnostic.c_str());
 			return;
 		}
-		ImGui::SeparatorText("Sockets & Preview Objects");
+		VansEditorWidgets::GroupHeader("Sockets & Preview Objects");
 		ImGui::TextDisabled("Rig: %s", m_RigSnapshot.rigAssetPath.c_str());
 		if (m_RigSnapshot.retargetEnabled)
 		{
-			ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f),
+			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info),
 				"Auto Retarget: Source Animator -> Scene Target Skeleton");
 			ImGui::TextDisabled("Profile: %s", m_RigSnapshot.retargetProfilePath.c_str());
 		}
 		if (ImGui::BeginTable("PreviewSocketLists", 2,
-			ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable))
+			(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_Resizable))
 		{
 			ImGui::TableSetupColumn("Sockets");
 			ImGui::TableSetupColumn("Temporary Bindings");
@@ -945,17 +950,9 @@ namespace VansGraphics
 			DrawSceneHandleControls();
 		}
 		else if (m_TransformTarget == TransformTarget::Attachment)
-			DrawAttachmentTransform(editorAPI, !inlineAnchorVisible);
+			DrawAttachmentTransform(editorAPI, true);
 
-		const bool dirty = m_RigSnapshot.rigRevision > 0;
-		ImGui::BeginDisabled(!dirty);
-		if (ImGui::Button("Save Rig Changes"))
-			SaveRigChanges(editorAPI, "Animation Rig changes saved");
-		ImGui::EndDisabled();
-		ImGui::SameLine();
-		ImGui::TextColored(dirty ? ImVec4(1.0f, 0.7f, 0.3f, 1.0f)
-			: ImVec4(0.5f, 1.0f, 0.5f, 1.0f),
-			"Rig %s", dirty ? "Modified" : "Saved");
+
 	}
 
 	void VansSceneAnimationPreviewWindow::ShowWindow(
@@ -971,7 +968,8 @@ namespace VansGraphics
 			StopPreview();
 			return;
 		}
-		ImGui::SetNextWindowSize(ImVec2(560.0f, 760.0f), ImGuiCond_FirstUseEver);
+		const auto& metrics = VansEditorTheme::Metrics();
+		ImGui::SetNextWindowSize(ImVec2(metrics.animationPreviewSize[0], metrics.animationPreviewSize[1]), ImGuiCond_FirstUseEver);
 		if (!ImGui::Begin("Scene Animation Preview", &m_IsOpen))
 		{
 			ImGui::End();
@@ -1070,17 +1068,31 @@ namespace VansGraphics
 				DrawSessionControls(previewAPI);
 				if (m_SessionId != 0)
 				{
-					DrawParameters(previewAPI);
-					DrawGraphSetsAndSlots(previewAPI);
-					const bool inlineAnchorVisible = DrawTransformIKEditor(editorAPI);
-					DrawSocketAndAttachmentEditor(editorAPI, inlineAnchorVisible);
+					// 顶部播放与底部历史常驻；Tab 只切换详情绘制，Tick 仍在原帧点。
+					const float footer = ImGui::GetFrameHeightWithSpacing() *
+						(ImGui::GetContentRegionAvail().x < metrics.bindingColumnsMinimum ? 11.0f : 7.0f);
+					ImGui::BeginChild("PreviewTaskContent", ImVec2(0, std::max(100.0f, ImGui::GetContentRegionAvail().y - footer)));
+					if (ImGui::BeginTabBar("PreviewTasks"))
+					{
+						if (ImGui::BeginTabItem("Playback & Parameters"))
+						{ DrawParameters(previewAPI); DrawGraphSetsAndSlots(previewAPI); ImGui::EndTabItem(); }
+						if (ImGui::BeginTabItem("IK Bindings"))
+						{ DrawTransformIKEditor(editorAPI); ImGui::EndTabItem(); }
+						if (ImGui::BeginTabItem("Rig Constraints"))
+						{ DrawRigConstraintEditor(editorAPI); DrawIKGraphEditor(editorAPI); ImGui::EndTabItem(); }
+						if (ImGui::BeginTabItem("Sockets & Attachments"))
+						{ DrawSocketAndAttachmentEditor(editorAPI); ImGui::EndTabItem(); }
+						ImGui::EndTabBar();
+					}
+					ImGui::EndChild();
+					DrawPreviewHistory(editorAPI);
 				}
 			}
 		}
 		if (!m_Message.empty())
 			ImGui::TextWrapped("%s", m_Message.c_str());
 		if (m_SessionId != 0 && !m_Snapshot.diagnostic.empty())
-			ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s",
+			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s",
 				m_Snapshot.diagnostic.c_str());
 		ImGui::End();
 	}
@@ -1156,9 +1168,13 @@ namespace VansGraphics
 			glm::value_ptr(matrix), position, rotation, scale);
 		auto edited = *worldTransform;
 		edited.space = Vans::EditorAPI::RuntimeTransformSpace::World;
-		edited.position = { position[0], position[1], position[2] };
-		edited.rotationDegrees = { rotation[0], rotation[1], rotation[2] };
-		edited.scale = { scale[0], scale[1], scale[2] };
+        if(m_GizmoOperation==GizmoOperation::Translate)edited.position={position[0],position[1],position[2]};
+        if(m_GizmoOperation==GizmoOperation::Rotate)
+        {
+            const auto q=glm::quat(glm::radians(glm::vec3(rotation[0],rotation[1],rotation[2])));
+            edited.rotation={q.x,q.y,q.z,q.w};
+        }
+        if(m_GizmoOperation==GizmoOperation::Scale)edited.scale={scale[0],scale[1],scale[2]};
 		if (m_TransformTarget == TransformTarget::Socket)
 		{
 			Vans::EditorAPI::AnimationPreviewRigSocketTransformRequest request;

@@ -79,7 +79,7 @@ bool VansVolumetricCloudSystem::CreateViewResources()
 		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
 		return false;
 	if (!m_Depth.CreateVulkanImage(device, { m_CloudWidth, m_CloudHeight, 1 },
-		VK_FORMAT_R32G32_SFLOAT, 1, 1, VK_IMAGE_TYPE_2D,
+		VK_FORMAT_R32G32B32A32_SFLOAT, 1, 1, VK_IMAGE_TYPE_2D,
 		CloudImageUsage, VK_SAMPLE_COUNT_1_BIT, false, false, true,
 		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
 		return false;
@@ -376,6 +376,21 @@ void VansVolumetricCloudSystem::BindGlobalDescriptors(VkDescriptorSet globalSet,
 	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_CLOUD_OPTICAL_DEPTH,
 		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { GetOpticalDepthDescriptor() });
 	descriptors->CommitDescriptorUpdates();
+}
+
+VansVolumetricCloudSystem::SamplingResources
+VansVolumetricCloudSystem::GetSamplingResources(std::uint32_t slot)
+{
+	if (!m_Initialized || slot >= m_ParamsBuffers.size() || !m_MainNoise || !m_DetailNoise)
+		return {};
+	return {
+		{m_ParamsBuffers[slot].GetNativeBuffer(), 0, sizeof(VansVolumetricCloudRuntimeParamsGPU)},
+		{m_MainNoise->GetImage().GetSampler(), m_MainNoise->GetImage().GetImageView(),
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+		{m_DetailNoise->GetImage().GetSampler(), m_DetailNoise->GetImage().GetImageView(),
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {{m_MainNoise->GetImage().GetImage(),m_DetailNoise->GetImage().GetImage()}}
+	};
 }
 
 VkDescriptorImageInfo VansVolumetricCloudSystem::GetShadowDescriptor()

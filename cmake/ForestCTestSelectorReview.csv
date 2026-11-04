@@ -1,0 +1,145 @@
+selector,classification,reason
+--animation-dependency-plan-gpu,gpu-required,Requires Debug Vulkan validation and an explicit project with two independent skeletons; checks live same-frame target poses and execution-plan invalidation on binding and hierarchy changes without editing assets
+--cloth-source-physics,workspace-assets,Requires an explicit project native mesh import reports placement JSON and fresh evidence directory; runs real source cloth particles with shared weather wind and records physics and worker traces without Vulkan
+--tree-wind-gpu,gpu-required,Requires a wind-baked GLB leaf part and Vulkan; validated in Debug with explicit validation layer; optional fresh artifact directory records wind-speed trajectories slow-frame equivalence and GPU timestamps
+--vegetation-wind-assets,workspace-assets,Requires an explicit directory of wind-baked GLB sources; writes isolated ValidationCache beside that input directory while checking hierarchy vertex remapping and LOD stream preservation
+--gi-receiver-motion-editor,gpu-required,Requires an explicit project and camera replay JSON with output directory; optional runtime windKeys and display-only captures do not save source authoring
+--hair-physics-follow,gpu-required,Requires Debug Vulkan validation plus explicit project scene and artifact paths; exercises Survival bone attachments collision wind stance and teleport in a simple Editor scene
+--hair-physics-editor,gpu-required,Requires Debug Vulkan validation and explicit project path; exercises Hair authoring preview save reopen and runtime component lifecycle
+--animation-scene-preview-gpu,gpu-required,Requires Debug Vulkan validation and explicit read-only project; loads actual scene and tests EngineAPI preview creation definition replacement rejection and restoration
+--animation-cloth-gpu,gpu-required,Requires Debug Vulkan validation and an explicit read-only project path for Scene GAF configuration; checks real NvCloth assembly simulation controller rollback GPU upload readback and unload
+--shader-stage-sharing,gpu-required,Requires Vulkan validation and glslang for registered stages hot reload and source-free cooked loading
+--leon-survival,workspace-assets,Requires verified DemoHall Leon clips and independent Survival Animator
+--leon-controller,workspace-assets,Executes production DemoHall Leon Lua with deterministic service ports
+--navigation-dustv3,workspace-assets,Requires the configured DustV3 ground asset and exports bounded native navigation coverage for project acceptance
+--cloth-authoring-preview,focused-manual,Seven-slot Cloth editing and explicit save contract already included in the stable authoring-codecs suite
+--cloth-lighting-gpu,gpu-required,Requires Vulkan and explicit Cloth reference input directory and output report path
+--cloth-material-live-edit-gpu,gpu-required,Requires Vulkan plus an existing read-only project path and output report path
+--cloth-material-source,workspace-assets,Requires an explicit existing canonical Cloth material source path
+--als-native-direction,focused-manual,Requires AnimationV2Project native ALS assets and verifies 24 direction transitions plus sprint reachability
+--animation-authoring-boundary,focused-manual,Focused authoring boundary probe retained outside the stable default suite
+--animation-clip-memory-asset,focused-manual,Focused animation memory probe retained outside the stable default suite
+--animation-editor-preview,interactive-render,Requires editor preview and render lifecycle setup
+--animation-graph-sets,focused-manual,Focused animation graph probe retained outside the stable default suite
+--animation-graph-sets-integration,workspace-assets,Requires animation integration assets
+--animation-layer-root-frame,focused-manual,Focused animation layer probe retained outside the stable default suite
+--animation-preview-rig-identity,interactive-render,Requires animation preview session setup
+--animation-project-assets,workspace-assets,Requires AnimationV2 project assets
+--animation-slots,focused-manual,Generic Slot playback replacement and hot reload tests without workspace scene dependencies
+--animation-socket-attachment-authoring,focused-manual,Focused socket authoring probe retained outside the stable default suite
+--animation-v2-scene,workspace-assets,Requires AnimationV2 project scene assets
+--asset-policies,focused-manual,Focused asset policy probe retained outside the stable default suite
+--asset-working-copy-memory,focused-manual,Focused working copy probe retained outside the stable default suite
+--atmosphere,gpu-required,Requires a Vulkan rendering device
+--character-motion,workspace-assets,Requires character motion assets
+--character-acceleration,workspace-assets,Requires native UE velocity oracle in AnimationV2Project
+--character-motion-binding,workspace-assets,Requires AnimationV2Project configuration and native UE sweep oracle for real SceneAssembly animation phase and Lua CCT landing lifecycle
+--current-project-timelines,workspace-assets,Requires a selected current project and timeline assets
+--cursor,interactive-render,Requires window input cursor setup
+--cursor-projects,workspace-assets,Requires cursor fixture projects
+--cursor-window,interactive-window,Requires a native visible window
+--decal-gpu,gpu-required,Requires a Vulkan rendering device
+--decal-rendering,gpu-required,Requires a Vulkan rendering device
+--demohall-crouch-locomotion,workspace-assets,Requires DemoHall character and animation assets
+--demohall-hurt-bodies,workspace-assets,Requires DemoHall character and physics assets
+--demohall-motion-matching-movement,workspace-assets,Requires DemoHall motion matching assets
+--demohall-pistol-overlay,workspace-assets,Requires DemoHall pistol animation assets
+--demohall-pistol-poses,workspace-assets,Requires DemoHall pistol animation assets
+--demohall-player-throw,workspace-assets,Requires DemoHall gameplay assets
+--demohall-player-vault,workspace-assets,Requires DemoHall gameplay and animation assets
+--demohall-scene-projection,workspace-assets,Requires DemoHall scene assets
+--demohall-survival-back-axe,workspace-assets,Requires DemoHall Survival character assets
+--dustv3-pistol-overlay,workspace-assets,Requires DustV3 pistol animation assets
+--dustv3-pistol-poses,workspace-assets,Requires DustV3 pistol animation assets
+--gaf-demohall-melee-hit,workspace-assets,Requires DemoHall GAF and character assets
+--gaf-demohall-player-attack,workspace-assets,Requires DemoHall GAF and character assets
+--gaf-demohall-window-break,workspace-assets,Requires DemoHall GAF and destructible assets
+--generated-material-memory,focused-manual,Focused generated material probe retained outside the stable default suite
+--geometry-query,focused-manual,Focused geometry query probe retained outside the stable default suite
+--gi-probe-feedback-gpu,gpu-required,Requires a Vulkan ray tracing device
+--gi-probe-integration-gpu,gpu-required,Requires a Vulkan ray tracing device
+--gi-probe-layout,focused-manual,Focused GI layout probe retained outside the stable default suite
+--gi-probe-layout-gpu,gpu-required,Requires a Vulkan rendering device
+--gi-probe-publication-gpu,gpu-required,Requires a Vulkan rendering device
+--gi-probe-resources-gpu,gpu-required,Requires a Vulkan rendering device
+--video-upload-gpu,gpu-required,Requires Vulkan graphics and compute queues; Debug requires explicit validation layer
+--gi-probe-sampling-gpu,gpu-required,Requires a Vulkan ray tracing device
+--gi-probe-work,focused-manual,Focused GI work scheduling probe retained outside the stable default suite
+--gi-receiver-visibility-gpu,gpu-required,Requires a Vulkan ray tracing device
+--gi-world,focused-manual,Focused GI world probe retained outside the stable default suite
+--grass-lighting-gpu,gpu-required,Requires a Vulkan rendering device
+--grass-workset-gpu,gpu-required,Requires a Vulkan rendering device
+--grass-pool-gpu,gpu-required,Requires a native Vulkan rendering device and grass pool lifecycle resources
+--gtao-gpu,gpu-required,Requires Vulkan with sync validation and runs production GTAO shaders
+--impact-decal,workspace-assets,Requires gameplay impact assets
+--light-cookie,gpu-required,Requires a Vulkan rendering device
+--local-volumetric-fog,gpu-required,Requires a Vulkan rendering device
+--mesh-geometry-gpu,gpu-required,Requires a Vulkan rendering device
+--mesh-geometry-gpu-device,gpu-required,Requires an explicit Vulkan device fixture
+--model-lod,workspace-assets,Requires model LOD fixture assets
+--motion-matching-turn-warping,workspace-assets,Requires motion matching database assets
+--packaged-resource-plan,workspace-assets,Requires package fixture assets and a package staging root
+--pcg-assets,workspace-assets,Requires PCG fixture assets
+--pcg-project,workspace-assets,Requires the PCG project workspace
+--point-shadow-atlas-policy,focused-manual,Focused shadow policy probe retained outside the stable default suite
+--probe-scene-defaults,workspace-assets,Requires reflection probe scene assets
+--procedural-animation,workspace-assets,Requires procedural animation assets
+--procedural-animation-integration,workspace-assets,Requires procedural animation integration assets
+--project-asset-memory-bootstrap,workspace-assets,Requires workspace project asset bootstrap
+--projectile-smoke,workspace-assets,Requires projectile and particle assets
+--recent-projects,focused-manual,Mutates the per-user recent project store
+--reflection-probe-cache,workspace-assets,Requires reflection probe cache fixtures
+--reflection-probe-cache-gpu,gpu-required,Requires a Vulkan rendering device
+--reflection-probe-gpu,gpu-required,Requires a Vulkan rendering device
+--reflection-probe-index,workspace-assets,Requires reflection probe project assets
+--reflection-probe-pages-gpu,gpu-required,Requires a Vulkan rendering device
+--reflection-probe-placement,focused-manual,Focused placement probe retained outside the stable default suite
+--reflection-probe-placement-scene,workspace-assets,Requires reflection probe scene assets
+--reflection-probe-publication-gpu,gpu-required,Requires a Vulkan rendering device
+--reflection-probe-resources-gpu,gpu-required,Requires a Vulkan rendering device
+--retarget-contracts,workspace-assets,Requires skeleton and retarget fixture assets
+--retarget-runtime-assets,workspace-assets,Requires runtime retarget assets
+--scene-entity-factory,focused-manual,Focused scene factory probe retained outside the stable default suite
+--skin-rendering,gpu-required,Requires a Vulkan rendering device
+--sky-lighting-gpu,gpu-required,Requires a Vulkan rendering device
+--ssgi-gpu,gpu-required,Requires a Vulkan rendering device
+--target-post-process,gpu-required,Requires a Vulkan rendering device
+--terrain-authoring,workspace-assets,Requires terrain authoring assets
+--timeline-registry,focused-manual,Focused timeline registry probe retained outside the stable default suite
+--timeline-runtime,workspace-assets,Requires timeline runtime fixture assets
+--transform-graph,focused-manual,Focused transform graph probe retained outside the stable default suite
+--tree-lod-gpu,gpu-long-running,Requires a Vulkan device and a long running tree LOD workload
+--ui-memory-assets,workspace-assets,Requires UI asset fixtures and Noesis runtime data
+--vegetation-memory-asset,workspace-assets,Requires vegetation asset fixtures
+--volumetric-particles,gpu-required,Requires a Vulkan rendering device
+--water-rendering,workspace-assets,CPU river simulation and water schema validation; reads built-in water detail texture and metadata
+--project-render-pass-gpu,native-gpu,Requires Debug Vulkan validation and verifies project DrawObjects history rollback and prerequisite timeline on graphics and compute queues
+--render-texture-preview-gpu,native-gpu,Requires Debug Vulkan validation and verifies native Editor texture conversion ImGui pixels and subscription retirement
+--als-ragdoll-profile,workspace-assets,Requires AnimationV2 ALS AnimMan ragdoll profile and the exported physics mass and collision reference JSON files
+--als-swat-ground,workspace-assets,Requires AnimationV2 ALS and SWAT rigs animators clips and retarget profile; diagnoses ground contact using the actual retarget path
+--als-swat-retarget,workspace-assets,Requires AnimationV2 ALS and SWAT source and target animation assets in addition to synthetic mapping contracts
+--animation-layer-pose-share,focused-manual,Focused native synthetic LayerStack contract for shared poses mesh-space channels and layer composition; default registration remains unchanged
+--animation-marker-sync,focused-manual,Focused native synthetic clip marker and layer synchronization contract; default registration remains unchanged
+--animation-pose-snapshot,focused-manual,Focused native pose snapshot ragdoll snapshot refresh and enum blend contracts; requires the linked physics runtime
+--animation-virtual-bones,focused-manual,Focused synthetic skeleton virtual-bone authoring compilation and animation contract; default registration remains unchanged
+--animationv2-whisper-preview,workspace-assets,Requires AnimationV2 WhisperPreview scene and its complete model material Animator Rig and GAF dependency closure
+--audio-distance,focused-manual,Focused numeric distance attenuation modes and boundary contract without project audio playback
+--component-bone-transform,focused-manual,Focused procedural component-bone checkpoint contract using the native animation runtime
+--dustv3-flash,workspace-assets,Requires DustV3 Lua verification scripts imported character animators and resolved source bone-mask TSV
+--gaf-demohall-vehicle,workspace-assets,Requires DemoHall vehicle GAF project configuration scripts and authored gameplay assets
+--gi-forest-source-gpu,gpu-required,Requires explicit forest fixture JSON and a fresh evidence directory plus native Vulkan and engine shader sources; Debug requires validation layer
+--independent-character-motion,focused-manual,Focused synthetic character-motion graph and root-motion extraction contract
+--leon-source-graph,workspace-assets,Requires DemoHall Leon source Animator clips runtime inputs and exported UE source graph and transition oracle JSON files
+--leon-ue-oracle,workspace-assets,Requires DemoHall Leon assets and independent UE compressed pose oracle selected sources and bake manifest
+--leon-ue-source,workspace-assets,Requires DemoHall formally imported Leon VCLIP sources and independent UE canonical clip oracle; writes comparison evidence
+--masked-local-delta,focused-manual,Focused synthetic channel-weighted local additive pose contract
+--navigation-demohall,workspace-assets,Requires DemoHall and DemoHall2 source scenes and navigation assets for native project queries and CCT acceptance
+--pose-history-blend,focused-manual,Focused synthetic pose history graph and rendered bone-index boundary contract
+--procedural-limb-ik,focused-manual,Focused native rig validation limb solver and transform target checkpoints
+--rain-weather,focused-manual,Focused rain typed settings and source/shader contract; requires checkout sources and engine assets rather than a GPU frame
+--retarget-controller-routing,focused-manual,Focused synthetic retarget reference controller routing and target pose layer contract
+--swat-face-binding,workspace-assets,Requires AnimationV2 SWAT FBX metadata and skeletal import settings for actual Assimp binding validation
+--vehicle-ground,focused-manual,Focused real PhysX vehicle road-support fixture; requires linked native physics runtime but no external project
+--weapon-ray,focused-manual,Focused synthetic chain and aim solver alignment contract; no authored weapon project is required
+--hair-physics-movement,gpu-required,Real Play-mode Survival CCT locomotion with fixed PhysX steps and variable presentation times
+--hair-physics-aerodynamics,gpu-required,Actual Survival static-head GPU pose and image readback with calm laminar turbulent and strong wind; requires explicit project scene and fresh artifact paths

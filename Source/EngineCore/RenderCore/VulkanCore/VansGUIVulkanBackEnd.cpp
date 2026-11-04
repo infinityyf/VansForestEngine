@@ -2,6 +2,7 @@
 #include "VansRenderPass.h"
 #include "../../RuntimeCore/VansThreadContract.h"
 #include "../../Util/VansLog.h"
+#include "../../Util/VansProfiler.h"
 
 #include "imgui.h"
 #include "backends/imgui_impl_glfw.h"
@@ -96,6 +97,7 @@ namespace
 			auto* commandBuffer = static_cast<VkCommandBuffer*>(device.GetNativeCommandBuffer());
 			if (commandBuffer == nullptr || *commandBuffer == VK_NULL_HANDLE)
 				return false;
+			VANS_GPU_SCOPE(*commandBuffer, "Editor Overlay");
 			device.BeginUIRenderPass();
 			ImGui_ImplVulkan_RenderDrawData(&m_DrawData, *commandBuffer);
 			device.EndUIRenderPass();

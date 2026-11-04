@@ -1,0 +1,234 @@
+#ifndef VANS_TRANSPARENCY_RECORD_LAYOUT_H
+#define VANS_TRANSPARENCY_RECORD_LAYOUT_H
+
+// CPU 与 GLSL 共用唯一记录 ABI；这些是算法常量，不是持久化版本。
+#ifndef VANS_TRANSPARENCY_SET
+#define VANS_TRANSPARENCY_SET 0
+#endif
+#define VANS_TRANSPARENCY_FRONT_LAYER_COUNT 3u
+#define VANS_TRANSPARENCY_TILE_SIZE 16u
+#define VANS_TRANSPARENCY_EMPTY_KEY 0xffffffffu
+#define VANS_TRANSPARENCY_RECORD_BYTES 48u
+#define VANS_TRANSPARENCY_BINDING_PARAMETERS 45u
+#define VANS_TRANSPARENCY_METADATA_HEADER_WORDS 24u
+#define VANS_TRANSPARENCY_MEDIA_PREFIX_WORDS 6u
+#define VANS_TRANSPARENCY_MEDIA_QUERY_WORDS 12u
+#define VANS_TRANSPARENCY_PEEL_CURSOR_WORDS 2u
+#define VANS_TRANSPARENCY_RESOLVE_STATE_WORDS 18u
+#define VANS_TRANSPARENCY_TEMPORAL_OUTPUT_BYTES_PER_PIXEL 12u
+#define VANS_TRANSPARENCY_BINDING_FRONT_KEYS 46u
+#define VANS_TRANSPARENCY_BINDING_RECORDS 47u
+#define VANS_TRANSPARENCY_BINDING_METADATA 48u
+#define VANS_TRANSPARENCY_BINDING_MEASUREMENT 51u
+#define VANS_TRANSPARENCY_METADATA_STATS_WORDS 8u
+#define VANS_TRANSPARENCY_STAT_ACTIVE_PAGES 0u
+#define VANS_TRANSPARENCY_STAT_OVERFLOW_PAGES 1u
+#define VANS_TRANSPARENCY_STAT_CAPTURE_ERRORS 2u
+#define VANS_TRANSPARENCY_STAT_CAPTURE_WRITES 3u
+#define VANS_TRANSPARENCY_STAT_PROTECTED_REQUIRED 4u
+#define VANS_TRANSPARENCY_STAT_PROTECTED_STORED 5u
+#define VANS_TRANSPARENCY_STAT_PROTECTED_OVERFLOW_PIXELS 6u
+#define VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS 7u
+#define VANS_TRANSPARENCY_SCAN_GROUP_SIZE 256u
+#define VANS_TRANSPARENCY_SCAN_LOCAL 0u
+#define VANS_TRANSPARENCY_SCAN_ADD_PARENT 1u
+#define VANS_TRANSPARENCY_SCAN_PREPARE_CAPTURE 2u
+#define VANS_TRANSPARENCY_OVERFLOW_PAGE 0xfffffffeu
+#define VANS_TRANSPARENCY_MODE_DISABLED 0u
+#define VANS_TRANSPARENCY_MODE_MARK 1u
+#define VANS_TRANSPARENCY_MODE_SELECT_DEPTH 2u
+#define VANS_TRANSPARENCY_MODE_SELECT_TOKEN 3u
+#define VANS_TRANSPARENCY_MODE_CAPTURE 4u
+#define VANS_TRANSPARENCY_MODE_COUNT_RECORDS 5u
+#define VANS_TRANSPARENCY_MODE_HAIR_MEDIA 6u
+#define VANS_TRANSPARENCY_MODE_MEASURE_RECORDS 7u
+#define VANS_TRANSPARENCY_MEDIA_STATUS_WORDS 1u
+#define VANS_TRANSPARENCY_MEDIA_VALID 0u
+#define VANS_TRANSPARENCY_MEDIA_LOCAL_INTEGRATION 1u
+#define VANS_TRANSPARENCY_MEDIA_INVALID 2u
+#define VANS_TRANSPARENCY_MIN_PREFIX_TRANSMITTANCE 1.0e-6
+#define VANS_TRANSPARENCY_KIND_SURFACE 1u
+#define VANS_TRANSPARENCY_KIND_PARTICLE 2u
+#define VANS_TRANSPARENCY_KIND_HAIR 4u
+#define VANS_TRANSPARENCY_KIND_MASK 0x0000ffffu
+#define VANS_TRANSPARENCY_QUERY_PAYLOAD_WORDS 16u
+// 完整 depth/token、FP32 RGB 和下一节点；全部位置保留，不设每像素层数截断。
+#define VANS_TRANSPARENCY_SUFFIX_ENTRY_WORDS 6u
+// 全局分配游标、稀疏像素容量；每像素 head/count 仍属于同一个 Metadata 池。
+#define VANS_TRANSPARENCY_SUFFIX_PARAMETER_WORDS 2u
+#define VANS_TRANSPARENCY_SUFFIX_HEAD_WORDS 2u
+#define VANS_TRANSPARENCY_RESOLVE_SURFACES 0u
+#define VANS_TRANSPARENCY_RESOLVE_BUILD_SUFFIX 1u
+#define VANS_TRANSPARENCY_RESOLVE_QUERY_SUFFIX 2u
+#define VANS_TRANSPARENCY_QUERY_STORED_SUFFIX 0u
+#define VANS_TRANSPARENCY_QUERY_RESIDENT_RECORDS 1u
+// Existing artistic blend operators can have signed radiance or gain (T > 1).
+// This does not relax the physical media/transmission domain.
+#define VANS_TRANSPARENCY_FLAG_ARTISTIC_BLEND 0x01000000u
+#define VANS_TRANSPARENCY_FLAG_ATTENUATION_ONLY 0x02000000u
+// 材质可请求公共背景辐射；它是记录能力，与来源种类无关。
+#define VANS_TRANSPARENCY_FLAG_RADIANCE_QUERY 0x04000000u
+#define VANS_TRANSPARENCY_COMPOSITE_LINEAR 0u
+#define VANS_TRANSPARENCY_COMPOSITE_NATIVE_ALPHA 1u
+#define VANS_TRANSPARENCY_OUTPUT_TEMPORAL_INITIALIZE 2u
+#define VANS_TRANSPARENCY_OUTPUT_TEMPORAL_PUBLISH 3u
+#define VANS_TRANSPARENCY_MOTION_VALID 1u
+#define VANS_TRANSPARENCY_MOTION_REFRACTIVE 2u
+#define VANS_TRANSPARENCY_MOTION_UNSTABLE 4u
+#define VANS_TRANSPARENCY_WINDOW_PREPARE 0u
+#define VANS_TRANSPARENCY_WINDOW_DISPATCH 1u
+#define VANS_TRANSPARENCY_WINDOW_BUDGET_TILES 2u
+#define VANS_TRANSPARENCY_WINDOW_CHOOSE_TILES 3u
+#define VANS_TRANSPARENCY_SORT_GROUP_SIZE 64u
+#define VANS_TRANSPARENCY_ADMISSION_UNCHECKED 0u
+#define VANS_TRANSPARENCY_ADMISSION_READY 1u
+#define VANS_TRANSPARENCY_ADMISSION_OVER_CAPACITY 2u
+#define VANS_TRANSPARENCY_ADMISSION_INVALID 3u
+#define VANS_TRANSPARENCY_ADMISSION_STATUS 0u
+#define VANS_TRANSPARENCY_ADMISSION_PAGES 1u
+#define VANS_TRANSPARENCY_ADMISSION_PROTECTED 2u
+#define VANS_TRANSPARENCY_ADMISSION_QUERIES 3u
+#define VANS_TRANSPARENCY_ADMISSION_OVERFLOW 4u
+#define VANS_TRANSPARENCY_ADMISSION_INPUT_ERRORS 5u
+#define VANS_TRANSPARENCY_ADMISSION_WORDS 6u
+#define VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS 64u
+#define VANS_TRANSPARENCY_BUDGET_BAND_WORDS 4u
+#define VANS_TRANSPARENCY_PARTICLE_DRAW_OFFSET 80u
+#define VANS_TRANSPARENCY_PARTICLE_PUSH_BYTES 96u
+
+#ifdef __cplusplus
+// C++ consumers include VansTransparencyGPU.h, which supplies the standard types.
+#define VANS_TRANSPARENCY_UINT std::uint32_t
+#define VANS_TRANSPARENCY_ALIGN alignas(16)
+namespace VansGraphics
+{
+#else
+#define VANS_TRANSPARENCY_UINT uint
+#define VANS_TRANSPARENCY_ALIGN
+#endif
+
+struct VANS_TRANSPARENCY_ALIGN VansTransparencySurfaceRecordGPU
+{
+    VANS_TRANSPARENCY_UINT orderedDepth;
+    VANS_TRANSPARENCY_UINT stableToken;
+    VANS_TRANSPARENCY_UINT kindAndFlags;
+    VANS_TRANSPARENCY_UINT payloadIndex;
+    VANS_TRANSPARENCY_UINT radianceRG;
+    VANS_TRANSPARENCY_UINT radianceBAndCoverage;
+    VANS_TRANSPARENCY_UINT transmittanceRG;
+    VANS_TRANSPARENCY_UINT transmittanceBAndBlendAlpha;
+    VANS_TRANSPARENCY_UINT motionXY;
+    VANS_TRANSPARENCY_UINT rayDistanceBits;
+    VANS_TRANSPARENCY_UINT motionValidityAndPolicy;
+    VANS_TRANSPARENCY_UINT mediaPrefixIndex;
+};
+
+struct VANS_TRANSPARENCY_ALIGN VansTransparencyCaptureParamsGPU
+{
+    VANS_TRANSPARENCY_UINT width;
+    VANS_TRANSPARENCY_UINT height;
+    VANS_TRANSPARENCY_UINT tileColumns;
+    VANS_TRANSPARENCY_UINT tileCount;
+    VANS_TRANSPARENCY_UINT activeTileCapacity;
+    VANS_TRANSPARENCY_UINT frontKeyCapacity;
+    VANS_TRANSPARENCY_UINT protectedRecordCapacity;
+    VANS_TRANSPARENCY_UINT metadataStatsOffset;
+    VANS_TRANSPARENCY_UINT activeTileListOffset;
+    VANS_TRANSPARENCY_UINT mode;
+    VANS_TRANSPARENCY_UINT rank;
+    VANS_TRANSPARENCY_UINT protectedCountOffset;
+    VANS_TRANSPARENCY_UINT peelCursorOffset;
+    VANS_TRANSPARENCY_UINT peelIndex;
+    VANS_TRANSPARENCY_UINT peelCount;
+    VANS_TRANSPARENCY_UINT queryPayloadOffsetWords;
+    VANS_TRANSPARENCY_UINT suffixOffsetWords;
+    VANS_TRANSPARENCY_UINT suffixEntryCount;
+    VANS_TRANSPARENCY_UINT suffixPageTableOffsetWords;
+    VANS_TRANSPARENCY_UINT queryPayloadCapacity;
+    VANS_TRANSPARENCY_UINT mediaPrefixOffsetWords;
+    VANS_TRANSPARENCY_UINT mediaQueryX;
+    VANS_TRANSPARENCY_UINT mediaQueryY;
+    VANS_TRANSPARENCY_UINT mediaQueryWidth;
+};
+
+struct VansTransparencyScanParamsGPU
+{
+    VANS_TRANSPARENCY_UINT count;
+    VANS_TRANSPARENCY_UINT inputOffset;
+    VANS_TRANSPARENCY_UINT outputOffset;
+    VANS_TRANSPARENCY_UINT sumsOffset;
+    VANS_TRANSPARENCY_UINT totalOffset;
+    VANS_TRANSPARENCY_UINT errorOffset;
+    VANS_TRANSPARENCY_UINT parentOffset;
+    VANS_TRANSPARENCY_UINT operation;
+    VANS_TRANSPARENCY_UINT pageCountOffset;
+    VANS_TRANSPARENCY_UINT pageCapacity;
+    VANS_TRANSPARENCY_UINT hierarchyLevel;
+};
+
+struct VANS_TRANSPARENCY_ALIGN VansTransparencyMeasuredWindowParamsGPU
+{
+    VANS_TRANSPARENCY_UINT x;
+    VANS_TRANSPARENCY_UINT y;
+    VANS_TRANSPARENCY_UINT width;
+    VANS_TRANSPARENCY_UINT height;
+    VANS_TRANSPARENCY_UINT tileColumns;
+    VANS_TRANSPARENCY_UINT tileCount;
+    VANS_TRANSPARENCY_UINT pageCapacity;
+    VANS_TRANSPARENCY_UINT capturePageListOffset;
+    VANS_TRANSPARENCY_UINT measurementActivityOffset;
+    VANS_TRANSPARENCY_UINT measurementCountOffset;
+    VANS_TRANSPARENCY_UINT captureCountOffset;
+    VANS_TRANSPARENCY_UINT captureStatsOffset;
+    VANS_TRANSPARENCY_UINT indirectOffset;
+    VANS_TRANSPARENCY_UINT maxGroupsX;
+    VANS_TRANSPARENCY_UINT maxGroupsY;
+    VANS_TRANSPARENCY_UINT operation;
+    VANS_TRANSPARENCY_UINT admissionOffset;
+    VANS_TRANSPARENCY_UINT measurementQueryOffset;
+    VANS_TRANSPARENCY_UINT measurementStatsOffset;
+    VANS_TRANSPARENCY_UINT protectedCapacity;
+    VANS_TRANSPARENCY_UINT queryCapacity;
+    VANS_TRANSPARENCY_UINT primitiveCount;
+    VANS_TRANSPARENCY_UINT imageWidth;
+    VANS_TRANSPARENCY_UINT imageHeight;
+};
+
+struct VANS_TRANSPARENCY_ALIGN VansTransparencyResolveParamsGPU
+{
+    VANS_TRANSPARENCY_UINT x;
+    VANS_TRANSPARENCY_UINT y;
+    VANS_TRANSPARENCY_UINT width;
+    VANS_TRANSPARENCY_UINT height;
+    VANS_TRANSPARENCY_UINT phase;
+    VANS_TRANSPARENCY_UINT querySource;
+    VANS_TRANSPARENCY_UINT resolveStateOffsetWords;
+    VANS_TRANSPARENCY_UINT compositionMode;
+};
+
+#ifdef __cplusplus
+static_assert(std::is_standard_layout_v<VansTransparencySurfaceRecordGPU>);
+static_assert(sizeof(VansTransparencySurfaceRecordGPU) == VANS_TRANSPARENCY_RECORD_BYTES);
+static_assert(alignof(VansTransparencySurfaceRecordGPU) == 16);
+static_assert(offsetof(VansTransparencySurfaceRecordGPU, radianceRG) == 16);
+static_assert(offsetof(VansTransparencySurfaceRecordGPU, motionXY) == 32);
+static_assert(sizeof(VansTransparencyCaptureParamsGPU) == 96);
+static_assert(sizeof(VansTransparencyCaptureParamsGPU) == VANS_TRANSPARENCY_METADATA_HEADER_WORDS * sizeof(std::uint32_t));
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, activeTileCapacity) == 16);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, activeTileListOffset) == 32);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, suffixPageTableOffsetWords) == 72);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, queryPayloadCapacity) == 76);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, mediaPrefixOffsetWords) == 80);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, mediaQueryX) == 84);
+static_assert(sizeof(VansTransparencyScanParamsGPU) == 44);
+static_assert(alignof(VansTransparencyScanParamsGPU) == 4);
+static_assert(offsetof(VansTransparencyScanParamsGPU, pageCountOffset) == 32);
+static_assert(offsetof(VansTransparencyScanParamsGPU, hierarchyLevel) == 40);
+static_assert(sizeof(VansTransparencyResolveParamsGPU) == 32);
+static_assert(sizeof(VansTransparencyMeasuredWindowParamsGPU) == 96);
+}
+#endif
+
+#undef VANS_TRANSPARENCY_UINT
+#undef VANS_TRANSPARENCY_ALIGN
+#endif

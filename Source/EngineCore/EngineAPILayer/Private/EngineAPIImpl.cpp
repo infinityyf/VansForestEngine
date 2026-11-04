@@ -1,14 +1,16 @@
 #include "../../SceneCore/VansSceneEnvironmentAuthoring.h"
 #include "../../SceneCore/VansSceneRainAuthoring.h"
+#include "../../SceneCore/VansSceneWindAuthoring.h"
 #include "../../AICore/VansAIWorld.h"
 #include "../../RenderCore/VansCameraControlArbiter.h"
 #include "../../ParticleCore/Authoring/VansParticleAuthoringSchema.h"
 #include "EngineAPIImpl.h"
+#include "VansEditorRuntimeComponentAccess.h"
+#include "VansEditorValueConversions.h"
 #include "../../Util/VansProfiler.h"
 #include "VansRenderTexturePreviewSession.h"
 #include "VansEditorPreviewRegistry.h"
 #include "../../AssetCore/VansDerivedArtifactLayout.h"
-#include "../../SceneCore/Prefab/VansPrefabAsset.h"
 #include "../../RenderCore/PcgCore/VansPcgSplineFieldResources.h"
 #include "../../RenderCore/WaterCore/VansWaterGeometryClipmap.h"
 
@@ -17,13 +19,6 @@
 #include "AnimationPreviewAdoptService.h"
 #include "AnimationPreviewRigAuthoringService.h"
 #include "AnimationPreviewParameterEditing.h"
-#include "GameplayActionAuthoringBridge.h"
-#include "GameplayActionSimulationBridge.h"
-#include "../../GameplayActionSchema/VansGAFProjectConfiguration.h"
-#include "../../GameplayActionSchema/VansGameplayAssetStorage.h"
-#include "../../GameplayActionDebug/VansGameplayActionDebug.h"
-#include "../../GameplayActionCore/VansGameplayRuntime.h"
-#include "../../GameplayActionAdapters/Combat/VansCombatActionService.h"
 #include "EngineCommandContext.h"
 #include "ModelAssetPlacementPreparationService.h"
 #include "RuntimeGeneratedMaterialAssetService.h"
@@ -33,24 +28,9 @@
 #include "../../AssetCore/VansAssetGuid.h"
 #include "../../AssetCore/VansAssetMeta.h"
 #include "../../AssetCore/VansAssetObjectRepository.h"
-#include "../../AssetCore/VansClothProfile.h"
-#include "../../AssetCore/VansMaterialAuthoringAsset.h"
 #include "../../MaterialCore/VansClothMaterialParameters.h"
-#include "../../AuthoringCore/VansAuthoringAssetCreationService.h"
-#include "../../AssetCore/VansShaderAuthoringAsset.h"
-#include "../../AssetCore/VansSkinProfile.h"
-#include "../../AssetCore/Serialization/VansAssetMetaJsonCodec.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
-#include "../../AssetCore/Storage/VansClothProfileStorage.h"
-#include "../../AudioCore/Storage/VansAudioBusSnapshotAssetStorage.h"
-#include "../../AudioCore/Storage/VansAudioDuckingRulesAssetStorage.h"
-#include "../../AudioCore/Storage/VansAudioReverbPresetAssetStorage.h"
-#include "../../AssetCore/Storage/VansSkinProfileStorage.h"
-#include "../../AudioCore/VansAudioBusSnapshotAsset.h"
-#include "../../AudioCore/VansAudioDuckingRulesAsset.h"
-#include "../../AudioCore/VansAudioReverbPresetAsset.h"
-#include "../../AudioCore/VansAudioReverbPreset.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../AuthoringCore/Terrain/VansTerrainAuthoringSession.h"
 #include "../../AuthoringCore/Navigation/VansNavigationAuthoringSession.h"
@@ -61,6 +41,7 @@
 #include "../../RenderCore/VansRenderSystem.h"
 #include "../../RenderCore/VansAnimationPreviewRenderer.h"
 #include "../../RenderCore/VansMaterial.h"
+#include "../../RenderCore/Serialization/VansPostProcessProfileJsonCodec.h"
 #include "../../RenderCore/ReflectionProbeCore/VansReflectionProbeSystem.h"
 #include "../../RenderCore/VansScene.h"
 #include "../../RenderCore/VansRenderNode.h"
@@ -94,17 +75,12 @@
 #include "../../SceneCore/VansSceneParentReference.h"
 #include "../../SceneCore/VansSceneContentBuildPlan.h"
 #include "../../SceneCore/VansSceneResourceLoadContext.h"
-#include "../../SceneCore/VansAssetObjectBootstrapper.h"
-#include "../../PcgCore/VansPcgMaskAsset.h"
 #include "../../TimelineCore/VansTimelineTypes.h"
-#include "../../TimelineCore/VansTimelineSerialization.h"
-#include "../../Util/VansFileFingerprint.h"
 #include "../../SceneRuntime/VansRuntimeComponentTypes.h"
 #include "../../RuntimeUI/Public/VansUIDocument.h"
 #include "../../RuntimeUI/Public/VansUIScreen.h"
 #include "../../RuntimeUI/Public/VansUISystem.h"
 #include "../../RuntimeUI/Serialization/VansUIDocumentLoader.h"
-#include "../../RuntimeUI/Serialization/VansUIDocumentMigrator.h"
 #include "../../RuntimeUI/Serialization/VansUIDocumentValidator.h"
 #include "../../RuntimeUI/Serialization/VansUIScreenConfigReader.h"
 #include "../../AnimationCore/VansAnimationNode.h"
@@ -113,9 +89,6 @@
 #include "../../AnimationCore/VansAnimatorIO.h"
 #include "../../AnimationCore/VansAnimatorRuntimeCompiler.h"
 #include "../../AnimationCore/MotionMatching/VansMotionMatching.h"
-#include "../../AudioCore/VansAudioReverbEnvironment.h"
-#include "../../AudioCore/VansAudioSystem.h"
-#include "../../AudioCore/VansAudioVoice.h"
 #include "../../ScriptCore/VansScriptContext.h"
 #include "../../SceneRuntime/Transform/VansTransformStore.h"
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
@@ -163,12 +136,17 @@ namespace Vans::EditorAPI
 
 	namespace
 	{
+		using Detail::ToEditorVec3;
+		using Detail::ToRuntimeVec3;
+		using Detail::Vec3SerializedValue;
+
 		struct RenderSettingsTransactionState final
 		{
 			enum class Operation
 			{
 				ApplyUpscaler,
 				ApplyCommandRecording,
+				ApplyTransparency,
 				ApplyProjectRuntimeConfig,
 				RefreshPipelineCachePath
 			};
@@ -178,6 +156,8 @@ namespace Vans::EditorAPI
 			VansGraphics::VansUpscalerSelectionChange upscalerSelection;
 			VansGraphics::VansRenderRuntimeConfig runtimeConfig;
 			CommandRecordingSettingsSnapshot commandRecording;
+			VansGraphics::VansTransparencyConfig transparency;
+			std::string transparencyError;
 			std::uint32_t outputWidth = 0;
 			std::uint32_t outputHeight = 0;
 		};
@@ -247,6 +227,8 @@ namespace Vans::EditorAPI
 					m_State->outputHeight = appliedOutputExtent.height;
 					return true;
 				}
+				case RenderSettingsTransactionState::Operation::ApplyTransparency:
+					return device->ApplyTransparencyConfigAtSafePoint(m_State->transparency, m_State->transparencyError);
 				case RenderSettingsTransactionState::Operation::RefreshPipelineCachePath:
 					device->GetPipelineCacheService().RefreshPersistencePath();
 					return true;
@@ -904,11 +886,6 @@ namespace Vans::EditorAPI
 			return scriptContext;
 		}
 
-		Vec3 ToEditorVec3(const glm::vec3& value)
-		{
-			return { value.x, value.y, value.z };
-		}
-
 		const char* ToAIValueTypeLabel(Vans::VansAIValueType type)
 		{
 			switch (type)
@@ -976,11 +953,6 @@ namespace Vans::EditorAPI
 			return { value.x, value.y, value.z };
 		}
 
-		glm::vec3 ToRuntimeVec3(const Vec3& value)
-		{
-			return glm::vec3(value.x, value.y, value.z);
-		}
-
 		Vec2 ToEditorVec2(const glm::vec2& value)
 		{
 			return { value.x, value.y };
@@ -1018,97 +990,6 @@ namespace Vans::EditorAPI
 		glm::vec4 ToRuntimeVec4(const Vec4& value)
 		{
 			return glm::vec4(value.x, value.y, value.z, value.w);
-		}
-
-		AssetType ToEditorAssetType(Vans::VansAssetType type)
-		{
-			switch (type)
-			{
-			case Vans::VansAssetType::Model: return AssetType::Model;
-			case Vans::VansAssetType::Texture: return AssetType::Texture;
-			case Vans::VansAssetType::IESProfile: return AssetType::IESProfile;
-			case Vans::VansAssetType::Material: return AssetType::Material;
-			case Vans::VansAssetType::Shader: return AssetType::Shader;
-			case Vans::VansAssetType::Audio: return AssetType::Audio;
-			case Vans::VansAssetType::Video: return AssetType::Video;
-			case Vans::VansAssetType::Scene: return AssetType::Scene;
-			case Vans::VansAssetType::Particle: return AssetType::Particle;
-            case Vans::VansAssetType::NavigationMesh: return AssetType::NavigationMesh;
-            case Vans::VansAssetType::AIBehavior: return AssetType::AIBehavior;
-			case Vans::VansAssetType::AnimationClip: return AssetType::AnimationClip;
-			case Vans::VansAssetType::AnimatorController: return AssetType::AnimatorController;
-			case Vans::VansAssetType::AnimationRig: return AssetType::AnimationRig;
-			case Vans::VansAssetType::RetargetProfile: return AssetType::RetargetProfile;
-			case Vans::VansAssetType::BoneMask: return AssetType::BoneMask;
-			case Vans::VansAssetType::Timeline: return AssetType::Timeline;
-			case Vans::VansAssetType::ActionDefinition: return AssetType::ActionDefinition;
-			case Vans::VansAssetType::ActionSet: return AssetType::ActionSet;
-			case Vans::VansAssetType::GameplayEffect: return AssetType::GameplayEffect;
-			case Vans::VansAssetType::GameplayCue: return AssetType::GameplayCue;
-			case Vans::VansAssetType::AttributeSet: return AssetType::AttributeSet;
-			case Vans::VansAssetType::TargetingPolicy: return AssetType::TargetingPolicy;
-			case Vans::VansAssetType::GameplayTagTree: return AssetType::GameplayTagTree;
-			case Vans::VansAssetType::PayloadSchema: return AssetType::PayloadSchema;
-			case Vans::VansAssetType::ActionGraph: return AssetType::ActionGraph;
-			case Vans::VansAssetType::CameraRigProfile: return AssetType::CameraRigProfile;
-			case Vans::VansAssetType::CameraShakeProfile: return AssetType::CameraShakeProfile;
-			case Vans::VansAssetType::DamageProfile: return AssetType::DamageProfile;
-			case Vans::VansAssetType::GAFEditorLayout: return AssetType::GAFEditorLayout;
-			case Vans::VansAssetType::ClothProfile: return AssetType::ClothProfile;
-			case Vans::VansAssetType::SkinProfile: return AssetType::SkinProfile;
-			case Vans::VansAssetType::PostProcessProfile: return AssetType::PostProcessProfile;
-			case Vans::VansAssetType::RagdollProfile: return AssetType::RagdollProfile;
-			case Vans::VansAssetType::AudioReverbPreset: return AssetType::AudioReverbPreset;
-			case Vans::VansAssetType::AudioBusSnapshot: return AssetType::AudioBusSnapshot;
-			case Vans::VansAssetType::AudioDuckingRules: return AssetType::AudioDuckingRules;
-			case Vans::VansAssetType::UIScreen: return AssetType::UIScreen;
-			case Vans::VansAssetType::UIComponent: return AssetType::UIComponent;
-			case Vans::VansAssetType::UIThemeTokens: return AssetType::UIThemeTokens;
-			case Vans::VansAssetType::UILocalization: return AssetType::UILocalization;
-			case Vans::VansAssetType::UIXaml: return AssetType::UIXaml;
-			case Vans::VansAssetType::VegetationConfig: return AssetType::VegetationConfig;
-			case Vans::VansAssetType::Terrain: return AssetType::Terrain;
-			case Vans::VansAssetType::PlantType: return AssetType::PlantType;
-			case Vans::VansAssetType::PcgMask: return AssetType::PcgMask;
-			case Vans::VansAssetType::PcgSpline: return AssetType::PcgSpline;
-			case Vans::VansAssetType::Prefab: return AssetType::Prefab;
-			case Vans::VansAssetType::RenderPass: return AssetType::RenderPass;
-			default: return AssetType::Unknown;
-			}
-		}
-
-		bool ResolveGAFCreation(
-			ProjectAssetCreationKind kind,
-			Vans::VansAssetType& assetType,
-			const char*& baseName)
-		{
-			switch (kind)
-			{
-			case ProjectAssetCreationKind::ActionDefinition:
-				assetType = Vans::VansAssetType::ActionDefinition; baseName = "New Action"; return true;
-			case ProjectAssetCreationKind::ActionSet:
-				assetType = Vans::VansAssetType::ActionSet; baseName = "New Action Set"; return true;
-			case ProjectAssetCreationKind::GameplayEffect:
-				assetType = Vans::VansAssetType::GameplayEffect; baseName = "New Effect"; return true;
-			case ProjectAssetCreationKind::GameplayCue:
-				assetType = Vans::VansAssetType::GameplayCue; baseName = "New Cue"; return true;
-			case ProjectAssetCreationKind::AttributeSet:
-				assetType = Vans::VansAssetType::AttributeSet; baseName = "New Attribute Set"; return true;
-			case ProjectAssetCreationKind::TargetingPolicy:
-				assetType = Vans::VansAssetType::TargetingPolicy; baseName = "New Targeting"; return true;
-			case ProjectAssetCreationKind::GameplayTagTree:
-				assetType = Vans::VansAssetType::GameplayTagTree; baseName = "Gameplay Tags"; return true;
-			case ProjectAssetCreationKind::PayloadSchema:
-				assetType = Vans::VansAssetType::PayloadSchema; baseName = "New Payload"; return true;
-			case ProjectAssetCreationKind::ActionGraph:
-				assetType = Vans::VansAssetType::ActionGraph; baseName = "New Action Graph"; return true;
-			case ProjectAssetCreationKind::CameraRigProfile:
-				assetType = Vans::VansAssetType::CameraRigProfile; baseName = "New Camera Rig"; return true;
-			case ProjectAssetCreationKind::CameraShakeProfile:
-				assetType = Vans::VansAssetType::CameraShakeProfile; baseName = "New Camera Shake"; return true;
-			default:
-				return false;
-			}
 		}
 
 		bool ResolveProjectAnimationAsset(
@@ -1175,6 +1056,19 @@ namespace Vans::EditorAPI
 			if (!object)
 				error = "Animation configuration repository object type mismatch: " + guidText;
 			return object;
+		}
+
+		bool ResolveAnimationPreviewMask(
+			const VansGraphics::VansAnimationLayerDefinition& layer,
+			std::shared_ptr<const VansGraphics::VansBoneMaskAsset>& mask,
+			std::string& error)
+		{
+			mask.reset();
+			// 空引用沿用运行时的全身 Overlay；显式引用仍必须解析成功。
+			if (layer.maskGuid.empty()) return true;
+			mask = ResolveProjectAnimationObject<VansGraphics::VansBoneMaskAsset>(
+				layer.maskGuid, Vans::VansAssetType::BoneMask, error);
+			return mask != nullptr;
 		}
 
 		bool LoadAnimationPreviewSkeleton(
@@ -1287,20 +1181,11 @@ namespace Vans::EditorAPI
 						reference.assetGuid, Vans::VansAssetType::AnimationClip, resolveError);
 					return clip != nullptr;
 				},
-				[](const VansGraphics::VansAnimationLayerDefinition& layer,
-				   std::shared_ptr<const VansGraphics::VansBoneMaskAsset>& mask,
-				   std::string& resolveError)
-				{
-					mask = ResolveProjectAnimationObject<VansGraphics::VansBoneMaskAsset>(
-						layer.maskGuid, Vans::VansAssetType::BoneMask, resolveError);
-					return mask != nullptr;
-				},
+				ResolveAnimationPreviewMask,
 				options,
 				error);
 		}
 
-		using RuntimeLightPatch = RuntimeLightEdit;
-		using RuntimeLightPatchType = RuntimePreviewLightType;
 
 		struct RuntimeLightBinding
 		{
@@ -1664,7 +1549,7 @@ namespace Vans::EditorAPI
 			}
 			const float clampedTarget = std::clamp(targetSeconds, 0.0f, duration);
 			SetSceneAnimationPreviewSpeed(node, 1.0f);
-			node.Play(VansGraphics::VansAnimationEvaluationPurpose::EditorPreview);
+			node.Play(scene.CreateAnimationFrameContext(node, VansGraphics::VansAnimationEvaluationPurpose::EditorPreview));
 			constexpr float fixedStep = 1.0f / 60.0f;
 			float elapsed = 0.0f;
 			while (elapsed + 0.00001f < clampedTarget)
@@ -1753,49 +1638,20 @@ namespace Vans::EditorAPI
 			return ids;
 		}
 
-		std::uint16_t RuntimeLightComponentTypeForPatch(RuntimeLightPatchType type)
+		std::uint16_t RuntimeLightComponentTypeForEdit(RuntimePreviewLightType type)
 		{
 			switch (type)
 			{
-			case RuntimeLightPatchType::Directional:
+			case RuntimePreviewLightType::Directional:
 				return Vans::VansRuntimeComponentType_DirectionalLight;
-			case RuntimeLightPatchType::Point:
+			case RuntimePreviewLightType::Point:
 				return Vans::VansRuntimeComponentType_PointLight;
-			case RuntimeLightPatchType::Spot:
+			case RuntimePreviewLightType::Spot:
 				return Vans::VansRuntimeComponentType_SpotLight;
-			case RuntimeLightPatchType::Rect:
+			case RuntimePreviewLightType::Rect:
 				return Vans::VansRuntimeComponentType_RectLight;
 			}
 			return Vans::VansInvalidComponentTypeId;
-		}
-
-		template <typename T>
-		const T* GetRuntimeComponentPayload(
-			const Vans::VansRuntimeWorld& runtimeWorld,
-			Vans::VansComponentHandle component,
-			std::uint16_t expectedType)
-		{
-			if (component.typeId != expectedType)
-				return nullptr;
-			const auto* storage = runtimeWorld.FindStorage<T>(expectedType);
-			return storage ? storage->Get(component) : nullptr;
-		}
-
-		std::uint32_t ResolveRuntimeEntityTransformId(
-			const Vans::VansRuntimeWorld& runtimeWorld,
-			Vans::VansEntityHandle entity)
-		{
-			for (Vans::VansComponentHandle component : runtimeWorld.CollectComponentsOwnedBy(entity))
-			{
-				if (const auto* transform = GetRuntimeComponentPayload<Vans::VansRuntimeTransformComponent>(
-					runtimeWorld,
-					component,
-					Vans::VansRuntimeComponentType_Transform))
-				{
-					return transform->transformStoreId;
-				}
-			}
-			return UINT32_MAX;
 		}
 
 		std::uint32_t ResolveRuntimeTransformId(
@@ -1808,7 +1664,7 @@ namespace Vans::EditorAPI
 			if (const auto* runtimeWorld = scene->GetRuntimeWorld())
 			{
 				const Vans::VansEntityHandle entity = runtimeWorld->Entities().FindByGuid(entityGuid);
-				const std::uint32_t transformId = ResolveRuntimeEntityTransformId(*runtimeWorld, entity);
+				const std::uint32_t transformId = Detail::ResolveRuntimeEntityTransformId(*runtimeWorld, entity);
 				if (transformId != UINT32_MAX)
 					return transformId;
 			}
@@ -1843,7 +1699,7 @@ namespace Vans::EditorAPI
 			snapshot.entityGuid = entityGuid;
 			snapshot.space = space;
 			snapshot.position = ToEditorVec3(local.position);
-			snapshot.rotationDegrees = ToEditorVec3(glm::degrees(glm::eulerAngles(local.rotation)));
+            snapshot.rotation={local.rotation.x,local.rotation.y,local.rotation.z,local.rotation.w};
 			snapshot.scale = ToEditorVec3(local.scale);
 			return true;
 		}
@@ -1857,6 +1713,8 @@ namespace Vans::EditorAPI
 				return false;
 			if (edit.space == RuntimeTransformSpace::Model)
 				return false;
+            const glm::quat rotation(edit.rotation.w,edit.rotation.x,edit.rotation.y,edit.rotation.z);
+            if(edit.writeRotation && !IsUnitQuaternion(edit.rotation))return false;
 			if (edit.space == RuntimeTransformSpace::Local)
 			{
 				Vans::VansLocalTransform transform;
@@ -1865,28 +1723,26 @@ namespace Vans::EditorAPI
 				if (edit.writePosition)
 					transform.position = ToRuntimeVec3(edit.position);
 				if (edit.writeRotation)
-					transform.rotation = glm::quat(glm::radians(ToRuntimeVec3(edit.rotationDegrees)));
+                    transform.rotation=rotation;
 				if (edit.writeScale)
 					transform.scale = ToRuntimeVec3(edit.scale);
 				return scene->SetEntityLocalTransformByGuid(edit.entityGuid, transform);
 			}
 
-			Vans::VansTransform transform = Vans::VansTransformStore::Read(transformId);
+            Vans::VansLocalTransform transform;
+            if(!scene || !scene->TryGetEntityWorldTransformByGuid(edit.entityGuid,transform))return false;
 			if (edit.writePosition)
-				transform.m_Position = ToRuntimeVec3(edit.position);
+                transform.position=ToRuntimeVec3(edit.position);
 			if (edit.writeRotation)
-				transform.m_Rotation = ToRuntimeVec3(edit.rotationDegrees);
+                transform.rotation=rotation;
 			if (edit.writeScale)
-				transform.m_Scale = ToRuntimeVec3(edit.scale);
-
-			Vans::VansTransformStore::Write(transformId, transform);
-			Vans::VansTransformStore::MarkDirty(transformId);
-			return true;
+                transform.scale=ToRuntimeVec3(edit.scale);
+            return scene->SetEntityWorldTransformByGuid(edit.entityGuid,transform);
 		}
 
 		RuntimeLightBinding ResolveRuntimeLightBinding(
 			VansGraphics::VansScene* scene,
-			const RuntimeLightPatch& patch)
+			const RuntimeLightEdit& patch)
 		{
 			RuntimeLightBinding binding;
 			if (!scene || patch.entityGuid.empty())
@@ -1901,10 +1757,10 @@ namespace Vans::EditorAPI
 			if (!entity.IsValid())
 				return binding;
 
-			const std::uint16_t runtimeType = RuntimeLightComponentTypeForPatch(patch.type);
+			const std::uint16_t runtimeType = RuntimeLightComponentTypeForEdit(patch.type);
 			for (Vans::VansComponentHandle component : runtimeWorld->CollectComponentsOwnedBy(entity))
 			{
-				if (const auto* runtimeLight = GetRuntimeComponentPayload<Vans::VansRuntimeLightComponent>(
+				if (const auto* runtimeLight = Detail::GetRuntimeComponentPayload<Vans::VansRuntimeLightComponent>(
 					*runtimeWorld,
 					component,
 					runtimeType))
@@ -1917,111 +1773,8 @@ namespace Vans::EditorAPI
 			return binding;
 		}
 
-		template <typename LightT>
-		bool ReadLightAt(std::vector<LightT>& lights, int index, LightT& out)
-		{
-			if (index < 0 || index >= static_cast<int>(lights.size()))
-				return false;
-			out = lights[static_cast<std::size_t>(index)];
-			return true;
-		}
-
-		template <typename LightT>
-		bool WriteLightAt(std::vector<LightT>& lights, int index, const LightT& value)
-		{
-			if (index < 0 || index >= static_cast<int>(lights.size()))
-				return false;
-			lights[static_cast<std::size_t>(index)] = value;
-			return true;
-		}
-
-		bool CaptureRuntimeLight(
-			const RuntimeLightPatch& patch,
-			const RuntimeLightBinding& binding,
-			VansGraphics::VansDirectionalLight& directional,
-			VansGraphics::VansPointLight& point,
-			VansGraphics::VansSpotLight& spot,
-			VansGraphics::VansRectLight& rect)
-		{
-			if (!binding.manager)
-				return false;
-
-			switch (patch.type)
-			{
-			case RuntimeLightPatchType::Directional:
-				return ReadLightAt(binding.manager->GetDirectionLights(), binding.index, directional);
-			case RuntimeLightPatchType::Point:
-				return ReadLightAt(binding.manager->GetPointLights(), binding.index, point);
-			case RuntimeLightPatchType::Spot:
-				return ReadLightAt(binding.manager->GetSpotLight(), binding.index, spot);
-			case RuntimeLightPatchType::Rect:
-				return ReadLightAt(binding.manager->GetRectLights(), binding.index, rect);
-			}
-			return false;
-		}
-
-		bool RestoreRuntimeLight(
-			const RuntimeLightPatch& patch,
-			const RuntimeLightBinding& binding,
-			const VansGraphics::VansDirectionalLight& directional,
-			const VansGraphics::VansPointLight& point,
-			const VansGraphics::VansSpotLight& spot,
-			const VansGraphics::VansRectLight& rect)
-		{
-			if (!binding.manager)
-				return false;
-
-			switch (patch.type)
-			{
-			case RuntimeLightPatchType::Directional:
-				return WriteLightAt(binding.manager->GetDirectionLights(), binding.index, directional);
-			case RuntimeLightPatchType::Point:
-				return WriteLightAt(binding.manager->GetPointLights(), binding.index, point);
-			case RuntimeLightPatchType::Spot:
-				return WriteLightAt(binding.manager->GetSpotLight(), binding.index, spot);
-			case RuntimeLightPatchType::Rect:
-				return WriteLightAt(binding.manager->GetRectLights(), binding.index, rect);
-			}
-			return false;
-		}
-
-        LightCookieSettings ToEditorCookie(const VansGraphics::VansLightCookieSettings& source)
-        {
-            LightCookieSettings result;
-            result.enabled = source.enabled;
-            result.textureGuid = source.textureGuid;
-            result.strength = source.strength;
-            result.sizeX = source.sizeX;
-            result.sizeY = source.sizeY;
-            result.scaleX = source.scaleX;
-            result.scaleY = source.scaleY;
-            result.offsetX = source.offsetX;
-            result.offsetY = source.offsetY;
-            result.rotationDegrees = source.rotationDegrees;
-            result.repeat = source.repeat;
-            result.useAlpha = source.useAlpha;
-            return result;
-        }
-        VansGraphics::VansLightCookieSettings ToRuntimeCookie(const LightCookieSettings& source)
-        {
-            VansGraphics::VansLightCookieSettings result;
-            result.enabled = source.enabled;
-            result.textureGuid = source.textureGuid;
-            result.strength = source.strength;
-            result.sizeX = source.sizeX;
-            result.sizeY = source.sizeY;
-            result.scaleX = source.scaleX;
-            result.scaleY = source.scaleY;
-            result.offsetX = source.offsetX;
-            result.offsetY = source.offsetY;
-            result.rotationDegrees = source.rotationDegrees;
-            result.repeat = source.repeat;
-            result.useAlpha = source.useAlpha;
-            return result;
-        }
-
-		bool ApplyRuntimeLightPatch(
-			const RuntimeLightPatch& patch,
+		bool ApplyRuntimeLightEdit(
+			const RuntimeLightEdit& patch,
 			const RuntimeLightBinding& binding)
 		{
 			if (!binding.manager)
@@ -2029,10 +1782,10 @@ namespace Vans::EditorAPI
 
             if (patch.writeCookie && binding.index >= 0 &&
                 VansGraphics::VansLightCookieOffset(static_cast<unsigned>(patch.type)) + binding.index < VansGraphics::VANS_LIGHT_COOKIE_COUNT)
-                binding.manager->Cookie(static_cast<unsigned>(patch.type), binding.index) = ToRuntimeCookie(patch.cookie);
+                binding.manager->Cookie(static_cast<unsigned>(patch.type), binding.index) = VansGraphics::VansLightCookieSettings(patch.cookie);
 			switch (patch.type)
 			{
-			case RuntimeLightPatchType::Directional:
+			case RuntimePreviewLightType::Directional:
 			{
 				auto& lights = binding.manager->GetDirectionLights();
 				if (binding.index < 0 || binding.index >= static_cast<int>(lights.size()))
@@ -2044,7 +1797,7 @@ namespace Vans::EditorAPI
 					light.m_Intensity = patch.intensity;
 				return true;
 			}
-			case RuntimeLightPatchType::Point:
+			case RuntimePreviewLightType::Point:
 			{
 				auto& lights = binding.manager->GetPointLights();
 				if (binding.index < 0 || binding.index >= static_cast<int>(lights.size()))
@@ -2058,7 +1811,7 @@ namespace Vans::EditorAPI
 					light.m_Radius = patch.radius;
 				return true;
 			}
-			case RuntimeLightPatchType::Spot:
+			case RuntimePreviewLightType::Spot:
 			{
 				auto& lights = binding.manager->GetSpotLight();
 				if (binding.index < 0 || binding.index >= static_cast<int>(lights.size()))
@@ -2076,7 +1829,7 @@ namespace Vans::EditorAPI
 					light.m_OuterCutOff = patch.outerCutoffRadians;
 				return true;
 			}
-			case RuntimeLightPatchType::Rect:
+			case RuntimePreviewLightType::Rect:
 			{
 				auto& lights = binding.manager->GetRectLights();
 				if (binding.index < 0 || binding.index >= static_cast<int>(lights.size()))
@@ -2129,7 +1882,7 @@ namespace Vans::EditorAPI
 			for (const auto& source : directionalLights)
 			{
 				DirectionalLightSettings light;
-                light.cookie = ToEditorCookie(lightManager->Cookie(0, static_cast<unsigned>(snapshot.directionalLights.size())));
+                light.cookie = lightManager->Cookie(0, static_cast<unsigned>(snapshot.directionalLights.size()));
 				light.direction = ToEditorVec3(source.m_Direction);
 				light.color = ToEditorVec3(source.m_Color);
 				light.intensity = source.m_Intensity;
@@ -2162,7 +1915,7 @@ namespace Vans::EditorAPI
 			{
 				const auto& source = pointLights[index];
 				PointLightSettings light;
-                light.cookie = ToEditorCookie(lightManager->Cookie(1, static_cast<unsigned>(snapshot.pointLights.size())));
+                light.cookie = lightManager->Cookie(1, static_cast<unsigned>(snapshot.pointLights.size()));
 				light.position = ToEditorVec3(source.m_Position);
 				light.color = ToEditorVec3(source.m_Color);
 				light.intensity = source.m_Intensity;
@@ -2179,7 +1932,7 @@ namespace Vans::EditorAPI
 			{
 				const auto& source = spotLights[index];
 				SpotLightSettings light;
-                light.cookie = ToEditorCookie(lightManager->Cookie(2, static_cast<unsigned>(snapshot.spotLights.size())));
+                light.cookie = lightManager->Cookie(2, static_cast<unsigned>(snapshot.spotLights.size()));
 				light.position = ToEditorVec3(source.m_Position);
 				light.direction = ToEditorVec3(source.m_Direction);
 				light.color = ToEditorVec3(source.m_Color);
@@ -2199,7 +1952,7 @@ namespace Vans::EditorAPI
 			{
 				const auto& source = rectLights[index];
 				RectLightSettings light;
-                light.cookie = ToEditorCookie(lightManager->Cookie(3, static_cast<unsigned>(snapshot.rectLights.size())));
+                light.cookie = lightManager->Cookie(3, static_cast<unsigned>(snapshot.rectLights.size()));
 				light.position = ToEditorVec3(source.m_Position);
 				light.normal = ToEditorVec3(source.m_Normal);
 				light.color = ToEditorVec3(source.m_Color);
@@ -2227,7 +1980,7 @@ namespace Vans::EditorAPI
 			const std::size_t directionalCount = std::min(directionalLights.size(), settings.directionalLights.size());
 			for (std::size_t i = 0; i < directionalCount; ++i)
 			{
-                lightManager->Cookie(0, static_cast<unsigned>(i)) = ToRuntimeCookie(settings.directionalLights[i].cookie);
+                lightManager->Cookie(0, static_cast<unsigned>(i)) = VansGraphics::VansLightCookieSettings(settings.directionalLights[i].cookie);
 				const DirectionalLightSettings& source = settings.directionalLights[i];
 				directionalLights[i].m_Direction = ToRuntimeVec3(source.direction);
 				directionalLights[i].m_Color = ToRuntimeVec3(source.color);
@@ -2265,7 +2018,7 @@ namespace Vans::EditorAPI
 			const std::size_t pointCount = std::min(pointLights.size(), settings.pointLights.size());
 			for (std::size_t i = 0; i < pointCount; ++i)
 			{
-                lightManager->Cookie(1, static_cast<unsigned>(i)) = ToRuntimeCookie(settings.pointLights[i].cookie);
+                lightManager->Cookie(1, static_cast<unsigned>(i)) = VansGraphics::VansLightCookieSettings(settings.pointLights[i].cookie);
 				const PointLightSettings& source = settings.pointLights[i];
 				pointLights[i].m_Position = ToRuntimeVec3(source.position);
 				pointLights[i].m_Color = ToRuntimeVec3(source.color);
@@ -2280,7 +2033,7 @@ namespace Vans::EditorAPI
 			const std::size_t spotCount = std::min(spotLights.size(), settings.spotLights.size());
 			for (std::size_t i = 0; i < spotCount; ++i)
 			{
-                lightManager->Cookie(2, static_cast<unsigned>(i)) = ToRuntimeCookie(settings.spotLights[i].cookie);
+                lightManager->Cookie(2, static_cast<unsigned>(i)) = VansGraphics::VansLightCookieSettings(settings.spotLights[i].cookie);
 				const SpotLightSettings& source = settings.spotLights[i];
 				spotLights[i].m_Position = ToRuntimeVec3(source.position);
 				spotLights[i].m_Direction = ToRuntimeVec3(source.direction);
@@ -2298,7 +2051,7 @@ namespace Vans::EditorAPI
 			const std::size_t rectCount = std::min(rectLights.size(), settings.rectLights.size());
 			for (std::size_t i = 0; i < rectCount; ++i)
 			{
-                lightManager->Cookie(3, static_cast<unsigned>(i)) = ToRuntimeCookie(settings.rectLights[i].cookie);
+                lightManager->Cookie(3, static_cast<unsigned>(i)) = VansGraphics::VansLightCookieSettings(settings.rectLights[i].cookie);
 				const RectLightSettings& source = settings.rectLights[i];
 				rectLights[i].m_Position = ToRuntimeVec3(source.position);
 				rectLights[i].m_Normal = ToRuntimeVec3(source.normal);
@@ -2319,7 +2072,7 @@ namespace Vans::EditorAPI
 			edit.entityGuid = snapshot.entityGuid;
 			edit.space = snapshot.space;
 			edit.position = snapshot.position;
-			edit.rotationDegrees = snapshot.rotationDegrees;
+            edit.rotation=snapshot.rotation;
 			edit.scale = snapshot.scale;
 			edit.writePosition = true;
 			edit.writeRotation = true;
@@ -2390,92 +2143,6 @@ namespace Vans::EditorAPI
 		private:
 			RuntimeTransformEdit m_Edit;
 			RuntimeTransformSnapshot m_Before;
-			bool m_HasBefore = false;
-		};
-
-		class SetRuntimeLightPropertiesCommand final : public IVansEditorRuntimeCommand
-		{
-		public:
-			explicit SetRuntimeLightPropertiesCommand(RuntimeLightPatch patch)
-				: m_Patch(std::move(patch))
-			{
-			}
-
-			void Execute(EngineCommandContext& context) override
-			{
-				auto* scene = static_cast<VansGraphics::VansScene*>(context.GetScene());
-				const RuntimeLightBinding binding = ResolveRuntimeLightBinding(scene, m_Patch);
-				if (!binding.manager)
-					return;
-
-				if (!m_HasBefore)
-				{
-					m_HasBefore = CaptureRuntimeLight(
-						m_Patch,
-						binding,
-						m_BeforeDirectional,
-						m_BeforePoint,
-						m_BeforeSpot,
-						m_BeforeRect);
-					m_BeforeCookie = binding.manager->Cookie(static_cast<unsigned>(m_Patch.type), binding.index);
-                    if (!m_HasBefore)
-						return;
-				}
-
-				ApplyRuntimeLightPatch(m_Patch, binding);
-				CommitRuntimeLighting(scene);
-			}
-
-			void Undo(EngineCommandContext& context) override
-			{
-				if (!m_HasBefore)
-					return;
-
-				auto* scene = static_cast<VansGraphics::VansScene*>(context.GetScene());
-				const RuntimeLightBinding binding = ResolveRuntimeLightBinding(scene, m_Patch);
-                if (binding.manager && binding.index >= 0)
-                    binding.manager->Cookie(static_cast<unsigned>(m_Patch.type), binding.index) = m_BeforeCookie;
-				RestoreRuntimeLight(
-					m_Patch,
-					binding,
-					m_BeforeDirectional,
-					m_BeforePoint,
-					m_BeforeSpot,
-					m_BeforeRect);
-				CommitRuntimeLighting(scene);
-			}
-
-			std::string GetDescription() const override
-			{
-				return "Set runtime light properties";
-			}
-
-			bool CanMergeWith(const IVansEditorRuntimeCommand& other) const override
-			{
-				const auto* next = dynamic_cast<const SetRuntimeLightPropertiesCommand*>(&other);
-				return next
-					&& next->m_Patch.entityGuid == m_Patch.entityGuid
-					&& next->m_Patch.type == m_Patch.type;
-			}
-
-			bool MergeWith(const IVansEditorRuntimeCommand& other, EngineCommandContext& context) override
-			{
-				const auto* next = dynamic_cast<const SetRuntimeLightPropertiesCommand*>(&other);
-				if (!next || next->m_Patch.entityGuid != m_Patch.entityGuid || next->m_Patch.type != m_Patch.type)
-					return false;
-
-				m_Patch = next->m_Patch;
-				Execute(context);
-				return true;
-			}
-
-		private:
-			RuntimeLightPatch m_Patch;
-            VansGraphics::VansLightCookieSettings m_BeforeCookie;
-			VansGraphics::VansDirectionalLight m_BeforeDirectional{};
-			VansGraphics::VansPointLight m_BeforePoint{};
-			VansGraphics::VansSpotLight m_BeforeSpot{};
-			VansGraphics::VansRectLight m_BeforeRect{};
 			bool m_HasBefore = false;
 		};
 
@@ -2866,99 +2533,6 @@ namespace Vans::EditorAPI
 				|| previous.m_WaveParticle.m_RandomSeed != current.m_WaveParticle.m_RandomSeed;
 		}
 
-		ReflectionProbeSettingsSnapshot ToReflectionProbeSettings(VansGraphics::VansReflectionProbeSystem& source)
-		{
-			ReflectionProbeSettingsSnapshot settings;
-			settings.available = true;
-			settings.scenePath = source.GetScenePath();
-			settings.receiverCount = source.GetPlacementResult().receiverCount;
-			settings.coveredReceiverCount = source.GetPlacementResult().coveredReceiverCount;
-			settings.coveredSurfaceFraction = source.GetPlacementResult().coveredSurfaceFraction;
-			settings.reachableSurfaceFraction = source.GetPlacementResult().reachableSurfaceFraction;
-			settings.placementError = source.GetPlacementError();
-			settings.texturePageCount = source.GetTexturePageCount();
-			settings.pendingCaptureCount = source.GetPendingCaptureCount();
-			settings.residentTextureBytes = source.GetResidentTextureBytes();
-
-			const auto& editor = source.GetEditorState();
-			settings.editor.selectedProbeIndex = editor.selectedProbeIndex;
-			settings.editor.showProbeGizmos = editor.showProbeGizmos;
-			settings.editor.showInfluenceVolumes = editor.showInfluenceVolumes;
-			settings.editor.showBlendVolumes = editor.showBlendVolumes;
-			settings.editor.showPlacementGrid = editor.showPlacementGrid;
-			settings.editor.showRegions = editor.showRegions;
-			settings.editor.previewCubemap = editor.previewCubemap;
-			settings.editor.previewFace = editor.previewFace;
-			settings.editor.previewRoughness = editor.previewRoughness;
-			settings.editor.debugView = static_cast<int>(editor.debugView);
-			settings.editor.debugRoughness = editor.debugRoughness;
-			settings.editor.debugExposureEV = editor.debugExposureEV;
-
-			const auto& placement = source.GetPlacementSettings();
-			settings.placement.enabled = placement.enabled;
-			settings.placement.cellSize = placement.cellSize;
-			settings.placement.minCaptureClearance = placement.minCaptureClearance;
-			settings.placement.indoorSpacing = placement.indoorSpacing;
-			settings.placement.corridorSpacing = placement.corridorSpacing;
-			settings.placement.outdoorSpacing = placement.outdoorSpacing;
-			settings.placement.refinementThreshold = placement.refinementThreshold;
-			settings.placement.volumeMin = ToEditorVec3(placement.volumeMin);
-			settings.placement.volumeMax = ToEditorVec3(placement.volumeMax);
-			settings.placement.uniformSpacing = placement.uniformSpacing;
-			settings.placement.uniformBoxSizeScale = placement.uniformBoxSizeScale;
-			settings.placement.uniformProbeResolution = placement.uniformProbeResolution;
-			settings.placement.maxProbeCount = placement.maxProbeCount;
-
-			const auto& lighting = source.GetLightingSettings();
-			settings.lighting.maxBlendCount = lighting.maxBlendCount;
-			settings.lighting.ssrRoughnessFadeStart = lighting.ssrRoughnessFadeStart;
-			settings.lighting.ssrRoughnessFadeEnd = lighting.ssrRoughnessFadeEnd;
-
-
-			const auto& probes = source.GetProbes();
-			const auto& bakeResults = source.GetBakeResults();
-			settings.probes.reserve(probes.size());
-			for (std::size_t i = 0; i < probes.size(); ++i)
-			{
-				const auto& probe = probes[i];
-				ReflectionProbeEntrySnapshot entry;
-				entry.name = probe.name;
-				entry.type = static_cast<int>(probe.type);
-				entry.shape = static_cast<int>(probe.shape);
-				entry.position = ToEditorVec3(probe.position);
-				entry.capturePosition = ToEditorVec3(probe.capturePosition);
-				entry.boxMin = ToEditorVec3(probe.boxMin);
-				entry.boxMax = ToEditorVec3(probe.boxMax);
-				entry.radius = probe.radius;
-				entry.blendDistance = probe.blendDistance;
-				entry.priority = probe.priority;
-				entry.intensity = probe.intensity;
-				entry.specularIntensity = probe.specularIntensity;
-				entry.enabled = probe.enabled;
-				entry.boxProjection = probe.boxProjection;
-				entry.autoGenerated = probe.autoGenerated;
-				entry.editable = !source.IsGeneratedProbe(i);
-				entry.textureResolution = source.GetProbeResolution(i);
-				entry.mipCount = source.GetProbeMipCount(i);
-				entry.bakeStatus = i < bakeResults.size() ? bakeResults[i].status : "No bake result";
-				entry.textureReady = probe.type == VansGraphics::ReflectionProbeType::Sky
-					|| (i < bakeResults.size() && bakeResults[i].valid);
-				settings.probes.push_back(entry);
-			}
-
-			settings.validationErrors = source.ValidatePlacement();
-			return settings;
-		}
-
-		Vans::VansSerializedValue Vec3SerializedValue(const glm::vec3& value)
-		{
-			return Vans::VansSerializedValue::Array({
-				Vans::VansSerializedValue::Float(value.x),
-				Vans::VansSerializedValue::Float(value.y),
-				Vans::VansSerializedValue::Float(value.z)
-			});
-		}
-
 		Vans::VansSerializedValue Vec2SerializedValue(const glm::vec2& value)
 		{
 			return Vans::VansSerializedValue::Array({
@@ -3122,450 +2696,6 @@ namespace Vans::EditorAPI
 			});
 		}
 
-		const char* ReflectionProbeTypeName(VansGraphics::ReflectionProbeType type)
-		{
-			switch (type)
-			{
-			case VansGraphics::ReflectionProbeType::Realtime: return "realtime";
-			case VansGraphics::ReflectionProbeType::Sky: return "sky";
-			default: return "baked";
-			}
-		}
-
-		const char* ReflectionProbeRefreshModeName(VansGraphics::ReflectionProbeRefreshMode mode)
-		{
-			switch (mode)
-			{
-			case VansGraphics::ReflectionProbeRefreshMode::EveryFrame: return "every_frame";
-			case VansGraphics::ReflectionProbeRefreshMode::TimeSliced: return "time_sliced";
-			case VansGraphics::ReflectionProbeRefreshMode::OnDemand: return "on_demand";
-			default: return "on_load";
-			}
-		}
-
-		Vans::VansSerializedValue ReflectionProbePropertyValue(const VansGraphics::VansReflectionProbeDesc& probe)
-		{
-			return Vans::VansSerializedValue::Object({
-				{ "name", Vans::VansSerializedValue::String(probe.name) },
-				{ "type", Vans::VansSerializedValue::String(ReflectionProbeTypeName(probe.type)) },
-				{ "shape", Vans::VansSerializedValue::String(
-					probe.shape == VansGraphics::ReflectionProbeShape::Sphere ? "sphere" : "box") },
-				{ "refreshMode", Vans::VansSerializedValue::String(ReflectionProbeRefreshModeName(probe.refreshMode)) },
-				{ "position", Vec3SerializedValue(probe.position) },
-				{ "capturePosition", Vec3SerializedValue(probe.capturePosition) },
-				{ "boxMin", Vec3SerializedValue(probe.boxMin) },
-				{ "boxMax", Vec3SerializedValue(probe.boxMax) },
-				{ "radius", Vans::VansSerializedValue::Float(probe.radius) },
-				{ "blendDistance", Vans::VansSerializedValue::Float(probe.blendDistance) },
-				{ "priority", Vans::VansSerializedValue::Float(probe.priority) },
-				{ "intensity", Vans::VansSerializedValue::Float(probe.intensity) },
-				{ "specularIntensity", Vans::VansSerializedValue::Float(probe.specularIntensity) },
-				{ "nearPlane", Vans::VansSerializedValue::Float(probe.nearPlane) },
-				{ "farPlane", Vans::VansSerializedValue::Float(probe.farPlane) },
-				{ "resolution", Vans::VansSerializedValue::Int(static_cast<std::int64_t>(probe.resolution)) },
-				{ "cullingMask", Vans::VansSerializedValue::Int(static_cast<std::int64_t>(probe.cullingMask)) },
-				{ "regionId", Vans::VansSerializedValue::Int(static_cast<std::int64_t>(probe.regionId)) },
-				{ "facesPerFrame", Vans::VansSerializedValue::Int(static_cast<std::int64_t>(probe.realtimeFacesPerFrame)) },
-				{ "enabled", Vans::VansSerializedValue::Bool(probe.enabled) },
-				{ "boxProjection", Vans::VansSerializedValue::Bool(probe.boxProjection) },
-				{ "autoGenerated", Vans::VansSerializedValue::Bool(probe.autoGenerated) },
-				{ "portal", Vans::VansSerializedValue::Bool(probe.portal) },
-				{ "cachePath", Vans::VansSerializedValue::String(probe.cachePath) }
-			});
-		}
-
-		Vans::VansSerializedValue ReflectionProbeSerializedValue(
-			const VansGraphics::VansReflectionProbeSystem& source)
-		{
-			const auto& lighting = source.GetLightingSettings();
-			const auto& placement = source.GetPlacementSettings();
-			std::vector<Vans::VansSerializedValue> probes;
-			probes.reserve(source.GetAuthoredProbes().size());
-			for (const VansGraphics::VansReflectionProbeDesc& probe : source.GetAuthoredProbes())
-				probes.push_back(ReflectionProbePropertyValue(probe));
-
-			std::vector<Vans::VansSerializedValue> overrides;
-			for (const auto& probe : source.GetPlacementOverrides()) overrides.push_back(ReflectionProbePropertyValue(probe));
-			return Vans::VansSerializedValue::Object({
-				{ "lighting", Vans::VansSerializedValue::Object({
-					{ "maxBlendCount", Vans::VansSerializedValue::Int(static_cast<std::int64_t>(lighting.maxBlendCount)) },
-					{ "ssrRoughnessFadeStart", Vans::VansSerializedValue::Float(lighting.ssrRoughnessFadeStart) },
-					{ "ssrRoughnessFadeEnd", Vans::VansSerializedValue::Float(lighting.ssrRoughnessFadeEnd) }
-
-				}) },
-				{ "placement", Vans::VansSerializedValue::Object({
-					{ "enabled", Vans::VansSerializedValue::Bool(placement.enabled) },
-					{ "geometryOnly", Vans::VansSerializedValue::Bool(true) },
-					{ "volumeMin", Vec3SerializedValue(placement.volumeMin) },
-					{ "volumeMax", Vec3SerializedValue(placement.volumeMax) },
-					{ "cellSize", Vans::VansSerializedValue::Float(placement.cellSize) },
-					{ "minCaptureClearance", Vans::VansSerializedValue::Float(placement.minCaptureClearance) },
-					{ "overrides", Vans::VansSerializedValue::Array(std::move(overrides)) },
-					{ "indoorSpacing", Vans::VansSerializedValue::Float(placement.indoorSpacing) },
-					{ "corridorSpacing", Vans::VansSerializedValue::Float(placement.corridorSpacing) },
-					{ "outdoorSpacing", Vans::VansSerializedValue::Float(placement.outdoorSpacing) },
-					{ "solidThreshold", Vans::VansSerializedValue::Float(placement.solidThreshold) },
-					{ "refinementThreshold", Vans::VansSerializedValue::Float(placement.refinementThreshold) },
-					{ "maxProbeCount", Vans::VansSerializedValue::Int(static_cast<std::int64_t>(placement.maxProbeCount)) },
-					{ "uniformSpacing", Vans::VansSerializedValue::Float(placement.uniformSpacing) },
-					{ "uniformBoxSizeScale", Vans::VansSerializedValue::Float(placement.uniformBoxSizeScale) },
-					{ "uniformProbeResolution",
-						Vans::VansSerializedValue::Int(static_cast<std::int64_t>(placement.uniformProbeResolution)) }
-				}) },
-				{ "probes", Vans::VansSerializedValue::Array(std::move(probes)) }
-			});
-		}
-
-		bool ApplyReflectionProbeSettingsToSystem(
-			const ReflectionProbeSettingsSnapshot& settings,
-			VansGraphics::VansReflectionProbeSystem& destination, const VansGraphics::VansScene& scene,
-			VansGraphics::VansVKDevice& device)
-		{
-			auto editor = destination.GetEditorState();
-			editor.selectedProbeIndex = settings.editor.selectedProbeIndex;
-			editor.showProbeGizmos = settings.editor.showProbeGizmos;
-			editor.showInfluenceVolumes = settings.editor.showInfluenceVolumes;
-			editor.showBlendVolumes = settings.editor.showBlendVolumes;
-			editor.showPlacementGrid = settings.editor.showPlacementGrid;
-			editor.showRegions = settings.editor.showRegions;
-			editor.previewCubemap = settings.editor.previewCubemap;
-			editor.previewFace = std::clamp(settings.editor.previewFace, 0, 5);
-			editor.previewRoughness = std::clamp(settings.editor.previewRoughness, 0.0f, 1.0f);
-			editor.debugView = static_cast<VansGraphics::ReflectionProbeDebugView>(std::clamp(settings.editor.debugView, 0,
-				static_cast<int>(VansGraphics::ReflectionProbeDebugView::DirectLightingContribution)));
-			editor.debugRoughness = std::isfinite(settings.editor.debugRoughness) ? std::clamp(settings.editor.debugRoughness, 0.0f, 1.0f) : 0.0f;
-			editor.debugExposureEV = std::isfinite(settings.editor.debugExposureEV) ? std::clamp(settings.editor.debugExposureEV, -10.0f, 10.0f) : 0.0f;
-
-			auto placement = destination.GetPlacementSettings();
-			placement.enabled = settings.placement.enabled;
-			placement.cellSize = std::max(settings.placement.cellSize, 0.05f);
-			placement.minCaptureClearance = std::max(settings.placement.minCaptureClearance, 0.001f);
-			placement.indoorSpacing = std::max(settings.placement.indoorSpacing, placement.cellSize);
-			placement.corridorSpacing = std::max(settings.placement.corridorSpacing, placement.cellSize);
-			placement.outdoorSpacing = std::max(settings.placement.outdoorSpacing, placement.cellSize);
-			placement.refinementThreshold = std::isfinite(settings.placement.refinementThreshold)
-				? std::clamp(settings.placement.refinementThreshold, 0.0f, 0.1f) : placement.refinementThreshold;
-			placement.volumeMin = ToRuntimeVec3(settings.placement.volumeMin);
-			placement.volumeMax = ToRuntimeVec3(settings.placement.volumeMax);
-			placement.uniformSpacing = settings.placement.uniformSpacing;
-			placement.uniformBoxSizeScale = settings.placement.uniformBoxSizeScale;
-			placement.uniformProbeResolution = std::clamp(settings.placement.uniformProbeResolution, 32u, 512u);
-			placement.maxProbeCount = std::clamp(settings.placement.maxProbeCount, 1u, 4096u);
-
-			auto lighting = destination.GetLightingSettings();
-			lighting.maxBlendCount = std::clamp(settings.lighting.maxBlendCount, 1u, 4u);
-			lighting.ssrRoughnessFadeStart = settings.lighting.ssrRoughnessFadeStart;
-			lighting.ssrRoughnessFadeEnd = settings.lighting.ssrRoughnessFadeEnd;
-
-
-			auto probes = destination.GetProbes();
-			const std::size_t probeCount = std::min(probes.size(), settings.probes.size());
-			for (std::size_t i = 0; i < probeCount; ++i)
-			{
-				auto& probe = probes[i];
-				const ReflectionProbeEntrySnapshot& entry = settings.probes[i];
-				probe.position = ToRuntimeVec3(entry.position);
-				probe.capturePosition = ToRuntimeVec3(entry.capturePosition);
-				probe.boxMin = ToRuntimeVec3(entry.boxMin);
-				probe.boxMax = ToRuntimeVec3(entry.boxMax);
-				probe.radius = entry.radius;
-				probe.blendDistance = entry.blendDistance;
-				probe.priority = entry.priority;
-				probe.intensity = entry.intensity;
-				probe.specularIntensity = entry.specularIntensity;
-				probe.enabled = entry.enabled;
-				probe.boxProjection = entry.boxProjection;
-			}
-
-			return destination.ApplySettings(scene, device, placement, lighting, editor, probes, false);
-		}
-
-		enum class ReflectionLayoutAction { Generate, RestoreAuthored, Pin };
-		class ReflectionLayoutTransaction final : public VansGraphics::IVansRenderThreadTransaction
-		{
-		public:
-			ReflectionLayoutTransaction(VansGraphics::VansScene& scene, ReflectionLayoutAction action, size_t index = 0)
-				: m_Scene(scene), m_Action(action), m_Index(index) {}
-			bool Execute(VansGraphics::VansGraphicsDevice& backend) override
-			{
-				VANS_ASSERT_RENDER_THREAD();
-				auto* device = dynamic_cast<VansGraphics::VansVKDevice*>(&backend);
-				auto* probes = m_Scene.GetReflectionProbeSystem();
-				if (!device || !probes || !backend.WaitForIdle()) return false;
-				if (m_Action == ReflectionLayoutAction::Generate)
-				{
-					if (!probes->GenerateAutoProbes(m_Scene, *device)) return false;
-				}
-				else if (m_Action == ReflectionLayoutAction::RestoreAuthored)
-				{
-					if (!probes->ClearAutoProbes(m_Scene, *device)) return false;
-				}
-				else { probes->ConvertToManual(m_Index); probes->UploadMetadata(); return true; }
-				return true;
-			}
-		private:
-			VansGraphics::VansScene& m_Scene;
-			ReflectionLayoutAction m_Action;
-			size_t m_Index;
-		};
-
-		CloudSettings ToCloudSettings(const Vans::VansSceneVolumetricCloudSettingsConfig& source)
-		{
-			CloudSettings settings;
-			settings.enabled = source.enabled;
-			settings.cloudMinHeight = source.cloudMinHeight;
-			settings.cloudMaxHeight = source.cloudMaxHeight;
-			settings.density = source.density;
-			settings.coverage = source.coverage;
-			settings.sunBrightness = source.sunBrightness;
-			settings.mainTileMeters = source.mainTileMeters;
-			settings.detailTileMeters = source.detailTileMeters;
-			settings.mainHeightScale = source.mainHeightScale;
-			settings.detailHeightScale = source.detailHeightScale;
-			settings.thresholdLowCoverage = source.thresholdLowCoverage;
-			settings.thresholdHighCoverage = source.thresholdHighCoverage;
-			settings.densityRemapLow = source.densityRemapLow;
-			settings.densityRemapHigh = source.densityRemapHigh;
-			settings.mainErosionStrength = source.mainErosionStrength;
-			settings.detailErosionStrength = source.detailErosionStrength;
-			settings.edgeErosionStrength = source.edgeErosionStrength;
-			settings.verticalShapePower = source.verticalShapePower;
-			settings.detailErosionLow = source.detailErosionLow;
-			settings.detailErosionHigh = source.detailErosionHigh;
-			settings.detailEdgeStrength = source.detailEdgeStrength;
-			settings.sigmaTRef = source.sigmaTRef;
-			settings.viewAbsorption = source.viewAbsorption;
-			settings.lightAbsorption = source.lightAbsorption;
-			settings.singleScatteringAlbedo = source.singleScatteringAlbedo;
-			settings.forwardEccentricity = source.forwardEccentricity;
-			settings.backwardEccentricity = source.backwardEccentricity;
-			settings.msAttenuation = source.msAttenuation;
-			settings.msContribution = source.msContribution;
-			settings.msEccentricity = source.msEccentricity;
-			settings.scatteringTintR = source.scatteringTintR;
-			settings.scatteringTintG = source.scatteringTintG;
-			settings.scatteringTintB = source.scatteringTintB;
-			settings.scatterSourceODScale = source.scatterSourceODScale;
-			settings.scatterSourceCurvePow = source.scatterSourceCurvePow;
-			settings.aoUpwardScale = source.aoUpwardScale;
-			settings.ambientBottomStrength = source.ambientBottomStrength;
-			settings.ambientTopStrength = source.ambientTopStrength;
-			settings.ambientDuskWarmth = source.ambientDuskWarmth;
-			settings.boundaryConfidence = source.boundaryConfidence;
-			settings.boundaryWrap = source.boundaryWrap;
-			settings.phiFwdIntensity = source.phiFwdIntensity;
-			settings.phiFwdDepthPow = source.phiFwdDepthPow;
-			settings.phiFwdDepthBias = source.phiFwdDepthBias;
-			settings.phiFwdMSBuildScale = source.phiFwdMSBuildScale;
-			settings.phiFwdCompress = source.phiFwdCompress;
-			settings.phiFwdMaxDistance = source.phiFwdMaxDistance;
-			settings.phiFwdConeRatio = source.phiFwdConeRatio;
-			settings.phiFwdMinStep = source.phiFwdMinStep;
-			settings.lightStepCount = source.lightStepCount;
-			settings.boundaryGradientStep = source.boundaryGradientStep;
-			settings.boundaryGradientStrength = source.boundaryGradientStrength;
-			settings.shadingDebugMode = source.shadingDebugMode;
-			settings.shadow.enabled = source.shadow.enabled;
-			settings.shadow.atmosphereStrength = source.shadow.atmosphereStrength;
-			settings.shadow.ambientOcclusionStrength = source.shadow.ambientOcclusionStrength;
-			return settings;
-		}
-
-		Vans::VansSceneVolumetricCloudSettingsConfig ToRuntimeCloudSettings(
-			const CloudSettings& settings,
-			Vans::VansSceneVolumetricCloudSettingsConfig destination = {})
-		{
-			destination.enabled = settings.enabled;
-			destination.cloudMinHeight = settings.cloudMinHeight;
-			destination.cloudMaxHeight = settings.cloudMaxHeight;
-			destination.density = settings.density;
-			destination.coverage = settings.coverage;
-			destination.sunBrightness = settings.sunBrightness;
-			destination.mainTileMeters = settings.mainTileMeters;
-			destination.detailTileMeters = settings.detailTileMeters;
-			destination.mainHeightScale = settings.mainHeightScale;
-			destination.detailHeightScale = settings.detailHeightScale;
-			destination.thresholdLowCoverage = settings.thresholdLowCoverage;
-			destination.thresholdHighCoverage = settings.thresholdHighCoverage;
-			destination.densityRemapLow = settings.densityRemapLow;
-			destination.densityRemapHigh = settings.densityRemapHigh;
-			destination.mainErosionStrength = settings.mainErosionStrength;
-			destination.detailErosionStrength = settings.detailErosionStrength;
-			destination.edgeErosionStrength = settings.edgeErosionStrength;
-			destination.verticalShapePower = settings.verticalShapePower;
-			destination.detailErosionLow = settings.detailErosionLow;
-			destination.detailErosionHigh = settings.detailErosionHigh;
-			destination.detailEdgeStrength = settings.detailEdgeStrength;
-			destination.sigmaTRef = settings.sigmaTRef;
-			destination.viewAbsorption = settings.viewAbsorption;
-			destination.lightAbsorption = settings.lightAbsorption;
-			destination.singleScatteringAlbedo = settings.singleScatteringAlbedo;
-			destination.forwardEccentricity = settings.forwardEccentricity;
-			destination.backwardEccentricity = settings.backwardEccentricity;
-			destination.msAttenuation = settings.msAttenuation;
-			destination.msContribution = settings.msContribution;
-			destination.msEccentricity = settings.msEccentricity;
-			destination.scatteringTintR = settings.scatteringTintR;
-			destination.scatteringTintG = settings.scatteringTintG;
-			destination.scatteringTintB = settings.scatteringTintB;
-			destination.scatterSourceODScale = settings.scatterSourceODScale;
-			destination.scatterSourceCurvePow = settings.scatterSourceCurvePow;
-			destination.aoUpwardScale = settings.aoUpwardScale;
-			destination.ambientBottomStrength = settings.ambientBottomStrength;
-			destination.ambientTopStrength = settings.ambientTopStrength;
-			destination.ambientDuskWarmth = settings.ambientDuskWarmth;
-			destination.boundaryConfidence = settings.boundaryConfidence;
-			destination.boundaryWrap = settings.boundaryWrap;
-			destination.phiFwdIntensity = settings.phiFwdIntensity;
-			destination.phiFwdDepthPow = settings.phiFwdDepthPow;
-			destination.phiFwdDepthBias = settings.phiFwdDepthBias;
-			destination.phiFwdMSBuildScale = settings.phiFwdMSBuildScale;
-			destination.phiFwdCompress = settings.phiFwdCompress;
-			destination.phiFwdMaxDistance = settings.phiFwdMaxDistance;
-			destination.phiFwdConeRatio = settings.phiFwdConeRatio;
-			destination.phiFwdMinStep = settings.phiFwdMinStep;
-			destination.lightStepCount = settings.lightStepCount;
-			destination.boundaryGradientStep = settings.boundaryGradientStep;
-			destination.boundaryGradientStrength = settings.boundaryGradientStrength;
-			destination.shadingDebugMode = settings.shadingDebugMode;
-			destination.shadow.enabled = settings.shadow.enabled;
-			destination.shadow.atmosphereStrength = settings.shadow.atmosphereStrength;
-			destination.shadow.ambientOcclusionStrength = settings.shadow.ambientOcclusionStrength;
-			return destination;
-		}
-
-		EnvironmentSettings ToAPIEnvironmentSettings(
-			const Vans::VansSceneEnvironmentSettingsConfig& source)
-		{
-			EnvironmentSettings settings;
-        settings.skyLighting.intensity = source.skyLighting.intensity;
-			settings.planet.centerWorldMeters = source.planet.centerWorldMeters;
-			settings.planet.bottomRadiusMeters = source.planet.bottomRadiusMeters;
-			settings.planet.atmosphereHeightMeters = source.planet.atmosphereHeightMeters;
-			const auto& src = source.physicalAtmosphere;
-			auto& dst = settings.physicalAtmosphere;
-			dst.enabled = src.enabled;
-			dst.groundAlbedo = src.groundAlbedo;
-			dst.rayleigh.scatteringPerMeterAtGround =
-				src.rayleigh.scatteringPerMeterAtGround;
-			dst.rayleigh.densityScaleHeightMeters =
-				src.rayleigh.densityScaleHeightMeters;
-			dst.mie.scatteringPerMeterAtGround = src.mie.scatteringPerMeterAtGround;
-			dst.mie.absorptionPerMeterAtGround = src.mie.absorptionPerMeterAtGround;
-			dst.mie.densityScaleHeightMeters = src.mie.densityScaleHeightMeters;
-			dst.mie.anisotropy = src.mie.anisotropy;
-			dst.ozone.absorptionPerMeter = src.ozone.absorptionPerMeter;
-			dst.ozone.centerAltitudeMeters = src.ozone.centerAltitudeMeters;
-			dst.ozone.halfWidthMeters = src.ozone.halfWidthMeters;
-			dst.aerialPerspective.distanceScale = src.aerialPerspective.distanceScale;
-			dst.mainLightVolumetricScatteringScale =
-				src.mainLightVolumetricScatteringScale;
-			dst.celestialBodies.reserve(src.celestialBodies.size());
-			for (const auto& sourceBody : src.celestialBodies)
-			{
-				CelestialBodySettings body;
-				body.name = sourceBody.name;
-				body.lightEntityId = sourceBody.lightEntityId;
-				body.disk.enabled = sourceBody.disk.enabled;
-				body.disk.angularRadiusRadians = sourceBody.disk.angularRadiusRadians;
-				body.disk.featherRadians = sourceBody.disk.featherRadians;
-				body.disk.radianceScale = sourceBody.disk.radianceScale;
-				body.disk.occlusionStrength = sourceBody.disk.occlusionStrength;
-				dst.celestialBodies.push_back(std::move(body));
-			}
-			settings.heightFog.enabled = source.heightFog.enabled;
-			settings.heightFog.groundHeightWorldMeters =
-				source.heightFog.groundHeightWorldMeters;
-			settings.heightFog.visibilityAtGroundMeters =
-				source.heightFog.visibilityAtGroundMeters;
-			settings.heightFog.densityFalloffHeightMeters =
-				source.heightFog.densityFalloffHeightMeters;
-			settings.heightFog.startDistanceMeters = source.heightFog.startDistanceMeters;
-			settings.heightFog.nearFadeDistanceMeters =
-				source.heightFog.nearFadeDistanceMeters;
-			settings.heightFog.maximumDistanceMeters =
-				source.heightFog.maximumDistanceMeters;
-			settings.heightFog.farFadeDistanceMeters =
-				source.heightFog.farFadeDistanceMeters;
-			settings.heightFog.singleScatteringAlbedo =
-				source.heightFog.singleScatteringAlbedo;
-			settings.heightFog.anisotropy = source.heightFog.anisotropy;
-			settings.heightFog.emissivePerMeter = source.heightFog.emissivePerMeter;
-			settings.heightFog.skyLightingScale = source.heightFog.skyLightingScale;
-			settings.heightFog.mainLightVolumetricScale =
-				source.heightFog.mainLightVolumetricScale;
-			settings.heightFog.receiveCloudShadows =
-				source.heightFog.receiveCloudShadows;
-			settings.volumetricClouds = ToCloudSettings(source.volumetricClouds);
-			return settings;
-		}
-
-		Vans::VansSceneEnvironmentSettingsConfig ToRuntimeEnvironmentSettings(
-			const EnvironmentSettings& source)
-		{
-			Vans::VansSceneEnvironmentSettingsConfig settings;
-        settings.skyLighting.intensity = std::isfinite(source.skyLighting.intensity) ? std::max(source.skyLighting.intensity, 0.0f) : 1.0f;
-			settings.planet.centerWorldMeters = source.planet.centerWorldMeters;
-			settings.planet.bottomRadiusMeters = source.planet.bottomRadiusMeters;
-			settings.planet.atmosphereHeightMeters = source.planet.atmosphereHeightMeters;
-			const auto& src = source.physicalAtmosphere;
-			auto& dst = settings.physicalAtmosphere;
-			dst.enabled = src.enabled;
-			dst.groundAlbedo = src.groundAlbedo;
-			dst.rayleigh.scatteringPerMeterAtGround =
-				src.rayleigh.scatteringPerMeterAtGround;
-			dst.rayleigh.densityScaleHeightMeters =
-				src.rayleigh.densityScaleHeightMeters;
-			dst.mie.scatteringPerMeterAtGround = src.mie.scatteringPerMeterAtGround;
-			dst.mie.absorptionPerMeterAtGround = src.mie.absorptionPerMeterAtGround;
-			dst.mie.densityScaleHeightMeters = src.mie.densityScaleHeightMeters;
-			dst.mie.anisotropy = src.mie.anisotropy;
-			dst.ozone.absorptionPerMeter = src.ozone.absorptionPerMeter;
-			dst.ozone.centerAltitudeMeters = src.ozone.centerAltitudeMeters;
-			dst.ozone.halfWidthMeters = src.ozone.halfWidthMeters;
-			dst.aerialPerspective.distanceScale = src.aerialPerspective.distanceScale;
-			dst.mainLightVolumetricScatteringScale =
-				src.mainLightVolumetricScatteringScale;
-			dst.celestialBodies.reserve(src.celestialBodies.size());
-			for (const auto& sourceBody : src.celestialBodies)
-			{
-				Vans::VansSceneCelestialBodySettingsConfig body;
-				body.name = sourceBody.name;
-				body.lightEntityId = sourceBody.lightEntityId;
-				body.disk.enabled = sourceBody.disk.enabled;
-				body.disk.angularRadiusRadians = sourceBody.disk.angularRadiusRadians;
-				body.disk.featherRadians = sourceBody.disk.featherRadians;
-				body.disk.radianceScale = sourceBody.disk.radianceScale;
-				body.disk.occlusionStrength = sourceBody.disk.occlusionStrength;
-				dst.celestialBodies.push_back(std::move(body));
-			}
-			settings.heightFog.enabled = source.heightFog.enabled;
-			settings.heightFog.groundHeightWorldMeters =
-				source.heightFog.groundHeightWorldMeters;
-			settings.heightFog.visibilityAtGroundMeters =
-				source.heightFog.visibilityAtGroundMeters;
-			settings.heightFog.densityFalloffHeightMeters =
-				source.heightFog.densityFalloffHeightMeters;
-			settings.heightFog.startDistanceMeters = source.heightFog.startDistanceMeters;
-			settings.heightFog.nearFadeDistanceMeters =
-				source.heightFog.nearFadeDistanceMeters;
-			settings.heightFog.maximumDistanceMeters =
-				source.heightFog.maximumDistanceMeters;
-			settings.heightFog.farFadeDistanceMeters =
-				source.heightFog.farFadeDistanceMeters;
-			settings.heightFog.singleScatteringAlbedo =
-				source.heightFog.singleScatteringAlbedo;
-			settings.heightFog.anisotropy = source.heightFog.anisotropy;
-			settings.heightFog.emissivePerMeter = source.heightFog.emissivePerMeter;
-			settings.heightFog.skyLightingScale = source.heightFog.skyLightingScale;
-			settings.heightFog.mainLightVolumetricScale =
-				source.heightFog.mainLightVolumetricScale;
-			settings.heightFog.receiveCloudShadows =
-				source.heightFog.receiveCloudShadows;
-			settings.volumetricClouds = ToRuntimeCloudSettings(source.volumetricClouds);
-			return settings;
-		}
-
 		RainWeatherSettingsSnapshot ToAPIRainWeatherSettings(
 			const Vans::VansRainSettings& settings,
 			const Vans::VansRainState& state)
@@ -3579,9 +2709,6 @@ namespace Vans::EditorAPI
 			snapshot.dryingHalfLifeSeconds = settings.dryingHalfLifeSeconds;
 			snapshot.puddleFillHalfLifeSeconds = settings.puddleFillHalfLifeSeconds;
 			snapshot.puddleDrainHalfLifeSeconds = settings.puddleDrainHalfLifeSeconds;
-			snapshot.windDirectionX = settings.windDirectionX;
-			snapshot.windDirectionZ = settings.windDirectionZ;
-			snapshot.windSpeedMetersPerSecond = settings.windSpeedMetersPerSecond;
 			snapshot.fallSpeedMetersPerSecond = settings.fallSpeedMetersPerSecond;
 			snapshot.maximumVisibleDistanceMeters = settings.maximumVisibleDistanceMeters;
 			snapshot.splashLifetimeSeconds = settings.splashLifetimeSeconds;
@@ -3609,9 +2736,6 @@ namespace Vans::EditorAPI
 			settings.dryingHalfLifeSeconds = snapshot.dryingHalfLifeSeconds;
 			settings.puddleFillHalfLifeSeconds = snapshot.puddleFillHalfLifeSeconds;
 			settings.puddleDrainHalfLifeSeconds = snapshot.puddleDrainHalfLifeSeconds;
-			settings.windDirectionX = snapshot.windDirectionX;
-			settings.windDirectionZ = snapshot.windDirectionZ;
-			settings.windSpeedMetersPerSecond = snapshot.windSpeedMetersPerSecond;
 			settings.fallSpeedMetersPerSecond = snapshot.fallSpeedMetersPerSecond;
 			settings.maximumVisibleDistanceMeters = snapshot.maximumVisibleDistanceMeters;
 			settings.splashLifetimeSeconds = snapshot.splashLifetimeSeconds;
@@ -3829,6 +2953,38 @@ namespace Vans::EditorAPI
 			bool m_HasBefore = false;
 		};
 
+        class SetWindWeatherSettingsCommand final : public IVansEditorRuntimeCommand
+        {
+        public:
+            explicit SetWindWeatherSettingsCommand(Vans::VansWindSettings settings) : m_Settings(settings) {}
+            void Execute(EngineCommandContext& context) override
+            {
+                auto* scene = static_cast<VansGraphics::VansScene*>(context.GetScene());
+                if (!scene) return;
+                if (!m_Before) m_Before = scene->GetWindSettings();
+                std::string error;
+                if (!scene->ApplyWindSettings(m_Settings, error)) VANS_LOG_ERROR("[WeatherEditor] " << error);
+            }
+            void Undo(EngineCommandContext& context) override
+            {
+                auto* scene = static_cast<VansGraphics::VansScene*>(context.GetScene());
+                if (!scene || !m_Before) return;
+                std::string error;
+                if (!scene->ApplyWindSettings(*m_Before, error)) VANS_LOG_ERROR("[WeatherEditor] Wind undo: " << error);
+            }
+            std::string GetDescription() const override { return "Set wind weather settings"; }
+            bool CanMergeWith(const IVansEditorRuntimeCommand& other) const override
+            { return dynamic_cast<const SetWindWeatherSettingsCommand*>(&other) != nullptr; }
+            bool MergeWith(const IVansEditorRuntimeCommand& other, EngineCommandContext& context) override
+            {
+                const auto* next = dynamic_cast<const SetWindWeatherSettingsCommand*>(&other);
+                if (!next) return false;
+                m_Settings = next->m_Settings; Execute(context); return true;
+            }
+        private:
+            Vans::VansWindSettings m_Settings;
+            std::optional<Vans::VansWindSettings> m_Before;
+        };
 		class SetRainWeatherSettingsCommand final : public IVansEditorRuntimeCommand
 		{
 		public:
@@ -4069,136 +3225,6 @@ namespace Vans::EditorAPI
 		m_AllowNextCommandMerge = false;
 	}
 
-	std::vector<AssetEntry> EngineAPIImpl::QueryAssets(AssetTypeFilter filter) const
-	{
-		std::vector<AssetEntry> entries;
-		const Vans::VansAssetDatabase* database = Vans::VansProjectManager::Get().GetAssetDatabase();
-		if (!database)
-			return entries;
-
-		for (const Vans::VansAssetRecord& record : database->All())
-		{
-			if (record.state == Vans::VansAssetState::Missing)
-				continue;
-
-			const AssetType type = ToEditorAssetType(record.type);
-			if (filter.type != AssetType::Unknown && type != filter.type)
-				continue;
-			if (!filter.includeUnknown && type == AssetType::Unknown)
-				continue;
-			if (filter.requiredCapability == AssetQueryCapability::SkeletalModel &&
-				!record.hasSkeletalMesh)
-			{
-				continue;
-			}
-
-			AssetEntry entry;
-			entry.id = 0;
-			entry.guid = record.guid.ToString();
-			entry.name = record.sourcePath.filename().string();
-			entry.relativePath = record.sourcePath.string();
-			entry.type = type;
-			entries.push_back(std::move(entry));
-		}
-
-		return entries;
-	}
-
-	ProjectBrowserRootSnapshot EngineAPIImpl::GetProjectBrowserRoot() const
-	{
-		ProjectBrowserRootSnapshot snapshot;
-		auto& projectManager = Vans::VansProjectManager::Get();
-		if (projectManager.IsProjectLoaded())
-		{
-			snapshot.projectLoaded = true;
-			snapshot.rootPath = projectManager.GetProjectRootPath();
-			snapshot.rootLabel = projectManager.GetProjectName();
-            if (const auto* database = projectManager.GetAssetDatabase()) snapshot.assetsRootPath = database->AssetsRoot().string();
-			return snapshot;
-		}
-
-		const std::string& engineRoot = projectManager.GetPathResolver().GetEngineRoot();
-		if (!engineRoot.empty())
-			snapshot.rootPath = (std::filesystem::path(engineRoot) / "EngineAssets").string();
-		snapshot.rootLabel = "EngineAssets";
-		return snapshot;
-	}
-
-	AssetDragPayload EngineAPIImpl::CreateAssetDragPayload(const std::string& assetPath)
-	{
-		AssetDragPayload payload;
-		auto& projectManager = Vans::VansProjectManager::Get();
-		if (!projectManager.IsProjectLoaded())
-			return payload;
-
-		Vans::VansAssetDatabase* database = projectManager.GetAssetDatabase();
-		if (!database)
-			return payload;
-
-		const std::filesystem::path sourcePath(assetPath);
-		std::string registrationError;
-		if (!database->Find(sourcePath))
-			database->RegisterOrRefresh(
-				sourcePath,
-				VansAssetOperationPolicy::Authoring(),
-				registrationError);
-
-		if (const auto record = database->Find(sourcePath))
-		{
-			payload.available = true;
-			payload.guid = record->guid.ToString();
-			payload.sourcePath = record->sourcePath.string();
-			payload.displayName = record->sourcePath.filename().string();
-			payload.assetType = ToEditorAssetType(record->type);
-		}
-		else
-		{
-			payload.error = registrationError;
-		}
-
-		return payload;
-	}
-
-	AssetGuidResolution EngineAPIImpl::ResolveAssetGuid(const std::string& assetGuid) const
-	{
-		AssetGuidResolution resolution;
-		Vans::VansAssetGuid guid;
-		if (!Vans::VansAssetGuid::TryParse(assetGuid, guid))
-			return resolution;
-
-		const Vans::VansAssetDatabase* database = Vans::VansProjectManager::Get().GetAssetDatabase();
-		if (!database)
-			return resolution;
-
-		const auto record = database->Find(guid);
-		if (!record || record->state == Vans::VansAssetState::Missing)
-			return resolution;
-
-		resolution.found = true;
-		resolution.asset.id = 0;
-		resolution.asset.guid = record->guid.ToString();
-		resolution.asset.name = record->sourcePath.filename().string();
-		resolution.asset.relativePath = record->sourcePath.string();
-		resolution.asset.type = ToEditorAssetType(record->type);
-		resolution.sourcePath = record->sourcePath.string();
-		Vans::VansTextureAssetImportSettings import;
-		if (record->type == Vans::VansAssetType::Texture)
-		{
-			const auto meta = Vans::VansProjectManager::Get().GetAssetObjectRepository()
-				.ResolveLatest<Vans::VansAssetMeta>(guid);
-			std::string error;
-			if (meta) Vans::VansAssetDatabase::ReadTextureImportSettings(*meta, import, error);
-		}
-		resolution.textureImport.available = import.available;
-		resolution.textureImport.linear = import.linear;
-		resolution.textureImport.compressed = import.compressed;
-		resolution.textureImport.mipmapped = import.mipmapped;
-		resolution.textureImport.channelCount = import.channelCount;
-		resolution.textureImport.precision = import.precision;
-		resolution.textureImport.maxResidentDimension = import.maxResidentDimension;
-		return resolution;
-	}
-
     ParticleAuthoringSchemaSnapshot EngineAPIImpl::GetParticleAuthoringSchema() const
     {
         ParticleAuthoringSchemaSnapshot result;
@@ -4209,900 +3235,6 @@ namespace Vans::EditorAPI
         return result;
     }
 
-	ShaderAuthoringSchemaSnapshot EngineAPIImpl::GetShaderAuthoringSchema(
-		const std::string& shaderAssetGuid) const
-	{
-		ShaderAuthoringSchemaSnapshot snapshot;
-		Vans::VansAssetGuid guid;
-		if (!Vans::VansAssetGuid::TryParse(shaderAssetGuid, guid))
-		{
-			snapshot.message = "Shader schema asset GUID is invalid";
-			return snapshot;
-		}
-		Vans::VansAssetObjectHandle<Vans::VansShaderAuthoringAsset> handle;
-		const auto asset = Vans::VansProjectManager::Get().GetAssetObjectRepository()
-			.ResolveLatest<Vans::VansShaderAuthoringAsset>(guid, &handle);
-		if (!asset)
-		{
-			snapshot.message = "Shader schema memory object is unavailable";
-			return snapshot;
-		}
-		snapshot.available = true;
-		snapshot.generation = handle.generation;
-		snapshot.parametersCanonicalJson =
-			Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(asset->parameters).dump();
-		return snapshot;
-	}
-
-	LocalFogFieldPreviewSnapshot EngineAPIImpl::GetLocalFogFieldPreview(
-		const LocalFogFieldPreviewRequest& request) const
-	{
-		LocalFogFieldPreviewSnapshot snapshot;
-		Vans::VansAssetGuid guid;
-		if (!Vans::VansAssetGuid::TryParse(request.assetGuid, guid))
-		{
-			snapshot.message = "Local Fog preview asset GUID is invalid";
-			return snapshot;
-		}
-
-		const Vans::VansAssetDatabase* database =
-			Vans::VansProjectManager::Get().GetAssetDatabase();
-		if (!database)
-		{
-			snapshot.message = "No project asset database is available";
-			return snapshot;
-		}
-		const std::optional<Vans::VansAssetRecord> record = database->Find(guid);
-		if (!record || record->state == Vans::VansAssetState::Missing ||
-			record->type != Vans::VansAssetType::Texture)
-		{
-			snapshot.message = "Local Fog preview asset is not an available Texture";
-			return snapshot;
-		}
-
-		Vans::VansLocalFogTextureChannel channel0{};
-		Vans::VansLocalFogTextureChannel channel1{};
-		const bool validChannels =
-			request.kind == LocalFogFieldPreviewKind::FlowVector
-			? Vans::TryParseLocalFogVector2TextureChannels(
-				request.channels, channel0, channel1)
-			: Vans::TryParseLocalFogScalarTextureChannels(
-				request.channels, channel0);
-		if (!validChannels)
-		{
-			snapshot.message = "Local Fog preview channel selection is invalid";
-			return snapshot;
-		}
-
-		const Vans::VansLocalFogFieldTextureImportSettings importSettings{
-			record->textureImport.linear,
-			record->textureImport.compressed,
-			record->textureImport.mipmapped,
-			record->textureImport.channelCount,
-			record->textureImport.precision
-		};
-		if (!record->textureImport.available ||
-			!Vans::ValidateLocalFogFieldTextureImportSettings(
-				importSettings,
-				Vans::RequiredLocalFogFieldChannelCount(request.channels)))
-		{
-			snapshot.message =
-				"Local Fog preview requires a valid linear low8 field texture import";
-			return snapshot;
-		}
-
-		return m_LocalFogFieldPreviewService.Build(
-			request,
-			record->sourcePath.string(),
-			record->sourceHash,
-			record->metaHash,
-			record->generation);
-	}
-
-	ProjectAssetCreateResult EngineAPIImpl::CreateProjectAsset(
-		const ProjectAssetCreateRequest& request)
-	{
-		ProjectAssetCreateResult result;
-		auto& projectManager = Vans::VansProjectManager::Get();
-		if (!projectManager.IsProjectLoaded())
-		{
-			result.message = "Open a project before creating an asset";
-			return result;
-		}
-
-		if (request.directoryPath.empty())
-		{
-			result.message = "Choose a valid project folder before creating an asset";
-			return result;
-		}
-
-		std::error_code directoryError;
-		std::error_code rootError;
-		const std::filesystem::path directory =
-			std::filesystem::weakly_canonical(request.directoryPath, directoryError);
-		const std::filesystem::path projectRoot = std::filesystem::weakly_canonical(
-			projectManager.GetProjectRootPath(), rootError);
-		if (directoryError || rootError || !std::filesystem::is_directory(directory))
-		{
-			result.message = "Choose a valid project folder before creating an asset";
-			return result;
-		}
-
-		const std::filesystem::path relative = directory.lexically_relative(projectRoot);
-		bool insideProject = directory == projectRoot || (!relative.empty() && !relative.is_absolute());
-		for (const std::filesystem::path& part : relative)
-			if (part == "..")
-				insideProject = false;
-		if (!insideProject)
-		{
-			result.message = "Asset creation folder is outside the current project";
-			return result;
-		}
-
-		if (request.kind == ProjectAssetCreationKind::AnimatorController ||
-			request.kind == ProjectAssetCreationKind::BoneMask)
-		{
-			AnimationAuthoringAssetCreateRequest animationRequest;
-			animationRequest.directoryPath = directory.string();
-			animationRequest.kind = request.kind == ProjectAssetCreationKind::AnimatorController
-				? AnimationAuthoringAssetKind::Animator
-				: AnimationAuthoringAssetKind::BoneMask;
-			const AnimationAuthoringAssetCreateResult animationResult =
-				AnimationAuthoringBridge::CreateAsset(animationRequest);
-			result.success = animationResult.success;
-			result.message = animationResult.message;
-			result.assetPath = animationResult.assetPath;
-			return result;
-		}
-
-		auto makeUniquePath = [&](const std::string& baseName, const std::string& extension)
-		{
-			std::filesystem::path candidate = directory / (baseName + extension);
-			if (!std::filesystem::exists(candidate))
-				return candidate;
-			for (int index = 1; index < 1000; ++index)
-			{
-				candidate = directory / (baseName + " " + std::to_string(index) + extension);
-				if (!std::filesystem::exists(candidate))
-					return candidate;
-			}
-			return std::filesystem::path{};
-		};
-
-		std::string error;
-		std::filesystem::path createdPath;
-		Vans::VansAssetType gafAssetType = Vans::VansAssetType::Unknown;
-		const char* gafBaseName = nullptr;
-		if (ResolveGAFCreation(request.kind, gafAssetType, gafBaseName))
-		{
-			const Vans::VansAssetTypeDescriptor* assetType =
-				Vans::VansAssetDatabase::Describe(gafAssetType);
-			createdPath = assetType && !assetType->canonicalExtension.empty()
-				? makeUniquePath(request.name.empty() ? gafBaseName : request.name,
-					std::string(assetType->canonicalExtension))
-				: std::filesystem::path{};
-			const auto* schema = Vans::VansGameplayAssetSchemaRegistry::BuiltIns().Resolve(gafAssetType);
-			const Vans::VansGAFProjectConfiguration* configuration =
-				projectManager.GetGAFProjectConfiguration();
-			if (!schema || createdPath.empty() || !configuration)
-			{
-				result.message = error.empty() ? "GAF project configuration is unavailable" : error;
-				return result;
-			}
-			const auto templateFound = configuration->templates.find(schema->assetKind);
-			if (templateFound == configuration->templates.end())
-			{
-				result.message = "GAF template is missing for " + schema->assetKind;
-				return result;
-			}
-			result.success = Vans::VansGameplayAssetStorage::SaveSourceAtomic(
-				createdPath, templateFound->second, error);
-			result.assetPath = result.success ? createdPath.string() : std::string{};
-			result.message = result.success ? "Project GAF asset created" : error;
-			return result;
-		}
-		switch (request.kind)
-		{
-		case ProjectAssetCreationKind::ClothMaterial:
-		{
-			auto* database = projectManager.GetAssetDatabase();
-			const auto* descriptor = Vans::VansAssetDatabase::Describe(Vans::VansAssetType::Material);
-			if (!database || !descriptor || descriptor->canonicalExtension.empty())
-			{
-				result.message = "Material asset creation is unavailable";
-				return result;
-			}
-			createdPath = makeUniquePath("Cloth Material", std::string(descriptor->canonicalExtension));
-			if (createdPath.empty())
-			{
-				result.message = "No free Cloth material filename is available";
-				return result;
-			}
-			Vans::VansAuthoringAssetCreateItem item;
-			item.sourcePath = createdPath;
-			item.guid = Vans::VansAssetGuid::New();
-			item.type = Vans::VansAssetType::Material;
-			Vans::VansMaterialAuthoringAsset asset;
-			asset.guid = item.guid.ToString();
-			asset.materialType = "cloth";
-			asset.parameters = Vans::WriteClothMaterialParameters({});
-			asset.textures = Vans::VansSerializedValue::Object({});
-			item.serializedRoot = Vans::WriteMaterialAuthoringAssetRoot(asset);
-			const auto created = Vans::VansAuthoringAssetCreationService::CreateBundle(
-				*database, projectManager.GetAssetObjectRepository(), directory,
-				{std::move(item)}, "Material.CreateCloth", {}, false);
-			result.success = created.success;
-			result.assetPath = created.success ? createdPath.string() : std::string{};
-			result.message = created.message;
-			return result;
-		}
-		case ProjectAssetCreationKind::Timeline:
-		{
-			const std::filesystem::path namePath(request.name);
-			if (request.name.empty() || namePath.is_absolute() || namePath.has_parent_path() ||
-				namePath.filename() != namePath || request.name == "." || request.name == "..")
-			{
-				result.message = "Timeline name must be a non-empty file name";
-				return result;
-			}
-			const Vans::VansAssetTypeDescriptor* assetType =
-				Vans::VansAssetDatabase::Describe(Vans::VansAssetType::Timeline);
-			if (!assetType || assetType->canonicalExtension.empty())
-			{
-				result.message = "Timeline asset type has no canonical extension";
-				return result;
-			}
-			createdPath = directory /
-				(request.name + std::string(assetType->canonicalExtension));
-			if (std::filesystem::exists(createdPath))
-			{
-				result.message = "Timeline already exists";
-				return result;
-			}
-			Vans::VansTimelineAsset asset;
-			asset.metadata.displayName = request.name;
-			result.success = Vans::VansTimelineSerialization::SaveAtomic(createdPath, asset, error);
-			break;
-		}
-		case ProjectAssetCreationKind::SkinProfile:
-		{
-			createdPath = makeUniquePath("Neutral Skin", ".skinprofile");
-			Vans::VansSkinProfile profile;
-			profile.name = "Neutral Skin";
-			profile.description = "Neutral skin material profile";
-			profile.basePreset = "neutral";
-			result.success = !createdPath.empty() &&
-				Vans::VansSkinProfileStorage::SaveAtomic(createdPath, profile, error);
-			break;
-		}
-		case ProjectAssetCreationKind::ClothProfile:
-		{
-			const std::string assetName = request.name.empty() ? "Cloth Profile" : request.name;
-			createdPath = makeUniquePath(assetName, ".clothprofile");
-			VansEngine::VansClothProfile profile;
-			profile.m_Name = assetName;
-			result.success = !createdPath.empty() &&
-				VansEngine::VansClothProfileStorage::SaveAtomic(createdPath, profile, error);
-			break;
-		}
-		case ProjectAssetCreationKind::AudioReverbPreset:
-		{
-			createdPath = makeUniquePath("Room Reverb", ".vreverb");
-			Vans::VansAudioReverbPresetAsset asset;
-			asset.displayName = "Room Reverb";
-			asset.parameters = VansEngine::GetAudioReverbPresetParameters(
-				VansEngine::AudioReverbPreset::Room);
-			result.success = !createdPath.empty() &&
-				Vans::VansAudioReverbPresetAssetStorage::SaveAtomic(createdPath, asset, error);
-			break;
-		}
-		case ProjectAssetCreationKind::AudioBusSnapshot:
-		{
-			createdPath = makeUniquePath("Gameplay Mix", ".vaudiosnapshot");
-			Vans::VansAudioBusSnapshotAsset asset;
-			asset.displayName = "Gameplay Mix";
-			asset.snapshot.fadeSeconds = 0.25f;
-			asset.snapshot.buses = {
-				VansEngine::AudioBusSnapshotEntry{ "Music", 0.8f },
-				VansEngine::AudioBusSnapshotEntry{ "SFX", 1.0f },
-				VansEngine::AudioBusSnapshotEntry{ "Voice", 1.0f }
-			};
-			result.success = !createdPath.empty() &&
-				Vans::VansAudioBusSnapshotAssetStorage::SaveAtomic(createdPath, asset, error);
-			break;
-		}
-		case ProjectAssetCreationKind::AudioDuckingRules:
-		{
-			createdPath = makeUniquePath("Voice Ducking", ".vducking");
-			Vans::VansAudioDuckingRulesAsset asset;
-			asset.displayName = "Voice Ducking";
-			asset.rules = { VansEngine::AudioDuckingRule{} };
-			result.success = !createdPath.empty() &&
-				Vans::VansAudioDuckingRulesAssetStorage::SaveAtomic(createdPath, asset, error);
-			break;
-		}
-		default:
-			result.message = "Unsupported project asset creation kind";
-			return result;
-		}
-
-		result.assetPath = result.success ? createdPath.string() : std::string{};
-		result.message = result.success
-			? "Project asset created"
-			: (error.empty() ? "Project asset creation failed" : error);
-		return result;
-	}
-
-	GAFEditorDocumentSnapshot EngineAPIImpl::OpenGAFAsset(const std::string& sourcePath)
-	{
-		return GameplayActionAuthoringBridge::Open(sourcePath);
-	}
-
-	GAFEditorOperationResult EngineAPIImpl::SetGAFAssetField(const GAFEditorFieldEditRequest& request)
-	{
-		return GameplayActionAuthoringBridge::SetField(request);
-	}
-
-	GAFEditorOperationResult EngineAPIImpl::ResetGAFAssetField(
-		const std::string& sourcePath,
-		const std::string& fieldPath)
-	{
-		return GameplayActionAuthoringBridge::ResetField(sourcePath, fieldPath);
-	}
-
-	GAFEditorOperationResult EngineAPIImpl::EditGAFAssetArray(
-		const GAFEditorArrayEditRequest& request)
-	{
-		return GameplayActionAuthoringBridge::EditArray(request);
-	}
-
-	std::vector<GAFGraphNodeTypeSnapshot> EngineAPIImpl::GetGAFGraphNodeCatalog() const
-	{
-		return GameplayActionAuthoringBridge::GetGraphNodeCatalog();
-	}
-
-	GAFEditorOperationResult EngineAPIImpl::EditGAFGraph(const GAFGraphEditRequest& request)
-	{
-		return GameplayActionAuthoringBridge::EditGraph(request);
-	}
-
-	GAFEditorOperationResult EngineAPIImpl::UndoGAFAsset(const std::string& sourcePath)
-	{
-		return GameplayActionAuthoringBridge::Undo(sourcePath);
-	}
-
-	GAFEditorOperationResult EngineAPIImpl::RedoGAFAsset(const std::string& sourcePath)
-	{
-		return GameplayActionAuthoringBridge::Redo(sourcePath);
-	}
-
-	GAFEditorOperationResult EngineAPIImpl::RevertGAFAsset(const std::string& sourcePath)
-	{
-		return GameplayActionAuthoringBridge::Revert(sourcePath);
-	}
-
-	GAFEditorOperationResult EngineAPIImpl::SaveGAFAsset(const std::string& sourcePath)
-	{
-		if (!m_AuthoringSaveHost)
-			return { false, "Editor authoring save host is not bound.", {} };
-		return GameplayActionAuthoringBridge::Save(*m_AuthoringSaveHost, sourcePath);
-	}
-
-	GAFSemanticDiffResult EngineAPIImpl::DiffGAFAsset(
-		const std::string& sourcePath,
-		const std::string& baselineCanonicalJson)
-	{
-		return GameplayActionAuthoringBridge::Diff(sourcePath, baselineCanonicalJson);
-	}
-
-	GAFProjectConfigurationSnapshot EngineAPIImpl::GetGAFProjectConfiguration() const
-	{
-		return GameplayActionAuthoringBridge::GetProjectConfiguration();
-	}
-
-	std::vector<std::string> EngineAPIImpl::GetGAFTagCatalog() const
-	{
-		return GameplayActionAuthoringBridge::GetTagCatalog();
-	}
-
-	GAFProjectConfigurationResult EngineAPIImpl::ApplyGAFProjectConfiguration(
-		const GAFProjectConfigurationSnapshot& configuration)
-	{
-		return GameplayActionAuthoringBridge::ApplyProjectConfiguration(configuration);
-	}
-
-	namespace
-	{
-		std::string GAFHandle(Vans::VansGenerationHandle handle)
-		{
-			if (!handle.IsValid()) return "None";
-			return std::to_string(handle.index) + ":" + std::to_string(handle.generation);
-		}
-
-		const char* GAFActionState(Vans::VansActionInstanceState state)
-		{
-			switch (state)
-			{
-			case Vans::VansActionInstanceState::Created: return "Created";
-			case Vans::VansActionInstanceState::Queued: return "Queued";
-			case Vans::VansActionInstanceState::Resolving: return "Resolving";
-			case Vans::VansActionInstanceState::BuildingContext: return "BuildingContext";
-			case Vans::VansActionInstanceState::Validating: return "Validating";
-			case Vans::VansActionInstanceState::Preparing: return "Preparing";
-			case Vans::VansActionInstanceState::Committing: return "Committing";
-			case Vans::VansActionInstanceState::Committed: return "Committed";
-			case Vans::VansActionInstanceState::Running: return "Running";
-			case Vans::VansActionInstanceState::Waiting: return "Waiting";
-			case Vans::VansActionInstanceState::Transitioning: return "Transitioning";
-			case Vans::VansActionInstanceState::Ending: return "Ending";
-			case Vans::VansActionInstanceState::Ended: return "Ended";
-			}
-			return "Unknown";
-		}
-
-		const char* GAFTaskState(Vans::VansActionTaskState state)
-		{
-			switch (state)
-			{
-			case Vans::VansActionTaskState::Waiting: return "Waiting";
-			case Vans::VansActionTaskState::Completed: return "Completed";
-			case Vans::VansActionTaskState::Cancelled: return "Cancelled";
-			case Vans::VansActionTaskState::Failed: return "Failed";
-			case Vans::VansActionTaskState::TimedOut: return "TimedOut";
-			}
-			return "Unknown";
-		}
-
-		const char* GAFEndReason(Vans::VansActionEndReason reason)
-		{
-			switch (reason)
-			{
-			case Vans::VansActionEndReason::Completed: return "Completed";
-			case Vans::VansActionEndReason::Failed: return "Failed";
-			case Vans::VansActionEndReason::Cancelled: return "Cancelled";
-			case Vans::VansActionEndReason::Interrupted: return "Interrupted";
-			case Vans::VansActionEndReason::TimedOut: return "TimedOut";
-			case Vans::VansActionEndReason::CommitFailed: return "CommitFailed";
-			case Vans::VansActionEndReason::OwnerDestroyed: return "OwnerDestroyed";
-			}
-			return "Unknown";
-		}
-
-		const char* GAFActionError(Vans::VansActionError error)
-		{
-			return Vans::VansActionErrorCategoryName(error);
-		}
-
-		bool ParseGAFActionState(std::string_view name, Vans::VansActionInstanceState& state)
-		{
-			static constexpr std::pair<std::string_view, Vans::VansActionInstanceState> values[]{
-				{ "Created", Vans::VansActionInstanceState::Created },
-				{ "Queued", Vans::VansActionInstanceState::Queued },
-				{ "Resolving", Vans::VansActionInstanceState::Resolving },
-				{ "BuildingContext", Vans::VansActionInstanceState::BuildingContext },
-				{ "Validating", Vans::VansActionInstanceState::Validating },
-				{ "Preparing", Vans::VansActionInstanceState::Preparing },
-				{ "Committing", Vans::VansActionInstanceState::Committing },
-				{ "Committed", Vans::VansActionInstanceState::Committed },
-				{ "Running", Vans::VansActionInstanceState::Running },
-				{ "Waiting", Vans::VansActionInstanceState::Waiting },
-				{ "Transitioning", Vans::VansActionInstanceState::Transitioning },
-				{ "Ending", Vans::VansActionInstanceState::Ending },
-				{ "Ended", Vans::VansActionInstanceState::Ended }
-			};
-			for (const auto& [candidate, value] : values)
-				if (candidate == name) { state = value; return true; }
-			return false;
-		}
-
-		bool ParseGAFActionError(std::string_view name, Vans::VansActionError& error)
-		{
-			for (int value = static_cast<int>(Vans::VansActionError::None);
-				value <= static_cast<int>(Vans::VansActionError::Budget); ++value)
-			{
-				const auto candidate = static_cast<Vans::VansActionError>(value);
-				if (name == GAFActionError(candidate)) { error = candidate; return true; }
-			}
-			return false;
-		}
-
-		GAFDebugBreakpointSnapshot BuildGAFBreakpointDTO(const Vans::VansActionBreakpoint& source)
-		{
-			GAFDebugBreakpointSnapshot result;
-			result.id = source.id;
-			result.kind = static_cast<GAFDebugBreakpointKind>(source.kind);
-			result.expression = source.expression;
-			result.comparison = static_cast<GAFDebugBreakpointComparison>(source.comparison);
-			result.value = source.value;
-			result.epsilon = source.epsilon;
-			result.enabled = source.enabled;
-			return result;
-		}
-
-		std::string GAFValue(const Vans::VansSerializedValue& value)
-		{
-			return Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(value).dump();
-		}
-
-		GAFRuntimeDebugSnapshot BuildGAFDebugDTO(
-			const Vans::VansGameplayDebugSnapshot& source,
-			const Vans::VansGameplayAssetLibrary* assets,
-			bool recording,
-			bool replay,
-			std::size_t replayFrame,
-			std::size_t replayFrameCount)
-		{
-			GAFRuntimeDebugSnapshot result;
-			result.available = true;
-			result.recording = recording;
-			result.replay = replay;
-			result.frame = source.frame;
-			result.timeSeconds = source.timeSeconds;
-			result.contentManifestHash = source.contentManifestHash;
-			result.replayFrame = replayFrame;
-			result.replayFrameCount = replayFrameCount;
-			for (const auto& sourceHost : source.hosts)
-			{
-				GAFDebugHostSnapshot host;
-				host.owner = GAFHandle({ sourceHost.owner.index, sourceHost.owner.generation });
-				host.enabled = sourceHost.enabled;
-				host.activeCueCount = sourceHost.activeCueCount;
-				for (const auto& [tag, count] : sourceHost.tags)
-				{
-					const std::optional<std::string> name =
-						assets ? assets->Tags().FindName(tag) : std::nullopt;
-					host.tags.push_back({ name ? *name : std::to_string(tag.value),
-						std::to_string(count) });
-				}
-				for (const auto& attribute : sourceHost.attributes)
-				{
-					const auto* definition = assets ? assets->Attributes().Resolve(attribute.attribute) : nullptr;
-					std::ostringstream value;
-					value << attribute.currentValue << " (base " << attribute.baseValue << ")";
-					host.attributes.push_back({ definition ? definition->name :
-						std::to_string(attribute.attribute.value), value.str() });
-				}
-				for (const auto& effect : sourceHost.effects)
-					host.effects.push_back({ std::to_string(effect.effect.value),
-						"stacks=" + std::to_string(effect.stacks) +
-						" remaining=" + std::to_string(effect.remainingSeconds) });
-				for (const auto& grant : sourceHost.grants)
-				{
-					const auto definition = assets ? assets->Actions().Resolve(grant.action) : nullptr;
-					host.grants.push_back({ definition ? definition->name : std::to_string(grant.action.value),
-						"extensions=" + std::to_string(grant.extensions.size()) +
-						(grant.pendingRemoval ? " pending-removal" : "") });
-				}
-				for (const auto& sourceAction : sourceHost.actions)
-				{
-					GAFDebugActionSnapshot action;
-					action.handle = GAFHandle(sourceAction.handle.value);
-					const auto definition = assets ? assets->Actions().Resolve(sourceAction.action) : nullptr;
-					action.actionId = definition ? definition->name : std::to_string(sourceAction.action.value);
-					action.state = GAFActionState(sourceAction.state);
-					action.endReason = GAFEndReason(sourceAction.endReason);
-					action.error = GAFActionError(sourceAction.error);
-					action.elapsedSeconds = sourceAction.elapsedSeconds;
-					action.correlationId = std::to_string(sourceAction.correlationId);
-					action.executor = sourceAction.executor.executor;
-					action.activeNodes = sourceAction.executor.activeNodes;
-					action.waitingNodes = sourceAction.executor.waitingNodes;
-					if (sourceAction.hasTargetData)
-						for (const auto& target : sourceAction.targetData.values)
-							action.targets.push_back(Vans::VansFormatTargetDataValue(target));
-					for (const auto& variable : sourceAction.variables)
-					{
-						std::string name = std::to_string(variable.field.value);
-						if (definition)
-							for (const auto& field : definition->variables)
-								if (field.id == variable.field) { name = field.name; break; }
-						action.variables.push_back({ std::move(name), GAFValue(variable.value) });
-					}
-					for (const auto& sourceTask : sourceAction.tasks)
-						action.tasks.push_back({ GAFHandle(sourceTask.handle.value),
-							std::to_string(sourceTask.type.value), sourceTask.debugName,
-							GAFTaskState(sourceTask.state), sourceTask.elapsedSeconds,
-							sourceTask.timeoutSeconds });
-					for (const auto& sourceResource : sourceAction.resources)
-						action.resources.push_back({ GAFHandle(sourceResource.handle.value),
-							sourceResource.type, sourceResource.debugName,
-							GAFHandle(sourceResource.dependsOn.value) });
-					for (const auto& event : sourceAction.recentEvents)
-						action.recentEvents.push_back(std::to_string(event.sequence) + " " + event.stableName);
-					for (const auto& entry : sourceAction.trace)
-						action.trace.push_back(std::to_string(entry.elapsedSeconds) + " " +
-							GAFActionState(entry.state) + " " + entry.message);
-					host.actions.push_back(std::move(action));
-				}
-				result.hosts.push_back(std::move(host));
-			}
-			return result;
-		}
-	}
-
-	GAFRuntimeDebugSnapshot EngineAPIImpl::GetGAFRuntimeDebugSnapshot()
-	{
-		if (m_GAFReplaySession && m_GAFReplaySession->Current())
-		{
-			GAFRuntimeDebugSnapshot result = BuildGAFDebugDTO(*m_GAFReplaySession->Current(), nullptr,
-				m_GAFTraceRecorder && m_GAFTraceRecorder->IsRecording(), true,
-				m_GAFReplaySession->FrameIndex(), m_GAFReplaySession->FrameCount());
-			return result;
-		}
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		auto* runtime = scene ? scene->GetGameplayRuntime() : nullptr;
-		if (!runtime || !runtime->IsInitialized())
-		{
-			m_GAFPreviousDebugSnapshot.reset();
-			m_GAFBreakpointHits.clear();
-			GAFRuntimeDebugSnapshot result;
-			result.message = "Gameplay Runtime is not available in the current scene";
-			return result;
-		}
-		const double time = std::chrono::duration<double>(
-			std::chrono::steady_clock::now().time_since_epoch()).count();
-		Vans::VansGameplayDebugSnapshot snapshot = Vans::VansGameplayActionDebugService::Capture(
-			*runtime, ++m_GAFDebugFrame, time, runtime->Assets().ContentManifestHash());
-		const Vans::VansGameplayDebugSnapshot empty;
-		m_GAFBreakpointHits = m_GAFBreakpoints.Evaluate(
-			m_GAFPreviousDebugSnapshot ? *m_GAFPreviousDebugSnapshot : empty, snapshot);
-		m_GAFPreviousDebugSnapshot = snapshot;
-		if (!m_GAFBreakpointHits.empty())
-			SetPlayState(EnginePlayState::Pause);
-		std::string recordError;
-		if (m_GAFTraceRecorder && m_GAFTraceRecorder->IsRecording() &&
-			!m_GAFTraceRecorder->Record(snapshot, recordError))
-		{
-			m_GAFTraceRecorder->End();
-			m_GAFTraceRecorder.reset();
-		}
-		GAFRuntimeDebugSnapshot result = BuildGAFDebugDTO(snapshot, &runtime->Assets(),
-			m_GAFTraceRecorder && m_GAFTraceRecorder->IsRecording(), false, 0, 0);
-		for (const Vans::VansActionBreakpointHit& hit : m_GAFBreakpointHits)
-			result.breakpointHits.push_back("#" + std::to_string(hit.breakpoint) + " owner " +
-				GAFHandle({ hit.owner.index, hit.owner.generation }) + " action " +
-				GAFHandle(hit.action.value) + ": " + hit.reason);
-		if (!recordError.empty()) result.message = std::move(recordError);
-		return result;
-	}
-
-	GAFCombatDebugSnapshot EngineAPIImpl::GetGAFCombatDebugSnapshot() const
-	{
-		GAFCombatDebugSnapshot result;
-		const auto* scene = static_cast<const VansGraphics::VansScene*>(m_Scene);
-		const Vans::VansGameplayRuntime* runtime = scene ? scene->GetGameplayRuntime() : nullptr;
-		const auto service = runtime
-			? std::dynamic_pointer_cast<Vans::VansCombatActionService>(
-				runtime->Services().Resolve(Vans::VansCombatActionCapability().service))
-			: nullptr;
-		if (!service)
-			return result;
-
-		const Vans::VansCombatDebugSnapshot source = service->CaptureDebugSnapshot();
-		result.available = source.available;
-		const auto toDto = [](const glm::vec3& value)
-		{
-			return Vec3{ value.x, value.y, value.z };
-		};
-		result.windows.reserve(source.windows.size());
-		for (const Vans::VansCombatDebugMeleeWindow& sourceWindow : source.windows)
-		{
-			GAFCombatWindowDebugSnapshot window;
-			window.owner = sourceWindow.owner;
-			window.window = sourceWindow.window;
-			window.active = sourceWindow.active;
-			window.origin = toDto(sourceWindow.origin);
-			window.forward = toDto(sourceWindow.forward);
-			window.previousBase = toDto(sourceWindow.previousBase);
-			window.previousTip = toDto(sourceWindow.previousTip);
-			window.currentBase = toDto(sourceWindow.currentBase);
-			window.currentTip = toDto(sourceWindow.currentTip);
-			window.range = sourceWindow.range;
-			window.halfAngleDegrees = sourceWindow.halfAngleDegrees;
-			window.sweepRadius = sourceWindow.sweepRadius;
-			window.hitCount = sourceWindow.hitCount;
-			result.windows.push_back(std::move(window));
-		}
-		result.hurtBodies.reserve(source.hurtBodies.size());
-		for (const Vans::VansCombatDebugHurtBody& sourceBody : source.hurtBodies)
-		{
-			GAFHurtBodyDebugSnapshot body;
-			body.target = sourceBody.target;
-			body.center = toDto(sourceBody.center);
-			body.radius = sourceBody.radius;
-			body.halfHeight = sourceBody.halfHeight;
-			body.hit = sourceBody.hit;
-			body.axis = toDto(sourceBody.axis);
-			body.region = sourceBody.region;
-			result.hurtBodies.push_back(std::move(body));
-		}
-		return result;
-	}
-
-	GAFDebugCommandResult EngineAPIImpl::ControlGAFDebugger(const GAFDebugCommand& command)
-	{
-		GAFDebugCommandResult result;
-		const auto finish = [&]()
-		{
-			for (const auto& breakpoint : m_GAFBreakpoints.All())
-				result.breakpoints.push_back(BuildGAFBreakpointDTO(breakpoint));
-			return result;
-		};
-		switch (command.kind)
-		{
-		case GAFDebugCommandKind::Query:
-			result.success = true;
-			break;
-		case GAFDebugCommandKind::AddBreakpoint:
-		{
-			const auto& source = command.breakpoint;
-			if (source.expression.empty() || !std::isfinite(source.value) ||
-				!std::isfinite(source.epsilon) || source.epsilon < 0.0)
-			{
-				result.message = "Gameplay breakpoint expression or numeric condition is invalid";
-				return finish();
-			}
-			Vans::VansActionBreakpoint breakpoint;
-			breakpoint.kind = static_cast<Vans::VansActionBreakpointKind>(source.kind);
-			breakpoint.expression = source.expression;
-			breakpoint.comparison =
-				static_cast<Vans::VansActionBreakpointComparison>(source.comparison);
-			breakpoint.value = source.value;
-			breakpoint.epsilon = source.epsilon;
-			breakpoint.enabled = source.enabled;
-			switch (source.kind)
-			{
-			case GAFDebugBreakpointKind::Action:
-				breakpoint.action = Vans::VansMakeStableId<Vans::VansActionIdTag>(source.expression); break;
-			case GAFDebugBreakpointKind::State:
-				if (!ParseGAFActionState(source.expression, breakpoint.state))
-					{ result.message = "Gameplay breakpoint state is invalid"; return finish(); }
-				break;
-			case GAFDebugBreakpointKind::Node: breakpoint.node = source.expression; break;
-			case GAFDebugBreakpointKind::Event: breakpoint.event = source.expression; break;
-			case GAFDebugBreakpointKind::Error:
-				if (!ParseGAFActionError(source.expression, breakpoint.error))
-					{ result.message = "Gameplay breakpoint ErrorCode is invalid"; return finish(); }
-				break;
-			case GAFDebugBreakpointKind::Attribute:
-				breakpoint.attribute =
-					Vans::VansMakeStableId<Vans::VansAttributeIdTag>(source.expression); break;
-			case GAFDebugBreakpointKind::Window: breakpoint.window = source.expression; break;
-			}
-			m_GAFBreakpoints.Add(std::move(breakpoint));
-			result.success = true;
-			break;
-		}
-		case GAFDebugCommandKind::RemoveBreakpoint:
-			result.success = m_GAFBreakpoints.Remove(command.breakpointId);
-			if (!result.success) result.message = "Gameplay breakpoint was not found";
-			break;
-		case GAFDebugCommandKind::SetBreakpointEnabled:
-			result.success = m_GAFBreakpoints.SetEnabled(command.breakpointId, command.enabled);
-			if (!result.success) result.message = "Gameplay breakpoint was not found";
-			break;
-		case GAFDebugCommandKind::ClearBreakpoints:
-			m_GAFBreakpoints.Clear();
-			m_GAFBreakpointHits.clear();
-			result.success = true;
-			break;
-		case GAFDebugCommandKind::Pause:
-			SetPlayState(EnginePlayState::Pause);
-			result.success = true;
-			break;
-		case GAFDebugCommandKind::Resume:
-			SetPlayState(EnginePlayState::Play);
-			result.success = true;
-			break;
-		case GAFDebugCommandKind::Step:
-		{
-			auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-			auto* runtime = scene ? scene->GetGameplayRuntime() : nullptr;
-			if (!runtime || !runtime->IsInitialized() || GetPlayState() != EnginePlayState::Pause ||
-				!std::isfinite(command.stepSeconds) || command.stepSeconds < 0.0)
-			{
-				result.message = "GAF single-step requires a paused local runtime and valid delta";
-				return finish();
-			}
-			runtime->TickEarly(command.stepSeconds);
-			runtime->RunLateContinuation();
-			result.success = true;
-			break;
-		}
-		}
-		return finish();
-	}
-
-	GAFTraceCommandResult EngineAPIImpl::ControlGAFTrace(const GAFTraceCommand& command)
-	{
-		GAFTraceCommandResult result;
-		std::string error;
-		switch (command.kind)
-		{
-		case GAFTraceCommandKind::StartRecording:
-		{
-			auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-			auto* runtime = scene ? scene->GetGameplayRuntime() : nullptr;
-			if (!runtime || !runtime->IsInitialized() || command.path.empty())
-			{
-				result.message = "Trace recording requires a running Gameplay Runtime and output path";
-				return result;
-			}
-			if (m_GAFTraceRecorder && m_GAFTraceRecorder->IsRecording())
-			{
-				result.message = "A Gameplay Trace recording is already active";
-				return result;
-			}
-			m_GAFReplaySession.reset();
-			m_GAFTraceRecorder = std::make_shared<Vans::VansGameplayTraceRecorder>();
-			if (!m_GAFTraceRecorder->Begin(runtime->Assets().ContentManifestHash(),
-				command.maximumFrames, command.maximumBytes, error))
-			{
-				m_GAFTraceRecorder.reset();
-				result.message = std::move(error);
-				return result;
-			}
-			m_GAFTracePath = command.path;
-			result.success = true;
-			break;
-		}
-		case GAFTraceCommandKind::StopAndSave:
-			if (!m_GAFTraceRecorder || !m_GAFTraceRecorder->IsRecording())
-			{
-				result.message = "No Gameplay Trace recording is active";
-				return result;
-			}
-			result.success = Vans::VansGameplayTraceRecorder::Save(
-				command.path.empty() ? std::filesystem::path(m_GAFTracePath) :
-					std::filesystem::path(command.path), m_GAFTraceRecorder->End(), error);
-			m_GAFTraceRecorder.reset();
-			result.message = std::move(error);
-			break;
-		case GAFTraceCommandKind::CancelRecording:
-			if (m_GAFTraceRecorder) m_GAFTraceRecorder->End();
-			m_GAFTraceRecorder.reset();
-			result.success = true;
-			break;
-		case GAFTraceCommandKind::OpenReplay:
-		{
-			Vans::VansGameplayTraceArchive archive;
-			if (command.path.empty() || !Vans::VansGameplayTraceRecorder::Load(
-				command.path, archive, error))
-			{
-				result.message = command.path.empty() ? "Gameplay Trace path is empty" : std::move(error);
-				return result;
-			}
-			auto replay = std::make_shared<Vans::VansGameplayReplaySession>();
-			if (!replay->Load(std::move(archive), error))
-			{
-				result.message = std::move(error);
-				return result;
-			}
-			m_GAFReplaySession = std::move(replay);
-			result.success = true;
-			break;
-		}
-		case GAFTraceCommandKind::CloseReplay:
-			m_GAFReplaySession.reset();
-			result.success = true;
-			break;
-		case GAFTraceCommandKind::SeekReplay:
-			result.success = m_GAFReplaySession && m_GAFReplaySession->SeekFrame(command.frame);
-			if (!result.success) result.message = "Gameplay replay frame is outside the archive";
-			break;
-		case GAFTraceCommandKind::StepReplay:
-			result.success = m_GAFReplaySession && m_GAFReplaySession->Step(command.step);
-			if (!result.success) result.message = "Gameplay replay cannot step beyond the archive";
-			break;
-		}
-		result.snapshot = GetGAFRuntimeDebugSnapshot();
-		return result;
-	}
-
-	GAFSimulationResult EngineAPIImpl::SimulateGAFAction(const GAFSimulationRequest& request)
-	{
-		return GameplayActionSimulationBridge::Simulate(request);
-	}
     EditorViewportCameraState EngineAPIImpl::CaptureEditorViewportCamera() const
     {
         EditorViewportCameraState result;
@@ -5138,241 +3270,6 @@ namespace Vans::EditorAPI
         view.lens.farClip = state.farClip;
         scene->GetCamera()->ApplyView(view);
     }
-
-	Vans::VansSerializedValue EngineAPIImpl::QueryPrefabAsset(const std::string& text) const
-	{
-		VansAssetGuid guid;
-		if (!VansAssetGuid::TryParse(text, guid)) return {};
-		const auto asset = VansProjectManager::Get().GetAssetObjectRepository().ResolveLatest<VansPrefabAsset>(guid);
-		return asset ? VansPrefabCodec::Encode(*asset) : Vans::VansSerializedValue{};
-	}
-
-	AssetRefreshResult EngineAPIImpl::RefreshProjectAsset(const std::string& assetPath, bool importIfMissing)
-	{
-		AssetRefreshResult result;
-		Vans::VansAssetDatabase* database = Vans::VansProjectManager::Get().GetAssetDatabase();
-		if (!database)
-		{
-			result.message = "Asset database is not available";
-			return result;
-		}
-
-		std::string refreshError;
-		result.success = database->RegisterOrRefresh(
-			std::filesystem::path(assetPath),
-			importIfMissing
-				? VansAssetOperationPolicy::Authoring()
-				: VansAssetOperationPolicy::ReadOnly(),
-			refreshError);
-		result.message = refreshError;
-		if (result.success)
-		{
-			const std::optional<Vans::VansAssetRecord> refreshedRecord =
-				database->Find(std::filesystem::path(assetPath));
-			if (!refreshedRecord)
-			{
-				result.success = false;
-				result.message = "Refreshed asset is missing from the asset database";
-				return result;
-			}
-			if (refreshedRecord->type == Vans::VansAssetType::Terrain)
-			{
-				const auto terrain = Vans::VansProjectManager::Get().GetAssetObjectRepository()
-					.ResolveLatest<Vans::VansTerrainAsset>(refreshedRecord->guid);
-				if (terrain)
-				{
-					const std::array<Vans::VansAssetGuid, 3> images{
-						terrain->heightmap, terrain->splatmaps[0], terrain->splatmaps[1] };
-					for (const Vans::VansAssetGuid image : images)
-					{
-						const auto imageRecord = database->Find(image);
-						if (!imageRecord || !database->RegisterOrRefresh(
-							imageRecord->sourcePath,
-							VansAssetOperationPolicy::ReadOnly(), refreshError))
-						{
-							result.success = false;
-							result.message = "Terrain image refresh failed: " + refreshError;
-							return result;
-						}
-					}
-				}
-			}
-			std::vector<Vans::VansAssetRecord> bootstrapRecords = refreshedRecord->type == Vans::VansAssetType::Terrain
-				? database->All() : std::vector<Vans::VansAssetRecord>{ *refreshedRecord };
-			std::vector<Vans::VansAssetRecord> resourceRecords;
-			if (refreshedRecord->type == Vans::VansAssetType::PcgMask)
-			{
-				const auto mask = Vans::VansProjectManager::Get().GetAssetObjectRepository()
-					.ResolveLatest<Vans::VansPcgMaskAsset>(refreshedRecord->guid);
-				if (mask)
-				{
-					const auto pixels = database->Find(mask->pixelAsset);
-					if (!pixels || !database->RegisterOrRefresh(pixels->sourcePath, VansAssetOperationPolicy::ReadOnly(), refreshError))
-					{
-						result.success = false;
-						result.message = "PCG Mask pixel refresh failed: " + refreshError;
-						return result;
-					}
-					const auto refreshedPixels = database->Find(mask->pixelAsset);
-					if (refreshedPixels) bootstrapRecords.push_back(*refreshedPixels);
-				}
-				resourceRecords = database->All();
-			}
-			const Vans::VansAssetObjectBootstrapResult bootstrap =
-				Vans::VansAssetObjectBootstrapper::Publish(bootstrapRecords,
-					Vans::VansProjectManager::Get().GetAssetObjectRepository(), resourceRecords,
-					Vans::VansProjectManager::Get().GetProjectSettings().GetNavigationSettings());
-			if (!bootstrap)
-			{
-				result.success = false;
-				result.message = "Asset memory snapshot refresh failed: " + bootstrap.errors.front();
-				return result;
-			}
-			std::string extension = std::filesystem::path(assetPath).extension().string();
-			std::transform(extension.begin(), extension.end(), extension.begin(),
-				[](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-			if (extension == ".vanimator" || extension == ".vclip"
-				|| extension == ".vbonemask" || extension == ".vanimrig")
-			{
-				std::string reloadError;
-				if (!ReloadSceneAnimationDefinitions(reloadError))
-				{
-					result.success = false;
-					result.message = reloadError;
-				}
-			}
-		}
-		return result;
-	}
-
-	AssetWorkingCopyPublishResult EngineAPIImpl::PublishAssetWorkingCopy(
-		const AssetWorkingCopyPublishRequest& request)
-	{
-		AssetWorkingCopyPublishResult result;
-		auto& projectManager = Vans::VansProjectManager::Get();
-		Vans::VansAssetDatabase* database = projectManager.GetAssetDatabase();
-		if (!database)
-		{
-			result.message = "Asset database is not available";
-			return result;
-		}
-
-		const auto memoryHash = [](const std::string& bytes)
-		{
-			return bytes.empty()
-				? std::uint64_t{ 0 }
-				: Vans::ComputeMemoryFnv1a64(bytes.data(), bytes.size());
-		};
-		const std::filesystem::path sourcePath =
-			std::filesystem::absolute(request.sourcePath).lexically_normal();
-		const std::optional<Vans::VansAssetRecord> indexed = database->Find(sourcePath);
-		const bool newMemoryAsset = !indexed || indexed->state == Vans::VansAssetState::Missing;
-		if (newMemoryAsset && (!request.sourceLoaded || !request.metaLoaded))
-		{
-			result.message = "A new memory asset requires source and metadata documents";
-			return result;
-		}
-
-		Vans::VansAssetRecord workingRecord;
-		if (!newMemoryAsset)
-			workingRecord = *indexed;
-		else
-		{
-			workingRecord.type = Vans::VansAssetDatabase::Classify(sourcePath);
-			workingRecord.sourcePath = sourcePath;
-			workingRecord.metaPath = Vans::VansAssetMeta::MetaPathFor(sourcePath);
-			if (workingRecord.type == Vans::VansAssetType::Unknown)
-			{
-				result.message = "New memory asset has an unsupported source type";
-				return result;
-			}
-		}
-
-		Vans::VansAssetObjectRepository& repository = projectManager.GetAssetObjectRepository();
-		std::optional<Vans::VansSerializedValue> metaRoot;
-
-		try
-		{
-			if (request.metaLoaded)
-			{
-				const nlohmann::ordered_json json =
-					nlohmann::ordered_json::parse(request.metaCanonicalJson);
-				const Vans::VansSerializedValue serializedMeta =
-					Vans::DecodeSerializedValueJson(json);
-				Vans::VansAssetMeta decodedMeta;
-				if (!Vans::VansAssetMetaJsonCodec::Decode(
-					serializedMeta, workingRecord.metaPath, decodedMeta, result.message) ||
-					!decodedMeta.guid.IsValid() || !decodedMeta.HasObjectSettings())
-				{
-					if (result.message.empty())
-						result.message = "Working metadata is invalid";
-					return result;
-				}
-				if (!newMemoryAsset && decodedMeta.guid != workingRecord.guid)
-				{
-					result.message = "Working metadata does not match the indexed asset";
-					return result;
-				}
-				if (newMemoryAsset)
-				{
-					if (decodedMeta.importer != Vans::VansAssetDatabase::ImporterFor(workingRecord.type))
-					{
-						result.message = "New memory asset importer does not match its source type";
-						return result;
-					}
-					workingRecord.guid = decodedMeta.guid;
-				}
-				metaRoot = serializedMeta;
-			}
-
-			if (request.sourceLoaded)
-				workingRecord.sourceHash = memoryHash(request.sourceCanonicalJson);
-			if (request.metaLoaded)
-				workingRecord.metaHash = memoryHash(request.metaCanonicalJson);
-			const std::uint64_t contentHash = Vans::AssetObjectContentHash(workingRecord);
-
-			if (request.sourceLoaded && Vans::VansAssetObjectBootstrapper::Supports(workingRecord.type) &&
-				workingRecord.type != Vans::VansAssetType::NavigationMesh &&
-				workingRecord.type != Vans::VansAssetType::UIXaml &&
-				workingRecord.type != Vans::VansAssetType::IESProfile)
-			{
-				const nlohmann::ordered_json json =
-					nlohmann::ordered_json::parse(request.sourceCanonicalJson);
-				const Vans::VansSerializedValue sourceRoot = Vans::DecodeSerializedValueJson(json);
-				if (!Vans::VansAssetObjectBootstrapper::PublishSerialized(
-					workingRecord, sourceRoot, contentHash, repository, result.message))
-					return result;
-			}
-
-			if (metaRoot)
-			{
-				if (!Vans::VansAssetObjectBootstrapper::PublishMetadataSerialized(
-					workingRecord, *metaRoot, contentHash, repository, result.message))
-					return result;
-			}
-
-			Vans::VansAssetObjectSnapshotInfo info;
-			if (!repository.FindInfo(workingRecord.guid, info) || info.contentHash != contentHash)
-			{
-				result.message = "Working-copy memory snapshot was not published";
-				return result;
-			}
-			if (newMemoryAsset && !database->RegisterMemoryAsset(workingRecord, result.message))
-			{
-				repository.Remove(workingRecord.guid);
-				return result;
-			}
-			result.success = true;
-			result.generation = info.generation;
-		}
-		catch (const std::exception& exception)
-		{
-			result.message = std::string("Working-copy JSON cannot be decoded: ") + exception.what();
-			return result;
-		}
-
-		return result;
-	}
 
 	bool EngineAPIImpl::ReloadSceneAnimationDefinitions(std::string& error)
 	{
@@ -5559,12 +3456,14 @@ namespace Vans::EditorAPI
 		{
 			VansProjectOpenRequest openRequest;
 			openRequest.m_ProjectRootPath = request.projectPath;
-			result.success = projectManager.OpenProject(openRequest).m_Opened;
+            const auto opened=projectManager.OpenProject(openRequest);
+            result.success=opened.m_Opened;
+            if(!opened.m_Opened) result.message=opened.m_Message;
 		}
 
 		if (!result.success)
 		{
-			result.message = request.createNew ? "CreateProject failed" : "OpenProject failed";
+            if(result.message.empty()) result.message=request.createNew ? "CreateProject failed" : "OpenProject failed";
 			return result;
 		}
 
@@ -5771,33 +3670,22 @@ namespace Vans::EditorAPI
 		return BuildProjectConfigEditResult(success, success ? "Project documents saved" : error);
 	}
 
-	VansProjectPhysicsTiming EngineAPIImpl::GetProjectPhysicsTiming() const
+	VansEngine::VansPhysicsTiming EngineAPIImpl::GetProjectPhysicsTiming() const
 	{
-		VansProjectPhysicsTiming result;
 		auto& projectManager = Vans::VansProjectManager::Get();
 		if (!projectManager.IsProjectLoaded())
-			return result;
-		const VansEngine::VansPhysicsTiming& timing =
-			projectManager.GetProjectSettings().GetPhysicsTiming();
-		result.fixedTimeStep = timing.fixedTimeStep;
-		result.maximumSubsteps = timing.maximumSubsteps;
-		result.clothFrameTime = timing.clothFrameTime;
-		result.clothSubsteps = timing.clothSubsteps;
-		return result;
+			return {};
+		return projectManager.GetProjectSettings().GetPhysicsTiming();
 	}
 
 	ProjectConfigEditResult EngineAPIImpl::SetProjectPhysicsTiming(
-		const VansProjectPhysicsTiming& timing)
+		const VansEngine::VansPhysicsTiming& timing)
 	{
 		auto& projectManager = Vans::VansProjectManager::Get();
 		if (!projectManager.IsProjectLoaded())
 			return BuildProjectConfigEditResult(false, "No project loaded");
 
-		VansEngine::VansPhysicsTiming runtimeTiming;
-		runtimeTiming.fixedTimeStep = timing.fixedTimeStep;
-		runtimeTiming.maximumSubsteps = timing.maximumSubsteps;
-		runtimeTiming.clothFrameTime = timing.clothFrameTime;
-		runtimeTiming.clothSubsteps = timing.clothSubsteps;
+		const VansEngine::VansPhysicsTiming runtimeTiming = timing;
 		std::string error;
 		if (!projectManager.SetProjectPhysicsTiming(runtimeTiming, error))
 			return BuildProjectConfigEditResult(false, error);
@@ -6036,6 +3924,48 @@ namespace Vans::EditorAPI
 		result.message = result.runtimeFallbackExpected
 			? "Settings applied in memory; runtime will use a supported fallback"
 			: "Upscaler settings applied in memory";
+		return result;
+	}
+
+	TransparencySettingsSnapshot EngineAPIImpl::GetTransparencySettings() const
+	{
+		TransparencySettingsSnapshot snapshot;
+		const auto& projects = Vans::VansProjectManager::Get();
+		if (!projects.IsProjectLoaded()) return snapshot;
+		const auto& settings = projects.GetProjectSettings().GetTransparencySettings();
+		snapshot.available = true;
+		snapshot.enabled = settings.enabled;
+		snapshot.captureBudgetMiB = settings.captureBudgetMiB;
+		return snapshot;
+	}
+
+	ApplyTransparencySettingsResult EngineAPIImpl::ApplyTransparencySettings(const TransparencySettingsSnapshot& settings)
+	{
+		ApplyTransparencySettingsResult result;
+		auto& projects = Vans::VansProjectManager::Get();
+		if (!projects.IsProjectLoaded()) { result.message = "No project is loaded"; return result; }
+		const Vans::VansProjectTransparencySettings requested{settings.enabled, settings.captureBudgetMiB};
+		auto candidate = projects.GetProjectSettings();
+		if (!candidate.SetTransparencySettings(requested, result.message)) return result;
+		auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
+		if (device)
+		{
+			if (m_RenderSystem)
+			{
+				auto state = std::make_shared<RenderSettingsTransactionState>();
+				state->operation = RenderSettingsTransactionState::Operation::ApplyTransparency;
+				state->transparency = requested;
+				if (!m_RenderSystem->ExecuteRenderThreadTransaction(std::make_unique<RenderSettingsTransaction>(state)))
+				{
+					result.message = state->transparencyError.empty() ? "Transparency render-thread transaction failed" : state->transparencyError;
+					return result;
+				}
+			}
+			else if (!device->ApplyTransparencyConfigAtSafePoint(requested, result.message)) return result;
+		}
+		if (!projects.SetProjectTransparencySettings(requested, result.message)) return result;
+		result.accepted = true;
+		result.message = "Transparency settings applied in memory. Save project documents to persist.";
 		return result;
 	}
 
@@ -6502,6 +4432,11 @@ namespace Vans::EditorAPI
 			return lhs.programId < rhs.programId;
 		});
 		return snapshots;
+	}
+
+	std::uint64_t EngineAPIImpl::GetShaderProgramSourceRevision() const
+	{
+		return VansGraphics::VansShaderManager::Get().GetSourceRegistryRevision();
 	}
 
 	ShaderCandidateApplyResult EngineAPIImpl::ApplyShaderCandidateAtRenderSafePoint(
@@ -7219,153 +5154,11 @@ namespace Vans::EditorAPI
 		return it != m_UIPreviewResources.end() ? it->second.texture : nullptr;
 	}
 
-	void EngineAPIImpl::BakeQueuedReflectionProbesNow()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene || !m_RenderSystem)
-			return;
-
-		class BakeReflectionProbeTransaction final
-			: public VansGraphics::IVansRenderThreadTransaction
-		{
-		public:
-			explicit BakeReflectionProbeTransaction(VansGraphics::VansScene& scene)
-				: m_Scene(scene) {}
-
-			bool Execute(VansGraphics::VansGraphicsDevice& backend) override
-			{
-				VANS_ASSERT_RENDER_THREAD();
-				auto* device = dynamic_cast<VansGraphics::VansVKDevice*>(&backend);
-				auto* probes = m_Scene.GetReflectionProbeSystem();
-				if (!device || !probes || !backend.WaitForIdle())
-					return false;
-				probes->BakeQueuedProbesNow(
-					m_Scene, *device, device->GetImmediateGraphicsCommandBuffer());
-				return true;
-			}
-
-		private:
-			VansGraphics::VansScene& m_Scene;
-		};
-
-		if (!m_RenderSystem->ExecuteRenderThreadTransaction(
-			std::make_unique<BakeReflectionProbeTransaction>(*scene)))
-		{
-			VANS_LOG_ERROR("[ReflectionProbe] Render-thread bake transaction failed.");
-		}
-	}
-
-	RenderTexturePreview EngineAPIImpl::BuildReflectionProbePreview(RenderTextureFilter filter) const
-	{
-		RenderTexturePreview preview;
-		preview.name = "Reflection Probe";
-
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
-		if (!scene)
-			return preview;
-
-		auto* probes = scene->GetReflectionProbeSystem();
-		if (!probes || !probes->GetProbeTexture(filter.probeIndex))
-			return preview;
-
-		const uint32_t mipCount = std::max(1u, probes->GetProbeMipCount(filter.probeIndex));
-		const uint32_t face = std::min(filter.face, 5u);
-		const uint32_t mip = static_cast<uint32_t>(
-			std::round(std::clamp(filter.roughness, 0.0f, 1.0f) * float(mipCount - 1)));
-
-		VkImageView imageView = probes->GetPreviewFaceView(
-			static_cast<size_t>(filter.probeIndex),
-			face,
-			mip);
-		if (imageView == VK_NULL_HANDLE)
-			return preview;
-
-		auto& cache = m_EditorPreviewRegistry->reflectionProbeCache;
-
-		VansGraphics::VansTexture* texture = probes->GetProbeTexture(filter.probeIndex);
-		VkSampler sampler = texture->GetImage().GetSampler();
-		if (!cache.texture || cache.sourceTexture != texture ||
-			cache.image != texture->GetImage().GetImage() ||
-			cache.imageView != imageView || cache.sampler != sampler)
-		{
-			m_EditorPreviewRegistry->RetireTexture(cache.registration, device);
-			cache.sourceTexture = texture;
-			cache.image = texture->GetImage().GetImage();
-			cache.imageView = imageView;
-			cache.sampler = sampler;
-			cache.registration = m_EditorPreviewRegistry->RegisterTexture(
-				"reflection-probe",
-				sampler,
-				imageView,
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				texture->GetImage().GetImage(),
-				cache.texture);
-		}
-
-		const float mipScale = 1.0f / float(1u << mip);
-		const uint32_t textureSize = static_cast<uint32_t>(
-			std::max(1.0f, float(probes->GetProbeResolution(filter.probeIndex)) * mipScale));
-
-		preview.texture = cache.texture;
-		preview.width = textureSize;
-		preview.height = textureSize;
-		return preview;
-	}
-
-	ReflectionProbeSettingsSnapshot EngineAPIImpl::GetReflectionProbeSettings() const
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene)
-			return {};
-
-		auto* probes = scene->GetReflectionProbeSystem();
-		if (!probes)
-			return {};
-
-		return ToReflectionProbeSettings(*probes);
-	}
-
-	bool EngineAPIImpl::ApplyReflectionProbeSettings(const ReflectionProbeSettingsSnapshot& settings)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene || !settings.available || !m_RenderSystem)
-			return false;
-
-		class ApplyReflectionProbeTransaction final : public VansGraphics::IVansRenderThreadTransaction
-		{
-		public:
-			ApplyReflectionProbeTransaction(VansGraphics::VansScene& scene, ReflectionProbeSettingsSnapshot settings)
-				: m_Scene(scene), m_Settings(std::move(settings)) {}
-			bool Execute(VansGraphics::VansGraphicsDevice& backend) override
-			{
-				VANS_ASSERT_RENDER_THREAD();
-				auto* probes = m_Scene.GetReflectionProbeSystem();
-				auto* device = dynamic_cast<VansGraphics::VansVKDevice*>(&backend);
-				if (!device || !probes || !backend.WaitForIdle()) return false;
-				// 元数据与候选索引一起发布，避免未完成的帧使用旧资源地址。
-				return ApplyReflectionProbeSettingsToSystem(m_Settings, *probes, m_Scene, *device);
-			}
-		private:
-			VansGraphics::VansScene& m_Scene;
-			ReflectionProbeSettingsSnapshot m_Settings;
-		};
-		if (!m_RenderSystem->ExecuteRenderThreadTransaction(
-			std::make_unique<ApplyReflectionProbeTransaction>(*scene, settings)))
-		{
-			auto* probes = scene->GetReflectionProbeSystem();
-			VANS_LOG_ERROR("[ReflectionProbe] Render-thread settings update failed: "
-				<< (probes ? probes->GetPlacementError() : "Probe system unavailable"));
-			return false;
-		}
-		return true;
-	}
-
 	VansGraphics::GIFrameCostSnapshot EngineAPIImpl::GetGIFrameCost() const
 	{
 		const auto& profiler = Vans::VansProfiler::Get();
 		return VansGraphics::BuildGIFrameCostSnapshot(
-			profiler.GetTimeline(), profiler.IsCaptureEnabled() && !profiler.IsPaused());
+			profiler.GetLatestGpuTimeline(), profiler.IsCaptureEnabled() && !profiler.IsPaused());
 	}
 
 	VansGraphics::VansGIFrameWork EngineAPIImpl::GetGIFrameWork() const
@@ -7395,7 +5188,7 @@ namespace Vans::EditorAPI
 		settings.placement.minProbeSpacing = gi.placement.minProbeSpacing;
 		settings.placement.maxProbeSpacing = gi.placement.maxProbeSpacing;
 		settings.placement.parentProbeMaxSize = gi.placement.parentProbeMaxSize;
-		settings.placement.maxProbeCount = gi.placement.maxProbeCount;
+		settings.placement.residentAtlasMiB = gi.placement.residentAtlasMiB;
 		settings.placement.maxProbeUpdatesPerFrame = gi.placement.maxProbeUpdatesPerFrame;
 		settings.placement.maxRaysPerFrame = gi.placement.maxRaysPerFrame;
 		settings.world = {gi.world.enabled, gi.world.voxelSize, gi.world.coverageDistance, gi.world.extinctionScale,
@@ -7404,8 +5197,6 @@ namespace Vans::EditorAPI
 
 		settings.maxIndirectRadiance = gi.maxIndirectRadiance;
 		settings.maxProbeRadiance = gi.maxProbeRadiance;
-		settings.irradianceHysteresis = gi.irradianceHysteresis;
-		settings.distanceHysteresis = gi.distanceHysteresis;
 		settings.distanceSharpness = gi.distanceSharpness;
 		settings.showProbeGizmos = gi.showProbeGizmos;
 		settings.showProbeVolume = gi.showProbeVolume;
@@ -7470,7 +5261,7 @@ namespace Vans::EditorAPI
 		gi.placement.minProbeSpacing = settings.placement.minProbeSpacing;
 		gi.placement.maxProbeSpacing = settings.placement.maxProbeSpacing;
 		gi.placement.parentProbeMaxSize = settings.placement.parentProbeMaxSize;
-		gi.placement.maxProbeCount = settings.placement.maxProbeCount;
+		gi.placement.residentAtlasMiB = settings.placement.residentAtlasMiB;
 		gi.placement.maxProbeUpdatesPerFrame = settings.placement.maxProbeUpdatesPerFrame;
 		gi.placement.maxRaysPerFrame = settings.placement.maxRaysPerFrame;
 		gi.world = {settings.world.enabled, settings.world.voxelSize, settings.world.coverageDistance, settings.world.extinctionScale,
@@ -7507,7 +5298,7 @@ namespace Vans::EditorAPI
 				clampDimension(snapshot.gridDimensions.y, fallback.gridDimensions.y),
 				clampDimension(snapshot.gridDimensions.z, fallback.gridDimensions.z));
 			region.overrideGridDimensions = snapshot.overrideGridDimensions;
-			region.raysPerProbe = std::clamp(snapshot.raysPerProbe, 1u, 4096u);
+			region.raysPerProbe = VansGraphics::NormalizeGIProbeRayCount(snapshot.raysPerProbe);
 			region.trace = { snapshot.trace.maxDistance, snapshot.trace.minVoxelSize, snapshot.trace.scatterMinVoxelSize };
 			region.normalBias = std::max(snapshot.normalBias, 0.0f);
 			region.volumeFadeDistance = std::max(snapshot.volumeFadeDistance, 0.0f);
@@ -7533,8 +5324,6 @@ namespace Vans::EditorAPI
 
 		gi.maxIndirectRadiance = std::max(settings.maxIndirectRadiance, 0.0f);
 		gi.maxProbeRadiance = std::max(settings.maxProbeRadiance, 0.0f);
-		gi.irradianceHysteresis = settings.irradianceHysteresis;
-		gi.distanceHysteresis = settings.distanceHysteresis;
 		gi.distanceSharpness = settings.distanceSharpness;
 		gi.showProbeGizmos = settings.showProbeGizmos;
 		gi.showProbeVolume = settings.showProbeVolume;
@@ -7628,7 +5417,7 @@ namespace Vans::EditorAPI
 				{ "minProbeSpacing", Vans::VansSerializedValue::Float(placement.minProbeSpacing) },
 				{ "maxProbeSpacing", Vans::VansSerializedValue::Float(placement.maxProbeSpacing) },
 				{ "parentProbeMaxSize", Vans::VansSerializedValue::Float(placement.parentProbeMaxSize) },
-				{ "maxProbeCount", Vans::VansSerializedValue::Int(placement.maxProbeCount) },
+				{ "residentAtlasMiB", Vans::VansSerializedValue::Int(placement.residentAtlasMiB) },
 				{ "maxProbeUpdatesPerFrame", Vans::VansSerializedValue::Int(placement.maxProbeUpdatesPerFrame) },
 				{ "maxRaysPerFrame", Vans::VansSerializedValue::Int(placement.maxRaysPerFrame) }
 			}) },
@@ -7651,8 +5440,6 @@ namespace Vans::EditorAPI
 				{ "gridSpacing", Vans::VansSerializedValue::Float(gi.ambientSkyCache.gridSpacing) },
 				{ "cellUpdatesPerFrame", Vans::VansSerializedValue::Int(gi.ambientSkyCache.cellUpdatesPerFrame) }
 			}) },
-			{ "irradianceHysteresis", Vans::VansSerializedValue::Float(gi.irradianceHysteresis) },
-			{ "distanceHysteresis", Vans::VansSerializedValue::Float(gi.distanceHysteresis) },
 			{ "distanceSharpness", Vans::VansSerializedValue::Float(gi.distanceSharpness) },
 			{ "showProbeGizmos", Vans::VansSerializedValue::Bool(gi.showProbeGizmos) },
 			{ "showProbeVolume", Vans::VansSerializedValue::Bool(gi.showProbeVolume) },
@@ -7834,55 +5621,6 @@ namespace Vans::EditorAPI
 			}
 		}
 		return previews;
-	}
-
-	void EngineAPIImpl::GenerateAutoReflectionProbes()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && m_RenderSystem)
-			m_RenderSystem->ExecuteRenderThreadTransaction(std::make_unique<ReflectionLayoutTransaction>(*scene, ReflectionLayoutAction::Generate));
-	}
-
-	void EngineAPIImpl::ClearAutoReflectionProbes()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && m_RenderSystem)
-			m_RenderSystem->ExecuteRenderThreadTransaction(std::make_unique<ReflectionLayoutTransaction>(*scene, ReflectionLayoutAction::RestoreAuthored));
-	}
-
-	void EngineAPIImpl::RequestReflectionProbeBakeAll()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		auto* probes = scene ? scene->GetReflectionProbeSystem() : nullptr;
-		if (probes)
-			probes->RequestBakeAll();
-	}
-
-	void EngineAPIImpl::RequestReflectionProbeBake(std::uint32_t probeIndex)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		auto* probes = scene ? scene->GetReflectionProbeSystem() : nullptr;
-		if (probes)
-			probes->RequestBake(static_cast<std::size_t>(probeIndex));
-	}
-
-	void EngineAPIImpl::SaveReflectionProbeConfiguration()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		auto* probes = scene ? scene->GetReflectionProbeSystem() : nullptr;
-		if (!probes)
-			return;
-
-		CommitScenePropertyValue(
-			"/settings/reflectionProbes",
-			ReflectionProbeSerializedValue(*probes));
-	}
-
-	void EngineAPIImpl::ConvertReflectionProbeToManual(std::uint32_t probeIndex)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && m_RenderSystem)
-			m_RenderSystem->ExecuteRenderThreadTransaction(std::make_unique<ReflectionLayoutTransaction>(*scene, ReflectionLayoutAction::Pin, probeIndex));
 	}
 
 	RenderTexturePreview EngineAPIImpl::BuildWaterTexturePreview(RenderTextureFilter filter) const
@@ -8502,6 +6240,14 @@ namespace Vans::EditorAPI
             }
         }
 
+        VansGraphics::VansPreparedSceneContent prepared;
+        std::string preparationError;
+        if(!scene->PrepareSceneForRendering(sceneDocument,sceneSourcePath,prepared,preparationError))
+        {
+            result.diagnostics.push_back({"scene_projection_failed",preparationError});
+            return result;
+        }
+
 		// Scene preview sessions borrow Editor-scene animation nodes. End those
 		// sessions before replacing the scene so a session cannot outlive its
 		// target or restore state across the load boundary.
@@ -8528,7 +6274,7 @@ namespace Vans::EditorAPI
 		m_PcgSceneRecipeGuid.clear();
 		m_EditorSceneQueryCache.reset();
 		const VansGraphics::VansSceneLoadResult sceneLoad =
-			scene->LoadSceneForRendering(sceneDocument, sceneSourcePath, device, runtimeMode);
+			scene->LoadSceneForRendering(prepared, device, runtimeMode);
 		if (!sceneLoad.m_Loaded || !scene->IsSceneReady())
 		{
 			result.finalState = scene->IsSceneReady()
@@ -8668,7 +6414,7 @@ namespace Vans::EditorAPI
 			if (!animNode)
 				continue;
 
-			for (auto* renderNode : animNode->GetRenderNodes())
+			for (auto* renderNode : scene->GetAnimationRenderNodes(animNode))
 			{
 				if (!renderNode)
 					continue;
@@ -8777,7 +6523,8 @@ namespace Vans::EditorAPI
 			MotionMatchingDebugVisual visual;
 			visual.runtimeNodeName = animNode->GetName();
 			visual.retargetSource = animNode->IsRetargetEnabled();
-			if (const auto* renderNode = animNode->GetRenderNode())
+			const auto& renderNodes = scene->GetAnimationRenderNodes(animNode);
+			if (const auto* renderNode = renderNodes.empty() ? nullptr : renderNodes.front())
 			{
 				visual.entityGuid = renderNode->m_ParentEntityGuid.empty()
 					? renderNode->m_EntityGuid
@@ -9059,8 +6806,7 @@ namespace Vans::EditorAPI
 			result.available = true;
 			result.space = space;
 			result.position = ToEditorVec3(transform.position);
-			result.rotationDegrees = ToEditorVec3(
-				glm::degrees(glm::eulerAngles(transform.rotation)));
+            result.rotation={transform.rotation.x,transform.rotation.y,transform.rotation.z,transform.rotation.w};
 			result.scale = ToEditorVec3(transform.scale);
 			return result;
 		};
@@ -9182,7 +6928,7 @@ namespace Vans::EditorAPI
 				return true;
 			if (!animNode)
 				return false;
-			for (auto* renderNode : animNode->GetRenderNodes())
+			for (auto* renderNode : scene->GetAnimationRenderNodes(animNode))
 			{
 				if (!renderNode)
 					continue;
@@ -9231,8 +6977,7 @@ namespace Vans::EditorAPI
 			result.available = true;
 			result.space = space;
 			result.position = ToEditorVec3(transform.position);
-			result.rotationDegrees = ToEditorVec3(
-				glm::degrees(glm::eulerAngles(transform.rotation)));
+            result.rotation={transform.rotation.x,transform.rotation.y,transform.rotation.z,transform.rotation.w};
 			result.scale = ToEditorVec3(transform.scale);
 			return result;
 		};
@@ -9291,7 +7036,8 @@ namespace Vans::EditorAPI
 			}
 			if (rig.entityGuid.empty())
 			{
-				if (auto* renderNode = animNode->GetRenderNode())
+				const auto& renderNodes = scene->GetAnimationRenderNodes(animNode);
+				if (auto* renderNode = renderNodes.empty() ? nullptr : renderNodes.front())
 					rig.entityGuid = renderNode->m_ParentEntityGuid.empty()
 						? renderNode->m_EntityGuid : renderNode->m_ParentEntityGuid;
 			}
@@ -9679,7 +7425,7 @@ namespace Vans::EditorAPI
 			session->playing = true;
 			session->speed = 1.0f;
 			SetSceneAnimationPreviewSpeed(*node, session->speed);
-			node->Play(VansGraphics::VansAnimationEvaluationPurpose::EditorPreview);
+			node->Play(scene->CreateAnimationFrameContext(*node, VansGraphics::VansAnimationEvaluationPurpose::EditorPreview));
 			result.success = true;
 			result.sessionId = session->id;
 			result.message = useRetarget
@@ -9816,14 +7562,7 @@ namespace Vans::EditorAPI
 					reference.assetGuid, Vans::VansAssetType::AnimationClip, error);
 				return clip != nullptr;
 			},
-			[](const VansGraphics::VansAnimationLayerDefinition& layer,
-			   std::shared_ptr<const VansGraphics::VansBoneMaskAsset>& mask,
-			   std::string& error)
-			{
-				mask = ResolveProjectAnimationObject<VansGraphics::VansBoneMaskAsset>(
-					layer.maskGuid, Vans::VansAssetType::BoneMask, error);
-				return mask != nullptr;
-			},
+			ResolveAnimationPreviewMask,
 			options,
 			compileError);
 		if (!compiled)
@@ -9981,7 +7720,7 @@ namespace Vans::EditorAPI
 			// 暂停只冻结预览时钟，仍需重算编辑后的目标约束。
 			if (node->GetState() == VansGraphics::AnimationState::Paused) node->Resume();
 			else if (node->GetState() == VansGraphics::AnimationState::Stopped)
-				node->Play(VansGraphics::VansAnimationEvaluationPurpose::EditorPreview);
+				node->Play(scene->CreateAnimationFrameContext(*node, VansGraphics::VansAnimationEvaluationPurpose::EditorPreview));
 			return true;
 		}
 
@@ -11011,6 +8750,7 @@ namespace Vans::EditorAPI
 		snapshot.heightDetailEnabled = settings.heightDetailEnabled;
 		snapshot.heightDetailStrength = settings.heightDetailStrength;
 		snapshot.heightDetailFadeStart = settings.heightDetailFadeStart;
+		snapshot.ambientOcclusionFloor = settings.ambientOcclusionFloor;
 		snapshot.terrainSize = settings.terrainSize;
 		snapshot.lodBaseDistance = settings.lodBaseDistance;
 		snapshot.lodRangeRatio = settings.lodRangeRatio;
@@ -11040,6 +8780,7 @@ namespace Vans::EditorAPI
 		terrain->SetHeightDetailEnabled(settings.heightDetailEnabled);
 		terrain->SetHeightDetailStrength(settings.heightDetailStrength);
 		terrain->SetHeightDetailFadeStart(settings.heightDetailFadeStart);
+		terrain->SetAmbientOcclusionFloor(settings.ambientOcclusionFloor);
 		terrain->SetLodBaseDistance(settings.lodBaseDistance);
 		terrain->SetLodRangeRatio(settings.lodRangeRatio);
 		terrain->SetMorphStartRatio(settings.morphStartRatio);
@@ -11080,6 +8821,7 @@ namespace Vans::EditorAPI
 		updated.heightDetailEnabled = settings.heightDetailEnabled;
 		updated.heightDetailStrength = settings.heightDetailStrength;
 		updated.heightDetailFadeStart = settings.heightDetailFadeStart;
+		updated.ambientOcclusionFloor = settings.ambientOcclusionFloor;
 		updated.lodBaseDistance = settings.lodBaseDistance;
 		updated.lodRangeRatio = settings.lodRangeRatio;
 		updated.morphStartRatio = settings.morphStartRatio;
@@ -11535,6 +9277,14 @@ namespace Vans::EditorAPI
 			failed = !transformApplied || failed;
 		}
 
+        // Full authoring projections include the desired Cloth component.
+        // Resolve its bind after the parent/local pose has been applied; the
+        // Scene edit lifecycle restores that pose if candidate preparation fails.
+        if(!change.clothComponentEdits.empty())
+        {
+            if(failed || !ApplyClothComponentPreview(change.clothComponentEdits))return false;
+            applied=true;
+        }
 		for (RuntimeLightEdit lightEdit : change.lights)
 		{
 			if (lightEdit.writeCookie && !lightEdit.cookie.textureGuid.empty() &&
@@ -11589,7 +9339,7 @@ namespace Vans::EditorAPI
 					continue;
 				}
 			}
-			const bool lightApplied = ApplyRuntimeLightPatch(
+			const bool lightApplied = ApplyRuntimeLightEdit(
 				lightEdit,
 				ResolveRuntimeLightBinding(scene, lightEdit));
 			if (lightApplied)
@@ -11832,7 +9582,7 @@ namespace Vans::EditorAPI
 		if (!obj)
 			return projectedByRuntime;
 
-		for (auto* comp : obj->m_Components)
+		for (auto* comp : obj->GetComponents())
 		{
 			if (!comp)
 				continue;
@@ -11999,6 +9749,32 @@ namespace Vans::EditorAPI
 		SubmitCommand(std::make_unique<SetLightingSettingsCommand>(settings));
 	}
 
+    WindWeatherSettingsSnapshot EngineAPIImpl::GetWindWeatherSettings() const
+    {
+        const auto* scene = static_cast<const VansGraphics::VansScene*>(m_Scene);
+        if (!scene || !scene->IsSceneReady()) return {};
+        const auto& wind = scene->GetWindSettings();
+        return {true, wind.directionX, wind.directionZ, wind.speedMetersPerSecond,wind.turbulenceIntensity,wind.turbulenceLengthMeters};
+    }
+    WindWeatherApplyResult EngineAPIImpl::ApplyWindWeatherSettings(const WindWeatherSettingsSnapshot& snapshot)
+    {
+        WindWeatherApplyResult result;
+        auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
+        if (!scene || !scene->IsSceneReady()) { result.message = "Scene wind runtime is unavailable"; return result; }
+        Vans::VansWindSettings settings{snapshot.directionX, snapshot.directionZ, snapshot.speedMetersPerSecond,
+            snapshot.turbulenceIntensity,snapshot.turbulenceLengthMeters};
+        if (!Vans::ValidateWindSettings(settings, result.message)) return result;
+        SubmitCommand(std::make_unique<SetWindWeatherSettingsCommand>(settings));
+        result.accepted = true; result.message = "Wind runtime preview updated"; return result;
+    }
+    bool EngineAPIImpl::CommitWindWeatherSettings()
+    {
+        const auto settings = GetWindWeatherSettings();
+        if (!settings.available) return false;
+        const bool committed = CommitScenePropertyValue("/settings/weather/wind", Vans::WriteSceneWindSettings(settings));
+        if (committed) BreakCommandMergeGroup();
+        return committed;
+    }
 	RainWeatherSettingsSnapshot EngineAPIImpl::GetRainWeatherSettings() const
 	{
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
@@ -12072,76 +9848,31 @@ namespace Vans::EditorAPI
 
 	void EngineAPIImpl::CommitPostProcessSettings()
 	{
-		const PostProcessSettingsSnapshot settings = GetPostProcessSettings();
-		if (!settings.available)
+		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
+		auto* materialManager = scene ? scene->GetMaterialManager() : nullptr;
+		if (!materialManager)
 			return;
 
 		CommitScenePropertyValue(
 			"/settings/postProcess",
-			Vans::VansSerializedValue::Object({
-			{ "exposure", Vans::VansSerializedValue::Object({
-				{ "enableAutoExposure", Vans::VansSerializedValue::Bool(settings.enableAutoExposure) },
-				{ "exposureCompensation", Vans::VansSerializedValue::Float(settings.exposureCompensation) },
-				{ "minEV100", Vans::VansSerializedValue::Float(settings.minEV100) },
-				{ "maxEV100", Vans::VansSerializedValue::Float(settings.maxEV100) },
-				{ "adaptationSpeedUp", Vans::VansSerializedValue::Float(settings.adaptationSpeedUp) },
-				{ "adaptationSpeedDown", Vans::VansSerializedValue::Float(settings.adaptationSpeedDown) }
-			}) },
-			{ "bloom", Vans::VansSerializedValue::Object({
-				{ "enable", Vans::VansSerializedValue::Bool(settings.enableBloom) },
-				{ "threshold", Vans::VansSerializedValue::Float(settings.bloomThreshold) },
-				{ "knee", Vans::VansSerializedValue::Float(settings.bloomKnee) },
-				{ "intensity", Vans::VansSerializedValue::Float(settings.bloomIntensity) },
-				{ "scatter", Vans::VansSerializedValue::Float(settings.bloomScatter) },
-				{ "clamp", Vans::VansSerializedValue::Float(settings.bloomClamp) },
-				{ "tintR", Vans::VansSerializedValue::Float(settings.bloomTintR) },
-				{ "tintG", Vans::VansSerializedValue::Float(settings.bloomTintG) },
-				{ "tintB", Vans::VansSerializedValue::Float(settings.bloomTintB) },
-				{ "shapeMode", Vans::VansSerializedValue::Int(settings.bloomShapeMode) },
-				{ "shapeIntensity", Vans::VansSerializedValue::Float(settings.bloomShapeIntensity) },
-				{ "shapeBlend", Vans::VansSerializedValue::Float(settings.bloomShapeBlend) },
-				{ "shapeAngleDeg", Vans::VansSerializedValue::Float(settings.bloomShapeAngleDeg) },
-				{ "anamorphicStretch", Vans::VansSerializedValue::Float(settings.bloomAnamorphicStretch) },
-				{ "streakCount", Vans::VansSerializedValue::Int(settings.bloomStreakCount) },
-				{ "streakLength", Vans::VansSerializedValue::Float(settings.bloomStreakLength) },
-				{ "streakAttenuation", Vans::VansSerializedValue::Float(settings.bloomStreakAttenuation) }
-			}) },
-			{ "dof", Vans::VansSerializedValue::Object({
-				{ "enable", Vans::VansSerializedValue::Bool(settings.enableDOF) },
-				{ "focusDistance", Vans::VansSerializedValue::Float(settings.focusDistance) },
-				{ "focalLengthMm", Vans::VansSerializedValue::Float(settings.focalLengthMm) },
-				{ "fStop", Vans::VansSerializedValue::Float(settings.fStop) },
-				{ "sensorHeightMm", Vans::VansSerializedValue::Float(settings.sensorHeightMm) },
-				{ "maxCoC", Vans::VansSerializedValue::Float(settings.maxCoC) },
-				{ "blurTransmissionBackground", Vans::VansSerializedValue::Bool(settings.dofBlurTransmissionBackground) }
-			}) },
-			{ "toneMapping", Vans::VansSerializedValue::Object({
-				{ "type", Vans::VansSerializedValue::Int(settings.toneMapperType) },
-				{ "whitePoint", Vans::VansSerializedValue::Float(settings.whitePoint) }
-			}) },
-			{ "colorGrading", Vans::VansSerializedValue::Object({
-				{ "enable", Vans::VansSerializedValue::Bool(settings.enableColorGrading) },
-				{ "contrast", Vans::VansSerializedValue::Float(settings.contrast) },
-				{ "saturation", Vans::VansSerializedValue::Float(settings.saturation) },
-				{ "hueShift", Vans::VansSerializedValue::Float(settings.hueShift) },
-				{ "temperature", Vans::VansSerializedValue::Float(settings.temperature) },
-				{ "tint", Vans::VansSerializedValue::Float(settings.tint) }
-			}) }
-		}));
+			VansGraphics::VansPostProcessProfileJsonCodec::EncodeSceneSettings(
+				materialManager->m_PostProcessProfile));
 	}
 
-	EnvironmentSettings EngineAPIImpl::GetEnvironmentSettings() const
+	Vans::VansSceneEnvironmentSettingsConfig EngineAPIImpl::GetEnvironmentSettings() const
 	{
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		return scene ? ToAPIEnvironmentSettings(scene->GetEnvironmentSettings()) : EnvironmentSettings{};
+		return scene ? scene->GetEnvironmentSettings() : Vans::VansSceneEnvironmentSettingsConfig{};
 	}
 
-	void EngineAPIImpl::ApplyEnvironmentSettings(const EnvironmentSettings& settings)
+	void EngineAPIImpl::ApplyEnvironmentSettings(const Vans::VansSceneEnvironmentSettingsConfig& settings)
 	{
 		if (m_RenderSystem && !m_RenderSystem->WaitForIdle())
 			return;
-		SubmitCommand(std::make_unique<SetEnvironmentSettingsCommand>(
-			ToRuntimeEnvironmentSettings(settings)));
+		auto runtimeSettings = settings;
+		runtimeSettings.skyLighting.intensity = std::isfinite(settings.skyLighting.intensity)
+			? std::max(settings.skyLighting.intensity, 0.0f) : 1.0f;
+		SubmitCommand(std::make_unique<SetEnvironmentSettingsCommand>(std::move(runtimeSettings)));
 	}
 
     void EngineAPIImpl::CommitEnvironmentSettings()
@@ -12270,262 +10001,6 @@ namespace Vans::EditorAPI
 		return snapshots;
 	}
 
-	AudioBusDebugSnapshot EngineAPIImpl::GetAudioBusDebugSnapshot() const
-	{
-		AudioBusDebugSnapshot snapshot;
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene)
-			return snapshot;
-
-		const VansEngine::VansAudioManager* audioManager = scene->GetAudioManager();
-		if (!audioManager)
-			return snapshot;
-
-		snapshot.available = true;
-		const VansEngine::VansAudioSystem& audioSystem = VansEngine::VansAudioSystem::GetInstance();
-		snapshot.audioSystemInitialized = audioSystem.IsInitialized();
-		snapshot.efxSupported = audioSystem.IsEfxSupported();
-		snapshot.maxActiveVoices =
-			static_cast<int>(scene->GetAudioVoiceBudgetSettings().maxActiveVoices);
-		snapshot.defaultReverbPreset = audioSystem.GetDefaultReverbPresetName();
-		snapshot.defaultReverbWetGain = audioSystem.GetDefaultReverbWetGain();
-		snapshot.activeSourceLeaseCount = static_cast<int>(audioSystem.GetActiveSourceLeaseCount());
-		snapshot.pooledSourceCount = static_cast<int>(audioSystem.GetPooledSourceCount());
-		snapshot.sourceLimit = static_cast<int>(audioSystem.GetSourceLimit());
-		snapshot.sourceLimitRejectionCount =
-			static_cast<int>(audioSystem.GetSourceLimitRejectionCount());
-		snapshot.sourceBackendFailureCount =
-			static_cast<int>(audioSystem.GetSourceBackendFailureCount());
-		const VansEngine::AudioVoiceLeaseFrameStats voiceLeaseStats =
-			audioManager->GetVoiceLeaseFrameStats();
-		snapshot.hardwareVoiceSuspendedThisFrame = voiceLeaseStats.suspendedThisFrame;
-		snapshot.hardwareVoiceResumedThisFrame = voiceLeaseStats.resumedThisFrame;
-		const std::vector<VansEngine::AudioBusDebugEntry> buses =
-			audioManager->GetBusDebugSnapshot();
-		snapshot.buses.reserve(buses.size());
-		for (const VansEngine::AudioBusDebugEntry& bus : buses)
-		{
-			snapshot.buses.push_back(AudioBusDebugState{
-				bus.name,
-				bus.state.gain,
-				bus.state.duckingGain,
-				bus.effectiveGain,
-				bus.activeVoiceCount,
-				bus.state.muted,
-				bus.state.soloed });
-		}
-		const std::vector<VansEngine::AudioDuckingRuleDebugEntry> duckingRules =
-			audioManager->GetDuckingRuleDebugSnapshot();
-		snapshot.duckingRules.reserve(duckingRules.size());
-		for (const VansEngine::AudioDuckingRuleDebugEntry& entry : duckingRules)
-		{
-			snapshot.duckingRules.push_back(AudioDuckingRuleDebugState{
-				entry.rule.triggerBusName,
-				entry.rule.targetBusName,
-				entry.rule.targetGain,
-				entry.rule.attackSeconds,
-				entry.rule.releaseSeconds,
-				entry.rule.enabled,
-				entry.active });
-		}
-
-		glm::vec3 listenerPosition(0.0f);
-		if (VansGraphics::VansCamera* camera = scene->GetCamera())
-		{
-			const glm::vec4 cameraPosition = camera->GetPosition();
-			listenerPosition = glm::vec3(cameraPosition.x, cameraPosition.y, cameraPosition.z);
-			snapshot.listenerAvailable = true;
-			snapshot.listenerPosition = Vec3{ listenerPosition.x, listenerPosition.y, listenerPosition.z };
-		}
-
-		int selectedReverbZoneIndex = -1;
-		VansEngine::AudioReverbZoneEvaluation selectedReverbEvaluation;
-		const Vans::VansRuntimeWorld* runtimeWorld = scene->GetRuntimeWorld();
-		if (!runtimeWorld)
-			return snapshot;
-
-		const std::vector<Vans::VansEntityHandle> entities =
-			runtimeWorld->Entities().CollectAliveEntities();
-		snapshot.sources.reserve(entities.size());
-		snapshot.reverbZones.reserve(entities.size());
-		for (Vans::VansEntityHandle entity : entities)
-		{
-			const Vans::VansEntityRecord* entityRecord = runtimeWorld->Entities().Get(entity);
-			if (!entityRecord)
-				continue;
-
-			const std::uint32_t transformId = ResolveRuntimeEntityTransformId(*runtimeWorld, entity);
-			const bool hasTransform = Vans::VansTransformStore::IsAllocated(transformId);
-			glm::vec3 objectPosition(0.0f);
-			if (hasTransform)
-			{
-				const Vans::VansTransform& transform =
-					Vans::VansTransformStore::Read(transformId);
-				objectPosition = glm::vec3(
-					transform.m_Position.x,
-					transform.m_Position.y,
-					transform.m_Position.z);
-			}
-
-			const std::vector<Vans::VansComponentHandle> components =
-				runtimeWorld->CollectComponentsOwnedBy(entity);
-			for (Vans::VansComponentHandle component : components)
-			{
-				if (const auto* audio = GetRuntimeComponentPayload<Vans::VansRuntimeAudioComponent>(
-					*runtimeWorld,
-					component,
-					Vans::VansRuntimeComponentType_Audio))
-				{
-					AudioSourceDebugState source;
-					source.objectName = entityRecord->name;
-					source.sourceName = audio->assetGuid;
-					source.position = Vec3{ objectPosition.x, objectPosition.y, objectPosition.z };
-					if (snapshot.listenerAvailable)
-					{
-						const glm::vec3 delta = objectPosition - listenerPosition;
-						source.listenerDistance = std::sqrt(
-							delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
-					}
-					if (audio->sourceBinding)
-					{
-						source.sourceName = audio->sourceBinding->GetSourceName();
-						source.bound = audio->sourceBinding->IsBound();
-						if (auto* voice = audio->sourceBinding->GetVoice())
-						{
-							source.busName = voice->GetBusName();
-							source.volume = voice->GetVolume();
-							source.reverbSend = voice->GetReverbSend();
-							source.playing = voice->IsPlaying();
-							source.paused = voice->IsPaused();
-							source.spatial = voice->GetSpatial();
-							source.voiceKind = VansEngine::VansAudioVoiceKindName(voice->GetKind());
-							source.hardwareVoiceActive = voice->IsHardwareVoiceActive();
-							source.virtualized =
-								source.playing && voice->GetVirtualizationGain() <= 0.0005f;
-						}
-					}
-					source.effectiveBusGain = audioManager->GetEffectiveBusGain(source.busName);
-					source.objectActive = entityRecord->selfActive;
-					source.componentEnabled = runtimeWorld->IsComponentSelfEnabled(component);
-					source.dopplerEnabled = audio->dopplerEnabled;
-					source.occlusionGain = audio->occlusionState.gain;
-					source.occlusionHighFrequencyGain = audio->occlusionState.highFrequencyGain;
-					source.occlusionMaterial = audio->occlusionSettings.material;
-					source.occlusionMaterialThickness = audio->occlusionSettings.materialThickness;
-					source.occlusionQueryTimer = audio->occlusionState.queryTimer;
-					source.occlusionEnabled = audio->occlusionSettings.enabled;
-					source.occlusionBlocked = audio->occlusionState.lastBlocked;
-
-					snapshot.sourceCount += 1;
-					if (source.bound) snapshot.boundSourceCount += 1;
-					if (source.playing) snapshot.playingSourceCount += 1;
-					if (source.spatial) snapshot.spatialSourceCount += 1;
-					if (source.virtualized) snapshot.virtualizedSourceCount += 1;
-					if (source.hardwareVoiceActive) snapshot.hardwareVoiceActiveCount += 1;
-					snapshot.sources.push_back(std::move(source));
-				}
-
-				if (component.typeId == Vans::VansRuntimeComponentType_AudioReverbZone ||
-					component.typeId == Vans::VansRuntimeComponentType_AudioVolume)
-				{
-					const auto* zone = GetRuntimeComponentPayload<Vans::VansRuntimeAudioReverbZoneComponent>(
-						*runtimeWorld,
-						component,
-						component.typeId);
-					if (!zone)
-						continue;
-
-					VansEngine::AudioReverbZoneState zoneState;
-					zoneState.shape = VansEngine::AudioReverbZoneShapeFromString(zone->shape);
-					zoneState.centerX = objectPosition.x;
-					zoneState.centerY = objectPosition.y;
-					zoneState.centerZ = objectPosition.z;
-					zoneState.radius = zone->radius;
-					zoneState.halfExtentX = zone->halfExtentX;
-					zoneState.halfExtentY = zone->halfExtentY;
-					zoneState.halfExtentZ = zone->halfExtentZ;
-					zoneState.fadeDistance = zone->fadeDistance;
-					zoneState.wetGain = zone->wetGain;
-					zoneState.priority = zone->priority;
-					zoneState.preset = VansEngine::AudioReverbPresetFromString(zone->preset);
-					zoneState.presetParameters = zone->presetParameters;
-					zoneState.overridePresetParameters = zone->overridePresetParameters;
-
-					const VansEngine::AudioReverbZoneEvaluation evaluation =
-						snapshot.listenerAvailable
-						? VansEngine::EvaluateReverbZone(
-							listenerPosition.x,
-							listenerPosition.y,
-							listenerPosition.z,
-							zoneState)
-						: VansEngine::AudioReverbZoneEvaluation{};
-					if (VansEngine::ShouldSelectReverbZoneCandidate(
-						selectedReverbEvaluation,
-						evaluation))
-					{
-						selectedReverbEvaluation = evaluation;
-						selectedReverbZoneIndex = static_cast<int>(snapshot.reverbZones.size());
-					}
-
-					AudioReverbZoneDebugState zoneDebug;
-					zoneDebug.objectName = entityRecord->name;
-					zoneDebug.componentType =
-						component.typeId == Vans::VansRuntimeComponentType_AudioVolume
-						? "AudioVolume"
-						: "AudioReverbZone";
-					zoneDebug.shape = VansEngine::AudioReverbZoneShapeToString(zoneState.shape);
-					zoneDebug.preset = zone->overridePresetParameters
-						? (VansEngine::AudioReverbPresetToString(zoneState.preset) + std::string(" custom"))
-						: VansEngine::AudioReverbPresetToString(zoneState.preset);
-					zoneDebug.position = Vec3{ objectPosition.x, objectPosition.y, objectPosition.z };
-					zoneDebug.blend = evaluation.blend;
-					zoneDebug.wetGain = zoneState.wetGain;
-					zoneDebug.effectiveWetGain = evaluation.wetGain;
-					zoneDebug.priority = zoneState.priority;
-					zoneDebug.affectsListener = evaluation.affectsListener;
-					snapshot.reverbZoneCount += 1;
-					if (zoneDebug.affectsListener)
-						snapshot.affectingReverbZoneCount += 1;
-					snapshot.reverbZones.push_back(std::move(zoneDebug));
-				}
-			}
-		}
-		if (selectedReverbZoneIndex >= 0 &&
-			selectedReverbZoneIndex < static_cast<int>(snapshot.reverbZones.size()))
-		{
-			snapshot.reverbZones[static_cast<std::size_t>(selectedReverbZoneIndex)].selected = true;
-		}
-		return snapshot;
-	}
-
-	void EngineAPIImpl::SetAudioBusGain(const std::string& busName, float gain)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->GetAudioManager())
-			scene->GetAudioManager()->SetBusGain(busName, gain);
-	}
-
-	void EngineAPIImpl::SetAudioBusMuted(const std::string& busName, bool muted)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->GetAudioManager())
-			scene->GetAudioManager()->SetBusMuted(busName, muted);
-	}
-
-	void EngineAPIImpl::SetAudioBusSoloed(const std::string& busName, bool soloed)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->GetAudioManager())
-			scene->GetAudioManager()->SetBusSoloed(busName, soloed);
-	}
-
-	void EngineAPIImpl::SetAudioMaxActiveVoices(int maxActiveVoices)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene)
-			scene->SetAudioMaxActiveVoices(static_cast<std::size_t>(std::max(1, maxActiveVoices)));
-	}
-
 	std::vector<std::string> EngineAPIImpl::GetRuntimeCollisionLayerNames() const
 	{
 		std::vector<std::string> names;
@@ -12616,13 +10091,6 @@ namespace Vans::EditorAPI
 
 		m_ScriptContext->SetScene(scene);
 		m_ScriptContext->VansScriptUpdateNonCameraScripts();
-	}
-
-	void EngineAPIImpl::SetAudioSourceLimit(int sourceLimit)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene)
-			scene->SetAudioSourceLimit(static_cast<std::size_t>(std::max(1, sourceLimit)));
 	}
 
 	void EngineAPIImpl::AdvanceCameraRuntime(double deltaSeconds)

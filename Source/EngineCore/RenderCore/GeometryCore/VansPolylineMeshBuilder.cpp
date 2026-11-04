@@ -28,17 +28,20 @@ glm::vec3 SegmentSide(const glm::vec3& tangent, const glm::vec3& view,
     if (glm::dot(side, previous) < 0) side = -side;
     return side;
 }
-std::uint32_t Pair(const VansPolylinePoint& point, const glm::vec3& offset, VansPolylineMesh& mesh)
+std::uint32_t Pair(const VansPolylinePoint& point, const glm::vec3& offset, VansPolylineMesh& mesh,
+    const VansPolylinePoint* origin,std::vector<std::uint32_t>* sources)
 {
     const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
     mesh.vertices.push_back({point.position-offset, 0, point.color, {point.u,0}, {0,0}});
     mesh.vertices.push_back({point.position+offset, 0, point.color, {point.u,1}, {0,0}});
+    if(sources) sources->insert(sources->end(),2u,static_cast<std::uint32_t>(&point-origin));
     return first;
 }
 void Connect(std::uint32_t a, std::uint32_t b, VansPolylineMesh& mesh)
 { mesh.indices.insert(mesh.indices.end(), {a,a+1,b,b,a+1,b+1}); }
 void BuildRun(const std::vector<const VansPolylinePoint*>& run, const glm::vec3& camera,
-    const glm::vec3& right, const glm::vec3& up, VansPolylineMesh& mesh)
+    const glm::vec3& right, const glm::vec3& up, VansPolylineMesh& mesh,
+    const VansPolylinePoint* origin,std::vector<std::uint32_t>* sources)
 {
     if (run.size() < 2) return;
     std::vector<glm::vec3> tangents(run.size()-1), sides(run.size()-1);
@@ -50,34 +53,35 @@ void BuildRun(const std::vector<const VansPolylinePoint*>& run, const glm::vec3&
             previous,right,up);
         previous = sides[i];
     }
-    auto exitPair = Pair(*run.front(), sides.front()*(0.5f*run.front()->width),mesh);
+    auto exitPair = Pair(*run.front(), sides.front()*(0.5f*run.front()->width),mesh,origin,sources);
     for (std::size_t i=1; i<run.size(); ++i)
     {
         const auto& point = *run[i];
         const float halfWidth = point.width*0.5f;
         if (i+1 == run.size())
-        { Connect(exitPair,Pair(point,sides[i-1]*halfWidth,mesh),mesh); break; }
+        { Connect(exitPair,Pair(point,sides[i-1]*halfWidth,mesh,origin,sources),mesh); break; }
         const float turn = glm::dot(tangents[i-1],tangents[i]);
         glm::vec3 miter = sides[i-1]+sides[i];
         const float length = glm::length(miter);
         const float denominator = length > 1.0e-5f ? std::abs(glm::dot(miter/length,sides[i])) : 0;
         if (turn > -0.95f && denominator >= 0.5f && turn > -0.5f)
         {
-            const auto pair = Pair(point,miter/length*(halfWidth/denominator),mesh);
+            const auto pair = Pair(point,miter/length*(halfWidth/denominator),mesh,origin,sources);
             Connect(exitPair,pair,mesh); exitPair = pair;
         }
         else
         {
-            const auto entryPair = Pair(point,sides[i-1]*halfWidth,mesh);
+            const auto entryPair = Pair(point,sides[i-1]*halfWidth,mesh,origin,sources);
             Connect(exitPair,entryPair,mesh);
-            exitPair = Pair(point,sides[i]*halfWidth,mesh);
+            exitPair = Pair(point,sides[i]*halfWidth,mesh,origin,sources);
             if (turn > -0.95f) Connect(entryPair,exitPair,mesh);
         }
     }
 }
 }
 VansPolylineBuildResult VansPolylineMeshBuilder::Append(const std::vector<VansPolylinePoint>& points,
-    const glm::vec3& camera, const glm::vec3& right, const glm::vec3& up, VansPolylineMesh& mesh)
+    const glm::vec3& camera, const glm::vec3& right, const glm::vec3& up, VansPolylineMesh& mesh,
+    std::vector<std::uint32_t>* sources)
 {
     VansPolylineBuildResult result;
     const std::size_t firstVertex = mesh.vertices.size();
@@ -97,7 +101,7 @@ VansPolylineBuildResult VansPolylineMeshBuilder::Append(const std::vector<VansPo
             if (!run.empty())
             {
                 ++result.splitRunCount;
-                BuildRun(run,camera,right,up,mesh);
+                BuildRun(run,camera,right,up,mesh,points.data(),sources);
                 run.clear();
             }
             continue;
@@ -106,7 +110,7 @@ VansPolylineBuildResult VansPolylineMeshBuilder::Append(const std::vector<VansPo
             continue;
         run.push_back(&point);
     }
-    BuildRun(run,camera,right,up,mesh);
+    BuildRun(run,camera,right,up,mesh,points.data(),sources);
     result.verticesAdded = mesh.vertices.size() - firstVertex;
     result.indicesAdded = mesh.indices.size() - firstIndex;
     return result;

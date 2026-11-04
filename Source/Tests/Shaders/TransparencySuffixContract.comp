@@ -1,0 +1,139 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyFrame.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyCapture.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyMediaPrefix.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySuffix.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyQueryPayload.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyQueryRay.glsl"
+#include "../../../EngineAssets/Shaders/Cloud/CloudViewPrefix.glsl"
+layout(local_size_x=1) in;
+layout(std430,set=0,binding=0) writeonly buffer Results { uvec4 results[]; };
+layout(push_constant) uniform Params { uint operation; };
+const uint TestLayers=73u;
+void main()
+{
+    if(operation==5u)
+    {
+        uint before=transparencyMetadata[TransparencySuffixParameters()];
+        TransparencyInsertSuffix(uvec2(0u),uvec2(floatBitsToUint(0.25),0u),vec3(900.0),TransparencyIdentity());
+        uint duplicate=transparencyMetadata[TransparencySuffixParameters()];
+        TransparencyInsertSuffix(uvec2(32u,0u),uvec2(floatBitsToUint(0.5),24u),vec3(900.0),TransparencyIdentity());
+        TransparencySuffixRange rejected=TransparencyGetSuffixRange(uvec2(0u));
+        results[23u+2u*TestLayers]=uvec4(before,duplicate,transparencyMetadata[TransparencySuffixParameters()],
+            transparencyMetadata[transparencyFrame.metadataStatsOffset+VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS]);
+        results[24u+2u*TestLayers]=uvec4(rejected.count,transparencyFrame.suffixEntryCount,rejected.head,0u);
+        return;
+    }
+    if (operation==4u)
+    {
+        results[20]=uvec4(transparencyFrame.mode,transparencyFrame.mediaQueryX,transparencyFrame.mediaQueryY,transparencyFrame.mediaQueryWidth);
+        return;
+    }
+    if (operation==2u) { TransparencyReportMediaQueryError(VANS_TRANSPARENCY_MEDIA_QUERY_INVALID_INPUT); return; }
+    if (operation == 0u)
+    {
+        results[19]=uvec4(TransparencyMediaQueryStatus(),0u,0u,0u);
+        for (uint i=0u; i<TestLayers; ++i)
+        {
+            uint token = (i*17u)%TestLayers;
+            uvec2 key = uvec2(floatBitsToUint(0.25),token);
+            TransparencyInsertSuffix(uvec2(0u),key,uintBitsToFloat(uvec3(0x3f800001u+token,0x40000001u,0x40400001u)),TransparencyTransport(vec3(float(token)),vec3(0.25)));
+            TransparencyInsertSuffix(uvec2(1u,0u),uvec2(key.x,TestLayers-1u-i),vec3(float(TestLayers-1u-i)+10.0,2.0,3.0),TransparencyIdentity());
+        }
+        for (uint i=0u;i<3u;++i) TransparencyAllocateQueryPayload();
+        for (uint i=0u;i<4u;++i)
+        {
+            uint token=(i*3u+3u)%4u;
+            TransparencyInsertSuffix(uvec2(2u,0u),uvec2(floatBitsToUint(0.4),token),vec3(1.0),
+                TransparencyTransport(vec3(0.5),vec3(VANS_TRANSPARENCY_MIN_PREFIX_TRANSMITTANCE)));
+        }
+        TransparencyInsertSuffix(uvec2(32u,0u),uvec2(floatBitsToUint(0.5),23u),vec3(20.0,21.0,22.0),TransparencyIdentity());
+        TransparencyWriteQueryPayload(transparencyFrame.queryPayloadCapacity-1u,TransparencyRadianceQueryPayload(
+            vec4(1.0,2.0,3.0,0.01),vec4(0.0,0.0,1.0,10.0),vec4(4.0,5.0,6.0,2.0),vec4(0.25,0.75,1.0,0.9)));
+        return;
+    }
+    for (uint i=0u;i<19u;++i) results[i]=uvec4(0u);
+    results[19].y=TransparencyMediaQueryStatus();
+    uvec4 tokens = uvec4(VANS_TRANSPARENCY_EMPTY_KEY);
+    for (uint layer=0u;layer<3u;++layer)
+    {
+        uvec2 key;
+        vec3 color;
+        bool valid=TransparencyReadSuffix(TransparencySuffixEntry(uvec2(0u),layer),key,color);
+        if(valid) { tokens[layer]=key.y; results[1u+layer]=floatBitsToUint(vec4(color,0.0)); }
+    }
+    uint capacity=TransparencyGetSuffixRange(uvec2(0u)).count;
+    uint validCount=0u;
+    for (uint layer=0u;layer<TestLayers;++layer)
+    {
+        uvec2 key; vec3 color;
+        bool valid=TransparencyReadSuffix(TransparencySuffixEntry(uvec2(0u),layer),key,color);
+        results[23u+2u*layer]=uvec4(key,valid?1u:0u,0u);
+        results[24u+2u*layer]=floatBitsToUint(vec4(color,0.0));
+        if (valid) ++validCount;
+    }
+    uvec2 lastKey; vec3 lastColor;
+    bool lastValid=TransparencyReadSuffix(TransparencySuffixEntry(uvec2(1u,0u),capacity-1u),lastKey,lastColor);
+    results[21]=uvec4(capacity,validCount,lastKey.y,lastValid?1u:0u);
+    bool rayHit=false;
+    for (uint layer=0u;layer<capacity;++layer)
+    {
+        uvec2 key; vec3 color;
+        if (!TransparencyReadSuffix(TransparencySuffixEntry(uvec2(0u),layer),key,color)) continue;
+        float distance;
+        rayHit=TransparencyQueryRayCandidate(vec3(0.0,0.0,35.5),vec3(0.0,0.0,1.0),0.001,0.6,
+            vec3(0.0,0.0,float(key.y)),0.01,100u,key.y,distance)||rayHit;
+    }
+    results[22]=uvec4(rayHit?1u:0u,TransparencySuffixEntry(uvec2(0u),capacity),0u,0u);
+    tokens.w=transparencyFrame.suffixEntryCount;
+    results[0]=tokens;
+    vec3 s,t;
+    ReconstructCloudViewPrefix(vec3(1.0,2.0,3.0),vec3(2.0,3.0,40.0),
+        vec3(3.0,5.0,7.0),vec3(4.0,8.0,120.0),vec3(3.003,4.995,7.007),vec3(4.002,7.996,80.0),false,s,t);
+    results[14]=floatBitsToUint(vec4(s,1.0)); results[15]=floatBitsToUint(vec4(t,1.0));
+    ReconstructCloudViewPrefix(vec3(1.0,2.0,3.0),vec3(2.0,3.0,40.0),
+        vec3(3.0,5.0,7.0),vec3(4.0,8.0,120.0),vec3(3.003,4.995,7.007),vec3(4.002,7.996,80.0),true,s,t);
+    results[16]=floatBitsToUint(vec4(s,1.0)); results[17]=floatBitsToUint(vec4(t,1.0));
+    uvec4 invalidPrefix=uvec4(0u);
+    for (uint layer=0u;layer<3u;++layer)
+    {
+        uvec2 key;vec3 color;
+        bool valid=TransparencyReadSuffix(TransparencySuffixEntry(uvec2(2u,0u),layer),key,color);
+        invalidPrefix[layer]=key.y;
+        if (valid) invalidPrefix.w|=1u<<layer;
+    }
+    results[18]=invalidPrefix;
+    uint mask=0u;
+    for (uint i=0u;i<8u;++i)
+    {
+        vec3 point=i==1u ? vec3(0.0,0.0,-2.0) : i==2u ? vec3(1.0,0.0,2.0) :
+            i==3u ? vec3(0.0,0.0,0.005) : i==7u ? vec3(uintBitsToFloat(0x7fc00000u)) : vec3(0.0,0.0,2.0);
+        float distance;
+        bool hit=TransparencyQueryRayCandidate(vec3(0.0),i==6u ? vec3(0.0) : vec3(0.0,0.0,1.0),0.01,
+            i==4u ? 1.0 : 10.0,point,0.1,23u,i==5u ? 23u : 24u,distance);
+        if(hit) mask|=1u<<i;
+    }
+    TransparencyRadianceQueryPayload payload;
+    bool valid=TransparencyReadQueryPayload(transparencyFrame.queryPayloadCapacity-1u,payload);
+    results[4]=uvec4(mask,valid ? 1u : 0u,transparencyFrame.queryPayloadOffsetWords,transparencyFrame.suffixOffsetWords);
+    results[5]=floatBitsToUint(payload.positionAndMinimumDistance);
+    results[6]=floatBitsToUint(payload.directionAndMaximumDistance);
+    results[7]=floatBitsToUint(payload.fallbackAndLod);
+    results[8]=floatBitsToUint(payload.policy);
+    uvec2 key;
+    vec3 color;
+    bool neighbour=TransparencyReadSuffix(TransparencySuffixEntry(uvec2(1u,0u),0u),key,color);
+    results[9]=uvec4(neighbour ? key.y : VANS_TRANSPARENCY_EMPTY_KEY,floatBitsToUint(color.r),0u,0u);
+    results[10]=uvec4(TransparencyReadQueryPayload(transparencyFrame.queryPayloadCapacity,payload) ? 1u : 0u);
+    bool sparse=TransparencyReadSuffix(TransparencySuffixEntry(uvec2(32u,0u),0u),key,color);
+    results[12]=uvec4(sparse ? key.y : VANS_TRANSPARENCY_EMPTY_KEY,floatBitsToUint(color.r),
+        TransparencySuffixEntry(uvec2(16u,0u),0u),TransparencyAllocateQueryPayload());
+    transparencyMetadata[transparencyFrame.queryPayloadOffsetWords-1u]=transparencyFrame.queryPayloadCapacity;
+    uint overflow=TransparencyAllocateQueryPayload();
+    results[13]=uvec4(overflow,transparencyMetadata[transparencyFrame.metadataStatsOffset+VANS_TRANSPARENCY_STAT_CAPTURE_ERRORS],0u,0u);
+    TransparencyTransport glass = TransparencyScreenQueryTransport(vec3(0.1,0.2,0.3),vec3(0.5,0.25,0.75),
+        vec3(2.0,3.0,4.0),0.8,0.6);
+    vec3 glassResult = glass.radiance+glass.transmittance*vec3(0.9,0.7,0.5)+0.2*vec3(0.2,0.3,0.4);
+    results[11]=floatBitsToUint(vec4(glassResult,0.8));
+}

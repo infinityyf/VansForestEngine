@@ -86,12 +86,12 @@ void VansLog::EnsureInitialized()
     SetConsoleOutputCP(CP_UTF8);
 #endif
 
-    // Create LOG/ folder next to the executable
+    // 在当前工作目录下创建 LOG/ 文件夹。
     std::filesystem::path logDir = std::filesystem::current_path() / "LOG";
     if (!std::filesystem::exists(logDir))
         std::filesystem::create_directories(logDir);
 
-    // Open log file: LOG/ForestEngine_YYYY-MM-DD.log
+    // 首次初始化时覆盖 LOG/ForestEngine.log；日期只写入日志头。
     std::string filename = "ForestEngine.log";
     std::filesystem::path logPath = logDir / filename;
 

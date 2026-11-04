@@ -250,16 +250,10 @@ namespace VansGraphics
 		{
 		}
 
-		~VansRayTracingShader()
-		{
-			m_SBTBuffer.DestroyVulkanBuffer(m_LogicDevice);
-		}
-
 		/// 场景切换时调用：销毁 pipeline / SBT，使下次 GetRayTracingPipeline 重建
 		void CleanupPipeline()
 		{
-			m_VansVkRayTracingPipeline.reset();
-			m_SBTBuffer.DestroyVulkanBuffer(m_LogicDevice);
+            TriggerReCreateRayTracingPipeline();
 
 			// 销毁旧 VkShaderModule，防止泄漏
 			DestroyShaderMoulde();
@@ -268,17 +262,24 @@ namespace VansGraphics
 		void TriggerReCreateRayTracingPipeline()
 		{
 			m_VansVkRayTracingPipeline.reset();
-			m_SBTBuffer.DestroyVulkanBuffer(m_LogicDevice);
+            m_LastRayTracingVariant=nullptr;
+            m_RayTracingVariants.clear();
 		}
 
 	private:
 
-		VansVKBuffer m_SBTBuffer;
-
 		std::shared_ptr<VansVKRayTracingPipeline> m_VansVkRayTracingPipeline;
+        struct RayTracingVariant
+        {
+            VansPipelineVariantIdentity identity;
+            std::shared_ptr<VansVKRayTracingPipeline> pipeline;
+        };
+        std::unordered_multimap<std::uint64_t,RayTracingVariant> m_RayTracingVariants;
+        const RayTracingVariant* m_LastRayTracingVariant=nullptr;
 
-		bool CreateShaderBindingTable(VansVKDevice* device);
+        bool CreateShaderBindingTable(VansVKDevice* device,VansVKRayTracingPipeline& pipeline);
 
-		bool CreateRayTracingPipeline(VkDevice& logic_device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts);
+        std::shared_ptr<VansVKRayTracingPipeline> CreateRayTracingPipeline(VansVKDevice* device,
+            const std::vector<VkDescriptorSetLayout>& descriptorset_layouts);
 	};
 }

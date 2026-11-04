@@ -44,7 +44,7 @@ namespace VansGraphics
 		glm::mat4 unjitteredViewProjectionMatrix;
 		glm::mat4 lastUnjitteredViewProjectionMatrix;
 		glm::vec4 screenParams;
-		glm::vec4 frameParams;
+		glm::vec4 frameParams; // w: primary Water clipping, published from the prepared RT workload.
 		glm::vec4 cameraParams;
 	};
 

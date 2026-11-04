@@ -71,6 +71,19 @@ namespace Vans::EditorAPI
 		void ReleaseRuntimePreviewResources();
 
 		void BreakCommandMergeGroup() override;
+        bool GenerateHairPhysicsGuides(const std::string& entityGuid, const VansSerializedValue& data,
+            VansSerializedValue& guides, std::string& error) override;
+        bool SetHairPhysicsPreview(const std::string& entityGuid, bool playing, bool reset, std::string& error) override;
+        bool GenerateHairPhysicsAttachment(const std::string& entityGuid, const VansSerializedValue& data,
+            VansSerializedValue& region, std::string& error) override;
+        HairPhysicsEditorStatus GetHairPhysicsStatus(const std::string& entityGuid) const override;
+        bool GetClothAuthoringMesh(const std::string& entityGuid, ClothAuthoringMesh& mesh, std::string& error) const override;
+        bool SetClothPreview(const std::string& entityGuid, bool playing, bool reset, std::string& error) override;
+        bool ValidateClothData(const std::string& entityGuid,const VansSerializedValue& data,std::string& error) const override;
+        bool BakeClothSimulationMesh(const std::string& entityGuid,const VansSerializedValue& draft,
+            const VansEngine::VansClothSimulationBakeSettings& settings,VansSerializedValue& baked,std::string& error) const override;
+        ClothEditorStatus GetClothStatus(const std::string& entityGuid) const override;
+        bool ApplyClothComponentPreview(const std::vector<RuntimeClothComponentEdit>& edits);
 
 		std::vector<AssetEntry> QueryAssets(AssetTypeFilter filter) const override;
 		PcgEditorSnapshot GetPcgEditorSnapshot() const override;
@@ -150,8 +163,8 @@ namespace Vans::EditorAPI
 		ProjectConfigEditResult SetProjectScriptSearchPaths(const std::vector<std::string>& paths) override;
 		ProjectConfigEditResult SetProjectAssetDirectory(const std::string& key, const std::string& relativePath) override;
 		ProjectConfigEditResult SaveProjectDocuments() override;
-		VansProjectPhysicsTiming GetProjectPhysicsTiming() const override;
-		ProjectConfigEditResult SetProjectPhysicsTiming(const VansProjectPhysicsTiming& timing) override;
+		VansEngine::VansPhysicsTiming GetProjectPhysicsTiming() const override;
+		ProjectConfigEditResult SetProjectPhysicsTiming(const VansEngine::VansPhysicsTiming& timing) override;
 		bool SetCurrentProjectScenePath(const std::string& scenePath) override;
 		RenderTexturePreview GetViewportPreview(ViewportId id) const override;
 		UpscalerSettingsSnapshot GetUpscalerSettings() const override;
@@ -159,6 +172,8 @@ namespace Vans::EditorAPI
 		ApplyUpscalerSettingsResult ApplyUpscalerSettings(
 			const UpscalerSettingsSnapshot& settings) override;
 		CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const override;
+		TransparencySettingsSnapshot GetTransparencySettings() const override;
+		ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) override;
         ProjectRenderPassSettingsSnapshot GetProjectRenderPassSettings() const override;
         ApplyProjectRenderPassSettingsResult ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) override;
 		ApplyCommandRecordingSettingsResult SetCommandRecordingSettings(
@@ -189,6 +204,7 @@ namespace Vans::EditorAPI
 		UIPreviewResult RequestUIPreview(const UIPreviewRequest& request) override;
 		EditorTextureHandle GetUIPreviewTexture(UIPreviewId id) const override;
 		std::vector<ShaderProgramSourceSnapshot> QueryShaderProgramSources() const override;
+		std::uint64_t GetShaderProgramSourceRevision() const override;
 		ShaderCandidateApplyResult ApplyShaderCandidateAtRenderSafePoint(
 			const ShaderCandidatePackage& package) override;
 		void BakeQueuedReflectionProbesNow() override;
@@ -326,6 +342,9 @@ namespace Vans::EditorAPI
 
 		LightingSettingsSnapshot GetLightingSettings() const override;
 		void ApplyLightingSettings(const LightingSettingsSnapshot& settings) override;
+        WindWeatherSettingsSnapshot GetWindWeatherSettings() const override;
+        WindWeatherApplyResult ApplyWindWeatherSettings(const WindWeatherSettingsSnapshot& settings) override;
+        bool CommitWindWeatherSettings() override;
 		RainWeatherSettingsSnapshot GetRainWeatherSettings() const override;
 		RainWeatherApplyResult ApplyRainWeatherSettings(
 			const RainWeatherSettingsSnapshot& settings) override;
@@ -333,8 +352,8 @@ namespace Vans::EditorAPI
 		PostProcessSettingsSnapshot GetPostProcessSettings() const override;
 		void ApplyPostProcessSettings(const PostProcessSettingsSnapshot& settings) override;
 		void CommitPostProcessSettings() override;
-		EnvironmentSettings GetEnvironmentSettings() const override;
-		void ApplyEnvironmentSettings(const EnvironmentSettings& settings) override;
+		Vans::VansSceneEnvironmentSettingsConfig GetEnvironmentSettings() const override;
+		void ApplyEnvironmentSettings(const Vans::VansSceneEnvironmentSettingsConfig& settings) override;
 		void CommitEnvironmentSettings() override;
 
         void UpdateGameCursorViewport(bool interactive) override;
@@ -346,6 +365,7 @@ namespace Vans::EditorAPI
 		RuntimeTransformSnapshot GetRuntimeTransform(
 			const std::string& entityGuid, RuntimeTransformSpace space) const override;
 		std::vector<RuntimeMultiMeshGroupSnapshot> BuildRuntimeMultiMeshExpansionSnapshot() override;
+		std::unique_ptr<IAudioPreviewSession> CreateAudioPreviewSession() override;
 		AudioBusDebugSnapshot GetAudioBusDebugSnapshot() const override;
 		void SetAudioBusGain(const std::string& busName, float gain) override;
 		void SetAudioBusMuted(const std::string& busName, bool muted) override;

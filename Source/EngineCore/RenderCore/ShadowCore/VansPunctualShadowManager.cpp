@@ -162,7 +162,7 @@ namespace VansGraphics
 				runtime.activeResolution != 0,
 				runtime.coverage);
 
-			if (projectionChanged && !keepSecondaryPointCache)
+			if (projectionChanged)
 			{
 				runtime.dirtyFaceMask = runtime.requiredFaceMask;
 				runtime.dirtyReasons |= VansShadowDirty_LightTransform | VansShadowDirty_Projection;
@@ -847,20 +847,64 @@ namespace VansGraphics
 			return a->input.stableLightId < b->input.stableLightId;
 		});
 
+        // 完整、有效的主图集点光允许复用一帧；新分配/迁移/失效投影不进入错峰窗口。
+        const auto usesCadence = [](const Runtime* runtime)
+        {
+            return runtime->input.type == VansPunctualShadowLightType::Point &&
+                runtime->activeResolution != 0 && runtime->pendingResolution == 0 &&
+                runtime->activeBlocks[0].atlasIndex == VANS_PUNCTUAL_SHADOW_PRIMARY_ATLAS_INDEX &&
+                runtime->projectionValid && runtime->validFaceMask == runtime->requiredFaceMask;
+        };
+        const auto groupCost = [](const Runtime* runtime)
+        {
+            return uint64_t(runtime->activeResolution) * runtime->activeResolution * 6u;
+        };
+        const auto atDeadline = [this](const Runtime* runtime)
+        {
+            return m_FrameIndex < runtime->lastRenderedFrame || m_FrameIndex - runtime->lastRenderedFrame >= 2;
+        };
+        uint64_t cadenceTexels = 0, deadlineTexels = 0;
+        std::vector<Runtime*> freshGroups;
+        freshGroups.reserve(orderedRuntimes.size());
+        for (Runtime* runtime : orderedRuntimes)
+        {
+            if (!usesCadence(runtime)) continue;
+            cadenceTexels += groupCost(runtime);
+            if (atDeadline(runtime)) deadlineTexels += groupCost(runtime);
+            else if (m_FrameIndex > runtime->lastRenderedFrame) freshGroups.push_back(runtime);
+        }
+        // 先给到期组预留成本，再从大组开始填充剩余半帧预算，避免低成本组把大组挤到同一帧。
+        uint64_t freshTexels = cadenceTexels / 2 > deadlineTexels ? cadenceTexels / 2 - deadlineTexels : 0;
+        std::sort(freshGroups.begin(), freshGroups.end(), [&](const Runtime* a, const Runtime* b)
+        {
+            if (groupCost(a) != groupCost(b)) return groupCost(a) > groupCost(b);
+            if (a->importance != b->importance) return a->importance > b->importance;
+            return a->input.stableLightId < b->input.stableLightId;
+        });
+        std::size_t selected = 0;
+        for (Runtime* runtime : freshGroups)
+        {
+            const uint64_t cost = groupCost(runtime);
+            if (cost > freshTexels) continue;
+            freshTexels -= cost;
+            freshGroups[selected++] = runtime;
+        }
+        freshGroups.resize(selected);
+
 		uint64_t remainingTexels = m_Budget.maxDirtyTexelsPerFrame;
 		for (Runtime* runtime : orderedRuntimes)
 		{
 			const uint32_t viewCount = ViewCount(runtime->input.type);
-			// 点光入驻任一 Atlas 时必须原子写满六面。入驻后只有主 Atlas
-			// 点光绕过逐帧预算；次 Atlas 保留提交成功时的静态缓存。
-			const bool pointPendingMustRender = runtime->input.type == VansPunctualShadowLightType::Point;
-			const bool primaryPointMustRender = pointPendingMustRender &&
+			// 点光六面保持原子更新；主图集使用独立的两帧成本窗口。
+			// 新分配和失效投影立即完成，次图集保留有效的已提交缓存。
+			const bool isPointLight = runtime->input.type == VansPunctualShadowLightType::Point;
+			const bool primaryPointResident = isPointLight &&
 				runtime->activeResolution != 0 &&
 				runtime->activeBlocks[0].atlasIndex == VANS_PUNCTUAL_SHADOW_PRIMARY_ATLAS_INDEX;
 			if (runtime->pendingResolution != 0 && runtime->pendingFaceMask != 0)
 			{
 				const uint64_t groupTexels = static_cast<uint64_t>(runtime->pendingResolution) * runtime->pendingResolution * viewCount;
-				if (pointPendingMustRender || groupTexels <= remainingTexels)
+				if (isPointLight || groupTexels <= remainingTexels)
 				{
 					const uint32_t atomicGroup = m_NextAtomicGroupId++;
 					for (uint32_t face = 0; face < viewCount; ++face)
@@ -900,12 +944,21 @@ namespace VansGraphics
 			if (runtime->activeResolution == 0 || runtime->dirtyFaceMask == 0)
 				continue;
 
+            if (usesCadence(runtime) && !atDeadline(runtime) &&
+                std::find(freshGroups.begin(), freshGroups.end(), runtime) == freshGroups.end())
+            {
+                ++runtime->staleFrames;
+                runtime->state = VansShadowRuntimeState::ResidentDirty;
+                continue;
+            }
+
 			uint8_t scheduledMask = runtime->dirtyFaceMask;
 			const bool requiresAtomicUpdate = runtime->input.type == VansPunctualShadowLightType::Point ||
 				!runtime->projectionValid;
 			const uint64_t faceTexels = static_cast<uint64_t>(runtime->activeResolution) * runtime->activeResolution;
 			const uint64_t requestedTexels = faceTexels * CountBits(scheduledMask);
-			if (!primaryPointMustRender && requiresAtomicUpdate && requestedTexels > remainingTexels)
+			if (!(primaryPointResident || (isPointLight && !runtime->projectionValid)) &&
+                requiresAtomicUpdate && requestedTexels > remainingTexels)
 			{
 				++runtime->staleFrames;
 				runtime->state = VansShadowRuntimeState::ResidentDirty;

@@ -701,7 +701,9 @@ bool VansProjectRenderPassRuntime::Record(VansVKDevice& backend, VansScene& scen
             if (!VansDrawSubmission::BuildGeometryPacket(device,*mesh,*pass.shaders[0],
                 {m_Owner->globalLayout,pass.passLayout}, {m_Owner->globalSets[slotIndex],pass.passSets[slotIndex]}, state,packet))
                 return fail(definition.passId + ": project instance pipeline failed");
-            pass.submission.batches.push_back({packet.pipeline,packet.pipelineLayout,packet.descriptorSets,packet.geometry,0,input.instanceCount});
+            pass.submission.batches.push_back({pass.submission.packets.size(),0,input.instanceCount});
+            pass.submission.packets.push_back(std::move(packet));
+            pass.submission.stats.packetCount = 1;
             pass.submission.stats.instanceCount = input.instanceCount; pass.submission.stats.batchCount = 1;
             diagnostic.shaderMask = 1;
         }

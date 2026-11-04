@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansPcgWindow.h"
 #include "../../EngineAPILayer/Public/IAssetEditorAPI.h"
 #include "../../EngineAPILayer/Public/IPcgEditorAPI.h"
@@ -34,9 +35,9 @@ void AssetField(IAssetEditorAPI& assetAPI,const char* label,std::string& guid,As
         ImGui::EndCombo();
     }
 }
-void Number(const char* label,float& value) {ImGui::DragFloat(label,&value,.01f,0,0,"%.3f");}
-void Unsigned(const char* label,uint32_t& value) {ImGui::InputScalar(label,ImGuiDataType_U32,&value);}
-void Budget(const char* label,uint64_t& value) {ImGui::InputScalar(label,ImGuiDataType_U64,&value);}
+void Number(const char* label,float& value) {VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragFloat(label,&value,.01f,0,0,"%.3f"); });}
+void Unsigned(const char* label,uint32_t& value) {VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::InputScalar(label,ImGuiDataType_U32,&value); });}
+void Budget(const char* label,uint64_t& value) {VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::InputScalar(label,ImGuiDataType_U64,&value); });}
 void ConfigurationFields(std::vector<PcgConfigurationField>& fields,bool densitySource,PcgPlantConfiguration* plant=nullptr,
     uint32_t firstOrder=0,uint32_t lastOrder=(std::numeric_limits<uint32_t>::max)())
 {
@@ -51,40 +52,21 @@ void ConfigurationFields(std::vector<PcgConfigurationField>& fields,bool density
         const float maximum=field->editorConstrained && field->hasMaximum?field->maximum:0;
         switch(field->kind) {
         case PcgConfigurationFieldKind::Float:
-            if(field->values.size()==1) ImGui::DragFloat(field->label.c_str(),field->values.data(),field->editorSpeed,minimum,maximum,"%.3f");
+            if(field->values.size()==1) VansGraphics::VansEditorWidgets::PropertyRow(field->label.c_str(), [&] { return ImGui::DragFloat(field->label.c_str(),field->values.data(),field->editorSpeed,minimum,maximum,"%.3f"); });
             break;
         case PcgConfigurationFieldKind::Unsigned:Unsigned(field->label.c_str(),field->unsignedValue);break;
         case PcgConfigurationFieldKind::Boolean:ImGui::Checkbox(field->label.c_str(),&field->boolValue);break;
         case PcgConfigurationFieldKind::Float2:
-            if(field->values.size()==2) ImGui::DragFloat2(field->label.c_str(),field->values.data(),field->editorSpeed,minimum,maximum);
+            if(field->values.size()==2) VansGraphics::VansEditorWidgets::PropertyRow(field->label.c_str(), [&] { return ImGui::DragFloat2(field->label.c_str(),field->values.data(),field->editorSpeed,minimum,maximum); });
             break;
         case PcgConfigurationFieldKind::Float3:
-            if(field->values.size()==3) ImGui::DragFloat3(field->label.c_str(),field->values.data(),field->editorSpeed,minimum,maximum);
+            if(field->values.size()==3) VansGraphics::VansEditorWidgets::PropertyRow(field->label.c_str(), [&] { return ImGui::DragFloat3(field->label.c_str(),field->values.data(),field->editorSpeed,minimum,maximum); });
             break;
         case PcgConfigurationFieldKind::FloatList:
-            if(plant) {
-                int count=static_cast<int>(field->values.size());
-                if(ImGui::SliderInt("Simplified LOD levels",&count,
-                    static_cast<int>(field->minimumCount),static_cast<int>(field->maximumCount))) {
-                    const auto oldDistanceCount=field->values.size();
-                    field->values.resize(static_cast<size_t>(count));
-                    for(size_t level=oldDistanceCount;level<field->values.size();++level) {
-                        const float previous=level?field->values[level-1]:60.f;
-                        field->values[level]=previous+std::max(1.f,previous*2.f);
-                    }
-                    for(auto& variant:plant->variants) {
-                        const auto oldRatioCount=variant.lodRatios.size();
-                        variant.lodRatios.resize(static_cast<size_t>(count));
-                        for(size_t level=oldRatioCount;level<variant.lodRatios.size();++level) {
-                            const float previous=level?variant.lodRatios[level-1]:.5f;
-                            variant.lodRatios[level]=std::max(.01f,previous*.36f);
-                        }
-                    }
-                }
-            }
+            if(plant) ImGui::TextUnformatted("LOD0: animated mesh / LOD1: static mesh / LOD2: PBR billboard");
             for(size_t level=0;level<field->values.size();++level) {
                 ImGui::PushID(static_cast<int>(level));
-                ImGui::DragFloat(field->label.c_str(),&field->values[level],field->editorSpeed,minimum,maximum);
+                VansGraphics::VansEditorWidgets::PropertyRow(field->label.c_str(), [&] { return ImGui::DragFloat(field->label.c_str(),&field->values[level],field->editorSpeed,minimum,maximum); });
                 ImGui::PopID();
             }
             break;
@@ -138,8 +120,8 @@ void VansPcgWindow::ShowLayerActions(Vans::EditorAPI::IPcgEditorAPI& api,
         }
         if (d.regionId.empty()) {
             TextField("Region name",d.regionName);
-            ImGui::InputFloat2("World XZ minimum",d.boundsMin.data());
-            ImGui::InputFloat2("World XZ maximum",d.boundsMax.data());
+            VansGraphics::VansEditorWidgets::PropertyRow("World XZ minimum", [&] { return ImGui::InputFloat2("World XZ minimum",d.boundsMin.data()); });
+            VansGraphics::VansEditorWidgets::PropertyRow("World XZ maximum", [&] { return ImGui::InputFloat2("World XZ maximum",d.boundsMax.data()); });
             Number("Cell size (m)",d.cellSize);
         }
         if (d.copyFrom.layerId.empty()) {
@@ -178,7 +160,7 @@ void VansPcgWindow::ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI& api,
         ImGui::PopID();
     };
     if (ImGui::Button("Reload configuration drafts")) reload();
-    if (ImGui::CollapsingHeader("Distribution configuration")) {
+    if (VansEditorWidgets::SectionHeader("Distribution configuration")) {
         auto& d=m_LayerDraft;
         if (!d.available) ImGui::TextWrapped("%s",d.message.c_str());
         else {
@@ -194,6 +176,10 @@ void VansPcgWindow::ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI& api,
                 if (ImGui::Combo("Distribution mode",&source,"Density\0Fixed instances\0"))
                     d.source=source==1?PcgSourceMode::Fixed:PcgSourceMode::Density;
             }
+            if(d.source==PcgSourceMode::Fixed) {
+                int filter=static_cast<int>(d.fixedFilter);
+                if(ImGui::Combo("Fixed placement filter",&filter,"Painted coverage\0Hard exclusions only\0"))d.fixedFilter=static_cast<PcgFixedFilter>(filter);
+            }
             ConfigurationFields(d.placementFields,d.source==PcgSourceMode::Density,nullptr,0,0);
             Unsigned("Layer seed",d.seed);
             ConfigurationFields(d.placementFields,d.source==PcgSourceMode::Density,nullptr,1);
@@ -204,7 +190,7 @@ void VansPcgWindow::ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI& api,
             }
             if (ImGui::TreeNode("Region and surface")) {
                 TextField("Region name",d.regionName);ImGui::Checkbox("Region enabled",&d.regionEnabled);
-                ImGui::DragFloat2("Region minimum XZ",d.boundsMin.data(),.1f);ImGui::DragFloat2("Region maximum XZ",d.boundsMax.data(),.1f);
+                VansGraphics::VansEditorWidgets::PropertyRow("Region minimum XZ", [&] { return ImGui::DragFloat2("Region minimum XZ",d.boundsMin.data(),.1f); });VansGraphics::VansEditorWidgets::PropertyRow("Region maximum XZ", [&] { return ImGui::DragFloat2("Region maximum XZ",d.boundsMax.data(),.1f); });
                 Number("Cell size (m)",d.cellSize);Unsigned("Region seed",d.regionSeed);
                 int surface=static_cast<int>(d.surface);
                 if (ImGui::Combo("Surface",&surface,"Unassigned\0Plane\0Terrain\0")) {
@@ -224,13 +210,13 @@ void VansPcgWindow::ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI& api,
             history(target.recipeGuid,d.canUndo,d.canRedo);
         }
     }
-    if (ImGui::CollapsingHeader("Models and materials")) {
+    if (VansEditorWidgets::SectionHeader("Models and materials")) {
         auto& p=m_PlantDraft;
         if (!p.available) ImGui::TextWrapped("%s",p.message.c_str());
         else {
             TextField("Plant name",p.name);
             ImGui::TextDisabled("This plant asset can be referenced by several independent distribution layers.");
-            if (ImGui::Button("Add model variant")) p.variants.emplace_back();
+            if (ImGui::Button("Add model variant")) {p.variants.emplace_back();p.variants.back().lodRatios=p.defaultLodRatios;}
             for (size_t index=0;index<p.variants.size();) {
                 ImGui::PushID(static_cast<int>(index));auto& variant=p.variants[index];
                 bool remove=false;
@@ -247,9 +233,9 @@ void VansPcgWindow::ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI& api,
                     Number("Selection weight",variant.weight);Number("Footprint radius (m)",variant.footprintRadius);
                     Number("Culling radius (m)",variant.cullingRadius);
                     if (variant.geometry==PcgGeometry::ProceduralBlade) Number("Blade width (m)",variant.bladeWidth);
-                    ImGui::DragFloat3("Model offset",variant.offset.data(),.01f);
-                    ImGui::DragFloat3("Model scale",variant.scale.data(),.01f);
-                    ImGui::DragFloat4("Model rotation XYZW",variant.rotation.data(),.01f);
+                    VansGraphics::VansEditorWidgets::PropertyRow("Model offset", [&] { return ImGui::DragFloat3("Model offset",variant.offset.data(),.01f); });
+                    VansGraphics::VansEditorWidgets::PropertyRow("Model scale", [&] { return ImGui::DragFloat3("Model scale",variant.scale.data(),.01f); });
+                    VansGraphics::VansEditorWidgets::PropertyRow("Model rotation XYZW", [&] { return ImGui::DragFloat4("Model rotation XYZW",variant.rotation.data(),.01f); });
                     bool collisionEnabled=variant.collision.has_value();
                     if(ImGui::Checkbox("Static collision prototype",&collisionEnabled)) {
                         if(collisionEnabled) variant.collision.emplace(); else variant.collision.reset();
@@ -268,7 +254,7 @@ void VansPcgWindow::ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI& api,
                             if (ImGui::Combo("Part kind",&kind,"Surface\0Trunk\0Leaves\0")) part.kind=static_cast<PcgPartKind>(kind);
                             if (variant.geometry==PcgGeometry::Mesh) {
 								AssetField(assetAPI,"Model",part.mesh,AssetType::Model);
-                                ImGui::InputInt("Submesh (-1 = all)",&part.submesh);
+                                VansGraphics::VansEditorWidgets::PropertyRow("Submesh (-1 = all)", [&] { return ImGui::InputInt("Submesh (-1 = all)",&part.submesh); });
                             }
 							AssetField(assetAPI,"Material",part.material,AssetType::Material);
                             removePart=ImGui::Button("Remove part");
@@ -277,10 +263,10 @@ void VansPcgWindow::ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI& api,
                         ImGui::PopID();
                         if (removePart) variant.parts.erase(variant.parts.begin()+partIndex);else ++partIndex;
                     }
-                    if(p.tree && ImGui::TreeNode("Automatic mesh LOD")) {
+                    if(variant.geometry==PcgGeometry::Mesh && ImGui::TreeNode("Automatic mesh LOD")) {
                         for(size_t level=0;level<variant.lodRatios.size();++level) {
                             ImGui::PushID(static_cast<int>(level));
-                            ImGui::DragFloat("Triangle ratio",&variant.lodRatios[level],.01f,.01f,.99f);
+                            VansGraphics::VansEditorWidgets::PropertyRow("Triangle ratio", [&] { return ImGui::DragFloat("Triangle ratio",&variant.lodRatios[level],.01f,.01f,.99f); });
                             ImGui::PopID();
                         }
                         Number("Maximum simplification error",variant.lodMaximumError);
@@ -308,7 +294,7 @@ void VansPcgWindow::ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI& api,
             if (ImGui::Button("Save plant")) if (report(api.ApplyPcgPlantConfiguration(p))) {
                 report(api.EditPcgConfiguration(p.guid,PcgConfigurationAction::Save));reload();
             }
-            if(p.tree && ImGui::Button("Build model LODs")) if(report(api.ApplyPcgPlantConfiguration(p))) {
+            if(ImGui::Button("Build model LODs")) if(report(api.ApplyPcgPlantConfiguration(p))) {
                 report(api.BuildPcgPlantLods(p.guid));reload();
             }
             history(p.guid,p.canUndo,p.canRedo);

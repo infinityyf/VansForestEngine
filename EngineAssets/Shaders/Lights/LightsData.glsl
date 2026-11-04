@@ -200,7 +200,8 @@ float TraceScreenSpaceContactShadow(
         traceDistance,
         1.0,
         localThickness,
-        maxSteps);
+        maxSteps,
+        0.05);
 
     float shadow = 1.0;
     if (trace.hit)
@@ -558,37 +559,18 @@ int SelectCascade(float viewDepth)
 // always fetched with texelFetch; the final filter performs compare-before-
 // bilinear interpolation, avoiding the invalid "linear depth then compare"
 // behaviour that produced contour bands at shadow discontinuities.
-struct CascadeProjection
-{
-    vec2 uv;
-    float depth;
-    float valid;
-};
+#include "CascadeShadowReceiver.glsl"
 
 CascadeProjection ProjectCascade(vec3 positionWS, int cascadeIdx)
 {
-    vec4 clip = uDirectionLight.shadowMatrix[cascadeIdx] * vec4(positionWS, 1.0);
-    vec3 ndc = clip.xyz / max(abs(clip.w), 1e-6);
-
-    CascadeProjection p;
-    p.depth = ndc.z * 0.5 + 0.5;
-    p.uv = ndc.xy * 0.5 + 0.5;
-    p.uv.y = 1.0 - p.uv.y;
-    p.valid = (p.uv.x > 0.0 && p.uv.x < 1.0 &&
-               p.uv.y > 0.0 && p.uv.y < 1.0 &&
-               p.depth > 0.0 && p.depth < 1.0) ? 1.0 : 0.0;
-    return p;
+    return ProjectCascadeMatrix(uDirectionLight.shadowMatrix[cascadeIdx], positionWS);
 }
 
-float ComputeCascadeReceiverBias(vec3 normalWS, int cascadeIdx)
+CascadeReceiver BuildCascadeReceiver(vec3 positionWS, vec3 geometricNormalWS, int cascadeIdx, ivec2 size)
 {
-    vec3 n = normalize(normalWS);
-    vec3 l = normalize(uDirectionLight.direction.xyz);
-    float ndl = clamp(dot(n, l), 0.0, 1.0);
-    float slope = min(sqrt(max(0.0, 1.0 - ndl * ndl)) / max(ndl, 0.05), 4.0);
-    float normalBiasWorld = uDirectionLight.cascadeNormalBias[cascadeIdx] * (1.0 + slope * 0.75);
-    float minimumBiasWorld = uDirectionLight.cascadeTexelSize[cascadeIdx] * 0.25;
-    return max(minimumBiasWorld, normalBiasWorld) * uDirectionLight.cascadeDepthScale[cascadeIdx];
+    return BuildCascadeReceiverMatrix(uDirectionLight.shadowMatrix[cascadeIdx], positionWS,
+        geometricNormalWS, size, uDirectionLight.cascadeTexelSize[cascadeIdx],
+        uDirectionLight.cascadeDepthScale[cascadeIdx], uDirectionLight.cascadeNormalBias[cascadeIdx]);
 }
 
 // 为无法在每个积分步执行 PCSS 的效果提供稳定、固定成本的级联阴影查询。
@@ -640,32 +622,6 @@ float FetchCascadeDepthR32(sampler2DArray shadowMap, ivec2 texel, int cascadeIdx
     ivec3 size = textureSize(shadowMap, 0);
     texel = clamp(texel, ivec2(0), size.xy - ivec2(1));
     return texelFetch(shadowMap, ivec3(texel, cascadeIdx), 0).r;
-}
-
-float CompareCascadeDepthR32(sampler2DArray shadowMap, vec2 uv, int cascadeIdx, float receiverDepth)
-{
-    ivec2 size = textureSize(shadowMap, 0).xy;
-    ivec2 texel = ivec2(floor(uv * vec2(size)));
-    float shadowDepth = FetchCascadeDepthR32(shadowMap, texel, cascadeIdx);
-    return (shadowDepth < receiverDepth) ? 0.0 : 1.0;
-}
-
-float CompareCascadeDepthBilinear(
-    sampler2DArray shadowMap,
-    vec2 uv,
-    int cascadeIdx,
-    float receiverDepth)
-{
-    ivec2 size = textureSize(shadowMap, 0).xy;
-    vec2 texelPosition = uv * vec2(size) - 0.5;
-    ivec2 base = ivec2(floor(texelPosition));
-    vec2 f = fract(texelPosition);
-
-    float c00 = FetchCascadeDepthR32(shadowMap, base, cascadeIdx) < receiverDepth ? 0.0 : 1.0;
-    float c10 = FetchCascadeDepthR32(shadowMap, base + ivec2(1, 0), cascadeIdx) < receiverDepth ? 0.0 : 1.0;
-    float c01 = FetchCascadeDepthR32(shadowMap, base + ivec2(0, 1), cascadeIdx) < receiverDepth ? 0.0 : 1.0;
-    float c11 = FetchCascadeDepthR32(shadowMap, base + ivec2(1, 1), cascadeIdx) < receiverDepth ? 0.0 : 1.0;
-    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
 vec2 CascadeDiskSample(int sampleIndex, int sampleCount, bool clumped)
@@ -734,141 +690,90 @@ float CascadeFootprintConfidence(vec2 uv, ivec2 size, float radiusTexels)
     return smoothstep(max(radiusTexels * 0.5, 1.0), radiusTexels + 1.5, nearestEdge);
 }
 
-float FindCascadeAverageBlockerDepth(
-    sampler2DArray shadowMap,
-    CascadeProjection p,
-    int cascadeIdx,
-    float receiverDepth,
-    float searchRadiusTexels,
-    out float blockerCount)
+float FindCascadeAverageBlockerSeparation(
+    sampler2DArray shadowMap, CascadeReceiver receiver, int cascadeIdx,
+    float searchRadiusTexels)
 {
-    const int blockerSampleCount = 16;
     ivec2 size = textureSize(shadowMap, 0).xy;
-    vec2 texelSize = 1.0 / vec2(size);
-    float blockerDepthSum = 0.0;
-    blockerCount = 0.0;
-
-    for (int i = 0; i < blockerSampleCount; ++i)
+    vec2 center = receiver.projection.uv * vec2(size);
+    float separationSum = 0.0;
+    float blockerCount = 0.0;
+    for (int i = 0; i < 16; ++i)
     {
-		vec2 disk = RotateCascadeDiskSample(CASCADE_BLOCKER_KERNEL[i], cascadeIdx);
-        vec2 sampleUV = p.uv + disk * texelSize * searchRadiusTexels;
-        if (any(lessThanEqual(sampleUV, vec2(0.0))) || any(greaterThanEqual(sampleUV, vec2(1.0))))
-            continue;
-
-        ivec2 sampleTexel = ivec2(floor(sampleUV * vec2(size)));
-        float depth = FetchCascadeDepthR32(shadowMap, sampleTexel, cascadeIdx);
-        if (depth < receiverDepth)
+        vec2 disk = RotateCascadeDiskSample(CASCADE_BLOCKER_KERNEL[i], cascadeIdx);
+        ivec2 texel = clamp(ivec2(floor(center + disk * searchRadiusTexels)), ivec2(0), size - 1);
+        float depth = FetchCascadeDepthR32(shadowMap, texel, cascadeIdx);
+        float reference = CascadeReceiverDepth(receiver, vec2(texel) + 0.5 - center);
+        if (depth < reference)
         {
-            blockerDepthSum += depth;
+            // 物理间距使用原接收平面，不能混入法线偏移和数值 bias。
+            separationSum += max(reference + receiver.depthBias + receiver.planeClearance - depth, 0.0);
             blockerCount += 1.0;
         }
     }
-
-    return blockerCount > 0.0 ? blockerDepthSum / blockerCount : 1.0;
+    return blockerCount > 0.0 ? separationSum / blockerCount : 0.0;
 }
 
-float FilterCascadePCF(
-    sampler2DArray shadowMap,
-    CascadeProjection p,
-    int cascadeIdx,
-    float receiverDepth,
-    float filterRadiusTexels)
+float FilterCascadePCF(sampler2DArray shadowMap, CascadeReceiver receiver,
+    int cascadeIdx, float filterRadiusTexels)
 {
-    const int filterSampleCount = 24;
     ivec2 size = textureSize(shadowMap, 0).xy;
-    vec2 texelSize = 1.0 / vec2(size);
+    if (filterRadiusTexels <= 1.0)
+        return FilterCascadeReceiverTent(shadowMap, cascadeIdx, receiver, size);
     float visibility = 0.0;
-
-    for (int i = 0; i < filterSampleCount; ++i)
-    {
-		vec2 disk = RotateCascadeDiskSample(CASCADE_FILTER_KERNEL[i], cascadeIdx);
-        vec2 sampleUV = p.uv + disk * texelSize * filterRadiusTexels;
-        visibility += CompareCascadeDepthBilinear(
-            shadowMap, sampleUV, cascadeIdx, receiverDepth);
-    }
-
-    return visibility / float(filterSampleCount);
-}
-
-float FilterCascadePCFComparison(
-    sampler2DArrayShadow shadowMap,
-    CascadeProjection p,
-    int cascadeIdx,
-    float receiverDepth,
-    float filterRadiusTexels,
-    ivec2 shadowSize)
-{
-    const int filterSampleCount = 24;
-    vec2 texelSize = 1.0 / vec2(shadowSize);
-    float visibility = 0.0;
-
-    for (int i = 0; i < filterSampleCount; ++i)
+    for (int i = 0; i < 24; ++i)
     {
         vec2 disk = RotateCascadeDiskSample(CASCADE_FILTER_KERNEL[i], cascadeIdx);
-        vec2 sampleUV = p.uv + disk * texelSize * filterRadiusTexels;
-        visibility += texture(shadowMap, vec4(sampleUV, float(cascadeIdx), receiverDepth));
+        vec2 uv = receiver.projection.uv + disk * filterRadiusTexels / vec2(size);
+        visibility += CompareCascadeReceiverBilinear(shadowMap, uv, cascadeIdx, receiver, size);
     }
-
-    return visibility / float(filterSampleCount);
+    float filtered = visibility / 24.0;
+    if (filterRadiusTexels < 1.25)
+        filtered = mix(FilterCascadeReceiverTent(shadowMap, cascadeIdx, receiver, size), filtered,
+            smoothstep(1.0, 1.25, filterRadiusTexels));
+    return filtered;
 }
 
-float SampleCascadeShadowMap_PCSS(
-    vec3 positionWS,
-    vec3 normalWS,
-    sampler2DArray cascadeShadowMap,
-    int cascadeIdx,
-    out float projectionValid)
+float FilterCascadePCFComparison(sampler2DArray rawShadowMap, sampler2DArrayShadow shadowMap,
+    CascadeReceiver receiver, int cascadeIdx, float filterRadiusTexels, ivec2 size)
 {
-    CascadeProjection p = ProjectCascade(positionWS, cascadeIdx);
-    projectionValid = p.valid;
-    if (p.valid <= 0.0)
-        return 1.0;
+    if (filterRadiusTexels <= 1.0)
+        return FilterCascadeReceiverTent(rawShadowMap, cascadeIdx, receiver, size);
+    float visibility = 0.0;
+    for (int i = 0; i < 24; ++i)
+    {
+        vec2 disk = RotateCascadeDiskSample(CASCADE_FILTER_KERNEL[i], cascadeIdx);
+        vec2 uv = receiver.projection.uv + disk * filterRadiusTexels / vec2(size);
+        visibility += texture(shadowMap, vec4(uv, float(cascadeIdx), CascadeComparisonDepth(receiver, uv, size)));
+    }
+    float filtered = visibility / 24.0;
+    if (filterRadiusTexels < 1.25)
+        filtered = mix(FilterCascadeReceiverTent(rawShadowMap, cascadeIdx, receiver, size), filtered,
+            smoothstep(1.0, 1.25, filterRadiusTexels));
+    return filtered;
+}
 
+float SampleCascadeShadowMap_PCSS(vec3 positionWS, vec3 normalWS,
+    sampler2DArray cascadeShadowMap, int cascadeIdx, out float projectionValid)
+{
     ivec2 size = textureSize(cascadeShadowMap, 0).xy;
-    float receiverDepth = p.depth - ComputeCascadeReceiverBias(normalWS, cascadeIdx);
-    float maxRadiusTexels = max(uDirectionLight.cascadeFilterRadius[cascadeIdx], 1.0);
+    CascadeReceiver receiver = BuildCascadeReceiver(positionWS, normalWS, cascadeIdx, size);
+    CascadeProjection p = receiver.projection;
+    projectionValid = p.valid;
+    if (projectionValid <= 0.0) return 1.0;
+    float maxRadius = max(uDirectionLight.cascadeFilterRadius[cascadeIdx], 2.0);
     float depthRange = 1.0 / max(uDirectionLight.cascadeDepthScale[cascadeIdx], 1e-6);
-    float worldUnitsPerTexel = max(uDirectionLight.cascadeTexelSize[cascadeIdx], 1e-6);
-    float tanAngularRadius = tan(CascadeSunAngularRadius());
-
-    // This is an upper bound on the penumbra of a blocker between the light
-    // near plane and the receiver, expressed in shadow texels.
-    float receiverDistanceFromNear = max(p.depth, 0.0) * depthRange;
-    float searchRadiusTexels = clamp(
-        receiverDistanceFromNear * tanAngularRadius / worldUnitsPerTexel,
-        2.0,
-        maxRadiusTexels);
-
-    projectionValid *= CascadeFootprintConfidence(
-        p.uv, size, max(searchRadiusTexels, 1.0));
-    if (projectionValid <= 0.0)
-        return 1.0;
-
-    float blockerCount = 0.0;
-    float averageBlockerDepth = FindCascadeAverageBlockerDepth(
-        cascadeShadowMap,
-        p,
-        cascadeIdx,
-        receiverDepth,
-        searchRadiusTexels,
-        blockerCount);
-
-    if (blockerCount <= 0.0)
-        return 1.0;
-
-    float blockerSeparationWorld = max(p.depth - averageBlockerDepth, 0.0) * depthRange;
-    float filterRadiusTexels = clamp(
-        blockerSeparationWorld * tanAngularRadius / worldUnitsPerTexel,
-        0.75,
-        maxRadiusTexels);
-
-    projectionValid *= CascadeFootprintConfidence(p.uv, size, filterRadiusTexels);
-    return FilterCascadePCF(
-        cascadeShadowMap,
-        p,
-        cascadeIdx,
-        receiverDepth,
-        filterRadiusTexels);
+    float texelWorld = max(uDirectionLight.cascadeTexelSize[cascadeIdx], 1e-6);
+    float angularRadius = tan(CascadeSunAngularRadius());
+    float searchRadius = clamp(max(p.depth, 0.0) * depthRange * angularRadius / texelWorld, 2.0, maxRadius);
+    projectionValid *= CascadeFootprintConfidence(p.uv, size, searchRadius);
+    if (projectionValid <= 0.0) return 1.0;
+    float separation = FindCascadeAverageBlockerSeparation(cascadeShadowMap, receiver,
+        cascadeIdx, searchRadius);
+    // 稀疏搜索未命中不等于没有遮挡；小核保留中心附近的细薄投影。
+    float radius = clamp(separation * depthRange * angularRadius / texelWorld, 0.75, maxRadius);
+    projectionValid *= CascadeFootprintConfidence(p.uv, size, radius);
+    return FilterCascadePCF(cascadeShadowMap, receiver, cascadeIdx, radius);
 }
 
 float ComputeCascadeBlendFactor(float viewDepth, int cascadeIdx)
@@ -1010,12 +915,14 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
     {
         uint i = tileLightIndices[_tileLightHdr.pointOffset + _ptk];
         PointLightData pointLight = GetPointLight(int(i));
-        pointLight.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdfData.positionWS);
         vec3 lightDirection = pointLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
         if (distance > pointLight.radius) continue;
 
         lightDirection /= distance;
+        // 普通 DirectBRDF 对背面光源严格返回零，先排除后再执行只读采样。
+        if (dot(brdfData.normal, lightDirection) <= 0.0) continue;
+        pointLight.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdfData.positionWS);
         float attenuation = 1.0 - (distance / pointLight.radius);
         attenuation *= attenuation;
 
@@ -1053,17 +960,19 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
     {
         uint i = tileLightIndices[_tileLightHdr.spotOffset + _spk];
         SpotLightData spotLight = GetSpotLight(int(i));
-        spotLight.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdfData.positionWS);
         vec3 lightDirection = spotLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
         if (distance > spotLight.radius) continue;
 
         lightDirection /= distance;
+        // 保留皮肤、植被等专用背面散射；此处仅是普通 PBR 的既有零贡献条件。
+        if (dot(brdfData.normal, lightDirection) <= 0.0) continue;
         float attenuation = 1.0 - (distance / spotLight.radius);
         attenuation *= attenuation;
 
         float coneAngle = dot(normalize(spotLight.direction.xyz), normalize(lightDirection));
         if (coneAngle < cos(spotLight.outerConeAngle)) continue;
+        spotLight.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdfData.positionWS);
 
         float innerConeAngle  = cos(spotLight.innerConeAngle);
         float outerConeAngle  = cos(spotLight.outerConeAngle);

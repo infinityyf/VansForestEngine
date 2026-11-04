@@ -72,12 +72,9 @@ layout(push_constant) uniform PushConstants
 {
     float deltaTime;
     float time;
-    float windStrength;
-    float windFrequency;
-    float windSpeed;          // animation rate of wind pattern (higher = faster gusts)
-    float windBendMult;       // overall bend amplification (higher = more dramatic bending)
+    float windSpeedMetersPerSecond;
     float windDirX;
-    float windDirY;
+    float windDirZ;
     float stiffness;
     float damping;
     float softness;           // 0.0 = rigid (hard blade), 1.0 = fully soft
@@ -103,46 +100,7 @@ const float MAX_BEND_ANGLE_COS = 0.5;        // cos(60°)
 const float GRAVITY = -9.8;
 const float SEGMENT_MASS = 0.001;
 const float SPRING_K_MAX = 200.0;      // high spring constant keeps blade rigid as a unit
-// WIND_BEND_MULT is now controlled via pc.windBendMult (configurable per-scene from JSON)
-
-// ── Noise function (simple gradient noise for wind) ────────────────────────
-float hash(vec2 p)
-{
-    p = fract(p * vec2(5.3983, 5.4427));
-    p += dot(p.yx, p.xy + vec2(21.5351, 14.3137));
-    return fract(p.x * p.y * 95.4337);
-}
-
-float gradientNoise(vec2 p)
-{
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f); // smoothstep
-
-    float a = hash(i + vec2(0.0, 0.0));
-    float b = hash(i + vec2(1.0, 0.0));
-    float c = hash(i + vec2(0.0, 1.0));
-    float d = hash(i + vec2(1.0, 1.0));
-
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y) * 2.0 - 1.0;
-}
-
-vec3 sampleWind(vec3 worldPos)
-{
-    vec2 windDir = normalize(vec2(pc.windDirX, pc.windDirY));
-    // Scroll noise in the wind direction so the wave front propagates
-    // along windDir in world XZ.  Previously vec2(t) scrolled diagonally
-    // (+X and +Z equally), making the wind zone appear to shift in X
-    // when the camera moved along Z.
-    vec2 noiseCoord = worldPos.xz * pc.windFrequency + windDir * (pc.time * pc.windSpeed);
-    float noise = gradientNoise(noiseCoord);
-
-    vec3 wind;
-    wind.x = windDir.x * noise;
-    wind.y = abs(noise) * 0.2; // slight upward lift
-    wind.z = windDir.y * noise;
-    return wind;
-}
+#include "../Weather/Wind.glsl"
 
 // ── Build bone frame using parallel-transport (twist-free) ─────────────────
 // prevRight: the right vector from the parent bone (or seed for root).
@@ -263,7 +221,7 @@ void main()
 
     // Sample wind ONCE at root — all bones share the same wind direction
     // so the blade bends uniformly instead of waving per-segment.
-    vec3 rootWind = sampleWind(rootPos) * pc.windStrength * windScale * pc.windBendMult;
+    vec3 rootWind = WindGrassForce(rootPos, vec3(pc.windDirX, 0.0, pc.windDirZ), pc.windSpeedMetersPerSecond, pc.time) * windScale;
 
     // Simulate bones 1..5 (Verlet integration)
     for (uint j = 1; j < BONE_COUNT; ++j)

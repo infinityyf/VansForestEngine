@@ -14,8 +14,8 @@
 #include <random>
 #include <map>
 #include <glm/gtc/packing.hpp>
-#include "../EngineCore/RenderCore/GICore/VansGIProbeWorkScheduler.h"
-#include "../EngineCore/RenderCore/GICore/VansGIProbeIrradianceHistory.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeWork.h"
+#include "../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
 #include "../EngineCore/RenderCore/BRDFData/VansLight.h"
 #include <stdexcept>
 
@@ -357,15 +357,26 @@ namespace
     }
     struct SamplingAtlas
     {
-        uint32_t tile = 0, width = 0, height = 0, channels = 0;
+        uint32_t tile = 0, width = 0, height = 0, channels = 0, layers = 1;
         std::vector<glm::vec4> texels;
         std::vector<uint16_t> halfTexels;
-        SamplingAtlas(uint32_t count, bool visibility)
+        void Set(size_t index, uint32_t channel, float value)
         {
-            tile = visibility ? 16u : 8u; channels = visibility ? 2u : 4u;
-            width = 32u * tile; height = ((count + 31u) / 32u) * tile;
-            texels.resize(size_t(width) * height, glm::vec4(0));
-            halfTexels.resize(texels.size() * channels, 0u);
+            if (channels == 4u)
+            {
+                const auto half = glm::packHalf1x16(value);
+                halfTexels[index * channels + channel] = half;
+                value = glm::unpackHalf1x16(half);
+            }
+            texels[index][channel] = value;
+        }
+        SamplingAtlas(uint32_t count, bool visibility, bool layered=false)
+        {
+            tile = visibility ? GI_VISIBILITY_OCTA_RES : GI_IRRADIANCE_OCTA_RES; channels = visibility ? 2u : 4u;
+            const uint32_t columns=layered?16u:32u,rows=layered?16u:(count+31u)/32u;
+            width=columns*tile;height=rows*tile;layers=layered?(count+255u)/256u:1u;
+            texels.resize(size_t(width) * height * layers, glm::vec4(0));
+            if (!visibility) halfTexels.resize(texels.size() * channels, 0u);
             for (uint32_t probe = 0; probe < count; ++probe)
             for (uint32_t y = 0; y < tile; ++y) for (uint32_t x = 0; x < tile; ++x)
             {
@@ -379,12 +390,11 @@ namespace
                 else value = {0.2f + float(probe % 13u) * 0.09f + u * 0.16f,
                     0.25f + float(probe % 7u) * 0.13f + v * 0.21f, 0.5f + float(probe % 5u) * 0.11f + u * v * 0.08f,
                     probe % 17u ? 0.3f + float(probe % 4u) * 0.17f + u * 0.05f : 0.0f};
-                const size_t index = size_t((probe / 32u) * tile + y) * width + (probe % 32u) * tile + x;
+                const uint32_t local=probe%(columns*rows),layer=probe/(columns*rows);
+                const size_t index = (size_t(layer)*height+(local/columns)*tile+y)*width+(local%columns)*tile+x;
                 for (uint32_t channel = 0; channel < channels; ++channel)
                 {
-                    const auto half = glm::packHalf1x16(value[channel]);
-                    halfTexels[index * channels + channel] = half;
-                    texels[index][channel] = glm::unpackHalf1x16(half);
+                    Set(index, channel, value[channel]);
                 }
             }
         }
@@ -399,13 +409,14 @@ namespace
             glm::dvec4 result(0);
             for (uint32_t y = 0; y < 2; ++y) for (uint32_t x = 0; x < 2; ++x)
             {
-                const size_t index = size_t((probe / 32u) * tile + lower.y + y) * width + (probe % 32u) * tile + lower.x + x;
+                const uint32_t columns=width/tile,rows=height/tile,local=probe%(columns*rows),layer=probe/(columns*rows);
+                const size_t index = (size_t(layer)*height+(local/columns)*tile+lower.y+y)*width+(local%columns)*tile+lower.x+x;
                 result += glm::dvec4(texels[index]) * (x ? fraction.x : 1.0 - fraction.x) * (y ? fraction.y : 1.0 - fraction.y);
             }
             return result;
         }
     };
-    struct alignas(16) SamplingState { glm::vec4 relocation{0}, distance{0}; glm::uvec4 metadata{0}; };
+    struct alignas(16) SamplingState { glm::vec4 relocation{0,0,0,1}, distance{0}; glm::uvec4 metadata{0}; };
     struct alignas(16) SamplingQuery { glm::vec4 positionAndWeight, normalAndBias; };
     static_assert(sizeof(SamplingState) == 48 && sizeof(SamplingQuery) == 32);
     void CreateSkyCube(GPU& gpu, uint32_t slot)
@@ -436,8 +447,9 @@ namespace
     void CreateSamplingImage(GPU& gpu, uint32_t slot, const SamplingAtlas& atlas)
     {
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        info.imageType = VK_IMAGE_TYPE_2D; info.format = atlas.channels == 4u ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R16G16_SFLOAT;
-        info.extent = {atlas.width, atlas.height, 1}; info.mipLevels = info.arrayLayers = 1;
+        // 与生产图集保持一致，距离矩不能用半精度纹理模拟 RG32F。
+        info.imageType = VK_IMAGE_TYPE_2D; info.format = atlas.channels == 4u ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32_SFLOAT;
+        info.extent = {atlas.width, atlas.height, 1}; info.mipLevels = 1;info.arrayLayers=atlas.layers;
         info.samples = VK_SAMPLE_COUNT_1_BIT; info.tiling = VK_IMAGE_TILING_OPTIMAL;
         info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         Require(vkCreateImage(gpu.device, &info, nullptr, &gpu.images[slot]), "create sampling atlas");
@@ -453,10 +465,18 @@ namespace
         Require(vkAllocateMemory(gpu.device, &allocation, nullptr, &gpu.imageMemories[slot]), "allocate atlas memory");
         Require(vkBindImageMemory(gpu.device, gpu.images[slot], gpu.imageMemories[slot], 0), "bind atlas memory");
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        view.image = gpu.images[slot]; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = info.format;
-        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        view.image = gpu.images[slot]; view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY; view.format = info.format;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, atlas.layers};
         Require(vkCreateImageView(gpu.device, &view, nullptr, &gpu.imageViews[slot]), "create atlas view");
-        gpu.Buffer(4u + slot, atlas.halfTexels.size() * sizeof(uint16_t), atlas.halfTexels.data());
+        if (atlas.channels == 4u)
+            gpu.Buffer(4u + slot, atlas.halfTexels.size() * sizeof(uint16_t), atlas.halfTexels.data());
+        else
+        {
+            std::vector<glm::vec2> moments;
+            moments.reserve(atlas.texels.size());
+            for (const auto& value : atlas.texels) moments.emplace_back(value);
+            gpu.Buffer(4u + slot, moments.size() * sizeof(glm::vec2), moments.data());
+        }
     }
     std::vector<glm::vec4> DispatchSampling(const VansGIProbeLayout& layout, const GIResolvedRegion& region,
         const std::vector<SamplingQuery>& queries, const std::vector<SamplingState>& states, const SamplingAtlas& irradiance, const SamplingAtlas& visibility, int mode = 0)
@@ -476,7 +496,7 @@ namespace
             {gpu.sampler, gpu.imageViews[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {gpu.sampler, gpu.imageViews[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
         VkDescriptorSet set;
-        CreateCompute(gpu, set, sizes, ShaderPath().parent_path() / "GIProbeSamplingContractcomp.spv", 16u, textures);
+        CreateCompute(gpu, set, sizes, ShaderPath().parent_path() / "GIProbeSamplingContractcomp.spv", sizeof(mode), textures);
         VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pool.queueFamilyIndex = gpu.queueFamily;
         Require(vkCreateCommandPool(gpu.device, &pool, nullptr, &gpu.commands), "create sampling command pool");
         VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -486,14 +506,14 @@ namespace
         Require(vkBeginCommandBuffer(command, &begin), "begin sampling commands");
         for (uint32_t slot = 0; slot < 2; ++slot)
         {
+            const auto& atlas = slot ? visibility : irradiance;
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            barrier.image = gpu.images[slot]; barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            barrier.image = gpu.images[slot]; barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, atlas.layers};
             barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-            const auto& atlas = slot ? visibility : irradiance;
-            VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {atlas.width, atlas.height, 1};
+            VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, atlas.layers}; copy.imageExtent = {atlas.width, atlas.height, 1};
             vkCmdCopyBufferToImage(command, gpu.buffers[4u + slot], gpu.images[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -501,8 +521,7 @@ namespace
         }
         vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline);
         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipelineLayout, 0, 1, &set, 0, nullptr);
-        const glm::ivec4 dimensions(32, int(irradiance.height / irradiance.tile), mode, 0);
-        vkCmdPushConstants(command, gpu.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(dimensions), &dimensions);
+        vkCmdPushConstants(command, gpu.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mode), &mode);
         vkCmdDispatch(command, uint32_t((queries.size() + 63u) / 64u), 1, 1);
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -564,7 +583,7 @@ namespace
         for (uint32_t slot = 0; slot < 8; ++slot)
         {
             const auto probe = leaf.probes[slot];
-            if (probe == GIInvalidAddress || states[probe].metadata.x != 1u) continue;
+            if (probe == GIInvalidAddress || states[probe].metadata.x != 1u || states[probe].relocation.w <= 0.0f) continue;
             double weight = 0;
             for (uint32_t corner = 0; corner < 8; ++corner)
             {
@@ -579,10 +598,14 @@ namespace
             const auto delta = glm::dvec3(sample) - glm::dvec3(glm::vec3(position) + glm::vec3(states[probe].distance));
             const double distance = glm::length(delta);
             const auto direction = distance > 0.0 ? delta / distance : -glm::dvec3(normal);
-            const double facing = std::clamp(glm::dot(-direction, glm::dvec3(normal)) * 0.5 + 0.5, 0.0, 1.0);
-            weight *= facing * facing;
+            const auto surfaceToProbe = glm::dvec3(glm::vec3(position) + glm::vec3(states[probe].distance)) - glm::dvec3(world);
+            const double surfaceDistance = glm::length(surfaceToProbe);
+            const double surfaceCosine = surfaceDistance > 0.0 ? glm::dot(surfaceToProbe / surfaceDistance, glm::dvec3(normal)) : 1.0;
+            const double facing = std::clamp(surfaceCosine * 0.5 + 0.5, 0.0, 1.0);
+            const double spatialWeight = weight;
+            weight = facing * facing;
             const auto moments = visibility.Sample(probe, direction);
-            const double deltaDistance = (std::max)(distance - moments.x, 0.0);
+            const double deltaDistance = (std::max)(distance / (double(position.w)*std::sqrt(3.0)) - moments.x, 0.0);
             if (deltaDistance > 0.0)
             {
                 const double variance = (std::max)(moments.y - moments.x * moments.x,
@@ -590,6 +613,12 @@ namespace
                 const double probability = variance / (variance + deltaDistance * deltaDistance);
                 weight *= probability * probability;
             }
+            if (weight > 0.0)
+            {
+                weight = (std::max)(weight, 1e-6);
+                weight *= (std::min)(1.0, weight * weight * 25.0);
+            }
+            weight *= spatialWeight;
             sum += glm::max(glm::dvec3(value), glm::dvec3(0)) * weight; weightSum += weight;
         }
         return glm::dvec4(weightSum > 0.0 ? sum / weightSum * double(query.positionAndWeight.w) * 0.31830988618 : glm::dvec3(0), weightSum);
@@ -617,8 +646,7 @@ namespace
             {
                 const size_t index = size_t((probe/32u)*atlas.tile+y)*atlas.width+(probe%32u)*atlas.tile+x;
                 for (uint32_t channel=0;channel<atlas.channels;++channel)
-                { const auto half = glm::packHalf1x16(value[channel]); atlas.halfTexels[index*atlas.channels+channel]=half;
-                  atlas.texels[index][channel]=glm::unpackHalf1x16(half); }
+                atlas.Set(index, channel, value[channel]);
             }
         };
         for (uint32_t i=0;i<count;++i)
@@ -627,6 +655,26 @@ namespace
             tile(irradiance,i,p.metadata.z ? glm::vec4(p.positionAndSpacing.w,1,0,1) : glm::vec4(0,0,2,1));
             tile(visibility,i,{100,10000,0,0});
         }
+        // The visibility bias may pass a nearby probe; the real surface's facing
+        // must stay front-facing (or back-facing) on either side of that crossing.
+        std::vector<SamplingQuery> facingQueries;
+        states[0].distance=glm::vec4(.07f,-.06f,.03f,0);
+        const auto origin=glm::vec3(layout.Positions()[0].positionAndSpacing)+glm::vec3(states[0].distance);
+        for(int axis=0;axis<3;++axis)for(float sign:{-1.f,1.f})
+        {
+            glm::vec3 normal(0);normal[axis]=sign;
+            for(float bias:{0.f,.1f,.14999f,.15f,.15001f,.2f,.3f})
+            {
+                facingQueries.push_back({glm::vec4(origin-normal*.15f,1),glm::vec4(normal,bias)});
+                facingQueries.push_back({glm::vec4(origin+normal*.15f,1),glm::vec4(normal,bias)});
+            }
+        }
+        const auto facingResults=DispatchSampling(layout,region,facingQueries,states,irradiance,visibility,2);
+        for(size_t i=0;i<facingResults.size();++i)
+            if(!std::isfinite(facingResults[i].w) || std::abs(facingResults[i].w-(i%2?0.f:1.f))>1e-5f)
+                throw std::runtime_error("Receiver bias flipped the real surface facing at query "+std::to_string(i));
+        states[0].distance=glm::vec4(0);
+        std::cout<<"[GIReceiverFacingGPU] PASS: "<<facingResults.size()<<" front/back queries, six normals, bias crossing and published relocation\n";
         glm::vec3 miss(0); uint32_t nearest=GIInvalidAddress, ancestor=GIInvalidAddress;
         for (uint32_t n=0;n<layout.Nodes().size();++n)
         {
@@ -675,7 +723,7 @@ namespace
         if (result[1]!=glm::vec4(0)) throw std::runtime_error("Fully occluded leaf bypassed visibility through a parent");
         std::cout << "[GIParentFallbackGPU] PASS: nearest real parent, ready ancestor, exhausted miss, outside volume, original leaf hit, valid black, unpublished leaf and fully occluded leaf\n";
     }
-    bool RunSamplingCase(const char* label, float spacing, glm::vec3 offset)
+    bool RunSamplingCase(const char* label, float spacing, glm::vec3 offset,bool layered=false)
     {
         GIProbeRegionDesc description; description.mode = GIProbeRegionMode::Adaptive; description.center = offset + glm::vec3(0,-8,0);
         description.gridDimensions = {4,2,4}; description.overrideGridDimensions = true; description.probeSpacing = 4;
@@ -687,11 +735,11 @@ namespace
             {{0.75f,-15,-32},{0.75f,4,-32},{0.75f,4,32},{1,0,0}}};
         for (auto& t : triangles) { t.a += offset; t.b += offset; t.c += offset; }
         VansSceneGeometrySnapshot geometry; BuildQuery(geometry.opaque, std::move(triangles));
-        GIProbePlacementSettings settings;  settings.minProbeSpacing = spacing; settings.maxProbeCount = 4096;
+        GIProbePlacementSettings settings;  settings.minProbeSpacing = spacing;
         VansGIProbeLayout layout; std::string error;
         if (!layout.Build({region}, settings, geometry, nullptr, error)) throw std::runtime_error(error);
         const uint32_t probeCount = uint32_t(layout.Positions().size());
-        SamplingAtlas irradiance(probeCount, false), visibility(probeCount, true);
+        SamplingAtlas irradiance(probeCount, false,layered), visibility(probeCount, true,layered);
         std::vector<SamplingState> states(probeCount);
         for (uint32_t i = 0; i < probeCount; ++i)
         {
@@ -767,9 +815,7 @@ namespace
             for (size_t texel = 0; texel < atlas.texels.size(); ++texel)
                 for (uint32_t channel = 0; channel < atlas.channels; ++channel)
                 {
-                    auto half = glm::packHalf1x16(value[channel]);
-                    atlas.halfTexels[texel * atlas.channels + channel] = half;
-                    atlas.texels[texel][channel] = glm::unpackHalf1x16(half);
+                    atlas.Set(texel, channel, value[channel]);
                 }
         };
         fillAtlas(constantIrradiance, {1, 2, .5f, 1});
@@ -853,7 +899,7 @@ namespace
             {{0.75f,-15,-32},{0.75f,4,-32},{0.75f,4,32},{1,0,0}}};
         for (auto& t : triangles) { t.a += offset; t.b += offset; t.c += offset; }
         VansSceneGeometrySnapshot geometry; BuildQuery(geometry.opaque, std::move(triangles));
-        GIProbePlacementSettings settings;  settings.minProbeSpacing = spacing; settings.maxProbeCount = 8192;
+        GIProbePlacementSettings settings;  settings.minProbeSpacing = spacing;
         VansGIProbeLayout layout; std::string error;
         if (sparse && !layout.Build(regions, settings, geometry, nullptr, error)) throw std::runtime_error(error);
         const auto packet = BuildGIProbeLayoutGPUData(regions, sparse ? &layout : nullptr);
@@ -1081,18 +1127,17 @@ namespace
 }
 namespace
 {
-    std::vector<uint8_t> PackGIWork(const std::vector<glm::uvec4>& scheduling,const std::vector<glm::vec4>& lighting)
+    std::vector<uint8_t> PackGIWork(const std::vector<glm::uvec4>& scheduling,const std::vector<glm::vec4>& lighting, glm::uvec4 arena=glm::uvec4(0,0,1,0))
     {
         if(scheduling.empty() || lighting.size()+1!=scheduling.size()) throw std::runtime_error("Invalid GI work fixture");
-        std::vector<uint8_t> bytes(sizeof(glm::uvec4)+lighting.size()*sizeof(GIProbeWorkEntry));
-        std::memcpy(bytes.data(),scheduling.data(),sizeof(glm::uvec4));
+        std::vector<uint8_t> bytes(sizeof(GIProbeWorkHeader)+lighting.size()*sizeof(GIProbeWorkEntry));
+        GIProbeWorkHeader header{};header.dispatch=scheduling[0];header.arena=arena;
+        std::memcpy(bytes.data(),&header,sizeof(header));
         for(size_t i=0;i<lighting.size();++i)
         {
             const auto& item=scheduling[i+1];const auto& light=lighting[i];
-            GIProbeWorkEntry entry{item.x,glm::uintBitsToFloat(item.y),item.z,item.w};
-            entry.primaryLightingChange=light.x;entry.scatterLightingChange=light.y;
-            entry.primaryAgeSeconds=light.z;entry.scatterAgeSeconds=light.w;
-            std::memcpy(bytes.data()+sizeof(glm::uvec4)+i*sizeof(entry),&entry,sizeof(entry));
+            GIProbeWorkEntry entry{item,glm::floatBitsToUint(light)};
+            std::memcpy(bytes.data()+sizeof(GIProbeWorkHeader)+i*sizeof(entry),&entry,sizeof(entry));
         }
         return bytes;
     }
@@ -1103,6 +1148,38 @@ bool TestGIProbeLayoutGpuContract()
     try
     {
         validationErrors = 0;
+        {
+            const std::vector<glm::vec4> probes{
+                {0,0,50,-1}, {10.5f,0,50,-1}, {11.1f,0,50,-1},
+                {-10.5f,0,50,-1}, {-11.1f,0,50,-1}, {0,10.5f,50,-1},
+                {0,11.1f,50,-1}, {0,-10.5f,50,-1}, {0,-11.1f,50,-1},
+                {0,0,-0.5f,-1}, {0,0,-2,-1}, {0,0,100.5f,-1}, {0,0,102,-1}};
+            const std::array<bool,13> visible{true,true,false,true,false,true,false,true,false,true,false,true,false};
+            const auto results=Dispatch(std::vector<glm::uvec4>(5,glm::uvec4(0)),probes);
+            for(size_t i=0;i<results.size();++i)
+            {
+                const auto expectedCategory=visible[i]?0u:6u;
+                if(results[i].metadata!=glm::uvec4(visible[i]?1u:0u,expectedCategory,expectedCategory*32u+12u,1u))
+                    throw std::runtime_error("GI queue view/support/age priority mismatch at probe "+std::to_string(i));
+            }
+            std::cout << "[GIQueuePolicyGPU] PASS: far view, six support planes, visible cold priority, age before distance\n";
+            std::vector<glm::vec4> surfaces;
+            for(float mode:{-2.0f,-3.0f})for(const auto normal:{glm::vec3(1,0,0),glm::vec3(-1,0,0),
+                glm::vec3(0,1,0),glm::vec3(0,-1,0),glm::vec3(0,0,1),glm::vec3(0,0,-1)})
+                surfaces.emplace_back(normal,mode);
+            const auto tangents=Dispatch(std::vector<glm::uvec4>(5,glm::uvec4(0)),surfaces);
+            for(size_t i=0;i<tangents.size();++i)
+            {
+                const auto geometric=glm::vec3(surfaces[i]);
+                const auto tangent=glm::normalize(glm::cross(std::abs(geometric.y)<.9f?glm::vec3(0,1,0):glm::vec3(1,0,0),geometric));
+                const auto expectedFallback=surfaces[i].w < -2.5f ? .6f*tangent+.8f*geometric : geometric;
+                if(glm::length(glm::vec3(tangents[i].minimumAndSpacing)-geometric)>1e-5f ||
+                    std::abs(tangents[i].minimumAndSpacing.w-.01f)>1e-5f ||
+                    glm::length(glm::vec3(tangents[i].samplePositionAndLeaf)-expectedFallback)>1e-5f)
+                    throw std::runtime_error("GI surface derivative crossed a hard edge or replaced a valid geometric normal");
+            }
+            std::cout << "[GISurfaceDerivativeGPU] PASS: six orientations, adjoining wall rejected, material-normal tilt preserved, degenerate fallback\n";
+        }
         bool passed = RunScrollingGPU();
         passed = RunCase("regular_off", 0.5f, glm::vec3(0), false) && passed;
         passed = RunCase("adaptive_0.5", 0.5f, glm::vec3(0), true) && passed;
@@ -1123,40 +1200,29 @@ bool TestGIProbeSamplingGpuContract()
         bool passed = RunSamplingCase("directional_0.5", 0.5f, glm::vec3(0));
         passed = RunSamplingCase("directional_0.3", 0.3f, glm::vec3(0)) && passed;
         passed = RunSamplingCase("directional_offset_0.125", 0.125f, {128.25f,-64.5f,-96.375f}) && passed;
+        passed = RunSamplingCase("layered_16x16",0.3f,glm::vec3(0),true) && passed;
         return passed && validationErrors == 0;
     }
     catch (const std::exception& error) { std::cerr << "[GIProbeSamplingGPU] FAIL: " << error.what() << '\n'; return false; }
 }
 namespace
 {
-    uint32_t RegressionHash(uint32_t value)
+    glm::dvec3 RegressionOctahedralDirection(uint32_t ray, uint32_t rays)
     {
-        value ^= value >> 16u; value *= 0x7feb352du;
-        value ^= value >> 15u; value *= 0x846ca68bu;
-        return value ^ (value >> 16u);
-    }
-    glm::dvec3 RegressionFixedDirection(uint32_t probe, uint32_t ray)
-    {
-        const uint32_t gridSeed = 41u * 73856093u ^ 41u * 19349663u ^ 39u * 83492791u;
-        const uint32_t seed = RegressionHash(probe ^ (gridSeed + 0x9e3779b9u + (probe << 6u) + (probe >> 2u)));
-        const auto unit = [](uint32_t v) { return double(RegressionHash(v)) / 4294967296.0; };
-        const double a = unit(seed), b = unit(seed ^ 0x68bc21ebu), c = unit(seed ^ 0x02e5be93u);
-        constexpr double pi2 = 6.28318530718;
-        const glm::dvec4 q(std::sqrt(1-a)*std::sin(pi2*b), std::sqrt(1-a)*std::cos(pi2*b),
-            std::sqrt(a)*std::sin(pi2*c), std::sqrt(a)*std::cos(pi2*c));
-        const double y = 1.0 - (double(ray) + 0.5) / 32.0 * 2.0, r = std::sqrt(1-y*y);
-        const double theta = pi2 * double(ray) / 1.61803398875;
-        const glm::dvec3 direction(std::cos(theta)*r,y,std::sin(theta)*r);
-        const auto t = 2.0 * glm::cross(glm::dvec3(q), direction);
-        return glm::normalize(direction + q.w*t + glm::cross(glm::dvec3(q),t));
+        const uint32_t size = uint32_t(std::sqrt(double(rays)));
+        const double u = 2.0 * (double(ray % size) + .5) / double(size) - 1.0;
+        const double v = 2.0 * (double(ray / size) + .5) / double(size) - 1.0;
+        const double y = 1.0 - std::abs(u) - std::abs(v);
+        return glm::normalize(y >= 0 ? glm::dvec3(u, y, v) :
+            glm::dvec3(std::copysign(1.0 - std::abs(v), u), y, std::copysign(1.0 - std::abs(u), v)));
     }
 
-    // 所有已放置 probe 都必须完成发布，连续校正和背面命中不得撤销光照支持。
+    // 完整发布不因 relocation 中断；实体内部禁止贡献，逃出后恢复，薄片不误判。
     // 命中来自解析射线/平面相交，状态与反馈由正式 GPU shader 计算。
     void RunGIProbePublicationRegression()
     {
         GPU gpu; InitializeGPU(gpu);
-        constexpr uint32_t floorCount = 128, workCount = 131, stateCount = 132, rays = 256;
+        constexpr uint32_t floorCount = 128, workCount = 132, stateCount = 133, rays = 400;
         std::vector<SamplingState> states(stateCount);
         states.back().relocation = {3,4,5,.75f}; states.back().distance = {6,7,8,9};
         states.back().metadata = {1,10,11,12};
@@ -1170,9 +1236,9 @@ namespace
         work[0] = {workCount,rays,0,1};
         std::vector<glm::vec4> workLighting(workCount,glm::vec4(0));
         auto packedWork=PackGIWork(work,workLighting);
-        std::vector<glm::uvec4> layout(9u+stateCount*2u,glm::uvec4(0));
-        layout[0] = {1,1,stateCount,0}; layout[1].z=9; layout[7]={0,1,0,stateCount};
-        for(uint32_t i=0;i<stateCount;++i) layout[9u+i*2u]=glm::floatBitsToUint(glm::vec4(0,0,0,.5f));
+        std::vector<glm::uvec4> layout(10u+stateCount*2u,glm::uvec4(0));
+        layout[0] = {1,1,5,0}; layout[1].z=10; layout[8]={0,1,0,stateCount};
+        for(uint32_t i=0;i<stateCount;++i) layout[10u+i*2u]=glm::floatBitsToUint(glm::vec4(0,0,0,.5f));
         const std::vector<VkDeviceSize> sizes={hitT.size()*4u,normals.size()*8u,states.size()*sizeof(SamplingState),
             packedWork.size(),layout.size()*16u,workCount*sizeof(GIProbeFeedback)};
         gpu.Buffer(0,sizes[0],hitT.data()); gpu.Buffer(1,sizes[1],normals.data()); gpu.Buffer(2,sizes[2],states.data());
@@ -1185,7 +1251,7 @@ namespace
         VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         allocation.commandPool=gpu.commands;allocation.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;allocation.commandBufferCount=1;
         VkCommandBuffer command;Require(vkAllocateCommandBuffers(gpu.device,&allocation,&command),"publication command");
-        std::array<glm::vec4,7> constants={glm::vec4(.5f,.5f,.5f,0),glm::vec4(41,41,39,256),
+        std::array<glm::vec4,7> constants={glm::vec4(.5f,.5f,.5f,0),glm::vec4(41,41,39,rays),
             glm::vec4(0),glm::vec4(0),glm::vec4(1,2,8,0),glm::vec4(.97f,.95f,12,2),glm::vec4(300,0,0,0)};
         uint32_t movingPublications=0;
         for(uint32_t iteration=0;iteration<32;++iteration)
@@ -1196,20 +1262,22 @@ namespace
             for(uint32_t probe=0;probe<workCount;++probe)
             {
                 work[probe+1] = {probe,glm::floatBitsToUint(iteration%2?10.0f:.016f),iteration,iteration?0u:GIWorkResetGeometry};
-                for(uint32_t ray=0;ray<32;++ray)
+                for(uint32_t ray=0;ray<rays;++ray)
                 {
                     const auto index=probe*rays+ray;
                     if(probe<floorCount)
                     {
                         const double heights[]={.01,.025,.05,.35};
-                        const auto direction=RegressionFixedDirection(probe,ray);
+                        const auto direction=RegressionOctahedralDirection(ray,rays);
                         const double distance=direction.y<0?-(heights[probe%4]+states[probe].relocation.y)/direction.y:301.0;
                         if(distance>=.001 && distance<=300.0)hitT[index]=float(distance);
                     }
-                    else if(probe==128 && ray<2) // 一背面、一正面、三十个 miss，探针位于开放空间。
+                    else if(probe==128 && ray<2) // 一背面、一正面、其余 miss，探针位于开放空间。
                     { hitT[index]=10.0f; normals[index]=facing(ray?1.0f:-1.0f); }
-                    else if(probe==129) // 即使稳定几何射线全部命中近距背面，也必须更新并发布。
+                    else if(probe==129 && iteration<16) // 前半段位于实体内，后半段逃出，更新和发布均继续。
                     { hitT[index]=.01f; normals[index]=facing(-1.0f); }
+                    else if(probe==131) // 薄片的命中不提供封闭实体背面证据。
+                    { hitT[index]=.01f; normals[index]=facing(0.0f); }
                 }
             }
             packedWork=PackGIWork(work,workLighting);
@@ -1243,9 +1311,9 @@ namespace
             for(uint32_t probe=0;probe<workCount;++probe)
             {
                 if(states[probe].metadata.x!=1u||feedback[probe].status!=GIProbeComplete||
-                    states[probe].relocation.w!=1.0f||!states[probe].metadata.z)
+                    states[probe].relocation.w!=(probe==129 && iteration<16 ? 0.0f : 1.0f)||states[probe].metadata.z!=rays)
                     throw std::runtime_error("placed probe lost publication during relocation or backface hits");
-                if(probe==129 && (states[probe].metadata.w!=32u || states[probe].distance.w!=1.0f))
+                if(probe==129 && (states[probe].metadata.w!=(iteration<16?rays:0u) || std::abs(states[probe].distance.w-(iteration<16?1.0f:0.0f))>2e-6f))
                     throw std::runtime_error("backface diagnostic was lost while preserving publication");
                 if(glm::vec3(states[probe].distance)!=glm::vec3(before[probe].relocation))
                     throw std::runtime_error("published atlas origin differs from actual ray origin");
@@ -1288,24 +1356,24 @@ bool TestGIProbeFeedbackGpuContract()
             states[0] = {{0,0,0,0.9375f}, {1,1,1,0}, {1,0,15,8}};
             states[3] = {{3,4,5,0.75f}, {6,7,8,9}, {1,10,11,12}};
             const State untouched = states[3];
-            std::vector<float> positions(768, 0.05f); // 小于 0.1 × spacing 的局部间隙。
-            std::vector<glm::uvec2> normals(768);
-            std::vector<glm::uvec2> radiance(768);
+            std::vector<float> positions(1200, 0.05f); // 小于 0.1 × spacing 的局部间隙。
+            std::vector<glm::uvec2> normals(1200);
+            std::vector<glm::uvec2> radiance(1200);
             const auto half = [](glm::vec4 value) {
                 return glm::uvec2(glm::packHalf2x16(glm::vec2(value)), glm::packHalf2x16(glm::vec2(value.z,value.w)));
             };
-            for (uint32_t ray=0; ray<768; ++ray)
+            for (uint32_t ray=0; ray<1200; ++ray)
             {
-                normals[ray]=half({0,1,0,ray>=256 && ray<512 ? 1.0f : -1.0f});
+                normals[ray]=half({0,1,0,ray>=400 && ray<800 ? 1.0f : -1.0f});
                 radiance[ray]=half({1,2,3,1});
             }
-            std::vector<glm::uvec4> work = {{3,256,0,1},
+            std::vector<glm::uvec4> work = {{3,400,0,1},
                 {0,glm::floatBitsToUint(1.0f),3,0}, {1,0,7,0}, {2,0,8,0}};
             std::vector<glm::vec4> workLighting(3,glm::vec4(0));
             auto packedWork=PackGIWork(work,workLighting);
-            std::vector<glm::uvec4> layout(17,glm::uvec4(0));
-            layout[0]={1,1,4,0}; layout[1].z=9; layout[7]={0,1,0,4};
-            for (uint32_t probe=0; probe<4; ++probe) layout[9+probe*2]=glm::floatBitsToUint(glm::vec4(0,0,0,1));
+            std::vector<glm::uvec4> layout(18,glm::uvec4(0));
+            layout[0]={1,1,5,0}; layout[1].z=10; layout[8]={0,1,0,4};
+            for (uint32_t probe=0; probe<4; ++probe) layout[10+probe*2]=glm::floatBitsToUint(glm::vec4(0,0,0,1));
             const std::vector<VkDeviceSize> sizes={positions.size()*4u,normals.size()*8u,sizeof(states),
                 packedWork.size(),layout.size()*16u,3u*sizeof(GIProbeFeedback),radiance.size()*8u};
             gpu.Buffer(0,sizes[0],positions.data()); gpu.Buffer(1,sizes[1],normals.data());
@@ -1321,7 +1389,7 @@ bool TestGIProbeFeedbackGpuContract()
             VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
             allocation.commandPool=gpu.commands; allocation.commandBufferCount=1; allocation.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             VkCommandBuffer command; Require(vkAllocateCommandBuffers(gpu.device,&allocation,&command),"feedback command");
-            const std::array<glm::vec4,7> constants={glm::vec4(1,1,1,0),glm::vec4(4,1,1,256),
+            const std::array<glm::vec4,7> constants={glm::vec4(1,1,1,0),glm::vec4(4,1,1,400),
                 glm::vec4(0,2,16,0),glm::vec4(0),glm::vec4(0),glm::vec4(0),glm::vec4(10,0,0,0)};
             const auto read = [&](size_t slot, void* destination, size_t bytes) {
                 void* memory; Require(vkMapMemory(gpu.device,gpu.memories[slot],0,bytes,0,&memory),"feedback map read");
@@ -1331,26 +1399,35 @@ bool TestGIProbeFeedbackGpuContract()
                 void* memory; Require(vkMapMemory(gpu.device,gpu.memories[slot],0,bytes,0,&memory),"feedback map update");
                 std::memcpy(memory,source,bytes); vkUnmapMemory(gpu.device,gpu.memories[slot]);
             };
-            for (uint32_t phase=0; phase<(world?31u:3u); ++phase)
+            const uint32_t qualityBegin=world?33u:3u;
+            for (uint32_t phase=0; phase<qualityBegin+4u; ++phase)
             {
+                const bool quality=phase>=qualityBegin;
+                const uint32_t qualityStep=quality?phase-qualityBegin:0u;
+                const bool startup=quality&&(qualityStep==0u||qualityStep==3u);
                 const uint32_t failureReasons[]={GIProbeHeightBudget,GIProbeVoxelPage,GIProbeVoxelBudget,GIProbeVoxelCoverage,GIProbePrimaryFailureMask};
                 const uint32_t primaryFailure=world && phase>=2 && phase<7?failureReasons[phase-2]:world&&phase==17?uint32_t(GIProbeVoxelPage):0u;
-                const uint32_t primaryLightingFailure=world && phase>=24 && phase<29?failureReasons[phase-24]:world&&phase==29?uint32_t(GIProbeVoxelBudget):0u;
+                const uint32_t primaryLightingFailure=world && phase>=24 && phase<29?failureReasons[phase-24]:world&&phase==29?uint32_t(GIProbeVoxelBudget):
+                    world&&quality&&qualityStep==1u?uint32_t(GIProbeVoxelPage):0u;
                 const uint32_t auxiliaryFailure=world&&phase==29?uint32_t(GIProbeVoxelPage):world && phase>=7 && phase<12?failureReasons[phase-7]:world&&(phase==15||phase==16||phase==18||phase==19||phase==21||phase==23)?uint32_t(GIProbeVoxelBudget):0u;
                 const bool combined=world && phase==12;
                 const uint32_t failure=primaryFailure | primaryLightingFailure | (auxiliaryFailure<<4u) |
                     (combined?uint32_t(GIProbeVoxelPage|GIProbeHeightBudget|GIProbeScatterVoxelBudget|GIProbeScatterVoxelCoverage):0u);
                 if(world&&phase==19)states[1].relocation.x+=.1f;
                 if(world&&phase==21)states[1].metadata=glm::uvec4(0u);
+                if(quality&&qualityStep==3u)states[1].relocation.x+=.1f;
                 const auto retained=states;
-                if(world&&phase>=15)upload(2,states.data(),sizeof(states));
+                if((world&&phase>=15)||quality)upload(2,states.data(),sizeof(states));
                 if (phase)
                 {
-                    work[0]={1,256,0,1}; work[1]={1,0,8+phase,phase==(world?14u:2u)?0u:GIWorkResetGeometry};
+                    work[0]={1,400,0,1}; work[1]={1,0,8+phase,phase==(world?14u:2u)?0u:GIWorkResetGeometry};
                     if(world&&phase>=15)work[1].w=phase==18?GIWorkResetGeometry:0u;
+                    if(quality)work[1].w=startup?(GIWorkResetGeometry|8u):0u;
                     packedWork=PackGIWork(work,workLighting);
                     upload(3,packedWork.data(),sizes[3]);
                     for (auto& normal:normals) normal=half({0,1,0,1});
+                    if(world && phase>=31 && phase<=32)
+                        for(auto& normal:normals)normal=half({0,1,0,phase==31?-2.0f:-3.0f});
                     upload(1,normals.data(),sizes[1]);
                     std::fill(positions.begin(), positions.end(), 2.0f);
                     if(primaryFailure)positions[17]=-2.0f-float(primaryFailure);
@@ -1400,39 +1477,50 @@ bool TestGIProbeFeedbackGpuContract()
                     for (uint32_t i=0;i<3;++i)
                     {
                         if (feedback[i].probeIndex!=i || feedback[i].status!=GIProbeComplete ||
-                            glm::floatBitsToUint(feedback[i].elapsedSeconds)!=work[1+i].y || feedback[i].cycleIndex!=work[1+i].z ||
-                            states[i].metadata.x!=1u || states[i].relocation.w!=1.0f ||
-                            states[i].metadata.w!=(i==1?0u:32u))
+                            feedback[i].directionCount!=((work[1+i].w&8u)!=0u?100u:work[0].y) || feedback[i].originSeed!=work[1+i].z ||
+                            states[i].metadata.x!=1u || states[i].relocation.w!=(i==1?1.0f:0.0f) ||
+                            states[i].metadata.w!=(i==1?0u:400u))
                             throw std::runtime_error("complete update publication or packed ray offset mismatch");
                     }
                 }
-                else if(world&&(phase==15||phase==16||phase==23))
+                else if(quality)
                 {
-                    if(feedback[0].status!=(failure|GIProbePrimaryPublished)||feedback[0].probeIndex!=1||feedback[0].cycleIndex!=work[1].z||
-                        states[1].metadata.x!=1||states[1].metadata.z!=retained[1].metadata.z+1u||glm::vec3(states[1].distance)!=glm::vec3(retained[1].relocation))
-                        throw std::runtime_error("Primary-only publication lost state, origin, sample count or feedback identity");
+                    if(failure)
+                    {
+                        if(feedback[0].status!=failure || std::memcmp(states.data(),retained.data(),sizeof(states)) || states[1].metadata.z!=100u)
+                            throw std::runtime_error("Failed upgraded lighting changed the published 100-direction sphere");
+                    }
+                    else if(feedback[0].status!=(GIProbeComplete|(startup?GIProbeStartup:0u)) ||
+                        states[1].metadata.x!=1u || states[1].metadata.z!=(startup?100u:400u))
+                        throw std::runtime_error("Startup, upgrade recovery or relocation lost published angular quality");
+                }
+                else if(world && phase>=31)
+                {
+                    const float expected=phase==31?0.0f:1.0f;
+                    if(feedback[0].status!=GIProbeComplete || states[1].metadata.x!=1u ||
+                        states[1].relocation.w!=expected || std::abs(states[1].distance.w-(1.0f-expected))>1e-5f)
+                        throw std::runtime_error("Terrain closed backface and voxel thin backface classification were conflated");
                 }
                 else if(failure)
                 {
-                    if(feedback[0].probeIndex!=1 || feedback[0].status!=failure || feedback[0].cycleIndex!=work[1].z ||
+                    if(feedback[0].probeIndex!=1 || feedback[0].status!=failure || feedback[0].originSeed!=work[1].z ||
                         std::memcmp(states.data(),retained.data(),sizeof(states)))
                         throw std::runtime_error("World failure reason lost identity or overwrote published state");
                 }
                 else if (feedback[0].probeIndex!=1 || feedback[0].status!=GIProbeComplete || states[1].metadata.x!=1 ||
-                    states[1].metadata.z!=((work[1].w&GIWorkResetGeometry)!=0u||
-                        glm::length(glm::vec3(retained[1].relocation-retained[1].distance))>.002f?1u:retained[1].metadata.z+1u) || std::abs(states[1].relocation.w-1.0f)>1e-6f)
-                    throw std::runtime_error("geometry reset or lighting-only retention changed geometric history");
+                    states[1].metadata.z!=400u || std::abs(states[1].relocation.w-1.0f)>1e-6f)
+                    throw std::runtime_error("complete publication lost its actual direction count or geometry qualification");
             }
         }
         std::cout<<"[GIProbeFeedbackGPU] "<<(validationErrors?"FAIL":"PASS")
-            <<" production hardware/world state shaders, full 256-ray work, backface publication, reset, independent/combined primary and auxiliary failure reasons, retained state and recovery, same-origin primary-only publication, geometry/move/cold rejection; validationErrors="
+            <<" production hardware/world state shaders, complete 100/400 direction quality, upgrade-failure retention/recovery and relocation; backface/reset/primary/auxiliary failure contracts; validationErrors="
             <<validationErrors<<'\n';
         return validationErrors==0;
     }
     catch (const std::exception& error) { std::cerr<<"[GIProbeFeedbackGPU] FAIL: "<<error.what()<<'\n'; return false; }
 }
 
-// 使用正式更新 shader；输入为已知球面辐射与 300 m 距离，回读完整图集和边界。
+// Production E/L/normalized-moment integration, including borders and atomic failure retention.
 bool TestGIProbeIntegrationGpuContract()
 {
     try
@@ -1441,51 +1529,43 @@ bool TestGIProbeIntegrationGpuContract()
         for (bool world : {false, true})
         for (bool sparse : {false, true})
         for (float spacing : {0.5f, 1000.0f})
-        for (uint32_t rays : {33u, 256u, 4096u})
+        for (uint32_t rays : {100u, 400u})
         {
             GPU gpu; InitializeGPU(gpu);
             const uint32_t probeCount = 3;
-            std::vector<float> hitT(rays * 2u, 300.0f);
-            std::vector<glm::uvec2> radiance(rays * 2u);
+            constexpr uint32_t scratchPrefix=11;
+            std::vector<float> hitT(scratchPrefix+rays * 2u, 300.0f);
+            std::vector<glm::uvec2> radiance(scratchPrefix+rays * 2u);
             const auto packed = glm::uvec2(glm::packHalf2x16({1.0f,2.0f}), glm::packHalf2x16({0.5f,1.0f}));
             std::fill(radiance.begin(),radiance.end(),packed);
             std::array<SamplingState,3> states{};
             std::vector<glm::uvec4> work={{2,rays,0,sparse ? 1u : 0u},
                 {0,glm::floatBitsToUint(.1f),0,0},{2,glm::floatBitsToUint(.1f),5,0}};
             std::vector<glm::vec4> workLighting(2,glm::vec4(1,1,.1f,.1f));
-            auto packedWork=PackGIWork(work,workLighting);
-            std::array<glm::uvec4,15> layout{};
-            layout[0] = {sparse ? 1u : 0u, 1, 3, 0}; layout[1].z = 9; layout[7] = {0, 1, 0, 3};
+            auto packedWork=PackGIWork(work,workLighting,{scratchPrefix,0,0,0});
+            std::array<glm::uvec4,16> layout{};
+            layout[0] = {sparse ? 1u : 0u, 1, 5, 0}; layout[1].z = 10; layout[8] = {0, 1, 0, 3};
             for (uint32_t i = 0; i < 3; ++i)
             {
-                layout[9 + i * 2] = glm::floatBitsToUint(glm::vec4(0, 0, 0, spacing));
+                layout[10 + i * 2] = glm::floatBitsToUint(glm::vec4(0, 0, 0, spacing));
                 // 模拟比规则网格更大的跨层支持区，验证 GPU 确实读取 CPU 范围。
-                layout[10 + i * 2].y = glm::floatBitsToUint(spacing * 3.0f);
+                layout[11 + i * 2].y = glm::floatBitsToUint(spacing * 3.0f);
             }
             std::vector<VkDeviceSize> sizes={hitT.size()*4u,0,radiance.size()*8u,0,sizeof(states),packedWork.size(),sizeof(layout)};
             gpu.Buffer(0,sizes[0],hitT.data()); gpu.Buffer(2,sizes[2],radiance.data());
             gpu.Buffer(4,sizes[4],states.data()); gpu.Buffer(5,sizes[5],packedWork.data()); gpu.Buffer(6,sizes[6],layout.data());
-            std::array<VansGIProbeIrradianceHistory,3> histories{}, previousHistories{}, basis{};
             // 非零前缀保护各区域复用的散射临时空间；前面的哨兵不得被 Atlas 读取。
-            constexpr uint32_t scatterPrefix=11;
-            std::vector<glm::vec4> scatter(kGIMaximumRegionCount/4+scatterPrefix+rays*2u,glm::vec4(0));
-            scatter[0]=glm::uintBitsToFloat(glm::uvec4(scatterPrefix));
-            for(uint32_t i=kGIMaximumRegionCount/4;i<kGIMaximumRegionCount/4+scatterPrefix;++i)scatter[i]=glm::vec4(10000);
-            if(world)
-            {
-                sizes.push_back(sizeof(histories));sizes.push_back(scatter.size()*sizeof(glm::vec4));
-                gpu.Buffer(7,sizes[7],histories.data());gpu.Buffer(8,sizes[8],scatter.data());
-            }
+            constexpr uint32_t scatterPrefix=scratchPrefix;
+            std::vector<glm::vec4> scatter(scatterPrefix+rays*2u,glm::vec4(0));
+            for(uint32_t i=0;i<scatterPrefix;++i)scatter[i]=glm::vec4(10000);
+            sizes.push_back(0); // binding 7 is the directional radiance storage image.
+            if(world){sizes.push_back(scatter.size()*sizeof(glm::vec4));gpu.Buffer(8,sizes[8],scatter.data());}
             const auto upload=[&](size_t slot,const void* source,size_t bytes){
                 void* mapped;Require(vkMapMemory(gpu.device,gpu.memories[slot],0,bytes,0,&mapped),"component upload");
                 std::memcpy(mapped,source,bytes);vkUnmapMemory(gpu.device,gpu.memories[slot]);
             };
-            const auto readHistory=[&](){
-                void* mapped;Require(vkMapMemory(gpu.device,gpu.memories[7],0,sizeof(histories),0,&mapped),"component read");
-                std::memcpy(histories.data(),mapped,sizeof(histories));vkUnmapMemory(gpu.device,gpu.memories[7]);
-            };
-            const std::array<uint32_t,2> tile={16,8};
-            for (size_t slot=0;slot<2;++slot)
+            const std::array<uint32_t,3> tile={GI_VISIBILITY_OCTA_RES,GI_IRRADIANCE_OCTA_RES,GI_RADIANCE_OCTA_RES};
+            for (size_t slot=0;slot<3;++slot)
             {
                 VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
                 info.imageType=VK_IMAGE_TYPE_2D; info.format=slot==0?VK_FORMAT_R32G32_SFLOAT:VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -1502,14 +1582,14 @@ bool TestGIProbeIntegrationGpuContract()
                 Require(vkAllocateMemory(gpu.device,&allocation,nullptr,&gpu.imageMemories[slot]),"integration image memory");
                 Require(vkBindImageMemory(gpu.device,gpu.images[slot],gpu.imageMemories[slot],0),"integration image bind");
                 VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-                view.image=gpu.images[slot];view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=info.format;
+                view.image=gpu.images[slot];view.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;view.format=info.format;
                 view.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
                 Require(vkCreateImageView(gpu.device,&view,nullptr,&gpu.imageViews[slot]),"integration image view");
             }
-            constexpr VkDeviceSize readBytes=(16u*16u+8u*8u)*3u*8u;
+            constexpr VkDeviceSize readBytes=(12u*12u+7u*7u+12u*12u)*3u*8u;
             gpu.Buffer(9,readBytes,nullptr);
             VkDescriptorSet set;
-            CreateCompute(gpu,set,sizes,ShaderPath().parent_path().parent_path().parent_path()/(world?"Shaders/GIWorld/GIWorldAtlascomp.spv":"Shaders/GIVisibilityUpdate/GIVisibilityUpdatecomp.spv"),112u,{}, {1u,3u});
+            CreateCompute(gpu,set,sizes,ShaderPath().parent_path().parent_path().parent_path()/(world?"Shaders/GIWorld/GIWorldAtlascomp.spv":"Shaders/GIVisibilityUpdate/GIVisibilityUpdatecomp.spv"),112u,{}, {1u,3u,7u});
             VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pool.queueFamilyIndex=gpu.queueFamily;
             pool.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
             Require(vkCreateCommandPool(gpu.device,&pool,nullptr,&gpu.commands),"integration command pool");
@@ -1517,14 +1597,14 @@ bool TestGIProbeIntegrationGpuContract()
             allocation.commandPool=gpu.commands;allocation.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;allocation.commandBufferCount=1;
             VkCommandBuffer cmd;Require(vkAllocateCommandBuffers(gpu.device,&allocation,&cmd),"integration command");
             std::array<glm::vec4,7> constants={glm::vec4(spacing,spacing,spacing,0),glm::vec4(3,1,1,float(rays)),glm::vec4(0),
-                glm::vec4(0),glm::vec4(1,2,8,0),glm::vec4(.97f,.95f,12,2),glm::vec4(300,0,0,0)};
+                glm::vec4(0),glm::vec4(1,2,8,0),glm::vec4(12,0,0,0),glm::vec4(300,0,0,0)};
             auto dispatchAtlas=[&](bool initialize)
             {
                 Require(vkResetCommandBuffer(cmd,0),"integration reset");
                 VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};Require(vkBeginCommandBuffer(cmd,&begin),"integration begin");
                 if(initialize)
                 {
-                    for(size_t slot=0;slot<2;++slot)
+                    for(size_t slot=0;slot<3;++slot)
                     {
                         VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;
                         barrier.newLayout=VK_IMAGE_LAYOUT_GENERAL;barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1546,7 +1626,7 @@ bool TestGIProbeIntegrationGpuContract()
                 ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
                 vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&ready,0,nullptr,0,nullptr);
                 VkDeviceSize offset=0;
-                for(size_t slot=0;slot<2;++slot)
+                for(size_t slot=0;slot<3;++slot)
                 {
                     VkBufferImageCopy copy{};copy.bufferOffset=offset;copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
                     copy.imageExtent={tile[slot]*probeCount,tile[slot],1};
@@ -1562,296 +1642,88 @@ bool TestGIProbeIntegrationGpuContract()
                 std::vector<uint8_t> data(readBytes);std::memcpy(data.data(),mapped,size_t(readBytes));vkUnmapMemory(gpu.device,gpu.memories[9]);
                 return data;
             };
-            std::vector<uint8_t> previousData;
-            std::array<glm::vec2,2> pendingLighting{};
-            for(uint32_t iteration=0;iteration<(world?28u:7u);++iteration)
+
+            std::vector<uint8_t> previous;
+            constexpr double pi=3.14159265358979323846;
+            for(uint32_t phase=0;phase<12;++phase)
             {
-                bool primaryFailure=false,auxiliaryFailure=false;
-                const bool primaryLightingFailure=world&&(iteration==25||iteration==26);
-                float primaryScale=0.0f,scatterScale=0.0f;
-                if(iteration)
+                for(uint32_t entry=0;entry<2;++entry)for(uint32_t ray=0;ray<rays;++ray)
                 {
-                    for(auto& r:radiance) r=glm::uvec2(glm::packHalf2x16({0.5f,1.0f}),glm::packHalf2x16({.25f,1.0f}));
-                    if(iteration<7)for(auto& st:states){st.metadata.x=1;st.metadata.z=8;}
-                    std::fill(hitT.begin(),hitT.end(),200.0f);
-                    if(world&&iteration==2)hitT.back()=-2.f-float(GIProbeVoxelPage);
-                    if(iteration>=5)
-                    {
-                        for(auto& r:radiance)r=glm::uvec2(glm::packHalf2x16({4.f,8.f}),glm::packHalf2x16({2.f,1.f}));
-                        if(iteration==5)radiance.back().y=glm::packHalf2x16({2.f,-float(GIProbeScatterVoxelBudget)});
-                    }
-                    // 同一次完整估计，相隔 1/60 秒或 10 秒都应保留相同的采样历史。
-                    work[1].y=glm::floatBitsToUint(1.0f/60.0f);work[2].y=glm::floatBitsToUint(10.0f);
-                    // 下一轮真的从新位置追踪后，应重建旧位置的距离/辐照度历史。
-                    if(iteration==2)states[0].relocation.x=spacing*.05f;
-                    work[1].w=work[2].w=iteration==4?GIWorkResetGeometry:0u;
-                    workLighting[0]=glm::vec4((iteration==3||iteration==6)?1.f:0.f,(iteration==3||iteration==6)?1.f:0.f,1.f/60.f,1.f/60.f);
-                    workLighting[1]=glm::vec4(workLighting[0].x,workLighting[0].y,10.f,10.f);
-                    if(iteration>=3 && iteration<7)
-                        for(auto& st:states) st.distance=st.relocation;
-                    if(world)
-                    {
-                        if(iteration<7)
-                        {
-                            // 这组原有历史测试人工设置了八次几何样本，两份分量计数保持一致。
-                            for(auto& h:histories)h.integration.x=h.integration.y=8;
-                            upload(7,histories.data(),sizeof(histories));
-                        }
-                        else
-                        {
-                            primaryScale=iteration==7?2.f:iteration==8?4.f:iteration==9?6.f:iteration<=11?8.f:
-                                iteration<=14?10.f:iteration==15?12.f:iteration<=17?1.f:4.f;
-                            scatterScale=iteration==7?3.f:iteration<=10?9.f:iteration==11?5.f:
-                                iteration<=14?7.f:iteration==15?11.f:iteration<=18?2.f:9.f;
-                            primaryFailure=iteration==12;
-                            auxiliaryFailure=(iteration>=8&&iteration<=10)||iteration==13||iteration==14||iteration==16||iteration==18||(iteration>=20&&iteration<25)||iteration==26;
-                            for(auto& r:radiance)r=glm::uvec2(glm::packHalf2x16({primaryScale,primaryScale*2}),glm::packHalf2x16({primaryScale*.5f,1.f}));
-                            for(size_t i=kGIMaximumRegionCount/4+scatterPrefix;i<scatter.size();++i)scatter[i]=glm::vec4(scatterScale,scatterScale*2,scatterScale*.5f,0);
-                            std::fill(hitT.begin(),hitT.end(),120.f);
-                            if(primaryFailure)hitT.back()=-2.f-float(GIProbeVoxelPage);
-                            if(auxiliaryFailure)radiance.back().y=glm::packHalf2x16({primaryScale*.5f,-float(GIProbeScatterVoxelBudget)});
-                            if(primaryLightingFailure)radiance.back().y=glm::packHalf2x16({primaryScale*.5f,-float(GIProbeVoxelPage|(auxiliaryFailure?GIProbeScatterVoxelBudget:0u))});
-                            work[1].w=work[2].w=0u;
-                            if(iteration==7||iteration==9)pendingLighting={glm::vec2(1),glm::vec2(1)};
-                            for(size_t i=0;i<2;++i)workLighting[i]=glm::vec4(pendingLighting[i],.016f,.016f);
-                            if(iteration==13)work[2].w=GIWorkResetGeometry;
-                            if(iteration==14)states[2].relocation.x=spacing*.125f;
-                            if(iteration==16)states[2].metadata=glm::uvec4(0u);
-                            upload(8,scatter.data(),sizes[8]);
-                        }
-                    }
-                    packedWork=PackGIWork(work,workLighting);
-                    for(size_t slot:{0u,2u,4u,5u})
-                    {
-                        void* mapped;Require(vkMapMemory(gpu.device,gpu.memories[slot],0,sizes[slot],0,&mapped),"integration update map");
-                        const void* input=slot==0?static_cast<void*>(hitT.data()):slot==2?static_cast<void*>(radiance.data()):slot==4?static_cast<void*>(states.data()):static_cast<void*>(packedWork.data());
-                        std::memcpy(mapped,input,size_t(sizes[slot]));vkUnmapMemory(gpu.device,gpu.memories[slot]);
-                    }
+                    const auto d=RegressionOctahedralDirection(ray,rays);
+                    double v=phase==0?1:phase==1?2:phase==2?1+glm::dot(d,glm::dvec3(.25,.5,.125)):
+                        phase==3?(std::abs(d.y)<1e-8?.5:d.y>0?1:0):phase==4||phase==8?0:phase==5?3:phase==6?4:phase==7?5:1;
+                    float coverage=phase==8?0.0f:phase==9?.5f:1.0f;
+                    radiance[scratchPrefix+entry*rays+ray]={glm::packHalf2x16({float(v),float(v*2)}),glm::packHalf2x16({float(v*.5),coverage})};
+                    hitT[scratchPrefix+entry*rays+ray]=spacing*std::sqrt(3.0f)*(phase==0?.4f:phase==5?.9f:.25f);
+                    if(world)scatter[scatterPrefix+entry*rays+ray]=
+                        glm::vec4((phase==4||phase==8)?glm::vec3(0):glm::vec3(.25,.5,.125),0);
                 }
-                previousHistories=histories;
-                auto data=dispatchAtlas(iteration==0);
-                VkDeviceSize offset=0;
-                if(world)
+                if(world&&phase==6)hitT.back()=-2.0f-float(GIProbeVoxelPage);
+                if(world&&phase==7)radiance.back().y=glm::packHalf2x16({2.5f,-float(GIProbeScatterVoxelBudget)});
+                work[1].w=work[2].w=phase==5?2u:phase==10?4u:0u;
+                packedWork=PackGIWork(work,workLighting,{scratchPrefix,0,0,0});
+                upload(0,hitT.data(),sizes[0]);upload(2,radiance.data(),sizes[2]);upload(5,packedWork.data(),sizes[5]);
+                if(world)upload(8,scatter.data(),sizes[8]);
+                const auto data=dispatchAtlas(phase==0);
+                size_t offset=0;
+                for(uint32_t slot=0;slot<3;++slot)
                 {
-                    readHistory();
-                    if(iteration==4)basis=histories;
-                    if(iteration>=7)
+                    const uint32_t size=tile[slot],interior=size-2,width=size*probeCount;
+                    const auto texel=[&](const std::vector<uint8_t>& pixels,uint32_t probe,uint32_t x,uint32_t y){
+                        glm::dvec4 value(0);const size_t at=offset+(size_t(y)*width+probe*size+x)*8;
+                        if(slot==0){glm::vec2 v;std::memcpy(&v,pixels.data()+at,8);value=glm::dvec4(v,0,0);}
+                        else {std::array<uint16_t,4> v;std::memcpy(v.data(),pixels.data()+at,8);
+                            for(int c=0;c<4;++c)value[c]=glm::unpackHalf1x16(v[c]);}
+                        return value;
+                    };
+                    for(uint32_t probe=0;probe<3;++probe)for(uint32_t y=0;y<size;++y)for(uint32_t x=0;x<size;++x)
                     {
-                        if(std::memcmp(&histories[1],&previousHistories[1],sizeof(histories[1])))
-                            throw std::runtime_error("Untouched component history changed");
-                        for(uint32_t probe:{0u,2u})
+                        const auto actual=texel(data,probe,x,y);
+                        const bool retained=probe==1||phase==10||(world&&probe==2&&(phase==6||phase==7))||(slot==0&&phase==5);
+                        if(retained)
                         {
-                            const auto& old=previousHistories[probe];const auto& actual=histories[probe];
-                            const auto& state=states[probe];
-                            const bool reset=(work[probe==0?1:2].w&GIWorkResetGeometry)!=0u||state.metadata.z==0||
-                                glm::length(glm::vec3(state.relocation-state.distance))>std::max(spacing*.002f,1e-6f);
-                            const bool unknown=probe==2&&auxiliaryFailure;
-                            const bool blocked=probe==2&&(primaryFailure||primaryLightingFailure||(unknown&&(reset||state.metadata.x==0)));
-                            if(blocked)
-                            {
-                                if(std::memcmp(&old,&actual,sizeof(actual)))throw std::runtime_error("Unknown origin/geometry/cold work overwrote component history");
-                                continue;
-                            }
-                            pendingLighting[probe==0?0:1].x=0.0f;
-                            if(!unknown)pendingLighting[probe==0?0:1].y=0.0f;
-                            const bool lighting=reset||workLighting[probe==0?0:1].x>=1.0f;
-                            const auto counts=reset?glm::uvec2(0u):old.integration;
-                            const glm::uvec2 expectedCounts(std::min(counts.x+1u,128u),unknown?counts.y:std::min(counts.y+1u,128u));
-                            if(actual.integration!=expectedCounts)throw std::runtime_error("Independent integration counts changed");
-                            const float pa=lighting?1.f:std::max(counts.x<4?1.f/(counts.x+1):0.f,.03f);
-                            const bool resetScatter=reset||workLighting[probe==0?0:1].y>=1.0f;
-                            const float sa=resetScatter?1.f:std::max(counts.y<4?1.f/(counts.y+1):0.f,.03f);
-                            for(size_t d=0;d<36;++d)
-                            {
-                                const auto factor=basis[probe].primary[d]*2.f;
-                                const auto expectedP=lighting?factor*primaryScale:glm::mix(old.primary[d],factor*primaryScale,pa);
-                                const auto expectedS=unknown?old.scattering[d]:resetScatter?factor*scatterScale:glm::mix(old.scattering[d],factor*scatterScale,sa);
-                                if(glm::any(glm::greaterThan(glm::abs(actual.primary[d]-expectedP),glm::vec4(.003f)))||
-                                    glm::any(glm::greaterThan(glm::abs(actual.scattering[d]-expectedS),glm::vec4(.003f))))
-                                    throw std::runtime_error("Independent primary/scatter energy or temporal response differs from reference");
-                                if(unknown&&std::memcmp(&actual.scattering[d],&old.scattering[d],sizeof(glm::vec4)))
-                                    throw std::runtime_error("Incomplete scattering estimate changed its retained float32 history");
-                            }
-                        }
-                    }
-                }
-                offset=0;
-                for(size_t slot=0;slot<2;++slot)
-                {
-                    uint32_t size=tile[slot],width=size*probeCount;
-                    for(uint32_t probe=0;probe<probeCount;++probe)
-                    for(uint32_t y=0;y<size;++y) for(uint32_t x=0;x<size;++x)
-                    {
-                        size_t index=(y*width+probe*size+x)*8u+size_t(offset);
-                        if(probe==1)
-                        {
-                            if(slot==0)
-                            { float value[2];std::memcpy(value,data.data()+index,8);if(value[0]!=.125f||value[1]!=.125f)throw std::runtime_error("untouched distance changed"); }
-                            else { uint16_t value[4];std::memcpy(value,data.data()+index,8);for(auto v:value)if(glm::unpackHalf1x16(v)!=.125f)throw std::runtime_error("untouched irradiance changed"); }
+                            const auto expected=phase==0?glm::dvec4(.125):texel(previous,probe,x,y);
+                            const int channels=slot==0?2:4;
+                            for(int c=0;c<channels;++c)if(actual[c]!=expected[c])throw std::runtime_error("Untouched, deferred, reused geometry or failed estimate was overwritten");
                             continue;
                         }
-                        if(world && iteration>=7)
+                        uint32_t sx=std::clamp(x,1u,size-2),sy=std::clamp(y,1u,size-2);
+                        const bool bx=x==0||x==size-1,by=y==0||y==size-1;
+                        if(bx&&by){sx=size-1-sx;sy=size-1-sy;}else if(bx)sy=size-1-sy;else if(by)sx=size-1-sx;
+                        if(bx||by)
                         {
-                            const auto& state=states[probe];
-                            const bool reset=(work[probe==0?1:2].w&GIWorkResetGeometry)!=0u||state.metadata.z==0||
-                                glm::length(glm::vec3(state.relocation-state.distance))>std::max(spacing*.002f,1e-6f);
-                            const bool blocked=probe==2&&(primaryFailure||primaryLightingFailure||(auxiliaryFailure&&(reset||state.metadata.x==0)));
-                            if(blocked)
-                            {
-                                if(std::memcmp(data.data()+index,previousData.data()+index,8))throw std::runtime_error("Blocked component publication changed the public atlas");
-                                continue;
-                            }
-                            if(slot==0)
-                            {
-                                float value[2],previous[2];std::memcpy(value,data.data()+index,8);std::memcpy(previous,previousData.data()+index,8);
-                                const float distance=std::min(120.f,spacing*(sparse?3.f:std::sqrt(3.f)+.45f));
-                                const float alpha=reset?1.f:std::max(state.metadata.z<4?1.f/(state.metadata.z+1):0.f,.05f);
-                                const float target[2]={distance,distance*distance};
-                                for(size_t c=0;c<2;++c)if(std::abs(value[c]-(reset?target[c]:previous[c]+alpha*(target[c]-previous[c])))>(c?4.f:.01f))
-                                    throw std::runtime_error("Primary-only publication did not update valid distance history");
-                            }
-                            else
-                            {
-                                uint32_t sx=std::clamp(x,1u,6u),sy=std::clamp(y,1u,6u);
-                                if((x==0||x==7)&&(y==0||y==7)){sx=7-sx;sy=7-sy;}
-                                else if(x==0||x==7)sy=7-sy;else if(y==0||y==7)sx=7-sx;
-                                const size_t direction=(sy-1)*6+sx-1;
-                                const auto expected=histories[probe].primary[direction]+histories[probe].scattering[direction];
-                                uint16_t value[4];std::memcpy(value,data.data()+index,8);
-                                for(size_t c=0;c<3;++c)
-                                    if(std::abs(glm::unpackHalf1x16(value[c])-expected[c])>std::max(.001f,expected[c]*.001f))
-                                        throw std::runtime_error("Public E atlas or octahedral border differs from component sum");
-                                if(glm::unpackHalf1x16(value[3])!=1.f)throw std::runtime_error("Component sum lost published support");
-                            }
-                            continue;
+                            const auto source=texel(data,probe,sx,sy);
+                            if(actual!=source)throw std::runtime_error("Octahedral mirrored border differs from its interior");
                         }
-                        const uint32_t sampleIteration=world&&iteration==2&&probe==2?1u:iteration;
                         if(slot==0)
                         {
-                            float value[2];std::memcpy(value,data.data()+index,8);
-                            const float range = std::min(300.0f, spacing * (sparse ? 3.0f : std::sqrt(3.0f) + .45f));
-                            const float first = std::min(300.0f, range), later = std::min(200.0f, range);
-                            const uint32_t distanceUpdates=iteration>=3&&world&&probe==2?iteration-1:sampleIteration;
-                            const float historyWeight = (iteration>=2&&probe==0)||iteration>=4 ? 0.0f : std::pow(.95f, float(distanceUpdates));
-                            const float mean = later + (first - later) * historyWeight;
-                            const float second = later * later + (first * first - later * later) * historyWeight;
-                            if(!std::isfinite(value[0])||!std::isfinite(value[1])||std::abs(value[0]-mean)>0.01f||std::abs(value[1]-second)>4.0f)
-                                throw std::runtime_error("full weighted distance ratio overflowed or lost units");
+                            const double mean=phase==0?.4:.25;
+                            if(std::abs(actual.x-mean)>2e-6||std::abs(actual.y-mean*mean)>2e-6)
+                                throw std::runtime_error("Visibility moments are not normalized or retained stale geometry");
+                            continue;
                         }
-                        else
+                        const auto n=RegressionOctahedralDirection((sy-1)*interior+sx-1,interior*interior);
+                        double expected=phase==0?1:phase==1?2:phase==2?1+(slot==1?2.0/3.0:23.0/24.0)*glm::dot(n,glm::dvec3(.25,.5,.125)):
+                            phase==3?(slot==1?.5*(1+n.y):-1):phase==4||phase==8?0:phase==5?3:phase==6?4:phase==7?5:1;
+                        if(world&&phase!=4&&phase!=8)expected+=.25;
+                        if(expected>=0)
                         {
-                            uint16_t value[4];std::memcpy(value,data.data()+index,8);
-                            const float scale=iteration==6?4.f:iteration==5?.605f:
-                                (iteration>=2&&probe==0)||iteration>=3?.5f:.5f+.5f*std::pow(.97f,float(sampleIteration));
-                            const float tolerance=rays==33?.15f:.025f;
-                            const float expected[3]={3.14159265f,6.2831853f,1.5707963f};
-                            for(uint32_t c=0;c<3;++c)
-                                if(!std::isfinite(glm::unpackHalf1x16(value[c]))||std::abs(glm::unpackHalf1x16(value[c])-expected[c]*scale)>expected[c]*tolerance*std::max(scale,1.f))
-                                    throw std::runtime_error("sphere integral or per-update history disagrees with analytic pi L");
-                            if(glm::unpackHalf1x16(value[3])!=1.0f)throw std::runtime_error("complete irradiance lost support");
+                            const double tolerance=phase==2?(slot==1?.015:rays==100?.055:.015):phase==3?.04:.006;
+                            const auto desired=glm::dvec3(expected,expected*2,expected*.5)*(slot==1?pi:1.0);
+                            if(glm::any(glm::greaterThan(glm::abs(glm::dvec3(actual)-desired),glm::dvec3(tolerance*(slot==1?pi:1.0))+glm::abs(desired)*.0011)))
+                                throw std::runtime_error("E/L analytic constant, linear, hemisphere, black or immediate light response failed: phase="+std::to_string(phase)+" slot="+std::to_string(slot)+" actual="+std::to_string(actual.x)+" expected="+std::to_string(desired.x));
                         }
-                        if(x==0||x==size-1||y==0||y==size-1)
-                        {
-                            uint32_t sx=std::clamp(x,1u,size-2),sy=std::clamp(y,1u,size-2);
-                            if((x==0||x==size-1)&&(y==0||y==size-1)){sx=size-1-sx;sy=size-1-sy;}
-                            else if(x==0||x==size-1)sy=size-1-sy;else sx=size-1-sx;
-                            const size_t source=(sy*width+probe*size+sx)*8u+size_t(offset);
-                            if(std::memcmp(data.data()+index,data.data()+source,8))throw std::runtime_error("octahedral border mismatch");
-                        }
+                        const double alpha=slot==1?1:phase==8?0:phase==9?.5:1;
+                        if(std::abs(actual.w-alpha)>.001)throw std::runtime_error("Missing transport coverage changed radiance normalization or publication");
                     }
-                    offset+=uint64_t(size)*size*probeCount*8u;
+                    offset+=size_t(size)*size*probeCount*8;
                 }
-                if(world && iteration>=7)
-                    for(uint32_t probe:{0u,2u})
-                    {
-                        const bool published=histories[probe].integration!=previousHistories[probe].integration ||
-                            std::memcmp(&histories[probe],&previousHistories[probe],sizeof(histories[probe]));
-                        if(published){states[probe].metadata.x=1;states[probe].metadata.z=histories[probe].integration.x;states[probe].distance=states[probe].relocation;}
-                    }
-                previousData=std::move(data);
+                previous=data;
             }
-            if(sparse && spacing==.5f && rays==256u)
-            {
-                // 用正式 Atlas 运行相关噪声、稀疏 HDR 和不同更新间隔；能量门槛不来自滤波公式。
-                for(auto probe:{0u,2u})
-                {states[probe].metadata={1,0,8,0};states[probe].relocation=states[probe].distance=glm::vec4(0);}
-                std::fill(hitT.begin(),hitT.end(),100.f);
-                auto sample=[&](float target,glm::vec4 first,glm::vec4 second,bool geometry=false)
-                {
-                    for(auto& ray:radiance)ray={glm::packHalf2x16({target,target}),glm::packHalf2x16({target,1.f})};
-                    if(world)
-                    {
-                        for(size_t i=kGIMaximumRegionCount/4+scatterPrefix;i<scatter.size();++i)scatter[i]=glm::vec4(target,target,target,0);
-                        upload(8,scatter.data(),sizes[8]);
-                    }
-                    work[1].w=work[2].w=geometry?GIWorkResetGeometry:0u;
-                    workLighting[0]=first;workLighting[1]=second;packedWork=PackGIWork(work,workLighting);
-                    upload(0,hitT.data(),sizes[0]);upload(2,radiance.data(),sizes[2]);
-                    upload(4,states.data(),sizes[4]);upload(5,packedWork.data(),sizes[5]);
-                    const auto pixels=dispatchAtlas(false);
-                    glm::vec2 value;
-                    for(uint32_t i=0;i<2;++i)
-                    {
-                        const uint32_t probe=i?2:0;
-                        const size_t at=16u*16u*probeCount*8u+(4u*8u*probeCount+probe*8u+4u)*8u;
-                        uint16_t red;std::memcpy(&red,pixels.data()+at,sizeof(red));value[i]=glm::unpackHalf1x16(red);
-                    }
-                    return value;
-                };
-                const auto unit=sample(1,glm::vec4(0),glm::vec4(0),true);
-                if(unit.x<=0 || unit.y<=0)throw std::runtime_error("Lighting unit response is invalid");
-                const glm::vec4 gentle(.001f,.001f,1.f/60.f,1.f/60.f);
-                double energy=0;
-                for(uint32_t frame=0;frame<512;++frame)
-                {
-                    const float value=frame%32u==31u?4.f:.2f;
-                    const auto actual=sample(value,gentle,gentle)/unit;
-                    if(frame>=256)energy+=actual.x;
-                }
-                const double mean=energy/256.0;
-                if(std::abs(mean-.31875)>.015)throw std::runtime_error("DDGI light response biased sparse high-energy estimates");
-                sample(1,glm::vec4(0),glm::vec4(0),true);
-                float noise=0;
-                for(uint32_t frame=0;frame<120;++frame)
-                {
-                    const auto actual=sample(frame%2u?1.4f:.6f,gentle,gentle)/unit;
-                    if(frame>=40)noise=std::max(noise,std::abs(actual.x-1.f));
-                }
-                if(noise>.06f)throw std::runtime_error("Continuous DDGI lighting discarded correlated-noise accumulation");
-                sample(1,glm::vec4(0),glm::vec4(0),true);
-                float lag=0;
-                for(uint32_t frame=0;frame<140;++frame)
-                {
-                    const float value=1.f+.02f*frame;
-                    const auto actual=sample(value,gentle,gentle)/unit;
-                    lag=std::max(lag,std::abs(actual.x-value));
-                }
-                if(lag>.18f)throw std::runtime_error("DDGI continuous ramp exceeded response latency");
-                sample(1,glm::vec4(0),glm::vec4(0),true);
-                const auto delayed=sample(6,glm::vec4(.001f,.001f,2,2),glm::vec4(.001f,.001f,2,2))/unit;
-                if(glm::any(glm::greaterThan(glm::abs(delayed-glm::vec2(6)),glm::vec2(.008f))))
-                    throw std::runtime_error("Low-budget DDGI added multiple update cycles of lighting lag");
-                const auto off=sample(0,glm::vec4(1),glm::vec4(1))/unit;
-                if(glm::length(off)>.001f)throw std::runtime_error("DDGI light-off retained stale energy");
-                sample(1,glm::vec4(0),glm::vec4(0),true);
-                for(int frame=0;frame<16;++frame)sample(1,glm::vec4(0),glm::vec4(0));
-                const auto staticAge=sample(2,glm::vec4(0,0,.016f,.016f),glm::vec4(0,0,2,2))/unit;
-                if(std::abs(staticAge.x-staticAge.y)>.003f || std::abs(staticAge.x-1.03f)>.004f)
-                    throw std::runtime_error("Publication age changed stationary sample weights");
-                if(world)
-                {
-                    sample(1,glm::vec4(0),glm::vec4(0),true);
-                    for(int frame=0;frame<16;++frame)sample(1,glm::vec4(0),glm::vec4(0));
-                    readHistory();const auto primaryUnit=histories[0].primary[18].x,scatterUnit=histories[0].scattering[18].x;
-                    sample(2,glm::vec4(.001f,.001f,1.f/60.f,2.f),glm::vec4(.001f,.001f,1.f/60.f,2.f));
-                    readHistory();
-                    if(histories[0].primary[18].x/primaryUnit>=1.2f || histories[0].scattering[18].x/scatterUnit<=1.99f)
-                        throw std::runtime_error("Primary and scattering used the same publication age");
-                }
-                std::cout<<"[GILightingResponseGPU] world="<<world<<" sparseMean="<<mean<<" expected=.31875 noise="<<noise<<" rampLag="<<lag<<" lowBudget="<<delayed.x<<" staticAge="<<staticAge.x<<","<<staticAge.y<<" PASS\n";
-            }
-            std::cout<<"[GIProbeIntegrationGPU] world="<<world<<" sparse="<<sparse<<" spacing="<<spacing<<" rays="<<rays<<" analytic pi L, 300m/90000m2, 1/60s vs 10s history, origin/geometry reset, lighting-only distance retention, independent primary/scatter history, deferred lighting reset, cold/moved/recycled retention, scatter sample age, prefix ranges, borders, untouched tiles PASS\n";
+            std::cout<<"[GIProbeIntegrationGPU] world="<<world<<" sparse="<<sparse<<" spacing="<<spacing<<" rays="<<rays
+                <<" PASS: E=piL, directional L, linear/hemisphere, black, immediate response, normalized moments, coverage, query-failure retention, reuse/defer, mirrored borders\n";
         }
+        std::cout<<"[GIProbeIntegrationGPU] validationErrors="<<validationErrors<<'\n';
         return validationErrors==0;
     }
     catch(const std::exception& error){std::cerr<<"[GIProbeIntegrationGPU] FAIL: "<<error.what()<<'\n';return false;}

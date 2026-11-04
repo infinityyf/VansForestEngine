@@ -1,3 +1,5 @@
+#include "../VansEditorWidgets.h"
+#include "../VansEditorTheme.h"
 #include "VansConsoleWindow.h"
 #include "../VansEditorWindow.h"
 #include "imgui.h"
@@ -38,8 +40,9 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
         }
     }
 
-    ImGui::Separator();
+    VansGraphics::VansEditorWidgets::TaskSpacing();
 
+    ImGui::PushFont(VansEditorTheme::Font(VansEditorFont::Monospace));
     // ---- Log area ----
     ImGui::BeginChild("ConsoleScrollRegion", ImVec2(0, 0), false,
         ImGuiWindowFlags_HorizontalScrollbar);
@@ -102,15 +105,15 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
         switch (entry.type)
         {
         case VansConsoleLogType::Engine:
-            tagColor = ImVec4(0.4f, 0.8f, 0.4f, 1.0f);   // green
+            tagColor = VansEditorTheme::Color(VansEditorColor::Success);   // green
             tag = "[Engine]";
             break;
         case VansConsoleLogType::Script:
-            tagColor = ImVec4(0.3f, 0.6f, 1.0f, 1.0f);    // blue
+            tagColor = VansEditorTheme::Color(VansEditorColor::Info);    // blue
             tag = "[Script]";
             break;
         default:
-            tagColor = ImVec4(0.8f, 0.8f, 0.8f, 1.0f);
+            tagColor = VansEditorTheme::Color(VansEditorColor::Muted);
             tag = "[???]";
             break;
         }
@@ -120,14 +123,14 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
         switch (entry.severity)
         {
         case VansConsoleSeverity::Warning:
-            msgColor = ImVec4(1.0f, 0.85f, 0.2f, 1.0f);   // yellow
+            msgColor = VansEditorTheme::Color(VansEditorColor::Warning);   // yellow
             break;
         case VansConsoleSeverity::Error:
-            msgColor = ImVec4(1.0f, 0.3f, 0.3f, 1.0f);    // red
+            msgColor = VansEditorTheme::Color(VansEditorColor::Error);    // red
             break;
         case VansConsoleSeverity::Info:
         default:
-            msgColor = ImVec4(0.86f, 0.86f, 0.88f, 1.0f);  // white/light gray
+            msgColor = VansEditorTheme::Color(VansEditorColor::Text);  // white/light gray
             break;
         }
 
@@ -158,5 +161,6 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
 
     ImGui::EndChild();
 
+    ImGui::PopFont();
     ImGui::End();
 }

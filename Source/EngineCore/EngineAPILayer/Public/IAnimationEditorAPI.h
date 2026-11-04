@@ -1,6 +1,7 @@
 #pragma once
 
-#include "EngineDTOs.h"
+#include "AnimationDTOs.h"
+#include "AnimationAuthoringDTOs.h"
 
 #include <string>
 

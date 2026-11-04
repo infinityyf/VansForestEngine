@@ -37,6 +37,38 @@ namespace VansGraphics
 			std::vector<VansPreservedRenderFeatureDesc> preservedFeatures;
 		};
 
+        // 早期完整驻留发布与晚期有界重放使用同一材质/几何依赖；没有第二套导出协议。
+        VansRenderPassCatalogEntry MakeTransparencyCaptureEntry(const char* name,bool captureRawBackground)
+        {
+            VansRenderPassCatalogEntry entry{ name, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::UsesUnifiedTransparency,
+					{ { "Depth", VansRenderResourceUsage::DepthStencilAttachmentSampledRead },
+                          { "OpaqueSceneColor", VansRenderResourceUsage::SampledRead },
+                          { "TransparencyParticleUpload", VansRenderResourceUsage::VertexInputStorageRead },
+                          { "PreConvolvedDiffuseEnvironment", VansRenderResourceUsage::SampledRead },
+                          { "PreConvolvedSpecularEnvironment", VansRenderResourceUsage::SampledRead },
+                          { "TileLightLists", VansRenderResourceUsage::StorageRead },
+                          { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
+                          { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
+                          { "PunctualShadowAtlas1", VansRenderResourceUsage::SampledRead },
+                          { "PunctualShadowMeta", VansRenderResourceUsage::StorageRead } },
+					{ { "TransparencyMetadata", VansRenderResourceUsage::StorageWrite },
+					  { "TransparencyKeys", VansRenderResourceUsage::StorageWrite },
+					  { "TransparencyRecords", VansRenderResourceUsage::StorageWrite } },
+					{ "Per-pixel transparent depth order" } };
+            if(captureRawBackground)
+            {
+                entry.reads.push_back({"RawOpaqueSceneColor",VansRenderResourceUsage::TransferSrc});
+                entry.writes.push_back({"OpaqueSceneColor",VansRenderResourceUsage::TransferDst});
+            }
+            if(!captureRawBackground)
+            {
+                entry.reads.push_back({"ViewBackground",VansRenderResourceUsage::SampledRead});
+                entry.reads.push_back({"SceneColor",VansRenderResourceUsage::StorageRead});
+                entry.writes.push_back({"SceneColor",VansRenderResourceUsage::ColorAttachmentWrite});
+            }
+            return entry;
+        }
+
 		bool IsMigratedAsyncPass(const char* passName)
 		{
 			return std::strcmp(passName, VansRenderPassNames::VegetationCompute) == 0
@@ -47,9 +79,12 @@ namespace VansGraphics
 				|| std::strcmp(passName, VansRenderPassNames::AtmosphereViewLuts) == 0
 				|| std::strcmp(passName, VansRenderPassNames::VolumetricCloud) == 0
 				|| std::strcmp(passName, VansRenderPassNames::HZB) == 0
-				|| std::strcmp(passName, VansRenderPassNames::RayTracing) == 0
+				|| std::strcmp(passName, VansRenderPassNames::GITrace) == 0
+				|| std::strcmp(passName, VansRenderPassNames::GIProbeUpdate) == 0
 				|| std::strcmp(passName, VansRenderPassNames::GIData) == 0
-                || std::strcmp(passName, VansRenderPassNames::GTAODenoise) == 0;
+				|| std::strcmp(passName, VansRenderPassNames::GTAODepth) == 0
+				|| std::strcmp(passName, VansRenderPassNames::GTAOMain) == 0
+				|| std::strcmp(passName, VansRenderPassNames::GTAODenoise) == 0;
 		}
 
 		VansRenderPassNodeDesc MakeNodeDesc(
@@ -72,6 +107,48 @@ namespace VansGraphics
             {
                 desc.reads.push_back({ "HairLighting", VansRenderResourceUsage::SampledRead });
                 desc.reads.push_back({ "HairOpticalDepth", VansRenderResourceUsage::StorageRead });
+            }
+            if (features.hasHair && std::strcmp(entry.name,VansRenderPassNames::TransparencyResolve) == 0)
+                desc.reads.push_back({"HairLighting",VansRenderResourceUsage::SampledRead});
+            if (features.hasHair && (std::strcmp(entry.name,VansRenderPassNames::TransparencyCapture) == 0 ||
+                std::strcmp(entry.name,VansRenderPassNames::TransparencyRawCapture) == 0))
+                desc.reads.push_back({"HairGeometry",VansRenderResourceUsage::SampledRead});
+            if (features.hasRainPrecipitation && (std::strcmp(entry.name,VansRenderPassNames::TransparencyCapture) == 0 ||
+                std::strcmp(entry.name,VansRenderPassNames::TransparencyRawCapture) == 0))
+            {
+                desc.reads.push_back({"GBuffer",VansRenderResourceUsage::SampledRead});
+                desc.reads.push_back({"ReflectionProbeSpecular",VansRenderResourceUsage::SampledRead});
+            }
+            if (features.hasRainPrecipitation && features.usesUnifiedTransparency &&
+                std::strcmp(entry.name,VansRenderPassNames::RainPrecipitation)==0)
+            {
+                desc.reads.push_back({"TransparencyMetadata",VansRenderResourceUsage::StorageRead});
+                desc.writes={{"SceneColor",VansRenderResourceUsage::StorageWrite},
+                    {"TransparencyMetadata",VansRenderResourceUsage::StorageWrite}};
+                for(auto& read:desc.reads) if(read.name=="Depth")
+                    read.usage=VansRenderResourceUsage::DepthStencilAttachmentSampledRead;
+            }
+
+            if (features.hasHair && features.usesUnifiedTransparency && std::strcmp(entry.name,VansRenderPassNames::HairLighting)==0)
+            {
+                desc.reads.push_back({"HairVisibilityData",VansRenderResourceUsage::StorageRead});
+                desc.reads.push_back({"Depth",VansRenderResourceUsage::DepthStencilAttachmentSampledRead});
+                desc.reads.push_back({"CloudRadiance",VansRenderResourceUsage::SampledRead});
+                desc.reads.push_back({"CloudDepth",VansRenderResourceUsage::SampledRead});
+                desc.reads.push_back({"CloudOpticalDepth",VansRenderResourceUsage::SampledRead});
+                desc.reads.push_back({"LocalMediaInjection",VansRenderResourceUsage::SampledRead});
+                desc.writes.push_back({"TransparencyMetadata",VansRenderResourceUsage::StorageWrite});
+            }
+            if(features.usesResolvedTemporalSurfaces)
+            {
+                constexpr const char* outputs[]{"TemporalSurfaceDepth","TemporalSurfaceMotion","TemporalSurfaceCoverage","TemporalSurfaceReactive"};
+                if(std::strcmp(entry.name,VansRenderPassNames::TransparencyResolve)==0)
+                {
+                    desc.reads.push_back({"MotionVector",VansRenderResourceUsage::SampledRead});
+                    for(const char* output:outputs) desc.writes.push_back({output,VansRenderResourceUsage::StorageWrite});
+                }
+                if(std::strcmp(entry.name,VansRenderPassNames::TemporalUpscale)==0)
+                    for(const char* output:outputs) desc.reads.push_back({output,VansRenderResourceUsage::SampledRead});
             }
 			for (auto& read : desc.reads)
 			{
@@ -116,6 +193,9 @@ namespace VansGraphics
 					  { "VegetationDrawData", VansRenderResourceUsage::IndirectArgumentRead } },
 					{ { "CascadeShadowDepth", VansRenderResourceUsage::DepthStencilAttachmentWrite } },
 					{ "Cascaded directional shadows" } },
+                { VansRenderPassNames::WorldShadowCache,VansRenderQueueClass::Graphics,false,false,VansRenderPassCondition::Always,
+                    {{"SceneGeometry",VansRenderResourceUsage::SampledRead},{"VegetationDrawData",VansRenderResourceUsage::SampledRead}},
+                    {{"WorldShadowDepth",VansRenderResourceUsage::DepthStencilAttachmentWrite}}, {"Cached world directional shadows"} },
 				{ VansRenderPassNames::PunctualShadow, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::HasPunctualShadowJobs,
 					{ { "SceneGeometry", VansRenderResourceUsage::SampledRead },
 					  { "VegetationDrawData", VansRenderResourceUsage::IndirectArgumentRead } },
@@ -141,6 +221,8 @@ namespace VansGraphics
 					  { "MaterialBuffers", VansRenderResourceUsage::ColorAttachmentWrite },
                       { "GBuffer1", VansRenderResourceUsage::ColorAttachmentWrite },
                       { "GBuffer2", VansRenderResourceUsage::ColorAttachmentWrite },
+					  { "TreeLocalVisibility",VansRenderResourceUsage::ColorAttachmentWrite },
+                      { "TerrainShadowHeightOffset", VansRenderResourceUsage::ColorAttachmentWrite },
 					  { "MotionVector", VansRenderResourceUsage::ColorAttachmentWrite },
 					  { "Depth", VansRenderResourceUsage::DepthStencilAttachmentWrite } },
 					{ "Deferred GBuffer", "GBuffer normal", "GBuffer material buffers", "GBuffer depth",
@@ -168,21 +250,23 @@ namespace VansGraphics
 					{ { "HZB", VansRenderResourceUsage::StorageWrite },
 					  { "OcclusionHZB", VansRenderResourceUsage::StorageWrite } },
 					{ "HZB" } },
-				{ VansRenderPassNames::PunctualShadowDebug, VansRenderQueueClass::Compute, false, false, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::PunctualShadowDebug, VansRenderQueueClass::Graphics, false, false, VansRenderPassCondition::Always,
 					{ { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
 					  { "PunctualShadowAtlas1", VansRenderResourceUsage::SampledRead } },
 					{ { "PunctualShadowDebugPreview", VansRenderResourceUsage::StorageWrite } },
 					{} },
-				{ VansRenderPassNames::ScreenSpaceShadow, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::ScreenSpaceShadow, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
 					{ { "Depth", VansRenderResourceUsage::SampledRead },
-					  { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead } },
+					  { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
+                      { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
+                      { "TerrainShadowHeightOffset", VansRenderResourceUsage::SampledRead } },
 					{ { "CascadeShadowMinMax", VansRenderResourceUsage::StorageWrite },
 					  { "ScreenSpaceShadow", VansRenderResourceUsage::StorageWrite } },
 					{ "Screen-space shadows" } },
-                { VansRenderPassNames::GTAODepth, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
+                { VansRenderPassNames::GTAODepth, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
                     { { "GBuffer2", VansRenderResourceUsage::SampledRead } },
                     { { "GTAODepth", VansRenderResourceUsage::StorageWrite } }, { "GTAO depth prefilter" } },
-                { VansRenderPassNames::GTAOMain, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
+                { VansRenderPassNames::GTAOMain, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
                     { { "Normal", VansRenderResourceUsage::SampledRead },
                       { "GBuffer1", VansRenderResourceUsage::SampledRead },
                       { "GBuffer2", VansRenderResourceUsage::SampledRead },
@@ -196,11 +280,19 @@ namespace VansGraphics
                       { "GBuffer1", VansRenderResourceUsage::SampledRead },
                       { "GBuffer2", VansRenderResourceUsage::SampledRead } },
                     { { "GTAO", VansRenderResourceUsage::StorageWrite } }, { "GTAO edge-aware denoise" } },
-				{ VansRenderPassNames::RayTracing, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::GITrace, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
 					{ { "TLAS", VansRenderResourceUsage::AccelerationStructureBuildRead },
-					  { "GBuffer", VansRenderResourceUsage::SampledRead } },
-					{ { "RayTracingGI", VansRenderResourceUsage::StorageWrite } },
-					{ "BLAS/TLAS", "Ray tracing dispatch", "GI/probe integration" } },
+                      { "VideoTextures", VansRenderResourceUsage::SampledRead } },
+					{ { "GITraceHits", VansRenderResourceUsage::StorageWrite } },
+					{ "BLAS/TLAS", "Ray tracing dispatch" } },
+                { VansRenderPassNames::GIProbeUpdate, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
+                    { { "GITraceHits", VansRenderResourceUsage::StorageRead },
+                      { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
+                      { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
+                      { "PunctualShadowAtlas1", VansRenderResourceUsage::SampledRead },
+                      { "VideoTextures", VansRenderResourceUsage::SampledRead } },
+                    { { "RayTracingGI", VansRenderResourceUsage::StorageWrite } },
+                    { "GI/probe integration" } },
 				{ VansRenderPassNames::AtmosphereStaticLuts, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
 					{},
 					{ { "AtmosphereTransmittance", VansRenderResourceUsage::StorageWrite },
@@ -230,12 +322,12 @@ namespace VansGraphics
 					  { "PreConvolvedDiffuseEnvironment", VansRenderResourceUsage::SampledRead } },
 					{ { "GIData", VansRenderResourceUsage::StorageWrite } },
 					{ "SSGI", "GI SH paths" } },
-				{ VansRenderPassNames::SSR, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::SSR, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
 					{ { "HZB", VansRenderResourceUsage::SampledRead },
 					  { "SceneColor", VansRenderResourceUsage::SampledRead } },
 					{ { "SSR", VansRenderResourceUsage::StorageWrite } },
 					{ "SSR" } },
-				{ VansRenderPassNames::LocalMedia, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::LocalMedia, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
 					{ { "Depth", VansRenderResourceUsage::SampledRead },
 					  { "AtmosphereTransmittance", VansRenderResourceUsage::SampledRead },
 					  { "AtmosphereMultiScattering", VansRenderResourceUsage::SampledRead },
@@ -251,7 +343,8 @@ namespace VansGraphics
 					  { "LocalMediaOpticalDepth", VansRenderResourceUsage::StorageWrite } },
 					{ "Local volumetric media RGB interval data" } },
 				{ VansRenderPassNames::RawOpaqueLighting, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
-                    { { "GBuffer", VansRenderResourceUsage::SampledRead },
+                    { { "TreeLocalVisibility",VansRenderResourceUsage::SampledRead },
+                      { "GBuffer", VansRenderResourceUsage::SampledRead },
                       { "Normal", VansRenderResourceUsage::SampledRead },
                       { "DecalColor", VansRenderResourceUsage::SampledRead },
                       { "DecalNormal", VansRenderResourceUsage::SampledRead },
@@ -311,10 +404,15 @@ namespace VansGraphics
 					{ { "WaterBackgroundPyramid", VansRenderResourceUsage::TransferDst } },
 					{ "Capture pre-water scene color and build its mip pyramid" } },
 				{ VansRenderPassNames::WaterPreCompute, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::HasWater,
-					{ { "WaterBackgroundPyramid", VansRenderResourceUsage::SampledRead },
+					{ { "AtmosphereTransmittance", VansRenderResourceUsage::SampledRead },
+                      { "AtmosphereMultiScattering", VansRenderResourceUsage::SampledRead },
+                      { "CloudShadow", VansRenderResourceUsage::SampledRead },
+                      { "WaterBackgroundPyramid", VansRenderResourceUsage::SampledRead },
 					  { "HZB", VansRenderResourceUsage::SampledRead },
 					  { "WaterGBuffer", VansRenderResourceUsage::SampledRead } },
-					{ { "WaterThickness", VansRenderResourceUsage::StorageWrite },
+					{ { "WaterSkyRadiance", VansRenderResourceUsage::StorageWrite },
+                      { "WaterSkySpecular", VansRenderResourceUsage::StorageWrite },
+                      { "WaterThickness", VansRenderResourceUsage::StorageWrite },
 					  { "WaterSSR", VansRenderResourceUsage::StorageWrite },
 					  { "WaterRefractionData", VansRenderResourceUsage::StorageWrite },
 					  { "WaterVolumeRaw", VansRenderResourceUsage::StorageWrite },
@@ -327,12 +425,12 @@ namespace VansGraphics
 					  { "WaterSSR", VansRenderResourceUsage::SampledRead },
 					  { "WaterRefractionData", VansRenderResourceUsage::SampledRead },
 					  { "WaterVolumeFiltered", VansRenderResourceUsage::SampledRead },
-					  { "PreConvolvedSpecularEnvironment", VansRenderResourceUsage::SampledRead },
+					  { "WaterSkySpecular", VansRenderResourceUsage::SampledRead },
 					  { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
 					  { "Depth", VansRenderResourceUsage::DepthStencilAttachmentRead } },
 					{ { "RawOpaqueSceneColor", VansRenderResourceUsage::ColorAttachmentWrite } },
-					{ "Resolve the unchanged water material before participating-media composition" } },
-				{ VansRenderPassNames::AtmosphereComposite, VansRenderQueueClass::Compute, true, false, VansRenderPassCondition::Always,
+					{ "Resolve water with its private dynamic sky before participating-media composition" } },
+				{ VansRenderPassNames::SceneMediaBackgroundResolve, VansRenderQueueClass::Compute, true, false, VansRenderPassCondition::Always,
 					{ { "RawOpaqueSceneColor", VansRenderResourceUsage::SampledRead },
 					  { "Depth", VansRenderResourceUsage::SampledRead },
 					  { "WaterGBuffer", VansRenderResourceUsage::SampledRead },
@@ -347,6 +445,7 @@ namespace VansGraphics
 					  { "LocalMediaOpticalDepth", VansRenderResourceUsage::SampledRead } },
 					{ { "SceneColor", VansRenderResourceUsage::StorageWrite } },
 					{ "Physical sky and participating media over opaque and water surfaces" } },
+                MakeTransparencyCaptureEntry(VansRenderPassNames::TransparencyRawCapture,true),
 				{ VansRenderPassNames::RainPrecipitation, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::HasRainPrecipitation,
 					{ { "GBuffer", VansRenderResourceUsage::SampledRead },
 					  { "PreConvolvedDiffuseEnvironment", VansRenderResourceUsage::SampledRead },
@@ -405,10 +504,12 @@ namespace VansGraphics
 					  { "RawOpaqueSceneColor", VansRenderResourceUsage::TransferSrc },
 					  { "DepthOfField", VansRenderResourceUsage::TransferSrc } },
 					{ { "SceneColor", VansRenderResourceUsage::TransferDst },
-					  { "OpaqueSceneColor", VansRenderResourceUsage::TransferDst } },
+					  { "OpaqueSceneColor", VansRenderResourceUsage::TransferDst },
+                      { "ViewBackground", VansRenderResourceUsage::TransferDst } },
 					{ "Resolve opaque DOF into SceneColor", "Refresh transmission/refraction snapshot" } },
-				{ VansRenderPassNames::TransparentPostProcess, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::TransparentPostProcess, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::UsesDirectTransparency,
 					{ { "SceneColor", VansRenderResourceUsage::SampledRead },
+                      { "ViewBackground", VansRenderResourceUsage::SampledRead },
 					  { "OpaqueSceneColor", VansRenderResourceUsage::SampledRead },
 					  { "WaterBackgroundPyramid", VansRenderResourceUsage::SampledRead },
 					  { "PreConvolvedDiffuseEnvironment", VansRenderResourceUsage::SampledRead },
@@ -424,6 +525,25 @@ namespace VansGraphics
 					  { "PunctualShadowMeta", VansRenderResourceUsage::StorageRead } },
 					{ { "SceneColor", VansRenderResourceUsage::ColorAttachmentWrite } },
 					{ "Hair composite", "Transparent rendering", "Particle rendering", "Transmission/refraction" } },
+				MakeTransparencyCaptureEntry(VansRenderPassNames::TransparencyCapture,false),
+				{ VansRenderPassNames::TransparencyResolve, VansRenderQueueClass::Compute, true, false, VansRenderPassCondition::UsesUnifiedTransparency,
+					{ { "TransparencyMetadata", VansRenderResourceUsage::StorageRead },
+                          { "Depth", VansRenderResourceUsage::SampledRead },
+                          { "LocalMediaInjection", VansRenderResourceUsage::SampledRead },
+					  { "TransparencyKeys", VansRenderResourceUsage::StorageRead },
+					  { "TransparencyRecords", VansRenderResourceUsage::StorageRead },
+					  { "SceneColor", VansRenderResourceUsage::StorageRead },
+					  { "AtmosphereAerialScattering", VansRenderResourceUsage::SampledRead },
+					  { "AtmosphereAerialOpticalDepth", VansRenderResourceUsage::SampledRead },
+					  { "LocalMediaScattering", VansRenderResourceUsage::SampledRead },
+					  { "LocalMediaOpticalDepth", VansRenderResourceUsage::SampledRead },
+					  { "CloudRadiance", VansRenderResourceUsage::SampledRead },
+					  { "CloudDepth", VansRenderResourceUsage::SampledRead },
+					  { "CloudOpticalDepth", VansRenderResourceUsage::SampledRead } },
+					{ { "SceneColor", VansRenderResourceUsage::StorageWrite },
+                          { "TransparencyRecords", VansRenderResourceUsage::StorageWrite },
+                          { "TransparencyMetadata", VansRenderResourceUsage::StorageWrite } },
+					{ "Transparent rendering" } },
 				{ VansRenderPassNames::ExposureBloom, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
 					{ { "SceneColor", VansRenderResourceUsage::SampledRead } },
 					{ { "Exposure", VansRenderResourceUsage::StorageWrite },
@@ -480,6 +600,10 @@ namespace VansGraphics
 			return features.hasForwardOpaquePreAtmosphere;
 		case VansRenderPassCondition::HasRainPrecipitation:
 			return features.hasRainPrecipitation;
+		case VansRenderPassCondition::UsesDirectTransparency:
+			return !features.usesUnifiedTransparency;
+		case VansRenderPassCondition::UsesUnifiedTransparency:
+			return features.usesUnifiedTransparency;
 		}
 
 		return true;
@@ -542,7 +666,11 @@ namespace VansGraphics
 			VansRenderPassNames::CloudShadow,
 			VansRenderPassNames::AtmosphereViewLuts,
 			VansRenderPassNames::HZB,
-			VansRenderPassNames::RayTracing,
+			VansRenderPassNames::GTAODepth,
+			VansRenderPassNames::GTAOMain,
+			VansRenderPassNames::GTAODenoise,
+			VansRenderPassNames::GITrace,
+			VansRenderPassNames::GIProbeUpdate,
 			VansRenderPassNames::GIData })
 		{
 			const VansRenderPassCatalogEntry* pass = findPass(passName);
@@ -589,7 +717,7 @@ namespace VansGraphics
 		const std::size_t waterCompositeIndex =
 			findPassIndex(VansRenderPassNames::WaterCompositePreAtmosphere);
 		const std::size_t atmosphereCompositeIndex =
-			findPassIndex(VansRenderPassNames::AtmosphereComposite);
+			findPassIndex(VansRenderPassNames::SceneMediaBackgroundResolve);
 		const std::size_t rainPrecipitationIndex =
 			findPassIndex(VansRenderPassNames::RainPrecipitation);
 		if (!(waterPreComputeIndex < waterCompositeIndex &&
@@ -647,12 +775,12 @@ namespace VansGraphics
 		requireAccess(VansRenderPassNames::RainPrecipitation, "PunctualShadowAtlas1", false);
 		requireAccess(VansRenderPassNames::RainPrecipitation, "Depth", false);
 		requireAccess(VansRenderPassNames::RainPrecipitation, "SceneColor", true);
-		requireAccess(VansRenderPassNames::AtmosphereComposite, "CloudRadiance", false);
-		requireAccess(VansRenderPassNames::AtmosphereComposite, "CloudOpticalDepth", false);
-		requireAccess(VansRenderPassNames::AtmosphereComposite, "LocalMediaScattering", false);
-		requireAccess(VansRenderPassNames::AtmosphereComposite, "LocalMediaOpticalDepth", false);
-		requireAccess(VansRenderPassNames::AtmosphereComposite, "Depth", false);
-		requireAccess(VansRenderPassNames::AtmosphereComposite, "WaterGBuffer", false);
+		requireAccess(VansRenderPassNames::SceneMediaBackgroundResolve, "CloudRadiance", false);
+		requireAccess(VansRenderPassNames::SceneMediaBackgroundResolve, "CloudOpticalDepth", false);
+		requireAccess(VansRenderPassNames::SceneMediaBackgroundResolve, "LocalMediaScattering", false);
+		requireAccess(VansRenderPassNames::SceneMediaBackgroundResolve, "LocalMediaOpticalDepth", false);
+		requireAccess(VansRenderPassNames::SceneMediaBackgroundResolve, "Depth", false);
+		requireAccess(VansRenderPassNames::SceneMediaBackgroundResolve, "WaterGBuffer", false);
 		requireAccess(VansRenderPassNames::GTAODepth, "GBuffer2", false);
         requireAccess(VansRenderPassNames::GTAODepth, "GTAODepth", true);
         requireAccess(VansRenderPassNames::GTAOMain, "GTAODepth", false);

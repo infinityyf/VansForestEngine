@@ -736,6 +736,13 @@ VansResolvedCameraView VansCameraRuntime::ResolveView(VansCameraViewId view)
 	for (const ContributionSnapshot& item : contributions)
 	{
 		if (!item.enabled || item.weight <= 0.0f) continue;
+        if (item.blendMode == VansCameraBlendMode::Exclusive &&
+            (item.channels & (VansCameraChannel_Position | VansCameraChannel_Rotation)))
+        {
+            const auto* source = m_Contributions.Resolve(item.handle.value);
+            if (source && source->request.kind == VansCameraContributionKind::Shot)
+                result.exclusiveShotOwner = source->request.owner;
+        }
 		const float weight = item.blendMode == VansCameraBlendMode::Exclusive
 			? 1.0f : item.weight;
 		auto blend = [weight](auto base, auto value) { return base + (value - base) * weight; };

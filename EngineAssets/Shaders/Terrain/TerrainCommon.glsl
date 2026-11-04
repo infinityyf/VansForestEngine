@@ -20,6 +20,15 @@ layout(set = 1, binding = 7) uniform TessellationParams
     float padding;
 } tessParams;
 
+// 同一逐帧材质块供细分高度和片元 AO 使用，布局保持 16B。
+layout(set = 1, binding = 8) uniform TerrainMaterialParams
+{
+    float heightDetailStrength;
+    float fadeStart;
+    float ambientOcclusionFloor;
+    float padding;
+} terrainMaterialParams;
+
 #include "TerrainInteraction.glsl"
 
 const uint TerrainEdgeLeft = 1u;

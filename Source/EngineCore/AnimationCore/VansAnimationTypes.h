@@ -1,17 +1,17 @@
 ﻿#pragma once
 
-#include "../ScriptCore/VansCommonUtils.h"
 #include "VansAnimationFrameMemory.h"
-#include <../../GLM/glm.hpp>
-#include <../../GLM/gtc/quaternion.hpp>
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 #define GLM_ENABLE_EXPERIMENTAL
-#include <../../GLM/gtx/quaternion.hpp>
+#include <glm/gtx/quaternion.hpp>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <queue>
 #include <unordered_map>
 #include <variant>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 

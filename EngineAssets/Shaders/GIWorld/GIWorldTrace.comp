@@ -6,17 +6,16 @@
 
 #include "../Common/Common.glsl"
 #include "../GI/GIProbeStateData.glsl"
+#include "../GI/GIProbeGeometryTypes.glsl"
 #include "../GI/GIProbeUpdateCommon.glsl"
 #define GI_WORK_SET 1
 #define GI_WORK_BINDING 14
 #include "../GI/GIProbeWorkData.glsl"
-#define PUNCTUAL_SHADOW_CONSUMER_GI 1
 #ifdef GI_WORLD_ENABLED
 #include "../GIWorld/GIWorldQuery.glsl"
 #include "GIWorldScattering.glsl"
 #include "GIWorldScatterData.glsl"
 #endif
-#include "../Lights/LightsData.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(set = 1, binding = 0, std430) buffer hitPositionBuffer { float hitDistance[]; } hitPositionInfoBuffer;
@@ -24,11 +23,9 @@ layout(set = 1, binding = 1, std430) buffer hitNormalBuffer { f16vec4 hitNormal[
 layout(set = 1, binding = 2, std430) buffer rayRadianceBuffer { f16vec4 radiance[]; } rayRadiance;
 layout(set = 1, binding = 3, std430) buffer hitEmissionBuffer { f16vec4 emission[]; } hitEmission;
 layout(set = 1, binding = 4) uniform samplerCube environmentMap;
-layout(set = 1, binding = 8) uniform sampler2D shadowMap;
-layout(set = 1, binding = 9) uniform sampler2DShadow punctualShadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT];
 layout(set = 1, binding = 10, std430) buffer pbrDataBuffer { f16vec4 albedoRoughness[]; } pbrInfo;
-layout(set = 1, binding = 11) uniform sampler2D giVisibilityAtlas[GI_MAX_REGION_COUNT];
-layout(set = 1, binding = 12) uniform sampler2D giIrradianceAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 11) uniform sampler2DArray giVisibilityAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 12) uniform sampler2DArray giIrradianceAtlas[GI_MAX_REGION_COUNT];
 layout(set = 1, binding = 13, std430) readonly buffer ProbeStateBuffer
 {
     GIProbeState states[];
@@ -51,14 +48,16 @@ void main()
     if(activeIndex>=giProbeWork.header.x)return;
     uint localRay=rayLinear%rays;
     uvec4 work=giProbeWork.entries[activeIndex].scheduling;
+    if((work.w&(GI_WORK_REUSE_GEOMETRY|GI_WORK_DEFERRED))!=0u)return;
+    uint directionCount=GI_WorkRayCount(activeIndex);
+    if(localRay>=directionCount)return;
+    rayLinear=GI_WorkRayOffset(activeIndex)+localRay;
     ivec3 counts=ivec3(giDispatch.dispatchParams.xyz);
-    ivec3 coord=GI_WorkProbeCoordinate(work.x,counts);
     vec3 volumeSize=vec3(counts)*giDispatch.gridParams.xyz;
     vec3 volumeMin=giDispatch.regionParams.xyz-volumeSize*0.5;
     vec3 origin=GI_LayoutProbePosition(giProbeWork.header.z,work.x,counts,volumeMin,giDispatch.gridParams.xyz)+
         giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[work.x].relocationAndConfidence.xyz;
-    GIProbeRayDirectionContext context=GI_BuildProbeRayDirectionContext(coord,counts,rays,work.z);
-    bool fixedRay;vec3 direction=GI_ProbeRayDirectionPrepared(context,localRay,fixedRay);
+    vec3 direction=GI_ProbeRayDirection(localRay,directionCount);
     float previous=gwTable.w!=0u?hitPositionInfoBuffer.hitDistance[rayLinear]:-1.0;
     if(gwTable.w==0u)
     {
@@ -69,16 +68,17 @@ void main()
     }
     float limit=previous>=0?min(previous,giDispatch.traceParams.x):giDispatch.traceParams.x;
     // 体素精度来自区域查询配置，不随 Probe 密度或自适应叶尺寸变化。
-    uint scatterSeed=GI_HashCombine(GI_HashCombine(work.x,giProbeWork.header.z),GI_HashCombine(localRay,work.z));
-    bool scatterSelected=!fixedRay && (localRay-GI_FixedRayCount(rays))%GI_WORLD_SCATTER_GROUPS==work.z%GI_WORLD_SCATTER_GROUPS;
+    uint originSeed=GI_ProbeOriginSeed(origin);
+    uint scatterSeed=GI_HashCombine(originSeed,localRay);
+    bool scatterSelected=localRay%GI_WORLD_SCATTER_GROUPS==originSeed%GI_WORLD_SCATTER_GROUPS;
     float scatterDepth=scatterSelected?GIWorldScatterOpticalDepth(GI_Hash01(scatterSeed)):-1.0;
-    GIWorldHit hit=GIWorldTrace(origin,direction,0.0001,limit,!fixedRay,giDispatch.traceParams.y,scatterDepth);
-    gwScatterEvents[GIWorldScatterAddress(giProbeWork.header.z,rayLinear)]=hit.scattering;
+    GIWorldHit hit=GIWorldTrace(origin,direction,0.0001,limit,true,giDispatch.traceParams.y,scatterDepth);
+    gwScatterEvents[rayLinear]=hit.scattering;
     if(!hit.valid){hitPositionInfoBuffer.hitDistance[rayLinear]=GI_TraceFailureDistance(hit.failure);rayRadiance.radiance[rayLinear]=f16vec4(0);return;}
     if(hit.t<limit)
     {
         hitPositionInfoBuffer.hitDistance[rayLinear]=hit.t;
-        hitNormalInfoBuffer.hitNormal[rayLinear]=f16vec4(hit.backface?-hit.normal:hit.normal,hit.backface?-1:1);
+        hitNormalInfoBuffer.hitNormal[rayLinear]=f16vec4(hit.backface?-hit.normal:hit.normal,GI_ProbeHitFacing(hit.kind,hit.backface));
         pbrInfo.albedoRoughness[rayLinear]=f16vec4(hit.material);
         hitEmission.emission[rayLinear]=f16vec4(0);
     }

@@ -9,6 +9,8 @@
 #include <limits>
 #include <set>
 #include <new>
+#include <tuple>
+#include "../Util/VansProfiler.h"
 
 namespace Vans
 {
@@ -43,22 +45,73 @@ void Bounds(VansNavigationSourceRecord& record)
 		record.boundsMinimum=glm::min(record.boundsMinimum,p); record.boundsMaximum=glm::max(record.boundsMaximum,p);
 	}
 }
-bool Selected(const VansNavigationSourceRecord& source,const std::vector<VansNavigationSurfaceRecord>& surfaces,
-    const VansNavigationSettings& settings,bool runtimeOnly=false)
+// Capture-local acceleration only: references borrow the already frozen Surface
+// records and never survive this Capture or hide a next-frame authoring change.
+class SourceSelection
 {
-	for(const auto& record:surfaces)
-	{
-		const auto& s=record.surface;
-        const auto* map=FindNavigationMap(settings,s.mapId);
-        if(runtimeOnly && (!map || map->updateMode!=VansNavigationMapUpdateMode::Runtime)) continue;
-		if(!record.enabled || (!s.collisionLayers.empty() && std::find(s.collisionLayers.begin(),s.collisionLayers.end(),source.collisionLayer)==s.collisionLayers.end())) continue;
-		if(s.collection==VansNavigationCollection::Hierarchy && source.ownerId!=record.ownerId &&
-			std::find(source.ancestors.begin(),source.ancestors.end(),record.ownerId)==source.ancestors.end()) continue;
-		if(s.collection==VansNavigationCollection::ExplicitSources && !ReferencesNavigationSource(s,source.ownerId,source.id)) continue;
-		return true;
-	}
-	return false;
-}
+    struct Surface
+    {
+        const VansNavigationSurfaceRecord* record;
+        bool runtime;
+        std::vector<const VansNavigationSourceReference*> sources;
+    };
+    std::vector<Surface> m_Surfaces;
+public:
+    struct Selection { bool any=false; bool runtime=false; };
+    SourceSelection(const std::vector<VansNavigationSurfaceRecord>& surfaces,const VansNavigationSettings& settings)
+    {
+        VANS_PROFILE_SCOPE("Navigation::PrepareSourceSelection", Vans::ProfileCategory::RenderPrepare);
+        m_Surfaces.reserve(surfaces.size());
+        for(const auto& record:surfaces)
+        {
+            if(!record.enabled) continue;
+            const auto* map=FindNavigationMap(settings,record.surface.mapId);
+            Surface prepared{&record,map && map->updateMode==VansNavigationMapUpdateMode::Runtime,{}};
+            if(record.surface.collection==VansNavigationCollection::ExplicitSources)
+            {
+                prepared.sources.reserve(record.surface.sources.size());
+                for(const auto& source:record.surface.sources) prepared.sources.push_back(&source);
+                std::sort(prepared.sources.begin(),prepared.sources.end(),[](const auto* a,const auto* b)
+                { return std::tie(a->entityGuid,a->componentGuid)<std::tie(b->entityGuid,b->componentGuid); });
+            }
+            m_Surfaces.push_back(std::move(prepared));
+        }
+    }
+    // 显式源集合不需要为无关物理对象复制 GUID、祖先链与记录。这里只做保守 owner 预筛。
+    bool MaySelectImplicitOwner(const std::string& owner) const
+    {
+        for (const auto& prepared : m_Surfaces)
+        {
+            if (prepared.record->surface.collection != VansNavigationCollection::ExplicitSources)
+                return true;
+            const auto found = std::lower_bound(prepared.sources.begin(), prepared.sources.end(), owner,
+                [](const auto* reference, const std::string& candidate) { return reference->entityGuid < candidate; });
+            if (found != prepared.sources.end() && (*found)->entityGuid == owner) return true;
+        }
+        return false;
+    }
+    Selection Select(const VansNavigationSourceRecord& source,bool requireRuntime=false) const
+    {
+        Selection result;
+        for(const auto& prepared:m_Surfaces)
+        {
+            const auto& record=*prepared.record; const auto& s=record.surface;
+            if(!s.collisionLayers.empty() && std::find(s.collisionLayers.begin(),s.collisionLayers.end(),source.collisionLayer)==s.collisionLayers.end()) continue;
+            if(s.collection==VansNavigationCollection::Hierarchy && source.ownerId!=record.ownerId &&
+                std::find(source.ancestors.begin(),source.ancestors.end(),record.ownerId)==source.ancestors.end()) continue;
+            if(s.collection==VansNavigationCollection::ExplicitSources)
+            {
+                const auto it=std::lower_bound(prepared.sources.begin(),prepared.sources.end(),source,
+                    [](const auto* reference,const VansNavigationSourceRecord& candidate)
+                    { return std::tie(reference->entityGuid,reference->componentGuid)<std::tie(candidate.ownerId,candidate.id); });
+                if(it==prepared.sources.end() || (*it)->entityGuid!=source.ownerId || (*it)->componentGuid!=source.id) continue;
+            }
+            result.any=true; result.runtime=result.runtime || prepared.runtime;
+            if(!requireRuntime || result.runtime) break;
+        }
+        return result;
+    }
+};
 }
 bool VansRuntimeNavigationSources::Capture(const VansRuntimeWorld& runtime,const VansNavigationSettings& settings,
 	const VansNavigationCpuMeshAccess& meshes,const std::vector<VansNavigationSourceRecord>& environment,
@@ -66,6 +119,7 @@ bool VansRuntimeNavigationSources::Capture(const VansRuntimeWorld& runtime,const
 try
 {
 	VansNavigationSourceSnapshot snapshot;
+	VANS_PROFILE_SCOPE("Navigation::CaptureSources", Vans::ProfileCategory::RenderPrepare);
 	const auto& layers=VansEngine::VansCollisionLayerManager::Get();
 	for(int i=0;i<layers.GetLayerCount();++i) snapshot.collisionLayers.push_back(layers.GetLayerName(i));
 	const auto* surfaces=runtime.FindStorage<VansRuntimeNavigationSurfaceComponent>(VansRuntimeComponentType_NavigationSurface);
@@ -128,15 +182,27 @@ try
 	float tolerance=(std::numeric_limits<float>::max)();
 	for(const auto& map:settings.maps) tolerance=(std::min)(tolerance,map.cellSizeMeters*.25f);
 	std::set<std::uint64_t> activeCollisions;
+	std::vector<bool> selectedSources;
 	if(!snapshot.surfaces.empty())
 	{
 		const auto* sources=runtime.FindStorage<VansRuntimeNavigationSourceComponent>(VansRuntimeComponentType_NavigationSource);
-		std::map<std::uint64_t,VansEntityHandle> owners;
+		const SourceSelection selectionIndex(snapshot.surfaces,settings);
+		std::vector<VansEntityHandle> owners;
 		const auto ownerKey=[](VansEntityHandle h){return (static_cast<std::uint64_t>(h.generation)<<32)|h.index;};
-		if(physics) for(const auto& h:physics->Headers()) if(runtime.IsAlive(h.owner)) owners.emplace(ownerKey(h.owner),h.owner);
-		if(sources) for(const auto& h:sources->Headers()) if(runtime.IsAlive(h.owner)) owners.emplace(ownerKey(h.owner),h.owner);
+		{
+			VANS_PROFILE_SCOPE("Navigation::CollectSourceOwners", Vans::ProfileCategory::RenderPrepare);
+			owners.reserve((physics ? physics->Size() : 0) + (sources ? sources->Size() : 0));
+            if (physics) for (const auto& header : physics->Headers())
+                if (const auto* owner = runtime.Entities().Get(header.owner))
+                    if (selectionIndex.MaySelectImplicitOwner(owner->stableGuid)) owners.push_back(header.owner);
+			if(sources) for(const auto& h:sources->Headers()) if(runtime.IsAlive(h.owner)) owners.push_back(h.owner);
+			// Preserve the old map's generation/index order and deduplication.
+			std::sort(owners.begin(),owners.end(),[&](auto a,auto b){return ownerKey(a)<ownerKey(b);});
+			owners.erase(std::unique(owners.begin(),owners.end()),owners.end());
+		}
 		if(owners.size()+environment.size()>65536 || snapshot.modifiers.size()>4096)
 		{ error="Runtime Navigation source/Modifier capacity exceeded"; return false; }
+		selectedSources.reserve(owners.size()+environment.size());
         const auto sourceBudget=static_cast<std::uint64_t>(settings.maximumConcurrentBuildBytes)/2;
         std::uint64_t retainedBytes=snapshot.links.capacity()*sizeof(VansNavigationLinkRecord);
         for(const auto& record:snapshot.links)
@@ -152,7 +218,7 @@ try
         for(const auto& record:environment)
             if(record.heightfield && counted.insert(record.heightfield.get()).second) retainedBytes+=record.heightfield->samples.capacity()*sizeof(std::int16_t);
         if(retainedBytes>sourceBudget) { error="Runtime frozen Navigation sources exceed allocation budget"; m_Collisions.clear(); return false; }
-		for(const auto& [ignored,handle]:owners)
+		for(const auto handle:owners)
 		{
 			const auto* owner=runtime.Entities().Get(handle);
 			const auto sourceHandle=sources?sources->FindFirstOwnedBy(handle):VansComponentHandle{};
@@ -180,8 +246,10 @@ try
 				{ error="Runtime Navigation source hierarchy is unavailable or cyclic"; return false; }
 				record.ancestors.push_back(p->stableGuid); parent=p->parent;
 			}
-            const bool dynamicRuntime=record.hasExplicitSource && record.sourceEnabled && Selected(record,snapshot.surfaces,settings,true);
-			if(record.enabled && (record.isStatic || dynamicRuntime) && !record.isTrigger && Selected(record,snapshot.surfaces,settings) &&
+            const bool explicitEnabled=record.hasExplicitSource && record.sourceEnabled;
+            const auto selection=selectionIndex.Select(record,explicitEnabled && !record.isStatic);
+            const bool dynamicRuntime=explicitEnabled && selection.runtime;
+			if(record.enabled && (record.isStatic || dynamicRuntime) && !record.isTrigger && selection.any &&
 				!(source && record.sourceEnabled && source->mode==VansNavigationSourceMode::Exclude))
 			{
 				if(custom)
@@ -215,10 +283,12 @@ try
                     if(retainedBytes>sourceBudget) { error="Runtime frozen Navigation sources exceed aggregate allocation budget"; return false; }
 				}
 			}
+			selectedSources.push_back(selection.any);
 			snapshot.sources.push_back(std::move(record));
 		}
 		for(const auto& record:environment)
 		{
+			selectedSources.push_back(selectionIndex.Select(record).any);
 			snapshot.sources.push_back(record);
 		}
         if(retainedBytes>sourceBudget)
@@ -231,12 +301,13 @@ try
 		std::uint64_t hash=0; if(!ComputeNavigationSurfaceContributionHash(record,hash,error)) return false;
 		stamp.Add(record.id); stamp.Add(record.ownerId); stamp.Add(hash); stamp.Add(record.surface.navigationMeshGuid);
 	}
-	for(const auto& r:snapshot.sources)
+	for(std::size_t sourceIndex=0;sourceIndex<snapshot.sources.size();++sourceIndex)
 	{
+		const auto& r=snapshot.sources[sourceIndex];
         // 隐式动态物体不参与构建输入；显式声明始终保留观察和校验，
         // 包括 Baked 模式下不合法的动态源。
         if (!r.hasExplicitSource && (!r.enabled || r.isTrigger || !r.isStatic ||
-            !Selected(r, snapshot.surfaces, settings))) continue;
+            !selectedSources[sourceIndex])) continue;
 		stamp.Add(r.id); stamp.Add(r.ownerId); stamp.Add(r.ancestors); stamp.Add(r.kind); stamp.Add(r.enabled); stamp.Add(r.isStatic); stamp.Add(r.isTrigger);
 		stamp.Add(r.worldTransform); stamp.Add(r.boundsMinimum); stamp.Add(r.boundsMaximum); stamp.Add(r.collisionLayer); stamp.Add(r.area);
 		stamp.Add(r.hasExplicitSource); stamp.Add(r.sourceEnabled); stamp.Add(r.source.mode); stamp.Add(r.source.area); stamp.Add(r.source.cpuMeshGuid); stamp.Add(r.geometryError);

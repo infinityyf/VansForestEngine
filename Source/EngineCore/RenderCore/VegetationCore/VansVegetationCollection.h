@@ -1,6 +1,6 @@
 #pragma once
 #include "../../PcgCore/VansPcgBatchPlan.h"
-#include "../VansRenderBounds.h"
+#include "../GeometryCore/VansRenderBoundsIndex.h"
 #include "VansGrassWorkset.h"
 #include <functional>
 #include <glm/mat4x4.hpp>
@@ -15,6 +15,7 @@ namespace VansGraphics
 class VansScene;
 class VansVKDevice;
 class VansVegetationSystem;
+struct VansWorldShadowInput;
 struct GIVoxelSource;
 class VansVegetationCollection
 {
@@ -23,7 +24,7 @@ public:
         std::string& error);
     // 树按树种全局驻留并分 LOD 绘制；草仍按区块距离驻留。
     bool UpdateResidency(VansScene& scene, VansVKDevice& resourceDevice,
-        float cameraX, float cameraZ, const glm::mat4& worldToClip, uint32_t frameSlot, std::string& error);
+        const glm::vec3& cameraPosition, const glm::mat4& worldToClip, uint32_t frameSlot, std::string& error);
     using TreeBatchKey=std::pair<std::shared_ptr<const Vans::VansPlantTypeAsset>,std::string>;
     using CellSources=std::map<Vans::VansPcgBatchKey,std::shared_ptr<const Vans::VansPcgBatchSource>>;
     using TreeSources=std::map<TreeBatchKey,std::shared_ptr<const Vans::VansPcgBatchSource>>;
@@ -32,10 +33,9 @@ public:
     void ForEach(const std::function<void(VansVegetationSystem&)>& visit) const;
     // 草按物种/变体派发和绘制；工作表只含相关 cell，待复制池也需录制。
     void ForEachViewRelevant(const std::function<void(VansVegetationSystem&)>& visit) const;
-    // PCG 是通用体素来源之一；整株模型不受绘制裁剪影响，草只接收 GI。
+    // Only the near static tree domain contributes geometry; grass and distant planes receive GI.
     void CollectGIVoxelSources(VansScene& scene, std::vector<GIVoxelSource>& sources) const;
-    // 资源流送完成后重试此前暂时不可用的树来源；不触发整场 GI 重建。
-    void RetryUnavailableGIVoxelSources(VansScene& scene);
+    void CollectWorldShadowInput(VansWorldShadowInput& input) const;
     std::size_t BatchCount() const { return m_GrassPools.size()+m_TreeBatches.size(); }
     std::string LastUpdateError() const { std::lock_guard<std::mutex> lock(m_StatusMutex);return m_LastUpdateError; }
 private:
@@ -51,9 +51,8 @@ private:
         std::shared_ptr<const Vans::VansPcgBatchSource> source;
         Vans::VansPcgBounds roots;
         VansRenderAABB worldBounds;
-        float cellSize = 0;
+        float exitDistance = 0;
         bool resident = false;
-        bool active = false;
         bool viewRelevant = false;
     };
     struct GrassPool
@@ -68,11 +67,33 @@ private:
     using GrassPageKey = std::pair<Vans::VansPcgBatchKey,uint32_t>;
     using GrassPools = std::map<GrassPoolKey, GrassPool>;
     struct GrassPoolBuild;
-    GrassPoolBuild BuildGrassPools(VansScene& scene, VansVKDevice& resourceDevice, const GrassCells& cells) const;
+    GrassPoolBuild BuildGrassPools(VansScene& scene, VansVKDevice& resourceDevice,
+        const std::vector<GrassCell*>& indexedCells, const std::vector<std::uint32_t>& residentCells) const;
     GrassCells m_GrassCells;
+    // Indexed pointers refer to the current map. PCG publication replaces both together.
+    VansRenderBoundsIndex m_GrassBoundsIndex;
+    std::vector<GrassCell*> m_IndexedGrassCells;
+    std::vector<std::uint32_t> m_ResidentGrassCells;
+    float m_MaximumGrassCullDistance = 0;
     GrassPools m_GrassPools;
     CellSources m_TreeCells;
-    mutable std::set<Vans::VansPcgBatchKey> m_GIUnavailableTreeCells;
+    struct TreeGiCell
+    {
+        std::shared_ptr<const Vans::VansPcgBatchSource> source;
+        Vans::VansPcgBounds roots;
+        float distance=0;
+    };
+    std::vector<TreeGiCell> m_TreeGiCells;
+    struct GiMembership
+    {
+        std::shared_ptr<const Vans::VansPcgBatchSource> source;
+        std::vector<uint64_t> ids;
+    };
+    mutable std::map<Vans::VansPcgBatchKey,GiMembership> m_GIPublishedTreeCells;
+    std::optional<glm::vec3> m_GICameraPosition;
+    std::optional<glm::vec3> m_GIRefreshedCamera;
+    mutable bool m_GIRefreshNeeded=true;
+    void RefreshGIVoxelSources(VansScene& scene);
     std::set<std::string> m_GIPendingRemovedSources;
     std::map<TreeBatchKey,Batch> m_TreeBatches;
     bool m_HasView = false;

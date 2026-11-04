@@ -1,4 +1,7 @@
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "VansTerrainWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/ITerrainEditorAPI.h"
 #include "../../EngineAPILayer/Public/IRenderEditorAPI.h"
@@ -129,7 +132,7 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			Pattern::Crater,
 			Pattern::Rocky
 		};
-		ImGui::SeparatorText("Brush");
+		VansEditorWidgets::GroupHeader("Brush");
 		if (ImGui::BeginCombo("Pattern", BrushPatternName(brush.pattern)))
 		{
 			for (const Pattern pattern : patterns)
@@ -144,10 +147,10 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			}
 			ImGui::EndCombo();
 		}
-		if (ImGui::DragFloat("Radius", &brush.radius, 0.25f, 0.25f,
-			std::max(1.0f, currentSettings.terrainSize * 0.25f), "%.2f m")) configureBrush();
-		if (ImGui::SliderFloat("Strength", &brush.strength, 0.001f, 1.0f, "%.3f")) configureBrush();
-		if (ImGui::SliderFloat("Hardness", &brush.hardness, 0.0f, 1.0f, "%.2f")) configureBrush();
+		if (VansGraphics::VansEditorWidgets::PropertyRow("Radius", [&] { return ImGui::DragFloat("Radius", &brush.radius, 0.25f, 0.25f,
+			std::max(1.0f, currentSettings.terrainSize * 0.25f), "%.2f m"); })) configureBrush();
+		if (VansGraphics::VansEditorWidgets::PropertyRow("Strength", [&] { return ImGui::SliderFloat("Strength", &brush.strength, 0.001f, 1.0f, "%.3f"); })) configureBrush();
+		if (VansGraphics::VansEditorWidgets::PropertyRow("Hardness", [&] { return ImGui::SliderFloat("Hardness", &brush.hardness, 0.0f, 1.0f, "%.2f"); })) configureBrush();
 		if (ImGui::SliderAngle("Rotation", &brush.rotationRadians, -180.0f, 180.0f, "%.0f deg"))
 			configureBrush();
 	};
@@ -187,7 +190,7 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 	if (!m_StatusMessage.empty())
 		ImGui::TextWrapped("%s", m_StatusMessage.c_str());
 	ImGui::TextDisabled("Ctrl+Z / Ctrl+Y undo or redo one completed terrain stroke.");
-	ImGui::Separator();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 
     if (ImGui::BeginTabBar("TerrainTabs"))
     {
@@ -213,7 +216,7 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			}
 			drawBrushControls();
 			if (brush.tool == Vans::EditorAPI::TerrainBrushTool::Flatten &&
-				ImGui::SliderFloat("Target Height", &brush.flattenHeight, 0.0f, 1.0f, "%.3f"))
+				VansGraphics::VansEditorWidgets::PropertyRow("Target Height", [&] { return ImGui::SliderFloat("Target Height", &brush.flattenHeight, 0.0f, 1.0f, "%.3f"); }))
 				configureBrush();
 			ImGui::TextDisabled("LMB sculpts. Hold Shift to invert Raise/Lower.");
 			ImGui::EndDisabled();
@@ -238,7 +241,7 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 					if (configureBrush()) m_LastPaintTool = brush.tool;
 				}
 			}
-			ImGui::SeparatorText("Layer");
+			VansEditorWidgets::GroupHeader("Layer");
 			for (const auto& layer : terrain.layers)
 			{
 				const std::string label = std::to_string(layer.index + 1u) + ". " + layer.name +
@@ -266,29 +269,29 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 				ImGui::SameLine();
 				ImGui::TextDisabled("%s.%c  %s", mapName, channel, layer.id.c_str());
 			}
-			ImGui::SeparatorText("Wet Surface");
+			VansEditorWidgets::GroupHeader("Wet Surface");
 			ImGui::TextDisabled("Wet film changes albedo/roughness only. Accumulated water is a separate water-layer response.");
 			ImGui::BeginDisabled(!terrain.editable);
-			ImGui::SliderFloat("Wet albedo scale", &m_SettingsDraft.wetAlbedoScale, 0.0f, 1.0f, "%.2f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Wet albedo scale", [&] { return ImGui::SliderFloat("Wet albedo scale", &m_SettingsDraft.wetAlbedoScale, 0.0f, 1.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
 			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Linear-space color multiplier at full wetness.");
-			ImGui::SliderFloat("Wet roughness", &m_SettingsDraft.wetRoughness, 0.0f, 1.0f, "%.2f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Wet roughness", [&] { return ImGui::SliderFloat("Wet roughness", &m_SettingsDraft.wetRoughness, 0.0f, 1.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
 			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Maximum target roughness. Already smoother layers remain unchanged.");
-			ImGui::SeparatorText("Puddle Depth Field");
-			ImGui::DragFloat("Noise scale", &m_SettingsDraft.puddleNoiseScaleMeters, 0.25f, 0.25f, 256.0f, "%.2f m");
+			VansEditorWidgets::GroupHeader("Puddle Depth Field");
+			VansGraphics::VansEditorWidgets::PropertyRow("Noise scale", [&] { return ImGui::DragFloat("Noise scale", &m_SettingsDraft.puddleNoiseScaleMeters, 0.25f, 0.25f, 256.0f, "%.2f m"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			ImGui::SliderFloat("Noise detail scale", &m_SettingsDraft.puddleNoiseDetailScale, 1.01f, 8.0f, "%.2f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Noise detail scale", [&] { return ImGui::SliderFloat("Noise detail scale", &m_SettingsDraft.puddleNoiseDetailScale, 1.01f, 8.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			ImGui::SliderFloat("Puddle coverage threshold", &m_SettingsDraft.puddleNoiseThreshold, 0.0f, 1.0f, "%.2f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Puddle coverage threshold", [&] { return ImGui::SliderFloat("Puddle coverage threshold", &m_SettingsDraft.puddleNoiseThreshold, 0.0f, 1.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
 			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Lower values expose more of the Noise field as puddle area; higher values expose less.");
-			ImGui::SliderFloat("Puddle softness", &m_SettingsDraft.puddleNoiseSoftness, 0.001f, 0.5f, "%.3f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Puddle softness", [&] { return ImGui::SliderFloat("Puddle softness", &m_SettingsDraft.puddleNoiseSoftness, 0.001f, 0.5f, "%.3f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
 			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Width of the continuous basin-depth transition; flood level grows and shrinks through this gradient.");
-			ImGui::SliderFloat("Puddle strength", &m_SettingsDraft.puddleNoiseStrength, 0.0f, 1.0f, "%.2f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Puddle strength", [&] { return ImGui::SliderFloat("Puddle strength", &m_SettingsDraft.puddleNoiseStrength, 0.0f, 1.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			ImGui::DragFloat("Noise seed", &m_SettingsDraft.puddleNoiseSeed, 1.0f, -65536.0f, 65536.0f, "%.0f");
+			VansGraphics::VansEditorWidgets::PropertyRow("Noise seed", [&] { return ImGui::DragFloat("Noise seed", &m_SettingsDraft.puddleNoiseSeed, 1.0f, -65536.0f, 65536.0f, "%.0f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
 			ImGui::EndDisabled();
 			ImGui::EndTabItem();
@@ -299,54 +302,58 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			ImGui::BeginDisabled(!terrain.editable);
             if (ImGui::Checkbox("Enable Tessellation", &m_SettingsDraft.tessellationEnabled))
 				applySettings();
-            ImGui::Separator();
+            VansGraphics::VansEditorWidgets::TaskSpacing();
 
             if (m_SettingsDraft.tessellationEnabled)
-                ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "Tessellation ACTIVE");
+                ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Success), "Tessellation ACTIVE");
             else
-                ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "Tessellation OFF (using VS path)");
-            ImGui::Separator();
+                ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Warning), "Tessellation OFF (using VS path)");
+            VansGraphics::VansEditorWidgets::TaskSpacing();
 
-            ImGui::DragFloat("Tess Distance (m)", &m_SettingsDraft.tessellationDistance, 1.0f, 1.0f, 2000.0f, "%.0f");
+            VansGraphics::VansEditorWidgets::PropertyRow("Tess Distance (m)", [&] { return ImGui::DragFloat("Tess Distance (m)", &m_SettingsDraft.tessellationDistance, 1.0f, 1.0f, 2000.0f, "%.0f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Patches within this distance use GPU tessellation. Beyond: VS-only path.");
 
-            ImGui::SliderFloat("Max Tess Level", &m_SettingsDraft.maxTessellationLevel, 1.0f, 64.0f, "%.0f");
+            VansGraphics::VansEditorWidgets::PropertyRow("Max Tess Level", [&] { return ImGui::SliderFloat("Max Tess Level", &m_SettingsDraft.maxTessellationLevel, 1.0f, 64.0f, "%.0f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Maximum triangle subdivision level. Higher = more detail but more GPU cost.");
 
-            ImGui::DragFloat("Target Edge Pixels", &m_SettingsDraft.tessellationTargetPixels, 0.5f, 2.0f, 64.0f, "%.1f");
+            VansGraphics::VansEditorWidgets::PropertyRow("Target Edge Pixels", [&] { return ImGui::DragFloat("Target Edge Pixels", &m_SettingsDraft.tessellationTargetPixels, 0.5f, 2.0f, 64.0f, "%.1f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Target screen-space length per tessellated edge. Lower values add detail and GPU cost.");
 
-            ImGui::Separator();
-            ImGui::TextColored(ImVec4(0.5f, 0.8f, 1.0f, 1.0f), "Material Height Detail");
+            VansGraphics::VansEditorWidgets::TaskSpacing();
+            ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "Material Height Detail");
 
             if (ImGui::Checkbox("Enable Height Detail", &m_SettingsDraft.heightDetailEnabled))
 				applySettings();
 
             if (m_SettingsDraft.heightDetailEnabled)
             {
-                ImGui::DragFloat("Strength (m)", &m_SettingsDraft.heightDetailStrength, 0.001f, 0.0f, 0.5f, "%.3f");
+                VansGraphics::VansEditorWidgets::PropertyRow("Strength (m)", [&] { return ImGui::DragFloat("Strength (m)", &m_SettingsDraft.heightDetailStrength, 0.001f, 0.0f, 0.5f, "%.3f"); });
 				if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mask-map height displacement in world meters. 0.03 = up to 3cm. Only active on tessellated terrain.");
 
-                ImGui::SliderFloat("Fade Start", &m_SettingsDraft.heightDetailFadeStart, 0.0f, 1.0f, "%.2f");
+                VansGraphics::VansEditorWidgets::PropertyRow("Fade Start", [&] { return ImGui::SliderFloat("Fade Start", &m_SettingsDraft.heightDetailFadeStart, 0.0f, 1.0f, "%.2f"); });
 				if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Distance ratio where height detail begins fading out. 0.7 = fade starts at 70%% of tess distance.");
             }
 
-            ImGui::Separator();
+            VansGraphics::VansEditorWidgets::TaskSpacing();
+            VansGraphics::VansEditorWidgets::PropertyRow("Material AO Floor", [&] { return ImGui::SliderFloat("Material AO Floor", &m_SettingsDraft.ambientOcclusionFloor, 0.0f, 1.0f, "%.2f"); });
+            if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Minimum material ambient visibility. GTAO contact occlusion remains active.");
+            VansGraphics::VansEditorWidgets::TaskSpacing();
             ImGui::Text("Terrain Size: %.0f m", m_SettingsDraft.terrainSize);
-            ImGui::DragFloat("Finest LOD Distance", &m_SettingsDraft.lodBaseDistance, 1.0f, 1.0f, 4096.0f, "%.0f m");
+            VansGraphics::VansEditorWidgets::PropertyRow("Finest LOD Distance", [&] { return ImGui::DragFloat("Finest LOD Distance", &m_SettingsDraft.lodBaseDistance, 1.0f, 1.0f, 4096.0f, "%.0f m"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Outer distance of the finest regular-grid LOD.");
 
-            ImGui::DragFloat("LOD Range Ratio", &m_SettingsDraft.lodRangeRatio, 0.1f, 2.0f, 8.0f, "%.1f");
+            VansGraphics::VansEditorWidgets::PropertyRow("LOD Range Ratio", [&] { return ImGui::DragFloat("LOD Range Ratio", &m_SettingsDraft.lodRangeRatio, 0.1f, 2.0f, 8.0f, "%.1f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Distance growth between adjacent CDLOD levels. Values below 2 cannot maintain a balanced quadtree.");
 
-            ImGui::SliderFloat("Morph Start Ratio", &m_SettingsDraft.morphStartRatio, 0.05f, 0.95f, "%.2f");
+            VansGraphics::VansEditorWidgets::PropertyRow("Morph Start Ratio", [&] { return ImGui::SliderFloat("Morph Start Ratio", &m_SettingsDraft.morphStartRatio, 0.05f, 0.95f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fraction of each LOD range where geometry starts morphing to the next coarser surface.");
 			ImGui::EndDisabled();
@@ -356,14 +363,14 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
         ImGui::EndTabBar();
     }
 
-    if (ImGui::CollapsingHeader("Runtime Interaction"))
+    if (VansEditorWidgets::SectionHeader("Runtime Interaction"))
     {
         bool apply=ImGui::Checkbox("Enable Interaction",&m_InteractionDraft.enabled);
         if (ImGui::Checkbox("Camera-centered Pixel Snapping",&m_InteractionDraft.window.cameraCentered)) m_InteractionDraftDirty=true;
-        if (ImGui::DragFloat2("World Minimum XZ",&m_InteractionDraft.window.worldRect.x,0.1f)) m_InteractionDraftDirty=true;
-        if (ImGui::DragFloat2("World Range XZ (m)",&m_InteractionDraft.window.worldRect.z,0.1f,0.001f,10000)) m_InteractionDraftDirty=true;
+        if (VansGraphics::VansEditorWidgets::PropertyRow("World Minimum XZ", [&] { return ImGui::DragFloat2("World Minimum XZ",&m_InteractionDraft.window.worldRect.x,0.1f); })) m_InteractionDraftDirty=true;
+        if (VansGraphics::VansEditorWidgets::PropertyRow("World Range XZ (m)", [&] { return ImGui::DragFloat2("World Range XZ (m)",&m_InteractionDraft.window.worldRect.z,0.1f,0.001f,10000); })) m_InteractionDraftDirty=true;
         int resolution[2]={static_cast<int>(m_InteractionDraft.window.resolution.x),static_cast<int>(m_InteractionDraft.window.resolution.y)};
-        if (ImGui::InputInt2("Window Resolution",resolution))
+        if (VansGraphics::VansEditorWidgets::PropertyRow("Window Resolution", [&] { return ImGui::InputInt2("Window Resolution",resolution); }))
         {
             m_InteractionDraftDirty=true;
             for (int i=0;i<2;++i) m_InteractionDraft.window.resolution[i]=static_cast<unsigned>(std::max(resolution[i],0));
@@ -391,11 +398,11 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
         texture("Albedo RT",m_InteractionDraft.albedo);
         texture("World Normal RT",m_InteractionDraft.normal);
         texture("Height RT",m_InteractionDraft.height);
-        if (ImGui::SliderFloat("Albedo Strength",&m_InteractionDraft.albedoStrength,0,1)) m_InteractionDraftDirty=true;
-        if (ImGui::SliderFloat("Normal Strength",&m_InteractionDraft.normalStrength,0,1)) m_InteractionDraftDirty=true;
-        if (ImGui::DragFloat4("Height Channel Weights",&m_InteractionDraft.heightWeights.x,0.01f)) m_InteractionDraftDirty=true;
-        if (ImGui::DragFloat("Displacement Bound (m)",&m_InteractionDraft.maxDisplacementMeters,0.001f,0,10)) m_InteractionDraftDirty=true;
-        if (ImGui::DragFloat("Window Edge Fade (m)",&m_InteractionDraft.edgeFadeMeters,0.01f,0,100)) m_InteractionDraftDirty=true;
+        if (VansGraphics::VansEditorWidgets::PropertyRow("Albedo Strength", [&] { return ImGui::SliderFloat("Albedo Strength",&m_InteractionDraft.albedoStrength,0,1); })) m_InteractionDraftDirty=true;
+        if (VansGraphics::VansEditorWidgets::PropertyRow("Normal Strength", [&] { return ImGui::SliderFloat("Normal Strength",&m_InteractionDraft.normalStrength,0,1); })) m_InteractionDraftDirty=true;
+        if (VansGraphics::VansEditorWidgets::PropertyRow("Height Channel Weights", [&] { return ImGui::DragFloat4("Height Channel Weights",&m_InteractionDraft.heightWeights.x,0.01f); })) m_InteractionDraftDirty=true;
+        if (VansGraphics::VansEditorWidgets::PropertyRow("Displacement Bound (m)", [&] { return ImGui::DragFloat("Displacement Bound (m)",&m_InteractionDraft.maxDisplacementMeters,0.001f,0,10); })) m_InteractionDraftDirty=true;
+        if (VansGraphics::VansEditorWidgets::PropertyRow("Window Edge Fade (m)", [&] { return ImGui::DragFloat("Window Edge Fade (m)",&m_InteractionDraft.edgeFadeMeters,0.01f,0,100); })) m_InteractionDraftDirty=true;
         apply=ImGui::Button("Apply Interaction") || apply;
         if (apply)
         {

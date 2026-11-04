@@ -17,8 +17,7 @@ namespace VansGraphics
 	enum class VansSceneContentBuildFailure
 	{
 		None,
-		ProjectionFailed,
-        MaterialBuildFailed,
+		MaterialBuildFailed,
 		ObjectBuildFailed,
 		ConfiguredRenderNodeBuildFailed,
 		ProjectCameraSettingsFailed,
@@ -40,13 +39,6 @@ namespace VansGraphics
 	class VansSceneContentBuildExecutor
 	{
 	public:
-		static VansSceneContentBuildResult BuildFromDocument(
-			VansScene& scene,
-			const Vans::VansSerializedValue& sceneDocument,
-			const std::filesystem::path& sceneSourcePath,
-			VansVKDevice& device);
-
-	private:
 		static VansSceneContentBuildResult BuildFromPlan(
 			VansScene& scene,
 			VkDevice& nativeDevice,
@@ -55,6 +47,7 @@ namespace VansGraphics
 			const std::filesystem::path& sceneSourcePath,
 			const std::string& projectRoot);
 
+	private:
 		static void ApplyPostProcessSettings(
 			VansMaterialManager& materialManager,
 			const std::optional<Vans::VansScenePostProcessSettingsConfig>& config);
@@ -67,7 +60,5 @@ namespace VansGraphics
 		static void ApplyGISettings(
 			VansScene& scene,
 			const std::optional<Vans::VansSceneGISettingsConfig>& config);
-		static std::string ResolveProjectRootFromScenePath(
-			const std::filesystem::path& sceneSourcePath);
 	};
 }

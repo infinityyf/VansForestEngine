@@ -25,8 +25,10 @@ layout(location=2) out vec4 outGBuffer1;
 layout(location=3) out vec4 outGBuffer2;
 layout(location=4) out vec2 outMotionVector;
 
+layout(location=5) out float outTreeLocalVisibility;
 void main()
 {
+    outTreeLocalVisibility=1.0;
     vec4 color=texture(grassAlbedo,frag_uv,MaterialMipBias);
     // 导数在 discard 之前计算，保持 helper invocation 的切线和高光抗锯齿有效。
     vec3 dpdx=dFdx(position_world),dpdy=dFdy(position_world);

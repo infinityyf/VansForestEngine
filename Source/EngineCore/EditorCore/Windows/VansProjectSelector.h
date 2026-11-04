@@ -33,7 +33,7 @@ enum class ProjectSelectorResult
 class VansProjectSelector
 {
 public:
-	VansProjectSelector();
+	VansProjectSelector() = default;
 
 	/// Render the full-screen project selector overlay.
 	/// Call each frame while no project is loaded.
@@ -72,7 +72,6 @@ private:
 	char  m_BufBrowsePath[512]  = {};
 	char  m_BufNewName[256]     = {};
 	char  m_BufNewLocation[512] = {};
-	int   m_ActiveTab           = 0;   // 0 = Open, 1 = Create
 };
 
 } // namespace Vans

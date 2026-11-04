@@ -302,6 +302,7 @@ struct VansResolvedCameraView
 	VansCameraViewId view;
 	VansCameraViewSnapshot snapshot;
 	std::vector<VansCameraContributionHandle> appliedContributions;
+    VansCameraContributionOwner exclusiveShotOwner;
 };
 
 class VansCameraRuntime

@@ -31,13 +31,6 @@ namespace Vans
         bool wasDown     = false;   // Held last frame
     };
 
-    // Action binding: map a human-readable name to a key
-    struct InputAction
-    {
-        std::string name;
-        int         keyCode;        // GLFW key code
-    };
-
     // Axis binding: map a name to positive/negative keys
     struct InputAxis
     {

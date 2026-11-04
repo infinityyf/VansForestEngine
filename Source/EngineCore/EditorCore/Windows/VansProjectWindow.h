@@ -1,5 +1,6 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/AssetAuthoringDTOs.h"
 
 #include <filesystem>
 #include <string>

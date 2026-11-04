@@ -4,6 +4,7 @@
 #include "../VansAnimationController.h"
 #include "../VansAnimationNode.h"
 #include "../Procedural/VansAnimationRig.h"
+#include "../VansPoseMath.h"
 
 namespace VansGraphics
 {
@@ -23,6 +24,7 @@ VansSkeletonInstanceHandle VansSkeletonAnchorRegistry::RegisterInstance(
 	}
 	Slot& slot = m_Slots[index];
 	slot.animationNode = &animationNode;
+	++m_MembershipRevision;
 	return { static_cast<std::uint64_t>(index) + 1u, slot.generation };
 }
 
@@ -38,6 +40,7 @@ bool VansSkeletonAnchorRegistry::UnregisterInstance(VansSkeletonInstanceHandle h
 	if (++slot.generation == 0)
 		++slot.generation;
 	m_FreeSlots.push(index);
+	++m_MembershipRevision;
 	return true;
 }
 
@@ -76,9 +79,9 @@ bool VansSkeletonAnchorRegistry::ResolveModelSpaceTransform(
 	glm::mat4 local(1.0f);
 	if (handle.kind == Vans::VansTransformAnchorKind::Bone)
 	{
-		const auto bone = pose.skeleton->boneGuidToIndex.find(handle.anchorGuid);
-		if (bone == pose.skeleton->boneGuidToIndex.end()) return false;
-		boneIndex = bone->second;
+		boneIndex = pose.skeleton->FindBoneIndex(handle.anchorGuid);
+		if (boneIndex < 0 || std::size_t(boneIndex) >= pose.skeleton->bones.size() ||
+			pose.skeleton->bones[boneIndex].guid != handle.anchorGuid) return false;
 	}
 	else
 	{
@@ -105,7 +108,37 @@ VansAnimationNode* VansSkeletonAnchorRegistry::FindAnimationNode(const Vans::Van
 
 void VansSkeletonAnchorRegistry::Clear()
 {
+	++m_MembershipRevision;
 	m_Slots.clear();
 	m_FreeSlots = {};
+}
+
+bool VansSkeletonAnchorRegistry::ResolveReferenceModelSpaceTransform(
+    const Vans::VansTransformAnchorHandle& handle, glm::mat4& output, std::string& error) const
+{
+    error.clear();
+    const auto* node = FindAnimationNode(handle);
+    if (!node) { error = "Reference anchor skeleton instance is unavailable"; return false; }
+    const auto& skeleton = node->GetSkeleton();
+    std::vector<glm::mat4> globals;
+    if (!VansPoseMath::BuildReferenceModelTransforms(skeleton, globals, &error)) return false;
+    int index = -1;
+    glm::mat4 local(1);
+    if (handle.kind == Vans::VansTransformAnchorKind::Bone)
+    {
+        index=skeleton.FindBoneIndex(handle.anchorGuid);
+        if(index>=0 && (std::size_t(index)>=skeleton.bones.size() || skeleton.bones[index].guid!=handle.anchorGuid))index=-1;
+    }
+    else
+    {
+        const auto* controller = node->GetController();
+        const auto* rig = controller ? controller->GetAnimationRig() : nullptr;
+        const int socket = rig ? rig->FindSocketByGuid(handle.anchorGuid) : -1;
+        if (socket >= 0) { index = rig->sockets[socket].boneIndex; local = rig->sockets[socket].localTransform; }
+    }
+    if (index < 0 || std::size_t(index) >= globals.size())
+    { error = "Reference anchor GUID does not exist in the selected skeleton/rig"; return false; }
+    output = globals[index] * local;
+    return true;
 }
 }

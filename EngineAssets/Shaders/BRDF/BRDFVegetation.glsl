@@ -103,10 +103,10 @@ void CalculateDirectLight_Vegetation(BRDFData brdfData, VegetationParams veg,
     {
         uint i = tileLightIndices[tile.pointOffset + k];
         PointLightData pointLight = GetPointLight(int(i));
-        pointLight.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdfData.positionWS);
         vec3 lightDirection = pointLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
         if (distance > pointLight.radius) continue;
+        pointLight.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdfData.positionWS);
 
         lightDirection /= distance;
         float attenuation = 1.0 - (distance / pointLight.radius);
@@ -133,7 +133,6 @@ void CalculateDirectLight_Vegetation(BRDFData brdfData, VegetationParams veg,
     {
         uint i = tileLightIndices[tile.spotOffset + k];
         SpotLightData spotLight = GetSpotLight(int(i));
-        spotLight.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdfData.positionWS);
         vec3 lightDirection = spotLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
         if (distance > spotLight.radius) continue;
@@ -144,6 +143,7 @@ void CalculateDirectLight_Vegetation(BRDFData brdfData, VegetationParams veg,
 
         float coneAngle = dot(normalize(spotLight.direction.xyz), normalize(lightDirection));
         if (coneAngle < cos(spotLight.outerConeAngle)) continue;
+        spotLight.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdfData.positionWS);
 
         float innerConeAngle = cos(spotLight.innerConeAngle);
         float outerConeAngle = cos(spotLight.outerConeAngle);

@@ -734,6 +734,25 @@ bool DecodeEnvironment(
 	return true;
 }
 
+bool DecodeWind(const VansSerializedValue& sceneSettings, VansWindSettings& config, std::string& error)
+{
+    const auto* weather = FindObjectField(sceneSettings, "weather");
+    if (!weather) return true;
+    const VansSerializedValue* wind = nullptr;
+    const char* path = "/settings/weather/wind";
+    if (!RequireObjectField(*weather, "wind", "/settings/weather", wind, error) ||
+        !RequireFloatField(*wind, "directionX", path, config.directionX, error) ||
+        !RequireFloatField(*wind, "directionZ", path, config.directionZ, error) ||
+        !RequireFloatField(*wind, "speedMetersPerSecond", path, config.speedMetersPerSecond, error) ||
+        !RequireFloatField(*wind, "turbulenceIntensity", path, config.turbulenceIntensity, error) ||
+        !RequireFloatField(*wind, "turbulenceLengthMeters", path, config.turbulenceLengthMeters, error)) return false;
+    for (const auto& field : wind->objectFields)
+        if (field.first != "directionX" && field.first != "directionZ" && field.first != "speedMetersPerSecond" &&
+            field.first != "turbulenceIntensity" && field.first != "turbulenceLengthMeters")
+        { error = std::string(path) + "/" + field.first + " is unknown"; return false; }
+    return ValidateWindSettings(config, error);
+}
+
 bool DecodeRain(
 	const VansSerializedValue& sceneSettings,
 	VansRainSettings& config,
@@ -764,12 +783,6 @@ bool DecodeRain(
 			config.puddleFillHalfLifeSeconds, error) ||
 		!RequireFloatField(*rain, "puddleDrainHalfLifeSeconds", path,
 			config.puddleDrainHalfLifeSeconds, error) ||
-		!RequireFloatField(*rain, "windDirectionX", path,
-			config.windDirectionX, error) ||
-		!RequireFloatField(*rain, "windDirectionZ", path,
-			config.windDirectionZ, error) ||
-		!RequireFloatField(*rain, "windSpeedMetersPerSecond", path,
-			config.windSpeedMetersPerSecond, error) ||
 		!RequireFloatField(*rain, "fallSpeedMetersPerSecond", path,
 			config.fallSpeedMetersPerSecond, error) ||
 		!RequireFloatField(*rain, "maximumVisibleDistanceMeters", path,
@@ -786,6 +799,11 @@ bool DecodeRain(
 		return false;
 	}
 
+	for (const auto* removed : {"windDirectionX", "windDirectionZ", "windSpeedMetersPerSecond"})
+    {
+        if (FindObjectField(*rain, removed))
+        { error = std::string(path) + "/" + removed + " was removed; configure weather/wind"; return false; }
+    }
 	std::string validationError;
 	if (!ValidateRainSettings(config, validationError))
 	{
@@ -889,10 +907,15 @@ std::optional<VansSceneGISettingsConfig> DecodeGISettings(const VansSerializedVa
 			error = "GI placement.enabled is not supported; configure mode on each region";
 			return std::nullopt;
 		}
+		if (FindObjectField(*placement, "maxProbeCount"))
+		{
+			error = "GI placement.maxProbeCount is not supported; configure minProbeSpacing for spatial precision";
+			return std::nullopt;
+		}
 		config.placement.minProbeSpacing = ReadOptionalFloatField(*placement, "minProbeSpacing");
 		config.placement.maxProbeSpacing = ReadOptionalFloatField(*placement, "maxProbeSpacing");
 		config.placement.parentProbeMaxSize = ReadOptionalFloatField(*placement, "parentProbeMaxSize");
-		config.placement.maxProbeCount = ReadOptionalUIntField(*placement, "maxProbeCount");
+		config.placement.residentAtlasMiB = ReadOptionalUIntField(*placement, "residentAtlasMiB");
 		config.placement.maxProbeUpdatesPerFrame = ReadOptionalUIntField(*placement, "maxProbeUpdatesPerFrame");
 		config.placement.maxRaysPerFrame = ReadOptionalUIntField(*placement, "maxRaysPerFrame");
 	}
@@ -931,8 +954,6 @@ std::optional<VansSceneGISettingsConfig> DecodeGISettings(const VansSerializedVa
 	}
 	config.maxIndirectRadiance = ReadOptionalFloatField(*gi, "maxIndirectRadiance");
 	config.maxProbeRadiance = ReadOptionalFloatField(*gi, "maxProbeRadiance");
-	config.irradianceHysteresis = ReadOptionalFloatField(*gi, "irradianceHysteresis");
-	config.distanceHysteresis = ReadOptionalFloatField(*gi, "distanceHysteresis");
 	config.distanceSharpness = ReadOptionalFloatField(*gi, "distanceSharpness");
 	config.showProbeGizmos = ReadOptionalBoolField(*gi, "showProbeGizmos");
 	config.showProbeVolume = ReadOptionalBoolField(*gi, "showProbeVolume");
@@ -983,6 +1004,7 @@ bool VansSceneRenderSettingsConfigReader::Read(
 	{
 		return false;
 	}
+	if (!DecodeWind(sceneSettings, config.wind, error)) return false;
 	if (!DecodeRain(sceneSettings, config.rain, error))
 	{
 		return false;

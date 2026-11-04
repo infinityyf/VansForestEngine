@@ -35,15 +35,21 @@ VansProjectDocumentLoadResult VansProjectDocumentLoader::Load(const std::string&
 			for (const std::string& warning : warnings)
 				VANS_LOG_WARN("[ProjectSettings] " << warning);
 			if (!result.m_Documents.m_Settings.ApplyRenderSettingsData(settings, error))
-				VANS_LOG_ERROR("[ProjectSettings] Invalid render settings: " << error);
+            {
+                result.m_RenderSettingsError=path+": "+error;
+                VANS_LOG_ERROR("[ProjectSettings] Invalid render settings: " << result.m_RenderSettingsError);
+            }
 			else
 			{
-				result.m_LoadedAny = true;
+                result.m_RenderSettingsLoaded=true;
 				VANS_LOG("[ProjectSettings] Loaded render settings: " << path);
 			}
 		}
-		else
-			VANS_LOG_WARN("[ProjectSettings] Cannot read render settings: " << path << " (" << error << ")");
+        else
+        {
+            result.m_RenderSettingsError=path+": "+error;
+            VANS_LOG_ERROR("[ProjectSettings] Cannot read render settings: " << result.m_RenderSettingsError);
+        }
 	}
 
 	if (!config.physicsSettings.empty())
@@ -57,7 +63,6 @@ VansProjectDocumentLoadResult VansProjectDocumentLoader::Load(const std::string&
 				VANS_LOG_ERROR("[ProjectSettings] Invalid physics settings: " << error);
 			else
 			{
-				result.m_LoadedAny = true;
 				VANS_LOG("[ProjectSettings] Loaded physics settings: " << path);
 			}
 		}
@@ -73,7 +78,6 @@ VansProjectDocumentLoadResult VansProjectDocumentLoader::Load(const std::string&
 		if (VansNavigationSettingsStorage::Load(path, settings, error) &&
 			result.m_Documents.m_Settings.SetNavigationSettings(settings, &error))
 		{
-			result.m_LoadedAny = true;
 			result.m_NavigationSettingsLoaded = true;
 			VANS_LOG("[ProjectSettings] Loaded navigation settings: " << path);
 		}
@@ -98,7 +102,6 @@ VansProjectDocumentLoadResult VansProjectDocumentLoader::Load(const std::string&
 				DecodeSerializedValueJson(VansEngine::VansCollisionLayerJsonCodec::Encode(collisionLayers));
 			result.m_Documents.m_CollisionLayers = std::move(collisionLayers);
 			result.m_Documents.m_HasCollisionLayerDocument = true;
-			result.m_LoadedAny = true;
 			VANS_LOG("[ProjectSettings] Loaded collision layers: " << path);
 		}
 		else
@@ -115,7 +118,6 @@ VansProjectDocumentLoadResult VansProjectDocumentLoader::Load(const std::string&
 			result.m_Documents.m_AudioMixDocument =
 				DecodeSerializedValueJson(VansEngine::VansAudioMixConfigJsonCodec::Encode(audioMix));
 			result.m_Documents.m_HasAudioMixDocument = true;
-			result.m_LoadedAny = true;
 			VANS_LOG("[ProjectSettings] Loaded audio mix: " << path);
 		}
 		else
@@ -127,7 +129,6 @@ VansProjectDocumentLoadResult VansProjectDocumentLoader::Load(const std::string&
 													gafError))
 	{
 		result.m_Documents.m_HasGAFConfiguration = true;
-		result.m_LoadedAny = true;
 		VANS_LOG("[ProjectSettings] Loaded GAF project configuration");
 	}
 	else

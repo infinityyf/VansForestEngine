@@ -56,7 +56,7 @@ namespace VansGraphics
     {
         uint64_t rootCellCount = 0, demandedRootCount = 0;
         uint64_t rejectedPositions = 0, acceptedSplits = 0, balancingSplits = 0;
-        uint64_t budgetLimitedSplits = 0, unsupportedLeaves = 0, transitionFaces = 0;
+        uint64_t unsupportedLeaves = 0, transitionFaces = 0;
         uint64_t constrainedPositions = 0;
         uint64_t parentCells = 0, parentPositions = 0, coverageSplits = 0;
         float finestSpacing = 0.0f, coarsestSpacing = 0.0f;

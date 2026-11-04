@@ -1,5 +1,6 @@
 #pragma once
 
+#include "VansRenderSerial.h"
 #include "VansRenderSceneSnapshot.h"
 
 #include <cstdint>
@@ -22,46 +23,6 @@ namespace VansGraphics
 		virtual bool Record(VansGraphicsDevice& device) = 0;
 	};
 
-	template<typename Tag>
-	class VansRenderSerial final
-	{
-	public:
-		constexpr VansRenderSerial() = default;
-		explicit constexpr VansRenderSerial(std::uint64_t value)
-			: m_Value(value)
-		{
-		}
-
-		constexpr std::uint64_t Value() const { return m_Value; }
-
-		friend constexpr bool operator==(VansRenderSerial left, VansRenderSerial right)
-		{
-			return left.m_Value == right.m_Value;
-		}
-
-		friend constexpr bool operator!=(VansRenderSerial left, VansRenderSerial right)
-		{
-			return !(left == right);
-		}
-
-		friend constexpr bool operator<(VansRenderSerial left, VansRenderSerial right)
-		{
-			return left.m_Value < right.m_Value;
-		}
-
-	private:
-		std::uint64_t m_Value = 0;
-	};
-
-	struct VansLogicFrameIdTag;
-	struct VansRenderFrameIdTag;
-	struct VansSurfaceEpochTag;
-	struct VansRenderWorkSerialTag;
-
-	using VansLogicFrameId = VansRenderSerial<VansLogicFrameIdTag>;
-	using VansRenderFrameId = VansRenderSerial<VansRenderFrameIdTag>;
-	using VansSurfaceEpoch = VansRenderSerial<VansSurfaceEpochTag>;
-
 	enum class VansRenderSubmissionPrepareStatus
 	{
 		Ready,
@@ -80,7 +41,6 @@ namespace VansGraphics
 			return status == VansRenderSubmissionPrepareStatus::Ready;
 		}
 	};
-	using VansRenderWorkSerial = VansRenderSerial<VansRenderWorkSerialTag>;
 
 	enum class VansRenderViewHistoryReset : std::uint32_t
 	{
@@ -114,6 +74,9 @@ namespace VansGraphics
 		// Main 生成的不透明摄像机身份。RT 只比较数值以判断时序历史是否跨摄像机，
 		// 不会把它还原成指针或访问摄像机对象。
 		std::uint64_t cameraIdentity = 0;
+        // Camera-owner cut events survive failed preparation/submission. RT acknowledges
+        // the serial only with an accepted frame; this is not a pointer or scene schema.
+        std::uint64_t cameraCutSerial = 0;
 		glm::mat4 view{ 1.0f };
 		glm::mat4 projection{ 1.0f };
 		glm::vec3 position{ 0.0f };

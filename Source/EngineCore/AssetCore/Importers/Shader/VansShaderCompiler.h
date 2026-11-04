@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Vans
@@ -53,6 +54,10 @@ namespace Vans
 	class VansShaderCompiler
 	{
 	public:
+		// 固定 ASCII 选项，编译命令与缓存指纹共用。
+		static constexpr std::wstring_view SpirvArgument = L"-V";
+		static constexpr std::wstring_view TargetArguments = L"--target-env vulkan1.2 -Os";
+
 		VansShaderDependencyScanResult ScanDependencies(const VansShaderCompileRequest& request) const;
 		VansShaderCompileResult Compile(const VansShaderCompileRequest& request) const;
 

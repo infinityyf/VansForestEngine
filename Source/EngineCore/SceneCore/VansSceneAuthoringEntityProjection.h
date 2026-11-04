@@ -14,7 +14,7 @@ namespace Vans
 struct VansSceneAuthoringTransformProjection
 {
 	std::optional<std::array<float, 3>> position;
-	std::optional<std::array<float, 3>> rotationDegrees;
+    std::optional<std::array<float,4>> rotation;
 	std::optional<std::array<float, 3>> scale;
 };
 
@@ -25,6 +25,7 @@ struct VansSceneAuthoringComponentProjection
 	bool enabled = true;
 	std::optional<VansSerializedValue> localVolumetricFogComponent;
 	std::optional<VansSerializedValue> navigationData;
+    std::optional<VansSerializedValue> clothData;
     // Residual authoring data not consumed by this incremental projection.
     VansSerializedValue unprojectedData;
 };

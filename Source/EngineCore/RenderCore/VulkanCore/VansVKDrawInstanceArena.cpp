@@ -74,6 +74,11 @@ std::uint32_t VansGraphics::VansVKDrawInstanceArena::Upload(
 	return firstRecord;
 }
 
+bool VansGraphics::VansVKDrawInstanceArena::CanUpload(std::size_t recordCount) const
+{
+	return IsReady() && recordCount <= m_RecordsPerFrame - m_RecordCount;
+}
+
 bool VansGraphics::VansVKDrawInstanceArena::IsReady() const
 {
 	return m_Buffer.GetNativeBuffer() != VK_NULL_HANDLE && m_Buffer.IsMapped();

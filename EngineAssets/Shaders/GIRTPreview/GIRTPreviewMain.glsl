@@ -34,8 +34,8 @@ layout(set = 0, binding = 3, std430) readonly buffer DirectLightBuffer
 } directLightBuffer;
 
 layout(set = 0, binding = 4, rgba16f) readonly uniform image3D raySummaryImage;
-layout(set = 0, binding = 5) uniform sampler2D irradianceAtlas;
-layout(set = 0, binding = 6) uniform sampler2D visibilityAtlas;
+layout(set = 0, binding = 5) uniform sampler2DArray irradianceAtlas;
+layout(set = 0, binding = 6) uniform sampler2DArray visibilityAtlas;
 #include "../GI/GIProbeStateData.glsl"
 layout(set = 0, binding = 7, std430) readonly buffer ProbeStateBuffer
 {
@@ -70,7 +70,9 @@ void main()
         return;
 
     int raysPerProbe = max(int(preview.gridParams.w), 1);
-    int zSlice = clamp(int(preview.selectionParams.y), 0, grid.z - 1);
+    int zSlice=preview.selectionParams.y<0.0?
+        (giProbeWork.header.x>0u?int(giProbeWork.entries[0].scheduling.x)/max(grid.x*grid.y,1):0):
+        clamp(int(preview.selectionParams.y),0,grid.z-1);
     int raysPerActiveProbe = max(int(giProbeWork.header.y), 1);
     int rayIndex = clamp(int(preview.selectionParams.z), 0, raysPerActiveProbe - 1);
     int mode = int(preview.selectionParams.x);
@@ -82,6 +84,11 @@ void main()
     uint activeLinear = GI_FindWorkEntry(uint(probeIndex));
     bool activeProbe = activeLinear != 0xffffffffu;
     if (!activeProbe) activeLinear = 0u;
+    if(activeProbe)
+    {
+        activeProbe=(giProbeWork.entries[activeLinear].scheduling.w&GI_WORK_DEFERRED)==0u;
+        raysPerActiveProbe=int(GI_WorkRayCount(activeLinear));
+    }
     rayIndex = min(rayIndex, raysPerActiveProbe - 1);
     uint sampleIndex = GI_WorkRayOffset(activeLinear) + uint(rayIndex);
 
@@ -99,9 +106,7 @@ void main()
     if (activeProbe)
     {
         uvec4 work = giProbeWork.entries[activeLinear].scheduling;
-        GIProbeRayDirectionContext context = GI_BuildProbeRayDirectionContext(probeCoord, grid, uint(raysPerProbe), work.z);
-        bool fixedRay;
-        vec3 direction = GI_ProbeRayDirectionPrepared(context, uint(rayIndex), fixedRay);
+        vec3 direction = GI_ProbeRayDirection(uint(rayIndex), uint(raysPerActiveProbe));
         vec3 origin = GI_LayoutProbePosition(giProbeWork.header.z, work.x, grid,
             GI_LayoutRegionMin(giProbeWork.header.z).xyz, GI_LayoutRegionSize(giProbeWork.header.z).xyz / vec3(grid));
         origin += probeStates.states[probeIndex].traceOffsetAndBackface.xyz;
@@ -110,13 +115,19 @@ void main()
     vec4 hitNormal = activeProbe ? vec4(hitNormalBuffer.values[sampleIndex]) : vec4(0.0);
     vec4 hitPBR = activeProbe ? vec4(hitPBRBuffer.values[sampleIndex]) : vec4(0.0);
     vec4 directLight = activeProbe ? vec4(directLightBuffer.values[sampleIndex]) : vec4(0.0);
-    ivec2 irradianceSize = textureSize(irradianceAtlas, 0);
-    ivec2 visibilitySize = textureSize(visibilityAtlas, 0);
-    vec3 debugDirection = vec3(0.0, 1.0, 0.0);
-    vec4 probeIrradiance = textureLod(irradianceAtlas,
-        GI_IrradianceAtlasUV(probeCoord, debugDirection, grid, irradianceSize), 0.0);
-    vec2 probeDistanceMoments = textureLod(visibilityAtlas,
-        GI_VisibilityAtlasUV(probeCoord, debugDirection, grid, visibilitySize), 0.0).rg;
+    ivec2 irradianceSize = textureSize(irradianceAtlas, 0).xy;
+    ivec2 visibilitySize = textureSize(visibilityAtlas, 0).xy;
+    uint physical=GI_AtlasPhysicalProbe(giProbeWork.header.z,probeIndex);
+    uint pageCapacity=uint((irradianceSize.x/GI_IRRADIANCE_OCTA_RES)*(irradianceSize.y/GI_IRRADIANCE_OCTA_RES));
+    uint local=physical%pageCapacity;float layer=float(physical/pageCapacity);
+    vec3 direction=vec3(0,1,0);
+    vec2 oct=GI_OctahedralEncode(direction);
+    vec4 probeIrradiance=vec4(0);vec2 probeDistanceMoments=vec2(0);
+    if(physical!=0xffffffffu)
+    {
+        probeIrradiance=textureLod(irradianceAtlas,vec3(GI_AtlasUVFromTileTexel(local,oct*float(GI_IRRADIANCE_INTERIOR_RES)+1.0,irradianceSize.x/GI_IRRADIANCE_OCTA_RES,GI_IRRADIANCE_OCTA_RES,1.0/vec2(irradianceSize)),layer),0);
+        probeDistanceMoments=textureLod(visibilityAtlas,vec3(GI_AtlasUVFromTileTexel(local,oct*float(GI_VISIBILITY_INTERIOR_RES)+1.0,visibilitySize.x/GI_VISIBILITY_OCTA_RES,GI_VISIBILITY_OCTA_RES,1.0/vec2(visibilitySize)),layer),0).rg;
+    }
     GIProbeState probeState = probeStates.states[probeIndex];
 
     vec3 color = vec3(0.0);
@@ -157,8 +168,8 @@ void main()
     {
 #ifdef GI_WORLD_ENABLED
         // 仍显示合成后的射线辐射；负有效性仅有主光照，固定射线没有照明。
-        if(directLight.w>0.0 && uint(rayIndex)>=GI_FixedRayCount(uint(raysPerActiveProbe)))
-            directLight.rgb+=gwScatterEvents[GIWorldScatterAddress(giProbeWork.header.z,sampleIndex)].rgb;
+        if(directLight.w>0.0)
+            directLight.rgb+=gwScatterEvents[sampleIndex].rgb;
 #endif
         color = TonemapPositive(directLight.rgb, exposure);
     }

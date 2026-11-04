@@ -1,7 +1,8 @@
 #pragma once
 
-#include "EngineDTOs.h"
+#include "AssetAuthoringDTOs.h"
 #include "ModelLodDTOs.h"
+#include "../../AssetCore/Serialization/VansSerializedValue.h"
 
 #include <string>
 

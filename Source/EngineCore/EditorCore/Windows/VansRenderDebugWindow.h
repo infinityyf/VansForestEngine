@@ -1,7 +1,5 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
-#include <string>
-#include <vector>
 namespace VansGraphics
 {
 	class VansRenderDebugWindow : public VansBaseWindowComponent

@@ -13,9 +13,6 @@ struct VansRainSettings final
 	float dryingHalfLifeSeconds = 120.0f;
 	float puddleFillHalfLifeSeconds = 45.0f;
 	float puddleDrainHalfLifeSeconds = 360.0f;
-	float windDirectionX = 0.35f;
-	float windDirectionZ = 0.94f;
-	float windSpeedMetersPerSecond = 2.0f;
 	float fallSpeedMetersPerSecond = 8.0f;
 	float maximumVisibleDistanceMeters = 45.0f;
 	float splashLifetimeSeconds = 0.12f;

@@ -1,0 +1,11 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "TransparencyRainParameters.glsl"
+layout(local_size_x=256) in;
+void main()
+{
+    if (!RainSourceOverflow()) return;
+    uint pixel=(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x)*gl_WorkGroupSize.x+gl_LocalInvocationIndex;
+    if (pixel<rainTransport.header.width*rainTransport.header.height)
+        transparencyMetadata[rainTransport.header.headOffset+pixel]=VANS_TRANSPARENCY_EMPTY_KEY;
+}

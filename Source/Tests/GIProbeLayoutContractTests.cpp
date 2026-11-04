@@ -1,5 +1,9 @@
+#include "../EngineCore/RenderCore/GICore/VansGIProbeAtlasResidency.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeGeometryCache.h"
 #include "../EngineCore/RenderCore/GICore/VansGIProbeLayout.h"
 #include "../EngineCore/RenderCore/GICore/VansGIScrollingGrid.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeClipmap.h"
+#include "../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
 #include <iostream>
 #include <map>
 #include <random>
@@ -12,6 +16,117 @@ namespace
 {
     using namespace VansGraphics;
     void Check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+    void ValidateClipmap()
+    {
+        GIProbeRegionDesc hardwareRegion;
+        hardwareRegion.followView = true;
+        hardwareRegion.worldOnly = false;
+        hardwareRegion.overrideGridDimensions = true;
+        hardwareRegion.gridDimensions = {24,16,24};
+        VansGISettings hardwareSettings;
+        hardwareSettings.world.enabled = false;
+        hardwareSettings.regions = {hardwareRegion};
+        Check(ResolveGIRegion(hardwareRegion).scrolling && BuildActiveGIRegionOrder(hardwareSettings).size() == 1,
+            "Hardware geometry clipmap incorrectly depends on the terrain/vegetation field");
+        std::vector<VansGIProbeClipmapLevel> levels;
+        for (uint32_t level = 0; level < 7; ++level)
+            levels.push_back({level == 0 ? glm::uvec3(24,16,24) :
+                (level == 1 ? glm::uvec3(16,12,16) : glm::uvec3(16,8,16)),
+                std::ldexp(.5f, static_cast<int>(level)), glm::vec3(0)});
+        VansGIProbeClipmap clipmap;
+        std::string error;
+        Check(clipmap.Initialize(levels,error),error.c_str());
+        Check(clipmap.LevelCount()==7 && clipmap.ProbeCount()==22528 && clipmap.ArrayLayerCount()==88,
+            "Clipmap storage depends on world extent or lost the planned near-field density");
+        // 最细一格内往返移动时，相机包络可连续变化，probe 基准位置与物理身份必须逐位不变。
+        const auto anchored=clipmap;
+        for(glm::vec3 view:{glm::vec3(.01f,.02f,.03f),glm::vec3(.499f,.498f,.497f),glm::vec3(0)})
+        {
+            std::vector<VansGIProbeClipmapScroll> changes;
+            Check(clipmap.Move(view,changes,error)&&changes.empty(),"Sub-cell camera motion recycled snapped probes");
+            for(uint32_t level=0;level<clipmap.LevelCount();++level)
+                for(uint32_t id=0;id<clipmap.Grid(level).ProbeCount();++id)
+                    Check(clipmap.Grid(level).Position(id)==anchored.Grid(level).Position(id)&&
+                        clipmap.ArrayLayer(level,id)==anchored.ArrayLayer(level,id)&&clipmap.ArrayTile(level,id)==anchored.ArrayTile(level,id),
+                        "Sub-cell camera motion moved a world-space probe or changed its array identity");
+        }
+        std::vector<uint8_t> occupied(clipmap.ArrayLayerCount()*256u,0);
+        for(uint32_t level=0;level<clipmap.LevelCount();++level)
+            for(uint32_t id=0;id<clipmap.Grid(level).ProbeCount();++id)
+            {
+                const auto address=clipmap.ArrayLayer(level,id)*256u+clipmap.ArrayTile(level,id);
+                Check(address<occupied.size() && occupied[address]++==0,"Clipmap array tiles alias across levels");
+            }
+        std::mt19937 random(59031);
+        std::uniform_real_distribution<float> step(-.7f,.7f);
+        glm::vec3 center(0);
+        uint64_t checked=0;
+        for(uint32_t frame=0;frame<80;++frame)
+        {
+            auto previous=clipmap;
+            center += frame%19u==0 ? glm::vec3(-123.f,47.f,91.f) : glm::vec3(step(random),step(random),step(random));
+            std::vector<VansGIProbeClipmapScroll> changes;
+            Check(clipmap.Move(center,changes,error),error.c_str());
+            Check(clipmap.ProbeCount()==22528 && clipmap.ArrayLayerCount()==88,"Moving clipmap resized storage");
+            std::vector<std::set<uint32_t>> entering(clipmap.LevelCount());
+            for(const auto& change:changes)
+            {
+                Check(change.level<clipmap.LevelCount() && !change.entering.empty(),"Invalid entering-plane record");
+                entering[change.level].insert(change.entering.begin(),change.entering.end());
+                Check(entering[change.level].size()==change.entering.size(),"Entering slabs overlap");
+            }
+            for(uint32_t level=0;level<clipmap.LevelCount();++level)
+            {
+                const auto& grid=clipmap.Grid(level);
+                // 独立从相机与层尺寸推导世界格范围，不复用 Move 的 slab 划分。
+                const auto dimensions=levels[level].dimensions;
+                // 本工作树 GLM 的 vector/scalar 除法先计算整数倒数；参考格范围逐轴用标量整数除法。
+                const glm::ivec3 halfDimensions(dimensions.x/2u,dimensions.y/2u,dimensions.z/2u);
+                const auto expected=glm::ivec3(glm::floor(center/levels[level].spacing))-halfDimensions;
+                if(grid.Origin()!=expected || grid.Center()!=center)
+                    std::cerr<<"[GIProbeClipmap] frame="<<frame<<" level="<<level<<" spacing="<<levels[level].spacing
+                        <<" center="<<center.x<<","<<center.y<<","<<center.z
+                        <<" expected="<<expected.x<<","<<expected.y<<","<<expected.z
+                        <<" actual="<<grid.Origin().x<<","<<grid.Origin().y<<","<<grid.Origin().z
+                        <<" storedCenter="<<grid.Center().x<<","<<grid.Center().y<<","<<grid.Center().z<<'\n';
+                Check(grid.Origin()==expected && grid.Center()==center,"Clipmap origin is not snapped to the level lattice");
+                for(uint32_t id=0;id<grid.ProbeCount();++id)
+                {
+                    const auto world=grid.WorldCell(id);
+                    const bool retained=glm::all(glm::greaterThanEqual(world,previous.Grid(level).Origin())) &&
+                        glm::all(glm::lessThan(world,previous.Grid(level).Origin()+glm::ivec3(levels[level].dimensions)));
+                    Check((entering[level].count(id)==0)==retained,"Clipmap recycled an overlapping world cell or retained an old place");
+                    if(retained)Check(previous.Grid(level).WorldCell(id)==world && previous.Grid(level).Position(id)==grid.Position(id),
+                        "Overlapping probes moved with the camera");
+                    ++checked;
+                }
+            }
+        }
+        std::vector<VansGIProbeClipmapScroll> changes{{99u,{7u}}};
+        const auto previous=clipmap;
+        Check(!clipmap.Move({NAN,0,0},changes,error) && changes.size()==1 && changes[0].level==99u,
+            "Rejected camera destroyed unconsumed scroll work");
+        for(uint32_t level=0;level<clipmap.LevelCount();++level)
+            Check(clipmap.Grid(level).Origin()==previous.Grid(level).Origin(),"Rejected camera partially moved levels");
+        auto invalid=levels;invalid[3].spacing=NAN;
+        Check(!clipmap.Initialize(invalid,error) && clipmap.ProbeCount()==22528,"Failed clipmap replacement discarded active storage");
+        Check(clipmap.Move(center,changes,error) && changes.empty(),"Stationary clipmap scheduled new geometry");
+        Check(clipmap.Initialize({{{9,10,11},1.f,{}},{{8,8,8},2.f,{}}},error),error.c_str());
+        Check(clipmap.ProbeCount()==1502 && clipmap.ArrayLayerCount()==6 && clipmap.FirstProbe(1)==990 &&
+            clipmap.FirstArrayLayer(1)==4 && clipmap.ArrayLayer(1,0)==4,
+            "Non-aligned level shared the preceding level's padded array layer");
+        bool rejected=false;
+        try{(void)clipmap.ArrayTile(0,990);}catch(const std::out_of_range&){rejected=true;}
+        Check(rejected,"Out-of-range probe aliased another tile");
+        Check(clipmap.Initialize({{{8,8,8},2.f,{}},{{8,8,8},.125f,{}}},error),error.c_str());
+        changes={{99u,{7u}}};
+        Check(!clipmap.Move({200000.f,0,0},changes,error) && clipmap.Grid(0).Center()==glm::vec3(0) &&
+            clipmap.Grid(1).Center()==glm::vec3(0) && changes[0].level==99u,
+            "A later precision failure partially published earlier clipmap levels");
+        Check(clipmap.Initialize({},error) && clipmap.ProbeCount()==0 && clipmap.ArrayLayerCount()==0,
+            "Disabled clipmap retained storage");
+        std::cout<<"[GIProbeClipmap] checked="<<checked<<" fixed slots, array ranges, snapped levels, retained world identity and atomic rejection PASS\n";
+    }
     void BuildQuery(VansTriangleGeometryQuery& query, std::vector<VansGeometryTriangle> triangles)
     {
         std::string error;
@@ -69,9 +184,37 @@ namespace
         region.volumeMin = grid.Minimum(); region.volumeSize = glm::vec3(grid.Dimensions())*grid.Spacing();
         region.gridDimensions = grid.Dimensions(); region.probeSpacing = grid.Spacing(); region.probeCount = grid.ProbeCount();
         const auto packet = BuildGIProbeLayoutGPUData({region}, nullptr);
-        Check(packet.size() == 11 && packet[3].w == 9 && packet[9] == glm::uvec4(grid.RingOffset(),1u) &&
-            glm::uintBitsToFloat(packet[10]) == glm::vec4(grid.Center(),0), "GPU scrolling metadata lost ring identity or continuous center");
+        Check(packet.size() == 12 && packet[3].w == 10 && packet[10] == glm::uvec4(grid.RingOffset(),1u) &&
+            glm::uintBitsToFloat(packet[11]) == glm::vec4(grid.Center(),0), "GPU scrolling metadata lost ring identity or continuous center");
         std::cout << "[GIProbeLayout] scrolling: checked=" << checked << " negative coordinates, non-power dimensions, history overlap, teleport, continuous fade, atomic rejection PASS\n";
+    }
+    void ValidateAtlasResidency()
+    {
+        using Atlas=VansGIProbeAtlasResidency;
+        std::vector<std::vector<Atlas::Source>> sources(1);
+        for(uint32_t id=0;id<6*Atlas::ProbesPerPage;++id)
+            sources[0].push_back({glm::vec3(float(id/Atlas::ProbesPerPage)*32.f,0,0),id<Atlas::ProbesPerPage});
+        constexpr uint64_t pageBytes=uint64_t(Atlas::ProbesPerPage)*(8*(GI_IRRADIANCE_OCTA_RES*GI_IRRADIANCE_OCTA_RES+GI_RADIANCE_OCTA_RES*GI_RADIANCE_OCTA_RES+GI_VISIBILITY_OCTA_RES*GI_VISIBILITY_OCTA_RES)+GIProbeGeometryCacheBytesPerProbe);
+        Atlas atlas;std::string error;
+        Check(atlas.Configure(sources,pageBytes*3,2048,error),error.c_str());
+        Check(atlas.Layers(0)==3 && atlas.Placed(0).size()==768,"Atlas cache did not honor byte capacity");
+        auto initial=atlas.GPUData();
+        const auto layer=[](const auto& data,uint32_t page){return data[data[0].x+page/4][page%4];};
+        Check(layer(initial,0)!=Atlas::Invalid && layer(initial,5)==Atlas::Invalid,"Initial coarse/fine residency incorrect");
+        Check(!atlas.NeedsMove({1,0,0}) && atlas.Move({1,0,0}).empty(),"Same camera cell churned pages");
+        auto changes=atlas.Move({160,0,0});auto moved=atlas.GPUData();
+        Check(changes.size()==1 && changes[0].placed.size()==768 && changes[0].cleared.size()==1024,
+            "Teleport did not invalidate both evicted and incoming logical IDs");
+        Check(layer(moved,0)==layer(initial,0) && layer(moved,5)!=Atlas::Invalid && layer(moved,1)==Atlas::Invalid,
+            "Teleport lost coarse coverage or retained stale near-view pages");
+        std::set<uint32_t> unique;
+        for(uint32_t p=0;p<6;++p)if(layer(moved,p)!=Atlas::Invalid)
+            Check(unique.insert(layer(moved,p)).second && layer(moved,p)<3,"Logical pages alias a resident layer");
+        Check(!atlas.Configure(sources,pageBytes,2048,error) && atlas.GPUData()==moved,
+            "Unrepresentable coarse cache partially replaced resident state");
+        const auto again=atlas.Move({0,0,0});
+        Check(!again.empty() && layer(atlas.GPUData(),1)!=Atlas::Invalid,"Returning view failed to repopulate pages");
+        std::cout<<"[GIAtlasResidency] byte capacity, stable coarse coverage, teleport, return, layer reuse and atomic failure PASS\n";
     }
     void Report(const char* label, const VansGIProbeLayout& layout)
     {
@@ -103,7 +246,7 @@ namespace
         }
         std::cout << "[GIProbeLayout] " << label << " probes=" << layout.Positions().size() << " leaves=" << layout.Leaves().size()
             << " spacing=" << stats.finestSpacing << ".." << stats.coarsestSpacing << " transitions=" << stats.transitionFaces
-            << " constraints=" << stats.constrainedPositions << " budgetLimited=" << stats.budgetLimitedSplits
+            << " constraints=" << stats.constrainedPositions
             << " physicalSources=" << maximumSources << " overEight=" << overEight << " stencils=" << layout.Stencils().size() << '\n';
     }
     glm::vec3 Corner(uint32_t i) { return {float(i & 1u), float((i >> 1u) & 1u), float((i >> 2u) & 1u)}; }
@@ -141,17 +284,17 @@ namespace
     void ValidatePackedLayout(const VansGIProbeLayout& layout, const std::vector<GIResolvedRegion>& regions)
     {
         const auto data = BuildGIProbeLayoutGPUData(regions, &layout);
-        Check(data[0].x == (1u << regions.size()) - 1u && data[0].y == regions.size() && data[0].z == 4, "GPU layout header differs from current protocol");
+        Check(data[0].x == (1u << regions.size()) - 1u && data[0].y == regions.size() && data[0].z == 5, "GPU layout header differs from current protocol");
         const uint32_t roots = data[0].w, nodes = data[1].x, leaves = data[1].y;
         const uint32_t positions = data[1].z, stencils = data[1].w;
-        Check(roots == 4u + regions.size() * 5u && nodes >= roots && leaves >= nodes && positions >= leaves &&
+        Check(roots == 5u + regions.size() * 5u && nodes >= roots && leaves >= nodes && positions >= leaves &&
             stencils >= positions && data[3].y == stencils + layout.Stencils().size() * 16u &&
             data[3].z == layout.ParentCells().size() && data.size() == data[3].y + layout.ParentCells().size() * 4u,
             "GPU section offsets overlap or exceed allocation");
         uint32_t accumulated = 0;
         for (uint32_t region = 0; region < regions.size(); ++region)
         {
-            const auto metadata = data[4u + region * 5u + 3u];
+            const auto metadata = data[5u + region * 5u + 3u];
             Check(metadata.z == accumulated, "region physical ranges are not contiguous");
             accumulated += metadata.w;
             Check(accumulated <= layout.Positions().size(), "region range escapes physical position buffer");
@@ -167,7 +310,7 @@ namespace
         for (uint32_t leaf = 0; leaf < layout.Leaves().size(); ++leaf)
         {
             const auto& source = layout.Leaves()[leaf];
-            const auto range = data[4u + source.metadata.x * 5u + 3u];
+            const auto range = data[5u + source.metadata.x * 5u + 3u];
             for (uint32_t corner = 0; corner < 8; ++corner)
             {
                 const uint32_t global = data[leaves + leaf * 4u + 1u + corner / 4u][corner % 4u];
@@ -179,11 +322,11 @@ namespace
         auto changed = regions;
         if (!changed.empty()) { changed[0].normalBias = 0.137f; changed[0].volumeFadeDistance = 2.375f; changed[0].priority = 4.5f; }
         const auto regular = BuildGIProbeLayoutGPUData(changed, nullptr);
-        Check(regular[0].x == 0 && regular.size() == 4u + regions.size() * 5u, "regular layout allocated sparse position data");
+        Check(regular[0].x == 0 && regular.size() == 5u + regions.size() * 5u, "regular layout allocated sparse position data");
         if (!changed.empty())
         {
             glm::vec4 bias, trace;
-            std::memcpy(&bias, &regular[5], sizeof(bias)); std::memcpy(&trace, &regular[8], sizeof(trace));
+            std::memcpy(&bias, &regular[6], sizeof(bias)); std::memcpy(&trace, &regular[9], sizeof(trace));
             Check(bias.w == changed[0].normalBias && trace.y == changed[0].volumeFadeDistance && trace.z == changed[0].priority,
                 "runtime query parameters missing from GPU region records");
         }
@@ -192,7 +335,7 @@ namespace
     void ValidateResourceInvalidation()
     {
         VansGISettings baseline; NormalizeGISettings(baseline);
-        auto changed = baseline; changed.regions[0].raysPerProbe += 1u;
+        auto changed = baseline; changed.regions[0].raysPerProbe = 100u;
         Check(!GISettingsResourceLayoutEquals(baseline, changed), "ray count change reused incompatible hit capacity");
         changed = baseline; changed.placement.maxRaysPerFrame += 1u;
         Check(!GISettingsResourceLayoutEquals(baseline, changed), "regular layout ignored frame budget change");
@@ -269,9 +412,8 @@ namespace
         }
         return GIInvalidAddress;
     }
-    void ValidateTopology(const VansGIProbeLayout& layout, uint32_t budget, float minimumSpacing)
+    void ValidateTopology(const VansGIProbeLayout& layout, float minimumSpacing)
     {
-        Check(layout.Positions().size() <= budget, "global physical probe budget exceeded");
         std::vector<uint32_t> references(layout.Positions().size(), 0);
         for (uint32_t index = 0; index < layout.Leaves().size(); ++index)
         {
@@ -398,18 +540,18 @@ namespace
     }
     void Scenarios()
     {
-        GIProbePlacementSettings settings; settings.maxProbeCount = 65536;
+        GIProbePlacementSettings settings;
         const auto region = Region(); std::string error;
         VansGIProbeLayout layout; VansSceneGeometrySnapshot geometry;
         Check(layout.Build({region}, settings, geometry, nullptr, error), error.c_str());
         Check(!layout.Positions().empty() && layout.Leaves().empty() && !layout.ParentCells().empty(), "empty world lost parent GI coverage");
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+        ValidateTopology(layout, settings.minProbeSpacing);
         ValidatePackedLayout(layout, {region});
         for (float threshold : {5.0f, 2.5f, 1.1f})
         {
             settings.parentProbeMaxSize = threshold;
             Check(layout.Build({region}, settings, geometry, nullptr, error), error.c_str());
-            ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+            ValidateTopology(layout, settings.minProbeSpacing);
             for (const auto& cell : layout.ParentCells())
                 Check(cell.minimumAndSpacing.w <= threshold, "parent record exceeds configurable maximum size");
             for (int z=0; z<9; ++z) for (int y=0; y<9; ++y) for (int x=0; x<9; ++x)
@@ -442,15 +584,14 @@ namespace
         }
         for (const auto& probe : layout.Positions()) Check(probe.positionAndSpacing.y > -9.25f && probe.positionAndSpacing.y < 0,
             "underground surface support or below-ground rejection failed");
-        const uint32_t coarseCount = uint32_t(layout.Positions().size());
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+        ValidateTopology(layout, settings.minProbeSpacing);
         Report("flat", layout);
 
         auto triangles = Floor(); AddWall(triangles); BuildQuery(geometry.opaque, triangles);
         Check(layout.Build({region}, settings, geometry, nullptr, error), error.c_str());
         Check(layout.Stats().acceptedSplits > 0 && layout.Stats().finestSpacing == 0.5f && layout.Stats().coarsestSpacing == 4.0f,
             "corner refinement did not reach configured density while preserving coarse coverage");
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+        ValidateTopology(layout, settings.minProbeSpacing);
         Report("corner_min_0.5", layout);
         ValidatePackedLayout(layout, {region});
         const auto originalLeaves = layout.Leaves(); const auto originalPositions = layout.Positions();
@@ -477,33 +618,30 @@ namespace
         settings.minProbeSpacing = 0.25f;
         Check(layout.Build({region}, settings, geometry, nullptr, error), error.c_str());
         Check(layout.Stats().finestSpacing == 0.25f, "minimum spacing was hard-coded to 0.5 m");
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+        ValidateTopology(layout, settings.minProbeSpacing);
         Report("corner_min_0.25", layout);
         settings.minProbeSpacing = 0.3f;
         Check(layout.Build({region}, settings, geometry, nullptr, error), error.c_str());
         Check(std::abs(layout.Stats().finestSpacing - 0.3f) < 1e-6f && layout.Stats().coarsestSpacing <= settings.maxProbeSpacing,
             "non-power-of-two minimum did not define the refinement lattice");
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+        ValidateTopology(layout, settings.minProbeSpacing);
         Report("corner_min_0.3", layout);
 
-        settings.minProbeSpacing = 0.5f; settings.maxProbeCount = coarseCount + 150u;
+        settings.minProbeSpacing = 0.5f;
         Check(layout.Build({region}, settings, geometry, nullptr, error), error.c_str());
-        Check(layout.Stats().budgetLimitedSplits > 0, "budget-limited refinement not reported");
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
-        Report("corner_budget", layout);
-        const auto retainedRoots = layout.Roots(); const auto retainedCount = layout.Positions().size();
-        settings.maxProbeCount = 8;
-        Check(!layout.Build({region}, settings, geometry, nullptr, error) && !error.empty(), "insufficient coarse coverage budget silently truncated layout");
-        Check(layout.Roots() == retainedRoots && layout.Positions().size() == retainedCount, "failed build published a partial layout");
+        const auto retainedRoots = layout.Roots();
+        auto invalidRegion = region; invalidRegion.volumeSize.x = -1;
+        Check(!layout.Build({invalidRegion}, settings, geometry, nullptr, error), "invalid bounds accepted");
+        Check(layout.Roots() == retainedRoots, "failed build published a partial layout");
         auto uniform = region; uniform.mode = GIProbeRegionMode::RegularGrid;
         Check(!layout.Build({uniform}, settings, geometry, nullptr, error) && layout.Roots() == retainedRoots, "uniform region entered the adaptive generator");
 
-        settings.maxProbeCount = 65536;
+
         BuildQuery(geometry.opaque, {}); geometry.transmissionReceivers = Floor();
         Check(layout.Build({region}, settings, geometry, nullptr, error) && !layout.Positions().empty(), "transparent receivers lost GI support");
         geometry.transmissionReceivers.clear(); geometry.dynamicReceivers = {{{-1,-9,-1},{1,-7,1}}};
         Check(layout.Build({region}, settings, geometry, nullptr, error) && !layout.Positions().empty(), "dynamic receiver volume lost GI support");
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+        ValidateTopology(layout, settings.minProbeSpacing);
 
         geometry.dynamicReceivers.clear(); triangles.clear();
         const glm::vec3 boxMin(-3,-11,-3), boxMax(3,-5,3);
@@ -512,7 +650,7 @@ namespace
         for (const auto& probe : layout.Positions())
             Check(!(glm::all(glm::greaterThan(glm::vec3(probe.positionAndSpacing), boxMin)) &&
                 glm::all(glm::lessThan(glm::vec3(probe.positionAndSpacing), boxMax))), "probe allocated inside a closed solid");
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+        ValidateTopology(layout, settings.minProbeSpacing);
         Report("solid_box", layout);
 
         // 多个有限物体形成面、边、角交界；不能只在贯穿体积的无限墙上证明采样上限。
@@ -529,9 +667,9 @@ namespace
             }
             BuildQuery(geometry.opaque, triangles);
             settings.minProbeSpacing = scenario % 2 ? 0.3f : 0.5f;
-            settings.maxProbeCount = scenario < 4 ? 4096u : 700u;
+
             Check(layout.Build({region}, settings, geometry, nullptr, error), error.c_str());
-            ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
+            ValidateTopology(layout, settings.minProbeSpacing);
             Report(("finite_objects_" + std::to_string(scenario)).c_str(), layout);
         }
 
@@ -540,20 +678,18 @@ namespace
         VansGIProbeLayout firstRegion, secondRegion;
         Check(firstRegion.Build({region}, settings, geometry, nullptr, error) && secondRegion.Build({adjacent}, settings, geometry, nullptr, error), error.c_str());
         const uint32_t combinedCount = uint32_t(firstRegion.Positions().size() + secondRegion.Positions().size());
-        settings.maxProbeCount = combinedCount;
+
         Check(layout.Build({region,adjacent}, settings, geometry, nullptr, error) && layout.Positions().size() == combinedCount,
-            "multiple regions did not share one logical probe budget");
-        ValidateTopology(layout, settings.maxProbeCount, settings.minProbeSpacing);
-        settings.maxProbeCount = combinedCount - 1;
+            "multiple regions lost independent spatial coverage");
+        ValidateTopology(layout, settings.minProbeSpacing);
+
         ValidatePackedLayout(layout, {region, adjacent});
         const auto positionSnapshot = layout.CapturePositionSnapshot();
         Check(positionSnapshot->positions.size() == combinedCount && positionSnapshot->regions.size() == 2 &&
             positionSnapshot->regions[0].metadata.y == region.stableId && positionSnapshot->regions[1].metadata.y == adjacent.stableId,
             "position snapshot lost physical probes or stable region ownership");
         const auto firstPosition = positionSnapshot->positions.front().positionAndSpacing;
-        Check(!layout.Build({region,adjacent}, settings, geometry, nullptr, error) && layout.Positions().size() == combinedCount,
-            "last region was silently omitted to satisfy a global budget");
-        settings.maxProbeCount = 65536; settings.minProbeSpacing = 0.5f;
+        settings.minProbeSpacing = 0.5f;
         auto farRegion = region; farRegion.volumeMin = glm::vec3(100000000.0f);
         Check(!layout.Build({farRegion}, settings, geometry, nullptr, error) && error.find("precision") != std::string::npos,
             "layout accepted indistinguishable float positions at extreme world coordinates");
@@ -563,12 +699,19 @@ namespace
         Check(layout.CapturePositionSnapshot()->positions.empty() && positionSnapshot->positions.size() == combinedCount &&
             positionSnapshot->positions.front().positionAndSpacing == firstPosition,
             "layout replacement invalidated a retained immutable position snapshot");
+        auto largeRegion=region; largeRegion.volumeSize=glm::vec3(160,80,160);
+        largeRegion.center=largeRegion.volumeMin+largeRegion.volumeSize*.5f;
+        GIProbePlacementSettings largeSettings; largeSettings.minProbeSpacing=largeSettings.maxProbeSpacing=2;
+        largeSettings.parentProbeMaxSize=2;
+        VansGIProbeLayout largeLayout; VansSceneGeometrySnapshot emptyGeometry;
+        Check(largeLayout.Build({largeRegion},largeSettings,emptyGeometry,nullptr,error),error.c_str());
+        Check(largeLayout.Positions().size()>65536,"Spatial coverage is still truncated by the old probe count");
         std::cout << "[GIProbeLayout] position snapshot: stable region IDs, physical positions and retained lifetime PASS\n";
     }
 }
 
 bool TestGIProbeLayoutContract()
 {
-    try { ValidateScrollingGrid(); Scenarios(); ValidateResourceInvalidation(); std::cout << "[GIProbeLayout] PASS: adaptive spacing, bounded lookup, balance, demand, shared corners, GPU packing, resource invalidation, budgets and atomic failure\n"; return true; }
+    try { ValidateClipmap(); ValidateAtlasResidency(); ValidateScrollingGrid(); Scenarios(); ValidateResourceInvalidation(); std::cout << "[GIProbeLayout] PASS: clipmap addressing, adaptive spacing, bounded lookup, balance, demand, shared corners, GPU packing, resource invalidation and atomic failure\n"; return true; }
     catch (const std::exception& error) { std::cerr << "[GIProbeLayout] FAIL: " << error.what() << '\n'; return false; }
 }

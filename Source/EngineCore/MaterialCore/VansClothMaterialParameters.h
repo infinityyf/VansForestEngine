@@ -24,6 +24,7 @@ struct VansClothMaterialParameters
     VansClothAlphaMode alphaMode = VansClothAlphaMode::Opaque;
     float alphaCutoff = 0.5f;
     bool doubleSided = true;
+    bool gpuSkinning = true;
 };
 
 // 顺序对应 Cloth 自有 Set 4，不能改变公共 PBR 五槽合同。

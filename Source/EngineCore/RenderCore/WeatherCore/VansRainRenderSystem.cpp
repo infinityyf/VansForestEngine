@@ -25,8 +25,10 @@ bool VansRainRenderSystem::Initialize(VansScene& scene)
 	m_Scene = &scene;
 	m_StreakShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset("RainStreak"));
 	m_SplashShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset("RainSplash"));
+	m_StreakSourceShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset("RainStreakSource"));
+	m_SplashSourceShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset("RainSplashSource"));
 	m_SurfaceRippleShader = VansShaderManager::Get().FindComputeShader("SurfaceWeatherRipple");
-	if (!m_StreakShader || !m_SplashShader || !m_SurfaceRippleShader)
+	if (!m_StreakShader || !m_SplashShader || !m_StreakSourceShader || !m_SplashSourceShader || !m_SurfaceRippleShader)
 	{
 		VANS_LOG_ERROR("[Rain] Precipitation shaders are unavailable");
 		Shutdown();
@@ -212,6 +214,8 @@ void VansRainRenderSystem::Shutdown()
 	m_SurfaceRippleLayout = VK_NULL_HANDLE;
 	m_StreakShader = nullptr;
 	m_SplashShader = nullptr;
+	m_StreakSourceShader = nullptr;
+	m_SplashSourceShader = nullptr;
 	m_SurfaceRippleShader = nullptr;
 	m_Scene = nullptr;
 }
@@ -271,5 +275,31 @@ void VansRainRenderSystem::Render(
 	};
 	drawInstances(*m_StreakShader, DoubleConeSegments * 6u, 1u);
 	drawInstances(*m_SplashShader, 6u, MaximumSplashCount);
+}
+
+bool VansRainRenderSystem::RecordSource(VansVKCommandBuffer& commandBuffer,
+	GlobalStateData& globalState, std::uint32_t firstToken, std::uint32_t sourceMode,const VkRect2D& region)
+{
+	if (!m_StreakSourceShader || !m_SplashSourceShader || m_Sets.size() != 2)
+		return false;
+	auto rainState = globalState;
+	rainState.vertexInputBindingDescriptions = nullptr;
+	rainState.vertexInputAttributeDescriptions = nullptr;
+	const auto draw = [&](VansGraphicsShader& shader, std::uint32_t token,
+		std::uint32_t vertices, std::uint32_t instances)
+	{
+		auto* pipeline = commandBuffer.EnsureGraphicsShader(shader, rainState, m_Layouts);
+		if (!pipeline) return false;
+		commandBuffer.BindGraphicsPipeline(*pipeline);
+		commandBuffer.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline, 0, m_Sets, {});
+        const std::array<std::uint32_t,6> push{token,sourceMode,static_cast<std::uint32_t>(region.offset.x),
+            static_cast<std::uint32_t>(region.offset.y),region.extent.width,region.extent.height};
+        commandBuffer.UpdatePushConstants(*pipeline,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,
+            0u,sizeof(push),push.data());
+		commandBuffer.Draw(vertices, instances, 0u, 0u);
+		return true;
+	};
+    return (sourceMode!=VANS_TRANSPARENCY_RAIN_SOURCE_CACHE || draw(*m_StreakSourceShader,firstToken,DoubleConeSegments*6u,1u)) &&
+        draw(*m_SplashSourceShader,firstToken+StreakPrimitiveCount,6u,MaximumSplashCount);
 }
 }

@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyTemporalState.glsl"
+layout(local_size_x=64) in;
+struct Case { uvec4 args; VansTransparencySurfaceRecordGPU layers[64]; };
+layout(std430,set=0,binding=0) readonly buffer Inputs { Case cases[]; };
+layout(std430,set=0,binding=1) writeonly buffer Outputs { uvec4 results[]; };
+layout(push_constant) uniform Params { uint count; } params;
+void main()
+{
+    uint index=gl_GlobalInvocationID.x;if(index>=params.count) return;
+    Case inputValue=cases[index];
+    TransparencyTemporalState state=TransparencyIdentityTemporalState();
+    for(uint remaining=inputValue.args.x;remaining>0u;--remaining)
+    {
+        TransparencyAccumulateTemporalSurface(state,inputValue.layers[remaining-1u]);
+        // A peeled pass persists exactly the same six words as the shared resolver.
+        if(inputValue.args.y!=0u && remaining%inputValue.args.y==0u)
+        {
+            uvec4 geometry;uvec2 masks;TransparencyPackTemporalState(state,geometry,masks);
+            state=TransparencyUnpackTemporalState(geometry,masks);
+        }
+    }
+    uvec4 geometry;uvec2 masks;TransparencyPackTemporalState(state,geometry,masks);
+    results[index*2u]=geometry;results[index*2u+1u]=uvec4(masks,0u,0u);
+}

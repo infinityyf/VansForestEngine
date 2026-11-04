@@ -100,7 +100,7 @@ VansPcgExecutionResult VansPcgExecutor::Generate(const VansPcgRecipeAsset& recip
 				return true;
 			};
 			if (layer.source == VansPcgSourceMode::Fixed && !addAuthored(layer.fixedInstances)) return fail(label + result.error);
-			const auto maskedFixedCount = layer.source == VansPcgSourceMode::Fixed && layer.category == VansPlantCategory::Tree
+			const auto maskedFixedCount = layer.source == VansPcgSourceMode::Fixed
 				? output.points.size() : 0;
 			if (!addAuthored(layer.addedInstances)) return fail(label + result.error);
 			std::unordered_map<std::uint64_t, std::size_t> pointIndices;
@@ -136,7 +136,7 @@ VansPcgExecutionResult VansPcgExecutor::Generate(const VansPcgRecipeAsset& recip
 					point.scale = edit.scale;
 				}
 			}
-			// 仅过滤固定树木的输出，保留作者数据供涂回/撤销恢复；使用最终根部位置。
+			// Filter the final authored roots; hard-only plans never receive a second density draw.
 			// 手工新增及显式 Lock 仍遵守原有的独立编辑语义。
 			for (std::size_t i = 0; i < maskedFixedCount; ++i)
 			{
@@ -144,7 +144,8 @@ VansPcgExecutionResult VansPcgExecutor::Generate(const VansPcgRecipeAsset& recip
 				if (removed.count(point.id) || locked.count(point.id)) continue;
 				++output.stats.candidates;
 				if (!VansPcgPointGenerator::PassesMask(layer.placement, density->mask,
-					exclusion ? &exclusion->mask : nullptr, point.position[0], point.position[2], point.id))
+					exclusion ? &exclusion->mask : nullptr, point.position[0], point.position[2], point.id,1,
+                    layer.fixedFilter==VansPcgFixedFilter::HardExclusions))
 				{
 					removed.insert(point.id);
 					++output.stats.maskRejected;
@@ -161,7 +162,8 @@ VansPcgExecutionResult VansPcgExecutor::Generate(const VansPcgRecipeAsset& recip
                 {
                     const float exclusion=splineField->SampleVegetationExclusion(point.position[0],point.position[2]);
 					const auto hash=PcgMix64(point.id ^ 0x93a9dc78ab1ce745ull);
-                    if (double(hash>>11)*(1.0/9007199254740992.0)<exclusion) {++output.stats.maskRejected;return true;}
+                    const bool hardOnly=layer.source==VansPcgSourceMode::Fixed&&layer.fixedFilter==VansPcgFixedFilter::HardExclusions;
+                    if (hardOnly?exclusion>=1.f-1.e-6f:double(hash>>11)*(1.0/9007199254740992.0)<exclusion) {++output.stats.maskRejected;return true;}
                 }
                 return false;
 			}), output.points.end());

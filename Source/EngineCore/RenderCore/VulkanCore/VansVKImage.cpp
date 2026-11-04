@@ -6,6 +6,7 @@
 #include "VansVKSampler.h"
 #include "../../Util/VansLog.h"
 #include <iostream>
+#include <cstdlib>
 
 namespace VansGraphics
 {
@@ -117,7 +118,7 @@ namespace VansGraphics
         }
     }
 
-    bool VansVKImage::CreateVulkanImage(VkDevice& logical_device, VkExtent3D size, VkFormat format, uint32_t mip_num, uint32_t layer_num, VkImageType type, VkImageUsageFlags usage, VkSampleCountFlagBits samples, bool isCube, bool need_raw_Data, bool combined_sampler, VkSamplerAddressMode addressMode, bool comparisonSampler, VkCompareOp comparisonOp)
+    bool VansVKImage::CreateVulkanImage(VkDevice& logical_device, VkExtent3D size, VkFormat format, uint32_t mip_num, uint32_t layer_num, VkImageType type, VkImageUsageFlags usage, VkSampleCountFlagBits samples, bool isCube, bool need_raw_Data, bool combined_sampler, VkSamplerAddressMode addressMode, bool comparisonSampler, VkCompareOp comparisonOp, VkImageViewType explicitViewType)
     {
         m_ImageDimention = size;
         //VK_IMAGE_TILING_OPTIMAL : 贴图在内存里的排布往往不是线性的，需要适配硬件快速采样，一般linear的tiling用于直接从COU上初始化或读取
@@ -175,8 +176,21 @@ namespace VansGraphics
             VANS_LOG_ERROR("Could not create image / allocate memory (VMA).");
             return false;
         }
+        static const bool profileResourceIdentities = []
+        {
+            const char* value = std::getenv("FORESTENGINE_RENDER_RESOURCE_PROFILE");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        // 默认关闭；覆盖未注册到材质管理器的附件和内部图像，关联验证器的真实句柄。
+        if (profileResourceIdentities)
+        {
+            VANS_LOG("[RenderImageIdentity] image=" << m_VansVKImage
+                << " extent=" << size.width << 'x' << size.height << 'x' << size.depth
+                << " format=" << format << " mips=" << mip_num
+                << " layers=" << m_ImageCreateInfo.arrayLayers << " usage=" << usage);
+        }
         //create image view
-        VkImageViewType view_type = ConvertImageViewType(type, isCube, layer_num);
+        VkImageViewType view_type = explicitViewType == VK_IMAGE_VIEW_TYPE_MAX_ENUM ? ConvertImageViewType(type, isCube, layer_num) : explicitViewType;
         // m_ImageAspect 包含所有平面（depth+stencil），用于 pipeline barrier 覆盖全部平面
         m_ImageAspect = ConvertImageViewAspect(format);
         // 采样 view 只能有单一 aspect：depth-stencil 图像的采样 view 只用 DEPTH_BIT，

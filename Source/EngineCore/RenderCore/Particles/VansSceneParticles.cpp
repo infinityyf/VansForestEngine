@@ -244,3 +244,6 @@ std::shared_ptr<const VansParticleRenderAsset> VansScene::PrepareParticleRenderA
     return binding;
 }
 }
+
+void VansGraphics::VansScene::ResolveParticleRenderFrame(bool accepted)
+{ m_ParticleRenderSystem.ResolveRecordedFrame(accepted); }

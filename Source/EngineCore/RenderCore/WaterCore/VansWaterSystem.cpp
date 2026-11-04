@@ -28,6 +28,7 @@ VansWaterSystem::ResourceImages VansWaterSystem::GetResourceImages()
     const bool fftReady = m_WaterMaterial != nullptr &&
         m_WaterMaterial->m_Config.m_Spectrum.m_Mode == VansWaveMode::FFT &&
         m_WaterFFT != nullptr && m_WaterFFT->IsReady();
+    const auto skyImages = m_SkyReflection.Images(m_Device->GetFrameResourceSlot());
     return {
         m_WaveDisplacementImage.GetImage(), m_WaveDerivativeImage.GetImage(),
         m_FlowMapImage.GetImage(),
@@ -38,7 +39,8 @@ VansWaterSystem::ResourceImages VansWaterSystem::GetResourceImages()
         m_WaterRefractionImage.GetImage(), m_WaterThicknessImage.GetImage(),
         m_WaterVolumeRawColorImage.GetImage(), m_WaterVolumeRawTransmittanceImage.GetImage(),
         m_WaterVolumeRawDepthImage.GetImage(), m_WaterVolumeColorImage.GetImage(),
-        m_WaterVolumeTransmittanceImage.GetImage(), m_WaterVolumeDepthImage.GetImage()
+        m_WaterVolumeTransmittanceImage.GetImage(), m_WaterVolumeDepthImage.GetImage(),
+        skyImages.radiance, skyImages.specular
     };
 }
 
@@ -867,6 +869,12 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
     }
 
     m_Initialized = true;
+    if (!m_SkyReflection.Initialize(*device))
+    {
+        VANS_LOG_ERROR("[VansWaterSystem] Private sky reflection initialization failed");
+        Shutdown();
+        return;
+    }
     VANS_LOG("[VansWaterSystem] Initialize: " << renderWidth << "x" << renderHeight
              << " waterLevel=" << m_WaterLevel
              << " meshDim=" << m_GeometryClipmap->GetMeshDim());
@@ -1235,6 +1243,11 @@ void VansWaterSystem::SetupDescriptors(
             frame.compPassSet, WATER_COMP_BINDING_CASCADE_SHADOW,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             { { renderPassManager->GetCascadeShadowCompareSampler(), renderPassManager->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
+        descMgr->WriteImageDescriptor(frame.compPassSet, WATER_COMP_BINDING_SKY_SPECULAR,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {m_SkyReflection.SpecularDescriptor(slot)});
+        descMgr->WriteBufferDescriptor(frame.compPassSet, WATER_COMP_BINDING_SSR_PARAMS,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            {{GetNativeBuffer(frame.ssrParamsBuffer,frame.ssrParamsCreated),0,sizeof(WaterSSRParamsGPU)}});
         descMgr->CommitDescriptorUpdates();
         }
     }
@@ -1447,6 +1460,7 @@ void VansWaterSystem::Shutdown()
 
     VkDevice dev = m_Device->GetLogicDevice();
     auto*  descMgr = VansVKDescriptorManager::GetInstance();
+    m_SkyReflection.Shutdown();
 
     auto destroySet = [descMgr](VkDescriptorSet& descriptorSet)
     {
@@ -1492,6 +1506,7 @@ void VansWaterSystem::Shutdown()
     if (m_SSRLayout != VK_NULL_HANDLE)        { descMgr->ReleaseDescriptorSetLayout(m_SSRLayout);      m_SSRLayout      = VK_NULL_HANDLE; }
     if (m_RefractionLayout != VK_NULL_HANDLE) { descMgr->ReleaseDescriptorSetLayout(m_RefractionLayout); m_RefractionLayout = VK_NULL_HANDLE; }
     if (m_ThicknessLayout != VK_NULL_HANDLE)   { descMgr->ReleaseDescriptorSetLayout(m_ThicknessLayout); m_ThicknessLayout = VK_NULL_HANDLE; }
+    
     if (m_VolumeLayout != VK_NULL_HANDLE) { descMgr->ReleaseDescriptorSetLayout(m_VolumeLayout); m_VolumeLayout = VK_NULL_HANDLE; }
     if (m_VolumeFilterLayout != VK_NULL_HANDLE) { descMgr->ReleaseDescriptorSetLayout(m_VolumeFilterLayout); m_VolumeFilterLayout = VK_NULL_HANDLE; }
 
@@ -2315,6 +2330,8 @@ void VansWaterSystem::DispatchWaterVolumeCS(VansVKCommandBuffer& cmd)
     m_VolumeOutputReady = true;
 }
 
+
+
 void VansWaterSystem::DispatchWaterVolumeFilterCS(VansVKCommandBuffer& cmd)
 {
     if (!m_Initialized || !m_DescriptorsReady)
@@ -2378,6 +2395,14 @@ void VansWaterSystem::DispatchWaterVolumeFilterCS(VansVKCommandBuffer& cmd)
 }
 // ============================================================
 // ============================================================
+bool VansWaterSystem::DispatchSkyReflection(VansVKCommandBuffer& cmd,
+    VansVolumetricCloudSystem& clouds, const glm::vec3& cameraPosition)
+{
+    if (!m_Initialized || !m_DescriptorsReady) return false;
+    return m_SkyReflection.Record(cmd, m_GlobalLayout, m_GlobalSet, clouds,
+        glm::vec3(0.0f, m_WaterLevel - cameraPosition.y, 0.0f));
+}
+
 void VansWaterSystem::RenderWaterComposite(VansVKCommandBuffer& cmd, GlobalStateData& globalState)
 {
     if (!m_Initialized || !m_DescriptorsReady)

@@ -1,6 +1,6 @@
 #ifndef GI_RECEIVER_VISIBILITY_EXTENDED_SEARCH_GLSL
 #define GI_RECEIVER_VISIBILITY_EXTENDED_SEARCH_GLSL
-// 优化 3：基础 2x2 未覆盖所有候选时才检查 3x3 的额外位置；世界空间容差不放宽。
+// 基础 2x2 未覆盖所有候选时才检查 3x3 的额外位置；世界空间容差不放宽。
 void GI_SearchExtendedReceiverHistory(vec2 cachePixel, ivec2 base, vec4 position,
     vec3 normal, float material, float footprint, uint count, uint maximumAge,
     inout GIReceiverVisibilityRecord record, inout float bestDistance)

@@ -21,29 +21,6 @@ namespace VansGraphics
             return glm::dot(delta, delta);
         }
 
-        glm::dvec3 ClosestPoint(const VansGeometryTriangle& triangle, const glm::dvec3& p)
-        {
-            const glm::dvec3 a(triangle.a), b(triangle.b), c(triangle.c);
-            const auto ab = b - a, ac = c - a, ap = p - a;
-            const double d1 = glm::dot(ab, ap), d2 = glm::dot(ac, ap);
-            if (d1 <= 0.0 && d2 <= 0.0) return a;
-            const auto bp = p - b;
-            const double d3 = glm::dot(ab, bp), d4 = glm::dot(ac, bp);
-            if (d3 >= 0.0 && d4 <= d3) return b;
-            const double vc = d1 * d4 - d3 * d2;
-            if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) return a + ab * (d1 / (d1 - d3));
-            const auto cp = p - c;
-            const double d5 = glm::dot(ab, cp), d6 = glm::dot(ac, cp);
-            if (d6 >= 0.0 && d5 <= d6) return c;
-            const double vb = d5 * d2 - d1 * d6;
-            if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) return a + ac * (d2 / (d2 - d6));
-            const double va = d3 * d6 - d5 * d4;
-            if (va <= 0.0 && d4 >= d3 && d5 >= d6)
-                return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-            const double inverse = 1.0 / (va + vb + vc);
-            return a + ab * (vb * inverse) + ac * (vc * inverse);
-        }
-
         bool RayBox(const glm::dvec3& origin, const glm::dvec3& direction,
             const glm::vec3& minimum, const glm::vec3& maximum, double maxDistance)
         {
@@ -87,6 +64,30 @@ namespace VansGraphics
             return !separated(glm::cross(edges[0], edges[1]));
         }
     }
+
+    glm::dvec3 VansTriangleGeometryQuery::ClosestPointOnTriangle(const VansGeometryTriangle& triangle, const glm::dvec3& p)
+    {
+        const glm::dvec3 a(triangle.a), b(triangle.b), c(triangle.c);
+        const auto ab = b - a, ac = c - a, ap = p - a;
+        const double d1 = glm::dot(ab, ap), d2 = glm::dot(ac, ap);
+        if (d1 <= 0.0 && d2 <= 0.0) return a;
+        const auto bp = p - b;
+        const double d3 = glm::dot(ab, bp), d4 = glm::dot(ac, bp);
+        if (d3 >= 0.0 && d4 <= d3) return b;
+        const double vc = d1 * d4 - d3 * d2;
+        if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) return a + ab * (d1 / (d1 - d3));
+        const auto cp = p - c;
+        const double d5 = glm::dot(ab, cp), d6 = glm::dot(ac, cp);
+        if (d6 >= 0.0 && d5 <= d6) return c;
+        const double vb = d5 * d2 - d1 * d6;
+        if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) return a + ac * (d2 / (d2 - d6));
+        const double va = d3 * d6 - d5 * d4;
+        if (va <= 0.0 && d4 >= d3 && d5 >= d6)
+            return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        const double inverse = 1.0 / (va + vb + vc);
+        return a + ab * (vb * inverse) + ac * (vc * inverse);
+    }
+
 
     bool VansTriangleGeometryQuery::Build(
         std::vector<VansGeometryTriangle> triangles, std::string& error)
@@ -193,7 +194,7 @@ namespace VansGraphics
             for (uint32_t i = node.first; i < node.first + node.count; ++i)
             {
                 const uint32_t index = m_Order[i];
-                const auto point = ClosestPoint(m_Triangles[index], p);
+                const auto point = ClosestPointOnTriangle(m_Triangles[index], p);
                 const auto delta = point - p; const double squared = glm::dot(delta, delta);
                 if (squared < bestSquared || (squared == bestSquared && index < best))
                 { bestSquared = squared; best = index; bestPoint = point; }

@@ -1,0 +1,17 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "ClothGpuMesh.glsl"
+layout(local_size_x=64) in;
+void main()
+{
+    uint v=gl_GlobalInvocationID.x;if(v>=Word(0u).y)return;
+    uint binding=Word(2u).w+v*3u;uvec3 ids=Word(binding).xyz;
+    precise vec3 position=vec3(0);
+    if(ids.x==ids.y && ids.x==ids.z)position=particles[ids.x].xyz;
+    else
+    {
+        vec3 weights=meshWords[binding+1u].xyz,offset=meshWords[binding+2u].xyz;
+        for(uint k=0;k<3u;++k)position+=(particles[ids[k]].xyz+Rotation(ids[k])*offset)*weights[k];
+    }
+    localPositions[v]=vec4((inverseModel*vec4(position,1)).xyz,1);
+}

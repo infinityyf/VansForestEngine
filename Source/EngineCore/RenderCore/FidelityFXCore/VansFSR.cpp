@@ -37,6 +37,37 @@ namespace
 			VANS_LOG_WARN("[FSR SDK] " << text);
 	}
 
+	void DestroyFSRContexts(ffx::Context& upscale,ffx::Context& reactive,bool& destructionFailed)
+	{
+		if (reactive)
+		{
+			if (!destructionFailed)
+			{
+				const ffx::ReturnCode result = ffx::DestroyContext(reactive);
+				if (result != ffx::ReturnCode::Ok)
+				{
+					destructionFailed = true;
+					VANS_LOG_ERROR("[FSR] Reactive context destruction failed, code="
+						<< static_cast<std::uint32_t>(result));
+				}
+			}
+			reactive = nullptr;
+		}
+
+		if (upscale)
+		{
+			const ffx::ReturnCode result = ffx::DestroyContext(upscale);
+			if (result != ffx::ReturnCode::Ok)
+			{
+				destructionFailed = true;
+				VANS_LOG_ERROR("[FSR] Context destruction failed, code="
+					<< static_cast<std::uint32_t>(result));
+			}
+			upscale = nullptr;
+		}
+
+	}
+
 	bool IsValidImageInput(
 		VkImage image,
 		const VkImageCreateInfo& createInfo,
@@ -119,7 +150,21 @@ namespace VansGraphics
 		VansVKImage& outputImage,
 		std::uint32_t framesInFlight)
 	{
-		Cleanup();
+        // Same-sized public images may already be borrowed by this frame's editor draw data.
+        const bool reusePublicImages=m_Device==device && m_PhysicalDevice==physicalDevice &&
+            m_RenderWidth==renderWidth && m_RenderHeight==renderHeight &&
+            m_DisplayWidth==displayWidth && m_DisplayHeight==displayHeight &&
+            m_OutputImage==&outputImage && m_ReactiveMaskImage && m_TransparencyAndCompositionImage;
+        const auto releaseContextsForInitialization=[&]()
+        {
+            if(reusePublicImages)
+            {
+                DestroyFSRContexts(m_UpscalingContext,m_ReactiveMaskContext,m_ContextDestructionFailed);
+                m_Diagnostics.contextReady=false;
+            }
+            else Cleanup();
+        };
+        releaseContextsForInitialization();
 		if (m_ContextDestructionFailed)
 		{
 			m_Diagnostics.lastError =
@@ -179,7 +224,7 @@ namespace VansGraphics
 			m_Diagnostics.lastError = "FSR jitter phase query failed";
 			VANS_LOG_ERROR("[FSR] Jitter phase query failed, code="
 				<< m_Diagnostics.lastQueryReturnCode);
-			Cleanup();
+            releaseContextsForInitialization();
 			return false;
 		}
 
@@ -206,18 +251,18 @@ namespace VansGraphics
 			}
 			return true;
 		};
-		if (!createMask(m_ReactiveMaskImage, "reactive") ||
-			!createMask(m_TransparencyAndCompositionImage, "transparency/composition"))
+		if (!reusePublicImages && (!createMask(m_ReactiveMaskImage, "reactive") ||
+			!createMask(m_TransparencyAndCompositionImage, "transparency/composition")))
 		{
 			VANS_LOG_ERROR("[FSR] " << m_Diagnostics.lastError);
-			Cleanup();
+            releaseContextsForInitialization();
 			return false;
 		}
 
 		if (!ConfigureFrameConcurrency(framesInFlight))
 		{
 			m_Diagnostics.lastError = "FSR context frame concurrency configuration failed";
-			Cleanup();
+            releaseContextsForInitialization();
 			return false;
 		}
 
@@ -514,32 +559,7 @@ namespace VansGraphics
 				m_TransparencyAndCompositionImage->DestroyVulkanImage(m_Device);
 			m_TransparencyAndCompositionImage.reset();
 		}
-		if (m_ReactiveMaskContext)
-		{
-			if (!m_ContextDestructionFailed)
-			{
-				const ffx::ReturnCode result = ffx::DestroyContext(m_ReactiveMaskContext);
-				if (result != ffx::ReturnCode::Ok)
-				{
-					m_ContextDestructionFailed = true;
-					VANS_LOG_ERROR("[FSR] Reactive context destruction failed, code="
-						<< static_cast<std::uint32_t>(result));
-				}
-			}
-			m_ReactiveMaskContext = nullptr;
-		}
-
-		if (m_UpscalingContext)
-		{
-			const ffx::ReturnCode result = ffx::DestroyContext(m_UpscalingContext);
-			if (result != ffx::ReturnCode::Ok)
-			{
-				m_ContextDestructionFailed = true;
-				VANS_LOG_ERROR("[FSR] Context destruction failed, code="
-					<< static_cast<std::uint32_t>(result));
-			}
-			m_UpscalingContext = nullptr;
-		}
+		DestroyFSRContexts(m_UpscalingContext,m_ReactiveMaskContext,m_ContextDestructionFailed);
 
 		m_JitterPhaseCount = 0;
 		m_RenderWidth = 0;

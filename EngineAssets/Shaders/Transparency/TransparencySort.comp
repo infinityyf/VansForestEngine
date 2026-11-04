@@ -1,0 +1,180 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "TransparencyCapture.glsl"
+layout(local_size_x=VANS_TRANSPARENCY_SORT_GROUP_SIZE) in;
+layout(push_constant) uniform Params { VansTransparencyCaptureParamsGPU frame; } params;
+// Front 与 protected 是同一完整逻辑数组；payload 引用随 record 保留。
+uint RecordSlot(uint pixel, uint protectedOffset, uint index)
+{
+    return index < VANS_TRANSPARENCY_FRONT_LAYER_COUNT ? pixel * VANS_TRANSPARENCY_FRONT_LAYER_COUNT + index :
+        params.frame.frontKeyCapacity + protectedOffset + index - VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
+}
+void SwapOrder(uint a, uint b)
+{
+    uvec2 key = transparencyFrontKeys[a];
+    uint order = transparencyRecords[a].mediaPrefixIndex;
+    transparencyFrontKeys[a] = transparencyFrontKeys[b];
+    transparencyRecords[a].mediaPrefixIndex = transparencyRecords[b].mediaPrefixIndex;
+    transparencyFrontKeys[b] = key;
+    transparencyRecords[b].mediaPrefixIndex = order;
+}
+void Sift(uint pixel, uint offset, uint root, uint count)
+{
+    if (root >= count/2u) return;
+    uint destination = RecordSlot(pixel,offset,root);
+    uvec2 key = transparencyFrontKeys[destination];
+    uint order = transparencyRecords[destination].mediaPrefixIndex;
+    bool moved = false;
+    while (root < count/2u)
+    {
+        uint child = root*2u+1u;
+        uint childSlot = RecordSlot(pixel,offset,child);
+        uvec2 childKey = transparencyFrontKeys[childSlot];
+        if (child+1u < count)
+        {
+            uint nextSlot = RecordSlot(pixel,offset,child+1u);
+            uvec2 nextKey = transparencyFrontKeys[nextSlot];
+            if (TransparencyKeyLess(childKey,nextKey))
+            { ++child; childSlot = nextSlot; childKey = nextKey; }
+        }
+        if (!TransparencyKeyLess(key,childKey)) break;
+        transparencyFrontKeys[destination] = childKey;
+        transparencyRecords[destination].mediaPrefixIndex = transparencyRecords[childSlot].mediaPrefixIndex;
+        root = child; destination = childSlot; moved = true;
+    }
+    if (moved)
+    {
+        transparencyFrontKeys[destination] = key;
+        transparencyRecords[destination].mediaPrefixIndex = order;
+    }
+}
+bool RecordMatches(uint slot)
+{
+    uvec2 key = transparencyFrontKeys[slot];
+    return all(notEqual(key, uvec2(VANS_TRANSPARENCY_EMPTY_KEY))) &&
+        key.x == transparencyRecords[slot].orderedDepth && key.y == transparencyRecords[slot].stableToken;
+}
+void ReportInvalid()
+{
+    atomicOr(transparencyMetadata[params.frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_CAPTURE_ERRORS], 1u);
+}
+void main()
+{
+    uint pixel = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    uint pixels = params.frame.frontKeyCapacity / VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
+    if (pixel >= pixels) return;
+    uint pages = transparencyMetadata[params.frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ACTIVE_PAGES];
+    if (pages > params.frame.activeTileCapacity)
+    {
+        atomicOr(transparencyMetadata[params.frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
+        return;
+    }
+    if (pixel == 0u &&
+        ((pages < params.frame.activeTileCapacity && transparencyMetadata[params.frame.activeTileListOffset + pages] != VANS_TRANSPARENCY_EMPTY_KEY) ||
+         (pages != 0u && transparencyMetadata[params.frame.activeTileListOffset + pages - 1u] >= params.frame.tileCount)))
+        atomicOr(transparencyMetadata[params.frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
+    if (pixel >= pages * (VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE)) return;
+    if (transparencyMetadata[params.frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS] != 0u) return;
+    uint count = transparencyMetadata[params.frame.protectedCountOffset + pixel];
+    uint offset = transparencyMetadata[params.frame.protectedCountOffset + pixels + pixel];
+    uint cursor = params.frame.protectedCountOffset + 2u*pixels + pixel;
+    if (transparencyMetadata[cursor] != 0u)
+    {
+        ReportInvalid();
+        return;
+    }
+    // 倒计数不跨 Capture/Sort 边界泄漏；消费者继续读取已完成的 protected 游标。
+    transparencyMetadata[cursor] = count;
+    if (count > params.frame.protectedRecordCapacity || offset > params.frame.protectedRecordCapacity-count) return;
+    uint frontCount = 0u;
+    for (uint rank = 0u; rank < VANS_TRANSPARENCY_FRONT_LAYER_COUNT; ++rank)
+    {
+        uint slot = pixel * VANS_TRANSPARENCY_FRONT_LAYER_COUNT + rank;
+        if (all(equal(transparencyFrontKeys[slot],uvec2(VANS_TRANSPARENCY_EMPTY_KEY)))) continue;
+        if (rank != frontCount || !RecordMatches(slot)) { ReportInvalid(); return; }
+        ++frontCount;
+    }
+    if ((count != 0u && frontCount != VANS_TRANSPARENCY_FRONT_LAYER_COUNT) || count > 0xffffffffu-frontCount)
+    { ReportInvalid(); return; }
+    uint total = frontCount+count;
+    for (uint index = frontCount; index < total; ++index)
+        if (!RecordMatches(RecordSlot(pixel,offset,index))) { ReportInvalid(); return; }
+    if (total == 0u) return;
+    if (total == 1u)
+    {
+        transparencyRecords[RecordSlot(pixel,offset,0u)].mediaPrefixIndex = 0u;
+        return;
+    }
+    // Prefix 尚未发布；借用该字段保存置换，排序阶段不反复搬运 48 B record。
+    for (uint index = 0u; index < total; ++index)
+        transparencyRecords[RecordSlot(pixel,offset,index)].mediaPrefixIndex = index;
+    // 短数组只移动 key/置换；16 是算法分界，不是记录数量或质量上限。
+    if (total <= 16u)
+    {
+        for (uint index = 1u; index < total; ++index)
+        {
+            uint slot = RecordSlot(pixel,offset,index);
+            uvec2 key = transparencyFrontKeys[slot];
+            uint order = transparencyRecords[slot].mediaPrefixIndex;
+            uint destination = index;
+            while (destination > 0u)
+            {
+                uint previous = RecordSlot(pixel,offset,destination-1u);
+                if (!TransparencyKeyLess(key,transparencyFrontKeys[previous])) break;
+                uint target = RecordSlot(pixel,offset,destination);
+                transparencyFrontKeys[target] = transparencyFrontKeys[previous];
+                transparencyRecords[target].mediaPrefixIndex = transparencyRecords[previous].mediaPrefixIndex;
+                --destination;
+            }
+            uint target = RecordSlot(pixel,offset,destination);
+            transparencyFrontKeys[target] = key;
+            transparencyRecords[target].mediaPrefixIndex = order;
+        }
+    }
+    else
+    {
+        for (uint index = total/2u; index > 0u; --index) Sift(pixel,offset,index-1u,total);
+        for (uint end = total-1u; end > 0u; --end)
+        {
+            SwapOrder(RecordSlot(pixel,offset,0u),RecordSlot(pixel,offset,end));
+            Sift(pixel,offset,0u,end);
+        }
+    }
+    // 每个置换环只搬运一次原记录，payload 引用随记录移动。固定点以自身索引标记。
+    for (uint first = 0u; first < total; ++first)
+    {
+        uint firstSlot = RecordSlot(pixel,offset,first);
+        uint next = transparencyRecords[firstSlot].mediaPrefixIndex;
+        if (next == first) continue;
+        VansTransparencySurfaceRecordGPU saved = transparencyRecords[firstSlot];
+        uint destination = first;
+        bool complete = false;
+        for (uint step = 0u; step < total; ++step)
+        {
+            if (next >= total) { ReportInvalid(); return; }
+            uint destinationSlot = RecordSlot(pixel,offset,destination);
+            if (next == first)
+            {
+                transparencyRecords[destinationSlot] = saved;
+                transparencyRecords[destinationSlot].mediaPrefixIndex = destination;
+                complete = true;
+                break;
+            }
+            VansTransparencySurfaceRecordGPU value = transparencyRecords[RecordSlot(pixel,offset,next)];
+            transparencyRecords[destinationSlot] = value;
+            transparencyRecords[destinationSlot].mediaPrefixIndex = destination;
+            destination = next;
+            next = value.mediaPrefixIndex;
+        }
+        if (!complete) { ReportInvalid(); return; }
+    }
+    for (uint index = 0u; index < total; ++index)
+    {
+        uint slot = RecordSlot(pixel,offset,index);
+        transparencyRecords[slot].mediaPrefixIndex = 0u;
+        if (!RecordMatches(slot)) { ReportInvalid(); return; }
+    }
+    for (uint index = 1u; index < total; ++index)
+        if (!TransparencyKeyLess(transparencyFrontKeys[RecordSlot(pixel,offset,index-1u)],
+            transparencyFrontKeys[RecordSlot(pixel,offset,index)])) { ReportInvalid(); return; }
+}

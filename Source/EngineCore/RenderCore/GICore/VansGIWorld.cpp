@@ -1,5 +1,6 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansGIWorld.h"
+#include "../VulkanCore/VansFrameSubmitOrchestrator.h"
 #include "VansGIProbeDispatchParameters.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansJobSystem.h"
@@ -45,7 +46,7 @@ namespace VansGraphics
         // 引擎约定 JobSystem 最后关闭；销毁时等待本对象已经提交的 CPU 工作，工作线程不访问 GPU。
         if(m_BuildFuture.valid())m_BuildFuture.wait();
         if(!m_Device)return;
-        m_Trace.reset();m_Lighting.reset();m_Visibility.reset();m_Bias.reset();m_Atlas.reset();m_State.reset();
+        m_Geometry.reset();m_Trace.reset();m_Lighting.reset();m_Visibility.reset();m_Bias.reset();m_Atlas.reset();m_State.reset();
         auto* descriptors=VansVKDescriptorManager::GetInstance();
         descriptors->DestroyDescriptorSet(m_Sets);descriptors->ReleaseDescriptorSetLayout(m_Layout);
         for(auto& b:m_Buffers)b.DestroyVulkanBuffer(m_Device->GetLogicDevice());
@@ -253,28 +254,37 @@ namespace VansGraphics
         MakeBuffer(m_Buffers[5],m_Materials.data(),m_Materials.size()*sizeof(glm::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             size_t(MaxWorldMaterials)*sizeof(glm::vec4));
         MakeBuffer(m_Buffers[6],terrainColors.data(),terrainColors.size()*sizeof(glm::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        MakeBuffer(m_Buffers[7],nullptr,sizeof(uint32_t)*kGIMaximumRegionCount+size_t(std::max(rayCapacity,1u))*sizeof(glm::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        MakeBuffer(m_Buffers[7],nullptr,size_t(std::max(rayCapacity,1u))*sizeof(glm::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         auto* manager=VansVKDescriptorManager::GetInstance();std::vector<VkDescriptorSetLayoutBinding> bindings;
         for(uint32_t i=0;i<m_Buffers.size();++i)bindings.push_back({i,i?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         Require(manager->CreateDesciptorSetLayout(bindings,m_Layout)&&manager->AllocateDescriptorSet({m_Layout},m_Sets),"GI world descriptors failed");
         manager->BeginDescriptorUpdate();for(uint32_t i=0;i<m_Buffers.size();++i)manager->WriteBufferDescriptor(m_Sets[0],i,i?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             {{m_Buffers[i].GetNativeBuffer(),0,m_Buffers[i].GetBufferSize()}});manager->UpdateDescriptorSets();
+        m_Geometry=LoadShader("GIWorldGeometry",sizeof(VansGIProbeDispatchParameters));
         m_Trace=LoadShader("GIWorldTrace",sizeof(VansGIProbeDispatchParameters));m_Lighting=LoadShader("GIWorldLighting",sizeof(VansGIProbeDispatchParameters));
         m_Visibility=LoadShader("GIWorldReceiverVisibility");m_Bias=LoadShader("GIWorldReceiverBias");
         m_Atlas=LoadShader("GIWorldAtlas",sizeof(VansGIProbeDispatchParameters));m_State=LoadShader("GIWorldState",sizeof(VansGIProbeDispatchParameters));
     }
-    uint32_t VansGIWorld::RecordScatterRanges(VansVKCommandBuffer& command,const std::array<uint32_t,kGIMaximumRegionCount>& rayCounts)
+    void VansGIWorld::AppendFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages,
+        VansGIWorldFrameAccess mode) const
     {
-        std::array<glm::uvec4,kGIMaximumRegionCount/4> offsets{};uint64_t total=0;
-        for(size_t i=0;i<rayCounts.size();++i)
+        constexpr const char* names[] = {"GIWorldParameters", "GIWorldHeight", "GIWorldHeightRanges",
+            "GIWorldPages", "GIWorldVoxels", "GIWorldMaterials", "GIWorldTerrainColor", "GIWorldScatter"};
+        for (size_t index = 0; index < m_Buffers.size(); ++index)
         {
-            Require(total<=UINT32_MAX,"GI scatter offset overflow");
-            offsets[i/4][i%4]=uint32_t(total);total+=rayCounts[i];
+            if (mode == VansGIWorldFrameAccess::Sample && index == 7u) continue;
+            const auto handle = m_Buffers[index].GetNativeBuffer();
+            if (!handle) continue;
+            const bool write = mode == VansGIWorldFrameAccess::Trace ||
+                (mode == VansGIWorldFrameAccess::Lighting && index == 7u);
+            VkAccessFlags access = index == 0u ? VK_ACCESS_UNIFORM_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
+            if (write && index == 7u) access |= VK_ACCESS_SHADER_WRITE_BIT;
+            if (mode == VansGIWorldFrameAccess::Trace) access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            node.resources.push_back({names[index], stages, access, VK_IMAGE_LAYOUT_UNDEFINED,
+                false, write, true, false, VansPhysicalResourceIdentity::ForBuffer(handle)});
         }
-        Require(total<=(m_Buffers[7].GetBufferSize()-sizeof(offsets))/sizeof(glm::vec4),"GI scatter work exceeds shared ray capacity");
-        command.UpdateBuffer(m_Buffers[7].GetNativeBuffer(),0,sizeof(offsets),offsets.data());
-        return sizeof(offsets);
     }
+
     bool VansGIWorld::ApplyHeightPatch(uint32_t x,uint32_t z,uint32_t w,uint32_t h,
         const std::vector<uint8_t>& pixels,GIWorldHeightData::Patch& changed)
     {
@@ -377,7 +387,7 @@ namespace VansGraphics
         const std::filesystem::path& artifactRoot,
         std::vector<Vans::VansShaderCookProgram>& programs,std::string& error)
     {
-        for(const char* name:{"GIWorldTexture","GIWorldTrace","GIWorldLighting","GIWorldReceiverVisibility","GIWorldReceiverBias","GIWorldAtlas","GIWorldState"})
+        for(const char* name:{"GIWorldTexture","GIWorldGeometry","GIWorldTrace","GIWorldLighting","GIWorldReceiverVisibility","GIWorldReceiverBias","GIWorldAtlas","GIWorldState"})
         {
             Vans::VansShaderCompileRequest request;request.programId=std::string("GIWorld/")+name;
             request.sourceFolder=std::filesystem::path(shaderRoot)/"GIWorld";request.includeRoots.push_back(shaderRoot);
@@ -652,9 +662,23 @@ namespace VansGraphics
             catch(const std::exception& error)
             {VANS_LOG_ERROR("[GIWorldCapture] preparation rejected: "<<error.what());return false;}
         }
-        // 请求表包含所有尚未发布的修改；A 被 B 合并时，不能丢掉 A 修改过的其他区块。
         const auto updatedChunks=prepared.size();
         for(const auto& key:changes.removed)prepared.emplace(key,nullptr);
+        // 更新和删除必须一起撤销旧几何的查询租约；新捕获失败不改变已发布状态。
+        auto invalidations=m_SourceInvalidations;
+        for(const auto& item:prepared) {
+            const auto old=m_SourceChunks.find(item.first);
+            if(old==m_SourceChunks.end())continue;
+            const auto& before=*old->second;
+            const bool unchanged=item.second && item.second->transforms==before.source->transforms &&
+                item.second->definition->parts==before.source->definition->parts;
+            if(unchanged)invalidations.erase(item.first);
+            else {
+                auto& regions=invalidations[item.first];regions.clear();regions.reserve(before.instances.size());
+                for(const auto& instance:before.instances)regions.push_back({instance.minimum,instance.maximum});
+            }
+        }
+        // 请求表包含所有尚未发布的修改；A 被 B 合并时，不能丢掉 A 修改过的其他区块。
         // 提交前准备容量，同时保持摊销增长；逐个引入新模型不能每次复制整个缓存。
         const auto reserveAppend=[](auto& destination,size_t count)
         {
@@ -679,6 +703,9 @@ namespace VansGraphics
         for(auto& item:prepared)
             if(auto found=m_SourceChanges.find(item.first);found!=m_SourceChanges.end())found->second.swap(item.second);
         m_SourceChanges.merge(prepared);
+        m_SourceInvalidations.swap(invalidations);m_SourceValidityDirty=true;
+        for(const auto& item:m_SourceInvalidations)for(const auto& bounds:item.second)
+            VansGIWorldQueryChanges::Include(m_PendingGeometryBounds,bounds);
         m_SourceUpdateStats.updatedChunks=updatedChunks;m_SourceUpdateStats.removedChunks=changes.removed.size();
         m_SourceUpdateStats.submittedInstances=submittedInstances;
         m_MaterialRefreshPending|=refreshMaterials;
@@ -867,20 +894,12 @@ namespace VansGraphics
                 if(changedSources)
                 {
                     const std::vector<GIWorldInstance> empty;
-                    std::vector<GIWorldBounds> dirtyRegions;
-                    auto include=[&](const auto& before,const auto& after)
-                    {
-                        const auto bounds=GIWorldChangedInstanceRegions(before,after);
-                        dirtyRegions.insert(dirtyRegions.end(),bounds.begin(),bounds.end());
-                    };
                     // 全区块引用表复制也属于后台规划；主线程只传递未发布的少量改动。
                     result.chunks=m_SourceChunks;
                     for(const auto& item:*requests)
                     {
-                        auto old=m_SourceChunks.find(item.first);
                         if(!item.second)
                         {
-                            if(old!=m_SourceChunks.end())include(old->second->instances,empty);
                             result.chunks.erase(item.first);
                         }
                         else
@@ -891,11 +910,9 @@ namespace VansGraphics
                             if(!model->cells.empty())for(const auto& transform:item.second->transforms)
                                 chunk->instances.push_back(MakeGIWorldInstance(model,transform));
                             result.preparedInstances+=chunk->instances.size();
-                            include(old==m_SourceChunks.end()?empty:old->second->instances,chunk->instances);
                             result.chunks[item.first]=std::move(chunk);
                         }
                     }
-                    result.changed=GIWorldDirtyRegions(std::move(dirtyRegions));
                     size_t count=0;for(const auto& item:result.chunks)count+=item.second->instances.size();
                     std::vector<GIWorldInstance> captured;captured.reserve(count);
                     for(const auto& item:result.chunks)captured.insert(captured.end(),item.second->instances.begin(),item.second->instances.end());
@@ -904,6 +921,18 @@ namespace VansGraphics
                     result.replacement->Reset(m_Settings,std::move(captured),center);
                     Require((result.replacement->AvailableLevels()&(1u<<(result.replacement->LevelCount()-1)))!=0,
                         "GI edited world exceeds the supported hierarchical coordinate range");
+                    const uint32_t levels=std::max(m_Builder.LevelCount(),result.replacement->LevelCount());
+                    const float maximumVoxelSize=m_Settings.voxelSize*float(1u<<(levels-1u));
+                    std::vector<GIWorldBounds> dirtyRegions;
+                    for(const auto& item:*requests)
+                    {
+                        const auto before=m_SourceChunks.find(item.first),after=result.chunks.find(item.first);
+                        const auto bounds=GIWorldChangedInstanceRegions(
+                            before==m_SourceChunks.end()?empty:before->second->instances,
+                            after==result.chunks.end()?empty:after->second->instances,maximumVoxelSize);
+                        dirtyRegions.insert(dirtyRegions.end(),bounds.begin(),bounds.end());
+                    }
+                    result.changed=GIWorldDirtyRegions(std::move(dirtyRegions));
                 }
             }
             if(!result.replacement && moved)
@@ -1045,6 +1074,35 @@ namespace VansGraphics
         }
         return completed.changed.Empty()?nullptr:&completed.changed;
     }
+    void VansGIWorld::RecordSourceQueryValidity(VansVKCommandBuffer& command,VansGIWorldUploadWork& work)
+    {
+        if(m_InstanceGeneration==m_PublishedInstanceGeneration && !m_SourceInvalidations.empty())
+        {m_SourceInvalidations.clear();m_SourceValidityDirty=true;}
+        if(!m_SourceValidityDirty && (!m_SourceOverlayActive || work.pageTableBytes==0))return;
+        if(m_SourceInvalidations.empty() && !m_SourceOverlayActive)
+        {m_SourceValidityDirty=false;m_SourceInvalidatedReadyPages=0;return;}
+        std::vector<GIWorldBounds> regions;
+        for(const auto& item:m_SourceInvalidations)regions.insert(regions.end(),item.second.begin(),item.second.end());
+        const GIWorldDirtyRegions invalid(std::move(regions));
+        m_SourceQueryPages=m_Pages;m_SourceInvalidatedReadyPages=0;
+        for(auto& page:m_SourceQueryPages)if(page.data.x!=~0u && page.data.y &&
+            invalid.IntersectsPage({page.key.x,page.key.y,page.key.z,page.key.w},m_Settings.voxelSize))
+        {page.data.y=0;++m_SourceInvalidatedReadyPages;}
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{barrier});
+        const auto* bytes=reinterpret_cast<const uint8_t*>(m_SourceQueryPages.data());
+        const size_t total=m_SourceQueryPages.size()*sizeof(GIWorldPageGPU);
+        for(size_t offset=0;offset<total;offset+=65536) {
+            const auto length=std::min<size_t>(65536,total-offset);
+            command.UpdateBuffer(m_Buffers[3].GetNativeBuffer(),offset,length,bytes+offset);
+            work.pageTableBytes+=length;++work.updateCommands;
+        }
+        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{barrier});
+        m_SourceOverlayActive=!m_SourceInvalidations.empty();m_SourceValidityDirty=false;
+    }
     VansGIWorldUploadWork VansGIWorld::RecordUpdates(VansVKCommandBuffer& command)
     {
         VANS_CPU_SCOPE(GIProfileScope(GICostStage::WorldRecord));
@@ -1053,8 +1111,9 @@ namespace VansGraphics
         VansGIWorldUploadWork work;
         const auto finish=[&]()
         {
+            RecordSourceQueryValidity(command,work);
             work.bufferCapacityBytes=BufferCapacityBytes();work.mappedBricks=uint32_t(m_PageSlots.size());
-            work.readyBricks=m_ReadyBricks;work.brickCapacity=m_Settings.maxBricks;work.pendingBuildBricks=m_PendingBricks;
+            work.readyBricks=m_ReadyBricks-std::min(m_ReadyBricks,m_SourceInvalidatedReadyPages);work.brickCapacity=m_Settings.maxBricks;work.pendingBuildBricks=m_PendingBricks;
             return work;
         };
         // 高度数据和探针查询在同一 GI 提交链发布，不依赖异步 GBuffer 队列的录制顺序。

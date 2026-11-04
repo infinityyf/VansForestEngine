@@ -96,6 +96,7 @@ bool VansPcgRecipeCodec::Decode(const Value& root, VansPcgRecipeAsset& recipe, s
 			layerReader.IntegerField("seed", layer.seed);
 			layerReader.EnumField("source", layer.source, { { "density", VansPcgSourceMode::Density },
 				{ "count", VansPcgSourceMode::Count }, { "fixed", VansPcgSourceMode::Fixed } });
+            layerReader.OptionalEnumField("fixedFilter",layer.fixedFilter,{{"coverage",VansPcgFixedFilter::Coverage},{"hardExclusions",VansPcgFixedFilter::HardExclusions}});
 			if (layer.category == VansPlantCategory::Tree) layerReader.IntegerField("targetCount", layer.targetCount);
 			auto budget = layerReader.Object("budget");
 			budget.IntegerField("maxCandidates", layer.budget.maxCandidates);
@@ -160,6 +161,7 @@ bool VansPcgRecipeCodec::Encode(const VansPcgRecipeAsset& recipe, Value& root, s
 				{ "plant", PcgValue::Reference(layer.plant, "plantType") }, { "densityMask", PcgValue::Reference(layer.densityMask, "pcgMask") },
 				{ "exclusionMask", PcgValue::Reference(layer.exclusionMask, "pcgMask") }, { "seed", Value::Int(layer.seed) },
 				{ "source", Value::String(layer.source == VansPcgSourceMode::Density ? "density" : layer.source == VansPcgSourceMode::Count ? "count" : "fixed") },
+                {"fixedFilter",Value::String(layer.fixedFilter==VansPcgFixedFilter::Coverage?"coverage":"hardExclusions")},
 				{ "placement", Value::Object(std::move(placement)) },
 				{ "budget", Value::Object({ { "maxCandidates", Value::Int(layer.budget.maxCandidates) }, { "maxInstances", Value::Int(layer.budget.maxInstances) } }) },
 				{ "fixedInstances", WriteInstances(layer.fixedInstances) }, { "addedInstances", WriteInstances(layer.addedInstances) },

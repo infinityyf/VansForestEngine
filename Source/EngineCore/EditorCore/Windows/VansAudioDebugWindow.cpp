@@ -1,4 +1,6 @@
+#include "../VansEditorWidgets.h"
 #include "VansAudioDebugWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IAudioEditorAPI.h"
@@ -79,7 +81,7 @@ namespace VansGraphics
 		}
 
 		ImGui::Text("Runtime");
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		ImGui::Text("Audio System: %s", snapshot.audioSystemInitialized ? "Initialized" : "Not Initialized");
 		ImGui::Text("OpenAL EFX: %s", snapshot.efxSupported ? "Available" : "Unavailable");
 		ImGui::Text("Default Reverb Preset: %s", snapshot.defaultReverbPreset.c_str());
@@ -126,11 +128,11 @@ namespace VansGraphics
 		ImGui::Spacing();
 
 		ImGui::Text("Audio Buses");
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 
 		const std::vector<Vans::EditorAPI::AudioBusDebugState> rows = BuildBusRows(snapshot);
 		if (ImGui::BeginTable("AudioBusDebugTable", 7,
-			ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+			(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
 		{
 			ImGui::TableSetupColumn("Bus", ImGuiTableColumnFlags_WidthFixed, 110.0f);
 			ImGui::TableSetupColumn("Gain");
@@ -190,13 +192,13 @@ namespace VansGraphics
 
 		ImGui::Spacing();
 		ImGui::Text("Ducking Rules");
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		if (snapshot.duckingRules.empty())
 		{
 			ImGui::TextDisabled("No ducking rules registered");
 		}
 		else if (ImGui::BeginTable("AudioDuckingRuleDebugTable", 6,
-			ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+			(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
 		{
 			ImGui::TableSetupColumn("Trigger", ImGuiTableColumnFlags_WidthFixed, 90.0f);
 			ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthFixed, 90.0f);
@@ -227,13 +229,13 @@ namespace VansGraphics
 
 		ImGui::Spacing();
 		ImGui::Text("Audio Sources");
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		if (snapshot.sources.empty())
 		{
 			ImGui::TextDisabled("No Audio components in the runtime scene");
 		}
 		else if (ImGui::BeginTable("AudioSourceDebugTable", 13,
-			ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+			(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
 		{
 			ImGui::TableSetupColumn("Object", ImGuiTableColumnFlags_WidthFixed, 150.0f);
 			ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthFixed, 140.0f);
@@ -299,13 +301,13 @@ namespace VansGraphics
 
 		ImGui::Spacing();
 		ImGui::Text("Reverb Zones");
-		ImGui::Separator();
+		VansGraphics::VansEditorWidgets::TaskSpacing();
 		if (snapshot.reverbZones.empty())
 		{
 			ImGui::TextDisabled("No AudioVolume or AudioReverbZone components in the runtime scene");
 		}
 		else if (ImGui::BeginTable("AudioReverbZoneDebugTable", 8,
-			ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+			(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
 		{
 			ImGui::TableSetupColumn("Object", ImGuiTableColumnFlags_WidthFixed, 150.0f);
 			ImGui::TableSetupColumn("Shape", ImGuiTableColumnFlags_WidthFixed, 70.0f);

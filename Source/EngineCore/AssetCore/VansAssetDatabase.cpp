@@ -47,7 +47,6 @@ constexpr VansAssetTypeDescriptor AssetTypes[] =
 	{ VansAssetType::CameraRigProfile, "cameraRigProfile", ".vcamerarig", "CameraRigProfileImporter" },
 	{ VansAssetType::CameraShakeProfile, "cameraShakeProfile", ".vcamerashake", "CameraShakeProfileImporter" },
 	{ VansAssetType::GAFEditorLayout, "gafEditorLayout", ".gafeditorlayout", "GAFEditorLayoutImporter" },
-	{ VansAssetType::ClothProfile, "clothProfile", ".clothprofile", "ClothProfileImporter" },
 	{ VansAssetType::SkinProfile, "skinProfile", ".skinprofile", "SkinProfileImporter" },
 	{ VansAssetType::PostProcessProfile, "postProcessProfile", ".pprofile", "PostProcessProfileImporter" },
 	{ VansAssetType::RagdollProfile, "ragdollProfile", ".vragdoll", "RagdollProfileImporter" },

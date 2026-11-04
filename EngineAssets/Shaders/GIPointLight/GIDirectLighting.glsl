@@ -9,15 +9,25 @@ float FetchGICascadeDepth(sampler2D shadowMap, ivec2 texel)
     return texelFetch(shadowMap, clamp(texel, ivec2(0), size - ivec2(1)), 0).r;
 }
 
-float CompareGICascadeDepthBilinear(sampler2D shadowMap, vec2 texelPosition, float receiverDepth)
+float CompareGICascadeReceiverTexel(sampler2D shadowMap, ivec2 texel,
+    CascadeReceiver receiver, ivec2 size)
 {
-    ivec2 base = ivec2(floor(texelPosition - vec2(0.5)));
-    vec2 f = fract(texelPosition - vec2(0.5));
-    float c00 = FetchGICascadeDepth(shadowMap, base) < receiverDepth ? 0.0 : 1.0;
-    float c10 = FetchGICascadeDepth(shadowMap, base + ivec2(1, 0)) < receiverDepth ? 0.0 : 1.0;
-    float c01 = FetchGICascadeDepth(shadowMap, base + ivec2(0, 1)) < receiverDepth ? 0.0 : 1.0;
-    float c11 = FetchGICascadeDepth(shadowMap, base + ivec2(1, 1)) < receiverDepth ? 0.0 : 1.0;
-    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    texel = clamp(texel, ivec2(0), size - 1);
+    float reference = CascadeReceiverDepth(receiver,
+        vec2(texel) + 0.5 - receiver.projection.uv * vec2(size));
+    return FetchGICascadeDepth(shadowMap, texel) < reference ? 0.0 : 1.0;
+}
+
+float CompareGICascadeDepthBilinear(sampler2D shadowMap, vec2 texelPosition, CascadeReceiver receiver)
+{
+    ivec2 size = textureSize(shadowMap, 0);
+    ivec2 base = ivec2(floor(texelPosition - 0.5));
+    vec2 f = fract(texelPosition - 0.5);
+    float a = CompareGICascadeReceiverTexel(shadowMap, base, receiver, size);
+    float b = CompareGICascadeReceiverTexel(shadowMap, base + ivec2(1, 0), receiver, size);
+    float c = CompareGICascadeReceiverTexel(shadowMap, base + ivec2(0, 1), receiver, size);
+    float d = CompareGICascadeReceiverTexel(shadowMap, base + ivec2(1, 1), receiver, size);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 // The GI pass binds one cascade layer as sampler2D.  Use a compact, stable PCF
@@ -25,12 +35,12 @@ float CompareGICascadeDepthBilinear(sampler2D shadowMap, vec2 texelPosition, flo
 float SampleGICascadeShadow(vec3 positionWS, vec3 normalWS, sampler2D shadowMap)
 {
     const int cascadeIdx = RAYTRACING_CASCADE_INDEX;
-    CascadeProjection p = ProjectCascade(positionWS, cascadeIdx);
+    ivec2 size = textureSize(shadowMap, 0);
+    CascadeReceiver receiver = BuildCascadeReceiver(positionWS, normalWS, cascadeIdx, size);
+    CascadeProjection p = receiver.projection;
     if (p.valid <= 0.0)
         return 1.0;
 
-    ivec2 size = textureSize(shadowMap, 0);
-    float receiverDepth = p.depth - ComputeCascadeReceiverBias(normalWS, cascadeIdx);
     float radiusTexels = min(max(uDirectionLight.cascadeFilterRadius[cascadeIdx] * 0.1, 1.0), 2.0);
     float confidence = CascadeFootprintConfidence(p.uv, size, radiusTexels);
     if (confidence <= 0.0)
@@ -42,7 +52,7 @@ float SampleGICascadeShadow(vec3 positionWS, vec3 normalWS, sampler2D shadowMap)
     {
         vec2 disk = RotateCascadeDiskSample(CascadeDiskSample(i, sampleCount, true), cascadeIdx);
         vec2 texelPosition = p.uv * vec2(size) + disk * radiusTexels;
-        visibility += CompareGICascadeDepthBilinear(shadowMap, texelPosition, receiverDepth);
+        visibility += CompareGICascadeDepthBilinear(shadowMap, texelPosition, receiver);
     }
     return mix(1.0, visibility / float(sampleCount), confidence);
 }

@@ -1,3 +1,4 @@
+#include "../VansEditorWidgets.h"
 #include "VansPcgWindow.h"
 #include "../../EngineAPILayer/Public/IPcgEditorAPI.h"
 #include <imgui.h>
@@ -9,7 +10,7 @@ namespace VansGraphics
 void VansPcgWindow::ShowInstances(Vans::EditorAPI::IPcgEditorAPI& api,const Vans::EditorAPI::PcgBrushSnapshot& brush)
 {
     using namespace Vans::EditorAPI;
-    if (!ImGui::CollapsingHeader("Individual instances")) return;
+    if (!VansEditorWidgets::SectionHeader("Individual instances")) return;
     if (m_InstanceTarget.recipeGuid!=brush.target.recipeGuid || m_InstanceTarget.regionId!=brush.target.regionId ||
         m_InstanceTarget.layerId!=brush.target.layerId) {
         m_InstanceTarget=brush.target;m_Instances={};m_InstanceDraft={};

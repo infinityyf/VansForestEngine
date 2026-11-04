@@ -139,6 +139,13 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 
 	const VansRenderFramePacket& frame = submission.Frame();
 	m_CurrentRenderView = frame.View();
+    if (m_CameraRenderFrameIndex != 0 &&
+        (m_CurrentRenderView.cameraIdentity != m_AcceptedCameraIdentity ||
+         m_CurrentRenderView.cameraCutSerial != m_AcceptedCameraCutSerial))
+    {
+        m_CurrentRenderView.historyReset = m_CurrentRenderView.historyReset | VansRenderViewHistoryReset::CameraCut;
+        m_UpscalerManager.GetHistory().RequestReset(VansUpscalerResetReason::CameraCut);
+    }
 	if (!submission.ConsumeSceneForRendering(m_CurrentRenderSceneSnapshot))
 	{
 		m_HasCurrentRenderView = false;
@@ -212,6 +219,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	{
 		VansFrameContextRingSlot& uploadSlot =
 			m_FrameContextRingSlots[m_CurrentFrameContextSlotIndex % m_ConfiguredFramesInFlight];
+		VANS_PROFILE_SCOPE("Vulkan::RetireSlot.BeforeFrameWrites", Vans::ProfileCategory::RenderPrepare);
 		if (!WaitForFrameContextRingSlot(uploadSlot))
 		{
 			m_HasCurrentRenderView = false;

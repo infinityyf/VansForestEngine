@@ -93,13 +93,16 @@ void VansEntityCommandBuffer::AddPhysicsComponent(
 		VansRuntimePhysicsComponent{ physicsNode }, enabled);
 }
 
+void VansEntityCommandBuffer::AddHairPhysicsComponent(VansEntityHandle entity, std::string stableGuid,
+    VansRuntimeHairPhysicsComponent component, bool enabled)
+{
+    AddComponentCommand(entity, VansRuntimeComponentType_HairPhysics, std::move(stableGuid), std::move(component), enabled);
+}
+
 void VansEntityCommandBuffer::AddClothComponent(
 	VansEntityHandle entity, std::string stableGuid,
-	VansEngine::VansClothNode* clothNode, std::string profileAssetGuid, bool enabled)
+    VansRuntimeClothComponent component, bool enabled)
 {
-	VansRuntimeClothComponent component;
-	component.clothNode = clothNode;
-	component.profileAssetGuid = std::move(profileAssetGuid);
 	AddComponentCommand(entity, VansRuntimeComponentType_Cloth, std::move(stableGuid),
 		std::move(component), enabled);
 }

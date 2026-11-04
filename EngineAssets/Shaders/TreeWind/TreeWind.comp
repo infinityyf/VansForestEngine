@@ -1,0 +1,144 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../Weather/Wind.glsl"
+#include "../Tree/TreeWindData.glsl"
+#include "../Tree/TreeWindResponse.glsl"
+layout(local_size_x=64) in;
+#include "../Tree/TreeInstance.glsl"
+#include "../Tree/TreeLodState.glsl"
+layout(std430,set=0,binding=0) readonly buffer Instances {TreeInstanceGPU instances[];};
+layout(std430,set=0,binding=1) readonly buffer Bones {TreeWindBone bones[];};
+layout(std430,set=0,binding=2) buffer States {TreeWindState states[];};
+layout(std430,set=0,binding=3) buffer Poses {TreeWindPose poses[];};
+layout(std430,set=0,binding=4) readonly buffer Work {uvec2 workItems[];};
+layout(std430,set=0,binding=5) readonly buffer LodStates {TreeLodState lodStates[];};
+struct WindOwner {uint instance;uint frame;float age;float previousAge;};
+layout(std430,set=0,binding=6) buffer Owners {WindOwner owners[];};
+layout(push_constant) uniform TreeWindPC
+{
+    vec4 directionSpeed;
+    vec4 phase;
+    vec4 phaseDelta;
+    float deltaTime;
+    uint boneCount;
+    uint instanceCount;
+    uint cooperative;
+    float warmupSeconds;
+    uint frameSerial;
+    uint padding1;
+    uint padding2;
+} pc;
+shared mat4 localPoses[256];
+vec3 TargetAngle(TreeWindBone bone,mat3 inverseModel,mat3 bindRotation,vec3 tangent,float spatial,
+    vec4 clock,float phaseOffset)
+{
+    float limit=bone.response.z;
+    if(limit<=0.)return vec3(0);
+    vec3 direction=pc.directionSpeed.xyz;
+    bool trunk=bone.hierarchy.y==1 && bone.hierarchy.z==0;
+    float strength=TreeWindAmplitude(pc.directionSpeed.w,trunk?8.:6.);
+    float phase=bone.response.w/6.28318530718+phaseOffset;
+    float travel=spatial-clock.x;
+    float sharedPhase=bones[0].response.w/6.28318530718+phaseOffset;
+    float coarse=WindOscillation(travel+sharedPhase*.25,.173);
+    float frequency=bone.response.x;
+    // 只调气流激励；下方弹性求解仍使用烘焙的固有频率和阻尼。
+    float local=WindOscillation(clock.y*frequency*(trunk?.2:.8)+phase+travel*.3,phase*.317);
+    float signal=trunk?.8*coarse+.2*local:.35*coarse+.65*local;
+    float bend=strength*(.6+.45*signal);
+    float side=strength*.45*.3*WindOscillation(clock.y*frequency*(trunk?.18:.73)+phase*.53+travel,phase*.719);
+    vec3 force=direction*bend+vec3(-direction.z,0,direction.x)*side;
+    vec3 localForce=inverseModel*force;
+    localForce*=length(force)/max(length(localForce),1.e-8);
+    vec3 torque=transpose(bindRotation)*cross(tangent,localForce);
+    float gain=(.6+.4*bone.traits.y)*(.8+.2*bone.traits.x);
+    vec3 target=torque*limit*gain;
+    return target*min(1.,limit/max(length(target),1.e-12));
+}
+mat4 LocalPose(uint b,uint instance,mat4 model,mat3 inverseModel,float phaseOffset,bool reset)
+{
+    // 有界子步预算配合解析弹性解，慢帧也推进完整时间，不丢弃超过 100 ms 的部分。
+    float dt=max(pc.deltaTime,0.);
+    uint steps=uint(clamp(ceil(dt*120.),1.,12.));
+    float h=dt/float(steps);
+        uint index=instance*pc.boneCount+b;
+        TreeWindBone bone=bones[b];
+        TreeWindState state=states[index];
+        if(reset) {state.angle=vec4(0);state.velocity=vec4(0);}
+        vec3 q=state.angle.xyz,v=state.velocity.xyz;
+        float limit=bone.response.z;
+        if(limit>0. && dt>0.)
+        {
+            mat4 bind=inverse(bone.inverseBind);
+            mat3 bindRotation=mat3(bind);
+            vec3 tangent=normalize(bindRotation*vec3(0,0,-1));
+            float spatial=dot((model*bind[3]).xyz,pc.directionSpeed.xyz)*.25;
+            float w=6.28318530718*bone.response.x,z=bone.response.y;
+            float wd=w*sqrt(max(1.-z*z,1.e-6)),safe=max(wd,1.e-9);
+            float decay=exp(-z*w*h),c=cos(wd*h),s=sin(wd*h);
+            for(uint step=0;step<steps;++step)
+            {
+                vec4 clock=pc.phase-pc.phaseDelta*(1.-(float(step)+.5)/float(steps));
+                vec3 target=TargetAngle(bone,inverseModel,bindRotation,tangent,spatial,clock,phaseOffset);
+                vec3 e=q-target;
+                vec3 nq=target+decay*(e*c+(v+z*w*e)*s/safe);
+                v=decay*(v*c-(z*w*v+w*w*e)*s/safe);q=nq;
+                float lengthQ=length(q);
+                if(lengthQ>limit) {q*=limit/max(lengthQ,1.e-12);if(dot(q,v)>0.)v=vec3(0);}
+            }
+        }
+        else if(limit==0.) {q=vec3(0);v=vec3(0);}
+        mat4 rotation=mat4(TreeWindRotation(q,length(q)));
+        states[index].angle=vec4(q,0);states[index].velocity=vec4(v,0);
+        return bone.restLocal*rotation;
+}
+void StorePose(uint b,uint instance,mat4 posed,bool reset)
+{
+    uint index=instance*pc.boneCount+b;
+    states[index].model=posed;
+    poses[index].previous=reset?posed*bones[b].inverseBind:poses[index].current;
+    poses[index].current=posed*bones[b].inverseBind;
+}
+void main()
+{
+    bool cooperative=pc.cooperative!=0u && pc.boneCount<=256u;
+    uint workIndex=cooperative?gl_WorkGroupID.x:gl_GlobalInvocationID.x;
+    if(workIndex>=pc.instanceCount)return;
+    uvec2 work=workItems[workIndex];
+    uint tree=work.x,instance=work.y;
+    // The current TreeCull result is the sole LOD authority, including hysteresis.
+    if(lodStates[tree].quality.x!=0u)return;
+    WindOwner oldOwner=owners[instance];
+    bool reset=oldOwner.instance!=tree+1u || oldOwner.frame+1u!=pc.frameSerial;
+    mat4 model=instances[tree].modelMatrix;
+    mat3 inverseModel=inverse(mat3(model));
+    float phaseOffset=float(instances[tree].randomSeed&0xffffu)/65536.;
+    if(cooperative)
+    {
+        // 同一棵树的局部动力学没有父骨依赖，先由工作组并行求解并保存在共享内存。
+        for(uint b=gl_LocalInvocationID.x;b<pc.boneCount;b+=64u)
+            localPoses[b]=LocalPose(b,instance,model,inverseModel,phaseOffset,reset);
+        barrier();
+        for(uint b=gl_LocalInvocationID.x;b<pc.boneCount;b+=64u)
+        {
+            mat4 posed=localPoses[b];int parent=bones[b].hierarchy.x;
+            while(parent>=0) {posed=localPoses[uint(parent)]*posed;parent=bones[uint(parent)].hierarchy.x;}
+            StorePose(b,instance,posed,reset);
+        }
+    }
+    else
+    {
+        // 超出共享缓存/调度容量时沿实例并行，保留线性的父到子传播。
+        for(uint b=0;b<pc.boneCount;++b)
+        {
+            mat4 posed=LocalPose(b,instance,model,inverseModel,phaseOffset,reset);int parent=bones[b].hierarchy.x;
+            if(parent>=0)posed=states[instance*pc.boneCount+uint(parent)].model*posed;
+            StorePose(b,instance,posed,reset);
+        }
+    }
+    if(!cooperative || gl_LocalInvocationID.x==0u)
+    {
+        float age=min(pc.warmupSeconds,(reset?0.:oldOwner.age)+max(pc.deltaTime,0.));
+        owners[instance]=WindOwner(tree+1u,pc.frameSerial,age,reset?age:oldOwner.age);
+    }
+}

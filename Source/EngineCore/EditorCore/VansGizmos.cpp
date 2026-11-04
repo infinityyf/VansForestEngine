@@ -1,5 +1,6 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "VansGizmos.h"
+#include "../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "VansEditorDebugViewState.h"
 #include "VansEditorWindow.h"
 #include "Windows/VansParticleDebugWindow.h"
@@ -53,7 +54,7 @@ void VansGizmos::CancelPendingTransform(Vans::EditorAPI::ISceneInteractionEditor
         rollback.transform.entityGuid = m_TransformEditEntityGuid;
         rollback.transform.space = Vans::EditorAPI::RuntimeTransformSpace::Local;
         rollback.transform.position = m_BeforeLocalTransform.position;
-        rollback.transform.rotationDegrees = m_BeforeLocalTransform.rotationDegrees;
+        rollback.transform.rotation=m_BeforeLocalTransform.rotation;
         rollback.transform.scale = m_BeforeLocalTransform.scale;
         api.ApplyRuntimeEntityPreviewChange(rollback);
     }
@@ -104,12 +105,10 @@ glm::mat4 BuildModelMatrix(const Vans::EditorAPI::RuntimeTransformSnapshot& tran
 {
     glm::mat4 model(1.0f);
     const glm::vec3 position = ToGlm(transform.position);
-    const glm::vec3 rotation = ToGlm(transform.rotationDegrees);
+    const auto& q=transform.rotation;
     const glm::vec3 scale = ToGlm(transform.scale);
     model = glm::translate(model, position);
-    model = glm::rotate(model, glm::radians(rotation.z), glm::vec3(0.0f, 0.0f, 1.0f));
-    model = glm::rotate(model, glm::radians(rotation.y), glm::vec3(0.0f, 1.0f, 0.0f));
-    model = glm::rotate(model, glm::radians(rotation.x), glm::vec3(1.0f, 0.0f, 0.0f));
+    model*=glm::mat4_cast(glm::quat(q.w,q.x,q.y,q.z));
     model = glm::scale(model, scale);
     return model;
 }
@@ -488,15 +487,18 @@ void VansGizmos::Draw(Vans::EditorAPI::IEngineEditorAPI& api,
             transform.scale = ToEditorVec3(scale);
             break;
         case GizmoMode::Rotate:
-            transform.rotationDegrees = ToEditorVec3(rotDeg);
+        {
+            const auto q=glm::quat(glm::radians(rotDeg));
+            transform.rotation={q.x,q.y,q.z,q.w};
             break;
+        }
         }
 
         Vans::EditorAPI::RuntimeTransformEdit edit;
         edit.entityGuid = selectedGuid;
         edit.space = Vans::EditorAPI::RuntimeTransformSpace::World;
         edit.position = transform.position;
-        edit.rotationDegrees = transform.rotationDegrees;
+        edit.rotation=transform.rotation;
         edit.scale = transform.scale;
         edit.writePosition = m_Mode == GizmoMode::Translate;
         edit.writeRotation = m_Mode == GizmoMode::Rotate;

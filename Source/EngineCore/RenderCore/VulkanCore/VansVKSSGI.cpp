@@ -13,22 +13,22 @@ namespace
     {
         const char* name;
         VkFormat format;
-        bool probeCache;
+        uint32_t divisor;
     };
     // 创建和释放共用一份清单；顺序与原创建路径一致。
     constexpr TextureDescription kTextures[] =
     {
-        {VansVKSSGI::TextureResult, VK_FORMAT_R16G16B16A16_SFLOAT, false},
-        {VansVKSSGI::TextureProbeCacheRadiance, VK_FORMAT_R16G16B16A16_SFLOAT, true},
-        {VansVKSSGI::TextureProbeCacheSurface, VK_FORMAT_R16G16B16A16_SFLOAT, true},
-        {VansVKSSGI::TextureFilterResult, VK_FORMAT_R16G16B16A16_SFLOAT, false},
-        {VansVKSSGI::TextureTemporalA, VK_FORMAT_R16G16B16A16_SFLOAT, false},
-        {VansVKSSGI::TextureTemporalB, VK_FORMAT_R16G16B16A16_SFLOAT, false},
-        {VansVKSSGI::TextureMomentsA, VK_FORMAT_R16G16_SFLOAT, false},
-        {VansVKSSGI::TextureMomentsB, VK_FORMAT_R16G16_SFLOAT, false},
-        {VansVKSSGI::TextureSurfaceHistoryA, VK_FORMAT_R32G32B32A32_SFLOAT, false},
-        {VansVKSSGI::TextureSurfaceHistoryB, VK_FORMAT_R32G32B32A32_SFLOAT, false},
-        {VansVKSSGI::TextureAtrousA, VK_FORMAT_R16G16B16A16_SFLOAT, false},
+        {VansVKSSGI::TextureResult, VK_FORMAT_R16G16B16A16_SFLOAT, 2u},
+        {VansVKSSGI::TextureProbeCacheRadiance, VK_FORMAT_R16G16B16A16_SFLOAT, VansSSGIParameters::ProbeCacheTileSize},
+        {VansVKSSGI::TextureProbeCacheSurface, VK_FORMAT_R16G16B16A16_SFLOAT, VansSSGIParameters::ProbeCacheTileSize},
+        {VansVKSSGI::TextureFilterResult, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
+        {VansVKSSGI::TextureTemporalA, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
+        {VansVKSSGI::TextureTemporalB, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
+        {VansVKSSGI::TextureMomentsA, VK_FORMAT_R16G16_SFLOAT, 1u},
+        {VansVKSSGI::TextureMomentsB, VK_FORMAT_R16G16_SFLOAT, 1u},
+        {VansVKSSGI::TextureSurfaceHistoryA, VK_FORMAT_R32G32B32A32_SFLOAT, 1u},
+        {VansVKSSGI::TextureSurfaceHistoryB, VK_FORMAT_R32G32B32A32_SFLOAT, 1u},
+        {VansVKSSGI::TextureAtrousA, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
     };
 }
 
@@ -40,13 +40,12 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
     VkDevice logicalDevice = device.GetLogicDevice();
     for (const auto& description : kTextures)
     {
-        constexpr uint32_t tileSize = VansSSGIParameters::ProbeCacheTileSize;
-        const uint32_t textureWidth = description.probeCache ? (width + tileSize - 1u) / tileSize : width;
-        const uint32_t textureHeight = description.probeCache ? (height + tileSize - 1u) / tileSize : height;
+        const uint32_t textureWidth = (width + description.divisor - 1u) / description.divisor;
+        const uint32_t textureHeight = (height + description.divisor - 1u) / description.divisor;
         auto* texture = new VansTexture();
         texture->InitTextureWithoutData(command, textureWidth, textureHeight, 1,
             description.format, VK_IMAGE_VIEW_TYPE_2D, false, true,
-            description.probeCache ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT);
+            description.divisor > 1u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT);
         textures.Add(description.name, texture);
     }
     history.Reset();

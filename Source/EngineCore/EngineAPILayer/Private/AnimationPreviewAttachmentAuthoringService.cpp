@@ -130,8 +130,7 @@ namespace Vans::EditorAPI
 			result.entityGuid = entityGuid;
 			result.space = space;
 			result.position = { transform.position.x, transform.position.y, transform.position.z };
-			const glm::vec3 degrees = glm::degrees(glm::eulerAngles(transform.rotation));
-			result.rotationDegrees = { degrees.x, degrees.y, degrees.z };
+            result.rotation={transform.rotation.x,transform.rotation.y,transform.rotation.z,transform.rotation.w};
 			result.scale = { transform.scale.x, transform.scale.y, transform.scale.z };
 			return result;
 		}
@@ -142,16 +141,14 @@ namespace Vans::EditorAPI
 			std::string& error)
 		{
 			transform.position = { source.position.x, source.position.y, source.position.z };
-			const glm::vec3 rotationDegrees{
-				source.rotationDegrees.x, source.rotationDegrees.y, source.rotationDegrees.z };
-			transform.rotation = glm::quat(glm::radians(rotationDegrees));
+            transform.rotation=glm::quat(source.rotation.w,source.rotation.x,source.rotation.y,source.rotation.z);
 			transform.scale = { source.scale.x, source.scale.y, source.scale.z };
 			auto finite = [](const glm::vec3& value)
 			{
 				return std::isfinite(value.x) && std::isfinite(value.y)
 					&& std::isfinite(value.z);
 			};
-			if (!finite(transform.position) || !finite(rotationDegrees) || !finite(transform.scale))
+            if (!finite(transform.position) || !IsUnitQuaternion(source.rotation) || !finite(transform.scale))
 			{
 				error = "Attachment transform contains a non-finite value";
 				return false;

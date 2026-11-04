@@ -1,3 +1,4 @@
+#include "../Lights/CascadeShadowReceiver.glsl"
 #include "../GI/GIRegionCapacity.h"
 #include "../Lights/LightCapacity.h"
 #include "../SkyLighting/SkyLighting.glsl"
@@ -79,8 +80,8 @@ layout(set = 0, binding = 50) uniform sampler2D globalPBRTextures[];
 
 layout(set = 1, binding = 1) uniform sampler2DArray cascadeShadowMap;
 layout(set = 1, binding = 3) uniform samplerCube skyDiffuseEnvironment;
-layout(set = 1, binding = 4) uniform sampler2D giIrradianceAtlas[GI_MAX_REGION_COUNT];
-layout(set = 1, binding = 5) uniform sampler2D giVisibilityAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 4) uniform sampler2DArray giIrradianceAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 5) uniform sampler2DArray giVisibilityAtlas[GI_MAX_REGION_COUNT];
 layout(set = 1, binding = 6, std430) readonly buffer ProbeStateBuffer
 {
     GIProbeState states[];
@@ -164,17 +165,22 @@ float FetchCaptureCascadeDepth(ivec2 texel, int cascade)
     return texelFetch(cascadeShadowMap, ivec3(texel, cascade), 0).r;
 }
 
-float CompareCaptureCascadeBilinear(vec2 uv, int cascade, float receiverDepth)
+float CompareCaptureCascadeBilinear(vec2 uv, int cascade, CascadeReceiver receiver)
 {
     ivec2 size = textureSize(cascadeShadowMap, 0).xy;
     vec2 texelPosition = uv * vec2(size) - 0.5;
     ivec2 base = ivec2(floor(texelPosition));
     vec2 f = fract(texelPosition);
-    float c00 = FetchCaptureCascadeDepth(base, cascade) < receiverDepth ? 0.0 : 1.0;
-    float c10 = FetchCaptureCascadeDepth(base + ivec2(1, 0), cascade) < receiverDepth ? 0.0 : 1.0;
-    float c01 = FetchCaptureCascadeDepth(base + ivec2(0, 1), cascade) < receiverDepth ? 0.0 : 1.0;
-    float c11 = FetchCaptureCascadeDepth(base + ivec2(1, 1), cascade) < receiverDepth ? 0.0 : 1.0;
-    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    float comparisons[4];
+    for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 2; ++x)
+    {
+        ivec2 texel = clamp(base + ivec2(x, y), ivec2(0), size - 1);
+        float reference = CascadeReceiverDepth(receiver,
+            vec2(texel) + 0.5 - receiver.projection.uv * vec2(size));
+        comparisons[y * 2 + x] = FetchCaptureCascadeDepth(texel, cascade) < reference ? 0.0 : 1.0;
+    }
+    return mix(mix(comparisons[0], comparisons[1], f.x), mix(comparisons[2], comparisons[3], f.x), f.y);
 }
 
 vec2 CaptureCascadeDiskSample(int sampleIndex, int sampleCount, bool clumped, int cascade)
@@ -188,7 +194,7 @@ vec2 CaptureCascadeDiskSample(int sampleIndex, int sampleCount, bool clumped, in
     return vec2(c * d.x - s * d.y, s * d.x + c * d.y);
 }
 
-float DirectionalShadow(vec3 position, vec3 normal, vec3 lightDirection)
+float DirectionalShadow(vec3 position, vec3 normal)
 {
     ivec2 size = textureSize(cascadeShadowMap, 0).xy;
 
@@ -196,27 +202,18 @@ float DirectionalShadow(vec3 position, vec3 normal, vec3 lightDirection)
     // cascade whose world-space projection contains the shaded point.
     for (int cascade = 0; cascade < CASCADE_COUNT; ++cascade)
     {
-        vec4 clip = directionLight.shadowMatrix[cascade] * vec4(position, 1.0);
-        if (abs(clip.w) < 1e-5) continue;
-        vec3 projected = clip.xyz / clip.w;
-        vec2 shadowUV = projected.xy * 0.5 + 0.5;
-        shadowUV.y = 1.0 - shadowUV.y;
-        float rawReceiverDepth = projected.z * 0.5 + 0.5;
-        if (any(lessThan(shadowUV, vec2(0.0))) || any(greaterThan(shadowUV, vec2(1.0))) ||
-            rawReceiverDepth < 0.0 || rawReceiverDepth > 1.0) continue;
-
-        float ndl = clamp(dot(normalize(normal), normalize(lightDirection)), 0.0, 1.0);
-        float slope = min(sqrt(max(0.0, 1.0 - ndl * ndl)) / max(ndl, 0.05), 4.0);
-        float normalBiasWorld = directionLight.cascadeNormalBias[cascade] * (1.0 + slope * 0.75);
-        float minimumBiasWorld = directionLight.cascadeTexelSize[cascade] * 0.25;
-        float receiverDepth = rawReceiverDepth
-            - max(minimumBiasWorld, normalBiasWorld) * directionLight.cascadeDepthScale[cascade];
+        CascadeReceiver receiver = BuildCascadeReceiverMatrix(directionLight.shadowMatrix[cascade],
+            position, normal, size, directionLight.cascadeTexelSize[cascade],
+            directionLight.cascadeDepthScale[cascade], directionLight.cascadeNormalBias[cascade]);
+        if (receiver.projection.valid <= 0.0) continue;
+        vec2 shadowUV = receiver.projection.uv;
+        float rawReceiverDepth = receiver.projection.depth;
         float maxRadiusTexels = max(directionLight.cascadeFilterRadius[cascade], 1.0);
         float depthRange = 1.0 / max(directionLight.cascadeDepthScale[cascade], 1e-6);
         float worldUnitsPerTexel = max(directionLight.cascadeTexelSize[cascade], 1e-6);
         float angularRadius = 0.00464258 * clamp(softShadowParams.y / 0.3, 0.0, 4.0);
         float searchRadiusTexels = clamp(
-            max(receiverDepth, 0.0) * depthRange * tan(angularRadius) / worldUnitsPerTexel,
+            max(rawReceiverDepth, 0.0) * depthRange * tan(angularRadius) / worldUnitsPerTexel,
             2.0,
             maxRadiusTexels);
         vec2 edgeTexels = min(shadowUV, vec2(1.0) - shadowUV) * vec2(size);
@@ -224,7 +221,7 @@ float DirectionalShadow(vec3 position, vec3 normal, vec3 lightDirection)
             continue;
 
         const int blockerSampleCount = 12;
-        float blockerDepthSum = 0.0;
+        float blockerSeparationSum = 0.0;
         float blockerCount = 0.0;
         vec2 texelSize = 1.0 / vec2(size);
         for (int i = 0; i < blockerSampleCount; ++i)
@@ -232,18 +229,15 @@ float DirectionalShadow(vec3 position, vec3 normal, vec3 lightDirection)
             vec2 d = CaptureCascadeDiskSample(i, blockerSampleCount, true, cascade);
             ivec2 texel = ivec2(floor((shadowUV + d * texelSize * searchRadiusTexels) * vec2(size)));
             float depth = FetchCaptureCascadeDepth(texel, cascade);
-            if (depth < receiverDepth)
+            float reference = CascadeReceiverDepth(receiver, vec2(texel) + 0.5 - shadowUV * vec2(size));
+            if (depth < reference)
             {
-                blockerDepthSum += depth;
+                blockerSeparationSum += max(reference + receiver.depthBias + receiver.planeClearance - depth, 0.0);
                 blockerCount += 1.0;
             }
         }
 
-        if (blockerCount <= 0.0)
-            return 1.0;
-
-        float averageBlockerDepth = blockerDepthSum / blockerCount;
-        float separationWorld = max(rawReceiverDepth - averageBlockerDepth, 0.0) * depthRange;
+        float separationWorld = blockerCount > 0.0 ? blockerSeparationSum / blockerCount * depthRange : 0.0;
         float filterRadiusTexels = clamp(
             separationWorld * tan(angularRadius) / worldUnitsPerTexel,
             0.75,
@@ -257,7 +251,7 @@ float DirectionalShadow(vec3 position, vec3 normal, vec3 lightDirection)
             visibility += CompareCaptureCascadeBilinear(
                 shadowUV + d * texelSize * filterRadiusTexels,
                 cascade,
-                receiverDepth);
+                receiver);
         }
         return visibility / float(filterSampleCount);
     }
@@ -286,7 +280,7 @@ void main()
     vec3 diffuse, specular;
     DirectBRDF_Cloth(surface.shading, cloth, surface.tangent, L, diffuse, specular);
     vec3 direct = (diffuse + specular) * directionLight.color.rgb * directionLight.intensity *
-        DirectionalShadow(worldPosition, dot(N, L) >= 0.0 ? N : -N, L);
+        DirectionalShadow(worldPosition, dot(N, L) >= 0.0 ? N : -N);
     float NoV = max(dot(N, V), 1e-4);
     vec3 tau = cloth.transmittanceRoughness.rgb;
     // Probe capture records outgoing radiance without recursive specular IBL,
@@ -353,7 +347,7 @@ void main()
         vec3 diffuse = (vec3(1.0) - F) * (1.0 - metallic) * baseColor / PI;
         vec3 radiance = directionLight.color.rgb * directionLight.intensity;
         direct = (diffuse + specular) * radiance * NoL *
-            DirectionalShadow(worldPosition, N, Ld);
+            DirectionalShadow(worldPosition, N);
     }
 
     outColor = vec4(max(direct + indirect + drawData.emissive.rgb, vec3(0.0)), 1.0);

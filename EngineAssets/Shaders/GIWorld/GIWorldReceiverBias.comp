@@ -50,10 +50,14 @@ void main()
     vec3 shading=normalize(texelFetch(inputNormal,pixel,0).xyz);
     vec3 dx=SSGI_SurfaceDerivative(position,
         texelFetch(inputPosition,max(pixel-ivec2(1,0),ivec2(0)),0),
-        texelFetch(inputPosition,min(pixel+ivec2(1,0),fullSize-1),0));
+        texelFetch(inputPosition,min(pixel+ivec2(1,0),fullSize-1),0),shading,
+        texelFetch(inputNormal,max(pixel-ivec2(1,0),ivec2(0)),0).xyz,
+        texelFetch(inputNormal,min(pixel+ivec2(1,0),fullSize-1),0).xyz);
     vec3 dy=SSGI_SurfaceDerivative(position,
         texelFetch(inputPosition,max(pixel-ivec2(0,1),ivec2(0)),0),
-        texelFetch(inputPosition,min(pixel+ivec2(0,1),fullSize-1),0));
+        texelFetch(inputPosition,min(pixel+ivec2(0,1),fullSize-1),0),shading,
+        texelFetch(inputNormal,max(pixel-ivec2(0,1),ivec2(0)),0).xyz,
+        texelFetch(inputNormal,min(pixel+ivec2(0,1),fullSize-1),0).xyz);
     vec3 N=SSGI_NormalFromDerivatives(dx,dy,shading);
     uint selected=0xffffffffu;float priority=-3.402823e38,fade=-1.0;
     for(uint r=0u;r<min(uint(regionInfo.x),GI_MAX_REGION_COUNT);++r)

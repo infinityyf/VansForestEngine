@@ -1,4 +1,4 @@
-﻿#version 450
+#version 450
 #extension GL_GOOGLE_include_directive : require
 
 #include "../../Common/CameraData.glsl"
@@ -36,12 +36,10 @@ void main()
     surface.bitangent = VansBuildBitangent(normal, tangentFrame.xyz, tangentFrame.w);
     VansApplyVertexDeformation(surface, drawData.vertexFeatureMask);
 
-    vec4 previousLocalPosition = position;
-    VansApplyPreviousVertexPositionDeformation(previousLocalPosition, drawData.vertexFeatureMask);
     vec4 worldPosition = ModelMatrix * surface.position;
     gl_Position = VPMatrix * worldPosition;
     motion_current_clip = UnjitteredVPMatrix * worldPosition;
-    motion_previous_clip = LastUnjitteredVPMatrix * PreviousModelMatrix * previousLocalPosition;
+    motion_previous_clip = LastUnjitteredVPMatrix * VansGetPreviousWorldPosition(position, drawData.vertexFeatureMask, PreviousModelMatrix);
     mat3 normalMatrix = mat3(NormalMatrix);
     // Normalize defensively; provide stable fallbacks for zero vectors before writing GBuffer.
     vec3 n_ws  = normalMatrix * surface.normal;

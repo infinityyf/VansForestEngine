@@ -1,5 +1,6 @@
-﻿#include "../../../Graphics/Vulkan/VansVKFunctions.h"
+#include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansMesh.h"
+#include "../../AssetCore/Importers/VansVegetationWindReader.h"
 #include "VansVKCommandBuffer.h"
 #include "../../Util/VansLog.h"
 #include "../../AnimationCore/VansSkinnedMeshLoader.h"
@@ -396,6 +397,10 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 		return;
 	}
 
+    Vans::VansVegetationWindData wind;
+    std::string windError;
+    if (!Vans::ReadVegetationWindGlb(file_name, wind, windError) || (!wind.Empty() && scaleFactor!=1.f))
+        throw std::runtime_error("Vegetation wind import: "+windError);
 	// Auto-detect skeletal rigs. Animation clips are optional; bones alone are sufficient.
 	// Count total vertices across the canonical scene mesh list (matches ExtractVertexBoneData)
 	bool sceneHasBones = false;
@@ -403,7 +408,7 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 		if (scene->mMeshes[m]->mNumBones > 0)
 			sceneHasBones = true;
 
-	if (!sceneHasBones && !scene->HasAnimations() &&
+	if ((!sceneHasBones || !wind.Empty()) && !scene->HasAnimations() &&
 		TryLoadMeshCache(logic_device, queue, commandbuffer,
 			cachePath, file_name, import_tangent, supportRayTracing,
 			needCPUData, true, scaleFactor, trustCacheWithoutSource))
@@ -436,7 +441,7 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 		return;
 	}
 
-	if (sceneHasBones || scene->HasAnimations())
+	if (wind.Empty() && (sceneHasBones || scene->HasAnimations()))
 	{
 		uint32_t totalVertices = 0;
 		for (uint32_t m = 0; m < scene->mNumMeshes; m++)
@@ -484,7 +489,7 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 			// into the shader so it can index its RenderCore bone-weight binding correctly).
 			// m_SubMeshBoneData is still populated for reference.
 			// The actual GPU upload happens while the scene animation component builds
-			// its VansAnimationGpuBinding.
+			// its VansAnimationRenderBinding.
 			const auto& vbd = m_AnimImportResult.vertexBoneData;
 			for (size_t i = 0; i < allMeshes.size(); ++i)
 			{
@@ -534,7 +539,7 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 		}
 	}
 
-	const bool canWriteStaticCache = !cachePath.empty() && !sceneHasBones && !scene->HasAnimations();
+	const bool canWriteStaticCache = !cachePath.empty() && (!sceneHasBones || !wind.Empty()) && !scene->HasAnimations();
 	const bool bakeSkinnedMeshNodeTransform =
 		ShouldBakeSkinnedMeshNodeTransform(skeletalImport, allMeshes);
 	for (size_t i = 0; i < allMeshes.size(); ++i)
@@ -571,6 +576,8 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 		}
 
 		VansMesh* slice = new VansMesh(needCPUData, supportRayTracing);
+        if (!Vans::RemapVegetationWindMesh(wind, *collectedMesh.mesh, slice->m_VegetationWind, windError))
+        { delete slice; throw std::runtime_error(windError); }
 		if (slice->LoadMeshSubmeshFromScene(logic_device, queue, commandbuffer, scene, collectedMesh.mesh, xform, import_tangent, supportRayTracing, scaleFactor, canWriteStaticCache))
 		{
 			slice->m_SourceNodeName = collectedMesh.nodeName;
@@ -662,6 +669,7 @@ bool VansGraphics::VansMesh::LoadMeshSubmeshFromScene(VkDevice& logic_device, Vk
 	// reset state per submesh
 	m_MeshRawData.clear();
 	m_MeshRawPositionData.clear();
+	m_MeshRawTexCoordData.clear();
 	m_MeshTriangleIndex.clear();
 	m_VertexInputAttributeDescriptions.clear();
 	m_VertexInputBindingDescriptions.clear();
@@ -693,6 +701,9 @@ bool VansGraphics::VansMesh::LoadMeshSubmeshFromScene(VkDevice& logic_device, Vk
 		aiVector3D texCoord(0, 0, 0);
 		if (mesh->mTextureCoords[0])
 			texCoord = mesh->mTextureCoords[0][i];
+
+		m_MeshRawTexCoordData.push_back(texCoord.x);
+		m_MeshRawTexCoordData.push_back(texCoord.y);
 
 		m_MeshRawData.emplace_back(FloatToHalf(vertex.x));
 		m_MeshRawData.emplace_back(FloatToHalf(vertex.y));
@@ -751,7 +762,6 @@ bool VansGraphics::VansMesh::LoadMeshSubmeshFromScene(VkDevice& logic_device, Vk
 		}
 	}
 	m_VertexCount = mesh->mNumVertices;
-	RebuildLocalBoundsFromRawPositions();
 
 	for (uint32_t i = 0; i < mesh->mNumFaces; i++)
 	{
@@ -759,6 +769,7 @@ bool VansGraphics::VansMesh::LoadMeshSubmeshFromScene(VkDevice& logic_device, Vk
 		m_MeshTriangleIndex.push_back(mesh->mFaces[i].mIndices[1]);
 		m_MeshTriangleIndex.push_back(mesh->mFaces[i].mIndices[2]);
 	}
+	RebuildLocalBoundsFromRawPositions();
 	m_MeshRawDataCPULoaded = true;
 	m_IndexCount = static_cast<int>(m_MeshTriangleIndex.size());
 

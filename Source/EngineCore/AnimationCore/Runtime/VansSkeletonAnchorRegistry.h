@@ -34,7 +34,10 @@ public:
 		glm::mat4& outModelTransform,
 		std::uint64_t& outPoseRevision) const override;
 	VansAnimationNode* FindAnimationNode(const Vans::VansTransformAnchorHandle& handle) const;
+	bool ResolveReferenceModelSpaceTransform(const Vans::VansTransformAnchorHandle& handle,
+        glm::mat4& outModelTransform, std::string& error) const;
 	void Clear();
+	std::uint64_t GetMembershipRevision() const { return m_MembershipRevision; }
 
 private:
 	struct Slot
@@ -46,5 +49,6 @@ private:
 	const Slot* ResolveSlot(std::uint64_t id, std::uint32_t generation) const;
 	std::vector<Slot> m_Slots;
 	std::queue<std::uint32_t> m_FreeSlots;
+	std::uint64_t m_MembershipRevision = 1;
 };
 }

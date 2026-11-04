@@ -143,6 +143,26 @@ VansAttributeModifierOperation AttributeOperation(VansEffectModifierOperation op
 	return VansAttributeModifierOperation::Additive;
 }
 
+VansAttributeBaseResult ApplyBaseModifier(
+	VansAttributeService& attributes,
+	const VansEffectModifier& modifier,
+	double magnitude)
+{
+	switch (modifier.operation)
+	{
+	case VansEffectModifierOperation::Add:
+		return attributes.ApplyBase(modifier.attribute,
+			VansAttributeBaseOperation::Add, magnitude);
+	case VansEffectModifierOperation::Multiply:
+		return attributes.ApplyBase(modifier.attribute,
+			VansAttributeBaseOperation::Multiply, magnitude);
+	case VansEffectModifierOperation::Set:
+		return attributes.ApplyBase(modifier.attribute,
+			VansAttributeBaseOperation::Set, magnitude);
+	}
+	return {};
+}
+
 bool ValidateEffectDefinition(const VansEffectDefinition& definition, std::string& error)
 {
 	if (!definition.id || definition.name.empty())
@@ -1689,22 +1709,7 @@ bool VansGameplayEffectService::ApplyBaseModifiers(
 		if (!ResolveMagnitude(modifier, index, spec, magnitude, error))
 			return rollback();
 		magnitude *= spec.level;
-		VansAttributeBaseResult applied;
-		switch (modifier.operation)
-		{
-		case VansEffectModifierOperation::Add:
-			applied = m_Attributes->ApplyBase(modifier.attribute,
-				VansAttributeBaseOperation::Add, magnitude);
-			break;
-		case VansEffectModifierOperation::Multiply:
-			applied = m_Attributes->ApplyBase(modifier.attribute,
-				VansAttributeBaseOperation::Multiply, magnitude);
-			break;
-		case VansEffectModifierOperation::Set:
-			applied = m_Attributes->ApplyBase(modifier.attribute,
-				VansAttributeBaseOperation::Set, magnitude);
-			break;
-		}
+		const auto applied = ApplyBaseModifier(*m_Attributes, modifier, magnitude);
 		if (!applied)
 		{
 			error = "Effect modifier references an unavailable Attribute";
@@ -1736,22 +1741,7 @@ bool VansGameplayEffectService::ApplyBaseModifiers(
 		double magnitude = 0.0;
 		if (!AggregateMagnitude(modifier, index, effect.stackStates, magnitude, error))
 			return rollback();
-		VansAttributeBaseResult applied;
-		switch (modifier.operation)
-		{
-		case VansEffectModifierOperation::Add:
-			applied = m_Attributes->ApplyBase(modifier.attribute,
-				VansAttributeBaseOperation::Add, magnitude);
-			break;
-		case VansEffectModifierOperation::Multiply:
-			applied = m_Attributes->ApplyBase(modifier.attribute,
-				VansAttributeBaseOperation::Multiply, magnitude);
-			break;
-		case VansEffectModifierOperation::Set:
-			applied = m_Attributes->ApplyBase(modifier.attribute,
-				VansAttributeBaseOperation::Set, magnitude);
-			break;
-		}
+		const auto applied = ApplyBaseModifier(*m_Attributes, modifier, magnitude);
 		if (!applied)
 		{
 			error = "Effect stack modifier references an unavailable Attribute";

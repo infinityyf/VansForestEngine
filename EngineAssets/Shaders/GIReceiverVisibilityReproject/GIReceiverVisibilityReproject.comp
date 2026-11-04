@@ -7,7 +7,7 @@ layout(set=1,binding=4) uniform Info { vec4 screenSize; };
 layout(set=1,binding=9,std430) readonly buffer History { uvec4 header; GIReceiverVisibilityRecord history[]; };
 layout(set=1,binding=12,std430) buffer Anchors { uint anchors[]; };
 layout(push_constant) uniform Params { uvec4 frame; mat4 viewProjection; };
-// 优化 4：将真实世界锚点散射到当前屏幕格，不以格子的新中心改写锚点。
+// 将真实世界锚点散射到当前屏幕格，不以格子的新中心改写锚点。
 // 冲突使用确定性原子选择；空洞由 Prepare 的原有历史查找和新射线补齐。
 void main()
 {

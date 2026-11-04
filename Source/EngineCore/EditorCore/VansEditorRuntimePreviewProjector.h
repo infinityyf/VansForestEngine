@@ -9,12 +9,16 @@
 namespace Vans
 {
 class VansSceneDocument;
+class VansSceneEditService;
+struct SceneEditResult;
 namespace EditorAPI { class ISceneInteractionEditorAPI; }
 
 EditorAPI::RuntimeEntityPreviewChange BuildRuntimeEntityHierarchyPreviewChange(const VansSerializedValue& entity);
 bool RestoreRuntimeChildHierarchy(EditorAPI::ISceneInteractionEditorAPI& api,
     const VansSceneDocument& document, const std::string& parentGuid);
 bool RequiresRuntimeEntityRebuild(const VansSerializedValue& before, const VansSerializedValue& after);
+SceneEditResult CommitRuntimeEntityPreview(EditorAPI::ISceneInteractionEditorAPI& api,
+    VansSceneEditService& edits,VansSceneDocument& document,const VansSerializedValue& entity);
 
 EditorAPI::RuntimeMaterialPreviewChange BuildRuntimeMaterialPreviewChange(
     const std::filesystem::path& assetPath,

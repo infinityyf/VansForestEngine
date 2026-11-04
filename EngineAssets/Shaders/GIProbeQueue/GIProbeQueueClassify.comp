@@ -1,0 +1,85 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#include "../GI/GIProbeQueueRoot.glsl"
+#include "../GI/GIProbeQueuePolicy.glsl"
+layout(local_size_x=128) in;
+shared uint histogram[256];
+void main()
+{
+    uint lane=gl_LocalInvocationIndex,index=gl_GlobalInvocationID.x;
+    histogram[lane]=histogram[lane+128u]=0u;
+    barrier();
+    if(index<queueInput.value.frame.w)
+    {
+        uint region=GI_QueueRegion(index),frame=queueInput.value.frame.x;
+        GIProbeQueueRegion info=queueInput.value.regions[region];
+        uint ordinal=(index-info.shape.z+queueStorage.cursors[region].y)%info.work.x;
+        uint probe=queueInput.payload[info.work.y+ordinal/4u][ordinal%4u];
+        uint physical=GI_AtlasPhysicalProbe(region,probe);
+        GIQueueCandidate candidate=GIQueueCandidate(GIProbeWorkEntry(uvec4(0),uvec4(0)),uvec4(0));
+        if(physical!=GI_INVALID_ADDRESS)
+        {
+            GIProbeState state=queueStates[nonuniformEXT(region)].values[probe];
+            GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[probe];
+            if((queueInput.value.events.w&(1u<<region))!=0u)control.requests.w=frame;
+            GIProbeGeometryIdentity previous=queueIdentities[nonuniformEXT(region)].values[physical];
+            vec3 base=GI_LayoutProbePosition(region,probe,ivec3(info.dimensions.xyz),info.minimum.xyz,info.spacing.xyz);
+            bool sameOrigin=GI_GeometryOriginMatches(previous,probe,base,state.relocationAndConfidence.xyz);
+            bool validGeometry=sameOrigin && (previous.identity.y==100u || previous.identity.y==info.work.w);
+            bool cold=state.metadata.x==0u || GI_ProbeTraceOriginChanged(state,min(info.spacing.x,min(info.spacing.y,info.spacing.z)));
+            bool geometryUpgrade=validGeometry && previous.identity.y<info.work.w && !cold;
+            bool upgrade=!cold && state.metadata.z<info.work.w;
+            bool geometryDirty=control.requests.w>control.service.z;
+            bool expired=validGeometry && frame-control.service.z>=max(info.shape.w,1u);
+            uint rays=!validGeometry?100u:geometryUpgrade?info.work.w:previous.identity.y;
+            rays=min(rays,info.work.w);
+            bool reuse=validGeometry && !geometryDirty && !expired && !geometryUpgrade;
+            bool receiver=control.requests.x!=0u && frame-control.requests.x<=2u;
+            bool support=control.requests.y!=0u && frame-control.requests.y<=2u;
+            vec3 origin=base+state.relocationAndConfidence.xyz;
+            // A sparse probe can support both fine leaves and coarse parents;
+            // its minimum physical spacing alone would miss the parent reach.
+            vec3 extent=GI_LayoutRegionIsSparse(region)?vec3(GI_LayoutVisibilityRange(region,probe)):info.spacing.xyz;
+            extent+=vec3(max(GI_LayoutRegionSize(region).w,0.0));
+            bool predicted=GI_ProbeSupportInView(queueInput.value.viewProjection,base,extent);
+            bool visible=receiver || predicted;
+            uint lightStamp=max(control.requests.z,queueInput.value.frame.y);
+            bool pendingLight=lightStamp>control.service.y;
+            if(visible && cold && control.demand.x==0u)control.demand.x=frame;
+            if(visible && upgrade && control.demand.y==0u)control.demand.y=frame;
+            if(visible && pendingLight && control.demand.z==0u)control.demand.z=frame;
+            uint category=GI_ProbeUpdateCategory(visible,cold,geometryDirty,pendingLight,upgrade,support,expired);
+            uint age=frame-(state.metadata.x==1u?state.metadata.y:control.demand.w);
+            // 稳态近处细层更频繁，远处粗层分帧轮转；显式需求和未完成项不受降频阻挡。
+            float finest=queueInput.value.viewPosition.w;
+            float distanceBand=floor(log2(max(1.0,distance(origin,queueInput.value.viewPosition.xyz)/finest)));
+            float precisionBand=floor(log2(max(1.0,min(info.spacing.x,min(info.spacing.y,info.spacing.z))/finest)));
+            uint band=min(uint(2.0*distanceBand+precisionBand),10u);
+            uint interval=1u<<band;
+            // Visibility sets priority, not a request to relight every visible probe every frame.
+            bool due=receiver || cold || upgrade || geometryDirty || pendingLight || support || expired || age>=interval;
+            uint bucket=GI_ProbeUpdateBucket(category,age,distanceBand);
+            uint flags=(reuse?GI_WORK_REUSE_GEOMETRY:GI_WORK_RESET_GEOMETRY)|(rays<info.work.w?GI_WORK_STARTUP:0u);
+            uint demandFlags=(visible?GI_QUEUE_VISIBLE:0u)|(visible&&cold?GI_QUEUE_COLD:0u)|
+                (visible&&upgrade?GI_QUEUE_UPGRADE:0u)|(pendingLight?GI_QUEUE_RELIGHT:0u);
+            uint firstDemand=cold?control.demand.x:upgrade?control.demand.y:control.demand.z;
+            candidate.work=GIProbeWorkEntry(uvec4(probe,rays,reuse?previous.identity.z:GI_ProbeOriginSeed(origin),flags),
+                uvec4(lightStamp,control.requests.w,firstDemand,bucket|demandFlags));
+            bool hardware=(info.shape.y&GI_QUEUE_HARDWARE)!=0u,world=(info.shape.y&GI_QUEUE_WORLD)!=0u;
+            candidate.cost=uvec4(!reuse&&hardware?rays:0u,!reuse&&world?rays:0u,world?rays:0u,world?rays:0u);
+            if(visible&&cold)atomicAdd(queueStats.regions[region].demand.x,1u);
+            if(visible&&upgrade)atomicAdd(queueStats.regions[region].demand.y,1u);
+            if(pendingLight)atomicAdd(queueStats.regions[region].demand.z,1u);
+            queueControls[nonuniformEXT(region)].values[probe]=control;
+            if(due)atomicAdd(histogram[bucket],1u);
+            else candidate=GIQueueCandidate(GIProbeWorkEntry(uvec4(0),uvec4(0)),uvec4(0));
+        }
+        GI_QueueStoreCandidate(index,candidate);
+    }
+    barrier();
+    uint first=queueInput.value.storage.y+gl_WorkGroupID.x*256u;
+    queueStorage.words[first+lane]=histogram[lane];queueStorage.words[first+lane+128u]=histogram[lane+128u];
+}

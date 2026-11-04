@@ -9,10 +9,12 @@
 #include <array>
 #include <cwctype>
 #include <cstring>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <glm/glm.hpp>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -108,7 +110,35 @@ int CalculateMipCount(int width, int height)
     return count;
 }
 
-std::vector<std::uint8_t> DownsampleRGBA8(const std::uint8_t* source, int width, int height)
+// 原始覆盖率保持不变；每级 mip 的双线性 footprint 都有相邻表面属性，且不越过图集 tile。
+void DilateCoveredAttributes(std::vector<uint8_t>& pixels,int width,int height,int columns,int rows)
+{
+    if(width<columns||height<rows)return;
+    const int tileWidth=width/columns,tileHeight=height/rows;
+    std::vector<uint8_t> valid(size_t(width)*height);
+    for(size_t i=0;i<valid.size();++i)valid[i]=pixels[i*4+3]>0;
+    for(int pass=0;pass<2;++pass)
+    {
+        auto next=pixels;auto nextValid=valid;
+        for(int y=0;y<height;++y)for(int x=0;x<width;++x)
+        {
+            const size_t i=size_t(y)*width+x;if(valid[i])continue;
+            constexpr int dx[]={1,-1,0,0},dy[]={0,0,1,-1};
+            for(int neighbour=0;neighbour<4;++neighbour)
+            {
+                const int px=x+dx[neighbour],py=y+dy[neighbour];
+                if(px<0||py<0||px>=width||py>=height||px/tileWidth!=x/tileWidth||py/tileHeight!=y/tileHeight)continue;
+                const size_t source=size_t(py)*width+px;if(!valid[source])continue;
+                for(int channel=0;channel<3;++channel)next[i*4+channel]=pixels[source*4+channel];
+                nextValid[i]=1;break;
+            }
+        }
+        pixels.swap(next);valid.swap(nextValid);
+    }
+}
+
+std::vector<std::uint8_t> DownsampleRGBA8(const std::uint8_t* source, int width, int height,
+    bool srgbColor,bool objectNormal,bool linearCoverage)
 {
     const int outputWidth = std::max(1, width / 2);
     const int outputHeight = std::max(1, height / 2);
@@ -132,12 +162,64 @@ std::vector<std::uint8_t> DownsampleRGBA8(const std::uint8_t* source, int width,
             std::uint8_t* output = result.data() + (static_cast<std::size_t>(y) * outputWidth + x) * 4u;
             for (int channel = 0; channel < 4; ++channel)
             {
-                output[channel] = static_cast<std::uint8_t>(
+                if(srgbColor && channel<3) {
+                    const auto linear=[](float c){c/=255.f;return c<=.04045f?c/12.92f:std::pow((c+.055f)/1.055f,2.4f);};
+                    const float c=(linear(p00[channel])+linear(p10[channel])+linear(p01[channel])+linear(p11[channel]))*.25f;
+                    const float encoded=c<=.0031308f?c*12.92f:1.055f*std::pow(c,1.f/2.4f)-.055f;
+                    output[channel]=static_cast<uint8_t>(std::lround(std::clamp(encoded,0.f,1.f)*255.f));
+                } else output[channel] = static_cast<std::uint8_t>(
                     (static_cast<unsigned>(p00[channel]) + p10[channel] + p01[channel] + p11[channel]) >> 2);
+            }
+            if(objectNormal||linearCoverage) {
+                const std::uint8_t* samples[]={p00,p10,p01,p11};
+                const float weight=float(p00[3])+p10[3]+p01[3]+p11[3];
+                glm::vec3 value(0);
+                for(const auto* pixel:samples) {
+                    const glm::vec3 v(pixel[0]/255.f,pixel[1]/255.f,pixel[2]/255.f);
+                    value+=(objectNormal?v*2.f-1.f:v)*float(pixel[3]);
+                }
+                if(weight>0)value/=weight;
+                else value=objectNormal?glm::vec3(0,0,1):glm::vec3(1);
+                if(objectNormal) value=glm::dot(value,value)>1.e-10f?glm::normalize(value):glm::vec3(0,0,1);
+                if(objectNormal)value=value*.5f+.5f;
+                for(int channel=0;channel<3;++channel)
+                    output[channel]=static_cast<uint8_t>(std::lround(std::clamp(value[channel],0.f,1.f)*255.f));
             }
         }
     }
     return result;
+}
+
+std::vector<float> AlphaCoverage(const std::vector<uint8_t>& pixels,int width,int height,
+    int columns,int rows,float threshold)
+{
+    std::vector<float> coverage(size_t(columns)*rows);
+    const int tileWidth=width/columns,tileHeight=height/rows;
+    for(int y=0;y<height;++y)for(int x=0;x<width;++x)
+        if(pixels[(size_t(y)*width+x)*4+3]/255.f>=threshold)
+            coverage[size_t(y/tileHeight)*columns+x/tileWidth]+=1.f/(tileWidth*tileHeight);
+    return coverage;
+}
+void PreserveAlphaCoverage(std::vector<uint8_t>& pixels,int width,int height,int columns,int rows,
+    float threshold,const std::vector<float>& targets)
+{
+    const int tileWidth=width/columns,tileHeight=height/rows;
+    if(tileWidth<1||tileHeight<1)return;
+    for(int ty=0;ty<rows;++ty)for(int tx=0;tx<columns;++tx)
+    {
+        const float target=targets[size_t(ty)*columns+tx];if(target<=0)continue;
+        const auto coverage=[&](float scale){int count=0;
+            for(int y=0;y<tileHeight;++y)for(int x=0;x<tileWidth;++x)
+                count+=pixels[(size_t(ty*tileHeight+y)*width+tx*tileWidth+x)*4+3]/255.f*scale>=threshold;
+            return float(count)/(tileWidth*tileHeight);};
+        float low=0,high=4;
+        for(int i=0;i<12;++i){const float mid=(low+high)*.5f;if(coverage(mid)<target)low=mid;else high=mid;}
+        const float scale=std::abs(coverage(low)-target)<std::abs(coverage(high)-target)?low:high;
+        for(int y=0;y<tileHeight;++y)for(int x=0;x<tileWidth;++x) {
+            auto& alpha=pixels[(size_t(ty*tileHeight+y)*width+tx*tileWidth+x)*4+3];
+            alpha=static_cast<uint8_t>(std::lround(std::clamp(alpha*scale,0.f,255.f)));
+        }
+    }
 }
 
 std::vector<std::uint8_t> CompressBC3(const std::uint8_t* source, int width, int height)
@@ -320,6 +402,7 @@ bool ReadHeaderAndTable(
 bool IsArtifactCurrent(
     const std::filesystem::path& artifactPath,
     const FileStamp& sourceStamp,
+    const FileStamp& metaStamp,
     std::uint32_t expectedFormat)
 {
     TextureArtifactHeader header{};
@@ -329,6 +412,7 @@ bool IsArtifactCurrent(
         return false;
     return header.sourceSize == sourceStamp.size &&
         header.sourceWriteTime == sourceStamp.writeTime &&
+        header.metaSize == metaStamp.size && header.metaWriteTime == metaStamp.writeTime &&
         header.format == expectedFormat;
 }
 
@@ -462,7 +546,7 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
         : importChannel == 1 ? kFormatR8
         : importChannel == 2 ? kFormatRG8
         : kFormatRGBA8;
-    if (IsArtifactCurrent(result.artifactPath, sourceStamp, cookedFormat))
+    if (IsArtifactCurrent(result.artifactPath, sourceStamp, metaStamp, cookedFormat))
     {
         result.status = VansTextureCookStatus::UpToDate;
         return result;
@@ -494,6 +578,15 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
 
     std::vector<std::uint8_t> rgba(loaded, loaded + baseBytes);
     stbi_image_free(loaded);
+    const auto mipFilter=meta.ReadStringSetting("mipFilter","box");
+    const bool colorCoverage=mipFilter=="colorCoverage",objectNormal=mipFilter=="normalCoverage",linearCoverage=mipFilter=="attributeCoverage";
+    const int atlasColumns=meta.ReadIntSetting("mipAtlasColumns",1),atlasRows=meta.ReadIntSetting("mipAtlasRows",1);
+    if((mipFilter!="box"&&!colorCoverage&&!objectNormal&&!linearCoverage)||atlasColumns<1||atlasRows<1||
+        width%atlasColumns||height%atlasRows) {
+        result.status=VansTextureCookStatus::Failed;result.error="Invalid texture mip filter or atlas layout: "+sourcePath.string();return result;
+    }
+    const auto coverage=colorCoverage?AlphaCoverage(rgba,width,height,atlasColumns,atlasRows,.5f):std::vector<float>{};
+    if(objectNormal||linearCoverage)DilateCoveredAttributes(rgba,width,height,atlasColumns,atlasRows);
 
     const int mipCount = CalculateMipCount(width, height);
     std::vector<TextureArtifactMip> artifactMips;
@@ -529,9 +622,12 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
 
         if (mipIndex + 1 < mipCount)
         {
-            rgba = DownsampleRGBA8(rgba.data(), mipWidth, mipHeight);
+            rgba = DownsampleRGBA8(rgba.data(), mipWidth, mipHeight,colorCoverage,objectNormal,linearCoverage);
             mipWidth = std::max(1, mipWidth / 2);
             mipHeight = std::max(1, mipHeight / 2);
+            if(colorCoverage && mipWidth>=atlasColumns && mipHeight>=atlasRows)
+                PreserveAlphaCoverage(rgba,mipWidth,mipHeight,atlasColumns,atlasRows,.5f,coverage);
+            if(objectNormal||linearCoverage)DilateCoveredAttributes(rgba,mipWidth,mipHeight,atlasColumns,atlasRows);
         }
     }
 

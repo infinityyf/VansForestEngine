@@ -198,13 +198,3 @@ target_include_directories(ForestExternalImGui
 target_link_libraries(ForestExternalImGui PUBLIC ForestThirdParty)
 
 include("${CMAKE_CURRENT_LIST_DIR}/ForestRuntimeDependencies.cmake")
-
-function(forest_copy_engine_assets target_name)
-    add_custom_command(TARGET ${target_name} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${FOREST_ROOT}/EngineAssets"
-            "$<TARGET_FILE_DIR:${target_name}>/../EngineAssets"
-        COMMENT "Copying ForestEngine built-in assets"
-        VERBATIM
-    )
-endfunction()

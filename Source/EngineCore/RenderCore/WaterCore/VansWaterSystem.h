@@ -5,6 +5,7 @@
 #include "VansWaterConfig.h"
 #include "VansRiverWaveSimulation.h"
 #include "VansWaterGeometryClipmap.h"
+#include "VansWaterSkyReflection.h"
 #include "../VulkanCore/VansVKImage.h"
 #include "../VulkanCore/VansVKBuffer.h"
 #include "../VansRenderRuntimeConfig.h"
@@ -14,10 +15,11 @@
 // ============================================================
 // VansWaterSystem — 水面渲染系统主类
 //
-// 渲染管线流程（与设计文档 §6.1 一致）：
-//   Pass 7:  Water GBuffer Pass  → 写 WaterGBuf_Normal + WaterGBuf_LinearDepth
-//   Pass 8:  Pre-Water Compute   → SSR、折射、体积积分
-//   Pass 9:  Water Composite     → 在大气合成后写回 SceneColor
+// 水面主路径（由 VansVKRenderer.cpp 录制）：
+//   Water GBuffer             → 写水面法线和线性深度
+//   SceneColor Pyramid        → 准备水面采样的场景颜色金字塔
+//   Water Pre-Compute         → SSR、折射、体积积分
+//   WaterCompositePreAtmosphere → 合成水面，随后执行 SceneMediaBackgroundResolve
 //
 // 类拆分（设计文档 W-02, W-03, W-09）：
 //   VansWaterGeometryClipmap → fixed 2:1 ring geometry and culling
@@ -102,7 +104,7 @@ namespace VansGraphics
         glm::vec4 thinSSSParams;      // x=path scale, y=nonlinear strength, z=scatter boost, w=phase g
         glm::vec4 backlitParams;      // x=path scale, y=phase g, zw=padding
         glm::vec4 filterParams;       // x=spatial depth sensitivity, y=filter iterations, zw=padding
-        glm::ivec4 effectFlags;       // x=SSR, y=refraction, z=thin SSS, w=reserved
+        glm::ivec4 effectFlags;       // x=SSR，y=折射，z=薄层 SSS；w 写零作为向量对齐。
         glm::vec4 colorMipParams0;    // x=refraction scatter, y=roughness, z=forward scatter, w=LOD bias
         glm::vec4 colorMipParams1;    // x=background scatter, y=actual max mip, z=min path, w=debug enabled
         glm::vec4 shadowParams;       // x=enabled, y=quality, z=depth bias, w=normal bias
@@ -121,7 +123,7 @@ namespace VansGraphics
         glm::vec4 traceParams;      // x=max distance, y=max steps, z=thickness
         glm::vec4 screenParams;     // x=width, y=height, z=background max mip, w=debug enabled
         glm::vec4 colorMipParams;   // x=cone scale, y=LOD bias, z=footprint validity scale
-        glm::vec4 roughnessParams;  // x=fade start, y=max roughness
+        glm::vec4 roughnessParams;  // x=渐隐起点，y=最大粗糙度；w 写零作为向量对齐。
         glm::vec4 edgeParams;       // x=edge fade pixels, y=footprint safety
     };
 
@@ -185,8 +187,12 @@ namespace VansGraphics
         void DispatchWaterThicknessCS(VansVKCommandBuffer& cmd);   // W-16: thickness/cross distance
         void DispatchWaterVolumeCS(VansVKCommandBuffer& cmd);
         void DispatchWaterVolumeFilterCS(VansVKCommandBuffer& cmd);
+
         void DispatchWaterSSR(VansVKCommandBuffer& cmd);
         void DispatchRefractionCS(VansVKCommandBuffer& cmd);
+        bool DispatchSkyReflection(VansVKCommandBuffer& cmd,
+            VansVolumetricCloudSystem& clouds, const glm::vec3& cameraPosition);
+        void ResolveSkyReflectionFrame(bool accepted) { m_SkyReflection.ResolveRecordedFrame(accepted); }
 
         // ── N-01: Detail Normal compute ───────────────────────────
 
@@ -241,6 +247,8 @@ namespace VansGraphics
             VkImage volumeColor = VK_NULL_HANDLE;
             VkImage volumeTransmittance = VK_NULL_HANDLE;
             VkImage volumeDepth = VK_NULL_HANDLE;
+            VkImage skyRadiance = VK_NULL_HANDLE;
+            VkImage skySpecular = VK_NULL_HANDLE;
         };
         ResourceImages GetResourceImages();
 
@@ -271,6 +279,7 @@ namespace VansGraphics
         // ── 拆分类（设计文档 W-02, W-03, W-09）───────────────────
         VansWaterGeometryClipmap* m_GeometryClipmap = nullptr;
         VansWaterFFT*        m_WaterFFT  = nullptr;  // Tessendorf FFT ocean
+        VansWaterSkyReflection m_SkyReflection;
 
         // ── 着色器 ───────────────────────────────────────────────
         VansGraphicsShader* m_WaterGBufferShader   = nullptr;  // water_prepass.vert/.frag
@@ -280,7 +289,7 @@ namespace VansGraphics
         VansComputeShader*  m_WaterRefractionShader = nullptr;  // water_refraction.comp
         VansComputeShader*  m_WaterThicknessShader  = nullptr;  // water_thickness.comp (W-16)
         VansComputeShader*  m_WaterVolumeShader     = nullptr;  // water_volume.comp
-        VansComputeShader*  m_WaterVolumeFilterShader = nullptr; // water_volume_filter.comp
+        VansComputeShader*  m_WaterVolumeFilterShader = nullptr;
         VansComputeShader*  m_WaveParticleShader    = nullptr;  // water_wave_particle.comp
         VansComputeShader*  m_FlowMapShader         = nullptr;  // water_flowmap.comp
 

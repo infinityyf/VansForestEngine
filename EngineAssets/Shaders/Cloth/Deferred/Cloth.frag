@@ -24,8 +24,10 @@ layout (location = 2) out vec4 outGBuffer1; // .x = effective sheen weight, .y =
 layout (location = 3) out vec4 outGBuffer2; // .xyz = world pos,     .w = linear depth
 layout (location = 4) out vec2 outMotionVector;
 
+layout(location=5) out float outTreeLocalVisibility;
 void main()
 {
+    outTreeLocalVisibility=1.0;
     VansDrawData drawData = VansGetDrawData();
     int mi = max(drawData.materialIndex, 0);
     MaterialPayload mat = materialDataBuffer.materials[mi];

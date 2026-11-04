@@ -195,6 +195,9 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 	if (request.m_Options.m_LoadProjectSettings)
 	{
 		documentLoad = VansProjectDocumentLoader::Load(root, projectConfig, m_PathResolver.GetEngineRoot());
+        if(!projectConfig.renderSettings.empty() && !documentLoad.m_RenderSettingsLoaded)
+            return fail(VansProjectOpenFailure::ProjectSettingsRead,
+                "Failed to load render settings: "+documentLoad.m_RenderSettingsError);
 		if (!documentLoad.m_NavigationSettingsLoaded)
 		{
 			return fail(VansProjectOpenFailure::ProjectSettingsRead,
@@ -282,11 +285,6 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 	}
 	m_Loaded = true;
 	ApplyProjectDocuments(std::move(documentLoad.m_Documents));
-	if (request.m_Options.m_LoadProjectSettings && !documentLoad.m_LoadedAny)
-	{
-		VANS_LOG_WARN("[ProjectManager] One or more project settings documents could not be loaded; in-memory defaults "
-					  "remain active");
-	}
 	m_ProjectDocumentDirtyMask = 0;
 	m_ProjectDocumentStateId = 0;
 	m_ProjectDocumentSavedStateId = 0;
@@ -434,8 +432,8 @@ bool VansProjectManager::SetProjectPhysicsTiming(
 	const VansEngine::VansPhysicsTiming& current = m_ProjectSettings.GetPhysicsTiming();
 	if (current.fixedTimeStep == timing.fixedTimeStep &&
 		current.maximumSubsteps == timing.maximumSubsteps &&
-		current.clothFrameTime == timing.clothFrameTime &&
-		current.clothSubsteps == timing.clothSubsteps)
+		current.clothFixedTimeStep == timing.clothFixedTimeStep &&
+		current.clothMaximumSteps == timing.clothMaximumSteps)
 	{
 		error.clear();
 		return true;
@@ -486,6 +484,17 @@ bool VansProjectManager::SetProjectCommandRecordingSettings(bool parallelEnabled
 		return false;
 	MarkProjectDocumentsDirty(ProjectDocumentMask(VansProjectDocumentDomain::RenderSettings));
 	return true;
+}
+
+bool VansProjectManager::SetProjectTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error)
+{
+    if (!m_Loaded) { error = "No project is loaded"; return false; }
+    const auto& previous = m_ProjectSettings.GetTransparencySettings();
+    if (previous.enabled == settings.enabled && previous.captureBudgetMiB == settings.captureBudgetMiB)
+    { error.clear(); return true; }
+    if (!m_ProjectSettings.SetTransparencySettings(settings, error)) return false;
+    MarkProjectDocumentsDirty(ProjectDocumentMask(VansProjectDocumentDomain::RenderSettings));
+    return true;
 }
 
 bool VansProjectManager::SetProjectRenderPasses(const std::vector<VansAssetGuid>& passes,std::string& error)

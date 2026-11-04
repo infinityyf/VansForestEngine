@@ -7,6 +7,7 @@
 #include "../EngineCore/RenderCore/VegetationCore/GrassEnergyLUT.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationSystem.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansDescriptorSetLayouts.h"
+#include "../EngineCore/RenderCore/GICore/VansGIReceiverVisibility.h"
 #include <glm/gtc/packing.hpp>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -25,7 +26,7 @@ namespace
     using namespace VansGraphics;
     constexpr uint32_t Width = 17, Height = 13, Count = Width * Height;
     enum ImageSlot { Position, Motion, Normal, Material, Raw, HistoryA, HistoryB, MomentsA, MomentsB, SurfaceA, SurfaceB, Atrous, GrassEnergy,
-        GatherDepth, GatherHiZ, GatherCache, GatherSurface, GatherSky, GatherIrradiance, GatherVisibility, ImageCount };
+        GatherDepth, GatherHiZ, GatherCache, GatherSurface, GatherSky, GatherIrradiance, GatherVisibility, RawHalf, ImageCount };
     std::atomic<uint32_t> validationErrors{0};
     VKAPI_ATTR VkBool32 VKAPI_CALL Validation(VkDebugUtilsMessageSeverityFlagBitsEXT,
         VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* message, void*)
@@ -69,7 +70,7 @@ namespace
         std::array<VkDescriptorSet, 2> temporalSets{}, atrousSets{};
         std::array<VkDescriptorSet, 2> gatherSets{};
         std::array<Image, ImageCount> images{};
-        std::array<Buffer, 22> buffers{}; // 0–3 SSGI history; 4–17 grass; 18–21 gather inputs.
+        std::array<Buffer, 23> buffers{}; // 0–3 history; 4–17 grass; 18–21 gather; 22 receiver evidence.
         std::array<Pipeline, 6> pipelines{};
         VkDeviceSize uploadOffset = 0;
         VansCameraDataGPU camera{};
@@ -176,16 +177,19 @@ namespace
         }
         std::vector<glm::vec4> Read(ImageSlot slot)
         {
+            const auto& image = images[slot];
+            const uint32_t count=image.width*image.height;
+            Expect(VkDeviceSize(count)*image.components*(image.half?2u:4u)<=buffers[3].size,
+                "Image readback exceeds fixture staging capacity");
             Begin();
-            VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {Width, Height, 1};
+            VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {image.width, image.height, 1};
             vkCmdCopyImageToBuffer(command, images[slot].image, VK_IMAGE_LAYOUT_GENERAL, buffers[3].buffer, 1, &copy);
             VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
             Submit();
-            std::vector<glm::vec4> result(Count, glm::vec4(0));
-            const auto& image = images[slot];
-            for (uint32_t i = 0; i < Count; ++i) for (uint32_t c = 0; c < image.components; ++c)
+            std::vector<glm::vec4> result(count, glm::vec4(0));
+            for (uint32_t i = 0; i < count; ++i) for (uint32_t c = 0; c < image.components; ++c)
                 result[i][c] = image.half ? glm::unpackHalf1x16(static_cast<uint16_t*>(buffers[3].mapped)[i * image.components + c]) :
                     static_cast<float*>(buffers[3].mapped)[i * image.components + c];
             return result;
@@ -288,10 +292,10 @@ namespace
             Frame(write,history.PrepareFrame(Width,Height,{}));
             history.ResolveRecordedFrame(true);
         }
-        void Frame(uint32_t writeIndex, const VansSSGIHistoryParameters& params)
+        void Frame(uint32_t writeIndex, const VansSSGIHistoryParameters& params, bool uploadCurrentRaw = true)
         {
             std::memcpy(buffers[0].mapped, &camera, sizeof(camera)); std::memcpy(buffers[1].mapped, &params, sizeof(params));
-            Begin(); Upload(Position, position); Upload(Normal, normal); Upload(Material, material); Upload(Motion, motion); Upload(Raw, raw); Barrier();
+            Begin(); Upload(Position, position); Upload(Normal, normal); Upload(Material, material); Upload(Motion, motion); if(uploadCurrentRaw) Upload(Raw, raw); Barrier();
             const VkDescriptorSet sets[] = {cameraSet, temporalSets[writeIndex]};
             vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[0].pipeline);
             vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[0].layout, 0, 2, sets, 0, nullptr);
@@ -373,10 +377,12 @@ namespace
         {
             auto& image = images[slot];
             image.components = slot == MomentsA || slot == MomentsB ? 2u : 4u;
-            image.half = slot == Raw || slot == HistoryA || slot == HistoryB || slot == MomentsA || slot == MomentsB || slot == Atrous || slot == GrassEnergy || slot == GatherCache || slot == GatherSurface;
+            image.half = slot == RawHalf || slot == Raw || slot == HistoryA || slot == HistoryB || slot == MomentsA || slot == MomentsB || slot == Atrous || slot == GrassEnergy || slot == GatherCache || slot == GatherSurface;
             image.format = image.half ? (image.components == 2 ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT) : VK_FORMAT_R32G32B32A32_SFLOAT;
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; info.imageType = VK_IMAGE_TYPE_2D; info.format = image.format;
             info.extent = {Width, Height, 1}; info.mipLevels = 1; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
+            if(slot==RawHalf) info.extent={(Width+1)/2,(Height+1)/2,1};
+            if(slot==GatherCache || slot==GatherSurface) info.extent={(Width+3)/4,(Height+3)/4,1};
             if(slot==GrassEnergy) info.extent={GrassEnergyLUT::Size,GrassEnergyLUT::Size,1};
             if(slot==GatherSky) { info.extent={1,1,1}; info.arrayLayers=6; info.flags=VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT; }
             if(slot==GatherIrradiance) info.extent={16,8,1};
@@ -392,6 +398,7 @@ namespace
             Require(vkBindImageMemory(device, image.image, image.memory, 0), "bind image");
             VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; view.image = image.image; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = image.format; view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             if(slot==GatherSky) { view.viewType=VK_IMAGE_VIEW_TYPE_CUBE; view.subresourceRange.layerCount=6; }
+            if(slot==GatherIrradiance || slot==GatherVisibility) view.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             view.subresourceRange.levelCount=image.mipLevels;
             Require(vkCreateImageView(device, &view, nullptr, &image.view), "image view");
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -471,10 +478,13 @@ namespace
             {0,texture,1},{1,texture,1},{2,texture,1},{3,texture,1},{4,texture,1},
             {5,storage,1},{6,uniform,1},{10,texture,1},{11,texture,1},
             {20,texture,kGIMaximumRegionCount},{21,texture,kGIMaximumRegionCount},{22,buffer,kGIMaximumRegionCount},
-            {23,texture,1},{24,texture,1},{25,buffer,1},{26,buffer,1},{27,buffer,1}}));
+            {23,texture,1},{24,texture,1},{25,buffer,1},{26,buffer,1},{27,buffer,1},{28,uniform,1}}));
         CreateBuffer(19, sizeof(VansSSGIParameters));
         CreateBuffer(20, 4096); // 无自适应布局/接收者记录；常规区域直接读取 UBO。
         CreateBuffer(21, sizeof(glm::vec4) * 6); // 两个已发布 probe，各三行 GPU state。
+        // 完整发布与几何贡献资格独立；本夹具的两个开放空间 Probe 均可贡献。
+        static_cast<glm::vec4*>(buffers[21].mapped)[0].w = 1.0f;
+        static_cast<glm::vec4*>(buffers[21].mapped)[3].w = 1.0f;
         static_cast<glm::uvec4*>(buffers[21].mapped)[2] = glm::uvec4(1, 0, 1, 0);
         static_cast<glm::uvec4*>(buffers[21].mapped)[5] = glm::uvec4(1, 0, 1, 0);
         VansSSGIParameters info{};
@@ -503,6 +513,7 @@ namespace
         BindBuffer(set, 22, 21, buffer, VK_WHOLE_SIZE, kGIMaximumRegionCount);
         BindImage(set, 23, GatherCache); BindImage(set, 24, GatherSurface);
         for (uint32_t binding : {25u, 26u, 27u}) BindBuffer(set, binding, 20, buffer);
+        BindBuffer(set,28,1);
 
         const auto savedCamera = camera;
         camera.viewMatrix = glm::mat4(1);
@@ -511,10 +522,13 @@ namespace
         std::memcpy(buffers[0].mapped, &camera, sizeof(camera));
         std::array<glm::vec3, 6> sky;
         sky.fill(glm::vec3(0.25f, 0.5f, 1.0f));
-        auto gather = [&](bool useCache)
+        auto gather = [&](bool useCache, const std::vector<glm::vec4>* cacheOverride = nullptr,
+            const std::vector<glm::vec4>* historySurfaceOverride = nullptr, ImageSlot rawOutput = Raw)
         {
+            BindImage(gatherSets[1],5,rawOutput,true);
             Begin();
             Upload(Position, position); Upload(Normal, normal); Upload(Material, material); Upload(Motion, motion);
+            if(historySurfaceOverride) Upload(SurfaceA,*historySurfaceOverride);
             std::vector<glm::vec4> depths(Count, glm::vec4(0.5f));
             for (uint32_t i = 0; i < Count; ++i) if (position[i].w <= 0) depths[i].x = 1;
             Upload(GatherDepth, depths);
@@ -537,6 +551,7 @@ namespace
             };
             dispatch(4, gatherSets[0], (Width + 31) / 32, (Height + 31) / 32);
             Barrier();
+            if (cacheOverride) { Upload(GatherCache, *cacheOverride); Barrier(); }
             if (!useCache)
             {
                 VkClearColorValue zero{};
@@ -544,9 +559,9 @@ namespace
                 vkCmdClearColorImage(command, images[GatherCache].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
                 Barrier();
             }
-            dispatch(5, gatherSets[1], (Width + 7) / 8, (Height + 7) / 8);
+            dispatch(5, gatherSets[1], (images[rawOutput].width + 7) / 8, (images[rawOutput].height + 7) / 8);
             Submit();
-            return Read(Raw);
+            return Read(rawOutput);
         };
         auto colorMatches = [](glm::vec3 actual, glm::vec3 expected)
         {
@@ -565,6 +580,56 @@ namespace
         Expect(edge.front() == glm::vec4(0) && edge.back() == glm::vec4(0),
             "Gather sky pixels or partial edge tile wrote invalid lighting");
         std::cout << "SSGI production gather constant sky, forced cache miss, cold history and odd edges: PASS\n";
+
+        // 同一世界锚点两相位更新：保留相位必须读真实旧缓存，不能把历史表面有效等同于缓存已填充。
+        Plane(90);
+        std::vector<glm::vec4> stableHistorySurface(Count);
+        for(uint32_t i=0;i<Count;++i)
+            stableHistorySurface[i]=glm::vec4(glm::vec3(position[i]),float(128u|(255u<<8u)|(2u<<16u)));
+        const auto savedSky=sky;
+        gather(true);
+        const auto cacheBefore=Read(GatherCache);
+        history.frameParams.x=1;history.lightingMaximum.w=4;
+        std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        for(auto& value:sky)value*=2.f;
+        gather(true,nullptr,&stableHistorySurface);
+        const auto cachePhase0=Read(GatherCache);
+        constexpr uint32_t staggerWidth=(Width+3)/4,staggerHeight=(Height+3)/4;
+        for(uint32_t y=0;y<staggerHeight;++y)for(uint32_t x=0;x<staggerWidth;++x)
+        {
+            const auto i=y*staggerWidth+x;
+            Expect(colorMatches(glm::vec3(cachePhase0[i]),glm::vec3(cacheBefore[i])*(((x+y)&1u)?1.f:2.f)),
+                "Staggered cache did not preserve the inactive phase or update the active phase");
+        }
+        history.lightingMaximum.w=5;std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        gather(true,nullptr,&stableHistorySurface);
+        for(const auto& value:Read(GatherCache))
+            Expect(colorMatches(glm::vec3(value),savedSky[0]*2.f),"Two accepted cache phases did not converge");
+        // 同屏锚点换成不同世界表面，非更新相位也必须立即刷新。
+        auto displacedHistory=stableHistorySurface;for(auto& value:displacedHistory)value.z+=1.f;
+        for(auto& value:sky)value=savedSky[0]*3.f;
+        gather(true,nullptr,&displacedHistory);
+        for(const auto& value:Read(GatherCache))
+            Expect(colorMatches(glm::vec3(value),savedSky[0]*3.f),"Stagger retained another world surface at the same screen anchor");
+        normal.assign(Count,glm::vec4(std::sqrt(.75f),0,.5f,0));
+        for(auto& value:sky)value=savedSky[0]*5.f;
+        gather(true,nullptr,&stableHistorySurface);
+        for(const auto& value:Read(GatherCache))
+            Expect(colorMatches(glm::vec3(value),savedSky[0]*5.f),"Material normal change was delayed by cache staggering");
+        normal.assign(Count,glm::vec4(0,0,1,0));material.assign(Count,glm::vec4(0,0,10,0));
+        for(auto& value:sky)value=savedSky[0]*6.f;
+        gather(true,nullptr,&stableHistorySurface);
+        for(const auto& value:Read(GatherCache))
+            Expect(colorMatches(glm::vec3(value),savedSky[0]*6.f),"Material identity change was delayed by cache staggering");
+        material.assign(Count,glm::vec4(0,0,1,0));
+        history.frameParams.w=1;history.lightingMinimum.w=1;std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        for(auto& value:sky)value=savedSky[0]*4.f;
+        gather(true,nullptr,&stableHistorySurface);
+        for(const auto& value:Read(GatherCache))
+            Expect(colorMatches(glm::vec3(value),savedSky[0]*4.f),"Strong light pulse was delayed by cache staggering");
+        sky=savedSky;history.frameParams=glm::vec4(0);history.lightingMinimum=history.lightingMaximum=glm::vec4(0);
+        std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        std::cout<<"SSGI staggered cache phases, surface change and strong lighting: PASS\n";
 
         // Strong angular variation isolates the receiver normal contract.
         // Each 1x1 cube face supplies known E/pi; the tilted material normal
@@ -660,6 +725,177 @@ namespace
             changedShading==geometricReference,
             "Material normal changed DDGI geometry bias, facing or spatial candidates");
         std::cout << "SSGI gather-to-filter detail and fixed geometric weights: PASS\n";
+
+        // 缓存、全分辨率回退和时域走正式入口：已确认全遮挡返回零，
+        // 不撤销精确遮挡；仅贡献变化加速响应，保留有效表面历史年龄。
+        Plane(90);
+        const std::array<std::vector<glm::vec4>,2> baseGather={gather(false),gather(true)};
+        constexpr uint32_t cacheWidth=(Width+3)/4, cacheHeight=(Height+3)/4;
+        using ReceiverRecord=VansGIReceiverVisibility::Record;
+        CreateBuffer(22,16+cacheWidth*cacheHeight*sizeof(ReceiverRecord));
+        *static_cast<glm::uvec4*>(buffers[22].mapped)=glm::uvec4(1,cacheWidth,cacheHeight,0);
+        auto* receivers=reinterpret_cast<ReceiverRecord*>(static_cast<char*>(buffers[22].mapped)+16);
+        for(uint32_t y=0;y<cacheHeight;++y) for(uint32_t x=0;x<cacheWidth;++x)
+        {
+            auto& record=receivers[y*cacheWidth+x];record={};
+            const uint32_t pixel=std::min(y*4+2,Height-1)*Width+std::min(x*4+2,Width-1);
+            record.surface=glm::vec4(glm::vec3(position[pixel]),float(128u|(255u<<8u)|(2u<<16u)));
+            record.anchor.x=glm::length(glm::vec3(position[1]-position[0]));
+            for(auto& probes:record.probes)probes=glm::uvec4(~0u);
+            record.probes[0]=glm::uvec4(0,1,~0u,~0u);
+        }
+        BindBuffer(gatherSets[0],24,22,buffer);BindBuffer(gatherSets[1],26,22,buffer);
+        for(bool useCache:{true,false})
+        {
+            raw=gather(useCache);
+            for(uint32_t i=0;i<Count;++i)
+                Expect(colorMatches(glm::vec3(raw[i]),glm::vec3(baseGather[useCache][i])) &&
+                    raw[i].a==0 && glm::length(glm::vec3(raw[i]))>.01f,
+                    "Unknown receiver evidence changed base lighting or emitted a correction");
+        }
+        for(uint32_t frame=0;frame<48;++frame) Frame(frame);
+        for(uint32_t i=0;i<cacheWidth*cacheHeight;++i) receivers[i].metadata.z=3;
+        history.frameParams.x=1;history.lightingMaximum.w=4;std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        auto response=[](float signal){return signal>=0?0.0f:float((uint32_t(std::round(-signal))-1u)>>6u)/15.0f;};
+        for(bool useCache:{true,false})
+        {
+            raw=gather(useCache);
+            for(uint32_t i=0;i<Count;++i)
+                Expect(colorMatches(glm::vec3(raw[i]),glm::vec3(0)) && response(raw[i].a)==1.0f,
+                    "Newly measured all-blocked receiver failed to remove light or report its actual contribution change");
+        }
+        Frame(48);
+        for(const auto& value:Read(HistoryA))
+            Expect(colorMatches(glm::vec3(value),glm::vec3(0)) && std::abs(value.a*255.0f-49.0f)<.15f,
+                "All-blocked contribution failed to reach temporal GI or reset valid surface age");
+        for(uint32_t i=0;i<cacheWidth*cacheHeight;++i) receivers[i].anchor.w=glm::uintBitsToFloat(3u);
+        history.frameParams.x=1;history.lightingMaximum.w=4;std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        raw=gather(true,nullptr,&stableHistorySurface);
+        history.frameParams.x=0;history.lightingMaximum.w=0;std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        for(uint32_t i=0;i<Count;++i)
+            Expect(colorMatches(glm::vec3(raw[i]),glm::vec3(0)) && raw[i].a==0,
+                "Unchanged all-blocked stencil resurrected light or repeatedly emitted a correction");
+
+        // 仍有可见来源时不能回退放行被挡住的高亮 Probe。
+        for(uint32_t i=0;i<cacheWidth*cacheHeight;++i) receivers[i].metadata.w=1u;
+        for(bool useCache:{true,false})
+        {
+            raw=gather(useCache);
+            for(const auto& value:raw)
+                Expect(colorMatches(glm::vec3(value),glm::vec3(.3f)),
+                    "Partial receiver occlusion admitted a blocked bright probe");
+        }
+        for(uint32_t i=0;i<cacheWidth*cacheHeight;++i)
+            receivers[i].anchor.w=glm::uintBitsToFloat(3u|(1u<<16u));
+        raw=gather(true);
+        for(const auto& value:raw)
+            Expect(colorMatches(glm::vec3(value),glm::vec3(.3f)) && value.a==0,
+                "Unchanged partial occlusion repeatedly emitted a correction");
+
+        // 基础图集本身合法为黑时保持黑色，不能注入天空或人为最低亮度。
+        Begin();Upload(GatherIrradiance,std::vector<glm::vec4>(atlas.size(),glm::vec4(0,0,0,1)));Submit();
+        for(bool useCache:{true,false})
+        {
+            raw=gather(useCache);
+            for(const auto& value:raw) Expect(value==glm::vec4(0),"Receiver fallback injected energy into legal black GI");
+        }
+        Begin();Upload(GatherIrradiance,atlas);Submit();
+
+        // 一个纠正锚点只能按其实际插值权重影响邻点，不能以布尔 OR 扩散。
+        std::vector<glm::vec4> cacheOverride(cacheWidth*cacheHeight,glm::vec4(1));
+        cacheOverride[cacheWidth+1].a=-961.0f;
+        const auto weighted=gather(true,&cacheOverride);
+        Expect(response(weighted[6*Width+6].a)==1.0f &&
+            std::abs(response(weighted[6*Width+7].a)-.75f)<.034f &&
+            std::abs(response(weighted[6*Width+8].a)-.5f)<.034f &&
+            response(weighted[6*Width+10].a)==0.0f,
+            "Reconstruction spread a weakly weighted correction as full invalidation");
+        BindBuffer(gatherSets[0],24,20,buffer);BindBuffer(gatherSets[1],26,20,buffer);
+        std::cout << "SSGI receiver zero-support, partial occlusion, legal black, temporal age and weighted reconstruction: PASS\n";
+        {
+            const auto halfSavedSky=sky;
+            auto halfInfo=info;halfInfo.regionInfo.x=0;
+            std::memcpy(buffers[19].mapped,&halfInfo,sizeof(halfInfo));
+            sky.fill(glm::vec3(.25f,.5f,1.f));
+            for(auto set:temporalSets)BindImage(set,SSGI_TEMPORAL_BINDING_CURRENT_GI,RawHalf,true);
+            VansSSGIHistory halfOwner;
+            auto prepareHalf=[&]()
+            {
+                const auto write=halfOwner.WriteIndex();
+                history=halfOwner.PrepareFrame(Width,Height,{});
+                std::memcpy(buffers[1].mapped,&history,sizeof(history));
+                BindImage(gatherSets[0],21,write?SurfaceA:SurfaceB);
+                return write;
+            };
+            auto finishHalf=[&](uint32_t write)
+            {
+                Frame(write,history,false);halfOwner.ResolveRecordedFrame(true);
+                return Read(write?HistoryB:HistoryA);
+            };
+            Plane(90);
+            for(uint32_t frame=0;frame<4;++frame)
+            {
+                const auto write=prepareHalf();
+                for(const auto& value:gather(false,nullptr,nullptr,RawHalf))
+                    Expect(colorMatches(glm::vec3(value),sky[0]),"Half Raw writer changed constant E/pi or missed an odd edge");
+                for(const auto& value:finishHalf(write))
+                    Expect(colorMatches(glm::vec3(value),sky[0]),"Joint upsample changed a constant plane");
+            }
+            halfOwner.Reset();Plane(90);
+            const auto planePosition=position;
+            constexpr uint32_t thin=5*Width+5,movedThin=5*Width+6;
+            for(auto& value:position)value=glm::vec4(0);
+            position[thin]=planePosition[thin];
+            for(uint32_t frame=0;frame<8;++frame)
+            {
+                const auto write=prepareHalf();gather(false,nullptr,nullptr,RawHalf);
+                const auto result=finishHalf(write);
+                for(uint32_t i=0;i<Count;++i)
+                    if(i!=thin)Expect(result[i]==glm::vec4(0),"Half GI spread a one-pixel surface into sky");
+                if(frame<3)Expect(result[thin]==glm::vec4(0),"Uncovered thin surface was declared valid black history");
+                else Expect(colorMatches(glm::vec3(result[thin]),sky[0]) && result[thin].a>0,
+                    "A one-pixel surface was not covered within four accepted phases or lost matching history");
+            }
+            position[thin]=glm::vec4(0);position[movedThin]=planePosition[movedThin];
+            for(uint32_t frame=0;frame<4;++frame)
+            {
+                const auto write=prepareHalf();gather(false,nullptr,nullptr,RawHalf);
+                const auto result=finishHalf(write);
+                Expect(result[thin]==glm::vec4(0),"Moving thin geometry left a GI sky ghost");
+                if(frame>=2)Expect(colorMatches(glm::vec3(result[movedThin]),sky[0]),"Moved thin surface did not converge within four phases");
+            }
+            halfOwner.Reset();Plane(90);
+            constexpr uint32_t boundary=8;
+            for(uint32_t y=0;y<Height;++y)for(uint32_t x=boundary;x<Width;++x)
+            {position[y*Width+x].z-=2.f;position[y*Width+x].w+=2.f;}
+            const auto halfWidth=images[RawHalf].width,halfHeight=images[RawHalf].height;
+            std::vector<glm::vec4> halfColors(halfWidth*halfHeight);
+            for(uint32_t frame=0;frame<4;++frame)
+            {
+                const auto write=prepareHalf();
+                const auto phase=history.lightingMaximum.w>=4?uint32_t(history.lightingMaximum.w)-4u:0u;
+                for(uint32_t y=0;y<halfHeight;++y)for(uint32_t x=0;x<halfWidth;++x)
+                    halfColors[y*halfWidth+x]=std::min(2*x+(phase&1u),Width-1)<boundary?glm::vec4(1,0,0,0):glm::vec4(0,0,1,0);
+                Begin();Upload(RawHalf,halfColors);Submit();
+                const auto result=finishHalf(write);
+                for(uint32_t y=0;y<Height;++y)for(uint32_t x=0;x<Width;++x)
+                    Expect(colorMatches(glm::vec3(result[y*Width+x]),x<boundary?glm::vec3(1,0,0):glm::vec3(0,0,1)),
+                        "Joint half GI upsample leaked between separated parallel surfaces");
+            }
+            VansGILightingChanges pulse;pulse.global=true;pulse.changeAmount=1;
+            halfOwner.NotifyLighting(pulse,0);halfOwner.SetProbeLightingPending(true);
+            const auto write=prepareHalf();
+            std::fill(halfColors.begin(),halfColors.end(),glm::vec4(.5f,.25f,.75f,0));
+            Begin();Upload(RawHalf,halfColors);Submit();
+            for(const auto& value:finishHalf(write))
+                Expect(colorMatches(glm::vec3(value),glm::vec3(.5f,.25f,.75f)),"Half GI delayed a supported strong lighting change");
+            for(auto set:temporalSets)BindImage(set,SSGI_TEMPORAL_BINDING_CURRENT_GI,Raw,true);
+            BindImage(gatherSets[1],5,Raw,true);BindImage(gatherSets[0],21,SurfaceA);
+            sky=halfSavedSky;std::memcpy(buffers[19].mapped,&info,sizeof(info));
+            history={};history.screenSize=info.screenSize;
+            std::memcpy(buffers[1].mapped,&history,sizeof(history));
+            std::cout<<"SSGI half Raw odd extents, four-phase thin coverage, no sky ghost, separated surfaces and lighting: PASS\n";
+        }
         camera = savedCamera;
     }
 
@@ -667,7 +903,7 @@ namespace
     {
         const auto savedCamera = camera;
         constexpr uint32_t anchorX = 10, anchorY = 6, anchor = anchorY * Width + anchorX;
-        constexpr uint32_t cachePixel = (anchorY / 4) * Width + anchorX / 4;
+        constexpr uint32_t cachePixel = (anchorY / 4) * ((Width+3)/4) + anchorX / 4;
         constexpr double amplitude = 0.8, planeDepth = 5.0, originZ = -9.95;
         camera.viewMatrix = glm::mat4(1);
         camera.projectionMatrix = glm::perspective(glm::radians(90.0f), float(Width) / Height, 0.1f, 1000.0f);
@@ -747,7 +983,27 @@ namespace
         Begin(); Upload(GatherDepth, depths); UploadGatherHiZ();
         Upload(GatherVisibility, std::vector<glm::vec4>(256, glm::vec4(1000, 1000000, 0, 0)));
         Submit();
-        float maximumError = 0;
+        // 独立的矩形 cosine-solid-angle 闭式积分。它只积分 fixture 真正提供的
+        // 分段常量方向场：有效屏幕像素为 radiance，无信息方向为现有 E/pi 近似。
+        // 完整光场差值仅为能力诊断：当前输入没有缺失方向的 radiance。
+        auto solidAnglePrimitive = [distance](double x, double y)
+        {
+            const double sx = std::sqrt(distance * distance + x * x);
+            const double sy = std::sqrt(distance * distance + y * y);
+            return (x / sx * std::atan(y / sx) + y / sy * std::atan(x / sy)) /
+                (2.0 * glm::pi<double>());
+        };
+        std::array<double, Count> pixelWeights{};
+        for (uint32_t y = 0; y < Height; ++y) for (uint32_t x = 0; x < Width; ++x)
+        {
+            if (y * Width + x == anchor) continue;
+            const double x0 = worldX(x), x1 = worldX(x + 1);
+            const double y0 = worldY(y + 1), y1 = worldY(y);
+            pixelWeights[y * Width + x] = solidAnglePrimitive(x1, y1) - solidAnglePrimitive(x0, y1) -
+                solidAnglePrimitive(x1, y0) + solidAnglePrimitive(x0, y0);
+        }
+        float maximumTransportError = 0;
+        float maximumFullFieldDifference = 0;
         for (uint32_t test = 0; test < 10; ++test)
         {
             const bool probe = test >= 5;
@@ -782,8 +1038,8 @@ namespace
             }
             Submit();
             glm::dvec3 sum(0); double coverage = 0;
-            // 完整 512 方向周期；不会把四条射线的单帧噪声当作系统偏差。
-            for (uint32_t frame = 0; frame < 128; ++frame)
+            // 覆盖完整 512 个基准相位，避免射线数减少后只检测了部分方向周期。
+            for (uint32_t frame = 0; frame < 512; ++frame)
             {
                 camera.frameParams.x = float(frame);
                 std::memcpy(buffers[0].mapped, &camera, sizeof(camera));
@@ -796,21 +1052,41 @@ namespace
                 const auto sample = Read(GatherCache)[cachePixel];
                 sum += glm::dvec3(sample); coverage += sample.a - 1.0;
             }
-            const glm::vec3 average(sum / 128.0);
-            coverage /= 128.0;
+            const glm::vec3 average(sum / 512.0);
+            coverage /= 512.0;
+            glm::dvec3 transportReference(expected);
+            double acceptedMeasure = 0;
+            if (mode != 1) for (uint32_t i = 0; i < Count; ++i)
+            {
+                if (acceptedSurface[i].w == 0) continue;
+                acceptedMeasure += pixelWeights[i];
+                const glm::dvec3 value = constant ? glm::dvec3(1) : glm::dvec3(radiance[i]);
+                transportReference += pixelWeights[i] * (value - glm::dvec3(expected));
+            }
+            const auto transportError = glm::abs(glm::dvec3(average) - transportReference);
+            maximumTransportError = std::max(maximumTransportError,
+                float(std::max(transportError.r, std::max(transportError.g, transportError.b))));
+            std::cout << "SSGI available-field reference=" << transportReference.r << ',' << transportReference.g
+                << ',' << transportReference.b << " cosineMeasure=" << acceptedMeasure
+                << " error=" << transportError.r << ',' << transportError.g << ',' << transportError.b << '\n';
             const glm::vec3 error = glm::abs(average - expected);
-            maximumError = std::max(maximumError, std::max(error.r, std::max(error.g, error.b)));
+            maximumFullFieldDifference = std::max(maximumFullFieldDifference, std::max(error.r, std::max(error.g, error.b)));
             std::cout << "SSGI coverage source=" << (probe ? "DDGI" : "sky") << " mode=" << mode << " acceptedFraction=" << coverage
                 << " mean=" << average.r << ',' << average.g << ',' << average.b
-                << " error=" << error.r << ',' << error.g << ',' << error.b << '\n';
+                << " fullFieldDelta=" << error.r << ',' << error.g << ',' << error.b << '\n';
             Expect(mode == 1 ? coverage == 0 : coverage > 0.01 && coverage < 1,
                 "Screen coverage fixture did not exercise the intended production history/Hi-Z path");
+            Expect(std::abs(coverage - acceptedMeasure) < 0.008,
+                "Screen trace lost the fixture's available cosine solid angle");
             if (mode < 2) Expect(std::max(error.r, std::max(error.g, error.b)) < 0.002f,
                 "Constant field or cold-history gather changed reference energy");
         }
         camera = savedCamera;
-        std::cout << "SSGI coverage maximumError=" << maximumError << " validationErrors=" << validationErrors << '\n';
-        Expect(maximumError < 0.008f, "Screen coverage changed known hemispherical irradiance");
+        std::cout << "SSGI full-field capability delta=" << maximumFullFieldDifference
+            << " validationErrors=" << validationErrors << '\n';
+        std::cout << "SSGI available-field maximumError=" << maximumTransportError << '\n';
+        Expect(maximumTransportError < 0.008f, "Screen trace lost available directional irradiance");
+        std::cout << "SSGI available-field integral and cosine coverage: PASS tolerance=0.008\n";
     }
 }
 
@@ -871,6 +1147,23 @@ bool TestSSGIGpuContract()
                 Expect(maxTailError < 0.1f, "Spatially correlated GI noise did not accumulate");
                 std::cout << "confidence=" << confidence << " history=40 maxTailError=" << maxTailError << '\n';
             }
+            // 稳定表面的贡献纠正仅改变 blend；邻近零响应像素及历史年龄不重置。
+            gpu.Plane(90.0f);
+            gpu.raw.assign(Count,glm::vec4(10,10,10,.25f));
+            for(uint32_t frame=0;frame<48;++frame)gpu.Frame(frame);
+            gpu.raw.assign(Count,glm::vec4(1,1,1,.25f));
+            gpu.raw[center-3].a=-float(1+16+15*64); // confidence 16/63，response 1。
+            gpu.raw[center+3].a=-float(1+16+1*64);  // response 1/15，不是布尔硬拒绝。
+            gpu.Frame(48);
+            const auto corrected=gpu.Read(HistoryA);
+            Expect(std::abs(corrected[center-3].x-1.0f)<.002f,"Significant measured correction retained old bright light");
+            Expect(corrected[center+3].x>9.0f && corrected[center+3].x<9.5f,"Small contribution correction became a hard reset");
+            for(auto i:{center-3,center,center+3})
+                Expect(std::abs(corrected[i].a*255.0f-49.0f)<.15f,"Lighting correction reset valid surface history age");
+            Expect(std::abs(corrected[center].x-9.505f)<.008f,"Local correction invalidated an unrelated pixel");
+            gpu.raw.assign(Count,glm::vec4(1,1,1,.25f));gpu.Frame(49);
+            Expect(std::abs(gpu.Read(HistoryB)[center-3].a*255.0f-50.0f)<.15f,"Stable corrected surface failed to retain accumulation");
+            std::cout<<"weighted local contribution response preserves surface history: PASS\n";
             // 同一采样图案在 90/30/5/3/1 度平面上的降噪响应应一致。
             std::vector<glm::vec4> reference, referenceFiltered;
             for (float angle : {90.0f, 30.0f, 5.0f, 3.0f, 1.0f})
@@ -1235,8 +1528,9 @@ bool TestGrassWorksetGpuContract()
                 vkCmdDispatch(gpu.command, count, 1, 1);
             };
             GrassSimPushConstants sim{};
-            sim.deltaTime = 1.f/60; sim.stiffness = 15; sim.damping = .92f; sim.softness = .2f;
-            sim.windDirX = 1; sim.subBladeCount = 1; sim.grassHeight = 1;
+            sim.deltaTime = 1.f/60; sim.time = 3.25f; sim.stiffness = 21; sim.damping = .87f; sim.softness = .43f;
+            sim.windSpeedMetersPerSecond = 2.75f;
+            sim.windDirX = -.6f; sim.windDirZ = .8f; sim.subBladeCount = 1; sim.grassHeight = 1;
             sim.lodFullDist = .5f; sim.lodFadeDist = 1; sim.cullVisibilityEnabled = 1; sim.boneCount = boneCount;
             gpu.Begin();
             dispatch(2, simSet, &sim, sizeof(sim), static_cast<uint32_t>(groups.size()));

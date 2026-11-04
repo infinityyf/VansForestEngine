@@ -1,44 +1,36 @@
 #pragma once
-
-#include <GLM/glm.hpp>
-
+#include <glm/glm.hpp>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace VansEngine
-{
-	struct VansClothProfile;
-}
-
 namespace VansGraphics
 {
-	struct Skeleton;
-
-	inline constexpr std::uint32_t kMaximumClothBoneInfluences = 4;
-
-	struct VansClothPinSkinData
-	{
-		struct BoneWeight
-		{
-			int boneIndex = -1;
-			float weight = 0.0f;
-			glm::vec3 boneLocalOffset{ 0.0f };
-		};
-
-		BoneWeight boneWeights[kMaximumClothBoneInfluences];
-		std::uint32_t boneCount = 0;
-	};
-
-	// AnimationCore owns the translation from authored bone names to Skeleton indices.
-	// AssetCore remains a data-only dependency and PhysicsCore consumes the resolved value data.
-	class VansClothBindingResolver final
-	{
-	public:
-		static bool Resolve(
-			const VansEngine::VansClothProfile& profile,
-			const Skeleton& skeleton,
-			std::vector<VansClothPinSkinData>& bindings,
-			std::string& error);
-	};
+struct Skeleton;
+struct VansClothBoneInfluence
+{
+    std::string boneGuid;
+    float weight = 1;
+};
+struct VansClothPinSkinData
+{
+    struct BoneWeight
+    {
+        int boneIndex = -1;
+        float weight = 0;
+        glm::vec3 boneLocalOffset{0};
+    };
+    std::array<BoneWeight, 4> boneWeights;
+    std::uint32_t boneCount = 0;
+};
+class VansClothBindingResolver final
+{
+public:
+    static bool Resolve(const Skeleton& skeleton,
+        const std::vector<VansClothBoneInfluence>& influences,
+        const std::vector<glm::mat4>& referenceGlobals,
+        const glm::vec3& pinInSourceReference,
+        VansClothPinSkinData& output, std::string& error);
+};
 }

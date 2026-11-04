@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "TransparencyRetained.glsl"
+#include "TransparencyRainKernel.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform RainPrefixRegion { VansTransparencyResolveParamsGPU region; };
+void main()
+{
+    if (gl_GlobalInvocationID.x>=region.width || gl_GlobalInvocationID.y>=region.height) return;
+    uvec2 pixel=gl_GlobalInvocationID.xy+uvec2(region.x,region.y);
+    TransparencyRetainedRange range=TransparencyGetRetainedRange(pixel);
+    if (range.status!=TRANSPARENCY_RANGE_COMPLETE) return;
+    RainKernelSample samples[VANS_TRANSPARENCY_RAIN_KERNEL_SOURCES];
+    uint count=RainKernel(ivec2(pixel),samples);
+    if (RainSourceOverflow())
+    {
+        uint dense=TransparencyDensePixel(pixel,transparencyFrame);
+        for(uint i=0u;i<count;++i)
+        {
+            uint node=dense*rainTransport.header.kernelSourceStride+i;
+            if(node>=rainTransport.header.inverseNodeCapacity)
+            { atomicOr(transparencyMetadata[rainTransport.header.stateOffset+2u],2u);return; }
+            uint base=rainTransport.header.inverseNodeOffset+node*VANS_TRANSPARENCY_RAIN_INVERSE_NODE_WORDS;
+            transparencyMetadata[base]=pixel.y*rainTransport.header.width+pixel.x;
+            transparencyMetadata[base+1u]=floatBitsToUint(samples[i].weight);
+            transparencyMetadata[base+2u]=atomicExchange(transparencyMetadata[rainTransport.header.headOffset+samples[i].pixel],node);
+        }
+    }
+    for(uint layer=0u;layer<range.frontCount+range.protectedCount;++layer)
+    {
+        uint slot=TransparencyRetainedSlot(range,layer);
+        VansTransparencySurfaceRecordGPU record=transparencyRecords[slot];
+        uvec2 key=uvec2(record.orderedDepth,record.stableToken);
+        vec3 radiance=vec3(0.0);float extinction=0.0;
+        for(uint i=0u;i<count;++i)
+        {
+            TransparencyTransport prefix=RainReadSourcePrefix(samples[i].pixel,key,!RainSourceOverflow());
+            radiance+=prefix.radiance*samples[i].weight;
+            extinction+=(1.0-prefix.transmittance.x)*samples[i].weight;
+        }
+        uint base=rainTransport.header.prefixOffset+slot*rainTransport.header.prefixStride;
+        uvec4 packed=floatBitsToUint(vec4(radiance,1.0-extinction));
+        for(uint i=0u;i<4u;++i) transparencyMetadata[base+i]=packed[i];
+    }
+}

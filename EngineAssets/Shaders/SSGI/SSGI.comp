@@ -6,6 +6,7 @@
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
 #include "../SSGI/SSGISurface.glsl"
+#include "SSGILightingConfidence.glsl"
 #include "../Lights/LightsData.glsl"
 #include "../BRDF/ReflectionProbeData.glsl"
 
@@ -15,18 +16,15 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 const int SSGI_PROBE_CACHE_TILE_SIZE = 4;
 const int SSGI_PROBE_CACHE_TILE_SHIFT = 2;
-const int SSGI_PROBE_CACHE_SHARED_DIM = 4;
+const int SSGI_PROBE_CACHE_SHARED_DIM = 6;
+ivec2 reconstructionStep = ivec2(1);
 const int SSGI_PROBE_CACHE_SHARED_TEXELS =
     SSGI_PROBE_CACHE_SHARED_DIM * SSGI_PROBE_CACHE_SHARED_DIM;
-const int SSGI_SURFACE_SHARED_DIM = 10;
-const int SSGI_SURFACE_SHARED_TEXELS =
-    SSGI_SURFACE_SHARED_DIM * SSGI_SURFACE_SHARED_DIM;
 
 shared vec4 sharedProbeCacheRadiance[SSGI_PROBE_CACHE_SHARED_TEXELS];
 shared vec4 sharedProbeCacheSurface[SSGI_PROBE_CACHE_SHARED_TEXELS];
 shared vec4 sharedProbeCachePosition[SSGI_PROBE_CACHE_SHARED_TEXELS];
 shared vec4 sharedProbeCacheShading[SSGI_PROBE_CACHE_SHARED_TEXELS];
-shared vec4 sharedSurfacePosition[SSGI_SURFACE_SHARED_TEXELS];
 
 layout(set = 1, binding = 0) uniform sampler2D inputNormal;
 layout(set = 1, binding = 1) uniform sampler2D inputDepth;
@@ -38,26 +36,17 @@ layout(set = 1, binding = 4) uniform samplerCube inputSkydiffuse;
 // 避免全分辨率 Raw/Temporal/A-Trous 链路承担双倍带宽。
 layout(set = 1, binding = 5, rgba16f) uniform image2D resultR;
 
-struct SSGIRegionParams
-{
-    vec4 volumeMin;
-    vec4 volumeSizeAndBias;
-    vec4 traceParams;
-    vec4 gridDimensionsAndPriority;
-};
+#include "../GI/GIConsumerParameters.glsl"
 
 layout(set = 1, binding = 6) uniform ssgiInfo
 {
-    vec4 screenSize;
-    vec4 regionInfo;
-    SSGIRegionParams regions[GI_MAX_REGION_COUNT];
-    vec4 deferredProbeDebug;
+    GI_CONSUMER_PARAMETER_FIELDS
 };
 
 layout(set = 1, binding = 10) uniform sampler2D hizDepth;
 layout(set = 1, binding = 11) uniform sampler2D inputMaterial;
-layout(set = 1, binding = 20) uniform sampler2D irradianceAtlas[GI_MAX_REGION_COUNT];
-layout(set = 1, binding = 21) uniform sampler2D visibilityAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 20) uniform sampler2DArray irradianceAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 21) uniform sampler2DArray visibilityAtlas[GI_MAX_REGION_COUNT];
 
 #include "../GI/GIProbeStateData.glsl"
 layout(set = 1, binding = 22, std430) readonly buffer ProbeStateBuffer
@@ -67,6 +56,8 @@ layout(set = 1, binding = 22, std430) readonly buffer ProbeStateBuffer
 
 layout(set = 1, binding = 23) uniform sampler2D probeCacheRadiance;
 layout(set = 1, binding = 24) uniform sampler2D probeCacheSurface;
+#define SSGI_HISTORY_BINDING 28
+#include "SSGIHistory.glsl"
 
 GIProbeState LoadFullResolutionProbeState(
     uint regionIndex, uint probeLinearIndex)
@@ -99,14 +90,7 @@ vec4 LoadProbeCacheShading(ivec2 anchor)
 
 ivec2 GetSharedProbeCacheOrigin()
 {
-    // 一个 8x8 工作组覆盖 2x2 个四分之一分辨率缓存 texel；
-    // 额外各扩一格即可覆盖双线性重建与严格 3x3 邻域搜索。
-    return ivec2(gl_WorkGroupID.xy) * 2 - ivec2(1);
-}
-
-ivec2 GetSharedSurfaceOrigin()
-{
-    return ivec2(gl_WorkGroupID.xy) * ivec2(gl_WorkGroupSize.xy) - ivec2(1);
+    return ivec2(gl_WorkGroupID.xy) * (ivec2(8) * reconstructionStep / SSGI_PROBE_CACHE_TILE_SIZE) - ivec2(1);
 }
 
 void PrefetchSSGISharedInputs(ivec2 cacheSize, ivec2 imageSize)
@@ -126,35 +110,16 @@ void PrefetchSSGISharedInputs(ivec2 cacheSize, ivec2 imageSize)
             texelFetch(probeCacheSurface, cacheCoord, 0);
         ivec2 anchor = min(cacheCoord * SSGI_PROBE_CACHE_TILE_SIZE + ivec2(SSGI_PROBE_CACHE_TILE_SIZE / 2), imageSize - 1);
         sharedProbeCachePosition[localIndex] = texelFetch(inputPosition, anchor, 0);
-        // 每组 16 个锚点复用已有 GBuffer；增加 256 B shared memory，不增加常驻纹理。
+        // Cooperatively reuse full-resolution anchor geometry for cache reconstruction.
         sharedProbeCacheShading[localIndex] = LoadProbeCacheShading(anchor);
     }
 
-    // The 8x8 workgroup needs its own pixels plus a one-pixel halo to reproduce
-    // the existing shortest left/right and up/down geometric derivatives.
-    // Cooperative loading cuts GBuffer2 position reads from 5 per pixel
-    // (320/workgroup) to 100/workgroup while keeping the exact neighborhood.
-    for (uint sharedIndex = localIndex;
-         sharedIndex < uint(SSGI_SURFACE_SHARED_TEXELS);
-         sharedIndex += gl_WorkGroupSize.x * gl_WorkGroupSize.y)
-    {
-        ivec2 localCoord = ivec2(
-            int(sharedIndex) % SSGI_SURFACE_SHARED_DIM,
-            int(sharedIndex) / SSGI_SURFACE_SHARED_DIM);
-        ivec2 surfaceCoord = clamp(
-            GetSharedSurfaceOrigin() + localCoord,
-            ivec2(0), imageSize - 1);
-        sharedSurfacePosition[sharedIndex] =
-            texelFetch(inputPosition, surfaceCoord, 0);
-    }
     barrier();
 }
 
-vec4 LoadSharedSurfacePosition(ivec2 pixelCoord)
+vec4 LoadSurfacePosition(ivec2 pixelCoord)
 {
-    ivec2 localCoord = pixelCoord - GetSharedSurfaceOrigin();
-    int sharedIndex = localCoord.y * SSGI_SURFACE_SHARED_DIM + localCoord.x;
-    return sharedSurfacePosition[sharedIndex];
+    return texelFetch(inputPosition, clamp(pixelCoord, ivec2(0), ivec2(screenSize.xy) - 1), 0);
 }
 
 int GetSharedProbeCacheIndex(ivec2 cacheCoord)
@@ -198,8 +163,10 @@ vec3 ComputeSSGIGINormal(ivec2 pixelCoord, ivec2 imgSize, vec3 centerPosition, v
     ivec2 upCoord = ivec2(pixelCoord.x, min(pixelCoord.y + 1, imgSize.y - 1));
 
     vec4 center = vec4(centerPosition, 1.0);
-    vec3 dx = SSGI_SurfaceDerivative(center, LoadSharedSurfacePosition(leftCoord), LoadSharedSurfacePosition(rightCoord));
-    vec3 dy = SSGI_SurfaceDerivative(center, LoadSharedSurfacePosition(downCoord), LoadSharedSurfacePosition(upCoord));
+    vec3 dx = SSGI_SurfaceDerivative(center, LoadSurfacePosition(leftCoord), LoadSurfacePosition(rightCoord),
+        fallback, texelFetch(inputNormal, leftCoord, 0).xyz, texelFetch(inputNormal, rightCoord, 0).xyz);
+    vec3 dy = SSGI_SurfaceDerivative(center, LoadSurfacePosition(downCoord), LoadSurfacePosition(upCoord),
+        fallback, texelFetch(inputNormal, downCoord, 0).xyz, texelFetch(inputNormal, upCoord, 0).xyz);
     footprint = max(length(dx), length(dy));
     return SSGI_NormalFromDerivatives(dx, dy, fallback);
 }
@@ -211,12 +178,12 @@ vec3 EvaluateDynamicSkyDiffuse(vec3 direction)
 
 vec4 SampleFullResolutionRegionDDGI(uint regionIndex, vec3 worldPosition, GIReceiverNormals normal, float normalBiasScale)
 {
-    SSGIRegionParams region = regions[regionIndex];
+    GIRegionParams region = regions[regionIndex];
     GIProbeLighting value = GI_SampleProbeIrradianceAtlas(regionIndex, ivec3(region.gridDimensionsAndPriority.xyz),
         irradianceAtlas[nonuniformEXT(regionIndex)], visibilityAtlas[nonuniformEXT(regionIndex)],
         worldPosition, normal, region.volumeMin.xyz, region.volumeSizeAndBias.xyz,
-        region.volumeSizeAndBias.w * normalBiasScale, 1.0,
-        int(round(region.volumeMin.w)), int(round(region.traceParams.w)));
+        region.volumeSizeAndBias.w * normalBiasScale, 1.0);
+    receiverLightingCorrection = value.visibilityCorrection;
     return vec4(value.irradiance, value.published);
 }
 #define GI_SAMPLE_REGION SampleFullResolutionRegionDDGI
@@ -246,7 +213,7 @@ float ProbeCacheSurfaceWeight(ivec2 cacheCoord, vec4 position, GIReceiverNormals
 }
 
 bool TrySampleProbeCache(ivec2 pixelCoord, ivec2 cacheSize, vec4 position, GIReceiverNormals normals, float vegetationTranslucency,
-    out vec3 cachedIrradiance, out float cachedScreenHitConfidence)
+    out vec3 cachedIrradiance, out float cachedScreenHitConfidence, out float cachedLightingResponse)
 {
     // anchor 位于像素索引 4*c+2，重建必须使用同一中心，不能偏移半个像素。
     vec2 cachePosition = (vec2(pixelCoord) - float(SSGI_PROBE_CACHE_TILE_SIZE / 2)) / float(SSGI_PROBE_CACHE_TILE_SIZE);
@@ -254,6 +221,7 @@ bool TrySampleProbeCache(ivec2 pixelCoord, ivec2 cacheSize, vec4 position, GIRec
     vec2 fraction = fract(cachePosition);
     cachedIrradiance = vec3(0.0);
     cachedScreenHitConfidence = 0.0;
+    cachedLightingResponse = 0.0;
     // 首先尝试 2x2，必要时扩大为 3x3；只按同一表面及空间权重重建。
     for (int search = 0; search < 2; ++search)
     {
@@ -261,6 +229,7 @@ bool TrySampleProbeCache(ivec2 pixelCoord, ivec2 cacheSize, vec4 position, GIRec
         float totalWeight = 0.0;
         vec3 sum = vec3(0.0);
         float confidence = 0.0;
+        float lightingResponse = 0.0;
         ivec2 origin = search == 0 ? base : ivec2(round(cachePosition)) - 1;
         // 按相同顺序直接累加，避免每像素保留两份动态索引的九元素临时数组。
         for (int y = 0; y < width; ++y)
@@ -268,18 +237,21 @@ bool TrySampleProbeCache(ivec2 pixelCoord, ivec2 cacheSize, vec4 position, GIRec
         {
             ivec2 coord = clamp(origin + ivec2(x, y), ivec2(0), cacheSize - 1);
             vec4 sampleValue = LoadProbeCacheRadiance(coord);
-            float match = sampleValue.a >= 0.5 ? ProbeCacheSurfaceWeight(coord, position, normals, vegetationTranslucency) : 0.0;
+            float match = abs(sampleValue.a) >= 0.5 ? ProbeCacheSurfaceWeight(coord, position, normals, vegetationTranslucency) : 0.0;
             vec2 bilinear = mix(1.0 - fraction, fraction, vec2(x, y));
             vec2 delta = vec2(coord) - cachePosition;
             float spatial = search == 0 ? bilinear.x * bilinear.y : 1.0 / (1.0 + dot(delta, delta));
             float weight = match * spatial;
             totalWeight += weight;
             sum += sampleValue.rgb * weight;
-            confidence += clamp(sampleValue.a - 1.0, 0.0, 1.0) * weight;
+            vec2 signal = SSGI_DecodeLightingSignal(sampleValue.a, true);
+            confidence += signal.x * weight;
+            lightingResponse += signal.y * weight;
         }
         if (totalWeight <= 0.2) continue;
         cachedIrradiance = sum / totalWeight;
         cachedScreenHitConfidence = confidence / totalWeight;
+        cachedLightingResponse = lightingResponse / totalWeight;
         return true;
     }
     return false;
@@ -287,28 +259,22 @@ bool TrySampleProbeCache(ivec2 pixelCoord, ivec2 cacheSize, vec4 position, GIRec
 
 void main()
 {
-    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
-    // The CPU creates the output, GBuffer and quarter-resolution cache from
-    // this same render extent, and rebuilds the UBO together with all
-    // resolution-dependent resources.  Avoid two image queries in every
-    // full-resolution invocation while retaining the exact ceil(size / 4)
-    // cache allocation rule.
+    ivec2 outputCoord = ivec2(gl_GlobalInvocationID.xy);
     ivec2 imgSize = max(ivec2(screenSize.xy), ivec2(1));
-    ivec2 probeCacheSize =
-        (imgSize + ivec2(SSGI_PROBE_CACHE_TILE_SIZE - 1)) >>
-        ivec2(SSGI_PROBE_CACHE_TILE_SHIFT);
+    ivec2 rawSize = imageSize(resultR);
+    reconstructionStep = max((imgSize + rawSize - 1) / rawSize, ivec2(1));
+    uint phase = lightingMaximum.w >= 4.0 ? uint(lightingMaximum.w) - 4u : 0u;
+    ivec2 offset = (reconstructionStep - 1) * ivec2(int(phase & 1u), int((phase >> 1u) & 1u));
+    ivec2 pixelCoord = min(outputCoord * reconstructionStep + offset, imgSize - 1);
+    ivec2 probeCacheSize = (imgSize + ivec2(3)) / 4;
     PrefetchSSGISharedInputs(probeCacheSize, imgSize);
-    if (pixelCoord.x >= imgSize.x || pixelCoord.y >= imgSize.y)
-        return;
+    if (any(greaterThanEqual(outputCoord, rawSize))) return;
 
-    // GBuffer2 is cleared to w=0 for sky and every deferred writer stores
-    // positive view-space linear depth for geometry.  It is already resident
-    // in the cooperative surface tile, so reuse it for the sky/far-plane test
-    // instead of fetching the separate hardware depth image per pixel.
-    vec4 surfaceData = LoadSharedSurfacePosition(pixelCoord);
+    // Full-resolution representative position supplies geometry and positive linear depth.
+    vec4 surfaceData = LoadSurfacePosition(pixelCoord);
     if (surfaceData.w <= 0.0 || surfaceData.w >= FarPlane)
     {
-        imageStore(resultR, pixelCoord, vec4(0.0));
+        imageStore(resultR, outputCoord, vec4(0.0));
         return;
     }
 
@@ -321,16 +287,19 @@ void main()
         pixelCoord, normalData.w);
     vec3 fallbackIrradiance;
     float screenHitConfidence = 0.0;
+    float lightingResponse = 0.0;
     if (!TrySampleProbeCache(
         pixelCoord, probeCacheSize, surfaceData, GIReceiverNormals(giNormal, normal), vegetationTranslucency,
-        fallbackIrradiance, screenHitConfidence))
+        fallbackIrradiance, screenHitConfidence, lightingResponse))
     {
         GI_SetReceiverVisibility(pixelCoord, surfaceData, giNormal, round(texelFetch(inputMaterial,pixelCoord,0).z), footprint);
         fallbackIrradiance = SSGI_EvaluateFallback(
             surfacePosition, GIReceiverNormals(giNormal, normal), vegetationTranslucency);
+        lightingResponse = SSGI_ContributionResponse(fallbackIrradiance, receiverLightingCorrection);
     }
     vec3 irradiance = fallbackIrradiance;
 
-    // Alpha 只携带当前屏幕命中置信度；历史长度由 Temporal 独立管理。
-    imageStore(resultR, pixelCoord, vec4(max(irradiance, vec3(0.0)), screenHitConfidence));
+    // 当前置信度/局部响应与 Temporal 的历史长度具有不同阶段语义。
+    imageStore(resultR, outputCoord, vec4(max(irradiance, vec3(0.0)),
+        SSGI_EncodeLightingSignal(screenHitConfidence, lightingResponse, false)));
 }

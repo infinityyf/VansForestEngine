@@ -17,7 +17,6 @@
 #include "../AssetCore/VansMaterialAuthoringAsset.h"
 #include "../AssetCore/VansShaderAuthoringAsset.h"
 #include "../AssetCore/VansRenderPassAsset.h"
-#include "../AssetCore/Serialization/VansClothProfileJsonCodec.h"
 #include "../AssetCore/Serialization/VansSkinProfileJsonCodec.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../AudioCore/VansAudioBusSnapshotAsset.h"
@@ -45,6 +44,29 @@ namespace Vans
 {
 namespace
 {
+template<typename Asset, auto ReadAsset>
+std::vector<VansAssetDocumentDiagnostic> ValidateSingleErrorAsset(
+	const std::filesystem::path&, const VansSerializedValue& root)
+{
+	std::vector<VansAssetDocumentDiagnostic> result;
+	Asset asset;
+	std::string error;
+	if (!ReadAsset(root, asset, error))
+		result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, std::move(error) });
+	return result;
+}
+
+std::vector<VansAssetDocumentDiagnostic> ValidateAnimationAuthoringAsset(
+	const std::filesystem::path& path, const VansSerializedValue& root)
+{
+	std::vector<VansAssetDocumentDiagnostic> result;
+	const auto analysis = EditorAPI::AnalyzeAnimationAuthoringDocument(
+		path.string(), EncodeSerializedValueJson<nlohmann::ordered_json>(root).dump());
+	if (!analysis)
+		result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, analysis.message });
+	return result;
+}
+
 std::vector<VansAssetDocumentDiagnostic> ToDocumentErrors(
 	const std::vector<std::string>& messages)
 {
@@ -116,16 +138,7 @@ VansAssetDocumentTypeRegistry::VansAssetDocumentTypeRegistry()
     Register(VansAssetType::RenderPass, std::move(renderPass), ignored);
 
 	VansAssetDocumentTypeDescriptor animationRig;
-	animationRig.validateBeforeSave = [](
-		const std::filesystem::path& path, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		const auto analysis = EditorAPI::AnalyzeAnimationAuthoringDocument(
-			path.string(), EncodeSerializedValueJson<nlohmann::ordered_json>(root).dump());
-		if (!analysis)
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, analysis.message });
-		return result;
-	};
+	animationRig.validateBeforeSave = ValidateAnimationAuthoringAsset;
 	animationRig.collectDependencies = [](
 		const std::filesystem::path& path, const VansSerializedValue& root)
 	{
@@ -136,16 +149,7 @@ VansAssetDocumentTypeRegistry::VansAssetDocumentTypeRegistry()
 	Register(VansAssetType::AnimationRig, std::move(animationRig), ignored);
 
 	VansAssetDocumentTypeDescriptor retargetProfile;
-	retargetProfile.validateBeforeSave = [](
-		const std::filesystem::path& path, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		const auto analysis = EditorAPI::AnalyzeAnimationAuthoringDocument(
-			path.string(), EncodeSerializedValueJson<nlohmann::ordered_json>(root).dump());
-		if (!analysis)
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, analysis.message });
-		return result;
-	};
+	retargetProfile.validateBeforeSave = ValidateAnimationAuthoringAsset;
 	Register(VansAssetType::RetargetProfile, std::move(retargetProfile), ignored);
 
 	VansAssetDocumentTypeDescriptor aiBehavior;
@@ -177,70 +181,22 @@ VansAssetDocumentTypeRegistry::VansAssetDocumentTypeRegistry()
 	Register(VansAssetType::RagdollProfile, std::move(ragdollProfile), ignored);
 
 	VansAssetDocumentTypeDescriptor material;
-	material.validateBeforeSave = [](
-		const std::filesystem::path&, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		VansMaterialAuthoringAsset asset;
-		std::string error;
-		if (!ReadMaterialAuthoringAsset(root, asset, error))
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, std::move(error) });
-		return result;
-	};
+	material.validateBeforeSave =
+		ValidateSingleErrorAsset<VansMaterialAuthoringAsset, ReadMaterialAuthoringAsset>;
 	Register(VansAssetType::Material, std::move(material), ignored);
 
 	VansAssetDocumentTypeDescriptor shader;
-	shader.validateBeforeSave = [](
-		const std::filesystem::path&, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		VansShaderAuthoringAsset asset;
-		std::string error;
-		if (!ReadShaderAuthoringAsset(root, asset, error))
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, std::move(error) });
-		return result;
-	};
+	shader.validateBeforeSave =
+		ValidateSingleErrorAsset<VansShaderAuthoringAsset, ReadShaderAuthoringAsset>;
 	Register(VansAssetType::Shader, std::move(shader), ignored);
 
 	VansAssetDocumentTypeDescriptor animator;
-	animator.validateBeforeSave = [](
-		const std::filesystem::path& path, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		const auto analysis = EditorAPI::AnalyzeAnimationAuthoringDocument(
-			path.string(), EncodeSerializedValueJson<nlohmann::ordered_json>(root).dump());
-		if (!analysis)
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, analysis.message });
-		return result;
-	};
+	animator.validateBeforeSave = ValidateAnimationAuthoringAsset;
 	Register(VansAssetType::AnimatorController, std::move(animator), ignored);
 
 	VansAssetDocumentTypeDescriptor boneMask;
-	boneMask.validateBeforeSave = [](
-		const std::filesystem::path& path, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		const auto analysis = EditorAPI::AnalyzeAnimationAuthoringDocument(
-			path.string(), EncodeSerializedValueJson<nlohmann::ordered_json>(root).dump());
-		if (!analysis)
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, analysis.message });
-		return result;
-	};
+	boneMask.validateBeforeSave = ValidateAnimationAuthoringAsset;
 	Register(VansAssetType::BoneMask, std::move(boneMask), ignored);
-
-	VansAssetDocumentTypeDescriptor cloth;
-	cloth.validateBeforeSave = [](
-		const std::filesystem::path& path, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		VansEngine::VansClothProfile asset;
-		std::string error;
-		if (!VansEngine::VansClothProfileJsonCodec::Decode(
-			EncodeSerializedValueJson<nlohmann::json>(root), path, asset, error))
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, std::move(error) });
-		return result;
-	};
-	Register(VansAssetType::ClothProfile, std::move(cloth), ignored);
 
 	VansAssetDocumentTypeDescriptor skin;
 	skin.validateBeforeSave = [](
@@ -285,42 +241,18 @@ VansAssetDocumentTypeRegistry::VansAssetDocumentTypeRegistry()
 	Register(VansAssetType::Particle, std::move(particle), ignored);
 
 	VansAssetDocumentTypeDescriptor audioReverb;
-	audioReverb.validateBeforeSave = [](
-		const std::filesystem::path&, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		VansAudioReverbPresetAsset asset;
-		std::string error;
-		if (!ReadAudioReverbPresetAsset(root, asset, error))
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, std::move(error) });
-		return result;
-	};
+	audioReverb.validateBeforeSave =
+		ValidateSingleErrorAsset<VansAudioReverbPresetAsset, ReadAudioReverbPresetAsset>;
 	Register(VansAssetType::AudioReverbPreset, std::move(audioReverb), ignored);
 
 	VansAssetDocumentTypeDescriptor audioSnapshot;
-	audioSnapshot.validateBeforeSave = [](
-		const std::filesystem::path&, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		VansAudioBusSnapshotAsset asset;
-		std::string error;
-		if (!ReadAudioBusSnapshotAsset(root, asset, error))
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, std::move(error) });
-		return result;
-	};
+	audioSnapshot.validateBeforeSave =
+		ValidateSingleErrorAsset<VansAudioBusSnapshotAsset, ReadAudioBusSnapshotAsset>;
 	Register(VansAssetType::AudioBusSnapshot, std::move(audioSnapshot), ignored);
 
 	VansAssetDocumentTypeDescriptor audioDucking;
-	audioDucking.validateBeforeSave = [](
-		const std::filesystem::path&, const VansSerializedValue& root)
-	{
-		std::vector<VansAssetDocumentDiagnostic> result;
-		VansAudioDuckingRulesAsset asset;
-		std::string error;
-		if (!ReadAudioDuckingRulesAsset(root, asset, error))
-			result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, std::move(error) });
-		return result;
-	};
+	audioDucking.validateBeforeSave =
+		ValidateSingleErrorAsset<VansAudioDuckingRulesAsset, ReadAudioDuckingRulesAsset>;
 	Register(VansAssetType::AudioDuckingRules, std::move(audioDucking), ignored);
 
 	VansAssetDocumentTypeDescriptor uiScreen;

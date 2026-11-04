@@ -2,12 +2,6 @@
 #define TERRAIN_MATERIAL_HEIGHT_GLSL
 
 // 此文件只由细分求值阶段包含，复用材质层的权重、UV 和 MaskMap。
-layout(set = 1, binding = 8) uniform HeightDetailParams
-{
-    float heightDetailStrength;
-    float fadeStart;
-    vec2 padding;
-} heightDetailParams;
 
 layout(set = 1, binding = 1) uniform sampler2D splatMap0;
 layout(set = 1, binding = 2) uniform sampler2D splatMap1;
@@ -23,12 +17,12 @@ float TerrainHeightDetailFootprint(vec2 worldXZ, float baseHeight)
 
 float TerrainMaterialHeightFade(vec2 worldXZ, float baseHeight)
 {
-    if (heightDetailParams.heightDetailStrength <= 0.0 || tessParams.tessDistance <= 0.0)
+    if (terrainMaterialParams.heightDetailStrength <= 0.0 || tessParams.tessDistance <= 0.0)
         return 0.0;
 
     float distanceToCamera = distance(vec3(worldXZ.x, baseHeight, worldXZ.y), cameraPosition.xyz);
     float fade = 1.0 - smoothstep(
-        tessParams.tessDistance * clamp(heightDetailParams.fadeStart, 0.0, 0.95),
+        tessParams.tessDistance * clamp(terrainMaterialParams.fadeStart, 0.0, 0.95),
         tessParams.tessDistance, distanceToCamera);
     // 地形最外侧也退回基础高度，避免边界被细节抬起。
     vec2 edgeDistance = vec2(TerrainSize() * 0.5) - abs(worldXZ);
@@ -80,7 +74,7 @@ float TerrainSampleMaterialDisplacement(vec2 worldXZ, float baseHeight)
         float centeredHeight = (height - center) / max(max(center, 1.0 - center), 0.001);
         heightDetail += clamp(centeredHeight, -1.0, 1.0) * weight;
     }
-    return heightDetail * heightDetailParams.heightDetailStrength * fade * detailCoverage;
+    return heightDetail * terrainMaterialParams.heightDetailStrength * fade * detailCoverage;
 }
 
 vec2 TerrainMaterialHeightGradient(vec3 worldPosition)

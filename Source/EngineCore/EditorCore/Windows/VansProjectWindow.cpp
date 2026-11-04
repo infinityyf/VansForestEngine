@@ -1,4 +1,8 @@
+#include "../VansEditorAssetIconCatalog.h"
+#include "../VansEditorTheme.h"
+#include "../VansEditorConfiguration.h"
 #include "VansProjectWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../AuthoringCore/VansEditorObjectReference.h"
 #include "../../SceneCore/VansSceneDocumentLoader.h"
@@ -10,6 +14,7 @@
 #include "../VansEditorSelectionService.h"
 #include "imgui.h"
 #include <filesystem>
+#include <algorithm>
 #include <functional>
 #include <string>
 
@@ -207,7 +212,7 @@ void VansGraphics::VansProjectWindow::DrawProjectContents(
         if (!contentVisible)
         {
             // 保持创建对话框原有 RightPanel ID 上下文，隐藏时仍消费菜单命令。
-            ImGui::BeginChild("RightPanel", ImVec2(0, 0), true);
+            ImGui::BeginChild("RightPanel", ImVec2(0, 0), false);
             ProcessAssetCreation(assetAuthoringAPI, root);
             DrawTimelineCreationPopup(assetAuthoringAPI);
             ImGui::EndChild();
@@ -228,8 +233,11 @@ void VansGraphics::VansProjectWindow::DrawProjectContents(
             ImGui::EndDragDropTarget();
         };
 
-        // Left Panel: Directory Tree
-        ImGui::BeginChild("LeftPanel", ImVec2(200, 0), true);
+        ImGui::TextDisabled("%s", m_CurrentDirectory.string().c_str());
+
+        // 目录与网格只重排，原创建、选择、拖放和双击命令保持。
+        ImGui::BeginChild("LeftPanel", ImVec2(std::min(VansEditorTheme::Metrics().browserTreeWidth,
+            ImGui::GetContentRegionAvail().x * 0.3f), 0), false);
 
         std::function<void(const std::filesystem::path&)> renderTree = [&](const std::filesystem::path& path) {
             if (!std::filesystem::exists(path)) return;
@@ -262,17 +270,14 @@ void VansGraphics::VansProjectWindow::DrawProjectContents(
         ImGui::SameLine();
 
         // Right Panel: File List
-        ImGui::BeginChild("RightPanel", ImVec2(0, 0), true);
+        ImGui::BeginChild("RightPanel", ImVec2(0, 0), false);
 
         ProcessAssetCreation(assetAuthoringAPI, root);
         DrawTimelineCreationPopup(assetAuthoringAPI);
 
-        static float padding = 10.0f;
-        static float thumbnailSize = 64.0f;
-        float cellSize = thumbnailSize + padding;
-        float panelWidth = ImGui::GetContentRegionAvail().x;
-        int columnCount = (int)(panelWidth / cellSize);
-        if (columnCount < 1) columnCount = 1;
+        const float cellSize = VansEditorTheme::Metrics().assetTileWidth + ImGui::GetStyle().ItemSpacing.x;
+        const float panelWidth = ImGui::GetContentRegionAvail().x;
+        const int columnCount = std::max(1, static_cast<int>(panelWidth / cellSize));
 
         if (ImGui::BeginTable("ProjectAssets", columnCount))
         {
@@ -285,7 +290,11 @@ void VansGraphics::VansProjectWindow::DrawProjectContents(
                         ImGui::PushID(entry.path().string().c_str());
 
                         std::string filename = entry.path().filename().string();
-                        if (ImGui::Button(filename.c_str(), ImVec2(thumbnailSize, thumbnailSize))) {
+                        const auto displayType = VansEditorAssetIconCatalog::TypeForDisplayName(
+                            Vans::VansAssetDatabase::SerializedTypeName(Vans::VansAssetDatabase::Classify(entry.path())));
+                        if (VansEditorAssetIconCatalog::Tile(filename.c_str(), entry.path().stem().string().c_str(),
+                            entry.path().extension().string().c_str(), displayType,
+                            Vans::VansEditorSelectionService::Get().AssetPath() == entry.path())) {
                             Vans::VansEditorSelectionService::Get().SelectAsset(entry.path(), "ProjectWindow");
                         }
 
@@ -341,7 +350,7 @@ void VansGraphics::VansProjectWindow::DrawProjectContents(
 							}
                         }
 
-                        ImGui::TextWrapped("%s", filename.c_str());
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", filename.c_str());
                         ImGui::PopID();
                     }
                 }

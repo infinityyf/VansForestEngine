@@ -6,6 +6,16 @@ layout(set = GI_LAYOUT_SET, binding = GI_LAYOUT_BINDING, std430) readonly buffer
 } giLayout;
 const uint GI_INVALID_ADDRESS = 0xffffffffu;
 const uint GI_PARENT_CELL_BIT = 0x80000000u;
+// 页表只改变图集/历史地址，接收点可见性与状态仍使用稳定的逻辑 ID。
+uint GI_AtlasPhysicalProbe(uint region,uint probe)
+{
+    uint directory=giLayout.words[4].x;
+    if(directory==0u)return probe; // 完整驻留布局使用恒等映射。
+    uvec4 entry=giLayout.words[directory+region];uint page=probe/256u;
+    if(page>=entry.z)return 0xffffffffu;
+    uint layer=giLayout.words[directory+entry.x+page/4u][page%4u];
+    return layer==0xffffffffu?layer:layer*256u+probe%256u;
+}
 uint GI_LayoutRegionCount() { return giLayout.words[0].y; }
 uvec4 GI_LayoutRegionWord(uint region, uint slot)
 { return giLayout.words[giLayout.words[0].z + region * 5u + slot]; }
@@ -19,8 +29,6 @@ bool GI_LayoutRegionScrolls(uint region)
 bool GI_LayoutRegionIsSparse(uint region)
 { return region < GI_LayoutRegionCount() && (giLayout.words[0].x & (1u << region)) != 0u; }
 uvec3 GI_LayoutRingOffset(uint region) { return giLayout.words[giLayout.words[3].w + region * 2u].xyz; }
-uint GI_LayoutScrollEpoch(uint region)
-{ return GI_LayoutRegionScrolls(region) ? giLayout.words[giLayout.words[3].w + region * 2u + 1u].w : 0u; }
 // 参数 UBO 的固定作者边界不能覆盖运行时滚动后的查询范围。
 void GI_LayoutQueryBounds(uint region, inout ivec3 counts, inout vec3 minimum, inout vec3 size)
 {

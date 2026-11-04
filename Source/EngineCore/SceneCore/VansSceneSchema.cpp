@@ -1,9 +1,12 @@
 #include "VansSceneEnvironmentAuthoring.h"
 #include "VansSceneRainAuthoring.h"
+#include "VansSceneWindAuthoring.h"
 #include "VansComponentTypeCatalog.h"
 #include "VansSceneRenderSettingsConfig.h"
 #include "VansSceneSchema.h"
 #include "VansSceneNavigationComponentReader.h"
+#include "VansSceneHairPhysicsConfig.h"
+#include "VansSceneClothConfig.h"
 
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 
@@ -175,6 +178,42 @@ void ValidateEntityComponentSemantics(
             if(!valid) Error(diagnostics,componentPointer+"/data",error.empty()?"Navigation component requires current data":error);
             continue;
         }
+        if (type == "Cloth")
+        {
+            VansSceneClothConfig config;
+            std::string error;
+            if (!data || !VansReadClothData(DecodeSerializedValueJson(*data), config, error))
+                Error(diagnostics, componentPointer + "/data", error.empty() ? "Cloth requires current component data" : error);
+            bool renderer = false, conflict = false;
+            for (const auto& sibling : components)
+                if (sibling.is_object())
+                {
+                    const auto siblingType = sibling.value("type", "");
+                    renderer |= siblingType == "ModelRenderer";
+                    conflict |= siblingType == "Animation" || siblingType == "HairPhysics" || siblingType == "LODGroup";
+                }
+            if (!renderer || conflict)
+                Error(diagnostics, componentPointer, "Cloth requires one ModelRenderer without Animation, HairPhysics or LODGroup on the same entity");
+            continue;
+        }
+        if (type == "HairPhysics")
+        {
+            VansSceneHairPhysicsConfig config;
+            std::string error;
+            if (!data || !VansReadHairPhysicsData(DecodeSerializedValueJson(*data), config, error))
+                Error(diagnostics, componentPointer + "/data", error.empty() ? "HairPhysics requires current data" : error);
+            bool renderer = false, conflicting = false;
+            for (const auto& sibling : components)
+                if (sibling.is_object())
+                {
+                    const auto siblingType = sibling.value("type", "");
+                    renderer |= siblingType == "ModelRenderer";
+                    conflicting |= siblingType == "Cloth" || siblingType == "LODGroup";
+                }
+            if (!renderer || conflicting)
+                Error(diagnostics, componentPointer, "HairPhysics requires a ModelRenderer without Cloth or LODGroup on the same entity");
+            continue;
+        }
         if (type != "LODGroup")
             continue;
         if (!data)
@@ -296,6 +335,7 @@ VansSerializedValue VansSceneSchema::MakeDefaultSettings()
     return VansSerializedValue::Object({
 		{ "environment", WriteSceneEnvironmentSettings(environment) },
 		{ "weather", VansSerializedValue::Object({
+			{ "wind", WriteSceneWindSettings(VansWindSettings{}) },
 			{ "rain", WriteSceneRainSettings(rain) }
 		}) }
 	});
@@ -431,7 +471,8 @@ SceneDiagnostics VansSceneSchema::ValidateEntityGraph(const Json& entities)
                     }
                 }
             }
-            if ((type == "Transform" || type == "ModelRenderer" || type == "Physics" || type == "MultiMeshRoot") && !singletonTypes.insert(type).second)
+            if (const auto* descriptor = VansComponentTypeCatalog::Find(type);
+                descriptor && descriptor->singleton && !singletonTypes.insert(type).second)
                 Error(diagnostics, componentPointer + "/type", type + " is a singleton component");
         }
         if (singletonTypes.find("Transform") == singletonTypes.end())

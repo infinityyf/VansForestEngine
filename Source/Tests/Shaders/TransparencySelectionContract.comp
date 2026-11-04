@@ -1,0 +1,18 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySelection.glsl"
+
+layout(local_size_x=64) in;
+layout(std430, set=0, binding=0) readonly buffer Candidates { uvec4 candidates[]; };
+layout(push_constant) uniform Params { uint count; uint rank; uint phase; uint pixelCount; } params;
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.count) return;
+    uvec4 inputValue = candidates[index];
+    if (inputValue.z >= params.pixelCount) return;
+    uvec2 key;
+    if (!TransparencyMakeDepthKey(uintBitsToFloat(inputValue.x), inputValue.y, key)) return;
+    if (params.phase == 0u) TransparencySelectDepth(key, inputValue.z, params.rank);
+    else TransparencySelectToken(key, inputValue.z, params.rank);
+}

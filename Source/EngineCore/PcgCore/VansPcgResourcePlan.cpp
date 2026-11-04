@@ -33,7 +33,14 @@ VansPcgResourcePlan BuildPcgResourcePlan(const VansPcgRecipeAsset& recipe,
     const auto plantErrors=ValidatePlantTypeAsset(*plant,false);
     if (!plantErrors.empty()) { result.error=plantErrors.front(); return result; }
     for(const auto& variant:plant->variants) for(const auto& level:variant.lod.levels) for(const auto& part:level.parts)
+     if(!add(part.model,VansAssetType::Model,plant->category==VansPlantCategory::Grass)||!add(part.material,VansAssetType::Material))return result;
+    for(const auto& variant:plant->variants)for(const auto& level:variant.shadowProxy.levels)for(const auto& part:level.parts)
      if(!add(part.model,VansAssetType::Model)||!add(part.material,VansAssetType::Material))return result;
+    for(const auto& variant:plant->variants)for(const auto& level:variant.giProxy.levels)for(const auto& part:level.parts)
+     if(!add(part.model,VansAssetType::Model)||!add(part.material,VansAssetType::Material))return result;
+    for(const auto& variant:plant->variants)
+     if(variant.billboard && (!add(variant.billboard->model,VansAssetType::Model)||!add(variant.billboard->material,VansAssetType::Material)||
+         !add(variant.billboard->visibilityPositive,VansAssetType::Texture)||!add(variant.billboard->visibilityNegative,VansAssetType::Texture)))return result;
     for(const auto& variant:plant->variants)
      if(variant.collision && !add(variant.collision->mesh,VansAssetType::Model,true))return result;
     for (const auto& variant : plant->variants) for (const auto& part : variant.parts) {

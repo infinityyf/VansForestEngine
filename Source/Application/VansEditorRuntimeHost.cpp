@@ -384,13 +384,6 @@ void VansEditorRuntimeHost::ReleaseAcquiredResources(Vans::VansRuntimeLifecycleS
 		VANS_LOG("[ForestEngine] Runtime UI system shutdown complete");
 	}
 
-	if (m_Services.HasActiveResources())
-	{
-		m_Services.ShutdownServices();
-		VANS_LOG("[ForestEngine] Physics system shutdown complete");
-		VANS_LOG("[ForestEngine] Audio system shutdown complete");
-	}
-
 	if (m_GuiBackend)
 	{
 		m_GuiBackend->ShutdownBackEnd();
@@ -407,6 +400,13 @@ void VansEditorRuntimeHost::ReleaseAcquiredResources(Vans::VansRuntimeLifecycleS
 		m_WindowCreated = false;
 		VANS_LOG("[ForestEngine] Editor window released");
 	}
+	if (m_Services.HasActiveResources())
+	{
+		m_Services.ShutdownServices();
+		VANS_LOG("[ForestEngine] Physics system shutdown complete");
+		VANS_LOG("[ForestEngine] Audio system shutdown complete");
+	}
+
 	if (m_EditorAPIAttached)
 	{
 		VansEditorWindow::DetachEditorAPIHost(*this);

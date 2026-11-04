@@ -1,4 +1,5 @@
 #pragma once
+#include "ShadowCore/VansWorldShadowCache.h"
 
 #if defined _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -8,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <array>
+#include <utility>
 #include <vector>
 
 namespace VansGraphics
@@ -30,6 +32,8 @@ namespace VansGraphics
 	{
 		std::array<std::vector<VansShadowDrawCandidate>, 4> cascades;
 		std::vector<VansShadowDrawCandidate> withoutCascade;
+        std::vector<VansShadowDrawCandidate> worldStatic;
+        VansWorldShadowInput worldInput;
 	};
 
 	// CPU/GPU 共用的逐实例提交记录。字段与 Common/VansDrawSubmission.glsl 保持一致。
@@ -77,14 +81,90 @@ namespace VansGraphics
 		std::uint64_t orderGroup = 0;
 		std::uint64_t stableOrder = 0;
 		float cameraDepth = 0.0f;
+		// 清空全部值，仅保留 descriptor 数组容量；不保留任何可绘制状态。
+		void Reset();
 	};
 
+	// RT-only reuse within one frozen recording frame, never across frames.
+	// Stable source positions identify nodes; every view still owns its packet
+	// and passUser0. Failed builders are retried to preserve rejection diagnostics.
+	class VansDrawPacketFrameReuse final
+	{
+	public:
+		struct Context
+		{
+			std::uint64_t sceneEpoch = 0, recordingSerial = 0;
+			VkRenderPass renderPass = VK_NULL_HANDLE;
+			std::uint32_t subpass = 0;
+			VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+			VkBool32 sampleShading = VK_FALSE;
+			float minSampleShading = 1.0f;
+			const VkSampleMask* sampleMask = nullptr;
+			bool operator==(const Context& rhs) const
+			{
+				return sceneEpoch == rhs.sceneEpoch && recordingSerial == rhs.recordingSerial &&
+					renderPass == rhs.renderPass && subpass == rhs.subpass && samples == rhs.samples &&
+					sampleShading == rhs.sampleShading && minSampleShading == rhs.minSampleShading && sampleMask == rhs.sampleMask;
+			}
+		};
+		void Begin(Context context, std::size_t sourceCount)
+		{
+			if (!(context == m_Context) || context.recordingSerial == 0)
+			{
+				m_Context = context;
+				if (++m_Generation == 0)
+				{
+					m_Entries.clear();
+					m_Generation = 1;
+				}
+			}
+			m_Entries.resize(sourceCount);
+		}
+        // Positive admission is valid only inside the same frozen recording
+        // context. Failed or unvisited sources always follow the full builder.
+        bool CanReuse(std::size_t source,const void* identity) const
+        {
+            return source<m_Entries.size() && m_Context.recordingSerial!=0 &&
+                m_Entries[source].generation==m_Generation && m_Entries[source].identity==identity;
+        }
+        bool TryReuse(std::size_t source,const void* identity,std::int32_t view,VansDrawPacket& packet) const
+        {
+            if (!CanReuse(source,identity)) return false;
+            packet=m_Entries[source].packet;
+            packet.instanceData.passUser0=view;
+            return true;
+        }
+		template<class BuildPacket>
+		bool Build(std::size_t source, const void* identity, std::int32_t view,
+			BuildPacket&& build, VansDrawPacket& packet)
+		{
+            if (TryReuse(source,identity,view,packet)) return true;
+            if (source>=m_Entries.size() || m_Context.recordingSerial==0)
+                return std::forward<BuildPacket>(build)(packet);
+            auto& entry=m_Entries[source];
+            entry.generation=0;
+            if (!std::forward<BuildPacket>(build)(packet)) return false;
+            entry.packet=packet;entry.identity=identity;entry.generation=m_Generation;
+            packet.instanceData.passUser0=view;
+			return true;
+		}
+	private:
+		struct Entry
+		{
+			VansDrawPacket packet;
+			const void* identity = nullptr;
+			std::uint64_t generation = 0;
+		};
+		Context m_Context;
+		std::uint64_t m_Generation = 1;
+		std::vector<Entry> m_Entries;
+	};
+
+	// Packet state is frozen after batching until all Record calls finish.
+	// Indices survive submission moves/copies and avoid per-batch binding copies.
 	struct VansDrawBatch
 	{
-		VkPipeline pipeline = VK_NULL_HANDLE;
-		VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-		std::vector<VkDescriptorSet> descriptorSets;
-		VansGeometryKey geometry;
+		std::size_t packetIndex = 0;
 		std::uint32_t firstInstance = 0;
 		std::uint32_t instanceCount = 0;
 	};
@@ -97,6 +177,17 @@ namespace VansGraphics
 		std::uint32_t instanceCount = 0;
 	};
 
+	// Only source-position indices are retained. Every use validates the full
+	// ordering against current packets; no resource or instance payload is cached.
+	class VansDrawSortCache
+	{
+	public:
+		void Reset() { std::vector<std::size_t>().swap(m_Order); }
+	private:
+		friend class VansDrawSubmission;
+		std::vector<std::size_t> m_Order;
+	};
+
 	struct VansDrawSubmissionList
 	{
 		std::vector<VansDrawPacket> packets;
@@ -105,6 +196,41 @@ namespace VansGraphics
 		VansDrawSubmissionStats stats;
 
 		void Clear();
+
+	private:
+		friend class VansDrawSubmission;
+		// A permutation only: all state and instance values still come from this
+		// frame's packets. Reuse requires exact ordering validation on every call.
+		VansDrawSortCache m_SortCache;
+		std::vector<VansDrawPacket> m_SortScratch;
+	};
+
+	// 只在构造期间复用 packet 存储，离开作用域后才可排序、上传或录制 submission。
+	class VansDrawPacketWriter final
+	{
+	public:
+		explicit VansDrawPacketWriter(VansDrawSubmissionList& submission) : m_Submission(submission)
+		{
+			m_Submission.batches.clear();
+			m_Submission.instanceData.clear();
+			m_Submission.stats = {};
+		}
+		~VansDrawPacketWriter() { m_Submission.packets.resize(m_Count); }
+		VansDrawPacketWriter(const VansDrawPacketWriter&) = delete;
+		VansDrawPacketWriter& operator=(const VansDrawPacketWriter&) = delete;
+
+		template<class BuildPacket>
+		void Append(BuildPacket&& build)
+		{
+			auto& packets = m_Submission.packets;
+			if (m_Count == packets.size()) packets.emplace_back();
+			else packets[m_Count].Reset();
+			if (std::forward<BuildPacket>(build)(packets[m_Count])) ++m_Count;
+		}
+
+	private:
+		VansDrawSubmissionList& m_Submission;
+		std::size_t m_Count = 0;
 	};
 
 	class VansDrawSubmission
@@ -126,16 +252,25 @@ namespace VansGraphics
 			float cameraDepth,
 			VansDrawPacket& packet);
 
+		// CPU-only assembly in current packet order; does not sort or upload.
+		static void BuildBatches(VansDrawSubmissionList& submission);
+
 		static bool Finalize(
 			VansVKDrawInstanceArena& uploadArena,
 			VansDrawSortPolicy sortPolicy,
-			VansDrawSubmissionList& submission);
+			VansDrawSubmissionList& submission,
+			VansDrawSortCache* sortCache = nullptr);
+		static void SortPackets(VansDrawSortPolicy sortPolicy, VansDrawSubmissionList& submission,
+			VansDrawSortCache* sortCache = nullptr);
 
 		static void Record(
 			VansVKCommandBuffer& commandBuffer,
 			const VansDrawSubmissionList& submission,
 			std::size_t batchBegin,
 			std::size_t batchEnd);
+
+        static void RecordBatches(VansVKCommandBuffer& commandBuffer,const VansDrawSubmissionList& submission,
+            const std::vector<VansDrawBatch>& batches,std::size_t batchBegin,std::size_t batchEnd);
 
 		static bool AreBatchCompatible(const VansDrawPacket& lhs, const VansDrawPacket& rhs);
 	};

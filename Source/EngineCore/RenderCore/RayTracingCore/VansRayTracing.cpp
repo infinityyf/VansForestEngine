@@ -1,5 +1,8 @@
 #include "VansRayTracing.h"
-#include "../GICore/VansGIProbeIrradianceHistory.h"
+#include "../VulkanCore/VansFrameSubmitOrchestrator.h"
+#include "../VulkanCore/VansGIFrameSubmission.h"
+#include "../../../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
+#include "../GICore/VansGIProbeGeometryCache.h"
 #include "../../RenderCore/VulkanCore/VansMesh.h"
 #include "../GICore/VansGIProbeLayout.h"
 #include "../../RenderCore/VulkanCore/VansTexture.h"
@@ -28,8 +31,8 @@
 
 namespace
 {
-    constexpr int kGIVisibilityOctaRes = 16;
-    constexpr int kGIIrradianceOctaRes = 8;
+    constexpr int kGIVisibilityOctaRes = GI_VISIBILITY_OCTA_RES;
+    constexpr int kGIIrradianceOctaRes = GI_IRRADIANCE_OCTA_RES;
 
     void ApplyScrollingGrid(VansGraphics::GIResolvedRegion& region, const VansGraphics::VansGIScrollingGrid& grid)
     {
@@ -42,8 +45,6 @@ namespace
         const VansGraphics::GIResolvedRegion& region,
         float maxIndirectRadiance,
         float maxProbeRadiance,
-        float irradianceHysteresis,
-        float distanceHysteresis,
         float distanceSharpness)
     {
         VansGraphics::VansGIProbeDispatchParameters constants{};
@@ -62,11 +63,7 @@ namespace
             std::max(maxIndirectRadiance, 0.0f),
             std::max(maxProbeRadiance, 0.0f),
             0.0f, 0.0f);
-        constants.temporalParams = glm::vec4(
-            std::clamp(irradianceHysteresis, 0.0f, 0.999f),
-            std::clamp(distanceHysteresis, 0.0f, 0.999f),
-            std::clamp(distanceSharpness, 8.0f, 16.0f),
-            0.0f);
+        constants.visibilityParams = glm::vec4(std::clamp(distanceSharpness, 8.0f, 16.0f), 0.0f, 0.0f, 0.0f);
         return constants;
     }
 
@@ -74,6 +71,21 @@ namespace
     {
         divisor = std::max(divisor, 1u);
         return value / divisor + (value % divisor != 0u ? 1u : 0u);
+    }
+
+    // 当帧真实写入 ID 合并成连续拷贝区间；一次 Vulkan 命令发布，工作量随更新数增长。
+    std::vector<VkBufferCopy> ProbeStateCopies(std::vector<uint32_t>& indices)
+    {
+        std::sort(indices.begin(),indices.end());
+        indices.erase(std::unique(indices.begin(),indices.end()),indices.end());
+        std::vector<VkBufferCopy> copies;
+        for(size_t begin=0;begin<indices.size();)
+        {
+            size_t end=begin+1;while(end<indices.size() && indices[end]==indices[end-1]+1)++end;
+            const VkDeviceSize offset=VkDeviceSize(indices[begin])*48;
+            copies.push_back({offset,offset,VkDeviceSize(end-begin)*48});begin=end;
+        }
+        return copies;
     }
 
     void DeleteTexture(VansGraphics::VansTexture*& texture)
@@ -145,19 +157,28 @@ VansGraphics::VansGIProbeMemory VansGraphics::VansRayTracing::CaptureMemorySnaps
         memory.stableId = region.resolved.stableId;
         memory.physicalProbes = region.physicalProbeCount;
         memory.storageDimensions = region.storageDimensions;
-        memory.rayCapacity = m_State->m_WorkScheduler.RegionRayCapacity(i);
-        for (const auto* buffer : { &region.hitPositionResult, &region.hitNormalResult,
-            &region.hitAlbedoRoughnessResult, &region.hitEmissionResult, &region.hitRadianceBuffer,
-            &region.irradianceHistoryBuffer, &region.probeStateBuffer, &region.previousProbeStateBuffer,
-            &region.workBuffer, &region.feedbackBuffer, &region.feedbackReadback, &region.stateAuditReadback })
+        memory.rayCapacity = region.workCapacity*region.directionStride;
+        for (const auto* buffer : { &region.geometryIdentities, &region.geometryHitCache, &region.geometryMaterialCache, &region.geometryScatterCache,
+            &region.lightingWorkMetadata,
+            &region.probeStateBuffer, &region.samplingProbeStateBuffer, &region.previousProbeStateBuffer,
+            &region.workBuffer, &region.feedbackBuffer, &region.queueControl })
             addBuffer(memory.storage, *buffer);
-        for (auto* texture : { region.rayTracingResult, region.irradianceAtlas, region.visibilityAtlas })
+        for (auto* texture : { region.rayTracingResult, region.irradianceAtlas, region.radianceAtlas, region.visibilityAtlas })
             addTexture(memory.storage, texture);
     }
     if (m_State->world) result.world = m_State->world->GetMemoryUsage();
-    for (const auto* buffer : { &m_State->m_ProbeLayoutBuffer, &m_State->m_ReceiverGeometryData,
+    for (const auto* buffer : { &m_State->m_ProbeLayoutBuffer, &m_State->m_SamplingProbeLayoutBuffer, &m_State->m_ProbeAdmission, &m_State->m_TraceGeometryData,
         &m_State->m_BLASInstanceBuffer, &m_State->m_TLASInstanceMaterialBuffer, &m_State->m_TLASInstanceGIEmissionBuffer })
         addBuffer(result.shared, *buffer);
+    for(const auto* buffer:{&m_State->m_ProbeScratch.hitPositionResult,&m_State->m_ProbeScratch.hitNormalResult,
+        &m_State->m_ProbeScratch.hitAlbedoRoughnessResult,&m_State->m_ProbeScratch.hitEmissionResult,
+        &m_State->m_ProbeScratch.hitRadianceBuffer,&m_State->m_ProbeScratch.lightingWorkOrder})
+        addBuffer(result.frameScratch,*buffer);
+    for(const auto* buffer:{&m_State->m_QueueInput,&m_State->m_QueueStorage,&m_State->m_QueueStats})addBuffer(result.shared,*buffer);
+    for(const auto& slot:m_State->m_QueueReadbacks)addBuffer(result.shared,slot.buffer);
+    addBuffer(result.shared, m_State->m_EmptyGIProbeState);
+    addTexture(result.shared, m_State->m_EmptyGIIrradiance);
+    addTexture(result.shared, m_State->m_EmptyGIVisibility);
     for (auto* texture : m_State->m_GIRTPreviewTextures) addTexture(result.previews, texture);
     return result;
 }
@@ -192,22 +213,26 @@ void VansGraphics::VansRayTracing::ReleaseSceneResources(VkDevice device, bool r
 	descMgr->ReleaseDescriptorSetLayout(m_State->m_GIRTPreviewSetLayout);
 
 	// 释放 RT 相关 buffer
-	m_State->m_ReceiverGeometryData.DestroyVulkanBuffer(device);
+	m_State->m_TraceGeometryData.DestroyVulkanBuffer(device);
 	m_State->m_BLASInstanceBuffer.DestroyVulkanBuffer(device);
 	m_State->m_TLASInstanceMaterialBuffer.DestroyVulkanBuffer(device);
 	m_State->m_ClothInstanceUpdates.clear();
 	m_State->m_ClothLightingChanged = false;
 	m_State->m_TLASInstanceGIEmissionBuffer.DestroyVulkanBuffer(device);
 
+    DestroyProbeQueue(device);
 	for (GIRegionRuntime& region : m_State->m_GIRegions)
 		DestroyRegionRuntime(device, region);
 	m_State->m_GIRegions.clear();
-	m_State->m_WorkScheduler = {};
+	m_State->m_Clipmap = {};
+
 	m_State->m_HasAdaptiveRegions = false;
 	for (VansTexture*& previewTexture : m_State->m_GIRTPreviewTextures)
 		DeleteTexture(previewTexture);
 
 	m_State->m_RayTracingPointLighting = nullptr;
+    m_State->m_ProbeGeometryShader = nullptr;
+    m_State->m_GILightingWorkShaders.fill(nullptr);
 
 	m_State->m_GIVisibilityUpdateShader = nullptr;
 	m_State->m_GIProbeStateShader = nullptr;
@@ -230,6 +255,15 @@ void VansGraphics::VansRayTracing::ReleaseSceneResources(VkDevice device, bool r
 	m_State->m_GIRTPreviewDescriptorSetIsDirty = true;
 	m_State->m_GIRTPreviewRequestFrames = 0;
 	m_State->m_ProbeLayoutBuffer.DestroyVulkanBuffer(device);
+    m_State->m_SamplingProbeLayoutBuffer.DestroyVulkanBuffer(device);
+    m_State->m_ProbeAdmission.DestroyVulkanBuffer(device);
+    for(auto* buffer:{&m_State->m_ProbeScratch.hitPositionResult,&m_State->m_ProbeScratch.hitNormalResult,
+        &m_State->m_ProbeScratch.hitAlbedoRoughnessResult,&m_State->m_ProbeScratch.hitEmissionResult,
+        &m_State->m_ProbeScratch.hitRadianceBuffer,&m_State->m_ProbeScratch.lightingWorkOrder})
+        buffer->DestroyVulkanBuffer(device);
+    m_State->m_EmptyGIProbeState.DestroyVulkanBuffer(device);
+    DeleteTexture(m_State->m_EmptyGIIrradiance);
+    DeleteTexture(m_State->m_EmptyGIVisibility);
 	m_State->m_ProbeLayout = {};
 	m_State->m_PendingLayoutRegionData.clear();
     m_State->m_PendingScrollData.clear(); m_State->m_ScrollDataOffset = 0;
@@ -243,21 +277,21 @@ void VansGraphics::VansRayTracing::ReleaseSceneResources(VkDevice device, bool r
 
 void VansGraphics::VansRayTracing::DestroyRegionRuntime(VkDevice device, GIRegionRuntime& region)
 {
-	region.hitPositionResult.DestroyVulkanBuffer(device);
-	region.hitNormalResult.DestroyVulkanBuffer(device);
-	region.hitAlbedoRoughnessResult.DestroyVulkanBuffer(device);
-	region.hitEmissionResult.DestroyVulkanBuffer(device);
-	region.hitRadianceBuffer.DestroyVulkanBuffer(device);
-    region.irradianceHistoryBuffer.DestroyVulkanBuffer(device);
+    region.geometryIdentities.DestroyVulkanBuffer(device);
+    region.geometryHitCache.DestroyVulkanBuffer(device);
+    region.geometryMaterialCache.DestroyVulkanBuffer(device);
+    region.geometryScatterCache.DestroyVulkanBuffer(device);
+    region.lightingWorkMetadata.DestroyVulkanBuffer(device);
 	region.probeStateBuffer.DestroyVulkanBuffer(device);
+    region.samplingProbeStateBuffer.DestroyVulkanBuffer(device);
     region.previousProbeStateBuffer.DestroyVulkanBuffer(device);
 	region.workBuffer.DestroyVulkanBuffer(device);
     region.feedbackBuffer.DestroyVulkanBuffer(device);
-    region.feedbackReadback.DestroyVulkanBuffer(device);
-    region.stateAuditReadback.DestroyVulkanBuffer(device);
+    region.queueControl.DestroyVulkanBuffer(device);
     m_State->m_GIFeedbackFence = VK_NULL_HANDLE;
 	DeleteTexture(region.rayTracingResult);
 	DeleteTexture(region.irradianceAtlas);
+    DeleteTexture(region.radianceAtlas);
 	DeleteTexture(region.visibilityAtlas);
 	region = GIRegionRuntime{};
 }
@@ -276,12 +310,17 @@ VansGraphics::VansTexture* VansGraphics::VansRayTracing::GetGIRegionVisibilityAt
 
 const VansGraphics::VansVKBuffer* VansGraphics::VansRayTracing::GetGIRegionProbeStateBuffer(uint32_t regionIndex) const
 {
+    return regionIndex < m_State->m_GIRegions.size() ? &m_State->m_GIRegions[regionIndex].samplingProbeStateBuffer : nullptr;
+}
+
+const VansGraphics::VansVKBuffer* VansGraphics::VansRayTracing::GetGIRegionWorkingProbeStateBuffer(uint32_t regionIndex) const
+{
 	return regionIndex < m_State->m_GIRegions.size() ? &m_State->m_GIRegions[regionIndex].probeStateBuffer : nullptr;
 }
 
-const VansGraphics::VansVKBuffer* VansGraphics::VansRayTracing::GetGIRegionIrradianceHistoryBuffer(uint32_t regionIndex) const
+VansGraphics::VansTexture* VansGraphics::VansRayTracing::GetGIRegionRadianceAtlas(uint32_t regionIndex) const
 {
-    return regionIndex < m_State->m_GIRegions.size() ? &m_State->m_GIRegions[regionIndex].irradianceHistoryBuffer : nullptr;
+    return regionIndex < m_State->m_GIRegions.size() ? m_State->m_GIRegions[regionIndex].radianceAtlas : nullptr;
 }
 
 const VansGraphics::VansRayTracing::GIRegionRuntime* VansGraphics::VansRayTracing::GetPreviewRegion(
@@ -293,8 +332,79 @@ const VansGraphics::VansRayTracing::GIRegionRuntime* VansGraphics::VansRayTracin
     return found == m_State->m_GIRegions.end() ? nullptr : &*found;
 }
 
+std::optional<VansGraphics::VansGIConsumerDescriptors>
+VansGraphics::VansRayTracing::BuildGIConsumerDescriptors() const
+{
+    if (m_State->m_SamplingProbeLayoutBuffer.GetNativeBuffer() == VK_NULL_HANDLE)
+        return std::nullopt;
+    VansGIConsumerDescriptors result;
+    result.layout = {m_State->m_SamplingProbeLayoutBuffer.GetNativeBuffer(), 0, m_State->m_SamplingProbeLayoutBuffer.GetBufferSize()};
+    result.irradiance.reserve(kGIMaximumRegionCount);
+    result.visibility.reserve(kGIMaximumRegionCount);
+    result.probeState.reserve(kGIMaximumRegionCount);
+    result.previousProbeState.reserve(kGIMaximumRegionCount);
+    for (uint32_t slot = 0; slot < kGIMaximumRegionCount; ++slot)
+    {
+        const uint32_t index = slot < m_State->m_GIRegions.size() ? slot : 0u;
+        const bool empty = m_State->m_GIRegions.empty();
+        auto* irradiance = empty ? m_State->m_EmptyGIIrradiance : GetGIRegionIrradianceAtlas(index);
+        auto* visibility = empty ? m_State->m_EmptyGIVisibility : GetGIRegionVisibilityAtlas(index);
+        const auto* state = empty ? &m_State->m_EmptyGIProbeState : GetGIRegionProbeStateBuffer(index);
+        const auto* previous = empty ? &m_State->m_EmptyGIProbeState : GetGIRegionPreviousProbeStateBuffer(index);
+        if (!irradiance || !visibility || !state || !previous ||
+            state->GetNativeBuffer() == VK_NULL_HANDLE || previous->GetNativeBuffer() == VK_NULL_HANDLE)
+            return std::nullopt;
+        result.irradiance.push_back({irradiance->GetImage().GetSampler(), irradiance->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
+        result.visibility.push_back({visibility->GetImage().GetSampler(), visibility->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
+        result.probeState.push_back({state->GetNativeBuffer(), 0, state->GetBufferSize()});
+        result.previousProbeState.push_back({previous->GetNativeBuffer(), 0, previous->GetBufferSize()});
+    }
+    return result;
+}
+
+void VansGraphics::VansRayTracing::InitializeEmptyGIResources(VansVKDevice& device, VansVKCommandBuffer& command)
+{
+    // 零区域仍须满足 Shader 静态使用的 descriptor 合同，不创建可更新的假探针。
+    m_State->m_EmptyGIIrradiance = new VansTexture();
+    RequireGIResource(m_State->m_EmptyGIIrradiance->InitTextureWithoutData(command, 1, 1, 1,
+        VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D_ARRAY, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
+        "Failed to initialize empty GI irradiance");
+    m_State->m_EmptyGIVisibility = new VansTexture();
+    RequireGIResource(m_State->m_EmptyGIVisibility->InitTextureWithoutData(command, 1, 1, 1,
+        VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D_ARRAY, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
+        "Failed to initialize empty GI visibility");
+    const auto layout = BuildGIProbeLayoutGPUData({}, nullptr);
+    const VkDeviceSize layoutBytes = layout.size() * sizeof(glm::uvec4);
+    RequireGIResource(m_State->m_ProbeLayoutBuffer.CreatVulkanBuffer(device.GetLogicDevice(), layoutBytes,
+        VK_FORMAT_R32G32B32A32_UINT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate empty GI layout");
+    RequireGIResource(m_State->m_SamplingProbeLayoutBuffer.CreatVulkanBuffer(device.GetLogicDevice(), layoutBytes,
+        VK_FORMAT_R32G32B32A32_UINT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate empty GI sampling layout");
+    RequireGIResource(m_State->m_EmptyGIProbeState.CreatVulkanBuffer(device.GetLogicDevice(), 3u * sizeof(glm::uvec4),
+        VK_FORMAT_R32G32B32A32_SFLOAT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate empty GI state");
+    RequireGIResource(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        "Failed to begin empty GI initialization");
+    command.UpdateBuffer(m_State->m_ProbeLayoutBuffer.GetNativeBuffer(), 0, layoutBytes, layout.data());
+    command.FillBuffer(m_State->m_EmptyGIProbeState.GetNativeBuffer(), 0, m_State->m_EmptyGIProbeState.GetBufferSize(), 0u);
+    VkClearColorValue clear{};
+    command.ClearColorImage(m_State->m_EmptyGIIrradiance->GetImage(), VK_IMAGE_LAYOUT_GENERAL, clear);
+    command.ClearColorImage(m_State->m_EmptyGIVisibility->GetImage(), VK_IMAGE_LAYOUT_GENERAL, clear);
+    PublishGISamplingState(&device, command);
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, {barrier});
+    RequireGIResource(command.EndCommandBufferRecord() && VansVKCommandBuffer::SubmitCommands(
+        device.GetGraphicsQueue(), device.GetLogicDevice(), {command.GetVKCommandBuffer()}, {}, {},
+        command.m_CommandBufferFinishSubmitFence) && command.ResetCommandBuffer(false),
+        "Failed to initialize empty GI resources");
+}
+
 bool VansGraphics::VansRayTracing::CreateRayTracingResource(VansVKDevice* device,
-    VansVKCommandBuffer* commandBuffer, VansScene* scene, const VansGISettings& settings,
+    VansVKCommandBuffer* commandBuffer, VansScene* scene, const VansRayTracingGeometry& geometry, const VansGISettings& settings,
     const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials)
 {
     if (!device || !commandBuffer || !scene)
@@ -314,7 +424,7 @@ bool VansGraphics::VansRayTracing::CreateRayTracingResource(VansVKDevice* device
                 delete resources;
                 memory->Retire(*retiredBytes);
             });
-        pending->InitializeSceneResources(device, commandBuffer, scene, settings, materials);
+        pending->InitializeSceneResources(device, commandBuffer, scene, geometry, settings, materials);
         std::shared_ptr<const GIProbeLayoutSnapshot> publishedLayout;
         if (pending->IsReady() && pending->UsesSparseGI())
             publishedLayout = pending->m_State->m_ProbeLayout.CapturePositionSnapshot();
@@ -339,15 +449,15 @@ bool VansGraphics::VansRayTracing::CreateRayTracingResource(VansVKDevice* device
 }
 
 void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device,
-    VansVKCommandBuffer* commandBuffer, VansScene* scene, const VansGISettings& settings,
+    VansVKCommandBuffer* commandBuffer, VansScene* scene, const VansRayTracingGeometry& geometry, const VansGISettings& settings,
     const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials)
 {
     m_State->settings = settings;
     NormalizeGISettings(m_State->settings);
-    int blasMeshCount = scene->GetBLASVertexBuffers().size();
-    std::vector<uint32_t>& instanceData = scene->GetTLASInstanceData();
-	const auto& instanceMaterials = scene->GetTLASInstanceMaterials();
-	std::vector<glm::vec4>& instanceGIEmission = scene->GetTLASInstanceGIEmission();
+    int blasMeshCount = geometry.vertices[0].size();
+    const auto& instanceData=geometry.instanceGeometry;
+	const auto& instanceMaterials=geometry.materials;
+	const auto& instanceGIEmission=geometry.emission;
 
     // No RT geometry in the scene – nothing to set up.
     m_State->hasHardwareGeometry = blasMeshCount != 0 && !instanceData.empty();
@@ -355,6 +465,7 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     {
         VANS_LOG_WARN("[CreateRayTracingResource] No ray-tracing geometry found, skipping RT resource creation.");
         m_State->m_RTResourcesReady = false;
+        InitializeEmptyGIResources(*device, *commandBuffer);
         return;
     }
 
@@ -368,21 +479,20 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     {
         VANS_LOG_WARN("[CreateRayTracingResource] No enabled GI probe region found, skipping RT GI resource creation.");
         m_State->m_RTResourcesReady = false;
+        InitializeEmptyGIResources(*device, *commandBuffer);
         return;
     }
 
     m_State->m_GIRegions.clear();
     m_State->m_GIRegions.reserve(activeRegions.size());
     m_State->m_HasAdaptiveRegions = HasAdaptiveGIRegions(gi);
-    const char* audit = std::getenv("FORESTENGINE_GI_STATE_AUDIT");
-    m_State->m_GIStateAuditEnabled = audit && std::strcmp(audit, "1") == 0;
     m_State->m_MaxComputeGroupsX = device->GetDeviceProperties().limits.maxComputeWorkGroupCount[0];
-    m_State->m_WorkScheduler = {};
     m_State->m_ProbeLayout = {};
     if (activeRegions.size() > kGIMaximumRegionCount)
         throw std::runtime_error("GI authoring region count exceeds the shared descriptor capacity");
     std::vector<GIResolvedRegion> resolvedRegions;
-    std::vector<VansGIScrollingGrid> scrollingGrids(activeRegions.size());
+    std::vector<VansGIProbeClipmapLevel> clipmapLevels;
+    std::vector<uint32_t> clipmapIndices(activeRegions.size(), UINT32_MAX);
     for (const auto* description : activeRegions)
     {
         auto resolved=ResolveGIRegion(*description);
@@ -390,17 +500,23 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             throw std::runtime_error("Adaptive GI regions require fixed bounds; Follow View uses a uniform grid");
         if (resolved.scrolling)
         {
-            auto& grid = scrollingGrids[resolvedRegions.size()]; std::string error;
-            if (!grid.Initialize(resolved.gridDimensions, resolved.probeSpacing, resolved.center, error)) throw std::runtime_error(error);
-            ApplyScrollingGrid(resolved, grid);
+            clipmapIndices[resolvedRegions.size()] = static_cast<uint32_t>(clipmapLevels.size());
+            clipmapLevels.push_back({resolved.gridDimensions, resolved.probeSpacing, resolved.center});
         }
         if(gi.world.enabled && !m_State->hasHardwareGeometry)resolved.worldOnly=true;
         resolvedRegions.push_back(resolved);
     }
+    {
+        std::string error;
+        if (!m_State->m_Clipmap.Initialize(clipmapLevels, error)) throw std::runtime_error(error);
+        for (size_t index = 0; index < resolvedRegions.size(); ++index)
+            if (resolvedRegions[index].scrolling)
+                ApplyScrollingGrid(resolvedRegions[index], m_State->m_Clipmap.Grid(clipmapIndices[index]));
+    }
     if (gi.world.enabled)
     {
         m_State->world = std::make_unique<VansGIWorld>();
-        m_State->world->Initialize(*device,*scene,gi.world,m_State->hasHardwareGeometry,gi.placement.maxRaysPerFrame,materials);
+        m_State->world->Initialize(*device,*scene,gi.world,m_State->hasHardwareGeometry,GI_PROBE_LIGHTING_TEXELS_PER_FRAME,materials);
         VANS_LOG("[GIWorld] enabled bufferCapacityBytes=" << m_State->world->BufferCapacityBytes()
             << " pendingBricks=" << m_State->world->PendingBricks());
     }
@@ -418,52 +534,94 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
         const auto& stats = m_State->m_ProbeLayout.Stats();
         VANS_LOG("[GILayout] leaves=" << m_State->m_ProbeLayout.Leaves().size() << " nodes=" << m_State->m_ProbeLayout.Nodes().size()
             << " spacing=" << stats.finestSpacing << ".." << stats.coarsestSpacing
-            << " constraints=" << stats.constrainedPositions << " budgetLimited=" << stats.budgetLimitedSplits
+            << " constraints=" << stats.constrainedPositions
             << " parentCells=" << stats.parentCells << " parentProbes=" << stats.parentPositions
             << " parentMaxSize=" << gi.placement.parentProbeMaxSize << " coverageSplits=" << stats.coverageSplits);
     }
     {
+        std::vector<std::vector<VansGIProbeAtlasResidency::Source>> sources(resolvedRegions.size());
+        for(size_t index=0;index<resolvedRegions.size();++index)
+        {
+            const auto& r=resolvedRegions[index];const bool sparse=IsAdaptiveGIRegion(r);
+            const auto count=sparse?m_State->m_ProbeLayout.Regions()[index].metadata.w:uint32_t(r.probeCount);
+            float coarse=0.f;
+            if(sparse)for(uint32_t id=0;id<count;++id)coarse=std::max(coarse,m_State->m_ProbeLayout.Positions()[m_State->m_ProbeLayout.Regions()[index].metadata.z+id].positionAndSpacing.w);
+            sources[index].reserve(count);
+            for(uint32_t id=0;id<count;++id)
+            {
+                if(sparse)
+                {
+                    const auto p=m_State->m_ProbeLayout.Positions()[m_State->m_ProbeLayout.Regions()[index].metadata.z+id].positionAndSpacing;
+                    sources[index].push_back({glm::vec3(p),p.w>=coarse});
+                }
+                else sources[index].push_back({r.volumeMin,true}); // 小型规则级联保持完整驻留，滚动身份不变。
+            }
+        }
         std::string error;
-        std::vector<GIProbeWorkRegion> workRegions;
+        if(!m_State->m_AtlasResidency.Configure(sources,uint64_t(gi.placement.residentAtlasMiB)*1024u*1024u,
+            std::min(device->GetDeviceProperties().limits.maxImageArrayLayers,
+                uint32_t(device->GetDeviceProperties().limits.maxStorageBufferRange/(VansGIProbeAtlasResidency::ProbesPerPage*GI_PROBE_REFRESH_RAYS*16u))),error))throw std::runtime_error(error);
+    }
+    {
+        std::string error;
+        std::vector<std::vector<uint32_t>> placedRegions;
         for (uint32_t index = 0; index < resolvedRegions.size(); ++index)
         {
             const auto& resolved = resolvedRegions[index];
-            GIProbeWorkRegion work;
-            work.raysPerProbe = resolved.raysPerProbe;
-            if(resolved.scrolling && resolved.worldOnly)work.prewarmSpacing=resolved.probeSpacing;
+            std::vector<uint32_t> placed;
             const bool sparse = IsAdaptiveGIRegion(resolved);
             const uint32_t count = sparse ? m_State->m_ProbeLayout.Regions()[index].metadata.w : uint32_t(resolved.probeCount);
-            if(resolved.worldOnly && !sparse)work.maxPlacedProbes=count;
-            work.probeIndices.reserve(count);
-            for (uint32_t probe = 0; probe < count; ++probe)
+            placed.reserve(count);
+            for (uint32_t probe : m_State->m_AtlasResidency.Placed(index))
             {
                 if(resolved.worldOnly && !sparse && m_State->world)
                 {
                     const auto dims=resolved.gridDimensions;
                     const glm::uvec3 cell(probe%dims.x,(probe/dims.x)%dims.y,probe/(dims.x*dims.y));
-                    const auto position=resolved.scrolling ? scrollingGrids[index].Position(probe) : resolved.volumeMin+(glm::vec3(cell)+.5f)*resolved.probeSpacing;
+                    const auto position=resolved.scrolling ? m_State->m_Clipmap.Grid(clipmapIndices[index]).Position(probe) : resolved.volumeMin+(glm::vec3(cell)+.5f)*resolved.probeSpacing;
                     // 规则地址保持不变；地表下和木质内部的位置不进入更新表，也不发布为空间采样。
                     if(!m_State->world->IsPositionValid(
                         position,(std::min)(.02f,resolved.probeSpacing*.04f)))continue;
                 }
-                work.probeIndices.push_back(probe);
+                placed.push_back(probe);
             }
             VANS_LOG("[GILayout] Region '" << resolved.name << "' regular=" << resolved.probeCount
-                << " physical=" << count << " scheduled=" << work.probeIndices.size());
-            workRegions.push_back(std::move(work));
+                << " physical=" << count << " scheduled=" << placed.size());
+            placedRegions.push_back(std::move(placed));
         }
-        if (!m_State->m_WorkScheduler.Configure(std::move(workRegions), gi.placement.maxProbeUpdatesPerFrame,
-            gi.placement.maxRaysPerFrame, error, gi.world.enabled && std::any_of(resolvedRegions.begin(),resolvedRegions.end(),
-                [](const auto& region){return region.worldOnly;}))) throw std::runtime_error(error);
+        m_State->m_GIRegions.resize(resolvedRegions.size());
+        for(size_t index=0;index<placedRegions.size();++index)
+            m_State->m_GIRegions[index].placedProbes=std::move(placedRegions[index]);
     }
-    const auto layoutData = BuildGIProbeLayoutGPUData(resolvedRegions, m_State->m_HasAdaptiveRegions ? &m_State->m_ProbeLayout : nullptr);
+    RequireGIResource(m_State->m_ProbeAdmission.CreatVulkanBuffer(device->GetLogicDevice(), 2u*sizeof(glm::uvec4),
+        VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI frame admission");
+    {
+        auto& scratch=m_State->m_ProbeScratch;
+        const VkBufferUsageFlags usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        const VkDeviceSize count=GI_PROBE_LIGHTING_TEXELS_PER_FRAME;
+        RequireGIResource(scratch.hitPositionResult.CreatVulkanBuffer(device->GetLogicDevice(),count*sizeof(float),
+            VK_FORMAT_UNDEFINED,usage,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),"Failed to allocate GI frame distances");
+        for(auto* buffer:{&scratch.hitNormalResult,&scratch.hitAlbedoRoughnessResult,&scratch.hitEmissionResult,
+            &scratch.hitRadianceBuffer,&scratch.lightingWorkOrder})
+            RequireGIResource(buffer->CreatVulkanBuffer(device->GetLogicDevice(),count*8u,VK_FORMAT_UNDEFINED,
+                usage,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),"Failed to allocate GI frame scratch");
+    }
+    auto layoutData = BuildGIProbeLayoutGPUData(resolvedRegions, m_State->m_HasAdaptiveRegions ? &m_State->m_ProbeLayout : nullptr);
     m_State->m_ScrollDataOffset = layoutData[3].w;
+    const auto residencyData=m_State->m_AtlasResidency.GPUData();
+    m_State->m_ResidencyDataOffset=uint32_t(layoutData.size());m_State->m_ResidencyDataWords=uint32_t(residencyData.size());
+    layoutData[4].x=m_State->m_ResidencyDataOffset;
+    layoutData.insert(layoutData.end(),residencyData.begin(),residencyData.end());
     const VkDeviceSize layoutBytes = layoutData.size() * sizeof(glm::uvec4);
     if (layoutBytes > device->GetDeviceProperties().limits.maxStorageBufferRange ||
         !m_State->m_ProbeLayoutBuffer.CreatVulkanBuffer(device->GetLogicDevice(), layoutBytes, VK_FORMAT_R32G32B32A32_UINT,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
         throw std::runtime_error("Failed to publish GI layout buffer");
+    RequireGIResource(m_State->m_SamplingProbeLayoutBuffer.CreatVulkanBuffer(device->GetLogicDevice(), layoutBytes,
+        VK_FORMAT_R32G32B32A32_UINT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI sampling layout");
 
     auto& shaderManager = VansShaderManager::Get();
     m_State->m_VansRayTracingShader = m_State->hasHardwareGeometry ? shaderManager.FindRayTracingShader("RayTracingTest") : nullptr;
@@ -472,22 +630,19 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
         throw std::runtime_error("[CreateRayTracingResource] Managed RayTracingTest shader is unavailable");
     }
 
-    for (const GIProbeRegionDesc* regionDesc : activeRegions)
+    for(size_t regionIndex=0;regionIndex<activeRegions.size();++regionIndex)
     {
-        m_State->m_GIRegions.emplace_back();
-        GIRegionRuntime& regionRuntime = m_State->m_GIRegions.back();
-        regionRuntime.resolved = resolvedRegions[m_State->m_GIRegions.size()-1u];
-        regionRuntime.scrollingGrid = scrollingGrids[m_State->m_GIRegions.size()-1u];
+        GIRegionRuntime& regionRuntime=m_State->m_GIRegions[regionIndex];
+        regionRuntime.resolved=resolvedRegions[regionIndex];
+        regionRuntime.clipmapLevel=clipmapIndices[regionIndex];
         regionRuntime.constants = BuildGIRegionPushConstant(
             regionRuntime.resolved,
             gi.maxIndirectRadiance,
             gi.maxProbeRadiance,
-            gi.irradianceHysteresis,
-            gi.distanceHysteresis,
             gi.distanceSharpness);
 
         regionRuntime.physicalProbeCount = IsAdaptiveGIRegion(regionRuntime.resolved)
-            ? m_State->m_ProbeLayout.Regions()[m_State->m_GIRegions.size() - 1u].metadata.w : uint32_t(regionRuntime.resolved.probeCount);
+            ? m_State->m_ProbeLayout.Regions()[regionIndex].metadata.w : uint32_t(regionRuntime.resolved.probeCount);
         regionRuntime.storageDimensions = regionRuntime.resolved.gridDimensions;
         if (IsAdaptiveGIRegion(regionRuntime.resolved))
         {
@@ -501,23 +656,19 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
         const glm::uvec3& grid = regionRuntime.storageDimensions;
         const uint64_t probeCount64 = regionRuntime.physicalProbeCount;
         // 临时缓存只容纳本帧预算；每个入选 probe 总是完整追踪。
-        const uint32_t workCapacity = m_State->m_WorkScheduler.RegionCapacity(m_State->m_GIRegions.size() - 1u);
-        const uint64_t rayCacheEntries64 = std::max<uint64_t>(
-            m_State->m_WorkScheduler.RegionRayCapacity(m_State->m_GIRegions.size() - 1u), 1u);
+        const uint32_t workCapacity=std::min({regionRuntime.physicalProbeCount,
+            gi.placement.maxProbeUpdatesPerFrame,GI_PROBE_LIGHTING_TEXELS_PER_FRAME/regionRuntime.resolved.raysPerProbe});
+        regionRuntime.workCapacity=workCapacity;regionRuntime.directionStride=regionRuntime.resolved.raysPerProbe;
+        const uint64_t rayCacheEntries64=std::max<uint64_t>(uint64_t(workCapacity)*regionRuntime.directionStride,1u);
         if (!regionRuntime.workBuffer.CreatVulkanBuffer(device->GetLogicDevice(),
-            sizeof(glm::uvec4) + uint64_t(std::max(workCapacity, 1u)) * sizeof(GIProbeWorkEntry), VK_FORMAT_R32_UINT,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            sizeof(GIProbeWorkHeader) + uint64_t(std::max(workCapacity, 1u)) * sizeof(GIProbeWorkEntry), VK_FORMAT_R32_UINT,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
             throw std::runtime_error("Failed to allocate GI probe work buffer");
         const uint64_t feedbackBytes = uint64_t(std::max(workCapacity, 1u)) * sizeof(GIProbeFeedback);
         if (!regionRuntime.feedbackBuffer.CreatVulkanBuffer(device->GetLogicDevice(), feedbackBytes, VK_FORMAT_R32_UINT,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
             throw std::runtime_error("Failed to allocate GI completion feedback");
-        if ((!regionRuntime.feedbackReadback.CreatVulkanBuffer(device->GetLogicDevice(),
-            feedbackBytes, VK_FORMAT_R32_UINT, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) || !regionRuntime.feedbackReadback.PersistentMap()))
-            throw std::runtime_error("Failed to allocate GI completion readback");
-        regionRuntime.work.raysPerProbeUpdate = regionRuntime.resolved.raysPerProbe;
-
         VANS_LOG("[CreateRayTracingResource] GI region '" << regionRuntime.resolved.name
             << "' grid=" << grid.x << "x" << grid.y << "x" << grid.z
             << " spacing=" << regionRuntime.resolved.probeSpacing
@@ -536,18 +687,30 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             false,
             true), "Failed to initialize GI texture");
 
-        const int totalProbeCount = static_cast<int>(std::max<uint64_t>(probeCount64, 1u));
-        const int probesPerAtlasRow = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<float>(totalProbeCount)))));
-        const int probesPerAtlasColumn = (totalProbeCount + probesPerAtlasRow - 1) / probesPerAtlasRow;
-
+        const uint32_t atlasLayers=m_State->m_AtlasResidency.Layers(regionIndex);
+        const VkDeviceSize residentProbes=VkDeviceSize(atlasLayers)*VansGIProbeAtlasResidency::ProbesPerPage;
+        const VkDeviceSize geometryStreamBytes=residentProbes*GI_PROBE_REFRESH_RAYS*16u;
+        RequireGIResource(geometryStreamBytes<=device->GetDeviceProperties().limits.maxStorageBufferRange,
+            "GI geometry cache exceeds a storage-buffer descriptor range");
+        RequireGIResource(regionRuntime.geometryIdentities.CreatVulkanBuffer(device->GetLogicDevice(),
+            residentProbes*sizeof(GIProbeGeometryIdentity), VK_FORMAT_UNDEFINED,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+            "Failed to allocate GI geometry cache identity");
+        for(auto* buffer:{&regionRuntime.geometryHitCache,&regionRuntime.geometryMaterialCache,&regionRuntime.geometryScatterCache})
+            RequireGIResource(buffer->CreatVulkanBuffer(device->GetLogicDevice(),geometryStreamBytes,VK_FORMAT_UNDEFINED,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI geometry cache stream");
+        const uint32_t probesPerAtlasRow=VansGIProbeAtlasResidency::PageColumns;
+        const uint32_t probesPerAtlasColumn=VansGIProbeAtlasResidency::PageColumns;
+        VANS_LOG("[GIAtlas] region='" << regionRuntime.resolved.name << "' logical=" << probeCount64
+            << " resident=" << atlasLayers*VansGIProbeAtlasResidency::ProbesPerPage << " layers=" << atlasLayers);
         regionRuntime.irradianceAtlas = new VansTexture();
         RequireGIResource(regionRuntime.irradianceAtlas->InitTextureWithoutData(
             *commandBuffer,
             probesPerAtlasRow * kGIIrradianceOctaRes,
             probesPerAtlasColumn * kGIIrradianceOctaRes,
-            1,
+            atlasLayers,
             VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_IMAGE_VIEW_TYPE_2D,
+            VK_IMAGE_VIEW_TYPE_2D_ARRAY,
             false,
             true,
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE), "Failed to initialize GI texture");
@@ -557,66 +720,38 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             *commandBuffer,
             probesPerAtlasRow * kGIVisibilityOctaRes,
             probesPerAtlasColumn * kGIVisibilityOctaRes,
-            1,
+            atlasLayers,
             VK_FORMAT_R32G32_SFLOAT,
-            VK_IMAGE_VIEW_TYPE_2D,
+            VK_IMAGE_VIEW_TYPE_2D_ARRAY,
             false,
             true,
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE), "Failed to initialize GI texture");
 
-        if (m_State->world && regionRuntime.resolved.worldOnly)
-        {
-            const VkDeviceSize historyBytes = std::max<uint64_t>(probeCount64, 1u) * sizeof(VansGIProbeIrradianceHistory);
-            RequireGIResource(historyBytes <= device->GetDeviceProperties().limits.maxStorageBufferRange &&
-                regionRuntime.irradianceHistoryBuffer.CreatVulkanBuffer(device->GetLogicDevice(), historyBytes,
-                    VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
-                "Failed to allocate GI primary/scattering history");
-            VANS_LOG("[GIResources] region='" << regionRuntime.resolved.name << "' irradianceHistoryBytes=" << historyBytes);
-        }
+        regionRuntime.radianceAtlas = new VansTexture();
+        RequireGIResource(regionRuntime.radianceAtlas->InitTextureWithoutData(*commandBuffer,
+            probesPerAtlasRow * GI_RADIANCE_OCTA_RES, probesPerAtlasColumn * GI_RADIANCE_OCTA_RES,
+            atlasLayers, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D_ARRAY, false, true,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE), "Failed to initialize GI directional radiance atlas");
 
-        const VkDeviceSize giHitBufferSize = static_cast<VkDeviceSize>(rayCacheEntries64) * sizeof(uint16_t) * 4;
-
-        RequireGIResource(regionRuntime.hitPositionResult.CreatVulkanBuffer(device->GetLogicDevice(),
-            static_cast<VkDeviceSize>(rayCacheEntries64) * sizeof(float),
-            VK_FORMAT_R32_SFLOAT,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI buffer");
-        RequireGIResource(regionRuntime.hitNormalResult.CreatVulkanBuffer(device->GetLogicDevice(),
-            giHitBufferSize,
-            VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI buffer");
-        RequireGIResource(regionRuntime.hitAlbedoRoughnessResult.CreatVulkanBuffer(device->GetLogicDevice(),
-            giHitBufferSize,
-            VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI buffer");
-		RequireGIResource(regionRuntime.hitEmissionResult.CreatVulkanBuffer(device->GetLogicDevice(),
-			giHitBufferSize,
-			VK_FORMAT_R16G16B16A16_SFLOAT,
-			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI buffer");
-        RequireGIResource(regionRuntime.hitRadianceBuffer.CreatVulkanBuffer(device->GetLogicDevice(),
-            giHitBufferSize,
-            VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI buffer");
+        RequireGIResource(regionRuntime.lightingWorkMetadata.CreatVulkanBuffer(device->GetLogicDevice(),
+            VkDeviceSize(GI_LIGHTING_META_WORDS)*sizeof(uint32_t), VK_FORMAT_UNDEFINED,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI lighting metadata");
         RequireGIResource(regionRuntime.probeStateBuffer.CreatVulkanBuffer(device->GetLogicDevice(),
             static_cast<VkDeviceSize>(std::max<uint64_t>(probeCount64, 1u)) * 48u,
             VK_FORMAT_R32G32B32A32_SFLOAT,
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI buffer");
+        RequireGIResource(regionRuntime.samplingProbeStateBuffer.CreatVulkanBuffer(device->GetLogicDevice(),
+            regionRuntime.probeStateBuffer.GetBufferSize(), VK_FORMAT_R32G32B32A32_SFLOAT,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI sampling state");
         RequireGIResource(regionRuntime.previousProbeStateBuffer.CreatVulkanBuffer(device->GetLogicDevice(),
             regionRuntime.probeStateBuffer.GetBufferSize(), VK_FORMAT_R32G32B32A32_SFLOAT,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI visibility origin history");
-        if (m_State->m_GIStateAuditEnabled)
-            RequireGIResource(regionRuntime.stateAuditReadback.CreatVulkanBuffer(device->GetLogicDevice(),
-                static_cast<VkDeviceSize>(std::max<uint64_t>(probeCount64, 1u)) * 48u, VK_FORMAT_R32_UINT,
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                && regionRuntime.stateAuditReadback.PersistentMap(), "Failed to allocate GI state diagnostic readback");
     }
 
     const auto* previewRegion = GetPreviewRegion(m_State->settings);
@@ -638,17 +773,16 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     ), "Failed to allocate GI buffer");
     RequireGIResource(m_State->m_BLASInstanceBuffer.SetBufferData(instanceData.data(), 0, instanceData.size() * sizeof(uint32_t)), "Failed to upload GI instance data");
 
-    // 接收点净空的透明裁剪按实际 BLAS 顶点布局读取 UV，不假定导入网格的步长。
+    // 主 GI、透明裁剪与接收点净空共享实际 BLAS 属性布局，不假定固定顶点步长。
     struct alignas(16) MeshLayout { glm::uvec4 offsets{0u, ~0u, ~0u, ~0u}; glm::uvec4 formats{0u}; };
     static_assert(sizeof(MeshLayout) == 32);
     std::vector<MeshLayout> meshLayouts(blasMeshCount);
     for (auto* node : scene->GetOpaqueRenderNodes())
     {
         auto* mesh = node ? node->m_Mesh : nullptr;
-        if (!mesh || mesh->GetBLASIndex() < 0 || mesh->GetBLASIndex() >= blasMeshCount) continue;
-        // 同一 mesh 的 BLAS 索引可能来自旧场景，必须核对当前绑定。
-        const auto index = uint32_t(mesh->GetBLASIndex());
-        if (mesh->GetBLASVertexBuffer().GetNativeBuffer() != scene->GetBLASVertexBuffers()[index].GetNativeBuffer()) continue;
+        const auto resolved=geometry.MeshIndex(node);
+        if (!mesh || resolved<0 || resolved>=blasMeshCount) continue;
+        const auto index=uint32_t(resolved);
         auto& layout = meshLayouts[index];
         layout.offsets.x = mesh->GetMeshVertexStride();
         layout.formats.y = mesh->GetIndexBufferParameter().IndexType == VK_INDEX_TYPE_UINT16 ? 1u : 0u;
@@ -662,10 +796,10 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             if (full) layout.formats.x |= 1u << attribute.location;
         }
     }
-    RequireGIResource(m_State->m_ReceiverGeometryData.CreatVulkanBuffer(device->GetLogicDevice(),
+    RequireGIResource(m_State->m_TraceGeometryData.CreatVulkanBuffer(device->GetLogicDevice(),
         meshLayouts.size() * sizeof(MeshLayout), VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "Failed to allocate receiver mesh layouts");
-    RequireGIResource(m_State->m_ReceiverGeometryData.SetBufferData(meshLayouts.data(), 0,
+    RequireGIResource(m_State->m_TraceGeometryData.SetBufferData(meshLayouts.data(), 0,
         meshLayouts.size() * sizeof(MeshLayout)), "Failed to upload receiver mesh layouts");
 
     // 统一上传实例贴图身份与 Alpha Test 阈值。
@@ -700,18 +834,24 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     if (commandBuffer->BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
     {
         // 大布局驻留显存；复用既有初始化提交上传，不让像素查询依赖 host 内存。
+        InitializeProbeQueue(*device,*commandBuffer);
         commandBuffer->UpdateBuffer(m_State->m_ProbeLayoutBuffer.GetNativeBuffer(), 0u, layoutBytes, layoutData.data());
+        commandBuffer->FillBuffer(m_State->m_ProbeScratch.hitRadianceBuffer.GetNativeBuffer(),0,m_State->m_ProbeScratch.hitRadianceBuffer.GetBufferSize(),0u);
         VkClearColorValue clearSH{};
         for (GIRegionRuntime& regionRuntime : m_State->m_GIRegions)
         {
-            commandBuffer->FillBuffer(regionRuntime.hitRadianceBuffer.GetNativeBuffer(), 0, regionRuntime.hitRadianceBuffer.GetBufferSize(), 0u);
-            if (regionRuntime.irradianceHistoryBuffer.GetNativeBuffer() != VK_NULL_HANDLE)
-                commandBuffer->FillBuffer(regionRuntime.irradianceHistoryBuffer.GetNativeBuffer(), 0, regionRuntime.irradianceHistoryBuffer.GetBufferSize(), 0u);
+            const GIProbeWorkHeader empty{{0u,regionRuntime.resolved.raysPerProbe,
+                uint32_t(&regionRuntime-m_State->m_GIRegions.data()),IsAdaptiveGIRegion(regionRuntime.resolved)?1u:0u},glm::uvec4(0u)};
+            commandBuffer->UpdateBuffer(regionRuntime.workBuffer.GetNativeBuffer(),0,sizeof(empty),&empty);
+            commandBuffer->FillBuffer(regionRuntime.geometryIdentities.GetNativeBuffer(), 0, regionRuntime.geometryIdentities.GetBufferSize(), 0u);
 			commandBuffer->FillBuffer(regionRuntime.probeStateBuffer.GetNativeBuffer(), 0, regionRuntime.probeStateBuffer.GetBufferSize(), 0u);
-			commandBuffer->ClearColorImage(regionRuntime.visibilityAtlas->GetImage(), VK_IMAGE_LAYOUT_GENERAL, clearSH);
-			commandBuffer->ClearColorImage(regionRuntime.irradianceAtlas->GetImage(), VK_IMAGE_LAYOUT_GENERAL, clearSH);
+			commandBuffer->ClearColorImage(regionRuntime.visibilityAtlas->GetImage(), VK_IMAGE_LAYOUT_GENERAL, clearSH, VK_REMAINING_ARRAY_LAYERS);
+			commandBuffer->ClearColorImage(regionRuntime.irradianceAtlas->GetImage(), VK_IMAGE_LAYOUT_GENERAL, clearSH, VK_REMAINING_ARRAY_LAYERS);
+            commandBuffer->ClearColorImage(regionRuntime.radianceAtlas->GetImage(), VK_IMAGE_LAYOUT_GENERAL, clearSH, VK_REMAINING_ARRAY_LAYERS);
             commandBuffer->ClearColorImage(regionRuntime.rayTracingResult->GetImage(), VK_IMAGE_LAYOUT_GENERAL, clearSH);
         }
+
+        PublishGISamplingState(device, *commandBuffer);
 
         VkMemoryBarrier transferToShader{};
         transferToShader.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -741,6 +881,16 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
         throw std::runtime_error("Failed to begin GI resource initialization");
     }
 
+    const std::array<const char*, 3> lightingWorkNames{
+        "GILightingHistogram", "GILightingPrefix", "GILightingScatter" };
+    for (size_t index = 0; index < lightingWorkNames.size(); ++index)
+    {
+        m_State->m_GILightingWorkShaders[index] = shaderManager.FindComputeShader(lightingWorkNames[index]);
+        if (!m_State->m_GILightingWorkShaders[index])
+            throw std::runtime_error(std::string("Managed GI lighting work shader is unavailable: ") + lightingWorkNames[index]);
+    }
+    m_State->m_ProbeGeometryShader=shaderManager.FindComputeShader("GIProbeGeometry");
+    RequireGIResource(m_State->m_ProbeGeometryShader!=nullptr,"Managed GIProbeGeometry shader is unavailable");
     m_State->m_RayTracingPointLighting = shaderManager.FindComputeShader("GIPointLight");
     if (!m_State->m_RayTracingPointLighting)
     {
@@ -802,16 +952,13 @@ void VansGraphics::VansRayTracing::UpdateGISettings(VansVKDevice* device,
         resolved.push_back(ResolveGIRegion(*activeRegions[regionIndex]));
         if (resolved.back().scrolling)
         {
-            ApplyScrollingGrid(resolved.back(), region.scrollingGrid);
-            resolved.back().scrollEpoch = region.resolved.scrollEpoch;
+            ApplyScrollingGrid(resolved.back(), m_State->m_Clipmap.Grid(region.clipmapLevel));
         }
         if(gi.world.enabled && !m_State->hasHardwareGeometry)resolved.back().worldOnly=true;
         auto value = BuildGIRegionPushConstant(
             resolved.back(),
             gi.maxIndirectRadiance,
             gi.maxProbeRadiance,
-            gi.irradianceHysteresis,
-            gi.distanceHysteresis,
             gi.distanceSharpness);
         value.dispatchParams = glm::vec4(glm::vec3(region.storageDimensions), float(resolved.back().raysPerProbe));
         value.frameParams.x = region.constants.frameParams.x;
@@ -872,8 +1019,8 @@ void VansGraphics::VansRayTracing::UpdateGISettings(VansVKDevice* device,
 void VansGraphics::VansRayTracing::QueueLayoutParameters(const std::vector<GIResolvedRegion>& resolved)
 {
     const auto records = BuildGIProbeLayoutGPUData(resolved, nullptr);
-    const size_t regionEnd = 4u + resolved.size() * 5u;
-    std::vector<glm::uvec4> regionRecords(records.begin() + 4u, records.begin() + regionEnd);
+    const size_t regionEnd = VansGIProbeAtlasResidency::HeaderWords + resolved.size() * 5u;
+    std::vector<glm::uvec4> regionRecords(records.begin() + VansGIProbeAtlasResidency::HeaderWords, records.begin() + regionEnd);
     std::vector<glm::uvec4> scrollRecords(records.begin() + regionEnd, records.end());
     if (m_State->m_HasAdaptiveRegions)
         for (size_t index = 0; index < resolved.size(); ++index)
@@ -887,41 +1034,72 @@ void VansGraphics::VansRayTracing::QueueLayoutParameters(const std::vector<GIRes
     m_State->m_PendingScrollData = std::move(scrollRecords);
 }
 
+void VansGraphics::VansRayTracing::UpdateAtlasResidency(glm::vec3 center)
+{
+    if(!m_State->m_AtlasResidency.NeedsMove(center))return;
+    if(m_State->m_GIFeedbackFence!=VK_NULL_HANDLE)throw std::logic_error("GI atlas residency requires retired feedback");
+    // 页表为小型 CPU 数据；全部调度资格验证后再发布映射，失败不会改变活动布局。
+    auto residency=m_State->m_AtlasResidency;
+    auto changes=residency.Move(center);
+    if(changes.empty()){m_State->m_AtlasResidency=std::move(residency);return;}
+    std::vector<GIProbePlacementUpdate> placements;
+    for(const auto& change:changes)
+    {
+        GIProbePlacementUpdate p;p.region=change.region;p.indices=change.placed;p.recycled=change.cleared;
+        const auto& r=m_State->m_GIRegions.at(change.region);
+        p.positions.reserve(p.indices.size());
+        const auto first=m_State->m_ProbeLayout.Regions()[change.region].metadata.z;
+        for(auto id:p.indices)p.positions.push_back(glm::vec3(m_State->m_ProbeLayout.Positions()[first+id].positionAndSpacing));
+        placements.push_back(std::move(p));
+    }
+    auto data=residency.GPUData();std::string error;
+    if(!ApplyProbePlacements(std::move(placements),error))throw std::runtime_error(error);
+    m_State->m_AtlasResidency=std::move(residency);m_State->m_PendingResidencyData=std::move(data);
+    for(auto& change:changes)
+    {
+        auto& clear=m_State->m_GIRegions[change.region].pendingStateClears;
+        clear.insert(clear.end(),change.cleared.begin(),change.cleared.end());
+    }
+}
+
 void VansGraphics::VansRayTracing::SetWorldViewCenter(glm::vec3 center)
 {
-    if (!m_State->world) return;
+    UpdateAtlasResidency(center);
+    m_State->m_QueueFrame.viewPosition=glm::vec4(center,1.f);
     if (!std::any_of(m_State->m_GIRegions.begin(), m_State->m_GIRegions.end(),
-        [center](const auto& region){return region.resolved.scrolling && center != region.scrollingGrid.Center();}))
-    { m_State->world->SetViewCenter(center); return; }
+        [this, center](const auto& region){return region.resolved.scrolling && center != m_State->m_Clipmap.Grid(region.clipmapLevel).Center();}))
+    { if (m_State->world) m_State->world->SetViewCenter(center); return; }
     if (m_State->m_GIFeedbackFence != VK_NULL_HANDLE)
         throw std::logic_error("GI scrolling requires retired previous-frame feedback");
     const size_t count = m_State->m_GIRegions.size();
-    bool moved = false, recycled = false;
+    bool recycled = false;
     std::vector<GIResolvedRegion> resolved; resolved.reserve(count);
-    std::vector<VansGIScrollingGrid> grids(count);
     std::vector<std::vector<uint32_t>> entering(count), clears(count);
+    auto clipmap = m_State->m_Clipmap;
+    std::vector<VansGIProbeClipmapScroll> changes;
     std::string error;
     // 先验证全部级联，再发布；任一坐标失败都不能留下半个已移动场景。
+    if (!clipmap.Move(center, changes, error)) throw std::runtime_error(error);
+    size_t changeIndex = 0;
     for (size_t index = 0; index < count; ++index)
     {
         const auto& region = m_State->m_GIRegions[index];
-        resolved.push_back(region.resolved); grids[index] = region.scrollingGrid;
-        if (!region.resolved.scrolling || center == grids[index].Center()) continue;
-        if (!grids[index].Move(center, entering[index], error)) throw std::runtime_error(error);
-        moved = true;
-        if (!entering[index].empty()) { recycled = true; ++resolved.back().scrollEpoch; }
-        ApplyScrollingGrid(resolved.back(), grids[index]);
+        resolved.push_back(region.resolved);
+        if (!region.resolved.scrolling) continue;
+        if (changeIndex < changes.size() && changes[changeIndex].level == region.clipmapLevel)
+            entering[index] = std::move(changes[changeIndex++].entering);
+        if (!entering[index].empty()) recycled = true;
+        ApplyScrollingGrid(resolved.back(), clipmap.Grid(region.clipmapLevel));
     }
-    if (!moved) { m_State->world->SetViewCenter(center); return; }
-    std::unique_ptr<VansGIProbeWorkScheduler> scheduler;
+    std::vector<GIProbePlacementUpdate> placements;
     if (recycled)
     {
-        scheduler = std::make_unique<VansGIProbeWorkScheduler>(m_State->m_WorkScheduler);
+
         for (size_t index = 0; index < count; ++index)
         {
             if (entering[index].empty()) continue;
             const auto& region = m_State->m_GIRegions[index];
-            const auto& old = scheduler->PlacedProbes(index);
+            const auto& old = m_State->m_GIRegions[index].placedProbes;
             std::vector<uint32_t> placed; placed.reserve(region.physicalProbeCount);
             size_t oldCursor = 0, newCursor = 0;
             for (uint32_t id = 0; id < region.physicalProbeCount; ++id)
@@ -931,26 +1109,32 @@ void VansGraphics::VansRayTracing::SetWorldViewCenter(glm::vec3 center)
                 if (newCursor < entering[index].size() && entering[index][newCursor] == id)
                 {
                     ++newCursor;
-                    valid = m_State->world->IsPositionValid(grids[index].Position(id),
-                        (std::min)(.02f, resolved[index].probeSpacing * .04f));
+                    valid = !region.resolved.worldOnly || !m_State->world ||
+                        m_State->world->IsPositionValid(clipmap.Grid(region.clipmapLevel).Position(id),
+                            (std::min)(.02f, resolved[index].probeSpacing * .04f));
                 }
                 if (valid) placed.push_back(id);
             }
-            if (!scheduler->UpdatePlacedProbes(index, std::move(placed), {}, error, entering[index])) throw std::runtime_error(error);
+            GIProbePlacementUpdate placement;placement.region=index;placement.indices=std::move(placed);placement.recycled=entering[index];
+            placement.positions.reserve(placement.indices.size());
+            for(uint32_t id:placement.indices)placement.positions.push_back(clipmap.Grid(region.clipmapLevel).Position(id));
+            placements.push_back(std::move(placement));
             clears[index] = region.pendingStateClears;
             clears[index].insert(clears[index].end(), entering[index].begin(), entering[index].end());
         }
     }
     QueueLayoutParameters(resolved);
-    if (scheduler) m_State->m_WorkScheduler = std::move(*scheduler);
+    if(!ApplyProbePlacements(std::move(placements),error))throw std::runtime_error(error);
+    m_State->m_Clipmap = std::move(clipmap);
     for (size_t index = 0; index < count; ++index)
     {
         auto& region = m_State->m_GIRegions[index];
-        region.resolved = std::move(resolved[index]); region.scrollingGrid = grids[index];
+        region.resolved = std::move(resolved[index]);
         region.constants.regionParams = glm::vec4(region.resolved.center, region.resolved.normalBias);
-        if (!entering[index].empty()) region.pendingStateClears = std::move(clears[index]);
+        if (!entering[index].empty())
+        { region.pendingStateClears = std::move(clears[index]); }
     }
-    m_State->world->SetViewCenter(center);
+    if (m_State->world) m_State->world->SetViewCenter(center);
 }
 
 void VansGraphics::VansRayTracing::RequestGIRTPreviews(
@@ -974,8 +1158,7 @@ void VansGraphics::VansRayTracing::ApplyGIRTPreviewRequest(const GIRTPreviewRequ
     const uint32_t rayCount = std::max(previewRegion->resolved.raysPerProbe, 1u);
     const uint32_t raysPerActiveProbe = rayCount;
     const uint32_t safeZSlice = zSlice == std::numeric_limits<uint32_t>::max()
-        ? (previewRegion->work.entries.empty() ? 0u : previewRegion->work.entries.front().probeIndex /
-            (previewRegion->storageDimensions.x * previewRegion->storageDimensions.y))
+        ? std::numeric_limits<uint32_t>::max()
         : std::min(zSlice, zCount - 1u);
     for (uint32_t mode = 0u; mode < GIRTPreviewModeCount; ++mode)
     {
@@ -985,7 +1168,7 @@ void VansGraphics::VansRayTracing::ApplyGIRTPreviewRequest(const GIRTPreviewRequ
             static_cast<float>(rayCount));
         constants.selectionParams = glm::vec4(
             static_cast<float>(mode),
-            static_cast<float>(safeZSlice),
+            safeZSlice==std::numeric_limits<uint32_t>::max()?-1.f:static_cast<float>(safeZSlice),
             static_cast<float>(std::min(rayIndex, rayCount - 1u)),
             std::max(exposure, 0.001f));
         constants.displayParams = glm::vec4(
@@ -1035,14 +1218,14 @@ void VansGraphics::VansRayTracing::InvalidateWorldGeometry(const GIWorldDirtyReg
     {
         auto& region=m_State->m_GIRegions[index];const auto& resolved=region.resolved;
         if(!resolved.worldOnly)continue;
-        const auto& old=m_State->m_WorkScheduler.PlacedProbes(index);
+        const auto& old=m_State->m_GIRegions[index].placedProbes;
         std::vector<uint32_t> placed,reset,clear;placed.reserve(region.physicalProbeCount);
         size_t cursor=0;const auto dims=resolved.gridDimensions;const float spacing=resolved.probeSpacing;
         for(uint32_t probe=0;probe<region.physicalProbeCount;++probe)
         {
             const bool existed=cursor<old.size() && old[cursor]==probe;if(existed)++cursor;
             const glm::uvec3 cell(probe%dims.x,(probe/dims.x)%dims.y,probe/(dims.x*dims.y));
-            const auto position=resolved.scrolling ? region.scrollingGrid.Position(probe) : resolved.volumeMin+(glm::vec3(cell)+.5f)*spacing;
+            const auto position=resolved.scrolling ? m_State->m_Clipmap.Grid(region.clipmapLevel).Position(probe) : resolved.volumeMin+(glm::vec3(cell)+.5f)*spacing;
             const bool nearSurface=changed.Intersects({position-glm::vec3(spacing),position+glm::vec3(spacing)});
             const bool valid=nearSurface?m_State->world->IsPositionValid(position,std::min(.02f,spacing*.04f)):existed;
             if(valid)placed.push_back(probe);
@@ -1051,9 +1234,37 @@ void VansGraphics::VansRayTracing::InvalidateWorldGeometry(const GIWorldDirtyReg
             if(existed!=valid || nearSurface)clear.push_back(probe);
         }
         std::string error;
-        if(!m_State->m_WorkScheduler.UpdatePlacedProbes(index,std::move(placed),reset,error))
+        if(!ApplyPlacedProbes(index,std::move(placed),reset,error))
             throw std::runtime_error(error);
         region.pendingStateClears.insert(region.pendingStateClears.end(),clear.begin(),clear.end());
+    }
+}
+
+void VansGraphics::VansRayTracing::InvalidateSceneGeometry(const GIWorldDirtyRegions& changed)
+{
+    for(std::uint32_t index=0;index<m_State->m_GIRegions.size();++index)
+    {
+        const auto& region=m_State->m_GIRegions[index];const auto& resolved=region.resolved;
+        if(resolved.worldOnly) continue;
+        for(auto probe:region.placedProbes)
+        {
+            glm::vec3 position;float spacing=resolved.probeSpacing;
+            if(resolved.scrolling) position=m_State->m_Clipmap.Grid(region.clipmapLevel).Position(probe);
+            else if(IsAdaptiveGIRegion(resolved))
+            {
+                const auto first=m_State->m_ProbeLayout.Regions()[index].metadata.z;
+                const auto placed=m_State->m_ProbeLayout.Positions()[first+probe].positionAndSpacing;
+                position=glm::vec3(placed);spacing=placed.w;
+            }
+            else
+            {
+                const auto dims=resolved.gridDimensions;
+                const glm::uvec3 cell(probe%dims.x,(probe/dims.x)%dims.y,probe/(dims.x*dims.y));
+                position=resolved.volumeMin+(glm::vec3(cell)+.5f)*spacing;
+            }
+            if(changed.Intersects({position,position},resolved.trace.maxDistance+spacing))
+                m_State->m_QueueEvents.push_back({index,probe,GIQueueDirtyGeometry,0});
+        }
     }
 }
 
@@ -1092,10 +1303,12 @@ void VansGraphics::VansRayTracing::RecordWorldProbeInvalidation(VansVKCommandBuf
             size_t end=begin+1;while(end<cleared.size() && cleared[end]==cleared[end-1]+1)++end;
             const VkDeviceSize offset=VkDeviceSize(cleared[begin])*48,bytes=VkDeviceSize(end-begin)*48;
             command.FillBuffer(region.probeStateBuffer.GetNativeBuffer(),offset,bytes,0);
+            // 历史也只清除回收槽位；即使本帧以相同追踪偏移重新发布，接收端也不能复用旧身份。
             command.FillBuffer(region.previousProbeStateBuffer.GetNativeBuffer(),offset,bytes,0);begin=end;
         }
         barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,{barrier});
+        region.samplingStateChanges.insert(region.samplingStateChanges.end(),cleared.begin(),cleared.end());
         cleared.clear();
     }
 }
@@ -1108,11 +1321,11 @@ void VansGraphics::VansRayTracing::InvalidateLocalLighting(const VansGILightingB
         const auto& resolved = region.resolved;
         if (worldOnly && !resolved.worldOnly) continue;
         std::vector<uint32_t> dirty;
-        for (auto probe : m_State->m_WorkScheduler.PlacedProbes(index))
+        for (auto probe : m_State->m_GIRegions[index].placedProbes)
         {
             glm::vec3 position;
             float spacing = resolved.probeSpacing;
-            if (resolved.scrolling) position = region.scrollingGrid.Position(probe);
+            if (resolved.scrolling) position = m_State->m_Clipmap.Grid(region.clipmapLevel).Position(probe);
             else if (IsAdaptiveGIRegion(resolved))
             {
                 const auto first = m_State->m_ProbeLayout.Regions()[index].metadata.z;
@@ -1130,126 +1343,68 @@ void VansGraphics::VansRayTracing::InvalidateLocalLighting(const VansGILightingB
             if (bounds.IntersectsProbe(position, resolved.trace.maxDistance + spacing)) dirty.push_back(probe);
         }
         std::string error;
-        if (!dirty.empty() && !m_State->m_WorkScheduler.NotifyLocalLighting(index, dirty, changeAmount, error))
-            throw std::runtime_error(error);
+        if (!dirty.empty())
+        {
+            if(changeAmount>0.f)
+                for(uint32_t probe:dirty)m_State->m_QueueEvents.push_back({uint32_t(index),probe,GIQueueDirtyLighting,0});
+            m_State->m_LastLightingInputFrame=m_State->m_QueueSerial+1u;
+            // 世界材质发布同时改变缓存中的命中反照率，需要重新追踪。
+            if(worldOnly && !ApplyPlacedProbes(index,
+                m_State->m_GIRegions[index].placedProbes,dirty,error))throw std::runtime_error(error);
+        }
     }
 }
 
 void VansGraphics::VansRayTracing::CompleteGIProbeUpdate(VkFence completionFence)
 {
-    if (completionFence == VK_NULL_HANDLE || completionFence != m_State->m_GIFeedbackFence) return;
-    for (size_t index = 0; index < m_State->m_GIRegions.size(); ++index)
+    if(completionFence==VK_NULL_HANDLE || completionFence!=m_State->m_GIFeedbackFence)return;
+    auto& slot=m_State->m_QueueReadbacks.at(m_State->m_QueueSlot);
+    if(slot.pending && m_State->m_GIFrameWorkComplete)
     {
-        auto& region = m_State->m_GIRegions[index];
-        if (region.work.entries.empty()) continue;
-        const auto bytes = region.work.entries.size() * sizeof(GIProbeFeedback);
-        region.feedbackReadback.InvalidateMappedRange(0u, bytes);
-        const auto* records = static_cast<const GIProbeFeedback*>(region.feedbackReadback.GetMappedPtr());
-        uint32_t rejectedFeedback = 0;
-        for (size_t entry = 0; entry < region.work.entries.size(); ++entry)
-            rejectedFeedback += !m_State->m_WorkScheduler.RetireFeedback(index, region.work.entries[entry], records[entry], m_State->world && region.resolved.worldOnly);
-        m_State->m_RecordedGIFrameWork.regions[index].rejectedFeedback = rejectedFeedback;
-        if (rejectedFeedback)
-            VANS_LOG_ERROR("[GIProbeUpdate] region=" << index << " rejected completion records=" << rejectedFeedback);
-        if (region.stateAuditPending)
+        slot.buffer.InvalidateMappedRange(0,sizeof(GIProbeQueueStats));
+        GIProbeQueueStats stats;std::memcpy(&stats,slot.buffer.GetMappedPtr(),sizeof(stats));
+        if(stats.frame.x!=slot.serial || stats.frame.y!=m_State->m_GIRegions.size())
+            throw std::runtime_error("GI queue statistics identity mismatch");
+        auto work=m_State->m_RecordedGIFrameWork;work.available=true;
+        m_State->m_LastGpuLightingPending=0;
+        for(uint32_t index=0;index<stats.frame.y;++index)
         {
-            struct alignas(16) ProbeState { glm::vec4 targetAndConfidence, traceAndBackface; glm::uvec4 metadata; };
-            static_assert(sizeof(ProbeState) == 48);
-            const auto stateBytes = VkDeviceSize(region.physicalProbeCount) * sizeof(ProbeState);
-            region.stateAuditReadback.InvalidateMappedRange(0u, stateBytes);
-            const auto* states = static_cast<const ProbeState*>(region.stateAuditReadback.GetMappedPtr());
-            uint32_t unseen = 0, updated = 0, published = 0, pending = 0, invalid = 0, oldestUpdateAge = 0;
-            uint32_t parentTotal = 0, parentUpdated = 0;
-            for (uint32_t probe = 0; probe < region.physicalProbeCount; ++probe)
-            {
-                const auto& state = states[probe];
-                unseen += state.metadata.x == 0u; updated += state.metadata.x == 1u;
-                if (IsAdaptiveGIRegion(region.resolved))
-                {
-                    const uint32_t first = m_State->m_ProbeLayout.Regions()[index].metadata.z;
-                    if (m_State->m_ProbeLayout.Positions()[first + probe].metadata.z == 1u)
-                    { ++parentTotal; parentUpdated += state.metadata.x == 1u; }
-                }
-                if (state.metadata.x == 1u) oldestUpdateAge = std::max(oldestUpdateAge, region.stateAuditFrame - state.metadata.y);
-                const bool valid = state.metadata.x == 1u && state.targetAndConfidence.w > 0.0f;
-                published += valid;
-                pending += valid && glm::length(glm::vec3(state.targetAndConfidence) - glm::vec3(state.traceAndBackface)) > 1e-6f;
-                invalid += glm::any(glm::isnan(state.targetAndConfidence)) || glm::any(glm::isinf(state.targetAndConfidence)) ||
-                    glm::any(glm::isnan(state.traceAndBackface)) || glm::any(glm::isinf(state.traceAndBackface)) ||
-                    state.targetAndConfidence.w < 0.0f || state.targetAndConfidence.w > 1.0f || state.metadata.x > 1u;
-            }
-            const auto coverage = m_State->m_WorkScheduler.RegionCoverage(index);
-            VANS_LOG("[GIStateAudit] region=" << index << " frame=" << region.stateAuditFrame
-                << " total=" << region.physicalProbeCount << " unseen=" << unseen << " updated=" << updated
-                << " published=" << published << " pendingPublished=" << pending
-                << " unpublishedUpdated=" << updated - published << " invalidFields=" << invalid
-                << " completedProbes=" << coverage.updated << " minCompletedUpdates=" << coverage.minCompletedUpdates
-                << " maxCompletedUpdates=" << coverage.maxCompletedUpdates << " oldestUpdateAge=" << oldestUpdateAge
-                << " activePlaced=" << coverage.placed << " activeAttempted=" << coverage.attempted
-                << " activeIncompleteAttempts=" << coverage.incompleteAttempts
-                << " activeOldestAttemptAge=" << coverage.oldestAttemptAge
-                << " activeOldestCompletionAge=" << coverage.oldestCompletionAge
-                << " activeOldestUnpublishedAge=" << coverage.oldestUnpublishedAge
-                << " heightFailures=" << coverage.heightFailures << " pageFailures=" << coverage.pageFailures
-                << " stepFailures=" << coverage.stepFailures << " coverageFailures=" << coverage.coverageFailures
-                << " scatterHeightFailures=" << coverage.scatterHeightFailures << " scatterPageFailures=" << coverage.scatterPageFailures
-                << " scatterStepFailures=" << coverage.scatterStepFailures << " scatterCoverageFailures=" << coverage.scatterCoverageFailures
-                << " primaryOnlyPublications=" << coverage.primaryOnlyPublications
-                << " batchPrewarm=" << region.work.prewarmUpdates
-                << " coarseReady=" << (!m_State->world || m_State->world->CoarseReady())
-                << " parentTotal=" << parentTotal << " parentUpdated=" << parentUpdated);
-            region.stateAuditPending = false;
+            const auto& result=stats.regions[index];auto& regionWork=work.regions[index];
+            regionWork.probeUpdates=result.jobs.x;regionWork.primaryRays=result.rays.x;
+            regionWork.hardwareRays=result.rays.y;regionWork.worldRays=result.rays.z;
+            m_State->m_LastGpuLightingPending+=result.demand.z;
         }
+        m_WorkPublication->PublishProbes(work);
+        // 只有实际完成的GPU输入才可从CPU待发送队列移除；取消提交必须保留局部改灯请求。
+        m_State->m_QueueEvents.clear();m_State->m_PendingQueryRegionResets=0;
     }
-    // 已确认现有 fence 完成后才发布整批观测；录制失败或取消不进入诊断。
-    if (m_State->m_GIFrameWorkComplete && m_State->m_RecordedGIFrameWork.regionCount == m_State->m_GIRegions.size())
-    {
-        m_State->m_RecordedGIFrameWork.available = true;
-        m_WorkPublication->PublishProbes(m_State->m_RecordedGIFrameWork);
-        // 沿用显式状态审计的低频采样，实机场景可核对同一已发布快照，不另设采集器。
-        if (m_State->m_RecordedGIFrameWork.diagnosticReadbackBytes)
-        {
-            const auto completed=m_WorkPublication->Read();
-            const auto& work=completed.probes;
-            uint64_t updates=0,primary=0,hardware=0,world=0,rejected=0;
-            for(uint32_t index=0;index<work.regionCount;++index)
-            {const auto& region=work.regions[index];updates+=region.probeUpdates;primary+=region.primaryRays;
-                hardware+=region.hardwareRays;world+=region.worldRays;rejected+=region.rejectedFeedback;}
-            VANS_LOG("[GIFrameWork] renderFrame="<<work.renderFrameNumber<<" profilerFrame="<<work.profilerFrameIndex
-                <<" probeUpdates="<<updates<<" primaryRays="<<primary<<" hardwareRays="<<hardware<<" worldRays="<<world
-                <<" probeUploadBytes="<<work.probeUploadBytes<<" worldUploadBytes="<<work.world.UploadBytes()
-                <<" feedbackBytes="<<work.feedbackReadbackBytes<<" diagnosticBytes="<<work.diagnosticReadbackBytes
-                <<" worldReady="<<work.world.readyBricks<<" worldMapped="<<work.world.mappedBricks
-                <<" worldBufferBytes="<<work.world.bufferCapacityBytes<<" rejectedFeedback="<<rejected);
-            const auto& consumers=completed.consumers;
-            if (consumers.available)
-                VANS_LOG("[GIConsumerWork] renderFrame="<<consumers.renderFrameNumber<<" profilerFrame="<<consumers.profilerFrameIndex
-                    <<" stableAnchors="<<consumers.receiver.stableAnchors<<" preparedAnchors="<<consumers.receiver.preparedAnchors
-                    <<" maintainedRecords="<<consumers.receiver.maintainedRecords<<" claimedAnchors="<<consumers.receiver.claimedAnchors
-                    <<" publishedRecords="<<consumers.receiver.publishedRecords
-                    <<" biasHardware="<<consumers.receiver.biasHardwareInvocations<<" biasWorld="<<consumers.receiver.biasWorldInvocations
-                    <<" visibilityHardware="<<consumers.receiver.visibilityHardwareInvocations<<" visibilityWorld="<<consumers.receiver.visibilityWorldInvocations
-                    <<" clearBytes="<<consumers.receiver.clearBytes<<" historyCopyBytes="<<consumers.receiver.historyCopyBytes
-                    <<" cacheTexels="<<consumers.ssgi.cacheTexels<<" reconstructedPixels="<<consumers.ssgi.reconstructedPixels
-                    <<" temporalPixels="<<consumers.ssgi.temporalPixels<<" filteredPixels="<<consumers.ssgi.filteredPixels
-                    <<" skyUpdatedCells="<<consumers.ambientSky.updatedCells<<" skyClearTestCells="<<consumers.ambientSky.clearTestCells);
-        }
-    }
-    m_State->m_GIFrameWorkComplete = false;
-    m_State->m_GIFeedbackFence = VK_NULL_HANDLE;
+    slot.pending=false;slot.fence=VK_NULL_HANDLE;
+    m_State->m_GIFrameWorkComplete=false;m_State->m_GIFeedbackFence=VK_NULL_HANDLE;
 }
 
 void VansGraphics::VansRayTracing::DiscardGIProbeUpdate()
 {
     if (m_State->m_GIFeedbackFence == VK_NULL_HANDLE) return;
+    // A cancelled frame may still have submitted its update. Keep diagnostic
+    // storage alive until a later completed update or the drained scene teardown.
     m_State->m_GIFeedbackFence = VK_NULL_HANDLE;
     m_State->m_RecordedGIFrameWork = {};m_State->m_GIFrameWorkComplete = false;
+    m_State->m_QueueReadbacks.at(m_State->m_QueueSlot).pending=false;
     // 页表/高度上传可能仅完成录制或部分执行，不能继续相信 CPU 的已发布标记。
     if (m_State->world) m_State->world->InvalidateSources();
     // 被取消或失败的提交没有可靠回读；下一批从完整方向周期重建。
-    for (auto& region : m_State->m_GIRegions)
-        region.stateAuditPending = false;
-    m_State->m_WorkScheduler.ResetGeometry();
+    QueueProbeGeometryReset();
+    m_State->m_FullSamplingPublication=true;
+    // 已录制的页表/滚动上传可能未执行，重新排队而非信任 CPU 已消费的 pending 标记。
+    m_State->m_PendingResidencyData=m_State->m_AtlasResidency.GPUData();
+    std::vector<GIResolvedRegion> resolved;
+    for(size_t index=0;index<m_State->m_GIRegions.size();++index)
+    {
+        auto& region=m_State->m_GIRegions[index];resolved.push_back(region.resolved);
+        const auto& placed=m_State->m_GIRegions[index].placedProbes;
+        region.pendingStateClears.insert(region.pendingStateClears.end(),placed.begin(),placed.end());
+    }
+    QueueLayoutParameters(resolved);
 }
 
 void VansGraphics::VansRayTracing::PrepareGIProbeUpdate(
@@ -1266,24 +1421,19 @@ void VansGraphics::VansRayTracing::PrepareGIProbeUpdate(
     // 材质编辑也可能改变覆盖和单面命中，必须等上一批反馈退役后重建两类历史。
     if (m_State->m_ClothLightingChanged)
     {
-        m_State->m_WorkScheduler.ResetGeometry();
+        QueueProbeGeometryReset();
+        m_State->m_FullSamplingPublication=true;
         ssgiHistory.Invalidate();
         m_State->m_ClothLightingChanged = false;
     }
-    // 只在上一批反馈已退役后重建受查询配置影响的区域，保留其他区域和共享资源。
-    if (m_State->m_PendingQueryRegionResets != 0u)
-    {
-        for (size_t region = 0; region < m_State->m_GIRegions.size(); ++region)
-            if ((m_State->m_PendingQueryRegionResets & (1u << region)) != 0u)
-                m_State->m_WorkScheduler.ResetGeometry(region);
-        ssgiHistory.Invalidate();
-        m_State->m_PendingQueryRegionResets = 0u;
-    }
+    if(m_State->m_PendingQueryRegionResets!=0u)ssgiHistory.Invalidate();
     PrepareWorldUpdates();
     // 旧反馈先退役并交换 CPU 页表，再登记本次提交；后续准备失败同样执行取消恢复。
     m_State->m_GIFeedbackFence = completionFence;
     m_State->m_RecordedGIFrameWork = {};m_State->m_GIFrameWorkComplete = false;
     const auto lightingChanges = m_State->m_LightingChanges.Update(lightFrame, contentChanges);
+    // 表面纹理和自发光编辑使命中材质失效；灯光及其投影纹理变化只需重光照。
+    if(contentChanges.surfaces>0.0f)QueueProbeGeometryReset();
     auto notifyScreenLighting = [&](const VansGILightingChanges& changes)
     {
         if (!changes.Any()) return;
@@ -1298,7 +1448,8 @@ void VansGraphics::VansRayTracing::PrepareGIProbeUpdate(
             }
         ssgiHistory.NotifyLighting(changes, gatherReach);
     };
-    if (lightingChanges.global) m_State->m_WorkScheduler.NotifyGlobalLighting(lightingChanges.changeAmount);
+    if(lightingChanges.global && lightingChanges.changeAmount>0.f)
+    {m_State->m_QueueGlobalLighting=m_State->m_QueueSerial+1u;m_State->m_LastLightingInputFrame=m_State->m_QueueGlobalLighting;}
     else if (lightingChanges.local) InvalidateLocalLighting(*lightingChanges.local, lightingChanges.changeAmount, false);
     notifyScreenLighting(lightingChanges);
     if (m_State->world)
@@ -1310,20 +1461,11 @@ void VansGraphics::VansRayTracing::PrepareGIProbeUpdate(
             worldLighting.local = VansGILightingBounds{changed->minimum, changed->maximum};
             notifyScreenLighting(worldLighting);
         }
-    ssgiHistory.SetProbeLightingPending(m_State->m_WorkScheduler.HasPendingLightingUpdates());
-    // 连续天体运动保留采样序列和几何状态；只有显式光源变化使用成功发布年龄响应。
-    const auto now = std::chrono::steady_clock::now();
-    const double elapsed = m_State->m_LastGIUpdateTime.time_since_epoch().count() == 0 ? 1.0 / 60.0 :
-        std::chrono::duration<double>(now - m_State->m_LastGIUpdateTime).count();
-    m_State->m_LastGIUpdateTime = now;
-    m_State->m_WorkScheduler.SetPrewarmReady(!m_State->world || m_State->world->CoarseReady());
-    const auto& scheduled = m_State->m_WorkScheduler.NextFrame(elapsed);
-    for (size_t index = 0; index < m_State->m_GIRegions.size(); ++index)
-    {
-        GIRegionRuntime& region = m_State->m_GIRegions[index];
-        region.constants.frameParams.x = static_cast<float>(region.giUpdateFrameIndex);
-        region.work = scheduled[index];
-    }
+    ssgiHistory.SetProbeLightingPending(m_State->m_LastGpuLightingPending!=0u ||
+        m_State->m_LastLightingInputFrame>m_State->m_QueueSerial);
+    PrepareProbeQueueInput(completionFence);
+    for(auto& region:m_State->m_GIRegions)region.constants.frameParams.x=float(m_State->m_QueueSerial);
+
 }
 
 void VansGraphics::VansRayTracing::UpdateGIProbe(
@@ -1340,152 +1482,133 @@ void VansGraphics::VansRayTracing::UpdateGIProbe(
 		? Vans::VansGpuQueueLane::Compute
 		: Vans::VansGpuQueueLane::Graphics;
 
-    for (uint32_t regionIndex = 0; regionIndex < m_State->m_GIRegions.size(); ++regionIndex)
+    std::vector<uint32_t> activeRegions;
+    activeRegions.reserve(m_State->m_GIRegions.size());
+    for (uint32_t index = 0; index < m_State->m_GIRegions.size(); ++index)
     {
-        GIRegionRuntime& region = m_State->m_GIRegions[regionIndex];
-        if (region.work.entries.empty()) continue;
-        BindGIPointLightData(regionIndex);
+        auto& region = m_State->m_GIRegions[index];
+        if (region.workCapacity==0u) continue;
+        BindGIPointLightData(index);
+        region.constants.frameParams.x = static_cast<float>(region.giUpdateFrameIndex);
 
-        const uint32_t updateFrameIndex = region.giUpdateFrameIndex;
-        region.constants.frameParams.x = static_cast<float>(updateFrameIndex);
-        // 光照重置随每个工作项发布；分区被预算延迟后仍保留自己的完整采样序列。
-
-        const uint32_t workCount = uint32_t(region.work.entries.size());
-        const uint32_t shadeGroups = CeilDivide(workCount * region.work.raysPerProbeUpdate, 64u);
-        m_State->m_RecordedGIFrameWork.regions[regionIndex].probeUpdates = workCount;
-        const glm::uvec3 groupCount(std::min(shadeGroups, m_State->m_MaxComputeGroupsX),
-            CeilDivide(shadeGroups, m_State->m_MaxComputeGroupsX), 1u);
-
-        const bool useWorld=m_State->world && region.resolved.worldOnly;
-        auto* lighting=useWorld?&m_State->world->Lighting():m_State->m_RayTracingPointLighting;
-        std::vector<VkDescriptorSetLayout> lightingLayouts{m_Scene->GetGlobalDescriptorSetLayout(),m_State->m_GISamplePositionLightSetLayout};
-        std::vector<VkDescriptorSet> lightingSets{m_Scene->GetGlobalDescriptorSet(),m_State->m_GISamplePositionLightDescriptorSets[regionIndex]};
-        if(useWorld){lightingLayouts.push_back(m_State->world->Layout());lightingSets.push_back(m_State->world->Descriptor());}
-        commandBuffer->EnsureComputeShader(*lighting,lightingLayouts);
-		{
-			VANS_GPU_SCOPE_LANE(nativeCommandBuffer, GIProfileScope(GICostStage::ProbeRadiance), queueLane);
-			commandBuffer->DispatchCompute(
-				*lighting,
-				groupCount.x,
-				groupCount.y,
-				groupCount.z,
-				lightingSets,
-				&region.constants,
-				sizeof(region.constants));
-		}
-
+        activeRegions.push_back(index);
     }
-    for (uint32_t regionIndex = 0; regionIndex < m_State->m_GIRegions.size(); ++regionIndex)
+    if (!activeRegions.empty())
+    {
+        // 计时包含全部重排成本，不能只报告重排后照明的局部时间。
+        VANS_GPU_SCOPE_LANE(nativeCommandBuffer, GIProfileScope(GICostStage::ProbeRadiance), queueLane);
+        const auto barrier = [&](VkPipelineStageFlags destination, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess,
+            VkPipelineStageFlags source = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+        {
+            VkMemoryBarrier memory{};
+            memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            memory.srcAccessMask = sourceAccess;
+            memory.dstAccessMask = destinationAccess;
+            commandBuffer->PipelineBarrier(source, destination, { memory });
+        };
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        for (uint32_t index : activeRegions)
+        {
+            const auto& metadata = m_State->m_GIRegions[index].lightingWorkMetadata;
+            commandBuffer->FillBuffer(metadata.GetNativeBuffer(), 0, metadata.GetBufferSize(), 0u);
+        }
+        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+        std::vector<VkDescriptorSetLayout> layouts{
+            m_Scene->GetGlobalDescriptorSetLayout(), m_State->m_GISamplePositionLightSetLayout };
+        std::vector<VkDescriptorSet> sets{ m_Scene->GetGlobalDescriptorSet(), VK_NULL_HANDLE };
+        // 同一阶段遍历全部区域，避免把三个全局屏障乘上区域数。
+        for (size_t phase = 0; phase < m_State->m_GILightingWorkShaders.size(); ++phase)
+        {
+            auto& shader = *m_State->m_GILightingWorkShaders[phase];
+            commandBuffer->EnsureComputeShader(shader, layouts);
+            for (uint32_t index : activeRegions)
+            {
+                auto& region = m_State->m_GIRegions[index];
+                sets[1] = m_State->m_GISamplePositionLightDescriptorSets[index];
+                commandBuffer->DispatchComputeIndirect(shader,region.workBuffer.GetNativeBuffer(),
+                    phase==1u?offsetof(GIProbeWorkHeader,prefixCommand):offsetof(GIProbeWorkHeader,lightingCommand),
+                    sets,phase==0u?&region.constants:nullptr,phase==0u?sizeof(region.constants):0u);
+            }
+            barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
+        for (uint32_t index : activeRegions)
+        {
+            auto& region = m_State->m_GIRegions[index];
+            const bool useWorld = m_State->world && region.resolved.worldOnly;
+            auto& lighting = useWorld ? m_State->world->Lighting() : *m_State->m_RayTracingPointLighting;
+            sets[1] = m_State->m_GISamplePositionLightDescriptorSets[index];
+            if (useWorld)
+            {
+                layouts.push_back(m_State->world->Layout());
+                sets.push_back(m_State->world->Descriptor());
+            }
+            commandBuffer->EnsureComputeShader(lighting, layouts);
+            commandBuffer->DispatchComputeIndirect(lighting,region.workBuffer.GetNativeBuffer(),offsetof(GIProbeWorkHeader,lightingCommand),
+                sets,&region.constants,sizeof(region.constants));
+            if (useWorld) { layouts.pop_back(); sets.pop_back(); }
+        }
+    }
+    // 所有区域已经完成照明；图集彼此独立，但状态写必须等全部图集的旧状态读取完成。
+    const auto finishProbeCompute = [&](VkPipelineStageFlags destinationStage,
+        VkAccessFlags sourceAccess, VkAccessFlags destinationAccess)
+    {
+        if (activeRegions.empty()) return;
+        VkMemoryBarrier dependency{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        dependency.srcAccessMask = sourceAccess;
+        dependency.dstAccessMask = destinationAccess;
+        commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            destinationStage, { dependency });
+    };
+    finishProbeCompute(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    for (uint32_t regionIndex : activeRegions)
     {
         GIRegionRuntime& region = m_State->m_GIRegions[regionIndex];
-        if (region.work.entries.empty()) continue;
-        const uint32_t workCount = uint32_t(region.work.entries.size());
-        const glm::uvec3 probeGroups(std::min(workCount, m_State->m_MaxComputeGroupsX),
-            CeilDivide(workCount, m_State->m_MaxComputeGroupsX), 1u);
-        // Shade writes the active-ray radiance first.  The atlas pass then
-        // integrates exactly that same transient batch into irradiance and
-        // distance moments; it must not observe a previous frame's buffer.
-        VkMemoryBarrier shadeToAtlasBarrier{};
-        shadeToAtlasBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        shadeToAtlasBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        shadeToAtlasBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        commandBuffer->PipelineBarrier(
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            { shadeToAtlasBarrier });
-
-        auto* atlas=m_State->world && region.resolved.worldOnly?&m_State->world->Atlas():m_State->m_GIVisibilityUpdateShader;
-        auto* state=m_State->world && region.resolved.worldOnly?&m_State->world->State():m_State->m_GIProbeStateShader;
-        if (atlas != nullptr)
+        auto* atlas = m_State->world && region.resolved.worldOnly ?
+            &m_State->world->Atlas() : m_State->m_GIVisibilityUpdateShader;
+        if (atlas == nullptr) continue;
+        BindGIVisibilityData(materialManager, regionIndex);
+        commandBuffer->EnsureComputeShader(*atlas, { m_State->m_GIVisibilityUpdateSetLayout });
         {
-            BindGIVisibilityData(materialManager, regionIndex);
-            commandBuffer->EnsureComputeShader(*atlas, { m_State->m_GIVisibilityUpdateSetLayout });
-			{
-				VANS_GPU_SCOPE_LANE(nativeCommandBuffer, GIProfileScope(GICostStage::ProbeAtlas), queueLane);
-				commandBuffer->DispatchCompute(
-					*atlas,
-					probeGroups.x,
-					probeGroups.y,
-					probeGroups.z,
-					{ m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex] },
-					&region.constants,
-					sizeof(region.constants));
-			}
-
-            // The next scheduled batch shades hits by sampling the previous
-            // DDGI atlas.  This explicit dependency is required even when a
-            // probe is delayed by the shared frame budget; otherwise a
-            // compute read may observe a partially written irradiance or
-            // distance tile and manifests as grid-aligned light patches.
-            VkMemoryBarrier atlasToNextBatchBarrier{};
-            atlasToNextBatchBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            atlasToNextBatchBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            atlasToNextBatchBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            commandBuffer->PipelineBarrier(
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                { atlasToNextBatchBarrier });
+            VANS_GPU_SCOPE_LANE(nativeCommandBuffer, GIProfileScope(GICostStage::ProbeAtlas), queueLane);
+            commandBuffer->DispatchComputeIndirect(*atlas,region.workBuffer.GetNativeBuffer(),offsetof(GIProbeWorkHeader,probeCommand),
+                { m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex] },
+                &region.constants, sizeof(region.constants));
         }
-
+    }
+    // 包括图集读取 ProbeState 的 WAR；不能只把每个区域的状态写提到它自己的图集之后。
+    finishProbeCompute(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    for (uint32_t regionIndex : activeRegions)
+    {
+        GIRegionRuntime& region = m_State->m_GIRegions[regionIndex];
+        auto* state = m_State->world && region.resolved.worldOnly ?
+            &m_State->world->State() : m_State->m_GIProbeStateShader;
         if (state != nullptr)
         {
+            // 一个工作组归约一个 probe 的完整球面；不再由一个线程串行扫描全部方向。
             BindGIProbeStateData(regionIndex);
             commandBuffer->EnsureComputeShader(*state, { m_State->m_GIProbeStateSetLayout });
-			{
-				VANS_GPU_SCOPE_LANE(nativeCommandBuffer, GIProfileScope(GICostStage::ProbeState), queueLane);
-				commandBuffer->DispatchCompute(
-					*state,
-					probeGroups.x,
-					probeGroups.y,
-					probeGroups.z,
-					{ m_State->m_GIProbeStateDescriptorSets[regionIndex] },
-					&region.constants,
-					sizeof(region.constants));
-			}
-
-            // Relocation and publication are consumed by the following
-            // ray-tracing dispatch.  Do not rely on submission ordering for a
-            // shader-write -> ray-tracing-read hazard.
-            VkMemoryBarrier stateToTraceBarrier{};
-            stateToTraceBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            stateToTraceBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            stateToTraceBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            commandBuffer->PipelineBarrier(
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | (m_State->world ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0),
-                { stateToTraceBarrier });
-        }
-
-        ++region.giUpdateFrameIndex;
-
-    }
-
-    {
-        VkMemoryBarrier toCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        toCopy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        toCopy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {toCopy});
-        for (auto& region : m_State->m_GIRegions)
-        {
-            if (region.work.entries.empty()) continue;
-            commandBuffer->CopyBuffer(region.feedbackBuffer.GetNativeBuffer(),
-                region.feedbackReadback.GetNativeBuffer(), 0u, 0u, region.work.entries.size() * sizeof(GIProbeFeedback));
-            m_State->m_RecordedGIFrameWork.feedbackReadbackBytes += region.work.entries.size() * sizeof(GIProbeFeedback);
-            // 诊断每 128 次区域更新取样一次；正常运行无分配、无全表回读。
-            if (m_State->m_GIStateAuditEnabled && region.giUpdateFrameIndex % 128u == 0u)
             {
-                commandBuffer->CopyBuffer(region.probeStateBuffer.GetNativeBuffer(), region.stateAuditReadback.GetNativeBuffer(),
-                    0u, 0u, VkDeviceSize(region.physicalProbeCount) * 48u);
-                m_State->m_RecordedGIFrameWork.diagnosticReadbackBytes += VkDeviceSize(region.physicalProbeCount) * 48u;
-                region.stateAuditFrame = region.giUpdateFrameIndex;
-                region.stateAuditPending = true;
+                VANS_GPU_SCOPE_LANE(nativeCommandBuffer, GIProfileScope(GICostStage::ProbeState), queueLane);
+                commandBuffer->DispatchComputeIndirect(*state,region.workBuffer.GetNativeBuffer(),offsetof(GIProbeWorkHeader,probeCommand),
+                    { m_State->m_GIProbeStateDescriptorSets[regionIndex] },
+                    &region.constants, sizeof(region.constants));
             }
         }
-        VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, {toHost});
+        ++region.giUpdateFrameIndex;
     }
+    finishProbeCompute(VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+        (m_State->world ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0),
+        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+    RecordProbeQueueRetirement(*commandBuffer);
 
 	DispatchGIRTPreview(commandBuffer, materialManager);
 
@@ -1502,7 +1625,93 @@ void VansGraphics::VansRayTracing::UpdateGIProbe(
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         { atlasPublishBarrier });
+    PublishGISamplingState(device, *commandBuffer);
     m_State->m_GIFrameWorkComplete = true;
+}
+
+void VansGraphics::VansRayTracing::PublishGISamplingState(
+    VansVKDevice* device, VansVKCommandBuffer& command)
+{
+    const auto& layout = m_State->m_ProbeLayoutBuffer;
+    if (!layout.GetNativeBuffer()) return;
+    if (layout.GetBufferSize() != m_State->m_SamplingProbeLayoutBuffer.GetBufferSize())
+        throw std::runtime_error("GI sampling layout capacity mismatch");
+    VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(), "GI Sampling Publication",
+        device && device->IsAsyncComputeEnabled() ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics);
+    for (const auto& region : m_State->m_GIRegions)
+    {
+        if (region.probeStateBuffer.GetBufferSize() != region.samplingProbeStateBuffer.GetBufferSize())
+            throw std::runtime_error("GI sampling state capacity mismatch");
+    }
+    VkMemoryBarrier toCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    toCopy.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    toCopy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, {toCopy});
+    if(m_State->m_FullSamplingPublication)
+        command.CopyBuffer(layout.GetNativeBuffer(),m_State->m_SamplingProbeLayoutBuffer.GetNativeBuffer(),0,0,layout.GetBufferSize());
+    else if(m_State->m_LayoutParametersChanged)
+    {
+        const VkDeviceSize offset=VansGIProbeAtlasResidency::HeaderWords*sizeof(glm::uvec4),bytes=m_State->m_GIRegions.size()*5u*sizeof(glm::uvec4);
+        command.CopyBuffer(layout.GetNativeBuffer(),m_State->m_SamplingProbeLayoutBuffer.GetNativeBuffer(),offset,offset,bytes);
+        if(m_State->m_ScrollDataOffset)
+        {
+            const VkDeviceSize scroll=VkDeviceSize(m_State->m_ScrollDataOffset)*sizeof(glm::uvec4);
+            command.CopyBuffer(layout.GetNativeBuffer(),m_State->m_SamplingProbeLayoutBuffer.GetNativeBuffer(),scroll,scroll,
+                m_State->m_GIRegions.size()*2u*sizeof(glm::uvec4));
+        }
+    }
+    if(m_State->m_ResidencyChanged && !m_State->m_FullSamplingPublication)
+    {
+        const VkDeviceSize offset=VkDeviceSize(m_State->m_ResidencyDataOffset)*sizeof(glm::uvec4);
+        command.CopyBuffer(layout.GetNativeBuffer(),m_State->m_SamplingProbeLayoutBuffer.GetNativeBuffer(),offset,offset,
+            VkDeviceSize(m_State->m_ResidencyDataWords)*sizeof(glm::uvec4));
+    }
+    m_State->m_ResidencyChanged=false;
+    for(auto& region:m_State->m_GIRegions)
+    {
+        region.fullHistoryCopy=true;
+        auto copies=ProbeStateCopies(region.samplingStateChanges);
+        if(region.fullHistoryCopy)
+        {
+            command.CopyBuffer(region.probeStateBuffer.GetNativeBuffer(),region.samplingProbeStateBuffer.GetNativeBuffer(),
+                0,0,region.probeStateBuffer.GetBufferSize());
+            region.fullHistoryCopy=true;
+        }
+        else command.CopyBufferRegions(region.probeStateBuffer.GetNativeBuffer(),region.samplingProbeStateBuffer.GetNativeBuffer(),copies);
+        if(!region.fullHistoryCopy)
+        {
+            auto& history=region.historyStateChanges;
+            history.insert(history.end(),region.samplingStateChanges.begin(),region.samplingStateChanges.end());
+            std::sort(history.begin(),history.end());history.erase(std::unique(history.begin(),history.end()),history.end());
+        }
+        region.samplingStateChanges.clear();
+    }
+    m_State->m_FullSamplingPublication=false; m_State->m_LayoutParametersChanged=false;
+    VkMemoryBarrier publish{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    publish.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    publish.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, {publish});
+}
+
+void VansGraphics::VansRayTracing::DispatchProbeGeometryCache(VansVKCommandBuffer& command, VansScene& scene, uint32_t index, bool commit)
+{
+    auto& region=m_State->m_GIRegions.at(index);
+    if(region.workCapacity==0u)return;
+    BindGIPointLightData(index);
+    const bool world=m_State->world && region.resolved.worldOnly;
+    auto& shader=world?m_State->world->Geometry():*m_State->m_ProbeGeometryShader;
+    std::vector<VkDescriptorSetLayout> layouts{scene.GetGlobalDescriptorSetLayout(),m_State->m_GISamplePositionLightSetLayout};
+    std::vector<VkDescriptorSet> sets{scene.GetGlobalDescriptorSet(),m_State->m_GISamplePositionLightDescriptorSets[index]};
+    if(world){layouts.push_back(m_State->world->Layout());sets.push_back(m_State->world->Descriptor());}
+    command.EnsureComputeShader(shader,layouts);
+    auto parameters=region.constants;parameters.traceParams.w=commit?1.0f:0.0f;
+    if(commit)
+        command.DispatchComputeIndirect(shader,region.workBuffer.GetNativeBuffer(),offsetof(GIProbeWorkHeader,commitCommand),
+            sets,&parameters,sizeof(parameters));
+    else command.DispatchComputeIndirect(shader,region.workBuffer.GetNativeBuffer(),offsetof(GIProbeWorkHeader,probeCommand),
+        sets,&parameters,sizeof(parameters));
 }
 
 void VansGraphics::VansRayTracing::BindGIPointLightData(uint32_t regionIndex)
@@ -1534,18 +1743,18 @@ void VansGraphics::VansRayTracing::BindGIPointLightData(uint32_t regionIndex)
         GIPL_BINDING_HIT_POSITION,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitPositionResult.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitPositionResult.GetNativeBuffer(),
             0,
-            region.hitPositionResult.GetBufferSize()
+            m_State->m_ProbeScratch.hitPositionResult.GetBufferSize()
         }});
     descManager->WriteBufferDescriptor(
         descriptorSet,
         GIPL_BINDING_HIT_NORMAL,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitNormalResult.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitNormalResult.GetNativeBuffer(),
             0,
-            region.hitNormalResult.GetBufferSize()
+            m_State->m_ProbeScratch.hitNormalResult.GetBufferSize()
         }});
 
     descManager->WriteBufferDescriptor(
@@ -1553,18 +1762,18 @@ void VansGraphics::VansRayTracing::BindGIPointLightData(uint32_t regionIndex)
         GIPL_BINDING_RADIANCE,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitRadianceBuffer.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitRadianceBuffer.GetNativeBuffer(),
             0,
-            region.hitRadianceBuffer.GetBufferSize()
+            m_State->m_ProbeScratch.hitRadianceBuffer.GetBufferSize()
         }});
 		descManager->WriteBufferDescriptor(
 			descriptorSet,
 			GIPL_BINDING_EMISSION,
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			{{
-				region.hitEmissionResult.GetNativeBuffer(),
+				m_State->m_ProbeScratch.hitEmissionResult.GetNativeBuffer(),
 				0,
-				region.hitEmissionResult.GetBufferSize()
+				m_State->m_ProbeScratch.hitEmissionResult.GetBufferSize()
 			}});
 
     descManager->WriteBufferDescriptor(
@@ -1572,9 +1781,9 @@ void VansGraphics::VansRayTracing::BindGIPointLightData(uint32_t regionIndex)
         GIPL_BINDING_PBR_DATA,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitAlbedoRoughnessResult.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitAlbedoRoughnessResult.GetNativeBuffer(),
             0,
-            region.hitAlbedoRoughnessResult.GetBufferSize()
+            m_State->m_ProbeScratch.hitAlbedoRoughnessResult.GetBufferSize()
         }});
 
     auto& rectImage = manager->m_RectLightEmissiveArray->GetImage();
@@ -1610,22 +1819,34 @@ void VansGraphics::VansRayTracing::BindGIPointLightData(uint32_t regionIndex)
         GIPL_BINDING_PUNCTUAL_SHADOW,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		VansRenderPassManager::GetInstance()->GetPunctualShadowDescriptorInfos());
-    std::vector<VkDescriptorImageInfo> visibilityInfos, irradianceInfos;
+    std::vector<VkDescriptorImageInfo> visibilityInfos, irradianceInfos, radianceInfos;
     std::vector<VkDescriptorBufferInfo> stateInfos;
     for (uint32_t index = 0; index < kGIMaximumRegionCount; ++index)
     {
         const auto& source = m_State->m_GIRegions[index < m_State->m_GIRegions.size() ? index : 0u];
         visibilityInfos.push_back({source.visibilityAtlas->GetImage().GetSampler(), source.visibilityAtlas->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
         irradianceInfos.push_back({source.irradianceAtlas->GetImage().GetSampler(), source.irradianceAtlas->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
+        radianceInfos.push_back({source.radianceAtlas->GetImage().GetSampler(), source.radianceAtlas->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
         stateInfos.push_back({source.probeStateBuffer.GetNativeBuffer(), 0, source.probeStateBuffer.GetBufferSize()});
     }
     descManager->WriteImageDescriptor(descriptorSet, GIPL_BINDING_GI_VISIBILITY, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, visibilityInfos);
     descManager->WriteImageDescriptor(descriptorSet, GIPL_BINDING_IRRADIANCE_ATLAS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, irradianceInfos);
+    descManager->WriteImageDescriptor(descriptorSet, GIPL_BINDING_RADIANCE_ATLAS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, radianceInfos);
     descManager->WriteBufferDescriptor(descriptorSet, GIPL_BINDING_PROBE_STATE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stateInfos);
     descManager->WriteBufferDescriptor(descriptorSet, 14u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{ region.workBuffer.GetNativeBuffer(), 0, region.workBuffer.GetBufferSize() }});
     descManager->WriteBufferDescriptor(descriptorSet, 15u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{ m_State->m_ProbeLayoutBuffer.GetNativeBuffer(), 0, m_State->m_ProbeLayoutBuffer.GetBufferSize() }});
+    uint32_t geometryBinding=19u;
+    for(const auto* buffer:{&region.geometryIdentities,&region.geometryHitCache,&region.geometryMaterialCache,&region.geometryScatterCache})
+        descManager->WriteBufferDescriptor(descriptorSet,geometryBinding++,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            {{buffer->GetNativeBuffer(),0,buffer->GetBufferSize()}});
+    descManager->WriteBufferDescriptor(descriptorSet,23u,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        {{m_State->m_ProbeAdmission.GetNativeBuffer(),0,m_State->m_ProbeAdmission.GetBufferSize()}});
+    descManager->WriteBufferDescriptor(descriptorSet, GIPL_BINDING_LIGHTING_META, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        {{ region.lightingWorkMetadata.GetNativeBuffer(), 0, region.lightingWorkMetadata.GetBufferSize() }});
+    descManager->WriteBufferDescriptor(descriptorSet, GIPL_BINDING_LIGHTING_ORDER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        {{ m_State->m_ProbeScratch.lightingWorkOrder.GetNativeBuffer(), 0, m_State->m_ProbeScratch.lightingWorkOrder.GetBufferSize() }});
     descManager->CommitDescriptorUpdates();
     region.giPointLightDescriptorSetIsDirty = false;
 }
@@ -1657,9 +1878,9 @@ void VansGraphics::VansRayTracing::BindGIVisibilityData(VansMaterialManager* mat
         GI_VISIBILITY_BINDING_HIT_POSITION,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitPositionResult.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitPositionResult.GetNativeBuffer(),
             0,
-            region.hitPositionResult.GetBufferSize()
+            m_State->m_ProbeScratch.hitPositionResult.GetBufferSize()
         }});
     descManager->WriteImageDescriptor(
         m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex],
@@ -1675,9 +1896,9 @@ void VansGraphics::VansRayTracing::BindGIVisibilityData(VansMaterialManager* mat
         GI_VISIBILITY_BINDING_RADIANCE,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitRadianceBuffer.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitRadianceBuffer.GetNativeBuffer(),
             0,
-            region.hitRadianceBuffer.GetBufferSize()
+            m_State->m_ProbeScratch.hitRadianceBuffer.GetBufferSize()
         }});
     descManager->WriteImageDescriptor(
         m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex],
@@ -1693,6 +1914,8 @@ void VansGraphics::VansRayTracing::BindGIVisibilityData(VansMaterialManager* mat
         GI_VISIBILITY_BINDING_PROBE_STATE,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{ region.probeStateBuffer.GetNativeBuffer(), 0, region.probeStateBuffer.GetBufferSize() }});
+    descManager->WriteImageDescriptor(m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex], GI_VISIBILITY_BINDING_RADIANCE_ATLAS,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {{VK_NULL_HANDLE, region.radianceAtlas->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL}});
     descManager->WriteBufferDescriptor(m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex], GI_VISIBILITY_BINDING_WORK, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{ region.workBuffer.GetNativeBuffer(), 0, region.workBuffer.GetBufferSize() }});
     descManager->WriteBufferDescriptor(m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex], GI_VISIBILITY_BINDING_LAYOUT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1700,8 +1923,6 @@ void VansGraphics::VansRayTracing::BindGIVisibilityData(VansMaterialManager* mat
     if (m_State->world && region.resolved.worldOnly)
     {
         const auto& scatter = m_State->world->ScatterBuffer();
-        descManager->WriteBufferDescriptor(m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex], GI_VISIBILITY_BINDING_RADIANCE_HISTORY,
-            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{region.irradianceHistoryBuffer.GetNativeBuffer(), 0, region.irradianceHistoryBuffer.GetBufferSize()}});
         descManager->WriteBufferDescriptor(m_State->m_GIVisibilityUpdateDescriptorSets[regionIndex], GI_VISIBILITY_BINDING_SCATTER,
             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{scatter.GetNativeBuffer(), 0, scatter.GetBufferSize()}});
     }
@@ -1720,18 +1941,18 @@ void VansGraphics::VansRayTracing::BindGIProbeStateData(uint32_t regionIndex)
     auto* descManager = VansVKDescriptorManager::GetInstance();
     const VkDescriptorSet descriptorSet = m_State->m_GIProbeStateDescriptorSets[regionIndex];
     descManager->BeginDescriptorUpdate();
-    const auto writeBuffer = [descManager, descriptorSet](uint32_t binding, VansVKBuffer& buffer)
+    const auto writeBuffer = [descManager, descriptorSet](uint32_t binding, const VansVKBuffer& buffer)
     {
         descManager->WriteBufferDescriptor(descriptorSet, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             {{ buffer.GetNativeBuffer(), 0, buffer.GetBufferSize() }});
     };
-    writeBuffer(0u, region.hitPositionResult);
-    writeBuffer(1u, region.hitNormalResult);
-    writeBuffer(2u, region.probeStateBuffer);
+    writeBuffer(0u, m_State->m_ProbeScratch.hitPositionResult);
+    writeBuffer(1u, m_State->m_ProbeScratch.hitNormalResult);
+    writeBuffer(2u, *GetGIRegionWorkingProbeStateBuffer(regionIndex));
     writeBuffer(3u, region.workBuffer);
-    writeBuffer(4u, m_State->m_ProbeLayoutBuffer);
+    writeBuffer(4u, GetGIWorkingProbeLayoutBuffer());
     writeBuffer(5u, region.feedbackBuffer);
-    writeBuffer(6u, region.hitRadianceBuffer);
+    writeBuffer(6u, m_State->m_ProbeScratch.hitRadianceBuffer);
     descManager->CommitDescriptorUpdates();
     region.giProbeStateDescriptorSetIsDirty = false;
 }
@@ -1776,10 +1997,10 @@ void VansGraphics::VansRayTracing::BindGIRTPreviewData(VansMaterialManager* mate
 			{{ texture->GetImage().GetSampler(), texture->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
 	};
 
-    writeWholeBuffer(GI_RT_PREVIEW_BINDING_HIT_POSITION, previewRegion->hitPositionResult);
-    writeWholeBuffer(GI_RT_PREVIEW_BINDING_HIT_NORMAL, previewRegion->hitNormalResult);
-    writeWholeBuffer(GI_RT_PREVIEW_BINDING_HIT_PBR, previewRegion->hitAlbedoRoughnessResult);
-    writeWholeBuffer(GI_RT_PREVIEW_BINDING_DIRECT_LIGHT, previewRegion->hitRadianceBuffer);
+    writeWholeBuffer(GI_RT_PREVIEW_BINDING_HIT_POSITION, m_State->m_ProbeScratch.hitPositionResult);
+    writeWholeBuffer(GI_RT_PREVIEW_BINDING_HIT_NORMAL, m_State->m_ProbeScratch.hitNormalResult);
+    writeWholeBuffer(GI_RT_PREVIEW_BINDING_HIT_PBR, m_State->m_ProbeScratch.hitAlbedoRoughnessResult);
+    writeWholeBuffer(GI_RT_PREVIEW_BINDING_DIRECT_LIGHT, m_State->m_ProbeScratch.hitRadianceBuffer);
 	writeStorageImage(GI_RT_PREVIEW_BINDING_RAY_SUMMARY, previewRegion->rayTracingResult);
 	writeSampledImage(GI_RT_PREVIEW_BINDING_SH_R, irradianceAtlas);
 	writeSampledImage(GI_RT_PREVIEW_BINDING_SH_G, visibilityAtlas);
@@ -1831,6 +2052,7 @@ void VansGraphics::VansRayTracing::DispatchGIRTPreview(
     std::vector<VkDescriptorSetLayout> layouts{m_State->m_GIRTPreviewSetLayout};
     if(worldPreview)layouts.push_back(m_State->world->Layout());
     commandBuffer->EnsureComputeShader(*shader,layouts);
+    m_State->m_GIRTPreviewRecorded = true;
     for (uint32_t mode = 0u; mode < GIRTPreviewModeCount; ++mode)
     {
         std::vector<VkDescriptorSet> sets{m_State->m_GIRTPreviewDescriptorSets[mode]};
@@ -1927,8 +2149,99 @@ bool VansGraphics::VansRayTracing::PrepareClothMaterialUpdates(const VansRenderM
 
 void VansGraphics::VansRayTracing::InvalidateClothTextureDescriptors()
 {
-    for (auto& region : m_State->m_GIRegions) region.rayTracingDescriptorSetIsDirty = true;
+    for (auto& region : m_State->m_GIRegions) region.rayTracingDescriptorSetIsDirty.fill(true);
     m_State->m_ClothLightingChanged = true;
+}
+
+void VansGraphics::VansRayTracing::AppendFrameResources(VansFrameSubmitNode& node,
+    VkPipelineStageFlags stages, VansGIFrameAccess mode) const
+{
+    const bool trace = mode == VansGIFrameAccess::Trace || mode == VansGIFrameAccess::Combined;
+    const bool update = mode == VansGIFrameAccess::ProbeUpdate || mode == VansGIFrameAccess::Combined;
+    const bool receiver = mode == VansGIFrameAccess::Receiver || mode == VansGIFrameAccess::Combined;
+    const auto buffer = [&](const std::string& name, const VansVKBuffer& value, bool write, bool transfer = false, bool host = false, bool indirect = false)
+    {
+        if (!value.GetNativeBuffer()) return;
+        VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT | (write ? VK_ACCESS_SHADER_WRITE_BIT : 0u);
+        if (transfer) access |= VK_ACCESS_TRANSFER_READ_BIT | (write ? VK_ACCESS_TRANSFER_WRITE_BIT : 0u);
+        if (host) access = VK_ACCESS_TRANSFER_WRITE_BIT;
+        if (indirect) access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        node.resources.push_back({name, stages | (indirect ? VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT : 0u), access, VK_IMAGE_LAYOUT_UNDEFINED, false, write,
+            true, host, VansPhysicalResourceIdentity::ForBuffer(value.GetNativeBuffer())});
+    };
+    const auto image = [&](const std::string& name, VansTexture* value, bool write)
+    {
+        if (!value || !value->GetImage().GetImage()) return;
+        node.resources.push_back({name, stages,
+            VK_ACCESS_SHADER_READ_BIT | (write ? VK_ACCESS_SHADER_WRITE_BIT : 0u),
+            VK_IMAGE_LAYOUT_GENERAL, true, write, true, false,
+            VansPhysicalResourceIdentity::ForImage(value->GetImage().GetImage())});
+    };
+    // Trace 的失效清除可修改状态与布局；消费者只能读取已发布版本。
+    const auto info = [](const VansVKBuffer& value)
+    { return VkDescriptorBufferInfo{value.GetNativeBuffer(), 0, value.GetBufferSize()}; };
+    VansGIFrameSubmission::AppendProbeLayoutAccess(node, mode, stages,
+        info(m_State->m_ProbeLayoutBuffer), info(m_State->m_SamplingProbeLayoutBuffer));
+    if(trace)buffer("GIProbeAdmission",m_State->m_ProbeAdmission,true,true);
+    if(trace||update)
+    {
+        buffer("GIQueueInput",m_State->m_QueueInput,trace,trace);
+        buffer("GIQueueStorage",m_State->m_QueueStorage,trace,trace);
+        buffer("GIQueueStats",m_State->m_QueueStats,true,true);
+        if(update && !m_State->m_QueueReadbacks.empty())
+            buffer("GIQueueStatsReadback",m_State->m_QueueReadbacks[m_State->m_QueueSlot].buffer,true,true,true);
+    }
+    if(trace||update)
+    {
+        buffer("GIHitDistance",m_State->m_ProbeScratch.hitPositionResult,trace);
+        buffer("GIHitNormal",m_State->m_ProbeScratch.hitNormalResult,trace);
+        buffer("GIHitMaterial",m_State->m_ProbeScratch.hitAlbedoRoughnessResult,trace);
+        buffer("GIHitEmission",m_State->m_ProbeScratch.hitEmissionResult,trace);
+        buffer("GIHitRadiance",m_State->m_ProbeScratch.hitRadianceBuffer,true);
+    }
+    if(update)buffer("GILightingOrder",m_State->m_ProbeScratch.lightingWorkOrder,true);
+
+    if (trace || receiver)
+    {
+        buffer("GITraceGeometry", m_State->m_TraceGeometryData, false);
+        buffer("GIInstanceGeometry", m_State->m_BLASInstanceBuffer, false);
+        buffer("GIInstanceMaterials", m_State->m_TLASInstanceMaterialBuffer, trace, trace);
+    }
+    for (size_t index = 0; index < m_State->m_GIRegions.size(); ++index)
+    {
+        const auto& region = m_State->m_GIRegions[index];
+        const auto suffix = std::to_string(index);
+        VansGIFrameSubmission::AppendProbeStateAccess(node, mode, stages, suffix,
+            info(region.probeStateBuffer), info(region.samplingProbeStateBuffer), info(region.previousProbeStateBuffer));
+        if (!trace || update)
+        {
+            image("GIRegionIrradiance" + suffix, region.irradianceAtlas, update);
+            image("GIRegionVisibility" + suffix, region.visibilityAtlas, update);
+            image("GIRegionRadiance" + suffix, region.radianceAtlas, update);
+        }
+        if (trace || update)
+        {
+            buffer("GIRegionWork" + suffix, region.workBuffer, trace, trace, false, true);
+            buffer("GIQueueControl"+suffix,region.queueControl,true,trace);
+            buffer("GIGeometryIdentity"+suffix,region.geometryIdentities,trace);
+            buffer("GIGeometryHitCache"+suffix,region.geometryHitCache,trace);
+            buffer("GIGeometryMaterialCache"+suffix,region.geometryMaterialCache,trace);
+            buffer("GIGeometryScatterCache"+suffix,region.geometryScatterCache,trace);
+            image("GIRaySummary" + suffix, region.rayTracingResult, trace);
+        }
+        if (update)
+        {
+            buffer("GILightingMetadata" + suffix, region.lightingWorkMetadata, true, true);
+            buffer("GIProbeFeedback" + suffix, region.feedbackBuffer, true, true);
+
+        }
+    }
+    if (update && m_State->m_GIRTPreviewRecorded)
+        for (size_t index = 0; index < m_State->m_GIRTPreviewTextures.size(); ++index)
+            image("GIPreview" + std::to_string(index), m_State->m_GIRTPreviewTextures[index], true);
+    if (m_State->world && (trace || update || receiver))
+        m_State->world->AppendFrameResources(node, stages, trace ? VansGIWorldFrameAccess::Trace :
+            update ? VansGIWorldFrameAccess::Lighting : VansGIWorldFrameAccess::Sample);
 }
 
 void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, VansVKCommandBuffer* commandBuffer, VansScene* scene)
@@ -1938,11 +2251,13 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
         return;
     }
 
+    const auto queueLane = device->IsAsyncComputeEnabled()
+        ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics;
     VansVKRayTracingPipeline* vansPipeline = m_State->hasHardwareGeometry ?
         m_State->m_VansRayTracingShader->GetRayTracingPipeline(device, { m_State->m_RayTracingSetLayout }) : nullptr;
     static_assert(VansGIProbeFrameWork{}.regions.size()==kGIMaximumRegionCount);
     auto& recorded=m_State->m_RecordedGIFrameWork;
-    recorded={};m_State->m_GIFrameWorkComplete=false;
+    recorded={};m_State->m_GIFrameWorkComplete=false;m_State->m_GIRTPreviewRecorded=false;
     recorded.renderFrameNumber=device->GetFrameRecordingSerial();
     recorded.profilerFrameIndex=Vans::VansGpuProfiler::Get().GetRecordingFrameIndex();
     recorded.regionCount=uint32_t(m_State->m_GIRegions.size());
@@ -1968,6 +2283,11 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
     workToTransfer.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     workToTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {workToTransfer});
+    const std::array<glm::uvec4,2> admission{{
+        {m_State->settings.placement.maxRaysPerFrame,GI_PROBE_LIGHTING_TEXELS_PER_FRAME,
+            m_State->settings.placement.maxProbeUpdatesPerFrame,0u},glm::uvec4(0u)}};
+    commandBuffer->UpdateBuffer(m_State->m_ProbeAdmission.GetNativeBuffer(),0,sizeof(admission),admission.data());
+    recorded.probeUploadBytes+=sizeof(admission);
     // 每个布料实例 32 B，随现有 GI 命令提交；重复记录使丢帧/丢弃提交不产生失效状态。
     for (const auto& update : m_State->m_ClothInstanceUpdates)
     {
@@ -1975,18 +2295,25 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
             VkDeviceSize(update.instanceIndex) * sizeof(GIInstanceMaterialGPU), sizeof(update.material), &update.material);
         recorded.probeUploadBytes+=sizeof(update.material);
     }
-    if(m_State->world)
+    if(!m_State->m_PendingResidencyData.empty())
     {
-        std::array<uint32_t,kGIMaximumRegionCount> rayCounts{};
-        for(size_t i=0;i<m_State->m_GIRegions.size();++i)
-            if(m_State->m_GIRegions[i].resolved.worldOnly)rayCounts[i]=uint32_t(m_State->m_GIRegions[i].work.RayCount());
-        recorded.probeUploadBytes+=m_State->world->RecordScatterRanges(*commandBuffer,rayCounts);
+        const auto& data=m_State->m_PendingResidencyData;
+        // vkCmdUpdateBuffer 最大 64 KiB；大型布局按块上传页表。
+        for(size_t first=0;first<data.size();first+=4096u)
+        {
+            const auto words=std::min(size_t(4096),data.size()-first);
+            commandBuffer->UpdateBuffer(m_State->m_ProbeLayoutBuffer.GetNativeBuffer(),
+                (m_State->m_ResidencyDataOffset+first)*sizeof(glm::uvec4),words*sizeof(glm::uvec4),data.data()+first);
+        }
+        recorded.probeUploadBytes+=data.size()*sizeof(glm::uvec4);m_State->m_ResidencyChanged=true;
+        m_State->m_PendingResidencyData.clear();
     }
     if (!m_State->m_PendingLayoutRegionData.empty())
     {
-        commandBuffer->UpdateBuffer(m_State->m_ProbeLayoutBuffer.GetNativeBuffer(), 4u * sizeof(glm::uvec4),
+        commandBuffer->UpdateBuffer(m_State->m_ProbeLayoutBuffer.GetNativeBuffer(), VansGIProbeAtlasResidency::HeaderWords * sizeof(glm::uvec4),
             m_State->m_PendingLayoutRegionData.size() * sizeof(glm::uvec4), m_State->m_PendingLayoutRegionData.data());
         recorded.probeUploadBytes+=m_State->m_PendingLayoutRegionData.size()*sizeof(glm::uvec4);
+        m_State->m_LayoutParametersChanged=true;
         m_State->m_PendingLayoutRegionData.clear();
     }
     if (!m_State->m_PendingScrollData.empty())
@@ -1994,41 +2321,37 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
         commandBuffer->UpdateBuffer(m_State->m_ProbeLayoutBuffer.GetNativeBuffer(), m_State->m_ScrollDataOffset * sizeof(glm::uvec4),
             m_State->m_PendingScrollData.size() * sizeof(glm::uvec4), m_State->m_PendingScrollData.data());
         recorded.probeUploadBytes+=m_State->m_PendingScrollData.size()*sizeof(glm::uvec4);
+        m_State->m_LayoutParametersChanged=true;
         m_State->m_PendingScrollData.clear();
     }
-    for (auto& region : m_State->m_GIRegions)
-    {
-        const glm::uvec4 header = {uint32_t(region.work.entries.size()), region.work.raysPerProbeUpdate,
-            uint32_t(&region - m_State->m_GIRegions.data()), IsAdaptiveGIRegion(region.resolved) ? 1u : 0u};
-        auto& regionWork=recorded.regions[header.z];
-        regionWork.stableId=region.resolved.stableId;regionWork.physicalProbes=region.physicalProbeCount;
-        regionWork.prewarmUpdates=region.work.prewarmUpdates;
-        commandBuffer->UpdateBuffer(region.workBuffer.GetNativeBuffer(), 0u, sizeof(header), &header);
-        recorded.probeUploadBytes+=sizeof(header)+region.work.entries.size()*sizeof(GIProbeWorkEntry);
-        if (!region.work.entries.empty()) commandBuffer->UpdateBuffer(region.workBuffer.GetNativeBuffer(), sizeof(header),
-            region.work.entries.size() * sizeof(GIProbeWorkEntry), region.work.entries.data());
-    }
+    for(uint32_t index=0;index<m_State->m_GIRegions.size();++index)
+    {auto& work=recorded.regions[index];const auto& region=m_State->m_GIRegions[index];
+        work.stableId=region.resolved.stableId;work.physicalProbes=region.physicalProbeCount;}
+    RecordProbeQueue(*commandBuffer);
+    recorded.probeUploadBytes+=m_State->m_QueueInputData.size();
     VkMemoryBarrier workToRead{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     workToRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    workToRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    workToRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {workToRead});
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, {workToRead});
+    for(uint32_t index=0;index<m_State->m_GIRegions.size();++index)DispatchProbeGeometryCache(*commandBuffer,*scene,index,false);
+    VkMemoryBarrier geometryPrepared{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    geometryPrepared.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+    geometryPrepared.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,{geometryPrepared});
     for (uint32_t regionIndex = 0; regionIndex < m_State->m_GIRegions.size(); ++regionIndex)
     {
         GIRegionRuntime& region = m_State->m_GIRegions[regionIndex];
-        const auto& work = region.work;
-        if (work.entries.empty() || !work.raysPerProbeUpdate)
-            continue;
-        auto& regionWork=recorded.regions[regionIndex];regionWork.primaryRays=work.RayCount();
+        if(region.workCapacity==0u)continue;
         if(vansPipeline)
         {
-        regionWork.hardwareRays=work.RayCount();
         BindRayTracingData(device, scene, regionIndex);
 
         commandBuffer->BindRayTracingDescriptorSets(
             *vansPipeline,
             0,
-            { m_State->m_RayTracingDescriptorSets[regionIndex] });
+            { m_State->m_RayTracingDescriptorSets[device->GetFrameResourceSlot()*m_State->m_GIRegions.size()+regionIndex] });
         commandBuffer->UpdateRayTracingPushConstants(
             *vansPipeline,
             VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
@@ -2037,9 +2360,15 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
             m_State->m_VansRayTracingShader->GetPushConstantSize(),
             &region.constants);
 
-        commandBuffer->TraceRays(
-            *vansPipeline,
-            uint32_t(work.RayCount()), 1u, 1u);
+        {
+            // 混合几何追踪分开计时；原父范围仍包含上传与屏障，不能重复累加。
+            VANS_GPU_SCOPE_LANE(commandBuffer->GetVKCommandBuffer(), GIProfileScope(GICostStage::ProbeHardwareTrace), queueLane);
+            if(device->SupportsIndirectRayTracing())
+                commandBuffer->TraceRaysIndirect(*vansPipeline,region.workBuffer.GetDeviceAddress(device->GetLogicDevice())+
+                    offsetof(GIProbeWorkHeader,traceCommand));
+            else
+                commandBuffer->TraceRays(*vansPipeline,region.workCapacity*region.directionStride,1u,1u);
+        }
 
         // Barrier: RT shader writes hit buffers before GI point-light compute reads them.
         {
@@ -2056,19 +2385,25 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
         }
         if(m_State->world && region.resolved.worldOnly)
         {
-            regionWork.worldRays=work.RayCount();
             BindGIPointLightData(regionIndex);
             auto& shader=m_State->world->Trace();
             commandBuffer->EnsureComputeShader(shader,{scene->GetGlobalDescriptorSetLayout(),m_State->m_GISamplePositionLightSetLayout,m_State->world->Layout()});
-            uint32_t groups=CeilDivide(uint32_t(work.RayCount()),64u);
-            commandBuffer->DispatchCompute(shader,std::min(groups,m_State->m_MaxComputeGroupsX),CeilDivide(groups,m_State->m_MaxComputeGroupsX),1,
-                {scene->GetGlobalDescriptorSet(),m_State->m_GISamplePositionLightDescriptorSets[regionIndex],m_State->world->Descriptor()},
-                &region.constants,sizeof(region.constants));
+            {
+                VANS_GPU_SCOPE_LANE(commandBuffer->GetVKCommandBuffer(), GIProfileScope(GICostStage::ProbeWorldTrace), queueLane);
+                commandBuffer->DispatchComputeIndirect(shader,region.workBuffer.GetNativeBuffer(),offsetof(GIProbeWorkHeader,worldCommand),
+                    {scene->GetGlobalDescriptorSet(),m_State->m_GISamplePositionLightDescriptorSets[regionIndex],m_State->world->Descriptor()},
+                    &region.constants,sizeof(region.constants));
+            }
             VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
             commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{ready});
         }
 
     }
+    for(uint32_t index=0;index<m_State->m_GIRegions.size();++index)DispatchProbeGeometryCache(*commandBuffer,*scene,index,true);
+    VkMemoryBarrier geometryCommitted{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    geometryCommitted.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+    geometryCommitted.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+    commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{geometryCommitted});
 }
 
 void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* device, int blasMeshCount)
@@ -2220,10 +2555,10 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
         },
         m_State->m_RayTracingSetLayout,
         m_State->m_RayTracingDescriptorSets,
-        static_cast<uint32_t>(std::max<size_t>(m_State->m_GIRegions.size(), 1u))), "Failed to allocate GI descriptors");
+        static_cast<uint32_t>(std::max<size_t>(m_State->m_GIRegions.size(), 1u))*VansCommandRecordingConfig::MaximumFramesInFlight), "Failed to allocate GI descriptors");
     
     for (GIRegionRuntime& region : m_State->m_GIRegions)
-        region.rayTracingDescriptorSetIsDirty = true;
+        region.rayTracingDescriptorSetIsDirty.fill(true);
 }
 
 void VansGraphics::VansRayTracing::CreateGIPointLightDescriptorSets(VansVKDevice* device)
@@ -2246,41 +2581,43 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
     }
 
     GIRegionRuntime& region = m_State->m_GIRegions[regionIndex];
-    if (!region.rayTracingDescriptorSetIsDirty)
+    const auto slot=device->GetFrameResourceSlot();
+    const auto descriptorIndex=slot*m_State->m_GIRegions.size()+regionIndex;
+    if (!region.rayTracingDescriptorSetIsDirty[slot])
     {
         return;
     }
-    region.rayTracingDescriptorSetIsDirty = false;
+    region.rayTracingDescriptorSetIsDirty[slot] = false;
 
-    VkAccelerationStructureKHR& tlas = scene->GetTopAS();
-    std::vector<VansVKBuffer>& vertexBuffers = scene->GetBLASVertexBuffers();
+    VkAccelerationStructureKHR tlas = scene->GetTopAS(slot);
+    const auto& vertexBuffers = scene->GetBLASVertexBuffers(slot);
     std::vector<VansVKBuffer>& indexBuffers = scene->GetBLASIndexBuffers();
     int blasMeshCount = vertexBuffers.size();
 
     auto* descManager = VansVKDescriptorManager::GetInstance();
     descManager->BeginDescriptorUpdate();
     descManager->WriteBufferDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         PassBinding::BUFFER_2,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitPositionResult.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitPositionResult.GetNativeBuffer(),
             0,
-            region.hitPositionResult.GetBufferSize()
+            m_State->m_ProbeScratch.hitPositionResult.GetBufferSize()
         }});
     descManager->WriteBufferDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         PassBinding::BUFFER_6,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitNormalResult.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitNormalResult.GetNativeBuffer(),
             0,
-            region.hitNormalResult.GetBufferSize()
+            m_State->m_ProbeScratch.hitNormalResult.GetBufferSize()
         }});
 
-    descManager->WriteBufferDescriptor(m_State->m_RayTracingDescriptorSets[regionIndex], 14u,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{m_State->m_ReceiverGeometryData.GetNativeBuffer(), 0,
-            m_State->m_ReceiverGeometryData.GetBufferSize()}});
+    descManager->WriteBufferDescriptor(m_State->m_RayTracingDescriptorSets[descriptorIndex], 14u,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{m_State->m_TraceGeometryData.GetNativeBuffer(), 0,
+            m_State->m_TraceGeometryData.GetBufferSize()}});
     std::vector<VkDescriptorBufferInfo> blasVertexBufferInfos;
     for (int blasMeshIndex = 0; blasMeshIndex < blasMeshCount; blasMeshIndex++)
     {
@@ -2293,7 +2630,7 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
         );
     }
     descManager->WriteBufferDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         PassBinding::BUFFER_3,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         blasVertexBufferInfos);
@@ -2310,13 +2647,13 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
         );
     }
     descManager->WriteBufferDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         PassBinding::BUFFER_4,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         blasIndexBufferInfos);
 
     descManager->WriteBufferDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         PassBinding::BUFFER_5,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
@@ -2326,7 +2663,7 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
         }});
 
     descManager->WriteBufferDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         PassBinding::BUFFER_7,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
@@ -2335,16 +2672,16 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
             m_State->m_TLASInstanceMaterialBuffer.GetBufferSize()
         }});
     descManager->WriteBufferDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         PassBinding::BUFFER_8,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
-            region.hitAlbedoRoughnessResult.GetNativeBuffer(),
+            m_State->m_ProbeScratch.hitAlbedoRoughnessResult.GetNativeBuffer(),
             0,
-            region.hitAlbedoRoughnessResult.GetBufferSize()
+            m_State->m_ProbeScratch.hitAlbedoRoughnessResult.GetBufferSize()
         }});
     descManager->WriteBufferDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         9u,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{
@@ -2353,7 +2690,7 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
             region.probeStateBuffer.GetBufferSize()
         }});
 	descManager->WriteBufferDescriptor(
-		m_State->m_RayTracingDescriptorSets[regionIndex],
+		m_State->m_RayTracingDescriptorSets[descriptorIndex],
 		10u,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		{{
@@ -2362,24 +2699,24 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
 			m_State->m_TLASInstanceGIEmissionBuffer.GetBufferSize()
 		}});
 	descManager->WriteBufferDescriptor(
-		m_State->m_RayTracingDescriptorSets[regionIndex],
+		m_State->m_RayTracingDescriptorSets[descriptorIndex],
 		11u,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		{{
-			region.hitEmissionResult.GetNativeBuffer(),
+			m_State->m_ProbeScratch.hitEmissionResult.GetNativeBuffer(),
 			0,
-			region.hitEmissionResult.GetBufferSize()
+			m_State->m_ProbeScratch.hitEmissionResult.GetBufferSize()
 		}});
-    descManager->WriteBufferDescriptor(m_State->m_RayTracingDescriptorSets[regionIndex], 12u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    descManager->WriteBufferDescriptor(m_State->m_RayTracingDescriptorSets[descriptorIndex], 12u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{ region.workBuffer.GetNativeBuffer(), 0, region.workBuffer.GetBufferSize() }});
-    descManager->WriteBufferDescriptor(m_State->m_RayTracingDescriptorSets[regionIndex], 13u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    descManager->WriteBufferDescriptor(m_State->m_RayTracingDescriptorSets[descriptorIndex], 13u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         {{ m_State->m_ProbeLayoutBuffer.GetNativeBuffer(), 0, m_State->m_ProbeLayoutBuffer.GetBufferSize() }});
     descManager->WriteAccelerationStructureDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         RT_BINDING_TLAS,
         tlas);
     descManager->WriteImageDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         PassBinding::UAV_IMAGE_0,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         {{
@@ -2411,7 +2748,7 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
 		);
     }
     descManager->WriteImageDescriptor(
-        m_State->m_RayTracingDescriptorSets[regionIndex],
+        m_State->m_RayTracingDescriptorSets[descriptorIndex],
         GLOBAL_BINDING_BINDLESS_TEXTURES,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         bindlessTextureInfos);
@@ -2427,11 +2764,21 @@ const VansGraphics::VansVKBuffer* VansGraphics::VansRayTracing::GetGIRegionPrevi
 uint64_t VansGraphics::VansRayTracing::CopyPublishedProbeStateHistory(VansVKCommandBuffer& command)
 {
     uint64_t bytes = 0;
-    for (const auto& region : m_State->m_GIRegions)
+    for (auto& region : m_State->m_GIRegions)
     {
-        command.CopyBuffer(region.probeStateBuffer.GetNativeBuffer(), region.previousProbeStateBuffer.GetNativeBuffer(),
-            0, 0, region.probeStateBuffer.GetBufferSize());
-        bytes += region.probeStateBuffer.GetBufferSize();
+        if(region.fullHistoryCopy)
+        {
+            command.CopyBuffer(region.samplingProbeStateBuffer.GetNativeBuffer(),region.previousProbeStateBuffer.GetNativeBuffer(),
+                0,0,region.samplingProbeStateBuffer.GetBufferSize());
+            bytes+=region.samplingProbeStateBuffer.GetBufferSize();region.fullHistoryCopy=false;
+        }
+        else
+        {
+            const auto copies=ProbeStateCopies(region.historyStateChanges);
+            command.CopyBufferRegions(region.samplingProbeStateBuffer.GetNativeBuffer(),region.previousProbeStateBuffer.GetNativeBuffer(),copies);
+            for(const auto& copy:copies)bytes+=copy.size;
+        }
+        region.historyStateChanges.clear();
     }
     return bytes;
 }
@@ -2449,7 +2796,7 @@ bool VansGraphics::VansRayTracing::DispatchReceiverVisibility(VansVKDevice* devi
     if (!pipeline) return false;
     BindRayTracingData(device, scene, 0u);
     command.BindRayTracingPipeline(*pipeline);
-    command.BindRayTracingDescriptorSets(*pipeline, 0u, {m_State->m_RayTracingDescriptorSets[0], descriptor});
+    command.BindRayTracingDescriptorSets(*pipeline, 0u, {m_State->m_RayTracingDescriptorSets[device->GetFrameResourceSlot()*m_State->m_GIRegions.size()], descriptor});
     command.TraceRays(*pipeline, VansGIReceiverVisibility::RayBudget, 1u, 1u);
     work.visibilityHardwareInvocations += VansGIReceiverVisibility::RayBudget;
     }
@@ -2480,7 +2827,7 @@ bool VansGraphics::VansRayTracing::DispatchReceiverBias(VansVKDevice* device, Va
     if (!pipeline) return false;
     BindRayTracingData(device, scene, 0u);
     command.BindRayTracingPipeline(*pipeline);
-    command.BindRayTracingDescriptorSets(*pipeline, 0u, {m_State->m_RayTracingDescriptorSets[0], descriptor});
+    command.BindRayTracingDescriptorSets(*pipeline, 0u, {m_State->m_RayTracingDescriptorSets[device->GetFrameResourceSlot()*m_State->m_GIRegions.size()], descriptor});
     command.TraceRays(*pipeline, width, height, 1u);
     work.biasHardwareInvocations += uint64_t(width) * height;
     }

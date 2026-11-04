@@ -51,9 +51,6 @@ bool ValidateRainSettings(const VansRainSettings& settings, std::string& error)
 		}
 	}
 	const float effectValues[] = {
-		settings.windDirectionX,
-		settings.windDirectionZ,
-		settings.windSpeedMetersPerSecond,
 		settings.fallSpeedMetersPerSecond,
 		settings.maximumVisibleDistanceMeters,
 		settings.splashLifetimeSeconds,
@@ -69,11 +66,7 @@ bool ValidateRainSettings(const VansRainSettings& settings, std::string& error)
 			return false;
 		}
 	}
-	const float windLengthSquared = settings.windDirectionX * settings.windDirectionX +
-		settings.windDirectionZ * settings.windDirectionZ;
-	if (windLengthSquared <= 1.0e-6f ||
-		settings.windSpeedMetersPerSecond < 0.0f ||
-		settings.fallSpeedMetersPerSecond <= 0.0f ||
+	if (settings.fallSpeedMetersPerSecond <= 0.0f ||
 		settings.maximumVisibleDistanceMeters <= 0.0f ||
 		settings.splashLifetimeSeconds <= 0.0f ||
 		settings.splashRadiusMeters <= 0.0f ||

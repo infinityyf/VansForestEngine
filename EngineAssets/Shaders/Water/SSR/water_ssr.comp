@@ -7,7 +7,7 @@
 // 参考 SSR_TRACE.comp 的标准 tracing 流程，适配水面 GBuffer 格式。
 //
 // 输入：
-//   WaterGBufPosDepth (RGBA16F): RGB=worldPos, A=linearDepth
+//   WaterGBufPosDepth (RGBA32F): RGB=世界坐标, A=线性视深度
 //   WaterGBufNormal   (RGBA16F): RGB=worldNormal
 //   Scene HZB / Scene GBuf2 / SceneColor（来自场景渲染）
 //
@@ -18,7 +18,6 @@
 #include "../../Common/Common.glsl"
 #include "../water_screen_common.glsl"
 #include "../PBRWater/pbr_water_common.glsl"
-// NOTE: CameraData.glsl NOT included — set=0 binding=0 is used by waterGBufNormal
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -29,18 +28,10 @@ layout(set = 0, binding = 2) uniform sampler2D sceneHZB;            // 场景 HZ
 layout(set = 0, binding = 3) uniform sampler2D sceneGBuf2;          // scene worldPos.xyz + linearDepth.w
 layout(set = 0, binding = 4) uniform sampler2D waterBackgroundPyramid;
 
-layout(set = 0, binding = 5) uniform WaterSSRParams
-{
-    vec4 cameraPosition;
-    mat4 projection;
-    mat4 inverseProjection;
-    mat4 view;
-    vec4 traceParams;
-    vec4 screenParams;
-    vec4 colorMipParams;
-    vec4 roughnessParams;
-    vec4 edgeParams;
-} params;
+#define WATER_SSR_PARAMS_SET 0
+#define WATER_SSR_PARAMS_BINDING 5
+#define WATER_SSR_PARAMS_INSTANCE params
+#include "WaterSSRParameters.glsl"
 
 // ── 输出 ────────────────────────────────────────────────────
 layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D reflectionOut;
@@ -78,10 +69,7 @@ void main()
     // 世界空间法线（直接读取 RGB，非 oct 解码）
     vec3 normal = normalize(normalCoverage.rgb);
     float effectiveRoughness = clamp(normalCoverage.a, 0.002, 1.0);
-    float roughnessValidity = 1.0 - smoothstep(
-        params.roughnessParams.x,
-        max(params.roughnessParams.y, params.roughnessParams.x + 1e-4),
-        effectiveRoughness);
+    float roughnessValidity = WaterSSRRoughnessValidity(effectiveRoughness);
     if (roughnessValidity <= 0.0)
     {
         imageStore(reflectionOut, pixel, vec4(0.0));
@@ -113,7 +101,8 @@ void main()
         params.traceParams.x,
         1.0,    // traceStride: 初始步长（像素）
         max(params.traceParams.z, 0.01),
-        max(int(params.traceParams.y + 0.5), 1)
+        max(int(params.traceParams.y + 0.5), 1),
+        0.05
     );
 
     vec3 reflectionColor;
@@ -134,15 +123,8 @@ void main()
 
         float rayLength = length(hitSurface.xyz - worldPos);
         float hitViewDepth = max(abs((params.view * vec4(hitSurface.xyz, 1.0)).z), 1e-3);
-        float pixelsPerMeter = 0.5 * params.screenParams.y *
-            abs(params.projection[1][1]) / hitViewDepth;
-        float coneRadiusWorld = rayLength * effectiveRoughness * effectiveRoughness *
-            params.colorMipParams.x;
-        float footprintPixels = max(coneRadiusWorld * pixelsPerMeter, 1.0);
-        float colorLod = clamp(
-            log2(footprintPixels) + params.colorMipParams.y,
-            0.0,
-            params.screenParams.z);
+        float footprintPixels = WaterSSRFootprintPixels(rayLength,effectiveRoughness,hitViewDepth);
+        float colorLod = WaterSSRColorLod(footprintPixels);
 
         vec2 edgePixels = min(hitUV, vec2(1.0) - hitUV) * params.screenParams.xy;
         float nearestEdgePixels = min(edgePixels.x, edgePixels.y);
@@ -160,6 +142,7 @@ void main()
 
         reflectionColor = textureLod(
             waterBackgroundPyramid, hitUV, colorLod).rgb;
+        
         hitFlag = clamp(
             roughnessValidity * edgeValidity * footprintValidity,
             0.0,

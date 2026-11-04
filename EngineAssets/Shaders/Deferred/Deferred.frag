@@ -41,6 +41,7 @@ layout(set = 1, binding = 4) uniform sampler2D depthInput;
 layout(set = 1, binding = 30) uniform sampler2D decalColorInput;
 layout(set = 1, binding = 31) uniform sampler2D decalNormalInput;
 layout(set = 1, binding = 32) uniform sampler2D decalRoughnessInput;
+layout(set = 1, binding = 39) uniform sampler2D treeLocalVisibilityInput;
 
 void ApplySurfaceDecals(vec2 uv, int materialID, inout vec3 albedo, inout vec3 normal,
     inout float roughness, inout float ao)
@@ -58,22 +59,13 @@ layout(set = 1, binding = 7, rgba32f ) uniform image2D ssr;
 layout(set = 1, binding = 8) uniform sampler2DArray cascadeShadowMap;
 layout(set = 1, binding = 9) uniform sampler2DShadow punctualShadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT];
 layout( set = 1, binding = 14 ) uniform sampler2D screenSpaceShadow;
-struct GIRegionParams
-{
-    vec4 volumeMin;
-    vec4 volumeSizeAndBias;
-    vec4 traceParams;
-    vec4 gridDimensionsAndPriority;
-};
+#include "../GI/GIConsumerParameters.glsl"
 layout(set = 1, binding = 19) uniform giProbeInfo
 {
-    vec4 screenSize;
-    vec4 regionInfo;
-    GIRegionParams regions[GI_MAX_REGION_COUNT];
-    vec4 deferredProbeDebug;
+    GI_CONSUMER_PARAMETER_FIELDS
 };
-layout(set = 1, binding = 20) uniform sampler2D giVisibilityAtlas[GI_MAX_REGION_COUNT];
-layout(set = 1, binding = 21) uniform sampler2D giIrradianceAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 20) uniform sampler2DArray giVisibilityAtlas[GI_MAX_REGION_COUNT];
+layout(set = 1, binding = 21) uniform sampler2DArray giIrradianceAtlas[GI_MAX_REGION_COUNT];
 #include "../GI/GIProbeStateData.glsl"
 layout(set = 1, binding = 22, std430) readonly buffer DeferredGIProbeStateBuffer
 {
@@ -187,7 +179,7 @@ bool EvaluateSubsurfaceSourceAtUV(vec2 uv, int centerMaterialIndex,
     sampleBRDF.albedo = sqrt(max(sampleBRDF.albedo, vec3(0.0)));
     sampleBRDF.roughness = clamp(sampleBRDF.roughness, 0.045, 1.0);
     sampleBRDF.metallic = 0.0;
-    sampleBRDF.ao = pow(clamp(sampleAO, 0.0, 1.0), 2.0);
+    sampleBRDF.ao = clamp(sampleAO, 0.0, 1.0);
     sampleBRDF.fresnel0 = vec3(DielectricF0FromIOR(sampleIOR));
     sampleBRDF.positionWS = sampleGBuffer2.xyz;
     sampleBRDF.viewDirection = normalize(cameraPosition.xyz - sampleBRDF.positionWS);
@@ -321,11 +313,8 @@ void main()
     brdfData.albedo = color.rgb;
     brdfData.roughness = roughness;
     brdfData.metallic = metallic;
+    // 直接使用合并后的 AO 可见度，避免平方额外压暗间接光。
     brdfData.ao = min(ao, gtaoValue);
-    // Skin 的 cavity/occlusion 还会参与双高光瓣遮蔽。若这里再次平方，
-    // 中灰细节会同时压暗环境光与高光，产生红黑且油亮的结果。
-    if (matID != MATERIAL_ID_SKIN)
-        brdfData.ao = pow(brdfData.ao, 2.0);
     brdfData.fresnel0 = vec3(0.04);
 	if (matID == MATERIAL_ID_PBR && normalData.w >= 0.0)
 		brdfData.fresnel0 = mix(vec3(0.04), vec3(0.02), clamp(normalData.w, 0.0, 1.0));
@@ -458,6 +447,8 @@ void main()
     }
     else if (matID == MATERIAL_ID_TREE)
     {
+        // 本树离线可见度与当前场景阴影取较小值，避免重复乘入本树的代理自阴影。
+        float treeSunShadow=min(sssShadow,texelFetch(treeLocalVisibilityInput,ivec2(gl_FragCoord.xy),0).r);
         float leafTranslucency = clamp(normalData.w, 0.0, 1.0);
         int treeMaterialIndex = int(round(gbufferData1.w));
         if (leafTranslucency > 0.0)
@@ -477,7 +468,7 @@ void main()
             veg.transmissionScale = 1.0;
             veg.specularScale = max(leafScattering.z, 0.0);
 
-			CalculateDirectLight_Vegetation(brdfData, veg, punctualShadowMap, sssShadow, lightResult);
+			CalculateDirectLight_Vegetation(brdfData, veg, punctualShadowMap, treeSunShadow, lightResult);
             AmbientBRDF_Vegetation(brdfData, veg, viewDirection,
                                    lightResult.ambientDiffuse, lightResult.ambientSpecular);
             lightResult.ambientSpecular *= 0.35;
@@ -485,7 +476,7 @@ void main()
         else
         {
             // 树干/枝干仍按标准 PBR 接收 GI。
-			CalculateDirectLight(brdfData, sssShadow, punctualShadowMap, lightResult);
+			CalculateDirectLight(brdfData, treeSunShadow, punctualShadowMap, lightResult);
             AmbientBRDF(brdfData, viewDirection, lightResult.ambientDiffuse, lightResult.ambientSpecular);
         }
     }

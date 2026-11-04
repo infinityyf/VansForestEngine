@@ -1,5 +1,6 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKDevice.h"
+#include "../../../../EngineAssets/Shaders/Common/SSRResolution.h"
 #include "VansVKDescriptorManager.h"
 #include "VansDescriptorSetLayouts.h"
 #include "VansRenderPass.h"
@@ -716,8 +717,11 @@ namespace VansGraphics
 
 		const uint32_t cascadeSize = kVansRenderBootstrapSettings.cascadeShadowMapSize;
 		const uint32_t minMaxBaseSize = (std::max)(cascadeSize / 4u, 1u);
-		manager->m_CascadeShadowMinMaxMipCount =
-			1u + uint32_t(std::floor(std::log2(float(minMaxBaseSize))));
+		const auto& cascadeRadii = kVansRenderBootstrapSettings.cascadeFilterRadiusTexels;
+		const float queryDiameter = (*std::max_element(cascadeRadii.begin(), cascadeRadii.end()) + 1.0f) * 2.0f;
+		manager->m_CascadeShadowMinMaxMipCount = (std::min)(
+			1u + uint32_t(std::floor(std::log2(float(minMaxBaseSize)))),
+			1u + uint32_t(std::ceil(std::log2((std::max)(queryDiameter * 0.25f, 1.0f)))));
 		VansTexture* cascadeMinMax = new VansTexture();
 		cascadeMinMax->InitTextureWithoutData(
 			m_MaintenanceGraphicsCommandBuffer,
@@ -792,22 +796,23 @@ namespace VansGraphics
 	void VansVKDevice::PrepareSSRRenderData()
 	{
 		VansMaterialManager* manager = m_Scene->GetMaterialManager();
+        const auto traceWidth=VansSSRTraceExtent(m_RenderWidth),traceHeight=VansSSRTraceExtent(m_RenderHeight);
 
 		VansTexture* ssrHitInfo = new VansTexture();
 		ssrHitInfo->InitTextureWithoutData(
-			m_MaintenanceGraphicsCommandBuffer, m_RenderWidth, m_RenderHeight, 1,
+			m_MaintenanceGraphicsCommandBuffer, traceWidth, traceHeight, 1,
 			VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true);
 		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSR_HIT_INFO, ssrHitInfo);
 
 		VansTexture* ssrRayPdf = new VansTexture();
 		ssrRayPdf->InitTextureWithoutData(
-			m_MaintenanceGraphicsCommandBuffer, m_RenderWidth, m_RenderHeight, 1,
+			m_MaintenanceGraphicsCommandBuffer, traceWidth, traceHeight, 1,
 			VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true);
 		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSR_RAY_PDF, ssrRayPdf);
 
 		VansTexture* ssrResult = new VansTexture();
 		ssrResult->InitTextureWithoutData(
-			m_MaintenanceGraphicsCommandBuffer, m_RenderWidth, m_RenderHeight, 1,
+			m_MaintenanceGraphicsCommandBuffer, traceWidth, traceHeight, 1,
 			VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true);
 		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSR_RESULT, ssrResult);
 
@@ -833,9 +838,9 @@ namespace VansGraphics
 		// masks. The trace shader skips classified-out lanes before GBuffer reads.
 		constexpr VkDeviceSize ssrTileSize = 8;
 		const VkDeviceSize tileGridWidth =
-			(VkDeviceSize(m_RenderWidth) + ssrTileSize - 1) / ssrTileSize;
+			(VkDeviceSize(traceWidth) + ssrTileSize - 1) / ssrTileSize;
 		const VkDeviceSize tileGridHeight =
-			(VkDeviceSize(m_RenderHeight) + ssrTileSize - 1) / ssrTileSize;
+			(VkDeviceSize(traceHeight) + ssrTileSize - 1) / ssrTileSize;
 		const VkDeviceSize tileCapacity = (std::max)(
 			VkDeviceSize(1), tileGridWidth * tileGridHeight);
 		constexpr VkDeviceSize ssrTileRecordWords = 3u;
@@ -855,6 +860,10 @@ namespace VansGraphics
 		{
 			VANS_LOG_ERROR("[VansVKDevice] Failed to create SSR ray-list resources.");
 		}
+
+        VANS_LOG("[SSR] Intermediate=" << traceWidth << "x" << traceHeight
+            << " temporal=" << m_RenderWidth << "x" << m_RenderHeight
+            << " downsample=" << VANS_SSR_DOWNSAMPLE_FACTOR);
 
 		const std::string& projectRoot =
 			Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot();
@@ -1148,38 +1157,53 @@ namespace VansGraphics
 		}
 	}
 
-	void VansVKDevice::PrepareRayTracingData()
-	{
-		if (!m_MaintenanceGraphicsCommandBuffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
-		{
-			VANS_LOG_ERROR("[VansVKDevice] Failed to begin ray tracing AS build command buffer.");
-			return;
-		}
-		m_Scene->BuildRayTracingAS(this, &m_MaintenanceGraphicsCommandBuffer);
-		if (!m_MaintenanceGraphicsCommandBuffer.EndCommandBufferRecord()
-			|| !VansVKCommandBuffer::SubmitCommands(m_VansVKGraphicsQueue, m_VansVKLogicDevice, { m_MaintenanceGraphicsCommandBuffer.GetVKCommandBuffer() }, {}, {}, m_MaintenanceGraphicsCommandBuffer.m_CommandBufferFinishSubmitFence)
-			|| !m_MaintenanceGraphicsCommandBuffer.ResetCommandBuffer(false))
-		{
-			VANS_LOG_ERROR("[VansVKDevice] Ray tracing AS build command submit failed.");
-			m_Scene->ReleaseASTempBuffer(this);
-			return;
-		}
-		m_Scene->ReleaseASTempBuffer(this);
-		const VansGISettings& sceneGISettings = m_Scene->GetGISettings();
-		if (!rayTracingContext.CreateRayTracingResource(this, &m_MaintenanceGraphicsCommandBuffer, m_Scene, sceneGISettings,
-            m_Scene->GetMaterialManager()->GetGIVoxelMaterialInputs()))
-			throw std::runtime_error(rayTracingContext.GetResourceError());
-		PrepareAmbientSkyCacheRenderData();
-		SetupHairLightingDescriptors(VansRenderPassManager::GetInstance());
-		// 首次场景准备早于第一份渲染快照。这里必须使用刚完成构建的场景
-		// 设置；读取 m_CurrentRenderSceneSnapshot 会拿到启动默认值，并且只会
-		// 在 Play/Stop 重载后偶然恢复正确。
-		UploadSSGIParams(sceneGISettings);
-		ResetFeatureDescriptorSets();
-		m_Scene->MarkRenderNodeDescriptorSetsDirty();
-		m_Scene->ClearGIProbeResourcesDirty();
-		m_Scene->ClearGIParametersDirty();
-	}
+    void VansVKDevice::RebuildRayTracingGeometry(const VansRayTracingGeometryEdits& edits)
+    {
+        // The maintenance transaction has retired all submitted work. Keep the
+        // active AS and GI owner intact until every candidate allocation succeeds.
+        std::unique_ptr<VansRayTracingGeometry> candidate;
+        try
+        {
+            if(!m_MaintenanceGraphicsCommandBuffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
+                throw std::runtime_error("Failed to begin candidate AS command buffer");
+            candidate=m_Scene->PrepareRayTracingGeometry(this,&m_MaintenanceGraphicsCommandBuffer,edits);
+            if(!m_MaintenanceGraphicsCommandBuffer.EndCommandBufferRecord() ||
+                !VansVKCommandBuffer::SubmitCommands(m_VansVKGraphicsQueue,m_VansVKLogicDevice,
+                    {m_MaintenanceGraphicsCommandBuffer.GetVKCommandBuffer()},{},{},m_MaintenanceGraphicsCommandBuffer.m_CommandBufferFinishSubmitFence) ||
+                !m_MaintenanceGraphicsCommandBuffer.ResetCommandBuffer(false))
+                throw std::runtime_error("Candidate AS command submission failed");
+            m_Scene->ReleaseASTempBuffer(this);
+            if(!rayTracingContext.CreateRayTracingResource(this,&m_MaintenanceGraphicsCommandBuffer,m_Scene,*candidate,
+                    m_Scene->GetGISettings(),m_Scene->GetMaterialManager()->GetGIVoxelMaterialInputs()))
+                throw std::runtime_error(rayTracingContext.GetResourceError());
+            m_Scene->PublishRayTracingGeometry(std::move(candidate));
+            UpdateHairGILightingDescriptors(VansRenderPassManager::GetInstance());
+            m_Scene->GetReflectionProbeSystem()->ReleaseGILightingBindings();
+            auto* materials=m_Scene->GetMaterialManager();
+            materials->m_SSGI.history.Reset();
+            materials->m_AmbientSkyCache.initialized=false;
+            materials->m_AmbientSkyCache.frameOffset=0;
+            ResetFeatureDescriptorSets();
+            m_Scene->MarkRenderNodeDescriptorSetsDirty();
+        }
+        catch(...)
+        {
+            WaitForIdle();
+            m_MaintenanceGraphicsCommandBuffer.ResetCommandBuffer(false);
+            m_Scene->ReleaseASTempBuffer(this);
+            throw;
+        }
+    }
+
+    void VansVKDevice::PrepareRayTracingData()
+    {
+        RebuildRayTracingGeometry();
+        PrepareAmbientSkyCacheRenderData();
+        SetupHairLightingDescriptors(VansRenderPassManager::GetInstance());
+        UploadSSGIParams(m_Scene->GetGISettings());
+        m_Scene->ClearGIProbeResourcesDirty();
+        m_Scene->ClearGIParametersDirty();
+    }
 
 	void VansVKDevice::PrepareAmbientSkyCacheRenderData()
 	{

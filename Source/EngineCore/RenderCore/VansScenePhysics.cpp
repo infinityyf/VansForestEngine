@@ -9,9 +9,6 @@
 #include "../SceneRuntime/VansPcgPhysicsInstances.h"
 #include "../PhysicsCore/VansPhysicsVehicle.h"
 
-#include "../PhysicsCore/VansClothNode.h"
-#include "../PhysicsCore/VansClothSystem.h"
-#include "../AssetCore/VansClothProfile.h"
 #include "../AssetCore/VansAssetObjectRepository.h"
 #include "../ProjectSystem/VansProjectManager.h"
 #include "../PhysicsCore/VansCharacterControllerNode.h"
@@ -26,6 +23,7 @@
 #include "VulkanCore/VansMesh.h"
 #include "VulkanCore/VansVKDevice.h"
 #include "../Util/VansLog.h"
+#include "../Util/VansProfiler.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -158,59 +156,6 @@ void VansGraphics::VansScene::RegisterPhysicsNode(VansEngine::VansPhysicsNode* p
         m_PhysicsNodes.push_back(physicsNode);
 }
 
-bool VansGraphics::VansScene::RegisterClothNode(
-	VansEngine::VansClothNode* clothNode,
-	VansRenderNode* renderNodeForStaging,
-	std::string& error)
-{
-	error.clear();
-	if (!clothNode || !renderNodeForStaging || !renderNodeForStaging->m_Mesh)
-	{
-		error = "Cloth registration requires a node and render mesh";
-		return false;
-	}
-	auto runtime = std::make_unique<VansSceneClothRuntime>();
-	runtime->node = clothNode;
-	runtime->renderNode = renderNodeForStaging;
-
-	const VkDeviceSize meshVertexBytes =
-		static_cast<VkDeviceSize>(renderNodeForStaging->m_Mesh->GetMeshVertexCount()) *
-		static_cast<VkDeviceSize>(renderNodeForStaging->m_Mesh->GetMeshVertexStride());
-	const VansEngine::VansClothVertexView clothVertices = clothNode->GetRenderData();
-	const VkDeviceSize stagingSize = static_cast<VkDeviceSize>(clothVertices.ByteSize());
-    VansVKDevice* vkDev = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
-    VkDevice nativeDev = vkDev ? vkDev->GetLogicDevice() : VK_NULL_HANDLE;
-	if (stagingSize == 0 || meshVertexBytes == 0 || nativeDev == VK_NULL_HANDLE)
-	{
-		error = "Cloth registration requires a non-empty mesh and Vulkan device";
-		return false;
-	}
-	if (stagingSize != meshVertexBytes ||
-		stagingSize != renderNodeForStaging->m_Mesh->GetBLASVertexBuffer().GetBufferSize())
-	{
-		error = "Cloth render payload does not match the target mesh vertex buffer ABI";
-		return false;
-	}
-	if (!runtime->stagingBuffer.CreatVulkanBuffer(
-		nativeDev,
-		stagingSize,
-		VK_FORMAT_UNDEFINED,
-		VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-    {
-		error = "Cloth staging buffer creation failed";
-		return false;
-    }
-	if (!runtime->stagingBuffer.PersistentMap())
-	{
-		runtime->stagingBuffer.DestroyVulkanBuffer(nativeDev);
-		error = "Cloth staging buffer mapping failed";
-		return false;
-	}
-	m_ClothRuntimes.push_back(std::move(runtime));
-	return true;
-}
-
 void VansGraphics::VansScene::RegisterCharacterControllerNode(VansEngine::VansCharacterControllerNode* controllerNode)
 {
     if (controllerNode)
@@ -220,138 +165,6 @@ void VansGraphics::VansScene::RegisterCharacterControllerNode(VansEngine::VansCh
 // ===========================================================================
 // Physics node creation from typed scene component config
 // ===========================================================================
-
-// ===========================================================================
-// Single cloth node creation
-// ===========================================================================
-
-std::unique_ptr<VansEngine::VansClothNode>
-VansGraphics::VansScenePhysicsComponentBuilder::CreateClothNode(
-    VansScene& scene,
-	const Vans::VansSceneClothNodeConfig& config,
-	VansRenderNode* associatedRenderNode,
-	std::string& profileGuidText,
-	std::string& error)
-{
-	using namespace VansEngine;
-	error.clear();
-	VansRenderNode* renderNode = associatedRenderNode;
-	if (!renderNode || !renderNode->m_Mesh)
-	{
-		error = "Cloth component requires a render node with retained CPU mesh data";
-		return {};
-	}
-	if (!config.profileGuid)
-	{
-		error = "Cloth component requires a Profile asset GUID";
-		return {};
-	}
-
-	Vans::VansAssetGuid profileGuid;
-	if (!Vans::VansAssetGuid::TryParse(*config.profileGuid, profileGuid))
-	{
-		error = "Cloth component has an invalid Profile asset GUID: " + *config.profileGuid;
-		return {};
-	}
-	const auto profile = Vans::VansProjectManager::Get().GetAssetObjectRepository()
-		.ResolveLatest<VansClothProfile>(profileGuid);
-	if (!profile)
-	{
-		error = "Cloth Profile is not loaded in memory: " + *config.profileGuid;
-		return {};
-	}
-	VansClothNodeConfig clothConfig;
-	clothConfig.enabled = true;
-	clothConfig.simulation.stiffness = profile->m_Stiffness;
-	clothConfig.simulation.stiffnessFrequency = profile->m_StiffnessFrequency;
-	clothConfig.simulation.damping = profile->m_Damping;
-	clothConfig.simulation.friction = profile->m_Friction;
-	clothConfig.simulation.gravity = profile->m_Gravity;
-	clothConfig.followBones = profile->m_FollowBones;
-
-    // physicsAttachOffsetY is component-local runtime tuning layered on the
-    // immutable in-memory cloth profile.
-    // 用于将布料固定点从颈部/领口向下对准角色肩膀位置（单位：米）
-    if (config.physicsAttachOffsetY)
-		clothConfig.attachOffsetY = *config.physicsAttachOffsetY;
-
-    // 通过 objectRef 解析碰撞球实体。优先缓存渲染节点或 Transform ID；
-    // sceneObjectName 仅用于实体尚未完成构建时的延迟 Transform 查找。
-    if (!config.collisionSpheres.empty())
-    {
-        for (const auto& collisionSphere : config.collisionSpheres)
-        {
-			VansClothCollisionBinding binding;
-            if (!collisionSphere.objectRef.empty())
-            {
-                std::string objectName = collisionSphere.objectRef;
-				binding.sceneObjectName = objectName;
-
-                VansScriptObject* refObj = scene.FindSceneObjectByName(objectName);
-                if (refObj)
-                {
-                    auto* rc = refObj->GetComponent<VansScriptRenderComponent>();
-                    if (rc && rc->m_RenderNode)
-                    {
-						binding.renderNodeName = rc->m_RenderNode->m_NodeName;
-                    }
-                    else if (refObj->m_TransformID != 0)
-                    {
-                        // 无 render 组件但 ScriptObject 有自己的 transformID
-						binding.transformId = refObj->m_TransformID;
-                    }
-                    // 否则保留实体名称，在运行时实体构建完成后解析其 Transform。
-                }
-            }
-            if (collisionSphere.radius)
-				binding.radius = *collisionSphere.radius;
-            // 三种解析路径任意满足其一即加入列表
-			if (!binding.renderNodeName.empty() || binding.transformId != UINT32_MAX ||
-				!binding.sceneObjectName.empty())
-			{
-				clothConfig.collisionBindings.push_back(std::move(binding));
-			}
-        }
-    }
-
-	VansMesh* mesh = renderNode->m_Mesh;
-	VansClothMeshSource meshSource;
-	meshSource.positionsAndNormals = &mesh->GetMeshRawPositionData();
-	meshSource.texCoords = &mesh->GetMeshRawTexCoordData();
-	meshSource.triangleIndices = &mesh->GetMeshTriangleIndex();
-	meshSource.vertexCount = mesh->GetMeshVertexCount();
-	meshSource.vertexStrideBytes = mesh->GetMeshVertexStride();
-	meshSource.modelMatrix = Vans::VansTransformStore::Read(
-		renderNode->m_TransformID).GetModelMatrix();
-	VansClothMeshData meshData;
-	if (!VansClothMeshPrep::Build(
-		meshSource,
-		profile->m_WeldTolerance,
-		profile->m_PinnedMatchTolerance,
-		clothConfig.attachOffsetY,
-		profile->m_PinnedLocalPositions,
-		meshData,
-		error))
-	{
-		error = "Cloth mesh preparation failed for '" + renderNode->m_NodeName + "': " + error;
-		return {};
-	}
-
-	auto clothNode = std::make_unique<VansClothNode>();
-	if (!clothNode->Initialize(
-		clothConfig,
-		std::move(meshData),
-		renderNode->m_TransformID,
-		renderNode->m_NodeName,
-		error))
-	{
-		error = "Cloth runtime initialization failed for '" +
-			renderNode->m_NodeName + "': " + error;
-		return {};
-	}
-	profileGuidText = *config.profileGuid;
-	return clothNode;
-}
 
 // ===========================================================================
 // Single physics node creation
@@ -422,6 +235,8 @@ VansGraphics::VansScenePhysicsComponentBuilder::CreatePhysicsNode(
     // 解析 Trigger 标志
     if (config.isTrigger)
         properties.isTrigger = *config.isTrigger;
+    if (config.secondaryMotionProxy)
+        properties.secondaryMotionProxy = *config.secondaryMotionProxy;
     if (config.canCharacterStepUp)
         properties.canCharacterStepUp = *config.canCharacterStepUp;
     if (config.hitRegion)
@@ -490,7 +305,12 @@ void VansGraphics::VansScene::UpdatePhysicsTransforms()
     // This blocks if the simulation thread is currently inside its update loop (simulate -> fetchResults)
     // Once we have this lock, we know the simulation thread is waiting or sleeping, and NOT writing to the scene.
     // Use std::lock_guard or std::unique_lock with the mutex
-    std::lock_guard<std::mutex> simLock(physics.GetSimulationMutex());
+    std::unique_lock<std::mutex> simLock(physics.GetSimulationMutex(), std::defer_lock);
+    {
+        VANS_PROFILE_WAIT("Physics::WaitSimulationLock.SyncRigidBodies");
+        simLock.lock();
+    }
+    VANS_PROFILE_SCOPE("Physics::SyncRigidBodiesLocked", Vans::ProfileCategory::Physics);
 
     PxScene* scene = VansPhysicsNativeAccess::Scene(physics);
     if (!scene)
@@ -499,6 +319,7 @@ void VansGraphics::VansScene::UpdatePhysicsTransforms()
     // 2. Sync editor / script transform changes back into PhysX first.
     // This is required for gizmo-driven kinematic movement.
     {
+        VANS_PROFILE_SCOPE("Physics::PushAuthoredTransforms", Vans::ProfileCategory::Physics);
         PxSceneWriteLock scopedWriteLock(*scene);
 
         for (auto* physicsNode : m_PhysicsNodes)
@@ -528,6 +349,7 @@ void VansGraphics::VansScene::UpdatePhysicsTransforms()
     }
 
     // 3. Read back physics simulation results into render transforms.
+    VANS_PROFILE_SCOPE("Physics::ReadbackTransforms", Vans::ProfileCategory::Physics);
     PxSceneReadLock scopedLock(*scene);
 
     // Update all physics nodes from physics simulation
@@ -724,13 +546,19 @@ void VansGraphics::VansScene::SyncAnimatedHurtBodies()
 	VANS_ASSERT_MAIN_THREAD();
 	VANS_ASSERT_FRAME_PHASE(VansFramePhase::RenderPrep);
     auto& physics = VansEngine::VansPhysicsSystem::GetInstance();
-    std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+    std::unique_lock<std::mutex> lock(physics.GetSimulationMutex(), std::defer_lock);
+    {
+        VANS_PROFILE_WAIT("Physics::WaitSimulationLock.AnimatedHurtBodies");
+        lock.lock();
+    }
+    VANS_PROFILE_SCOPE("Physics::SyncAnimatedHurtBodiesLocked", Vans::ProfileCategory::Physics);
     PxScene* scene = VansEngine::VansPhysicsNativeAccess::Scene(physics);
     if (!scene) return;
     PxSceneWriteLock sceneLock(*scene);
-    // 动画最终姿态与 Transform Graph 已完成，立即更新骨骼受击体的查询姿态。
+    // 动画最终姿态与 Transform Graph 已完成，同步骨骼受击体和次级运动代理的查询姿态。
     for (auto* node : m_PhysicsNodes)
-        if (node && node->IsEnabled() && !node->GetProperties().hitRegion.empty() &&
+        if (node && node->IsEnabled() &&
+            (!node->GetProperties().hitRegion.empty() || node->GetProperties().secondaryMotionProxy) &&
             m_TransformGraph.HasParent(node->GetTransformID()))
             node->SyncActorFromTransformLocked();
 }
@@ -753,7 +581,12 @@ void VansGraphics::VansScene::UpdateCharControllerTransforms()
         {
             VansCharacterMotionFlushResult result;
             {
-                std::lock_guard<std::mutex> simLock(physics.GetSimulationMutex());
+                std::unique_lock<std::mutex> simLock(physics.GetSimulationMutex(), std::defer_lock);
+                {
+                    VANS_PROFILE_WAIT("Physics::WaitSimulationLock.CharacterMove");
+                    simLock.lock();
+                }
+                VANS_PROFILE_SCOPE("Physics::CharacterMoveLocked", Vans::ProfileCategory::Physics);
                 result = node->FlushMoveAndSync();
             }
             if (result.movement) m_CharacterMovementResults.push_back({handle,*result.movement});
@@ -893,170 +726,3 @@ VansGraphics::VansScenePhysicsComponentBuilder::CreateCharacterControllerNode(
 }
 
 // ===========================================================================
-// Cloth simulation update
-// ===========================================================================
-
-void VansGraphics::VansScene::UpdateClothSimulation(float dt, std::uint32_t substeps)
-{
-	VANS_ASSERT_MAIN_THREAD();
-	VANS_ASSERT_FRAME_PHASE(VansFramePhase::RenderPrep);
-	if (m_ClothRuntimes.empty() || substeps == 0u) return;
-
-    // ── 子步参数 ──────────────────────────────────────────────────────────────
-    // 将每帧仿真拆分为配置的 substeps 个子步：
-    //   1. 每子步时间步长缩小为 dt/substeps，约束冲量成比例缩小，避免数值爆炸。
-    //   2. 固定点位置在上一帧目标与本帧目标之间线性插值，消除瞬间大位移引发的
-    //      约束违反（骨骼动画过渡时尤为重要）。
-    // 角色快速移动时 8 步提供足够稳定性；静态场景可降至 4 步节省 CPU。
-	const float subDt = dt / static_cast<float>(substeps);
-
-    // 第一步：计算本帧所有固定点的目标世界坐标（不写入粒子缓冲区）
-	for (const auto& runtime : m_ClothRuntimes)
-		if (runtime && runtime->node && runtime->node->IsEnabled())
-			runtime->node->ComputePinnedTargets();
-
-    // 第二步：更新碰撞球（每帧一次，不需要随子步变化）
-	for (const auto& runtime : m_ClothRuntimes)
-    {
-		VansEngine::VansClothNode* clothNode = runtime ? runtime->node : nullptr;
-        if (!clothNode || !clothNode->IsEnabled()) continue;
-		const auto& bindings = clothNode->GetCollisionBindings();
-		if (bindings.empty()) continue;
-
-		std::vector<glm::vec4> spheres;
-		spheres.reserve(bindings.size());
-		for (std::size_t bindingIndex = 0; bindingIndex < bindings.size(); ++bindingIndex)
-        {
-			const auto& binding = bindings[bindingIndex];
-			std::uint32_t transformId = binding.transformId;
-            // 延迟解析场景实体；骨骼/Socket 挂接已经由 Transform Graph 更新实体世界变换。
-			if (binding.renderNodeName.empty() && transformId == UINT32_MAX &&
-				!binding.sceneObjectName.empty())
-            {
-				if (VansScriptObject* object = FindObjectByName(binding.sceneObjectName))
-				{
-					transformId = object->m_TransformID;
-					clothNode->CacheCollisionTransform(bindingIndex, transformId);
-				}
-            }
-
-            glm::vec3 pos(0.0f);
-            bool valid = false;
-
-			if (!binding.renderNodeName.empty())
-            {
-                // 优先路径：通过 render 节点名查找位置
-				VansRenderNode* rn = FindRenderNodeByName(binding.renderNodeName);
-                if (rn)
-                {
-                    pos   = Vans::VansTransformStore::Read(rn->m_TransformID).m_Position;
-                    valid = true;
-                }
-            }
-			else if (Vans::VansTransformStore::IsAllocated(transformId))
-            {
-                // 回退路径：直接读取 TransformStore（骨骼绑定的纯物理碰撞体）
-				pos = Vans::VansTransformStore::Read(transformId).m_Position;
-                valid = true;
-            }
-
-            if (!valid) continue;
-
-			spheres.emplace_back(pos.x, pos.y, pos.z, binding.radius);
-        }
-        clothNode->SetCollisionSpheres(spheres);
-    }
-
-    // 第三步：子步循环——每步写入插值固定点位置，然后推进仿真
-	for (std::uint32_t stepIndex = 0; stepIndex < substeps; ++stepIndex)
-    {
-        // alpha: 第 1 步=1/N, 第 2 步=2/N, ..., 最后一步=1.0
-		const float alpha = static_cast<float>(stepIndex + 1u) /
-			static_cast<float>(substeps);
-		for (const auto& runtime : m_ClothRuntimes)
-			if (runtime && runtime->node && runtime->node->IsEnabled())
-				runtime->node->WritePinnedParticlesLerped(alpha);
-
-        VansEngine::VansClothSystem::GetInstance().SimulateStep(subDt);
-    }
-
-    // 第四步：提交本帧目标为"上一帧"，供下帧插值使用
-	for (const auto& runtime : m_ClothRuntimes)
-		if (runtime && runtime->node && runtime->node->IsEnabled())
-			runtime->node->CommitPinnedTargets();
-}
-
-void VansGraphics::VansScene::WriteClothResultsToStagingBuffers(
-	const VansRenderSceneFrameSnapshot& snapshot)
-{
-	for (const VansRenderClothFrameData& cloth : snapshot.cloth)
-    {
-		if (cloth.clothRuntimeIndex >= m_ClothRuntimes.size())
-			continue;
-		const auto& runtime = m_ClothRuntimes[cloth.clothRuntimeIndex];
-		if (!runtime) continue;
-		VansVKBuffer& staging = runtime->stagingBuffer;
-		if (!staging.IsMapped()) continue;
-
-		const size_t byteSize = cloth.simulatedVertices.size() * sizeof(uint16_t);
-		if (byteSize == 0) continue;
-		if (byteSize > static_cast<size_t>(staging.GetBufferSize()))
-		{
-			VANS_LOG_ERROR("[VansScene] Cloth frame snapshot exceeds its staging buffer.");
-			continue;
-		}
-		std::memcpy(
-			staging.GetMappedPtr(), cloth.simulatedVertices.data(), byteSize);
-    }
-}
-
-void VansGraphics::VansScene::RecordClothVertexUploads(
-	VansVKCommandBuffer& cmd,
-	const VansRenderSceneFrameSnapshot& snapshot)
-{
-	for (const VansRenderClothFrameData& cloth : snapshot.cloth)
-	{
-		if (cloth.clothRuntimeIndex >= m_ClothRuntimes.size())
-		{
-			continue;
-		}
-		const auto& runtime = m_ClothRuntimes[cloth.clothRuntimeIndex];
-		if (!runtime) continue;
-		VansVKBuffer& staging = runtime->stagingBuffer;
-		if (!staging.IsMapped()) continue;
-
-		VansGraphics::VansRenderNode* renderNode = runtime->renderNode;
-        if (!renderNode || !renderNode->m_Mesh) continue;
-
-        VkBuffer dstBuffer = renderNode->m_Mesh->GetBLASVertexBuffer().GetNativeBuffer();
-		VkDeviceSize size = static_cast<VkDeviceSize>(
-			cloth.simulatedVertices.size() * sizeof(uint16_t));
-        if (size == 0) continue;
-		const VkDeviceSize destinationSize =
-			renderNode->m_Mesh->GetBLASVertexBuffer().GetBufferSize();
-		if (size != staging.GetBufferSize() || size != destinationSize)
-		{
-			VANS_LOG_ERROR("[VansScene] Cloth upload payload no longer matches its vertex buffers.");
-			continue;
-		}
-
-        cmd.CopyBuffer(staging.GetNativeBuffer(), dstBuffer, 0, 0, size);
-
-        // TRANSFER_WRITE → VERTEX_ATTRIBUTE_READ barrier
-        VkBufferMemoryBarrier barrier{};
-        barrier.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-        barrier.pNext               = nullptr;
-        barrier.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask       = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.buffer              = dstBuffer;
-        barrier.offset              = 0;
-        barrier.size                = VK_WHOLE_SIZE;
-        cmd.PipelineBarrier(
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
-            {},
-            { barrier });
-    }
-}

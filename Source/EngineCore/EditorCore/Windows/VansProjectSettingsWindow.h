@@ -1,6 +1,9 @@
 #pragma once
 
 #include "VansBaseWindowComponent.h"
+#include "../../EngineAPILayer/Public/EngineDTOs.h"
+#include "../../EngineAPILayer/Public/INavigationEditorAPI.h"
+#include <cstdint>
 
 #include <cstddef>
 #include <string>
@@ -43,6 +46,9 @@ namespace VansGraphics
 		bool m_UpscalerApplySucceeded = false;
 		std::string m_CommandRecordingApplyMessage;
 		bool m_CommandRecordingApplySucceeded = false;
+		Vans::EditorAPI::TransparencySettingsSnapshot m_TransparencyEdit;
+		std::string m_TransparencyProjectRoot, m_TransparencyApplyMessage;
+		bool m_TransparencyEditInitialized = false, m_TransparencyApplySucceeded = false;
         std::string m_ProjectPassProjectRoot;
         std::vector<std::string> m_ProjectPassGuids;
         std::string m_ProjectPassApplyMessage;

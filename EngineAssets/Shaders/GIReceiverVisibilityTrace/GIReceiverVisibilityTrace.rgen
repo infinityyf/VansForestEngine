@@ -21,11 +21,11 @@ void main()
 {
     uint ray=gl_LaunchIDEXT.x;
     if(ray>=GI_RECEIVER_RAY_BUDGET) return;
-    uvec2 task=tasks[ray];
+    uvec2 task=tasks[GI_ReceiverTaskIndex(ray,counters)];
     if(task.x==0xffffffffu) return;
     vec4 surface=records[task.x].surface;
-    uint region=records[task.x].metadata.x;
-    uint probe=records[task.x].probes[task.y>>2u][task.y&3u];
+    uint key=GI_ReceiverProbe(records[task.x],task.y);
+    uint region=GI_ReceiverProbeRegion(key),probe=GI_ReceiverProbeIndex(key);
     GIProbeState state=currentStates[nonuniformEXT(region)].states[probe];
     ivec3 counts=ivec3(regions[region].countsPriority.xyz);
     vec3 Q=GI_LayoutProbePosition(region,probe,counts,regions[region].minimum.xyz,regions[region].sizeBias.xyz/vec3(counts));

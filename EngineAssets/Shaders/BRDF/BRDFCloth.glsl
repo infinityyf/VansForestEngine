@@ -165,10 +165,10 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
     {
         uint i = tileLightIndices[tileLightHdr.pointOffset + ptk];
         PointLightData pl = GetPointLight(int(i));
-        pl.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdf.positionWS);
         vec3 lightDir = pl.position.xyz - brdf.positionWS;
         float dist = length(lightDir);
         if (dist > pl.radius) continue;
+        pl.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdf.positionWS);
         lightDir /= max(dist, 1e-5);
 
         float attenuation = 1.0 - (dist / pl.radius);
@@ -201,7 +201,6 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
     {
         uint i = tileLightIndices[tileLightHdr.spotOffset + spk];
         SpotLightData sl = GetSpotLight(int(i));
-        sl.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdf.positionWS);
         vec3 lightDir = sl.position.xyz - brdf.positionWS;
         float dist = length(lightDir);
         if (dist > sl.radius) continue;
@@ -212,6 +211,7 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
 
         float coneAngle = dot(normalize(sl.direction.xyz), lightDir);
         if (coneAngle < cos(sl.outerConeAngle)) continue;
+        sl.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdf.positionWS);
 
         float innerCone = cos(sl.innerConeAngle);
         float outerCone = cos(sl.outerConeAngle);

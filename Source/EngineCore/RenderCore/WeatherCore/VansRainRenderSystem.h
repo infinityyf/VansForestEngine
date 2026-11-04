@@ -32,16 +32,22 @@ public:
 	void Shutdown();
 	void GenerateSurfaceRipple(VansVKCommandBuffer& commandBuffer);
 	void Render(VansVKCommandBuffer& commandBuffer, GlobalStateData& globalState);
+	bool RecordSource(VansVKCommandBuffer& commandBuffer, GlobalStateData& globalState,
+		std::uint32_t firstToken, std::uint32_t sourceMode,const VkRect2D& region);
 	VansVKImage* GetSurfaceRippleImage() { return m_SurfaceRippleImage.HasResources() ? &m_SurfaceRippleImage : nullptr; }
 
 	static constexpr std::uint32_t RainLayerCount = 4;
 	static constexpr std::uint32_t DoubleConeSegments = 64;
 	static constexpr std::uint32_t MaximumSplashCount = 512;
+	static constexpr std::uint32_t StreakPrimitiveCount = DoubleConeSegments * 2u;
+	static constexpr std::uint32_t SourcePrimitiveCount = StreakPrimitiveCount + MaximumSplashCount * 2u;
 
 private:
 	VansScene* m_Scene = nullptr;
 	VansGraphicsShader* m_StreakShader = nullptr;
 	VansGraphicsShader* m_SplashShader = nullptr;
+	VansGraphicsShader* m_StreakSourceShader = nullptr;
+	VansGraphicsShader* m_SplashSourceShader = nullptr;
 	VansComputeShader* m_SurfaceRippleShader = nullptr;
 	VkDescriptorSetLayout m_PassLayout = VK_NULL_HANDLE;
 	VkDescriptorSetLayout m_SurfaceRippleLayout = VK_NULL_HANDLE;

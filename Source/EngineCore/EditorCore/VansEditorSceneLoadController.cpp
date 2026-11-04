@@ -22,7 +22,7 @@ bool HasRequiredOperations(
 		operations.refreshPrefabView &&
 		operations.loadRuntimeScene &&
 		operations.markLoaded &&
-		operations.setTimePaused &&
+		operations.setTimePaused && operations.detachEditorViewportCameras && operations.pauseRuntimePhysics &&
 		operations.setPlayState &&
 		operations.setCurrentProjectScenePath &&
 		operations.logInfo &&
@@ -36,7 +36,7 @@ bool HasRequiredOperations(
 		return false;
 	}
 	if (context.mode == Vans::EditorAPI::RuntimeSceneLoadMode::Editor)
-		return static_cast<bool>(operations.detachEditorViewportCameras);
+		return true;
 	return operations.installRuntimeVehiclePhysicsStepCallback &&
 		operations.startRuntimePhysicsIfNeeded;
 }
@@ -102,6 +102,13 @@ VansGraphics::VansEditorSceneLoadController::Execute(
 		operations.logError(
 			"[Editor] Runtime scene load request failed: " +
 			context.pendingScenePath);
+        if(runtimeLoad.finalState==Vans::EditorAPI::RuntimeSceneLoadFinalState::Empty)
+        {
+            operations.pauseRuntimePhysics();
+            operations.detachEditorViewportCameras();
+            operations.setTimePaused(true);
+            operations.setPlayState(Vans::EditorAPI::EnginePlayState::Edit);
+        }
 		operations.clearPendingRequest();
 		return VansEditorSceneLoadOutcome::RuntimeLoadFailed;
 	}

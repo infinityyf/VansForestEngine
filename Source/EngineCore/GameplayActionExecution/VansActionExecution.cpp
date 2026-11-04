@@ -5,6 +5,21 @@
 
 namespace Vans
 {
+const char* VansActionEndReasonName(VansActionEndReason reason)
+{
+	switch (reason)
+	{
+	case VansActionEndReason::Completed: return "Completed";
+	case VansActionEndReason::Failed: return "Failed";
+	case VansActionEndReason::Cancelled: return "Cancelled";
+	case VansActionEndReason::Interrupted: return "Interrupted";
+	case VansActionEndReason::TimedOut: return "TimedOut";
+	case VansActionEndReason::CommitFailed: return "CommitFailed";
+	case VansActionEndReason::OwnerDestroyed: return "OwnerDestroyed";
+	}
+	return "Unknown";
+}
+
 namespace
 {
 class VansImmediateActionExecutor final : public IVansActionExecutor

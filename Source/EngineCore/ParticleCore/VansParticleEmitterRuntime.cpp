@@ -35,6 +35,8 @@ VansParticleEmitterRuntime::VansParticleEmitterRuntime(const VansParticleEmitter
     m_ParticlePool.Resize(definition.m_MaxParticles);
     m_ParticlePool.AllocSeedRandom();
     if (IsRibbon()) m_ParticlePool.AllocRibbon();
+    else if (definition.m_RendererConfig.m_Type == VansParticleRendererType::Billboard)
+        m_ParticlePool.m_SpawnSequence.resize(m_ParticlePool.m_MaxCount);
     if (definition.m_RendererConfig.m_LightingMode == VansParticleLightingMode::SpriteCard)
         m_ParticlePool.m_SurfaceNormal.resize(definition.m_MaxParticles, glm::vec3(0,1,0));
     if (definition.m_RendererConfig.m_LightingMode == VansParticleLightingMode::SpriteCard
@@ -133,8 +135,8 @@ uint32_t VansParticleEmitterRuntime::SpawnParticles(uint32_t requested, const gl
         pool.m_LifeTime[i] = 1;
         pool.m_StepDelta[i] = remainingTime;
         if (!pool.m_CollectionBornTime.empty()) pool.m_CollectionBornTime[i] = collectionBorn;
-        if (!pool.m_RibbonId.empty())
-        { pool.m_RibbonId[i] = m_RibbonId; pool.m_SpawnSequence[i] = firstSequence + i-start; }
+        if (!pool.m_RibbonId.empty()) pool.m_RibbonId[i] = m_RibbonId;
+        if (!pool.m_SpawnSequence.empty()) pool.m_SpawnSequence[i] = firstSequence + i-start;
         if (!pool.m_AngularVelocity.empty()) pool.m_AngularVelocity[i] = 0;
         if (!pool.m_FrameIndex.empty()) pool.m_FrameIndex[i] = 0;
         if (!pool.m_InitialVelocity.empty()) pool.m_InitialVelocity[i] = glm::vec3(0);
@@ -291,7 +293,7 @@ void VansParticleEmitterRuntime::Update(float deltaTime, const glm::mat4& transf
     m_Anchor = current;
 }
 void VansParticleEmitterRuntime::FillInstanceData(std::vector<VansParticleInstanceData>& out,
-    float effectAge, float effectSeconds) const
+    std::vector<std::uint64_t>& identities, float effectAge, float effectSeconds) const
 {
     std::vector<uint32_t> order(m_ParticlePool.m_AliveCount);
     std::iota(order.begin(), order.end(), 0u);
@@ -339,6 +341,7 @@ void VansParticleEmitterRuntime::FillInstanceData(std::vector<VansParticleInstan
                 card.breakupWeightOverEffect.Evaluate(effectAge), m_ParticlePool.m_NormalizedAge[i]))};
         }
         out.push_back(instance);
+        identities.push_back(m_ParticlePool.m_SpawnSequence[i]);
     }
 }
 void VansParticleEmitterRuntime::FillRibbonData(std::vector<VansParticleRibbonStrip>& strips) const

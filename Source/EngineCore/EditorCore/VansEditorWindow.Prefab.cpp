@@ -8,6 +8,7 @@
 #include "../SceneCore/VansSceneDocument.h"
 #include "../SceneCore/VansSceneSchema.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
+#include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../EngineAPILayer/Public/IPlayModeEditorAPI.h"
 #include "../EngineAPILayer/Public/IRuntimeSceneEditorAPI.h"
@@ -34,7 +35,9 @@ bool VansEditorWindow::HasPendingPrefabRequests() { return m_PrefabSession.HasPe
 std::string VansEditorWindow::ActiveDocumentToken()
 {
     if (!GetSceneDocument()) return {};
-    return JsonOf(GetSceneDocument()->SerializedRootSnapshot()).value("sceneGuid", std::string{});
+    // 身份查询使用共享根；SerializedRootSnapshot 会复制整个场景，不能放在每帧 Update 中。
+    const auto snapshot = GetSceneDocument()->CreateSnapshot();
+    return Vans::ReadSerializedStringField(snapshot.Root(), "sceneGuid");
 }
 void VansEditorWindow::QueuePrefabCreation(std::string entity, std::string directory, std::string token)
 {

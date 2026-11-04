@@ -109,7 +109,20 @@ namespace Vans
 
 		m_Snapshot.source = source;
 		++m_Snapshot.revision;
+        if(m_ClothVertices && (m_Snapshot.active.domain!=EditorObjectDomain::SceneEntity ||
+            EntityGuid()!=m_ClothVertices->entityGuid))EndClothVertices();
 	}
+
+    void VansEditorSelectionService::BeginClothVertices(const std::string& entityGuid,const std::string& fingerprint)
+    {
+        if(entityGuid.empty()||fingerprint.empty()||EntityGuid()!=entityGuid)return;
+        m_ClothVertices=ClothVertexSelection{entityGuid,fingerprint,std::nullopt};
+    }
+
+    void VansEditorSelectionService::SelectClothVertex(std::uint32_t vertex)
+    {
+        if(m_ClothVertices)m_ClothVertices->vertex=vertex;
+    }
 
 	void VansEditorSelectionService::Clear(const std::string& source)
 	{

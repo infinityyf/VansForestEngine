@@ -69,6 +69,7 @@ std::vector<std::string> ValidatePcgRecipe(const VansPcgRecipeAsset& recipe, boo
 			if (layer.id.empty() || !layerIds.insert(layer.id).second) fail("layer IDs must be nonempty and unique within the region");
 			if (layer.category != VansPlantCategory::Grass && layer.category != VansPlantCategory::Tree) fail(label + "unknown plant category");
 			if (layer.source < VansPcgSourceMode::Density || layer.source > VansPcgSourceMode::Fixed) fail(label + "unknown generation source");
+            if(layer.fixedFilter<VansPcgFixedFilter::Coverage||layer.fixedFilter>VansPcgFixedFilter::HardExclusions)fail(label+"unknown fixed placement filter");
 			if (layer.category == VansPlantCategory::Grass && (layer.source == VansPcgSourceMode::Count || layer.targetCount != 0))
 				fail(label + "grass distribution uses density, not a target count");
 			for (const auto& error : ValidatePcgPlacement(layer.placement)) fail(label + error);

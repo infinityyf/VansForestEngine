@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "TransparencyRecordLayout.h"
+
+layout(local_size_x=VANS_TRANSPARENCY_SCAN_GROUP_SIZE) in;
+layout(std430, set=0, binding=VANS_TRANSPARENCY_BINDING_METADATA) buffer Metadata { uint metadata[]; };
+layout(push_constant) uniform Params { VansTransparencyScanParamsGPU scan; } params;
+shared uint prefix[VANS_TRANSPARENCY_SCAN_GROUP_SIZE];
+uint CheckedSum(uint a, uint b)
+{
+    if (b > 0xffffffffu - a)
+    {
+        atomicOr(metadata[params.scan.errorOffset], 1u);
+        return 0xffffffffu;
+    }
+    return a + b;
+}
+void main()
+{
+    uint pages = metadata[params.scan.pageCountOffset];
+    if (pages > params.scan.pageCapacity || pages > 0xffffffffu / (VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE))
+    {
+        atomicOr(metadata[params.scan.errorOffset], 1u);
+        return;
+    }
+    // 静态 plan 只限定容量；每层都从本窗口实际页数推导有效范围，忽略旧 scratch。
+    uint count = pages * (VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE);
+    for (uint level = 0u; level < params.scan.hierarchyLevel && count > 1u; ++level)
+        count = count / VANS_TRANSPARENCY_SCAN_GROUP_SIZE + uint(count % VANS_TRANSPARENCY_SCAN_GROUP_SIZE != 0u);
+    count = min(count, params.scan.count);
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (group >= count / VANS_TRANSPARENCY_SCAN_GROUP_SIZE + uint(count % VANS_TRANSPARENCY_SCAN_GROUP_SIZE != 0u)) return;
+    uint index = group * VANS_TRANSPARENCY_SCAN_GROUP_SIZE + gl_LocalInvocationID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (params.scan.operation == VANS_TRANSPARENCY_SCAN_ADD_PARENT)
+    {
+        if (index < count)
+            metadata[params.scan.outputOffset + index] = CheckedSum(metadata[params.scan.outputOffset + index],
+                metadata[params.scan.parentOffset + group]);
+        return;
+    }
+    uint value = index < count ? metadata[params.scan.inputOffset + index] : 0u;
+    if (params.scan.operation == VANS_TRANSPARENCY_SCAN_PREPARE_CAPTURE && index < count)
+    {
+        // 全部片元计数同时生成 protected 数量和独占写槽的倒计数，不增加元数据数组。
+        metadata[params.scan.parentOffset + index] = value;
+        value = value > VANS_TRANSPARENCY_FRONT_LAYER_COUNT ? value - VANS_TRANSPARENCY_FRONT_LAYER_COUNT : 0u;
+        metadata[params.scan.inputOffset + index] = value;
+    }
+    prefix[lane] = value;
+    barrier();
+    for (uint step = 1u; step < VANS_TRANSPARENCY_SCAN_GROUP_SIZE; step *= 2u)
+    {
+        uint previous = lane >= step ? prefix[lane-step] : 0u;
+        barrier();
+        prefix[lane] = CheckedSum(prefix[lane], previous);
+        barrier();
+    }
+    if (index < count)
+        metadata[params.scan.outputOffset + index] = lane == 0u ? 0u : prefix[lane-1u];
+    if (lane == VANS_TRANSPARENCY_SCAN_GROUP_SIZE - 1u)
+    {
+        if (params.scan.sumsOffset != VANS_TRANSPARENCY_EMPTY_KEY)
+            metadata[params.scan.sumsOffset + group] = prefix[lane];
+        else metadata[params.scan.totalOffset] = prefix[lane];
+    }
+}

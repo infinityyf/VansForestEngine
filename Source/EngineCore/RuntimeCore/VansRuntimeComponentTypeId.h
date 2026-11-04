@@ -37,5 +37,6 @@ enum VansRuntimeComponentTypeId : std::uint16_t
 	VansRuntimeComponentType_NavigationModifier = 27,
     VansRuntimeComponentType_NavigationObstacle = 28,
     VansRuntimeComponentType_NavigationLink = 29,
+    VansRuntimeComponentType_HairPhysics = 30,
 };
 }

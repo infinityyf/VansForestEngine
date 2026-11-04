@@ -80,8 +80,8 @@ namespace VansGraphics
             if (!m_RibbonId.empty())
             {
                 m_RibbonId[index] = m_RibbonId[last];
-                m_SpawnSequence[index] = m_SpawnSequence[last];
             }
+            if (!m_SpawnSequence.empty()) m_SpawnSequence[index] = m_SpawnSequence[last];
 
             // 可选扩展属性（按需复制）
             if (!m_AngularVelocity.empty())

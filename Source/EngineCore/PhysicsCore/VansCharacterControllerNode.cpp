@@ -655,6 +655,15 @@ namespace VansEngine
 		m_Locomotion.SetIntent(intent);
 	}
 
+	void VansCharacterControllerNode::ClearMotionIntent()
+	{
+		VANS_ASSERT_MAIN_THREAD();
+		VANS_ASSERT_FRAME_PHASE(VansFramePhase::GameLogic);
+		m_Locomotion.ClearIntent();
+		// 不丢弃调用方已经提交的直接位移，只撤销自动解析产生的旧计划。
+		if (m_PendingModeledMotion) DiscardPendingMove();
+	}
+
 	void VansCharacterControllerNode::SetFacingYaw(float yaw)
 	{
 		VANS_ASSERT_MAIN_THREAD();

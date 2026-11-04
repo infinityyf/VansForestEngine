@@ -1,6 +1,7 @@
 #ifndef GI_WORLD_QUERY_GLSL
 #define GI_WORLD_QUERY_GLSL
 #include "../GI/GIProbeFeedbackStatus.glsl"
+#include "../GI/GIProbeHit.glsl"
 #ifndef GI_WORLD_SET
 #define GI_WORLD_SET 2
 #endif
@@ -25,9 +26,9 @@ layout(set=GI_WORLD_SET,binding=6,std430) readonly buffer GIWorldTerrainColors {
 
 // checkedDistance 单独记录已检查的前缀；失败不能把尚未检查的远段冒充为空。
 // 它只存在于当前 Shader 查询，不改变任何持久 GPU 缓冲布局。
-struct GIWorldHit { float t; vec3 normal; vec4 material; float transmission; bool valid; bool backface; uint failure; vec4 scattering; float checkedDistance; };
+struct GIWorldHit { float t; vec3 normal; vec4 material; float transmission; bool valid; bool backface; uint failure; vec4 scattering; float checkedDistance; uint kind; };
 GIWorldHit GIWorldMiss(float t)
-{ GIWorldHit h;h.t=t;h.normal=vec3(0,1,0);h.material=vec4(0.5,0.5,0.5,1);h.transmission=1;h.valid=true;h.backface=false;h.failure=0u;h.scattering=vec4(0,0,0,-1);h.checkedDistance=t;return h; }
+{ GIWorldHit h;h.t=t;h.normal=vec3(0,1,0);h.material=vec4(0.5,0.5,0.5,1);h.transmission=1;h.valid=true;h.backface=false;h.failure=0u;h.scattering=vec4(0,0,0,-1);h.checkedDistance=t;h.kind=GI_PROBE_HIT_UNSPECIFIED;return h; }
 // 远级数百米射线的 float 间距大于固定 epsilon。必须实际跨过一个可表示的 t，
 // 否则负方向仍落在已离开的高度单元，会漏掉地表或反复消耗追踪步数。
 float GIWorldAdvance(float t)
@@ -120,7 +121,7 @@ GIWorldHit GIWorldTraceHeight(vec3 o,vec3 d,float minimum,float maximum)
                 for(int r=0;r<2;++r)if(roots[r]>=-1e-5 && roots[r]<=1.00001)
                 {
                     hit.t=t+clamp(roots[r],0,1)*dt;vec2 p=o.xz+d.xz*hit.t;hit.normal=GIWorldHeightNormal(p);
-                    hit.backface=dot(hit.normal,d)>0;
+                    hit.backface=dot(hit.normal,d)>0;hit.kind=GI_PROBE_HIT_TERRAIN;
                     uvec2 colorCell=uvec2(clamp((p/gwTerrain.x+0.5)*gwTerrain.w,vec2(0),vec2(gwTerrain.w)-1));
                     hit.material=gwTerrainColors[colorCell.y*uint(gwTerrain.w)+colorCell.x];hit.checkedDistance=hit.t;return hit;
                 }
@@ -214,7 +215,7 @@ GIWorldHit GIWorldTraceVoxels(vec3 o,vec3 d,float minimum,float maximum,bool tra
         float nextT=levelEnd;for(int a=0;a<3;++a)if(abs(d[a])>1e-12)nextT=min(nextT,((d[a]>0?hi[a]:lo[a])-o[a])/d[a]);
         nextT=max(nextT,t);
         if((voxel.x&0x10000u)!=0u)
-        {hit.t=t;hit.normal=GIWorldNormal(voxel.y>>16u);hit.backface=dot(hit.normal,d)>0;hit.material=gwMaterials[voxel.y&65535u];hit.checkedDistance=t;return hit;}
+        {hit.t=t;hit.normal=GIWorldNormal(voxel.y>>16u);hit.backface=dot(hit.normal,d)>0;hit.material=gwMaterials[voxel.y&65535u];hit.checkedDistance=t;hit.kind=GI_PROBE_HIT_VOXEL;return hit;}
         if(transmission)
         {
             float sigma=max(unpackHalf2x16(voxel.x).x,0.0)*gwCenter.w;

@@ -358,60 +358,7 @@ namespace
 		return true;
 	}
 
-	bool CopyDirectoryTo(const fs::path& sourceDir, const fs::path& destinationDir, std::uint64_t& copiedFiles, std::string& error)
-	{
-		std::error_code ec;
-		if (!fs::exists(sourceDir, ec))
-			return true;
-		if (!fs::is_directory(sourceDir, ec))
-		{
-			error = "Expected directory: " + NormalizeForLog(sourceDir);
-			return false;
-		}
-
-		fs::create_directories(destinationDir, ec);
-		if (ec)
-		{
-			error = "Cannot create directory: " + NormalizeForLog(destinationDir);
-			return false;
-		}
-
-		for (const fs::directory_entry& entry : fs::recursive_directory_iterator(sourceDir, ec))
-		{
-			if (ec)
-			{
-				error = "Cannot enumerate directory: " + NormalizeForLog(sourceDir);
-				return false;
-			}
-
-			const fs::path relativePath = fs::relative(entry.path(), sourceDir, ec);
-			if (ec)
-			{
-				error = "Cannot calculate relative path for: " + NormalizeForLog(entry.path());
-				return false;
-			}
-
-			const fs::path destination = destinationDir / relativePath;
-			if (entry.is_directory(ec))
-			{
-				fs::create_directories(destination, ec);
-				if (ec)
-				{
-					error = "Cannot create directory: " + NormalizeForLog(destination);
-					return false;
-				}
-			}
-			else if (entry.is_regular_file(ec))
-			{
-				if (!CopyFileTo(entry.path(), destination, copiedFiles, error))
-					return false;
-			}
-		}
-
-		return true;
-	}
-
-	bool CopyDirectoryToFiltered(
+	bool CopyDirectoryTo(
 		const fs::path& sourceDir,
 		const fs::path& destinationDir,
 		const std::function<bool(const fs::path&)>& shouldCopyRelativePath,
@@ -1743,10 +1690,10 @@ namespace Vans
 		};
 
 		if (!CopyFileTo(projectRoot / "ForestProject.json", contentRoot / "ForestProject.json", copiedFiles, error) ||
-			!CopyDirectoryToFiltered(projectRoot / "Assets", contentRoot / "Assets", shouldCopyProjectAsset, copiedFiles, error) ||
-			!CopyDirectoryTo(projectRoot / "Scenes", contentRoot / "Scenes", copiedFiles, error) ||
-			!CopyDirectoryTo(projectRoot / "ProjectSettings", contentRoot / "ProjectSettings", copiedFiles, error) ||
-			!CopyDirectoryTo(projectRoot / "Scripts", contentRoot / "Scripts", copiedFiles, error))
+			!CopyDirectoryTo(projectRoot / "Assets", contentRoot / "Assets", shouldCopyProjectAsset, copiedFiles, error) ||
+			!CopyDirectoryTo(projectRoot / "Scenes", contentRoot / "Scenes", {}, copiedFiles, error) ||
+			!CopyDirectoryTo(projectRoot / "ProjectSettings", contentRoot / "ProjectSettings", {}, copiedFiles, error) ||
+			!CopyDirectoryTo(projectRoot / "Scripts", contentRoot / "Scripts", {}, copiedFiles, error))
 		{
 			result.message = error;
 			return result;
@@ -1767,7 +1714,7 @@ namespace Vans
 			{
 				const fs::path destination = contentRoot / cacheCopy.packageRelativePath;
 				const bool copied = cacheCopy.directory
-					? CopyDirectoryTo(cacheCopy.sourcePath, destination, copiedFiles, error)
+					? CopyDirectoryTo(cacheCopy.sourcePath, destination, {}, copiedFiles, error)
 					: CopyFileTo(cacheCopy.sourcePath, destination, copiedFiles, error);
 				if (!copied)
 				{
@@ -1845,7 +1792,7 @@ namespace Vans
 				return rootName != "shaders" && rootName != "models"
 					&& rootName != "editor" && rootName != "validation";
 			};
-			if (!CopyDirectoryToFiltered(
+			if (!CopyDirectoryTo(
 				engineRoot / "EngineAssets",
 				contentRoot / "EngineAssets",
 				shouldCopyEngineAsset,

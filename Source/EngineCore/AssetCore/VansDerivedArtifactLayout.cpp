@@ -3,6 +3,15 @@
 
 namespace Vans
 {
+VansDerivedArtifactLocation VansDerivedArtifactLayout::PlantBillboardAuthoringAssetSet(
+    const std::filesystem::path& assetsRoot,std::string_view buildKey)
+{
+    const auto leaf=std::filesystem::u8path(buildKey);
+    if(assetsRoot.empty()||leaf.empty()||leaf!=leaf.filename()||leaf=="."||leaf=="..")return {};
+    return {(assetsRoot/"Generated"/"PlantBillboard"/leaf).lexically_normal(),
+        VansDerivedArtifactClass::AuthoringAssetSet};
+}
+
 VansDerivedArtifactLocation VansDerivedArtifactLayout::ModelLodAuthoringAssetSet(
     const std::filesystem::path& assetsRoot,std::string_view buildKey)
 {

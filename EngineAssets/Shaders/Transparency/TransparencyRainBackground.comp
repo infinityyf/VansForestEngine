@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "TransparencyRainData.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(rgba16f,set=1,binding=0) uniform image2D transparencySceneColor;
+layout(push_constant) uniform RainBackgroundRegion { VansTransparencyResolveParamsGPU region; };
+void main()
+{
+    if((region.phase==0u)==RainSourceOverflow()) return;
+    if(gl_GlobalInvocationID.x>=region.width || gl_GlobalInvocationID.y>=region.height) return;
+    uvec2 p=gl_GlobalInvocationID.xy+uvec2(region.x,region.y);
+    if (p.x>=rainTransport.header.width || p.y>=rainTransport.header.height) return;
+    uint pixel=p.y*rainTransport.header.width+p.x;
+    RainStreakSource streak=RainReadStreak(pixel);
+    TransparencyTransport source=RainReadSourcePrefix(pixel,uvec2(VANS_TRANSPARENCY_EMPTY_KEY),!RainSourceOverflow());
+    if (RainSourceOverflow())
+    {
+        uint base=rainTransport.header.nodeOffset+(gl_GlobalInvocationID.y*region.width+gl_GlobalInvocationID.x)*3u;
+        source.radiance+=uintBitsToFloat(uvec3(transparencyMetadata[base],transparencyMetadata[base+1u],transparencyMetadata[base+2u]));
+    }
+    vec4 background=imageLoad(transparencySceneColor,ivec2(p));
+    imageStore(transparencySceneColor,ivec2(p),vec4(TransparencyApply(source,background.rgb),
+        1.0-streak.transmittance+streak.transmittance*background.a));
+}

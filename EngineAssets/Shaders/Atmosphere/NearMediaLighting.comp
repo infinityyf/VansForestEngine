@@ -13,14 +13,7 @@
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image3D localMediaInjection;
-layout(set = 1, binding = 2) uniform LocalMediaParams
-{
-    vec4 depthRangeAndGrid;
-    vec4 sliceHistoryAndVolumeCount;
-    vec4 localFogTileGridAndLimits;
-    // x: 最大采样数，y: 最大追踪距离（米）。
-    vec4 lightTransmittance;
-} uLocal;
+#include "NearMediaParams.glsl"
 layout(set = 1, binding = 3) uniform sampler2DArray localMediaCascadeShadow;
 layout(set = 1, binding = 4) uniform sampler2DShadow localMediaPunctualShadow[PUNCTUAL_SHADOW_ATLAS_COUNT];
 layout(set = 1, binding = 19, rgba16f) uniform readonly image3D nearMediaScatteringExtinction;

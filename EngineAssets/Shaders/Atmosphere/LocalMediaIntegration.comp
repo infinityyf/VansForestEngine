@@ -8,13 +8,7 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 1, binding = 12, rgba16f) uniform readonly image3D localMediaInjectionInput;
-layout(set = 1, binding = 2) uniform LocalMediaParams
-{
-    vec4 depthRangeAndGrid;
-    vec4 sliceHistoryAndVolumeCount;
-    vec4 localFogTileGridAndLimits;
-    vec4 lightTransmittance;
-} uLocal;
+#include "NearMediaParams.glsl"
 layout(set = 1, binding = 5, rgba16f) uniform writeonly image3D localMediaScatteringOutput;
 layout(set = 1, binding = 6, rgba16f) uniform writeonly image3D localMediaOpticalDepthOutput;
 

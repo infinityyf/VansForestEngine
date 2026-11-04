@@ -588,42 +588,7 @@ namespace Vans::EditorAPI
 
 	inline const char* AnimationNodeDTO::TypeToString(VansGraphics::VansAnimGraphNodeType type)
 	{
-		switch (type)
-		{
-		case VansGraphics::VansAnimGraphNodeType::Entry: return "Entry";
-		case VansGraphics::VansAnimGraphNodeType::Output: return "Output";
-		case VansGraphics::VansAnimGraphNodeType::Clip: return "Clip";
-		case VansGraphics::VansAnimGraphNodeType::Blend: return "Blend";
-		case VansGraphics::VansAnimGraphNodeType::Blend1D: return "Blend1D";
-		case VansGraphics::VansAnimGraphNodeType::BlendSpace2D: return "BlendSpace2D";
-		case VansGraphics::VansAnimGraphNodeType::MultiWayBlend: return "MultiWayBlend";
-		case VansGraphics::VansAnimGraphNodeType::ModifyCurve: return "ModifyCurve";
-		case VansGraphics::VansAnimGraphNodeType::ComponentBoneScale: return "ComponentBoneScale";
-		case VansGraphics::VansAnimGraphNodeType::ComponentBoneTransform: return "ComponentBoneTransform";
-		case VansGraphics::VansAnimGraphNodeType::IfCondition: return "IfCondition";
-		case VansGraphics::VansAnimGraphNodeType::Switch: return "Switch";
-		case VansGraphics::VansAnimGraphNodeType::BlendListByEnum: return "BlendListByEnum";
-		case VansGraphics::VansAnimGraphNodeType::AdditiveBlend: return "AdditiveBlend";
-		case VansGraphics::VansAnimGraphNodeType::Inertialization: return "Inertialization";
-		case VansGraphics::VansAnimGraphNodeType::SpeedScale: return "SpeedScale";
-		case VansGraphics::VansAnimGraphNodeType::StateMachine: return "StateMachine";
-		case VansGraphics::VansAnimGraphNodeType::MotionMatching: return "MotionMatching";
-		case VansGraphics::VansAnimGraphNodeType::Slot: return "Slot";
-		case VansGraphics::VansAnimGraphNodeType::TargetPoseInput: return "TargetPoseInput";
-		case VansGraphics::VansAnimGraphNodeType::Goal: return "Goal";
-		case VansGraphics::VansAnimGraphNodeType::AimConstraint: return "AimConstraint";
-		case VansGraphics::VansAnimGraphNodeType::Grounding: return "Grounding";
-		case VansGraphics::VansAnimGraphNodeType::LimbIK: return "LimbIK";
-		case VansGraphics::VansAnimGraphNodeType::ChainIK: return "ChainIK";
-		case VansGraphics::VansAnimGraphNodeType::RotationDistribution: return "RotationDistribution";
-		case VansGraphics::VansAnimGraphNodeType::PoseCheckpoint: return "PoseCheckpoint";
-		case VansGraphics::VansAnimGraphNodeType::SaveCachedPose: return "SaveCachedPose";
-		case VansGraphics::VansAnimGraphNodeType::UseCachedPose: return "UseCachedPose";
-		case VansGraphics::VansAnimGraphNodeType::PoseSnapshot: return "PoseSnapshot";
-		case VansGraphics::VansAnimGraphNodeType::PoseHistoryBlend: return "PoseHistoryBlend";
-		case VansGraphics::VansAnimGraphNodeType::LayeredBlendPerBone: return "LayeredBlendPerBone";
-		}
-		return "Unknown";
+		return VansGraphics::VansAnimGraphNodeTypeName(type);
 	}
 
 	inline std::vector<AnimGraphPinDTO> AnimationNodeDTO::GetPins() const

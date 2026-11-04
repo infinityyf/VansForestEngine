@@ -1,4 +1,4 @@
-﻿#include "PcgAssetContractTests.h"
+#include "PcgAssetContractTests.h"
 #include "../EngineCore/EngineAPILayer/Private/EngineAPIImpl.h"
 #include "../EngineCore/ProjectSystem/VansProjectManager.h"
 #include "../EngineCore/AuthoringCore/VansAssetDocumentRegistry.h"
@@ -218,7 +218,7 @@ bool RunPcgEditorConfigurationContractTests()
             VansAssetMetaStorage::SaveAtomic(VansAssetMeta::MetaPathFor(path),meta,error);
     };
     VansPlantTypeAsset plant;plant.name="User tree";plant.category=VansPlantCategory::Tree;
-    VansPlantVariant variant;variant.id="oak";variant.name="Oak";variant.geometry=VansPlantGeometry::Mesh;variant.weight=1;
+    VansPlantVariant variant;variant.lodSettings=DefaultPlantModelLodSettings(VansPlantCategory::Tree);variant.id="oak";variant.name="Oak";variant.geometry=VansPlantGeometry::Mesh;variant.weight=1;
     variant.parts={{"bark",VansPlantPartKind::Trunk,VansAssetGuid::New(),1,VansAssetGuid::New()},
         {"leaves",VansPlantPartKind::Leaves,VansAssetGuid::New(),0,VansAssetGuid::New()}};
     plant.variants={variant};

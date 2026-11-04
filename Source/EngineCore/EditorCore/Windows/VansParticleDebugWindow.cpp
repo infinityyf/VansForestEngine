@@ -1,4 +1,5 @@
 #include "VansParticleDebugWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IParticleEditorAPI.h"
 #include <algorithm>

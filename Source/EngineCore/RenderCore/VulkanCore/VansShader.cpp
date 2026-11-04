@@ -1077,30 +1077,42 @@ bool VansGraphics::VansComputeShader::CreateComputePipeline(VkDevice& logic_devi
 
 VansGraphics::VansVKRayTracingPipeline* VansGraphics::VansRayTracingShader::GetRayTracingPipeline(VansVKDevice* device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
 {
-	m_LogicDevice = device->GetLogicDevice();
-	if (m_VansVkRayTracingPipeline != nullptr)
-	{
-		return m_VansVkRayTracingPipeline.get();
-	}
-
-	bool result = CreateRayTracingPipeline(m_LogicDevice, descriptorset_layouts);
-	if (!result)
-	{
-		VANS_LOG_ERROR("create raytracing pipeline failed");
-		return NULL;
-	}
-
-	//创建并设置SBT
-	if (!CreateShaderBindingTable(device))
-	{
-		TriggerReCreateRayTracingPipeline();
-		return nullptr;
-	}
-
-	return m_VansVkRayTracingPipeline.get();
+    m_LogicDevice=device->GetLogicDevice();
+    m_PipelineProgramDesc.kind=VansPipelineProgramKind::RayTracing;
+    m_PipelineProgramDesc.pushConstantSize=m_PushConstantSize;
+    const auto pushSize=m_PushConstantSize>0?static_cast<std::uint32_t>(m_PushConstantSize):0;
+    const auto hash=VansPipelineDescriptorBuilder::BuildVariantHash(m_PipelineProgramDesc,VK_NULL_HANDLE,0,
+        descriptorset_layouts,pushSize,nullptr,nullptr,VK_SAMPLE_COUNT_1_BIT,VK_FALSE);
+    const auto matches=[&](const RayTracingVariant& variant)
+    {
+        return variant.identity.hash==hash && VansPipelineDescriptorBuilder::MatchesVariant(variant.identity,
+            m_PipelineProgramDesc,VK_NULL_HANDLE,0,descriptorset_layouts,pushSize,nullptr,nullptr,VK_SAMPLE_COUNT_1_BIT,VK_FALSE);
+    };
+    if(m_LastRayTracingVariant && matches(*m_LastRayTracingVariant))
+    {
+        m_VansVkRayTracingPipeline=m_LastRayTracingVariant->pipeline;
+        return m_VansVkRayTracingPipeline.get();
+    }
+    const auto range=m_RayTracingVariants.equal_range(hash);
+    for(auto it=range.first;it!=range.second;++it)if(matches(it->second))
+    {
+        m_LastRayTracingVariant=&it->second;m_VansVkRayTracingPipeline=it->second.pipeline;
+        return m_VansVkRayTracingPipeline.get();
+    }
+    // A candidate owns both the pipeline and its SBT. Failure leaves all
+    // previously published layout variants alive and usable for rollback.
+    auto pipeline=CreateRayTracingPipeline(device,descriptorset_layouts);
+    if(!pipeline){VANS_LOG_ERROR("create raytracing pipeline/SBT failed");return nullptr;}
+    VansPipelineVariantIdentity identity;
+    identity.hash=hash;identity.shaderBinaryHash=m_PipelineProgramDesc.shaderBinaryHash;
+    identity.pushConstantSize=m_PushConstantSize;
+    identity.runtimeDesc=VansPipelineDescriptorBuilder::BuildRuntimeDesc(descriptorset_layouts,pushSize);
+    const auto inserted=m_RayTracingVariants.emplace(hash,RayTracingVariant{std::move(identity),pipeline});
+    m_LastRayTracingVariant=&inserted->second;m_VansVkRayTracingPipeline=std::move(pipeline);
+    return m_VansVkRayTracingPipeline.get();
 }
 
-bool VansGraphics::VansRayTracingShader::CreateShaderBindingTable(VansVKDevice* device)
+bool VansGraphics::VansRayTracingShader::CreateShaderBindingTable(VansVKDevice* device,VansVKRayTracingPipeline& pipeline)
 {
 	//Shader Binding Table(SBT) : 
 	//the structure that makes this runtime shader selection possible.
@@ -1121,21 +1133,21 @@ bool VansGraphics::VansRayTracingShader::CreateShaderBindingTable(VansVKDevice* 
 	// The SBT (buffer) need to have starting groups to be aligned and handles in the group to be aligned.
 	uint32_t handleSizeAligned = AlignUp(handleSize, properties.shaderGroupHandleAlignment);
 	
-	m_VansVkRayTracingPipeline->m_RaygenShaderBindingTable.stride = AlignUp(handleSizeAligned, properties.shaderGroupBaseAlignment);
-	m_VansVkRayTracingPipeline->m_RaygenShaderBindingTable.size = m_VansVkRayTracingPipeline->m_RaygenShaderBindingTable.stride;  // The size member of pRayGenShaderBindingTable must be equal to its stride member
+	pipeline.m_RaygenShaderBindingTable.stride = AlignUp(handleSizeAligned, properties.shaderGroupBaseAlignment);
+	pipeline.m_RaygenShaderBindingTable.size = pipeline.m_RaygenShaderBindingTable.stride;  // The size member of pRayGenShaderBindingTable must be equal to its stride member
 	
-	m_VansVkRayTracingPipeline->m_MissShaderBindingTable.stride = handleSizeAligned;
-	m_VansVkRayTracingPipeline->m_MissShaderBindingTable.size = AlignUp(missCount * handleSizeAligned, properties.shaderGroupBaseAlignment);
+	pipeline.m_MissShaderBindingTable.stride = handleSizeAligned;
+	pipeline.m_MissShaderBindingTable.size = AlignUp(missCount * handleSizeAligned, properties.shaderGroupBaseAlignment);
 	
-	m_VansVkRayTracingPipeline->m_HitShaderBindingTable.stride = handleSizeAligned;
-	m_VansVkRayTracingPipeline->m_HitShaderBindingTable.size = AlignUp(hitCount * handleSizeAligned, properties.shaderGroupBaseAlignment);
+	pipeline.m_HitShaderBindingTable.stride = handleSizeAligned;
+	pipeline.m_HitShaderBindingTable.size = AlignUp(hitCount * handleSizeAligned, properties.shaderGroupBaseAlignment);
 
-	if (!m_SBTBuffer.CreatVulkanBuffer(
-		m_LogicDevice,
-		m_VansVkRayTracingPipeline->m_RaygenShaderBindingTable.size + 
-		m_VansVkRayTracingPipeline->m_MissShaderBindingTable.size + 
-		m_VansVkRayTracingPipeline->m_HitShaderBindingTable.size +
-		m_VansVkRayTracingPipeline->m_CallableShaderBindingTable.size,
+	if (!pipeline.m_ShaderBindingTable.CreatVulkanBuffer(
+		pipeline.m_Device,
+		pipeline.m_RaygenShaderBindingTable.size + 
+		pipeline.m_MissShaderBindingTable.size + 
+		pipeline.m_HitShaderBindingTable.size +
+		pipeline.m_CallableShaderBindingTable.size,
 		VK_FORMAT_R32_SFLOAT,
 		VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return false;
@@ -1144,8 +1156,8 @@ bool VansGraphics::VansRayTracingShader::CreateShaderBindingTable(VansVKDevice* 
 	std::vector<uint8_t> handles(groupCount * handleSize);
 
 	// 获取所有着色器组句柄
-	VkResult result = m_VansVkRayTracingPipeline->GetShaderGroupHandles(
-		m_LogicDevice,
+	VkResult result = pipeline.GetShaderGroupHandles(
+		pipeline.m_Device,
 		0,
 		groupCount,
 		groupCount * handleSize,
@@ -1158,45 +1170,46 @@ bool VansGraphics::VansRayTracingShader::CreateShaderBindingTable(VansVKDevice* 
 
 	uint8_t* handleData = handles.data();
 	VkDeviceSize offset = 0;
-	if (!m_SBTBuffer.SetBufferData(handleData, offset, handleSize)) return false;
+	if (!pipeline.m_ShaderBindingTable.SetBufferData(handleData, offset, handleSize)) return false;
 	handleData += handleSize;
-	offset = m_VansVkRayTracingPipeline->m_RaygenShaderBindingTable.size;
+	offset = pipeline.m_RaygenShaderBindingTable.size;
 	//miss
 	for (uint32_t i = 0; i < missCount; i++)
 	{
-		if (!m_SBTBuffer.SetBufferData(handleData, offset, handleSize)) return false;
+		if (!pipeline.m_ShaderBindingTable.SetBufferData(handleData, offset, handleSize)) return false;
 		handleData += handleSize;
-		offset += m_VansVkRayTracingPipeline->m_MissShaderBindingTable.stride;
+		offset += pipeline.m_MissShaderBindingTable.stride;
 	}
 
-	offset = m_VansVkRayTracingPipeline->m_RaygenShaderBindingTable.size + m_VansVkRayTracingPipeline->m_MissShaderBindingTable.size;
+	offset = pipeline.m_RaygenShaderBindingTable.size + pipeline.m_MissShaderBindingTable.size;
 	// Hit
 	for (uint32_t i = 0; i < hitCount; i++)
 	{
-		if (!m_SBTBuffer.SetBufferData(handleData, offset, handleSize)) return false;
+		if (!pipeline.m_ShaderBindingTable.SetBufferData(handleData, offset, handleSize)) return false;
 		handleData += handleSize;
-		offset += m_VansVkRayTracingPipeline->m_HitShaderBindingTable.stride;
+		offset += pipeline.m_HitShaderBindingTable.stride;
 	}
 
-	const VkDeviceAddress sbtAddress = m_SBTBuffer.GetDeviceAddress(m_LogicDevice);
+	const VkDeviceAddress sbtAddress = pipeline.m_ShaderBindingTable.GetDeviceAddress(pipeline.m_Device);
 	if (sbtAddress == 0) return false;
 
 	// 射线生成区域
-	m_VansVkRayTracingPipeline->m_RaygenShaderBindingTable.deviceAddress = sbtAddress;
+	pipeline.m_RaygenShaderBindingTable.deviceAddress = sbtAddress;
 
 	// 未命中区域
-	m_VansVkRayTracingPipeline->m_MissShaderBindingTable.deviceAddress = sbtAddress +
-		m_VansVkRayTracingPipeline->m_RaygenShaderBindingTable.size;
+	pipeline.m_MissShaderBindingTable.deviceAddress = sbtAddress +
+		pipeline.m_RaygenShaderBindingTable.size;
 
 	// 命中区域
-	m_VansVkRayTracingPipeline->m_HitShaderBindingTable.deviceAddress =
-		m_VansVkRayTracingPipeline->m_MissShaderBindingTable.deviceAddress + 
-		m_VansVkRayTracingPipeline->m_MissShaderBindingTable.size;
+	pipeline.m_HitShaderBindingTable.deviceAddress =
+		pipeline.m_MissShaderBindingTable.deviceAddress + 
+		pipeline.m_MissShaderBindingTable.size;
 	return true;
 }
 
-bool VansGraphics::VansRayTracingShader::CreateRayTracingPipeline(VkDevice& logic_device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
+std::shared_ptr<VansGraphics::VansVKRayTracingPipeline> VansGraphics::VansRayTracingShader::CreateRayTracingPipeline(VansVKDevice* device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
 {
+    VkDevice logic_device=device->GetLogicDevice();
 	std::vector<VkRayTracingShaderGroupCreateInfoKHR> shaderGroupCreateInfo;
 	std::vector<VkPipelineShaderStageCreateInfo> rayTracingStages;
 
@@ -1234,7 +1247,7 @@ bool VansGraphics::VansRayTracingShader::CreateRayTracingPipeline(VkDevice& logi
 	if (raygenIt == stageIndices.end() || missIt == stageIndices.end())
 	{
 		VANS_LOG_ERROR("Ray tracing program is missing required raygen or miss stage");
-		return false;
+		return {};
 	}
 
 	VkRayTracingShaderGroupCreateInfoKHR raygenGroup{};
@@ -1291,17 +1304,16 @@ bool VansGraphics::VansRayTracingShader::CreateRayTracingPipeline(VkDevice& logi
 	const VansPipelineDescriptorKey key = VansPipelineDescriptorBuilder::BuildPipelineKey(m_PipelineProgramDesc, runtimeDesc);
 	if (std::shared_ptr<VansVKRayTracingPipeline> cachedPipeline = VansPipelineRegistry::Get().FindRayTracingPipeline(key))
 	{
-		m_VansVkRayTracingPipeline = cachedPipeline;
-		return true;
+		return cachedPipeline;
 	}
 
 	std::shared_ptr<VansVKRayTracingPipeline> pipeline = std::make_shared<VansVKRayTracingPipeline>();
 	const bool result = pipeline->CreateRayTracingPipeline(logic_device, shaderGroupCreateInfo, rayTracingStages, descriptorset_layouts, pushConstRangeCount, pushConstRangePtr, &m_PipelineProgramDesc);
 	if (!result)
 	{
-		return false;
+		return {};
 	}
 
-	m_VansVkRayTracingPipeline = VansPipelineRegistry::Get().StoreRayTracingPipeline(pipeline);
-	return true;
+	if(!CreateShaderBindingTable(device,*pipeline))return {};
+    return VansPipelineRegistry::Get().StoreRayTracingPipeline(pipeline);
 }
