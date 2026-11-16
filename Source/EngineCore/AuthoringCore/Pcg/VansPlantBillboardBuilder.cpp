@@ -258,7 +258,7 @@ bool VansPlantBillboardBuilder::Build(VansAssetDatabase& database,const VansPlan
                 const auto texture=database.Find(guid);if(!texture)throw std::runtime_error("Billboard source texture is unavailable.");input(texture->sourcePath);input(texture->metaPath);
                 VansAssetMeta textureMeta;VansTextureAssetImportSettings settings;
                 if(!VansAssetMetaStorage::Load(texture->metaPath,textureMeta,error)||!VansAssetDatabase::ReadTextureImportSettings(textureMeta,settings,error))return false;image.srgb=!settings.linear;
-                std::string bytes;if(!VansFileStorage::ReadAllBytes(texture->sourcePath,bytes,error))return false;
+                std::string bytes;if(!VansFileStorage::ReadAllBytes(texture->sourcePath,bytes,error,(std::numeric_limits<int>::max)()))return false;
                 int channels;auto* data=stbi_load_from_memory(reinterpret_cast<const unsigned char*>(bytes.data()),int(bytes.size()),&image.width,&image.height,&channels,4);
                 if(!data)throw std::runtime_error("Could not decode billboard source texture: "+texture->sourcePath.string());image.pixels.assign(data,data+size_t(image.width)*image.height*4);stbi_image_free(data);
             }

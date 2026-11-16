@@ -9,6 +9,7 @@
 #include "../SceneCore/VansSceneDocument.h"
 #include "../SceneCore/VansSceneParentReference.h"
 #include "../EngineAPILayer/Public/ISceneInteractionEditorAPI.h"
+#include "../EngineAPILayer/Public/IRenderEditorAPI.h"
 
 #define GLM_ENABLE_EXPERIMENTAL
 #include <../../GLM/glm.hpp>
@@ -306,10 +307,6 @@ EditorAPI::RuntimeEntityPreviewChange TranslateRuntimeEntityPreview(
 			continue;
 		AppendRuntimeLightPreview(projection.entityGuid, light, type, change.lights);
 	}
-	for (const VansSceneAuthoringMaterialOverrideProjection& overrideValue :
-		projection.materialOverrides)
-		change.materialOverrides.push_back({
-			projection.entityGuid, overrideValue.slot, overrideValue.materialGuid });
 	return change;
 }
 }
@@ -391,10 +388,6 @@ bool RequiresRuntimeEntityRebuild(const VansSerializedValue& before, const VansS
     for (std::size_t i = 0; i < oldProjection.components.size(); ++i)
         if (!SerializedValuesEqual(oldProjection.components[i].unprojectedData, newProjection.components[i].unprojectedData))
             return true;
-    // Clearing an override needs reconstruction; the incremental material API only assigns slots.
-    for (const auto& oldOverride : oldProjection.materialOverrides)
-        if (std::none_of(newProjection.materialOverrides.begin(), newProjection.materialOverrides.end(),
-            [&](const auto& value) { return value.slot == oldOverride.slot; })) return true;
     auto oldFields = before, newFields = after;
     for (const char* field : {"name", "active", "components"})
     {
@@ -426,9 +419,9 @@ SceneEditResult CommitRuntimeEntityPreview(EditorAPI::ISceneInteractionEditorAPI
     const bool writesTransform=bool(oldTransform)!=bool(newTransform) ||
         (oldTransform && !SerializedValuesEqual(*oldTransform,*newTransform));
     *found=entity;
-    const auto apply=[api=&api,document=&document,guid,writesTransform]()
+    const auto apply=[api=&api,guid,writesTransform](const VansSceneDocument& document)
     {
-        auto change=BuildRuntimeEntityPreviewChangeFromSceneRoot(document->SerializedRootSnapshot(),guid);
+        auto change=BuildRuntimeEntityPreviewChangeFromSceneRoot(document.SerializedRootSnapshot(),guid);
         // A component-only command must not rewrite an unchanged Transform
         // through quaternion/Euler conversion or disturb its running pose.
         if(!writesTransform)change.hasTransform=false;
@@ -462,6 +455,15 @@ EditorAPI::RuntimeEntityPreviewChange BuildRuntimeEntityPreviewChangeFromSceneRo
 		sceneRoot, entityGuid, projection)
 		? TranslateRuntimeEntityPreview(projection)
 		: EditorAPI::RuntimeEntityPreviewChange{};
+}
+
+VansPrepareAssetDocumentEdit PrepareMaterialAssetPreview(EditorAPI::IRenderEditorAPI& api)
+{
+    return [&api](const std::filesystem::path& path, const VansSerializedValue& before,
+        const VansSerializedValue& after, VansAuthoringPublication publication)
+    {
+        return api.PrepareMaterialAssetEdit(path, before, after, std::move(publication));
+    };
 }
 
 EditorAPI::RuntimeMaterialPreviewChange BuildRuntimeMaterialPreviewChange(

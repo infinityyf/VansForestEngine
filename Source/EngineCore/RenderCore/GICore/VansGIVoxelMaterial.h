@@ -1,11 +1,12 @@
 #pragma once
 #include <glm/glm.hpp>
 #include <map>
+#include <memory>
 
 namespace VansGraphics
 {
     class VansPBRMaterial;
-    class VansTexture;
+    class VansTextureReference;
     // 光照使用的反照率/金属度/粗糙度随帧发布；不存储 radiance 或 irradiance。
     // 材质指针只作身份键，RT 不通过它读取 Main 参数。
     struct VansGIVoxelMaterial
@@ -14,7 +15,7 @@ namespace VansGraphics
         float metallic=0,roughness=1;
         bool alphaTest=false;
         float alphaCutoff=.5f;
-        VansTexture* baseColorTexture=nullptr;
+        std::shared_ptr<const VansTextureReference> baseColorTexture;
         float leafAlphaCutoff=.5f;
         VansGIVoxelMaterial ForSourcePart(bool leaf) const
         {

@@ -4,6 +4,7 @@
 #include "../../AssetCore/Storage/VansFileStorage.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../Util/VansLog.h"
+#include "../../Util/VansProfiler.h"
 
 #include <algorithm>
 #include <array>
@@ -147,8 +148,9 @@ namespace VansGraphics
 		}
 
 		std::vector<uint8_t> initialData;
+		uint64_t initialPayloadHash = 0;
 		const bool cacheFileExists = std::filesystem::is_regular_file(m_CacheFilePath, ec) && !ec;
-		const bool loaded = cacheFileExists && ReadCacheFile(initialData, true);
+		const bool loaded = cacheFileExists && ReadCacheFile(initialData, initialPayloadHash, true);
 		if (cacheFileExists && !loaded)
 			QuarantineInvalidCacheFile();
 
@@ -170,7 +172,7 @@ namespace VansGraphics
 					return false;
 				}
 			}
-			m_LastDiskPayloadHash = initialData.empty() ? 0 : HashBytes(initialData.data(), initialData.size());
+			m_LastDiskPayloadHash = initialData.empty() ? 0 : initialPayloadHash;
 			m_Initialized = true;
 		}
 
@@ -266,7 +268,10 @@ namespace VansGraphics
 			}
 		}
 		if (shouldFlush)
+		{
+			VANS_PROFILE_SCOPE("Vulkan::PipelineCachePeriodicFlush", Vans::ProfileCategory::VulkanSubmit);
 			Flush(VansPipelineCacheFlushReason::Periodic);
+		}
 	}
 
 	bool VansPipelineCacheService::Flush(VansPipelineCacheFlushReason reason)
@@ -328,33 +333,41 @@ namespace VansGraphics
 		return VansGraphics::vkCreatePipelineCache(m_Device, &createInfo, nullptr, &outCache) == VK_SUCCESS;
 	}
 
-	bool VansPipelineCacheService::ReadCacheDataLocked(VkPipelineCache cache,
-		std::vector<uint8_t>& outData, std::string* failure) const
+	bool VansPipelineCacheService::QueryCacheDataSizeLocked(VkPipelineCache cache,
+		size_t& outSize, std::string* failure) const
 	{
-		outData.clear();
+		outSize = 0;
 		if (cache == VK_NULL_HANDLE || m_Device == VK_NULL_HANDLE)
 		{
 			if (failure) *failure = "cache or device is unavailable";
 			return false;
 		}
+		const VkResult result = VansGraphics::vkGetPipelineCacheData(m_Device, cache, &outSize, nullptr);
+		if (result == VK_SUCCESS && outSize != 0 && outSize <= kMaxPayloadSize)
+			return true;
+		if (failure)
+			*failure = "size query result=" + std::to_string(result) +
+				" bytes=" + std::to_string(outSize) + " limit=" + std::to_string(kMaxPayloadSize);
+		return false;
+	}
 
+	bool VansPipelineCacheService::ReadCacheDataLocked(VkPipelineCache cache,
+		std::vector<uint8_t>& outData, std::string* failure) const
+	{
+		outData.clear();
 		VkResult lastResult = VK_SUCCESS;
 		size_t lastSize = 0;
 		for (uint32_t attempt = 0; attempt < 3; ++attempt)
 		{
 			size_t dataSize = 0;
-			VkResult result = VansGraphics::vkGetPipelineCacheData(m_Device, cache, &dataSize, nullptr);
-			if (result != VK_SUCCESS || dataSize == 0 || dataSize > kMaxPayloadSize)
+			if (!QueryCacheDataSizeLocked(cache, dataSize, failure))
 			{
-				if (failure)
-					*failure = "size query result=" + std::to_string(result) +
-						" bytes=" + std::to_string(dataSize) +
-						" limit=" + std::to_string(kMaxPayloadSize);
+				outData.clear();
 				return false;
 			}
 
 			outData.resize(dataSize);
-			result = VansGraphics::vkGetPipelineCacheData(m_Device, cache, &dataSize, outData.data());
+			const VkResult result = VansGraphics::vkGetPipelineCacheData(m_Device, cache, &dataSize, outData.data());
 			if (result == VK_SUCCESS)
 			{
 				outData.resize(dataSize);
@@ -372,16 +385,20 @@ namespace VansGraphics
 		return false;
 	}
 
-	bool VansPipelineCacheService::ReadCacheFile(std::vector<uint8_t>& outPayload, bool logFailures) const
+	bool VansPipelineCacheService::ReadCacheFile(std::vector<uint8_t>& outPayload, uint64_t& outPayloadHash, bool logFailures) const
 	{
 		outPayload.clear();
+		outPayloadHash = 0;
 		std::string bytes;
 		std::string readError;
-		if (!Vans::VansFileStorage::ReadAllBytes(m_CacheFilePath, bytes, readError))
+		constexpr auto maxFileBytes = sizeof(CacheFileHeader) + static_cast<size_t>(kMaxPayloadSize);
+		if (!Vans::VansFileStorage::ReadAllBytes(m_CacheFilePath, bytes, readError, maxFileBytes))
+		{
+			if (logFailures) VANS_LOG_WARN("[PipelineCache] " << readError);
 			return false;
+		}
 
-		if (bytes.size() < sizeof(CacheFileHeader) ||
-			bytes.size() > sizeof(CacheFileHeader) + static_cast<size_t>(kMaxPayloadSize))
+		if (bytes.size() < sizeof(CacheFileHeader))
 		{
 			if (logFailures) VANS_LOG_WARN("[PipelineCache] Invalid cache file size");
 			return false;
@@ -417,6 +434,7 @@ namespace VansGraphics
 			outPayload.clear();
 			return false;
 		}
+		outPayloadHash = header.payloadHash;
 		return true;
 	}
 
@@ -443,14 +461,14 @@ namespace VansGraphics
 	bool VansPipelineCacheService::MergeDiskCacheLocked()
 	{
 		std::vector<uint8_t> diskData;
-		if (!ReadCacheFile(diskData, false))
+		uint64_t diskHash = 0;
+		if (!ReadCacheFile(diskData, diskHash, false))
 		{
 			// 文件被移除或损坏时必须重新保存，不能命中上一次磁盘快照。
 			m_LastDiskPayloadHash = 0;
 			return true;
 		}
 
-		const uint64_t diskHash = HashBytes(diskData.data(), diskData.size());
 		if (diskHash == m_LastDiskPayloadHash)
 			return true;
 
@@ -523,6 +541,19 @@ namespace VansGraphics
 		if (!m_WriteEnabled)
 			return false;
 
+		std::string readFailure;
+		if (reason == VansPipelineCacheFlushReason::Periodic)
+		{
+			// An oversized live cache cannot be persisted. Avoid reading and hashing
+			// the full disk snapshot before rejecting the periodic attempt.
+			size_t size = 0;
+			if (!QueryCacheDataSizeLocked(m_Cache, size, &readFailure))
+			{
+				VANS_LOG_WARN("[PipelineCache] Cannot persist driver cache: " << readFailure);
+				return false;
+			}
+		}
+
 		std::error_code ec;
 		std::filesystem::create_directories(m_CacheFilePath.parent_path(), ec);
 		if (ec)
@@ -541,7 +572,6 @@ namespace VansGraphics
 			VANS_LOG_WARN("[PipelineCache] Failed to merge a newer on-disk cache; saving local data");
 
 		std::vector<uint8_t> payload;
-		std::string readFailure;
 		if (!ReadCacheDataLocked(m_Cache, payload, &readFailure))
 		{
 			VANS_LOG_WARN("[PipelineCache] Cannot persist driver cache: " << readFailure);

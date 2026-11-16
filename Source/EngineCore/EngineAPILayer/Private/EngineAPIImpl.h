@@ -49,7 +49,9 @@ namespace Vans
 	class VansPcgSplineAuthoringSession;
 	class VansNavigationAuthoringSession;
 	class VansSceneDocument;
+	struct VansSceneMaterialPlanCandidate;
 	struct VansPcgBatchUpdate;
+	struct VansPcgRecipeAsset;
 	struct VansTerrainAsset;
 	struct VansPcgSplineFieldSnapshot;
 }
@@ -130,6 +132,7 @@ namespace Vans::EditorAPI
         void RestoreEditorViewportCamera(const EditorViewportCameraState& state) override;
 		Vans::VansSerializedValue QueryPrefabAsset(const std::string& guid) const override;
 		AssetRefreshResult RefreshProjectAsset(const std::string& assetPath, bool importIfMissing) override;
+		AssetRefreshResult ReimportStreamedTexture(const std::string& assetPath) override;
 		AssetWorkingCopyPublishResult PublishAssetWorkingCopy(
 			const AssetWorkingCopyPublishRequest& request) override;
 		GAFEditorDocumentSnapshot OpenGAFAsset(const std::string& sourcePath) override;
@@ -174,8 +177,15 @@ namespace Vans::EditorAPI
 		CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const override;
 		TransparencySettingsSnapshot GetTransparencySettings() const override;
 		ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) override;
-        ProjectRenderPassSettingsSnapshot GetProjectRenderPassSettings() const override;
-        ApplyProjectRenderPassSettingsResult ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) override;
+        ProjectRenderResourceSettingsSnapshot GetProjectRenderResourceSettings() const override;
+        void ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) override;
+        void ApplyTextureStreamingMode(VansTextureStreamingMode mode) override;
+        VansSceneAuthoringResult PrepareSceneRenderResourceEdit(const SceneDocumentSnapshot& candidate,
+            VansAuthoringPublication publication, const std::string& materialOverrideEntity) override;
+        std::optional<AssetDocumentEditResult> PrepareMaterialAssetEdit(
+            const std::filesystem::path& sourcePath, const VansSerializedValue& before, const VansSerializedValue& after,
+            VansAuthoringPublication publication) override;
+        void ProcessPendingRenderResourceChanges() override;
 		ApplyCommandRecordingSettingsResult SetCommandRecordingSettings(
 			const CommandRecordingSettingsSnapshot& settings) override;
 		std::vector<RenderTexturePreview> QueryRenderTexturePreviews(RenderTextureFilter filter) const override;
@@ -207,7 +217,7 @@ namespace Vans::EditorAPI
 		std::uint64_t GetShaderProgramSourceRevision() const override;
 		ShaderCandidateApplyResult ApplyShaderCandidateAtRenderSafePoint(
 			const ShaderCandidatePackage& package) override;
-		void BakeQueuedReflectionProbesNow() override;
+		void AdoptReflectionProbePlacement() override;
 		ReflectionProbeSettingsSnapshot GetReflectionProbeSettings() const override;
 		bool ApplyReflectionProbeSettings(const ReflectionProbeSettingsSnapshot& settings) override;
 		GIInspectorSettingsSnapshot GetGISettings() const override;
@@ -226,16 +236,17 @@ namespace Vans::EditorAPI
 			float positionScale) override;
 		void GenerateAutoReflectionProbes() override;
 		void ClearAutoReflectionProbes() override;
-		void RequestReflectionProbeBakeAll() override;
-		void RequestReflectionProbeBake(std::uint32_t probeIndex) override;
+		bool BakeReflectionPartitions() override;
+		bool BakeSelectedReflectionPartition(std::uint32_t probeIndex) override;
 		void SaveReflectionProbeConfiguration() override;
-		void ConvertReflectionProbeToManual(std::uint32_t probeIndex) override;
+		void PinReflectionProbe(std::uint32_t probeIndex) override;
 		WaterSettingsSnapshot GetWaterSettings() const override;
 		void ApplyWaterSettings(const WaterSettingsSnapshot& settings) override;
 		WaterRuntimeStats GetWaterRuntimeStats() const override;
 		RuntimeSceneEntitiesCreateResult CreateRuntimeSceneEntities(const RuntimeSceneEntitiesCreateRequest& request) override;
 		ModelAssetPlacementPayload PrepareModelAssetPlacement(const ModelAssetPlacementRequest& request) override;
 		RuntimeEntityDestroyResult DestroyRuntimeEntity(const RuntimeEntityDestroyRequest& request) override;
+		bool DestroyRuntimeSceneEntities(const std::vector<std::string>& entityGuids) override;
 		RuntimeEntityReparentResult ReparentRuntimeEntity(const RuntimeEntityReparentRequest& request) override;
 		std::string GetProjectRootPath() const override;
 		bool IsRuntimeSceneReady() const override;
@@ -329,6 +340,7 @@ namespace Vans::EditorAPI
 		TerrainEditorOperationResult ApplyTerrainSettings(
 			const TerrainSettingsSnapshot& settings) override;
 		TerrainEditorSnapshot GetTerrainEditorSnapshot() const override;
+		TerrainRvtDiagnosticsSnapshot GetTerrainRvtDiagnostics() const override;
 		TerrainEditorOperationResult ConfigureTerrainBrush(
 			const TerrainBrushConfiguration& configuration) override;
 		TerrainBrushInputResult ApplyTerrainBrushInput(
@@ -355,6 +367,8 @@ namespace Vans::EditorAPI
 		Vans::VansSceneEnvironmentSettingsConfig GetEnvironmentSettings() const override;
 		void ApplyEnvironmentSettings(const Vans::VansSceneEnvironmentSettingsConfig& settings) override;
 		void CommitEnvironmentSettings() override;
+		bool RequestSkyLightingRebuild() override;
+		Vans::VansSkyLightingRebuildState GetSkyLightingRebuildState() const override;
 
         void UpdateGameCursorViewport(bool interactive) override;
         bool IsGameCursorHidden() const override;
@@ -362,6 +376,9 @@ namespace Vans::EditorAPI
 		void SetPlayState(EnginePlayState state) override;
 		EditorScenePickResult PickEditorScene(const EditorScenePickRequest& request) override;
 		EditorSceneBounds QueryEditorSceneBounds(const std::vector<std::string>& entityGuids) override;
+		bool TryGetRuntimePunctualLightBinding(const std::string& entityGuid,
+            PunctualShadowLightKind kind, std::uint32_t& stableLightId,
+            std::uint32_t& currentLightIndex) const override;
 		RuntimeTransformSnapshot GetRuntimeTransform(
 			const std::string& entityGuid, RuntimeTransformSpace space) const override;
 		std::vector<RuntimeMultiMeshGroupSnapshot> BuildRuntimeMultiMeshExpansionSnapshot() override;
@@ -397,6 +414,7 @@ namespace Vans::EditorAPI
 		void UpdateTimelinePreviewsPostScript(double deltaSeconds) override;
 		void UpdateTimelinePreviewsCamera(double deltaSeconds) override;
 		void ResolveRuntimeCameraControlFrame() override;
+		void AdvanceRuntimeCrowd(double deltaSeconds) override;
 		void InitializeRuntimeScripts() override;
 		void SetupRuntimeScriptProjectVenv(const std::string& projectRootPath) override;
 		void ReloadRuntimeScripts() override;
@@ -424,6 +442,7 @@ namespace Vans::EditorAPI
 		void EnsureRenderTexturePreviewSession() const;
 		std::unique_ptr<VansAnimationPreviewSessionOwner> m_AnimationPreviewSessionOwner;
 		RenderTexturePreview BuildReflectionProbePreview(RenderTextureFilter filter) const;
+		bool BakeReflectionSelection(std::optional<size_t> selection);
 		RenderTexturePreview BuildWaterTexturePreview(RenderTextureFilter filter) const;
 		bool SetRuntimeComponentEnabled(
 			const std::string& entityGuid,
@@ -451,7 +470,15 @@ namespace Vans::EditorAPI
 		PcgEditorOperationResult RefreshPcgRecipePreview();
 		mutable std::shared_ptr<PcgAuthoringState> m_PcgAuthoring;
 		std::string m_PcgSceneRecipeGuid;
-		PcgEditorOperationResult CommitPcgPreview(std::shared_ptr<const VansPcgBatchUpdate> update);
+		struct RenderResourceApply;
+		void BeginProjectRenderResourceUpdate(VansTextureStreamingMode mode, const std::vector<std::string>* passIds);
+        bool PrepareRenderResourceUpdate(RenderResourceApply& pending, const SceneDocumentSnapshot& candidate,
+            bool configurePasses, const VansSceneMaterialPlanCandidate* materialCandidate = nullptr);
+		std::shared_ptr<RenderResourceApply> m_RenderResourceApply;
+		PcgEditorOperationResult CommitPcgPreview(std::shared_ptr<const VansPcgBatchUpdate> update,
+			const VansPcgRecipeAsset& recipe);
+		bool IsPcgPreviewPreparing() const;
+		std::string m_PcgPreviewError;
 		Vans::IVansSceneAuthoringHost* m_SceneAuthoringHost = nullptr;
         std::unique_ptr<Vans::VansNavigationAuthoringSession> m_NavigationAuthoringSession;
         void TickNavigationAuthoringPreview();

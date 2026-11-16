@@ -1,4 +1,7 @@
 #pragma once
+#include "VansGIMode.h"
+#include "VansGIFixedWorldSettings.h"
+#include "VansGIProbeTraceSettings.h"
 #include "VansGIWorldSettings.h"
 #include "../../../../EngineAssets/Shaders/GI/GIRegionCapacity.h"
 #include "../../../../EngineAssets/Shaders/GI/GIProbeSamplingPolicy.h"
@@ -24,27 +27,6 @@ namespace VansGraphics
 		RegularGrid = 0,
 		Adaptive = 1,
 	};
-
-    // 查询距离与体素精度独立于 Probe 摆放密度；0 表示不额外抬高世界场最细层。
-    struct GIProbeTraceSettings
-    {
-        float maxDistance = 100.0f;
-        float minVoxelSize = 0.0f;
-        float scatterMinVoxelSize = 0.0f;
-    };
-
-    inline void NormalizeGIProbeTraceSettings(GIProbeTraceSettings& trace)
-    {
-        trace.maxDistance = std::isfinite(trace.maxDistance) ? std::max(trace.maxDistance, 0.001f) : 100.0f;
-        trace.minVoxelSize = std::isfinite(trace.minVoxelSize) ? std::max(trace.minVoxelSize, 0.0f) : 0.0f;
-        trace.scatterMinVoxelSize = std::isfinite(trace.scatterMinVoxelSize) ? std::max(trace.scatterMinVoxelSize, 0.0f) : 0.0f;
-    }
-
-    inline bool GIProbeTraceSettingsEqual(const GIProbeTraceSettings& a, const GIProbeTraceSettings& b)
-    {
-        return a.maxDistance == b.maxDistance && a.minVoxelSize == b.minVoxelSize &&
-            a.scatterMinVoxelSize == b.scatterMinVoxelSize;
-    }
 
 	struct GIProbeRegionDesc
 	{
@@ -155,6 +137,8 @@ namespace VansGraphics
 
 	struct VansGISettings
 	{
+		VansGIMode mode = VansGIMode::ClipmapDDGI;
+		VansGIFixedWorldSettings fixedWorld;
 		GIWorldSettings world;
 		GIProbePlacementSettings placement;
 		GIAmbientSkyCacheSettings ambientSkyCache;
@@ -163,6 +147,7 @@ namespace VansGraphics
 		// 高亮及反馈保护上限；天光强度由统一 Sky Lighting 数据源控制。
 		float maxIndirectRadiance = 2.0f;
 		float maxProbeRadiance = 8.0f;
+		float screenProbeHardwareTraceDistance = 0.0f;
 		// 每次完整球面更新保留的历史比例，与帧率和等待间隔无关。
 		float distanceSharpness = 12.0f;
 		float volumeFadeDistance = 1.0f;
@@ -173,6 +158,8 @@ namespace VansGraphics
 		// Explicit diagnostic mode for inspecting per-pixel DDGI irradiance.
 		// 由 GI Inspector 显式切换，默认使用正常最终合成。
 		bool probeOnlyDeferredOutput = false;
+        bool fullAngularWorldFallbackReference = false; // 非持久化诊断参考：无锚点像素也逐方向积分世界 L。
+        bool fullAngularScreenReference = false; // 非持久化诊断参考：64 方向替代自适应 31 叶。
 		float probeOnlyDeferredExposure = 1.0f;
 		uint32_t gizmoStride = 8;
 	};
@@ -263,7 +250,7 @@ namespace VansGraphics
 		NormalizeGIWorldSettings(settings.world);
 		NormalizeGIProbePlacementSettings(settings.placement);
 		NormalizeGIAmbientSkyCacheSettings(settings.ambientSkyCache);
-		if (settings.regions.empty())
+		if (settings.regions.empty() && settings.mode == VansGIMode::ClipmapDDGI)
 		{
 			settings.regions.push_back(GIProbeRegionDesc{});
 		}
@@ -290,7 +277,7 @@ namespace VansGraphics
 
 		settings.selectedRegionIndex = std::min<uint32_t>(
 			settings.selectedRegionIndex,
-			static_cast<uint32_t>(settings.regions.size() - 1u));
+			settings.regions.empty() ? 0u : static_cast<uint32_t>(settings.regions.size() - 1u));
 		settings.distanceSharpness = std::clamp(settings.distanceSharpness, 8.0f, 16.0f);
 		settings.probeOnlyDeferredExposure = std::max(settings.probeOnlyDeferredExposure, 0.001f);
 
@@ -320,6 +307,9 @@ namespace VansGraphics
 	{
 		NormalizeGISettings(left);
 		NormalizeGISettings(right);
+		if (left.mode != right.mode) return false;
+		if (left.mode == VansGIMode::FixedWorldDDGI && left.fixedWorld != right.fixedWorld) return false;
+		if (left.mode == VansGIMode::FixedWorldDDGI && left.fullAngularScreenReference != right.fullAngularScreenReference) return false;
 		if (!GIWorldResourceLayoutEquals(left.world, right.world)) return false;
 		if (!GIProbePlacementResourceLayoutEquals(left.placement, right.placement))
 			return false;

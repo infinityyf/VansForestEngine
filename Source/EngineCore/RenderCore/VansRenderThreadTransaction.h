@@ -14,6 +14,8 @@ namespace VansGraphics
 		virtual ~IVansRenderThreadTransaction() = default;
 		virtual bool Execute(VansGraphicsDevice& backend) = 0;
 		virtual bool CanExecuteAfterFatal() const { return false; }
+		// 仅用于有独立 GPU 同步或只登记请求的事务。旧资源的退役仍交给原有帧槽。
+		virtual bool RequiresIdle() const { return true; }
 	};
 
 	// Scene-owned 系统把低频 GPU/资源结构变更交给 RenderThread 的窄调度边界。

@@ -126,13 +126,14 @@ void VansGraphics::VansVKCommandBuffer::ClearColor(VansVKImage& image, const VkC
 		&image_subresource_range);
 }
 
-void VansGraphics::VansVKCommandBuffer::ClearColorImage(VansVKImage& image, VkImageLayout layout, const VkClearColorValue& value, uint32_t layerCount)
+void VansGraphics::VansVKCommandBuffer::ClearColorImage(VansVKImage& image, VkImageLayout layout,
+	const VkClearColorValue& value, uint32_t layerCount, uint32_t mipCount)
 {
 	VkImageSubresourceRange image_subresource_range =
 	{
 		VK_IMAGE_ASPECT_COLOR_BIT,
 		0,
-		1,
+		mipCount,
 		0,
 		layerCount,
 	};

@@ -18,6 +18,7 @@
 #include "VansRuntimeRenderTextureManager.h"
 
 #include "VulkanCore/VansVKDescriptorManager.h"
+#include "VulkanCore/VansVKBindlessTextureTable.h"
 
 #include "VulkanCore/VansDescriptorSetLayouts.h"
 
@@ -327,7 +328,14 @@ namespace VansGraphics
 		std::unordered_map<std::string, RuntimeMaterialInstance> m_RuntimeMaterialInstances;
 		std::vector<int> m_FreeRuntimePBRIndices;
 		std::vector<int> m_FreeRuntimeCustomIndices;
-		bool m_GlobalBindlessDescriptorsDirty = false;
+		VansTexture* m_RuntimePbrFallback = nullptr;
+		VansVKBindlessTextureTable m_GlobalBindlessTable;
+		std::array<std::shared_ptr<VansVKBindlessTextureTable::Replica>,
+			VansCommandRecordingConfig::MaximumFramesInFlight> m_GlobalBindlessReplicas;
+		std::vector<std::weak_ptr<VansVKBindlessTextureTable>> m_OtherBindlessTables;
+		void SetGlobalBindlessTextureLocked(std::size_t index, VansTexture* texture);
+		void RecyclePbrMaterialSlot(int index);
+		bool m_MaterialTextureBindingsChanged = false;
 		uint64_t m_ClothLightingRevision = 0;
         std::shared_ptr<VansGIVoxelMaterialInputs> m_GIVoxelMaterials;
 
@@ -376,13 +384,14 @@ namespace VansGraphics
 
 		static constexpr const char* RT_PUNCTUAL_SHADOW_DEBUG_PREVIEW = "Runtime.PunctualShadow.DebugPreview";
 
-		static constexpr const char* RT_SSR_HIT_INFO = "Runtime.SSR.HitInfo";
 
-		static constexpr const char* RT_SSR_RAY_PDF = "Runtime.SSR.RayPDF";
+		static constexpr const char* RT_SSR_HIT_DISTANCE = "Runtime.SSR.HitDistance";
 
 		static constexpr const char* RT_SSR_RESULT = "Runtime.SSR.Result";
 
 		static constexpr const char* RT_SSRAA_RESULT_A = "Runtime.SSR.AA.ResultA";
+		static constexpr const char* RT_SSR_SURFACE_A = "Runtime.SSR.AA.SurfaceA";
+		static constexpr const char* RT_SSR_SURFACE_B = "Runtime.SSR.AA.SurfaceB";
 
 		static constexpr const char* RT_SSRAA_RESULT_B = "Runtime.SSR.AA.ResultB";
 
@@ -501,22 +510,36 @@ namespace VansGraphics
 		void InitializeRuntimeMaterialPools(
 			std::size_t pbrInstanceCount,
 			std::size_t customInstanceCount,
-			VansVKImage* fallbackTexture);
+			VansTexture* fallbackTexture);
 		VansMaterial* AcquireRuntimeMaterialInstance(
 			const std::string& instanceKey,
-			const VansMaterial& source,
-			VkDescriptorSet sceneGlobalDescriptorSet = VK_NULL_HANDLE);
+			const VansMaterial& source);
 		bool ReleaseRuntimeMaterialInstance(const std::string& instanceKey);
 		void ClearRuntimeMaterialInstances();
 		std::size_t RuntimeMaterialInstanceCount() const { return m_RuntimeMaterialInstances.size(); }
+		bool AcquirePbrMaterialSlot(VansPBRMaterial& material);
+		void ReleasePbrMaterialSlot(VansPBRMaterial& material);
 
-		bool ReplaceGlobalBindlessTexture(
-			std::size_t textureIndex,
-			VansTexture* texture,
-			VkDescriptorSet sceneGlobalDescriptorSet = VK_NULL_HANDLE);
-
-		bool RewriteGlobalBindlessTextureDescriptors(
-			VkDescriptorSet sceneGlobalDescriptorSet = VK_NULL_HANDLE);
+		bool ReplaceGlobalBindlessTexture(std::size_t textureIndex, VansTexture* texture);
+		bool HasGlobalBindlessSlot(std::size_t index) const;
+		int FindCustomTextureBindingIndex(const VansMaterial& material, int slot) const;
+		bool UsesBindlessTexture(const VansTexture& texture) const;
+		bool ReplacePbrTextureBindings(const VansPBRMaterial& material,
+			const std::array<VansTexture*, 5>& before, const std::array<VansTexture*, 5>& after);
+		void MarkBindlessImageChanged(VansTexture& texture, bool contentChanged = false);
+		void InitializeGlobalTextureBindings(std::vector<VansTexture*> textures);
+		void InvalidateGlobalBindlessReplicas();
+		bool ApplyGlobalBindlessBindings(VkDevice device, VkDescriptorSet set, std::uint32_t slot);
+		bool ApplyGlobalBindlessReplica(VkDevice device, VkDescriptorSet set,
+			std::shared_ptr<VansVKBindlessTextureTable::Replica>& replica);
+		std::shared_ptr<VansVKBindlessTextureTable> CreateBindlessTextureTable(
+			const std::vector<VansMaterialTextureBinding>& bindings);
+		bool ApplyBindlessTextureView(VansVKBindlessTextureTable& view, VkDevice device, VkDescriptorSet set,
+			std::shared_ptr<VansVKBindlessTextureTable::Replica>& replica);
+		void ReuseBindlessTextureViewReplicas(VansVKBindlessTextureTable& next, const VansVKBindlessTextureTable& previous);
+		void RefreshBindlessTextureView(VansVKBindlessTextureTable& view,
+			const std::vector<VansMaterialTextureBinding>& bindings);
+		bool BindlessTextureViewSamplesImage(const VansVKBindlessTextureTable& view, VkImageView image) const;
 
 		VansScreenSpacePunctualShadowSettings GetScreenSpacePunctualShadowSettings() const;
 
@@ -568,9 +591,7 @@ namespace VansGraphics
 
 
 
-		VkDescriptorSetLayout m_SSRResolveSetLayout = VK_NULL_HANDLE;
 
-		std::vector<VkDescriptorSet> m_SSRResolveDescriptorSets;
 
 
 
@@ -595,7 +616,6 @@ namespace VansGraphics
 		};
 		std::array<FrameMaterialBuffers, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameMaterialBuffers;
 
-		std::vector<VansPBRMaterial*> m_GlobalPBRMaterial;
 
 		std::vector<VansBasePBRParam> m_GlobalPBRParamData;
 		std::vector<VansClothGPUParam> m_GlobalClothParamData;
@@ -605,16 +625,11 @@ namespace VansGraphics
 
 		std::vector<VansCustomMaterialPayload> m_GlobalCustomMaterialParamData;
 
-		std::vector<VansVKImage*> m_GlobalPBRTextures;
 		// The texture table is scene-stable, but runtime material instances and
 		// live texture edits may replace entries while RT publishes descriptors.
 		// This narrow mutex protects that rare ownership handoff only; per-frame
 		// material payloads continue through immutable frame snapshots.
 		mutable std::mutex m_GlobalPBRTexturesMutex;
-
-		VkDescriptorSetLayout m_GlobalPBRTexSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet> m_GlobalPBRTexDescriptorSets;
 
 
 
@@ -728,7 +743,6 @@ namespace VansGraphics
 
 
 
-		VansComputeShader* m_SSRResolveShader;
 
 
 
@@ -916,6 +930,7 @@ namespace VansGraphics
 
 
 		virtual ~VansMaterial() = default;
+		void RefreshOwnedTextureDescriptorsAtIdle();
 
 	};
 
@@ -1360,6 +1375,7 @@ namespace VansGraphics
 
 
 		void BuildGrassTextureDescriptors();
+		void WriteGrassTextureDescriptors(VkDescriptorSet set) const;
 
 	};
 

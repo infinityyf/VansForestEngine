@@ -1,4 +1,6 @@
 #include "VansVKDevice.h"
+#include "VansVKMemoryAllocator.h"
+#include "VansVKTextureStreaming.h"
 
 #include "../BRDFData/VansLight.h"
 #include "../VansScene.h"
@@ -8,6 +10,7 @@
 #include "../VansRenderFrame.h"
 #include "../../Util/VansProfiler.h"
 #include "../../Util/VansLog.h"
+#include <chrono>
 
 bool VansGraphics::VansVKDevice::InitializeCameraFrameResources()
 {
@@ -115,9 +118,6 @@ bool VansGraphics::VansVKDevice::UploadRenderLightFrameData(
 		return false;
 	}
 
-    if (m_Scene)
-        m_Scene->GetReflectionProbeSystem()->SetSkyLightingSource(
-            m_Scene->GetMaterialManager()->m_SkyLighting.CaptureSourceKey(frameData.skyLighting.intensity));
     return UploadLightCookies(frameData.cookies) && lightBuffer.SetBufferData(payload.data(), 0, expectedSize) &&
         m_Scene && m_Scene->GetMaterialManager()->m_SkyLighting.UploadFrame(
             frameData.skyLighting, GetFrameResourceSlot());
@@ -138,6 +138,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	}
 
 	const VansRenderFramePacket& frame = submission.Frame();
+	VansVKMemoryAllocator::Get().BeginFrame();
 	m_CurrentRenderView = frame.View();
     if (m_CameraRenderFrameIndex != 0 &&
         (m_CurrentRenderView.cameraIdentity != m_AcceptedCameraIdentity ||
@@ -191,13 +192,13 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	m_CurrentPunctualShadowDrawPlan.clear();
 	if (m_Scene != nullptr && m_CurrentRenderSceneSnapshot.sceneReady)
 	{
-		m_CurrentCascadeShadowDrawPlan = m_Scene->BuildCascadeShadowDrawPlan();
+		m_Scene->BuildCascadeShadowDrawPlan(m_CurrentCascadeShadowDrawPlan);
 		m_CurrentPunctualShadowDrawPlan = m_Scene->BuildPunctualShadowDrawPlan(
 			m_CurrentRenderSceneSnapshot.punctualShadowJobs);
 	}
 	else
 	{
-		m_CurrentCascadeShadowDrawPlan = {};
+		m_CurrentCascadeShadowDrawPlan.Clear();
 	}
 
 	// Bloom/DOF 参数仍由共享 UBO 持有。设置事务改写这些 UBO 前，
@@ -230,9 +231,45 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 		}
 		m_ActiveFrameContextSlot = &uploadSlot;
 	}
+	if (!PublishReadySkyLighting())
+		return {VansRenderSubmissionPrepareStatus::RecoverableFailure, "Sky lighting publication could not retire submitted readers"};
+	if (m_Scene && m_CurrentRenderSceneSnapshot.sceneReady)
+	{
+		auto& skyFrame = m_CurrentRenderSceneSnapshot.light.skyLighting;
+		skyFrame = m_Scene->GetMaterialManager()->m_SkyLighting.ResolveFrame(skyFrame.intensity);
+	}
 	// The frame context is the source of truth for the GBuffer writer and readers.
 	CurrentFrameContext().gbufferTargetSlot = GetFrameResourceSlot();
 	const VansFrameResourceSelection frameResources = GetCurrentFrameResourceSelection();
+	if (m_ReflectionProbeUpload)
+	{
+		const auto result = m_ReflectionProbeUpload->Poll();
+		if (result != VK_SUCCESS && result != VK_NOT_READY)
+		{
+			m_DeviceLost = m_DeviceLost || result == VK_ERROR_DEVICE_LOST;
+			m_HasCurrentRenderView = false;
+			return {VansRenderSubmissionPrepareStatus::RecoverableFailure, "Reflection upload completion query failed"};
+		}
+		if (!m_CurrentRenderSceneSnapshot.sceneReady && m_ReflectionProbeUpload->StagingAllocationBytes())
+			m_ReflectionProbeUpload->ReleaseScratch();
+	}
+	if (m_Scene != nullptr && m_CurrentRenderSceneSnapshot.sceneReady)
+	{
+		if (!m_ReflectionProbeUpload) m_ReflectionProbeUpload = std::make_unique<VansReflectionProbePageUpload>(*this);
+		// 探针驱逐按真实时间推进，Editor 与暂停 Play 会冻结场景时钟。
+		const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		if (!m_Scene->GetReflectionProbeSystem()->PrepareStreamingFrame(*m_ReflectionProbeUpload, m_CurrentRenderView,
+			now, frameResources.frameSlot, m_ConfiguredFramesInFlight))
+		{
+			m_HasCurrentRenderView = false;
+			return {VansRenderSubmissionPrepareStatus::RecoverableFailure, "Reflection frame-slot publication failed"};
+		}
+	}
+	if (m_TextureStreaming && m_CurrentRenderSceneSnapshot.sceneReady)
+	{
+		const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		m_TextureStreaming->PrepareFrame(m_CurrentRenderSceneSnapshot.textureDemand, now);
+	}
 	if (m_Scene != nullptr && m_CurrentRenderSceneSnapshot.sceneReady &&
 		!m_Scene->BindFrameDescriptorSetsForSlot(
 			frameResources.frameSlot, frameResources.gbufferTargetSlot))
@@ -292,6 +329,8 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	const glm::mat4 unjitteredViewProjection = view.projection * view.view;
 	const bool resetHistory = view.historyReset != VansRenderViewHistoryReset::None ||
 		m_CurrentCameraFrameIndex == 0;
+	const bool resetSSRHistory = resetHistory ||
+		m_CameraData.screenParams.x != width || m_CameraData.screenParams.y != height;
 
 	m_CameraData.cameraPosition = glm::vec4(view.position, 1.0f);
 	m_CameraData.cameraDirection = glm::vec4(view.forward, 0.0f);
@@ -334,7 +373,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 		static_cast<float>(m_CurrentCameraFrameIndex),
 		static_cast<float>(frame.Timing().elapsedSeconds),
 		GetTemporalUpscaleMipBias(),
-		0.0f);
+		resetSSRHistory ? 1.0f : 0.0f);
 	m_CameraData.cameraParams = glm::vec4(
 		view.nearClip,
 		view.farClip,

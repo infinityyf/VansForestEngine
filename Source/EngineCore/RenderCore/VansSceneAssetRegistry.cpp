@@ -1,4 +1,5 @@
 #include "VansSceneAssetRegistry.h"
+#include "VulkanCore/VansTexture.h"
 
 #include <algorithm>
 #include <iterator>
@@ -57,12 +58,44 @@ namespace VansGraphics
 
 	VansAsset* VansSceneAssetRegistry::FindTexture(const std::string& name)
 	{
+		auto* texture = static_cast<VansTexture*>(LookupTexture(name));
+		if (texture && texture->m_OnlySceneResourcePlan.load(std::memory_order_relaxed))
+			texture->m_OnlySceneResourcePlan.store(false, std::memory_order_relaxed);
+		return texture;
+	}
+
+    VansAsset* VansSceneAssetRegistry::FindTextureByGuid(const std::string& guid) const
+    {
+        auto* texture = static_cast<VansTexture*>(LookupTextureByGuid(guid));
+        if (texture && texture->m_OnlySceneResourcePlan.load(std::memory_order_relaxed))
+            texture->m_OnlySceneResourcePlan.store(false, std::memory_order_relaxed);
+        return texture;
+    }
+
+	void VansSceneAssetRegistry::OwnTextureForPlan(VansAsset& texture)
+	{
+		static_cast<VansTexture&>(texture).m_OnlySceneResourcePlan.store(true, std::memory_order_relaxed);
+	}
+
+	std::vector<std::pair<VansAsset*, Vans::VansAssetGuid>> VansSceneAssetRegistry::CollectUnplannedTextures(
+		const std::unordered_set<std::string>& planned) const
+	{
+		std::vector<std::pair<VansAsset*, Vans::VansAssetGuid>> result;
+		for (const auto& [guid, asset] : m_TextureAssetsByGuid)
+			if (static_cast<VansTexture*>(asset)->m_OnlySceneResourcePlan.load(std::memory_order_relaxed) &&
+				!planned.count(guid.ToString()))
+				result.emplace_back(asset, guid);
+		return result;
+	}
+
+	VansAsset* VansSceneAssetRegistry::LookupTexture(const std::string& name)
+	{
 		if (auto* texture = FindInLookup(m_TextureAssetLookup, name))
 			return texture;
 		return FindAndBackfill(m_Textures, m_TextureAssetLookup, name);
 	}
 
-    VansAsset* VansSceneAssetRegistry::FindTextureByGuid(const std::string& text) const
+    VansAsset* VansSceneAssetRegistry::LookupTextureByGuid(const std::string& text) const
     {
         Vans::VansAssetGuid guid;
         if (!Vans::VansAssetGuid::TryParse(text,guid)) return nullptr;
@@ -239,10 +272,11 @@ namespace VansGraphics
 	void VansSceneAssetRegistry::RemoveMaterial(VansAsset* asset)
 	{
 		const auto found = std::find(m_Materials.rbegin(), m_Materials.rend(), asset);
-		if (found != m_Materials.rend())
-			m_Materials.erase(std::next(found).base());
-		m_MaterialAssetLookup.clear();
-		for (auto* material : m_Materials)
-			RegisterMaterial(material);
+		if (found == m_Materials.rend())
+			return;
+		m_Materials.erase(std::next(found).base());
+		const auto name = m_MaterialAssetLookup.find(asset->m_AssetName);
+		if (name != m_MaterialAssetLookup.end() && name->second == asset)
+			m_MaterialAssetLookup.erase(name);
 	}
 }

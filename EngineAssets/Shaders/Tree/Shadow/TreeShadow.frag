@@ -16,6 +16,7 @@ layout(push_constant) uniform TreeShadowPC
     uint visibleOffset;
     int cascadeIndex;
     uint alphaTestEnabled;
+    layout(offset = 36) float alphaFootprintScale;
 } pc;
 
 layout(location = 0) out vec4 outPut;
@@ -24,8 +25,17 @@ void main()
 {
     int materialIndex = nonuniformEXT(pc.materialIndex);
     float alphaClip = clamp(GetTreeLeafMaterialPayload(materialIndex).scattering.w, 0.0, 1.0);
-    if (pc.alphaTestEnabled != 0u && texture(globalPBRTextures[materialIndex * 5 + 0], frag_uv).a < alphaClip)
-        discard;
+    if (pc.alphaTestEnabled != 0u)
+    {
+        // 交接处的两级网格投影使用同一世界空间透明度采样足迹。
+        int alphaTexture = nonuniformEXT(materialIndex * 5);
+        float scale = pc.alphaFootprintScale;
+        float alpha = scale != 1.0
+            ? textureGrad(globalPBRTextures[alphaTexture], frag_uv, dFdx(frag_uv) * scale, dFdy(frag_uv) * scale).a
+            : texture(globalPBRTextures[alphaTexture], frag_uv).a;
+        if (alpha < alphaClip)
+            discard;
+    }
 
     outPut = vec4(shadowDepth);
 }

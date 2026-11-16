@@ -10,7 +10,7 @@ namespace Vans
 inline constexpr std::size_t MinimumModelLodLevelCount = 1;
 inline constexpr std::size_t MaximumModelLodLevelCount = 2;
 
-// 通用静态模型派生产物契约。运行时只消费资源引用，不依赖减面库或编辑器。
+// 通用模型派生产物契约。运行时只消费资源引用，不依赖减面库或编辑器。
 struct VansModelLodSettings
 {
     std::vector<float> ratios{0.5f, 0.18f};

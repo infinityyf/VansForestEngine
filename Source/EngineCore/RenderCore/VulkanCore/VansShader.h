@@ -172,6 +172,7 @@ namespace VansGraphics
 		VansVKGraphicsPipeline* GetGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts);
 
 		VansVKGraphicsPipeline* GetGraphicsPipeline() const { return m_GraphicsPipeline.get(); };
+		bool CanReplaceMaterialPass(const VansGraphicsShader& current, std::string& error) const;
 
 		void SetDrawStateData(VkBool32 depthTestEnable, VkBool32 depthWriteEnable, VkCompareOp depthCompareOp, VkCullModeFlags cullmode);
 		void ApplyGraphicsStateDesc(const VansGraphicsPipelineStateDesc& graphicsState);
@@ -240,6 +241,7 @@ namespace VansGraphics
 
 	class VansRayTracingShader : public VansShader
 	{
+        friend class VansRayTracing;
 	public:
 
 		VansVKRayTracingPipeline* GetRayTracingPipeline(VansVKDevice* device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts);

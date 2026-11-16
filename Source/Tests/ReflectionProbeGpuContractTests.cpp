@@ -3,6 +3,8 @@
 #include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbeSpatialIndex.h"
 #include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbePageLayout.h"
 #include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbePublication.h"
+#include "../EngineCore/AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
+#include "../EngineCore/SceneCore/VansSceneReflectionProbeConfigReader.h"
 #include <algorithm>
 #include <nlohmann/json.hpp>
 #include <array>
@@ -295,13 +297,15 @@ namespace
 
         VansReflectionProbeSpatialIndex index;
         index.Update(probes);
+        if (pages) index.UpdateResidency(probes);
         header.probeCount = uint32_t(probes.size());
         std::vector<uint8_t> metadata(sizeof(header) + std::max(size_t(1), probes.size()) * sizeof(VansReflectionProbeGPU));
         std::memcpy(metadata.data(), &header, sizeof(header));
         if (!probes.empty()) std::memcpy(metadata.data() + sizeof(header), probes.data(), probes.size() * sizeof(VansReflectionProbeGPU));
-        std::vector<uint8_t> spatial(sizeof(ReflectionProbeIndexHeader) + index.GetWords().size() * sizeof(uint32_t));
+        const auto& words = pages ? index.GetResidentWords() : index.GetWords();
+        std::vector<uint8_t> spatial(sizeof(ReflectionProbeIndexHeader) + words.size() * sizeof(uint32_t));
         std::memcpy(spatial.data(), &index.GetHeader(), sizeof(ReflectionProbeIndexHeader));
-        std::memcpy(spatial.data() + sizeof(ReflectionProbeIndexHeader), index.GetWords().data(), index.GetWords().size() * sizeof(uint32_t));
+        std::memcpy(spatial.data() + sizeof(ReflectionProbeIndexHeader), words.data(), words.size() * sizeof(uint32_t));
         const std::array<VkDeviceSize, 4> sizes = {metadata.size(), spatial.size(), queries.size() * sizeof(glm::vec4), queries.size() * sizeof(glm::uvec4)};
         gpu.Buffer(0, sizes[0], metadata.data()); gpu.Buffer(1, sizes[1], spatial.data());
         gpu.Buffer(2, sizes[2], queries.data()); gpu.Buffer(3, sizes[3], nullptr);
@@ -411,7 +415,8 @@ namespace
             {
                 const auto& value = static_cast<const glm::vec4*>(mapped)[i];
                 const uint32_t cube = uint32_t(std::lround(queries[i].x / 12));
-                const uint32_t face = uint32_t(queries[i].w) % 64u % 6u, mip = (uint32_t(queries[i].w) % 64u) / 6u;
+                const uint32_t encoded = uint32_t(std::abs(queries[i].w));
+                const uint32_t face = encoded % 64u % 6u, mip = (encoded % 64u) / 6u;
                 glm::vec4 expected(publication && phase >= 7 && cube == publicationCube ? 0.875f : float(cube + 1) / 2048, float(face) / 8, float(mip) / 8, 1);
                 if (IsReflectionProbeIsolatedDebugView(static_cast<ReflectionProbeDebugView>(header.debugView)))
                 {
@@ -509,7 +514,17 @@ bool TestReflectionProbePagesGpuContract()
             header.debugView = view; header.lightingParams.z = 1.0f / 3.0f; header.lightingParams.w = 2.0f;
             if (!RunCase(("material-independent-diagnostic-" + std::to_string(view)).c_str(), probes, header, queries, true)) return false;
         }
-        return true;
+        queries.clear();
+        constexpr float projectedFace = -float(1u + 3u * 64u);
+        for (uint32_t i = 0; i < probes.size(); ++i)
+        {
+            const float centerX = float(i) * 12;
+            probes[i].regionAndFlags.y |= 2u;
+            probes[i].capturePositionAndLayer = {centerX + 1.5f, 0.0f, 1.5f, 0.0f};
+            queries.emplace_back(centerX - 2.0f + 0.001f, 0, 0, projectedFace);
+            queries.emplace_back(centerX - 2.0f - 0.001f, 0, 0, projectedFace);
+        }
+        return RunCase("box-projection-through-fade", probes, {}, queries, true);
     }
     catch (const std::exception& error)
     {
@@ -581,20 +596,28 @@ bool TestReflectionProbeGpuContract(const char* scenePath)
             std::ifstream file(scenePath);
             if (!file) throw std::runtime_error("Cannot read requested probe test scene");
             nlohmann::json scene; file >> scene;
+            Vans::VansSceneReflectionProbeConfig config;
+            std::string error;
+            if (!Vans::VansSceneReflectionProbeConfigReader::Read(Vans::DecodeSerializedValueJson(scene), config, error))
+                throw std::runtime_error(error);
             probes.clear();
-            const auto vector = [](const nlohmann::json& value) { return glm::vec3(value[0].get<float>(), value[1].get<float>(), value[2].get<float>()); };
-            for (const auto& source : scene.at("settings").at("reflectionProbes").at("probes"))
+            const auto vector = [](const std::array<float, 3>& value) { return glm::vec3(value[0], value[1], value[2]); };
+            for (const auto& partition : config.partitions)
             {
-                if (source.value("type", "baked") == "sky") continue;
-                VansReflectionProbeGPU p{};
-                p.positionAndRadius = glm::vec4(vector(source.at("position")), source.value("radius", 10.0f));
-                p.boxMinAndType = glm::vec4(vector(source.at("boxMin")), source.value("shape", "box") == "box" ? 1.0f : 0.0f);
-                p.boxMaxAndPriority = glm::vec4(vector(source.at("boxMax")), source.value("priority", 1.0f));
-                p.fadeAndIntensity = {source.value("blendDistance", 1.0f), source.value("intensity", 1.0f), 0, 0};
-                p.regionAndFlags.y = source.value("enabled", true) ? 1u : 0u;
-                probes.push_back(p);
+                for (const auto& source : partition.probes)
+                {
+                    VansReflectionProbeGPU probe{};
+                    probe.positionAndRadius = glm::vec4(vector(source.position), source.radius);
+                    probe.boxMinAndType = glm::vec4(vector(source.boxMin), source.shape == Vans::VansReflectionProbeShape::Box ? 1.0f : 0.0f);
+                    probe.boxMaxAndPriority = glm::vec4(vector(source.boxMax), source.priority);
+                    probe.fadeAndIntensity = {source.blendDistance, source.intensity, 0, 0};
+                    probe.regionAndFlags.y = partition.enabled && source.enabled ? 1u : 0u;
+                    probes.push_back(probe);
+                }
             }
-            if (!RunCase("requested-scene", probes, {}, Queries(probes))) return false;
+            ReflectionProbeBufferHeader header;
+            header.maxBlendCount = config.lighting.maxBlendCount;
+            if (!RunCase("requested-scene", probes, header, Queries(probes))) return false;
         }
         return true;
     }

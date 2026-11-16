@@ -7,7 +7,8 @@ struct GIProbeState
     vec4 relocationAndConfidence;
     // xyz：最近一次实际追踪偏移；w：封闭实体/地形背面球面比例，不包含薄体素。
     vec4 traceOffsetAndBackface;
-    // x：0 待首次更新、1 已发布；y：更新帧；z：已发布完整球面的方向数（100/400）；w：近距背面数。
+    // x：0 待首次更新、1 已发布；y：更新帧；z：已发布完整球面的方向数（100/400）。
+    // w：clipmap 模式为近距背面数；fixed-world 模式为发布时的物理 slot generation。
     uvec4 metadata;
 };
 

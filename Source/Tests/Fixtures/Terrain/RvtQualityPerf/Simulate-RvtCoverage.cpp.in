@@ -1,0 +1,103 @@
+// 2026-11-05: isolated CPU admission analysis; no renderer or GPU work.
+// Includes the production selector. Input/output are evidence data, not engine state.
+#include "../../../../EngineCore/RenderCore/Decal/VansTerrainRvtPairSelection.h"
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+using namespace VansGraphics;
+struct Page { uint32_t mip, x, z; uint64_t pixels; };
+static uint32_t Key(const Page& p) { return (p.mip * 4096u + p.x) * 4096u + p.z + 1u; }
+static Page Parent(Page p, uint32_t mip) { const auto shift = mip - p.mip; return {mip, p.x >> shift, p.z >> shift, p.pixels}; }
+
+int main(int argc, char** argv)
+{
+    if (argc < 3) return 2;
+    std::ifstream input(argv[1]);
+    uint32_t baseAxis, capacity, count;
+    input >> baseAxis >> capacity >> count;
+    if (!input || baseAxis != 4096 || capacity != 32) return 3;
+    std::vector<Page> pages(count);
+    for (auto& p : pages) input >> p.mip >> p.x >> p.z >> p.pixels;
+    if (!input) return 4;
+    const uint32_t coverageBudget = static_cast<uint32_t>(std::stoul(argv[2]));
+    if (coverageBudget != 1 && coverageBudget != 8) return 5;
+    std::unordered_set<uint32_t> resident;
+    if (argc >= 4)
+    {
+        std::ifstream previous(argv[3]); uint32_t key;
+        while (previous >> key) resident.insert(key);
+    }
+    std::map<uint32_t, Page> measured, fallback;
+    for (const auto& p : pages) measured.emplace(Key(p), p);
+    if (coverageBudget == 1)
+    {
+        const Page root{12, 0, 0, 0}; fallback.emplace(Key(root), root);
+    }
+    else
+    {
+        for (uint32_t minimumMip = 0; ; ++minimumMip)
+        {
+            fallback.clear();
+            for (const auto& p : pages)
+            {
+                auto parent = Parent(p, std::max(minimumMip, std::min(12u, p.mip + 1)));
+                const auto key = Key(parent);
+                auto [entry, inserted] = fallback.emplace(key, parent);
+                if (!inserted) entry->second.pixels += p.pixels;
+            }
+            if (fallback.size() <= coverageBudget) break;
+        }
+    }
+    std::vector<uint32_t> coverage;
+    for (const auto& item : fallback) coverage.push_back(item.first);
+    std::sort(pages.begin(), pages.end(), [](const auto& a, const auto& b) { return a.mip < b.mip; });
+    std::unordered_map<uint32_t, uint64_t> inherited;
+    std::vector<VansTerrainRvtPairDemand> pairs;
+    for (const auto& p : pages)
+    {
+        const auto key = Key(p);
+        const auto ceil = inherited[key];
+        if (p.pixels <= ceil) continue;
+        const auto floor = p.pixels - ceil;
+        const auto parentKey = Key(Parent(p, std::min(12u, p.mip + 1)));
+        if (p.mip < 12) inherited[parentKey] += floor;
+        if (measured.count(parentKey) || fallback.count(parentKey))
+            pairs.push_back({key, parentKey, floor * (resident.count(key) ? 9u : 8u), floor, p.mip});
+    }
+    std::unordered_set<uint32_t> selected(coverage.begin(), coverage.end());
+    size_t additional = 0;
+    for (const auto& p : measured) if (!selected.count(p.first)) ++additional;
+    if (selected.size() + additional <= capacity)
+        for (const auto& p : measured) selected.insert(p.first);
+    else
+        for (const auto index : VansSelectTerrainRvtPairs(pairs, coverage, capacity))
+        {
+            selected.insert(pairs[index].detailKey);
+            selected.insert(pairs[index].parentKey);
+        }
+    std::vector<uint32_t> sorted(selected.begin(), selected.end());
+    std::sort(sorted.begin(), sorted.end());
+    uint64_t floorSamples = 0, pairedSamples = 0;
+    for (const auto& p : pairs)
+    {
+        floorSamples += p.pixels;
+        if (selected.count(p.detailKey) && selected.count(p.parentKey)) pairedSamples += p.pixels;
+    }
+    std::cout << "{\"coverageBudget\":" << coverageBudget << ",\"floorSamples\":" << floorSamples
+        << ",\"pairedSamples\":" << pairedSamples << ",\"coverage\":[";
+    bool first = true;
+    for (const auto& p : fallback)
+    {
+        if (!first) std::cout << ','; first = false;
+        std::cout << "{\"key\":" << p.first << ",\"mip\":" << p.second.mip << ",\"x\":" << p.second.x << ",\"z\":" << p.second.z << '}';
+    }
+    std::cout << "],\"selected\":[";
+    first = true;
+    for (const auto key : sorted) { if (!first) std::cout << ','; first = false; std::cout << key; }
+    std::cout << "]}" << std::endl;
+}

@@ -429,12 +429,11 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
         for(size_t i=assigned.size();i<textures.size();++i) scene.AddTextureAsset(textures[i].get());
         auto* manager=scene.GetMaterialManager();
         manager->m_GlobalPBRParamData.resize(1);manager->m_GlobalClothParamData.resize(1);
-        manager->m_GlobalPBRTextures={&defaults[0]->GetImage(),&defaults[1]->GetImage(),
-            &defaults[0]->GetImage(),&defaults[2]->GetImage(),&defaults[3]->GetImage()};
+        manager->InitializeGlobalTextureBindings({defaults[0],defaults[1],defaults[0],defaults[2],defaults[3]});
         Require(manager->FlushMaterialPayload(cloth),"initial Cloth CPU payload");
         auto instance=GIInstanceMaterialGPU::ResolveCloth(0,false,.5f,false,{1,1,1},1);
         instance.clothMaterialIndex=0;scene.GetTLASInstanceMaterials().push_back(instance);
-        for(size_t i:{0u,1u,3u,2u,3u}) scene.GetTLASInstanceTextures().push_back(defaults[i]->GetImage());
+        for(size_t i:{0u,1u,3u,2u,3u}) scene.GetTLASInstanceTextureBindings().push_back(defaults[i]);
         MaterialTransactionBackend backend(*gpu.device);NoMaterialFrameSource source;
         VansRenderSystem renderSystem(backend,source,true);
         Require(renderSystem.InitializeFrameExecution(),"material RenderThread startup");
@@ -507,7 +506,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             std::memcpy(&snapshotParameters,snapshot.cloth.bytes.data(),sizeof(snapshotParameters));
             Require(snapshotParameters.flags.x==uint32_t(masked)&&
                 snapshotParameters.flags.z==uint32_t(masked),"Cloth snapshot flags restored");
-            Require(scene.GetTLASInstanceTextures()[2].GetImageView()==
+            Require(std::get<VansTexture*>(scene.GetTLASInstanceTextureBindings()[2])->GetImage().GetImageView()==
                 (masked?assigned[6]:defaults[3])->GetImage().GetImageView(),"GI instance opacity/neutral texture refresh");
             return snapshot;
         };

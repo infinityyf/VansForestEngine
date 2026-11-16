@@ -43,6 +43,7 @@ struct VansSceneDirectionalLightComponentConfig
 
 struct VansScenePointLightComponentConfig
 {
+    bool enabled = true;
     VansSceneLightCookieConfig cookie;
 	std::optional<std::array<float, 3>> color;
 	std::optional<float> intensity;
@@ -53,6 +54,7 @@ struct VansScenePointLightComponentConfig
 
 struct VansSceneSpotLightComponentConfig
 {
+    bool enabled = true;
     VansSceneLightCookieConfig cookie;
 	std::optional<std::array<float, 3>> color;
 	std::optional<float> intensity;

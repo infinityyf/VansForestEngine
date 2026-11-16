@@ -6,7 +6,7 @@ vec3 SSGI_NormalFromDerivatives(vec3 dx, vec3 dy, vec3 fallback)
 {
     float lx = dot(dx, dx);
     float ly = dot(dy, dy);
-    if (lx <= 1e-20 || ly <= 1e-20)
+    if (!(lx > 1e-20 && ly > 1e-20) || isinf(lx) || isinf(ly))
         return fallback;
     // 先去除长度单位，再检查夹角，避免把毫米级合法三角形判为退化。
     vec3 n = cross(dx * inversesqrt(lx), dy * inversesqrt(ly));
@@ -84,7 +84,7 @@ vec4 SSGI_EncodeSurface(vec3 position, vec3 normal, float material)
 bool SSGI_HistorySurfaceMatches(vec4 history, vec4 position, vec3 geometricNormal,
     vec3 shadingNormal, float material, float footprint)
 {
-    if (history.w < 65536.0) return false;
+    if (!(history.w >= 65536.0 && history.w <= 16777215.0)) return false;
     uint packed = uint(history.w);
     vec3 normal = SSGI_DecodeNormal(vec2(packed & 255u, (packed >> 8u) & 255u) / 255.0);
     if (abs(float((packed >> 16u) - 1u) - round(material)) > 0.25 ||

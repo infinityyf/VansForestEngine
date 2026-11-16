@@ -39,6 +39,14 @@ struct VansTerrainWetSurfaceSettings
 	float roughness = 0.18f;
 };
 
+struct VansTerrainRvtSettings
+{
+	bool enabled = false;
+	float texelsPerMeter = 16.0f;
+};
+
+bool ValidateTerrainRvtSettings(const VansTerrainRvtSettings& settings);
+
 struct VansTerrainAssetSettings
 {
 	float terrainSize = 1024.0f;
@@ -57,6 +65,7 @@ struct VansTerrainAssetSettings
 	float heightDetailFadeStart = 0.70f;
 	VansTerrainWetSurfaceSettings wetSurface;
 	VansTerrainPuddleSettings puddle;
+	VansTerrainRvtSettings rvt;
 };
 
 // 地形资产是编辑、运行时渲染和 Play 初始化共享的不可变数据快照。

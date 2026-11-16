@@ -136,4 +136,4 @@ namespace VansGraphics
     };
 }
 
-void RegisterEngineShaders();
+void RegisterEngineShaders(bool registerScreenProbeRayQuery = false);

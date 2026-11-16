@@ -100,7 +100,7 @@ VansSceneEntityCreationService::Result CommitCreatedEntity(
             " factory did not produce an entity id" };
 
     const Vans::VansSerializedValue runtimeEntity = entity;
-    auto createRuntimeEntity = [&editorAPI, runtimeEntity]()
+    auto createRuntimeEntity = [&editorAPI, runtimeEntity](const Vans::VansSceneDocument&)
     {
         Vans::EditorAPI::RuntimeSceneEntitiesCreateRequest createRequest;
         createRequest.sceneEntities.push_back(runtimeEntity);
@@ -109,7 +109,7 @@ VansSceneEntityCreationService::Result CommitCreatedEntity(
 
     Vans::SceneEditLifecycleHooks hooks;
     hooks.afterExecute = createRuntimeEntity;
-    hooks.afterUndo = [&editorAPI, entityGuid]()
+    hooks.afterUndo = [&editorAPI, entityGuid](const Vans::VansSceneDocument&)
     {
         Vans::EditorAPI::RuntimeEntityDestroyRequest destroyRequest;
         destroyRequest.entityGuid = entityGuid;

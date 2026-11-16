@@ -90,6 +90,10 @@ namespace VansGraphics
 		virtual VansGpuMemorySnapshot QueryGpuMemorySnapshot() const { return {}; }
         virtual bool CaptureFinalDisplay(VansDisplayCapture&,std::string& error)
         {error="Display capture is unavailable on this graphics backend.";return false;}
+        virtual bool CaptureGIViews(const std::string&,std::string& error)
+        {error="GI view capture is unavailable on this graphics backend.";return false;}
+        virtual bool CaptureSkyLighting(const std::string&, std::string& error)
+        { error = "Sky lighting capture is unavailable on this graphics backend."; return false; }
 
 		//获取底层device指针
 		virtual void* GetNativeGraphicsDevice() = 0;

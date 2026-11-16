@@ -340,9 +340,9 @@ namespace
         auto& rollbackSetup=report["stages"]["coverage-rollback-setup"];
         apply({{1,24},{0,48},{0,-12}},clone);drain(world,rollbackSetup);
         const auto originalMaterials=scene.GetMaterialManager()->GetGIVoxelMaterialInputs();
-        std::vector<VansTexture*> bindings;
+        std::vector<std::shared_ptr<const VansTextureReference>> bindings;
         for(const auto& item:*originalMaterials)bindings.push_back(item.second.baseColorTexture);
-        Check(bindings.size()==3 && std::set<VansTexture*>(bindings.begin(),bindings.end()).size()==3,
+        Check(bindings.size()==3 && std::set<std::shared_ptr<const VansTextureReference>>(bindings.begin(),bindings.end()).size()==3,
             "Coverage rollback fixture requires three distinct existing texture bindings");
         const auto changedBindings=[&](uint32_t shift)
         {
@@ -409,7 +409,7 @@ namespace
         {
             auto& material=*item.second;
             auto* manager=scene.GetMaterialManager();
-            material.m_BaseColorTexture=retryInput->at(&material).baseColorTexture;manager->FlushMaterialPayload(material);
+            material.m_BaseColorTexture=retryInput->at(&material).baseColorTexture->Resolve();manager->FlushMaterialPayload(material);
         }
         world.ApplyMaterials(scene.GetMaterialManager()->GetGIVoxelMaterialInputs());
         drain(world,report["stages"]["coverage-rollback-retry"]);verify("coverage-rollback-retry");

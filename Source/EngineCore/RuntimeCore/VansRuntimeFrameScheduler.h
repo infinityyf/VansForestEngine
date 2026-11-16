@@ -36,6 +36,7 @@ class IVansRuntimeFramePort
 	virtual void CaptureCameraControlBase(const VansRuntimeFrameContext& context) = 0;
 	virtual void UpdateTimelinesCamera(const VansRuntimeFrameContext& context) = 0;
 	virtual void ResolveCameraControlFrame(const VansRuntimeFrameContext& context) = 0;
+	virtual void AdvanceCrowd(const VansRuntimeFrameContext& context) = 0;
 };
 
 class IVansRuntimeFramePreviewPort

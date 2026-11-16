@@ -69,6 +69,9 @@ VansScenePhysicsBuildResult VansScenePhysicsComponentBuilder::BuildPhysicsAndCha
 	{
 		auto* controllerComponent = new VansScriptCharacterControllerComponent();
 		controllerComponent->m_ControllerNode = controllerNode.get();
+		const bool enabled = components.characterController->enabled.value_or(true);
+		controllerNode->SetEnabled(enabled);
+		controllerComponent->m_Enabled = enabled;
 		scene.RegisterCharacterControllerNode(controllerNode.release());
 		object.AddComponent(controllerComponent);
 		result.characterController = controllerComponent;

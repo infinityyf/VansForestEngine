@@ -1,5 +1,9 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKDevice.h"
+#include "VansVKTextureStreaming.h"
+#include "VansVKSampler.h"
+#include "VansTexture.h"
+#include "../ReflectionProbeCore/VansReflectionProbePageUpload.h"
 #include "../../../Graphics/Vulkan/VansStreamlineRuntime.h"
 #include "VansVKMemoryManager.h"
 #include "VansVKMemoryAllocator.h"
@@ -13,6 +17,7 @@
 #include "../VansScene.h"
 #include "../VansRenderBootstrapSettings.h"
 #include "../../Interfaces/INativeWindowProvider.h"
+#include "../../RuntimeCore/VansThreadContract.h"
 #include "../../VansTimer.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
@@ -26,6 +31,158 @@
 
 namespace VansGraphics
 {
+	VansVKDevice::VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider)
+	{
+		m_RenderWidth = resolution.width;
+		m_RenderHeight = resolution.height;
+		m_GraphicsAPI = GRAPHICS_API::VULKAN;
+		m_NativeWindowProvider = nativeWindowProvider;
+		m_VulkanInitialized = VulkanSetUp(resolution);
+	}
+
+	VansVKDevice::~VansVKDevice()
+	{
+		m_GraphicsAPI = GRAPHICS_API::INVALIDE;
+		if (m_VulkanInitialized) VulkanDestroy();
+	}
+
+	void VansVKDevice::SetTextureStreamingIO(std::shared_ptr<Vans::VansAsyncIO> io)
+	{
+		m_TextureStreamingIO = std::move(io);
+	}
+
+	VansVKTextureStreaming* VansVKDevice::GetOrCreateTextureStreaming()
+	{
+		if (!m_TextureStreamingIO)
+			return nullptr;
+		if (!m_TextureStreaming)
+			m_TextureStreaming = std::make_unique<VansVKTextureStreaming>(*this,
+				*m_TextureStreamingIO, 256ull * 1024 * 1024);
+		return m_TextureStreaming.get();
+	}
+
+	std::uint64_t VansVKDevice::GetTextureStreamHandle(const VansTexture& texture)
+	{
+		return texture.m_StreamingHandle;
+	}
+
+	bool VansVKDevice::MatchesTextureStreamSampler(const VansTexture& texture, VkSamplerAddressMode addressMode)
+	{
+		return texture.m_StreamingHandle && texture.m_StreamingAddressMode == addressMode;
+	}
+
+	bool VansVKDevice::RegisterTextureStream(VansTexture& texture, VansTexture* fallback, VansTextureStreamSource source,
+		bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode)
+	{
+		auto* streaming = source.locator ? GetOrCreateTextureStreaming() : nullptr;
+		return streaming && streaming->Register(texture, fallback, std::move(source),
+			srgb, useCompress, importChannels, addressMode) != 0;
+	}
+
+	void VansVKDevice::UnregisterTextureStream(VansTexture& texture)
+	{
+		if (m_TextureStreaming && texture.m_StreamingHandle)
+			m_TextureStreaming->Unregister(texture.m_StreamingHandle);
+	}
+
+	bool VansVKDevice::ReplaceTextureStreamSource(std::uint64_t texture, VansTextureStreamSource source,
+		Vans::VansReadFileMetadata file, bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode)
+	{
+		VANS_ASSERT_RENDER_THREAD();
+		return m_TextureStreaming && m_TextureStreaming->ReplaceSource(texture, std::move(source), file,
+			srgb, useCompress, importChannels, addressMode);
+	}
+
+	bool VansVKDevice::CanKeepStreamedTexture(const VansTexture& texture, const Vans::VansReadFileMetadata& file,
+		std::uint32_t maxResidentDimension, bool srgb, bool useCompress, int importChannels,
+		VkSamplerAddressMode addressMode) const
+	{
+		return m_TextureStreaming && m_TextureStreaming->CanKeepResident(texture, file, maxResidentDimension,
+			srgb, useCompress, importChannels, addressMode);
+	}
+
+	std::shared_ptr<const VansTextureResidencyTicket> VansVKDevice::PrepareResidentTexture(const VansTexture* texture,
+		VansTextureStreamSource source, const Vans::VansReadFileMetadata& file, bool srgb, bool useCompress, int importChannels,
+		VkSamplerAddressMode addressMode, VansTextureResidencyTarget target)
+	{
+		auto* streaming = source.locator ? GetOrCreateTextureStreaming() : nullptr;
+		return streaming ? streaming->PrepareResident(texture, std::move(source), file,
+			srgb, useCompress, importChannels, addressMode, target) : nullptr;
+	}
+
+	void VansVKDevice::DiscardPreparedResidentTexture(const VansTextureResidencyTicket& ticket)
+	{
+		if (m_TextureStreaming)
+			m_TextureStreaming->DiscardPreparedResident(ticket);
+	}
+
+	void VansVKDevice::CommitPreparedResidentTextureAtIdle(VansTexture& texture,
+		const VansTextureResidencyTicket& ticket, const Vans::VansReadFileMetadata& file)
+	{
+		m_TextureStreaming->CommitPreparedResidentAtIdle(texture, ticket, file);
+	}
+
+	void VansVKDevice::KeepResidentTextureAtIdle(VansTexture& texture, const Vans::VansReadFileMetadata& file)
+	{
+		const auto handle = texture.m_StreamingHandle;
+		auto& image = texture.GetImage();
+		const auto extent = image.GetImageDimension();
+		image.m_AllocationLease.reset();
+		texture.m_CookedImageFile = file;
+		UnregisterTextureStream(texture);
+		VANS_LOG("[TextureStreaming] Kept resident texture=" << handle
+			<< " extent=" << extent.width << 'x' << extent.height);
+	}
+
+	void VansVKDevice::CommitResidentTextureAtIdle(VansTexture& texture, VansTexture& candidate)
+	{
+		const auto handle = texture.m_StreamingHandle;
+		auto& replacement = candidate.GetImage();
+		if (const auto sampler = texture.GetImage().m_SharedSampler)
+		{
+			VansVKSampler::DestroySampler(m_VansVKLogicDevice, replacement.m_Sampler);
+			replacement.m_SharedSampler = sampler;
+			replacement.m_Sampler = *sampler;
+		}
+		const auto extent = replacement.GetImageDimension();
+		texture.ExchangeStreamedImage(replacement);
+		texture.m_RetainedRgba8Image = std::move(candidate.m_RetainedRgba8Image);
+		texture.m_CookedImageFile = std::move(candidate.m_CookedImageFile);
+		UnregisterTextureStream(texture);
+		VANS_LOG("[TextureStreaming] Fixed resident texture=" << handle
+			<< " extent=" << extent.width << 'x' << extent.height);
+	}
+
+	bool VansVKDevice::HasTextureStreams() const
+	{
+		return m_TextureStreaming && m_TextureStreaming->HasBindings();
+	}
+
+	void VansVKDevice::ClearTextureStreamingAtIdle()
+	{
+		m_TextureStreaming.reset();
+		for (auto& slot : m_FrameContextRingSlots)
+			slot.textureReaderLeases.clear();
+	}
+
+	bool VansVKDevice::CanPublishStreamedTexture() const
+	{
+		return m_ActiveFrameContextSlot && m_Scene && m_CurrentRenderSceneSnapshot.sceneReady && !m_DeviceLost;
+	}
+
+	void VansVKDevice::PublishStreamedTexture(VansTexture& texture, VansVKImage& candidate, bool contentChanged)
+	{
+		VANS_ASSERT_RENDER_THREAD();
+		auto& previous = texture.GetImage();
+		if (previous.HasResources())
+			for (auto& slot : m_FrameContextRingSlots)
+				if (slot.gpuWorkPending || slot.submitGraph.HasPendingWork() || slot.projectPreludeSubmit.HasPendingWork())
+					slot.textureReaderLeases.push_back(previous.RetainNativeResources());
+
+		texture.ExchangeStreamedImage(candidate);
+		m_Scene->GetMaterialManager()->MarkBindlessImageChanged(texture, contentChanged);
+	}
+
 	std::vector<const char*> RayTracingDeviceExtensions =
 	{
 		VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
@@ -209,7 +366,7 @@ namespace VansGraphics
 		return false;
 	}
 
-	bool VansVKDevice::CheckPhysicDeviceFeature(VkPhysicalDevice device)
+	bool VansVKDevice::CheckPhysicDeviceFeature(VkPhysicalDevice device, bool rayQueryExtension)
 	{
 		// Vulkan 1.1/1.2 promoted features must be requested through the versioned
 		// feature structs only. Chaining their legacy extension structs alongside
@@ -217,6 +374,8 @@ namespace VansGraphics
 		m_DeviceFeatures2 = {};
 		m_Features11 = {};
 		m_Features12 = {};
+        m_RayQueryFeature = {};
+        m_RayQueryFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
 		m_Features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 		m_Features12.pNext = nullptr;
 
@@ -226,7 +385,7 @@ namespace VansGraphics
 		if (kVansRenderBootstrapSettings.requestRayTracing)
 		{
 			m_RaytracingFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
-			m_RaytracingFeature.pNext = nullptr;
+			m_RaytracingFeature.pNext = rayQueryExtension ? &m_RayQueryFeature : nullptr;
 
 			m_AcceralteFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
 			m_AcceralteFeature.pNext = &m_RaytracingFeature;
@@ -731,7 +890,7 @@ namespace VansGraphics
 
 
 			//check feature
-			if (!CheckPhysicDeviceFeature(device))
+			if (!CheckPhysicDeviceFeature(device, IsExtensionSupported(available_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME)))
 			{
 				continue;
 			}
@@ -786,6 +945,11 @@ namespace VansGraphics
 			// Timestamp queries are comparable across submissions only when a
 			// calibrated timestamps extension is enabled on this logical device.
 			std::vector<char const*> enabled_extensions = desired_extensions;
+            if (SupportsRayQuery())
+                enabled_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+			bool memoryBudgetEnabled = IsExtensionSupported(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+			if (memoryBudgetEnabled)
+				enabled_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 			const char* calibratedExtension = nullptr;
 #if VANS_PROFILER_ENABLED
 			if (IsExtensionSupported(available_extensions, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
@@ -813,16 +977,18 @@ namespace VansGraphics
 
 			m_VansVKLogicDevice = VK_NULL_HANDLE;
 			VkResult result = VansGraphics::vkCreateDevice(device, &device_create_info, nullptr, &m_VansVKLogicDevice);
-			if ((result != VK_SUCCESS || m_VansVKLogicDevice == VK_NULL_HANDLE) && calibratedExtension != nullptr)
+			if ((result != VK_SUCCESS || m_VansVKLogicDevice == VK_NULL_HANDLE) &&
+				enabled_extensions.size() > desired_extensions.size())
 			{
-				// This extension only improves profiler evidence; failure must
-				// not prevent the renderer from using the selected device.
-				enabled_extensions.pop_back();
+				enabled_extensions.resize(desired_extensions.size());
+                m_RayQueryFeature.rayQuery = VK_FALSE;
+                m_RaytracingFeature.pNext = nullptr;
 				device_create_info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
 				device_create_info.ppEnabledExtensionNames = enabled_extensions.data();
 				m_VansVKLogicDevice = VK_NULL_HANDLE;
 				result = VansGraphics::vkCreateDevice(device, &device_create_info, nullptr, &m_VansVKLogicDevice);
 				calibratedExtension = nullptr;
+				memoryBudgetEnabled = false;
 			}
 			if ((result != VK_SUCCESS) || (m_VansVKLogicDevice == VK_NULL_HANDLE))
 			{
@@ -834,6 +1000,7 @@ namespace VansGraphics
 			}
 
 			m_CalibratedTimestampsEnabled = calibratedExtension != nullptr;
+			m_MemoryBudgetEnabled = memoryBudgetEnabled;
 			VANS_LOG("[VansVKDevice] Selected physical device: " << selectedProperties.deviceName);
 			return true;
 		}
@@ -927,7 +1094,7 @@ namespace VansGraphics
 
 		VansVKMemoryManager::GetInstance()->BindDevice(*this);
 		// Bring up the VMA allocator before any buffer/image is created.
-		if (!VansVKMemoryAllocator::Get().Initialize(*this, VK_API_VERSION_1_2))
+		if (!VansVKMemoryAllocator::Get().Initialize(*this, VK_API_VERSION_1_2, m_MemoryBudgetEnabled))
 		{
 			VANS_LOG_ERROR("Failed to initialize VMA allocator.");
 			return false;
@@ -959,6 +1126,8 @@ namespace VansGraphics
 			}
 			m_ProjectRenderPassRuntime.ShutdownAtIdle();
 			m_RenderTextureCatalog.Clear();
+			m_ReflectionProbeUpload.reset();
+			ClearTextureStreamingAtIdle();
 			m_FrameQueueTimelines.Shutdown();
 			VANS_LOG("[VansVKDevice] Shutdown stage: submit orchestrator released");
 			// Persist cache entries before shader-owned pipeline objects are released.

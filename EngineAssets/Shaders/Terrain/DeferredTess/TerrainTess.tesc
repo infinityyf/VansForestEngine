@@ -11,6 +11,7 @@ layout(location = 1) in vec2 vsOutOffset[];
 layout(location = 2) in float vsOutScale[];
 layout(location = 3) flat in uint vsOutEdgeFlags[];
 layout(location = 4) in vec2 vsOutMorphRange[];
+layout(location = 5) flat in uint vsOutClipMask[];
 
 layout(location = 0) out vec2 tcsOutLocalXZ[];
 layout(location = 1) patch out vec2 tcsPatchOffset;
@@ -73,14 +74,28 @@ float TerrainEdgeTessLevel(vec2 localA, vec2 localB, vec3 worldA, vec3 worldB)
 
 void main()
 {
-    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
-    tcsOutLocalXZ[gl_InvocationID] = vsOutLocalXZ[gl_InvocationID];
-
-    tcsShadowWorldPosition[gl_InvocationID] = TerrainControlWorldPosition(vsOutLocalXZ[gl_InvocationID]);
+    // The TES stays within this triangle in XZ and within its patch height bounds in Y.
+    // Reject only if the three full height segments are outside the same plane.
+    bool outside = (vsOutClipMask[0] & vsOutClipMask[1] & vsOutClipMask[2]) != 0u;
+    if (!outside)
+    {
+        gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;
+        tcsOutLocalXZ[gl_InvocationID] = vsOutLocalXZ[gl_InvocationID];
+        tcsShadowWorldPosition[gl_InvocationID] = TerrainControlWorldPosition(vsOutLocalXZ[gl_InvocationID]);
+    }
     barrier();
 
     if (gl_InvocationID == 0)
     {
+        if (outside)
+        {
+            gl_TessLevelOuter[0] = 0.0;
+            gl_TessLevelOuter[1] = 0.0;
+            gl_TessLevelOuter[2] = 0.0;
+            gl_TessLevelInner[0] = 0.0;
+            return;
+        }
+
         tcsPatchOffset = vsOutOffset[0];
         tcsPatchScale = vsOutScale[0];
         tcsPatchEdgeFlags = vsOutEdgeFlags[0];

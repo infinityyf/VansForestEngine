@@ -48,6 +48,7 @@ namespace VansGraphics
                           { "PreConvolvedSpecularEnvironment", VansRenderResourceUsage::SampledRead },
                           { "TileLightLists", VansRenderResourceUsage::StorageRead },
                           { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
+                          { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
                           { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
                           { "PunctualShadowAtlas1", VansRenderResourceUsage::SampledRead },
                           { "PunctualShadowMeta", VansRenderResourceUsage::StorageRead } },
@@ -103,6 +104,15 @@ namespace VansGraphics
 			desc.enabled = VansRenderPassCatalog::IsPassEnabled(entry.condition, features);
 			desc.reads = entry.reads;
 			desc.writes = entry.writes;
+            if(features.usesFixedWorldGI && std::strcmp(entry.name,VansRenderPassNames::GITrace)==0)
+            {
+                desc.reads.push_back({"GBuffer2",VansRenderResourceUsage::SampledRead});
+                desc.reads.push_back({"Normal",VansRenderResourceUsage::SampledRead});
+                desc.reads.push_back({"GBuffer1",VansRenderResourceUsage::SampledRead});
+                desc.writes.push_back({"GIReceiverVisibilityBias",VansRenderResourceUsage::StorageWrite});
+            }
+            if(features.usesFixedWorldGI && std::strcmp(entry.name,VansRenderPassNames::GIData)==0)
+                desc.reads.push_back({"GIReceiverVisibilityBias",VansRenderResourceUsage::StorageRead});
             if (features.hasHair && std::strcmp(entry.name, VansRenderPassNames::TransparentPostProcess) == 0)
             {
                 desc.reads.push_back({ "HairLighting", VansRenderResourceUsage::SampledRead });
@@ -227,6 +237,12 @@ namespace VansGraphics
 					  { "Depth", VansRenderResourceUsage::DepthStencilAttachmentWrite } },
 					{ "Deferred GBuffer", "GBuffer normal", "GBuffer material buffers", "GBuffer depth",
 					  "Existing material types and shader pass coverage" } },
+				{ VansRenderPassNames::TerrainRvtFeedback, VansRenderQueueClass::Graphics, false, false, VansRenderPassCondition::Always,
+					{ { "GBuffer1", VansRenderResourceUsage::SampledRead },
+					  { "GBuffer2", VansRenderResourceUsage::SampledRead } },
+					{ { "TerrainRvtFeedbackReadback", VansRenderResourceUsage::StorageWrite },
+					  { "TerrainRvtFeedbackDisplay", VansRenderResourceUsage::StorageWrite } },
+					{ "Visible Terrain virtual tile requests and mip preview" } },
 				{ VansRenderPassNames::SkyMotionVector, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
 					{ { "Depth", VansRenderResourceUsage::DepthStencilAttachmentRead } },
 					{ { "MotionVector", VansRenderResourceUsage::ColorAttachmentWrite } },
@@ -334,6 +350,7 @@ namespace VansGraphics
 					  { "AtmosphereSkyView", VansRenderResourceUsage::SampledRead },
 					  { "CloudShadow", VansRenderResourceUsage::SampledRead },
 					  { "LightBuffers", VansRenderResourceUsage::StorageRead },
+					  { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
 					  { "TileLightLists", VansRenderResourceUsage::StorageRead },
 					  { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
 					  { "PunctualShadowAtlas1", VansRenderResourceUsage::SampledRead },
@@ -410,9 +427,7 @@ namespace VansGraphics
                       { "WaterBackgroundPyramid", VansRenderResourceUsage::SampledRead },
 					  { "HZB", VansRenderResourceUsage::SampledRead },
 					  { "WaterGBuffer", VansRenderResourceUsage::SampledRead } },
-					{ { "WaterSkyRadiance", VansRenderResourceUsage::StorageWrite },
-                      { "WaterSkySpecular", VansRenderResourceUsage::StorageWrite },
-                      { "WaterThickness", VansRenderResourceUsage::StorageWrite },
+					{ { "WaterThickness", VansRenderResourceUsage::StorageWrite },
 					  { "WaterSSR", VansRenderResourceUsage::StorageWrite },
 					  { "WaterRefractionData", VansRenderResourceUsage::StorageWrite },
 					  { "WaterVolumeRaw", VansRenderResourceUsage::StorageWrite },
@@ -422,14 +437,15 @@ namespace VansGraphics
 					{ { "WaterGBuffer", VansRenderResourceUsage::SampledRead },
 					  { "GBuffer", VansRenderResourceUsage::SampledRead },
 					  { "WaterBackgroundPyramid", VansRenderResourceUsage::SampledRead },
+					  { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
 					  { "WaterSSR", VansRenderResourceUsage::SampledRead },
 					  { "WaterRefractionData", VansRenderResourceUsage::SampledRead },
 					  { "WaterVolumeFiltered", VansRenderResourceUsage::SampledRead },
-					  { "WaterSkySpecular", VansRenderResourceUsage::SampledRead },
 					  { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
+					  { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
 					  { "Depth", VansRenderResourceUsage::DepthStencilAttachmentRead } },
 					{ { "RawOpaqueSceneColor", VansRenderResourceUsage::ColorAttachmentWrite } },
-					{ "Resolve water with its private dynamic sky before participating-media composition" } },
+					{ "Resolve water using shared sky lighting before participating-media composition" } },
 				{ VansRenderPassNames::SceneMediaBackgroundResolve, VansRenderQueueClass::Compute, true, false, VansRenderPassCondition::Always,
 					{ { "RawOpaqueSceneColor", VansRenderResourceUsage::SampledRead },
 					  { "Depth", VansRenderResourceUsage::SampledRead },
@@ -453,6 +469,7 @@ namespace VansGraphics
 					  { "ReflectionProbeSpecular", VansRenderResourceUsage::SampledRead },
 					  { "TileLightLists", VansRenderResourceUsage::StorageRead },
 					  { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
+					  { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
 					  { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
 					  { "PunctualShadowAtlas1", VansRenderResourceUsage::SampledRead },
 					  { "PunctualShadowMeta", VansRenderResourceUsage::StorageRead },
@@ -472,6 +489,7 @@ namespace VansGraphics
                     { "Hair kth layer depth for early fragment rejection" } },
                 { VansRenderPassNames::HairLighting, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::HasHair,
 					{ { "CascadeShadowMap", VansRenderResourceUsage::SampledRead },
+                      { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
                       { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
                       { "PunctualShadowAtlas1", VansRenderResourceUsage::SampledRead },
                       { "TileLightLists", VansRenderResourceUsage::StorageRead },
@@ -512,6 +530,7 @@ namespace VansGraphics
                       { "ViewBackground", VansRenderResourceUsage::SampledRead },
 					  { "OpaqueSceneColor", VansRenderResourceUsage::SampledRead },
 					  { "WaterBackgroundPyramid", VansRenderResourceUsage::SampledRead },
+					  { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
 					  { "PreConvolvedDiffuseEnvironment", VansRenderResourceUsage::SampledRead },
 					  { "PreConvolvedSpecularEnvironment", VansRenderResourceUsage::SampledRead },
 					  { "AtmosphereAerialScattering", VansRenderResourceUsage::SampledRead },
@@ -570,11 +589,6 @@ namespace VansGraphics
 					{ { "FinalDisplayColor", VansRenderResourceUsage::SampledRead } },
 					{ { "FinalDisplayColor", VansRenderResourceUsage::ColorAttachmentWrite } },
 					{ "Scene UI rendering" } },
-				{ VansRenderPassNames::ReflectionProbeBakeQueue, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
-					{ { "SceneColor", VansRenderResourceUsage::SampledRead },
-					  { "ShadowMaps", VansRenderResourceUsage::SampledRead } },
-					{ { "ReflectionProbeCache", VansRenderResourceUsage::StorageWrite } },
-					{ "Reflection probe runtime capture", "Reflection probe prefilter", "Reflection probe cache" } },
 			};
 			return catalog;
 		}

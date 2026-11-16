@@ -1,5 +1,8 @@
 #include "../Common/Common.glsl"
 #include "LightCapacity.h"
+#ifdef VANS_WORLD_SHADOW_RECEIVER
+#include "WorldShadowSampling.glsl"
+#endif
 #ifdef VANS_SURFACE_COOKIES
 #include "LightCookie.glsl"
 #else
@@ -100,8 +103,8 @@ struct LightResult
 #define MAX_POINT_LIGHTS LIGHT_MAX_POINT_COUNT
 #define MAX_SPOT_LIGHTS LIGHT_MAX_SPOT_COUNT
 #define MAX_RECT_LIGHTS LIGHT_MAX_RECT_COUNT
-#define MAX_PUNCTUAL_SHADOWS 160
-#define MAX_PUNCTUAL_SHADOW_VIEWS 480
+#define MAX_PUNCTUAL_SHADOWS LIGHT_MAX_PUNCTUAL_SHADOW_METADATA_COUNT
+#define MAX_PUNCTUAL_SHADOW_VIEWS LIGHT_MAX_PUNCTUAL_SHADOW_VIEW_COUNT
 
 #define INVALID_SHADOW_INDEX 0xffffffffu
 #define PUNCTUAL_SHADOW_HAS_ATLAS          (1u << 0u)
@@ -285,18 +288,7 @@ float GetRectSphereRadius(RectLightData rl)
     return sqrt(0.25 * range * range + halfW * halfW + halfH * halfH);
 }
 
-int GetCubemapFaceIndex(vec3 dir)
-{
-    vec3 absDir = abs(dir);
-    int face = 0;
-    if (absDir.x > absDir.y && absDir.x > absDir.z)
-        face = dir.x > 0.0 ? 0 : 1; // +X : -X
-    else if (absDir.y > absDir.z)
-        face = dir.y > 0.0 ? 2 : 3; // +Y : -Y
-    else
-        face = dir.z > 0.0 ? 4 : 5; // +Z : -Z
-    return face;
-}
+#include "PunctualShadowFace.glsl"
 
 uint GetPunctualShadowMetaIndex(uint lightType, int lightIndex)
 {
@@ -575,6 +567,7 @@ CascadeReceiver BuildCascadeReceiver(vec3 positionWS, vec3 geometricNormalWS, in
 
 // 为无法在每个积分步执行 PCSS 的效果提供稳定、固定成本的级联阴影查询。
 // 级联矩阵与选择逻辑仍由 LightsData 统一持有；调用方只选择单点或四点比较过滤。
+#ifdef VANS_WORLD_SHADOW_RECEIVER
 float SampleCascadeShadowFast(
     sampler2DArrayShadow cascadeShadowMap,
     vec3 positionWS,
@@ -587,22 +580,25 @@ float SampleCascadeShadowFast(
     if (uDirectionLight.intensity <= 0.0)
         return 1.0;
 
+    float lastSplit = uDirectionLight.cascadeSplits[CASCADE_COUNT - 1];
+    if (viewDepth >= lastSplit)
+        return SampleWorldShadow(positionWS, normalWS);
     int cascadeIdx = SelectCascade(max(viewDepth, 0.0));
     CascadeProjection p = ProjectCascade(
         positionWS + normalize(normalWS) * max(normalBias, 0.0), cascadeIdx);
     if (p.valid <= 0.0)
-        return 1.0;
+        return BlendCascadeWithWorldShadow(1.0, positionWS, normalWS, viewDepth, lastSplit);
 
     float receiverDepth = p.depth - max(depthBias, 0.0);
-    float visibility = texture(
-        cascadeShadowMap, vec4(p.uv, float(cascadeIdx), receiverDepth));
-    if (quality > 0)
+    float visibility = 0.0;
+    if (quality <= 0)
+        visibility = texture(cascadeShadowMap, vec4(p.uv, float(cascadeIdx), receiverDepth));
+    else
     {
         vec2 texel = 1.0 / vec2(textureSize(cascadeShadowMap, 0).xy);
         const vec2 offsets[4] = vec2[](
             vec2(-0.5, -0.5), vec2(0.5, -0.5),
             vec2(-0.5, 0.5), vec2(0.5, 0.5));
-        visibility = 0.0;
         for (int tap = 0; tap < 4; ++tap)
         {
             visibility += texture(cascadeShadowMap,
@@ -612,10 +608,9 @@ float SampleCascadeShadowFast(
         visibility *= 0.25;
     }
 
-    float lastSplit = uDirectionLight.cascadeSplits[CASCADE_COUNT - 1];
-    float distanceFade = 1.0 - smoothstep(lastSplit * 0.85, lastSplit, viewDepth);
-    return mix(1.0, visibility, distanceFade);
+    return BlendCascadeWithWorldShadow(visibility, positionWS, normalWS, viewDepth, lastSplit);
 }
+#endif
 
 float FetchCascadeDepthR32(sampler2DArray shadowMap, ivec2 texel, int cascadeIdx)
 {
@@ -660,8 +655,7 @@ const vec2 CASCADE_FILTER_KERNEL[24] = vec2[](
 const vec2 CASCADE_ROTATION_CS[CASCADE_COUNT] = vec2[](
     vec2(1.000000000, 0.000000000),
     vec2(-0.047220096, 0.998884509),
-    vec2(-0.995540525, -0.094334845),
-    vec2(0.141239135, -0.989975508));
+    vec2(-0.995540525, -0.094334845));
 
 vec2 RotateCascadeDiskSample(vec2 sampleOffset, int cascadeIdx)
 {
@@ -789,13 +783,11 @@ float ComputeCascadeBlendFactor(float viewDepth, int cascadeIdx)
     return smoothstep(splitDist - band, splitDist + band, viewDepth);
 }
 
-float SampleCascadeShadow(vec3 positionWS, vec3 normalWS, sampler2DArray cascadeShadowMap, float viewDepth)
+float ResolveCascadeShadowPCSS(vec3 positionWS, vec3 normalWS, sampler2DArray cascadeShadowMap, float viewDepth)
 {
     int cascadeIdx = SelectCascade(viewDepth);
     float currentValid = 0.0;
     float shadow = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, cascadeIdx, currentValid);
-    float lastSplit = uDirectionLight.cascadeSplits[CASCADE_COUNT - 1];
-    float lastCascadeFade = 1.0 - smoothstep(lastSplit * 0.85, lastSplit, viewDepth);
 
     if (currentValid <= 0.0)
     {
@@ -808,7 +800,7 @@ float SampleCascadeShadow(vec3 positionWS, vec3 normalWS, sampler2DArray cascade
             float valid = 0.0;
             float fallbackShadow = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, farCascade, valid);
             if (valid > 0.0)
-                return mix(1.0, fallbackShadow, lastCascadeFade);
+                return fallbackShadow;
         }
         int nearCascade = cascadeIdx - 1;
         if (nearCascade >= 0)
@@ -816,7 +808,7 @@ float SampleCascadeShadow(vec3 positionWS, vec3 normalWS, sampler2DArray cascade
             float valid = 0.0;
             float fallbackShadow = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, nearCascade, valid);
             if (valid > 0.0)
-                return mix(1.0, fallbackShadow, lastCascadeFade);
+                return fallbackShadow;
         }
         return 1.0;
     }
@@ -865,8 +857,19 @@ float SampleCascadeShadow(vec3 positionWS, vec3 normalWS, sampler2DArray cascade
         }
     }
 
-    return mix(1.0, shadow, lastCascadeFade);
+    return shadow;
 }
+
+#ifdef VANS_WORLD_SHADOW_RECEIVER
+float SampleCascadeShadow(vec3 positionWS, vec3 normalWS, sampler2DArray cascadeShadowMap, float viewDepth)
+{
+    float lastSplit = uDirectionLight.cascadeSplits[CASCADE_COUNT - 1];
+    if (viewDepth >= lastSplit)
+        return SampleWorldShadow(positionWS, normalWS);
+    float visibility = ResolveCascadeShadowPCSS(positionWS, normalWS, cascadeShadowMap, viewDepth);
+    return BlendCascadeWithWorldShadow(visibility, positionWS, normalWS, viewDepth, lastSplit);
+}
+#endif
 
 // Cascade shadow map version of CalculateDirectLight
 // Forward declaration: EvaluateRectLightLTC is defined in Lighting/RectLightLTC.glsl,

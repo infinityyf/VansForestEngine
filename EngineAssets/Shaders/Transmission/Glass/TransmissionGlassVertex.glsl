@@ -5,6 +5,9 @@
 #include "../../Common/VertexDeformation.glsl"
 #ifdef VANS_TRANSPARENCY_GEOMETRY_MOTION
 #include "../../Transparency/TransparencyMotion.glsl"
+#else
+#include "../../Transparency/TransparencyFrame.glsl"
+#include "../../Transparency/TransparencyMetadata.glsl"
 #endif
 
 layout(location = 0) in vec4 position;
@@ -22,6 +25,14 @@ layout(location = 5) out vec4 clipPos;
 void main()
 {
     VansDrawData drawData = VansGetDrawData();
+#ifndef VANS_TRANSPARENCY_GEOMETRY_MOTION
+    if (drawData.passUser0 != 0 &&
+        transparencyMetadata[transparencyFrame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_OVERFLOW_PAGES] == 0u)
+    {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        return;
+    }
+#endif
     mat4 model = ModelBuffer.transforms[drawData.transformIndex].ModelMatrix;
     mat4 normalMatrix = ModelBuffer.transforms[drawData.transformIndex].NormalMatrix;
 

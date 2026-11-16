@@ -28,7 +28,7 @@ namespace VansGraphics
 		alignas(16) glm::vec3 m_Color;
 		alignas(16) float m_Intensity;
 		float padding[3];
-		glm::mat4x4 m_ShadowMatrix[4];
+		glm::mat4x4 m_ShadowMatrix[LIGHT_CASCADE_COUNT];
 		glm::vec4 m_CascadeSplits;
 		glm::vec4 m_CascadeTexelSize;
 		glm::vec4 m_CascadeDepthScale;

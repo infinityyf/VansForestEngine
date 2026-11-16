@@ -31,13 +31,14 @@ layout(set = 1, binding = 13, std430) readonly buffer ProbeStateBuffer
     GIProbeState states[];
 } giProbeStates[GI_MAX_REGION_COUNT];
 
-#define GI_LOAD_PROBE_STATE(regionIndex, probeLinearIndex) giProbeStates[nonuniformEXT(regionIndex)].states[probeLinearIndex]
+#define GI_LOAD_PROBE_STATE_AT_ADDRESS(regionIndex, probeLinearIndex) giProbeStates[nonuniformEXT(regionIndex)].states[probeLinearIndex]
 #define GI_LAYOUT_SET 1
 #define GI_LAYOUT_BINDING 15
 #include "../GI/GIProbeLayoutData.glsl"
 #include "../GI/GIProbeCommon.glsl"
 
 #include "../GI/GIProbeDispatch.glsl"
+#include "../GI/GIProbeSkyTrace.glsl"
 
 
 
@@ -53,10 +54,12 @@ void main()
     if(localRay>=directionCount)return;
     rayLinear=GI_WorkRayOffset(activeIndex)+localRay;
     ivec3 counts=ivec3(giDispatch.dispatchParams.xyz);
+    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,
+        giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz))return;
     vec3 volumeSize=vec3(counts)*giDispatch.gridParams.xyz;
     vec3 volumeMin=giDispatch.regionParams.xyz-volumeSize*0.5;
     vec3 origin=GI_LayoutProbePosition(giProbeWork.header.z,work.x,counts,volumeMin,giDispatch.gridParams.xyz)+
-        giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[work.x].relocationAndConfidence.xyz;
+        giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz;
     vec3 direction=GI_ProbeRayDirection(localRay,directionCount);
     float previous=gwTable.w!=0u?hitPositionInfoBuffer.hitDistance[rayLinear]:-1.0;
     if(gwTable.w==0u)
@@ -66,7 +69,8 @@ void main()
         pbrInfo.albedoRoughness[rayLinear]=f16vec4(0);
         hitEmission.emission[rayLinear]=f16vec4(0);
     }
-    float limit=previous>=0?min(previous,giDispatch.traceParams.x):giDispatch.traceParams.x;
+    float traceDistance=GI_ProbeTraceDistance(giProbeWork.header.z,origin,direction);
+    float limit=previous>=0?min(previous,traceDistance):traceDistance;
     // 体素精度来自区域查询配置，不随 Probe 密度或自适应叶尺寸变化。
     uint originSeed=GI_ProbeOriginSeed(origin);
     uint scatterSeed=GI_HashCombine(originSeed,localRay);
@@ -79,7 +83,7 @@ void main()
     {
         hitPositionInfoBuffer.hitDistance[rayLinear]=hit.t;
         hitNormalInfoBuffer.hitNormal[rayLinear]=f16vec4(hit.backface?-hit.normal:hit.normal,GI_ProbeHitFacing(hit.kind,hit.backface));
-        pbrInfo.albedoRoughness[rayLinear]=f16vec4(hit.material);
+        pbrInfo.albedoRoughness[rayLinear]=f16vec4(GIWorldHitMaterial(hit, origin.xz + direction.xz * hit.t));
         hitEmission.emission[rayLinear]=f16vec4(0);
     }
     rayRadiance.radiance[rayLinear]=f16vec4(0,0,0,hit.transmission);

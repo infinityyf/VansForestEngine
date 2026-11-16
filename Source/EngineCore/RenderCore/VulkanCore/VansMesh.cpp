@@ -1,14 +1,15 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansMesh.h"
+#include "../../AssetCore/Importers/VansAssimpFileReader.h"
 #include "../../AssetCore/Importers/VansVegetationWindReader.h"
 #include <atomic>
 #include "VansVKCommandBuffer.h"
 #include "VansVKDevice.h"
+#include "../../IOCore/VansReadFile.h"
 #include "../../Util/VansFileFingerprint.h"
 #include "../../Util/VansLog.h"
 #include <iostream>
 
-#include <assimp/Importer.hpp>
 #include <assimp/scene.h>
 #include <assimp/postprocess.h>
 #include <assimp/material.h>
@@ -153,13 +154,6 @@ namespace
 	constexpr uint32_t kMeshCacheFlagMultiMesh = 1u << 0;
 	constexpr uint64_t kMeshCacheMaxVectorItems = 256ull * 1024ull * 1024ull;
 
-	struct MeshCacheFileStamp
-	{
-		uint64_t size = 0;
-		int64_t writeTime = 0;
-		uint64_t contentHash = 0;
-	};
-
 	struct MeshCacheHeader
 	{
 		char magic[8] = {};
@@ -178,22 +172,64 @@ namespace
 		int32_t vertexCount = 0;
 		int32_t indexCount = 0;
 		uint32_t vertexDataSize = 0;
-		uint32_t reserved = 0;
+		uint32_t flags = 0;
 	};
+	constexpr uint32_t kMeshChunkHasLodSkin = 1;
 
 	static_assert(std::is_trivially_copyable_v<MeshCacheHeader>);
 	static_assert(std::is_trivially_copyable_v<MeshCacheChunkHeader>);
 
-	bool GetMeshCacheFileStamp(const std::filesystem::path& path, MeshCacheFileStamp& stamp)
+	class VansMeshCacheReader
 	{
-		Vans::VansFileFingerprint fingerprint;
-		if (!Vans::ComputeFileFingerprint(path, fingerprint))
-			return false;
-		stamp.size = fingerprint.size;
-		stamp.writeTime = fingerprint.writeTime;
-		stamp.contentHash = fingerprint.contentHash;
-		return true;
-	}
+	public:
+		explicit VansMeshCacheReader(const Vans::VansReadFileLease& file) : m_File(file) {}
+
+		uint64_t Remaining() const { return m_File.Size() - m_Offset; }
+
+		bool Skip(uint64_t size)
+		{
+			if (size > Remaining())
+				return false;
+			m_Offset += size;
+			return true;
+		}
+
+		bool Read(void* destination, size_t size)
+		{
+			if (size == 0)
+				return true;
+			if (size > Remaining())
+				return false;
+			if (size >= m_Buffer.size())
+			{
+				if (Vans::VansReadAt(m_File, m_Offset, destination, size))
+					return false;
+				m_Offset += size;
+				return true;
+			}
+			if (m_Offset - m_BufferStart > m_BufferSize ||
+				size > m_BufferSize - (m_Offset - m_BufferStart))
+			{
+				m_BufferStart = m_Offset;
+				m_BufferSize = static_cast<size_t>(std::min<uint64_t>(m_Buffer.size(), Remaining()));
+				if (Vans::VansReadAt(m_File, m_BufferStart, m_Buffer.data(), m_BufferSize))
+				{
+					m_BufferSize = 0;
+					return false;
+				}
+			}
+			std::memcpy(destination, m_Buffer.data() + (m_Offset - m_BufferStart), size);
+			m_Offset += size;
+			return true;
+		}
+
+	private:
+		const Vans::VansReadFileLease& m_File;
+		uint64_t m_Offset = 0;
+		uint64_t m_BufferStart = 0;
+		size_t m_BufferSize = 0;
+		std::array<char, 4096> m_Buffer;
+	};
 
 	template<typename T>
 	bool WritePod(std::ostream& out, const T& value)
@@ -204,11 +240,10 @@ namespace
 	}
 
 	template<typename T>
-	bool ReadPod(std::istream& in, T& value)
+	bool ReadPod(VansMeshCacheReader& in, T& value)
 	{
 		static_assert(std::is_trivially_copyable_v<T>);
-		in.read(reinterpret_cast<char*>(&value), sizeof(T));
-		return in.good();
+		return in.Read(&value, sizeof(T));
 	}
 
 	bool WriteString(std::ostream& out, const std::string& value)
@@ -221,15 +256,13 @@ namespace
 		return out.good();
 	}
 
-	bool ReadString(std::istream& in, std::string& value)
+	bool ReadString(VansMeshCacheReader& in, std::string& value)
 	{
 		uint32_t size = 0;
-		if (!ReadPod(in, size))
+		if (!ReadPod(in, size) || size > in.Remaining() || size > value.max_size())
 			return false;
 		value.resize(size);
-		if (size > 0)
-			in.read(value.data(), size);
-		return in.good();
+		return in.Read(value.data(), size);
 	}
 
 	template<typename T>
@@ -245,16 +278,17 @@ namespace
 	}
 
 	template<typename T>
-	bool ReadVector(std::istream& in, std::vector<T>& values)
+	bool ReadVector(VansMeshCacheReader& in, std::vector<T>& values, bool skip = false)
 	{
 		static_assert(std::is_trivially_copyable_v<T>);
 		uint64_t count = 0;
-		if (!ReadPod(in, count) || count > kMeshCacheMaxVectorItems)
+		if (!ReadPod(in, count) || count > kMeshCacheMaxVectorItems ||
+			count > in.Remaining() / sizeof(T) || count > values.max_size())
 			return false;
+		if (skip)
+			return in.Skip(count * sizeof(T));
 		values.resize(static_cast<size_t>(count));
-		if (!values.empty())
-			in.read(reinterpret_cast<char*>(values.data()), values.size() * sizeof(T));
-		return in.good();
+		return in.Read(values.data(), values.size() * sizeof(T));
 	}
 
 	bool WriteMaterialInfo(std::ostream& out, const VansGraphics::FBXSubmeshMaterialInfo& info)
@@ -277,7 +311,7 @@ namespace
 			&& WritePod(out, info.reflectionFactor);
 	}
 
-	bool ReadMaterialInfo(std::istream& in, VansGraphics::FBXSubmeshMaterialInfo& info)
+	bool ReadMaterialInfo(VansMeshCacheReader& in, VansGraphics::FBXSubmeshMaterialInfo& info)
 	{
 		return ReadString(in, info.materialName)
 			&& ReadString(in, info.diffuseTexPath)
@@ -299,7 +333,7 @@ namespace
 
 	bool MeshCacheHeaderMatches(
 		const MeshCacheHeader& header,
-		const MeshCacheFileStamp& sourceStamp,
+		const Vans::VansFileFingerprint& sourceStamp,
 		bool importTangent,
 		bool expectMultiMesh,
 		float scaleFactor,
@@ -359,6 +393,7 @@ VansGraphics::IndexBufferParameters VansGraphics::VansMesh::GetIndexBufferParame
 void VansGraphics::VansMesh::ResetLocalBounds()
 {
 	m_HasLocalBounds = false;
+	m_PrimaryUvSpan = 1.0f;
 	m_LocalBoundsMin = glm::vec3(0.0f);
 	m_LocalBoundsMax = glm::vec3(0.0f);
 	m_LocalOBB = VansMeshLocalOBB{};
@@ -399,6 +434,9 @@ void VansGraphics::VansMesh::RebuildLocalBoundsFromRawPositions()
 
 	std::vector<glm::vec3> positions;
 	positions.reserve(vertexCount);
+	const bool hasUv = m_MeshRawTexCoordData.size() == vertexCount * 2;
+	glm::vec2 uvMin((std::numeric_limits<float>::max)());
+	glm::vec2 uvMax(-(std::numeric_limits<float>::max)());
 	for (size_t i = 0; i < vertexCount; ++i)
 	{
 		const size_t offset = i * stride;
@@ -408,6 +446,19 @@ void VansGraphics::VansMesh::RebuildLocalBoundsFromRawPositions()
 			m_MeshRawPositionData[offset + 2]);
 		ExpandLocalBounds(position);
 		positions.push_back(position);
+		if (hasUv)
+		{
+			const glm::vec2 uv(m_MeshRawTexCoordData[i * 2], m_MeshRawTexCoordData[i * 2 + 1]);
+			uvMin = glm::min(uvMin, uv);
+			uvMax = glm::max(uvMax, uv);
+		}
+	}
+	if (hasUv)
+	{
+		const auto span = uvMax - uvMin;
+		const auto extent = (std::max)(span.x, span.y);
+		if (std::isfinite(extent) && extent > 0.0f)
+			m_PrimaryUvSpan = extent;
 	}
 	RebuildLocalOBBFromPositions(positions);
 }
@@ -525,13 +576,28 @@ void VansGraphics::VansMesh::ConfigureVertexInputLayout(bool import_tangent)
 
 void VansGraphics::VansMesh::ReleaseCpuImportDataAfterUpload()
 {
-	m_MeshRawData.clear();
+	decltype(m_MeshRawData){}.swap(m_MeshRawData);
 	if (!m_MeshRawPositionDataEnableCPURead)
 	{
-		m_MeshRawPositionData.clear();
-		m_MeshRawTexCoordData.clear();
-		m_MeshTriangleIndex.clear();
+		decltype(m_MeshRawPositionData){}.swap(m_MeshRawPositionData);
+		decltype(m_MeshRawTexCoordData){}.swap(m_MeshRawTexCoordData);
+		decltype(m_MeshTriangleIndex){}.swap(m_MeshTriangleIndex);
 	}
+}
+
+void VansGraphics::VansMesh::DiscardRenderImportData()
+{
+	ReleaseCpuImportDataAfterUpload();
+	for (auto* slice : m_SubMeshes)
+		slice->ReleaseCpuImportDataAfterUpload();
+}
+
+bool VansGraphics::VansMesh::HasGpuGeometry() const
+{
+	if (!m_IsMultiMesh)
+		return m_VertexBuffer.GetNativeBuffer() && m_IndexBuffer.GetNativeBuffer();
+	return !m_SubMeshes.empty() && std::all_of(m_SubMeshes.begin(), m_SubMeshes.end(),
+		[](const VansMesh* slice) { return slice->HasGpuGeometry(); });
 }
 
 bool VansGraphics::VansMesh::UploadRawMeshToGpu(
@@ -690,19 +756,24 @@ bool VansGraphics::VansMesh::TryLoadMeshCache(
 	bool needCPUData,
 	bool expectMultiMesh,
 	float scaleFactor,
-	bool trustCacheWithoutSource)
+	bool trustCacheWithoutSource,
+	const Vans::VansReadFileLease* cacheFile,
+	const Vans::VansFileFingerprint* verifiedSource,
+	bool triangleDataOnly)
 {
-	if (cachePath.empty())
+	if (cachePath.empty() || (cacheFile && !*cacheFile))
 		return false;
 
-	MeshCacheFileStamp sourceStamp{};
-	if (!trustCacheWithoutSource && !GetMeshCacheFileStamp(sourcePath, sourceStamp))
+	Vans::VansFileFingerprint sourceStamp;
+	if (!trustCacheWithoutSource &&
+		!Vans::ComputeFileFingerprint(sourcePath, sourceStamp, nullptr, verifiedSource))
 		return false;
 
-	std::ifstream in(cachePath, std::ios::binary);
-	if (!in.is_open())
+	Vans::VansReadFileLease file;
+	if (!cacheFile && Vans::VansOpenRead(cachePath, file))
 		return false;
 
+	VansMeshCacheReader in(cacheFile ? *cacheFile : file);
 	MeshCacheHeader header{};
 	if (!ReadPod(in, header) ||
 		!MeshCacheHeaderMatches(header, sourceStamp, import_tangent, expectMultiMesh, scaleFactor, trustCacheWithoutSource))
@@ -720,7 +791,8 @@ bool VansGraphics::VansMesh::TryLoadMeshCache(
 	auto readMeshChunk = [&](VansMesh& mesh) -> bool
 	{
 		MeshCacheChunkHeader chunk{};
-		if (!ReadPod(in, chunk) || chunk.vertexCount <= 0 || chunk.indexCount <= 0)
+		if (!ReadPod(in, chunk) || chunk.vertexCount <= 0 || chunk.indexCount <= 0 ||
+			(chunk.flags & ~kMeshChunkHasLodSkin) != 0)
 			return false;
 
 		mesh.m_VertexCount = chunk.vertexCount;
@@ -733,9 +805,9 @@ bool VansGraphics::VansMesh::TryLoadMeshCache(
 			!ReadString(in, mesh.m_SourceNodeName) ||
 			!ReadString(in, mesh.m_SourceNodePath) ||
 			!ReadPod(in, mesh.m_SourceNodeBindModelTransform) ||
-			!ReadVector(in, mesh.m_MeshRawData) ||
+			!ReadVector(in, mesh.m_MeshRawData, triangleDataOnly) ||
 			!ReadVector(in, mesh.m_MeshRawPositionData) ||
-			!ReadVector(in, mesh.m_MeshRawTexCoordData) ||
+			!ReadVector(in, mesh.m_MeshRawTexCoordData, triangleDataOnly) ||
 			!ReadVector(in, mesh.m_MeshTriangleIndex) ||
             !ReadVector(in, mesh.m_VegetationWind.bones) ||
             !ReadVector(in, mesh.m_VegetationWind.vertices) ||
@@ -747,6 +819,14 @@ bool VansGraphics::VansMesh::TryLoadMeshCache(
         std::string windError;
         if (!Vans::ValidateVegetationWindData(mesh.m_VegetationWind, windError) ||
             (!mesh.m_VegetationWind.Empty() && mesh.m_VegetationWind.vertices.size()!=size_t(mesh.m_VertexCount))) return false;
+		mesh.m_LodSkin={};
+		auto& skin=mesh.m_LodSkin;
+		if ((chunk.flags & kMeshChunkHasLodSkin) &&
+			(!mesh.m_VegetationWind.Empty() || !expectMultiMesh ||
+			 !ReadPod(in,skin.paletteSignature) || !ReadPod(in,skin.boneCount) ||
+			 !ReadPod(in,skin.sourceSection) || !ReadVector(in,skin.vertices) ||
+			 !skin.IsValid(size_t(chunk.vertexCount))))
+			return false;
 		mesh.ConfigureVertexInputLayout(import_tangent);
 		if (chunk.vertexDataSize != 0 && chunk.vertexDataSize != mesh.m_VertexDataSize)
 			return false;
@@ -804,21 +884,20 @@ bool VansGraphics::VansMesh::IsMeshCacheCurrent(
 	const std::string& sourcePath,
 	bool import_tangent,
 	bool expectMultiMesh,
-	float scaleFactor)
+	float scaleFactor,
+	const Vans::VansFileFingerprint* verifiedSource)
 {
 	if (cachePath.empty())
 		return false;
 
-	MeshCacheFileStamp sourceStamp{};
-	if (!GetMeshCacheFileStamp(sourcePath, sourceStamp))
+	Vans::VansReadFileLease file;
+	if (Vans::VansOpenRead(cachePath, file))
 		return false;
 
-	std::ifstream in(cachePath, std::ios::binary);
-	if (!in.is_open())
-		return false;
-
+	Vans::VansFileFingerprint sourceStamp;
 	MeshCacheHeader header{};
-	return ReadPod(in, header) &&
+	return !Vans::VansReadAt(file, 0, &header, sizeof(header)) &&
+		Vans::ComputeFileFingerprint(sourcePath, sourceStamp, nullptr, verifiedSource) &&
 		MeshCacheHeaderMatches(
 			header,
 			sourceStamp,
@@ -835,7 +914,8 @@ VansGraphics::VansMeshCacheBuildStatus VansGraphics::VansMesh::BuildMeshCache(
 	float scaleFactor,
 	const Vans::VansSkeletalMeshImportSettings& skeletalImport,
 	const std::string& cachePath,
-	std::string& error)
+	std::string& error,
+	const Vans::VansFileFingerprint* verifiedSource)
 {
 	error.clear();
 	if (cachePath.empty())
@@ -844,15 +924,11 @@ VansGraphics::VansMeshCacheBuildStatus VansGraphics::VansMesh::BuildMeshCache(
 		return VansMeshCacheBuildStatus::Failed;
 	}
 
-	if (IsMeshCacheCurrent(cachePath, file_name, import_tangent, expectMultiMesh, scaleFactor))
-		return VansMeshCacheBuildStatus::Current;
-
-	std::error_code ec;
-	if (!std::filesystem::is_regular_file(file_name, ec))
-	{
-		error = "Mesh source does not exist: " + file_name;
+	Vans::VansFileFingerprint sourceStamp;
+	if (!Vans::ComputeFileFingerprint(file_name, sourceStamp, &error, verifiedSource))
 		return VansMeshCacheBuildStatus::Failed;
-	}
+	if (IsMeshCacheCurrent(cachePath, file_name, import_tangent, expectMultiMesh, scaleFactor, &sourceStamp))
+		return VansMeshCacheBuildStatus::Current;
 
 	VkDevice nullDevice = VK_NULL_HANDLE;
 	VkQueue nullQueue = VK_NULL_HANDLE;
@@ -871,7 +947,7 @@ VansGraphics::VansMeshCacheBuildStatus VansGraphics::VansMesh::BuildMeshCache(
 			scaleFactor,
 			skeletalImport,
 			cachePath,
-			/*trustCacheWithoutSource=*/false);
+			/*trustCacheWithoutSource=*/false, /*extractEmbeddedAnimationClips=*/true, nullptr, &sourceStamp);
 	}
 	else
 	{
@@ -883,7 +959,7 @@ VansGraphics::VansMeshCacheBuildStatus VansGraphics::VansMesh::BuildMeshCache(
 			import_tangent,
 			cachePath,
 			/*trustCacheWithoutSource=*/false,
-			scaleFactor);
+			scaleFactor, nullptr, &sourceStamp);
 	}
 
 	// Animated multi-mesh assets retain their skeleton/skin or node-transform
@@ -893,7 +969,7 @@ VansGraphics::VansMeshCacheBuildStatus VansGraphics::VansMesh::BuildMeshCache(
 	if (expectMultiMesh && mesh.m_AnimImportResult.hasAnimation)
 		return VansMeshCacheBuildStatus::NotEligible;
 
-	if (!IsMeshCacheCurrent(cachePath, file_name, import_tangent, expectMultiMesh, scaleFactor))
+	if (!IsMeshCacheCurrent(cachePath, file_name, import_tangent, expectMultiMesh, scaleFactor, &sourceStamp))
 	{
 		error = "Failed to build current mesh cache: " + cachePath;
 		return VansMeshCacheBuildStatus::Failed;
@@ -906,13 +982,14 @@ bool VansGraphics::VansMesh::SaveMeshCache(
 	const std::string& sourcePath,
 	bool import_tangent,
 	bool expectMultiMesh,
-	float scaleFactor) const
+	float scaleFactor,
+	const Vans::VansFileFingerprint* verifiedSource) const
 {
 	if (cachePath.empty())
 		return false;
 
-	MeshCacheFileStamp sourceStamp{};
-	if (!GetMeshCacheFileStamp(sourcePath, sourceStamp))
+	Vans::VansFileFingerprint sourceStamp;
+	if (!Vans::ComputeFileFingerprint(sourcePath, sourceStamp, nullptr, verifiedSource))
 		return false;
 
 	std::error_code ec;
@@ -944,6 +1021,8 @@ bool VansGraphics::VansMesh::SaveMeshCache(
 		chunk.vertexCount = mesh.m_VertexCount;
 		chunk.indexCount = mesh.m_IndexCount;
 		chunk.vertexDataSize = mesh.m_VertexDataSize;
+		const auto& skin=mesh.m_LodSkin;
+		if (!skin.vertices.empty()) chunk.flags=kMeshChunkHasLodSkin;
 		return WritePod(out, chunk)
 			&& WriteString(out, mesh.m_SourceMaterialName)
 			&& WriteString(out, mesh.m_SourceNodeName)
@@ -955,7 +1034,9 @@ bool VansGraphics::VansMesh::SaveMeshCache(
 			&& WriteVector(out, mesh.m_MeshTriangleIndex)
             && WriteVector(out, mesh.m_VegetationWind.bones)
             && WriteVector(out, mesh.m_VegetationWind.vertices)
-            && WritePod(out, mesh.m_VegetationWind.maximumDisplacement);
+            && WritePod(out, mesh.m_VegetationWind.maximumDisplacement)
+			&& (!chunk.flags || (WritePod(out,skin.paletteSignature) && WritePod(out,skin.boneCount)
+				&& WritePod(out,skin.sourceSection) && WriteVector(out,skin.vertices)));
 	};
 
 	if (expectMultiMesh)
@@ -1122,6 +1203,48 @@ std::shared_ptr<const VansVKBuffer> VansGraphics::VansMesh::CaptureVegetationWin
     return m_VegetationWindVertexBuffer;
 }
 
+bool VansGraphics::VansMeshLodSkin::IsValid(size_t vertexCount) const
+{
+	static_assert(sizeof(VertexBoneData)==32 && std::is_trivially_copyable_v<VertexBoneData>);
+	if (!paletteSignature || !boneCount || boneCount>MAX_BONES || vertexCount==0 || vertices.size()!=vertexCount)
+		return false;
+	for (const auto& vertex:vertices)
+	{
+		float total=0.f;
+		for (size_t i=0;i<MAX_BONE_INFLUENCE;++i)
+		{
+			const float weight=vertex.weights[i];
+			const int id=vertex.boneIDs[i];
+			if (!std::isfinite(weight) || weight<0.f || weight>1.f || id<0 || uint32_t(id)>=boneCount)
+				return false;
+			total+=weight;
+		}
+		if (total!=0.f && std::abs(total-1.f)>1.e-4f) return false;
+	}
+	return true;
+}
+
+uint64_t VansGraphics::VansMeshLodSkin::PaletteSignature(const Skeleton& skeleton)
+{
+	uint64_t hash=skeleton.ComputeSignature();
+	for (const auto& bone:skeleton.bones)
+	{
+		const auto* bytes=reinterpret_cast<const unsigned char*>(&bone.offsetMatrix);
+		for (size_t i=0;i<sizeof(bone.offsetMatrix);++i)
+		{
+			hash^=bytes[i];
+			hash*=1099511628211ull;
+		}
+	}
+	return hash;
+}
+
+bool VansGraphics::VansMeshLodSkin::Matches(const Skeleton& skeleton,uint32_t section,size_t vertexCount) const
+{
+	return sourceSection==section && boneCount==skeleton.bones.size() &&
+		paletteSignature==PaletteSignature(skeleton) && vertices.size()==vertexCount && !vertices.empty();
+}
+
 VansGraphics::VansMesh::VansMesh(bool needCPUData, bool supportRayTracing)
 {
     NotifyGeometryContentChanged();
@@ -1230,7 +1353,12 @@ bool VansGraphics::VansMesh::CopyTriangleMeshData(
 	return true;
 }
 
-void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue, VansVKCommandBuffer* commandbuffer, const std::string& file_name, bool import_tangent, const std::string& cachePath, bool trustCacheWithoutSource, float scaleFactor)
+void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue,
+	VansVKCommandBuffer* commandbuffer, const std::string& file_name, bool import_tangent,
+	const std::string& cachePath, bool trustCacheWithoutSource, float scaleFactor,
+	const Vans::VansReadFileLease* cacheFile,
+	const Vans::VansFileFingerprint* verifiedSource,
+	bool triangleDataOnly)
 {
 	NotifyGeometryContentChanged();
 	VANS_LOG("Load Mesh : " << file_name);
@@ -1240,7 +1368,8 @@ void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue, Va
 	ResetLocalBounds();
 	if (TryLoadMeshCache(logic_device, queue, commandbuffer,
 		cachePath, file_name, import_tangent, m_SupportRayTracing,
-		m_MeshRawPositionDataEnableCPURead, false, scaleFactor, trustCacheWithoutSource))
+		m_MeshRawPositionDataEnableCPURead, false, scaleFactor, trustCacheWithoutSource, cacheFile,
+		verifiedSource, triangleDataOnly))
 	{
 		return;
 	}
@@ -1250,7 +1379,7 @@ void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue, Va
 		return;
 	}
 	//鐢╝ssimp
-	Assimp::Importer importer;
+	Vans::VansAssimpFileReader importer;
 	auto processFlag = aiProcess_Triangulate
 		| aiProcess_FlipUVs
 		| aiProcess_GenNormals
@@ -1262,7 +1391,7 @@ void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue, Va
 	{
 		processFlag |= aiProcess_CalcTangentSpace;
 	}
-	const aiScene* scene = importer.ReadFile(file_name, processFlag);
+	const aiScene* scene = importer.ReadFile(std::filesystem::path(file_name), processFlag);
 	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
 	{
 		VANS_LOG_ERROR("ERROR::ASSIMP::" << importer.GetErrorString());
@@ -1301,7 +1430,7 @@ void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue, Va
             throw std::runtime_error(windError);
     }
 	ConfigureVertexInputLayout(import_tangent);
-	SaveMeshCache(cachePath, file_name, import_tangent, false, scaleFactor);
+	SaveMeshCache(cachePath, file_name, import_tangent, false, scaleFactor, verifiedSource);
 	if (!HasMeshGpuUploadTarget(logic_device, queue, commandbuffer))
 		return;
 	UploadRawMeshToGpu(logic_device, queue, commandbuffer, "VansMesh", false);

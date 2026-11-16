@@ -316,6 +316,7 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 		auto* plComp = new VansScriptPointLightComponent();
 		plComp->m_LightManager = &lightManager;
 		plComp->m_LightIndex = idx;
+		plComp->SetEnabled(pl.enabled);
 		ApplyCookieConfig(lightManager.Cookie(1, idx), pl.cookie);
 
 		object.AddComponent(plComp);
@@ -347,6 +348,7 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 		auto* slComp = new VansScriptSpotLightComponent();
 		slComp->m_LightManager = &lightManager;
 		slComp->m_LightIndex = idx;
+		slComp->SetEnabled(sl.enabled);
 		ApplyCookieConfig(lightManager.Cookie(2, idx), sl.cookie);
 
 		object.AddComponent(slComp);

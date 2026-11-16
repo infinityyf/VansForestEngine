@@ -1,4 +1,5 @@
 #include "VansScene.h"
+#include "SceneBuild/VansSceneCrowdRuntime.h"
 #include "VansSceneHairPhysics.h"
 #include "VansSceneCloth.h"
 #include "WeatherCore/VansSurfaceWeatherFrameGPU.h"
@@ -11,7 +12,9 @@
 #include "VulkanCore/VansShader.h"
 #include "Lod/VansLodSelection.h"
 #include "PcgCore/VansPcgSplineFieldResources.h"
+#include "SceneBuild/VansSceneProjectResourceBuilder.h"
 #include "TerrainCore/VansTerrain.h"
+#include "TerrainCore/VansTerrainRvtFeedback.h"
 #include "VegetationCore/VansVegetationCollection.h"
 #include "VegetationCore/VansVegetationSystem.h"
 #include "VulkanCore/VansMesh.h"
@@ -40,6 +43,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -122,6 +126,8 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 	const float deltaTime = static_cast<float>(context.timing.deltaSeconds);
 	const float weatherDeltaTime = static_cast<float>(context.timing.renderDeltaSeconds);
 	VansRenderSceneFrameSnapshot& snapshot = output.scene;
+	if (m_CrowdRuntime)
+		m_CrowdRuntime->Capture(view.position, snapshot.crowd);
 	m_RainRuntime.Update(weatherDeltaTime);
 	m_WindRuntime.Update(weatherDeltaTime);
 	const Vans::VansRainState& rainState = m_RainRuntime.State();
@@ -196,6 +202,12 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 		profile.m_IsDirty = false;
 	}
 	std::vector<VansRenderNode*> activeProxyNodes;
+	std::unordered_map<const VansRenderNode*,std::uint32_t> drawLods;
+	const auto selectedMesh=[&](const VansRenderNode& node)
+	{
+		const auto it=drawLods.find(&node);
+		return node.ResolveDrawLod(it==drawLods.end()?0u:it->second);
+	};
 
     bool clothStarted=false;
     try
@@ -266,7 +278,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             VANS_PROFILE_SCOPE("Light::BuildFrameData", Vans::ProfileCategory::RenderPrepare);
             snapshot.light = m_LightManager.BuildRenderLightFrameData();
             snapshot.light.skyLighting = BuildSkyLightingFrame(m_EnvironmentSettings.skyLighting.intensity,
-                m_LightManager.GetSkyDiffuseScale());
+                m_EnvironmentSettings.skyLighting.enabled);
         }
     }
     catch(...)
@@ -285,15 +297,38 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
         for (auto* lod:m_LodSelectionComponents.Refresh(m_SceneObjects,
             m_SceneObjectCollectionGeneration,m_SceneComponentMembershipRevision))
         {
-            if (lod->m_RenderNodes.empty() || lod->m_LevelMeshes.empty()) continue;
+            if (lod->m_RenderNodes.empty() || lod->m_LevelErrors.empty()) continue;
+			for (auto* node:lod->m_RenderNodes)
+				if (node) drawLods[node]=0;
+			if (!lod->IsEffectivelyEnabled())
+			{
+				lod->m_PreviousLevel=-1;
+				continue;
+			}
 			VansRenderAABB groupAabb;
 			bool hasGroupBounds = false;
+			float groupScale = 0.0f;
 			for (VansRenderNode* node : lod->m_RenderNodes)
 			{
-				if (!node) continue;
-				node->UpdateWorldBoundsFromTransform();
-				if (!node->HasWorldBounds()) continue;
-				const VansRenderAABB& nodeAabb = node->GetWorldBounds().aabb;
+				if (!node || !node->m_Mesh || node->m_TransformID==UINT32_MAX) continue;
+				const auto model=Vans::VansTransformStore::Read(node->m_TransformID).GetModelMatrix();
+				VansRenderAABB nodeAabb;
+				if (node->m_HasSkeletonBone)
+				{
+					// LOD uses the stable source geometry as a size reference. Bind-pose
+					// bounds must never be published as animated visibility bounds.
+					if (!node->m_Mesh->HasLocalBounds()) continue;
+					nodeAabb=MakeRenderBoundsFromLocalAABB(node->m_Mesh->GetLocalBoundsMin(),
+						node->m_Mesh->GetLocalBoundsMax(),model).aabb;
+				}
+				else
+				{
+					node->UpdateWorldBoundsFromTransform();
+					if (!node->HasWorldBounds()) continue;
+					nodeAabb=node->GetWorldBounds().aabb;
+				}
+				groupScale=std::max({groupScale,glm::length(glm::vec3(model[0])),
+					glm::length(glm::vec3(model[1])),glm::length(glm::vec3(model[2]))});
 				groupAabb.min = hasGroupBounds ? glm::min(groupAabb.min, nodeAabb.min) : nodeAabb.min;
 				groupAabb.max = hasGroupBounds ? glm::max(groupAabb.max, nodeAabb.max) : nodeAabb.max;
 				hasGroupBounds = true;
@@ -314,24 +349,34 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 				HasRenderViewHistoryReset(view.historyReset, VansRenderViewHistoryReset::SceneChanged);
 			input.mode = lod->m_SelectionMode == "screenRelativeHeight"
 				? VansLodSelectionMode::ScreenRelativeHeight : VansLodSelectionMode::AutoScreenError;
-			for (std::size_t level = 0; level < lod->m_LevelMeshes.size(); ++level)
+			for (std::size_t level = 0; level < lod->m_LevelErrors.size(); ++level)
 			{
 				VansLodLevelMetric metric;
-				metric.available = level == 0 || std::any_of(lod->m_LevelMeshes[level].begin(), lod->m_LevelMeshes[level].end(),
-					[](VansMesh* mesh) { return mesh != nullptr; });
+				metric.available = level == 0 || std::any_of(lod->m_RenderNodes.begin(),lod->m_RenderNodes.end(),
+					[level](const VansRenderNode* node) { return node && node->ResolveDrawLod(uint32_t(level))!=node->m_Mesh; });
 				metric.value = input.mode == VansLodSelectionMode::ScreenRelativeHeight
 					? (level < lod->m_LevelScreenHeights.size() ? lod->m_LevelScreenHeights[level] : 0.0f)
-					: (level < lod->m_LevelErrors.size() ? lod->m_LevelErrors[level] : 0.0f);
+					: (level < lod->m_LevelErrors.size() ? lod->m_LevelErrors[level]*groupScale : 0.0f);
 				input.levels.push_back(metric);
 			}
 			const VansLodSelectionResult result = SelectLod(input);
 			if (!result.valid) continue;
 			lod->m_PreviousLevel = result.level;
-			const auto& selected = lod->m_LevelMeshes[static_cast<std::size_t>(result.level)];
-			for (std::size_t i = 0; i < lod->m_RenderNodes.size(); ++i)
-				if (lod->m_RenderNodes[i])
-					lod->m_RenderNodes[i]->SetDrawMesh(i < selected.size() && selected[i]
-						? selected[i] : lod->m_RenderNodes[i]->m_Mesh);
+			for (auto* node:lod->m_RenderNodes)
+				if (node) drawLods[node]=uint32_t(result.level);
+		}
+		if (!drawLods.empty())
+		{
+			constexpr VansProjectSceneBucket buckets[]={VansProjectSceneBucket::Opaque,VansProjectSceneBucket::ForwardOpaque,
+				VansProjectSceneBucket::Transparent,VansProjectSceneBucket::Hair,VansProjectSceneBucket::Decal,
+				VansProjectSceneBucket::PostProcess};
+			for (const auto bucket:buckets)
+			{
+				const auto& nodes=GetSceneDrawNodes(bucket);
+				for (uint32_t i=0;i<nodes.size();++i)
+					if (const auto it=drawLods.find(nodes[i]);it!=drawLods.end())
+						snapshot.drawLods.push_back({bucket,i,nodes[i]->m_TransformID,it->second});
+			}
 		}
 	}
 	if (m_ImpactDecals) m_ImpactDecals->Tick(deltaTime);
@@ -342,38 +387,11 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 		if (service) service->PublishEvaluatedEvents();
 	}
 	{
-		VANS_PROFILE_SCOPE("RenderWorld::ExtractProxyMutations", Vans::ProfileCategory::RenderPrepare);
+		VANS_PROFILE_SCOPE("RenderWorld::ExtractProxyAndVisibility", Vans::ProfileCategory::RenderPrepare);
 		for (auto& item : m_MainRenderProxyBindings)
 			item.second.capturedThisExtraction = false;
 		activeProxyNodes.reserve(m_OpaqueRenderNodes.size() + m_HairRenderNodes.size() +
 			m_ForwardOpaquePreAtmosphereRenderNodes.size() + m_TransParentRenderNodes.size() + m_DecalRenderNodes.size());
-		const auto appendProxy = [&](VansRenderNode* node)
-		{
-			if (CaptureMainRenderProxyBinding(node, output.mutationsBeforeFrame) != nullptr)
-				activeProxyNodes.push_back(node);
-		};
-		// 保持原五类顺序及首次出现位置，不再拼接数组或分配临时哈希集合。
-		for (VansRenderNode* node : m_OpaqueRenderNodes) appendProxy(node);
-		for (VansRenderNode* node : m_HairRenderNodes) appendProxy(node);
-		for (VansRenderNode* node : m_ForwardOpaquePreAtmosphereRenderNodes) appendProxy(node);
-		for (VansRenderNode* node : m_TransParentRenderNodes) appendProxy(node);
-		for (VansRenderNode* node : m_DecalRenderNodes) appendProxy(node);
-		for (auto bindingIt = m_MainRenderProxyBindings.begin();
-			bindingIt != m_MainRenderProxyBindings.end();)
-		{
-			if (bindingIt->second.capturedThisExtraction)
-			{
-				++bindingIt;
-				continue;
-			}
-			output.mutationsBeforeFrame.AddDestroy(bindingIt->second.handle);
-			if (!m_RenderProxyHandleAllocator.Release(bindingIt->second.handle))
-				VANS_LOG_ERROR("[VansScene] Failed to release stale render proxy handle.");
-			bindingIt = m_MainRenderProxyBindings.erase(bindingIt);
-		}
-	}
-	{
-		VANS_PROFILE_SCOPE("Visibility::ExtractMainCameraCandidates", Vans::ProfileCategory::RenderPrepare);
 		snapshot.mainCameraCullInputs.reserve(
 			m_OpaqueRenderNodes.size() +
 			m_HairRenderNodes.size() +
@@ -381,11 +399,11 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 			m_TransParentRenderNodes.size() +
 			m_DecalRenderNodes.size());
         snapshot.shadowCasters.reserve(m_OpaqueRenderNodes.size()+m_HairRenderNodes.size());
-		const auto appendCullInput = [&](VansRenderNode* node, VansMainCameraCullClass cullClass)
+		VansSceneTextureUsageCollector textureUsage(*this, view, snapshot.textureDemand);
+		const auto appendCullInput = [&](VansRenderNode* node, VansRenderProxyHandle proxy, VansMainCameraCullClass cullClass)
 		{
-			if (node == nullptr || !node->IsEnabled())
+			if (!node->IsEnabled())
 				return;
-			const VansRenderProxyHandle proxy = FindMainRenderProxyHandle(node);
 			if (!proxy.IsValid())
 				return;
 
@@ -397,6 +415,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             // Do not publish last frame's bounds to the main view before refreshing shadows.
             node->UpdateWorldBoundsFromTransform();
 			input.hasBounds = TryGetStaticNodeWorldBounds(node, input.bounds);
+			textureUsage.Observe(*node, selectedMesh(*node), input);
 			snapshot.mainCameraCullInputs.emplace_back(std::move(input));
             if (cullClass==VansMainCameraCullClass::Opaque || cullClass==VansMainCameraCullClass::Hair)
             {
@@ -412,16 +431,40 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
                 }
             }
 		};
+		const auto extract = [&](VansRenderNode* node, VansMainCameraCullClass cullClass)
+		{
+			if (!node)
+				return;
+			const auto* binding = CaptureMainRenderProxyBinding(node, output.mutationsBeforeFrame);
+			if (binding)
+				activeProxyNodes.push_back(node);
+			// Duplicates still emit a visibility input for every original class.
+			const auto proxy = binding ? binding->handle : FindMainRenderProxyHandle(node);
+			appendCullInput(node, proxy, cullClass);
+		};
 		for (VansRenderNode* node : m_OpaqueRenderNodes)
-			appendCullInput(node, VansMainCameraCullClass::Opaque);
+			extract(node, VansMainCameraCullClass::Opaque);
 		for (VansRenderNode* node : m_HairRenderNodes)
-			appendCullInput(node, VansMainCameraCullClass::Hair);
+			extract(node, VansMainCameraCullClass::Hair);
 		for (VansRenderNode* node : m_ForwardOpaquePreAtmosphereRenderNodes)
-			appendCullInput(node, VansMainCameraCullClass::ForwardOpaquePreAtmosphere);
+			extract(node, VansMainCameraCullClass::ForwardOpaquePreAtmosphere);
 		for (VansRenderNode* node : m_TransParentRenderNodes)
-			appendCullInput(node, VansMainCameraCullClass::Transparent);
+			extract(node, VansMainCameraCullClass::Transparent);
 		for (VansRenderNode* node : m_DecalRenderNodes)
-			appendCullInput(node, VansMainCameraCullClass::Decal);
+			extract(node, VansMainCameraCullClass::Decal);
+		for (auto bindingIt = m_MainRenderProxyBindings.begin();
+			bindingIt != m_MainRenderProxyBindings.end();)
+		{
+			if (bindingIt->second.capturedThisExtraction)
+			{
+				++bindingIt;
+				continue;
+			}
+			output.mutationsBeforeFrame.AddDestroy(bindingIt->second.handle);
+			if (!m_RenderProxyHandleAllocator.Release(bindingIt->second.handle))
+				VANS_LOG_ERROR("[VansScene] Failed to release stale render proxy handle.");
+			bindingIt = m_MainRenderProxyBindings.erase(bindingIt);
+		}
 	}
 	ExtractProjectRenderPassFrame(snapshot, view.position);
 	snapshot.terrainInteraction = m_TerrainInteraction;
@@ -574,7 +617,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             const glm::mat4& model) -> std::optional<VansRenderBounds>
         {
             const auto& deformation = node.m_VertexDeformationState;
-            const auto* mesh = node.GetDrawMesh();
+            const auto* mesh = selectedMesh(node);
             if (!mesh || !mesh->HasLocalOBB() || !node.m_Material ||
                 node.BuildVertexFeatureMask() != VANS_VERTEX_FEATURE_SKELETAL_SKINNING ||
                 !deformation.HasValidSkeletalSkinningResources() ||
@@ -599,7 +642,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             if (pose == snapshot.animations.end() || pose->animationNodeIndex != animationIndex) return std::nullopt;
 
             const auto skinning = deformation.gpuBinding->BuildRasterSkinningBounds(
-                pose->boneMatrices, deformation.submeshIndex, mesh->GetMeshVertexCount());
+                pose->boneMatrices, node.GetDrawSkinStream(mesh), mesh->GetMeshVertexCount());
             if (!skinning) return std::nullopt;
             const auto& local = mesh->GetLocalOBB();
             const glm::vec3 localExtent = glm::abs(local.axes[0]) * local.halfExtent.x +
@@ -691,6 +734,13 @@ void VansGraphics::VansScene::PrepareRenderObjectFrameData(
 {
     VANS_ASSERT_FRAME_PHASE(VansFramePhase::RenderThreadConsume);
     auto* vkDevice = static_cast<VansVKDevice*>(m_GraphicsDevice);
+	for (const auto& lod:sceneSnapshot.drawLods)
+	{
+		const auto& nodes=GetSceneDrawNodes(lod.bucket);
+		auto* node=lod.nodeIndex<nodes.size()?nodes[lod.nodeIndex]:nullptr;
+		if (!node || node->m_TransformID!=lod.transformId) continue;
+		node->SetDrawMesh(node->ResolveDrawLod(lod.level));
+	}
     {
         VANS_PROFILE_SCOPE("RenderData::UploadTransformSnapshot", Vans::ProfileCategory::RenderPrepare);
 		for (const VansRenderTransformFrameData& transform : sceneSnapshot.transforms)
@@ -719,7 +769,6 @@ void VansGraphics::VansScene::PrepareRenderObjectFrameData(
             VANS_LOG_ERROR("[VansScene] Cloth GI material snapshot was rejected.");
         if (m_LastClothLightingRevision != sceneSnapshot.materials.clothLightingRevision)
         {
-            m_ReflectionProbeSystem.InvalidateCapturedLighting();
             // 覆盖/朝向属于射线可见度；旧接收者遮挡历史不得继续复用。
             ++m_RayTracingGeometryRevision;
             m_LastClothLightingRevision = sceneSnapshot.materials.clothLightingRevision;
@@ -737,13 +786,13 @@ void VansGraphics::VansScene::RefreshClothLightingTextures(const VansClothMateri
     {
         if (instance.clothMaterialIndex != static_cast<uint32_t>(material.GetGlobalMaterialIndex())) continue;
         const size_t base = instance.packedTextureIndex & GIInstanceMaterialGPU::TextureIndexMask;
-        if (base + textures.size() > m_RayTracingGeometry->textures.size()) continue;
+        if (base + textures.size() > m_RayTracingGeometry->textureBindings.size()) continue;
         for (size_t slot = 0; slot < textures.size(); ++slot)
-            m_RayTracingGeometry->textures[base + slot] = textures[slot]->GetImage();
+            m_RayTracingGeometry->textureBindings[base + slot] = textures[slot];
     }
-    static_cast<VansVKDevice*>(m_GraphicsDevice)->GetRayTracingContext().InvalidateClothTextureDescriptors();
+    static_cast<VansVKDevice*>(m_GraphicsDevice)->GetRayTracingContext()
+        .InvalidateClothTextureDescriptors(*this, m_RayTracingGeometry->textureBindings);
     ++m_RayTracingGeometryRevision;
-    m_ReflectionProbeSystem.InvalidateCapturedLighting();
 }
 
 void VansGraphics::VansScene::PrepareRenderBackendData(
@@ -818,8 +867,8 @@ void VansGraphics::VansScene::PrepareRenderBackendData(
 			return true;
 		});
 		m_GIVoxelSourceManager.BindTerrainPatchers(
-			[vkDevice](uint32_t x,uint32_t z,uint32_t w,uint32_t h,const std::vector<uint8_t>& bytes)
-			{ return vkDevice->GetRayTracingContext().ApplyWorldHeightPatch(x,z,w,h,bytes); },
+			[vkDevice](uint32_t x,uint32_t z,uint32_t w,uint32_t h,const std::vector<uint8_t>& bytes,bool retainFixedProbeLayout)
+			{ return vkDevice->GetRayTracingContext().ApplyWorldHeightPatch(x,z,w,h,bytes,retainFixedProbeLayout); },
 			[vkDevice](uint32_t map,uint32_t x,uint32_t y,uint32_t w,uint32_t h,const std::vector<uint8_t>& bytes)
 			{ return vkDevice->GetRayTracingContext().ApplyWorldColorPatch(map,x,y,w,h,bytes); });
 	}
@@ -907,7 +956,8 @@ void VansGraphics::VansScene::RecordFrameUploads(
 				else
 				{
 					const bool applied=textureIndex==0u
-						? m_GIVoxelSourceManager.SubmitHeightPatch(upload.x,upload.y,upload.width,upload.height,upload.bytes)
+					? m_GIVoxelSourceManager.SubmitHeightPatch(upload.x,upload.y,upload.width,upload.height,
+						upload.bytes,upload.retainFixedProbeLayout)
 						: m_GIVoxelSourceManager.SubmitColorPatch(textureIndex-1u,upload.x,upload.y,upload.width,upload.height,upload.bytes);
 					if(!applied)
 						if(auto* device=dynamic_cast<VansVKDevice*>(m_GraphicsDevice))
@@ -916,6 +966,29 @@ void VansGraphics::VansScene::RecordFrameUploads(
 			}
 		}
 	}
+	auto* node = IsRenderNodeEnabledForCurrentFrame(m_TerrainRenderNode)
+		? static_cast<VansTerrainRenderNode*>(m_TerrainRenderNode) : nullptr;
+	auto* terrain = node ? node->GetTerrain() : nullptr;
+	if (m_TerrainRvtFeedback)
+		m_TerrainRvtFeedback->ConsumeRetired(frameSlot, sceneSnapshot.sceneEpoch);
+	if (terrain)
+		terrain->RecordRvt(cmd, frameSlot, m_TerrainRvtFeedback
+			? m_TerrainRvtFeedback->BaseDemand() : VansTerrainRvtDemand{});
+	const auto* rvt = terrain ? terrain->PendingRvtDiagnostics() : nullptr;
+	if (rvt && rvt->effective)
+	{
+		if (!RecordTerrainRvtDecals(cmd, frameSlot, rvt->worldSize, rvt->basePagesPerAxis,
+			terrain->m_DescriptorSetLayout, terrain->m_DescriptorSets.at(frameSlot)) ||
+			!PrepareTerrainRvtFeedback(cmd, frameSlot))
+			terrain->DisableRvtForFrame(frameSlot,
+				"Terrain RVT resources or pipelines are unavailable. Using direct terrain and decal rendering.");
+	}
+	else
+	{
+		RecordTerrainRvtDecals(cmd, frameSlot, 0.0f, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+	}
+	if ((!rvt || !rvt->effective) && m_TerrainRvtFeedback)
+		m_TerrainRvtFeedback->ResetDemand();
     m_MaterialManager.RecordPendingSkinProfileLUTUploads(cmd);
     VansTexture* emissiveArray = m_MaterialManager.GetRuntimeRenderTexture(
         VansMaterialManager::RT_RECT_LIGHT_EMISSIVE);
@@ -925,12 +998,32 @@ void VansGraphics::VansScene::RecordFrameUploads(
         if (upload.result.radianceChange <= 0.0f) continue;
         const VkImageView image = m_VideoManager.GetByRuntimeIndex(upload.videoRuntimeIndex)->GetImageView();
         // 只有 RT 实际绑定的动态材质才影响全局 GI；不扫描探针或读取 GPU 像素。
-        if (std::any_of(m_RayTracingGeometry->textures.begin(), m_RayTracingGeometry->textures.end(),
-            [image](VansVKImage& texture) { return texture.GetImageView() == image; }))
+        if (static_cast<VansVKDevice*>(m_GraphicsDevice)->GetRayTracingContext().SamplesImage(*this, image))
             lightingChanges.AddSurface(upload.result.radianceChange);
         for (uint32_t layer = 0; layer < VANS_MAX_RECT_LIGHTS; ++layer)
             if (upload.result.arrayLayers & (1u << layer))
                 lightingChanges.AddRectLayer(layer, upload.result.radianceChange);
     }
+}
+
+void VansGraphics::VansScene::FinishTerrainRvtFrame(bool accepted)
+{
+	if (m_TerrainRvtFeedback)
+		m_TerrainRvtFeedback->FinishFrame(
+			static_cast<VansVKDevice*>(m_GraphicsDevice)->GetFrameResourceSlot(), accepted);
+	FinishTerrainRvtDecals(accepted);
+	if (auto* node = static_cast<VansTerrainRenderNode*>(m_TerrainRenderNode))
+	{
+		if (auto* terrain = node->GetTerrain())
+		{
+			if (auto* diagnostics = terrain->PendingRvtDiagnostics(); accepted && diagnostics)
+			{
+				PopulateTerrainRvtDecalDiagnostics(*diagnostics);
+				if (m_TerrainRvtFeedback)
+					m_TerrainRvtFeedback->AppendDiagnostics(*diagnostics);
+			}
+			terrain->FinishRvtFrame(accepted);
+		}
+	}
 }
 

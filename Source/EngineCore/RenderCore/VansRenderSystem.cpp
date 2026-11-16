@@ -4,6 +4,7 @@
 #include "VansCamera.h"
 #include "VansGraphicsDevice.h"
 #include "../VansTimer.h"
+#include "../IOCore/VansReadFile.h"
 #include "../RuntimeCore/VansFramePhase.h"
 #include "../RuntimeCore/VansThreadContract.h"
 #include "../Util/VansLog.h"
@@ -14,6 +15,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 
@@ -469,8 +471,9 @@ bool VansGraphics::VansRenderSystem::EnqueueAndWait(
 			return false;
 		RenderWorkItem item;
 		item.type = workType;
+		if (!transaction || transaction->RequiresIdle())
+			item.retirements = std::move(m_PendingFrameRetirements);
 		item.transaction = std::move(transaction);
-		item.retirements = std::move(m_PendingFrameRetirements);
 		item.completion = completion;
 		item.width = width;
 		item.height = height;
@@ -554,6 +557,9 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 		return;
 	}
 
+	Vans::VansBlockingIOStats framePreparationIO;
+	Vans::VansBlockingIOStats frameSubmissionIO;
+	std::string lastFrameFailure;
 	bool running = true;
 	while (running)
 	{
@@ -593,7 +599,12 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 			try
 			{
 				VANS_PROFILE_SCOPE("Render::ExecuteFrame", Vans::ProfileCategory::Frame);
-				m_Backend.PrepareRenderingFrame();
+				{
+					VANS_PROFILE_SCOPE("Render::PrepareBackendFrame", Vans::ProfileCategory::RenderPrepare);
+					Vans::VansScopedBlockingIOObservation observe(framePreparationIO);
+					m_Backend.PrepareRenderingFrame();
+				}
+				Vans::VansScopedBlockingIOObservation observe(frameSubmissionIO);
 				VANS_SET_FRAME_PHASE(VansFramePhase::RenderThreadConsume);
 				prepareResult = m_Backend.PrepareRenderSubmission(*item.frame);
 				if (prepareResult)
@@ -670,6 +681,13 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 				outcome.error = "Render device was lost";
 				VANS_LOG_ERROR("[RenderSystem] Device lost; frame execution is terminal.");
 			}
+			if (outcome.status == VansRenderFrameStatus::PresentQueued)
+				lastFrameFailure.clear();
+			else if (!outcome.error.empty() && outcome.error != lastFrameFailure)
+			{
+				lastFrameFailure = outcome.error;
+				VANS_LOG_WARN("[RenderSystem] Frame could not be presented: " << lastFrameFailure);
+			}
 			if (!m_OutcomeLedger.PublishOutcome(std::move(outcome)))
 				m_OutcomeLedger.SignalFatal(
 					"Render frame outcome violated ordered ledger state");
@@ -720,7 +738,7 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 			try
 			{
 				// 维护事务可替换 GPU 资源；已排队的 Present 不代表这些资源已空闲。
-				const bool idle = m_Backend.WaitForIdle();
+				const bool idle = item.transaction && (!item.transaction->RequiresIdle() || m_Backend.WaitForIdle());
 				succeeded = item.transaction &&
 					(idle || (m_Backend.HasDeviceLost() &&
 						item.transaction->CanExecuteAfterFatal()));
@@ -758,6 +776,10 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 			PublishRenderExtentFromBackend();
 	}
 
+	VANS_LOG("[IOCore] Render frame blocking I/O: prepareOps=" << framePreparationIO.operations
+		<< " prepareNs=" << framePreparationIO.nanoseconds
+		<< " submitOps=" << frameSubmissionIO.operations
+		<< " submitNs=" << frameSubmissionIO.nanoseconds);
 	std::deque<RenderWorkItem> abandonedWork;
 	{
 		std::lock_guard<std::mutex> lock(m_RenderThreadState->mutex);

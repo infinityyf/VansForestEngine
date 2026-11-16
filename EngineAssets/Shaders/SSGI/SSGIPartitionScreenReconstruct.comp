@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// 正常31叶积分；不编译世界64方向或 E/pi 回退，只发布本组回退 mask。
+#define SSGI_PARTITIONED 1
+#define SSGI_SPLIT_SCREEN 1
+#include "SSGIDirectionalReconstructMain.glsl"

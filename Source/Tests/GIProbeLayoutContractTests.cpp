@@ -4,6 +4,8 @@
 #include "../EngineCore/RenderCore/GICore/VansGIScrollingGrid.h"
 #include "../EngineCore/RenderCore/GICore/VansGIProbeClipmap.h"
 #include "../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeFrustum.h"
+#include "../EngineCore/RenderCore/GeometryCore/VansRenderBoundsIndex.h"
 #include <iostream>
 #include <map>
 #include <random>
@@ -16,6 +18,194 @@ namespace
 {
     using namespace VansGraphics;
     void Check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+    void ValidateWorldHierarchy()
+    {
+        VansGIFixedWorldSettings settings;
+        settings.levelCount = 3;
+        Check(settings.IsValid() && settings.MaximumProbeSpacing() == 2.0f,"Three-level spacing bound differs from configuration");
+        settings.levelCount = 4;
+        Check(settings.MaximumProbeSpacing() == 4.0f,"Four-level spacing bound differs from configuration");
+        auto overflow=settings;overflow.minProbeSpacing=std::numeric_limits<float>::max();
+        Check(!overflow.IsValid(),"Fixed-world hierarchy accepted an infinite derived maximum spacing");
+        for (int64_t cell : {-9ll,-3ll,-2ll,-1ll,0ll,1ll,2ll,9ll})
+        {
+            const auto parent = VansGIWorldProbeKey::ParentCell(cell);
+            Check(parent * 2 <= cell && cell < parent * 2 + 2,"Negative world parent key rounded toward zero");
+        }
+        for (uint32_t level = 0; level < settings.levelCount; ++level)
+        {
+            const double spacing = std::ldexp(double(settings.minProbeSpacing), int(level));
+            VansGIWorldProbeKey key;
+            const glm::dvec3 position(-13 * spacing, 0, 7 * spacing);
+            Check(VansGIWorldProbeKey::FromPosition(11,position,spacing,settings,key) &&
+                key.level == level && key.cell[0] == -13 && key.Position(settings.minProbeSpacing) == position,
+                "World key lost signed coordinate, hierarchy or position");
+        }
+        VansSceneGeometrySnapshot geometry;
+        std::string error;
+        Check(geometry.opaque.Build({{{-3,0,-3},{3,0,-3},{-3,0,3},{0,1,0},0,true},
+            {{3,0,-3},{3,0,3},{-3,0,3},{0,1,0},0,true}},error),error.c_str());
+        GIResolvedRegion domain;
+        domain.mode = GIProbeRegionMode::Adaptive;
+        domain.volumeMin = glm::vec3(-4); domain.volumeSize = glm::vec3(8);
+        VansGIProbeLayout hierarchy;
+        Check(hierarchy.BuildFixedWorld(domain,settings,geometry,nullptr,11,error),error.c_str());
+        Check(!hierarchy.Positions().empty() && hierarchy.WorldKeys().size() == hierarchy.Positions().size(),
+            "Precomputed hierarchy has no fixed world identities");
+        Check(hierarchy.Stats().acceptedSplits==0 && hierarchy.Stats().finestSpacing==4.0f,
+            "Fixed-world flat geometry was forced to the 0.5 m lower bound");
+        {
+            auto terrainAndCanopy = domain;
+            terrainAndCanopy.volumeSize.y = 24.0f;
+            VansRenderBoundsIndex receivers;
+            receivers.Build({{0u, MakeRenderBoundsFromLocalAABB({-1,10,-1}, {1,14,1}, glm::mat4(1)), true}});
+            VansGIProbeLayout withCanopy;
+            Check(withCanopy.BuildFixedWorld(terrainAndCanopy, settings, geometry, nullptr, 11, error, &receivers),
+                error.c_str());
+            Check(withCanopy.LocateLeaf(0, {0,13,0}) != GIInvalidAddress,
+                "A receiver above the terrain surface was omitted from the sparse world layout");
+            Check(withCanopy.LocateLeaf(0, {0,19,0}) == GIInvalidAddress &&
+                withCanopy.Stats().acceptedSplits == 0 && withCanopy.Stats().finestSpacing == 4.0f,
+                "Canopy coverage filled empty air or forced finer probe spacing");
+        }
+        {
+            struct LeftOrigins final : IVansLayoutConstraints
+            {
+                bool IsPositionValid(glm::vec3 position, float) const override { return position.x < 0.0f; }
+                VansGeometrySurfaceMeasure MeasureSurface(glm::vec3, glm::vec3) const override { return {}; }
+            } constraints;
+            auto pair = domain;
+            pair.worldOnly = true;
+            pair.volumeMin = {-4, 0, 0};
+            pair.volumeSize = {8, 4, 4};
+            VansGIProbeLayout neighbor;
+            Check(neighbor.BuildFixedWorld(pair, settings, geometry, &constraints, 11, error), error.c_str());
+            const uint32_t right = neighbor.LocateNode(0, {1, .1f, 1});
+            const uint32_t left = neighbor.LocateNode(0, {-1, .1f, 1});
+            Check(right != GIInvalidAddress && left != GIInvalidAddress, "Neighbor fixture lost a surface root");
+            const auto& empty = neighbor.Nodes()[right];
+            Check(empty.lighting.z > 0 && neighbor.Nodes()[left].lighting.z == 0,
+                "Neighbor coverage replaced a cell that already had real probes");
+            const auto& original = neighbor.Leaves()[empty.LeafAddress()];
+            const auto& backup = neighbor.ParentCells()[empty.lighting.z - 1];
+            Check(std::all_of(original.probes.begin(), original.probes.end(),
+                [](uint32_t address) { return address == GIInvalidAddress; }) &&
+                backup.metadata.w < neighbor.Stencils().size() && neighbor.WorldKeys().size() == 4,
+                "Neighbor coverage changed authored addresses or created probe identities");
+            for(uint32_t address : backup.probes)
+                if(address != GIInvalidAddress)
+                    Check(neighbor.Positions()[address].positionAndSpacing.x == -4.0f,
+                        "Neighbor coverage did not reuse the adjacent coarse origins");
+        }
+        std::set<VansGIWorldProbeKey> unique;
+        for (size_t index = 0; index < hierarchy.Positions().size(); ++index)
+        {
+            const auto& position = hierarchy.Positions()[index].positionAndSpacing;
+            Check(position.w >= settings.minProbeSpacing && position.w <= settings.MaximumProbeSpacing(),
+                "Precomputed spacing exceeded configured hierarchy bounds");
+            Check(unique.insert(hierarchy.WorldKeys()[index]).second,"Leaf and parent aliased a fixed world key");
+        }
+        const auto retained = hierarchy.WorldKeys();
+        domain.volumeMin=glm::vec3(-256);domain.volumeSize=glm::vec3(512);
+        settings.levelCount=3;
+        Check(hierarchy.BuildFixedWorld(domain,settings,geometry,nullptr,12,error),error.c_str());
+        Check(hierarchy.FixedRoots().size()<100 && hierarchy.Nodes().size()<10000 && hierarchy.Roots().empty(),
+            "Fixed-world hierarchy allocated empty volume roots instead of a sparse directory");
+        Check(hierarchy.Stats().acceptedSplits==0 && hierarchy.Stats().finestSpacing==2.0f,
+            "Three-level flat geometry ignored the configured 2 m maximum");
+        const auto packet=BuildGIProbeLayoutGPUData({domain},&hierarchy);
+        Check(packet[4].z!=0 && packet[4].w>=15,"Fixed-world GPU root directory was not published");
+        const auto sparseRetained=hierarchy.WorldKeys();
+        settings.levelCount = 0;
+        Check(!hierarchy.BuildFixedWorld(domain,settings,geometry,nullptr,13,error) && hierarchy.WorldKeys() == sparseRetained,
+            "Invalid fixed-world hierarchy partially replaced published positions");
+    }
+    void ValidateFixedPool()
+    {
+        using Atlas=VansGIProbeAtlasResidency;
+        constexpr uint64_t bytesPerProbe=GI_IRRADIANCE_OCTA_RES*GI_IRRADIANCE_OCTA_RES*8u+
+            GI_VISIBILITY_OCTA_RES*GI_VISIBILITY_OCTA_RES*8u+GI_RADIANCE_OCTA_RES*GI_RADIANCE_OCTA_RES*8u+
+            GIProbeGeometryCacheBytesPerProbe;
+        std::vector<std::vector<Atlas::Source>> sources(1);
+        for(uint32_t index=0;index<4096;++index)sources[0].push_back({{float(index)*2,0,0},true});
+        Atlas pool;std::string error;
+        Check(pool.Configure(sources,bytesPerProbe*768+500000,2048,error,true),error.c_str());
+        Check(pool.Layers(0)==3 && pool.Placed(0).size()==768,"Fixed pool pinned every coarse logical position");
+        const auto first=pool.GPUData();
+        Check(first[0].w==0x4657534cu,"Fixed pool did not publish a per-slot directory");
+        const uint32_t oldSlot=pool.Slot(0,0);
+        Check(oldSlot!=Atlas::Invalid,"Initial fixed-world key is not resident");
+        const uint32_t oldGeneration=first[first[1].x+oldSlot].y;
+        auto changes=pool.Move({8192,0,0});
+        const auto moved=pool.GPUData();
+        Check(!changes.empty() && pool.Slot(0,0)==Atlas::Invalid &&
+            moved[moved[1].x+oldSlot].y>oldGeneration,"Slot reuse retained the evicted key or its generation");
+        std::set<uint32_t> slots;
+        for(uint32_t probe:pool.Placed(0))
+        {
+            uint32_t slot=pool.Slot(0,probe);
+            Check(slot<768 && slots.insert(slot).second && moved[moved[1].x+slot].x==probe,
+                "Fixed pool aliases live keys across physical slots");
+        }
+    }
+    void ValidateStrictFrustum()
+    {
+        // 恒等 Vulkan 视锥：x/y 在 [-1,1]，z 在 [0,1]；逐面测试包括 near/far。
+        const glm::mat4 projection(1.0f);
+        Check(GI_ProbeCenterInView(projection,{0,0,.5f}),"Strict frustum rejected an interior center");
+        for (glm::vec3 outside : {glm::vec3(-1.001f,0,.5f),glm::vec3(1.001f,0,.5f),
+            glm::vec3(0,-1.001f,.5f),glm::vec3(0,1.001f,.5f),
+            glm::vec3(0,0,-.001f),glm::vec3(0,0,1.001f)})
+            Check(!GI_ProbeCenterInView(projection,outside),"Strict frustum expanded a plane by probe support");
+        Check(GI_ProbeCenterInView(projection,{1,0,.5f}) &&
+            !GI_ProbeCenterInView(projection,{1.001f,0,.5f}),"Relocation may cross the strict frustum");
+        Check(!GI_ProbeCenterInView(projection,{std::numeric_limits<float>::quiet_NaN(),0,0}),
+            "Strict frustum accepted an invalid center");
+    }
+    void ValidateSupportFrustum()
+    {
+        const glm::mat4 projection(1.0f);
+        for(float spacing:{.5f,1.f,2.f,4.f,8.f,16.f,32.f})
+        {
+            // 最终 stencil reach 已含0.45*spacing；此处只再加入 receiver bias。
+            const float reach=glm::length(glm::vec3(spacing))+spacing*.45f,bias=.2f,radius=reach+bias;
+            for(glm::vec3 boundary:{glm::vec3(-1-radius,0,.5f),glm::vec3(1+radius,0,.5f),
+                glm::vec3(0,-1-radius,.5f),glm::vec3(0,1+radius,.5f),
+                glm::vec3(0,0,-radius),glm::vec3(0,0,1+radius)})
+            {
+                Check(GI_ProbeCenterInSupportView(projection,boundary,radius,{0,0}),
+                    "World support radius rejected a six-plane boundary");
+                const auto direction=glm::normalize(boundary-glm::vec3(0,0,.5f));
+                Check(!GI_ProbeCenterInSupportView(projection,boundary+direction*.01f,radius,{0,0}),
+                    "World support radius admitted a point beyond its declared reach");
+            }
+        }
+        Check(!GI_ProbeCenterInView(projection,{1.01f,0,.5f}) &&
+            GI_ProbeCenterInSupportView(projection,{1.01f,0,.5f},0,{.02f,.01f}),
+            "Current NDC jitter did not preserve an actual edge receiver");
+        Check(!GI_ProbeCenterInSupportView(projection,{1.021f,0,.5f},0,{.02f,.01f}) &&
+            !GI_ProbeCenterInSupportView(projection,{0,1.011f,.5f},0,{.02f,.01f}),
+            "Jitter expanded an unrelated axis or exceeded its NDC guard");
+        Check(!GI_ProbeCenterInSupportView(projection,{0,0,-.001f},0,{.5f,.5f}) &&
+            !GI_ProbeCenterInSupportView(projection,{0,0,1.001f},0,{.5f,.5f}),
+            "NDC jitter expanded near or far planes");
+        // 真实透视平面未归一化，世界半径必须乘平面法向长度。
+        glm::mat4 perspective(0.f);perspective[0][0]=2;perspective[1][1]=3;
+        perspective[2][2]=-10.f/9.f;perspective[2][3]=-1;perspective[3][2]=-10.f/9.f;
+        const float edge=2.5f+.2f*std::sqrt(5.f)*.5f;
+        Check(GI_ProbeCenterInSupportView(perspective,{edge,0,-5},.2f,{0,0}) &&
+            !GI_ProbeCenterInSupportView(perspective,{edge+.001f,0,-5},.2f,{0,0}) &&
+            GI_ProbeCenterInSupportView(perspective*7.f,{edge,0,-5},.2f,{0,0}),
+            "Support radius changed under perspective plane scaling");
+        const float nan=std::numeric_limits<float>::quiet_NaN(),inf=std::numeric_limits<float>::infinity();
+        Check(!GI_ProbeCenterInSupportView(projection,{nan,0,0},1,{0,0}) &&
+            !GI_ProbeCenterInSupportView(projection,{0,0,.5f},nan,{0,0}) &&
+            !GI_ProbeCenterInSupportView(projection,{0,0,.5f},1,{inf,0}) &&
+            !GI_ProbeCenterInSupportView(projection,{0,0,.5f},-1,{0,0}) &&
+            !GI_ProbeCenterInSupportView(projection,{0,0,.5f},1,{-.01f,0}) &&
+            !GI_ProbeCenterInSupportView(glm::mat4(0),{0,0,.5f},1,{0,0}),
+            "Support envelope accepted invalid geometry, radius, guard or plane");
+    }
     void ValidateClipmap()
     {
         GIProbeRegionDesc hardwareRegion;
@@ -712,6 +902,6 @@ namespace
 
 bool TestGIProbeLayoutContract()
 {
-    try { ValidateClipmap(); ValidateAtlasResidency(); ValidateScrollingGrid(); Scenarios(); ValidateResourceInvalidation(); std::cout << "[GIProbeLayout] PASS: clipmap addressing, adaptive spacing, bounded lookup, balance, demand, shared corners, GPU packing, resource invalidation and atomic failure\n"; return true; }
+    try { ValidateFixedPool(); ValidateWorldHierarchy(); ValidateStrictFrustum(); ValidateSupportFrustum(); ValidateClipmap(); ValidateAtlasResidency(); ValidateScrollingGrid(); Scenarios(); ValidateResourceInvalidation(); std::cout << "[GIProbeLayout] PASS: clipmap addressing, adaptive spacing, bounded lookup, balance, demand, shared corners, GPU packing, resource invalidation and atomic failure\n"; return true; }
     catch (const std::exception& error) { std::cerr << "[GIProbeLayout] FAIL: " << error.what() << '\n'; return false; }
 }

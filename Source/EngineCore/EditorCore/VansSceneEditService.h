@@ -37,16 +37,21 @@ struct SceneEditResult
     bool runtimePreviewSupported = false;
     bool runtimeParentPreviewSupported = false;
     bool runtimeChangeApplied = false;
+    bool preparing = false;
+    bool requiresStructuralProjection = false;
 
     explicit operator bool() const { return success; }
 };
 
 struct SceneEditLifecycleHooks
 {
-    std::function<bool()> afterExecute;
-    std::function<bool()> afterUndo;
-    std::function<bool()> afterRedo;
+    std::function<bool(const VansSceneDocument&)> afterExecute;
+    std::function<bool(const VansSceneDocument&)> afterUndo;
+    std::function<bool(const VansSceneDocument&)> afterRedo;
 };
+
+using VansSceneEditPreparer = std::function<VansSceneAuthoringResult(
+    const SceneDocumentSnapshot&, VansAuthoringPublication)>;
 
 class VansSceneEditService
 {
@@ -56,7 +61,10 @@ public:
 
     SceneEditResult ApplyPrefab(std::shared_ptr<VansOpenAssetDocument> asset, VansSerializedValue source, VansSerializedValue authoring);
     SceneEditResult ReplaceRoot(VansSerializedValue root, SceneEditLifecycleHooks hooks = {});
-    SceneEditResult Set(const DocumentPropertyPath& path, VansSerializedValue value);
+    SceneEditResult Set(const DocumentPropertyPath& path, VansSerializedValue value,
+        VansSceneEditPreparer prepare = {});
+    bool IsPreparingEdit() const { return static_cast<bool>(m_PreparedEdit); }
+    const std::string& PreparedEditError() const { return m_PreparedEditError; }
     SceneEditResult CommitValues(std::vector<VansSceneAuthoringValue> values,
         std::uint64_t expectedState,const VansSceneAuthoringCommit& commit);
     SceneEditResult SetAndAssignObjectReference(
@@ -82,11 +90,18 @@ public:
     SceneEditResult Redo();
     void ClearHistory();
     void SetPrefabPreviewRefresh(std::function<bool()> callback) { m_PrefabPreviewRefresh = std::move(callback); }
+    void SetRenderStructurePreparer(VansSceneEditPreparer prepare) { m_RenderStructurePreparer = std::move(prepare); }
     bool CanUndo() const;
     bool CanRedo() const;
 	VansAuthoringHistorySnapshot HistorySnapshot() const;
 
 private:
+    enum class EditDirection { Execute, Undo, Redo };
+    struct PreparedEdit;
+    SceneEditResult ExecuteStructure(std::unique_ptr<VansSceneEditCommand> command, bool affectsRenderResources);
+    SceneEditResult PrepareEdit(EditDirection direction, std::unique_ptr<VansSceneEditCommand> command = {});
+    void PublishPreparedEdit(PreparedEdit& edit);
+
 	struct HistoryEntry
 	{
 		std::unique_ptr<VansSceneEditCommand> command;
@@ -99,7 +114,10 @@ private:
     SceneEditResult Remove(const std::string& propertyPointer, SceneEditLifecycleHooks hooks = {});
 
     VansSceneDocument& m_Document;
+    std::shared_ptr<PreparedEdit> m_PreparedEdit;
+    std::string m_PreparedEditError;
     std::function<bool()> m_PrefabPreviewRefresh;
+    VansSceneEditPreparer m_RenderStructurePreparer;
     std::vector<HistoryEntry> m_Undo;
     mutable std::vector<HistoryEntry> m_Redo;
 	mutable VansHistorySequence m_RedoRevision = 0;

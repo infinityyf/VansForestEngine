@@ -6,6 +6,7 @@
 #include "../../Common/CameraData.glsl"
 #include "../water_screen_common.glsl"
 #include "../PBRWater/pbr_water_bsdf.glsl"
+#define VANS_WORLD_SHADOW_RECEIVER
 #include "../../Lights/LightsData.glsl"
 
 layout(location = 0) in vec2 inUV;
@@ -23,7 +24,6 @@ layout(set = 1, binding = 9) uniform sampler2D waterVolumeTransmittance;
 layout(set = 1, binding = 10) uniform sampler2D waterVolumeDepth;
 layout(set = 1, binding = 11) uniform sampler2D sceneColor;
 layout(set = 1, binding = 12) uniform sampler2DArrayShadow cascadeShadowMap;
-layout(set = 1, binding = 13) uniform samplerCube waterSkySpecular;
 
 #define PBR_WATER_PARAMS_SET 1
 #define PBR_WATER_PARAMS_BINDING 2
@@ -75,8 +75,8 @@ void main()
     vec4 ssr = texelFetch(waterReflection, pixel, 0);
     vec3 R = reflect(-V, N);
     ReflectionProbeSample probe = SampleReflectionProbes(W, N, R, roughness);
-    vec3 sky = textureLod(waterSkySpecular, R,
-        roughness * float(textureQueryLevels(waterSkySpecular) - 1)).rgb;
+    vec3 sky = SampleSkySpecularCube(PreConvSpecularEnvironment, R,
+        roughness * float(textureQueryLevels(PreConvSpecularEnvironment) - 1));
     vec3 reflectedRadiance = mix(sky, probe.specular, probe.coverage);
     float ssrConfidence = p.effectFlags.x != 0 ? clamp(ssr.a, 0.0, 1.0) : 0.0;
     

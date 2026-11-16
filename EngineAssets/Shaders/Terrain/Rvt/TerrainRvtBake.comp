@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "../TerrainRvtLayout.h"
+#include "../TerrainSurface.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2DArray pageAlbedo;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2DArray pageSurface;
+
+layout(push_constant) uniform TerrainRvtBakePage
+{
+    vec2 uvOrigin;
+    float uvStep;
+    uint slot;
+} bake;
+
+void main()
+{
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(texel, ivec2(TERRAIN_RVT_PAGE_EXTENT))))
+        return;
+
+    vec2 local = vec2(texel - ivec2(TERRAIN_RVT_GUARD_SIZE)) + vec2(0.5);
+    vec2 uv = clamp(bake.uvOrigin + local * bake.uvStep, vec2(0.0), vec2(1.0));
+    TerrainSurface surface = TerrainEvaluateSurface(uv, vec2(bake.uvStep, 0.0), vec2(0.0, bake.uvStep));
+
+    ivec3 address = ivec3(texel, int(bake.slot));
+    imageStore(pageAlbedo, address, vec4(surface.albedo, surface.ao));
+    imageStore(pageSurface, address, vec4(surface.tangentNormal * 0.5 + 0.5, surface.roughness));
+}

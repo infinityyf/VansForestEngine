@@ -28,6 +28,8 @@ namespace VansGraphics
 			std::vector<std::uint32_t>& sourceIndices) const;
 		void QueryXZRadius(const glm::vec2& position, float radius,
 			std::vector<std::uint32_t>& sourceIndices) const;
+		VansRenderAABB BoundedExtent() const { return m_Nodes.empty() ? VansRenderAABB{} : m_Nodes.front().bounds; }
+		bool IntersectsAABB(const VansRenderAABB& bounds) const;
 
 	private:
 		struct Node
@@ -42,6 +44,7 @@ namespace VansGraphics
 		};
 
 		std::uint32_t BuildNode(std::uint32_t begin, std::uint32_t end);
+		bool IntersectsAABB(std::uint32_t nodeIndex, const VansRenderAABB& bounds) const;
 		void RefitNodes();
 		template<typename BoundsTest, typename EntryTest>
 		void Query(std::uint32_t categoryMask, const BoundsTest& testBounds,

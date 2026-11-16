@@ -29,18 +29,30 @@ namespace VansGraphics
 		VkImageAspectFlags Aspect;
 	};
 
+	struct VansVKImageCreationOptions
+	{
+		bool createMipViews = true;
+		bool dedicatedAllocation = false;
+		VkDeviceSize allocationLimit = VK_WHOLE_SIZE;
+		VkDeviceSize* requiredAllocationBytes = nullptr;
+		VkDeviceSize heapReserveBytes = 0;
+		bool* budgetDenied = nullptr;
+	};
+
 	class VansVKImage
 	{
 		friend class VansVKMemoryManager;
 		friend class VansVKDevice;
 		friend class VansVKCommandBuffer;
 		friend class VansRenderPassManager;
+		friend class VansVKTextureStreaming;
 	private:
 		VkImage m_VansVKImage = VK_NULL_HANDLE;
 
 		// VMA-managed allocation backing the image (replaces raw VkDeviceMemory).
 		VmaAllocation m_VansVKImageAllocation = nullptr;
 		std::shared_ptr<VansVKResourceLifetime> m_ResourceLifetime;
+		VansVKResourceLifetime::Lease m_BorrowedImage;
 
 		//defines additional metadata used for accessing the image. Through it, we can
 		//specify the parts of an image that should be accessed by the commands
@@ -54,6 +66,8 @@ namespace VansGraphics
 
 		//如果是combined sample image这里持有sampler，可能是空
 		VkSampler m_Sampler = VK_NULL_HANDLE;
+		std::shared_ptr<const VkSampler> m_SharedSampler;
+		std::shared_ptr<const void> m_AllocationLease;
 
 		VkImageCreateInfo m_ImageCreateInfo;
 
@@ -66,12 +80,6 @@ namespace VansGraphics
 	private:
 		VkExtent3D m_ImageDimention;
 
-		VkFormat m_ImageFormat;
-
-		uint32_t m_ImageMip;
-
-		uint32_t m_ImageLayers; //cubemap has 6 layers
-
 		VkImageLayout m_ImageLayout;
 
 		VkImageAspectFlags m_ImageAspect;
@@ -79,7 +87,7 @@ namespace VansGraphics
 		std::vector<VkImageMemoryBarrier> m_ImageMemoryBarriers;
 
 	public:
-		bool CreateVulkanImage(VkDevice& logical_device, VkExtent3D size, VkFormat format, uint32_t mip_num, uint32_t layer_num, VkImageType type, VkImageUsageFlags usage, VkSampleCountFlagBits samples, bool isCube = false, bool need_raw_Data = false, bool combined_sampler = false, VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT, bool comparisonSampler = false, VkCompareOp comparisonOp = VK_COMPARE_OP_LESS_OR_EQUAL, VkImageViewType explicitViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM);
+		bool CreateVulkanImage(VkDevice& logical_device, VkExtent3D size, VkFormat format, uint32_t mip_num, uint32_t layer_num, VkImageType type, VkImageUsageFlags usage, VkSampleCountFlagBits samples, bool isCube = false, bool need_raw_Data = false, bool combined_sampler = false, VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT, bool comparisonSampler = false, VkCompareOp comparisonOp = VK_COMPARE_OP_LESS_OR_EQUAL, VkImageViewType explicitViewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM, VansVKImageCreationOptions options = {});
 
 		void DestroyVulkanImage(VkDevice& logical_device);
 		VansVKResourceLifetime::Lease RetainNativeResources()
@@ -126,6 +134,7 @@ namespace VansGraphics
 
 	private:
 		void AddTransitionImageAccess(ImageTransition& transition);
+		void BorrowSampledImage(VansVKImage& source, std::shared_ptr<const VkSampler> sampler);
 	};
 
 }

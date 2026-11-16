@@ -64,9 +64,22 @@ namespace VansGraphics
         glm::uvec2 occupancy{0};
     };
     struct GIWorldBounds { glm::vec3 minimum{0},maximum{0}; };
+    struct GIWorldFarCanopy
+    {
+        glm::vec3 minimum{0};
+        glm::uvec3 brickCounts{0};
+        float voxelSize = 0;
+        uint32_t occupiedBricks = 0;
+        // 目录项保存砖首址和占用掩码。每个体素项容纳 4 个 FP16 消光系数。
+        std::vector<glm::uvec2> words;
+        void Build(const GIWorldSettings& settings, std::vector<GIWorldInstance> instances);
+    };
     // 比较实例多重集合；范围覆盖旧/新世界实际可选的光学 mip，不含未使用的粗 mip。
     std::vector<GIWorldBounds> GIWorldChangedInstanceRegions(
         const std::vector<GIWorldInstance>& previous,const std::vector<GIWorldInstance>& next,float maximumWorldVoxelSize);
+    // Old instances absent from the next multiset of transforms of the same baked template.
+    std::vector<GIWorldBounds> GIWorldRemovedInstanceRegions(
+        const std::vector<GIWorldInstance>& previous,const std::vector<glm::mat4>& next,float maximumWorldVoxelSize);
     // 保留离散的新旧占用范围；后台构造扁平树，页/探针查询不分配内存。
     class GIWorldDirtyRegions
     {

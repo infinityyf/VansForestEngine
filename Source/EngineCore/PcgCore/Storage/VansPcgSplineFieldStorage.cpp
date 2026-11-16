@@ -71,10 +71,12 @@ bool VansPcgSplineFieldStorage::Save(const std::filesystem::path& path,const Van
 std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldStorage::Load(const std::filesystem::path& path,
     const VansPcgSplineAsset& source,std::shared_ptr<const VansTerrainAsset> base,std::string& error)
 {
-    error.clear();std::error_code ec;const auto size=std::filesystem::file_size(path,ec);
-    if(ec || size<8 || size>MaxBytes || !base){error="Spline cache is absent or exceeds its storage budget.";return {};}
-    VansScopedIOContext scope(VansIODomain::Derived,"Pcg.LoadSplineFields");std::string bytes;
-    if(!VansFileStorage::ReadAllBytes(path,bytes,error))return {};
+    error.clear();
+    if (!base) { error = "Spline cache requires a base terrain."; return {}; }
+    VansScopedIOContext scope(VansIODomain::Derived, "Pcg.LoadSplineFields");
+    std::string bytes;
+    if (!VansFileStorage::ReadAllBytes(path, bytes, error, MaxBytes)) return {};
+    if (bytes.size() < sizeof(std::uint64_t)) { error = "Spline cache checksum is missing."; return {}; }
     try
     {
         std::uint64_t digest;std::memcpy(&digest,bytes.data()+bytes.size()-sizeof(digest),sizeof(digest));

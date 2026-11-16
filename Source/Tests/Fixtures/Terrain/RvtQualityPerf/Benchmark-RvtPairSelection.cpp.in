@@ -1,0 +1,277 @@
+// 2026-11-05: CPU-only equivalence and allocation-inclusive selector benchmark.
+// The frozen reference preserves the prior production algorithm for comparison.
+#include "../../../../EngineCore/RenderCore/Decal/VansTerrainRvtPairSelection.h"
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+using namespace VansGraphics;
+    inline std::vector<size_t> LegacySelectTerrainRvtPairs(const std::vector<VansTerrainRvtPairDemand>& demand,
+        const std::vector<uint32_t>& coverage, size_t capacity)
+    {
+        std::unordered_set<uint32_t> selected(coverage.begin(), coverage.end());
+        std::unordered_map<uint32_t, std::vector<size_t>> affected;
+        affected.reserve(demand.size() * 2);
+        std::vector<bool> complete(demand.size());
+        for (size_t i = 0; i < demand.size(); ++i)
+        {
+            affected[demand[i].detailKey].push_back(i);
+            if (demand[i].parentKey != demand[i].detailKey)
+                affected[demand[i].parentKey].push_back(i);
+            complete[i] = selected.count(demand[i].detailKey) && selected.count(demand[i].parentKey);
+        }
+        std::vector<size_t> admitted;
+        while (selected.size() < capacity)
+        {
+            size_t best = demand.size(), bestCost = 0;
+            uint64_t bestBenefit = 0;
+            for (size_t i = 0; i < demand.size(); ++i)
+            {
+                const auto& pair = demand[i];
+                const size_t cost = (selected.count(pair.detailKey) ? 0 : 1) +
+                    (pair.parentKey != pair.detailKey && !selected.count(pair.parentKey) ? 1 : 0);
+                if (!cost || selected.size() + cost > capacity)
+                    continue;
+                const auto available = [&](uint32_t key)
+                {
+                    return key == pair.detailKey || key == pair.parentKey || selected.count(key) != 0;
+                };
+                uint64_t benefit = 0;
+                const auto accumulate = [&](uint32_t key, bool skipShared)
+                {
+                    for (const size_t index : affected.at(key))
+                    {
+                        const auto& other = demand[index];
+                        if (skipShared && (other.detailKey == pair.detailKey || other.parentKey == pair.detailKey))
+                            continue;
+                        if (!complete[index] && available(other.detailKey) && available(other.parentKey))
+                            benefit += other.score;
+                    }
+                };
+                accumulate(pair.detailKey, false);
+                if (pair.parentKey != pair.detailKey)
+                    accumulate(pair.parentKey, true);
+                if (!benefit)
+                    continue;
+                bool better = best == demand.size();
+                if (!better)
+                {
+                    const auto& previous = demand[best];
+                    if (benefit * bestCost != bestBenefit * cost)
+                        better = benefit * bestCost > bestBenefit * cost;
+                    else if (benefit != bestBenefit)
+                        better = benefit > bestBenefit;
+                    else if (pair.score != previous.score)
+                        better = pair.score > previous.score;
+                    else if (pair.pixels != previous.pixels)
+                        better = pair.pixels > previous.pixels;
+                    else if (pair.mip != previous.mip)
+                        better = pair.mip > previous.mip;
+                    else
+                        better = pair.detailKey < previous.detailKey;
+                }
+                if (better)
+                {
+                    best = i;
+                    bestCost = cost;
+                    bestBenefit = benefit;
+                }
+            }
+            if (best == demand.size())
+                break;
+            const auto& pair = demand[best];
+            selected.insert(pair.detailKey);
+            selected.insert(pair.parentKey);
+            const auto update = [&](uint32_t key)
+            {
+                for (const size_t index : affected.at(key))
+                    complete[index] = selected.count(demand[index].detailKey) && selected.count(demand[index].parentKey);
+            };
+            update(pair.detailKey);
+            update(pair.parentKey);
+            admitted.push_back(best);
+        }
+        return admitted;
+    }
+
+struct Case
+{
+    std::string name;
+    std::vector<VansTerrainRvtPairDemand> pairs;
+    std::vector<uint32_t> coverage;
+    size_t capacity = 32;
+};
+
+static void CheckSame(const Case& value)
+{
+    if (LegacySelectTerrainRvtPairs(value.pairs, value.coverage, value.capacity) !=
+        VansSelectTerrainRvtPairs(value.pairs, value.coverage, value.capacity))
+        throw std::runtime_error("Selector admission order differs: " + value.name);
+}
+
+struct Page { uint32_t mip, x, z; uint64_t pixels; };
+static uint32_t Key(const Page& p) { return (p.mip * 4096u + p.x) * 4096u + p.z + 1u; }
+
+static Case LoadApproximate(const std::string& path)
+{
+    std::ifstream input(path);
+    uint32_t axis, capacity, count;
+    input >> axis >> capacity >> count;
+    if (!input || axis != 4096 || capacity != 32)
+        throw std::runtime_error("Invalid approximate feedback input");
+    std::vector<Page> pages(count);
+    std::unordered_set<uint32_t> measured;
+    for (auto& page : pages)
+    {
+        input >> page.mip >> page.x >> page.z >> page.pixels;
+        measured.insert(Key(page));
+    }
+    if (!input) throw std::runtime_error("Truncated approximate feedback input");
+    Case result{path, {}, {Key({12, 0, 0, 0})}, capacity};
+    std::sort(pages.begin(), pages.end(), [](const auto& a, const auto& b) { return a.mip < b.mip; });
+    std::unordered_map<uint32_t, uint64_t> inherited;
+    for (const auto& page : pages)
+    {
+        const auto key = Key(page);
+        const auto ceil = inherited[key];
+        if (page.pixels <= ceil) continue;
+        const auto floor = page.pixels - ceil;
+        const uint32_t shift = page.mip < 12 ? 1u : 0u;
+        const Page parent{std::min(12u, page.mip + 1), page.x >> shift,
+            page.z >> shift, page.pixels};
+        const auto parentKey = Key(parent);
+        if (page.mip < 12) inherited[parentKey] += floor;
+        if (measured.count(parentKey) || parentKey == result.coverage.front())
+            result.pairs.push_back({key, parentKey, floor * 8u, floor, page.mip});
+    }
+    return result;
+}
+
+static volatile size_t checksum = 0;
+using Selector = std::vector<size_t>(*)(const std::vector<VansTerrainRvtPairDemand>&,
+    const std::vector<uint32_t>&, size_t);
+static double TimeUs(Selector select, const Case& value, size_t iterations)
+{
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < iterations; ++i)
+    {
+        const auto result = select(value.pairs, value.coverage, value.capacity);
+        checksum += result.size() + (result.empty() ? 0 : result.back());
+    }
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / iterations;
+}
+
+int main(int argc, char** argv)
+{
+    try
+    {
+        if (argc < 3) return 2;
+        size_t checked = 0;
+        const Case witness{"sharedParent1930", {{10, 20, 8000, 1000, 0}, {20, 30, 3840, 480, 1},
+            {21, 30, 3600, 450, 1}, {40, 50, 4000, 500, 0}}, {999, 21}, 6};
+        CheckSame(witness); ++checked;
+        std::unordered_set<uint32_t> witnessKeys(witness.coverage.begin(), witness.coverage.end());
+        for (const auto index : VansSelectTerrainRvtPairs(witness.pairs, witness.coverage, witness.capacity))
+        {
+            witnessKeys.insert(witness.pairs[index].detailKey);
+            witnessKeys.insert(witness.pairs[index].parentKey);
+        }
+        uint64_t useful = 0, optimum = 0;
+        for (const auto& pair : witness.pairs)
+            if (witnessKeys.count(pair.detailKey) && witnessKeys.count(pair.parentKey)) useful += pair.pixels;
+        const std::vector<uint32_t> exhaustiveKeys{999, 21, 10, 20, 30, 40, 50};
+        for (unsigned mask = 0; mask < (1u << exhaustiveKeys.size()); ++mask)
+        {
+            std::unordered_set<uint32_t> selected;
+            for (unsigned bit = 0; bit < exhaustiveKeys.size(); ++bit)
+                if (mask & (1u << bit)) selected.insert(exhaustiveKeys[bit]);
+            if (selected.size() > 6 || !selected.count(999) || !selected.count(21)) continue;
+            uint64_t samples = 0;
+            for (const auto& pair : witness.pairs)
+                if (selected.count(pair.detailKey) && selected.count(pair.parentKey)) samples += pair.pixels;
+            optimum = std::max(optimum, samples);
+        }
+        if (useful != 1930 || useful != optimum || witnessKeys.size() > 6)
+            throw std::runtime_error("Independent shared-parent oracle failed");
+        if (!VansSelectTerrainRvtPairs({{1, 2, 8, 1, 0}}, {}, 1).empty())
+            throw std::runtime_error("Orphan detail admitted");
+        ++checked;
+        std::mt19937_64 random(0x5256545041495253ull);
+        for (size_t iteration = 0; iteration < 10000; ++iteration)
+        {
+            Case value{"random" + std::to_string(iteration), {}, {}, static_cast<size_t>(random() % 48)};
+            const size_t count = random() % 96;
+            for (size_t i = 0; i < count; ++i)
+            {
+                const auto detail = static_cast<uint32_t>(random() % 64);
+                const auto parent = static_cast<uint32_t>(random() % 64);
+                const auto score = iteration % 7 ? random() % 10000 : random();
+                value.pairs.push_back({detail, parent, score, random() % 10000, static_cast<uint32_t>(random() % 13)});
+            }
+            const size_t coverage = random() % 20;
+            for (size_t i = 0; i < coverage; ++i) value.coverage.push_back(static_cast<uint32_t>(random() % 64));
+            CheckSame(value); ++checked;
+        }
+
+        std::vector<Case> cases;
+        for (int i = 2; i < argc; ++i)
+        {
+            auto value = LoadApproximate(argv[i]);
+            CheckSame(value); ++checked;
+            cases.push_back(value);
+            std::unordered_set<uint32_t> resident(value.coverage.begin(), value.coverage.end());
+            for (const auto index : LegacySelectTerrainRvtPairs(value.pairs, value.coverage, value.capacity))
+            {
+                resident.insert(value.pairs[index].detailKey);
+                resident.insert(value.pairs[index].parentKey);
+            }
+            value.name += ":residentHysteresis";
+            for (auto& pair : value.pairs) pair.score = pair.pixels * (resident.count(pair.detailKey) ? 9u : 8u);
+            CheckSame(value); ++checked;
+            cases.push_back(std::move(value));
+        }
+        std::ofstream output(argv[1]);
+        output << "{\"scope\":\"CPU-only allocation-inclusive selector microbenchmark; approximate saved screen-feedback inputs, not renderer frame timings\","
+            << "\"checkedCases\":" << checked << ",\"exhaustiveWitnessSamples\":" << useful
+            << ",\"admissionOrderIdentical\":true,\"rounds\":7,\"iterationsPerRound\":2500,\"cases\":[";
+        bool first = true;
+        for (const auto& value : cases)
+        {
+            std::vector<double> before, after;
+            for (size_t round = 0; round < 7; ++round)
+            {
+                if (round % 2)
+                {
+                    after.push_back(TimeUs(VansSelectTerrainRvtPairs, value, 2500));
+                    before.push_back(TimeUs(LegacySelectTerrainRvtPairs, value, 2500));
+                }
+                else
+                {
+                    before.push_back(TimeUs(LegacySelectTerrainRvtPairs, value, 2500));
+                    after.push_back(TimeUs(VansSelectTerrainRvtPairs, value, 2500));
+                }
+            }
+            std::sort(before.begin(), before.end()); std::sort(after.begin(), after.end());
+            if (!first) output << ','; first = false;
+            auto label = value.name;
+            std::replace(label.begin(), label.end(), '\\', '/');
+            output << "{\"input\":\"" << label << "\",\"pairCount\":" << value.pairs.size()
+                << ",\"legacyMedianUs\":" << before[3] << ",\"arrayMedianUs\":" << after[3]
+                << ",\"speedup\":" << before[3] / after[3] << '}';
+        }
+        output << "],\"checksum\":" << checksum << "}\n";
+        if (!output) throw std::runtime_error("Cannot write CPU benchmark result");
+        std::cout << "TERRAIN_RVT_PAIR_ARRAY_CPU_PASS cases=" << checked << " witness=" << useful << '\n';
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

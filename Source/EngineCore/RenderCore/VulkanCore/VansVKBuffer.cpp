@@ -11,6 +11,13 @@ VkDeviceSize VansGraphics::VansVKBuffer::GetAllocationSize() const
 	return VansVKMemoryAllocator::Get().GetAllocationSize(m_VansVKBufferAllocation);
 }
 
+bool VansGraphics::VansVKBuffer::GetAllocationMemoryProperties(
+    uint32_t& memoryTypeIndex, VkMemoryPropertyFlags& properties) const
+{
+    return VansVKMemoryAllocator::Get().GetAllocationMemoryProperties(
+        m_VansVKBufferAllocation,memoryTypeIndex,properties);
+}
+
 namespace
 {
 	// 根据 CPU 访问方向选择 VMA 策略；读回需要随机读取，不能分配成顺序写入的上传内存。

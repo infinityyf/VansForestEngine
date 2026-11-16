@@ -75,7 +75,7 @@ bool TestDecalRenderingContract()
         captured.values[2].x == -4 && captured.textureIndices == glm::ivec4(11,12,13,14),
         "Frame capture lost independent weights, priority or texture indices")) return false;
     manager.InitializeRuntimeMaterialPools(0, 1, nullptr);
-    auto* instance = manager.AcquireRuntimeMaterialInstance("decal-contract", decal, VK_NULL_HANDLE);
+    auto* instance = manager.AcquireRuntimeMaterialInstance("decal-contract", decal);
     if (!Check(instance && instance->m_MaterialIndex == 1 &&
         manager.ApplyMaterialParameter(*instance, "opacity", 0.9f) &&
         manager.m_GlobalCustomMaterialParamData[0].values[0].a == 0.4f &&

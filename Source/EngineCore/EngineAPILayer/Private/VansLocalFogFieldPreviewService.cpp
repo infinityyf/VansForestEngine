@@ -1,6 +1,7 @@
 #include "VansLocalFogFieldPreviewService.h"
 
 #include "../../SceneCore/VansSceneLocalVolumetricFogComponentConfig.h"
+#include "../../IOCore/VansReadFile.h"
 
 #include <stb_image.h>
 
@@ -172,8 +173,12 @@ namespace Vans::EditorAPI
 		int width = 0;
 		int height = 0;
 		int sourceChannels = 0;
+		std::string bytes;
+		const auto readError = VansReadAll(sourcePath, bytes, (std::numeric_limits<int>::max)());
 		std::unique_ptr<stbi_uc, void(*)(void*)> pixels(
-			stbi_load(sourcePath.c_str(), &width, &height, &sourceChannels, 4),
+			readError || bytes.empty() ? nullptr : stbi_load_from_memory(
+				reinterpret_cast<const stbi_uc*>(bytes.data()), static_cast<int>(bytes.size()),
+				&width, &height, &sourceChannels, 4),
 			stbi_image_free);
 		if (!pixels || width <= 0 || height <= 0 || sourceChannels <= 0)
 		{

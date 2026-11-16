@@ -16,6 +16,7 @@ struct GIRegionParams
     vec4 screenSize; \
     vec4 regionInfo; \
     GIRegionParams regions[GI_MAX_REGION_COUNT]; \
-    vec4 deferredProbeDebug;
+    vec4 deferredProbeDebug; \
+    vec4 directionalReconstruction;
 
 #endif

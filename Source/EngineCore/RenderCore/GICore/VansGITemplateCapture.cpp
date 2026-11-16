@@ -113,14 +113,15 @@ namespace VansGraphics
                     estimated+=vertices*(mesh->GetMeshVertexStride()+sizeof(glm::vec3)+sizeof(glm::vec2))+
                         indices*8+sizeof(GIWorldMesh)+256;
                 }
-                if(auto* texture=material.baseColorTexture)
+                if(auto* texture=material.baseColorTexture ? material.baseColorTexture->Resolve() : nullptr)
                 {
-                    Require(texture->GetWidth()>0 && texture->GetHeight()>0,"GI material has an invalid texture extent");
-                    value.hasTexture=true;value.width=uint32_t(std::min(texture->GetWidth(),512));
-                    value.height=uint32_t(std::min(texture->GetHeight(),512));
                     auto& image=texture->GetImage();
                     value.image={image.GetSampler(),image.GetImageView(),image.GetImageLayout()};
                     Require(value.image.sampler && value.image.imageView,"GI material texture is not loaded");
+                    const auto extent=image.GetImageDimension();
+                    Require(extent.width>0 && extent.height>0,"GI material has an invalid texture extent");
+                    value.hasTexture=true;value.width=std::min(extent.width,512u);
+                    value.height=std::min(extent.height,512u);
                     // 同批共用采样图像只生成一份 GPU 像素快照；独立 alpha 所有者仍分别计入 CPU 预算。
                     const auto matching=textureSources.equal_range(value.image.imageView);
                     for(auto candidate=matching.first;candidate!=matching.second;++candidate)

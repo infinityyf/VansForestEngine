@@ -1,0 +1,16 @@
+{
+  "mode": "preview",
+  "giMode": "fixedWorldDDGI",
+  "endAfterAcceptedFrames": 1460,
+  "events": [],
+  "captures": [
+    { "afterAcceptedFrames": 530, "display": true, "giViews": true },
+    { "afterAcceptedFrames": 650, "display": false, "giViews": true },
+    { "afterAcceptedFrames": 770, "display": true, "giViews": true },
+    { "afterAcceptedFrames": 890, "display": false, "giViews": true },
+    { "afterAcceptedFrames": 1010, "display": true, "giViews": true },
+    { "afterAcceptedFrames": 1130, "display": false, "giViews": true },
+    { "afterAcceptedFrames": 1250, "display": true, "giViews": true },
+    { "afterAcceptedFrames": 1370, "display": false, "giViews": true }
+  ]
+}

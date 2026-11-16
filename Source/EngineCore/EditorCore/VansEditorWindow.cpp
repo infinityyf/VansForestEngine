@@ -1,5 +1,8 @@
 #include "VansEditorWindow.h"
 #include "VansEditorConfiguration.h"
+#include "VansEditorAutomationCameraRoute.h"
+#include "VansEditorAutomationGIMetrics.h"
+#include "VansEditorAutomationGIEvents.h"
 #include "VansEditorAuthoringCommandController.h"
 #include "VansEditorTheme.h"
 #include "VansEditorWidgets.h"
@@ -78,6 +81,7 @@
 
 #include "../AssetCore/VansAssetGuid.h"
 #include "../AssetCore/VansAssetDatabase.h"
+#include "../AssetCore/Storage/VansFileStorage.h"
 #include "../GameplayActionSchema/VansGameplayAssetSchema.h"
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
@@ -93,12 +97,14 @@
 #include "ShaderHotReload/VansEditorShaderHotReloadController.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "backends/imgui_impl_glfw.h"
 #include "ImGuizmo.h"
 
 #include <iostream>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <typeinfo>
 #include <string>
 #include <stdexcept>
@@ -207,6 +213,11 @@ namespace
 		{
 			VANS_PROFILE_SCOPE("Timeline::Camera", Vans::ProfileCategory::Script);
 			m_RuntimeFrameAPI.UpdateRuntimeTimelinesCamera(context.m_DeltaSeconds);
+		}
+
+		void AdvanceCrowd(const Vans::VansRuntimeFrameContext& context) override
+		{
+			m_RuntimeFrameAPI.AdvanceRuntimeCrowd(context.m_DeltaSeconds);
 		}
 
 		void ResolveCameraControlFrame(const Vans::VansRuntimeFrameContext&) override
@@ -1264,6 +1275,13 @@ void VansGraphics::VansEditorWindow::ProcessPendingSceneLoad()
 		m_SceneDocumentSession.ReplaceDocument(
 			std::move(pendingDocumentLoad.document),
 			[] { return RefreshActiveScenePreview(); });
+		GetSceneEditService()->SetRenderStructurePreparer([](const Vans::SceneDocumentSnapshot& candidate,
+			Vans::VansAuthoringPublication publication)
+		{
+			auto* api = GetEditorAPI();
+			return api ? static_cast<Vans::EditorAPI::IRenderEditorAPI&>(*api).PrepareSceneRenderResourceEdit(
+				candidate, std::move(publication)) : Vans::VansSceneAuthoringResult{false, "Editor API is unavailable"};
+		});
 		if (auto* sceneWindow = Window<VansSceneWindow>())
 			sceneWindow->SetSceneEditService(GetSceneEditService());
 		m_RuntimeMultiMeshExpansionScannedStateId = 0;
@@ -1546,6 +1564,7 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 		Vans::VansEditorHistoryService editorHistory = VansEditorHistoryAdapter::Compose(
 			runtimeHistoryAPI,
 			pcgAPI,
+			static_cast<Vans::EditorAPI::IRenderEditorAPI&>(editorAPI),
 			sceneInteractionAPI,
 			terrainAPI,
 			GetSceneDocument(),
@@ -1751,6 +1770,18 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 	// the render-system work stream as well.
 	io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
 
+	if (io.IniFilename)
+	{
+		Vans::VansScopedIOContext context(Vans::VansIODomain::UserPreference, "Editor.LoadDockLayout");
+		std::string layout;
+		std::string error;
+		if (Vans::VansFileStorage::ReadAllBytes(std::filesystem::u8path(io.IniFilename),
+			layout, error, std::numeric_limits<int>::max() - 1) && !layout.empty())
+			ImGui::LoadIniSettingsFromMemory(layout.data(), layout.size());
+		// 保留 SDK 自动保存，禁止第一帧再次按路径读取布局。
+		ImGui::GetCurrentContext()->SettingsLoaded = true;
+	}
+
 	float contentScaleX = 1.0f, contentScaleY = 1.0f;
 	glfwGetWindowContentScale(m_VansEditorWindow.m_VansGraphicsHandle, &contentScaleX, &contentScaleY);
 	VansEditorTheme::Apply(*m_EditorConfiguration, contentScaleX);
@@ -1830,9 +1861,294 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 	};
 	readAutomationCameraPose("FORESTENGINE_EDITOR_PREVIEW_CAMERA_POSE",automationCameraPose);
 	readAutomationCameraPose("FORESTENGINE_AUTOPLAY_CAMERA_POSE",automationPlayCameraPose);
+    std::optional<VansEditorAutomationCameraRoute> automationPlayCameraRoute;
+    bool automationRouteRequiresPlay=true;
+    VansEditorAutomationGIMetrics automationRouteGIMetrics;
+    std::optional<std::chrono::steady_clock::time_point> automationRouteReadyAt,automationRouteMeasuringAt;
+    double automationRouteMeasuredSeconds=0;
+    uint64_t automationRouteMeasuredFrames=0;
+    std::string automationRoutePhase="notReady";
+    const char* playRoutePath=std::getenv("FORESTENGINE_AUTOPLAY_CAMERA_ROUTE");
+    const char* previewRoutePath=std::getenv("FORESTENGINE_EDITOR_PREVIEW_CAMERA_ROUTE");
+    if(previewRoutePath && *previewRoutePath)automationRouteRequiresPlay=false;
+    if(const char* path=automationRouteRequiresPlay?playRoutePath:previewRoutePath)
+        if(*path)
+        {
+            try
+            {
+                if((playRoutePath && *playRoutePath && previewRoutePath && *previewRoutePath) ||
+                    (automationRouteRequiresPlay?bool(automationPlayCameraPose):bool(automationCameraPose)))
+                    throw std::runtime_error("Choose exactly one camera route or pose and one Editor mode");
+                automationPlayCameraRoute=VansEditorAutomationCameraRoute::Load(std::filesystem::u8path(path));
+            }
+            catch(const std::exception& error)
+            {
+                VANS_LOG_ERROR("[Editor] Invalid automation camera route: "<<error.what());
+                glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+            }
+        }
 
+#if !VANS_PROFILER_ENABLED
+    if(const char* plan=std::getenv("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN");plan&&*plan)
+    {
+        VANS_LOG_ERROR("[GIEvents] Native event observation requires profiler support in this build");
+        glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+    }
+#endif
 #if VANS_PROFILER_ENABLED
-    VansRenderProfileCapture automationGpuProfile(VansRenderProfileCaptureOptions::FromEnvironment());
+    std::unique_ptr<VansEditorAutomationGIEvents> automationGIEvents;
+    try { automationGIEvents=VansEditorAutomationGIEvents::FromEnvironment(startupEditorAPI); }
+    catch(const std::exception& error)
+    {
+        VANS_LOG_ERROR("[GIEvents] Invalid native event plan: "<<error.what());
+        glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+    }
+    auto profileOptions = VansRenderProfileCaptureOptions::FromEnvironment();
+    const char* rebuildSky = std::getenv("FORESTENGINE_EDITOR_REBUILD_SKY_LIGHTING");
+    const bool automationRebuildSky = rebuildSky && rebuildSky[0] == '1' && rebuildSky[1] == '\0';
+    bool automationSkyRebuildIssued = false;
+    const char* rebakePartition = std::getenv("FORESTENGINE_EDITOR_REBAKE_REFLECTION_PARTITION");
+    const std::string automationRebakePartition = rebakePartition ? rebakePartition : "";
+    bool automationPartitionRebakeIssued = false;
+    std::optional<int> automationReflectionDebugView;
+    if (const char* value = std::getenv("FORESTENGINE_EDITOR_REFLECTION_PROBE_DEBUG_VIEW"); value && *value)
+    {
+        std::istringstream input(value);
+        int view = 0;
+        if ((input >> view) && (input >> std::ws).eof() && (view == 1 || (view >= 8 && view <= 11)))
+            automationReflectionDebugView = view;
+        else
+        {
+            VANS_LOG_ERROR("[Editor] Reflection probe capture view must be 1 or 8–11");
+            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+        }
+    }
+    Vans::VansProfileInputWindow automationInputWindow;
+    uint64_t automationRouteInputEpoch = 0;
+    if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_ROUTE_WINDOW"); value && *value)
+    {
+        std::istringstream input(value); std::string extra;
+        double begin = 0.0, end = 0.0;
+        if (!(input >> begin >> end) || (input >> extra) || !std::isfinite(begin) ||
+            !std::isfinite(end) || begin < 0.0 || end <= begin || end - begin > 30.0 ||
+            !automationPlayCameraRoute ||
+            profileOptions.outputDirectory.empty() || automationGIEvents ||
+            end > automationPlayCameraRoute->Duration() + 1.0)
+        {
+            VANS_LOG_ERROR("[Profiler] Invalid optional route-window diagnostic");
+            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+        }
+        else automationInputWindow = {true, begin, end};
+    }
+    Vans::VansProfiler::Get().ConfigureInputWindow(automationInputWindow);
+    if(automationGIEvents)
+    {
+        if(!profileOptions.outputDirectory.empty())
+        {
+            VANS_LOG_ERROR("[GIEvents] Event QA cannot share a detailed stable-profile capture");
+            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+        }
+        *VansEditorWindow::WindowOpenState(VansEditorWindowId::Profiler)=false;
+    }
+    std::optional<std::filesystem::path> automationCadenceOutput;
+    int64_t automationCadenceBeginNs=0;
+    uint64_t automationCadenceProfiledFrames=0;
+    bool automationCadenceComplete=false;
+    std::optional<VansRenderViewSnapshot> automationSubmittedView;
+    VansRenderFrameId automationSubmittedFrameId;
+    uint64_t automationPoseFrames=0,automationPoseMismatchFrames=0;
+    const char* traceReflectionResidency = std::getenv("FORESTENGINE_EDITOR_TRACE_REFLECTION_RESIDENCY");
+    const bool automationTraceReflectionResidency = traceReflectionResidency &&
+        traceReflectionResidency[0] == '1' && traceReflectionResidency[1] == '\0';
+    auto nextReflectionSample = std::chrono::steady_clock::time_point{};
+    auto reflectionSamples = nlohmann::json::array();
+    const auto reflectionResidency = [&]()
+    {
+        const auto snapshot = GetMutableEditorAPI().GetReflectionProbeSettings();
+        auto resident = nlohmann::json::array();
+        auto partitions = nlohmann::json::object();
+        for (size_t index = 0; index < snapshot.probes.size(); ++index)
+        {
+            const auto& probe = snapshot.probes[index];
+            if (!probe.textureReady) continue;
+            resident.push_back(index);
+            auto& count = partitions[probe.partitionGuid];
+            count = count.is_null() ? 1u : count.get<uint32_t>() + 1u;
+        }
+        return nlohmann::json{{"available", snapshot.available}, {"debugView", snapshot.editor.debugView},
+            {"logicalProbes", snapshot.probes.size()},
+            {"publishedPages", snapshot.texturePageCount}, {"physicalPageBytes", snapshot.residentTextureBytes},
+            {"residentProbeIndices", std::move(resident)}, {"residentByPartition", std::move(partitions)}};
+    };
+    if(const char* path=std::getenv("FORESTENGINE_AUTOPLAY_ROUTE_CADENCE_REPORT");path&&*path)
+    {
+        const char* intervals=std::getenv("FORESTENGINE_PRESENT_TIMING_JSONL");
+        if(!automationPlayCameraRoute || !profileOptions.outputDirectory.empty() || !intervals || !*intervals)
+        {
+            VANS_LOG_ERROR("[Editor] Route cadence requires a route, present timing output and no detailed profile capture");
+            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+        }
+        else
+        {
+            automationCadenceOutput=std::filesystem::u8path(path);
+            *VansEditorWindow::WindowOpenState(VansEditorWindowId::Profiler)=false;
+        }
+    }
+    if(automationPlayCameraRoute)
+    {
+        profileOptions.warmupSeconds=std::max(profileOptions.warmupSeconds,
+            automationPlayCameraRoute->Duration()*automationPlayCameraRoute->warmupCycles+5.0);
+        profileOptions.minimumMeasurementSeconds=automationPlayCameraRoute->Duration()+1.0;
+        profileOptions.requireStableMeasurement=false;
+    }
+    if (!profileOptions.outputDirectory.empty() || automationCadenceOutput || automationGIEvents)
+    {
+        profileOptions.collectMetadata = [&]() -> nlohmann::json
+        {
+            const Vans::EditorAPI::ITerrainEditorAPI& terrainAPI = GetMutableEditorAPI();
+            const auto terrain = terrainAPI.GetTerrainRvtDiagnostics();
+            nlohmann::json rvt{{"available", terrain.available}, {"samplePoint", "latestAcceptedRenderFrame"}};
+            if (terrain.available)
+            {
+                std::vector<std::uint32_t> mappedDecalMips(terrain.decalMipCount);
+                for (const auto& page : terrain.decalPages)
+                    if (page.mapped && page.mip < mappedDecalMips.size())
+                        ++mappedDecalMips[page.mip];
+                rvt.update({
+                    {"renderSerial", terrain.frameIndex}, {"generation", terrain.generation},
+                    {"requested", terrain.requested}, {"effective", terrain.effective},
+                    {"basePagesPerAxis", terrain.basePagesPerAxis}, {"mipCount", terrain.mipCount},
+                    {"basePageCapacity", terrain.capacity}, {"baseResidentPages", terrain.baseResidentPages},
+                    {"decalResidentPages", terrain.decalResidentPages}, {"decalRoutedPages", terrain.decalRoutedPages},
+                    {"decalBasePagesPerAxis", terrain.decalBasePagesPerAxis}, {"decalPageCapacity", terrain.decalCapacity},
+                    {"decalPageExtent", terrain.decalPageExtent}, {"decalAtlasColumns", terrain.decalAtlasColumns},
+                    {"decalEvictedPages", terrain.decalEvicted}, {"decalMappedPagesByMip", mappedDecalMips},
+                    {"feedbackFrame", terrain.feedbackFrame}, {"feedbackBaseRequests", terrain.feedbackBaseRequests},
+                    {"feedbackPcgRequests", terrain.feedbackPcgRequests}, {"feedbackBaseDropped", terrain.feedbackBaseDropped},
+                    {"feedbackPcgDropped", terrain.feedbackPcgDropped},
+                    {"queuedPages", terrain.queued},
+                    {"builtPages", terrain.built}, {"evictedPages", terrain.evicted},
+                    {"routedSplineDecals", terrain.routedSplineDecals}, {"allocatedBytes", terrain.allocatedBytes},
+                    {"message", terrain.message}
+                });
+            }
+            const auto giSettings=GetMutableEditorAPI().GetGISettings();
+            const auto giWork=GetMutableEditorAPI().GetGIFrameWork();
+            const auto upscale=GetMutableEditorAPI().GetUpscalerSettings();
+            const auto recording=GetMutableEditorAPI().GetCommandRecordingSettings();
+            const auto giMemory=GetMutableEditorAPI().GetGIMemorySnapshot();
+            nlohmann::json gi{{"requestedMode",VansGIModeName(giSettings.mode)},
+                {"worldEnabled",giSettings.world.enabled},
+                {"screenProbeHardwareTraceDistance",giSettings.screenProbeHardwareTraceDistance},
+                {"maxProbeUpdatesPerFrame",giSettings.placement.maxProbeUpdatesPerFrame},
+                {"maxWorldRaysPerFrame",giSettings.placement.maxRaysPerFrame},
+                {"fixedWorld",{{"minProbeSpacing",giSettings.fixedWorld.minProbeSpacing},
+                    {"levelCount",giSettings.fixedWorld.levelCount},{"residentPoolMiB",giSettings.fixedWorld.residentPoolMiB},
+                    {"normalBias",giSettings.fixedWorld.normalBias},{"skyTraceMaxDistance",giSettings.fixedWorld.skyTraceMaxDistance},
+                    {"trace",{{"maxDistance",giSettings.fixedWorld.trace.maxDistance},
+                    {"minVoxelSize",giSettings.fixedWorld.trace.minVoxelSize},{"scatterMinVoxelSize",giSettings.fixedWorld.trace.scatterMinVoxelSize}}}}},
+                {"activeConfiguredRegions",std::count_if(giSettings.regions.begin(),giSettings.regions.end(),
+                    [&](const auto& region){return region.enabled&&(!region.worldOnly||giSettings.world.enabled);})},
+                {"fullAngularScreenReference",giSettings.fullAngularScreenReference},
+                {"fullAngularWorldFallbackReference",giSettings.fullAngularWorldFallbackReference},
+                {"probeAvailable",giWork.probes.available},{"probeRenderFrame",giWork.probes.renderFrameNumber},
+                {"geometryResetMask",giWork.probes.geometryResetMask},{"surfaceContentChange",giWork.probes.surfaceContentChange},
+                {"probeSupportViewGuardNDC",{giWork.probes.supportViewGuard.x,giWork.probes.supportViewGuard.y,
+                    giWork.probes.supportViewGuard.z,giWork.probes.supportViewGuard.w}},
+                {"consumerAvailable",giWork.consumers.available},{"consumerRenderFrame",giWork.consumers.renderFrameNumber},
+                {"activeAllocationBytes",giMemory.ActiveAllocationBytes()},{"retiredAllocationBytes",giMemory.retiredAllocationBytes},
+                {"directions",giWork.consumers.ssgi.directionCount},{"screenRays",giWork.consumers.ssgi.tracedRays},
+                {"irradianceFallbackPixels",giWork.consumers.ssgi.irradianceFallbackPixels},
+                {"splitReconstruction",giWork.consumers.ssgi.splitReconstruction},
+                {"splitValidationEnabled",giWork.consumers.ssgi.splitValidationEnabled},
+                {"reconstructionFrameSlot",giWork.consumers.ssgi.reconstructionFrameSlot},{"regions",nlohmann::json::array()}};
+            const auto& q=giWork.probes.queueInput;
+            nlohmann::json queueInput{{"available",q.available},{"gpuManagedResidency",q.gpuManagedResidency},
+                {"renderFrameSerial",q.renderFrameSerial},{"frameSlot",q.frameSlot},{"queueInputSerial32",q.queueInputSerial32},
+                {"retainedGlobalLightingStamp",q.retainedGlobalLightingStamp},
+                {"retainedGlobalLightingSourceAvailable",q.retainedGlobalLightingSourceAvailable},
+                {"retainedGlobalLightingSourceMask",q.retainedGlobalLightingSourceMask},{"cpuEventSourceMask",q.cpuEventSourceMask},
+                {"geometryResetMask",q.geometryResetMask},{"inputEventCount",q.inputEventCount},
+                {"maxProbeUpdates",q.maxProbeUpdates},{"maxLightingDirections",q.maxLightingDirections},
+                {"scratchRayCapacity",q.scratchRayCapacity},{"activeCandidates",q.activeCandidates},{"regionCount",q.regionCount},
+                {"visibleDemandPush",{{"available",q.available&&q.visibleDemandRecorded},{"recorded",q.visibleDemandRecorded},
+                    {"receiverView",{q.visibleDemandPush.x,q.visibleDemandPush.y,q.visibleDemandPush.z,q.visibleDemandPush.w}},
+                    {"scope","Actual 16-byte GIWorldProbeDemand receiverView copied at DispatchCompute call; CPU recording is not proof of execution"}}},
+                {"source","CPUInput frozen with retiredGpuStats"},
+                {"serialDomain","GIProbeQueueInputSerial32"},
+                {"eventScope","cpuEventSourceMask records CPU actions since previous successful command recording; it is not proof of GPU effect"},
+                {"retainedStampScope","retainedGlobalLightingStamp and its source mask describe the last write, not an event on every input"},
+                {"refreshSource","Actual packed GIProbeQueueRegion.shape.w; queue-serial interval, not wall time"},
+                {"scope","Actual recorded queue input paired with this retired probe batch; CPU notification tags do not prove GPU affected work"},
+                {"regions",nlohmann::json::array()}};
+            for(uint32_t index=0;q.available && index<q.regionCount && index<q.regions.size();++index)
+            {
+                const auto& r=q.regions[index];queueInput["regions"].push_back({{"physicalSlotBasisAvailable",q.gpuManagedResidency},{"physicalSlotCount",r.physicalSlotCount},
+                    {"activeCandidateCount",r.activeCandidateCount},{"geometryRefreshInterval",r.geometryRefreshInterval}});
+            }
+            gi["queueCPUInput"]=std::move(queueInput);
+            gi["schedulingDemandScope"]="Visible includes current requested transport support, not only the strict camera frustum; cold/upgrade are visible Classify candidates; relight is visible for fixed-world and all pending for non-fixed-world; counted before due/retry; completed latency is Retire maximum for completed visible nonzero firstDemand in GI queue serials, not milliseconds or continuous eligible wait";
+            for(uint32_t index=0;index<giWork.probes.regionCount;++index)
+            {
+                const auto& p=giWork.probes.regions[index];
+                gi["regions"].push_back({{"fixedWorld",p.fixedWorld},{"logical",p.logicalProbes},{"slotCapacity",p.physicalProbes},
+                    {"attempted",p.probeUpdates},{"completed",p.completedProbes},{"reusedGeometry",p.reusedGeometry},
+                    {"geometryRays",p.primaryRays},{"lightingDirections",p.lightingDirections},
+                    {"maximumEligibleAge",p.maximumEligibleAge},{"missingResidency",p.missingResidency},
+                    {"newResidency",p.newResidency},{"requestedProbes",p.requestedProbes},
+                    {"coldCandidateDemandCount",p.schedulingDemand.x},{"upgradeCandidateDemandCount",p.schedulingDemand.y},
+                    {"relightCandidateDemandCount",p.schedulingDemand.z},{"maximumCompletedDemandLatency",p.schedulingDemand.w},
+                    {"residencyPressure",{p.residencyPressure.x,p.residencyPressure.y,p.residencyPressure.z,p.residencyPressure.w}},
+                    {"resident",p.residentProbes},{"eligible",p.eligibleProbes},{"publishedEligible",p.publishedEligible},
+                    {"transportRegistered",p.transportRequests.x},{"transportOutside",p.transportRequests.w},
+                    {"offscreenPublications",p.offscreenPublications},{"probeSupportPolicyVersion",p.support.x},
+                    {"supportEnvelopeViolations",p.support.y},{"unrequestedPublications",p.support.z},
+                    {"primaryOutsideStrictEligibleCount",p.support.w}});
+            }
+            nlohmann::json route{{"configured",bool(automationPlayCameraRoute)}};
+            if(automationPlayCameraRoute)route.update({{"source",automationPlayCameraRoute->source},
+                {"sourceFnv1a64",automationPlayCameraRoute->sourceFnv1a64},{"durationSeconds",automationPlayCameraRoute->Duration()},
+                {"warmupCycles",automationPlayCameraRoute->warmupCycles},{"phase",automationRoutePhase},
+                {"measurementSecondsApplied",automationRouteMeasuredSeconds},{"measurementFramesApplied",automationRouteMeasuredFrames},
+                {"giObservations",automationRouteGIMetrics.Report()}});
+            nlohmann::json renderedCamera{{"available",bool(automationSubmittedView)},
+                {"samplePoint","latestAcceptedFrameSubmission"},{"poseOverrideFrames",automationPoseFrames},
+                {"poseMismatchFrames",automationPoseMismatchFrames}};
+            if(automationSubmittedView)
+            {
+                const auto& view=*automationSubmittedView;
+                std::array<float, 16> viewMatrix{}, projectionMatrix{};
+                for(uint32_t column=0;column<4;++column)for(uint32_t row=0;row<4;++row)
+                {
+                    viewMatrix[column * 4 + row] = view.view[column][row];
+                    projectionMatrix[column * 4 + row] = view.projection[column][row];
+                }
+                renderedCamera.update({{"frameId",automationSubmittedFrameId.Value()},
+                    {"position",{view.position.x,view.position.y,view.position.z}},
+                    {"forward",{view.forward.x,view.forward.y,view.forward.z}},
+                    {"up",{view.up.x,view.up.y,view.up.z}},{"right",{view.right.x,view.right.y,view.right.z}},
+                    {"viewColumnMajor",viewMatrix},
+                    {"projectionColumnMajor",projectionMatrix},
+                    {"fieldOfViewRadians",view.fieldOfViewRadians},
+                    {"viewport",{view.viewportWidth,view.viewportHeight}}});
+            }
+            nlohmann::json metadata{{"terrainRvt", std::move(rvt)},{"gi",std::move(gi)},{"cameraRoute",std::move(route)},
+                {"renderedCamera",std::move(renderedCamera)},
+                {"play",GetMutableEditorAPI().GetPlayState()==Vans::EditorAPI::EnginePlayState::Play},
+                {"rendering",{{"backend",unsigned(upscale.effectiveBackend)},{"quality",unsigned(upscale.effectiveQuality)},
+                    {"renderWidth",upscale.renderWidth},{"renderHeight",upscale.renderHeight},
+                    {"outputWidth",upscale.outputWidth},{"outputHeight",upscale.outputHeight},{"fallback",upscale.fallbackMessage},
+                    {"configuredFramesInFlight",recording.framesInFlight},{"effectiveFramesInFlight",recording.effectiveFramesInFlight}}}};
+            metadata["reflectionResidency"] = reflectionResidency();
+            if (automationTraceReflectionResidency)
+                metadata["reflectionResidencyTrace"] = {
+                    {"scope", "Render-thread residency snapshot observed after Main accepted a camera packet"},
+                    {"minimumSampleSpacingMs", 200}, {"samples", reflectionSamples}};
+            return metadata;
+        };
+    }
+    const auto collectAutomationMetadata=profileOptions.collectMetadata;
+    VansRenderProfileCapture automationGpuProfile(std::move(profileOptions));
     const auto finishAutomationGpuProfileFrame = [&](bool capturedThisFrame)
     {
         if (automationGpuProfile.FinishFrame(capturedThisFrame, renderSystem))
@@ -1878,13 +2194,61 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             Vans::EditorAPI::IRuntimeSceneEditorAPI& profilerRuntimeSceneAPI = profilerEditorAPI;
             const bool automationPlayReady = automationPlayObservationSeconds<=0 ||
                 (automationPlayConfirmed && (automationPlayUIAction.empty() || automationPlayUIActionSent));
-            const bool sceneReady = automationPlayReady && profilerFrameActive && profilerRuntimeSceneAPI.IsRuntimeSceneReady()
+            const bool automationPreviewReady = !automationCameraPose || automationCameraPoseApplied;
+            const bool sceneReady = automationPlayReady && automationPreviewReady && profilerFrameActive && profilerRuntimeSceneAPI.IsRuntimeSceneReady()
                 && !profilerRuntimeSceneAPI.IsRuntimeSceneSwitching();
-            automationGpuProfileCapture = automationGpuProfile.PrepareFrame(sceneReady, std::chrono::steady_clock::now());
+            if (sceneReady && automationRebuildSky && !automationSkyRebuildIssued)
+            {
+                automationSkyRebuildIssued = true;
+                if (!profilerEditorAPI.RequestSkyLightingRebuild())
+                    VANS_LOG_ERROR("[Editor] Explicit sky rebuild automation was rejected");
+            }
+            const auto skyState = automationRebuildSky ? profilerEditorAPI.GetSkyLightingRebuildState() :
+                Vans::VansSkyLightingRebuildState::Ready;
+            const bool skyPending = skyState == Vans::VansSkyLightingRebuildState::Queued ||
+                skyState == Vans::VansSkyLightingRebuildState::Capturing;
+            if (sceneReady && !skyPending && !automationRebakePartition.empty() && !automationPartitionRebakeIssued)
+            {
+                automationPartitionRebakeIssued = true;
+                bool committed = false;
+                if (skyState != Vans::VansSkyLightingRebuildState::Failed)
+                {
+                    if (automationRebakePartition == "all")
+                        committed = profilerEditorAPI.BakeReflectionPartitions();
+                    else
+                    {
+                        const auto reflection = profilerEditorAPI.GetReflectionProbeSettings();
+                        const auto found = std::find_if(reflection.probes.begin(), reflection.probes.end(),
+                            [&](const auto& probe) { return probe.partitionGuid == automationRebakePartition &&
+                                probe.partitionEnabled && probe.enabled; });
+                        if (reflection.available && found != reflection.probes.end())
+                            committed = profilerEditorAPI.BakeSelectedReflectionPartition(
+                                static_cast<std::uint32_t>(std::distance(reflection.probes.begin(), found)));
+                    }
+                }
+                if (!committed)
+                    VANS_LOG_ERROR("[Editor] Explicit reflection partition rebake did not commit");
+                else
+                    VANS_LOG("[Editor] Explicit reflection partition rebake committed: " << automationRebakePartition);
+            }
+            if (sceneReady && !skyPending && automationReflectionDebugView)
+            {
+                auto reflection = profilerEditorAPI.GetReflectionProbeSettings();
+                reflection.editor.debugView = *automationReflectionDebugView;
+                automationReflectionDebugView.reset();
+                if (!profilerEditorAPI.ApplyReflectionProbeSettings(reflection))
+                    VANS_LOG_ERROR("[Editor] Reflection probe diagnostic view could not be applied");
+                else
+                    VANS_LOG("[Editor] Reflection probe diagnostic view applied: " << reflection.editor.debugView);
+            }
+            automationGpuProfileCapture = automationGpuProfile.PrepareFrame(sceneReady && !skyPending,
+                std::chrono::steady_clock::now(), &renderSystem);
         }
         Vans::VansProfiler::Get().SetCaptureEnabled(
             profilerFrameActive
 			&& (VansEditorWindow::IsWindowOpen(VansEditorWindowId::Profiler) || automationGpuProfileCapture));
+        if(automationCadenceOutput && Vans::VansProfiler::Get().IsCaptureEnabled())
+            ++automationCadenceProfiledFrames;
 #endif
 #if VANS_PROFILER_ENABLED
         Vans::VansProfilerFrameScope profilerFrameScope(profilerFrameActive);
@@ -1997,6 +2361,15 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 #if VANS_PROFILER_ENABLED
 		if (pendingStructuralMaintenance)
 		{
+            if(automationGIEvents)
+            {
+                automationGIEvents->BeforeMaintenance();
+                if(automationGIEvents->Finished())
+                {
+                    glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+                    continue; // 替换处理前先恢复原场景。
+                }
+            }
 			// 同步重载的未就绪阶段不会跨越主循环；显式取消旧窗口，加载时间不计入新场景预热。
 			automationGpuProfile.PrepareFrame(false, std::chrono::steady_clock::now());
 			automationGpuProfileCapture = false;
@@ -2021,20 +2394,6 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             VANS_PROFILE_SCOPE("Resource::ProcessPendingSceneLoad", Vans::ProfileCategory::IO);
 			ProcessPendingSceneLoad();
 			ProcessPrefabRequests();
-		}
-		// Apply once to the loaded Editor viewport, outside the camera contribution window.
-		// No authoring document or runtime Play camera is changed by this diagnostic input.
-		if(automationCameraPose && !automationCameraPoseApplied && m_ProjectSession.IsLoaded() &&
-			!m_SceneLoadSession.HasPendingRequest() && runtimeSceneAPI.IsRuntimeSceneReady() &&
-			playModeAPI.GetPlayState()==Vans::EditorAPI::EnginePlayState::Edit)
-		{
-			const auto& pose=*automationCameraPose;
-			auto view=camera.CaptureView();
-			view.pose.position={pose[0],pose[1],pose[2]};
-			view.pose.rotationDegrees={pose[3],pose[4],pose[5]};
-			camera.ApplyView(view);automationCameraPoseApplied=true;
-			VANS_LOG("[Editor] Preview camera pose position="<<pose[0]<<','<<pose[1]<<','<<pose[2]
-				<<" rotation="<<pose[3]<<','<<pose[4]<<','<<pose[5]);
 		}
 		if (automationPlayObservationSeconds > 0.0
 			&& !automationPlayRequested
@@ -2069,23 +2428,97 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 			automationPlayUIActionSent=true;
 			VANS_LOG("[Editor] Automation dispatched Play UI action: "<<automationPlayUIAction);
 		}
-		if(automationPlayCameraPose && automationPlayConfirmed &&
-			(automationPlayUIAction.empty() || automationPlayUIActionSent) &&
-			!m_SceneLoadSession.HasPendingRequest() && runtimeSceneAPI.IsRuntimeSceneReady())
+        std::optional<std::array<float,6>> automationRouteFramePose;
+#if VANS_PROFILER_ENABLED
+        std::optional<Vans::VansProfileSubmittedInput> automationRouteFrameInput;
+#endif
+        if(automationPlayCameraRoute)
+        {
+            const bool modeReady=automationRouteRequiresPlay?
+                automationPlayConfirmed && (automationPlayUIAction.empty() || automationPlayUIActionSent) &&
+                    playModeAPI.GetPlayState()==Vans::EditorAPI::EnginePlayState::Play:
+                m_ProjectSession.IsLoaded() && playModeAPI.GetPlayState()==Vans::EditorAPI::EnginePlayState::Edit;
+            const bool ready=modeReady && !m_SceneLoadSession.HasPendingRequest() && runtimeSceneAPI.IsRuntimeSceneReady();
+            if(!ready)
+            {
+                automationRouteReadyAt.reset();automationRouteMeasuringAt.reset();
+                automationRouteMeasuredFrames=0;automationRouteMeasuredSeconds=0;automationRoutePhase="notReady";
+#if VANS_PROFILER_ENABLED
+                automationCadenceBeginNs=0;
+#endif
+            }
+            else
+            {
+                const auto now=std::chrono::steady_clock::now();
+                if(!automationRouteReadyAt)automationRouteReadyAt=now;
+                bool profiling=false,measuring=false;
+#if VANS_PROFILER_ENABLED
+                profiling=automationGpuProfile.IsConfigured();
+                const auto capturePhase=Vans::VansProfiler::Get().GetStableCapture().GetPhase();
+                measuring=profiling && (capturePhase==Vans::VansProfileCapture::Phase::Measuring || capturePhase==Vans::VansProfileCapture::Phase::Complete);
+                if(automationCadenceOutput)
+                    measuring=std::chrono::duration<double>(now-*automationRouteReadyAt).count()>=
+                        automationPlayCameraRoute->Duration()*automationPlayCameraRoute->warmupCycles+5.0;
+#endif
+                double elapsed=std::chrono::duration<double>(now-*automationRouteReadyAt).count();
+                std::string phase="warmup";
+                if(measuring)
+                {
+                    if(!automationRouteMeasuringAt)
+                    {
+                        automationRouteMeasuringAt=now;
+#if VANS_PROFILER_ENABLED
+                        if (automationInputWindow.enabled) ++automationRouteInputEpoch;
+#endif
+                        automationRouteGIMetrics.Prime(GetMutableEditorAPI().GetGIFrameWork());
+#if VANS_PROFILER_ENABLED
+                        if(automationCadenceOutput)automationCadenceBeginNs=Vans::VansCpuProfiler::NowNs();
+#endif
+                    }
+                    elapsed=std::chrono::duration<double>(now-*automationRouteMeasuringAt).count();
+                    automationRouteMeasuredSeconds=elapsed;++automationRouteMeasuredFrames;phase="measuring";
+                    automationRouteGIMetrics.Observe(GetMutableEditorAPI().GetGIFrameWork());
+#if VANS_PROFILER_ENABLED
+                    if(automationCadenceOutput && elapsed>=automationPlayCameraRoute->Duration()+1.0)
+                        automationCadenceComplete=true;
+#endif
+                }
+                else
+                {
+                    automationRouteMeasuringAt.reset();automationRouteMeasuredFrames=0;automationRouteMeasuredSeconds=0;
+                    bool settle=profiling;
+#if VANS_PROFILER_ENABLED
+                    settle=settle||bool(automationCadenceOutput);
+#endif
+                    if(settle && elapsed>=automationPlayCameraRoute->Duration()*automationPlayCameraRoute->warmupCycles)
+                    {elapsed=0;phase="settling";}
+                }
+#if VANS_PROFILER_ENABLED
+                if (automationInputWindow.enabled)
+                {
+                    Vans::VansProfileSubmittedInput input;
+                    input.rawSeconds = elapsed; // 实际应用输入，先于 Evaluate 的 fmod。
+                    input.epoch = automationRouteInputEpoch;
+                    input.sourceFingerprint = automationPlayCameraRoute->sourceFnv1a64;
+                    input.evaluatedAtHostNs = Vans::VansCpuProfiler::NowNs();
+                    input.phase = phase == "measuring" ? Vans::VansProfileInputPhase::Measuring :
+                        phase == "settling" ? Vans::VansProfileInputPhase::Settling : Vans::VansProfileInputPhase::Warmup;
+                    automationRouteFrameInput = input;
+                }
+#endif
+                const auto pose=automationPlayCameraRoute->Evaluate(elapsed);
+                automationRouteFramePose=std::array<float,6>{pose.position.x,pose.position.y,pose.position.z,
+                    pose.rotation.x,pose.rotation.y,pose.rotation.z};
+                if(phase!=automationRoutePhase)
+                {
+                    automationRoutePhase=phase;
+                    VANS_LOG("[Editor] Automation camera route phase="<<phase<<" duration="<<automationPlayCameraRoute->Duration()
+                        <<" source="<<automationPlayCameraRoute->source);
+                }
+            }
+        }
 		{
-			// 正式相机仲裁已结束；显式自动验收输入固定最终渲染视角，场景和角色继续运行。
-			const auto& pose=*automationPlayCameraPose;auto view=camera.CaptureView();
-			view.pose.position={pose[0],pose[1],pose[2]};view.pose.rotationDegrees={pose[3],pose[4],pose[5]};
-			camera.ApplyView(view);
-			if(!automationPlayCameraPoseLogged)
-			{
-				VANS_LOG("[Editor] Automation Play camera position="<<pose[0]<<','<<pose[1]<<','<<pose[2]
-					<<" rotation="<<pose[3]<<','<<pose[4]<<','<<pose[5]);
-				automationPlayCameraPoseLogged=true;
-			}
-		}
-		{
-            VANS_PROFILE_SCOPE("Editor::ProcessRuntimeMultiMeshExpansion", Vans::ProfileCategory::IO);
+              VANS_PROFILE_SCOPE("Editor::ProcessRuntimeMultiMeshExpansion", Vans::ProfileCategory::IO);
             ProcessRuntimeMultiMeshHierarchyExpansion();
         }
         Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Editor);
@@ -2095,6 +2528,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         }
         Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Diagnostics);
         Vans::VansEventBus::Get().Flush(Vans::VansEventLane::RenderPrep);
+        static_cast<Vans::EditorAPI::IRenderEditorAPI&>(editorAPI).ProcessPendingRenderResourceChanges();
         // Build the editor overlay before publishing the immutable render frame.
         // Editor actions can therefore complete rare ordered RT maintenance
         // while no frame packet is open, and the following extraction captures
@@ -2106,8 +2540,58 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             VANS_PROFILE_SCOPE("Editor::DrawWindows", Vans::ProfileCategory::Editor);
 			editorOverlay = DrawEditorWindows(*m_GraphicsDevice);
 		}
+		// 显式采集在相机仲裁及窗口交互后逐帧覆盖，紧接着发布不可变渲染视图。
+		const std::array<float,6>* automationFramePose=nullptr;
+		if(!m_SceneLoadSession.HasPendingRequest() && runtimeSceneAPI.IsRuntimeSceneReady())
 		{
-			VANS_PROFILE_SCOPE("Render::BuildFrame", Vans::ProfileCategory::RenderPrepare);
+			const bool preview=playModeAPI.GetPlayState()==Vans::EditorAPI::EnginePlayState::Edit;
+			if(preview && automationCameraPose && m_ProjectSession.IsLoaded())
+				automationFramePose=&*automationCameraPose;
+			else if(!preview && automationPlayCameraPose && automationPlayConfirmed &&
+				(automationPlayUIAction.empty() || automationPlayUIActionSent))
+				automationFramePose=&*automationPlayCameraPose;
+			if(automationFramePose)
+			{
+				const auto& pose=*automationFramePose;auto view=camera.CaptureView();
+				view.pose.position={pose[0],pose[1],pose[2]};view.pose.rotationDegrees={pose[3],pose[4],pose[5]};
+				camera.ApplyView(view);
+				bool& logged=preview?automationCameraPoseApplied:automationPlayCameraPoseLogged;
+				if(!logged)
+				{
+					VANS_LOG((preview?"[Editor] Preview camera pose position=":"[Editor] Automation Play camera position=")
+						<<pose[0]<<','<<pose[1]<<','<<pose[2]<<" rotation="<<pose[3]<<','<<pose[4]<<','<<pose[5]);
+					logged=true;
+				}
+			}
+		}
+        if(automationRouteFramePose)
+        {
+            // 使用本帧已经求值的路线输入，保持原时钟、暖机与测量计数。
+            automationFramePose=&*automationRouteFramePose;
+            const auto& pose=*automationFramePose;auto view=camera.CaptureView();
+            view.pose.position={pose[0],pose[1],pose[2]};view.pose.rotationDegrees={pose[3],pose[4],pose[5]};
+            camera.ApplyView(view);
+        }
+#if VANS_PROFILER_ENABLED
+        if(automationGIEvents && !automationGIEvents->Finished())
+        {
+            const bool modeReady=automationGIEvents->RequiresPlay()?
+                automationPlayConfirmed && (automationPlayUIAction.empty() || automationPlayUIActionSent) &&
+                    playModeAPI.GetPlayState()==Vans::EditorAPI::EnginePlayState::Play:
+                m_ProjectSession.IsLoaded() && playModeAPI.GetPlayState()==Vans::EditorAPI::EnginePlayState::Edit;
+            const bool ready=modeReady && !m_SceneLoadSession.HasPendingRequest() &&
+                runtimeSceneAPI.IsRuntimeSceneReady() && !runtimeSceneAPI.IsRuntimeSceneSwitching();
+            const std::string scope=editorAPI.GetProjectRootPath()+"|"+m_SceneLoadSession.CurrentScenePath()+"|"+
+                std::to_string(GetSceneDocument()?GetSceneDocument()->CurrentStateId():0u)+"|"+
+                std::to_string(static_cast<unsigned>(playModeAPI.GetPlayState()));
+            try { automationGIEvents->Ready(ready,scope,m_SceneLoadSession.CurrentScenePath()); }
+            catch(const std::exception& error) { automationGIEvents->Cancel(error.what(),ready); }
+            if(automationGIEvents->Finished())
+            {glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);continue;}
+        }
+#endif
+	{
+		VANS_PROFILE_SCOPE("Render::BuildFrame", Vans::ProfileCategory::RenderPrepare);
 			if (!renderSystem.BeginFrame(camera))
 			{
 				VANS_LOG_ERROR("[Editor] Render-system frame preparation failed.");
@@ -2116,11 +2600,74 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 		}
 		{
 			VANS_PROFILE_SCOPE("Render::PublishFrame", Vans::ProfileCategory::CommandRecord);
+#if VANS_PROFILER_ENABLED
+            std::optional<VansRenderViewSnapshot> submittedView;
+            std::optional<VansEditorAutomationGIEvents::Input> giEventInput;
+            if(automationGpuProfile.IsConfigured() || automationCadenceOutput || automationGIEvents)
+                if(const auto* frame=renderSystem.GetOpenFrameForDiagnostics())
+                {
+                    submittedView=frame->View();
+                    if(automationGIEvents && automationGIEvents->Started() && !automationGIEvents->Finished())
+                        giEventInput=automationGIEvents->CaptureInput(*frame);
+                }
+#endif
 			const auto submitResult = renderSystem.SubmitFrame(std::move(editorOverlay));
 			if (submitResult.surfaceResizeRequired)
 				m_VansEditorWindow.m_WindowStatus.swapChainRebuild = true;
 			if (!submitResult)
 				VANS_LOG_ERROR("[Editor] Render-system frame submission failed.");
+#if VANS_PROFILER_ENABLED
+            if(submitResult && submittedView)
+            {
+                automationSubmittedView=std::move(submittedView);automationSubmittedFrameId=submitResult.frameId;
+                if (automationTraceReflectionResidency && automationRouteFramePose && reflectionSamples.size() < 4096)
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= nextReflectionSample)
+                    {
+                        nextReflectionSample = now + std::chrono::milliseconds(200);
+                        const auto& position = automationSubmittedView->position;
+                        reflectionSamples.push_back({{"hostNs", Vans::VansCpuProfiler::NowNs()},
+                            {"acceptedPacket", submitResult.frameId.Value()}, {"phase", automationRoutePhase},
+                            {"position", {position.x, position.y, position.z}}, {"residency", reflectionResidency()}});
+                    }
+                }
+                if(automationFramePose)
+                {
+                    const auto& pose=*automationFramePose;const auto& view=*automationSubmittedView;
+                    const float pitch=glm::radians(pose[3]),yaw=glm::radians(pose[4]);
+                    const glm::vec3 forward{std::cos(yaw)*std::cos(pitch),std::sin(pitch),std::sin(yaw)*std::cos(pitch)};
+                    ++automationPoseFrames;
+                    const bool poseMismatch = glm::length(view.position-glm::vec3(pose[0],pose[1],pose[2]))>0.001f ||
+                        glm::length(view.forward-forward)>0.0001f;
+                    if(poseMismatch)++automationPoseMismatchFrames;
+                    if (automationInputWindow.enabled && automationRouteFrameInput)
+                    {
+                        auto input = *automationRouteFrameInput;
+                        auto& profiler = Vans::VansProfiler::Get();
+                        input.profilerFrameIndex = profiler.GetActiveFrameIndex();
+                        input.captureId = Vans::VansCpuProfiler::Get().GetFrameCaptureId(input.profilerFrameIndex);
+                        input.acceptedPacketId = submitResult.frameId.Value();
+                        // 原零 roll 路线的位置/forward 合同，不是完整矩阵比较。
+                        input.poseMatched = !poseMismatch && std::isfinite(view.position.x) &&
+                            std::isfinite(view.position.y) && std::isfinite(view.position.z) &&
+                            std::isfinite(view.forward.x) && std::isfinite(view.forward.y) && std::isfinite(view.forward.z);
+                        profiler.RecordSubmittedInput(input);
+                    }
+                }
+            }
+            if(submitResult && automationGIEvents && giEventInput)
+            {
+                automationGIEvents->Accepted(submitResult.frameId.Value(),*giEventInput,
+                    Vans::VansProfiler::Get().IsCaptureEnabled(),renderSystem);
+                if(automationGIEvents->Finished())
+                {
+                    try { automationGIEvents->Finalize(collectAutomationMetadata?collectAutomationMetadata():nlohmann::json::object(),"accepted plan boundary"); }
+                    catch(const std::exception& error) { VANS_LOG_ERROR("[GIEvents] Finalization failed: "<<error.what()); }
+                    glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+                }
+            }
+#endif
         }
 
         // Profiler 快照由主帧 RAII 边界结束；GPU 查询由 RenderThread 异步回收。
@@ -2128,12 +2675,32 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         {
 #if VANS_PROFILER_ENABLED
             finishAutomationGpuProfileFrame(automationGpuProfileCapture);
+            if(automationCadenceComplete)
+            {
+                // 采集边界先于诊断事务/写盘；统计保留边界内所有成功 Present，不筛慢帧。
+                const auto endNs=Vans::VansCpuProfiler::NowNs();
+                automationRoutePhase="complete";
+                const nlohmann::json report{{"complete",true},{"beginNs",automationCadenceBeginNs},
+                    {"endNs",endNs},{"detailedProfilerFrames",automationCadenceProfiledFrames},
+                    {"giObservations",automationRouteGIMetrics.Report()},
+                    {"metadata",collectAutomationMetadata()}};
+                std::ofstream file(*automationCadenceOutput,std::ios::binary);
+                if(file){file<<report.dump(2)<<'\n';file.flush();}
+                if(!file)VANS_LOG_ERROR("[Editor] Route cadence report could not be saved");
+                else VANS_LOG("[Editor] Route cadence complete; detailedProfilerFrames="<<automationCadenceProfiledFrames);
+                glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+            }
 #endif
         }
 
     }
 
 #if VANS_PROFILER_ENABLED
+    if(automationGIEvents)
+    {
+        try { automationGIEvents->Finalize(collectAutomationMetadata?collectAutomationMetadata():nlohmann::json::object(),"Editor loop exited"); }
+        catch(const std::exception& error) { VANS_LOG_ERROR("[GIEvents] Finalization failed: "<<error.what()); }
+    }
     // 所有退出原因都保留未完成采样，不把稳定性拒绝或 Play 观察结束变成无证据退出。
     automationGpuProfile.DumpIncomplete(renderSystem);
 #endif

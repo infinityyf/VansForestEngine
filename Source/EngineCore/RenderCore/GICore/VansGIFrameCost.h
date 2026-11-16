@@ -12,7 +12,7 @@ namespace VansGraphics
         ProbeTrace, ProbeHardwareTrace, ProbeWorldTrace, ProbeUpdate, ProbeRadiance, ProbeAtlas, ProbeState, Receiver,
         ScreenTrace, ScreenReconstruct, ScreenTemporal, ScreenFilter1, ScreenFilter2,
         AmbientSky, WorldUpload, ProbePrepare, WorldPublish, WorldBuild, WorldCapture,
-        WorldRecord, FeedbackWait, Count
+        WorldRecord, ProbeDemand, ProbeResidency, Count
     };
     struct GICostStageDescription { const char* scope; const char* label; bool gpu; };
     // 同一个目录定义生产计时名称与诊断阶段；不在 Editor 或预算消费者复制名称匹配规则。
@@ -37,7 +37,8 @@ namespace VansGraphics
         {"GIWorld.Build", "World background build / retirement", false},
         {"GIWorld.Capture", "World source capture", false},
         {"GIWorld.Record", "World upload recording", false},
-        {"Vulkan::WaitFence.GIProbeFeedback", "Probe feedback wait", false}
+        {"DDGI.VisibleDemand", "  Visible probe demand", true},
+        {"DDGI.ResidencyAllocate", "  Probe residency allocation", true}
     }};
     constexpr const char* GIProfileScope(GICostStage stage) { return GICostStages[size_t(stage)].scope; }
 

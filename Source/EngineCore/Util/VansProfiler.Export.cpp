@@ -63,7 +63,7 @@ namespace
 
 }
 
-bool Vans::VansProfileCapture::DumpJson(const char* outputDir) const
+bool Vans::VansProfileCapture::DumpJson(const char* outputDir, const nlohmann::json* metadata) const
 {
     if (!m_Active || outputDir == nullptr || *outputDir == '\0')
         return false;
@@ -73,11 +73,14 @@ bool Vans::VansProfileCapture::DumpJson(const char* outputDir) const
             {"median", stats.median}, {"p95", stats.p95}, {"p99", stats.p99} };
     };
     json report;
+    if (metadata)
+        report["metadata"] = *metadata;
     report["accepted"] = m_Phase == Phase::Complete;
     report["phase"] = m_Phase == Phase::Complete ? "complete" : m_Phase == Phase::Measuring ? "measuring" : "settling";
     report["units"] = "microseconds";
     report["settings"] = { {"windowFrames", m_Settings.windowFrames}, {"stableWindows", m_Settings.stableWindows},
         {"measurementFrames", m_Settings.measurementFrames}, {"minimumWindowSeconds", m_Settings.minimumWindowSeconds},
+        {"minimumMeasurementSeconds",m_Settings.minimumMeasurementSeconds},{"requireStableMeasurement",m_Settings.requireStableMeasurement},
         {"relativeDrift", m_Settings.relativeDrift}, {"maximumP95Spread", m_Settings.maximumP95Spread},
         {"maximumSpikeRatio", m_Settings.maximumSpikeRatio} };
     report["firstEligibleFrame"] = m_FirstFrameIndex;
@@ -200,20 +203,188 @@ bool Vans::VansProfileCapture::DumpJson(const char* outputDir) const
     }
     report["scopeAccounting"] = "Same category/name scopes are summed per track per Main window; absent scopes contribute zero. CPU inclusive/self integrate intersections with the physical Main work window. Self excludes the union of direct child intersections on the same thread/domain. Calls count event instances intersecting each window; long scopes can contribute to multiple windows. Nested scopes and concurrent threads overlap; their sum is not frame time.";
     report["gpuCrossFrameTimingScope"] = "Comparable only when calibrated timestamps were enabled on the logical device for every contiguous sample. The gap subtracts the previous frame's recorded GPU scope envelope from the next frame's first recorded scope; it does not measure display cadence or account for GPU work outside recorded scopes.";
-    report["acceptanceScope"] = "Timing stability only; verify scene, camera, DLSS initialization and background work separately before using this capture as a performance comparison.";
+    report["acceptanceScope"] = m_Settings.requireStableMeasurement?
+        "Timing stability only; verify scene, camera, DLSS initialization and background work separately before using this capture as a performance comparison.":
+        "Contiguous elapsed route measurement after stable settling; scene, camera, rendering settings and FPS thresholds require independent acceptance.";
     try
     {
         std::filesystem::create_directories(outputDir);
         std::ofstream output(std::filesystem::path(outputDir) / "profile_capture.json");
         output << report.dump(2);
         output.close();
-        return !output.fail();
+        if (output.fail()) return false;
+        return !m_InputWindow.enabled || DumpInputWindow(outputDir);
     }
     catch (const std::exception& error)
     {
         VANS_LOG_ERROR("[Profiler] Capture report failed: " << error.what());
         return false;
     }
+}
+
+bool Vans::VansProfileCapture::DumpInputWindow(const char* outputDir) const
+{
+    json issues = json::array();
+    const auto issue = [&](const char* text) { if (issues.size() < 32) issues.push_back(text); };
+    if (m_Phase != Phase::Complete) issue("original capture incomplete");
+    if (m_DiscardedMeasurementSamples || m_ContinuityBreaks) issue("original measurement discarded or discontinuous");
+    if (m_InputRecordConflict) issue("duplicate or overflowing submitted-input records");
+    const bool aligned = m_InputRows.size() == m_Samples.size();
+    if (!aligned) issue("submitted-input rows not sample-aligned");
+    std::vector<size_t> selected;
+    uint64_t missing = 0;
+    bool haveContext = false;
+    uint64_t epoch = 0, fingerprint = 0;
+    double previousRaw = -1.0;
+    for (size_t index = 0; index < m_InputRows.size(); ++index)
+    {
+        const auto& row = m_InputRows[index];
+        if (!row.available) { ++missing; continue; }
+        if (row.input.phase != VansProfileInputPhase::Measuring) continue;
+        if (!haveContext)
+        { haveContext = true; epoch = row.input.epoch; fingerprint = row.input.sourceFingerprint; }
+        if (row.input.epoch != epoch || row.input.sourceFingerprint != fingerprint)
+            issue("measurement input epoch or source changed");
+        if (!std::isfinite(row.input.rawSeconds) || row.input.rawSeconds <= previousRaw)
+            issue("raw applied input time is not strictly increasing");
+        previousRaw = row.input.rawSeconds;
+        if (row.input.rawSeconds >= m_InputWindow.beginSeconds && row.input.rawSeconds < m_InputWindow.endSeconds)
+            selected.push_back(index);
+    }
+    if (missing) issue("some measured samples have no submitted input; window membership unknown");
+    if (selected.empty()) issue("no actual submitted samples in requested raw window");
+    bool vectorsAligned = aligned;
+    for (const auto& entry : m_GpuScopes) vectorsAligned = vectorsAligned && entry.second.size() == m_Samples.size();
+    for (const auto& entry : m_CpuScopes)
+        vectorsAligned = vectorsAligned && entry.second.inclusive.size() == m_Samples.size() &&
+            entry.second.exclusive.size() == m_Samples.size() && entry.second.calls.size() == m_Samples.size();
+    if (!vectorsAligned) issue("existing scope vectors not sample-aligned");
+    const auto phaseName = [](VansProfileInputPhase phase)
+    { return phase == VansProfileInputPhase::Measuring ? "measuring" : phase == VansProfileInputPhase::Settling ? "settling" : "warmup"; };
+    const auto rowJson = [&](size_t index)
+    {
+        const auto& row = m_InputRows[index]; const auto& sample = m_Samples[index];
+        return json{{"sampleIndex", index}, {"profilerFrameIndex", sample.frameIndex},
+            {"captureId", row.input.captureId}, {"available", row.available}, {"valid", row.valid}, {"issue", row.issue},
+            {"rawRouteElapsedSeconds", row.input.rawSeconds}, {"phase", phaseName(row.input.phase)},
+            {"routeEpoch", row.input.epoch}, {"routeSourceFnv1a64", row.input.sourceFingerprint},
+            {"evaluatedAtProfilerHostNs", row.input.evaluatedAtHostNs},
+            {"acceptedPacketId", row.input.acceptedPacketId}, {"backendRenderSerial", row.backendSerial},
+            {"backendSerialAvailable", row.backendAvailable}, {"backendSerialConflict", row.backendConflict},
+            {"mainFrameStartNs", row.frameStartNs}, {"mainFrameEndNs", row.frameEndNs},
+            {"submittedPoseMatched", row.input.poseMatched}, {"mainFrameEndSeconds", sample.observedSeconds},
+            {"mainWorkUs", sample.cpuUs}, {"gpuRecordedScopeEnvelopeUs", sample.gpuUs},
+            {"presentQueuedNs", sample.presentQueuedNs}, {"presentCount", sample.presentCount},
+            {"gpuTimelineComparable", sample.gpuTimelineComparable}};
+    };
+    const auto adjacentValid = [&](size_t previous, size_t next)
+    {
+        if (next >= m_Samples.size() || previous + 1 != next || next >= m_InputRows.size()) return false;
+        const auto& a = m_Samples[previous]; const auto& b = m_Samples[next];
+        const auto& x = m_InputRows[previous]; const auto& y = m_InputRows[next];
+        return x.valid && y.valid && x.input.phase == VansProfileInputPhase::Measuring &&
+            y.input.phase == VansProfileInputPhase::Measuring && x.input.epoch == y.input.epoch &&
+            x.input.sourceFingerprint == y.input.sourceFingerprint && x.input.captureId == y.input.captureId &&
+            a.frameIndex != UINT64_MAX && b.frameIndex == a.frameIndex + 1 &&
+            a.presentCount == 1 && b.presentCount == 1 && a.presentQueuedNs > 0 && b.presentQueuedNs > a.presentQueuedNs &&
+            y.input.acceptedPacketId > x.input.acceptedPacketId && y.backendSerial > x.backendSerial &&
+            y.input.rawSeconds > x.input.rawSeconds;
+    };
+    json rows = json::array(), pairs = json::array(), representatives = json::array();
+    json before = nullptr, after = nullptr;
+    if (aligned && !selected.empty())
+    {
+        const size_t first = selected.front(), last = selected.back();
+        if (first && m_InputRows[first - 1].available &&
+            m_InputRows[first - 1].input.rawSeconds < m_InputWindow.beginSeconds && adjacentValid(first - 1, first))
+            before = rowJson(first - 1);
+        else issue("missing or invalid immediate predecessor bracket");
+        if (last + 1 < m_Samples.size() && m_InputRows[last + 1].available &&
+            m_InputRows[last + 1].input.rawSeconds >= m_InputWindow.endSeconds && adjacentValid(last, last + 1))
+            after = rowJson(last + 1);
+        else issue("missing or invalid immediate successor bracket");
+        for (size_t position = 0; position < selected.size(); ++position)
+        {
+            const size_t index = selected[position];
+            if (index != first + position) issue("window selection contains an identity gap");
+            if (!m_InputRows[index].valid) issue("window sample has invalid actual identity or Present count");
+            rows.push_back(rowJson(index));
+            const bool valid = index > 0 && adjacentValid(index - 1, index);
+            json pair{{"sampleIndex", index}, {"valid", valid}};
+            if (index)
+            {
+                pair["previousSampleIndex"] = index - 1;
+                pair["previousProfilerFrameIndex"] = m_Samples[index - 1].frameIndex;
+                pair["presentIntervalNs"] = valid ? json(m_Samples[index].presentQueuedNs - m_Samples[index - 1].presentQueuedNs) : json(nullptr);
+            }
+            if (!valid) issue("window Present pair is not an adjacent original valid sample pair");
+            pairs.push_back(std::move(pair));
+        }
+    }
+    json gpu = json::object(), cpu = json::array();
+    if (vectorsAligned)
+    {
+        for (const auto& entry : m_GpuScopes)
+        {
+            auto values = json::array(); for (size_t index : selected) values.push_back(entry.second[index]);
+            gpu[entry.first] = std::move(values);
+        }
+        for (const auto& entry : m_CpuScopes)
+        {
+            json inclusive = json::array(), self = json::array(), calls = json::array();
+            for (size_t index : selected)
+            { inclusive.push_back(entry.second.inclusive[index]); self.push_back(entry.second.exclusive[index]); calls.push_back(entry.second.calls[index]); }
+            cpu.push_back({{"trackId", std::get<0>(entry.first)}, {"track", entry.second.trackName},
+                {"name", std::get<2>(entry.first)}, {"category", ProfileCategoryName(std::get<1>(entry.first))},
+                {"waitScopeAnyRecorded", entry.second.wait}, {"inclusiveUs", std::move(inclusive)},
+                {"selfUs", std::move(self)}, {"calls", std::move(calls)}});
+        }
+    }
+    try
+    {
+        for (size_t index = 0; index < m_InputFrames.size(); ++index)
+        {
+            if (!m_InputFrames[index]) { issue("representative completed frame missing"); continue; }
+            const auto& frame = *m_InputFrames[index]; const size_t sampleIndex = m_InputFrameSamples[index];
+            if (sampleIndex >= m_InputRows.size() || sampleIndex >= m_Samples.size() ||
+                frame.frameIndex != m_Samples[sampleIndex].frameIndex ||
+                frame.captureId != m_InputRows[sampleIndex].input.captureId)
+            { issue("representative sample identity mismatch"); continue; }
+            json frozen = FrameInfoJson(frame);
+            frozen["sourceSample"] = rowJson(sampleIndex);
+            frozen["cpuTimelineOrigin"] = "HostMonotonicAbsolute";
+            frozen["timestampUnits"] = "absolute microseconds within clockDomain/clockId";
+            frozen["gpuTimelineOrigin"] = frame.cpuGpuTimelineCorrelated ? "CalibratedHostMonotonicAbsolute" : "IndependentDeviceDomain";
+            frozen["scope"] = "Exact owned Observe projection: CPU physical Main-window intersections and logical GPU frame; CPU open flags retained, not every CPU scope belongs to this accepted packet";
+            frozen["tracks"] = json::array(); frozen["events"] = json::array();
+            for (uint32_t n = 0; n < frame.trackCount; ++n) frozen["tracks"].push_back(TrackJson(frame.tracks[n]));
+            for (uint32_t n = 0; n < frame.eventCount; ++n) frozen["events"].push_back(EventJson(frame.events[n]));
+            const std::string name = "profile_window_frame_" + std::to_string(index) + ".json";
+            std::ofstream output(std::filesystem::path(outputDir) / name, std::ios::binary);
+            output << frozen.dump(2) << '\n'; output.close();
+            if (output.fail()) issue("representative file write failed");
+            representatives.push_back({{"file", name}, {"sampleIndex", sampleIndex}, {"profilerFrameIndex", frame.frameIndex}});
+        }
+        const json report{{"configured", true}, {"valid", issues.empty()}, {"issues", issues},
+            {"requestedRawSeconds", {m_InputWindow.beginSeconds, m_InputWindow.endSeconds}},
+            {"selection", "begin <= actual submitted raw route elapsed < end; before fmod"},
+            {"clockSource", "raw double frozen beside Evaluate; evaluatedAtProfilerHostNs separately sampled by that producer, not converted from steady_clock epoch"},
+            {"identityDomains", "sampleIndex, profilerFrameIndex, captureId, acceptedPacketId and backendRenderSerial are distinct; values are not interchangeable"},
+            {"originalSampleCount", m_Samples.size()}, {"unjoinedOriginalSampleCount", missing},
+            {"rowCount", rows.size()}, {"scopeVectorsAligned", vectorsAligned},
+            {"routeEpoch", epoch}, {"routeSourceFnv1a64", fingerprint},
+            {"beforeBracket", before}, {"afterBracket", after},
+            {"bracketScope", "Adjacent observed submitted frames bracket requested raw endpoints; discrete observations do not prove continuous-time exact endpoint coverage"},
+            {"samples", rows}, {"presentPairs", pairs}, {"gpuScopesUs", gpu}, {"cpuScopesUs", cpu},
+            {"scopeAccounting", "Existing full-capture vectors indexed by original sampleIndex. CPU I/self/calls use physical Main intersections; wait is scope-wide OR annotation. GPU same track/name instances sum; zero means zero recorded contribution in a valid sample, not proof of no execution. Parents and concurrent tracks overlap."},
+            {"representatives", representatives},
+            {"acceptanceScope", "Optional diagnostic only; original whole-route summary and capture decisions unchanged. Not no-profiler60FPS, physical scanout or full image-quality acceptance."}};
+        std::ofstream output(std::filesystem::path(outputDir) / "profile_input_window.json", std::ios::binary);
+        output << report.dump(2) << '\n'; output.close();
+        return !output.fail();
+    }
+    catch (const std::exception& error)
+    { VANS_LOG_ERROR("[Profiler] Input-window diagnostic export failed: " << error.what()); return false; }
 }
 
 void Vans::VansProfiler::PrintTimeline() const
@@ -315,7 +486,7 @@ void Vans::VansProfiler::DumpTraceJson(const char* outputDir) const
 }
 
 #else
-bool Vans::VansProfileCapture::DumpJson(const char*) const { return false; }
+bool Vans::VansProfileCapture::DumpJson(const char*, const nlohmann::json*) const { return false; }
 void Vans::VansProfiler::PrintTimeline() const {}
 void Vans::VansProfiler::DumpFrameJson(const char*, uint64_t) const {}
 void Vans::VansProfiler::DumpTraceJson(const char*) const {}

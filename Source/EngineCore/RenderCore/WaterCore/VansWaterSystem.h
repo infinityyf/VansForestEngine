@@ -5,7 +5,6 @@
 #include "VansWaterConfig.h"
 #include "VansRiverWaveSimulation.h"
 #include "VansWaterGeometryClipmap.h"
-#include "VansWaterSkyReflection.h"
 #include "../VulkanCore/VansVKImage.h"
 #include "../VulkanCore/VansVKBuffer.h"
 #include "../VansRenderRuntimeConfig.h"
@@ -190,9 +189,6 @@ namespace VansGraphics
 
         void DispatchWaterSSR(VansVKCommandBuffer& cmd);
         void DispatchRefractionCS(VansVKCommandBuffer& cmd);
-        bool DispatchSkyReflection(VansVKCommandBuffer& cmd,
-            VansVolumetricCloudSystem& clouds, const glm::vec3& cameraPosition);
-        void ResolveSkyReflectionFrame(bool accepted) { m_SkyReflection.ResolveRecordedFrame(accepted); }
 
         // ── N-01: Detail Normal compute ───────────────────────────
 
@@ -247,8 +243,6 @@ namespace VansGraphics
             VkImage volumeColor = VK_NULL_HANDLE;
             VkImage volumeTransmittance = VK_NULL_HANDLE;
             VkImage volumeDepth = VK_NULL_HANDLE;
-            VkImage skyRadiance = VK_NULL_HANDLE;
-            VkImage skySpecular = VK_NULL_HANDLE;
         };
         ResourceImages GetResourceImages();
 
@@ -279,7 +273,6 @@ namespace VansGraphics
         // ── 拆分类（设计文档 W-02, W-03, W-09）───────────────────
         VansWaterGeometryClipmap* m_GeometryClipmap = nullptr;
         VansWaterFFT*        m_WaterFFT  = nullptr;  // Tessendorf FFT ocean
-        VansWaterSkyReflection m_SkyReflection;
 
         // ── 着色器 ───────────────────────────────────────────────
         VansGraphicsShader* m_WaterGBufferShader   = nullptr;  // water_prepass.vert/.frag

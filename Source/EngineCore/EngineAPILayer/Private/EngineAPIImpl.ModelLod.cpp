@@ -49,7 +49,7 @@ ModelLodBuildResult EngineAPIImpl::BuildModelLods(const ModelLodBuildRequest& re
     VansModelLodSettings settings;settings.ratios=request.ratios;settings.maximumError=request.maximumError;
     VansModelLodAsset asset;
     if(!VansModelLodBuilder::Build(*database,parts,settings,
-        VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::VegetationWind,asset,result.message))return result;
+        VansModelLodBuildMode::Publish,VansModelLodGeometryPurpose::ModelRenderer,asset,result.message))return result;
     result.success=true;result.buildKey=asset.buildKey;result.centerRadius=asset.centerRadius;
     for(const auto& level:asset.levels){ModelLodLevel output;
         for(const auto& part:level.parts)output.parts.push_back({part.model.ToString(),part.material.ToString(),part.submesh,part.sourcePart,part.triangleCount,part.error});

@@ -40,6 +40,8 @@ namespace VansGraphics
     {
         std::vector<GIVoxelSource> updated;
         std::vector<std::string> removed;
+        // 只调整同一份场景几何的近域代理驻留。作者内容或材质变化走严格失效。
+        bool residencyOnly = false;
         bool Empty() const { return updated.empty() && removed.empty(); }
     };
 }

@@ -4,6 +4,7 @@
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
 #include "../SSGI/SSGISurface.glsl"
+#include "../SSGI/SSGILightingConfidence.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 1, binding = 0) uniform sampler2D inputGI;
@@ -76,8 +77,9 @@ void main()
         centerNormal, atrousTileNormal[centerIndex - tileSize].xyz, atrousTileNormal[centerIndex + tileSize].xyz);
     vec3 geometricNormal = SSGI_NormalFromDerivatives(dx, dy, centerNormal);
     float centerMaterialID = atrousTileMaterialID[centerIndex];
-    vec3 sum = center.rgb * 4.0;
-    float weightSum = 4.0;
+    bool centerAvailable = center.a != 0.0 && SSGI_IsFinite(center);
+    vec3 sum = centerAvailable ? center.rgb * 4.0 : vec3(0.0);
+    float weightSum = centerAvailable ? 4.0 : 0.0;
     const float kernel[3] = float[](1.0, 2.0, 1.0);
     for (int y = -1; y <= 1; ++y)
     for (int x = -1; x <= 1; ++x)
@@ -89,16 +91,24 @@ void main()
         vec4 sampleGI = atrousTileGI[tapIndex];
         vec3 sampleNormal = atrousTileNormal[tapIndex].xyz;
         vec4 samplePosition = atrousTilePosition[tapIndex];
-        if (samplePosition.w <= 0.0) continue;
+        if (samplePosition.w <= 0.0 || samplePosition.w >= FarPlane ||
+            sampleGI.a == 0.0 || !SSGI_IsFinite(sampleGI)) continue;
         float sampleMaterialID = atrousTileMaterialID[tapIndex];
         float spatialWeight = kernel[x + 1] * kernel[y + 1];
         float depthWeight = SSGI_PlaneWeight(samplePosition.xyz - centerPosition.xyz,
             geometricNormal, SSGI_PlaneTolerance(centerPosition) * params.planeToleranceScale);
         float normalWeight = pow(max(dot(centerNormal, sampleNormal), 0.0), params.normalPower);
-        float materialMatch = abs(round(sampleMaterialID) - round(centerMaterialID)) < 0.25 ? 1.0 : params.materialWeight;
+        float materialMatch = abs(round(sampleMaterialID) - round(centerMaterialID)) < 0.25 ? 1.0 :
+            (centerAvailable ? params.materialWeight : 0.0);
         float weight = spatialWeight * depthWeight * normalWeight * materialMatch;
+        if (!(weight > 0.0)) continue;
         sum += sampleGI.rgb * weight;
         weightSum += weight;
     }
-    imageStore(outputGI, pixel, vec4(sum / max(weightSum, 1e-5), center.a));
+    if (weightSum <= 1e-5)
+    {
+        imageStore(outputGI, pixel, vec4(0.0));
+        return;
+    }
+    imageStore(outputGI, pixel, vec4(sum / weightSum, centerAvailable ? center.a : SSGI_PROVISIONAL_LIGHTING));
 }

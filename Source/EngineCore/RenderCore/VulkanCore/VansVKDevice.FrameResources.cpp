@@ -19,7 +19,13 @@ namespace VansGraphics
 			return;
 		constexpr std::pair<const char*, const char*> images[] = {
 			{"SSGIResult", VansVKSSGI::TextureResult},
+            {"SSGISplitReferenceRaw",VansVKSSGI::TextureSplitReferenceRaw},
 			{"SSGIProbeCacheRadiance", VansVKSSGI::TextureProbeCacheRadiance},
+            {"SSGIDirectionalRadianceB",VansVKSSGI::TextureDirectionalRadianceB},
+            {"SSGIDirectionalIdentityA",VansVKSSGI::TextureDirectionalIdentityA},
+            {"SSGIDirectionalIdentityB",VansVKSSGI::TextureDirectionalIdentityB},
+            {"SSGIPartitionRadiance",VansVKSSGI::TexturePartitionRadiance},
+            {"SSGIPartitionLeaves",VansVKSSGI::TexturePartitionLeaves},
 			{"SSGIProbeCacheSurface", VansVKSSGI::TextureProbeCacheSurface},
 			{"SSGITemporalA", VansVKSSGI::TextureTemporalA},
 			{"SSGITemporalB", VansVKSSGI::TextureTemporalB},
@@ -35,11 +41,53 @@ namespace VansGraphics
 			auto* texture = materials->GetRuntimeRenderTexture(runtimeName);
 			if (texture == nullptr)
 				continue;
-			node.resources.push_back({name, stages,
-				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+			const bool validationClear=materials->m_SSGI.splitValidationEnabled &&
+                (runtimeName==VansVKSSGI::TextureResult || runtimeName==VansVKSSGI::TextureSplitReferenceRaw);
+            node.resources.push_back({name, stages|(validationClear?VK_PIPELINE_STAGE_TRANSFER_BIT:0u),
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (validationClear?VK_ACCESS_TRANSFER_WRITE_BIT:0u),
 				VK_IMAGE_LAYOUT_GENERAL, true, true, true, false,
 				VansPhysicalResourceIdentity::ForImage(texture->GetImage().GetImage())});
 		}
+        if(materials->m_SSGI.splitReconstruction)
+        {
+            const auto& mask=materials->m_SSGI.splitFallbackMasks[GetFrameResourceSlot()];
+            if(mask.GetNativeBuffer())node.resources.push_back({"SSGISplitFallbackMask",stages,
+                VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,false,true,true,false,
+                VansPhysicalResourceIdentity::ForBuffer(mask.GetNativeBuffer())});
+        }
+        if(materials->m_SSGI.splitValidationEnabled)
+        {
+            const auto& comparison=materials->m_SSGI.splitComparisonStats[GetFrameResourceSlot()];
+            if(comparison.GetNativeBuffer())node.resources.push_back({"SSGISplitComparisonStats",stages,
+                VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,false,true,true,false,
+                VansPhysicalResourceIdentity::ForBuffer(comparison.GetNativeBuffer())});
+            const auto& reference=materials->m_SSGI.splitReferenceStats[GetFrameResourceSlot()];
+            if(reference.GetNativeBuffer())node.resources.push_back({"SSGISplitReferenceStats",stages,
+                VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,false,true,true,false,
+                VansPhysicalResourceIdentity::ForBuffer(reference.GetNativeBuffer())});
+        }
+        const auto& stats=materials->m_SSGI.directionalStats[GetFrameResourceSlot()];
+        if(stats.GetNativeBuffer())node.resources.push_back({"SSGIDirectionalStats",stages,
+            VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,false,true,true,false,
+            VansPhysicalResourceIdentity::ForBuffer(stats.GetNativeBuffer())});
+        const auto& ssgi=materials->m_SSGI;
+        const auto slot=GetFrameResourceSlot();
+        const auto appendHistoryBuffer=[&](const char* name,const VansVKBuffer& buffer,
+            VkPipelineStageFlags extraStages,VkAccessFlags access,bool write)
+        {
+            if(buffer.GetNativeBuffer())node.resources.push_back({name,stages|extraStages,access,
+                VK_IMAGE_LAYOUT_UNDEFINED,false,write,true,false,
+                VansPhysicalResourceIdentity::ForBuffer(buffer.GetNativeBuffer())});
+        };
+        appendHistoryBuffer("SSGILightingInput",ssgi.lightingInputs[slot],VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_UNIFORM_READ_BIT,true);
+        appendHistoryBuffer("SSGIHistoryParameters",ssgi.temporalParams[slot],0,
+            VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_UNIFORM_READ_BIT,true);
+        const auto responseTarget=ssgi.history.WriteIndex();
+        appendHistoryBuffer("SSGILightingResponsePrevious",ssgi.lightingResponses[1u-responseTarget],0,
+            VK_ACCESS_SHADER_READ_BIT,false);
+        appendHistoryBuffer("SSGILightingResponseCurrent",ssgi.lightingResponses[responseTarget],0,
+            VK_ACCESS_SHADER_WRITE_BIT,true);
 	}
 
 	void VansVKDevice::AppendVideoResources(VansFrameSubmitNode& node,
@@ -71,7 +119,7 @@ namespace VansGraphics
 	}
 
 	void VansVKDevice::AppendGIReceiverBuffers(VansFrameSubmitNode& node,
-		VkPipelineStageFlags stages, VkAccessFlags access)
+		VkPipelineStageFlags stages, VkAccessFlags access, bool includeBias)
 	{
 		const auto* materials = m_Scene ? m_Scene->GetMaterialManager() : nullptr;
 		if (materials == nullptr || !materials->m_GIReceiverVisibility.enabled)
@@ -79,12 +127,25 @@ namespace VansGraphics
 		materials->m_GIReceiverVisibility.ForEachMutableBuffer(
 			[&](const char* name, VkBuffer buffer)
 			{
+                if (!includeBias && buffer == materials->m_GIReceiverVisibility.bias.GetNativeBuffer()) return;
 				if (buffer != VK_NULL_HANDLE)
 					node.resources.push_back({ name, stages, access,
 						VK_IMAGE_LAYOUT_UNDEFINED, false, true, true, false,
 						VansPhysicalResourceIdentity::ForBuffer(buffer) });
 			});
 	}
+
+    void VansVKDevice::AppendGIReceiverBiasBuffer(VansFrameSubmitNode& node,
+        VkPipelineStageFlags stages, VkAccessFlags access, bool write)
+    {
+        const auto* materials = m_Scene ? m_Scene->GetMaterialManager() : nullptr;
+        if (!materials) return;
+        const VkBuffer buffer = materials->m_GIReceiverVisibility.bias.GetNativeBuffer();
+        if (buffer != VK_NULL_HANDLE)
+            node.resources.push_back({"GIReceiverVisibilityBias", stages, access,
+                VK_IMAGE_LAYOUT_UNDEFINED, false, write, true, false,
+                VansPhysicalResourceIdentity::ForBuffer(buffer)});
+    }
 
 	void VansVKDevice::AppendPhysicalImage(VansFrameSubmitNode& node,
 		const char* name, VkImage image, VkPipelineStageFlags stages,
@@ -105,11 +166,12 @@ namespace VansGraphics
 		if (!materials)
 			return;
 		constexpr const char* names[] = {
-			VansMaterialManager::RT_SSR_HIT_INFO,
-			VansMaterialManager::RT_SSR_RAY_PDF,
+			VansMaterialManager::RT_SSR_HIT_DISTANCE,
 			VansMaterialManager::RT_SSR_RESULT,
 			VansMaterialManager::RT_SSRAA_RESULT_A,
 			VansMaterialManager::RT_SSRAA_RESULT_B,
+			VansMaterialManager::RT_SSR_SURFACE_A,
+			VansMaterialManager::RT_SSR_SURFACE_B,
 			VansMaterialManager::RT_SSRAA_RESULT
 		};
 		for (const char* name : names)
@@ -165,9 +227,10 @@ namespace VansGraphics
 		if (clouds == nullptr)
 			return;
 		const auto images = clouds->GetViewResourceImages();
-		AppendPhysicalImage(node, "CloudRadiancePhysical", images.radiance, stages, access, true);
-		AppendPhysicalImage(node, "CloudDepthPhysical", images.depth, stages, access, true);
-		AppendPhysicalImage(node, "CloudOpticalDepthPhysical", images.opticalDepth, stages, access, true);
+		const bool write = (access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) != 0;
+		AppendPhysicalImage(node, "CloudRadiancePhysical", images.radiance, stages, access, write);
+		AppendPhysicalImage(node, "CloudDepthPhysical", images.depth, stages, access, write);
+		AppendPhysicalImage(node, "CloudOpticalDepthPhysical", images.opticalDepth, stages, access, write);
 	}
 
     void VansVKDevice::AppendViewBackgroundSnapshot(VansFrameSubmitNode& node)
@@ -232,8 +295,6 @@ namespace VansGraphics
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 		if (effects || composite)
 		{
-			append("WaterSkyRadiance", images.skyRadiance, effects, VK_IMAGE_LAYOUT_GENERAL);
-			append("WaterSkySpecular", images.skySpecular, effects, VK_IMAGE_LAYOUT_GENERAL);
 			append("WaterReflection", images.reflection, effects, VK_IMAGE_LAYOUT_GENERAL);
 			append("WaterRefraction", images.refraction, effects, VK_IMAGE_LAYOUT_GENERAL);
 			append("WaterThickness", images.thickness, effects, VK_IMAGE_LAYOUT_GENERAL);

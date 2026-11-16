@@ -4,10 +4,20 @@
 #extension GL_EXT_nonuniform_qualifier : enable
 
 #include "TransmissionGlassSurface.glsl"
+#include "../../Transparency/TransparencyFrame.glsl"
+#include "../../Transparency/TransparencyMetadata.glsl"
 layout(location = 0) out vec4 outColor;
 layout(set=1,binding=14) uniform sampler2D sceneBackgroundColor;
 void main()
 {
+    if (VansGetDrawData().passUser0 != 0)
+    {
+        uvec2 pixel = uvec2(gl_FragCoord.xy);
+        if (any(greaterThanEqual(pixel, uvec2(transparencyFrame.width, transparencyFrame.height)))) discard;
+        uvec2 tile = pixel / VANS_TRANSPARENCY_TILE_SIZE;
+        uint page = transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile.y * transparencyFrame.tileColumns + tile.x];
+        if (page != VANS_TRANSPARENCY_OVERFLOW_PAGE) discard;
+    }
     GlassSurfaceEvaluation surface = EvaluateGlassSurface();
     vec2 uv=gl_FragCoord.xy/max(ScreenParams.xy,vec2(1.0));
     vec3 ray=positionWS-cameraPosition.xyz;

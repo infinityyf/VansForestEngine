@@ -9,6 +9,8 @@
 
 namespace Vans
 {
+class VansReadFileLease;
+
 enum class VansIODomain
 {
     Unclassified,
@@ -51,6 +53,9 @@ public:
     static void Reset();
     static std::vector<VansIOEvent> Snapshot();
     static VansIOContext CurrentContext();
+    // 异步调用方可在提交时捕获上下文，取走终态时用同一上下文记录。
+    static void Record(const VansIOContext& context, VansIOOperation operation,
+        const std::filesystem::path& path, bool success);
 
 private:
     friend class VansScopedIOContext;
@@ -82,12 +87,20 @@ public:
     static bool ReadAllBytes(
         const std::filesystem::path& path,
         std::string& bytes,
-        std::string& error);
+        std::string& error,
+        std::uint64_t maxBytes = UINT64_MAX);
+    static bool ReadAllBytes(
+        const VansReadFileLease& file,
+        const std::filesystem::path& path,
+        std::string& bytes,
+        std::string& error,
+        std::uint64_t maxBytes = UINT64_MAX);
     static bool ReadByteRange(
+        const VansReadFileLease& file,
         const std::filesystem::path& path,
         std::uint64_t offset,
-        std::uint64_t size,
-        std::string& bytes,
+        void* destination,
+        std::size_t size,
         std::string& error);
     static bool StageWriteBytes(
         const std::filesystem::path& path,

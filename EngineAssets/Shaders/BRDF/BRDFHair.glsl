@@ -39,9 +39,26 @@ void PrepareHairScattering(inout HairData hair)
 float HairLogI0(float x)
 {
     if (x > 12.0) return x - 0.5*log(2.0*HAIR_PI*x) + log(1.0 + 1.0/(8.0*x));
-    float sum=1.0, term=1.0;
-    for(int k=1;k<=16;++k) { term *= x*x/(4.0*float(k*k)); sum+=term; }
-    return log(sum);
+    // The same degree-16 series, with coefficients 1/(k!)^2.
+    float s=x*x*0.25;
+    float series=2.28434035708e-27;
+    series=fma(series,s,5.84791131413e-25);
+    series=fma(series,s,1.31578004568e-22);
+    series=fma(series,s,2.57892888953e-20);
+    series=fma(series,s,4.35838982330e-18);
+    series=fma(series,s,6.27608134556e-16);
+    series=fma(series,s,7.59405842813e-14);
+    series=fma(series,s,7.59405842813e-12);
+    series=fma(series,s,6.15118732678e-10);
+    series=fma(series,s,3.93675988914e-8);
+    series=fma(series,s,1.92901234568e-6);
+    series=fma(series,s,6.94444444444e-5);
+    series=fma(series,s,1.73611111111e-3);
+    series=fma(series,s,2.77777777778e-2);
+    series=fma(series,s,2.50000000000e-1);
+    series=fma(series,s,1.00000000000e+0);
+    series=fma(series,s,1.00000000000e+0);
+    return log(series);
 }
 float HairM(float si,float ci,float so,float co,float variance)
 {

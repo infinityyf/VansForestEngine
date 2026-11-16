@@ -2,11 +2,13 @@
 #include <chrono>
 #include <cstdlib>
 #include "../EngineCore/RenderCore/GICore/VansGIProbeWork.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeQueue.h"
 #include "../EngineCore/RenderCore/GICore/VansGIFrameCost.h"
 #include "../EngineCore/RenderCore/GICore/VansGIMemoryPublication.h"
 #include "../EngineCore/RenderCore/GICore/VansGIFrameWorkPublication.h"
 #include "../EngineCore/Util/VansProfiler.h"
 #include <cstdio>
+#include <cstring>
 #include "../EngineCore/RenderCore/GICore/VansGILightingChangeTracker.h"
 #include "../EngineCore/RenderCore/GICore/VansSSGIHistory.h"
 #include "../EngineCore/RenderCore/GICore/VansGIReceiverVisibility.h"
@@ -33,6 +35,37 @@ namespace
 {
     using namespace VansGraphics;
     void Check(bool passed, const char* message) { if (!passed) throw std::runtime_error(message); }
+
+    void QueueEpochOwnership()
+    {
+        uint32_t serial=UINT32_MAX-1u;
+        Check(AdvanceGIProbeQueueSerial(serial)&&serial==UINT32_MAX,"GI queue lost its last valid serial");
+        GIProbeQueueFrame frame;frame.frame={serial,0,1,0};frame.regions[0].shape.x=1;
+        frame.supportViewGuard=glm::vec4(.001f,.002f,0,0);
+        frame.regions[0].work.w=100;frame.regions[0].spacing=glm::vec4(.5f);
+        std::vector<uint8_t> packet;std::string error;
+        Check(PackGIProbeQueueFrame(frame,{{0}},{},packet,error),"Last GI serial could not be packed");
+        const auto retained=packet;
+        const auto validGuard=frame.supportViewGuard;
+        for(glm::vec4 invalidGuard:{glm::vec4(-.001f,0,0,0),glm::vec4(0,std::numeric_limits<float>::infinity(),0,0),
+            glm::vec4(std::numeric_limits<float>::quiet_NaN(),0,0,0),glm::vec4(0,0,1,0)})
+        {
+            frame.supportViewGuard=invalidGuard;
+            Check(!PackGIProbeQueueFrame(frame,{{0}},{},packet,error) && packet==retained,
+                "Invalid support guard replaced a valid queue packet");
+        }
+        frame.supportViewGuard=validGuard;
+        Check(GIProbeQueueSerialExhausted(serial)&&!AdvanceGIProbeQueueSerial(serial)&&serial==UINT32_MAX,
+            "Exhausted GI serial wrapped and aliased old request stamps");
+        frame.frame.x=0;
+        Check(!PackGIProbeQueueFrame(frame,{{0}},{},packet,error)&&packet==retained,"Invalid zero serial replaced a valid packet");
+        serial=0;Check(AdvanceGIProbeQueueSerial(serial)&&serial==1,"A new resource epoch did not start at serial one");
+        frame.frame.x=serial;Check(PackGIProbeQueueFrame(frame,{{0}},{},packet,error),"New GI epoch could not be packed");
+        GIProbeQueueFrame decoded;std::memcpy(&decoded,packet.data(),sizeof(decoded));
+        Check(decoded.frame.x==1&&!GIProbeQueueSerialExhausted(serial) && decoded.supportViewGuard==frame.supportViewGuard,
+            "New epoch retained exhausted frame identity or lost its support view guard");
+        std::cout<<"[GIQueueEpoch] PASS: last valid frame, no wrap, atomic rejection and new-epoch packing\n";
+    }
 
     void MemoryPublicationOwnership()
     {
@@ -198,92 +231,57 @@ namespace
 
     void ScreenLightingHistoryOwnership()
     {
-        VansSSGIHistory cadence;
-        const std::array<float,8> expectedPhases{4,5,6,7,4,5,6,7};
-        for(float expected:expectedPhases)
-        {
-            Check(cadence.PrepareFrame(17,13,{}).lightingMaximum.w==expected,"SSGI representative phase did not cover four accepted frames");
-            cadence.ResolveRecordedFrame(true);
-        }
-        cadence.PrepareFrame(17,13,{});cadence.ResolveRecordedFrame(false);
-        const auto cancelledCadence=cadence.PrepareFrame(17,13,{});
-        Check(cancelledCadence.frameParams.x==0 && cancelledCadence.lightingMaximum.w==4,"Rejected SSGI phase did not invalidate history or changed sampling phase");
-        cadence.ResolveRecordedFrame(true);
-        Check(cadence.PrepareFrame(17,13,{}).lightingMaximum.w==5,"Rejected SSGI frame advanced the representative phase");
-        cadence.ResolveRecordedFrame(false);
-        cadence.Reset();
-        for(float expected:{4.f,5.f,6.f,7.f})
-        {
-            cadence.Invalidate();const auto current=cadence.PrepareFrame(17,13,{});
-            Check(current.frameParams.x==0 && current.lightingMaximum.w==expected,"Continuous camera cuts starved representative sampling");
-            cadence.ResolveRecordedFrame(true);
-        }
         VansSSGIHistory history;
-        Check(!history.HasHistory() && history.WriteIndex()==0, "New SSGI history must be unavailable");
         const auto first=history.PrepareFrame(0,0,{.01f,-.02f});
-        Check(first.screenSize==glm::vec4(1) && first.frameParams==glm::vec4(0,.01f,-.02f,0) && first.lightingMaximum.w==4, "SSGI parameter contract is invalid");
+        Check(first.frame.screenSize==glm::vec4(1) &&
+            first.frame.frameParams==glm::vec4(0,.01f,-.02f,0) &&
+            first.frame.lightingMaximum.w==4 && first.control==glm::uvec4(0),
+            "Initial SSGI frame inputs are invalid");
         bool rejected=false;
         try { history.PrepareFrame(1,1,{}); } catch(const std::logic_error&) { rejected=true; }
         Check(rejected,"An unresolved SSGI frame was silently replaced");
         history.ResolveRecordedFrame(true);
         history.ResolveRecordedFrame(false);
-        Check(history.HasHistory() && history.WriteIndex()==1,"Empty frame-start cancellation invalidated submitted history");
-        VansGILightingChanges change; change.local=VansGILightingBounds{{-1,-2,-3},{1,2,3}};
-        history.NotifyLighting(change,4); history.SetProbeLightingPending(true);
-        auto local=history.PrepareFrame(17,13,{});
-        Check(history.WriteIndex()==1 && local.frameParams.x==1 && local.frameParams.w==2 &&
-            local.lightingMinimum==glm::vec4(-5,-6,-7,1) && local.lightingMaximum==glm::vec4(5,6,7,5),
-            "Local light response discarded the surface history or lost its gather reach");
-        history.ResolveRecordedFrame(true);
-        change.local=VansGILightingBounds{{20,30,40},{21,31,41}}; history.NotifyLighting(change,0);
-        local=history.PrepareFrame(17,13,{});
-        Check(local.lightingMinimum==glm::vec4(-5,-6,-7,1) && local.lightingMaximum==glm::vec4(21,31,41,6),
-            "Unconsumed old and new light response bounds were not merged");
-        history.ResolveRecordedFrame(true);
-        change.global=true;
-        for(uint32_t i=0;i<100;++i)
-        {
-            const auto write=history.WriteIndex(); history.NotifyLighting(change,0);
-            const auto parameters=history.PrepareFrame(17,13,{});
-            Check(parameters.frameParams.x==1 && parameters.frameParams.w==1 && parameters.lightingMaximum.w==float(4u+((3u+i)&3u)) && (uint32_t(parameters.lightingMaximum.w)&1u)==write,"Continuous lighting disabled screen history or changed its accepted cache phase");
-            history.ResolveRecordedFrame(true);
-            Check(history.WriteIndex()==(write^1u),"Continuous lighting restarted the physical ping-pong");
-        }
-        const auto failedWrite=history.WriteIndex(); const auto failedPhase=history.PrepareFrame(17,13,{}).lightingMaximum.w; history.ResolveRecordedFrame(false);
-        Check(!history.HasHistory() && history.WriteIndex()==failedWrite,"Failed submission advanced or validated SSGI history");
-        auto recovery=history.PrepareFrame(17,13,{});
-        Check(recovery.frameParams.x==0 && recovery.frameParams.w==1 && recovery.lightingMaximum.w==failedPhase,"Failed submission consumed the light response request");
-        history.ResolveRecordedFrame(true);
-        history.SetProbeLightingPending(false);
-        for(uint32_t i=0;i<3;++i)
-        {
-            const auto parameters=history.PrepareFrame(17,13,{});
-            Check(parameters.frameParams.x==1 && parameters.frameParams.w==(i<2?1.0f:0.0f),
-                "Light response did not cover the last published probe and deferred radiance latency");
-            history.ResolveRecordedFrame(true);
-        }
-        const auto beforeCut=history.WriteIndex(); history.Invalidate();
-        Check(!history.HasHistory() && history.WriteIndex()==beforeCut,"Camera invalidation changed resource ownership");
-        history.PrepareFrame(17,13,{}); history.ResolveRecordedFrame(true);
-        const auto omittedWrite=history.WriteIndex(); history.ResolveRecordedFrame(true,true);
-        Check(!history.HasHistory() && history.WriteIndex()==omittedWrite,"An omitted SSGI pass paired old surfaces with new scene radiance");
-        history.Reset();
-        Check(history.WriteIndex()==0 && history.PrepareFrame(17,13,{}).frameParams==glm::vec4(0),"Scene reset retained SSGI state");
+        Check(history.HasHistory() && history.WriteIndex()==1,
+            "Empty frame-start cancellation invalidated submitted history");
+
+        VansGILightingChanges change;
+        change.local=VansGILightingBounds{{-1,-2,-3},{1,2,3}};
+        history.NotifyLighting(change,4);
+        change.local=VansGILightingBounds{{20,30,40},{21,31,41}};
+        history.NotifyLighting(change,0);
+        history.SetProbeLightingInput(true);
+        const auto local=history.PrepareFrame(17,13,{},2u);
+        Check(local.frame.frameParams.w==2 && local.frame.lightingMinimum==glm::vec4(-5,-6,-7,1) &&
+            local.frame.lightingMaximum==glm::vec4(21,31,41,5) &&
+            local.control==glm::uvec4(1,1,2,0),
+            "New local bounds, weight or accepted probe input identity were lost");
         history.ResolveRecordedFrame(false);
-        // 突变必须覆盖延迟输入，但不能在低预算 probe 追赶期间永久丢弃降噪。
-        VansSSGIHistory pulse; change.global=true; change.changeAmount=1.0f;
-        pulse.NotifyLighting(change,0); pulse.SetProbeLightingPending(true);
-        for(uint32_t i=0;i<4;++i)
+        const auto retry=history.PrepareFrame(17,13,{},2u);
+        Check(history.WriteIndex()==1 && retry.frame.frameParams.x==0 &&
+            retry.frame.lightingMinimum==local.frame.lightingMinimum &&
+            retry.frame.lightingMaximum==local.frame.lightingMaximum && retry.control==local.control,
+            "Rejected submission consumed input or advanced phase");
+        history.ResolveRecordedFrame(true);
+        history.SetProbeLightingInput(false);
+        const std::array<float,8> expectedPhases{6,7,4,5,6,7,4,5};
+        for(float expected:expectedPhases)
         {
-            change.changeAmount=.125f; pulse.NotifyLighting(change,0);
-            const auto parameters=pulse.PrepareFrame(17,13,{});
-            Check(parameters.lightingMinimum.w==(i<2?1.0f:.125f),"Abrupt response outlived its previous-radiance pulse");
-            pulse.ResolveRecordedFrame(true);
+            history.Invalidate();
+            const auto input=history.PrepareFrame(17,13,{},1u);
+            Check(input.frame.frameParams==glm::vec4(0) && input.frame.lightingMaximum.w==expected &&
+                input.control==glm::uvec4(0,1,1,0),
+                "Camera invalidation lost lighting history, repeated an event or starved sampling");
+            history.ResolveRecordedFrame(true);
         }
-        change.changeAmount=1.0f; pulse.NotifyLighting(change,0);
-        pulse.PrepareFrame(17,13,{}); pulse.ResolveRecordedFrame(false);
-        Check(pulse.PrepareFrame(17,13,{}).lightingMinimum.w==1.0f,"Failed submission consumed an unrendered lighting pulse");
-        pulse.ResolveRecordedFrame(true);
+        const auto omitted=history.WriteIndex();
+        history.ResolveRecordedFrame(true,true);
+        Check(!history.HasHistory() && history.WriteIndex()==omitted,
+            "An omitted SSGI pass advanced history");
+        history.Reset();
+        Check(history.WriteIndex()==0 && history.PrepareFrame(17,13,{}).control==glm::uvec4(0),
+            "Scene reset retained SSGI history inputs");
+        history.ResolveRecordedFrame(false);
     }
 
     void ReceiverGeometryOwnership()
@@ -473,6 +471,9 @@ namespace
         frame.skyLighting.radianceScale=1.001f; check(.125f,"Slow sky fade discarded accumulation");
         frame.skyLighting.radianceScale=0; check(1,"Sky-off retained old response");
         Check(!tracker.Update(frame).Any(),"Consumed response kept invalidating lighting");
+        frame.skyLighting.contentIdentity = 1;
+        check(1, "Replacing the sky resource at equal intensity failed to invalidate GI lighting");
+        Check(!tracker.Update(frame).Any(), "Published sky content dirtied GI more than once");
     }
 
     void LightingChangeOwnership()
@@ -631,6 +632,7 @@ namespace
 		api.BindSceneAuthoring(&authoring);
         struct Detach { Vans::EditorAPI::EngineAPIImpl& api; ~Detach() { api.BindSceneAuthoring(nullptr); api.BindRuntime(nullptr, nullptr); } } detach{api};
         VansGISettings initial;
+        Check(initial.mode == VansGIMode::ClipmapDDGI,"Missing GI mode changed existing project behavior");
         initial.regions.resize(2);
         initial.regions[0].size = {13.2f, 8.1f, 6.7f}; initial.regions[0].probeSpacing = 1.25f;
         initial.regions[0].center = {-7,-11,3}; initial.regions[0].overrideGridDimensions = false;
@@ -667,7 +669,9 @@ namespace
             ~Cleanup() { std::error_code error; std::filesystem::remove(directory / "Scene.json", error); std::filesystem::remove(directory, error); }
         } cleanup{directory};
         const auto path = directory / "Scene.json";
-        auto fixture = nlohmann::json::parse(R"({"schemaVersion":2,"sceneGuid":"677b6e10-e731-4a26-b3a7-f15a42cd972b","name":"GI config contract","settings":{"reflectionProbes":{"placement":{"enabled":false},"probes":[]}},"entities":[]})");
+        auto fixture = nlohmann::json::parse(R"({"schemaVersion":2,"sceneGuid":"677b6e10-e731-4a26-b3a7-f15a42cd972b","name":"GI config contract","settings":{},"entities":[]})");
+        const auto reflectionSettings = Vans::EncodeSerializedValueJson<nlohmann::json>(reflectionBefore);
+        fixture["settings"]["reflectionProbes"] = reflectionSettings;
         fixture["settings"]["environment"] = Vans::EncodeSerializedValueJson<nlohmann::json>(environment);
         { std::ofstream output(path); output << fixture.dump(); }
         auto document = Vans::VansSceneDocumentLoader::Load(path);
@@ -679,6 +683,11 @@ namespace
         {
             const auto fingerprint = Vans::VansSceneDocumentLoader::Fingerprint(path);
             auto settings = api.GetGISettings();
+            settings.mode = enabled ? VansGIMode::FixedWorldDDGI : VansGIMode::ClipmapDDGI;
+            settings.fixedWorld.minProbeSpacing = 0.5f;
+            settings.fixedWorld.levelCount = enabled ? 3u : 4u;
+            settings.fixedWorld.residentPoolMiB = 384;
+            settings.fixedWorld.skyTraceMaxDistance = enabled ? 2048.0f : 0.0f;
             Check(settings.maximumAmbientSkyCellUpdatesPerFrame == GIAmbientSkyCacheSettings::MaxCellUpdatesPerFrame,
                 "Editor sky budget capacity diverged from the GI owner");
             settings.ambientSkyCache = {true, 6.0f, enabled ? 43u : 1u};
@@ -696,6 +705,9 @@ namespace
             Check(api.ApplyGISettings(settings), "GI authoring settings Apply failed");
 			Check(authoring.Take().empty(), "Apply GI implicitly staged a scene write");
             const auto& applied = scene->GetGISettings();
+            Check(applied.mode == settings.mode,"GI mode did not reach the existing native owner");
+            Check(applied.fixedWorld.skyTraceMaxDistance == settings.fixedWorld.skyTraceMaxDistance,
+                "Sky trace limit did not reach native settings");
             Check(applied.ambientSkyCache.cellUpdatesPerFrame == settings.ambientSkyCache.cellUpdatesPerFrame &&
                 applied.ambientSkyCache.enabled && applied.ambientSkyCache.gridSpacing == 6.0f,
                 "Sky cell budget did not reach native settings");
@@ -730,13 +742,17 @@ namespace
                 json["settings"]["globalIllumination"]["regions"][1]["mode"] == "uniform",
                 "Per-region placement was not saved as the only mode authority");
             Check(!json.contains("globalIllumination") && !json.contains("reflectionProbes")
-                && json["settings"]["reflectionProbes"]["placement"]["enabled"] == false, "GI save changed reflection settings or wrote a parallel root block");
+                && json["settings"]["reflectionProbes"] == reflectionSettings, "GI save changed reflection settings or wrote a parallel root block");
             Vans::VansSceneRenderSettingsConfig config; std::string error;
             if (!Vans::VansSceneRenderSettingsConfigReader::Read(Vans::DecodeSerializedValueJson(json["settings"]), config, error))
                 throw std::runtime_error("GI saved settings failed production decode: " + error);
             Check(config.globalIllumination.has_value(), "GI saved settings missing after production decode");
             const auto& decoded = *config.globalIllumination;
-            for (int invalid = 0; invalid < 17; ++invalid)
+            Check(decoded.mode == VansGIModeName(settings.mode),"GI initialization mode did not round trip");
+            Check(decoded.fixedWorldMinProbeSpacing == .5f && decoded.fixedWorldLevelCount == settings.fixedWorld.levelCount &&
+                decoded.fixedWorldResidentPoolMiB == 384 && decoded.fixedWorldSkyTraceMaxDistance == settings.fixedWorld.skyTraceMaxDistance,
+                "Fixed-world settings did not round trip");
+            for (int invalid = 0; invalid < 21; ++invalid)
             {
                 auto rejected = json["settings"];
                 auto& gi = rejected["globalIllumination"];
@@ -757,6 +773,10 @@ namespace
                 if (invalid == 14) gi["ambientSkyCache"]["cellUpdatesPerFrame"] = 1.5;
                 if (invalid == 15) gi["ambientSkyCache"]["cellUpdatesPerFrame"] = uint64_t(UINT32_MAX) + 1;
                 if (invalid == 16) gi["placement"]["maxProbeCount"] = 65536;
+                if (invalid == 17) gi["mode"] = "unknown";
+                if (invalid == 18) gi["mode"] = 1;
+                if (invalid == 19) gi["fixedWorld"]["skyTraceMaxDistance"] = -1;
+                if (invalid == 20) gi["fixedWorld"]["skyTraceMaxDistance"] = "invalid";
                 Vans::VansSceneRenderSettingsConfig rejectedConfig;
                 Check(!Vans::VansSceneRenderSettingsConfigReader::Read(Vans::DecodeSerializedValueJson(rejected), rejectedConfig, error) && !error.empty(),
                     "Invalid or obsolete GI placement config was silently accepted");
@@ -795,6 +815,7 @@ bool TestGIProbeWorkContract(const Vans::VansSerializedValue& environment)
     try
     {
         FrameCostOwnership();
+        QueueEpochOwnership();
         MemoryPublicationOwnership();
         WorkPublicationOwnership();
         TextureLightingContentOwnership(); TextureRadianceMeasurement(); ScreenLightingHistoryOwnership(); ReceiverGeometryOwnership(); LightingResponseMagnitude(); LightingChangeOwnership(); TracePolicyOwnership(); AmbientSkyBudgetOwnership(); ConfigurationOwnership(environment);

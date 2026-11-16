@@ -12,6 +12,14 @@
 namespace Vans
 {
 	class VansAssetObjectRepository;
+	struct VansMaterialAuthoringAsset;
+	struct VansPcgResourcePlan;
+
+	struct VansSceneMaterialPlanCandidate
+	{
+		VansAssetGuid guid;
+		const VansMaterialAuthoringAsset& material;
+	};
 
 	struct VansSceneAssetDependencyBuildResult
 	{
@@ -20,6 +28,7 @@ namespace Vans
 		std::unordered_set<std::string> requiredModels;
 		std::unordered_set<std::string> requiredMaterials;
 		std::unordered_set<std::string> requiredTextures;
+		std::unordered_set<std::string> vegetationTextureGuids;
 		std::unordered_set<std::string> requiredShaders;
 		std::unordered_set<std::string> requiredSkinProfiles;
 		std::unordered_set<std::string> requiredAssets;
@@ -41,6 +50,9 @@ namespace Vans
 			const std::unordered_map<std::string, std::string>& runtimeAssetBindings,
 			const VansAssetObjectRepository& objectRepository,
 			VansAssetDatabase* builtInAssetDatabase = nullptr,
-			const std::vector<VansAssetGuid>& projectRenderPasses = {});
+			const std::vector<VansAssetGuid>& projectRenderPasses = {},
+			VansTextureStreamingMode streamingMode = VansTextureStreamingMode::Disabled,
+			const VansSceneMaterialPlanCandidate* materialCandidate = nullptr,
+			const VansPcgResourcePlan* vegetationResources = nullptr);
 	};
 }

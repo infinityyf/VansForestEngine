@@ -383,14 +383,29 @@ void VansGraphics::VansDrawSubmission::Record(
 	VansVKCommandBuffer& commandBuffer,
 	const VansDrawSubmissionList& submission,
 	std::size_t batchBegin,
-	std::size_t batchEnd)
+	std::size_t batchEnd, const VansDrawBatchObserver* observer)
 {
-    RecordBatches(commandBuffer,submission,submission.batches,batchBegin,batchEnd);
+    RecordBatches(commandBuffer,submission,submission.batches,batchBegin,batchEnd,observer);
 }
 
-void VansGraphics::VansDrawSubmission::RecordBatches(VansVKCommandBuffer& commandBuffer,
+
+bool VansGraphics::VansDrawSubmission::IsBatchRecordable(
+    const VansDrawSubmissionList& submission, const VansDrawBatch& batch)
+{
+    if (batch.packetIndex >= submission.packets.size()) return false;
+    const VansDrawPacket& packet = submission.packets[batch.packetIndex];
+    if (packet.pipeline == VK_NULL_HANDLE || packet.pipelineLayout == VK_NULL_HANDLE ||
+        packet.descriptorSets.empty() ||
+        packet.geometry.vertexBuffer == VK_NULL_HANDLE ||
+        packet.geometry.indexBuffer == VK_NULL_HANDLE)
+        return false;
+    return true;
+}
+
+template<bool Observe>
+void VansGraphics::VansDrawSubmission::RecordBatchesImpl(VansVKCommandBuffer& commandBuffer,
     const VansDrawSubmissionList& submission,const std::vector<VansDrawBatch>& batches,
-    std::size_t batchBegin,std::size_t batchEnd)
+    std::size_t batchBegin,std::size_t batchEnd,const VansDrawBatchObserver* observer)
 {
 #ifdef _DEBUG
 	assert(g_CurrentFramePhase == VansFramePhase::GPURecord ||
@@ -406,13 +421,9 @@ void VansGraphics::VansDrawSubmission::RecordBatches(VansVKCommandBuffer& comman
 	for (std::size_t batchIndex = batchBegin; batchIndex < clampedEnd; ++batchIndex)
 	{
 		const VansDrawBatch& batch = batches[batchIndex];
-		if (batch.packetIndex >= submission.packets.size()) continue;
+		if (!IsBatchRecordable(submission, batch)) continue;
 		const VansDrawPacket& packet = submission.packets[batch.packetIndex];
-		if (packet.pipeline == VK_NULL_HANDLE || packet.pipelineLayout == VK_NULL_HANDLE ||
-			packet.descriptorSets.empty() ||
-			packet.geometry.vertexBuffer == VK_NULL_HANDLE ||
-			packet.geometry.indexBuffer == VK_NULL_HANDLE)
-			continue;
+        if constexpr (Observe) observer->beforeBatch(observer->context, batchIndex);
 		if(boundVertex!=packet.geometry.vertexBuffer || boundVertexOffset!=packet.geometry.vertexOffset)
 		{
 			commandBuffer.BindVertexBuffers(0, 1, &packet.geometry.vertexBuffer, &packet.geometry.vertexOffset);
@@ -440,4 +451,15 @@ void VansGraphics::VansDrawSubmission::RecordBatches(VansVKCommandBuffer& comman
 			packet.geometry.vertexBase,
 			batch.firstInstance);
 	}
+}
+
+
+void VansGraphics::VansDrawSubmission::RecordBatches(VansVKCommandBuffer& commandBuffer,
+    const VansDrawSubmissionList& submission,const std::vector<VansDrawBatch>& batches,
+    std::size_t batchBegin,std::size_t batchEnd,const VansDrawBatchObserver* observer)
+{
+    if (observer && observer->beforeBatch)
+        RecordBatchesImpl<true>(commandBuffer,submission,batches,batchBegin,batchEnd,observer);
+    else
+        RecordBatchesImpl<false>(commandBuffer,submission,batches,batchBegin,batchEnd,nullptr);
 }

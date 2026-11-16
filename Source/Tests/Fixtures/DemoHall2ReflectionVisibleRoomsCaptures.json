@@ -1,0 +1,12 @@
+{
+  "mode": "preview",
+  "giMode": "fixedWorldDDGI",
+  "endAfterAcceptedFrames": 13000,
+  "events": [],
+  "captures": [
+    {"afterAcceptedFrames": 420, "display": true, "giViews": true},
+    {"afterAcceptedFrames": 1090, "display": true, "giViews": true},
+    {"afterAcceptedFrames": 1760, "display": true, "giViews": true},
+    {"afterAcceptedFrames": 2430, "display": true, "giViews": true}
+  ]
+}

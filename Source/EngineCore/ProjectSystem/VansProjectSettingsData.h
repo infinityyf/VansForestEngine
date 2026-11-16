@@ -13,6 +13,7 @@ namespace Vans
 		VansProjectCommandRecordingSettings commandRecordingSettings;
 		VansProjectRenderOutputSettings renderOutputSettings;
 		std::vector<VansAssetGuid> projectRenderPasses;
+		VansTextureStreamingMode textureStreaming = VansTextureStreamingMode::Disabled;
 		VansProjectAtmosphereQualitySettings atmosphereQualitySettings;
 		VansProjectNearMediaQualitySettings nearMediaQualitySettings;
 		VansProjectCloudShadowQualitySettings cloudShadowQualitySettings;

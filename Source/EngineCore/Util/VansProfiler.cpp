@@ -91,6 +91,11 @@ namespace
             }
         }
 
+        ~VansPresentIntervalCapture()
+        {
+            if(m_Count && m_Output.is_open() && m_Output.good())Flush();
+        }
+
         void Record()
         {
             if (!m_Output.is_open() || !m_Output.good()) return;
@@ -103,10 +108,16 @@ namespace
             m_Intervals[m_Count++] = now - m_LastNs;
             m_LastNs = now;
             if (m_Count != m_Intervals.size()) return;
+            Flush();
+        }
+
+    private:
+        void Flush()
+        {
             m_Output << "{\"event\":\"intervals\",\"chunk\":" << m_Chunk++
-                << ",\"startNs\":" << m_ChunkStartNs << ",\"endNs\":" << now
+                << ",\"startNs\":" << m_ChunkStartNs << ",\"endNs\":" << m_LastNs
                 << ",\"intervalsNs\":[";
-            for (size_t index = 0; index < m_Intervals.size(); ++index)
+            for (size_t index = 0; index < m_Count; ++index)
             {
                 if (index != 0) m_Output << ',';
                 m_Output << m_Intervals[index];
@@ -116,7 +127,7 @@ namespace
             if (!m_Output.good())
                 std::fputs("[ERROR] [PresentTiming] Interval output write failed.\n", stderr);
             m_Count = 0;
-            m_ChunkStartNs = now;
+            m_ChunkStartNs = m_LastNs;
         }
 
     private:
@@ -281,6 +292,22 @@ uint64_t Vans::VansCpuProfiler::GetFrameCaptureId(uint64_t frameIndex)
 {
     std::lock_guard<std::mutex> lock(m_FrameMutex);
     const auto* frame = FindFrame(frameIndex); return frame ? frame->info.captureId : 0;
+}
+
+void Vans::VansCpuProfiler::RecordInputBackendSerial(uint64_t frameIndex, uint64_t serial)
+{
+    std::lock_guard<std::mutex> lock(m_FrameMutex);
+    if (auto* frame = FindFrame(frameIndex))
+    {
+        auto& info = frame->info;
+        if (info.inputBackendAvailable && info.inputBackendSerial != serial)
+            info.inputBackendConflict = true;
+        else
+        {
+            info.inputBackendSerial = serial;
+            info.inputBackendAvailable = true;
+        }
+    }
 }
 
 void Vans::VansCpuProfiler::BindCurrentThreadToFrame(uint64_t frameIndex)
@@ -677,6 +704,25 @@ void Vans::VansProfiler::RecordPresentQueued()
     VansCpuProfiler::Get().RecordPresentQueued();
 }
 
+void Vans::VansProfiler::ConfigureInputWindow(const VansProfileInputWindow& options)
+{
+    m_InputWindow = options;
+    m_InputWindowEnabled.store(options.enabled, std::memory_order_release);
+}
+
+void Vans::VansProfiler::RecordSubmittedInput(const VansProfileSubmittedInput& input)
+{
+    if (!m_InputWindowEnabled.load(std::memory_order_acquire)) return;
+    m_StableCapture.RecordSubmittedInput(input); // 主线程采集 owner。
+}
+
+void Vans::VansProfiler::RecordInputBackendSerial(uint64_t serial)
+{
+    if (!m_InputWindowEnabled.load(std::memory_order_acquire)) return;
+    auto& cpu = VansCpuProfiler::Get();
+    cpu.RecordInputBackendSerial(cpu.GetBoundFrameIndex(), serial);
+}
+
 void Vans::VansProfiler::SubmitGpuFrame(const VansGpuResolvedFrame& frame)
 {
     if (frame.frameIndex == INVALID_FRAME_INDEX) return;
@@ -851,7 +897,11 @@ void Vans::VansProfiler::BuildWindowSnapshot(double beginUs, double endUs, Profi
     BuildTrackEventRanges(output);
 }
 
-void Vans::VansProfiler::StartStableCapture(const VansProfileCapture::Settings& settings) { m_StableCapture.Start(settings, m_NextFrameIndex); }
+void Vans::VansProfiler::StartStableCapture(const VansProfileCapture::Settings& settings)
+{
+    m_StableCapture.Start(settings, m_NextFrameIndex);
+    if (m_InputWindow.enabled) m_StableCapture.ConfigureInputWindow(m_InputWindow);
+}
 void Vans::VansProfiler::CancelStableCapture() { m_StableCapture.Cancel(); }
 
 void Vans::VansProfiler::ProcessCompletedFrames()
@@ -1022,6 +1072,7 @@ void Vans::VansProfileCapture::Start(const Settings& settings, uint64_t firstFra
     *this = VansProfileCapture{};
     if (settings.windowFrames < 2 || settings.stableWindows < 2 || settings.measurementFrames < 2
         || !std::isfinite(settings.minimumWindowSeconds) || settings.minimumWindowSeconds < 0.0
+        || !std::isfinite(settings.minimumMeasurementSeconds) || settings.minimumMeasurementSeconds < 0.0
         || !std::isfinite(settings.relativeDrift) || settings.relativeDrift < 0.0
         || !std::isfinite(settings.maximumP95Spread) || settings.maximumP95Spread < 0.0
         || !std::isfinite(settings.maximumSpikeRatio) || settings.maximumSpikeRatio < 1.0)
@@ -1058,6 +1109,9 @@ void Vans::VansProfileCapture::Restart()
     m_Samples.clear();
     m_GpuScopes.clear();
     m_CpuScopes.clear();
+    m_PendingInputs.clear(); m_InputRows.clear();
+    for (auto& frame : m_InputFrames) frame.reset();
+    m_InputRecordConflict = false;
     m_BaselineCpu = {};
     m_BaselineGpu = {};
 }
@@ -1075,6 +1129,62 @@ bool Vans::VansProfileCapture::WindowStable(const Statistics& cpu, const Statist
                 && std::abs(value.p95 - baseline.p95) <= baseline.p95 * m_Settings.relativeDrift);
     };
     return stable(cpu, m_BaselineCpu) && stable(gpu, m_BaselineGpu);
+}
+
+void Vans::VansProfileCapture::ConfigureInputWindow(const VansProfileInputWindow& options)
+{
+    m_InputWindow = options;
+}
+
+void Vans::VansProfileCapture::RecordSubmittedInput(const VansProfileSubmittedInput& input)
+{
+    if (!m_Active || !m_InputWindow.enabled || m_Phase == Phase::Complete) return;
+    if (input.profilerFrameIndex == UINT64_MAX || m_PendingInputs.size() >= 1024)
+    { m_InputRecordConflict = true; return; }
+    if (!m_PendingInputs.emplace(input.profilerFrameIndex, input).second)
+        m_InputRecordConflict = true;
+}
+
+void Vans::VansProfileCapture::CollectInputWindow(const ProfileFrame& frame)
+{
+    InputWindowRow row;
+    const auto found = m_PendingInputs.find(frame.frameIndex);
+    if (found != m_PendingInputs.end())
+    {
+        row.available = true; row.input = found->second; m_PendingInputs.erase(found);
+        row.backendSerial = frame.inputBackendSerial;
+        row.backendAvailable = frame.inputBackendAvailable; row.backendConflict = frame.inputBackendConflict;
+        row.frameStartNs = frame.frameStartNs; row.frameEndNs = frame.frameEndNs;
+        row.valid = row.input.profilerFrameIndex == frame.frameIndex &&
+            row.input.captureId == frame.captureId && row.input.poseMatched &&
+            std::isfinite(row.input.rawSeconds) && row.input.rawSeconds >= 0.0 &&
+            row.input.evaluatedAtHostNs >= frame.frameStartNs && frame.frameStartNs > 0 &&
+            row.input.evaluatedAtHostNs <= frame.frameEndNs &&
+            row.input.evaluatedAtHostNs <= frame.presentQueuedNs &&
+            (row.input.phase != VansProfileInputPhase::Measuring || row.input.epoch != 0) &&
+            frame.inputBackendAvailable &&
+            !frame.inputBackendConflict && frame.gpuTimelineComparable && frame.cpuGpuTimelineCorrelated && frame.presentCount == 1 && frame.presentQueuedNs > 0;
+        if (!row.valid) row.issue = "submitted-input/capture/pose/backend/present identity invalid";
+    }
+    else row.issue = "no actual submitted input for this profiler sample";
+    const size_t sampleIndex = m_Samples.size() - 1;
+    m_InputRows.push_back(row);
+    if (!row.valid || row.input.phase != VansProfileInputPhase::Measuring ||
+        row.input.rawSeconds < m_InputWindow.beginSeconds ||
+        row.input.rawSeconds >= m_InputWindow.endSeconds) return;
+    for (size_t index = 0; index < m_InputFrames.size(); ++index)
+    {
+        const double target = m_InputWindow.beginSeconds +
+            (m_InputWindow.endSeconds - m_InputWindow.beginSeconds) * double(index + 1) / 4.0;
+        if (!m_InputFrames[index] && row.input.rawSeconds >= target)
+        {
+            // 持有 Observe 现场投影及 CPU 开放 scope 标志，
+            // 不在稍后从可能已淘汰的 trace 重建。
+            m_InputFrames[index] = std::make_unique<ProfileFrame>(frame);
+            m_InputFrameSamples[index] = sampleIndex;
+            break; // 三个代表帧来自不同真实样本。
+        }
+    }
 }
 
 void Vans::VansProfileCapture::CollectGpuScopes(const ProfileFrame& frame)
@@ -1200,11 +1310,15 @@ void Vans::VansProfileCapture::Observe(const ProfileFrame& frame, double nowSeco
     {
         CollectGpuScopes(frame);
         CollectCpuScopes(frame);
+        if (m_InputWindow.enabled) CollectInputWindow(frame);
     }
+    else if (m_InputWindow.enabled) m_PendingInputs.erase(frame.frameIndex);
     const uint32_t requiredFrames = m_Phase == Phase::Measuring
         ? m_Settings.measurementFrames : m_Settings.windowFrames;
+    const double minimumSeconds=m_Phase==Phase::Measuring?
+        std::max(m_Settings.minimumWindowSeconds,m_Settings.minimumMeasurementSeconds):m_Settings.minimumWindowSeconds;
     if (batch.size() < requiredFrames
-        || nowSeconds - batch.front().observedSeconds < m_Settings.minimumWindowSeconds)
+        || nowSeconds - batch.front().observedSeconds < minimumSeconds)
         return;
     std::vector<double> cpu, gpu;
     cpu.reserve(batch.size());
@@ -1216,7 +1330,7 @@ void Vans::VansProfileCapture::Observe(const ProfileFrame& frame, double nowSeco
     }
     const Statistics cpuStats = Summarize(std::move(cpu));
     const Statistics gpuStats = Summarize(std::move(gpu));
-    if (!WindowStable(cpuStats, gpuStats))
+    if ((m_Phase!=Phase::Measuring || m_Settings.requireStableMeasurement) && !WindowStable(cpuStats, gpuStats))
     {
         ++m_RejectedWindows;
         Restart();
@@ -1334,6 +1448,7 @@ void VansCpuProfiler::DrainTrace(std::vector<ProfileEvent>& events, std::vector<
 { events.clear(); tracks.clear(); gaps.clear(); }
 uint64_t VansCpuProfiler::GetBoundFrameIndex() const { return INVALID_FRAME_INDEX; }
 uint64_t VansCpuProfiler::GetFrameCaptureId(uint64_t) { return 0; }
+void VansCpuProfiler::RecordInputBackendSerial(uint64_t, uint64_t) {}
 uint64_t VansCpuProfiler::GetFlowId() const { return 0; }
 uint64_t VansCpuProfiler::GetGroupFlowId() const { return 0; }
 void VansCpuProfiler::BindTraceContext(uint64_t, uint64_t, uint64_t) {}
@@ -1360,6 +1475,9 @@ uint64_t VansProfiler::GetActiveFrameIndex() const { return INVALID_FRAME_INDEX;
 void VansProfiler::BeginRenderFrame(uint64_t) {}
 void VansProfiler::EndRenderFrame(uint64_t, bool) {}
 void VansProfiler::RecordPresentQueued() {}
+void VansProfiler::ConfigureInputWindow(const VansProfileInputWindow&) {}
+void VansProfiler::RecordSubmittedInput(const VansProfileSubmittedInput&) {}
+void VansProfiler::RecordInputBackendSerial(uint64_t) {}
 void VansProfiler::SubmitGpuFrame(const VansGpuResolvedFrame&) {}
 void VansProfiler::SetCaptureEnabled(bool) {}
 bool VansProfiler::IsCaptureEnabled() const { return false; }
@@ -1376,6 +1494,8 @@ void VansProfileCapture::Start(const Settings&, uint64_t) {}
 void VansProfileCapture::Cancel() {}
 void VansProfileCapture::BreakContinuity(uint64_t) {}
 void VansProfileCapture::Observe(const ProfileFrame&, double) {}
+void VansProfileCapture::ConfigureInputWindow(const VansProfileInputWindow&) {}
+void VansProfileCapture::RecordSubmittedInput(const VansProfileSubmittedInput&) {}
 VansProfileCapture::Statistics VansProfileCapture::Summarize(std::vector<double>) { return {}; }
 VansProfilerFrameScope::VansProfilerFrameScope(bool) {}
 VansProfilerFrameScope::~VansProfilerFrameScope() = default;

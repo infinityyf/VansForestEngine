@@ -2,23 +2,21 @@
 
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/VansAssetMeta.h"
+#include "../../AssetCore/VansAssetReference.h"
+#include "../../AssetCore/VansMaterialAuthoringAsset.h"
+#include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../../AssetCore/VansAssetObjectRepository.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../RenderCore/VansMaterial.h"
 #include "../../RenderCore/VansGraphicsDevice.h"
-#include "../../RenderCore/VansRenderNode.h"
-#include "../../RenderCore/VansRenderSystem.h"
 #include "../../RenderCore/VansRenderThreadTransaction.h"
 #include "../../RenderCore/VansScene.h"
 #include "../../RenderCore/SceneBuild/VansSceneProjectResourceBuilder.h"
-#include "../../RenderCore/VulkanCore/VansVKDescriptorManager.h"
-#include "../../SceneCore/VansSceneAssetDependencyBuilder.h"
 #include "../../RuntimeCore/VansThreadContract.h"
 #include "../../Util/VansLog.h"
 
 #include <algorithm>
 #include <cctype>
-#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <variant>
@@ -27,40 +25,7 @@ namespace VansGraphics
 {
 namespace
 {
-struct MaterialOverrideBatchState final
-{
-	VansScene* scene = nullptr;
-	std::vector<Vans::EditorAPI::RuntimeRendererMaterialOverrideEdit> edits;
-	bool anyApplied = false;
-	bool anyFailed = false;
-};
-
-class MaterialOverrideBatchTransaction final : public IVansRenderThreadTransaction
-{
-public:
-	explicit MaterialOverrideBatchTransaction(std::shared_ptr<MaterialOverrideBatchState> state)
-		: m_State(std::move(state))
-	{
-	}
-
-	bool Execute(VansGraphicsDevice& backend) override
-	{
-		VANS_ASSERT_RENDER_THREAD();
-		if (!m_State || !m_State->scene || !backend.WaitForIdle())
-			return false;
-		VansMaterialLiveEditService liveEdit;
-		for (const Vans::EditorAPI::RuntimeRendererMaterialOverrideEdit& edit : m_State->edits)
-		{
-			const bool itemApplied = liveEdit.ApplyRendererMaterialOverride(m_State->scene, edit);
-			m_State->anyApplied |= itemApplied;
-			m_State->anyFailed |= !itemApplied;
-		}
-		return !m_State->anyFailed;
-	}
-
-private:
-	std::shared_ptr<MaterialOverrideBatchState> m_State;
-};
+using FixedTextureAccess = VansSceneProjectResourceBuilder::FixedTextureAccess;
 
 VansMaterialParameterValue ToMaterialParameterValue(const Vans::EditorAPI::PropertyValue& value)
 {
@@ -91,16 +56,6 @@ std::string NormalizeSlotName(std::string value)
 	return value;
 }
 
-bool IsSRGBTextureSlot(const std::string& slot)
-{
-	return slot == "basecolor" ||
-		slot == "base_color" ||
-		slot == "albedo" ||
-		slot == "diffuse" ||
-		slot == "color" ||
-		slot == "emissive";
-}
-
 const char* DefaultTextureForSlot(const std::string& slot)
 {
 	if (slot == "normal")
@@ -119,27 +74,6 @@ const char* DefaultTextureForSlot(const std::string& slot)
 		slot == "ambient_occlusion")
 		return "defaultAo";
 	return "defaultAlbedo";
-}
-
-VansTexture* ResolveTextureGuid(VansScene& scene, const std::string& textureGuid, const std::string& slot)
-{
-	if (textureGuid.empty())
-		return scene.ResolveTextureAssetOrDefault(nullptr, DefaultTextureForSlot(slot));
-
-	Vans::VansAssetGuid guid;
-	if (!Vans::VansAssetGuid::TryParse(textureGuid, guid))
-		return scene.ResolveTextureAssetOrDefault(nullptr, DefaultTextureForSlot(slot));
-
-	auto* database = Vans::VansProjectManager::Get().GetAssetDatabase();
-	const auto record = database ? database->Find(guid) : std::nullopt;
-	if (!record || record->type != Vans::VansAssetType::Texture ||
-		record->state == Vans::VansAssetState::Missing)
-	{
-		return scene.ResolveTextureAssetOrDefault(nullptr, DefaultTextureForSlot(slot));
-	}
-
-	VansTexture* texture = scene.FindOrLoadTexture(record->sourcePath.string(), IsSRGBTextureSlot(slot));
-	return scene.ResolveTextureAssetOrDefault(texture, DefaultTextureForSlot(slot));
 }
 
 VansMaterial* FindRuntimeMaterial(VansScene& scene, const std::string& materialName)
@@ -209,23 +143,30 @@ int StandardBindlessSlotIndexForMaterial(VansMaterial& material, const std::stri
 	return -1;
 }
 
-bool SetMaterialTexturePointer(VansMaterial& material, const std::string& slot, VansTexture* texture)
+struct TextureBindingWrites
 {
-	if (!texture)
-		return false;
+    std::vector<std::pair<VansTexture**, VansTexture*>> pointers;
+    std::vector<std::pair<std::string*, std::string>> names;
+    std::vector<std::pair<std::size_t, VansTexture*>> bindless;
 
+    void Set(VansTexture*& target, VansTexture* texture) { pointers.emplace_back(&target, texture); }
+};
+
+bool StageMaterialTexturePointer(VansMaterial& material, const std::string& slot, VansTexture* texture,
+    TextureBindingWrites& writes)
+{
 	if (auto* pbr = dynamic_cast<VansPBRMaterial*>(&material))
 	{
 		if (slot == "basecolor" || slot == "base_color" || slot == "albedo" || slot == "diffuse" || slot == "color")
-			pbr->m_BaseColorTexture = texture;
+			writes.Set(pbr->m_BaseColorTexture, texture);
 		else if (slot == "normal")
-			pbr->m_NormalTexture = texture;
+			writes.Set(pbr->m_NormalTexture, texture);
 		else if (slot == "metal" || slot == "metallic")
-			pbr->m_MetalTexture = texture;
+			writes.Set(pbr->m_MetalTexture, texture);
 		else if (slot == "roughness")
-			pbr->m_RoughnessTexture = texture;
+			writes.Set(pbr->m_RoughnessTexture, texture);
 		else if (slot == "ao" || slot == "occlusion")
-			pbr->m_AoTexture = texture;
+			writes.Set(pbr->m_AoTexture, texture);
 		else
 			return false;
 		return true;
@@ -235,20 +176,20 @@ bool SetMaterialTexturePointer(VansMaterial& material, const std::string& slot, 
 		if (material.m_MaterialType == VansMaterialType::VAN_EMISSIVE)
 		{
 			if (slot == "emissive" || slot == "basecolor" || slot == "albedo" || slot == "diffuse" || slot == "color")
-				emissive->m_EmissiveTexture = texture;
+				writes.Set(emissive->m_EmissiveTexture, texture);
 			else
 				return false;
 		}
 		else if (slot == "basecolor" || slot == "albedo" || slot == "diffuse" || slot == "color")
-			emissive->m_BaseColorTexture = texture;
+			writes.Set(emissive->m_BaseColorTexture, texture);
 		else if (slot == "normal")
-			emissive->m_NormalTexture = texture;
+			writes.Set(emissive->m_NormalTexture, texture);
 		else if (slot == "metal" || slot == "metallic")
-			emissive->m_MetalTexture = texture;
+			writes.Set(emissive->m_MetalTexture, texture);
 		else if (slot == "roughness")
-			emissive->m_RoughnessTexture = texture;
+			writes.Set(emissive->m_RoughnessTexture, texture);
 		else if (slot == "emissive" || slot == "mask")
-			emissive->m_EmissiveTexture = texture;
+			writes.Set(emissive->m_EmissiveTexture, texture);
 		else
 			return false;
 		return true;
@@ -256,17 +197,17 @@ bool SetMaterialTexturePointer(VansMaterial& material, const std::string& slot, 
 	if (auto* skin = dynamic_cast<VansSkinMaterial*>(&material))
 	{
 		if (slot == "basecolor" || slot == "albedo" || slot == "diffuse")
-			skin->m_BaseColorTexture = texture;
+			writes.Set(skin->m_BaseColorTexture, texture);
 		else if (slot == "normal")
-			skin->m_NormalTexture = texture;
+			writes.Set(skin->m_NormalTexture, texture);
 		else if (slot == "roughness")
-			skin->m_RoughnessTexture = texture;
+			writes.Set(skin->m_RoughnessTexture, texture);
 		else if (slot == "cavity" || slot == "specular" || slot == "ao" || slot == "occlusion")
-			skin->m_CavityTexture = texture;
+			writes.Set(skin->m_CavityTexture, texture);
 		else if (slot == "scatter_mask" || slot == "scattermask" || slot == "sss_mask" || slot == "sssmask" || slot == "subsurface_mask")
-			skin->m_ScatterMaskTexture = texture;
+			writes.Set(skin->m_ScatterMaskTexture, texture);
 		else if (slot == "thickness" || slot == "transmission" || slot == "thinness")
-			skin->m_ThicknessTexture = texture;
+			writes.Set(skin->m_ThicknessTexture, texture);
 		else
 			return false;
 		return true;
@@ -274,17 +215,17 @@ bool SetMaterialTexturePointer(VansMaterial& material, const std::string& slot, 
 	if (auto* hair = dynamic_cast<VansHairMaterial*>(&material))
 	{
 		if (slot == "basecolor")
-			hair->m_AlbedoTexture = texture;
+			writes.Set(hair->m_AlbedoTexture, texture);
 		else if (slot == "alpha")
-			hair->m_AlphaTexture = texture;
+			writes.Set(hair->m_AlphaTexture, texture);
 		else if (slot == "normal")
-			hair->m_NormalTexture = texture;
+			writes.Set(hair->m_NormalTexture, texture);
 		else if (slot == "roughness")
-			hair->m_RoughnessTexture = texture;
+			writes.Set(hair->m_RoughnessTexture, texture);
 		else if (slot == "ao")
-			hair->m_AOTexture = texture;
+			writes.Set(hair->m_AOTexture, texture);
 		else if (slot == "flow")
-			hair->m_FlowTexture = texture;
+			writes.Set(hair->m_FlowTexture, texture);
 		else
 			return false;
 		return true;
@@ -292,13 +233,13 @@ bool SetMaterialTexturePointer(VansMaterial& material, const std::string& slot, 
 	if (auto* sss = dynamic_cast<VansSubsurfaceMaterial*>(&material))
 	{
 		if (slot == "basecolor" || slot == "albedo" || slot == "diffuse")
-			sss->m_BaseColorTexture = texture;
+			writes.Set(sss->m_BaseColorTexture, texture);
 		else if (slot == "normal")
-			sss->m_NormalTexture = texture;
+			writes.Set(sss->m_NormalTexture, texture);
 		else if (slot == "thickness")
-			sss->m_ThicknessTexture = texture;
+			writes.Set(sss->m_ThicknessTexture, texture);
 		else if (slot == "roughness")
-			sss->m_RoughnessTexture = texture;
+			writes.Set(sss->m_RoughnessTexture, texture);
 		else
 			return false;
 		return true;
@@ -306,15 +247,15 @@ bool SetMaterialTexturePointer(VansMaterial& material, const std::string& slot, 
 	if (auto* grass = dynamic_cast<VansGrassMaterial*>(&material))
 	{
 		if (slot == "basecolor" || slot == "albedo" || slot == "diffuse")
-			grass->m_AlbedoTexture = texture;
+			writes.Set(grass->m_AlbedoTexture, texture);
 		else if (slot == "normal")
-			grass->m_NormalTexture = texture;
+			writes.Set(grass->m_NormalTexture, texture);
 		else if (slot == "roughness")
-			grass->m_RoughnessTexture = texture;
+			writes.Set(grass->m_RoughnessTexture, texture);
 		else if (slot == "translucency")
-			grass->m_TranslucencyTexture = texture;
+			writes.Set(grass->m_TranslucencyTexture, texture);
 		else if (slot == "ao" || slot == "occlusion")
-			grass->m_AOTexture = texture;
+			writes.Set(grass->m_AOTexture, texture);
 		else
 			return false;
 		return true;
@@ -323,139 +264,171 @@ bool SetMaterialTexturePointer(VansMaterial& material, const std::string& slot, 
 	{
 		if (slot == "basecolor" || slot == "albedo" || slot == "diffuse")
 		{
-			glass->m_BaseColorTexture = texture;
-			glass->m_CustomTextures["baseColor"] = texture;
+			writes.Set(glass->m_BaseColorTexture, texture);
+			writes.Set(glass->m_CustomTextures.at("baseColor"), texture);
 		}
 		else if (slot == "normal")
 		{
-			glass->m_NormalTexture = texture;
-			glass->m_CustomTextures["normal"] = texture;
+			writes.Set(glass->m_NormalTexture, texture);
+			writes.Set(glass->m_CustomTextures.at("normal"), texture);
 		}
 		else if (slot == "roughness")
 		{
-			glass->m_RoughnessTexture = texture;
-			glass->m_CustomTextures["roughness"] = texture;
+			writes.Set(glass->m_RoughnessTexture, texture);
+			writes.Set(glass->m_CustomTextures.at("roughness"), texture);
 		}
 		else if (slot == "thickness")
 		{
-			glass->m_ThicknessTexture = texture;
-			glass->m_CustomTextures["thickness"] = texture;
+			writes.Set(glass->m_ThicknessTexture, texture);
+			writes.Set(glass->m_CustomTextures.at("thickness"), texture);
 		}
 		else if (slot == "reflection")
 		{
-			glass->m_ReflectionTexture = texture;
-			glass->m_CustomTextures["reflection"] = texture;
+			writes.Set(glass->m_ReflectionTexture, texture);
+			writes.Set(glass->m_CustomTextures.at("reflection"), texture);
 		}
 		else
 			return false;
 		return true;
 	}
-	if (auto* trans = dynamic_cast<VansTransparentMaterial*>(&material))
-	{
-		for (std::size_t i = 0; i < trans->m_TransparentTextureMap.size(); ++i)
-		{
-			if (NormalizeSlotName(trans->m_TransparentTextureMap[i].first) == slot)
-			{
-				if (i >= trans->m_TransparentTextures.size())
-					trans->m_TransparentTextures.resize(i + 1, nullptr);
-				trans->m_TransparentTextures[i] = texture;
-				trans->m_TransparentTextureMap[i].second = texture->m_AssetName;
-				return true;
-			}
-		}
-		trans->m_TransparentTextureMap.push_back({ slot, texture->m_AssetName });
-		trans->m_TransparentTextures.push_back(texture);
-		return true;
-	}
+    if (auto* trans = dynamic_cast<VansTransparentMaterial*>(&material))
+    {
+        for (std::size_t i = 0; i < trans->m_TransparentTextureMap.size(); ++i)
+        {
+            auto& [name, textureName] = trans->m_TransparentTextureMap[i];
+            if (NormalizeSlotName(name) != slot)
+                continue;
+            if (!texture || i >= trans->m_TransparentTextures.size())
+                return false;
+            writes.Set(trans->m_TransparentTextures[i], texture);
+            writes.names.emplace_back(&textureName, texture->m_AssetName);
+            return true;
+        }
+        return false;
+    }
 
 	auto slotIt = FindCustomTextureSlot(material, slot);
-	if (slotIt != material.m_CustomTextureSlots.end())
-	{
-		material.m_CustomTextures[slotIt->first] = texture;
-		return true;
-	}
-	return false;
+    if (slotIt == material.m_CustomTextureSlots.end())
+        return false;
+    auto target = material.m_CustomTextures.find(slotIt->first);
+    if (target == material.m_CustomTextures.end())
+        return false;
+    writes.Set(target->second, texture);
+    return true;
 }
 
-int CustomMaterialTextureGlobalIndex(VansMaterial& material, const std::string& slot)
+struct FixedTextureEdit
 {
-	auto slotIt = FindCustomTextureSlot(material, slot);
-	if (slotIt == material.m_CustomTextureSlots.end())
-		return -1;
-	const int textureSlot = slotIt->second;
-	if (textureSlot < 0 || textureSlot >= VANS_CUSTOM_MATERIAL_TEXTURE_COUNT)
-		return -1;
-	if (textureSlot < 4)
-		return material.m_CustomMaterialPayload.textureIndices[textureSlot];
-	return static_cast<int>(material.m_CustomMaterialPayload.values[5][textureSlot - 4]);
+    std::string slot;
+    std::string guid;
+    bool custom = false;
+};
+
+bool StageBindlessBindings(VansMaterial& material, const std::string& slot, bool custom,
+    VansTexture* texture, VansMaterialManager& manager, TextureBindingWrites& writes)
+{
+    const auto stage = [&](int index)
+    {
+        if (index < 0)
+            return true;
+        if (!manager.HasGlobalBindlessSlot(static_cast<std::size_t>(index)))
+            return false;
+        writes.bindless.emplace_back(index, texture);
+        return true;
+    };
+    if (custom || material.m_MaterialType == VAN_PBR_TRANSMISSION || material.m_MaterialType == VAN_DECAL ||
+        material.m_MaterialType == VAN_CUSTOM_SHADER)
+    {
+        const auto found = FindCustomTextureSlot(material, slot);
+        if (found == material.m_CustomTextureSlots.end())
+            return false;
+        const int index = manager.FindCustomTextureBindingIndex(material, found->second);
+        return index >= 0 && stage(index);
+    }
+    const int first = MaterialGlobalTextureBaseIndex(material);
+    if (first < 0)
+        return true;
+    if (material.m_MaterialType == VAN_EMISSIVE)
+    {
+        for (int i = 0; i < 5; ++i)
+            if (!stage(first + i))
+                return false;
+        return true;
+    }
+    const auto index = StandardBindlessSlotIndexForMaterial(material, slot);
+    if (index < 0)
+        return true;
+    if (material.m_MaterialType == VAN_SUBSURFACE && index == 0 && !stage(first + 4))
+        return false;
+    return stage(first + index);
 }
 
-bool UsesOwnedMaterialDescriptors(const VansMaterial& material)
+bool ApplyTextureBatch(VansScene& scene, VansMaterial& material, const std::vector<FixedTextureEdit>& edits,
+    FixedTextureAccess access)
 {
-	return material.m_MaterialType == VAN_TRANSPARENT ||
-		material.m_MaterialType == VAN_SKIN ||
-		material.m_MaterialType == VAN_HAIR ||
-		material.m_MaterialType == VAN_SUBSURFACE ||
-		material.m_MaterialType == VAN_GRASS;
-}
+    auto* manager = scene.GetMaterialManager();
+    if (!manager || edits.empty())
+        return false;
+    TextureBindingWrites writes;
+    for (const auto& edit : edits)
+    {
+        const auto slot = NormalizeSlotName(edit.slot);
+        const auto* fallback = DefaultTextureForSlot(slot);
+        if ((material.m_MaterialType == VAN_PBR_TRANSMISSION || material.m_MaterialType == VAN_SUBSURFACE) &&
+            (slot == "thickness" || slot == "reflection"))
+            fallback = "defaultAo";
+        if (material.m_MaterialType == VAN_SKIN && (slot == "ao" || slot == "occlusion"))
+            fallback = "defaultSkinCavity";
+        const bool optionalHairFlow = material.m_MaterialType == VAN_HAIR && slot == "flow" && edit.guid.empty();
+        if (material.m_MaterialType == VAN_HAIR && slot == "alpha" && edit.guid.empty())
+            return false;
+        auto* texture = optionalHairFlow ? nullptr : edit.guid.empty() ?
+            scene.ResolveTextureAssetOrDefault(nullptr, fallback) :
+            VansSceneProjectResourceBuilder::ResolveFixedTextureForBinding(scene, edit.guid, access);
+        if (!texture && !optionalHairFlow)
+            return false;
+        if (edit.custom)
+        {
+            const auto found = FindCustomTextureSlot(material, slot);
+            if (found == material.m_CustomTextureSlots.end())
+                return false;
+            const auto target = material.m_CustomTextures.find(found->first);
+            if (target == material.m_CustomTextures.end())
+                return false;
+            writes.Set(target->second, texture);
+        }
+        else if (!StageMaterialTexturePointer(material, slot, texture, writes))
+            return false;
+        if (!StageBindlessBindings(material, slot, edit.custom, texture, *manager, writes))
+            return false;
+    }
 
-void DestroyMaterialOwnedTextureDescriptors(VansMaterial& material)
-{
-	auto* descMgr = VansVKDescriptorManager::GetInstance();
-	if (auto* trans = dynamic_cast<VansTransparentMaterial*>(&material))
-	{
-		descMgr->DestroyDescriptorSet(trans->m_TransparentOwnedDescSets);
-		descMgr->ReleaseDescriptorSetLayout(trans->m_TransparentOwnedLayout);
-		trans->m_TransparentOwnedLayout = VK_NULL_HANDLE;
-		trans->m_TransparentOwnedDescSets.clear();
-	}
-	else if (auto* skin = dynamic_cast<VansSkinMaterial*>(&material))
-	{
-		descMgr->DestroyDescriptorSet(skin->m_SkinOwnedDescSets);
-		descMgr->ReleaseDescriptorSetLayout(skin->m_SkinOwnedLayout);
-		skin->m_SkinOwnedLayout = VK_NULL_HANDLE;
-		skin->m_SkinOwnedDescSets.clear();
-	}
-	else if (auto* hair = dynamic_cast<VansHairMaterial*>(&material))
-	{
-		descMgr->DestroyDescriptorSet(hair->m_HairOwnedDescSets);
-		descMgr->ReleaseDescriptorSetLayout(hair->m_HairOwnedLayout);
-		hair->m_HairOwnedLayout = VK_NULL_HANDLE;
-		hair->m_HairOwnedDescSets.clear();
-	}
-	else if (auto* sss = dynamic_cast<VansSubsurfaceMaterial*>(&material))
-	{
-		descMgr->DestroyDescriptorSet(sss->m_SubsurfaceOwnedDescSets);
-		descMgr->ReleaseDescriptorSetLayout(sss->m_SubsurfaceOwnedLayout);
-		sss->m_SubsurfaceOwnedLayout = VK_NULL_HANDLE;
-		sss->m_SubsurfaceOwnedDescSets.clear();
-	}
-	else if (auto* grass = dynamic_cast<VansGrassMaterial*>(&material))
-	{
-		descMgr->DestroyDescriptorSet(grass->m_GrassOwnedDescSets);
-		descMgr->ReleaseDescriptorSetLayout(grass->m_GrassOwnedLayout);
-		grass->m_GrassOwnedLayout = VK_NULL_HANDLE;
-		grass->m_GrassOwnedDescSets.clear();
-	}
-}
-
-void RecreateNodesUsingMaterial(VansScene& scene, VansMaterial& material)
-{
-	for (VansRenderNode* node : scene.CollectSSBOManagedRenderNodes())
-	{
-		if (node && node->m_Material == &material)
-		{
-			node->RecreateDescriptorSets(
-				scene.GetCamera(),
-				*scene.GetLightManager(),
-				*scene.GetMaterialManager());
-		}
-	}
+    for (const auto& [target, texture] : writes.pointers)
+        *target = texture;
+    for (auto& [target, name] : writes.names)
+        *target = std::move(name);
+    for (const auto& [index, texture] : writes.bindless)
+        manager->ReplaceGlobalBindlessTexture(index, texture);
+    if (auto* skin = dynamic_cast<VansSkinMaterial*>(&material))
+        for (const auto& edit : edits)
+        {
+            const auto slot = NormalizeSlotName(edit.slot);
+            if (slot == "thickness" || slot == "transmission" || slot == "thinness")
+                skin->m_SkinParams.profileLUT.y = edit.guid.empty() ? 0.0f : 1.0f;
+        }
+    material.RefreshOwnedTextureDescriptorsAtIdle();
+    if (material.m_MaterialType == VAN_SKIN || material.m_MaterialType == VAN_PBR)
+        manager->FlushMaterialPayload(material);
+    // 现有专用材质与外部预览可借用纹理指针，沿用项目驻留保护。
+    for (const auto& edit : edits)
+        if (!edit.guid.empty())
+            scene.FindTextureAssetByGuid(edit.guid);
+    return true;
 }
 
 bool ApplyClothTextureEdits(VansScene& scene, VansClothMaterial& cloth,
     const std::vector<Vans::EditorAPI::RuntimeMaterialTextureEdit>& edits,
-    Vans::VansClothAlphaMode targetAlphaMode)
+    Vans::VansClothAlphaMode targetAlphaMode, FixedTextureAccess access)
 {
     static constexpr std::array<VansTexture* VansClothMaterial::*, 7> members{
         &VansClothMaterial::m_BaseColorTexture, &VansClothMaterial::m_NormalTexture,
@@ -467,7 +440,7 @@ bool ApplyClothTextureEdits(VansScene& scene, VansClothMaterial& cloth,
     const int index = cloth.GetGlobalMaterialIndex();
     if (!manager || index < 0 || index >= static_cast<int>(manager->m_GlobalClothParamData.size()) ||
         index >= static_cast<int>(manager->m_GlobalPBRParamData.size()) ||
-        static_cast<size_t>(index * 5 + 4) >= manager->m_GlobalPBRTextures.size()) return false;
+        !manager->HasGlobalBindlessSlot(static_cast<size_t>(index) * 5 + 4)) return false;
     std::array<VansTexture*, members.size()> previous{}, replacements{};
     std::array<bool, members.size()> selected{};
     for (size_t i = 0; i < members.size(); ++i) previous[i] = replacements[i] = cloth.*members[i];
@@ -503,26 +476,11 @@ bool ApplyClothTextureEdits(VansScene& scene, VansClothMaterial& cloth,
                     (meta ? error : "texture import metadata is not published"));
                 return false;
             }
-            replacement = static_cast<VansTexture*>(scene.FindTextureAssetByGuid(edit.textureGuid));
+            replacement = VansSceneProjectResourceBuilder::ResolveFixedTextureForBinding(scene, edit.textureGuid, access);
             if (!replacement)
-            {
-                // Asset identity and published import settings must match initial scene loading.
-                Vans::VansSceneTextureResourceRequest request;
-                request.name = request.assetGuid = edit.textureGuid;
-                request.path = record->sourcePath.string();
-                request.artifactPath = record->artifactPath.string();
-                if (!Vans::VansSceneAssetDependencyBuilder::ApplyTextureImportSettings(request, *meta, error))
-                    return false;
-                auto& project = Vans::VansProjectManager::Get();
-                const auto context = Vans::VansSceneResourceLoadContext::ForEditor(
-                    project.GetProjectRootPath(), project.GetPathResolver().GetEngineRoot(), {*record});
-                if (!scene.GetRuntimeResourceDevice() || !VansSceneProjectResourceBuilder::LoadTextures(
-                    scene, {request}, context, scene.GetRuntimeResourceDevice(), false)) return false;
-                replacement = static_cast<VansTexture*>(scene.FindTextureAssetByGuid(edit.textureGuid));
-            }
+                return false;
         }
         if (!replacement && edit.slot != "opacity" && edit.slot != "fiberDirection") return false;
-        if (!edit.textureGuid.empty() && !replacement) return false;
         replacements[slotIndex] = replacement;
     }
     if (targetAlphaMode == Vans::VansClothAlphaMode::Mask && !replacements.back()) return false;
@@ -544,42 +502,147 @@ bool ApplyClothTextureEdits(VansScene& scene, VansClothMaterial& cloth,
         const int bindless = StandardBindlessSlotIndexForMaterial(cloth, slot);
         if (bindless >= 0)
             manager->ReplaceGlobalBindlessTexture(static_cast<size_t>(index * 5 + bindless),
-                replacements[i], scene.GetGlobalDescriptorSet());
+                replacements[i]);
         if (slot == "basecolor")
             manager->ReplaceGlobalBindlessTexture(static_cast<size_t>(index * 5 + 2),
-                replacements[i], scene.GetGlobalDescriptorSet());
+                replacements[i]);
     }
     scene.RefreshClothLightingTextures(cloth);
+    for (const auto& edit : edits)
+        if (!edit.textureGuid.empty())
+            scene.FindTextureAssetByGuid(edit.textureGuid);
     return true;
 }
 
-RenderNodeType NodeTypeForMaterial(const VansMaterial& material, RenderNodeType fallback)
+using TextureSlots = std::vector<std::pair<std::string, std::string>>;
+
+bool ReadTextureSlots(const Vans::VansSerializedValue& group, TextureSlots& slots)
 {
-	if (material.m_MaterialType == VAN_HAIR)
-		return HAIR_NODE;
-	if (material.m_MaterialType == VAN_TRANSPARENT ||
-		material.m_MaterialType == VAN_PBR_TRANSMISSION)
-		return TRANSPARENT_NODE;
-	if (material.m_MaterialType == VAN_CUSTOM_SHADER)
-	{
-		return material.HasPass(VansPass::GBUFFER)
-			? OPAQUE_NODE
-			: (material.m_CustomShaderDepthWrite
-				? FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE
-				: TRANSPARENT_NODE);
-	}
-	if (fallback == DECAL_NODE || material.m_MaterialType == VAN_DECAL)
-		return DECAL_NODE;
-	return OPAQUE_NODE;
+    std::unordered_set<std::string> names;
+    const auto append = [&](const std::string& slot, const Vans::VansSerializedValue& reference)
+    {
+        Vans::VansAssetGuid guid;
+        if (slot.empty() || !names.insert(NormalizeSlotName(slot)).second ||
+            !Vans::TryReadAssetGuidReference(reference, guid))
+            return false;
+        slots.emplace_back(slot, guid.ToString());
+        return true;
+    };
+    if (group.kind == Vans::VansSerializedValue::Kind::Object)
+    {
+        for (const auto& [slot, reference] : group.objectFields)
+            if (!append(slot, reference))
+                return false;
+    }
+    else if (group.kind == Vans::VansSerializedValue::Kind::Array)
+    {
+        for (const auto& entry : group.arrayItems)
+        {
+            const auto* reference = Vans::FindObjectField(entry, "texture");
+            if (!reference || !append(Vans::ReadSerializedStringField(entry, "slot"), *reference))
+                return false;
+        }
+    }
+    return true;
 }
 
-bool CompatibleNodeClass(const VansRenderNode& node, RenderNodeType targetType)
+bool AppendFixedTextureEdits(const Vans::VansSerializedValue& before, const Vans::VansSerializedValue& after,
+    bool custom, bool ordered, std::vector<FixedTextureEdit>& edits, std::string& error)
 {
-	if ((node.GetNodeType() == DECAL_NODE) != (targetType == DECAL_NODE))
-		return false;
-	return (node.GetNodeType() == TRANSPARENT_NODE) == (targetType == TRANSPARENT_NODE);
+    if (Vans::SerializedValuesEqual(before, after))
+        return true;
+    TextureSlots oldSlots, newSlots;
+    if (!ReadTextureSlots(before, oldSlots) || !ReadTextureSlots(after, newSlots))
+    {
+        error = "Material texture slots must identify unique valid assets";
+        return false;
+    }
+    if (ordered && (oldSlots.size() != newSlots.size() ||
+        !std::equal(oldSlots.begin(), oldSlots.end(), newSlots.begin(),
+            [](const auto& first, const auto& second) { return first.first == second.first; })))
+    {
+        error = "Changing the ordered texture layout requires rebuilding the material's render nodes";
+        return false;
+    }
+    for (const auto& [slot, guid] : newSlots)
+    {
+        const auto found = std::find_if(oldSlots.begin(), oldSlots.end(),
+            [&](const auto& current) { return NormalizeSlotName(current.first) == NormalizeSlotName(slot); });
+        if (found == oldSlots.end() || found->second != guid)
+            edits.push_back({slot, guid, custom});
+    }
+    for (const auto& [slot, guid] : oldSlots)
+        if (std::none_of(newSlots.begin(), newSlots.end(),
+            [&](const auto& next) { return NormalizeSlotName(next.first) == NormalizeSlotName(slot); }))
+            edits.push_back({slot, {}, custom});
+    return true;
 }
 
+class FixedMaterialTextureCommit final : public IVansRenderThreadTransaction
+{
+public:
+    FixedMaterialTextureCommit(VansScene& scene, std::string materialGuid, VansMaterial& expected,
+        std::vector<FixedTextureEdit> edits)
+        : m_Scene(scene), m_MaterialGuid(std::move(materialGuid)), m_Expected(expected), m_Edits(std::move(edits))
+    {
+    }
+
+    bool Execute(VansGraphicsDevice&) override
+    {
+        VANS_ASSERT_RENDER_THREAD();
+        if (FindRuntimeMaterial(m_Scene, m_MaterialGuid) != &m_Expected)
+            return false;
+        if (auto* cloth = dynamic_cast<VansClothMaterial*>(&m_Expected))
+        {
+            std::vector<Vans::EditorAPI::RuntimeMaterialTextureEdit> edits;
+            edits.reserve(m_Edits.size());
+            for (const auto& edit : m_Edits)
+            {
+                if (edit.custom)
+                    return false;
+                edits.push_back({edit.slot, edit.guid});
+            }
+            if (!ApplyClothTextureEdits(m_Scene, *cloth, edits, cloth->m_Params.alphaMode, FixedTextureAccess::Prepared))
+                return false;
+        }
+        else if (!ApplyTextureBatch(m_Scene, m_Expected, m_Edits, FixedTextureAccess::Prepared))
+            return false;
+        VANS_LOG("[MaterialLiveEdit] Applied fixed texture bindings material=" << m_MaterialGuid
+            << " slots=" << m_Edits.size());
+        return true;
+    }
+
+private:
+    VansScene& m_Scene;
+    std::string m_MaterialGuid;
+    VansMaterial& m_Expected;
+    std::vector<FixedTextureEdit> m_Edits;
+};
+}
+
+std::unique_ptr<IVansRenderThreadTransaction> VansMaterialLiveEditService::PrepareFixedTextureBindings(
+    VansScene& scene, const std::string& materialGuid, const Vans::VansMaterialAuthoringAsset& before,
+    const Vans::VansMaterialAuthoringAsset& after, std::unordered_set<std::string>& textureGuids, std::string& error)
+{
+    auto* material = FindRuntimeMaterial(scene, materialGuid);
+    if (!material)
+        return {};
+    if (before.materialType != after.materialType || !Vans::SerializedValuesEqual(before.shader, after.shader) ||
+        !Vans::SerializedValuesEqual(before.shaderPasses, after.shaderPasses))
+    {
+        error = "Changing a material's shader layout requires rebuilding its render nodes";
+        return {};
+    }
+    const bool ordered = material->m_MaterialType == VAN_TRANSPARENT;
+    std::vector<FixedTextureEdit> edits;
+    if (!AppendFixedTextureEdits(before.textures, after.textures, false, ordered, edits, error) ||
+        !AppendFixedTextureEdits(before.customTextures, after.customTextures, true, false, edits, error) ||
+        edits.empty())
+        return {};
+    for (const auto& edit : edits)
+        if (!edit.guid.empty())
+            textureGuids.insert(edit.guid);
+    return std::make_unique<FixedMaterialTextureCommit>(scene, materialGuid, *material, std::move(edits));
 }
 
 bool VansMaterialLiveEditService::ApplyMaterialPreviewChange(
@@ -603,10 +666,17 @@ bool VansMaterialLiveEditService::ApplyMaterialPreviewChange(
 	if (!textureEdits.empty())
 		if (auto* cloth = dynamic_cast<VansClothMaterial*>(FindRuntimeMaterial(*scene, materialName)))
 			return ApplyClothTextureEdits(*scene, *cloth, textureEdits,
-                pendingClothAlphaMode.value_or(cloth->m_Params.alphaMode));
-	for (const Vans::EditorAPI::RuntimeMaterialTextureEdit& edit : textureEdits)
-		changed |= ApplyMaterialTexture(scene, materialName, edit.slot, edit.textureGuid);
-	return changed;
+                pendingClothAlphaMode.value_or(cloth->m_Params.alphaMode), FixedTextureAccess::AllowColdLoad);
+    if (textureEdits.empty())
+        return changed;
+    auto* material = FindRuntimeMaterial(*scene, materialName);
+    if (!material)
+        return false;
+    std::vector<FixedTextureEdit> edits;
+    edits.reserve(textureEdits.size());
+    for (const auto& edit : textureEdits)
+        edits.push_back({edit.slot, edit.textureGuid});
+    return ApplyTextureBatch(*scene, *material, edits, FixedTextureAccess::AllowColdLoad);
 }
 
 bool VansMaterialLiveEditService::ApplyMaterialParameter(
@@ -634,137 +704,5 @@ bool VansMaterialLiveEditService::ApplyMaterialParameter(
 		ToMaterialParameterValue(value));
 }
 
-bool VansMaterialLiveEditService::ApplyMaterialTexture(
-	VansScene* scene,
-	const std::string& materialName,
-	const std::string& slot,
-	const std::string& textureGuid)
-{
-	if (!scene || materialName.empty() || slot.empty())
-		return false;
-
-	VansMaterial* material = FindRuntimeMaterial(*scene, materialName);
-	if (!material)
-		return false;
-
-    if (auto* cloth = dynamic_cast<VansClothMaterial*>(material))
-        return ApplyClothTextureEdits(*scene, *cloth, {{slot, textureGuid}}, cloth->m_Params.alphaMode);
-	const std::string normalizedSlot = NormalizeSlotName(slot);
-	VansTexture* texture = ResolveTextureGuid(*scene, textureGuid, normalizedSlot);
-	if (!texture || !SetMaterialTexturePointer(*material, normalizedSlot, texture))
-		return false;
-
-	VansMaterialManager* materialManager = scene->GetMaterialManager();
-	if (!materialManager)
-		return false;
-
-	const int standardSlot = StandardBindlessSlotIndexForMaterial(*material, normalizedSlot);
-	const int baseIndex = MaterialGlobalTextureBaseIndex(*material);
-	if (standardSlot >= 0 && baseIndex >= 0)
-	{
-		materialManager->ReplaceGlobalBindlessTexture(
-			static_cast<std::size_t>(baseIndex + standardSlot),
-			texture,
-			scene->GetGlobalDescriptorSet());
-	}
-	else if (material->m_MaterialType == VAN_CUSTOM_SHADER ||
-		material->m_MaterialType == VAN_PBR_TRANSMISSION || material->m_MaterialType == VAN_DECAL)
-	{
-		const int globalIndex = CustomMaterialTextureGlobalIndex(*material, normalizedSlot);
-		if (globalIndex >= 0)
-		{
-			materialManager->ReplaceGlobalBindlessTexture(
-				static_cast<std::size_t>(globalIndex),
-				texture,
-				scene->GetGlobalDescriptorSet());
-		}
-	}
-
-	if (UsesOwnedMaterialDescriptors(*material))
-	{
-		DestroyMaterialOwnedTextureDescriptors(*material);
-		RecreateNodesUsingMaterial(*scene, *material);
-	}
-	// Main 已暂停的材质维护事务中同步作者快照；普通帧再交给 GI 消费者。
-	materialManager->FlushMaterialPayload(*material);
-
-	return true;
-}
-
-bool VansMaterialLiveEditService::ApplyRendererMaterialOverride(
-	VansScene* scene,
-	const Vans::EditorAPI::RuntimeRendererMaterialOverrideEdit& edit)
-{
-	if (!scene || edit.entityGuid.empty() || edit.materialGuid.empty())
-		return false;
-
-	VansMaterial* material = FindRuntimeMaterial(*scene, edit.materialGuid);
-	if (!material)
-		return false;
-
-	bool changed = false;
-	const std::string slot = NormalizeSlotName(edit.slot);
-	for (VansRenderNode* node : scene->CollectSSBOManagedRenderNodes())
-	{
-		if (!node)
-			continue;
-		if (node->m_EntityGuid != edit.entityGuid &&
-			node->m_ParentEntityGuid != edit.entityGuid)
-			continue;
-		if (!slot.empty() && slot != "default" && slot != "0")
-		{
-			if (node->m_SubmeshIndex == UINT32_MAX ||
-				slot != std::to_string(node->m_SubmeshIndex))
-				continue;
-		}
-
-		const RenderNodeType targetType = NodeTypeForMaterial(*material, node->GetNodeType());
-		if (!CompatibleNodeClass(*node, targetType))
-		{
-			VANS_LOG_WARN("[MaterialLiveEdit] Renderer material switch requires node rebuild: entity="
-				<< edit.entityGuid << " slot=" << edit.slot
-				<< " material=" << edit.materialGuid);
-			continue;
-		}
-
-		if (node->GetNodeType() != targetType)
-		{
-			scene->RemoveRenderNodeFromVector(node);
-			node->SetNodeType(targetType);
-			scene->RegistRenderNode(node, targetType);
-		}
-		node->m_Material = material;
-		node->m_RayTracingEnabled =
-			material->m_MaterialType != VAN_TRANSPARENT &&
-			material->m_MaterialType != VAN_PBR_TRANSMISSION;
-		node->RecreateDescriptorSets(
-			scene->GetCamera(),
-			*scene->GetLightManager(),
-			*scene->GetMaterialManager());
-		changed = true;
-	}
-	return changed;
-}
-
-VansMaterialOverrideBatchResult VansMaterialLiveEditService::ApplyRendererMaterialOverrideBatch(
-	VansRenderSystem& renderSystem,
-	VansScene& scene,
-	std::vector<Vans::EditorAPI::RuntimeRendererMaterialOverrideEdit> edits)
-{
-	VansMaterialOverrideBatchResult result;
-	if (edits.empty())
-	{
-		result.transactionSucceeded = true;
-		return result;
-	}
-	auto state = std::make_shared<MaterialOverrideBatchState>();
-	state->scene = &scene;
-	state->edits = std::move(edits);
-	result.transactionSucceeded = renderSystem.ExecuteRenderThreadTransaction(
-		std::make_unique<MaterialOverrideBatchTransaction>(state));
-	result.anyApplied = state->anyApplied;
-	result.anyFailed = state->anyFailed;
-	return result;
-}
 }
 

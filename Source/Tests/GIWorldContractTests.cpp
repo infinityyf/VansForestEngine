@@ -513,7 +513,7 @@ bool TestGIWorldContract()
                 return baked;
             };
             const auto reference=bakeLeaf(1),dense=bakeLeaf(64);
-            const double expected=.35*.75*.75;
+            const double expected=.5*.75*.75;
             auto mass=[](const GIWorldTemplateLevel& level)
             {
                 double sum=0;for(const auto& cell:level.cells)sum+=glm::unpackHalf1x16(uint16_t(cell.second.optical));
@@ -526,6 +526,22 @@ bool TestGIWorldContract()
             for(size_t mip=0;mip<3;++mip)
                 check(std::abs(mass(dense.coarseLevels.at(mip))-mass(reference.coarseLevels.at(mip)))<expected*.001,
                     "Dense leaf template mip inherited tessellation-dependent extinction");
+        }
+        {
+            // 远处负坐标实例在没有相机邻域数据时仍保留有效叶片消光。
+            GIWorldFarCanopy canopy;
+            const auto far = MakeGIWorldInstance(model, glm::translate(glm::mat4(1), glm::vec3(-320, 16, 160)));
+            canopy.Build(edited.world, {far});
+            check(canopy.occupiedBricks > 0 && canopy.minimum.x <= -320 && canopy.voxelSize == 4,
+                "Static far canopy did not retain an out-of-range instance");
+            const size_t directorySize = size_t(canopy.brickCounts.x) * canopy.brickCounts.y * canopy.brickCounts.z * 2;
+            double sigma = 0;
+            for (size_t index = directorySize; index < canopy.words.size(); ++index)
+                for (uint32_t word : {canopy.words[index].x, canopy.words[index].y})
+                    for (uint32_t lane = 0; lane < 2; ++lane)
+                        sigma += glm::unpackHalf1x16(uint16_t(word >> (lane * 16)));
+            check(std::abs(sigma * std::pow(canopy.voxelSize, 3.0) - .25) < .01,
+                "Static canopy packing changed the integrated extinction of the cutout leaf");
         }
         // 分段构建不能提前发布半砖，恢复后必须逐字节等价于不中断构建。
         auto collect=[&](uint32_t work)

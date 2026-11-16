@@ -31,7 +31,8 @@ vec4 CalculateEdges(ivec2 pixel, float depth, ivec2 stride)
     return edges * vec4(greaterThan(neighbours, vec4(0.0)));
 }
 
-float HorizonSample(vec2 uv, vec3 sampleRay, vec3 center, vec3 view, float baseline, float mip)
+float HorizonSample(vec2 uv, vec3 sampleRay, vec3 center, vec3 view, float baseline, float mip,
+                    float radius, float inverseFalloff)
 {
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return baseline;
     int level = clamp(int(round(mip)), 0, gtaoParams.mipCount - 1);
@@ -43,8 +44,7 @@ float HorizonSample(vec2 uv, vec3 sampleRay, vec3 center, vec3 view, float basel
     vec3 delta = sampleRay * (depth / max(-sampleRay.z, 1e-8)) - center;
     float distance = length(delta);
     if (distance <= 1e-6) return baseline;
-    float falloff = max(gtaoParams.radiusMeters * gtaoParams.falloffFraction, 1e-5);
-    float weight = clamp((gtaoParams.radiusMeters - distance) / falloff, 0.0, 1.0);
+    float weight = clamp((radius - distance) * inverseFalloff, 0.0, 1.0);
     return mix(baseline, clamp(dot(delta / distance, view), -1.0, 1.0), weight);
 }
 
@@ -80,7 +80,10 @@ float IntegrateGTAO(ivec2 pixel, float depth, vec3 normal)
     vec3 view = normalize(-center);
     vec3 n = normalize(mat3(ViewMatrix) * normal);
     vec2 noise = SpatialNoise(pixel);
-    vec2 projectedRadius = gtaoParams.radiusMeters * abs(vec2(ProjectionMatrix[0][0], ProjectionMatrix[1][1])) * vec2(size) * 0.5 / depth;
+    vec2 focalLength = abs(vec2(ProjectionMatrix[0][0], ProjectionMatrix[1][1])) * vec2(size) * 0.5;
+    float radius = GTAOEffectiveRadius(depth, focalLength.y);
+    float inverseFalloff = 1.0 / max(radius * gtaoParams.falloffFraction, 1e-5);
+    vec2 projectedRadius = radius * focalLength / depth;
     float visibility = 0.0;
     for (int slice = 0; slice < gtaoParams.sliceCount; ++slice)
     {
@@ -103,18 +106,22 @@ float IntegrateGTAO(ivec2 pixel, float depth, vec3 normal)
             visibility += 1.0;
             continue;
         }
+        // 投影半径小时让首个样本覆盖相邻像素，避免近采样偏移用掉大部分搜索半径。
+        float minimumOffset = mix(0.75, 1.3, smoothstep(6.0, 12.0, radiusPixels));
         for (int step = 0; step < gtaoParams.stepsPerSide; ++step)
         {
             float jitter = fract(noise.y + float(slice + step * gtaoParams.stepsPerSide) * 0.6180339887498948);
             float distance = pow((float(step) + jitter) / float(gtaoParams.stepsPerSide), gtaoParams.sampleDistributionPower);
             // XeGTAO 的最小距离是整体偏移；max 会把近处样本压到同一圆环。
-            vec2 offset = radiusOffset * (distance + 1.3 / radiusPixels);
+            vec2 offset = radiusOffset * (distance + minimumOffset / radiusPixels);
             float mip = max(0.0, log2(max(length(offset), 1.0)) - gtaoParams.depthMipSamplingOffset);
             // 基础像素中心对齐，避免 mip0 深度与重建射线不匹配。
             offset = round(offset);
             vec3 rayOffset = rayStepX * offset.x + rayStepY * offset.y;
-            horizon.x = max(horizon.x, HorizonSample(uv + offset / vec2(size), centerRay + rayOffset, center, view, baseline.x, mip));
-            horizon.y = max(horizon.y, HorizonSample(uv - offset / vec2(size), centerRay - rayOffset, center, view, baseline.y, mip));
+            horizon.x = max(horizon.x, HorizonSample(uv + offset / vec2(size), centerRay + rayOffset,
+                center, view, baseline.x, mip, radius, inverseFalloff));
+            horizon.y = max(horizon.y, HorizonSample(uv - offset / vec2(size), centerRay - rayOffset,
+                center, view, baseline.y, mip, radius, inverseFalloff));
         }
         float h0 = -acos(clamp(horizon.y, -1.0, 1.0));
         float h1 = acos(clamp(horizon.x, -1.0, 1.0));

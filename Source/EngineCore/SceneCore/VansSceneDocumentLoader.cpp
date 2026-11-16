@@ -4,6 +4,8 @@
 #include "../AssetCore/Serialization/VansJsonDocumentCodec.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../AssetCore/Storage/VansFileStorage.h"
+#include "../IOCore/VansReadFile.h"
+#include "../Util/VansFileFingerprint.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,38 +35,12 @@ bool HasSceneDocumentExtension(const std::filesystem::path& path)
         extension == L".vscene";
 }
 
-std::uint64_t HashBytes(const std::string& bytes)
+SceneFileFingerprint FingerprintLoadedBytes(const VansReadFileLease& file, const std::string& bytes)
 {
-    constexpr std::uint64_t offset = 14695981039346656037ull;
-    constexpr std::uint64_t prime = 1099511628211ull;
-    std::uint64_t result = offset;
-    for (const unsigned char value : bytes)
-    {
-        result ^= value;
-        result *= prime;
-    }
-    return result;
+    if (!file || file.Size() != bytes.size()) return {};
+    return { file.Size(), ComputeMemoryFnv1a64(bytes.data(), bytes.size()),
+        FileWriteTimeTicks(file.Metadata()), true };
 }
-
-SceneFileFingerprint FingerprintLoadedBytes(
-    const std::filesystem::path& path,
-    const std::string& bytes,
-    std::string* error)
-{
-    SceneFileFingerprint result;
-    std::error_code ec;
-    result.writeTime = std::filesystem::last_write_time(path, ec);
-    if (ec)
-    {
-        if (error) *error = "Cannot query scene write time: " + ec.message();
-        return result;
-    }
-    result.size = bytes.size();
-    result.contentHash = HashBytes(bytes);
-    result.valid = true;
-    return result;
-}
-
 }
 
 bool VansSceneDocumentLoader::IsSceneDocumentFile(const std::filesystem::path& path, std::string* error)
@@ -110,12 +86,27 @@ bool VansSceneDocumentLoader::IsSceneDocumentFile(const std::filesystem::path& p
 
 SceneDocumentLoadResult VansSceneDocumentLoader::Load(const std::filesystem::path& path, VansPrefabLookup prefabLookup)
 {
+    VansReadFileLease file;
+    if (const auto openError = VansOpenRead(path, file))
+    {
+        VansIOAudit::Record({ VansIODomain::Authoring, "SceneDocument.Load", false },
+            VansIOOperation::Read, path, false);
+        SceneDocumentLoadResult result;
+        result.diagnostics.push_back({ SceneDiagnosticSeverity::Error, "", openError.Message() });
+        return result;
+    }
+    return Load(file, path, std::move(prefabLookup));
+}
+
+SceneDocumentLoadResult VansSceneDocumentLoader::Load(const VansReadFileLease& file,
+    const std::filesystem::path& path, VansPrefabLookup prefabLookup)
+{
 	VansScopedIOContext ioContext(
 		VansIODomain::Authoring, "SceneDocument.Load", false);
     SceneDocumentLoadResult result;
     std::string bytes;
     std::string error;
-    if (!VansFileStorage::ReadAllBytes(path, bytes, error))
+    if (!VansFileStorage::ReadAllBytes(file, path, bytes, error))
     {
         result.diagnostics.push_back({ SceneDiagnosticSeverity::Error, "", error });
         return result;
@@ -135,11 +126,7 @@ SceneDocumentLoadResult VansSceneDocumentLoader::Load(const std::filesystem::pat
         if (!document->SetPrefabLookup(std::move(prefabLookup), error))
             document->m_Diagnostics.push_back({ SceneDiagnosticSeverity::Error, "/prefabInstances", error });
         document->m_SourcePath = std::filesystem::absolute(path).lexically_normal();
-        document->m_LoadedFingerprint =
-            FingerprintLoadedBytes(document->m_SourcePath, bytes, &error);
-
-        if (!document->m_LoadedFingerprint.valid)
-            document->m_Diagnostics.push_back({ SceneDiagnosticSeverity::Error, "", error });
+        document->m_LoadedFingerprint = FingerprintLoadedBytes(file, bytes);
 
         result.diagnostics = document->m_Diagnostics;
         result.document = std::move(document);
@@ -155,13 +142,20 @@ SceneFileFingerprint VansSceneDocumentLoader::Fingerprint(const std::filesystem:
 {
 	VansScopedIOContext ioContext(
 		VansIODomain::Authoring, "SceneDocument.Fingerprint", false);
+    VansReadFileLease file;
+    if (const auto openError = VansOpenRead(path, file))
+    {
+        VansIOAudit::Record(VansIOAudit::CurrentContext(), VansIOOperation::Read, path, false);
+        if (error) *error = openError.Message();
+        return {};
+    }
     std::string bytes;
     std::string localError;
-    if (!VansFileStorage::ReadAllBytes(path, bytes, localError))
+    if (!VansFileStorage::ReadAllBytes(file, path, bytes, localError))
     {
         if (error) *error = localError;
         return {};
     }
-    return FingerprintLoadedBytes(path, bytes, error);
+    return FingerprintLoadedBytes(file, bytes);
 }
 }

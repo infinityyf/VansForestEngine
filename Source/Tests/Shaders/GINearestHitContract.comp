@@ -18,5 +18,5 @@ void main()
     results[i*5+1]=vec4(plants.t,plants.transmission,plants.valid?1:0,float(plants.failure));
     results[i*5+2]=vec4(combined.t,combined.transmission,combined.valid?1:0,float(combined.failure));
     results[i*5+3]=combined.scattering;
-    results[i*5+4]=combined.material;
+    results[i*5+4]=GIWorldHitMaterial(combined, origin.xz + direction.xz * combined.t);
 }

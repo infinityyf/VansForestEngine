@@ -1,11 +1,11 @@
 #include "VansModelImporter.h"
+#include "VansAssimpFileReader.h"
 #include "VansVegetationWindReader.h"
 #include "VansAssimpSkeletonTopology.h"
 
 #include "VansModelImportReport.h"
 #include "../Storage/VansAssetMetaStorage.h"
 
-#include <assimp/Importer.hpp>
 #include <assimp/material.h>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
@@ -216,12 +216,12 @@ VansSkeletonSubAssetRefreshResult VansModelImporter::RefreshSkeletonSubAssets(
     VansAssetMeta& meta) const
 {
     VansSkeletonSubAssetRefreshResult result;
-    Assimp::Importer importer;
+    Vans::VansAssimpFileReader importer;
     // This pass reads static node/bone topology only. Animation-key validation
     // is deliberately not requested because malformed animation timing must not
     // prevent deterministic skeleton identity extraction from an otherwise
     // readable model source.
-    const aiScene* scene = importer.ReadFile(sourcePath.string(), 0);
+    const aiScene* scene = importer.ReadFile(sourcePath, 0);
     if (!scene || !scene->mRootNode)
     {
         result.error = importer.GetErrorString();
@@ -286,8 +286,8 @@ VansModelImportResult VansModelImporter::Import(const std::filesystem::path& sou
     if (settings.generateTangents) flags |= aiProcess_CalcTangentSpace;
     if (settings.flipUV) flags |= aiProcess_FlipUVs;
 
-    Assimp::Importer importer;
-    const aiScene* scene = importer.ReadFile(sourcePath.string(), flags);
+    Vans::VansAssimpFileReader importer;
+    const aiScene* scene = importer.ReadFile(sourcePath, flags);
     if (!scene || !scene->mRootNode)
     {
         result.messages.push_back({ VansImportMessageSeverity::Error, sourcePath.string(), importer.GetErrorString() });

@@ -1,0 +1,18 @@
+{
+  "output": "D:/WorkSpace/ForestEngine/EngineDoc/07_Evidence/GI/FixedWorldDDGI_Implementation_20261105/native-clipmap-reference-01",
+  "engineRoot": "D:/WorkSpace/ForestEngine/ForestEngine/ForestEngine",
+  "width": 1280,
+  "height": 720,
+  "projectRendering": false,
+  "play": true,
+  "position": [495.5, 66.4, 380.6],
+  "rotation": [-2, 180, 0],
+  "warmupFrames": 512,
+  "serializeFrames": false,
+  "giOverride": { "mode": "clipmapDDGI" },
+  "keys": [
+    { "frame": 0, "offset": [0, 0, 0], "rotation": [0, 0, 0] },
+    { "frame": 120, "offset": [0, 0, 0], "rotation": [0, 0, 0] }
+  ],
+  "captureFrames": [512, 632]
+}

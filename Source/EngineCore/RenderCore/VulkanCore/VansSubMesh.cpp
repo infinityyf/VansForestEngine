@@ -1,12 +1,13 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansMesh.h"
+#include "../../AssetCore/Importers/VansAssimpFileReader.h"
 #include "../../AssetCore/Importers/VansVegetationWindReader.h"
+#include "../../AssetCore/Storage/VansFileStorage.h"
 #include "VansVKCommandBuffer.h"
 #include "../../Util/VansLog.h"
 #include "../../AnimationCore/VansSkinnedMeshLoader.h"
 #include <iostream>
 
-#include <assimp/Importer.hpp>
 #include <assimp/scene.h>
 #include <assimp/postprocess.h>
 #include <assimp/material.h>
@@ -18,9 +19,97 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <cstring>
+#include <nlohmann/json.hpp>
 
 namespace
 {
+	struct SkeletalLodGlb
+	{
+		VansGraphics::VansMeshLodSkin skin;
+		std::vector<std::pair<uint32_t,uint32_t>> sections;
+	};
+
+	SkeletalLodGlb ReadSkeletalLodGlb(const std::filesystem::path& path)
+	{
+		if (path.extension()!=".glb") return {};
+		Vans::VansScopedIOContext context(Vans::VansIODomain::SourceResource,"Model.ReadSkeletalLod");
+		std::string bytes,error;
+		if (!Vans::VansFileStorage::ReadAllBytes(path,bytes,error,2ull*1024*1024*1024))
+			throw std::runtime_error(error);
+		const auto word=[&](size_t offset)
+		{
+			uint32_t value=0;
+			std::memcpy(&value,bytes.data()+offset,sizeof(value));
+			return value;
+		};
+		if (bytes.size()<28 || word(0)!=0x46546c67 || word(4)!=2 || word(8)!=bytes.size() ||
+			word(16)!=0x4e4f534a || word(12)>bytes.size()-28)
+			throw std::runtime_error("Invalid GLB container.");
+		const auto root=nlohmann::json::parse(bytes.data()+20,bytes.data()+20+word(12));
+		const auto extensions=root.find("extensions");
+		if (extensions==root.end()) return {};
+		const auto stream=extensions->find("FOREST_skeletal_lod");
+		if (stream==extensions->end()) return {};
+
+		SkeletalLodGlb result;
+		auto& skin=result.skin;
+		skin.paletteSignature=stream->at("paletteSignature").get<uint64_t>();
+		skin.boneCount=stream->at("boneCount").get<uint32_t>();
+		const size_t count=stream->at("vertexCount").get<size_t>();
+		const size_t binaryHeader=20+word(12),binaryBase=binaryHeader+8,binarySize=word(binaryHeader);
+		const auto& view=root.at("bufferViews").at(stream->at("vertexBufferView").get<size_t>());
+		const size_t offset=view.value("byteOffset",size_t(0)),size=view.at("byteLength").get<size_t>();
+		if (count==0 || count>16000000 || stream->at("vertexStride")!=sizeof(VertexBoneData) ||
+			word(binaryHeader+4)!=0x004e4942 || binarySize>bytes.size()-binaryBase || view.at("buffer")!=0 ||
+			size!=count*sizeof(VertexBoneData) || offset>binarySize || size>binarySize-offset)
+			throw std::runtime_error("Invalid skeletal LOD GLB stream.");
+		skin.vertices.resize(count);
+		std::memcpy(skin.vertices.data(),bytes.data()+binaryBase+offset,size);
+		for (const auto& section:stream->at("sections"))
+		{
+			const auto first=section.at("firstVertex").get<uint32_t>();
+			const auto source=section.at("sourceSection").get<uint32_t>();
+			if (first>=count || (result.sections.empty()?first!=0:first<=result.sections.back().first))
+				throw std::runtime_error("Invalid skeletal LOD section range.");
+			result.sections.emplace_back(first,source);
+		}
+		if (result.sections.empty() || !skin.IsValid(count))
+			throw std::runtime_error("Invalid skeletal LOD skin weights.");
+		return result;
+	}
+
+	VansGraphics::VansMeshLodSkin RemapSkeletalLodMesh(const SkeletalLodGlb& source,const aiMesh& mesh)
+	{
+		if (source.sections.empty()) return {};
+		if (!mesh.HasTextureCoords(1) || mesh.mNumVertices==0)
+			throw std::runtime_error("Skeletal LOD mesh lost its skin record identities.");
+		VansGraphics::VansMeshLodSkin skin;
+		skin.paletteSignature=source.skin.paletteSignature;
+		skin.boneCount=source.skin.boneCount;
+		skin.vertices.reserve(mesh.mNumVertices);
+		uint32_t sectionBegin=0,sectionEnd=0;
+		for (unsigned i=0;i<mesh.mNumVertices;++i)
+		{
+			const float value=mesh.mTextureCoords[1][i].x;
+			if (!std::isfinite(value) || value<0 || value>=float(source.skin.vertices.size()) || std::floor(value)!=value)
+				throw std::runtime_error("Invalid skeletal LOD skin record identity.");
+			const auto id=uint32_t(value);
+			if (i==0)
+			{
+				const auto next=std::upper_bound(source.sections.begin(),source.sections.end(),id,
+					[](uint32_t index,const auto& range){return index<range.first;});
+				sectionBegin=std::prev(next)->first;
+				sectionEnd=next==source.sections.end()?uint32_t(source.skin.vertices.size()):next->first;
+				skin.sourceSection=std::prev(next)->second;
+			}
+			if (id<sectionBegin || id>=sectionEnd)
+				throw std::runtime_error("Skeletal LOD mesh contains skin records from another source section.");
+			skin.vertices.push_back(source.skin.vertices[id]);
+		}
+		return skin;
+	}
+
 	bool HasMeshGpuUploadTarget(
 		VkDevice logic_device,
 		VkQueue queue,
@@ -360,26 +449,29 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 	const Vans::VansSkeletalMeshImportSettings& skeletalImport,
 	const std::string& cachePath,
 	bool trustCacheWithoutSource,
-	bool extractEmbeddedAnimationClips)
+	bool extractEmbeddedAnimationClips,
+	const Vans::VansReadFileLease* cacheFile,
+	const Vans::VansFileFingerprint* verifiedSource,
+	bool triangleDataOnly)
 {
 	m_IsMultiMesh = true;
 	m_SupportRayTracing = false;
 	m_LogicalDevice = logic_device;
 	m_MeshRawPositionDataEnableCPURead = needCPUData;
 
+	if (TryLoadMeshCache(logic_device, queue, commandbuffer,
+		cachePath, file_name, import_tangent, supportRayTracing,
+		needCPUData, true, scaleFactor, trustCacheWithoutSource, cacheFile,
+		verifiedSource, triangleDataOnly))
+		return;
+
 	if (trustCacheWithoutSource)
 	{
-		if (TryLoadMeshCache(logic_device, queue, commandbuffer,
-			cachePath, file_name, import_tangent, supportRayTracing,
-			needCPUData, true, scaleFactor, trustCacheWithoutSource))
-		{
-			return;
-		}
 		VANS_LOG_ERROR("[MeshCache] Required cooked multi-mesh cache was rejected: " << cachePath);
 		return;
 	}
 
-	Assimp::Importer importer;
+	Vans::VansAssimpFileReader importer;
 	auto processFlag = aiProcess_Triangulate
 		| aiProcess_FlipUVs
 		| aiProcess_GenNormals
@@ -390,7 +482,7 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 	{
 		processFlag |= aiProcess_CalcTangentSpace;
 	}
-	const aiScene* scene = importer.ReadFile(file_name, processFlag);
+	const aiScene* scene = importer.ReadFile(std::filesystem::path(file_name), processFlag);
 	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
 	{
 		VANS_LOG_ERROR("ERROR::ASSIMP (LoadMultiMesh)::" << importer.GetErrorString());
@@ -408,13 +500,9 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 		if (scene->mMeshes[m]->mNumBones > 0)
 			sceneHasBones = true;
 
-	if ((!sceneHasBones || !wind.Empty()) && !scene->HasAnimations() &&
-		TryLoadMeshCache(logic_device, queue, commandbuffer,
-			cachePath, file_name, import_tangent, supportRayTracing,
-			needCPUData, true, scaleFactor, trustCacheWithoutSource))
-	{
-		return;
-	}
+	const auto lodSkin=ReadSkeletalLodGlb(file_name);
+	if (!lodSkin.sections.empty() && (sceneHasBones || scene->HasAnimations() || !wind.Empty() || scaleFactor!=1.f))
+		throw std::runtime_error("Skeletal LOD requires canonical geometry and an external pose palette.");
 
 	// Assimp 的 JoinIdenticalVertices 不比较骨骼权重。只对无骨骼网格执行，
 	// 避免合并渲染属性相同但蒙皮权重不同的顶点；随后按 GPU 后变换缓存重排索引。
@@ -575,9 +663,10 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 				<< " bakedNodeTransform=" << (xform != nullptr ? "true" : "false"));
 		}
 
-		VansMesh* slice = new VansMesh(needCPUData, supportRayTracing);
-        if (!Vans::RemapVegetationWindMesh(wind, *collectedMesh.mesh, slice->m_VegetationWind, windError))
-        { delete slice; throw std::runtime_error(windError); }
+		auto slice = std::make_unique<VansMesh>(needCPUData, supportRayTracing);
+		if (!Vans::RemapVegetationWindMesh(wind, *collectedMesh.mesh, slice->m_VegetationWind, windError))
+			throw std::runtime_error(windError);
+		slice->m_LodSkin=RemapSkeletalLodMesh(lodSkin,*collectedMesh.mesh);
 		if (slice->LoadMeshSubmeshFromScene(logic_device, queue, commandbuffer, scene, collectedMesh.mesh, xform, import_tangent, supportRayTracing, scaleFactor, canWriteStaticCache))
 		{
 			slice->m_SourceNodeName = collectedMesh.nodeName;
@@ -585,69 +674,19 @@ void VansGraphics::VansMesh::LoadMultiMesh(VkDevice& logic_device, VkQueue& queu
 			slice->m_SourceNodeBindModelTransform =
 				ConvertAiMatrixToGlmScaled(collectedMesh.transform, scaleFactor);
 			slice->m_HasNodeTransformAnimation = hasNodeTransformChannel;
-			m_SubMeshes.push_back(slice);
+			m_SubMeshes.push_back(slice.release());
 			m_SubmeshMaterialInfos.push_back(BuildSubmeshMaterialInfo(scene, collectedMesh.mesh, baseDir));
-		}
-		else
-		{
-			delete slice;
 		}
 	}
 
-	if (canWriteStaticCache && SaveMeshCache(cachePath, file_name, import_tangent, true, scaleFactor))
+	if (canWriteStaticCache)
 	{
-		for (VansMesh* slice : m_SubMeshes)
-			if (slice)
-				slice->ReleaseCpuImportDataAfterUpload();
+		SaveMeshCache(cachePath, file_name, import_tangent, true, scaleFactor, verifiedSource);
+		if (logic_device != VK_NULL_HANDLE || triangleDataOnly)
+			DiscardRenderImportData();
 	}
 
 	VANS_LOG("[LoadMultiMesh] Loaded " << m_SubMeshes.size() << " submeshes from: " << file_name);
-}
-
-bool VansGraphics::VansMesh::LoadMeshSubmesh(VkDevice& logic_device, VkQueue& queue,
-	VansVKCommandBuffer* commandbuffer, const std::string& file_name,
-	uint32_t submeshIndex, bool import_tangent, float scaleFactor)
-{
-	VANS_LOG("Load Submesh [" << submeshIndex << "] from : " << file_name);
-
-	m_LogicalDevice = logic_device;
-	m_MeshRawDataCPULoaded = false;
-	m_VertexCount = 0;
-	m_IsSubmesh = true;
-	m_SupportRayTracing = false;
-
-	Assimp::Importer importer;
-	auto processFlag = aiProcess_Triangulate
-		| aiProcess_FlipUVs
-		| aiProcess_GenNormals
-		| aiProcess_GenSmoothNormals
-		| aiProcess_JoinIdenticalVertices
-		| aiProcess_ImproveCacheLocality
-		| aiProcess_SortByPType
-		| aiProcess_ValidateDataStructure;
-	if (import_tangent)
-		processFlag |= aiProcess_CalcTangentSpace;
-
-	const aiScene* scene = importer.ReadFile(file_name, processFlag);
-	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
-	{
-		VANS_LOG_ERROR("ERROR::ASSIMP (LoadMeshSubmesh)::" << importer.GetErrorString());
-		return false;
-	}
-
-	// Collect all aiMesh* in traversal order
-	aiMatrix4x4 identityTransform = MakeIdentityAiMatrix();
-	std::vector<CollectedAiMesh> allMeshes;
-	CollectAiMeshes(scene->mRootNode, scene, identityTransform, "", allMeshes);
-
-	if (submeshIndex >= static_cast<uint32_t>(allMeshes.size()))
-	{
-		VANS_LOG_ERROR("ERROR: submeshIndex " << submeshIndex << " out of range (total=" << allMeshes.size() << ")");
-		return false;
-	}
-
-	const CollectedAiMesh& collectedMesh = allMeshes[submeshIndex];
-	return LoadMeshSubmeshFromScene(logic_device, queue, commandbuffer, scene, collectedMesh.mesh, &collectedMesh.transform, import_tangent, false, scaleFactor);
 }
 
 bool VansGraphics::VansMesh::LoadMeshSubmeshFromScene(VkDevice& logic_device, VkQueue& queue,
@@ -800,72 +839,10 @@ bool VansGraphics::VansMesh::LoadMeshSubmeshFromScene(VkDevice& logic_device, Vk
 
 }
 
-std::vector<std::string> VansGraphics::VansMesh::GetSubmeshMaterialNames(const std::string& file_name)
-{
-	std::vector<std::string> result;
-
-	Assimp::Importer importer;
-	// No tangent calculation or UV flip needed; this path only reads material names.
-	const aiScene* scene = importer.ReadFile(file_name,
-		aiProcess_Triangulate | aiProcess_GenNormals);
-	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
-	{
-		VANS_LOG_ERROR("ERROR::ASSIMP (GetSubmeshMaterialNames)::" << importer.GetErrorString());
-		return result;
-	}
-
-	aiMatrix4x4 identityTransform = MakeIdentityAiMatrix();
-	std::vector<CollectedAiMesh> allMeshes;
-	CollectAiMeshes(scene->mRootNode, scene, identityTransform, "", allMeshes);
-
-	result.reserve(allMeshes.size());
-	for (const CollectedAiMesh& collectedMesh : allMeshes)
-	{
-		std::string matName;
-		if (collectedMesh.mesh->mMaterialIndex < scene->mNumMaterials)
-		{
-			aiString aiMatName;
-			scene->mMaterials[collectedMesh.mesh->mMaterialIndex]->Get(AI_MATKEY_NAME, aiMatName);
-			matName = aiMatName.C_Str();
-		}
-		result.push_back(matName);
-	}
-
-	return result;
-}
-
-std::vector<VansGraphics::FBXSubmeshMaterialInfo> VansGraphics::VansMesh::GetSubmeshMaterialInfos(const std::string& file_name)
-{
-	std::vector<FBXSubmeshMaterialInfo> result;
-
-	Assimp::Importer importer;
-	const aiScene* scene = importer.ReadFile(file_name,
-		aiProcess_Triangulate | aiProcess_GenNormals);
-	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
-	{
-		VANS_LOG_ERROR("ERROR::ASSIMP (GetSubmeshMaterialInfos)::" << importer.GetErrorString());
-		return result;
-	}
-
-	std::string baseDir = std::filesystem::path(file_name).parent_path().string();
-
-	aiMatrix4x4 identityTransform = MakeIdentityAiMatrix();
-	std::vector<CollectedAiMesh> allMeshes;
-	CollectAiMeshes(scene->mRootNode, scene, identityTransform, "", allMeshes);
-
-	result.reserve(allMeshes.size());
-	for (const CollectedAiMesh& collectedMesh : allMeshes)
-	{
-		result.push_back(BuildSubmeshMaterialInfo(scene, collectedMesh.mesh, baseDir));
-	}
-
-	return result;
-}
-
 uint32_t VansGraphics::VansMesh::ProbeSubmeshCount(const std::string& file_name)
 {
-	Assimp::Importer importer;
-	const aiScene* scene = importer.ReadFile(file_name,
+	Vans::VansAssimpFileReader importer;
+	const aiScene* scene = importer.ReadFile(std::filesystem::path(file_name),
 		aiProcess_Triangulate | aiProcess_GenNormals);
 	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
 		return 0;

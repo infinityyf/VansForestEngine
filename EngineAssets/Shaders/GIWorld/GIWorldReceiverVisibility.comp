@@ -28,7 +28,9 @@ void main()
     uint key=GI_ReceiverProbe(records[task.x],task.y);
     uint region=GI_ReceiverProbeRegion(key),probe=GI_ReceiverProbeIndex(key);
     if(!GI_LayoutRegionUsesWorld(region))return;
-    GIProbeState state=currentStates[nonuniformEXT(region)].states[probe];
+    uint address=GI_ProbeStateAddress(region,probe);
+    if(address==GI_INVALID_ADDRESS)return;
+    GIProbeState state=currentStates[nonuniformEXT(region)].states[address];
     ivec3 counts=ivec3(regions[region].countsPriority.xyz);
     vec3 Q=GI_LayoutProbePosition(region,probe,counts,regions[region].minimum.xyz,regions[region].sizeBias.xyz/vec3(counts));
     Q+=state.traceOffsetAndBackface.xyz;

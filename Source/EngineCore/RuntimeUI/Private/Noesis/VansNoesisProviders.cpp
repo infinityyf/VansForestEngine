@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 
@@ -158,11 +159,11 @@ std::string ResolveUIPath(
 }
 // ── 文件读取辅助 ──────────────────────────────────────────────────────
 
-static std::vector<uint8_t> ReadFileToBuffer(const std::string& fullPath)
+static std::vector<uint8_t> ReadFileToBuffer(const std::string& fullPath, std::uint64_t maxBytes)
 {
     std::string bytes;
     std::string error;
-    if (!Vans::VansFileStorage::ReadAllBytes(fullPath, bytes, error) || bytes.empty())
+    if (!Vans::VansFileStorage::ReadAllBytes(fullPath, bytes, error, maxBytes) || bytes.empty())
         return {};
     return std::vector<uint8_t>(bytes.begin(), bytes.end());
 }
@@ -203,7 +204,7 @@ Noesis::Ptr<Noesis::Stream> VansNoesisXamlProvider::LoadXaml(const Noesis::Uri& 
 	}
 	const std::shared_ptr<const VansUIXamlAsset> xaml =
 		m_ProjectManager->GetAssetObjectRepository().ResolveLatest<VansUIXamlAsset>(guid);
-	if (!xaml || xaml->bytes.empty())
+	if (!xaml || xaml->bytes.empty() || xaml->bytes.size() > (std::numeric_limits<std::uint32_t>::max)())
 	{
 		VANS_LOG_ERROR("[NoesisXamlProvider] XAML memory snapshot is unavailable: "
 			<< guid.ToString());
@@ -231,7 +232,7 @@ Noesis::TextureInfo VansNoesisTextureProvider::GetTextureInfo(const Noesis::Uri&
     const std::string fullPath = ResolveUIPath(
         uri.Str(), m_ProjectManager, m_PathResolver);
 
-    auto buffer = ReadFileToBuffer(fullPath);
+    auto buffer = ReadFileToBuffer(fullPath, (std::numeric_limits<int>::max)());
     if (buffer.empty())
     {
         VANS_LOG_ERROR("[NoesisTextureProvider] Texture not found: uri='" << uri.Str()
@@ -265,7 +266,7 @@ Noesis::Ptr<Noesis::Texture> VansNoesisTextureProvider::LoadTexture(
     const std::string fullPath = ResolveUIPath(
         uri.Str(), m_ProjectManager, m_PathResolver);
 
-    auto buffer = ReadFileToBuffer(fullPath);
+    auto buffer = ReadFileToBuffer(fullPath, (std::numeric_limits<int>::max)());
     if (buffer.empty())
     {
         VANS_LOG_ERROR("[NoesisTextureProvider] Texture not found: uri='" << uri.Str()
@@ -543,7 +544,7 @@ Noesis::FontSource VansNoesisFontProvider::MatchFont(
     auto& data = m_FontDataCache[path];
     if (data.empty())
     {
-        data = ReadFileToBuffer(path);
+        data = ReadFileToBuffer(path, (std::numeric_limits<std::uint32_t>::max)());
         if (data.empty())
         {
             m_FontDataCache.erase(path);

@@ -120,9 +120,10 @@ bool VansAudioNode::OpenStatic()
 // ---------------------------------------------------------------------------
 bool VansAudioNode::OpenStreaming()
 {
+    m_StopDecode.store(false);
     m_Decoder = std::make_unique<VansAudioDecoder>();
     const int targetChannels = m_Properties.m_Spatial ? 1 : 2;
-    if (!m_Decoder->Open(m_Properties.m_FilePath, targetChannels))
+    if (!m_Decoder->Open(m_Properties.m_FilePath, targetChannels, 48000, &m_StopDecode))
     {
         VANS_LOG_ERROR("[VansAudioNode] Streaming open failed: " << m_Properties.m_FilePath);
         m_Decoder.reset();

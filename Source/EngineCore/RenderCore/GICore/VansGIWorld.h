@@ -21,6 +21,12 @@ namespace VansGraphics
     class VansVKCommandBuffer;
     class VansTexture;
     struct VansFrameSubmitNode;
+    struct GIWorldBakeScope
+    {
+        GIWorldBounds bounds;
+        bool terrain;
+        bool vegetation;
+    };
     enum class VansGIWorldFrameAccess { Trace, Lighting, Sample };
     struct alignas(16) GIWorldParameters
     {
@@ -32,10 +38,12 @@ namespace VansGraphics
         glm::vec4 voxelMin{0};
         glm::vec4 voxelMax{0};
         std::array<glm::uvec4,16> heightLevels{};
+        glm::vec4 farCanopyGrid{0};
+        glm::uvec4 farCanopyPages{0};
     };
     // data：体素首址、就绪标记、64 位 2×2×2 子块占用掩码。
     struct alignas(16) GIWorldPageGPU { glm::ivec4 key{0}; glm::uvec4 data{~0u,0u,0u,0u}; };
-    static_assert(sizeof(GIWorldParameters)==368 && sizeof(GIWorldPageGPU)==32);
+    static_assert(sizeof(GIWorldParameters)==400 && sizeof(GIWorldPageGPU)==32);
     struct GIWorldSourceUpdateStats
     {
         uint64_t updatedChunks=0,removedChunks=0,submittedInstances=0,preparedInstances=0;
@@ -62,12 +70,17 @@ namespace VansGraphics
         VansGIWorld(const VansGIWorld&)=delete;
         VansGIWorld& operator=(const VansGIWorld&)=delete;
         void Initialize(VansVKDevice& device,VansScene& scene,const GIWorldSettings& settings,bool hardware,uint32_t rayCapacity,
-            const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
+            const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials,const GIWorldBakeScope* bakeScope=nullptr);
         VansGIWorldUploadWork RecordUpdates(VansVKCommandBuffer& command);
         void AppendFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages,
             VansGIWorldFrameAccess access) const;
         // 上帧反馈完成之后、安排本帧探针之前发布 CPU 索引；GPU 上传在同帧 trace 之前。
-        const GIWorldDirtyRegions* PrepareUpdates();
+        struct PreparedSourceChange
+        {
+            const GIWorldDirtyRegions& regions;
+            bool residencyOnly;
+        };
+        std::optional<PreparedSourceChange> PrepareUpdates();
         bool QueueSourceChanges(GIVoxelSourceChanges changes);
         void ApplyMaterials(const std::shared_ptr<const VansGIVoxelMaterialInputs>& inputs);
         GIWorldSourceUpdateStats SourceUpdateStats() const { return m_SourceUpdateStats; }
@@ -80,6 +93,7 @@ namespace VansGraphics
         std::optional<GIWorldBounds> TakeLightingChanges()
         {auto changed=m_PendingLightingBounds;m_PendingLightingBounds.reset();return changed;}
         bool IsPositionValid(glm::vec3 position, float clearance) const override;
+        std::optional<GIWorldBounds> TerrainBounds() const;
         VansGeometrySurfaceMeasure MeasureSurface(
             glm::vec3 minimum, glm::vec3 maximum) const override;
         void SetViewCenter(glm::vec3 center) { m_ViewCenter=center; }
@@ -143,6 +157,7 @@ namespace VansGraphics
         size_t m_TemplateCells=0,m_PendingTemplateBytes=0;
         void SubmitCapture(const std::shared_ptr<VansGITemplateCapture>& capture,const std::vector<std::shared_ptr<SourceTemplate>>& definitions);
         std::shared_ptr<SourceTemplate> FindTemplate(const GIVoxelSource& source) const;
+        std::shared_ptr<SourceTemplate> ResolveInitialTemplate(const GIVoxelSource& source);
         std::shared_ptr<SourceTemplate> CaptureTemplate(const GIVoxelSource& source,uint32_t materialBase,
             std::vector<glm::vec4>& materials,size_t byteBudget);
         struct InstanceSource { std::shared_ptr<SourceTemplate> definition; std::vector<glm::mat4> transforms; };
@@ -151,6 +166,7 @@ namespace VansGraphics
         // 从最后一次发布起累计变更；空指针是已确认删除。提交线程只复制这些键。
         using SourceChanges=std::map<std::string,std::shared_ptr<const InstanceSource>>;
         SourceChanges m_SourceChanges;
+        bool m_SourceGeometryChanged = false;
         SourceChunks m_SourceChunks;
         // 已发布几何正在退出/替换时的查询租约；CPU 构建页表始终保持原始就绪状态。
         std::map<std::string,std::vector<GIWorldBounds>> m_SourceInvalidations;
@@ -187,7 +203,7 @@ namespace VansGraphics
             std::string error;
             std::unique_ptr<VansGIWorldBuilder> replacement;
             std::vector<GIWorldBrick> bricks;
-            bool sourcesChanged=false;
+            bool sourcesChanged=false,sourceGeometryChanged=false;
             uint64_t instanceGeneration=0;
             uint64_t preparedInstances=0;
             GIWorldDirtyRegions changed;

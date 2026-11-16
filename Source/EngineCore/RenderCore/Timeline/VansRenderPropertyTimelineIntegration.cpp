@@ -526,7 +526,7 @@ public:
 			created.instanceKey = "Timeline.MaterialParameter." + std::to_string(context.writer.index) + "." +
 				std::to_string(context.writer.generation) + "." + std::to_string(reinterpret_cast<std::uintptr_t>(node));
 			created.instance = m_Scene.GetMaterialManager()->AcquireRuntimeMaterialInstance(
-				created.instanceKey, *created.previous, m_Scene.GetGlobalDescriptorSet());
+				created.instanceKey, *created.previous);
 			return created;
 		});
 		if (!state || !state->instance)

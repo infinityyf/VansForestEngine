@@ -6,6 +6,7 @@ const uint GI_RECEIVER_FAIR_ANCHORS = 1024u;
 const uint GI_RECEIVER_FAIR_RAYS = GI_RECEIVER_FAIR_ANCHORS * 16u;
 const uint GI_RECEIVER_REFRESH_FRAMES = 32u;
 const uint GI_RECEIVER_URGENT_RAYS = GI_RECEIVER_RAY_BUDGET - GI_RECEIVER_FAIR_RAYS;
+const uint GI_RECEIVER_ALTERNATE_RECORDS = 2048u;
 // Work: fair prefix, disoccluded/blocked-edge queue, stable-surface missing queue.
 // Both queues stage at most URGENT_RAYS tasks; Trace consumes only one shared budget.
 // counters: high requested, fair+high accepted, low requested, low accepted.
@@ -21,7 +22,7 @@ struct GIReceiverVisibilityRecord
     vec4 surface;
     uvec4 metadata; // firstRegion (diagnostic), traceFrame, knownMask, visibleMask
     uvec4 probes[4];
-    vec4 anchor; // x：像素世界尺寸；y：地形；z：对齐保留位；w：本帧补测前 known/visible 位模式。
+    vec4 anchor; // x：像素世界尺寸；y：地形；z：本帧备用记录序号加一；w：补测前 known/visible 位模式。
 };
 uint GI_ReceiverProbe(GIReceiverVisibilityRecord r, uint i) { return r.probes[i >> 2u][i & 3u]; }
 // 一个身份包含区域和区域内槽位；相邻层相同槽号不是同一个 Probe。

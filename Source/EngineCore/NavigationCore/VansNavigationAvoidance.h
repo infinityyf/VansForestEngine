@@ -1,6 +1,7 @@
 #pragma once
 #include "VansNavigationQueryContext.h"
 #include <memory>
+#include <vector>
 
 namespace Vans
 {
@@ -41,6 +42,9 @@ public:
     bool AddObstacle(std::uint64_t identity,std::uint32_t map,std::uint32_t profileMask,
         const VansNavigationObstacleGeometry& geometry,const glm::vec3& velocity);
     VansNavigationAvoidanceResult SelectVelocity(int agent,const glm::vec3& preferred,float maximumSpeed,const VansNavigationLocalBoundary& boundary);
+    // Collect same-map agents from the cells covering the requested horizontal range.
+    // The caller applies its contact predicate and handles unavailable grid coverage.
+    bool CollectAgentCandidates(int agent, float rangeMeters, std::vector<std::uint64_t>& identities) const;
 private:
     struct State;
     std::unique_ptr<State> m_State;

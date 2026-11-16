@@ -1,4 +1,6 @@
 #pragma once
+
+#include "../../../../EngineAssets/Shaders/Lights/LightCapacity.h"
 #include <vulkan/vulkan.h>
 #include <array>
 #include <vector>
@@ -74,6 +76,8 @@ namespace VansGraphics
 		GLOBAL_BINDING_RAIN_TRANSPORT_PARAMETERS = 49,
 		GLOBAL_BINDING_BINDLESS_TEXTURES        = 50,
         GLOBAL_BINDING_TRANSPARENCY_MEASUREMENT = 51,
+        GLOBAL_BINDING_WORLD_SHADOW_DEPTH        = LIGHT_WORLD_SHADOW_DEPTH_BINDING,
+        GLOBAL_BINDING_WORLD_SHADOW_VIEW         = LIGHT_WORLD_SHADOW_VIEW_BINDING,
 	};
 
 	// ====================================================================
@@ -517,22 +521,12 @@ namespace VansGraphics
 		SSR_TRACE_BINDING_ROUGHNESS  = 1,
 		SSR_TRACE_BINDING_POSITION   = 2,
 		SSR_TRACE_BINDING_HIZ        = 3,
-		SSR_TRACE_BINDING_HIT        = 4,
-		SSR_TRACE_BINDING_PDF        = 5,
+		SSR_TRACE_BINDING_RESULT     = 4,
+		SSR_TRACE_BINDING_HIT_DISTANCE = 5,
 		SSR_TRACE_BINDING_RAY_LIST   = 6,
 		SSR_TRACE_BINDING_CONTROL    = 7,
-	};
-
-	// --- SSR Resolve Compute Pass ---
-	enum SSRResolvePassBinding : uint32_t
-	{
-		SSR_RESOLVE_BINDING_COLOR      = 0,
-		SSR_RESOLVE_BINDING_ROUGHNESS  = 1,
-		SSR_RESOLVE_BINDING_NORMAL     = 2,
-		SSR_RESOLVE_BINDING_POSITION   = 3,
-		SSR_RESOLVE_BINDING_HIT        = 4,
-		SSR_RESOLVE_BINDING_PDF        = 5,
-		SSR_RESOLVE_BINDING_RESULT     = 6,
+		SSR_TRACE_BINDING_COLOR      = 8,
+		SSR_TRACE_BINDING_MOTION     = 9,
 	};
 
 	// --- SSR Temporal-AA Compute Pass ---
@@ -545,7 +539,10 @@ namespace VansGraphics
 		SSR_TAA_BINDING_RESULT         = 4,
 		SSR_TAA_BINDING_MOTION_VECTOR  = 5,
 		SSR_TAA_BINDING_NORMAL         = 6,
-		SSR_TAA_BINDING_ROUGHNESS      = 7,
+        SSR_TAA_BINDING_ROUGHNESS      = 7,
+        SSR_TAA_BINDING_SURFACE_A      = 8,
+        SSR_TAA_BINDING_SURFACE_B      = 9,
+        SSR_TAA_BINDING_HIT_DISTANCE   = 10,
 	};
 
 	// --- TileLight Build Compute Pass (Set 1, write access) ---
@@ -577,6 +574,7 @@ namespace VansGraphics
 		SSGI_ATROUS_BINDING_POSITION = 2,
 		SSGI_ATROUS_BINDING_MATERIAL = 3,
 		SSGI_ATROUS_BINDING_OUTPUT_GI = 4,
+		SSGI_ATROUS_BINDING_FILTERED_COVERAGE = 5,
 	};
 
 	enum AmbientSkyCachePassBinding : uint32_t
@@ -703,7 +701,6 @@ namespace VansGraphics
 		WATER_COMP_BINDING_VOLUME_DEPTH  = 10,
 		WATER_COMP_BINDING_SCENE_COLOR   = 11,
 		WATER_COMP_BINDING_CASCADE_SHADOW = 12,
-		WATER_COMP_BINDING_SKY_SPECULAR = 13, // Water 私有实时天空，不重绑全局 IBL。
 		WATER_COMP_BINDING_SSR_PARAMS = 14, // 借用当前帧既有 SSR 参数，无第二份快照。
 	};
 
@@ -941,17 +938,17 @@ namespace VansGraphics
             std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
         static void CreateAndAllocate_GTAODenoise(VkDescriptorSetLayout& outLayout,
             std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
-		static void CreateAndAllocate_SSGI(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
-		static void CreateAndAllocate_SSGIProbeCache(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 2);
+		static void CreateAndAllocate_SSGI(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1, bool directional = false, bool partitioned = false, bool splitReconstruction = false);
+		static void CreateAndAllocate_SSGIProbeCache(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 2, bool directional = false, bool partitioned = false);
 		static void CreateAndAllocate_ScreenSpaceShadow(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_CascadeShadowMinMax(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
 		static void CreateAndAllocate_SSGITemporal(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 2);
-		static void CreateAndAllocate_SSGIAtrous(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
+		static void CreateAndAllocate_SSGIAtrous(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets,
+			uint32_t setCount, bool captureCoverage);
 		static void CreateAndAllocate_AmbientSkyCache(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static bool CreateAndAllocate_Atmosphere(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
         static bool CreateAndAllocate_SceneMediaResolve(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
 		static void CreateAndAllocate_SSR_Trace(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
-		static void CreateAndAllocate_SSR_Resolve(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_SSR_TemporalAA(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_HIZ(std::vector<VkDescriptorSetLayout>& outLayouts, std::vector<VkDescriptorSet>& outSets, uint32_t mipCount);
 		static void CreateAndAllocate_HIZSeed(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);

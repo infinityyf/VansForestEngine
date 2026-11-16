@@ -45,7 +45,13 @@ void main()
     uint reuseStatus=((work.w&GI_WORK_REUSE_GEOMETRY)!=0u?GI_FEEDBACK_GEOMETRY_REUSED:0u)|
         ((work.w&GI_WORK_STARTUP)!=0u?GI_FEEDBACK_STARTUP:0u);
     uint offset = GI_WorkRayOffset(activeLinear);
-    GIProbeState state = probeStates.states[work.x];
+    uint stateAddress=GI_ProbeStateAddress(giProbeWork.header.z,work.x);
+    GIProbeState state = probeStates.states[stateAddress];
+    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,state.relocationAndConfidence.xyz))
+    {
+        if(lane==0u)feedback.records[activeLinear]=uvec4(work.x,GI_FEEDBACK_DEFERRED,GI_WorkRayCount(activeLinear),work.z);
+        return;
+    }
     float cell = giProbeWork.header.w != 0u ? GI_LayoutPosition(giProbeWork.header.z, work.x).w :
         min(giDispatch.gridParams.x, min(giDispatch.gridParams.y, giDispatch.gridParams.z));
     float clearance=cell*.1;
@@ -137,7 +143,8 @@ void main()
     state.traceOffsetAndBackface = vec4(traceOffset, ratio);
     state.relocationAndConfidence = vec4(moved ? target : traceOffset, contributes);
     state.metadata = uvec4(1u, giProbeWork.arena.z, rays, closeBackfaces);
-    probeStates.states[work.x] = state;
+    if(GI_LayoutIsFixedWorld())state.metadata.w=GI_ProbeSlotGeneration(giProbeWork.header.z,work.x);
+    probeStates.states[stateAddress] = state;
     uint feedbackStatus=GI_FEEDBACK_COMPLETE;
     feedback.records[activeLinear] = uvec4(work.x, feedbackStatus|reuseStatus, rays, work.z);
 }

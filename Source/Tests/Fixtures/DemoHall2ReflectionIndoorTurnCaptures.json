@@ -1,0 +1,14 @@
+{
+  "mode": "play",
+  "giMode": "fixedWorldDDGI",
+  "endAfterAcceptedFrames": 2590,
+  "events": [],
+  "captures": [
+    {"afterAcceptedFrames": 480, "display": true, "giViews": true},
+    {"afterAcceptedFrames": 840, "display": true, "giViews": true},
+    {"afterAcceptedFrames": 1200, "display": true, "giViews": true},
+    {"afterAcceptedFrames": 1560, "display": true, "giViews": true},
+    {"afterAcceptedFrames": 1920, "display": true, "giViews": true},
+    {"afterAcceptedFrames": 2280, "display": true, "giViews": true}
+  ]
+}

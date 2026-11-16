@@ -21,6 +21,25 @@ VansDerivedArtifactLocation VansDerivedArtifactLayout::ModelLodAuthoringAssetSet
         VansDerivedArtifactClass::AuthoringAssetSet};
 }
 
+VansDerivedArtifactLocation VansDerivedArtifactLayout::ReflectionProbeAuthoringAssetSet(
+    const std::filesystem::path& assetsRoot, VansAssetGuid sceneGuid, VansAssetGuid partitionGuid)
+{
+    if (assetsRoot.empty() || !sceneGuid.IsValid() || !partitionGuid.IsValid()) return {};
+    return {(ReflectionProbeAssetRoot(assetsRoot) / sceneGuid.ToString() / partitionGuid.ToString()).lexically_normal(),
+        VansDerivedArtifactClass::AuthoringAssetSet};
+}
+
+std::filesystem::path VansDerivedArtifactLayout::ReflectionProbeAssetRoot(const std::filesystem::path& assetsRoot)
+{
+    return assetsRoot / "Generated" / "ReflectionProbes";
+}
+
+std::filesystem::path VansDerivedArtifactLayout::ReflectionProbeCubeName(VansAssetGuid probeGuid)
+{
+    if (!probeGuid.IsValid()) return {};
+    return probeGuid.ToString() + ".dds";
+}
+
 VansDerivedArtifactLocation VansDerivedArtifactLayout::PcgSplineRegenerableCache(
     const std::filesystem::path& projectRoot,VansAssetGuid splineGuid)
 {
@@ -53,6 +72,14 @@ VansDerivedArtifactLocation VansDerivedArtifactLayout::ProjectBuiltInArtifactRoo
     if(artifactRoot.empty())return {};
     return {(artifactRoot/"Engine").lexically_normal(),
         VansDerivedArtifactClass::RegenerableCache};
+}
+
+VansDerivedArtifactLocation VansDerivedArtifactLayout::ProjectFileFingerprints(
+    const std::filesystem::path& artifactRoot)
+{
+    if (artifactRoot.empty())
+        return {};
+    return {artifactRoot / "AssetFileFingerprints.json", VansDerivedArtifactClass::RegenerableCache};
 }
 
 VansDerivedArtifactLocation VansDerivedArtifactLayout::ProjectShaderCache(

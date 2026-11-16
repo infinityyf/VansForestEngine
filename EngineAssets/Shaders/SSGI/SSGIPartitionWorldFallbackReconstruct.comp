@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// 与前一阶段保持相同16x8像素映射；只处理 mask 指定的原世界回退。
+#define SSGI_PARTITIONED 1
+#define SSGI_SPLIT_WORLD 1
+#include "SSGIDirectionalReconstructMain.glsl"

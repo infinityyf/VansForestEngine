@@ -1,6 +1,10 @@
 #include "VansMediaDecodeSession.h"
+#include "../IOCore/VansReadFile.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <limits>
 
 extern "C"
 {
@@ -8,6 +12,7 @@ extern "C"
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/mem.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
@@ -26,6 +31,11 @@ enum class VansMediaStreamKind
 
 struct VansMediaDecodeState
 {
+    Vans::VansReadFileLease m_InputFile;
+    std::int64_t m_InputPosition = 0;
+    const std::atomic<bool>* m_StopRequested = nullptr;
+    bool m_InputFailed = false;
+    AVIOContext* m_Input = nullptr;
     AVFormatContext* m_Format = nullptr;
     AVCodecContext* m_Codec = nullptr;
     SwrContext* m_Resampler = nullptr;
@@ -47,6 +57,63 @@ struct VansMediaDecodeState
 
 namespace
 {
+int IsReadCancelled(void* opaque)
+{
+    const auto& state = *static_cast<VansMediaDecodeState*>(opaque);
+    return state.m_StopRequested &&
+        state.m_StopRequested->load(std::memory_order_relaxed);
+}
+
+int ReadMediaBytes(void* opaque, std::uint8_t* buffer, int capacity)
+{
+    auto& state = *static_cast<VansMediaDecodeState*>(opaque);
+    if (IsReadCancelled(opaque))
+        return AVERROR_EXIT;
+    const auto position = static_cast<std::uint64_t>(state.m_InputPosition);
+    const auto size = state.m_InputFile.Size();
+    if (position >= size)
+        return AVERROR_EOF;
+    if (capacity <= 0)
+        return AVERROR(EINVAL);
+    const auto count = std::min<std::uint64_t>(size - position, capacity);
+    if (Vans::VansReadAt(state.m_InputFile, position, buffer, static_cast<std::size_t>(count)))
+    {
+        state.m_InputFailed = true;
+        return AVERROR(EIO);
+    }
+    if (IsReadCancelled(opaque))
+        return AVERROR_EXIT;
+    state.m_InputPosition += static_cast<std::int64_t>(count);
+    return static_cast<int>(count);
+}
+
+std::int64_t SeekMediaBytes(void* opaque, std::int64_t offset, int whence)
+{
+    auto& state = *static_cast<VansMediaDecodeState*>(opaque);
+    if (IsReadCancelled(opaque))
+        return AVERROR_EXIT;
+    const auto size = static_cast<std::int64_t>(state.m_InputFile.Size());
+    std::int64_t base = 0;
+    switch (whence & ~AVSEEK_FORCE)
+    {
+    case AVSEEK_SIZE: return size;
+    case SEEK_SET: break;
+    case SEEK_CUR: base = state.m_InputPosition; break;
+    case SEEK_END: base = size; break;
+    default: return AVERROR(EINVAL);
+    }
+    if (offset < -base || offset > (std::numeric_limits<std::int64_t>::max)() - base)
+        return AVERROR(EINVAL);
+    state.m_InputPosition = base + offset;
+    return state.m_InputPosition;
+}
+
+// 已授权的媒体资源是一个本地文件。容器不能借解码会话另开物理路径或 URL。
+int RejectNestedMediaInput(AVFormatContext*, AVIOContext**, const char*, int, AVDictionary**)
+{
+    return AVERROR(ENOSYS);
+}
+
 void ResetDecodeProgress(VansMediaDecodeState& state)
 {
     if (state.m_Packet)
@@ -55,6 +122,7 @@ void ResetDecodeProgress(VansMediaDecodeState& state)
         av_frame_unref(state.m_Frame);
     state.m_PacketPending = false;
     state.m_InputEnded = false;
+    state.m_InputFailed = false;
     state.m_DrainSent = false;
 }
 
@@ -65,6 +133,8 @@ VansMediaDecodeStatus ReceiveFrame(
 {
     for (;;)
     {
+        if (IsReadCancelled(&state))
+            return VansMediaDecodeStatus::EndOfStream;
         const int receiveResult = avcodec_receive_frame(state.m_Codec, state.m_Frame);
         if (receiveResult >= 0)
             return VansMediaDecodeStatus::FrameReady;
@@ -112,6 +182,13 @@ VansMediaDecodeStatus ReceiveFrame(
             const int readResult = av_read_frame(state.m_Format, state.m_Packet);
             if (readResult < 0)
             {
+                if (IsReadCancelled(&state))
+                    return VansMediaDecodeStatus::EndOfStream;
+                if (state.m_InputFailed)
+                {
+                    error = "Media source could not supply the requested bytes";
+                    return VansMediaDecodeStatus::Failed;
+                }
                 state.m_InputEnded = true;
                 break;
             }
@@ -128,11 +205,46 @@ VansMediaDecodeStatus ReceiveFrame(
 
 bool OpenStream(
     VansMediaDecodeState& state,
-    const std::string& filePath,
+    const std::filesystem::path& filePath,
     AVMediaType mediaType,
-    std::string& error)
+    std::string& error,
+    const std::atomic<bool>* stopRequested)
 {
-    if (avformat_open_input(&state.m_Format, filePath.c_str(), nullptr, nullptr) < 0)
+    if (const auto openError = Vans::VansOpenRead(filePath, state.m_InputFile))
+    {
+        error = openError.Message();
+        return false;
+    }
+    if (state.m_InputFile.Size() > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()))
+    {
+        error = "Media file exceeds the supported seek range";
+        return false;
+    }
+    state.m_StopRequested = stopRequested;
+
+    constexpr int bufferSize = 32 * 1024;
+    auto* buffer = static_cast<std::uint8_t*>(av_malloc(bufferSize));
+    if (buffer)
+        state.m_Input = avio_alloc_context(buffer, bufferSize, 0, &state, ReadMediaBytes, nullptr, SeekMediaBytes);
+    if (!state.m_Input)
+    {
+        av_free(buffer);
+        error = "Media I/O buffer allocation failed";
+        return false;
+    }
+    state.m_Format = avformat_alloc_context();
+    if (!state.m_Format)
+    {
+        error = "Media container context allocation failed";
+        return false;
+    }
+    state.m_Format->pb = state.m_Input;
+    state.m_Format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    state.m_Format->interrupt_callback = { IsReadCancelled, &state };
+    state.m_Format->io_open = RejectNestedMediaInput;
+    // 保留文件名用于格式探测，输入字节由 AVIO 回调提供。
+    const std::string probeName = filePath.u8string();
+    if (avformat_open_input(&state.m_Format, probeName.c_str(), nullptr, nullptr) < 0)
     {
         error = "Media container could not be opened";
         return false;
@@ -214,10 +326,11 @@ VansMediaDecodeSession::~VansMediaDecodeSession()
 }
 
 bool VansMediaDecodeSession::OpenAudio(
-    const std::string& filePath,
+    const std::filesystem::path& filePath,
     int targetChannels,
     int targetSampleRate,
-    std::string& error)
+    std::string& error,
+    const std::atomic<bool>* stopRequested)
 {
     Close();
     error.clear();
@@ -226,7 +339,7 @@ bool VansMediaDecodeSession::OpenAudio(
         error = "Audio media path is empty";
         return false;
     }
-    if (!OpenStream(*m_State, filePath, AVMEDIA_TYPE_AUDIO, error))
+    if (!OpenStream(*m_State, filePath, AVMEDIA_TYPE_AUDIO, error, stopRequested))
     {
         Close();
         return false;
@@ -265,8 +378,9 @@ bool VansMediaDecodeSession::OpenAudio(
 }
 
 bool VansMediaDecodeSession::OpenVideo(
-    const std::string& filePath,
-    std::string& error)
+    const std::filesystem::path& filePath,
+    std::string& error,
+    const std::atomic<bool>* stopRequested)
 {
     Close();
     error.clear();
@@ -275,7 +389,7 @@ bool VansMediaDecodeSession::OpenVideo(
         error = "Video media path is empty";
         return false;
     }
-    if (!OpenStream(*m_State, filePath, AVMEDIA_TYPE_VIDEO, error))
+    if (!OpenStream(*m_State, filePath, AVMEDIA_TYPE_VIDEO, error, stopRequested))
     {
         Close();
         return false;
@@ -306,6 +420,11 @@ void VansMediaDecodeSession::Close()
         avcodec_free_context(&m_State->m_Codec);
     if (m_State->m_Format)
         avformat_close_input(&m_State->m_Format);
+    if (m_State->m_Input)
+    {
+        av_freep(&m_State->m_Input->buffer);
+        avio_context_free(&m_State->m_Input);
+    }
 
     *m_State = VansMediaDecodeState{};
 }

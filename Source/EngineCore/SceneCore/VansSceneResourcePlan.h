@@ -2,6 +2,10 @@
 
 #include "../AssetCore/VansSkeletalMeshImportSettings.h"
 #include "../AssetCore/VansRenderPassAsset.h"
+#include "../AssetCore/VansTextureStreamingPolicy.h"
+#include "../Util/VansFileFingerprint.h"
+
+#include <optional>
 
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +28,8 @@ struct VansSceneMeshResourceRequest
 	bool loadMultiMesh = false;
 	VansSkeletalMeshImportSettings skeletalImport;
 	bool cookedOnly = false;
+	bool uploadGpu = true;
+	std::optional<VansFileFingerprint> sourceFingerprint;
 };
 
 inline bool RequiresMeshTangentImport(const VansSceneMeshResourceRequest& request)
@@ -48,6 +54,7 @@ struct VansSceneTextureResourceRequest
 	std::string addressMode = "repeat";
 	bool retainRgba8Pixels = false;
 	bool cookedOnly = false;
+	VansTextureStreamFallback streamFallback = VansTextureStreamFallback::None;
 };
 
 struct VansSceneAudioResourceRequest
@@ -123,5 +130,6 @@ struct VansSceneResourceBuildPlan
 	std::vector<ProjectRenderPass> projectRenderPasses;
 	bool includeDefaultTextureSet = true;
 	bool loadRegisteredShaders = true;
+	std::vector<std::string> materialGuids;
 };
 }

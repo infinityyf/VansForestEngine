@@ -44,12 +44,6 @@ struct VansSceneAuthoringLightProjection
 	VansSceneAuthoringLightConfig config;
 };
 
-struct VansSceneAuthoringMaterialOverrideProjection
-{
-	std::string slot;
-	std::string materialGuid;
-};
-
 struct VansSceneAuthoringEntityProjection
 {
 	std::string entityGuid;
@@ -58,6 +52,5 @@ struct VansSceneAuthoringEntityProjection
 	std::optional<VansSceneAuthoringTransformProjection> transform;
 	std::vector<VansSceneAuthoringComponentProjection> components;
 	std::vector<VansSceneAuthoringLightProjection> lights;
-	std::vector<VansSceneAuthoringMaterialOverrideProjection> materialOverrides;
 };
 }

@@ -18,6 +18,28 @@ bool SameQueryBounds(const VansRenderBounds& a, const VansRenderBounds& b)
 		a.obb.axisY == b.obb.axisY && a.obb.axisZ == b.obb.axisZ &&
 		a.obb.halfExtent == b.obb.halfExtent;
 }
+
+bool Overlaps(const VansRenderAABB& a, const VansRenderAABB& b)
+{
+	return glm::all(glm::lessThanEqual(a.min, b.max)) &&
+		glm::all(glm::greaterThanEqual(a.max, b.min));
+}
+}
+
+bool VansRenderBoundsIndex::IntersectsAABB(const VansRenderAABB& bounds) const
+{
+	return !m_Nodes.empty() && bounds.IsValid() && IntersectsAABB(0, bounds);
+}
+
+bool VansRenderBoundsIndex::IntersectsAABB(std::uint32_t nodeIndex, const VansRenderAABB& bounds) const
+{
+	const Node& node = m_Nodes[nodeIndex];
+	if (!Overlaps(node.bounds, bounds)) return false;
+	if (!node.leaf)
+		return IntersectsAABB(node.left, bounds) || IntersectsAABB(node.right, bounds);
+	for (std::uint32_t i = node.begin; i < node.end; ++i)
+		if (Overlaps(m_Entries[m_Bounded[i]].bounds.aabb, bounds)) return true;
+	return false;
 }
 
 void VansRenderBoundsIndex::Update(const std::vector<Entry>& entries)

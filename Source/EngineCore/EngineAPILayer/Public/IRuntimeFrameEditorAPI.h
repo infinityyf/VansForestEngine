@@ -21,5 +21,6 @@ namespace Vans::EditorAPI
 		virtual void UpdateTimelinePreviewsPostScript(double deltaSeconds) = 0;
 		virtual void UpdateTimelinePreviewsCamera(double deltaSeconds) = 0;
 		virtual void ResolveRuntimeCameraControlFrame() = 0;
+		virtual void AdvanceRuntimeCrowd(double deltaSeconds) = 0;
 	};
 }

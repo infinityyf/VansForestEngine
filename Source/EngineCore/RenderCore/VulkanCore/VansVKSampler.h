@@ -5,6 +5,7 @@
 
 #endif
 #include "vulkan/vulkan.h"
+#include <cstdint>
 #include <vector>
 
 
@@ -36,6 +37,9 @@ namespace VansGraphics
 		);
 
 		static void DestroySampler(VkDevice& logical_device, VkSampler& sampler);
+		static bool CreateImageSampler(VkDevice& device, VkSampler& sampler,
+			VkSamplerAddressMode addressMode, std::uint32_t mipLevels,
+			bool comparison = false, VkCompareOp compareOp = VK_COMPARE_OP_NEVER);
 	};
 }
 

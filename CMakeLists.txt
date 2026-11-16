@@ -15,6 +15,7 @@ include(ForestThirdParty)
 include(ForestSourceGroups)
 
 forest_collect_engine_sources()
+add_subdirectory(Source/EngineCore/IOCore)
 include(ForestPcgSplineCompiler)
 include(ForestModelLod)
 
@@ -36,6 +37,7 @@ forest_apply_source_groups(ForestRuntimeCore)
 
 target_link_libraries(ForestRuntimeCore
     PUBLIC
+        Forest::IOCore
         ForestThirdParty
         ForestExternalNoesisVk
         "$<$<CONFIG:Debug>:${FOREST_EXTERNAL_DIR}/Graphics/Vulkan/1.4.321.1/Lib/spirv-cross-cored.lib>"

@@ -17,7 +17,9 @@ namespace
 std::filesystem::path MakeBackupPath(const std::filesystem::path& target)
 {
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    return target.parent_path() / (target.filename().string() + ".bak." + std::to_string(nonce));
+    auto path = target;
+    path += ".bak." + std::to_string(nonce);
+    return path;
 }
 
 bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, std::string& error)
@@ -28,7 +30,7 @@ bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to
         flags |= MOVEFILE_REPLACE_EXISTING;
     if (MoveFileExW(from.c_str(), to.c_str(), flags) != FALSE)
         return true;
-    error = "Move failed from '" + from.string() + "' to '" + to.string() +
+    error = "Move failed from '" + from.u8string() + "' to '" + to.u8string() +
         "' (Win32 error " + std::to_string(static_cast<unsigned long>(GetLastError())) + ")";
     return false;
 #else

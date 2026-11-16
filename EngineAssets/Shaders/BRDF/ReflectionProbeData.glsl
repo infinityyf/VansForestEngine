@@ -62,12 +62,6 @@ struct ReflectionProbeSample
 
 #include "../SkyLighting/SkyLighting.glsl"
 
-bool ReflectionProbeContainsBox(vec3 P, ReflectionProbeGPU probe)
-{
-    return all(greaterThanEqual(P, probe.boxMinAndType.xyz)) &&
-        all(lessThanEqual(P, probe.boxMaxAndPriority.xyz));
-}
-
 float ReflectionProbeInfluence(vec3 P, ReflectionProbeGPU probe)
 {
     if ((probe.regionAndFlags.y & REFLECTION_PROBE_ENABLED) == 0u) return 0.0;
@@ -98,13 +92,18 @@ float ReflectionProbeWeightFromInfluence(float influence, ReflectionProbeGPU pro
 
 vec3 ReflectionProbeBoxProject(vec3 P, vec3 R, ReflectionProbeGPU probe)
 {
+    // Continue the boundary projection through the outer influence fade.
+    // Abruptly switching to R at the box face creates a seam between probes.
+    P = clamp(P, probe.boxMinAndType.xyz, probe.boxMaxAndPriority.xyz);
     vec3 signs = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(R, vec3(0.0)));
     vec3 safeR = signs * max(abs(R), vec3(1e-5));
     vec3 towardMax = (probe.boxMaxAndPriority.xyz - P) / safeR;
     vec3 towardMin = (probe.boxMinAndType.xyz - P) / safeR;
     vec3 distances = mix(towardMax, towardMin, lessThan(safeR, vec3(0.0)));
     float hitDistance = max(min(min(distances.x, distances.y), distances.z), 0.0);
-    return normalize(P + R * hitDistance - probe.capturePositionAndLayer.xyz);
+    vec3 direction = P + R * hitDistance - probe.capturePositionAndLayer.xyz;
+    float lengthSquared = dot(direction, direction);
+    return lengthSquared > 1e-12 ? direction * inversesqrt(lengthSquared) : R;
 }
 
 void ReflectionProbeInsertCandidate(float weight, int index,
@@ -200,8 +199,7 @@ ReflectionProbeSample SampleReflectionProbes(vec3 P, vec3 N, vec3 R, float rough
         // half-step priority and therefore still bridge neighbouring volumes.
         if (probe.boxMaxAndPriority.w < dominantPriority - 0.75) continue;
         vec3 sampleDirection = R;
-        if (probe.boxMinAndType.w > 0.5 && ReflectionProbeContainsBox(P, probe) &&
-            (probe.regionAndFlags.y & REFLECTION_PROBE_BOX_PROJECTION) != 0u)
+        if (probe.boxMinAndType.w > 0.5 && (probe.regionAndFlags.y & REFLECTION_PROBE_BOX_PROJECTION) != 0u)
             sampleDirection = ReflectionProbeBoxProject(P, R, probe);
         float layer = probe.capturePositionAndLayer.w;
         float maxMip = max(probe.specularAndMip.z, 0.0);

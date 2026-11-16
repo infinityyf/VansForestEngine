@@ -96,18 +96,15 @@ VansSceneLodGroupBuildResult VansSceneLodGroupComponentBuilder::Build(
 	component->m_Hysteresis = config.hysteresis;
 	component->m_RenderNodes = renderComponent->m_RenderNodes;
 
-	component->m_LevelMeshes.push_back({});
-	component->m_LevelMeshes.front().reserve(component->m_RenderNodes.size());
-	for (VansRenderNode* node : component->m_RenderNodes)
-		component->m_LevelMeshes.front().push_back(node ? node->m_Mesh : nullptr);
 	component->m_LevelErrors.push_back(0.0f);
 	component->m_LevelScreenHeights.push_back(0.0f);
 
 	for (std::size_t levelIndex = 0; levelIndex < config.levels.size(); ++levelIndex)
 	{
-		std::vector<VansMesh*> meshes = dependencies.levelMeshes[levelIndex];
-		meshes.resize(component->m_RenderNodes.size(), nullptr);
-		component->m_LevelMeshes.push_back(std::move(meshes));
+		const auto& meshes=dependencies.levelMeshes[levelIndex];
+		for (size_t i=0;i<component->m_RenderNodes.size();++i)
+			if (auto* node=component->m_RenderNodes[i])
+				node->m_DrawLodMeshes.push_back(i<meshes.size()?meshes[i]:nullptr);
 		const Vans::VansSceneLodGroupLevelConfig& level = config.levels[levelIndex];
 		const float levelError = level.errors.empty()
 			? 0.0f : *std::max_element(level.errors.begin(), level.errors.end());

@@ -914,6 +914,64 @@ static void TestLightingCookieContract()
 }
 
 
+static void TestRuntimePunctualLightIdentityContract()
+{
+    VansScene scene; EngineAPIImpl api;
+    struct Cleanup { VansScene& scene; EngineAPIImpl& api; ~Cleanup() { api.BindRuntime(nullptr,nullptr);scene.UnloadScene(nullptr); } } cleanup{scene,api};
+    std::uint32_t id=99,index=99;
+    const auto missing=[&](const std::string& guid,PunctualShadowLightKind kind)
+    {id=99;index=99;Check(!api.TryGetRuntimePunctualLightBinding(guid,kind,id,index) && id==0 && index==UINT32_MAX,"Unavailable light query retained outputs");};
+    missing("target-spot",PunctualShadowLightKind::Spot);
+    std::string error;Check(VansSceneGameplayComposition::InitializeActionRuntime(scene,error),error.c_str());
+    auto* world=scene.GetRuntimeWorld();Check(world!=nullptr,"Light identity world missing");auto* lights=scene.GetLightManager();
+    VansPunctualShadowSettings disabled;disabled.castShadows=false;disabled.policy=VansShadowPolicy::Disabled;
+    VansSpotLight spot{};spot.m_Direction={0,0,1};spot.m_Color={1,1,1};spot.m_Radius=22;spot.m_InnerCutOff=.3f;spot.m_OuterCutOff=.4f;
+    lights->AddSpotLight(spot,disabled);lights->AddSpotLight(spot,disabled);
+    const auto preceding=world->CreateEntity({"preceding-spot","Preceding"});
+    const auto target=world->CreateEntity({"target-spot","Target"});
+    Check(world->AddComponent(preceding,VansRuntimeComponentType_SpotLight,VansRuntimeLightComponent{lights,0,VansRuntimeLightKind::Spot}).IsValid(),"Preceding Spot registration failed");
+    Check(world->AddComponent(target,VansRuntimeComponentType_SpotLight,VansRuntimeLightComponent{lights,1,VansRuntimeLightKind::Spot}).IsValid(),"Target Spot registration failed");
+    api.BindRuntime(&scene,nullptr);
+    const auto stable=lights->GetSpotShadowRegistrations()[1].stableLightId;
+    const auto query=[&](std::uint32_t expectedIndex)
+    {Check(api.TryGetRuntimePunctualLightBinding("target-spot",PunctualShadowLightKind::Spot,id,index) && id==stable && index==expectedIndex,"Spot identity/index query changed");};
+    const auto before=lights->BuildRenderLightFrameData();query(1);
+    const auto after=lights->BuildRenderLightFrameData();
+    Check(after.frameSequence==before.frameSequence+1 && after.spotLights[1].m_Intensity==0 && lights->GetSpotShadowRegistrations()[1].stableLightId==stable &&
+        !lights->GetSpotShadowRegistrations()[1].settings.castShadows && lights->GetSpotShadowRegistrations()[1].settings.policy==VansShadowPolicy::Disabled,
+        "Read-only identity query changed light/registration/frame state");
+    const auto source=[&](std::uint32_t expectedIndex,float expectedIntensity)
+    {
+        VansCascadeCameraData camera{};camera.viewportWidth=64;camera.viewportHeight=64;
+        const auto frame=lights->BuildPunctualShadowFrameInput(camera);std::size_t matches=0;
+        for(const auto& value:frame.lights)if(value.stableLightId==stable)
+        {++matches;Check(value.type==VansPunctualShadowLightType::Spot && value.gpuLightIndex==expectedIndex && value.intensity==expectedIntensity &&
+            !value.settings.castShadows && value.settings.policy==VansShadowPolicy::Disabled,"Zero/disabled same-packet source binding changed");}
+        Check(matches==1,"Source stable light identity missing/duplicated");
+    };
+    source(1,0);
+    RuntimeEntityPreviewChange change;RuntimeLightEdit edit;edit.type=RuntimePreviewLightType::Spot;edit.entityGuid="target-spot";edit.writeIntensity=true;
+    change.lights.push_back(edit);
+    for(float intensity:{20.f,0.f,20.f,0.f})
+    {change.lights[0].intensity=intensity;Check(api.ApplyRuntimeEntityPreviewChange(change),"Spot intensity round-trip failed");query(1);source(1,intensity);}
+    missing("missing",PunctualShadowLightKind::Spot);missing("target-spot",PunctualShadowLightKind::Point);
+    missing("target-spot",static_cast<PunctualShadowLightKind>(255));
+    const auto pointEntity=world->CreateEntity({"identity-point","Point"});VansPointLight point{};point.m_Radius=2;lights->AddPointLight(point,disabled);
+    Check(world->AddComponent(pointEntity,VansRuntimeComponentType_PointLight,VansRuntimeLightComponent{lights,0,VansRuntimeLightKind::Point}).IsValid(),"Point registration failed");
+    Check(api.TryGetRuntimePunctualLightBinding("identity-point",PunctualShadowLightKind::Point,id,index) && id==lights->GetPointShadowRegistrations()[0].stableLightId && index==0,"Point query failed");
+    const auto rectEntity=world->CreateEntity({"identity-rect","Rect"});VansRectLight rect{};lights->AddRectLight(rect,disabled);
+    Check(world->AddComponent(rectEntity,VansRuntimeComponentType_RectLight,VansRuntimeLightComponent{lights,0,VansRuntimeLightKind::Rect}).IsValid(),"Rect registration failed");
+    Check(api.TryGetRuntimePunctualLightBinding("identity-rect",PunctualShadowLightKind::Rect,id,index) && id==lights->GetRectShadowRegistrations()[0].stableLightId && index==0,"Rect query failed");
+    Check(lights->RemoveSpotLight(0),"Preceding Spot removal failed");scene.UpdateLightComponentIndex(1,0,VansLightType::SPOT);
+    Check(world->DestroyEntity(preceding),"Preceding entity removal failed");query(0);source(0,0);
+    Check(world->DestroyEntity(target),"Target entity removal failed");missing("target-spot",PunctualShadowLightKind::Spot);
+    const auto replacement=world->CreateEntity({"target-spot","Replacement"});lights->AddSpotLight(spot,disabled);
+    Check(world->AddComponent(replacement,VansRuntimeComponentType_SpotLight,VansRuntimeLightComponent{lights,1,VansRuntimeLightKind::Spot}).IsValid(),"Replacement Spot registration failed");
+    Check(api.TryGetRuntimePunctualLightBinding("target-spot",PunctualShadowLightKind::Spot,id,index) && id!=stable && index==1,"Replacement retained removed stable identity");
+    api.BindRuntime(nullptr,nullptr);missing("target-spot",PunctualShadowLightKind::Spot);
+    std::cout<<"EDITOR_RUNTIME_LIGHT_IDENTITY_PASS readonly=pass zero_shadow_disabled=bound on_off=20_0_20_0 remap=stable replacement=new_id unavailable=cleared\n";
+}
+
 static void TestEditorProjectContract()
 {
     using namespace Vans;
@@ -973,6 +1031,7 @@ static void TestEditorProjectContract()
     open.m_Options.m_UpdateRecentProjects = false;
     const auto opened = project.OpenProject(open); Check(opened.m_Opened, opened.m_Message.c_str());
     TestLightingCookieContract();
+    TestRuntimePunctualLightIdentityContract();
     const auto create = [&](ProjectAssetCreationKind kind, const char* name)
     {
         ProjectAssetCreateRequest input; input.kind = kind; input.name = name;
@@ -1544,6 +1603,71 @@ void TestHierarchyViewModelContract()
     std::cout<<"EDITOR_HIERARCHY_VIEW_MODEL_PASS mixedTree=8 depth=2048 reveal=PASS sourceReplacement=PASS cycle=PASS\n";
 }
 
+static void TestPreparedScenePropertyContract()
+{
+    VansSceneData scene;
+    scene.sceneGuid = VansAssetGuid::New();
+    scene.settings = VansSceneSchema::MakeDefaultSettings();
+    VansSceneEntityData entity;
+    entity.id = VansAssetGuid::New();
+    entity.name = "Before";
+    entity.components.push_back(VansSceneSchema::MakeTransform());
+    scene.entities.push_back(entity);
+    std::string error;
+    auto document = VansSceneDocument::CreateInMemory(
+        DecodeSerializedValueJson(VansSceneSchema::SerializeSceneJson(scene)), {}, error);
+    Check(document != nullptr, error.c_str());
+    VansSceneEditService edits(*document);
+    VansAuthoringPublication publication;
+    const auto nameIn = [](const VansSerializedValue& root)
+    {
+        return ReadSerializedStringField(FindObjectField(root, "entities")->arrayItems.front(), "name");
+    };
+    std::string candidateName;
+    const auto prepare = [&](const SceneDocumentSnapshot& snapshot, VansAuthoringPublication next)
+    {
+        candidateName = nameIn(snapshot.Root());
+        publication = std::move(next);
+        return VansSceneAuthoringResult{true, {}};
+    };
+    const auto name = [&] { return nameIn(document->CreateSnapshot().Root()); };
+    const auto path = MakeDocumentPropertyPath(DocumentPropertySpace::Scene, "/entities/0/name");
+    auto queued = edits.Set(path, VansSerializedValue::String("After"), prepare);
+    Check(queued.preparing && publication.current() && candidateName == "After" &&
+        name() == "Before" && !edits.CanUndo(), "Prepared edit exposed uncommitted state");
+    publication.reject("Candidate failed");
+    Check(name() == "Before" && !edits.CanUndo() && !publication.current() &&
+        edits.PreparedEditError() == "Candidate failed", "Rejected candidate changed history");
+    queued = edits.Set(path, VansSerializedValue::String("After"), prepare);
+    Check(queued.preparing && publication.current(), "Rejected edit could not be retried");
+    publication.publish();
+    Check(name() == "After" && edits.CanUndo() && !edits.IsPreparingEdit(), "Edit was not published atomically");
+
+    queued = edits.Undo();
+    Check(queued.preparing && publication.current() && candidateName == "Before" &&
+        name() == "After" && edits.CanUndo() && !edits.CanRedo(), "Undo moved history before GPU preparation");
+    publication.reject("Undo failed");
+    Check(name() == "After" && edits.CanUndo() && !edits.CanRedo(), "Failed Undo changed history");
+    queued = edits.Undo();
+    Check(queued.preparing && publication.current(), "Rejected Undo could not be retried");
+    publication.publish();
+    Check(name() == "Before" && !edits.CanUndo() && edits.CanRedo(), "Undo did not publish history with the document");
+
+    queued = edits.Redo();
+    Check(queued.preparing && publication.current() && candidateName == "After" &&
+        name() == "Before" && edits.CanRedo(), "Redo exposed uncommitted state");
+    publication.publish();
+    Check(name() == "After" && edits.CanUndo() && !edits.CanRedo(), "Redo did not publish atomically");
+
+    queued = edits.Set(path, VansSerializedValue::String("Pending"), prepare);
+    Check(queued.preparing && publication.current(), "Could not start stale-candidate scenario");
+    Check(static_cast<bool>(edits.Set(path, VansSerializedValue::String("Newer"))), "Could not apply a newer scene edit");
+    Check(!publication.current(), "An older resource candidate survived a newer edit");
+    publication.reject("Scene changed");
+    Check(name() == "Newer" && edits.CanUndo(), "Discarding a stale candidate overwrote a newer edit");
+    std::cout << "EDITOR_PREPARED_SCENE_PROPERTY_PASS staged=1 reject=1 retry=1 undo=1 redo=1 stale=1\n";
+}
+
 bool TestEditorSceneInteractionContract()
 {
     try
@@ -1551,6 +1675,7 @@ bool TestEditorSceneInteractionContract()
         VANS_INIT_MAIN_THREAD();
         VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
         TestHierarchyViewModelContract();
+        TestPreparedScenePropertyContract();
         TestGafBreakpointPickerContract();
         Vans::EditorAPI::EngineAPIImpl pickingAPI;
         Vans::EditorAPI::EditorScenePickRequest pickingRequest;
@@ -2660,9 +2785,8 @@ bool TestEditorSceneInteractionContract()
 			previewChange.componentEnabled.size() == 2 && previewChange.lights.size() == 1 &&
 			previewChange.lights[0].writeCookie && previewChange.lights[0].writeColor &&
 			previewChange.lights[0].writeIntensity && previewChange.lights[0].writeRadius &&
-			previewChange.lights[0].writeInnerCutoff && previewChange.lights[0].writeOuterCutoff &&
-			previewChange.materialOverrides.size() == 2,
-			"Scene projection to Editor preview DTO lost entity, light, or material override fields");
+			previewChange.lights[0].writeInnerCutoff && previewChange.lights[0].writeOuterCutoff,
+			"Scene projection to Editor preview DTO lost entity or light fields");
 
 		auto readSource = [](const std::filesystem::path& path)
 		{
@@ -2779,10 +2903,10 @@ bool TestEditorSceneInteractionContract()
 			"RenderCore" / "SceneBuild" / "VansSceneVehicleComponentBuilder.h");
 		const std::string sceneVehicleBuilderSource = readSource(engineRoot / "Source" / "EngineCore" /
 			"RenderCore" / "SceneBuild" / "VansSceneVehicleComponentBuilder.cpp");
-		const std::string materialLiveEditHeader = readSource(engineRoot / "Source" / "EngineCore" /
-			"EngineAPILayer" / "Private" / "VansMaterialLiveEditService.h");
-		const std::string materialLiveEditSource = readSource(engineRoot / "Source" / "EngineCore" /
-			"EngineAPILayer" / "Private" / "VansMaterialLiveEditService.cpp");
+		const std::string materialBuilderHeader = readSource(engineRoot / "Source" / "EngineCore" /
+			"RenderCore" / "SceneBuild" / "VansSceneMaterialBuilder.h");
+		const std::string materialBuilderSource = readSource(engineRoot / "Source" / "EngineCore" /
+			"RenderCore" / "SceneBuild" / "VansSceneMaterialBuilder.cpp");
 		const std::string cameraArbiterHeader = readSource(engineRoot / "Source" / "EngineCore" /
 			"RenderCore" / "VansCameraControlArbiter.h");
 		const std::string cameraArbiterSource = readSource(engineRoot / "Source" / "EngineCore" /
@@ -3048,7 +3172,8 @@ bool TestEditorSceneInteractionContract()
 			editorWindowSource.find("ImGui::PushStyleColor(ImGuiCol_Button") == std::string::npos &&
 			countText(editorPlayToolbarSource, "VansEditorTheme::PushToolbarActionColors(") == 3 &&
 			countText(editorPlayToolbarSource, "ImGui::Button(") == 3 &&
-			countText(editorThemeSource, "AddFontFromFileTTF(") == 2 &&
+			countText(editorThemeSource, "AddFontFromMemoryTTF(") == 1 &&
+			editorThemeSource.find("AddFontFromFileTTF(") == std::string::npos &&
 			countText(editorThemeSource, "c[ImGuiCol_") == 49 &&
 			countText(editorThemeSource, "style.") == 21 &&
 			editorThemeSource.find("consolab.ttf") == std::string::npos &&
@@ -3245,7 +3370,7 @@ bool TestEditorSceneInteractionContract()
 			projectWindowSource.find("editorAPI.CreateAssetDragPayload(") == std::string::npos,
 			"Asset catalog operations escaped their domain API facet");
 		Check(editorApiHeader.find("public IAssetAuthoringEditorAPI") != std::string::npos &&
-			countText(assetAuthoringApiHeader, "virtual ") == 9 &&
+			countText(assetAuthoringApiHeader, "virtual ") == 10 &&
 			editorApiHeader.find("BuildModelLods(") == std::string::npos &&
 			editorApiHeader.find("GetProjectBrowserRoot(") == std::string::npos &&
 			editorApiHeader.find("GetShaderAuthoringSchema(") == std::string::npos &&
@@ -3265,6 +3390,8 @@ bool TestEditorSceneInteractionContract()
 			editorMaterialSchemaServiceSource.find("IAssetAuthoringEditorAPI& api") != std::string::npos &&
 			editorAssetSaveServiceSource.find("IAssetAuthoringEditorAPI& assetAuthoringAPI = editorAPI") != std::string::npos &&
 			inspectorWindowSource.find("IAssetAuthoringEditorAPI& assetAuthoringAPI = api") != std::string::npos &&
+			editorApiHeader.find("ReimportStreamedTexture(") == std::string::npos &&
+			inspectorWindowSource.find("assetAuthoring.ReimportStreamedTexture(") != std::string::npos &&
 			inspectorWindowSource.find("api.BuildModelLods(") == std::string::npos &&
 			inspectorWindowSource.find("api.GetLocalFogFieldPreview(") == std::string::npos &&
 			editorWindowSource.find("IAssetAuthoringEditorAPI& assetAuthoringAPI = editorAPI") != std::string::npos &&
@@ -3318,15 +3445,20 @@ bool TestEditorSceneInteractionContract()
 			uiEditorWindowSource.find("DrawPreviewViewport(Vans::EditorAPI::IEngineEditorAPI&") == std::string::npos,
 			"UI document or preview operations escaped their domain API facet");
 		Check(editorApiHeader.find("public IRenderEditorAPI") != std::string::npos &&
-			countText(renderApiHeader, "virtual ") == 29 &&
+			countText(renderApiHeader, "virtual ") == 32 &&
 			editorApiHeader.find("GetTransparencySettings(") == std::string::npos &&
 			editorApiHeader.find("ApplyTransparencySettings(") == std::string::npos &&
 			projectSettingsWindowSource.find("renderAPI.GetTransparencySettings(") != std::string::npos &&
 			projectSettingsWindowSource.find("renderAPI.ApplyTransparencySettings(") != std::string::npos &&
-			editorApiHeader.find("GetProjectRenderPassSettings(") == std::string::npos &&
+			editorApiHeader.find("GetProjectRenderResourceSettings(") == std::string::npos &&
 			editorApiHeader.find("ApplyProjectRenderPassSettings(") == std::string::npos &&
-			projectSettingsWindowSource.find("renderAPI.GetProjectRenderPassSettings(") != std::string::npos &&
+			projectSettingsWindowSource.find("renderAPI.GetProjectRenderResourceSettings(") != std::string::npos &&
 			projectSettingsWindowSource.find("renderAPI.ApplyProjectRenderPassSettings(") != std::string::npos &&
+			editorApiHeader.find("ApplyTextureStreamingMode(") == std::string::npos &&
+			projectSettingsWindowSource.find("renderAPI.ApplyTextureStreamingMode(") != std::string::npos &&
+			editorApiHeader.find("PrepareSceneRenderResourceEdit(") == std::string::npos &&
+			inspectorWindowSource.find("render->PrepareSceneRenderResourceEdit(") != std::string::npos &&
+			editorWindowSource.find(">(editorAPI).ProcessPendingRenderResourceChanges(") != std::string::npos &&
 			editorApiHeader.find("GetViewportPreview(") == std::string::npos &&
 			editorApiHeader.find("GetUpscalerSettings(") == std::string::npos &&
 			editorApiHeader.find("GetUpscalerCapabilities(") == std::string::npos &&
@@ -3382,15 +3514,15 @@ bool TestEditorSceneInteractionContract()
 			countText(waterApiHeader, "virtual ") == 4 &&
 			editorApiHeader.find("QueryShaderProgramSources(") == std::string::npos &&
 			editorApiHeader.find("ApplyShaderCandidateAtRenderSafePoint(") == std::string::npos &&
-			editorApiHeader.find("BakeQueuedReflectionProbesNow(") == std::string::npos &&
+			editorApiHeader.find("AdoptReflectionProbePlacement(") == std::string::npos &&
 			editorApiHeader.find("GetReflectionProbeSettings(") == std::string::npos &&
 			editorApiHeader.find("ApplyReflectionProbeSettings(") == std::string::npos &&
 			editorApiHeader.find("GenerateAutoReflectionProbes(") == std::string::npos &&
 			editorApiHeader.find("ClearAutoReflectionProbes(") == std::string::npos &&
-			editorApiHeader.find("RequestReflectionProbeBakeAll(") == std::string::npos &&
-			editorApiHeader.find("RequestReflectionProbeBake(") == std::string::npos &&
+			editorApiHeader.find("BakeReflectionPartitions(") == std::string::npos &&
+			editorApiHeader.find("BakeSelectedReflectionPartition(") == std::string::npos &&
 			editorApiHeader.find("SaveReflectionProbeConfiguration(") == std::string::npos &&
-			editorApiHeader.find("ConvertReflectionProbeToManual(") == std::string::npos &&
+			editorApiHeader.find("PinReflectionProbe(") == std::string::npos &&
 			editorApiHeader.find("GetGIFrameCost(") == std::string::npos &&
 			giApiHeader.find("GetGIFrameCost(") != std::string::npos &&
 			giWindowSource.find("giAPI.GetGIFrameCost(") != std::string::npos &&
@@ -3503,7 +3635,9 @@ bool TestEditorSceneInteractionContract()
 			sceneAnimationPreviewSource.find("IRuntimeSceneEditorAPI& runtimeSceneAPI = editorAPI") != std::string::npos,
 			"Runtime Scene operations escaped their facet or private placement helpers remained public");
 		Check(editorApiHeader.find("public ISceneInteractionEditorAPI") != std::string::npos &&
-			countText(sceneInteractionApiHeader, "virtual ") == 10 &&
+			countText(sceneInteractionApiHeader, "virtual ") == 11 &&
+            sceneInteractionApiHeader.find("TryGetRuntimePunctualLightBinding(") != std::string::npos &&
+            editorApiHeader.find("TryGetRuntimePunctualLightBinding(") == std::string::npos &&
 			countText(editorApiHeader, "virtual ") == 0 &&
 			editorApiHeader.find("CaptureEditorViewportCamera(") == std::string::npos &&
 			editorApiHeader.find("RestoreEditorViewportCamera(") == std::string::npos &&
@@ -3771,7 +3905,9 @@ bool TestEditorSceneInteractionContract()
 			engineDtosHeader.find("ParticleEffectSnapshot") == std::string::npos,
 			"unused Particle diagnostics EditorAPI bridge or DTOs returned");
 		Check(editorApiHeader.find("public ITerrainEditorAPI") != std::string::npos &&
-			countText(terrainApiHeader, "virtual ") == 12 &&
+			countText(terrainApiHeader, "virtual ") == 13 &&
+			terrainApiHeader.find("GetTerrainRvtDiagnostics()") != std::string::npos &&
+			editorApiHeader.find("GetTerrainRvtDiagnostics()") == std::string::npos &&
 			editorApiHeader.find("GetTerrainInteraction()") == std::string::npos &&
 			editorApiHeader.find("ApplyTerrainInteraction(") == std::string::npos &&
 			editorApiHeader.find("GetTerrainSettings()") == std::string::npos &&
@@ -4016,11 +4152,11 @@ bool TestEditorSceneInteractionContract()
 			sceneObjectBuildSource.find("vehicleObjectConfigs") == std::string::npos &&
 			sceneObjectBuildSource.find("vehicleComponents") == std::string::npos,
 			"Vehicle SceneBuild restored positional joins or pre-runtime placeholder components");
-		Check(materialLiveEditHeader.find("ApplyRendererMaterialOverrideBatch(") != std::string::npos &&
-			materialLiveEditSource.find("class MaterialOverrideBatchTransaction") != std::string::npos &&
-			previewSection.find("class MaterialOverrideTransaction") == std::string::npos &&
-			previewSection.find("ApplyRendererMaterialOverrideBatch(") != std::string::npos,
-			"EngineAPI regained ownership of the renderer material transaction");
+		Check(materialBuilderHeader.find("PrepareRendererMaterialBindings(") != std::string::npos &&
+			materialBuilderSource.find("class BindlessRendererMaterialCommit") != std::string::npos &&
+			materialBuilderSource.find("ApplyRayTracingMaterialOverridesAtIdle(overrides)") != std::string::npos &&
+			previewSection.find("MaterialOverride") == std::string::npos,
+			"Renderer material changes escaped the render resource commit");
 		Check(cameraArbiterHeader.find("IsBaseCameraWriteWindowOpen()") != std::string::npos &&
 			cameraArbiterHeader.find("enum class FrameStage") != std::string::npos &&
 			cameraArbiterSource.find("FrameStage::AwaitingBaseCapture") != std::string::npos &&
@@ -4030,7 +4166,7 @@ bool TestEditorSceneInteractionContract()
         TestEditorProjectContract();
         TestEnvironmentSettingsContract();
         TestPostProcessSerializationContract();
-		std::cout<<"EDITOR_SCENE_INTERACTION_PASS window_catalog=26+single_state+configured_defaults editor_config=strict+fonts+layout+windows+platform window_registry=33+ordered+typed+owned debug_view_state=owned+injected+automation shell_menu=19_assets+command_sink+lazy_availability shell_commands=shortcut_priority+semantic_dispatch authoring_commands=save_all+reload+exit_gate package_session=dirty_order+request_forward+result_state prefab_session=owned+queued+stage play_toolbar=edit+play+pause+scene_gate play_commands=gate+timer+physics+state+reload_order project_session=selector+loaded+pending_request project_switch=dirty_gate+unload+open+publish_order scene_load_session=current+pending+mode scene_document_session=paired_owner+prefab_swap scene_load_controller=gate+prepare+publish+mode_order scene_load_request=encapsulated theme_owner=fonts+base_style+49_colors+toolbar history=chronological history_adapter=five_sources+runtime_patch selection_snapshot=derived+single_service save_transaction=single+scene_assets entity_preview_projection=scene_reader+dto_translation serialized_value=direct_dto+single_pointer_validator scene_document=rebuild+live_diagnostics+schema_validation authoring_boundary=instance_sessions+scene_host+asset_creation_transaction+runtime_neutral_preview engine_configuration=explicit_paths+project_owner+immutable_render_bootstrap runtime_command_commit=typed_points+game_logic_guard+batched_hierarchy_recompute scene_vehicle=guid_keyed+postbuild_publish material_override_transaction=service_owned camera_base_write=explicit_window+phase_assert api_facets=animation_12+animation_preview_20+asset_authoring_8+asset_catalog_3+audio_6+ai_1+gaf_19+gi_9+motion_matching_1+particle_2+pcg_29+play_mode_4+project_13+reflection_probe_9+render_24+runtime_command_history_4+runtime_frame_15+navigation_2+runtime_physics_9+runtime_scene_9+scene_interaction_9+scene_settings_14+script_lifecycle_3+shader_3+terrain_11+timeline_7+ui_7+vehicle_1+water_3 asset_meta_dead_bridge=removed lighting_commit_dead_bridge=removed particle_dead_bridge=removed project_mesh_alias_dead_bridge=removed reflection_probe_rebuild_dead_bridge=removed runtime_history_can_helpers_dead_bridge=removed runtime_resource_ready_dead_bridge=removed runtime_script_module_dead_bridge=removed runtime_transform_command_dead_bridge=removed runtime_unique_name_dead_bridge=removed runtime_vehicle_input_dead_bridge=removed runtime_vehicle_step=private viewport_texture_dead_bridge=removed transform=preview+single_scene_commit+undo_redo preview_ownership=instance_registry+session_owner+runtime_detach ray_projection=perspective+orthographic bounds=finite+limited+parallel frame=wide+tall cancel=pass play_isolation=pass selection_toggle=pass\n";
+		std::cout<<"EDITOR_SCENE_INTERACTION_PASS window_catalog=26+single_state+configured_defaults editor_config=strict+fonts+layout+windows+platform window_registry=33+ordered+typed+owned debug_view_state=owned+injected+automation shell_menu=19_assets+command_sink+lazy_availability shell_commands=shortcut_priority+semantic_dispatch authoring_commands=save_all+reload+exit_gate package_session=dirty_order+request_forward+result_state prefab_session=owned+queued+stage play_toolbar=edit+play+pause+scene_gate play_commands=gate+timer+physics+state+reload_order project_session=selector+loaded+pending_request project_switch=dirty_gate+unload+open+publish_order scene_load_session=current+pending+mode scene_document_session=paired_owner+prefab_swap scene_load_controller=gate+prepare+publish+mode_order scene_load_request=encapsulated theme_owner=fonts+base_style+49_colors+toolbar history=chronological history_adapter=five_sources+runtime_patch selection_snapshot=derived+single_service save_transaction=single+scene_assets entity_preview_projection=scene_reader+dto_translation serialized_value=direct_dto+single_pointer_validator scene_document=rebuild+live_diagnostics+schema_validation authoring_boundary=instance_sessions+scene_host+asset_creation_transaction+runtime_neutral_preview engine_configuration=explicit_paths+project_owner+immutable_render_bootstrap runtime_command_commit=typed_points+game_logic_guard+batched_hierarchy_recompute scene_vehicle=guid_keyed+postbuild_publish material_override_transaction=service_owned camera_base_write=explicit_window+phase_assert api_facets=animation_12+animation_preview_20+asset_authoring_8+asset_catalog_3+audio_6+ai_1+gaf_19+gi_9+motion_matching_1+particle_2+pcg_29+play_mode_4+project_13+reflection_probe_9+render_24+runtime_command_history_4+runtime_frame_15+navigation_2+runtime_physics_9+runtime_scene_9+scene_interaction_10+scene_settings_14+script_lifecycle_3+shader_3+terrain_12+timeline_7+ui_7+vehicle_1+water_3 asset_meta_dead_bridge=removed lighting_commit_dead_bridge=removed particle_dead_bridge=removed project_mesh_alias_dead_bridge=removed reflection_probe_rebuild_dead_bridge=removed runtime_history_can_helpers_dead_bridge=removed runtime_resource_ready_dead_bridge=removed runtime_script_module_dead_bridge=removed runtime_transform_command_dead_bridge=removed runtime_unique_name_dead_bridge=removed runtime_vehicle_input_dead_bridge=removed runtime_vehicle_step=private viewport_texture_dead_bridge=removed transform=preview+single_scene_commit+undo_redo preview_ownership=instance_registry+session_owner+runtime_detach ray_projection=perspective+orthographic bounds=finite+limited+parallel frame=wide+tall cancel=pass play_isolation=pass selection_toggle=pass\n";
         return true;
     }
     catch(const std::exception& e) { std::cerr<<"EDITOR_SCENE_INTERACTION_FAIL "<<e.what()<<'\n'; return false; }

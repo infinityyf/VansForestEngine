@@ -12,7 +12,7 @@
 #include "../EngineCore/RenderCore/VulkanCore/VansProjectPassShaderContract.h"
 #include "../EngineCore/RenderCore/VansScene.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
-#include "../EngineCore/RenderCore/SceneBuild/VansProjectRenderPassProjector.h"
+#include "../EngineCore/RenderCore/SceneBuild/VansSceneRenderResourceProjector.h"
 #include "../EngineCore/RenderCore/VansRenderThreadTransaction.h"
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
 #include "../EngineCore/RuntimeCore/VansFramePhase.h"
@@ -707,7 +707,7 @@ void VerifyConfigurationApply(VansVKDevice& device)
         bool ExecuteRenderThreadTransaction(std::unique_ptr<IVansRenderThreadTransaction> transaction)override
         {
             VANS_INIT_RENDER_THREAD();
-            const bool accepted=device.WaitForDevice()&&transaction->Execute(device);
+            const bool accepted=(!transaction->RequiresIdle()||device.WaitForDevice())&&transaction->Execute(device);
             VANS_INIT_MAIN_THREAD();return accepted;
         }
     } executor(device);
@@ -721,7 +721,16 @@ void VerifyConfigurationApply(VansVKDevice& device)
     VansScene scene;scene.AddMeshAsset(&mesh);
     struct Cleanup{VansVKDevice& device;~Cleanup(){VANS_INIT_RENDER_THREAD();device.WaitForDevice();device.ProjectRenderPassRuntime().ShutdownAtIdle();device.DrainDeferredDeletesAfterDeviceIdle();}}cleanup{device};
     const auto context=Vans::VansSceneResourceLoadContext::ForEditor(std::filesystem::current_path(),std::filesystem::current_path(),{});
-    const auto apply=[&](const auto& plan){return VansProjectRenderPassProjector::Apply(scene,executor,plan,context,32,32,error);};
+    const auto apply=[&](const auto& plan)
+    {
+        const auto request=VansSceneRenderResourceProjector::Begin(scene,executor,plan,context,
+            VansSceneRenderResourceUpdate::ProjectPasses,error);
+        if(!request)return false;
+        const auto status=VansSceneRenderResourceProjector::Advance(request,scene,executor,32,32,error);
+        if(status==VansSceneRenderResourceApplyStatus::Applied)return true;
+        VansSceneRenderResourceProjector::Cancel(request,executor);
+        return false;
+    };
     Check(apply(resources),error);
     const auto published=scene.ProjectRenderPasses().Configuration();
     const auto generation=device.ProjectRenderPassRuntime().CaptureSnapshot().generation;

@@ -19,6 +19,7 @@ struct VansGIReceiverVisibility
     static constexpr uint32_t RayBudget = 131072;
     static constexpr uint32_t FairRays = 1024 * 16;
     static constexpr uint32_t UrgentRays = RayBudget - FairRays;
+    static constexpr uint32_t AlternateRecords = 2048;
     // Two staging queues share the same dispatched ray budget.
     static constexpr uint64_t WorkBytes = 16 + uint64_t(RayBudget + UrgentRays) * 8;
     uint32_t frame = 0;

@@ -8,16 +8,107 @@
 #include "../../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 #include "../../Util/VansLog.h"
 
+#include <spirv_cross/spirv_cross.hpp>
+
 #include <iostream>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
-#include <system_error>
+#include <stdexcept>
 #include <vector>
 
 namespace
 {
+using ShaderInterface = std::map<std::array<std::uint32_t, 4>, std::vector<std::uint32_t>>;
+enum InterfaceClass : std::uint32_t
+{
+    AtomicCounter = 0x10000u,
+    PushConstant,
+    StageInput,
+    StageOutput,
+};
+
+void AppendInterfaceType(const spirv_cross::Compiler& compiler, spirv_cross::TypeID id,
+    std::vector<std::uint32_t>& shape)
+{
+    const auto& type = compiler.get_type(id);
+    shape.insert(shape.end(), {static_cast<std::uint32_t>(type.basetype), type.width, type.vecsize, type.columns,
+        compiler.get_decoration(id, spv::DecorationArrayStride), static_cast<std::uint32_t>(type.array.size())});
+    for (std::size_t i = 0; i < type.array.size(); ++i)
+    {
+        if (!type.array_size_literal[i])
+            throw std::runtime_error("Specialized interface array size cannot be compared");
+        shape.push_back(type.array[i]);
+    }
+    if (type.basetype == spirv_cross::SPIRType::Image || type.basetype == spirv_cross::SPIRType::SampledImage)
+    {
+        const auto& image = type.image;
+        shape.insert(shape.end(), {static_cast<std::uint32_t>(image.dim), image.depth, image.arrayed, image.ms,
+            image.sampled, static_cast<std::uint32_t>(image.format)});
+        AppendInterfaceType(compiler, image.type, shape);
+    }
+    shape.push_back(static_cast<std::uint32_t>(type.member_types.size()));
+    for (std::uint32_t i = 0; i < type.member_types.size(); ++i)
+    {
+        for (const auto decoration : {spv::DecorationOffset, spv::DecorationMatrixStride,
+                spv::DecorationRowMajor, spv::DecorationColMajor, spv::DecorationNonWritable, spv::DecorationNonReadable,
+                spv::DecorationLocation, spv::DecorationComponent, spv::DecorationIndex, spv::DecorationBuiltIn,
+                spv::DecorationFlat, spv::DecorationNoPerspective, spv::DecorationPatch, spv::DecorationCentroid,
+                spv::DecorationSample})
+        {
+            shape.push_back(compiler.has_member_decoration(type.self, i, decoration));
+            shape.push_back(compiler.get_member_decoration(type.self, i, decoration));
+        }
+        AppendInterfaceType(compiler, type.member_types[i], shape);
+    }
+}
+
+ShaderInterface ReflectMaterialPassInterface(const VansGraphics::ShaderModuleData& module)
+{
+    const auto& bytes = module.m_ShaderSPIRVCode;
+    if (bytes.empty() || bytes.size() % sizeof(std::uint32_t) != 0)
+        throw std::runtime_error("Invalid material pass SPIR-V");
+    std::vector<std::uint32_t> words(bytes.size() / sizeof(std::uint32_t));
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    const spirv_cross::Compiler compiler(std::move(words));
+    const auto resources = compiler.get_shader_resources();
+    ShaderInterface result;
+    const auto add = [&](const auto& entries, std::uint32_t category, bool stageIo = false)
+    {
+        for (const auto& entry : entries)
+        {
+            const std::array<std::uint32_t, 4> key{category,
+                compiler.get_decoration(entry.id, stageIo ? spv::DecorationLocation : spv::DecorationDescriptorSet),
+                compiler.get_decoration(entry.id, stageIo ? spv::DecorationComponent : spv::DecorationBinding),
+                compiler.get_decoration(entry.id, spv::DecorationIndex)};
+            const auto [value, added] = result.try_emplace(key);
+            if (!added)
+                throw std::runtime_error("Ambiguous material pass shader interface");
+            for (const auto decoration : {spv::DecorationNonWritable, spv::DecorationNonReadable,
+                    spv::DecorationFlat, spv::DecorationNoPerspective, spv::DecorationPatch,
+                    spv::DecorationCentroid, spv::DecorationSample})
+                value->second.push_back(compiler.has_decoration(entry.id, decoration));
+            value->second.push_back(compiler.get_decoration(entry.id, spv::DecorationInputAttachmentIndex));
+            AppendInterfaceType(compiler, entry.type_id, value->second);
+        }
+    };
+    add(resources.uniform_buffers, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    add(resources.storage_buffers, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    add(resources.sampled_images, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    add(resources.separate_images, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+    add(resources.separate_samplers, VK_DESCRIPTOR_TYPE_SAMPLER);
+    add(resources.storage_images, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    add(resources.subpass_inputs, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+    add(resources.acceleration_structures, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
+    add(resources.atomic_counters, AtomicCounter);
+    add(resources.push_constant_buffers, PushConstant);
+    add(resources.stage_inputs, StageInput, true);
+    add(resources.stage_outputs, StageOutput, true);
+    return result;
+}
+
 std::filesystem::path FindShaderRoot(const std::filesystem::path& sourceFolder)
 {
 	std::filesystem::path current = sourceFolder;
@@ -33,35 +124,6 @@ std::filesystem::path FindShaderRoot(const std::filesystem::path& sourceFolder)
 		current = current.parent_path();
 	}
 	return sourceFolder;
-}
-
-std::vector<std::string> GetShaderFilesInFolder(const std::string& directory)
-{
-	std::vector<std::string> files;
-	std::error_code ec;
-	for (const auto& entry : std::filesystem::directory_iterator(directory, ec))
-	{
-		if (ec)
-			break;
-		if (entry.is_regular_file(ec) && !ec)
-			files.push_back(entry.path().filename().string());
-		ec.clear();
-	}
-	if (ec)
-		VANS_LOG_WARN("failed to enumerate shader folder: " << directory << " (" << ec.message() << ")");
-	return files;
-}
-
-std::string GetFileExtensionWithoutDot(const std::filesystem::path& path)
-{
-	std::string extension = path.extension().string();
-	if (!extension.empty() && extension.front() == '.')
-		extension.erase(extension.begin());
-	std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c)
-	{
-		return static_cast<char>(std::tolower(c));
-	});
-	return extension;
 }
 
 std::string BuildStableUnmanagedProgramId(const std::string& shaderFolder)
@@ -95,113 +157,50 @@ bool CompileShaderModuleData(
 	std::map<VkShaderStageFlagBits, VansGraphics::ShaderModuleData>& outModuleData,
 	Vans::VansShaderArtifactPrepareResult& outPrepared)
 {
-	if (Vans::VansShaderArtifactCache::IsCookedOnlyMode())
-	{
-		// Packaged runtime resolves complete stage sets from the cooked program index.
-		// Source paths are authoring metadata only and must not be inspected here.
-		outModuleData.clear();
-	}
-	else if (explicitStageFiles.empty())
-	{
-		std::vector<std::string> shader_files = GetShaderFilesInFolder(shader_folder);
-		if (shader_files.empty())
-		{
-			VANS_LOG_WARN("no shader files found:" << shader_folder);
-		}
-
-		outModuleData.clear();
-		const std::string folderName = std::filesystem::path(shader_folder).filename().string();
-		auto isCanonicalStage = [&](const std::string& file)
-		{
-			const std::string stem = std::filesystem::path(file).stem().string();
-			return std::equal(stem.begin(), stem.end(), folderName.begin(), folderName.end(),
-				[](unsigned char left, unsigned char right)
-				{
-					return std::tolower(left) == std::tolower(right);
-				});
-		};
-		std::map<VkShaderStageFlagBits, std::vector<std::string>> stageCandidates;
-		for (auto& shader_file : shader_files)
-		{
-			std::string shader_type = GetFileExtensionWithoutDot(shader_file);
-			if (shader_type == "spv")
-				continue;
-			// .glsl files are include-only modules shared by one or more real shader
-			// stages. Build asset copies may retain a removed include until the output
-			// tree is cleaned, so directory discovery must never treat it as a stage.
-			if (shader_type == "glsl")
-				continue;
-
-			VkShaderStageFlagBits shader_stage = {};
-			if (shaderType == VansGraphics::ShaderType::Normal)
-			{
-				auto shader_type_iter = VansGraphics::m_ShaderTypeMap.find(shader_type);
-				if (shader_type_iter == VansGraphics::m_ShaderTypeMap.end())
-				{
-					VANS_LOG_WARN("unknown shader type");
-					return false;
-				}
-				shader_stage = shader_type_iter->second;
-			}
-			else
-			{
-				auto shader_type_iter = VansGraphics::m_RayTracingShaderTypeMap.find(shader_type);
-				if (shader_type_iter == VansGraphics::m_RayTracingShaderTypeMap.end())
-				{
-					VANS_LOG_WARN("unknown ray tracing shader type");
-					return false;
-				}
-				shader_stage = shader_type_iter->second;
-			}
-
-			stageCandidates[shader_stage].push_back(shader_file);
-		}
-		for (const auto& [shader_stage, candidates] : stageCandidates)
-		{
-			const auto canonical = std::find_if(candidates.begin(), candidates.end(), isCanonicalStage);
-			if (candidates.size() > 1 && canonical == candidates.end())
-			{
-				VANS_LOG_ERROR("ambiguous shader stage in " << shader_folder << ": " << candidates.size()
-					<< " files; register explicit stage files");
-				return false;
-			}
-			const std::string& selected = canonical != candidates.end() ? *canonical : candidates.front();
-			VansGraphics::ShaderModuleData shader_module_data;
-			shader_module_data.m_ShaderType = GetFileExtensionWithoutDot(selected);
-			shader_module_data.m_ShaderTextResourceFileName = shader_folder + "\\" + selected;
-			outModuleData[shader_stage] = shader_module_data;
-		}
-	}
-	else
-	{
-		outModuleData.clear();
-		for (const auto& [shader_stage, shader_file] : explicitStageFiles)
-		{
-			if (shader_file.empty())
-				continue;
-
-			VansGraphics::ShaderModuleData shader_module_data;
-			shader_module_data.m_ShaderType = GetFileExtensionWithoutDot(shader_file);
-			std::filesystem::path filePath(shader_file);
-			if (filePath.is_relative())
-				filePath = std::filesystem::path(shader_folder) / filePath;
-			shader_module_data.m_ShaderTextResourceFileName = filePath.string();
-			outModuleData[shader_stage] = shader_module_data;
-		}
-	}
-
+	outModuleData.clear();
 	Vans::VansShaderCompileRequest request;
 	request.programId = programId.empty() ? shader_folder : programId;
 	request.sourceFolder = shader_folder;
 	request.artifactRoot = artifactRoot;
 	request.includeRoots.push_back(FindShaderRoot(request.sourceFolder));
-	for (const auto& [stage, moduleData] : outModuleData)
+	const auto resolveStage = [shaderType](const std::string& name)
 	{
-		(void)stage;
-		Vans::VansShaderStageCompileSource source;
-		source.stage = moduleData.m_ShaderType;
-		source.sourcePath = moduleData.m_ShaderTextResourceFileName;
-		request.stages.emplace_back(std::move(source));
+		if (shaderType == VansGraphics::ShaderType::Normal)
+		{
+			const auto found = VansGraphics::m_ShaderTypeMap.find(name);
+			if (found != VansGraphics::m_ShaderTypeMap.end()) return found->second;
+		}
+		else
+		{
+			const auto found = VansGraphics::m_RayTracingShaderTypeMap.find(name);
+			if (found != VansGraphics::m_RayTracingShaderTypeMap.end()) return found->second;
+		}
+		return static_cast<VkShaderStageFlagBits>(0);
+	};
+	if (!Vans::VansShaderArtifactCache::IsCookedOnlyMode())
+	{
+		std::vector<std::filesystem::path> files;
+		files.reserve(explicitStageFiles.size());
+		for (const auto& entry : explicitStageFiles) files.emplace_back(entry.second);
+		std::string error;
+		if (!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder, files, request.stages, error))
+		{
+			VANS_LOG_ERROR("[ShaderArtifact] " << request.programId << ": " << error);
+			return false;
+		}
+		for (const auto& source : request.stages)
+		{
+			const auto stage = resolveStage(source.stage);
+			if (stage == 0 || (!explicitStageFiles.empty() && !explicitStageFiles.count(stage)))
+			{
+				VANS_LOG_ERROR("[ShaderArtifact] Unexpected source stage '" << source.stage << "' for '" << request.programId << "'");
+				return false;
+			}
+			VansGraphics::ShaderModuleData data;
+			data.m_ShaderType = source.stage;
+			data.m_ShaderTextResourceFileName = source.sourcePath.string();
+			outModuleData.emplace(stage, std::move(data));
+		}
 	}
 
 	outPrepared = Vans::VansShaderArtifactCache::Get().Prepare(request, true);
@@ -217,19 +216,7 @@ bool CompileShaderModuleData(
 
 	for (const auto& compiled : outPrepared.compileResult.stages)
 	{
-		VkShaderStageFlagBits stage = static_cast<VkShaderStageFlagBits>(0);
-		if (shaderType == VansGraphics::ShaderType::Normal)
-		{
-			const auto found = VansGraphics::m_ShaderTypeMap.find(compiled.stage);
-			if (found != VansGraphics::m_ShaderTypeMap.end())
-				stage = found->second;
-		}
-		else
-		{
-			const auto found = VansGraphics::m_RayTracingShaderTypeMap.find(compiled.stage);
-			if (found != VansGraphics::m_RayTracingShaderTypeMap.end())
-				stage = found->second;
-		}
+		const auto stage = resolveStage(compiled.stage);
 		if (stage == 0 || compiled.spirv.empty())
 		{
 			VANS_LOG_ERROR("[ShaderArtifact] Artifact stage set does not match program '" << request.programId << "'");
@@ -246,6 +233,11 @@ bool CompileShaderModuleData(
 			VansGraphics::ShaderModuleData moduleData;
 			moduleData.m_ShaderType = compiled.stage;
 			module = outModuleData.emplace(stage, std::move(moduleData)).first;
+		}
+		if (!module->second.m_ShaderSPIRVCode.empty())
+		{
+			VANS_LOG_ERROR("[ShaderArtifact] Duplicate cooked stage '" << compiled.stage << "' for '" << request.programId << "'");
+			return false;
 		}
 		module->second.m_ShaderSPIRVCode.resize(compiled.spirv.size() * sizeof(std::uint32_t));
 		std::memcpy(module->second.m_ShaderSPIRVCode.data(), compiled.spirv.data(), module->second.m_ShaderSPIRVCode.size());
@@ -462,6 +454,41 @@ bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, cons
 void VansGraphics::VansShader::DestroyShaderMoulde()
 {
 	DestroyShaderModuleData(m_LogicDevice, m_ShaderModuleDataMap);
+}
+
+bool VansGraphics::VansGraphicsShader::CanReplaceMaterialPass(const VansGraphicsShader& current, std::string& error) const
+{
+    const auto& nextState = GetPipelineProgramDesc().graphicsState;
+    const auto& currentState = current.GetPipelineProgramDesc().graphicsState;
+    if (!ValidateGraphicsAttachmentBlends(nextState, error))
+        return false;
+    if (GetPushConstantSize() != current.GetPushConstantSize() || nextState.primitiveTopology != currentState.primitiveTopology ||
+        nextState.patchControlPoints != currentState.patchControlPoints ||
+        nextState.colorAttachmentCount != currentState.colorAttachmentCount ||
+        m_ShaderModuleDataMap.size() != current.m_ShaderModuleDataMap.size())
+    {
+        error = "Shader pipeline contract differs from the active material pass";
+        return false;
+    }
+    try
+    {
+        for (const auto& [stage, module] : m_ShaderModuleDataMap)
+        {
+            const auto original = current.m_ShaderModuleDataMap.find(stage);
+            if (original == current.m_ShaderModuleDataMap.end() ||
+                ReflectMaterialPassInterface(module) != ReflectMaterialPassInterface(original->second))
+            {
+                error = "Shader interface differs from the active material pass";
+                return false;
+            }
+        }
+    }
+    catch (const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
+    }
+    return true;
 }
 
 VansGraphics::VansVKGraphicsPipeline* VansGraphics::VansGraphicsShader::GetGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data,const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)

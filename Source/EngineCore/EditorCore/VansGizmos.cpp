@@ -168,8 +168,8 @@ void VansGizmos::Draw(Vans::EditorAPI::IEngineEditorAPI& api,
             for (int i = 0; i < (int)probes.size(); ++i)
             {
                 const auto& probe = probes[i];
-                if (!probe.enabled || probe.type == 2) continue;
-                ImU32 color = probe.type == 1 ? IM_COL32(255,40,220,220) :
+                if (!probe.enabled || !probe.partitionEnabled) continue;
+                ImU32 color = probe.pinned ? IM_COL32(255,40,220,220) :
                     (probe.shape == 1 ? IM_COL32(30,220,255,220) : IM_COL32(40,255,100,220));
                 const bool selected = editor.selectedProbeIndex == i;
                 if (selected) color = IM_COL32(255,255,255,255);

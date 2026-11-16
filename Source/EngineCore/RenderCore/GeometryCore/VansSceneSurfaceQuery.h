@@ -4,9 +4,9 @@
 #include "../../GameplayTargeting/VansSurfaceImpact.h"
 
 #include <functional>
-#include <unordered_set>
+#include <unordered_map>
 
-namespace Vans { class VansRuntimeWorld; }
+namespace Vans { class VansRuntimeWorld; struct VansRuntimeRenderComponent; }
 namespace VansGraphics
 {
 class VansRenderNode;
@@ -37,11 +37,13 @@ private:
     {
         Vans::VansComponentHandle render;
         Vans::VansComponentHandle collider;
-        VansRenderNode* node = nullptr;
+        VansMesh* mesh = nullptr;
+        std::size_t renderIndex = 0;
+        std::uint32_t transformId = UINT32_MAX;
         std::uint64_t transformRevision = 0;
-        bool twoSided = false;
     };
 
+    static const VansRenderNode* ResolveNode(const Instance& instance, const Vans::VansRuntimeRenderComponent* render);
     bool QueryGeometry(const Vans::VansSurfaceQueryRequest& request,
         Vans::VansSurfaceImpact& impact, std::string& error);
     bool QueryPhysics(const Vans::VansSurfaceQueryRequest& request,
@@ -54,7 +56,7 @@ private:
     VansGeometrySurfaceProvider m_GeometryProvider;
     std::vector<Instance> m_Instances;
     VansSceneTriangleRaycastCache m_Triangles;
-    std::unordered_set<std::uint64_t> m_GeometryOwners;
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> m_GeometryOwners;
     std::uint64_t m_TransformRevision = 0;
     bool m_IsPrepared = false;
 };

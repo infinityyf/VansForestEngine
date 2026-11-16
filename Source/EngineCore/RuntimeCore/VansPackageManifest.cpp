@@ -1,6 +1,7 @@
 #include "VansPackageManifest.h"
 
 #include "../AssetCore/Storage/VansStagedFileTransaction.h"
+#include "../IOCore/VansReadFile.h"
 
 #include <chrono>
 #include <fstream>
@@ -12,6 +13,7 @@ namespace Vans
 namespace
 {
 constexpr const char* PackageFormat = "ForestGamePackage";
+constexpr std::uint64_t MaxPackageManifestBytes = 1024 * 1024;
 
 bool IsPortableRelativePath(const std::string& value, bool allowEmpty)
 {
@@ -82,15 +84,21 @@ VansPackageManifestLoadResult VansPackageManifestIO::Load(const std::filesystem:
     VansPackageManifestLoadResult result;
     try
     {
-        std::ifstream file(path, std::ios::binary);
-        if (!file)
+        const auto absolutePath = std::filesystem::absolute(path);
+        VansDirectoryMount bootstrap;
+        if (const auto mountError = VansMountDirectory(absolutePath.parent_path(), bootstrap))
         {
-            result.error = "Cannot read package manifest: " + path.string();
+            result.error = "Cannot mount package manifest root: " + mountError.Message();
+            return result;
+        }
+        std::string bytes;
+        if (const auto readError = bootstrap.ReadAll(absolutePath.filename(), bytes, MaxPackageManifestBytes))
+        {
+            result.error = "Cannot read package manifest: " + path.u8string() + " (" + readError.Message() + ")";
             return result;
         }
 
-        nlohmann::json root;
-        file >> root;
+        const nlohmann::json root = nlohmann::json::parse(bytes);
         if (root.value("format", std::string{}) != PackageFormat)
         {
             result.error = "Unsupported package manifest format";

@@ -384,7 +384,7 @@ std::string RuntimeTextureNameFromAssetReference(const VansSerializedValue& refe
 {
 	VansAssetGuid guid;
 	return TryReadAssetGuidReference(reference, guid)
-		? RuntimeAssetNameFromGuid(guid.ToString())
+		? guid.ToString()
 		: std::string{};
 }
 
@@ -395,18 +395,8 @@ VansSerializedValue RuntimeMaterialShaderValue(const VansSerializedValue& shader
 	return VansSerializedValue::Null();
 }
 
-std::optional<VansSceneMaterialConfig> RuntimeMaterialConfigFromAsset(const VansAssetRecord& record)
+VansSceneMaterialConfig ProjectMaterialAsset(VansAssetGuid guid, const VansMaterialAuthoringAsset& asset)
 {
-	const auto assetObject = VansProjectManager::Get().GetAssetObjectRepository()
-		.ResolveLatest<VansMaterialAuthoringAsset>(record.guid);
-	if (!assetObject)
-	{
-		VANS_LOG_ERROR("[SceneRuntimeProjection] Material asset is not loaded: "
-			<< record.guid.ToString());
-		return std::nullopt;
-	}
-	const VansMaterialAuthoringAsset& asset = *assetObject;
-
 	const std::string materialType = MaterialAuthoringTypeOrDefault(asset.materialType);
 	const bool customShaderMaterial = IsCustomShaderMaterialAuthoringType(materialType);
 	const VansSerializedValue shaderAsset = asset.shader.IsNull()
@@ -418,7 +408,7 @@ std::optional<VansSceneMaterialConfig> RuntimeMaterialConfigFromAsset(const Vans
     // Cloth 保留 typed 参数边界，不把身份、Shader 与纹理槽混进参数解析。
     if (materialType == "cloth")
         material = VansSerializedValue::Object({{"parameters", asset.parameters}});
-	SetSerializedObjectField(material, "name", VansSerializedValue::String(record.guid.ToString()));
+	SetSerializedObjectField(material, "name", VansSerializedValue::String(guid.ToString()));
 	SetSerializedObjectField(material, "type", VansSerializedValue::String(materialType));
 
 	if (!customShaderMaterial && LowerAsciiCopy(materialType) == "skin")
@@ -883,6 +873,11 @@ std::unordered_map<std::string, std::string> DecodeSubmeshMaterialOverrides(cons
 	return overrides;
 }
 
+VansSceneModelMaterialBindings ReadModelMaterialBindings(const VansSerializedValue& data)
+{
+    return {ResolveMaterialOverride(data), DecodeSubmeshMaterialOverrides(data)};
+}
+
 bool TryBuildAuthoringRenderNode(
 	const VansSerializedValue& entity,
 	const VansSerializedValue* rendererComponent,
@@ -917,7 +912,7 @@ bool TryBuildAuthoringRenderNode(
 		? ReadSerializedStringField(*animationData, "name", ReadSerializedStringField(entity, "name"))
 		: ReadSerializedStringField(entity, "name");
 	outRender.mesh = model ? ReadSerializedStringField(*model, "guid") : std::string{};
-	outRender.material = ResolveMaterialOverride(*data);
+	outRender.materials = ReadModelMaterialBindings(*data);
 	outRender.type = ReadSerializedStringField(*data, "renderType", "opaque");
 	outRender.rayTracingMode = ReadSerializedStringField(*data, "rayTracingMode", "auto");
 	outRender.renderLayer = ReadSerializedStringField(*data, "renderLayer", "Default");
@@ -939,7 +934,6 @@ bool TryBuildAuthoringRenderNode(
 	}
 	outRender.supportShadow = ReadSerializedBoolField(*data, "castShadows", true);
 	outRender.shadowCasterMask = ReadSerializedUInt32Field(*data, "shadowCasterMask").value_or(0xffffffffu);
-	outRender.submeshMaterialOverrides = DecodeSubmeshMaterialOverrides(*data);
 
 	if (const VansSerializedValue* submesh = FindSerializedObjectField(*data, "submesh"))
 	{
@@ -1038,9 +1032,15 @@ VansSceneLightComponentConfig ReadAuthoringLightComponents(const VansSerializedV
 		if (type == "DirectionalLight")
 			config.directionalLight = VansSceneLightComponentReader::ReadDirectionalLight(lightData);
 		else if (type == "PointLight")
+		{
 			config.pointLight = VansSceneLightComponentReader::ReadPointLight(lightData);
+			config.pointLight->enabled = ReadSerializedBoolField(component, "enabled", true);
+		}
 		else if (type == "SpotLight")
+		{
 			config.spotLight = VansSceneLightComponentReader::ReadSpotLight(lightData);
+			config.spotLight->enabled = ReadSerializedBoolField(component, "enabled", true);
+		}
 		else if (type == "RectLight")
 			config.rectLight = VansSceneLightComponentReader::ReadRectLight(lightData);
 	}
@@ -1764,30 +1764,51 @@ bool VansSceneRuntimeProjection::ProjectAuthoringEntity(
 			}
 		}
 
-		if (type == "ModelRenderer" && enabled && data)
-		{
-			const auto appendOverrides = [&](const char* field)
-			{
-				const VansSerializedValue* overrides = FindSerializedObjectField(*data, field);
-				if (!overrides) return;
-				for (const auto& [slot, reference] : overrides->objectFields)
-				{
-					const std::string guid = ReadObjectReferenceGuid(reference);
-					if (!guid.empty())
-						outProjection.materialOverrides.push_back({ slot, guid });
-				}
-			};
-			appendOverrides("materialOverrides");
-			appendOverrides("submeshMaterialOverrides");
-			if (auto* residual = FindObjectField(state.unprojectedData, "data"))
-			{
-				EraseSerializedObjectField(*residual, "materialOverrides");
-				EraseSerializedObjectField(*residual, "submeshMaterialOverrides");
-			}
-		}
 		outProjection.components.push_back(std::move(state));
 	}
 	return true;
+}
+
+VansSceneMaterialConfig VansSceneRuntimeProjection::ProjectMaterial(
+	VansAssetGuid guid, const VansMaterialAuthoringAsset& asset)
+{
+	return ProjectMaterialAsset(guid, asset);
+}
+
+bool VansSceneRuntimeProjection::ProjectModelRenderer(const VansSerializedValue& sceneRoot,
+    const std::string& entityGuid, VansSceneRenderNodeConfig& outRender)
+{
+    outRender = {};
+    const auto* entities = FindObjectField(sceneRoot, "entities");
+    if (!entities || entities->kind != VansSerializedValue::Kind::Array || entityGuid.empty())
+        return false;
+    const auto entity = std::find_if(entities->arrayItems.begin(), entities->arrayItems.end(),
+        [&](const auto& value) { return ReadSerializedStringField(value, "id") == entityGuid; });
+    if (entity == entities->arrayItems.end())
+        return false;
+    bool special = false;
+    bool enabled = true;
+    return TryBuildAuthoringRenderNode(*entity, FindComponent(*entity, "ModelRenderer"),
+        FindComponent(*entity, "Animation"), entityGuid, {}, outRender, special, enabled) && !special;
+}
+
+std::vector<VansSceneRenderNodeConfig> VansSceneRuntimeProjection::ProjectModelRenderers(const VansSerializedValue& sceneRoot)
+{
+    std::vector<VansSceneRenderNodeConfig> renderers;
+    if (const auto* entities = FindSerializedArrayField(sceneRoot, "entities"))
+    {
+        for (const auto& entity : entities->arrayItems)
+        {
+            VansSceneRenderNodeConfig render;
+            bool special = false;
+            bool enabled = true;
+            if (TryBuildAuthoringRenderNode(entity, FindComponent(entity, "ModelRenderer"),
+                    FindComponent(entity, "Animation"), ReadSerializedStringField(entity, "id"), {},
+                    render, special, enabled))
+                renderers.push_back(std::move(render));
+        }
+    }
+    return renderers;
 }
 
 bool VansSceneRuntimeProjection::ProjectAuthoringEntityFromSceneRoot(
@@ -1846,7 +1867,8 @@ bool VansSceneRuntimeProjection::BuildRuntimeSceneContentPlan(
 	const VansSerializedValue& sceneRoot,
 	const std::string& projectRoot,
 	VansSceneContentBuildPlan& outPlan,
-	std::string& outError)
+	std::string& outError,
+	const std::vector<std::string>& materialGuids)
 {
 	outPlan = {};
 	outError.clear();
@@ -1876,22 +1898,26 @@ bool VansSceneRuntimeProjection::BuildRuntimeSceneContentPlan(
 		outPlan = {};
 		return false;
 	}
-	outPlan.reflectionProbes = VansSceneReflectionProbeConfigReader::Read(*settings);
-
-	const auto materialRecords = VansProjectManager::Get().EnumerateAssetRecords();
-	if (!materialRecords.empty())
+	if (!VansSceneReflectionProbeConfigReader::Read(sceneRoot, outPlan.reflectionProbes, outError))
 	{
-		for (const VansAssetRecord& record : materialRecords)
+		outPlan = {};
+		return false;
+	}
+	if (!ReadSceneCrowdConfig(*settings, outPlan.crowd, outError))
+		return false;
+
+	const auto& repository = VansProjectManager::Get().GetAssetObjectRepository();
+	for (const auto& guidText : materialGuids)
+	{
+		VansAssetGuid guid;
+		const auto asset = VansAssetGuid::TryParse(guidText, guid)
+			? repository.ResolveLatest<VansMaterialAuthoringAsset>(guid) : nullptr;
+		if (!asset)
 		{
-			if (record.type != VansAssetType::Material || record.state == VansAssetState::Missing)
-				continue;
-
-			std::optional<VansSceneMaterialConfig> material = RuntimeMaterialConfigFromAsset(record);
-			if (!material)
-				continue;
-
-			outPlan.materials.push_back(std::move(*material));
+			outError = "Required scene material is not loaded: " + guidText;
+			return false;
 		}
+		outPlan.materials.push_back(ProjectMaterial(guid, *asset));
 	}
 
 	if (!AppendAuthoringEntitiesToContentPlan(

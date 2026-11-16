@@ -2,6 +2,7 @@
 #define TILE_LIGHT
 #include "../Common/CameraData.glsl"
 #include "../Common/TileLightData.glsl"
+#define VANS_WORLD_SHADOW_RECEIVER
 #include "../Lights/LightsData.glsl"
 #include "../Atmosphere/AtmosphereMediaComposition.glsl"
 

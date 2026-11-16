@@ -1,5 +1,6 @@
 #include "VansVKDevice.h"
 #include "VansVKMemoryManager.h"
+#include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
 
@@ -11,6 +12,55 @@ namespace VansGraphics
 		{
 			constexpr VkDeviceSize kUploadAlignment = 256;
 			return (offset + kUploadAlignment - 1) & ~(kUploadAlignment - 1);
+		}
+
+		VansVKImageUploadUse PreviousSampledImageUse(VkImageLayout layout, VkPipelineStageFlags shaderStages)
+		{
+			if (layout == VK_IMAGE_LAYOUT_UNDEFINED)
+				return { layout, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0 };
+			if (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+				return { layout, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT };
+			return { layout, shaderStages, VK_ACCESS_SHADER_READ_BIT };
+		}
+
+		void RecordImageUpload(VansVKCommandBuffer& command, VansVKBuffer& source, VansVKImage& image,
+			const VkBufferImageCopy* regions, uint32_t regionCount, const VkImageSubresourceRange& range,
+			VansVKImageUploadUse before, VansVKImageUploadUse after)
+		{
+			constexpr auto transferLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			VkImageMemoryBarrier barrier{};
+			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.image = image.GetImage();
+			barrier.subresourceRange = range;
+
+			if (before.layout != transferLayout || before.access)
+			{
+				barrier.oldLayout = before.layout;
+				barrier.newLayout = transferLayout;
+				barrier.srcAccessMask = before.access;
+				barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				command.PipelineBarrier(before.stages, VK_PIPELINE_STAGE_TRANSFER_BIT, {}, {}, { barrier });
+			}
+
+			vkCmdCopyBufferToImage(command.GetVKCommandBuffer(), source.GetNativeBuffer(), image.GetImage(),
+				transferLayout, regionCount, regions);
+
+			if (after.layout != transferLayout)
+			{
+				barrier.oldLayout = transferLayout;
+				barrier.newLayout = after.layout;
+				barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				barrier.dstAccessMask = after.access;
+				command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, after.stages, {}, {}, { barrier });
+			}
+		}
+
+		VkImageSubresourceRange SingleUploadRange(const VkBufferImageCopy& region)
+		{
+			const auto& subresource = region.imageSubresource;
+			return { subresource.aspectMask, subresource.mipLevel, 1, subresource.baseArrayLayer, subresource.layerCount };
 		}
 	}
 
@@ -30,6 +80,27 @@ namespace VansGraphics
 		m_FrameStageBufferOffset = 0;
 	}
 
+	bool VansVKDevice::RecordFrameImageUpload(VansVKImage& image, VansVKCommandBuffer& command,
+		const void* data, VkDeviceSize size, VkBufferImageCopy region,
+		VansVKImageUploadUse before, VansVKImageUploadUse after)
+	{
+		if (!data || size == 0 || region.bufferOffset != 0)
+			return false;
+
+		const VkDeviceSize offset = AlignUploadOffset(m_FrameStageBufferOffset);
+		const VkDeviceSize limit = m_FrameStageBufferBaseOffset + m_FrameStageBufferCapacity;
+		if (offset > limit || size > limit - offset)
+			return false;
+
+		if (!m_StageBuffer.SetBufferData(data, offset, size))
+			return false;
+
+		m_FrameStageBufferOffset = offset + size;
+		region.bufferOffset = offset;
+		RecordImageUpload(command, m_StageBuffer, image, &region, 1, SingleUploadRange(region), before, after);
+		return true;
+	}
+
 	bool VansVKDevice::RecordDeviceImageData(VansVKImage& destImage,
 		VansVKCommandBuffer& cmd,
 		const void* data,
@@ -45,91 +116,18 @@ namespace VansGraphics
 			return false;
 
 		VANS_PROFILE_SCOPE("Video::Upload.RecordDeviceImageData", Vans::ProfileCategory::Video);
-
-		constexpr VkDeviceSize UPLOAD_ALIGNMENT = 256;
-		VkDeviceSize uploadOffset = (m_FrameStageBufferOffset + UPLOAD_ALIGNMENT - 1) & ~(UPLOAD_ALIGNMENT - 1);
-		VkDeviceSize uploadEnd = uploadOffset + static_cast<VkDeviceSize>(dataSize);
-		const VkDeviceSize frameUploadLimit = m_FrameStageBufferBaseOffset + m_FrameStageBufferCapacity;
-		if (uploadEnd > frameUploadLimit)
+		const VkBufferImageCopy region{ 0, 0, 0,
+			{ destImage.m_ImageAspect, static_cast<uint32_t>(mipLevel), static_cast<uint32_t>(layerLevel), 1 },
+			imageOffset, imageSize };
+		if (!RecordFrameImageUpload(destImage, cmd, data, static_cast<VkDeviceSize>(dataSize), region,
+			PreviousSampledImageUse(destImage.GetImageLayout(), shaderReadStages),
+			{ finalLayout, shaderReadStages, VK_ACCESS_SHADER_READ_BIT }))
 		{
-			VANS_LOG_ERROR("[VansVKDevice] 本帧 staging 上传空间不足，size=" << dataSize
+			VANS_LOG_ERROR("[VansVKDevice] 本帧 staging 上传失败，size=" << dataSize
 				<< ", slotCapacity=" << m_FrameStageBufferCapacity);
 			return false;
 		}
-
-		{
-			VANS_PROFILE_SCOPE("Video::Upload.StageMemcpy", Vans::ProfileCategory::Video);
-			if (!m_StageBuffer.SetBufferData(data, uploadOffset, dataSize))
-				return false;
-		}
-
-		{
-			VANS_PROFILE_SCOPE("Video::Upload.RecordCopyAndBarriers", Vans::ProfileCategory::Video);
-			const VkImageLayout originalLayout = destImage.m_ImageLayout;
-			const VkPipelineStageFlags beforeStage = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
-				? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-				: shaderReadStages;
-			const VkAccessFlags beforeAccess = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
-				? 0
-				: VK_ACCESS_SHADER_READ_BIT;
-			VkImageMemoryBarrier toTransferBarrier{};
-			toTransferBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			toTransferBarrier.srcAccessMask = beforeAccess;
-			toTransferBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			toTransferBarrier.oldLayout = originalLayout;
-			toTransferBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-			toTransferBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			toTransferBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			toTransferBarrier.image = destImage.m_VansVKImage;
-			toTransferBarrier.subresourceRange.aspectMask = destImage.m_ImageAspect;
-			toTransferBarrier.subresourceRange.baseMipLevel = static_cast<uint32_t>(mipLevel);
-			toTransferBarrier.subresourceRange.levelCount = 1;
-			toTransferBarrier.subresourceRange.baseArrayLayer = static_cast<uint32_t>(layerLevel);
-			toTransferBarrier.subresourceRange.layerCount = 1;
-			cmd.PipelineBarrier(
-				beforeStage,
-				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				{}, {}, { toTransferBarrier });
-
-			VkImageSubresourceLayers destinationImageSubresource{};
-			destinationImageSubresource.aspectMask = destImage.m_ImageAspect;
-			destinationImageSubresource.mipLevel = static_cast<uint32_t>(mipLevel);
-			destinationImageSubresource.baseArrayLayer = static_cast<uint32_t>(layerLevel);
-			destinationImageSubresource.layerCount = 1;
-
-			VansVKMemoryManager::CopyBufferToImage(cmd, m_StageBuffer, destImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				{
-					{
-						uploadOffset,
-						0,
-						0,
-						destinationImageSubresource,
-						imageOffset,
-						imageSize,
-					}
-				});
-
-			if (finalLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-			{
-				VkImageMemoryBarrier toFinalBarrier{};
-				toFinalBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-				toFinalBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-				toFinalBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-				toFinalBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-				toFinalBarrier.newLayout = finalLayout;
-				toFinalBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-				toFinalBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-				toFinalBarrier.image = destImage.m_VansVKImage;
-				toFinalBarrier.subresourceRange = toTransferBarrier.subresourceRange;
-				cmd.PipelineBarrier(
-					VK_PIPELINE_STAGE_TRANSFER_BIT,
-					shaderReadStages,
-					{}, {}, { toFinalBarrier });
-			}
-		}
-
-		destImage.m_ImageLayout = finalLayout;
-		m_FrameStageBufferOffset = uploadEnd;
+		destImage.SetTrackedImageLayout(finalLayout);
 		return true;
 	}
 
@@ -144,71 +142,13 @@ namespace VansGraphics
 		VkImageLayout finalLayout)
 	{
 		VANS_PROFILE_SCOPE("Video::Upload.RecordDeviceImageBufferData", Vans::ProfileCategory::Video);
-
-		VANS_PROFILE_SCOPE("Video::Upload.RecordCopyAndBarriers", Vans::ProfileCategory::Video);
-		const VkImageLayout originalLayout = destImage.m_ImageLayout;
-		const VkPipelineStageFlags beforeStage = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
-			? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-			: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-		const VkAccessFlags beforeAccess = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
-			? 0
-			: VK_ACCESS_SHADER_READ_BIT;
-		VkImageMemoryBarrier toTransferBarrier{};
-		toTransferBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-		toTransferBarrier.srcAccessMask = beforeAccess;
-		toTransferBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		toTransferBarrier.oldLayout = originalLayout;
-		toTransferBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		toTransferBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		toTransferBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		toTransferBarrier.image = destImage.m_VansVKImage;
-		toTransferBarrier.subresourceRange.aspectMask = destImage.m_ImageAspect;
-		toTransferBarrier.subresourceRange.baseMipLevel = static_cast<uint32_t>(mipLevel);
-		toTransferBarrier.subresourceRange.levelCount = 1;
-		toTransferBarrier.subresourceRange.baseArrayLayer = static_cast<uint32_t>(layerLevel);
-		toTransferBarrier.subresourceRange.layerCount = 1;
-		cmd.PipelineBarrier(
-			beforeStage,
-			VK_PIPELINE_STAGE_TRANSFER_BIT,
-			{}, {}, { toTransferBarrier });
-
-		VkImageSubresourceLayers destinationImageSubresource{};
-		destinationImageSubresource.aspectMask = destImage.m_ImageAspect;
-		destinationImageSubresource.mipLevel = static_cast<uint32_t>(mipLevel);
-		destinationImageSubresource.baseArrayLayer = static_cast<uint32_t>(layerLevel);
-		destinationImageSubresource.layerCount = 1;
-
-		VansVKMemoryManager::CopyBufferToImage(cmd, sourceBuffer, destImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			{
-				{
-					sourceOffset,
-					0,
-					0,
-					destinationImageSubresource,
-					imageOffset,
-					imageSize,
-				}
-			});
-
-		if (finalLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-		{
-			VkImageMemoryBarrier toFinalBarrier{};
-			toFinalBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			toFinalBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			toFinalBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-			toFinalBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-			toFinalBarrier.newLayout = finalLayout;
-			toFinalBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			toFinalBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			toFinalBarrier.image = destImage.m_VansVKImage;
-			toFinalBarrier.subresourceRange = toTransferBarrier.subresourceRange;
-			cmd.PipelineBarrier(
-				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-				{}, {}, { toFinalBarrier });
-		}
-
-		destImage.m_ImageLayout = finalLayout;
+		const VkBufferImageCopy region{ sourceOffset, 0, 0,
+			{ destImage.m_ImageAspect, static_cast<uint32_t>(mipLevel), static_cast<uint32_t>(layerLevel), 1 },
+			imageOffset, imageSize };
+		RecordImageUpload(cmd, sourceBuffer, destImage, &region, 1, SingleUploadRange(region),
+			PreviousSampledImageUse(destImage.GetImageLayout(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+			{ finalLayout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT });
+		destImage.SetTrackedImageLayout(finalLayout);
 		return true;
 	}
 
@@ -353,73 +293,6 @@ namespace VansGraphics
 		return cmd.ResetCommandBuffer(false);
 	}
 
-	bool VansVKDevice::SetDeviceImageMipChainData(VansVKImage& destImage,
-		VansVKCommandBuffer& cmd,
-		const void* data,
-		int dataSize,
-		const std::vector<VkBufferImageCopy>& regions,
-		VkImageLayout finalLayout)
-	{
-		if (!data || dataSize <= 0 || regions.empty() ||
-			static_cast<VkDeviceSize>(dataSize) > m_StageBuffer.GetBufferSize())
-		{
-			VANS_LOG_ERROR("[VansVKDevice] Invalid cooked texture mip-chain upload request. size=" << dataSize);
-			return false;
-		}
-		if (!m_StageBuffer.SetBufferData(data, 0, static_cast<VkDeviceSize>(dataSize)))
-			return false;
-		if (!cmd.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
-			return false;
-
-		const VkImageLayout originalLayout = destImage.m_ImageLayout;
-		const VkPipelineStageFlags beforeStage = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
-			? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-			: VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-		const VkAccessFlags beforeAccess = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
-			? 0
-			: VK_ACCESS_SHADER_READ_BIT;
-		destImage.SetImageMemoryBarrier(cmd, beforeStage, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			{
-				destImage.m_VansVKImage,
-				beforeAccess,
-				VK_ACCESS_TRANSFER_WRITE_BIT,
-				originalLayout,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				VK_QUEUE_FAMILY_IGNORED,
-				VK_QUEUE_FAMILY_IGNORED,
-				destImage.m_ImageAspect
-			});
-
-		VansVKMemoryManager::CopyBufferToImage(
-			cmd, m_StageBuffer, destImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions);
-
-		if (finalLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-		{
-			destImage.SetImageMemoryBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-				{
-					destImage.m_VansVKImage,
-					VK_ACCESS_TRANSFER_WRITE_BIT,
-					VK_ACCESS_SHADER_READ_BIT,
-					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-					finalLayout,
-					VK_QUEUE_FAMILY_IGNORED,
-					VK_QUEUE_FAMILY_IGNORED,
-					destImage.m_ImageAspect
-				});
-		}
-		if (!cmd.EndCommandBufferRecord())
-			return false;
-		if (!VansVKCommandBuffer::SubmitCommands(
-			m_VansVKGraphicsQueue,
-			m_VansVKLogicDevice,
-			{ cmd.GetVKCommandBuffer() },
-			{}, {},
-			cmd.m_CommandBufferFinishSubmitFence))
-		{
-			return false;
-		}
-		return cmd.ResetCommandBuffer(false);
-	}
 
 	bool VansVKDevice::SubmitTextureMipChainUploadBatch(
 		VansVKCommandBuffer& cmd,
@@ -486,46 +359,21 @@ namespace VansGraphics
 				return false;
 
 			VansVKImage& destImage = *upload.destImage;
-			const VkImageLayout originalLayout = destImage.m_ImageLayout;
-			const VkPipelineStageFlags beforeStage = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
-				? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-				: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			const VkAccessFlags beforeAccess = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
-				? 0
-				: VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-			destImage.SetImageMemoryBarrier(cmd, beforeStage, VK_PIPELINE_STAGE_TRANSFER_BIT,
-				{
-					destImage.m_VansVKImage,
-					beforeAccess,
-					VK_ACCESS_TRANSFER_WRITE_BIT,
-					originalLayout,
-					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-					VK_QUEUE_FAMILY_IGNORED,
-					VK_QUEUE_FAMILY_IGNORED,
-					destImage.m_ImageAspect
-				});
-
+			const VkImageLayout originalLayout = destImage.GetImageLayout();
+			const auto before = originalLayout == VK_IMAGE_LAYOUT_UNDEFINED
+				? VansVKImageUploadUse{ originalLayout, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0 }
+				: VansVKImageUploadUse{ originalLayout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+					VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+			const auto& imageInfo = destImage.GetImageCreateInfo();
+			const VkImageSubresourceRange range{ destImage.m_ImageAspect, 0, imageInfo.mipLevels,
+				0, imageInfo.arrayLayers };
 			std::vector<VkBufferImageCopy> adjustedRegions = upload.regions;
 			for (VkBufferImageCopy& region : adjustedRegions)
 				region.bufferOffset += currentOffset;
-			VansVKMemoryManager::CopyBufferToImage(
-				cmd, m_StageBuffer, destImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, adjustedRegions);
-
-			if (upload.finalLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-			{
-				// 完整 mip 上传也供计算/光追消费者使用，不能只对片元着色可见。
-				destImage.SetImageMemoryBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-					{
-						destImage.m_VansVKImage,
-						VK_ACCESS_TRANSFER_WRITE_BIT,
-						VK_ACCESS_SHADER_READ_BIT,
-						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-						upload.finalLayout,
-						VK_QUEUE_FAMILY_IGNORED,
-						VK_QUEUE_FAMILY_IGNORED,
-						destImage.m_ImageAspect
-					});
-			}
+			RecordImageUpload(cmd, m_StageBuffer, destImage, adjustedRegions.data(),
+				static_cast<uint32_t>(adjustedRegions.size()), range, before,
+				{ upload.finalLayout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_READ_BIT });
+			destImage.SetTrackedImageLayout(upload.finalLayout);
 
 			stageOffset = currentOffset + uploadSize;
 		}

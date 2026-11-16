@@ -210,7 +210,7 @@ bool VansVolumetricCloudSystem::SelectFrameSceneDepth(
 	return true;
 }
 
-void VansVolumetricCloudSystem::UploadParameters(std::uint32_t slot)
+VansVolumetricCloudRuntimeParamsGPU VansVolumetricCloudSystem::BuildRuntimeParameters() const
 {
 	const auto& environment = m_Scene->GetEnvironmentSettings();
 	const auto& source = environment.volumetricClouds;
@@ -258,6 +258,12 @@ void VansVolumetricCloudSystem::UploadParameters(std::uint32_t slot)
 		m_Quality.clipmapCrossFadeFraction,
 		source.shadow.enabled ? source.shadow.ambientOcclusionStrength : 0.0f,
 		source.shadow.enabled ? 1.0f : 0.0f);
+	return params;
+}
+
+void VansVolumetricCloudSystem::UploadParameters(std::uint32_t slot)
+{
+	const auto params = BuildRuntimeParameters();
 	m_ParamsBuffers.at(slot).SetBufferData(&params, 0, sizeof(params));
 }
 

@@ -118,7 +118,7 @@ namespace VansGraphics
         }
     }
 
-    bool VansVKImage::CreateVulkanImage(VkDevice& logical_device, VkExtent3D size, VkFormat format, uint32_t mip_num, uint32_t layer_num, VkImageType type, VkImageUsageFlags usage, VkSampleCountFlagBits samples, bool isCube, bool need_raw_Data, bool combined_sampler, VkSamplerAddressMode addressMode, bool comparisonSampler, VkCompareOp comparisonOp, VkImageViewType explicitViewType)
+    bool VansVKImage::CreateVulkanImage(VkDevice& logical_device, VkExtent3D size, VkFormat format, uint32_t mip_num, uint32_t layer_num, VkImageType type, VkImageUsageFlags usage, VkSampleCountFlagBits samples, bool isCube, bool need_raw_Data, bool combined_sampler, VkSamplerAddressMode addressMode, bool comparisonSampler, VkCompareOp comparisonOp, VkImageViewType explicitViewType, VansVKImageCreationOptions options)
     {
         m_ImageDimention = size;
         //VK_IMAGE_TILING_OPTIMAL : 贴图在内存里的排布往往不是线性的，需要适配硬件快速采样，一般linear的tiling用于直接从COU上初始化或读取
@@ -164,16 +164,19 @@ namespace VansGraphics
 
         // Render targets / depth attachments are large, single-purpose, and
         // benefit from a dedicated allocation.
-        const bool preferDedicated =
+        const bool preferDedicated = options.dedicatedAllocation ||
             (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                     | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                     | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) != 0;
 
         if (!VansVKMemoryAllocator::Get().CreateImage(
                 m_ImageCreateInfo, VansMemoryUsage::GpuOnly,
-                preferDedicated, m_VansVKImage, m_VansVKImageAllocation))
+                preferDedicated, m_VansVKImage, m_VansVKImageAllocation,
+                options.allocationLimit, options.requiredAllocationBytes, options.heapReserveBytes, options.budgetDenied))
         {
-            VANS_LOG_ERROR("Could not create image / allocate memory (VMA).");
+            if ((!options.budgetDenied || !*options.budgetDenied) &&
+                (!options.requiredAllocationBytes || *options.requiredAllocationBytes <= options.allocationLimit))
+                VANS_LOG_ERROR("Could not create image / allocate memory (VMA).");
             return false;
         }
         static const bool profileResourceIdentities = []
@@ -236,7 +239,11 @@ namespace VansGraphics
         result = VansGraphics::vkCreateImageView(logical_device, &image_view_create_info, nullptr, &m_VansVKImageView);
         if (VK_SUCCESS != result)
         {
-            VANS_LOG_ERROR("Could not create an image view.");
+            m_VansVKImageView = VK_NULL_HANDLE;
+            if (options.heapReserveBytes && options.budgetDenied && result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+                *options.budgetDenied = true;
+            else
+                VANS_LOG_ERROR("Could not create an image view.");
             return false;
         }
 
@@ -255,7 +262,7 @@ namespace VansGraphics
         }
 
         //创建多个mip的imageview
-        if (mip_num > 1)
+        if (mip_num > 1 && options.createMipViews)
         {
             m_VansVKImageMipViews.resize(mip_num);
             for (int miplevel = 0; miplevel < mip_num; miplevel++)
@@ -289,25 +296,8 @@ namespace VansGraphics
         m_Sampler = VK_NULL_HANDLE;
         if (combined_sampler)
         {
-            bool result = VansVKSampler::CreateSampler(
-                logical_device,
-                m_Sampler,
-                VK_FILTER_LINEAR,
-                VK_FILTER_LINEAR,
-                VK_SAMPLER_MIPMAP_MODE_LINEAR,
-                addressMode,
-                addressMode,
-                addressMode,
-                0.0f,
-                VK_FALSE,
-                0.0f,
-                comparisonSampler ? VK_TRUE : VK_FALSE,
-				comparisonSampler ? comparisonOp : VK_COMPARE_OP_NEVER,
-                0.0f,
-                mip_num - 1,
-                VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
-                VK_FALSE
-            );
+            const bool result = VansVKSampler::CreateImageSampler(
+                logical_device, m_Sampler, addressMode, mip_num, comparisonSampler, comparisonOp);
 
             if (!result)
             {
@@ -330,16 +320,36 @@ namespace VansGraphics
         return false;
     }
 
+    void VansVKImage::BorrowSampledImage(VansVKImage& source, std::shared_ptr<const VkSampler> sampler)
+    {
+        m_BorrowedImage = source.RetainNativeResources();
+        m_VansVKImage = source.m_VansVKImage;
+        m_VansVKImageView = source.m_VansVKImageView;
+        m_ImageCreateInfo = source.m_ImageCreateInfo;
+        m_ImageDimention = source.m_ImageDimention;
+        m_ImageLayout = source.m_ImageLayout;
+        m_ImageAspect = source.m_ImageAspect;
+        m_Sampler = *sampler;
+        m_SharedSampler = std::move(sampler);
+    }
+
     void VansVKImage::DestroyVulkanImage(VkDevice& logical_device)
     {
         auto release=[device=logical_device,image=m_VansVKImage,allocation=m_VansVKImageAllocation,
-            view=m_VansVKImageView,depthView=m_DepthStencilView,mips=std::move(m_VansVKImageMipViews),sampler=m_Sampler]() mutable
+            view=m_VansVKImageView,depthView=m_DepthStencilView,mips=std::move(m_VansVKImageMipViews),
+            sampler=m_Sampler,sharedSampler=std::move(m_SharedSampler),
+            allocationLease=std::move(m_AllocationLease),borrowed=std::move(m_BorrowedImage)]() mutable
         {
-            if(depthView)VansGraphics::vkDestroyImageView(device,depthView,nullptr);
-            if(view)VansGraphics::vkDestroyImageView(device,view,nullptr);
-            for(auto mip:mips)if(mip)VansGraphics::vkDestroyImageView(device,mip,nullptr);
-            VansVKMemoryAllocator::Get().DestroyImage(image,allocation);
-            if(sampler)VansVKSampler::DestroySampler(device,sampler);
+            if (!borrowed)
+            {
+                if(depthView)VansGraphics::vkDestroyImageView(device,depthView,nullptr);
+                if(view)VansGraphics::vkDestroyImageView(device,view,nullptr);
+                for(auto mip:mips)if(mip)VansGraphics::vkDestroyImageView(device,mip,nullptr);
+                VansVKMemoryAllocator::Get().DestroyImage(image,allocation);
+            }
+            if(sampler && !sharedSampler)VansVKSampler::DestroySampler(device,sampler);
+            sharedSampler.reset();
+            allocationLease.reset();
         };
         VansVKResourceLifetime::Retire(m_ResourceLifetime,std::move(release));
         m_VansVKImage=VK_NULL_HANDLE;m_VansVKImageAllocation=nullptr;

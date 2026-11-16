@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "TransparencyMetadata.glsl"
 #include "TransparencyMeasurement.glsl"
+#include "TransparencyPackedLayout.glsl"
 
 const uint TileSize = VANS_TRANSPARENCY_TILE_SIZE;
 const uint TilePixels = TileSize * TileSize;
@@ -12,6 +13,9 @@ shared uint hasFragments;
 shared uint page;
 shared uint tileFragments;
 shared uint tileOverflow;
+shared uint pixelPrefixes[TilePixels];
+shared uint rowPrefixes[TileSize];
+shared uint firstRecord;
 
 const uint TileSelected = 0x80000000u;
 
@@ -55,6 +59,46 @@ void AddBandCost(uint address, uint count, uint errorAddress)
         atomicOr(transparencyMeasurement[errorAddress], 1u);
 }
 
+uint CheckedTileSum(uint a, uint b)
+{
+    if (b <= 0xffffffffu - a) return a + b;
+    atomicOr(tileOverflow, 1u);
+    return 0xffffffffu;
+}
+
+// 每行先在共享内存中累计，最后分配整个瓦片的连续记录区间。
+void CountPackedTile(uint lane, uint count, bool writePrefixes)
+{
+    if (lane == 0u) tileOverflow = 0u;
+    pixelPrefixes[lane] = count;
+    barrier();
+    if (lane < TileSize)
+    {
+        uint sum = 0u;
+        for (uint x = 0u; x < TileSize; ++x)
+        {
+            uint index = lane * TileSize + x;
+            uint value = pixelPrefixes[index];
+            if (writePrefixes) pixelPrefixes[index] = sum;
+            sum = CheckedTileSum(sum, value);
+        }
+        rowPrefixes[lane] = sum;
+    }
+    barrier();
+    if (lane == 0u)
+    {
+        uint sum = 0u;
+        for (uint y = 0u; y < TileSize; ++y)
+        {
+            uint value = rowPrefixes[y];
+            if (writePrefixes) rowPrefixes[y] = sum;
+            sum = CheckedTileSum(sum, value);
+        }
+        tileFragments = sum;
+    }
+    barrier();
+}
+
 void BudgetTile(uint group, uint lane)
 {
     uvec2 tilePosition;
@@ -63,28 +107,118 @@ void BudgetTile(uint group, uint lane)
     const uint activity = transparencyMeasurement[params.window.measurementActivityOffset + tile];
     if (activity == 0u) return;
 
-    if (lane == 0u)
-    {
-        tileFragments = 0u;
-        tileOverflow = 0u;
-    }
-    barrier();
     const uint count = transparencyMeasurement[params.window.measurementCountOffset + tile * TilePixels + lane];
-    if (count > VANS_TRANSPARENCY_FRONT_LAYER_COUNT)
+    const bool packed = params.window.packedRecordCapacity != 0u;
+    if (packed)
     {
-        const uint extra = count - VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
-        if (atomicAdd(tileFragments, extra) > 0xffffffffu - extra) atomicOr(tileOverflow, 1u);
+        const uvec2 pixel = tilePosition * TileSize + uvec2(lane % TileSize, lane / TileSize);
+        if (count > params.window.primitiveCount || (count != 0u &&
+            (pixel.x >= params.window.imageWidth || pixel.y >= params.window.imageHeight)))
+            atomicOr(transparencyMeasurement[params.window.admissionOffset + VANS_TRANSPARENCY_ADMISSION_INPUT_ERRORS], 1u);
+        CountPackedTile(lane, count, false);
     }
-    barrier();
+    else
+    {
+        if (lane == 0u)
+        {
+            tileFragments = 0u;
+            tileOverflow = 0u;
+        }
+        barrier();
+        if (count > VANS_TRANSPARENCY_FRONT_LAYER_COUNT)
+        {
+            const uint extra = count - VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
+            if (atomicAdd(tileFragments, extra) > 0xffffffffu - extra) atomicOr(tileOverflow, 1u);
+        }
+        barrier();
+    }
     if (lane != 0u) return;
 
+    const uint queries = transparencyMeasurement[params.window.measurementQueryOffset + tile];
+    if (packed && (tileFragments == 0u || queries > tileFragments))
+        atomicOr(transparencyMeasurement[params.window.admissionOffset + VANS_TRANSPARENCY_ADMISSION_INPUT_ERRORS], 1u);
     const uint cost = tileOverflow == 0u ? tileFragments : 0xffffffffu;
     transparencyMeasurement[TileBudgetOffset() + tile] = cost;
     const uint band = BandBudgetOffset(DepthBand(activity));
     atomicAdd(transparencyMeasurement[band], 1u);
     AddBandCost(band + 1u, cost, band + 3u);
-    AddBandCost(band + 2u, transparencyMeasurement[params.window.measurementQueryOffset + tile], band + 3u);
+    AddBandCost(band + 2u, queries, band + 3u);
     if (tileOverflow != 0u) atomicOr(transparencyMeasurement[band + 3u], 1u);
+}
+
+bool TryPackedDemand(inout uvec3 admitted, uvec3 increment, inout TransparencyPackedLayout packedLayout)
+{
+    if (any(greaterThan(increment, uvec3(0xffffffffu) - admitted))) return false;
+    TransparencyPackedLayout candidate;
+    if (!TransparencyPlanPackedLayout(admitted + increment, params.window, candidate)) return false;
+    admitted += increment;
+    packedLayout = candidate;
+    return true;
+}
+
+void ChoosePackedTiles()
+{
+    const uint stats = params.window.captureStatsOffset;
+    const uint admission = params.window.admissionOffset;
+    const uint measurementStats = params.window.measurementStatsOffset;
+    if (transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_INPUT_ERRORS] != 0u ||
+        transparencyMeasurement[measurementStats + VANS_TRANSPARENCY_STAT_CAPTURE_ERRORS] != 0u ||
+        transparencyMeasurement[measurementStats + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS] != 0u)
+    {
+        transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS] = 1u;
+        return;
+    }
+
+    uvec3 admitted = uvec3(0u);
+    TransparencyPackedLayout packedLayout;
+    if (!TransparencyPlanPackedLayout(admitted, params.window, packedLayout))
+    {
+        transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS] = 1u;
+        return;
+    }
+    uint boundary = VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS;
+    uint measuredPages = 0u;
+    for (uint band = 0u; band < VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS; ++band)
+    {
+        const uint budget = BandBudgetOffset(band);
+        const uvec3 cost = uvec3(transparencyMeasurement[budget], transparencyMeasurement[budget + 1u],
+            transparencyMeasurement[budget + 2u]);
+        measuredPages += cost.x;
+        if (boundary != VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS || cost.x == 0u) continue;
+        if (transparencyMeasurement[budget + 3u] != 0u || !TryPackedDemand(admitted, cost, packedLayout))
+            boundary = band;
+    }
+
+    // 只有实测工作量确实超过物理池时才按深度带筛选。
+    if (boundary < VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS)
+    {
+        for (uint tile = 0u; tile < params.window.tileCount; ++tile)
+        {
+            const uint address = params.window.measurementActivityOffset + tile;
+            const uint activity = transparencyMeasurement[address];
+            if (activity == 0u || DepthBand(activity) != boundary) continue;
+            const uvec3 cost = uvec3(1u, transparencyMeasurement[TileBudgetOffset() + tile],
+                transparencyMeasurement[params.window.measurementQueryOffset + tile]);
+            if (TryPackedDemand(admitted, cost, packedLayout)) transparencyMeasurement[address] = activity | TileSelected;
+        }
+    }
+    transparencyMeasurement[SelectionOffset()] = boundary + 1u;
+    transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PAGES] = admitted.x;
+    transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PROTECTED] = admitted.y;
+    transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_QUERIES] = admitted.z;
+    transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_OVERFLOW_PAGES] = measuredPages - admitted.x;
+
+    // 参数描述符引用同一个 Metadata buffer 的前 96 字节。
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_PAGE_CAPACITY_WORD] = admitted.x;
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_FRONT_CAPACITY_WORD] = packedLayout.pixels * VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_RECORD_CAPACITY_WORD] = admitted.y;
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_RANK_WORD] = VANS_TRANSPARENCY_PACKED_RESOLVE_BIT | packedLayout.resolveOffset;
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_QUERY_OFFSET_WORD] = packedLayout.queryOffset;
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_QUERY_CAPACITY_WORD] = admitted.z;
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_SUFFIX_OFFSET_WORD] = packedLayout.suffixOffset;
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_SUFFIX_COUNT_WORD] = packedLayout.suffixOffset != 0u ? packedLayout.pixels : 0u;
+    transparencyMetadata[VANS_TRANSPARENCY_FRAME_MEDIA_OFFSET_WORD] = packedLayout.mediaOffset;
+    if (packedLayout.queryOffset != 0u) transparencyMetadata[packedLayout.queryOffset - 1u] = 0u;
 }
 
 void ChooseTiles()
@@ -174,7 +308,12 @@ void PrepareTile(uint group, uint lane)
         {
             const uint band = DepthBand(activity);
             const uint boundary = selection - 1u;
-            if (band > boundary || (band == boundary && (activity & TileSelected) == 0u)) return;
+            if (band > boundary || (band == boundary && (activity & TileSelected) == 0u))
+            {
+                if (lane == 0u && params.window.packedRecordCapacity != 0u)
+                    transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile] = VANS_TRANSPARENCY_OVERFLOW_PAGE;
+                return;
+            }
         }
     }
 
@@ -183,6 +322,37 @@ void PrepareTile(uint group, uint lane)
     const bool inWindow = all(greaterThanEqual(pixel, firstPixel)) && all(lessThan(pixel, endPixel));
     const uint measuredCount = transparencyMeasurement[params.window.measurementCountOffset + tile * TilePixels + lane];
     const uint count = inWindow ? measuredCount : 0u;
+    if (params.window.packedRecordCapacity != 0u)
+    {
+        const uint stats = params.window.captureStatsOffset;
+        if ((transparencyMetadata[VANS_TRANSPARENCY_FRAME_RANK_WORD] & VANS_TRANSPARENCY_PACKED_RESOLVE_BIT) == 0u) return;
+        CountPackedTile(lane, count, true);
+        if (lane == 0u)
+        {
+            page = atomicAdd(transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ACTIVE_PAGES], 1u);
+            firstRecord = atomicAdd(transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_PROTECTED_REQUIRED], tileFragments);
+            const uint recordLimit = transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PROTECTED];
+            const uint pageLimit = transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PAGES];
+            if (tileOverflow != 0u || tileFragments != transparencyMeasurement[TileBudgetOffset() + tile] ||
+                page >= pageLimit || tileFragments > recordLimit || firstRecord > recordLimit - tileFragments)
+            {
+                atomicOr(transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
+                page = VANS_TRANSPARENCY_EMPTY_KEY;
+            }
+            else transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile] = page;
+        }
+        barrier();
+        if (page == VANS_TRANSPARENCY_EMPTY_KEY) return;
+        const uint dense = page * TilePixels + lane;
+        const uint pixels = transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PAGES] * TilePixels;
+        const uint base = params.window.captureCountOffset;
+        transparencyMetadata[base + dense] = count;
+        transparencyMetadata[base + pixels + dense] = firstRecord + rowPrefixes[lane / TileSize] + pixelPrefixes[lane];
+        transparencyMetadata[base + 2u * pixels + dense] = count;
+        const uint resolveOffset = transparencyMetadata[VANS_TRANSPARENCY_FRAME_RANK_WORD] & ~VANS_TRANSPARENCY_PACKED_RESOLVE_BIT;
+        transparencyMetadata[resolveOffset + dense * VANS_TRANSPARENCY_RESOLVE_STATE_WORDS + VANS_TRANSPARENCY_RESOLVE_FLAGS_WORD] = 0u;
+        return;
+    }
     if (admission != 0u)
     {
         if (measuredCount > params.window.primitiveCount || (measuredCount != 0u &&
@@ -229,14 +399,26 @@ void PublishSortDispatch()
 {
     const uint stats = params.window.captureStatsOffset;
     const uint pages = transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ACTIVE_PAGES];
-    const uint groups = pages <= params.window.pageCapacity ? pages * (TilePixels / VANS_TRANSPARENCY_SORT_GROUP_SIZE) : 0u;
+    const bool packed = params.window.packedRecordCapacity != 0u;
+    const uint admission = params.window.admissionOffset;
+    const uint pageLimit = packed ? transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PAGES] : params.window.pageCapacity;
+    const uint groups = pages <= pageLimit ? pages * (TilePixels / VANS_TRANSPARENCY_SORT_GROUP_SIZE) : 0u;
     const uint x = min(groups, params.window.maxGroupsX);
     const uint y = x == 0u ? 1u : groups / x + uint(groups % x != 0u);
     if (y > params.window.maxGroupsY)
         atomicOr(transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
     bool valid = transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS] == 0u;
-    const uint admission = params.window.admissionOffset;
-    if (admission != 0u)
+    if (packed)
+    {
+        valid = valid && pages == pageLimit &&
+            transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_PROTECTED_REQUIRED] ==
+                transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PROTECTED];
+        transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_STATUS] = !valid ? VANS_TRANSPARENCY_ADMISSION_INVALID :
+            (transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_OVERFLOW_PAGES] != 0u ?
+                VANS_TRANSPARENCY_ADMISSION_OVER_CAPACITY : VANS_TRANSPARENCY_ADMISSION_READY);
+        if (!valid) atomicOr(transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
+    }
+    else if (admission != 0u)
     {
         const uint protectedRecords = transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_PROTECTED_REQUIRED];
         const uint queries = transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_QUERIES];
@@ -270,7 +452,10 @@ void main()
     else if (params.window.operation == VANS_TRANSPARENCY_WINDOW_BUDGET_TILES)
         BudgetTile(group, lane);
     else if (params.window.operation == VANS_TRANSPARENCY_WINDOW_CHOOSE_TILES && group == 0u && lane == 0u)
-        ChooseTiles();
+    {
+        if (params.window.packedRecordCapacity != 0u) ChoosePackedTiles();
+        else ChooseTiles();
+    }
     else if (params.window.operation == VANS_TRANSPARENCY_WINDOW_DISPATCH && group == 0u && lane == 0u)
         PublishSortDispatch();
 }

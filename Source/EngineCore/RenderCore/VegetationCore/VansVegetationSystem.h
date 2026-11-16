@@ -5,7 +5,9 @@
 #include "../VulkanCore/VansShader.h"
 #include "../VulkanCore/VansVKDescriptorManager.h"
 #include "../VulkanCore/VansDescriptorSetLayouts.h"
+#include "../GeometryCore/VansRenderBoundsIndex.h"
 #include "../VansRenderBounds.h"
+#include "../VansRenderBootstrapSettings.h"
 #include "../VansRenderRuntimeConfig.h"
 #include "VansGrassWorkset.h"
 #include "VansTreeWind.h"
@@ -28,6 +30,7 @@
 namespace VansGraphics
 {
 	class VansVKDevice;
+	struct VansDirectionalLight;
 	// ========================================================================
 	// GPU-driven vegetation rendering system.
 	//
@@ -60,6 +63,11 @@ namespace VansGraphics
 		glm::vec4 velocity;     // for Verlet integration (prevPosition)
 		glm::vec4 restOffset;   // rest-pose offset from parent
 	};
+
+	std::unique_ptr<VansMesh> BuildGrassBladeMesh(VkDevice device, uint32_t boneCount, float height, float width);
+	std::array<glm::vec4, 32> BuildGrassScatterOffsets(uint32_t count, uint32_t seed, float radiusMin, float radiusMax);
+	void BuildGrassRestBones(GrassBone* bones, uint32_t stride, const GrassInstance& instance,
+		uint32_t boneCount, float bladeHeight, float leanDeviation, float tipBend, float rootBend);
 
 	struct GrassPageUploadRegion
 	{
@@ -239,8 +247,17 @@ namespace VansGraphics
         uint32_t cullingEnabled,shadowCascadeCount,shadowViewValid;
         float maximumRenderDistance,billboardMaximumScreenHeight,billboardRadiusRatio;
         float renderDeltaSeconds;
+        uint32_t farShadowCascadeMask;
     };
-    static_assert(sizeof(TreeCullPushConstants)==64);
+    static_assert(sizeof(TreeCullPushConstants)==68);
+
+    struct alignas(16) TreeBillboardShadowPushConstants
+    {
+        glm::vec4 anchorRadius;
+        glm::vec4 atlasLayout;
+        glm::ivec4 draw; // Material index, visible list offset, cascade index, unused.
+    };
+    static_assert(sizeof(TreeBillboardShadowPushConstants)==48);
 
 	struct GrassShadowPushConstants
 	{
@@ -285,7 +302,8 @@ namespace VansGraphics
         uint32_t windBoneCount=0;
         float windFullDistance=0,windExitDistance=0;
         float windWarmupSeconds=TreeWindWarmupSeconds;
-        uint32_t padding[3]{};
+        float alphaFootprintScale=1.0f;
+        uint32_t padding[2]{};
         glm::vec4 windDirectionSpeed{},previousWindDirectionSpeed{};
         glm::vec4 windPhase{},previousWindPhase{};
 	};
@@ -346,7 +364,9 @@ namespace VansGraphics
 	class VansVegetationSystem
 	{
 	public:
-		static constexpr uint32_t ShadowCascadeCount = 2u;
+		static constexpr uint32_t GrassShadowCascadeCount = 2u;
+		static constexpr uint32_t MeshTreeShadowCascadeCount = 2u;
+		static constexpr uint32_t TreeShadowCascadeCount = kVansRenderBootstrapSettings.cascadeCount;
 		VansVegetationSystem() = default;
 		~VansVegetationSystem();
 
@@ -425,7 +445,7 @@ namespace VansGraphics
 		void ResolveGrassStateTransfer(bool submitted);
 		void RetireGrassStateTransfer(VansVKDevice& device);
 		bool PrepareTreeCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
-		void DispatchTreeCull(VansVKCommandBuffer& computeCmd, bool shadowViewValid, uint32_t frameSlot,float renderDeltaSeconds);
+		void DispatchTreeCull(VansVKCommandBuffer& computeCmd, const VansDirectionalLight* light, uint32_t frameSlot,float renderDeltaSeconds);
 		void CopyTreeCullCounts(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
 
 		// ── Draw: issues one indirect indexed draw per render config ───
@@ -446,7 +466,11 @@ namespace VansGraphics
 		                            GlobalStateData& globalState,
 		                            const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
 		                            const std::vector<VkDescriptorSet>& baseDescSets,
-		                            int pushConstantTransformIndex, uint32_t frameSlot);
+		                            int pushConstantTransformIndex, uint32_t frameSlot, float alphaFootprintScale,
+                                    const VansRenderClipFrustum* visibilityFrustum);
+        void DrawFarTreeCascadeShadow(VansVKCommandBuffer& graphicsCmd, const GlobalStateData& globalState,
+            const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
+            const std::vector<VkDescriptorSet>& baseDescSets, const VansRenderClipFrustum& frustum, uint32_t frameSlot);
 
 		// ── Cleanup ────────────────────────────────────────────────────
 		void Cleanup(VkDevice device);
@@ -557,6 +581,13 @@ namespace VansGraphics
         const VansRenderAABB& WorldShadowBounds() const { return m_WorldShadowBounds; }
         void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,
             std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets,uint32_t frameSlot);
+        VansRenderBoundsIndex BuildReflectionTreeIndex() const;
+        void AppendTreeReceiverBounds(std::vector<VansRenderBoundsIndex::Entry>& entries) const;
+        bool RecordReflectionTrees(VansVKCommandBuffer& command, GlobalStateData state,
+            std::vector<VkDescriptorSetLayout> layouts, std::vector<VkDescriptorSet> sets,
+            VansGraphicsShader& meshShader, VansGraphicsShader& billboardShader,
+            const VansRenderBoundsIndex& index, const glm::mat4& worldToClip,
+            const glm::vec3* capturePosition, uint32_t frameSlot) const;
         bool HasTrees() const { return m_TreeEnabled && !m_TreeInstancesCPU.empty() && !m_TreeDrawConfigsGPU.empty(); }
 
 		// Bone sim descriptor sets (used by render node)
@@ -570,7 +601,6 @@ namespace VansGraphics
 
 	private:
 		// ── Init helpers ────────────────────────────────────────────────
-		void CreateTemplateMesh(VkDevice device);
 		void CreateInstanceBuffer(VkDevice device);
 		void CreateBoneBuffer(VkDevice device);
 		void InitializeGrassBones(GrassBone* bones, const GrassInstance* instances,
@@ -615,6 +645,7 @@ namespace VansGraphics
 		void CreateTreeDescriptorSets();
 		void WriteTreeCullDescriptors();
 		void WriteTreeDrawDescriptors(TreeDrawConfigGPU& cfg, uint32_t frameSlot);
+        bool FarTreeShadowIntersects(const VansRenderClipFrustum& frustum) const;
 		void LoadTreeShaders(VkDevice device);
         void InitializeTreeWind();
         void InitializeTreeWindVertices(TreeDrawConfigGPU& config);
@@ -675,6 +706,7 @@ namespace VansGraphics
 		bool m_TreeEnabled = false;
 		std::vector<TreeInstanceGPU> m_TreeInstancesCPU;
         VansRenderAABB m_WorldShadowBounds;
+        VansRenderAABB m_TreeMeshShadowBounds;
 		std::vector<TreeSpeciesCullInfo> m_TreeSpeciesInfosCPU;
 		std::vector<TreeDrawConfigGPU> m_TreeDrawConfigsGPU;
 		VansVKBuffer m_TreeInstanceBuffer;
@@ -717,6 +749,7 @@ namespace VansGraphics
 		VansGraphicsShader* m_TreeGBufferShader = nullptr;
         VansGraphicsShader* m_TreeBillboardShader = nullptr;
 		VansGraphicsShader* m_TreeShadowShader = nullptr;
+        VansGraphicsShader* m_TreeBillboardShadowShader = nullptr;
 		VansComputeShader* m_TreeCullShader = nullptr;
 
 		// ── GPU Buffers ─────────────────────────────────────────────────

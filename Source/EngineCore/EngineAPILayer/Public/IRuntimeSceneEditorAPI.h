@@ -14,6 +14,7 @@ namespace Vans::EditorAPI
 			const ModelAssetPlacementRequest& request) = 0;
 		virtual RuntimeEntityDestroyResult DestroyRuntimeEntity(
 			const RuntimeEntityDestroyRequest& request) = 0;
+		virtual bool DestroyRuntimeSceneEntities(const std::vector<std::string>& entityGuids) = 0;
 		virtual RuntimeEntityReparentResult ReparentRuntimeEntity(
 			const RuntimeEntityReparentRequest& request) = 0;
 		virtual bool IsRuntimeSceneReady() const = 0;

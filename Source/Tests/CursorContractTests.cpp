@@ -1,5 +1,6 @@
 #include "../EngineCore/Util/VansInputManager.h"
 #include "../EngineCore/ScriptCore/VansScriptContext.h"
+#include "../EngineCore/ScriptCore/VansLuaFileReader.h"
 #include "../EngineCore/ScriptCore/VansLuaScriptInspectorService.h"
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
 #include "GLFW/glfw3.h"
@@ -86,6 +87,41 @@ bool RunCursorContractTests()
     std::filesystem::remove(fixture);
     if (!Check(inspected.success && input.GetCursorMode() == VansCursorMode::Captured,
         "Inspector cursor stubs must be available and isolated")) return false;
+
+    {
+        std::ofstream file(fixture, std::ios::binary);
+        file << "\xef\xbb\xbf#!/usr/bin/env lua\r\n"
+            "local name, resolved = ...\r\n"
+            "return VALUE or name or 42, resolved\r\n";
+    }
+    lua_State* state = scripts.GetLuaState();
+    const std::string fixtureName = fixture.generic_u8string();
+    lua_pushlstring(state, fixtureName.data(), fixtureName.size());
+    lua_setglobal(state, "__forest_test_lua_path");
+    const bool scriptReads = RunLua(state, R"lua(
+        local path = __forest_test_lua_path
+        local missing, problem = loadfile(path .. '.missing')
+        assert(missing == nil and type(problem) == 'string')
+        local invalid, invalidProblem = loadfile(path .. string.char(255))
+        assert(invalid == nil and type(invalidProblem) == 'string')
+        assert(loadfile(path, 'b') == nil)
+        local chunk = assert(loadfile(path, 't', { VALUE = 19 }))
+        assert(chunk() == 19 and debug.getinfo(chunk, 'S').source == '@' .. path)
+        assert(dofile(path) == 42)
+        local previous = package.path
+        package.path = path .. '.missing;' .. path
+        assert(package.searchpath('forest_test_lua_module', package.path) == path)
+        local name, resolved = require('forest_test_lua_module')
+        assert(name == 'forest_test_lua_module' and resolved == path)
+        assert(require('forest_test_lua_module') == name)
+        package.loaded.forest_test_lua_module = nil
+        package.path = previous
+        __forest_test_lua_path = nil
+    )lua");
+    std::filesystem::remove(fixture);
+    if (!Check(scriptReads, "Lua file readers must preserve package search, chunk source, mode and environment"))
+        return false;
+
     scripts.ClearTrackedModules();
     if (!Check(input.GetCursorMode() == VansCursorMode::Visible, "Scene script teardown must reset cursor")) return false;
     std::cout << "Cursor contracts passed: modes, host policy, Lua validation, inspector isolation, teardown\n";
@@ -254,8 +290,11 @@ bool RunCursorProjectContractTests()
     {
         lua_State* state = luaL_newstate();
         luaL_openlibs(state);
+        VansInstallLuaFileReaders(state);
         VansInstallLuaProjectSearchPath(state, workspace / "DemoHallProject");
-        const int result = luaL_dofile(state, (workspace / fixture).string().c_str());
+        int result = VansLoadLuaFile(state, workspace / fixture);
+        if (result == LUA_OK)
+            result = lua_pcall(state, 0, LUA_MULTRET, 0);
         if (result != LUA_OK) std::cerr << "[CursorProject] " << lua_tostring(state, -1) << '\n';
         lua_close(state);
         if (result != LUA_OK) return false;
@@ -267,7 +306,7 @@ bool RunCursorProjectContractTests()
         for (const auto& file : std::filesystem::recursive_directory_iterator(workspace / project / "Scripts"))
         {
             if (file.path().extension() != ".lua") continue;
-            const int result = luaL_loadfile(state, file.path().string().c_str());
+            const int result = VansLoadLuaFile(state, file.path());
             if (result != LUA_OK) std::cerr << "[CursorProject] " << lua_tostring(state, -1) << '\n';
             lua_pop(state, 1);
             if (result != LUA_OK) { lua_close(state); return false; }

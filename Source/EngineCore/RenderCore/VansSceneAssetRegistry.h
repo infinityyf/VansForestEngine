@@ -5,6 +5,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace VansGraphics
@@ -16,6 +17,11 @@ namespace VansGraphics
 		VansAsset* FindShader(const std::string& name);
 		VansAsset* FindTexture(const std::string& name);
         VansAsset* FindTextureByGuid(const std::string& guid) const;
+		VansAsset* LookupTexture(const std::string& name);
+		VansAsset* LookupTextureByGuid(const std::string& guid) const;
+		void OwnTextureForPlan(VansAsset& texture);
+		std::vector<std::pair<VansAsset*, Vans::VansAssetGuid>> CollectUnplannedTextures(
+			const std::unordered_set<std::string>& planned) const;
 		VansAsset* FindMaterial(const std::string& name);
 
 		void AddMesh(VansAsset* asset);

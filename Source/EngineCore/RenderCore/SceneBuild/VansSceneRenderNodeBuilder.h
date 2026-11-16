@@ -3,6 +3,7 @@
 #include "../VansScene.h"
 
 #include "../../SceneCore/VansSceneRenderNodeConfig.h"
+#include <functional>
 
 namespace VansGraphics
 {
@@ -10,7 +11,6 @@ namespace VansGraphics
 	{
 		bool success = false;
 		std::vector<VansRenderNode*> nodes;
-		std::vector<VansMaterial*> createdMaterials;
 		std::vector<VansMesh*> registeredSubMeshes;
 		std::string error;
 
@@ -33,8 +33,14 @@ namespace VansGraphics
 			const Vans::VansSceneRenderNodeConfigs& renderNodes,
 			std::string& error);
 		static bool BuildDeferredNode(VansScene& scene, VkDevice& device, std::string& error);
+        static std::function<bool(std::string&)> PrepareMaterialOverride(
+            VansScene& scene, const Vans::VansSceneRenderNodeConfig& before,
+            const Vans::VansSceneRenderNodeConfig& after);
 
 	private:
+        static bool ApplyMaterialOverride(VansScene& scene, const Vans::VansSceneRenderNodeConfig& before,
+            const Vans::VansSceneRenderNodeConfig& after, std::string& error);
+
 		static VansRenderNodeBuildResult ExpandMultiMeshToRenderNodes(
 			VansScene& scene,
 			VkDevice& device,
@@ -46,7 +52,6 @@ namespace VansGraphics
 			const glm::vec3& scale,
 			bool supportShadow,
 			uint32_t shadowCasterMask,
-			VansMaterial* materialOverride,
-			const std::unordered_map<std::string, std::string>& submeshMaterialOverrides);
+			const Vans::VansSceneModelMaterialBindings& materials);
 	};
 }

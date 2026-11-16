@@ -2,6 +2,7 @@
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/GICore/VansGIProbeLayout.h"
 #include "../EngineCore/RenderCore/GICore/VansGIScrollingGrid.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeAtlasResidency.h"
 #include <algorithm>
 #include <limits>
 #include <iomanip>
@@ -13,6 +14,7 @@
 #include <iostream>
 #include <random>
 #include <map>
+#include <set>
 #include <glm/gtc/packing.hpp>
 #include "../EngineCore/RenderCore/GICore/VansGIProbeWork.h"
 #include "../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
@@ -276,7 +278,8 @@ namespace
         pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pipeline.stage.module = gpu.shader; pipeline.stage.pName = "main";
         Require(vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &gpu.pipeline), "create compute pipeline");
     }
-    std::vector<QueryResult> Dispatch(const std::vector<glm::uvec4>& packet, const std::vector<glm::vec4>& queries)
+    std::vector<QueryResult> Dispatch(const std::vector<glm::uvec4>& packet, const std::vector<glm::vec4>& queries,
+        std::vector<glm::uvec4>* writtenLayout=nullptr)
     {
         GPU gpu;
         InitializeGPU(gpu);
@@ -311,6 +314,12 @@ namespace
         std::vector<QueryResult> result(queries.size());
         std::memcpy(result.data(), mapped, size_t(sizes[2]));
         vkUnmapMemory(gpu.device, gpu.memories[2]);
+        if(writtenLayout)
+        {
+            Require(vkMapMemory(gpu.device,gpu.memories[0],0,sizes[0],0,&mapped),"map dependency layout");
+            writtenLayout->resize(packet.size());std::memcpy(writtenLayout->data(),mapped,size_t(sizes[0]));
+            vkUnmapMemory(gpu.device,gpu.memories[0]);
+        }
         return result;
     }
     // 独立几何判定：直接检查所有叶盒，不调用 CPU 或 GPU 的树寻址函数。
@@ -877,7 +886,7 @@ namespace
             << " maxBoundaryError=" << maximumBoundaryError << " mismatches=" << mismatches << " validationErrors=" << validationErrors << '\n';
         return mismatches == 0 && validationErrors == 0;
     }
-    bool RunCase(const char* label, float spacing, glm::vec3 offset, bool sparse, bool mixed = false, bool uniformFirst = false)
+    bool RunCase(const char* label, float spacing, glm::vec3 offset, bool sparse, bool mixed = false, bool uniformFirst = false,uint32_t fixedLevels=0)
     {
         // 不要求设备保留 subnormal；零点附近使用正常浮点数，其余边界严格使用相邻 ULP。
         const auto adjacentFloat = [spacing](float value, float towards)
@@ -901,7 +910,13 @@ namespace
         VansSceneGeometrySnapshot geometry; BuildQuery(geometry.opaque, std::move(triangles));
         GIProbePlacementSettings settings;  settings.minProbeSpacing = spacing;
         VansGIProbeLayout layout; std::string error;
-        if (sparse && !layout.Build(regions, settings, geometry, nullptr, error)) throw std::runtime_error(error);
+        if(fixedLevels)
+        {
+            regions.resize(1);VansGIFixedWorldSettings fixed;
+            fixed.minProbeSpacing=spacing;fixed.levelCount=fixedLevels;
+            if(!layout.BuildFixedWorld(regions.front(),fixed,geometry,nullptr,9,error))throw std::runtime_error(error);
+        }
+        else if (sparse && !layout.Build(regions, settings, geometry, nullptr, error)) throw std::runtime_error(error);
         const auto packet = BuildGIProbeLayoutGPUData(regions, sparse ? &layout : nullptr);
         std::mt19937 random(20260908); std::uniform_real_distribution<float> unit(-0.05f, 1.05f);
         std::vector<glm::vec4> queries;
@@ -1143,11 +1158,96 @@ namespace
     }
 }
 
+namespace
+{
+    void RunFixedDistanceLayersGPU()
+    {
+        GIResolvedRegion domain;domain.mode=GIProbeRegionMode::Adaptive;
+        domain.volumeMin={-4,-12,-4};domain.volumeSize={8,8,8};
+        VansSceneGeometrySnapshot geometry;
+        BuildQuery(geometry.opaque,{
+            {{-4,-9.25f,-4},{-4,-9.25f,4},{4,-9.25f,4}},
+            {{-4,-9.25f,-4},{4,-9.25f,4},{4,-9.25f,-4}},
+            {{.75f,-12,-4},{.75f,-4,4},{.75f,-12,4},{1,0,0}},
+            {{.75f,-12,-4},{.75f,-4,-4},{.75f,-4,4},{1,0,0}}});
+        VansGIFixedWorldSettings settings;VansGIProbeLayout layout;std::string error;
+        if(!layout.BuildFixedWorld(domain,settings,geometry,nullptr,19,error))throw std::runtime_error(error);
+        const auto leaf=std::find_if(layout.Leaves().begin(),layout.Leaves().end(),[](const auto& cell)
+            {return cell.minimumAndSpacing.w==.5f;});
+        if(leaf==layout.Leaves().end())throw std::runtime_error("Distance-layer fixture has no minimum-spacing cell");
+        const glm::vec3 point=glm::vec3(leaf->minimumAndSpacing)+.25f;
+        std::vector<std::vector<VansGIProbeAtlasResidency::Source>> sources(1);
+        for(const auto& p:layout.Positions())sources[0].push_back({glm::vec3(p.positionAndSpacing),true});
+        VansGIProbeAtlasResidency pool;
+        if(!pool.Configure(sources,256u*1024u*1024u,256,error,true))throw std::runtime_error(error);
+        if(pool.Placed(0).size()!=sources[0].size())throw std::runtime_error("Distance-layer fixture is not completely resident");
+        auto packet=BuildGIProbeLayoutGPUData({domain},&layout);
+        const uint32_t directory=uint32_t(packet.size());packet[4].x=directory;
+        const auto residency=pool.GPUData();packet.insert(packet.end(),residency.begin(),residency.end());
+        const auto positions=layout.Positions();
+        const uint32_t viewWord=directory+residency[2].z+4u;
+        QueryResult transition{};
+        for(float level:{0.f,.25f,.5f,.75f,.9999f,1.f,1.25f,1.5f,1.9999f,2.f,2.5f,3.f})
+        {
+            const float distance=8.f*std::exp2(level);
+            packet[viewWord]=glm::floatBitsToUint(glm::vec4(point+glm::vec3(distance,0,0),.5f));
+            const auto result=Dispatch(packet,{glm::vec4(point,-4.f)}).front();
+            const float actualLevel=std::clamp(std::log2(distance/8.f),0.f,3.f);
+            const float fine=.5f*std::exp2(std::floor(actualLevel));
+            const float fraction=actualLevel-std::floor(actualLevel),weight=fraction*fraction*(3.f-2.f*fraction);
+            if(std::abs(result.minimumAndSpacing.x-fine)>1e-5f ||
+                std::abs(result.minimumAndSpacing.z-weight)>1e-4f ||
+                (weight>0.f && std::abs(result.minimumAndSpacing.y-fine*2.f)>1e-5f))
+                throw std::runtime_error("Fixed-world distance layers or continuous adjacent blend disagrees with independent oracle");
+            for(uint32_t tap=0;tap<8;++tap)
+                if(result.corners[tap]!=GIInvalidAddress && result.weights[tap]>0.f &&
+                    glm::length(glm::vec3(positions[result.corners[tap]].positionAndSpacing)-glm::vec3(result.positions[tap]))>1e-6f)
+                    throw std::runtime_error("Camera LOD changed a precomputed world position");
+            if(level==.5f)transition=result;
+        }
+        // 一个未驻留细层角点必须退到完整父层，不能继续把它当成完整细层或放大剩余权重。
+        packet[viewWord]=glm::floatBitsToUint(glm::vec4(point+glm::vec3(8.f*std::sqrt(2.f),0,0),.5f));
+        const uint32_t missing=transition.corners[0];
+        if(missing==GIInvalidAddress)throw std::runtime_error("Distance-layer fixture has no weighted corner");
+        packet[directory+residency[0].x+missing/4u][missing%4u]=GIInvalidAddress;
+        const auto fallback=Dispatch(packet,{glm::vec4(point,-4.f)}).front();
+        if(fallback.minimumAndSpacing.x<1.f || fallback.minimumAndSpacing.z!=0.f)
+            throw std::runtime_error("Incomplete fine stencil did not select a complete coarse fallback");
+        packet[directory+residency[0].x+missing/4u][missing%4u]=pool.Slot(0,missing);
+        packet[viewWord]=glm::floatBitsToUint(glm::vec4(point+glm::vec3(8,0,0),.5f));
+        const uint32_t dependencies=directory+residency[2].w;
+        std::vector<glm::uvec4> registered;
+        const auto dependencyResult=Dispatch(packet,{glm::vec4(point,-5.f),glm::vec4(point,-5.f)},&registered);
+        std::set<uint32_t> expected,actual;
+        for(uint32_t i=0;i<8;++i)
+        {
+            if(dependencyResult.front().corners[i]!=GIInvalidAddress && dependencyResult.front().weights[i]>0.f)
+                expected.insert(dependencyResult.front().corners[i]);
+        }
+        std::cout<<"[GITransportRequestsGPU] registered="<<registered[dependencies].x<<" expectedUnique="<<expected.size()
+            <<" overflow="<<registered[dependencies].w<<'\n';
+        if(expected.size()<2 || registered[dependencies].x!=expected.size() || registered[dependencies].w!=0u)
+            throw std::runtime_error("Concurrent transport support requests were not deduplicated");
+        for(uint32_t i=0;i<registered[dependencies].x;++i)actual.insert(registered[dependencies+1u+i/4u][i%4u]);
+        if(actual!=expected)throw std::runtime_error("Transport support request keys differ from sampled neighbors");
+        const uint32_t limited=uint32_t(expected.size()/2u);
+        packet[dependencies].y=limited;
+        Dispatch(packet,{glm::vec4(point,-5.f),glm::vec4(point,-5.f)},&registered);
+        if(registered[dependencies].x!=expected.size() || registered[dependencies].w!=expected.size()-limited ||
+            registered[dependencies+1u+limited/4u][limited%4u]!=GIInvalidAddress)
+            throw std::runtime_error("Transport request overflow was not bounded or accounted");
+        std::cout<<"[GITransportRequestsGPU] PASS concurrentDedup=1 actualKeys=1 boundedOverflow=1\n";
+        std::cout<<"[GIFixedDistanceLayersGPU] PASS levels=12 adjacentBlend=1 immutablePositions=1 coldFineFallback=1 validationErrors="
+            <<validationErrors<<'\n';
+    }
+}
+
 bool TestGIProbeLayoutGpuContract()
 {
     try
     {
         validationErrors = 0;
+        RunFixedDistanceLayersGPU();
         {
             const std::vector<glm::vec4> probes{
                 {0,0,50,-1}, {10.5f,0,50,-1}, {11.1f,0,50,-1},
@@ -1187,6 +1287,8 @@ bool TestGIProbeLayoutGpuContract()
         passed = RunCase("mixed_uniform_first", 0.5f, glm::vec3(0), true, true, true) && passed;
         passed = RunCase("adaptive_0.3", 0.3f, glm::vec3(0), true) && passed;
         passed = RunCase("offset_0.125", 0.125f, {1024.25f, -64.5f, -256.375f}, true) && passed;
+        passed = RunCase("fixed_world_3_levels",0.5f,glm::vec3(0),true,false,false,3) && passed;
+        passed = RunCase("fixed_world_4_levels",0.5f,glm::vec3(0),true,false,false,4) && passed;
         return passed;
     }
     catch (const std::exception& error) { std::cerr << "[GIProbeLayoutGPU] FAIL: " << error.what() << '\n'; return false; }
@@ -1738,37 +1840,21 @@ bool TestSkyLightingGpuContract()
         struct SkyCase
         {
             float skyIntensity;
-            glm::vec3 sunDirection;
-            float mainLightIntensity;
+            bool enabled;
             float expectedScale;
         };
-        // 解析期望独立于帧构建函数；改变或关闭主光强度不能改变静态天空亮度。
-        const std::array<SkyCase, 10> cases = {{
-            {0.0f, {0, 1, 0}, 1.0f, 0.0f},
-            {0.5f, {0, 1, 0}, 1.0f, 0.5f},
-            {1.0f, {0, 1, 0}, 1.0f, 1.0f},
-            {2.0f, {0, 1, 0}, 1.0f, 2.0f},
-            {1.0f, {0, 1, 0}, 0.0f, 1.0f},
-            {0.5f, {0, 1, 0}, 2.0f, 0.5f},
-            {1.06f, {0, 1, 0}, 6.7f, 1.06f},
-            {1.0f, {0, -1, 0}, 2.0f, 0.065f},
-            {0.5f, {1, 0, 0}, 2.0f, 0.183415712f},
-            {1.0f, {0, -1, 0}, 0.0f, 0.065f}
+        const std::array<SkyCase, 7> cases = {{
+            {0.0f, true, 0.0f}, {0.5f, true, 0.5f}, {1.0f, true, 1.0f},
+            {2.0f, true, 2.0f}, {1.06f, true, 1.06f},
+            {1.0f, false, 0.0f}, {0.5f, false, 0.0f}
         }};
         for (const auto& skyCase : cases)
         for (const glm::vec3 radiance : {glm::vec3(0.2f, 0.4f, 0.6f), glm::vec3(248.0f, 238.0f, 213.0f)})
         {
-            VansDirectionalLight mainLight{};
-            mainLight.m_Direction = skyCase.sunDirection;
-            mainLight.m_Color = glm::vec3(1.0f);
-            mainLight.m_Intensity = skyCase.mainLightIntensity;
-            const auto celestial = VansLightManager::ComputeCelestialLightingState(mainLight);
-            const auto frame = BuildSkyLightingFrame(skyCase.skyIntensity,
-                celestial.skyDiffuseScale);
+            const auto frame = BuildSkyLightingFrame(skyCase.skyIntensity, skyCase.enabled);
             const float intensity = skyCase.expectedScale;
-            if (frame.intensity != skyCase.skyIntensity ||
-                std::abs(frame.radianceScale - intensity) > 0.000002f)
-                throw std::runtime_error("Static sky angle scale or main-light intensity independence mismatch");
+            if (frame.intensity != skyCase.skyIntensity || frame.radianceScale != intensity)
+                throw std::runtime_error("Shared environment must apply author intensity once");
             GPU gpu; InitializeGPU(gpu);
             gpu.Buffer(0, sizeof(glm::vec4) * 4, nullptr);
             const glm::vec4 parameters(frame.radianceScale, 0, 0, 0);
@@ -1835,7 +1921,8 @@ bool TestSkyLightingGpuContract()
                 }
         }
         if (validationErrors) throw std::runtime_error("Sky sampling validation errors");
-        std::cout << "[SkyLightingGPU] PASS: 4 source interfaces, 10 angle/sky cases, main-light intensity independent, day/twilight/night, LDR/HDR, validationErrors=0\n";
+        std::cout << "[SkyLightingGPU] PASS: 4 source interfaces, " << cases.size()
+            << " intensity/enable cases, LDR/HDR, validationErrors=0\n";
         return true;
     }
     catch (const std::exception& error) { std::cerr << "[SkyLightingGPU] FAIL: " << error.what() << '\n'; return false; }

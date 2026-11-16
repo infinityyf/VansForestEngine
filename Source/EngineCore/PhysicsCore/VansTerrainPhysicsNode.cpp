@@ -2,6 +2,7 @@
 #include "VansPhysics.h"
 #include "VansPhysicsNativeAccess.h"
 #include "VansCollisionFilter.h"
+#include "../TerrainCore/VansTerrainBrush.h"
 #include "../TerrainCore/VansTerrainHeightEncoding.h"
 #include "../Util/VansLog.h"
 
@@ -166,22 +167,25 @@ namespace VansEngine
         const Vans::VansTerrainAsset& surface,
         std::vector<PxHeightFieldSample>& samples,
         PxU32& rowCount,
-        PxU32& columnCount)
+        PxU32& columnCount,
+        const Vans::VansTerrainDirtyRect* region)
     {
         if (!surface.HasPixelData() || surface.width < 2u || surface.height < 2u)
         {
             return false;
         }
 
-        rowCount = surface.width;
-        columnCount = surface.height;
+        const auto firstRow = region ? region->minX : 0u;
+        const auto firstColumn = region ? region->minY : 0u;
+        rowCount = region ? region->Width() : surface.width;
+        columnCount = region ? region->Height() : surface.height;
         samples.resize(static_cast<size_t>(rowCount) * columnCount);
         for (PxU32 row = 0; row < rowCount; ++row)
         {
             for (PxU32 column = 0; column < columnCount; ++column)
             {
                 const auto pixel = surface.heights[
-                    static_cast<size_t>(column) * rowCount + row];
+                    static_cast<size_t>(firstColumn + column) * surface.width + firstRow + row];
                 auto& sample = samples[
                     static_cast<size_t>(row) * columnCount + column];
                 sample.height = Vans::VansTerrainHeightEncoding::EncodePhysics(pixel);
@@ -267,6 +271,47 @@ namespace VansEngine
         // PhysX 要求更新所有引用形状，刷新查询加速结构与边界。
         m_Shape->setGeometry(geometry);
         m_Properties = properties;
+        return true;
+    }
+
+    bool VansTerrainPhysicsNode::UpdateSurfaceRegion(
+        const std::shared_ptr<const Vans::VansTerrainAsset>& previous,
+        std::shared_ptr<const Vans::VansTerrainAsset> surface, const Vans::VansTerrainDirtyRect& region)
+    {
+        if (!previous || !surface || !region.valid ||
+            region.minX > region.maxX || region.minY > region.maxY ||
+            region.maxX >= surface->width || region.maxY >= surface->height ||
+            previous->width != surface->width || previous->height != surface->height ||
+            previous->settings.terrainSize != surface->settings.terrainSize ||
+            previous->settings.maxHeight != surface->settings.maxHeight ||
+            previous->settings.heightOffset != surface->settings.heightOffset)
+            return false;
+
+        // 构造转置后的 PhysX 子区样本，模拟锁内只应用已准备的数据。
+        std::vector<PxHeightFieldSample> samples;
+        PxU32 rows = 0;
+        PxU32 columns = 0;
+        if (!BuildHeightSamples(*surface, samples, rows, columns, &region)) return false;
+
+        auto& physicsSystem = VansPhysicsSystem::GetInstance();
+        std::lock_guard<std::mutex> guard(physicsSystem.GetSimulationMutex());
+        if (m_Properties.surface != previous || !m_HeightField || !m_Shape ||
+            m_HeightField->getNbRows() != surface->width || m_HeightField->getNbColumns() != surface->height)
+            return false;
+        auto* scene = VansPhysicsNativeAccess::Scene(physicsSystem);
+        if (!scene) return false;
+
+        PxHeightFieldDesc desc;
+        desc.nbRows = rows;
+        desc.nbColumns = columns;
+        desc.samples.data = samples.data();
+        desc.samples.stride = sizeof(PxHeightFieldSample);
+        PxSceneWriteLock lock(*scene);
+        // 保守包围盒允许增大，避免每次更新扫描完整高度场。
+        if (!m_HeightField->modifySamples(region.minY, region.minX, desc, false)) return false;
+        m_Shape->setGeometry(BuildHeightFieldGeometry(
+            m_HeightField, surface->width, surface->height, surface->settings));
+        m_Properties.surface = std::move(surface);
         return true;
     }
 

@@ -3,10 +3,16 @@
 #include "VansVKCommandBuffer.h"
 #include "../VansAsset.h"
 #include "../../Util/VansColorEncoding.h"
+#include "../../IOCore/VansReadFile.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+namespace Vans { enum class VansCookedTextureFormat : std::uint32_t; }
 
 namespace VansGraphics
 {
@@ -39,8 +45,26 @@ namespace VansGraphics
 
 
 
+	class VansTexture;
+
+	// Keeps logical identity across sampled-image replacements without owning an image.
+	// Resolve on the resource owner thread or within its maintenance barrier.
+	class VansTextureReference
+	{
+	public:
+		VansTexture* Resolve() const { return m_Texture; }
+
+	private:
+		friend class VansTexture;
+		VansTexture* m_Texture = nullptr;
+	};
+
 	class VansTexture : public VansAsset
 	{
+		friend class VansSceneAssetRegistry;
+		friend class VansVKDevice;
+		std::atomic<bool> m_OnlySceneResourcePlan{false};
+		friend class VansVKTextureStreaming;
 	public:
 		struct TextureLoadDesc
 		{
@@ -54,6 +78,7 @@ namespace VansGraphics
 			VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 			bool retainRgba8Pixels = false;
 			std::uint32_t maxResidentDimension = 0;
+			Vans::VansReadFileLease cookedFile;
 		};
 
 		~VansTexture();
@@ -67,7 +92,8 @@ namespace VansGraphics
 			VansVKDevice& vkDevice,
 			const TextureLoadDesc& loadDesc,
 			VansTextureMipChainUpload& upload,
-			std::vector<std::uint8_t>& uploadStorage);
+			std::vector<std::uint8_t>& uploadStorage,
+			VansVKImageCreationOptions imageOptions = {});
 
 		void LoadTexture(VansVKCommandBuffer& command_buffer, 
 			std::string texture_path, 
@@ -142,6 +168,7 @@ namespace VansGraphics
 			VansTexture* sourceTexture, int layerIndex);
 
 		VansVKImage& GetImage() { return m_Image; }
+		std::shared_ptr<const VansTextureReference> GetSampledReference();
 
 		TextureType m_TextureType;
 
@@ -154,7 +181,13 @@ namespace VansGraphics
 		const VansRgba8Image& GetRetainedRgba8Image() const { return m_RetainedRgba8Image; }
 
 	private:
-		VansVKImage m_Image;
+		VansVKImage m_Image{};
+		std::shared_ptr<VansTextureReference> m_SampledReference;
+		std::uint64_t m_StreamingHandle = 0;
+		VkSamplerAddressMode m_StreamingAddressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+		void ExchangeStreamedImage(VansVKImage& candidate);
+		static bool ResolveCookedTextureFormat(Vans::VansCookedTextureFormat format,
+			bool isSRGB, bool useCompress, int importChannel, VkFormat& result);
 
 		enum class TextureCompressionMode
 		{
@@ -265,5 +298,6 @@ namespace VansGraphics
 		int m_TextureHeight;
 		int m_TextureSlice;
 		VansRgba8Image m_RetainedRgba8Image;
+		std::optional<Vans::VansReadFileMetadata> m_CookedImageFile;
 	};
 }

@@ -2,6 +2,7 @@
 
 #include "../VansRenderProxyHandle.h"
 #include "../../ScriptCore/VansCommonUtils.h"
+#include "../../../../EngineAssets/Shaders/Lights/LightCapacity.h"
 
 #include <array>
 #include <cstdint>
@@ -14,8 +15,8 @@ namespace VansGraphics
 	constexpr uint32_t VANS_PUNCTUAL_SHADOW_ATLAS_COUNT = 2;
 	constexpr uint32_t VANS_PUNCTUAL_SHADOW_PRIMARY_ATLAS_INDEX = 0;
 	constexpr uint32_t VANS_PUNCTUAL_SHADOW_SECONDARY_ATLAS_INDEX = 1;
-	constexpr uint32_t VANS_MAX_PUNCTUAL_LIGHTS = 160;
-	constexpr uint32_t VANS_MAX_PUNCTUAL_SHADOW_VIEWS = 480;
+	constexpr uint32_t VANS_MAX_PUNCTUAL_LIGHTS = LIGHT_MAX_PUNCTUAL_SHADOW_METADATA_COUNT;
+	constexpr uint32_t VANS_MAX_PUNCTUAL_SHADOW_VIEWS = LIGHT_MAX_PUNCTUAL_SHADOW_VIEW_COUNT;
 
 	enum class VansPunctualShadowLightType : uint8_t
 	{
@@ -182,6 +183,10 @@ namespace VansGraphics
 		float halfHeight = 0.5f;
 		VansPunctualShadowSettings settings;
 	};
+
+	// Shared OpenGL clip-depth projection used by the frame atlas and offline captures.
+	glm::mat4 BuildPunctualShadowMatrix(const VansPunctualShadowLightInput& light,
+		uint32_t faceIndex, const VansShadowAtlasBlock& block);
 
 	struct alignas(16) VansPunctualShadowGPU
 	{

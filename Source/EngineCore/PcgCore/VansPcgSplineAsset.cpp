@@ -36,6 +36,11 @@ std::vector<std::string> ValidatePcgSplineAsset(const VansPcgSplineAsset& asset,
     range(asset.sampleSpacing, 0.05f, 16, "sampleSpacing");
     range(asset.curveTolerance, 0.001f, 1, "curveTolerance");
     range(asset.heightConflictThreshold, 0, 1000, "heightConflictThreshold");
+    for (const auto& bounds : asset.terrainHeightOverrides)
+        for (std::size_t axis = 0; axis < bounds.minimum.size(); ++axis)
+            if (!std::isfinite(bounds.minimum[axis]) || !std::isfinite(bounds.maximum[axis]) ||
+                bounds.minimum[axis] >= bounds.maximum[axis])
+                errors.push_back("terrainHeightOverrides requires finite, increasing XZ bounds.");
     if (requireReady && !asset.terrain.IsValid()) errors.push_back("A terrain asset must be bound.");
     std::unordered_set<std::string> identities;
     for (const auto& spline : asset.splines)

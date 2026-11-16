@@ -1,5 +1,5 @@
 #include "VansVKDevice.h"
-#include "../../../../EngineAssets/Shaders/Common/SSRResolution.h"
+#include "../../../../EngineAssets/Shaders/SSGI/SSGIReconstructSplitPolicy.h"
 
 #include "VansVKDescriptorManager.h"
 
@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include <cstddef>
+#include <limits>
 
 #include <cmath>
 #include <cstdlib>
@@ -64,6 +65,17 @@ namespace VansGraphics
         {
             for (uint32_t index = 0; index < rayTracingContext.GetGIRegionCount(); ++index)
             {
+                if(settings.mode==VansGIMode::FixedWorldDDGI)
+                {
+                    // Bias tracing also consumes these bounds directly. Never
+                    // substitute removed authoring regions or a zero-size box.
+                    const auto& region=*rayTracingContext.GetGIRegionResolved(index);
+                    auto& destination=data.regions[index];
+                    destination.volumeMin=glm::vec4(region.volumeMin,0.f);
+                    destination.volumeSizeAndBias=glm::vec4(region.volumeSize,region.normalBias);
+                    destination.traceParams=glm::vec4(region.trace.maxDistance,0.75f,region.volumeFadeDistance,0.f);
+                    destination.gridDimensionsAndPriority=glm::vec4(glm::vec3(region.gridDimensions),region.priority);
+                }
                 const uint32_t count = std::max(1u, rayTracingContext.GetGIRegionPhysicalProbeCount(index));
                 const uint32_t columns = uint32_t(std::ceil(std::sqrt(float(count))));
                 data.regions[index].volumeMin.w = float(columns);
@@ -73,24 +85,101 @@ namespace VansGraphics
 		manager->m_SSGI.params.SetBufferData(&data, 0, sizeof(data));
 	}
 
-	void VansVKDevice::UpdateSSGI(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd)
-
-	{
-
-		VansMaterialManager* manager = m_Scene->GetMaterialManager();
-		if (manager == nullptr ||
-			manager->m_SSGI.sets.size() <= GetFrameResourceSlot())
-			return;
-
-		computeCmd.EnsureComputeShader(*manager->m_SSGI.shader, { m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSGI.layout });
-
-        auto* raw = manager->GetRuntimeRenderTexture(VansVKSSGI::TextureResult);
-        if (!raw) return;
-        computeCmd.DispatchCompute(*manager->m_SSGI.shader, (raw->GetWidth() + 7u) / 8u, (raw->GetHeight() + 7u) / 8u, 1,
-            { m_Scene->GetGlobalDescriptorSet(), manager->m_SSGI.sets[GetFrameResourceSlot()] });
-        m_RecordedGIConsumerWork.ssgi.reconstructedPixels += uint64_t(raw->GetWidth()) * raw->GetHeight();
-
-	}
+    void VansVKDevice::UpdateSSGI(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd)
+    {
+        VansMaterialManager* manager=m_Scene->GetMaterialManager();
+        const uint32_t slot=GetFrameResourceSlot();
+        if(!manager || manager->m_SSGI.sets.size()<=slot)return;
+        auto& ssgi=manager->m_SSGI;
+        auto* raw=manager->GetRuntimeRenderTexture(VansVKSSGI::TextureResult);
+        if(!raw)return;
+        const auto globalLayout=m_Scene->GetGlobalDescriptorSetLayout();
+        const auto globalSet=m_Scene->GetGlobalDescriptorSet();
+        if(ssgi.directional && !ssgi.partitioned)
+        {
+            auto* current=manager->GetRuntimeRenderTexture(ssgi.ProbeHistoryTexture(ssgi.history.WriteIndex()));
+            auto* descriptors=VansVKDescriptorManager::GetInstance();
+            descriptors->BeginDescriptorUpdate();
+            descriptors->WriteImageDescriptor(ssgi.sets[slot],SSGI_BINDING_PROBE_CACHE_RADIANCE,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{{current->GetImage().GetSampler(),current->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+            descriptors->CommitDescriptorUpdates();
+        }
+        // 分区两阶段复用同一网格，mask 大小与实际 raw extent 必须一致。
+        const uint32_t groupSizeX=ssgi.partitioned?VansVKSSGI::DirectionalTileSize:8u;
+        const uint32_t groupSizeY=8u;
+        const uint32_t pixelShiftX=ssgi.partitioned?groupSizeX/2u:0u;
+        const uint32_t groupsX=(raw->GetWidth()+pixelShiftX+groupSizeX-1u)/groupSizeX;
+        const uint32_t groupsY=(raw->GetHeight()+groupSizeY-1u)/groupSizeY;
+        if(ssgi.splitReconstruction && (ssgi.splitReconstructGroups!=glm::uvec2(groupsX,groupsY) ||
+            !ssgi.splitFallbackMasks[slot].GetNativeBuffer()))throw std::logic_error("Split SSGI mask grid mismatch");
+        if(ssgi.splitValidationEnabled)
+        {
+            auto* reference=manager->GetRuntimeRenderTexture(VansVKSSGI::TextureSplitReferenceRaw);
+            if(!reference || ssgi.splitReferenceSets.size()<=slot)throw std::logic_error("Split SSGI reference resources unavailable");
+            auto* descriptors=VansVKDescriptorManager::GetInstance();
+            descriptors->BeginDescriptorUpdate();
+            const auto target=ssgi.splitReferenceSets[slot];
+            const uint32_t scalarBindings[]={SSGI_BINDING_NORMAL,SSGI_BINDING_DEPTH,SSGI_BINDING_COLOR,
+                SSGI_BINDING_POSITION,SSGI_BINDING_SKY_DIFFUSE,SSGI_BINDING_INFO_UBO,SSGI_BINDING_HIZ_DEPTH,
+                SSGI_BINDING_MATERIAL,SSGI_BINDING_PROBE_CACHE_RADIANCE,SSGI_BINDING_PROBE_CACHE_SURFACE,25u,26u,27u,28u,37u,38u};
+            for(uint32_t binding:scalarBindings)descriptors->CopyDescriptor(target,binding,ssgi.sets[slot],binding,1u);
+            descriptors->CopyDescriptor(target,40u,ssgi.sets[slot],40u,2u);
+            const uint32_t regionBindings[]={SSGI_BINDING_GI_IRRADIANCE,SSGI_BINDING_GI_VISIBILITY,SSGI_BINDING_GI_PROBE_STATE,31u,36u};
+            for(uint32_t binding:regionBindings)descriptors->CopyDescriptor(target,binding,ssgi.sets[slot],binding,kGIMaximumRegionCount);
+            descriptors->WriteImageDescriptor(target,SSGI_BINDING_RESULT,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                {{VK_NULL_HANDLE,reference->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+            const auto& stats=ssgi.splitReferenceStats[slot];
+            descriptors->WriteBufferDescriptor(target,35u,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{stats.GetNativeBuffer(),0,stats.GetBufferSize()}});
+            descriptors->CommitDescriptorUpdates();
+            VkMemoryBarrier beforeClear{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            beforeClear.srcAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            beforeClear.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            computeCmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{beforeClear});
+            VkClearColorValue sentinel{};
+            for(float& value:sentinel.float32)value=std::numeric_limits<float>::quiet_NaN();
+            computeCmd.ClearColorImage(raw->GetImage(),VK_IMAGE_LAYOUT_GENERAL,sentinel);
+            computeCmd.ClearColorImage(reference->GetImage(),VK_IMAGE_LAYOUT_GENERAL,sentinel);
+            VkMemoryBarrier referenceReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            referenceReady.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+            referenceReady.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            computeCmd.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{referenceReady});
+        }
+        // 记录最后可能写 raw 的帧；取消/未退役输入必须使后续数值捕获拒绝配对。
+        ssgi.reconstructionRecordedFrame=GetFrameRecordingSerial();ssgi.reconstructionRecordedSlot=slot;
+        auto& recorded=m_RecordedGIConsumerWork.ssgi;
+        recorded.splitReconstruction=ssgi.splitReconstruction;recorded.splitValidationEnabled=ssgi.splitValidationEnabled;
+        recorded.reconstructionFrameSlot=slot;recorded.reconstructionClipPlanes={m_CurrentRenderView.nearClip,m_CurrentRenderView.farClip};
+        computeCmd.EnsureComputeShader(*ssgi.shader,{globalLayout,ssgi.layout});
+        const bool directPartition=ssgi.partitioned && !ssgi.splitReconstruction;
+        const uint32_t weightSlot=rayTracingContext.HasRecordedUniformProbeSurface(GetFrameRecordingSerial())?
+            ssgi.history.WriteIndex()+1u:0u;
+        computeCmd.DispatchCompute(*ssgi.shader,groupsX,groupsY,1,{globalSet,ssgi.sets[slot]},
+            directPartition?&weightSlot:nullptr,directPartition?sizeof(weightSlot):0u);
+        if(ssgi.splitReconstruction)
+        {
+            VkMemoryBarrier screenReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            screenReady.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+            screenReady.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            computeCmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{screenReady});
+            computeCmd.EnsureComputeShader(*ssgi.worldFallbackShader,{globalLayout,ssgi.layout});
+            computeCmd.DispatchCompute(*ssgi.worldFallbackShader,groupsX,groupsY,1,{globalSet,ssgi.sets[slot]});
+        }
+        if(ssgi.splitValidationEnabled)
+        {
+            computeCmd.EnsureComputeShader(*ssgi.referenceReconstructShader,{globalLayout,ssgi.layout});
+            const uint32_t noPreparedWeights=0;
+            computeCmd.DispatchCompute(*ssgi.referenceReconstructShader,groupsX,groupsY,1,
+                {globalSet,ssgi.splitReferenceSets[slot]},&noPreparedWeights,sizeof(noPreparedWeights));
+            VkMemoryBarrier compareReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            compareReady.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+            compareReady.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            computeCmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{compareReady});
+            computeCmd.EnsureComputeShader(*ssgi.reconstructCompareShader,{ssgi.reconstructCompareLayout});
+            computeCmd.DispatchCompute(*ssgi.reconstructCompareShader,(raw->GetWidth()+15u)/16u,(raw->GetHeight()+7u)/8u,1,
+                {ssgi.reconstructCompareSets[slot]});
+        }
+        recorded.reconstructedPixels+=uint64_t(raw->GetWidth())*raw->GetHeight();
+    }
 
 	void VansVKDevice::UpdateSSGIProbeCache(
 		VansRenderPassManager* renderPassManager,
@@ -109,16 +198,27 @@ namespace VansGraphics
 		if (output == nullptr)
 			return;
 
+        const auto& ssgi=manager->m_SSGI;
+        const auto cacheSet=ssgi.probeCacheSets[2u*GetFrameResourceSlot()+ssgi.history.WriteIndex()];
+        const uint32_t preparedSurface=rayTracingContext.HasRecordedUniformProbeSurface(GetFrameRecordingSerial())?1u:0u;
+        if(ssgi.nearTraceShader && rayTracingContext.DispatchScreenProbeNearTrace(*this,computeCmd,*m_Scene,
+            *ssgi.nearTraceShader,ssgi.probeCacheLayout,cacheSet,output->GetWidth(),output->GetHeight(),
+            preparedSurface))
+        {
+            m_RecordedGIConsumerWork.ssgi.cacheTexels+=uint64_t(output->GetWidth())*output->GetHeight();
+            return;
+        }
 		computeCmd.EnsureComputeShader(
 			*manager->m_SSGI.probeCacheShader,
 			{ m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSGI.probeCacheLayout });
 		computeCmd.DispatchCompute(
 			*manager->m_SSGI.probeCacheShader,
-			(output->GetWidth() + 7u) / 8u,
-			(output->GetHeight() + 7u) / 8u,
+			manager->m_SSGI.directional?output->GetWidth():(output->GetWidth() + 7u) / 8u,
+			manager->m_SSGI.directional?output->GetHeight():(output->GetHeight() + 7u) / 8u,
 			1,
 			{ m_Scene->GetGlobalDescriptorSet(),
-				manager->m_SSGI.probeCacheSets[2u * GetFrameResourceSlot() + manager->m_SSGI.history.WriteIndex()] });
+				cacheSet },
+            manager->m_SSGI.partitioned?&preparedSurface:nullptr,manager->m_SSGI.partitioned?sizeof(preparedSurface):0u);
         m_RecordedGIConsumerWork.ssgi.cacheTexels += uint64_t(output->GetWidth()) * output->GetHeight();
 
 	}
@@ -153,6 +253,51 @@ namespace VansGraphics
 
 
 
+    void VansVKDevice::UpdateGIReceiverDescriptorSet()
+    {
+        auto* passes = VansRenderPassManager::GetInstance();
+        auto* manager = m_Scene ? m_Scene->GetMaterialManager() : nullptr;
+        const auto selection = GetCurrentFrameResourceSelection();
+        const uint32_t slot = selection.frameSlot, target = selection.gbufferTargetSlot;
+        if (!passes || !manager || slot >= m_GIReceiverDescSetGeneration.size() ||
+            target >= passes->GetGBufferFrameTargetCount())
+            throw std::logic_error("GI receiver descriptor frame selection is unavailable");
+        if (IsFeatureDescriptorCurrent(m_GIReceiverDescSetGeneration[slot]) &&
+            m_GIReceiverGBufferTargetSlot[slot] == target) return;
+        auto& receiver = manager->m_GIReceiverVisibility;
+        const auto gi = rayTracingContext.BuildGIConsumerDescriptors();
+        auto* historyA = manager->GetRuntimeRenderTexture(VansVKSSGI::TextureSurfaceHistoryA);
+        auto* historyB = manager->GetRuntimeRenderTexture(VansVKSSGI::TextureSurfaceHistoryB);
+        if (receiver.sets.size() <= slot || !gi || !historyA || !historyB)
+            throw std::logic_error("GI receiver descriptors are unavailable");
+        const VkDescriptorSet set = receiver.sets[slot];
+        auto* descriptors = VansVKDescriptorManager::GetInstance();
+        descriptors->BeginDescriptorUpdate();
+        VansVKImage* images[] = {&passes->GetGbuffer2(target), &passes->GetNormal(target),
+            &passes->GetGbuffer1(target), &passes->GetMotionVector(target)};
+        for (uint32_t index = 0; index < 4; ++index)
+            descriptors->WriteImageDescriptor(set, index, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                {{images[index]->GetSampler(), images[index]->GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+        descriptors->WriteImageDescriptor(set, 16u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            {{historyA->GetImage().GetSampler(), historyA->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL},
+             {historyB->GetImage().GetSampler(), historyB->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL}});
+        descriptors->WriteBufferDescriptor(set, 4u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            {{manager->m_SSGI.params.GetNativeBuffer(), 0, manager->m_SSGI.params.GetBufferSize()}});
+        descriptors->WriteBufferDescriptor(set, 6u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {gi->layout});
+        descriptors->WriteBufferDescriptor(set, 7u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gi->probeState);
+        descriptors->WriteBufferDescriptor(set, 8u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, gi->previousProbeState);
+        const auto bindBuffer = [&](uint32_t binding, const VansVKBuffer& buffer)
+        {
+            descriptors->WriteBufferDescriptor(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                {{buffer.GetNativeBuffer(), 0, buffer.GetBufferSize()}});
+        };
+        bindBuffer(9u, receiver.history); bindBuffer(10u, receiver.current);
+        bindBuffer(11u, receiver.work); bindBuffer(12u, receiver.anchors); bindBuffer(15u, receiver.bias);
+        descriptors->CommitDescriptorUpdates();
+        m_GIReceiverGBufferTargetSlot[slot] = target;
+        MarkFeatureDescriptorCurrent(m_GIReceiverDescSetGeneration[slot]);
+    }
+
 	void VansVKDevice::UpdateGIDataDescriptorSets(VansRenderPassManager* renderPassManager)
 
 	{
@@ -176,6 +321,7 @@ namespace VansGraphics
 		if (manager == nullptr || manager->m_SkyLighting.DiffuseIrradiance() == nullptr)
 			return;
 		VansVKImage& skyDiffuse = manager->m_SkyLighting.DiffuseIrradiance()->GetImage();
+        auto& ssgiSky=manager->m_SSGI.directional?manager->m_SkyLighting.Radiance()->GetImage():skyDiffuse;
 
 
 
@@ -207,7 +353,7 @@ namespace VansGraphics
 
 		VansTexture* ssgiFilterResult = getRuntimeTexture(VansVKSSGI::TextureFilterResult);
 		VansTexture* ssgiProbeCacheRadiance = getRuntimeTexture(
-			VansVKSSGI::TextureProbeCacheRadiance);
+			manager->m_SSGI.partitioned?VansVKSSGI::TexturePartitionRadiance:VansVKSSGI::TextureProbeCacheRadiance);
 		VansTexture* ssgiProbeCacheSurface = getRuntimeTexture(
 			VansVKSSGI::TextureProbeCacheSurface);
 
@@ -230,7 +376,6 @@ namespace VansGraphics
 
 		}
 		const VkDescriptorSet ssgiSet = manager->m_SSGI.sets[frameSlot];
-		const VkDescriptorSet receiverSet = manager->m_GIReceiverVisibility.sets[frameSlot];
 
 
 
@@ -322,9 +467,9 @@ namespace VansGraphics
 
 					{
 
-						skyDiffuse.GetSampler(),
+						ssgiSky.GetSampler(),
 
-						skyDiffuse.GetImageView(),
+						ssgiSky.GetImageView(),
 
 						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 
@@ -413,6 +558,31 @@ namespace VansGraphics
             {{manager->m_SSGI.temporalParams[frameSlot].GetNativeBuffer(), 0, manager->m_SSGI.temporalParams[frameSlot].GetBufferSize()}});
         auto& receiver = manager->m_GIReceiverVisibility;
         auto* descriptorManager = VansVKDescriptorManager::GetInstance();
+        if(manager->m_SSGI.directional)
+        {
+            const auto& stats=manager->m_SSGI.directionalStats[frameSlot];
+            if(manager->m_SSGI.partitioned)
+                descriptorManager->WriteImageDescriptor(ssgiSet,40u,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    {{ssgiSurfaceHistoryA->GetImage().GetSampler(),ssgiSurfaceHistoryA->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL},
+                     {ssgiSurfaceHistoryB->GetImage().GetSampler(),ssgiSurfaceHistoryB->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+            if(manager->m_SSGI.partitioned)for(uint32_t i=0;i<2;++i)
+            {
+                auto* texture=manager->GetRuntimeRenderTexture(i==0?VansVKSSGI::TexturePartitionRadiance:VansVKSSGI::TexturePartitionLeaves);
+                descriptorManager->WriteImageDescriptor(ssgiSet,37u+i,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    {{i==0?texture->GetImage().GetSampler():manager->m_SSGI.directionalIdentitySampler,
+                        texture->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+                for(uint32_t write=0;write<2;++write)
+                    descriptorManager->WriteImageDescriptor(manager->m_SSGI.probeCacheSets[2u*frameSlot+write],37u+i,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                        {{texture->GetImage().GetSampler(),texture->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+            }
+            const VkDescriptorBufferInfo statsInfo{stats.GetNativeBuffer(),0,stats.GetBufferSize()};
+            for(VkDescriptorSet set:{ssgiSet,manager->m_SSGI.probeCacheSets[2u*frameSlot],manager->m_SSGI.probeCacheSets[2u*frameSlot+1u]})
+            {
+                descriptorManager->WriteImageDescriptor(set,31u,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,giDescriptors->radiance);
+                descriptorManager->WriteBufferDescriptor(set,35u,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{statsInfo});
+                descriptorManager->WriteBufferDescriptor(set,36u,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,giDescriptors->scheduleControls);
+            }
+        }
         const VkDescriptorBufferInfo receiverInfo{receiver.current.GetNativeBuffer(), 0, receiver.current.GetBufferSize()};
         descriptorManager->WriteBufferDescriptor(ssgiSet, 26u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {receiverInfo});
         for (uint32_t historyWrite = 0u; historyWrite < 2u; ++historyWrite)
@@ -425,28 +595,6 @@ namespace VansGraphics
             descriptorManager->WriteBufferDescriptor(
                 manager->m_SSGI.probeCacheSets[2u * frameSlot + historyWrite],
                 30u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {biasInfo});
-        descriptorManager->WriteBufferDescriptor(receiverSet, 15u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {biasInfo});
-        VansVKImage* receiverImages[] = {&positionGbuffer, &normal, &materialGbuffer,
-            &renderPassManager->GetMotionVector(gbufferTargetSlot)};
-        for (uint32_t i = 0; i < 4; ++i)
-            descriptorManager->WriteImageDescriptor(receiverSet, i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                {{receiverImages[i]->GetSampler(), receiverImages[i]->GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
-        descriptorManager->WriteImageDescriptor(receiverSet, 16u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            {{ssgiSurfaceHistoryA->GetImage().GetSampler(), ssgiSurfaceHistoryA->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL},
-             {ssgiSurfaceHistoryB->GetImage().GetSampler(), ssgiSurfaceHistoryB->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL}});
-        descriptorManager->WriteBufferDescriptor(receiverSet, 4u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            {{manager->m_SSGI.params.GetNativeBuffer(), 0, manager->m_SSGI.params.GetBufferSize()}});
-        descriptorManager->WriteBufferDescriptor(receiverSet, 6u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            {giDescriptors->layout});
-        descriptorManager->WriteBufferDescriptor(receiverSet, 7u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState);
-        descriptorManager->WriteBufferDescriptor(receiverSet, 8u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->previousProbeState);
-        descriptorManager->WriteBufferDescriptor(receiverSet, 9u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            {{receiver.history.GetNativeBuffer(), 0, receiver.history.GetBufferSize()}});
-        descriptorManager->WriteBufferDescriptor(receiverSet, 10u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {receiverInfo});
-        descriptorManager->WriteBufferDescriptor(receiverSet, 11u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            {{receiver.work.GetNativeBuffer(), 0, receiver.work.GetBufferSize()}});
-        descriptorManager->WriteBufferDescriptor(receiverSet, 12u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            {{receiver.anchors.GetNativeBuffer(), 0, receiver.anchors.GetBufferSize()}});
         if (resetReceiverHistory)
             receiver.state.frame = 0; // Only a resource generation change resets GI history.
 
@@ -457,6 +605,19 @@ namespace VansGraphics
         {
 			const uint32_t historyWrite = setIndex % 2u;
 			const VkDescriptorSet probeCacheSet = manager->m_SSGI.probeCacheSets[setIndex];
+            auto* cacheOutput=manager->GetRuntimeRenderTexture(manager->m_SSGI.ProbeHistoryTexture(historyWrite));
+            if(manager->m_SSGI.directional)
+            {
+                auto* identity=manager->GetRuntimeRenderTexture(VansVKSSGI::IdentityTexture(historyWrite));
+                auto* previousIdentity=manager->GetRuntimeRenderTexture(VansVKSSGI::IdentityTexture(historyWrite^1u));
+                auto* previous=manager->GetRuntimeRenderTexture(manager->m_SSGI.ProbeHistoryTexture(historyWrite^1u));
+                descriptorManager->WriteImageDescriptor(probeCacheSet,32u,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    {{identity->GetImage().GetSampler(),identity->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+                descriptorManager->WriteImageDescriptor(probeCacheSet,33u,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    {{manager->m_SSGI.directionalIdentitySampler,previousIdentity->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+                descriptorManager->WriteImageDescriptor(probeCacheSet,34u,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    {{previous->GetImage().GetSampler(),previous->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+            }
             VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_NORMAL,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -476,12 +637,12 @@ namespace VansGraphics
             VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_SKY_DIFFUSE,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                {{ skyDiffuse.GetSampler(), skyDiffuse.GetImageView(),
+                {{ ssgiSky.GetSampler(), ssgiSky.GetImageView(),
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }}, 0);
             VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_OUTPUT_RADIANCE,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                {{ ssgiProbeCacheRadiance->GetImage().GetSampler(), ssgiProbeCacheRadiance->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL }}, 0);
+                {{ cacheOutput->GetImage().GetSampler(), cacheOutput->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL }}, 0);
             VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_OUTPUT_SURFACE,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -721,7 +882,8 @@ namespace VansGraphics
 			manager->m_SSGI.atrousSets.size() !=
 				2u * VansCommandRecordingConfig::MaximumFramesInFlight)
 			return;
-		const uint32_t descriptorBase = 2u * GetFrameResourceSlot();
+		const uint32_t frameSlot = GetFrameResourceSlot();
+		const uint32_t descriptorBase = 2u * frameSlot;
 
 		const uint32_t temporalWrite = manager->m_SSGI.history.WriteIndex();
 		VansTexture* temporalResult = manager->GetRuntimeRenderTexture(
@@ -753,6 +915,14 @@ namespace VansGraphics
 		descriptorManager->BeginDescriptorUpdate();
 		bindPass(manager->m_SSGI.atrousSets[descriptorBase], temporalResult, atrousIntermediate);
 		bindPass(manager->m_SSGI.atrousSets[descriptorBase + 1u], atrousIntermediate, filteredResult);
+		auto* coverageShader = manager->m_SSGI.filteredCoverageShader;
+		if (coverageShader)
+		{
+			const auto& stats = manager->m_SSGI.directionalStats[frameSlot];
+			descriptorManager->WriteBufferDescriptor(manager->m_SSGI.atrousSets[descriptorBase + 1u],
+				SSGI_ATROUS_BINDING_FILTERED_COVERAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				{{ stats.GetNativeBuffer(), 0, stats.GetBufferSize() }});
+		}
 		descriptorManager->CommitDescriptorUpdates();
 
 		computeCmd.EnsureComputeShader(*manager->m_SSGI.atrousShader,
@@ -786,6 +956,16 @@ namespace VansGraphics
 				computeCmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { barrier });
 			}
+		}
+		if (coverageShader)
+		{
+			RecordShaderWriteToReadMemoryDependency(computeCmd,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+			computeCmd.EnsureComputeShader(*coverageShader,
+				{ m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSGI.atrousLayout });
+			computeCmd.DispatchCompute(*coverageShader, (m_RenderWidth + 15u) / 16u,
+				(m_RenderHeight + 15u) / 16u, 1u,
+				{ m_Scene->GetGlobalDescriptorSet(), manager->m_SSGI.atrousSets[descriptorBase + 1u] });
 		}
 	}
 
@@ -893,6 +1073,8 @@ namespace VansGraphics
 	void VansVKDevice::UpdateMainCameraHiZCull(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd)
 
 	{
+        // Freeze the retired result before Upload can resize it and before the new GPU clear.
+        m_MainCameraVisibilityState.RecordGpuDrawSnapshot(*this,computeCmd);
 		if (m_Scene == nullptr || !m_MainCameraVisibilityState.HasActiveCandidates())
 			return;
 
@@ -911,6 +1093,7 @@ namespace VansGraphics
 			return;
 
 		UpdateMainCameraHiZCullDescriptorSets(renderPassManager);
+        m_MainCameraVisibilityState.InitializeActiveVisibilityGpu(computeCmd);
 
 		VkMemoryBarrier hostToCompute = {};
 		hostToCompute.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -953,431 +1136,92 @@ namespace VansGraphics
 
 
 	bool VansVKDevice::UpdateSSRDescriptorSets(VansRenderPassManager* renderPassManager)
-
 	{
-
 		if (renderPassManager == nullptr || m_Scene == nullptr)
-		{
 			return false;
-		}
-		VansMaterialManager* manager = m_Scene->GetMaterialManager();
-		if (manager == nullptr)
+		auto* manager = m_Scene->GetMaterialManager();
+		const auto frameSlot = GetFrameResourceSlot();
+		if (!manager || !manager->m_SSRClassifyShader || !manager->m_SSRPrepareIndirectShader ||
+			!manager->m_SSRTraceShader || !manager->m_SSRTemporalAAShader ||
+			!manager->m_SSRTraceSetLayout || !manager->m_SSRAASetLayout ||
+			manager->m_SSRTraceDescriptorSets.size() <= frameSlot ||
+			manager->m_SSRAADescriptorSets.size() <= frameSlot ||
+			!manager->m_SSRTraceDescriptorSets[frameSlot] || !manager->m_SSRAADescriptorSets[frameSlot] ||
+			!manager->m_SSRRayListBuffer.GetNativeBuffer() || !manager->m_SSRTraceControlBuffer.GetNativeBuffer())
 			return false;
-		const std::uint32_t frameSlot = GetFrameResourceSlot();
-
-		const bool ssrResourcesReady =
-			manager->m_SSRClassifyShader != nullptr &&
-			manager->m_SSRPrepareIndirectShader != nullptr &&
-			manager->m_SSRTraceShader != nullptr &&
-			manager->m_SSRResolveShader != nullptr &&
-			manager->m_SSRTemporalAAShader != nullptr &&
-			manager->m_SSRTraceSetLayout != VK_NULL_HANDLE &&
-			manager->m_SSRResolveSetLayout != VK_NULL_HANDLE &&
-			manager->m_SSRAASetLayout != VK_NULL_HANDLE &&
-			manager->m_SSRTraceDescriptorSets.size() > frameSlot &&
-			manager->m_SSRResolveDescriptorSets.size() > frameSlot &&
-			manager->m_SSRAADescriptorSets.size() > frameSlot &&
-			manager->m_SSRTraceDescriptorSets[frameSlot] != VK_NULL_HANDLE &&
-			manager->m_SSRResolveDescriptorSets[frameSlot] != VK_NULL_HANDLE &&
-			manager->m_SSRAADescriptorSets[frameSlot] != VK_NULL_HANDLE &&
-			manager->m_SSRRayListBuffer.GetNativeBuffer() != VK_NULL_HANDLE &&
-			manager->m_SSRTraceControlBuffer.GetNativeBuffer() != VK_NULL_HANDLE;
-		if (!ssrResourcesReady)
-		{
-			// SSR 的 shader / layout / descriptor 由渲染数据准备阶段创建。
-			// DemoHall 首帧资源较重，开启 frame context ring 后可能更早进入本 pass；
-			// 资源未完整就绪时必须跳过本帧，并保持 descriptor generation 为脏，下一帧继续尝试。
-			return false;
-		}
-
-
 
 		if (IsFeatureDescriptorCurrent(m_SSRDescSetGeneration[frameSlot]))
-
-		{
-
 			return true;
 
-		}
+		const auto getTexture = [manager](const char* name) {
+			return manager->GetRuntimeRenderTexture(name);
+		};
+		auto* hzb = getTexture(VansMaterialManager::RT_HZB_RESULT);
+		auto* radiance = getTexture(VansMaterialManager::RT_SSR_RESULT);
+		auto* hitDistance = getTexture(VansMaterialManager::RT_SSR_HIT_DISTANCE);
+		auto* historyA = getTexture(VansMaterialManager::RT_SSRAA_RESULT_A);
+		auto* historyB = getTexture(VansMaterialManager::RT_SSRAA_RESULT_B);
+		auto* result = getTexture(VansMaterialManager::RT_SSRAA_RESULT);
+		auto* surfaceA = getTexture(VansMaterialManager::RT_SSR_SURFACE_A);
+		auto* surfaceB = getTexture(VansMaterialManager::RT_SSR_SURFACE_B);
+		for (auto* texture : {hzb, radiance, hitDistance, historyA, historyB, result, surfaceA, surfaceB})
+			if (!texture || !texture->GetImage().GetImageView())
+				return false;
 
-
-
-		auto getRuntimeTexture = [manager](const char* key)
-
-			{
-
-				return manager->GetRuntimeRenderTexture(key);
-
-			};
-
-
-
-		VansTexture* hzbResult = getRuntimeTexture(VansMaterialManager::RT_HZB_RESULT);
-
-		VansTexture* ssrHitInfo = getRuntimeTexture(VansMaterialManager::RT_SSR_HIT_INFO);
-
-		VansTexture* ssrRayPdf = getRuntimeTexture(VansMaterialManager::RT_SSR_RAY_PDF);
-
-		VansTexture* ssrResult = getRuntimeTexture(VansMaterialManager::RT_SSR_RESULT);
-
-		VansTexture* ssrAaResultA = getRuntimeTexture(VansMaterialManager::RT_SSRAA_RESULT_A);
-
-		VansTexture* ssrAaResultB = getRuntimeTexture(VansMaterialManager::RT_SSRAA_RESULT_B);
-
-		VansTexture* ssrAaResult = getRuntimeTexture(VansMaterialManager::RT_SSRAA_RESULT);
-
-
-
-		if (hzbResult == nullptr || ssrHitInfo == nullptr || ssrRayPdf == nullptr ||
-
-			ssrResult == nullptr || ssrAaResultA == nullptr || ssrAaResultB == nullptr || ssrAaResult == nullptr)
-
-		{
-
-			return false;
-
-		}
-
-
-
-		const std::uint32_t targetSlot = GetCurrentGBufferTargetSlot();
+		const auto targetSlot = GetCurrentGBufferTargetSlot();
 		auto& normal = renderPassManager->GetNormal(targetSlot);
-
 		auto& position = renderPassManager->GetGbuffer2(targetSlot);
-
 		auto& roughness = renderPassManager->GetGbuffer0(targetSlot);
-
+		auto& motion = renderPassManager->GetMotionVector(targetSlot);
 		auto& color = renderPassManager->GetColor();
 
-
-
-		VansVKDescriptorManager::GetInstance()->BeginDescriptorUpdate();
-
-
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRTraceDescriptorSets[frameSlot], PassBinding::TEXTURE_0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						normal.GetSampler(),
-
-						normal.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRTraceDescriptorSets[frameSlot], PassBinding::TEXTURE_1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						roughness.GetSampler(),
-
-						roughness.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRTraceDescriptorSets[frameSlot], PassBinding::TEXTURE_2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						position.GetSampler(),
-
-						position.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRTraceDescriptorSets[frameSlot], PassBinding::TEXTURE_3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						hzbResult->GetImage().GetSampler(),
-
-						hzbResult->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRTraceDescriptorSets[frameSlot], PassBinding::UAV_IMAGE_3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssrHitInfo->GetImage().GetSampler(),
-
-						ssrHitInfo->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRTraceDescriptorSets[frameSlot], PassBinding::UAV_IMAGE_4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssrRayPdf->GetImage().GetSampler(),
-
-						ssrRayPdf->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(
-			manager->m_SSRTraceDescriptorSets[frameSlot],
-			SSRTracePassBinding::SSR_TRACE_BINDING_RAY_LIST,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ manager->m_SSRRayListBuffer.GetNativeBuffer(), 0, manager->m_SSRRayListBuffer.GetBufferSize() }},
-			0);
-
-		VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(
-			manager->m_SSRTraceDescriptorSets[frameSlot],
-			SSRTracePassBinding::SSR_TRACE_BINDING_CONTROL,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ manager->m_SSRTraceControlBuffer.GetNativeBuffer(), 0, manager->m_SSRTraceControlBuffer.GetBufferSize() }},
-			0);
-
-
-
-		VansVKDescriptorManager::GetInstance()->CommitDescriptorUpdates();
-
-
-
-		VansVKDescriptorManager::GetInstance()->BeginDescriptorUpdate();
-
-
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRResolveDescriptorSets[frameSlot], PassBinding::TEXTURE_0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						color.GetSampler(),
-
-						color.GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRResolveDescriptorSets[frameSlot], PassBinding::TEXTURE_1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						roughness.GetSampler(),
-
-						roughness.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRResolveDescriptorSets[frameSlot], PassBinding::TEXTURE_2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						normal.GetSampler(),
-
-						normal.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRResolveDescriptorSets[frameSlot], PassBinding::TEXTURE_3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						position.GetSampler(),
-
-						position.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRResolveDescriptorSets[frameSlot], PassBinding::UAV_IMAGE_3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssrHitInfo->GetImage().GetSampler(),
-
-						ssrHitInfo->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRResolveDescriptorSets[frameSlot], PassBinding::UAV_IMAGE_4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssrRayPdf->GetImage().GetSampler(),
-
-						ssrRayPdf->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRResolveDescriptorSets[frameSlot], PassBinding::UAV_IMAGE_5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssrResult->GetImage().GetSampler(),
-
-						ssrResult->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->CommitDescriptorUpdates();
-
-
-
-		VansVKDescriptorManager::GetInstance()->BeginDescriptorUpdate();
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRAADescriptorSets[frameSlot], PassBinding::TEXTURE_0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						ssrResult->GetImage().GetSampler(),
-
-						ssrResult->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRAADescriptorSets[frameSlot], PassBinding::TEXTURE_1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						position.GetSampler(),
-
-						position.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRAADescriptorSets[frameSlot], PassBinding::UAV_IMAGE_1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssrAaResultA->GetImage().GetSampler(),
-
-						ssrAaResultA->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRAADescriptorSets[frameSlot], PassBinding::UAV_IMAGE_2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssrAaResultB->GetImage().GetSampler(),
-
-						ssrAaResultB->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRAADescriptorSets[frameSlot], PassBinding::UAV_IMAGE_3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssrAaResult->GetImage().GetSampler(),
-
-						ssrAaResult->GetImage().GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-
-
-		auto& motionVectorSSR = renderPassManager->GetMotionVector(targetSlot);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRAADescriptorSets[frameSlot], SSRTemporalAAPassBinding::SSR_TAA_BINDING_MOTION_VECTOR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						motionVectorSSR.GetSampler(),
-
-						motionVectorSSR.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-        VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRAADescriptorSets[frameSlot],
-            SSRTemporalAAPassBinding::SSR_TAA_BINDING_NORMAL,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            {{normal.GetSampler(),normal.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
-        VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(manager->m_SSRAADescriptorSets[frameSlot],
-            SSRTemporalAAPassBinding::SSR_TAA_BINDING_ROUGHNESS,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            {{roughness.GetSampler(),roughness.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
-		VansVKDescriptorManager::GetInstance()->CommitDescriptorUpdates();
+		const auto traceSet = manager->m_SSRTraceDescriptorSets[frameSlot];
+		const auto temporalSet = manager->m_SSRAADescriptorSets[frameSlot];
+		auto* descriptors = VansVKDescriptorManager::GetInstance();
+		const auto sample = [&](VkDescriptorSet set, uint32_t binding, VansVKImage& image,
+			VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+		{
+			descriptors->WriteImageDescriptor(set, binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				{{image.GetSampler(), image.GetImageView(), layout}}, 0);
+		};
+		const auto storage = [&](VkDescriptorSet set, uint32_t binding, VansTexture* texture)
+		{
+			descriptors->WriteImageDescriptor(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+				{{VK_NULL_HANDLE, texture->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL}}, 0);
+		};
+		const auto buffer = [&](uint32_t binding, const VansVKBuffer& value)
+		{
+			descriptors->WriteBufferDescriptor(traceSet, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				{{value.GetNativeBuffer(), 0, value.GetBufferSize()}}, 0);
+		};
+
+		descriptors->BeginDescriptorUpdate();
+		sample(traceSet, SSR_TRACE_BINDING_NORMAL, normal);
+		sample(traceSet, SSR_TRACE_BINDING_ROUGHNESS, roughness);
+		sample(traceSet, SSR_TRACE_BINDING_POSITION, position);
+		sample(traceSet, SSR_TRACE_BINDING_HIZ, hzb->GetImage(), VK_IMAGE_LAYOUT_GENERAL);
+		storage(traceSet, SSR_TRACE_BINDING_RESULT, radiance);
+		storage(traceSet, SSR_TRACE_BINDING_HIT_DISTANCE, hitDistance);
+		buffer(SSR_TRACE_BINDING_RAY_LIST, manager->m_SSRRayListBuffer);
+		buffer(SSR_TRACE_BINDING_CONTROL, manager->m_SSRTraceControlBuffer);
+		sample(traceSet, SSR_TRACE_BINDING_COLOR, color, VK_IMAGE_LAYOUT_GENERAL);
+		sample(traceSet, SSR_TRACE_BINDING_MOTION, motion);
+		sample(temporalSet, SSR_TAA_BINDING_COLOR, radiance->GetImage(), VK_IMAGE_LAYOUT_GENERAL);
+		sample(temporalSet, SSR_TAA_BINDING_POSITION, position);
+		storage(temporalSet, SSR_TAA_BINDING_RESULT_A, historyA);
+		storage(temporalSet, SSR_TAA_BINDING_RESULT_B, historyB);
+		storage(temporalSet, SSR_TAA_BINDING_RESULT, result);
+		sample(temporalSet, SSR_TAA_BINDING_MOTION_VECTOR, motion);
+		sample(temporalSet, SSR_TAA_BINDING_NORMAL, normal);
+		sample(temporalSet, SSR_TAA_BINDING_ROUGHNESS, roughness);
+		storage(temporalSet, SSR_TAA_BINDING_SURFACE_A, surfaceA);
+		storage(temporalSet, SSR_TAA_BINDING_SURFACE_B, surfaceB);
+		sample(temporalSet, SSR_TAA_BINDING_HIT_DISTANCE, hitDistance->GetImage(), VK_IMAGE_LAYOUT_GENERAL);
+		descriptors->CommitDescriptorUpdates();
 
 		MarkFeatureDescriptorCurrent(m_SSRDescSetGeneration[frameSlot]);
 		return true;
-
 	}
-
 
 
 	void VansVKDevice::UpdateHZB(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd)
@@ -1570,10 +1414,11 @@ namespace VansGraphics
 
 		const uint32_t cascadeSize = kVansRenderBootstrapSettings.cascadeShadowMapSize;
 		const uint32_t baseSize = (std::max)(cascadeSize / 4u, 1u);
+		const uint32_t cascadeCount = kVansRenderBootstrapSettings.cascadeCount;
 		computeCmd.EnsureComputeShader(*manager->m_CascadeShadowMinMaxSeedShader,
 			{ manager->m_CascadeShadowMinMaxSetLayout });
 		computeCmd.DispatchCompute(*manager->m_CascadeShadowMinMaxSeedShader,
-			(baseSize + 7u) / 8u, (baseSize + 7u) / 8u, 4u,
+			(baseSize + 7u) / 8u, (baseSize + 7u) / 8u, cascadeCount,
 			{ manager->m_CascadeShadowMinMaxDescriptorSets[0] });
 
 		VkMemoryBarrier minMaxBarrier = {};
@@ -1589,7 +1434,7 @@ namespace VansGraphics
 			computeCmd.EnsureComputeShader(*manager->m_CascadeShadowMinMaxReduceShader,
 				{ manager->m_CascadeShadowMinMaxSetLayout });
 			computeCmd.DispatchCompute(*manager->m_CascadeShadowMinMaxReduceShader,
-				(mipSize + 7u) / 8u, (mipSize + 7u) / 8u, 4u,
+				(mipSize + 7u) / 8u, (mipSize + 7u) / 8u, cascadeCount,
 				{ manager->m_CascadeShadowMinMaxDescriptorSets[mip] });
 			computeCmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { minMaxBarrier });
@@ -1656,7 +1501,6 @@ namespace VansGraphics
 			return;
 		VansMaterialManager* manager = m_Scene->GetMaterialManager();
 		const std::uint32_t frameSlot = GetFrameResourceSlot();
-        const auto traceWidth=VansSSRTraceExtent(m_RenderWidth),traceHeight=VansSSRTraceExtent(m_RenderHeight);
 		const VkCommandBuffer commandBuffer = computeCmd.GetVKCommandBuffer();
 		// Both the single-queue path and the independent SSR submission run on graphics.
 		constexpr Vans::VansGpuQueueLane queueLane = Vans::VansGpuQueueLane::Graphics;
@@ -1683,7 +1527,7 @@ namespace VansGraphics
 			computeCmd.EnsureComputeShader(*manager->m_SSRClassifyShader,
 				{ m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSRTraceSetLayout });
 			computeCmd.DispatchCompute(*manager->m_SSRClassifyShader,
-				(traceWidth + 7) / 8, (traceHeight + 7) / 8, 1, traceSets);
+				(m_RenderWidth + 7) / 8, (m_RenderHeight + 7) / 8, 1, traceSets);
 		}
 		VkMemoryBarrier classifyToPrepare = {};
 		classifyToPrepare.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1717,12 +1561,6 @@ namespace VansGraphics
 				{ m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSRTraceSetLayout });
 			computeCmd.DispatchComputeIndirect(
 				*manager->m_SSRTraceShader, controlBuffer, sizeof(uint32_t), traceSets);
-		}
-		RecordShaderWriteToReadMemoryDependency(computeCmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-		{
-			VANS_GPU_SCOPE_LANE(commandBuffer, "SSR.Resolve", queueLane);
-			computeCmd.EnsureComputeShader(*manager->m_SSRResolveShader, { m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSRResolveSetLayout });
-			computeCmd.DispatchCompute(*manager->m_SSRResolveShader, (traceWidth + 7) / 8, (traceHeight + 7) / 8, 1, { m_Scene->GetGlobalDescriptorSet(), manager->m_SSRResolveDescriptorSets[frameSlot] });
 		}
 		RecordShaderWriteToReadMemoryDependency(computeCmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 		{
@@ -1882,8 +1720,10 @@ namespace VansGraphics
         const glm::vec2 jitterDelta =
             ExtractTemporalJitterUV(m_CameraData.lastViewProjectionMatrix, m_CameraData.lastUnjitteredViewProjectionMatrix) -
             ExtractTemporalJitterUV(m_CameraData.viewProjectionMatrix, m_CameraData.unjitteredViewProjectionMatrix);
-        const auto temporalData = manager->m_SSGI.history.PrepareFrame(m_RenderWidth, m_RenderHeight, jitterDelta);
-		manager->m_SSGI.temporalParams[GetFrameResourceSlot()].SetBufferData(&temporalData, 0, sizeof(temporalData));
+        const auto temporalData = manager->m_SSGI.history.PrepareFrame(m_RenderWidth,m_RenderHeight,jitterDelta,
+            rayTracingContext.GetAcceptedProbeLightingSlot());
+        manager->m_SSGI.RecordLightingHistory(computeCmd,frameSlot,temporalData,rayTracingContext.GetProbeLightingFeedback());
+        manager->m_SSGI.BeginDirectionalStats(frameSlot,GetFrameRecordingSerial());
 
 		const VkCommandBuffer commandBuffer = computeCmd.GetVKCommandBuffer();
 		const Vans::VansGpuQueueLane queueLane = m_AsyncComputeEnabled
@@ -1921,6 +1761,12 @@ namespace VansGraphics
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 		AtrousFilterSSGI(renderPassManager, computeCmd);
+        if(manager->m_SSGI.directional)
+        {
+            VkMemoryBarrier statsReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            statsReady.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;statsReady.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+            computeCmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{statsReady});
+        }
 		RecordShaderWriteToReadMemoryDependency(
 			computeCmd,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -2361,12 +2207,57 @@ void RecordGIReceiverInvalidation(VansGraphics::VansVKCommandBuffer& command,
     struct alignas(16) Params { glm::uvec4 frame; VansGraphics::VansGIReceiverInvalidation invalidation; };
     static_assert(sizeof(Params) == 96);
     const Params params{frame, invalidation};
+    const uint32_t records = frame.x * frame.y +
+        (receiver.alternateShader ? VansGraphics::VansGIReceiverVisibility::AlternateRecords : 0u);
     command.EnsureComputeShader(*receiver.invalidateShader, {globalLayout, receiver.layout});
-    command.DispatchCompute(*receiver.invalidateShader, (frame.x * frame.y + 63u) / 64u,
+    command.DispatchCompute(*receiver.invalidateShader, (records + 63u) / 64u,
         1, 1, {globalSet, receiverSet}, &params, sizeof(params));
-    work.invalidatedAnchors += uint64_t(frame.x) * frame.y;
+    work.invalidatedAnchors += records;
     GIReceiverComputeDependency(command);
 }
+}
+
+void VansGraphics::VansVKDevice::UpdateGIReceiverBias(VansVKCommandBuffer& command, bool measure)
+{
+    auto* manager = m_Scene ? m_Scene->GetMaterialManager() : nullptr;
+    if (!manager || manager->m_GIReceiverVisibility.bias.GetNativeBuffer() == VK_NULL_HANDLE) return;
+    auto& receiver = manager->m_GIReceiverVisibility;
+    auto& work = m_RecordedGIConsumerWork.receiver;
+    const uint64_t serial = GetFrameRecordingSerial();
+    if (m_GIReceiverBiasFrameRecorded && m_GIReceiverBiasRecordingSerial != serial)
+        throw std::logic_error("GI receiver bias recording crossed frame identities");
+    if (!m_GIReceiverBiasFrameRecorded)
+    {
+        // Shared physical bias storage: old readers must finish before this transfer write.
+        VkMemoryBarrier clearReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        clearReady.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        clearReady.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, {clearReady});
+        command.FillBuffer(receiver.bias.GetNativeBuffer(), 0, 16, 0u);
+        work.clearBytes += 16u;
+        m_GIReceiverBiasFrameRecorded = true;
+        m_GIReceiverBiasRecordingSerial = serial;
+        GIReceiverComputeDependency(command);
+    }
+    if (!measure || m_GIReceiverBiasMeasured) return;
+    m_GIReceiverBiasMeasured = true;
+    if (!receiver.enabled || !rayTracingContext.IsReady()) return;
+    UpdateGIReceiverDescriptorSet();
+    const uint32_t width = (m_RenderWidth + 3u) / 4u, height = (m_RenderHeight + 3u) / 4u;
+    VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(), "DDGI.ReceiverBias",
+        (m_AsyncComputeEnabled ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics));
+    VkMemoryBarrier inputsReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    inputsReady.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    inputsReady.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_HOST_BIT,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {inputsReady});
+    if (!rayTracingContext.DispatchReceiverBias(this, command, m_Scene, receiver.layout,
+        receiver.sets[GetFrameResourceSlot()], width, height, work))
+        throw std::runtime_error("GI receiver bias pipeline is unavailable");
+    GIReceiverComputeDependency(command);
 }
 
 void VansGraphics::VansVKDevice::UpdateGIReceiverVisibility(VansVKCommandBuffer& command, const glm::vec2& jitterDelta)
@@ -2374,6 +2265,7 @@ void VansGraphics::VansVKDevice::UpdateGIReceiverVisibility(VansVKCommandBuffer&
     auto* manager = m_Scene->GetMaterialManager();
     auto& receiver = manager->m_GIReceiverVisibility;
     if (!receiver.prepareShader || receiver.sets.size() <= GetFrameResourceSlot()) return;
+    UpdateGIReceiverDescriptorSet();
     const VkDescriptorSet receiverSet = receiver.sets[GetFrameResourceSlot()];
     // 启动时的诊断关闭使用已清零的 header，连预计算和历史拷贝也跳过，便于测量真实增量。
     if (!receiver.enabled) return;
@@ -2408,12 +2300,15 @@ void VansGraphics::VansVKDevice::UpdateGIReceiverVisibility(VansVKCommandBuffer&
         barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        // 注释下方 DDGI.ReceiverBias 独立阶段即可恢复原偏移；清零 header 防止读取旧测量。
-        command.FillBuffer(receiver.bias.GetNativeBuffer(), 0, 16, 0u);
         command.FillBuffer(receiver.work.GetNativeBuffer(), 0, 16, 0u);
         command.FillBuffer(receiver.work.GetNativeBuffer(), 16, VansGIReceiverVisibility::WorkBytes - 16, 0xffffffffu);
+        if (receiver.alternateShader)
+        {
+            command.FillBuffer(receiver.work.GetNativeBuffer(), VansGIReceiverVisibility::WorkBytes, sizeof(glm::uvec4), 0u);
+            work.clearBytes += sizeof(glm::uvec4);
+        }
         command.FillBuffer(receiver.anchors.GetNativeBuffer(), 0, receiver.anchors.GetBufferSize(), 0xffffffffu);
-        work.clearBytes += 16u + VansGIReceiverVisibility::WorkBytes + receiver.anchors.GetBufferSize();
+        work.clearBytes += VansGIReceiverVisibility::WorkBytes + receiver.anchors.GetBufferSize();
         barrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -2428,25 +2323,24 @@ void VansGraphics::VansVKDevice::UpdateGIReceiverVisibility(VansVKCommandBuffer&
             RecordGIReceiverStableAnchors(command, receiver, m_Scene->GetGlobalDescriptorSetLayout(),
                 m_Scene->GetGlobalDescriptorSet(), receiverSet, params.frame, m_CameraData.viewProjectionMatrix, work);
         }
-        // 独立模块入口：仅注释 recordReceiverBias()，消费者便按清零 header 使用原偏移。
-        const auto recordReceiverBias = [&]()
+        if (m_CurrentRenderSceneSnapshot.features.usesFixedWorldGI)
         {
-            if (params.frame.w != 0u)
-            {
-                VANS_GPU_SCOPE_LANE(handle, "DDGI.ReceiverBias", (m_AsyncComputeEnabled ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics));
-                barrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-                if (!rayTracingContext.DispatchReceiverBias(this, command, m_Scene, receiver.layout, receiverSet, width, height, work))
-                    throw std::runtime_error("GI receiver bias pipeline is unavailable");
-                GIReceiverComputeDependency(command);
-            }
-        };
-        recordReceiverBias();
+            if (!m_GIReceiverBiasFrameRecorded || m_GIReceiverBiasRecordingSerial != GetFrameRecordingSerial() ||
+                (rayTracingContext.IsReady() && !m_GIReceiverBiasMeasured))
+                throw std::logic_error("Fixed-world GI demand did not prepare its current bias");
+        }
+        else UpdateGIReceiverBias(command); // Clipmap preserves its existing late bias schedule.
         command.EnsureComputeShader(*receiver.prepareShader, {m_Scene->GetGlobalDescriptorSetLayout(), receiver.layout});
         command.DispatchCompute(*receiver.prepareShader, (width + 7) / 8, (height + 7) / 8, 1,
             {m_Scene->GetGlobalDescriptorSet(), receiverSet}, &params, sizeof(params));
         work.preparedAnchors += uint64_t(width) * height;
+        if (receiver.alternateShader && m_CurrentRenderSceneSnapshot.features.usesFixedWorldGI && params.frame.w != 0u)
+        {
+            GIReceiverComputeDependency(command);
+            command.EnsureComputeShader(*receiver.alternateShader, {m_Scene->GetGlobalDescriptorSetLayout(), receiver.layout});
+            command.DispatchCompute(*receiver.alternateShader, (width + 7) / 8, (height + 7) / 8, 1,
+                {m_Scene->GetGlobalDescriptorSet(), receiverSet}, &params, sizeof(params));
+        }
     }
     barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);

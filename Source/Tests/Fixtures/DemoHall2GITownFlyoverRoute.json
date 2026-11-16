@@ -1,0 +1,11 @@
+{
+  "warmupCycles": 1,
+  "keys": [
+    { "seconds": 0, "position": [470, 66, 144], "rotation": [-20, 0, 0] },
+    { "seconds": 2, "position": [470, 66, 144], "rotation": [-20, 0, 0] },
+    { "seconds": 7, "position": [545, 66, 145], "rotation": [-20, 0, 0] },
+    { "seconds": 12, "position": [625, 66, 146], "rotation": [-20, 0, 0] },
+    { "seconds": 14, "position": [625, 66, 146], "rotation": [-20, 0, 0] },
+    { "seconds": 24, "position": [470, 66, 144], "rotation": [-20, 0, 0] }
+  ]
+}

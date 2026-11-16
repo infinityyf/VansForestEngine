@@ -1,0 +1,25 @@
+{
+  "mode": "preview",
+  "giMode": "fixedWorldDDGI",
+  "endAfterAcceptedFrames": 360,
+  "events": [
+    {
+      "afterAcceptedFrames": 120,
+      "entityGuid": "af141a4d-c99c-5a44-bd62-bbd877c7ad78",
+      "kind": "point",
+      "intensity": 0.0
+    },
+    {
+      "afterAcceptedFrames": 240,
+      "entityGuid": "af141a4d-c99c-5a44-bd62-bbd877c7ad78",
+      "kind": "point",
+      "restore": true
+    }
+  ],
+  "captures": [
+    { "afterAcceptedFrames": 4, "display": true, "giViews": true },
+    { "afterAcceptedFrames": 119, "display": true, "giViews": true },
+    { "afterAcceptedFrames": 180, "display": true, "giViews": true },
+    { "afterAcceptedFrames": 300, "display": true, "giViews": true }
+  ]
+}

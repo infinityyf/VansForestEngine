@@ -1,4 +1,9 @@
 #include "VansSceneMaterialBuilder.h"
+#include "../VansRenderNode.h"
+#include "../VansRenderThreadTransaction.h"
+#include "../VulkanCore/VansVKDevice.h"
+#include "../../SceneCore/VansSceneRenderNodeConfig.h"
+#include "../../RuntimeCore/VansThreadContract.h"
 
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
@@ -6,6 +11,7 @@
 #include "../../Util/VansLog.h"
 
 #include <algorithm>
+#include <array>
 #include <vector>
 
 namespace VansGraphics
@@ -277,13 +283,14 @@ namespace VansGraphics
 VansTexture* VansSceneMaterialBuilder::ResolveMaterialTexture(
 	VansScene& scene,
 	const Vans::VansSceneMaterialConfig& sceneMaterial,
-	const char* key)
+	const char* key, bool coveredByMaterialTable)
 {
 	const Vans::VansSerializedValue* textureField = FindDirectMaterialField(sceneMaterial, key);
     if (textureField && textureField->kind == Vans::VansSerializedValue::Kind::String)
     {
         const std::string textureName = textureField->stringValue;
-        VansTexture* texture = static_cast<VansTexture*>(scene.GetTextureAsset(textureName));
+        VansTexture* texture = static_cast<VansTexture*>(coveredByMaterialTable ?
+            scene.GetPlannedTextureAsset(textureName) : scene.GetTextureAsset(textureName));
         if (!texture)
         {
             Vans::VansAssetGuid textureGuid;
@@ -330,6 +337,159 @@ VansTexture* VansSceneMaterialBuilder::ResolveMaterialTextureOrDefault(
 
 namespace
 {
+constexpr std::array<std::pair<const char*, const char*>, 3> PbrAlphaPassShaders{{
+    {VansPass::GBUFFER, "UnlitAlphaTest"},
+    {VansPass::SHADOW, "ShadowAlphaTest"},
+    {VansPass::PUNCTUAL_SHADOW, "PunctualShadowAlphaTest"}
+}};
+
+VansPBRMaterial* FindStandardPbrMaterial(VansScene& scene, const std::string& guid)
+{
+    auto* material = guid.empty() ? nullptr : dynamic_cast<VansPBRMaterial*>(scene.FindMaterialAsset(guid));
+    if (!material || material->m_MaterialType != VAN_PBR || material->m_MaterialIndex < 0 ||
+        !material->m_CustomTextures.empty() ||
+        !scene.GetMaterialManager()->HasGlobalBindlessSlot(static_cast<std::size_t>(material->m_MaterialIndex) * 5 + 4))
+        return nullptr;
+    for (const auto& [pass, shader] : material->m_PassShaderOverrides)
+    {
+        if (!material->m_AlphaTestEnabled || std::none_of(PbrAlphaPassShaders.begin(), PbrAlphaPassShaders.end(),
+            [&](const auto& builtin) { return pass == builtin.first && shader == builtin.second; }))
+            return nullptr;
+    }
+    return material;
+}
+
+class BindlessRendererMaterialCommit final : public IVansRenderThreadTransaction
+{
+public:
+    BindlessRendererMaterialCommit(VansScene& scene, std::string entityGuid,
+        Vans::VansSceneModelMaterialBindings before, Vans::VansSceneModelMaterialBindings after)
+        : m_Scene(scene), m_EntityGuid(std::move(entityGuid)), m_Before(std::move(before)), m_After(std::move(after))
+    {
+    }
+
+    bool Execute(VansGraphicsDevice& backend) override
+    {
+        VANS_ASSERT_RENDER_THREAD();
+        std::vector<std::pair<VansRenderNode*, VansMaterial*>> changes;
+        VansRayTracingMaterialOverrides overrides;
+        bool matched = false;
+        for (auto* node : m_Scene.CollectSSBOManagedRenderNodes())
+        {
+            if (!node)
+                continue;
+            const bool expanded = node->m_EntityGuid.empty() && node->m_ParentEntityGuid == m_EntityGuid;
+            if (!expanded && node->m_EntityGuid != m_EntityGuid)
+                continue;
+            matched = true;
+            const auto& before = m_Before.Resolve(node->m_SubmeshIndex, expanded);
+            const auto& after = m_After.Resolve(node->m_SubmeshIndex, expanded);
+            if (before == after)
+                continue;
+            auto* source = FindStandardPbrMaterial(m_Scene, before);
+            auto* target = FindStandardPbrMaterial(m_Scene, after);
+            if (!source || !target || node->m_Material != source || node->GetNodeType() != OPAQUE_NODE)
+                return false;
+            changes.emplace_back(node, target);
+            overrides.emplace(node, target);
+        }
+        auto* device = dynamic_cast<VansVKDevice*>(&backend);
+        if (!matched || !device || !device->ApplyRayTracingMaterialOverridesAtIdle(overrides))
+            return false;
+        // 普通 PBR 的节点描述符与材质无关，后续帧提取读取新的公共材质索引。
+        for (const auto& [node, material] : changes)
+            node->m_Material = material;
+        VANS_LOG("[MaterialLiveEdit] Committed bindless renderer materials entity=" << m_EntityGuid
+            << " nodes=" << changes.size() << " default=" << m_After.material);
+        return true;
+    }
+
+private:
+    VansScene& m_Scene;
+    std::string m_EntityGuid;
+    Vans::VansSceneModelMaterialBindings m_Before;
+    Vans::VansSceneModelMaterialBindings m_After;
+};
+
+struct PbrTextureSlot
+{
+    const char* field;
+    const char* alternateField;
+    const char* fallback;
+    VansTexture* VansPBRMaterial::* member;
+};
+
+constexpr std::array<PbrTextureSlot, 5> PbrTextureSlots{{
+    {"basecolor_texture", nullptr, "defaultAlbedo", &VansPBRMaterial::m_BaseColorTexture},
+    {"normal_texture", nullptr, "defaultNormal", &VansPBRMaterial::m_NormalTexture},
+    {"metallic_texture", "metal_texture", "defaultMetal", &VansPBRMaterial::m_MetalTexture},
+    {"roughness_texture", nullptr, "defaultRoughness", &VansPBRMaterial::m_RoughnessTexture},
+    {"ao_texture", nullptr, "defaultAo", &VansPBRMaterial::m_AoTexture}
+}};
+
+using PbrTextureGuids = std::array<std::string, PbrTextureSlots.size()>;
+
+PbrTextureGuids ReadPbrTextureGuids(const Vans::VansSceneMaterialConfig& config)
+{
+    PbrTextureGuids guids;
+    for (std::size_t i = 0; i < PbrTextureSlots.size(); ++i)
+    {
+        const auto& slot = PbrTextureSlots[i];
+        guids[i] = ReadDirectStringField(config, slot.field);
+        if (guids[i].empty() && slot.alternateField)
+            guids[i] = ReadDirectStringField(config, slot.alternateField);
+    }
+    return guids;
+}
+
+class PbrTextureBindingCommit final : public IVansRenderThreadTransaction
+{
+public:
+    PbrTextureBindingCommit(VansScene& scene, std::string materialGuid,
+        PbrTextureGuids before, PbrTextureGuids after)
+        : m_Scene(scene), m_MaterialGuid(std::move(materialGuid)),
+          m_Before(std::move(before)), m_After(std::move(after)) {}
+
+    bool Execute(VansGraphicsDevice&) override
+    {
+        VANS_ASSERT_RENDER_THREAD();
+        auto* material = dynamic_cast<VansPBRMaterial*>(m_Scene.FindMaterialAsset(m_MaterialGuid));
+        auto* manager = m_Scene.GetMaterialManager();
+        if (!material || material->m_MaterialType != VAN_PBR || !manager)
+            return false;
+
+        std::array<VansTexture*, PbrTextureSlots.size()> before{}, after{};
+        for (std::size_t i = 0; i < PbrTextureSlots.size(); ++i)
+        {
+            const auto& slot = PbrTextureSlots[i];
+            before[i] = after[i] = material->*slot.member;
+            if (m_Before[i] == m_After[i])
+                continue;
+            const auto resolve = [&](const std::string& guid)
+            {
+                return guid.empty() ? m_Scene.ResolveTextureAssetOrDefault(nullptr, slot.fallback) :
+                    dynamic_cast<VansTexture*>(m_Scene.FindPlannedTextureAssetByGuid(guid));
+            };
+            if (before[i] != resolve(m_Before[i]) || !(after[i] = resolve(m_After[i])) ||
+                after[i]->m_TextureType != TEXTURE_2D || !after[i]->GetImage().GetImageView())
+                return false;
+        }
+
+        if (!manager->ReplacePbrTextureBindings(*material, before, after))
+            return false;
+        for (std::size_t i = 0; i < PbrTextureSlots.size(); ++i)
+            material->*PbrTextureSlots[i].member = after[i];
+        manager->FlushMaterialPayload(*material);
+        VANS_LOG("[MaterialLiveEdit] Committed PBR texture bindings material=" << m_MaterialGuid);
+        return true;
+    }
+
+private:
+    VansScene& m_Scene;
+    std::string m_MaterialGuid;
+    PbrTextureGuids m_Before, m_After;
+};
+
 glm::vec4 ReadCustomMaterialVec4(const Vans::VansSerializedValue& value)
 {
     if (value.kind == Vans::VansSerializedValue::Kind::Float ||
@@ -425,6 +585,152 @@ void PopulateCustomMaterialData(
 }
 }
 
+std::unique_ptr<IVansRenderThreadTransaction> VansSceneMaterialBuilder::PrepareRendererMaterialBindings(
+    VansScene& scene, std::string entityGuid,
+    Vans::VansSceneModelMaterialBindings before, Vans::VansSceneModelMaterialBindings after)
+{
+    const auto supported = [&](const auto& materials)
+    {
+        return FindStandardPbrMaterial(scene, materials.material) &&
+            std::all_of(materials.submeshMaterialOverrides.begin(), materials.submeshMaterialOverrides.end(),
+                [&](const auto& slot) { return FindStandardPbrMaterial(scene, slot.second); });
+    };
+    if (!supported(before) || !supported(after))
+        return {};
+    return std::make_unique<BindlessRendererMaterialCommit>(scene, std::move(entityGuid),
+        std::move(before), std::move(after));
+}
+
+std::unique_ptr<IVansRenderThreadTransaction> VansSceneMaterialBuilder::PreparePbrTextureBindings(
+    VansScene& scene, const std::string& materialGuid,
+    const Vans::VansSceneMaterialConfig& before, const Vans::VansSceneMaterialConfig& after,
+    std::unordered_set<std::string>& textureGuids)
+{
+    auto oldGuids = ReadPbrTextureGuids(before);
+    auto newGuids = ReadPbrTextureGuids(after);
+    if (oldGuids == newGuids)
+        return {};
+    for (std::size_t i = 0; i < newGuids.size(); ++i)
+        if (newGuids[i] != oldGuids[i] && !newGuids[i].empty())
+            textureGuids.insert(newGuids[i]);
+    return std::make_unique<PbrTextureBindingCommit>(scene, materialGuid,
+        std::move(oldGuids), std::move(newGuids));
+}
+
+namespace
+{
+void ReadMaterialShaderOverrides(VansMaterial& material, const Vans::VansSceneMaterialConfig& sceneMaterial)
+{
+    if (const Vans::VansSerializedValue* shaderOverride = FindDirectMaterialField(sceneMaterial, "shader"))
+    {
+        if (shaderOverride->kind == Vans::VansSerializedValue::Kind::String)
+        {
+            if (material.m_MaterialType == VansMaterialType::VAN_CUSTOM_SHADER)
+            {
+                material.m_PassShaderOverrides["*"] = shaderOverride->stringValue;
+            }
+            else
+            {
+                VANS_LOG_WARN("[LoadMaterials] Material '" << material.m_AssetName
+                    << "' ignored string shader override on non-custom material. Use shaderPasses for explicit pass overrides.");
+            }
+        }
+        else if (shaderOverride->kind == Vans::VansSerializedValue::Kind::Object)
+        {
+            for (const auto& [passName, shaderName] : shaderOverride->objectFields)
+            {
+                if (shaderName.kind == Vans::VansSerializedValue::Kind::String)
+                    material.m_PassShaderOverrides[passName] = shaderName.stringValue;
+            }
+        }
+    }
+
+    if (const Vans::VansSerializedValue* shaderPasses = FindDirectMaterialField(sceneMaterial, "shaderPasses");
+		shaderPasses && shaderPasses->kind == Vans::VansSerializedValue::Kind::Object)
+    {
+        for (const auto& [passName, shaderName] : shaderPasses->objectFields)
+        {
+            if (shaderName.kind == Vans::VansSerializedValue::Kind::String)
+                material.m_PassShaderOverrides[passName] = shaderName.stringValue;
+        }
+    }
+}
+
+void PopulatePbrAlphaShaderOverrides(VansMaterial& material)
+{
+    for (const auto& [pass, shader] : PbrAlphaPassShaders)
+        if (material.HasPass(pass))
+            material.m_PassShaderOverrides.try_emplace(pass, shader);
+}
+}
+
+bool VansSceneMaterialBuilder::ApplyShaderBindings(VansScene& scene, const std::string& guid,
+    const Vans::VansSceneMaterialConfig& before, const Vans::VansSceneMaterialConfig& after, std::string& error)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    auto* material = static_cast<VansMaterial*>(scene.FindMaterialAsset(guid));
+    if (!material || material->m_MaterialType != ParseMaterialType(ReadDirectStringField(after, "type"), guid))
+    {
+        error = "Runtime material layout changed: " + guid;
+        return false;
+    }
+    for (const char* field : {"customParameters", "customTextures"})
+    {
+        const auto* oldValue = FindDirectMaterialField(before, field);
+        const auto* newValue = FindDirectMaterialField(after, field);
+        if (bool(oldValue) != bool(newValue) || (oldValue && !Vans::SerializedValuesEqual(*oldValue, *newValue)))
+        {
+            error = "Shader change requires rebuilding material slots: " + guid;
+            return false;
+        }
+    }
+    if (material->m_MaterialType != VAN_CUSTOM_SHADER && FindDirectMaterialField(after, "shader"))
+    {
+        error = "Non-custom materials require explicit shaderPasses bindings";
+        return false;
+    }
+    VansMaterial candidate;
+    candidate.SetName(guid);
+    candidate.m_MaterialType = material->m_MaterialType;
+    PopulateMaterialPassShaders(scene, &candidate, candidate.m_MaterialType);
+    ReadMaterialShaderOverrides(candidate, after);
+    if (const auto* pbr = dynamic_cast<const VansPBRMaterial*>(material); pbr && pbr->m_AlphaTestEnabled)
+        PopulatePbrAlphaShaderOverrides(candidate);
+    for (const auto& [pass, shader] : candidate.m_PassShaderOverrides)
+    {
+        if (!VansShaderManager::Get().FindGraphicsShader(shader))
+        {
+            error = "Material shader is not available: " + shader;
+            return false;
+        }
+    }
+    ApplyMaterialShaderOverrides(scene, &candidate);
+    if (candidate.m_PassShaders.size() != material->m_PassShaders.size() ||
+        candidate.m_CustomShaderDepthWrite != material->m_CustomShaderDepthWrite)
+    {
+        error = "Shader change requires rebuilding material render routes: " + guid;
+        return false;
+    }
+    for (const auto& [pass, shader] : candidate.m_PassShaders)
+    {
+        auto* current = material->GetPassShader(pass);
+        if (!current || !shader)
+        {
+            error = "Shader change requires rebuilding material pass '" + pass + "'";
+            return false;
+        }
+        if (current != shader && !shader->CanReplaceMaterialPass(*current, error))
+        {
+            error = "Material pass '" + pass + "': " + error;
+            return false;
+        }
+    }
+    material->m_PassShaders.swap(candidate.m_PassShaders);
+    material->m_PassShaderOverrides.swap(candidate.m_PassShaderOverrides);
+    VANS_LOG("[MaterialLiveEdit] Committed material shader bindings material=" << guid);
+    return true;
+}
+
 bool VansSceneMaterialBuilder::PopulateMaterial(
     VansScene& scene,
     VansMaterial* material,
@@ -437,53 +743,20 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
     if (matType == VansMaterialType::VAN_CUSTOM_SHADER)
         PopulateCustomMaterialData(scene, material, sceneMaterial);
 
-    if (const Vans::VansSerializedValue* shaderOverride = FindDirectMaterialField(sceneMaterial, "shader"))
-    {
-        if (shaderOverride->kind == Vans::VansSerializedValue::Kind::String)
-        {
-            if (matType == VansMaterialType::VAN_CUSTOM_SHADER)
-            {
-                material->m_PassShaderOverrides["*"] = shaderOverride->stringValue;
-            }
-            else
-            {
-                VANS_LOG_WARN("[LoadMaterials] Material '" << material->m_AssetName
-                    << "' ignored string shader override on non-custom material. Use shaderPasses for explicit pass overrides.");
-            }
-        }
-        else if (shaderOverride->kind == Vans::VansSerializedValue::Kind::Object)
-        {
-            for (const auto& [passName, shaderName] : shaderOverride->objectFields)
-            {
-                if (shaderName.kind == Vans::VansSerializedValue::Kind::String)
-                    material->m_PassShaderOverrides[passName] = shaderName.stringValue;
-            }
-        }
-    }
-
-    if (const Vans::VansSerializedValue* shaderPasses = FindDirectMaterialField(sceneMaterial, "shaderPasses");
-		shaderPasses && shaderPasses->kind == Vans::VansSerializedValue::Kind::Object)
-    {
-        for (const auto& [passName, shaderName] : shaderPasses->objectFields)
-        {
-            if (shaderName.kind == Vans::VansSerializedValue::Kind::String)
-                material->m_PassShaderOverrides[passName] = shaderName.stringValue;
-        }
-    }
+    ReadMaterialShaderOverrides(*material, sceneMaterial);
 
     switch (matType)
     {
     case VansMaterialType::VAN_PBR:
     {
         auto* pbr = static_cast<VansPBRMaterial*>(material);
-        pbr->m_BaseColorTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "basecolor_texture", "defaultAlbedo");
-        pbr->m_NormalTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        pbr->m_MetalTexture = ResolveMaterialTexture(scene, sceneMaterial, "metallic_texture");
-        if (pbr->m_MetalTexture == nullptr)
-            pbr->m_MetalTexture = ResolveMaterialTexture(scene, sceneMaterial, "metal_texture");
-        pbr->m_MetalTexture = scene.ResolveTextureAssetOrDefault(pbr->m_MetalTexture, "defaultMetal");
-        pbr->m_RoughnessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultRoughness");
-        pbr->m_AoTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "ao_texture", "defaultAo");
+        for (const auto& slot : PbrTextureSlots)
+        {
+            auto* texture = ResolveMaterialTexture(scene, sceneMaterial, slot.field, true);
+            if (!texture && slot.alternateField)
+                texture = ResolveMaterialTexture(scene, sceneMaterial, slot.alternateField, true);
+            pbr->*slot.member = scene.ResolveTextureAssetOrDefault(texture, slot.fallback);
+        }
         glm::vec3 pbrColor = ReadMaterialVec3Field(sceneMaterial, "color", glm::vec3(1.0f));
         pbrColor = ReadMaterialVec3Field(sceneMaterial, "basecolor", pbrColor);
         pbrColor = ReadMaterialVec3Field(sceneMaterial, "baseColor", pbrColor);
@@ -495,21 +768,7 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
         pbr->m_AlphaCutoff = std::clamp(ReadMaterialFloatField(sceneMaterial, "alphaCutoff", 0.5f), 0.0f, 1.0f);
         pbr->m_BasePBRParam.padding = pbr->m_AlphaTestEnabled ? pbr->m_AlphaCutoff : 0.0f;
         if (pbr->m_AlphaTestEnabled)
-        {
-            const auto bindAlphaTestShader = [&](const char* passName, const char* shaderName)
-            {
-                if (pbr->HasPass(passName) &&
-                    pbr->m_PassShaderOverrides.find(passName) == pbr->m_PassShaderOverrides.end())
-                {
-                    pbr->m_PassShaderOverrides[passName] = shaderName;
-                }
-            };
-
-            // 仅显式启用 Alpha Test 的材质使用独立变体；其他材质保持原 Shader 和零额外开销。
-            bindAlphaTestShader(VansPass::GBUFFER, "UnlitAlphaTest");
-            bindAlphaTestShader(VansPass::SHADOW, "ShadowAlphaTest");
-            bindAlphaTestShader(VansPass::PUNCTUAL_SHADOW, "PunctualShadowAlphaTest");
-        }
+            PopulatePbrAlphaShaderOverrides(*pbr);
         if (const Vans::VansSerializedValue* leaf = FindDirectMaterialField(sceneMaterial, "leaf");
             leaf)
         {

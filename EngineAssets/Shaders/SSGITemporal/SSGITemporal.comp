@@ -22,6 +22,7 @@ layout(set = 1, binding = 11, rgba32f) writeonly uniform image2D outputSurface;
 
 const int TILE_SIZE = 10;
 shared vec4 tileGI[100];
+shared vec2 tileLighting[100];
 shared vec4 tilePosition[100];
 shared vec4 tileNormalMaterial[100];
 shared vec4 tileGISurface[100];
@@ -44,25 +45,34 @@ void main()
         ivec2 coord = clamp(groupBase + ivec2(i % TILE_SIZE, i / TILE_SIZE) - 1, ivec2(0), size - 1);
         ivec2 rawCoord = min(coord / rawStep, rawSize - 1);
         ivec2 representative = min(rawCoord * rawStep + sampleOffset, size - 1);
-        tileGI[i] = imageLoad(inputCurrentGI, rawCoord);
+        vec4 raw = imageLoad(inputCurrentGI, rawCoord);
+        // NaN/Inf 不属于可用辐亮度。必须在解包和加权之前剔除，乘零也会传播 NaN。
+        vec3 signal = vec3(0.0);
+        if (SSGI_IsFinite(raw)) signal = SSGI_DecodeReconstructionSignal(raw.a);
+        else raw = vec4(0.0);
+        tileGI[i] = vec4(raw.rgb, signal.z);
+        tileLighting[i] = signal.xy;
         tilePosition[i] = texelFetch(inputPosition, coord, 0);
         tileNormalMaterial[i] = vec4(texelFetch(inputNormal, coord, 0).xyz, texelFetch(inputMaterial, coord, 0).z);
-        tileGISurface[i] = texelFetch(inputPosition, representative, 0);
-        tileGINormalMaterial[i] = vec4(texelFetch(inputNormal, representative, 0).xyz,
-            texelFetch(inputMaterial, representative, 0).z);
+        tileGISurface[i] = reducedInput ? texelFetch(inputPosition, representative, 0) : tilePosition[i];
+        tileGINormalMaterial[i] = reducedInput ? vec4(texelFetch(inputNormal, representative, 0).xyz,
+            texelFetch(inputMaterial, representative, 0).z) : tileNormalMaterial[i];
     }
     barrier();
     if (any(greaterThanEqual(id, size))) return;
     int center = (localCoord.y + 1) * TILE_SIZE + localCoord.x + 1;
     vec4 position = tilePosition[center];
-    if (position.w <= 0.0 || position.w >= FarPlane)
+    vec3 rawNormal = tileNormalMaterial[center].xyz;
+    float normalLengthSquared = dot(rawNormal, rawNormal);
+    if (position.w <= 0.0 || position.w >= FarPlane || !SSGI_IsFinite(position) ||
+        !(normalLengthSquared > 1e-12) || isinf(normalLengthSquared))
     {
         imageStore(outputAccumulatedGI, id, vec4(0.0));
         imageStore(outputMoments, id, vec4(0.0));
         imageStore(outputSurface, id, vec4(0.0));
         return;
     }
-    vec3 normal = normalize(tileNormalMaterial[center].xyz);
+    vec3 normal = rawNormal * inversesqrt(normalLengthSquared);
     float material = tileNormalMaterial[center].w;
     vec3 dx = SSGI_SurfaceDerivative(position, tilePosition[center - 1], tilePosition[center + 1],
         normal, tileNormalMaterial[center - 1].xyz, tileNormalMaterial[center + 1].xyz);
@@ -72,7 +82,7 @@ void main()
     float footprint = max(length(dx), length(dy));
     float tolerance = SSGI_PlaneTolerance(position);
     vec3 mean = vec3(0.0);
-    float totalWeight = 0.0;
+    float surfaceWeight = 0.0, sampleWeight = 0.0;
     vec2 currentSignal = vec2(0.0);
     for (int y = -1; y <= 1; ++y)
     for (int x = -1; x <= 1; ++x)
@@ -80,16 +90,22 @@ void main()
         int tap = center + y * TILE_SIZE + x;
         vec4 source = tileGISurface[tap];
         vec4 sourceNormalMaterial = tileGINormalMaterial[tap];
-        if (source.w <= 0.0 || abs(round(material) - round(sourceNormalMaterial.w)) > 0.25) continue;
+        if (source.w <= 0.0 || source.w >= FarPlane ||
+            abs(round(material) - round(sourceNormalMaterial.w)) > 0.25) continue;
         float normalDot = dot(normal, normalize(sourceNormalMaterial.xyz));
         if (reducedInput && normalDot < 0.82) continue;
         float weight = SSGI_PlaneWeight(source.xyz - position.xyz, geometricNormal, tolerance);
         weight *= pow(max(normalDot, 0.0), 8.0);
+        if (!(weight > 0.0)) continue;
+        surfaceWeight += weight;
+        weight *= tileGI[tap].a;
         mean += tileGI[tap].rgb * weight;
-        totalWeight += weight;
-        if (reducedInput) currentSignal += SSGI_DecodeLightingSignal(tileGI[tap].a, false) * weight;
+        sampleWeight += weight;
+        if (reducedInput) currentSignal += tileLighting[tap] * weight;
     }
-    mean /= max(totalWeight, 1e-5);
+    mean /= max(sampleWeight, 1e-5);
+    float availability = sampleWeight / max(surfaceWeight, 1e-5);
+    vec2 lightingSignal = reducedInput ? currentSignal / max(sampleWeight, 1e-5) : tileLighting[center];
     vec2 uv = (vec2(id) + 0.5) / vec2(size);
     vec2 motion = texelFetch(inputMotionVector, id, 0).xy;
     vec2 previousUV = uv - motion + historyFrameParams.yz;
@@ -99,7 +115,7 @@ void main()
     vec2 fraction = fract(historyPixel);
     vec3 historyColor = vec3(0.0);
     vec2 historyMoments = vec2(0.0);
-    float historyLength = 0.0, historyWeight = 0.0;
+    float historyLength = 0.0, historyWeight = 0.0, holdAge = 0.0;
     if (historyFrameParams.x >= 0.5 && previousClip.w > 0.0 &&
         all(greaterThanEqual(previousUV, vec2(0.0))) && all(lessThan(previousUV, vec2(1.0))))
     {
@@ -114,10 +130,14 @@ void main()
             vec2 bilinear = mix(1.0 - fraction, fraction, vec2(x, y));
             float weight = bilinear.x * bilinear.y;
             vec4 history = texelFetch(inputHistoryGI, coord, 0);
+            vec2 moments = texelFetch(inputHistoryMoments, coord, 0).xy;
+            if (weight <= 0.0 || !SSGI_IsFinite(history) || !SSGI_IsFinite(vec4(moments, 0, 0))) continue;
+            vec2 historyStatus = SSGI_DecodeHistory(history.a);
+            if (historyStatus.x < 1.0) continue;
             historyColor += history.rgb * weight;
-            // Alpha 只表示历史帧数，与当前 confidence 无关。
-            historyLength += round(clamp(history.a * 255.0, 0.0, 255.0)) * weight;
-            historyMoments += texelFetch(inputHistoryMoments, coord, 0).xy * weight;
+            historyLength += historyStatus.x * weight;
+            holdAge = max(holdAge, historyStatus.y);
+            historyMoments += moments * weight;
             historyWeight += weight;
         }
     }
@@ -128,27 +148,38 @@ void main()
         historyLength /= historyWeight;
         historyMoments /= historyWeight;
     }
-    if (totalWeight <= 1e-5)
+    bool lightChanged = SSGI_LightingResponseAt(position.xyz);
+    // 几何历史也供屏幕命中重投影使用，光照缺测不能撤销已确认的接收面。
+    vec4 surface = surfaceWeight > 1e-5 || valid ? SSGI_EncodeSurface(position.xyz, normal, material) : vec4(0.0);
+    imageStore(outputSurface, id, surface);
+    if (availability < 0.5)
     {
-        // An uncovered thin/disoccluded pixel is not a measured black surface.
-        // Matching submitted history may bridge the missing sample; otherwise
-        // keep the surface invalid until its representative phase is rendered.
-        imageStore(outputAccumulatedGI, id, valid ? vec4(historyColor, historyLength / 255.0) : vec4(0.0));
-        imageStore(outputMoments, id, valid ? vec4(historyMoments, 0.0, 0.0) : vec4(0.0));
-        imageStore(outputSurface, id, valid ? SSGI_EncodeSurface(position.xyz, normal, material) : vec4(0.0));
+        // 有界沿用同一表面的有效照明。低覆盖当前值只供本帧空间滤波。
+        if (valid && !lightChanged && lightingSignal.y == 0.0 && holdAge < SSGI_HISTORY_HOLD_FRAMES)
+        {
+            imageStore(outputAccumulatedGI, id, vec4(historyColor, SSGI_EncodeHeldHistory(historyLength, holdAge + 1.0)));
+            imageStore(outputMoments, id, vec4(historyMoments, 0.0, 0.0));
+        }
+        else
+        {
+            imageStore(outputAccumulatedGI, id,
+                sampleWeight > 1e-5 ? vec4(mean, SSGI_PROVISIONAL_LIGHTING) : vec4(0.0));
+            imageStore(outputMoments, id, vec4(0.0));
+        }
         return;
     }
-    vec2 lightingSignal = reducedInput ? currentSignal / totalWeight : SSGI_DecodeLightingSignal(tileGI[center].a, false);
     float confidence = lightingSignal.x;
     float motionPenalty = clamp(length(motion * historyScreenSize.xy) / 8.0, 0.0, 1.0);
     float blend = valid ? max(1.0 / (historyLength + 1.0),
         mix(0.06, 0.04, confidence) + motionPenalty * 0.06) : 1.0;
-    if (valid && SSGI_LightingResponseAt(position.xyz))
+    if (valid) blend *= smoothstep(0.25, 1.0, availability);
+    if (valid && lightChanged)
         blend = max(blend, lightingMinimum.w);
     // 补测只加速真实贡献变化；不改变表面历史有效性，也不清零积累年龄。
     if (valid) blend = max(blend, lightingSignal.y);
     // Moments 来自尚未时域积累的输入，避免对降噪输出再估计一次方差。
-    float luminance = min(Luminance(max(tileGI[center].rgb, vec3(0.0))), 255.0);
+    vec3 momentSample = tileGI[center].a >= 0.5 ? tileGI[center].rgb : mean;
+    float luminance = min(Luminance(max(momentSample, vec3(0.0))), 255.0);
     vec2 moments = vec2(luminance, luminance * luminance);
     if (valid) moments = mix(historyMoments, moments, blend);
     // Raw 来自低采样缓存，同一亮块的邻域不是独立样本。按当前邻域裁剪
@@ -158,5 +189,4 @@ void main()
     float newLength = valid ? min(historyLength + 1.0, 255.0) : 1.0;
     imageStore(outputAccumulatedGI, id, vec4(accumulated, newLength / 255.0));
     imageStore(outputMoments, id, vec4(moments.x, max(moments.y, moments.x * moments.x), 0.0, 0.0));
-    imageStore(outputSurface, id, SSGI_EncodeSurface(position.xyz, normal, material));
 }

@@ -8,12 +8,13 @@ namespace Vans::ModelLodBuild
 {
 std::string EncodeGlb(const std::vector<Vertex>& vertices,const std::vector<uint32_t>& indices,
     const std::vector<VansVegetationWindBone>& windBones,float maximumDisplacement,
-    const std::vector<SubmeshRange>& sourceMeshes)
+    const std::vector<SubmeshRange>& sourceMeshes,SkinLayout skin)
 {
     using Json=nlohmann::json;
     struct GeometryVertex {glm::vec3 position,normal;glm::vec2 uv;};
     std::vector<GeometryVertex> encoded;encoded.reserve(vertices.size());
-    for(const auto& vertex:vertices)encoded.push_back({vertex.position,vertex.normal,vertex.uv});
+    for(const auto& vertex:vertices)
+        encoded.push_back({vertex.position,vertex.normal,skin.boneCount?glm::vec2(vertex.uv.x,1.f-vertex.uv.y):vertex.uv});
     const auto meshes=sourceMeshes.empty()?std::vector<SubmeshRange>{{0,uint32_t(vertices.size()),0,uint32_t(indices.size())}}:sourceMeshes;
     auto localIndices=indices;
     for(const auto& mesh:meshes) {
@@ -36,18 +37,44 @@ std::string EncodeGlb(const std::vector<Vertex>& vertices,const std::vector<uint
         const auto view=root["bufferViews"].size();root["bufferViews"].push_back({{"buffer",0},{"byteOffset",bin.size()},{"byteLength",bytes}});
         bin.append(static_cast<const char*>(data),bytes);return view;
     };
-    size_t windIdsView=0;
+    size_t vertexIdsView=0,tangentView=0;
     if(!windBones.empty()) {
         const auto boneView=appendView(windBones.data(),windBones.size()*sizeof(VansVegetationWindBone));
         std::vector<VansVegetationWindVertex> wind;std::vector<glm::vec2> ids;
         wind.reserve(vertices.size());ids.reserve(vertices.size());
         for(const auto& vertex:vertices){ids.emplace_back(float(wind.size()),0);wind.push_back(vertex.wind);}
         const auto vertexView=appendView(wind.data(),wind.size()*sizeof(VansVegetationWindVertex));
-        windIdsView=appendView(ids.data(),ids.size()*sizeof(glm::vec2));
+        vertexIdsView=appendView(ids.data(),ids.size()*sizeof(glm::vec2));
         root["extensionsUsed"]={"FOREST_vegetation_wind"};
         root["extensions"]["FOREST_vegetation_wind"]={{"boneBufferView",boneView},{"boneCount",windBones.size()},
             {"boneStride",sizeof(VansVegetationWindBone)},{"vertexBufferView",vertexView},{"vertexCount",wind.size()},
             {"vertexStride",sizeof(VansVegetationWindVertex)},{"maximumDisplacement",maximumDisplacement}};
+    }
+    if (skin.boneCount)
+    {
+        if (!windBones.empty() || vertices.size()>16000000)
+            throw std::runtime_error("Invalid skeletal LOD vertex stream.");
+        std::vector<VansGraphics::VertexBoneData> weights;
+        std::vector<glm::vec2> ids;
+        std::vector<glm::vec4> tangents;
+        weights.reserve(vertices.size());ids.reserve(vertices.size());
+        if (skin.tangents) tangents.reserve(vertices.size());
+        for (const auto& vertex:vertices)
+        {
+            ids.emplace_back(float(weights.size()),0);
+            weights.push_back(vertex.skin);
+            if (skin.tangents) tangents.emplace_back(glm::vec3(vertex.tangent),-vertex.tangent.w);
+        }
+        const auto weightView=appendView(weights.data(),weights.size()*sizeof(weights.front()));
+        vertexIdsView=appendView(ids.data(),ids.size()*sizeof(ids.front()));
+        if (skin.tangents) tangentView=appendView(tangents.data(),tangents.size()*sizeof(tangents.front()));
+        Json sections=Json::array();
+        for (const auto& mesh:meshes)
+            sections.push_back({{"firstVertex",mesh.firstVertex},{"sourceSection",mesh.sourceSection}});
+        root["extensionsUsed"]={"FOREST_skeletal_lod"};
+        root["extensions"]["FOREST_skeletal_lod"]={{"paletteSignature",skin.paletteSignature},
+            {"boneCount",skin.boneCount},{"vertexBufferView",weightView},{"vertexCount",weights.size()},
+            {"vertexStride",sizeof(weights.front())},{"sections",std::move(sections)}};
     }
     for(const auto& mesh:meshes) {
         const auto first=accessors.size();
@@ -62,10 +89,16 @@ std::string EncodeGlb(const std::vector<Vertex>& vertices,const std::vector<uint
         accessors.push_back({{"bufferView",1},{"byteOffset",size_t(mesh.firstIndex)*sizeof(uint32_t)},
             {"componentType",5125},{"count",mesh.indexCount},{"type","SCALAR"}});
         Json primitive={{"attributes",{{"POSITION",first},{"NORMAL",first+1},{"TEXCOORD_0",first+2}}},{"indices",indexAccessor}};
-        if(!windBones.empty()) {
+        if(!windBones.empty() || skin.boneCount) {
             primitive["attributes"]["TEXCOORD_1"]=accessors.size();
-            accessors.push_back({{"bufferView",windIdsView},{"byteOffset",size_t(mesh.firstVertex)*sizeof(glm::vec2)},
+            accessors.push_back({{"bufferView",vertexIdsView},{"byteOffset",size_t(mesh.firstVertex)*sizeof(glm::vec2)},
                 {"componentType",5126},{"count",mesh.vertexCount},{"type","VEC2"}});
+        }
+        if (skin.tangents)
+        {
+            primitive["attributes"]["TANGENT"]=accessors.size();
+            accessors.push_back({{"bufferView",tangentView},{"byteOffset",size_t(mesh.firstVertex)*sizeof(glm::vec4)},
+                {"componentType",5126},{"count",mesh.vertexCount},{"type","VEC4"}});
         }
         root["meshes"][0]["primitives"].push_back(std::move(primitive));
     }

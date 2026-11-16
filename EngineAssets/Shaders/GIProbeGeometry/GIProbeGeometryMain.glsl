@@ -71,7 +71,12 @@ void main()
     uvec4 work=giProbeWork.entries[activeIndex].scheduling;
     uint physical=GI_AtlasPhysicalProbe(region,work.x);
     if(physical==0xffffffffu)return;
-    GIProbeState state=states[nonuniformEXT(region)].values[work.x];
+    GIProbeState state=states[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,work.x)];
+    if(!GI_ProbeUpdateEligible(region,work.x,state.relocationAndConfidence.xyz))
+    {
+        if(lane==0u)giProbeWork.entries[activeIndex].scheduling.w|=GI_WORK_DEFERRED;
+        return;
+    }
     ivec3 counts=ivec3(giDispatch.dispatchParams.xyz);
     vec3 minimum=giDispatch.regionParams.xyz-vec3(counts)*giDispatch.gridParams.xyz*.5;
     vec3 basePosition=GI_LayoutProbePosition(region,work.x,counts,minimum,giDispatch.gridParams.xyz);

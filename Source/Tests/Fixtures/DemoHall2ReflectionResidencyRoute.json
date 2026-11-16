@@ -1,0 +1,18 @@
+{
+  "warmupCycles": 1,
+  "keys": [
+    {"seconds": 0.0, "position": [519.759, 28.45, 124.183], "rotation": [-2, 90, 0]},
+    {"seconds": 8.0, "position": [519.759, 28.45, 124.183], "rotation": [-2, 90, 0]},
+    {"seconds": 12.0, "position": [525.58, 28.31, 120.2], "rotation": [-2, -90, 0]},
+    {"seconds": 17.0, "position": [525.58, 28.31, 115.5], "rotation": [-2, -90, 0]},
+    {"seconds": 20.0, "position": [525.58, 28.31, 115.5], "rotation": [-2, 90, 0]},
+    {"seconds": 20.25, "position": [840, 150, 455], "rotation": [0, 90, 0]},
+    {"seconds": 31.0, "position": [840, 150, 455], "rotation": [0, 90, 0]},
+    {"seconds": 31.25, "position": [859, 24.155, 137.5], "rotation": [-2, 90, 0]},
+    {"seconds": 42.0, "position": [859, 24.155, 137.5], "rotation": [-2, 90, 0]},
+    {"seconds": 42.25, "position": [276, 31.45, 83], "rotation": [-2, 90, 0]},
+    {"seconds": 52.0, "position": [276, 31.45, 83], "rotation": [-2, 90, 0]},
+    {"seconds": 52.25, "position": [519.759, 28.45, 124.183], "rotation": [-2, 90, 0]},
+    {"seconds": 65.0, "position": [519.759, 28.45, 124.183], "rotation": [-2, 90, 0]}
+  ]
+}

@@ -2,6 +2,7 @@
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "EditorScenePreviewFixture.h"
 #include "../EngineCore/RenderCore/VansSceneCloth.h"
+#include "../EngineCore/RenderCore/GeometryCore/VansSceneGeometrySnapshot.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
 #include "../EngineCore/Util/VansProfiler.h"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <map>
 
 namespace
 {
@@ -104,10 +106,12 @@ class CaptureFrame final : public IVansRenderThreadTransaction
     {
         const auto info = image.GetImageCreateInfo();
         const bool depth=info.format==VK_FORMAT_D32_SFLOAT;
-        const unsigned components=depth || info.format==VK_FORMAT_R16_SFLOAT?1u:
+        const bool integer=info.format==VK_FORMAT_R32_UINT;
+        const bool scalar=info.format==VK_FORMAT_R32_SFLOAT || info.format==VK_FORMAT_R16_SFLOAT;
+        const unsigned components=integer || depth || scalar?1u:
             info.format==VK_FORMAT_R16G16_SFLOAT || info.format==VK_FORMAT_R32G32_SFLOAT?2u:4u;
         const bool half=info.format==VK_FORMAT_R16G16B16A16_SFLOAT || info.format==VK_FORMAT_R16G16_SFLOAT || info.format==VK_FORMAT_R16_SFLOAT;
-        Check(depth || half || info.format == VK_FORMAT_R32G32B32A32_SFLOAT || info.format == VK_FORMAT_R32G32_SFLOAT,
+        Check(integer || depth || scalar || half || info.format == VK_FORMAT_R32G32B32A32_SFLOAT || info.format == VK_FORMAT_R32G32_SFLOAT,
             "Unsupported GI capture image format");
         const size_t pixels = size_t(info.extent.width) * info.extent.height * info.arrayLayers;
         const size_t bytes = pixels * components * (half ? 2u : 4u);
@@ -143,7 +147,7 @@ class CaptureFrame final : public IVansRenderThreadTransaction
         readback.buffer.InvalidateMappedRange(0, bytes);
         WriteBytes(output / (std::string(name) + ".bin"), readback.buffer.GetMappedPtr(), bytes);
         metadata["images"][name] = {{"width", info.extent.width}, {"height", info.extent.height}, {"layers",info.arrayLayers},
-            {"dtype", half ? "float16" : "float32"}, {"components", components}, {"bytes", bytes},
+            {"dtype", integer?"uint32":half ? "float16" : "float32"}, {"components", components}, {"bytes", bytes},
             {"nativeImage", uint64_t(image.GetImage())}};
         if (std::string(name) == "display")
         {
@@ -289,8 +293,13 @@ public:
         capture("previousSurface", current == 0 ? VansVKSSGI::TextureSurfaceHistoryB : VansVKSSGI::TextureSurfaceHistoryA);
         capture("raw", VansVKSSGI::TextureResult);
         capture("filtered", VansVKSSGI::TextureFilterResult);
-        capture("cacheRadiance", VansVKSSGI::TextureProbeCacheRadiance);
+        capture(manager->m_SSGI.partitioned?"guideLuminance":"cacheRadiance",manager->m_SSGI.ProbeHistoryTexture(current));
         capture("cacheSurface", VansVKSSGI::TextureProbeCacheSurface);
+        if(manager->m_SSGI.partitioned)
+        {
+            capture("partitionRadiance",VansVKSSGI::TexturePartitionRadiance);
+            capture("partitionLeaves",VansVKSSGI::TexturePartitionLeaves);
+        }
         auto* passes = VansRenderPassManager::GetInstance();
         const auto target = device.GetCurrentGBufferTargetSlot();
         Image(device, "motion", passes->GetMotionVector(target));
@@ -303,6 +312,7 @@ public:
         WriteBytes(output / "camera.bin", camera.GetMappedPtr(), sizeof(VansCameraDataGPU));
         auto& parameters = manager->m_SSGI.temporalParams.at(device.GetFrameResourceSlot());
         Check(parameters.PersistentMap(), "SSGI parameters not readable");
+        parameters.InvalidateMappedRange(0,sizeof(VansSSGIHistoryParameters));
         WriteBytes(output / "historyParameters.bin", parameters.GetMappedPtr(), sizeof(VansSSGIHistoryParameters));
         metadata["temporalIndex"] = current;
         std::ofstream(output / "capture.json") << metadata.dump(2) << '\n';
@@ -348,7 +358,12 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 frameSource.fixedDelta=delta;
             }
             VansTests::ScenePreviewFixture fixture(*device,&frameSource);frameSource.scene=&fixture.scene;
-            fixture.Load(projectRoot, config.value("scene", std::string{}), config.value("projectRendering", true));
+            fixture.Load(projectRoot, config.value("scene", std::string{}), config.value("projectRendering", true),
+                config.value("play",false)?Vans::EditorAPI::RuntimeSceneLoadMode::Runtime:Vans::EditorAPI::RuntimeSceneLoadMode::Editor,
+                config.value("giOverride",Json(nullptr)));
+            if(config.value("requireDirectionalWork",false))
+                Check(fixture.scene.GetMaterialManager()->m_SSGI.directional,
+                    "Scene initialization did not select directional SSGI resources");
             if(config.value("clothPreview",false))
             {
                 std::size_t count=0;std::string error;
@@ -373,11 +388,18 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 gi.probeOnlyDeferredExposure=config.value("probeOnlyDeferredExposure",1.0f);
                 Check(fixture.api.ApplyGISettings(gi),"GI probe-only diagnostic settings failed");
             }
+            if(config.value("fullAngularWorldFallbackReference",false)||config.value("fullAngularScreenReference",false))
+            {
+                auto gi=fixture.api.GetGISettings();gi.fullAngularWorldFallbackReference=config.value("fullAngularWorldFallbackReference",false);
+                gi.fullAngularScreenReference=config.value("fullAngularScreenReference",false);
+                Check(fixture.api.ApplyGISettings(gi),"GI full-angular reference diagnostic failed");
+            }
             fixture.renderer.InitializeGpuProfiler();
             const auto settings = fixture.api.GetUpscalerSettings();
             result["rendering"] = {{"backend", unsigned(settings.effectiveBackend)}, {"quality", unsigned(settings.effectiveQuality)},
                 {"renderWidth", settings.renderWidth}, {"renderHeight", settings.renderHeight},
-                {"outputWidth", settings.outputWidth}, {"outputHeight", settings.outputHeight}, {"fallback", settings.fallbackMessage}};
+                {"outputWidth", settings.outputWidth}, {"outputHeight", settings.outputHeight}, {"fallback", settings.fallbackMessage},
+                {"configuredFramesInFlight",device->GetConfiguredFramesInFlight()}};
             fixture.camera.DetachTransformPreservingPose();
             auto base = fixture.camera.CaptureView();
             if (config.contains("position")) base.pose.position = Vector(config["position"]);
@@ -388,6 +410,50 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
             result["basePosition"] = {base.pose.position.x, base.pose.position.y, base.pose.position.z};
             result["baseRotation"] = {base.pose.rotationDegrees.x, base.pose.rotationDegrees.y, base.pose.rotationDegrees.z};
             result["baseLens"]={{"fieldOfViewDegrees",base.lens.fieldOfView},{"nearClip",base.lens.nearClip},{"farClip",base.lens.farClip}};
+            if(config.value("inspectRouteGeometry",false))
+            {
+                // 离线检查原生快照中的静态遮挡；只提供路线候选，不冒充角色碰撞或导航验收。
+                device->WaitForDevice();VansSceneGeometrySnapshot geometry;std::string error;
+                Check(VansSceneGeometrySnapshot::Capture(fixture.scene,*device,geometry,error),error);
+                Json inspection={{"scope","Static opaque scene geometry only; not character collision or navigation acceptance"},
+                    {"eyeHeightMeters",1.6},{"bodyHalfWidthMeters",.25},{"gridStepMeters",1.0},
+                    {"triangles",geometry.opaque.GetTriangles().size()},{"rays",Json::array()},
+                    {"ground",Json::array()},{"clearSweptEdges",Json::array()}};
+                std::map<std::pair<int,int>,glm::vec3> clearGround;
+                const auto vector=[](const glm::vec3& value){return Json::array({value.x,value.y,value.z});};
+                for(uint32_t angle=0;angle<72;++angle)
+                {
+                    const float phase=glm::radians(float(angle)*5.f);const glm::vec3 direction(std::cos(phase),0,std::sin(phase));
+                    VansGeometryHit hit;const bool blocked=geometry.opaque.Raycast(base.pose.position,direction,60,hit);
+                    inspection["rays"].push_back({{"angleDegrees",angle*5},{"blocked",blocked},
+                        {"distance",blocked?hit.distance:60.f},{"hit",vector(hit.position)}});
+                }
+                for(int z=-24;z<=24;++z)for(int x=-24;x<=24;++x)
+                {
+                    const glm::vec3 start=base.pose.position+glm::vec3(float(x),0,float(z));VansGeometryHit hit;
+                    if(!geometry.opaque.Raycast(start,glm::vec3(0,-1,0),12,hit) || hit.backface || hit.normal.y<.7f)continue;
+                    const bool clear=!geometry.opaque.IntersectsBox(hit.position+glm::vec3(-.25f,.10f,-.25f),
+                        hit.position+glm::vec3(.25f,1.9f,.25f));
+                    inspection["ground"].push_back({{"grid",Json::array({x,z})},{"position",vector(hit.position)},
+                        {"normal",vector(hit.normal)},{"bodyClear",clear}});
+                    if(clear)clearGround[{x,z}]=hit.position;
+                }
+                for(const auto& from:clearGround)for(const std::pair<int,int> step: {std::pair<int,int>{1,0},{0,1}})
+                {
+                    const std::pair<int,int> target{from.first.first+step.first,from.first.second+step.second};
+                    const auto to=clearGround.find(target);if(to==clearGround.end())continue;
+                    if(std::abs(from.second.y-to->second.y)>.25f)continue;
+                    const glm::vec3 middle=(from.second+to->second)*.5f;VansGeometryHit floor;
+                    if(!geometry.opaque.Raycast(middle+glm::vec3(0,1.6f,0),glm::vec3(0,-1,0),2.0f,floor) ||
+                        floor.backface || floor.normal.y<.7f || std::abs(floor.position.y-middle.y)>.10f)continue;
+                    // 轴向相邻单元的整个 body box 扫掠包围盒必须无静态三角形交叉。
+                    if(geometry.opaque.IntersectsBox(glm::min(from.second,to->second)+glm::vec3(-.25f,.10f,-.25f),
+                        glm::max(from.second,to->second)+glm::vec3(.25f,1.9f,.25f)))continue;
+                    inspection["clearSweptEdges"].push_back(Json::array({Json::array({from.first.first,from.first.second}),
+                        Json::array({target.first,target.second})}));
+                }
+                result["routeGeometry"]=std::move(inspection);
+            }
             const unsigned warmup = config.at("warmupFrames");
             const auto& keys = config.at("keys");
             Check(!keys.empty() && keys.front().at("frame").get<unsigned>() == 0, "Camera keys must start at frame zero");
@@ -515,6 +581,56 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 result["presentedFrames"]=frame+1;
                 if(frame%60==0 || frame+1==frames)
                 {
+                    result["rendering"]["effectiveFramesInFlight"]=device->GetEffectiveFramesInFlight();
+                    if(config.contains("expectedRendering"))
+                        for(const auto& expected:config.at("expectedRendering").items())
+                            Check(result.at("rendering").at(expected.key())==expected.value(),
+                                std::string("Actual rendering differs from fixture: ")+expected.key());
+                    const auto memory=device->GetGIMemorySnapshot();
+                    result["giMemory"].push_back({{"frame",frame},{"activeAllocationBytes",memory.ActiveAllocationBytes()},
+                        {"probeAllocationBytes",memory.probes.ActiveAllocationBytes()},{"sharedAllocationBytes",memory.probes.shared.AllocationBytes()},
+                        {"worldAllocationBytes",memory.probes.world.AllocationBytes()},{"frameScratchAllocationBytes",memory.probes.frameScratch.AllocationBytes()},
+                        {"ssgiAllocationBytes",memory.ssgi.AllocationBytes()},{"receiverAllocationBytes",memory.receiver.AllocationBytes()},
+                        {"skyAllocationBytes",memory.ambientSky.AllocationBytes()},{"retiredAllocationBytes",memory.retiredAllocationBytes}});
+                    const auto completedWork=device->GetGIFrameWork();
+                    const auto& probes=completedWork.probes;
+                    if(probes.available)
+                    {
+                        Json row={{"renderFrame",probes.renderFrameNumber},{"regions",Json::array()}};
+                        for(uint32_t i=0;i<probes.regionCount;++i)
+                        {
+                            const auto& p=probes.regions[i];
+                            row["regions"].push_back({{"fixedWorld",p.fixedWorld},{"logical",p.logicalProbes},
+                                {"capacity",p.physicalProbes},{"requested",p.requestedProbes},{"resident",p.residentProbes},
+                                {"eligible",p.eligibleProbes},{"publishedEligible",p.publishedEligible},
+                                {"missingResidency",p.missingResidency},{"newResidency",p.newResidency},
+                                {"attempted",p.probeUpdates},{"completed",p.completedProbes},{"failed",p.failedProbes},
+                                {"reusedGeometry",p.reusedGeometry},{"lightingDirections",p.lightingDirections},
+                                {"offscreenPublications",p.offscreenPublications},{"maximumEligibleAge",p.maximumEligibleAge},
+                                {"probeSupportPolicyVersion",p.support.x},{"supportEnvelopeViolations",p.support.y},
+                                {"unrequestedPublications",p.support.z},{"primaryOutsideStrictEligibleCount",p.support.w},
+                                {"pressure",{p.residencyPressure.x,p.residencyPressure.y,p.residencyPressure.z,p.residencyPressure.w}},
+                                {"transportRequests",{p.transportRequests.x,p.transportRequests.y,p.transportRequests.z,p.transportRequests.w}},
+                                {"queryFailures",{p.queryFailures.x,p.queryFailures.y,p.queryFailures.z,p.queryFailures.w}}});
+                            if(config.value("requireDirectionalWork",false))
+                                Check(p.fixedWorld && p.completedProbes+p.failedProbes==p.probeUpdates &&
+                                    p.residentProbes<=p.physicalProbes && p.publishedEligible<=p.eligibleProbes &&
+                                    p.eligibleProbes<=p.residentProbes && p.support.x==2u && p.support.y==0u && p.support.z==0u,
+                                    "Inconsistent fixed-world residency/update work or support-policy violation");
+                        }
+                        result["probeWork"].push_back(std::move(row));
+                    }
+                    const auto& work=completedWork.consumers;
+                    const auto& s=work.ssgi;
+                    result["directionalWork"].push_back({{"renderFrame",work.renderFrameNumber},{"available",s.directionalAvailable},
+                        {"directions",s.directionCount},{"rays",s.tracedRays},{"screenHits",s.screenHits},{"worldFallbacks",s.worldFallbacks},
+                        {"unknownDirections",s.unknownDirections},{"anchors",s.validAnchors},{"colorRejects",s.colorHistoryRejects},
+                        {"sourceRejects",s.sourceHistoryRejects},{"surfaceRejects",s.surfaceHistoryRejects},
+                        {"validPixels",s.validPixels},{"unknownPixels",s.unknownPixels},{"fallbackPixels",s.fallbackPixels},{"skyDirections",s.skyDirections}});
+                    result["directionalWork"].back()["irradianceFallbackPixels"]=s.irradianceFallbackPixels;
+                    if(frame+1==frames && config.value("requireDirectionalWork",false))
+                        Check(s.directionalAvailable && s.directionCount==(config.value("fullAngularScreenReference",false)?64u:31u) && s.validAnchors>0u && s.tracedRays==s.directionCount*s.validAnchors &&
+                            s.screenHits+s.worldFallbacks==s.tracedRays && s.validPixels>0u,"Missing or inconsistent executed directional GI work");
                     std::cout << "[GIEditorMotion] frame=" << frame << '/' << frames << " position=" << view.pose.position.x << ',' << view.pose.position.y << ',' << view.pose.position.z << " yaw=" << view.pose.rotationDegrees.y << std::endl;
                     std::ofstream(output/"run.json") << result.dump(2) << '\n';
                 }

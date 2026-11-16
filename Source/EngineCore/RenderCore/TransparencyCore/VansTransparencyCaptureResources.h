@@ -63,7 +63,7 @@ namespace VansGraphics
             VansVKCommandBuffer& command,std::string& error);
         std::optional<VansTransparencyMeasuredWindowParamsGPU> GetMeasuredWindowParameters(
             const VansTransparencyCaptureWindow& region, std::uint32_t maxGroupsX, std::uint32_t maxGroupsY,
-            bool checkFullWindowBudget = false) const;
+            bool checkFullWindowBudget = false, bool packMeasuredRecords = false) const;
         void ReleaseMeasurementAtIdle();
         void ShutdownAtIdle();
         std::optional<VansTransparencyCaptureRequest> GetRequest() const;
@@ -87,19 +87,21 @@ namespace VansGraphics
             VansTransparencyFrameStatus& status, std::string& error);
         bool RecordRainParameters(std::uint32_t frameSlot, const VansTransparencyRainHeaderGPU& header,
             const VansDepthOfFieldParamsGPU& depthOfField, VansVKCommandBuffer& command);
-        bool RecordClear(std::uint32_t frameSlot, VansVKCommandBuffer& command);
+        bool RecordClear(std::uint32_t frameSlot, VansVKCommandBuffer& command, bool packMeasuredRecords = false);
         bool RecordClearSuffix(std::uint32_t frameSlot, VansVKCommandBuffer& command, const std::vector<std::uint32_t>& pages);
         bool RecordClearSelectionKeys(std::uint32_t frameSlot, VansVKCommandBuffer& command);
         bool RecordBeginMediaQueries(std::uint32_t frameSlot, VansVKCommandBuffer& command);
         bool RecordHairLightingParameters(std::uint32_t frameSlot,const VansTransparencyCaptureWindow& region,
-            VansVKCommandBuffer& command);
+            VansVKCommandBuffer& command, bool preservePackedLayout = false);
+        bool RestorePackedCaptureMode(std::uint32_t frameSlot, VansVKCommandBuffer& command);
         bool RecordParameters(std::uint32_t frameSlot, std::uint32_t mode,
             std::uint32_t rank, VansVKCommandBuffer& command, std::uint32_t peelIndex = 0,
             std::uint32_t peelCount = 1);
 
     private:
         bool RecordParameterValues(std::uint32_t frameSlot,const VansTransparencyCaptureParamsGPU& parameters,
-            VansVKCommandBuffer& command);
+            VansVKCommandBuffer& command, std::size_t offset = 0u,
+            std::size_t bytes = sizeof(VansTransparencyCaptureParamsGPU));
         struct State;
         std::unique_ptr<State> m_State;
         struct MeasurementState;

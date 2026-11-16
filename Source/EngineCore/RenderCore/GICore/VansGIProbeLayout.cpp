@@ -1,4 +1,5 @@
 #include "VansGIProbeLayout.h"
+#include "../GeometryCore/VansRenderBoundsIndex.h"
 #include "VansGIProbeAtlasResidency.h"
 #include <numeric>
 
@@ -29,6 +30,7 @@ namespace VansGraphics
         if (layout) for (uint32_t i = 0; i < regions.size(); ++i)
             if (IsAdaptiveGIRegion(regions[i])) adaptiveMask |= 1u << i;
         data[0] = {adaptiveMask, uint32_t(regions.size()), VansGIProbeAtlasResidency::HeaderWords, 0u};
+        if (layout && layout->IsFixedWorld()) data[4].y = 0x46574447u;
         for (uint32_t i = 0; i < regions.size(); ++i)
         {
             const auto& source = regions[i];
@@ -60,6 +62,22 @@ namespace VansGraphics
             data[3].x = uint32_t(layout->Stencils().size());
             data[3].y = append(layout->ParentCells().data(), layout->ParentCells().size() * sizeof(GIProbeLayoutCell));
             data[3].z = uint32_t(layout->ParentCells().size());
+            if(layout->IsFixedWorld())
+            {
+                uint32_t capacity=16;
+                while(capacity<layout->FixedRoots().size()*2u)capacity*=2u;
+                const uint32_t first=uint32_t(data.size()),mask=capacity-1;
+                data.resize(data.size()+capacity,glm::uvec4(GIInvalidAddress));
+                for(const auto& [coordinate,node]:layout->FixedRoots())
+                {
+                    uint32_t hash=coordinate[0]*73856093u^coordinate[1]*19349663u^coordinate[2]*83492791u;
+                    hash^=hash>>16u;hash*=0x7feb352du;hash^=hash>>15u;hash*=0x846ca68bu;hash^=hash>>16u;
+                    uint32_t slot=hash&mask;
+                    while(data[first+slot].w!=GIInvalidAddress)slot=(slot+1u)&mask;
+                    data[first+slot]={coordinate[0],coordinate[1],coordinate[2],node};
+                }
+                data[4].z=first;data[4].w=mask;
+            }
         }
         if (std::any_of(regions.begin(), regions.end(), [](const GIResolvedRegion& region) { return region.scrolling; }))
         {
@@ -129,6 +147,7 @@ namespace VansGraphics
             GIProbePlacementSettings settings;
             const VansSceneGeometrySnapshot& geometry;
             const IVansLayoutConstraints* constraints;
+            const VansRenderBoundsIndex* receivers;
             VansTriangleGeometryQuery transmission;
             std::vector<GIProbeLayoutRegion> regions;
             std::vector<uint32_t> roots;
@@ -141,10 +160,14 @@ namespace VansGraphics
             int64_t referencedPositions = 0;
             double rootSpacing = 0.0;
             uint32_t maxDepth = 0;
+            bool fixedWorld = false;
+            std::map<std::array<uint32_t,3>,uint32_t> fixedRoots;
 
             Builder(const std::vector<GIResolvedRegion>& source, GIProbePlacementSettings config,
-                const VansSceneGeometrySnapshot& snapshot, const IVansLayoutConstraints* layoutConstraints)
-                : descriptions(source), settings(config), geometry(snapshot), constraints(layoutConstraints)
+                const VansSceneGeometrySnapshot& snapshot, const IVansLayoutConstraints* layoutConstraints,
+                bool fixed, const VansRenderBoundsIndex* receiverBounds)
+                : descriptions(source), settings(config), geometry(snapshot), constraints(layoutConstraints),
+                  receivers(receiverBounds), fixedWorld(fixed)
             {
                 NormalizeGIProbePlacementSettings(settings);
                 rootSpacing = settings.minProbeSpacing;
@@ -217,6 +240,9 @@ namespace VansGraphics
                 for (const auto& receiver : geometry.dynamicReceivers)
                     if (!cell.supported) cell.supported = glm::all(glm::lessThanEqual(receiver.minimum, expandedHi))
                         && glm::all(glm::greaterThanEqual(receiver.maximum, expandedLo));
+                // Vegetation bounds admit receiver cells without adding occluders or a refinement score.
+                if (!cell.supported && receivers)
+                    cell.supported = receivers->IntersectsAABB({expandedLo, expandedHi});
                 VansGeometrySurfaceMeasure fieldMeasure;
                 if (description.worldOnly && constraints)
                 {
@@ -248,7 +274,13 @@ namespace VansGraphics
                 if (glm::any(glm::lessThan(rootCoordinate, glm::dvec3(0))) ||
                     glm::any(glm::greaterThanEqual(rootCoordinate, glm::dvec3(dimensions)))) return GIInvalidAddress;
                 const glm::uvec3 root(rootCoordinate);
-                uint32_t index = roots[data.rootDimensionsAndOffset.w + (root.z * dimensions.y + root.y) * dimensions.x + root.x];
+                uint32_t index=GIInvalidAddress;
+                if(fixedWorld)
+                {
+                    const auto found=fixedRoots.find({root.x,root.y,root.z});
+                    if(found!=fixedRoots.end())index=found->second;
+                }
+                else index = roots[data.rootDimensionsAndOffset.w + (root.z * dimensions.y + root.y) * dimensions.x + root.x];
                 for (uint32_t level = 0; index != GIInvalidAddress && level <= maxDepth; ++level)
                 {
                     const auto& cell = cells[index];
@@ -339,6 +371,7 @@ namespace VansGraphics
             // 无接收需求的空间只细分到配置允许的最粗覆盖层，不参与原几何误差或边界约束。
             void PopulateEmptyCoverage(uint32_t index, std::map<ParentPositionKey, uint32_t>& delta)
             {
+                if(fixedWorld)return;
                 const Cell cell = cells[index];
                 if (cell.supported || !cell.intersectsRegion) return;
                 if (Spacing(cell) <= settings.parentProbeMaxSize)
@@ -374,9 +407,47 @@ namespace VansGraphics
                             throw std::runtime_error("GI minimum spacing is below float precision at the region origin");
                     const auto size = glm::ceil(glm::dvec3(source.volumeSize) / rootSpacing);
                     const double count = size.x * size.y * size.z;
-                    if (count + roots.size() > MaxLayoutCells) throw std::runtime_error("GI root lookup exceeds spatial table budget");
+                    if (!fixedWorld && count + roots.size() > MaxLayoutCells) throw std::runtime_error("GI root lookup exceeds spatial table budget");
+                    if(glm::any(glm::greaterThan(size,glm::dvec3(INT32_MAX))) || count>double(UINT64_MAX))
+                        throw std::runtime_error("GI root coordinates exceed the integer directory range");
                     const glm::uvec3 dimensions(size);
                     destination.rootDimensionsAndOffset = glm::uvec4(dimensions, uint32_t(roots.size()));
+                    if(fixedWorld)
+                    {
+                        stats.rootCellCount+=uint64_t(count);
+                        const auto supported=[&](glm::uvec3 first,glm::uvec3 end)
+                        {
+                            const glm::vec3 lo=World(region,glm::i64vec3(first)*(int64_t(1)<<maxDepth))-source.normalBias;
+                            const glm::vec3 hi=World(region,glm::i64vec3(end)*(int64_t(1)<<maxDepth))+source.normalBias;
+                            if(geometry.opaque.IntersectsBox(lo,hi) || transmission.IntersectsBox(lo,hi))return true;
+                            for(const auto& receiver:geometry.dynamicReceivers)
+                                if(glm::all(glm::lessThanEqual(receiver.minimum,hi)) && glm::all(glm::greaterThanEqual(receiver.maximum,lo)))return true;
+                            if (receivers && receivers->IntersectsAABB({lo, hi})) return true;
+                            return source.worldOnly && constraints && constraints->MeasureSurface(lo,hi).area>0;
+                        };
+                        std::function<void(glm::uvec3,glm::uvec3)> visit;
+                        visit=[&](glm::uvec3 first,glm::uvec3 end)
+                        {
+                            if(!supported(first,end))return;
+                            const auto extent=end-first;
+                            if(extent.x>1u || extent.y>1u || extent.z>1u)
+                            {
+                                const uint32_t axis=extent.x>=extent.y && extent.x>=extent.z?0u:extent.y>=extent.z?1u:2u;
+                                auto split=end;split[axis]=first[axis]+extent[axis]/2u;
+                                visit(first,split);auto next=first;next[axis]=split[axis];visit(next,end);return;
+                            }
+                            Cell cell=MakeCell(region,glm::i64vec3(first)*(int64_t(1)<<maxDepth),0);
+                            if(!cell.supported)return;
+                            if(cells.size()>=MaxLayoutCells)throw std::runtime_error("GI sparse roots exceed spatial table budget");
+                            std::map<PositionKey,int64_t> delta;AddReferences(cell,1,delta);
+                            std::vector<ReferenceUpdate> updates;
+                            const auto countAfter=EvaluateReferences(delta,updates);
+                            const uint32_t index=uint32_t(cells.size());cells.push_back(cell);
+                            fixedRoots.emplace(std::array<uint32_t,3>{first.x,first.y,first.z},index);
+                            CommitReferences(updates,countAfter);Enqueue(index);++stats.demandedRootCount;
+                        };
+                        visit(glm::uvec3(0),dimensions);continue;
+                    }
                     roots.resize(roots.size() + size_t(count), GIInvalidAddress);
                     stats.rootCellCount += uint64_t(count);
                     for (uint32_t z = 0; z < dimensions.z; ++z)
@@ -471,18 +542,21 @@ namespace VansGraphics
 
     bool VansGIProbeLayout::Build(const std::vector<GIResolvedRegion>& descriptions,
         const GIProbePlacementSettings& settings, const VansSceneGeometrySnapshot& geometry,
-        const IVansLayoutConstraints* constraints, std::string& error)
+        const IVansLayoutConstraints* constraints, std::string& error,bool fixedWorld,
+        const VansRenderBoundsIndex* receivers)
     {
         error.clear();
         try
         {
+            if(fixedWorld && descriptions.size()!=1u)throw std::runtime_error("Fixed-world GI has one sparse directory owner");
             if (std::none_of(descriptions.begin(), descriptions.end(), [](const auto& region) {
                 return IsAdaptiveGIRegion(region);
             })) throw std::runtime_error("GI layout requires an adaptive region");
-            Builder builder(descriptions, settings, geometry, constraints);
+            Builder builder(descriptions, settings, geometry, constraints,fixedWorld,receivers);
             builder.BuildRoots(); builder.Refine();
             VansGIProbeLayout result;
             result.m_Regions = builder.regions; result.m_Roots = builder.roots;
+            result.m_IsFixedWorld=fixedWorld;result.m_FixedRoots=builder.fixedRoots;
             result.m_Nodes.resize(builder.cells.size());
             std::vector<bool> validPositions;
             for (auto& [key, record] : builder.positions)
@@ -667,6 +741,7 @@ namespace VansGraphics
             for (uint32_t index = 0; index < builder.cells.size(); ++index)
             {
                 const auto& cell = builder.cells[index];
+                if(fixedWorld && !cell.supported)continue;
                 if (!cell.intersectsRegion || builder.Spacing(cell) > builder.settings.parentProbeMaxSize ||
                     (cell.supported && cell.firstChild == GIInvalidAddress)) continue;
                 GIProbeLayoutCell record;
@@ -681,6 +756,75 @@ namespace VansGraphics
                 }
                 result.m_Nodes[index].lighting.x = uint32_t(result.m_ParentCells.size());
                 result.m_ParentCells.push_back(record);
+            }
+            if (fixedWorld)
+            {
+                // Empty coarse cells may reuse real origins on the neighboring coarse lattice.
+                // Keep these records separate so ordinary stencils and transport are unchanged.
+                for (const auto& root : builder.fixedRoots)
+                {
+                    auto& node = result.m_Nodes[root.second];
+                    const uint32_t leaf = node.LeafAddress();
+                    const auto* original = leaf != GIInvalidAddress ? &result.m_Leaves[leaf] :
+                        node.lighting.x != GIInvalidAddress ? &result.m_ParentCells[node.lighting.x] : nullptr;
+                    if (!original || std::any_of(original->probes.begin(), original->probes.end(),
+                        [](uint32_t address) { return address != GIInvalidAddress; })) continue;
+
+                    const auto& cell = builder.cells[root.second];
+                    const int64_t step = builder.Units(cell);
+                    std::array<uint32_t, 8> nearest;
+                    nearest.fill(GIInvalidAddress);
+                    std::array<int, 8> distances;
+                    distances.fill(4);
+                    for (int x = -1; x <= 2; ++x)
+                    for (int y = -1; y <= 2; ++y)
+                    for (int z = -1; z <= 2; ++z)
+                    {
+                        const glm::ivec3 offset{x, y, z};
+                        const auto fromCenter = 2 * offset - 1;
+                        const auto squared = fromCenter * fromCenter;
+                        if (squared.x + squared.y + squared.z > 12) continue;
+                        const auto point = cell.minimum + glm::i64vec3(offset) * step;
+                        const auto parent = builder.parentPositions.find({cell.region, 0, point.x, point.y, point.z});
+                        uint32_t address = parent != builder.parentPositions.end() && parent->second.references ?
+                            parent->second.address : GIInvalidAddress;
+                        if (address == GIInvalidAddress)
+                        {
+                            const auto probe = builder.positions.find({cell.region, point.x, point.y, point.z});
+                            if (probe == builder.positions.end() || probe->second.address == GIInvalidAddress) continue;
+                            address = addresses[probe->second.address];
+                            if (address == GIInvalidAddress ||
+                                result.m_Positions[address].positionAndSpacing.w != original->minimumAndSpacing.w) continue;
+                        }
+                        for (uint32_t corner = 0; corner < nearest.size(); ++corner)
+                        {
+                            const auto delta = offset - glm::ivec3(Corner(corner));
+                            const int distance = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
+                            if (distance >= distances[corner]) continue;
+                            distances[corner] = distance;
+                            nearest[corner] = address;
+                        }
+                    }
+
+                    if (std::all_of(nearest.begin(), nearest.end(),
+                        [](uint32_t address) { return address == GIInvalidAddress; })) continue;
+                    GIProbeLayoutCell backup = *original;
+                    GIProbeLayoutStencil stencil;
+                    for (uint32_t corner = 0; corner < nearest.size(); ++corner)
+                    {
+                        if (nearest[corner] == GIInvalidAddress) continue;
+                        auto slot = std::find(backup.probes.begin(), backup.probes.end(), nearest[corner]);
+                        if (slot == backup.probes.end())
+                            slot = std::find(backup.probes.begin(), backup.probes.end(), GIInvalidAddress);
+                        *slot = nearest[corner];
+                        stencil.weights[size_t(slot - backup.probes.begin()) * 8 + corner] = 1.0f;
+                    }
+                    const auto [entry, inserted] = sharedStencils.emplace(stencil.weights, uint32_t(result.m_Stencils.size()));
+                    if (inserted) result.m_Stencils.push_back(stencil);
+                    backup.metadata.w = entry->second;
+                    result.m_ParentCells.push_back(backup);
+                    node.lighting.z = uint32_t(result.m_ParentCells.size());
+                }
             }
             builder.stats.parentPositions = builder.parentPositionCount;
             builder.stats.parentCells = result.m_ParentCells.size();
@@ -750,6 +894,55 @@ namespace VansGraphics
         catch (const std::exception& exception) { error = exception.what(); return false; }
     }
 
+    bool VansGIProbeLayout::BuildFixedWorld(const GIResolvedRegion& domain,
+        const VansGIFixedWorldSettings& settings, const VansSceneGeometrySnapshot& geometry,
+        const IVansLayoutConstraints* constraints, uint64_t sceneEpoch, std::string& error,
+        const VansRenderBoundsIndex* receivers)
+    {
+        if (!settings.IsValid() || !sceneEpoch || domain.scrolling || !IsAdaptiveGIRegion(domain))
+        { error = "Invalid fixed-world GI hierarchy settings or domain"; return false; }
+        GIProbePlacementSettings spatial;
+        spatial.minProbeSpacing = settings.minProbeSpacing;
+        spatial.maxProbeSpacing = spatial.parentProbeMaxSize = settings.MaximumProbeSpacing();
+        VansGIProbeLayout result;
+        if (!result.Build({domain}, spatial, geometry, constraints, error,true,receivers)) return false;
+        // 原自适应布局为叶和父源分配独立位置；固定世界同一 key 只有一个逻辑身份。
+        // 合并位置和 stencil 引用，不分配任何照明、状态、射线或 Vulkan 资源。
+        std::map<VansGIWorldProbeKey, uint32_t> directory;
+        std::vector<uint32_t> remap(result.m_Positions.size());
+        std::vector<GIProbeLayoutPosition> positions;
+        for (size_t index = 0; index < result.m_Positions.size(); ++index)
+        {
+            auto position = result.m_Positions[index];
+            VansGIWorldProbeKey key;
+            if (!VansGIWorldProbeKey::FromPosition(sceneEpoch, glm::dvec3(position.positionAndSpacing),
+                position.positionAndSpacing.w, settings, key))
+            { error = "Fixed-world hierarchy produced an unaligned or out-of-range probe key"; return false; }
+            auto [found, inserted] = directory.emplace(key, static_cast<uint32_t>(positions.size()));
+            remap[index] = found->second;
+            if (inserted)
+            {
+                positions.push_back(position);
+                result.m_WorldKeys.push_back(key);
+            }
+            else
+            {
+                auto& retained = positions[found->second];
+                retained.metadata.y = glm::floatBitsToUint(std::max(glm::uintBitsToFloat(retained.metadata.y),
+                    glm::uintBitsToFloat(position.metadata.y)));
+                retained.metadata.z |= position.metadata.z;
+            }
+        }
+        for (auto* cells : {&result.m_Leaves, &result.m_ParentCells})
+            for (auto& cell : *cells) for (auto& probe : cell.probes)
+                if (probe != GIInvalidAddress) probe = remap[probe];
+        result.m_Positions = std::move(positions);
+        result.m_Regions[0].metadata.z = 0;
+        result.m_Regions[0].metadata.w = static_cast<uint32_t>(result.m_Positions.size());
+        result.m_IsFixedWorld = true;
+        *this = std::move(result); error.clear(); return true;
+    }
+
     std::shared_ptr<const GIProbeLayoutSnapshot> VansGIProbeLayout::CapturePositionSnapshot() const
     {
         auto snapshot = std::make_shared<GIProbeLayoutSnapshot>();
@@ -781,7 +974,13 @@ namespace VansGraphics
             if (root[axis] > 0u && position[axis] < plane(root[axis])) --root[axis];
             if (root[axis] + 1u < dimensions[axis] && position[axis] >= plane(root[axis] + 1u)) ++root[axis];
         }
-        uint32_t node = m_Roots[region.rootDimensionsAndOffset.w + (root.z * dimensions.y + root.y) * dimensions.x + root.x];
+        uint32_t node=GIInvalidAddress;
+        if(m_IsFixedWorld)
+        {
+            const auto found=m_FixedRoots.find({root.x,root.y,root.z});
+            if(found!=m_FixedRoots.end())node=found->second;
+        }
+        else node = m_Roots[region.rootDimensionsAndOffset.w + (root.z * dimensions.y + root.y) * dimensions.x + root.x];
         for (uint32_t depth = 0; node != GIInvalidAddress && depth <= region.metadata.x && depth <= GIMaxLayoutDepth; ++depth)
         {
             if (visitedNodes) ++*visitedNodes;

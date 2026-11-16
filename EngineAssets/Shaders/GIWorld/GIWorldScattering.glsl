@@ -22,6 +22,12 @@ float GIWorldScatterFootprint(float minimumVoxelSize) { return max(minimumVoxelS
 float GIWorldEnvironmentDistance(vec3 p)
 {
     float distance=length(max(abs(gwVoxelMin.xyz-p),abs(gwVoxelMax.xyz-p)));
+    if (gwFarCanopyGrid.w > 0.0)
+    {
+        vec3 lo = gwFarCanopyGrid.xyz;
+        vec3 hi = lo + vec3(gwFarCanopyPages.xyz) * (8.0 * gwFarCanopyGrid.w);
+        distance = max(distance, length(max(abs(lo - p), abs(hi - p))));
+    }
     if(gwHeight.w!=0u)
     {
         vec2 range=gwRanges[gwHeightLevels[gwHeight.z-1u].x];

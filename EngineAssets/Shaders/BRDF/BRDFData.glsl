@@ -196,9 +196,12 @@ float Vis_SmithGGXCorrelated(float NoL, float NoV, float Roughness)
 
 float SSR_BRDF(vec3 V, vec3 L, vec3 N, float Roughness)
 {
-	vec3 H = normalize(L + V);
+	vec3 halfSum = L + V;
+	float halfLengthSquared = dot(halfSum, halfSum);
+	if (!(halfLengthSquared > 1e-8)) return 0.0;
+	vec3 H = halfSum * inversesqrt(halfLengthSquared);
 
-	float NoH = max(dot(N, H), 0);
+	float NoH = clamp(dot(N, H), 0.0, 1.0);
 	float NoL = max(dot(N, L), 0);
 	float NoV = max(dot(N, V), 0);
 

@@ -1,0 +1,5 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define GI_WORLD_ENABLED 1
+#define REFLECTION_CAPTURE_SET 3
+#include "GIPointLightMain.glsl"

@@ -11,12 +11,14 @@
 #include <limits>
 
 #include "VansScriptContext.h"
+#include "VansLuaFileReader.h"
 #include "VansLuaVectorAccess.h"
 
 #include "VansLuaUIBridge.h"
 #include "VansLuaGameplayActionBridge.h"
 #include "VansLuaProjectRenderPassBridge.h"
 #include "VansLuaTerrainBridge.h"
+#include "VansLuaCrowdBridge.h"
 #include "VansLuaNavigationBridge.h"
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include <glm/gtc/matrix_inverse.hpp>
@@ -4639,7 +4641,7 @@ bool VansLuaScriptComponent::Instantiate()
 	m_State = VansLuaScriptState::Loading;
 	m_IsValid = false;
 	std::filesystem::path absPath = ResolveScriptPath(m_ScriptPath);
-	if (luaL_loadfile(L, absPath.string().c_str()) != LUA_OK)
+	if (VansLoadLuaFile(L, absPath) != LUA_OK)
 	{
 		std::string error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "load failed";
 		lua_pop(L, 1);
@@ -5002,6 +5004,7 @@ void VansScriptContext::VansScriptSetup()
 	if (!m_LuaState)
 		throw std::runtime_error("Failed to create Lua state");
 	luaL_openlibs(m_LuaState);
+	VansInstallLuaFileReaders(m_LuaState);
 	RegisterLuaBindings();
 	InstallLuaSearchPath();
 	m_EventConnections.Add(Vans::VansEventBus::Get().Subscribe<VansEngine::VansPhysicsContactEvent>(
@@ -5065,10 +5068,10 @@ void VansInstallLuaProjectSearchPath(
 	lua_pop(luaState, 1);
 	const std::filesystem::path root = projectRoot.lexically_normal();
 	const std::array<std::string, 4> projectPatterns{
-		(root / "Scripts" / "?.lua").generic_string(),
-		(root / "Scripts" / "?" / "init.lua").generic_string(),
-		(root / "?.lua").generic_string(),
-		(root / "?" / "init.lua").generic_string()
+		(root / "Scripts" / "?.lua").generic_u8string(),
+		(root / "Scripts" / "?" / "init.lua").generic_u8string(),
+		(root / "?.lua").generic_u8string(),
+		(root / "?" / "init.lua").generic_u8string()
 	};
 	for (auto pattern = projectPatterns.rbegin(); pattern != projectPatterns.rend(); ++pattern)
 		if (current.find(*pattern) == std::string::npos)
@@ -5373,6 +5376,7 @@ void VansScriptContext::RegisterLuaBindings()
 	VansRuntime::VansLuaGameplayActionBridge::Register(L);
 	VansRuntime::VansLuaProjectRenderPassBridge::Register(L);
 	VansRuntime::VansLuaTerrainBridge::Register(L);
+	VansRuntime::VansLuaCrowdBridge::Register(L);
 	lua_setglobal(L, "vans");
 
 	const luaL_Reg scriptInstanceBindings[] = {

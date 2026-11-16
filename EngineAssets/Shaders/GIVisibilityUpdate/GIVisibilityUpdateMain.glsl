@@ -22,6 +22,7 @@ layout(set=0,binding=3,rgba16f) writeonly uniform image2DArray irradianceAtlas;
 layout(set=0,binding=4,std430) readonly buffer State { GIProbeState values[]; } states;
 layout(set=0,binding=7,rgba16f) writeonly uniform image2DArray radianceAtlas;
 #include "../GI/GIProbeDispatch.glsl"
+#include "../GI/GIProbeSkyTrace.glsl"
 shared vec4 directionDistance[128];
 shared vec4 incomingRadiance[128];
 shared vec2 solidAngleCoverage[128];
@@ -57,6 +58,8 @@ void main()
     if((work.w&GI_WORK_DEFERRED)!=0u)return;
     uint physical=GI_AtlasPhysicalProbe(giProbeWork.header.z,work.x);
     if(physical==GI_INVALID_ADDRESS)return;
+    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,
+        states.values[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz))return;
     uint lane=gl_LocalInvocationIndex,rays=GI_WorkRayCount(entry),offset=GI_WorkRayOffset(entry);
 #ifdef GI_WORLD_ENABLED
     if(lane==0u)incomplete=0u;
@@ -72,6 +75,12 @@ void main()
     float range=giProbeWork.header.w!=0u?length(vec3(GI_LayoutPosition(giProbeWork.header.z,work.x).w)):
         length(giDispatch.gridParams.xyz);
     range=max(range,1e-6);
+    float baseTraceDistance=giDispatch.traceParams.x;
+    bool resolveMissDistance=geometry && baseTraceDistance<range && giDispatch.gridParams.w>baseTraceDistance;
+    vec3 origin=vec3(0);
+    if(resolveMissDistance)
+        origin=GI_LayoutPosition(giProbeWork.header.z,work.x).xyz+
+            states.values[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz;
     vec3 nr=Direction(lane,10u),ne=Direction(lane,5u);
     vec4 sumL=vec4(0);vec3 sumE=vec3(0);vec2 sumD=vec2(0);
     float weightL=0,weightE=0,weightD=0;
@@ -81,8 +90,10 @@ void main()
         if(ray<rays)
         {
             float d=hitDistance.values[offset+ray];
-            d=clamp((d>=0.0?d:giDispatch.traceParams.x)/range,0.0,1.0);
-            directionDistance[lane]=vec4(GI_ProbeRayDirection(ray,rays),d);
+            vec3 direction=GI_ProbeRayDirection(ray,rays);
+            if(d<0.0)
+                d=resolveMissDistance?GI_ProbeTraceDistance(giProbeWork.header.z,origin,direction):baseTraceDistance;
+            directionDistance[lane]=vec4(direction,clamp(d/range,0.0,1.0));
             vec4 value=vec4(radiance.values[offset+ray]);
 #ifdef GI_WORLD_ENABLED
             value.rgb+=gwScatterEvents[offset+ray].rgb;

@@ -118,6 +118,9 @@ void main()
         }
         TransparencyWriteMediaPrefix(offset,value);
     }
+#ifdef VANS_CLOUD_VIEW_QUERY_FINALIZE
+    PublishHairPackedLighting(pixel, count);
+#endif
 }
 
 #endif

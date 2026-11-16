@@ -2,6 +2,7 @@
 #include "../VansScene.h"
 #include "../VegetationCore/VansVegetationCollection.h"
 #include "../../PcgCore/VansPcgUpdatePlanner.h"
+#include "../../PcgCore/VansPcgResourcePlan.h"
 #include "../../PcgCore/VansPcgTerrainSurface.h"
 #include "../../PcgCore/VansPcgCollisionPlan.h"
 #include "../../TerrainCore/VansTerrainAsset.h"
@@ -28,7 +29,13 @@ bool VansSceneEnvironmentNodeBuilder::BuildVegetationNode(
         error = "Recipe '" + recipe.name + "' update planning failed: " + error;
         return false;
     }
-    auto collection=std::make_unique<VansVegetationCollection>();
+    auto resources = std::make_shared<Vans::VansPcgResourcePlan>(Vans::BuildPcgResourcePlan(recipe, repository));
+    if (!*resources)
+    {
+        error = resources->error;
+        return false;
+    }
+    auto collection=std::make_unique<VansVegetationCollection>(std::move(resources));
     Vans::VansPcgCollisionPlan collisions;
     if(!Vans::BuildPcgCollisionPlan(plan,collisions,error)) return false;
     for (const auto& update : plan.updates)

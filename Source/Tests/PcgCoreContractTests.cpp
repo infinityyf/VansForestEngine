@@ -612,6 +612,30 @@ bool RunPcgCoreContractTests()
             "Changing decal sort priority rebuilt terrain tiles or lost the road setting")) return false;
         if (!Check(!VansPcgSplineFieldStorage::Load(roadCachePath,reprioritizedRoad,terrain,error),
             "A baked road accepted an outdated decal sort priority")) return false;
+        const auto& roadHeights = projectedRoadField->effectiveTerrain->heights;
+        const auto roadSample = std::mismatch(roadHeights.begin(), roadHeights.end(), terrain->heights.begin()).first;
+        if (!Check(roadSample != roadHeights.end(), "Height override fixture did not grade any terrain")) return false;
+        const auto roadSampleIndex = static_cast<std::size_t>(roadSample - roadHeights.begin());
+        const float x = static_cast<float>(roadSampleIndex % terrain->width) * .5f - 64.f;
+        const float z = static_cast<float>(roadSampleIndex / terrain->width) * .5f - 64.f;
+        auto authoredGrade = projectedRoadDecoded;
+        authoredGrade.terrainHeightOverrides = {{{x, z}, {x + .5f, z + .5f}}};
+        VansSerializedValue gradeEncoded;
+        VansPcgSplineAsset gradeDecoded;
+        if (!Check(VansPcgSplineAssetCodec::Encode(authoredGrade, gradeEncoded, error) &&
+            VansPcgSplineAssetCodec::Decode(gradeEncoded, gradeDecoded, error) &&
+            VansPcgSplineAssetCodec::ContentHash(gradeDecoded) != VansPcgSplineAssetCodec::ContentHash(projectedRoadDecoded),
+            "Authored terrain heights were lost in spline serialization: " + error)) return false;
+        auto gradeField = VansPcgSplineFieldBuilder::Build(gradeDecoded, terrain, projectedRoadField, error);
+        auto expectedHeights = roadHeights;
+        expectedHeights[roadSampleIndex] = terrain->heights[roadSampleIndex];
+        if (!Check(gradeField && gradeField->effectiveTerrain->heights == expectedHeights &&
+            gradeField->surfaces.at("projectedRoad") == projectedRoadField->surfaces.at("projectedRoad") &&
+            !VansPcgSplineFieldStorage::Load(roadCachePath, gradeDecoded, terrain, error),
+            "Authored terrain did not override exactly one sample, changed the road surface, or accepted a stale cache")) return false;
+        const auto revertedGrade = VansPcgSplineFieldBuilder::Build(projectedRoadDecoded, terrain, gradeField, error);
+        if (!Check(revertedGrade && revertedGrade->effectiveTerrain->heights == roadHeights,
+            "Removing a terrain override reused the previously overridden height")) return false;
         auto splineDecal=projectedRoad;
         splineDecal.id="curved-tracks";splineDecal.name="Curved tracks";splineDecal.kind=VansPcgSplineKind::Decal;
         for (auto& point:splineDecal.points) point.id="decal-"+point.id;

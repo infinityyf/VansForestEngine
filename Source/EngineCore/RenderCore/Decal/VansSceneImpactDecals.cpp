@@ -6,6 +6,7 @@
 #include "../VulkanCore/VansVKDescriptorManager.h"
 #include "../VulkanCore/VansDescriptorSetLayouts.h"
 #include "../VulkanCore/VansRenderPass.h"
+#include "../VulkanCore/VansVKDevice.h"
 
 namespace VansGraphics
 {

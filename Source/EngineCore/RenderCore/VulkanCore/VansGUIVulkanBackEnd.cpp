@@ -57,6 +57,7 @@ namespace
 		{
 			if (!device.CanRecordCurrentFrame())
 				return true;
+			VANS_PROFILE_SCOPE("Render::RecordEditorOverlay", Vans::ProfileCategory::CommandRecord);
 			auto* vkDevice = dynamic_cast<VansGraphics::VansVKDevice*>(&device);
 			if (vkDevice == nullptr || vkDevice->GetCurrentGBufferTargetSlot() > 1)
 				return false;

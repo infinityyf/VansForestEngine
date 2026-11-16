@@ -335,7 +335,7 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
     }
     if (const auto* textures = Field(root, "textures"))
     {
-        if (textures->kind != Value::Kind::Array || textures->arrayItems.size() > 16)
+        if (textures->kind != Value::Kind::Array || textures->arrayItems.size() > VansProjectRenderPassSampledTextureLimit)
             return Fail(error, "renderPass.textures", "expected at most 16 sampled textures");
         std::unordered_set<std::uint32_t> bindings{0};
         for (const auto& buffer : parsed.buffers) bindings.insert(buffer.binding);

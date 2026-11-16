@@ -71,7 +71,7 @@ namespace VansGraphics
 
 	bool VansAnimationRenderBinding::UploadSkinWeights(
 		const std::vector<std::vector<VertexBoneData>>& perSubmeshBoneData,
-		const std::string& debugName)
+		const std::string& debugName, const std::vector<const VansMesh*>& lodMeshes)
 	{
 		if (m_Device == VK_NULL_HANDLE)
 			return false;
@@ -81,14 +81,17 @@ namespace VansGraphics
 		if(!ValidateSkinWeights(perSubmeshBoneData,error))
 		{VANS_LOG_ERROR("[AnimationGpuBinding] " << debugName << ": " << error);return false;}
 
-		m_BoneIdBuffers.resize(perSubmeshBoneData.size());
-		m_BoneWeightBuffers.resize(perSubmeshBoneData.size());
-        m_SkinWeightSupport.resize(perSubmeshBoneData.size());
+		m_LodMeshes=lodMeshes;
+		const size_t streamCount=perSubmeshBoneData.size()+lodMeshes.size();
+		m_BoneIdBuffers.resize(streamCount);
+		m_BoneWeightBuffers.resize(streamCount);
+        m_SkinWeightSupport.resize(streamCount);
 		for (std::uint32_t submeshIndex = 0;
-			submeshIndex < static_cast<std::uint32_t>(perSubmeshBoneData.size());
+			submeshIndex < streamCount;
 			++submeshIndex)
 		{
-			const auto& boneData = perSubmeshBoneData[submeshIndex];
+			const auto& boneData = submeshIndex<perSubmeshBoneData.size() ? perSubmeshBoneData[submeshIndex]
+				: lodMeshes[submeshIndex-perSubmeshBoneData.size()]->GetLodSkin().vertices;
             auto& support=m_SkinWeightSupport[submeshIndex];support={};
             support.vertexCount=boneData.size();support.minimumSum=std::numeric_limits<double>::infinity();
             std::array<bool,MAX_BONES> contributing{},sampled{};
@@ -148,10 +151,13 @@ namespace VansGraphics
 						boneData[vertexIndex].weights[influenceIndex];
 				}
 			}
-			m_BoneIdBuffers[submeshIndex].SetBufferData(
-				boneIds.data(), 0, static_cast<int>(idBufferSize));
-			m_BoneWeightBuffers[submeshIndex].SetBufferData(
-				boneWeights.data(), 0, static_cast<int>(weightBufferSize));
+			if (!m_BoneIdBuffers[submeshIndex].SetBufferData(boneIds.data(), 0, idBufferSize) ||
+				!m_BoneWeightBuffers[submeshIndex].SetBufferData(boneWeights.data(), 0, weightBufferSize))
+			{
+				VANS_LOG_ERROR("[AnimationGpuBinding] " << debugName << ": failed to upload skin stream " << submeshIndex);
+				DestroyGpuResources();
+				return false;
+			}
 		}
 		return true;
 	}
@@ -169,10 +175,11 @@ namespace VansGraphics
         const BoneMatricesSSBO& previous = m_HasPreviousPose && !m_HistoryResetPending ? m_PreviousPose : pose;
 		m_PreviousPoseBuffers[frameIndex].SetBufferData(
 			&previous, 0, sizeof(BoneMatricesSSBO));
-		m_CurrentPoseBuffers[frameIndex].SetBufferData(
+        const bool currentPoseUploaded = m_CurrentPoseBuffers[frameIndex].SetBufferData(
 			&pose, 0, sizeof(BoneMatricesSSBO));
         m_PendingPose = pose;
         m_HasPendingPose = true;
+        m_PendingPoseUploadSlot = currentPoseUploaded ? frameIndex : UINT32_MAX;
     }
 
     void VansAnimationRenderBinding::ResolveRecordedFrame(bool accepted)
@@ -184,6 +191,7 @@ namespace VansGraphics
             m_HistoryResetPending = false;
         }
         m_HasPendingPose = false;
+        m_PendingPoseUploadSlot = UINT32_MAX;
 	}
 
     std::optional<VansRasterSkinningBounds> VansAnimationRenderBinding::CaptureRasterSkinningBounds(
@@ -192,6 +200,9 @@ namespace VansGraphics
         if (frameIndex >= m_CurrentPoseBuffers.size()) return std::nullopt;
         const auto& buffer = m_CurrentPoseBuffers[frameIndex];
         if (buffer.GetBufferSize() < sizeof(BoneMatricesSSBO)) return std::nullopt;
+        // 与本槽成功上传的 CPU payload 相同；其它槽、初始化和已决帧仍读原映射。
+        if (m_HasPendingPose && m_PendingPoseUploadSlot == frameIndex && buffer.GetMappedPtr())
+            return BuildRasterSkinningBounds(m_PendingPose, submeshIndex, vertexCount);
         return BuildRasterSkinningBounds(static_cast<const unsigned char*>(buffer.GetMappedPtr()),
             submeshIndex, vertexCount);
     }
@@ -242,13 +253,21 @@ namespace VansGraphics
         m_SkinWeightSupport.clear();
 		m_HasPreviousPose = false;
 		m_Device = VK_NULL_HANDLE;
+		m_LodMeshes.clear();
         m_HasPendingPose = false;
+        m_PendingPoseUploadSlot = UINT32_MAX;
         m_HistoryResetPending = false;
 	}
 
 	std::uint32_t VansAnimationRenderBinding::GetSubmeshCount() const
 	{
-		return static_cast<std::uint32_t>(m_BoneIdBuffers.size());
+		return static_cast<std::uint32_t>(m_BoneIdBuffers.size()-m_LodMeshes.size());
+	}
+
+	std::uint32_t VansAnimationRenderBinding::FindLodSkinStream(const VansMesh* mesh) const
+	{
+		const auto it=std::find(m_LodMeshes.begin(),m_LodMeshes.end(),mesh);
+		return it==m_LodMeshes.end()?UINT32_MAX:GetSubmeshCount()+uint32_t(it-m_LodMeshes.begin());
 	}
 
 	VansVKBuffer& VansAnimationRenderBinding::GetCurrentPoseBuffer(std::uint32_t frameIndex)
@@ -276,6 +295,11 @@ namespace VansGraphics
 	{
 		m_RenderNodes = nodes;
 		RebuildNodeTransformBindings(animation);
+	}
+
+	void VansAnimationRenderBinding::ReplaceRenderNode(VansRenderNode& previous, VansRenderNode& next) noexcept
+	{
+		std::replace(m_RenderNodes.begin(), m_RenderNodes.end(), &previous, &next);
 	}
 
 	void VansAnimationRenderBinding::RebuildNodeTransformBindings(VansAnimationNode& animation)

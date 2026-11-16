@@ -5,6 +5,7 @@
 #include "../GICore/VansGIProbeGeometryCache.h"
 #include "../../RenderCore/VulkanCore/VansMesh.h"
 #include "../GICore/VansGIProbeLayout.h"
+#include "../VegetationCore/VansVegetationCollection.h"
 #include "../../RenderCore/VulkanCore/VansTexture.h"
 #include "../../RenderCore/VulkanCore/VansVKDevice.h"
 #include "../../RenderCore/VulkanCore/VansVKCommandBuffer.h"
@@ -26,7 +27,6 @@
 #include <limits>
 #include <stdexcept>
 #include <cstring>
-#include <cstdlib>
 #include <cassert>
 
 namespace
@@ -45,13 +45,14 @@ namespace
         const VansGraphics::GIResolvedRegion& region,
         float maxIndirectRadiance,
         float maxProbeRadiance,
-        float distanceSharpness)
+        float distanceSharpness,
+        float skyTraceMaxDistance)
     {
         VansGraphics::VansGIProbeDispatchParameters constants{};
         constants.dispatchParams = glm::vec4(
             glm::vec3(region.gridDimensions),
             static_cast<float>(region.raysPerProbe));
-        constants.gridParams = glm::vec4(glm::vec3(region.probeSpacing), 0.0f);
+        constants.gridParams = glm::vec4(glm::vec3(region.probeSpacing), skyTraceMaxDistance);
         constants.traceParams = { region.trace.maxDistance, region.trace.minVoxelSize, region.trace.scatterMinVoxelSize, 0.0f };
         constants.frameParams = glm::vec4(
             0.0f,
@@ -71,21 +72,6 @@ namespace
     {
         divisor = std::max(divisor, 1u);
         return value / divisor + (value % divisor != 0u ? 1u : 0u);
-    }
-
-    // 当帧真实写入 ID 合并成连续拷贝区间；一次 Vulkan 命令发布，工作量随更新数增长。
-    std::vector<VkBufferCopy> ProbeStateCopies(std::vector<uint32_t>& indices)
-    {
-        std::sort(indices.begin(),indices.end());
-        indices.erase(std::unique(indices.begin(),indices.end()),indices.end());
-        std::vector<VkBufferCopy> copies;
-        for(size_t begin=0;begin<indices.size();)
-        {
-            size_t end=begin+1;while(end<indices.size() && indices[end]==indices[end-1]+1)++end;
-            const VkDeviceSize offset=VkDeviceSize(indices[begin])*48;
-            copies.push_back({offset,offset,VkDeviceSize(end-begin)*48});begin=end;
-        }
-        return copies;
     }
 
     void DeleteTexture(VansGraphics::VansTexture*& texture)
@@ -155,7 +141,8 @@ VansGraphics::VansGIProbeMemory VansGraphics::VansRayTracing::CaptureMemorySnaps
         const auto& region = m_State->m_GIRegions[i];
         auto& memory = result.regions[i];
         memory.stableId = region.resolved.stableId;
-        memory.physicalProbes = region.physicalProbeCount;
+        memory.physicalProbes = m_State->settings.mode==VansGIMode::FixedWorldDDGI?
+            uint32_t(region.probeStateBuffer.GetBufferSize()/48u):region.physicalProbeCount;
         memory.storageDimensions = region.storageDimensions;
         memory.rayCapacity = region.workCapacity*region.directionStride;
         for (const auto* buffer : { &region.geometryIdentities, &region.geometryHitCache, &region.geometryMaterialCache, &region.geometryScatterCache,
@@ -174,7 +161,9 @@ VansGraphics::VansGIProbeMemory VansGraphics::VansRayTracing::CaptureMemorySnaps
         &m_State->m_ProbeScratch.hitAlbedoRoughnessResult,&m_State->m_ProbeScratch.hitEmissionResult,
         &m_State->m_ProbeScratch.hitRadianceBuffer,&m_State->m_ProbeScratch.lightingWorkOrder})
         addBuffer(result.frameScratch,*buffer);
+    addBuffer(result.frameScratch,m_State->m_QueueAvailability);
     for(const auto* buffer:{&m_State->m_QueueInput,&m_State->m_QueueStorage,&m_State->m_QueueStats})addBuffer(result.shared,*buffer);
+    addBuffer(result.shared,m_State->m_QueueLightingFeedback);
     for(const auto& slot:m_State->m_QueueReadbacks)addBuffer(result.shared,slot.buffer);
     addBuffer(result.shared, m_State->m_EmptyGIProbeState);
     addTexture(result.shared, m_State->m_EmptyGIIrradiance);
@@ -198,6 +187,8 @@ void VansGraphics::VansRayTracing::ReleaseSceneResources(VkDevice device, bool r
 	auto descMgr = VansVKDescriptorManager::GetInstance();
 
 	// 释放 RT descriptor set 和 layout
+	m_State->m_RayTextureReplicas.clear();
+	m_State->m_RayTextureTable.reset();
 	descMgr->DestroyDescriptorSet(m_State->m_RayTracingDescriptorSets);
 	descMgr->ReleaseDescriptorSetLayout(m_State->m_RayTracingSetLayout);
 
@@ -256,6 +247,7 @@ void VansGraphics::VansRayTracing::ReleaseSceneResources(VkDevice device, bool r
 	m_State->m_GIRTPreviewRequestFrames = 0;
 	m_State->m_ProbeLayoutBuffer.DestroyVulkanBuffer(device);
     m_State->m_SamplingProbeLayoutBuffer.DestroyVulkanBuffer(device);
+    m_State->m_DependencyDataOffset=0;m_State->m_DependencyDataWords=0;
     m_State->m_ProbeAdmission.DestroyVulkanBuffer(device);
     for(auto* buffer:{&m_State->m_ProbeScratch.hitPositionResult,&m_State->m_ProbeScratch.hitNormalResult,
         &m_State->m_ProbeScratch.hitAlbedoRoughnessResult,&m_State->m_ProbeScratch.hitEmissionResult,
@@ -268,6 +260,7 @@ void VansGraphics::VansRayTracing::ReleaseSceneResources(VkDevice device, bool r
 	m_State->m_PendingLayoutRegionData.clear();
     m_State->m_PendingScrollData.clear(); m_State->m_ScrollDataOffset = 0;
 	m_State->m_RTResourcesReady = false;
+    m_State->m_GIRecordingFence = VK_NULL_HANDLE;m_State->m_GIRecordingOwner = 0;
     m_State->m_RecordedGIFrameWork = {};m_State->m_GIFrameWorkComplete = false;
     m_State->world.reset();
     m_State->hasHardwareGeometry = false;
@@ -288,7 +281,6 @@ void VansGraphics::VansRayTracing::DestroyRegionRuntime(VkDevice device, GIRegio
 	region.workBuffer.DestroyVulkanBuffer(device);
     region.feedbackBuffer.DestroyVulkanBuffer(device);
     region.queueControl.DestroyVulkanBuffer(device);
-    m_State->m_GIFeedbackFence = VK_NULL_HANDLE;
 	DeleteTexture(region.rayTracingResult);
 	DeleteTexture(region.irradianceAtlas);
     DeleteTexture(region.radianceAtlas);
@@ -326,6 +318,8 @@ VansGraphics::VansTexture* VansGraphics::VansRayTracing::GetGIRegionRadianceAtla
 const VansGraphics::VansRayTracing::GIRegionRuntime* VansGraphics::VansRayTracing::GetPreviewRegion(
     const VansGISettings& settings) const
 {
+    if(settings.mode==VansGIMode::FixedWorldDDGI)
+        return m_State->m_GIRegions.empty()?nullptr:&m_State->m_GIRegions.front();
     const auto stableId = GetSelectedGIRegionDesc(settings).stableId;
     const auto found = std::find_if(m_State->m_GIRegions.begin(), m_State->m_GIRegions.end(),
         [stableId](const auto& region) { return region.resolved.stableId == stableId; });
@@ -340,6 +334,7 @@ VansGraphics::VansRayTracing::BuildGIConsumerDescriptors() const
     VansGIConsumerDescriptors result;
     result.layout = {m_State->m_SamplingProbeLayoutBuffer.GetNativeBuffer(), 0, m_State->m_SamplingProbeLayoutBuffer.GetBufferSize()};
     result.irradiance.reserve(kGIMaximumRegionCount);
+    result.radiance.reserve(kGIMaximumRegionCount);
     result.visibility.reserve(kGIMaximumRegionCount);
     result.probeState.reserve(kGIMaximumRegionCount);
     result.previousProbeState.reserve(kGIMaximumRegionCount);
@@ -349,15 +344,19 @@ VansGraphics::VansRayTracing::BuildGIConsumerDescriptors() const
         const bool empty = m_State->m_GIRegions.empty();
         auto* irradiance = empty ? m_State->m_EmptyGIIrradiance : GetGIRegionIrradianceAtlas(index);
         auto* visibility = empty ? m_State->m_EmptyGIVisibility : GetGIRegionVisibilityAtlas(index);
+        auto* radiance = empty ? m_State->m_EmptyGIIrradiance : m_State->m_GIRegions[index].radianceAtlas;
         const auto* state = empty ? &m_State->m_EmptyGIProbeState : GetGIRegionProbeStateBuffer(index);
         const auto* previous = empty ? &m_State->m_EmptyGIProbeState : GetGIRegionPreviousProbeStateBuffer(index);
-        if (!irradiance || !visibility || !state || !previous ||
+        if (!irradiance || !radiance || !visibility || !state || !previous ||
             state->GetNativeBuffer() == VK_NULL_HANDLE || previous->GetNativeBuffer() == VK_NULL_HANDLE)
             return std::nullopt;
         result.irradiance.push_back({irradiance->GetImage().GetSampler(), irradiance->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
+        result.radiance.push_back({radiance->GetImage().GetSampler(), radiance->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
         result.visibility.push_back({visibility->GetImage().GetSampler(), visibility->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL});
         result.probeState.push_back({state->GetNativeBuffer(), 0, state->GetBufferSize()});
         result.previousProbeState.push_back({previous->GetNativeBuffer(), 0, previous->GetBufferSize()});
+        const auto& control=empty?m_State->m_EmptyGIProbeState:m_State->m_GIRegions[index].queueControl;
+        result.scheduleControls.push_back({control.GetNativeBuffer(),0,control.GetBufferSize()});
     }
     return result;
 }
@@ -424,6 +423,8 @@ bool VansGraphics::VansRayTracing::CreateRayTracingResource(VansVKDevice* device
                 delete resources;
                 memory->Retire(*retiredBytes);
             });
+        if (m_WorldLayoutEpoch == UINT64_MAX) throw std::runtime_error("GI layout epoch exhausted");
+        pending->m_WorldLayoutEpoch = m_WorldLayoutEpoch + 1;
         pending->InitializeSceneResources(device, commandBuffer, scene, geometry, settings, materials);
         std::shared_ptr<const GIProbeLayoutSnapshot> publishedLayout;
         if (pending->IsReady() && pending->UsesSparseGI())
@@ -433,6 +434,7 @@ bool VansGraphics::VansRayTracing::CreateRayTracingResource(VansVKDevice* device
         // 先登记退役记录，再无异常地发布；旧预览可能仍被当前 GUI 帧引用。
         device->EnqueueDeferredDelete([pending]() {});
         m_State.swap(pending->m_State);
+        m_WorldLayoutEpoch = pending->m_WorldLayoutEpoch;
         *retiredBytes = oldAllocationBytes;
         m_MemoryPublication->PublishProbes(memory, oldAllocationBytes);
         m_WorkPublication->PublishProbes({});
@@ -450,7 +452,7 @@ bool VansGraphics::VansRayTracing::CreateRayTracingResource(VansVKDevice* device
 
 void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device,
     VansVKCommandBuffer* commandBuffer, VansScene* scene, const VansRayTracingGeometry& geometry, const VansGISettings& settings,
-    const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials)
+    const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials, const GIWorldBakeScope* bakeScope)
 {
     m_State->settings = settings;
     NormalizeGISettings(m_State->settings);
@@ -473,19 +475,74 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
 
     const VansGISettings& gi = m_State->settings;
 
-    const std::vector<const GIProbeRegionDesc*> activeRegions = BuildActiveGIRegionOrder(gi);
-
-    if (activeRegions.empty())
+    const bool fixedWorld = gi.mode == VansGIMode::FixedWorldDDGI;
+    if (fixedWorld && !gi.fixedWorld.IsValid()) throw std::runtime_error("Invalid fixed-world GI settings");
+    VansSceneGeometrySnapshot fixedGeometry;
+    VansRenderBoundsIndex fixedReceivers;
+    GIProbeRegionDesc fixedDescription;
+    std::vector<const GIProbeRegionDesc*> activeRegions = BuildActiveGIRegionOrder(gi);
+    if (!fixedWorld && activeRegions.empty())
     {
         VANS_LOG_WARN("[CreateRayTracingResource] No enabled GI probe region found, skipping RT GI resource creation.");
-        m_State->m_RTResourcesReady = false;
         InitializeEmptyGIResources(*device, *commandBuffer);
         return;
+    }
+    if (gi.world.enabled)
+    {
+        m_State->world = std::make_unique<VansGIWorld>();
+        m_State->world->Initialize(*device,*scene,gi.world,m_State->hasHardwareGeometry,GI_PROBE_LIGHTING_TEXELS_PER_FRAME,materials,bakeScope);
+        VANS_LOG("[GIWorld] enabled bufferCapacityBytes=" << m_State->world->BufferCapacityBytes()
+            << " pendingBricks=" << m_State->world->PendingBricks());
+    }
+    if (fixedWorld)
+    {
+        std::string error;
+        if (!VansSceneGeometrySnapshot::Capture(*scene, *device, fixedGeometry, error))
+            throw std::runtime_error("Fixed-world GI geometry capture failed: " + error);
+        glm::vec3 minimum(std::numeric_limits<float>::max()), maximum(-std::numeric_limits<float>::max());
+        bool hasBounds = false;
+        const auto include = [&](glm::vec3 lo, glm::vec3 hi)
+        { minimum = glm::min(minimum, lo); maximum = glm::max(maximum, hi); hasBounds = true; };
+        for (const auto* triangles : std::array<const std::vector<VansGeometryTriangle>*, 2>{
+            &fixedGeometry.opaque.GetTriangles(), &fixedGeometry.transmissionReceivers})
+            for (const auto& triangle : *triangles)
+                include(glm::min(triangle.a, glm::min(triangle.b, triangle.c)),
+                    glm::max(triangle.a, glm::max(triangle.b, triangle.c)));
+        for (const auto& receiver : fixedGeometry.dynamicReceivers) include(receiver.minimum, receiver.maximum);
+        if (m_State->world)
+        {
+            if (const auto terrain = m_State->world->TerrainBounds())
+                include(terrain->minimum, terrain->maximum);
+        }
+        else if (auto* terrain = scene->GetTerrainRenderNode(); terrain && terrain->HasWorldBounds())
+            include(terrain->GetWorldBounds().aabb.min, terrain->GetWorldBounds().aabb.max);
+        if (const auto* vegetation = scene->GetVegetationCollection())
+        {
+            fixedReceivers = vegetation->BuildTreeReceiverIndex();
+            const auto bounds = fixedReceivers.BoundedExtent();
+            if (bounds.IsValid()) include(bounds.min, bounds.max);
+        }
+        if (!hasBounds) { minimum = glm::vec3(0); maximum = glm::vec3(0); }
+        const float maximumSpacing = gi.fixedWorld.MaximumProbeSpacing();
+        minimum = glm::floor(minimum / maximumSpacing) * maximumSpacing - maximumSpacing;
+        maximum = glm::ceil(maximum / maximumSpacing) * maximumSpacing + maximumSpacing;
+        fixedDescription.name = "Fixed World DDGI";
+        fixedDescription.mode = GIProbeRegionMode::Adaptive;
+        fixedDescription.worldOnly = gi.world.enabled;
+        fixedDescription.followView = false;
+        fixedDescription.probeSpacing = gi.fixedWorld.minProbeSpacing;
+        fixedDescription.size = maximum - minimum;
+        fixedDescription.center = (minimum + maximum) * 0.5f;
+        fixedDescription.trace = gi.fixedWorld.trace;
+        fixedDescription.normalBias = gi.fixedWorld.normalBias;
+        activeRegions = {&fixedDescription};
+        VANS_LOG("[GILayout] Fixed world bounds " << minimum.x << "," << minimum.y << "," << minimum.z
+            << ".." << maximum.x << "," << maximum.y << "," << maximum.z);
     }
 
     m_State->m_GIRegions.clear();
     m_State->m_GIRegions.reserve(activeRegions.size());
-    m_State->m_HasAdaptiveRegions = HasAdaptiveGIRegions(gi);
+    m_State->m_HasAdaptiveRegions = fixedWorld || HasAdaptiveGIRegions(gi);
     m_State->m_MaxComputeGroupsX = device->GetDeviceProperties().limits.maxComputeWorkGroupCount[0];
     m_State->m_ProbeLayout = {};
     if (activeRegions.size() > kGIMaximumRegionCount)
@@ -496,6 +553,13 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     for (const auto* description : activeRegions)
     {
         auto resolved=ResolveGIRegion(*description);
+        if (fixedWorld)
+        {
+            resolved.volumeSize = fixedDescription.size;
+            resolved.volumeMin = fixedDescription.center - fixedDescription.size * 0.5f;
+            resolved.gridDimensions = glm::uvec3(1);
+            resolved.probeCount = 0;
+        }
         if (IsAdaptiveGIRegion(resolved) && description->followView)
             throw std::runtime_error("Adaptive GI regions require fixed bounds; Follow View uses a uniform grid");
         if (resolved.scrolling)
@@ -513,30 +577,27 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             if (resolvedRegions[index].scrolling)
                 ApplyScrollingGrid(resolvedRegions[index], m_State->m_Clipmap.Grid(clipmapIndices[index]));
     }
-    if (gi.world.enabled)
-    {
-        m_State->world = std::make_unique<VansGIWorld>();
-        m_State->world->Initialize(*device,*scene,gi.world,m_State->hasHardwareGeometry,GI_PROBE_LIGHTING_TEXELS_PER_FRAME,materials);
-        VANS_LOG("[GIWorld] enabled bufferCapacityBytes=" << m_State->world->BufferCapacityBytes()
-            << " pendingBricks=" << m_State->world->PendingBricks());
-    }
     if (m_State->m_HasAdaptiveRegions)
     {
         VansSceneGeometrySnapshot geometry;
         std::string error;
-        if (!VansSceneGeometrySnapshot::Capture(*scene, *device, geometry, error))
+        if (fixedWorld) geometry = std::move(fixedGeometry);
+        else if (!VansSceneGeometrySnapshot::Capture(*scene, *device, geometry, error))
             throw std::runtime_error("GI geometry capture failed: " + error);
         auto fixedRegions = resolvedRegions;
         for (auto& region : fixedRegions) if (!IsAdaptiveGIRegion(region)) region.enabled = false;
-        if (!m_State->m_ProbeLayout.Build(
-            fixedRegions, gi.placement, geometry, m_State->world.get(), error))
+        const bool built = fixedWorld ? m_State->m_ProbeLayout.BuildFixedWorld(fixedRegions.front(), gi.fixedWorld,
+            geometry, m_State->world.get(), m_WorldLayoutEpoch, error, &fixedReceivers) : m_State->m_ProbeLayout.Build(
+            fixedRegions, gi.placement, geometry, m_State->world.get(), error);
+        if (!built)
             throw std::runtime_error("GI sparse layout failed: " + error);
         const auto& stats = m_State->m_ProbeLayout.Stats();
         VANS_LOG("[GILayout] leaves=" << m_State->m_ProbeLayout.Leaves().size() << " nodes=" << m_State->m_ProbeLayout.Nodes().size()
             << " spacing=" << stats.finestSpacing << ".." << stats.coarsestSpacing
             << " constraints=" << stats.constrainedPositions
             << " parentCells=" << stats.parentCells << " parentProbes=" << stats.parentPositions
-            << " parentMaxSize=" << gi.placement.parentProbeMaxSize << " coverageSplits=" << stats.coverageSplits);
+            << " parentMaxSize=" << (fixedWorld?gi.fixedWorld.MaximumProbeSpacing():gi.placement.parentProbeMaxSize)
+            << " coverageSplits=" << stats.coverageSplits);
     }
     {
         std::vector<std::vector<VansGIProbeAtlasResidency::Source>> sources(resolvedRegions.size());
@@ -558,9 +619,9 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             }
         }
         std::string error;
-        if(!m_State->m_AtlasResidency.Configure(sources,uint64_t(gi.placement.residentAtlasMiB)*1024u*1024u,
+        if(!m_State->m_AtlasResidency.Configure(sources,uint64_t(fixedWorld ? gi.fixedWorld.residentPoolMiB : gi.placement.residentAtlasMiB)*1024u*1024u,
             std::min(device->GetDeviceProperties().limits.maxImageArrayLayers,
-                uint32_t(device->GetDeviceProperties().limits.maxStorageBufferRange/(VansGIProbeAtlasResidency::ProbesPerPage*GI_PROBE_REFRESH_RAYS*16u))),error))throw std::runtime_error(error);
+                uint32_t(device->GetDeviceProperties().limits.maxStorageBufferRange/(VansGIProbeAtlasResidency::ProbesPerPage*GI_PROBE_REFRESH_RAYS*16u))),error,fixedWorld,fixedWorld))throw std::runtime_error(error);
     }
     {
         std::string error;
@@ -611,6 +672,12 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     m_State->m_ScrollDataOffset = layoutData[3].w;
     const auto residencyData=m_State->m_AtlasResidency.GPUData();
     m_State->m_ResidencyDataOffset=uint32_t(layoutData.size());m_State->m_ResidencyDataWords=uint32_t(residencyData.size());
+    if(fixedWorld)
+    {
+        m_State->m_DependencyDataOffset=m_State->m_ResidencyDataOffset+residencyData[2].w;
+        // 日常采样发布在依赖区前结束，后续主请求标记及首份覆盖提示均留在工作布局。
+        m_State->m_DependencyDataWords=m_State->m_ResidencyDataWords-residencyData[2].w;
+    }
     layoutData[4].x=m_State->m_ResidencyDataOffset;
     layoutData.insert(layoutData.end(),residencyData.begin(),residencyData.end());
     const VkDeviceSize layoutBytes = layoutData.size() * sizeof(glm::uvec4);
@@ -639,22 +706,26 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             regionRuntime.resolved,
             gi.maxIndirectRadiance,
             gi.maxProbeRadiance,
-            gi.distanceSharpness);
+            gi.distanceSharpness,
+            fixedWorld && gi.world.enabled && !bakeScope ? gi.fixedWorld.skyTraceMaxDistance : 0.0f);
 
         regionRuntime.physicalProbeCount = IsAdaptiveGIRegion(regionRuntime.resolved)
             ? m_State->m_ProbeLayout.Regions()[regionIndex].metadata.w : uint32_t(regionRuntime.resolved.probeCount);
         regionRuntime.storageDimensions = regionRuntime.resolved.gridDimensions;
+        const uint32_t previewProbeCount = fixedWorld ? m_State->m_AtlasResidency.Layers(regionIndex)*
+            VansGIProbeAtlasResidency::ProbesPerPage : regionRuntime.physicalProbeCount;
         if (IsAdaptiveGIRegion(regionRuntime.resolved))
         {
             // 三维图像只负责预览和稳定射线散列，真实世界位置从只读布局表取得。
-            const uint32_t side = std::max(1u, uint32_t(std::ceil(std::cbrt(double(regionRuntime.physicalProbeCount)))));
+            const uint32_t side = std::max(1u, uint32_t(std::ceil(std::cbrt(double(previewProbeCount)))));
             regionRuntime.storageDimensions = {side, side,
-                std::max(1u, CeilDivide(regionRuntime.physicalProbeCount, side * side))};
+                std::max(1u, CeilDivide(previewProbeCount, side * side))};
             regionRuntime.constants.dispatchParams = glm::vec4(glm::vec3(regionRuntime.storageDimensions),
                 float(regionRuntime.resolved.raysPerProbe));
         }
         const glm::uvec3& grid = regionRuntime.storageDimensions;
-        const uint64_t probeCount64 = regionRuntime.physicalProbeCount;
+        const uint64_t probeCount64 = fixedWorld ? uint64_t(m_State->m_AtlasResidency.Layers(regionIndex))*
+            VansGIProbeAtlasResidency::ProbesPerPage : regionRuntime.physicalProbeCount;
         // 临时缓存只容纳本帧预算；每个入选 probe 总是完整追踪。
         const uint32_t workCapacity=std::min({regionRuntime.physicalProbeCount,
             gi.placement.maxProbeUpdatesPerFrame,GI_PROBE_LIGHTING_TEXELS_PER_FRAME/regionRuntime.resolved.raysPerProbe});
@@ -754,15 +825,23 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI visibility origin history");
     }
 
-    const auto* previewRegion = GetPreviewRegion(m_State->settings);
-    auto previews = CreateGIPreviewTargets(*device, *commandBuffer,
-        previewRegion ? glm::uvec2(previewRegion->storageDimensions) : glm::uvec2(0));
-    for (size_t i = 0; i < previews.size(); ++i) m_State->m_GIRTPreviewTextures[i] = previews[i].release();
+    if (!bakeScope)
+    {
+        const auto* previewRegion = GetPreviewRegion(m_State->settings);
+        auto previews = CreateGIPreviewTargets(*device, *commandBuffer,
+            previewRegion ? glm::uvec2(previewRegion->storageDimensions) : glm::uvec2(0));
+        for (size_t i = 0; i < previews.size(); ++i) m_State->m_GIRTPreviewTextures[i] = previews[i].release();
+    }
 
     if (m_State->hasHardwareGeometry)
     {
     //提前生成pipeline
     CreateRayTraceDescriptorSets(device, blasMeshCount);
+    if (!IsBindlessTextureCountSupported(geometry.textureBindings.size()))
+        VANS_LOG_ERROR("[RayTracing] Bindless texture heap overflow: requested=" << geometry.textureBindings.size()
+            << ", capacity=" << MAX_BINDLESS_TEXTURES << ". Excess descriptors will not be submitted.");
+    m_State->m_RayTextureTable = scene->GetMaterialManager()->CreateBindlessTextureTable(geometry.textureBindings);
+    m_State->m_RayTextureReplicas.resize(m_State->m_RayTracingDescriptorSets.size());
 
     //创建instance data的buffer
     RequireGIResource(m_State->m_BLASInstanceBuffer.CreatVulkanBuffer(device->GetLogicDevice(),
@@ -916,15 +995,26 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     }
     CreateGIProbeStateDescriptorSets(device);
 
-	m_State->m_GIRTPreviewShader = shaderManager.FindComputeShader("GIRTPreview");
-	if (!m_State->m_GIRTPreviewShader)
-	{
-		throw std::runtime_error("[CreateRayTracingResource] One or more managed GI compute shaders are unavailable");
-	}
-	CreateGIRTPreviewDescriptorSets(device);
+    if (!bakeScope)
+    {
+        m_State->m_GIRTPreviewShader = shaderManager.FindComputeShader("GIRTPreview");
+        if (!m_State->m_GIRTPreviewShader)
+            throw std::runtime_error("[CreateRayTracingResource] One or more managed GI compute shaders are unavailable");
+        CreateGIRTPreviewDescriptorSets(device);
+    }
 
-    if (m_State->hasHardwareGeometry) RequireGIResource(m_State->m_VansRayTracingShader->GetRayTracingPipeline(
-        device, { m_State->m_RayTracingSetLayout }) != nullptr, "Failed to create GI ray tracing pipeline");
+    if (m_State->hasHardwareGeometry)
+    {
+        auto& shader = *m_State->m_VansRayTracingShader;
+        const std::vector<VkDescriptorSetLayout> layouts{m_State->m_RayTracingSetLayout};
+        if (bakeScope)
+        {
+            m_OffscreenRayPipeline = shader.CreateRayTracingPipeline(device, layouts);
+            RequireGIResource(m_OffscreenRayPipeline != nullptr, "Failed to create offscreen GI ray tracing pipeline");
+        }
+        else
+            RequireGIResource(shader.GetRayTracingPipeline(device, layouts) != nullptr, "Failed to create GI ray tracing pipeline");
+    }
 
     m_State->m_LightingChanges = {};
 	m_State->m_GIRTPreviewRequestFrames = 0;
@@ -941,7 +1031,8 @@ void VansGraphics::VansRayTracing::UpdateGISettings(VansVKDevice* device,
 
     const std::vector<const GIProbeRegionDesc*> activeRegions = BuildActiveGIRegionOrder(gi);
 
-    const size_t updateCount = std::min(m_State->m_GIRegions.size(), activeRegions.size());
+    const bool fixedWorld = gi.mode == VansGIMode::FixedWorldDDGI;
+    const size_t updateCount = fixedWorld ? m_State->m_GIRegions.size() : std::min(m_State->m_GIRegions.size(), activeRegions.size());
     std::vector<GIResolvedRegion> resolved;
     std::vector<VansGIProbeDispatchParameters> constants;
     resolved.reserve(updateCount);
@@ -949,7 +1040,7 @@ void VansGraphics::VansRayTracing::UpdateGISettings(VansVKDevice* device,
     for (size_t regionIndex = 0; regionIndex < updateCount; ++regionIndex)
     {
         const GIRegionRuntime& region = m_State->m_GIRegions[regionIndex];
-        resolved.push_back(ResolveGIRegion(*activeRegions[regionIndex]));
+        resolved.push_back(fixedWorld ? region.resolved : ResolveGIRegion(*activeRegions[regionIndex]));
         if (resolved.back().scrolling)
         {
             ApplyScrollingGrid(resolved.back(), m_State->m_Clipmap.Grid(region.clipmapLevel));
@@ -959,7 +1050,8 @@ void VansGraphics::VansRayTracing::UpdateGISettings(VansVKDevice* device,
             resolved.back(),
             gi.maxIndirectRadiance,
             gi.maxProbeRadiance,
-            gi.distanceSharpness);
+            gi.distanceSharpness,
+            region.constants.gridParams.w);
         value.dispatchParams = glm::vec4(glm::vec3(region.storageDimensions), float(resolved.back().raysPerProbe));
         value.frameParams.x = region.constants.frameParams.x;
         constants.push_back(value);
@@ -992,7 +1084,7 @@ void VansGraphics::VansRayTracing::UpdateGISettings(VansVKDevice* device,
     for (size_t index = 0; index < updateCount; ++index)
     {
         if (!GIProbeTraceSettingsEqual(m_State->m_GIRegions[index].resolved.trace, resolved[index].trace))
-            m_State->m_PendingQueryRegionResets |= 1u << index;
+            QueueProbeGeometryReset(GIQueueCpuTraceSettingsReset,1u << index);
         m_State->m_GIRegions[index].resolved = std::move(resolved[index]);
         m_State->m_GIRegions[index].constants = constants[index];
     }
@@ -1037,7 +1129,7 @@ void VansGraphics::VansRayTracing::QueueLayoutParameters(const std::vector<GIRes
 void VansGraphics::VansRayTracing::UpdateAtlasResidency(glm::vec3 center)
 {
     if(!m_State->m_AtlasResidency.NeedsMove(center))return;
-    if(m_State->m_GIFeedbackFence!=VK_NULL_HANDLE)throw std::logic_error("GI atlas residency requires retired feedback");
+    if(m_State->m_GIRecordingFence!=VK_NULL_HANDLE)throw std::logic_error("GI atlas residency cannot change during an unresolved recording");
     // 页表为小型 CPU 数据；全部调度资格验证后再发布映射，失败不会改变活动布局。
     auto residency=m_State->m_AtlasResidency;
     auto changes=residency.Move(center);
@@ -1058,8 +1150,24 @@ void VansGraphics::VansRayTracing::UpdateAtlasResidency(glm::vec3 center)
     for(auto& change:changes)
     {
         auto& clear=m_State->m_GIRegions[change.region].pendingStateClears;
-        clear.insert(clear.end(),change.cleared.begin(),change.cleared.end());
+        if (m_State->m_AtlasResidency.IsFixedWorld())
+        {
+            for (uint32_t probe : change.cleared)
+                if (const uint32_t slot=m_State->m_AtlasResidency.Slot(change.region,probe);
+                    slot != VansGIProbeAtlasResidency::Invalid) m_State->m_GIRegions[change.region].pendingSlotClears.push_back(slot);
+        }
+        else clear.insert(clear.end(),change.cleared.begin(),change.cleared.end());
     }
+}
+
+void VansGraphics::VansRayTracing::SetProbeViewPrediction(
+    const glm::mat4& viewProjection,glm::vec3 position,glm::vec2 temporalJitterNdc)
+{
+    if(!std::isfinite(temporalJitterNdc.x) || !std::isfinite(temporalJitterNdc.y))
+        throw std::invalid_argument("Nonfinite GI temporal-jitter support guard");
+    m_State->m_QueueFrame.viewProjection=viewProjection;
+    m_State->m_QueueFrame.viewPosition=glm::vec4(position,1.f);
+    m_State->m_QueueFrame.supportViewGuard=glm::vec4(glm::abs(temporalJitterNdc),0.f,0.f);
 }
 
 void VansGraphics::VansRayTracing::SetWorldViewCenter(glm::vec3 center)
@@ -1069,8 +1177,8 @@ void VansGraphics::VansRayTracing::SetWorldViewCenter(glm::vec3 center)
     if (!std::any_of(m_State->m_GIRegions.begin(), m_State->m_GIRegions.end(),
         [this, center](const auto& region){return region.resolved.scrolling && center != m_State->m_Clipmap.Grid(region.clipmapLevel).Center();}))
     { if (m_State->world) m_State->world->SetViewCenter(center); return; }
-    if (m_State->m_GIFeedbackFence != VK_NULL_HANDLE)
-        throw std::logic_error("GI scrolling requires retired previous-frame feedback");
+    if (m_State->m_GIRecordingFence != VK_NULL_HANDLE)
+        throw std::logic_error("GI scrolling cannot change during an unresolved recording");
     const size_t count = m_State->m_GIRegions.size();
     bool recycled = false;
     std::vector<GIResolvedRegion> resolved; resolved.reserve(count);
@@ -1191,15 +1299,20 @@ bool VansGraphics::VansRayTracing::ApplyWorldColorPatch(uint32_t map,uint32_t x,
     return !m_State->world || m_State->world->ApplyColorPatch(map,x,y,w,h,pixels);
 }
 
-bool VansGraphics::VansRayTracing::ApplyWorldHeightPatch(uint32_t x,uint32_t z,uint32_t w,uint32_t h,const std::vector<uint8_t>& pixels)
+bool VansGraphics::VansRayTracing::ApplyWorldHeightPatch(uint32_t x,uint32_t z,uint32_t w,uint32_t h,
+    const std::vector<uint8_t>& pixels, bool retainFixedProbeLayout)
 {
     if(!m_State->world)return true;
-    // 几何自适应布局有增删位置的需求，待其增量拓扑事务接入；不能沿用已失效的位置表。
-    if(m_State->m_GIFeedbackFence!=VK_NULL_HANDLE)return false;
-    if(m_State->m_HasAdaptiveRegions && std::any_of(m_State->m_GIRegions.begin(),m_State->m_GIRegions.end(),
+    if(m_State->m_GIRecordingFence!=VK_NULL_HANDLE)return false;
+    // 道路作者预览沿用已装配的固定探针位置，按新高度更新追踪数据与探针状态。
+    // 正式装配和其他高度更新继续采用几何自适应布局的原有准入规则。
+    const bool retainLayout = retainFixedProbeLayout && m_State->m_AtlasResidency.IsFixedWorld();
+    if(!retainLayout && m_State->m_HasAdaptiveRegions && std::any_of(m_State->m_GIRegions.begin(),m_State->m_GIRegions.end(),
         [](const auto& region){return region.resolved.worldOnly && IsAdaptiveGIRegion(region.resolved);}))return false;
     GIWorldHeightData::Patch changed;
     if(!m_State->world->ApplyHeightPatch(x,z,w,h,pixels,changed))return false;
+    if (retainLayout && changed.heights.empty()) return true;
+    m_State->m_PendingQueueCpuEventSourceMask|=GIQueueCpuHeightPatchGeometryReset;
     InvalidateWorldGeometry(GIWorldDirtyRegions({{changed.minimum,changed.maximum}}));
     return true;
 }
@@ -1207,13 +1320,16 @@ bool VansGraphics::VansRayTracing::ApplyWorldHeightPatch(uint32_t x,uint32_t z,u
 bool VansGraphics::VansRayTracing::QueueWorldSourceChanges(GIVoxelSourceChanges changes)
 {
     if(!m_State->world)return true;
-    if(m_State->m_HasAdaptiveRegions && std::any_of(m_State->m_GIRegions.begin(),m_State->m_GIRegions.end(),
+    // 固定目录不随 PCG 驻留变化重建；来源变更沿世界场的脏区事务更新遮挡和已有槽。
+    if(m_State->settings.mode!=VansGIMode::FixedWorldDDGI && m_State->m_HasAdaptiveRegions && std::any_of(m_State->m_GIRegions.begin(),m_State->m_GIRegions.end(),
         [](const auto& region){return region.resolved.worldOnly && IsAdaptiveGIRegion(region.resolved);}))return false;
     return m_State->world->QueueSourceChanges(std::move(changes));
 }
 
 void VansGraphics::VansRayTracing::InvalidateWorldGeometry(const GIWorldDirtyRegions& changed)
 {
+    m_State->m_PendingQueueCpuEventSourceMask|=GIQueueCpuWorldGeometryReset;
+    if(m_State->m_AtlasResidency.IsGpuManaged()){QueueProbeGeometryReset(GIQueueCpuWorldGeometryReset);return;}
     for(uint32_t index=0;index<m_State->m_GIRegions.size();++index)
     {
         auto& region=m_State->m_GIRegions[index];const auto& resolved=region.resolved;
@@ -1242,6 +1358,8 @@ void VansGraphics::VansRayTracing::InvalidateWorldGeometry(const GIWorldDirtyReg
 
 void VansGraphics::VansRayTracing::InvalidateSceneGeometry(const GIWorldDirtyRegions& changed)
 {
+    m_State->m_PendingQueueCpuEventSourceMask|=GIQueueCpuSceneGeometryReset;
+    if(m_State->m_AtlasResidency.IsGpuManaged()){QueueProbeGeometryReset(GIQueueCpuSceneGeometryReset);return;}
     for(std::uint32_t index=0;index<m_State->m_GIRegions.size();++index)
     {
         const auto& region=m_State->m_GIRegions[index];const auto& resolved=region.resolved;
@@ -1271,13 +1389,22 @@ void VansGraphics::VansRayTracing::InvalidateSceneGeometry(const GIWorldDirtyReg
 void VansGraphics::VansRayTracing::PrepareWorldUpdates()
 {
     VANS_CPU_SCOPE(GIProfileScope(GICostStage::WorldPublish));
-    if(m_State->m_GIFeedbackFence!=VK_NULL_HANDLE)
-        throw std::logic_error("World geometry publication requires retired GI feedback");
+    if(m_State->m_GIRecordingFence!=VK_NULL_HANDLE)
+        throw std::logic_error("World geometry cannot publish during an unresolved GI recording");
     if(m_State->world)
     {
         try
         {
-            if(const auto changed=m_State->world->PrepareUpdates())InvalidateWorldGeometry(*changed);
+            if(const auto changed=m_State->world->PrepareUpdates())
+            {
+                m_State->m_PendingQueueCpuEventSourceMask|=GIQueueCpuWorldPreparedSourceDelta;
+                if(changed->residencyOnly && m_State->m_AtlasResidency.IsGpuManaged())
+                {
+                    m_State->m_PendingWorldResidencyRefresh=true;
+                    m_State->m_PendingQueueCpuEventSourceMask|=GIQueueCpuWorldResidencyRefresh;
+                }
+                else InvalidateWorldGeometry(changed->regions);
+            }
         }
         catch(...)
         {
@@ -1290,9 +1417,18 @@ void VansGraphics::VansRayTracing::PrepareWorldUpdates()
 
 void VansGraphics::VansRayTracing::RecordWorldProbeInvalidation(VansVKCommandBuffer& command)
 {
-    for(auto& region:m_State->m_GIRegions)
+    for(size_t regionIndex=0;regionIndex<m_State->m_GIRegions.size();++regionIndex)
     {
-        auto& cleared=region.pendingStateClears;if(cleared.empty())continue;
+        auto& region=m_State->m_GIRegions[regionIndex];
+        auto& cleared=region.pendingStateClears;
+        if(m_State->m_AtlasResidency.IsFixedWorld())
+        {
+            for(uint32_t probe:cleared)
+                if(const uint32_t slot=m_State->m_AtlasResidency.Slot(regionIndex,probe);
+                    slot!=VansGIProbeAtlasResidency::Invalid)region.pendingSlotClears.push_back(slot);
+            cleared=std::move(region.pendingSlotClears);region.pendingSlotClears.clear();
+        }
+        if(cleared.empty())continue;
         std::sort(cleared.begin(),cleared.end());cleared.erase(std::unique(cleared.begin(),cleared.end()),cleared.end());
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1308,13 +1444,24 @@ void VansGraphics::VansRayTracing::RecordWorldProbeInvalidation(VansVKCommandBuf
         }
         barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,{barrier});
-        region.samplingStateChanges.insert(region.samplingStateChanges.end(),cleared.begin(),cleared.end());
-        cleared.clear();
     }
+}
+
+void VansGraphics::VansRayTracing::MarkGIQueueGlobalLighting(uint32_t source)
+{
+    const uint32_t stamp=m_State->m_QueueSerial+1u;
+    if(m_State->m_QueueGlobalLighting!=stamp)m_State->m_QueueGlobalLightingSourceMask=0u;
+    m_State->m_QueueGlobalLighting=stamp;m_State->m_LastLightingInputFrame=stamp;
+    m_State->m_QueueGlobalLightingSourceMask|=source;
+    m_State->m_PendingQueueCpuEventSourceMask|=source;
 }
 
 void VansGraphics::VansRayTracing::InvalidateLocalLighting(const VansGILightingBounds& bounds, float changeAmount, bool worldOnly)
 {
+    const uint32_t source=worldOnly?GIQueueCpuWorldMaterialLighting:GIQueueCpuLocalLighting;
+    m_State->m_PendingQueueCpuEventSourceMask|=source;
+    if(m_State->m_AtlasResidency.IsGpuManaged())
+    {MarkGIQueueGlobalLighting(source);return;}
     for (size_t index = 0; index < m_State->m_GIRegions.size(); ++index)
     {
         const auto& region = m_State->m_GIRegions[index];
@@ -1355,45 +1502,104 @@ void VansGraphics::VansRayTracing::InvalidateLocalLighting(const VansGILightingB
     }
 }
 
+void VansGraphics::VansRayTracing::AcceptGIProbeUpdate(uint64_t ownerRenderFrameSerial)
+{
+    if (m_State->m_GIRecordingFence == VK_NULL_HANDLE ||
+        m_State->m_GIRecordingOwner != ownerRenderFrameSerial ||
+        !m_State->m_GIFrameWorkComplete)
+        return;
+
+    auto& slot = m_State->m_QueueReadbacks.at(m_State->m_QueueSlot);
+    slot.work = m_State->m_RecordedGIFrameWork;
+    slot.work.available = true;
+    m_State->m_AcceptedProbeLightingSlot = m_State->m_AcceptedProbeLightingSlot == 1u ? 2u : 1u;
+    m_State->m_RecordedQueueRequests = {};
+    m_State->m_GIFrameWorkComplete = false;
+    m_State->m_GIRecordingFence = VK_NULL_HANDLE;
+    m_State->m_GIRecordingOwner = 0;
+}
+
 void VansGraphics::VansRayTracing::CompleteGIProbeUpdate(VkFence completionFence)
 {
-    if(completionFence==VK_NULL_HANDLE || completionFence!=m_State->m_GIFeedbackFence)return;
-    auto& slot=m_State->m_QueueReadbacks.at(m_State->m_QueueSlot);
-    if(slot.pending && m_State->m_GIFrameWorkComplete)
+    if(completionFence==VK_NULL_HANDLE)return;
+    // 同步维护录制由调用者确认 fence 完成，普通渲染已在提交成功时确认。
+    if(completionFence == m_State->m_GIRecordingFence)
     {
+        AcceptGIProbeUpdate(m_State->m_GIRecordingOwner);
+        if(m_State->m_GIRecordingFence != VK_NULL_HANDLE)
+            DiscardGIProbeUpdate(m_State->m_GIRecordingOwner);
+    }
+    const auto it = std::find_if(m_State->m_QueueReadbacks.begin(),m_State->m_QueueReadbacks.end(),
+        [completionFence](const auto& slot){ return slot.fence == completionFence; });
+    if(it != m_State->m_QueueReadbacks.end() && it->work.available)
+    {
+        auto& slot = *it;
         slot.buffer.InvalidateMappedRange(0,sizeof(GIProbeQueueStats));
         GIProbeQueueStats stats;std::memcpy(&stats,slot.buffer.GetMappedPtr(),sizeof(stats));
         if(stats.frame.x!=slot.serial || stats.frame.y!=m_State->m_GIRegions.size())
             throw std::runtime_error("GI queue statistics identity mismatch");
-        auto work=m_State->m_RecordedGIFrameWork;work.available=true;
-        m_State->m_LastGpuLightingPending=0;
+        auto work=slot.work;
+        // 只把同一实际输入附在这份退役 GPU 统计上；不拿最新 getter 补旧批次。
+        if(!work.queueInput.available || work.queueInput.queueInputSerial32!=stats.frame.x ||
+            work.queueInput.regionCount!=stats.frame.y || work.queueInput.renderFrameSerial!=work.renderFrameNumber)
+            work.queueInput={};
         for(uint32_t index=0;index<stats.frame.y;++index)
         {
             const auto& result=stats.regions[index];auto& regionWork=work.regions[index];
             regionWork.probeUpdates=result.jobs.x;regionWork.primaryRays=result.rays.x;
             regionWork.hardwareRays=result.rays.y;regionWork.worldRays=result.rays.z;
-            m_State->m_LastGpuLightingPending+=result.demand.z;
+            regionWork.completedProbes=result.jobs.y;regionWork.failedProbes=result.jobs.z;
+            regionWork.reusedGeometry=result.jobs.w;regionWork.lightingDirections=result.rays.w;
+            regionWork.queryFailures=result.failures;
+            regionWork.schedulingDemand=result.demand;
+            regionWork.fixedWorld=m_State->settings.mode==VansGIMode::FixedWorldDDGI;
+            if(regionWork.fixedWorld)
+            {
+                regionWork.logicalProbes=m_State->m_GIRegions[index].physicalProbeCount;
+                regionWork.physicalProbes=uint32_t(m_State->m_GIRegions[index].probeStateBuffer.GetBufferSize()/48u);
+                regionWork.missingResidency=result.residency.x-result.residency.y;
+                regionWork.newResidency=result.residency.y;
+                regionWork.requestedProbes=result.fixedWorld.x+regionWork.missingResidency;
+                regionWork.residentProbes=result.fixedWorld.y;regionWork.eligibleProbes=result.fixedWorld.z;
+                regionWork.publishedEligible=result.fixedWorld.w;
+                regionWork.offscreenPublications=result.residency.z;regionWork.maximumEligibleAge=result.residency.w;
+                regionWork.residencyPressure=result.pressure;
+                regionWork.transportRequests=result.transport;
+                regionWork.support=result.support;
+            }
         }
         m_WorkPublication->PublishProbes(work);
-        // 只有实际完成的GPU输入才可从CPU待发送队列移除；取消提交必须保留局部改灯请求。
-        m_State->m_QueueEvents.clear();m_State->m_PendingQueryRegionResets=0;
     }
-    slot.pending=false;slot.fence=VK_NULL_HANDLE;
-    m_State->m_GIFrameWorkComplete=false;m_State->m_GIFeedbackFence=VK_NULL_HANDLE;
+    if(it != m_State->m_QueueReadbacks.end())
+    {
+        it->work = {};
+        it->fence = VK_NULL_HANDLE;
+    }
 }
 
-void VansGraphics::VansRayTracing::DiscardGIProbeUpdate()
+void VansGraphics::VansRayTracing::DiscardGIProbeUpdate(uint64_t ownerRenderFrameSerial)
 {
-    if (m_State->m_GIFeedbackFence == VK_NULL_HANDLE) return;
+    InvalidateRecordedGIQueueInput();
+    // 新帧尚未 Prepare 时的失败不能丢弃上一帧已经提交的反馈批次。
+    if (m_State->m_GIRecordingFence == VK_NULL_HANDLE ||
+        m_State->m_GIRecordingOwner != ownerRenderFrameSerial) return;
     // A cancelled frame may still have submitted its update. Keep diagnostic
     // storage alive until a later completed update or the drained scene teardown.
-    m_State->m_GIFeedbackFence = VK_NULL_HANDLE;
+    auto& slot = m_State->m_QueueReadbacks.at(m_State->m_QueueSlot);
+    if(slot.fence == m_State->m_GIRecordingFence && !slot.work.available)
+        slot.fence = VK_NULL_HANDLE;
+    auto& requests = m_State->m_RecordedQueueRequests;
+    m_State->m_QueueEvents.insert(m_State->m_QueueEvents.begin(),requests.events.begin(),requests.events.end());
+    m_State->m_PendingQueryRegionResets |= requests.regionResets;
+    m_State->m_PendingQueueCpuEventSourceMask |= requests.sourceMask;
+    m_State->m_PendingWorldResidencyRefresh |= requests.worldResidencyRefresh;
+    requests = {};
+    m_State->m_GIRecordingFence = VK_NULL_HANDLE;m_State->m_GIRecordingOwner = 0;
     m_State->m_RecordedGIFrameWork = {};m_State->m_GIFrameWorkComplete = false;
-    m_State->m_QueueReadbacks.at(m_State->m_QueueSlot).pending=false;
     // 页表/高度上传可能仅完成录制或部分执行，不能继续相信 CPU 的已发布标记。
     if (m_State->world) m_State->world->InvalidateSources();
     // 被取消或失败的提交没有可靠回读；下一批从完整方向周期重建。
-    QueueProbeGeometryReset();
+    QueueProbeGeometryReset(GIQueueCpuCancelledFrameReset);
     m_State->m_FullSamplingPublication=true;
     // 已录制的页表/滚动上传可能未执行，重新排队而非信任 CPU 已消费的 pending 标记。
     m_State->m_PendingResidencyData=m_State->m_AtlasResidency.GPUData();
@@ -1410,30 +1616,35 @@ void VansGraphics::VansRayTracing::DiscardGIProbeUpdate()
 void VansGraphics::VansRayTracing::PrepareGIProbeUpdate(
 	const VansRenderLightFrameData& lightFrame,
 	VansSSGIHistory& ssgiHistory, VkFence completionFence,
-    const VansGILightingContentChanges& contentChanges)
+    const VansGILightingContentChanges& contentChanges, uint64_t ownerRenderFrameSerial)
 {
     VANS_CPU_SCOPE(GIProfileScope(GICostStage::ProbePrepare));
     if (!m_State->m_RTResourcesReady || m_State->m_GIRegions.empty())
         return;
 
-    if (m_State->m_GIFeedbackFence != VK_NULL_HANDLE || completionFence == VK_NULL_HANDLE)
-        throw std::runtime_error("GI feedback reused before its frame completion");
+    if (m_State->m_GIRecordingFence != VK_NULL_HANDLE || completionFence == VK_NULL_HANDLE)
+        throw std::runtime_error("GI recording reused before resolving its submission");
     // 材质编辑也可能改变覆盖和单面命中，必须等上一批反馈退役后重建两类历史。
     if (m_State->m_ClothLightingChanged)
     {
-        QueueProbeGeometryReset();
+        QueueProbeGeometryReset(GIQueueCpuClothMaterialReset);
         m_State->m_FullSamplingPublication=true;
         ssgiHistory.Invalidate();
         m_State->m_ClothLightingChanged = false;
     }
-    if(m_State->m_PendingQueryRegionResets!=0u)ssgiHistory.Invalidate();
     PrepareWorldUpdates();
-    // 旧反馈先退役并交换 CPU 页表，再登记本次提交；后续准备失败同样执行取消恢复。
-    m_State->m_GIFeedbackFence = completionFence;
+    if(m_State->m_PendingQueryRegionResets!=0u)ssgiHistory.Invalidate();
+    // 先准备 CPU 页表，再登记本次录制；后续准备失败同样执行取消恢复。
+    m_State->m_GIRecordingFence = completionFence;
+    m_State->m_GIRecordingOwner = ownerRenderFrameSerial;
     m_State->m_RecordedGIFrameWork = {};m_State->m_GIFrameWorkComplete = false;
     const auto lightingChanges = m_State->m_LightingChanges.Update(lightFrame, contentChanges);
+    auto& localLightDiff=m_State->m_RecordedGIFrameWork.queueInput.localLightDiff;
+    localLightDiff=lightingChanges.localLightDiff;
+    localLightDiff.preparationRenderFrameSerial=m_State->queueDevice?m_State->queueDevice->GetFrameRecordingSerial():0u;
+    if(localLightDiff.preparationRenderFrameSerial==0u)localLightDiff.available=false;
     // 表面纹理和自发光编辑使命中材质失效；灯光及其投影纹理变化只需重光照。
-    if(contentChanges.surfaces>0.0f)QueueProbeGeometryReset();
+    if(contentChanges.surfaces>0.0f)QueueProbeGeometryReset(GIQueueCpuSurfaceContentReset);
     auto notifyScreenLighting = [&](const VansGILightingChanges& changes)
     {
         if (!changes.Any()) return;
@@ -1444,13 +1655,21 @@ void VansGraphics::VansRayTracing::PrepareGIProbeUpdate(
                 const float spacing = std::max({region.resolved.probeSpacing,
                     m_State->settings.placement.maxProbeSpacing, m_State->settings.placement.parentProbeMaxSize});
                 // 同时包含 probe 追踪、插值/偏移和屏幕射线可到达的接收点；不复制 Shader 距离上限。
-                gatherReach = std::max(gatherReach, 2.0f * region.resolved.trace.maxDistance + 3.0f * spacing);
+                const float baseDistance = region.resolved.trace.maxDistance;
+                const float probeReach = std::max(baseDistance, region.constants.gridParams.w);
+                const float screenReach = std::max(baseDistance, m_State->settings.screenProbeHardwareTraceDistance);
+                gatherReach = std::max(gatherReach, screenReach + probeReach + 3.0f * spacing);
             }
         ssgiHistory.NotifyLighting(changes, gatherReach);
     };
     if(lightingChanges.global && lightingChanges.changeAmount>0.f)
-    {m_State->m_QueueGlobalLighting=m_State->m_QueueSerial+1u;m_State->m_LastLightingInputFrame=m_State->m_QueueGlobalLighting;}
-    else if (lightingChanges.local) InvalidateLocalLighting(*lightingChanges.local, lightingChanges.changeAmount, false);
+    {MarkGIQueueGlobalLighting(GIQueueCpuTrackerGlobalLighting|
+        (contentChanges.surfaces>0.f?GIQueueCpuSurfaceContentReset:0u));}
+    else if (lightingChanges.local)
+    {
+        InvalidateLocalLighting(*lightingChanges.local, lightingChanges.changeAmount, false);
+        localLightDiff.localActionCalled=true;
+    }
     notifyScreenLighting(lightingChanges);
     if (m_State->world)
         if (const auto changed = m_State->world->TakeLightingChanges())
@@ -1461,9 +1680,9 @@ void VansGraphics::VansRayTracing::PrepareGIProbeUpdate(
             worldLighting.local = VansGILightingBounds{changed->minimum, changed->maximum};
             notifyScreenLighting(worldLighting);
         }
-    ssgiHistory.SetProbeLightingPending(m_State->m_LastGpuLightingPending!=0u ||
-        m_State->m_LastLightingInputFrame>m_State->m_QueueSerial);
+    ssgiHistory.SetProbeLightingInput(m_State->m_LastLightingInputFrame>m_State->m_QueueSerial);
     PrepareProbeQueueInput(completionFence);
+    m_State->m_RecordedGIFrameWork.surfaceContentChange=contentChanges.surfaces;
     for(auto& region:m_State->m_GIRegions)region.constants.frameParams.x=float(m_State->m_QueueSerial);
 
 }
@@ -1540,16 +1759,23 @@ void VansGraphics::VansRayTracing::UpdateGIProbe(
         {
             auto& region = m_State->m_GIRegions[index];
             const bool useWorld = m_State->world && region.resolved.worldOnly;
-            auto& lighting = useWorld ? m_State->world->Lighting() : *m_State->m_RayTracingPointLighting;
+            auto& lighting = m_OffscreenLighting ? *m_OffscreenLighting :
+                useWorld ? m_State->world->Lighting() : *m_State->m_RayTracingPointLighting;
             sets[1] = m_State->m_GISamplePositionLightDescriptorSets[index];
             if (useWorld)
             {
                 layouts.push_back(m_State->world->Layout());
                 sets.push_back(m_State->world->Descriptor());
             }
+            if (m_OffscreenLighting)
+            {
+                layouts.push_back(m_OffscreenLightLayout);
+                sets.push_back(m_OffscreenLightSet);
+            }
             commandBuffer->EnsureComputeShader(lighting, layouts);
             commandBuffer->DispatchComputeIndirect(lighting,region.workBuffer.GetNativeBuffer(),offsetof(GIProbeWorkHeader,lightingCommand),
                 sets,&region.constants,sizeof(region.constants));
+            if (m_OffscreenLighting) { layouts.pop_back(); sets.pop_back(); }
             if (useWorld) { layouts.pop_back(); sets.pop_back(); }
         }
     }
@@ -1665,27 +1891,14 @@ void VansGraphics::VansRayTracing::PublishGISamplingState(
     {
         const VkDeviceSize offset=VkDeviceSize(m_State->m_ResidencyDataOffset)*sizeof(glm::uvec4);
         command.CopyBuffer(layout.GetNativeBuffer(),m_State->m_SamplingProbeLayoutBuffer.GetNativeBuffer(),offset,offset,
-            VkDeviceSize(m_State->m_ResidencyDataWords)*sizeof(glm::uvec4));
+            VkDeviceSize(m_State->m_ResidencyDataWords-m_State->m_DependencyDataWords)*sizeof(glm::uvec4));
     }
     m_State->m_ResidencyChanged=false;
-    for(auto& region:m_State->m_GIRegions)
+    for (auto& region : m_State->m_GIRegions)
     {
-        region.fullHistoryCopy=true;
-        auto copies=ProbeStateCopies(region.samplingStateChanges);
-        if(region.fullHistoryCopy)
-        {
-            command.CopyBuffer(region.probeStateBuffer.GetNativeBuffer(),region.samplingProbeStateBuffer.GetNativeBuffer(),
-                0,0,region.probeStateBuffer.GetBufferSize());
-            region.fullHistoryCopy=true;
-        }
-        else command.CopyBufferRegions(region.probeStateBuffer.GetNativeBuffer(),region.samplingProbeStateBuffer.GetNativeBuffer(),copies);
-        if(!region.fullHistoryCopy)
-        {
-            auto& history=region.historyStateChanges;
-            history.insert(history.end(),region.samplingStateChanges.begin(),region.samplingStateChanges.end());
-            std::sort(history.begin(),history.end());history.erase(std::unique(history.begin(),history.end()),history.end());
-        }
-        region.samplingStateChanges.clear();
+        command.CopyBuffer(region.probeStateBuffer.GetNativeBuffer(), region.samplingProbeStateBuffer.GetNativeBuffer(),
+            0, 0, region.probeStateBuffer.GetBufferSize());
+        region.samplingStatePendingHistory = true;
     }
     m_State->m_FullSamplingPublication=false; m_State->m_LayoutParametersChanged=false;
     VkMemoryBarrier publish{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1712,6 +1925,16 @@ void VansGraphics::VansRayTracing::DispatchProbeGeometryCache(VansVKCommandBuffe
             sets,&parameters,sizeof(parameters));
     else command.DispatchComputeIndirect(shader,region.workBuffer.GetNativeBuffer(),offsetof(GIProbeWorkHeader,probeCommand),
         sets,&parameters,sizeof(parameters));
+}
+
+void VansGraphics::VansRayTracing::RefreshSkyLightingBinding()
+{
+    if (!m_State) return;
+    for (uint32_t index = 0; index < m_State->m_GIRegions.size(); ++index)
+    {
+        m_State->m_GIRegions[index].giPointLightDescriptorSetIsDirty = true;
+        BindGIPointLightData(index);
+    }
 }
 
 void VansGraphics::VansRayTracing::BindGIPointLightData(uint32_t regionIndex)
@@ -2147,10 +2370,58 @@ bool VansGraphics::VansRayTracing::PrepareClothMaterialUpdates(const VansRenderM
     return true;
 }
 
-void VansGraphics::VansRayTracing::InvalidateClothTextureDescriptors()
+bool VansGraphics::VansRayTracing::ApplyInstanceMaterialsAtIdle(VansMaterialManager& manager,
+    const VansRayTracingGeometry& current, VansRayTracingMaterialBindings& candidate)
+{
+    if (!m_State->hasHardwareGeometry)
+        return true;
+
+    auto& buffer = m_State->m_TLASInstanceMaterialBuffer;
+    const auto bytes = candidate.instances.size() * sizeof(GIInstanceMaterialGPU);
+    if (!bytes || bytes != buffer.GetBufferSize() || !m_State->m_RayTextureTable || !buffer.PersistentMap())
+        return false;
+    for (const auto& cloth : m_State->m_ClothInstanceUpdates)
+    {
+        if (cloth.instanceIndex >= candidate.instances.size())
+            return false;
+        auto& next = candidate.instances[cloth.instanceIndex];
+        const auto base = next.packedTextureIndex & GIInstanceMaterialGPU::TextureIndexMask;
+        next = cloth.material;
+        next.packedTextureIndex = (next.packedTextureIndex & ~GIInstanceMaterialGPU::TextureIndexMask) | base;
+    }
+
+    std::shared_ptr<VansVKBindlessTextureTable> nextView;
+    if (current.textureBindings != candidate.textures)
+    {
+        nextView = manager.CreateBindlessTextureTable(candidate.textures);
+        if (std::any_of(nextView->Textures().begin(), nextView->Textures().end(), [](VansTexture* texture)
+            { return !texture || !texture->GetImage().GetImageView() || !texture->GetImage().GetSampler(); }))
+            return false;
+        manager.ReuseBindlessTextureViewReplicas(*nextView, *m_State->m_RayTextureTable);
+    }
+
+    if (!buffer.SetBufferData(candidate.instances.data(), 0, bytes))
+        return false;
+    for (auto& cloth : m_State->m_ClothInstanceUpdates)
+        cloth.material = candidate.instances[cloth.instanceIndex];
+    if (nextView)
+        m_State->m_RayTextureTable = std::move(nextView);
+    return true;
+}
+
+void VansGraphics::VansRayTracing::InvalidateClothTextureDescriptors(VansScene& scene,
+    const std::vector<VansMaterialTextureBinding>& bindings)
 {
     for (auto& region : m_State->m_GIRegions) region.rayTracingDescriptorSetIsDirty.fill(true);
+    if (m_State->m_RayTextureTable)
+        scene.GetMaterialManager()->RefreshBindlessTextureView(*m_State->m_RayTextureTable, bindings);
     m_State->m_ClothLightingChanged = true;
+}
+
+bool VansGraphics::VansRayTracing::SamplesImage(VansScene& scene, VkImageView image) const
+{
+    return m_State->m_RayTextureTable &&
+        scene.GetMaterialManager()->BindlessTextureViewSamplesImage(*m_State->m_RayTextureTable, image);
 }
 
 void VansGraphics::VansRayTracing::AppendFrameResources(VansFrameSubmitNode& node,
@@ -2181,8 +2452,11 @@ void VansGraphics::VansRayTracing::AppendFrameResources(VansFrameSubmitNode& nod
     const auto info = [](const VansVKBuffer& value)
     { return VkDescriptorBufferInfo{value.GetNativeBuffer(), 0, value.GetBufferSize()}; };
     VansGIFrameSubmission::AppendProbeLayoutAccess(node, mode, stages,
-        info(m_State->m_ProbeLayoutBuffer), info(m_State->m_SamplingProbeLayoutBuffer));
+        info(m_State->m_ProbeLayoutBuffer), info(m_State->m_SamplingProbeLayoutBuffer),m_State->m_DependencyDataWords!=0u);
     if(trace)buffer("GIProbeAdmission",m_State->m_ProbeAdmission,true,true);
+    // One physical queue-owned scratch is reused by allocation only. The ledger
+    // orders its prior readers/writers before a subsequent frame can overwrite it.
+    if(trace)buffer("GIQueueAvailability",m_State->m_QueueAvailability,true);
     if(trace||update)
     {
         buffer("GIQueueInput",m_State->m_QueueInput,trace,trace);
@@ -2191,6 +2465,8 @@ void VansGraphics::VansRayTracing::AppendFrameResources(VansFrameSubmitNode& nod
         if(update && !m_State->m_QueueReadbacks.empty())
             buffer("GIQueueStatsReadback",m_State->m_QueueReadbacks[m_State->m_QueueSlot].buffer,true,true,true);
     }
+    if(update || receiver)
+        buffer("GIProbeLightingFeedback",m_State->m_QueueLightingFeedback,update);
     if(trace||update)
     {
         buffer("GIHitDistance",m_State->m_ProbeScratch.hitPositionResult,trace);
@@ -2229,6 +2505,8 @@ void VansGraphics::VansRayTracing::AppendFrameResources(VansFrameSubmitNode& nod
             buffer("GIGeometryScatterCache"+suffix,region.geometryScatterCache,trace);
             image("GIRaySummary" + suffix, region.rayTracingResult, trace);
         }
+        else if(m_State->settings.mode==VansGIMode::FixedWorldDDGI)
+            buffer("GIQueueControl"+suffix,region.queueControl,false);
         if (update)
         {
             buffer("GILightingMetadata" + suffix, region.lightingWorkMetadata, true, true);
@@ -2253,11 +2531,18 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
 
     const auto queueLane = device->IsAsyncComputeEnabled()
         ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics;
-    VansVKRayTracingPipeline* vansPipeline = m_State->hasHardwareGeometry ?
-        m_State->m_VansRayTracingShader->GetRayTracingPipeline(device, { m_State->m_RayTracingSetLayout }) : nullptr;
+    VansVKRayTracingPipeline* vansPipeline = m_OffscreenRayPipeline.get();
+    if (!vansPipeline && m_State->hasHardwareGeometry)
+        vansPipeline = m_State->m_VansRayTracingShader->GetRayTracingPipeline(device, {m_State->m_RayTracingSetLayout});
     static_assert(VansGIProbeFrameWork{}.regions.size()==kGIMaximumRegionCount);
     auto& recorded=m_State->m_RecordedGIFrameWork;
+    const float surfaceContentChange=recorded.surfaceContentChange;
+    const auto localLightDiff=recorded.queueInput.localLightDiff;
     recorded={};m_State->m_GIFrameWorkComplete=false;m_State->m_GIRTPreviewRecorded=false;
+    recorded.geometryResetMask=m_State->m_QueueFrame.events.w;
+    recorded.supportViewGuard=m_State->m_QueueFrame.supportViewGuard;
+    recorded.surfaceContentChange=surfaceContentChange;
+    recorded.queueInput.localLightDiff=localLightDiff;
     recorded.renderFrameNumber=device->GetFrameRecordingSerial();
     recorded.profilerFrameIndex=Vans::VansGpuProfiler::Get().GetRecordingFrameIndex();
     recorded.regionCount=uint32_t(m_State->m_GIRegions.size());
@@ -2277,7 +2562,6 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
             { mb });
     }
 
-    if(vansPipeline)commandBuffer->BindRayTracingPipeline(*vansPipeline);
     // 与现有 RT -> GI 提交链共同排序，不在 CPU 修改仍可能被上一帧读取的 SSBO。
     VkMemoryBarrier workToTransfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     workToTransfer.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -2327,7 +2611,10 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
     for(uint32_t index=0;index<m_State->m_GIRegions.size();++index)
     {auto& work=recorded.regions[index];const auto& region=m_State->m_GIRegions[index];
         work.stableId=region.resolved.stableId;work.physicalProbes=region.physicalProbeCount;}
-    RecordProbeQueue(*commandBuffer);
+    // All layout/instance/world uploads precede the current-frame bias measurement.
+    if (m_State->settings.mode == VansGIMode::FixedWorldDDGI)
+        device->UpdateGIReceiverBias(*commandBuffer);
+    RecordProbeQueue(*commandBuffer, *scene->GetMaterialManager());
     recorded.probeUploadBytes+=m_State->m_QueueInputData.size();
     VkMemoryBarrier workToRead{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     workToRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2340,14 +2627,14 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
     geometryPrepared.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     commandBuffer->PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,{geometryPrepared});
+    // ReceiverBias binds its own RT pipeline; TraceRays does not restore one from its SBT.
+    if(vansPipeline)commandBuffer->BindRayTracingPipeline(*vansPipeline);
     for (uint32_t regionIndex = 0; regionIndex < m_State->m_GIRegions.size(); ++regionIndex)
     {
         GIRegionRuntime& region = m_State->m_GIRegions[regionIndex];
         if(region.workCapacity==0u)continue;
-        if(vansPipeline)
+        if (vansPipeline && BindRayTracingData(device, scene, regionIndex))
         {
-        BindRayTracingData(device, scene, regionIndex);
-
         commandBuffer->BindRayTracingDescriptorSets(
             *vansPipeline,
             0,
@@ -2408,6 +2695,7 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
 
 void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* device, int blasMeshCount)
 {
+    const VkShaderStageFlags queryStage = device->SupportsRayQuery() ? VK_SHADER_STAGE_COMPUTE_BIT : 0u;
     const uint32_t blasDescriptorCount = static_cast<uint32_t>(std::max(blasMeshCount, 1));
 
     VkDescriptorSetLayoutBinding tlasBinding =
@@ -2415,7 +2703,7 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
         RT_BINDING_TLAS,
         VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
         1,
-        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | queryStage,
         nullptr
     };
     VkDescriptorSetLayoutBinding resultBinding =
@@ -2449,7 +2737,7 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
         PassBinding::BUFFER_3,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         blasDescriptorCount,
-        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
+        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR | queryStage,
         nullptr
     };
 
@@ -2458,7 +2746,7 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
         PassBinding::BUFFER_4,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         blasDescriptorCount,
-        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
+        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR | queryStage,
         nullptr
     };
 
@@ -2468,7 +2756,7 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
         PassBinding::BUFFER_5,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         1,
-        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
+        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR | queryStage,
         nullptr
     };
     //instance texture index buffer
@@ -2477,7 +2765,7 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
         PassBinding::BUFFER_7,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         1,
-        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
+        VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR | queryStage,
         nullptr
     };
 
@@ -2505,7 +2793,7 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
 		10u,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		1,
-		VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+		VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | queryStage,
 		nullptr
 	};
 
@@ -2551,7 +2839,7 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
 			hitEmissionDataBuffer,
             {12u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
             {13u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_RAYGEN_BIT_KHR, nullptr},
-            {14u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR, nullptr}
+            {14u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR | queryStage, nullptr}
         },
         m_State->m_RayTracingSetLayout,
         m_State->m_RayTracingDescriptorSets,
@@ -2572,26 +2860,27 @@ void VansGraphics::VansRayTracing::CreateGIPointLightDescriptorSets(VansVKDevice
         region.giPointLightDescriptorSetIsDirty = true;
 }
 
-void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, VansScene* scene, uint32_t regionIndex)
+bool VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, VansScene* scene, uint32_t regionIndex)
 {
-    if (regionIndex >= m_State->m_GIRegions.size() ||
-        regionIndex >= m_State->m_RayTracingDescriptorSets.size())
-    {
-        return;
-    }
+    const auto slot = device->GetFrameResourceSlot();
+    const auto descriptorIndex = slot * m_State->m_GIRegions.size() + regionIndex;
+    if (!m_State->m_RayTextureTable || regionIndex >= m_State->m_GIRegions.size() ||
+        descriptorIndex >= m_State->m_RayTracingDescriptorSets.size())
+        return false;
 
-    GIRegionRuntime& region = m_State->m_GIRegions[regionIndex];
-    const auto slot=device->GetFrameResourceSlot();
-    const auto descriptorIndex=slot*m_State->m_GIRegions.size()+regionIndex;
+    if (!scene->GetMaterialManager()->ApplyBindlessTextureView(*m_State->m_RayTextureTable,
+        device->GetLogicDevice(), m_State->m_RayTracingDescriptorSets[descriptorIndex],
+        m_State->m_RayTextureReplicas[descriptorIndex]))
+        return false;
+
+    auto& region = m_State->m_GIRegions[regionIndex];
     if (!region.rayTracingDescriptorSetIsDirty[slot])
-    {
-        return;
-    }
+        return true;
     region.rayTracingDescriptorSetIsDirty[slot] = false;
 
-    VkAccelerationStructureKHR tlas = scene->GetTopAS(slot);
-    const auto& vertexBuffers = scene->GetBLASVertexBuffers(slot);
-    std::vector<VansVKBuffer>& indexBuffers = scene->GetBLASIndexBuffers();
+    const auto tlas = m_OffscreenGeometry ? m_OffscreenGeometry->slots[slot].top : scene->GetTopAS(slot);
+    const auto& vertexBuffers = m_OffscreenGeometry ? m_OffscreenGeometry->vertices[slot] : scene->GetBLASVertexBuffers(slot);
+    const auto& indexBuffers = m_OffscreenGeometry ? m_OffscreenGeometry->indices : scene->GetBLASIndexBuffers();
     int blasMeshCount = vertexBuffers.size();
 
     auto* descManager = VansVKDescriptorManager::GetInstance();
@@ -2725,35 +3014,8 @@ void VansGraphics::VansRayTracing::BindRayTracingData(VansVKDevice* device, Vans
             VK_IMAGE_LAYOUT_GENERAL
         }});
 
-	//绑定bindless贴图数组
-    auto& bindlessTextures = scene->GetTLASInstanceTextures();
-	std::vector<VkDescriptorImageInfo> bindlessTextureInfos;
-	const std::size_t bindlessTextureCount = (std::min)(
-		bindlessTextures.size(), static_cast<std::size_t>(MAX_BINDLESS_TEXTURES));
-	if (!IsBindlessTextureCountSupported(bindlessTextures.size()))
-	{
-		VANS_LOG_ERROR("[RayTracing] Bindless texture heap overflow: requested="
-			<< bindlessTextures.size() << ", capacity=" << MAX_BINDLESS_TEXTURES
-			<< ". Excess descriptors will not be submitted.");
-	}
-	bindlessTextureInfos.reserve(bindlessTextureCount);
-    for(size_t i = 0; i < bindlessTextureCount; i++)
-    {
-        bindlessTextureInfos.push_back(
-            {
-                bindlessTextures[i].GetSampler(),
-                bindlessTextures[i].GetImageView(),
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            }
-		);
-    }
-    descManager->WriteImageDescriptor(
-        m_State->m_RayTracingDescriptorSets[descriptorIndex],
-        GLOBAL_BINDING_BINDLESS_TEXTURES,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        bindlessTextureInfos);
-
     descManager->CommitDescriptorUpdates();
+    return true;
 }
 
 const VansGraphics::VansVKBuffer* VansGraphics::VansRayTracing::GetGIRegionPreviousProbeStateBuffer(uint32_t regionIndex) const
@@ -2766,21 +3028,41 @@ uint64_t VansGraphics::VansRayTracing::CopyPublishedProbeStateHistory(VansVKComm
     uint64_t bytes = 0;
     for (auto& region : m_State->m_GIRegions)
     {
-        if(region.fullHistoryCopy)
-        {
-            command.CopyBuffer(region.samplingProbeStateBuffer.GetNativeBuffer(),region.previousProbeStateBuffer.GetNativeBuffer(),
-                0,0,region.samplingProbeStateBuffer.GetBufferSize());
-            bytes+=region.samplingProbeStateBuffer.GetBufferSize();region.fullHistoryCopy=false;
-        }
-        else
-        {
-            const auto copies=ProbeStateCopies(region.historyStateChanges);
-            command.CopyBufferRegions(region.samplingProbeStateBuffer.GetNativeBuffer(),region.previousProbeStateBuffer.GetNativeBuffer(),copies);
-            for(const auto& copy:copies)bytes+=copy.size;
-        }
-        region.historyStateChanges.clear();
+        if (!region.samplingStatePendingHistory) continue;
+        const VkDeviceSize size = region.samplingProbeStateBuffer.GetBufferSize();
+        command.CopyBuffer(region.samplingProbeStateBuffer.GetNativeBuffer(), region.previousProbeStateBuffer.GetNativeBuffer(),
+            0, 0, size);
+        bytes += size;
+        region.samplingStatePendingHistory = false;
     }
     return bytes;
+}
+
+bool VansGraphics::VansRayTracing::DispatchScreenProbeNearTrace(VansVKDevice& device, VansVKCommandBuffer& command,
+    VansScene& scene, VansComputeShader& shader, VkDescriptorSetLayout cacheLayout, VkDescriptorSet cacheSet,
+    uint32_t width, uint32_t height, uint32_t preparedSurface)
+{
+    const float distance = m_State->settings.screenProbeHardwareTraceDistance;
+    if (distance <= 0.0f || !IsReady() || !m_State->hasHardwareGeometry || !m_State->world ||
+        m_State->m_GIRegions.empty() || !BindRayTracingData(&device, &scene, 0u))
+        return false;
+
+    BindGIPointLightData(0u);
+    VkMemoryBarrier accelerationReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    accelerationReady.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    accelerationReady.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    command.PipelineBarrier(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {accelerationReady});
+    const auto& limits = m_State->m_GIRegions.front().constants.lightingParams;
+    const struct { uint32_t prepared; float distance, indirectLimit, probeLimit; }
+        push{preparedSurface, distance, limits.x, limits.y};
+    const auto traceIndex = device.GetFrameResourceSlot() * m_State->m_GIRegions.size();
+    command.EnsureComputeShader(shader, {scene.GetGlobalDescriptorSetLayout(), cacheLayout,
+        m_State->m_RayTracingSetLayout, m_State->m_GISamplePositionLightSetLayout, m_State->world->Layout()});
+    command.DispatchCompute(shader, width, height, 1u, {scene.GetGlobalDescriptorSet(), cacheSet,
+        m_State->m_RayTracingDescriptorSets[traceIndex], m_State->m_GISamplePositionLightDescriptorSets[0],
+        m_State->world->Descriptor()}, &push, sizeof(push));
+    return true;
 }
 
 bool VansGraphics::VansRayTracing::DispatchReceiverVisibility(VansVKDevice* device, VansVKCommandBuffer& command,
@@ -2794,7 +3076,7 @@ bool VansGraphics::VansRayTracing::DispatchReceiverVisibility(VansVKDevice* devi
     if (!m_State->m_ReceiverVisibilityShader) return false;
     auto* pipeline = m_State->m_ReceiverVisibilityShader->GetRayTracingPipeline(device, {m_State->m_RayTracingSetLayout, layout});
     if (!pipeline) return false;
-    BindRayTracingData(device, scene, 0u);
+    if (!BindRayTracingData(device, scene, 0u)) return false;
     command.BindRayTracingPipeline(*pipeline);
     command.BindRayTracingDescriptorSets(*pipeline, 0u, {m_State->m_RayTracingDescriptorSets[device->GetFrameResourceSlot()*m_State->m_GIRegions.size()], descriptor});
     command.TraceRays(*pipeline, VansGIReceiverVisibility::RayBudget, 1u, 1u);
@@ -2825,7 +3107,13 @@ bool VansGraphics::VansRayTracing::DispatchReceiverBias(VansVKDevice* device, Va
     if (!m_State->m_ReceiverBiasShader) return false;
     auto* pipeline = m_State->m_ReceiverBiasShader->GetRayTracingPipeline(device, {m_State->m_RayTracingSetLayout, layout});
     if (!pipeline) return false;
-    BindRayTracingData(device, scene, 0u);
+    if (!BindRayTracingData(device, scene, 0u)) return false;
+    // 只有硬件 TraceRays 读取 TLAS，世界体素 Compute 分支不需要 AS 访问屏障。
+    VkMemoryBarrier geometryReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    geometryReady.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    geometryReady.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+    command.PipelineBarrier(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, {geometryReady});
     command.BindRayTracingPipeline(*pipeline);
     command.BindRayTracingDescriptorSets(*pipeline, 0u, {m_State->m_RayTracingDescriptorSets[device->GetFrameResourceSlot()*m_State->m_GIRegions.size()], descriptor});
     command.TraceRays(*pipeline, width, height, 1u);

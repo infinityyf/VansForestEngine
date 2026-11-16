@@ -219,8 +219,8 @@ void CheckHierarchyTransactionsAndPreviewCoverage()
     VansSceneEditService failedEdits(*failedDocument);
     int restores = 0;
     SceneEditLifecycleHooks hooks;
-    hooks.afterExecute = [] { return false; };
-    hooks.afterUndo = [&] { ++restores; return true; };
+    hooks.afterExecute = [](const VansSceneDocument&) { return false; };
+    hooks.afterUndo = [&](const VansSceneDocument&) { ++restores; return true; };
     Check(!failedEdits.RemoveEntity(parentGuid, {world}, hooks).success && !failedEdits.CanUndo() &&
         JsonOf(failedDocument->SerializedRootSnapshot()) == root && restores == 1,
         "Failed runtime deletion published a partial document or history command");

@@ -88,9 +88,10 @@ namespace VansGraphics
 		};
 
 		bool CreateCacheLocked(const std::vector<uint8_t>& initialData, VkPipelineCache& outCache);
+		bool QueryCacheDataSizeLocked(VkPipelineCache cache, size_t& outSize, std::string* failure) const;
 		bool ReadCacheDataLocked(VkPipelineCache cache, std::vector<uint8_t>& outData,
 			std::string* failure = nullptr) const;
-		bool ReadCacheFile(std::vector<uint8_t>& outPayload, bool logFailures) const;
+		bool ReadCacheFile(std::vector<uint8_t>& outPayload, uint64_t& outPayloadHash, bool logFailures) const;
 		bool ValidateVulkanPayload(const std::vector<uint8_t>& payload) const;
 		bool MergeDiskCacheLocked();
 		bool MergeChildCachesIntoMainLocked(bool destroyChildren);

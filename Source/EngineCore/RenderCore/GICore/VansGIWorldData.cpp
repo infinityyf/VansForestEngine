@@ -10,6 +10,7 @@
 #include <climits>
 #include <cstring>
 #include <numeric>
+#include <stdexcept>
 
 namespace VansGraphics
 {
@@ -315,7 +316,8 @@ namespace VansGraphics
                     if(mesh.alpha && mesh.alpha(uv)<mesh.alphaCutoff)continue;
                     const GIWorldCell key{x,y,z,0};auto& v=result.cells[key];
                     const uint32_t surface=(mesh.material&65535u)|(GIWorldEncodeNormal(n)<<16u);
-                    const float contribution=0.35f*ClippedArea(t.positions,center-glm::vec3(size*.5f),center+glm::vec3(size*.5f))/(size*size*size);
+                    // 对各向同性射线，双面叶片投影的 E[|N·D|] 为 1/2。
+                    const float contribution=0.5f*ClippedArea(t.positions,center-glm::vec3(size*.5f),center+glm::vec3(size*.5f))/(size*size*size);
                     if(mesh.porous && !(v.optical&0x10000u))
                     {
                         auto& sum=accumulation[key];
@@ -442,27 +444,18 @@ namespace VansGraphics
     };
     const std::vector<GIWorldInstance>& VansGIWorldBuilder::Instances() const
     {static const std::vector<GIWorldInstance> empty;return m_Sources?m_Sources->instances:empty;}
-    std::vector<GIWorldBounds> GIWorldChangedInstanceRegions(
-        const std::vector<GIWorldInstance>& previous,const std::vector<GIWorldInstance>& next,float maximumWorldVoxelSize)
+    namespace
     {
-        using Key=std::pair<uintptr_t,std::array<uint32_t,16>>;
-        struct Entry { int64_t count=0; const GIWorldInstance* instance=nullptr; };
-        std::map<Key,Entry> changes;
-        auto append=[&](const auto& instances,int delta)
+        using GIWorldTransformBits=std::array<uint32_t,16>;
+        GIWorldTransformBits TransformBits(const glm::mat4& transform)
         {
-            for(const auto& instance:instances)
-            {
-                Key key;key.first=reinterpret_cast<uintptr_t>(instance.model.get());
-                static_assert(sizeof(instance.transform)==sizeof(key.second));
-                std::memcpy(key.second.data(),&instance.transform,sizeof(instance.transform));
-                auto& entry=changes[key];entry.count+=delta;entry.instance=&instance;
-            }
-        };
-        append(previous,-1);append(next,1);
-        std::vector<GIWorldBounds> changed;
-        for(const auto& item:changes)if(item.second.count)
+            GIWorldTransformBits bits;
+            static_assert(sizeof(transform)==sizeof(bits));
+            std::memcpy(bits.data(),&transform,sizeof(transform));
+            return bits;
+        }
+        GIWorldBounds InstanceMipCoverage(const GIWorldInstance& instance,float maximumWorldVoxelSize)
         {
-            const auto& instance=*item.second.instance;
             GIWorldBounds bounds{glm::vec3(FLT_MAX),glm::vec3(-FLT_MAX)};
             // 只合并旧/新世界实际可选的 mip，再做一次世界空间变换。
             // 保留细级边缘：弱光学量在粗 mip 中舍入为零时，父级范围可能收缩。
@@ -475,9 +468,50 @@ namespace VansGraphics
                 if(&level==&selected)break;
             }
             TransformedBounds(minimum,maximum,instance.transform,bounds.minimum,bounds.maximum);
-            changed.push_back(bounds);
+            return bounds;
+        }
+    }
+
+    std::vector<GIWorldBounds> GIWorldChangedInstanceRegions(
+        const std::vector<GIWorldInstance>& previous,const std::vector<GIWorldInstance>& next,float maximumWorldVoxelSize)
+    {
+        using Key=std::pair<uintptr_t,GIWorldTransformBits>;
+        struct Entry { int64_t count=0; const GIWorldInstance* instance=nullptr; };
+        std::map<Key,Entry> changes;
+        auto append=[&](const auto& instances,int delta)
+        {
+            for(const auto& instance:instances)
+            {
+                const Key key{reinterpret_cast<uintptr_t>(instance.model.get()),TransformBits(instance.transform)};
+                auto& entry=changes[key];entry.count+=delta;entry.instance=&instance;
+            }
+        };
+        append(previous,-1);append(next,1);
+        std::vector<GIWorldBounds> changed;
+        for(const auto& item:changes)if(item.second.count)
+        {
+            const auto& instance=*item.second.instance;
+            changed.push_back(InstanceMipCoverage(instance,maximumWorldVoxelSize));
         }
         return changed;
+    }
+    std::vector<GIWorldBounds> GIWorldRemovedInstanceRegions(
+        const std::vector<GIWorldInstance>& previous,const std::vector<glm::mat4>& next,float maximumWorldVoxelSize)
+    {
+        std::map<GIWorldTransformBits,size_t> retained;
+        for(const auto& transform:next)++retained[TransformBits(transform)];
+        std::vector<GIWorldBounds> removed;
+        for(const auto& instance:previous)
+        {
+            const auto found=retained.find(TransformBits(instance.transform));
+            if(found!=retained.end() && found->second>0)
+            {
+                --found->second;
+                continue;
+            }
+            removed.push_back(InstanceMipCoverage(instance,maximumWorldVoxelSize));
+        }
+        return removed;
     }
     GIWorldDirtyRegions::GIWorldDirtyRegions(std::vector<GIWorldBounds> regions)
     {
@@ -661,5 +695,67 @@ namespace VansGraphics
             }
         }
         brick=build.brick;m_Build.reset();++m_Next;return true;
+    }
+
+    void GIWorldFarCanopy::Build(const GIWorldSettings& settings, std::vector<GIWorldInstance> instances)
+    {
+        *this = {};
+        if (instances.empty()) return;
+        GIWorldSettings farSettings = settings;
+        farSettings.voxelSize = std::max(settings.voxelSize, 4.0f);
+        farSettings.levelCount = 1;
+        farSettings.maxBricks = 8192;
+        glm::vec3 low(FLT_MAX), high(-FLT_MAX);
+        for (const auto& instance : instances)
+        {
+            low = glm::min(low, instance.minimum);
+            high = glm::max(high, instance.maximum);
+        }
+        // 保证跨大空域的场景仍有有界的目录。Builder 可以进一步粗化以满足稀疏砖预算。
+        auto estimatedDirectorySize = [&] {
+            const glm::vec3 counts = (high - low) / (farSettings.voxelSize * 8.0f) + 4.0f;
+            return double(counts.x) * counts.y * counts.z;
+        };
+        while (estimatedDirectorySize() > 262144.0)
+            farSettings.voxelSize *= 2.0f;
+
+        VansGIWorldBuilder builder;
+        builder.Reset(farSettings, std::move(instances), glm::vec3(0));
+        if (builder.Overflowed())
+            throw std::runtime_error("Static GI canopy exceeds the coarse voxel coordinate range");
+        if (builder.Pages().empty()) return;
+        glm::ivec3 first(INT_MAX), last(INT_MIN);
+        for (const auto& page : builder.Pages())
+        {
+            const glm::ivec3 key(page.x, page.y, page.z);
+            first = glm::min(first, key);
+            last = glm::max(last, key);
+        }
+        brickCounts = glm::uvec3(last - first + 1);
+        voxelSize = farSettings.voxelSize * float(1u << (builder.LevelCount() - 1));
+        minimum = glm::vec3(first) * (voxelSize * 8.0f);
+        const size_t directorySize = size_t(brickCounts.x) * brickCounts.y * brickCounts.z;
+        if (directorySize > 1048576u)
+            throw std::runtime_error("Static GI canopy brick directory exceeds its capacity");
+        words.resize(directorySize * 2);
+        words.reserve(words.size() + builder.Pages().size() * 128);
+        GIWorldBrick brick;
+        while (builder.BuildNext(brick))
+        {
+            if (brick.occupancy == glm::uvec2(0)) continue;
+            const glm::uvec3 key = glm::uvec3(glm::ivec3(brick.key.x, brick.key.y, brick.key.z) - first);
+            const size_t slot = 2 * (key.x + size_t(brickCounts.x) * (key.y + size_t(brickCounts.y) * key.z));
+            words[slot] = {uint32_t(words.size()), brick.occupancy.x};
+            words[slot + 1].x = brick.occupancy.y;
+            for (size_t cell = 0; cell < brick.voxels.size(); cell += 4)
+            {
+                glm::uvec2 packed(0);
+                for (uint32_t lane = 0; lane < 4; ++lane)
+                    packed[lane / 2] |= (brick.voxels[cell + lane].optical & 65535u) << ((lane % 2) * 16);
+                words.push_back(packed);
+            }
+            ++occupiedBricks;
+        }
+        if (!occupiedBricks) *this = {};
     }
 }

@@ -12,8 +12,12 @@
 #include "../GameplayActionSchema/VansGameplayAssetSchema.h"
 #include "../ProjectSystem/VansProjectConfig.h"
 #include "../ProjectSystem/Storage/VansProjectSettingsStorage.h"
+#include "../AssetCore/Storage/VansFileStorage.h"
+#include "../AssetCore/Serialization/VansJsonDocumentCodec.h"
+#include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../ProjectSystem/VansProjectSettingsData.h"
 #include "../RenderCore/GICore/VansGIWorld.h"
+#include "../RenderCore/ReflectionProbeCore/VansReflectionProbePartitionStorage.h"
 #include "../RenderCore/VansShaderManager.h"
 #include "../RenderCore/VulkanCore/VansMesh.h"
 #include "../RenderCore/VulkanCore/VansPipelineDescriptor.h"
@@ -27,6 +31,7 @@
 #include "../SceneCore/VansAssetObjectBootstrapper.h"
 #include "../SceneCore/VansSceneDocumentLoader.h"
 #include "../SceneCore/VansSceneResourceLoadContext.h"
+#include "../SceneCore/VansSceneReflectionProbeConfigReader.h"
 #include "../Util/VansLog.h"
 
 #include <algorithm>
@@ -418,20 +423,6 @@ namespace
 		return true;
 	}
 
-	std::string ShaderStageName(const fs::path& path)
-	{
-		std::string extension = path.extension().string();
-		if (!extension.empty() && extension.front() == '.')
-			extension.erase(extension.begin());
-		std::transform(extension.begin(), extension.end(), extension.begin(),
-			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		static const std::unordered_set<std::string> stages = {
-			"vert", "frag", "comp", "geom", "tesc", "tese",
-			"rgen", "rmiss", "rchit", "rahit", "rint", "rcall"
-		};
-		return stages.find(extension) == stages.end() ? std::string{} : extension;
-	}
-
 	bool CookRuntimeShaders(
 		const fs::path& engineRoot,
 		const fs::path& projectRoot,
@@ -443,7 +434,7 @@ namespace
 	{
 		auto& manager = VansGraphics::VansShaderManager::Get();
 		if (manager.FindShaderEntry("Unlit") == nullptr)
-			RegisterEngineShaders();
+			RegisterEngineShaders(true);
 
 	std::vector<Vans::VansShaderCookProgram> programs;
 	std::unordered_set<std::string> programIds;
@@ -465,42 +456,12 @@ namespace
 			request.includeRoots.push_back(engineRoot / "EngineAssets" / "Shaders");
 			request.artifactRoot = authoringArtifactRoot;
 
-			if (!record.entry.explicitStageFiles.empty())
+			std::vector<fs::path> files;
+			files.reserve(record.entry.explicitStageFiles.size());
+			for (const auto& stage : record.entry.explicitStageFiles) files.emplace_back(stage.second);
+			if (!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder, files, request.stages, error))
 			{
-				for (const auto& [stage, file] : record.entry.explicitStageFiles)
-				{
-					(void)stage;
-					fs::path sourcePath(file);
-					if (sourcePath.is_relative())
-						sourcePath = request.sourceFolder / sourcePath;
-					const std::string stageName = ShaderStageName(sourcePath);
-					if (!stageName.empty())
-						request.stages.push_back({ stageName, sourcePath, "main" });
-				}
-			}
-			else
-			{
-				std::error_code enumerateError;
-				for (const fs::directory_entry& entry : fs::directory_iterator(request.sourceFolder, enumerateError))
-				{
-					if (enumerateError || !entry.is_regular_file())
-						continue;
-					const std::string stageName = ShaderStageName(entry.path());
-					if (!stageName.empty())
-						request.stages.push_back({ stageName, entry.path(), "main" });
-				}
-				if (enumerateError)
-				{
-					error = "Cannot enumerate engine shader program '" + record.entry.name
-						+ "': " + enumerateError.message();
-					success = false;
-					return;
-				}
-			}
-
-			if (request.stages.empty())
-			{
-				error = "Engine shader program has no compilable stages: " + record.entry.name;
+				error = "Engine shader program '" + record.entry.name + "': " + error;
 				success = false;
 				return;
 			}
@@ -536,41 +497,12 @@ namespace
 			request.includeRoots.push_back(engineRoot / "EngineAssets" / "Shaders");
 			request.artifactRoot = authoringArtifactRoot;
 
-			if (!shader.stages.empty())
+			std::vector<fs::path> files;
+			files.reserve(shader.stages.size());
+			for (const auto& stage : shader.stages) files.emplace_back(stage.second);
+			if (!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder, files, request.stages, error))
 			{
-				for (const auto& [stage, file] : shader.stages)
-				{
-					(void)stage;
-					fs::path sourcePath(file);
-					if (sourcePath.is_relative())
-						sourcePath = request.sourceFolder / sourcePath;
-					const std::string stageName = ShaderStageName(sourcePath);
-					if (!stageName.empty())
-						request.stages.push_back({ stageName, sourcePath, "main" });
-				}
-			}
-			else
-			{
-				std::error_code enumerateError;
-				for (const fs::directory_entry& entry : fs::directory_iterator(request.sourceFolder, enumerateError))
-				{
-					if (enumerateError || !entry.is_regular_file())
-						continue;
-					const std::string stageName = ShaderStageName(entry.path());
-					if (!stageName.empty())
-						request.stages.push_back({ stageName, entry.path(), "main" });
-				}
-				if (enumerateError)
-				{
-					error = "Cannot enumerate project shader program '" + shader.name
-						+ "': " + enumerateError.message();
-					return false;
-				}
-			}
-
-			if (request.stages.empty())
-			{
-				error = "Project shader program has no compilable stages: " + shader.name;
+				error = "Project shader program '" + shader.name + "': " + error;
 				return false;
 			}
 			auto prepared = Vans::VansShaderArtifactCache::Get().Prepare(request, false);
@@ -621,17 +553,6 @@ namespace
 		std::transform(value.begin(), value.end(), value.begin(),
 			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 		return value;
-	}
-
-	const char* ArtifactFormatToString(Vans::VansAssetArtifactFormat format)
-	{
-		switch (format)
-		{
-		case Vans::VansAssetArtifactFormat::Imported: return "imported";
-		case Vans::VansAssetArtifactFormat::Source: return "source";
-		case Vans::VansAssetArtifactFormat::Cooked: return "cooked";
-		default: return "none";
-		}
 	}
 
 	bool TextureNeedsPackagedSourceFallback(const std::string& sourcePath)
@@ -929,7 +850,7 @@ namespace
 				scenePath,
 				projectConfig.runtimeAssetBindings,
 				objectRepository,
-				&builtInDatabase, renderSettings.projectRenderPasses);
+				&builtInDatabase, renderSettings.projectRenderPasses, renderSettings.textureStreaming);
 		if (!dependencyResult.success)
 		{
 			error = "Cannot build scene dependency plan for package";
@@ -972,7 +893,7 @@ namespace
 					scenePath,
 					projectConfig.runtimeAssetBindings,
 					objectRepository,
-					&builtInDatabase, renderSettings.projectRenderPasses);
+					&builtInDatabase, renderSettings.projectRenderPasses, renderSettings.textureStreaming);
 				if (!dependencyResult.success)
 				{
 					error = "Cannot rebuild scene dependency plan after prewarming caches";
@@ -1031,7 +952,8 @@ namespace
 					packagedGameplayGuids.find(record.guid.ToString()) == packagedGameplayGuids.end();
 			}), indexedAssets.end());
 		const Vans::VansSceneResourceLoadContext packageBuildContext =
-			Vans::VansSceneResourceLoadContext::ForEditor(projectRoot, engineRoot, indexedAssets);
+			Vans::VansSceneResourceLoadContext::ForEditor(projectRoot, engineRoot, indexedAssets,
+				database.ArtifactRoot(), builtInDatabase.ArtifactRoot());
 
 		std::unordered_map<std::string, std::size_t> assetIndexByGuid;
 		for (const Vans::VansAssetRecord& record : indexedAssets)
@@ -1042,7 +964,7 @@ namespace
 			// 包运行时不保留源文件读取路径，所有读取必须落到下面的缓存索引。
 			indexRecord.sourcePath.clear();
 			indexRecord.authoringPath.clear();
-			indexRecord.artifactPath = record.artifactPath.string();
+			indexRecord.artifactFormat = "none";
 			indexRecord.missing = record.state == Vans::VansAssetState::Missing;
 			if (!indexRecord.missing)
 			{
@@ -1055,7 +977,6 @@ namespace
 						"asset metadata", indexRecord.guid, record.metaPath.string(), {}
 					});
 			}
-			indexRecord.artifactFormat = ArtifactFormatToString(record.artifactFormat);
 			indexRecord.sourceHash = record.sourceHash;
 			indexRecord.metaHash = record.metaHash;
 			if (record.type == Vans::VansAssetType::Texture)
@@ -1465,13 +1386,15 @@ namespace
 		}
 
 		const fs::path dependencyManifestPath = sourceDir / "ForestRuntimeDependencies.txt";
-		std::ifstream dependencyManifest(dependencyManifestPath);
-		if (!dependencyManifest)
+		std::string manifestBytes;
+		std::string manifestReadError;
+		if (!Vans::VansFileStorage::ReadAllBytes(dependencyManifestPath, manifestBytes, manifestReadError))
 		{
-			error = "Runtime dependency manifest is missing: " +
-				NormalizeForLog(dependencyManifestPath);
+			error = "Cannot read runtime dependency manifest: " +
+				NormalizeForLog(dependencyManifestPath) + " (" + manifestReadError + ")";
 			return false;
 		}
+		std::istringstream dependencyManifest(manifestBytes);
 
 		std::unordered_set<std::string> declaredEntries;
 		std::uint32_t declaredDllCount = 0;
@@ -1683,6 +1606,8 @@ namespace Vans
 
 		const auto shouldCopyProjectAsset = [&](const fs::path& relativePath)
 		{
+			if (SamePathPrefix(fs::path("Assets") / relativePath,
+				VansDerivedArtifactLayout::ReflectionProbeAssetRoot("Assets"))) return false;
 			if (!cookedPlan.enabled)
 				return true;
 			return cookedPlan.cookedSourceAssets.find(NormalizeLookupPath(fs::path("Assets") / relativePath)) ==
@@ -1691,12 +1616,41 @@ namespace Vans
 
 		if (!CopyFileTo(projectRoot / "ForestProject.json", contentRoot / "ForestProject.json", copiedFiles, error) ||
 			!CopyDirectoryTo(projectRoot / "Assets", contentRoot / "Assets", shouldCopyProjectAsset, copiedFiles, error) ||
-			!CopyDirectoryTo(projectRoot / "Scenes", contentRoot / "Scenes", {}, copiedFiles, error) ||
+			!CopyDirectoryTo(projectRoot / "Scenes", contentRoot / "Scenes", [](const fs::path& relativePath) {
+				return !SamePathPrefix(relativePath, "ReflectionProbes");
+			}, copiedFiles, error) ||
 			!CopyDirectoryTo(projectRoot / "ProjectSettings", contentRoot / "ProjectSettings", {}, copiedFiles, error) ||
 			!CopyDirectoryTo(projectRoot / "Scripts", contentRoot / "Scripts", {}, copiedFiles, error))
 		{
 			result.message = error;
 			return result;
+		}
+		{
+			std::string bytes;
+			nlohmann::ordered_json document;
+			VansSceneReflectionProbeConfig reflection;
+			if (!VansFileStorage::ReadAllBytes(contentRoot / sceneRelativePath, bytes, error) ||
+				!VansJsonDocumentCodec::Parse(bytes, document, error) ||
+				!VansSceneReflectionProbeConfigReader::Read(DecodeSerializedValueJson(document), reflection, error))
+			{
+				result.message = "Cannot build reflection package dependencies: " + error;
+				return result;
+			}
+			if (!reflection.partitions.empty())
+			{
+				VansDirectoryMount source;
+				if (const auto mountError = VansMountDirectory(projectRoot, source))
+				{
+					result.message = "Cannot mount reflection package source: " + mountError.Message();
+					return result;
+				}
+				if (!VansGraphics::VansReflectionProbePartitionStorage::CopyForPackage(
+					source, contentRoot, reflection, copiedFiles, error))
+				{
+					result.message = error;
+					return result;
+				}
+			}
 		}
 
 		if (request.includeLibrary)

@@ -9,7 +9,10 @@ VansGraphics::VansGIFrameWork VansGraphics::VansGIFrameWorkPublication::Read() c
 void VansGraphics::VansGIFrameWorkPublication::PublishProbes(VansGIProbeFrameWork completed)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    m_Published.probes = completed;
+    // 设备排空可按物理帧槽顺序退役；晚退役的旧统计不能覆盖新批次。
+    if (!completed.available || !m_Published.probes.available ||
+        completed.renderFrameNumber >= m_Published.probes.renderFrameNumber)
+        m_Published.probes = completed;
 }
 
 void VansGraphics::VansGIFrameWorkPublication::PublishConsumers(VansGIConsumerFrameWork completed)

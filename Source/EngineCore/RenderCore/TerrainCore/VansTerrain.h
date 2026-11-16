@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansTerrainLod.h"
+#include "VansTerrainRvt.h"
 #include "../VulkanCore/VansVKDevice.h"
 #include "../VulkanCore/VansTexture.h"
 #include "../VulkanCore/VansMesh.h"
@@ -69,6 +70,7 @@ namespace VansGraphics
         float scale = 1.0f;
         uint32_t edgeFlags = 0;
         glm::vec2 morphRange = glm::vec2(0.0f);
+        glm::vec2 heightBounds = glm::vec2(0.0f);
     };
 
     struct alignas(16) TerrainInteractionParamsGPU
@@ -96,7 +98,10 @@ namespace VansGraphics
 
         void Init(VansVKDevice* device, const TerrainConfig& config);
         // The backend must retire this slot before any terrain CPU uploads.
-        void Update(uint32_t frameSlot, const glm::vec3& cameraPosition, const glm::mat4& viewProjection);
+        void Update(uint32_t frameSlot, const glm::vec3& cameraPosition, const glm::mat4& viewProjection,
+            glm::uvec2 viewport = glm::uvec2(0));
+        void IncludeHeightUploadBounds(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+            const std::vector<std::uint8_t>& bytes);
         void UpdateInteraction(uint32_t frameSlot, const Vans::VansTerrainInteraction& input);
         const std::vector<VansSubmitResourceAccess>& InteractionReadResources() const { return m_InteractionReads; }
 
@@ -106,6 +111,9 @@ namespace VansGraphics
             std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets);
         void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,const glm::mat4& viewProjection,const glm::mat4& tileViewProjection,
             std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets);
+        bool RecordWorldGrid(VansVKCommandBuffer& cmd, GlobalStateData state, VansGraphicsShader& shader,
+            const glm::mat4& viewProjection, const glm::mat4& cullViewProjection,
+            std::vector<VkDescriptorSetLayout> layouts, std::vector<VkDescriptorSet> sets);
         bool RecordRegionUpload(
             VansVKCommandBuffer& cmd,
             std::uint32_t textureIndex,
@@ -114,6 +122,13 @@ namespace VansGraphics
             std::uint32_t width,
             std::uint32_t height,
             const std::vector<std::uint8_t>& bytes);
+        void SetRvtSettings(const Vans::VansTerrainRvtSettings& settings) { m_Rvt.RequestSettings(settings); }
+        std::shared_ptr<const TerrainRvtDiagnostics> GetRvtDiagnostics() const { return m_Rvt.GetDiagnostics(); }
+        void RecordRvt(VansVKCommandBuffer& cmd, uint32_t frameSlot, const VansTerrainRvtDemand& demand);
+        void DisableRvtForFrame(uint32_t slot, const char* message) { m_Rvt.DisableForFrame(slot, message); }
+        void FinishRvtFrame(bool accepted) { m_Rvt.FinishFrame(accepted); }
+        TerrainRvtDiagnostics* PendingRvtDiagnostics() { return m_Rvt.PendingDiagnostics(); }
+        VansVKImage* GetRvtPhysicalImage(bool surface) { return m_Rvt.GetPhysicalImage(surface); }
 
         VansTexture* GetHeightMap() const { return m_HeightMap; }
         VansTexture* GetSplatmap(std::uint32_t index) const { return index == 0 ? m_Splatmap0 : index == 1 ? m_Splatmap1 : nullptr; }
@@ -173,6 +188,9 @@ namespace VansGraphics
 
         void ValidateConfig(const TerrainConfig& config) const;
         void ConfigureLodSelector();
+        void BuildHeightBounds();
+        void UpdateParentHeightBounds();
+        glm::vec2 PatchHeightBounds(const TerrainLodPatch& patch) const;
         void BuildPatchMesh();
         void EnsureInstanceBufferCapacity(TerrainFrameResources& frame, uint32_t requiredCapacity);
         TerrainInstanceData BuildInstanceData(const TerrainLodPatch& patch) const;
@@ -200,6 +218,7 @@ namespace VansGraphics
         VansMesh* m_BasePatchMesh = nullptr;
         std::vector<VkVertexInputAttributeDescription> m_TerrainInstanceInputAttributeDescriptions;
         std::vector<VkVertexInputBindingDescription> m_TerrainInstanceInputBindingDescriptions;
+        std::vector<VkVertexInputAttributeDescription> m_TessVertexInputAttributeDescriptions;
 
         VansGraphicsShader* m_TerrainShader = nullptr;
         VansGraphicsShader* m_TerrainShadowShader = nullptr;
@@ -212,6 +231,16 @@ namespace VansGraphics
         std::vector<TerrainLodPatch> m_SelectedPatches;
 
         VansTerrainLodSelector m_LodSelector;
+        struct HeightRange
+        {
+            uint16_t minimum = UINT16_MAX;
+            uint16_t maximum = 0u;
+            void Include(uint16_t lo, uint16_t hi);
+        };
+        std::vector<std::vector<HeightRange>> m_HeightBounds;
+        uint32_t m_HeightBoundGrid = 1u;
+        uint32_t m_HeightBoundCellLevel = 0u;
+        VansTerrainRvt m_Rvt;
         float m_TerrainSize = 1024.0f;
         float m_MaxHeight = 500.0f;
         float m_HeightOffset = -23.0f;

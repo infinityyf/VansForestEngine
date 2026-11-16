@@ -49,6 +49,7 @@
 #include "../../RenderCore/SceneBuild/VansSceneProjectResourceBuilder.h"
 #include "../../RenderCore/SceneBuild/VansSceneAssembly.h"
 #include "../../RenderCore/TerrainCore/VansTerrain.h"
+#include "../../RenderCore/TerrainCore/VansTerrainRvtDiagnostics.h"
 #include "../../RenderCore/WaterCore/VansWaterFFT.h"
 #include "../../RenderCore/WaterCore/VansWaterSystem.h"
 #include "../../RenderCore/WeatherCore/VansRainRenderSystem.h"
@@ -617,9 +618,9 @@ namespace Vans::EditorAPI
 			previewState.RetireTexture(viewportCache.registration, device);
 			viewportCache = {};
 
-			auto& reflectionCache = previewState.reflectionProbeCache;
-			previewState.RetireTexture(reflectionCache.registration, device);
-			reflectionCache = {};
+			auto& reflection = previewState.reflectionProbeBinding;
+			if (reflection && m_GUIBackEnd) m_GUIBackEnd->UnregisterFrameTextureBinding(reflection.get());
+			reflection.reset();
 		}
 
 		RenderTexturePreview BuildImagePreviewInCache(
@@ -1742,10 +1743,10 @@ namespace Vans::EditorAPI
 
 		RuntimeLightBinding ResolveRuntimeLightBinding(
 			VansGraphics::VansScene* scene,
-			const RuntimeLightEdit& patch)
+            RuntimePreviewLightType type, const std::string& entityGuid)
 		{
 			RuntimeLightBinding binding;
-			if (!scene || patch.entityGuid.empty())
+			if (!scene || entityGuid.empty())
 				return binding;
 
 			const Vans::VansRuntimeWorld* runtimeWorld = scene->GetRuntimeWorld();
@@ -1753,11 +1754,11 @@ namespace Vans::EditorAPI
 				return binding;
 
 			const Vans::VansEntityHandle entity =
-				runtimeWorld->Entities().FindByGuid(patch.entityGuid);
+				runtimeWorld->Entities().FindByGuid(entityGuid);
 			if (!entity.IsValid())
 				return binding;
 
-			const std::uint16_t runtimeType = RuntimeLightComponentTypeForEdit(patch.type);
+			const std::uint16_t runtimeType = RuntimeLightComponentTypeForEdit(type);
 			for (Vans::VansComponentHandle component : runtimeWorld->CollectComponentsOwnedBy(entity))
 			{
 				if (const auto* runtimeLight = Detail::GetRuntimeComponentPayload<Vans::VansRuntimeLightComponent>(
@@ -3112,6 +3113,7 @@ namespace Vans::EditorAPI
 			m_EditorSceneQueryCache.reset();
 			SelectPcgBrushTarget({}, false);
 			m_PcgSceneRecipeGuid.clear();
+			m_PcgPreviewError.clear();
 			m_PcgSplineAuthoring.reset();
 			m_PcgSplinePreview.reset();
 			m_PcgSplineSnapshot.reset();
@@ -3456,6 +3458,7 @@ namespace Vans::EditorAPI
 		{
 			VansProjectOpenRequest openRequest;
 			openRequest.m_ProjectRootPath = request.projectPath;
+			openRequest.m_Options.m_UseFingerprintCache = true;
             const auto opened=projectManager.OpenProject(openRequest);
             result.success=opened.m_Opened;
             if(!opened.m_Opened) result.message=opened.m_Message;
@@ -4142,8 +4145,8 @@ namespace Vans::EditorAPI
 					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 168, "GTAO Raw (Render Resolution)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
 				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_GTAO_RESULT))
 					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 169, "GTAO Denoised (Deferred Input)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_SSR_RESULT))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 141, "SSR Resolve Result", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
+				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_SSRAA_RESULT))
+					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 141, "SSR Filtered (Deferred Input)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
 				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansVKSSGI::TextureResult))
 					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 142, "SSGI Reconstruct (Raw)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, true));
 				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansVKSSGI::TextureFilterResult))
@@ -5182,6 +5185,8 @@ namespace Vans::EditorAPI
 		const VansGraphics::VansGISettings& gi = scene->GetGISettings();
 
 		GIInspectorSettingsSnapshot settings;
+		settings.mode = gi.mode;
+		settings.fixedWorld = gi.fixedWorld;
 		settings.available = true;
 		settings.maximumRegionCount = VansGraphics::kGIMaximumRegionCount;
 		settings.maximumAmbientSkyCellUpdatesPerFrame = VansGraphics::GIAmbientSkyCacheSettings::MaxCellUpdatesPerFrame;
@@ -5197,12 +5202,15 @@ namespace Vans::EditorAPI
 
 		settings.maxIndirectRadiance = gi.maxIndirectRadiance;
 		settings.maxProbeRadiance = gi.maxProbeRadiance;
+		settings.screenProbeHardwareTraceDistance = gi.screenProbeHardwareTraceDistance;
 		settings.distanceSharpness = gi.distanceSharpness;
 		settings.showProbeGizmos = gi.showProbeGizmos;
 		settings.showProbeVolume = gi.showProbeVolume;
 		settings.debugView = static_cast<int>(gi.debugView);
 		settings.debugExposure = gi.debugExposure;
 		settings.probeOnlyDeferredOutput = gi.probeOnlyDeferredOutput;
+        settings.fullAngularWorldFallbackReference=gi.fullAngularWorldFallbackReference;
+        settings.fullAngularScreenReference=gi.fullAngularScreenReference;
 		settings.probeOnlyDeferredExposure = gi.probeOnlyDeferredExposure;
 		settings.gizmoStride = gi.gizmoStride;
 		settings.selectedRegionIndex = gi.selectedRegionIndex;
@@ -5258,6 +5266,11 @@ namespace Vans::EditorAPI
             if ((region.mode != GIRegionPlacementMode::Uniform && region.mode != GIRegionPlacementMode::Adaptive) ||
                 (region.mode == GIRegionPlacementMode::Adaptive && region.followView)) return false;
         VansGraphics::VansGISettings gi = scene->GetGISettings();
+		if (settings.mode != VansGraphics::VansGIMode::ClipmapDDGI &&
+			settings.mode != VansGraphics::VansGIMode::FixedWorldDDGI) return false;
+		gi.mode = settings.mode;
+		if (!settings.fixedWorld.IsValid()) return false;
+		gi.fixedWorld = settings.fixedWorld;
 		gi.placement.minProbeSpacing = settings.placement.minProbeSpacing;
 		gi.placement.maxProbeSpacing = settings.placement.maxProbeSpacing;
 		gi.placement.parentProbeMaxSize = settings.placement.parentProbeMaxSize;
@@ -5322,14 +5335,20 @@ namespace Vans::EditorAPI
 				static_cast<std::uint32_t>(gi.regions.size() - 1u));
 		}
 
+        if(settings.mode==VansGIMode::FixedWorldDDGI && settings.regions.empty())gi.regions.clear();
 		gi.maxIndirectRadiance = std::max(settings.maxIndirectRadiance, 0.0f);
 		gi.maxProbeRadiance = std::max(settings.maxProbeRadiance, 0.0f);
+		if (!VansGraphics::ScreenProbeHardwareTraceDistanceValid(settings.screenProbeHardwareTraceDistance))
+			return false;
+		gi.screenProbeHardwareTraceDistance = settings.screenProbeHardwareTraceDistance;
 		gi.distanceSharpness = settings.distanceSharpness;
 		gi.showProbeGizmos = settings.showProbeGizmos;
 		gi.showProbeVolume = settings.showProbeVolume;
 		gi.debugView = static_cast<std::uint32_t>(std::max(settings.debugView, 0));
 		gi.debugExposure = std::max(settings.debugExposure, 0.001f);
 		gi.probeOnlyDeferredOutput = settings.probeOnlyDeferredOutput;
+        gi.fullAngularWorldFallbackReference=settings.fullAngularWorldFallbackReference;
+        gi.fullAngularScreenReference=settings.fullAngularScreenReference;
 		gi.probeOnlyDeferredExposure = std::max(settings.probeOnlyDeferredExposure, 0.001f);
 		VansGraphics::NormalizeGISettings(gi);
 		const VansGraphics::GIResolvedRegion primaryRegion =
@@ -5413,6 +5432,19 @@ namespace Vans::EditorAPI
 		CommitScenePropertyValue(
 			"/settings/globalIllumination",
 			Vans::VansSerializedValue::Object({
+			{ "mode", Vans::VansSerializedValue::String(VansGraphics::VansGIModeName(gi.mode)) },
+			{ "fixedWorld", Vans::VansSerializedValue::Object({
+				{ "minProbeSpacing", Vans::VansSerializedValue::Float(gi.fixedWorld.minProbeSpacing) },
+				{ "levelCount", Vans::VansSerializedValue::Int(gi.fixedWorld.levelCount) },
+				{ "residentPoolMiB", Vans::VansSerializedValue::Int(gi.fixedWorld.residentPoolMiB) },
+                { "normalBias", Vans::VansSerializedValue::Float(gi.fixedWorld.normalBias) },
+                { "skyTraceMaxDistance", Vans::VansSerializedValue::Float(gi.fixedWorld.skyTraceMaxDistance) },
+                { "trace", Vans::VansSerializedValue::Object({
+                    { "maxDistance", Vans::VansSerializedValue::Float(gi.fixedWorld.trace.maxDistance) },
+                    { "minVoxelSize", Vans::VansSerializedValue::Float(gi.fixedWorld.trace.minVoxelSize) },
+                    { "scatterMinVoxelSize", Vans::VansSerializedValue::Float(gi.fixedWorld.trace.scatterMinVoxelSize) }
+                }) }
+			}) },
 			{ "placement", Vans::VansSerializedValue::Object({
 				{ "minProbeSpacing", Vans::VansSerializedValue::Float(placement.minProbeSpacing) },
 				{ "maxProbeSpacing", Vans::VansSerializedValue::Float(placement.maxProbeSpacing) },
@@ -5425,6 +5457,7 @@ namespace Vans::EditorAPI
 
 			{ "maxIndirectRadiance", Vans::VansSerializedValue::Float(gi.maxIndirectRadiance) },
 			{ "maxProbeRadiance", Vans::VansSerializedValue::Float(gi.maxProbeRadiance) },
+			{ "screenProbeHardwareTraceDistance", Vans::VansSerializedValue::Float(gi.screenProbeHardwareTraceDistance) },
 			{ "world", Vans::VansSerializedValue::Object({
 				{ "enabled", Vans::VansSerializedValue::Bool(gi.world.enabled) },
 				{ "voxelSize", Vans::VansSerializedValue::Float(gi.world.voxelSize) },
@@ -5465,7 +5498,8 @@ namespace Vans::EditorAPI
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
 		auto* device = dynamic_cast<VansGraphics::VansVKDevice*>(static_cast<VansGraphics::VansGraphicsDevice*>(m_Device));
 		if (!scene || !scene->IsSceneReady() || !device || !scene->GetGISettings().showProbeGizmos ||
-			VansGraphics::GetSelectedGIRegionDesc(scene->GetGISettings()).mode != VansGraphics::GIProbeRegionMode::Adaptive)
+			(scene->GetGISettings().mode != VansGraphics::VansGIMode::FixedWorldDDGI &&
+			VansGraphics::GetSelectedGIRegionDesc(scene->GetGISettings()).mode != VansGraphics::GIProbeRegionMode::Adaptive))
 		{
 			m_GIProbeDebugLayout.reset();
 			m_GIProbeDebugSnapshot.reset();
@@ -5479,7 +5513,7 @@ namespace Vans::EditorAPI
 			return {};
 		}
 		const auto& settings = scene->GetGISettings();
-		const auto regionId = VansGraphics::GetSelectedGIRegionDesc(settings).stableId;
+		const auto regionId = settings.mode == VansGraphics::VansGIMode::FixedWorldDDGI ? 1u : VansGraphics::GetSelectedGIRegionDesc(settings).stableId;
 		const auto stride = std::max(settings.gizmoStride, 1u);
 		if (m_GIProbeDebugLayout == layout && m_GIProbeDebugSnapshot &&
 			m_GIProbeDebugSnapshot->regionStableId == regionId && m_GIProbeDebugSnapshot->stride == stride)
@@ -5595,15 +5629,16 @@ namespace Vans::EditorAPI
 			scene != nullptr ? scene->GetMaterialManager() : nullptr;
 		if (materialManager != nullptr)
 		{
+			const bool partitioned=materialManager->m_SSGI.partitioned;
 			if (VansGraphics::VansTexture* cacheRadiance =
 				materialManager->GetRuntimeRenderTexture(
-					VansGraphics::VansVKSSGI::TextureProbeCacheRadiance))
+					partitioned?VansGraphics::VansVKSSGI::TexturePartitionRadiance:VansGraphics::VansVKSSGI::TextureProbeCacheRadiance))
 			{
 				previews.push_back(BuildImagePreview(
 					*m_EditorPreviewRegistry,
 					device,
 					static_cast<RenderTextureId>(198u),
-					"SSGI Screen Probe Cache Radiance (1/4)",
+					partitioned?"SSGI Screen Probe Radiance (First Angular Leaf)":"SSGI Screen Probe Cache Radiance (1/4)",
 					cacheRadiance->GetImage(),
 					VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, true));
 			}
@@ -5883,7 +5918,8 @@ namespace Vans::EditorAPI
 		if (!scene || !device || request.meshName.empty() || request.sourcePath.empty())
 			return result;
 
-		if (scene->FindMeshAsset(request.meshName))
+		const auto* existing = dynamic_cast<VansGraphics::VansMesh*>(scene->FindMeshAsset(request.meshName));
+		if (existing && existing->HasGpuGeometry())
 		{
 			result.available = true;
 			return result;
@@ -5918,8 +5954,8 @@ namespace Vans::EditorAPI
 					m_State->sourcePath,
 					false);
 				m_State->mesh->SetName(m_State->meshName);
-				m_State->uploaded = true;
-				return true;
+				m_State->uploaded = m_State->mesh->HasGpuGeometry();
+				return m_State->uploaded;
 			}
 
 		private:
@@ -6067,21 +6103,25 @@ namespace Vans::EditorAPI
 
 	RuntimeEntityDestroyResult EngineAPIImpl::DestroyRuntimeEntity(const RuntimeEntityDestroyRequest& request)
 	{
-		RuntimeEntityDestroyResult result;
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene)
-			return result;
-		if (m_RenderSystem && !m_RenderSystem->WaitForIdle())
-			return result;
+		return {DestroyRuntimeSceneEntities({request.entityGuid})};
+	}
 
-		if (!request.entityGuid.empty())
+	bool EngineAPIImpl::DestroyRuntimeSceneEntities(const std::vector<std::string>& entityGuids)
+	{
+		VANS_ASSERT_MAIN_THREAD();
+		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
+		if (!scene || entityGuids.empty())
+			return false;
+		std::vector<VansScriptObject*> entities;
+		entities.reserve(entityGuids.size());
+		for (const auto& guid : entityGuids)
 		{
-			if (VansScriptObject* obj = scene->FindObjectByGuid(request.entityGuid))
-			{
-				result.destroyed = scene->DestroyEntity(obj);
-			}
+			auto* entity = guid.empty() ? nullptr : scene->FindObjectByGuid(guid);
+			if (!entity)
+				return false;
+			entities.push_back(entity);
 		}
-		return result;
+		return (!m_RenderSystem || m_RenderSystem->WaitForIdle()) && scene->DestroyEntities(entities);
 	}
 
 	RuntimeEntityReparentResult EngineAPIImpl::ReparentRuntimeEntity(const RuntimeEntityReparentRequest& request)
@@ -6211,6 +6251,8 @@ namespace Vans::EditorAPI
 		}
 
 		const std::filesystem::path sceneSourcePath(request.document.sourcePath);
+        auto& project = Vans::VansProjectManager::Get();
+        std::vector<Vans::VansSceneTextureResourceRequest> textureReadmissions;
         if (!m_RenderSystem || !m_RenderSystem->WaitForIdle())
         {
             result.diagnostics.push_back({"render_thread_idle_failed", "Render thread could not reach idle before scene load"});
@@ -6218,7 +6260,7 @@ namespace Vans::EditorAPI
         }
 		if (!scene->AreResourcesLoaded())
 		{
-			Vans::VansAssetDatabase* database = Vans::VansProjectManager::Get().GetAssetDatabase();
+			Vans::VansAssetDatabase* database = project.GetAssetDatabase();
 			if (!database)
 			{
 				result.diagnostics.push_back({ "project_asset_database_unbound", "Project asset database is not available" });
@@ -6230,10 +6272,10 @@ namespace Vans::EditorAPI
 				return result;
 			}
 		}
-        else if (request.ensureResourceDependencies)
+        else
         {
-            auto* database = Vans::VansProjectManager::Get().GetAssetDatabase();
-            if (!database || !scene->EnsureProjectAssetDependencies(*database, sceneDocument, sceneSourcePath))
+            auto* database = project.GetAssetDatabase();
+            if (!database || !scene->EnsureProjectAssetDependencies(*database, sceneDocument, sceneSourcePath, textureReadmissions))
             {
                 result.diagnostics.push_back({"project_resource_load_failed", "Scene resource dependencies could not be loaded"});
                 return result;
@@ -6272,6 +6314,7 @@ namespace Vans::EditorAPI
 			return result;
 		}
 		m_PcgSceneRecipeGuid.clear();
+		m_PcgPreviewError.clear();
 		m_EditorSceneQueryCache.reset();
 		const VansGraphics::VansSceneLoadResult sceneLoad =
 			scene->LoadSceneForRendering(prepared, device, runtimeMode);
@@ -6290,6 +6333,7 @@ namespace Vans::EditorAPI
 
 		result.success = true;
 		result.finalState = RuntimeSceneLoadFinalState::Ready;
+		scene->AdmitResidentTextureStreamsAtIdle(textureReadmissions);
 		result.contentRevision = ++m_SceneContentRevision;
 		if (const auto* settings = Vans::FindObjectField(sceneDocument, "settings"))
 			if (const auto* vegetation = Vans::FindObjectField(*settings, "vegetation"))
@@ -6303,6 +6347,7 @@ namespace Vans::EditorAPI
 		const auto pcgFinished = SelectPcgBrushTarget({}, false);
 		if (!pcgFinished.success) { VANS_LOG_ERROR("[PCG] " << pcgFinished.message); return; }
 		m_PcgSceneRecipeGuid.clear();
+		m_PcgPreviewError.clear();
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
 		if (!scene)
 			return;
@@ -8763,6 +8808,65 @@ namespace Vans::EditorAPI
 		snapshot.puddleNoiseSoftness = settings.puddle.softness;
 		snapshot.puddleNoiseStrength = settings.puddle.strength;
 		snapshot.puddleNoiseSeed = settings.puddle.seed;
+		snapshot.rvtEnabled = settings.rvt.enabled;
+		snapshot.rvtTexelsPerMeter = settings.rvt.texelsPerMeter;
+		return snapshot;
+	}
+
+	TerrainRvtDiagnosticsSnapshot EngineAPIImpl::GetTerrainRvtDiagnostics() const
+	{
+		TerrainRvtDiagnosticsSnapshot snapshot;
+		const auto* terrain = GetRuntimeTerrain(static_cast<VansGraphics::VansScene*>(m_Scene));
+		const auto diagnostics = terrain ? terrain->GetRvtDiagnostics() : nullptr;
+		if (!diagnostics)
+			return snapshot;
+		snapshot.available = true;
+		snapshot.requested = diagnostics->requested;
+		snapshot.effective = diagnostics->effective;
+		snapshot.generation = diagnostics->generation;
+		snapshot.frameIndex = diagnostics->frameIndex;
+		snapshot.worldSize = diagnostics->worldSize;
+		snapshot.basePagesPerAxis = diagnostics->basePagesPerAxis;
+		snapshot.mipCount = diagnostics->mipCount;
+		snapshot.capacity = diagnostics->capacity;
+		snapshot.decalBasePagesPerAxis = diagnostics->decalBasePagesPerAxis;
+		snapshot.decalMipCount = diagnostics->decalMipCount;
+		snapshot.decalCapacity = diagnostics->decalCapacity;
+		snapshot.decalPageExtent = diagnostics->decalPageExtent;
+		snapshot.decalAtlasColumns = diagnostics->decalAtlasColumns;
+		snapshot.decalEvicted = diagnostics->decalEvicted;
+		snapshot.feedbackFrame = diagnostics->feedbackFrame;
+		snapshot.feedbackBaseRequests = diagnostics->feedbackBaseRequests;
+		snapshot.feedbackPcgRequests = diagnostics->feedbackPcgRequests;
+		snapshot.feedbackBaseDropped = diagnostics->feedbackBaseDropped;
+		snapshot.feedbackPcgDropped = diagnostics->feedbackPcgDropped;
+		snapshot.queued = diagnostics->queued;
+		snapshot.built = diagnostics->built;
+		snapshot.evicted = diagnostics->evicted;
+		snapshot.routedSplineDecals = diagnostics->routedSplineDecals;
+		snapshot.allocatedBytes = diagnostics->allocatedBytes;
+		snapshot.message = diagnostics->message;
+		const auto projectPages = [](const auto& source, auto& target, auto& resident)
+		{
+			target.reserve(source.size());
+			for (const auto& page : source)
+			{
+				TerrainRvtPageState state = TerrainRvtPageState::Absent;
+				if (page.state == VansGraphics::TerrainRvtPageState::Queued)
+					state = TerrainRvtPageState::Queued;
+				else if (page.state == VansGraphics::TerrainRvtPageState::Ready)
+				{
+					state = TerrainRvtPageState::Ready;
+					++resident;
+				}
+				target.push_back({page.mip, page.x, page.z, page.physicalSlot, state,
+					page.requested, page.mapped, page.contributorCount, page.demandPixels});
+			}
+		};
+		projectPages(diagnostics->pages, snapshot.pages, snapshot.baseResidentPages);
+		projectPages(diagnostics->decalPages, snapshot.decalPages, snapshot.decalResidentPages);
+		snapshot.decalRoutedPages = static_cast<std::uint32_t>(std::count_if(
+			snapshot.decalPages.begin(), snapshot.decalPages.end(), [](const auto& page) { return page.mapped; }));
 		return snapshot;
 	}
 
@@ -8795,6 +8899,8 @@ namespace Vans::EditorAPI
 			settings.wetAlbedoScale,
 			settings.wetRoughness);
 		terrain->SetPuddleResponse(puddle);
+		terrain->SetRvtSettings(Vans::VansTerrainRvtSettings{
+			settings.rvtEnabled, settings.rvtTexelsPerMeter});
 	}
 
 	TerrainEditorOperationResult EngineAPIImpl::ApplyTerrainSettings(
@@ -8833,6 +8939,8 @@ namespace Vans::EditorAPI
 		updated.puddle.softness = settings.puddleNoiseSoftness;
 		updated.puddle.strength = settings.puddleNoiseStrength;
 		updated.puddle.seed = settings.puddleNoiseSeed;
+		updated.rvt.enabled = settings.rvtEnabled;
+		updated.rvt.texelsPerMeter = settings.rvtTexelsPerMeter;
 		if (!session->ApplyDefinition(updated, error))
 		{
 			result.message = std::move(error);
@@ -9341,7 +9449,7 @@ namespace Vans::EditorAPI
 			}
 			const bool lightApplied = ApplyRuntimeLightEdit(
 				lightEdit,
-				ResolveRuntimeLightBinding(scene, lightEdit));
+				ResolveRuntimeLightBinding(scene, lightEdit.type, lightEdit.entityGuid));
 			if (lightApplied)
 				CommitRuntimeLighting(scene);
 			applied = lightApplied || applied;
@@ -9525,23 +9633,6 @@ namespace Vans::EditorAPI
 			else if (!state->edits.empty())
 			{
 				failed = true;
-			}
-		}
-
-		if (!change.materialOverrides.empty())
-		{
-			if (!m_RenderSystem)
-			{
-				failed = true;
-			}
-			else
-			{
-				VansGraphics::VansMaterialLiveEditService liveEdit;
-				const VansGraphics::VansMaterialOverrideBatchResult result =
-					liveEdit.ApplyRendererMaterialOverrideBatch(
-						*m_RenderSystem, *scene, change.materialOverrides);
-				applied |= result.anyApplied;
-				failed |= !result.transactionSucceeded || result.anyFailed;
 			}
 		}
 
@@ -9894,6 +9985,36 @@ namespace Vans::EditorAPI
                 ? Vans::VansCursorContext::Viewport : Vans::VansCursorContext::Inactive);
     }
 
+    bool EngineAPIImpl::RequestSkyLightingRebuild()
+    {
+        auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
+        if (!scene || !m_RenderSystem || m_PlayState != EnginePlayState::Edit) return false;
+
+        class QueueSkyRebuild final : public VansGraphics::IVansRenderThreadTransaction
+        {
+        public:
+            explicit QueueSkyRebuild(VansGraphics::VansScene& scene) : m_Scene(scene) {}
+            bool RequiresIdle() const override { return false; }
+            bool Execute(VansGraphics::VansGraphicsDevice& backend) override
+            {
+                VANS_ASSERT_RENDER_THREAD();
+                auto* device = dynamic_cast<VansGraphics::VansVKDevice*>(&backend);
+                return device && device->RequestSkyLightingRebuild(m_Scene);
+            }
+        private:
+            VansGraphics::VansScene& m_Scene;
+        };
+        return m_RenderSystem->ExecuteRenderThreadTransaction(std::make_unique<QueueSkyRebuild>(*scene));
+    }
+
+    Vans::VansSkyLightingRebuildState EngineAPIImpl::GetSkyLightingRebuildState() const
+    {
+        const auto* scene = static_cast<const VansGraphics::VansScene*>(m_Scene);
+        const auto* device = dynamic_cast<const VansGraphics::VansVKDevice*>(static_cast<VansGraphics::VansGraphicsDevice*>(m_Device));
+        return scene && device ? device->GetSkyLightingRebuildState(scene->GetRenderSceneEpoch()) :
+            Vans::VansSkyLightingRebuildState::Ready;
+    }
+
     bool EngineAPIImpl::IsGameCursorHidden() const
     {
         return Vans::VansInputManager::Get().GetEffectiveCursorMode() == Vans::VansCursorMode::Hidden;
@@ -9933,6 +10054,52 @@ namespace Vans::EditorAPI
         if (state == EnginePlayState::Edit)
             Vans::VansInputManager::Get().SetCursorMode(Vans::VansCursorMode::Visible);
 	}
+
+    bool EngineAPIImpl::TryGetRuntimePunctualLightBinding(const std::string& entityGuid,
+        PunctualShadowLightKind kind, std::uint32_t& stableLightId,
+        std::uint32_t& currentLightIndex) const
+    {
+        stableLightId = 0u;
+        currentLightIndex = UINT32_MAX;
+        auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
+        if (!scene || entityGuid.empty()) return false;
+        RuntimePreviewLightType type;
+        switch (kind)
+        {
+        case PunctualShadowLightKind::Point: type = RuntimePreviewLightType::Point; break;
+        case PunctualShadowLightKind::Spot: type = RuntimePreviewLightType::Spot; break;
+        case PunctualShadowLightKind::Rect: type = RuntimePreviewLightType::Rect; break;
+        default: return false;
+        }
+        const auto binding = ResolveRuntimeLightBinding(scene, type, entityGuid);
+        if (!binding.manager || binding.manager != scene->GetLightManager() || binding.index < 0)
+            return false;
+        const auto index = static_cast<std::uint32_t>(binding.index);
+        const std::vector<VansGraphics::VansPunctualShadowRegistration>* registrations = nullptr;
+        std::size_t count = 0;
+        std::uint32_t capacity = 0;
+        switch (kind)
+        {
+        case PunctualShadowLightKind::Point:
+            registrations = &binding.manager->GetPointShadowRegistrations();
+            count = binding.manager->GetPointLights().size();
+            capacity = binding.manager->GetMaxPointLightCount(); break;
+        case PunctualShadowLightKind::Spot:
+            registrations = &binding.manager->GetSpotShadowRegistrations();
+            count = binding.manager->GetSpotLight().size();
+            capacity = binding.manager->GetMaxSpotLightCount(); break;
+        case PunctualShadowLightKind::Rect:
+            registrations = &binding.manager->GetRectShadowRegistrations();
+            count = binding.manager->GetRectLights().size();
+            capacity = binding.manager->GetMaxRectLightCount(); break;
+        default: return false;
+        }
+        if (index >= count || index >= registrations->size() || index >= capacity ||
+            (*registrations)[index].stableLightId == 0u) return false;
+        stableLightId = (*registrations)[index].stableLightId;
+        currentLightIndex = index;
+        return true;
+    }
 
 	RuntimeTransformSnapshot EngineAPIImpl::GetRuntimeTransform(
 		const std::string& entityGuid, RuntimeTransformSpace space) const
@@ -10181,6 +10348,12 @@ namespace Vans::EditorAPI
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
 		if (scene && scene->IsSceneReady())
 			scene->UpdateTimelinePreviewsCamera(deltaSeconds);
+	}
+
+	void EngineAPIImpl::AdvanceRuntimeCrowd(double deltaSeconds)
+	{
+		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
+		if (scene && scene->IsSceneReady()) scene->AdvanceCrowd(deltaSeconds);
 	}
 
 	void EngineAPIImpl::ResolveRuntimeCameraControlFrame()

@@ -6,6 +6,7 @@
 #include <vector>
 #include "../CameraCore/VansCameraCore.h"
 #include "../AssetCore/VansAssetGuid.h"
+#include "../AssetCore/VansTextureStreamingPolicy.h"
 #include "../NavigationCore/VansNavigationTypes.h"
 #include "../PhysicsCore/VansPhysicsTiming.h"
 #include "../RenderCore/VansRenderRuntimeConfig.h"
@@ -76,7 +77,8 @@ namespace Vans
 		const VansProjectCommandRecordingSettings& GetCommandRecordingSettings() const { return m_CommandRecordingSettings; }
 		const VansProjectRenderOutputSettings& GetRenderOutputSettings() const { return m_RenderOutputSettings; }
 		const std::vector<VansAssetGuid>& GetProjectRenderPasses() const { return m_ProjectRenderPasses; }
-		bool SetProjectRenderPasses(const std::vector<VansAssetGuid>& passes, std::string& error);
+		VansTextureStreamingMode GetTextureStreamingMode() const { return m_TextureStreaming; }
+		bool SetRenderResourceSettings(VansTextureStreamingMode mode, std::vector<VansAssetGuid> passes, std::string& error);
 		const VansProjectAtmosphereQualitySettings& GetAtmosphereQualitySettings() const { return m_AtmosphereQualitySettings; }
 		const VansProjectNearMediaQualitySettings& GetNearMediaQualitySettings() const { return m_NearMediaQualitySettings; }
 		const VansProjectCloudShadowQualitySettings& GetCloudShadowQualitySettings() const { return m_CloudShadowQualitySettings; }
@@ -113,6 +115,7 @@ private:
 		VansProjectCommandRecordingSettings m_CommandRecordingSettings;
 		VansProjectRenderOutputSettings m_RenderOutputSettings;
 		std::vector<VansAssetGuid> m_ProjectRenderPasses;
+		VansTextureStreamingMode m_TextureStreaming = VansTextureStreamingMode::Disabled;
 		VansProjectAtmosphereQualitySettings m_AtmosphereQualitySettings;
 		VansProjectNearMediaQualitySettings m_NearMediaQualitySettings;
 		VansProjectCloudShadowQualitySettings m_CloudShadowQualitySettings;

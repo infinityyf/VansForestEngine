@@ -20,7 +20,10 @@
 
 #include "EngineIds.h"
 #include "../../AssetCore/Serialization/VansSerializedValue.h"
+#include "../../AssetCore/VansTextureStreamingPolicy.h"
 #include "../../RenderCore/BRDFData/VansLightCookieSettings.h"
+#include "../../RenderCore/GICore/VansGIMode.h"
+#include "../../RenderCore/GICore/VansGIFixedWorldSettings.h"
 
 #include <cstdint>
 #include <memory>
@@ -177,13 +180,6 @@ namespace Vans::EditorAPI
 		bool enabled = true;
 	};
 
-	struct RuntimeRendererMaterialOverrideEdit
-	{
-		std::string entityGuid;
-		std::string slot;
-		std::string materialGuid;
-	};
-
 	struct RuntimeEntityParentEdit
 	{
 		std::string entityGuid;
@@ -234,7 +230,6 @@ namespace Vans::EditorAPI
 		std::vector<RuntimeEntityParentEdit> parentEdits;
 		std::vector<RuntimeLightEdit> lights;
 		std::vector<RuntimeComponentEnabledEdit> componentEnabled;
-		std::vector<RuntimeRendererMaterialOverrideEdit> materialOverrides;
 		std::vector<RuntimeLocalVolumetricFogEdit> localVolumetricFogEdits;
 		std::vector<RuntimeNavigationComponentEdit> navigationEdits;
         std::vector<RuntimeClothComponentEdit> clothComponentEdits;
@@ -247,7 +242,6 @@ namespace Vans::EditorAPI
 				parentEdits.empty() &&
 				lights.empty() &&
 				componentEnabled.empty() &&
-				materialOverrides.empty() &&
 				localVolumetricFogEdits.empty() && navigationEdits.empty() && clothComponentEdits.empty();
 		}
 	};
@@ -483,19 +477,18 @@ namespace Vans::EditorAPI
         std::uint32_t missingProxy=0,unsupportedDynamic=0,capacityExceeded=0,cameraCulled=0;
         std::uint64_t uploadedBytes=0,payloadBytes=0;
     };
-    struct ProjectRenderPassSettingsSnapshot
+    enum class ProjectRenderResourceApplyState { Idle, Preparing, Applied, Failed };
+    struct ProjectRenderResourceSettingsSnapshot
     {
         bool available=false;
+        VansTextureStreamingMode textureStreaming = VansTextureStreamingMode::Disabled;
         std::vector<std::string> assetGuids;
         std::uint64_t configuredRevision=0,generation=0,allocatedBytes=0;
         std::uint32_t passCount=0,draws=0;
         std::vector<ProjectRenderPassFrameDiagnostic> passes;
         std::string runtimeError;
-    };
-    struct ApplyProjectRenderPassSettingsResult
-    {
-        bool accepted=false;
-        std::string error;
+        ProjectRenderResourceApplyState applyState = ProjectRenderResourceApplyState::Idle;
+        std::string applyError;
     };
 
 	struct RenderTexturePreview
@@ -837,6 +830,8 @@ namespace Vans::EditorAPI
 
 	struct GIInspectorSettingsSnapshot
 	{
+		VansGraphics::VansGIMode mode = VansGraphics::VansGIMode::ClipmapDDGI;
+		VansGraphics::VansGIFixedWorldSettings fixedWorld;
 		bool available = false;
 		std::uint32_t maximumRegionCount = 0;
 		std::uint32_t maximumAmbientSkyCellUpdatesPerFrame = 0;
@@ -846,12 +841,15 @@ namespace Vans::EditorAPI
 
 		float maxIndirectRadiance = 0.0f;
 		float maxProbeRadiance = 0.0f;
+		float screenProbeHardwareTraceDistance = 0.0f;
 		float distanceSharpness = 12.0f;
 		bool showProbeGizmos = false;
 		bool showProbeVolume = false;
 		int debugView = 0;
 		float debugExposure = 1.0f;
 		bool probeOnlyDeferredOutput = false;
+        bool fullAngularWorldFallbackReference = false;
+        bool fullAngularScreenReference = false;
 		float probeOnlyDeferredExposure = 1.0f;
 		std::uint32_t gizmoStride = 8;
 		std::uint32_t totalProbeCount = 0;
@@ -1001,6 +999,63 @@ namespace Vans::EditorAPI
 		float puddleNoiseSoftness = 0.0f;
 		float puddleNoiseStrength = 0.0f;
 		float puddleNoiseSeed = 0.0f;
+		bool rvtEnabled = false;
+		float rvtTexelsPerMeter = 16.0f;
+	};
+
+	enum class TerrainRvtPageState
+	{
+		Absent,
+		Queued,
+		Ready
+	};
+
+	struct TerrainRvtPageInfo
+	{
+		std::uint32_t mip = 0;
+		std::uint32_t x = 0;
+		std::uint32_t z = 0;
+		std::uint32_t physicalSlot = 0;
+		TerrainRvtPageState state = TerrainRvtPageState::Absent;
+		bool requested = false;
+		bool mapped = false;
+		std::uint32_t contributorCount = 0;
+		std::uint32_t demandPixels = 0;
+	};
+
+	struct TerrainRvtDiagnosticsSnapshot
+	{
+		bool available = false;
+		bool requested = false;
+		bool effective = false;
+		std::uint64_t generation = 0;
+		std::uint64_t frameIndex = 0;
+		std::uint64_t feedbackFrame = 0;
+		std::uint32_t feedbackBaseRequests = 0;
+		std::uint32_t feedbackPcgRequests = 0;
+		std::uint32_t feedbackBaseDropped = 0;
+		std::uint32_t feedbackPcgDropped = 0;
+		float worldSize = 0.0f;
+		std::uint32_t basePagesPerAxis = 0;
+		std::uint32_t mipCount = 0;
+		std::uint32_t capacity = 0;
+		std::uint32_t baseResidentPages = 0;
+		std::uint32_t decalResidentPages = 0;
+		std::uint32_t decalRoutedPages = 0;
+		std::uint32_t decalBasePagesPerAxis = 0;
+		std::uint32_t decalMipCount = 0;
+		std::uint32_t decalCapacity = 0;
+		std::uint32_t decalPageExtent = 0;
+		std::uint32_t decalAtlasColumns = 0;
+		std::uint32_t decalEvicted = 0;
+		std::uint32_t queued = 0;
+		std::uint32_t built = 0;
+		std::uint32_t evicted = 0;
+		std::uint32_t routedSplineDecals = 0;
+		std::uint64_t allocatedBytes = 0;
+		std::string message;
+		std::vector<TerrainRvtPageInfo> pages;
+		std::vector<TerrainRvtPageInfo> decalPages;
 	};
 
 	enum class TerrainBrushTool

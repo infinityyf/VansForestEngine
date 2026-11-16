@@ -7,7 +7,7 @@
 #endif
 layout(set=GI_WORLD_SET,binding=0,std140) uniform GIWorldParameters
 {
-    vec4 gwTerrain; // size, height scale, offset, unused
+    vec4 gwTerrain; // size, height scale, offset, terrain color cache axis
     uvec4 gwHeight; // width, height, level count, enabled
     uvec4 gwTable; // hash capacity, pages, step budget, hardware trace present
     vec4 gwCenter; // xyz anchor, extinction multiplier
@@ -15,6 +15,8 @@ layout(set=GI_WORLD_SET,binding=0,std140) uniform GIWorldParameters
     vec4 gwVoxelMin; // 所有已加载体素来源 的最粗层边界，仅用于裁剪查询
     vec4 gwVoxelMax;
     uvec4 gwHeightLevels[16];
+    vec4 gwFarCanopyGrid; // 目录的世界最小角，w 为体素大小。0 表示无静态树冠。
+    uvec4 gwFarCanopyPages; // xyz 砖目录范围，w 为 gwVoxels 内的静态首址。
 };
 layout(set=GI_WORLD_SET,binding=1,std430) readonly buffer GIWorldHeights { float gwHeights[]; };
 layout(set=GI_WORLD_SET,binding=2,std430) readonly buffer GIWorldRanges { vec2 gwRanges[]; };
@@ -49,6 +51,22 @@ float GIWorldHeightAt(vec2 world)
     uvec2 a=uvec2(p),b=min(a+1u,gwHeight.xy-1u);vec2 f=fract(p);
     return mix(mix(gwHeights[a.y*gwHeight.x+a.x],gwHeights[a.y*gwHeight.x+b.x],f.x),
         mix(gwHeights[b.y*gwHeight.x+a.x],gwHeights[b.y*gwHeight.x+b.x],f.x),f.y);
+}
+vec4 GIWorldTerrainMaterial(vec2 world)
+{
+    uint axis = uint(gwTerrain.w);
+    vec2 position = clamp((world / gwTerrain.x + 0.5) * float(axis) - 0.5,
+        vec2(0.0), vec2(axis - 1u));
+    uvec2 first = uvec2(position);
+    uvec2 next = min(first + 1u, uvec2(axis - 1u));
+    vec2 blend = fract(position);
+    return mix(
+        mix(gwTerrainColors[first.y * axis + first.x], gwTerrainColors[first.y * axis + next.x], blend.x),
+        mix(gwTerrainColors[next.y * axis + first.x], gwTerrainColors[next.y * axis + next.x], blend.x), blend.y);
+}
+vec4 GIWorldHitMaterial(GIWorldHit hit, vec2 hitXZ)
+{
+    return hit.kind == GI_PROBE_HIT_TERRAIN ? GIWorldTerrainMaterial(hitXZ) : hit.material;
 }
 vec3 GIWorldHeightNormal(vec2 world)
 {
@@ -122,8 +140,7 @@ GIWorldHit GIWorldTraceHeight(vec3 o,vec3 d,float minimum,float maximum)
                 {
                     hit.t=t+clamp(roots[r],0,1)*dt;vec2 p=o.xz+d.xz*hit.t;hit.normal=GIWorldHeightNormal(p);
                     hit.backface=dot(hit.normal,d)>0;hit.kind=GI_PROBE_HIT_TERRAIN;
-                    uvec2 colorCell=uvec2(clamp((p/gwTerrain.x+0.5)*gwTerrain.w,vec2(0),vec2(gwTerrain.w)-1));
-                    hit.material=gwTerrainColors[colorCell.y*uint(gwTerrain.w)+colorCell.x];hit.checkedDistance=hit.t;return hit;
+                    hit.checkedDistance=hit.t;return hit;
                 }
                 hit.checkedDistance=nextT;t=GIWorldAdvance(nextT);advanced=true;break;
             }
@@ -245,10 +262,89 @@ GIWorldHit GIWorldTraceVoxels(vec3 o,vec3 d,float minimum,float maximum,bool tra
 { return GIWorldTraceVoxels(o,d,minimum,maximum,transmission,minimumVoxelSize,-1.0); }
 GIWorldHit GIWorldTraceVoxels(vec3 o,vec3 d,float minimum,float maximum,bool transmission)
 { return GIWorldTraceVoxels(o,d,minimum,maximum,transmission,0.0); }
+
+float GIWorldFarCanopyDepth(vec3 o, vec3 d, float begin, float end)
+{
+    float size = gwFarCanopyGrid.w;
+    vec3 minimum = gwFarCanopyGrid.xyz;
+    uvec3 counts = gwFarCanopyPages.xyz;
+    if (!(end > begin) || !GIWorldSlab(o, d, minimum, minimum + vec3(counts) * (8.0 * size), begin, end))
+        return 0.0;
+    float opticalDepth = 0.0;
+    vec3 localOrigin = o - minimum;
+    while (begin < end && opticalDepth < 16.0)
+    {
+        vec3 gridPosition = (localOrigin + d * GIWorldAdvance(begin)) / size;
+        ivec3 cell = ivec3(floor(gridPosition));
+        for (int axis = 0; axis < 3; ++axis)
+            if (d[axis] < 0.0 && gridPosition[axis] == float(cell[axis])) --cell[axis];
+        cell = clamp(cell, ivec3(0), ivec3(counts * 8u) - 1);
+        uvec3 brick = uvec3(cell / 8);
+        uint directory = gwFarCanopyPages.w + 2u * (brick.x + counts.x * (brick.y + counts.y * brick.z));
+        uvec2 entry = gwVoxels[directory];
+        ivec3 low = ivec3(brick) * 8;
+        int width = 8;
+        float sigma = 0.0;
+        if (entry.x != 0u)
+        {
+            ivec3 c = cell - low;
+            ivec3 group = c / 2;
+            uint bit = uint(group.x + 4 * (group.y + 4 * group.z));
+            uint occupancy = bit < 32u ? entry.y : gwVoxels[directory + 1u].x;
+            low += group * 2;
+            width = 2;
+            if ((occupancy & (1u << (bit % 32u))) != 0u)
+            {
+                uint index = uint(c.x + 8 * (c.y + 8 * c.z));
+                uvec2 packed = gwVoxels[gwFarCanopyPages.w + entry.x + index / 4u];
+                sigma = unpackHalf2x16(packed[(index / 2u) % 2u])[index % 2u] * gwCenter.w;
+                low = cell;
+                width = 1;
+            }
+        }
+        float next = end;
+        for (int axis = 0; axis < 3; ++axis)
+            if (abs(d[axis]) > 1e-12)
+                next = min(next, (float(low[axis] + (d[axis] > 0.0 ? width : 0)) * size - localOrigin[axis]) / d[axis]);
+        opticalDepth += sigma * max(next - begin, 0.0);
+        begin = GIWorldAdvance(max(next, begin));
+    }
+    return opticalDepth;
+}
+
+GIWorldHit GIWorldTraceVegetation(vec3 o, vec3 d, float minimum, float maximum,
+    bool transmission, float minimumVoxelSize, float scatterOpticalDepth, uint steps)
+{
+    if (!transmission || gwFarCanopyGrid.w <= 0.0)
+        return GIWorldTraceVoxels(o, d, minimum, maximum, transmission, minimumVoxelSize, scatterOpticalDepth, steps);
+    // 静态代理替代精细区之外的输运。两段交界处不累加同一棵树。
+    vec3 extent = vec3(min(gwGrid.y, 32.0));
+    float nearBegin = minimum, nearEnd = maximum;
+    if (gwTable.y == 0u || !GIWorldSlab(o, d, gwCenter.xyz - extent, gwCenter.xyz + extent, nearBegin, nearEnd) ||
+        nearBegin >= nearEnd)
+    {
+        GIWorldHit far = GIWorldMiss(maximum);
+        far.transmission = exp(-GIWorldFarCanopyDepth(o, d, minimum, maximum));
+        return far;
+    }
+    float before = GIWorldFarCanopyDepth(o, d, minimum, nearBegin);
+    // 远场只负责消光；在近场继续同一条自由程，透射不会被重复累计。
+    GIWorldHit near = GIWorldTraceVoxels(o, d, nearBegin, nearEnd, true, minimumVoxelSize,
+        scatterOpticalDepth - before, steps);
+    float after = 0.0;
+    if (near.valid && near.t == nearEnd)
+    {
+        near.t = near.checkedDistance = maximum;
+        after = GIWorldFarCanopyDepth(o, d, nearEnd, maximum);
+    }
+    near.transmission *= exp(-(before + after));
+    return near;
+}
+
 GIWorldHit GIWorldTrace(vec3 o,vec3 d,float minimum,float maximum,bool transmission,float minimumVoxelSize,float scatterOpticalDepth,uint voxelSteps)
 {
     GIWorldHit terrain=GIWorldTraceHeight(o,d,minimum,maximum);
-    GIWorldHit plants=GIWorldTraceVoxels(o,d,minimum,terrain.t,transmission,minimumVoxelSize,scatterOpticalDepth,voxelSteps);
+    GIWorldHit plants=GIWorldTraceVegetation(o,d,minimum,terrain.t,transmission,minimumVoxelSize,scatterOpticalDepth,voxelSteps);
     GIWorldHit hit=plants.t<terrain.t?plants:terrain;
     // 只需要证明最近表面之前的路径。严格小于失败前缀终点，不跨过未知单元边界。
     // 地形仍截断体素积分；相同距离保持地形优先，外层相同距离保留硬件表面。

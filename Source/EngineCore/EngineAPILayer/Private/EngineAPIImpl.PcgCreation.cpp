@@ -27,7 +27,8 @@ void EngineAPIImpl::BindSceneAuthoring(Vans::IVansSceneAuthoringHost* host)
         if (const auto* reference=FindObjectField(*settings,"vegetation")) guid=VansVegetationConfigCodec::ReadReferenceGuid(*reference);
     if (guid!=m_PcgSceneRecipeGuid) {
         FinishPcgStroke(false);SelectPcgBrushTarget({},false);m_PcgSceneRecipeGuid=guid;
-        RefreshPcgRecipePreview();
+        const auto preview=RefreshPcgRecipePreview();
+        if (!preview.success) m_PcgPreviewError=preview.message;
     }
 }
 PcgEditorOperationResult EngineAPIImpl::BindPcgRecipeToScene(const std::string& text)
@@ -39,6 +40,8 @@ PcgEditorOperationResult EngineAPIImpl::BindPcgRecipeToScene(const std::string& 
     if (!VansAssetGuid::TryParse(text,guid) ||
         !VansProjectManager::Get().GetAssetObjectRepository().ResolveLatest<VansVegetationConfigAsset>(guid))
         return {false,"Select a valid PCG recipe."};
+    if (m_PcgSceneRecipeGuid==text)
+        return RefreshPcgRecipePreview();
     const auto finished=FinishPcgStroke(false);
     if (!finished.success) return finished;
     auto reference=VansSerializedValue::Object({{"asset",VansSerializedValue::Object({{"guid",VansSerializedValue::String(text)}})}});

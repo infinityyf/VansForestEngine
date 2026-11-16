@@ -44,16 +44,17 @@ layout(set = 1, binding = 22) uniform sampler2D inputMotionVector;
 #define SSGI_HISTORY_BINDING 23
 #include "../SSGI/SSGIHistory.glsl"
 
-GIProbeState LoadScreenCacheProbeState(uint regionIndex, uint probeLinearIndex)
-{
-    return probeStateBuffers[nonuniformEXT(regionIndex)].states[probeLinearIndex];
-}
-
-#define GI_LOAD_PROBE_STATE(regionIndex, probeLinearIndex) \
-    LoadScreenCacheProbeState(regionIndex, probeLinearIndex)
 #define GI_LAYOUT_SET 1
 #define GI_LAYOUT_BINDING 20
 #include "../GI/GIProbeLayoutData.glsl"
+GIProbeState LoadScreenCacheProbeState(uint regionIndex, uint address)
+{
+    if(address==GI_INVALID_ADDRESS)return GIProbeState(vec4(0),vec4(0),uvec4(0));
+    return probeStateBuffers[nonuniformEXT(regionIndex)].states[address];
+}
+
+#define GI_LOAD_PROBE_STATE_AT_ADDRESS(regionIndex, probeLinearIndex) \
+    LoadScreenCacheProbeState(regionIndex, probeLinearIndex)
 #define GI_RECEIVER_BINDING 24
 #define GI_RECEIVER_BIAS_BINDING 30
 #include "../GIReceiverBias/GIReceiverBiasCommon.glsl"

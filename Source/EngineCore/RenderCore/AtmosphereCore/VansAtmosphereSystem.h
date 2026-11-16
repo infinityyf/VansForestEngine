@@ -50,6 +50,14 @@ namespace VansGraphics
 		bool RecordStaticLutUpdates(
 			VansVKCommandBuffer& commandBuffer,
 			std::uint64_t frameIndex);
+		struct SkyCaptureInputs
+		{
+			VansAtmosphereStaticParamsGPU atmosphere;
+			VansAtmosphereFrameParamsGPU frame;
+			VkDescriptorImageInfo transmittance;
+			VkDescriptorImageInfo multiScattering;
+		};
+		bool GetSkyCaptureInputs(const glm::dvec3& referencePosition, SkyCaptureInputs& inputs);
 		void CommitStaticLutUpdate() { m_StaticLutsDirty = false; }
 		void DiscardRecordedFrame();
 		void RecordViewLutUpdates(VansVKCommandBuffer& commandBuffer);
@@ -57,6 +65,11 @@ namespace VansGraphics
 		VkDescriptorImageInfo GetClearAerialScatteringDescriptor();
 
 		bool IsInitialized() const { return m_Initialized; }
+		bool HasCommittedSkyCaptureInputs(std::uint64_t environmentGeneration) const
+		{
+			return m_HasUploadedStaticParams && m_AppliedEnvironmentGeneration == environmentGeneration &&
+				m_TransmittanceReady && m_MultiScatteringReady && !m_StaticLutsDirty;
+		}
 		struct ResourceImages
 		{
 			VkImage transmittance = VK_NULL_HANDLE;
@@ -87,6 +100,7 @@ namespace VansGraphics
 		void DestroyViewResources();
 		void DestroyDescriptorResources();
 		void UploadEnvironmentParameters(std::uint64_t frameIndex);
+		VansAtmosphereFrameParamsGPU BuildFrameParameters(const glm::dvec3& cameraWorld, std::uint64_t frameIndex) const;
 		void TransitionForWrite(
 			VansVKCommandBuffer& commandBuffer,
 			VansVKImage& image,

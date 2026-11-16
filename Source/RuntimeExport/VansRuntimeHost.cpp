@@ -31,7 +31,9 @@
 #include "../EngineCore/Util/VansProfiler.h"
 #include "../EngineCore/VansTimer.h"
 
+#include <algorithm>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <utility>
 #include <vector>
 
@@ -144,6 +146,11 @@ class VansRuntimeSceneFramePort final : public IVansRuntimeFramePort
 	void UpdateTimelinesCamera(const VansRuntimeFrameContext& context) override
 	{
 		m_Scene.UpdateTimelinesCamera(context.m_DeltaSeconds);
+	}
+
+	void AdvanceCrowd(const VansRuntimeFrameContext& context) override
+	{
+		m_Scene.AdvanceCrowd(context.m_DeltaSeconds);
 	}
 
 	void ResolveCameraControlFrame(const VansRuntimeFrameContext&) override
@@ -374,13 +381,6 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 	}
 
 	const fs::path manifest = fs::absolute(fs::path(manifestPath)).lexically_normal();
-	std::error_code ec;
-	if (!fs::exists(manifest, ec) || !fs::is_regular_file(manifest, ec))
-	{
-		SetError("Package manifest does not exist: " + manifest.string());
-		return false;
-	}
-
 	const Vans::VansPackageManifestLoadResult manifestLoad = Vans::VansPackageManifestIO::Load(manifest);
 	if (!manifestLoad)
 	{
@@ -389,40 +389,31 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 	}
 	const Vans::VansPackageManifest& packageManifest = manifestLoad.manifest;
 	const std::string& scene = packageManifest.scene;
-	const fs::path contentRoot = manifest.parent_path();
-	const fs::path shaderArtifactRoot = (contentRoot / packageManifest.shaderArtifacts).lexically_normal();
-	if (!fs::exists(shaderArtifactRoot / "cooked-shader-manifest.json", ec) ||
-		!fs::is_regular_file(shaderArtifactRoot / "cooked-shader-manifest.json", ec))
+	VansDirectoryMount contentMount;
+	if (const auto mountError = VansMountDirectory(manifest.parent_path(), contentMount))
 	{
-		SetError("Packaged shader artifact index does not exist: " +
-				 (shaderArtifactRoot / "cooked-shader-manifest.json").string());
+		SetError("Cannot mount package content: " + mountError.Message());
 		return false;
 	}
-	const fs::path projectConfigPath = contentRoot / "ForestProject.json";
-	if (!fs::exists(projectConfigPath, ec) || !fs::is_regular_file(projectConfigPath, ec))
+	const fs::path contentRoot = contentMount.Root();
+	const fs::path shaderArtifactEntry = fs::u8path(packageManifest.shaderArtifacts);
+	const fs::path shaderArtifactRoot = contentRoot / shaderArtifactEntry;
+	const auto requireEntry = [&](const fs::path& entry, const char* description)
 	{
-		SetError("ForestProject.json does not exist in package content: " + projectConfigPath.string());
-		return false;
-	}
-
-	const fs::path scenePath = (contentRoot / scene).lexically_normal();
-	if (!fs::exists(scenePath, ec) || !fs::is_regular_file(scenePath, ec))
-	{
-		SetError("Packaged scene does not exist: " + scenePath.string());
-		return false;
-	}
-
-	const std::string& resourcePlan = packageManifest.resourcePlan;
-	fs::path resourcePlanPath;
-	if (!resourcePlan.empty())
-	{
-		resourcePlanPath = (contentRoot / resourcePlan).lexically_normal();
-		if (!fs::exists(resourcePlanPath, ec) || !fs::is_regular_file(resourcePlanPath, ec))
+		VansReadFileLease file;
+		if (const auto openError = contentMount.OpenRead(entry, file))
 		{
-			SetError("Packaged resource plan does not exist: " + resourcePlanPath.string());
+			SetError(std::string(description) + ": " + entry.u8string() + " (" + openError.Message() + ")");
 			return false;
 		}
-	}
+		return true;
+	};
+	const std::string& resourcePlan = packageManifest.resourcePlan;
+	if (!requireEntry(shaderArtifactEntry / "cooked-shader-manifest.json", "Cannot open packaged shader artifact index") ||
+		!requireEntry("ForestProject.json", "Cannot open packaged project configuration") ||
+		!requireEntry(fs::u8path(scene), "Cannot open packaged scene") ||
+		(!resourcePlan.empty() && !requireEntry(fs::u8path(resourcePlan), "Cannot open packaged resource plan")))
+		return false;
 
 	if (!ClaimActiveRuntime(this))
 	{
@@ -460,7 +451,7 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 	projectManager.GetSceneManager().SetCurrentScene(scene);
 
 	m_State = VansRuntimeLifecycleState::ProjectReady;
-	m_ContentRoot = contentRoot;
+	m_ContentMount = std::move(contentMount);
 	m_LoadedScene = scene;
 	m_ResourcePlan = resourcePlan;
 	m_ProjectRoot = projectManager.GetProjectRootPath();
@@ -520,10 +511,12 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 	m_Device->SetRuntimeSwapchainPresentationEnabled(true);
 	::m_GraphicsDevice = m_Device.get();
 	m_Scene = std::make_unique<VansGraphics::VansScene>();
+	m_Scene->GetReflectionProbeSystem()->SetContentIO(m_Services.ContentIO());
+	m_Device->SetTextureStreamingIO(m_Services.ContentIO());
 	::m_Scene = m_Scene.get();
 	m_RenderSystem = std::make_unique<VansGraphics::VansRenderSystem>(*m_Device, *m_Scene, true);
 
-	::RegisterEngineShaders();
+	::RegisterEngineShaders(m_Device->SupportsRayQuery());
 	if (!VansGraphics::VansSceneProjectResourceBuilder::LoadShadersFromRegistry(
 			*m_Scene, Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot(),
 			m_Device->GetLogicDevice()))
@@ -549,12 +542,25 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 	}
 	m_State = VansRuntimeLifecycleState::GraphicsReady;
 	m_LastError.clear();
-	const auto profileOptions = VansGraphics::VansRenderProfileCaptureOptions::FromEnvironment();
+	auto profileOptions = VansGraphics::VansRenderProfileCaptureOptions::FromEnvironment();
 	if (!profileOptions.outputDirectory.empty())
 	{
+		profileOptions.collectMetadata = [this]
+		{
+			const auto snapshot = m_Scene ? m_Scene->GetReflectionProbeSystem()->GetEditorSnapshot() : nullptr;
+			nlohmann::json residency{{"available", snapshot != nullptr}};
+			if (snapshot)
+			{
+				const auto resident = std::count_if(snapshot->results.begin(), snapshot->results.end(),
+					[](const auto& probe) { return probe.valid; });
+				residency.update({{"logicalProbes", snapshot->results.size()}, {"residentProbes", resident},
+					{"publishedPages", snapshot->pageCount}, {"physicalPageBytes", snapshot->bytes}});
+			}
+			return nlohmann::json{{"reflectionResidency", std::move(residency)}};
+		};
 		// GPU 查询池在既有渲染线程控制点初始化；普通 Runtime 不启用自动采样。
 		m_RenderSystem->InitializeGpuProfiler();
-		m_ProfileCapture = std::make_unique<VansGraphics::VansRenderProfileCapture>(profileOptions);
+		m_ProfileCapture = std::make_unique<VansGraphics::VansRenderProfileCapture>(std::move(profileOptions));
 	}
 	graphicsGuard.Commit();
 	return true;
@@ -582,14 +588,15 @@ bool VansRuntimeHost::LoadCurrentScene()
 	}
 
 	Vans::VansProjectManager& projectManager = Vans::VansProjectManager::Get();
-	const fs::path scenePath = (m_ContentRoot / m_LoadedScene).lexically_normal();
+	const fs::path sceneEntry = fs::u8path(m_LoadedScene);
+	const fs::path scenePath = m_ContentMount.Root() / sceneEntry;
 	// Prefab 解析依赖包内配置仓库，必须先发布索引中的内存资产。
 	Vans::VansPackagedResourcePlan packagePlan;
 	if (!m_ResourcePlan.empty())
 	{
-		const fs::path resourcePlanPath = (m_ContentRoot / m_ResourcePlan).lexically_normal();
 		std::string planError;
-		if (!Vans::VansPackagedResourcePlanIO::Load(resourcePlanPath, m_ContentRoot, packagePlan, planError))
+		if (!Vans::VansPackagedResourcePlanIO::Load(
+			fs::u8path(m_ResourcePlan), m_ContentMount, packagePlan, planError))
 		{
 			SetError("Cannot load packaged resource plan: " + planError);
 			return false;
@@ -606,8 +613,14 @@ bool VansRuntimeHost::LoadCurrentScene()
 			return false;
 		}
 	}
+	VansReadFileLease sceneFile;
+	if (const auto sceneError = m_ContentMount.OpenRead(sceneEntry, sceneFile))
+	{
+		SetError("Cannot open packaged scene: " + scenePath.u8string() + " (" + sceneError.Message() + ")");
+		return false;
+	}
 	Vans::SceneDocumentLoadResult sceneDocumentLoad = Vans::VansSceneDocumentLoader::Load(
-		scenePath, Vans::VansPrefabResolver::FromRepository(projectManager.GetAssetObjectRepository()));
+		sceneFile, scenePath, Vans::VansPrefabResolver::FromRepository(projectManager.GetAssetObjectRepository()));
 	if (!sceneDocumentLoad)
 	{
 		std::string message = "Cannot load packaged scene document: " + scenePath.string();
@@ -703,7 +716,7 @@ void VansRuntimeHost::BeginProfileFrame()
 	// Tick 未跟随 RenderFrame 时也要结束 CPU-only 帧；这类帧不能成为有效 GPU/FPS 样本。
 	EndProfileFrame();
 	const bool ready = IsSceneReady() && m_Scene && m_Scene->IsSceneReady() && !m_Scene->IsSceneSwitching();
-	m_ProfileCaptureFrame = m_ProfileCapture->PrepareFrame(ready, std::chrono::steady_clock::now());
+	m_ProfileCaptureFrame = m_ProfileCapture->PrepareFrame(ready, std::chrono::steady_clock::now(), m_RenderSystem.get());
 	Vans::VansProfiler::Get().SetCaptureEnabled(m_ProfileCaptureFrame);
 	if (ready)
 	{
@@ -834,6 +847,8 @@ void VansRuntimeHost::Shutdown()
 	m_Services.ShutdownServices();
 	m_Services.ShutdownJobs();
 	Vans::VansShaderArtifactCache::ResetRuntimeConfiguration();
+	m_ContentMount.StopAccepting();
+	m_ContentMount = {};
 	ReleaseActiveRuntime(this);
 }
 

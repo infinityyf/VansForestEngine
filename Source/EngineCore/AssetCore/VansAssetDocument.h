@@ -21,14 +21,14 @@ struct VansAssetFileFingerprint
 {
     bool exists = false;
     std::uintmax_t size = 0;
-    std::filesystem::file_time_type lastWriteTime{};
+    std::int64_t writeTime = 0;
     std::uint64_t contentHash = 0;
 
     friend bool operator==(const VansAssetFileFingerprint& left, const VansAssetFileFingerprint& right)
     {
         return left.exists == right.exists &&
             left.size == right.size &&
-            left.lastWriteTime == right.lastWriteTime &&
+            left.writeTime == right.writeTime &&
             left.contentHash == right.contentHash;
     }
 

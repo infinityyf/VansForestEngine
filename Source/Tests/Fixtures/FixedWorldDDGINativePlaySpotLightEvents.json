@@ -1,0 +1,33 @@
+{
+  "mode": "play",
+  "giMode": "fixedWorldDDGI",
+  "endAfterAcceptedFrames": 600,
+  "events": [
+    {
+      "afterAcceptedFrames": 120,
+      "entityGuid": "ddcd580b-cfe6-5800-a1a9-c61487af62ef",
+      "kind": "spot",
+      "intensity": 20.0,
+      "expectedOriginalIntensity": 0.0
+    },
+    {
+      "afterAcceptedFrames": 240,
+      "entityGuid": "ddcd580b-cfe6-5800-a1a9-c61487af62ef",
+      "kind": "spot",
+      "intensity": 0.0
+    },
+    {
+      "afterAcceptedFrames": 360,
+      "entityGuid": "ddcd580b-cfe6-5800-a1a9-c61487af62ef",
+      "kind": "spot",
+      "intensity": 20.0
+    },
+    {
+      "afterAcceptedFrames": 480,
+      "entityGuid": "ddcd580b-cfe6-5800-a1a9-c61487af62ef",
+      "kind": "spot",
+      "restore": true
+    }
+  ],
+  "captures": []
+}

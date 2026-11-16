@@ -57,8 +57,11 @@ namespace
     struct Fixture
     {
         const uint32_t Width, Height, Count;
-        explicit Fixture(uint32_t width = 17, uint32_t height = 13)
-            : Width(width), Height(height), Count(width * height) {}
+        const uint32_t SearchWidth, SearchHeight;
+        explicit Fixture(uint32_t width = 17, uint32_t height = 13, bool halfResolution = false)
+            : Width(width), Height(height), Count(width * height),
+              SearchWidth(halfResolution ? (width + 1) / 2 : width),
+              SearchHeight(halfResolution ? (height + 1) / 2 : height) {}
         VkInstance instance{}; VkPhysicalDevice physical{}; VkDevice device{}; VkQueue queue{};
         uint32_t family = 0; VkDebugUtilsMessengerEXT messenger{};
         PFN_vkDestroyDebugUtilsMessengerEXT destroyMessenger{};
@@ -155,22 +158,25 @@ namespace
         void Upload(ImageSlot slot, const std::vector<glm::vec4>& data)
         {
             auto& image = images[slot];
-            const VkDeviceSize bytes = Count * image.components * (image.half ? 2u : 4u);
-            Expect(data.size() == Count && uploadOffset + bytes <= buffers[1].size, "Upload overflow");
+            const auto size = ImageSize(slot);
+            const uint32_t count = size.x * size.y;
+            const VkDeviceSize bytes = count * image.components * (image.half ? 2u : 4u);
+            Expect(data.size() == count && uploadOffset + bytes <= buffers[1].size, "Upload overflow");
             auto* destination = static_cast<uint8_t*>(buffers[1].mapped) + uploadOffset;
-            for (uint32_t i = 0; i < Count; ++i) for (uint32_t c = 0; c < image.components; ++c)
+            for (uint32_t i = 0; i < count; ++i) for (uint32_t c = 0; c < image.components; ++c)
             {
                 if (image.half) reinterpret_cast<uint16_t*>(destination)[i * image.components + c] = glm::packHalf1x16(data[i][c]);
                 else reinterpret_cast<float*>(destination)[i * image.components + c] = data[i][c];
             }
             VkBufferImageCopy copy{}; copy.bufferOffset = uploadOffset;
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {Width, Height, 1};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {size.x, size.y, 1};
             vkCmdCopyBufferToImage(command, buffers[1].buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
             uploadOffset = (uploadOffset + bytes + 15u) & ~VkDeviceSize(15u);
         }
         std::vector<glm::vec4> Read(ImageSlot slot, uint32_t mip = 0)
         {
-            const uint32_t width = std::max(1u, Width >> mip), height = std::max(1u, Height >> mip);
+            const auto size = ImageSize(slot);
+            const uint32_t width = std::max(1u, size.x >> mip), height = std::max(1u, size.y >> mip);
             const uint32_t count = width * height;
             Begin();
             VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1}; copy.imageExtent = {width, height, 1};
@@ -235,11 +241,15 @@ namespace
             Require(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &p.pipeline), "compute pipeline");
         }
         void Initialize();
+        glm::uvec2 ImageSize(ImageSlot slot) const
+        {
+            return slot == Raw || slot == Edges ? glm::uvec2(SearchWidth, SearchHeight) : glm::uvec2(Width, Height);
+        }
         VansGTAOParameters parameters{};
         void Plane(float depth = 2.0f)
         {
             position.resize(Count); normal.assign(Count, glm::vec4(0, 0, 1, 0));
-            material.assign(Count, glm::vec4(0, 1, 1, 0)); raw.assign(Count, glm::vec4(1));
+            material.assign(Count, glm::vec4(0, 1, 1, 0)); raw.assign(SearchWidth * SearchHeight, glm::vec4(1));
             for (uint32_t y = 0; y < Height; ++y) for (uint32_t x = 0; x < Width; ++x)
             {
                 const glm::vec2 uv = (glm::vec2(x,y) + 0.5f) / glm::vec2(Width,Height);
@@ -253,7 +263,8 @@ namespace
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,p.pipeline);
             vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,p.layout,0,2,sets,0,nullptr);
             if (pipeline != 2) vkCmdPushConstants(command,p.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(parameters),&parameters);
-            vkCmdDispatch(command,(std::max(1u,Width >> mip)+7)/8,(std::max(1u,Height >> mip)+7)/8,1);
+            const auto size = ImageSize(pipeline == 0 ? Depth : Raw);
+            vkCmdDispatch(command,(std::max(1u,size.x >> mip)+7)/8,(std::max(1u,size.y >> mip)+7)/8,1);
             Barrier();
         }
         void Frame()
@@ -330,7 +341,8 @@ namespace
                 1u + uint32_t(std::floor(std::log2(float(std::max(Width, Height)))))) : 1u;
             image.format = image.half ? VK_FORMAT_R16G16_SFLOAT : (image.components == 1 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT);
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; info.imageType = VK_IMAGE_TYPE_2D; info.format = image.format;
-            info.extent = {Width, Height, 1}; info.mipLevels = image.levels; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
+            const auto size = ImageSize(static_cast<ImageSlot>(slot));
+            info.extent = {size.x, size.y, 1}; info.mipLevels = image.levels; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
             info.tiling = VK_IMAGE_TILING_OPTIMAL; info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             Require(vkCreateImage(device, &info, nullptr, &image.image), "create image");
             VkMemoryRequirements requirements; vkGetImageMemoryRequirements(device, image.image, &requirements);
@@ -615,10 +627,59 @@ namespace
         std::cout << "fused denoise versus three full-image passes, odd sizes and dual channels: PASS\n";
     }
 
+    void TestDistantContact()
+    {
+        Fixture gpu(1707, 960, true);
+        gpu.Initialize();
+        gpu.camera.projectionMatrix = glm::perspectiveRH_ZO(glm::radians(45.0f), float(gpu.Width) / gpu.Height, 0.1f, 1000.0f);
+        gpu.camera.inverseProjectionMatrix = glm::inverse(gpu.camera.projectionMatrix);
+        gpu.camera.cameraParams = glm::vec4(0.1f, 1000.0f, 45.0f, float(gpu.Width) / gpu.Height);
+        const glm::vec3 floorNormal = glm::normalize(glm::vec3(0.0f, 1.0f, 0.65f));
+        bool passed = true;
+        for (float wallDepth : {200.0f, 350.0f})
+        {
+            gpu.Plane(wallDepth);
+            const float floorOffset = glm::dot(floorNormal, glm::vec3(0.0f, -6.0f, -wallDepth));
+            for (uint32_t i = 0; i < gpu.Count; ++i)
+            {
+                const glm::vec3 ray = glm::vec3(gpu.position[i]) / wallDepth;
+                const float depth = floorOffset / glm::dot(floorNormal, ray);
+                if (depth <= 0.0f || depth >= wallDepth) continue;
+                gpu.position[i] = glm::vec4(ray * depth, depth);
+                gpu.normal[i] = glm::vec4(floorNormal, 0.0f);
+            }
+            gpu.Frame();
+            const auto filtered = gpu.Read(Result);
+            double contactSum = 0.0;
+            uint32_t contactCount = 0;
+            for (uint32_t y = gpu.Height / 2; y < gpu.Height / 2 + 60; ++y)
+                for (uint32_t x = gpu.Width / 2 - 160; x < gpu.Width / 2 + 160; ++x)
+                {
+                    const auto i = y * gpu.Width + x;
+                    if (gpu.normal[i].z != 1.0f) continue;
+                    const float gap = glm::dot(floorNormal, glm::vec3(gpu.position[i])) - floorOffset;
+                    const float visibility = filtered[i].x;
+                    if (gap > 4.0f)
+                        Expect(visibility > 0.99f, "Distant GTAO darkened a wall beyond the world radius");
+                    if (gap < 0.7f)
+                    {
+                        contactSum += visibility;
+                        ++contactCount;
+                    }
+                }
+            Expect(contactCount >= 640, "Distant contact fixture has too few receiver pixels");
+            const double mean = contactSum / contactCount;
+            std::cout << "half-resolution distant wall depth=" << wallDepth
+                << "m contactVisibility=" << mean << " pixels=" << contactCount << '\n';
+            passed = passed && mean < 0.975;
+        }
+        Expect(passed, "Distant contact was lost during half-resolution GTAO");
+    }
+
     void BenchmarkPasses()
     {
         if (!std::getenv("FORESTENGINE_GTAO_BENCHMARK")) return;
-        Fixture gpu(1920, 1080); gpu.Initialize(); gpu.Plane();
+        Fixture gpu(1920, 1080, true); gpu.Initialize(); gpu.Plane();
         for (uint32_t y = 0; y < gpu.Height; ++y)
             for (uint32_t x = gpu.Width / 2; x < gpu.Width; ++x) gpu.position[y * gpu.Width + x] *= 0.9f;
         gpu.Frame();
@@ -655,7 +716,7 @@ namespace
             denoise.push_back((times[3*run+3]-times[3*run+2]) * properties.limits.timestampPeriod / 1e6);
         }
         std::sort(depth.begin(), depth.end()); std::sort(main.begin(), main.end()); std::sort(denoise.begin(), denoise.end());
-        std::cout << "1920x1080 GPU median (48 warm samples): depth=" << depth[depth.size()/2]
+        std::cout << "1920x1080 half-resolution GPU median (48 warm samples): depth=" << depth[depth.size()/2]
             << " ms main=" << main[main.size()/2]
             << " ms denoise=" << denoise[denoise.size()/2] << " ms\n";
     }
@@ -724,6 +785,7 @@ bool TestGTAOGpuContract()
         TestTiltedPlanes();
         TestAnalyticContact();
         TestFusedDenoise();
+        TestDistantContact();
         Expect(validationErrors==0,"GTAO Vulkan validation errors");
         std::cout << "GTAO production GPU contract: PASS\n"; return true;
     }

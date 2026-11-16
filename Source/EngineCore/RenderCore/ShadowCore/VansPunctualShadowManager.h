@@ -114,7 +114,6 @@ namespace VansGraphics
 		void BuildRenderJobs(std::vector<Runtime*>& orderedRuntimes);
 		void BuildGPUData(const std::vector<VansPunctualShadowLightInput>& lights);
 
-		glm::mat4 BuildShadowMatrix(const Runtime& runtime, uint32_t faceIndex, const VansShadowAtlasBlock& block) const;
 		VansPunctualShadowViewGPU BuildGPUView(
 			const Runtime& runtime,
 			const VansShadowAtlasBlock& block,

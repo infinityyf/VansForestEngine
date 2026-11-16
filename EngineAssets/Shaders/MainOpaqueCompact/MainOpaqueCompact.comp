@@ -1,0 +1,79 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// 与 CPU 的 32B BatchInput 保持一致；span={firstInstance,count,indexCount,firstIndex}。
+struct BatchInput
+{
+    uvec4 span;
+    ivec4 geometry;
+};
+
+// 五个标量的 std430 数组 stride 为 20B，与 VkDrawIndexedIndirectCommand 一致。
+struct DrawCommand
+{
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceInstanceBuffer
+{
+    uvec4 sourceInstances[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer DecisionBuffer
+{
+    uvec4 decisions[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer BatchBuffer
+{
+    BatchInput batches[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer RetiredVisibilityBuffer
+{
+    uint retiredVisibility[];
+};
+layout(std430, set = 0, binding = 4) writeonly buffer OutputInstanceBuffer
+{
+    uvec4 outputInstances[];
+};
+layout(std430, set = 0, binding = 5) writeonly buffer IndirectCommandBuffer
+{
+    DrawCommand commands[];
+};
+
+layout(push_constant) uniform MainOpaqueCompactPC
+{
+    uvec4 counts; // x=batchCount，y=退休快照有效元素数，zw=保留。
+} pc;
+
+void main()
+{
+    uint batchIndex = gl_GlobalInvocationID.x;
+    if (batchIndex >= pc.counts.x)
+        return;
+
+    BatchInput batch = batches[batchIndex];
+    uint survivorCount = 0u;
+    // 每个 invocation 独占原 batch 的段；串行扫描保留原实例顺序。
+    for (uint localIndex = 0u; localIndex < batch.span.y; ++localIndex)
+    {
+        uint sourceIndex = batch.span.x + localIndex;
+        uvec4 decision = decisions[sourceIndex];
+        if (decision.y == 0u)
+            continue;
+
+        bool visible = true;
+        // UINT32_MAX、缺失历史和越界映射都保持可见，不读取非法元素。
+        if (decision.x < pc.counts.y)
+            visible = retiredVisibility[decision.x] != 0u;
+        if (visible)
+            outputInstances[batch.span.x + survivorCount++] = sourceInstances[sourceIndex];
+    }
+
+    // 每次写完整 command，包括零 survivor；禁止继承上次使用该槽时的计数。
+    commands[batchIndex] = DrawCommand(batch.span.z, survivorCount, batch.span.w,
+        batch.geometry.x, batch.span.x);
+}

@@ -90,8 +90,9 @@ bool RunTreeLodGpuContractTests()
             for(uint32_t i=0;i<count;++i){trees[i].modelMatrix=glm::translate(glm::mat4(1),glm::vec3(i==5?10000.f:0.f,0,-distances[i]));
                 trees[i].boundsSphere=glm::vec4(glm::vec3(trees[i].modelMatrix[3]),1);
                 trees[i].staticBoundsSphere=trees[i].boundsSphere;}
-            std::array<uint32_t,lods*3> counts{};
-            std::array<uint32_t,count*lods*3> indices{};
+            constexpr uint32_t firstFarList=lods*3;
+            std::array<uint32_t,firstFarList+1> counts{};
+            std::array<uint32_t,count*(firstFarList+1)> indices{};
             std::array<TreeLodStateGPU,count> lodStates{};
             std::array<TreeSpeciesCullInfo,lods> infos{};
             for(uint32_t i=0;i<lods;++i)infos[i]={i*count,count,{0,0}};
@@ -166,7 +167,7 @@ bool RunTreeLodGpuContractTests()
                 std::memcpy(counts.data(),r.buffers[2].GetMappedPtr(),sizeof(counts));
             };
             dispatch();
-            Require(counts==std::array<uint32_t,9>{2,1,2,2,1,0,2,1,0},"Near/mid/far bins, frustum or shadow grouping mismatch");
+            Require(counts==decltype(counts){2,1,2,2,1,0,2,1,0},"Near/mid/far bins, frustum or shadow grouping mismatch");
 			const auto* gpuLods=static_cast<const TreeLodStateGPU*>(r.buffers[6].GetMappedPtr());
 			Require(gpuLods[3].quality.x==2,"1000m tree disappeared instead of using LOD2");
 			lodStates[4].quality.x=1;Require(r.buffers[6].SetBufferData(lodStates.data(),0,sizeof(lodStates)),"LOD state upload failed");dispatch();
@@ -183,7 +184,7 @@ bool RunTreeLodGpuContractTests()
 			Require(r.buffers[6].SetBufferData(lodStates.data(),0,sizeof(lodStates)),"Tree LOD reset failed");
             pc.shadowDistance=1200;pc.shadowViewValid=1;pc.cullingEnabled=1;dispatch();
             // Billboard LOD2 contributes static LOD1 geometry to the shadow lists.
-            Require(counts==std::array<uint32_t,9>{2,1,2,2,1,0,0,2,0},
+            Require(counts==decltype(counts){2,1,2,2,1,0,0,2,0},
                 "Per-cascade shadow candidate counts mismatch");
             auto* gpuIndices=static_cast<const uint32_t*>(r.buffers[3].GetMappedPtr());
             const auto cascadeIds=[&](uint32_t cascade){
@@ -197,11 +198,87 @@ bool RunTreeLodGpuContractTests()
             Require(cascadeIds(0)==std::vector<uint32_t>({0,1,4}) &&
                 cascadeIds(1)==std::vector<uint32_t>({2,3}),
                 "Per-cascade shadow lists selected incorrect trees");
+            sun.m_ShadowMatrix[2]=glm::orthoRH_NO(-60.f,60.f,-10.f,10.f,.1f,600.f);
+            sun.m_CascadeTexelSize=glm::vec4(1.f);
+            lightFrame.directionalLights[0]=sun;
+            Require(VansLightManager::BuildRenderLightBufferPayload(lightFrame, {}, {}, lightPayload) &&
+                r.buffers[5].SetBufferData(lightPayload.data(),0,lightPayload.size()),
+                "Far cascade light upload failed");
+            trees[4].staticBoundsSphere.w=.25f;
+            trees[5].modelMatrix[3]=glm::vec4(40,0,-50,1);
+            trees[5].boundsSphere=trees[5].staticBoundsSphere=glm::vec4(40,0,-50,1);
+            Require(r.buffers[1].SetBufferData(trees.data(),0,sizeof(trees)), "Far tree upload failed");
+            pc.maximumRenderDistance=100.f;
+            pc.shadowDistance=249.5f;
+            pc.farShadowCascadeMask=1u<<2u;
+            dispatch();
+            const auto farIds=[&](uint32_t list){
+                const auto* start=gpuIndices+list*count;
+                std::vector<uint32_t> ids(start,start+counts[list]);
+                std::sort(ids.begin(),ids.end());
+                return ids;
+            };
+            Require(counts[0]+counts[1]+counts[2]==3, "Far casters entered the main draw list");
+            Require(farIds(firstFarList)==std::vector<uint32_t>({0,1,2,5}),
+                "Far lists lost an off-screen or beyond-main-range caster, or retained a sub-texel caster");
+            Require(gpuLods[2].quality.x == 2 && gpuLods[2].quality.z >= 42u,
+                "A shadow-only tree selected a main-view billboard atlas tile");
+            pc.maximumRenderDistance=300.f;
+            pc.shadowDistance=251.f;
+            dispatch();
+            Require(cascadeIds(1)==std::vector<uint32_t>({2}) &&
+                farIds(firstFarList)==std::vector<uint32_t>({0,1,5}),
+                "The far billboard list must exclude the tree reused from the last mesh cascade");
+            Require(gpuLods[2].quality.z < 42u && gpuLods[2].quality.w >= 42u,
+                "Re-admitted billboard retained an atlas tile from before it was culled");
+            pc.farShadowCascadeMask=0;
+            dispatch();
+            Require(counts[firstFarList]==0, "Disabled far cascade retained a tree draw list");
             pc.shadowCascadeCount=0;dispatch();
             Require(counts[3]==0 && counts[4]==0 && counts[5]==0 &&
-                counts[6]==0 && counts[7]==0 && counts[8]==0,
+                counts[6]==0 && counts[7]==0 && counts[8]==0 &&
+                counts[firstFarList]==0,
                 "Disabled tree shadows generated cascade lists");
-            std::cout<<"[TreeLodGPU] PASS: distance bins, LOD hysteresis, independent cascade shadow lists\n";
+
+            const auto setView = [&](uint32_t index, float elevation, float azimuth, const glm::mat4& model)
+            {
+                const float e = glm::radians(elevation);
+                const float a = glm::radians(azimuth);
+                const glm::vec3 local(glm::sin(a) * glm::cos(e), glm::sin(e), glm::cos(a) * glm::cos(e));
+                const glm::vec3 position = -400.f * glm::normalize(glm::mat3(model) * local);
+                trees[index].modelMatrix = model;
+                trees[index].modelMatrix[3] = glm::vec4(position, 1.f);
+                trees[index].boundsSphere = trees[index].staticBoundsSphere = glm::vec4(position, 1.f);
+            };
+            const glm::mat4 identity(1.f);
+            glm::mat4 mirroredAndSheared(1.f);
+            mirroredAndSheared[0] = glm::vec4(-1.5f, 0.f, .2f, 0.f);
+            mirroredAndSheared[1] = glm::vec4(.4f, .8f, 0.f, 0.f);
+            setView(0, -46.f, -137.f, identity);
+            setView(1, -16.f, 68.f, mirroredAndSheared);
+            setView(2, 14.f, 338.f, identity);
+            setView(3, 16.f, -67.f, identity);
+            setView(4, 76.f, 0.f, identity);
+            setView(5, -76.f, 0.f, identity);
+            pc.cullingEnabled = 0;
+            pc.billboardMaximumScreenHeight = 1.e6f;
+            lodStates.fill(TreeLodStateGPU{});
+            Require(r.buffers[1].SetBufferData(trees.data(), 0, sizeof(trees)) &&
+                r.buffers[6].SetBufferData(lodStates.data(), 0, sizeof(lodStates)), "Billboard atlas setup failed");
+            dispatch();
+            const std::array<uint32_t, count> expectedTiles{5, 10, 16, 31, 40, 41};
+            for (uint32_t i = 0; i < count; ++i)
+                Require(gpuLods[i].quality.z == expectedTiles[i], "Billboard atlas tile selection changed");
+
+            setView(0, 0.f, 24.f, identity);
+            setView(1, 0.f, 28.f, identity);
+            lodStates[0].quality = lodStates[1].quality = glm::uvec4(2, 2, 16, 16);
+            Require(r.buffers[1].SetBufferData(trees.data(), 0, sizeof(trees)) &&
+                r.buffers[6].SetBufferData(lodStates.data(), 0, sizeof(lodStates)), "Billboard hysteresis setup failed");
+            dispatch();
+            Require(gpuLods[0].quality.z == 16 && gpuLods[1].quality.z == 17,
+                "Billboard hysteresis changed near an azimuth boundary");
+            std::cout<<"[TreeLodGPU] PASS: distance bins, atlas views, hysteresis, independent cascade shadow lists\n";
         }
         Require(validationErrors==0,"Vulkan validation reported errors");return true;
     }catch(const std::exception& exception){std::cerr<<"[TreeLodGPU] "<<exception.what()<<'\n';return false;}

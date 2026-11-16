@@ -3,6 +3,9 @@
 #include "VansDerivedArtifactLayout.h"
 #include "Importers/VansTextureCooker.h"
 #include "Storage/VansAssetMetaStorage.h"
+#include "Storage/VansFileStorage.h"
+
+#include <nlohmann/json.hpp>
 #include "../Util/VansFileFingerprint.h"
 #include "../Util/VansLog.h"
 
@@ -157,7 +160,73 @@ VansAssetDatabase::VansAssetDatabase(
 {
 }
 
-VansAssetScanResult VansAssetDatabase::Scan(const VansAssetOperationPolicy& policy)
+struct VansAssetDatabase::ScanFingerprints
+{
+    using Json = nlohmann::json;
+    static constexpr std::uint64_t MaxBytes = 32 * 1024 * 1024;
+
+    explicit ScanFingerprints(const std::filesystem::path& path)
+    {
+        VansScopedIOContext io(VansIODomain::Derived, "AssetDatabase.ScanFingerprints");
+        std::string bytes, error;
+        if (!VansFileStorage::ReadAllBytes(path, bytes, error, MaxBytes))
+            return;
+        auto document = Json::parse(bytes, nullptr, false);
+        if (document.is_object() && document.contains("version") && document["version"] == 1 &&
+            document.contains("files") && document["files"].is_object())
+            previous = std::move(document["files"]);
+    }
+
+    bool Resolve(const std::filesystem::path& root, const std::filesystem::path& path,
+        VansFileFingerprint& fingerprint, std::string& error)
+    {
+        const auto key = path.lexically_relative(root).generic_u8string();
+        std::optional<VansFileFingerprint> verified;
+        const auto found = previous.find(key);
+        if (found != previous.end() && found->is_array() && found->size() == 8 &&
+            std::all_of(found->begin(), found->end(), [](const auto& value) { return value.is_number_integer(); }))
+        {
+            const auto& entry = *found;
+            const VansReadFileMetadata metadata{entry[0].get<std::uint64_t>(), entry[1].get<std::uint64_t>(),
+                entry[2].get<std::uint64_t>(), entry[3].get<std::int64_t>(), entry[4].get<std::int64_t>(),
+                entry[5].get<std::int64_t>(), entry[6].get<std::int64_t>()};
+            verified = VansFileFingerprint{metadata.size, FileWriteTimeTicks(metadata),
+                entry[7].get<std::uint64_t>(), metadata};
+        }
+
+        bool hit = false;
+        if (!ComputeFileFingerprint(path, fingerprint, &error, verified ? &*verified : nullptr, &hit))
+            return false;
+        const auto& metadata = fingerprint.metadata;
+        if (hit)
+            ++reused;
+        else
+            hashedBytes += metadata.size;
+        current[key] = Json::array({metadata.size, metadata.device, metadata.inode,
+            metadata.modifiedSeconds, metadata.modifiedNanoseconds, metadata.changedSeconds,
+            metadata.changedNanoseconds, fingerprint.contentHash});
+        return true;
+    }
+
+    void Publish(const std::filesystem::path& path)
+    {
+        VANS_LOG("[AssetDatabase] Fingerprints reused=" << reused << " hashedBytes=" << hashedBytes);
+        if (current == previous)
+            return;
+        VansScopedIOContext io(VansIODomain::Derived, "AssetDatabase.ScanFingerprints");
+        const auto bytes = Json{{"version", 1}, {"files", std::move(current)}}.dump();
+        std::string error;
+        if (bytes.size() <= MaxBytes && !VansFileStorage::WriteAtomicBytes(path, bytes, error))
+            VANS_LOG_WARN("[AssetDatabase] Cannot publish file fingerprint cache: " << error);
+    }
+
+    Json previous = Json::object();
+    Json current = Json::object();
+    std::size_t reused = 0;
+    std::uint64_t hashedBytes = 0;
+};
+
+VansAssetScanResult VansAssetDatabase::Scan(const VansAssetOperationPolicy& policy, bool useFingerprintCache)
 {
     VansAssetScanResult result;
     std::error_code ec;
@@ -166,6 +235,11 @@ VansAssetScanResult VansAssetDatabase::Scan(const VansAssetOperationPolicy& poli
         result.errors.push_back("Assets root is not a directory: " + m_AssetsRoot.string());
         return result;
     }
+
+    const auto fingerprintCache = VansDerivedArtifactLayout::ProjectFileFingerprints(m_ArtifactRoot);
+    std::optional<ScanFingerprints> fingerprints;
+    if (useFingerprintCache && fingerprintCache)
+        fingerprints.emplace(fingerprintCache.path);
 
     {
         std::unique_lock lock(m_Mutex);
@@ -195,7 +269,7 @@ VansAssetScanResult VansAssetDatabase::Scan(const VansAssetOperationPolicy& poli
         const bool hadMeta = std::filesystem::exists(VansAssetMeta::MetaPathFor(it->path()));
         std::string error;
         bool artifactCooked = false;
-        if (RegisterOrRefresh(it->path(), policy, error, &artifactCooked))
+        if (RegisterOrRefresh(it->path(), policy, error, &artifactCooked, fingerprints ? &*fingerprints : nullptr))
         {
             ++result.registered;
             if (!hadMeta)
@@ -206,14 +280,20 @@ VansAssetScanResult VansAssetDatabase::Scan(const VansAssetOperationPolicy& poli
         else
             result.errors.push_back(std::move(error));
     }
+    if (fingerprints)
+        fingerprints->Publish(fingerprintCache.path);
     return result;
 }
 
-bool VansAssetDatabase::RegisterOrRefresh(
-    const std::filesystem::path& sourcePath,
-    const VansAssetOperationPolicy& policy,
-    std::string& error,
-    bool* artifactCooked)
+bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePath,
+    const VansAssetOperationPolicy& policy, std::string& error, bool* artifactCooked)
+{
+    return RegisterOrRefresh(sourcePath, policy, error, artifactCooked, nullptr);
+}
+
+bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePath,
+    const VansAssetOperationPolicy& policy, std::string& error, bool* artifactCooked,
+    ScanFingerprints* fingerprints)
 {
     if (artifactCooked)
         *artifactCooked = false;
@@ -260,12 +340,13 @@ bool VansAssetDatabase::RegisterOrRefresh(
 		!ReadTextureImportSettings(meta, textureImport, error))
 		return false;
 
-    VansFileFingerprint sourceFingerprint;
-    if (!ComputeFileFingerprint(normalized, sourceFingerprint, &error))
-        return false;
-
-    VansFileFingerprint metaFingerprint;
-    if (!ComputeFileFingerprint(metaPath, metaFingerprint, &error))
+    const auto fingerprint = [&](const std::filesystem::path& path, VansFileFingerprint& out)
+    {
+        return fingerprints ? fingerprints->Resolve(m_AssetsRoot, path, out, error) :
+            ComputeFileFingerprint(path, out, &error);
+    };
+    VansFileFingerprint sourceFingerprint, metaFingerprint;
+    if (!fingerprint(normalized, sourceFingerprint) || !fingerprint(metaPath, metaFingerprint))
         return false;
 
     std::filesystem::path cookedArtifactPath;
@@ -339,6 +420,7 @@ bool VansAssetDatabase::RegisterOrRefresh(
         ? VansAssetArtifactFormat::None
         : VansAssetArtifactFormat::Imported;
     record.sourceHash = sourceFingerprint.contentHash;
+    record.sourceFingerprint = sourceFingerprint;
     record.metaHash = metaFingerprint.contentHash;
     record.hasSkeletalMesh = type == VansAssetType::Model && std::any_of(
         meta.subAssets.begin(), meta.subAssets.end(), [](const auto& subAsset) {

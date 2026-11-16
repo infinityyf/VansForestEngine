@@ -12,7 +12,6 @@
 
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansReflectionProbeSystem.h"
-#include "VansReflectionProbePublication.h"
 #include "../VansScene.h"
 #include "../VansShaderManager.h"
 #include "../VulkanCore/VansMesh.h"
@@ -23,7 +22,6 @@
 #include "../VulkanCore/VansShader.h"
 #include "../VulkanCore/VansRenderPass.h"
 #include "../VulkanCore/VansVKMemoryManager.h"
-#include "../../AssetCore/Storage/VansFileStorage.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
 #include <cstddef>
@@ -36,8 +34,20 @@
 #include <limits>
 #include <system_error>
 #include <fstream>
+#include <sstream>
 #include <../../GLM/gtc/matrix_transform.hpp>
 #include "VansReflectionProbeCache.h"
+#include "VansReflectionProbePartitionStorage.h"
+#include "VansReflectionProbeLightCapture.h"
+#include "../GICore/VansGIOffscreenBake.h"
+#include "VansReflectionProbeTerrainDecals.h"
+#include "VansReflectionProbeGrassCapture.h"
+#include "../GeometryCore/VansRenderBoundsIndex.h"
+#include "../TerrainCore/VansTerrain.h"
+#include "../VegetationCore/VansVegetationCollection.h"
+#include "../VegetationCore/VansVegetationSystem.h"
+#include "../../AssetCore/VansDerivedArtifactLayout.h"
+#include "../../SceneCore/VansSceneReflectionProbeConfigReader.h"
 
 namespace fs = std::filesystem;
 
@@ -75,21 +85,77 @@ namespace VansGraphics
 			return glm::vec3(value[0], value[1], value[2]);
 		}
 
-		template <typename T>
-		void ApplyOptional(const std::optional<T>& source, T& destination)
-		{
-			if (source.has_value())
-				destination = *source;
-		}
+        std::array<float, 3> ToArray(const glm::vec3& value)
+        {
+            return {value.x, value.y, value.z};
+        }
 
-		uint32_t NormalizeResolution(uint32_t value)
-		{
-			value = std::clamp(value, 32u, 512u);
-			uint32_t result = 1;
-			while (result < value) result <<= 1;
-			return result;
-		}
-	}
+        ReflectionProbePlacementSettings PlacementFor(const Vans::VansSceneReflectionProbePartitionSettings& partition)
+        {
+            const auto& p = partition.placement;
+            ReflectionProbePlacementSettings settings;
+            settings.volumeMin = ToVec3(partition.boundsMin);
+            settings.volumeMax = ToVec3(partition.boundsMax);
+            settings.cellSize = p.cellSize;
+            settings.minCaptureClearance = p.minCaptureClearance;
+            settings.indoorSpacing = p.indoorSpacing;
+            settings.corridorSpacing = p.corridorSpacing;
+            settings.outdoorSpacing = p.outdoorSpacing;
+            settings.solidThreshold = p.solidThreshold;
+            settings.refinementThreshold = p.refinementThreshold;
+            settings.maxProbeCount = p.maxProbeCount;
+            settings.uniformSpacing = p.uniformSpacing;
+            settings.uniformProbeResolution = p.defaultResolution;
+            return settings;
+        }
+
+        void SavePlacement(const ReflectionProbePlacementSettings& p, Vans::VansSceneReflectionProbePartitionSettings& partition)
+        {
+            partition.boundsMin = ToArray(p.volumeMin);
+            partition.boundsMax = ToArray(p.volumeMax);
+            partition.placement = {p.cellSize, p.minCaptureClearance, p.indoorSpacing, p.corridorSpacing,
+                p.outdoorSpacing, p.solidThreshold, p.refinementThreshold, p.maxProbeCount,
+                p.uniformProbeResolution, Vans::ReflectionProbeMipCount(p.uniformProbeResolution), p.uniformSpacing};
+        }
+
+        VansReflectionProbeDesc ProjectProbe(const Vans::VansSceneReflectionProbeDescConfig& config,
+            const Vans::VansSceneReflectionProbePartitionSettings& partition)
+        {
+            VansReflectionProbeDesc p;
+            p.id = config.id;
+            p.partitionId = partition.id;
+            p.partitionEnabled = partition.enabled;
+            p.name = config.name;
+            p.enabled = config.enabled;
+            p.pinned = config.pinned;
+            p.residencyClass = config.residencyClass;
+            p.shape = config.shape;
+            p.position = ToVec3(config.position);
+            p.capturePosition = ToVec3(config.capturePosition);
+            p.boxMin = ToVec3(config.boxMin);
+            p.boxMax = ToVec3(config.boxMax);
+            p.radius = config.radius;
+            p.blendDistance = config.blendDistance;
+            p.priority = config.priority;
+            p.intensity = config.intensity;
+            p.specularIntensity = config.specularIntensity;
+            p.nearPlane = config.nearPlane;
+            p.farPlane = config.farPlane;
+            p.resolution = config.resolution;
+            p.mipCount = config.mipCount;
+            p.cullingMask = config.cullingMask;
+            p.boxProjection = config.boxProjection;
+            return p;
+        }
+
+        Vans::VansSceneReflectionProbeDescConfig AuthorProbe(const VansReflectionProbeDesc& p)
+        {
+            return {p.id, p.name, p.enabled, p.pinned, p.residencyClass, p.shape,
+                ToArray(p.position), ToArray(p.capturePosition), ToArray(p.boxMin), ToArray(p.boxMax),
+                p.radius, p.blendDistance, p.priority, p.intensity, p.specularIntensity,
+                p.nearPlane, p.farPlane, p.resolution, p.mipCount, p.cullingMask, p.boxProjection};
+        }
+    }
 
 	VansReflectionProbeSystem::VansReflectionProbeSystem() : m_State(std::make_unique<RuntimeState>()) {}
 
@@ -98,230 +164,116 @@ namespace VansGraphics
 		if (m_State->m_Device != VK_NULL_HANDLE) Clear(m_State->m_Device);
 	}
 
-	void VansReflectionProbeSystem::LoadFromSceneConfig(
-		const Vans::VansSceneReflectionProbeConfig& config,
-		const std::string& scenePath)
-	{
-		m_State->config.m_Probes.clear(); m_State->m_BakeResults.clear(); m_State->m_BakeQueue.clear();
-		m_State->config.m_PlacementSettings = {}; m_State->config.m_LightingSettings = {}; m_State->config.m_PlacementResult = {}; m_State->m_PlacementError.clear();
-		std::vector<VansReflectionProbeDesc> overrides;
-		m_State->config.m_ScenePath = scenePath;
-		if (config.hasBlock)
-		{
-			if (config.lighting.maxBlendCount.has_value())
-				m_State->config.m_LightingSettings.maxBlendCount = std::clamp(*config.lighting.maxBlendCount, 1u, 4u);
-			ApplyOptional(config.lighting.ssrRoughnessFadeStart, m_State->config.m_LightingSettings.ssrRoughnessFadeStart);
-			ApplyOptional(config.lighting.ssrRoughnessFadeEnd, m_State->config.m_LightingSettings.ssrRoughnessFadeEnd);
+    void VansReflectionProbeSystem::LoadFromSceneConfig(const Vans::VansSceneReflectionProbeConfig& config,
+        const std::string& scenePath, const fs::path& projectRoot)
+    {
+        auto& out = m_State->config;
+        out = {};
+        out.m_SceneGuid = config.sceneGuid;
+        out.m_ScenePath = scenePath;
+        out.m_ProjectRoot = projectRoot;
+        if (m_PackagedContentMount) out.m_ContentMount = m_PackagedContentMount;
+        else if (!projectRoot.empty()) Vans::VansMountDirectory(projectRoot, out.m_ContentMount);
+        out.m_Streaming = config.streaming;
+        out.m_LightingSettings = {config.lighting.maxBlendCount,
+            config.lighting.ssrRoughnessFadeStart, config.lighting.ssrRoughnessFadeEnd};
+        for (const auto& partition : config.partitions)
+        {
+            out.m_Partitions.push_back(partition);
+            for (const auto& probe : partition.probes) out.m_Probes.push_back(ProjectProbe(probe, partition));
+        }
+        if (!out.m_Partitions.empty())
+            out.m_PlacementSettings = PlacementFor(out.m_Partitions.front());
+        m_State->m_BakeResults.assign(out.m_Probes.size(), {});
+        m_State->m_PlacementError.clear();
+    }
 
+    Vans::VansSceneReflectionProbeConfig VansReflectionProbeSystem::BuildAuthoringConfig() const
+    {
+        const auto& in = m_State->config;
+        Vans::VansSceneReflectionProbeConfig result;
+        result.sceneGuid = in.m_SceneGuid;
+        result.streaming = in.m_Streaming;
+        result.lighting = {in.m_LightingSettings.maxBlendCount,
+            in.m_LightingSettings.ssrRoughnessFadeStart, in.m_LightingSettings.ssrRoughnessFadeEnd};
+        for (const auto& settings : in.m_Partitions)
+        {
+            auto& partition = result.partitions.emplace_back();
+            static_cast<Vans::VansSceneReflectionProbePartitionSettings&>(partition) = settings;
+            for (const auto& probe : in.m_Probes)
+                if (probe.partitionId == partition.id) partition.probes.push_back(AuthorProbe(probe));
+        }
+        return result;
+    }
 
-			ApplyOptional(config.placement.enabled, m_State->config.m_PlacementSettings.enabled);
-			m_State->config.m_PlacementSettings.geometryOnly = config.placement.geometryOnly.value_or(true);
-			if (config.placement.volumeMin.has_value()) m_State->config.m_PlacementSettings.volumeMin = ToVec3(*config.placement.volumeMin);
-			if (config.placement.volumeMax.has_value()) m_State->config.m_PlacementSettings.volumeMax = ToVec3(*config.placement.volumeMax);
-			ApplyOptional(config.placement.cellSize, m_State->config.m_PlacementSettings.cellSize);
-			ApplyOptional(config.placement.minCaptureClearance, m_State->config.m_PlacementSettings.minCaptureClearance);
-			ApplyOptional(config.placement.indoorSpacing, m_State->config.m_PlacementSettings.indoorSpacing);
-			ApplyOptional(config.placement.corridorSpacing, m_State->config.m_PlacementSettings.corridorSpacing);
-			ApplyOptional(config.placement.outdoorSpacing, m_State->config.m_PlacementSettings.outdoorSpacing);
-			ApplyOptional(config.placement.solidThreshold, m_State->config.m_PlacementSettings.solidThreshold);
-			ApplyOptional(config.placement.refinementThreshold, m_State->config.m_PlacementSettings.refinementThreshold);
-			ApplyOptional(config.placement.maxProbeCount, m_State->config.m_PlacementSettings.maxProbeCount);
-			if (config.placement.uniformSpacing.has_value())
-				m_State->config.m_PlacementSettings.uniformSpacing = std::max(*config.placement.uniformSpacing, 0.5f);
-			if (config.placement.uniformBoxSizeScale.has_value())
-				m_State->config.m_PlacementSettings.uniformBoxSizeScale = std::clamp(*config.placement.uniformBoxSizeScale, 0.05f, 1.0f);
-			if (config.placement.uniformProbeResolution.has_value())
-				m_State->config.m_PlacementSettings.uniformProbeResolution = NormalizeResolution(*config.placement.uniformProbeResolution);
+    std::string VansReflectionProbeSystem::GetPartitionName(Vans::VansAssetGuid id) const
+    {
+        for (const auto& p : m_State->config.m_Partitions)
+            if (p.id == id) return p.name;
+        return {};
+    }
 
-			auto decodeProbe = [&](const Vans::VansSceneReflectionProbeDescConfig& probeConfig)
-			{
-				VansReflectionProbeDesc probe;
-				ApplyOptional(probeConfig.name, probe.name);
-				if (probeConfig.type.has_value())
-				{
-					const std::string& type = *probeConfig.type;
-					probe.type = type == "realtime" ? ReflectionProbeType::Realtime :
-						(type == "sky" ? ReflectionProbeType::Sky : ReflectionProbeType::Baked);
-				}
-				if (probeConfig.shape.has_value())
-					probe.shape = *probeConfig.shape == "sphere" ? ReflectionProbeShape::Sphere : ReflectionProbeShape::Box;
-				if (probeConfig.refreshMode.has_value())
-				{
-					const std::string& refresh = *probeConfig.refreshMode;
-					probe.refreshMode = refresh == "every_frame" ? ReflectionProbeRefreshMode::EveryFrame :
-						(refresh == "time_sliced" ? ReflectionProbeRefreshMode::TimeSliced :
-						(refresh == "on_demand" ? ReflectionProbeRefreshMode::OnDemand : ReflectionProbeRefreshMode::OnLoad));
-				}
-				if (probeConfig.position.has_value()) probe.position = ToVec3(*probeConfig.position);
-				probe.capturePosition = probeConfig.capturePosition.has_value() ? ToVec3(*probeConfig.capturePosition) : probe.position;
-				if (probeConfig.boxMin.has_value()) probe.boxMin = ToVec3(*probeConfig.boxMin);
-				if (probeConfig.boxMax.has_value()) probe.boxMax = ToVec3(*probeConfig.boxMax);
-				if (probeConfig.radius.has_value()) probe.radius = std::max(*probeConfig.radius, 0.01f);
-				if (probeConfig.blendDistance.has_value()) probe.blendDistance = std::max(*probeConfig.blendDistance, 0.001f);
-				ApplyOptional(probeConfig.priority, probe.priority);
-				if (probeConfig.intensity.has_value()) probe.intensity = std::max(*probeConfig.intensity, 0.0f);
-				if (probeConfig.specularIntensity.has_value()) probe.specularIntensity = std::max(*probeConfig.specularIntensity, 0.0f);
-				if (probeConfig.nearPlane.has_value()) probe.nearPlane = std::max(*probeConfig.nearPlane, 0.001f);
-				if (probeConfig.farPlane.has_value()) probe.farPlane = std::max(*probeConfig.farPlane, probe.nearPlane + 0.01f);
-				if (probeConfig.resolution.has_value()) probe.resolution = NormalizeResolution(*probeConfig.resolution);
-				ApplyOptional(probeConfig.cullingMask, probe.cullingMask);
-				ApplyOptional(probeConfig.regionId, probe.regionId);
-				if (probeConfig.facesPerFrame.has_value())
-					probe.realtimeFacesPerFrame = std::clamp(*probeConfig.facesPerFrame, 1u, 6u);
-				ApplyOptional(probeConfig.enabled, probe.enabled);
-				ApplyOptional(probeConfig.boxProjection, probe.boxProjection);
-				ApplyOptional(probeConfig.autoGenerated, probe.autoGenerated);
-				if (probe.autoGenerated)
-					probe.boxProjection = false;
-				ApplyOptional(probeConfig.portal, probe.portal);
-				ApplyOptional(probeConfig.cachePath, probe.cachePath);
-				return probe;
-			};
-			for (const auto& probe : config.probes) m_State->config.m_Probes.push_back(decodeProbe(probe));
-			for (const auto& probe : config.placementOverrides)
-			{
-				auto decoded = decodeProbe(probe); decoded.autoGenerated = false;
-				if (decoded.type != ReflectionProbeType::Sky) overrides.push_back(std::move(decoded));
-			}
-		}
-		EnsureDefaults();
-		m_State->config.m_Layout.Reset(m_State->config.m_Probes, std::move(overrides));
-		m_State->config.m_Layout.BuildActive(false, m_State->config.m_Probes, m_State->config.m_ProbeOrigins);
-		m_State->m_BakeResults.resize(m_State->config.m_Probes.size());
-		for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i)
-		{
-			m_State->m_BakeResults[i].arrayLayer = (uint32_t)i;
-			m_State->m_BakeResults[i].cachePath = m_State->config.m_Probes[i].cachePath;
-			m_State->m_BakeResults[i].dirty = m_State->config.m_Probes[i].type != ReflectionProbeType::Sky;
-		}
-	}
-
-	void VansReflectionProbeSystem::EnsureDefaults()
-	{
-		m_State->config.m_Probes.erase(std::remove_if(m_State->config.m_Probes.begin(), m_State->config.m_Probes.end(), [](const auto& p) { return p.type == ReflectionProbeType::Sky; }), m_State->config.m_Probes.end());
-		VansReflectionProbeDesc sky;
-		sky.name = "Sky Fallback"; sky.type = ReflectionProbeType::Sky; sky.shape = ReflectionProbeShape::Sphere;
-		sky.radius = 0.0f; sky.priority = -100000.0f; sky.boxProjection = false; sky.enabled = true;
-		m_State->config.m_Probes.push_back(sky);
-	}
 
 	void VansReflectionProbeSystem::Clear(VkDevice device)
 	{
-		VANS_LOG("[ReflectionProbe] Releasing scene GPU resources");
-		DestroyCaptureResources();
-		VANS_LOG("[ReflectionProbe] Capture resources released");
-
-		// Pipelines retain pipeline layouts derived from the descriptor layout.
-		// Destroy them before releasing descriptor and image-view dependencies.
-		if (m_State->m_PrefilterShader)
-			m_State->m_PrefilterShader->TriggerReCreateComputePipeline();
-		m_State->m_PrefilterShader = nullptr;
-		VANS_LOG("[ReflectionProbe] Prefilter pipeline released");
-
-		auto* descriptors = VansVKDescriptorManager::GetInstance();
-		if (!m_State->m_PrefilterSets.empty()) descriptors->DestroyDescriptorSet(m_State->m_PrefilterSets);
-		if (m_State->m_PrefilterLayout != VK_NULL_HANDLE) descriptors->ReleaseDescriptorSetLayout(m_State->m_PrefilterLayout);
-		for (VkImageView& view : m_State->m_PrefilterMipViews) VansVKImage::DestroyImageView(device, view);
-		for (VkImageView& view : m_State->m_PrefilterSourceViews) VansVKImage::DestroyImageView(device, view);
-		m_State->m_PrefilterSourceViews.clear();
-		m_State->m_PrefilterOffsets.clear();
-		m_State->m_PrefilterSets.clear(); m_State->m_PrefilterMipViews.clear(); m_State->m_PrefilterLayout = VK_NULL_HANDLE;
-		VANS_LOG("[ReflectionProbe] Prefilter descriptors and views released");
-		for (VkImageView& view : m_State->m_EditorPreviewFaceViews) VansVKImage::DestroyImageView(device, view);
-		m_State->m_EditorPreviewFaceViews.clear();
-		m_State->m_MetadataBuffer.DestroyVulkanBuffer(device);
-		m_State->m_SpatialIndexBuffer.DestroyVulkanBuffer(device);
+		DestroyCaptureWorkspace();
+		m_State->m_Streaming.reset();
+		for (auto& slot : m_State->m_Slots)
+		{
+			slot.pages = {};
+			slot.indexWords.clear();
+			slot.metadata.DestroyVulkanBuffer(device);
+			slot.index.DestroyVulkanBuffer(device);
+		}
+		m_State->m_Neutral.reset();
 		m_State->m_SpatialIndex.Clear();
 		m_State->m_GlobalDescriptorSets.clear();
-		VANS_LOG("[ReflectionProbe] Metadata buffer released");
-		m_State->m_SpecularPages.clear(); m_State->m_CaptureTexture.reset(); m_State->m_PageLayout = {};
-		VANS_LOG("[ReflectionProbe] Specular pages released");
 		m_State->m_Device = VK_NULL_HANDLE;
-		m_State->m_GPUProbes.clear(); m_State->m_BakeQueue.clear();
-		m_State->m_ActiveBakeIndex = size_t(-1); m_State->m_ActiveBakeFace = 0;
-		VANS_LOG("[ReflectionProbe] Scene GPU resources released");
+		m_State->m_GPUProbes.clear();
+		std::atomic_store(&m_EditorSnapshot, std::shared_ptr<const EditorSnapshot>{});
 	}
 
-	VkImageView VansReflectionProbeSystem::GetPreviewFaceView(size_t probeIndex, uint32_t face, uint32_t mipLevel)
+	std::shared_ptr<const VansReflectionProbeSystem::EditorSnapshot> VansReflectionProbeSystem::GetEditorSnapshot() const
 	{
-		if (!GetProbeTexture(probeIndex) || m_State->m_Device == VK_NULL_HANDLE || probeIndex >= m_State->m_BakeResults.size() || face >= 6)
-			return VK_NULL_HANDLE;
+		return std::atomic_load(&m_EditorSnapshot);
+	}
 
-		const auto& result = m_State->m_BakeResults[probeIndex];
-		mipLevel = std::min(mipLevel, result.mipCount > 0 ? result.mipCount - 1 : 0);
-		const uint32_t arrayLayer = result.arrayLayer * 6u + face;
-		auto& image = GetProbeTexture(probeIndex)->GetImage();
-		if (arrayLayer >= image.GetImageCreateInfo().arrayLayers ||
-			mipLevel >= image.GetImageCreateInfo().mipLevels)
+	void VansReflectionProbeSystem::PublishEditorSnapshot()
+	{
+		auto snapshot = std::make_shared<EditorSnapshot>();
+		snapshot->results = m_State->m_BakeResults;
+		if (m_State->m_Streaming)
 		{
-			return VK_NULL_HANDLE;
+			snapshot->bytes = m_State->m_Streaming->PhysicalBytes();
+			const auto& pages = m_State->m_Streaming->Published();
+			for (size_t i = 0; i < pages.size(); ++i)
+			{
+				snapshot->pages[i] = pages[i];
+				snapshot->pageCount += pages[i] != nullptr;
+			}
 		}
-
-		const size_t key = (probeIndex * 6u + face) * m_State->m_CaptureMipCount + mipLevel;
-		if (m_State->m_EditorPreviewFaceViews.size() <= key)
-			m_State->m_EditorPreviewFaceViews.resize(key + 1, VK_NULL_HANDLE);
-		if (m_State->m_EditorPreviewFaceViews[key] == VK_NULL_HANDLE)
-			m_State->m_EditorPreviewFaceViews[key] = image.CreateLayerMipView(m_State->m_Device, arrayLayer, mipLevel);
-		return m_State->m_EditorPreviewFaceViews[key];
+		std::atomic_store(&m_EditorSnapshot, std::shared_ptr<const EditorSnapshot>(std::move(snapshot)));
 	}
 
-	bool VansReflectionProbeSystem::ClearAutoProbes(const VansScene& scene, VansVKDevice& device)
-	{
-		auto placement = m_State->config.m_PlacementSettings;
-		placement.enabled = false;
-		return ApplySettings(scene, device, placement, m_State->config.m_LightingSettings,
-			m_State->config.m_EditorState, m_State->config.m_Probes, false);
-	}
+    bool VansReflectionProbeSystem::ClearAutoProbes(const VansScene&, VansVKDevice&)
+    {
+        m_State->config.m_PlacementResult = {};
+        m_State->config.m_PreviewPartition = {};
+        m_State->m_PlacementError.clear();
+        return true;
+    }
 
-	void VansReflectionProbeSystem::ConvertToManual(size_t index)
-	{
-		if (index >= m_State->config.m_Probes.size() || index >= m_State->config.m_ProbeOrigins.size() || m_State->config.m_Probes[index].type == ReflectionProbeType::Sky) return;
-		m_State->config.m_ProbeOrigins[index] = m_State->config.m_Layout.Pin(m_State->config.m_ProbeOrigins[index], m_State->config.m_Probes[index]);
-		m_State->config.m_Probes[index].autoGenerated = false;
-	}
-
-	namespace
-	{
-		bool EditableProbeEquals(const VansReflectionProbeDesc& a, const VansReflectionProbeDesc& b)
-		{
-			return a.name == b.name && a.resolution == b.resolution &&
-				a.position == b.position && a.capturePosition == b.capturePosition && a.boxMin == b.boxMin
-				&& a.boxMax == b.boxMax && a.radius == b.radius && a.blendDistance == b.blendDistance
-				&& a.priority == b.priority && a.intensity == b.intensity && a.specularIntensity == b.specularIntensity
-				&& a.enabled == b.enabled && a.boxProjection == b.boxProjection;
-		}
-		bool PlacementEquals(const ReflectionProbePlacementSettings& a, const ReflectionProbePlacementSettings& b)
-		{
-			return a.enabled == b.enabled && a.volumeMin == b.volumeMin && a.volumeMax == b.volumeMax
-				&& a.cellSize == b.cellSize && a.minCaptureClearance == b.minCaptureClearance
-				&& a.indoorSpacing == b.indoorSpacing && a.corridorSpacing == b.corridorSpacing
-				&& a.outdoorSpacing == b.outdoorSpacing && a.solidThreshold == b.solidThreshold
-				&& a.refinementThreshold == b.refinementThreshold && a.maxProbeCount == b.maxProbeCount
-				&& a.uniformProbeResolution == b.uniformProbeResolution;
-		}
-	}
+    void VansReflectionProbeSystem::ConvertToManual(size_t index)
+    {
+        if (index < m_State->config.m_Probes.size())
+            m_State->config.m_Probes[index].pinned = true;
+    }
 
 	void VansReflectionProbeSystem::CopyConfigurationTo(VansReflectionProbeSystem& pending) const
 	{
 		pending.m_State->config = m_State->config;
-        pending.m_State->skyLightingSourceKey = m_State->skyLightingSourceKey;
 		pending.m_State->m_BakeResults = m_State->m_BakeResults;
-		pending.m_State->m_PageLayout = m_State->m_PageLayout;
-		pending.m_State->m_BakeRevision = m_State->m_BakeRevision;
-	}
-
-	void VansReflectionProbeSystem::ReleaseSharedPipelines()
-	{
-		// 注册表中的 shader 是共享对象。只在 idle 发布点失效旧 pipeline，
-		// 延迟销毁旧纹理时不能再使新布局正在使用的 pipeline 失效。
-		if (m_State->m_PrefilterShader) m_State->m_PrefilterShader->TriggerReCreateComputePipeline();
-		if (m_State->m_CaptureGeometryShader) m_State->m_CaptureGeometryShader->TriggerReCreateGraphicsPipeline();
-		if (m_State->m_CaptureSkyShader) m_State->m_CaptureSkyShader->TriggerReCreateGraphicsPipeline();
-		m_State->m_PrefilterShader = nullptr;
-		m_State->m_CaptureGeometryShader = nullptr;
-		if (m_State->m_CaptureClothShader) m_State->m_CaptureClothShader->TriggerReCreateGraphicsPipeline();
-		m_State->m_CaptureClothShader = nullptr;
-		m_State->m_CaptureSkyShader = nullptr;
+		pending.m_ContentIO = m_ContentIO;
 	}
 
 	void VansReflectionProbeSystem::CommitResources(VansVKDevice& device,
@@ -332,7 +284,8 @@ namespace VansGraphics
 		device.EnqueueDeferredDelete([pending]() {});
 		pending->UpdateGlobalDescriptors(m_State->m_GlobalDescriptorSets);
 		m_State.swap(pending->m_State);
-		pending->ReleaseSharedPipelines();
+		pending->m_State->m_Streaming.reset();
+		PublishEditorSnapshot();
 	}
 
 	bool VansReflectionProbeSystem::ApplySettings(const VansScene& scene, VansVKDevice& device,
@@ -357,109 +310,144 @@ namespace VansGraphics
 				if (!pending->InitializeGPUResources(device, device.GetImmediateGraphicsCommandBuffer()))
 				{
 					m_State->m_PlacementError = pending->m_State->m_PlacementError;
-					// 尚未发布的候选没有创建共享 pipeline，不能销毁当前布局的 pipeline。
-					pending->m_State->m_PrefilterShader = nullptr;
 					return false;
 				}
 				CommitResources(device, pending);
 			}
 			else
 			{
-				// 仅编辑影响域、权重或 UI 时保留捕获纹理及在途捕获进度。
+				// 仅编辑影响域、权重或 UI 时保留已加载的采样纹理。
 				// 新元数据与查询索引先完整生成，再一起发布，不原地缩容或扩容。
+				pending->m_State->m_Neutral = m_State->m_Neutral;
 				if (!pending->InitializeMetadataResources(device))
 				{ m_State->m_PlacementError = pending->m_State->m_PlacementError; return false; }
-				pending->WriteGlobalDescriptors(m_State->m_GlobalDescriptorSets, m_State->m_SpecularPages);
-				const size_t active = m_State->m_ActiveBakeIndex;
-				if (active < m_State->config.m_Probes.size() &&
-					m_State->config.m_Probes[active].capturePosition != pending->m_State->config.m_Probes[active].capturePosition)
-					m_State->m_ActiveBakeFace = 0;
+				pending->m_State->m_GlobalDescriptorSets = m_State->m_GlobalDescriptorSets;
+				if (m_State->m_Streaming)
+					for (uint32_t slot = 0; slot < pending->m_State->m_GlobalDescriptorSets.size(); ++slot)
+						if (!pending->PublishSlot(slot, m_State->m_Streaming->Published())) return false;
 				using std::swap;
 				swap(m_State->config, pending->m_State->config);
 				swap(m_State->m_BakeResults, pending->m_State->m_BakeResults);
 				swap(m_State->m_Header, pending->m_State->m_Header);
 				swap(m_State->m_GPUProbes, pending->m_State->m_GPUProbes);
-				swap(m_State->m_MetadataBuffer, pending->m_State->m_MetadataBuffer);
+				swap(m_State->m_Slots, pending->m_State->m_Slots);
 				swap(m_State->m_SpatialIndex, pending->m_State->m_SpatialIndex);
-				swap(m_State->m_SpatialIndexBuffer, pending->m_State->m_SpatialIndexBuffer);
+				m_State->m_MetadataRevision = pending->m_State->m_MetadataRevision;
+				if (m_State->m_Streaming) m_State->m_Streaming->InvalidateDemand();
+				PublishEditorSnapshot();
 				m_State->m_PlacementError.clear();
 			}
 			return true;
 		}
 		catch (const std::exception& error)
 		{
-			pending->m_State->m_PrefilterShader = nullptr;
 			m_State->m_PlacementError = error.what();
 			VANS_LOG_ERROR("[ReflectionProbe] Settings preparation failed: " << m_State->m_PlacementError);
 			return false;
 		}
 	}
 
-	bool VansReflectionProbeSystem::PrepareSettings(const VansScene& scene, VansVKDevice& device,
-		const ReflectionProbePlacementSettings& placement, const ReflectionProbeLightingSettings& lighting,
-		const ReflectionProbeEditorState& editor, const std::vector<VansReflectionProbeDesc>& edits,
-		bool forceRegenerate, bool& rebuildResources)
-	{
-		rebuildResources = false;
-		auto pending = m_State->config.m_Layout;
-		bool overridesChanged = false;
-		for (size_t i = 0; i < std::min({edits.size(), m_State->config.m_Probes.size(), m_State->config.m_ProbeOrigins.size()}); ++i)
-		{
-			if (EditableProbeEquals(edits[i], m_State->config.m_Probes[i])) continue;
-			if (pending.Edit(m_State->config.m_ProbeOrigins[i], edits[i]))
-				overridesChanged |= m_State->config.m_ProbeOrigins[i].source == VansReflectionProbeSource::Override;
-		}
-		const bool regenerate = placement.enabled && (forceRegenerate || !PlacementEquals(placement, m_State->config.m_PlacementSettings) || overridesChanged);
-		VansReflectionProbePlacementResult generated;
-		if (regenerate)
-		{
-			VansSceneGeometrySnapshot geometry;
-			if (!VansSceneGeometrySnapshot::Capture(scene, device, geometry, m_State->m_PlacementError)
-				|| !VansReflectionProbePlacement::Generate(geometry, placement, pending.Overrides(), generated, m_State->m_PlacementError))
-			{
-				VANS_LOG_ERROR("[ReflectionProbe] Automatic placement failed: " << m_State->m_PlacementError);
-				return false;
-			}
-			VANS_LOG("[ReflectionProbe] Surface placement: staticInstances=" << geometry.staticInstanceCount
-				<< " receivers=" << generated.receiverCount << " covered=" << generated.coveredReceiverCount
-				<< " generated=" << generated.probes.size() << " surfaceCoverage=" << generated.coveredSurfaceFraction
-				<< " candidates=" << generated.candidateCount << " reachableSurface=" << generated.reachableSurfaceFraction);
-			pending.SetGenerated(std::move(generated.probes));
-		}
-		std::vector<VansReflectionProbeDesc> active;
-		std::vector<VansReflectionProbeOrigin> origins;
-		pending.BuildActive(placement.enabled, active, origins);
-		std::vector<uint32_t> resolutions;
-		for (const auto& probe : active)
-			resolutions.push_back(probe.type == ReflectionProbeType::Sky ? 0u : NormalizeResolution(probe.resolution));
-		VansReflectionProbePageLayout capacity;
-		if (!capacity.Build(resolutions, device.GetDeviceProperties().limits.maxImageArrayLayers, m_State->m_PlacementError))
-			return false;
-		rebuildResources = regenerate || placement.enabled != m_State->config.m_PlacementSettings.enabled || active.size() != m_State->config.m_Probes.size();
-		if (!rebuildResources)
-			for (size_t i = 0; i < active.size(); ++i)
-				rebuildResources |= active[i].name != m_State->config.m_Probes[i].name || active[i].resolution != m_State->config.m_Probes[i].resolution;
-		if (rebuildResources)
-		{
-			m_State->m_BakeResults.assign(active.size(), {});
-			m_State->m_BakeQueue.clear(); m_State->m_ActiveBakeIndex = size_t(-1); m_State->m_ActiveBakeFace = 0;
-		}
-		else
-			for (size_t i = 0; i < active.size(); ++i)
-				if (active[i].capturePosition != m_State->config.m_Probes[i].capturePosition) MarkDirty(i);
-		m_State->config.m_Layout = std::move(pending); m_State->config.m_Probes = std::move(active); m_State->config.m_ProbeOrigins = std::move(origins);
-		m_State->config.m_PlacementSettings = placement; m_State->config.m_LightingSettings = lighting; m_State->config.m_EditorState = editor;
-		if (regenerate) m_State->config.m_PlacementResult = std::move(generated);
-		if (rebuildResources) m_State->config.m_EditorState.selectedProbeIndex = -1;
-		m_State->m_PlacementError.clear();
-		return true;
-	}
+    bool VansReflectionProbeSystem::PrepareSettings(const VansScene&, VansVKDevice& device,
+        const ReflectionProbePlacementSettings& placement, const ReflectionProbeLightingSettings& lighting,
+        const ReflectionProbeEditorState& editor, const std::vector<VansReflectionProbeDesc>& edits,
+        bool adoptPreview, bool& rebuildResources)
+    {
+        auto& config = m_State->config;
+        std::vector<VansReflectionProbeDesc> next = edits;
+        if (adoptPreview)
+        {
+            const auto& target = config.m_PreviewPartition;
+            if (!target.id.IsValid()) return false;
+            if (std::none_of(config.m_Partitions.begin(), config.m_Partitions.end(),
+                [&](const auto& partition) { return partition.id == target.id; }))
+                config.m_Partitions.push_back(target);
+            next.erase(std::remove_if(next.begin(), next.end(), [&](const auto& p) {
+                return p.partitionId == target.id && !p.pinned;
+            }), next.end());
+            for (auto probe : config.m_PlacementResult.probes)
+            {
+                probe.id = Vans::VansAssetGuid::New();
+                probe.partitionId = target.id;
+                probe.partitionEnabled = target.enabled;
+                next.push_back(std::move(probe));
+            }
+        }
 
-	bool VansReflectionProbeSystem::GenerateAutoProbes(const VansScene& scene, VansVKDevice& device)
-	{
-		auto placement = m_State->config.m_PlacementSettings; placement.enabled = true;
-		return ApplySettings(scene, device, placement, m_State->config.m_LightingSettings, m_State->config.m_EditorState, m_State->config.m_Probes, true);
-	}
+        rebuildResources = next.size() != config.m_Probes.size();
+        if (!rebuildResources)
+        {
+            for (size_t i = 0; i < next.size(); ++i)
+            {
+                const auto& old = config.m_Probes[i];
+                const auto& probe = next[i];
+                if (old.id != probe.id || old.partitionId != probe.partitionId ||
+                    old.resolution != probe.resolution || old.CanSample() != probe.CanSample() ||
+                    old.capturePosition != probe.capturePosition || old.nearPlane != probe.nearPlane ||
+                    old.farPlane != probe.farPlane || old.cullingMask != probe.cullingMask)
+                {
+                    rebuildResources = true;
+                    break;
+                }
+            }
+        }
+
+        if (device.GetDeviceProperties().limits.maxImageArrayLayers < 6)
+        {
+            m_State->m_PlacementError = "Device cannot store a reflection cubemap";
+            return false;
+        }
+        if (adoptPreview)
+        {
+            for (auto& partition : config.m_Partitions)
+                if (partition.id == config.m_PreviewPartition.id) partition = config.m_PreviewPartition;
+            config.m_PreviewPartition = {};
+        }
+        config.m_Probes = std::move(next);
+        config.m_PlacementSettings = placement;
+        config.m_LightingSettings = lighting;
+        config.m_EditorState = editor;
+        if (!Vans::VansSceneReflectionProbeConfigReader::Validate(BuildAuthoringConfig(), m_State->m_PlacementError))
+            return false;
+
+        if (rebuildResources)
+        {
+            m_State->m_BakeResults.assign(config.m_Probes.size(), {});
+            config.m_EditorState.selectedProbeIndex = -1;
+        }
+        return true;
+    }
+
+    bool VansReflectionProbeSystem::GenerateAutoProbes(const VansScene& scene, VansVKDevice& device)
+    {
+        auto& config = m_State->config;
+        auto target = config.m_Partitions.empty() ? Vans::VansSceneReflectionProbePartitionSettings{} : config.m_Partitions.front();
+        const auto selected = config.m_EditorState.selectedProbeIndex;
+        if (selected >= 0 && size_t(selected) < config.m_Probes.size())
+            for (const auto& partition : config.m_Partitions)
+                if (partition.id == config.m_Probes[selected].partitionId) target = partition;
+        if (!target.id.IsValid()) target.id = Vans::VansAssetGuid::New();
+        auto placement = config.m_PlacementSettings;
+        if (!config.m_Partitions.empty() && target.id != config.m_Partitions.front().id)
+            placement = PlacementFor(target);
+        SavePlacement(placement, target);
+        std::vector<VansReflectionProbeDesc> pinned;
+        for (const auto& p : config.m_Probes)
+            if (p.partitionId == target.id && p.pinned) pinned.push_back(p);
+        VansSceneGeometrySnapshot geometry;
+        VansReflectionProbePlacementResult result;
+        if (!VansSceneGeometrySnapshot::Capture(scene, device, geometry, m_State->m_PlacementError) ||
+            !VansReflectionProbePlacement::Generate(geometry, placement, pinned, result, m_State->m_PlacementError))
+            return false;
+        config.m_PreviewPartition = std::move(target);
+        config.m_PlacementResult = std::move(result);
+        return true;
+    }
+
+    bool VansReflectionProbeSystem::AdoptAutoProbes(const VansScene& scene, VansVKDevice& device)
+    {
+        return ApplySettings(scene, device, m_State->config.m_PlacementSettings, m_State->config.m_LightingSettings,
+            m_State->config.m_EditorState, m_State->config.m_Probes, true);
+    }
 
 	std::vector<std::string> VansReflectionProbeSystem::ValidatePlacement() const
 	{
@@ -471,7 +459,6 @@ namespace VansGraphics
 		for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i)
 		{
 			const auto& p = m_State->config.m_Probes[i];
-			if (p.type == ReflectionProbeType::Sky) continue;
 			if (p.shape == ReflectionProbeShape::Box && glm::any(glm::lessThanEqual(p.boxMax, p.boxMin))) errors.push_back(p.name + ": invalid box bounds");
 			if (p.shape == ReflectionProbeShape::Sphere && p.radius <= 0.0f) errors.push_back(p.name + ": radius must be positive");
 			if (p.blendDistance <= 0.0f) errors.push_back(p.name + ": blend distance must be positive");
@@ -496,84 +483,15 @@ namespace VansGraphics
 		return errors;
 	}
 
-	bool VansReflectionProbeSystem::LoadCachedProbes(VansVKDevice& device, VansVKCommandBuffer& commandBuffer)
-    {
-        // CPU 解码与已有 staging 上传都分批，不随全场 probe 数量积累整场纹理副本。
-        constexpr uint64_t DecodeBudgetBytes = 32u * 1024u * 1024u;
-        std::vector<VansReflectionProbeCacheData> decoded;
-        std::vector<VansTextureMipChainUpload> uploads;
-        std::vector<size_t> indices;
-        decoded.reserve(128); uploads.reserve(128); indices.reserve(128);
-        uint64_t decodedBytes = 0, loaded = 0;
-        const auto flush = [&]() {
-            if (uploads.empty()) return true;
-            if (!device.SubmitTextureMipChainUploadBatch(commandBuffer, uploads)) return false;
-            for (size_t index : indices) m_State->m_BakeResults[index].valid = true;
-            loaded += indices.size();
-            uploads.clear(); decoded.clear(); indices.clear(); decodedBytes = 0;
-            return true;
-        };
-        for (size_t index = 0; index < m_State->config.m_Probes.size(); ++index)
-        {
-            auto& probe = m_State->config.m_Probes[index];
-            if (probe.type == ReflectionProbeType::Sky) continue;
-            fs::path base = probe.cachePath;
-            if (base.empty())
-            {
-                base = fs::path(m_State->config.m_ScenePath).parent_path() / "ReflectionProbes" / probe.name;
-                probe.cachePath = base.string();
-                if (index < m_State->config.m_ProbeOrigins.size()) m_State->config.m_Layout.UpdateCachePath(m_State->config.m_ProbeOrigins[index], probe.cachePath);
-            }
-            std::ifstream sourceKeyFile(base / "sky-lighting.key");
-            std::string cachedSourceKey; sourceKeyFile >> cachedSourceKey;
-            if (cachedSourceKey.empty() || cachedSourceKey != m_State->skyLightingSourceKey) continue;
-            auto* texture = GetProbeTexture(index);
-            if (!texture) return false;
-            std::string error;
-            std::vector<VansReflectionProbeCacheSurface> surfaces; uint64_t bytes = 0; uint32_t mips = 0;
-            if (!VansReflectionProbeCache::Describe(texture->GetImage().GetImageDimension().width, surfaces, bytes, mips, error)) return false;
-            // 先释放已满批次，再解码下一文件；临时单文件读取空间不累积到全场。
-            if ((!uploads.empty() && decodedBytes + bytes > DecodeBudgetBytes) || uploads.size() == 128u)
-                if (!flush()) return false;
-            VansReflectionProbeCacheData data;
-            if (!VansReflectionProbeCache::Load(base / VansReflectionProbeCache::FileName, data, error)) continue;
-            if (data.resolution != texture->GetImage().GetImageDimension().width || data.mipCount != mips)
-            { VANS_LOG_ERROR("[ReflectionProbe] Cache dimensions do not match allocated probe: " << probe.name); continue; }
-            VansTextureMipChainUpload upload;
-            upload.destImage = &texture->GetImage(); upload.data = data.texels.data(); upload.dataSize = int(data.texels.size());
-            for (const auto& surface : surfaces)
-            {
-                VkBufferImageCopy copy{}; copy.bufferOffset = surface.offset;
-                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, surface.mip,
-                    m_State->m_BakeResults[index].arrayLayer * 6u + surface.face, 1u};
-                copy.imageExtent = {surface.size, surface.size, 1u};
-                upload.regions.push_back(copy);
-            }
-            decodedBytes += data.texels.size();
-            decoded.push_back(std::move(data)); uploads.push_back(std::move(upload)); indices.push_back(index);
-        }
-        if (!flush()) return false;
-        VANS_LOG("[ReflectionProbe] Complete mip caches uploaded=" << loaded << " cachedPrefilterDispatches=0");
-        return true;
-    }
 
-	VansTexture* VansReflectionProbeSystem::GetProbeTexture(size_t probeIndex) const
+	uint32_t VansReflectionProbeSystem::GetProbeResolution(size_t index) const
 	{
-		if (probeIndex >= m_State->m_BakeResults.size() || probeIndex >= m_State->m_PageLayout.ProbeCount()) return nullptr;
-		const auto address = m_State->m_PageLayout.Address(static_cast<uint32_t>(probeIndex));
-		return address.page < m_State->m_SpecularPages.size() ? m_State->m_SpecularPages[address.page].get() : nullptr;
+		return index < m_State->config.m_Probes.size() ? m_State->config.m_Probes[index].resolution : 0;
 	}
 
-	uint32_t VansReflectionProbeSystem::GetProbeResolution(size_t probeIndex) const
+	uint32_t VansReflectionProbeSystem::GetProbeMipCount(size_t index) const
 	{
-		auto* texture = GetProbeTexture(probeIndex);
-		return texture ? texture->GetImage().GetImageDimension().width : 0u;
-	}
-
-	uint32_t VansReflectionProbeSystem::GetProbeMipCount(size_t probeIndex) const
-	{
-		auto* texture = GetProbeTexture(probeIndex);
-		return texture ? texture->GetImage().GetImageCreateInfo().mipLevels : 0u;
+		return index < m_State->config.m_Probes.size() ? m_State->config.m_Probes[index].mipCount : 0;
 	}
 
 	bool VansReflectionProbeSystem::CreateGPUResources(VansVKDevice& device, VansVKCommandBuffer& commandBuffer)
@@ -584,7 +502,6 @@ namespace VansGraphics
 			CopyConfigurationTo(*pending);
 			if (!pending->InitializeGPUResources(device, commandBuffer))
 			{
-				pending->m_State->m_PrefilterShader = nullptr;
 				m_State->m_PlacementError = pending->m_State->m_PlacementError;
 				return false;
 			}
@@ -593,91 +510,67 @@ namespace VansGraphics
 		}
 		catch (const std::exception& error)
 		{
-			pending->m_State->m_PrefilterShader = nullptr;
 			m_State->m_PlacementError = error.what();
 			VANS_LOG_ERROR("[ReflectionProbe] Resource preparation failed: " << m_State->m_PlacementError);
 			return false;
 		}
 	}
 
+
 	bool VansReflectionProbeSystem::InitializeGPUResources(VansVKDevice& device, VansVKCommandBuffer& commandBuffer)
 	{
-		EnsureDefaults();
-		VansReflectionProbePageLayout layout;
-		std::vector<uint32_t> resolutions;
-		for (const auto& probe : m_State->config.m_Probes)
-			resolutions.push_back(probe.type == ReflectionProbeType::Sky ? 0u : NormalizeResolution(probe.resolution));
-		if (!layout.Build(resolutions, device.GetDeviceProperties().limits.maxImageArrayLayers, m_State->m_PlacementError)) return false;
-		// 此对象尚未发布；所有页面、工作纹理和元数据均准备完成后才提交。
-		std::vector<std::unique_ptr<VansTexture>> pages;
-		for (const auto& description : layout.Pages())
-		{
-			auto page = std::make_unique<VansTexture>();
-			if (!page->InitCubeTextureArray(commandBuffer, description.resolution, description.resolution,
-				description.cubeCount, 4, true, HDR_PRES_16))
-			{ m_State->m_PlacementError = "Reflection texture page allocation failed"; return false; }
-			NameProbeResource(device.GetLogicDevice(), VK_OBJECT_TYPE_IMAGE,
-				reinterpret_cast<uint64_t>(page->GetImage().GetImage()), "ReflectionProbe.Page." + std::to_string(pages.size()));
-			pages.push_back(std::move(page));
-		}
-		// 单个工作 cubemap：低分辨率捕获直接使用匹配尺寸的 mip，不创建每 probe 捕获纹理。
-		auto captureTexture = std::make_unique<VansTexture>();
-		if (!captureTexture->InitCubeTextureArray(commandBuffer, layout.CaptureResolution(), layout.CaptureResolution(), 1, 4, true, HDR_PRES_16))
-		{ m_State->m_PlacementError = "Reflection capture workspace allocation failed"; return false; }
-		NameProbeResource(device.GetLogicDevice(), VK_OBJECT_TYPE_IMAGE,
-			reinterpret_cast<uint64_t>(captureTexture->GetImage().GetImage()), "ReflectionProbe.CaptureWorkspace");
 		m_State->m_Device = device.GetLogicDevice();
-		m_State->m_CaptureTexture = std::move(captureTexture);
-		m_State->m_PageLayout = std::move(layout); m_State->m_SpecularPages = std::move(pages);
-		m_State->m_CaptureResolution = m_State->m_PageLayout.CaptureResolution();
-		m_State->m_CaptureMipCount = m_State->m_PageLayout.CaptureMipCount();
-		m_State->m_BakeResults.resize(m_State->config.m_Probes.size());
-		for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i)
+		if (!m_State->m_Neutral)
 		{
-			const auto address = m_State->m_PageLayout.Address(static_cast<uint32_t>(i));
-			auto& result = m_State->m_BakeResults[i];
-			result.texturePage = address.page; result.arrayLayer = address.cube;
-			result.mipCount = address.page < m_State->m_PageLayout.Pages().size() ? m_State->m_PageLayout.Pages()[address.page].mipCount : 0u;
-			result.valid = false;
-        }
-        if (!LoadCachedProbes(device, commandBuffer))
-        { m_State->m_PlacementError = "Reflection complete mip cache upload failed"; return false; }
-        for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i)
-        {
-            auto& result = m_State->m_BakeResults[i];
-			result.dirty = !result.valid && m_State->config.m_Probes[i].type != ReflectionProbeType::Sky;
-			result.cachePath = m_State->config.m_Probes[i].cachePath;
-			result.status = result.valid ? "Loaded baked cache" : (m_State->config.m_Probes[i].type == ReflectionProbeType::Sky ? "Global sky fallback" : "Bake required");
-			if (result.dirty && (m_State->config.m_Probes[i].type == ReflectionProbeType::Baked || m_State->config.m_Probes[i].refreshMode == ReflectionProbeRefreshMode::OnLoad)) QueueCapture(i, false);
+			m_State->m_Neutral = std::make_shared<VansTexture>();
+			if (!m_State->m_Neutral->InitCubeTextureArray(commandBuffer, 1, 1, 1, 4, false, HDR_PRES_16))
+			{ m_State->m_PlacementError = "Reflection neutral cube-array allocation failed"; return false; }
 		}
-		if (!CreatePrefilterResources(device))
-		{ m_State->m_PlacementError = "Reflection prefilter resources could not be created"; return false; }
+		const auto& config = m_State->config;
+		m_State->m_BakeResults.assign(config.m_Probes.size(), {});
+		m_State->m_CaptureResolution = m_State->m_CaptureMipCount = 1;
+		for (size_t i = 0; i < config.m_Probes.size(); ++i)
+		{
+			const auto& p = config.m_Probes[i];
+			auto& r = m_State->m_BakeResults[i];
+			r.texturePage = UINT32_MAX;
+			r.mipCount = p.mipCount;
+			r.status = p.CanSample() ? "Cold" : "Disabled";
+			if (!p.CanSample()) continue;
+			m_State->m_CaptureResolution = std::max(m_State->m_CaptureResolution, p.resolution);
+			m_State->m_CaptureMipCount = std::max(m_State->m_CaptureMipCount, p.mipCount);
+		}
+		m_State->m_Streaming = std::make_unique<VansReflectionProbeStreaming>(m_ContentIO, config.m_ContentMount, BuildAuthoringConfig());
 		if (!InitializeMetadataResources(device)) return false;
-		VANS_LOG("[ReflectionProbe] Texture pages=" << m_State->m_SpecularPages.size() << " logicalProbes=" << m_State->config.m_Probes.size()
-			<< " maxResolution=" << m_State->m_CaptureResolution << " residentBytes=" << m_State->m_PageLayout.ResidentBytes()
-			<< " maxImageArrayLayers=" << device.GetDeviceProperties().limits.maxImageArrayLayers
-			<< " captureWorkspaceCubes=1 pendingCaptures=" << m_State->m_BakeQueue.size());
-		return m_State->m_SpatialIndexBuffer.GetNativeBuffer() != VK_NULL_HANDLE;
+		VANS_LOG("[ReflectionProbe] Streaming directory ready: logicalProbes=" << config.m_Probes.size()
+			<< " residentPages=0 budgetMiB=" << config.m_Streaming.gpuBudgetMiB << " captureWorkspaceCubes=0");
+		return true;
 	}
 
 	bool VansReflectionProbeSystem::InitializeMetadataResources(VansVKDevice& device)
 	{
 		m_State->m_Device = device.GetLogicDevice();
-		BuildGPUData();
-		const size_t size = sizeof(m_State->m_Header) + std::max<size_t>(1, m_State->m_GPUProbes.size()) * sizeof(VansReflectionProbeGPU);
-		if (!m_State->m_MetadataBuffer.CreatVulkanBuffer(m_State->m_Device, size, VK_FORMAT_R32_SFLOAT,
-			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-		{ m_State->m_PlacementError = "Reflection metadata buffer allocation failed"; return false; }
-		NameProbeResource(m_State->m_Device, VK_OBJECT_TYPE_BUFFER, reinterpret_cast<uint64_t>(m_State->m_MetadataBuffer.GetNativeBuffer()), "ReflectionProbe.Metadata");
-		try { UploadMetadata(); }
-		catch (const std::exception& error)
-		{ m_State->m_PlacementError = error.what(); VANS_LOG_ERROR("[ReflectionProbe] " << m_State->m_PlacementError); return false; }
+		RefreshMetadata();
+		const auto metadataBytes = sizeof(m_State->m_Header) +
+			std::max<size_t>(1, m_State->m_GPUProbes.size()) * sizeof(VansReflectionProbeGPU);
+		const auto indexBytes = sizeof(ReflectionProbeIndexHeader) +
+			m_State->m_SpatialIndex.GetResidentWords().size() * sizeof(uint32_t);
+		for (auto& slot : m_State->m_Slots)
+		{
+			const auto allocate = [&](VansVKBuffer& buffer, size_t bytes)
+			{
+				return buffer.CreatVulkanBuffer(m_State->m_Device, bytes, VK_FORMAT_R32_UINT,
+					VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && buffer.PersistentMap();
+			};
+			if (!allocate(slot.metadata, metadataBytes) || !allocate(slot.index, indexBytes))
+			{ m_State->m_PlacementError = "Reflection frame-slot metadata allocation failed"; return false; }
+		}
 		return true;
 	}
 
 	bool VansReflectionProbeSystem::CreatePrefilterResources(VansVKDevice& device)
 	{
-		if (m_State->m_SpecularPages.empty() || !m_State->m_CaptureTexture) return false;
+		if (!m_State->m_CaptureTexture) return false;
 		if (m_State->m_CaptureMipCount <= 1) return true;
 		m_State->m_PrefilterShader = VansShaderManager::Get().FindComputeShader("ReflectionProbePrefilter");
 		if (!m_State->m_PrefilterShader) return false;
@@ -687,12 +580,13 @@ namespace VansGraphics
 		// 每种实际分辨率对应一个源 mip；描述符数量不随逻辑 probe 数量增加。
 		m_State->m_PrefilterOffsets.assign(m_State->m_CaptureMipCount, UINT32_MAX);
 		uint32_t setCount = 0;
-		for (const auto& page : m_State->m_PageLayout.Pages())
+		for (const auto& probe : m_State->config.m_Probes)
 		{
-			const uint32_t baseMip = m_State->m_CaptureMipCount - page.mipCount;
+			if (!probe.CanSample()) continue;
+			const uint32_t baseMip = m_State->m_CaptureMipCount - probe.mipCount;
 			if (m_State->m_PrefilterOffsets[baseMip] != UINT32_MAX) continue;
 			m_State->m_PrefilterOffsets[baseMip] = setCount;
-			setCount += page.mipCount - 1u;
+			setCount += probe.mipCount - 1u;
 		}
 		if (!setCount) return true;
 		if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom({source, output}, m_State->m_PrefilterLayout, m_State->m_PrefilterSets, setCount)) return false;
@@ -730,24 +624,6 @@ namespace VansGraphics
 		}
 		manager->CommitDescriptorUpdates();
 		return true;
-	}
-
-	bool VansReflectionProbeSystem::PublishCapture(VansVKDevice& device, VansVKCommandBuffer& commandBuffer, uint32_t probeIndex)
-	{
-		if (!m_State->m_CaptureTexture || !GetProbeTexture(probeIndex) || m_State->m_ActiveBakeFace != 6u) return false;
-		const auto address = m_State->m_PageLayout.Address(probeIndex);
-		auto& source = m_State->m_CaptureTexture->GetImage(); auto& destination = m_State->m_SpecularPages[address.page]->GetImage();
-		const uint32_t baseMip = m_State->m_CaptureMipCount - destination.GetImageCreateInfo().mipLevels;
-		if (!commandBuffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)) return false;
-		// 六面与 mip 完成后复用原过滤提交发布；不增加每 probe 的队列提交。
-		if (!RecordPrefilterCapture(commandBuffer, baseMip) ||
-			!RecordReflectionProbePublication(commandBuffer.GetVKCommandBuffer(), source.GetImage(), source.GetImageCreateInfo(), baseMip,
-				destination.GetImage(), destination.GetImageCreateInfo(), address.cube) || !commandBuffer.EndCommandBufferRecord())
-		{ commandBuffer.ResetCommandBuffer(false); return false; }
-		const bool submitted = VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), device.GetLogicDevice(),
-			{commandBuffer.GetVKCommandBuffer()}, {}, {}, commandBuffer.m_CommandBufferFinishSubmitFence);
-		commandBuffer.ResetCommandBuffer(false);
-		return submitted;
 	}
 
 	bool VansReflectionProbeSystem::RecordPrefilterCapture(VansVKCommandBuffer& commandBuffer, uint32_t baseMip)
@@ -790,17 +666,16 @@ namespace VansGraphics
 		for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i)
 		{
 			const auto& p = m_State->config.m_Probes[i];
-			if (p.type == ReflectionProbeType::Sky) continue;
 			VansReflectionProbeGPU gpu{};
 			gpu.positionAndRadius = glm::vec4(p.position, p.radius);
 			gpu.boxMinAndType = glm::vec4(p.boxMin, p.shape == ReflectionProbeShape::Box ? 1.0f : 0.0f);
 			gpu.boxMaxAndPriority = glm::vec4(p.boxMax, p.priority);
 			gpu.fadeAndIntensity = glm::vec4(p.blendDistance, p.intensity, 0.0f, 0.0f);
-			const auto address = i < m_State->m_PageLayout.ProbeCount() ? m_State->m_PageLayout.Address(static_cast<uint32_t>(i)) : VansReflectionProbeTextureAddress{};
-			gpu.capturePositionAndLayer = glm::vec4(p.capturePosition, float(address.cube));
-			uint32_t flags = (p.enabled && i < m_State->m_BakeResults.size() && m_State->m_BakeResults[i].valid ? 1u : 0u) |
-				(p.boxProjection ? 2u : 0u) | (p.portal ? 4u : 0u) | (uint32_t(p.type) << 8u);
-			gpu.regionAndFlags = glm::uvec4(p.regionId, flags, p.cullingMask, address.page);
+			const auto& result = m_State->m_BakeResults[i];
+			gpu.capturePositionAndLayer = glm::vec4(p.capturePosition, float(result.arrayLayer));
+			uint32_t flags = (p.CanSample() && i < m_State->m_BakeResults.size() && m_State->m_BakeResults[i].valid ? 1u : 0u) |
+				(p.boxProjection ? 2u : 0u) | (p.portal ? 4u : 0u);
+			gpu.regionAndFlags = glm::uvec4(p.regionId, flags, p.cullingMask, result.valid ? result.texturePage : 0u);
 			gpu.specularAndMip = glm::vec4(0.0f, p.specularIntensity, float(std::max(1u, i < m_State->m_BakeResults.size() ? m_State->m_BakeResults[i].mipCount : 0u) - 1u), 0.0f);
 			m_State->m_GPUProbes.push_back(gpu);
 		}
@@ -820,13 +695,13 @@ namespace VansGraphics
 		const size_t expectedUniformProbeCount = size_t(gridDimensions.x) * gridDimensions.y * gridDimensions.z;
 		const glm::vec3 cellSize = volumeSize / glm::vec3(gridDimensions);
 		const float maxExactFade = 0.5f * std::min(cellSize.x, std::min(cellSize.y, cellSize.z));
-		bool pureUniformGrid = m_State->m_GPUProbes.size() == expectedUniformProbeCount;
+		bool pureUniformGrid = m_State->config.m_Partitions.size() == 1 && m_State->m_GPUProbes.size() == expectedUniformProbeCount;
 		// The eight-candidate shader path is exact only when probes preserve the
 		// generated row-major grid and no fade can cross two cell boundaries.
 		size_t gridProbeIndex = 0;
 		for (const VansReflectionProbeDesc& probe : m_State->config.m_Probes)
 		{
-			if (!pureUniformGrid || probe.type == ReflectionProbeType::Sky)
+			if (!pureUniformGrid)
 				continue;
 			const uint32_t x = uint32_t(gridProbeIndex) % gridDimensions.x;
 			const uint32_t yz = uint32_t(gridProbeIndex) / gridDimensions.x;
@@ -836,7 +711,7 @@ namespace VansGraphics
 			const glm::vec3 cellMax = cellMin + cellSize;
 			const glm::vec3 expectedCenter = (cellMin + cellMax) * 0.5f;
 			constexpr float kGridEpsilon = 1e-3f;
-			pureUniformGrid = probe.autoGenerated && probe.type != ReflectionProbeType::Sky &&
+			pureUniformGrid =
 				probe.shape == ReflectionProbeShape::Box &&
 				glm::all(glm::lessThanEqual(glm::abs(probe.position - expectedCenter), glm::vec3(kGridEpsilon))) &&
 				glm::all(glm::greaterThanEqual(probe.boxMin, cellMin - glm::vec3(kGridEpsilon))) &&
@@ -854,43 +729,40 @@ namespace VansGraphics
 
 	}
 
-	void VansReflectionProbeSystem::UploadMetadata()
+
+	void VansReflectionProbeSystem::RefreshMetadata()
 	{
-		if (m_State->m_MetadataBuffer.GetNativeBuffer() == VK_NULL_HANDLE) return;
 		BuildGPUData();
-		UploadSpatialIndex();
-		std::vector<uint8_t> bytes(sizeof(m_State->m_Header) + m_State->m_GPUProbes.size() * sizeof(VansReflectionProbeGPU));
-		std::memcpy(bytes.data(), &m_State->m_Header, sizeof(m_State->m_Header));
-		if (!m_State->m_GPUProbes.empty()) std::memcpy(bytes.data() + sizeof(m_State->m_Header), m_State->m_GPUProbes.data(), m_State->m_GPUProbes.size() * sizeof(VansReflectionProbeGPU));
-		if (!m_State->m_MetadataBuffer.SetBufferData(bytes.data(), 0, bytes.size()))
-			throw std::runtime_error("Failed to upload reflection probe metadata");
+		m_State->m_SpatialIndex.Update(m_State->m_GPUProbes);
+		m_State->m_SpatialIndex.UpdateResidency(m_State->m_GPUProbes);
+		++m_State->m_MetadataRevision;
 	}
 
-	void VansReflectionProbeSystem::UploadSpatialIndex()
+	bool VansReflectionProbeSystem::PrepareStreamingFrame(VansReflectionProbePageUpload& upload,
+		const VansRenderViewSnapshot& view, double now, uint32_t slot, uint32_t activeSlots)
 	{
-		const bool changed = m_State->m_SpatialIndex.Update(m_State->m_GPUProbes);
-		if (!changed && m_State->m_SpatialIndexBuffer.GetNativeBuffer() != VK_NULL_HANDLE) return;
-		const auto& header = m_State->m_SpatialIndex.GetHeader();
-		const auto& words = m_State->m_SpatialIndex.GetWords();
-		const size_t byteCount = sizeof(header) + words.size() * sizeof(uint32_t);
-		const bool resize = m_State->m_SpatialIndexBuffer.GetNativeBuffer() == VK_NULL_HANDLE ||
-			m_State->m_SpatialIndexBuffer.GetBufferSize() < byteCount;
-		if (resize)
+		if (!m_State->m_Streaming) return true;
+		auto& stream = *m_State->m_Streaming;
+		const bool changed = stream.Tick(upload, view, now, m_State->config.m_Probes, m_State->m_BakeResults);
+		if (m_State->m_StreamPublication != stream.Publication())
 		{
-			// 几何变更通过编辑器的 render-thread idle transaction 发布；烘焙状态变化不重建索引。
-			m_State->m_SpatialIndexBuffer.DestroyVulkanBuffer(m_State->m_Device);
-			if (!m_State->m_SpatialIndexBuffer.CreatVulkanBuffer(m_State->m_Device, byteCount, VK_FORMAT_R32_UINT,
-				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-				throw std::runtime_error("Failed to allocate reflection probe spatial index");
-			NameProbeResource(m_State->m_Device, VK_OBJECT_TYPE_BUFFER, reinterpret_cast<uint64_t>(m_State->m_SpatialIndexBuffer.GetNativeBuffer()), "ReflectionProbe.SpatialIndex");
+			m_State->m_StreamPublication = stream.Publication();
+			RefreshMetadata();
 		}
-		std::vector<uint8_t> bytes(byteCount);
-		std::memcpy(bytes.data(), &header, sizeof(header));
-		std::memcpy(bytes.data() + sizeof(header), words.data(), words.size() * sizeof(uint32_t));
-		if (!m_State->m_SpatialIndexBuffer.SetBufferData(bytes.data(), 0, byteCount))
-			throw std::runtime_error("Failed to upload reflection probe spatial index");
-		if (resize && !m_State->m_GlobalDescriptorSets.empty())
-			UpdateGlobalDescriptors(m_State->m_GlobalDescriptorSets);
+		for (uint32_t i = activeSlots; i < m_State->m_Slots.size(); ++i)
+		{
+			// 槽数切换由设备在 idle 边界完成。停用槽不再保留旧页。
+			m_State->m_Slots[i].pages = {};
+			m_State->m_Slots[i].revision = 0;
+		}
+		if (!PublishSlot(slot, stream.Published())) return false;
+		if (changed) PublishEditorSnapshot();
+		return true;
+	}
+
+	void VansReflectionProbeSystem::SubmitStreamingTail(VansReflectionProbePageUpload& upload)
+	{
+		if (m_State->m_Streaming) m_State->m_Streaming->SubmitTail(upload);
 	}
 
 	void VansReflectionProbeSystem::RefreshLightingParams()
@@ -902,98 +774,99 @@ namespace VansGraphics
 	}
 
 
+
 	void VansReflectionProbeSystem::UpdateGlobalDescriptors(const std::vector<VkDescriptorSet>& globalSets)
 	{
-		WriteGlobalDescriptors(globalSets, m_State->m_SpecularPages);
-	}
-
-	void VansReflectionProbeSystem::WriteGlobalDescriptors(const std::vector<VkDescriptorSet>& globalSets,
-		const std::vector<std::unique_ptr<VansTexture>>& pages)
-	{
-		if (pages.empty() || globalSets.empty() || m_State->m_MetadataBuffer.GetNativeBuffer() == VK_NULL_HANDLE ||
-			m_State->m_SpatialIndexBuffer.GetNativeBuffer() == VK_NULL_HANDLE) return;
 		m_State->m_GlobalDescriptorSets = globalSets;
+		if (!m_State->m_Streaming) return;
+		for (uint32_t slot = 0; slot < globalSets.size(); ++slot)
+		{
+			m_State->m_Slots.at(slot).revision = 0;
+			if (!PublishSlot(slot, m_State->m_Streaming->Published()))
+				throw std::runtime_error("Initial reflection slot publication failed");
+		}
+	}
+
+	bool VansReflectionProbeSystem::PublishSlot(uint32_t index, const VansReflectionProbeStreaming::Pages& pages)
+	{
+		if (index >= m_State->m_Slots.size()) return false;
+		auto& slot = m_State->m_Slots[index];
+		if (slot.revision == m_State->m_MetadataRevision) return true;
+		if (index >= m_State->m_GlobalDescriptorSets.size()) return true;
+		const auto set = m_State->m_GlobalDescriptorSets[index];
+		if (!set || !m_State->m_Neutral || !slot.metadata.IsMapped() || !slot.index.IsMapped()) return false;
+		const auto& probes = m_State->m_GPUProbes;
+		const auto& header = m_State->m_Header;
+		const auto& spatialHeader = m_State->m_SpatialIndex.GetHeader();
+		const auto& words = m_State->m_SpatialIndex.GetResidentWords();
+		const auto metaBytes = probes.size() * sizeof(VansReflectionProbeGPU);
+		const auto indexBytes = words.size() * sizeof(uint32_t);
+		if (sizeof(header) + metaBytes > slot.metadata.GetBufferSize() ||
+			sizeof(spatialHeader) + indexBytes > slot.index.GetBufferSize()) return false;
+		slot.metadata.UpdateMapped(&header, 0, sizeof(header));
+		if (metaBytes) slot.metadata.UpdateMapped(probes.data(), sizeof(header), metaBytes);
+		slot.metadata.FlushMappedRange(0, sizeof(header) + metaBytes);
+		const bool initialize = slot.revision == 0;
+		if (initialize || slot.indexWords.size() != words.size())
+		{
+			slot.index.UpdateMapped(&spatialHeader, 0, sizeof(spatialHeader));
+			if (indexBytes) slot.index.UpdateMapped(words.data(), sizeof(spatialHeader), indexBytes);
+			slot.index.FlushMappedRange(0, sizeof(spatialHeader) + indexBytes);
+			slot.indexWords = words;
+		}
+		else
+		{
+			constexpr size_t BlockWords = 64;
+			for (size_t first = 0; first < words.size(); first += BlockWords)
+			{
+				const auto count = std::min(BlockWords, words.size() - first);
+				if (std::equal(words.data() + first, words.data() + first + count, slot.indexWords.data() + first))
+					continue;
+				const auto offset = sizeof(spatialHeader) + first * sizeof(uint32_t);
+				const auto bytes = count * sizeof(uint32_t);
+				slot.index.UpdateMapped(words.data() + first, offset, bytes);
+				slot.index.FlushMappedRange(offset, bytes);
+				std::copy_n(words.data() + first, count, slot.indexWords.data() + first);
+			}
+		}
+
+		auto& neutral = m_State->m_Neutral->GetImage();
+		const VkDescriptorImageInfo fallback{neutral.GetSampler(), neutral.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 		auto* desc = VansVKDescriptorManager::GetInstance();
-		desc->BeginDescriptorUpdate();
-		std::vector<VkDescriptorImageInfo> pageDescriptors;
-		pageDescriptors.reserve(ReflectionProbeMaxTexturePages);
-		for (uint32_t page = 0; page < ReflectionProbeMaxTexturePages; ++page)
+		if (initialize || slot.pages != pages)
 		{
-			auto& image = pages[page < pages.size() ? page : 0]->GetImage();
-			pageDescriptors.push_back({image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+			desc->BeginDescriptorUpdate();
+			if (initialize)
+			{
+				std::vector<VkDescriptorImageInfo> images;
+				images.reserve(ReflectionProbeMaxTexturePages);
+				for (const auto& page : pages) images.push_back(page ? page->Descriptor() : fallback);
+				desc->WriteImageDescriptor(set, GLOBAL_BINDING_REFLECTION_PROBE_SPECULAR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, images);
+				desc->WriteBufferDescriptor(set, GLOBAL_BINDING_REFLECTION_PROBE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+					{{slot.metadata.GetNativeBuffer(), 0, slot.metadata.GetBufferSize()}});
+				desc->WriteBufferDescriptor(set, GLOBAL_BINDING_REFLECTION_PROBE_INDEX, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+					{{slot.index.GetNativeBuffer(), 0, slot.index.GetBufferSize()}});
+			}
+			else
+				for (uint32_t i = 0; i < pages.size(); ++i)
+					if (slot.pages[i] != pages[i])
+						desc->WriteImageDescriptor(set, GLOBAL_BINDING_REFLECTION_PROBE_SPECULAR,
+							VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {pages[i] ? pages[i]->Descriptor() : fallback}, i);
+			desc->CommitDescriptorUpdates();
 		}
-		for (VkDescriptorSet globalSet : globalSets)
-		{
-			if (globalSet == VK_NULL_HANDLE) continue;
-			NameProbeResource(m_State->m_Device, VK_OBJECT_TYPE_DESCRIPTOR_SET, reinterpret_cast<uint64_t>(globalSet), "Scene.GlobalDescriptors");
-			desc->WriteImageDescriptor(globalSet, GLOBAL_BINDING_REFLECTION_PROBE_SPECULAR,
-				VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, pageDescriptors);
-			desc->WriteBufferDescriptor(globalSet, GLOBAL_BINDING_REFLECTION_PROBE_BUFFER,
-				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{ m_State->m_MetadataBuffer.GetNativeBuffer(), 0, m_State->m_MetadataBuffer.GetBufferSize() }});
-			desc->WriteBufferDescriptor(globalSet, GLOBAL_BINDING_REFLECTION_PROBE_INDEX,
-				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{ m_State->m_SpatialIndexBuffer.GetNativeBuffer(), 0, m_State->m_SpatialIndexBuffer.GetBufferSize() }});
-		}
-		desc->CommitDescriptorUpdates();
+		slot.pages = pages;
+		slot.revision = m_State->m_MetadataRevision;
+		return true;
 	}
 
-	void VansReflectionProbeSystem::QueueCapture(size_t index, bool persistCache)
+	bool VansReflectionProbeSystem::EnsureCaptureResources(VansScene& scene, VansVKDevice& device, VansReflectionProbeLightCapture& lights)
 	{
-		if (index >= m_State->config.m_Probes.size() || m_State->config.m_Probes[index].type == ReflectionProbeType::Sky) return;
-		auto existing = std::find_if(m_State->m_BakeQueue.begin(), m_State->m_BakeQueue.end(),
-			[index](const CaptureRequest& request) { return request.probeIndex == index; });
-		if (existing == m_State->m_BakeQueue.end()) m_State->m_BakeQueue.push_back({index, persistCache});
-		else existing->persistCache = existing->persistCache || persistCache;
-		m_State->m_BakeResults[index].status = "Queued";
-	}
-
-	// 显式 Bake 才允许写缓存；OnLoad 和实时刷新只更新 GPU 内容。
-	void VansReflectionProbeSystem::RequestBake(size_t index) { QueueCapture(index, true); }
-	void VansReflectionProbeSystem::RequestBakeAll() { for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i) RequestBake(i); }
-	void VansReflectionProbeSystem::MarkBakeComplete(size_t index, bool success, const std::string& message)
-	{
-		if (index >= m_State->m_BakeResults.size()) return;
-		auto& r = m_State->m_BakeResults[index]; r.dirty = !success; r.status = message;
-		// 捕获或过滤失败只丢弃工作内容；已经发布的旧数据继续有效。
-		if (success) { r.valid = true; r.revision = ++m_State->m_BakeRevision; UploadMetadata(); }
-	}
-	void VansReflectionProbeSystem::MarkDirty(size_t index)
-	{
-		if (index < m_State->m_BakeResults.size()) { m_State->m_BakeResults[index].dirty = true; m_State->m_BakeResults[index].status = "Modified - bake required"; }
-	}
-    void VansReflectionProbeSystem::SetSkyLightingSource(const std::string& sourceKey)
-    {
-        if (m_State->skyLightingSourceKey == sourceKey) return;
-        m_State->skyLightingSourceKey = sourceKey;
-        InvalidateCapturedLighting();
-    }
-    void VansReflectionProbeSystem::InvalidateCapturedLighting()
-    {
-        if (m_State->m_Device == VK_NULL_HANDLE) return;
-        // 保留上次完整发布直到新捕获完成，禁止把灯光/自发光混合缓存整体缩放。
-        m_State->m_ActiveBakeFace = 0;
-        for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i)
-            if (m_State->config.m_Probes[i].enabled && m_State->config.m_Probes[i].type != ReflectionProbeType::Sky)
-            { MarkDirty(i); QueueCapture(i, false); }
-    }
-
-	void VansReflectionProbeSystem::UpdateRealtimeProbes(uint32_t frameIndex)
-	{
-		for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i)
-		{
-			const auto& p = m_State->config.m_Probes[i]; if (!p.enabled || p.type != ReflectionProbeType::Realtime) continue;
-			if (p.refreshMode == ReflectionProbeRefreshMode::EveryFrame || (p.refreshMode == ReflectionProbeRefreshMode::TimeSliced && frameIndex % 6u == i % 6u)) QueueCapture(i, false);
-		}
-	}
-
-	bool VansReflectionProbeSystem::EnsureCaptureResources(VansScene& scene, VansVKDevice& device)
-	{
-		if (m_State->m_SpecularPages.empty() || scene.GetGlobalDescriptorSet() == VK_NULL_HANDLE) return false;
+		if (!m_State->m_CaptureTexture || scene.GetGlobalDescriptorSet() == VK_NULL_HANDLE) return false;
 		auto* materialManager = scene.GetMaterialManager();
 		if (!materialManager || !materialManager->m_SkyLighting.DiffuseIrradiance())
 			return false;
 		VansVKImage& skyDiffuseEnvironment =
 			materialManager->m_SkyLighting.DiffuseIrradiance()->GetImage();
-		if (m_State->m_PageLayout.ProbeCount() != m_State->config.m_Probes.size()) return false;
 		if (m_State->m_CaptureRenderPassCreated) return true;
 
 		VkDevice logicalDevice = device.GetLogicDevice();
@@ -1007,22 +880,21 @@ namespace VansGraphics
 		m_State->m_CaptureCameraBufferCreated = true;
 
 		auto* descriptors = VansVKDescriptorManager::GetInstance();
-		auto& rayTracing = device.GetRayTracingContext();
-		const auto giDescriptors = rayTracing.BuildGIConsumerDescriptors();
-		if (!giDescriptors)
-		{
-			VANS_LOG_ERROR("Reflection probe capture requires initialized GI consumer resources.");
-			return fail();
-		}
+		auto* ies = scene.GetIESProfileManager();
+		if (!ies->IsGPUResourcesCreated()) return fail();
 
 		const std::vector<VkDescriptorSetLayoutBinding> bindings = {
 			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
 			{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+			{ 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
 			{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
 			{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kGIMaximumRegionCount, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
 			{ 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kGIMaximumRegionCount, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
 			{ 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kGIMaximumRegionCount, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-            { 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr }
+            { 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr }
 		};
 		std::vector<VkDescriptorSet> captureSets;
 		if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(
@@ -1031,20 +903,22 @@ namespace VansGraphics
 			captureSets) || captureSets.empty()) return fail();
 		m_State->m_CaptureDescriptorSet = captureSets[0];
 		NameProbeResource(logicalDevice, VK_OBJECT_TYPE_DESCRIPTOR_SET, reinterpret_cast<uint64_t>(m_State->m_CaptureDescriptorSet), "ReflectionProbe.CaptureDescriptors");
-		auto* renderPassManager = VansRenderPassManager::GetInstance();
 		descriptors->BeginDescriptorUpdate();
 		descriptors->WriteBufferDescriptor(m_State->m_CaptureDescriptorSet, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 			{{ m_State->m_CaptureCameraBuffer.GetNativeBuffer(), 0, sizeof(CaptureCameraData) }});
 		descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ renderPassManager->GetCascadeShadowSampler(), renderPassManager->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }});
+			{lights.DepthDescriptor()});
+		descriptors->WriteBufferDescriptor(m_State->m_CaptureDescriptorSet, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			{lights.LightDescriptor()});
 		descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{ skyDiffuseEnvironment.GetSampler(), skyDiffuseEnvironment.GetImageView(),
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
-        descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->irradiance);
-        descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->visibility);
-        descriptors->WriteBufferDescriptor(m_State->m_CaptureDescriptorSet, 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState);
-        descriptors->WriteBufferDescriptor(m_State->m_CaptureDescriptorSet, 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            {giDescriptors->layout});
+        descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            {lights.PunctualDepthDescriptor()});
+        descriptors->WriteBufferDescriptor(m_State->m_CaptureDescriptorSet, 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            {lights.PunctualLightDescriptor()});
+        descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            {{ies->GetIESProfileTexture().GetSampler(), ies->GetIESProfileArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
 		descriptors->CommitDescriptorUpdates();
 
 		const VkExtent3D extent{ m_State->m_CaptureResolution, m_State->m_CaptureResolution, 1u };
@@ -1089,7 +963,14 @@ namespace VansGraphics
 		m_State->m_CaptureGeometryShader = VansShaderManager::Get().FindGraphicsShader("ReflectionProbeCapture");
 		m_State->m_CaptureSkyShader = VansShaderManager::Get().FindGraphicsShader("ReflectionProbeCaptureSky");
 		m_State->m_CaptureClothShader = VansShaderManager::Get().FindGraphicsShader("ClothProbeCapture");
-		if (!m_State->m_CaptureGeometryShader || !m_State->m_CaptureSkyShader || !m_State->m_CaptureClothShader) return fail();
+		m_State->m_CaptureTerrainShader = VansShaderManager::Get().FindGraphicsShader("TerrainProbeCapture");
+		m_State->m_CaptureTreeShader = VansShaderManager::Get().FindGraphicsShader("TreeProbeCapture");
+		m_State->m_CaptureTreeBillboardShader = VansShaderManager::Get().FindGraphicsShader("TreeBillboardProbeCapture");
+		m_State->m_CaptureGrassShader = VansShaderManager::Get().FindGraphicsShader("GrassProbeCapture");
+		if (!m_State->m_CaptureGeometryShader || !m_State->m_CaptureSkyShader || !m_State->m_CaptureClothShader ||
+			!m_State->m_CaptureTerrainShader || !m_State->m_CaptureTreeShader ||
+			!m_State->m_CaptureTreeBillboardShader || !m_State->m_CaptureGrassShader)
+			return fail();
 		return true;
 	}
 
@@ -1122,14 +1003,14 @@ namespace VansGraphics
 		if (m_State->m_Device == VK_NULL_HANDLE) return;
 
 		// Capture pipelines depend on the capture render pass and descriptor layout.
-		if (m_State->m_CaptureGeometryShader)
-			m_State->m_CaptureGeometryShader->TriggerReCreateGraphicsPipeline();
-		m_State->m_CaptureGeometryShader = nullptr;
-		if (m_State->m_CaptureClothShader) m_State->m_CaptureClothShader->TriggerReCreateGraphicsPipeline();
-		m_State->m_CaptureClothShader = nullptr;
-		if (m_State->m_CaptureSkyShader)
-			m_State->m_CaptureSkyShader->TriggerReCreateGraphicsPipeline();
-		m_State->m_CaptureSkyShader = nullptr;
+		for (auto** shader : {&m_State->m_CaptureGeometryShader, &m_State->m_CaptureClothShader,
+			&m_State->m_CaptureTerrainShader, &m_State->m_CaptureTreeShader, &m_State->m_CaptureTreeBillboardShader,
+			&m_State->m_CaptureGrassShader,
+			&m_State->m_CaptureSkyShader})
+		{
+			if (*shader) (*shader)->TriggerReCreateGraphicsPipeline();
+			*shader = nullptr;
+		}
 		auto* descriptors = VansVKDescriptorManager::GetInstance();
 		if (m_State->m_CaptureDescriptorSet != VK_NULL_HANDLE)
 		{
@@ -1144,7 +1025,6 @@ namespace VansGraphics
 		for (VkImageView view : m_State->m_CaptureFaceViews)
 			VansVKImage::DestroyImageView(m_State->m_Device, view);
 		m_State->m_CaptureFramebuffers.clear(); m_State->m_CaptureFaceViews.clear();
-		m_State->m_ActiveBakeFace = 0; // GI 绑定被重建时，下一次从第一面重新捕获。
 		if (m_State->m_CaptureRenderPassCreated) m_State->m_CaptureRenderPass.DestroyRenderPass(m_State->m_Device);
 		m_State->m_CaptureRenderPassCreated = false;
 		if (m_State->m_CaptureDepthCreated) m_State->m_CaptureDepthImage.DestroyVulkanImage(m_State->m_Device);
@@ -1152,26 +1032,47 @@ namespace VansGraphics
 		m_State->m_CaptureDepthCreated = false; m_State->m_CaptureCameraBufferCreated = false;
 	}
 
-	bool VansReflectionProbeSystem::CaptureFaceGPU(VansScene& scene, VansVKDevice& device,
-		VansVKCommandBuffer& commandBuffer, const VansReflectionProbeDesc& probe, size_t probeIndex, uint32_t face)
+	void VansReflectionProbeSystem::DestroyCaptureWorkspace()
 	{
-		if (face >= 6 || !GetProbeTexture(probeIndex) || !EnsureCaptureResources(scene, device)) return false;
+		if (!m_State->m_CaptureTexture) return;
+		DestroyCaptureResources();
+		// 管线依赖描述符 layout，先释放管线，再释放视图和图像。
+		if (m_State->m_PrefilterShader) m_State->m_PrefilterShader->TriggerReCreateComputePipeline();
+		m_State->m_PrefilterShader = nullptr;
+		auto* descriptors = VansVKDescriptorManager::GetInstance();
+		if (!m_State->m_PrefilterSets.empty()) descriptors->DestroyDescriptorSet(m_State->m_PrefilterSets);
+		if (m_State->m_PrefilterLayout != VK_NULL_HANDLE) descriptors->ReleaseDescriptorSetLayout(m_State->m_PrefilterLayout);
+		for (VkImageView& view : m_State->m_PrefilterMipViews) VansVKImage::DestroyImageView(m_State->m_Device, view);
+		for (VkImageView& view : m_State->m_PrefilterSourceViews) VansVKImage::DestroyImageView(m_State->m_Device, view);
+		m_State->m_PrefilterMipViews.clear();
+		m_State->m_PrefilterSourceViews.clear();
+		m_State->m_PrefilterOffsets.clear();
+		m_State->m_PrefilterSets.clear();
+		m_State->m_CaptureTexture.reset();
+	}
+
+	bool VansReflectionProbeSystem::CaptureFaceGPU(VansScene& scene, VansVKDevice& device,
+		VansVKCommandBuffer& commandBuffer, const VansReflectionProbeDesc& probe, size_t probeIndex, uint32_t face,
+		const std::vector<VansRenderNode*>& nodes, const VansRenderBoundsIndex& meshBounds,
+		const std::vector<VansReflectionTreeBatch>& treeBatches, const VansReflectionProbeTerrainDecals& terrainDecals,
+		VansReflectionProbeGrassCapture& grass)
+	{
+		if (face >= 6 || !m_State->m_CaptureRenderPassCreated) return false;
 		const uint32_t baseMip = m_State->m_CaptureMipCount - GetProbeMipCount(probeIndex);
 		const uint32_t resolution = GetProbeResolution(probeIndex);
 		if (!PrepareCaptureTarget(baseMip)) return false;
 		static const glm::vec3 directions[6] = { {1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1} };
 		static const glm::vec3 up[6] = { {0,-1,0},{0,-1,0},{0,0,1},{0,0,-1},{0,-1,0},{0,-1,0} };
-		const glm::vec3 placementSize = glm::max(
-			m_State->config.m_PlacementSettings.volumeMax - m_State->config.m_PlacementSettings.volumeMin, glm::vec3(0.5f));
-		const float captureNear = std::clamp(std::min(probe.nearPlane, 0.01f), 0.001f, 0.05f);
-		const float captureFar = std::max(probe.farPlane, std::max(glm::length(placementSize) * 2.0f, 1000.0f));
 		glm::mat4 view = glm::lookAt(probe.capturePosition, probe.capturePosition + directions[face], up[face]);
-		glm::mat4 projection = glm::perspective(glm::radians(90.0f), 1.0f, captureNear, captureFar);
+		glm::mat4 projection = glm::perspectiveRH_ZO(glm::radians(90.0f), 1.0f, probe.nearPlane, probe.farPlane);
 		CaptureCameraData cameraData{};
 		cameraData.viewProjection = projection * view;
 		cameraData.inverseViewProjection = glm::inverse(cameraData.viewProjection);
 		cameraData.position = glm::vec4(probe.capturePosition, 1.0f);
-		m_State->m_CaptureCameraBuffer.SetBufferData(&cameraData, 0, sizeof(cameraData));
+		if (!m_State->m_CaptureCameraBuffer.SetBufferData(&cameraData, 0, sizeof(cameraData))) return false;
+		const bool captureVegetation = (probe.cullingMask & VEGETATION_NODE) != 0;
+		if (captureVegetation && !grass.PrepareFace(scene, cameraData.viewProjection, probe.capturePosition))
+			return false;
 
 		if (!commandBuffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)) return false;
 		VkClearValue clears[2]{}; clears[0].color = {{ 0.0f, 0.0f, 0.0f, 1.0f }}; clears[1].depthStencil = { 1.0f, 0 };
@@ -1194,11 +1095,25 @@ namespace VansGraphics
 		commandBuffer.BindGraphicsPipeline(*m_State->m_CaptureSkyShader->GetGraphicsPipeline());
 		commandBuffer.Draw(3, 1, 0, 0);
 
-		std::vector<VansRenderNode*> nodes = scene.GetOpaqueRenderNodes();
-		if (scene.GetTerrainRenderNode()) nodes.push_back(scene.GetTerrainRenderNode());
-		for (VansRenderNode* node : nodes)
+		if (auto* terrain = scene.GetReflectionBakeTerrain(); terrain && (probe.cullingMask & TERRAIN_NODE))
 		{
-			if (!node || !node->m_Mesh || !node->m_Material || (probe.cullingMask & uint32_t(node->GetNodeType())) == 0u) continue;
+			if (!terrain->RecordWorldGrid(commandBuffer, state, *m_State->m_CaptureTerrainShader,
+				cameraData.viewProjection, cameraData.viewProjection,
+				{scene.GetGlobalDescriptorSetLayout(), VK_NULL_HANDLE, m_State->m_CaptureDescriptorLayout, terrainDecals.Layout()},
+				{scene.GetGlobalDescriptorSet(), VK_NULL_HANDLE, m_State->m_CaptureDescriptorSet,
+					terrainDecals.Set((probe.cullingMask & DECAL_NODE) != 0)}))
+			{
+				commandBuffer.EndRenderPass();
+				commandBuffer.ResetCommandBuffer(false);
+				return false;
+			}
+		}
+
+		std::vector<uint32_t> visibleMeshes;
+		meshBounds.QueryClipFrustum(cameraData.viewProjection, probe.cullingMask, visibleMeshes);
+		for (const uint32_t meshIndex : visibleMeshes)
+		{
+			auto* node = nodes[meshIndex];
 			CaptureDrawData draw{}; draw.model = node->m_ModelData.ModelMatrix; draw.albedo = glm::vec4(0.6f,0.6f,0.6f,1.0f);
 			draw.params.w = -1.0f;
 			if (auto* material = dynamic_cast<VansPBRMaterial*>(node->m_Material))
@@ -1233,6 +1148,26 @@ namespace VansGraphics
 				VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(draw), &draw);
 			commandBuffer.DrawMesh(*node->m_Mesh, *shader, 1);
 		}
+		if (captureVegetation)
+		{
+			if (!grass.Record(commandBuffer, state, *m_State->m_CaptureGrassShader, layouts, sets))
+			{
+				commandBuffer.EndRenderPass();
+				commandBuffer.ResetCommandBuffer(false);
+				return false;
+			}
+			for (const auto& batch : treeBatches)
+			{
+				if (!batch.system->RecordReflectionTrees(commandBuffer, state, layouts, sets,
+					*m_State->m_CaptureTreeShader, *m_State->m_CaptureTreeBillboardShader,
+					batch.bounds, cameraData.viewProjection, &probe.capturePosition, device.GetFrameResourceSlot()))
+				{
+					commandBuffer.EndRenderPass();
+					commandBuffer.ResetCommandBuffer(false);
+					return false;
+				}
+			}
+		}
 		commandBuffer.EndRenderPass();
 		if (!commandBuffer.EndCommandBufferRecord()) { commandBuffer.ResetCommandBuffer(false); return false; }
 		const bool submitted = VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), device.GetLogicDevice(),
@@ -1241,27 +1176,28 @@ namespace VansGraphics
 		return submitted;
 	}
 
-	bool VansReflectionProbeSystem::SaveProbeCacheGPU(VansVKDevice& device, VansVKCommandBuffer& commandBuffer,
-        const VansReflectionProbeDesc& probe, size_t probeIndex)
+    bool VansReflectionProbeSystem::ReadbackBakedProbe(VansVKDevice& device, VansVKCommandBuffer& commandBuffer,
+        size_t probeIndex, std::string& dds, std::string& error)
     {
-        if (!GetProbeTexture(probeIndex) || probeIndex >= m_State->config.m_Probes.size()) return false;
-        auto& image = GetProbeTexture(probeIndex)->GetImage();
-        VansReflectionProbeCacheData data; data.resolution = image.GetImageDimension().width;
-        std::vector<VansReflectionProbeCacheSurface> surfaces; uint64_t bytes = 0; std::string error;
+        if (!m_State->m_CaptureTexture || probeIndex >= m_State->config.m_Probes.size()) return false;
+        auto& image = m_State->m_CaptureTexture->GetImage();
+        VansReflectionProbeCacheData data; data.resolution = GetProbeResolution(probeIndex);
+        const uint32_t baseMip = m_State->m_CaptureMipCount - GetProbeMipCount(probeIndex);
+        std::vector<VansReflectionProbeCacheSurface> surfaces; uint64_t bytes = 0;
         if (image.GetImageCreateInfo().format != VK_FORMAT_R16G16B16A16_SFLOAT ||
             !VansReflectionProbeCache::Describe(data.resolution, surfaces, bytes, data.mipCount, error) ||
-            data.mipCount != image.GetImageCreateInfo().mipLevels) return false;
+            data.mipCount + baseMip != image.GetImageCreateInfo().mipLevels) return false;
         VansVKBuffer readback;
         if (!readback.CreatVulkanBuffer(device.GetLogicDevice(), bytes, VK_FORMAT_R16_UINT,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return false;
         struct Cleanup { VansVKBuffer& buffer; VkDevice device; ~Cleanup() { buffer.DestroyVulkanBuffer(device); } } cleanup{readback, device.GetLogicDevice()};
         if (!readback.PersistentMap() || !commandBuffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)) return false;
+        if (!RecordPrefilterCapture(commandBuffer, baseMip)) { commandBuffer.ResetCommandBuffer(false); return false; }
         std::vector<VkBufferImageCopy> regions;
         for (const auto& surface : surfaces)
         {
             VkBufferImageCopy copy{}; copy.bufferOffset = surface.offset;
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, surface.mip,
-                m_State->m_BakeResults[probeIndex].arrayLayer * 6u + surface.face, 1u};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, baseMip + surface.mip, surface.face, 1u};
             copy.imageExtent = {surface.size, surface.size, 1u}; regions.push_back(copy);
         }
         VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -1270,7 +1206,7 @@ namespace VansGraphics
         toTransfer.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         toTransfer.srcQueueFamilyIndex = toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toTransfer.image = image.GetImage();
-        toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, data.mipCount, m_State->m_BakeResults[probeIndex].arrayLayer * 6u, 6u};
+        toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, baseMip, data.mipCount, 0u, 6u};
         commandBuffer.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {}, {}, {toTransfer});
         VansVKMemoryManager::CopyImageToBuffer(commandBuffer, image, readback, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, regions);
         auto toRead = toTransfer;
@@ -1288,74 +1224,210 @@ namespace VansGraphics
         readback.InvalidateMappedRange(0, bytes);
         const auto* source = static_cast<const uint8_t*>(readback.GetMappedPtr());
         data.texels.assign(source, source + bytes);
-        const fs::path base = probe.cachePath.empty() ? fs::path(m_State->config.m_ScenePath).parent_path()/"ReflectionProbes"/probe.name : fs::path(probe.cachePath);
-        // 先撤销有效标记，避免数据文件替换后中断仍沿用旧天空指纹。
-        std::error_code markerError;
-        fs::remove(base / "sky-lighting.key", markerError);
-        if (markerError) return false;
-        const bool saved = VansReflectionProbeCache::Save(base / VansReflectionProbeCache::FileName, data, error);
-        if (!saved) VANS_LOG_ERROR("[ReflectionProbe] Complete mip cache save failed: " << error);
-        if (!saved) return false;
-        std::ofstream sourceKeyFile(base / "sky-lighting.key", std::ios::trunc);
-        sourceKeyFile << m_State->skyLightingSourceKey << '\n';
-        sourceKeyFile.close();
-        return bool(sourceKeyFile);
+        return VansReflectionProbeCache::Encode(data, dds, error);
     }
 
-	void VansReflectionProbeSystem::ProcessBakeQueue(VansScene& scene, VansVKDevice& device,
-		VansVKCommandBuffer& commandBuffer)
-	{
-		if (!HasCaptureWork()) return;
-		VANS_PROFILE_SCOPE("ReflectionProbe::CaptureQueue", Vans::ProfileCategory::CommandRecord);
-		if (m_State->m_ActiveBakeIndex == size_t(-1)) { m_State->m_ActiveBakeIndex = m_State->m_BakeQueue.front().probeIndex; m_State->m_ActiveBakeFace = 0; }
-		if (m_State->m_ActiveBakeIndex >= m_State->config.m_Probes.size()) { m_State->m_BakeQueue.erase(m_State->m_BakeQueue.begin()); m_State->m_ActiveBakeIndex = size_t(-1); return; }
-		auto& probe = m_State->config.m_Probes[m_State->m_ActiveBakeIndex]; auto& result = m_State->m_BakeResults[m_State->m_ActiveBakeIndex];
-		result.status = "Capturing face " + std::to_string(m_State->m_ActiveBakeFace + 1) + "/6";
-		if (!CaptureFaceGPU(scene, device, commandBuffer, probe, m_State->m_ActiveBakeIndex, m_State->m_ActiveBakeFace))
-		{
-			MarkBakeComplete(m_State->m_ActiveBakeIndex, false, "Capture failed"); m_State->m_BakeQueue.erase(m_State->m_BakeQueue.begin()); m_State->m_ActiveBakeIndex = size_t(-1); return;
-		}
-		++m_State->m_ActiveBakeFace;
-		if (m_State->m_ActiveBakeFace >= 6)
-		{
-			const bool published = PublishCapture(device, commandBuffer, uint32_t(m_State->m_ActiveBakeIndex));
-			const bool persist = m_State->m_BakeQueue.front().persistCache;
-			const bool saved = published && persist && SaveProbeCacheGPU(device, commandBuffer, probe, m_State->m_ActiveBakeIndex);
-			if (saved)
-			{
-				if (probe.cachePath.empty())
-					probe.cachePath = (fs::path(m_State->config.m_ScenePath).parent_path()/"ReflectionProbes"/probe.name).string();
-				result.cachePath = probe.cachePath;
-				if (m_State->m_ActiveBakeIndex < m_State->config.m_ProbeOrigins.size()) m_State->config.m_Layout.UpdateCachePath(m_State->config.m_ProbeOrigins[m_State->m_ActiveBakeIndex], probe.cachePath);
-			}
-			const char* status = !published ? "Capture filtering or publication failed" : !persist ? "GPU capture ready" :
-				(saved ? "GPU captured, GGX prefiltered and cached" : "GPU captured and prefiltered; cache readback failed");
-			MarkBakeComplete(m_State->m_ActiveBakeIndex, published, status);
-			m_State->m_BakeQueue.erase(m_State->m_BakeQueue.begin()); m_State->m_ActiveBakeIndex = size_t(-1); m_State->m_ActiveBakeFace = 0;
-			if (m_State->m_BakeQueue.empty() && probe.type == ReflectionProbeType::Baked)
-			{
-				uint32_t ready = 0, total = 0;
-				for (size_t i = 0; i < m_State->config.m_Probes.size(); ++i)
-					if (m_State->config.m_Probes[i].enabled && m_State->config.m_Probes[i].type != ReflectionProbeType::Sky)
-					{ ++total; if (i < m_State->m_BakeResults.size() && m_State->m_BakeResults[i].valid) ++ready; }
-				VANS_LOG("[ReflectionProbe] Bake queue finished: ready=" << ready << "/" << total);
-			}
-		}
-	}
+    bool VansReflectionProbeSystem::BakePartitions(VansScene& scene, VansVKDevice& device,
+        VansVKCommandBuffer& command, std::optional<size_t> selection, const std::vector<uint32_t>& lightSlots)
+    {
+        if (scene.GetLoadMode() != VansSceneLoadMode::Editor || m_PackagedContentMount ||
+            !m_State->m_Streaming || m_State->config.m_ProjectRoot.empty())
+            return false;
+        auto& config = m_State->config;
+        if (selection && *selection >= config.m_Probes.size()) return false;
+        if (device.GetCurrentRenderSceneSnapshot().sceneEpoch != scene.GetRenderSceneEpoch())
+        {
+            m_State->m_PlacementError = "Reflection bake requires a prepared render snapshot for the current scene";
+            PublishEditorSnapshot();
+            return false;
+        }
 
-	void VansReflectionProbeSystem::BakeQueuedProbesNow(VansScene& scene, VansVKDevice& device,
-		VansVKCommandBuffer& commandBuffer)
-	{
-		if (m_State->m_SpecularPages.empty()) return;
-		while (!m_State->m_BakeQueue.empty())
-			ProcessBakeQueue(scene, device, commandBuffer);
-	}
+        uint32_t captureMask = 0;
+        for (const auto& probe : config.m_Probes)
+            if (probe.CanSample() && (!selection || probe.partitionId == config.m_Probes[*selection].partitionId))
+                captureMask |= probe.cullingMask;
+        auto nodes = scene.CollectReflectionBakeMeshes(device);
+        nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [captureMask](const VansRenderNode* node) {
+            return (captureMask & uint32_t(node->GetNodeType())) == 0;
+        }), nodes.end());
+        std::vector<VansRenderBoundsIndex::Entry> meshEntries;
+        meshEntries.reserve(nodes.size());
+        for (uint32_t index = 0; index < nodes.size(); ++index)
+        {
+            const auto& node = *nodes[index];
+            const auto& mesh = *node.m_Mesh;
+            const auto bounds = MakeRenderBoundsFromLocalAABB(
+                mesh.GetLocalBoundsMin(), mesh.GetLocalBoundsMax(), node.m_ModelData.ModelMatrix);
+            meshEntries.push_back({index, bounds, mesh.HasLocalBounds(), uint32_t(node.GetNodeType())});
+        }
+        VansRenderBoundsIndex meshBounds;
+        meshBounds.Build(std::move(meshEntries));
+        const auto* vegetation = (captureMask & VEGETATION_NODE) ? scene.GetReflectionBakeVegetation() : nullptr;
+        const auto treeBatches = vegetation ? vegetation->BuildReflectionTreeBatches() : std::vector<VansReflectionTreeBatch>{};
+        VansReflectionProbeTerrainDecals terrainDecals(device);
+        VansReflectionProbeGrassCapture grass(device, vegetation);
+        const auto* terrain = (captureMask & TERRAIN_NODE) ? scene.GetReflectionBakeTerrain() : nullptr;
+        if (terrain && !terrainDecals.Initialize(scene, terrain->GetTerrainSize(), (captureMask & DECAL_NODE) != 0))
+        {
+            m_State->m_PlacementError = "Reflection capture could not prepare projected terrain decals";
+            PublishEditorSnapshot();
+            return false;
+        }
+        VansReflectionProbeLightCapture lights(device);
+        const auto releaseWorkspace = [](VansReflectionProbeSystem* self) { self->DestroyCaptureWorkspace(); };
+        const std::unique_ptr<VansReflectionProbeSystem, decltype(releaseWorkspace)> workspace(this, releaseWorkspace);
+        // 单个工作 cubemap，低分辨率捕获使用匹配的 mip。仅显式 Bake 创建。
+        m_State->m_CaptureTexture = std::make_unique<VansTexture>();
+        if (!m_State->m_CaptureTexture->InitCubeTextureArray(command, m_State->m_CaptureResolution,
+            m_State->m_CaptureResolution, 1, 4, true, HDR_PRES_16) ||
+            !CreatePrefilterResources(device) || !lights.Initialize(nodes, lightSlots) || !EnsureCaptureResources(scene, device, lights))
+        {
+            m_State->m_PlacementError = "Reflection capture resources are unavailable";
+            return false;
+        }
+        NameProbeResource(device.GetLogicDevice(), VK_OBJECT_TYPE_IMAGE,
+            reinterpret_cast<uint64_t>(m_State->m_CaptureTexture->GetImage().GetImage()), "ReflectionProbe.CaptureWorkspace");
 
-	uint32_t VansReflectionProbeSystem::GetBakeFaceBudget() const
-	{
-		const size_t index = m_State->m_ActiveBakeIndex != size_t(-1) ? m_State->m_ActiveBakeIndex : (m_State->m_BakeQueue.empty() ? size_t(-1) : m_State->m_BakeQueue.front().probeIndex);
-		if (index >= m_State->config.m_Probes.size() || m_State->config.m_Probes[index].type != ReflectionProbeType::Realtime) return 1u;
-		return std::clamp(m_State->config.m_Probes[index].realtimeFacesPerFrame, 1u, 6u);
-	}
+        auto& ies = scene.GetIESProfileManager()->GetIESProfileTexture();
+        const VansGIOffscreenLightInputs giLights{lights.DepthDescriptor(), lights.PunctualDepthDescriptor(),
+            {ies.GetSampler(), scene.GetIESProfileManager()->GetIESProfileArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            lights.LightDescriptor(), lights.PunctualLightDescriptor()};
+        std::string error;
+        bool committed = false;
+        for (const auto& partition : config.m_Partitions)
+        {
+            if (!partition.enabled || (selection && config.m_Probes[*selection].partitionId != partition.id)) continue;
+            VansReflectionProbePartitionManifest manifest;
+            manifest.sceneGuid = config.m_SceneGuid;
+            manifest.partitionGuid = partition.id;
+            std::vector<size_t> indices;
+            VansRenderAABB captureBounds;
+            VansRenderAABB influenceBounds;
+            uint32_t partitionMask = 0;
+            for (size_t i = 0; i < config.m_Probes.size(); ++i)
+            {
+                const auto& probe = config.m_Probes[i];
+                if (!probe.CanSample() || probe.partitionId != partition.id) continue;
+                std::vector<VansReflectionProbeCacheSurface> surfaces;
+                uint64_t bytes = 0;
+                uint32_t mipCount = 0;
+                if (!VansReflectionProbeCache::Describe(probe.resolution, surfaces, bytes, mipCount, error) ||
+                    mipCount != probe.mipCount)
+                {
+                    m_State->m_PlacementError = "Invalid bake mip chain for " + probe.name;
+                    return false;
+                }
+                manifest.probes.push_back({probe.id, ToArray(probe.capturePosition), probe.nearPlane, probe.farPlane,
+                    probe.cullingMask, probe.resolution, mipCount, 128u, bytes + VansReflectionProbeCache::HeaderBytes, {}});
+                indices.push_back(i);
+                const glm::vec3 captureRadius(probe.farPlane);
+                captureBounds.min = glm::min(captureBounds.min, probe.capturePosition - captureRadius);
+                captureBounds.max = glm::max(captureBounds.max, probe.capturePosition + captureRadius);
+                const glm::vec3 influenceRadius(probe.radius);
+                influenceBounds.min = glm::min(influenceBounds.min, probe.shape == ReflectionProbeShape::Box ?
+                    probe.boxMin : probe.position - influenceRadius);
+                influenceBounds.max = glm::max(influenceBounds.max, probe.shape == ReflectionProbeShape::Box ?
+                    probe.boxMax : probe.position + influenceRadius);
+                partitionMask |= probe.cullingMask;
+            }
+            if (indices.empty()) continue;
+            VansReflectionProbeBakeStorage disk;
+            if (!disk.Prepare(config.m_ProjectRoot, std::move(manifest), error))
+            {
+                m_State->m_PlacementError = error;
+                return false;
+            }
+            VansGIOffscreenBake gi(device);
+            const auto prepareGILights = [&](const VansRenderAABB& receivers, const VansRenderAABB& detail) {
+                return lights.Render(scene, command, receivers, detail, partitionMask, treeBatches);
+            };
+            const auto giDescriptors = gi.Prepare(scene, command, nodes, partitionMask,
+                captureBounds, influenceBounds, giLights, prepareGILights, error) ? gi.Descriptors() : std::nullopt;
+            if (!giDescriptors)
+            {
+                m_State->m_PlacementError = error.empty() ? "Reflection GI descriptors are unavailable" : error;
+                PublishEditorSnapshot();
+                VANS_LOG_ERROR("[ReflectionProbe] " << partition.name << ": " << m_State->m_PlacementError);
+                return false;
+            }
+            auto* descriptors = VansVKDescriptorManager::GetInstance();
+            const auto set = m_State->m_CaptureDescriptorSet;
+            descriptors->BeginDescriptorUpdate();
+            descriptors->WriteImageDescriptor(set, 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->irradiance);
+            descriptors->WriteImageDescriptor(set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->visibility);
+            descriptors->WriteBufferDescriptor(set, 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState);
+            descriptors->WriteBufferDescriptor(set, 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {giDescriptors->layout});
+            descriptors->CommitDescriptorUpdates();
+
+            auto& stream = *m_State->m_Streaming;
+            if (!stream.PauseForBake(partition.id, m_State->m_BakeResults))
+            {
+                m_State->m_PlacementError = "Reflection readers did not drain before bake";
+                PublishEditorSnapshot();
+                return false;
+            }
+            const bool deleted = disk.DeletePrevious(error);
+            stream.ResumeAfterBake(partition.id, disk.DeletionCommitted(), config.m_Probes, m_State->m_BakeResults);
+            if (disk.DeletionCommitted())
+            {
+                for (size_t index : indices)
+                {
+                    auto& status = m_State->m_BakeResults[index];
+                    status.valid = false;
+                    status.status = "Baking partition";
+                }
+                RefreshMetadata();
+                UpdateGlobalDescriptors(m_State->m_GlobalDescriptorSets);
+            }
+            bool success = deleted;
+            for (size_t index : indices)
+            {
+                if (!success) break;
+                const auto& probe = config.m_Probes[index];
+                if (!lights.Render(scene, command, probe, treeBatches))
+                {
+                    error = "Static light shadow capture failed: " + probe.name;
+                    success = false;
+                    break;
+                }
+                for (uint32_t face = 0; face < 6; ++face)
+                {
+                    if (!CaptureFaceGPU(scene, device, command, probe, index, face, nodes, meshBounds, treeBatches,
+                        terrainDecals, grass))
+                    {
+                        error = "Capture failed: " + probe.name + " face " + std::to_string(face);
+                        success = false;
+                        break;
+                    }
+                }
+                if (!success) break;
+                std::string dds;
+                success = ReadbackBakedProbe(device, command, index, dds, error) && disk.StageCube(probe.id, dds, error);
+                if (!success && error.empty()) error = "Filtering or readback failed: " + probe.name;
+            }
+            if (success) success = disk.Commit(error);
+            if (!success)
+            {
+                if (disk.DeletionCommitted())
+                    for (size_t index : indices) m_State->m_BakeResults[index].status = error;
+                m_State->m_PlacementError = error;
+                PublishEditorSnapshot();
+                VANS_LOG_ERROR("[ReflectionProbe] Partition bake failed: " << partition.name << " " << error);
+                return false;
+            }
+            for (size_t index : indices)
+            {
+                auto& status = m_State->m_BakeResults[index];
+                status.valid = false;
+                status.status = "Baked / Cold";
+                status.cachePath = (disk.Target() /
+                    Vans::VansDerivedArtifactLayout::ReflectionProbeCubeName(config.m_Probes[index].id)).u8string();
+            }
+            PublishEditorSnapshot();
+            committed = true;
+            VANS_LOG("[ReflectionProbe] Partition disk committed: " << partition.name << " probes=" << indices.size());
+        }
+        m_State->m_PlacementError = committed ? "" : "No enabled reflection probes in the requested partitions";
+        return committed;
+    }
 }
-

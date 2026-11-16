@@ -293,6 +293,11 @@ namespace VansGraphics
 		// ─── 核心更新（每帧调用）──────────────────────────────────────
 		void Update(float deltaTime, const Skeleton& skeleton);
 		void PrepareFrame(float deltaTime, const Skeleton& skeleton);
+		bool CanEvaluateLocalPoseInWorker() const
+		{
+			return !IsRootMotionEnabled() && !m_ProceduralRuntime && !m_MotionMatching &&
+				!m_IncomingMotionMatching && !m_CharacterTrajectory;
+		}
 		// Returns false when the active set uses the ordinary pose/root preparation path.
 		bool PrepareIndependentCharacterMotion(float deltaTime, const Skeleton& skeleton);
 		bool GatherPreparedWorldQueries(const Skeleton& skeleton);
@@ -554,6 +559,9 @@ namespace VansGraphics
 		                            const Skeleton& skeleton);
 		void BuildFinalMatrices(const std::vector<glm::mat4>& globalTransforms,
 		                        const Skeleton& skeleton);
+		bool BuildFinalMatricesFromLocal(const std::vector<glm::mat4>& localTransforms,
+		                                 const Skeleton& skeleton, std::string& error);
+		void PublishFinalBoneMatrices(const Skeleton& skeleton);
 		void RefreshExternalMotionState();
 		void PublishMotionMatchingContacts();
 		bool PrepareLayerStack(float deltaTime, const Skeleton& skeleton);

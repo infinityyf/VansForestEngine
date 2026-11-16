@@ -180,7 +180,7 @@ namespace Vans::EditorAPI
 		std::vector<FramePreviewTextureCache> frameImageCaches;
 		std::vector<LayerPreviewCache> layerCaches;
 		SinglePreviewCache viewportCache;
-		SinglePreviewCache reflectionProbeCache;
+		std::shared_ptr<VansGraphics::IVansRenderFrameTextureBinding> reflectionProbeBinding;
 
 	private:
 		struct Registration

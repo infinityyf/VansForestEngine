@@ -2,262 +2,222 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
-#include "../Common/SSRResolution.h"
-
+#include "../Common/SSRRay.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout( set = 1, binding = 0 ) uniform sampler2D inputColor;
-layout( set = 1, binding = 1 ) uniform sampler2D inputPosition;
-layout( set = 1, binding = 2, rgba32f ) uniform image2D aaResultA;
-layout( set = 1, binding = 3, rgba32f ) uniform image2D aaResultB;
-layout( set = 1, binding = 4, rgba32f ) uniform image2D aaResult;
+layout(set = 1, binding = 0) uniform sampler2D inputColor;
+layout(set = 1, binding = 1) uniform sampler2D inputPosition;
+layout(set = 1, binding = 2, rgba32f) uniform image2D aaResultA;
+layout(set = 1, binding = 3, rgba32f) uniform image2D aaResultB;
+layout(set = 1, binding = 4, rgba32f) writeonly uniform image2D aaResult;
+layout(set = 1, binding = 5) uniform sampler2D inputMotionVector;
 layout(set = 1, binding = 6) uniform sampler2D inputNormal;
 layout(set = 1, binding = 7) uniform sampler2D inputRoughness;
-layout( set = 1, binding = 5 ) uniform sampler2D inputMotionVector;  // Screen-space motion vectors from GBuffer + sky overlay.
+layout(set = 1, binding = 8, r32ui) uniform uimage2D surfaceA;
+layout(set = 1, binding = 9, r32ui) uniform uimage2D surfaceB;
+layout(set = 1, binding = 10) uniform sampler2D inputHitDistance;
 
-ivec2 SSRCurrentSource(ivec2 tracePixel, ivec2 fullSize)
+vec2 SignNotZero(vec2 v)
 {
-    return VansSSRSourcePixel(tracePixel, fullSize, uint(FrameIndex));
+    return mix(vec2(-1.0), vec2(1.0), greaterThanEqual(v, vec2(0.0)));
 }
 
-bool SSRCompatibleSurface(sampler2D positions, ivec2 sourcePixel,
-    float centerDepth, vec3 centerNormal, float centerRoughness,
-    out float depthDifference, out float normalSimilarity)
+uint PackSurface(float depth, vec3 normal, float roughness)
 {
-    float sourceDepth = texelFetch(positions, sourcePixel, 0).w;
-    vec3 sourceNormal = texelFetch(inputNormal, sourcePixel, 0).xyz;
-    float sourceRoughness = texelFetch(inputRoughness, sourcePixel, 0).a;
-    depthDifference = abs(centerDepth - sourceDepth);
-    normalSimilarity = 0.0;
-    if (centerDepth <= 0.0 || sourceDepth <= 0.0 ||
-        isnan(sourceDepth) || isinf(sourceDepth) || length(sourceNormal) < 0.5)
+    // 深度保留指数和高位尾数，低 16 位保存 oct 法线与粗糙度。
+    vec3 n = normal / (abs(normal.x) + abs(normal.y) + abs(normal.z));
+    vec2 oct = n.xy;
+    if (n.z < 0.0)
+        oct = (1.0 - abs(oct.yx)) * SignNotZero(oct);
+    uvec2 packedNormal = uvec2(round((oct * 0.5 + 0.5) * 31.0));
+    uint packedRoughness = uint(round(roughness * 63.0));
+    uint packedDepth = (floatBitsToUint(depth) + 0x8000u) & 0xffff0000u;
+    return packedDepth | packedNormal.x | (packedNormal.y << 5u) | (packedRoughness << 10u);
+}
+
+bool MatchHistory(uint surface, float depth, vec3 normal, float roughness)
+{
+    float previousDepth = uintBitsToFloat(surface & 0xffff0000u);
+    if (!(previousDepth > 0.0 && abs(previousDepth - depth) <= max(depth * 0.025, 0.06)))
         return false;
-    normalSimilarity = dot(centerNormal, normalize(sourceNormal));
-    return normalSimilarity >= mix(0.985, 0.94, centerRoughness) &&
-        depthDifference <= max(centerDepth * mix(0.02, 0.04, centerRoughness), 0.08) &&
-        abs(centerRoughness - sourceRoughness) <= 0.15;
+    float previousRoughness = float((surface >> 10u) & 63u) / 63.0;
+    if (abs(previousRoughness - roughness) > 0.055)
+        return false;
+    vec2 oct = vec2(surface & 31u, (surface >> 5u) & 31u) * (2.0 / 31.0) - 1.0;
+    vec3 previousNormal = vec3(oct, 1.0 - abs(oct.x) - abs(oct.y));
+    if (previousNormal.z < 0.0)
+        previousNormal.xy = (1.0 - abs(oct.yx)) * SignNotZero(oct);
+    return dot(normal, normalize(previousNormal)) >= 0.94;
 }
 
-// Only SSR's intermediate color is coarse. Geometry, motion and both histories
-// retain their original pixel grid. Missing/incompatible samples keep IBL fallback.
-vec4 SSRCurrentAtFullPixel(sampler2D currentColor, sampler2D positions,
-    ivec2 fullPixel, ivec2 fullSize)
+vec4 CurrentReflection(ivec2 pixel, ivec2 size, vec4 position, vec3 normal, float roughness,
+    out vec3 mean, out vec3 deviation)
 {
-    float depth = texelFetch(positions, fullPixel, 0).w;
-    vec3 normal = texelFetch(inputNormal, fullPixel, 0).xyz;
-    float roughness = texelFetch(inputRoughness, fullPixel, 0).a;
-    if (depth <= 0.0 || isnan(depth) || isinf(depth) || length(normal) < 0.5)
-        return vec4(0.0);
-    normal = normalize(normal);
-    uint frame = uint(FrameIndex);
-    ivec2 phase = ivec2(int(frame & 1u), int((frame >> 1u) & 1u));
-    phase %= int(VANS_SSR_DOWNSAMPLE_FACTOR);
-    vec2 gridPosition = (vec2(fullPixel) - vec2(phase)) / float(VANS_SSR_DOWNSAMPLE_FACTOR);
-    ivec2 base = ivec2(floor(gridPosition));
-    vec2 fraction = fract(gridPosition);
-    ivec2 traceSize = ivec2(VansSSRTraceExtent(uint(fullSize.x)), VansSSRTraceExtent(uint(fullSize.y)));
-    vec3 color = vec3(0.0);
-    float validWeight = 0.0, availableWeight = 0.0;
+    vec4 center = texelFetch(inputColor, pixel, 0);
+    mean = center.rgb;
+    deviation = vec3(0.0);
+    if (roughness < SSR_MIRROR_ROUGHNESS)
+        return center;
+
+    float centerDistance = texelFetch(inputHitDistance, pixel, 0).r;
+    vec4 sum = vec4(0.0);
+    vec3 firstMoment = vec3(0.0);
+    vec3 secondMoment = vec3(0.0);
+    float weights = 0.0;
+    float footprint = max(position.w * 2.0 / (ProjectionMatrix[1][1] * ScreenParams.y), 1e-3);
+    float filterWidth = smoothstep(SSR_MIRROR_ROUGHNESS, 0.5, roughness);
+    int radius = roughness >= 0.35 ? 4 : 2;
+
+    // 同一表面的全分辨率信号用于空间去噪与历史方差裁剪。
+    // 亮度积和覆盖率采用同一个核，避免单个亮命中在重建时扩大能量。
+    for (int y = -radius; y <= radius; ++y)
+    for (int x = -radius; x <= radius; ++x)
+    {
+        ivec2 samplePixel = pixel + ivec2(x,y);
+        if (any(lessThan(samplePixel, ivec2(0))) || any(greaterThanEqual(samplePixel, size)))
+            continue;
+        vec4 surface = texelFetch(inputPosition, samplePixel, 0);
+        vec3 sampleNormal = texelFetch(inputNormal, samplePixel, 0).xyz;
+        float sampleRoughness = texelFetch(inputRoughness, samplePixel, 0).a;
+        float roughnessDelta = abs(sampleRoughness - roughness);
+        float similarity = dot(normal, sampleNormal);
+        float planeDistance = abs(dot(surface.xyz - position.xyz, normal));
+        float depthDistance = abs(surface.w - position.w);
+        if (!(surface.w > 0.0 && similarity > 0.96 &&
+              planeDistance <= max(footprint * 1.5, 0.02) &&
+              depthDistance <= max(position.w * 0.055, footprint * 3.0) &&
+              sampleRoughness >= SSR_MIRROR_ROUGHNESS && roughnessDelta < 0.065))
+            continue;
+
+        float spatialFalloff = mix(0.85, 0.11, filterWidth);
+        float weight = exp(-spatialFalloff * float(x*x + y*y)) *
+            pow(min(similarity, 1.0), 16.0) * (1.0 - roughnessDelta / 0.065);
+        float distance = texelFetch(inputHitDistance, samplePixel, 0).r;
+        if (centerDistance > 0.0 && distance > 0.0)
+        {
+            // 遮挡物和背景反射层不应在有可靠命中时相互模糊。
+            float difference = abs(centerDistance - distance) / max(min(centerDistance, distance), 0.5);
+            weight *= 1.0 - smoothstep(0.1, mix(0.28, 0.65, roughness), difference);
+        }
+        vec4 value = texelFetch(inputColor, samplePixel, 0);
+        sum += weight * value;
+        firstMoment += weight * value.rgb;
+        secondMoment += weight * value.rgb * value.rgb;
+        weights += weight;
+    }
+
+    if (!(weights > 0.0))
+        return center;
+    mean = firstMoment / weights;
+    deviation = sqrt(max(secondMoment / weights - mean * mean, vec3(0.0)));
+    vec4 filtered = sum / weights;
+    float noise = Luminance(deviation);
+    float filterWeight = mix(mix(0.45, 0.88, filterWidth), 0.98, smoothstep(0.015, 0.16, noise));
+    return mix(center, filtered, filterWeight);
+}
+
+vec4 ReprojectHistory(ivec2 fullSize, bool evenFrame, vec2 uv, float depth, vec3 normal, float roughness)
+{
+    vec2 historyPixel = uv * ScreenParams.xy - 0.5;
+    ivec2 base = ivec2(floor(historyPixel));
+    vec2 fraction = fract(historyPixel);
+    vec4 sum = vec4(0.0);
+    // Bilinear 各 tap 先验上一帧的真实表面，再混合辐亮度和覆盖率。
     for (int y = 0; y < 2; ++y)
     for (int x = 0; x < 2; ++x)
     {
-        float spatialWeight = (x == 0 ? 1.0 - fraction.x : fraction.x) *
-                              (y == 0 ? 1.0 - fraction.y : fraction.y);
-        ivec2 samplePixel = base + ivec2(x, y);
-        if (spatialWeight <= 0.0 || any(lessThan(samplePixel, ivec2(0))) ||
-            any(greaterThanEqual(samplePixel, traceSize))) continue;
-        float difference, similarity;
-        if (!SSRCompatibleSurface(positions, SSRCurrentSource(samplePixel, fullSize),
-            depth, normal, roughness, difference, similarity)) continue;
-        float weight = spatialWeight * exp(-difference / max(depth * 0.015, 0.03)) *
-            pow(max(similarity, 0.0), mix(64.0, 12.0, roughness));
-        vec4 sampleColor = texelFetch(currentColor, samplePixel, 0);
-        float confidence = clamp(sampleColor.a, 0.0, 1.0);
-        availableWeight += weight;
-        validWeight += weight * confidence;
-        color += sampleColor.rgb * (weight * confidence);
-    }
-    if (validWeight <= 1e-6 || availableWeight <= 1e-6) return vec4(0.0);
-    return vec4(color / validWeight, clamp(validWeight / availableWeight, 0.0, 1.0));
-}
-
-// Sample the unified GBuffer/sky motion-vector target.
-// Returns vec2 velocity in UV-space (current - previous).
-vec2 GetVelocity(vec2 uv)
-{
-    return texture(inputMotionVector, uv).xy;
-}
-
-void ResolverAABB(sampler2D currColor, sampler2D positionTexture, float AABBScale, ivec2 pixelCoord, ivec2 screenSize, inout float Variance, inout vec4 MinColor, inout vec4 MaxColor, inout vec4 FilterColor)
-{
-    const ivec2 SampleOffset[9] = ivec2[](
-        ivec2(-1, -1),
-        ivec2( 0, -1),
-        ivec2( 1, -1),
-        ivec2(-1,  0),
-        ivec2( 0,  0),
-        ivec2( 1,  0),
-        ivec2(-1,  1),
-        ivec2( 0,  1),
-        ivec2( 1,  1)
-    );
-    vec4 SampleColors[9];
-    float centerDepth = texelFetch(positionTexture, pixelCoord, 0).w;
-    vec3 centerNormal = texelFetch(inputNormal, pixelCoord, 0).xyz;
-    if (length(centerNormal) >= 0.5) centerNormal = normalize(centerNormal);
-    float centerRoughness = texelFetch(inputRoughness, pixelCoord, 0).a;
-    ivec2 currentSize = ivec2(VansSSRTraceExtent(uint(screenSize.x)), VansSSRTraceExtent(uint(screenSize.y)));
-    ivec2 currentPixel = pixelCoord / int(VANS_SSR_DOWNSAMPLE_FACTOR);
-    int validSampleCount = 0;
-
-    for(uint i = 0; i < 9; i++)
-    {
-        ivec2 sampleCoord = currentPixel + SampleOffset[i];
-        bool validCoord = all(greaterThanEqual(sampleCoord, ivec2(0))) && all(lessThan(sampleCoord, currentSize));
-        SampleColors[i] = vec4(0.0);
-        if (!validCoord)
+        ivec2 samplePixel = base + ivec2(x,y);
+        if (any(lessThan(samplePixel, ivec2(0))) || any(greaterThanEqual(samplePixel, fullSize)))
             continue;
-
-        float depthDifference, normalSimilarity;
-        if (!SSRCompatibleSurface(positionTexture, SSRCurrentSource(sampleCoord, screenSize),
-            centerDepth, centerNormal, centerRoughness, depthDifference, normalSimilarity)) continue;
-
-        // 使用 texelFetch，避免 texture() 双线性采样在墙/地交界处直接混入相邻表面 SSR。
-        SampleColors[i] = texelFetch(currColor, sampleCoord, 0);
-        if (SampleColors[i].a <= 0.001)
+        vec2 bilinear = 1.0 - abs(vec2(x,y) - fraction);
+        float weight = bilinear.x * bilinear.y;
+        if (weight == 0.0)
             continue;
-
-        // Tonemap before computing neighborhood statistics — suppresses HDR
-        // fireflies that would otherwise widen the AABB and leak ghost-noise.
-        SampleColors[i].rgb = KarisTonemap(SampleColors[i].rgb);
-        validSampleCount++;
+        uint surface = evenFrame ? imageLoad(surfaceA, samplePixel).r : imageLoad(surfaceB, samplePixel).r;
+        if (!MatchHistory(surface, depth, normal, roughness))
+            continue;
+        vec4 history = evenFrame ? imageLoad(aaResultA, samplePixel) : imageLoad(aaResultB, samplePixel);
+        sum += weight * history;
     }
-
-    vec4 centerColor = SSRCurrentAtFullPixel(currColor, positionTexture, pixelCoord, screenSize);
-    centerColor.rgb = KarisTonemap(centerColor.rgb);
-    if (validSampleCount == 0)
-    {
-        MinColor = centerColor;
-        MaxColor = centerColor;
-        FilterColor = centerColor;
-        Variance = 1.0 - centerColor.a;
-        return;
-    }
-
-    vec4 m1 = vec4(0.0);
-    vec4 m2 = vec4(0.0);
-    for(uint x = 0; x < 9; x++)
-    {
-        m1 += SampleColors[x];
-        m2 += SampleColors[x] * SampleColors[x];
-    }
-
-    vec4 mean = m1 / float(validSampleCount);
-    vec4 stddev = sqrt(max((m2 / float(validSampleCount)) - pow2(mean), vec4(0.0)));
-
-    MinColor = mean - AABBScale * stddev;
-    MaxColor = mean + AABBScale * stddev;
-
-    FilterColor = centerColor;
-    MinColor = min(MinColor, FilterColor);
-    MaxColor = max(MaxColor, FilterColor);
-
-    float TotalVariance = 0.0;
-    for(uint z = 0; z < 9; z++)
-    {
-        if (SampleColors[z].a > 0.001)
-            TotalVariance += pow2(Luminance(SampleColors[z].xyz) - Luminance(mean.xyz));
-    }
-    // saturate -> clamp in GLSL
-    Variance = clamp((TotalVariance / float(validSampleCount)) * 256.0, 0.0, 1.0);
-    Variance *= FilterColor.a;
+    return sum;
 }
 
-void main() 
+void StoreReflection(ivec2 pixel, bool evenFrame, vec4 value, uint surface)
 {
-    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 screenSize = ivec2(ScreenParams.xy);
-
-    // Early-out for out-of-bounds threads from workgroup rounding
-    if(any(greaterThanEqual(pixelCoord, screenSize)))
-        return;
-
-    vec2 uv = (vec2(pixelCoord) + 0.5) * ScreenParams.zw;
-
-    vec4 positionData = texelFetch(inputPosition, pixelCoord, 0);
-    vec3 position = positionData.xyz;
-    float depth = positionData.w;
-
-	/////Get Reprojection Velocity
-	vec2 Ray_Velocity = GetVelocity(uv);
-
-	/////Get AABB ClipBox
-	float SSR_Variance = 0;
-	vec4 SSR_CurrColor = vec4(0);
-	vec4 SSR_MinColor = vec4(0);
-    vec4 SSR_MaxColor = vec4(0);
-    // 使用深度约束的 AABB，防止墙面/地面等深度断层互相扩张 clamp 区间。
-    ResolverAABB(inputColor, inputPosition, 1.5, pixelCoord, screenSize, SSR_Variance, SSR_MinColor, SSR_MaxColor, SSR_CurrColor);
-
-	/////Clamp TemporalColor
-    // 先判断未 clamp 的 reprojection 是否有效。之前先 clamp 再计算 edgeFade，
-    // 会把屏幕外历史强行拉到边缘像素继续混合，导致相机移动/遮挡边缘残留拖影。
-    vec2 rawPrevUV = uv - Ray_Velocity;
-    bool historyValid = all(greaterThanEqual(rawPrevUV, vec2(0.0))) &&
-                        all(lessThan(rawPrevUV, vec2(1.0)));
-    vec2 prevUV = clamp(rawPrevUV, vec2(0.0), vec2(1.0));
-    ivec2 prevPixel = clamp(ivec2(prevUV * ScreenParams.xy), ivec2(0), screenSize - 1);
-    float prevDepth = texelFetch(inputPosition, prevPixel, 0).w;
-    float prevDepthDiff = abs(depth - prevDepth);
-    bool historyDepthValid = depth > 0.0 && prevDepth > 0.0 && prevDepthDiff < max(depth * 0.03, 0.10);
-
-    int frameIndex = int(FrameIndex) % 2;
-	vec4 SSR_PrevColor = frameIndex == 0 ? imageLoad(aaResultA, prevPixel) : imageLoad(aaResultB, prevPixel);
-
-	// Tonemap history into the same perceptual space as the AABB from ResolverAABB
-	SSR_PrevColor.rgb = KarisTonemap(SSR_PrevColor.rgb);
-
-	// AABB clamp previous color to neighborhood — anti-ghosting
-	SSR_PrevColor = clamp(SSR_PrevColor, SSR_MinColor, SSR_MaxColor);
-
-	/////Disocclusion detection
-    // Velocity-based: large motion → less temporal reuse
-	float velocityLen = length(Ray_Velocity * ScreenParams.xy);
-    float velocityWeight = clamp(1.0 - velocityLen / 16.0, 0.0, 1.0);
-
-    // Screen-edge rejection: 使用 rawPrevUV，越界历史直接无效，不允许 clamp 到边缘复用。
-    float edgeFade = historyValid ? 1.0 : 0.0;
-    edgeFade *= smoothstep(0.0, 0.02, rawPrevUV.x) * smoothstep(1.0, 0.98, rawPrevUV.x);
-    edgeFade *= smoothstep(0.0, 0.02, rawPrevUV.y) * smoothstep(1.0, 0.98, rawPrevUV.y);
-
-    // Invalid geometry / invalid current SSR sample: no temporal reuse.
-    float depthWeight = (depth > 0.0) ? 1.0 : 0.0;
-    float currentValidWeight = (SSR_CurrColor.a > 0.001) ? 1.0 : 0.0;
-
-	// High variance → favor more temporal accumulation to reduce noise
-	// Low variance  → can afford a lower blend to stay responsive
-    float varianceBlend = mix(0.80, 0.92, SSR_Variance);
-
-	// Adaptive temporal blend: base weight scaled by confidence
-    float temporalWeight = varianceBlend * velocityWeight * edgeFade * depthWeight * currentValidWeight * (historyDepthValid ? 1.0 : 0.0);
-    if (FrameIndex < 1.5)
+    if (evenFrame)
     {
-        temporalWeight = 0.0;
-    }
-
-	/////Combine TemporalColor
-	vec4 ReflectionColor = mix(SSR_CurrColor, SSR_PrevColor, temporalWeight);
-	// Inverse-tonemap back to linear HDR after blending in perceptual space
-	ReflectionColor.rgb = KarisInverseTonemap(ReflectionColor.rgb);
-    // Preserve alpha (SSR confidence mask) so the deferred pass can
-    // fall back to the IBL cubemap where SSR has no valid hit.
-    if(frameIndex == 0)
-    {
-        imageStore(aaResultB, pixelCoord, ReflectionColor);
+        imageStore(aaResultB, pixel, value);
+        imageStore(surfaceB, pixel, uvec4(surface));
     }
     else
     {
-        imageStore(aaResultA, pixelCoord, ReflectionColor);
+        imageStore(aaResultA, pixel, value);
+        imageStore(surfaceA, pixel, uvec4(surface));
     }
-    imageStore(aaResult, pixelCoord, ReflectionColor);
+    vec3 color = vec3(0.0);
+    if (value.a > 1e-4)
+        color = KarisInverseTonemap(value.rgb) / value.a;
+    imageStore(aaResult, pixel, vec4(color, value.a));
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 fullSize = ivec2(ScreenParams.xy);
+    if (any(greaterThanEqual(pixel, fullSize)))
+        return;
+
+    bool evenFrame = (uint(FrameIndex) & 1u) == 0u;
+    vec4 position = texelFetch(inputPosition, pixel, 0);
+    vec3 normal = texelFetch(inputNormal, pixel, 0).xyz;
+    float roughness = texelFetch(inputRoughness, pixel, 0).a;
+    if (!(position.w > 0.0) || !(dot(normal, normal) >= 0.25) ||
+        any(isnan(position)) || any(isinf(position)) || any(isinf(normal)) ||
+        !(roughness >= 0.0 && roughness <= 1.0))
+    {
+        StoreReflection(pixel, evenFrame, vec4(0.0), 0u);
+        return;
+    }
+
+    normal = normalize(normal);
+    bool mirror = roughness < SSR_MIRROR_ROUGHNESS;
+    vec3 mean, deviation;
+    vec4 current = CurrentReflection(pixel, fullSize, position, normal, roughness, mean, deviation);
+    vec4 result = current;
+    if (!SSR_CAMERA_HISTORY_RESET && FrameIndex >= 1.0)
+    {
+        vec4 world = vec4(position.xyz, 1.0);
+        vec2 velocity = texelFetch(inputMotionVector, pixel, 0).xy;
+        vec2 prevUV = SSRPreviousUV((vec2(pixel) + 0.5) * ScreenParams.zw, world, velocity);
+        float prevDepth = -(LastViewMatrix * world).z;
+        if (prevDepth > 0.0 && all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0))))
+        {
+            vec4 previous = ReprojectHistory(fullSize, evenFrame, prevUV, prevDepth, normal, roughness);
+            float motion = length(velocity * ScreenParams.xy);
+            float historyWeight = mirror ? 0.64 : mix(0.91, 0.96, smoothstep(0.28, 0.5, roughness));
+            historyWeight *= 1.0 - smoothstep(0.5, 16.0, motion);
+            if (mirror)
+            {
+                // 确定性镜面以当前可见性为准，移动物体或屏幕边界不会留下历史拖影。
+                previous = current.a > 0.0 && previous.a > 1e-4 ?
+                    vec4(clamp(previous.rgb / previous.a,
+                        max(current.rgb / current.a - 0.025, vec3(0.0)),
+                        current.rgb / current.a + 0.025) * current.a, current.a) : current;
+            }
+            else
+            {
+                vec3 extent = 1.65 * deviation + 0.025;
+                previous.rgb = clamp(previous.rgb, max(mean - extent, vec3(0.0)), mean + extent);
+                float roughnessTrust = mix(0.70, 0.91, smoothstep(0.28, 0.5, roughness));
+                historyWeight *= mix(roughnessTrust, 1.0, smoothstep(0.01, 0.13, Luminance(deviation)));
+                if (current.a < 0.01)
+                    historyWeight *= 0.55;
+            }
+            if (previous.a > 1e-4)
+                result = mix(current, previous, historyWeight);
+        }
+    }
+    if (result.a <= 1e-4)
+        result = vec4(0.0);
+    StoreReflection(pixel, evenFrame, result, PackSurface(position.w, normal, roughness));
 }

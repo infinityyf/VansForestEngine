@@ -2,6 +2,7 @@
 
 #include "../EngineCore/RuntimeCore/VansRuntimeLifecycle.h"
 #include "../EngineCore/RuntimeCore/VansRuntimeServices.h"
+#include "../EngineCore/IOCore/VansReadFile.h"
 
 #include <filesystem>
 #include <memory>
@@ -72,7 +73,7 @@ class VansRuntimeHost final
 
 	VansRuntimeServices m_Services;
 	VansRuntimeLifecycleState m_State = VansRuntimeLifecycleState::Stopped;
-	std::filesystem::path m_ContentRoot;
+	VansDirectoryMount m_ContentMount;
 	std::string m_LoadedScene;
 	std::string m_ResourcePlan;
 	std::string m_ProjectRoot;

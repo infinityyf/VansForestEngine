@@ -1,5 +1,6 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansGIWorld.h"
+#include "../VegetationCore/VansVegetationCollection.h"
 #include "../VulkanCore/VansFrameSubmitOrchestrator.h"
 #include "VansGIProbeDispatchParameters.h"
 #include "../../Util/VansLog.h"
@@ -22,6 +23,7 @@
 #include <stdexcept>
 #include <cstring>
 #include <chrono>
+#include <cstdlib>
 #include <atomic>
 #include <set>
 #include <cfloat>
@@ -141,6 +143,25 @@ namespace VansGraphics
         return definition;
     }
 
+    std::shared_ptr<VansGIWorld::SourceTemplate> VansGIWorld::ResolveInitialTemplate(const GIVoxelSource& source)
+    {
+        if (auto existing = FindTemplate(source)) return existing;
+        std::vector<glm::vec4> materials;
+        auto definition = CaptureTemplate(source, uint32_t(m_Materials.size()), materials, SIZE_MAX);
+        auto baked = std::make_shared<GIWorldTemplate>();
+        std::string error;
+        if (!BakeGIWorldTemplate(*definition->captured, m_Settings.voxelSize, uint32_t(MaxTemplateCells), *baked, error))
+            throw std::runtime_error(error);
+        m_TemplateCells += baked->CellCount();
+        Require(m_TemplateCells <= MaxTemplateCells, "GI world template cache exceeds one million occupied cells; increase voxel size");
+        definition->model = std::move(baked);
+        definition->captured.reset();
+        definition->capturedBytes = 0;
+        m_Materials.insert(m_Materials.end(), materials.begin(), materials.end());
+        m_SourceTemplates.push_back(definition);
+        return definition;
+    }
+
     void VansGIWorld::CaptureGeometry(const std::vector<GIVoxelSource>& sources,std::vector<GIWorldInstance>& instances)
     {
         for(const auto& source:sources)
@@ -148,17 +169,7 @@ namespace VansGraphics
             // 缺少流送资源时不建立空几何，也不把它解释为删除；查询保持既有 unknown 语义。
             if(source.availability!=GIVoxelSourceAvailability::Available)continue;
             Require(!source.key.empty() && source.modelIdentity && !m_SourceChunks.count(source.key),"GI source requires a unique key and immutable model identity");
-            auto definition=FindTemplate(source);
-            if(!definition)
-            {
-                std::vector<glm::vec4> materials;
-                definition=CaptureTemplate(source,uint32_t(m_Materials.size()),materials,SIZE_MAX);
-                auto baked=std::make_shared<GIWorldTemplate>();std::string error;
-                if(!BakeGIWorldTemplate(*definition->captured,m_Settings.voxelSize,uint32_t(MaxTemplateCells),*baked,error))throw std::runtime_error(error);
-                m_TemplateCells+=baked->CellCount();Require(m_TemplateCells<=MaxTemplateCells,"GI world template cache exceeds one million occupied cells; increase voxel size");
-                definition->model=std::move(baked);definition->captured.reset();definition->capturedBytes=0;
-                m_Materials.insert(m_Materials.end(),materials.begin(),materials.end());m_SourceTemplates.push_back(definition);
-            }
+            auto definition=ResolveInitialTemplate(source);
             const auto& model=definition->model;
             auto request=std::make_shared<InstanceSource>();request->definition=definition;request->transforms=source.instances;
             auto captured=std::make_shared<CapturedSource>();captured->source=request;
@@ -169,7 +180,7 @@ namespace VansGraphics
         for(const auto& item:m_SourceChunks)instances.insert(instances.end(),item.second->instances.begin(),item.second->instances.end());
     }
     void VansGIWorld::Initialize(VansVKDevice& device,VansScene& scene,const GIWorldSettings& settings,bool hardware,uint32_t rayCapacity,
-        const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials)
+        const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials,const GIWorldBakeScope* bakeScope)
     {
         Require(settings.enabled,"Disabled GI world must not allocate resources");m_Device=&device;m_Settings=settings;
         m_MaterialInputs=materials;
@@ -179,10 +190,37 @@ namespace VansGraphics
         m_ShaderArtifactRoot=base->GetArtifactRoot();
         m_TextureCaptureShader=LoadShader("GIWorldTexture",16);
         m_Materials.push_back(glm::vec4(.5f,.5f,.5f,1));
-        std::vector<GIVoxelSource> sources;scene.CollectGIVoxelSources(sources);
+        std::vector<GIVoxelSource> sources;
+        if (bakeScope)
+        {
+            if (bakeScope->vegetation)
+                if (const auto* vegetation = scene.GetReflectionBakeVegetation())
+                    vegetation->CollectReflectionBakeGIVoxelSources(scene, bakeScope->bounds, sources);
+        }
+        else
+            scene.CollectGIVoxelSources(sources);
         std::vector<GIWorldInstance> instances;CaptureGeometry(sources,instances);
+        GIWorldFarCanopy farCanopy;
+        if (!bakeScope && scene.GetVegetationCollection())
+        {
+            std::vector<GIVoxelSource> farSources;
+            scene.GetVegetationCollection()->CollectFarGIVoxelSources(scene, farSources);
+            std::vector<GIWorldInstance> farInstances;
+            for (const auto& source : farSources)
+            {
+                const auto& model = ResolveInitialTemplate(source)->model;
+                if (model->cells.empty()) continue;
+                for (const auto& transform : source.instances)
+                    farInstances.push_back(MakeGIWorldInstance(model, transform));
+            }
+            const auto instanceCount = farInstances.size();
+            farCanopy.Build(settings, std::move(farInstances));
+            VANS_LOG("[GIWorldFarCanopy] initialized instances=" << instanceCount << " bricks=" << farCanopy.occupiedBricks
+                << " voxelMeters=" << farCanopy.voxelSize << " bytes=" << farCanopy.words.size() * sizeof(glm::uvec2));
+        }
         m_LayoutIndex=BuildLayoutIndex(instances);
-        glm::vec3 center=scene.GetCamera()?glm::vec3(scene.GetCamera()->GetPosition()):glm::vec3(0);
+        const glm::vec3 center = bakeScope ? (bakeScope->bounds.minimum + bakeScope->bounds.maximum) * 0.5f :
+            scene.GetCamera() ? glm::vec3(scene.GetCamera()->GetPosition()) : glm::vec3(0);
         m_Builder.Reset(settings,std::move(instances),center);
         m_PendingBricks=m_Builder.PendingCount();
         Require((m_Builder.AvailableLevels()&(1u<<(m_Builder.LevelCount()-1)))!=0,"GI world exceeds the supported hierarchical coordinate range");
@@ -198,7 +236,10 @@ namespace VansGraphics
             if(key.level==int(m_Builder.LevelCount())-1)++m_PendingCoarseBricks;
         }
         std::vector<glm::vec4> terrainColors(1,glm::vec4(.5f,.5f,.5f,1));
-        if(auto* node=dynamic_cast<VansTerrainRenderNode*>(scene.GetTerrainRenderNode()))if(auto* terrain=node->GetTerrain())
+        auto* terrainNode = dynamic_cast<VansTerrainRenderNode*>(scene.GetTerrainRenderNode());
+        auto* terrain = bakeScope ? (bakeScope->terrain ? scene.GetReflectionBakeTerrain() : nullptr) :
+            (terrainNode ? terrainNode->GetTerrain() : nullptr);
+        if (terrain)
         {
             auto asset=*terrain->GetAssetSnapshot();
             // Height textures retain edits made while GI was disabled; read the current image at this safe point.
@@ -225,7 +266,9 @@ namespace VansGraphics
             if(!m_TerrainColors.Build(asset.width,asset.height,std::move(corners),std::move(colors),error))throw std::runtime_error(error);
             terrainColors=m_TerrainColors.colors;
         }
-        m_Parameters.terrain=m_Height.parameters;m_Parameters.terrain.w=m_Height.width?128.f:1.f;m_Parameters.height={m_Height.width,m_Height.height,uint32_t(m_Height.levels.size()),m_Height.width?1u:0u};
+        m_Parameters.terrain=m_Height.parameters;
+        m_Parameters.terrain.w=m_Height.width?float(GIWorldTerrainColorData::Resolution):1.f;
+        m_Parameters.height={m_Height.width,m_Height.height,uint32_t(m_Height.levels.size()),m_Height.width?1u:0u};
         m_Parameters.table={capacity,uint32_t(m_Builder.Pages().size()),settings.maxTraceSteps,hardware?1u:0u};m_Parameters.center=glm::vec4(center,settings.extinctionScale);
         m_Parameters.grid={settings.voxelSize,settings.coverageDistance,float(m_Builder.LevelCount()),float(m_Builder.AvailableLevels())};
         glm::vec3 voxelMin(FLT_MAX),voxelMax(-FLT_MAX);
@@ -245,12 +288,44 @@ namespace VansGraphics
             <<voxelMax.x<<","<<voxelMax.y<<","<<voxelMax.z<<")");
         Require(m_Height.levels.size()<=m_Parameters.heightLevels.size(),"GI height hierarchy exceeds supported depth");
         std::copy(m_Height.levels.begin(),m_Height.levels.end(),m_Parameters.heightLevels.begin());
+        const uint32_t dynamicVoxelCount = settings.maxBricks * 512u;
+        m_Parameters.farCanopyGrid = glm::vec4(farCanopy.minimum, farCanopy.voxelSize);
+        m_Parameters.farCanopyPages = glm::uvec4(farCanopy.brickCounts, dynamicVoxelCount);
         MakeBuffer(m_Buffers[0],&m_Parameters,sizeof(m_Parameters),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         float zero=0;glm::vec2 empty(0);
         MakeBuffer(m_Buffers[1],m_Height.heights.empty()?&zero:m_Height.heights.data(),std::max<size_t>(1,m_Height.heights.size())*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         MakeBuffer(m_Buffers[2],m_Height.ranges.empty()?&empty:m_Height.ranges.data(),std::max<size_t>(1,m_Height.ranges.size())*8,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         MakeBuffer(m_Buffers[3],m_Pages.data(),m_Pages.size()*sizeof(GIWorldPageGPU),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        MakeBuffer(m_Buffers[4],nullptr,size_t(settings.maxBricks)*512*sizeof(GIWorldVoxel),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        const size_t dynamicBytes = size_t(dynamicVoxelCount) * sizeof(GIWorldVoxel);
+        const size_t farBytes = farCanopy.words.size() * sizeof(glm::uvec2);
+        MakeBuffer(m_Buffers[4], nullptr, dynamicBytes + farBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        if (farBytes)
+        {
+            VansVKBuffer staging;
+            auto logical = device.GetLogicDevice();
+            try
+            {
+                Require(staging.CreatVulkanBuffer(logical, farBytes, VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+                    staging.SetBufferData(farCanopy.words.data(), 0, farBytes), "Static GI canopy upload staging failed");
+                auto& command = device.GetImmediateGraphicsCommandBuffer();
+                Require(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT), "Static GI canopy upload record failed");
+                command.CopyBuffer(staging.GetNativeBuffer(), m_Buffers[4].GetNativeBuffer(), 0, dynamicBytes, farBytes);
+                VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {barrier});
+                Require(command.EndCommandBufferRecord() && VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), logical,
+                    {command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence) && command.ResetCommandBuffer(false),
+                    "Static GI canopy upload submission failed");
+            }
+            catch (...)
+            {
+                staging.DestroyVulkanBuffer(logical);
+                throw;
+            }
+            staging.DestroyVulkanBuffer(logical);
+        }
         MakeBuffer(m_Buffers[5],m_Materials.data(),m_Materials.size()*sizeof(glm::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             size_t(MaxWorldMaterials)*sizeof(glm::vec4));
         MakeBuffer(m_Buffers[6],terrainColors.data(),terrainColors.size()*sizeof(glm::vec4),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -302,8 +377,10 @@ namespace VansGraphics
         if(!m_TerrainColors.ApplyPatch(map,x,y,w,h,pixels,changed,error))return false;
         if(changed.spans.empty())return true;
         m_PendingColorSpans.insert(m_PendingColorSpans.end(),changed.spans.begin(),changed.spans.end());
-        const auto lo=(glm::vec2(changed.first)/float(GIWorldTerrainColorData::Resolution)-.5f)*m_Height.parameters.x;
-        const auto hi=(glm::vec2(changed.last+1u)/float(GIWorldTerrainColorData::Resolution)-.5f)*m_Height.parameters.x;
+        // A changed texel contributes as far as the neighboring texel centers.
+        const float axis=float(GIWorldTerrainColorData::Resolution);
+        const auto lo=(glm::max(glm::vec2(changed.first)-0.5f,glm::vec2(0.0f))/axis-0.5f)*m_Height.parameters.x;
+        const auto hi=(glm::min(glm::vec2(changed.last)+1.5f,glm::vec2(axis))/axis-0.5f)*m_Height.parameters.x;
         const auto height=m_Height.ranges.back();
         GIWorldBounds bounds{{lo.x,height.x,lo.y},{hi.x,height.y,hi.y}};
         if(m_PendingLightingBounds)
@@ -352,6 +429,14 @@ namespace VansGraphics
         }
         return true;
     }
+    std::optional<GIWorldBounds> VansGIWorld::TerrainBounds() const
+    {
+        if (m_Height.levels.empty()) return std::nullopt;
+        const float halfSize = m_Height.parameters.x * 0.5f;
+        const auto range = m_Height.ranges[m_Height.levels.back().x];
+        return GIWorldBounds{{-halfSize, range.x, -halfSize}, {halfSize, range.y, halfSize}};
+    }
+
     VansGeometrySurfaceMeasure VansGIWorld::MeasureSurface(glm::vec3 lo,glm::vec3 hi) const
     {
         VansGeometrySurfaceMeasure measure;
@@ -502,6 +587,7 @@ namespace VansGraphics
             for(auto& cached:m_SourceTemplates)
                 if(auto found=replacements.find(cached.get());found!=replacements.end())cached=found->second;
             m_CaptureBatches=std::move(batches);m_SourceChanges=std::move(prepared);++m_InstanceGeneration;
+            m_SourceGeometryChanged=true;
         }
         catch(const std::exception& error)
         {VANS_LOG_ERROR("[GIWorldMaterial] coverage capture rejected; previous field retained: "<<error.what());}
@@ -556,7 +642,11 @@ namespace VansGraphics
         m_CaptureBatches.erase(std::remove_if(m_CaptureBatches.begin(),m_CaptureBatches.end(),
             [&](const auto& capture){return captures.count(capture)!=0;}),m_CaptureBatches.end());
         m_SourceChanges.swap(prepared);++m_InstanceGeneration;
-        if(m_SourceChanges.empty())m_PublishedInstanceGeneration=m_InstanceGeneration;
+        if(m_SourceChanges.empty())
+        {
+            m_PublishedInstanceGeneration=m_InstanceGeneration;
+            m_SourceGeometryChanged=false;
+        }
         // 失败本身不重试；捕获期间后续输入的 pending 通知仍由原流程消费。
         return true;
     }
@@ -673,6 +763,17 @@ namespace VansGraphics
             const bool unchanged=item.second && item.second->transforms==before.source->transforms &&
                 item.second->definition->parts==before.source->definition->parts;
             if(unchanged)invalidations.erase(item.first);
+            else if(item.second && !refreshMaterials && !m_MaterialRefreshPending &&
+                item.second->definition==before.source->definition && item.second->definition->model &&
+                (before.instances.empty() || before.instances.front().model==item.second->definition->model))
+            {
+                // Keep pages of unchanged instances readable until the replacement is published.
+                const auto levelCount=std::max(m_Builder.LevelCount(),1u);
+                const float maximumVoxelSize=m_Settings.voxelSize*float(1u<<(levelCount-1u));
+                auto removed=GIWorldRemovedInstanceRegions(before.instances,item.second->transforms,maximumVoxelSize);
+                if(removed.empty())invalidations.erase(item.first);
+                else invalidations[item.first]=std::move(removed);
+            }
             else {
                 auto& regions=invalidations[item.first];regions.clear();regions.reserve(before.instances.size());
                 for(const auto& instance:before.instances)regions.push_back({instance.minimum,instance.maximum});
@@ -710,6 +811,7 @@ namespace VansGraphics
         m_SourceUpdateStats.submittedInstances=submittedInstances;
         m_MaterialRefreshPending|=refreshMaterials;
         if(updatedChunks==0 && changes.removed.empty())return true;
+        m_SourceGeometryChanged|=!changes.residencyOnly || m_MaterialRefreshPending;
         ++m_InstanceGeneration;return true;
     }
     void VansGIWorld::PlanPages(BuildResult& result) const
@@ -819,8 +921,9 @@ namespace VansGraphics
         const auto center=glm::floor(m_ViewCenter/scroll)*scroll;
         std::optional<decltype(m_SourceChanges)> requests;if(changedSources || templateWork)requests=m_SourceChanges;
         const auto instanceGeneration=m_InstanceGeneration;
+        const bool sourceGeometryChanged=m_SourceGeometryChanged;
         const auto submittingThread=std::this_thread::get_id();
-        auto task=std::make_shared<std::packaged_task<BuildResult()>>([this,moved,needsWork,changedSources,captureWork,center,instanceGeneration,submittingThread,
+        auto task=std::make_shared<std::packaged_task<BuildResult()>>([this,moved,needsWork,changedSources,sourceGeometryChanged,captureWork,center,instanceGeneration,submittingThread,
             requests=std::move(requests),pendingTemplates=std::move(pendingTemplates),retired=std::move(m_RetiredBuild)]() mutable
         {
             VANS_CPU_SCOPE(GIProfileScope(GICostStage::WorldBuild));
@@ -835,6 +938,7 @@ namespace VansGraphics
             if(requests)
             {
                 result.sourceSnapshot=true;result.sourcesChanged=changedSources;result.processedCapture=captureWork;
+                result.sourceGeometryChanged=sourceGeometryChanged;
                 result.instanceGeneration=instanceGeneration;
                 std::set<const SourceTemplate*> neededTemplates;
                 for(const auto& item:*requests)if(item.second)neededTemplates.insert(item.second->definition.get());
@@ -970,7 +1074,7 @@ namespace VansGraphics
         // QueueJobGroup 在未启动线程池的原生小测试中同步执行；正式运行使用已有线程池。
         Vans::VansJobSystem::Get().QueueJobGroup({[task](){(*task)();}});
     }
-    const GIWorldDirtyRegions* VansGIWorld::PrepareUpdates()
+    std::optional<VansGIWorld::PreparedSourceChange> VansGIWorld::PrepareUpdates()
     {
         try
         {
@@ -1055,6 +1159,37 @@ namespace VansGraphics
         }
         if(completed.replacement)
         {
+            if(completed.sourcesChanged && std::getenv("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN"))
+            {
+                if(const auto bounds=completed.changed.Bounds())
+                {
+                    const auto affectedPages=[&](const auto& pages)
+                    {
+                        std::array<uint32_t,2> counts{};
+                        for(const auto& page:pages)
+                        {
+                            if(page.data.x==~0u || !completed.changed.IntersectsPage(
+                                {page.key.x,page.key.y,page.key.z,page.key.w},m_Settings.voxelSize))continue;
+                            ++counts[0];
+                            if(page.data.y!=0u)++counts[1];
+                        }
+                        return counts;
+                    };
+                    const auto old=affectedPages(m_SourceOverlayActive?m_SourceQueryPages:m_Pages);
+                    const auto next=affectedPages(completed.pages);
+                    const auto& query=completed.parameters;
+                    VANS_LOG("[GIWorldSourceFootprint] renderSerial="<<m_Device->GetFrameRecordingSerial()
+                        <<" generation="<<completed.instanceGeneration<<" previousPublication="<<m_QueryPublication.sequence
+                        <<" min="<<bounds->minimum.x<<","<<bounds->minimum.y<<","<<bounds->minimum.z
+                        <<" max="<<bounds->maximum.x<<","<<bounds->maximum.y<<","<<bounds->maximum.z
+                        <<" oldPages="<<old[0]<<" oldReady="<<old[1]<<" nextPages="<<next[0]<<" nextReady="<<next[1]
+                        <<" centerChanged="<<(query.center!=m_Parameters.center)
+                        <<" gridChanged="<<(query.grid!=m_Parameters.grid)
+                        <<" extentChanged="<<(query.voxelMin!=m_Parameters.voxelMin || query.voxelMax!=m_Parameters.voxelMax)
+                        <<" lookupChanged="<<(query.table!=m_Parameters.table)
+                        <<" overlayActive="<<m_SourceOverlayActive<<" pendingBricks="<<completed.pendingCoarseBricks);
+                }
+            }
             // 只交换容器所有权；旧索引、页表和来源随 completed 退役，不在渲染线程析构。
             std::swap(m_Builder,*completed.replacement);m_Pages.swap(completed.pages);m_PageSlots.swap(completed.pageSlots);
             m_Parameters=completed.parameters;m_PendingCoarseBricks=completed.pendingCoarseBricks;
@@ -1065,6 +1200,7 @@ namespace VansGraphics
         {
             m_LayoutIndex.swap(completed.layoutIndex);m_SourceChunks.swap(completed.chunks);
             m_SourceChanges.swap(completed.retiredChanges);m_PublishedInstanceGeneration=completed.instanceGeneration;
+            m_SourceGeometryChanged=false;
             m_SourceUpdateStats.preparedInstances=completed.preparedInstances;
             for(const auto& definition:m_SourceTemplates)if(definition->previous)
             {
@@ -1072,7 +1208,8 @@ namespace VansGraphics
                 UpdateTemplateMaterials(*definition);
             }
         }
-        return completed.changed.Empty()?nullptr:&completed.changed;
+        if(completed.changed.Empty())return {};
+        return PreparedSourceChange{completed.changed,!completed.sourceGeometryChanged};
     }
     void VansGIWorld::RecordSourceQueryValidity(VansVKCommandBuffer& command,VansGIWorldUploadWork& work)
     {
@@ -1102,6 +1239,10 @@ namespace VansGraphics
         barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{barrier});
         m_SourceOverlayActive=!m_SourceInvalidations.empty();m_SourceValidityDirty=false;
+        if(std::getenv("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN"))
+            VANS_LOG("[GIWorldSourceOverlay] renderSerial="<<m_Device->GetFrameRecordingSerial()
+                <<" generation="<<m_InstanceGeneration<<" publishedGeneration="<<m_PublishedInstanceGeneration
+                <<" active="<<m_SourceOverlayActive<<" withdrawnReady="<<m_SourceInvalidatedReadyPages);
     }
     VansGIWorldUploadWork VansGIWorld::RecordUpdates(VansVKCommandBuffer& command)
     {

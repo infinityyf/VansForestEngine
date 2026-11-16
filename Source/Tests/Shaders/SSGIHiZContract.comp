@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Common/Common.glsl"
+#include "../../../EngineAssets/Shaders/Common/CameraData.glsl"
+layout(local_size_x=64) in;
+layout(set=1,binding=0) uniform sampler2D depthHierarchy;
+layout(set=1,binding=1,std430) readonly buffer Rays {vec4 rays[];};
+layout(set=1,binding=2,std430) writeonly buffer Results {vec4 results[];};
+void main()
+{
+    uint index=gl_GlobalInvocationID.x;
+    if(index>=222u)return;
+    vec4 start=rays[index*2u],direction=rays[index*2u+1u];
+    HiZTraceResult legacy=TraceHiZ_UV_Bounded(depthHierarchy,mat4(1),ProjectionMatrix,
+        start.xyz,direction.xyz,start.w,0.0,0.02,512,0.0001);
+    HiZTraceResult reference=TraceHiZ_UV_BoundedHierarchy(depthHierarchy,mat4(1),ProjectionMatrix,
+        start.xyz,direction.xyz,start.w,0.0,0.02,512,0.0001,0);
+    HiZTraceResult modern=TraceHiZ_UV_BoundedHierarchy(depthHierarchy,mat4(1),ProjectionMatrix,
+        start.xyz,direction.xyz,start.w,0.0,0.02,512,0.0001,10);
+    results[index*3u]=vec4(legacy.uv,legacy.depth,legacy.hit?1.0:0.0);
+    results[index*3u+1u]=vec4(reference.uv,reference.depth,reference.hit?1.0:0.0);
+    results[index*3u+2u]=vec4(modern.uv,modern.depth,modern.hit?1.0:0.0);
+}

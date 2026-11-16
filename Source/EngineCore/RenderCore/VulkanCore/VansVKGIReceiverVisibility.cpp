@@ -6,6 +6,7 @@
 #include "../VansShaderManager.h"
 #include "../../Util/VansLog.h"
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, VansVKCommandBuffer& command, uint32_t width, uint32_t height)
@@ -14,7 +15,15 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     auto& receiver = *this;
     VkDevice logicalDevice = device.GetLogicDevice();
     const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    const VkDeviceSize bytes = 16 + VkDeviceSize(width) * height * sizeof(VansGIReceiverVisibility::Record);
+    const char* alternate = std::getenv("FORESTENGINE_GI_ALTERNATE_RECEIVER");
+    const bool alternateEnabled = alternate && std::strcmp(alternate, "1") == 0;
+    receiver.alternateShader = alternateEnabled ?
+        VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityAlternate") : nullptr;
+    if (alternateEnabled && !receiver.alternateShader)
+        throw std::runtime_error("GI alternate receiver visibility shader is unavailable");
+    const VkDeviceSize recordCount = VkDeviceSize(width) * height +
+        (alternateEnabled ? VansGIReceiverVisibility::AlternateRecords : 0u);
+    const VkDeviceSize bytes = 16 + recordCount * sizeof(VansGIReceiverVisibility::Record);
     if (!command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
         throw std::runtime_error("Failed to begin GI receiver visibility initialization");
     for (auto* buffer : {&receiver.current, &receiver.history, &receiver.bias})
@@ -35,7 +44,8 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
             {command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence) ||
         !command.ResetCommandBuffer(false))
         throw std::runtime_error("Failed to initialize GI receiver visibility history");
-    if (!receiver.work.CreatVulkanBuffer(logicalDevice, VansGIReceiverVisibility::WorkBytes, VK_FORMAT_R32_UINT,
+    const VkDeviceSize workBytes = VansGIReceiverVisibility::WorkBytes + (alternateEnabled ? sizeof(glm::uvec4) : 0u);
+    if (!receiver.work.CreatVulkanBuffer(logicalDevice, workBytes, VK_FORMAT_R32_UINT,
         usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) throw std::runtime_error("Failed to allocate GI receiver visibility work");
     if (!receiver.anchors.CreatVulkanBuffer(logicalDevice, VkDeviceSize(width) * height * 4, VK_FORMAT_R32_UINT,
         usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
@@ -71,6 +81,7 @@ void VansGraphics::VansVKGIReceiverVisibility::Destroy(VkDevice device)
     for (auto* buffer : {&bias, &current, &history, &work, &anchors})
         buffer->DestroyVulkanBuffer(device);
     state.frame = 0;
+    alternateShader = nullptr;
     RefreshMemory();
     m_MemoryPublication.reset();
 }

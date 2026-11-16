@@ -1,6 +1,6 @@
 #include "VansVegetationWindReader.h"
+#include "../Storage/VansFileStorage.h"
 #include <nlohmann/json.hpp>
-#include <fstream>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -53,12 +53,11 @@ bool ReadVegetationWindGlb(const std::filesystem::path& path,VansVegetationWindD
 {
     data={};error.clear();
     if(path.extension()!=".glb") return true;
-    std::ifstream in(path,std::ios::binary|std::ios::ate);
-    if(!in) return Fail(error,"Cannot read GLB wind source");
-    const auto length=in.tellg();
-    if(length<28 || length>std::streamoff(2ull*1024*1024*1024)) return Fail(error,"GLB length is invalid");
-    std::vector<char> bytes(static_cast<size_t>(length));in.seekg(0);in.read(bytes.data(),bytes.size());
-    if(!in || Word(bytes.data())!=0x46546c67 || Word(bytes.data()+4)!=2 || Word(bytes.data()+8)!=bytes.size() ||
+    VansScopedIOContext context(VansIODomain::SourceResource, "Model.ReadVegetationWind");
+    std::string bytes;
+    if (!VansFileStorage::ReadAllBytes(path, bytes, error, 2ull * 1024 * 1024 * 1024)) return false;
+    if (bytes.size() < 28) return Fail(error, "GLB length is invalid");
+    if(Word(bytes.data())!=0x46546c67 || Word(bytes.data()+4)!=2 || Word(bytes.data()+8)!=bytes.size() ||
         Word(bytes.data()+16)!=0x4e4f534a) return Fail(error,"GLB header is invalid");
     try
     {

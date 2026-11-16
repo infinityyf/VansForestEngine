@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansAssetMeta.h"
+#include "../Util/VansFileFingerprint.h"
 
 #include <filesystem>
 #include <optional>
@@ -118,6 +119,7 @@ struct VansAssetRecord
 	bool memoryOnly = false;
 	VansTextureAssetImportSettings textureImport;
     std::string error;
+    std::optional<VansFileFingerprint> sourceFingerprint;
 };
 
 struct VansAssetScanResult
@@ -181,7 +183,7 @@ public:
         std::filesystem::path assetsRoot,
         std::filesystem::path artifactRoot = {});
 
-    VansAssetScanResult Scan(const VansAssetOperationPolicy& policy);
+    VansAssetScanResult Scan(const VansAssetOperationPolicy& policy, bool useFingerprintCache = false);
     bool RegisterOrRefresh(
         const std::filesystem::path& sourcePath,
         const VansAssetOperationPolicy& policy,
@@ -209,6 +211,10 @@ public:
     static VansAssetType ParseSerializedType(std::string_view value) noexcept;
 
 private:
+    struct ScanFingerprints;
+    bool RegisterOrRefresh(const std::filesystem::path& sourcePath,
+        const VansAssetOperationPolicy& policy, std::string& error, bool* artifactCooked,
+        ScanFingerprints* fingerprints);
     std::filesystem::path Normalize(const std::filesystem::path& path) const;
     static std::wstring PathKey(const std::filesystem::path& path);
 

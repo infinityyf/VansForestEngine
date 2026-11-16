@@ -2,6 +2,7 @@
 
 #include "VansTimelineSessionService.h"
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -78,11 +79,12 @@ public:
 private:
 	struct ComponentFacade
 	{
-		VansComponentHandle component;
 		VansTimelineSessionHandle session;
+		std::string componentGuid;
 		std::string assetGuid;
 		std::uint64_t assetGeneration = 0;
 		bool wasEnabled = false;
+		std::chrono::steady_clock::time_point retryAfter{};
 	};
 	struct ComponentKey
 	{
@@ -96,6 +98,7 @@ private:
 		{ return (static_cast<std::size_t>(key.type) << 48) ^ (static_cast<std::size_t>(key.index) << 16) ^ key.generation; }
 	};
 	static ComponentKey Key(VansComponentHandle handle) { return { handle.typeId, handle.index, handle.generation }; }
+	void SyncTimelineComponents(VansComponentHandle retryComponent);
 	VansTimelineSessionHandle CreateComponentSession(
 		const VansRuntimeTimelineComponent& component,
 		const VansComponentHeader& header,

@@ -183,6 +183,32 @@ void VansSceneDocument::AdoptObservedSave(const SceneDocumentSaveStage& stage)
         MarkSaved(stage.targetPath, m_ObservedFingerprint, stage.stateId != 0 ? stage.stateId : m_CurrentStateId);
 }
 
+std::unique_ptr<VansSceneDocument> VansSceneDocument::ForkForEdit() const
+{
+    auto candidate = std::make_unique<VansSceneDocument>();
+    candidate->m_Root = m_Root;
+    candidate->m_ResolvedRoot = m_ResolvedRoot;
+    candidate->m_PrefabIndex = m_PrefabIndex;
+    candidate->m_PrefabLookup = m_PrefabLookup;
+    candidate->m_SourcePath = m_SourcePath;
+    candidate->m_LoadedFingerprint = m_LoadedFingerprint;
+    candidate->m_Diagnostics = m_Diagnostics;
+    candidate->m_CurrentStateId = m_CurrentStateId;
+    candidate->m_SavedStateId = m_SavedStateId;
+    candidate->m_NextStateId = m_NextStateId;
+    return candidate;
+}
+
+void VansSceneDocument::AdoptEditedState(VansSceneDocument& candidate) noexcept
+{
+    m_Root = std::move(candidate.m_Root);
+    m_ResolvedRoot = std::move(candidate.m_ResolvedRoot);
+    m_PrefabIndex = std::move(candidate.m_PrefabIndex);
+    m_Diagnostics = std::move(candidate.m_Diagnostics);
+    m_CurrentStateId = candidate.m_CurrentStateId;
+    m_NextStateId = candidate.m_NextStateId;
+}
+
 void VansSceneDocument::RestoreAuthoringRoot(VansSerializedValue root, SceneStateId state)
 {
     std::string error;

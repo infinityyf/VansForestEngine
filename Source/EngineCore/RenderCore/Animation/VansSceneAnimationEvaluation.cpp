@@ -5,7 +5,9 @@
 #include "../../SceneRuntime/Animation/VansAnimationTargetResolver.h"
 #include "../../SceneRuntime/VansRuntimeWorld.h"
 #include "../../SceneRuntime/VansRuntimeComponentTypes.h"
+#include "../../Util/VansJobSystem.h"
 #include <algorithm>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -166,18 +168,74 @@ bool VansScene::EvaluateAnimationBatch(const std::vector<VansAnimationNode*>& no
     }
     const auto purpose = gameplay ? VansAnimationEvaluationPurpose::Gameplay :
         VansAnimationEvaluationPurpose::EditorPreview;
+    auto& jobSystem = Vans::VansJobSystem::Get();
+    const bool usePoseJobs = gameplay && jobSystem.IsRunning();
+    constexpr std::size_t posesPerJob = 4;
+    const auto gatherQueries = [&](VansAnimationNode& node)
+    {
+        node.GatherAnimationWorldQueries();
+        const auto& queries = node.GetAnimationWorldQueries();
+        m_AnimationWorldQueryRequests.insert(m_AnimationWorldQueryRequests.end(), queries.begin(), queries.end());
+    };
+    const auto prepareSerial = [&](VansAnimationNode& node)
+    {
+        ResolveAnimationTargetBindings(node);
+        node.PrepareAnimationFrame(CreateAnimationFrameContext(node, purpose, deltaTime));
+        gatherQueries(node);
+    };
+    struct PoseWork
+    {
+        VansAnimationNode* node;
+        glm::mat4 ownerWorld;
+    };
+    std::vector<PoseWork> poseWork;
+    std::vector<Vans::VansJobSystem::Job> jobs;
     for (std::size_t layer = 0; layer < plan.layers.size(); ++layer)
     {
         m_AnimationWorldQueryRequests.clear();
         m_AnimationWorldQueryResults.clear();
-        for (const auto index : plan.layers[layer])
+        const auto& indices = plan.layers[layer];
+        for (std::size_t first = 0; first < indices.size();)
         {
-            auto* node = nodes[index];
-            ResolveAnimationTargetBindings(*node);
-            node->PrepareAnimationFrame(CreateAnimationFrameContext(*node, purpose, deltaTime));
-            node->GatherAnimationWorldQueries();
-            const auto& queries = node->GetAnimationWorldQueries();
-            m_AnimationWorldQueryRequests.insert(m_AnimationWorldQueryRequests.end(), queries.begin(), queries.end());
+            std::size_t last = first;
+            if (usePoseJobs)
+                while (last < indices.size() && nodes[indices[last]]->CanPreparePoseInWorker())
+                    ++last;
+
+            // Keep serial nodes in their original order. Within this range the plan
+            // has no pose dependencies and the nodes cannot modify scene transforms.
+            if (last - first <= posesPerJob)
+            {
+                last = (std::max)(last, first + 1);
+                for (; first < last; ++first)
+                    prepareSerial(*nodes[indices[first]]);
+                continue;
+            }
+
+            poseWork.clear();
+            for (; first < last; ++first)
+            {
+                auto* node = nodes[indices[first]];
+                ResolveAnimationTargetBindings(*node);
+                poseWork.push_back({node, Vans::VansTransformStore::Read(node->GetTransformID()).GetModelMatrix()});
+            }
+            jobs.clear();
+            for (std::size_t begin = 0; begin < poseWork.size(); begin += posesPerJob)
+            {
+                const auto end = (std::min)(begin + posesPerJob, poseWork.size());
+                jobs.emplace_back([&poseWork, begin, end, deltaTime]
+                {
+                    VANS_PROFILE_SCOPE("Animation::PreparePoseJob", Vans::ProfileCategory::Animation);
+                    for (std::size_t i = begin; i < end; ++i)
+                        poseWork[i].node->PreparePoseInWorker(deltaTime, poseWork[i].ownerWorld);
+                });
+            }
+            const auto group = jobSystem.QueueJobGroup(jobs);
+            group->Wait();
+            if (group->HasErrors())
+                throw std::runtime_error(group->GetError());
+            for (const auto& work : poseWork)
+                gatherQueries(*work.node);
         }
         VansAnimationWorldQueryBatch::Execute(m_AnimationWorldQueryRequests, m_AnimationWorldQueryResults);
         for (const auto index : plan.layers[layer])

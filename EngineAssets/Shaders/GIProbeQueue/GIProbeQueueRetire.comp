@@ -6,26 +6,46 @@
 #include "../GI/GIProbeQueueRoot.glsl"
 #include "../GI/GIProbeFeedbackStatus.glsl"
 layout(set=0,binding=8,std430) readonly buffer QueueFeedback { uvec4 values[]; } queueFeedback[GI_MAX_REGION_COUNT];
+layout(set=0,binding=18,std430) writeonly buffer ProbeLightingFeedback { uint pending[2]; };
+layout(push_constant) uniform PublicationSlot { uint writeSlot; };
 layout(local_size_x=128) in;
 void main()
 {
     uint region=gl_WorkGroupID.y,index=gl_GlobalInvocationID.x;
+    if(region==0u && index==0u)
+    {
+        // 保留 Classify 的待处理量，供下一接受帧使用；本阶段不改写 demand.z。
+        uint lighting=0u;
+        for(uint r=0u;r<min(queueStats.frame.y,uint(GI_MAX_REGION_COUNT));++r)
+            lighting|=queueStats.regions[r].demand.z;
+        pending[writeSlot]=lighting!=0u?1u:0u;
+    }
     if(region>=queueInput.value.frame.z || index>=queueWorks[nonuniformEXT(region)].header.x)return;
     GIProbeWorkEntry work=queueWorks[nonuniformEXT(region)].entries[index];
     uint probe=work.scheduling.x,frame=queueInput.value.frame.x;
-    GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[probe];
+    GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)];
     uvec4 feedback=queueFeedback[nonuniformEXT(region)].values[index];
     bool identity=control.service.x==frame && control.service.w==index &&
         feedback.x==probe && feedback.zw==work.scheduling.yz;
     uint rays=(work.scheduling.w&GI_WORK_STARTUP)!=0u?100u:queueWorks[nonuniformEXT(region)].header.y;
     bool deferred=(work.scheduling.w&GI_WORK_DEFERRED)!=0u;
     bool reused=(work.scheduling.w&GI_WORK_REUSE_GEOMETRY)!=0u;
-    GIProbeState published=queueStates[nonuniformEXT(region)].values[probe];
+    GIProbeState published=queueStates[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)];
     bool publication=published.metadata.x==1u && published.metadata.y==frame && published.metadata.z==rays;
     bool complete=identity && publication && (feedback.y&GI_FEEDBACK_COMPLETE)!=0u &&
         (feedback.y&(GI_FEEDBACK_PRIMARY_FAILURE_MASK|GI_FEEDBACK_SCATTER_FAILURE_MASK))==0u;
     if(complete)
     {
+        if(GI_LayoutIsFixedWorld())
+        {
+            // 保留旧 strict-center 计数；v2 允许这些实际需要的 halo 发布。
+            if(!GI_ProbeWithinStrictFrustum(region,probe,published.traceOffsetAndBackface.xyz))
+                atomicAdd(queueStats.regions[region].residency.z,1u);
+            if(!GI_ProbeWithinSupportEnvelope(region,probe,published.traceOffsetAndBackface.xyz))
+                atomicAdd(queueStats.regions[region].support.y,1u);
+            if(!GI_ProbeHasCurrentRequest(region,probe))
+                atomicAdd(queueStats.regions[region].support.z,1u);
+        }
         control.service.y=work.service.x;
         control.demand.x=0u;
         if(rays==queueInput.value.regions[region].work.w)control.demand.y=0u;
@@ -41,7 +61,7 @@ void main()
         GIProbeGeometryIdentity geometry=queueIdentities[nonuniformEXT(region)].values[physical];
         if(geometry.identity==uvec4(probe,rays,work.scheduling.z,frame))control.service.z=frame;
     }
-    queueControls[nonuniformEXT(region)].values[probe]=control;
+    queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)]=control;
     if(deferred)return;
     atomicAdd(queueStats.regions[region].rays.w,rays);
     if(reused){atomicAdd(queueStats.regions[region].jobs.w,1u);return;}

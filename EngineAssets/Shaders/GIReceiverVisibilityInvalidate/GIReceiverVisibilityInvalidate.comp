@@ -40,11 +40,13 @@ void GI_InvalidateReceiverQueries(inout GIReceiverVisibilityRecord record)
         if ((invalidation.regions.y & (1u<<region)) == 0u) continue;
         if (region >= GI_LayoutRegionCount()) { record.metadata.zw &= uvec2(~bit); continue; }
         if (probe >= GI_LayoutProbeCount(region)) { record.metadata.zw &= uvec2(~bit); continue; }
+        uint address=GI_ProbeStateAddress(region,probe);
+        if(address==GI_INVALID_ADDRESS){record.metadata.zw &= uvec2(~bit);continue;}
         ivec3 counts = ivec3(GI_LayoutRegionWord(region, 2u).xyz);
         vec3 minimum = GI_LayoutRegionMin(region).xyz;
         vec3 spacing = GI_LayoutRegionSize(region).xyz / vec3(counts);
         vec3 Q = GI_LayoutProbePosition(region, probe, counts, minimum, spacing)
-            + currentStates[nonuniformEXT(region)].states[probe].traceOffsetAndBackface.xyz;
+            + currentStates[nonuniformEXT(region)].states[address].traceOffsetAndBackface.xyz;
         vec3 magnitude = max(abs(record.surface.xyz), abs(Q));
         float epsilon = 2.0 * max(0.0001, max(magnitude.x, max(magnitude.y, magnitude.z)) * 2.3841858e-7);
         vec3 lo = min(record.surface.xyz, Q) - epsilon, hi = max(record.surface.xyz, Q) + epsilon;
@@ -56,7 +58,8 @@ void GI_InvalidateReceiverQueries(inout GIReceiverVisibilityRecord record)
 void main()
 {
     uint index = gl_GlobalInvocationID.x;
-    if (index >= frame.x * frame.y || frame.z == 0u || frame.w == 0u) return;
+    uint total = frame.x * frame.y + min(historyHeader.w, GI_RECEIVER_ALTERNATE_RECORDS);
+    if (index >= min(total, uint(history.length())) || frame.z == 0u || frame.w == 0u) return;
     GIReceiverVisibilityRecord record = history[index];
     GI_InvalidateReceiverQueries(record);
     history[index].metadata.zw = record.metadata.zw;

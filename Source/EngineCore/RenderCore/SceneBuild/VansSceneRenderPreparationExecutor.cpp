@@ -22,6 +22,11 @@ bool VansSceneRenderPreparationExecutor::PrepareAfterSceneContentLoaded(VansScen
 		VANS_LOG_ERROR("[SceneRenderPreparation] Atmosphere system initialization failed");
 		return false;
 	}
+	if (!scene.PrepareSkyLighting(device))
+	{
+		VANS_LOG_ERROR("[SceneRenderPreparation] Shared sky lighting initialization failed");
+		return false;
+	}
 
 	if (!scene.PrepareReflectionProbeRuntime(device))
 		return false;

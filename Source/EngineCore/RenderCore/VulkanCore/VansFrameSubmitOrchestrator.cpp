@@ -617,6 +617,20 @@ bool VansGraphics::VansFrameSubmitOrchestrator::WaitForCompletion()
 	return true;
 }
 
+VkResult VansGraphics::VansFrameSubmitOrchestrator::PollCompletion()
+{
+	for (const VkFence fence : m_PendingFences)
+	{
+		const auto status = VansGraphics::vkGetFenceStatus(m_Device, fence);
+		if (status == VK_SUCCESS) continue;
+		m_DeviceLost = m_DeviceLost || status == VK_ERROR_DEVICE_LOST;
+		return status;
+	}
+	RecycleEdgeSemaphores();
+	m_PendingFences.clear();
+	return VK_SUCCESS;
+}
+
 VkQueue VansGraphics::VansFrameSubmitOrchestrator::ResolveQueue(VansQueueRole role) const
 {
 	switch (role)

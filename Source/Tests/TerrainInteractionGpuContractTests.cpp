@@ -3,10 +3,14 @@
 #include "TerrainInteractionContractTests.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/TerrainCore/VansTerrain.h"
+#include "../EngineCore/RenderCore/TerrainCore/VansTerrainRvtFeedback.h"
+#include "../../EngineAssets/Shaders/Terrain/TerrainRvtFeedbackLayout.h"
+#include "../EngineCore/RenderCore/VansRenderFrame.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/BRDFData/VansLightFrameTypes.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDescriptorManager.h"
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
+#include <algorithm>
 #include <cmath>
 #include <glm/gtc/packing.hpp>
 #include <iostream>
@@ -71,6 +75,8 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
     shader.colorAttachmentCount=1;shader.pushConstantSize=4;
     shader.explicitStageFiles={{VK_SHADER_STAGE_VERTEX_BIT,"TerrainShadow.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"TerrainShadow.frag"}};
     shaders.RegisterGraphicsShader("TerrainShadow",shader);
+    shaders.RegisterComputeShaderFile("TerrainRvtBake", "EngineAssets/Shaders/Terrain/Rvt", "TerrainRvtBake.comp", 16);
+    shaders.RegisterComputeShaderFile("TerrainRvtFeedback", "EngineAssets/Shaders/TerrainRvtFeedback", "TerrainRvtFeedback.comp", 32);
     Check(shaders.LoadAll(std::filesystem::current_path().generic_string()+"/",std::filesystem::current_path()/"Library/Artifacts/Shaders",logic),"Production Terrain Shader load");
     Targets targets{device};
     constexpr std::uint32_t width=32;
@@ -80,7 +86,8 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
     {
         const auto format=i==6?VK_FORMAT_R16_SFLOAT:VK_FORMAT_R32G32B32A32_SFLOAT;
         Check(targets.images[i].CreateVulkanImage(logic,{width,width,1},format,1,1,VK_IMAGE_TYPE_2D,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,VK_SAMPLE_COUNT_1_BIT),"Terrain GPU target allocation");
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_SAMPLE_COUNT_1_BIT,false,false,true),"Terrain GPU target allocation");
         auto& attachment=attachments[i];attachment.format=format;attachment.samples=VK_SAMPLE_COUNT_1_BIT;
         attachment.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;attachment.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
         attachment.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;attachment.finalLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -242,4 +249,221 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
     std::cout<<"[TerrainInteractionGPU] production Terrain TES/VS/Deferred, external RT, albedo/normal/height, disabled/empty/outside/missing/produced-window PASS\n";
     std::cout<<"[TerrainShadowReceiverGPU] R16F original triangle height, TES detail, VS neutral, interaction, frame slots PASS\n";
     std::cout<<"[TerrainFramesGPU] slots=1/2, delayed submission, slot reuse/growth, changed LOD/culling/VS/TES/Shadow/interaction/detail parameters PASS\n";
+
+    auto rvtAsset = std::make_shared<Vans::VansTerrainAsset>();
+    rvtAsset->width = rvtAsset->height = 4;
+    rvtAsset->heights.resize(16);
+    for (auto& splat : rvtAsset->splatPixels)
+        splat.resize(16 * 4);
+    for (std::size_t texel = 0; texel < 16; ++texel)
+        rvtAsset->splatPixels[0][texel * 4] = 255;
+    rvtAsset->settings.terrainSize = 32.0f;
+    rvtAsset->settings.maxHeight = 1.0f;
+    rvtAsset->settings.heightOffset = 0.0f;
+    rvtAsset->settings.tessellationEnabled = false;
+    rvtAsset->settings.heightDetailEnabled = false;
+    rvtAsset->settings.rvt.texelsPerMeter = 8.0f;
+    TerrainConfig rvtConfig;
+    rvtConfig.assetGuid = Vans::VansAssetGuid::FromStableName("TerrainGPU", "rvt");
+    rvtConfig.asset = rvtAsset;
+    rvtConfig.layers = {{&textures[3], &textures[1], &textures[3], 1.0f},
+        {&textures[4], &textures[1], &textures[3], 1.0f}};
+    VansTerrain rvtTerrain;
+    rvtTerrain.Init(&device, rvtConfig);
+
+    // 32 m × 8 texels/m gives 2×2 fine pages and a root. Exercise one
+    // feedback-driven fine page separately from the unconditional root.
+    camera.frameParams.z = 3.0f;
+    Check(targets.camera.SetBufferData(&camera, 0, sizeof(camera)), "Terrain RVT camera upload");
+    std::vector<VansTerrainRvtRequest> feedback{{0, 1, 1, 64}};
+    auto& context = const_cast<VansFrameContext&>(device.GetCurrentFrameContext());
+    struct RestoreSerial
+    {
+        VansFrameContext& context;
+        uint64_t previous;
+        ~RestoreSerial() { context.frameNumber = previous; }
+    } restoreSerial{context, context.frameNumber};
+
+    const auto drawRvt = [&](std::uint32_t frameSlot, const std::vector<std::uint8_t>& edit = {},
+        uint32_t feedbackAxis = 2, bool unavailable = false)
+    {
+        ++context.frameNumber;
+        device.ResetFrameStageUploadAllocator();
+        rvtTerrain.UpdateInteraction(frameSlot, {});
+        rvtTerrain.Update(frameSlot, glm::vec3(camera.cameraPosition), projection);
+        auto& command = device.GetCommandBuffer();
+        Check(command.ResetCommandBuffer(false) &&
+            command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT), "Terrain RVT draw begin");
+        if (!edit.empty())
+            Check(rvtTerrain.RecordRegionUpload(command, 1, 1, 1, 2, 2, edit), "Terrain RVT splat region edit");
+        rvtTerrain.RecordRvt(command, frameSlot, {feedbackAxis, &feedback});
+        if (unavailable)
+            rvtTerrain.DisableRvtForFrame(frameSlot, "GPU contract capability failure");
+
+        std::array<VkClearValue, VansGBufferColorAttachmentCount> clear{};
+        VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        begin.renderPass = targets.pass;
+        begin.framebuffer = targets.framebuffer;
+        begin.renderArea = {{0, 0}, {width, width}};
+        begin.clearValueCount = static_cast<std::uint32_t>(clear.size());
+        begin.pClearValues = clear.data();
+        command.BeginRenderPass(begin);
+        GlobalStateData state;
+        state.currentRenderPass = targets.pass;
+        state.viewport = {0, 0, static_cast<float>(width), static_cast<float>(width), 0, 1};
+        state.scissor = {{0, 0}, {width, width}};
+        command.SetViewport(0, {state.viewport});
+        command.SetScissor(0, {state.scissor});
+        std::vector<VkDescriptorSetLayout> layouts{targets.globalLayout, rvtTerrain.m_DescriptorSetLayout, targets.fieldsLayout};
+        std::vector<VkDescriptorSet> sets{targets.globals[0], rvtTerrain.m_DescriptorSets[frameSlot], targets.fields[0]};
+        rvtTerrain.Draw(command, state, layouts, sets);
+        command.EndRenderPass();
+
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {width, width, 1};
+        vkCmdCopyImageToBuffer(command.GetVKCommandBuffer(), targets.images[1].GetImage(),
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, targets.readback.GetNativeBuffer(), 1, &copy);
+        VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host.buffer = targets.readback.GetNativeBuffer();
+        host.size = imageBytes;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, {}, {host}, {});
+        Check(command.EndCommandBufferRecord(), "Terrain RVT draw end");
+        const bool submitted = VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), logic,
+            {command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence, true);
+        rvtTerrain.FinishRvtFrame(submitted);
+        Check(submitted, "Terrain RVT draw submit");
+        targets.readback.InvalidateMappedRange(0, imageBytes);
+        const auto* pixels = static_cast<const glm::vec4*>(targets.readback.GetMappedPtr());
+        const glm::vec4 color = pixels[(width / 2) * width + width / 2];
+        Check(command.ResetCommandBuffer(false), "Terrain RVT draw reset");
+        return color;
+    };
+
+    const float roughness = 1.0f - texels[3].a;
+    const glm::vec4 first{glm::vec3(texels[3]), roughness};
+    const glm::vec4 second{glm::vec3(texels[4]), roughness};
+    const auto packed = [](const glm::vec4& value) { return glm::unpackUnorm4x8(glm::packUnorm4x8(value)); };
+    const auto matches = [](const glm::vec4& a, const glm::vec4& b)
+    {
+        return glm::all(glm::lessThan(glm::abs(a - b), glm::vec4(0.00015f)));
+    };
+    Check(matches(drawRvt(0), first), "Terrain RVT direct path must preserve original material precision");
+    rvtTerrain.SetRvtSettings({true, rvtAsset->settings.rvt.texelsPerMeter});
+    Check(matches(drawRvt(1, {}, 4), packed(first)), "Terrain Deferred must read the computed RGBA8 root cache");
+    const auto cold = rvtTerrain.GetRvtDiagnostics();
+    Check(cold && cold->effective && cold->built == 1 && cold->basePagesPerAxis == 2,
+        "Terrain RVT must compute the fixture root and ignore feedback for another axis");
+    Check(matches(drawRvt(0), packed(first)), "Terrain RVT must keep the root while consuming feedback");
+    const auto detailed = rvtTerrain.GetRvtDiagnostics();
+    Check(detailed && detailed->built == 1 && std::any_of(detailed->pages.begin(), detailed->pages.end(),
+        [](const auto& page) { return page.mip == 0 && page.x == 1 && page.z == 1 && page.mapped; }),
+        "Terrain RVT feedback must build and map the requested fine page");
+    Check(matches(drawRvt(1), packed(first)), "Terrain RVT must reuse cache in another frame slot");
+    const auto warm = rvtTerrain.GetRvtDiagnostics();
+    Check(warm && warm->built == 0, "Terrain RVT stable frame must not rebake");
+    Check(matches(drawRvt(0, {}, 2, true), first) && !rvtTerrain.GetRvtDiagnostics()->effective,
+        "Unavailable RVT capability must disable the actual table consumer for that frame");
+    Check(matches(drawRvt(0), packed(first)) && rvtTerrain.GetRvtDiagnostics()->effective &&
+        rvtTerrain.GetRvtDiagnostics()->built == 0,
+        "RVT capability recovery must restore the mapped header and retain warm pages");
+
+    // Central 2×2 control texels switch the sampled interior from layer 0 to layer 1.
+    std::vector<std::uint8_t> edit(2 * 2 * 4);
+    for (std::size_t texel = 0; texel < 4; ++texel)
+        edit[texel * 4 + 1] = 255;
+    Check(matches(drawRvt(1, edit), packed(second)), "Terrain RVT splat edit must update the sampled page immediately");
+    const auto dirty = rvtTerrain.GetRvtDiagnostics();
+    Check(dirty && dirty->built == 2, "Terrain RVT splat region upload must rebake the root and affected fine page");
+    rvtTerrain.SetRvtSettings({false, rvtAsset->settings.rvt.texelsPerMeter});
+    Check(matches(drawRvt(0), second), "Terrain RVT disable must sample the edited source material directly");
+    std::cout << "[TerrainRvtGPU] root and feedback bake, stale axis, RGBA8 Deferred readback, warm slot reuse, splat edit rebake, disable PASS\n";
+
+    // Fill the physical cache, then exercise measured-demand admission. Tiny
+    // new requests retain exact direct shading; stronger requests replace an
+    // unreferenced slot without increasing capacity or waiting for the GPU.
+    rvtTerrain.SetRvtSettings({true, 64.0f});
+    feedback.clear();
+    for (uint32_t x = 0; x < 255; ++x)
+        feedback.push_back({0, x % 16, x / 16, 100});
+    for (uint32_t frame = 0; frame < 34; ++frame)
+        drawRvt(frame % 2, {}, 16);
+    Check(rvtTerrain.GetRvtDiagnostics()->pages.size() == 256 &&
+        rvtTerrain.GetRvtDiagnostics()->built == 0, "Terrain RVT full cache must converge");
+    feedback = {{0, 15, 15, 1}};
+    drawRvt(0, {}, 16);
+    const auto deferred = rvtTerrain.GetRvtDiagnostics();
+    Check(deferred->built == 0 && deferred->evicted == 0 && deferred->queued == 1,
+        "A tiny new GPU request must not evict a stronger recent cached page");
+    feedback[0].pixels = 200;
+    drawRvt(1, {}, 16);
+    const auto admitted = rvtTerrain.GetRvtDiagnostics();
+    Check(admitted->built == 1 && admitted->evicted == 1,
+        "A stronger measured GPU request must replace an unreferenced page");
+    rvtTerrain.SetRvtSettings({false, 64.0f});
+    Check(matches(drawRvt(0), second), "Base admission must preserve direct material evaluation");
+    std::cout << "[TerrainRvtAdmissionGPU] capacity=256 full-cache convergence, weaker demand retained, stronger demand admitted, direct fallback PASS\n";
+
+    // Feed the actual Terrain GBuffer through the production GPU feedback pass.
+    // This headless contract submits explicitly, so give its retired context a
+    // recording serial; production obtains this serial from the frame ring.
+    context.frameNumber = std::max(uint64_t{1}, context.frameNumber);
+    VansTerrainRvtFeedback gpuFeedback(device);
+    auto& feedbackCommand = device.GetCommandBuffer();
+    Check(feedbackCommand.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+        "Terrain feedback command begin");
+    std::vector<VkImageMemoryBarrier> sampled;
+    for (const auto index : {2u, 3u})
+    {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = targets.images[index].GetImage();
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        sampled.push_back(barrier);
+    }
+    feedbackCommand.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {}, {}, sampled);
+    constexpr uint32_t feedbackAxis = 128;
+    const uint32_t occupancyBits = (4 * feedbackAxis * feedbackAxis - 1) / 3;
+    const std::vector<uint32_t> occupancy((occupancyBits + 31) / 32, UINT32_MAX);
+    constexpr uint64_t coverageGeneration = 7, sceneEpoch = 42;
+    Check(gpuFeedback.Prepare(feedbackCommand, 0, targets.images[2], targets.images[3],
+        occupancy.size() * sizeof(uint32_t)), "Terrain feedback capability preparation");
+    gpuFeedback.Record(feedbackCommand, 0, targets.images[2], targets.images[3], 32.0f,
+        0.001f, 0.0f, feedbackAxis, feedbackAxis, occupancy, coverageGeneration, sceneEpoch);
+    Check(feedbackCommand.EndCommandBufferRecord() && VansVKCommandBuffer::SubmitCommands(
+        device.GetGraphicsQueue(), logic, {feedbackCommand.GetVKCommandBuffer()}, {}, {},
+        feedbackCommand.m_CommandBufferFinishSubmitFence, true), "Terrain feedback GPU submit");
+    gpuFeedback.FinishFrame(0, true);
+    gpuFeedback.ConsumeRetired(0, sceneEpoch);
+    const auto baseDemand = gpuFeedback.BaseDemand();
+    const auto pcgDemand = gpuFeedback.PcgDemand(feedbackAxis, coverageGeneration);
+    Check(baseDemand.axis == feedbackAxis && !baseDemand.Pages().empty() &&
+        pcgDemand.axis == feedbackAxis && !pcgDemand.Pages().empty(),
+        "Terrain actual GPU feedback must decode both caches");
+    const auto hasMip = [](const auto& pages, uint32_t mip)
+    {
+        return std::any_of(pages.begin(), pages.end(), [mip](const auto& page) { return page.mip == mip && page.pixels; });
+    };
+    Check(hasMip(baseDemand.Pages(), 5) && hasMip(baseDemand.Pages(), 6) &&
+        hasMip(pcgDemand.Pages(), 6) && hasMip(pcgDemand.Pages(), 7),
+        "Low-resolution feedback must retain full-resolution Terrain gradients and adjacent mip requests");
+    Check(gpuFeedback.PcgDemand(feedbackAxis, coverageGeneration + 1).Pages().empty(),
+        "Terrain feedback must reject stale PCG coverage");
+    const auto previews = gpuFeedback.PreviewImages();
+    Check(!previews.empty() && previews[0]->GetImageDimension().width == width / TERRAIN_RVT_FEEDBACK_SCALE &&
+        previews[0]->GetImageDimension().height == width / TERRAIN_RVT_FEEDBACK_SCALE,
+        "Terrain feedback must use the shared reduced-resolution output size");
+    Check(feedbackCommand.ResetCommandBuffer(false), "Terrain feedback command reset");
+    gpuFeedback.ResetDemand();
+    Check(gpuFeedback.BaseDemand().Pages().empty() && gpuFeedback.PreviewImages().empty(),
+        "Terrain feedback reset must retire demand and preview publication");
+    std::cout << "[TerrainRvtFeedbackGPU] actual Terrain GBuffer, reduced output, floor/ceil mip+page hash, retired readback, stale generation and reset PASS\n";
 }

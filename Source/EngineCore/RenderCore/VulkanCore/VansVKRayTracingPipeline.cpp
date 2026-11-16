@@ -12,18 +12,58 @@
 
 namespace VansGraphics
 {
+    bool VansVKDevice::PrepareGIResourceCandidate(const VansGISettings& settings,const VansRayTracingGeometry& geometry,
+        const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials)
+	{
+		if (!m_Scene) return false;
+        auto* materialManager=m_Scene->GetMaterialManager();
+        VansVKSSGI candidateSSGI;
+        VansRuntimeRenderTextureManager candidateTextures;
+        bool replacingSSGI=false;
+		try
+		{
+            replacingSSGI=materialManager && (!materialManager->m_SSGI.shader ||
+                materialManager->m_SSGI.directional!=(settings.mode==VansGIMode::FixedWorldDDGI) ||
+                materialManager->m_SSGI.partitioned!=(settings.mode==VansGIMode::FixedWorldDDGI&&!settings.fullAngularScreenReference));
+            if(replacingSSGI)candidateSSGI.Initialize(*this,m_MaintenanceGraphicsCommandBuffer,candidateTextures,
+                settings,m_RenderWidth,m_RenderHeight,false);
+            if (!rayTracingContext.CreateRayTracingResource(this, &m_MaintenanceGraphicsCommandBuffer, m_Scene, geometry, settings, materials))
+            {
+                if(replacingSSGI)candidateSSGI.Destroy(m_VansVKLogicDevice,candidateTextures);
+                if(materialManager)materialManager->m_SSGI.RefreshMemory(materialManager->m_RuntimeRenderTextureManager);
+                return false;
+            }
+            if(replacingSSGI)
+            {
+                materialManager->m_SSGI.CommitReplacement(m_VansVKLogicDevice,candidateSSGI,candidateTextures,
+                    materialManager->m_RuntimeRenderTextureManager);
+                replacingSSGI=false;
+            }
+            return true;
+        }
+        catch(const std::exception& error)
+        {
+            if(replacingSSGI)candidateSSGI.Destroy(m_VansVKLogicDevice,candidateTextures);
+            if(materialManager)materialManager->m_SSGI.RefreshMemory(materialManager->m_RuntimeRenderTextureManager);
+            VANS_LOG_ERROR("[GI] Candidate preparation failed: "<<error.what());return false;
+        }
+    }
+
 	bool VansVKDevice::ApplyGISettingsAtSafePoint(const VansGISettings& settings,
         const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials, bool forceRebuild)
 	{
 		if (!m_Scene) return false;
 		try
 		{
+			const auto& applied = rayTracingContext.GetAppliedSettings();
+			const bool screenHistoryChanged = settings.mode == VansGIMode::FixedWorldDDGI &&
+                (applied.fullAngularWorldFallbackReference != settings.fullAngularWorldFallbackReference ||
+                    applied.screenProbeHardwareTraceDistance != settings.screenProbeHardwareTraceDistance);
 			const bool rebuild = forceRebuild ||
-				!GISettingsResourceLayoutEquals(rayTracingContext.GetAppliedSettings(), settings);
+				!GISettingsResourceLayoutEquals(applied, settings);
 			if (rebuild)
 			{
-				if (!rayTracingContext.CreateRayTracingResource(this, &m_MaintenanceGraphicsCommandBuffer, m_Scene, m_Scene->GetRayTracingGeometry(), settings, materials))
-					return false;
+                if(!PrepareGIResourceCandidate(settings,m_Scene->GetRayTracingGeometry(),materials))return false;
 				if (auto* materials = m_Scene->GetMaterialManager())
 				{
 					materials->m_AmbientSkyCache.Destroy(m_VansVKLogicDevice, materials->m_RuntimeRenderTextureManager);
@@ -38,6 +78,8 @@ namespace VansGraphics
 			}
 			else rayTracingContext.UpdateGISettings(this, &m_MaintenanceGraphicsCommandBuffer, settings);
 			UploadSSGIParams(settings);
+            if (screenHistoryChanged && !rebuild)
+                m_Scene->GetMaterialManager()->m_SSGI.history.Invalidate();
 			return true;
 		}
 		catch (const std::exception& error)
@@ -55,7 +97,7 @@ namespace VansGraphics
 
 		const VansRenderGIFrameData& giFrame = m_CurrentRenderSceneSnapshot.gi;
 		const bool rebuildProbeResources = giFrame.rebuildProbeResources ||
-            (giFrame.settings.world.enabled && rayTracingContext.NeedsWorldSourceRebuild());
+            rayTracingContext.NeedsResourceRebuild();
 		const bool updateParams = giFrame.updateParameters;
 		if (!rebuildProbeResources && !updateParams)
 			return;
@@ -72,25 +114,20 @@ namespace VansGraphics
 
 	void VansVKDevice::UpdateGITrace(VansVKCommandBuffer& computeCmd)
 	{
-        // Feedback 只依赖上帧 GIProbeUpdate 完成；不要求上帧最终 Graphics fence
-        // 已退役。这样调度器仍按原顺序消费反馈，未来可让 Graphics 尾段在途。
-        if (const VkFence feedbackFence = rayTracingContext.GetPendingGIProbeFeedbackFence();
-            feedbackFence != VK_NULL_HANDLE)
-        {
-            VANS_PROFILE_WAIT(GIProfileScope(GICostStage::FeedbackWait));
-            if (VansGraphics::vkWaitForFences(m_VansVKLogicDevice, 1, &feedbackFence,
-                    VK_TRUE, UINT64_MAX) != VK_SUCCESS)
-                throw std::runtime_error("Failed to wait for previous GI probe feedback");
-            rayTracingContext.CompleteGIProbeUpdate(feedbackFence);
-        }
         rayTracingContext.SetWorldViewCenter(m_CurrentRenderView.position);
-        rayTracingContext.SetProbeViewPrediction(m_CurrentRenderView.projection*m_CurrentRenderView.view,m_CurrentRenderView.position);
+        // 复用本帧相机上传已生成的 jitter；不重新推进序列或读取前端相机。
+        const glm::vec2 temporalJitterNdc=m_CameraTemporalJitter.ndcOffset;
+        rayTracingContext.SetProbeViewPrediction(m_CurrentRenderView.projection*m_CurrentRenderView.view,
+            m_CurrentRenderView.position,temporalJitterNdc);
 		VansMaterialManager* materialManager = m_Scene->GetMaterialManager();
 		rayTracingContext.PrepareGIProbeUpdate(
 			m_CurrentRenderSceneSnapshot.light, materialManager->m_SSGI.history,
             m_AsyncComputeEnabled ? CurrentFrameContext().giProbeUpdateFence : CurrentFrameContext().graphicsFence,
-            m_GILightingContentChanges);
+            m_GILightingContentChanges, GetFrameRecordingSerial());
         m_GILightingContentChanges = {};
+        // Fixed-world Demand always sees a current header, even while RT is unready/disabled.
+        if (m_CurrentRenderSceneSnapshot.features.usesFixedWorldGI)
+            UpdateGIReceiverBias(computeCmd, false);
 		const VkCommandBuffer commandBuffer = computeCmd.GetVKCommandBuffer();
 		const Vans::VansGpuQueueLane queueLane = m_AsyncComputeEnabled
 			? Vans::VansGpuQueueLane::Compute

@@ -2,8 +2,6 @@
 
 #include "VansMeshGeometryReadback.h"
 #include "../VansRenderNode.h"
-#include "../VulkanCore/VansRenderPass.h"
-#include "../VulkanCore/VansShader.h"
 #include "../../PhysicsCore/VansCollisionLayerManager.h"
 #include "../../PhysicsCore/VansPhysicsNode.h"
 #include "../../PhysicsCore/VansPhysicsQuery.h"
@@ -17,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace VansGraphics
@@ -67,7 +66,7 @@ bool Supported(const VansRenderNode* node)
     return material && material->m_MaterialType == VAN_PBR && !material->m_AlphaTestEnabled &&
 		node->GetNodeType() == OPAQUE_NODE && node->m_Mesh && !node->m_HasSkeletonBone &&
 		!node->m_AnimationEnabled &&
-        node->m_VertexDeformationState.BuildFeatureMask() == 0;
+        node->BuildVertexFeatureMask() == 0;
 }
 
 }
@@ -129,19 +128,19 @@ bool VansSceneSurfaceQuery::Prepare(VansVKDevice& device, std::string& error)
 
         const auto* render = renders->Get(header.self);
         if (!render) continue;
-        for (VansRenderNode* node : Nodes(*render))
+        const auto nodes = Nodes(*render);
+        for (std::size_t renderIndex = 0; renderIndex < nodes.size(); ++renderIndex)
         {
+            auto* node = nodes[renderIndex];
             if (moving || !Supported(node))
             {
                 if (collider.IsValid()) unsupportedOwners.insert(EntityKey(colliderOwner));
                 continue;
             }
             if (meshSet.insert(node->m_Mesh).second) meshes.push_back(node->m_Mesh);
-            const auto* shader = node->m_Material->GetPassShader(VansPass::GBUFFER);
-            const bool twoSided = shader &&
-                shader->GetPipelineProgramDesc().graphicsState.cullMode == VK_CULL_MODE_NONE;
-            pending.m_Instances.push_back({header.self, collider, node, 0u, twoSided});
-            if (collider.IsValid()) pending.m_GeometryOwners.insert(EntityKey(colliderOwner));
+            const auto instanceIndex = static_cast<std::uint32_t>(pending.m_Instances.size());
+            pending.m_Instances.push_back({header.self, collider, node->m_Mesh, renderIndex, node->m_TransformID});
+            if (collider.IsValid()) pending.m_GeometryOwners[EntityKey(colliderOwner)].push_back(instanceIndex);
         }
     }
     for (const std::uint64_t owner : unsupportedOwners) pending.m_GeometryOwners.erase(owner);
@@ -158,21 +157,31 @@ bool VansSceneSurfaceQuery::Prepare(VansVKDevice& device, std::string& error)
     return true;
 }
 
+const VansRenderNode* VansSceneSurfaceQuery::ResolveNode(const Instance& instance,
+    const Vans::VansRuntimeRenderComponent* render)
+{
+    if (!render || instance.renderIndex > render->renderNodes.size())
+        return nullptr;
+    const auto* node = instance.renderIndex < render->renderNodes.size()
+        ? render->renderNodes[instance.renderIndex] : render->renderNode;
+    return node && node->m_Mesh == instance.mesh && node->m_TransformID == instance.transformId ? node : nullptr;
+}
+
 bool VansSceneSurfaceQuery::RebuildInstanceIndex(std::string& error)
 {
     error.clear();
     std::vector<VansSceneTriangleInstance> instances;
     instances.reserve(m_Instances.size());
+    const auto* renders = Storage<Vans::VansRuntimeRenderComponent>(m_World, Vans::VansRuntimeComponentType_Render);
     for (std::uint32_t index = 0; index < m_Instances.size(); ++index)
     {
         Instance& instance = m_Instances[index];
-        instance.transformRevision = instance.node
-            ? Vans::VansTransformStore::GetTransformRevision(instance.node->m_TransformID) : 0u;
-        if (!instance.node || !instance.node->m_Mesh ||
-            !Vans::VansTransformStore::IsAllocated(instance.node->m_TransformID))
+        instance.transformRevision = Vans::VansTransformStore::GetTransformRevision(instance.transformId);
+        const auto* node = ResolveNode(instance, renders ? renders->Get(instance.render) : nullptr);
+        if (!node || !Vans::VansTransformStore::IsAllocated(instance.transformId))
             continue;
-        instances.push_back({instance.node->m_Mesh, instance.node->GetTransformMatrix(),
-            index, uint64_t(UINT32_MAX - index), instance.twoSided});
+        instances.push_back({instance.mesh, Vans::VansTransformStore::Read(instance.transformId).GetModelMatrix(),
+            index, uint64_t(UINT32_MAX - index)});
     }
     if (!m_Triangles.BuildInstances(std::move(instances), error)) return false;
     m_TransformRevision = Vans::VansTransformStore::GetRevision();
@@ -183,7 +192,16 @@ bool VansSceneSurfaceQuery::GeometryCovers(Vans::VansEntityHandle owner) const
 {
     if (m_GeometryProvider.coversStaticOwner)
         return m_GeometryProvider.coversStaticOwner(owner);
-    return m_GeometryOwners.count(EntityKey(owner)) != 0u;
+    const auto found = m_GeometryOwners.find(EntityKey(owner));
+    if (found == m_GeometryOwners.end())
+        return false;
+    const auto* renders = Storage<Vans::VansRuntimeRenderComponent>(m_World, Vans::VansRuntimeComponentType_Render);
+    return renders && std::all_of(found->second.begin(), found->second.end(), [&](std::uint32_t index)
+    {
+        const auto& instance = m_Instances[index];
+        const auto* node = ResolveNode(instance, renders->Get(instance.render));
+        return Supported(node) && node->IsEnabled() && m_World.IsComponentEffectivelyEnabled(instance.render);
+    });
 }
 
 bool VansSceneSurfaceQuery::QueryGeometry(const Vans::VansSurfaceQueryRequest& request,
@@ -205,8 +223,7 @@ bool VansSceneSurfaceQuery::QueryGeometry(const Vans::VansSurfaceQueryRequest& r
         const bool indexedTransformChanged = std::any_of(
             m_Instances.begin(), m_Instances.end(), [](const Instance& instance)
             {
-                return instance.node && instance.transformRevision !=
-                    VansTransformStore::GetTransformRevision(instance.node->m_TransformID);
+                return instance.transformRevision != VansTransformStore::GetTransformRevision(instance.transformId);
             });
         if (indexedTransformChanged)
         {
@@ -230,10 +247,8 @@ bool VansSceneSurfaceQuery::QueryGeometry(const Vans::VansSurfaceQueryRequest& r
         if (!header || !header->effectiveEnabled || !render ||
             BelongsTo(m_World, header->owner, request.owner) ||
             BelongsTo(m_World, header->owner, request.instigator)) return false;
-        if (render->renderNode != instance.node &&
-            std::find(render->renderNodes.begin(), render->renderNodes.end(), instance.node) ==
-                render->renderNodes.end()) return false;
-        if (!instance.node->IsEnabled() || !Supported(instance.node)) return false;
+        const auto* node = ResolveNode(instance, render);
+        if (!Supported(node) || !node->IsEnabled()) return false;
         layer = 0;
         if (instance.collider.IsValid())
         {

@@ -61,6 +61,9 @@ namespace Vans
 		VansShaderDependencyScanResult ScanDependencies(const VansShaderCompileRequest& request) const;
 		VansShaderCompileResult Compile(const VansShaderCompileRequest& request) const;
 
+		static bool ResolveProgramStages(const std::filesystem::path& folder,
+			const std::vector<std::filesystem::path>& explicitFiles,
+			std::vector<VansShaderStageCompileSource>& stages, std::string& error);
 		static bool IsShaderSourceExtension(const std::filesystem::path& path);
 	};
 }

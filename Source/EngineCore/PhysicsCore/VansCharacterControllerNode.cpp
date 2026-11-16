@@ -95,6 +95,22 @@ namespace VansEngine
             const PxRigidActor* m_IgnoredActor;
             PxQueryHitType::Enum m_AcceptedType;
         };
+
+        class VansCCTPairFilter final : public PxControllerFilterCallback
+        {
+        public:
+            bool filter(const PxController& a, const PxController& b) override
+            {
+                return CanCollide(a) && CanCollide(b);
+            }
+
+        private:
+            static bool CanCollide(const PxController& controller)
+            {
+                const auto* node = static_cast<const VansCharacterControllerNode*>(controller.getUserData());
+                return !node || (node->IsEnabled() && node->IsCollisionEnabled());
+            }
+        };
     }
 
     VansCharacterControllerNode::VansCharacterControllerNode()
@@ -298,7 +314,8 @@ namespace VansEngine
                         m_PendingDisplacement.y,
                         m_PendingDisplacement.z);
             VansCCTQueryFilterCallback queryFilterCallback;
-            PxControllerFilters filters(&m_Native->filterData, &queryFilterCallback, nullptr);
+            VansCCTPairFilter pairFilter;
+            PxControllerFilters filters(&m_Native->filterData, &queryFilterCallback, &pairFilter);
 			if (m_PendingSubsteps)
 			{
 				Vans::VansCharacterMotionStep step;

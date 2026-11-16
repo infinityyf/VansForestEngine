@@ -21,17 +21,21 @@ TransparencyRetainedRange TransparencyGetRetainedRange(uvec2 pixel)
     value.status = TRANSPARENCY_RANGE_REPLAY;
     if (page >= transparencyFrame.activeTileCapacity) return value;
     uint dense = TransparencyDensePixel(pixel, transparencyFrame);
-    value.frontStart = dense * VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
-    while (value.frontCount < VANS_TRANSPARENCY_FRONT_LAYER_COUNT &&
-        transparencyFrontKeys[value.frontStart + value.frontCount].x != VANS_TRANSPARENCY_EMPTY_KEY) ++value.frontCount;
+    const bool packed = TransparencyUsesPackedRecords(transparencyFrame);
+    if (!packed)
+    {
+        value.frontStart = dense * VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
+        while (value.frontCount < VANS_TRANSPARENCY_FRONT_LAYER_COUNT &&
+            transparencyFrontKeys[value.frontStart + value.frontCount].x != VANS_TRANSPARENCY_EMPTY_KEY) ++value.frontCount;
+    }
     uint pixels = transparencyFrame.frontKeyCapacity / VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
     uint count = transparencyMetadata[transparencyFrame.protectedCountOffset + dense];
     uint offset = transparencyMetadata[transparencyFrame.protectedCountOffset + pixels + dense];
     if (count > transparencyFrame.protectedRecordCapacity || offset > transparencyFrame.protectedRecordCapacity-count) return value;
     value.status = TRANSPARENCY_RANGE_INVALID;
     if (transparencyMetadata[transparencyFrame.protectedCountOffset + 2u*pixels + dense] != count ||
-        (count != 0u && value.frontCount != VANS_TRANSPARENCY_FRONT_LAYER_COUNT)) return value;
-    value.protectedStart = transparencyFrame.frontKeyCapacity + offset;
+        (!packed && count != 0u && value.frontCount != VANS_TRANSPARENCY_FRONT_LAYER_COUNT)) return value;
+    value.protectedStart = packed ? offset : transparencyFrame.frontKeyCapacity + offset;
     value.protectedCount = count;
     value.status = value.frontCount + count == 0u ? TRANSPARENCY_RANGE_EMPTY : TRANSPARENCY_RANGE_COMPLETE;
     return value;

@@ -1,13 +1,12 @@
 #include "VansEditorConfiguration.h"
 
 #include "../AssetCore/Serialization/VansJsonDocumentCodec.h"
+#include "../AssetCore/Storage/VansFileStorage.h"
 
 #include <Windows.h>
 #include <nlohmann/json.hpp>
 
 #include <cmath>
-#include <fstream>
-#include <iterator>
 #include <set>
 
 namespace VansGraphics
@@ -268,14 +267,13 @@ bool VansEditorConfiguration::Load(
 	VansEditorConfiguration& configuration,
 	std::string& error)
 {
-	std::ifstream input(path, std::ios::binary);
-	if (!input)
+	Vans::VansScopedIOContext context(Vans::VansIODomain::SourceResource, "Editor.LoadBuiltInConfiguration");
+	std::string bytes;
+	if (!Vans::VansFileStorage::ReadAllBytes(path, bytes, error))
 	{
-		error = "Editor configuration file is unavailable: " + path.string();
+		error = "Editor configuration file is unavailable: " + path.string() + " (" + error + ")";
 		return false;
 	}
-	const std::string bytes{
-		std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>() };
 	if (!Decode(bytes, configuration, error))
 	{
 		error = path.string() + ": " + error;

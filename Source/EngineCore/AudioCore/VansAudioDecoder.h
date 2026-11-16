@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <atomic>
 #include <vector>
 #include <cstdint>
 #include <mutex>
@@ -41,7 +42,8 @@ namespace VansEngine
         // targetSampleRate  : output sample rate, -1 keeps source rate
         bool Open(const std::string& filePath,
                   int targetChannels   = 2,
-                  int targetSampleRate = 48000);
+                  int targetSampleRate = 48000,
+                  const std::atomic<bool>* stopRequested = nullptr);
 
         void Close();
 

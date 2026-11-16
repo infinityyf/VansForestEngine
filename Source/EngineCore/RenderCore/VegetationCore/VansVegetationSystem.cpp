@@ -4,6 +4,8 @@
 #include "../VulkanCore/VansVKDevice.h"
 #include "../VansMaterial.h"
 #include "../VansShaderManager.h"
+#include "../BRDFData/VansLightFrameTypes.h"
+#include "../GeometryCore/VansRenderBoundsIndex.h"
 #include "../../Util/VansLog.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <random>
@@ -20,6 +22,16 @@ using namespace VansGraphics;
 
 namespace
 {
+    constexpr uint32_t ReflectionTreeChunk = 64;
+
+    bool TreeShadowBoundsIntersect(const VansRenderAABB& bounds, const VansRenderClipFrustum& frustum)
+    {
+        if (!bounds.IsValid()) return false;
+        // 对应 TreeCull 每个实例球体的 1% 加 1 cm 安全边界。
+        const glm::vec3 margin = (bounds.max - bounds.min) * .005f + .01f;
+        return frustum.IntersectsAABB(bounds.min - margin, bounds.max + margin);
+    }
+
 	bool SupportsTreeMaterial(const VansMaterial* material)
 	{
 		if (!material)
@@ -70,12 +82,18 @@ void VansVegetationSystem::Init(VkDevice device, std::vector<GrassInstance> gras
 	BuildGrassWorkgroups(static_cast<uint32_t>(m_GrassInstancesCPU.size()), m_GrassStorageRanges);
     m_TreeInstancesCPU = std::move(trees);
     m_WorldShadowBounds={};
+    m_TreeMeshShadowBounds={};
     for (const auto& tree:m_TreeInstancesCPU)
     {
         const auto b=tree.staticBoundsSphere;
         m_WorldShadowBounds.min=glm::min(m_WorldShadowBounds.min,glm::vec3(b)-b.w);
         m_WorldShadowBounds.max=glm::max(m_WorldShadowBounds.max,glm::vec3(b)+b.w);
+        const auto windBounds = tree.boundsSphere;
+        m_TreeMeshShadowBounds.min = glm::min(m_TreeMeshShadowBounds.min, glm::vec3(windBounds) - windBounds.w);
+        m_TreeMeshShadowBounds.max = glm::max(m_TreeMeshShadowBounds.max, glm::vec3(windBounds) + windBounds.w);
     }
+    m_TreeMeshShadowBounds.min = glm::min(m_TreeMeshShadowBounds.min, m_WorldShadowBounds.min);
+    m_TreeMeshShadowBounds.max = glm::max(m_TreeMeshShadowBounds.max, m_WorldShadowBounds.max);
 	if (!m_TreeInstancesCPU.empty() && !m_TreeLodSettings)
 		throw std::invalid_argument("Tree instances require explicit Plant LOD settings.");
 	m_InstanceCount = static_cast<uint32_t>(m_GrassInstancesCPU.size());
@@ -83,7 +101,11 @@ void VansVegetationSystem::Init(VkDevice device, std::vector<GrassInstance> gras
 	if (m_InstanceCount > 0)
 	{
 		if (std::any_of(m_RenderConfigs.begin(), m_RenderConfigs.end(), [](const auto& part) { return part.proceduralBlade; }))
-			CreateTemplateMesh(device);
+		{
+			m_TemplateMesh = BuildGrassBladeMesh(device, boneCountPerInstance, m_BladeHeight, m_BladeWidthRoot).release();
+			m_VertexCount = m_TemplateMesh->GetMeshVertexCount();
+			m_IndexCount = m_TemplateMesh->GetIndexCount();
+		}
 		CreateInstanceBuffer(device);
 		CreateBoneBuffer(device);
 		CreateBoneMatrixBuffer(device);
@@ -124,13 +146,11 @@ void VansVegetationSystem::Init(VkDevice device, std::vector<GrassInstance> gras
 //      |      |
 //      v0────v1        - sub-row 0 (root, t = 0)
 // ============================================================================
-void VansVegetationSystem::CreateTemplateMesh(VkDevice device)
+std::unique_ptr<VansMesh> VansGraphics::BuildGrassBladeMesh(VkDevice device, uint32_t boneCount, float h, float w)
 {
-	const uint32_t segments = m_BoneCountPerInstance - 1; // 5 bone segments
+	const uint32_t segments = boneCount - 1; // 5 bone segments
 	const uint32_t SUB_DIVS = 3;  // subdivisions per segment
 	const uint32_t totalRows = segments * SUB_DIVS; // number of left/right pair rows
-	const float h = m_BladeHeight;
-	const float w = m_BladeWidthRoot;
 
 	std::vector<GrassVertex> vertices;
 	vertices.reserve(totalRows * 2 + 1);
@@ -169,7 +189,7 @@ void VansVegetationSystem::CreateTemplateMesh(VkDevice device)
 	vertices.push_back(tip);
 	rawPositions.push_back(0.0f); rawPositions.push_back(h); rawPositions.push_back(0.0f);
 
-	m_VertexCount = static_cast<uint32_t>(vertices.size());
+	const auto vertexCount = static_cast<uint32_t>(vertices.size());
 
 	// Indices: quads (2 triangles each) for all adjacent rows + tip triangles
 	std::vector<uint32_t> indices;
@@ -188,10 +208,10 @@ void VansVegetationSystem::CreateTemplateMesh(VkDevice device)
 	// Tip triangle
 	uint32_t lastLeft  = (totalRows - 1) * 2;
 	uint32_t lastRight = (totalRows - 1) * 2 + 1;
-	uint32_t tipIdx    = m_VertexCount - 1;
+	uint32_t tipIdx    = vertexCount - 1;
 	indices.push_back(lastLeft);  indices.push_back(lastRight); indices.push_back(tipIdx);
 
-	m_IndexCount = static_cast<uint32_t>(indices.size());
+	const auto indexCount = static_cast<uint32_t>(indices.size());
 
 	// GrassVertex、Grass.vert 与标准导入 Mesh 使用相同的顶点语义顺序。
 	//   loc 0: vec3 position
@@ -207,13 +227,14 @@ void VansVegetationSystem::CreateTemplateMesh(VkDevice device)
 	};
 
 	// Build a real VansMesh from the generated data
-	m_TemplateMesh = new VansMesh(/*needCPUData=*/true);
-	m_TemplateMesh->InitFromRawData(
+	auto mesh = std::make_unique<VansMesh>(/*needCPUData=*/true);
+	mesh->InitFromRawData(
 		device,
-		vertices.data(), m_VertexCount, static_cast<uint32_t>(sizeof(GrassVertex)),
-		indices.data(), m_IndexCount,
+		vertices.data(), vertexCount, static_cast<uint32_t>(sizeof(GrassVertex)),
+		indices.data(), indexCount,
 		bindings, attribs,
 		rawPositions);
+	return mesh;
 }
 
 // 只上传 PCG 的确定结果，渲染层不拥有 Mask 或随机摆放规则。
@@ -249,78 +270,32 @@ void VansVegetationSystem::CreateBoneBuffer(VkDevice device)
 void VansVegetationSystem::InitializeGrassBones(GrassBone* bones, const GrassInstance* instances,
 	uint32_t count, uint32_t stride) const
 {
-
-	float baseSegLength = m_BladeHeight / static_cast<float>(m_BoneCountPerInstance - 1);
-
-	const float maxTiltRad = glm::radians(m_RestTipBendDegrees);
-
-	// Bone roots come directly from the generated instances so mask rejection stays in sync.
-	const float restAzimuth = 0.0f;
-	const float twoPi     = 6.28318530718f;
-
 	for (uint32_t local = 0; local < count; ++local)
+		BuildGrassRestBones(bones + local, stride, instances[local], m_BoneCountPerInstance,
+			m_BladeHeight, m_InitLeanDeviation, m_RestTipBendDegrees, m_RestRootBendDegrees);
+}
+
+void VansGraphics::BuildGrassRestBones(GrassBone* bones, uint32_t stride, const GrassInstance& instance,
+	uint32_t boneCount, float bladeHeight, float leanDeviation, float tipBend, float rootBend)
+{
+	constexpr float twoPi = 6.28318530718f;
+	const float segments = float(boneCount - 1);
+	const float segmentLength = (bladeHeight / segments) * glm::length(glm::vec3(instance.modelMatrix[1]));
+	const auto up = glm::normalize(glm::vec3(instance.modelMatrix[1]));
+	const auto axisX = glm::normalize(glm::vec3(instance.modelMatrix[0]));
+	const float rotation = float(instance.randomSeed) / float(UINT32_MAX) * twoPi;
+	const float angle = (rotation / twoPi * 2.0f - 1.0f) * leanDeviation;
+	glm::vec3 lean(cosf(angle), 0.0f, sinf(angle));
+	lean -= up * glm::dot(lean, up);
+	lean = glm::length(lean) > 0.0001f ? glm::normalize(lean) : glm::normalize(axisX - up * glm::dot(axisX, up));
+	auto position = glm::vec3(instance.modelMatrix[3]);
+	for (uint32_t bone = 0; bone < boneCount; ++bone)
 	{
-		// Reuse the accepted grass instance for the corresponding bone chain.
-		const GrassInstance& instance = instances[local];
-		glm::vec3 pos = glm::vec3(instance.modelMatrix[3]);
-		const glm::vec3 axisY = glm::normalize(glm::vec3(instance.modelMatrix[1]));
-		const float scale = glm::length(glm::vec3(instance.modelMatrix[1]));
-		const glm::vec3 axisX = glm::normalize(glm::vec3(instance.modelMatrix[0]));
-		float rot = static_cast<float>(instance.randomSeed) / static_cast<float>(UINT32_MAX) * twoPi;
-		if (rot < 0.0f)
-			rot += twoPi;
-
-		// Map rot uniformly over [0,2π]  - deviation  - [-m_InitLeanDeviation, +m_InitLeanDeviation].
-		// (rot/twoPi)  - [0,1), remapped to [-1,+1] then scaled by the deviation limit.
-		float deviation = (rot / twoPi * 2.0f - 1.0f) * m_InitLeanDeviation;
-		float leanAngle = restAzimuth + deviation;
-		glm::vec3 leanDir(cosf(leanAngle), 0.0f, sinf(leanAngle));
-		leanDir -= axisY * glm::dot(leanDir, axisY);
-		leanDir = glm::length(leanDir) > 0.0001f ? glm::normalize(leanDir)
-			: glm::normalize(axisX - axisY * glm::dot(axisX, axisY));
-
-		// Per-instance segment length based on scale
-		float segLength = baseSegLength * scale;
-
-		// Accumulate position along the pre-bent arc
-		glm::vec3 accumPos = pos;
-
-		for (uint32_t j = 0; j < m_BoneCountPerInstance; ++j)
-		{
-			// Threads simulate adjacent instances, so each bone plane is contiguous.
-			uint32_t idx = j * stride + local;
-
-			if (j == 0)
-			{
-				// Root bone: anchored at ground; slight lean already in restOffset
-				glm::vec3 rootRestDir = glm::normalize(
-					axisY * cosf(glm::radians(m_RestRootBendDegrees)) +
-					leanDir * sinf(glm::radians(m_RestRootBendDegrees)));
-				bones[idx].position   = glm::vec4(accumPos, 1.0f);
-				bones[idx].velocity   = glm::vec4(accumPos, 0.0f);
-				bones[idx].restOffset = glm::vec4(rootRestDir * segLength, 0.0f);
-			}
-			else
-			{
-				// Progressive tilt: each bone tilts more toward leanDir
-				float t = static_cast<float>(j) / static_cast<float>(m_BoneCountPerInstance - 1);
-				float tiltAngle = maxTiltRad * t;
-
-				// Rest offset: rotate the up vector toward leanDir by tiltAngle
-				glm::vec3 restDir = glm::normalize(
-					axisY * cosf(tiltAngle) +
-					leanDir * sinf(tiltAngle));
-
-				bones[idx].restOffset = glm::vec4(restDir * segLength, 0.0f);
-
-				// Place bone along the pre-bent arc
-				accumPos += restDir * segLength;
-				bones[idx].position  = glm::vec4(accumPos, 1.0f);
-				bones[idx].velocity  = glm::vec4(accumPos, 0.0f); // prevPos = pos
-			}
-		}
+		const float tilt = bone == 0 ? glm::radians(rootBend) : glm::radians(tipBend) * (float(bone) / segments);
+		const auto offset = glm::normalize(up * cosf(tilt) + lean * sinf(tilt)) * segmentLength;
+		if (bone != 0) position += offset;
+		bones[bone * stride] = {glm::vec4(position, 1.0f), glm::vec4(position, 0.0f), glm::vec4(offset, 0.0f)};
 	}
-
 }
 
 // ============================================================================
@@ -553,22 +528,28 @@ void VansVegetationSystem::CreateLodFactorsBuffer(VkDevice device)
 // 相比原来 2M×10×16B = 320 MB  - SubBladeRoots SSBO，此 UBO  - ~160 字节 -
 // Terrain Y 的采样移到了顶点着色器中执行 -
 // ============================================================================
-void VansVegetationSystem::CreateScatterOffsetUBO(VkDevice device)
+std::array<glm::vec4, 32> VansGraphics::BuildGrassScatterOffsets(
+	uint32_t count, uint32_t seed, float radiusMin, float radiusMax)
 {
-	// 每个散布偏移 - vec4(dx, 0, dz, 0)，sub-blade 0 = (0,0,0,0)
-	std::vector<glm::vec4> offsets(32, glm::vec4(0.0f));
-
-	std::mt19937 rngTuft(m_SubBladeScatterSeed);
-	std::uniform_real_distribution<float> radiusDist(m_SubBladeScatterRadiusMin, m_SubBladeScatterRadiusMax);
+	std::array<glm::vec4, 32> offsets;
+	offsets.fill(glm::vec4(0.0f));
+	std::mt19937 rngTuft(seed);
+	std::uniform_real_distribution<float> radiusDist(radiusMin, radiusMax);
 	std::uniform_real_distribution<float> angleDist(0.0f, 6.28318530718f);
 
-	for (uint32_t s = 1; s < m_SubBladeCount; ++s)
+	for (uint32_t s = 1; s < count; ++s)
 	{
 		float r   = radiusDist(rngTuft);
 		float ang = angleDist(rngTuft);
 		offsets[s] = glm::vec4(r * cosf(ang), 0.0f, r * sinf(ang), 0.0f);
 	}
+	return offsets;
+}
 
+void VansVegetationSystem::CreateScatterOffsetUBO(VkDevice device)
+{
+	const auto offsets = BuildGrassScatterOffsets(m_SubBladeCount, m_SubBladeScatterSeed,
+		m_SubBladeScatterRadiusMin, m_SubBladeScatterRadiusMax);
 	VkDeviceSize bufferSize = sizeof(glm::vec4) * m_SubBladeCount;
 	m_ScatterOffsetUBO.CreatVulkanBuffer(device, bufferSize, VK_FORMAT_R32G32B32A32_SFLOAT,
 		VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -633,6 +614,12 @@ void VansVegetationSystem::LoadTreeShaders(VkDevice device)
 	m_TreeGBufferShader = VansShaderManager::Get().FindGraphicsShader("TreeGBuffer");
     m_TreeBillboardShader=VansShaderManager::Get().FindGraphicsShader("TreeBillboard");
 	m_TreeShadowShader = VansShaderManager::Get().FindGraphicsShader("TreeShadow");
+    if (m_CastShadows)
+    {
+        m_TreeBillboardShadowShader = VansShaderManager::Get().FindGraphicsShader("TreeBillboardShadow");
+        if (!m_TreeBillboardShadowShader)
+            throw std::runtime_error("Tree billboard shadow shader unavailable.");
+    }
 	m_TreeCullShader = VansShaderManager::Get().FindComputeShader("TreeCull");
 	if (!m_TreeGBufferShader)
 		VANS_LOG_WARN("[VegetationSystem] TreeGBuffer shader not found.");
@@ -994,8 +981,13 @@ bool VansVegetationSystem::PrepareTreeCull(VansVKCommandBuffer& computeCmd, uint
 	return true;
 }
 
+bool VansVegetationSystem::FarTreeShadowIntersects(const VansRenderClipFrustum& frustum) const
+{
+    return !m_CullEnabled || TreeShadowBoundsIntersect(m_WorldShadowBounds, frustum);
+}
+
 void VansVegetationSystem::DispatchTreeCull(VansVKCommandBuffer& computeCmd,
-	bool shadowViewValid, uint32_t frameSlot,float renderDeltaSeconds)
+	const VansDirectionalLight* light, uint32_t frameSlot,float renderDeltaSeconds)
 {
 	TreeCullPushConstants pc = {};
 	pc.shadowDistance=m_CullDistance;
@@ -1010,8 +1002,14 @@ void VansVegetationSystem::DispatchTreeCull(VansVKCommandBuffer& computeCmd,
 	pc.hizEnabled = (m_HiZEnabled && m_HiZView != VK_NULL_HANDLE) ? 1u : 0u;
 	pc.hizSampleBias = m_HiZSampleBias;
 	pc.hizMipCount = static_cast<int>(m_HiZMipCount);
-	pc.shadowCascadeCount = m_CastShadows ? ShadowCascadeCount : 0u;
-	pc.shadowViewValid = shadowViewValid ? 1u : 0u;
+	pc.shadowCascadeCount = m_CastShadows ? MeshTreeShadowCascadeCount : 0u;
+	pc.shadowViewValid = light ? 1u : 0u;
+    if (light && m_TreeBillboardShadowShader)
+    {
+        for (uint32_t cascade = MeshTreeShadowCascadeCount; cascade < TreeShadowCascadeCount; ++cascade)
+            if (FarTreeShadowIntersects(VansRenderClipFrustum(light->m_ShadowMatrix[cascade])))
+                pc.farShadowCascadeMask |= 1u << cascade;
+    }
 	computeCmd.EnsureComputeShader(*m_TreeCullShader, { m_GlobalDescSetLayout, m_TreeCullLayout });
 	uint32_t groupsX = (pc.instanceCount + 63u) / 64u;
 	computeCmd.DispatchCompute(*m_TreeCullShader, groupsX, 1, 1,
@@ -1268,13 +1266,35 @@ void VansVegetationSystem::DrawTreeCascadeShadow(VansVKCommandBuffer& graphicsCm
                                                  GlobalStateData& globalState,
                                                  const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
                                                  const std::vector<VkDescriptorSet>& baseDescSets,
-												 int pushConstantTransformIndex, uint32_t frameSlot)
+												 int pushConstantTransformIndex, uint32_t frameSlot, float alphaFootprintScale,
+                                                 const VansRenderClipFrustum* visibilityFrustum)
 {
+	const int cascade = globalState.cascadeIndex;
 	if (!m_CastShadows || !m_TreeEnabled || !m_TreeShadowShader || m_TreeDrawConfigsGPU.empty() ||
-		globalState.cascadeIndex < 0 ||
-		globalState.cascadeIndex >= static_cast<int>(ShadowCascadeCount))
+		cascade < 0 || cascade >= static_cast<int>(TreeShadowCascadeCount) ||
+		cascade > static_cast<int>(MeshTreeShadowCascadeCount))
 		return;
+    if (m_CullEnabled && visibilityFrustum && !TreeShadowBoundsIntersect(m_TreeMeshShadowBounds, *visibilityFrustum))
+        return;
 
+	// 交接处复用最后一级的间接命令和实例列表，投影仍使用目标级联的光源矩阵。
+	const uint32_t visibilityCascade = (std::min)(static_cast<uint32_t>(cascade), MeshTreeShadowCascadeCount - 1u);
+    const uint32_t visibilityBase = static_cast<uint32_t>(m_TreeInstancesCPU.size()) *
+        m_TreeLodCount * (visibilityCascade + 1u);
+    auto layouts = baseDescSetLayouts;
+    layouts.push_back(m_TreeDrawLayout);
+    auto sets = baseDescSets;
+    sets.push_back(VK_NULL_HANDLE);
+    TreeShadowPushConstants pc{};
+    pc.objectIndex = pushConstantTransformIndex;
+    pc.cascadeIndex = cascade;
+    pc.alphaFootprintScale = alphaFootprintScale;
+    pc.windFullDistance = m_TreeLodSettings->midDistance * (1.f - m_TreeLodSettings->hysteresis);
+    pc.windExitDistance = m_TreeLodSettings->midDistance * (1.f + m_TreeLodSettings->hysteresis);
+    pc.windPhase = m_TreeWindCurrent.phase;
+    pc.previousWindPhase = m_TreeWindPrevious.phase;
+    pc.windDirectionSpeed = m_TreeWindCurrent.directionSpeed;
+    pc.previousWindDirectionSpeed = m_TreeWindPrevious.directionSpeed;
 	for (auto& cfg : m_TreeDrawConfigsGPU)
 	{
 		if(cfg.purpose==TreeDrawPurpose::MainOnly)continue;
@@ -1294,10 +1314,7 @@ void VansVegetationSystem::DrawTreeCascadeShadow(VansVKCommandBuffer& graphicsCm
 		globalState.vertexInputBindingDescriptions = &cfg.mesh->m_VertexInputBindingDescriptions;
 		globalState.vertexInputAttributeDescriptions = &cfg.mesh->m_VertexInputAttributeDescriptions;
 
-		std::vector<VkDescriptorSetLayout> layouts = baseDescSetLayouts;
-		layouts.push_back(m_TreeDrawLayout);
-		std::vector<VkDescriptorSet> sets = baseDescSets;
-		sets.push_back(cfg.drawDescSets.at(frameSlot));
+		sets.back() = cfg.drawDescSets.at(frameSlot);
 
 		graphicsCmd.EnsureGraphicsShader(*m_TreeShadowShader, globalState, layouts);
 
@@ -1307,28 +1324,63 @@ void VansVegetationSystem::DrawTreeCascadeShadow(VansVKCommandBuffer& graphicsCm
 		graphicsCmd.BindGraphicsPipeline(*m_TreeShadowShader->GetGraphicsPipeline());
 		graphicsCmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_TreeShadowShader, 0, sets, {});
 
-		TreeShadowPushConstants pc = {};
 		pc.materialIndex = materialIndex;
-		pc.objectIndex = pushConstantTransformIndex;
-		pc.visibleOffset = cfg.visibleOffset + static_cast<uint32_t>(m_TreeInstancesCPU.size()) *
-			m_TreeLodCount * (static_cast<uint32_t>(globalState.cascadeIndex) + 1u);
-		pc.cascadeIndex = globalState.cascadeIndex;
+		pc.visibleOffset = cfg.visibleOffset + visibilityBase;
 		pc.alphaTestEnabled = cfg.partType == TreePartType::Leaves ? 1u : 0u;
         pc.windBoneCount=cfg.visibilityGroupIndex==0?m_TreeWindBoneCount:0u;
-        pc.windFullDistance=m_TreeLodSettings->midDistance*(1.f-m_TreeLodSettings->hysteresis);
-        pc.windExitDistance=m_TreeLodSettings->midDistance*(1.f+m_TreeLodSettings->hysteresis);
-        pc.windPhase=m_TreeWindCurrent.phase;pc.previousWindPhase=m_TreeWindPrevious.phase;
-        pc.windDirectionSpeed=m_TreeWindCurrent.directionSpeed;
-        pc.previousWindDirectionSpeed=m_TreeWindPrevious.directionSpeed;
 		graphicsCmd.UpdatePushConstants(*m_TreeShadowShader->GetGraphicsPipeline(),
 			VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 			0, m_TreeShadowShader->GetPushConstantSize(), &pc);
 
 		graphicsCmd.BindMesh(*cfg.mesh, 0, globalState);
 		graphicsCmd.DrawIndexedIndirect(m_TreeFrames.at(frameSlot).indirectDrawCommands.GetNativeBuffer(),
-			cfg.shadowIndirectDrawOffset + static_cast<uint32_t>(globalState.cascadeIndex) * sizeof(VkDrawIndexedIndirectCommand),
+			cfg.shadowIndirectDrawOffset + visibilityCascade * sizeof(VkDrawIndexedIndirectCommand),
 			1, sizeof(VkDrawIndexedIndirectCommand));
 	}
+}
+
+void VansVegetationSystem::DrawFarTreeCascadeShadow(VansVKCommandBuffer& graphicsCmd,
+    const GlobalStateData& globalState, const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
+    const std::vector<VkDescriptorSet>& baseDescSets, const VansRenderClipFrustum& frustum, uint32_t frameSlot)
+{
+    auto* shader = m_TreeBillboardShadowShader;
+    if (!m_TreeEnabled || !shader || !FarTreeShadowIntersects(frustum))
+        return;
+
+    const uint32_t farIndex = static_cast<uint32_t>(globalState.cascadeIndex) - MeshTreeShadowCascadeCount;
+    const uint32_t list = (1u + MeshTreeShadowCascadeCount) * m_TreeLodCount + farIndex;
+    const auto& frame = m_TreeFrames.at(frameSlot);
+    auto layouts = baseDescSetLayouts;
+    layouts.push_back(m_TreeDrawLayout);
+    auto sets = baseDescSets;
+    sets.push_back(VK_NULL_HANDLE);
+    for (const auto& part : m_TreeDrawConfigsGPU)
+    {
+        if (part.partType != TreePartType::Billboard)
+            continue;
+        const int material = ResolveTreeMaterialIndex(part.material);
+        if (material < 0)
+        {
+            VANS_LOG_WARN("[VegetationSystem] Tree billboard shadow skipped: material '"
+                << part.material->m_AssetName << "' has no GPU PBR material index.");
+            continue;
+        }
+        auto state = globalState;
+        state.vertexInputBindingDescriptions = &part.mesh->m_VertexInputBindingDescriptions;
+        state.vertexInputAttributeDescriptions = &part.mesh->m_VertexInputAttributeDescriptions;
+        sets.back() = part.drawDescSets.at(frameSlot);
+        graphicsCmd.EnsureGraphicsShader(*shader, state, layouts);
+        graphicsCmd.BindGraphicsPipeline(*shader->GetGraphicsPipeline());
+        graphicsCmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *shader, 0, sets, {});
+        const TreeBillboardShadowPushConstants pc{part.billboardAnchorRadius, part.billboardLayout,
+            {material, static_cast<int>(list * part.instanceCapacity), globalState.cascadeIndex, 0}};
+        graphicsCmd.UpdatePushConstants(*shader->GetGraphicsPipeline(),
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        graphicsCmd.BindMesh(*part.mesh, 0, state);
+        graphicsCmd.DrawIndexedIndirect(frame.indirectDrawCommands.GetNativeBuffer(),
+            part.shadowIndirectDrawOffset + farIndex * sizeof(VkDrawIndexedIndirectCommand),
+            1, sizeof(VkDrawIndexedIndirectCommand));
+    }
 }
 
 // ============================================================================
@@ -1400,6 +1452,7 @@ void VansVegetationSystem::Cleanup(VkDevice device)
 	m_TreeGBufferShader = nullptr;
     m_TreeBillboardShader=nullptr;
 	m_TreeShadowShader = nullptr;
+    m_TreeBillboardShadowShader = nullptr;
 	m_TreeCullShader = nullptr;
 }
 
@@ -1451,9 +1504,12 @@ void VansVegetationSystem::BuildTreeResources()
 	if (count == 0 || m_TreeParts.empty()) return;
 	m_TreeLodCount=1;
     for(const auto& part:m_TreeParts)m_TreeLodCount=std::max(m_TreeLodCount,part.lod+1);
-	const uint32_t visibilityListCount = 1u + (m_CastShadows ? ShadowCascadeCount : 0u);
+    const uint32_t meshShadowCount = m_CastShadows ? MeshTreeShadowCascadeCount : 0u;
+    const uint32_t farShadowCount = m_CastShadows ? TreeShadowCascadeCount - MeshTreeShadowCascadeCount : 0u;
+    const uint32_t firstFarList = (1u + meshShadowCount) * m_TreeLodCount;
+	const uint32_t visibilityListCount = firstFarList + farShadowCount;
 	if(m_TreeLodCount>Vans::MaximumModelLodLevelCount+1 ||
-		uint64_t(count)*m_TreeLodCount*visibilityListCount>std::numeric_limits<uint32_t>::max())
+		uint64_t(count)*visibilityListCount>std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("Tree LOD instance capacity exceeded.");
     m_TreeSpeciesInfosCPU.clear();
     for(uint32_t lod=0;lod<m_TreeLodCount;++lod)m_TreeSpeciesInfosCPU.push_back(TreeSpeciesCullInfo{lod*count,count,{0,0}});
@@ -1472,8 +1528,8 @@ void VansVegetationSystem::BuildTreeResources()
 	upload(m_TreeLodStateBuffer, lodStates.data(), lodStates.size() * sizeof(TreeLodStateGPU),
 		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     InitializeTreeWind();
-	std::vector<uint32_t> visibleCounts(m_TreeLodCount*visibilityListCount,0);
-	std::vector<uint32_t> indices(size_t(count)*m_TreeLodCount*visibilityListCount,0);
+	std::vector<uint32_t> visibleCounts(visibilityListCount,0);
+	std::vector<uint32_t> indices(size_t(count)*visibilityListCount,0);
 	for (auto& frame : m_TreeFrames)
 	{
 		upload(frame.visibleCounts, visibleCounts.data(), visibleCounts.size()*sizeof(uint32_t),
@@ -1513,9 +1569,15 @@ void VansVegetationSystem::BuildTreeResources()
 		if (m_CastShadows && cfg.purpose != TreeDrawPurpose::MainOnly)
 		{
 			cfg.shadowIndirectDrawOffset = commands.size() * sizeof(VkDrawIndexedIndirectCommand);
-			for (uint32_t cascade = 0; cascade < ShadowCascadeCount; ++cascade)
+			for (uint32_t cascade = 0; cascade < meshShadowCount; ++cascade)
 				appendCommand(indexCount, (cascade + 1u) * m_TreeLodCount + cfg.visibilityGroupIndex);
 		}
+        if (cfg.partType == TreePartType::Billboard && farShadowCount > 0)
+        {
+            cfg.shadowIndirectDrawOffset = commands.size() * sizeof(VkDrawIndexedIndirectCommand);
+            for (uint32_t cascade = 0; cascade < farShadowCount; ++cascade)
+                appendCommand(indexCount, firstFarList + cascade);
+        }
 		std::vector<VkDescriptorSet> sets;
 		VansVKDescriptorManager::GetInstance()->AllocateDescriptorSet(
 			std::vector<VkDescriptorSetLayout>(VansCommandRecordingConfig::MaximumFramesInFlight, m_TreeDrawLayout),
@@ -1626,8 +1688,6 @@ void VansVegetationSystem::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateD
     auto* shader=VansShaderManager::Get().FindGraphicsShader("TreeWorldShadow");
     if (!shader) throw std::runtime_error("Tree world shadow shader unavailable");
     layouts.push_back(m_TreeDrawLayout);sets.push_back(VK_NULL_HANDLE);
-    struct alignas(16) VansTreeWorldShadowPC {glm::vec4 anchor,layout;glm::ivec4 draw;};
-    static_assert(sizeof(VansTreeWorldShadowPC)==48);
     for (const auto& part:m_TreeDrawConfigsGPU)
     {
         if (part.partType!=TreePartType::Billboard || !part.mesh || !part.instanceCapacity) continue;
@@ -1638,9 +1698,125 @@ void VansVegetationSystem::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateD
         sets.back()=part.drawDescSets.at(frameSlot);
         cmd.EnsureGraphicsShader(*shader,state,layouts);cmd.BindGraphicsPipeline(*shader->GetGraphicsPipeline());
         cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,*shader,0,sets,{});
-        const VansTreeWorldShadowPC pc{part.billboardAnchorRadius,part.billboardLayout,{material,0,0,0}};
+        const TreeBillboardShadowPushConstants pc{part.billboardAnchorRadius,part.billboardLayout,{material,0,0,0}};
         cmd.UpdatePushConstants(*shader->GetGraphicsPipeline(),VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),&pc);
         cmd.BindMesh(*part.mesh,0,state);
         cmd.DrawIndexed(part.mesh->GetIndexCount(),part.instanceCapacity,0,0,0);
     }
+}
+
+void VansVegetationSystem::AppendTreeReceiverBounds(std::vector<VansRenderBoundsIndex::Entry>& entries) const
+{
+    if (!HasTrees()) return;
+    for (const auto& tree : m_TreeInstancesCPU)
+    {
+        const auto& mesh = tree.boundsSphere;
+        const auto& billboard = tree.staticBoundsSphere;
+        const glm::vec3 minimum = glm::min(glm::vec3(mesh) - mesh.w, glm::vec3(billboard) - billboard.w);
+        const glm::vec3 maximum = glm::max(glm::vec3(mesh) + mesh.w, glm::vec3(billboard) + billboard.w);
+        entries.push_back({static_cast<uint32_t>(entries.size()),
+            MakeRenderBoundsFromLocalAABB(minimum, maximum, glm::mat4(1.0f)), true});
+    }
+}
+
+VansRenderBoundsIndex VansVegetationSystem::BuildReflectionTreeIndex() const
+{
+    std::vector<VansRenderBoundsIndex::Entry> entries;
+    const uint32_t count = static_cast<uint32_t>(m_TreeInstancesCPU.size());
+    entries.reserve((count + ReflectionTreeChunk - 1) / ReflectionTreeChunk);
+    for (uint32_t first = 0; first < count; first += ReflectionTreeChunk)
+    {
+        VansRenderAABB bounds;
+        const uint32_t end = std::min(first + ReflectionTreeChunk, count);
+        for (uint32_t index = first; index < end; ++index)
+        {
+            const auto& instance = m_TreeInstancesCPU[index];
+            for (const auto& sphere : {instance.boundsSphere, instance.staticBoundsSphere})
+            {
+                const glm::vec3 center(sphere), radius(sphere.w);
+                bounds.min = glm::min(bounds.min, center - radius);
+                bounds.max = glm::max(bounds.max, center + radius);
+            }
+        }
+        entries.push_back({first, MakeRenderBoundsFromLocalAABB(bounds.min, bounds.max, glm::mat4(1.0f)), true});
+    }
+    VansRenderBoundsIndex index;
+    index.Build(std::move(entries));
+    return index;
+}
+
+bool VansVegetationSystem::RecordReflectionTrees(VansVKCommandBuffer& command, GlobalStateData state,
+    std::vector<VkDescriptorSetLayout> layouts, std::vector<VkDescriptorSet> sets,
+    VansGraphicsShader& meshShader, VansGraphicsShader& billboardShader,
+    const VansRenderBoundsIndex& index, const glm::mat4& worldToClip,
+    const glm::vec3* capturePosition, uint32_t frameSlot) const
+{
+    const bool shadow = capturePosition == nullptr;
+    if (!HasTrees() || (shadow && !m_CastShadows)) return true;
+    if (!m_TreeLodSettings || !m_TreeDrawLayout || frameSlot >= VansCommandRecordingConfig::MaximumFramesInFlight)
+        return false;
+
+    struct InstanceRange { uint32_t first; uint32_t count; };
+    std::array<std::vector<InstanceRange>, Vans::MaximumModelLodLevelCount + 1> ranges;
+    std::vector<uint32_t> chunks;
+    index.QueryClipFrustum(worldToClip, UINT32_MAX, chunks);
+    const VansRenderClipFrustum frustum(worldToClip);
+    const float midDistance = m_TreeLodSettings->midDistance;
+    const float farDistance = m_TreeLodSettings->farDistance;
+    const uint32_t count = static_cast<uint32_t>(m_TreeInstancesCPU.size());
+    for (const uint32_t first : chunks)
+    {
+        const uint32_t end = std::min(first + ReflectionTreeChunk, count);
+        for (uint32_t tree = first; tree < end; ++tree)
+        {
+            const auto& instance = m_TreeInstancesCPU[tree];
+            uint32_t lod = 2;
+            if (!shadow)
+            {
+                const glm::vec3 delta = glm::vec3(instance.modelMatrix[3]) - *capturePosition;
+                const float distanceSquared = glm::dot(delta, delta);
+                if (m_CullEnabled && m_TreeMaximumRenderDistance > 0.0f &&
+                    distanceSquared > m_TreeMaximumRenderDistance * m_TreeMaximumRenderDistance) continue;
+                lod = distanceSquared > farDistance * farDistance ? 2u :
+                    distanceSquared > midDistance * midDistance ? 1u : 0u;
+            }
+            lod = std::min(lod, m_TreeLodCount - 1);
+            const auto& bounds = lod == 0 ? instance.boundsSphere : instance.staticBoundsSphere;
+            const glm::vec3 center(bounds), radius(bounds.w);
+            if (!frustum.IntersectsAABB(center - radius, center + radius)) continue;
+            auto& runs = ranges[lod];
+            if (!runs.empty() && runs.back().first + runs.back().count == tree)
+                ++runs.back().count;
+            else
+                runs.push_back({tree, 1});
+        }
+    }
+
+    layouts.push_back(m_TreeDrawLayout);
+    sets.push_back(VK_NULL_HANDLE);
+    struct alignas(16) CaptureDraw { glm::vec4 anchor, atlas; glm::ivec4 material; };
+    static_assert(sizeof(CaptureDraw) == 48);
+    for (const auto& part : m_TreeDrawConfigsGPU)
+    {
+        const bool billboard = part.partType == TreePartType::Billboard;
+        if ((shadow && !billboard) || (!shadow && part.purpose == TreeDrawPurpose::ShadowOnly)) continue;
+        const auto& runs = ranges[part.visibilityGroupIndex];
+        if (runs.empty()) continue;
+        const int materialIndex = ResolveTreeMaterialIndex(part.material);
+        sets.back() = part.drawDescSets[frameSlot];
+        if (!part.mesh || !sets.back() || materialIndex < 0) return false;
+        auto& shader = billboard ? billboardShader : meshShader;
+        command.BindMesh(*part.mesh, 0, state);
+        auto* pipeline = command.EnsureGraphicsShader(shader, state, layouts);
+        if (!pipeline) return false;
+        command.BindGraphicsPipeline(*pipeline);
+        command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, shader, 0, sets, {});
+        const CaptureDraw draw{part.billboardAnchorRadius, part.billboardLayout,
+            {materialIndex, part.partType == TreePartType::Leaves ? 1 : 0, 0, 0}};
+        command.UpdatePushConstants(*pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            0, sizeof(draw), &draw);
+        for (const auto& run : runs)
+            command.DrawIndexed(part.mesh->GetIndexCount(), run.count, 0, 0, run.first);
+    }
+    return true;
 }

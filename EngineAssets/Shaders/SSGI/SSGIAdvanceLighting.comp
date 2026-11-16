@@ -1,0 +1,103 @@
+#version 450
+
+// 一个 SSGI 帧只推进一次。作用域和权重随有效历史槽保存，失败提交不会交换读槽。
+layout(local_size_x = 1) in;
+
+struct HistoryParameters
+{
+    vec4 screenSize;
+    vec4 frameParams;
+    vec4 lightingMinimum;
+    vec4 lightingMaximum;
+};
+
+struct LightingResponse
+{
+    vec4 minimumAndPreviousWeight;
+    vec4 maximum;
+    uvec4 scopeAndRemainingFrames;
+};
+
+layout(std140, set = 0, binding = 0) uniform FrameInput
+{
+    HistoryParameters frame;
+    // x: 本帧已入队的新照明请求，y: 上一响应槽有效，z: 已接受探针批次槽加一。
+    uvec4 control;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer PreviousResponse
+{
+    LightingResponse previous;
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer NextResponse
+{
+    LightingResponse next;
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer PreviousProbeWork
+{
+    uint classifyLightingPending[2];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer FrameOutput
+{
+    HistoryParameters effective;
+};
+
+void main()
+{
+    uint eventScope = uint(frame.frameParams.w);
+    float newWeight = frame.lightingMinimum.w;
+    LightingResponse response = LightingResponse(vec4(0.0), vec4(0.0), uvec4(0));
+    if (control.y != 0u)
+        response = previous;
+
+    uint scope = response.scopeAndRemainingFrames.x;
+    uint remaining = response.scopeAndRemainingFrames.y;
+    if (eventScope != 0u)
+    {
+        remaining = 2u;
+        if (eventScope == 1u)
+        {
+            scope = 1u;
+        }
+        else if (scope != 1u)
+        {
+            response.minimumAndPreviousWeight.xyz = scope == 2u
+                ? min(response.minimumAndPreviousWeight.xyz, frame.lightingMinimum.xyz)
+                : frame.lightingMinimum.xyz;
+            response.maximum.xyz = scope == 2u
+                ? max(response.maximum.xyz, frame.lightingMaximum.xyz)
+                : frame.lightingMaximum.xyz;
+            scope = 2u;
+        }
+    }
+
+    HistoryParameters parameters = frame;
+    parameters.frameParams.w = float(scope);
+    parameters.lightingMinimum = vec4(0.0);
+    parameters.lightingMaximum.xyz = vec3(0.0);
+    if (scope == 2u)
+    {
+        parameters.lightingMinimum.xyz = response.minimumAndPreviousWeight.xyz;
+        parameters.lightingMaximum.xyz = response.maximum.xyz;
+    }
+    if (scope != 0u)
+        parameters.lightingMinimum.w = max(0.125, max(newWeight, response.minimumAndPreviousWeight.w));
+    effective = parameters;
+
+    // 沿用上一接受批次 Classify 的待处理量。Retire 后剩余量有不同的时序。
+    bool probePending = control.x != 0u ||
+        (control.z != 0u && classifyLightingPending[control.z - 1u] != 0u);
+    if (scope != 0u && probePending)
+        remaining = 2u;
+    else if (remaining != 0u)
+        --remaining;
+    if (remaining == 0u)
+        scope = 0u;
+
+    response.minimumAndPreviousWeight.w = newWeight;
+    response.scopeAndRemainingFrames = uvec4(scope, remaining, 0u, 0u);
+    next = response;
+}

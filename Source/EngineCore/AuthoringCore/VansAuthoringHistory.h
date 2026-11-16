@@ -1,10 +1,21 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <string>
 
 namespace Vans
 {
 using VansHistorySequence = std::uint64_t;
+
+// Pending resource work may only publish while its authoring candidate is current.
+struct VansAuthoringPublication
+{
+    std::function<bool()> current;
+    std::function<void()> publish;
+    std::function<void(std::string)> reject;
+    std::function<bool(std::string&)> applyRuntimeStructure;
+};
 
 struct VansAuthoringHistorySnapshot
 {

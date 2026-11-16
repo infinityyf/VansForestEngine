@@ -1,7 +1,10 @@
 #include "VansPackagedResourcePlan.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 
+#include <cctype>
 #include <fstream>
+#include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <nlohmann/json.hpp>
 
@@ -12,6 +15,8 @@ namespace Vans
 namespace
 {
 	using Json = nlohmann::ordered_json;
+	using ContentPathKeys = std::unordered_map<std::string, std::string>;
+	constexpr std::uint64_t MaxResourcePlanBytes = 64ull * 1024 * 1024;
 
 	std::string NormalizePathString(const fs::path& path)
 	{
@@ -58,6 +63,35 @@ namespace
 		fs::path path(value);
 		if (!path.is_absolute())
 			path = contentRoot / path;
+		return NormalizePathString(path);
+	}
+
+	fs::path ValidateIndexedEntry(const std::string& value, ContentPathKeys& pathKeys)
+	{
+		if (value.empty())
+			return {};
+		fs::path normalized;
+		if (const auto error = VansNormalizeContentEntry(fs::u8path(value), normalized))
+			throw std::runtime_error("Invalid packaged asset index entry '" + value + "': " + error.Message());
+		const std::string spelling = normalized.generic_u8string();
+		std::string key = spelling;
+		for (char& ch : key)
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		const auto inserted = pathKeys.emplace(std::move(key), spelling);
+		if (!inserted.second && inserted.first->second != spelling)
+			throw std::runtime_error("Package index entry casing conflicts: '" + inserted.first->second +
+				"' and '" + spelling + "'");
+		return normalized;
+	}
+
+	std::string ResolveIndexedEntry(const std::string& value, const VansDirectoryMount& mount, ContentPathKeys& pathKeys)
+	{
+		const auto entry = ValidateIndexedEntry(value, pathKeys);
+		if (entry.empty())
+			return {};
+		fs::path path;
+		if (const auto error = mount.ResolvePath(entry, path))
+			throw std::runtime_error("Cannot resolve packaged asset index entry '" + value + "': " + error.Message());
 		return NormalizePathString(path);
 	}
 
@@ -125,6 +159,7 @@ namespace
 		json["artifactPath"] = MakeStoredPath(request.artifactPath, contentRoot);
 		json["needTangent"] = request.needTangent;
 		json["supportRayTracing"] = request.supportRayTracing;
+		json["uploadGpu"] = request.uploadGpu;
 		json["needCpuData"] = request.needCpuData;
 		json["scaleFactor"] = request.scaleFactor;
 		json["loadMultiMesh"] = request.loadMultiMesh;
@@ -142,7 +177,10 @@ namespace
 		request.artifactPath = ResolveStoredPath(json.value("artifactPath", ""), contentRoot);
 		request.needTangent = json.value("needTangent", request.needTangent);
 		request.supportRayTracing = json.value("supportRayTracing", request.supportRayTracing);
+		request.uploadGpu = json.at("uploadGpu").get<bool>();
 		request.needCpuData = json.value("needCpuData", request.needCpuData);
+		if (!request.uploadGpu && (request.supportRayTracing || !request.needCpuData))
+			throw std::runtime_error("Invalid CPU-only packaged mesh request");
 		request.scaleFactor = json.value("scaleFactor", request.scaleFactor);
 		request.loadMultiMesh = json.value("loadMultiMesh", request.loadMultiMesh);
 		request.skeletalImport = DecodeSkeletalImport(json.at("skeletalImport"));
@@ -166,6 +204,7 @@ namespace
 		json["importChannel"] = request.importChannel;
 		json["addressMode"] = request.addressMode;
 		json["retainRgba8Pixels"] = request.retainRgba8Pixels;
+		json["streamFallback"] = static_cast<int>(request.streamFallback);
 		json["cookedOnly"] = request.cookedOnly;
 		return json;
 	}
@@ -186,6 +225,10 @@ namespace
 		request.importChannel = json.value("importChannel", request.importChannel);
 		request.addressMode = json.value("addressMode", request.addressMode);
 		request.retainRgba8Pixels = json.value("retainRgba8Pixels", request.retainRgba8Pixels);
+		const int fallback = json.value("streamFallback", 0);
+		if (fallback < 0 || fallback > static_cast<int>(VansTextureStreamFallback::Black))
+			throw std::runtime_error("Invalid texture stream fallback in resource plan");
+		request.streamFallback = static_cast<VansTextureStreamFallback>(fallback);
 		request.cookedOnly = json.value("cookedOnly", request.cookedOnly);
 		return request;
 	}
@@ -334,15 +377,16 @@ namespace
 		return json;
 	}
 
-	VansPackagedAssetIndexRecord DecodeAssetIndexRecord(const Json& json, const fs::path& contentRoot)
+	VansPackagedAssetIndexRecord DecodeAssetIndexRecord(
+		const Json& json, const VansDirectoryMount& mount, ContentPathKeys& pathKeys)
 	{
 		VansPackagedAssetIndexRecord record;
 		record.guid = json.value("guid", "");
 		record.type = json.value("type", "");
-		record.sourcePath = ResolveStoredPath(json.value("sourcePath", ""), contentRoot);
-		record.authoringPath = ResolveStoredPath(json.value("authoringPath", ""), contentRoot);
-		record.artifactPath = ResolveStoredPath(json.value("artifactPath", ""), contentRoot);
-		record.metaPath = ResolveStoredPath(json.at("metaPath").get<std::string>(), contentRoot);
+		record.sourcePath = ResolveIndexedEntry(json.value("sourcePath", ""), mount, pathKeys);
+		record.authoringPath = ResolveIndexedEntry(json.value("authoringPath", ""), mount, pathKeys);
+		record.artifactPath = ResolveIndexedEntry(json.value("artifactPath", ""), mount, pathKeys);
+		record.metaPath = ResolveIndexedEntry(json.at("metaPath").get<std::string>(), mount, pathKeys);
 		record.artifactFormat = json.at("artifactFormat").get<std::string>();
 		record.sourceHash = json.value("sourceHash", static_cast<std::uint64_t>(0));
 		record.metaHash = json.value("metaHash", static_cast<std::uint64_t>(0));
@@ -371,6 +415,7 @@ bool VansPackagedResourcePlanIO::Save(
 		Json resourcePlan;
 		resourcePlan["includeDefaultTextureSet"] = plan.resourcePlan.includeDefaultTextureSet;
 		resourcePlan["loadRegisteredShaders"] = plan.resourcePlan.loadRegisteredShaders;
+		resourcePlan["materialGuids"] = plan.resourcePlan.materialGuids;
 
 		resourcePlan["meshes"] = Json::array();
 		for (const auto& mesh : plan.resourcePlan.meshes)
@@ -399,8 +444,14 @@ bool VansPackagedResourcePlanIO::Save(
 				{"definition", EncodeSerializedValueJson<Json>(WriteRenderPassAsset(pass.definition))}});
 		root["runtimeAssetBindings"] = plan.runtimeAssetBindings;
 		root["assetIndex"] = Json::array();
+		ContentPathKeys pathKeys;
 		for (const auto& record : plan.assetIndex)
-			root["assetIndex"].push_back(EncodeAssetIndexRecord(record, sourceContentRoot));
+		{
+			Json encoded = EncodeAssetIndexRecord(record, sourceContentRoot);
+			for (const char* field : { "sourcePath", "authoringPath", "artifactPath", "metaPath" })
+				ValidateIndexedEntry(encoded.at(field).get<std::string>(), pathKeys);
+			root["assetIndex"].push_back(std::move(encoded));
+		}
 
 		std::error_code ec;
 		fs::create_directories(path.parent_path(), ec);
@@ -432,17 +483,44 @@ bool VansPackagedResourcePlanIO::Load(
 	VansPackagedResourcePlan& outPlan,
 	std::string& error)
 {
+	VansDirectoryMount contentMount;
+	if (const auto mountError = VansMountDirectory(packageContentRoot, contentMount))
+	{
+		error = mountError.Message();
+		return false;
+	}
+	std::error_code ec;
+	const auto absolutePath = fs::absolute(path, ec);
+	if (ec)
+	{
+		error = "Cannot resolve packaged resource plan: " + ec.message();
+		return false;
+	}
+	const auto absoluteRoot = fs::absolute(packageContentRoot, ec);
+	if (ec)
+	{
+		error = "Cannot resolve packaged content root: " + ec.message();
+		return false;
+	}
+	return Load(absolutePath.lexically_relative(absoluteRoot), contentMount, outPlan, error);
+}
+
+bool VansPackagedResourcePlanIO::Load(
+	const fs::path& entry,
+	const VansDirectoryMount& contentMount,
+	VansPackagedResourcePlan& outPlan,
+	std::string& error)
+{
 	try
 	{
-		std::ifstream file(path, std::ios::binary);
-		if (!file)
+		std::string bytes;
+		if (const auto readError = contentMount.ReadAll(entry, bytes, MaxResourcePlanBytes))
 		{
-			error = "Cannot read packaged resource plan: " + path.string();
+			error = "Cannot read packaged resource plan: " + entry.u8string() + " (" + readError.Message() + ")";
 			return false;
 		}
 
-		Json root;
-		file >> root;
+		const Json root = Json::parse(bytes);
 		if (root.value("format", "") != "ForestPackagedResourcePlan")
 		{
 			error = "Unsupported packaged resource plan format: " + root.value("format", "");
@@ -450,7 +528,17 @@ bool VansPackagedResourcePlanIO::Load(
 		}
 
 		VansPackagedResourcePlan loaded;
+		loaded.contentMount = contentMount;
+		const auto packageContentRoot = contentMount.Root();
 		const Json& resourcePlan = root.at("resourcePlan");
+		loaded.resourcePlan.materialGuids = resourcePlan.at("materialGuids").get<std::vector<std::string>>();
+		std::unordered_set<std::string> materialGuids;
+		for (const auto& guid : loaded.resourcePlan.materialGuids)
+		{
+			VansAssetGuid parsed;
+			if (!VansAssetGuid::TryParse(guid, parsed) || !materialGuids.insert(guid).second)
+				throw std::runtime_error("Invalid or duplicate packaged material GUID: " + guid);
+		}
 		std::unordered_set<std::string> passGuids, passIds, channels;
 		const auto passes = resourcePlan.value("projectRenderPasses", Json::array());
 		if (!passes.is_array() || passes.size() > 64)
@@ -495,8 +583,9 @@ bool VansPackagedResourcePlanIO::Load(
 
 		loaded.runtimeAssetBindings =
 			root.value("runtimeAssetBindings", std::map<std::string, std::string>{});
+		ContentPathKeys pathKeys;
 		for (const auto& record : root.value("assetIndex", Json::array()))
-			loaded.assetIndex.push_back(DecodeAssetIndexRecord(record, packageContentRoot));
+			loaded.assetIndex.push_back(DecodeAssetIndexRecord(record, contentMount, pathKeys));
 
 		outPlan = std::move(loaded);
 		return true;

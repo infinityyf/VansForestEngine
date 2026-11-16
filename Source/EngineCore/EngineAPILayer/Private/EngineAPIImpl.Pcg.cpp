@@ -74,8 +74,7 @@ PcgEditorOperationResult EngineAPIImpl::RefreshPcgRecipePreview()
  if (!m_Scene) return {true,{}};
  if (m_PcgSceneRecipeGuid.empty()) {
   auto update=std::make_shared<VansPcgBatchUpdate>();update->replaceAll=true;
-  static_cast<VansGraphics::VansScene*>(m_Scene)->QueueVegetationUpdate(std::move(update));
-  return {true,{}};
+  return CommitPcgPreview(std::move(update), {});
  }
  VansAssetGuid guid;VansAssetGuid::TryParse(m_PcgSceneRecipeGuid,guid);
  const auto& repository=VansProjectManager::Get().GetAssetObjectRepository();
@@ -93,7 +92,7 @@ PcgEditorOperationResult EngineAPIImpl::RefreshPcgRecipePreview()
  update->replaceAll=true;
  for (const auto& part : plan.updates)
   update->batches.insert(part.batches.begin(),part.batches.end());
- return CommitPcgPreview(std::move(update));
+ return CommitPcgPreview(std::move(update), recipe->config);
 }
 PcgEditorOperationResult EngineAPIImpl::RefreshPcgMaskVegetation(bool force)
 {
@@ -157,6 +156,8 @@ PcgEditorSnapshot EngineAPIImpl::GetPcgEditorSnapshot() const
 {
  PcgEditorSnapshot snapshot;
  snapshot.sceneRecipeGuid=m_PcgSceneRecipeGuid;
+ snapshot.previewPending=IsPcgPreviewPreparing();
+ if (!m_PcgPreviewError.empty()) snapshot.errors.push_back(m_PcgPreviewError);
  const auto& manager=VansProjectManager::Get();
  const auto* database=manager.GetAssetDatabase();
  if (!database) return snapshot;
@@ -442,12 +443,10 @@ PcgEditorOperationResult EngineAPIImpl::EditPcgMaskData(const PcgMaskDataRequest
   std::fill(asset.mask.pixels.begin(),asset.mask.pixels.end(),static_cast<uint16_t>(std::lround(request.fill*65535)));
   break;
  case PcgMaskDataAction::Import: {
-  std::error_code ec;
-  const auto size=std::filesystem::file_size(request.path,ec);
-  if (ec || size>MaximumPcgMaskImportBytes) return {false,"Choose an image smaller than 256 MiB."};
   VansScopedIOContext io(VansIODomain::Authoring,"Pcg.ImportMask");
   std::string bytes;
-  if (!VansFileStorage::ReadAllBytes(request.path,bytes,error)) return {false,error};
+  if (!VansFileStorage::ReadAllBytes(request.path, bytes, error, MaximumPcgMaskImportBytes))
+   return {false, "Could not import the image within the 256 MiB limit. " + error};
   if (!VansPcgMaskAssetCodec::ImportPixels(bytes,request.channel,asset,error)) return {false,error};
   break;
  }

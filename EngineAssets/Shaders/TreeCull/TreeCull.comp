@@ -61,9 +61,54 @@ layout(push_constant) uniform TreeCullPC
     uint shadowViewValid;
     float maximumRenderDistance,billboardMaximumScreenHeight,billboardRadiusRatio;
     float renderDeltaSeconds;
+    uint farShadowCascadeMask;
 } pc;
 
 #include "../Common/VegetationCulling.glsl"
+
+const uint TREE_SHADOW_PLANE_COUNT=6u;
+shared vec4 treeShadowPlanes[CASCADE_COUNT*TREE_SHADOW_PLANE_COUNT];
+shared float treeShadowPlaneLengths[CASCADE_COUNT*TREE_SHADOW_PLANE_COUNT];
+
+bool TreeSphereIntersectsShadowFrustum(uint cascade,vec3 center,float radius)
+{
+    float conservativeRadius=radius*1.01+0.01;
+    uint first=cascade*TREE_SHADOW_PLANE_COUNT;
+    for(uint index=first;index<first+TREE_SHADOW_PLANE_COUNT;++index)
+    {
+        float lengthNormal=treeShadowPlaneLengths[index];
+        if(lengthNormal<=1e-8)continue;
+        vec4 plane=treeShadowPlanes[index];
+        if(dot(plane.xyz,center)+plane.w+conservativeRadius*lengthNormal<0.0)return false;
+    }
+    return true;
+}
+
+bool AppendMeshShadowCaster(uint cascade, uint lod, vec4 sphere, uint instanceID)
+{
+    if (pc.cullingEnabled != 0u && pc.shadowViewValid != 0u &&
+        !TreeSphereIntersectsShadowFrustum(cascade, sphere.xyz, sphere.w))
+        return false;
+
+    TreeSpeciesCullInfo info = speciesInfos[lod];
+    uint slot = atomicAdd(visibleCounts[(cascade + 1u) * pc.lodCount + lod], 1u);
+    if (slot >= info.maxCount)
+        return false;
+
+    visibleIndices[(cascade + 1u) * pc.instanceCount * pc.lodCount + info.visibleOffset + slot] = instanceID;
+    return true;
+}
+
+vec3 TreeBillboardLocalDirection(mat3 model, vec3 delta)
+{
+    vec3 rowX = cross(model[1], model[2]);
+    vec3 rowY = cross(model[2], model[0]);
+    vec3 rowZ = cross(model[0], model[1]);
+    // 只取方向。归一化消去行列式的大小，保留镜像变换的符号。
+    vec3 local = vec3(dot(rowX, delta), dot(rowY, delta), dot(rowZ, delta));
+    float handedness = dot(model[0], rowX) < 0.0 ? -1.0 : 1.0;
+    return dot(local, local) > 0.0 ? normalize(local) * handedness : vec3(0, 0, 1);
+}
 
 void main()
 {
@@ -77,6 +122,24 @@ void main()
         if (gl_LocalInvocationIndex == 4u) sharedFrustum[4] = extractPlane(UnjitteredVPMatrix, 2,  1.0);
         if (gl_LocalInvocationIndex == 5u) sharedFrustum[5] = extractPlane(UnjitteredVPMatrix, 2, -1.0);
     }
+    uint shadowPlaneIndex=gl_LocalInvocationIndex;
+    uint shadowPlaneCascade=shadowPlaneIndex/TREE_SHADOW_PLANE_COUNT;
+    if(pc.cullingEnabled!=0u && pc.shadowViewValid!=0u &&
+        shadowPlaneCascade<CASCADE_COUNT &&
+        (shadowPlaneCascade<pc.shadowCascadeCount || (pc.farShadowCascadeMask&(1u<<shadowPlaneCascade))!=0u))
+    {
+        uint localPlane=shadowPlaneIndex%TREE_SHADOW_PLANE_COUNT;
+        int axis=int(localPlane/2u);
+        float signValue=(localPlane&1u)==0u?1.0:-1.0;
+        mat4 worldToClip=uDirectionLight.shadowMatrix[shadowPlaneCascade];
+        vec4 plane=vec4(
+            worldToClip[0][3]+signValue*worldToClip[0][axis],
+            worldToClip[1][3]+signValue*worldToClip[1][axis],
+            worldToClip[2][3]+signValue*worldToClip[2][axis],
+            worldToClip[3][3]+signValue*worldToClip[3][axis]);
+        treeShadowPlanes[shadowPlaneIndex]=plane;
+        treeShadowPlaneLengths[shadowPlaneIndex]=length(plane.xyz);
+    }
     barrier();
 
     uint instanceID = gl_GlobalInvocationID.x;
@@ -85,7 +148,6 @@ void main()
 
     TreeInstanceGPU inst = instances[instanceID];
     vec3 center=inst.boundsSphere.xyz;
-    float radius=inst.boundsSphere.w;
     // Root distance is the quality authority; screen size protects close/tall silhouettes.
     float cameraDistance=distance(inst.modelMatrix[3].xyz,cameraPosition.xyz);
     TreeLodState state=lodStates[instanceID];
@@ -100,46 +162,73 @@ void main()
     if(lod==2u && screenHeight>pc.billboardMaximumScreenHeight*(1.+pc.hysteresis))lod=1u;
     if(lod==1u && cameraDistance>pc.lodFarDistance*(1.+pc.hysteresis) &&
        screenHeight<pc.billboardMaximumScreenHeight*(1.-pc.hysteresis))lod=2u;
-    uint previousView=state.quality.z,view=previousView;
-    if(lod==2u) {
-        vec3 delta=cameraPosition.xyz-inst.staticBoundsSphere.xyz;
-        vec3 direction=dot(delta,delta)>1.e-12?normalize(inverse(mat3(inst.modelMatrix))*delta):vec3(0,0,1);
-        view=TreeBillboardSelectView(direction,previousView);
-    }
-    bool changed=previousLod!=lod || (lod==2u && previousView!=view);
-    state.temporal.x=state.temporal.y<=0. || changed?TreeLodTransitionSeconds:max(0.,state.temporal.x-max(pc.renderDeltaSeconds,0.));
-    state.temporal.y=1.;state.quality=uvec4(lod,previousLod,view,previousView);
-    lodStates[instanceID]=state;
-    if(pc.cullingEnabled!=0u && pc.maximumRenderDistance>0. && cameraDistance>pc.maximumRenderDistance)return;
-    vec4 mainSphere=lod==0u?inst.boundsSphere:inst.staticBoundsSphere;
-    center=mainSphere.xyz;radius=mainSphere.w;
-    // 每级阴影独立保留视野外投影者，并使用不高于主画面的网格精度。
-    // LOD0 shadows share its wind pose; all farther casters use static LOD1.
-    // The terminal camera-facing plane must never be used as sun-caster geometry.
-    uint shadowLod=min(lod,1u);
-    vec4 shadowSphere=shadowLod==0u?inst.boundsSphere:inst.staticBoundsSphere;
-    if(pc.shadowCascadeCount>0u &&
-       distance(inst.modelMatrix[3].xz,cameraPosition.xz)<=pc.shadowDistance) {
-        TreeSpeciesCullInfo shadowInfo=speciesInfos[shadowLod];
-        for(uint cascade=0u;cascade<pc.shadowCascadeCount;++cascade) {
-            if(pc.cullingEnabled!=0u && pc.shadowViewValid!=0u &&
-               !sphereIntersectsClipFrustum(uDirectionLight.shadowMatrix[cascade], shadowSphere.xyz, shadowSphere.w))
+    float shadowDistance=distance(inst.modelMatrix[3].xz,cameraPosition.xz);
+    bool inMainRange=pc.cullingEnabled==0u || pc.maximumRenderDistance<=0.0 ||
+        cameraDistance<=pc.maximumRenderDistance;
+    bool inMeshRange = inMainRange && pc.shadowCascadeCount > 0u && shadowDistance <= pc.shadowDistance;
+    uint shadowLod = min(lod, 1u);
+    vec4 shadowSphere = shadowLod == 0u ? inst.boundsSphere : inst.staticBoundsSphere;
+    // 先写交接所需的网格列表。第三级公告板只排除确实写入共享列表的实例。
+    bool inLastMeshCascade = inMeshRange &&
+        AppendMeshShadowCaster(pc.shadowCascadeCount - 1u, shadowLod, shadowSphere, instanceID);
+
+    // 远景投影继续使用自己的距离预算，保留主视图绘制范围外的投影者。
+    vec4 farSphere=inst.staticBoundsSphere;
+    if(pc.shadowViewValid!=0u && pc.farShadowCascadeMask!=0u && shadowDistance<=pc.shadowDistance+farSphere.w)
+    {
+        for(uint cascade=pc.shadowCascadeCount;cascade<CASCADE_COUNT;++cascade)
+        {
+            if((pc.farShadowCascadeMask&(1u<<cascade))==0u ||
+                (cascade==pc.shadowCascadeCount && inLastMeshCascade) ||
+                2.0*farSphere.w<uDirectionLight.cascadeTexelSize[cascade])
                 continue;
-            uint shadowSlot=atomicAdd(visibleCounts[(cascade+1u)*pc.lodCount+shadowLod],1u);
-            if(shadowSlot<shadowInfo.maxCount)
-                visibleIndices[(cascade+1u)*pc.instanceCount*pc.lodCount+
-                               shadowInfo.visibleOffset+shadowSlot]=instanceID;
+            if(pc.cullingEnabled!=0u && !TreeSphereIntersectsShadowFrustum(cascade,farSphere.xyz,farSphere.w))
+                continue;
+            uint list=(pc.shadowCascadeCount+1u)*pc.lodCount+(cascade-pc.shadowCascadeCount);
+            uint shadowSlot=atomicAdd(visibleCounts[list],1u);
+            if(shadowSlot<pc.instanceCount)
+                visibleIndices[list*pc.instanceCount+shadowSlot]=instanceID;
         }
     }
-    bool cullingEnabled=pc.cullingEnabled!=0u;
-    TreeSpeciesCullInfo info=speciesInfos[lod];
-    if (cullingEnabled && !sphereInsideFrustum(center, radius))
-        return;
 
-    if (cullingEnabled && pc.hizEnabled != 0 && FrameIndex >= 1.0 && conservativePreviousFrameHiZOccluded(center, radius))
-        return;
+    if (inMeshRange)
+        for (uint cascade = 0u; cascade + 1u < pc.shadowCascadeCount; ++cascade)
+            AppendMeshShadowCaster(cascade, shadowLod, shadowSphere, instanceID);
 
-    uint slot = atomicAdd(visibleCounts[lod], 1u);
-    if (slot < info.maxCount)
-        visibleIndices[info.visibleOffset + slot] = instanceID;
+    bool drawsBillboard = false;
+    if (inMainRange)
+    {
+        vec4 mainSphere = lod == 0u ? inst.boundsSphere : inst.staticBoundsSphere;
+        bool cullingEnabled = pc.cullingEnabled != 0u;
+        bool inFrustum = !cullingEnabled || sphereInsideFrustum(mainSphere.xyz, mainSphere.w);
+        bool testHiZ = cullingEnabled && pc.hizEnabled != 0 && FrameIndex >= 1.0;
+        if (inFrustum && (!testHiZ || !conservativePreviousFrameHiZOccluded(mainSphere.xyz, mainSphere.w)))
+        {
+            TreeSpeciesCullInfo info = speciesInfos[lod];
+            uint slot = atomicAdd(visibleCounts[lod], 1u);
+            if (slot < info.maxCount)
+            {
+                visibleIndices[info.visibleOffset + slot] = instanceID;
+                drawsBillboard = lod == 2u;
+            }
+        }
+    }
+
+    // 只有进入主视图公告板实例列表才需要选图集。阴影列表独立于相机图集。
+    uint previousView = state.quality.z;
+    uint view = TreeBillboardViewCount;
+    if (drawsBillboard)
+    {
+        vec3 delta = cameraPosition.xyz - inst.staticBoundsSphere.xyz;
+        vec3 direction = dot(delta, delta) > 1.e-12
+            ? TreeBillboardLocalDirection(mat3(inst.modelMatrix), delta) : vec3(0, 0, 1);
+        view = TreeBillboardSelectView(direction, previousView);
+    }
+    // 未绘制时失效选格历史。重新可见时，顶点阶段用当前格作为上一格。
+    bool changed = previousLod != lod || (drawsBillboard && previousView != view);
+    state.temporal.x = state.temporal.y <= 0.0 || changed ? TreeLodTransitionSeconds :
+        max(0.0, state.temporal.x - max(pc.renderDeltaSeconds, 0.0));
+    state.temporal.y = 1.0;
+    state.quality = uvec4(lod, previousLod, view, drawsBillboard ? previousView : TreeBillboardViewCount);
+    lodStates[instanceID] = state;
 }

@@ -3,9 +3,11 @@
 #include "TransparencyCapture.glsl"
 layout(local_size_x=VANS_TRANSPARENCY_SORT_GROUP_SIZE) in;
 layout(push_constant) uniform Params { VansTransparencyCaptureParamsGPU frame; } params;
+bool packedRecords;
 // Front 与 protected 是同一完整逻辑数组；payload 引用随 record 保留。
 uint RecordSlot(uint pixel, uint protectedOffset, uint index)
 {
+    if (packedRecords) return protectedOffset + index;
     return index < VANS_TRANSPARENCY_FRONT_LAYER_COUNT ? pixel * VANS_TRANSPARENCY_FRONT_LAYER_COUNT + index :
         params.frame.frontKeyCapacity + protectedOffset + index - VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
 }
@@ -61,15 +63,17 @@ void ReportInvalid()
 void main()
 {
     uint pixel = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
-    uint pixels = params.frame.frontKeyCapacity / VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
+    packedRecords = TransparencyUsesPackedRecords(params.frame);
+    uint pageCapacity = packedRecords ? transparencyMetadata[VANS_TRANSPARENCY_FRAME_PAGE_CAPACITY_WORD] : params.frame.activeTileCapacity;
+    uint pixels = pageCapacity * (VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE);
     if (pixel >= pixels) return;
     uint pages = transparencyMetadata[params.frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ACTIVE_PAGES];
-    if (pages > params.frame.activeTileCapacity)
+    if (pages > pageCapacity)
     {
         atomicOr(transparencyMetadata[params.frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
         return;
     }
-    if (pixel == 0u &&
+    if (!packedRecords && pixel == 0u &&
         ((pages < params.frame.activeTileCapacity && transparencyMetadata[params.frame.activeTileListOffset + pages] != VANS_TRANSPARENCY_EMPTY_KEY) ||
          (pages != 0u && transparencyMetadata[params.frame.activeTileListOffset + pages - 1u] >= params.frame.tileCount)))
         atomicOr(transparencyMetadata[params.frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
@@ -85,16 +89,21 @@ void main()
     }
     // 倒计数不跨 Capture/Sort 边界泄漏；消费者继续读取已完成的 protected 游标。
     transparencyMetadata[cursor] = count;
-    if (count > params.frame.protectedRecordCapacity || offset > params.frame.protectedRecordCapacity-count) return;
+    uint recordCapacity = packedRecords ? transparencyMetadata[VANS_TRANSPARENCY_FRAME_RECORD_CAPACITY_WORD] : params.frame.protectedRecordCapacity;
+    if (count > recordCapacity || offset > recordCapacity-count)
+    {
+        if (packedRecords) ReportInvalid();
+        return;
+    }
     uint frontCount = 0u;
-    for (uint rank = 0u; rank < VANS_TRANSPARENCY_FRONT_LAYER_COUNT; ++rank)
+    for (uint rank = 0u; !packedRecords && rank < VANS_TRANSPARENCY_FRONT_LAYER_COUNT; ++rank)
     {
         uint slot = pixel * VANS_TRANSPARENCY_FRONT_LAYER_COUNT + rank;
         if (all(equal(transparencyFrontKeys[slot],uvec2(VANS_TRANSPARENCY_EMPTY_KEY)))) continue;
         if (rank != frontCount || !RecordMatches(slot)) { ReportInvalid(); return; }
         ++frontCount;
     }
-    if ((count != 0u && frontCount != VANS_TRANSPARENCY_FRONT_LAYER_COUNT) || count > 0xffffffffu-frontCount)
+    if ((!packedRecords && count != 0u && frontCount != VANS_TRANSPARENCY_FRONT_LAYER_COUNT) || count > 0xffffffffu-frontCount)
     { ReportInvalid(); return; }
     uint total = frontCount+count;
     for (uint index = frontCount; index < total; ++index)

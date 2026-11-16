@@ -14,7 +14,13 @@ struct PcgLayerSnapshot {
  std::array<float,2> boundsMin{}, boundsMax{};
  size_t variantCount=0, fixedCount=0, addedCount=0;
 };
-struct PcgEditorSnapshot { std::vector<PcgLayerSnapshot> layers; std::vector<std::string> errors; std::string sceneRecipeGuid; };
+struct PcgEditorSnapshot
+{
+ std::vector<PcgLayerSnapshot> layers;
+ std::vector<std::string> errors;
+ std::string sceneRecipeGuid;
+ bool previewPending=false;
+};
 struct PcgMaskPreviewSnapshot {
  bool available=false;
  uint32_t width=0,height=0,previewWidth=0,previewHeight=0;

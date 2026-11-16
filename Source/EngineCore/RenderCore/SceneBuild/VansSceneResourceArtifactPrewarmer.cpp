@@ -96,7 +96,7 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
             request.scaleFactor,
             request.skeletalImport,
             cachePath.string(),
-            error);
+            error, record->sourceFingerprint ? &*record->sourceFingerprint : nullptr);
 
         switch (status)
         {

@@ -37,6 +37,7 @@ void VansPcgWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api)
     ImGui::SetNextWindowSizeConstraints(ImVec2(640,420),ImVec2(FLT_MAX,FLT_MAX));
     if (!ImGui::Begin("PCG", VansEditorWindow::WindowOpenState(VansEditorWindowId::Pcg))) {ImGui::End();return;}
 	const auto snapshot=pcgAPI.GetPcgEditorSnapshot();
+    if (snapshot.previewPending) ImGui::TextDisabled("Preparing vegetation resources");
     for (const auto& error : snapshot.errors) ImGui::TextWrapped("%s",error.c_str());
     if (!m_Message.empty()) ImGui::TextWrapped("%s",m_Message.c_str());
     if (ImGui::BeginTabBar("PlantCategories"))

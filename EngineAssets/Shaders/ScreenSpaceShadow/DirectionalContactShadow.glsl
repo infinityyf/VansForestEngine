@@ -8,11 +8,12 @@ float EdgeFade(vec2 uv)
     return clamp(min(d.x, d.y) / max(uSSS.fadeParams.x, 1.0), 0.0, 1.0);
 }
 
-float TraceDirectionalScreenShadow(vec3 originWS, vec3 normalWS, vec3 geometricNormalWS,
+float TraceDirectionalScreenShadow(vec3 originWS, vec3 facingNormalWS, vec3 geometricNormalWS,
     float receiverDepth, float receiverFootprint)
 {
     vec3 lightDirection = normalize(uDirectionLight.direction.xyz);
-    float normalFade = smoothstep(-0.08, 0.18, dot(normalWS, lightDirection));
+    float facingLight = min(dot(facingNormalWS, lightDirection), dot(geometricNormalWS, lightDirection));
+    float normalFade = smoothstep(0.0, 0.25, facingLight);
     float fade = (1.0 - smoothstep(uSSS.fadeParams.y * 0.8, uSSS.fadeParams.y, receiverDepth)) *
         clamp(uSSS.fadeParams.z, 0.0, 1.0) * normalFade;
     if (fade <= 0.0) return 1.0;
@@ -21,7 +22,8 @@ float TraceDirectionalScreenShadow(vec3 originWS, vec3 normalWS, vec3 geometricN
     float normalBias = min(max(uSSS.directionalRayParams.z, 0.0), max(0.001, receiverFootprint * 0.5));
     float depthBias = max(0.0005, normalBias * 0.2);
     float thickness = max(uSSS.directionalRayParams.y, depthBias * 2.0);
-    float planeTolerance = max(0.001, normalBias * 0.5);
+    // 以接收面的像素足迹估算误差，并限制对微小遮挡物的影响。
+    float planeTolerance = clamp(receiverFootprint * 0.75, 0.001, 0.020);
     ivec2 size = textureSize(hizDepth, 0);
     ContactShadowRay ray;
     if (!BuildContactShadowRay(ViewMatrix, ProjectionMatrix, originWS, geometricNormalWS,
@@ -50,10 +52,12 @@ float TraceDirectionalScreenShadow(vec3 originWS, vec3 normalWS, vec3 geometricN
             sceneDepth, depthBias, thickness, nearDepth))
         {
             vec2 pixelUV = (vec2(texel) + 0.5) / vec2(size);
-            // 斜面本身在视空间有深度变化，必须用几何平面距离排除自身。
-            if (abs(ContactShadowReceiverPlaneDistance(ray, pixelUV, sceneDepth)) <= planeTolerance) continue;
+            // 排除接收平面背后的采样，逐渐接纳刚超出误差带的命中。
+            float planeDistance = ContactShadowReceiverPlaneDistance(ray, pixelUV, sceneDepth);
+            if (planeDistance <= planeTolerance) continue;
             float penetration = max(nearDepth - sceneDepth, depthBias);
-            float hitWeight = 1.0 - smoothstep(depthBias, thickness, penetration);
+            float hitWeight = (1.0 - smoothstep(depthBias, thickness, penetration)) *
+                smoothstep(planeTolerance, planeTolerance * 2.0, planeDistance);
             float travel = travelOverW / inverseW;
             float distanceFade = 1.0 - smoothstep(0.65, 1.0, travel / max(maximumDistance, 1e-6));
             return 1.0 - hitWeight * distanceFade * fade;

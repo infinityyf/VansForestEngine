@@ -1,6 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #define VANS_CASCADE_NUMERIC_BIAS_TEXELS 0.5
+#define VANS_WORLD_SHADOW_RECEIVER
+#define VANS_WORLD_SHADOW_SET 1
+#define VANS_WORLD_SHADOW_DEPTH 8
+#define VANS_WORLD_SHADOW_VIEW 9
 
 #include "../Common/CameraData.glsl"
 #include "../Common/Common.glsl"
@@ -24,34 +28,11 @@ layout(std140, set = 1, binding = 4) uniform ScreenSpaceShadowParamsUBO
 
 layout(set = 1, binding = 5) uniform sampler2DArray cascadeDepth;
 layout(set = 1, binding = 6) uniform sampler2DArrayShadow cascadeCompare;
-// Four cascades are packed horizontally. Mip zero stores min/max for each
+// Cascades are packed horizontally. Mip zero stores min/max for each
 // 4x4 D32 block; every following mip conservatively reduces another 2x2.
 layout(set = 1, binding = 7) uniform sampler2D cascadeMinMax;
-layout(set=1,binding=8) uniform sampler2DArrayShadow worldShadowDepth;
-layout(std140,set=1,binding=9) uniform WorldShadowView {
-    mat4 viewProjection;vec4 lightDirection;vec4 sampling;uvec4 state;
-} worldShadow;
 layout(set=1,binding=10) uniform sampler2D receiverMaterialInput;
 layout(set=1,binding=11) uniform sampler2D terrainShadowHeightOffsetInput;
-
-// Called exclusively beyond the CSM terminal split: no cache UBO/texture read in near pixels.
-float SampleWorldShadow(vec3 positionWS,vec3 normalWS,float viewDepth,float lastSplit)
-{
-    if(worldShadow.state.x==0u)return 1.;
-    float texelWorld=worldShadow.sampling.x;
-    vec3 p=positionWS+normalWS*texelWorld*.5;
-    vec4 clip=worldShadow.viewProjection*vec4(p,1);
-    vec3 ndc=clip.xyz/clip.w;
-    vec2 uv=vec2(ndc.x*.5+.5,.5-ndc.y*.5);
-    float margin=2./float(worldShadow.state.z);
-    if(any(lessThanEqual(uv,vec2(margin))) || any(greaterThanEqual(uv,vec2(1.-margin))) || ndc.z<=0. || ndc.z>=1.)return 1.;
-    float bias=texelWorld*.25*worldShadow.sampling.y;
-    float result=0.;
-    for(int y=0;y<2;++y)for(int x=0;x<2;++x)
-        result+=texture(worldShadowDepth,vec4(uv+(vec2(x,y)-.5)*1.5/float(worldShadow.state.z),float(worldShadow.state.y),ndc.z-bias));
-    // The transition band is wholly OUTSIDE CSM, keeping the existing near path unchanged.
-    return mix(1.,result*.25,smoothstep(lastSplit,lastSplit+max(lastSplit*.08,8.),viewDepth));
-}
 
 #include "ShadowReceiverSurface.glsl"
 
@@ -121,8 +102,6 @@ float ResolveCascadeShadow(vec3 positionWS, vec3 normalWS, float viewDepth)
     int cascadeIdx = SelectCascade(viewDepth);
     float currentValid = 0.0;
     float shadow = SampleResolvedCascadeMap(positionWS, normalWS, cascadeIdx, currentValid);
-    float lastSplit = uDirectionLight.cascadeSplits[CASCADE_COUNT - 1];
-    float lastCascadeFade = 1.0 - smoothstep(lastSplit * 0.85, lastSplit, viewDepth);
 
     if (currentValid <= 0.0)
     {
@@ -132,7 +111,7 @@ float ResolveCascadeShadow(vec3 positionWS, vec3 normalWS, float viewDepth)
             float valid = 0.0;
             float fallbackShadow = SampleResolvedCascadeMap(positionWS, normalWS, farCascade, valid);
             if (valid > 0.0)
-                return mix(1.0, fallbackShadow, lastCascadeFade);
+                return fallbackShadow;
         }
         int nearCascade = cascadeIdx - 1;
         if (nearCascade >= 0)
@@ -140,7 +119,7 @@ float ResolveCascadeShadow(vec3 positionWS, vec3 normalWS, float viewDepth)
             float valid = 0.0;
             float fallbackShadow = SampleResolvedCascadeMap(positionWS, normalWS, nearCascade, valid);
             if (valid > 0.0)
-                return mix(1.0, fallbackShadow, lastCascadeFade);
+                return fallbackShadow;
         }
         return 1.0;
     }
@@ -187,7 +166,7 @@ float ResolveCascadeShadow(vec3 positionWS, vec3 normalWS, float viewDepth)
                 shadow = mix(shadow, nextShadow, blendFactor);
         }
     }
-    return mix(1.0, shadow, lastCascadeFade);
+    return shadow;
 }
 
 #include "DirectionalContactShadow.glsl"
@@ -219,32 +198,38 @@ void main()
     normalWS = normalize(normalWS);
     float receiverFootprint;
     vec3 geometricNormalWS = ShadowGeometricNormal(posData, normalWS, receiverFootprint);
+    vec4 receiverMaterial = texelFetch(receiverMaterialInput, pix, 0);
+    bool terrainReceiver = receiverMaterial.w == -1024.0;
 
     // 普通不透明表面的几何背面不能接收太阳直射。
     // 法线贴图和朝光偏移不能越过墙体后暴露外侧光照。
     // 薄片、透射材质继续保留原有的双面阴影可见性。
     if (dot(geometricNormalWS, uDirectionLight.direction.xyz) <= 0.0 &&
-        int(round(texelFetch(receiverMaterialInput, pix, 0).z)) == MATERIAL_ID_PBR)
+        int(round(receiverMaterial.z)) == MATERIAL_ID_PBR)
     {
         imageStore(outShadow, pix, vec4(0.0));
         return;
     }
 
     vec3 cascadePositionWS = posData.xyz;
-    if (texelFetch(receiverMaterialInput, pix, 0).w == -1024.0)
+    if (terrainReceiver)
         cascadePositionWS.y -= texelFetch(terrainShadowHeightOffsetInput, pix, 0).r;
 
-    float lastSplit=uDirectionLight.cascadeSplits[CASCADE_COUNT-1];
-    float cascadeVisibility;
-    if(receiverDepth>lastSplit)
-        cascadeVisibility=SampleWorldShadow(posData.xyz,normalWS,receiverDepth,lastSplit);
-    else
-        cascadeVisibility=ResolveCascadeShadow(cascadePositionWS,geometricNormalWS,receiverDepth);
-    if (cascadeVisibility <= 0.0)
+    float lastSplit = uDirectionLight.cascadeSplits[CASCADE_COUNT - 1];
+    if (receiverDepth >= lastSplit)
     {
-        imageStore(outShadow, pix, vec4(0.0));
+        imageStore(outShadow, pix, vec4(SampleWorldShadow(cascadePositionWS, geometricNormalWS), 0.0, 0.0, 0.0));
         return;
     }
-    float screenVisibility = TraceDirectionalScreenShadow(posData.xyz, normalWS, geometricNormalWS, receiverDepth, receiverFootprint);
-	imageStore(outShadow, pix, vec4(min(cascadeVisibility, screenVisibility), 0.0, 0.0, 0.0));
+    float cascadeVisibility = ResolveCascadeShadow(cascadePositionWS, geometricNormalWS, receiverDepth);
+    if (cascadeVisibility > 0.0)
+    {
+        // Terrain relief normals affect the BRDF, while the contact ray traces geometry.
+        vec3 contactFacingNormal = terrainReceiver ? geometricNormalWS : normalWS;
+        cascadeVisibility = min(cascadeVisibility,
+            TraceDirectionalScreenShadow(posData.xyz, contactFacingNormal, geometricNormalWS, receiverDepth, receiverFootprint));
+    }
+    float visibility = BlendCascadeWithWorldShadow(cascadeVisibility,
+        cascadePositionWS, geometricNormalWS, receiverDepth, lastSplit);
+    imageStore(outShadow, pix, vec4(visibility, 0.0, 0.0, 0.0));
 }

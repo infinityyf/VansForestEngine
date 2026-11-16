@@ -3,16 +3,41 @@
 #extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
+#define GI_LAYOUT_ACCESS
 #include "../GI/GIProbeQueueRoot.glsl"
+#include "GIProbeFirstSupport.glsl"
 layout(local_size_x=128) in;
 void main()
 {
     uint index=gl_GlobalInvocationID.x,frame=queueInput.value.frame.x;
     if(index==0u)queueStats.frame=uvec4(frame,queueInput.value.frame.z,queueInput.value.frame.w,0u);
+    if(index==0u && GI_LayoutIsFixedWorld())
+    {
+        uint directory=giLayout.words[4].x;
+        uint requestHeader=directory+giLayout.words[directory+1u].z;
+        giLayout.words[requestHeader].x=0u;
+        giLayout.words[requestHeader].z=frame;
+        giLayout.words[requestHeader].w=0u;
+        uint frustum=directory+giLayout.words[directory+2u].z;
+        for(uint column=0u;column<4u;++column)
+            giLayout.words[frustum+column]=floatBitsToUint(queueInput.value.viewProjection[column]);
+        giLayout.words[frustum+4u]=floatBitsToUint(queueInput.value.viewPosition);
+        giLayout.words[frustum+5u]=floatBitsToUint(queueInput.value.supportViewGuard);
+    }
+    if ((queueInput.value.regions[0].shape.y & GI_QUEUE_FIRST_SUPPORT) != 0u)
+    {
+        uint directory = giLayout.words[4].x;
+        uint header = GI_FirstSupportHeader(directory);
+        uint words = (giLayout.words[directory].z + 127u) / 128u;
+        for (uint word = index; word <= words; word += gl_NumWorkGroups.x * 128u)
+            giLayout.words[header + word] = uvec4(0u, 0u, word == 0u ? frame : 0u, 0u);
+    }
     if(index<GI_MAX_REGION_COUNT)
     {
         queueStorage.cursors[index].y=queueStorage.cursors[index].x;
-        queueStats.regions[index]=GIProbeQueueRegionStats(uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0));
+        queueStats.regions[index]=GIProbeQueueRegionStats(uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0),uvec4(0));
+        if(index<queueInput.value.frame.z && (queueInput.value.regions[index].shape.y&GI_QUEUE_FIXED_WORLD)!=0u)
+            queueStats.regions[index].support.x=2u;
     }
     if(index<queueInput.value.frame.z)
     {
@@ -27,16 +52,17 @@ void main()
     if(index>=queueInput.value.events.y)return;
     uvec4 event=queueInput.payload[queueInput.value.events.x+index];
     uint region=event.x,probe=event.y;
-    GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[probe];
+    if(GI_LayoutIsFixedWorld() && GI_ProbeStateAddress(region,probe)==GI_INVALID_ADDRESS)return;
+    GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)];
     if((event.z&1u)!=0u)
     {
         control=GIProbeQueueControl(uvec4(0),uvec4(0,0,frame,frame),uvec4(0,0,0,frame));
-        queueStates[nonuniformEXT(region)].values[probe]=GIProbeState(vec4(0),vec4(0),uvec4(0));
+        queueStates[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)]=GIProbeState(vec4(0),vec4(0),uvec4(0));
         uint physical=GI_AtlasPhysicalProbe(region,probe);
         if(physical!=GI_INVALID_ADDRESS)queueIdentities[nonuniformEXT(region)].values[physical]=
             GIProbeGeometryIdentity(vec4(0),vec4(0),uvec4(0));
     }
     if((event.z&2u)!=0u)control.requests.z=frame;
     if((event.z&4u)!=0u)control.requests.w=frame;
-    queueControls[nonuniformEXT(region)].values[probe]=control;
+    queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)]=control;
 }

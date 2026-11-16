@@ -5,7 +5,8 @@
 #include "../TerrainCommon.glsl"
 
 #ifndef CASCADE_COUNT
-#define CASCADE_COUNT 4
+#include "../../Lights/LightCapacity.h"
+#define CASCADE_COUNT LIGHT_CASCADE_COUNT
 #endif
 
 #if !defined(LightCBBind)

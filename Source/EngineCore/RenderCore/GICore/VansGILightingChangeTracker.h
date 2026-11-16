@@ -2,6 +2,7 @@
 
 #include "../BRDFData/VansLightFrameTypes.h"
 #include "../BRDFData/VansLightCookie.h"
+#include "VansGILightingChangeDiagnostics.h"
 #include <array>
 #include <optional>
 #include <algorithm>
@@ -26,6 +27,7 @@ namespace VansGraphics
         // 合并变化灯光的新旧影响范围；探针只扫描一次，不建立灯数乘探针数的循环。
         std::optional<VansGILightingBounds> local;
         bool Any() const { return global || local.has_value(); }
+        VansGILocalLightDiffWork localLightDiff{};
     };
 
     // 资源发布者提供的有界内容变化；按纹理层寻址，避免把可交换的灯索引当成资产身份。
@@ -58,6 +60,11 @@ namespace VansGraphics
         {
             uint64_t signature = 0, discreteSignature = 0;
             glm::vec3 energy{0.0f};
+            // 已消费的原始源语义，同时服务通知判断与只读诊断。
+            glm::vec3 sourcePosition{0.0f};
+            glm::vec4 sourceEmission{0.0f};
+            bool sourceExtraFinite=true;
+            float iesProfileIndex=0.0f;
             std::array<glm::vec3, 3> orientation{};
             std::array<glm::vec4, 2> shape{};
             VansLightCookieGPU cookie;
@@ -65,8 +72,15 @@ namespace VansGraphics
             bool present = false;
         };
         static float ChangeAmount(const LightState& before, const LightState& after);
+        static bool SourceFinite(const LightState& light);
+        static bool IsZeroIntensitySpotPoseOnly(const LightState& before,const LightState& after,float cookieContent);
+        static uint32_t DiagnosticGroups(unsigned kind,const LightState& before,const LightState& after,
+            float cookieContent,float rectContent);
+        static void AppendDiagnostic(VansGILocalLightDiffWork& work,size_t slot,const LightState& before,
+            const LightState& after,float cookieContent,float rectContent);
         std::array<LightState, VANS_MAX_DIRECTION_LIGHTS> m_Directional{};
         float m_SkyScale = 0.0f;
+        std::uint64_t m_SkyContentIdentity = 0;
         std::array<LightState, VANS_MAX_POINT_LIGHTS + VANS_MAX_SPOT_LIGHTS + VANS_MAX_RECT_LIGHTS> m_Local{};
         uint64_t m_GlobalSignature = 0;
         bool m_Initialized = false;

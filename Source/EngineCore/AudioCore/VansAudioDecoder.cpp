@@ -14,7 +14,8 @@ VansAudioDecoder::~VansAudioDecoder()
 
 bool VansAudioDecoder::Open(const std::string& filePath,
                              int targetChannels,
-                             int targetSampleRate)
+                             int targetSampleRate,
+                             const std::atomic<bool>* stopRequested)
 {
     Close();
     if (filePath.empty())
@@ -27,7 +28,7 @@ bool VansAudioDecoder::Open(const std::string& filePath,
 
     auto session = std::make_unique<VansMediaDecodeSession>();
     std::string error;
-    if (!session->OpenAudio(filePath, targetChannels, targetSampleRate, error))
+    if (!session->OpenAudio(filePath, targetChannels, targetSampleRate, error, stopRequested))
     {
         VANS_LOG_ERROR("[VansAudioDecoder] Open failed: " << filePath << " (" << error << ")");
         m_FilePath.clear();

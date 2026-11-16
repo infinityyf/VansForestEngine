@@ -1,7 +1,8 @@
 #include "VansFileFingerprint.h"
+#include "../IOCore/VansReadFile.h"
 
+#include <algorithm>
 #include <array>
-#include <fstream>
 
 namespace Vans
 {
@@ -43,47 +44,63 @@ std::uint64_t ContinueUint64LittleEndianFnv1a64(std::uint64_t hash, std::uint64_
 bool ComputeFileFingerprint(
 	const std::filesystem::path& path,
 	VansFileFingerprint& outFingerprint,
-	std::string* outError)
+	std::string* outError,
+	const VansFileFingerprint* verified,
+	bool* reused)
 {
-	std::error_code ec;
-	const auto size = std::filesystem::file_size(path, ec);
-	if (ec)
+	if (reused)
+		*reused = false;
+	VansReadFileLease file;
+	if (const auto openError = VansOpenRead(path, file))
 	{
-		SetError(outError, "Cannot query file size: " + path.string() + " (" + ec.message() + ")");
-		return false;
-	}
-	const auto writeTime = std::filesystem::last_write_time(path, ec);
-	if (ec)
-	{
-		SetError(outError, "Cannot query file timestamp: " + path.string() + " (" + ec.message() + ")");
+		SetError(outError, "Cannot open file for hashing: " + path.u8string() + " (" + openError.Message() + ")");
 		return false;
 	}
 
-	std::ifstream file(path, std::ios::binary);
-	if (!file.is_open())
+	const auto metadata = file.Metadata();
+	// Without stable file identity and change time, validate the actual bytes.
+	if (verified && metadata.inode != 0 && metadata.changedSeconds != 0 &&
+		metadata == verified->metadata)
 	{
-		SetError(outError, "Cannot open file for hashing: " + path.string());
-		return false;
+		outFingerprint = *verified;
+		if (reused)
+			*reused = true;
+		return true;
 	}
 
-	std::array<char, 64 * 1024> buffer{};
+	std::array<char, 64 * 1024> buffer;
 	std::uint64_t hash = VANS_FNV1A64_OFFSET_BASIS;
-	while (file)
+	for (std::uint64_t offset = 0; offset < file.Size();)
 	{
-		file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-		const std::streamsize count = file.gcount();
-		hash = ContinueMemoryFnv1a64(hash, buffer.data(), static_cast<std::size_t>(count));
+		const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), file.Size() - offset));
+		if (const auto readError = VansReadAt(file, offset, buffer.data(), count))
+		{
+			SetError(outError, "Cannot read file for hashing: " + path.u8string() + " (" + readError.Message() + ")");
+			return false;
+		}
+		hash = ContinueMemoryFnv1a64(hash, buffer.data(), count);
+		offset += count;
 	}
 
-	if (!file.eof())
+	VansReadFileLease current;
+	if (VansOpenRead(path, current) || !(current.Metadata() == metadata))
 	{
-		SetError(outError, "Cannot read file for hashing: " + path.string());
+		SetError(outError, "File changed while hashing: " + path.u8string());
 		return false;
 	}
-
-	outFingerprint.size = static_cast<std::uint64_t>(size);
-	outFingerprint.writeTime = static_cast<std::int64_t>(writeTime.time_since_epoch().count());
-	outFingerprint.contentHash = hash;
+	outFingerprint = { metadata.size, FileWriteTimeTicks(metadata), hash, metadata };
 	return true;
+}
+
+std::int64_t FileWriteTimeTicks(const VansReadFileMetadata& metadata)
+{
+#ifdef _WIN32
+	// 保持现有 MSVC .vtex/.vmesh 缓存中自 1601 年起的 100 ns 时间刻度。
+	constexpr std::int64_t windowsEpochOffset = 11644473600LL;
+	return (metadata.modifiedSeconds + windowsEpochOffset) * 10000000LL + metadata.modifiedNanoseconds / 100;
+#else
+	// 非 Windows 主机的缓存时间戳使用 Unix 纳秒。
+	return metadata.modifiedSeconds * 1000000000LL + metadata.modifiedNanoseconds;
+#endif
 }
 }

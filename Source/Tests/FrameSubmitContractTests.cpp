@@ -182,6 +182,21 @@ bool TestFrameSubmitRetirementContract()
         if (!stability.Observe({3,2},moved)) return false;
         stability.ResetForScene(2);
         if (!stability.Observe(first,original) || !stability.Observe(first,original)) return false;
+        const auto originalPose=stability.ObserveSettled(first,original);
+        if (!originalPose || stability.ObserveSettled(first,original)!=originalPose ||
+            stability.ObserveSettled(first,moved)) return false;
+        for (unsigned i=0;i<15;++i)
+            if (stability.ObserveSettled(first,moved)) return false;
+        const auto movedPose=stability.ObserveSettled(first,moved);
+        if (!movedPose || movedPose==originalPose ||
+            stability.ObserveSettled(first,moved)!=movedPose ||
+            stability.ObserveSettled(first,original)) return false;
+        for (unsigned i=0;i<15;++i)
+            if (stability.ObserveSettled(first,original)) return false;
+        if (stability.ObserveSettled(first,original)!=originalPose ||
+            stability.ObserveSettled({3,2},moved)!=movedPose) return false;
+        stability.ResetForScene(3);
+        if (stability.ObserveSettled(first,moved)!=movedPose) return false;
     }
     {
         VansVKCascadeShadowInput partition;

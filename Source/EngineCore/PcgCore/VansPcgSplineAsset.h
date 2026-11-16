@@ -77,6 +77,14 @@ struct VansPcgSpline
     std::vector<VansPcgSplinePoint> points;
 };
 
+struct VansPcgTerrainHeightOverride
+{
+    // Half-open bounds in terrain world XZ. Source height samples inside these
+    // bounds already contain the authored grade.
+    std::array<float, 2> minimum{};
+    std::array<float, 2> maximum{};
+};
+
 struct VansPcgSplineAsset
 {
     std::string name;
@@ -86,6 +94,7 @@ struct VansPcgSplineAsset
     float curveTolerance = 0.025f;
     float heightConflictThreshold = 1;
     std::vector<VansPcgSpline> splines;
+    std::vector<VansPcgTerrainHeightOverride> terrainHeightOverrides;
 
     std::vector<VansAssetGuid> Dependencies() const;
 };

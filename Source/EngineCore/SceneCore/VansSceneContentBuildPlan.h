@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansSceneEnvironmentNodeConfig.h"
+#include "VansSceneCrowdConfig.h"
 #include "../PcgCore/VansPcgRecipeAsset.h"
 #include "../PcgCore/VansPcgSplineAsset.h"
 #include "VansSceneMaterialConfig.h"
@@ -28,5 +29,6 @@ struct VansSceneContentBuildPlan
 	VansAssetGuid splineAssetGuid;
 	std::shared_ptr<const VansPcgSplineAsset> splines;
 	std::optional<VansSceneWaterNodeConfig> water;
+	std::optional<VansSceneCrowdConfig> crowd;
 };
 }

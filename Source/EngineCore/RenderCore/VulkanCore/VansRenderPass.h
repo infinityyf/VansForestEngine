@@ -16,6 +16,7 @@
 #include "../VansRenderRuntimeConfig.h"
 #include "../ShadowCore/VansPunctualShadowTypes.h"
 #include "../ShadowCore/VansWorldShadowCache.h"
+#include "../VansRenderBootstrapSettings.h"
 
 namespace VansGraphics
 {
@@ -160,7 +161,7 @@ namespace VansGraphics
 		// Cascade shadow map (four configuration-sized D32 array layers). The same
 		// image is used for the depth test, raw blocker search and comparison PCF.
 		VansVKImage m_CascadeShadowMapDepthImage;
-		VkImageView m_CascadeDepthLayerViews[4] = {}; // per-layer framebuffer/sample views
+		VkImageView m_CascadeDepthLayerViews[LIGHT_CASCADE_COUNT] = {}; // per-layer framebuffer/sample views
 		VkImageView m_CascadeShadowArrayView = VK_NULL_HANDLE;
 		VkSampler   m_CascadeShadowSampler = VK_NULL_HANDLE;        // raw nearest depth
 		VkSampler   m_CascadeShadowCompareSampler = VK_NULL_HANDLE; // linear comparison PCF
@@ -205,7 +206,7 @@ namespace VansGraphics
 		VansVKRenderPass m_VansShadowPass;
         VansVKRenderPass m_VansStaticShadowPass,m_VansShadowLoadPass;
         VansVKImage m_StaticCascadeShadowDepth;
-        std::array<VkImageView,4> m_StaticCascadeShadowViews{};
+        std::array<VkImageView, LIGHT_CASCADE_COUNT> m_StaticCascadeShadowViews{};
         std::uint64_t m_CascadeShadowReuseGeneration=0;
         bool m_CascadeShadowReuseInitialized=false,m_CascadeShadowReuseAllocationFailed=false;
         VansWorldShadowData m_WorldShadowBuildData;

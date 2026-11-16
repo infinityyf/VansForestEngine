@@ -5,6 +5,7 @@
 #include "../Common/CameraData.glsl"
 #include "../Common/TileLightData.glsl"
 #define PUNCTUAL_SHADOW_CONSUMER_FOG 1
+#define VANS_WORLD_SHADOW_RECEIVER
 #include "../Lights/LightsData.glsl"
 #include "AtmosphereCommon.glsl"
 #include "AtmosphereViewCommon.glsl"

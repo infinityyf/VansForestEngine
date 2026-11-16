@@ -2,15 +2,13 @@
 #include "../../AssetCore/Storage/VansFileStorage.h"
 #include <array>
 #include <cstring>
-#include <system_error>
 #include <utility>
 
 namespace VansGraphics
 {
     namespace
     {
-        constexpr size_t HeaderBytes = 148u;
-        constexpr uint64_t MaxFileBytes = HeaderBytes + 512ull * 512ull * 8ull * 6ull * 4ull / 3ull;
+        constexpr uint64_t MaxFileBytes = VansReflectionProbeCache::HeaderBytes + 512ull * 512ull * 8ull * 6ull * 4ull / 3ull;
         uint32_t Read32(std::string_view bytes, size_t word)
         {
             const auto* p = reinterpret_cast<const uint8_t*>(bytes.data() + word * 4u);
@@ -46,7 +44,7 @@ namespace VansGraphics
         return true;
     }
 
-    bool VansReflectionProbeCache::Decode(std::string_view bytes, VansReflectionProbeCacheData& result, std::string& error)
+    bool VansReflectionProbeCache::Inspect(std::string_view bytes, VansReflectionProbeCacheView& result, std::string& error)
     {
         error.clear();
         if (bytes.size() < HeaderBytes || bytes.size() > MaxFileBytes || Read32(bytes, 0) != 0x20534444u ||
@@ -55,14 +53,26 @@ namespace VansGraphics
             Read32(bytes, 34) != 4u || Read32(bytes, 35) != 1u || Read32(bytes, 3) != Read32(bytes, 4) ||
             Read32(bytes, 6) != 0u || (Read32(bytes, 28) & 0xfe00u) != 0xfe00u)
         { error = "Reflection cache requires one complete DDS DX10 RGBA16F cubemap"; return false; }
-        VansReflectionProbeCacheData pending;
+        VansReflectionProbeCacheView pending;
         pending.resolution = Read32(bytes, 4);
-        std::vector<VansReflectionProbeCacheSurface> surfaces; uint64_t size = 0;
-        if (!Describe(pending.resolution, surfaces, size, pending.mipCount, error)) return false;
+        uint64_t size = 0;
+        if (!Describe(pending.resolution, pending.surfaces, size, pending.mipCount, error)) return false;
+        pending.texels = bytes.substr(HeaderBytes);
         if (Read32(bytes, 7) != pending.mipCount || bytes.size() != HeaderBytes + size ||
-            Read32(bytes, 5) != pending.resolution * 8u || !FiniteHalfData(bytes.substr(HeaderBytes)))
+            Read32(bytes, 5) != pending.resolution * 8u || !FiniteHalfData(pending.texels))
         { error = "Reflection cache mip chain is incomplete, mis-sized or non-finite"; return false; }
-        pending.texels.assign(bytes.begin() + HeaderBytes, bytes.end());
+        result = std::move(pending);
+        return true;
+    }
+
+    bool VansReflectionProbeCache::Decode(std::string_view bytes, VansReflectionProbeCacheData& result, std::string& error)
+    {
+        VansReflectionProbeCacheView view;
+        if (!Inspect(bytes, view, error)) return false;
+        VansReflectionProbeCacheData pending;
+        pending.resolution = view.resolution;
+        pending.mipCount = view.mipCount;
+        pending.texels.assign(view.texels.begin(), view.texels.end());
         result = std::move(pending);
         return true;
     }
@@ -90,12 +100,9 @@ namespace VansGraphics
 
     bool VansReflectionProbeCache::Load(const std::filesystem::path& file, VansReflectionProbeCacheData& result, std::string& error)
     {
-        std::error_code ec; const auto size = std::filesystem::file_size(file, ec);
-        if (ec || size < HeaderBytes || size > MaxFileBytes)
-        { error = "Reflection cache missing or file size is invalid"; return false; }
         Vans::VansScopedIOContext context(Vans::VansIODomain::Derived, "ReflectionProbeCache.Load");
         std::string bytes;
-        return Vans::VansFileStorage::ReadAllBytes(file, bytes, error) && Decode(bytes, result, error);
+        return Vans::VansFileStorage::ReadAllBytes(file, bytes, error, MaxFileBytes) && Decode(bytes, result, error);
     }
 
     bool VansReflectionProbeCache::Save(const std::filesystem::path& file, const VansReflectionProbeCacheData& data, std::string& error)

@@ -4,6 +4,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 #include "../GI/GIProbeQueueRoot.glsl"
+#include "../GI/GIProbeFrustum.h"
+#include "../GI/GIProbeSamplingPolicy.h"
 layout(local_size_x=128) in;
 shared uvec4 remaining;
 shared uvec2 worldLighting;
@@ -13,7 +15,7 @@ shared uint candidateIndices[128];
 shared bool regionServiced;
 bool HasWorkBudget()
 {
-    return remaining.x>0u && remaining.w>0u && scratchRemaining>0u;
+    return remaining.x>0u && remaining.w>=GI_PROBE_STARTUP_RAYS && scratchRemaining>0u;
 }
 bool Admit(uint candidateIndex,GIQueueCandidate candidate)
 {
@@ -22,12 +24,17 @@ bool Admit(uint candidateIndex,GIQueueCandidate candidate)
         candidate.cost.y>remaining.z || any(greaterThan(candidate.cost.zw,worldLighting)))return false;
     uint region=GI_QueueRegion(candidateIndex),probe=candidate.work.scheduling.x;
     GIProbeQueueRegion info=queueInput.value.regions[region];
+    if((info.shape.y&GI_QUEUE_FIXED_WORLD)!=0u)
+    {
+        if(!GI_ProbeUpdateEligible(region,probe,
+            queueStates[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)].relocationAndConfidence.xyz))return false;
+    }
     if(info.work.w>scratchRemaining || queueWorks[nonuniformEXT(region)].header.x>=info.work.z ||
-        queueControls[nonuniformEXT(region)].values[probe].service.x==queueInput.value.frame.x)return false;
+        queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)].service.x==queueInput.value.frame.x)return false;
     uint workIndex=queueWorks[nonuniformEXT(region)].header.x++;
     queueWorks[nonuniformEXT(region)].entries[workIndex]=candidate.work;
-    queueControls[nonuniformEXT(region)].values[probe].service.x=queueInput.value.frame.x;
-    queueControls[nonuniformEXT(region)].values[probe].service.w=workIndex;
+    queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)].service.x=queueInput.value.frame.x;
+    queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)].service.w=workIndex;
     remaining-=uvec4(1,candidate.cost.xy,rays);worldLighting-=candidate.cost.zw;scratchRemaining-=info.work.w;
     queueStats.regions[region].jobs.x++;
     queueStats.regions[region].lighting.zw+=candidate.cost.xy;

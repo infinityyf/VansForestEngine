@@ -18,6 +18,13 @@ namespace VansGraphics
 {
 	class VansVKDevice;
 	struct VansGpuMemorySnapshot;
+	struct VansVKHeapBudget
+	{
+		VkDeviceSize budget = 0;
+		VkDeviceSize usage = 0;
+		VkDeviceSize blockBytes = 0;
+		VkDeviceSize allocationBytes = 0;
+	};
 
 	// Resource usage intent. Translated to VMA flags inside the cpp.
 	enum class VansMemoryUsage
@@ -35,11 +42,14 @@ namespace VansGraphics
 	class VansVKMemoryAllocator
 	{
 	public:
+		static constexpr VkDeviceSize StreamingHeapReserveBytes = 128ull * 1024 * 1024;
 		static VansVKMemoryAllocator& Get();
 
 		// Lifecycle ----------------------------------------------------
-		bool Initialize(VansVKDevice& device, uint32_t apiVersion);
+		bool Initialize(VansVKDevice& device, uint32_t apiVersion, bool memoryBudgetEnabled);
 		void Shutdown();
+		void BeginFrame();
+		VansVKHeapBudget QueryLargestDeviceLocalHeap() const;
 		bool IsInitialized() const { return m_Allocator != nullptr; }
 
 		// Buffer -------------------------------------------------------
@@ -62,7 +72,11 @@ namespace VansGraphics
 			VansMemoryUsage usage,
 			bool preferDedicated,
 			VkImage&       outImage,
-			VmaAllocation& outAllocation);
+			VmaAllocation& outAllocation,
+			VkDeviceSize allocationLimit = VK_WHOLE_SIZE,
+			VkDeviceSize* requiredAllocationBytes = nullptr,
+			VkDeviceSize heapReserveBytes = 0,
+			bool* budgetDenied = nullptr);
 
 		void DestroyImage(VkImage& image, VmaAllocation& allocation);
 
@@ -88,6 +102,8 @@ namespace VansGraphics
 
 		// Diagnostics --------------------------------------------------
 		VkDeviceSize GetAllocationSize(VmaAllocation allocation) const;
+		bool GetAllocationMemoryProperties(VmaAllocation allocation,
+			uint32_t& memoryTypeIndex, VkMemoryPropertyFlags& properties) const;
 		VansGpuMemorySnapshot QueryMemorySnapshot() const;
 		void LogMemoryStats() const;
 
@@ -102,5 +118,6 @@ namespace VansGraphics
 	private:
 		VmaAllocator  m_Allocator = nullptr;
 		VansVKDevice* m_Device    = nullptr;
+		uint32_t m_FrameIndex = 0;
 	};
 }

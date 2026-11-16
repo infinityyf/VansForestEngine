@@ -2,96 +2,96 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
-#include "../Common/SSRResolution.h"
 #include "../Common/SSRRay.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout( set = 1, binding = 0 ) uniform sampler2D inputNormal;
-layout( set = 1, binding = 1 ) uniform sampler2D inputRoughness;
-layout( set = 1, binding = 2 ) uniform sampler2D inputPosition;
-layout( set = 1, binding = 3 ) uniform sampler2D inputHIZ;
-layout( set = 1, binding = 4, rgba32f ) uniform image2D traceHit;
-layout( set = 1, binding = 5, r32f ) uniform image2D tracePDF;
-
+layout(set = 1, binding = 0) uniform sampler2D inputNormal;
+layout(set = 1, binding = 1) uniform sampler2D inputRoughness;
+layout(set = 1, binding = 2) uniform sampler2D inputPosition;
+layout(set = 1, binding = 3) uniform sampler2D inputHIZ;
+layout(set = 1, binding = 4, rgba32f) writeonly uniform image2D traceRadiance;
+layout(set = 1, binding = 5, r32f) writeonly uniform image2D traceDistance;
 layout(set = 1, binding = 6, std430) readonly buffer SSRTileListBuffer
 {
     uint tileList[];
 };
-
 layout(set = 1, binding = 7, std430) readonly buffer SSRTraceControlBuffer
 {
-    uint rayCount;
+    uint tileCount;
     uint dispatchX;
     uint dispatchY;
     uint dispatchZ;
 };
+layout(set = 1, binding = 8) uniform sampler2D inputColor;
+layout(set = 1, binding = 9) uniform sampler2D inputMotionVector;
 
-void main() 
+float ScreenConfidence(vec2 uv)
 {
-    ivec2 fullSize = ivec2(ScreenParams.xy);
-    ivec2 screenSize = ivec2(VansSSRTraceExtent(uint(fullSize.x)), VansSSRTraceExtent(uint(fullSize.y)));
+    vec2 border = min(uv, 1.0 - uv);
+    vec2 fade = smoothstep(vec2(0.0), vec2(0.05), border);
+    return fade.x * fade.y;
+}
 
-    uint compactTileIndex = gl_WorkGroupID.x;
-    if (compactTileIndex >= rayCount)
+void main()
+{
+    uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (index >= tileCount)
         return;
-
-    uint tileGridWidth = (uint(screenSize.x) + 7u) / 8u;
-    uint recordOffset = compactTileIndex * SSR_TILE_RECORD_WORDS;
-    uint linearTile = tileList[recordOffset];
     uint lane = gl_LocalInvocationIndex;
-    uint activeMask = tileList[recordOffset + (lane < 32u ? 1u : 2u)];
-    // Classification has already initialized rejected pixels (including edge
-    // lanes and back-facing rays). Only active lanes need GBuffer/Hi-Z work.
-    if ((activeMask & (1u << (lane & 31u))) == 0u)
+    uint mask = tileList[index * 3u + 1u + (lane >> 5u)];
+    if ((mask & (1u << (lane & 31u))) == 0u)
         return;
-    ivec2 tileCoord = ivec2(
-        int(linearTile % tileGridWidth),
-        int(linearTile / tileGridWidth));
-    ivec2 tracePixel = tileCoord * 8 + ivec2(gl_LocalInvocationID.xy);
-    if (any(greaterThanEqual(tracePixel, screenSize))) return;
-    ivec2 pixelCoord = VansSSRSourcePixel(tracePixel, fullSize, uint(FrameIndex));
 
-    vec3 normal = texelFetch(inputNormal, pixelCoord, 0).xyz;
-    vec3 position = texelFetch(inputPosition, pixelCoord, 0).xyz;
-    float roughness = texelFetch(inputRoughness, pixelCoord, 0).a;
+    uint gridWidth = (uint(ScreenParams.x) + 7u) / 8u;
+    uint tile = tileList[index * 3u];
+    ivec2 pixel = ivec2(tile % gridWidth, tile / gridWidth) * 8 + ivec2(gl_LocalInvocationID.xy);
+    vec3 normal = normalize(texelFetch(inputNormal, pixel, 0).xyz);
+    vec3 position = texelFetch(inputPosition, pixel, 0).xyz;
+    float roughness = texelFetch(inputRoughness, pixel, 0).a;
+    vec3 view = normalize(cameraPosition.xyz - position);
+    mat3 basis = GetTangentBasis(normal);
+    vec3 tangentView = transpose(basis) * view;
+    bool mirror = roughness < SSR_MIRROR_ROUGHNESS;
+    uint rayCount = mirror ? 1u : SSR_GLOSSY_RAYS;
+    vec3 origin = position + normal * SSR_START_BIAS;
+    ivec2 size = ivec2(ScreenParams.xy);
 
-    vec4 traceHitInfo = vec4(0.0);
-    float tracePDFValue;
-
-    vec3 traceDirection;
-    SSRPrepareRay(pixelCoord, normal, position, roughness,
-                  traceDirection, tracePDFValue);
-
-    // ─── HiZ 加速屏幕空间追踪 ───
-    // 使用 TraceHiZ_UV，HIZ 存储线性深度（单位米），与射线线性深度直接比较
-    // thicknessThreshold 为线性深度厚度阈值（米），决定视为透明穿透还是实体命中
-    vec3 rayOrigin = position + normal * SSR_START_BIAS;
-
-    // SSR HIZ 和 GBuffer 均来自当前帧，追踪投影也必须使用当前帧矩阵。
-    // 只有 resolve 阶段采样上一帧 scene color 时才做 hit position → last-frame UV 重投影。
-    HiZTraceResult traceResult = TraceHiZ_UV_Bounded(
-        inputHIZ,
-        ViewMatrix,
-        ProjectionMatrix,
-        rayOrigin,
-        traceDirection,
-        FarPlane, // maxDistWorld: 尽量追踪到远裁剪面 / 屏幕边缘，避免固定距离导致远景反射范围缩小
-        1.0,     // traceStride: 初始步长（像素）
-        1.0,     // thicknessThreshold: 1.0m 厚度阈值（线性深度）
-        192,
-        0.05
-    );
-
-    if (traceResult.hit)
+    vec4 radiance = vec4(0.0);
+    float nearestDistance = FarPlane;
+    for (uint ray = 0u; ray < rayCount; ++ray)
     {
-        traceHitInfo     = vec4(traceResult.uv, traceResult.depth, 1.0);
-    }
-    else
-    {
-        // Sky misses are resolved by deferred IBL, not by the SSR resolve pass.
-        traceHitInfo.w = 0.5;
+        vec3 direction = mirror ? reflect(-view, normal) :
+            SSRGlossyDirection(basis, tangentView, roughness, SSRHammersley(pixel, ray));
+        if (dot(direction, normal) <= 0.0)
+            continue;
+
+        HiZTraceResult hit = TraceHiZ_UV_BoundedTraversal(inputHIZ, ViewMatrix, ProjectionMatrix,
+            origin, direction, FarPlane, 1.0, 1.0, 192, 0.05, 5, true, true, inputNormal);
+        if (!hit.hit)
+            continue;
+        ivec2 hitPixel = clamp(ivec2(hit.uv * ScreenParams.xy), ivec2(0), size - 1);
+        vec4 hitSurface = texelFetch(inputPosition, hitPixel, 0);
+        vec3 hitNormal = texelFetch(inputNormal, hitPixel, 0).xyz;
+        if (!(hitSurface.w > 0.0 && dot(hitNormal, hitNormal) >= 0.25))
+            continue;
+
+        vec4 world = vec4(hitSurface.xyz, 1.0);
+        if (!((LastVPMatrix * world).w > 0.0))
+            continue;
+        vec2 hitCenterUV = (vec2(hitPixel) + 0.5) * ScreenParams.zw;
+        vec2 previousUV = SSRPreviousUV(hitCenterUV, world, texelFetch(inputMotionVector, hitPixel, 0).xy);
+        float confidence = min(ScreenConfidence(hit.uv), ScreenConfidence(previousUV));
+        if (!(confidence > 0.0))
+            continue;
+        vec3 color = max(texelFetch(inputColor, ivec2(previousUV * ScreenParams.xy), 0).rgb, vec3(0.0));
+        if (any(isnan(color)) || any(isinf(color)))
+            continue;
+
+        // 在压缩辐亮度空间累计。miss 贡献为零但仍计入总采样数。
+        radiance += vec4(KarisTonemap(color), 1.0) * confidence;
+        nearestDistance = min(nearestDistance, length(hitSurface.xyz - position));
     }
 
-    imageStore(traceHit, tracePixel, traceHitInfo);
-    imageStore(tracePDF, tracePixel, vec4(tracePDFValue, 0.0, 0.0, 0.0));
+    imageStore(traceRadiance, pixel, radiance / float(rayCount));
+    imageStore(traceDistance, pixel, vec4(radiance.a > 0.0 ? nearestDistance : 0.0));
 }

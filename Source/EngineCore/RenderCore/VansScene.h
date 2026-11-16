@@ -43,9 +43,18 @@ namespace Vans { struct VansProjectileSpawnRequest; struct VansProjectileSceneBa
 namespace Vans { struct VansDecalSceneBackend; }
 namespace Vans { struct VansCombatSceneBackend; }
 namespace Vans { struct VansVFXSceneBackend; }
+namespace Vans { struct VansSceneTextureResourceRequest; }
+namespace Vans { struct VansTerrainDirtyRect; }
 namespace VansGraphics { struct VansVKCascadeShadowInput; }
 namespace VansGraphics { class VansSceneSurfaceQuery; struct VansGILightingContentChanges; }
-namespace VansGraphics { class VansImpactDecalSystem; }
+namespace VansGraphics
+{
+	class VansImpactDecalSystem;
+	class VansTerrainRvtDecals;
+	class VansTerrainRvtFeedback;
+	struct VansProjectedSplineDecalSource;
+	struct TerrainRvtDiagnostics;
+}
 namespace VansGraphics { class VansSceneAssembly; }
 namespace VansGraphics { struct VansSceneHairPhysicsRuntime; struct VansHairPhysicsStatus; }
 namespace VansGraphics { struct VansSceneClothRuntime; struct VansClothStatus; struct VansClothComponentUpdate; struct VansClothSurfaceSnapshot; }
@@ -76,6 +85,8 @@ namespace Vans { struct VansSceneAudioResourceRequest; struct VansSceneVideoReso
 namespace Vans { struct VansSceneEntityBatchResult; struct VansSceneObjectBuildPlan; }
 namespace Vans { struct VansPackagedResourcePlan; }
 namespace Vans { struct VansSerializedValue; struct VansSceneContentBuildPlan; }
+namespace Vans { struct VansSceneCrowdConfig; struct VansCrowdControlLease; struct VansCrowdProximity; struct VansCrowdMotionState; }
+namespace VansGraphics { class VansSceneCrowdRuntime; class VansVKCrowdDraw; }
 namespace Vans { class VansTimelineRuntimeSystem; }
 namespace Vans { class VansGameplayRuntime; }
 namespace Vans { class VansAIWorld; class VansSceneNavigationRuntime; class VansNavigationWorld; class VansRuntimeNavigationSources; }
@@ -399,6 +410,10 @@ namespace VansGraphics
 
 		VansAsset* GetTextureAsset(const std::string& name);
         VansAsset* FindTextureAssetByGuid(const std::string& guid) const { return m_AssetRegistry.FindTextureByGuid(guid); }
+        // 使用方的引用已经由资源计划或公共绑定表覆盖。
+        VansAsset* FindPlannedTextureAssetByGuid(const std::string& guid) const
+        { return m_AssetRegistry.LookupTextureByGuid(guid); }
+        VansAsset* GetPlannedTextureAsset(const std::string& name) { return m_AssetRegistry.LookupTexture(name); }
 
 
 
@@ -453,6 +468,9 @@ namespace VansGraphics
 
 
 		VansSceneAssetRegistry m_AssetRegistry;
+		std::unordered_map<const VansRenderNode*, VansMaterial*> m_NodeMaterials;
+		bool AdoptNodeMaterial(VansRenderNode& node, std::unique_ptr<VansMaterial>& material, std::string& error);
+		void DestroyRegisteredRenderNode(VansRenderNode* node);
 
 		VansRenderNode* m_DeferredNode = nullptr;
 		std::vector<VansRenderNode*> m_OpaqueRenderNodes;
@@ -541,6 +559,8 @@ namespace VansGraphics
 		bool UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSnapshot& field, std::string& error);
 		std::vector<std::shared_ptr<const Vans::VansPcgBatchUpdate>> m_PendingVegetationUpdates;
 		std::vector<VansAnimationNode*> m_AnimationNodes;
+		std::unique_ptr<VansSceneCrowdRuntime> m_CrowdRuntime;
+		std::vector<std::unique_ptr<VansVKCrowdDraw>> m_CrowdDraws;
 		std::unordered_map<VansAnimationNode*, std::unique_ptr<VansAnimationRenderBinding>>
 			m_AnimationRenderBindings;
 		std::unordered_set<VansAnimationNode*> m_ExternallyDrivenAnimationNodes;
@@ -578,6 +598,10 @@ namespace VansGraphics
         std::unique_ptr<VansSceneClothRuntime> PrepareClothRuntime(const std::string& entityGuid,const std::string& componentGuid,
             const Vans::VansSceneClothConfig& config,std::string& error);
         void RetireCloth(const std::string& entityGuid);
+        bool StageRenderNodeDeformation(const std::string& entityGuid, const VansRenderNode& previous,
+            VansRenderNode& next, std::string& error) const;
+        void PublishRenderNodeDeformation(const std::string& entityGuid, VansRenderNode& previous,
+            VansRenderNode& next) noexcept;
         bool ReplaceRayTracingGeometry(const VansRayTracingGeometryEdits& edits,std::string& error);
 		std::vector<VansEngine::VansCharacterControllerNode*> m_CharControllerNodes;
 		struct DeferredCharacterAnimation
@@ -619,7 +643,8 @@ namespace VansGraphics
 		friend class Vans::VansSceneGameplayComposition;
 		friend class VansSceneAssembly;
 		friend class VansProjectRenderPassRuntime;
-        friend class VansProjectRenderPassProjector;
+        friend class VansSceneRenderResourceProjector;
+        friend class VansSceneRenderNodeBuilder;
 
 
 	public:
@@ -659,10 +684,16 @@ namespace VansGraphics
 		void SetSplineAssetGuid(Vans::VansAssetGuid guid) { m_SplineAssetGuid = guid; }
 		const std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot>& GetSplineFieldSnapshot() const { return m_SplineField; }
 		std::shared_ptr<const Vans::VansTerrainAsset> ResolveEffectiveTerrain(Vans::VansAssetGuid guid) const;
-		bool PublishSplineField(std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> field, std::string& error);
+		bool PublishSplineField(std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> field,
+			std::string& error, bool retainFixedProbeLayout = false,
+			const Vans::VansTerrainDirtyRect* changedHeights = nullptr);
 		VansPcgSplineFieldResources* GetSplineFieldResources() const { return m_SplineFieldResources.get(); }
 
 		const std::vector<VansRenderNode*>& GetOpaqueRenderNodes() const { return m_OpaqueRenderNodes; }
+		std::vector<VansRenderNode*> CollectReflectionBakeMeshes(const VansVKDevice& device) const;
+		VansTerrain* GetReflectionBakeTerrain() const;
+		VansVegetationCollection* GetReflectionBakeVegetation() const;
+		std::vector<uint32_t> CollectReflectionBakeLightSlots() const;
 		VansProjectRenderPassState& ProjectRenderPasses() { return m_ProjectRenderPasses; }
 		const VansProjectRenderPassState& ProjectRenderPasses() const { return m_ProjectRenderPasses; }
 		VansDrawSubmissionList& GetOpaqueDrawSubmissionScratch() { return m_OpaqueDrawSubmissionScratch; }
@@ -883,7 +914,25 @@ namespace VansGraphics
 			return slot < m_DecalPassDescriptorSets.size() ? m_DecalPassDescriptorSets[slot] : VK_NULL_HANDLE;
 		}
 		bool UpdateDecalPassDescriptorSet(std::uint32_t slot, std::uint32_t gbufferTargetSlot);
+		std::vector<VansProjectedSplineDecalSource> CollectProjectedSplineDecals(const VansVKDevice& device) const;
+		bool RecordTerrainRvtDecals(VansVKCommandBuffer& command, uint32_t slot, float terrainSize,
+			uint32_t baseAxis, VkDescriptorSetLayout terrainLayout, VkDescriptorSet terrainSet);
+		void DrawTerrainRvtDecalResolve(VansVKCommandBuffer& command, GlobalStateData state);
+		bool HasTerrainRvtDecalResolve() const;
+		VansVKImage* GetTerrainRvtDecalPhysicalImage() const;
+		std::vector<VansVKImage*> GetTerrainRvtFeedbackImages() const;
+		bool PrepareTerrainRvtFeedback(VansVKCommandBuffer& command, uint32_t slot);
+		void RecordTerrainRvtFeedback(VansVKCommandBuffer& command, uint32_t slot,
+			VansVKImage& receiver, VansVKImage& position);
+		void FinishTerrainRvtFrame(bool accepted);
+		void FinishTerrainRvtDecals(bool accepted);
+		bool HasTerrainRvtDecalRoutes(uint32_t slot) const;
+		void PopulateTerrainRvtDecalDiagnostics(TerrainRvtDiagnostics& diagnostics) const;
+		void ResetTerrainRvtDecals();
 	private:
+		std::unique_ptr<VansTerrainRvtDecals> m_TerrainRvtDecals;
+		std::unique_ptr<VansTerrainRvtFeedback> m_TerrainRvtFeedback;
+		bool m_TerrainRvtOwnsProjectedSplines = false;
 		VkDescriptorSetLayout m_DecalPassLayout = VK_NULL_HANDLE;
 		std::vector<VkDescriptorSet> m_DecalPassDescriptorSets;
 		std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> m_DecalPassDescriptorsDirty{};
@@ -929,6 +978,9 @@ namespace VansGraphics
 		void UpdateGlobalTileLightDescriptorsFor(VkDescriptorSet set, std::uint32_t slot);
 
 		bool PrepareReflectionProbeRuntime(VansVKDevice& device);
+		bool PrepareSkyLighting(VansVKDevice& device);
+		void PublishSkyLightingDescriptors();
+		void WriteSkyLightingDescriptors(VkDescriptorSet globalSet, uint32_t slot);
 
 		void BindWaterSystemGlobalDescriptors();
 
@@ -955,6 +1007,8 @@ namespace VansGraphics
 		/// Are project resources loaded? (mesh/texture/shader)
 
 		bool AreResourcesLoaded() const { return m_ResourcesLoaded; }
+		bool HasProjectTextureStreams() const;
+		void CommitResidentTextureAtIdle(VansTexture& texture, VansTexture& candidate);
 
 		VansEngine::VansPhysicsVehicle* GetVehicle() const { return m_Vehicle; }
 
@@ -1052,7 +1106,9 @@ namespace VansGraphics
 
 		bool LoadPackagedProjectAssets(const Vans::VansPackagedResourcePlan& packagePlan, VansVKDevice* device);
         bool EnsureProjectAssetDependencies(Vans::VansAssetDatabase& database,
-            const Vans::VansSerializedValue& sceneDocument, const std::filesystem::path& sceneSourcePath);
+            const Vans::VansSerializedValue& sceneDocument, const std::filesystem::path& sceneSourcePath,
+            std::vector<Vans::VansSceneTextureResourceRequest>& textureReadmissions);
+        void AdmitResidentTextureStreamsAtIdle(const std::vector<Vans::VansSceneTextureResourceRequest>& requests);
 
 
 
@@ -1073,6 +1129,7 @@ namespace VansGraphics
 		// Find a render node by name across all render node lists
 
 		VansRenderNode* FindRenderNodeByName(const std::string& name) const;
+		const std::vector<VansRenderNode*>& GetSceneDrawNodes(VansProjectSceneBucket bucket) const;
 
 		VansScriptObject* FindObjectByGuid(const std::string& guid) const;
 
@@ -1095,6 +1152,7 @@ namespace VansGraphics
 
 
 		bool DestroyEntity(VansScriptObject* obj);
+		bool DestroyEntities(const std::vector<VansScriptObject*>& entities);
 
 		// 脚本和事件回调不得在遍历生命周期列表时直接释放实体。
 		// 此接口把销毁推迟到下一个脚本帧边界，并统一清理实体拥有的全部子系统资源。
@@ -1136,6 +1194,7 @@ namespace VansGraphics
 
 
 	private:
+		void DestroyEntityAfterGeometryRetired(VansScriptObject* obj, Vans::VansEntityHandle runtimeEntity);
 		TransformSlotAllocator m_TransformSlotAllocator;
 
 	public:
@@ -1192,6 +1251,18 @@ namespace VansGraphics
 			VansAnimationNode* animationNode, float deltaTime);
         void UploadAnimationRenderData(const VansRenderSceneFrameSnapshot& snapshot, bool resetHistory);
         void ResolveAnimationRenderFrame(bool accepted);
+        bool ConfigureCrowd(VansVKDevice& device, const Vans::VansSceneCrowdConfig& config, std::string& error);
+        void AdvanceCrowd(double seconds);
+        std::uint32_t FindCrowdResident(const glm::vec3& origin, float rangeMeters,
+            Vans::VansCrowdProximity* proximity = nullptr) const;
+        Vans::VansCrowdMotionState GetCrowdMotionState() const;
+        void FindNearbyCrowdResidents(const glm::vec3& origin, float rangeMeters, std::size_t limit,
+            std::vector<std::uint32_t>& output) const;
+        bool BeginCrowdInteraction(std::uint32_t id, Vans::VansCrowdControlLease& lease, std::string& error);
+        bool EndCrowdInteraction(std::uint32_t id, std::uint64_t token, const glm::vec3& position,
+            float heading, std::string& error);
+        const auto& GetCrowdDraws() const { return m_CrowdDraws; }
+        std::string_view GetCrowdRepresentation(std::uint32_t id, std::uint32_t& materialSet) const;
 		void AdvanceCameraRuntime(double deltaSeconds);
 		void UpdateActionsEarly(double deltaSeconds);
 		void PrepareNavigation();
@@ -1405,6 +1476,7 @@ namespace VansGraphics
 		std::unique_ptr<VansRayTracingGeometry> PrepareRayTracingGeometry(VansVKDevice* device,VansVKCommandBuffer* command,
             const VansRayTracingGeometryEdits& edits={});
         void PublishRayTracingGeometry(std::unique_ptr<VansRayTracingGeometry> geometry);
+        void PublishRayTracingMaterialBindings(VansRayTracingMaterialBindings bindings);
         const VansRayTracingGeometry& GetRayTracingGeometry() const {return *m_RayTracingGeometry;}
 
 
@@ -1417,7 +1489,7 @@ namespace VansGraphics
 
 
 
-		VansCascadeShadowDrawPlan BuildCascadeShadowDrawPlan();
+		void BuildCascadeShadowDrawPlan(VansCascadeShadowDrawPlan& plan);
         void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,const glm::mat4& tileViewProjection,const VansCascadeShadowDrawPlan& plan);
 		bool BuildCascadeShadowReuseInput(const VansDrawSubmissionList& submission,int cascade,VansVKCascadeShadowInput& input);
 		void DrawShadowNodes(const VansCascadeShadowDrawPlan& plan);
@@ -1448,7 +1520,8 @@ namespace VansGraphics
 
 		void DrawOpaqueNodes();
 		void DrawOpaqueNodes(VansVKCommandBuffer& cmd, GlobalStateData globalStateData);
-		bool BuildOpaqueDrawSubmission(GlobalStateData globalStateData, VansDrawSubmissionList& submission);
+		bool BuildOpaqueDrawSubmission(GlobalStateData globalStateData, VansDrawSubmissionList& submission, bool gpuVisibility = false);
+        void ObserveOpaqueDrawVisibility();
 
 		void DrawHairNodes(const char* passName);
 
@@ -1493,15 +1566,21 @@ namespace VansGraphics
 			// 冻结 producer 是否能提供查询所需的原始局部辐射；无查询时不要求此能力。
 			bool localRadianceComplete = true;
 			std::vector<VansTransparencyCaptureWindow> meshBatchCoverage;
+            // Optional same-frame classes from the actual selected capture programs.
+            std::vector<std::uint8_t> meshBatchProfileClasses;
+            bool rawProfileClassesAvailable = false;
+            bool HasRawProfileClasses() const
+            { return rawProfileClassesAvailable && meshBatchProfileClasses.size() == meshes.batches.size(); }
 			std::vector<VansParticleDraw> particles;
 			VkBuffer particleBuffer = VK_NULL_HANDLE;
 			VansTransparencyCaptureWorkload workload;
 		};
+        static bool IsRawCaptureDrawProfilingEnabled();
 		bool BuildTransparencyCaptureSubmission(GlobalStateData globalState, const VansTransparencyCaptureWorkload& preflight,
 			VansTransparencyCaptureSubmission& submission, std::string& error);
 		bool RecordTransparencyCaptureSubmission(VansVKCommandBuffer& command, GlobalStateData& globalState,
 			const VansTransparencyCaptureSubmission& submission, const VansTransparencyCaptureWindow& region,
-			bool requiresLocalRadiance, std::string& error);
+			bool requiresLocalRadiance, std::string& error, bool profileRawDraws = false);
         void ResolveParticleRenderFrame(bool accepted);
 		bool QueryTransparencyCaptureInput(std::uint32_t width, std::uint32_t height,
 			VansTransparencyCaptureWorkload& workload, std::string& error);
@@ -1637,7 +1716,8 @@ namespace VansGraphics
 
 
 
-		std::vector<VansVKImage>& GetTLASInstanceTextures() { return m_RayTracingGeometry->textures; }
+		std::vector<VansMaterialTextureBinding>& GetTLASInstanceTextureBindings()
+		{ return m_RayTracingGeometry->textureBindings; }
 
 
 
@@ -1683,6 +1763,7 @@ namespace VansGraphics
 		VansSceneLoadMode m_LoadMode     = VansSceneLoadMode::Editor;
 
 		bool m_ResourcesLoaded = false;
+		std::vector<std::string> m_ProjectMaterialGuids;
 
 		bool m_UsingPackagedProjectAssets = false;
 

@@ -4,7 +4,9 @@
 #include "VansAuthoringHistory.h"
 #include "VansEditorObjectReference.h"
 
+#include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace Vans
@@ -15,9 +17,15 @@ struct AssetDocumentEditResult
 {
     bool success = false;
     std::string message;
+    bool preparing = false;
 
     explicit operator bool() const { return success; }
 };
+
+// nullopt keeps the ordinary synchronous authoring operation.
+using VansPrepareAssetDocumentEdit = std::function<std::optional<AssetDocumentEditResult>(
+    const std::filesystem::path&, const VansSerializedValue&, const VansSerializedValue&,
+    VansAuthoringPublication)>;
 
 class VansAssetDocumentEditService
 {
@@ -42,13 +50,13 @@ public:
     static AssetDocumentEditResult Set(
         VansAssetDocument& document,
         const DocumentPropertyPath& path,
-        VansSerializedValue value);
+        VansSerializedValue value, const VansPrepareAssetDocumentEdit& prepare = {});
 
     static AssetDocumentEditResult SetAndAssignObjectReference(
         VansAssetDocument& document,
         const DocumentPropertyPath& path,
         VansSerializedValue value,
-        const ObjectReferenceAssignment& assignment);
+        const ObjectReferenceAssignment& assignment, const VansPrepareAssetDocumentEdit& prepare = {});
 
     static AssetDocumentEditResult AssignObjectReference(
         VansAssetDocument& document,
@@ -57,8 +65,8 @@ public:
     static bool CanUndo(const VansAssetDocument& document);
     static bool CanRedo(const VansAssetDocument& document);
 	static VansAuthoringHistorySnapshot HistorySnapshot(const VansAssetDocument& document);
-    static AssetDocumentEditResult Undo(VansAssetDocument& document);
-    static AssetDocumentEditResult Redo(VansAssetDocument& document);
+    static AssetDocumentEditResult Undo(VansAssetDocument& document, const VansPrepareAssetDocumentEdit& prepare = {});
+    static AssetDocumentEditResult Redo(VansAssetDocument& document, const VansPrepareAssetDocumentEdit& prepare = {});
 	// Undo all edits after the last adopted save and drop their history. This is
 	// the shared-document implementation of an explicit editor Discard action.
 	static AssetDocumentEditResult RevertToSaved(VansAssetDocument& document);
@@ -69,6 +77,6 @@ private:
     static AssetDocumentEditResult Set(
         VansAssetDocument& document,
         const std::string& propertyPointer,
-        VansSerializedValue value);
+        VansSerializedValue value, const VansPrepareAssetDocumentEdit& prepare = {});
 };
 }

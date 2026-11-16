@@ -1,6 +1,5 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKDevice.h"
-#include "../../../../EngineAssets/Shaders/Common/SSRResolution.h"
 #include "VansVKDescriptorManager.h"
 #include "VansDescriptorSetLayouts.h"
 #include "VansRenderPass.h"
@@ -38,6 +37,7 @@ namespace VansGraphics
 			VansTexture* texture = nullptr;
 		};
 		std::vector<PendingCustomTexture> pendingCustomTextures;
+		std::vector<VansTexture*> textureBindings;
 		std::vector<std::pair<int, VansSkinMaterial*>> skinMaterialPayloads;
 		const VansClothGPUParam defaultClothPayload{};
 		const VansTreeLeafParamsGPU defaultTreeLeafPayload{};
@@ -53,25 +53,25 @@ namespace VansGraphics
 		{
 			return texture && sceneTextures.find(texture) != sceneTextures.end();
 		};
-		auto isUsableImage = [](VansVKImage* image)
+		auto isUsableTexture = [](VansTexture* texture)
 		{
-			return image &&
-				image->GetSampler() != VK_NULL_HANDLE &&
-				image->GetImageView() != VK_NULL_HANDLE;
+			return texture &&
+				texture->GetImage().GetSampler() != VK_NULL_HANDLE &&
+				texture->GetImage().GetImageView() != VK_NULL_HANDLE;
 		};
 		auto findFallbackTexture = [&](const char* fallbackName)
 		{
 			if (fallbackName && fallbackName[0] != '\0')
 			{
 				if (auto* fallback = static_cast<VansTexture*>(m_Scene->GetTextureAsset(fallbackName));
-					isSceneTexture(fallback) && isUsableImage(&fallback->GetImage()))
+					isSceneTexture(fallback) && isUsableTexture(fallback))
 				{
 					return fallback;
 				}
 			}
 			for (VansTexture* texture : sceneTextures)
 			{
-				if (isUsableImage(&texture->GetImage()))
+				if (isUsableTexture(texture))
 					return texture;
 			}
 			return static_cast<VansTexture*>(nullptr);
@@ -79,7 +79,7 @@ namespace VansGraphics
 		auto appendTextureSlot = [&](VansMaterial* material, const char* slotName, VansTexture* texture, const char* fallbackName)
 		{
 			VansTexture* resolvedTexture = texture;
-			if (!isSceneTexture(resolvedTexture) || !isUsableImage(&resolvedTexture->GetImage()))
+			if (!isSceneTexture(resolvedTexture) || !isUsableTexture(resolvedTexture))
 			{
 				resolvedTexture = findFallbackTexture(fallbackName);
 				VANS_LOG_WARN("[PreparePBRMaterialData] Material '"
@@ -95,11 +95,11 @@ namespace VansGraphics
 					<< (material ? material->m_AssetName : std::string("<null>"))
 					<< "' slot '" << (slotName ? slotName : "<unnamed>")
 					<< "' could not resolve any bindless texture.");
-				materialManager->m_GlobalPBRTextures.push_back(nullptr);
+				textureBindings.push_back(nullptr);
 				return;
 			}
 
-			materialManager->m_GlobalPBRTextures.push_back(&resolvedTexture->GetImage());
+			textureBindings.push_back(resolvedTexture);
 		};
 		auto appendCustomMaterialData = [&](VansMaterial* material)
 		{
@@ -134,7 +134,6 @@ namespace VansGraphics
 				VansPBRMaterial* pbr = static_cast<VansPBRMaterial*>(material);
 				int index = pbrMaterialIndex++;
 				pbr->m_MaterialIndex = index;
-				materialManager->m_GlobalPBRMaterial.push_back(pbr);
 				materialManager->m_GlobalPBRParamData.push_back(pbr->m_BasePBRParam);
 				materialManager->m_GlobalClothParamData.push_back(defaultClothPayload);
 				materialManager->m_GlobalTreeLeafParamData.push_back(pbr->m_TreeLeafParams);
@@ -248,7 +247,7 @@ namespace VansGraphics
 
 		const std::size_t runtimeInstanceCapacity = m_Scene->CollectSSBOManagedRenderNodes().size();
 		const std::size_t occupiedTextureDescriptors =
-			materialManager->m_GlobalPBRTextures.size() + pendingCustomTextures.size();
+			textureBindings.size() + pendingCustomTextures.size();
 		const std::size_t availableTextureDescriptors = occupiedTextureDescriptors < MAX_BINDLESS_TEXTURES
 			? MAX_BINDLESS_TEXTURES - occupiedTextureDescriptors : 0;
 		VansTexture* runtimeFallback = findFallbackTexture("defaultAlbedo");
@@ -257,7 +256,8 @@ namespace VansGraphics
 		materialManager->InitializeRuntimeMaterialPools(
 			runtimePBRCapacity,
 			runtimeInstanceCapacity,
-			runtimeFallback ? &runtimeFallback->GetImage() : nullptr);
+			runtimeFallback);
+		textureBindings.resize(textureBindings.size() + runtimePBRCapacity * 5, runtimeFallback);
 
 		for (const PendingCustomTexture& pendingTexture : pendingCustomTextures)
 		{
@@ -270,7 +270,7 @@ namespace VansGraphics
 				continue;
 			}
 
-			const int globalTextureIndex = static_cast<int>(materialManager->m_GlobalPBRTextures.size());
+			const int globalTextureIndex = static_cast<int>(textureBindings.size());
 			auto& payload = materialManager->m_GlobalCustomMaterialParamData[pendingTexture.payloadIndex];
 			if (pendingTexture.textureSlot < 4)
 				payload.textureIndices[pendingTexture.textureSlot] = globalTextureIndex;
@@ -278,12 +278,12 @@ namespace VansGraphics
 				payload.values[5][pendingTexture.textureSlot - 4] = static_cast<float>(globalTextureIndex);
 			appendTextureSlot(nullptr, "custom", pendingTexture.texture, "defaultAlbedo");
 		}
-		if (!IsBindlessTextureCountSupported(materialManager->m_GlobalPBRTextures.size()))
+		if (!IsBindlessTextureCountSupported(textureBindings.size()))
 		{
 			VANS_LOG_ERROR("[PreparePBRMaterialData] Bindless texture heap overflow: requested="
-				<< materialManager->m_GlobalPBRTextures.size() << ", capacity="
+				<< textureBindings.size() << ", capacity="
 				<< MAX_BINDLESS_TEXTURES << ". Excess descriptors will not be submitted.");
-			materialManager->m_GlobalPBRTextures.resize(MAX_BINDLESS_TEXTURES);
+			textureBindings.resize(MAX_BINDLESS_TEXTURES);
 		}
 
         for (auto* rawMaterial : allmaterials)
@@ -332,7 +332,7 @@ namespace VansGraphics
 		VANS_LOG("[PreparePBRMaterialData] assets=" << materialCount
 			<< ", pbrPayloads=" << materialManager->m_GlobalPBRParamData.size()
 			<< ", skinPayloads=" << materialManager->m_GlobalSkinParamData.size()
-			<< ", bindlessTextures=" << materialManager->m_GlobalPBRTextures.size()
+			<< ", bindlessTextures=" << textureBindings.size()
 			<< ", customPayloads=" << materialManager->m_GlobalCustomMaterialParamData.size());
 
 		const VkDeviceSize materialDataSize = sizeof(VansBasePBRParam) * materialManager->m_GlobalPBRParamData.size();
@@ -392,51 +392,14 @@ namespace VansGraphics
 			throw std::runtime_error("Failed to create per-slot material frame buffers");
 		}
 
-		auto* descMgr = VansVKDescriptorManager::GetInstance();
-
-		VkDescriptorSetLayoutBinding bindlessTextureArrayBinding =
+		for (auto*& texture : textureBindings)
 		{
-			GLOBAL_BINDING_BINDLESS_TEXTURES,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			MAX_BINDLESS_TEXTURES,
-			VK_SHADER_STAGE_FRAGMENT_BIT,
-			nullptr
-		};
-
-		VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(
-			{ bindlessTextureArrayBinding },
-			materialManager->m_GlobalPBRTexSetLayout,
-			materialManager->m_GlobalPBRTexDescriptorSets);
-
-		auto& bindlessTextures = materialManager->m_GlobalPBRTextures;
-		std::vector<VkDescriptorImageInfo> bindlessTextureInfos;
-		for (size_t i = 0; i < bindlessTextures.size(); i++)
-		{
-			if (!isUsableImage(bindlessTextures[i]))
-			{
-				if (VansTexture* fallback = findFallbackTexture("defaultAlbedo"))
-					bindlessTextures[i] = &fallback->GetImage();
-			}
-			if (!isUsableImage(bindlessTextures[i]))
-			{
-				VANS_LOG_ERROR("[PreparePBRMaterialData] Bindless texture " << i << " is invalid.");
-				continue;
-			}
-			bindlessTextureInfos.push_back(
-				{
-					bindlessTextures[i]->GetSampler(),
-					bindlessTextures[i]->GetImageView(),
-					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-				}
-			);
+			if (!isUsableTexture(texture))
+				texture = findFallbackTexture("defaultAlbedo");
+			if (!isUsableTexture(texture))
+				throw std::runtime_error("Bindless material texture has no usable fallback");
 		}
-		descMgr->BeginDescriptorUpdate();
-		descMgr->WriteImageDescriptor(
-			materialManager->m_GlobalPBRTexDescriptorSets[0],
-			GLOBAL_BINDING_BINDLESS_TEXTURES,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			bindlessTextureInfos);
-		descMgr->CommitDescriptorUpdates();
+		materialManager->InitializeGlobalTextureBindings(std::move(textureBindings));
 	}
 
 	void VansVKDevice::PrepareInstanceTransformData()
@@ -444,11 +407,22 @@ namespace VansGraphics
 		std::vector<VansRenderNode*> allRenderNodes =
 			m_Scene->CollectSSBOManagedRenderNodes();
 
-		const uint32_t maxCapacity = static_cast<uint32_t>(m_Scene->GetTransformSlotCapacity());
-		const VkDeviceSize bufferSize = sizeof(ModelDataStruct) * static_cast<VkDeviceSize>(maxCapacity);
-		if (allRenderNodes.size() > maxCapacity)
-			throw std::runtime_error("Initial scene transform capacity exhausted: required=" +
-				std::to_string(allRenderNodes.size()) + ", capacity=" + std::to_string(maxCapacity));
+		VkPhysicalDeviceProperties properties{};
+		vkGetPhysicalDeviceProperties(m_VansVKPhysicalDevice, &properties);
+		const VkDeviceSize limitBytes = (std::min)(
+			static_cast<VkDeviceSize>(properties.limits.maxStorageBufferRange),
+			static_cast<VkDeviceSize>(properties.limits.maxTexelBufferElements) * sizeof(float));
+		const auto deviceSlotLimit = static_cast<uint32_t>(limitBytes / sizeof(ModelDataStruct));
+		const auto requiredSlots = (std::max)(allRenderNodes.size(),
+			static_cast<size_t>(TransformSlotAllocator::DEFAULT_CAPACITY));
+		if (requiredSlots > deviceSlotLimit)
+			throw std::runtime_error("Scene transform capacity exceeds the Vulkan device limit: required=" +
+				std::to_string(requiredSlots) + ", limit=" + std::to_string(deviceSlotLimit));
+
+		constexpr uint32_t slotBlockSize = 1024;
+		const auto roundedSlots = (static_cast<uint32_t>(requiredSlots) + slotBlockSize - 1) / slotBlockSize * slotBlockSize;
+		const auto maxCapacity = (std::min)(roundedSlots, deviceSlotLimit);
+		const VkDeviceSize bufferSize = static_cast<VkDeviceSize>(maxCapacity) * sizeof(ModelDataStruct);
 
 		if (!m_Scene->CreateInstanceTransformBuffer(
 			m_VansVKLogicDevice,
@@ -494,8 +468,6 @@ namespace VansGraphics
 		const std::string& projectRoot =
 			Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot();
 		VansMaterialManager* manager = m_Scene->GetMaterialManager();
-		manager->m_SkyLighting.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
-            projectRoot + "EngineAssets/Textures/SkyBox");
 
 		auto loadEngineTexture = [&](VansTexture* texture,
 			const std::string& path,
@@ -647,10 +619,16 @@ namespace VansGraphics
 	void VansVKDevice::PrepareSSGIRenderData()
 	{
 		VansMaterialManager* manager = m_Scene->GetMaterialManager();
-		manager->m_SSGI.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
-			manager->m_RuntimeRenderTextureManager, m_Scene->GetGISettings(), m_RenderWidth, m_RenderHeight);
+        if(!manager->m_SSGI.shader)
+        {
+            manager->m_SSGI.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
+                manager->m_RuntimeRenderTextureManager, m_Scene->GetGISettings(), m_RenderWidth, m_RenderHeight);
+            // Initialize supplies mode-owned parameters; complete fixed-world bounds from the
+            // published GI layout after a resolution rebuild as well as initial scene preparation.
+            UploadSSGIParams(m_Scene->GetGISettings());
+        }
 		const uint32_t tileSize = VansSSGIParameters::ProbeCacheTileSize;
-		manager->m_GIReceiverVisibility.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
+        if(!manager->m_GIReceiverVisibility.current.GetNativeBuffer())manager->m_GIReceiverVisibility.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
 			(m_RenderWidth + tileSize - 1u) / tileSize, (m_RenderHeight + tileSize - 1u) / tileSize);
 	}
 
@@ -725,7 +703,7 @@ namespace VansGraphics
 		VansTexture* cascadeMinMax = new VansTexture();
 		cascadeMinMax->InitTextureWithoutData(
 			m_MaintenanceGraphicsCommandBuffer,
-			int(minMaxBaseSize * 4u), int(minMaxBaseSize),
+			int(minMaxBaseSize * kVansRenderBootstrapSettings.cascadeCount), int(minMaxBaseSize),
 			1, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, true, true,
 			VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
 		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_CASCADE_SHADOW_MIN_MAX, cascadeMinMax);
@@ -796,25 +774,20 @@ namespace VansGraphics
 	void VansVKDevice::PrepareSSRRenderData()
 	{
 		VansMaterialManager* manager = m_Scene->GetMaterialManager();
-        const auto traceWidth=VansSSRTraceExtent(m_RenderWidth),traceHeight=VansSSRTraceExtent(m_RenderHeight);
 
-		VansTexture* ssrHitInfo = new VansTexture();
-		ssrHitInfo->InitTextureWithoutData(
-			m_MaintenanceGraphicsCommandBuffer, traceWidth, traceHeight, 1,
-			VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true);
-		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSR_HIT_INFO, ssrHitInfo);
-
-		VansTexture* ssrRayPdf = new VansTexture();
-		ssrRayPdf->InitTextureWithoutData(
-			m_MaintenanceGraphicsCommandBuffer, traceWidth, traceHeight, 1,
-			VK_FORMAT_R32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true);
-		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSR_RAY_PDF, ssrRayPdf);
-
-		VansTexture* ssrResult = new VansTexture();
-		ssrResult->InitTextureWithoutData(
-			m_MaintenanceGraphicsCommandBuffer, traceWidth, traceHeight, 1,
-			VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true);
-		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSR_RESULT, ssrResult);
+		for (const auto& entry : {std::make_pair(VansMaterialManager::RT_SSR_RESULT, VK_FORMAT_R32G32B32A32_SFLOAT),
+		                         std::make_pair(VansMaterialManager::RT_SSR_HIT_DISTANCE, VK_FORMAT_R32_SFLOAT)})
+		{
+			auto* texture = new VansTexture();
+			if (!texture->InitTextureWithoutData(m_MaintenanceGraphicsCommandBuffer, m_RenderWidth, m_RenderHeight, 1,
+				entry.second, VK_IMAGE_VIEW_TYPE_2D, false, true))
+			{
+				delete texture;
+				VANS_LOG_ERROR("[SSR] Failed to create " << entry.first);
+				return;
+			}
+			manager->RegisterRuntimeRenderTexture(entry.first, texture);
+		}
 
 		VansTexture* ssrAaResultA = new VansTexture();
 		ssrAaResultA->InitTextureWithoutData(
@@ -828,6 +801,45 @@ namespace VansGraphics
 			VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true);
 		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSRAA_RESULT_B, ssrAaResultB);
 
+		auto* ssrSurfaceA = new VansTexture();
+		auto* ssrSurfaceB = new VansTexture();
+		for (auto* surface : {ssrSurfaceA, ssrSurfaceB})
+		{
+			if (!surface->InitTextureWithoutData(m_MaintenanceGraphicsCommandBuffer, m_RenderWidth, m_RenderHeight, 1,
+				VK_FORMAT_R32_UINT, VK_IMAGE_VIEW_TYPE_2D, false, true))
+			{
+				delete ssrSurfaceA;
+				delete ssrSurfaceB;
+				VANS_LOG_ERROR("[SSR] Failed to create temporal surface history.");
+				return;
+			}
+		}
+		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSR_SURFACE_A, ssrSurfaceA);
+		manager->RegisterRuntimeRenderTexture(VansMaterialManager::RT_SSR_SURFACE_B, ssrSurfaceB);
+
+		// 同分辨率切换场景也会重建这两张图。未写入过的表面历史必须为无效。
+		auto& maintenance = m_MaintenanceGraphicsCommandBuffer;
+		if (!maintenance.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
+		{
+			VANS_LOG_ERROR("[SSR] Failed to begin temporal surface initialization.");
+			return;
+		}
+		maintenance.ClearColorImage(ssrSurfaceA->GetImage(), VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{});
+		maintenance.ClearColorImage(ssrSurfaceB->GetImage(), VK_IMAGE_LAYOUT_GENERAL, VkClearColorValue{});
+		VkMemoryBarrier surfaceClear = {};
+		surfaceClear.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		surfaceClear.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		surfaceClear.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		maintenance.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { surfaceClear });
+		if (!maintenance.EndCommandBufferRecord() ||
+			!VansVKCommandBuffer::SubmitCommands(m_VansVKGraphicsQueue, m_VansVKLogicDevice,
+				{ maintenance.GetVKCommandBuffer() }, {}, {}, maintenance.m_CommandBufferFinishSubmitFence) ||
+			!maintenance.ResetCommandBuffer(false))
+		{
+			VANS_LOG_ERROR("[SSR] Failed to initialize temporal surface history.");
+			return;
+		}
+
 		VansTexture* ssrAaResult = new VansTexture();
 		ssrAaResult->InitTextureWithoutData(
 			m_MaintenanceGraphicsCommandBuffer, m_RenderWidth, m_RenderHeight, 1,
@@ -838,9 +850,9 @@ namespace VansGraphics
 		// masks. The trace shader skips classified-out lanes before GBuffer reads.
 		constexpr VkDeviceSize ssrTileSize = 8;
 		const VkDeviceSize tileGridWidth =
-			(VkDeviceSize(traceWidth) + ssrTileSize - 1) / ssrTileSize;
+			(VkDeviceSize(m_RenderWidth) + ssrTileSize - 1) / ssrTileSize;
 		const VkDeviceSize tileGridHeight =
-			(VkDeviceSize(traceHeight) + ssrTileSize - 1) / ssrTileSize;
+			(VkDeviceSize(m_RenderHeight) + ssrTileSize - 1) / ssrTileSize;
 		const VkDeviceSize tileCapacity = (std::max)(
 			VkDeviceSize(1), tileGridWidth * tileGridHeight);
 		constexpr VkDeviceSize ssrTileRecordWords = 3u;
@@ -861,24 +873,17 @@ namespace VansGraphics
 			VANS_LOG_ERROR("[VansVKDevice] Failed to create SSR ray-list resources.");
 		}
 
-        VANS_LOG("[SSR] Intermediate=" << traceWidth << "x" << traceHeight
-            << " temporal=" << m_RenderWidth << "x" << m_RenderHeight
-            << " downsample=" << VANS_SSR_DOWNSAMPLE_FACTOR);
+		VANS_LOG("[SSR] Full-rate trace and temporal=" << m_RenderWidth << "x" << m_RenderHeight);
 
-		const std::string& projectRoot =
-			Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot();
 		manager->m_SSRClassifyShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSRClassify");
 		manager->m_SSRPrepareIndirectShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSRPrepareIndirect");
 		manager->m_SSRTraceShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSRTrace");
 
-		manager->m_SSRResolveShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSRResolve");
 
 		manager->m_SSRTemporalAAShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSRTemporalAA");
 
 		VansDescriptorSetLayoutFactory::CreateAndAllocate_SSR_Trace(manager->m_SSRTraceSetLayout,
 			manager->m_SSRTraceDescriptorSets, VansCommandRecordingConfig::MaximumFramesInFlight);
-		VansDescriptorSetLayoutFactory::CreateAndAllocate_SSR_Resolve(manager->m_SSRResolveSetLayout,
-			manager->m_SSRResolveDescriptorSets, VansCommandRecordingConfig::MaximumFramesInFlight);
 		VansDescriptorSetLayoutFactory::CreateAndAllocate_SSR_TemporalAA(manager->m_SSRAASetLayout,
 			manager->m_SSRAADescriptorSets, VansCommandRecordingConfig::MaximumFramesInFlight);
 	}
@@ -888,7 +893,8 @@ namespace VansGraphics
 	void VansVKDevice::PrepareResolutionDependentRenderingData()
 	{
 		PrepareGTAORenderData();
-		PrepareSSGIRenderData();
+        // 场景尚未选择时不猜测 GI 模式；加载绑定后只初始化被选中的屏幕路径。
+        if(m_Scene->IsSceneReady())PrepareSSGIRenderData();
 		PrepareHZBRenderData();
 		PrepareScreenSpaceShadowRenderData();
 		PrepareSSRRenderData();
@@ -912,8 +918,6 @@ namespace VansGraphics
 		VansTexture* gtaoRaw = manager->GetRuntimeRenderTexture(VansMaterialManager::RT_GTAO_RAW);
 		VansTexture* ssgiResult = manager->GetRuntimeRenderTexture(VansVKSSGI::TextureResult);
 		VansTexture* ssrResult = manager->GetRuntimeRenderTexture(VansMaterialManager::RT_SSR_RESULT);
-		VansTexture* ssrHitInfo = manager->GetRuntimeRenderTexture(VansMaterialManager::RT_SSR_HIT_INFO);
-		VansTexture* ssrRayPdf = manager->GetRuntimeRenderTexture(VansMaterialManager::RT_SSR_RAY_PDF);
 
 		if (gtaoRaw)
 		{
@@ -936,19 +940,6 @@ namespace VansGraphics
 			VansGraphics::vkSetDebugUtilsObjectNameEXT(m_VansVKLogicDevice, &nameInfo);
 		}
 
-		if (ssrHitInfo)
-		{
-			nameInfo.objectHandle = reinterpret_cast<uint64_t>(ssrHitInfo->GetImage().GetImage());
-			nameInfo.pObjectName = "SSRHitInfo";
-			VansGraphics::vkSetDebugUtilsObjectNameEXT(m_VansVKLogicDevice, &nameInfo);
-		}
-
-		if (ssrRayPdf)
-		{
-			nameInfo.objectHandle = reinterpret_cast<uint64_t>(ssrRayPdf->GetImage().GetImage());
-			nameInfo.pObjectName = "SSRRayPDF";
-			VansGraphics::vkSetDebugUtilsObjectNameEXT(m_VansVKLogicDevice, &nameInfo);
-		}
 #endif
 	}
 
@@ -1173,8 +1164,8 @@ namespace VansGraphics
                 !m_MaintenanceGraphicsCommandBuffer.ResetCommandBuffer(false))
                 throw std::runtime_error("Candidate AS command submission failed");
             m_Scene->ReleaseASTempBuffer(this);
-            if(!rayTracingContext.CreateRayTracingResource(this,&m_MaintenanceGraphicsCommandBuffer,m_Scene,*candidate,
-                    m_Scene->GetGISettings(),m_Scene->GetMaterialManager()->GetGIVoxelMaterialInputs()))
+            if(!PrepareGIResourceCandidate(m_Scene->GetGISettings(),*candidate,
+                    m_Scene->GetMaterialManager()->GetGIVoxelMaterialInputs()))
                 throw std::runtime_error(rayTracingContext.GetResourceError());
             m_Scene->PublishRayTracingGeometry(std::move(candidate));
             UpdateHairGILightingDescriptors(VansRenderPassManager::GetInstance());
@@ -1195,9 +1186,44 @@ namespace VansGraphics
         }
     }
 
+    bool VansVKDevice::ApplyRayTracingMaterialOverridesAtIdle(const VansRayTracingMaterialOverrides& overrides)
+    {
+        const auto& geometry = m_Scene->GetRayTracingGeometry();
+        const auto affected = std::count_if(overrides.begin(), overrides.end(), [&](const auto& item)
+            { return geometry.meshIndices.count(item.first) != 0; });
+        if (!affected)
+            return true;
+        try
+        {
+            auto candidate = geometry.ProjectMaterialOverrides(overrides);
+            const bool changesInstanceFlags = candidate.requiresTopLevelRebuild;
+            if (changesInstanceFlags)
+            {
+                VansRayTracingGeometryEdits edits;
+                edits.materialOverrides = overrides;
+                RebuildRayTracingGeometry(edits);
+            }
+            else
+            {
+                if (!rayTracingContext.ApplyInstanceMaterialsAtIdle(*m_Scene->GetMaterialManager(), geometry, candidate))
+                    return false;
+                m_Scene->PublishRayTracingMaterialBindings(std::move(candidate));
+            }
+            VANS_LOG("[RayTracing] Applied renderer materials instances=" << affected
+                << " instanceFlagsChanged=" << changesInstanceFlags);
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            VANS_LOG_WARN("[RayTracing] Material override preparation failed: " << error.what());
+            return false;
+        }
+    }
+
     void VansVKDevice::PrepareRayTracingData()
     {
         RebuildRayTracingGeometry();
+        PrepareSSGIRenderData();
         PrepareAmbientSkyCacheRenderData();
         SetupHairLightingDescriptors(VansRenderPassManager::GetInstance());
         UploadSSGIParams(m_Scene->GetGISettings());

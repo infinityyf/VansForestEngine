@@ -1,10 +1,10 @@
 #include "VansFileStorage.h"
 
+#include "../../IOCore/VansReadFile.h"
+
 #include <chrono>
 #include <atomic>
 #include <fstream>
-#include <iterator>
-#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -31,7 +31,9 @@ constexpr std::size_t MaximumIOAuditEvents=16384;
 std::filesystem::path MakeTemporaryPath(const std::filesystem::path& target)
 {
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    return target.parent_path() / (target.filename().string() + ".tmp." + std::to_string(nonce));
+    auto path = target;
+    path += ".tmp." + std::to_string(nonce);
+    return path;
 }
 
 bool FlushFile(const std::filesystem::path& path)
@@ -48,16 +50,6 @@ bool FlushFile(const std::filesystem::path& path)
     (void)path;
     return true;
 #endif
-}
-
-std::string ReadAllBytesUnchecked(const std::filesystem::path& path)
-{
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        throw std::runtime_error("Cannot read file");
-    return std::string(
-        std::istreambuf_iterator<char>(input),
-        std::istreambuf_iterator<char>());
 }
 }
 
@@ -98,7 +90,14 @@ void VansIOAudit::Record(
     bool success)
 {
     if(!g_IOCaptureEnabled.load(std::memory_order_acquire)) return;
-    const VansIOContext context = CurrentContext();
+    Record(CurrentContext(), operation, path, success);
+}
+
+void VansIOAudit::Record(const VansIOContext& context, VansIOOperation operation,
+    const std::filesystem::path& path, bool success)
+{
+    if (!g_IOCaptureEnabled.load(std::memory_order_acquire))
+        return;
     VansIOEvent event;
     event.domain = context.domain;
     event.operation = operation;
@@ -126,94 +125,40 @@ VansScopedIOContext::~VansScopedIOContext()
 bool VansFileStorage::ReadAllBytes(
     const std::filesystem::path& path,
     std::string& bytes,
-    std::string& error)
+    std::string& error,
+    std::uint64_t maxBytes)
 {
-    bytes.clear();
-    error.clear();
-    try
-    {
-        bytes = ReadAllBytesUnchecked(path);
-        VansIOAudit::Record(VansIOOperation::Read, path, true);
-        return true;
-    }
-    catch (const std::exception& exception)
-    {
-        error = exception.what();
-        VansIOAudit::Record(VansIOOperation::Read, path, false);
-        return false;
-    }
+    const auto result = VansReadAll(path, bytes, maxBytes);
+    error = result.Message();
+    VansIOAudit::Record(VansIOOperation::Read, path, !result);
+    return !result;
+}
+
+bool VansFileStorage::ReadAllBytes(
+    const VansReadFileLease& file,
+    const std::filesystem::path& path,
+    std::string& bytes,
+    std::string& error,
+    std::uint64_t maxBytes)
+{
+    const auto result = VansReadAll(file, bytes, maxBytes);
+    error = result.Message();
+    VansIOAudit::Record(VansIOOperation::Read, path, !result);
+    return !result;
 }
 
 bool VansFileStorage::ReadByteRange(
+    const VansReadFileLease& file,
     const std::filesystem::path& path,
     std::uint64_t offset,
-    std::uint64_t size,
-    std::string& bytes,
+    void* destination,
+    std::size_t size,
     std::string& error)
 {
-    bytes.clear();
-    error.clear();
-
-    if (size > static_cast<std::uint64_t>((std::numeric_limits<std::streamsize>::max)()))
-    {
-        error = "Requested byte range is too large";
-        VansIOAudit::Record(VansIOOperation::ReadRange, path, false);
-        return false;
-    }
-    if (offset > static_cast<std::uint64_t>((std::numeric_limits<std::streamoff>::max)()))
-    {
-        error = "Requested byte range offset is too large";
-        VansIOAudit::Record(VansIOOperation::ReadRange, path, false);
-        return false;
-    }
-
-    std::error_code ec;
-    const std::uint64_t fileSize = static_cast<std::uint64_t>(std::filesystem::file_size(path, ec));
-    if (ec)
-    {
-        error = ec.message();
-        VansIOAudit::Record(VansIOOperation::ReadRange, path, false);
-        return false;
-    }
-    if (offset > fileSize || size > fileSize - offset)
-    {
-        error = "Requested byte range is outside the file";
-        VansIOAudit::Record(VansIOOperation::ReadRange, path, false);
-        return false;
-    }
-
-    if (size == 0)
-    {
-        VansIOAudit::Record(VansIOOperation::ReadRange, path, true);
-        return true;
-    }
-
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-    {
-        error = "Cannot read file";
-        VansIOAudit::Record(VansIOOperation::ReadRange, path, false);
-        return false;
-    }
-    input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (!input)
-    {
-        error = "Cannot seek file";
-        VansIOAudit::Record(VansIOOperation::ReadRange, path, false);
-        return false;
-    }
-
-    bytes.resize(static_cast<std::size_t>(size));
-    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    if (!input)
-    {
-        error = "Cannot read file range";
-        bytes.clear();
-        VansIOAudit::Record(VansIOOperation::ReadRange, path, false);
-        return false;
-    }
-    VansIOAudit::Record(VansIOOperation::ReadRange, path, true);
-    return true;
+    const auto result = VansReadAt(file, offset, destination, size);
+    error = result.Message();
+    VansIOAudit::Record(VansIOOperation::ReadRange, path, !result);
+    return !result;
 }
 
 bool VansFileStorage::StageWriteBytes(
@@ -258,7 +203,8 @@ bool VansFileStorage::StageWriteBytes(
             throw std::runtime_error("Cannot write temporary file");
         output.close();
 
-        if (ReadAllBytesUnchecked(stage.temporaryPath) != bytes)
+        std::string verification;
+        if (VansReadAll(stage.temporaryPath, verification, bytes.size()) || verification != bytes)
             throw std::runtime_error("Temporary file verification failed");
         if (!FlushFile(stage.temporaryPath))
             throw std::runtime_error("Failed flushing temporary file");

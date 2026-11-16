@@ -21,7 +21,11 @@ vec3 GI_BlendRegionLighting(vec3 worldPosition, GIReceiverNormals normals, float
     uint order[GI_MAX_REGION_COUNT];
     float weights[GI_MAX_REGION_COUNT];
     uint count = 0u;
-    for (uint region = 0u; region < min(GI_BLEND_REGION_COUNT, GI_MAX_REGION_COUNT); ++region)
+    uint regionCount = min(GI_BLEND_REGION_COUNT, GI_MAX_REGION_COUNT);
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    if (GI_LayoutIsFixedWorld()) regionCount = GI_LayoutRegionCount();
+#endif
+    for (uint region = 0u; region < regionCount; ++region)
     {
         if (!GI_BLEND_REGION_ALLOWED(region)) continue;
         vec3 minimum = GI_BLEND_REGION_MIN(region), size = GI_BLEND_REGION_SIZE(region);

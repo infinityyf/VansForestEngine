@@ -1,4 +1,5 @@
 #include "VansSceneResourceLoadContext.h"
+#include "../AssetCore/VansDerivedArtifactLayout.h"
 
 namespace Vans
 {
@@ -26,40 +27,65 @@ VansSceneResourceLoadContext::VansSceneResourceLoadContext(
 	VansSceneResourceLoadMode mode,
 	std::filesystem::path projectRoot,
 	std::filesystem::path engineRoot,
-	const std::vector<VansAssetRecord>& assetRecords)
+	const std::vector<VansAssetRecord>& assetRecords,
+	VansDirectoryMount projectContentMount,
+	std::vector<VansDirectoryMount> contentMounts)
 	: m_Mode(mode)
 	, m_ProjectRoot(NormalizeRoot(std::move(projectRoot)))
 	, m_EngineRoot(NormalizeRoot(std::move(engineRoot)))
+	, m_ProjectContentMount(std::move(projectContentMount))
 	, m_AssetResolver(
 		mode == VansSceneResourceLoadMode::Packaged
 			? VansAssetAccessMode::Package
 			: VansAssetAccessMode::Editor,
-		assetRecords)
+		assetRecords,
+		std::move(contentMounts))
 {
 }
 
 VansSceneResourceLoadContext VansSceneResourceLoadContext::ForEditor(
 	std::filesystem::path projectRoot,
 	std::filesystem::path engineRoot,
-	const std::vector<VansAssetRecord>& assetRecords)
+	const std::vector<VansAssetRecord>& assetRecords,
+	const std::filesystem::path& projectArtifactRoot,
+	const std::filesystem::path& engineArtifactRoot)
 {
+	std::vector<VansDirectoryMount> mounts;
+	VansDirectoryMount projectMount;
+	const auto addMount = [&](const std::filesystem::path& root, VansDirectoryMount* project = nullptr)
+	{
+		VansDirectoryMount mount;
+		if (!root.empty() && !VansMountDirectory(root, mount))
+		{
+			if (project) *project = mount;
+			mounts.emplace_back(std::move(mount));
+		}
+	};
+	addMount(engineArtifactRoot);
+	addMount(projectArtifactRoot);
+	addMount(projectRoot, &projectMount);
+	addMount(engineRoot);
 	return VansSceneResourceLoadContext(
 		VansSceneResourceLoadMode::Editor,
 		std::move(projectRoot),
 		std::move(engineRoot),
-		assetRecords);
+		assetRecords,
+		std::move(projectMount),
+		std::move(mounts));
 }
 
 VansSceneResourceLoadContext VansSceneResourceLoadContext::ForPackagedRuntime(
-	std::filesystem::path packageContentRoot,
+	const VansDirectoryMount& contentMount,
 	std::filesystem::path engineRoot,
 	const std::vector<VansAssetRecord>& assetRecords)
 {
 	return VansSceneResourceLoadContext(
 		VansSceneResourceLoadMode::Packaged,
-		std::move(packageContentRoot),
+		contentMount.Root(),
 		std::move(engineRoot),
-		assetRecords);
+		assetRecords,
+		contentMount,
+		{ contentMount });
 }
 
 std::filesystem::path VansSceneResourceLoadContext::ResolveProjectPath(const std::string& path) const
@@ -70,6 +96,23 @@ std::filesystem::path VansSceneResourceLoadContext::ResolveProjectPath(const std
 std::filesystem::path VansSceneResourceLoadContext::ResolveEnginePath(const std::string& path) const
 {
 	return ResolveUnderRoot(m_EngineRoot, path);
+}
+
+VansIOError VansSceneResourceLoadContext::LocateReflectionProbeArtifact(VansAssetGuid sceneGuid,
+	VansAssetGuid partitionGuid, std::optional<VansAssetGuid> probeGuid, VansContentLocator& locator) const
+{
+	return LocateReflectionProbeArtifact(m_ProjectContentMount, sceneGuid, partitionGuid, probeGuid, locator);
+}
+
+VansIOError VansSceneResourceLoadContext::LocateReflectionProbeArtifact(const VansDirectoryMount& mount,
+	VansAssetGuid sceneGuid, VansAssetGuid partitionGuid, std::optional<VansAssetGuid> probeGuid, VansContentLocator& locator)
+{
+	locator = {};
+	const auto partition = VansDerivedArtifactLayout::ReflectionProbeAuthoringAssetSet("Assets", sceneGuid, partitionGuid);
+	const auto file = probeGuid ? VansDerivedArtifactLayout::ReflectionProbeCubeName(*probeGuid)
+		: std::filesystem::path(VansDerivedArtifactLayout::ReflectionProbeManifestName);
+	if (!partition || file.empty()) return {VansIOErrorCode::InvalidPath};
+	return mount.Locate(partition.path / file, locator);
 }
 
 VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveIndexedPath(
@@ -86,6 +129,8 @@ VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveIndexedPath(
 	resolved.artifactPath = indexed.artifactFormat == VansAssetArtifactFormat::Imported
 		? indexed.artifactPath
 		: std::filesystem::path{};
+	if (!resolved.artifactPath.empty())
+		resolved.artifactFile = indexed.artifactFile;
 	if (!IsPackagedRuntime() && resolved.artifactPath.empty() && !artifactPath.empty())
 		resolved.artifactPath = ResolveProjectPath(artifactPath);
 	resolved.cookedOnly = IsPackagedRuntime() &&
@@ -108,6 +153,11 @@ VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveTexture(
 	const VansSceneTextureResourceRequest& request) const
 {
 	return ResolveIndexedPath(request.assetGuid, request.path, request.artifactPath, VansAssetType::Texture);
+}
+
+std::optional<VansLocatedCookedTexture> VansSceneResourceLoadContext::LocateCookedTexture(const std::string& assetGuid) const
+{
+	return m_AssetResolver.LocateCookedTexture(assetGuid);
 }
 
 VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveShader(

@@ -1,7 +1,10 @@
 #include "VansShaderArtifactCache.h"
+#include "VansShaderSpirvReader.h"
 
 #include "../../Storage/VansFileStorage.h"
 #include "../../Storage/VansJsonFileStorage.h"
+#include "../../Serialization/VansJsonDocumentCodec.h"
+#include "../../../IOCore/VansReadFile.h"
 #include "../../../Util/VansLog.h"
 
 #include <nlohmann/json.hpp>
@@ -9,7 +12,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <cstring>
 #include <cstdlib>
 #include <iomanip>
 #include <mutex>
@@ -27,6 +29,7 @@ namespace Vans
 		using json = nlohmann::json;
 		constexpr std::uint32_t kArtifactSchemaVersion = 1;
 		constexpr std::uint64_t kMaxStageBytes = 64ull * 1024ull * 1024ull;
+		constexpr std::uint64_t kMaxShaderManifestBytes = 16ull * 1024ull * 1024ull;
 		std::mutex g_ArtifactWriteMutex;
 		std::filesystem::path g_RuntimeCookedArtifactRoot;
 
@@ -88,27 +91,24 @@ namespace Vans
 			return stream.str();
 		}
 
-		bool ReadBinary(const std::filesystem::path& path, std::vector<std::uint8_t>& bytes)
+		bool ReadSourceBytes(const std::filesystem::path& path, std::string& bytes)
 		{
-			bytes.clear();
-			std::string content;
 			std::string error;
-			if (!VansFileStorage::ReadAllBytes(path, content, error))
-				return false;
-			if (content.empty() || static_cast<std::uint64_t>(content.size()) > kMaxStageBytes)
-				return false;
-			bytes.assign(content.begin(), content.end());
-			return true;
+			return VansFileStorage::ReadAllBytes(path, bytes, error, kMaxStageBytes) && !bytes.empty();
 		}
 
-		bool ReadSpirv(const std::filesystem::path& path, std::vector<std::uint32_t>& words)
+		bool ReadSpirv(const VansDirectoryMount& mount, const std::filesystem::path& entry,
+			std::vector<std::uint32_t>& words)
 		{
-			std::vector<std::uint8_t> bytes;
-			if (!ReadBinary(path, bytes) || bytes.size() % sizeof(std::uint32_t) != 0)
+			VansReadFileLease file;
+			const auto path = mount.Root() / entry;
+			if (mount.OpenRead(entry, file))
+			{
+				VansIOAudit::Record(VansIOAudit::CurrentContext(), VansIOOperation::Read, path, false);
 				return false;
-			words.resize(bytes.size() / sizeof(std::uint32_t));
-			std::memcpy(words.data(), bytes.data(), bytes.size());
-			return !words.empty() && words.front() == 0x07230203u;
+			}
+			std::string error;
+			return VansReadSpirvWords(file, path, words, error, kMaxStageBytes);
 		}
 
 		bool WriteBinary(const std::filesystem::path& path, const void* data, std::size_t size)
@@ -120,10 +120,19 @@ namespace Vans
 				error);
 		}
 
-		bool ReadJsonFile(const std::filesystem::path& path, json& root)
+		bool ReadJsonFile(const VansDirectoryMount& mount, const std::filesystem::path& entry, json& root)
 		{
+			VansReadFileLease file;
+			const auto path = mount.Root() / entry;
+			if (mount.OpenRead(entry, file))
+			{
+				VansIOAudit::Record(VansIOAudit::CurrentContext(), VansIOOperation::Read, path, false);
+				return false;
+			}
+			std::string bytes;
 			std::string error;
-			return VansJsonFileStorage::Read(path, root, error);
+			return VansFileStorage::ReadAllBytes(file, path, bytes, error, kMaxShaderManifestBytes) &&
+				VansJsonDocumentCodec::Parse(bytes, root, error);
 		}
 
 		bool WriteJsonFile(const std::filesystem::path& path, const json& root)
@@ -140,6 +149,12 @@ namespace Vans
 		std::filesystem::path ProgramRoot(const std::filesystem::path& root, const std::string& programId)
 		{
 			return root / "Programs" / ProgramDirectoryName(programId);
+		}
+
+		bool IsArtifactPathComponent(const std::string& text)
+		{
+			return !text.empty() && text != "." && text != ".." &&
+				text.find_first_of("/\\:") == std::string::npos;
 		}
 
 		std::string CompilerFingerprint()
@@ -187,8 +202,8 @@ namespace Vans
 			HashAppend(hash, CompilerFingerprint());
 			for (const auto& stage : request.stages)
 			{
-				std::vector<std::uint8_t> bytes;
-				if (!ReadBinary(stage.sourcePath, bytes))
+				std::string bytes;
+				if (!ReadSourceBytes(stage.sourcePath, bytes))
 					return false;
 				HashAppend(hash, stage.stage);
 				HashAppend(hash, stage.entryPoint);
@@ -203,8 +218,8 @@ namespace Vans
 			});
 			for (const auto& dependency : sortedDependencies)
 			{
-				std::vector<std::uint8_t> bytes;
-				if (!ReadBinary(dependency, bytes))
+				std::string bytes;
+				if (!ReadSourceBytes(dependency, bytes))
 					return false;
 				HashAppend(hash, NormalizePath(dependency).generic_u8string());
 				hash = HashBytes(bytes.data(), bytes.size(), hash);
@@ -267,10 +282,12 @@ namespace Vans
 				"Shader artifact root is not configured for '" + request.programId + "'");
 			return prepared;
 		}
+		VansDirectoryMount artifactMount;
+		VansMountDirectory(prepared.artifactRoot, artifactMount);
 		if (IsCookedOnlyMode())
 		{
 			VansShaderArtifactPrepareResult cooked;
-			if (TryLoadActive(request, prepared.artifactRoot, cooked))
+			if (TryLoadActive(request, prepared.artifactRoot, artifactMount, cooked))
 			{
 				cooked.cacheHit = true;
 				cooked.success = true;
@@ -290,7 +307,7 @@ namespace Vans
 		const bool forceRecompile = std::getenv("FORESTENGINE_SHADER_FORCE_RECOMPILE") != nullptr;
 
 		if (sourceAvailable && !forceRecompile &&
-			TryLoadArtifact(request, prepared.artifactRoot, sourceFingerprint, prepared))
+			TryLoadArtifact(request, prepared.artifactRoot, artifactMount, sourceFingerprint, prepared))
 		{
 			prepared.cacheHit = true;
 			prepared.success = true;
@@ -330,7 +347,7 @@ namespace Vans
 		{
 			const auto failureDiagnostics = prepared.compileResult.diagnostics;
 			VansShaderArtifactPrepareResult fallback;
-			if (TryLoadActive(request, prepared.artifactRoot, fallback))
+			if (TryLoadActive(request, prepared.artifactRoot, artifactMount, fallback))
 			{
 				fallback.fallbackActive = true;
 				fallback.success = true;
@@ -348,14 +365,15 @@ namespace Vans
 	bool VansShaderArtifactCache::TryLoadArtifact(
 		const VansShaderCompileRequest& request,
 		const std::filesystem::path& root,
+		const VansDirectoryMount& mount,
 		const std::string& artifactKey,
 		VansShaderArtifactPrepareResult& outResult) const
 	{
-		if (artifactKey.empty())
+		if (!mount || !IsArtifactPathComponent(artifactKey))
 			return false;
-		const std::filesystem::path objectRoot = ProgramRoot(root, request.programId) / "Objects" / artifactKey;
+		const auto objectEntry = ProgramRoot({}, request.programId) / "Objects" / artifactKey;
 		json manifest;
-		if (!ReadJsonFile(objectRoot / "manifest.json", manifest))
+		if (!ReadJsonFile(mount, objectEntry / "manifest.json", manifest))
 			return false;
 		if (manifest.value("schema", 0u) != kArtifactSchemaVersion ||
 			manifest.value("programId", std::string{}) != request.programId ||
@@ -373,7 +391,8 @@ namespace Vans
 			stage.entryPoint = stageJson.value("entryPoint", std::string("main"));
 			const std::string file = stageJson.value("file", std::string{});
 			const std::uint64_t expectedHash = stageJson.value("hash", 0ull);
-			if (stage.stage.empty() || file.empty() || !ReadSpirv(objectRoot / file, stage.spirv))
+			if (stage.stage.empty() || !IsArtifactPathComponent(file) ||
+				!ReadSpirv(mount, objectEntry / file, stage.spirv))
 				return false;
 			const std::uint64_t actualHash = HashBytes(stage.spirv.data(), stage.spirv.size() * sizeof(std::uint32_t));
 			if (actualHash != expectedHash)
@@ -401,15 +420,16 @@ namespace Vans
 	bool VansShaderArtifactCache::TryLoadActive(
 		const VansShaderCompileRequest& request,
 		const std::filesystem::path& root,
+		const VansDirectoryMount& mount,
 		VansShaderArtifactPrepareResult& outResult) const
 	{
 		json active;
-		if (!ReadJsonFile(ProgramRoot(root, request.programId) / "active.json", active))
+		if (!mount || !ReadJsonFile(mount, ProgramRoot({}, request.programId) / "active.json", active))
 			return false;
 		if (active.value("schema", 0u) != kArtifactSchemaVersion ||
 			active.value("programId", std::string{}) != request.programId)
 			return false;
-		return TryLoadArtifact(request, root, active.value("artifactKey", std::string{}), outResult);
+		return TryLoadArtifact(request, root, mount, active.value("artifactKey", std::string{}), outResult);
 	}
 
 	bool VansShaderArtifactCache::PersistImmutableArtifact(
@@ -510,25 +530,26 @@ namespace Vans
 
 		for (const VansShaderCookProgram& program : programs)
 		{
-			const std::filesystem::path sourceProgramRoot = ProgramRoot(program.artifactRoot, program.programId);
+			VansDirectoryMount sourceMount;
+			const auto sourceProgramEntry = ProgramRoot({}, program.programId);
 			json active;
-			if (!ReadJsonFile(sourceProgramRoot / "active.json", active))
+			if (VansMountDirectory(program.artifactRoot, sourceMount) ||
+				!ReadJsonFile(sourceMount, sourceProgramEntry / "active.json", active))
 			{
 				error = "Missing or invalid active shader artifact for '" + program.programId + "'";
 				return false;
 			}
 			const std::string artifactKey = active.value("artifactKey", std::string{});
 			if (active.value("schema", 0u) != kArtifactSchemaVersion ||
-				active.value("programId", std::string{}) != program.programId || artifactKey.empty() ||
-				artifactKey.find("..") != std::string::npos || artifactKey.find_first_of("/\\") != std::string::npos)
+				active.value("programId", std::string{}) != program.programId || !IsArtifactPathComponent(artifactKey))
 			{
 				error = "Active shader artifact identity is invalid for '" + program.programId + "'";
 				return false;
 			}
 
-			const std::filesystem::path sourceObjectRoot = sourceProgramRoot / "Objects" / artifactKey;
+			const auto sourceObjectEntry = sourceProgramEntry / "Objects" / artifactKey;
 			json objectManifest;
-			if (!ReadJsonFile(sourceObjectRoot / "manifest.json", objectManifest))
+			if (!ReadJsonFile(sourceMount, sourceObjectEntry / "manifest.json", objectManifest))
 			{
 				error = "Missing shader object manifest for '" + program.programId + "'";
 				return false;
@@ -540,6 +561,12 @@ namespace Vans
 				return false;
 			}
 
+			std::filesystem::path sourceObjectRoot;
+			if (const auto scopeError = sourceMount.ResolvePath(sourceObjectEntry, sourceObjectRoot))
+			{
+				error = "Cannot resolve shader object directory: " + scopeError.Message();
+				return false;
+			}
 			const std::filesystem::path destinationProgramRoot = ProgramRoot(destinationRoot, program.programId);
 			const std::filesystem::path destinationObjectRoot = destinationProgramRoot / "Objects" / artifactKey;
 			std::filesystem::create_directories(destinationObjectRoot, ec);

@@ -12,6 +12,7 @@ namespace VansGraphics
 {
 	class VansAnimationNode;
 	class VansRenderNode;
+	class VansMesh;
 
 	// Scene owns this association and its GPU data. Render nodes are borrowed;
 	// their lifetime may end before this binding is destroyed.
@@ -29,7 +30,8 @@ namespace VansGraphics
 			const std::string& debugName);
 		bool UploadSkinWeights(
 			const std::vector<std::vector<VertexBoneData>>& perSubmeshBoneData,
-			const std::string& debugName);
+			const std::string& debugName, const std::vector<const VansMesh*>& lodMeshes = {});
+		std::uint32_t FindLodSkinStream(const VansMesh* mesh) const;
         void UploadPose(std::uint32_t frameIndex, const BoneMatricesSSBO& pose, bool resetHistory);
         void ResolveRecordedFrame(bool accepted);
         std::optional<VansRasterSkinningBounds> CaptureRasterSkinningBounds(std::uint32_t frameIndex,
@@ -37,6 +39,7 @@ namespace VansGraphics
         std::optional<VansRasterSkinningBounds> BuildRasterSkinningBounds(const BoneMatricesSSBO& pose,
             std::uint32_t submeshIndex, std::uint32_t vertexCount) const;
 		void SetRenderNodes(const std::vector<VansRenderNode*>& nodes, VansAnimationNode& animation);
+		void ReplaceRenderNode(VansRenderNode& previous, VansRenderNode& next) noexcept;
 		const std::vector<VansRenderNode*>& GetRenderNodes() const { return m_RenderNodes; }
 		void RebuildNodeTransformBindings(VansAnimationNode& animation);
 
@@ -56,10 +59,13 @@ namespace VansGraphics
 		std::vector<VansVKBuffer> m_PreviousPoseBuffers;
 		std::vector<VansVKBuffer> m_BoneIdBuffers;
 		std::vector<VansVKBuffer> m_BoneWeightBuffers;
+		std::vector<const VansMesh*> m_LodMeshes;
 		BoneMatricesSSBO m_PreviousPose{};
         BoneMatricesSSBO m_PendingPose{};
 		bool m_HasPreviousPose = false;
         bool m_HasPendingPose = false;
+        // 仅标记本次 pending pose 实际成功上传的槽；不跨提交结果复用。
+        std::uint32_t m_PendingPoseUploadSlot = UINT32_MAX;
         bool m_HistoryResetPending = false;
         struct SkinWeightSupport
         {

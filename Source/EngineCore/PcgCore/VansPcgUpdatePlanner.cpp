@@ -98,8 +98,8 @@ bool VansPcgUpdatePlanner::PlanLayer(const std::string& recipeName,
 {
 	VansPcgRecipeAsset selected;
 	selected.name = recipeName;
-	selected.regions = { region };
-	selected.regions.front().layers = { layer };
+	selected.regions.push_back({region.id, region.name, region.enabled, region.bounds,
+		region.surface, region.seed, region.cellSize, {layer}});
 	VansPcgUpdatePlan plan;
 	if (!PlanRecipe(selected, repository, resolveSurface, coverage, std::move(splineField), partition, plan, error))
 		return false;

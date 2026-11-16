@@ -18,7 +18,7 @@ namespace VansGraphics
     struct alignas(16) GIProbeQueueControl
     {
         glm::uvec4 service{}; // last attempt, light publication, geometry completion, work index
-        glm::uvec4 requests{}; // receiver, transport support, local lighting, geometry
+        glm::uvec4 requests{}; // receiver (fixed: hard geometry reset), transport support, local lighting, geometry retrace
         glm::uvec4 demand{}; // first visible cold/upgrade/relight request, placement frame
     };
     struct alignas(16) GIProbeQueueRegion
@@ -31,7 +31,8 @@ namespace VansGraphics
     };
     enum GIProbeQueueRegionFlags : uint32_t
     {
-        GIQueueHardware=1u, GIQueueWorld=2u, GIQueueSparse=4u
+        GIQueueHardware=1u, GIQueueWorld=2u, GIQueueSparse=4u, GIQueueFixedWorld=8u,
+        GIQueueWorldResidencyRefresh=16u, GIQueueFirstSupport=32u
     };
     struct alignas(16) GIProbeQueueFrame
     {
@@ -41,6 +42,7 @@ namespace VansGraphics
         glm::uvec4 storage{}; // candidate, group-histogram, sorted-index, bucket-prefix words
         glm::mat4 viewProjection{1.f};
         glm::vec4 viewPosition{}; // xyz: camera; w: finest active spacing, derived by the packer
+        glm::vec4 supportViewGuard{}; // xy：本帧实际 temporal jitter 的 NDC 绝对值；zw 保留为零。
         glm::uvec4 events{}; // payload word offset, count, padded scratch capacity, geometry-dirty region mask
         std::array<GIProbeQueueRegion,kGIMaximumRegionCount> regions{};
     };
@@ -60,6 +62,11 @@ namespace VansGraphics
         glm::uvec4 demand{}; // cold/upgrade/lighting pending, maximum visible completion latency
         glm::uvec4 reservations{}; // world sun/scatter upper bounds, reserved padded scratch, visible jobs
         glm::uvec4 failures{}; // height, page, step budget, coverage failures
+        glm::uvec4 fixedWorld{}; // requested resident, mapped slots, eligible, eligible published
+        glm::uvec4 residency{}; // missing before allocation, allocated, off-frustum publications, maximum eligible age
+        glm::uvec4 pressure{}; // request overflow, pool unavailable, allocation budget deferred, exhausted generations
+        glm::uvec4 transport{}; // registered dependencies, admitted requests, overflow, outside support envelope
+        glm::uvec4 support{}; // 策略版本、支撑域外完成、无本帧请求完成、严格视锥外主请求 eligible 数。
     };
     struct alignas(16) GIProbeQueueStats
     {
@@ -67,9 +74,15 @@ namespace VansGraphics
         std::array<GIProbeQueueRegionStats,kGIMaximumRegionCount> regions{};
     };
     static_assert(sizeof(GIProbeQueueControl)==48 && sizeof(GIProbeQueueRegion)==80);
-    static_assert(sizeof(GIProbeQueueFrame)==160+80*kGIMaximumRegionCount);
-    static_assert(sizeof(GIProbeQueueEvent)==16 && sizeof(GIProbeQueueRegionStats)==96);
+    static_assert(sizeof(GIProbeQueueFrame)==176+80*kGIMaximumRegionCount);
+    static_assert(offsetof(GIProbeQueueFrame,supportViewGuard)==144 && offsetof(GIProbeQueueFrame,events)==160 &&
+        offsetof(GIProbeQueueFrame,regions)==176);
+    static_assert(sizeof(GIProbeQueueEvent)==16 && sizeof(GIProbeQueueRegionStats)==176);
+    static_assert(offsetof(GIProbeQueueRegionStats,support)==160);
     constexpr uint32_t GIProbeQueueWorkgroupSize=128,GIProbeQueueBuckets=256;
+    constexpr bool GIProbeQueueSerialExhausted(uint32_t serial) { return serial==UINT32_MAX; }
+    // 拒绝复用任何旧 stamp；达到末值后由现有资源事务换代，而不是清零局部事件。
+    bool AdvanceGIProbeQueueSerial(uint32_t& serial);
     uint64_t GIProbeQueueStorageBytes(uint32_t activeCount);
     // Layout/event packing only. Selection, service ages and completion live on the GPU.
     bool PackGIProbeQueueFrame(GIProbeQueueFrame frame,

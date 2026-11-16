@@ -25,6 +25,7 @@ using namespace VansGraphics;
 
 struct aiScene;
 struct aiMesh;
+namespace Vans { class VansReadFileLease; struct VansFileFingerprint; }
 namespace VansGraphics { class VansVKDevice; class VansVKCommandBuffer; }
 
 namespace VansGraphics
@@ -67,6 +68,18 @@ namespace VansGraphics
 		VkDeviceSize MemoryOffset;
 	};
 
+	struct VansMeshLodSkin
+	{
+		uint64_t paletteSignature = 0;
+		uint32_t boneCount = 0;
+		uint32_t sourceSection = 0;
+		std::vector<VertexBoneData> vertices;
+
+		bool IsValid(size_t vertexCount) const;
+		bool Matches(const Skeleton& skeleton, uint32_t section, size_t vertexCount) const;
+		static uint64_t PaletteSignature(const Skeleton& skeleton);
+	};
+
 	class VansMesh : public VansAsset
 	{
 		friend class VansVKCommandBuffer;
@@ -75,6 +88,7 @@ namespace VansGraphics
 	private:
 		VansVKBuffer m_VertexBuffer;
 		Vans::VansVegetationWindData m_VegetationWind;
+		VansMeshLodSkin m_LodSkin;
 		std::shared_ptr<const VansVKBuffer> m_VegetationWindVertexBuffer;
 
 		//VansVKBuffer m_VertexPositionBuffer;
@@ -90,6 +104,9 @@ namespace VansGraphics
 	public :
 
 		VansMesh(bool needCPUData = false, bool supportRayTracing = false);
+		void DiscardRenderImportData();
+		bool HasGpuGeometry() const;
+		bool RetainsCpuGeometry() const { return m_MeshRawPositionDataEnableCPURead; }
 
 		// Initialise the mesh from raw vertex/index data (no file I/O, no Assimp).
 		// Used by procedural generators that want to produce a standard VansMesh
@@ -107,6 +124,8 @@ namespace VansGraphics
 		IndexBufferParameters GetIndexBufferParameter();
 
 		const Vans::VansVegetationWindData& GetVegetationWindData() const { return m_VegetationWind; }
+		const VansMeshLodSkin& GetLodSkin() const { return m_LodSkin; }
+		const std::vector<uint16_t>& GetPackedImportVertices() const { return m_MeshRawData; }
 		// 仅由 GPU 资源创建线程调用；批次持有不可变快照，网格重载不改写旧描述符的数据。
 		std::shared_ptr<const VansVKBuffer> CaptureVegetationWindVertexBuffer(VkDevice device);
 
@@ -122,6 +141,7 @@ namespace VansGraphics
 		const std::vector<float>& GetMeshRawPositionData() const { return m_MeshRawPositionData; }
 		const std::vector<int>& GetMeshTriangleIndex() const { return m_MeshTriangleIndex; }
 		const std::vector<float>& GetMeshRawTexCoordData() const { return m_MeshRawTexCoordData; }
+		float GetPrimaryUvSpan() const { return m_PrimaryUvSpan; }
 		bool CopyTriangleMeshData(Vans::VansTriangleMeshData& data, std::string& error) const;
 		// CPU 几何消费者共享不可变快照；实际源数据变化后才重新分配。
 		bool CaptureTriangleMeshData(std::uint64_t maximumBytes,
@@ -171,6 +191,7 @@ namespace VansGraphics
 
 		// Per-vertex UV coordinates (2 floats per vertex: u, v). Kept on CPU when needCPUData=true.
 		std::vector<float> m_MeshRawTexCoordData;
+		float m_PrimaryUvSpan = 1.0f;
 
 		std::vector<int> m_MeshTriangleIndex;
 
@@ -200,17 +221,10 @@ namespace VansGraphics
 			const std::string& file_name, bool import_tangent = false,
 			const std::string& cachePath = {},
 			bool trustCacheWithoutSource = false,
-			float scaleFactor = 1.0f);
-
-		// Loads only the specified aiMesh index from a file (used for submesh splitting).
-		// Returns false if the index is out of range.
-		bool LoadMeshSubmesh(VkDevice& logic_device, VkQueue& queue, VansVKCommandBuffer* commandbuffer,
-			const std::string& file_name, uint32_t submeshIndex, bool import_tangent = false,
-			float scaleFactor = 1.0f);
-
-		// Static helper: returns the list of (aiMesh flat index -> material name) pairs
-		// without uploading any GPU data. Used by the scene to enumerate submeshes.
-		static std::vector<std::string> GetSubmeshMaterialNames(const std::string& file_name);
+			float scaleFactor = 1.0f,
+			const Vans::VansReadFileLease* cacheFile = nullptr,
+			const Vans::VansFileFingerprint* verifiedSource = nullptr,
+			bool triangleDataOnly = false);
 
 		// The MTL/FBX material name that was active when this mesh was loaded as a submesh.
 		// Empty for whole-mesh loads.
@@ -250,6 +264,14 @@ namespace VansGraphics
 		// Per-submesh material info extracted from the FBX/OBJ file (parallel to m_SubMeshes).
 		std::vector<FBXSubmeshMaterialInfo> m_SubmeshMaterialInfos;
 
+		const FBXSubmeshMaterialInfo& GetSubmeshMaterialInfo(std::size_t index) const
+		{
+			static const FBXSubmeshMaterialInfo defaults;
+			if (m_SubmeshMaterialInfos.empty())
+				return defaults;
+			return index < m_SubmeshMaterialInfos.size() ? m_SubmeshMaterialInfos[index] : m_SubmeshMaterialInfos.front();
+		}
+
 		// Internal helper to populate this mesh from an already-loaded aiScene/aiMesh (avoids re-reading files per submesh).
 		bool LoadMeshSubmeshFromScene(VkDevice& logic_device, VkQueue& queue, VansVKCommandBuffer* commandbuffer,
 			const aiScene* scene, aiMesh* mesh, const aiMatrix4x4* meshTransform = nullptr,
@@ -264,22 +286,24 @@ namespace VansGraphics
 			const Vans::VansSkeletalMeshImportSettings& skeletalImport = Vans::VansSkeletalMeshImportSettings{},
 			const std::string& cachePath = {},
 			bool trustCacheWithoutSource = false,
-			bool extractEmbeddedAnimationClips = true);
-
-		// Static helper: extract FBXSubmeshMaterialInfo for each submesh from a file without GPU upload.
-		static std::vector<FBXSubmeshMaterialInfo> GetSubmeshMaterialInfos(const std::string& file_name);
+			bool extractEmbeddedAnimationClips = true,
+			const Vans::VansReadFileLease* cacheFile = nullptr,
+			const Vans::VansFileFingerprint* verifiedSource = nullptr,
+			bool triangleDataOnly = false);
 
 		// Lightweight probe: open the file with Assimp and return the number of aiMeshes
 		// without uploading any GPU data.  Used by the scene loader for auto-detection.
 		static uint32_t ProbeSubmeshCount(const std::string& file_name);
 
 		static bool IsMeshCacheCurrent(const std::string& cachePath, const std::string& sourcePath,
-			bool import_tangent, bool expectMultiMesh, float scaleFactor);
+			bool import_tangent, bool expectMultiMesh, float scaleFactor,
+			const Vans::VansFileFingerprint* verifiedSource = nullptr);
 
 		static VansMeshCacheBuildStatus BuildMeshCache(const std::string& file_name, bool import_tangent,
 			bool expectMultiMesh, float scaleFactor,
 			const Vans::VansSkeletalMeshImportSettings& skeletalImport,
-			const std::string& cachePath, std::string& error);
+			const std::string& cachePath, std::string& error,
+			const Vans::VansFileFingerprint* verifiedSource = nullptr);
 
 		void BuildBLAS(VansVKDevice& device, VansVKCommandBuffer& commandBuffer);
 
@@ -318,8 +342,11 @@ namespace VansGraphics
 			const std::string& cachePath, const std::string& sourcePath,
 			bool import_tangent, bool supportRayTracing, bool needCPUData,
 			bool expectMultiMesh, float scaleFactor,
-			bool trustCacheWithoutSource = false);
+			bool trustCacheWithoutSource,
+			const Vans::VansReadFileLease* cacheFile, const Vans::VansFileFingerprint* verifiedSource,
+			bool triangleDataOnly);
 		bool SaveMeshCache(const std::string& cachePath, const std::string& sourcePath,
-			bool import_tangent, bool expectMultiMesh, float scaleFactor) const;
+			bool import_tangent, bool expectMultiMesh, float scaleFactor,
+			const Vans::VansFileFingerprint* verifiedSource) const;
 	};
 }

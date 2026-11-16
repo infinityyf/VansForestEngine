@@ -588,25 +588,17 @@ std::unique_ptr<VansGraphics::VansMaterial> CloneRuntimeMaterial(
 	return result;
 }
 
-int RuntimePBRIndex(VansGraphics::VansMaterial& material)
-{
-	return material.GetGlobalMaterialIndex();
-}
-
-void SetRuntimePBRIndex(VansGraphics::VansMaterial& material, int index)
-{
-	material.SetGlobalMaterialIndex(index);
-}
 }
 
 void VansGraphics::VansMaterialManager::InitializeRuntimeMaterialPools(
 	std::size_t pbrInstanceCount,
 	std::size_t customInstanceCount,
-	VansVKImage* fallbackTexture)
+	VansTexture* fallbackTexture)
 {
 	ClearRuntimeMaterialInstances();
 	m_FreeRuntimePBRIndices.clear();
 	m_FreeRuntimeCustomIndices.clear();
+	m_RuntimePbrFallback = fallbackTexture;
 	const VansClothGPUParam defaultCloth{};
 	const VansTreeLeafParamsGPU defaultTreeLeaf{};
 	const VansSkinGPUParam defaultSkin{};
@@ -617,8 +609,6 @@ void VansGraphics::VansMaterialManager::InitializeRuntimeMaterialPools(
 		m_GlobalClothParamData.push_back(defaultCloth);
 		m_GlobalTreeLeafParamData.push_back(defaultTreeLeaf);
 		m_GlobalSkinParamData.push_back(defaultSkin);
-		for (int texture = 0; texture < 5; ++texture)
-			m_GlobalPBRTextures.push_back(fallbackTexture);
 		m_FreeRuntimePBRIndices.push_back(index);
 	}
 	for (std::size_t count = 0; count < customInstanceCount; ++count)
@@ -629,13 +619,12 @@ void VansGraphics::VansMaterialManager::InitializeRuntimeMaterialPools(
 	}
 	std::reverse(m_FreeRuntimePBRIndices.begin(), m_FreeRuntimePBRIndices.end());
 	std::reverse(m_FreeRuntimeCustomIndices.begin(), m_FreeRuntimeCustomIndices.end());
-	m_GlobalBindlessDescriptorsDirty = true;
+	m_MaterialTextureBindingsChanged = true;
 }
 
 VansGraphics::VansMaterial* VansGraphics::VansMaterialManager::AcquireRuntimeMaterialInstance(
 	const std::string& instanceKey,
-	const VansMaterial& source,
-	VkDescriptorSet sceneGlobalDescriptorSet)
+	const VansMaterial& source)
 {
 	if (instanceKey.empty()) return nullptr;
 	if (const auto found = m_RuntimeMaterialInstances.find(instanceKey);
@@ -664,13 +653,13 @@ VansGraphics::VansMaterial* VansGraphics::VansMaterialManager::AcquireRuntimeMat
 	}
 	else
 	{
-		const int sourceIndex = RuntimePBRIndex(const_cast<VansMaterial&>(source));
+		const int sourceIndex = source.GetGlobalMaterialIndex();
 		if (sourceIndex < 0 || sourceIndex >= static_cast<int>(m_GlobalPBRParamData.size()))
 		{
 			freeIndices.push_back(poolIndex);
 			return nullptr;
 		}
-		SetRuntimePBRIndex(*clone, poolIndex);
+		clone->SetGlobalMaterialIndex(poolIndex);
 		m_GlobalPBRParamData[poolIndex] = m_GlobalPBRParamData[sourceIndex];
 		m_GlobalClothParamData[poolIndex] = m_GlobalClothParamData[sourceIndex];
 		m_GlobalTreeLeafParamData[poolIndex] = m_GlobalTreeLeafParamData[sourceIndex];
@@ -679,11 +668,10 @@ VansGraphics::VansMaterial* VansGraphics::VansMaterialManager::AcquireRuntimeMat
 			ResolveSkinProfileLUTForMaterial(*skinClone, m_GlobalSkinParamData[poolIndex], nullptr);
 		{
 			std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+			const auto& textures = m_GlobalBindlessTable.Textures();
 			for (int texture = 0; texture < 5; ++texture)
-				m_GlobalPBRTextures[poolIndex * 5 + texture] =
-					m_GlobalPBRTextures[sourceIndex * 5 + texture];
+				SetGlobalBindlessTextureLocked(poolIndex * 5 + texture, textures[sourceIndex * 5 + texture]);
 		}
-		m_GlobalBindlessDescriptorsDirty = true;
 	}
 
 	VansMaterial* result = clone.get();
@@ -696,12 +684,58 @@ bool VansGraphics::VansMaterialManager::ReleaseRuntimeMaterialInstance(const std
 {
 	const auto found = m_RuntimeMaterialInstances.find(instanceKey);
 	if (found == m_RuntimeMaterialInstances.end()) return false;
-	if (!found->second.customPayload)
+	if (found->second.customPayload)
+		m_FreeRuntimeCustomIndices.push_back(found->second.poolIndex);
+	else
+	{
 		ReleaseSkinProfileLUTLayerForMaterial(found->second.poolIndex);
-	(found->second.customPayload ? m_FreeRuntimeCustomIndices : m_FreeRuntimePBRIndices)
-		.push_back(found->second.poolIndex);
+		RecyclePbrMaterialSlot(found->second.poolIndex);
+	}
 	m_RuntimeMaterialInstances.erase(found);
 	return true;
+}
+
+bool VansGraphics::VansMaterialManager::AcquirePbrMaterialSlot(VansPBRMaterial& material)
+{
+	const std::array<VansTexture*, 5> bindings{material.m_BaseColorTexture, material.m_NormalTexture,
+		material.m_MetalTexture, material.m_RoughnessTexture, material.m_AoTexture};
+	if (material.GetGlobalMaterialIndex() >= 0 || m_FreeRuntimePBRIndices.empty() ||
+		std::find(bindings.begin(), bindings.end(), nullptr) != bindings.end())
+		return false;
+
+	const int index = m_FreeRuntimePBRIndices.back();
+	const auto first = static_cast<std::size_t>(index) * bindings.size();
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	if (first + bindings.size() > m_GlobalBindlessTable.Textures().size())
+		return false;
+	for (std::size_t slot = 0; slot < bindings.size(); ++slot)
+		SetGlobalBindlessTextureLocked(first + slot, bindings[slot]);
+	m_GlobalPBRParamData[index] = material.m_BasePBRParam;
+	m_GlobalClothParamData[index] = {};
+	m_GlobalTreeLeafParamData[index] = material.m_TreeLeafParams;
+	m_GlobalSkinParamData[index] = {};
+	m_FreeRuntimePBRIndices.pop_back();
+	material.SetGlobalMaterialIndex(index);
+	return true;
+}
+
+void VansGraphics::VansMaterialManager::ReleasePbrMaterialSlot(VansPBRMaterial& material)
+{
+	const int index = material.GetGlobalMaterialIndex();
+	material.SetGlobalMaterialIndex(-1);
+	if (index >= 0)
+		RecyclePbrMaterialSlot(index);
+}
+
+void VansGraphics::VansMaterialManager::RecyclePbrMaterialSlot(int index)
+{
+	const auto first = static_cast<std::size_t>(index) * 5;
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	if (!m_RuntimePbrFallback || first + 5 > m_GlobalBindlessTable.Textures().size())
+		return;
+	for (std::size_t slot = 0; slot < 5; ++slot)
+		SetGlobalBindlessTextureLocked(first + slot, m_RuntimePbrFallback);
+	m_FreeRuntimePBRIndices.push_back(index);
 }
 
 void VansGraphics::VansMaterialManager::ClearRuntimeMaterialInstances()
@@ -758,8 +792,9 @@ void VansGraphics::VansMaterialManager::ClearResolutionDependentRenderData(VkDev
 		RT_GTAO_RAW, RT_GTAO_RESULT, RT_GTAO_DEPTH, RT_GTAO_EDGES,
 		RT_HZB_RESULT, RT_HZB_OCCLUSION_RESULT,
 		RT_SCREEN_SPACE_SHADOW_RESULT, RT_CASCADE_SHADOW_MIN_MAX,
-		RT_SSR_HIT_INFO, RT_SSR_RAY_PDF, RT_SSR_RESULT,
+		RT_SSR_HIT_DISTANCE, RT_SSR_RESULT,
 		RT_SSRAA_RESULT_A, RT_SSRAA_RESULT_B, RT_SSRAA_RESULT,
+		RT_SSR_SURFACE_A, RT_SSR_SURFACE_B,
 		RT_EXPOSURE_LUMINANCE, RT_EXPOSURE_CURRENT, RT_UPSCALER_EXPOSURE,
 		RT_DOF_RESULT, RT_BLOOM_PREFILTER,
 		RT_BLOOM_MIP0, RT_BLOOM_MIP1, RT_BLOOM_MIP2, RT_BLOOM_MIP3,
@@ -807,8 +842,6 @@ void VansGraphics::VansMaterialManager::ClearResolutionDependentRenderData(VkDev
 	m_CascadeShadowMinMaxMipCount = 0;
 	descMgr->DestroyDescriptorSet(m_MainCameraHiZCullDescriptorSets);
 	descMgr->ReleaseDescriptorSetLayout(m_MainCameraHiZCullSetLayout);
-	descMgr->DestroyDescriptorSet(m_SSRResolveDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_SSRResolveSetLayout);
 	descMgr->DestroyDescriptorSet(m_SSRAADescriptorSets);
 	descMgr->ReleaseDescriptorSetLayout(m_SSRAASetLayout);
 	descMgr->DestroyDescriptorSet(m_GTAODepthDescriptorSets);
@@ -1091,67 +1124,153 @@ bool VansGraphics::VansMaterialManager::RecordPendingSkinProfileLUTUploads(
 	return uploadedAll;
 }
 
-bool VansGraphics::VansMaterialManager::RewriteGlobalBindlessTextureDescriptors(
-	VkDescriptorSet sceneGlobalDescriptorSet)
+void VansGraphics::VansMaterialManager::SetGlobalBindlessTextureLocked(std::size_t index, VansTexture* texture)
+{
+	if (m_GlobalBindlessTable.Textures()[index] == texture)
+		return;
+
+	m_GlobalBindlessTable.ReplaceAlias(static_cast<std::uint32_t>(index), texture);
+	for (const auto& weak : m_OtherBindlessTables)
+		if (const auto table = weak.lock())
+			table->UpdateLinkedSlot(static_cast<std::uint32_t>(index), texture);
+	m_MaterialTextureBindingsChanged = true;
+}
+
+void VansGraphics::VansMaterialManager::MarkBindlessImageChanged(VansTexture& texture, bool contentChanged)
 {
 	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
-	if (m_GlobalPBRTextures.empty())
-		return true; // 空场景没有需要重写的材质纹理描述符。
-	if (!IsBindlessTextureCountSupported(m_GlobalPBRTextures.size()))
+	m_GlobalBindlessTable.MarkImageChanged(texture);
+	m_MaterialTextureBindingsChanged |= contentChanged;
+	for (const auto& weak : m_OtherBindlessTables)
+		if (const auto table = weak.lock())
+			table->MarkImageChanged(texture);
+}
+
+std::shared_ptr<VansGraphics::VansVKBindlessTextureTable>
+VansGraphics::VansMaterialManager::CreateBindlessTextureTable(const std::vector<VansMaterialTextureBinding>& bindings)
+{
+	auto table = std::make_shared<VansVKBindlessTextureTable>();
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	table->Link(bindings, m_GlobalBindlessTable);
+	m_OtherBindlessTables.erase(std::remove_if(m_OtherBindlessTables.begin(), m_OtherBindlessTables.end(),
+		[](const auto& entry) { return entry.expired(); }), m_OtherBindlessTables.end());
+	m_OtherBindlessTables.push_back(table);
+	return table;
+}
+
+bool VansGraphics::VansMaterialManager::ApplyBindlessTextureView(VansVKBindlessTextureTable& view,
+	VkDevice device, VkDescriptorSet set, std::shared_ptr<VansVKBindlessTextureTable::Replica>& replica)
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	return view.Apply(device, set, replica);
+}
+
+void VansGraphics::VansMaterialManager::ReuseBindlessTextureViewReplicas(
+	VansVKBindlessTextureTable& next, const VansVKBindlessTextureTable& previous)
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	next.ReuseReplicas(previous);
+}
+
+void VansGraphics::VansMaterialManager::RefreshBindlessTextureView(VansVKBindlessTextureTable& view,
+	const std::vector<VansMaterialTextureBinding>& bindings)
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	view.RefreshDirectBindings(bindings);
+}
+
+bool VansGraphics::VansMaterialManager::BindlessTextureViewSamplesImage(
+	const VansVKBindlessTextureTable& view, VkImageView image) const
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	return std::any_of(view.Textures().begin(), view.Textures().end(), [image](VansTexture* texture)
 	{
-		VANS_LOG_ERROR("[Material] Refusing bindless descriptor rewrite: requested="
-			<< m_GlobalPBRTextures.size() << ", capacity=" << MAX_BINDLESS_TEXTURES);
+		return texture && texture->GetImage().GetImageView() == image;
+	});
+}
+
+bool VansGraphics::VansMaterialManager::HasGlobalBindlessSlot(std::size_t index) const
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	return index < m_GlobalBindlessTable.Textures().size() && index < MAX_BINDLESS_TEXTURES;
+}
+
+int VansGraphics::VansMaterialManager::FindCustomTextureBindingIndex(const VansMaterial& material, int slot) const
+{
+    const int materialIndex = material.GetGlobalMaterialIndex();
+    if (materialIndex < 0 || static_cast<std::size_t>(materialIndex) >= m_GlobalCustomMaterialParamData.size() ||
+        slot < 0 || slot >= VANS_CUSTOM_MATERIAL_TEXTURE_COUNT ||
+        (material.m_MaterialType != VAN_CUSTOM_SHADER && material.m_MaterialType != VAN_PBR_TRANSMISSION &&
+            material.m_MaterialType != VAN_DECAL))
+        return -1;
+    const auto& payload = m_GlobalCustomMaterialParamData[materialIndex];
+    return slot < 4 ? payload.textureIndices[slot] : static_cast<int>(payload.values[5][slot - 4]);
+}
+
+bool VansGraphics::VansMaterialManager::UsesBindlessTexture(const VansTexture& texture) const
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	if (m_GlobalBindlessTable.UsesTexture(texture))
+		return true;
+	for (const auto& weak : m_OtherBindlessTables)
+		if (const auto table = weak.lock(); table && table->UsesTexture(texture))
+			return true;
+	return false;
+}
+
+bool VansGraphics::VansMaterialManager::ReplaceGlobalBindlessTexture(std::size_t index, VansTexture* texture)
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	if (!texture || index >= m_GlobalBindlessTable.Textures().size() || index >= MAX_BINDLESS_TEXTURES)
 		return false;
-	}
 
-	std::vector<VkDescriptorImageInfo> infos;
-	infos.reserve(m_GlobalPBRTextures.size());
-	for (VansVKImage* image : m_GlobalPBRTextures)
-	{
-		if (!image)
-			return false;
-		infos.push_back({
-			image->GetSampler(),
-			image->GetImageView(),
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-		});
-	}
-
-	auto* descMgr = VansVKDescriptorManager::GetInstance();
-	descMgr->BeginDescriptorUpdate();
-	if (sceneGlobalDescriptorSet != VK_NULL_HANDLE)
-	{
-		descMgr->WriteImageDescriptor(
-			sceneGlobalDescriptorSet,
-			GLOBAL_BINDING_BINDLESS_TEXTURES,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			infos);
-	}
-	if (!m_GlobalPBRTexDescriptorSets.empty() &&
-		m_GlobalPBRTexDescriptorSets[0] != VK_NULL_HANDLE)
-	{
-		descMgr->WriteImageDescriptor(
-			m_GlobalPBRTexDescriptorSets[0],
-			GLOBAL_BINDING_BINDLESS_TEXTURES,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			infos);
-	}
-	descMgr->CommitDescriptorUpdates();
+	SetGlobalBindlessTextureLocked(index, texture);
 	return true;
 }
 
-bool VansGraphics::VansMaterialManager::ReplaceGlobalBindlessTexture(
-	std::size_t textureIndex,
-	VansTexture* texture,
-	VkDescriptorSet sceneGlobalDescriptorSet)
+bool VansGraphics::VansMaterialManager::ReplacePbrTextureBindings(const VansPBRMaterial& material,
+	const std::array<VansTexture*, 5>& before, const std::array<VansTexture*, 5>& after)
 {
 	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
-	if (!texture || textureIndex >= m_GlobalPBRTextures.size())
+	if (material.m_MaterialIndex < 0)
 		return false;
-
-	m_GlobalPBRTextures[textureIndex] = &texture->GetImage();
-	m_GlobalBindlessDescriptorsDirty = true;
+	const auto first = static_cast<std::size_t>(material.m_MaterialIndex) * after.size();
+	const auto& textures = m_GlobalBindlessTable.Textures();
+	if (first + after.size() > (std::min)(textures.size(), std::size_t{MAX_BINDLESS_TEXTURES}))
+		return false;
+	for (std::size_t i = 0; i < after.size(); ++i)
+		if (!after[i] || textures[first + i] != before[i])
+			return false;
+	for (std::size_t i = 0; i < after.size(); ++i)
+		SetGlobalBindlessTextureLocked(first + i, after[i]);
 	return true;
+}
+
+void VansGraphics::VansMaterialManager::InitializeGlobalTextureBindings(std::vector<VansTexture*> textures)
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	m_GlobalBindlessTable.Reset(std::move(textures));
+}
+
+void VansGraphics::VansMaterialManager::InvalidateGlobalBindlessReplicas()
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	m_GlobalBindlessTable.InvalidateReplicas();
+}
+
+bool VansGraphics::VansMaterialManager::ApplyGlobalBindlessBindings(
+	VkDevice device, VkDescriptorSet set, std::uint32_t slot)
+{
+	return slot < m_GlobalBindlessReplicas.size() &&
+		ApplyGlobalBindlessReplica(device, set, m_GlobalBindlessReplicas[slot]);
+}
+
+bool VansGraphics::VansMaterialManager::ApplyGlobalBindlessReplica(
+	VkDevice device, VkDescriptorSet set, std::shared_ptr<VansVKBindlessTextureTable::Replica>& replica)
+{
+	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+	return IsBindlessTextureCountSupported(m_GlobalBindlessTable.Textures().size()) &&
+		m_GlobalBindlessTable.Apply(device, set, replica);
 }
 
 void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
@@ -1167,7 +1286,6 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 	};
 
 	// Clear CPU PBR arrays. Material objects are owned by VansScene.
-	m_GlobalPBRMaterial.clear();
     m_GIVoxelMaterials.reset();
 	m_GlobalPBRParamData.clear();
 	m_GlobalClothParamData.clear();
@@ -1175,8 +1293,11 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 	m_GlobalTreeLeafParamData.clear();
 	m_GlobalSkinParamData.clear();
 	m_GlobalCustomMaterialParamData.clear();
-	m_GlobalBindlessDescriptorsDirty = false;
-	m_GlobalPBRTextures.clear();
+	m_MaterialTextureBindingsChanged = false;
+	m_RuntimePbrFallback = nullptr;
+	m_GlobalBindlessTable = {};
+	m_GlobalBindlessReplicas = {};
+	m_OtherBindlessTables.clear();
 	m_AmbientSkyCache.Destroy(device, m_RuntimeRenderTextureManager);
 	ClearResolutionDependentRenderData(device);
 	ClearRuntimeRenderTextures();
@@ -1204,8 +1325,6 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 
 	// Release descriptor sets and layouts.
 	auto descMgr = VansVKDescriptorManager::GetInstance();
-	descMgr->DestroyDescriptorSet(m_GlobalPBRTexDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_GlobalPBRTexSetLayout);
 	descMgr->DestroyDescriptorSet(m_PunctualShadowDebugDescriptorSets);
 	descMgr->ReleaseDescriptorSetLayout(m_PunctualShadowDebugSetLayout);
 }
@@ -1214,7 +1333,8 @@ void VansGraphics::VansMaterialManager::RegisterGIVoxelMaterial(const VansPBRMat
 {
     const auto& p=material.m_BasePBRParam;
     const VansGIVoxelMaterial next{p.m_albedo,p.m_metallic,p.m_roughness,
-        material.m_AlphaTestEnabled,material.m_AlphaCutoff,material.m_BaseColorTexture,
+        material.m_AlphaTestEnabled,material.m_AlphaCutoff,
+        material.m_BaseColorTexture ? material.m_BaseColorTexture->GetSampledReference() : nullptr,
         std::clamp(material.m_TreeLeafParams.scattering.w,0.f,1.f)};
     if(m_GIVoxelMaterials)
     {
@@ -1299,9 +1419,18 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 
 	if (index >= static_cast<int>(m_GlobalCustomMaterialParamData.size()))
 		return false;
+	auto& payload = m_GlobalCustomMaterialParamData[index];
+	const bool keepsFifthTexture = std::any_of(material.m_CustomTextureSlots.begin(),
+		material.m_CustomTextureSlots.end(), [&](const auto& entry)
+		{
+			const auto texture = material.m_CustomTextures.find(entry.first);
+			return entry.second == 4 && texture != material.m_CustomTextures.end() && texture->second;
+		});
+	const float fifthTexture = payload.values[5].x;
 	for (int valueIndex = 0; valueIndex < VANS_CUSTOM_MATERIAL_VEC4_COUNT; ++valueIndex)
-		m_GlobalCustomMaterialParamData[index].values[valueIndex] =
-			material.m_CustomMaterialPayload.values[valueIndex];
+		payload.values[valueIndex] = material.m_CustomMaterialPayload.values[valueIndex];
+	if (keepsFifthTexture)
+		payload.values[5].x = fifthTexture;
 	return true;
 }
 
@@ -1334,11 +1463,14 @@ VansGraphics::VansMaterialManager::CaptureRenderMaterialFrameData(
 	copyBytes(m_GlobalTreeLeafParamData, frameData.treeLeaf);
 	copyBytes(m_GlobalSkinParamData, frameData.skin);
 	copyBytes(m_GlobalCustomMaterialParamData, frameData.custom);
-	frameData.rewriteBindlessTextures = m_GlobalBindlessDescriptorsDirty;
+	{
+		std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+		frameData.materialTextureBindingsChanged = m_MaterialTextureBindingsChanged;
+		m_MaterialTextureBindingsChanged = false;
+	}
 	// 累积修订号随快照发布；跳过中间帧也不会丢失布料光照失效事件。
 	frameData.clothLightingRevision = m_ClothLightingRevision;
     frameData.voxelMaterials = m_GIVoxelMaterials;
-	m_GlobalBindlessDescriptorsDirty = false;
 	frameData.prepared = true;
 	return frameData;
 }
@@ -1375,8 +1507,7 @@ bool VansGraphics::VansMaterialManager::UploadRenderMaterialFrameData(
 	{
 		return false;
 	}
-	return !frameData.rewriteBindlessTextures ||
-		RewriteGlobalBindlessTextureDescriptors();
+	return true;
 }
 
 bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(
@@ -2036,81 +2167,109 @@ void VansGraphics::VansTransparentMaterial::CreateTransparentDescriptorLayout(co
 		m_TransparentOwnedDescSets);
 }
 
+namespace
+{
+using MaterialImageBinding = std::pair<uint32_t, VansGraphics::VansTexture*>;
+
+void QueueMaterialImage(VansGraphics::VansVKDescriptorManager& manager, VkDescriptorSet set,
+    uint32_t binding, VansGraphics::VansTexture* texture)
+{
+    if (!texture)
+        return;
+    auto& image = texture->GetImage();
+    manager.WriteImageDescriptor(set, binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+}
+
+void WriteMaterialImages(const std::vector<VkDescriptorSet>& sets,
+    std::initializer_list<MaterialImageBinding> bindings)
+{
+    if (sets.empty())
+        return;
+    auto& manager = *VansGraphics::VansVKDescriptorManager::GetInstance();
+    manager.BeginDescriptorUpdate();
+    for (const auto set : sets)
+        for (const auto& [binding, texture] : bindings)
+            QueueMaterialImage(manager, set, binding, texture);
+    manager.CommitDescriptorUpdates();
+}
+
+void WriteTransparentTextures(const VansGraphics::VansTransparentMaterial& material)
+{
+    if (material.m_TransparentOwnedDescSets.empty())
+        return;
+    auto& manager = *VansGraphics::VansVKDescriptorManager::GetInstance();
+    manager.BeginDescriptorUpdate();
+    for (uint32_t i = 0; i < material.m_TransparentTextures.size(); ++i)
+        QueueMaterialImage(manager, material.m_TransparentOwnedDescSets.front(), i, material.m_TransparentTextures[i]);
+    manager.CommitDescriptorUpdates();
+}
+
+void WriteSkinTextures(const VansGraphics::VansSkinMaterial& material)
+{
+    using namespace VansGraphics;
+    WriteMaterialImages(material.m_SkinOwnedDescSets, {
+        {SKIN_TEXTURE_BINDING_ALBEDO, material.m_BaseColorTexture},
+        {SKIN_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
+        {SKIN_TEXTURE_BINDING_ROUGHNESS, material.m_RoughnessTexture},
+        {SKIN_TEXTURE_BINDING_CAVITY, material.m_CavityTexture},
+        {SKIN_TEXTURE_BINDING_SCATTER_MASK, material.m_ScatterMaskTexture},
+        {SKIN_TEXTURE_BINDING_THICKNESS, material.m_ThicknessTexture}});
+}
+
+void WriteHairTextures(const VansGraphics::VansHairMaterial& material)
+{
+    using namespace VansGraphics;
+    // 没有 flow 时复用已绑定法线图，提供有效的采样描述符。
+    WriteMaterialImages(material.m_HairOwnedDescSets, {
+        {HAIR_TEXTURE_BINDING_ALBEDO, material.m_AlbedoTexture},
+        {HAIR_TEXTURE_BINDING_ALPHA, material.m_AlphaTexture},
+        {HAIR_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
+        {HAIR_TEXTURE_BINDING_ROUGHNESS, material.m_RoughnessTexture},
+        {HAIR_TEXTURE_BINDING_AO, material.m_AOTexture},
+        {HAIR_TEXTURE_BINDING_FLOW, material.m_FlowTexture ? material.m_FlowTexture : material.m_NormalTexture}});
+}
+
+void WriteSubsurfaceTextures(const VansGraphics::VansSubsurfaceMaterial& material)
+{
+    using namespace VansGraphics;
+    WriteMaterialImages(material.m_SubsurfaceOwnedDescSets, {
+        {SUBSURFACE_TEXTURE_BINDING_ALBEDO, material.m_BaseColorTexture},
+        {SUBSURFACE_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
+        {SUBSURFACE_TEXTURE_BINDING_THICKNESS, material.m_ThicknessTexture},
+        {SUBSURFACE_TEXTURE_BINDING_ROUGHNESS, material.m_RoughnessTexture}});
+}
+}
+
+void VansGraphics::VansMaterial::RefreshOwnedTextureDescriptorsAtIdle()
+{
+    if (auto* transparent = dynamic_cast<VansTransparentMaterial*>(this))
+        WriteTransparentTextures(*transparent);
+    else if (auto* skin = dynamic_cast<VansSkinMaterial*>(this))
+        WriteSkinTextures(*skin);
+    else if (auto* hair = dynamic_cast<VansHairMaterial*>(this))
+        WriteHairTextures(*hair);
+    else if (auto* subsurface = dynamic_cast<VansSubsurfaceMaterial*>(this))
+        WriteSubsurfaceTextures(*subsurface);
+    else if (auto* grass = dynamic_cast<VansGrassMaterial*>(this))
+        for (const auto set : grass->m_GrassOwnedDescSets)
+            grass->WriteGrassTextureDescriptors(set);
+}
+
 void VansGraphics::VansTransparentMaterial::BuildTransparentTextureDescriptors()
 {
-	// Build one COMBINED_IMAGE_SAMPLER binding per texture slot (in JSON order).
-	const uint32_t slotCount = static_cast<uint32_t>(m_TransparentTextures.size());
-	if (slotCount == 0)
-	{
-		// Create an empty layout when there are no textures so Set 1 remains valid.
-		CreateTransparentDescriptorLayout();
-		return;
-	}
-
-	// 1. Build layout bindings
-	std::vector<VkDescriptorSetLayoutBinding> bindings(slotCount);
-	for (uint32_t i = 0; i < slotCount; ++i)
-	{
-		bindings[i] = {};
-		bindings[i].binding            = i;  // binding index == slot order in JSON
-		bindings[i].descriptorType     = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		bindings[i].descriptorCount    = 1;
-		bindings[i].stageFlags         = VK_SHADER_STAGE_FRAGMENT_BIT;
-		bindings[i].pImmutableSamplers = nullptr;
-	}
-
-	// 2. Create layout & allocate descriptor set
-	CreateTransparentDescriptorLayout(bindings);
-
-	// 3. Write texture descriptors
-	auto* descManager = VansVKDescriptorManager::GetInstance();
-	descManager->BeginDescriptorUpdate();
-	for (uint32_t i = 0; i < slotCount; ++i)
-	{
-		VansTexture* tex = m_TransparentTextures[i];
-		if (tex == nullptr)
-			continue; // skip unresolved slots
-
-		descManager->WriteImageDescriptor(
-			m_TransparentOwnedDescSets[0],
-			i,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{ { tex->GetImage().GetSampler(), tex->GetImage().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	}
-	descManager->CommitDescriptorUpdates();
+    // binding 按作者态纹理顺序排列。空材质仍创建有效的 Set 1。
+    std::vector<VkDescriptorSetLayoutBinding> bindings(m_TransparentTextures.size());
+    for (uint32_t i = 0; i < bindings.size(); ++i)
+        bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    CreateTransparentDescriptorLayout(bindings);
+    WriteTransparentTextures(*this);
 }
 
 void VansGraphics::VansSkinMaterial::BuildSkinTextureDescriptors()
 {
-	// Allocate the skin texture descriptor set.
-	VansDescriptorSetLayoutFactory::CreateAndAllocate_SkinTexture(m_SkinOwnedLayout, m_SkinOwnedDescSets);
-
-	auto* descManager = VansVKDescriptorManager::GetInstance();
-	descManager->BeginDescriptorUpdate();
-
-	auto writeTexture = [&](uint32_t binding, VansTexture* texture)
-	{
-		if (!texture)
-			return;
-		descManager->WriteImageDescriptor(
-			m_SkinOwnedDescSets[0],
-			binding,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				texture->GetImage().GetSampler(),
-				texture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	};
-
-	writeTexture(SKIN_TEXTURE_BINDING_ALBEDO,    m_BaseColorTexture);
-	writeTexture(SKIN_TEXTURE_BINDING_NORMAL,    m_NormalTexture);
-	writeTexture(SKIN_TEXTURE_BINDING_ROUGHNESS, m_RoughnessTexture);
-	writeTexture(SKIN_TEXTURE_BINDING_CAVITY,    m_CavityTexture);
-	writeTexture(SKIN_TEXTURE_BINDING_SCATTER_MASK, m_ScatterMaskTexture);
-	writeTexture(SKIN_TEXTURE_BINDING_THICKNESS, m_ThicknessTexture);
-
-	descManager->CommitDescriptorUpdates();
+    VansDescriptorSetLayoutFactory::CreateAndAllocate_SkinTexture(m_SkinOwnedLayout, m_SkinOwnedDescSets);
+    WriteSkinTextures(*this);
 }
 
 VansGraphics::VansHairParamsGPU VansGraphics::VansHairMaterial::BuildGPUParams() const
@@ -2121,191 +2280,49 @@ VansGraphics::VansHairParamsGPU VansGraphics::VansHairMaterial::BuildGPUParams()
             m_Params.castShadows ? 1.0f : 0.0f),
         glm::vec4(m_Params.aoStrength, 0.0f, 0.0f, 0.0f) };
 }
+
 void VansGraphics::VansHairMaterial::BuildHairDescriptors(VansMaterialManager& materialManager)
 {
     VansDescriptorSetLayoutFactory::CreateAndAllocate_HairTexture(
-        m_HairOwnedLayout, m_HairOwnedDescSets,
-        VansCommandRecordingConfig::MaximumFramesInFlight);
-	if (m_HairOwnedDescSets.size() != VansCommandRecordingConfig::MaximumFramesInFlight ||
-		std::any_of(m_HairOwnedDescSets.begin(), m_HairOwnedDescSets.end(),
-			[](VkDescriptorSet set) { return set == VK_NULL_HANDLE; }))
-		throw std::runtime_error("Failed to allocate per-slot Hair material descriptors");
+        m_HairOwnedLayout, m_HairOwnedDescSets, VansCommandRecordingConfig::MaximumFramesInFlight);
+    if (m_HairOwnedDescSets.size() != VansCommandRecordingConfig::MaximumFramesInFlight ||
+        std::any_of(m_HairOwnedDescSets.begin(), m_HairOwnedDescSets.end(),
+            [](VkDescriptorSet set) { return set == VK_NULL_HANDLE; }))
+        throw std::runtime_error("Failed to allocate per-slot Hair material descriptors");
 
-	auto* descManager = VansVKDescriptorManager::GetInstance();
-	descManager->BeginDescriptorUpdate();
-	for (std::uint32_t slot = 0; slot < m_HairOwnedDescSets.size(); ++slot)
-	{
-		const VkDescriptorSet set = m_HairOwnedDescSets[slot];
-
-	if (m_AlbedoTexture)
-	{
-		descManager->WriteImageDescriptor(
-			set,
-			HAIR_TEXTURE_BINDING_ALBEDO,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_AlbedoTexture->GetImage().GetSampler(),
-				m_AlbedoTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-	if (m_AlphaTexture)
-	{
-		descManager->WriteImageDescriptor(
-			set,
-			HAIR_TEXTURE_BINDING_ALPHA,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_AlphaTexture->GetImage().GetSampler(),
-				m_AlphaTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-	if (m_NormalTexture)
-	{
-		descManager->WriteImageDescriptor(
-			set,
-			HAIR_TEXTURE_BINDING_NORMAL,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_NormalTexture->GetImage().GetSampler(),
-				m_NormalTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-	if (m_RoughnessTexture)
-	{
-		descManager->WriteImageDescriptor(
-			set,
-			HAIR_TEXTURE_BINDING_ROUGHNESS,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_RoughnessTexture->GetImage().GetSampler(),
-				m_RoughnessTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-	if (m_AOTexture)
-	{
-		descManager->WriteImageDescriptor(
-			set,
-			HAIR_TEXTURE_BINDING_AO,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_AOTexture->GetImage().GetSampler(),
-				m_AOTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-
-    // 无 flow 时使用已绑定法线图作未使用槽位的有效描述符；flowStrength 必须为零。
-    VansTexture* flowTexture = m_FlowTexture ? m_FlowTexture : m_NormalTexture;
-	if (flowTexture)
-	{
-		descManager->WriteImageDescriptor(
-			set,
-			HAIR_TEXTURE_BINDING_FLOW,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				flowTexture->GetImage().GetSampler(),
-				flowTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-
-	descManager->WriteBufferDescriptor(
-		set,
-		HAIR_TEXTURE_BINDING_PARAMS,
-		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		{{
-			materialManager.m_FrameMaterialBuffers.at(slot).hair.GetNativeBuffer(),
-			0,
-			materialManager.m_FrameMaterialBuffers.at(slot).hair.GetBufferSize()
-		}});
-	}
-
-	descManager->CommitDescriptorUpdates();
+    WriteHairTextures(*this);
+    auto& manager = *VansVKDescriptorManager::GetInstance();
+    manager.BeginDescriptorUpdate();
+    for (std::size_t slot = 0; slot < m_HairOwnedDescSets.size(); ++slot)
+    {
+        const auto& buffer = materialManager.m_FrameMaterialBuffers.at(slot).hair;
+        manager.WriteBufferDescriptor(m_HairOwnedDescSets[slot], HAIR_TEXTURE_BINDING_PARAMS,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{buffer.GetNativeBuffer(), 0, buffer.GetBufferSize()}});
+    }
+    manager.CommitDescriptorUpdates();
 }
 
 void VansGraphics::VansSubsurfaceMaterial::BuildSubsurfaceTextureDescriptors()
 {
-	VansDescriptorSetLayoutFactory::CreateAndAllocate_SubsurfaceTexture(m_SubsurfaceOwnedLayout, m_SubsurfaceOwnedDescSets);
-
-	auto* descManager = VansVKDescriptorManager::GetInstance();
-	descManager->BeginDescriptorUpdate();
-
-	if (m_BaseColorTexture)
-	{
-		descManager->WriteImageDescriptor(
-			m_SubsurfaceOwnedDescSets[0],
-			SUBSURFACE_TEXTURE_BINDING_ALBEDO,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_BaseColorTexture->GetImage().GetSampler(),
-				m_BaseColorTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-	if (m_NormalTexture)
-	{
-		descManager->WriteImageDescriptor(
-			m_SubsurfaceOwnedDescSets[0],
-			SUBSURFACE_TEXTURE_BINDING_NORMAL,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_NormalTexture->GetImage().GetSampler(),
-				m_NormalTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-	if (m_ThicknessTexture)
-	{
-		descManager->WriteImageDescriptor(
-			m_SubsurfaceOwnedDescSets[0],
-			SUBSURFACE_TEXTURE_BINDING_THICKNESS,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_ThicknessTexture->GetImage().GetSampler(),
-				m_ThicknessTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-	if (m_RoughnessTexture)
-	{
-		descManager->WriteImageDescriptor(
-			m_SubsurfaceOwnedDescSets[0],
-			SUBSURFACE_TEXTURE_BINDING_ROUGHNESS,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{
-				m_RoughnessTexture->GetImage().GetSampler(),
-				m_RoughnessTexture->GetImage().GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-			}});
-	}
-
-	descManager->CommitDescriptorUpdates();
+    VansDescriptorSetLayoutFactory::CreateAndAllocate_SubsurfaceTexture(m_SubsurfaceOwnedLayout, m_SubsurfaceOwnedDescSets);
+    WriteSubsurfaceTextures(*this);
 }
 
 void VansGraphics::VansGrassMaterial::BuildGrassTextureDescriptors()
 {
 	VansDescriptorSetLayoutFactory::CreateAndAllocate_GrassTexture(m_GrassOwnedLayout, m_GrassOwnedDescSets);
+	WriteGrassTextureDescriptors(m_GrassOwnedDescSets[0]);
+}
 
+void VansGraphics::VansGrassMaterial::WriteGrassTextureDescriptors(VkDescriptorSet set) const
+{
 	auto* descManager = VansVKDescriptorManager::GetInstance();
 	descManager->BeginDescriptorUpdate();
 
 	if (m_AlbedoTexture)
 	{
 		descManager->WriteImageDescriptor(
-			m_GrassOwnedDescSets[0],
+			set,
 			GRASS_TEXTURE_BINDING_ALBEDO,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{
@@ -2318,7 +2335,7 @@ void VansGraphics::VansGrassMaterial::BuildGrassTextureDescriptors()
 	if (m_NormalTexture)
 	{
 		descManager->WriteImageDescriptor(
-			m_GrassOwnedDescSets[0],
+			set,
 			GRASS_TEXTURE_BINDING_NORMAL,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{
@@ -2331,7 +2348,7 @@ void VansGraphics::VansGrassMaterial::BuildGrassTextureDescriptors()
 	if (m_RoughnessTexture)
 	{
 		descManager->WriteImageDescriptor(
-			m_GrassOwnedDescSets[0],
+			set,
 			GRASS_TEXTURE_BINDING_ROUGHNESS,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{
@@ -2344,7 +2361,7 @@ void VansGraphics::VansGrassMaterial::BuildGrassTextureDescriptors()
 	if (m_TranslucencyTexture)
 	{
 		descManager->WriteImageDescriptor(
-			m_GrassOwnedDescSets[0],
+			set,
 			GRASS_TEXTURE_BINDING_TRANSLUCENCY,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{
@@ -2357,7 +2374,7 @@ void VansGraphics::VansGrassMaterial::BuildGrassTextureDescriptors()
 	if (m_AOTexture)
 	{
 		descManager->WriteImageDescriptor(
-			m_GrassOwnedDescSets[0],
+			set,
 			GRASS_TEXTURE_BINDING_AO,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{

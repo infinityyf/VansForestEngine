@@ -1,0 +1,76 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#define GI_LAYOUT_ACCESS
+#include "../GI/GIProbeQueueRoot.glsl"
+#include "GIWorldProbeDemandReceivers.glsl"
+#include "GIWorldProbeDemandList.glsl"
+#include "../SSGI/SSGIDirectionalCoverage.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=15,rgba16f) readonly uniform image2D probeSurface;
+layout(set=0,binding=16,rgba32f) writeonly uniform image2D reconstructionWeights;
+
+shared vec4 probePositions[4],probeSurfaces[4];
+shared uint groupCount,groupBase;
+
+bool PreparePixel(ivec2 pixel,ivec2 size,out vec4 preparedWeights)
+{
+    preparedWeights=vec4(-1.0);
+    vec4 surface=texelFetch(currentPosition,pixel,0);
+    if(!(surface.w>0.0 && surface.w<visibleDemand.receiverView.x) ||
+        any(isnan(surface.xyz)) || any(isinf(surface.xyz)))return false;
+    vec4 minimum=GI_LayoutRegionMin(0u);
+    vec3 maximum=minimum.xyz+GI_LayoutRegionSize(0u).xyz;
+    if(any(lessThan(surface.xyz,minimum.xyz)) || any(greaterThan(surface.xyz,maximum)))return false;
+
+    float footprint;
+    vec3 shading=normalize(texelFetch(currentNormal,pixel,0).xyz);
+    vec3 geometry=SSGI_DirectionalGeometricNormal(currentPosition,currentNormal,pixel,size,surface,shading,footprint);
+    float weights[4];
+    float support=SSGI_UniformProbeCoverage(pixel,surface,geometry,visibleDemand.receiverView.x,
+        probePositions,probeSurfaces,weights);
+    bool covered=support>SSGI_MIN_PROBE_SUPPORT;
+    if(covered)preparedWeights=vec4(weights[0],weights[1],weights[2],weights[3]);
+
+    bool fixedAnchor=IsOriginalCentre(pixel) || GI_DemandUniformAnchor(pixel,size) ||
+        (visibleDemand.receiverView.y>0.5 && IsReceiverPrepareAnchor(pixel,size));
+    if(fixedAnchor)return false;
+    if(!covered)return true;
+    float material=round(texelFetch(currentMaterial,pixel,0).z);
+    return material==float(MATERIAL_ID_CLOTH) || material==float(MATERIAL_ID_GRASS);
+}
+
+void main()
+{
+    uint lane=gl_LocalInvocationIndex;
+    ivec2 size=textureSize(currentPosition,0);
+    if(lane==0u)groupCount=0u;
+    if(lane<4u)
+    {
+        // The 8x8 group starts on an interpolation-quad edge of the 16x16 probe lattice.
+        vec2 firstPixel=vec2(gl_WorkGroupID.xy*gl_WorkGroupSize.xy);
+        ivec2 base=ivec2(floor((firstPixel-float(SSGI_DIRECTIONAL_TILE_SIZE/2u))/float(SSGI_DIRECTIONAL_TILE_SIZE)));
+        ivec2 cache=clamp(base+ivec2(lane&1u,lane>>1u),ivec2(0),imageSize(probeSurface)-1);
+        probePositions[lane]=texelFetch(currentPosition,SSGI_UniformProbeAnchor(cache,size),0);
+        probeSurfaces[lane]=imageLoad(probeSurface,cache);
+    }
+    barrier();
+
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy);
+    bool appendPixel=false;
+    uint offset=0u;
+    if(all(lessThan(pixel,size)))
+    {
+        vec4 weights;
+        appendPixel=PreparePixel(pixel,size,weights);
+        imageStore(reconstructionWeights,pixel,weights);
+        if(appendPixel)offset=atomicAdd(groupCount,1u);
+    }
+    barrier();
+    if(lane==0u && groupCount>0u)groupBase=atomicAdd(worldProbeDemandList.count,groupCount);
+    barrier();
+    if(appendPixel)worldProbeDemandList.pixels[groupBase+offset]=uint(pixel.y)*uint(size.x)+uint(pixel.x);
+}

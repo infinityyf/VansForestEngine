@@ -44,7 +44,7 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 		return VansSceneContentBuildResult{ false, reason, std::move(error) };
 	};
 
-	const std::string sceneSourcePathString = sceneSourcePath.string();
+	const std::string sceneSourcePathString = sceneSourcePath.u8string();
 	const Vans::VansSceneRenderSettingsConfig& renderSettings = buildPlan.renderSettings;
 	scene.SetEnvironmentSettings(renderSettings.environment);
 	scene.SetRainSettings(renderSettings.rain);
@@ -69,7 +69,7 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 				"Project camera lens settings failed: " + cameraSettingsError);
 		}
 	}
-	scene.GetReflectionProbeSystem()->LoadFromSceneConfig(buildPlan.reflectionProbes, sceneSourcePathString);
+	scene.GetReflectionProbeSystem()->LoadFromSceneConfig(buildPlan.reflectionProbes, sceneSourcePathString, projectRoot);
 	ApplyGISettings(scene, renderSettings.globalIllumination);
 
 	std::string materialError;
@@ -171,6 +171,12 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 
 	const auto domains=VansSceneAssembly::InitializeDomains(scene);
 	if(!domains.m_Built) return failure(VansSceneContentBuildFailure::DomainInitializationFailed,domains.m_Error);
+	if (buildPlan.crowd)
+	{
+		std::string error;
+		if (!scene.ConfigureCrowd(device, *buildPlan.crowd, error))
+			return failure(VansSceneContentBuildFailure::DomainInitializationFailed, std::move(error));
+	}
 	{
 		std::string error;
 		if (!VansSceneRenderNodeBuilder::BuildDeferredNode(scene, nativeDevice, error))
@@ -280,6 +286,15 @@ void VansSceneContentBuildExecutor::ApplyGISettings(
 	VansGISettings giSettings{};
 	if (config.has_value())
 	{
+		if (config->mode) VansParseGIMode(*config->mode, giSettings.mode);
+		ApplyOptionalValue(config->fixedWorldMinProbeSpacing, giSettings.fixedWorld.minProbeSpacing);
+		ApplyOptionalValue(config->fixedWorldLevelCount, giSettings.fixedWorld.levelCount);
+		ApplyOptionalValue(config->fixedWorldResidentPoolMiB, giSettings.fixedWorld.residentPoolMiB);
+        if(config->fixedWorldTrace)giSettings.fixedWorld.trace={config->fixedWorldTrace->maxDistance,
+            config->fixedWorldTrace->minVoxelSize,config->fixedWorldTrace->scatterMinVoxelSize};
+        ApplyOptionalValue(config->fixedWorldNormalBias,giSettings.fixedWorld.normalBias);
+        ApplyOptionalValue(config->fixedWorldSkyTraceMaxDistance, giSettings.fixedWorld.skyTraceMaxDistance);
+        if(giSettings.mode==VansGIMode::FixedWorldDDGI)giSettings.regions.clear();
 		ApplyOptionalValue(config->world.enabled, giSettings.world.enabled);
 		ApplyOptionalValue(config->world.voxelSize, giSettings.world.voxelSize);
 		ApplyOptionalValue(config->world.coverageDistance, giSettings.world.coverageDistance);
@@ -346,6 +361,7 @@ void VansSceneContentBuildExecutor::ApplyGISettings(
 			giSettings.maxIndirectRadiance = std::max(*config->maxIndirectRadiance, 0.0f);
 		if (config->maxProbeRadiance.has_value())
 			giSettings.maxProbeRadiance = std::max(*config->maxProbeRadiance, 0.0f);
+		ApplyOptionalValue(config->screenProbeHardwareTraceDistance, giSettings.screenProbeHardwareTraceDistance);
 		if (config->distanceSharpness.has_value())
 			giSettings.distanceSharpness = *config->distanceSharpness;
 		ApplyOptionalValue(config->showProbeGizmos, giSettings.showProbeGizmos);

@@ -3,6 +3,7 @@
 #include "../AudioCore/VansAudioSystem.h"
 #include "../PhysicsCore/VansPhysics.h"
 #include "../Util/VansJobSystem.h"
+#include "../IOCore/VansAsyncIO.h"
 
 namespace Vans
 {
@@ -26,6 +27,23 @@ namespace Vans
 		m_State = VansRuntimeServiceState::Starting;
 		VansJobSystem::Get().Initialize();
 		m_JobSystemStarted = true;
+		try
+		{
+			VansAsyncIOLimits limits;
+			limits.requests = 12;
+			limits.requestsPerChannel = 8;
+			limits.openFiles = 10;
+			limits.openFilesPerChannel = 8;
+			limits.bufferBytes = 36 * 1024 * 1024;
+			limits.bufferBytesPerChannel = 32 * 1024 * 1024;
+			m_ContentIO = std::make_shared<VansAsyncIO>(limits);
+		}
+		catch (const std::exception& e)
+		{
+			error = e.what();
+			ShutdownJobs();
+			return false;
+		}
 
 		m_PhysicsInitializationAttempted = true;
 		m_PhysicsInitialized = VansEngine::VansPhysicsSystem::GetInstance().Initialize();
@@ -107,6 +125,8 @@ namespace Vans
 			VansJobSystem::Get().Shutdown();
 			m_JobSystemStarted = false;
 		}
+		if (m_ContentIO) m_ContentIO->Shutdown();
+		m_ContentIO.reset();
 		m_State = VansRuntimeServiceState::Stopped;
 	}
 

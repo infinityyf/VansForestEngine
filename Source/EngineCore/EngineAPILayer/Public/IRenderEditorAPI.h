@@ -1,9 +1,16 @@
 #pragma once
 
 #include "EngineDTOs.h"
+#include "../../AuthoringCore/VansAssetDocumentEditService.h"
 
 #include <cstdint>
 #include <vector>
+
+namespace Vans
+{
+    struct SceneDocumentSnapshot;
+    struct VansSceneAuthoringResult;
+}
 
 namespace Vans::EditorAPI
 {
@@ -19,8 +26,15 @@ namespace Vans::EditorAPI
 		virtual CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const = 0;
 		virtual TransparencySettingsSnapshot GetTransparencySettings() const = 0;
 		virtual ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) = 0;
-        virtual ProjectRenderPassSettingsSnapshot GetProjectRenderPassSettings() const = 0;
-        virtual ApplyProjectRenderPassSettingsResult ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) = 0;
+        virtual ProjectRenderResourceSettingsSnapshot GetProjectRenderResourceSettings() const = 0;
+        virtual void ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) = 0;
+        virtual void ApplyTextureStreamingMode(VansTextureStreamingMode mode) = 0;
+        virtual VansSceneAuthoringResult PrepareSceneRenderResourceEdit(const SceneDocumentSnapshot& candidate,
+            VansAuthoringPublication publication, const std::string& materialOverrideEntity = {}) = 0;
+        virtual std::optional<AssetDocumentEditResult> PrepareMaterialAssetEdit(
+            const std::filesystem::path& sourcePath, const VansSerializedValue& before, const VansSerializedValue& after,
+            VansAuthoringPublication publication) = 0;
+        virtual void ProcessPendingRenderResourceChanges() = 0;
 		virtual ApplyCommandRecordingSettingsResult SetCommandRecordingSettings(
 			const CommandRecordingSettingsSnapshot& settings) = 0;
 		virtual std::vector<RenderTexturePreview> QueryRenderTexturePreviews(

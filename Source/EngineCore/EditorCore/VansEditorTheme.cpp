@@ -1,6 +1,7 @@
 #include "VansEditorTheme.h"
 #include "VansEditorConfiguration.h"
 
+#include "../AssetCore/Storage/VansFileStorage.h"
 #include "../Util/VansLog.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -9,6 +10,7 @@
 #include <array>
 #include <filesystem>
 #include <cmath>
+#include <limits>
 
 namespace
 {
@@ -34,15 +36,30 @@ void DrawEditingFocus(ImGuiContext* context, ImGuiContextHook*)
 
 std::filesystem::path ResolveSystemFont(std::string_view candidate)
 {
-	const std::filesystem::path configured(candidate);
+	const auto configured = std::filesystem::u8path(candidate);
 	if (configured.is_absolute())
 		return configured;
-	std::array<char, MAX_PATH> windowsDirectory{};
-	const UINT length = GetWindowsDirectoryA(
+	std::array<wchar_t, MAX_PATH> windowsDirectory{};
+	const UINT length = GetWindowsDirectoryW(
 		windowsDirectory.data(), static_cast<UINT>(windowsDirectory.size()));
 	if (length == 0 || length >= windowsDirectory.size())
 		return configured;
-	return std::filesystem::path(std::string(windowsDirectory.data(), length)) / "Fonts" / configured;
+	return std::filesystem::path(std::wstring(windowsDirectory.data(), length)) / "Fonts" / configured;
+}
+
+ImFont* LoadFont(ImFontAtlas& atlas, const std::filesystem::path& path, float size,
+	ImFontConfig config = {}, const ImWchar* glyphs = nullptr)
+{
+	std::string bytes;
+	std::string error;
+	if (!Vans::VansFileStorage::ReadAllBytes(path, bytes, error, std::numeric_limits<int>::max()) ||
+		bytes.size() <= 100)
+		return nullptr;
+	// ImGui 把调用方提供的字节复制到 atlas，后续构建不再访问临时缓冲。
+	config.FontDataOwnedByAtlas = false;
+	ImFormatString(config.Name, IM_ARRAYSIZE(config.Name), "%s, %.0fpx",
+		path.filename().u8string().c_str(), size);
+	return atlas.AddFontFromMemoryTTF(bytes.data(), static_cast<int>(bytes.size()), size, &config, glyphs);
 }
 }
 
@@ -52,15 +69,14 @@ void VansGraphics::VansEditorTheme::Apply(const VansEditorConfiguration& configu
 	ImGuiIO& io = ImGui::GetIO();
 
 	// 每个字体角色都合并中文；字体句柄由当前 ImGui atlas 持有。
+	Vans::VansScopedIOContext ioContext(Vans::VansIODomain::SourceResource, "Editor.LoadThemeFonts");
 	const auto loadRole = [&](const std::vector<std::string>& candidates, float size)
 	{
 		size *= contentScale;
 		ImFont* font = nullptr;
 		for (const std::string& candidate : candidates)
 		{
-			const std::string path = ResolveSystemFont(candidate).string();
-			if (!std::filesystem::is_regular_file(path)) continue;
-			font = io.Fonts->AddFontFromFileTTF(path.c_str(), size);
+			font = LoadFont(*io.Fonts, ResolveSystemFont(candidate), size);
 			if (font) break;
 		}
 		if (!font) { ImFontConfig fallback; fallback.SizePixels = size; font = io.Fonts->AddFontDefault(&fallback); }
@@ -70,9 +86,7 @@ void VansGraphics::VansEditorTheme::Apply(const VansEditorConfiguration& configu
 		bool merged = false;
 		for (const std::string& candidate : configuration.fonts.fallbackCandidates)
 		{
-			const std::string path = ResolveSystemFont(candidate).string();
-			if (!std::filesystem::is_regular_file(path)) continue;
-			if (io.Fonts->AddFontFromFileTTF(path.c_str(), size, &chinese,
+			if (LoadFont(*io.Fonts, ResolveSystemFont(candidate), size, chinese,
 				io.Fonts->GetGlyphRangesChineseSimplifiedCommon())) { merged = true; break; }
 		}
 		if (!merged) VANS_LOG_WARN("[ImGui] Chinese fallback is unavailable for a configured font role");

@@ -2,15 +2,9 @@
 #define TERRAIN_COMMON_GLSL
 
 #include "../Common/PcgSplineFields.glsl"
+#include "TerrainParameters.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D heightMap;
-
-layout(set = 1, binding = 6) uniform TerrainParams
-{
-    ivec4 layerCountPacked;
-    float tilingFactors[8];
-    vec4 heightfieldParams; // x=terrainSize, y=maxHeight, z=heightOffset, w=patchGridResolution
-} terrainParams;
 
 layout(set = 1, binding = 7) uniform TessellationParams
 {
@@ -20,15 +14,7 @@ layout(set = 1, binding = 7) uniform TessellationParams
     float padding;
 } tessParams;
 
-// 同一逐帧材质块供细分高度和片元 AO 使用，布局保持 16B。
-layout(set = 1, binding = 8) uniform TerrainMaterialParams
-{
-    float heightDetailStrength;
-    float fadeStart;
-    float ambientOcclusionFloor;
-    float padding;
-} terrainMaterialParams;
-
+#include "TerrainMaterialParams.glsl"
 #include "TerrainInteraction.glsl"
 
 const uint TerrainEdgeLeft = 1u;

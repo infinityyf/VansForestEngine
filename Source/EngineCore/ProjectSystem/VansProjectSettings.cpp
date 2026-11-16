@@ -18,6 +18,7 @@ namespace Vans
 		m_CommandRecordingSettings = {};
 		m_RenderOutputSettings = {};
 		m_ProjectRenderPasses.clear();
+		m_TextureStreaming = VansTextureStreamingMode::Disabled;
 		m_AtmosphereQualitySettings = {};
 		m_NearMediaQualitySettings = {};
 		m_CloudShadowQualitySettings = {};
@@ -193,7 +194,7 @@ namespace Vans
 		}
 		if (!candidate.SetRenderOutputSettings(renderSettings.renderOutputSettings, &error))
 			return false;
-		if (!candidate.SetProjectRenderPasses(renderSettings.projectRenderPasses, error))
+		if (!candidate.SetRenderResourceSettings(renderSettings.textureStreaming, renderSettings.projectRenderPasses, error))
 			return false;
 		candidate.m_AtmosphereQualitySettings = renderSettings.atmosphereQualitySettings;
 		candidate.m_NearMediaQualitySettings = renderSettings.nearMediaQualitySettings;
@@ -227,6 +228,7 @@ namespace Vans
 		settings.commandRecordingSettings = m_CommandRecordingSettings;
 		settings.renderOutputSettings = m_RenderOutputSettings;
 		settings.projectRenderPasses = m_ProjectRenderPasses;
+		settings.textureStreaming = m_TextureStreaming;
 		settings.atmosphereQualitySettings = m_AtmosphereQualitySettings;
 		settings.nearMediaQualitySettings = m_NearMediaQualitySettings;
 		settings.cloudShadowQualitySettings = m_CloudShadowQualitySettings;
@@ -244,8 +246,15 @@ namespace Vans
 		return settings;
 	}
 
-	bool VansProjectSettings::SetProjectRenderPasses(const std::vector<VansAssetGuid>& passes, std::string& error)
-	{
+	bool VansProjectSettings::SetRenderResourceSettings(
+        VansTextureStreamingMode mode, std::vector<VansAssetGuid> passes, std::string& error)
+    {
+        if (mode != VansTextureStreamingMode::Disabled && mode != VansTextureStreamingMode::ExplicitNodes &&
+            mode != VansTextureStreamingMode::SupportedDomains)
+        {
+            error = "Unknown texture streaming mode";
+            return false;
+        }
 		if (passes.size() > 64)
 		{
 			error = "projectRenderPasses supports at most 64 references";
@@ -259,7 +268,8 @@ namespace Vans
 				return false;
 			}
 		}
-		m_ProjectRenderPasses = passes;
+		m_ProjectRenderPasses = std::move(passes);
+		m_TextureStreaming = mode;
 		error.clear();
 		return true;
 	}

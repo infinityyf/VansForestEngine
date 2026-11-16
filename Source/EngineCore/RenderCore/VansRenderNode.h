@@ -68,6 +68,8 @@ namespace VansGraphics
 			// is intentionally separate from m_Mesh: LOD only changes draw packets.
 			// A null value keeps the source mesh as the draw geometry.
 			VansMesh* m_DrawMesh = nullptr;
+			// Scene-built variants indexed by LODGroup level minus one.
+			std::vector<VansMesh*> m_DrawLodMeshes;
 
 			// Original model asset and serialized submesh identity.
 			// m_Mesh may point at the current runtime slice implementation
@@ -79,7 +81,9 @@ namespace VansGraphics
 			std::string m_ParentEntityGuid;
 
 			VansMesh* GetDrawMesh() const { return m_DrawMesh ? m_DrawMesh : m_Mesh; }
-			void SetDrawMesh(VansMesh* mesh) { m_DrawMesh = mesh; }
+			VansMesh* ResolveDrawLod(std::uint32_t level) const;
+			std::uint32_t GetDrawSkinStream(const VansMesh* mesh) const;
+			void SetDrawMesh(VansMesh* mesh);
 
 			VansMaterial* m_Material = nullptr;
 

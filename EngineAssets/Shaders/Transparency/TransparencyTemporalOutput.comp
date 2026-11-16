@@ -23,16 +23,24 @@ void main()
         return;
     }
     uint dense=TransparencyDensePixel(uvec2(pixel),transparencyFrame);
-    if(dense==VANS_TRANSPARENCY_EMPTY_KEY) return;
+    if(dense==VANS_TRANSPARENCY_EMPTY_KEY)
+    {
+        uvec2 tile = uvec2(pixel) / VANS_TRANSPARENCY_TILE_SIZE;
+        uint page = transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile.y * transparencyFrame.tileColumns + tile.x];
+        // Overflow glass uses background depth and motion. Bias the upscaler toward this frame.
+        if (page == VANS_TRANSPARENCY_OVERFLOW_PAGE) imageStore(outputReactive,pixel,vec4(1.0));
+        return;
+    }
     uint pixels=transparencyFrame.frontKeyCapacity/VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
     uint words=uint(transparencyMetadata.length());
-    if(resolveRegion.resolveStateOffsetWords==0u || pixels>words/VANS_TRANSPARENCY_RESOLVE_STATE_WORDS ||
-        resolveRegion.resolveStateOffsetWords>words-pixels*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS)
+    uint stateOffset=TransparencyResolveStateOffset(transparencyFrame,resolveRegion.resolveStateOffsetWords);
+    if(stateOffset==0u || pixels>words/VANS_TRANSPARENCY_RESOLVE_STATE_WORDS ||
+        stateOffset>words-pixels*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS)
     {
         atomicOr(transparencyMetadata[transparencyFrame.metadataStatsOffset+VANS_TRANSPARENCY_STAT_CAPTURE_ERRORS],1u);
         return;
     }
-    TransparencyResolveState state=TransparencyLoadResolveState(resolveRegion.resolveStateOffsetWords+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS);
+    TransparencyResolveState state=TransparencyLoadResolveState(stateOffset+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS);
     if((state.flags&(TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_COMPLETE))!=(TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_COMPLETE)) return;
     bool selected=(state.temporal.policy&TRANSPARENCY_TEMPORAL_SELECTED)!=0u;
     bool valid=(state.temporal.policy&VANS_TRANSPARENCY_MOTION_VALID)!=0u;

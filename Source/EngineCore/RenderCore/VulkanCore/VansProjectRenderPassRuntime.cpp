@@ -77,17 +77,8 @@ bool HostBuffer(VkDevice device, VansVKBuffer& buffer, std::uint64_t bytes, VkBu
 }
 VansRenderNode* SceneNodeFor(VansScene& scene, const VansProjectSceneDrawCandidate& candidate)
 {
-    const std::vector<VansRenderNode*>* nodes = nullptr;
-    switch (candidate.bucket)
-    {
-    case VansProjectSceneBucket::Opaque: nodes = &scene.GetOpaqueRenderNodes(); break;
-    case VansProjectSceneBucket::ForwardOpaque: nodes = &scene.GetForwardOpaquePreAtmosphereRenderNodes(); break;
-    case VansProjectSceneBucket::Transparent: nodes = &scene.GetTransparentRenderNodes(); break;
-    case VansProjectSceneBucket::Hair: nodes = &scene.GetHairRenderNodes(); break;
-    case VansProjectSceneBucket::Decal: nodes = &scene.GetDecalRenderNodes(); break;
-    case VansProjectSceneBucket::PostProcess: nodes = &scene.GetPostProcessRenderNodes(); break;
-    }
-    return nodes && candidate.nodeIndex < nodes->size() ? (*nodes)[candidate.nodeIndex] : nullptr;
+    const auto& nodes=scene.GetSceneDrawNodes(candidate.bucket);
+    return candidate.nodeIndex<nodes.size()?nodes[candidate.nodeIndex]:nullptr;
 }
 bool ValidateGeometry(VansMesh& mesh, const VansProjectPassShaderSignature& signature)
 {
@@ -117,6 +108,7 @@ struct VansProjectRenderPassRuntime::Owner
     {
         VansVKBuffer parameters;
         std::vector<VansVKBuffer> inputs;
+        std::vector<std::weak_ptr<const VansVKResourceLifetime>> sampledImages;
     };
     struct TargetSlot
     {
@@ -155,6 +147,47 @@ struct VansProjectRenderPassRuntime::Owner
     std::vector<Pass> passes;
     VkDescriptorSetLayout globalLayout = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> globalSets;
+    std::array<std::shared_ptr<VansVKBindlessTextureTable::Replica>,
+        VansCommandRecordingConfig::MaximumFramesInFlight> globalTextureReplicas;
+
+    bool BindSampledTextures(VansScene& scene, Pass& pass, const VansProjectRenderPassConfiguration::Pass& config,
+        std::uint32_t slotIndex, std::string& error) const
+    {
+        if (config.textureNames.empty())
+            return true;
+        auto& applied = pass.slots[slotIndex].sampledImages;
+        std::array<VkDescriptorImageInfo, Vans::VansProjectRenderPassSampledTextureLimit> images;
+        std::array<VkWriteDescriptorSet, Vans::VansProjectRenderPassSampledTextureLimit> writes;
+        std::array<VansVKResourceLifetime::Lease, Vans::VansProjectRenderPassSampledTextureLimit> changed;
+        std::uint32_t count = 0;
+        for (std::size_t i = 0; i < config.textureNames.size(); ++i)
+        {
+            auto* texture = dynamic_cast<VansTexture*>(scene.GetPlannedTextureAsset(config.textureNames[i]));
+            if (!texture || texture->m_TextureType != TEXTURE_2D || !texture->GetImage().GetImageView() ||
+                !texture->GetImage().GetSampler())
+            {
+                error = config.definition.passId + ": sampled Texture is unavailable: " + config.textureNames[i];
+                return false;
+            }
+            auto& image = texture->GetImage();
+            auto current = image.RetainNativeResources();
+            if (!current.owner_before(applied[i]) && !applied[i].owner_before(current))
+                continue;
+            images[i] = {image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            writes[count++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, pass.passSets[slotIndex],
+                config.definition.textures[i].binding, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                &images[i], nullptr, nullptr};
+            changed[i] = std::move(current);
+        }
+        if (count)
+        {
+            vkUpdateDescriptorSets(device, count, writes.data(), 0, nullptr);
+            for (std::size_t i = 0; i < applied.size(); ++i)
+                if (changed[i]) applied[i] = changed[i];
+        }
+        return true;
+    }
+
     ~Owner()
     {
         auto* descriptors = VansVKDescriptorManager::GetInstance();
@@ -236,15 +269,14 @@ struct VansProjectRenderPassRuntime::Owner
             std::vector<VkDescriptorSetLayoutBinding> bindings{{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr}};
             for (const auto& input : definition.buffers) bindings.push_back({input.binding,
                 input.role == "uniformInput" ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr});
-            std::vector<VkDescriptorImageInfo> textureInfos;
             const auto& textureNames = configuration->passes[pi].textureNames;
-            if (textureNames.size() != definition.textures.size()) return fail(definition.passId + ": resolved Texture list is inconsistent");
+            if (textureNames.size() != definition.textures.size() || textureNames.size() > Vans::VansProjectRenderPassSampledTextureLimit)
+                return fail(definition.passId + ": resolved Texture list is inconsistent");
             for (std::size_t ti = 0; ti < textureNames.size(); ++ti)
             {
-                auto* texture = dynamic_cast<VansTexture*>(scene.GetTextureAsset(textureNames[ti]));
+                auto* texture = dynamic_cast<VansTexture*>(scene.GetPlannedTextureAsset(textureNames[ti]));
                 if (!texture || texture->m_TextureType != TEXTURE_2D || !texture->GetImage().GetImageView() || !texture->GetImage().GetSampler())
                     return fail(definition.passId + ": sampled Texture is unavailable: " + textureNames[ti]);
-                textureInfos.push_back({texture->GetImage().GetSampler(), texture->GetImage().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
                 bindings.push_back({definition.textures[ti].binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr});
             }
             if (!descriptors->CreateDesciptorSetLayout(bindings, pass.passLayout) ||
@@ -328,6 +360,7 @@ struct VansProjectRenderPassRuntime::Owner
             for (std::uint32_t si = 0; si < frameSlots; ++si)
             {
                 auto& slot = pass.slots[si]; slot.inputs.resize(definition.buffers.size());
+                slot.sampledImages.resize(textureNames.size());
                 if (!HostBuffer(device, slot.parameters, pass.parameterBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) return fail(definition.passId + ": UBO allocation failed");
                 std::vector<VkDescriptorBufferInfo> bufferInfos{{slot.parameters.GetNativeBuffer(),0,pass.parameterBytes}};
                 for (std::size_t i = 0; i < slot.inputs.size(); ++i)
@@ -337,13 +370,12 @@ struct VansProjectRenderPassRuntime::Owner
                     bufferInfos.push_back({slot.inputs[i].GetNativeBuffer(),0,size});
                 }
                 std::vector<VkWriteDescriptorSet> writes;
-                for (std::size_t i = 0; i < bindings.size(); ++i)
+                for (std::size_t i = 0; i < bufferInfos.size(); ++i)
                 {
                     VkWriteDescriptorSet write{}; write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                     write.dstSet = pass.passSets[si]; write.dstBinding = bindings[i].binding; write.descriptorCount = 1;
                     write.descriptorType = bindings[i].descriptorType;
-                    if (i < bufferInfos.size()) write.pBufferInfo = &bufferInfos[i];
-                    else write.pImageInfo = &textureInfos[i - bufferInfos.size()];
+                    write.pBufferInfo = &bufferInfos[i];
                     writes.push_back(write);
                 }
                 vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -607,6 +639,13 @@ bool VansProjectRenderPassRuntime::Record(VansVKDevice& backend, VansScene& scen
     for (const auto& binding : VansDescriptorSetLayoutFactory::GlobalBindings(MAX_BINDLESS_TEXTURES))
     {
         if (std::find(activeGlobals.begin(),activeGlobals.end(),binding.binding)==activeGlobals.end()) continue;
+        if (binding.binding == GLOBAL_BINDING_BINDLESS_TEXTURES)
+        {
+            if (!scene.GetMaterialManager()->ApplyGlobalBindlessReplica(device, m_Owner->globalSets[slotIndex],
+                m_Owner->globalTextureReplicas[slotIndex]))
+                return fail("Project Shader could not bind global material textures");
+            continue;
+        }
         VkCopyDescriptorSet copy{}; copy.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
         copy.srcSet = scene.GetGlobalDescriptorSet(); copy.srcBinding = binding.binding;
         copy.dstSet = m_Owner->globalSets[slotIndex]; copy.dstBinding = binding.binding;
@@ -624,6 +663,7 @@ bool VansProjectRenderPassRuntime::Record(VansVKDevice& backend, VansScene& scen
         diagnostic.enabled = input.enabled; diagnostic.commandSlot = slotIndex; diagnostic.filter = input.filter;
         pass.submission.Clear();
         if (!input.enabled) continue;
+        if (!m_Owner->BindSampledTextures(scene, pass, config, slotIndex, error)) return fail(error);
         if (!input.worldWindowValid) return fail(definition.passId + ": camera world window exceeds finite texel coordinates");
         pass.recordedWorldTexelOrigin = input.worldTexelOrigin;
         pass.recordedTargetSlot = definition.previousFrameHistory ?

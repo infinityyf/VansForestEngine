@@ -4,7 +4,7 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 1, binding = 7, std430) buffer SSRTraceControlBuffer
 {
-    uint rayCount;
+    uint tileCount;
     uint dispatchX;
     uint dispatchY;
     uint dispatchZ;
@@ -12,8 +12,8 @@ layout(set = 1, binding = 7, std430) buffer SSRTraceControlBuffer
 
 void main()
 {
-    // One indirect workgroup traces one compacted 8x8 screen tile.
-    dispatchX = rayCount;
-    dispatchY = 1u;
+    // 满分辨率的活跃 tile 数可能超过 Vulkan 保证的 X 轴上限。
+    dispatchX = min(tileCount, 65535u);
+    dispatchY = tileCount == 0u ? 1u : 1u + (tileCount - 1u) / dispatchX;
     dispatchZ = 1u;
 }

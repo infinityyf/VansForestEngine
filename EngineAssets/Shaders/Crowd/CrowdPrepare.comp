@@ -1,0 +1,85 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "../Common/CameraData.glsl"
+#include "../Lights/LightsData.glsl"
+#include "CrowdInstances.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, set = 1, binding = 1) readonly buffer BakedSkinFrames { mat4 frames[]; } baked;
+layout(std430, set = 1, binding = 2) writeonly buffer CrowdPalettes { CrowdBone bones[]; } palettes;
+layout(std430, set = 1, binding = 3) writeonly buffer CrowdVisible { uint indices[]; } visible;
+layout(std430, set = 1, binding = 4) buffer CrowdVisibleCounts { uint counts[]; } counters;
+layout(set = 1, binding = 5) uniform sampler2D hizDepth;
+
+layout(push_constant) uniform CrowdPrepareParams
+{
+    uint instanceCount;
+    uint boneCount;
+    uint shadowCascadeCount;
+    int hizMipCount;
+    float hizSampleBias;
+    uint lodCount;
+    vec2 lodMinDistances;
+} pc;
+
+#include "../Common/VegetationCulling.glsl"
+
+shared bool needsPalette;
+
+mat4 samplePalette(uvec4 frames, vec3 weights, uint bone)
+{
+    uvec4 offset = frames * pc.boneCount + bone;
+    mat4 idle = baked.frames[offset.x] * (1.0 - weights.x) + baked.frames[offset.y] * weights.x;
+    mat4 walk = baked.frames[offset.z] * (1.0 - weights.y) + baked.frames[offset.w] * weights.y;
+    return idle * (1.0 - weights.z) + walk * weights.z;
+}
+
+void addVisible(uint view, uint lod, uint agent)
+{
+    uint bucket = view * pc.lodCount + lod;
+    uint index = atomicAdd(counters.counts[bucket], 1u);
+    visible.indices[bucket * pc.instanceCount + index] = agent;
+    needsPalette = true;
+}
+
+void main()
+{
+    uint agent = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex;
+    CrowdInstance instance = instances[agent];
+    if (instance.weights.w == 0.0)
+        return;
+    if (lane == 0u)
+    {
+        needsPalette = false;
+        vec3 center = instance.sphere.xyz;
+        float radius = instance.sphere.w;
+        float distanceMeters = distance(cameraPosition.xyz, instance.model[3].xyz);
+        uint lod = 0u;
+        for (uint level = 1u; level < pc.lodCount; ++level)
+            if (distanceMeters >= pc.lodMinDistances[level - 1u])
+                lod = level;
+        if (sphereIntersectsClipFrustum(UnjitteredVPMatrix, center, radius))
+        {
+            vec3 displacement = center - instance.previousSphere.xyz;
+            float sweptRadius = max(radius, instance.previousSphere.w) + 0.5 * length(displacement);
+            if (pc.hizMipCount <= 0 ||
+                !conservativePreviousFrameHiZOccluded(center - displacement * 0.5, sweptRadius))
+                addVisible(0u, lod, agent);
+        }
+        for (uint cascade = 0u; cascade < pc.shadowCascadeCount; ++cascade)
+            if (sphereIntersectsClipFrustum(uDirectionLight.shadowMatrix[cascade], center, radius))
+                addVisible(cascade + 1u, lod, agent);
+    }
+    barrier();
+    if (needsPalette)
+        for (uint bone = lane; bone < pc.boneCount; bone += gl_WorkGroupSize.x)
+        {
+            uint outputIndex = agent * pc.boneCount + bone;
+            palettes.bones[outputIndex].current = samplePalette(instance.frames, instance.weights.xyz, bone);
+            palettes.bones[outputIndex].previous = samplePalette(
+                instance.previousFrames, instance.previousWeights.xyz, bone);
+        }
+}

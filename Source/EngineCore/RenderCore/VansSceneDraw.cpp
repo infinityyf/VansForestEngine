@@ -1,4 +1,5 @@
 #include "VansScene.h"
+#include "Decal/VansTerrainRvtDecals.h"
 #include "VansShaderManager.h"
 
 #include "VansMainCameraVisibility.h"
@@ -19,6 +20,7 @@
 #include "../RuntimeCore/VansFramePhase.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <utility>
@@ -26,6 +28,59 @@
 
 namespace
 {
+
+    enum class RawCaptureClass : std::uint8_t { Other, Glass, Hair, Particle, Mixed };
+
+    RawCaptureClass ClassifyRawCaptureProgram(const VansGraphics::VansGraphicsShader* shader)
+    {
+        if (!shader) return RawCaptureClass::Other;
+        const auto& name = shader->m_AssetName;
+        if (name == "TransmissionGlassCapture" || name == "AssetsvilleGlassTwoSidedCapture")
+            return RawCaptureClass::Glass;
+        if (name == "HairCapture" || name == "HairQueryCapture" || name == "HairQueryCaptureSky")
+            return RawCaptureClass::Hair;
+        return RawCaptureClass::Other;
+    }
+
+    std::uint8_t RawCaptureProfileClassIndex(std::uint8_t kind)
+    {
+        return kind <= static_cast<std::uint8_t>(RawCaptureClass::Mixed) ?
+            kind : static_cast<std::uint8_t>(RawCaptureClass::Other);
+    }
+
+    struct RawCaptureRunTiming
+    {
+        VkCommandBuffer command = VK_NULL_HANDLE;
+        const std::vector<std::uint8_t>* batchClasses = nullptr;
+        std::uint32_t plannedRuns = 0, observedRuns = 0;
+        std::uint8_t lastClass = 255u;
+        std::optional<Vans::VansGpuScopeQuery> scope;
+
+        void BeforeDraw(std::uint8_t kind)
+        {
+            kind = RawCaptureProfileClassIndex(kind);
+            if (kind == lastClass) return;
+            lastClass = kind;
+            ++observedRuns;
+            if (observedRuns > 4u) return; // The fourth bounded tail remains open.
+            scope.reset();
+            static constexpr const char* names[4][5] = {
+                {"RawCapture.Run0.Other", "RawCapture.Run0.Glass", "RawCapture.Run0.Hair", "RawCapture.Run0.Particle", "RawCapture.Run0.Mixed"},
+                {"RawCapture.Run1.Other", "RawCapture.Run1.Glass", "RawCapture.Run1.Hair", "RawCapture.Run1.Particle", "RawCapture.Run1.Mixed"},
+                {"RawCapture.Run2.Other", "RawCapture.Run2.Glass", "RawCapture.Run2.Hair", "RawCapture.Run2.Particle", "RawCapture.Run2.Mixed"},
+                {"RawCapture.Run3.Other", "RawCapture.Run3.Glass", "RawCapture.Run3.Hair", "RawCapture.Run3.Particle", "RawCapture.Run3.Mixed"}
+            };
+            const char* name = observedRuns == 4u && plannedRuns > 4u ?
+                "RawCapture.Run3.TailMixed" : names[observedRuns - 1u][kind];
+            scope.emplace(static_cast<void*>(command), name);
+        }
+
+        static void BeforeBatch(void* context, std::size_t index)
+        {
+            auto& timing = *static_cast<RawCaptureRunTiming*>(context);
+            timing.BeforeDraw(timing.batchClasses->at(index));
+        }
+    };
     bool CaptureParticleTriangleCount(const VansGraphics::VansParticleDrawItem& item,
         std::uint32_t& count, std::string& error)
     {
@@ -95,14 +150,13 @@ void VansGraphics::VansScene::PrepareShadowSortCaches(std::uint64_t sceneEpoch)
     m_ShadowSortCacheEpoch = sceneEpoch;
 }
 
-VansGraphics::VansCascadeShadowDrawPlan
-VansGraphics::VansScene::BuildCascadeShadowDrawPlan()
+void VansGraphics::VansScene::BuildCascadeShadowDrawPlan(VansCascadeShadowDrawPlan& plan)
 {
     VANS_PROFILE_SCOPE("Shadow::SelectCascadeCandidates", Vans::ProfileCategory::RenderPrepare);
-    VansCascadeShadowDrawPlan plan;
+    plan.Clear();
     const auto* vkDevice = dynamic_cast<const VansVKDevice*>(m_GraphicsDevice);
     if (vkDevice == nullptr)
-        return plan;
+        return;
 
     m_DirectionalShadowCasterStability.ResetForScene(vkDevice->GetCurrentRenderSceneSnapshot().sceneEpoch);
     const auto epoch=vkDevice->GetCurrentRenderSceneSnapshot().sceneEpoch;
@@ -121,12 +175,15 @@ VansGraphics::VansScene::BuildCascadeShadowDrawPlan()
         if (caster && !caster->dynamic && caster->hasBounds && transform && mesh && material &&
             shader && shader->m_AssetName=="Shadow" &&
             !mesh->m_HasAnimation && !mesh->m_HasNodeTransformAnimation && !node->m_ClothRenderBinding &&
-            !node->BuildVertexFeatureMask() && m_DirectionalShadowCasterStability.ObserveSettled(proxy,transform->modelMatrix))
+            !node->BuildVertexFeatureMask())
         {
-            plan.worldStatic.push_back(candidate);plan.worldInput.Include(caster->bounds.aabb);
-            const auto identity=MakeRenderProxyStableId(proxy),geometry=mesh->GetGeometryContentRevision();
-            plan.worldInput.Observe(&identity,sizeof(identity));plan.worldInput.Observe(&geometry,sizeof(geometry));
-            plan.worldInput.Observe(&transform->modelMatrix,sizeof(glm::mat4));
+            if (const auto pose=m_DirectionalShadowCasterStability.ObserveSettled(proxy,transform->modelMatrix))
+            {
+                plan.worldStatic.push_back(candidate);plan.worldInput.Include(caster->bounds.aabb);
+                const auto identity=MakeRenderProxyStableId(proxy),geometry=mesh->GetGeometryContentRevision();
+                plan.worldInput.Observe(&identity,sizeof(identity));plan.worldInput.Observe(&geometry,sizeof(geometry));
+                plan.worldInput.Observe(&*pose,sizeof(*pose));
+            }
         }
         const auto cascadeMask = caster ? caster->directionalCascadeMask : VansRenderShadowCasterInput::AllDirectionalCascades;
         for (std::size_t cascade = 0; cascade < plan.cascades.size(); ++cascade)
@@ -153,7 +210,6 @@ VansGraphics::VansScene::BuildCascadeShadowDrawPlan()
             plan.worldInput.Include({{-half,terrain->GetHeightOffset(),-half},{half,terrain->GetHeightOffset()+terrain->GetMaxHeight(),half}});
         }
     }
-    return plan;
 }
 
 void VansGraphics::VansScene::DrawShadowNodes(const VansCascadeShadowDrawPlan& plan)
@@ -209,10 +265,12 @@ bool VansGraphics::VansScene::BuildShadowDrawSubmission(
         {
             // Only sources already built successfully in this frozen frame can
             // bypass repeated admission. Dedicated Hair sources never take it.
-            if (order<m_OpaqueRenderNodes.size() && m_CascadePacketFrameReuse.CanReuse(order,node))
+            const auto* reusable = order < m_OpaqueRenderNodes.size()
+                ? m_CascadePacketFrameReuse.FindReusable(order, node)
+                : nullptr;
+            if (reusable)
             {
-                packetWriter.Append([&](VansDrawPacket& packet)
-                { return m_CascadePacketFrameReuse.TryReuse(order,node,globalStateData.cascadeIndex,packet); });
+                packetWriter.AppendReused(*reusable,globalStateData.cascadeIndex);
                 return;
             }
             if (!IsRenderNodeEnabledForCurrentFrame(node)) return;
@@ -273,7 +331,7 @@ bool VansGraphics::VansScene::BuildCascadeShadowReuseInput(const VansDrawSubmiss
     auto* device=static_cast<VansVKDevice*>(m_GraphicsDevice);
     const auto& snapshot=device->GetCurrentRenderSceneSnapshot();
     input.key.casters.clear();input.staticIndices=0;input.isStatic.assign(submission.packets.size(),0);
-    if (cascade<0 || cascade>=4 || snapshot.light.directionalLights.empty()) return false;
+    if (cascade<0 || cascade>=LIGHT_CASCADE_COUNT || snapshot.light.directionalLights.empty()) return false;
     input.key.sceneEpoch=snapshot.sceneEpoch;
     input.key.viewProjection=snapshot.light.directionalLights[0].m_ShadowMatrix[cascade];
     for (int c=0;c<4;++c) for (int r=0;r<4;++r)
@@ -416,12 +474,9 @@ void VansGraphics::VansScene::DrawPunctualShadowJob(
         const auto appendCaster = [&](VansRenderNode* node, std::uint64_t order)
         {
             // Other views in this atlas use the same frozen inputs and draw state.
-            if (m_PunctualPacketFrameReuse.CanReuse(order, node))
+            if (const auto* reusable = m_PunctualPacketFrameReuse.FindReusable(order, node))
             {
-                packetWriter.Append([&](VansDrawPacket& packet)
-                {
-                    return m_PunctualPacketFrameReuse.TryReuse(order, node, shaderViewIndex, packet);
-                });
+                packetWriter.AppendReused(*reusable,shaderViewIndex);
                 return;
             }
             if (!IsRenderNodeEnabledForCurrentFrame(node) || node->m_Material == nullptr)
@@ -489,7 +544,7 @@ void VansGraphics::VansScene::DrawOpaqueNodes(VansVKCommandBuffer& cmd, GlobalSt
 
 bool VansGraphics::VansScene::BuildOpaqueDrawSubmission(
     GlobalStateData globalStateData,
-    VansDrawSubmissionList& submission)
+    VansDrawSubmissionList& submission, bool gpuVisibility)
 {
     VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
 
@@ -512,7 +567,7 @@ bool VansGraphics::VansScene::BuildOpaqueDrawSubmission(
             {
                 continue;
             }
-            if (!ShouldDrawMainCameraNode(node))
+            if (!gpuVisibility && !ShouldDrawMainCameraNode(node))
             {
                 continue;
             }
@@ -523,15 +578,33 @@ bool VansGraphics::VansScene::BuildOpaqueDrawSubmission(
                 : 0.0f;
             packetWriter.Append([&](VansDrawPacket& packet)
             {
-                return node->BuildPrimaryDrawPacket(
+                if(!node->BuildPrimaryDrawPacket(
                     vkDevice->GetLogicDevice(), globalStateData, VansPass::GBUFFER,
-                    static_cast<int>(node->m_GroundWeatherEffects), 0, nodeIndex, depth, packet);
+                    static_cast<int>(node->m_GroundWeatherEffects), 0, nodeIndex, depth, packet))return false;
+                packet.mainCameraProxy=FindMainRenderProxyHandle(node);
+                return true;
             });
         }
     }
 
+    if(gpuVisibility)
+    {
+        // Keep exactly the original state/depth/source ordering, but freeze all
+        // enabled instances before applying retired GPU visibility. No arena alias.
+        VansDrawSubmission::SortPackets(VansDrawSortPolicy::StateThenFrontToBack,submission);
+        VansDrawSubmission::BuildBatches(submission);
+        return true;
+    }
     const bool finalized = FinalizeDrawSubmission(VansDrawSortPolicy::StateThenFrontToBack, submission);
     return finalized;
+}
+
+void VansGraphics::VansScene::ObserveOpaqueDrawVisibility()
+{
+    // Preserve existing public debug counters, without using CPU visibility to
+    // admit GPU-driven packets. The existing async owner still serves other paths.
+    for(auto* node:m_OpaqueRenderNodes)
+        if(IsRenderNodeEnabledForCurrentFrame(node))(void)ShouldDrawMainCameraNode(node);
 }
 
 void VansGraphics::VansScene::DrawTerrainNode(bool shadowPass)
@@ -706,8 +779,8 @@ void VansGraphics::VansScene::RecordVegetationCompute(VansVKCommandBuffer& cmd)
 		}
 		if (hasTreeCull)
 		{
-			const bool shadowViewValid =
-				!device->GetCurrentRenderSceneSnapshot().light.directionalLights.empty();
+            const auto& lights = device->GetCurrentRenderSceneSnapshot().light.directionalLights;
+            const auto* shadowLight = lights.empty() ? nullptr : &lights.front();
 			VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -715,7 +788,7 @@ void VansGraphics::VansScene::RecordVegetationCompute(VansVKCommandBuffer& cmd)
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { barrier });
 			for (auto& item : work)
 				if (item.treeCullReady)
-					item.system->DispatchTreeCull(cmd, shadowViewValid, frameSlot,static_cast<float>(timing.renderDeltaSeconds));
+					item.system->DispatchTreeCull(cmd, shadowLight, frameSlot,static_cast<float>(timing.renderDeltaSeconds));
 			barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 			barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
 				(sameQueue ? VK_ACCESS_SHADER_READ_BIT : 0u);
@@ -751,6 +824,14 @@ void VansGraphics::VansScene::DrawTransParentNodes()
     VansVKCommandBuffer& cmd = vkDevice->GetCommandBuffer();
     GlobalStateData globalStateData = vkDevice->GetGlobalRenderStateData();
     const glm::mat4 viewMatrix = vkDevice->GetCurrentRenderViewSnapshot().view;
+    const bool glassOverflow = vkDevice->GetCurrentRenderSceneSnapshot().features.usesUnifiedTransparency;
+    const auto* glassProgram = glassOverflow ? VansShaderManager::Get().FindGraphicsShader("TransmissionGlass") : nullptr;
+    const auto* captureProgram = glassOverflow ? VansShaderManager::Get().FindGraphicsShader("TransmissionGlassCapture") : nullptr;
+    const auto usesProgram = [](const VansGraphicsShader* shader, const VansGraphicsShader* reference)
+    {
+        return shader && reference && (shader == reference ||
+            (shader->GetShaderBinaryHash() != 0u && shader->GetShaderBinaryHash() == reference->GetShaderBinaryHash()));
+    };
 
     struct TransparentItem
     {
@@ -763,12 +844,16 @@ void VansGraphics::VansScene::DrawTransParentNodes()
     for (auto* node : m_TransParentRenderNodes)
     {
         if (!IsRenderNodeEnabledForCurrentFrame(node) || !ShouldDrawMainCameraNode(node)) continue;
+        if (glassOverflow &&
+            (!node->m_Material || !usesProgram(node->m_Material->GetPassShader(VansPass::TRANSPARENCY_CAPTURE), captureProgram) ||
+             !usesProgram(node->m_Material->GetPassShader(VansPass::FORWARD_TRANSPARENT), glassProgram))) continue;
         const auto* transform = FindRenderNodeTransformForCurrentFrame(node);
         const glm::vec3 center = transform ? glm::vec3(transform->position) : glm::vec3(0);
         sorted.push_back({node,nullptr,-(viewMatrix*glm::vec4(center,1)).z});
     }
-    for (const auto& particle : m_ParticleRenderSystem.DrawItems())
-        sorted.push_back({nullptr,&particle,-(viewMatrix*glm::vec4(particle.center,1)).z});
+    if (!glassOverflow)
+        for (const auto& particle : m_ParticleRenderSystem.DrawItems())
+            sorted.push_back({nullptr,&particle,-(viewMatrix*glm::vec4(particle.center,1)).z});
     std::stable_sort(sorted.begin(),sorted.end(),[](const auto& a,const auto& b) { return a.depth > b.depth; });
 
     VansDrawSubmissionList submission;
@@ -794,7 +879,7 @@ void VansGraphics::VansScene::DrawTransParentNodes()
         VansDrawPacket packet;
         if (node->BuildPrimaryDrawPacket(
             vkDevice->GetLogicDevice(), globalStateData, VansPass::FORWARD_TRANSPARENT,
-            0, 0, stableOrder++, 0.0f, packet))
+            static_cast<int>(glassOverflow), 0, stableOrder++, 0.0f, packet))
         {
             submission.packets.push_back(std::move(packet));
         }
@@ -836,6 +921,16 @@ std::string VansGraphics::VansScene::DescribeTransparencyCaptureInput(const Vans
     return description.str();
 }
 
+bool VansGraphics::VansScene::IsRawCaptureDrawProfilingEnabled()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("FORESTENGINE_PROFILE_RAW_CAPTURE_RUNS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled && Vans::VansGpuProfiler::Get().IsFrameCaptureActive();
+}
+
 bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData globalState, const VansTransparencyCaptureWorkload& preflight,
     VansTransparencyCaptureSubmission& submission, std::string& error)
 {
@@ -845,6 +940,8 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
     VansTransparencyCaptureSubmission candidate;
     // 覆盖、主视图可见性和粒子输入已从当前渲染帧准备完成，录制只读取这份证明。
     candidate.workload = preflight;
+    candidate.rawProfileClassesAvailable = IsRawCaptureDrawProfilingEnabled();
+    std::vector<std::uint8_t> packetProfileClasses;
     std::uint64_t nextToken = 0;
     std::uint64_t stableOrder = 0;
     for (const auto* nodes : {&m_TransParentRenderNodes, &m_HairRenderNodes})
@@ -887,6 +984,9 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
             error = "Cannot build transparency capture draw for node '" + node->m_NodeName + "'";
             return false;
         }
+        if (candidate.rawProfileClassesAvailable)
+            packetProfileClasses.push_back(static_cast<std::uint8_t>(
+                ClassifyRawCaptureProgram(node->m_Material->GetPassShader(capturePass))));
         candidate.meshes.packets.push_back(std::move(packet));
         nextToken += triangles;
     }
@@ -923,9 +1023,16 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
         if (!batch.instanceCount || batch.instanceCount>candidate.meshes.packets.size()-packetIndex)
         { error="Transparency batch instance range is invalid";return false; }
         VansTransparencyCaptureWindow combined{};
+        std::uint8_t profileClass = 255u;
         for (std::uint32_t instance=0u;instance<batch.instanceCount;++instance)
         {
             const auto& packet=candidate.meshes.packets[packetIndex++];
+            if (candidate.rawProfileClassesAvailable)
+            {
+                const auto kind = packetProfileClasses.at(packet.stableOrder);
+                if (profileClass == 255u) profileClass = kind;
+                else if (profileClass != kind) profileClass = static_cast<std::uint8_t>(RawCaptureClass::Mixed);
+            }
             const auto bounds=candidate.workload.PrimitiveCoverage(
                 static_cast<std::uint32_t>(packet.instanceData.passUser0),packet.geometry.indexCount/3u);
             if (!bounds) { error="Mesh capture identity has no current coverage proof";return false; }
@@ -940,6 +1047,8 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
             }
         }
         candidate.meshBatchCoverage.push_back(combined);
+        if (candidate.rawProfileClassesAvailable)
+            candidate.meshBatchProfileClasses.push_back(profileClass);
     }
     if (packetIndex!=candidate.meshes.packets.size())
     { error="Transparency batch coverage omitted submitted instances";return false; }
@@ -949,7 +1058,7 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
 
 bool VansGraphics::VansScene::RecordTransparencyCaptureSubmission(VansVKCommandBuffer& command, GlobalStateData& globalState,
     const VansTransparencyCaptureSubmission& submission, const VansTransparencyCaptureWindow& region,
-    bool requiresLocalRadiance, std::string& error)
+    bool requiresLocalRadiance, std::string& error, bool profileRawDraws)
 {
     if (requiresLocalRadiance && !submission.localRadianceComplete)
     { error="A frozen surface producer cannot provide the local radiance required by this frame's queries";return false; }
@@ -958,17 +1067,45 @@ bool VansGraphics::VansScene::RecordTransparencyCaptureSubmission(VansVKCommandB
     const auto overlaps=[&](const VansTransparencyCaptureWindow& bounds)
     { return bounds.width && bounds.height && bounds.x<region.x+region.width && region.x<bounds.x+bounds.width &&
         bounds.y<region.y+region.height && region.y<bounds.y+bounds.height; };
+    RawCaptureRunTiming timing;
+    VansDrawBatchObserver observer;
+    profileRawDraws = profileRawDraws && submission.HasRawProfileClasses();
+    if (profileRawDraws)
+    {
+        timing.command = command.GetVKCommandBuffer();
+        timing.batchClasses = &submission.meshBatchProfileClasses;
+        std::uint8_t last = 255u;
+        const auto planDraw = [&](std::uint8_t kind)
+        {
+            kind = RawCaptureProfileClassIndex(kind);
+            if (last != kind) { ++timing.plannedRuns; last = kind; }
+        };
+        for (std::size_t index=0u;index<submission.meshes.batches.size();++index)
+            if (overlaps(submission.meshBatchCoverage[index]) &&
+                VansDrawSubmission::IsBatchRecordable(submission.meshes, submission.meshes.batches[index]))
+                planDraw(submission.meshBatchProfileClasses[index]);
+        for (const auto& draw : submission.particles)
+            if (overlaps(draw.coverage))
+                planDraw(static_cast<std::uint8_t>(RawCaptureClass::Particle));
+        observer = {&timing, &RawCaptureRunTiming::BeforeBatch};
+    }
     for (std::size_t begin=0u;begin<submission.meshes.batches.size();)
     {
         while (begin<submission.meshes.batches.size() && !overlaps(submission.meshBatchCoverage[begin])) ++begin;
         auto end=begin;
         while (end<submission.meshes.batches.size() && overlaps(submission.meshBatchCoverage[end])) ++end;
-        if (begin<end) VansDrawSubmission::Record(command,submission.meshes,begin,end);
+        if (begin<end) VansDrawSubmission::Record(command,submission.meshes,begin,end,
+            profileRawDraws ? &observer : nullptr);
         begin=end;
     }
     for (const auto& draw : submission.particles)
-        if (overlaps(draw.coverage) && !draw.item.material->DrawCapture(command, globalState, submission.particleBuffer, draw.item, draw.firstToken))
-        { error = "Cannot record a frozen particle transparency capture draw"; return false; }
+        if (overlaps(draw.coverage))
+        {
+            if (profileRawDraws) timing.BeforeDraw(static_cast<std::uint8_t>(RawCaptureClass::Particle));
+            if (!draw.item.material->DrawCapture(command, globalState, submission.particleBuffer, draw.item, draw.firstToken))
+            { error = "Cannot record a frozen particle transparency capture draw"; return false; }
+        }
+    timing.scope.reset();
     return true;
 }
 
@@ -1054,7 +1191,7 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         {
             const auto& deformation=node->m_VertexDeformationState;
             skinningBounds=deformation.gpuBinding->CaptureRasterSkinningBounds(device->GetFrameResourceSlot(),
-                deformation.submeshIndex,mesh->GetMeshVertexCount());
+                node->GetDrawSkinStream(mesh),mesh->GetMeshVertexCount());
         }
         // Unknown/custom deformation still retains full-view coverage. Skinning
         // consumes the exact uploaded slot and weight support, never bind-pose bounds.
@@ -1244,41 +1381,27 @@ bool VansGraphics::VansScene::BuildDecalDrawSubmission(
     if (vkDevice == nullptr)
         return false;
 
+    const auto& materials = vkDevice->GetCurrentRenderSceneSnapshot().materials;
     for (size_t nodeIndex = 0; nodeIndex < m_DecalRenderNodes.size(); ++nodeIndex)
     {
         auto& node = m_DecalRenderNodes[nodeIndex];
+        if (m_TerrainRvtOwnsProjectedSplines && (node->m_UsesRoadDecalPass || node->m_UsesSplineDecalPass))
+            continue;
         if (!IsRenderNodeEnabledForCurrentFrame(node)) continue;
         if (!ShouldDrawMainCameraNode(node)) continue;
+        const auto group = static_cast<std::uint64_t>(VansDecalSortPriority(*node,materials)+32768);
         VansDrawPacket packet;
         if (node->BuildPrimaryDrawPacket(
             vkDevice->GetLogicDevice(), globalStateData,
             node->m_UsesRoadDecalPass ? VansPass::ROAD_DECAL_MODIFIER :
                 node->m_UsesSplineDecalPass ? VansPass::SPLINE_DECAL_MODIFIER : VansPass::DECAL_MODIFIER,
-            0, 0, nodeIndex, 0.0f, packet))
+            0, group, nodeIndex, 0.0f, packet))
         {
             submission.packets.push_back(std::move(packet));
         }
     }
 
-    const auto& payloadBytes = vkDevice->GetCurrentRenderSceneSnapshot().materials.custom.bytes;
-    auto priority = [&](const VansDrawPacket& packet) -> int {
-        const auto* node = m_DecalRenderNodes[packet.stableOrder];
-        if (node->m_DecalSortPriority) return *node->m_DecalSortPriority;
-        // 道路使用 PBR payload，不能把同索引的普通贴花 custom payload 当成排序参数。
-        if (node->m_UsesRoadDecalPass) return 0;
-        const size_t offset = static_cast<size_t>(packet.instanceData.materialIndex) * sizeof(VansCustomMaterialPayload);
-        VansCustomMaterialPayload payload;
-        if (offset <= payloadBytes.size() && sizeof(payload) <= payloadBytes.size() - offset)
-        {
-            std::memcpy(&payload, payloadBytes.data() + offset, sizeof(payload));
-            if (std::isfinite(payload.values[2].x))
-                return static_cast<int>(std::round(std::clamp(payload.values[2].x, -32768.0f, 32767.0f)));
-        }
-        return 0;
-    };
     // 不同层级不能合成同一个实例批次，否则混合顺序失去逐层保证。
-    for (auto& packet : submission.packets)
-        packet.orderGroup = static_cast<std::uint64_t>(priority(packet) + 32768);
     std::sort(submission.packets.begin(), submission.packets.end(),
         [](const VansDrawPacket& lhs, const VansDrawPacket& rhs) {
             return lhs.orderGroup != rhs.orderGroup ? lhs.orderGroup < rhs.orderGroup : lhs.stableOrder < rhs.stableOrder;
@@ -1297,6 +1420,38 @@ void VansGraphics::VansScene::DeferredShading()
     GlobalStateData globalStateData = vkDevice->GetGlobalRenderStateData();
 
     m_DeferredNode->Draw(cmd, globalStateData);
+}
+
+std::vector<VansGraphics::VansRenderNode*> VansGraphics::VansScene::CollectReflectionBakeMeshes(
+    const VansVKDevice& device) const
+{
+    std::vector<VansRenderNode*> result;
+    result.reserve(m_OpaqueRenderNodes.size());
+    for (auto* node : m_OpaqueRenderNodes)
+    {
+        if (!node || !node->IsEnabled() || !node->m_Mesh || !node->m_Material || node->m_ClothRenderBinding ||
+            node->m_AnimationEnabled || node->m_HasSkeletonBone || node->m_Mesh->m_HasAnimation ||
+            node->m_Mesh->m_HasNodeTransformAnimation)
+            continue;
+        const auto proxy = FindMainRenderProxyHandle(node);
+        const auto* caster = device.FindCurrentShadowCaster(proxy);
+        if (caster && caster->dynamic) continue;
+        if (device.FindCurrentRenderTransform(proxy)) result.push_back(node);
+    }
+    return result;
+}
+
+VansGraphics::VansTerrain* VansGraphics::VansScene::GetReflectionBakeTerrain() const
+{
+    return IsRenderNodeEnabledForCurrentFrame(m_TerrainRenderNode)
+        ? static_cast<VansTerrainRenderNode*>(m_TerrainRenderNode)->GetTerrain()
+        : nullptr;
+}
+
+VansGraphics::VansVegetationCollection* VansGraphics::VansScene::GetReflectionBakeVegetation() const
+{
+    return IsRenderNodeEnabledForCurrentFrame(m_VegetationRenderNode)
+        ? m_VegetationCollection.get() : nullptr;
 }
 
 void VansGraphics::VansScene::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,

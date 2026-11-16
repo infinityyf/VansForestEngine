@@ -158,7 +158,25 @@ struct VansSceneVolumetricCloudSettingsConfig
 	VansSceneCloudShadowSettingsConfig shadow;
 };
 
-struct VansSceneSkyLightingSettingsConfig { float intensity = 1.0f; };
+struct VansSceneSkyCaptureSettingsConfig
+{
+    std::array<double, 3> referencePosition{0.0, 2.0, 0.0};
+    uint32_t resolution = 128;
+    uint32_t mipCount = 8;
+    uint32_t specularSamples = 64;
+    uint32_t diffuseResolution = 32;
+    uint32_t diffuseSamples = 64;
+    std::array<float, 3> groundRadianceLimit{0.035f, 0.028f, 0.020f};
+};
+
+struct VansSceneSkyLightingSettingsConfig
+{
+    bool enabled = true;
+    float intensity = 1.0f;
+    VansSceneSkyCaptureSettingsConfig capture;
+};
+
+enum class VansSkyLightingRebuildState : std::uint8_t { Ready, Queued, Capturing, Failed };
 
 struct VansSceneEnvironmentSettingsConfig
 {
@@ -264,12 +282,19 @@ struct VansSceneGIAmbientSkyCacheConfig
 
 struct VansSceneGISettingsConfig
 {
+	std::optional<std::string> mode;
+	std::optional<float> fixedWorldMinProbeSpacing;
+	std::optional<uint32_t> fixedWorldLevelCount, fixedWorldResidentPoolMiB;
+    std::optional<VansSceneGITraceSettingsConfig> fixedWorldTrace;
+    std::optional<float> fixedWorldNormalBias;
+    std::optional<float> fixedWorldSkyTraceMaxDistance;
 	VansSceneGIWorldConfig world;
 	VansSceneGIProbePlacementConfig placement;
 	VansSceneGIAmbientSkyCacheConfig ambientSkyCache;
 	std::vector<VansSceneGIRegionSettingsConfig> regions;
 	std::optional<float> maxIndirectRadiance;
 	std::optional<float> maxProbeRadiance;
+	std::optional<float> screenProbeHardwareTraceDistance;
 	std::optional<float> distanceSharpness;
 	std::optional<bool> showProbeGizmos;
 	std::optional<bool> showProbeVolume;

@@ -71,14 +71,15 @@ layout(set = 1, binding = 22, std430) readonly buffer DeferredGIProbeStateBuffer
 {
     GIProbeState states[];
 } giProbeStates[GI_MAX_REGION_COUNT];
-GIProbeState LoadDeferredGIProbeState(uint regionIndex, uint probeLinearIndex)
-{
-    return giProbeStates[nonuniformEXT(regionIndex)].states[probeLinearIndex];
-}
-#define GI_LOAD_PROBE_STATE(regionIndex, probeLinearIndex) LoadDeferredGIProbeState(regionIndex, probeLinearIndex)
 #define GI_LAYOUT_SET 1
 #define GI_LAYOUT_BINDING 33
 #include "../GI/GIProbeLayoutData.glsl"
+GIProbeState LoadDeferredGIProbeState(uint regionIndex, uint address)
+{
+    if(address==GI_INVALID_ADDRESS)return GIProbeState(vec4(0),vec4(0),uvec4(0));
+    return giProbeStates[nonuniformEXT(regionIndex)].states[address];
+}
+#define GI_LOAD_PROBE_STATE_AT_ADDRESS(regionIndex, probeLinearIndex) LoadDeferredGIProbeState(regionIndex, probeLinearIndex)
 #define GI_RECEIVER_BINDING 34
 #include "../GI/GIReceiverVisibilityRead.glsl"
 #include "../GI/GIProbeCommon.glsl"

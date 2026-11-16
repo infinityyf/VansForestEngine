@@ -41,6 +41,7 @@ struct VansScenePhysicsNodeConfig
 
 struct VansSceneCharacterControllerConfig
 {
+	std::optional<bool> enabled;
 	std::optional<float> radius;
 	std::optional<float> height;
 	std::optional<float> slopeLimit;

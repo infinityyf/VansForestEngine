@@ -18,7 +18,14 @@ namespace VansGraphics
     };
     static_assert(sizeof(VansSSGIHistoryParameters) == 64);
 
-    // 历史身份与光照响应由同一原生 owner 管理；仅渲染线程在提交边界推进。
+    struct alignas(16) VansSSGIHistoryFrameInput
+    {
+        VansSSGIHistoryParameters frame;
+        glm::uvec4 control{0u};
+    };
+    static_assert(sizeof(VansSSGIHistoryFrameInput) == 80);
+
+    // CPU 持有接受槽和新照明事件；持续时间、作用域和历史权重在 GPU 推进。
     class VansSSGIHistory
     {
     public:
@@ -30,46 +37,48 @@ namespace VansGraphics
         void NotifyLighting(const VansGILightingChanges& changes, float gatherReach)
         {
             if (!changes.Any()) return;
-            m_ResponseFrames = 2u;
-            m_NewResponseWeight = glm::max(m_NewResponseWeight,glm::clamp(changes.changeAmount,0.125f,1.0f));
+            m_Weight = glm::max(m_Weight,glm::clamp(changes.changeAmount,0.125f,1.0f));
             if (changes.global)
             {
-                m_Response.global = true;
-                m_Response.local.reset();
+                m_Pending.global = true;
+                m_Pending.local.reset();
             }
-            else if (!m_Response.global)
+            else if (!m_Pending.global)
             {
                 const glm::vec3 extent(gatherReach);
                 const VansGILightingBounds added{changes.local->minimum - extent, changes.local->maximum + extent};
-                if (!m_Response.local) m_Response.local = added;
+                if (!m_Pending.local) m_Pending.local = added;
                 else
                 {
-                    m_Response.local->minimum = glm::min(m_Response.local->minimum, added.minimum);
-                    m_Response.local->maximum = glm::max(m_Response.local->maximum, added.maximum);
+                    m_Pending.local->minimum = glm::min(m_Pending.local->minimum, added.minimum);
+                    m_Pending.local->maximum = glm::max(m_Pending.local->maximum, added.maximum);
                 }
             }
         }
 
-        void SetProbeLightingPending(bool pending) { m_ProbeLightingPending = pending; }
+        void SetProbeLightingInput(bool pending) { m_NewProbeLightingInput = pending; }
 
-        VansSSGIHistoryParameters PrepareFrame(uint32_t width, uint32_t height, glm::vec2 jitterDelta)
+        VansSSGIHistoryFrameInput PrepareFrame(uint32_t width, uint32_t height, glm::vec2 jitterDelta,
+            uint32_t acceptedProbeSlot = 0u)
         {
             if (m_Recorded) throw std::logic_error("SSGI history reused before resolving its recorded frame");
             m_Recorded = true;
-            VansSSGIHistoryParameters result;
+            VansSSGIHistoryFrameInput input;
+            auto& result = input.frame;
             const float w = float(width ? width : 1u), h = float(height ? height : 1u);
             result.screenSize = glm::vec4(w, h, 1.0f / w, 1.0f / h);
             result.frameParams = glm::vec4(m_HistoryValid ? 1.0f : 0.0f, jitterDelta,
-                m_Response.global ? 1.0f : m_Response.local ? 2.0f : 0.0f);
-            if (m_Response.local)
+                m_Pending.global ? 1.0f : m_Pending.local ? 2.0f : 0.0f);
+            if (m_Pending.local)
             {
-                result.lightingMinimum = glm::vec4(m_Response.local->minimum, 0.0f);
-                result.lightingMaximum = glm::vec4(m_Response.local->maximum, 0.0f);
+                result.lightingMinimum = glm::vec4(m_Pending.local->minimum, 0.0f);
+                result.lightingMaximum = glm::vec4(m_Pending.local->maximum, 0.0f);
             }
-            if (m_Response.Any())
-                result.lightingMinimum.w = glm::max(0.125f,glm::max(m_NewResponseWeight,m_PreviousResponseWeight));
+            result.lightingMinimum.w = m_Weight;
             result.lightingMaximum.w=float(4u+m_SamplingPhase);
-            return result;
+            input.control = glm::uvec4(m_NewProbeLightingInput ? 1u : 0u, m_ResponseReady ? 1u : 0u,
+                acceptedProbeSlot, 0u);
+            return input;
         }
 
         void ResolveRecordedFrame(bool submitted, bool sceneGraphExecuted = false)
@@ -89,20 +98,17 @@ namespace VansGraphics
             m_Recorded = false;
             m_WriteIndex ^= 1u;
             m_SamplingPhase = (m_SamplingPhase + 1u) & 3u;
-            // 出射辐射延迟一帧；突变脉冲消费后只保留一帧，不能在 probe 追赶期间持续关闭降噪。
-            m_PreviousResponseWeight = m_NewResponseWeight;
-            m_NewResponseWeight = 0.0f;
+            m_Pending = {};
+            m_Weight = 0.0f;
+            m_ResponseReady = true;
             m_HistoryValid = true;
-            // 等待所有相关 probe 完整发布，再覆盖上一帧出射辐射的一帧延迟。
-            if (m_Response.Any() && m_ProbeLightingPending) m_ResponseFrames = 2u;
-            else if (m_ResponseFrames) --m_ResponseFrames;
-            if (!m_ResponseFrames) m_Response = {};
         }
 
     private:
-        uint32_t m_WriteIndex = 0u, m_ResponseFrames = 0u, m_SamplingPhase = 0u;
-        bool m_HistoryValid = false, m_Recorded = false, m_ProbeLightingPending = false;
-        float m_NewResponseWeight = 0.0f, m_PreviousResponseWeight = 0.0f;
-        VansGILightingChanges m_Response;
+        uint32_t m_WriteIndex = 0u, m_SamplingPhase = 0u;
+        bool m_HistoryValid = false, m_Recorded = false, m_ResponseReady = false;
+        bool m_NewProbeLightingInput = false;
+        float m_Weight = 0.0f;
+        VansGILightingChanges m_Pending;
     };
 }

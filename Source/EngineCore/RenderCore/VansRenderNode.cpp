@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 using namespace VansGraphics;
 
@@ -170,22 +171,59 @@ bool VansGraphics::VansRenderNode::EnsureAnimationDescriptorSets()
 	return true;
 }
 
+VansMesh* VansGraphics::VansRenderNode::ResolveDrawLod(std::uint32_t level) const
+{
+	if (level==0 || level>m_DrawLodMeshes.size()) return m_Mesh;
+	auto* mesh=m_DrawLodMeshes[level-1];
+	if (!mesh || mesh==m_Mesh || m_ClothRenderBinding) return m_Mesh;
+	const auto& deformation=m_VertexDeformationState;
+	if (deformation.HasValidSkeletalSkinningResources())
+	{
+		if (BuildVertexFeatureMask()!=VANS_VERTEX_FEATURE_SKELETAL_SKINNING ||
+			deformation.gpuBinding->FindLodSkinStream(mesh)==UINT32_MAX) return m_Mesh;
+	}
+	else if (!mesh->GetLodSkin().vertices.empty()) return m_Mesh;
+	return mesh;
+}
+
+std::uint32_t VansGraphics::VansRenderNode::GetDrawSkinStream(const VansMesh* mesh) const
+{
+	const auto& deformation=m_VertexDeformationState;
+	return mesh!=m_Mesh && deformation.gpuBinding ? deformation.gpuBinding->FindLodSkinStream(mesh)
+		: deformation.submeshIndex;
+}
+
+void VansGraphics::VansRenderNode::SetDrawMesh(VansMesh* mesh)
+{
+	if (GetDrawMesh()==mesh) return;
+	m_DrawMesh=mesh==m_Mesh?nullptr:mesh;
+	if (HasValidSkeletalSkinningResources()) MarkAnimationDescriptorDirty();
+}
+
 void VansGraphics::VansRenderNode::UpdateAnimationDescriptorSetForSlot(std::uint32_t slot)
 {
 	if (slot >= modelBufferDescriptorSets.size() || !HasValidSkeletalSkinningResources())
 		return;
 	auto* descriptors = VansVKDescriptorManager::GetInstance();
 	const VkDescriptorSet set = modelBufferDescriptorSets[slot];
+	const auto stream=GetDrawSkinStream(GetDrawMesh());
+	const auto* ids=m_VertexDeformationState.boneIDBuffer;
+	const auto* weights=m_VertexDeformationState.boneWeightBuffer;
+	if (stream!=UINT32_MAX && stream!=m_VertexDeformationState.submeshIndex)
+	{
+		ids=&m_VertexDeformationState.gpuBinding->GetBoneIdBuffer(stream);
+		weights=&m_VertexDeformationState.gpuBinding->GetBoneWeightBuffer(stream);
+	}
 	descriptors->BeginDescriptorUpdate();
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_BONEID_SSBO,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		{{ m_VertexDeformationState.boneIDBuffer->GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
+		{{ ids->GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_BONE_SSBO,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		{{ m_VertexDeformationState.gpuBinding->GetCurrentPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_BONEWEIGHT_SSBO,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		{{ m_VertexDeformationState.boneWeightBuffer->GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
+		{{ weights->GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_PREVIOUS_BONE_SSBO,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		{{ m_VertexDeformationState.gpuBinding->GetPreviousPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
@@ -1251,21 +1289,46 @@ void VansGraphics::VansVegetationRenderNode::DrawShadow(VansVKCommandBuffer& cmd
     if (!m_VegetationCollection) return;
 	const auto* frameDevice = m_Scene->GetRuntimeResourceDevice();
 	const uint32_t frameSlot = frameDevice ? frameDevice->GetFrameResourceSlot() : 0u;
-    // 植被仅参与最近两级平行光阴影；远级联不遍历或提交任何植被批次。
-	if (global_state.cascadeIndex < 0 ||
-		global_state.cascadeIndex >= static_cast<int>(VansVegetationSystem::ShadowCascadeCount)) return;
+    const int cascade = global_state.cascadeIndex;
+    if (cascade < 0) return;
+    if (cascade < static_cast<int>(VansVegetationSystem::GrassShadowCascadeCount))
     {
-    VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "Vegetation Grass Cascade Shadow");
-    m_VegetationCollection->ForEachViewRelevant([&](VansVegetationSystem& system) {
-			system.DrawGrassCascadeShadow(cmd,global_state,m_UsedDescSetLayouts,m_UsedDescSets,
-			global_state.cascadeIndex);
-    });
+        VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "Vegetation Grass Cascade Shadow");
+        m_VegetationCollection->ForEachViewRelevant([&](VansVegetationSystem& system) {
+            system.DrawGrassCascadeShadow(cmd,global_state,m_UsedDescSetLayouts,m_UsedDescSets,cascade);
+        });
     }
+    constexpr int firstFar = static_cast<int>(VansVegetationSystem::MeshTreeShadowCascadeCount);
+    const VansDirectionalLight* light = nullptr;
+    if (frameDevice && cascade < static_cast<int>(VansVegetationSystem::TreeShadowCascadeCount))
     {
-    VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "Vegetation Tree Cascade Shadow");
-    m_VegetationCollection->ForEach([&](VansVegetationSystem& system) {
-        system.DrawTreeCascadeShadow(cmd,global_state,m_UsedDescSetLayouts,m_UsedDescSets,m_TransfromIndex,frameSlot);
-    });
+        const auto& lights = frameDevice->GetCurrentRenderSceneSnapshot().light.directionalLights;
+        if (!lights.empty()) light = &lights.front();
+    }
+    const bool sharesMeshCasters = light && cascade == firstFar;
+    if (cascade < firstFar || sharesMeshCasters)
+    {
+        const float alphaFootprintScale = sharesMeshCasters
+            ? light->m_CascadeTexelSize[firstFar - 1] / light->m_CascadeTexelSize[firstFar]
+            : 1.0f;
+        std::optional<VansRenderClipFrustum> visibilityFrustum;
+        if (light) visibilityFrustum.emplace(light->m_ShadowMatrix[(std::min)(cascade, firstFar - 1)]);
+        const char* scope = cascade < firstFar ? "Vegetation Tree Cascade Shadow" :
+            "Vegetation Tree Cascade Overlap Shadow";
+        VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), scope);
+        m_VegetationCollection->ForEach([&](VansVegetationSystem& system) {
+            system.DrawTreeCascadeShadow(cmd,global_state,m_UsedDescSetLayouts,m_UsedDescSets,
+                m_TransfromIndex,frameSlot,alphaFootprintScale,visibilityFrustum ? &*visibilityFrustum : nullptr);
+        });
+    }
+    if (light && cascade >= firstFar)
+    {
+        VANS_PROFILE_SCOPE("Vegetation::FarTreeShadow", Vans::ProfileCategory::CommandRecord);
+        const VansRenderClipFrustum frustum(light->m_ShadowMatrix[cascade]);
+        VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "Vegetation Tree Cascade 3 Billboard Shadow");
+        m_VegetationCollection->ForEach([&](VansVegetationSystem& system) {
+            system.DrawFarTreeCascadeShadow(cmd,global_state,m_UsedDescSetLayouts,m_UsedDescSets,frustum,frameSlot);
+        });
     }
 }
 // ── VansDecalRenderNode ────────────────────────────────────────────────────

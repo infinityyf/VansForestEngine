@@ -91,6 +91,16 @@ bool VansTerrainAssetCodec::DecodeDefinition(
 		return false;
 
 	auto& settings = asset.settings;
+	if (const auto* rvt = FindObjectField(root, "runtimeVirtualTexture"))
+	{
+		if (rvt->kind != VansSerializedValue::Kind::Object ||
+			!ReadBool(*rvt, "enabled", settings.rvt.enabled) ||
+			!ReadNumber(*rvt, "texelsPerMeter", settings.rvt.texelsPerMeter))
+		{
+			error = "Terrain runtimeVirtualTexture requires enabled and texelsPerMeter";
+			return false;
+		}
+	}
 	if (!ReadNumber(root, "terrainSize", settings.terrainSize) ||
 		!ReadNumber(root, "maxHeight", settings.maxHeight) ||
 		!ReadNumber(root, "heightOffset", settings.heightOffset) ||
@@ -183,6 +193,10 @@ bool VansTerrainAssetCodec::EncodeDefinition(
 		{ "maxHeight", VansSerializedValue::Float(settings.maxHeight) },
 		{ "heightOffset", VansSerializedValue::Float(settings.heightOffset) },
 		{ "ambientOcclusionFloor", VansSerializedValue::Float(settings.ambientOcclusionFloor) },
+		{ "runtimeVirtualTexture", VansSerializedValue::Object({
+			{ "enabled", VansSerializedValue::Bool(settings.rvt.enabled) },
+			{ "texelsPerMeter", VansSerializedValue::Float(settings.rvt.texelsPerMeter) }
+		}) },
 		{ "lod", VansSerializedValue::Object({
 			{ "baseDistance", VansSerializedValue::Float(settings.lodBaseDistance) },
 			{ "rangeRatio", VansSerializedValue::Float(settings.lodRangeRatio) },

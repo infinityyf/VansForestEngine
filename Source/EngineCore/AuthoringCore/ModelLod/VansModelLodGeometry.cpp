@@ -1,14 +1,89 @@
 #include "VansModelLodBuildData.h"
+#include "../../AssetCore/Importers/VansAssimpFileReader.h"
 #include "../../AssetCore/Importers/VansVegetationWindReader.h"
 #include "../../AssetCore/Storage/VansFileStorage.h"
+#include "../../AssetCore/VansAssetMeta.h"
+#include "../../RenderCore/VulkanCore/VansMesh.h"
+#include <glm/gtc/packing.hpp>
 #include <nlohmann/json.hpp>
-#include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 #include <functional>
 
 namespace Vans::ModelLodBuild
 {
+namespace
+{
+bool ReadSkinnedGeometry(const std::filesystem::path& path, float scale, int section,
+    const VansAssetMeta& meta, Part& part, std::string& error)
+{
+    using namespace VansGraphics;
+    VkDevice device=VK_NULL_HANDLE;
+    VkQueue queue=VK_NULL_HANDLE;
+    const bool tangents=meta.ReadBoolSetting("generateTangents",true);
+    VansMesh model;
+    model.LoadMultiMesh(device,queue,nullptr,path.string(),tangents,false,true,scale,
+        ReadSkeletalMeshImportSettings(meta),{},false,false);
+    const auto& skeleton=model.m_AnimImportResult.skeleton;
+    if (skeleton.bones.empty() || model.m_SubMeshes.empty() ||
+        model.m_SubMeshBoneData.size()!=model.m_SubMeshes.size() ||
+        (section>=0 && size_t(section)>=model.m_SubMeshes.size()))
+    {
+        error="Cannot read canonical skeletal model sections.";
+        return false;
+    }
+    part.skin={VansMeshLodSkin::PaletteSignature(skeleton),uint32_t(skeleton.bones.size()),tangents};
+    for (uint32_t i=0;i<model.m_SubMeshes.size();++i)
+    {
+        if (section>=0 && i!=uint32_t(section)) continue;
+        const auto& mesh=*model.m_SubMeshes[i];
+        const auto& positions=mesh.GetMeshRawPositionData();
+        const auto& uv=mesh.GetMeshRawTexCoordData();
+        const auto& packed=mesh.GetPackedImportVertices();
+        const auto& weights=model.m_SubMeshBoneData[i];
+        const auto& indices=mesh.GetMeshTriangleIndex();
+        const auto count=mesh.GetMeshVertexCount();
+        if (positions.size()!=8ull*count || uv.size()!=2ull*count || weights.size()!=count ||
+            indices.empty() || (tangents && packed.size()!=12ull*count))
+        {
+            error="Skeletal model has incomplete canonical geometry or weights.";
+            return false;
+        }
+        const auto firstVertex=uint32_t(part.vertices.size());
+        part.meshes.push_back({firstVertex,count,uint32_t(part.indices.size()),uint32_t(indices.size()),i});
+        for (uint32_t v=0;v<count;++v)
+        {
+            Vertex vertex{};
+            vertex.position={positions[v*8],positions[v*8+1],positions[v*8+2]};
+            vertex.normal={positions[v*8+4],positions[v*8+5],positions[v*8+6]};
+            vertex.uv={uv[v*2],uv[v*2+1]};
+            if (tangents)
+            {
+                const auto* t=packed.data()+v*12+8;
+                const glm::vec3 direction=glm::normalize(glm::vec3(
+                    glm::unpackHalf1x16(t[0]),glm::unpackHalf1x16(t[1]),glm::unpackHalf1x16(t[2])));
+                vertex.tangent={direction,glm::unpackHalf1x16(t[3])};
+            }
+            std::array<std::pair<int,float>,MAX_BONE_INFLUENCE> influences{};
+            for (size_t j=0;j<influences.size();++j)
+            {
+                const auto weight=weights[v].weights[j];
+                influences[j]={weight>0.f?weights[v].boneIDs[j]:0,weight};
+            }
+            std::sort(influences.begin(),influences.end());
+            for (size_t j=0;j<influences.size();++j)
+            {
+                vertex.skin.boneIDs[j]=influences[j].first;
+                vertex.skin.weights[j]=influences[j].second;
+            }
+            part.vertices.push_back(vertex);
+        }
+        for (int index:indices) part.indices.push_back(firstVertex+uint32_t(index));
+    }
+    return true;
+}
+}
+
 bool GeometryExternalBuffers(const std::filesystem::path& path,
     std::vector<std::filesystem::path>& files,std::string& error)
 {
@@ -29,16 +104,28 @@ bool GeometryExternalBuffers(const std::filesystem::path& path,
         return true;
     } catch(const std::exception& exception){error=exception.what();return false;}
 }
-bool ReadGeometry(const std::filesystem::path& path,float scale,int submesh,bool multiMesh,Part& part,std::string& error)
+bool ReadGeometry(const std::filesystem::path& path,float scale,int submesh,bool multiMesh,Part& part,std::string& error,
+    const VansAssetMeta* modelMeta)
 {
     VansVegetationWindData sourceWind;
     if(!ReadVegetationWindGlb(path,sourceWind,error)) return false;
     if(!sourceWind.Empty() && scale!=1.f) {error="Wind LOD sources must use metre units";return false;}
     part.windBones=sourceWind.bones;part.maximumDisplacement=sourceWind.maximumDisplacement;
-    Assimp::Importer importer;
-    const auto* scene=importer.ReadFile(path.string(),aiProcess_Triangulate|aiProcess_FlipUVs|aiProcess_GenSmoothNormals|
+    Vans::VansAssimpFileReader importer;
+    const auto* scene=importer.ReadFile(path,aiProcess_Triangulate|aiProcess_FlipUVs|aiProcess_GenSmoothNormals|
         aiProcess_JoinIdenticalVertices|aiProcess_ImproveCacheLocality|aiProcess_SortByPType|aiProcess_ValidateDataStructure);
     if(!scene || !scene->mRootNode){error=importer.GetErrorString();return false;}
+    if (modelMeta && sourceWind.Empty())
+        for (unsigned i=0;i<scene->mNumMeshes;++i)
+            if (scene->mMeshes[i]->HasBones())
+            {
+                if (!multiMesh)
+                {
+                    error="Skeletal LOD requires a multi-mesh source import.";
+                    return false;
+                }
+                return ReadSkinnedGeometry(path,scale,submesh,*modelMeta,part,error);
+            }
     if(scene->HasAnimations()){error="Model LOD currently requires a static model without animation.";return false;}
     int ordinal=0;bool valid=true;
     std::function<void(const aiNode*,aiMatrix4x4)> visit=[&](const aiNode* node,aiMatrix4x4 parent){

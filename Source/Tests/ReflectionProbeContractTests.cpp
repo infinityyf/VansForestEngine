@@ -157,6 +157,35 @@ bool TestReflectionProbeSpatialIndexContract()
         index.Update(probes);
         Require(index.QueryRange(glm::vec3(-10)).y == 24u, "Dense overlap was silently truncated");
         Compare(probes, index, {glm::vec3(-10), glm::vec3(-6.5f)});
+        const auto complete = index.GetWords();
+        const auto checkResident = [&]
+        {
+            const auto& resident = index.GetResidentWords();
+            Require(resident.size() == complete.size(), "Resident prefixes changed logical cell capacity");
+            for (uint32_t cell = 0; cell < index.GetHeader().dimensionsAndCellCount.w; ++cell)
+            {
+                const uint32_t offset = complete[cell * 2u];
+                const uint32_t count = complete[cell * 2u + 1u];
+                Require(resident[cell * 2u] == offset, "Residency moved a cell offset");
+                uint32_t visible = 0;
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const uint32_t candidate = complete[offset + i];
+                    if (probes[candidate].regionAndFlags.y & 1u)
+                        Require(resident[offset + visible++] == candidate, "Resident candidates changed order");
+                }
+                Require(resident[cell * 2u + 1u] == visible, "Cold probe remained in the GPU prefix");
+            }
+        };
+        for (size_t i = 0; i < probes.size(); ++i) probes[i].regionAndFlags.y = (i % 3 == 0) ? 1u : 0u;
+        Require(index.UpdateResidency(probes), "Initial resident index was not published");
+        checkResident();
+        probes[0].regionAndFlags.y = 0u;
+        probes[1].regionAndFlags.y = 1u;
+        Require(!index.Update(probes) && index.UpdateResidency(probes) && !index.UpdateResidency(probes),
+            "Residency changed geometry or regenerated a stable snapshot");
+        checkResident();
+        Require(index.GetWords() == complete, "Residency overwrote the complete logical index");
 
         // 大场景索引须有有限内存，且粗化索引不能漏掉实际影响。
         probes.push_back(Box(glm::vec3(1e6f), glm::vec3(2)));

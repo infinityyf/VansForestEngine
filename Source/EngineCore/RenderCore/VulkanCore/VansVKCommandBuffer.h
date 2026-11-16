@@ -106,7 +106,8 @@ namespace VansGraphics
 	public :
 		void ClearColor(VansVKImage& image, const VkClearColorValue& value);
 
-		void ClearColorImage(VansVKImage& image, VkImageLayout layout, const VkClearColorValue& value, uint32_t layerCount = 1);
+		void ClearColorImage(VansVKImage& image, VkImageLayout layout, const VkClearColorValue& value,
+			uint32_t layerCount = 1, uint32_t mipCount = 1);
 
 		void ClearMRTColor(const std::vector<VansVKImage>& images, const std::vector<VkClearColorValue>& values);
 

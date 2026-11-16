@@ -161,6 +161,7 @@ bool VansEditorRuntimeHost::StartGraphicsSystem()
 		return false;
 	}
 	m_Device = std::move(device);
+	m_Device->SetTextureStreamingIO(m_Services.ContentIO());
 	::m_GraphicsDevice = m_Device.get();
 
 	m_GuiBackend = std::make_unique<VansGraphicsGUIBackEnd>();
@@ -168,11 +169,12 @@ bool VansEditorRuntimeHost::StartGraphicsSystem()
 	VANS_LOG("[ForestEngine] Vulkan backend initialized");
 
 	m_Scene = std::make_unique<VansScene>();
+	m_Scene->GetReflectionProbeSystem()->SetContentIO(m_Services.ContentIO());
 	::m_Scene = m_Scene.get();
 	m_EditorAPI->BindRuntime(m_Scene.get(), m_Device.get());
 	VANS_LOG("[ForestEngine] Scene system initialized");
 
-	RegisterEngineShaders();
+	RegisterEngineShaders(m_Device->SupportsRayQuery());
 	m_ShadersRegistered = true;
 	if (!VansSceneProjectResourceBuilder::LoadShadersFromRegistry(
 			*m_Scene, Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot(),

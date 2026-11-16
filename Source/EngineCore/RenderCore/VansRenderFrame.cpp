@@ -118,7 +118,7 @@ bool VansGraphics::VansRenderFrameBuilder::SetScene(
 				!scene.particles.empty() || !scene.rectLightVideos.empty() ||
 				scene.materials.prepared ||
 				scene.gi.prepared || scene.postProcess.prepared ||
-				!scene.mainCameraCullInputs.empty() || !scene.shadowCasters.empty() ||
+				!scene.mainCameraCullInputs.empty() || !scene.textureDemand.empty() || !scene.shadowCasters.empty() ||
 				!scene.punctualShadowJobs.empty() || scene.features.Any())) ||
 		(scene.sceneReady &&
 			(!scene.light.IsComplete() || !scene.punctualShadow.IsComplete() ||
@@ -151,7 +151,7 @@ bool VansGraphics::VansRenderFrameBuilder::SetScene(
 		{
 			const auto& matrices = scene.light.directionalLights.front().m_ShadowMatrix;
 			frusta = std::array{VansRenderClipFrustum(matrices[0]), VansRenderClipFrustum(matrices[1]),
-				VansRenderClipFrustum(matrices[2]), VansRenderClipFrustum(matrices[3])};
+				VansRenderClipFrustum(matrices[2])};
 		}
 		for (auto& caster : scene.shadowCasters)
 		{

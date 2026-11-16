@@ -29,6 +29,7 @@
 #include <sl_matrix_helpers.h>
 #endif
 #include "../EngineCore/AssetCore/VansAssetResolver.h"
+#include "../EngineCore/IOCore/VansAsyncIO.h"
 #include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
 #include "../EngineCore/AssetCore/VansDerivedArtifactLayout.h"
 #include "../EngineCore/AssetCore/VansMaterialAuthoringAsset.h"
@@ -37,6 +38,8 @@
 #include "../EngineCore/AssetCore/VansSkinProfile.h"
 #include "../EngineCore/AssetCore/VansSkeletalMeshImportSettings.h"
 #include "../EngineCore/AssetCore/Importers/VansTextureCooker.h"
+#include "../EngineCore/AssetCore/Importers/VansTextureMipSource.h"
+#include "../EngineCore/RenderCore/TextureStreaming/VansTextureStreaming.h"
 #include "../EngineCore/AssetCore/VansTextureResidentMip.h"
 #include "../EngineCore/AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 #include "../EngineCore/AssetCore/Serialization/VansAssetMetaJsonCodec.h"
@@ -121,8 +124,6 @@
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneAssembly.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneResourceArtifactPrewarmer.h"
 #include "../EngineCore/RenderCore/VansTemporalProjection.h"
-#include "../../EngineAssets/Shaders/Common/SSRResolution.h"
-#include "../EngineCore/RenderCore/WaterCore/VansWaterSkyReflectionHistory.h"
 #include "../EngineCore/RenderCore/ShadowCore/VansPunctualShadowManager.h"
 #include "../EngineCore/RenderCore/ShadowCore/VansPunctualShadowFrameState.h"
 #include "../EngineCore/RenderCore/GeometryCore/VansRenderBoundsIndex.h"
@@ -156,6 +157,7 @@
 #include "../EngineCore/SceneCore/VansSceneEntityFactory.h"
 #include "../EngineCore/SceneCore/VansSceneSchema.h"
 #include "../EngineCore/SceneCore/VansSceneRenderSettingsConfigReader.h"
+#include "../EngineCore/SceneCore/VansSceneEnvironmentAuthoring.h"
 #include "../EngineCore/SceneCore/VansSceneRainAuthoring.h"
 #include "../EngineCore/SceneCore/VansSceneDocumentLoader.h"
 #include "../EngineCore/SceneCore/Storage/VansSceneFileStorage.h"
@@ -914,6 +916,33 @@ bool TestProfilerStableCaptureContract()
         && report.at("samples").at(0).at("gpuQueueSpansUs").at("compute").at("firstUs") == 0.0
         && report.at("samples").at(0).at("gpuQueueSpansUs").at("compute").at("lastUs") == 1500.0,
         "cross-frame timestamp wrap and scope envelope accounting")) return false;
+    {
+        Capture::Settings routeSettings;
+        routeSettings.windowFrames=2;routeSettings.stableWindows=2;routeSettings.measurementFrames=2;
+        routeSettings.minimumWindowSeconds=0;routeSettings.minimumMeasurementSeconds=60;routeSettings.requireStableMeasurement=false;
+        Capture route;
+        route.Start(routeSettings,1000);frame->frameIndex=1000;
+        const auto observeRoute=[&](double seconds,double cpu)
+        {
+            frame->mainWorkUs=cpu;frame->gpuDurationUs=cpu*.8;
+            route.Observe(*frame,seconds);++frame->frameIndex;
+        };
+        for(int i=0;i<4;++i)observeRoute(i,10000);
+        if(!check(route.GetPhase()==Capture::Phase::Measuring,"route settles before measuring"))return false;
+        for(int i=4;i<64;++i)observeRoute(i,i%3==0?60000:10000);
+        if(!check(route.GetPhase()==Capture::Phase::Measuring && route.GetSamples().size()==60,
+            "route cannot finish before the full elapsed duration"))return false;
+        observeRoute(64,60000);
+        if(!check(route.GetPhase()==Capture::Phase::Complete && route.GetSamples().size()==61 &&
+            route.GetRestartCount()==0 && route.GetSamples().back().cpuUs==60000,
+            "route preserves timing spikes rather than filtering nonstationary work"))return false;
+        route.Start(routeSettings,2000);frame->frameIndex=2000;
+        for(int i=0;i<6;++i)observeRoute(i,10000);
+        ++frame->frameIndex;observeRoute(6,10000);
+        if(!check(route.GetPhase()==Capture::Phase::Settling && route.GetDiscardedMeasurementSamples()==2 &&
+            route.GetMissingFrames()==1,"route still rejects a discontinuous frame stream"))return false;
+        std::cout<<"Profiler route contract PASS: stable settling, full duration, unfiltered spikes and discontinuity accounting\n";
+    }
     std::cout << "Profiler stability contract PASS: warmup spikes, batch rejection, missing/duplicate frames, wall duration, GPU scopes and percentiles\n";
 #endif
     return true;
@@ -1463,7 +1492,6 @@ bool TestRenderFramePacketContract()
 	for (auto& matrix : directionalLight.m_ShadowMatrix)
 		matrix = glm::mat4(1.0f);
 	directionalLight.m_ShadowMatrix[1][3].x = 4.0f;
-	directionalLight.m_ShadowMatrix[3][3].y = -4.0f;
 	scene.light.directionalLights.emplace_back(directionalLight);
 	scene.materials.prepared = true;
 	scene.materials.pbr.elementStride = sizeof(VansBasePBRParam);
@@ -2961,6 +2989,27 @@ bool TestAssetPolicies()
     if (!Expect(indexedTexture->artifactPath.empty(), "Authoring scan unexpectedly resolved a texture artifact"))
         return false;
 
+    const auto probeSource = assetsRoot / "FingerprintProbe.obj";
+    std::ofstream(probeSource) << "# first\n";
+    if (!Expect(database.Scan(Vans::VansAssetOperationPolicy::Authoring(), true).errors.empty(),
+        "Could not publish the project fingerprint cache"))
+        return false;
+    const auto originalProbe = database.Find(probeSource);
+    if (!Expect(originalProbe && originalProbe->sourceFingerprint,
+        "Fingerprint scan did not retain a validated source fingerprint"))
+        return false;
+    const auto originalTime = fs::last_write_time(probeSource);
+    std::ofstream(probeSource) << "# other\n";
+    fs::last_write_time(probeSource, originalTime);
+    Vans::VansAssetDatabase warmDatabase(assetsRoot, artifactRoot);
+    if (!Expect(warmDatabase.Scan(Vans::VansAssetOperationPolicy::ReadOnly(), true).errors.empty(),
+        "Warm fingerprint scan failed"))
+        return false;
+    const auto changedProbe = warmDatabase.Find(probeSource);
+    if (!Expect(changedProbe && changedProbe->sourceHash != originalProbe->sourceHash,
+        "Same-size source edit with a restored mtime reused a stale fingerprint"))
+        return false;
+
     const Vans::VansTextureArtifactEnsureResult firstEnsure =
         database.EnsureTextureArtifact(indexedTexture->guid);
     if (!Expect(firstEnsure.status == Vans::VansTextureArtifactEnsureStatus::Cooked,
@@ -2981,6 +3030,67 @@ bool TestAssetPolicies()
         "Second editor texture cache ensure did not reuse the current artifact"))
         return false;
 
+    Vans::VansDirectoryMount cookedMount;
+    Vans::VansReadFileLease firstFile;
+    const auto cookedEntry = firstEnsure.artifactPath.lexically_relative(artifactRoot);
+    Vans::VansCookedTextureData firstCooked;
+    std::string textureError;
+    if (!Expect(!Vans::VansMountDirectory(artifactRoot, cookedMount) &&
+        !cookedMount.OpenRead(cookedEntry, firstFile) &&
+        Vans::VansTextureCooker::LoadArtifact(firstFile, firstEnsure.artifactPath, firstCooked, textureError),
+        "Could not hold and decode the mounted .vtex before replacement"))
+        return false;
+
+    // 固定字节合同独立于读写 codec，防止两端一起改变磁盘布局而测试仍通过。
+    const std::uint8_t expectedPrefix[] = {
+        'V', 'A', 'N', 'S', 'T', 'E', 'X', 0,
+        1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
+    };
+    std::uint8_t prefix[sizeof(expectedPrefix)]{};
+    if (!Expect(!Vans::VansReadAt(firstFile, 0, prefix, sizeof(prefix)) &&
+        std::memcmp(prefix, expectedPrefix, sizeof(prefix)) == 0 &&
+        firstFile.Size() == 88 + 24 + 16, "Cooked BC3 texture changed its on-disk layout"))
+        return false;
+
+    Vans::VansContentLocator cookedLocator;
+    if (!Expect(!cookedMount.Locate(cookedEntry, cookedLocator),
+        "Could not locate the texture mip source"))
+        return false;
+    Vans::VansAsyncIO reader;
+    const auto channel = reader.CreateChannel();
+    Vans::VansTextureMipSource source(reader, channel, cookedLocator, firstEnsure.artifactPath);
+    using MipState = Vans::VansTextureMipSource::State;
+    const auto waitForMipState = [&](MipState state, MipState backpressureAt)
+    {
+        bool injectedBackpressure = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (source.GetState() != state && source.GetState() != MipState::Failed &&
+            std::chrono::steady_clock::now() < deadline)
+        {
+            source.Advance(Vans::VansIOPriority::Normal);
+            for (auto& completion : reader.PollCompletions(channel, 1))
+            {
+                if (!injectedBackpressure && source.GetState() == backpressureAt && !completion.error)
+                {
+                    completion.error = {Vans::VansIOErrorCode::WouldBlock};
+                    completion.file = {};
+                    completion.buffer = {};
+                    completion.bytesRead = 0;
+                    injectedBackpressure = true;
+                }
+                source.Accept(completion);
+            }
+            if (source.GetState() != state)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return injectedBackpressure && source.GetState() == state;
+    };
+    const bool asyncMetadataReady = waitForMipState(MipState::Ready, MipState::Opening);
+    const std::string metadataError = "Async texture source could not decode the mounted .vtex metadata: " + source.Error();
+    if (!Expect(asyncMetadataReady && source.Header().format == firstCooked.format &&
+        source.Mips().size() == firstCooked.mips.size(), metadataError.c_str()))
+        return false;
+
     if (!Expect(writeProbeTexture(128), "Could not update the texture cache policy probe"))
         return false;
     std::error_code timestampError;
@@ -2994,6 +3104,330 @@ bool TestAssetPolicies()
     if (!Expect(staleEnsure.status == Vans::VansTextureArtifactEnsureStatus::Cooked &&
         staleEnsure.artifactPath == firstEnsure.artifactPath,
         "Editor texture cache ensure did not rebuild the stale artifact"))
+        return false;
+
+    Vans::VansCookedTextureData previousCooked, rebuiltCooked;
+    Vans::VansReadFileLease rebuiltFile;
+    if (!Expect(Vans::VansTextureCooker::LoadArtifact(firstFile, firstEnsure.artifactPath, previousCooked, textureError) &&
+        !cookedMount.OpenRead(cookedEntry, rebuiltFile) &&
+        Vans::VansTextureCooker::LoadArtifact(rebuiltFile, staleEnsure.artifactPath, rebuiltCooked, textureError) &&
+        previousCooked.data == firstCooked.data && rebuiltCooked.data != firstCooked.data,
+        "Staged .vtex replacement did not preserve old reader identity and publish new bytes"))
+        return false;
+
+    Vans::VansTextureMipSlice slice;
+    const auto payloadSize = previousCooked.data.size();
+    if (!Expect(!source.RequestMipSlice(0, 1, payloadSize, slice) &&
+        !source.RequestMipSlice(0, 0, payloadSize - 1, slice) &&
+        source.RequestMipSlice(0, 0, payloadSize, slice) &&
+        waitForMipState(MipState::PayloadReady, MipState::ReadingPayload),
+        "Async texture source did not validate and read the old mip range"))
+        return false;
+    const auto payload = source.TakePayload();
+    if (!Expect(payload && payload.Size() == payloadSize && slice.width == 1 && slice.height == 1 &&
+        std::memcmp(payload.Data(), previousCooked.data.data(), payloadSize) == 0,
+        "Async texture source mixed the published artifact with an already open snapshot"))
+        return false;
+
+    const Vans::VansCookedTextureMip oddMip{9, 5, 0, 96};
+    const auto checkSlice = [&](std::uint64_t offset, std::size_t budget,
+        std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height, std::size_t bytes)
+    {
+        Vans::VansTextureMipSlice part;
+        return Vans::VansTextureArtifact::PlanMipSlice(Vans::VansCookedTextureFormat::BC3,
+            oddMip, offset, budget, part) && part.x == x && part.y == y &&
+            part.width == width && part.height == height && part.bytes == bytes;
+    };
+    if (!Expect(checkSlice(0, 32, 0, 0, 8, 4, 32) &&
+        checkSlice(32, 32, 8, 0, 1, 4, 16) && checkSlice(48, 64, 0, 4, 9, 1, 48),
+        "BC3 slice planning must handle a row wider than the budget and preserve edge extents"))
+        return false;
+
+    using StreamResult = VansGraphics::VansTextureStreamResult;
+    const fs::path streamArtifact = artifactRoot / "MipStreamingContract.vtex";
+    Vans::VansTextureArtifact::Header streamHeader;
+    streamHeader.format = Vans::VansCookedTextureFormat::R8;
+    streamHeader.width = streamHeader.height = 8;
+    const std::vector<Vans::VansCookedTextureMip> streamMips{
+        {8, 8, 0, 64}, {4, 4, 64, 16}, {2, 2, 80, 4}, {1, 1, 84, 1}
+    };
+    streamHeader.mipCount = static_cast<std::uint32_t>(streamMips.size());
+    streamHeader.tableOffset = Vans::VansTextureArtifact::HeaderBytes;
+    streamHeader.dataOffset = streamHeader.tableOffset + streamMips.size() * Vans::VansTextureArtifact::MipEntryBytes;
+    streamHeader.dataSize = 85;
+    std::string streamBytes;
+    Vans::VansTextureArtifact::AppendMetadata(streamBytes, streamHeader, streamMips);
+    for (std::size_t level = 0; level < streamMips.size(); ++level)
+        streamBytes.append(static_cast<std::size_t>(streamMips[level].size), static_cast<char>(17 * (level + 1)));
+
+    namespace TextureArtifact = Vans::VansTextureArtifact;
+    using CookedFormat = Vans::VansCookedTextureFormat;
+    TextureArtifact::Header decodedHeader;
+    if (!Expect(TextureArtifact::DecodeHeader(nullptr, 0, 0, decodedHeader) &&
+        TextureArtifact::DecodeHeader(streamBytes.data(), TextureArtifact::HeaderBytes - 1,
+            streamBytes.size(), decodedHeader) &&
+        TextureArtifact::DecodeHeader(streamBytes.data(), TextureArtifact::HeaderBytes,
+            streamBytes.size() - 1, decodedHeader), "Empty or truncated texture artifact was accepted"))
+        return false;
+
+    auto invalidHeader = streamHeader;
+    const auto rejectHeader = [&](std::uint64_t fileSize)
+    {
+        std::string metadata;
+        TextureArtifact::AppendMetadata(metadata, invalidHeader, streamMips);
+        return TextureArtifact::DecodeHeader(metadata.data(), TextureArtifact::HeaderBytes, fileSize, decodedHeader);
+    };
+    invalidHeader.format = CookedFormat::Unknown;
+    if (!Expect(rejectHeader(streamBytes.size()), "Unknown cooked texture format was accepted"))
+        return false;
+    invalidHeader = streamHeader;
+    invalidHeader.dataOffset = invalidHeader.tableOffset;
+    if (!Expect(rejectHeader(streamBytes.size()), "Overlapping cooked texture table and payload were accepted"))
+        return false;
+    invalidHeader = streamHeader;
+    invalidHeader.dataOffset = UINT64_MAX - 1;
+    if (!Expect(rejectHeader(UINT64_MAX), "Cooked texture payload range wrapped past the file end"))
+        return false;
+
+    struct NpotLayout
+    {
+        CookedFormat format;
+        std::uint64_t offsets[4];
+        std::uint64_t sizes[4];
+    };
+    const NpotLayout layouts[] = {
+        {CookedFormat::BC3,   {0, 96, 112, 128}, {96, 16, 16, 16}},
+        {CookedFormat::R8,    {0, 48, 56, 60},   {45, 8, 2, 1}},
+        {CookedFormat::RG8,   {0, 92, 108, 112}, {90, 16, 4, 2}},
+        {CookedFormat::RGBA8, {0, 180, 212, 220}, {180, 32, 8, 4}},
+    };
+    for (const auto& layout : layouts)
+    {
+        auto header = streamHeader;
+        header.format = layout.format;
+        header.width = 9;
+        header.height = 5;
+        header.dataSize = layout.offsets[3] + layout.sizes[3];
+        std::vector<Vans::VansCookedTextureMip> mips{
+            {9, 5, layout.offsets[0], layout.sizes[0]}, {4, 2, layout.offsets[1], layout.sizes[1]},
+            {2, 1, layout.offsets[2], layout.sizes[2]}, {1, 1, layout.offsets[3], layout.sizes[3]}
+        };
+        std::string metadata;
+        TextureArtifact::AppendMetadata(metadata, header, mips);
+        std::vector<Vans::VansCookedTextureMip> decodedMips;
+        if (!Expect(!TextureArtifact::DecodeHeader(metadata.data(), TextureArtifact::HeaderBytes,
+                header.dataOffset + header.dataSize, decodedHeader) &&
+            !TextureArtifact::DecodeMipTable(decodedHeader, metadata.data() + header.tableOffset,
+                metadata.size() - header.tableOffset, decodedMips) && decodedMips.size() == 4,
+            "Supported NPOT mip layout was rejected"))
+            return false;
+        if (!Expect(TextureArtifact::DecodeMipTable(decodedHeader, metadata.data() + header.tableOffset,
+                metadata.size() - header.tableOffset - 1, decodedMips), "Truncated texture mip table was accepted"))
+            return false;
+        const auto rejectMipTable = [&]
+        {
+            metadata.clear();
+            TextureArtifact::AppendMetadata(metadata, header, mips);
+            return TextureArtifact::DecodeMipTable(decodedHeader, metadata.data() + header.tableOffset,
+                metadata.size() - header.tableOffset, decodedMips);
+        };
+        mips[1].offset = 0;
+        if (!Expect(rejectMipTable(), "Overlapping cooked texture mip ranges were accepted"))
+            return false;
+        mips[1].offset = layout.offsets[1];
+        mips[3].size = UINT64_MAX;
+        if (!Expect(rejectMipTable() && decodedMips.size() == 4 && decodedMips.back().size == layout.sizes[3],
+            "Invalid texture mip range escaped validation or replaced the prior result"))
+            return false;
+    }
+
+    auto streamRecord = *indexedTexture;
+    streamRecord.artifactPath = streamArtifact;
+    streamRecord.artifactFormat = Vans::VansAssetArtifactFormat::Imported;
+    const Vans::VansAssetResolver streamResolver(Vans::VansAssetAccessMode::Editor, { streamRecord }, { cookedMount });
+    const auto streamLocation = streamResolver.LocateCookedTexture(streamRecord.guid.ToString());
+    if (!Expect(streamLocation && streamLocation->artifactPath == streamArtifact && !fs::exists(streamArtifact),
+        "The cooked texture locator must resolve a typed index entry without opening it"))
+        return false;
+    if (!Expect(Vans::VansFileStorage::WriteAtomicBytes(streamArtifact, streamBytes, textureError),
+        "Could not create the multi-mip streaming fixture"))
+        return false;
+
+    struct TestStreamGpu final : VansGraphics::IVansTextureStreamingGpu
+    {
+        struct Image final : VansGraphics::VansTextureStreamImage
+        {
+            Image(int& released, VansGraphics::VansTextureStreamImageDesc desc) : released(released), desc(desc) {}
+            ~Image() override { ++released; }
+            int& released;
+            VansGraphics::VansTextureStreamImageDesc desc;
+        };
+
+        StreamResult Allocate(VansGraphics::VansTextureStreamHandle,
+            const VansGraphics::VansTextureStreamImageDesc& desc,
+            VansGraphics::VansTextureStreamAllocation,
+            std::unique_ptr<VansGraphics::VansTextureStreamImage>& image) override
+        {
+            if (desc.format != Vans::VansCookedTextureFormat::R8 || !desc.mipLevels || desc.mipLevels > 4 ||
+                desc.width != (8u >> (4 - desc.mipLevels)) || desc.height != desc.width)
+                return StreamResult::Failed;
+            image = std::make_unique<Image>(released, desc);
+            return StreamResult::Accepted;
+        }
+
+        StreamResult Record(VansGraphics::VansTextureStreamImage& image,
+            const VansGraphics::VansTextureStreamCopy& copy) override
+        {
+            const auto& desc = static_cast<Image&>(image).desc;
+            if (copy.physicalMip >= desc.mipLevels || !copy.bytes)
+                return StreamResult::Failed;
+            const auto size = desc.width >> copy.physicalMip;
+            const auto& slice = copy.slice;
+            const auto color = static_cast<char>(17 * (5 - desc.mipLevels + copy.physicalMip));
+            if (slice.x + slice.width > size || slice.y + slice.height > size ||
+                copy.firstInMip != (slice.x == 0 && slice.y == 0) ||
+                copy.lastInMip != (slice.x + slice.width == size && slice.y + slice.height == size) ||
+                slice.bytes != slice.width * slice.height || slice.bytes > 16 ||
+                !std::all_of(copy.bytes, copy.bytes + slice.bytes, [color](char pixel) { return pixel == color; }))
+                return StreamResult::Failed;
+            ++recorded;
+            return StreamResult::Accepted;
+        }
+
+        StreamResult Publish(VansGraphics::VansTextureStreamHandle, std::uint32_t logicalTopMip,
+            std::unique_ptr<VansGraphics::VansTextureStreamImage>& image, bool) override
+        {
+            if (logicalTopMip != 4 - static_cast<Image&>(*image).desc.mipLevels)
+                return StreamResult::Failed;
+            ++published;
+            resident = std::move(image);
+            return StreamResult::Accepted;
+        }
+
+        StreamResult PublishFallback(VansGraphics::VansTextureStreamHandle) override
+        {
+            resident.reset();
+            return StreamResult::Accepted;
+        }
+
+        int released = 0, recorded = 0, published = 0;
+        std::unique_ptr<VansGraphics::VansTextureStreamImage> resident;
+    } streamGpu;
+    const auto textureQuota = reader.CreateQuota({2, 2, 1024});
+    VansGraphics::VansTextureStreaming streamer(reader, textureQuota, streamGpu, {1, 16, 2});
+    std::vector<VansGraphics::VansTextureStreamDemand> streamDemand;
+    const auto waitForRecordedCopy = [&](int expectedCount)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (streamGpu.recorded < expectedCount && std::chrono::steady_clock::now() < deadline)
+        {
+            streamer.PrepareFrame(streamDemand);
+            streamer.RecordUploads(1);
+            if (streamGpu.recorded < expectedCount)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return streamGpu.recorded == expectedCount;
+    };
+    const auto streamed = streamer.Register({ streamLocation->locator, streamLocation->artifactPath });
+    if (!Expect(streamed && waitForRecordedCopy(1) && !streamer.PublishedMip(streamed),
+        "A recorded texture copy must not publish before the upload node is submitted"))
+        return false;
+    streamer.ResolveUploads(1, false);
+    streamer.RetireFrameSlot(1);
+    streamer.PrepareFrame();
+    streamer.RecordUploads(1);
+    if (!Expect(streamGpu.recorded == 2 && !streamer.PublishedMip(streamed),
+        "A rejected upload must retry the same bytes without publishing"))
+        return false;
+    streamer.ResolveUploads(1, true);
+    streamer.RetireFrameSlot(0);
+    streamer.PrepareFrame();
+    if (!Expect(!streamer.PublishedMip(streamed) && streamGpu.published == 0,
+        "Retiring a different slot must not publish an in-flight image"))
+        return false;
+    streamer.RetireFrameSlot(1);
+    if (!Expect(waitForRecordedCopy(3) && !streamer.PublishedMip(streamed),
+        "Retiring only the first mip must not publish an incomplete tail"))
+        return false;
+    streamer.ResolveUploads(1, true);
+    streamer.RetireFrameSlot(1);
+    streamer.PrepareFrame();
+    if (!Expect(streamer.PublishedMip(streamed) == 2 && streamGpu.published == 1,
+        "Completed texture upload did not publish at the frame safe point"))
+        return false;
+
+    streamDemand.push_back({streamed, 8});
+    for (int copy = 4; copy <= 10; ++copy)
+    {
+        if (!Expect(waitForRecordedCopy(copy) && streamer.PublishedMip(streamed) == 2,
+            "An upgrade must preserve the published tail until the entire replacement completes"))
+            return false;
+        streamer.ResolveUploads(1, true);
+        streamer.RetireFrameSlot(1);
+        streamer.PrepareFrame(streamDemand);
+    }
+    if (!Expect(streamer.PublishedMip(streamed) == 0 && streamGpu.published == 2 && streamGpu.released == 1,
+        "The full texture did not publish after all budgeted copies completed"))
+        return false;
+
+    const auto removed = streamer.Register({ streamLocation->locator, streamLocation->artifactPath });
+    if (!Expect(removed && waitForRecordedCopy(11), "Texture cancellation fixture did not record a copy"))
+        return false;
+    streamer.ResolveUploads(1, true);
+    streamer.Unregister(removed);
+    streamer.PrepareFrame();
+    if (!Expect(streamGpu.released == 1 && streamGpu.published == 2,
+        "Unregister must retain a submitted candidate through retirement"))
+        return false;
+    streamer.RetireFrameSlot(1);
+    streamer.PrepareFrame();
+    if (!Expect(streamGpu.released == 2 && streamGpu.published == 2,
+        "Cancelled texture candidate must retire without publication"))
+        return false;
+
+    const auto replaceStreamArtifact = [&](const std::string& bytes)
+    {
+        Vans::VansReadFileLease file;
+        return Vans::VansFileStorage::WriteAtomicBytes(streamArtifact, bytes, textureError) &&
+            !cookedMount.OpenRead(streamArtifact.lexically_relative(artifactRoot), file) &&
+            streamer.ReplaceSource(streamed, {streamLocation->locator, streamArtifact}, file.Metadata());
+    };
+    auto malformedStream = streamBytes;
+    malformedStream.front() = '\0';
+    const auto oldImage = streamGpu.resident.get();
+    if (!Expect(replaceStreamArtifact(malformedStream), "Could not install the malformed stream fixture"))
+        return false;
+
+    bool drained = false;
+    const auto repairDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < repairDeadline)
+    {
+        streamer.PrepareFrame(streamDemand);
+        const auto stats = reader.Stats();
+        drained = !stats.queued && !stats.inFlight && !stats.completed;
+        if (drained)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    streamer.PrepareFrame(streamDemand);
+    if (!Expect(drained && streamGpu.resident.get() == oldImage && streamer.PublishedMip(streamed) == 0 &&
+        streamGpu.published == 2, "Malformed stream replacement must retain the published image"))
+        return false;
+
+    streamDemand.front().dimension = 4;
+    if (!Expect(replaceStreamArtifact(streamBytes), "Could not repair the stream fixture"))
+        return false;
+    for (int copy = 12; copy <= 14; ++copy)
+    {
+        if (!Expect(waitForRecordedCopy(copy) && streamGpu.published == 2,
+            "Repair must keep the old image while uploading the new chain"))
+            return false;
+        streamer.ResolveUploads(1, true);
+        streamer.RetireFrameSlot(1);
+        streamer.PrepareFrame(streamDemand);
+    }
+    if (!Expect(streamer.PublishedMip(streamed) == 1 && streamGpu.published == 3,
+        "Repair must use current visibility demand instead of the demand before failure"))
         return false;
 
     Vans::VansAssetDatabase reopenedDatabase(assetsRoot, artifactRoot);
@@ -3363,6 +3797,7 @@ class VansRuntimeFrameTracePort final :
 	void CaptureCameraControlBase(const Vans::VansRuntimeFrameContext&) override { Add("camera-base"); }
 	void UpdateTimelinesCamera(const Vans::VansRuntimeFrameContext&) override { Add("timeline-camera"); }
 	void ResolveCameraControlFrame(const Vans::VansRuntimeFrameContext&) override { Add("camera-resolve"); }
+	void AdvanceCrowd(const Vans::VansRuntimeFrameContext&) override { Add("crowd"); }
 	void UpdatePostScriptControllers(const Vans::VansRuntimeFrameContext&) override { Add("post-extra"); }
 	void UpdateCameraControllers(const Vans::VansRuntimeFrameContext&) override { Add("camera-extra"); }
 
@@ -3383,7 +3818,7 @@ bool TestGameplayFrameOrder()
 
 	const std::vector<std::string> expected{ "camera-begin", "physics", "scripts", "camera-advance", "actions-early", "navigation-prepare", "ai", "navigation", "locomotion", "cct",
 		"timeline-post", "post-extra", "actions-late", "camera", "camera-base", "timeline-camera",
-		"camera-extra", "camera-resolve" };
+		"camera-extra", "camera-resolve", "crowd" };
     if (!Expect(trace == expected, "Gameplay frame callback order changed"))
         return false;
 
@@ -4403,8 +4838,11 @@ bool TestLocalVolumetricFogFieldDependencyContract()
 	{
 		return false;
 	}
+	Vans::VansDirectoryMount packageMount;
+	if (!Expect(!Vans::VansMountDirectory(artifactRoot, packageMount), "Failed to mount cooked Local Fog texture root"))
+		return false;
 	Vans::VansAssetResolver packagedResolver(
-		Vans::VansAssetAccessMode::Package, { *cookedRecord });
+		Vans::VansAssetAccessMode::Package, { *cookedRecord }, { packageMount });
 	const Vans::VansResolvedAsset packagedTexture = packagedResolver.Resolve(
 		textureGuid.ToString(), Vans::VansAssetType::Texture);
 	if (!Expect(packagedTexture.valid && packagedTexture.artifactAvailable &&
@@ -13479,6 +13917,30 @@ bool TestPhysicsCapsuleQueryContract(bool includeRuntimeBinding=false)
     const auto otherId=allocate({0,1,0});VansCharacterControllerNode other;
     if(!Expect(other.Initialize(controllerProperties,otherId,{0,1,0}),"Other controller initialization failed"))return false;
     if(!Expect(VansPhysicsQuery::SweepCapsuleClosest(request,hit)&&hit.transformId==otherId,"Ignoring self also removed other controllers"))return false;
+    {
+        const glm::vec3 start{20, 3, 0}, obstacle{21.25f, 3, 0};
+        VansCharacterControllerNode mover, parked;
+        if (!Expect(mover.Initialize(controllerProperties, allocate(start), start) &&
+            parked.Initialize(controllerProperties, allocate(obstacle), obstacle),
+            "Direct movement CCT pair fixture failed to initialize")) return false;
+        const auto movePastParked = [&]()
+        {
+            std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+            mover.SetPosition(start);
+            mover.QueueMove({2.5f, 0, 0}, .1f);
+            mover.FlushMoveAndSync();
+            return mover.GetPosition().x;
+        };
+        if (!Expect(movePastParked() < obstacle.x, "Enabled controller did not block direct movement")) return false;
+        parked.SetEnabled(false);
+        if (!ExpectNear(movePastParked(), 22.5f, 1.e-4f, "Disabled controller blocked direct movement")) return false;
+        parked.SetEnabled(true);
+        {
+            std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+            parked.SetCollisionEnabled(false);
+        }
+        if (!ExpectNear(movePastParked(), 22.5f, 1.e-4f, "Collision-disabled controller blocked direct movement")) return false;
+    }
     request.filter.includeControllers=false;
     const auto excludedId=allocate({0,1.5f,0});PhysicsNodeProperties excludedProperties=properties;
     excludedProperties.layerName="Excluded";excludedProperties.boxExtents={1,.25f,1};
@@ -22499,8 +22961,9 @@ bool TestMediaDecodeSessionContract()
         return false;
 
     VansMediaDecodeSession session;
+    std::atomic<bool> stopRequested{ false };
     std::string error;
-    if (!Expect(session.OpenVideo(imagePath.string(), error), error.c_str()))
+    if (!Expect(session.OpenVideo(imagePath, error, &stopRequested), error.c_str()))
         return false;
     if (!Expect(session.GetWidth() > 0 && session.GetHeight() > 0,
         "Media decode session did not expose video dimensions"))
@@ -22508,9 +22971,13 @@ bool TestMediaDecodeSessionContract()
 
     std::vector<std::uint8_t> firstPixels;
     double firstTime = 0.0;
-    if (!Expect(session.DecodeVideoFrame(firstPixels, firstTime,
-        VansMediaEndPolicy::DrainDecoder, error) == VansMediaDecodeStatus::FrameReady,
-        error.c_str()))
+    VansMediaDecodeStatus firstStatus = VansMediaDecodeStatus::Failed;
+    std::thread decoder([&] {
+        firstStatus = session.DecodeVideoFrame(firstPixels, firstTime,
+            VansMediaEndPolicy::DrainDecoder, error);
+    });
+    decoder.join();
+    if (!Expect(firstStatus == VansMediaDecodeStatus::FrameReady, error.c_str()))
         return false;
     const std::size_t expectedSize = static_cast<std::size_t>(session.GetWidth()) *
         static_cast<std::size_t>(session.GetHeight()) * 4u;
@@ -22526,8 +22993,14 @@ bool TestMediaDecodeSessionContract()
         VansMediaEndPolicy::DrainDecoder, error) == VansMediaDecodeStatus::FrameReady,
         error.c_str()))
         return false;
-    return Expect(resetPixels == firstPixels && resetTime == firstTime,
-        "Media decode session reset changed the first decoded frame");
+    if (!Expect(resetPixels == firstPixels && resetTime == firstTime,
+        "Media decode session reset changed the first decoded frame"))
+        return false;
+
+    stopRequested.store(true);
+    return Expect(session.DecodeVideoFrame(resetPixels, resetTime,
+        VansMediaEndPolicy::DrainDecoder, error) == VansMediaDecodeStatus::EndOfStream &&
+        error.empty(), "Media cancellation must finish without publishing another frame");
 }
 
 bool TestAudioSourcePoolContract()
@@ -22979,7 +23452,10 @@ bool TestIndexedAssetResolutionContract()
         "Editor resolver did not use the indexed source when cache was absent"))
         return false;
 
-    Vans::VansAssetResolver packageWithoutCache(Vans::VansAssetAccessMode::Package, records);
+    Vans::VansDirectoryMount packageMount;
+    if (!Expect(!Vans::VansMountDirectory(temporary.path, packageMount), "Failed to mount asset resolver fixture"))
+        return false;
+    Vans::VansAssetResolver packageWithoutCache(Vans::VansAssetAccessMode::Package, records, { packageMount });
     if (!Expect(!packageWithoutCache.Resolve(guid.ToString(), Vans::VansAssetType::Model).valid,
         "Package resolver accepted an indexed source without a cache artifact"))
         return false;
@@ -22988,7 +23464,7 @@ bool TestIndexedAssetResolutionContract()
         std::ofstream artifact(artifactPath, std::ios::binary);
         artifact << "cache";
     }
-    Vans::VansAssetResolver package(Vans::VansAssetAccessMode::Package, records);
+    Vans::VansAssetResolver package(Vans::VansAssetAccessMode::Package, records, { packageMount });
     const Vans::VansResolvedAsset packaged = package.Resolve(guid.ToString(), Vans::VansAssetType::Model);
     if (!Expect(packaged.valid && packaged.readPath == artifactPath,
         "Package resolver did not read the indexed cache artifact"))
@@ -23068,7 +23544,23 @@ bool TestPackagedAudioResourcePlanRoundTrip()
     if (!ExpectNear(roundTrip.reverbSend, 0.35f, 0.0001f,
         "Packaged audio reverb send did not round-trip"))
         return false;
-    return Expect(roundTrip.bus == "Music", "Packaged audio bus did not round-trip");
+    if (!Expect(roundTrip.bus == "Music", "Packaged audio bus did not round-trip"))
+        return false;
+
+    auto invalidPlan = plan;
+    invalidPlan.assetIndex[0].artifactPath = "../outside.vmesh";
+    if (!Expect(!Vans::VansPackagedResourcePlanIO::Save(planPath, invalidPlan, temporary.path, error) &&
+        error.find("Invalid packaged asset index entry") != std::string::npos,
+        "Package writer accepted an asset index entry outside the root"))
+        return false;
+    invalidPlan.assetIndex[0].artifactPath = indexedAsset.artifactPath;
+    invalidPlan.assetIndex[1].artifactPath = "Library/Artifacts/Resources/2c86c128/Model.vmesh";
+    if (!Expect(!Vans::VansPackagedResourcePlanIO::Save(planPath, invalidPlan, temporary.path, error) &&
+        error.find("casing conflicts") != std::string::npos,
+        "Package writer accepted two case spellings for one entry"))
+        return false;
+    return Expect(Vans::VansPackagedResourcePlanIO::Load(planPath, temporary.path, loaded, error) &&
+        loaded.contentMount, "Rejected plan save disturbed the previously written mounted plan");
 }
 
 bool TestMediaComponentGuidProjection()
@@ -23794,7 +24286,16 @@ Vans::VansSerializedValue BuildValidEnvironmentSettingsForTest()
 {
 	using Value = Vans::VansSerializedValue;
 	return Value::Object({
-        { "skyLighting", Value::Object({ { "intensity", Value::Float(1.0) } }) },
+        { "skyLighting", Value::Object({
+            { "enabled", Value::Bool(true) }, { "intensity", Value::Float(1.0) },
+            { "capture", Value::Object({
+                { "referencePosition", Value::Array({Value::Float(0.0), Value::Float(2.0), Value::Float(0.0)}) },
+                { "resolution", Value::Int(128) }, { "mipCount", Value::Int(8) },
+                { "specularSamples", Value::Int(64) }, { "diffuseResolution", Value::Int(32) },
+                { "diffuseSamples", Value::Int(64) },
+                { "groundRadianceLimit", Value::Array({Value::Float(0.035), Value::Float(0.028), Value::Float(0.020)}) }
+            }) }
+        }) },
 		{ "planet", Value::Object({
 			{ "centerWorldMeters", Value::Array({ Value::Float(0.0), Value::Float(-6340200.0), Value::Float(0.0) }) },
 			{ "bottomRadiusMeters", Value::Float(6340000.0) },
@@ -23911,6 +24412,47 @@ Vans::VansSerializedValue BuildValidEnvironmentSettingsForTest()
 			}) }
 		}) }
 	});
+}
+
+bool TestSkyCaptureSettingsContract()
+{
+    using Value = Vans::VansSerializedValue;
+    auto environment = BuildValidEnvironmentSettingsForTest();
+    auto read = [](const Value& node, Vans::VansSceneRenderSettingsConfig& result, std::string& error) {
+        return Vans::VansSceneRenderSettingsConfigReader::Read(Value::Object({{"environment", node}}), result, error);
+    };
+    Vans::VansSceneRenderSettingsConfig result;
+    std::string error;
+    if (!Expect(read(environment, result, error), "Valid sky capture settings failed to decode")) return false;
+    auto& sky = result.environment.skyLighting;
+    sky.enabled = false;
+    sky.capture.referencePosition = {495.0, 68.88, 390.0};
+    sky.capture.resolution = 256;
+    sky.capture.mipCount = 9;
+    sky.capture.specularSamples = 128;
+    sky.capture.diffuseResolution = 16;
+    sky.capture.diffuseSamples = 32;
+    sky.capture.groundRadianceLimit = {0.025f, 0.016f, 0.010f};
+    environment = Vans::WriteSceneEnvironmentSettings(result.environment);
+    Vans::VansSceneRenderSettingsConfig loaded;
+    if (!Expect(read(environment, loaded, error), "Authored sky capture settings failed to reload")) return false;
+    const auto& capture = loaded.environment.skyLighting.capture;
+    if (!Expect(!loaded.environment.skyLighting.enabled &&
+        capture.referencePosition == sky.capture.referencePosition &&
+        capture.resolution == 256 && capture.mipCount == 9 && capture.specularSamples == 128 &&
+        capture.diffuseResolution == 16 && capture.diffuseSamples == 32 &&
+        capture.groundRadianceLimit == sky.capture.groundRadianceLimit,
+        "Sky capture settings changed after save/load")) return false;
+
+    auto& captureNode = *Vans::FindObjectField(*Vans::FindObjectField(environment, "skyLighting"), "capture");
+    Vans::SetSerializedObjectField(captureNode, "mipCount", Value::Int(8));
+    if (!Expect(!read(environment, loaded, error), "Sky capture accepted an incomplete specular mip chain")) return false;
+    Vans::SetSerializedObjectField(captureNode, "mipCount", Value::Int(9));
+    Vans::SetSerializedObjectField(captureNode, "referencePosition", Value::Array({
+        Value::Float(0.0), Value::Float(-201.0), Value::Float(0.0)}));
+    if (!Expect(!read(environment, loaded, error), "Sky capture accepted a reference inside the planet")) return false;
+    std::cout << "[SkyCaptureSettings] PASS: roundtrip, full mip chain, above-ground reference\n";
+    return true;
 }
 
 bool TestPostProcessSceneSettingsProjection()
@@ -24085,6 +24627,30 @@ bool TestDualPunctualShadowAtlasOwnership()
 	manager.PrepareFrame(camera, lights, 4);
 	return Expect(manager.GetShadowMetaIndex(duplicatedStableId) == VANS_INVALID_SHADOW_INDEX,
 		"Duplicate stable light IDs were allowed to alias one shadow metadata entry");
+}
+
+bool TestPunctualShadowPayloadCapacity()
+{
+	using namespace VansGraphics;
+	VansLightManager lights;
+	for (uint32_t i = 0; i < VANS_MAX_POINT_LIGHTS; ++i)
+		lights.AddPointLight(VansPointLight{});
+	for (uint32_t i = 0; i < VANS_MAX_SPOT_LIGHTS; ++i)
+		lights.AddSpotLight(VansSpotLight{});
+	for (uint32_t i = 0; i < VANS_MAX_RECT_LIGHTS; ++i)
+		lights.AddRectLight(VansRectLight{});
+
+	VansCascadeCameraData camera;
+	const auto shadowInput = lights.BuildPunctualShadowFrameInput(camera);
+	VansPunctualShadowManager shadows(256, 128, 2);
+	shadows.PrepareFrame(shadowInput.camera, shadowInput.lights, 1);
+
+	std::vector<std::uint8_t> payload;
+	return Expect(shadows.GetGPUShadowData().size() == shadowInput.lights.size() &&
+		VansLightManager::BuildRenderLightBufferPayload(lights.BuildRenderLightFrameData(),
+			shadows.GetGPUShadowData(), shadows.GetGPUShadowViews(), payload) &&
+		payload.size() == VansLightManager::GetLightBufferPayloadSize(),
+		"Supported punctual lights overflowed the shared shadow metadata payload");
 }
 
 bool TestPunctualShadowResolutionAndPendingLifecycle()
@@ -24371,35 +24937,13 @@ bool TestGIProbeUpdateScheduleContract()
 }
 }
 
-bool TestSSRIntermediateResolutionContract()
+bool TestSSRShaderDependencyContract()
 {
-    using namespace VansGraphics;
-    for(const std::uint32_t full:{1u,2u,3u,7u,8u,9u,15u,16u,17u,540u,1080u,1920u,3840u,4095u,32768u})
-    {
-        const auto low=VansSSRTraceExtent(full);
-        std::vector<bool> covered(full,false);
-        if(!Expect(std::uint64_t(low)*VANS_SSR_DOWNSAMPLE_FACTOR>=full &&
-            std::uint64_t(low-1)*VANS_SSR_DOWNSAMPLE_FACTOR<full,"SSR intermediate extent dropped an edge"))return false;
-        for(std::uint32_t phase=0;phase<VANS_SSR_DOWNSAMPLE_FACTOR;++phase)
-            for(std::uint32_t sample=0;sample<low;++sample)
-            {
-                const auto source=VansSSRSourceCoordinate(sample,full,phase);
-                if(!Expect(source<full,"SSR source mapping escaped full-resolution GBuffer"))return false;
-                covered[source]=true;
-            }
-        if(!Expect(std::all_of(covered.begin(),covered.end(),[](bool value){return value;}),
-            "SSR phase cycle omitted full-resolution source pixels"))return false;
-    }
-    if(!Expect(VansSSRTraceExtent(0)==0 && VansSSRSourceCoordinate(0,0,0)==0 &&
-        VansSSRTraceExtent(UINT32_MAX)==UINT32_MAX/VANS_SSR_DOWNSAMPLE_FACTOR+
-            (UINT32_MAX%VANS_SSR_DOWNSAMPLE_FACTOR!=0u ? 1u : 0u),
-        "SSR zero or largest extent overflowed"))return false;
-    // 验证生产依赖收集器，而不只验证 GLSL 编译器；共享头不能留下未解析的 CPU include。
     auto sourceFile = std::filesystem::path(__FILE__);
     if (sourceFile.is_relative()) sourceFile = std::filesystem::absolute(sourceFile);
     const auto shaderRoot = sourceFile.parent_path().parent_path().parent_path() / "EngineAssets/Shaders";
     const Vans::VansShaderCompiler compiler;
-    for (const char* program : {"SSR_CLASSIFY", "SSR_TRACE", "SSR_RESOLVE", "SSR_TEMPORALAA"})
+    for (const char* program : {"SSR_CLASSIFY", "SSR_TRACE", "SSR_TEMPORALAA"})
     {
         Vans::VansShaderCompileRequest request;
         request.programId = program;
@@ -24409,11 +24953,10 @@ bool TestSSRIntermediateResolutionContract()
         if (!Expect(dependencies.unresolvedDependencies.empty(),
             "SSR production dependency scan contains unresolved includes")) return false;
         if (!Expect(std::any_of(dependencies.resolvedDependencies.begin(), dependencies.resolvedDependencies.end(),
-            [](const auto& path) { return path.filename() == "SSRResolution.h"; }),
-            "SSR production dependency scan omitted the shared resolution helper")) return false;
+            [](const auto& path) { return path.filename() == "SSRRay.glsl"; }),
+            "SSR production dependency scan omitted the shared SSR ray and reprojection helper")) return false;
     }
-    std::cout << "SSR_SHADER_DEPENDENCY_CPU_PASS programs=4 unresolved=0\n";
-    std::cout<<"SSR_INTERMEDIATE_LAYOUT_CPU_PASS extents=15 edgeCoverage=all phaseCycle=complete\n";
+    std::cout << "SSR_SHADER_DEPENDENCY_CPU_PASS programs=3 unresolved=0\n";
     return true;
 }
 
@@ -25793,81 +26336,23 @@ bool TestRiverWaveDensityContract()
         "River packet spawn sites were not rebuilt after a field publication");
 }
 
-bool TestWaterSkyReflectionHistoryContract()
-{
-    using VansGraphics::VansWaterSkyReflectionHistory;
-    VansWaterSkyReflectionHistory history;
-    for (std::uint32_t frame = 0; frame < 32; ++frame)
-    {
-        const bool update = history.Prepare(frame % 2, glm::vec3(0));
-        if (!Expect(update == (frame % 8 < 2),
-            "Water sky reflection did not initialize/refresh both frame slots")) return false;
-        history.Resolve(true);
-    }
-    if (!Expect(history.Prepare(0, glm::vec3(0)), "Water reflection missed its age deadline")) return false;
-    history.Resolve(false);
-    if (!Expect(history.Prepare(0, glm::vec3(0)), "Rejected water capture was reused")) return false;
-    history.Resolve(true);
-    if (!Expect(history.Prepare(1, glm::vec3(32, 0, 0)), "Water capture did not follow a large origin change")) return false;
-    history.Resolve(true);
-    // 取消的缓存复用不增加年龄；单槽模式也不依赖 FrameIndex 奇偶相位。
-    VansWaterSkyReflectionHistory single;
-    if (!Expect(single.Prepare(0, glm::vec3(0)), "First water capture was not initialized")) return false;
-    single.Resolve(true);
-    for (int attempt = 0; attempt < 20; ++attempt)
-    {
-        if (!Expect(!single.Prepare(0, glm::vec3(0)), "Unsubmitted water frames advanced cache age")) return false;
-        single.Resolve(false);
-    }
-    for (std::uint32_t frame = 1; frame < 24; ++frame)
-    {
-        if (!Expect(single.Prepare(0, glm::vec3(0)) == (frame % 8 == 0),
-            "Single-slot water capture cadence stalled")) return false;
-        single.Resolve(true);
-    }
-    for (unsigned frame = 0; frame < 8; ++frame) single.Resolve(true);
-    if (!Expect(single.Prepare(0, glm::vec3(0)), "Re-enabled water reused an expired sky capture")) return false;
-    single.Resolve(true);
-    std::cout << "WATER_SKY_HISTORY_CPU_PASS dualSlot=32 singleSlot=24 rejectedReuse=20 originInvalidation=PASS reenable=PASS\n";
-    return true;
-}
-
 bool TestWaterRenderingRefactorContract()
 {
-    if (!TestWaterSkyReflectionHistoryContract()) return false;
 	using namespace Vans;
 	using namespace VansGraphics;
 
     if(!TestRiverWaveDensityContract())return false;
 
-    // 两种队列路径都只允许 Water 生产和消费私有天空；无水场景不得启用它。
     for (bool asynchronous : {false, true})
-    for (bool hasWater : {false, true})
     {
         VansRenderFeatureFrameFlags features{};
-        features.hasWater = hasWater;
+        features.hasWater = true;
         VansRenderFramePlan plan;
         VansRenderPassCatalog::BuildCompatibilityFramePlan(plan, features, 1u, asynchronous);
-        unsigned producers = 0, consumers = 0;
         for (const auto& pass : plan.GetPasses())
-        {
             for (const auto& access : pass.writes)
-                if (access.name == "WaterSkySpecular")
-                {
-                    ++producers;
-                    if (!Expect(pass.name == VansRenderPassNames::WaterPreCompute,
-                        "A non-water pass writes the private sky environment")) return false;
-                }
-            for (const auto& access : pass.reads)
-                if (access.name == "WaterSkySpecular")
-                {
-                    ++consumers;
-                    if (!Expect(pass.name == VansRenderPassNames::WaterCompositePreAtmosphere,
-                        "Private water sky leaked into another renderer consumer")) return false;
-                }
-        }
-        if (!Expect(producers == unsigned(hasWater) && consumers == unsigned(hasWater),
-            "Water sky producer/consumer or no-water gating is incomplete")) return false;
+                if (!Expect(access.name != "WaterSkyRadiance" && access.name != "WaterSkySpecular",
+                    "Frame plan still produces a Water-owned sky")) return false;
     }
 
 	const auto& builtIns = VansBuiltInAssetCatalog::Entries();
@@ -26813,7 +27298,11 @@ bool TestAtmosphereMathAndDataContract()
 		("Current atmosphere schema was rejected: " + error).c_str()))
 		return false;
 	if (!Expect(
+		decodedSettings.environment.skyLighting.enabled &&
 		decodedSettings.environment.skyLighting.intensity == 1.0f &&
+		decodedSettings.environment.skyLighting.capture.resolution == 128 &&
+		decodedSettings.environment.skyLighting.capture.mipCount == 8 &&
+		decodedSettings.environment.skyLighting.capture.referencePosition[1] == 2.0 &&
         decodedSettings.environment.physicalAtmosphere.enabled &&
 		std::abs(decodedSettings.environment.physicalAtmosphere
 			.aerialPerspective.distanceScale - 1.0f) < 1.0e-6f &&
@@ -26833,6 +27322,7 @@ bool TestAtmosphereMathAndDataContract()
         if (!Expect(!Vans::VansSceneRenderSettingsConfigReader::Read(Value::Object({{"environment", invalid}}), decodedSettings, error),
             "Invalid sky source intensity was accepted")) return false;
     }
+
 
 	Value legacyEnvironment = BuildValidEnvironmentSettingsForTest();
 	for (auto& field : legacyEnvironment.objectFields)
@@ -27472,15 +27962,30 @@ bool TestProjectMaterialDependencyClosure()
 		return false;
 
 	Vans::VansSceneData scene;
-	const auto root = Vans::DecodeSerializedValueJson(
-		Vans::VansSceneSchema::SerializeSceneJson(scene));
+	auto sceneJson = Vans::VansSceneSchema::SerializeSceneJson(scene);
+	const auto empty = Vans::VansSceneAssetDependencyBuilder::BuildResourcePlan(
+		database, Vans::DecodeSerializedValueJson(sceneJson),
+		temporary.path / "Scenes" / "Empty.json", {}, repository);
+	if (!Expect(empty.success && empty.resourcePlan.materialGuids.empty() &&
+		empty.resourcePlan.textures.empty(), "Unused project material entered the GPU resource closure"))
+		return false;
+
+	sceneJson["entities"].push_back({
+		{"name", "Material consumer"},
+		{"components", nlohmann::json::array({
+			{{"type", "ModelRenderer"}, {"data", {
+				{"materialOverrides", {{"0", {{"guid", materialGuid}}}}}
+			}}}
+		})}
+	});
+	const auto root = Vans::DecodeSerializedValueJson(sceneJson);
 	const auto result = Vans::VansSceneAssetDependencyBuilder::BuildResourcePlan(
-		database, root, temporary.path / "Scenes" / "Empty.json", {}, repository);
-	if (!Expect(result.success && result.requiredMaterials.count(materialGuid) == 1 &&
+		database, root, temporary.path / "Scenes" / "MaterialConsumer.json", {}, repository);
+	if (!Expect(result.success && result.resourcePlan.materialGuids == std::vector<std::string>{materialGuid} &&
 		result.requiredTextures.count(textureGuid) == 1 &&
 		result.resourcePlan.textures.size() == 1 &&
 		result.resourcePlan.textures.front().assetGuid == textureGuid,
-		"Project-global material texture did not enter the packaged GPU resource closure")) return false;
+		"Referenced material texture did not enter the GPU resource closure")) return false;
 
 	// Exercise the real dependency boundary with freshly published memory metadata.
 	struct ClothImportCase { const char* slot; const char* colorSpace; int channels; bool valid; };
@@ -31687,7 +32192,8 @@ bool TestReflectionProbeGpuContract(const char* scenePath);
 bool TestReflectionProbePagesGpuContract();
 bool TestReflectionProbePublicationGpuContract();
 bool TestReflectionProbeResourcesGpuContract();
-bool TestGIProbeResourcesGpuContract();
+bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly=false);
+bool TestGIDirectionalResourcesGpuContract();
 bool TestGIWorldForestSourceGpuContract(const char* fixturePath, const char* outputPath);
 bool TestVideoUploadGpuContract();
 bool TestGIWorldContract();
@@ -31699,6 +32205,8 @@ bool TestGIProbeLayoutGpuContract();
 bool TestGIProbeSamplingGpuContract();
 bool TestGIReceiverVisibilityGpuContract();
 bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const std::string& configPath);
+bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::string& configPath,
+    const std::string& outputDirectory);
 bool TestClothLightingGpuContract(const char* referenceDirectory,const char* reportPath);
 bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* reportPath);
 bool TestGIProbeFeedbackGpuContract();
@@ -31903,8 +32411,12 @@ bool TestVehicleRoadSupport()
     return supported;
 }
 
+bool RunIOCoreContractTests();
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string(argv[1]) == "--io-core")
+        return RunIOCoreContractTests() ? 0 : 1;
 	if (argc == 2 && std::string(argv[1]) == "--shadow-sort-benchmark")
 		return RunShadowSortCacheBenchmark() ? 0 : 139;
     if (argc == 2 && std::string(argv[1]) == "--transparency")
@@ -31995,11 +32507,15 @@ int main(int argc, char** argv)
 	if (argc == 2 && std::string(argv[1]) == "--ssgi-gpu")
         return TestSSGIGpuContract() ? 0 : 199;
 	if (argc == 2 && std::string(argv[1]) == "--sky-lighting-gpu")
-        return TestSkyLightingGpuContract() ? 0 : 198;
+        return TestSkyCaptureSettingsContract() && TestSkyLightingGpuContract() ? 0 : 198;
 	if (argc == 2 && std::string(argv[1]) == "--gi-world")
 		return TestGIWorldContract() ? 0 : 201;
 	if (argc == 2 && std::string(argv[1]) == "--gi-probe-resources-gpu")
 		return TestGIProbeResourcesGpuContract() ? 0 : 197;
+	if (argc == 2 && std::string(argv[1]) == "--gi-source-overlay-gpu")
+		return TestGIProbeResourcesGpuContract(true) ? 0 : 197;
+    if (argc == 2 && std::string(argv[1]) == "--gi-directional-resources-gpu")
+        return TestGIDirectionalResourcesGpuContract() ? 0 : 197;
 	if (argc == 4 && std::string(argv[1]) == "--gi-forest-source-gpu")
 		return TestGIWorldForestSourceGpuContract(argv[2], argv[3]) ? 0 : 197;
 	if (argc == 2 && std::string(argv[1]) == "--video-upload-gpu")
@@ -32048,6 +32564,8 @@ int main(int argc, char** argv)
         return TestMeshGeometryGpuContract(true, [&](auto& device) { VerifyCascadeShadowReceiverGpu(device); }) ? 0 : 185;
     if (argc == 4 && std::string(argv[1]) == "--gi-receiver-motion-editor")
         return TestGIReceiverMotionEditorContract(argv[2], argv[3]) ? 0 : 194;
+    if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--terrain-rvt-editor")
+        return TestTerrainRvtEditorContract(argv[2], argv[3], argc == 5 ? argv[4] : "") ? 0 : 1;
     if (argc == 5 && (std::string(argv[1]) == "--cloth-editor" || std::string(argv[1]) == "--cloth-play"))
         return TestMeshGeometryGpuContract(true, [&](auto& device) {
             TestClothEditorPlayGpu(device, argv[2], argv[3], argv[4], std::string(argv[1]) == "--cloth-play"); }, 512) ? 0 : 185;
@@ -32164,7 +32682,7 @@ int main(int argc, char** argv)
 			TestRenderSystemSurfaceRecoveryContract() &&
 			TestRenderSystemFrameRetirementContract() &&
 			TestRenderFramePacketContract() &&
-            TestSSRIntermediateResolutionContract() &&
+            TestSSRShaderDependencyContract() &&
 			TestMainCameraVisibilityBackendOwnershipContract() &&
 			TestPunctualShadowBackendOwnershipContract() &&
 			TestRenderWorldContract() &&
@@ -32234,6 +32752,8 @@ int main(int argc, char** argv)
 		return RunNavigationAIContractTests() ? 0 : 148;
 	if (argc == 2 && std::string(argv[1]) == "--navigation-source-capture")
 		return RunNavigationSourceCaptureContractTests() ? 0 : 148;
+	if (argc == 2 && std::string(argv[1]) == "--crowd-contact")
+		return RunCrowdContactContractTests() ? 0 : 148;
 	if (argc == 2 && std::string(argv[1]) == "--animation-project-assets")
 		return TestAnimationProjectAnimatorAssetsCanonicalContract() ? 0 : 137;
 	if (argc == 2 && std::string(argv[1]) == "--current-project-timelines")
@@ -32468,8 +32988,8 @@ int main(int argc, char** argv)
 	if (argc == 2 && std::string(argv[1]) == "--animation-v2-scene")
 		return TestAnimationV2RetargetSceneContract() ? 0 : 115;
 	if (argc == 2 && std::string(argv[1]) == "--point-shadow-atlas-policy")
-		return TestDualPunctualShadowAtlasOwnership() && TestPunctualShadowResolutionAndPendingLifecycle() &&
-			TestPointShadowAtlasUpdatePolicy() ? 0 : 128;
+		return TestPunctualShadowPayloadCapacity() && TestDualPunctualShadowAtlasOwnership() &&
+			TestPunctualShadowResolutionAndPendingLifecycle() && TestPointShadowAtlasUpdatePolicy() ? 0 : 128;
 	if (!TestProjectSettingsExplicitSaveContract())
 		return 155;
 	if (!TestSceneMemoryDependencyPlanContract())
@@ -32767,7 +33287,7 @@ int main(int argc, char** argv)
 		!TestRenderSystemFrameRetirementContract() ||
 		!TestRenderOutcomeLedgerContract() ||
 		!TestRenderFramePacketContract() ||
-        !TestSSRIntermediateResolutionContract() ||
+        !TestSSRShaderDependencyContract() ||
 		!TestMainCameraVisibilityBackendOwnershipContract() ||
 		!TestPunctualShadowBackendOwnershipContract() ||
 		!TestRenderWorldContract() ||
@@ -32809,7 +33329,7 @@ int main(int argc, char** argv)
 		return 20;
 	if (!TestPostProcessSceneSettingsProjection())
 		return 21;
-	if (!TestDualPunctualShadowAtlasOwnership())
+	if (!TestPunctualShadowPayloadCapacity() || !TestDualPunctualShadowAtlasOwnership())
 		return 22;
 	if (!TestPunctualShadowResolutionAndPendingLifecycle())
 		return 76;

@@ -1,4 +1,5 @@
 set(FOREST_CONTRACT_TEST_REGISTRY
+    "ForestIOCoreContract|--io-core|contract,cpu,threading,package|30"
     "ForestProfilerContract|--profiler|contract,cpu,threading,editor|120"
     "ForestHairPhysicsContract|--hair-physics|contract,cpu,physics|30"
     "ForestAnimationRenderBindingContract|--animation-render-binding|contract,cpu,animation,render|30"

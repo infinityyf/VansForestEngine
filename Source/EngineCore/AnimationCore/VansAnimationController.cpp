@@ -2600,13 +2600,11 @@ bool VansAnimationController::FinalizeLocalPose(
 	}
 	if (!ComposeAfterProceduralLocalPose(deltaTime,skeleton,localTransforms)) return false;
 	std::string topologyError;
-	if (!VansPoseMath::BuildModelTransforms(
-		localTransforms, skeleton, localTransforms, &topologyError))
+	if (!BuildFinalMatricesFromLocal(localTransforms, skeleton, topologyError))
 	{
 		VANS_LOG_WARN("[AnimController] Local pose rejected: " << topologyError);
 		return false;
 	}
-	BuildFinalMatrices(localTransforms, skeleton);
 	return true;
 }
 
@@ -2679,13 +2677,13 @@ bool VansAnimationController::GatherPreparedWorldQueries(const Skeleton& skeleto
 	{
 		VANS_LOG_WARN("[AnimController] Target Procedural transaction rejected: " << error);
 		m_LocalTransformScratch = m_PreparedLocalTransforms;
-		if (!VansPoseMath::BuildModelTransforms(
-			m_LocalTransformScratch, skeleton, m_LocalTransformScratch, &error))
+		if (!BuildFinalMatricesFromLocal(m_LocalTransformScratch, skeleton, error))
 		{
 			VANS_LOG_WARN("[AnimController] Prepared pose rollback rejected: " << error);
 			m_LocalTransformScratch.clear();
+			m_CachedLocalTransforms.clear();
+			m_CachedGlobalTransforms.clear();
 		}
-		BuildFinalMatrices(m_LocalTransformScratch, skeleton);
 		m_PreparedWorldQueries.clear();
 		m_HasPreparedFrame = false;
 		return false;
@@ -2696,8 +2694,7 @@ bool VansAnimationController::GatherPreparedWorldQueries(const Skeleton& skeleto
 		for (std::size_t index = 0; index < completedPose.size(); ++index)
 			m_LocalTransformScratch[index] = VansPoseMath::Compose(completedPose[index]);
 		if (!ComposeAfterProceduralLocalPose(m_PreparedDeltaTime,skeleton,m_LocalTransformScratch)) return false;
-		if (!VansPoseMath::BuildModelTransforms(
-			m_LocalTransformScratch, skeleton, m_LocalTransformScratch, &error))
+		if (!BuildFinalMatricesFromLocal(m_LocalTransformScratch, skeleton, error))
 		{
 			VANS_LOG_WARN("[AnimController] Prepared pose rejected: " << error);
 			m_PreparedLocalTransforms.clear();
@@ -2706,7 +2703,6 @@ bool VansAnimationController::GatherPreparedWorldQueries(const Skeleton& skeleto
 			m_HasPreparedFrame = false;
 			return false;
 		}
-		BuildFinalMatrices(m_LocalTransformScratch, skeleton);
 		m_PreparedLocalTransforms.clear();
 		m_PreparedProceduralPose.clear();
 		m_PreparedProceduralNodeIds.clear();
@@ -2742,8 +2738,7 @@ bool VansAnimationController::ResolvePreparedWorldQueries(
 	}
 	if (!ComposeAfterProceduralLocalPose(m_PreparedDeltaTime,skeleton,m_LocalTransformScratch)) return false;
 	std::string topologyError;
-	if (!VansPoseMath::BuildModelTransforms(
-		m_LocalTransformScratch, skeleton, m_LocalTransformScratch, &topologyError))
+	if (!BuildFinalMatricesFromLocal(m_LocalTransformScratch, skeleton, topologyError))
 	{
 		VANS_LOG_WARN("[AnimController] Resolved pose rejected: " << topologyError);
 		m_PreparedLocalTransforms.clear();
@@ -2753,7 +2748,6 @@ bool VansAnimationController::ResolvePreparedWorldQueries(
 		m_HasPreparedFrame = false;
 		return false;
 	}
-	BuildFinalMatrices(m_LocalTransformScratch, skeleton);
 	m_PreparedLocalTransforms.clear();
 	m_PreparedProceduralPose.clear();
 	m_PreparedProceduralNodeIds.clear();
@@ -2918,6 +2912,21 @@ void VansAnimationController::BuildFinalMatrices(const std::vector<glm::mat4>& g
 		m_CachedGlobalTransforms.clear();
 		return;
 	}
+	PublishFinalBoneMatrices(skeleton);
+}
+
+bool VansAnimationController::BuildFinalMatricesFromLocal(const std::vector<glm::mat4>& localTransforms,
+                                                          const Skeleton& skeleton, std::string& error)
+{
+	if (!VansPoseMath::BuildModelTransforms(localTransforms, skeleton, m_CachedGlobalTransforms, &error))
+		return false;
+	m_CachedLocalTransforms = localTransforms;
+	PublishFinalBoneMatrices(skeleton);
+	return true;
+}
+
+void VansAnimationController::PublishFinalBoneMatrices(const Skeleton& skeleton)
+{
 	if (++m_FinalPoseRevision == 0)
 		++m_FinalPoseRevision;
 
@@ -2930,7 +2939,7 @@ void VansAnimationController::BuildFinalMatrices(const std::vector<glm::mat4>& g
 		// Skeleton globals start at the first imported bone, while skinned mesh
 		// vertices are kept in Assimp mesh/model space. Applying the Assimp scene
 		// root inverse here would rotate the final skinned result a second time.
-		m_BoneMatricesSSBO.boneMatrices[i] = globalTransforms[i] * bone.offsetMatrix;
+		m_BoneMatricesSSBO.boneMatrices[i] = m_CachedGlobalTransforms[i] * bone.offsetMatrix;
 	}
 
 	for (uint32_t i = limit; i < MAX_BONES; i++)

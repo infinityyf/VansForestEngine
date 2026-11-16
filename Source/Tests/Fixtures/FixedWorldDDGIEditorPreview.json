@@ -1,0 +1,32 @@
+{
+  "output": "D:/WorkSpace/ForestEngine/EngineDoc/07_Evidence/GI/FixedWorldDDGI_Implementation_20261105/native-directional-preview-01",
+  "engineRoot": "D:/WorkSpace/ForestEngine/ForestEngine/ForestEngine",
+  "width": 1280,
+  "height": 720,
+  "projectRendering": false,
+  "play": false,
+  "position": [495.5, 66.4, 380.6],
+  "rotation": [-2, 180, 0],
+  "warmupFrames": 512,
+  "serializeFrames": false,
+  "requireDirectionalWork": true,
+  "giOverride": {
+    "mode": "fixedWorldDDGI",
+    "fixedWorld": {
+      "minProbeSpacing": 0.5,
+      "levelCount": 4,
+      "residentPoolMiB": 512,
+      "trace": {
+        "maxDistance": 512.0,
+        "minVoxelSize": 0.0,
+        "scatterMinVoxelSize": 0.0
+      },
+      "normalBias": 0.2
+    }
+  },
+  "keys": [
+    { "frame": 0, "offset": [0, 0, 0], "rotation": [0, 0, 0] },
+    { "frame": 120, "offset": [0, 0, 0], "rotation": [0, 0, 0] }
+  ],
+  "captureFrames": [512, 632]
+}

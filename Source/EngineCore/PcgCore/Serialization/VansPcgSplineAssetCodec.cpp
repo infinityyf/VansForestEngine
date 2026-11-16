@@ -31,6 +31,23 @@ bool VansPcgSplineAssetCodec::Decode(const Value& root, VansPcgSplineAsset& asse
     reader.String("name",decoded.name); reader.Reference("terrain","terrain",decoded.terrain);
     reader.Float("fieldTexelSize",decoded.fieldTexelSize); reader.Float("sampleSpacing",decoded.sampleSpacing);
     reader.Float("curveTolerance",decoded.curveTolerance); reader.Float("heightConflictThreshold",decoded.heightConflictThreshold);
+    if (const auto* overrides = reader.OptionalField("terrainHeightOverrides"))
+    {
+        if (overrides->kind != Value::Kind::Array)
+        {
+            error = "splineAsset.terrainHeightOverrides must be an array.";
+            return false;
+        }
+        for (const auto& item : overrides->arrayItems)
+        {
+            VansPcgTerrainHeightOverride bounds;
+            PcgValue::Reader entry(&item, "splineAsset.terrainHeightOverrides", error);
+            entry.Vector("minimum", bounds.minimum);
+            entry.Vector("maximum", bounds.maximum);
+            if (!entry.Finish()) return false;
+            decoded.terrainHeightOverrides.push_back(bounds);
+        }
+    }
     if (const auto* list=reader.Array("splines")) for (const auto& item:*list)
     {
         VansPcgSpline s; PcgValue::Reader r(&item,"spline",error);
@@ -166,10 +183,19 @@ bool VansPcgSplineAssetCodec::Encode(const VansPcgSplineAsset& asset, Value& roo
         splineFields.emplace_back("points",Value::Array(std::move(points)));
         splines.push_back(Value::Object(std::move(splineFields)));
     }
-    root=Value::Object({{"name",Value::String(asset.name)},{"terrain",PcgValue::Reference(asset.terrain,"terrain")},
+    std::vector<std::pair<std::string, Value>> fields = {{"name",Value::String(asset.name)},{"terrain",PcgValue::Reference(asset.terrain,"terrain")},
         {"fieldTexelSize",Value::Float(asset.fieldTexelSize)},{"sampleSpacing",Value::Float(asset.sampleSpacing)},
         {"curveTolerance",Value::Float(asset.curveTolerance)},{"heightConflictThreshold",Value::Float(asset.heightConflictThreshold)},
-        {"splines",Value::Array(std::move(splines))}});
+        {"splines",Value::Array(std::move(splines))}};
+    if (!asset.terrainHeightOverrides.empty())
+    {
+        std::vector<Value> overrides;
+        for (const auto& bounds : asset.terrainHeightOverrides)
+            overrides.push_back(Value::Object({{"minimum", PcgValue::Vector(bounds.minimum)},
+                {"maximum", PcgValue::Vector(bounds.maximum)}}));
+        fields.emplace_back("terrainHeightOverrides", Value::Array(std::move(overrides)));
+    }
+    root = Value::Object(std::move(fields));
     return true;
 }
 

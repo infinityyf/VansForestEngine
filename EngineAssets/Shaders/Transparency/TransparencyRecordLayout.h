@@ -15,6 +15,16 @@
 #define VANS_TRANSPARENCY_MEDIA_QUERY_WORDS 12u
 #define VANS_TRANSPARENCY_PEEL_CURSOR_WORDS 2u
 #define VANS_TRANSPARENCY_RESOLVE_STATE_WORDS 18u
+#define VANS_TRANSPARENCY_RESOLVE_FLAGS_WORD 7u
+#define VANS_TRANSPARENCY_FRAME_PAGE_CAPACITY_WORD 4u
+#define VANS_TRANSPARENCY_FRAME_FRONT_CAPACITY_WORD 5u
+#define VANS_TRANSPARENCY_FRAME_RECORD_CAPACITY_WORD 6u
+#define VANS_TRANSPARENCY_FRAME_RANK_WORD 10u
+#define VANS_TRANSPARENCY_FRAME_QUERY_OFFSET_WORD 15u
+#define VANS_TRANSPARENCY_FRAME_SUFFIX_OFFSET_WORD 16u
+#define VANS_TRANSPARENCY_FRAME_SUFFIX_COUNT_WORD 17u
+#define VANS_TRANSPARENCY_FRAME_QUERY_CAPACITY_WORD 19u
+#define VANS_TRANSPARENCY_FRAME_MEDIA_OFFSET_WORD 20u
 #define VANS_TRANSPARENCY_TEMPORAL_OUTPUT_BYTES_PER_PIXEL 12u
 #define VANS_TRANSPARENCY_BINDING_FRONT_KEYS 46u
 #define VANS_TRANSPARENCY_BINDING_RECORDS 47u
@@ -42,6 +52,7 @@
 #define VANS_TRANSPARENCY_MODE_COUNT_RECORDS 5u
 #define VANS_TRANSPARENCY_MODE_HAIR_MEDIA 6u
 #define VANS_TRANSPARENCY_MODE_MEASURE_RECORDS 7u
+#define VANS_TRANSPARENCY_PACKED_RESOLVE_BIT 0x80000000u
 #define VANS_TRANSPARENCY_MEDIA_STATUS_WORDS 1u
 #define VANS_TRANSPARENCY_MEDIA_VALID 0u
 #define VANS_TRANSPARENCY_MEDIA_LOCAL_INTEGRATION 1u
@@ -192,6 +203,10 @@ struct VANS_TRANSPARENCY_ALIGN VansTransparencyMeasuredWindowParamsGPU
     VANS_TRANSPARENCY_UINT primitiveCount;
     VANS_TRANSPARENCY_UINT imageWidth;
     VANS_TRANSPARENCY_UINT imageHeight;
+    VANS_TRANSPARENCY_UINT packedRecordCapacity;
+    VANS_TRANSPARENCY_UINT packedArenaEnd;
+    VANS_TRANSPARENCY_UINT packedMedia;
+    VANS_TRANSPARENCY_UINT packedResidentQueries;
 };
 
 struct VANS_TRANSPARENCY_ALIGN VansTransparencyResolveParamsGPU
@@ -220,12 +235,21 @@ static_assert(offsetof(VansTransparencyCaptureParamsGPU, suffixPageTableOffsetWo
 static_assert(offsetof(VansTransparencyCaptureParamsGPU, queryPayloadCapacity) == 76);
 static_assert(offsetof(VansTransparencyCaptureParamsGPU, mediaPrefixOffsetWords) == 80);
 static_assert(offsetof(VansTransparencyCaptureParamsGPU, mediaQueryX) == 84);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, activeTileCapacity) == 4u * VANS_TRANSPARENCY_FRAME_PAGE_CAPACITY_WORD);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, frontKeyCapacity) == 4u * VANS_TRANSPARENCY_FRAME_FRONT_CAPACITY_WORD);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, protectedRecordCapacity) == 4u * VANS_TRANSPARENCY_FRAME_RECORD_CAPACITY_WORD);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, rank) == 4u * VANS_TRANSPARENCY_FRAME_RANK_WORD);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, queryPayloadOffsetWords) == 4u * VANS_TRANSPARENCY_FRAME_QUERY_OFFSET_WORD);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, suffixOffsetWords) == 4u * VANS_TRANSPARENCY_FRAME_SUFFIX_OFFSET_WORD);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, suffixEntryCount) == 4u * VANS_TRANSPARENCY_FRAME_SUFFIX_COUNT_WORD);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, queryPayloadCapacity) == 4u * VANS_TRANSPARENCY_FRAME_QUERY_CAPACITY_WORD);
+static_assert(offsetof(VansTransparencyCaptureParamsGPU, mediaPrefixOffsetWords) == 4u * VANS_TRANSPARENCY_FRAME_MEDIA_OFFSET_WORD);
 static_assert(sizeof(VansTransparencyScanParamsGPU) == 44);
 static_assert(alignof(VansTransparencyScanParamsGPU) == 4);
 static_assert(offsetof(VansTransparencyScanParamsGPU, pageCountOffset) == 32);
 static_assert(offsetof(VansTransparencyScanParamsGPU, hierarchyLevel) == 40);
 static_assert(sizeof(VansTransparencyResolveParamsGPU) == 32);
-static_assert(sizeof(VansTransparencyMeasuredWindowParamsGPU) == 96);
+static_assert(sizeof(VansTransparencyMeasuredWindowParamsGPU) == 112);
 }
 #endif
 

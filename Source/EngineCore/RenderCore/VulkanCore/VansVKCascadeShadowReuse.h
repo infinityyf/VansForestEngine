@@ -1,5 +1,6 @@
 #pragma once
 #include "../VansDrawSubmission.h"
+#include "../VansRenderBootstrapSettings.h"
 #include <GLM/glm.hpp>
 #include <array>
 #include <algorithm>
@@ -157,6 +158,6 @@ namespace VansGraphics
             std::uint64_t pendingSerial=0;
             bool valid=false,pendingWrite=false;
         };
-        std::array<View,4> m_Views;
+        std::array<View, LIGHT_CASCADE_COUNT> m_Views;
     };
 }

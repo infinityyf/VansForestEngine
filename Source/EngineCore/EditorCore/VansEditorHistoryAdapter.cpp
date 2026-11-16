@@ -3,6 +3,8 @@
 #include "VansEditorRuntimePreviewProjector.h"
 #include "VansSceneEditService.h"
 #include "../AuthoringCore/VansAssetDocumentEditService.h"
+#include "../AssetCore/VansAssetDatabase.h"
+#include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../AuthoringCore/VansAssetDocumentRegistry.h"
 #include "../EngineAPILayer/Public/IPcgEditorAPI.h"
 #include "../EngineAPILayer/Public/IRuntimeCommandHistoryEditorAPI.h"
@@ -18,6 +20,7 @@ namespace VansGraphics
 	Vans::VansEditorHistoryService VansEditorHistoryAdapter::Compose(
 		Vans::EditorAPI::IRuntimeCommandHistoryEditorAPI& runtimeHistoryAPI,
 		Vans::EditorAPI::IPcgEditorAPI& pcgAPI,
+		Vans::EditorAPI::IRenderEditorAPI& renderAPI,
 		Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI,
 		Vans::EditorAPI::ITerrainEditorAPI& terrainAPI,
 		Vans::VansSceneDocument* sceneDocument,
@@ -42,19 +45,42 @@ namespace VansGraphics
 		const bool terrainEditingActive = terrainEditor.available && terrainEditor.editable &&
 			terrainEditor.brushEnabled;
 
-		auto applySelectedAssetRuntimePatch = [selectedAssetDocument, api = &sceneInteractionAPI]()
+		auto applyAssetHistory = [selectedAssetDocument, render = &renderAPI, api = &sceneInteractionAPI](bool redo)
 		{
-			if (!selectedAssetDocument || !selectedAssetDocument->sourceDocument.IsLoaded())
-				return;
-			api->ApplyRuntimeMaterialPreviewChange(
-				Vans::BuildRuntimeMaterialPreviewChange(
-					selectedAssetDocument->sourcePath,
-					selectedAssetDocument->sourceDocument.SerializedRootSnapshot()));
+			if (!selectedAssetDocument)
+				return false;
+			auto& source = selectedAssetDocument->sourceDocument;
+			const bool material = Vans::VansAssetDatabase::Classify(selectedAssetDocument->sourcePath) ==
+				Vans::VansAssetType::Material;
+			const auto before = material ? source.SerializedRootSnapshot() : Vans::VansSerializedValue::Null();
+			const auto prepare = material ? Vans::PrepareMaterialAssetPreview(*render) : Vans::VansPrepareAssetDocumentEdit{};
+			const auto result = redo ? Vans::VansAssetDocumentEditService::Redo(source, prepare) :
+				Vans::VansAssetDocumentEditService::Undo(source, prepare);
+			if (!result)
+			{
+				VANS_LOG_ERROR("[AssetEdit] " << result.message);
+				return false;
+			}
+			if (material && !result.preparing)
+			{
+				const auto after = source.SerializedRootSnapshot();
+				auto change = Vans::BuildRuntimeMaterialPreviewChange(selectedAssetDocument->sourcePath, after);
+				const auto unchanged = [&](const char* key)
+				{
+					const auto* from = Vans::FindObjectField(before, key);
+					const auto* to = Vans::FindObjectField(after, key);
+					return (!from && !to) || (from && to && Vans::SerializedValuesEqual(*from, *to));
+				};
+				if (unchanged("textures") && unchanged("customTextures"))
+					change.textures.clear();
+				api->ApplyRuntimeMaterialPreviewChange(change);
+			}
+			return true;
 		};
 		auto applySceneRuntimePatchOrReload = [sceneDocument, api = &sceneInteractionAPI,
 			reload = std::move(reloadCurrentSceneForEditing)](const Vans::SceneEditResult& result)
 		{
-			if (!result || result.runtimeChangeApplied)
+			if (!result || result.preparing || result.runtimeChangeApplied)
 				return;
 			if (result.runtimeParentPreviewSupported)
 			{
@@ -105,24 +131,8 @@ namespace VansGraphics
 				return static_cast<bool>(result);
 			});
 		history.AddSource(Vans::VansEditorHistorySource::Asset, assetHistory,
-			[selectedAssetDocument, applySelectedAssetRuntimePatch]()
-			{
-				if (!selectedAssetDocument) return false;
-				const auto result = Vans::VansAssetDocumentEditService::Undo(
-					selectedAssetDocument->sourceDocument);
-				if (result) applySelectedAssetRuntimePatch();
-				else VANS_LOG_ERROR("[AssetEdit] " << result.message);
-				return static_cast<bool>(result);
-			},
-			[selectedAssetDocument, applySelectedAssetRuntimePatch]()
-			{
-				if (!selectedAssetDocument) return false;
-				const auto result = Vans::VansAssetDocumentEditService::Redo(
-					selectedAssetDocument->sourceDocument);
-				if (result) applySelectedAssetRuntimePatch();
-				else VANS_LOG_ERROR("[AssetEdit] " << result.message);
-				return static_cast<bool>(result);
-			});
+			[applyAssetHistory]() { return applyAssetHistory(false); },
+			[applyAssetHistory]() { return applyAssetHistory(true); });
 		if (terrainEditingActive)
 		{
 			history.AddSource(Vans::VansEditorHistorySource::Terrain,

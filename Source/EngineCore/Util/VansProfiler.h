@@ -16,6 +16,7 @@
 #include <memory>
 #include <unordered_map>
 #include <tuple>
+#include <nlohmann/json_fwd.hpp>
 
 namespace Vans
 {
@@ -175,6 +176,9 @@ namespace Vans
         uint32_t     droppedCpuEvents   = 0;
         uint32_t     droppedGpuEvents   = 0;
         bool         overflow           = false;
+        // 可选窗口诊断的 CPU 身份；不属于 GPU buffer ABI。
+        uint64_t     inputBackendSerial = 0;
+        bool         inputBackendAvailable = false, inputBackendConflict = false;
     };
 
     struct ProfileFrame : VansProfileFrameInfo
@@ -220,6 +224,24 @@ namespace Vans
     VansProfileEventProjection ProjectProfileEvent(double beginUs, double endUs,
         double viewBeginUs, double viewEndUs, double width);
 
+    // 中性诊断输入身份；生产者提供实际应用的原始时间，
+    // Profiler 不从 Present 或末尾 metadata 反推。
+    enum class VansProfileInputPhase : uint8_t { Warmup, Settling, Measuring };
+    struct VansProfileInputWindow
+    {
+        bool enabled = false;
+        double beginSeconds = 0.0, endSeconds = 0.0;
+    };
+    struct VansProfileSubmittedInput
+    {
+        uint64_t profilerFrameIndex = UINT64_MAX, captureId = 0;
+        uint64_t acceptedPacketId = 0, epoch = 0, sourceFingerprint = 0;
+        double rawSeconds = 0.0;
+        int64_t evaluatedAtHostNs = 0;
+        VansProfileInputPhase phase = VansProfileInputPhase::Warmup;
+        bool poseMatched = false;
+    };
+
     // 仅用于显式启用的自动性能验收；保存紧凑统计，不复制完整事件帧。
     class VansProfileCapture
     {
@@ -233,6 +255,8 @@ namespace Vans
             double relativeDrift = 0.10;
             double maximumP95Spread = 0.25;
             double maximumSpikeRatio = 3.0;
+            double minimumMeasurementSeconds = 0.0;
+            bool requireStableMeasurement = true;
         };
         enum class Phase { Settling, Measuring, Complete };
         struct Statistics
@@ -263,6 +287,8 @@ namespace Vans
         void Cancel();
         void BreakContinuity(uint64_t firstEligibleFrame);
         void Observe(const ProfileFrame& frame, double nowSeconds);
+        void ConfigureInputWindow(const VansProfileInputWindow& options);
+        void RecordSubmittedInput(const VansProfileSubmittedInput& input);
         bool IsActive() const { return m_Active; }
         Phase GetPhase() const { return m_Phase; }
         uint32_t GetStableWindows() const { return m_StableWindows; }
@@ -271,7 +297,7 @@ namespace Vans
         uint64_t GetNextFrameIndex() const { return m_HasLastFrame ? m_LastFrameIndex + 1 : m_FirstFrameIndex; }
         uint64_t GetDiscardedMeasurementSamples() const { return m_DiscardedMeasurementSamples; }
         const std::vector<Sample>& GetSamples() const { return m_Samples; }
-        bool DumpJson(const char* outputDir) const;
+        bool DumpJson(const char* outputDir, const nlohmann::json* metadata = nullptr) const;
         static Statistics Summarize(std::vector<double> values);
 
     private:
@@ -279,6 +305,23 @@ namespace Vans
         bool WindowStable(const Statistics& cpu, const Statistics& gpu) const;
         void CollectGpuScopes(const ProfileFrame& frame);
         void CollectCpuScopes(const ProfileFrame& frame);
+        void CollectInputWindow(const ProfileFrame& frame);
+        bool DumpInputWindow(const char* outputDir) const;
+        struct InputWindowRow
+        {
+            bool available = false, valid = false, backendAvailable = false, backendConflict = false;
+            std::string issue;
+            VansProfileSubmittedInput input;
+            uint64_t backendSerial = 0;
+            int64_t frameStartNs = 0, frameEndNs = 0;
+        };
+        VansProfileInputWindow m_InputWindow;
+        std::unordered_map<uint64_t, VansProfileSubmittedInput> m_PendingInputs;
+        std::vector<InputWindowRow> m_InputRows;
+        std::array<std::unique_ptr<ProfileFrame>, 3> m_InputFrames;
+        std::array<size_t, 3> m_InputFrameSamples{};
+        bool m_InputRecordConflict = false;
+
         struct CpuScopeSamples
         {
             std::string trackName;
@@ -318,6 +361,7 @@ namespace Vans
         void DrainTrace(std::vector<ProfileEvent>& events, std::vector<ProfileTrack>& tracks, std::vector<VansProfileGap>& gaps);
         uint64_t GetBoundFrameIndex() const;
         uint64_t GetFrameCaptureId(uint64_t frameIndex);
+        void RecordInputBackendSerial(uint64_t frameIndex, uint64_t serial);
         uint64_t GetCaptureId() const { return m_CaptureId.load(std::memory_order_acquire); }
         uint64_t GetFlowId() const;
         uint64_t GetGroupFlowId() const;
@@ -579,6 +623,9 @@ namespace Vans
         void BeginRenderFrame(uint64_t frameIndex);
         void EndRenderFrame(uint64_t frameIndex, bool submitted);
         void RecordPresentQueued();
+        void ConfigureInputWindow(const VansProfileInputWindow& options);
+        void RecordSubmittedInput(const VansProfileSubmittedInput& input);
+        void RecordInputBackendSerial(uint64_t serial);
         void SubmitGpuFrame(const VansGpuResolvedFrame& frame);
 
         void SetCaptureEnabled(bool enabled);
@@ -630,6 +677,8 @@ namespace Vans
         std::atomic_bool m_HasPendingData{false};
         int64_t m_CaptureStoppedNs = 0;
         VansProfileCapture m_StableCapture;
+        VansProfileInputWindow m_InputWindow;
+        std::atomic_bool m_InputWindowEnabled{false};
     };
 
     class VansProfilerFrameScope

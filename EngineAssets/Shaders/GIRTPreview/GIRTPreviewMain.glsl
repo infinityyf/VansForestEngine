@@ -79,6 +79,12 @@ void main()
     float exposure = max(preview.selectionParams.w, 0.001);
     ivec3 probeCoord = ivec3(pixel, zSlice);
     int probeIndex = zSlice * grid.x * grid.y + pixel.y * grid.x + pixel.x;
+    if(GI_LayoutIsFixedWorld())
+    {
+        uint logical=GI_ProbeLogicalAtSlot(uint(probeIndex));
+        if(logical==GI_INVALID_ADDRESS){imageStore(outputImage,pixel,vec4(0));return;}
+        probeIndex=int(logical);
+    }
     if (GI_LayoutRegionIsSparse(giProbeWork.header.z) && uint(probeIndex) >= GI_LayoutProbeCount(giProbeWork.header.z))
     { imageStore(outputImage, pixel, vec4(0.0)); return; }
     uint activeLinear = GI_FindWorkEntry(uint(probeIndex));
@@ -109,7 +115,7 @@ void main()
         vec3 direction = GI_ProbeRayDirection(uint(rayIndex), uint(raysPerActiveProbe));
         vec3 origin = GI_LayoutProbePosition(giProbeWork.header.z, work.x, grid,
             GI_LayoutRegionMin(giProbeWork.header.z).xyz, GI_LayoutRegionSize(giProbeWork.header.z).xyz / vec3(grid));
-        origin += probeStates.states[probeIndex].traceOffsetAndBackface.xyz;
+        origin += probeStates.states[GI_ProbeStateAddress(giProbeWork.header.z,uint(probeIndex))].traceOffsetAndBackface.xyz;
         hitPosition = vec4(hitT >= 0.0 ? origin + direction * hitT : direction, hitT >= 0.0 ? 1.0 : 0.0);
     }
     vec4 hitNormal = activeProbe ? vec4(hitNormalBuffer.values[sampleIndex]) : vec4(0.0);
@@ -128,7 +134,9 @@ void main()
         probeIrradiance=textureLod(irradianceAtlas,vec3(GI_AtlasUVFromTileTexel(local,oct*float(GI_IRRADIANCE_INTERIOR_RES)+1.0,irradianceSize.x/GI_IRRADIANCE_OCTA_RES,GI_IRRADIANCE_OCTA_RES,1.0/vec2(irradianceSize)),layer),0);
         probeDistanceMoments=textureLod(visibilityAtlas,vec3(GI_AtlasUVFromTileTexel(local,oct*float(GI_VISIBILITY_INTERIOR_RES)+1.0,visibilitySize.x/GI_VISIBILITY_OCTA_RES,GI_VISIBILITY_OCTA_RES,1.0/vec2(visibilitySize)),layer),0).rg;
     }
-    GIProbeState probeState = probeStates.states[probeIndex];
+    GIProbeState probeState = GIProbeState(vec4(0),vec4(0),uvec4(0));
+    uint stateAddress=GI_ProbeStateAddress(giProbeWork.header.z,uint(probeIndex));
+    if(stateAddress!=GI_INVALID_ADDRESS)probeState=probeStates.states[stateAddress];
 
     vec3 color = vec3(0.0);
     if (mode == 0)

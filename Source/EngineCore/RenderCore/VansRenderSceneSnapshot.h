@@ -1,4 +1,6 @@
 #pragma once
+
+#include "VansCrowdRenderFrame.h"
 #include "../WeatherCore/VansWind.h"
 #include "VegetationCore/VansTreeWind.h"
 #include "../TerrainCore/VansTerrainInteraction.h"
@@ -9,6 +11,7 @@
 #include "SkyLightingCore/VansSkyLightingTypes.h"
 
 #include "VansRenderBounds.h"
+#include "TextureStreaming/VansTextureStreamDemand.h"
 #include "VansRenderBootstrapSettings.h"
 #include "VansRenderSerial.h"
 #include "VansRenderWorld.h"
@@ -80,6 +83,7 @@ namespace VansGraphics
 		bool hasRainPrecipitation = false;
 		bool usesUnifiedTransparency = false;
         bool usesResolvedTemporalSurfaces=false;
+        bool usesFixedWorldGI=false;
 
 		bool Any() const
 		{
@@ -205,7 +209,7 @@ namespace VansGraphics
 		VansRenderMaterialBufferSnapshot treeLeaf;
 		VansRenderMaterialBufferSnapshot skin;
 		VansRenderMaterialBufferSnapshot custom;
-		bool rewriteBindlessTextures = false;
+		bool materialTextureBindingsChanged = false;
 		std::uint64_t clothLightingRevision = 0;
         std::shared_ptr<const VansGIVoxelMaterialInputs> voxelMaterials;
 		bool prepared = false;
@@ -250,6 +254,7 @@ namespace VansGraphics
 		std::uint32_t width = 0;
 		std::uint32_t height = 0;
 		std::vector<std::uint8_t> bytes;
+		bool retainFixedProbeLayout = false;
 	};
 
 	// Owned by VansRenderFramePacket after publication. No Scene/RenderNode/Vk
@@ -262,6 +267,15 @@ namespace VansGraphics
 		VansRenderLightFrameData light;
 		std::vector<VansRenderTransformFrameData> transforms;
 		std::vector<VansRenderAnimationFrameData> animations;
+		struct DrawLod
+		{
+			VansProjectSceneBucket bucket;
+			std::uint32_t nodeIndex;
+			std::uint32_t transformId;
+			std::uint32_t level;
+		};
+		std::vector<DrawLod> drawLods;
+		std::vector<std::vector<VansCrowdRenderInstance>> crowd;
 		std::vector<VansRenderClothFrameData> cloth;
 		std::vector<VansRenderParticleFrameData> particles;
 		std::vector<VansRenderRectLightVideoFrameData> rectLightVideos;
@@ -278,6 +292,7 @@ namespace VansGraphics
 		std::vector<std::shared_ptr<const Vans::VansPcgBatchUpdate>> vegetationUpdates;
 		VansMainCameraHiZCullSettings mainCameraHiZCullSettings;
 		std::vector<VansRenderMainCameraCullInput> mainCameraCullInputs;
+		std::vector<VansTextureStreamDemand> textureDemand;
 		std::vector<VansRenderShadowCasterInput> shadowCasters;
 		VansRenderPunctualShadowFrameInput punctualShadow;
 		// RenderThread 接管快照所有权后可在录制前填充 jobs；Main 发布时必须为空。

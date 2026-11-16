@@ -1,4 +1,4 @@
-// 由 EngineDoc/ui_redesign/tools/generate_asset_icons.py 离线生成；字形沿用已审核 SVG。
+// 由 D:/WorkSpace/ForestEngine/EngineDoc/07_Evidence/Editor/ui_redesign/tools/generate_asset_icons.py 离线生成；字形沿用已审核 SVG。
 #include "VansEditorAssetIconCatalog.h"
 #include "VansEditorTheme.h"
 #include "VansEditorConfiguration.h"

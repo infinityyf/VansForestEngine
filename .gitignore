@@ -11,6 +11,7 @@ x64
 !/EngineAssets/Models/plane.obj.meta
 !/EngineAssets/Models/sphere.obj.meta
 /EngineAssets/Textures/*
+!/EngineAssets/Textures/BRDFIntegralLUT.png
 !/EngineAssets/Textures/Water/
 /EngineAssets/Textures/Water/*
 !/EngineAssets/Textures/Water/DetailWaveTexture.png

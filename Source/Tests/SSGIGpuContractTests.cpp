@@ -7,7 +7,11 @@
 #include "../EngineCore/RenderCore/VegetationCore/GrassEnergyLUT.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationSystem.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansDescriptorSetLayouts.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKSSGI.h"
 #include "../EngineCore/RenderCore/GICore/VansGIReceiverVisibility.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeAtlasResidency.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeLayout.h"
+#include "../../EngineAssets/Shaders/SSGI/SSGIReconstructSplitPolicy.h"
 #include <glm/gtc/packing.hpp>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -18,15 +22,20 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 namespace
 {
     using namespace VansGraphics;
+    using DirectionalStatistics = std::array<uint32_t, VansVKSSGI::DirectionalStatisticsWordCount>;
     constexpr uint32_t Width = 17, Height = 13, Count = Width * Height;
     enum ImageSlot { Position, Motion, Normal, Material, Raw, HistoryA, HistoryB, MomentsA, MomentsB, SurfaceA, SurfaceB, Atrous, GrassEnergy,
-        GatherDepth, GatherHiZ, GatherCache, GatherSurface, GatherSky, GatherIrradiance, GatherVisibility, RawHalf, ImageCount };
+        GatherDepth, GatherHiZ, GatherCache, GatherSurface, GatherSky, GatherIrradiance, GatherVisibility, RawHalf,
+        DirectionalCache,DirectionalPrevious,DirectionalSurface,DirectionalIdentity,DirectionalPreviousIdentity,
+        DirectionalWorld,DirectionalMoments,DirectionalIrradiance,PartitionCache,PartitionLeaves,
+        PartitionGuide,PartitionPreviousGuide,ImageCount };
     std::atomic<uint32_t> validationErrors{0};
     VKAPI_ATTR VkBool32 VKAPI_CALL Validation(VkDebugUtilsMessageSeverityFlagBitsEXT,
         VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* message, void*)
@@ -55,7 +64,7 @@ namespace
             root = root.parent_path();
         }
     }
-    struct Image { VkImage image{}; VkImageView view{}; VkDeviceMemory memory{}; VkFormat format{}; uint32_t components = 4, width = Width, height = Height, mipLevels = 1; bool half = false; };
+    struct Image { VkImage image{}; VkImageView view{}; VkDeviceMemory memory{}; VkFormat format{}; uint32_t components = 4, width = Width, height = Height, mipLevels = 1,layers=1; bool half = false; };
     struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped{}; VkDeviceSize size{}; };
     struct Pipeline { VkDescriptorSetLayout setLayout{}; VkPipelineLayout layout{}; VkShaderModule shader{}; VkPipeline pipeline{}; };
     // 直接调度正式 Gather / Temporal / A-trous SPIR-V，17x13 同时覆盖越界 workgroup。
@@ -70,8 +79,9 @@ namespace
         std::array<VkDescriptorSet, 2> temporalSets{}, atrousSets{};
         std::array<VkDescriptorSet, 2> gatherSets{};
         std::array<Image, ImageCount> images{};
-        std::array<Buffer, 23> buffers{}; // 0–3 history; 4–17 grass; 18–21 gather; 22 receiver evidence.
-        std::array<Pipeline, 6> pipelines{};
+        std::array<Buffer, 37> buffers{}; // 33–36 为 GPU 光照历史输入、两个响应槽、待更新状态。
+        std::array<Pipeline, 15> pipelines{};
+        std::array<VkDescriptorSet,2> lightingHistorySets{};
         VkDeviceSize uploadOffset = 0;
         VansCameraDataGPU camera{};
         std::vector<glm::vec4> position, motion, normal, material, raw;
@@ -161,7 +171,7 @@ namespace
             auto& image = images[slot];
             Expect(mip < image.mipLevels, "Upload mip outside image");
             const uint32_t width = std::max(image.width >> mip, 1u), height = std::max(image.height >> mip, 1u);
-            const uint32_t count = width * height;
+            const uint32_t count = width * height * image.layers;
             const VkDeviceSize bytes = count * image.components * (image.half ? 2u : 4u);
             Expect(data.size() == count && uploadOffset + bytes <= buffers[2].size, "Upload overflow");
             auto* destination = static_cast<uint8_t*>(buffers[2].mapped) + uploadOffset;
@@ -171,23 +181,30 @@ namespace
                 else reinterpret_cast<float*>(destination)[i * image.components + c] = data[i][c];
             }
             VkBufferImageCopy copy{}; copy.bufferOffset = uploadOffset;
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1}; copy.imageExtent = {width, height, 1};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, image.layers}; copy.imageExtent = {width, height, 1};
             vkCmdCopyBufferToImage(command, buffers[2].buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
             uploadOffset = (uploadOffset + bytes + 15u) & ~VkDeviceSize(15u);
         }
-        std::vector<glm::vec4> Read(ImageSlot slot)
+        VkDeviceSize ReadImageToHost(ImageSlot slot)
         {
             const auto& image = images[slot];
-            const uint32_t count=image.width*image.height;
-            Expect(VkDeviceSize(count)*image.components*(image.half?2u:4u)<=buffers[3].size,
-                "Image readback exceeds fixture staging capacity");
+            const uint32_t count=image.width*image.height*image.layers;
+            const VkDeviceSize bytes = VkDeviceSize(count)*image.components*(image.half?2u:4u);
+            Expect(bytes <= buffers[3].size, "Image readback exceeds fixture staging capacity");
             Begin();
-            VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {image.width, image.height, 1};
+            VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, image.layers}; copy.imageExtent = {image.width, image.height, 1};
             vkCmdCopyImageToBuffer(command, images[slot].image, VK_IMAGE_LAYOUT_GENERAL, buffers[3].buffer, 1, &copy);
             VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
             vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
             Submit();
+            return bytes;
+        }
+        std::vector<glm::vec4> Read(ImageSlot slot)
+        {
+            const auto& image = images[slot];
+            const uint32_t count=image.width*image.height*image.layers;
+            ReadImageToHost(slot);
             std::vector<glm::vec4> result(count, glm::vec4(0));
             for (uint32_t i = 0; i < count; ++i) for (uint32_t c = 0; c < image.components; ++c)
                 result[i][c] = image.half ? glm::unpackHalf1x16(static_cast<uint16_t*>(buffers[3].mapped)[i * image.components + c]) :
@@ -227,7 +244,8 @@ namespace
             CreatePipelineBindings(index, file, bindings, pushBytes);
         }
         void CreatePipelineBindings(uint32_t index, const char* file,
-            const std::vector<VkDescriptorSetLayoutBinding>& bindings, uint32_t pushBytes = 0)
+            const std::vector<VkDescriptorSetLayoutBinding>& bindings, uint32_t pushBytes = 0,
+            bool usesCamera = true)
         {
             auto& p = pipelines[index];
             VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -236,7 +254,8 @@ namespace
             VkDescriptorSetLayout layouts[] = {cameraLayout, p.setLayout};
             VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, pushBytes};
             VkPipelineLayoutCreateInfo pipelineLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            pipelineLayout.setLayoutCount = 2; pipelineLayout.pSetLayouts = layouts;
+            pipelineLayout.setLayoutCount = usesCamera ? 2u : 1u;
+            pipelineLayout.pSetLayouts = usesCamera ? layouts : &p.setLayout;
             pipelineLayout.pushConstantRangeCount = pushBytes ? 1u : 0u; pipelineLayout.pPushConstantRanges = pushBytes ? &push : nullptr;
             Require(vkCreatePipelineLayout(device, &pipelineLayout, nullptr, &p.layout), "pipeline layout");
             std::ifstream stream(ShaderPath(file), std::ios::binary | std::ios::ate);
@@ -253,6 +272,44 @@ namespace
         void Initialize();
         void VerifyGather();
         void VerifyGatherCoverage();
+        void VerifyDirectionalGather();
+        void VerifyAngularPartition();
+        void VerifyHiZFootprints();
+        void VerifyLightingResponse()
+        {
+            VansSSGIHistory history;
+            VansGILightingChanges change;
+            change.local=VansGILightingBounds{{-1,-2,-3},{1,2,3}};
+            change.changeAmount=1.0f;
+            history.NotifyLighting(change,4.0f);
+            auto local=RecordLightingHistory(history,3u);
+            Expect(local.frameParams.w==2.0f && local.lightingMinimum==glm::vec4(-5,-6,-7,1),
+                "Initial GPU lighting response lost gather reach");
+            history.ResolveRecordedFrame(true);
+            change.local=VansGILightingBounds{{20,30,40},{21,31,41}};
+            change.changeAmount=0.125f;
+            history.NotifyLighting(change,0.0f);
+            local=RecordLightingHistory(history,3u);
+            Expect(local.lightingMinimum==glm::vec4(-5,-6,-7,1) &&
+                local.lightingMaximum==glm::vec4(21,31,41,5),
+                "GPU did not merge local scope with the accepted response");
+            history.ResolveRecordedFrame(false);
+            const auto retry=RecordLightingHistory(history,3u);
+            Expect(retry.lightingMinimum==local.lightingMinimum && retry.lightingMaximum==local.lightingMaximum &&
+                retry.frameParams.x==0.0f,"Rejected GPU output replaced accepted history");
+            history.ResolveRecordedFrame(true);
+            auto retained=RecordLightingHistory(history,1u);
+            Expect(retained.frameParams.w==2.0f && retained.lightingMinimum.w==0.125f,
+                "Pending probe work extended the previous abrupt weight");
+            history.ResolveRecordedFrame(true);
+            for(uint32_t i=0u;i<3u;++i)
+            {
+                const auto drained=RecordLightingHistory(history);
+                Expect(drained.frameParams.w==(i<2u?2.0f:0.0f),
+                    "GPU history did not retain two accepted frames after Classify demand ended");
+                history.ResolveRecordedFrame(true);
+            }
+        }
         void UploadGatherHiZ()
         {
             // 与硬件深度分开：正式 Hi-Z 查询读取正线性深度及保守 min mip。
@@ -289,8 +346,51 @@ namespace
         void Frame(VansSSGIHistory& history)
         {
             const auto write=history.WriteIndex();
-            Frame(write,history.PrepareFrame(Width,Height,{}));
+            Frame(write,RecordLightingHistory(history));
             history.ResolveRecordedFrame(true);
+        }
+        VansSSGIHistoryParameters RecordLightingHistory(VansSSGIHistory& history, uint32_t probePending = 0u)
+        {
+            if (!lightingHistorySets[0])
+            {
+                CreateBuffer(33,sizeof(VansSSGIHistoryFrameInput));
+                CreateBuffer(34,3u*sizeof(glm::vec4));
+                CreateBuffer(35,3u*sizeof(glm::vec4));
+                CreateBuffer(36,2u*sizeof(uint32_t));
+                std::vector<VkDescriptorSetLayoutBinding> bindings{
+                    {0u,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}
+                };
+                for (uint32_t i=1;i<=4;++i)
+                    bindings.push_back({i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
+                CreatePipelineBindings(14,"SSGI/SSGIAdvanceLightingcomp.spv",bindings,0,false);
+                for(uint32_t i=0;i<2;++i)
+                {
+                    const auto set=lightingHistorySets[i]=Allocate(pipelines[14].setLayout);
+                    BindBuffer(set,0,33);
+                    BindBuffer(set,1,35-i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    BindBuffer(set,2,34+i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    BindBuffer(set,3,36,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    BindBuffer(set,4,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                }
+            }
+            const auto input=history.PrepareFrame(Width,Height,{},probePending ? 2u : 0u);
+            std::memcpy(buffers[33].mapped,&input,sizeof(input));
+            static_cast<uint32_t*>(buffers[36].mapped)[1]=probePending;
+            Begin();
+            const auto& pipeline=pipelines[14];
+            const auto set=lightingHistorySets[history.WriteIndex()];
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
+            vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.layout,0,1,&set,0,nullptr);
+            vkCmdDispatch(command,1,1,1);
+            VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            host.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+            host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
+                0,1,&host,0,nullptr,0,nullptr);
+            Submit();
+            VansSSGIHistoryParameters output;
+            std::memcpy(&output,buffers[1].mapped,sizeof(output));
+            return output;
         }
         void Frame(uint32_t writeIndex, const VansSSGIHistoryParameters& params, bool uploadCurrentRaw = true)
         {
@@ -359,10 +459,10 @@ namespace
         Require(vkCreateCommandPool(device, &commandPool, nullptr, &commands), "command pool");
         VkCommandBufferAllocateInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; commandInfo.commandPool = commands; commandInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; commandInfo.commandBufferCount = 1;
         Require(vkAllocateCommandBuffers(device, &commandInfo, &command), "command buffer");
-        const VkDescriptorPoolSize poolSizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64}};
-        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; poolInfo.maxSets = 12; poolInfo.poolSizeCount = 4; poolInfo.pPoolSizes = poolSizes;
+        const VkDescriptorPoolSize poolSizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256}};
+        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; poolInfo.maxSets = 26; poolInfo.poolSizeCount = 4; poolInfo.pPoolSizes = poolSizes;
         Require(vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool), "descriptor pool");
         VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO}; samplerInfo.minFilter = samplerInfo.magFilter = VK_FILTER_NEAREST;
         samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -377,12 +477,28 @@ namespace
         {
             auto& image = images[slot];
             image.components = slot == MomentsA || slot == MomentsB ? 2u : 4u;
-            image.half = slot == RawHalf || slot == Raw || slot == HistoryA || slot == HistoryB || slot == MomentsA || slot == MomentsB || slot == Atrous || slot == GrassEnergy || slot == GatherCache || slot == GatherSurface;
+            image.half = slot == RawHalf || slot == Raw || slot == HistoryA || slot == HistoryB || slot == MomentsA || slot == MomentsB || slot == Atrous || slot == GrassEnergy || slot == GatherCache || slot == GatherSurface || slot==DirectionalCache || slot==DirectionalPrevious || slot==DirectionalSurface || slot==DirectionalWorld || slot==DirectionalIrradiance || slot==PartitionCache;
             image.format = image.half ? (image.components == 2 ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT) : VK_FORMAT_R32G32B32A32_SFLOAT;
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; info.imageType = VK_IMAGE_TYPE_2D; info.format = image.format;
             info.extent = {Width, Height, 1}; info.mipLevels = 1; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
             if(slot==RawHalf) info.extent={(Width+1)/2,(Height+1)/2,1};
             if(slot==GatherCache || slot==GatherSurface) info.extent={(Width+3)/4,(Height+3)/4,1};
+            if(slot>=DirectionalCache)
+            {
+                info.extent={(Width+15)/16,(Height+15)/16,1};
+                if(slot==DirectionalCache || slot==DirectionalPrevious)info.arrayLayers=64;
+                if(slot==PartitionCache || slot==PartitionLeaves)info.arrayLayers=32;
+                if(slot==PartitionGuide || slot==PartitionPreviousGuide)
+                {
+                    info.arrayLayers=16;
+                    info.format=image.format=VK_FORMAT_R32_SFLOAT;
+                    image.components=1;
+                }
+                if(slot==DirectionalIdentity || slot==DirectionalPreviousIdentity || slot==PartitionLeaves)
+                {info.format=image.format=VK_FORMAT_R32_UINT;image.components=1;}
+            }
+            if(slot==DirectionalWorld || slot==DirectionalMoments)info.extent={192,192,1};
+            if(slot==DirectionalIrradiance)info.extent={112,112,1};
             if(slot==GrassEnergy) info.extent={GrassEnergyLUT::Size,GrassEnergyLUT::Size,1};
             if(slot==GatherSky) { info.extent={1,1,1}; info.arrayLayers=6; info.flags=VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT; }
             if(slot==GatherIrradiance) info.extent={16,8,1};
@@ -390,6 +506,7 @@ namespace
             if(slot==GatherHiZ) info.mipLevels=4; // 17x13 -> 8x6 -> 4x3 -> 2x1。
             image.width=info.extent.width; image.height=info.extent.height;
             image.mipLevels=info.mipLevels;
+            image.layers=info.arrayLayers;
             info.tiling = VK_IMAGE_TILING_OPTIMAL; info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             Require(vkCreateImage(device, &info, nullptr, &image.image), "create image");
             VkMemoryRequirements requirements; vkGetImageMemoryRequirements(device, image.image, &requirements);
@@ -399,6 +516,10 @@ namespace
             VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; view.image = image.image; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = image.format; view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             if(slot==GatherSky) { view.viewType=VK_IMAGE_VIEW_TYPE_CUBE; view.subresourceRange.layerCount=6; }
             if(slot==GatherIrradiance || slot==GatherVisibility) view.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            if(slot==DirectionalCache || slot==DirectionalPrevious || slot==PartitionCache || slot==PartitionLeaves ||
+                slot==PartitionGuide || slot==PartitionPreviousGuide)
+            {view.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;view.subresourceRange.layerCount=info.arrayLayers;}
+            if(slot==DirectionalWorld || slot==DirectionalMoments || slot==DirectionalIrradiance)view.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             view.subresourceRange.levelCount=image.mipLevels;
             Require(vkCreateImageView(device, &view, nullptr, &image.view), "image view");
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -822,7 +943,7 @@ namespace
             auto prepareHalf=[&]()
             {
                 const auto write=halfOwner.WriteIndex();
-                history=halfOwner.PrepareFrame(Width,Height,{});
+                history=RecordLightingHistory(halfOwner);
                 std::memcpy(buffers[1].mapped,&history,sizeof(history));
                 BindImage(gatherSets[0],21,write?SurfaceA:SurfaceB);
                 return write;
@@ -853,7 +974,8 @@ namespace
                 for(uint32_t i=0;i<Count;++i)
                     if(i!=thin)Expect(result[i]==glm::vec4(0),"Half GI spread a one-pixel surface into sky");
                 if(frame<3)Expect(result[thin]==glm::vec4(0),"Uncovered thin surface was declared valid black history");
-                else Expect(colorMatches(glm::vec3(result[thin]),sky[0]) && result[thin].a>0,
+                else Expect(colorMatches(glm::vec3(result[thin]),sky[0]) &&
+                    (result[thin].a>0 || result[thin].a<=-1.0f),
                     "A one-pixel surface was not covered within four accepted phases or lost matching history");
             }
             position[thin]=glm::vec4(0);position[movedThin]=planePosition[movedThin];
@@ -883,7 +1005,7 @@ namespace
                         "Joint half GI upsample leaked between separated parallel surfaces");
             }
             VansGILightingChanges pulse;pulse.global=true;pulse.changeAmount=1;
-            halfOwner.NotifyLighting(pulse,0);halfOwner.SetProbeLightingPending(true);
+            halfOwner.NotifyLighting(pulse,0);halfOwner.SetProbeLightingInput(true);
             const auto write=prepareHalf();
             std::fill(halfColors.begin(),halfColors.end(),glm::vec4(.5f,.25f,.75f,0));
             Begin();Upload(RawHalf,halfColors);Submit();
@@ -1090,6 +1212,697 @@ namespace
     }
 }
 
+namespace
+{
+    void Fixture::VerifyDirectionalGather()
+    {
+        constexpr auto t=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,s=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        constexpr auto u=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,b=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        auto bindings=[](std::initializer_list<VkDescriptorSetLayoutBinding> list)
+        {std::vector<VkDescriptorSetLayoutBinding> result(list);for(auto& item:result)item.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;return result;};
+        auto producerBindings=bindings({
+            {0,t,1},{1,t,1},{2,t,1},{3,t,1},{4,t,1},{5,s,1},{6,s,1},{7,u,1},
+            {9,t,kGIMaximumRegionCount},{10,b,kGIMaximumRegionCount},{18,t,1},{19,t,1},{20,b,1},
+            {21,t,1},{22,t,1},{23,u,1},{24,b,1},{30,b,1},{31,t,kGIMaximumRegionCount},
+            {32,s,1},{33,t,1},{34,t,1},{35,b,1},{36,b,kGIMaximumRegionCount}});
+        auto reconstructBindings=bindings({
+            {0,t,1},{3,t,1},{4,t,1},{5,s,1},{6,u,1},{11,t,1},{21,t,kGIMaximumRegionCount},
+            {22,b,kGIMaximumRegionCount},{23,t,1},{24,t,1},{25,b,1},{26,b,1},{27,b,1},
+            {20,t,kGIMaximumRegionCount},{31,t,kGIMaximumRegionCount},{35,b,1},{36,b,kGIMaximumRegionCount}});
+        CreatePipelineBindings(6,"SSGIProbeCache/SSGIDirectionalProbeCachecomp.spv",producerBindings);
+        CreatePipelineBindings(7,"SSGI/SSGIDirectionalReconstructcomp.spv",reconstructBindings);
+        auto compactProducerBindings=producerBindings,compactReconstructBindings=reconstructBindings;
+        for(uint32_t binding:{37u,38u})
+        {
+            compactProducerBindings.push_back({binding,s,1,VK_SHADER_STAGE_COMPUTE_BIT});
+            compactReconstructBindings.push_back({binding,t,1,VK_SHADER_STAGE_COMPUTE_BIT});
+        }
+        CreatePipelineBindings(9,"SSGIProbeCache/SSGIPartitionProbeCachecomp.spv",compactProducerBindings,sizeof(uint32_t));
+        auto directBindings=compactReconstructBindings;
+        directBindings.push_back({40u,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2u,VK_SHADER_STAGE_COMPUTE_BIT});
+        CreatePipelineBindings(10,"SSGI/SSGIPartitionReconstructcomp.spv",directBindings,sizeof(uint32_t));
+        auto splitBindings=compactReconstructBindings;
+        splitBindings.push_back({SSGI_SPLIT_RECONSTRUCT_MASK_BINDING,b,1,VK_SHADER_STAGE_COMPUTE_BIT});
+        CreatePipelineBindings(12,"SSGI/SSGIPartitionScreenReconstructcomp.spv",splitBindings);
+        CreatePipelineBindings(13,"SSGI/SSGIPartitionWorldFallbackReconstructcomp.spv",splitBindings);
+        CreateBuffer(23,sizeof(DirectionalStatistics));CreateBuffer(24,48*256);CreateBuffer(25,16384);CreateBuffer(26,48*256);
+        CreateBuffer(32,VansVKSSGI::SplitReconstructMaskBytes(Width,Height));
+        auto producer=Allocate(pipelines[6].setLayout),reconstruct=Allocate(pipelines[7].setLayout);
+        BindImage(producer,0,Normal);BindImage(producer,1,GatherDepth);BindImage(producer,2,Position);
+        BindImage(producer,3,Material);BindImage(producer,4,GatherSky);BindImage(producer,5,DirectionalCache,true);
+        BindImage(producer,6,DirectionalSurface,true);BindBuffer(producer,7,19);
+        BindImage(producer,9,GatherVisibility,false,kGIMaximumRegionCount);BindBuffer(producer,10,21,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);
+        BindImage(producer,18,HistoryA);BindImage(producer,19,GatherHiZ);BindBuffer(producer,20,25,b);
+        BindImage(producer,21,SurfaceA);BindImage(producer,22,Motion);BindBuffer(producer,23,1);
+        BindBuffer(producer,24,25,b);BindBuffer(producer,30,25,b);BindImage(producer,31,GatherIrradiance,false,kGIMaximumRegionCount);
+        BindImage(producer,32,DirectionalIdentity,true);BindImage(producer,33,DirectionalPreviousIdentity);
+        BindImage(producer,34,DirectionalPrevious);BindBuffer(producer,35,23,b);BindBuffer(producer,36,24,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);
+        BindImage(reconstruct,0,Normal);BindImage(reconstruct,3,Position);BindImage(reconstruct,4,GatherSky);
+        BindImage(reconstruct,5,Raw,true);BindBuffer(reconstruct,6,19);BindImage(reconstruct,11,Material);
+        BindImage(reconstruct,21,GatherVisibility,false,kGIMaximumRegionCount);BindBuffer(reconstruct,22,21,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);
+        BindImage(reconstruct,23,DirectionalCache);BindImage(reconstruct,24,DirectionalSurface);
+        BindImage(reconstruct,20,DirectionalIrradiance,false,kGIMaximumRegionCount);
+        for(uint32_t binding:{25u,26u,27u})BindBuffer(reconstruct,binding,25,b);
+        BindImage(reconstruct,31,GatherIrradiance,false,kGIMaximumRegionCount);
+        BindBuffer(reconstruct,35,23,b);BindBuffer(reconstruct,36,24,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);
+        VansSSGIParameters info{};info.screenSize=glm::vec4(Width,Height,1.f/Width,1.f/Height);info.regionInfo=glm::vec4(0,32,.8f,0);
+        std::memcpy(buffers[19].mapped,&info,sizeof(info));
+        VansSSGIHistoryParameters history{};history.screenSize=info.screenSize;std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        const auto savedCamera=camera;
+        camera.viewMatrix=glm::mat4(1);camera.projectionMatrix=glm::perspective(glm::radians(60.f),float(Width)/Height,.1f,1000.f);
+        camera.viewProjectionMatrix=camera.projectionMatrix;std::memcpy(buffers[0].mapped,&camera,sizeof(camera));
+        Plane(90);
+        auto dispatch=[&](uint32_t pipeline,VkDescriptorSet set,uint32_t x,uint32_t y,uint32_t prepared=0u)
+        {
+            VkDescriptorSet sets[]={cameraSet,set};vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[pipeline].pipeline);
+            vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[pipeline].layout,0,2,sets,0,nullptr);
+            if(pipeline==9 || pipeline==10)
+                vkCmdPushConstants(command,pipelines[pipeline].layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(prepared),&prepared);
+            vkCmdDispatch(command,x,y,1);
+        };
+        const glm::vec3 sky(.25f,.5f,1.f);
+        Begin();Upload(Position,position);Upload(Normal,normal);Upload(Material,material);Upload(Motion,motion);
+        Upload(GatherDepth,std::vector<glm::vec4>(Count,glm::vec4(.5f)));UploadGatherHiZ();
+        // 这里输入真实 L；若路径错误沿用 E/π，常量场数值会差一个 π。
+        VkClearColorValue color{{sky.r,sky.g,sky.b,1}};VkImageSubresourceRange cube{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,6};
+        vkCmdClearColorImage(command,images[GatherSky].image,VK_IMAGE_LAYOUT_GENERAL,&color,1,&cube);Barrier();
+        dispatch(6,producer,(Width+15)/16,(Height+15)/16);Barrier();dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+        for(const auto& value:Read(Raw))Expect(glm::all(glm::lessThan(glm::abs(glm::vec3(value)-sky),glm::vec3(.004f))),
+            "Directional gather failed constant-L energy conservation");
+        const auto counts=*reinterpret_cast<const DirectionalStatistics*>(buffers[23].mapped);
+        Expect(counts[4]==128u && counts[5]==0u && counts[6]==128u && counts[7]==0u && counts[8]==2u && counts[12]==Count && counts[13]==0u,
+            "Directional GPU counts do not match executed cold-history sky queries");
+
+        auto compactProducer=Allocate(pipelines[9].setLayout),compactReconstruct=Allocate(pipelines[10].setLayout);
+        const VkDescriptorImageInfo weightSlots[]={
+            {sampler,images[SurfaceA].view,VK_IMAGE_LAYOUT_GENERAL},
+            {sampler,images[SurfaceB].view,VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet weightBinding{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        weightBinding.dstSet=compactReconstruct;weightBinding.dstBinding=40u;
+        weightBinding.descriptorCount=2u;weightBinding.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        weightBinding.pImageInfo=weightSlots;
+        vkUpdateDescriptorSets(device,1,&weightBinding,0,nullptr);
+        auto copyBindings=[&](VkDescriptorSet source,VkDescriptorSet destination,const std::vector<VkDescriptorSetLayoutBinding>& definitions)
+        {
+            for(const auto& definition:definitions)
+            {
+                VkCopyDescriptorSet copy{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};copy.srcSet=source;copy.dstSet=destination;
+                copy.srcBinding=copy.dstBinding=definition.binding;copy.descriptorCount=definition.descriptorCount;
+                vkUpdateDescriptorSets(device,0,nullptr,1,&copy);
+            }
+        };
+        const auto bindCompactProducer = [&]()
+        {
+            copyBindings(producer,compactProducer,producerBindings);
+            BindImage(compactProducer,5,PartitionGuide,true);
+            BindImage(compactProducer,34,PartitionPreviousGuide);
+        };
+        bindCompactProducer();
+        copyBindings(reconstruct,compactReconstruct,reconstructBindings);
+        BindImage(compactProducer,37,PartitionCache,true);BindImage(compactProducer,38,PartitionLeaves,true);
+        BindImage(compactReconstruct,37,PartitionCache);BindImage(compactReconstruct,38,PartitionLeaves);
+        const auto compactOutputDigest = [&]()
+        {
+            uint64_t digest = 14695981039346656037ull;
+            const auto append = [&](const void* data, size_t count)
+            {
+                const auto* bytes = static_cast<const uint8_t*>(data);
+                for(size_t i=0;i<count;++i)
+                {
+                    digest ^= bytes[i];
+                    digest *= 1099511628211ull;
+                }
+            };
+            for(ImageSlot image : {PartitionCache, PartitionLeaves, PartitionGuide, DirectionalIdentity, DirectionalSurface})
+            {
+                const auto bytes = ReadImageToHost(image);
+                append(buffers[3].mapped, static_cast<size_t>(bytes));
+            }
+            append(buffers[23].mapped, sizeof(DirectionalStatistics));
+            return digest;
+        };
+        const uint32_t compactGroupsX=(Width+VansVKSSGI::DirectionalTileSize/2u+VansVKSSGI::DirectionalTileSize-1u)/VansVKSSGI::DirectionalTileSize;
+        const uint32_t compactGroupsY=(Height+7u)/8u;
+        const auto splitGroups=VansVKSSGI::SplitReconstructGroups(Width,Height);
+        Expect(splitGroups==glm::uvec2(compactGroupsX,compactGroupsY),"Split and direct group coverage differ");
+        auto splitScreen=Allocate(pipelines[12].setLayout),splitWorld=Allocate(pipelines[13].setLayout);
+        const auto refreshSplitBindings=[&]()
+        {
+            copyBindings(compactReconstruct,splitScreen,compactReconstructBindings);
+            copyBindings(compactReconstruct,splitWorld,compactReconstructBindings);
+            BindBuffer(splitScreen,SSGI_SPLIT_RECONSTRUCT_MASK_BINDING,32,b);
+            BindBuffer(splitWorld,SSGI_SPLIT_RECONSTRUCT_MASK_BINDING,32,b);
+        };
+        refreshSplitBindings();
+        uint32_t splitCases=0;
+        const auto verifySplit=[&](int maskPattern)
+        {
+            std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+            Begin();Barrier();dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY);
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+            const auto reference=Read(Raw);
+            const auto referenceStats=*static_cast<const DirectionalStatistics*>(buffers[23].mapped);
+            std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+            std::memset(buffers[32].mapped,0xff,size_t(buffers[32].size));
+            Begin();Upload(Raw,std::vector<glm::vec4>(Count,glm::vec4(std::numeric_limits<float>::quiet_NaN())));Barrier();
+            dispatch(12,splitScreen,splitGroups.x,splitGroups.y);Barrier();dispatch(13,splitWorld,splitGroups.x,splitGroups.y);
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+            const auto actual=Read(Raw);
+            const auto actualStats=*static_cast<const DirectionalStatistics*>(buffers[23].mapped);
+            for(uint32_t field:{3u,12u,13u,14u})Expect(actualStats[field]==referenceStats[field],"Split reconstruction double-counted or lost a pixel/statistic");
+            const auto orderedHalf=[](float value)
+            {const uint32_t bits=glm::packHalf1x16(value);return int((bits&0x8000u)?0x8000u-(bits&0x7fffu):0x8000u+bits);};
+            for(uint32_t pixel=0;pixel<Count;++pixel)
+            {
+                for(uint32_t channel=0;channel<4;++channel)Expect(std::isfinite(actual[pixel][channel])&&std::isfinite(reference[pixel][channel]),"Split reconstruction left an unwritten/nonfinite raw pixel");
+                for(uint32_t channel=0;channel<3;++channel)
+                    Expect(std::abs(actual[pixel][channel]-reference[pixel][channel])<=.002f ||
+                        std::abs(orderedHalf(actual[pixel][channel])-orderedHalf(reference[pixel][channel]))<=1,
+                        "Split reconstruction changed same-input direct RGB");
+                if(actual[pixel].a<0 || reference[pixel].a<0)
+                    Expect(actual[pixel].a==reference[pixel].a,"Split reconstruction changed an encoded confidence/response bucket");
+                else Expect(std::abs(orderedHalf(actual[pixel].a)-orderedHalf(reference[pixel].a))<=1,
+                    "Split reconstruction changed positive confidence beyond one half ULP");
+            }
+            const auto* mask=static_cast<const uint32_t*>(buffers[32].mapped);uint32_t masked=0,validCount=0;
+            for(uint32_t gy=0;gy<splitGroups.y;++gy)for(uint32_t gx=0;gx<splitGroups.x;++gx)
+            for(uint32_t lane=0;lane<SSGI_SPLIT_RECONSTRUCT_GROUP_SIZE_X*SSGI_SPLIT_RECONSTRUCT_GROUP_SIZE_Y;++lane)
+            {
+                const int x=int(gx*SSGI_SPLIT_RECONSTRUCT_GROUP_SIZE_X+lane%SSGI_SPLIT_RECONSTRUCT_GROUP_SIZE_X)-SSGI_SPLIT_RECONSTRUCT_PIXEL_SHIFT_X;
+                const uint32_t y=gy*SSGI_SPLIT_RECONSTRUCT_GROUP_SIZE_Y+lane/SSGI_SPLIT_RECONSTRUCT_GROUP_SIZE_X;
+                const bool inside=x>=0&&x<int(Width)&&y<Height;
+                const bool valid=inside&&position[y*Width+uint32_t(x)].w>0&&position[y*Width+uint32_t(x)].w<camera.cameraParams.y;
+                const bool bit=(mask[(gy*splitGroups.x+gx)*SSGI_SPLIT_RECONSTRUCT_MASK_WORD_COUNT+lane/32u]&(1u<<(lane%32u)))!=0;
+                Expect(!bit||valid,"Split mask retained a border/invalid-pixel bit or a stale group");
+                if(valid){++validCount;if(maskPattern>=0)Expect(bit==(maskPattern==1||(maskPattern==2&&x<12)),"Split mask classification differs from the independent plane fixture");}
+                masked+=bit?1u:0u;
+            }
+            Expect(masked==actualStats[14]&&validCount==actualStats[12],"Split mask population/odd group coverage differs from executed statistics");
+            ++splitCases;
+        };
+        std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+        Begin();Barrier();dispatch(9,compactProducer,2,1);Barrier();dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY);
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+        for(const auto& value:Read(Raw))Expect(glm::all(glm::lessThan(glm::abs(glm::vec3(value)-sky),glm::vec3(.004f))),
+            "Partition reconstruction failed constant-L conservation");
+        const auto compactCounts=*reinterpret_cast<const DirectionalStatistics*>(buffers[23].mapped);
+        Expect(compactCounts[4]==62u&&compactCounts[5]==0u&&compactCounts[6]==62u&&compactCounts[8]==2u&&compactCounts[12]==Count,
+            "Partition counters counted expanded guide cells as independent rays");
+        std::cout<<"SSGI compact cold output digest="<<compactOutputDigest()<<'\n';
+        const auto splitOriginalSurface=Read(DirectionalSurface);
+        const auto savedSurfaceA=Read(SurfaceA),savedSurfaceB=Read(SurfaceB);
+        const glm::vec4 invalidProbe(0,1,0,camera.cameraParams.y);
+        Begin();
+        Upload(DirectionalSurface,std::vector<glm::vec4>(splitOriginalSurface.size(),invalidProbe));
+        Upload(SurfaceA,std::vector<glm::vec4>(Count,glm::vec4(1,0,0,0)));
+        Upload(SurfaceB,std::vector<glm::vec4>(Count,glm::vec4(-1)));
+        Barrier();
+        dispatch(9,compactProducer,2,1,1);
+        Barrier();Submit();
+        for(const auto& surface:Read(DirectionalSurface))
+            Expect(surface==invalidProbe,"Cache trace overwrote the prepared uniform surface");
+        for(uint32_t slot:{1u,2u})
+        {
+            std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+            Begin();Barrier();dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY,slot);
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+            const auto actual=*static_cast<const DirectionalStatistics*>(buffers[23].mapped);
+            Expect(actual[12]==Count && actual[14]==(slot==1u?0u:Count),
+                "Direct reconstruction did not use the selected prepared coverage slot");
+        }
+        Begin();Upload(SurfaceA,savedSurfaceA);Upload(SurfaceB,savedSurfaceB);
+        Upload(DirectionalSurface,splitOriginalSurface);Barrier();Submit();
+        verifySplit(0);
+        Begin();Upload(DirectionalSurface,std::vector<glm::vec4>(splitOriginalSurface.size(),glm::vec4(0,1,0,camera.cameraParams.y)));Barrier();Submit();
+        verifySplit(1);
+        auto mixedSurface=splitOriginalSurface;mixedSurface[0]=glm::vec4(0,1,0,camera.cameraParams.y);
+        Begin();Upload(DirectionalSurface,mixedSurface);Barrier();Submit();verifySplit(2);
+        Begin();Upload(DirectionalSurface,splitOriginalSurface);Barrier();Submit();
+        const auto validCorner=position[0];position[0].w=0;
+        Begin();Upload(Position,position);Barrier();Submit();verifySplit(0);
+        position[0]=validCorner;Begin();Upload(Position,position);Barrier();Submit();
+        const auto leafReadback=Read(PartitionLeaves);
+        std::array<std::array<glm::dvec3,31>,2> compactDirections{},compactLight{};
+        std::array<std::array<double,31>,2> compactAngles{};
+        std::vector<glm::vec4> compactField(64,glm::vec4(0));
+        for(uint32_t tap=0;tap<2;++tap)for(uint32_t direction=0;direction<31;++direction)
+        {
+            const uint32_t packed=glm::floatBitsToUint(leafReadback[direction*2+tap].x),leaf=packed&127u;
+            const uint32_t resolution=leaf<16?4:8,index=leaf<16?leaf:leaf-16;
+            const double x=(double(index%resolution)+(double((packed>>7)&1023)+.5)/1024)/resolution;
+            const double y=2*(double(index/resolution)+(double((packed>>17)&1023)+.5)/1024)/resolution-1;
+            const double r=std::sqrt(std::max(0.0,1-y*y));const glm::dvec3 omega(r*std::cos(2*glm::pi<double>()*x),y,r*std::sin(2*glm::pi<double>()*x));
+            compactDirections[tap][direction]=omega;compactAngles[tap][direction]=4*glm::pi<double>()/(resolution*resolution);
+            compactLight[tap][direction]=glm::dvec3(.2+.8*std::max(omega.x,0.),.1+.6*omega.y*omega.y,.3+.4*std::max(omega.z,0.));
+            compactField[direction*2+tap]=glm::vec4(glm::vec3(compactLight[tap][direction]),1);
+        }
+        for(uint32_t pixel=0;pixel<Count;++pixel)
+        {
+            const float phase=float(pixel%11)*.21f;
+            normal[pixel]=glm::vec4(glm::normalize(glm::vec3(std::sin(phase),std::cos(phase)*.6f,1.f)),0);
+        }
+        Begin();Upload(Normal,normal);Upload(PartitionCache,compactField);Barrier();
+        dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY);Submit();
+        const auto compactIntegrated=Read(Raw);double compactMaximumError=0;
+        verifySplit(-1);
+        for(uint32_t pixel=0;pixel<Count;++pixel)
+        {
+            const double coordinate=(double(pixel%Width)-8)/16,blend=coordinate-std::floor(coordinate);
+            const int base=int(std::floor((double(pixel%Width/8*8)-8)/16));glm::dvec3 expected(0);
+            for(uint32_t tap=0;tap<2;++tap)
+            {
+                const uint32_t anchor=uint32_t(std::clamp(base+int(tap),0,1));glm::dvec3 sum(0);double mass=0;
+                for(uint32_t direction=0;direction<31;++direction)
+                {
+                    const double weight=std::max(glm::dot(glm::dvec3(normal[pixel]),compactDirections[anchor][direction]),0.0)*compactAngles[anchor][direction];
+                    sum+=compactLight[anchor][direction]*weight;mass+=weight;
+                }
+                expected+=sum/mass*(tap?blend:1-blend);
+            }
+            compactMaximumError=std::max(compactMaximumError,glm::length(glm::dvec3(compactIntegrated[pixel])-expected));
+        }
+        Expect(compactMaximumError<.005,"Partition integration lost per-pixel normals or mixed leaf solid angles");
+        for(auto& n:normal)n.w=1;
+        material.assign(Count,glm::vec4(0,0,10,0));
+        Begin();Upload(Normal,normal);Upload(Material,material);Barrier();
+        dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY);Submit();
+        const auto compactLeafIntegrated=Read(Raw);double compactLeafError=0;
+        for(uint32_t pixel=0;pixel<Count;++pixel)
+        {
+            const double coordinate=(double(pixel%Width)-8)/16,blend=coordinate-std::floor(coordinate);
+            const int base=int(std::floor((double(pixel%Width/8*8)-8)/16));glm::dvec3 front(0),back(0);
+            for(uint32_t tap=0;tap<2;++tap)
+            {
+                const uint32_t anchor=uint32_t(std::clamp(base+int(tap),0,1));glm::dvec3 sumFront(0),sumBack(0);double massFront=0,massBack=0;
+                for(uint32_t direction=0;direction<31;++direction)
+                {
+                    const double cosine=glm::dot(glm::dvec3(normal[pixel]),compactDirections[anchor][direction]);
+                    const double a=std::max(cosine,0.0)*compactAngles[anchor][direction],b=std::max(-cosine,0.0)*compactAngles[anchor][direction];
+                    sumFront+=compactLight[anchor][direction]*a;massFront+=a;
+                    sumBack+=compactLight[anchor][direction]*b;massBack+=b;
+                }
+                front+=sumFront/massFront*(tap?blend:1-blend);back+=sumBack/massBack*(tap?blend:1-blend);
+            }
+            const auto expected=glm::mix(front,glm::max(front,back),.7);
+            compactLeafError=std::max(compactLeafError,glm::length(glm::dvec3(compactLeafIntegrated[pixel])-expected));
+        }
+        Expect(compactLeafError<.005,"Partition thin leaf lost independently integrated hemispheres");
+        verifySplit(-1);
+        material.assign(Count,glm::vec4(0,0,1,0));
+        Begin();Upload(Material,material);Barrier();Submit();
+        Begin();Upload(PartitionCache,std::vector<glm::vec4>(64,glm::vec4(0,0,0,1)));Barrier();
+        dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY);Submit();
+        for(const auto& value:Read(Raw))Expect(glm::vec3(value)==glm::vec3(0),"Known-black partition injected sky");
+        verifySplit(-1);
+        Begin();Upload(PartitionCache,std::vector<glm::vec4>(64,glm::vec4(.4f)));Barrier();
+        dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY);Submit();
+        for(const auto& value:Read(Raw))
+            Expect(std::abs(value.x-.4f)<.001f && value.a==-1793.0f,
+                "A mostly available direction was treated as missing or renormalized to full radiance");
+        verifySplit(-1);
+        std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+        Begin();Upload(PartitionCache,std::vector<glm::vec4>(64,glm::vec4(0)));Barrier();dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY);
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+        Expect(static_cast<const uint32_t*>(buffers[23].mapped)[13]==Count,"Unknown partition became known black");
+        verifySplit(-1);
+        std::cout<<"SSGI_PARTITION_PRODUCTION_GPU_PASS rays=62 constantL=1 perPixelNormals=221 thinLeaf=1 knownBlack=1 unknown=1 maxError="<<compactMaximumError<<" thinLeafError="<<compactLeafError<<'\n';
+
+        // 独立双精度球面角域 oracle，验证相同缓存下不同像素法线分别积分。
+        std::array<glm::dvec3,64> directions{},radiance{};std::array<double,64> angles{};
+        auto decode=[](double x,double y)
+        {
+            glm::dvec3 n(x,y,1.-std::abs(x)-std::abs(y));
+            if(n.z<0.){const double a=n.x;n.x=(1.-std::abs(n.y))*(a>=0.?1.:-1.);n.y=(1.-std::abs(a))*(n.y>=0.?1.:-1.);}
+            return glm::normalize(glm::dvec3(n.x,n.z,n.y));
+        };
+        auto triangle=[](glm::dvec3 a,glm::dvec3 b,glm::dvec3 c)
+        {return 2.*std::atan2(std::abs(glm::dot(a,glm::cross(b,c))),1.+glm::dot(a,b)+glm::dot(b,c)+glm::dot(c,a));};
+        std::vector<glm::vec4> field(images[DirectionalCache].width*images[DirectionalCache].height*64);
+        double area=0.;
+        for(uint32_t i=0;i<64;++i)
+        {
+            const double x=double(i%8)/4.-1.,y=double(i/8)/4.-1.;
+            directions[i]=decode(x+.125,y+.125);
+            // 格子恰好沿 oct fold 的一条对角线切开，选择对应三角剖分。
+            const auto a=decode(x,y),b0=decode(x+.25,y),c=decode(x+.25,y+.25),d=decode(x,y+.25);
+            const bool reverse=(i%8<4)==(i/8<4);
+            angles[i]=reverse?triangle(a,b0,d)+triangle(b0,c,d):triangle(a,b0,c)+triangle(a,c,d);area+=angles[i];
+            const auto omega=directions[i];radiance[i]=glm::dvec3(.2+.8*std::max(omega.x,0.),.1+.6*omega.y*omega.y,.3+.4*std::max(omega.z,0.));
+            for(uint32_t tap=0;tap<2;++tap)field[i*2+tap]=glm::vec4(glm::vec3(radiance[i]),1);
+        }
+        Expect(std::abs(area-4.*glm::pi<double>())<1e-10,"Directional oracle does not cover the full sphere");
+        for(uint32_t i=0;i<Count;++i)
+        {
+            const float phase=float(i%11)*.21f;
+            normal[i]=glm::vec4(glm::normalize(glm::vec3(std::sin(phase),std::cos(phase)*.6f,1.f)),0);
+        }
+        Begin();Upload(Normal,normal);Upload(DirectionalCache,field);Barrier();
+        dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);Submit();const auto integrated=Read(Raw);
+        double maximumError=0.;
+        for(uint32_t pixel=0;pixel<Count;++pixel)
+        {
+            glm::dvec3 sum(0);double mass=0.;
+            for(uint32_t i=0;i<64;++i){const double weight=std::max(glm::dot(glm::dvec3(normal[pixel]),directions[i]),0.)*angles[i];sum+=radiance[i]*weight;mass+=weight;}
+            const auto error=glm::abs(glm::dvec3(integrated[pixel])-sum/mass);
+            maximumError=std::max(maximumError,std::max(error.x,std::max(error.y,error.z)));
+        }
+        Expect(maximumError<.004,"Directional reconstruction reused anchor irradiance instead of per-pixel normal integration");
+
+        VansSceneGeometrySnapshot geometry;std::string error;
+        Expect(geometry.opaque.Build({{{-3,-3,-10},{3,-3,-10},{-3,3,-10},{0,0,1},0,true},
+            {{3,-3,-10},{3,3,-10},{-3,3,-10},{0,0,1},0,true}},error),"Directional world fixture geometry failed");
+        GIResolvedRegion domain;domain.mode=GIProbeRegionMode::Adaptive;domain.volumeMin={-4,-4,-16};domain.volumeSize={8,8,8};
+        VansGIFixedWorldSettings worldSettings;VansGIProbeLayout layout;
+        Expect(layout.BuildFixedWorld(domain,worldSettings,geometry,nullptr,1,error),"Directional fixed-world fixture layout failed");
+        std::vector<std::vector<VansGIProbeAtlasResidency::Source>> sources(1);
+        for(const auto& p:layout.Positions())sources[0].push_back({glm::vec3(p.positionAndSpacing),true});
+        VansGIProbeAtlasResidency pool;
+        Expect(pool.Configure(sources,8u*1024u*1024u,1,error,true),"Directional fixed-world fixture pool failed");
+        auto packet=BuildGIProbeLayoutGPUData({domain},&layout);const auto residency=pool.GPUData();
+        packet[4].x=uint32_t(packet.size());packet.insert(packet.end(),residency.begin(),residency.end());
+        Expect(packet.size()*16<=buffers[25].size,"Directional fixture layout buffer too small");
+        std::memcpy(buffers[25].mapped,packet.data(),packet.size()*16);
+        auto* states=static_cast<glm::uvec4*>(buffers[26].mapped);
+        for(uint32_t slot=0;slot<256;++slot)
+        {
+            states[slot*3]=glm::uvec4(0,0,0,glm::floatBitsToUint(1.f));
+            states[slot*3+2]=glm::uvec4(1,1,400,residency[residency[1].x+slot].y);
+        }
+        BindBuffer(producer,10,26,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);BindBuffer(reconstruct,22,26,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);
+        BindImage(producer,9,DirectionalMoments,false,kGIMaximumRegionCount);BindImage(reconstruct,21,DirectionalMoments,false,kGIMaximumRegionCount);
+        BindImage(producer,31,DirectionalWorld,false,kGIMaximumRegionCount);BindImage(reconstruct,31,DirectionalWorld,false,kGIMaximumRegionCount);
+        for(uint32_t binding:{24u,30u})BindBuffer(producer,binding,24,b);
+        for(uint32_t binding:{26u,27u})BindBuffer(reconstruct,binding,24,b);
+        bindCompactProducer();
+        for(uint32_t test=0;test<4;++test)
+        {
+            if(test==3)
+            {
+                bool invalidated=false;
+                for(uint32_t probe=0;probe<layout.Positions().size();++probe)
+                    if(glm::vec3(layout.Positions()[probe].positionAndSpacing)==glm::vec3(0,0,-12))
+                    {
+                        const uint32_t slot=pool.Slot(0,probe);Expect(slot!=VansGIProbeAtlasResidency::Invalid,"Partial fixture source is not resident");
+                        states[slot*3+2].x=0;invalidated=true;
+                    }
+                Expect(invalidated,"Partial fixture has no deliberately cold source");
+            }
+            std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+            std::vector<glm::vec4> world(192*192);
+            for(uint32_t y=0;y<192;++y)for(uint32_t x=0;x<192;++x)
+            {
+                const auto omega=decode((std::clamp(int(x%12)-1,0,9)+.5)/5.-1.,(std::clamp(int(y%12)-1,0,9)+.5)/5.-1.);
+                const glm::vec3 value(.2+.8*std::max(omega.x,0.),.1+.6*omega.y*omega.y,.3+.4*std::max(omega.z,0.));
+                world[y*192+x]=glm::vec4(test==3?glm::vec3(.25f):(test?glm::vec3(0):value),test==2?0.f:1.f);
+            }
+            Begin();Upload(DirectionalWorld,world);Upload(DirectionalMoments,std::vector<glm::vec4>(192*192,glm::vec4(1)));
+            Barrier();dispatch(6,producer,(Width+15)/16,(Height+15)/16);Barrier();dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+            const auto result=Read(Raw);const auto* actual=static_cast<const uint32_t*>(buffers[23].mapped);
+            Expect(actual[15]==0 && actual[6]==128u,"Directional world query substituted sky or skipped world L");
+            Expect(test>=2?(actual[7]==128u && actual[13]==Count):(actual[7]==0u && actual[13]==0u),
+                "Directional world query confused known black and unknown angular coverage");
+            for(uint32_t pixel=0;pixel<Count;++pixel)
+            {
+                if(test==3)
+                {
+                    Expect(result[pixel].x>.001f && result[pixel].x<=.251f,
+                        "A cold neighbor discarded readable world L or renormalized missing weight into complete lighting");
+                    continue;
+                }
+                glm::dvec3 expected(0);double mass=0;
+                if(test==0)for(uint32_t i=0;i<64;++i)
+                {
+                    const auto omega=decode((std::floor((double(i%8)+.5)/8.*10.)+.5)/5.-1.,
+                        (std::floor((double(i/8)+.5)/8.*10.)+.5)/5.-1.);
+                    const glm::dvec3 value(.2+.8*std::max(omega.x,0.),.1+.6*omega.y*omega.y,.3+.4*std::max(omega.z,0.));
+                    const double weight=std::max(glm::dot(glm::dvec3(normal[pixel]),directions[i]),0.)*angles[i];
+                    expected+=value*weight;mass+=weight;
+                }
+                if(test==0)expected/=mass;
+                const auto delta=glm::abs(glm::dvec3(result[pixel])-expected);
+                Expect(std::max(delta.x,std::max(delta.y,delta.z))<.005,"Directional world L disagrees with angular oracle");
+            }
+            std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+            Begin();Barrier();dispatch(9,compactProducer,(Width+15)/16,(Height+15)/16);
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+            const auto compactWorldCounts = *static_cast<const DirectionalStatistics*>(buffers[23].mapped);
+            Expect(compactWorldCounts[4] == 62u && compactWorldCounts[6] == 62u && compactWorldCounts[15] == 0u,
+                "Partition world fixture did not exercise world radiance");
+            std::cout<<"SSGI compact fixed world "<<test<<" output digest="<<compactOutputDigest()<<'\n';
+        }
+        // 两侧空间支持的 L 不同：薄叶背面必须重新选择偏移、可见性和 probe 邻居。
+        for(uint32_t slot=0;slot<256;++slot)states[slot*3+2].x=1;
+        Plane(90);
+        for(auto& n:normal)n.w=1.f;
+        for(auto& m:material)m.z=10.f;
+        std::vector<glm::vec4> twoSidedWorld(192*192,glm::vec4(0,0,0,1));
+        for(uint32_t slot=0;slot<256;++slot)
+        {
+            const uint32_t probe=residency[residency[1].x+slot].x;
+            if(probe==VansGIProbeAtlasResidency::Invalid)continue;
+            const float value=layout.Positions()[probe].positionAndSpacing.z<-10.f?.8f:.1f;
+            const uint32_t tx=(slot%16)*12,ty=(slot/16)*12;
+            for(uint32_t y=0;y<12;++y)for(uint32_t x=0;x<12;++x)
+                twoSidedWorld[(ty+y)*192+tx+x]=glm::vec4(value,value,value,1);
+        }
+        Begin();Upload(Position,position);Upload(Normal,normal);Upload(Material,material);Upload(DirectionalWorld,twoSidedWorld);
+        Barrier();dispatch(6,producer,(Width+15)/16,(Height+15)/16);Barrier();dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);Submit();
+        const auto leafCached=Read(Raw),leafDirections=Read(DirectionalCache);
+        double front=0.,back=0.,frontMass=0.,backMass=0.;
+        for(uint32_t i=0;i<64;++i)
+        {
+            const double a=std::max(directions[i].z,0.)*angles[i],b=std::max(-directions[i].z,0.)*angles[i];
+            front+=leafDirections[i*2].r*a;back+=leafDirections[i*2].r*b;frontMass+=a;backMass+=b;
+        }
+        front/=frontMass;back/=backMass;
+        Expect(back>front+.1,"Thin-leaf reverse directions reused the front world-probe stencil");
+        const double leafExpected=front+.7*(std::max(front,back)-front);
+        const uint32_t center=(Height/2)*Width+Width/2;
+        Expect(std::abs(leafCached[center].r-leafExpected)<.02,"Thin-leaf cached reconstruction lost reverse lighting");
+        Begin();Upload(DirectionalSurface,std::vector<glm::vec4>(2,glm::vec4(0,1,0,1000)));
+        Barrier();dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);Submit();
+        const auto leafFallback=Read(Raw);
+        Expect(std::abs(leafFallback[center].r-leafExpected)<.02,"Thin-leaf per-pixel world fallback reused front visibility");
+        std::cout<<"SSGI_DIRECTIONAL_THIN_LEAF_GPU_PASS front="<<front<<" back="<<back
+            <<" cached="<<leafCached[center].r<<" fallback="<<leafFallback[center].r<<'\n';
+        // 无锚点回退显式读取 E/π；前面的同一生产 shader 参数保留完整方向参考。
+        std::vector<glm::vec4> irradiance(112*112,glm::vec4(0));
+        for(uint32_t slot=0;slot<256;++slot)
+        {
+            const uint32_t probe=residency[residency[1].x+slot].x;
+            if(probe==VansGIProbeAtlasResidency::Invalid)continue;
+            const float e=(layout.Positions()[probe].positionAndSpacing.z<-10.f?.8f:.1f)*glm::pi<float>();
+            for(uint32_t y=0;y<7;++y)for(uint32_t x=0;x<7;++x)
+                irradiance[((slot/16)*7+y)*112+(slot%16)*7+x]=glm::vec4(e,e,e,1);
+        }
+        info.directionalReconstruction.x=1.f;std::memcpy(buffers[19].mapped,&info,sizeof(info));
+        std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+        Begin();Upload(DirectionalIrradiance,irradiance);Barrier();dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+        const auto irradianceResult=Read(Raw);
+        Expect(std::abs(irradianceResult[center].r-leafExpected)<.02,"Unsupported-pixel DDGI E/pi fallback lost leaf hemispheres or added world GI twice");
+        Expect(static_cast<const uint32_t*>(buffers[23].mapped)[3]==Count,"DDGI E/pi fallback was not counted separately");
+        copyBindings(reconstruct,compactReconstruct,reconstructBindings);refreshSplitBindings();verifySplit(1);
+        const auto unavailableSurface=Read(DirectionalSurface);
+        Begin();Upload(DirectionalSurface,std::vector<glm::vec4>(unavailableSurface.size(),glm::vec4(0,0,1,10)));
+        Upload(PartitionCache,std::vector<glm::vec4>(64,glm::vec4(0)));
+        Barrier();Submit();verifySplit(1);
+        Expect(std::abs(Read(Raw)[center].r-leafExpected)<.02,
+            "Geometry-matched screen probes with no usable lighting did not fall back to published E/pi");
+        Begin();Upload(PartitionCache,std::vector<glm::vec4>(64,glm::vec4(0,0,0,1)));
+        Barrier();Submit();verifySplit(0);
+        Expect(glm::vec3(Read(Raw)[center])==glm::vec3(0),
+            "Known-black screen lighting was incorrectly replaced by world irradiance");
+        Begin();Upload(PartitionCache,std::vector<glm::vec4>(64,glm::vec4(.02f,.02f,.02f,.001f)));
+        Barrier();Submit();verifySplit(0);
+        const auto smallCoverage=Read(Raw)[center];
+        Expect(smallCoverage.a==-1089.0f && std::abs(smallCoverage.r-.02f)<.001f,
+            "Positive low directional coverage rounded to missing or used the world-only fallback");
+        std::vector<glm::vec4> backOnly(128,glm::vec4(0));
+        for(uint32_t direction=0;direction<64;++direction)
+            if(directions[direction].z<0.0)
+                backOnly[2*direction]=backOnly[2*direction+1]=glm::vec4(.3f,.3f,.3f,1.f);
+        Begin();Upload(DirectionalCache,backOnly);Barrier();
+        dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);Submit();
+        const auto backOnlyCoverage=Read(Raw)[center];
+        Expect(backOnlyCoverage.a==-1089.0f && std::abs(backOnlyCoverage.r-.21f)<.002f,
+            "A thin leaf lost its usable back-only lighting or certified an unknown front");
+        Begin();Upload(DirectionalSurface,unavailableSurface);Barrier();Submit();
+        std::cout<<"SSGI_SCREEN_LIGHT_AVAILABILITY_GPU_PASS missingUsesPublishedE=1 knownBlack=1 positiveQuantization=1 backOnly=1 split=1\n";
+        Begin();Upload(DirectionalIrradiance,std::vector<glm::vec4>(112*112,glm::vec4(0)));Barrier();
+        dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);Submit();
+        for(const auto& value:Read(Raw))
+            Expect(glm::vec3(value)==glm::vec3(0) && value.a>=-1024.0f,
+                "Known-black E/pi fallback injected light or lost availability");
+        verifySplit(1);
+        for(uint32_t slot=0;slot<256;++slot)states[slot*3+2].x=0;
+        std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+        Begin();Upload(DirectionalIrradiance,irradiance);Barrier();dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+        for(const auto& value:Read(Raw))
+            Expect(glm::vec3(value)==glm::vec3(0) && value.a==-1025.0f,
+                "Unpublished E/pi fallback became available light");
+        Expect(static_cast<const uint32_t*>(buffers[23].mapped)[13]==Count,"Unpublished E/pi fallback lost its unknown publication state");
+        verifySplit(1);
+        std::cout<<"SSGI_UNSUPPORTED_IRRADIANCE_GPU_PASS leafSides=1 EdivPi=1 separateCounter=1 knownBlack=1 unpublished=1\n";
+        std::cout<<"SSGI_DIRECTIONAL_WORLD_GPU_PASS fixedDirectory=1 generations=1 allScreenMiss=1 directionalL=1 knownBlack=1 unknownCoverage=1 partialRetention=1\n";
+        std::cout<<"SSGI_SPLIT_RECONSTRUCTION_GPU_PASS sameInputDirect=1 oddExtent=1 staleMaskOverwrite=1 allNoneMixed=1 invalidPixel=1 singleWriterCoverage=1 EdivPi=1 stats64B=1 cases="<<splitCases<<'\n';
+        camera=savedCamera;std::memcpy(buffers[0].mapped,&camera,sizeof(camera));
+        std::cout<<"SSGI_DIRECTIONAL_GPU_PASS fullSphere64=1 constantL=1 perPixelNormals=221 oddExtent=1 gpuCounters=1 maxError="<<maximumError<<'\n';
+    }
+}
+
+namespace
+{
+    void Fixture::VerifyHiZFootprints()
+    {
+        constexpr uint32_t cases=222;
+        CreateBuffer(30,cases*2*sizeof(glm::vec4));CreateBuffer(31,cases*3*sizeof(glm::vec4));
+        CreatePipeline(11,"../../Source/Tests/Shaders/SSGIHiZContractcomp.spv",
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},0);
+        auto set=Allocate(pipelines[11].setLayout);BindImage(set,0,GatherHiZ);
+        BindBuffer(set,1,30,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);BindBuffer(set,2,31,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        const auto savedCamera=camera;camera.viewMatrix=glm::mat4(1);
+        camera.projectionMatrix=glm::perspective(glm::radians(60.f),float(Width)/Height,.1f,100.f);
+        camera.viewProjectionMatrix=camera.projectionMatrix;std::memcpy(buffers[0].mapped,&camera,sizeof(camera));
+        auto* input=static_cast<glm::vec4*>(buffers[30].mapped);std::array<bool,cases> expected{};
+        auto viewPoint=[&](glm::vec2 uv,float depth)
+        {return glm::vec3((2*uv.x-1)*depth/camera.projectionMatrix[0][0],(1-2*uv.y)*depth/camera.projectionMatrix[1][1],-depth);};
+        auto ray=[&](uint32_t index,glm::vec2 a,float za,glm::vec2 b,float zb)
+        {
+            const auto start=viewPoint(a,za),end=viewPoint(b,zb),delta=end-start;
+            input[index*2]=glm::vec4(start,glm::length(delta));input[index*2+1]=glm::vec4(glm::normalize(delta),0);
+        };
+        for(uint32_t y=0;y<Height;++y)for(uint32_t x=0;x<Width;++x)
+        {
+            const uint32_t index=y*Width+x;const glm::vec2 target((float(x)+.5f)/Width,(float(y)+.5f)/Height);
+            const glm::vec2 offset(target.x<.5f?.2f:-.2f,target.y<.5f?.2f:-.2f);
+            ray(index,target+offset,2.f/3.f,target-offset,2.f);
+            expected[index]=x==2||x==Width-1||y==2||y==Height-1;
+        }
+        ray(221,glm::vec2(.25f,.5f/Height),.9f,glm::vec2(.25f,.8f),2.4f);expected[221]=true;
+        std::vector<float> depth(Count,100.f);
+        for(uint32_t y=0;y<Height;++y)for(uint32_t x=0;x<Width;++x)
+            if(x==2||x==Width-1||y==2||y==Height-1)depth[y*Width+x]=1;
+        Begin();uint32_t width=Width,height=Height;
+        for(uint32_t mip=0;mip<images[GatherHiZ].mipLevels;++mip)
+        {
+            std::vector<glm::vec4> values;for(float value:depth)values.emplace_back(value);
+            Upload(GatherHiZ,values,mip);
+            const uint32_t nextWidth=std::max(width/2,1u),nextHeight=std::max(height/2,1u);
+            std::vector<float> next(nextWidth*nextHeight,100.f);
+            // 独立生成生产 2x2 min 语义的数据；奇数边最后一行不属于高一级已存单元。
+            for(uint32_t y=0;y<nextHeight;++y)for(uint32_t x=0;x<nextWidth;++x)
+                for(uint32_t dy=0;dy<2;++dy)for(uint32_t dx=0;dx<2;++dx)
+                    next[y*nextWidth+x]=std::min(next[y*nextWidth+x],depth[std::min(y*2+dy,height-1)*width+std::min(x*2+dx,width-1)]);
+            depth=std::move(next);width=nextWidth;height=nextHeight;
+        }
+        Barrier();VkDescriptorSet sets[]={cameraSet,set};
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[11].pipeline);
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[11].layout,0,2,sets,0,nullptr);
+        vkCmdDispatch(command,(cases+63)/64,1,1);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+        const auto* output=static_cast<const glm::vec4*>(buffers[31].mapped);uint32_t legacyMismatch=0,hits=0;
+        for(uint32_t i=0;i<cases;++i)
+        {
+            const bool legacy=output[i*3].w>.5f,reference=output[i*3+1].w>.5f,modern=output[i*3+2].w>.5f;
+            legacyMismatch+=legacy!=expected[i];hits+=expected[i];
+            if(modern!=expected[i]||reference!=expected[i])
+                std::cout<<"SSGI_HIZ_DIAGNOSTIC case="<<i<<" expected="<<expected[i]<<" legacy="<<legacy<<" reference="<<reference<<" modern="<<modern<<std::endl;
+            Expect(reference==expected[i]&&modern==expected[i],"Hi-Z NPOT traversal disagrees with analytic plane intersection");
+            if(modern)Expect(glm::length(glm::vec2(output[i*3+1])-glm::vec2(output[i*3+2]))<.0002f&&std::abs(output[i*3+2].z-1)<.001f,
+                "Hi-Z hierarchy changed the first analytic intersection");
+        }
+        Expect(legacyMismatch>0&&hits>40,"Hi-Z fixture did not expose the previous NPOT footprint mismatch");
+        camera=savedCamera;std::memcpy(buffers[0].mapped,&camera,sizeof(camera));
+        std::cout<<"SSGI_HIZ_FOOTPRINT_GPU_PASS cases="<<cases<<" analyticHits="<<hits<<" legacyMismatch="<<legacyMismatch<<" hierarchyMatchesMip0=1\n";
+    }
+
+    void Fixture::VerifyAngularPartition()
+    {
+        constexpr uint32_t scenarios=2048,leaves=31;
+        CreateBuffer(27,scenarios*16*sizeof(float));
+        CreateBuffer(28,scenarios*leaves*sizeof(glm::vec4));
+        CreateBuffer(29,scenarios*leaves*sizeof(glm::uvec4));
+        auto scores=static_cast<float*>(buffers[27].mapped);
+        for(uint32_t scenario=0;scenario<scenarios;++scenario)
+            for(uint32_t root=0;root<16;++root)
+                scores[scenario*16+root]=scenario%4==0?0.f:scenario%4==3?-1.f:
+                    scenario%4==2&&root==0?1000.f:float(root+1);
+        CreatePipeline(8,"../../Source/Tests/Shaders/SSGIPartitionContractcomp.spv",
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},0);
+        auto set=Allocate(pipelines[8].setLayout);
+        for(uint32_t i=0;i<3;++i)BindBuffer(set,i,27+i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        Begin();
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[8].pipeline);
+        VkDescriptorSet sets[]={cameraSet,set};
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[8].layout,0,2,sets,0,nullptr);
+        vkCmdDispatch(command,scenarios,1,1);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
+        Submit();
+        const auto measure=static_cast<const glm::vec4*>(buffers[28].mapped);
+        const auto record=static_cast<const glm::uvec4*>(buffers[29].mapped);
+        glm::dvec3 first(0),second(0);const double sphere=4.0*glm::pi<double>();
+        double directionalEnergy=0,smallSourceEnergy=0,brdfDirectionalEnergy=0,brdfSmallSourceEnergy=0;
+        for(uint32_t scenario=0;scenario<scenarios;++scenario)
+        {
+            std::array<uint32_t,64> coverage{};std::array<bool,16> split{};
+            double area=0,mass=0,linear=0,smallIntegral=0;uint32_t coarse=0,fine=0;
+            for(uint32_t lane=0;lane<leaves;++lane)
+            {
+                const auto r=record[scenario*leaves+lane];const auto m=measure[scenario*leaves+lane];
+                Expect(r.y<80 && (r.x&127u)==r.y,"Angular partition packed leaf mismatch");
+                const uint32_t resolution=r.y<16?4:8,index=r.y<16?r.y:r.y-16;
+                const double x=(double(index%resolution)+(double((r.x>>7)&1023)+.5)/1024)/resolution;
+                const double y=2*(double(index/resolution)+(double((r.x>>17)&1023)+.5)/1024)/resolution-1;
+                const double radius=std::sqrt(std::max(0.0,1-y*y));
+                const glm::dvec3 expected(radius*std::cos(2*glm::pi<double>()*x),y,radius*std::sin(2*glm::pi<double>()*x));
+                Expect(glm::length(glm::dvec3(m)-expected)<2e-6,"Angular partition decoded direction differs from independent oracle");
+                Expect(std::abs(double(m.w)-sphere/(resolution*resolution))<1e-6,"Angular leaf solid angle is not its domain area");
+                area+=m.w;first+=glm::dvec3(m)*double(m.w);second+=glm::dvec3(m)*glm::dvec3(m)*double(m.w);
+                const double cosine=std::max(double(m.z),0.0),weight=cosine*m.w;
+                mass+=weight;linear+=(.5+.25*m.z)*weight;smallIntegral+=(m.z>.95f?1.0:0.0)*weight;
+                if(r.y<16)
+                {
+                    ++coarse;Expect(r.w==4,"Coarse leaf did not cover four fine cells");
+                    for(uint32_t child=0;child<4;++child)++coverage[(r.y/4*2+child/2)*8+r.y%4*2+child%2];
+                }
+                else
+                {
+                    ++fine;Expect(r.w==1 && r.z==r.y-16,"Fine leaf coverage mismatch");
+                    ++coverage[r.y-16];split[(index/8/2)*4+(index%8/2)]=true;
+                }
+            }
+            Expect(coarse==11&&fine==20&&std::abs(area-sphere)<1e-5,"31 leaves lost complete sphere measure");
+            if(scenario<1024u){directionalEnergy+=linear/mass;smallSourceEnergy+=smallIntegral/mass;}
+            else{brdfDirectionalEnergy+=linear/mass;brdfSmallSourceEnergy+=smallIntegral/mass;}
+            for(auto count:coverage)Expect(count==1,"Angular partition has a gap or overlapping leaf");
+            for(uint32_t root=0;root<16;++root)
+            {
+                const bool expected=scenario>=1024u?root==0||root==1||root==4||root==5||root==8:
+                    scenario%4==0||scenario%4==3?root<5:
+                    scenario%4==2?root==0||root>=12:root>=11;
+                Expect(split[root]==expected,"Angular partition did not refine the five strongest root scores");
+            }
+        }
+        first/=sphere*scenarios;second/=sphere*scenarios;
+        Expect(glm::length(first)<.005&&glm::length(second-glm::dvec3(1.0/3.0))<.005,
+            "Angular stratified samples have biased sphere moments");
+        directionalEnergy/=1024;smallSourceEnergy/=1024;brdfDirectionalEnergy/=1024;brdfSmallSourceEnergy/=1024;
+        Expect(std::abs(directionalEnergy-2.0/3.0)<.005&&std::abs(smallSourceEnergy-.0975)<.015,
+            "Partition refinement or jitter biased directional and small-source energy");
+        Expect(std::abs(brdfDirectionalEnergy-2.0/3.0)<.002&&std::abs(brdfSmallSourceEnergy-.0975)<.005,
+            "Black-history importance lost BRDF support or small-source energy");
+        std::cout<<"SSGI_PARTITION_GPU_PASS scenarios=2048 leaves=31 coverage=64 solidAngle=4pi topFive=1 packedDirection=1 sphereMoments=1 directionalEnergy="
+            <<directionalEnergy<<" smallSourceEnergy="<<smallSourceEnergy<<" blackGuideBRDFEnergy="<<brdfDirectionalEnergy<<" blackGuideSmallSource="<<brdfSmallSourceEnergy<<'\n';
+    }
+}
+
 bool TestSSGIGpuContract()
 {
     try
@@ -1097,7 +1910,11 @@ bool TestSSGIGpuContract()
         validationErrors = 0;
         {
             Fixture gpu; gpu.Initialize();
+            gpu.VerifyLightingResponse();
+            gpu.VerifyAngularPartition();
+            gpu.VerifyHiZFootprints();
             gpu.VerifyGather();
+            gpu.VerifyDirectionalGather();
             constexpr uint32_t center = (Height / 2) * Width + Width / 2;
             // 一个缓存块偶尔命中高亮时，历史裁剪不能将整块历史拉向当前离群样本。
             // 完整周期的输入均值已知；直接调度正式 Shader 验证长期能量，而非仅检查变平滑。
@@ -1235,6 +2052,79 @@ bool TestSSGIGpuContract()
             for (uint32_t i = 0; i < Count; ++i) Expect(sky[i] == glm::vec4(0) && surface[i] == glm::vec4(0), "Sky history was not cleared");
             std::cout << "edges, near geometry, jitter, camera motion, disocclusion, material, normal, reset, sky: PASS\n";
 
+            // 用 Raw 的实际缺测编码运行正式 Temporal 和 À-trous。有效零光照仍能更新历史。
+            constexpr float unavailable = -1025.0f;
+            gpu.Plane(90.0f); gpu.Frame(0);
+            gpu.raw.assign(Count, glm::vec4(0, 0, 0, unavailable));
+            for (uint32_t frame = 1; frame <= 8; ++frame)
+            {
+                for (auto& point : gpu.position) point.w += 0.1f;
+                gpu.Frame(frame);
+                const auto value = gpu.Read(frame % 2 ? HistoryB : HistoryA)[center];
+                Expect(value.x == 1.0f && value.a == -float(frame),
+                    "Missing GI replaced a matched surface or renewed its hold lifetime");
+            }
+            gpu.Frame(9);
+            Expect(gpu.Read(HistoryB)[center] == glm::vec4(0) && gpu.Read(SurfaceB)[center].w != 0.0f,
+                "Expired GI persisted or removed valid geometry for screen reprojection");
+            gpu.Plane(90.0f); gpu.Frame(0);
+            gpu.raw[center] = glm::vec4(0, 0, 0, unavailable);
+            gpu.Frame(0);
+            Expect(gpu.Filter(0,1)[center].x == 1.0f,
+                "A missing sample darkened measured neighbors in spatial reconstruction");
+            gpu.raw.assign(Count, glm::vec4(0));
+            gpu.Frame(1);
+            const auto knownBlack = gpu.Read(HistoryB)[center];
+            Expect(knownBlack.x < 0.75f && knownBlack.a > 0.0f,
+                "A measured black surface was held as unknown lighting");
+            gpu.raw.assign(Count, glm::vec4(0, 0, 0, unavailable));
+            for (auto& point : gpu.position) point.z += 1.0f;
+            gpu.Frame(2);
+            Expect(gpu.Read(HistoryA)[center] == glm::vec4(0),
+                "Newly revealed surface inherited unrelated illumination during a GI gap");
+            std::cout << "SSGI_MOTION_AVAILABILITY_GPU_PASS hold=8 expiry=1 knownBlack=1 disocclusion=1 spatial=1\n";
+
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            const float inf = std::numeric_limits<float>::infinity();
+            gpu.Plane(90.0f);
+            gpu.raw[center] = glm::vec4(nan, 1, 1, 1);
+            gpu.raw[center+1] = glm::vec4(1, 1, 1, -inf);
+            gpu.raw[center-1] = glm::vec4(inf, 1, 1, 1);
+            gpu.Frame(0);
+            for(const auto& value:gpu.Read(HistoryA))
+                Expect(glm::vec3(value)==glm::vec3(1), "Nonfinite Raw GI contaminated valid lighting");
+            auto damagedHistory=gpu.Read(HistoryA);
+            damagedHistory[center].x=nan;
+            damagedHistory[center+1].a=-inf;
+            auto damagedMoments=gpu.Read(MomentsA);
+            damagedMoments[center-1].y=inf;
+            gpu.Begin();gpu.Upload(HistoryA,damagedHistory);gpu.Upload(MomentsA,damagedMoments);gpu.Submit();
+            gpu.raw.assign(Count,glm::vec4(1));
+            gpu.Frame(1);
+            for(const auto& value:gpu.Filter(1,1))
+                Expect(glm::vec3(value)==glm::vec3(1), "Nonfinite history GI or moments leaked into the filtered result");
+            std::cout << "SSGI_NONFINITE_GPU_PASS rawNaN=1 rawInf=1 packedSignal=1 history=1 moments=1\n";
+
+            gpu.Plane(90.0f);
+            gpu.Frame(0);
+            const glm::vec3 measuredColor(.5f,.25f,.125f);
+            std::vector<glm::vec4> sparseHistory(Count,glm::vec4(.125f,.25f,.5f,0));
+            sparseHistory[center+1]=glm::vec4(measuredColor,1.0f/255.0f);
+            gpu.Begin();gpu.Upload(HistoryA,sparseHistory);gpu.Submit();
+            const auto firstSpatial=gpu.Filter(0,1);
+            Expect(glm::vec3(firstSpatial[center])==measuredColor && firstSpatial[0]==glm::vec4(0),
+                "An unavailable center contributed to the spatial numerator or generated a highlight");
+            gpu.Begin();gpu.Upload(HistoryB,firstSpatial);gpu.Submit();
+            for(const auto& value:gpu.Filter(1,2))
+                Expect(value==glm::vec4(0) || glm::vec3(value)==measuredColor,
+                    "Second A-trous pass amplified sparse valid lighting");
+
+            gpu.normal[center+1]=glm::vec4(std::sqrt(.75f),0,.5f,0);
+            gpu.Begin();gpu.Upload(ImageSlot::Normal,gpu.normal);gpu.Upload(HistoryA,sparseHistory);gpu.Submit();
+            Expect(gpu.Filter(0,1)[center]==glm::vec4(0),
+                "Subthreshold spatial weight left a nonzero invalid center for the next pass");
+            std::cout << "SSGI_SPATIAL_SUPPORT_GPU_PASS missingNumerator=1 twoPass=1 subthreshold=1\n";
+
             // 通过原生 owner 上传正式参数和实际 A/B 图像，验证改灯不再清除表面或重启槽位。
             VansSSGIHistory lightingHistory;
             auto latest=[&]() { return gpu.Read(lightingHistory.WriteIndex() ? HistoryA : HistoryB); };
@@ -1242,7 +2132,7 @@ bool TestSSGIGpuContract()
             for(uint32_t i=0;i<48;++i) gpu.Frame(lightingHistory);
             VansGILightingChanges local;
             local.local=VansGILightingBounds{{-100,-100,-100},{-.001f,100,100}};
-            lightingHistory.NotifyLighting(local,0); lightingHistory.SetProbeLightingPending(true);
+            lightingHistory.NotifyLighting(local,0); lightingHistory.SetProbeLightingInput(true);
             gpu.raw.assign(Count,glm::vec4(1)); gpu.Frame(lightingHistory);
             const auto localResult=latest();
             Expect(std::abs(localResult[center-3].x-1.0f)<.002f,"Local light-off retained stale irradiance");
@@ -1253,7 +2143,7 @@ bool TestSSGIGpuContract()
             VansGILightingChanges global; global.global=true;
             lightingHistory.Reset(); gpu.raw.assign(Count,glm::vec4(.02f,.02f,.02f,1));
             for(uint32_t i=0;i<48;++i) gpu.Frame(lightingHistory);
-            lightingHistory.NotifyLighting(global,0); lightingHistory.SetProbeLightingPending(true);
+            lightingHistory.NotifyLighting(global,0); lightingHistory.SetProbeLightingInput(true);
             gpu.raw.assign(Count,glm::vec4(16,16,16,1)); gpu.Frame(lightingHistory);
             Expect(glm::length(glm::vec3(latest()[center])-glm::vec3(16))<.02f,"New bright lighting was held by old history");
             lightingHistory.NotifyLighting(global,0);
@@ -1275,7 +2165,7 @@ bool TestSSGIGpuContract()
                 lightFrame.directionalLights[0].m_Intensity+=.001f;
                 const auto changed=lightTracker.Update(lightFrame);
                 Expect(changed.global && changed.changeAmount>0.0f && changed.changeAmount<.125f,"Continuous light input did not produce a bounded response");
-                lightingHistory.NotifyLighting(changed,0); lightingHistory.SetProbeLightingPending(true);
+                lightingHistory.NotifyLighting(changed,0); lightingHistory.SetProbeLightingInput(true);
             };
             lightingHistory.Reset(); float continuousNoise=0.0f;
             for(uint32_t frame=0;frame<120;++frame)
@@ -1308,7 +2198,7 @@ bool TestSSGIGpuContract()
             const double activeSparseMean=activeSparseEnergy/256.0;
             Expect(std::abs(activeSparseMean-.31875)<.015,"Lighting response amplified rare HDR samples");
             const auto cancelledWrite=lightingHistory.WriteIndex();
-            gpu.Frame(cancelledWrite,lightingHistory.PrepareFrame(Width,Height,{}));
+            gpu.Frame(cancelledWrite,gpu.RecordLightingHistory(lightingHistory));
             lightingHistory.ResolveRecordedFrame(false);
             gpu.raw.assign(Count,glm::vec4(.07f,.09f,.11f,1)); gpu.Frame(lightingHistory);
             Expect(glm::length(glm::vec3(latest()[center])-glm::vec3(.07f,.09f,.11f))<.001f &&
@@ -1578,6 +2468,7 @@ bool TestGrassWorksetGpuContract()
             std::memset(gpu.buffers[8].mapped, 0, bytes[4]);
             GrassCullPushConstants cull{};
             cull.cullDistance = -1; cull.instanceCount = capacity; cull.subBladeCount = 2; cull.shadowEnabled = 1;
+            cull.lodCount = 1;
             gpu.Begin();
             dispatch(3, cullSet, &cull, sizeof(cull), 1);
             cull.workgroupOffset = 1;

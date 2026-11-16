@@ -119,7 +119,10 @@ VansScenePhysicsComponentsConfig VansScenePhysicsComponentReader::ReadAuthoringC
 	if (const VansSerializedValue* controller = FindAuthoringComponent(entity, "CharacterController"))
 	{
 		if (const VansSerializedValue* data = ReadObjectField(*controller, "data"))
+		{
 			config.characterController = ReadCharacterController(*data);
+			config.characterController->enabled = ReadSerializedBoolField(*controller, "enabled", true);
+		}
 	}
 	return config;
 }
@@ -172,6 +175,7 @@ VansSceneCharacterControllerConfig VansScenePhysicsComponentReader::ReadCharacte
 	if (characterController.kind != VansSerializedValue::Kind::Object)
 		return config;
 
+	config.enabled = ReadOptionalBoolField(characterController, "enabled");
 	config.radius = ReadOptionalFloatField(characterController, "radius");
 	config.height = ReadOptionalFloatField(characterController, "height");
 	config.slopeLimit = ReadOptionalFloatField(characterController, "slopeLimit");

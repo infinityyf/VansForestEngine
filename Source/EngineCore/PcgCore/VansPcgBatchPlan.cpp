@@ -69,7 +69,13 @@ bool BuildPcgBatchUpdate(const VansPcgRegion& region,const VansPcgLayerResult& r
             !PcgCellCoordinate(point.position[2],region.cellSize,key.z) || !update.Contains(key))
         {error="PCG point is outside the supported update cells.";return false;}
         auto& batch=building[key];
-        if (!batch) {batch=std::make_shared<VansPcgBatchSource>();batch->key=key;batch->plant=result.plant;}
+        if (!batch)
+        {
+            batch=std::make_shared<VansPcgBatchSource>();
+            batch->key=key;
+            batch->plant=result.plant;
+            batch->cellSize=region.cellSize;
+        }
         batch->points.push_back(point);
     }
     for (auto& entry : building)
@@ -83,7 +89,7 @@ bool BuildPcgBatchUpdate(const VansPcgRegion& region,const VansPcgLayerResult& r
 }
 bool EqualPcgBatchSources(const VansPcgBatchSource& a,const VansPcgBatchSource& b)
 {
-    if (!(a.key==b.key) || a.plant!=b.plant || a.points.size()!=b.points.size()) return false;
+    if (!(a.key==b.key) || a.plant!=b.plant || a.cellSize!=b.cellSize || a.points.size()!=b.points.size()) return false;
     for (std::size_t i=0;i<a.points.size();++i)
     {
         const auto& x=a.points[i];const auto& y=b.points[i];

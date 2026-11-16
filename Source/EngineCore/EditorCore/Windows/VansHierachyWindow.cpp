@@ -498,13 +498,13 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                                 Vans::ReadSerializedStringField(child, "id"), Vans::EditorAPI::RuntimeTransformSpace::World));
                     }
 
-                    auto destroyRuntimeEntity = [&runtimeSceneAPI, entityGuid = id]()
+                    auto destroyRuntimeEntity = [&runtimeSceneAPI, entityGuid = id](const Vans::VansSceneDocument&)
                     {
                         Vans::EditorAPI::RuntimeEntityDestroyRequest request;
                         request.entityGuid = entityGuid;
                         return runtimeSceneAPI.DestroyRuntimeEntity(request).destroyed;
                     };
-                    auto createRuntimeEntity = [&runtimeSceneAPI, &sceneInteractionAPI, runtimeEntities, entityGuid = id]()
+                    auto createRuntimeEntity = [&runtimeSceneAPI, &sceneInteractionAPI, runtimeEntities, entityGuid = id](const Vans::VansSceneDocument& document)
                     {
                         Vans::EditorAPI::RuntimeSceneEntitiesCreateRequest request;
                         request.sceneEntities = runtimeEntities;
@@ -518,8 +518,10 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                             return false;
                         }
 
-                        const auto* document = VansEditorWindow::GetSceneDocument();
-                        return document && Vans::RestoreRuntimeChildHierarchy(sceneInteractionAPI, *document, entityGuid);
+                        if (Vans::RestoreRuntimeChildHierarchy(sceneInteractionAPI, document, entityGuid))
+                            return true;
+                        runtimeSceneAPI.DestroyRuntimeEntity({entityGuid});
+                        return false;
                     };
 
                     Vans::SceneEditLifecycleHooks hooks;
@@ -533,7 +535,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                             id, promotedChildren, std::move(hooks));
                         if (!result)
                             VANS_LOG_ERROR("[Hierarchy] Delete failed: " << result.message);
-                        else if (!result.runtimeChangeApplied)
+                        else if (!result.preparing && !result.runtimeChangeApplied)
                             VansEditorWindow::ReloadCurrentSceneForEditing();
                     }
                     return;
@@ -569,7 +571,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                     runtimeEntities.push_back(entity);
                 }
 
-                auto createRuntimeEntities = [&runtimeSceneAPI, runtimeEntities]()
+                auto createRuntimeEntities = [&runtimeSceneAPI, runtimeEntities](const Vans::VansSceneDocument&)
                 {
                     Vans::EditorAPI::RuntimeSceneEntitiesCreateRequest request;
                     request.sceneEntities = runtimeEntities;
@@ -581,19 +583,17 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                 };
 
                 Vans::SceneEditLifecycleHooks hooks;
-                hooks.afterExecute = createRuntimeEntities;
-                hooks.afterUndo = [&runtimeSceneAPI, duplicatedEntityGuids]()
+                hooks.afterExecute = [createRuntimeEntities, duplicatedRootGuid](const Vans::VansSceneDocument& candidate)
                 {
-                    bool destroyedAll = true;
-                    for (auto it = duplicatedEntityGuids.rbegin(); it != duplicatedEntityGuids.rend(); ++it)
-                    {
-                        if (it->empty())
-                            continue;
-                        Vans::EditorAPI::RuntimeEntityDestroyRequest request;
-                        request.entityGuid = *it;
-                        destroyedAll = runtimeSceneAPI.DestroyRuntimeEntity(request).destroyed && destroyedAll;
-                    }
-                    return destroyedAll;
+                    if (!createRuntimeEntities(candidate))
+                        return false;
+                    Vans::VansEditorSelectionService::Get().SelectEntity(duplicatedRootGuid, "Hierarchy");
+                    return true;
+                };
+                std::reverse(duplicatedEntityGuids.begin(), duplicatedEntityGuids.end());
+                hooks.afterUndo = [&runtimeSceneAPI, entityGuids = std::move(duplicatedEntityGuids)](const Vans::VansSceneDocument&)
+                {
+                    return runtimeSceneAPI.DestroyRuntimeSceneEntities(entityGuids);
                 };
                 hooks.afterRedo = createRuntimeEntities;
 
@@ -604,10 +604,8 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                     VANS_LOG_ERROR("[Hierarchy] Duplicate failed: " << editResult.message);
                     return;
                 }
-                if (!editResult.runtimeChangeApplied)
+                if (!editResult.preparing && !editResult.runtimeChangeApplied)
                     VansEditorWindow::ReloadCurrentSceneForEditing();
-                if (!duplicatedRootGuid.empty())
-                    Vans::VansEditorSelectionService::Get().SelectEntity(duplicatedRootGuid, "Hierarchy");
             };
 
             const bool isSelected = (Vans::VansEditorSelectionService::Get().EntityGuid() == id);

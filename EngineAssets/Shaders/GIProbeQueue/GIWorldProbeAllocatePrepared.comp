@@ -1,0 +1,9 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#define GI_LAYOUT_ACCESS
+#include "../GI/GIProbeQueueRoot.glsl"
+#define GI_PREPARED_ALLOCATION_AVAILABILITY
+#include "GIWorldProbeAllocateMain.glsl"

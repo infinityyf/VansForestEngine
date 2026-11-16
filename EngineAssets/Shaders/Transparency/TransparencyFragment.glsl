@@ -57,7 +57,7 @@ uint TransparencyRecordFragment(float deviceDepth, uint stableToken, uint kindAn
     else if (transparencyFrame.mode == VANS_TRANSPARENCY_MODE_COUNT_RECORDS)
         TransparencyCountRecords(densePixel, transparencyFrame);
     else if (transparencyFrame.mode == VANS_TRANSPARENCY_MODE_CAPTURE)
-        TransparencyCaptureSurface(key, pixel, transparencyFrame, kindAndFlags, payloadIndex,
+        TransparencyCaptureSurface(key, densePixel, transparencyFrame, kindAndFlags, payloadIndex,
             surface, coverage, blendAlpha, motion, rayDistanceMeters, motionValidityAndPolicy, recordSlot);
     return recordSlot;
 }

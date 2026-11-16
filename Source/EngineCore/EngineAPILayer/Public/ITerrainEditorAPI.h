@@ -15,6 +15,7 @@ namespace Vans::EditorAPI
 		virtual TerrainEditorOperationResult ApplyTerrainSettings(
 			const TerrainSettingsSnapshot& settings) = 0;
 		virtual TerrainEditorSnapshot GetTerrainEditorSnapshot() const = 0;
+		virtual TerrainRvtDiagnosticsSnapshot GetTerrainRvtDiagnostics() const = 0;
 		virtual TerrainEditorOperationResult ConfigureTerrainBrush(
 			const TerrainBrushConfiguration& configuration) = 0;
 		virtual TerrainBrushInputResult ApplyTerrainBrushInput(

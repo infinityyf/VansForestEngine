@@ -1,20 +1,52 @@
 #ifndef GI_PROBE_LAYOUT_DATA_GLSL
 #define GI_PROBE_LAYOUT_DATA_GLSL
-layout(set = GI_LAYOUT_SET, binding = GI_LAYOUT_BINDING, std430) readonly buffer GIProbeLayoutBuffer
+#include "GIProbeFrustum.h"
+#ifndef GI_LAYOUT_ACCESS
+#define GI_LAYOUT_ACCESS readonly
+#endif
+layout(set = GI_LAYOUT_SET, binding = GI_LAYOUT_BINDING, std430) GI_LAYOUT_ACCESS buffer GIProbeLayoutBuffer
 {
     uvec4 words[];
 } giLayout;
 const uint GI_INVALID_ADDRESS = 0xffffffffu;
 const uint GI_PARENT_CELL_BIT = 0x80000000u;
+bool GI_LayoutIsFixedWorld() { return giLayout.words[4].y == 0x46574447u; }
 // 页表只改变图集/历史地址，接收点可见性与状态仍使用稳定的逻辑 ID。
 uint GI_AtlasPhysicalProbe(uint region,uint probe)
 {
     uint directory=giLayout.words[4].x;
     if(directory==0u)return probe; // 完整驻留布局使用恒等映射。
     uvec4 entry=giLayout.words[directory+region];uint page=probe/256u;
+    if (entry.w == 0x4657534cu)
+        return probe < entry.z ? giLayout.words[directory+entry.x+probe/4u][probe%4u] : GI_INVALID_ADDRESS;
     if(page>=entry.z)return 0xffffffffu;
     uint layer=giLayout.words[directory+entry.x+page/4u][page%4u];
     return layer==0xffffffffu?layer:layer*256u+probe%256u;
+}
+uint GI_ProbeStateAddress(uint region,uint probe)
+{ return GI_LayoutIsFixedWorld() ? GI_AtlasPhysicalProbe(region,probe) : probe; }
+uint GI_ProbeStateAddressFromAtlas(uint probe,uint physical)
+{ return GI_LayoutIsFixedWorld() ? physical : probe; }
+// 同一次查询已解析物理槽时直接读取 generation；legacy 状态仍使用逻辑 probe 地址。
+uint GI_ProbeSlotGenerationAtPhysical(uint slot)
+{
+    if (!GI_LayoutIsFixedWorld()) return 0u;
+    if(slot==GI_INVALID_ADDRESS)return 0u;
+    uint directory=giLayout.words[4].x;
+    uint offset=giLayout.words[directory+1u].x;
+    return giLayout.words[directory+offset+slot].y;
+}
+uint GI_ProbeSlotGeneration(uint region,uint probe)
+{
+    if (!GI_LayoutIsFixedWorld()) return 0u;
+    return GI_ProbeSlotGenerationAtPhysical(GI_AtlasPhysicalProbe(region,probe));
+}
+uint GI_ProbeLogicalAtSlot(uint slot)
+{
+    if(!GI_LayoutIsFixedWorld())return slot;
+    uint directory=giLayout.words[4].x;
+    uvec4 slots=giLayout.words[directory+1u];
+    return slot<slots.y?giLayout.words[directory+slots.x+slot].x:GI_INVALID_ADDRESS;
 }
 uint GI_LayoutRegionCount() { return giLayout.words[0].y; }
 uvec4 GI_LayoutRegionWord(uint region, uint slot)
@@ -32,12 +64,14 @@ uvec3 GI_LayoutRingOffset(uint region) { return giLayout.words[giLayout.words[3]
 // 参数 UBO 的固定作者边界不能覆盖运行时滚动后的查询范围。
 void GI_LayoutQueryBounds(uint region, inout ivec3 counts, inout vec3 minimum, inout vec3 size)
 {
-    if (!GI_LayoutRegionScrolls(region)) return;
+    if (!GI_LayoutRegionScrolls(region) && !GI_LayoutIsFixedWorld()) return;
     counts = ivec3(GI_LayoutRegionWord(region, 2u).xyz);
     minimum = GI_LayoutRegionMin(region).xyz; size = GI_LayoutRegionSize(region).xyz;
 }
 void GI_LayoutBlendBounds(uint region, inout vec3 minimum, inout vec3 size)
 {
+    if (GI_LayoutIsFixedWorld())
+    { minimum = GI_LayoutRegionMin(region).xyz; size = GI_LayoutRegionSize(region).xyz; return; }
     if (!GI_LayoutRegionScrolls(region)) return;
     vec4 gridMinimum = GI_LayoutRegionMin(region);
     size = GI_LayoutRegionSize(region).xyz - vec3(4.0 * gridMinimum.w);
@@ -62,6 +96,20 @@ vec4 GI_LayoutPosition(uint region, uint localProbe)
     uint globalProbe = GI_LayoutRegionWord(region, 3u).z + localProbe;
     return uintBitsToFloat(giLayout.words[giLayout.words[1].z + globalProbe * 2u]);
 }
+// 同一帧所有世界查询共用无 jitter 主相机与基础间距；不改变任何固定世界位置。
+vec4 GI_FixedWorldView()
+{
+    uint directory=giLayout.words[4].x;
+    return uintBitsToFloat(giLayout.words[directory+giLayout.words[directory+2u].z+4u]);
+}
+float GI_FixedWorldQueryLevel(vec3 receivingPosition)
+{
+    vec4 view=GI_FixedWorldView();
+    // 离线查询未发布相机时保持最细参考，不把零初始化数据当成有效视图。
+    if(view.w<=0.0)return 0.0;
+    float maximum=log2(max(1.0,GI_LayoutRegionMin(0u).w/view.w));
+    return clamp(log2(max(1.0,distance(receivingPosition,view.xyz)/(16.0*view.w))),0.0,maximum);
+}
 vec3 GI_LayoutProbePosition(uint region, uint localProbe, ivec3 counts, vec3 minimum, vec3 spacing)
 {
     if (GI_LayoutRegionIsSparse(region) || GI_LayoutRegionScrolls(region)) return GI_LayoutPosition(region, localProbe).xyz;
@@ -78,7 +126,53 @@ float GI_LayoutVisibilityRange(uint region, uint localProbe)
     uint globalProbe = GI_LayoutRegionWord(region, 3u).z + localProbe;
     return uintBitsToFloat(giLayout.words[giLayout.words[1].z + globalProbe * 2u + 1u].y);
 }
-uint GI_LayoutLocateNode(uint region, vec3 worldPos)
+mat4 GI_FixedWorldViewProjection()
+{
+    uint directory=giLayout.words[4].x,frustum=directory+giLayout.words[directory+2u].z;
+    return mat4(uintBitsToFloat(giLayout.words[frustum]),uintBitsToFloat(giLayout.words[frustum+1u]),
+        uintBitsToFloat(giLayout.words[frustum+2u]),uintBitsToFloat(giLayout.words[frustum+3u]));
+}
+bool GI_ProbeWithinStrictFrustum(uint region,uint probe,vec3 traceOffset)
+{
+    if(!GI_LayoutIsFixedWorld())return true;
+    if(region>=GI_LayoutRegionCount() || probe>=GI_LayoutProbeCount(region))return false;
+    mat4 viewProjection=GI_FixedWorldViewProjection();
+    vec3 base=GI_LayoutPosition(region,probe).xyz;
+    return GI_ProbeCenterInView(viewProjection,base) && GI_ProbeCenterInView(viewProjection,base+traceOffset);
+}
+// 纯空间判据：传输需求在写入 current request 之前也必须能调用。
+bool GI_ProbeWithinSupportEnvelope(uint region,uint probe,vec3 traceOffset)
+{
+    if(!GI_LayoutIsFixedWorld())return true;
+    if(region>=GI_LayoutRegionCount() || probe>=GI_LayoutProbeCount(region))return false;
+    uint directory=giLayout.words[4].x,frustum=directory+giLayout.words[directory+2u].z;
+    float reach=GI_LayoutVisibilityRange(region,probe),bias=GI_LayoutRegionSize(region).w;
+    if(isnan(reach) || isinf(reach) || reach<0.0 || isnan(bias) || isinf(bias))return false;
+    // reach 已由最终 leaf/parent stencil 加过 0.45*source spacing，不重复扩大 relocation。
+    float radius=reach+max(bias,0.0);
+    vec2 guard=uintBitsToFloat(giLayout.words[frustum+5u]).xy;
+    vec3 base=GI_LayoutPosition(region,probe).xyz;
+    mat4 viewProjection=GI_FixedWorldViewProjection();
+    return GI_ProbeCenterInSupportView(viewProjection,base,radius,guard) &&
+        GI_ProbeCenterInSupportView(viewProjection,base+traceOffset,radius,guard);
+}
+bool GI_ProbeHasCurrentRequest(uint region,uint probe)
+{
+    if(!GI_LayoutIsFixedWorld())return true;
+    if(region>=GI_LayoutRegionCount() || probe>=GI_LayoutProbeCount(region))return false;
+    uint directory=giLayout.words[4].x,physical=GI_AtlasPhysicalProbe(region,probe);
+    uvec4 pool=giLayout.words[directory+1u];
+    if(physical==GI_INVALID_ADDRESS || physical>=pool.y)return false;
+    uint frame=giLayout.words[directory+pool.z].z;
+    uvec4 slot=giLayout.words[directory+pool.x+physical];
+    return frame!=0u && slot.x==probe && slot.z==frame;
+}
+bool GI_ProbeUpdateEligible(uint region,uint probe,vec3 traceOffset)
+{
+    return !GI_LayoutIsFixedWorld() || (GI_ProbeHasCurrentRequest(region,probe) &&
+        GI_ProbeWithinSupportEnvelope(region,probe,traceOffset));
+}
+uint GI_LayoutLocateRoot(uint region, vec3 worldPos)
 {
     if (region >= GI_LayoutRegionCount() || any(isnan(worldPos)) || any(isinf(worldPos))) return GI_INVALID_ADDRESS;
     vec4 minimum = GI_LayoutRegionMin(region);
@@ -93,8 +187,31 @@ uint GI_LayoutLocateNode(uint region, vec3 worldPos)
     root -= uvec3(lessThan(worldPos, rootMinimum)) * uvec3(greaterThan(root, uvec3(0)));
     vec3 nextMinimum = fma(vec3(root + 1u), vec3(minimum.w), minimum.xyz);
     root += uvec3(greaterThanEqual(worldPos, nextMinimum)) * uvec3(lessThan(root + 1u, roots.xyz));
-    uint address = roots.w + (root.z * roots.y + root.y) * roots.x + root.x;
-    uint node = giLayout.words[giLayout.words[0].w + address / 4u][address % 4u];
+    uint node=GI_INVALID_ADDRESS;
+    if(GI_LayoutIsFixedWorld())
+    {
+        uint hash=root.x*73856093u^root.y*19349663u^root.z*83492791u;
+        hash^=hash>>16u;hash*=0x7feb352du;hash^=hash>>15u;hash*=0x846ca68bu;hash^=hash>>16u;
+        uint mask=giLayout.words[4].w,slot=hash&mask;
+        for(uint hop=0u;hop<=mask;++hop)
+        {
+            uvec4 entry=giLayout.words[giLayout.words[4].z+slot];
+            if(entry.w==GI_INVALID_ADDRESS)break;
+            if(all(equal(entry.xyz,root))){node=entry.w;break;}
+            slot=(slot+1u)&mask;
+        }
+    }
+    else
+    {
+        uint address = roots.w + (root.z * roots.y + root.y) * roots.x + root.x;
+        node = giLayout.words[giLayout.words[0].w + address / 4u][address % 4u];
+    }
+    return node;
+}
+uint GI_LayoutLocateNode(uint region, vec3 worldPos)
+{
+    uint node = GI_LayoutLocateRoot(region, worldPos);
+    if (node == GI_INVALID_ADDRESS) return GI_INVALID_ADDRESS;
     uint maxDepth = min(GI_LayoutRegionWord(region, 3u).x, 24u);
     for (uint depth = 0u; node != GI_INVALID_ADDRESS && depth <= maxDepth; ++depth)
     {
@@ -114,6 +231,11 @@ uint GI_LayoutNodeLeaf(uint node)
 }
 uvec2 GI_LayoutNodeLighting(uint node)
 { return giLayout.words[giLayout.words[1].x + node * 2u + 1u].xy; }
+uint GI_LayoutNodeNeighborCell(uint node)
+{
+    uint encoded=giLayout.words[giLayout.words[1].x + node * 2u + 1u].z;
+    return encoded==0u?GI_INVALID_ADDRESS:GI_PARENT_CELL_BIT|(encoded-1u);
+}
 uint GI_LayoutLocateLeaf(uint region, vec3 worldPos)
 { return GI_LayoutNodeLeaf(GI_LayoutLocateNode(region, worldPos)); }
 uint GI_LayoutCellAddress(uint cell)
@@ -127,6 +249,16 @@ uint GI_LayoutCellProbe(uint region, uint leaf, uint corner)
 {
     uint globalProbe = giLayout.words[GI_LayoutCellAddress(leaf) + 1u + corner / 4u][corner % 4u];
     return globalProbe == GI_INVALID_ADDRESS ? GI_INVALID_ADDRESS : globalProbe - GI_LayoutRegionWord(region, 3u).z;
+}
+// Read the two immutable probe words once when consuming all eight corners.
+void GI_LayoutCellProbes(uint region, uint cell, out uvec4 lower, out uvec4 upper)
+{
+    uint address = GI_LayoutCellAddress(cell);
+    uint base = GI_LayoutRegionWord(region, 3u).z;
+    uvec4 globalLower = giLayout.words[address + 1u];
+    uvec4 globalUpper = giLayout.words[address + 2u];
+    lower = mix(globalLower - base, globalLower, equal(globalLower, uvec4(GI_INVALID_ADDRESS)));
+    upper = mix(globalUpper - base, globalUpper, equal(globalUpper, uvec4(GI_INVALID_ADDRESS)));
 }
 // 先把八个几何角点的三线性权重映射到真实探针，随后各探针仍使用自己的可见性与状态。
 void GI_LayoutCellWeights(uint leaf, vec3 fraction, out vec4 lower, out vec4 upper)
@@ -153,6 +285,12 @@ void GI_LayoutCellWeights(uint leaf, vec3 fraction, out vec4 lower, out vec4 upp
 }
 // 接收点只应用配置的法线偏移，不随叶层级或 probe 间距扩大。
 // 先确定真实查询位置，再只寻址一次；不能把偏移截断在未偏移位置所在的叶盒内。
+// One owned arithmetic expression shared by the original validated lookup and
+// Demand's exact-position comparison. No validation or return-control-flow copy.
+vec3 GI_LayoutOffsetSamplePosition(vec3 worldPos, vec3 normal, float normalBias, vec3 minimum, vec3 maximum)
+{
+    return clamp(worldPos + normal * max(normalBias, 0.0), minimum, maximum);
+}
 uint GI_LayoutLocateSampleNode(uint region, vec3 worldPos, vec3 normal, float normalBias, out vec3 samplePos)
 {
     samplePos = vec3(0.0);
@@ -161,7 +299,7 @@ uint GI_LayoutLocateSampleNode(uint region, vec3 worldPos, vec3 normal, float no
     vec4 minimum = GI_LayoutRegionMin(region);
     vec3 maximum = minimum.xyz + GI_LayoutRegionSize(region).xyz;
     if (any(lessThan(worldPos, minimum.xyz)) || any(greaterThan(worldPos, maximum))) return GI_INVALID_ADDRESS;
-    samplePos = clamp(worldPos + normal * max(normalBias, 0.0), minimum.xyz, maximum);
+    samplePos = GI_LayoutOffsetSamplePosition(worldPos, normal, normalBias, minimum.xyz, maximum);
     return GI_LayoutLocateNode(region, samplePos);
 }
 uint GI_LayoutLocateSample(uint region, vec3 worldPos, vec3 normal, float normalBias, out vec3 samplePos)

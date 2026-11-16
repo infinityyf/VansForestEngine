@@ -31,7 +31,8 @@ void main()
         for (int x = begin.x; x < end.x; ++x)
             farthest = max(farthest, texelFetch(depthInput, ivec2(x, y), 0).r);
     // XeGTAO 的深度预滤波范围：保持与 horizon 使用的有效世界半径一致。
-    float depthRadius = 0.75 * gtaoParams.radiusMeters;
+    float focalLengthPixels = abs(ProjectionMatrix[1][1]) * ScreenParams.y * 0.5;
+    float depthRadius = 0.75 * GTAOEffectiveRadius(farthest, focalLengthPixels);
     float falloff = max(depthRadius * gtaoParams.falloffFraction, 1e-5);
     float sum = 0.0, weightSum = 0.0;
     for (int y = begin.y; y < end.y; ++y)

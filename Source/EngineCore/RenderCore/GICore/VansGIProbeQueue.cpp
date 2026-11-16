@@ -6,6 +6,11 @@
 
 namespace VansGraphics
 {
+    bool AdvanceGIProbeQueueSerial(uint32_t& serial)
+    {
+        if(GIProbeQueueSerialExhausted(serial))return false;
+        ++serial;return true;
+    }
     uint64_t GIProbeQueueStorageBytes(uint32_t activeCount)
     {
         const uint64_t groups=(uint64_t(activeCount)+GIProbeQueueWorkgroupSize-1)/GIProbeQueueWorkgroupSize;
@@ -20,6 +25,9 @@ namespace VansGraphics
         error.clear();
         if(frame.frame.x==0 || placements.size()!=frame.frame.z || placements.size()>kGIMaximumRegionCount)
         {error="Invalid GI queue frame or region count";return false;}
+        const auto guard=frame.supportViewGuard;
+        if(!std::isfinite(guard.x) || !std::isfinite(guard.y) || guard.x<0.f || guard.y<0.f || guard.z!=0.f || guard.w!=0.f)
+        {error="Invalid GI queue support-view guard";return false;}
         std::vector<glm::uvec4> payload;
         uint64_t active=0;
         float finestSpacing=std::numeric_limits<float>::max();

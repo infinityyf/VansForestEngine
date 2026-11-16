@@ -26,6 +26,12 @@ bool VansTerrainAsset::HasPixelData() const
 		splatPixels[1].size() == pixelCount * 4u;
 }
 
+bool ValidateTerrainRvtSettings(const VansTerrainRvtSettings& settings)
+{
+	return std::isfinite(settings.texelsPerMeter) &&
+		settings.texelsPerMeter >= 4.0f && settings.texelsPerMeter <= 64.0f;
+}
+
 std::vector<VansAssetGuid> VansTerrainAsset::Dependencies() const
 {
 	std::vector<VansAssetGuid> dependencies;
@@ -70,6 +76,8 @@ std::vector<std::string> ValidateTerrainAsset(const VansTerrainAsset& asset, boo
 	if (!std::isfinite(asset.settings.ambientOcclusionFloor) ||
 		asset.settings.ambientOcclusionFloor < 0.0f || asset.settings.ambientOcclusionFloor > 1.0f)
 		diagnostics.emplace_back("Terrain material ambient occlusion floor must be in [0,1]");
+	if (!ValidateTerrainRvtSettings(asset.settings.rvt))
+		diagnostics.emplace_back("Terrain RVT density must be between 4 and 64 texels per meter");
 	const auto& wetness = asset.settings.wetSurface;
 	if (!std::isfinite(wetness.albedoScale) || wetness.albedoScale < 0.0f || wetness.albedoScale > 1.0f ||
 		!std::isfinite(wetness.roughness) || wetness.roughness < 0.0f || wetness.roughness > 1.0f)

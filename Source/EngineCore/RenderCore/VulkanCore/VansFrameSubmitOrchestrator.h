@@ -165,6 +165,7 @@ namespace VansGraphics
 		bool WaitForSubmittedWork();
 		// 提交与完成分离；调用方在复用资源前退役，fence 重置由资源所有者负责。
 		bool WaitForCompletion();
+		VkResult PollCompletion();
 		bool HasPendingWork() const { return !m_PendingFences.empty(); }
 		std::string BuildDebugSummary() const;
         // Read-only, on-demand reconstruction from the actual frozen ledger.

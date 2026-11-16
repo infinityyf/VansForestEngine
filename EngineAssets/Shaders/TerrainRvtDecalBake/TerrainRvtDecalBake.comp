@@ -1,0 +1,124 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "../BRDF/BRDFData.glsl"
+#include "../Common/CustomMaterialData.glsl"
+#include "../Terrain/TerrainParameters.glsl"
+#include "../Terrain/PcgRvtDecalLayout.h"
+#include "../Terrain/TerrainHeightfieldNormal.glsl"
+
+layout(set=0, binding=50) uniform sampler2D globalPBRTextures[];
+#include "../Decal/PcgProjectedDecal.glsl"
+#include "../Decal/PcgRvtDecalComposition.glsl"
+#include "../Decal/DecalReceiverFilter.glsl"
+
+layout(set=1, binding=0) uniform sampler2D heightMap;
+layout(set=2, binding=0, rgba16f) uniform writeonly image2D decalAtlas;
+
+struct VansPcgRvtDecalTriangle
+{
+    vec4 originDepth;
+    vec4 edge1Uv2X;
+    vec4 edge2Uv2Y;
+    vec4 uv01;
+    vec4 fadeRange;
+    ivec4 material; // material index, road flag, minimum normal dot bits, reserved
+};
+
+layout(set=2, binding=1, std430) readonly buffer VansPcgRvtDecalWork
+{
+    VansPcgRvtDecalTriangle triangles[];
+} work;
+
+layout(push_constant) uniform VansPcgRvtDecalBakePage
+{
+    vec4 world; // x, z, texel size, reserved
+    uvec4 job; // triangle offset, count, physical slot, reserved
+} page;
+
+layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
+
+float VansPcgRvtReceiverHeight(vec2 world)
+{
+    vec3 params = terrainParams.heightfieldParams.xyz;
+    return textureLod(heightMap, world / params.x + 0.5, 0.0).r * params.y + params.z;
+}
+
+void VansWritePcgRvtDecal(ivec2 local, uint row, vec4 value)
+{
+    uint tile = PCG_RVT_DECAL_ATLAS_TILE(page.job.z, row);
+    ivec2 origin = ivec2(int(tile % PCG_RVT_DECAL_ATLAS_COLUMNS), int(tile / PCG_RVT_DECAL_ATLAS_COLUMNS)) *
+        PCG_RVT_DECAL_PAGE_EXTENT;
+    imageStore(decalAtlas, origin + local, value);
+}
+
+void VansWritePcgRvtModifier(ivec2 local, uint row, VansPcgDecalModifier modifier)
+{
+    VansWritePcgRvtDecal(local, row, modifier.color);
+    VansWritePcgRvtDecal(local, row + 1u, modifier.normal);
+    VansWritePcgRvtDecal(local, row + 2u, modifier.roughness);
+}
+
+void main()
+{
+    ivec2 local = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(local, ivec2(PCG_RVT_DECAL_PAGE_EXTENT))))
+        return;
+
+    float texelSize = page.world.z;
+    vec2 world = page.world.xy + (vec2(local) + 0.5 - float(PCG_RVT_DECAL_GUARD_SIZE)) * texelSize;
+    float domainLimit = terrainParams.heightfieldParams.x * 0.5;
+    world = clamp(world, vec2(-domainLimit), vec2(domainLimit));
+    float height = VansPcgRvtReceiverHeight(world);
+    vec3 position = vec3(world.x, height, world.y);
+    vec3 dx = vec3(texelSize,
+        VansPcgRvtReceiverHeight(world + vec2(texelSize, 0.0)) - height, 0.0);
+    vec3 dz = vec3(0.0,
+        VansPcgRvtReceiverHeight(world + vec2(0.0, texelSize)) - height, texelSize);
+
+    // Projection depth and normal filtering are evaluated on the reference
+    // heightfield. The cached modifiers describe that terrain surface in XZ.
+    vec3 geometricNormal = TerrainSampleHeightfieldNormal(heightMap,
+        world / terrainParams.heightfieldParams.x + 0.5, terrainParams.heightfieldParams.x,
+        terrainParams.heightfieldParams.y, vec2(0.0));
+    VansPcgDecalModifier road = VansEmptyPcgDecalModifier();
+    VansPcgDecalModifier material = VansEmptyPcgDecalModifier();
+    for (uint i = 0u; i < page.job.y; ++i)
+    {
+        VansPcgRvtDecalTriangle source = work.triangles[page.job.x + i];
+        VansPcgDecalTriangle triangle = VansPcgDecalTriangle(source.originDepth, source.edge1Uv2X.xyz,
+            source.edge2Uv2Y.xyz, source.uv01, vec2(source.edge1Uv2X.w, source.edge2Uv2Y.w));
+        VansPcgDecalProjection projection;
+        if (!VansProjectPcgDecal(triangle, position, dx, dz, projection))
+            continue;
+
+        int materialIndex = source.material.x;
+        bool isRoad = source.material.y != 0;
+        VansPcgDecalModifier front;
+        if (isRoad)
+        {
+            MaterialPayload payload = materialDataBuffer.materials[materialIndex];
+            VansPcgRoadDecalInputs sampled;
+            if (!VansSamplePcgRoadDecal(triangle, projection, materialIndex,
+                payload.albedo.rgb, payload.roughness, sampled))
+                continue;
+            mat3 tangentFrame = VansPcgDecalTangentFrame(geometricNormal, sampled.directionU, sampled.directionV);
+            vec3 normalWS = DecalSafeNormal(tangentFrame * sampled.tangentNormal, geometricNormal);
+            front = VansPcgRoadDecalModifier(sampled, normalWS, vec3(1.0));
+        }
+        else
+        {
+            if (!DecalNormalMatches(geometricNormal, vec3(0.0, 1.0, 0.0), intBitsToFloat(source.material.z)))
+                continue;
+            CustomMaterialPayload payload = customMaterialDataBuffer.materials[materialIndex];
+            if (!VansSamplePcgMaterialDecal(triangle, projection, source.fadeRange.xyz,
+                position, dx, dz, geometricNormal, vec3(1.0), payload.values, payload.textureIndices, front))
+                continue;
+        }
+        VansCompositePcgRvtDecal(road, material, front, isRoad);
+    }
+
+    VansWritePcgRvtModifier(local, PCG_RVT_DECAL_ROAD, road);
+    VansWritePcgRvtModifier(local, PCG_RVT_DECAL_MATERIAL, material);
+}

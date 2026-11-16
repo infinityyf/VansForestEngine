@@ -4,12 +4,14 @@
 #include "../VansRenderBootstrapSettings.h"
 #include "../../../EngineCore/VansTimer.h"
 #include "../VansCamera.h"
+#include "../../Util/VansLog.h"
 #include <iostream>
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 
 namespace
@@ -116,9 +118,21 @@ namespace
 	float ComputeCascadeBlendBand(const float* cascadeSplits, int cascade, float nearPlane, float farPlane)
 	{
 		const float prevSplit = (cascade > 0) ? (std::max)(cascadeSplits[cascade - 1], nearPlane) : nearPlane;
-		const float nextSplit = (cascade < 3) ? (std::min)(cascadeSplits[cascade + 1], farPlane) : farPlane;
+		const float nextSplit = (std::min)(cascadeSplits[(std::min)(cascade + 1, LIGHT_CASCADE_COUNT - 1)], farPlane);
 		const float cascadeSpan = (std::max)(nextSplit - prevSplit, 1.0f);
 		return std::clamp(cascadeSpan * 0.12f, 1.5f, 35.0f);
+	}
+
+	bool UseFixedFarCascadeBasis(int cascadeIndex)
+	{
+		static const bool enabled = []
+		{
+			const char* value = std::getenv("FORESTENGINE_CASCADE_FIXED_FAR_BASIS");
+			const bool fixedBasis = value && value[0] == '1' && value[1] == '\0';
+			VANS_LOG("[CascadeFixedBasis] enabled=" << fixedBasis);
+			return fixedBasis;
+		}();
+		return enabled && cascadeIndex >= 2;
 	}
 
 	struct CascadeBuildResult
@@ -172,13 +186,28 @@ namespace
 		const float centerUp = glm::dot(center, lightUp);
 		const float snappedRight = std::floor(centerRight / worldUnitsPerTexel + 0.5f) * worldUnitsPerTexel;
 		const float snappedUp = std::floor(centerUp / worldUnitsPerTexel + 0.5f) * worldUnitsPerTexel;
-		const glm::vec3 snappedCenter = center
-			+ lightRight * (snappedRight - centerRight)
-			+ lightUp * (snappedUp - centerUp);
-		glm::mat4 lightView = glm::lookAt(
-			snappedCenter - lightForward * radius,
-			snappedCenter,
-			lightUp);
+		const bool fixedBasis = UseFixedFarCascadeBasis(cascadeIndex);
+		glm::mat4 lightView;
+		if (fixedBasis)
+		{
+			// This is the right-handed lookAt basis, built without subtracting
+			// two camera-relative world positions. Depth uses a fixed origin.
+			lightView = glm::transpose(glm::mat4(
+				glm::vec4(-lightRight, snappedRight),
+				glm::vec4(lightUp, -snappedUp),
+				glm::vec4(-lightForward, 0.0f),
+				glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)));
+		}
+		else
+		{
+			const glm::vec3 snappedCenter = center
+				+ lightRight * (snappedRight - centerRight)
+				+ lightUp * (snappedUp - centerUp);
+			lightView = glm::lookAt(
+				snappedCenter - lightForward * radius,
+				snappedCenter,
+				lightUp);
+		}
 
 		float minZ = (std::numeric_limits<float>::max)();
 		float maxZ = -(std::numeric_limits<float>::max)();
@@ -192,6 +221,13 @@ namespace
 		const float casterMargin = radius * 3.0f;
 		minZ -= casterMargin;
 		maxZ += casterMargin;
+		if (fixedBasis)
+		{
+			const float depthStep = (std::max)(1.0f, worldUnitsPerTexel * 8.0f);
+			// Round outward so depth snapping cannot trim the caster support.
+			minZ = (std::min)(minZ, std::floor(minZ / depthStep) * depthStep);
+			maxZ = (std::max)(maxZ, std::ceil(maxZ / depthStep) * depthStep);
+		}
 
 		glm::mat4 lightProj = glm::ortho(
 			-radius,
@@ -513,7 +549,7 @@ void VansGraphics::VansLightManager::UpdateLightShadowMatrixData(const VansCasca
 		auto lightDir = NormalizeLightDirectionSafe(
 			celestialState.direction, glm::vec3(0.0f, -1.0f, 0.0f));
 
-		dirLight.m_CascadeSplits = glm::vec4(cascadeSplits[0], cascadeSplits[1], cascadeSplits[2], cascadeSplits[3]);
+		dirLight.m_CascadeSplits = glm::vec4(cascadeSplits[0], cascadeSplits[1], cascadeSplits[2], 0.0f);
 
 		float splitNear = (std::max)(cameraData.nearPlane, 0.001f);
 		for (int cascade = 0; cascade < cascadeCount; ++cascade)

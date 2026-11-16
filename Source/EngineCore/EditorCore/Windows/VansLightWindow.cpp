@@ -351,6 +351,19 @@ void VansGraphics::VansLightWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
         if (VansGraphics::VansEditorWidgets::PropertyRow("Intensity", [&] { return ImGui::DragFloat("Intensity", &environment.skyLighting.intensity, 0.01f, 0.0f, 1000.0f, "%.3f"); }))
             sceneSettingsAPI.ApplyEnvironmentSettings(environment);
         if (ImGui::IsItemDeactivatedAfterEdit()) sceneSettingsAPI.CommitEnvironmentSettings();
+        const auto state = sceneSettingsAPI.GetSkyLightingRebuildState();
+        const bool pending = state == Vans::VansSkyLightingRebuildState::Queued || state == Vans::VansSkyLightingRebuildState::Capturing;
+        ImGui::BeginDisabled(pending);
+        if (ImGui::Button("Rebuild Sky Environment") && !sceneSettingsAPI.RequestSkyLightingRebuild())
+            ImGui::OpenPopup("Sky environment rebuild unavailable");
+        ImGui::EndDisabled();
+        if (ImGui::BeginPopup("Sky environment rebuild unavailable"))
+        {
+            ImGui::TextUnformatted("Rebuild is available in a ready Edit scene.");
+            ImGui::EndPopup();
+        }
+        if (pending) ImGui::TextDisabled("Sky rebuild in progress");
+        else if (state == Vans::VansSkyLightingRebuildState::Failed) ImGui::TextDisabled("Sky rebuild failed. The previous environment is active.");
     }
     DrawPhysicalAtmosphereParameters(sceneSettingsAPI);
 	DrawHeightFogParameters(sceneSettingsAPI);

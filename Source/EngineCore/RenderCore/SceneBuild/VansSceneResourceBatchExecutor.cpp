@@ -4,13 +4,16 @@
 #include "VansSceneProjectResourceBuilder.h"
 #include "VansSceneResourceArtifactPrewarmer.h"
 #include "../VulkanCore/VansVKDevice.h"
+#include "../VulkanCore/VansTexture.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../SceneCore/VansSceneResourceLoadContext.h"
 #include "../../SceneCore/VansSceneResourcePlan.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
 
+#include <algorithm>
 #include <chrono>
+#include <optional>
 #include <vector>
 
 namespace VansGraphics
@@ -28,6 +31,30 @@ namespace
 	{
 		VANS_LOG("[SceneLoadProfile] " << phase << "=" << SceneLoadMsSince(start) << "ms");
 	}
+
+    void PrewarmEditorBatch(Vans::VansProjectManager& project, const Vans::VansSceneResourceBuildPlan& resources)
+    {
+        auto* database = project.GetAssetDatabase();
+        auto* builtIn = project.GetBuiltInAssetDatabase();
+        if (!database || !builtIn || (resources.meshes.empty() && resources.textures.empty()))
+            return;
+        const auto start = SceneLoadClock::now();
+        const auto prewarm = VansSceneResourceArtifactPrewarmer::Prewarm(project.GetProjectRootPath(),
+            *database, *builtIn, resources);
+        LogSceneLoadPhase("resource.artifactPrewarm", start);
+        if (!prewarm.Succeeded())
+            VANS_LOG_WARN("[ResourceArtifactPrewarm] Some resources could not be cached; Editor source fallback remains enabled");
+    }
+
+	Vans::VansSceneResourceLoadContext EditorLoadContext(Vans::VansProjectManager& project)
+	{
+		const auto& engineRoot = project.GetPathResolver().GetEngineRoot();
+		return Vans::VansSceneResourceLoadContext::ForEditor(
+			project.IsProjectLoaded() ? project.GetProjectRootPath() : engineRoot,
+			engineRoot, project.EnumerateAssetRecords(),
+			project.GetAssetDatabase() ? project.GetAssetDatabase()->ArtifactRoot() : std::filesystem::path{},
+			project.GetBuiltInAssetDatabase() ? project.GetBuiltInAssetDatabase()->ArtifactRoot() : std::filesystem::path{});
+	}
 }
 
 void VansSceneResourceBatchExecutor::FinalizeResourceBatch(VansScene& scene)
@@ -36,44 +63,29 @@ void VansSceneResourceBatchExecutor::FinalizeResourceBatch(VansScene& scene)
 	scene.FinalizeProjectResourceBatch();
 }
 
-bool VansSceneResourceBatchExecutor::Execute(VansScene& scene, const Vans::VansSceneResourceBuildPlan& resourcePlan)
+bool VansSceneResourceBatchExecutor::Execute(VansScene& scene, const Vans::VansSceneResourceBuildPlan& resourcePlan,
+	const Vans::VansSerializedValue& sceneDocument,
+	std::vector<Vans::VansSceneTextureResourceRequest>* textureReadmissions)
 {
-	auto& projectMgr = Vans::VansProjectManager::Get();
-	const std::string& enginePrefix = projectMgr.GetPathResolver().GetEngineRoot();
-	std::string assetPrefix = projectMgr.IsProjectLoaded()
-		? projectMgr.GetProjectRootPath()
-		: enginePrefix;
-	if (Vans::VansAssetDatabase* projectDatabase = projectMgr.GetAssetDatabase())
-	{
-		if (Vans::VansAssetDatabase* builtInDatabase = projectMgr.GetBuiltInAssetDatabase())
-		{
-			const auto prewarmStart = SceneLoadClock::now();
-			const VansSceneResourceArtifactPrewarmResult prewarm =
-				VansSceneResourceArtifactPrewarmer::Prewarm(
-					assetPrefix,
-					*projectDatabase,
-					*builtInDatabase,
-					resourcePlan);
-			LogSceneLoadPhase("resource.artifactPrewarm", prewarmStart);
-			if (!prewarm.Succeeded())
-			{
-				VANS_LOG_WARN("[ResourceArtifactPrewarm] Some resources could not be cached; "
-					"Editor source fallback remains enabled");
-			}
-		}
-	}
-	const Vans::VansSceneResourceLoadContext loadContext =
-		Vans::VansSceneResourceLoadContext::ForEditor(
-			assetPrefix,
-			enginePrefix,
-			projectMgr.EnumerateAssetRecords());
-	return Execute(scene, resourcePlan, loadContext);
+    auto& project = Vans::VansProjectManager::Get();
+    Vans::VansSceneResourceBuildPlan meshArtifacts;
+    meshArtifacts.meshes = resourcePlan.meshes;
+    PrewarmEditorBatch(project, meshArtifacts);
+    return ExecuteBatch(scene, resourcePlan, EditorLoadContext(project), &sceneDocument, textureReadmissions);
 }
 
 bool VansSceneResourceBatchExecutor::Execute(
 	VansScene& scene,
 	const Vans::VansSceneResourceBuildPlan& resourcePlan,
 	const Vans::VansSceneResourceLoadContext& loadContext)
+{
+	return ExecuteBatch(scene, resourcePlan, loadContext, nullptr, nullptr);
+}
+
+bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
+	const Vans::VansSceneResourceBuildPlan& resourcePlan, const Vans::VansSceneResourceLoadContext& loadContext,
+	const Vans::VansSerializedValue* sceneDocument,
+	std::vector<Vans::VansSceneTextureResourceRequest>* textureReadmissions)
 {
 	VANS_PROFILE_SCOPE("SceneLoad.ResourceBatch", Vans::ProfileCategory::IO);
 	const auto totalStart = SceneLoadClock::now();
@@ -94,13 +106,52 @@ bool VansSceneResourceBatchExecutor::Execute(
 	}
 	LogSceneLoadPhase("resource.meshes", phaseStart);
 
-	if (resourcePlan.includeDefaultTextureSet || !resourcePlan.textures.empty())
+	const auto* textures = &resourcePlan.textures;
+	Vans::VansSceneResourceBuildPlan importedTextures;
+	std::optional<Vans::VansSceneResourceLoadContext> textureContext;
+	if (sceneDocument)
+	{
+		importedTextures.textures = *textures;
+		std::string error;
+		if (!VansSceneProjectResourceBuilder::IncludeImportedModelTextures(scene, *sceneDocument, importedTextures.textures, error))
+		{
+			VANS_LOG_ERROR("[SceneResource] Imported model texture planning failed: " << error);
+			return false;
+		}
+		if (textureReadmissions)
+		{
+			auto& requests = importedTextures.textures;
+			requests.erase(std::remove_if(requests.begin(), requests.end(), [&](const auto& entry)
+			{
+				const auto* existing = static_cast<VansTexture*>(scene.FindPlannedTextureAssetByGuid(entry.assetGuid));
+				if (!existing)
+					return false;
+				const bool allowsStreaming = entry.streamFallback != Vans::VansTextureStreamFallback::None;
+				if (VansVKDevice::GetTextureStreamHandle(*existing))
+					return allowsStreaming;
+				if (allowsStreaming)
+					textureReadmissions->push_back(entry);
+				return true;
+			}), requests.end());
+		}
+        if (!importedTextures.textures.empty())
+        {
+            auto& project = Vans::VansProjectManager::Get();
+            PrewarmEditorBatch(project, importedTextures);
+            textureContext = EditorLoadContext(project);
+        }
+		textures = &importedTextures.textures;
+	}
+	if (textureReadmissions && resourcePlan.meshes.empty() && textures->empty() &&
+		resourcePlan.shaders.empty() && resourcePlan.audios.empty() && resourcePlan.videos.empty())
+		return true;
+	if (resourcePlan.includeDefaultTextureSet || !textures->empty())
 	{
 		phaseStart = SceneLoadClock::now();
 		if (!VansSceneProjectResourceBuilder::LoadTextures(
 			scene,
-			resourcePlan.textures,
-			loadContext,
+			*textures,
+			textureContext ? *textureContext : loadContext,
 			vkDevice,
 			resourcePlan.includeDefaultTextureSet))
 			return false;

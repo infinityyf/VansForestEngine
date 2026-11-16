@@ -2,8 +2,13 @@
 #include "VansSceneRenderNodeBuilder.h"
 
 #include "VansSceneMaterialBuilder.h"
+#include "VansSceneProjectResourceBuilder.h"
 #include "../VulkanCore/VansMesh.h"
+#include "../../SceneRuntime/VansRuntimeComponentTypes.h"
+#include "../../ScriptCore/VansScriptContext.h"
+#include "../../RuntimeCore/VansThreadContract.h"
 #include "../../Util/VansLog.h"
+#include <stdexcept>
 
 #include <../../GLM/gtc/quaternion.hpp>
 #define GLM_ENABLE_EXPERIMENTAL
@@ -70,6 +75,47 @@ static VansGraphics::RenderNodeType ResolveMaterialRenderNodeType(
         : VansGraphics::RenderNodeType::TRANSPARENT_NODE;
 }
 
+bool IsTransparentMaterial(const VansMaterial& material)
+{
+    return material.m_MaterialType == VAN_TRANSPARENT || material.m_MaterialType == VAN_PBR_TRANSMISSION;
+}
+
+RenderNodeType ResolveModelNodeType(const VansMaterial& material, RenderNodeType type,
+    bool sliced, bool useHairNode)
+{
+    if (sliced || type == OPAQUE_NODE)
+        type = IsTransparentMaterial(material) ? TRANSPARENT_NODE : OPAQUE_NODE;
+    if (useHairNode && material.m_MaterialType == VAN_HAIR)
+        return HAIR_NODE;
+    return ResolveMaterialRenderNodeType(&material, type);
+}
+
+std::unique_ptr<VansRenderNode> CreateRenderNode(VkDevice& device, RenderNodeType type,
+    bool supportShadow, uint32_t shadowMask)
+{
+    switch (type)
+    {
+    case OPAQUE_NODE:
+    case HAIR_NODE:
+    case FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE:
+    {
+        auto node = std::make_unique<VansCommonRenderNode>(device, type);
+        node->m_SupportShadow = supportShadow;
+        if (supportShadow)
+            node->m_ShadowCasterMask = shadowMask;
+        return node;
+    }
+    case TRANSPARENT_NODE:
+        return std::make_unique<VansTransparentRenderNode>(device, type);
+    case POSTPROCESS_NODE:
+        return std::make_unique<VansPostProcessRenderNode>(device, type);
+    case DECAL_NODE:
+        return std::make_unique<VansDecalRenderNode>(device);
+    default:
+        return {};
+    }
+}
+
 static bool HasMeshAssetName(const VansGraphics::VansScene& scene, const std::string& name)
 {
     for (auto* mesh : scene.GetMeshAssets())
@@ -112,6 +158,49 @@ static std::string MakeUniqueMaterialName(const VansGraphics::VansScene& scene, 
     return candidate;
 }
 
+std::unique_ptr<VansMaterial> CreateImportedSubmeshMaterial(VansScene& scene, const FBXSubmeshMaterialInfo& info,
+    const std::string& name, std::string& error)
+{
+    const auto type = info.IsTransparent() ? VAN_TRANSPARENT : VAN_PBR;
+    std::unique_ptr<VansMaterial> material(VansSceneMaterialBuilder::CreateMaterialForType(type));
+    material->m_MaterialType = type;
+    material->SetName(MakeUniqueMaterialName(scene, name));
+    VansSceneMaterialBuilder::PopulateMaterialPassShaders(scene, material.get(), type);
+    const auto paths = info.BoundTexturePaths();
+    std::array<VansTexture*, 5> textures{};
+    for (std::size_t i = 0; i < paths.size(); ++i)
+        if (paths[i] && !paths[i]->empty() &&
+            !VansSceneProjectResourceBuilder::ResolveImportedTextureForBinding(scene, *paths[i], i == 0, textures[i], error))
+            return {};
+    if (type == VAN_PBR)
+    {
+        auto& pbr = static_cast<VansPBRMaterial&>(*material);
+        pbr.m_BaseColorTexture = scene.ResolveTextureAssetOrDefault(textures[0], "defaultAlbedo");
+        pbr.m_NormalTexture = scene.ResolveTextureAssetOrDefault(textures[1], "defaultNormal");
+        pbr.m_MetalTexture = scene.ResolveTextureAssetOrDefault(textures[2], "defaultMetal");
+        pbr.m_RoughnessTexture = scene.ResolveTextureAssetOrDefault(textures[3], "defaultRoughness");
+        pbr.m_AoTexture = scene.ResolveTextureAssetOrDefault(textures[4], "defaultAo");
+        pbr.m_BasePBRParam.m_albedo = glm::vec3(info.diffuseColor[0], info.diffuseColor[1], info.diffuseColor[2]);
+        pbr.m_BasePBRParam.m_metallic = info.metallic;
+        pbr.m_BasePBRParam.m_roughness = info.roughness;
+        pbr.m_BasePBRParam.m_ao = 1.0f;
+    }
+    else
+    {
+        auto& transparent = static_cast<VansTransparentMaterial&>(*material);
+        const auto bind = [&](const char* slot, VansTexture* texture)
+        {
+            if (!texture)
+                return;
+            transparent.m_TransparentTextureMap.push_back({slot, texture->m_AssetName});
+            transparent.m_TransparentTextures.push_back(texture);
+        };
+        bind("diffuse", textures[0]);
+        bind("opacity", textures[1]);
+    }
+    return material;
+}
+
 static std::string MakeUniqueRenderNodeName(const VansGraphics::VansScene& scene, const std::string& baseName)
 {
     std::string candidate = baseName;
@@ -134,7 +223,211 @@ static std::string MakeUniqueMeshName(const VansGraphics::VansScene& scene, cons
     return candidate;
 }
 
+VansScriptRenderComponent* FindModelRenderer(VansScene& scene, const std::string& entityGuid)
+{
+    auto* object = scene.FindObjectByGuid(entityGuid);
+    return object ? object->GetComponent<VansScriptRenderComponent>() : nullptr;
+}
 
+bool CanReplaceMaterials(VansScene& scene, const Vans::VansSceneRenderNodeConfig& before,
+    const Vans::VansSceneRenderNodeConfig& after)
+{
+    const auto* renderer = FindModelRenderer(scene, after.entityGuid);
+    if (!renderer || renderer->m_RenderNodes.empty() ||
+        (after.type != "opaque" && after.type != "transparent" && after.type != "forward_opaque_pre_atmosphere"))
+        return false;
+    auto* world = scene.GetRuntimeWorld();
+    if (!world)
+        return false;
+    const auto entity = world->Entities().FindByGuid(after.entityGuid);
+    if (!entity.IsValid())
+        return false;
+    return std::all_of(renderer->m_RenderNodes.begin(), renderer->m_RenderNodes.end(), [&](const auto* node)
+    {
+        if (!node || !node->m_Mesh)
+            return false;
+        const bool expanded = node->m_EntityGuid.empty() && node->m_ParentEntityGuid == after.entityGuid;
+        const auto& from = before.materials.Resolve(node->m_SubmeshIndex, expanded);
+        const auto& to = after.materials.Resolve(node->m_SubmeshIndex, expanded);
+        if (from == to)
+            return true;
+        if (!to.empty())
+            return scene.FindMaterialAsset(to) != nullptr;
+        return node->m_SourceMesh && node->m_SourceMesh->m_IsMultiMesh &&
+            node->m_SubmeshIndex < node->m_SourceMesh->m_SubMeshes.size() &&
+            node->m_SourceMesh->m_SubMeshes[node->m_SubmeshIndex] == node->m_Mesh;
+    });
+}
+}
+
+std::function<bool(std::string&)> VansSceneRenderNodeBuilder::PrepareMaterialOverride(
+    VansScene& scene, const Vans::VansSceneRenderNodeConfig& before, const Vans::VansSceneRenderNodeConfig& after)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if (!CanReplaceMaterials(scene, before, after))
+        return {};
+    return [&scene, before, after](std::string& error)
+    {
+        return ApplyMaterialOverride(scene, before, after, error);
+    };
+}
+
+bool VansSceneRenderNodeBuilder::ApplyMaterialOverride(VansScene& scene,
+    const Vans::VansSceneRenderNodeConfig& before, const Vans::VansSceneRenderNodeConfig& after, std::string& error)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if (!CanReplaceMaterials(scene, before, after))
+    {
+        error = "Model renderer changed while preparing its material override";
+        return false;
+    }
+    auto& renderer = *FindModelRenderer(scene, after.entityGuid);
+    auto& world = *scene.GetRuntimeWorld();
+    const auto entity = world.Entities().FindByGuid(after.entityGuid);
+    const auto handle = world.FindComponentOwnedBy(entity, Vans::VansRuntimeComponentType_Render);
+    auto* storage = world.FindStorage<Vans::VansRuntimeRenderComponent>(Vans::VansRuntimeComponentType_Render);
+    auto* runtime = storage ? storage->Get(handle) : nullptr;
+    if (!runtime || runtime->renderNode != renderer.m_RenderNode || runtime->renderNodes != renderer.m_RenderNodes)
+    {
+        error = "Model renderer references are out of sync";
+        return false;
+    }
+    RenderNodeType serializedType;
+    if (!TryParseRenderNodeType(after.type, serializedType, error))
+        return false;
+
+    struct Replacement
+    {
+        VansRenderNode* previous;
+        MultiMeshGroup* group;
+        std::unique_ptr<VansMaterial> imported;
+        std::unique_ptr<VansRenderNode> node;
+        bool registered = false;
+    };
+    std::vector<Replacement> replacements;
+    VansRayTracingGeometryEdits geometry;
+    bool updateGeometry = false;
+    try
+    {
+        for (auto* previous : runtime->renderNodes)
+        {
+            const bool expanded = previous->m_EntityGuid.empty() && previous->m_ParentEntityGuid == after.entityGuid;
+            const auto& from = before.materials.Resolve(previous->m_SubmeshIndex, expanded);
+            const auto& to = after.materials.Resolve(previous->m_SubmeshIndex, expanded);
+            if (from == to)
+                continue;
+            const auto owned = scene.m_NodeMaterials.find(previous);
+            const auto* source = from.empty() ? (owned == scene.m_NodeMaterials.end() ? nullptr : owned->second)
+                : static_cast<VansMaterial*>(scene.FindMaterialAsset(from));
+            if (!source || source != previous->m_Material)
+                throw std::runtime_error("Model renderer material changed: " + previous->m_NodeName);
+            std::unique_ptr<VansMaterial> imported;
+            if (to.empty())
+            {
+                imported = CreateImportedSubmeshMaterial(scene,
+                    previous->m_SourceMesh->GetSubmeshMaterialInfo(previous->m_SubmeshIndex), previous->m_NodeName, error);
+                if (!imported)
+                    throw std::runtime_error(error);
+            }
+            auto* material = imported ? imported.get() : static_cast<VansMaterial*>(scene.FindMaterialAsset(to));
+            if (!material)
+                throw std::runtime_error("Model renderer material is missing: " + to);
+            MultiMeshGroup* group = nullptr;
+            if (!previous->m_ParentGroupKey.empty())
+            {
+                const auto found = scene.m_MultiMeshGroups.find(previous->m_ParentGroupKey);
+                if (found == scene.m_MultiMeshGroups.end())
+                    throw std::runtime_error("Model renderer group is missing");
+                group = &found->second;
+                if (std::find(group->childNodes.begin(), group->childNodes.end(), previous) == group->childNodes.end())
+                    throw std::runtime_error("Model renderer group member is missing");
+            }
+
+            const auto type = ResolveModelNodeType(*material, expanded ? OPAQUE_NODE : serializedType,
+                expanded || after.submesh.has_value(), !expanded || !after.materials.submeshMaterialOverrides.empty());
+            if (type == TRANSPARENT_NODE && !IsTransparentMaterial(*material) && material->m_MaterialType != VAN_CUSTOM_SHADER)
+                throw std::runtime_error("Material does not provide the transparent render layout: " + to);
+            auto node = CreateRenderNode(previous->m_Device, type, after.supportShadow, after.shadowCasterMask);
+            node->ShareTransform(previous->m_TransformID);
+            node->m_TransfromIndex = previous->m_TransfromIndex;
+            node->m_ModelData = previous->m_ModelData;
+            node->m_Mesh = previous->m_Mesh;
+            node->m_DrawMesh = previous->m_DrawMesh;
+            node->m_DrawLodMeshes = previous->m_DrawLodMeshes;
+            node->m_SourceMesh = previous->m_SourceMesh;
+            node->m_SubmeshIndex = previous->m_SubmeshIndex;
+            node->m_Material = material;
+            node->m_EntityGuid = previous->m_EntityGuid;
+            node->m_ParentGroupKey = previous->m_ParentGroupKey;
+            node->m_ParentEntityGuid = previous->m_ParentEntityGuid;
+            node->m_RenderLayer = previous->m_RenderLayer;
+            node->m_GroundWeatherEffects = previous->m_GroundWeatherEffects;
+            node->m_DecalReceiverId = previous->m_DecalReceiverId;
+            node->m_DecalMinimumNormalDot = previous->m_DecalMinimumNormalDot;
+            node->m_RayTracingEnabled = (expanded || after.rayTracingMode != "disabled") && !IsTransparentMaterial(*material);
+            node->SetName(previous->m_NodeName);
+            node->SetEnabled(previous->IsEnabled());
+            if (!scene.StageRenderNodeDeformation(after.entityGuid, *previous, *node, error))
+                throw std::runtime_error(error);
+            node->CreateDescriptorSets(scene.m_Camera, scene.m_LightManager, scene.m_MaterialManager);
+            std::vector<VkDescriptorSetLayout> layouts;
+            std::vector<VkDescriptorSet> sets;
+            const auto materialType = material->m_MaterialType;
+            const bool materialSet = materialType == VAN_SKIN || materialType == VAN_CLOTH || materialType == VAN_HAIR;
+            if (!node->CopyProjectDrawBindings(layouts, sets) || (materialSet && sets.size() < 5) ||
+                (materialType == VAN_TRANSPARENT && sets.size() < 4))
+                throw std::runtime_error("Model renderer material descriptors are incomplete: " + to);
+
+            geometry.removedNodes.insert(previous);
+            updateGeometry |= (scene.m_RayTracingGeometry && scene.m_RayTracingGeometry->meshIndices.count(previous)) ||
+                (type == OPAQUE_NODE && node->IsEnabled() && node->m_RayTracingEnabled &&
+                    !node->m_HasSkeletonBone && !node->m_AnimationEnabled && !node->m_ClothRenderBinding &&
+                    node->m_Mesh->m_SupportRayTracing);
+            replacements.push_back({previous, group, std::move(imported), std::move(node)});
+        }
+        // 维护点暂挂候选节点，供同一光追拓扑事务读取。组件引用继续指向旧节点。
+        for (auto& replacement : replacements)
+        {
+            if (!scene.AdoptNodeMaterial(*replacement.node, replacement.imported, error))
+                throw std::runtime_error(error);
+            scene.RegistRenderNode(replacement.node.get(), replacement.node->GetNodeType());
+            replacement.registered = true;
+        }
+        if (updateGeometry && !scene.ReplaceRayTracingGeometry(geometry, error))
+            throw std::runtime_error(error);
+    }
+    catch (const std::exception& exception)
+    {
+        for (auto& replacement : replacements)
+            if (replacement.registered || scene.m_NodeMaterials.count(replacement.node.get()))
+                scene.DestroyRegisteredRenderNode(replacement.node.release());
+        error = exception.what();
+        return false;
+    }
+
+    // 资源和光追均已就绪，再交接 Transform 所有权和所有借用引用。
+    auto* lod = scene.FindObjectByGuid(after.entityGuid)->GetComponent<VansScriptLodGroupComponent>();
+    for (auto& replacement : replacements)
+    {
+        auto* previous = replacement.previous;
+        auto* node = replacement.node.release();
+        node->m_OwnsTransform = previous->m_OwnsTransform;
+        previous->m_OwnsTransform = false;
+        std::replace(runtime->renderNodes.begin(), runtime->renderNodes.end(), previous, node);
+        std::replace(renderer.m_RenderNodes.begin(), renderer.m_RenderNodes.end(), previous, node);
+        if (runtime->renderNode == previous)
+            runtime->renderNode = renderer.m_RenderNode = node;
+        if (replacement.group)
+            std::replace(replacement.group->childNodes.begin(), replacement.group->childNodes.end(), previous, node);
+        if (lod)
+            std::replace(lod->m_RenderNodes.begin(), lod->m_RenderNodes.end(), previous, node);
+        scene.PublishRenderNodeDeformation(after.entityGuid, *previous, *node);
+        scene.ReleaseMainRenderProxyBinding(previous, scene.m_PendingRenderMutations);
+        scene.DestroyRegisteredRenderNode(previous);
+    }
+    VANS_LOG("[MaterialLiveEdit] Committed renderer material structure entity=" << after.entityGuid
+        << " nodes=" << replacements.size());
+    return true;
 }
 
 bool VansSceneRenderNodeBuilder::BuildDeferredNode(
@@ -191,17 +484,18 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::BuildRenderNode(
 
     // ── Resolve mesh ──────────────────────────────────────────────────────
     VansMesh* mesh = static_cast<VansMesh*>(scene.FindMeshAsset(meshName));
-	if (!mesh)
+	if (!mesh || !mesh->HasGpuGeometry())
 	{
 		result.error = "Render node '" + sceneRenderNode.name + "' could not resolve mesh '" +
 			meshName + "'";
 		return result;
 	}
-	std::string materialName = sceneRenderNode.material;
+	std::string materialName = sceneRenderNode.materials.material;
 	VansMaterial* material = static_cast<VansMaterial*>(scene.FindMaterialAsset(materialName));
     VansMesh* sourceMesh = nullptr;
     uint32_t submeshIndex = UINT32_MAX;
     const bool hasSerializedSubmesh = sceneRenderNode.submesh.has_value();
+    std::unique_ptr<VansMaterial> imported;
 
     if (hasSerializedSubmesh)
     {
@@ -221,88 +515,29 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::BuildRenderNode(
 			return result;
         }
 
+        if (!material && !materialName.empty())
+        {
+            result.error = "Render node '" + sceneRenderNode.name + "' could not resolve material '" + materialName + "'";
+            return result;
+        }
+
         // 每个子网格都拥有独立的顶点/索引 GPU buffer；它和普通网格一样是
         // TLAS 的完整几何单元。不得因为来源是 multi-mesh 而关闭 RT，否则
         // 场景可见墙体会从 DDGI 相交中消失。
         mesh = sourceMesh->m_SubMeshes[submeshIndex];
 
-        const FBXSubmeshMaterialInfo& fbxInfo = sourceMesh->m_SubmeshMaterialInfos.empty()
-            ? FBXSubmeshMaterialInfo{}
-            : (submeshIndex < sourceMesh->m_SubmeshMaterialInfos.size()
-                ? sourceMesh->m_SubmeshMaterialInfos[submeshIndex]
-                : sourceMesh->m_SubmeshMaterialInfos[0]);
-
-        VansMaterialType matType = material ? material->m_MaterialType
-            : (fbxInfo.IsTransparent() ? VansMaterialType::VAN_TRANSPARENT : VansMaterialType::VAN_PBR);
-
         if (!material)
         {
-            const std::string slotName = sceneRenderNode.submeshSlotName;
-            std::string materialBaseName = sceneRenderNode.name.empty() ? meshName : sceneRenderNode.name;
-            if (!slotName.empty())
-                materialBaseName += "_" + slotName;
-            else if (!fbxInfo.materialName.empty())
-                materialBaseName += "_" + fbxInfo.materialName;
-            std::string matKey = MakeUniqueMaterialName(scene, materialBaseName);
-
-            material = VansSceneMaterialBuilder::CreateMaterialForType(matType);
-            material->m_MaterialType = matType;
-            material->SetName(matKey);
-            VansSceneMaterialBuilder::PopulateMaterialPassShaders(scene, material, matType);
-
-            if (matType == VansMaterialType::VAN_PBR)
-            {
-                VansPBRMaterial* pbr = static_cast<VansPBRMaterial*>(material);
-                VansTexture* diffTex  = scene.FindOrLoadTexture(fbxInfo.diffuseTexPath, true);
-                VansTexture* normTex  = scene.FindOrLoadTexture(fbxInfo.normalTexPath, false);
-                VansTexture* metalTex = scene.FindOrLoadTexture(fbxInfo.metallicTexPath, false);
-                VansTexture* roughTex = scene.FindOrLoadTexture(fbxInfo.roughnessTexPath, false);
-                VansTexture* aoTex    = scene.FindOrLoadTexture(fbxInfo.aoTexPath, false);
-
-                pbr->m_BaseColorTexture = scene.ResolveTextureAssetOrDefault(diffTex, "defaultAlbedo");
-                pbr->m_NormalTexture    = scene.ResolveTextureAssetOrDefault(normTex, "defaultNormal");
-                pbr->m_MetalTexture     = scene.ResolveTextureAssetOrDefault(metalTex, "defaultMetal");
-                pbr->m_RoughnessTexture = scene.ResolveTextureAssetOrDefault(roughTex, "defaultRoughness");
-                pbr->m_AoTexture        = scene.ResolveTextureAssetOrDefault(aoTex, "defaultAo");
-
-                pbr->m_BasePBRParam.m_albedo    = glm::vec3(fbxInfo.diffuseColor[0], fbxInfo.diffuseColor[1], fbxInfo.diffuseColor[2]);
-                pbr->m_BasePBRParam.m_metallic  = fbxInfo.metallic;
-                pbr->m_BasePBRParam.m_roughness = fbxInfo.roughness;
-                pbr->m_BasePBRParam.m_ao        = 1.0f;
-            }
-            else if (matType == VansMaterialType::VAN_TRANSPARENT)
-            {
-                VansTransparentMaterial* trans = static_cast<VansTransparentMaterial*>(material);
-                VansTexture* diffTex    = scene.FindOrLoadTexture(fbxInfo.diffuseTexPath, true);
-                VansTexture* opacityTex = scene.FindOrLoadTexture(fbxInfo.opacityTexPath, false);
-
-                if (diffTex)
-                {
-                    trans->m_TransparentTextureMap.push_back({ "diffuse", diffTex->m_AssetName });
-                    trans->m_TransparentTextures.push_back(diffTex);
-                }
-                if (opacityTex)
-                {
-                    trans->m_TransparentTextureMap.push_back({ "opacity", opacityTex->m_AssetName });
-                    trans->m_TransparentTextures.push_back(opacityTex);
-                }
-            }
-
-            scene.AddMaterialAsset(material);
-			result.createdMaterials.push_back(material);
-            VANS_LOG("[BuildRenderNode] Auto-created submesh material: " << matKey
-                << " for node '" << sceneRenderNode.name << "'");
+            const auto& info = sourceMesh->GetSubmeshMaterialInfo(submeshIndex);
+            const auto& slot = sceneRenderNode.submeshSlotName.empty() ? info.materialName : sceneRenderNode.submeshSlotName;
+            std::string name = sceneRenderNode.name.empty() ? meshName : sceneRenderNode.name;
+            if (!slot.empty())
+                name += "_" + slot;
+            imported = CreateImportedSubmeshMaterial(scene, info, name, result.error);
+            if (!imported)
+                return result;
+            material = imported.get();
         }
-
-        type = (matType == VansMaterialType::VAN_TRANSPARENT ||
-            matType == VansMaterialType::VAN_PBR_TRANSMISSION)
-            ? RenderNodeType::TRANSPARENT_NODE
-            : RenderNodeType::OPAQUE_NODE;
-
-        const std::string meshAlias = MakeUniqueMeshName(scene, (sceneRenderNode.name.empty() ? meshName : sceneRenderNode.name) + "_mesh");
-        mesh->SetName(meshAlias);
-        scene.AddSceneSubMeshAsset(mesh);
-		result.registeredSubMeshes.push_back(mesh);
     }
 
     // ── Multi-mesh auto-expansion ─────────────────────────────────────────
@@ -321,8 +556,8 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::BuildRenderNode(
 
 		return VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNodes(scene,
 			device, mesh, parentName, sceneRenderNode.entityGuid,
-			position, rotation, scale, supportShadow, shadowCasterMask, material,
-			sceneRenderNode.submeshMaterialOverrides);
+			position, rotation, scale, supportShadow, shadowCasterMask,
+			sceneRenderNode.materials);
 	}
 	if (!material)
 	{
@@ -331,46 +566,9 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::BuildRenderNode(
 		return result;
 	}
 
-    // ── Standard render node creation ─────────────────────────────────────
-	if (material && material->m_MaterialType == VansMaterialType::VAN_HAIR)
-	{
-		type = RenderNodeType::HAIR_NODE;
-	}
-	else
-	{
-		type = ResolveMaterialRenderNodeType(material, type);
-	}
-
-	VansRenderNode* renderNode = nullptr;
-	switch (type)
-	{
-    case VansGraphics::OPAQUE_NODE:
-	case VansGraphics::HAIR_NODE:
-	case VansGraphics::FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE:
-		renderNode = new VansCommonRenderNode(device, type);
-		if (sceneRenderNode.supportShadow)
-		{
-			auto* node = static_cast<VansCommonRenderNode*>(renderNode);
-            node->m_SupportShadow = sceneRenderNode.supportShadow;
-            node->m_ShadowCasterMask = sceneRenderNode.shadowCasterMask;
-        }
-        break;
-    case VansGraphics::TRANSPARENT_NODE:
-		renderNode = new VansTransparentRenderNode(device, type);
-        break;
-    case VansGraphics::POSTPROCESS_NODE:
-		renderNode = new VansPostProcessRenderNode(device, type);
-        break;
-    case VansGraphics::DECAL_NODE:
-        // 贴花节点：OBB 投影贴花，写入 GBuffer Normal/GBuffer0/GBuffer1
-		renderNode = new VansDecalRenderNode(device);
-        break;
-	default:
-		result.error = "Render node '" + sceneRenderNode.name + "' has unsupported runtime type";
-		return result;
-	}
-
-	if (renderNode == nullptr)
+    type = ResolveModelNodeType(*material, type, hasSerializedSubmesh, true);
+    auto renderNode = CreateRenderNode(device, type, sceneRenderNode.supportShadow, sceneRenderNode.shadowCasterMask);
+	if (!renderNode)
 	{
 		result.error = "Render node '" + sceneRenderNode.name + "' was not allocated";
 		return result;
@@ -391,22 +589,28 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::BuildRenderNode(
 	renderNode->m_RenderLayer = sceneRenderNode.renderLayer;
 	renderNode->m_ParentEntityGuid = sceneRenderNode.parentEntityGuid;
 	renderNode->m_Material = material;
-	if (auto* decal = dynamic_cast<VansDecalRenderNode*>(renderNode))
+	if (auto* decal = dynamic_cast<VansDecalRenderNode*>(renderNode.get()))
 	{
 		decal->m_ImpactPoolConfig = sceneRenderNode.impactPool;
 		decal->m_DecalSortPriority = sceneRenderNode.decalSortPriority;
 	}
 	const std::string rayTracingMode = sceneRenderNode.rayTracingMode;
-	const bool transparentForGI = material &&
-		(material->m_MaterialType == VansMaterialType::VAN_TRANSPARENT ||
-		 material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION);
-	renderNode->m_RayTracingEnabled = rayTracingMode != "disabled" && !transparentForGI;
+	renderNode->m_RayTracingEnabled = rayTracingMode != "disabled" && !IsTransparentMaterial(*material);
 	renderNode->SetName(sceneRenderNode.name);
+	if (!scene.AdoptNodeMaterial(*renderNode, imported, result.error))
+		return result;
+	if (sourceMesh)
+	{
+		const std::string meshAlias = MakeUniqueMeshName(scene, (sceneRenderNode.name.empty() ? meshName : sceneRenderNode.name) + "_mesh");
+		mesh->SetName(meshAlias);
+		scene.AddSceneSubMeshAsset(mesh);
+		result.registeredSubMeshes.push_back(mesh);
+	}
 
-	scene.RegistRenderNode(renderNode, type);
+	scene.RegistRenderNode(renderNode.get(), type);
 
 	result.success = true;
-	result.nodes.push_back(renderNode);
+	result.nodes.push_back(renderNode.release());
 	return result;
 }
 
@@ -442,8 +646,7 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
 	const glm::vec3& scale,
 	bool supportShadow,
 	uint32_t shadowCasterMask,
-	VansMaterial* materialOverride,
-	const std::unordered_map<std::string, std::string>& submeshMaterialOverrides)
+	const Vans::VansSceneModelMaterialBindings& materials)
 {
 	VansRenderNodeBuildResult result;
     if (!multiMesh || !multiMesh->m_IsMultiMesh)
@@ -452,19 +655,30 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
 		return result;
 	}
 
-	const auto& subMeshes = multiMesh->m_SubMeshes;
-	const bool hasRenderableSubMesh = std::any_of(
-		subMeshes.begin(),
-		subMeshes.end(),
-		[](VansMesh* subMesh)
-		{
-			return subMesh && subMesh->GetMeshVertexCount() > 0 && subMesh->GetIndexCount() >= 3;
-		});
-	if (!hasRenderableSubMesh)
-	{
-		result.error = "Multi-mesh '" + multiMesh->m_AssetName + "' produced no render nodes";
-		return result;
-	}
+    const auto& subMeshes = multiMesh->m_SubMeshes;
+    std::vector<VansMaterial*> overrides(subMeshes.size());
+    bool hasRenderableSubMesh = false;
+    for (std::size_t i = 0; i < subMeshes.size(); ++i)
+    {
+        auto* mesh = subMeshes[i];
+        if (!mesh || mesh->GetMeshVertexCount() == 0 || mesh->GetIndexCount() < 3)
+            continue;
+        hasRenderableSubMesh = true;
+        const auto& guid = materials.Resolve(static_cast<std::uint32_t>(i), true);
+        if (guid.empty())
+            continue;
+        overrides[i] = static_cast<VansMaterial*>(scene.FindMaterialAsset(guid));
+        if (!overrides[i])
+        {
+            result.error = "Multi-mesh '" + multiMesh->m_AssetName + "' could not resolve material '" + guid + "'";
+            return result;
+        }
+    }
+    if (!hasRenderableSubMesh)
+    {
+        result.error = "Multi-mesh '" + multiMesh->m_AssetName + "' produced no render nodes";
+        return result;
+    }
 
     const std::string resolvedParentName = parentEntityGuid.empty()
         ? MakeUniqueMultiMeshGroupName(scene, parentName) : parentName;
@@ -499,7 +713,17 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
         group.ownsSharedTransform = false;
     }
 
-    const auto& matInfos   = multiMesh->m_SubmeshMaterialInfos;
+    const auto discardBuild = [&]
+    {
+        if (!result.nodes.empty())
+            scene.DiscardRenderNodeBuild(result);
+        else
+        {
+            if (group.ownsSharedTransform)
+                Vans::VansTransformStore::Release(group.sharedTransformID);
+            scene.m_MultiMeshGroups.erase(groupKey);
+        }
+    };
 
     for (size_t i = 0; i < subMeshes.size(); ++i)
     {
@@ -523,120 +747,25 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
             continue;
         }
 
-        // Strict 1:1 submesh-to-material mapping.
-        // If the material info array is shorter than the submesh array,
-        // fall back to the first material info ("if has multi material use first one").
-        const FBXSubmeshMaterialInfo& fbxInfo = matInfos.empty()
-            ? FBXSubmeshMaterialInfo{}
-            : (i < matInfos.size() ? matInfos[i] : matInfos[0]);
-
-        // ── Determine material type ───────────────────────────────────────
-        VansMaterialType matType = fbxInfo.IsTransparent()
-            ? VansMaterialType::VAN_TRANSPARENT
-            : VansMaterialType::VAN_PBR;
-
-        // ── Unique material name: nodeName + materialName ───────────────────
-        const std::string& nodeName = subMesh->m_SourceNodeName;
-        const std::string materialBaseName = resolvedParentName + "_" + nodeName + "_" + fbxInfo.materialName;
-        std::string matKey = MakeUniqueMaterialName(scene, materialBaseName);
-
-		VansMaterial* material = materialOverride;
-		const std::string submeshKey = std::to_string(i);
-		if (const auto overrideIt = submeshMaterialOverrides.find(submeshKey);
-			overrideIt != submeshMaterialOverrides.end())
-		{
-			const std::string& materialGuid = overrideIt->second;
-			if (!materialGuid.empty())
-			{
-				if (auto* resolved = static_cast<VansMaterial*>(scene.FindMaterialAsset(materialGuid)))
-					material = resolved;
-				else
-					VANS_LOG_WARN("[ExpandMultiMesh] Submesh[" << i
-						<< "] material override not found: " << materialGuid);
-			}
-		}
-		if (material)
-			matType = material->m_MaterialType;
-		else
+        const auto& info = multiMesh->GetSubmeshMaterialInfo(i);
+        const std::string nodeBaseName = resolvedParentName + "_" + subMesh->m_SourceNodeName + "_" + info.materialName;
+        auto* material = overrides[i];
+        std::unique_ptr<VansMaterial> imported;
+        if (!material)
         {
-            material = VansSceneMaterialBuilder::CreateMaterialForType(matType);
-            material->m_MaterialType = matType;
-            material->SetName(matKey);
-            VansSceneMaterialBuilder::PopulateMaterialPassShaders(scene, material, matType);
-
-            if (matType == VansMaterialType::VAN_PBR)
-            {
-                VansPBRMaterial* pbr = static_cast<VansPBRMaterial*>(material);
-                // ── PBR material: load textures from FBX info ─────────────────
-                VansTexture* diffTex  = scene.FindOrLoadTexture(fbxInfo.diffuseTexPath, true);
-                VansTexture* normTex  = scene.FindOrLoadTexture(fbxInfo.normalTexPath, false);
-                VansTexture* metalTex = scene.FindOrLoadTexture(fbxInfo.metallicTexPath, false);
-                VansTexture* roughTex = scene.FindOrLoadTexture(fbxInfo.roughnessTexPath, false);
-                VansTexture* aoTex    = scene.FindOrLoadTexture(fbxInfo.aoTexPath, false);
-
-                pbr->m_BaseColorTexture = scene.ResolveTextureAssetOrDefault(diffTex, "defaultAlbedo");
-                pbr->m_NormalTexture    = scene.ResolveTextureAssetOrDefault(normTex, "defaultNormal");
-                pbr->m_MetalTexture     = scene.ResolveTextureAssetOrDefault(metalTex, "defaultMetal");
-                pbr->m_RoughnessTexture = scene.ResolveTextureAssetOrDefault(roughTex, "defaultRoughness");
-                pbr->m_AoTexture        = scene.ResolveTextureAssetOrDefault(aoTex, "defaultAo");
-
-                pbr->m_BasePBRParam.m_albedo    = glm::vec3(fbxInfo.diffuseColor[0], fbxInfo.diffuseColor[1], fbxInfo.diffuseColor[2]);
-                pbr->m_BasePBRParam.m_metallic  = fbxInfo.metallic;
-                pbr->m_BasePBRParam.m_roughness = fbxInfo.roughness;
-                pbr->m_BasePBRParam.m_ao        = 1.0f;
-            }
-            else if (matType == VansMaterialType::VAN_TRANSPARENT)
-            {
-                VansTransparentMaterial* trans = static_cast<VansTransparentMaterial*>(material);
-                // ── Transparent material: load diffuse + opacity as texture slots ─
-                VansTexture* diffTex    = scene.FindOrLoadTexture(fbxInfo.diffuseTexPath, true);
-                VansTexture* opacityTex = scene.FindOrLoadTexture(fbxInfo.opacityTexPath, false);
-
-                if (diffTex)
-                {
-                    trans->m_TransparentTextureMap.push_back({ "diffuse", diffTex->m_AssetName });
-                    trans->m_TransparentTextures.push_back(diffTex);
-                }
-                if (opacityTex)
-                {
-                    trans->m_TransparentTextureMap.push_back({ "opacity", opacityTex->m_AssetName });
-                    trans->m_TransparentTextures.push_back(opacityTex);
-                }
-            }
-
-            scene.AddMaterialAsset(material);
-			result.createdMaterials.push_back(material);
-
-            VANS_LOG("[ExpandMultiMesh] Auto-created material: " << matKey
-                     << " (type=" << static_cast<int>(matType) << ")");
+            imported = CreateImportedSubmeshMaterial(scene, info, nodeBaseName, result.error);
+            material = imported.get();
+        }
+        if (!material)
+        {
+            discardBuild();
+            return result;
         }
 
-        // ── Create render node for this submesh ──────────────────────────
-		RenderNodeType nodeType = (matType == VansMaterialType::VAN_TRANSPARENT ||
-			matType == VansMaterialType::VAN_PBR_TRANSMISSION)
-			? RenderNodeType::TRANSPARENT_NODE
-			: RenderNodeType::OPAQUE_NODE;
-		if (!submeshMaterialOverrides.empty() && matType == VansMaterialType::VAN_HAIR)
-			nodeType = RenderNodeType::HAIR_NODE;
-		nodeType = ResolveMaterialRenderNodeType(material, nodeType);
+        const auto nodeType = ResolveModelNodeType(*material, OPAQUE_NODE, true,
+            !materials.submeshMaterialOverrides.empty());
+        auto renderNode = CreateRenderNode(device, nodeType, supportShadow, shadowCasterMask);
 
-        VansRenderNode* renderNode = nullptr;
-
-		if (nodeType == RenderNodeType::OPAQUE_NODE ||
-			nodeType == RenderNodeType::HAIR_NODE ||
-			nodeType == RenderNodeType::FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE)
-        {
-            auto* opaque = new VansCommonRenderNode(device, nodeType);
-            opaque->m_SupportShadow = supportShadow;
-            opaque->m_ShadowCasterMask = shadowCasterMask;
-            renderNode = opaque;
-        }
-        else
-        {
-            renderNode = new VansTransparentRenderNode(device, nodeType);
-        }
-
-        const std::string nodeBaseName = resolvedParentName + "_" + nodeName + "_" + fbxInfo.materialName;
         std::string renderNodeName = MakeUniqueRenderNodeName(scene, nodeBaseName);
         std::string meshName = MakeUniqueMeshName(scene, nodeBaseName);
 
@@ -646,9 +775,7 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
         renderNode->m_Material = material;
         renderNode->m_ParentGroupKey = groupKey;
         renderNode->m_ParentEntityGuid = parentEntityGuid;
-		renderNode->m_RayTracingEnabled =
-			matType != VansMaterialType::VAN_TRANSPARENT &&
-			matType != VansMaterialType::VAN_PBR_TRANSMISSION;
+		renderNode->m_RayTracingEnabled = !IsTransparentMaterial(*material);
 
         if (hasNodeTransformAnimation)
         {
@@ -680,6 +807,11 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
             renderNode->ShareTransform(group.sharedTransformID);
         }
         renderNode->SetName(renderNodeName);
+        if (!scene.AdoptNodeMaterial(*renderNode, imported, result.error))
+        {
+            discardBuild();
+            return result;
+        }
 
         // Register the sub-mesh in the scene-level lookup list so it can be found by name.
         // 子网格对象由父级 multi-mesh 持有，不能混入项目级 m_Meshes 所有权列表。
@@ -687,9 +819,9 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
         scene.AddSceneSubMeshAsset(subMesh);
 		result.registeredSubMeshes.push_back(subMesh);
 
-        scene.RegistRenderNode(renderNode, nodeType);
-        group.childNodes.push_back(renderNode);
-		result.nodes.push_back(renderNode);
+        scene.RegistRenderNode(renderNode.get(), nodeType);
+        group.childNodes.push_back(renderNode.get());
+		result.nodes.push_back(renderNode.release());
 
         // Shadow nodes are no longer created here — shadow passes now iterate
         // opaque nodes and use material->GetPassShader(VansPass::SHADOW).

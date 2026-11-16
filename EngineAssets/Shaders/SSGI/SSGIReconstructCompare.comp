@@ -1,0 +1,133 @@
+#version 450
+
+// 只在诊断路径中、同输入 reference 重建结束后执行；不参与实际光照计算。
+#define SSGI_COMPARE_GROUP_X 16
+#define SSGI_COMPARE_GROUP_Y 8
+#define SSGI_COMPARE_GROUP_COUNT (SSGI_COMPARE_GROUP_X * SSGI_COMPARE_GROUP_Y)
+layout(local_size_x=SSGI_COMPARE_GROUP_X,local_size_y=SSGI_COMPARE_GROUP_Y,local_size_z=1) in;
+
+layout(set=0,binding=0) uniform sampler2D actualResult;
+layout(set=0,binding=1) uniform sampler2D referenceResult;
+layout(set=0,binding=2,std430) buffer ReconstructionComparison
+{
+    uvec4 identity; // CPU 写入且 Shader 不改：serial low/high、实际像素宽/高。
+    uvec4 checks; // 已比较像素、RGB 超阈值像素、信号不匹配像素、非有限像素。
+    uvec4 maxima; // RGB 最大绝对误差 floatBits、RGB half ULP、正 alpha half ULP、身份错误标志。
+    uvec4 statMismatch; // E/pi、valid、unknown、fallback 总数是否不一致；不代表逐像素 unknown 比较。
+} comparison;
+layout(set=0,binding=3,std430) readonly buffer ActualDirectionalStatistics
+{ uvec4 words[4]; } actualStatistics;
+layout(set=0,binding=4,std430) readonly buffer ReferenceDirectionalStatistics
+{ uvec4 words[4]; } referenceStatistics;
+
+shared uvec4 groupChecks[SSGI_COMPARE_GROUP_COUNT];
+shared uvec3 groupMaxima[SSGI_COMPARE_GROUP_COUNT];
+
+bool IsFinite(float value)
+{
+    return !isnan(value) && !isinf(value);
+}
+
+// 与 AnalyzeSplitSSGIReconstruction.ordered_half 完全相同；正负零映射到同一点。
+// 两份输入均为 RGBA16F 的精确 fetch，重新 pack 不引入额外舍入。
+uint OrderedHalf(float value)
+{
+    uint bits=packHalf2x16(vec2(value,0.0))&0xffffu;
+    uint magnitude=bits&0x7fffu;
+    return (bits&0x8000u)!=0u?0x8000u-magnitude:0x8000u+magnitude;
+}
+
+uint HalfDistance(float actual,float reference)
+{
+    uint a=OrderedHalf(actual),b=OrderedHalf(reference);
+    return a>b?a-b:b-a;
+}
+
+void main()
+{
+    uint lane=gl_LocalInvocationIndex;
+    uvec2 pixel=gl_GlobalInvocationID.xy;
+    uvec2 expectedSize=comparison.identity.zw;
+    uvec2 actualSize=uvec2(textureSize(actualResult,0));
+    uvec2 referenceSize=uvec2(textureSize(referenceResult,0));
+
+    // 唯一 invocation 核对本帧身份与四项重建统计；其他工作组只归约像素误差。
+    if(all(equal(pixel,uvec2(0))))
+    {
+        uvec4 a=actualStatistics.words[0],b=referenceStatistics.words[0];
+        bool identityMismatch=all(equal(comparison.identity.xy,uvec2(0))) ||
+            any(equal(expectedSize,uvec2(0))) || any(notEqual(actualSize,expectedSize)) ||
+            any(notEqual(referenceSize,expectedSize)) ||
+            any(notEqual(a.xy,comparison.identity.xy)) || any(notEqual(b.xy,comparison.identity.xy)) ||
+            a.z!=31u || b.z!=31u;
+        if(identityMismatch)atomicOr(comparison.maxima.w,1u);
+        comparison.statMismatch=uvec4(uint(a.w!=b.w),
+            uint(actualStatistics.words[3].x!=referenceStatistics.words[3].x),
+            uint(actualStatistics.words[3].y!=referenceStatistics.words[3].y),
+            uint(actualStatistics.words[3].z!=referenceStatistics.words[3].z));
+    }
+
+    uvec4 counts=uvec4(0);
+    uvec3 maximum=uvec3(0);
+    // 尺寸错误时仅比较有效交集；身份标志与 compared!=W*H 会使 owner 拒绝该帧。
+    bool inside=all(lessThan(pixel,expectedSize)) && all(lessThan(pixel,actualSize)) &&
+        all(lessThan(pixel,referenceSize));
+    if(inside)
+    {
+        vec4 a=texelFetch(actualResult,ivec2(pixel),0);
+        vec4 b=texelFetch(referenceResult,ivec2(pixel),0);
+        counts.x=1u;
+        bool nonfinite=false,rgbMismatch=false;
+        for(int channel=0;channel<3;++channel)
+        {
+            bool finite=IsFinite(a[channel]) && IsFinite(b[channel]);
+            nonfinite=nonfinite || !finite;
+            if(finite)
+            {
+                float delta=abs(a[channel]-b[channel]);
+                uint ulp=HalfDistance(a[channel],b[channel]);
+                maximum.x=max(maximum.x,floatBitsToUint(delta));
+                maximum.y=max(maximum.y,ulp);
+                // HDR 仍允许一个 half ULP；不能单凭最大绝对误差超过 .002 拒绝。
+                rgbMismatch=rgbMismatch || (delta>0.002 && ulp>1u);
+            }
+        }
+        bool alphaFinite=IsFinite(a.a) && IsFinite(b.a);
+        nonfinite=nonfinite || !alphaFinite;
+        bool signalMismatch=false;
+        if(alphaFinite)
+        {
+            if(a.a<0.0 || b.a<0.0)signalMismatch=a.a!=b.a;
+            else
+            {
+                uint ulp=HalfDistance(a.a,b.a);
+                maximum.z=ulp;
+                signalMismatch=ulp>1u;
+            }
+        }
+        counts.y=uint(rgbMismatch);
+        counts.z=uint(signalMismatch);
+        counts.w=uint(nonfinite);
+    }
+    groupChecks[lane]=counts;
+    groupMaxima[lane]=maximum;
+    // 屏幕外 lane 也必须参与；无逐像素全局 atomic，也没有 barrier 前的提前退出。
+    barrier();
+    if(lane==0u)
+    {
+        uvec4 total=uvec4(0);
+        uvec3 maximumGroup=uvec3(0);
+        for(uint index=0u;index<uint(SSGI_COMPARE_GROUP_COUNT);++index)
+        {
+            total+=groupChecks[index];
+            maximumGroup=max(maximumGroup,groupMaxima[index]);
+        }
+        atomicAdd(comparison.checks.x,total.x);
+        atomicAdd(comparison.checks.y,total.y);
+        atomicAdd(comparison.checks.z,total.z);
+        atomicAdd(comparison.checks.w,total.w);
+        atomicMax(comparison.maxima.x,maximumGroup.x);
+        atomicMax(comparison.maxima.y,maximumGroup.y);
+        atomicMax(comparison.maxima.z,maximumGroup.z);
+    }
+}

@@ -4,10 +4,13 @@
 #include "../VansShaderManager.h"
 #include "../VulkanCore/VansVKDescriptorManager.h"
 #include "../../Util/VansLog.h"
+#include "../../Util/VansProfiler.h"
+#include "../../../../EngineAssets/Shaders/Terrain/TerrainWorldGrid.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <glm/gtc/packing.hpp>
 #include <stdexcept>
 
@@ -23,6 +26,14 @@ namespace VansGraphics
         bool HasCompleteLayer(const TerrainLayerConfig& layer)
         {
             return layer.albedo && layer.normal && layer.roughness;
+        }
+
+        glm::uvec2 HeightSampleRange(uint32_t cell, uint32_t cells, uint32_t texels)
+        {
+            // 双线性采样经过边界 texel，预留两格覆盖分数坐标与浮点舍入。
+            const uint32_t start = uint32_t(uint64_t(cell) * texels / cells);
+            const uint32_t end = uint32_t((uint64_t(cell+1u) * texels + cells-1u) / cells);
+            return {start > 2u ? start-2u : 0u, std::min(texels,end+2u)};
         }
     }
 
@@ -148,6 +159,7 @@ namespace VansGraphics
         m_WetSurface = settings.wetSurface;
         m_Puddle = settings.puddle;
         ConfigureLodSelector();
+        BuildHeightBounds();
 
         m_HeightMap = new VansTexture();
         m_HeightMap->LoadFromMemory(device->GetCommandBuffer(), config.asset->heights.data(),
@@ -183,7 +195,8 @@ namespace VansGraphics
         heightTexturesReady.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
         heightTexturesReady.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         uploadCommand.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT, { heightTexturesReady }, {}, {});
+            VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            { heightTexturesReady }, {}, {});
         VkQueue uploadQueue = device->GetGraphicsQueue();
         VkDevice uploadDevice = device->GetLogicDevice();
         if (!uploadCommand.EndCommandBufferRecord() ||
@@ -210,6 +223,9 @@ namespace VansGraphics
             m_BasePatchMesh->m_VertexInputBindingDescriptions.end(),
             m_TerrainInstanceInputBindingDescriptions.begin(),
             m_TerrainInstanceInputBindingDescriptions.end());
+        m_TessVertexInputAttributeDescriptions = m_BasePatchMesh->m_VertexInputAttributeDescriptions;
+        m_TessVertexInputAttributeDescriptions.push_back(
+            { 7, 1, VK_FORMAT_R32G32_SFLOAT, offsetof(TerrainInstanceData, heightBounds) });
 
         TerrainParamsGPU params{};
         params.layerCountPacked.x = static_cast<int>(m_LayerCount);
@@ -305,6 +321,9 @@ namespace VansGraphics
             {{ frame.materialParams.GetNativeBuffer(), 0, sizeof(TerrainMaterialParamsGPU) }});
         }
         descriptorManager->CommitDescriptorUpdates();
+        if (!m_Rvt.Initialize(*device, m_DescriptorSetLayout, m_DescriptorSets, *config.asset,
+            m_HeightMap->GetImage()))
+            throw std::runtime_error("Terrain RVT neutral descriptors could not be created.");
     }
 
     void VansTerrain::UpdateInteraction(uint32_t slot, const Vans::VansTerrainInteraction& input)
@@ -451,9 +470,110 @@ namespace VansGraphics
         return data;
     }
 
-    void VansTerrain::Update(uint32_t frameSlot, const glm::vec3& cameraPosition, const glm::mat4& viewProjection)
+    void VansTerrain::HeightRange::Include(uint16_t lo, uint16_t hi)
+    {
+        minimum = std::min(minimum,lo);
+        maximum = std::max(maximum,hi);
+    }
+
+    void VansTerrain::BuildHeightBounds()
+    {
+        const uint32_t maxLevel = m_LodSelector.GetMaxLevel();
+        const uint32_t levels = std::min(maxLevel,7u);
+        m_HeightBoundGrid = 1u << levels;
+        m_HeightBoundCellLevel = maxLevel - levels;
+        m_HeightBounds.clear();
+        m_HeightBounds.resize(levels+1u);
+        auto& leaves = m_HeightBounds.front();
+        leaves.resize(size_t(m_HeightBoundGrid)*m_HeightBoundGrid);
+        const auto& asset = *m_AssetSnapshot;
+        for (uint32_t z=0;z<m_HeightBoundGrid;++z)
+        {
+            const auto rows=HeightSampleRange(z,m_HeightBoundGrid,asset.height);
+            for (uint32_t x=0;x<m_HeightBoundGrid;++x)
+            {
+                const auto columns=HeightSampleRange(x,m_HeightBoundGrid,asset.width);
+                auto& range=leaves[size_t(z)*m_HeightBoundGrid+x];
+                for (uint32_t row=rows.x;row<rows.y;++row)
+                {
+                    const auto first=asset.heights.begin()+size_t(row)*asset.width+columns.x;
+                    const auto extrema=std::minmax_element(first,first+(columns.y-columns.x));
+                    range.Include(*extrema.first,*extrema.second);
+                }
+            }
+        }
+        UpdateParentHeightBounds();
+    }
+
+    void VansTerrain::UpdateParentHeightBounds()
+    {
+        for (uint32_t level=1u;level<m_HeightBounds.size();++level)
+        {
+            const uint32_t width=m_HeightBoundGrid>>level;
+            const auto& children=m_HeightBounds[level-1u];
+            auto& parents=m_HeightBounds[level];
+            parents.resize(size_t(width)*width);
+            for (uint32_t z=0;z<width;++z)
+                for (uint32_t x=0;x<width;++x)
+                {
+                    HeightRange range;
+                    for (uint32_t dz=0;dz<2u;++dz)
+                        for (uint32_t dx=0;dx<2u;++dx)
+                        {
+                            const auto& child=children[size_t(2u*z+dz)*(2u*width)+2u*x+dx];
+                            range.Include(child.minimum,child.maximum);
+                        }
+                    parents[size_t(z)*width+x]=range;
+                }
+        }
+    }
+
+    void VansTerrain::IncludeHeightUploadBounds(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+        const std::vector<std::uint8_t>& bytes)
+    {
+        const auto& asset=*m_AssetSnapshot;
+        if(width==0u || height==0u || uint64_t(x)+width>asset.width || uint64_t(y)+height>asset.height ||
+            bytes.size()!=size_t(width)*height*sizeof(uint16_t))
+            return;
+
+        HeightRange upload;
+        for(size_t offset=0;offset<bytes.size();offset+=sizeof(uint16_t))
+        {
+            uint16_t value;
+            std::memcpy(&value,bytes.data()+offset,sizeof(value));
+            upload.Include(value,value);
+        }
+        // 上传可能取消或跨帧在途，包围旧值和新值。范围扩张不会提前剔除仍在 GPU 上的几何。
+        auto& leaves=m_HeightBounds.front();
+        for(uint32_t row=0;row<m_HeightBoundGrid;++row)
+        {
+            const auto rows=HeightSampleRange(row,m_HeightBoundGrid,asset.height);
+            if(rows.x>=y+height || rows.y<=y)continue;
+            for(uint32_t column=0;column<m_HeightBoundGrid;++column)
+            {
+                const auto columns=HeightSampleRange(column,m_HeightBoundGrid,asset.width);
+                if(columns.x<x+width && columns.y>x)
+                    leaves[size_t(row)*m_HeightBoundGrid+column].Include(upload.minimum,upload.maximum);
+            }
+        }
+        UpdateParentHeightBounds();
+    }
+
+    glm::vec2 VansTerrain::PatchHeightBounds(const TerrainLodPatch& patch) const
+    {
+        const uint32_t level=std::max(patch.level,m_HeightBoundCellLevel);
+        const uint32_t localLevel=level-m_HeightBoundCellLevel;
+        const uint32_t width=m_HeightBoundGrid>>localLevel;
+        const auto& range=m_HeightBounds[localLevel][size_t(patch.gridZ>>level)*width+(patch.gridX>>level)];
+        constexpr float normalization=1.0f/65535.0f;
+        return glm::vec2(range.minimum,range.maximum)*(normalization*m_MaxHeight)+m_HeightOffset;
+    }
+
+    void VansTerrain::Update(uint32_t frameSlot, const glm::vec3& cameraPosition, const glm::mat4& viewProjection,
+        glm::uvec2 viewport)
     {
         auto& frame = m_FrameResources.at(frameSlot);
+        m_Rvt.BeginFrame(frameSlot);
         UpdateFrameParameters(frame);
         m_LodSelector.Select(cameraPosition, m_EnableTessellation,
             m_TessellationDistance, m_SelectedPatches);
@@ -474,22 +594,39 @@ namespace VansGraphics
         float heightDetailPadding = 0.0f;
         if (m_EnableHeightDetail)
             heightDetailPadding = std::abs(m_HeightDetailStrength);
-        heightDetailPadding += m_InteractionHeightPadding;
+        heightDetailPadding += m_InteractionHeightPadding+0.01f;
+        // 给动态投影抖动留出两个像素，CDLOD 的级别和阴影仍沿用原有路径。
+        glm::mat4 cullProjection=viewProjection;
+        for(uint32_t column=0;column<4u;++column)
+        {
+            if(viewport.x>0u)cullProjection[column].x*=float(viewport.x)/(float(viewport.x)+4.0f);
+            if(viewport.y>0u)cullProjection[column].y*=float(viewport.y)/(float(viewport.y)+4.0f);
+        }
+        const VansRenderClipFrustum frustum(cullProjection);
+        const float tessellationReach=m_TessellationDistance+0.01f;
 
         for (const TerrainLodPatch& patch : m_SelectedPatches)
         {
-            const TerrainInstanceData data = BuildInstanceData(patch);
+            TerrainInstanceData data = BuildInstanceData(patch);
             m_ShadowInstanceScratch.push_back(data);
 
-            const glm::vec2 origin = m_LodSelector.GetPatchWorldOrigin(patch);
+            const glm::vec2 origin = data.offset;
             const float size = m_LodSelector.GetPatchWorldSize(patch);
-            const glm::vec3 boundsMin(origin.x, m_HeightOffset - heightDetailPadding, origin.y);
-            const glm::vec3 boundsMax(origin.x + size, m_HeightOffset + m_MaxHeight + heightDetailPadding, origin.y + size);
-            if (!RenderAABBIntersectsClipFrustum(boundsMin, boundsMax, viewProjection))
+            const glm::vec2 heightBounds=PatchHeightBounds(patch);
+            const glm::vec3 boundsMin(origin.x,heightBounds.x-heightDetailPadding,origin.y);
+            const glm::vec3 boundsMax(origin.x+size,heightBounds.y+heightDetailPadding,origin.y+size);
+            if (!frustum.IntersectsAABB(boundsMin,boundsMax))
                 continue;
 
-            if (patch.tessellated)
+            // 若整个高度包围盒都在细分和位移半径外，边细分必为 1，
+            // 共享边与法线梯度也退回基础网格。
+            const glm::vec3 nearest=glm::max(glm::max(boundsMin-cameraPosition,cameraPosition-boundsMax),
+                glm::vec3(0.0f));
+            if (patch.tessellated && glm::dot(nearest,nearest)<tessellationReach*tessellationReach)
+            {
+                data.heightBounds = glm::vec2(boundsMin.y, boundsMax.y);
                 m_NearInstanceScratch.push_back(data);
+            }
             else
                 m_FarInstanceScratch.push_back(data);
         }
@@ -529,14 +666,23 @@ namespace VansGraphics
             y + height > static_cast<std::uint32_t>(texture->GetHeight()) ||
             bytes.size() != static_cast<std::size_t>(width) * height * bytesPerPixel)
             return false;
-        return m_Device->RecordDeviceImageData(
+        const bool recorded = m_Device->RecordDeviceImageData(
             texture->GetImage(), cmd, bytes.data(), static_cast<int>(bytes.size()),
             { static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), 0 },
             { width, height, 1u }, 0, 0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
             VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
             VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if (recorded && textureIndex != 0)
+            m_Rvt.InvalidateWeights(x, y, width, height);
+        return recorded;
+    }
+
+    void VansTerrain::RecordRvt(VansVKCommandBuffer& cmd, uint32_t frameSlot,
+        const VansTerrainRvtDemand& demand)
+    {
+        m_Rvt.Record(cmd, frameSlot, demand);
     }
 
     void VansTerrain::Draw(VansVKCommandBuffer& cmd, GlobalStateData& globalState,
@@ -558,6 +704,7 @@ namespace VansGraphics
 
         if (frame.farCount > 0)
         {
+            VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "GBuffer Terrain Base Grid");
             bindGeometry();
             cmd.EnsureGraphicsShader(*m_TerrainShader, globalState, layouts);
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_TerrainShader, 0, sets, {});
@@ -567,8 +714,11 @@ namespace VansGraphics
 
         if (frame.nearCount > 0)
         {
+            VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "GBuffer Terrain Tessellated");
             bindGeometry();
+            globalState.vertexInputAttributeDescriptions = &m_TessVertexInputAttributeDescriptions;
             cmd.EnsureGraphicsShader(*m_TerrainTessShader, globalState, layouts);
+            globalState.vertexInputAttributeDescriptions = &m_BasePatchMesh->m_VertexInputAttributeDescriptions;
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_TerrainTessShader, 0, sets, {});
             cmd.BindGraphicsPipeline(*m_TerrainTessShader->GetGraphicsPipeline());
             cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), frame.nearCount, 0, 0, frame.farCount);
@@ -697,21 +847,41 @@ void VansGraphics::VansTerrain::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalS
     std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets)
 {
     auto* shader=VansShaderManager::Get().FindGraphicsShader("TerrainWorldShadow");
-    if (!shader) throw std::runtime_error("Terrain world shadow shader unavailable");
-    layouts.at(1)=m_DescriptorSetLayout;sets.at(1)=m_DescriptorSets.at(m_PreparedFrameSlot);
+    if (!shader || !RecordWorldGrid(cmd, state, *shader, viewProjection, tileViewProjection, std::move(layouts), std::move(sets)))
+        throw std::runtime_error("Terrain world shadow grid unavailable");
+}
+
+bool VansGraphics::VansTerrain::RecordWorldGrid(VansVKCommandBuffer& cmd, GlobalStateData state,
+    VansGraphicsShader& shader, const glm::mat4& viewProjection, const glm::mat4& cullViewProjection,
+    std::vector<VkDescriptorSetLayout> layouts, std::vector<VkDescriptorSet> sets)
+{
+    if (!m_DescriptorSetLayout || m_PreparedFrameSlot >= m_DescriptorSets.size() ||
+        !m_DescriptorSets[m_PreparedFrameSlot]) return false;
+    layouts.at(1) = m_DescriptorSetLayout;
+    sets.at(1) = m_DescriptorSets[m_PreparedFrameSlot];
     std::vector<VkVertexInputBindingDescription> bindings;
     std::vector<VkVertexInputAttributeDescription> attributes;
-    state.vertexInputBindingDescriptions=&bindings;state.vertexInputAttributeDescriptions=&attributes;
-    cmd.EnsureGraphicsShader(*shader,state,layouts);cmd.BindGraphicsPipeline(*shader->GetGraphicsPipeline());
-    cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,*shader,0,sets,{});
-    struct alignas(16) VansTerrainWorldShadowPC {glm::mat4 viewProjection;glm::vec4 terrain;};
-    const VansTerrainWorldShadowPC pc{viewProjection,{m_TerrainSize,m_MaxHeight,m_HeightOffset,0}};
-    cmd.UpdatePushConstants(*shader->GetGraphicsPipeline(),VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),&pc);
-    const float size=m_TerrainSize/16.f;
-    for (uint32_t patch=0;patch<256;++patch)
+    state.vertexInputBindingDescriptions = &bindings;
+    state.vertexInputAttributeDescriptions = &attributes;
+    auto* pipeline = cmd.EnsureGraphicsShader(shader, state, layouts);
+    if (!pipeline) return false;
+    cmd.BindGraphicsPipeline(*pipeline);
+    cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, shader, 0, sets, {});
+    struct alignas(16) WorldGridConstants { glm::mat4 viewProjection; glm::vec4 terrain; };
+    static_assert(sizeof(WorldGridConstants) == 80);
+    const WorldGridConstants constants{viewProjection, {m_TerrainSize, m_MaxHeight, m_HeightOffset, 0}};
+    cmd.UpdatePushConstants(*pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        0, sizeof(constants), &constants);
+    constexpr uint32_t patches = TERRAIN_WORLD_GRID_PATCH_AXIS;
+    constexpr uint32_t cells = TERRAIN_WORLD_GRID_CELL_AXIS;
+    const float size = m_TerrainSize / float(patches);
+    for (uint32_t patch = 0; patch < patches * patches; ++patch)
     {
-        const glm::vec3 lo((patch%16)*size-m_TerrainSize*.5f,m_HeightOffset,(patch/16)*size-m_TerrainSize*.5f);
-        const auto hi=lo+glm::vec3(size,m_MaxHeight,size);
-        if (RenderAABBIntersectsClipFrustum(lo,hi,tileViewProjection)) cmd.Draw(64u*64u*6u,1,0,patch);
+        const glm::vec3 lo((patch % patches) * size - m_TerrainSize * 0.5f, m_HeightOffset,
+            (patch / patches) * size - m_TerrainSize * 0.5f);
+        const auto hi = lo + glm::vec3(size, m_MaxHeight, size);
+        if (RenderAABBIntersectsClipFrustum(lo, hi, cullViewProjection))
+            cmd.Draw(cells * cells * 6u, 1, 0, patch);
     }
+    return true;
 }

@@ -63,7 +63,10 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
         const bool publish=mode==VansModelLodBuildMode::Publish;
         Json fingerprint={{"compiler",VANS_MODEL_LOD_COMPILER_FINGERPRINT},{"ratios",settings.ratios},{"maximumError",settings.maximumError},
             {"preserveVegetationWind",purpose==VansModelLodGeometryPurpose::VegetationWind}};
+        const bool modelRenderer=purpose==VansModelLodGeometryPurpose::ModelRenderer;
+        if (modelRenderer) fingerprint["modelRenderer"]=true;
         std::vector<Part> parts(sources.size());std::vector<std::filesystem::path> paths;std::vector<float> scales;std::vector<bool> multiMeshes;std::vector<int> selections;
+        std::vector<VansAssetMeta> modelMetas;
         std::vector<std::pair<std::filesystem::path,uint64_t>> inputs;
         const auto fileHash=[&](const std::filesystem::path& path){VansFileFingerprint f;if(!ComputeFileFingerprint(path,f,&error))throw std::runtime_error(error);return f.contentHash;};
         for(size_t i=0;i<sources.size();++i){const auto& source=sources[i];
@@ -75,6 +78,7 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
             if(!std::isfinite(scale)||scale<=0)throw std::runtime_error("Invalid model scale.");
             paths.push_back(model->sourcePath);scales.push_back(scale);
             const bool multi=meta.ReadBoolSetting("loadMultiMesh",false);
+            modelMetas.push_back(std::move(meta));
             if(!multi && source.submesh>0)throw std::runtime_error("Single-mesh import only has submesh 0.");
             multiMeshes.push_back(multi);selections.push_back(multi?source.submesh:-1);
             Json sourceHash={{"model",source.model.ToString()},{"source",fileHash(model->sourcePath)},{"meta",fileHash(model->metaPath)},
@@ -107,7 +111,8 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
         else {
             glm::vec3 lo(std::numeric_limits<float>::max()),hi(-std::numeric_limits<float>::max());
             float maximumDisplacement=0;
-            for(size_t i=0;i<parts.size();++i){if(!ReadGeometry(paths[i],scales[i],selections[i],multiMeshes[i],parts[i],error))return false;
+            for(size_t i=0;i<parts.size();++i){if(!ReadGeometry(paths[i],scales[i],selections[i],multiMeshes[i],parts[i],error,
+                modelRenderer?&modelMetas[i]:nullptr))return false;
                 maximumDisplacement=std::max(maximumDisplacement,parts[i].maximumDisplacement);
                 if(purpose==VansModelLodGeometryPurpose::Static){parts[i].windBones.clear();parts[i].maximumDisplacement=0;}
                 for(const auto& v:parts[i].vertices){lo=glm::min(lo,v.position);hi=glm::max(hi,v.position);}}
@@ -135,8 +140,22 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
                     std::vector<SubmeshRange> meshes;float errorValue=0;
                     for(const auto& sourceMesh:part.meshes) {
                         const auto* sourceVertices=part.vertices.data()+sourceMesh.firstVertex;
+                        size_t sourceVertexCount=sourceMesh.vertexCount;
                         std::vector<uint32_t> localIndices(sourceMesh.indexCount),simplified(sourceMesh.indexCount);
                         for(size_t j=0;j<localIndices.size();++j)localIndices[j]=part.indices[sourceMesh.firstIndex+j]-sourceMesh.firstVertex;
+                        std::vector<Vertex> welded;
+                        if (part.skin.boneCount)
+                        {
+                            static_assert(sizeof(Vertex)==12*sizeof(float)+sizeof(VansVegetationWindVertex)+sizeof(VansGraphics::VertexBoneData));
+                            std::vector<uint32_t> remap(sourceVertexCount);
+                            const auto count=meshopt_generateVertexRemap(remap.data(),localIndices.data(),localIndices.size(),
+                                sourceVertices,sourceVertexCount,sizeof(Vertex));
+                            welded.resize(count);
+                            meshopt_remapVertexBuffer(welded.data(),sourceVertices,sourceVertexCount,sizeof(Vertex),remap.data());
+                            meshopt_remapIndexBuffer(localIndices.data(),localIndices.data(),localIndices.size(),remap.data());
+                            sourceVertices=welded.data();
+                            sourceVertexCount=welded.size();
+                        }
                         const float weights[]={.25f,.25f,.25f,.1f,.1f};std::vector<unsigned char> locks;
                         if(!part.windBones.empty()) {
                             locks.resize(sourceMesh.vertexCount);
@@ -149,21 +168,23 @@ bool VansModelLodBuilder::Build(VansAssetDatabase& database,
                         for(unsigned attempt=0;attempt<=12 && count<3;++attempt) {
                             const float errorLimit=attempt==12?0.f:std::ldexp(settings.maximumError,-int(attempt));
                             count=meshopt_simplifyWithAttributes(simplified.data(),localIndices.data(),localIndices.size(),
-                                &sourceVertices[0].position.x,sourceMesh.vertexCount,sizeof(Vertex),&sourceVertices[0].normal.x,sizeof(Vertex),
+                                &sourceVertices[0].position.x,sourceVertexCount,sizeof(Vertex),&sourceVertices[0].normal.x,sizeof(Vertex),
                                 weights,5,locks.empty()?nullptr:locks.data(),std::max(size_t(3),size_t(localIndices.size()*settings.ratios[level])/3*3),
-                                errorLimit,meshopt_SimplifyPrune,&meshError);
+                                errorLimit,part.skin.boneCount?meshopt_SimplifyRegularize:meshopt_SimplifyPrune,&meshError);
                         }
                         if(count<3)throw std::runtime_error("Simplification removed an entire source submesh.");
-                        simplified.resize(count);meshopt_optimizeVertexCache(simplified.data(),simplified.data(),count,sourceMesh.vertexCount);
-                        std::vector<Vertex> compact(sourceMesh.vertexCount);
-                        const auto used=meshopt_optimizeVertexFetch(compact.data(),simplified.data(),count,sourceVertices,sourceMesh.vertexCount,sizeof(Vertex));
+                        simplified.resize(count);meshopt_optimizeVertexCache(simplified.data(),simplified.data(),count,sourceVertexCount);
+                        std::vector<Vertex> compact(sourceVertexCount);
+                        const auto used=meshopt_optimizeVertexFetch(compact.data(),simplified.data(),count,sourceVertices,sourceVertexCount,sizeof(Vertex));
                         const uint32_t vertexBase=uint32_t(vertices.size()),indexBase=uint32_t(indices.size());
                         vertices.insert(vertices.end(),compact.begin(),compact.begin()+used);
                         for(auto index:simplified)indices.push_back(vertexBase+index);
-                        meshes.push_back({vertexBase,uint32_t(used),indexBase,uint32_t(count)});errorValue=std::max(errorValue,meshError);
+                        meshes.push_back({vertexBase,uint32_t(used),indexBase,uint32_t(count),sourceMesh.sourceSection});errorValue=std::max(errorValue,meshError);
                     }
+                    Json partSettings=modelSettings;
+                    if (part.skin.boneCount) partSettings["generateTangents"]=part.skin.tangents;
                     const auto id=resource("lod"+std::to_string(level+1)+"_part"+std::to_string(i)+".glb",
-                        EncodeGlb(vertices,indices,part.windBones,part.maximumDisplacement,meshes),VansAssetType::Model,modelSettings);
+                        EncodeGlb(vertices,indices,part.windBones,part.maximumDisplacement,meshes,part.skin),VansAssetType::Model,partSettings);
                     lod.parts.push_back({id,sources[i].material,meshes.size()>1?-1:0,uint32_t(i),uint32_t(indices.size()/3),errorValue});
                 }built.levels.push_back(std::move(lod));
             }

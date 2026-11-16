@@ -38,7 +38,7 @@ void main()
             ivec3 counts=ivec3(giDispatch.dispatchParams.xyz);
             vec3 minimum=giDispatch.regionParams.xyz-vec3(counts)*giDispatch.gridParams.xyz*0.5;
             vec3 origin=GI_LayoutProbePosition(giProbeWork.header.z,work.x,counts,minimum,giDispatch.gridParams.xyz)+
-                probeStates[nonuniformEXT(giProbeWork.header.z)].states[work.x].relocationAndConfidence.xyz;
+                probeStates[nonuniformEXT(giProbeWork.header.z)].states[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz;
             vec3 position=origin+GI_ProbeRayDirection(localRay,directionCount)*t;
             float cellSize=max(max(giDispatch.gridParams.x,max(giDispatch.gridParams.y,giDispatch.gridParams.z))*2.0,1.0);
             uvec3 cell=floatBitsToUint(floor(position/cellSize));

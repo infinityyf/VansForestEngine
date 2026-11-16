@@ -4,6 +4,7 @@
 #include "../water_screen_common.glsl"
 #include "../PBRWater/pbr_water_bsdf.glsl"
 #include "../PBRWater/pbr_water_volume_transport.glsl"
+#define VANS_WORLD_SHADOW_RECEIVER
 #include "../../Lights/LightsData.glsl"
 
 

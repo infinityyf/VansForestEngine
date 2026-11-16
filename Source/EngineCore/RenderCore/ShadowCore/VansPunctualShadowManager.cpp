@@ -922,7 +922,7 @@ namespace VansGraphics
 						job.shadowCasterMask = runtime->input.settings.shadowCasterMask;
 						job.atlasIndex = block.atlasIndex;
 						job.atlasRect = { block.x, block.y, block.resolution, block.resolution };
-						job.worldToShadow = BuildShadowMatrix(*runtime, face, block);
+						job.worldToShadow = BuildPunctualShadowMatrix(runtime->input, face, block);
 						m_RenderJobs.push_back(std::move(job));
 					}
 					remainingTexels = groupTexels < remainingTexels
@@ -987,7 +987,7 @@ namespace VansGraphics
 				job.shadowCasterMask = runtime->input.settings.shadowCasterMask;
 				job.atlasIndex = block.atlasIndex;
 				job.atlasRect = { block.x, block.y, block.resolution, block.resolution };
-				job.worldToShadow = BuildShadowMatrix(*runtime, face, block);
+				job.worldToShadow = BuildPunctualShadowMatrix(runtime->input, face, block);
 				m_RenderJobs.push_back(std::move(job));
 				remainingTexels = faceTexels < remainingTexels
 					? remainingTexels - faceTexels
@@ -1044,8 +1044,10 @@ namespace VansGraphics
 			if (input.settings.affectsGI)
 				gpu.flags |= VansShadowGPU_AffectsGI;
 
+			const uint32_t viewCount = ViewCount(input.type);
 			bool allocationValid = hasUniqueStableId && shadowEnabled && runtime.activeResolution != 0 &&
-				runtime.projectionValid && runtime.validFaceMask == runtime.requiredFaceMask;
+				runtime.projectionValid && runtime.validFaceMask == runtime.requiredFaceMask &&
+				viewCount <= VANS_MAX_PUNCTUAL_SHADOW_VIEWS - m_GPUShadowViews.size();
 			if (allocationValid)
 			{
 				for (uint32_t face = 0; face < ViewCount(input.type); ++face)
@@ -1057,7 +1059,7 @@ namespace VansGraphics
 			{
 				gpu.flags |= VansShadowGPU_HasAtlas;
 				gpu.firstView = static_cast<uint32_t>(m_GPUShadowViews.size());
-				gpu.viewCount = ViewCount(input.type);
+				gpu.viewCount = viewCount;
 				gpu.ownerKey = BuildShadowOwnerKey(input.type, input.gpuLightIndex, runtime.activeBlocks[0].atlasIndex);
 				if (runtime.state != VansShadowRuntimeState::Evicting)
 					runtime.atlasWeight = (std::min)(1.0f, runtime.atlasWeight + kAtlasFadeInStep);
@@ -1131,22 +1133,22 @@ namespace VansGraphics
 		}
 	}
 
-	glm::mat4 VansPunctualShadowManager::BuildShadowMatrix(
-		const Runtime& runtime,
+	glm::mat4 BuildPunctualShadowMatrix(
+		const VansPunctualShadowLightInput& light,
 		uint32_t faceIndex,
-		const VansShadowAtlasBlock& block) const
+		const VansShadowAtlasBlock& block)
 	{
 		const float resolution = static_cast<float>((std::max)(block.resolution, static_cast<uint16_t>(1)));
 		const float usable = (std::max)(resolution - static_cast<float>(block.gutter * 2u), 1.0f);
-		const float nearPlane = runtime.input.settings.nearPlaneOverride > 0.0f
-			? runtime.input.settings.nearPlaneOverride
-			: glm::clamp(runtime.input.radius * 0.005f, 0.02f, 0.20f);
-		const float farPlane = (std::max)(runtime.input.radius, nearPlane + 0.01f);
+		const float nearPlane = light.settings.nearPlaneOverride > 0.0f
+			? light.settings.nearPlaneOverride
+			: glm::clamp(light.radius * 0.005f, 0.02f, 0.20f);
+		const float farPlane = (std::max)(light.radius, nearPlane + 0.01f);
 
 		glm::vec3 forward;
 		glm::vec3 up;
 		float fov = glm::radians(90.0f);
-		if (runtime.input.type == VansPunctualShadowLightType::Point)
+		if (light.type == VansPunctualShadowLightType::Point)
 		{
 			static const glm::vec3 directions[6] = {
 				glm::vec3(1, 0, 0), glm::vec3(-1, 0, 0),
@@ -1162,24 +1164,24 @@ namespace VansGraphics
 			up = upVectors[(std::min)(faceIndex, 5u)];
 			fov = 2.0f * std::atan(resolution / usable);
 		}
-		else if (runtime.input.type == VansPunctualShadowLightType::Spot)
+		else if (light.type == VansPunctualShadowLightType::Spot)
 		{
-			forward = SafeNormalize(-runtime.input.direction, glm::vec3(0.0f, 0.0f, 1.0f));
+			forward = SafeNormalize(-light.direction, glm::vec3(0.0f, 0.0f, 1.0f));
 			up = StableUp(forward);
-			const float guardedTan = std::tan(glm::clamp(runtime.input.outerConeRadians, 0.001f, glm::radians(89.5f))) * resolution / usable;
+			const float guardedTan = std::tan(glm::clamp(light.outerConeRadians, 0.001f, glm::radians(89.5f))) * resolution / usable;
 			fov = glm::clamp(2.0f * std::atan(guardedTan), glm::radians(1.0f), glm::radians(179.0f));
 		}
 		else
 		{
-			forward = SafeNormalize(runtime.input.direction, glm::vec3(0.0f, 0.0f, 1.0f));
+			forward = SafeNormalize(light.direction, glm::vec3(0.0f, 0.0f, 1.0f));
 			up = StableUp(forward);
-			const float halfDiagonal = std::sqrt(runtime.input.halfWidth * runtime.input.halfWidth + runtime.input.halfHeight * runtime.input.halfHeight);
-			const float baseFov = glm::clamp(2.0f * std::atan2(halfDiagonal + runtime.input.radius * 0.05f, nearPlane), glm::radians(1.0f), glm::radians(160.0f));
+			const float halfDiagonal = std::sqrt(light.halfWidth * light.halfWidth + light.halfHeight * light.halfHeight);
+			const float baseFov = glm::clamp(2.0f * std::atan2(halfDiagonal + light.radius * 0.05f, nearPlane), glm::radians(1.0f), glm::radians(160.0f));
 			fov = glm::clamp(2.0f * std::atan(std::tan(baseFov * 0.5f) * resolution / usable), glm::radians(1.0f), glm::radians(179.0f));
 		}
 
 		const glm::mat4 projection = glm::perspective(fov, 1.0f, nearPlane, farPlane);
-		const glm::mat4 view = glm::lookAt(runtime.input.position, runtime.input.position + forward, up);
+		const glm::mat4 view = glm::lookAt(light.position, light.position + forward, up);
 		return projection * view;
 	}
 

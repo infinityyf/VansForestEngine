@@ -51,7 +51,6 @@ namespace VansGraphics
 		bool m_TransparencyEditInitialized = false, m_TransparencyApplySucceeded = false;
         std::string m_ProjectPassProjectRoot;
         std::vector<std::string> m_ProjectPassGuids;
-        std::string m_ProjectPassApplyMessage;
-        bool m_ProjectPassEditInitialized=false,m_ProjectPassApplySucceeded=false;
+        bool m_ProjectPassEditInitialized=false;
 	};
 }

@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "../Common/Common.glsl"
+#define SSGI_PARTITIONED
+#define SSGI_PARALLEL_WORLD_STENCILS 1
+layout(push_constant) uniform UniformProbeSurfaceControl
+{
+    uint preparedProbeSurface;
+};
+#include "SSGIDirectionalProbeCacheMain.glsl"
+
+bool SSGI_TraceNearSurface(vec3 origin, vec3 direction, float angularFootprint, out vec3 radiance)
+{
+    radiance = vec3(0.0);
+    return false;
+}

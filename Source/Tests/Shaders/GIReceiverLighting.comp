@@ -17,7 +17,7 @@ GIProbeState LoadState(uint region,uint probe)
     if(unpublished) state.metadata.x=0u;
     return state;
 }
-#define GI_LOAD_PROBE_STATE(region,probe) LoadState(region,probe)
+#define GI_LOAD_PROBE_STATE_AT_ADDRESS(region,probe) LoadState(region,probe)
 #define GI_RECEIVER_BINDING 10
 #include "../../../EngineAssets/Shaders/GI/GIReceiverVisibilityRead.glsl"
 #include "../../../EngineAssets/Shaders/GI/GIProbeCommon.glsl"
@@ -29,6 +29,12 @@ void main()
     {
         result[i*4u]=texelFetch(opaquePreview,ivec2(int(i-12u),0),0);
         result[i*4u+1u]=texelFetch(originalPreview,ivec2(int(i-12u),0),0);
+        vec4 receiverPosition=i==14u?vec4(1.0,1.5,1.0,1.0):vec4(1.0);
+        float receiverMaterial=i==15u?0.0:float(MATERIAL_ID_TREE);
+        GI_SetReceiverVisibility(i==12u?ivec2(2,2):ivec2(6,2),receiverPosition,vec3(0,1,0),receiverMaterial,0.1);
+        uint known=GI_ReceiverKnownProbeBit(0u,0u);
+        result[i*4u+3u]=vec4(receiverRecordValid?1.0:0.0,float(known),
+            known!=0u?GI_ReceiverKnownProbeVisibility(known,0.0).x:0.0,GI_ReceiverProbeVisibility(0u,0u,0.25).x);
         return;
     }
     receiverRecord=receiverRecords[i];
@@ -43,6 +49,16 @@ void main()
     result[i*4u]=vec4(value.irradiance,value.support);
     result[i*4u+1u]=vec4(value.visibilityCorrection,0.0);
     result[i*4u+3u]=vec4(receiverRecordValid?1.0:0.0,vec2(receiverRecord.metadata.zw),value.published);
+
+    if(i==0u || i==1u || i==3u || i==6u)
+    {
+        GIProbeCandidates candidates=GI_GatherProbeCandidates(region,ivec3(2),P,N,vec3(0),vec3(2),bias);
+        candidates.neighbor=true;
+        GIProbeLighting neighbor=GI_SampleCandidateIrradianceAtlas(region,ivec3(2),irradianceAtlas,visibilityAtlas,
+            P,GIReceiverNormals(N,N),vec3(0),vec3(2),volumeWeight,candidates);
+        uint slot=i==6u?3u:i==3u?2u:i;
+        result[(12u+slot)*4u+2u]=vec4(neighbor.irradiance,neighbor.published);
+    }
 
     receiverRecordValid=false;
     value=GI_SampleProbeIrradianceAtlas(region,ivec3(2),irradianceAtlas,visibilityAtlas,

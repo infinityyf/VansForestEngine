@@ -630,23 +630,42 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 
         if (ImGui::BeginTabItem("Project Render Passes"))
         {
-            const auto state=renderAPI.GetProjectRenderPassSettings();
+            const auto state=renderAPI.GetProjectRenderResourceSettings();
+            using ApplyState = Vans::EditorAPI::ProjectRenderResourceApplyState;
             const auto root=projectAPI.GetProjectRootPath();
             if(!m_ProjectPassEditInitialized||m_ProjectPassProjectRoot!=root)
-            {m_ProjectPassGuids=state.assetGuids;m_ProjectPassProjectRoot=root;m_ProjectPassEditInitialized=true;m_ProjectPassApplyMessage.clear();}
+            {m_ProjectPassGuids=state.assetGuids;m_ProjectPassProjectRoot=root;m_ProjectPassEditInitialized=true;}
+            ImGui::BeginDisabled(!state.available || state.applyState == ApplyState::Preparing);
+            using Mode = Vans::VansTextureStreamingMode;
+            ImGui::SetNextItemWidth(180.0f);
+            if (ImGui::BeginCombo("Texture Streaming", Vans::TextureStreamingModeName(state.textureStreaming)))
+            {
+                for (const auto mode : {Mode::Disabled, Mode::ExplicitNodes, Mode::SupportedDomains})
+                {
+                    const bool selected = mode == state.textureStreaming;
+                    if (ImGui::Selectable(Vans::TextureStreamingModeName(mode), selected) && !selected)
+                        renderAPI.ApplyTextureStreamingMode(mode);
+                    if (selected)
+                        ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::Separator();
             ImGui::TextUnformatted("BeforeBuiltInRender");
             DrawStringList("ProjectPassRoots",m_ProjectPassGuids,"");
-            ImGui::BeginDisabled(!state.available);
             if(ImGui::Button("Apply Project Passes"))
-            {
-                const auto result=renderAPI.ApplyProjectRenderPassSettings(m_ProjectPassGuids);
-                m_ProjectPassApplySucceeded=result.accepted;
-                m_ProjectPassApplyMessage=result.accepted?"Applied in memory. Save project documents to persist.":result.error;
-            }
+                renderAPI.ApplyProjectRenderPassSettings(m_ProjectPassGuids);
             ImGui::SameLine();
-            if(ImGui::Button("Reload Pass List")){m_ProjectPassGuids=state.assetGuids;m_ProjectPassApplyMessage.clear();}
+            if(ImGui::Button("Reload Pass List"))m_ProjectPassGuids=state.assetGuids;
             ImGui::EndDisabled();
-            if(!m_ProjectPassApplyMessage.empty())ImGui::TextColored(m_ProjectPassApplySucceeded?VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success):VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error),"%s",m_ProjectPassApplyMessage.c_str());
+            if (state.applyState == ApplyState::Preparing)
+                ImGui::TextUnformatted("Preparing render resources...");
+            else if (state.applyState == ApplyState::Applied)
+                ImGui::TextColored(VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success),
+                    "Applied in memory. Save project documents to persist.");
+            else if (state.applyState == ApplyState::Failed)
+                ImGui::TextColored(VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error),
+                    "%s", state.applyError.c_str());
             ImGui::Text("%u passes | %u drawn instances | generation %llu | %.2f MiB payload",state.passCount,state.draws,
                 static_cast<unsigned long long>(state.generation),state.allocatedBytes/(1024.0*1024.0));
             if(!state.runtimeError.empty())ImGui::TextWrapped("%s",state.runtimeError.c_str());

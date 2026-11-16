@@ -23,6 +23,7 @@ struct VansVKGIReceiverVisibility
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets;
     VansComputeShader* prepareShader = nullptr;
+    VansComputeShader* alternateShader = nullptr;
     VansComputeShader* reprojectShader = nullptr;
     VansComputeShader* invalidateShader = nullptr;
     bool enabled = true;

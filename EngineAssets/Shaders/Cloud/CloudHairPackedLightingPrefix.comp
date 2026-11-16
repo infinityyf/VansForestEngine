@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define VANS_CLOUD_VIEW_QUERY_FINALIZE
+#include "CloudHairLightingPrefixMain.glsl"

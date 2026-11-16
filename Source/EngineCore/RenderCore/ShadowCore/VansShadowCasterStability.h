@@ -1,8 +1,10 @@
 #pragma once
 #include "../VansRenderProxyHandle.h"
+#include "../../Util/VansFileFingerprint.h"
 #include <GLM/glm.hpp>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 namespace VansGraphics
@@ -34,19 +36,31 @@ namespace VansGraphics
         }
         // The distant cache can readmit an edited/static object after it settles.
         // Observe() deliberately remains conservative for the existing realtime CSM cache.
-        bool ObserveSettled(VansRenderProxyHandle handle,const glm::mat4& frozenModel)
+        std::optional<std::uint64_t> ObserveSettled(VansRenderProxyHandle handle,const glm::mat4& frozenModel)
         {
-            if (!handle.IsValid()) return false;
+            if (!handle.IsValid()) return std::nullopt;
             if (handle.index>=m_Slots.size()) m_Slots.resize(std::size_t(handle.index)+1);
             auto& slot=m_Slots[handle.index];
             if (slot.generation!=handle.generation)
-            {slot={};slot.generation=handle.generation;slot.model=frozenModel;return true;}
-            if (std::memcmp(&slot.model,&frozenModel,sizeof(glm::mat4))!=0)
-            {slot.dynamic=true;slot.model=frozenModel;slot.settledSamples=0;return false;}
-            if (!slot.dynamic) return true;
-            constexpr std::uint32_t settledObservations=16u;
-            if (slot.settledSamples<settledObservations) ++slot.settledSamples;
-            return slot.settledSamples>=settledObservations;
+            {
+                slot={};slot.generation=handle.generation;slot.model=frozenModel;
+            }
+            else if (std::memcmp(&slot.model,&frozenModel,sizeof(glm::mat4))!=0)
+            {
+                slot.dynamic=true;slot.model=frozenModel;slot.settledSamples=0;
+                slot.poseFingerprint.reset();
+                return std::nullopt;
+            }
+            if (slot.dynamic)
+            {
+                constexpr std::uint32_t settledObservations=16u;
+                if (slot.settledSamples<settledObservations) ++slot.settledSamples;
+                if (slot.settledSamples<settledObservations) return std::nullopt;
+            }
+            // 已稳定的矩阵只计算一次内容指纹。运动期间等到重新准入再计算。
+            if (!slot.poseFingerprint)
+                slot.poseFingerprint=Vans::ComputeMemoryFnv1a64(&slot.model,sizeof(slot.model));
+            return slot.poseFingerprint;
         }
     private:
         struct Slot
@@ -55,6 +69,7 @@ namespace VansGraphics
             std::uint32_t generation=0;
             bool dynamic=false;
             std::uint32_t settledSamples=0;
+            std::optional<std::uint64_t> poseFingerprint;
         };
         std::vector<Slot> m_Slots;
         std::uint64_t m_Epoch=0;

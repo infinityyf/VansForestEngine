@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansSceneResourcePlan.h"
+#include "../IOCore/VansReadFile.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -30,6 +31,7 @@ struct VansPackagedResourcePlan
 	VansSceneResourceBuildPlan resourcePlan;
 	std::map<std::string, std::string> runtimeAssetBindings;
 	std::vector<VansPackagedAssetIndexRecord> assetIndex;
+	VansDirectoryMount contentMount;
 };
 
 class VansPackagedResourcePlanIO
@@ -46,6 +48,12 @@ public:
 	static bool Load(
 		const std::filesystem::path& path,
 		const std::filesystem::path& packageContentRoot,
+		VansPackagedResourcePlan& outPlan,
+		std::string& error);
+
+	static bool Load(
+		const std::filesystem::path& entry,
+		const VansDirectoryMount& contentMount,
 		VansPackagedResourcePlan& outPlan,
 		std::string& error);
 };

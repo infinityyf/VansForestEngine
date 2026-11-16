@@ -14,7 +14,8 @@ namespace VansGraphics
     {
     public:
         using Submitter = std::function<bool(GIVoxelSourceChanges)>;
-        using HeightPatchSubmitter = std::function<bool(uint32_t,uint32_t,uint32_t,uint32_t,const std::vector<uint8_t>&)>;
+        using HeightPatchSubmitter = std::function<bool(uint32_t,uint32_t,uint32_t,uint32_t,
+            const std::vector<uint8_t>&,bool)>;
         using ColorPatchSubmitter = std::function<bool(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,const std::vector<uint8_t>&)>;
 
         void Bind(Submitter submitter) { m_Submitter=std::move(submitter); }
@@ -29,8 +30,9 @@ namespace VansGraphics
             return m_Submitter ? m_Submitter(std::move(changes)) : false;
         }
 
-        bool SubmitHeightPatch(uint32_t x,uint32_t z,uint32_t w,uint32_t h,const std::vector<uint8_t>& bytes) const
-        { return !m_HeightSubmitter || m_HeightSubmitter(x,z,w,h,bytes); }
+        bool SubmitHeightPatch(uint32_t x,uint32_t z,uint32_t w,uint32_t h,const std::vector<uint8_t>& bytes,
+            bool retainFixedProbeLayout) const
+        { return !m_HeightSubmitter || m_HeightSubmitter(x,z,w,h,bytes,retainFixedProbeLayout); }
         bool SubmitColorPatch(uint32_t map,uint32_t x,uint32_t y,uint32_t w,uint32_t h,const std::vector<uint8_t>& bytes) const
         { return !m_ColorSubmitter || m_ColorSubmitter(map,x,y,w,h,bytes); }
 

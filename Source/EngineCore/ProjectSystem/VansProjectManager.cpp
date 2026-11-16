@@ -221,7 +221,8 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 	{
 		assetDatabase = std::make_unique<VansAssetDatabase>(fs::path(root) / projectConfig.assetsRoot,
 			fs::path(root) / projectConfig.importedArtifactRoot);
-		const VansAssetScanResult assetScan = assetDatabase->Scan(request.m_Options.m_AssetPolicy);
+		const VansAssetScanResult assetScan = assetDatabase->Scan(request.m_Options.m_AssetPolicy,
+			request.m_Options.m_UseFingerprintCache);
 		for (const std::string& error : assetScan.errors)
 			VANS_LOG_ERROR("[AssetDatabase] " << error);
 		if (!assetScan && request.m_Options.m_AssetLoadMode == VansProjectAssetLoadMode::Catalog)
@@ -497,10 +498,17 @@ bool VansProjectManager::SetProjectTransparencySettings(const VansProjectTranspa
     return true;
 }
 
-bool VansProjectManager::SetProjectRenderPasses(const std::vector<VansAssetGuid>& passes,std::string& error)
+bool VansProjectManager::SetRenderResourceSettings(
+    VansTextureStreamingMode mode, std::vector<VansAssetGuid> passes, std::string& error)
 {
     if (!m_Loaded) { error="No project is loaded";return false; }
-    if (!m_ProjectSettings.SetProjectRenderPasses(passes,error)) return false;
+    if (mode == m_ProjectSettings.GetTextureStreamingMode() && passes == m_ProjectSettings.GetProjectRenderPasses())
+    {
+        error.clear();
+        return true;
+    }
+    if (!m_ProjectSettings.SetRenderResourceSettings(mode, std::move(passes), error))
+        return false;
     MarkProjectDocumentsDirty(ProjectDocumentMask(VansProjectDocumentDomain::RenderSettings));
     error.clear();return true;
 }

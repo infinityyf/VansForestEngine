@@ -27,6 +27,7 @@
 #include "../AudioCore/VansAudioSystem.h"
 
 #include "VulkanCore/VansMesh.h"
+#include "VulkanCore/VansTexture.h"
 #include "VulkanCore/VansVKDevice.h"
 #include "VulkanCore/VansRenderPass.h"
 #include "VulkanCore/VansVKDescriptorManager.h"
@@ -95,8 +96,18 @@ namespace
 			if (m_Operation == SceneGpuMaintenanceOperation::RebuildRenderer)
 				device->PrepareRenderingData();
 			else if (m_Operation == SceneGpuMaintenanceOperation::PrepareScene)
-				return VansSceneRenderPreparationExecutor::PrepareAfterSceneContentLoaded(
-					m_Scene, *device);
+			{
+				try
+				{
+					return VansSceneRenderPreparationExecutor::PrepareAfterSceneContentLoaded(
+						m_Scene, *device);
+				}
+				catch (const std::exception& error)
+				{
+					VANS_LOG_ERROR("[SceneRenderPreparation] " << error.what());
+					return false;
+				}
+			}
 			return true;
 		}
 
@@ -215,6 +226,7 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansAssetDatabase& databas
     VANS_LOG("[VansScene] Loading project assets from AssetDatabase: " << database.AssetsRoot().string());
     m_RuntimeResourceDevice = device;
 	m_UsingPackagedProjectAssets = false;
+	m_ReflectionProbeSystem.SetPackagedContentMount({});
 	m_AssetRegistry.ClearProjectMeshAliases();
 	try
 	{
@@ -227,7 +239,8 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansAssetDatabase& databas
 			Vans::VansProjectManager::Get().GetConfig().runtimeAssetBindings,
 			Vans::VansProjectManager::Get().GetAssetObjectRepository(),
 			Vans::VansProjectManager::Get().GetBuiltInAssetDatabase(),
-			Vans::VansProjectManager::Get().GetProjectSettings().GetProjectRenderPasses());
+			Vans::VansProjectManager::Get().GetProjectSettings().GetProjectRenderPasses(),
+			Vans::VansProjectManager::Get().GetProjectSettings().GetTextureStreamingMode());
 	LogSceneLoadPhase("projectAssets.dependencyPlan", phaseStart);
 	if (!assetBatch.success)
 		return false;
@@ -245,7 +258,7 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansAssetDatabase& databas
 
     // Engine shaders are registered during InitializeGraphicsSystem().
 	phaseStart = SceneLoadClock::now();
-	if (!VansSceneResourceBatchExecutor::Execute(*this, assetBatch.resourcePlan))
+	if (!VansSceneResourceBatchExecutor::Execute(*this, assetBatch.resourcePlan, sceneDocument))
 		return false;
 	std::string passError;
 	if (!m_ProjectRenderPasses.Configure(assetBatch.resourcePlan, passError))
@@ -272,6 +285,7 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansAssetDatabase& databas
 			VANS_LOG_ERROR("[AssetDatabase] Runtime mesh binding '" << alias << "' references missing guid " << guid);
 	}
 	LogSceneLoadPhase("projectAssets.runtimeBindings", phaseStart);
+    m_ProjectMaterialGuids = std::move(assetBatch.resourcePlan.materialGuids);
     m_ResourcesLoaded = true;
     VANS_LOG("[VansScene] AssetDatabase project resources loaded");
 	VANS_LOG("[AssetDatabase] Dependency closure: " << assetBatch.requiredModels.size() << " models, "
@@ -308,6 +322,7 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 
 	m_RuntimeResourceDevice = device;
 	m_UsingPackagedProjectAssets = true;
+	m_ReflectionProbeSystem.SetPackagedContentMount(packagePlan.contentMount);
 	m_AssetRegistry.ClearProjectMeshAliases();
 
 	try
@@ -329,7 +344,7 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 		auto& projectManager = Vans::VansProjectManager::Get();
 		const Vans::VansSceneResourceLoadContext loadContext =
 			Vans::VansSceneResourceLoadContext::ForPackagedRuntime(
-				projectManager.GetProjectRootPath(),
+				packagePlan.contentMount,
 				projectManager.GetPathResolver().GetEngineRoot(),
 				Vans::VansProjectManager::Get().EnumerateAssetRecords());
 		if (!VansSceneResourceBatchExecutor::Execute(*this, packagePlan.resourcePlan, loadContext))
@@ -361,6 +376,7 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 		}
 		LogSceneLoadPhase("packagedProjectAssets.runtimeBindings", phaseStart);
 
+		m_ProjectMaterialGuids = packagePlan.resourcePlan.materialGuids;
 		m_ResourcesLoaded = true;
 		VANS_LOG("[PackageResourcePlan] Packaged project resources loaded");
 		LogSceneLoadPhase("packagedProjectAssets.total", totalStart);
@@ -381,28 +397,50 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 }
 
 bool VansGraphics::VansScene::EnsureProjectAssetDependencies(Vans::VansAssetDatabase& database,
-    const Vans::VansSerializedValue& sceneDocument, const std::filesystem::path& sceneSourcePath)
+    const Vans::VansSerializedValue& sceneDocument, const std::filesystem::path& sceneSourcePath,
+    std::vector<Vans::VansSceneTextureResourceRequest>& textureReadmissions)
 {
     VANS_ASSERT_MAIN_THREAD();
     auto& project = Vans::VansProjectManager::Get();
     auto batch = Vans::VansSceneAssetDependencyBuilder::BuildResourcePlan(database, sceneDocument,
         sceneSourcePath, project.GetConfig().runtimeAssetBindings, project.GetAssetObjectRepository(),
-        project.GetBuiltInAssetDatabase(), project.GetProjectSettings().GetProjectRenderPasses());
+        project.GetBuiltInAssetDatabase(), project.GetProjectSettings().GetProjectRenderPasses(),
+        project.GetProjectSettings().GetTextureStreamingMode());
     if (!batch.success) return false;
     auto& plan = batch.resourcePlan;
     const auto removeLoaded = [](auto& entries, const auto& loaded)
     { entries.erase(std::remove_if(entries.begin(), entries.end(), loaded), entries.end()); };
-    removeLoaded(plan.meshes, [this](const auto& entry) { return GetMeshAsset(entry.name) != nullptr; });
-    removeLoaded(plan.textures, [this](const auto& entry) { return m_AssetRegistry.FindTextureByGuid(entry.assetGuid) != nullptr; });
+    removeLoaded(plan.meshes, [this](const auto& entry)
+    {
+        const auto* mesh = dynamic_cast<VansMesh*>(GetMeshAsset(entry.name));
+        return mesh && (!entry.uploadGpu || mesh->HasGpuGeometry()) &&
+            (!entry.needCpuData || mesh->RetainsCpuGeometry());
+    });
     removeLoaded(plan.shaders, [this](const auto& entry) { return GetShaderAsset(entry.name) != nullptr; });
     removeLoaded(plan.audios, [this](const auto& entry) { return m_AudioManager.Get(entry.assetGuid) != nullptr; });
     removeLoaded(plan.videos, [this](const auto& entry) { return m_VideoManager.GetByAssetGuid(entry.assetGuid) != nullptr; });
     plan.includeDefaultTextureSet = false;
     plan.loadRegisteredShaders = !plan.shaders.empty();
-    if (plan.meshes.empty() && plan.textures.empty() && plan.shaders.empty() && plan.audios.empty() && plan.videos.empty())
-        return true;
-    // 项目资源按身份复用；编辑预览仅追加缺失资源，不清空正在被原场景使用的媒体和网格。
-    return VansSceneResourceBatchExecutor::Execute(*this, plan);
+    // 项目资源按身份复用。导入材质用途在网格就绪后与其余纹理需求合并。
+    if (!VansSceneResourceBatchExecutor::Execute(*this, plan, sceneDocument, &textureReadmissions))
+        return false;
+    m_ProjectMaterialGuids = std::move(plan.materialGuids);
+    return true;
+}
+
+void VansGraphics::VansScene::AdmitResidentTextureStreamsAtIdle(
+    const std::vector<Vans::VansSceneTextureResourceRequest>& requests)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if (requests.empty())
+        return;
+
+    auto& project = Vans::VansProjectManager::Get();
+    auto loadContext = Vans::VansSceneResourceLoadContext::ForEditor(project.GetProjectRootPath(),
+        project.GetPathResolver().GetEngineRoot(), project.EnumerateAssetRecords(),
+        project.GetAssetDatabase() ? project.GetAssetDatabase()->ArtifactRoot() : std::filesystem::path{},
+        project.GetBuiltInAssetDatabase() ? project.GetBuiltInAssetDatabase()->ArtifactRoot() : std::filesystem::path{});
+    VansSceneProjectResourceBuilder::AdmitResidentTextureStreamsAtIdle(*this, requests, loadContext, *m_RuntimeResourceDevice);
 }
 
 bool VansGraphics::VansScene::PrepareSceneForRendering(
@@ -427,7 +465,7 @@ bool VansGraphics::VansScene::PrepareSceneForRendering(
             candidate.projectRoot.push_back(std::filesystem::path::preferred_separator);
         auto content = std::make_shared<Vans::VansSceneContentBuildPlan>();
         if (!Vans::VansSceneRuntimeProjection::BuildRuntimeSceneContentPlan(
-            sceneDocument, candidate.projectRoot, *content, error))
+            sceneDocument, candidate.projectRoot, *content, error, m_ProjectMaterialGuids))
             return false;
         candidate.content = std::move(content);
         prepared = std::move(candidate);

@@ -1,0 +1,144 @@
+{
+  "scene": "Scenes/DemoHall2.json",
+  "width": 1920,
+  "height": 1080,
+  "position": [
+    514.83,
+    27.98,
+    107.89
+  ],
+  "rotation": [
+    -14.57,
+    81.12,
+    0
+  ],
+  "maxFrames": 50,
+  "minPcgRoutes": 3,
+  "minSplineSources": 66,
+  "pcgProbeXZ": [
+    515.15,
+    109.92
+  ],
+  "maxNearestPcgMip": 1,
+  "minPcgMappedMipLevels": 2,
+  "travelCameras": [
+    {
+      "rotation": [
+        -52.125016,
+        99.310791,
+        0
+      ],
+      "position": [
+        334.007513,
+        47.550633,
+        242.820115
+      ]
+    },
+    {
+      "position": [
+        258.5,
+        34.2,
+        66
+      ],
+      "rotation": [
+        -10.5197349,
+        68.1985905,
+        0
+      ]
+    },
+    {
+      "position": [
+        107.663307,
+        93.513593,
+        -966.693898
+      ],
+      "rotation": [
+        -82.405357,
+        -131.175661,
+        0
+      ]
+    }
+  ],
+  "requireAdjacentPcgProbeMip": true,
+  "levelCapture": "Feedback_Street_On.ppm",
+  "levelCaptureCamera": {
+    "rotation": [
+      -2.61,
+      -98.49,
+      0
+    ],
+    "position": [
+      470.93,
+      30.49,
+      145.03
+    ]
+  },
+  "levelCaptureWarmFrames": 36,
+  "levelCaptureDisabled": "Feedback_Street_Off.ppm",
+  "closeCapture": "Feedback_Close_On.ppm",
+  "closeCaptureDisabled": "Feedback_Close_Off.ppm",
+  "levelCaptureProbes": [
+    [
+      469.138,
+      132.319
+    ],
+    [
+      469.123,
+      129.907
+    ],
+    [
+      469.089,
+      124.477
+    ],
+    [
+      469.0,
+      105.476
+    ],
+    [
+      514.5,
+      109.9
+    ],
+    [
+      514.5,
+      112.5
+    ],
+    [
+      511.5,
+      111.0
+    ],
+    [
+      516.0,
+      111.0
+    ],
+    [
+      518.0,
+      110.5
+    ],
+    [
+      520.0,
+      111.5
+    ]
+  ],
+  "closeCaptureCamera": {
+    "position": [
+      514.83,
+      27.98,
+      107.89
+    ],
+    "rotation": [
+      -14.57,
+      81.12,
+      0
+    ]
+  },
+  "verifyBasePhysicalTiles": true,
+  "verifyScreenFeedback": true,
+  "expectedFeedbackSize": [
+    240,
+    135
+  ],
+  "captureDecalAttachments": true,
+  "staticFrames": 64,
+  "staticWarmFrames": 48,
+  "cacheTrace": "CacheTrace.csv"
+}

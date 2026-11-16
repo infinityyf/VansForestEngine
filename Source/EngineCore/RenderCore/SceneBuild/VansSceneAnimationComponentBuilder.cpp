@@ -531,6 +531,37 @@ namespace VansGraphics
 				<< " selectorRows=" << mmSettings.selectorRows.size());
 		}
 
+		std::vector<const VansMesh*> lodSkinMeshes;
+		auto* owner=scene.FindObjectByGuid(entityGuid);
+		const auto* lod=owner?owner->GetComponent<VansScriptLodGroupComponent>():nullptr;
+		if (lod)
+		{
+			for (size_t i=0;i<lod->m_RenderNodes.size();++i)
+			{
+				auto* node=lod->m_RenderNodes[i];
+				const auto child=std::find(group.childNodes.begin(),group.childNodes.end(),node);
+				if (!node || !node->m_Mesh || child==group.childNodes.end()) continue;
+				const uint32_t section=node->m_SubmeshIndex!=UINT32_MAX?node->m_SubmeshIndex:
+					uint32_t(child-group.childNodes.begin());
+				const bool isSkinned=section<meshAsset->m_SubMeshBoneData.size() &&
+					CountVerticesWithBoneInfluence(meshAsset->m_SubMeshBoneData[section])>0;
+				for (size_t level=0;level<node->m_DrawLodMeshes.size();++level)
+				{
+					auto* mesh=node->m_DrawLodMeshes[level];
+					if (!mesh || mesh==node->m_Mesh || (!isSkinned && mesh->GetLodSkin().vertices.empty())) continue;
+					if (!isSkinned || mesh->GetMeshVertexStride()!=node->m_Mesh->GetMeshVertexStride() ||
+						!mesh->GetLodSkin().Matches(meshAsset->m_AnimImportResult.skeleton,section,mesh->GetMeshVertexCount()))
+					{
+						VANS_LOG_ERROR("[LODGroup] '" << objectName << "' has incompatible skin weights at LOD"
+							<< level+1 << " section " << section);
+						return nullptr;
+					}
+					if (std::find(lodSkinMeshes.begin(),lodSkinMeshes.end(),mesh)==lodSkinMeshes.end())
+						lodSkinMeshes.push_back(mesh);
+				}
+			}
+		}
+
 		VansAnimationNode* animNode = new VansAnimationNode(nodeName);
 		if (animConfig.motionModel)
 			animNode->SetCharacterMotionSettings(*animConfig.motionModel);
@@ -539,7 +570,7 @@ namespace VansGraphics
 		gpuBinding->SetRenderNodes(group.childNodes, *animNode);
 		if (!gpuBinding->Initialize(device, VansCommandRecordingConfig::MaximumFramesInFlight,
 			animNode->GetBoneSSBO(), nodeName) ||
-			!gpuBinding->UploadSkinWeights(meshAsset->m_SubMeshBoneData, nodeName))
+			!gpuBinding->UploadSkinWeights(meshAsset->m_SubMeshBoneData, nodeName, lodSkinMeshes))
 		{
 			VANS_LOG_WARN("[LoadAnimComp] '" << objectName
 				<< "' failed to create animation GPU binding");
@@ -724,6 +755,8 @@ namespace VansGraphics
 				scene.GetLoadMode() == VansSceneLoadMode::Runtime
 				? VansAnimationEvaluationPurpose::Gameplay
 				: VansAnimationEvaluationPurpose::EditorPreview));
+		if (!lodSkinMeshes.empty())
+			VANS_LOG("[LODGroup] '" << objectName << "' prepared " << lodSkinMeshes.size() << " skeletal draw streams");
 
 		VANS_LOG("[LoadAnimComp] Created animation component '" << nodeName
 			<< "' with " << animNode->GetController()->GetClipNames().size() << " clip(s), "

@@ -143,7 +143,12 @@ void CheckReferences()
             scene = Scene(Json::array({{{"type", "UIController"},
                 {"data", {{"preload", Json::array({{{"guid", OwnerGuid}}})}}}}}));
         }
-        else fixture.Material(reference);
+        else
+        {
+            fixture.Material(reference);
+            scene = Scene(Json::array({{{"type", "ModelRenderer"},
+                {"data", {{"materialOverrides", {{"0", {{"guid", OwnerGuid}}}}}}}}}));
+        }
         const auto result = fixture.Build(scene);
         Trace((ui ? "ui/" : "material/") + kind, result);
         if (kind == "valid")
@@ -157,6 +162,27 @@ void CheckReferences()
                 "Declared reference rejection changed: " + expected);
         }
     }
+}
+
+void CheckMeshStorage()
+{
+    Fixture fixture;
+    fixture.Add(fixture.database, TargetGuid, VansAssetType::Model, fixture.root / "Assets/Target.obj");
+    Json components = Json::array();
+    components.push_back({{"type", "Physics"}, {"data", {
+        {"useMeshCollider", true}, {"colliderType", "mesh"}, {"mesh", TargetGuid}}}});
+    auto result = fixture.Build(Scene(components));
+    Check(result.success && result.resourcePlan.meshes.size() == 1, "Collision mesh was omitted");
+    const auto& collision = result.resourcePlan.meshes.front();
+    Check(collision.needCpuData && !collision.uploadGpu && !collision.supportRayTracing,
+        "Collision-only geometry requested GPU resources");
+
+    components.push_back({{"type", "ModelRenderer"}, {"data", {{"model", {{"guid", TargetGuid}}}}}});
+    result = fixture.Build(Scene(components));
+    Check(result.success && result.resourcePlan.meshes.size() == 1, "Shared mesh was duplicated");
+    const auto& shared = result.resourcePlan.meshes.front();
+    Check(shared.needCpuData && shared.uploadGpu && shared.supportRayTracing,
+        "A shared render and collision mesh lost one of its consumers");
 }
 
 void CheckTextures()
@@ -190,9 +216,13 @@ void CheckTextures()
         if (kind == "resident-cap") settings["maxResidentDimension"] = -1;
         fixture.Meta(texture, settings);
         const bool rect = kind != "ordinary";
-        const auto scene = rect ? Scene(Json::array({{{"type", "RectLight"},
-            {"data", {{"emissive_texture_guid", guid}}}}})) : Scene();
-        const auto result = fixture.Build(scene, builtIn);
+        Json components = Json::array();
+        if (rect)
+            components.push_back({{"type", "RectLight"}, {"data", {{"emissive_texture_guid", guid}}}});
+        if (!builtIn)
+            components.push_back({{"type", "ModelRenderer"},
+                {"data", {{"materialOverrides", {{"0", {{"guid", OwnerGuid}}}}}}}});
+        const auto result = fixture.Build(Scene(components), builtIn);
         Trace((builtIn ? "builtin/" : "project/") + kind, result);
         const auto request = std::find_if(result.resourcePlan.textures.begin(), result.resourcePlan.textures.end(),
             [&](const auto& item) { return item.assetGuid == guid; });
@@ -225,7 +255,8 @@ bool TestSceneDependencyPlanContract()
     {
         CheckReferences();
         CheckTextures();
-        std::cout << "[SceneDependency] PASS references=10 textures=12 sourceFiles=0\n";
+        CheckMeshStorage();
+        std::cout << "[SceneDependency] PASS references=10 textures=12 meshStorage=2 sourceFiles=0\n";
         return true;
     }
     catch (const std::exception& error)

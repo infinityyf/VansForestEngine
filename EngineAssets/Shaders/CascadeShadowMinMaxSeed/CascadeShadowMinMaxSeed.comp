@@ -1,11 +1,13 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2DArray cascadeDepth;
 layout(set = 0, binding = 1, rg32f) uniform image2D outMinMax;
 
-const int CASCADE_COUNT = 4;
+#include "../Lights/LightCapacity.h"
+const int CASCADE_COUNT = LIGHT_CASCADE_COUNT;
 
 void main()
 {

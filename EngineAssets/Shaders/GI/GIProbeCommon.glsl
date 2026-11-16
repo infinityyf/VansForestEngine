@@ -107,29 +107,37 @@ float GI_EvaluateProbeVisibilityTile(sampler2DArray visibilityAtlas, ivec2 tileI
     return GI_EvaluateProbeVisibilityMoments(moments, receiverDistance);
 }
 
-#ifdef GI_LOAD_PROBE_STATE
+#ifdef GI_LOAD_PROBE_STATE_AT_ADDRESS
 // 两类布局共用完全相同的单 probe 贡献规则：空间权重 × 朝向 × DDGI 可见性。
 bool GI_AccumulateProbeIrradiance(uint region, uint probe, sampler2DArray irradiance, sampler2DArray visibility,
-    vec3 probePosition, vec3 worldPos, vec3 samplePos, GIReceiverNormals normals, float spatialWeight, float depthRange, ivec2 tileGrid,
+    vec3 probePosition, vec3 worldPos, vec3 samplePos, GIReceiverNormals normals, float spatialWeight, float depthRange, ivec2 tileGrid, bool neighbor,
     inout vec3 sum, inout float weightSum, inout vec3 previousSum, inout float previousWeightSum)
 {
     if (spatialWeight <= 0.0) return false;
+#ifdef GI_REQUEST_TRANSPORT_PROBE
+    GI_REQUEST_TRANSPORT_PROBE(region,probe);
+#endif
     uint physical=probe;
 #ifdef GI_PROBE_LAYOUT_DATA_GLSL
     physical=GI_AtlasPhysicalProbe(region,probe);if(physical==0xffffffffu)return false;
 #endif
     int layer=int(physical)/max(tileGrid.x*tileGrid.y,1);
     uint local=physical%uint(max(tileGrid.x*tileGrid.y,1));
-    GIProbeState state = GI_LOAD_PROBE_STATE(region, probe);
+    uint stateAddress = probe;
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    stateAddress = GI_ProbeStateAddressFromAtlas(probe,physical);
+#endif
+    GIProbeState state = GI_LOAD_PROBE_STATE_AT_ADDRESS(region,stateAddress);
     if (state.metadata.x != 1u) return false; // 首次完整发布之前，图集尚无可读数据。
-    if (!GI_ProbeContributes(state)) return true; // 数据已发布，但墙内 Probe 不提供光照权重。
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    if(GI_LayoutIsFixedWorld() && state.metadata.w!=GI_ProbeSlotGenerationAtPhysical(physical))return false;
+#endif
+    if (!GI_ProbeContributes(state)) return !neighbor; // 墙内 probe 不可作为邻域补位证据。
     ivec2 tile = GI_AtlasTileIndex(local, tileGrid.x);
-    vec2 irradianceTexel = GI_OctahedralEncode(normals.shading) * float(GI_IRRADIANCE_INTERIOR_RES) + float(GI_ATLAS_BORDER);
-    vec3 value = textureLod(irradiance, vec3(GI_AtlasUVFromTileIndex(tile, irradianceTexel,
-        GI_IRRADIANCE_OCTA_RES, 1.0 / vec2(tileGrid * GI_IRRADIANCE_OCTA_RES)),float(layer)), 0.0).rgb;
     vec3 tracedPosition = probePosition + state.traceOffsetAndBackface.xyz;
     vec3 delta = samplePos - tracedPosition;
     float distance = length(delta);
+    if(neighbor && distance>depthRange)return false;
     vec3 direction = distance > 0.0 ? delta / distance : -normals.geometric;
     // 偏移点仅用于遮挡；它越过近表面 Probe 时不能翻转真实表面的朝向。
     vec3 surfaceToProbe = tracedPosition - worldPos;
@@ -141,7 +149,12 @@ bool GI_AccumulateProbeIrradiance(uint region, uint probe, sampler2DArray irradi
         visibility, tile, layer, direction, distance / max(depthRange, 1e-6), 1.0 / vec2(tileGrid * GI_VISIBILITY_OCTA_RES));
     vec2 visibilityWeight = vec2(momentsVisibility);
 #ifdef GI_RECEIVER_VISIBILITY
-    visibilityWeight = GI_ReceiverProbeVisibility(region, probe, momentsVisibility);
+    if(neighbor)
+    {
+        if(!GI_ReceiverNeighborProbeVisibility(region, probe, momentsVisibility, facing*facing, visibilityWeight))
+            return false;
+    }
+    else visibilityWeight = GI_ReceiverProbeVisibility(region, probe, momentsVisibility);
 #endif
     // 先压低弱可见/背向贡献，再做空间插值。否则亮 Probe 的微小跨墙权重仍会抬亮整个平面。
     // 正权重保留数值下限以避免立方下溢；精确遮挡的零权重必须保持为零。
@@ -149,6 +162,9 @@ bool GI_AccumulateProbeIrradiance(uint region, uint probe, sampler2DArray irradi
     weight = max(weight, vec2(1e-6)) * vec2(greaterThan(weight, vec2(0.0)));
     weight *= min(vec2(1.0), weight * weight * 25.0);
     weight *= spatialWeight;
+    vec2 irradianceTexel = GI_OctahedralEncode(normals.shading) * float(GI_IRRADIANCE_INTERIOR_RES) + float(GI_ATLAS_BORDER);
+    vec3 value = textureLod(irradiance, vec3(GI_AtlasUVFromTileIndex(tile, irradianceTexel,
+        GI_IRRADIANCE_OCTA_RES, 1.0 / vec2(tileGrid * GI_IRRADIANCE_OCTA_RES)),float(layer)), 0.0).rgb;
     value = max(value, vec3(0.0));
     sum += value * weight.x;
     weightSum += weight.x;
@@ -162,14 +178,12 @@ bool GI_AccumulateProbeIrradiance(uint region, uint probe, sampler2DArray irradi
 // 发布比例只由空间候选和发布身份决定，与 RGB 和遮挡支持分离。
 struct GIProbeLighting { vec3 irradiance; float support; float published; vec3 visibilityCorrection; };
 // 空间权重、朝向、图集积分约定不变；可见性来源由调用者明确选择。
-GIProbeLighting GI_SampleProbeIrradianceAtlas(uint region, ivec3 counts,
+GIProbeLighting GI_SampleCandidateIrradianceAtlas(uint region, ivec3 counts,
     sampler2DArray irradiance, sampler2DArray visibility, vec3 worldPos, GIReceiverNormals normals,
-    vec3 volumeMin, vec3 volumeSize, float normalBias, float volumeWeight)
+    vec3 volumeMin, vec3 volumeSize, float volumeWeight,GIProbeCandidates candidates)
 {
     // 图集页的行列由物理纹理决定，不能从逻辑探针总数推导数组层地址。
     ivec2 tileGrid = textureSize(irradiance, 0).xy / GI_IRRADIANCE_OCTA_RES;
-    GIProbeCandidates candidates = GI_GatherProbeCandidates(
-        region, counts, worldPos, normals.geometric, volumeMin, volumeSize, normalBias);
     vec3 sum = vec3(0.0);
     float weightSum = 0.0;
     vec3 previousSum = vec3(0.0);
@@ -186,7 +200,7 @@ GIProbeLighting GI_SampleProbeIrradianceAtlas(uint region, ivec3 counts,
 #else
             length(volumeSize/vec3(counts)),
 #endif
-            tileGrid, sum, weightSum, previousSum, previousWeightSum);
+            tileGrid, candidates.neighbor, sum, weightSum, previousSum, previousWeightSum);
         if (published) publishedSum += candidates.weights[i];
     }
     // 已知遮挡的零权重不能被未遮挡的基础估计恢复。未知候选仍由上面的距离矩
@@ -195,6 +209,23 @@ GIProbeLighting GI_SampleProbeIrradianceAtlas(uint region, ivec3 counts,
     vec3 previous = previousWeightSum > 0.0 ? previousSum / previousWeightSum * volumeWeight * INV_PI : vec3(0.0);
     return GIProbeLighting(current, weightSum,
         spatialSum > 0.0 ? clamp(publishedSum / spatialSum, 0.0, 1.0) : 0.0, current - previous);
+}
+
+GIProbeLighting GI_SampleProbeIrradianceAtlas(uint region, ivec3 counts,
+    sampler2DArray irradiance, sampler2DArray visibility, vec3 worldPos, GIReceiverNormals normals,
+    vec3 volumeMin, vec3 volumeSize, float normalBias, float volumeWeight)
+{
+    GIProbeCandidateLayers layers=GI_GatherProbeCandidateLayers(region,counts,worldPos,normals.geometric,
+        volumeMin,volumeSize,normalBias);
+    GIProbeLighting fine=GI_SampleCandidateIrradianceAtlas(region,counts,irradiance,visibility,
+        worldPos,normals,volumeMin,volumeSize,volumeWeight,layers.fine);
+    if(layers.coarseWeight<=0.0)return fine;
+    GIProbeLighting coarse=GI_SampleCandidateIrradianceAtlas(region,counts,irradiance,visibility,
+        worldPos,normals,volumeMin,volumeSize,volumeWeight,layers.coarse);
+    // 每层独立完成可见性与积分后才混合结果，不能先平均不同原点的距离矩。
+    return GIProbeLighting(mix(fine.irradiance,coarse.irradiance,layers.coarseWeight),
+        mix(fine.support,coarse.support,layers.coarseWeight),mix(fine.published,coarse.published,layers.coarseWeight),
+        mix(fine.visibilityCorrection,coarse.visibilityCorrection,layers.coarseWeight));
 }
 
 GIProbeLighting GI_SampleProbeIrradianceAtlasVisible(uint region, ivec3 counts,

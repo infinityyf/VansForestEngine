@@ -1,10 +1,10 @@
 ﻿#include "VansSkinnedMeshLoader.h"
 #include "VansPoseMath.h"
+#include "../AssetCore/Importers/VansAssimpFileReader.h"
 #include "../AssetCore/Importers/VansAssimpSkeletonTopology.h"
 #include "../AssetCore/VansAssetGuid.h"
 #include "../Util/VansLog.h"
 
-#include <assimp/Importer.hpp>
 #include <assimp/scene.h>
 #include <assimp/anim.h>
 #include <assimp/postprocess.h>
@@ -48,8 +48,8 @@ bool VansGraphics::VansSkinnedMeshLoader::LoadSkeletonFromModelAsset(
 		return false;
 	}
 
-	Assimp::Importer importer;
-	const aiScene* scene = importer.ReadFile(modelPath,
+	Vans::VansAssimpFileReader importer;
+	const aiScene* scene = importer.ReadFile(std::filesystem::path(modelPath),
 		aiProcess_Triangulate | aiProcess_FlipUVs | aiProcess_GenNormals);
 	if (!scene)
 	{
@@ -1512,8 +1512,8 @@ bool VansGraphics::VansSkinnedMeshLoader::ExtractExternAnimationClips(
 	}
 
 	// Open the external FBX; only minimal processing is needed (no tangents or normals).
-	Assimp::Importer importer;
-	const aiScene* scene = importer.ReadFile(externFbxPath,
+	Vans::VansAssimpFileReader importer;
+	const aiScene* scene = importer.ReadFile(std::filesystem::path(externFbxPath),
 		aiProcess_Triangulate | aiProcess_FlipUVs);
 
 	if (!scene)

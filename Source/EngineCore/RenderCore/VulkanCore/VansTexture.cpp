@@ -5,6 +5,7 @@
 #include "VansVKCommandBuffer.h"
 #include "../../AssetCore/Importers/VansTextureCooker.h"
 #include "../../AssetCore/VansTextureResidentMip.h"
+#include "../../IOCore/VansReadFile.h"
 #include "../../Util/VansJobSystem.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
@@ -42,6 +43,11 @@ namespace VansGraphics
 			g_TextureUploadFailures.fetch_add(1, std::memory_order_relaxed);
 		}
 
+		bool ReadStbImageFile(const std::string& path, std::string& bytes)
+		{
+			return !Vans::VansReadAll(path, bytes, (std::numeric_limits<int>::max)()) && !bytes.empty();
+		}
+
 		bool RetainCookedRgba8Mip0(
 			const Vans::VansCookedTextureData& cooked,
             Vans::VansColorEncoding encoding, VansRgba8Image& image)
@@ -68,38 +74,39 @@ namespace VansGraphics
 			return image.IsValid();
 		}
 
-		bool ResolveCookedTextureFormat(
-			Vans::VansCookedTextureFormat cookedFormat,
-			bool isSRGB,
-			bool useCompress,
-			int importChannel,
-			VkFormat& result)
+	}
+
+	bool VansTexture::ResolveCookedTextureFormat(
+		Vans::VansCookedTextureFormat cookedFormat,
+		bool isSRGB,
+		bool useCompress,
+		int importChannel,
+		VkFormat& result)
+	{
+		switch (cookedFormat)
 		{
-			switch (cookedFormat)
-			{
-			case Vans::VansCookedTextureFormat::BC3:
-				if (!useCompress || importChannel != 4)
-					return false;
-				result = isSRGB ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
-				return true;
-			case Vans::VansCookedTextureFormat::RGBA8:
-				if (useCompress || importChannel != 4)
-					return false;
-				result = isSRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-				return true;
-			case Vans::VansCookedTextureFormat::R8:
-				if (useCompress || importChannel != 1)
-					return false;
-				result = isSRGB ? VK_FORMAT_R8_SRGB : VK_FORMAT_R8_UNORM;
-				return true;
-			case Vans::VansCookedTextureFormat::RG8:
-				if (useCompress || importChannel != 2)
-					return false;
-				result = isSRGB ? VK_FORMAT_R8G8_SRGB : VK_FORMAT_R8G8_UNORM;
-				return true;
-			default:
+		case Vans::VansCookedTextureFormat::BC3:
+			if (!useCompress || importChannel != 4)
 				return false;
-			}
+			result = isSRGB ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+			return true;
+		case Vans::VansCookedTextureFormat::RGBA8:
+			if (useCompress || importChannel != 4)
+				return false;
+			result = isSRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+			return true;
+		case Vans::VansCookedTextureFormat::R8:
+			if (useCompress || importChannel != 1)
+				return false;
+			result = isSRGB ? VK_FORMAT_R8_SRGB : VK_FORMAT_R8_UNORM;
+			return true;
+		case Vans::VansCookedTextureFormat::RG8:
+			if (useCompress || importChannel != 2)
+				return false;
+			result = isSRGB ? VK_FORMAT_R8G8_SRGB : VK_FORMAT_R8G8_UNORM;
+			return true;
+		default:
+			return false;
 		}
 	}
 
@@ -332,9 +339,30 @@ namespace VansGraphics
 
 	VansTexture::~VansTexture()
 	{
+		if (m_SampledReference)
+			m_SampledReference->m_Texture = nullptr;
 		// 空纹理可在设备创建前或显式释放后析构，不应再访问全局设备指针。
 		if (!m_Image.HasResources()) return;
 		m_Image.DestroyVulkanImage(*(VkDevice*)m_GraphicsDevice->GetNativeGraphicsDevice());
+	}
+
+	std::shared_ptr<const VansTextureReference> VansTexture::GetSampledReference()
+	{
+		if (!m_SampledReference)
+		{
+			m_SampledReference = std::make_shared<VansTextureReference>();
+			m_SampledReference->m_Texture = this;
+		}
+		return m_SampledReference;
+	}
+
+	void VansTexture::ExchangeStreamedImage(VansVKImage& candidate)
+	{
+		std::swap(m_Image, candidate);
+		const auto extent = m_Image.GetImageDimension();
+		m_TextureWidth = static_cast<int>(extent.width);
+		m_TextureHeight = static_cast<int>(extent.height);
+		m_TextureSlice = static_cast<int>(extent.depth);
 	}
 
 	std::uint64_t VansTexture::GetUploadFailureCount()
@@ -563,18 +591,23 @@ namespace VansGraphics
 
 	void* VansTexture::ReadTextureFile(const std::string& texture_path, TexturePrecision texture_precision, int& bytes_per_channel, int& width, int& height, int& num_components, int import_channel)
 	{
+		std::string bytes;
+		if (!ReadStbImageFile(texture_path, bytes))
+			return nullptr;
+		const auto* data = reinterpret_cast<const stbi_uc*>(bytes.data());
+		const int size = static_cast<int>(bytes.size());
 		switch (texture_precision)
 		{
 		case HIGH_PRES_32:
 		case HDR_PRES_16:
 			bytes_per_channel = 4;
-			return stbi_loadf(texture_path.c_str(), &width, &height, &num_components, import_channel);
+			return stbi_loadf_from_memory(data, size, &width, &height, &num_components, import_channel);
 		case MID_PRES_16:
 			bytes_per_channel = 2;
-			return stbi_load_16(texture_path.c_str(), &width, &height, &num_components, import_channel);
+			return stbi_load_16_from_memory(data, size, &width, &height, &num_components, import_channel);
 		default:
 			bytes_per_channel = 1;
-			return stbi_load(texture_path.c_str(), &width, &height, &num_components, import_channel);
+			return stbi_load_from_memory(data, size, &width, &height, &num_components, import_channel);
 		}
 	}
 
@@ -937,6 +970,7 @@ namespace VansGraphics
 	void VansTexture::LoadTexture(VansVKCommandBuffer& command_buffer, const TextureLoadDesc& loadDesc)
 	{
 		m_RetainedRgba8Image = {};
+		m_CookedImageFile.reset();
 		if (!loadDesc.cookedPath.empty() && LoadCookedTexture(command_buffer, loadDesc))
 			return;
 
@@ -1038,93 +1072,37 @@ namespace VansGraphics
 		stbi_image_free(pixel_data);
 	}
 
-	bool VansTexture::LoadCookedTexture(VansVKCommandBuffer& command_buffer, const TextureLoadDesc& loadDesc)
+	static bool ReadCookedTextureData(const VansTexture::TextureLoadDesc& desc,
+		Vans::VansCookedTextureData& cooked, std::string& error)
 	{
-		Vans::VansCookedTextureData cooked;
-		std::string error;
-		if (!Vans::VansTextureCooker::LoadArtifact(loadDesc.cookedPath, cooked, error,
-			loadDesc.maxResidentDimension))
-		{
-			VANS_LOG_WARN("[VansTexture] Cooked texture unavailable, falling back to source: "
-				<< error);
+		return desc.cookedFile
+			? Vans::VansTextureCooker::LoadArtifact(desc.cookedFile, desc.cookedPath, cooked, error, desc.maxResidentDimension)
+			: Vans::VansTextureCooker::LoadArtifact(desc.cookedPath, cooked, error, desc.maxResidentDimension);
+	}
+
+	bool VansTexture::LoadCookedTexture(VansVKCommandBuffer& commandBuffer, const TextureLoadDesc& loadDesc)
+	{
+		auto* device = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
+		if (!device)
 			return false;
-		}
-		VkFormat format = VK_FORMAT_UNDEFINED;
-		if (!ResolveCookedTextureFormat(cooked.format, loadDesc.isSRGB,
-			loadDesc.useCompress, loadDesc.importChannel, format) ||
-			cooked.width == 0 || cooked.height == 0 || cooked.mips.empty() || cooked.data.empty() ||
-			cooked.data.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+
+		VansTextureMipChainUpload upload;
+		std::vector<std::uint8_t> storage;
+		if (!TryPrepareCookedBatchUpload(*device, loadDesc, upload, storage))
 		{
-			VANS_LOG_WARN("[VansTexture] Unsupported cooked texture payload: " << loadDesc.cookedPath);
-			return false;
-		}
-		if (loadDesc.retainRgba8Pixels &&
-			!RetainCookedRgba8Mip0(cooked,
-                loadDesc.isSRGB ? Vans::VansColorEncoding::SRGB : Vans::VansColorEncoding::Linear, m_RetainedRgba8Image))
-		{
-			VANS_LOG_WARN("[VansTexture] Cooked texture cannot retain RGBA8 mip 0: "
-				<< loadDesc.cookedPath);
+			VANS_LOG_WARN("[VansTexture] Cooked texture unavailable: " << loadDesc.cookedPath);
 			return false;
 		}
 
-		VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
-		if (!vkDevice)
-			return false;
-		VkDevice device = vkDevice->GetLogicDevice();
-		const VkExtent3D extent = { cooked.width, cooked.height, 1 };
-		if (!m_Image.CreateVulkanImage(
-			device,
-			extent,
-			format,
-			static_cast<uint32_t>(cooked.mips.size()),
-			1,
-			VK_IMAGE_TYPE_2D,
-			VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-			VK_SAMPLE_COUNT_1_BIT,
-			false,
-			true,
-			true,
-			loadDesc.addressMode))
+		if (!device->SubmitTextureMipChainUploadBatch(commandBuffer, { std::move(upload) }))
 		{
-			VANS_LOG_WARN("[VansTexture] Failed to create image for cooked texture: " << loadDesc.cookedPath);
+			m_Image.DestroyVulkanImage(device->GetLogicDevice());
+			m_CookedImageFile.reset();
+			m_TextureWidth = 0;
+			m_TextureHeight = 0;
+			VANS_LOG_WARN("[VansTexture] Cooked texture upload failed: " << loadDesc.cookedPath);
 			return false;
 		}
-
-		std::vector<VkBufferImageCopy> regions;
-		regions.reserve(cooked.mips.size());
-		for (std::size_t mipIndex = 0; mipIndex < cooked.mips.size(); ++mipIndex)
-		{
-			const Vans::VansCookedTextureMip& mip = cooked.mips[mipIndex];
-			VkBufferImageCopy region{};
-			region.bufferOffset = static_cast<VkDeviceSize>(mip.offset);
-			region.bufferRowLength = 0;
-			region.bufferImageHeight = 0;
-			region.imageSubresource = {
-				VK_IMAGE_ASPECT_COLOR_BIT,
-				static_cast<uint32_t>(mipIndex),
-				0,
-				1
-			};
-			region.imageOffset = { 0, 0, 0 };
-			region.imageExtent = { mip.width, mip.height, 1 };
-			regions.push_back(region);
-		}
-
-		if (!vkDevice->SetDeviceImageMipChainData(
-			m_Image,
-			command_buffer,
-			cooked.data.data(),
-			static_cast<int>(cooked.data.size()),
-			regions))
-		{
-			m_Image.DestroyVulkanImage(device);
-			VANS_LOG_WARN("[VansTexture] Cooked texture upload failed, falling back to source: "
-				<< loadDesc.cookedPath);
-			return false;
-		}
-
-		m_TextureWidth = static_cast<int>(cooked.width);
-		m_TextureHeight = static_cast<int>(cooked.height);
 		VANS_LOG("[VansTexture] Loaded cooked texture: " << loadDesc.cookedPath);
 		return true;
 	}
@@ -1133,15 +1111,15 @@ namespace VansGraphics
 		VansVKDevice& vkDevice,
 		const TextureLoadDesc& loadDesc,
 		VansTextureMipChainUpload& upload,
-		std::vector<std::uint8_t>& uploadStorage)
+		std::vector<std::uint8_t>& uploadStorage,
+		VansVKImageCreationOptions imageOptions)
 	{
 		if (loadDesc.cookedPath.empty())
 			return false;
 
 		Vans::VansCookedTextureData cooked;
 		std::string error;
-		if (!Vans::VansTextureCooker::LoadArtifact(loadDesc.cookedPath, cooked, error,
-			loadDesc.maxResidentDimension))
+		if (!ReadCookedTextureData(loadDesc, cooked, error))
 			return false;
 		VkFormat format = VK_FORMAT_UNDEFINED;
 		if (!ResolveCookedTextureFormat(cooked.format, loadDesc.isSRGB,
@@ -1172,7 +1150,7 @@ namespace VansGraphics
 			false,
 			true,
 			true,
-			loadDesc.addressMode))
+			loadDesc.addressMode, false, VK_COMPARE_OP_LESS_OR_EQUAL, VK_IMAGE_VIEW_TYPE_MAX_ENUM, imageOptions))
 		{
 			return false;
 		}
@@ -1205,6 +1183,7 @@ namespace VansGraphics
 		upload.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		m_TextureWidth = static_cast<int>(cooked.width);
 		m_TextureHeight = static_cast<int>(cooked.height);
+		m_CookedImageFile = loadDesc.cookedFile ? std::make_optional(loadDesc.cookedFile.Metadata()) : std::nullopt;
 		return true;
 	}
 
@@ -1225,10 +1204,15 @@ namespace VansGraphics
 		{
 			std::string path = texture_parent_path + faceNames[face];
 			int width = 0, height = 0, num_components = 0;
-            const bool hdr = stbi_is_hdr(path.c_str()) != 0;
+            std::string bytes;
+            if (!ReadStbImageFile(path, bytes))
+                throw std::runtime_error("Cannot read cubemap face: " + path);
+            const auto* data = reinterpret_cast<const stbi_uc*>(bytes.data());
+            const int size = static_cast<int>(bytes.size());
+            const bool hdr = stbi_is_hdr_from_memory(data, size) != 0;
             std::unique_ptr<void, void(*)(void*)> pixels(hdr
-                ? static_cast<void*>(stbi_loadf(path.c_str(), &width, &height, &num_components, 4))
-                : static_cast<void*>(stbi_load(path.c_str(), &width, &height, &num_components, 4)), stbi_image_free);
+                ? static_cast<void*>(stbi_loadf_from_memory(data, size, &width, &height, &num_components, 4))
+                : static_cast<void*>(stbi_load_from_memory(data, size, &width, &height, &num_components, 4)), stbi_image_free);
             if (!pixels || width <= 0 || height <= 0 || width != height ||
                 (imageCreated && (hdr != sourceHDR || width != sourceCubeWidth || height != sourceCubeHeight)))
                 throw std::runtime_error("Cubemap faces must be readable, square, equal-size and have consistent precision: " + path);
@@ -1715,7 +1699,8 @@ namespace VansGraphics
 			VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
 			VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
 			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-			VK_SAMPLE_COUNT_1_BIT, true, true, true, addressMode))
+			VK_SAMPLE_COUNT_1_BIT, true, true, true, addressMode, false,
+			VK_COMPARE_OP_LESS_OR_EQUAL, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY))
 		{
 			RecordTextureUploadFailure();
 			return false;
@@ -1769,8 +1754,10 @@ namespace VansGraphics
 		int width = 0;
 		int height = 0;
 		int numComponents = 0;
+		int bytesPerChannel = 0;
 		std::string firstPath = makeSlicePath(0);
-		stbi_uc* firstPixels = stbi_load(firstPath.c_str(), &width, &height, &numComponents, importChannel);
+		auto* firstPixels = static_cast<stbi_uc*>(ReadTextureFile(
+			firstPath, LOW_PRES_8, bytesPerChannel, width, height, numComponents, importChannel));
 		if (firstPixels == nullptr || width <= 0 || height <= 0)
 		{
 			VANS_LOG_ERROR("LoadTexture3DFromSlices: 无法读取首张切片: " << firstPath);
@@ -1800,7 +1787,8 @@ namespace VansGraphics
 			int sliceHeight = 0;
 			int sliceComponents = 0;
 			std::string slicePath = makeSlicePath(sliceIndex);
-			stbi_uc* pixels = stbi_load(slicePath.c_str(), &sliceWidth, &sliceHeight, &sliceComponents, importChannel);
+			auto* pixels = static_cast<stbi_uc*>(ReadTextureFile(
+				slicePath, LOW_PRES_8, bytesPerChannel, sliceWidth, sliceHeight, sliceComponents, importChannel));
 			if (pixels == nullptr)
 			{
 				VANS_LOG_ERROR("LoadTexture3DFromSlices: 无法读取切片: " << slicePath);

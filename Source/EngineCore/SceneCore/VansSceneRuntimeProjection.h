@@ -5,6 +5,7 @@
 #include <array>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace Vans
 {
@@ -17,7 +18,10 @@ namespace Vans
 
 	struct VansSerializedValue;
 	struct VansSceneContentBuildPlan;
+	struct VansSceneMaterialConfig;
+	struct VansMaterialAuthoringAsset;
 	struct VansSceneAuthoringEntityProjection;
+	struct VansSceneRenderNodeConfig;
 	struct VansSceneLocalVolumetricFogComponentConfig;
 	using VansSceneAssetRecordResolver =
 		std::function<std::optional<VansAssetRecord>(VansAssetGuid)>;
@@ -30,6 +34,12 @@ namespace Vans
 			const VansSerializedValue& component,
 			VansSceneLocalVolumetricFogComponentConfig& outConfig);
 
+		static VansSceneMaterialConfig ProjectMaterial(VansAssetGuid guid,
+			const VansMaterialAuthoringAsset& asset);
+
+		static bool ProjectModelRenderer(const VansSerializedValue& sceneRoot,
+			const std::string& entityGuid, VansSceneRenderNodeConfig& outRender);
+		static std::vector<VansSceneRenderNodeConfig> ProjectModelRenderers(const VansSerializedValue& sceneRoot);
 		static bool ProjectAuthoringEntity(
 			const VansSerializedValue& entity,
 			VansSceneAuthoringEntityProjection& outProjection);
@@ -51,6 +61,7 @@ namespace Vans
 			const VansSerializedValue& sceneRoot,
 			const std::string& projectRoot,
 			VansSceneContentBuildPlan& outPlan,
-			std::string& outError);
+			std::string& outError,
+			const std::vector<std::string>& materialGuids = {});
 	};
 }

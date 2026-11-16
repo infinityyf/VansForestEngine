@@ -22,6 +22,7 @@ namespace Vans::EditorAPI
 		virtual Vans::VansSerializedValue QueryPrefabAsset(const std::string& guid) const = 0;
 		virtual AssetRefreshResult RefreshProjectAsset(
 			const std::string& assetPath, bool importIfMissing) = 0;
+		virtual AssetRefreshResult ReimportStreamedTexture(const std::string& assetPath) = 0;
 		virtual AssetWorkingCopyPublishResult PublishAssetWorkingCopy(
 			const AssetWorkingCopyPublishRequest& request) = 0;
 	};

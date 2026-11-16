@@ -1072,6 +1072,20 @@ void VansAnimationNode::PrepareAnimationFrame(
 	ApplySampledNodeTransforms();
 }
 
+bool VansAnimationNode::CanPreparePoseInWorker() const
+{
+	return m_Controller && m_HasTransformID && !m_SourceController && !m_CharacterMotionFramePrepared &&
+		!m_CharacterMotionPoseDeferred && m_TargetSlotPlaybackId.empty() &&
+		m_NodeTransformBindings.empty() && m_Controller->CanEvaluateLocalPoseInWorker();
+}
+
+void VansAnimationNode::PreparePoseInWorker(float deltaTime, const glm::mat4& ownerWorld)
+{
+	m_TargetOverlayEventsPrepared = false;
+	m_Controller->SetOwnerWorldTransform(ownerWorld);
+	m_Controller->PrepareFrame(deltaTime, m_Skeleton);
+}
+
 void VansAnimationNode::GatherAnimationWorldQueries()
 {
 	if (!m_Controller)

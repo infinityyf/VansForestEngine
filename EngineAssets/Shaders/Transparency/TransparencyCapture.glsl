@@ -3,6 +3,7 @@
 
 #include "TransparencySelection.glsl"
 #include "TransparencyRecords.glsl"
+#include "TransparencyPackedLayout.glsl"
 
 layout(std430, set=VANS_TRANSPARENCY_SET, binding=VANS_TRANSPARENCY_BINDING_RECORDS) buffer TransparencySurfaceRecords
 {
@@ -12,7 +13,6 @@ layout(std430, set=VANS_TRANSPARENCY_SET, binding=VANS_TRANSPARENCY_BINDING_RECO
 
 const uint TRANSPARENCY_CAPTURE_WRITTEN = 1u;
 const uint TRANSPARENCY_CAPTURE_DEEPER = 2u;
-const uint TRANSPARENCY_CAPTURE_PAGE_UNAVAILABLE = 3u;
 const uint TRANSPARENCY_CAPTURE_INVALID = 4u;
 const uint TRANSPARENCY_CAPTURE_PROTECTED_OVERFLOW = 5u;
 
@@ -46,7 +46,8 @@ void TransparencyCountRecords(uint densePixel, VansTransparencyCaptureParamsGPU 
         atomicOr(transparencyMetadata[frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
 }
 
-uint TransparencyCaptureSurface(uvec2 key, uvec2 pixel, VansTransparencyCaptureParamsGPU frame,
+// The caller has validated densePixel against the same immutable page table.
+uint TransparencyCaptureSurface(uvec2 key, uint densePixel, VansTransparencyCaptureParamsGPU frame,
     uint kindAndFlags, uint payloadIndex, TransparencyTransport surface, float coverage, float blendAlpha,
     vec2 motion, float rayDistanceMeters, uint motionValidityAndPolicy, out uint recordSlot)
 {
@@ -54,11 +55,24 @@ uint TransparencyCaptureSurface(uvec2 key, uvec2 pixel, VansTransparencyCaptureP
     // Count/scan 错误在 Capture 中只读；写槽和 payload 均由当前唯一片元拥有。
     if (transparencyMetadata[frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS] != 0u)
         return TRANSPARENCY_CAPTURE_INVALID;
-    uint densePixel = TransparencyDensePixel(pixel, frame);
-    if (densePixel == VANS_TRANSPARENCY_EMPTY_KEY) return TRANSPARENCY_CAPTURE_PAGE_UNAVAILABLE;
     uint slot;
     bool protectedRecord = false;
-    if (frame.peelCursorOffset != 0u)
+    if (TransparencyUsesPackedRecords(frame))
+    {
+        const uint pixels = frame.frontKeyCapacity / VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
+        const uint count = transparencyMetadata[frame.protectedCountOffset + densePixel];
+        const uint offset = transparencyMetadata[frame.protectedCountOffset + pixels + densePixel];
+        const uint remaining = atomicAdd(transparencyMetadata[frame.protectedCountOffset + 2u * pixels + densePixel], 0xffffffffu);
+        if (remaining == 0u || remaining > count ||
+            count > frame.protectedRecordCapacity || offset > frame.protectedRecordCapacity - count)
+        {
+            atomicOr(transparencyMetadata[frame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_CAPTURE_ERRORS], 1u);
+            return TRANSPARENCY_CAPTURE_INVALID;
+        }
+        slot = offset + remaining - 1u;
+        protectedRecord = true;
+    }
+    else if (frame.peelCursorOffset != 0u)
     {
         uint rank = TransparencySelectedLayer(key, densePixel);
         if (rank == VANS_TRANSPARENCY_EMPTY_KEY) return TRANSPARENCY_CAPTURE_DEEPER;

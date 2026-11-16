@@ -9,6 +9,8 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <iterator>
 
 namespace VansGraphics
@@ -47,14 +49,390 @@ const char* BrushPatternName(Vans::EditorAPI::TerrainBrushPattern pattern)
 }
 }
 
+void VansTerrainWindow::ReleaseRvtPhysicalPreview(Vans::EditorAPI::IRenderEditorAPI& renderAPI)
+{
+	if (m_RvtPreviewRegistration)
+		renderAPI.UnregisterRenderTexturePreview(m_RvtPreviewRegistration);
+	m_RvtPreviewRegistration = 0;
+}
+
+void VansTerrainWindow::ReleaseRvtBaseGallery(Vans::EditorAPI::IRenderEditorAPI& renderAPI)
+{
+	for (auto& registration : m_RvtBaseGalleryRegistrations)
+	{
+		if (registration)
+			renderAPI.UnregisterRenderTexturePreview(registration);
+		registration = 0;
+	}
+}
+
+void VansTerrainWindow::ReleaseRvtPreview(Vans::EditorAPI::IRenderEditorAPI& renderAPI)
+{
+	ReleaseRvtPhysicalPreview(renderAPI);
+	ReleaseRvtBaseGallery(renderAPI);
+	if (m_RvtFeedbackRegistration)
+		renderAPI.UnregisterRenderTexturePreview(m_RvtFeedbackRegistration);
+	m_RvtFeedbackRegistration = 0;
+}
+
+void VansTerrainWindow::DrawRvtFeedback(Vans::EditorAPI::IRenderEditorAPI& renderAPI, unsigned mipCount)
+{
+	ImGui::Checkbox("Screen mip and tile feedback", &m_RvtShowFeedback);
+	if (!m_RvtShowFeedback)
+	{
+		if (m_RvtFeedbackRegistration)
+			renderAPI.UnregisterRenderTexturePreview(m_RvtFeedbackRegistration);
+		m_RvtFeedbackRegistration = 0;
+		return;
+	}
+	if (!m_RvtFeedbackRegistration)
+	{
+		const auto registration = renderAPI.RegisterRenderTexturePreview("terrain.rvt.feedback", {});
+		if (!registration.accepted)
+		{
+			ImGui::TextDisabled("%s", registration.error.c_str());
+			return;
+		}
+		m_RvtFeedbackRegistration = registration.registration;
+	}
+
+	ImGui::TextWrapped("Virtual pages requested by visible terrain. Hue identifies mip; brightness varies by tile ID. "
+		"Saturated = PCG spline, pastel = Base, black = no request. Mip uses original render-pixel gradients.");
+	const auto previews = renderAPI.QueryRegisteredRenderTexturePreviews();
+	const auto feedback = std::find_if(previews.begin(), previews.end(), [this](const auto& value)
+	{
+		return value.registration == m_RvtFeedbackRegistration;
+	});
+	if (feedback == previews.end())
+	{
+		m_RvtFeedbackRegistration = 0;
+		return;
+	}
+	if (!feedback->texture || !feedback->width || !feedback->height)
+	{
+		ImGui::TextDisabled("Waiting for screen feedback. %s", feedback->status.c_str());
+		return;
+	}
+	ImGui::Text("%u x %u  |  Feedback frame %llu", feedback->width, feedback->height,
+		static_cast<unsigned long long>(feedback->frameSerial));
+	const float width = std::min(480.0f, std::max(1.0f, ImGui::GetContentRegionAvail().x));
+	ImGui::Image(feedback->texture, {width, width * feedback->height / feedback->width});
+	for (unsigned mip = 0; mip < mipCount; ++mip)
+	{
+		float r, g, b;
+		const float hue = std::fmod(float(mip) * 0.61803399f, 1.0f);
+		ImGui::ColorConvertHSVtoRGB(hue, 0.85f, 1.0f, r, g, b);
+		if (mip % 4 != 0)
+			ImGui::SameLine();
+		ImGui::TextColored({r, g, b, 1.0f}, "M%u", mip);
+	}
+}
+
+void VansTerrainWindow::DrawRvtBaseGallery(Vans::EditorAPI::IRenderEditorAPI& renderAPI, const char* key,
+	const Vans::EditorAPI::RenderTexturePreviewViewSpec& view, unsigned capacity)
+{
+	const int lastGroup = (static_cast<int>(capacity) - 1) / RvtBaseTilesPerGroup;
+	m_RvtBaseGalleryGroup = std::clamp(m_RvtBaseGalleryGroup, 0, lastGroup);
+	if (ImGui::SliderInt("Tile group", &m_RvtBaseGalleryGroup, 0, lastGroup))
+		ReleaseRvtBaseGallery(renderAPI);
+
+	const unsigned firstSlot = m_RvtBaseGalleryGroup * RvtBaseTilesPerGroup;
+	const unsigned count = std::min(static_cast<unsigned>(RvtBaseTilesPerGroup), capacity - firstSlot);
+	ImGui::TextDisabled("Physical layers %u-%u  |  Click a tile to inspect", firstSlot, firstSlot + count - 1);
+	for (unsigned i = 0; i < count; ++i)
+	{
+		auto& registration = m_RvtBaseGalleryRegistrations[i];
+		if (registration)
+			continue;
+		auto tileView = view;
+		tileView.layer = firstSlot + i;
+		const auto result = renderAPI.RegisterRenderTexturePreview(key, tileView);
+		if (!result.accepted)
+		{
+			ImGui::TextDisabled("%s", result.error.c_str());
+			break;
+		}
+		registration = result.registration;
+	}
+
+	const auto previews = renderAPI.QueryRegisteredRenderTexturePreviews();
+	if (!ImGui::BeginTable("Terrain RVT physical layers", 4, ImGuiTableFlags_SizingStretchSame))
+		return;
+	for (unsigned i = 0; i < count; ++i)
+	{
+		ImGui::TableNextColumn();
+		const int slot = static_cast<int>(firstSlot + i);
+		const auto registration = m_RvtBaseGalleryRegistrations[i];
+		const auto tile = std::find_if(previews.begin(), previews.end(), [registration](const auto& value)
+		{
+			return value.registration == registration;
+		});
+		if (tile != previews.end() && tile->texture)
+		{
+			const float side = std::min(static_cast<float>(tile->width), std::max(1.0f, ImGui::GetContentRegionAvail().x));
+			ImGui::Image(tile->texture, {side, side});
+			if (ImGui::IsItemClicked())
+			{
+				m_RvtPhysicalSlot = slot;
+				ReleaseRvtPhysicalPreview(renderAPI);
+			}
+		}
+		else if (tile == previews.end())
+			m_RvtBaseGalleryRegistrations[i] = 0;
+		ImGui::TextDisabled("%s%d", slot == m_RvtPhysicalSlot ? "* " : "", slot);
+	}
+	ImGui::EndTable();
+}
+
+void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& renderAPI,
+	const Vans::EditorAPI::TerrainRvtDiagnosticsSnapshot& diagnostics)
+{
+	using namespace Vans::EditorAPI;
+	if (!diagnostics.available)
+	{
+		ReleaseRvtPreview(renderAPI);
+		ImGui::TextDisabled("Waiting for a terrain frame.");
+		return;
+	}
+	ImGui::Text("Requested %s  |  Effective %s", diagnostics.requested ? "On" : "Off",
+		diagnostics.effective ? "On" : "Off");
+	if (!diagnostics.message.empty())
+		ImGui::TextWrapped("%s", diagnostics.message.c_str());
+	if (!diagnostics.effective)
+	{
+		ReleaseRvtPreview(renderAPI);
+		return;
+	}
+
+	ImGui::Text("Frame %llu  |  Ready Base pages %u / %u  |  %.2f MiB",
+		static_cast<unsigned long long>(diagnostics.frameIndex), diagnostics.baseResidentPages,
+		diagnostics.capacity, static_cast<double>(diagnostics.allocatedBytes) / (1024.0 * 1024.0));
+	ImGui::Text("Base queued %u  |  Built %u  |  Evicted %u", diagnostics.queued, diagnostics.built,
+		diagnostics.evicted);
+	ImGui::Text("Projected PCG splines owned by RVT %u", diagnostics.routedSplineDecals);
+	ImGui::Text("PCG pages resident %u / %u  |  Mapped %u  |  Evicted %u", diagnostics.decalResidentPages,
+		diagnostics.decalCapacity, diagnostics.decalRoutedPages, diagnostics.decalEvicted);
+	ImGui::Text("Feedback frame %llu  |  Base %u  |  PCG %u",
+		static_cast<unsigned long long>(diagnostics.feedbackFrame),
+		diagnostics.feedbackBaseRequests, diagnostics.feedbackPcgRequests);
+	ImGui::Text("Feedback dropped  |  Base %u  |  PCG %u",
+		diagnostics.feedbackBaseDropped, diagnostics.feedbackPcgDropped);
+
+	if (m_RvtGeneration != diagnostics.generation)
+	{
+		m_RvtGeneration = diagnostics.generation;
+		m_RvtPhysicalSlot = -1;
+		m_RvtPcgPreviewChannel = 0;
+		m_RvtBaseGalleryGroup = 0;
+		ReleaseRvtPreview(renderAPI);
+	}
+	DrawRvtFeedback(renderAPI, std::max(diagnostics.mipCount, diagnostics.decalMipCount));
+	if (ImGui::Checkbox("Inspect PCG decal cache", &m_RvtInspectDecals))
+	{
+		m_RvtPhysicalSlot = -1;
+		ReleaseRvtPhysicalPreview(renderAPI);
+		ReleaseRvtBaseGallery(renderAPI);
+	}
+
+	const auto& pages = m_RvtInspectDecals ? diagnostics.decalPages : diagnostics.pages;
+	const auto baseAxis = m_RvtInspectDecals ? diagnostics.decalBasePagesPerAxis : diagnostics.basePagesPerAxis;
+	const auto capacity = m_RvtInspectDecals ? diagnostics.decalCapacity : diagnostics.capacity;
+	if (capacity == 0 || baseAxis == 0)
+	{
+		ReleaseRvtPhysicalPreview(renderAPI);
+		ReleaseRvtBaseGallery(renderAPI);
+		ImGui::TextDisabled("Waiting for physical cache allocation.");
+		return;
+	}
+
+	std::array<unsigned, 32> mappedByMip{};
+	for (const auto& page : pages)
+		if (page.mapped && page.mip < mappedByMip.size())
+			++mappedByMip[page.mip];
+
+	std::string mappedSummary;
+	for (std::size_t mip = 0; mip < mappedByMip.size(); ++mip)
+		if (mappedByMip[mip])
+			mappedSummary += "  M" + std::to_string(mip) + "=" + std::to_string(mappedByMip[mip]);
+	ImGui::TextWrapped("Mapped pages by mip%s", mappedSummary.empty() ? "  None" : mappedSummary.c_str());
+
+	const auto resident = std::find_if(pages.begin(), pages.end(), [](const auto& page)
+	{
+		return page.state == TerrainRvtPageState::Ready;
+	});
+	if (m_RvtPhysicalSlot < 0 && resident != pages.end())
+	{
+		m_RvtPhysicalSlot = static_cast<int>(resident->physicalSlot);
+		if (!m_RvtInspectDecals)
+			ReleaseRvtPhysicalPreview(renderAPI);
+	}
+	const int lastSlot = static_cast<int>(capacity) - 1;
+	int slot = std::clamp(m_RvtPhysicalSlot, 0, lastSlot);
+	if (ImGui::SliderInt("Physical slot", &slot, 0, lastSlot))
+	{
+		m_RvtPhysicalSlot = slot;
+		if (!m_RvtInspectDecals)
+			ReleaseRvtPhysicalPreview(renderAPI);
+	}
+
+	const auto selected = std::find_if(pages.begin(), pages.end(), [slot](const auto& page)
+	{
+		return page.state == TerrainRvtPageState::Ready && page.physicalSlot == static_cast<unsigned>(slot);
+	});
+	if (selected == pages.end())
+		ImGui::TextDisabled("Slot %d has no resident virtual page.", slot);
+	else
+	{
+		const char* mapping = selected->mapped
+			? (selected->requested ? "Mapped / requested" : "Mapped / retained") : "Cached / unmapped";
+		const auto axis = std::max(1u, baseAxis >> std::min(selected->mip, 31u));
+		const float pageMeters = diagnostics.worldSize / static_cast<float>(axis);
+		const float terrainMin = -0.5f * diagnostics.worldSize;
+		ImGui::Text("Slot %d  |  Mip %u, X %u, Z %u  |  %s", slot, selected->mip, selected->x,
+			selected->z, mapping);
+		ImGui::TextDisabled("World XZ %.2f, %.2f m  |  %.2f m per side",
+			terrainMin + pageMeters * selected->x, terrainMin + pageMeters * selected->z, pageMeters);
+		if (m_RvtInspectDecals)
+			ImGui::TextDisabled("%u PCG contributors  |  GPU pixels %u", selected->contributorCount, selected->demandPixels);
+	}
+
+	ImGui::TextUnformatted("Physical cache texture");
+	RenderTexturePreviewViewSpec view;
+	const char* key = "terrain.rvt.pcgAtlas";
+	if (!m_RvtInspectDecals)
+	{
+		const char* channels[] = {"Base color", "Ambient occlusion", "Tangent normal", "Roughness"};
+		if (ImGui::Combo("Base channel", &m_RvtBasePreviewChannel, channels, static_cast<int>(std::size(channels))))
+		{
+			ReleaseRvtPhysicalPreview(renderAPI);
+			ReleaseRvtBaseGallery(renderAPI);
+		}
+		key = m_RvtBasePreviewChannel < 2 ? "terrain.rvt.baseColor" : "terrain.rvt.baseSurface";
+		if (m_RvtBasePreviewChannel == 1 || m_RvtBasePreviewChannel == 3)
+			view.channel = RenderTexturePreviewChannel::A;
+		if (ImGui::Checkbox("Show Base physical tiles", &m_RvtShowBaseGallery))
+		{
+			m_RvtBaseGalleryGroup = slot / RvtBaseTilesPerGroup;
+			ReleaseRvtBaseGallery(renderAPI);
+		}
+		if (m_RvtShowBaseGallery)
+			DrawRvtBaseGallery(renderAPI, key, view, capacity);
+		slot = std::clamp(m_RvtPhysicalSlot, 0, lastSlot);
+		view.layer = static_cast<unsigned>(slot);
+	}
+
+	if (!m_RvtPreviewRegistration)
+	{
+		const auto registration = renderAPI.RegisterRenderTexturePreview(key, view);
+		if (!registration.accepted)
+		{
+			ImGui::TextDisabled("%s", registration.error.c_str());
+			return;
+		}
+		m_RvtPreviewRegistration = registration.registration;
+	}
+
+	const auto previews = renderAPI.QueryRegisteredRenderTexturePreviews();
+	const auto preview = std::find_if(previews.begin(), previews.end(), [this](const auto& value)
+	{
+		return value.registration == m_RvtPreviewRegistration;
+	});
+	if (preview == previews.end())
+	{
+		m_RvtPreviewRegistration = 0;
+		return;
+	}
+	if (!preview->texture || preview->width == 0 || preview->height == 0)
+	{
+		ImGui::TextDisabled("%s", preview->status.c_str());
+		return;
+	}
+
+	ImGui::Text("%u x %u  |  Preview frame %llu", preview->width, preview->height,
+		static_cast<unsigned long long>(preview->frameSerial));
+	const float availableWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+	const float width = static_cast<float>(preview->width);
+	const float height = static_cast<float>(preview->height);
+	if (!m_RvtInspectDecals)
+	{
+		ImGui::TextDisabled("Base layer %d detail", slot);
+		const float scale = std::min(availableWidth / width, 2.0f);
+		ImGui::Image(preview->texture, {width * scale, height * scale});
+		return;
+	}
+
+	constexpr unsigned channelCount = 6;
+	const unsigned columns = diagnostics.decalAtlasColumns;
+	const unsigned extent = diagnostics.decalPageExtent;
+	if (columns == 0 || extent == 0)
+	{
+		ImGui::TextDisabled("Waiting for physical atlas layout.");
+		return;
+	}
+	const unsigned rows = (capacity * channelCount + columns - 1) / columns;
+	if (preview->width != columns * extent || preview->height != rows * extent)
+	{
+		ImGui::TextDisabled("Physical atlas layout is updating.");
+		return;
+	}
+	const float fit = std::min(availableWidth / width, 1.0f);
+	ImGui::Image(preview->texture, {width * fit, height * fit});
+	if (ImGui::IsItemClicked())
+	{
+		const ImVec2 origin = ImGui::GetItemRectMin();
+		const ImVec2 mouse = ImGui::GetIO().MousePos;
+		const unsigned x = std::min(static_cast<unsigned>(std::max(0.0f, mouse.x - origin.x) / (width * fit) * columns), columns - 1);
+		const unsigned y = std::min(static_cast<unsigned>(std::max(0.0f, mouse.y - origin.y) / (height * fit) * rows), rows - 1);
+		const unsigned tile = y * columns + x;
+		if (tile < capacity * channelCount)
+		{
+			m_RvtPhysicalSlot = static_cast<int>(tile % capacity);
+			m_RvtPcgPreviewChannel = static_cast<int>(tile / capacity);
+			slot = m_RvtPhysicalSlot;
+		}
+	}
+	ImGui::TextDisabled("%u x %u physical channel tiles  |  Click a tile to select its slot", columns, rows);
+	ImGui::TextWrapped("The atlas contains the actual cached channel tiles, including page borders. Unused trailing tiles are padding.");
+	ImGui::Text("Slot %d detail  |  %u x %u per channel", slot, extent, extent);
+	const char* channelNames[] = {"Road color", "Road normal", "Road roughness",
+		"Spline color", "Spline normal", "Spline roughness"};
+	const float tileDisplay = std::min(std::max(1.0f, (availableWidth - ImGui::GetStyle().ItemSpacing.x) * 0.5f), static_cast<float>(extent));
+	for (unsigned row = 0; row < 3; ++row)
+	{
+		for (unsigned group = 0; group < 2; ++group)
+		{
+			if (group)
+				ImGui::SameLine();
+			ImGui::BeginGroup();
+			const unsigned channel = group * 3 + row;
+			const unsigned tile = channel * capacity + static_cast<unsigned>(slot);
+			const unsigned x = tile % columns;
+			const unsigned y = tile / columns;
+			ImGui::TextUnformatted(channelNames[channel]);
+			ImGui::Image(preview->texture, {tileDisplay, tileDisplay},
+				{static_cast<float>(x * extent) / width, static_cast<float>(y * extent) / height},
+				{static_cast<float>((x + 1) * extent) / width, static_cast<float>((y + 1) * extent) / height});
+			if (static_cast<int>(channel) == m_RvtPcgPreviewChannel)
+				ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+					ImGui::GetColorU32(ImGuiCol_CheckMark), 0.0f, 0, 2.0f);
+			ImGui::EndGroup();
+		}
+	}
+}
+
 void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 {
 	Vans::EditorAPI::ITerrainEditorAPI& terrainAPI = editorAPI;
+	Vans::EditorAPI::IRenderEditorAPI& renderAPI = editorAPI;
     if (!VansEditorWindow::IsWindowOpen(VansEditorWindowId::Terrain))
+    {
+        ReleaseRvtPreview(renderAPI);
         return;
+    }
 
     if (!ImGui::Begin("Terrain"))
     {
+        ReleaseRvtPreview(renderAPI);
         ImGui::End();
         return;
     }
@@ -65,6 +443,7 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 
     if (!terrain.available || !currentSettings.available)
     {
+        ReleaseRvtPreview(renderAPI);
 		ImGui::TextDisabled("No editable terrain asset is loaded.");
 		if (!terrain.message.empty())
 			ImGui::TextWrapped("%s", terrain.message.c_str());
@@ -76,6 +455,12 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		!ImGui::IsAnyItemActive())
 	{
 		m_SettingsDraft = currentSettings;
+		if (m_SettingsAssetGuid != terrain.assetGuid)
+		{
+			m_RvtGeneration = 0;
+			m_RvtPhysicalSlot = -1;
+			ReleaseRvtPreview(renderAPI);
+		}
 		if (!m_InteractionDraftDirty || m_SettingsAssetGuid != terrain.assetGuid)
 		{
 			m_InteractionDraft = terrainAPI.GetTerrainInteraction();
@@ -363,6 +748,23 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
         ImGui::EndTabBar();
     }
 
+    if (VansEditorWidgets::SectionHeader("Runtime Virtual Texture"))
+    {
+		ImGui::BeginDisabled(!terrain.editable);
+		if (ImGui::Checkbox("Enable Terrain RVT", &m_SettingsDraft.rvtEnabled))
+			applySettings();
+		VansEditorWidgets::PropertyRow("Texels per meter", [&]
+		{
+			return ImGui::InputFloat("Texels per meter", &m_SettingsDraft.rvtTexelsPerMeter, 0.0f, 0.0f, "%.2f");
+		});
+		if (ImGui::IsItemDeactivatedAfterEdit())
+			applySettings();
+		ImGui::EndDisabled();
+		DrawRvtDiagnostics(renderAPI, terrainAPI.GetTerrainRvtDiagnostics());
+    }
+    else
+        ReleaseRvtPreview(renderAPI);
+
     if (VansEditorWidgets::SectionHeader("Runtime Interaction"))
     {
         bool apply=ImGui::Checkbox("Enable Interaction",&m_InteractionDraft.enabled);
@@ -375,7 +777,6 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
             m_InteractionDraftDirty=true;
             for (int i=0;i<2;++i) m_InteractionDraft.window.resolution[i]=static_cast<unsigned>(std::max(resolution[i],0));
         }
-        Vans::EditorAPI::IRenderEditorAPI& renderAPI=editorAPI;
         const auto resources=renderAPI.QueryAvailableRenderTextures({});
         const auto texture=[&](const char* label,std::string& key)
         {

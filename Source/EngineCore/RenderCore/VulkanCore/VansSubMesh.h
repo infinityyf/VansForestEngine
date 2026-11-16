@@ -43,5 +43,12 @@ namespace VansGraphics
 		{
 			return !opacityTexPath.empty() || opacity < 0.99f;
 		}
+
+		std::array<const std::string*, 5> BoundTexturePaths() const
+		{
+			if (IsTransparent())
+				return {&diffuseTexPath, &opacityTexPath};
+			return {&diffuseTexPath, &normalTexPath, &metallicTexPath, &roughnessTexPath, &aoTexPath};
+		}
 	};
 }

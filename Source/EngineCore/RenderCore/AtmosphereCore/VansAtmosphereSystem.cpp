@@ -483,10 +483,18 @@ void VansAtmosphereSystem::UploadEnvironmentParameters(std::uint64_t frameIndex)
 		m_StaticParamsSlotUploaded[slot] = true;
 	}
 
-	VansAtmosphereFrameParamsGPU frame{};
 	VansCamera* camera = m_Scene->GetCamera();
 	const glm::dvec3 cameraWorld = camera
 		? glm::dvec3(camera->GetPosition()) : glm::dvec3(0.0);
+	const auto frame = BuildFrameParameters(cameraWorld, frameIndex);
+	m_FrameParamsBuffers.at(slot).SetBufferData(&frame, 0, sizeof(frame));
+}
+
+VansAtmosphereFrameParamsGPU VansAtmosphereSystem::BuildFrameParameters(
+	const glm::dvec3& cameraWorld, std::uint64_t frameIndex) const
+{
+	const auto& environment = m_Scene->GetEnvironmentSettings();
+	VansAtmosphereFrameParamsGPU frame{};
 	const glm::dvec3 planetCenter = ToDouble3(environment.planet.centerWorldMeters);
 	const double altitude = glm::length(cameraWorld - planetCenter) -
 		environment.planet.bottomRadiusMeters;
@@ -545,7 +553,17 @@ void VansAtmosphereSystem::UploadEnvironmentParameters(std::uint64_t frameIndex)
 			body.disk.radianceScale,
 			body.disk.occlusionStrength);
 	}
-	m_FrameParamsBuffers.at(m_FrameResourceSlot).SetBufferData(&frame, 0, sizeof(frame));
+	return frame;
+}
+
+bool VansAtmosphereSystem::GetSkyCaptureInputs(const glm::dvec3& referencePosition, SkyCaptureInputs& inputs)
+{
+	if (!m_HasUploadedStaticParams || !m_TransmittanceReady || !m_MultiScatteringReady) return false;
+	inputs.atmosphere = m_LastUploadedStaticParams;
+	inputs.frame = BuildFrameParameters(referencePosition, 0);
+	inputs.transmittance = {m_TransmittanceLut.GetSampler(), m_TransmittanceLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
+	inputs.multiScattering = {m_MultiScatteringLut.GetSampler(), m_MultiScatteringLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
+	return true;
 }
 
 void VansAtmosphereSystem::TransitionForWrite(

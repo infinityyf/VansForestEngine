@@ -17,6 +17,7 @@
 #include "../EngineCore/Timeline/VansEngineTimelineRegistry.h"
 #include "../EngineCore/TimelineRuntime/Events/VansTimelineRuntimeEvents.h"
 #include "../EngineCore/EventCore/VansEventBus.h"
+#include "../EngineCore/SceneCore/VansSceneSchema.h"
 #include "../EngineCore/SceneRuntime/Timeline/VansPropertyTimelineIntegration.h"
 #include "../EngineCore/SceneRuntime/Timeline/VansTransformTimelineAccess.h"
 #include "../EngineCore/SceneRuntime/VansRuntimeComponentTypes.h"
@@ -1156,7 +1157,69 @@ bool TestTimelineSessionFailureTransactionContract()
 	if (!ExpectTimeline(applier->applyCount == 1 && applier->restoreCount == 1 &&
 		applier->value == 0.0,
 		"partial phase failure leaked a writer or pre-animated state")) return false;
-	return sessions.Release(created.handle);
+	if (!sessions.Release(created.handle)) return false;
+
+	const auto makeComponent = [](const char* id, const char* type)
+	{
+		return Vans::SceneJson{ { "id", id }, { "type", type }, { "version", 1 },
+			{ "enabled", true }, { "data", Vans::SceneJson::object() } };
+	};
+	Vans::SceneJson entity = {
+		{ "id", "694246fd-a221-47de-b6c2-940a5cfe0823" }, { "name", "Timeline owner" }, { "parent", nullptr },
+		{ "components", Vans::SceneJson::array({
+			makeComponent("122451f3-09b3-418c-b36b-00b1ef7bf47f", "Transform"),
+			makeComponent("097d7383-c0f6-4f52-9616-9a148d6397c3", "Timeline") }) }
+	};
+	if (!ExpectTimeline(Vans::VansSceneSchema::ValidateEntityGraph(Vans::SceneJson::array({ entity })).empty(),
+		"scene rejected a single Timeline on an entity")) return false;
+	entity["components"].push_back(makeComponent("f408508a-e129-4f95-951d-fd10e067a5bd", "Timeline"));
+	if (!ExpectTimeline(!Vans::VansSceneSchema::ValidateEntityGraph(Vans::SceneJson::array({ entity })).empty(),
+		"scene accepted two Timeline components on one entity")) return false;
+
+	Vans::VansRuntimeWorld world;
+	const auto owner = world.CreateEntity({ "probe-entity", "Timeline owner" });
+	Vans::VansRuntimeTimelineComponent component;
+	component.assetGuid = "probe-timeline";
+	const auto handle = world.AddComponent(owner, Vans::VansRuntimeComponentType_Timeline,
+		std::move(component), "probe-component");
+	if (!handle.IsValid()) return false;
+	Vans::VansTimelineRuntimeSystem runtime(*TimelineCatalog().clocks);
+	runtime.RegisterWorld(&world);
+	std::uint64_t generation = 1;
+	int attempts = 0;
+	runtime.SetAssetGenerationQuery([&](const std::string&, std::uint64_t& value)
+	{
+		value = generation;
+		return true;
+	});
+	runtime.SetAssetLoader([&](const auto&, auto& result, std::string& loadError)
+	{
+		++attempts;
+		if (generation == 2) { result = compiled.timeline; return true; }
+		loadError = "Test invalid Timeline source";
+		return false;
+	});
+	runtime.SyncTimelineComponents();
+	runtime.SyncTimelineComponents();
+	Vans::VansTimelinePlayerState state{};
+	Vans::VansTimelineTick tick = -1;
+	if (!ExpectTimeline(attempts == 1 && runtime.Diagnostics().size() == 1 &&
+		runtime.GetComponentState(handle, state, tick) && state == Vans::VansTimelinePlayerState::Error && tick == 0,
+		"failed component was retried on the next frame or did not expose Error")) return false;
+	if (!ExpectTimeline(!runtime.PlayComponent(handle, true) && attempts == 2 && runtime.Diagnostics().size() == 1,
+		"explicit Play did not retry once or repeated the same diagnostic")) return false;
+	generation = 2;
+	runtime.SyncTimelineComponents();
+	if (!ExpectTimeline(attempts == 3 && runtime.Diagnostics().empty() &&
+		runtime.GetComponentState(handle, state, tick) && state == Vans::VansTimelinePlayerState::Stopped,
+		"a new asset revision did not recover the failed Timeline component")) return false;
+	generation = 3;
+	runtime.SyncTimelineComponents();
+	if (!ExpectTimeline(attempts == 4 && runtime.Diagnostics().size() == 1 &&
+		world.RemoveComponent(handle), "failed Timeline component could not be removed")) return false;
+	runtime.SyncTimelineComponents();
+	return ExpectTimeline(runtime.Diagnostics().empty() && !runtime.GetComponentState(handle, state, tick),
+		"removed Timeline component retained its failure diagnostic");
 }
 
 bool TestTimelineStationaryContinuousContract()

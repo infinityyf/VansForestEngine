@@ -67,6 +67,13 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 			return false;
 		}
 		settings.projectRenderPasses.clear();
+		const auto streaming = ParseTextureStreamingMode(root.value("textureStreaming", std::string("Disabled")));
+		if (!streaming)
+		{
+			error = "textureStreaming must be Disabled, ExplicitNodes, or SupportedDomains";
+			return false;
+		}
+		settings.textureStreaming = *streaming;
 		if (root.contains("projectRenderPasses"))
 		{
 			const auto& passes = root.at("projectRenderPasses");
@@ -324,6 +331,7 @@ nlohmann::json VansProjectSettingsJsonCodec::EncodeRenderSettings(
 	root["transparency"] = {{"enabled", settings.transparencySettings.enabled},
 		{"captureBudgetMiB", settings.transparencySettings.captureBudgetMiB}};
 	root["projectRenderPasses"] = nlohmann::json::array();
+	root["textureStreaming"] = TextureStreamingModeName(settings.textureStreaming);
 	for (const auto& guid : settings.projectRenderPasses)
 		root["projectRenderPasses"].push_back({ { "guid", guid.ToString() } });
 	root["upscaler"] = {

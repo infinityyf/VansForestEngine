@@ -17,7 +17,7 @@ struct SceneFileFingerprint
 {
     std::uintmax_t size = 0;
     std::uint64_t contentHash = 0;
-    std::filesystem::file_time_type writeTime{};
+    std::int64_t writeTime = 0;
     bool valid = false;
 
     bool operator==(const SceneFileFingerprint& other) const;
@@ -107,6 +107,8 @@ private:
     friend class VansReplaceSceneRootCommand;
     friend class VansApplyPrefabCommand;
 
+    std::unique_ptr<VansSceneDocument> ForkForEdit() const;
+    void AdoptEditedState(VansSceneDocument& candidate) noexcept;
     void RestoreAuthoringRoot(VansSerializedValue root, SceneStateId state);
     bool RebuildResolvedViewFromAuthoring(VansSerializedValue authoringRoot, std::string& error,
         std::shared_ptr<const VansSerializedValue> propertyView = {});

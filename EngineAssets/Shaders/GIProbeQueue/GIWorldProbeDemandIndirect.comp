@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "GIWorldProbeDemandReceivers.glsl"
+#include "GIWorldProbeDemandList.glsl"
+
+layout(local_size_x=1) in;
+
+void main()
+{
+    uvec2 size=uvec2(textureSize(currentPosition,0));
+    uint count=GI_DemandGridCount(GI_DemandUniformGrid(size))+
+        GI_DemandGridCount(GI_DemandPrepareGrid(size))+GI_DemandGridCount(GI_DemandCentreGrid(size))+
+        worldProbeDemandList.count;
+    uint groups=max((count+GI_DEMAND_RESOLVE_GROUP_SIZE-1u)/GI_DEMAND_RESOLVE_GROUP_SIZE,1u);
+    // Vulkan guarantees at least 65535 dispatch groups in each dimension.
+    uint width=min(groups,65535u);
+    worldProbeDemandList.groupCountX=width;
+    worldProbeDemandList.groupCountY=(groups+width-1u)/width;
+    worldProbeDemandList.groupCountZ=1u;
+}

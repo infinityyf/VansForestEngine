@@ -46,6 +46,7 @@ namespace VansGraphics
             std::array<VkImage,2> noiseImages{};
 		};
 		SamplingResources GetSamplingResources(std::uint32_t slot);
+		VansVolumetricCloudRuntimeParamsGPU BuildRuntimeParameters() const;
 		struct ViewResourceImages
 		{
 			VkImage radiance = VK_NULL_HANDLE;

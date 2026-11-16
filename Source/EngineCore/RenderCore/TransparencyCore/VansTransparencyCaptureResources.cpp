@@ -280,7 +280,7 @@ namespace VansGraphics
     }
     std::optional<VansTransparencyMeasuredWindowParamsGPU> VansTransparencyCaptureResources::GetMeasuredWindowParameters(
         const VansTransparencyCaptureWindow& region, std::uint32_t maxGroupsX, std::uint32_t maxGroupsY,
-        bool checkFullWindowBudget) const
+        bool checkFullWindowBudget, bool packMeasuredRecords) const
     {
         const auto frame = GetParameters(VANS_TRANSPARENCY_MODE_CAPTURE);
         const auto measurement = GetMeasurementParameters();
@@ -288,6 +288,17 @@ namespace VansGraphics
             !region.width || !region.height || region.x >= frame->width || region.y >= frame->height ||
             region.width > frame->width - region.x || region.height > frame->height - region.y || !maxGroupsX || !maxGroupsY)
             return std::nullopt;
+        if (packMeasuredRecords)
+        {
+            constexpr auto tile = VANS_TRANSPARENCY_TILE_SIZE;
+            if (!checkFullWindowBudget || m_State->request.depthPeeling ||
+                (frame->suffixEntryCount && !m_State->request.residentQueries) ||
+                region.x % tile || region.y % tile ||
+                (region.width % tile && region.x + region.width != frame->width) ||
+                (region.height % tile && region.y + region.height != frame->height) ||
+                m_State->layout.rainParametersOffsetWords >= VANS_TRANSPARENCY_PACKED_RESOLVE_BIT)
+                return std::nullopt;
+        }
         return VansTransparencyMeasuredWindowParamsGPU{
             region.x, region.y, region.width, region.height,
             frame->tileColumns, frame->tileCount, frame->activeTileCapacity, frame->activeTileListOffset,
@@ -296,7 +307,10 @@ namespace VansGraphics
             m_Measurement->layout.indirectOffset, maxGroupsX, maxGroupsY, VANS_TRANSPARENCY_WINDOW_PREPARE,
             checkFullWindowBudget ? m_Measurement->layout.admissionOffset : 0u,
             measurement->queryPayloadOffsetWords, measurement->metadataStatsOffset, frame->protectedRecordCapacity,
-            frame->queryPayloadCapacity, m_Measurement->identity[3], frame->width, frame->height};
+            frame->queryPayloadCapacity, m_Measurement->identity[3], frame->width, frame->height,
+            packMeasuredRecords ? frame->frontKeyCapacity + frame->protectedRecordCapacity : 0u,
+            packMeasuredRecords ? static_cast<std::uint32_t>(m_State->layout.rainParametersOffsetWords) : 0u,
+            frame->mediaPrefixOffsetWords != 0u ? 1u : 0u, frame->suffixEntryCount != 0u ? 1u : 0u};
     }
 
     std::uint32_t VansTransparencyCaptureResources::GetFrameSlotCount() const
@@ -382,7 +396,7 @@ namespace VansGraphics
         }
         return plan;
     }
-    bool VansTransparencyCaptureResources::RecordClear(std::uint32_t frameSlot, VansVKCommandBuffer& command)
+    bool VansTransparencyCaptureResources::RecordClear(std::uint32_t frameSlot, VansVKCommandBuffer& command, bool packMeasuredRecords)
     {
         if (!m_State || frameSlot >= m_State->request.frameSlotCount) return false;
         if (m_State->layout.workspaceBytes == 0) return true;
@@ -393,7 +407,8 @@ namespace VansGraphics
             const auto& buffer = m_State->workspace[role];
             VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
             barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            barrier.dstAccessMask = role == static_cast<std::size_t>(VansTransparencyCaptureBuffer::Records)
+            barrier.dstAccessMask = (role == static_cast<std::size_t>(VansTransparencyCaptureBuffer::Records) ||
+                (packMeasuredRecords && role == static_cast<std::size_t>(VansTransparencyCaptureBuffer::Keys)))
                 ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
             barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             barrier.buffer = buffer.GetNativeBuffer(); barrier.size = buffer.GetBufferSize();
@@ -414,19 +429,25 @@ namespace VansGraphics
                 const auto tableBytes = (m_State->layout.tileCount + m_State->request.activeTileCapacity) * sizeof(std::uint32_t);
                 vkCmdFillBuffer(command.GetVKCommandBuffer(), buffer.GetNativeBuffer(), 0, headerBytes, 0u);
                 vkCmdFillBuffer(command.GetVKCommandBuffer(), buffer.GetNativeBuffer(), headerBytes, tableBytes, VANS_TRANSPARENCY_EMPTY_KEY);
-                vkCmdFillBuffer(command.GetVKCommandBuffer(), buffer.GetNativeBuffer(), headerBytes + tableBytes,
-                    m_State->layout.captureMetadataBytes - headerBytes - tableBytes, 0u);
+                const auto clearBytes = packMeasuredRecords ? VANS_TRANSPARENCY_METADATA_STATS_WORDS * sizeof(std::uint32_t) :
+                    m_State->layout.captureMetadataBytes - headerBytes - tableBytes;
+                vkCmdFillBuffer(command.GetVKCommandBuffer(), buffer.GetNativeBuffer(), headerBytes + tableBytes, clearBytes, 0u);
                 if(!m_State->request.queries.rainKernelSources)
                     vkCmdFillBuffer(command.GetVKCommandBuffer(),buffer.GetNativeBuffer(),
                         m_State->layout.rainParametersOffsetWords*4u,VANS_TRANSPARENCY_RAIN_PARAMETERS_WORDS*4u,0u);
             }
-            else vkCmdFillBuffer(command.GetVKCommandBuffer(), buffer.GetNativeBuffer(), 0,
-                m_State->layout.frontKeyBytes+m_State->layout.protectedKeyBytes, VANS_TRANSPARENCY_EMPTY_KEY);
+            else
+            {
+                if (packMeasuredRecords) continue;
+                vkCmdFillBuffer(command.GetVKCommandBuffer(), buffer.GetNativeBuffer(), 0,
+                    m_State->layout.frontKeyBytes+m_State->layout.protectedKeyBytes, VANS_TRANSPARENCY_EMPTY_KEY);
+            }
             barriers[role].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             barriers[role].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         }
         vkCmdPipelineBarrier(command.GetVKCommandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            0, 0, nullptr, static_cast<std::uint32_t>(VansTransparencyCaptureBuffer::Records), barriers.data(), 0, nullptr);
+            0, 0, nullptr, packMeasuredRecords ? 1u : static_cast<std::uint32_t>(VansTransparencyCaptureBuffer::Records),
+            barriers.data(), 0, nullptr);
         return true;
     }
 
@@ -515,14 +536,26 @@ namespace VansGraphics
         return parameters && RecordParameterValues(frameSlot,*parameters,command);
     }
     bool VansTransparencyCaptureResources::RecordHairLightingParameters(std::uint32_t frameSlot,
-        const VansTransparencyCaptureWindow& region,VansVKCommandBuffer& command)
+        const VansTransparencyCaptureWindow& region,VansVKCommandBuffer& command,bool preservePackedLayout)
     {
         auto parameters=GetParameters(VANS_TRANSPARENCY_MODE_MARK);
         if (!parameters || !parameters->mediaPrefixOffsetWords || !region.width || !region.height ||
             std::uint64_t(region.x)+region.width>parameters->width || std::uint64_t(region.y)+region.height>parameters->height) return false;
         parameters->mode=VANS_TRANSPARENCY_MODE_HAIR_MEDIA;
         parameters->mediaQueryX=region.x;parameters->mediaQueryY=region.y;parameters->mediaQueryWidth=region.width;
+        if (preservePackedLayout)
+        {
+            // GPU 已发布本帧页、记录与介质地址。只更新发丝阶段的模式和绘制范围。
+            return RecordParameterValues(frameSlot, *parameters, command, offsetof(VansTransparencyCaptureParamsGPU, mode), sizeof(parameters->mode)) &&
+                RecordParameterValues(frameSlot, *parameters, command, offsetof(VansTransparencyCaptureParamsGPU, mediaQueryX), 3u * sizeof(std::uint32_t));
+        }
         return RecordParameterValues(frameSlot,*parameters,command);
+    }
+    bool VansTransparencyCaptureResources::RestorePackedCaptureMode(std::uint32_t frameSlot, VansVKCommandBuffer& command)
+    {
+        const auto parameters = GetParameters(VANS_TRANSPARENCY_MODE_CAPTURE);
+        return parameters && RecordParameterValues(frameSlot, *parameters, command,
+            offsetof(VansTransparencyCaptureParamsGPU, mode), sizeof(parameters->mode));
     }
     bool VansTransparencyCaptureResources::RecordBeginMediaQueries(std::uint32_t frameSlot,VansVKCommandBuffer& command)
     {
@@ -757,18 +790,20 @@ namespace VansGraphics
         return true;
     }
     bool VansTransparencyCaptureResources::RecordParameterValues(std::uint32_t frameSlot,
-        const VansTransparencyCaptureParamsGPU& parameters,VansVKCommandBuffer& command)
+        const VansTransparencyCaptureParamsGPU& parameters,VansVKCommandBuffer& command,std::size_t offset,std::size_t bytes)
     {
         const auto* buffer=GetBuffer(frameSlot,VansTransparencyCaptureBuffer::Metadata);
-        if (!buffer || !command.GetVKCommandBuffer()) return false;
+        if (!buffer || !command.GetVKCommandBuffer() || !bytes || offset % 4u || bytes % 4u ||
+            offset > sizeof(parameters) || bytes > sizeof(parameters) - offset) return false;
         VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.buffer = buffer->GetNativeBuffer(); barrier.size = sizeof(parameters);
+        barrier.buffer = buffer->GetNativeBuffer(); barrier.offset = offset; barrier.size = bytes;
         vkCmdPipelineBarrier(command.GetVKCommandBuffer(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 0, nullptr, 1, &barrier, 0, nullptr);
-        vkCmdUpdateBuffer(command.GetVKCommandBuffer(), buffer->GetNativeBuffer(), 0, sizeof(parameters), &parameters);
+        vkCmdUpdateBuffer(command.GetVKCommandBuffer(), buffer->GetNativeBuffer(), offset, bytes,
+            reinterpret_cast<const unsigned char*>(&parameters) + offset);
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(command.GetVKCommandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT,

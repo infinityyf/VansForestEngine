@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <memory>
 
 namespace VansEngine
 {
@@ -9,6 +10,7 @@ namespace VansEngine
 
 namespace Vans
 {
+	class VansAsyncIO;
 	enum class VansRuntimeServiceState
 	{
 		Stopped,
@@ -41,9 +43,11 @@ namespace Vans
 		bool HasActiveResources() const;
 		bool IsAudioAvailable() const { return m_AudioAvailable; }
 		bool IsSimulationRunning() const;
+		const std::shared_ptr<VansAsyncIO>& ContentIO() const { return m_ContentIO; }
 
 	private:
 		VansRuntimeServiceState m_State = VansRuntimeServiceState::Stopped;
+		std::shared_ptr<VansAsyncIO> m_ContentIO;
 		bool m_JobSystemStarted = false;
 		bool m_PhysicsInitializationAttempted = false;
 		bool m_PhysicsInitialized = false;

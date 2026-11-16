@@ -180,7 +180,6 @@ class VansScriptLodGroupComponent : public VansScriptComponent
 {
 public:
 	std::vector<VansGraphics::VansRenderNode*> m_RenderNodes;
-	std::vector<std::vector<VansGraphics::VansMesh*>> m_LevelMeshes;
 	std::vector<float> m_LevelErrors;
 	std::vector<float> m_LevelScreenHeights;
 	std::string m_SelectionMode = "autoScreenError";

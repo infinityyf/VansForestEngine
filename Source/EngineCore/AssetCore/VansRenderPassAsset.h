@@ -11,6 +11,7 @@
 namespace Vans
 {
 inline constexpr std::uint32_t VansProjectRenderTextureSlotCount = 16;
+inline constexpr std::uint32_t VansProjectRenderPassSampledTextureLimit = 16;
 enum class VansRenderPassSource { Scene, ProjectInstances };
 enum class VansRenderTargetLifetime { FrameLocal, Persistent };
 enum class VansRenderTargetLoad { Clear, Load, CopyPrevious };

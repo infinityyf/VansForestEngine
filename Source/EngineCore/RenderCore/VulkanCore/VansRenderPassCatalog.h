@@ -29,6 +29,7 @@ namespace VansGraphics
 		constexpr const char* SurfaceWeatherRipple = "Surface Weather Ripple";
 		constexpr const char* SkyMotionVector = "Sky Motion Vector";
 		constexpr const char* GBuffer = "GBuffer";
+		constexpr const char* TerrainRvtFeedback = "Terrain RVT Feedback";
 		constexpr const char* WaterWaveCompute = "Water Wave Compute";
 		constexpr const char* WaterGBuffer = "Water GBuffer";
 		constexpr const char* WaterSceneColorPyramidPrepare = "Water SceneColor Pyramid Prepare";
@@ -70,7 +71,6 @@ namespace VansGraphics
 		constexpr const char* TemporalUpscale = "Temporal Upscale";
 		constexpr const char* DisplayPostProcess = "Display PostProcess";
 		constexpr const char* RuntimeUI = "Runtime UI";
-		constexpr const char* ReflectionProbeBakeQueue = "Reflection Probe Bake Queue";
 	}
 
 	class VansRenderPassCatalog

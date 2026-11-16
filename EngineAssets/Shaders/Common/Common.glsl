@@ -41,7 +41,8 @@
 #define ESM_C 80.0
 
 // Cascade Shadow Map constants
-#define CASCADE_COUNT 4
+#include "../Lights/LightCapacity.h"
+#define CASCADE_COUNT LIGHT_CASCADE_COUNT
 #define CASCADE_BLEND_BAND 0.15
 #define FOG_CASCADE_INDEX 1
 #define RAYTRACING_CASCADE_INDEX 1
@@ -477,7 +478,7 @@ vec3 HiZ_ProjectToScreen(mat4 viewMat, mat4 projMat, vec3 ws)
 //
 // 必须 POINT SAMPLE：HZB sampler 默认是 LINEAR，textureLod 会破坏 min-depth 语义。
 // ============================================================================
-HiZTraceResult TraceHiZ_UV_Bounded(
+HiZTraceResult TraceHiZ_UV_BoundedTraversal(
     sampler2D hiz,
     mat4 lastView,
     mat4 lastProj,
@@ -487,7 +488,11 @@ HiZTraceResult TraceHiZ_UV_Bounded(
     float traceStride,           // 从已偏移原点跳过的 mip0 像素数
     float thicknessThreshold,    // 米，命中点前后允许的深度误差
     int iterationBudget,
-    float cellBoundaryAdvance     // mip0 像素；仅为跨过浮点 cell 边界
+    float cellBoundaryAdvance,    // mip0 像素；仅为跨过浮点 cell 边界
+    int maximumMip,
+    bool physicalMipFootprints,
+    bool allowContinuousDepthCrossing,
+    sampler2D crossingNormals
 ) {
     dirWS = normalize(dirWS);
 
@@ -549,7 +554,8 @@ HiZTraceResult TraceHiZ_UV_Bounded(
     int maxMip = findMSB(min(size0.x, size0.y));
     // SSR 在平面低角度反射时，过粗的 mip 会把一大片屏幕区域压成同一个 min-depth，
     // 容易沿扫描方向形成稳定的横向断层。限制最高 mip，牺牲少量性能换取更连续的命中。
-    maxMip = min(maxMip, 5);
+    maxMip = min(maxMip, max(maximumMip,0));
+    if(physicalMipFootprints)maxMip=min(maxMip,max(textureQueryLevels(hiz)-1,0));
 
     float maxPixelExtent = max(abs(rayUV.x) * float(size0.x), abs(rayUV.y) * float(size0.y));
     if (maxPixelExtent < 1.0)
@@ -565,6 +571,8 @@ HiZTraceResult TraceHiZ_UV_Bounded(
     // cell 前进量由消费者明确指定，不能把宽度误差当作真实空隙。
     float tEpsilon = cellBoundaryAdvance / maxPixelExtent;
 
+    vec2 baseExtent = vec2(size0);
+    vec2 basePixelSize = vec2(1.0) / baseExtent;
     int mipLevel = 0;
     const int kMaxIterations = 512;
     int iterationLimit = clamp(iterationBudget, 1, kMaxIterations);
@@ -583,8 +591,24 @@ HiZTraceResult TraceHiZ_UV_Bounded(
         // them from the already queried base extent removes a dynamic
         // textureSize operation from every traversal iteration.
         ivec2 mipSize = max(size0 >> mipLevel, ivec2(1));
-        vec2  cellSize = 1.0 / vec2(mipSize);
-        ivec2 cellIdx  = clamp(ivec2(uv * vec2(mipSize)), ivec2(0), mipSize - 1);
+        vec2 cellSize;ivec2 cellIdx;
+        if(physicalMipFootprints)
+        {
+            // 2x2 min 的覆盖始终是 mip0 的 2^level 像素块，不能用 NPOT mip 尺寸均分 UV。
+            float scale = float(1 << mipLevel);
+            cellSize = basePixelSize * scale;
+            // UV is nonnegative. Shift the integer mip-zero address to find
+            // its containing power-of-two footprint without a float divide.
+            cellIdx = ivec2(uv * baseExtent) >> mipLevel;
+            // 奇数边留下的尾行/列没有高 mip 数据，下降到实际存有该像素的层。
+            if(mipLevel>0 && any(greaterThanEqual(cellIdx,mipSize))){--mipLevel;continue;}
+            cellIdx=clamp(cellIdx,ivec2(0),mipSize-1);
+        }
+        else
+        {
+            cellSize=1.0/vec2(mipSize);
+            cellIdx=clamp(ivec2(uv*vec2(mipSize)),ivec2(0),mipSize-1);
+        }
 
         // POINT SAMPLE — 必须用 texelFetch，绕过 LINEAR sampler
         float sceneMinZ = texelFetch(hiz, cellIdx, mipLevel).r;
@@ -631,6 +655,24 @@ HiZTraceResult TraceHiZ_UV_Bounded(
                         if (hitUV.x >= 0.0 && hitUV.x <= 1.0 && hitUV.y >= 0.0 && hitUV.y <= 1.0)
                             return HiZTraceResult(true, hitUV, sceneMinZ);
                     }
+                    // 倾斜表面的量化深度可能在相邻 texel 间跨过射线。
+                    // 仅当两侧的深度和法线连续时，接受贴近前表面的边界交点。
+                    if (allowContinuousDepthCrossing && tHit < t - tEpsilon &&
+                        zNear >= sceneMinZ && zNear - sceneMinZ < 0.08)
+                    {
+                        float beforeT = max(t - 2.0 * tEpsilon, 0.0);
+                        ivec2 beforeCell = clamp(ivec2((uv0 + rayUV * beforeT) * baseExtent), ivec2(0), size0 - 1);
+                        float beforeDepth = texelFetch(hiz, beforeCell, 0).r;
+                        if (any(notEqual(beforeCell, cellIdx)) &&
+                            abs(beforeDepth - sceneMinZ) < 0.15 &&
+                            1.0 / max(invZ0 + invZDelta * beforeT, 1e-8) <= beforeDepth)
+                        {
+                            vec3 beforeNormal = texelFetch(crossingNormals, beforeCell, 0).xyz;
+                            vec3 hitNormal = texelFetch(crossingNormals, cellIdx, 0).xyz;
+                            if (dot(beforeNormal, hitNormal) > 0.96 && dot(hitNormal, dirWS) < 0.0)
+                                return HiZTraceResult(true, uv, sceneMinZ);
+                        }
+                    }
                 }
 
                 // 当前像素内没有有效前向交点，跳过该 cell。
@@ -647,6 +689,23 @@ HiZTraceResult TraceHiZ_UV_Bounded(
     }
 
     return HiZTraceResult(false, vec2(0.0), 0.0);
+}
+
+// 现有消费者保留最高五级及原单元语义；新 GI 显式选择物理 footprint，不改变其他路径。
+HiZTraceResult TraceHiZ_UV_Bounded(
+    sampler2D hiz,mat4 view,mat4 projection,vec3 start,vec3 direction,float reach,
+    float stride,float thickness,int iterations,float boundaryAdvance)
+{
+    return TraceHiZ_UV_BoundedTraversal(hiz,view,projection,start,direction,reach,
+        stride,thickness,iterations,boundaryAdvance,5,false,false,hiz);
+}
+
+HiZTraceResult TraceHiZ_UV_BoundedHierarchy(
+    sampler2D hiz,mat4 view,mat4 projection,vec3 start,vec3 direction,float reach,
+    float stride,float thickness,int iterations,float boundaryAdvance,int maximumMip)
+{
+    return TraceHiZ_UV_BoundedTraversal(hiz,view,projection,start,direction,reach,
+        stride,thickness,iterations,boundaryAdvance,maximumMip,true,false,hiz);
 }
 
 // Compatibility entry point for SSR/SSGI/Water. Punctual contact shadows use

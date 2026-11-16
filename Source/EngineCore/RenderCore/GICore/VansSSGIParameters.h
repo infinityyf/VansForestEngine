@@ -26,8 +26,9 @@ namespace VansGraphics
         std::array<VansSSGIRegionParameters, kGIMaximumRegionCount> regions{};
         // x 为 Deferred 直接显示探针辐照度，y 为诊断曝光。
         glm::vec4 deferredProbeDebug;
+        glm::vec4 directionalReconstruction; // x：无屏幕锚点时直接读取 E/π；其余为 std140 保留位。
     };
-    static_assert(sizeof(VansSSGIParameters) == 48 + 64 * kGIMaximumRegionCount, "SSGI parameter layout must match GLSL");
+    static_assert(sizeof(VansSSGIParameters) == 64 + 64 * kGIMaximumRegionCount, "SSGI parameter layout must match GLSL");
 
     VansSSGIParameters BuildSSGIParameters(const VansGISettings& gi, uint32_t renderWidth, uint32_t renderHeight);
 

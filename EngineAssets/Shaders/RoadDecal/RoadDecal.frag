@@ -5,11 +5,12 @@
 #include "../Common/ModelData.glsl"
 #include "../Common/VansDrawSubmission.glsl"
 #include "../BRDF/BRDFData.glsl"
-#include "../Decal/DecalResponse.glsl"
 #include "../Decal/DecalReceiverFilter.glsl"
-#include "../Weather/SurfaceWeather.glsl"
 
 layout(set=0,binding=50) uniform sampler2D globalPBRTextures[];
+#include "../Decal/PcgProjectedDecal.glsl"
+#include "../Decal/PcgRoadDecalWeather.glsl"
+
 layout(set=1,binding=0) uniform sampler2D gBuffer2Sampler;
 layout(set=1,binding=1) uniform sampler2D gBuffer1Sampler;
 layout(location=0) flat in vec4 roadOriginDepth;
@@ -36,55 +37,18 @@ void main()
     vec3 response=DecalReceiverResponse(receiverID);
     if (all(equal(response,vec3(0.0)))) discard;
 
-    // 代理仅限定光栅范围。沿世界 -Y 投影时，地表 XZ 决定原道路的重心坐标。
-    // PCG 代理顶点已经在世界空间，节点保持单位变换。
-    vec3 local=surface.xyz-roadOriginDepth.xyz;
-    float determinantXZ=roadEdge1.x*roadEdge2.z-roadEdge1.z*roadEdge2.x;
-    if (abs(determinantXZ)<1e-8) discard;
-    vec2 bary=vec2(local.x*roadEdge2.z-local.z*roadEdge2.x,
-        roadEdge1.x*local.z-roadEdge1.z*local.x)/determinantXZ;
-    if (any(lessThan(bary,vec2(0.0))) || bary.x+bary.y>1.0) discard;
-    float below=bary.x*roadEdge1.y+bary.y*roadEdge2.y-local.y;
-    if (below<0.0 || below>roadOriginDepth.w) discard;
-    vec2 duv1=roadUV01.zw-roadUV01.xy,duv2=roadUV2-roadUV01.xy;
-    vec2 uv=roadUV01.xy+bary.x*duv1+bary.y*duv2;
+    VansPcgDecalTriangle triangle = VansPcgDecalTriangle(roadOriginDepth, roadEdge1, roadEdge2, roadUV01, roadUV2);
+    VansPcgDecalProjection projected;
+    if (!VansProjectPcgDecal(triangle, surface.xyz, dpdx, dpdy, projected)) discard;
 
-    // 从地表导数解析计算道路 UV 梯度，避免棱柱边缘的代理 UV 导数。
-    vec2 dbdx=vec2(dpdx.x*roadEdge2.z-dpdx.z*roadEdge2.x,
-        roadEdge1.x*dpdx.z-roadEdge1.z*dpdx.x)/determinantXZ;
-    vec2 dbdy=vec2(dpdy.x*roadEdge2.z-dpdy.z*roadEdge2.x,
-        roadEdge1.x*dpdy.z-roadEdge1.z*dpdy.x)/determinantXZ;
-    vec2 uvDx=dbdx.x*duv1+dbdx.y*duv2;
-    vec2 uvDy=dbdy.x*duv1+dbdy.y*duv2;
-    int materialIndex=int(drawData.materialIndex);
-    MaterialPayload material=materialDataBuffer.materials[materialIndex];
-    vec3 albedo=material.albedo.rgb*textureGrad(globalPBRTextures[nonuniformEXT(materialIndex*5)],uv,uvDx,uvDy).rgb;
-    vec3 sampledNormal=textureGrad(globalPBRTextures[nonuniformEXT(materialIndex*5+1)],uv,uvDx,uvDy).xyz*2.0-1.0;
-    float roughness=material.roughness*textureGrad(globalPBRTextures[nonuniformEXT(materialIndex*5+3)],uv,uvDx,uvDy).r;
-
-    // 道路 UV 的 U/V 朝向来自原三角形；法线基贴合实际接收地表。
-    float determinantUV=duv1.x*duv2.y-duv1.y*duv2.x;
-    if (abs(determinantUV)<1e-8) discard;
-    vec3 directionU=(roadEdge1*duv2.y-roadEdge2*duv1.y)/determinantUV;
-    vec3 directionV=(roadEdge2*duv1.x-roadEdge1*duv2.x)/determinantUV;
-    // 使用位置导数重建接收面的宏观法线。Terrain GBuffer 可能已包含
-    // 涟漪，若作为道路 TBN 再应用一次会导致法线重复叠加。
-    vec3 geometricNormal=DecalSafeNormal(cross(dpdy,dpdx),vec3(0,1,0));
-    if (geometricNormal.y<0.0) geometricNormal=-geometricNormal;
-    vec3 tangent=DecalSafeNormal(directionU-geometricNormal*dot(directionU,geometricNormal),vec3(1,0,0));
-    vec3 bitangent=cross(geometricNormal,tangent);
-    if (dot(bitangent,directionV)<0.0) bitangent=-bitangent;
-    mat3 tangentFrame=mat3(tangent,bitangent,geometricNormal);
-    vec3 normalWS=DecalSafeNormal(tangentFrame*sampledNormal,geometricNormal);
-    float puddleAmount=0.0;
-    SurfaceWeatherApplyGround(albedo,roughness,normalWS,geometricNormal,
-        tangentFrame,surface.xz,
-        SurfaceWeatherWetFilmBit|SurfaceWeatherPuddleBit|SurfaceWeatherRippleBit,
-        puddleAmount);
-    // V 是道路里程，可超过 1；只在道路左右边缘衰减。
-    float edge=smoothstep(0.0,0.06,uv.x)*(1.0-smoothstep(0.94,1.0,uv.x));
-    vec3 coverage=vec3(edge)*response;
-    outDecalColor=vec4(clamp(albedo,0.0,1.0),coverage.x);
-    outDecalNormal=vec4(normalWS,coverage.y);
-    outDecalRoughness=vec4(clamp(roughness,0.045,1.0),0.0,0.0,coverage.z);
+    MaterialPayload material = materialDataBuffer.materials[drawData.materialIndex];
+    VansPcgRoadDecalInputs sampled;
+    if (!VansSamplePcgRoadDecal(triangle, projected, drawData.materialIndex,
+        material.albedo.rgb, material.roughness, sampled)) discard;
+    // Use the geometric normal so the existing Terrain ripple is not applied twice.
+    VansPcgDecalModifier modifier = VansShadePcgRoadDecal(sampled,
+        VansPcgDecalGeometricNormal(dpdx, dpdy), surface.xz, response);
+    outDecalColor = modifier.color;
+    outDecalNormal = modifier.normal;
+    outDecalRoughness = modifier.roughness;
 }

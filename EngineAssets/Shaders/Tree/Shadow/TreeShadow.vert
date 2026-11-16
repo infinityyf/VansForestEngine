@@ -36,7 +36,7 @@ layout(push_constant) uniform TreeShadowPC
     float windFullDistance;
     float windExitDistance;
     float windWarmupSeconds;
-    uint padding0;
+    float alphaFootprintScale;
     uint padding1;
     uint padding2;
     vec4 windDirectionSpeed;

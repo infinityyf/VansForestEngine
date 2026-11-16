@@ -1,0 +1,128 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "../Common/CameraData.glsl"
+#include "../Atmosphere/AtmosphereCommon.glsl"
+#include "../Common/CloudParameters.glsl"
+#include "../Common/CubemapDirection.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2DArray skyRadiance;
+layout(set = 1, binding = 3) uniform sampler3D cloudMainNoise;
+layout(set = 1, binding = 4) uniform sampler3D cloudDetailNoise;
+layout(push_constant) uniform CaptureParameters { vec4 groundRadianceLimit; } capture;
+
+#include "../Common/CloudCommon.glsl"
+#include "../Common/CloudLightingHP.glsl"
+
+// 从固定参考点积分大气和云，使用捕获快照的坐标。
+bool IntegrateSkyInterval(vec3 origin, vec3 direction, float begin, float end,
+    int steps, bool hasCloud, CloudLightingEnv lighting,
+    inout vec3 radiance, inout vec3 opticalDepth)
+{
+    float stepLength = max(end - begin, 0.0) / float(steps);
+    if (stepLength <= 0.0) return false;
+    float cloudOpticalDepth = 0.0;
+    for (int i = 0; i < steps; ++i)
+    {
+        vec3 position = origin + direction * (begin + (float(i) + 0.5) * stepLength);
+        AtmosphereMedium atmosphere = EvaluateAtmosphereMedium(AtmosphereAltitude(position));
+        vec3 source;
+        vec3 extinction = atmosphere.extinction;
+        if (hasCloud)
+        {
+            vec3 cloudPosition = position - uAtmosphereFrame.planetCenterRelativeToCameraMeters.xyz;
+            CloudSampleProps cloud = EvaluateCloudSampleProps(cloudPosition);
+            float sunOpticalDepth;
+            vec3 cloudSource = EvaluateHPCloudSourceRadiance(
+                cloudPosition, stepLength, lighting, cloud, sunOpticalDepth);
+            source = EvaluateAtmosphereScatteringSourceWithPrimaryCloudTransmittance(
+                position, direction, atmosphere, vec3(exp(-min(sunOpticalDepth, 80.0))));
+            source += cloudSource * cloud.sigmaTView;
+            extinction += vec3(cloud.sigmaTView);
+            cloudOpticalDepth += cloud.sigmaTView * stepLength;
+        }
+        else
+            source = EvaluateAtmosphereClearSkyScatteringSource(position, direction, atmosphere);
+        radiance += exp(-min(opticalDepth, vec3(80.0))) *
+            AtmosphereIntegratedSegmentSource(source, extinction, stepLength);
+        opticalDepth += extinction * stepLength;
+        if (cloudOpticalDepth > 4.605170186)
+        {
+            // 与可见云一致：被提前终止的不透明云段必须闭合 HDR 天空透射。
+            opticalDepth += vec3(max(13.815510558 - cloudOpticalDepth, 0.0));
+            return true;
+        }
+    }
+    return false;
+}
+
+vec3 CaptureSky(vec3 origin, vec3 direction)
+{
+    vec3 cloudOrigin = origin - uAtmosphereFrame.planetCenterRelativeToCameraMeters.xyz;
+    CloudShellResult shell = IntersectCloudShell(cloudOrigin, direction,
+        uCloud.planetBottomRadius, uCloud.cloudMinHeight, uCloud.cloudMaxHeight);
+    if (!shell.hit || uCloud.density <= 1e-7)
+        return IntegrateAtmosphereSkyRadianceAtPosition(origin, direction, 32u);
+
+    float atmosphereEntry, atmosphereExit;
+    if (!AtmosphereRaySphere(origin, direction,
+        uAtmosphereFrame.planetCenterRelativeToCameraMeters.xyz,
+        AtmosphereTopRadius(), atmosphereEntry, atmosphereExit)) return vec3(0.0);
+    float groundDistance;
+    bool hitsGround = AtmosphereRayHitsGround(origin, direction, groundDistance);
+    float end = hitsGround ? min(atmosphereExit, groundDistance) : atmosphereExit;
+    float cloudStart = clamp(shell.tStart, atmosphereEntry, end);
+    float cloudEnd = clamp(shell.tEnd, cloudStart, end);
+    if (cloudEnd <= cloudStart)
+        return IntegrateAtmosphereSkyRadianceAtPosition(origin, direction, 32u);
+
+    vec3 radiance = vec3(0.0), opticalDepth = vec3(0.0);
+    CloudLightingEnv lighting = EvaluateCloudLightingEnv(direction);
+    IntegrateSkyInterval(origin, direction, atmosphereEntry, cloudStart,
+        16, false, lighting, radiance, opticalDepth);
+    int cloudSteps = clamp(int(ceil((cloudEnd - cloudStart) / 120.0)), 32, 64);
+    bool opaque = IntegrateSkyInterval(origin, direction, cloudStart, cloudEnd,
+        cloudSteps, true, lighting, radiance, opticalDepth);
+    if (opaque) return max(radiance, vec3(0.0));
+    IntegrateSkyInterval(origin, direction, cloudEnd, end,
+        16, false, lighting, radiance, opticalDepth);
+
+    if (hitsGround && uAtmosphere.atmosphereFeatureFlags.x != 0u)
+    {
+        vec3 ground = origin + direction * groundDistance;
+        vec3 normal = normalize(ground - uAtmosphereFrame.planetCenterRelativeToCameraMeters.xyz);
+        vec3 groundIrradiance = vec3(0.0);
+        for (uint bodyIndex = 0u; bodyIndex < 2u; ++bodyIndex)
+        {
+            AtmosphereCelestialBody body = uAtmosphereFrame.atmosphereCelestialBodies[bodyIndex];
+            if (body.directionAndValidity.w <= 0.5) continue;
+            vec3 light = normalize(body.directionAndValidity.xyz);
+            groundIrradiance += body.topOfAtmosphereIrradiance.rgb *
+                SampleAtmosphereTransmittance(ground, light) * max(dot(normal, light), 0.0);
+        }
+        radiance += exp(-min(opticalDepth, vec3(80.0))) *
+            uAtmosphere.ozoneHalfWidthAndGroundAlbedo.yzw * groundIrradiance / ATM_PI;
+    }
+    // 太阳和月亮的直接高光由灯光计算，环境积分保留大气散射与云。
+    return max(radiance, vec3(0.0));
+}
+
+void main()
+{
+    ivec3 pixel = ivec3(gl_GlobalInvocationID);
+    ivec3 extent = imageSize(skyRadiance);
+    if (any(greaterThanEqual(pixel, extent))) return;
+    vec3 direction = CubemapDirectionFromPixel(pixel.xy, uint(pixel.z), uint(extent.x));
+    vec3 radiance = CaptureSky(vec3(0.0), direction);
+    float groundDistance;
+    if (AtmosphereRayHitsGround(vec3(0.0), direction, groundDistance))
+    {
+        vec3 radial = -uAtmosphereFrame.planetCenterRelativeToCameraMeters.xyz;
+        float horizon = -acos(clamp(AtmosphereBottomRadius() / length(radial), 0.0, 1.0));
+        float elevation = asin(clamp(dot(normalize(radial), direction), -1.0, 1.0));
+        float blend = smoothstep(radians(2.0), radians(18.0), horizon - elevation);
+        radiance = mix(radiance, min(radiance, capture.groundRadianceLimit.rgb), blend);
+    }
+    imageStore(skyRadiance, pixel, vec4(clamp(radiance, vec3(0.0), vec3(65504.0)), 1.0));
+}

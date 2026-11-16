@@ -34,13 +34,37 @@ private:
     SceneEditResult propertyPreview;
     SceneStateId authoringBeforeState = 0, authoringAfterState = 0;
     bool usesPrefabHistory = false;
+    VansSceneEditPreparer prepare;
+    void CapturePrefabHistory(const SceneDocumentSnapshot& before, const SceneDocumentSnapshot& after,
+        const SceneEditResult& result);
 protected:
     bool managesPrefabHistory = false;
+    bool StagesRuntimeStructure() const { return static_cast<bool>(prepare); }
 private:
     virtual SceneEditResult Execute(VansSceneDocument& document) = 0;
     virtual SceneEditResult Undo(VansSceneDocument& document) = 0;
     virtual SceneEditResult Redo(VansSceneDocument& document) = 0;
+    virtual const SceneEditLifecycleHooks* RuntimeStructureHooks() const { return nullptr; }
 };
+
+void VansSceneEditCommand::CapturePrefabHistory(const SceneDocumentSnapshot& before,
+    const SceneDocumentSnapshot& after, const SceneEditResult& result)
+{
+    if (managesPrefabHistory)
+        return;
+    const auto* beforeInstances = FindObjectField(*before.authoringRoot, "prefabInstances");
+    const auto* afterInstances = FindObjectField(*after.authoringRoot, "prefabInstances");
+    if ((!beforeInstances && !afterInstances) ||
+        (beforeInstances && afterInstances && SerializedValuesEqual(*beforeInstances, *afterInstances)))
+        return;
+    usesPrefabHistory = true;
+    if (result.runtimePreviewSupported && !result.runtimeParentPreviewSupported)
+        propertyPreview = result;
+    authoringBefore = before.authoringRoot;
+    authoringAfter = after.authoringRoot;
+    authoringBeforeState = before.stateId;
+    authoringAfterState = after.stateId;
+}
 
 class VansApplyPrefabCommand final : public VansSceneEditCommand
 {
@@ -112,24 +136,25 @@ private:
         m_Before = d.AuthoringRootSnapshot(); m_BeforeState = d.CurrentStateId();
         m_AfterState = d.ApplyEditedSerializedRoot(m_After);
         m_After=d.AuthoringRootSnapshot();
-        if (m_Hooks.afterExecute && !m_Hooks.afterExecute())
-        { d.RestoreAuthoringRoot(m_Before, m_BeforeState); if (m_Hooks.afterUndo) m_Hooks.afterUndo(); return {false, "Scene preview failed"}; }
-        SceneEditResult result{true, {}}; result.runtimeChangeApplied = static_cast<bool>(m_Hooks.afterExecute); return result;
+        if (!StagesRuntimeStructure() && m_Hooks.afterExecute && !m_Hooks.afterExecute(d))
+        { d.RestoreAuthoringRoot(m_Before, m_BeforeState); if (m_Hooks.afterUndo) m_Hooks.afterUndo(d); return {false, "Scene preview failed"}; }
+        SceneEditResult result{true, {}}; result.runtimeChangeApplied = !StagesRuntimeStructure() && static_cast<bool>(m_Hooks.afterExecute); return result;
     }
     SceneEditResult Undo(VansSceneDocument& d) override
     {
         d.RestoreAuthoringRoot(m_Before, m_BeforeState);
-        if (m_Hooks.afterUndo && !m_Hooks.afterUndo())
-        { d.RestoreAuthoringRoot(m_After, m_AfterState); if (m_Hooks.afterRedo) m_Hooks.afterRedo(); return {false, "Scene undo preview failed"}; }
-        SceneEditResult result{true, {}}; result.runtimeChangeApplied = static_cast<bool>(m_Hooks.afterUndo); return result;
+        if (!StagesRuntimeStructure() && m_Hooks.afterUndo && !m_Hooks.afterUndo(d))
+        { d.RestoreAuthoringRoot(m_After, m_AfterState); if (m_Hooks.afterRedo) m_Hooks.afterRedo(d); return {false, "Scene undo preview failed"}; }
+        SceneEditResult result{true, {}}; result.runtimeChangeApplied = !StagesRuntimeStructure() && static_cast<bool>(m_Hooks.afterUndo); return result;
     }
     SceneEditResult Redo(VansSceneDocument& d) override
     {
         d.RestoreAuthoringRoot(m_After, m_AfterState);
-        if (m_Hooks.afterRedo && !m_Hooks.afterRedo())
-        { d.RestoreAuthoringRoot(m_Before, m_BeforeState); if (m_Hooks.afterUndo) m_Hooks.afterUndo(); return {false, "Scene redo preview failed"}; }
-        SceneEditResult result{true, {}}; result.runtimeChangeApplied = static_cast<bool>(m_Hooks.afterRedo); return result;
+        if (!StagesRuntimeStructure() && m_Hooks.afterRedo && !m_Hooks.afterRedo(d))
+        { d.RestoreAuthoringRoot(m_Before, m_BeforeState); if (m_Hooks.afterUndo) m_Hooks.afterUndo(d); return {false, "Scene redo preview failed"}; }
+        SceneEditResult result{true, {}}; result.runtimeChangeApplied = !StagesRuntimeStructure() && static_cast<bool>(m_Hooks.afterRedo); return result;
     }
+    const SceneEditLifecycleHooks* RuntimeStructureHooks() const override { return &m_Hooks; }
     VansSerializedValue m_Before, m_After;
     SceneStateId m_BeforeState = 0, m_AfterState = 0;
     SceneEditLifecycleHooks m_Hooks;
@@ -189,6 +214,7 @@ private:
     SceneEditResult Undo(VansSceneDocument& document) override;
     SceneEditResult Redo(VansSceneDocument& document) override;
 
+    const SceneEditLifecycleHooks* RuntimeStructureHooks() const override { return &m_Hooks; }
     std::vector<VansSerializedValue> m_Entities;
     SceneEditLifecycleHooks m_Hooks;
     std::size_t m_InsertIndex = 0;
@@ -642,11 +668,11 @@ SceneEditResult VansRemoveScenePropertyCommand::Execute(VansSceneDocument& docum
     m_AfterState = document.ApplyEditedSerializedRoot(std::move(candidate));
     if (m_Hooks.afterExecute)
     {
-        preview.runtimeChangeApplied = m_Hooks.afterExecute();
+        preview.runtimeChangeApplied = m_Hooks.afterExecute(document);
         if (!preview.runtimeChangeApplied)
         {
             document.RestoreAuthoringRoot(*before.authoringRoot, m_BeforeState);
-            if (m_Hooks.afterUndo) m_Hooks.afterUndo();
+            if (m_Hooks.afterUndo) m_Hooks.afterUndo(document);
             return {false, "Runtime scene removal failed"};
         }
     }
@@ -677,11 +703,11 @@ SceneEditResult VansRemoveScenePropertyCommand::Undo(VansSceneDocument& document
         document.RestoreEditedSerializedRoot(std::move(candidate), m_BeforeState);
         if (m_Hooks.afterUndo)
         {
-            preview.runtimeChangeApplied = m_Hooks.afterUndo();
+            preview.runtimeChangeApplied = m_Hooks.afterUndo(document);
             if (!preview.runtimeChangeApplied)
             {
                 document.RestoreAuthoringRoot(*before.authoringRoot, m_AfterState);
-                if (m_Hooks.afterRedo) m_Hooks.afterRedo();
+                if (m_Hooks.afterRedo) m_Hooks.afterRedo(document);
                 return {false, "Runtime scene removal undo failed"};
             }
         }
@@ -701,11 +727,11 @@ SceneEditResult VansRemoveScenePropertyCommand::Redo(VansSceneDocument& document
         document.RestoreEditedSerializedRoot(std::move(candidate), m_AfterState);
         if (m_Hooks.afterRedo)
         {
-            preview.runtimeChangeApplied = m_Hooks.afterRedo();
+            preview.runtimeChangeApplied = m_Hooks.afterRedo(document);
             if (!preview.runtimeChangeApplied)
             {
                 document.RestoreAuthoringRoot(*before.authoringRoot, m_BeforeState);
-                if (m_Hooks.afterUndo) m_Hooks.afterUndo();
+                if (m_Hooks.afterUndo) m_Hooks.afterUndo(document);
                 return {false, "Runtime scene removal redo failed"};
             }
         }
@@ -738,10 +764,10 @@ SceneEditResult VansAppendSceneEntitiesCommand::Execute(VansSceneDocument& docum
         entities->arrayItems.push_back(entity);
 
     m_AfterState = document.ApplyEditedSerializedRoot(std::move(candidate));
-    if (m_Hooks.afterExecute)
+    if (!StagesRuntimeStructure() && m_Hooks.afterExecute)
     {
         SceneEditResult result{ true, {} };
-        result.runtimeChangeApplied = m_Hooks.afterExecute();
+        result.runtimeChangeApplied = m_Hooks.afterExecute(document);
 		if (!result.runtimeChangeApplied)
 		{
 			document.RestoreEditedSerializedRoot(std::move(beforeRoot), m_BeforeState);
@@ -770,10 +796,10 @@ SceneEditResult VansAppendSceneEntitiesCommand::Undo(VansSceneDocument& document
         entities->arrayItems.begin() + static_cast<std::ptrdiff_t>(m_InsertIndex + m_Entities.size()));
 
     document.RestoreEditedSerializedRoot(std::move(candidate), m_BeforeState);
-    if (m_Hooks.afterUndo)
+    if (!StagesRuntimeStructure() && m_Hooks.afterUndo)
     {
         SceneEditResult result{ true, {} };
-        result.runtimeChangeApplied = m_Hooks.afterUndo();
+        result.runtimeChangeApplied = m_Hooks.afterUndo(document);
         return result;
     }
     return { true, {} };
@@ -797,10 +823,10 @@ SceneEditResult VansAppendSceneEntitiesCommand::Redo(VansSceneDocument& document
     }
 
     document.RestoreEditedSerializedRoot(std::move(candidate), m_AfterState);
-    if (m_Hooks.afterRedo)
+    if (!StagesRuntimeStructure() && m_Hooks.afterRedo)
     {
         SceneEditResult result{ true, {} };
-        result.runtimeChangeApplied = m_Hooks.afterRedo();
+        result.runtimeChangeApplied = m_Hooks.afterRedo(document);
         return result;
     }
     return { true, {} };
@@ -911,31 +937,18 @@ SceneEditResult VansSceneEditService::Execute(std::unique_ptr<VansSceneEditComma
     const VansSceneAuthoringCommit& commit)
 {
     if (!command) return {false,"Scene edit command is null"};
-    const auto authoringBefore=m_Document.CreateSnapshot().authoringRoot;
-    const auto stateBefore=m_Document.CurrentStateId();
+    const auto before = m_Document.CreateSnapshot();
     try
     {
         auto result=command->Execute(m_Document);
         if(!result) return result;
-        const auto authoringAfter=m_Document.CreateSnapshot().authoringRoot;
-        const auto* beforeInstances = FindObjectField(*authoringBefore, "prefabInstances");
-        const auto* afterInstances = FindObjectField(*authoringAfter, "prefabInstances");
-        const bool instanceChanges = (beforeInstances == nullptr) != (afterInstances == nullptr) ||
-            (beforeInstances && afterInstances && !SerializedValuesEqual(*beforeInstances, *afterInstances));
-        if(!command->managesPrefabHistory && instanceChanges)
-        {
-            command->usesPrefabHistory=true;
-            if (result.runtimePreviewSupported && !result.runtimeParentPreviewSupported)
-                command->propertyPreview = result;
-            command->authoringBefore=authoringBefore; command->authoringAfter=authoringAfter;
-            command->authoringBeforeState=stateBefore; command->authoringAfterState=m_Document.CurrentStateId();
-        }
+        command->CapturePrefabHistory(before, m_Document.CreateSnapshot(), result);
         // 所有可分配的历史数据在外部提交前准备，成功后仅登记已完成的作者命令。
         if(m_Undo.size()==m_Undo.capacity()) m_Undo.reserve(m_Undo.size()+std::max<std::size_t>(m_Undo.size(),1));
         std::string error;
         if(commit && !commit(error))
         {
-            m_Document.RestoreAuthoringRoot(*authoringBefore,stateBefore);
+            m_Document.RestoreAuthoringRoot(*before.authoringRoot, before.stateId);
             return {false,error.empty()?"Scene authoring commit failed":std::move(error)};
         }
         m_Undo.push_back({std::move(command),VansAuthoringHistory::IssueEditSequence()});
@@ -944,9 +957,145 @@ SceneEditResult VansSceneEditService::Execute(std::unique_ptr<VansSceneEditComma
     }
     catch(const std::exception& error)
     {
-        if(m_Document.CurrentStateId()!=stateBefore) m_Document.RestoreAuthoringRoot(*authoringBefore,stateBefore);
+        if (m_Document.CurrentStateId() != before.stateId)
+            m_Document.RestoreAuthoringRoot(*before.authoringRoot, before.stateId);
         return {false,error.what()};
     }
+}
+
+struct VansSceneEditService::PreparedEdit
+{
+    EditDirection direction = EditDirection::Execute;
+    SceneDocumentSnapshot before;
+    VansHistorySequence revision = 0;
+    std::unique_ptr<VansSceneDocument> candidate;
+    std::unique_ptr<VansSceneEditCommand> newCommand;
+};
+
+SceneEditResult VansSceneEditService::PrepareEdit(EditDirection direction, std::unique_ptr<VansSceneEditCommand> command)
+try
+{
+    if (m_PreparedEdit)
+        return {false, "Another scene edit is preparing render resources"};
+    m_PreparedEditError.clear();
+    auto edit = std::make_shared<PreparedEdit>();
+    edit->direction = direction;
+    edit->before = m_Document.CreateSnapshot();
+    edit->revision = VansAuthoringHistory::CurrentRevision();
+    edit->candidate = m_Document.ForkForEdit();
+    edit->newCommand = std::move(command);
+    auto& candidate = *edit->candidate;
+    const bool undo = direction == EditDirection::Undo;
+    auto& operation = direction == EditDirection::Execute ? *edit->newCommand :
+        *(undo ? m_Undo.back().command : m_Redo.back().command);
+    SceneEditResult result;
+    if (direction == EditDirection::Execute)
+    {
+        result = operation.Execute(candidate);
+        if (result)
+            operation.CapturePrefabHistory(edit->before, candidate.CreateSnapshot(), result);
+    }
+    else if (operation.usesPrefabHistory)
+    {
+        candidate.RestoreAuthoringRoot(undo ? *operation.authoringBefore : *operation.authoringAfter,
+            undo ? operation.authoringBeforeState : operation.authoringAfterState);
+        result.success = true;
+    }
+    else
+        result = undo ? operation.Undo(candidate) : operation.Redo(candidate);
+    if (!result)
+        return result;
+    if (!candidate.IsHealthy())
+        return {false, "The prepared scene edit is invalid"};
+
+    auto& destination = undo ? m_Redo : m_Undo;
+    if (destination.size() == destination.capacity())
+        destination.reserve(destination.size() + std::max<std::size_t>(destination.size(), 1));
+
+    m_PreparedEdit = edit;
+    std::weak_ptr<PreparedEdit> pending = edit;
+    std::function<bool(std::string&)> applyRuntime;
+    if (const auto* hooks = operation.RuntimeStructureHooks())
+    {
+        const auto& apply = undo ? hooks->afterUndo :
+            direction == EditDirection::Redo ? hooks->afterRedo : hooks->afterExecute;
+        if (apply)
+            applyRuntime = [pending, apply](std::string& error)
+            {
+                const auto edit = pending.lock();
+                if (edit && apply(*edit->candidate))
+                    return true;
+                error = "The runtime scene rejected the structural edit";
+                return false;
+            };
+    }
+    const auto accepted = operation.prepare(candidate.CreateSnapshot(), {
+        [this, pending]
+        {
+            const auto edit = pending.lock();
+            if (!edit || m_PreparedEdit != edit)
+                return false;
+            const auto current = m_Document.CreateSnapshot();
+            return &current.Root() == &edit->before.Root() && current.stateId == edit->before.stateId &&
+                VansAuthoringHistory::CurrentRevision() == edit->revision;
+        },
+        [this, pending]
+        {
+            if (const auto edit = pending.lock())
+                PublishPreparedEdit(*edit);
+        },
+        [this, pending](std::string error)
+        {
+            if (const auto edit = pending.lock(); edit && m_PreparedEdit == edit)
+            {
+                m_PreparedEditError = std::move(error);
+                m_PreparedEdit.reset();
+            }
+        },
+        std::move(applyRuntime)
+    });
+    if (!accepted)
+    {
+        m_PreparedEdit.reset();
+        m_PreparedEditError = accepted.message;
+        SceneEditResult rejected{false, accepted.message};
+        rejected.requiresStructuralProjection = accepted.requiresStructuralProjection;
+        return rejected;
+    }
+    result.preparing = true;
+    return result;
+}
+catch (const std::exception& error)
+{
+    m_PreparedEdit.reset();
+    m_PreparedEditError = error.what();
+    return {false, m_PreparedEditError};
+}
+
+void VansSceneEditService::PublishPreparedEdit(PreparedEdit& edit)
+{
+    m_Document.AdoptEditedState(*edit.candidate);
+    switch (edit.direction)
+    {
+    case EditDirection::Execute:
+        m_Undo.push_back({std::move(edit.newCommand), VansAuthoringHistory::IssueEditSequence()});
+        m_Redo.clear();
+        m_RedoRevision = 0;
+        break;
+    case EditDirection::Undo:
+        if (m_Redo.empty())
+            m_RedoRevision = edit.revision;
+        m_Redo.push_back(std::move(m_Undo.back()));
+        m_Undo.pop_back();
+        break;
+    case EditDirection::Redo:
+        m_Undo.push_back(std::move(m_Redo.back()));
+        m_Redo.pop_back();
+        if (m_Redo.empty())
+            m_RedoRevision = 0;
+        break;
+    }
+    m_PreparedEdit.reset();
 }
 
 SceneEditResult VansSceneEditService::CommitValues(std::vector<VansSceneAuthoringValue> values,
@@ -982,6 +1131,30 @@ SceneEditResult VansSceneEditService::Set(const std::string& propertyPointer, Va
     return Execute(std::make_unique<VansSetScenePropertyCommand>(propertyPointer, std::move(value)));
 }
 
+namespace
+{
+bool HasModelRenderer(const VansSerializedValue& entity)
+{
+    const auto* components = FindObjectField(entity, "components");
+    return components && components->kind == VansSerializedValue::Kind::Array &&
+        std::any_of(components->arrayItems.begin(), components->arrayItems.end(), [](const auto& component)
+        {
+            return ReadSerializedStringField(component, "type") == "ModelRenderer";
+        });
+}
+}
+
+SceneEditResult VansSceneEditService::ExecuteStructure(std::unique_ptr<VansSceneEditCommand> command,
+    bool affectsRenderResources)
+{
+    const auto* hooks = command->RuntimeStructureHooks();
+    if (!m_RenderStructurePreparer || !affectsRenderResources || !hooks || !hooks->afterExecute ||
+        !hooks->afterUndo || !hooks->afterRedo)
+        return Execute(std::move(command));
+    command->prepare = m_RenderStructurePreparer;
+    return PrepareEdit(EditDirection::Execute, std::move(command));
+}
+
 SceneEditResult VansSceneEditService::RemoveEntity(const std::string& entityGuid,
     const std::vector<EditorAPI::RuntimeTransformSnapshot>& promotedChildren, SceneEditLifecycleHooks hooks)
 {
@@ -1006,18 +1179,25 @@ SceneEditResult VansSceneEditService::RemoveEntity(const std::string& entityGuid
         if (auto result = ApplyEntityTransform(candidate, childGuid, local); !result) return result;
         SetSerializedObjectField(entity, "parent", VansSerializedValue::Null());
     }
+    const bool affectsRenderResources = HasModelRenderer(*removed);
     entities->arrayItems.erase(removed);
-    return ReplaceRoot(std::move(candidate), std::move(hooks));
+    return ExecuteStructure(std::make_unique<VansReplaceSceneRootCommand>(
+        std::move(candidate), std::move(hooks)), affectsRenderResources);
 }
 
-SceneEditResult VansSceneEditService::Set(const DocumentPropertyPath& path, VansSerializedValue value)
+SceneEditResult VansSceneEditService::Set(const DocumentPropertyPath& path, VansSerializedValue value,
+    VansSceneEditPreparer prepare)
 {
     if (path.space != DocumentPropertySpace::Scene)
         return { false, "Scene edit target is not a scene document path" };
     std::string pathError;
     if (!ValidateDocumentPropertyPath(path, &pathError))
         return { false, pathError };
-    return Set(ToDocumentPropertyPointer(path), std::move(value));
+    auto command = std::make_unique<VansSetScenePropertyCommand>(ToDocumentPropertyPointer(path), std::move(value));
+    if (!prepare)
+        return Execute(std::move(command));
+    command->prepare = std::move(prepare);
+    return PrepareEdit(EditDirection::Execute, std::move(command));
 }
 
 SceneEditResult VansSceneEditService::SetAndAssignObjectReference(
@@ -1122,8 +1302,9 @@ SceneEditResult VansSceneEditService::AppendEntities(std::vector<VansSerializedV
         if (entity.kind != VansSerializedValue::Kind::Object)
             return { false, "Scene entity append payload must contain objects" };
     }
-    return Execute(std::make_unique<VansAppendSceneEntitiesCommand>(
-        std::move(entities), std::move(hooks)));
+    const bool affectsRenderResources = std::any_of(entities.begin(), entities.end(), HasModelRenderer);
+    return ExecuteStructure(std::make_unique<VansAppendSceneEntitiesCommand>(
+        std::move(entities), std::move(hooks)), affectsRenderResources);
 }
 
 SceneEditResult VansSceneEditService::Remove(const std::string& propertyPointer,
@@ -1150,6 +1331,8 @@ SceneEditResult VansSceneEditService::Undo()
     if (m_Undo.empty())
         return { false, "No scene edit to undo" };
 	DiscardStaleRedo();
+    if (m_Undo.back().command->prepare)
+        return PrepareEdit(EditDirection::Undo);
 	HistoryEntry entry = std::move(m_Undo.back());
     m_Undo.pop_back();
     SceneEditResult result;
@@ -1186,6 +1369,8 @@ SceneEditResult VansSceneEditService::Redo()
 	DiscardStaleRedo();
     if (m_Redo.empty())
         return { false, "No scene edit to redo" };
+    if (m_Redo.back().command->prepare)
+        return PrepareEdit(EditDirection::Redo);
 	HistoryEntry entry = std::move(m_Redo.back());
     m_Redo.pop_back();
     SceneEditResult result;
@@ -1219,6 +1404,8 @@ SceneEditResult VansSceneEditService::Redo()
 
 void VansSceneEditService::ClearHistory()
 {
+    m_PreparedEdit.reset();
+    m_PreparedEditError.clear();
     m_Undo.clear();
     m_Redo.clear();
 	m_RedoRevision = 0;

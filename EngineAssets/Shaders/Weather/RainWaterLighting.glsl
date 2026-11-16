@@ -4,6 +4,7 @@
 #define TILE_LIGHT
 #define VANS_SURFACE_COOKIES
 #include "../Common/TileLightData.glsl"
+#define VANS_WORLD_SHADOW_RECEIVER
 #include "../Lights/LightsData.glsl"
 
 layout(set = 1, binding = 4) uniform sampler2DArray cascadeShadowMap;

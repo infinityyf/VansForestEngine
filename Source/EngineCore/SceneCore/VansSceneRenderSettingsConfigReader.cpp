@@ -1,6 +1,7 @@
 #include "VansSceneRenderSettingsConfigReader.h"
 
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
+#include "../RenderCore/GICore/VansGIProbeTraceSettings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -472,6 +473,52 @@ bool DecodeVolumetricClouds(
 	return true;
 }
 
+bool DecodeSkyCapture(const VansSerializedValue& sky,
+	const VansScenePlanetSettingsConfig& planet, VansSceneSkyCaptureSettingsConfig& capture,
+	std::string& error)
+{
+	constexpr const char* path = "/settings/environment/skyLighting/capture";
+	const VansSerializedValue* node = nullptr;
+	if (!RequireObjectField(sky, "capture", "/settings/environment/skyLighting", node, error) ||
+		!RequireDouble3Field(*node, "referencePosition", path, capture.referencePosition, error) ||
+		!RequireFloat3Field(*node, "groundRadianceLimit", path, capture.groundRadianceLimit, error))
+		return false;
+	const auto read = [&](const char* key, uint32_t& target, uint32_t minimum, uint32_t maximum, bool powerOfTwo = true)
+	{
+		const auto* field = FindObjectField(*node, key);
+		if (!field || field->kind != VansSerializedValue::Kind::Int ||
+			field->intValue < minimum || field->intValue > maximum)
+		{
+			error = std::string(path) + "/" + key + " is outside the supported range";
+			return false;
+		}
+		target = static_cast<uint32_t>(field->intValue);
+		if (!powerOfTwo || (target & (target - 1)) == 0) return true;
+		error = std::string(path) + "/" + key + " must be a power of two";
+		return false;
+	};
+	if (!read("resolution", capture.resolution, 32, 512) || !read("mipCount", capture.mipCount, 6, 10, false) ||
+		!read("specularSamples", capture.specularSamples, 32, 256) ||
+		!read("diffuseResolution", capture.diffuseResolution, 16, 64) ||
+		!read("diffuseSamples", capture.diffuseSamples, 32, 128)) return false;
+	if ((1u << (capture.mipCount - 1)) != capture.resolution)
+	{
+		error = std::string(path) + "/mipCount must describe the complete specular chain";
+		return false;
+	}
+	const auto& position = capture.referencePosition;
+	const auto& center = planet.centerWorldMeters;
+	const double radius = std::hypot(position[0] - center[0], position[1] - center[1], position[2] - center[2]);
+	if (!std::isfinite(radius) || radius < planet.bottomRadiusMeters + 2.0 ||
+		!std::all_of(capture.groundRadianceLimit.begin(), capture.groundRadianceLimit.end(),
+			[](float channel) { return std::isfinite(channel) && channel >= 0.0f && channel <= 65504.0f; }))
+	{
+		error = std::string(path) + " requires an above-ground reference position and finite nonnegative HDR16 limits";
+		return false;
+	}
+	return true;
+}
+
 bool DecodeEnvironment(
 	const VansSerializedValue& sceneSettings,
 	VansSceneEnvironmentSettingsConfig& config,
@@ -491,6 +538,7 @@ bool DecodeEnvironment(
 
 	if (!RequireObjectField(sceneSettings, "environment", "/settings", environment, error) ||
         !RequireObjectField(*environment, "skyLighting", "/settings/environment", skyLighting, error) ||
+        !RequireBoolField(*skyLighting, "enabled", "/settings/environment/skyLighting", config.skyLighting.enabled, error) ||
         !RequireFloatField(*skyLighting, "intensity", "/settings/environment/skyLighting", config.skyLighting.intensity, error) ||
 		!RequireObjectField(*environment, "planet", "/settings/environment", planet, error) ||
 		!RequireDouble3Field(*planet, "centerWorldMeters", "/settings/environment/planet",
@@ -517,6 +565,7 @@ bool DecodeEnvironment(
 		error = "/settings/environment/planet contains invalid radii or center";
 		return false;
 	}
+	if (!DecodeSkyCapture(*skyLighting, config.planet, config.skyLighting.capture, error)) return false;
 
 	auto& physical = config.physicalAtmosphere;
 	const char* physicalPath = "/settings/environment/physicalAtmosphere";
@@ -889,6 +938,73 @@ std::optional<VansSceneGISettingsConfig> DecodeGISettings(const VansSerializedVa
 	}
 
 	VansSceneGISettingsConfig config;
+	if (const auto* mode = FindObjectField(*gi, "mode"))
+	{
+		if (mode->kind != VansSerializedValue::Kind::String ||
+			(mode->stringValue != "clipmapDDGI" && mode->stringValue != "fixedWorldDDGI"))
+		{
+			error = "GI mode must be clipmapDDGI or fixedWorldDDGI";
+			return std::nullopt;
+		}
+		config.mode = mode->stringValue;
+	}
+	if (const auto* fixed = FindObjectField(*gi, "fixedWorld"))
+	{
+		float minimumSpacing = 0.5f;
+		if (fixed->kind != VansSerializedValue::Kind::Object ||
+			!RequireFloatField(*fixed, "minProbeSpacing", "GI/fixedWorld", minimumSpacing, error))
+		{
+			if (error.empty()) error = "GI/fixedWorld must be an object";
+			return std::nullopt;
+		}
+		const auto* count = FindObjectField(*fixed, "levelCount");
+		const auto* pool = FindObjectField(*fixed, "residentPoolMiB");
+		if (!count || count->kind != VansSerializedValue::Kind::Int || count->intValue < 1 || count->intValue > 8 ||
+			!pool || pool->kind != VansSerializedValue::Kind::Int || pool->intValue < 1 || pool->intValue > 16384 ||
+			!std::isfinite(minimumSpacing) || minimumSpacing < 0.001f)
+		{
+			error = "GI/fixedWorld requires finite minProbeSpacing >= 0.001, levelCount in [1,8], residentPoolMiB in [1,16384]";
+			return std::nullopt;
+		}
+		config.fixedWorldLevelCount = static_cast<uint32_t>(count->intValue);
+		config.fixedWorldMinProbeSpacing = minimumSpacing;
+		config.fixedWorldResidentPoolMiB = static_cast<uint32_t>(pool->intValue);
+        if(const auto* trace=FindObjectField(*fixed,"trace"))
+        {
+            VansSceneGITraceSettingsConfig value;
+            if(trace->kind!=VansSerializedValue::Kind::Object ||
+                !RequireFloatField(*trace,"maxDistance","GI/fixedWorld/trace",value.maxDistance,error) ||
+                !RequireFloatField(*trace,"minVoxelSize","GI/fixedWorld/trace",value.minVoxelSize,error) ||
+                !RequireFloatField(*trace,"scatterMinVoxelSize","GI/fixedWorld/trace",value.scatterMinVoxelSize,error) ||
+                !std::isfinite(value.maxDistance) || value.maxDistance<=0.f ||
+                !std::isfinite(value.minVoxelSize) || value.minVoxelSize<0.f ||
+                !std::isfinite(value.scatterMinVoxelSize) || value.scatterMinVoxelSize<0.f)
+            {
+                if(error.empty())error="GI/fixedWorld/trace requires a finite positive distance and nonnegative voxel sizes";
+                return std::nullopt;
+            }
+            config.fixedWorldTrace=value;
+        }
+        if (FindObjectField(*fixed, "skyTraceMaxDistance"))
+        {
+            float distance;
+            if (!RequireFloatField(*fixed, "skyTraceMaxDistance", "GI/fixedWorld", distance, error))
+                return std::nullopt;
+            if (!std::isfinite(distance) || distance < 0.0f)
+            {
+                error = "GI/fixedWorld/skyTraceMaxDistance must be finite and nonnegative";
+                return std::nullopt;
+            }
+            config.fixedWorldSkyTraceMaxDistance = distance;
+        }
+        if(FindObjectField(*fixed,"normalBias"))
+        {
+            float bias;
+            if(!RequireFloatField(*fixed,"normalBias","GI/fixedWorld",bias,error))return std::nullopt;
+            if(!std::isfinite(bias) || bias<0.f){error="GI/fixedWorld/normalBias must be finite and nonnegative";return std::nullopt;}
+            config.fixedWorldNormalBias=bias;
+        }
+	}
 	if (const auto* world = ReadObjectField(*gi, "world"))
 	{
 		config.world.enabled = ReadOptionalBoolField(*world, "enabled");
@@ -954,6 +1070,18 @@ std::optional<VansSceneGISettingsConfig> DecodeGISettings(const VansSerializedVa
 	}
 	config.maxIndirectRadiance = ReadOptionalFloatField(*gi, "maxIndirectRadiance");
 	config.maxProbeRadiance = ReadOptionalFloatField(*gi, "maxProbeRadiance");
+	if (FindObjectField(*gi, "screenProbeHardwareTraceDistance"))
+	{
+		float distance;
+		if (!RequireFloatField(*gi, "screenProbeHardwareTraceDistance", "GI", distance, error))
+			return std::nullopt;
+		if (!VansGraphics::ScreenProbeHardwareTraceDistanceValid(distance))
+		{
+			error = "GI/screenProbeHardwareTraceDistance must be a finite distance in [0, 32] meters";
+			return std::nullopt;
+		}
+		config.screenProbeHardwareTraceDistance = distance;
+	}
 	config.distanceSharpness = ReadOptionalFloatField(*gi, "distanceSharpness");
 	config.showProbeGizmos = ReadOptionalBoolField(*gi, "showProbeGizmos");
 	config.showProbeVolume = ReadOptionalBoolField(*gi, "showProbeVolume");

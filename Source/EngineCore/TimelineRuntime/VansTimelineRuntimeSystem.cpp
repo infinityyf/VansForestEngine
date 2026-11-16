@@ -4,6 +4,8 @@
 #include "../SceneRuntime/VansRuntimeWorld.h"
 #include "../Util/VansLog.h"
 
+#include <algorithm>
+#include <string_view>
 #include <unordered_set>
 
 namespace Vans
@@ -146,6 +148,11 @@ VansTimelineSessionHandle VansTimelineRuntimeSystem::CreateComponentSession(
 
 void VansTimelineRuntimeSystem::SyncTimelineComponents()
 {
+	SyncTimelineComponents({});
+}
+
+void VansTimelineRuntimeSystem::SyncTimelineComponents(VansComponentHandle retryComponent)
+{
 	if (!m_World) return;
 	auto* storage = m_World->FindStorage<VansRuntimeTimelineComponent>(
 		VansRuntimeComponentType_Timeline);
@@ -153,8 +160,14 @@ void VansTimelineRuntimeSystem::SyncTimelineComponents()
 	{
 		for (auto& [key, facade] : m_Components) m_Sessions->Release(facade.session);
 		m_Components.clear();
+		m_Diagnostics.clear();
 		return;
 	}
+	const auto findFailure = [this](std::string_view componentGuid)
+	{
+		return std::find_if(m_Diagnostics.begin(), m_Diagnostics.end(),
+			[componentGuid](const auto& diagnostic) { return diagnostic.objectId == componentGuid; });
+	};
 	std::unordered_set<ComponentKey, ComponentKeyHash> alive;
 	const auto& components = storage->DenseData();
 	const auto& headers = storage->Headers();
@@ -167,8 +180,9 @@ void VansTimelineRuntimeSystem::SyncTimelineComponents()
 		auto found = m_Components.find(key);
 		std::uint64_t assetGeneration = 0;
 		if (m_AssetGenerationQuery) m_AssetGenerationQuery(component.assetGuid, assetGeneration);
-		if (found != m_Components.end() && found->second.assetGuid == component.assetGuid &&
-			found->second.assetGeneration == assetGeneration)
+		const bool sameAsset = found != m_Components.end() &&
+			found->second.assetGuid == component.assetGuid && found->second.assetGeneration == assetGeneration;
+		if (sameAsset && found->second.session.IsValid())
 		{
 			if (header.effectiveEnabled != found->second.wasEnabled)
 			{
@@ -179,27 +193,48 @@ void VansTimelineRuntimeSystem::SyncTimelineComponents()
 			}
 			continue;
 		}
-		if (found != m_Components.end()) { m_Sessions->Release(found->second.session); m_Components.erase(found); }
+		// A missing or invalid nested asset can become valid without changing the root revision.
+		if (sameAsset && !(key == Key(retryComponent)) &&
+			std::chrono::steady_clock::now() < found->second.retryAfter)
+			continue;
+		if (found != m_Components.end() && found->second.session.IsValid())
+			m_Sessions->Release(found->second.session);
+
 		std::string error;
 		const VansTimelineSessionHandle session = CreateComponentSession(component, header, error);
+		auto& facade = m_Components.insert_or_assign(key, ComponentFacade{
+			session, header.stableGuid, component.assetGuid, assetGeneration, header.effectiveEnabled }).first->second;
+		auto diagnostic = findFailure(header.stableGuid);
 		if (!session.IsValid())
 		{
-			VANS_LOG_ERROR("[Timeline] Session creation failed for component " << header.stableGuid <<
-				": " << error);
-			m_Diagnostics.push_back({ VansTimelineDiagnosticSeverity::Error,
-				"Timeline.SessionCreateFailed", {}, header.stableGuid, "assetGuid", error });
+			facade.retryAfter = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+			if (diagnostic != m_Diagnostics.end() &&
+				diagnostic->assetId == component.assetGuid && diagnostic->message == error)
+				continue;
+
+			VANS_LOG_ERROR("[Timeline] Session creation failed for component " << header.stableGuid << ": " << error);
+			VansTimelineDiagnostic failure{ VansTimelineDiagnosticSeverity::Error,
+				"Timeline.SessionCreateFailed", component.assetGuid, header.stableGuid, "assetGuid", std::move(error) };
+			if (diagnostic != m_Diagnostics.end()) *diagnostic = std::move(failure);
+			else m_Diagnostics.push_back(std::move(failure));
 			continue;
 		}
+		if (diagnostic != m_Diagnostics.end()) m_Diagnostics.erase(diagnostic);
 		VANS_LOG("[Timeline] Component session ready: component=" << header.stableGuid <<
 			" asset=" << component.assetGuid << " enabled=" << header.effectiveEnabled);
-		m_Components.emplace(key, ComponentFacade{ header.self, session, component.assetGuid, assetGeneration, header.effectiveEnabled });
 		if (header.effectiveEnabled && (component.instance.playOn == VansTimelinePlayOn::Awake ||
 			component.instance.playOn == VansTimelinePlayOn::Enable)) m_Sessions->Play(session);
 	}
 	for (auto iterator = m_Components.begin(); iterator != m_Components.end();)
 	{
 		if (alive.find(iterator->first) != alive.end()) { ++iterator; continue; }
-		m_Sessions->Release(iterator->second.session);
+		const auto& facade = iterator->second;
+		if (facade.session.IsValid()) m_Sessions->Release(facade.session);
+		else if (!m_World->FindComponentByGuid(facade.componentGuid, VansRuntimeComponentType_Timeline).IsValid())
+		{
+			const auto diagnostic = findFailure(facade.componentGuid);
+			if (diagnostic != m_Diagnostics.end()) m_Diagnostics.erase(diagnostic);
+		}
 		iterator = m_Components.erase(iterator);
 	}
 }
@@ -235,27 +270,27 @@ void VansTimelineRuntimeSystem::UpdatePreviewsCamera(double deltaSeconds)
 
 bool VansTimelineRuntimeSystem::PlayComponent(VansComponentHandle component, bool restart)
 {
-	SyncTimelineComponents();
+	SyncTimelineComponents(component);
 	const auto found = m_Components.find(Key(component));
-	return found != m_Components.end() && m_Sessions->Play(found->second.session, restart);
+	return found != m_Components.end() && found->second.session.IsValid() && m_Sessions->Play(found->second.session, restart);
 }
 
 bool VansTimelineRuntimeSystem::PauseComponent(VansComponentHandle component)
 {
 	const auto found = m_Components.find(Key(component));
-	return found != m_Components.end() && m_Sessions->Pause(found->second.session);
+	return found != m_Components.end() && found->second.session.IsValid() && m_Sessions->Pause(found->second.session);
 }
 
 bool VansTimelineRuntimeSystem::ResumeComponent(VansComponentHandle component)
 {
 	const auto found = m_Components.find(Key(component));
-	return found != m_Components.end() && m_Sessions->Resume(found->second.session);
+	return found != m_Components.end() && found->second.session.IsValid() && m_Sessions->Resume(found->second.session);
 }
 
 bool VansTimelineRuntimeSystem::StopComponent(VansComponentHandle component)
 {
 	const auto found = m_Components.find(Key(component));
-	return found != m_Components.end() && m_Sessions->Stop(found->second.session);
+	return found != m_Components.end() && found->second.session.IsValid() && m_Sessions->Stop(found->second.session);
 }
 
 bool VansTimelineRuntimeSystem::GetComponentState(
@@ -265,6 +300,12 @@ bool VansTimelineRuntimeSystem::GetComponentState(
 {
 	const auto found = m_Components.find(Key(component));
 	if (found == m_Components.end()) return false;
+	if (!found->second.session.IsValid())
+	{
+		state = VansTimelinePlayerState::Error;
+		tick = 0;
+		return true;
+	}
 	const auto view = m_Sessions->Query(found->second.session);
 	if (!view) return false;
 	state = view->state; tick = view->tick; return true;
@@ -340,12 +381,15 @@ bool VansTimelineRuntimeSystem::GetPreviewState(
 void VansTimelineRuntimeSystem::StopAll()
 {
 	if (m_Sessions) m_Sessions->StopAll();
-	m_Components.clear(); m_Previews.clear();
+	m_Components.clear();
+	m_Previews.clear();
+	m_Diagnostics.clear();
 }
 
 void VansTimelineRuntimeSystem::Clear()
 {
-	StopAll(); m_World = nullptr; m_Diagnostics.clear();
+	StopAll();
+	m_World = nullptr;
 }
 
 const VansTimelineDiagnostics& VansTimelineRuntimeSystem::Diagnostics() const

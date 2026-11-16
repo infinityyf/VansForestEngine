@@ -12,16 +12,17 @@ void main()
     if(dense==VANS_TRANSPARENCY_EMPTY_KEY) discard;
     uint pixels=transparencyFrame.frontKeyCapacity/VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
     uint words=uint(transparencyMetadata.length());
-    if(resolveRegion.resolveStateOffsetWords==0u || pixels>words/VANS_TRANSPARENCY_RESOLVE_STATE_WORDS ||
-        resolveRegion.resolveStateOffsetWords>words-pixels*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS) discard;
-    TransparencyResolveState state=TransparencyLoadResolveState(resolveRegion.resolveStateOffsetWords+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS);
+    uint stateOffset=TransparencyResolveStateOffset(transparencyFrame,resolveRegion.resolveStateOffsetWords);
+    if(stateOffset==0u || pixels>words/VANS_TRANSPARENCY_RESOLVE_STATE_WORDS ||
+        stateOffset>words-pixels*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS) discard;
+    TransparencyResolveState state=TransparencyLoadResolveState(stateOffset+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS);
     if((state.flags & (TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_COMPLETE))!=(TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_COMPLETE)) discard;
     bool nativeAlpha=(state.flags&TRANSPARENCY_RESOLVE_GENERAL)==0u;
     if(nativeAlpha!=(resolveRegion.compositionMode==VANS_TRANSPARENCY_COMPOSITE_NATIVE_ALPHA)) discard;
     if(nativeAlpha) color=vec4(state.transport.radiance,1.0-state.alphaRetention);
     else
     {
-        uint base=resolveRegion.resolveStateOffsetWords+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS;
+        uint base=stateOffset+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS;
         color=TransparencyLoadResolvedColor(base);
     }
 }

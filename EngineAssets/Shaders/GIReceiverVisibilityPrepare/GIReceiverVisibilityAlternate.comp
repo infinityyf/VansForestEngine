@@ -1,0 +1,15 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#include "GIReceiverVisibilityPrepareResources.glsl"
+#include "GIReceiverVisibilityAlternate.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+void main()
+{
+    uvec2 coord = gl_GlobalInvocationID.xy;
+    if (frame.w == 0u || any(greaterThanEqual(coord, frame.xy))) return;
+    uint total = frame.x * frame.y;
+    uint maximumAge = GI_RECEIVER_REFRESH_FRAMES + (total + GI_RECEIVER_FAIR_ANCHORS - 1u) / GI_RECEIVER_FAIR_ANCHORS;
+    GI_PrepareAlternateReceiver(coord, coord.y * frame.x + coord.x, total, maximumAge);
+}

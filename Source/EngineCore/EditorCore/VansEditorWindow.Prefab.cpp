@@ -255,7 +255,7 @@ void VansEditorWindow::ProcessPrefabRequests()
             if (!GetSceneDocument() || !GetSceneEditService()) { status = "Open a scene first"; continue; }
             if (!request.token.empty() && request.token != ActiveDocumentToken()) { status = "The dragged object belongs to another document"; continue; }
             Vans::SceneEditResult result;
-            const auto refresh = [] { return VansEditorWindow::RefreshActiveScenePreview(); };
+            const auto refresh = [](const Vans::VansSceneDocument&) { return VansEditorWindow::RefreshActiveScenePreview(); };
             Vans::SceneEditLifecycleHooks hooks{refresh, refresh, refresh};
             if (request.kind == PrefabRequest::Kind::Create)
             {

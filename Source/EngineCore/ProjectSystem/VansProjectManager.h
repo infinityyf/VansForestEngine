@@ -49,6 +49,7 @@ struct VansProjectOpenOptions
 	bool m_UpdateLastOpenedAt = false;
 	bool m_UpdateRecentProjects = true;
 	bool m_LoadProjectSettings = true;
+	bool m_UseFingerprintCache = false;
 	VansProjectAssetLoadMode m_AssetLoadMode = VansProjectAssetLoadMode::Objects;
 	VansAssetOperationPolicy m_AssetPolicy = VansAssetOperationPolicy::ReadOnly();
 };
@@ -192,7 +193,7 @@ class VansProjectManager
 								  const VansProjectRenderOutputSettings& outputSettings, std::string& error);
 	bool SetProjectCommandRecordingSettings(bool parallelEnabled,
 											std::uint32_t framesInFlight, bool asyncComputeEnabled);
-	bool SetProjectRenderPasses(const std::vector<VansAssetGuid>& passes, std::string& error);
+	bool SetRenderResourceSettings(VansTextureStreamingMode mode, std::vector<VansAssetGuid> passes, std::string& error);
 	bool SetProjectTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error);
 	bool SetNavigationSettings(const VansNavigationSettings& settings, std::string& error);
 	VansProjectConfigDiagnostics GetProjectConfigDiagnostics() const;

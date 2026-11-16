@@ -5,8 +5,11 @@
 bool GI_ReceiverProbeUnmoved(uint key)
 {
     uint region = GI_ReceiverProbeRegion(key), probe = GI_ReceiverProbeIndex(key);
-    GIProbeState a = currentStates[nonuniformEXT(region)].states[probe];
-    GIProbeState b = previousStates[nonuniformEXT(region)].states[probe];
+    uint address=GI_ProbeStateAddress(region,probe);
+    if(address==GI_INVALID_ADDRESS)return false;
+    GIProbeState a = currentStates[nonuniformEXT(region)].states[address];
+    GIProbeState b = previousStates[nonuniformEXT(region)].states[address];
+    if(GI_LayoutIsFixedWorld() && (a.metadata.w!=b.metadata.w || a.metadata.w!=GI_ProbeSlotGeneration(region,probe)))return false;
     return a.metadata.x == 1u && b.metadata.x == 1u &&
         all(equal(a.traceOffsetAndBackface.xyz, b.traceOffsetAndBackface.xyz));
 }

@@ -1,13 +1,21 @@
 #define VK_NO_PROTOTYPES
 #include "../Graphics/Vulkan/VansVKFunctions.h"
+#include "../EngineCore/AssetCore/VansDerivedArtifactLayout.h"
 #include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbeCache.h"
+#include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbePartitionManifest.h"
+#include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbePartitionStorage.h"
+#include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbeReadQueue.h"
+#include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbeLightCapture.h"
+#include "../EngineCore/SceneCore/VansSceneReflectionProbeConfig.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 namespace
 {
@@ -38,10 +46,81 @@ namespace
     }
     void SetWord(std::string& bytes, size_t index, uint32_t value)
     { for (uint32_t b = 0; b < 4; ++b) bytes[index * 4 + b] = char(value >> (8 * b)); }
+    void CheckLocalSunProjection()
+    {
+        using Capture = VansReflectionProbeLightCapture;
+        const VansRenderAABB receivers{{-3.0f, -1.0f, -3.0f}, {3.0f, 3.0f, 3.0f}};
+        const VansRenderAABB casters{{-4.0f, -2.0f, -4.0f}, {500.0f, 80.0f, 4.0f}};
+        const glm::vec3 sun(0.0f, 1.0f, 0.0f);
+        const auto nearView = Capture::FitView(receivers, casters, sun, 0);
+        const auto receiverOnly = Capture::FitView(receivers, {}, sun, 0);
+        const auto farView = Capture::FitView({{-100.0f, -100.0f, -100.0f}, {100.0f, 100.0f, 100.0f}},
+            casters, sun, 1);
+        const auto blocker = nearView.viewProjection * glm::vec4(0.0f, 70.0f, 0.0f, 1.0f);
+        const auto receiver = nearView.viewProjection * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        Check(nearView.state.x == 1 && farView.state.y == 1 && blocker.z > 0.0f &&
+            blocker.z < receiver.z && receiver.z < 1.0f, "Local projection omitted a distant sun-side blocker");
+        Check(nearView.sampling.x == receiverOnly.sampling.x && farView.sampling.x > nearView.sampling.x,
+            "Caster extent degraded the near receiver texel footprint");
+        Check(Capture::FitView(receivers, casters, glm::vec3(0.0f), 0).state.x == 0,
+            "An inactive sun published an active projection");
+        std::cout << "[ReflectionSunFit] PASS offRegionCasterDepth=1 nearFootprintIndependent=1 disabled=1\n";
+    }
+    void CheckPartitionManifest()
+    {
+        using Manifest = VansReflectionProbePartitionManifest;
+        using Vans::VansAssetGuid;
+        const Data data = Blank(64);
+        std::string cube, error;
+        Check(Cache::Encode(data, cube, error), error);
+        Manifest manifest;
+        manifest.sceneGuid = VansAssetGuid::FromStableName("ReflectionCache.Contract", "scene");
+        manifest.partitionGuid = VansAssetGuid::FromStableName("ReflectionCache.Contract", "partition");
+        Check(Manifest::ContentDigest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "Reflection manifest digest is not SHA-256");
+        auto& probe = manifest.probes.emplace_back();
+        probe.id = VansAssetGuid::FromStableName("ReflectionCache.Contract", "probe");
+        probe.capturePosition = {10.0f, 2.5f, -5.25f};
+        probe.resolution = data.resolution;
+        probe.mipCount = data.mipCount;
+        probe.bytes = cube.size();
+        probe.checksum = Manifest::ContentDigest(cube);
+
+        std::string bytes, roundtrip;
+        Manifest decoded;
+        Check(manifest.Encode(bytes, error), error);
+        Check(Manifest::Decode(bytes, manifest.sceneGuid, manifest.partitionGuid, decoded, error), error);
+        Check(decoded.Encode(roundtrip, error) && roundtrip == bytes, "Reflection manifest must roundtrip deterministically");
+        Check(!Manifest::Decode(bytes, manifest.sceneGuid, {}, decoded, error) && decoded.probes.front().id == probe.id,
+            "Wrong partition replaced valid reflection manifest");
+        const auto rejectReplacement = [&](std::string_view original, std::string_view replacement) {
+            auto invalid = bytes;
+            const auto pos = invalid.find(original);
+            Check(pos != std::string::npos, "Malformed manifest fixture did not match");
+            invalid.replace(pos, original.size(), replacement);
+            Check(!Manifest::Decode(invalid, manifest.sceneGuid, manifest.partitionGuid, decoded, error) &&
+                decoded.probes.front().id == probe.id, "Invalid manifest replaced a valid manifest");
+        };
+        rejectReplacement("\"mipCount\": 7", "\"mipCount\": 6");
+        rejectReplacement("\"resolution\": 64", "\"resolution\": 64, \"resolution\": 64");
+        rejectReplacement("\"nearPlane\":", "\"version\":");
+        rejectReplacement("\"sceneGuid\":", "\"cacheVersion\": 1, \"sceneGuid\":");
+        rejectReplacement(probe.id.ToString() + ".dds", "../escape.dds");
+        VansReflectionProbeCacheView view;
+        Check(Manifest::InspectCube(decoded.probes.front(), cube, view, error) &&
+            view.texels.data() == cube.data() + Cache::HeaderBytes, "Manifest cube inspection must preserve zero-copy DDS payload");
+        auto invalidCube = cube;
+        invalidCube[Cache::HeaderBytes] = 1;
+        Check(!Manifest::InspectCube(decoded.probes.front(), invalidCube, view, error) &&
+            view.texels.data() == cube.data() + Cache::HeaderBytes, "Finite but corrupted cube passed checksum");
+        const auto duplicate = probe;
+        manifest.probes.push_back(duplicate);
+        Check(!manifest.Encode(roundtrip, error) && roundtrip == bytes, "Duplicate probe identity replaced a valid manifest");
+    }
     struct OutputDirectory
     {
         const std::filesystem::path path = std::filesystem::current_path() / "LOG" /
-            ("reflection_cache_contract_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()));
+            ("RP-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
         OutputDirectory()
         {
             std::filesystem::create_directories(path.parent_path());
@@ -61,6 +140,304 @@ namespace
             Check(!std::filesystem::exists(path), "Test output cleanup failed");
         }
     };
+
+    void CheckAsyncPartitionReads(const std::filesystem::path& target, const Vans::VansDirectoryMount& mount,
+        const Vans::VansSceneReflectionProbeConfig& config, const std::string& dds)
+    {
+        using Clock = std::chrono::steady_clock;
+        using ReadStatus = VansReflectionProbeReadStatus;
+        using Vans::VansIOPriority;
+        auto limits = Vans::VansAsyncIOLimits{};
+        limits.requests = 1;
+        limits.openFiles = 1;
+        limits.bufferBytes = dds.size() * 2;
+        Vans::VansAsyncIO io(limits);
+        VansReflectionProbeReadQueue queue(io, mount, config);
+        const auto& partition = config.partitions.front();
+        const auto id = partition.id;
+        const auto first = partition.probes[0].id;
+        const auto second = partition.probes[1].id;
+        const auto manifestPath = target / Vans::VansDerivedArtifactLayout::ReflectionProbeManifestName;
+        const uint64_t manifestBytes = std::filesystem::file_size(manifestPath);
+        Vans::VansBlockingIOStats blocking;
+        const auto wait = [&](const auto& predicate, const char* error)
+        {
+            const auto deadline = Clock::now() + std::chrono::seconds(10);
+            while (!predicate())
+            {
+                Check(Clock::now() < deadline, error);
+                {
+                    Vans::VansScopedBlockingIOObservation observation(blocking);
+                    queue.Pump();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        };
+        const auto next = [&]
+        {
+            VansReflectionProbeReadResult result;
+            wait([&] { return queue.TryPop(result); }, "Timed out polling a reflection read");
+            return result;
+        };
+        Check(queue.Request(1, id, first, VansIOPriority::High) &&
+            !queue.Request(1, id, second, VansIOPriority::Normal) &&
+            queue.Request(2, id, second, VansIOPriority::Normal), "Reflection read request identity was not preserved");
+        Check(io.Stats().requestedBytes == 0, "Reflection content read started before the worker pump");
+        auto a = next();
+        auto b = next();
+        Check(a.status == ReadStatus::Ready && b.status == ReadStatus::Ready &&
+            a.request != b.request && a.probe != b.probe &&
+            a.cube.texels == std::string_view(dds).substr(Cache::HeaderBytes) &&
+            b.cube.texels.data() == b.buffer.Data() + Cache::HeaderBytes &&
+            io.Stats().actualBytes == manifestBytes + 2 * dds.size(),
+            "Asynchronous VFS did not share the manifest and borrow the exact DDS payload");
+        queue.ClosePartition(id);
+        Check(!queue.IsPartitionDrained(id) && !queue.ReopenPartition(id) &&
+            !queue.Request(3, id, first, VansIOPriority::High), "Closing a partition lost the staged reader leases");
+        a = {};
+        b = {};
+        wait([&] { return queue.IsPartitionDrained(id); }, "Reader partition did not actually drain");
+        Check(queue.ReopenPartition(id), "Could not open a new reflection partition session");
+        Check(queue.Request(3, id, first, VansIOPriority::Normal), "Could not queue cancellation fixture");
+        queue.Pump();
+        queue.Cancel(3);
+        wait([&] { return !queue.HasPendingWork(); }, "Cancelled request failed to reach a terminal state");
+        Check(!queue.TryPop(a), "Cancelled probe was published");
+
+        const auto cubePath = target / Vans::VansDerivedArtifactLayout::ReflectionProbeCubeName(first);
+        {
+            std::fstream file(cubePath, std::ios::binary | std::ios::in | std::ios::out);
+            file.seekp(Cache::HeaderBytes);
+            file.put(1);
+            Check(static_cast<bool>(file), "Could not mutate reflection corruption fixture");
+        }
+        Check(queue.Request(4, id, first, VansIOPriority::High), "Could not queue damaged DDS fixture");
+        a = next();
+        Check(a.status == ReadStatus::Corrupt && !a.buffer && a.cube.texels.empty(),
+            "Corrupt DDS reached the upload handoff");
+        const uint64_t readBytes = io.Stats().actualBytes;
+        Check(queue.Request(5, id, second, VansIOPriority::High), "Could not queue failed partition");
+        b = next();
+        Check(b.status == ReadStatus::Corrupt && io.Stats().actualBytes == readBytes,
+            "Failed partition restarted reads without an explicit reopen");
+        queue.ClosePartition(id);
+        wait([&] { return queue.IsPartitionDrained(id); }, "Damaged partition did not drain");
+        Check(queue.ReopenPartition(id) && queue.Request(6, id, second, VansIOPriority::High),
+            "Could not re-admit a probe after retiring the old read scope");
+        a = next();
+        Check(a.status == ReadStatus::Ready && a.request == 6 &&
+            io.Stats().actualBytes == readBytes + manifestBytes + dds.size(),
+            "A new partition session reused the old manifest or read a cold cube");
+        Check(blocking.operations == 0, "Reflection content pump performed blocking filesystem operations");
+        std::cout << "Reflection async reads PASS sharedManifest=1 demandOnly=1 leaseDrain=1 cancellation=1 corrupt=1 blockingOperations=0\n";
+    }
+
+    void CheckSceneReadBudget(const std::filesystem::path& project, const Vans::VansDirectoryMount& mount)
+    {
+        using Clock = std::chrono::steady_clock;
+        using Vans::VansAssetGuid;
+        using Vans::VansIOPriority;
+        constexpr auto budget = VansReflectionProbeReadQueue::MaximumReadBytes;
+        const auto cube = Blank(512);
+        std::string dds, error;
+        Check(Cache::Encode(cube, dds, error) && dds.size() <= budget && 2 * dds.size() > budget,
+            "Fixture needs two DDS files that cannot share the scene quota");
+        Vans::VansSceneReflectionProbeConfig config;
+        config.sceneGuid = VansAssetGuid::FromStableName("ReflectionStorage.Contract", "quotaScene");
+        uint64_t secondManifestBytes = 0;
+        for (const char* name : {"quotaFirst", "quotaSecond"})
+        {
+            auto& partition = config.partitions.emplace_back();
+            partition.id = VansAssetGuid::FromStableName("ReflectionStorage.Contract", name);
+            auto& probe = partition.probes.emplace_back();
+            probe.id = VansAssetGuid::FromStableName("ReflectionStorage.Contract", partition.id.ToString());
+            probe.resolution = cube.resolution;
+            probe.mipCount = cube.mipCount;
+            VansReflectionProbePartitionManifest manifest;
+            manifest.sceneGuid = config.sceneGuid;
+            manifest.partitionGuid = partition.id;
+            manifest.probes.push_back({probe.id, probe.capturePosition, probe.nearPlane, probe.farPlane,
+                probe.cullingMask, probe.resolution, probe.mipCount, 128u, dds.size(), {}});
+            VansReflectionProbeBakeStorage writer;
+            Check(writer.Prepare(project, manifest, error) && writer.DeletePrevious(error) &&
+                writer.StageCube(probe.id, dds, error) && writer.Commit(error), error);
+            secondManifestBytes = std::filesystem::file_size(
+                writer.Target() / Vans::VansDerivedArtifactLayout::ReflectionProbeManifestName);
+        }
+        Vans::VansAsyncIO io;
+        VansReflectionProbeReadQueue queue(io, mount, config);
+        const auto request = [&](uint64_t ticket, size_t index)
+        {
+            const auto& partition = config.partitions[index];
+            Check(queue.Request(ticket, partition.id, partition.probes[0].id, VansIOPriority::High),
+                "Cannot request a reflection quota fixture");
+        };
+        const auto wait = [&](const auto& ready)
+        {
+            const auto deadline = Clock::now() + std::chrono::seconds(10);
+            do
+            {
+                queue.Pump();
+                const auto stats = io.Stats();
+                Check(stats.peakBufferBytes <= budget &&
+                    stats.openFiles <= VansReflectionProbeReadQueue::MaximumOpenFiles &&
+                    stats.queued + stats.inFlight + stats.completed <= VansReflectionProbeReadQueue::MaximumRequests,
+                    "Reflection channels exceeded the scene I/O quota");
+                if (ready()) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } while (Clock::now() < deadline);
+            Check(false, "Reflection quota fixture timed out");
+        };
+        request(1, 0);
+        VansReflectionProbeReadResult held, second;
+        wait([&] { return queue.TryPop(held); });
+        Check(held.status == VansReflectionProbeReadStatus::Ready && held.buffer.Size() == dds.size(),
+            "The first large DDS did not acquire the quota");
+        const auto before = io.Stats().actualBytes;
+        request(2, 1);
+        wait([&] {
+            const auto stats = io.Stats();
+            return queue.HasPendingWork() && stats.actualBytes == before + secondManifestBytes &&
+                stats.openFiles == 1 && stats.inFlight == 0 && stats.queued == 0 && stats.completed == 0;
+        });
+        Check(!queue.TryPop(second) && io.Stats().bufferBytes == dds.size(),
+            "The second partition read through the first partition's retained quota");
+        held = {};
+        wait([&] { return queue.TryPop(second); });
+        Check(second.status == VansReflectionProbeReadStatus::Ready && second.request == 2,
+            "Returning a delivered buffer did not unblock the next partition");
+        second = {};
+        Check(io.Stats().bufferBytes == 0, "Reflection quota did not return to zero");
+        std::cout << "Reflection scene read quota PASS ddsBytes=" << dds.size()
+            << " peakBytes=" << io.Stats().peakBufferBytes << " capBytes=" << budget << '\n';
+    }
+
+    void CheckPartitionStorage(const std::filesystem::path& project)
+    {
+        using Manifest = VansReflectionProbePartitionManifest;
+        using Vans::VansAssetGuid;
+        Manifest plan;
+        plan.sceneGuid = VansAssetGuid::FromStableName("ReflectionStorage.Contract", "scene");
+        plan.partitionGuid = VansAssetGuid::FromStableName("ReflectionStorage.Contract", "partition");
+        auto data = Blank(32);
+        std::string bytes, error;
+        Check(Cache::Encode(data, bytes, error), error);
+        for (const char* name : {"first", "second"})
+        {
+            VansBakedReflectionProbe record;
+            record.id = VansAssetGuid::FromStableName("ReflectionStorage.Contract", name);
+            record.resolution = data.resolution;
+            record.mipCount = data.mipCount;
+            record.bytes = bytes.size();
+            plan.probes.push_back(record);
+        }
+        Vans::VansDirectoryMount mount;
+        Check(!Vans::VansMountDirectory(project, mount), "Mount reflection project");
+        const auto load = [&](Manifest& loaded) {
+            return VansReflectionProbePartitionStorage::ReadManifest(mount, plan.sceneGuid, plan.partitionGuid, loaded, error);
+        };
+        const auto complete = [&](const Manifest& requested) {
+            VansReflectionProbeBakeStorage writer;
+            Check(writer.Prepare(project, requested, error) && writer.DeletePrevious(error), error);
+            for (const auto& p : requested.probes) Check(writer.StageCube(p.id, bytes, error), error);
+            Check(writer.Commit(error), error);
+            return writer.Target();
+        };
+        const auto target = complete(plan);
+        Manifest before;
+        Check(load(before) && before.probes.size() == 2, "Committed partition could not be read through VFS");
+        {
+            VansReflectionProbeBakeStorage locked;
+            Check(locked.Prepare(project, plan, error), error);
+            const auto manifestPath = target / Vans::VansDerivedArtifactLayout::ReflectionProbeManifestName;
+            const HANDLE handle = CreateFileW(manifestPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            Check(handle != INVALID_HANDLE_VALUE, "Could not lock published reflection manifest");
+            const bool deleted = locked.DeletePrevious(error);
+            CloseHandle(handle);
+            Manifest stillVisible;
+            Check(!deleted && !locked.DeletionCommitted() && load(stillVisible) && stillVisible.probes.size() == 2,
+                "Manifest deletion failure invalidated the existing reflection publication");
+        }
+        auto otherPlan = plan;
+        otherPlan.partitionGuid = VansAssetGuid::FromStableName("ReflectionStorage.Contract", "other");
+        const auto otherTarget = complete(otherPlan);
+        const auto staging = project / "Library" / "ReflectionProbeBake" / "stage";
+        const auto cubeName = Vans::VansDerivedArtifactLayout::ReflectionProbeCubeName(plan.probes.front().id);
+        const auto stagedCube = staging / cubeName;
+        const auto unfinished = staging / (cubeName.u8string() + ".tmp.12345");
+        const auto otherCube = otherTarget / cubeName;
+        std::filesystem::create_directories(staging);
+        { std::ofstream file(stagedCube); file << "old stage"; }
+        { std::ofstream file(unfinished); file << "interrupted write"; }
+        Check(load(before) && std::filesystem::exists(unfinished), "Read-only load cleaned abandoned staging");
+        {
+            VansReflectionProbeBakeStorage owner;
+            Check(owner.Prepare(project, otherPlan, error), error);
+            Check(std::filesystem::is_empty(staging) && std::filesystem::exists(otherCube) && load(before),
+                "Preparing another partition did not reclaim the single project stage while preserving publications");
+            { std::ofstream file(stagedCube); file << "active stage"; }
+            VansReflectionProbeBakeStorage concurrent;
+            Check(!concurrent.Prepare(project, plan, error) && std::filesystem::exists(stagedCube) && load(before),
+                "A concurrent writer for another partition entered the project stage");
+        }
+        Check(!std::filesystem::exists(staging) && std::filesystem::exists(otherCube),
+            "Leaving a prepared transaction did not release the project stage");
+        const auto foreign = target / "foreign.txt";
+        { std::ofstream file(foreign); file << "owner"; }
+        {
+            VansReflectionProbeBakeStorage reject;
+            Check(!reject.Prepare(project, plan, error) && std::filesystem::exists(foreign),
+                "Preflight touched a foreign file");
+        }
+        std::filesystem::remove(foreign);
+        {
+            VansReflectionProbeBakeStorage interrupted;
+            Manifest stillVisible;
+            Check(interrupted.Prepare(project, plan, error) && load(stillVisible),
+                "Prepare removed the existing publication");
+            Check(interrupted.DeletePrevious(error) && !load(stillVisible) &&
+                interrupted.StageCube(plan.probes.front().id, bytes, error) &&
+                !interrupted.Commit(error) && !load(stillVisible), "Partial partition became visible after deletion");
+        }
+        Check(complete(plan) == target && load(before), "Complete replacement could not be loaded");
+        Vans::VansContentLocator cube;
+        std::string payload;
+        Check(!VansReflectionProbePartitionStorage::Locate(mount, plan.sceneGuid, plan.partitionGuid,
+            plan.probes[0].id, cube) && !Vans::VansReadAll(cube, payload, bytes.size()) && payload == bytes,
+            "Committed cube did not round trip through VFS");
+
+        Vans::VansSceneReflectionProbeConfig config;
+        config.sceneGuid = plan.sceneGuid;
+        auto& partition = config.partitions.emplace_back();
+        partition.id = plan.partitionGuid;
+        for (const auto& record : plan.probes)
+        {
+            auto& authored = partition.probes.emplace_back();
+            authored.id = record.id;
+            authored.resolution = record.resolution;
+            authored.mipCount = record.mipCount;
+        }
+        partition.probes.back().enabled = false;
+        uint64_t copied = 0;
+        const auto packaged = project / "P";
+        Check(VansReflectionProbePartitionStorage::CopyForPackage(mount, packaged, config, copied, error) && copied == 2, error);
+        Vans::VansDirectoryMount packageMount;
+        Manifest loaded;
+        Check(!Vans::VansMountDirectory(packaged, packageMount) &&
+            VansReflectionProbePartitionStorage::ReadManifest(packageMount, plan.sceneGuid, plan.partitionGuid, loaded, error) &&
+            loaded.probes.size() == 1 && loaded.probes.front().id == plan.probes.front().id,
+            "Package did not contain exactly its enabled reflection dependency");
+        partition.probes.front().capturePosition[0] += 1.0f;
+        Check(!VansReflectionProbePartitionStorage::CopyForPackage(mount, project / "P2", config, copied, error),
+            "Package accepted a different capture transform");
+        partition.probes.front().capturePosition[0] -= 1.0f;
+        partition.probes.back().enabled = true;
+        CheckAsyncPartitionReads(target, mount, config, bytes);
+        CheckSceneReadBudget(project, mount);
+        std::cout << "Reflection partition storage PASS preflight=1 lockedManifestPreserved=1 deleteBeforeWrite=1 partialRejected=1 "
+            "staleStagingIsolated=1 concurrentWriterRejected=1 VFSReload=1 packageClosure=1\n";
+    }
 
     // 独立 Vulkan 装置执行生产 GGX shader；不启动编辑器，也不增加运行时格式分支。
     struct GPU
@@ -296,6 +673,12 @@ bool TestReflectionProbeCacheContract()
             Check(Cache::Encode(data, encoded, error), error);
             Check(Word(encoded, 0) == 0x20534444 && Word(encoded, 1) == 124 && Word(encoded, 19) == 32 && Word(encoded, 21) == 0x30315844 &&
                 Word(encoded, 32) == 10 && Word(encoded, 33) == 3 && Word(encoded, 34) == 4 && Word(encoded, 35) == 1 && encoded.size() == offset + 148, "DDS standard header");
+            VansReflectionProbeCacheView view;
+            Check(Cache::Inspect(encoded, view, error) && view.texels.data() == encoded.data() + 148 &&
+                view.texels.size() == offset && view.resolution == resolution && view.mipCount == mips &&
+                view.surfaces.size() == surfaces.size(), "DDS inspection must borrow the original payload");
+            Check(!Cache::Inspect(std::string_view(encoded).substr(0, 147), view, error) &&
+                view.texels.data() == encoded.data() + 148, "Malformed DDS replaced borrowed payload");
             Data decoded; Check(Cache::Decode(encoded, decoded, error) && decoded.texels == data.texels, "Byte exact codec round trip");
             auto reject = [&](const std::string& bad) { Data preserved = data; Check(!Cache::Decode(bad, preserved, error) && preserved.texels == data.texels && preserved.resolution == resolution, "Malformed input replaced valid data"); ++malformed; };
             reject(encoded.substr(0, 147)); reject(encoded.substr(0, encoded.size() - 1)); reject(encoded + '\0');
@@ -312,6 +695,9 @@ bool TestReflectionProbeCacheContract()
         Check(!saved && Cache::Load(file, loaded, error) && loaded.texels == data.texels, "Failed atomic replacement lost old cache");
         changed.texels[1] = 0x7c; Check(!Cache::Save(file, changed, error), "Non-finite save accepted");
         Check(Cache::Load(file, loaded, error) && loaded.texels == data.texels, "Rejected save changed target");
+        CheckPartitionManifest();
+        CheckLocalSunProjection();
+        CheckPartitionStorage(output.path);
         output.Clear();
         std::cout << "Reflection cache CPU PASS resolutions=5 payloadBytes=" << totalBytes << " malformed=" << malformed << " atomicFailurePreservesTarget=1\n";
         return true;

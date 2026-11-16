@@ -15,6 +15,7 @@ namespace Vans
 namespace Vans::EditorAPI
 {
 	class IPcgEditorAPI;
+	class IRenderEditorAPI;
 	class IRuntimeCommandHistoryEditorAPI;
 	class ISceneInteractionEditorAPI;
 	class ITerrainEditorAPI;
@@ -28,6 +29,7 @@ namespace VansGraphics
 		static Vans::VansEditorHistoryService Compose(
 			Vans::EditorAPI::IRuntimeCommandHistoryEditorAPI& runtimeHistoryAPI,
 			Vans::EditorAPI::IPcgEditorAPI& pcgAPI,
+			Vans::EditorAPI::IRenderEditorAPI& renderAPI,
 			Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI,
 			Vans::EditorAPI::ITerrainEditorAPI& terrainAPI,
 			Vans::VansSceneDocument* sceneDocument,

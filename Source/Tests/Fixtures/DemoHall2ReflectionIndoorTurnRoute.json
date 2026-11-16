@@ -1,0 +1,13 @@
+{
+  "warmupCycles": 1,
+  "keys": [
+    {"seconds": 0, "position": [519.759, 28.45, 124.183], "rotation": [-2, 90, 0]},
+    {"seconds": 5, "position": [519.759, 28.45, 124.183], "rotation": [-2, 90, 0]},
+    {"seconds": 17, "position": [519.759, 28.45, 124.183], "rotation": [-2, -270, 0]},
+    {"seconds": 22, "position": [525.58, 28.31, 120.2], "rotation": [-2, -450, 0]},
+    {"seconds": 26, "position": [525.58, 28.31, 120.2], "rotation": [-2, -450, 0]},
+    {"seconds": 30, "position": [525.58, 28.31, 115.5], "rotation": [-2, -450, 0]},
+    {"seconds": 34, "position": [525.58, 28.31, 120.2], "rotation": [-2, -450, 0]},
+    {"seconds": 39, "position": [519.759, 28.45, 124.183], "rotation": [-2, -630, 0]}
+  ]
+}

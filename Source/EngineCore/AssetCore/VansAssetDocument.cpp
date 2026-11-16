@@ -5,9 +5,10 @@
 #include "Storage/VansFileStorage.h"
 #include "Storage/VansJsonFileStorage.h"
 #include "VansAssetDocumentJson.h"
+#include "../IOCore/VansReadFile.h"
+#include "../Util/VansFileFingerprint.h"
 
 #include <nlohmann/json.hpp>
-#include <system_error>
 #include <utility>
 
 namespace Vans
@@ -15,28 +16,11 @@ namespace Vans
 namespace
 {
 VansAssetFileFingerprint FingerprintLoadedAssetBytes(
-    const std::filesystem::path& path,
-    const std::string& bytes,
-    std::string& error)
+    const VansReadFileLease& file,
+    const std::string& bytes)
 {
-    VansAssetFileFingerprint fingerprint;
-    std::error_code ec;
-    fingerprint.lastWriteTime = std::filesystem::last_write_time(path, ec);
-    if (ec)
-    {
-        error = ec.message();
-        return fingerprint;
-    }
-    fingerprint.exists = true;
-    fingerprint.size = bytes.size();
-    std::uint64_t hash = 14695981039346656037ull;
-    for (const unsigned char value : bytes)
-    {
-        hash ^= value;
-        hash *= 1099511628211ull;
-    }
-    fingerprint.contentHash = hash;
-    return fingerprint;
+    return {true, file.Size(), FileWriteTimeTicks(file.Metadata()),
+        ComputeMemoryFnv1a64(bytes.data(), bytes.size())};
 }
 }
 
@@ -56,20 +40,22 @@ VansAssetFileFingerprint VansAssetDocument::Fingerprint(const std::filesystem::p
 {
 	VansScopedIOContext ioContext(
 		VansIODomain::Authoring, "AssetDocument.Fingerprint", false);
-    VansAssetFileFingerprint fingerprint;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec))
-        return fingerprint;
-    if (ec)
+    VansReadFileLease file;
+    if (const auto openError = VansOpenRead(path, file))
     {
-        error = ec.message();
-        return fingerprint;
+        // 新建文档的保存前检查允许目标尚不存在。
+        if (openError.code != VansIOErrorCode::NotFound)
+        {
+            error = openError.Message();
+            VansIOAudit::Record(VansIOAudit::CurrentContext(), VansIOOperation::Read, path, false);
+        }
+        return {};
     }
 
     std::string bytes;
-    if (!VansFileStorage::ReadAllBytes(path, bytes, error))
+    if (!VansFileStorage::ReadAllBytes(file, path, bytes, error))
         return {};
-	return FingerprintLoadedAssetBytes(path, bytes, error);
+    return FingerprintLoadedAssetBytes(file, bytes);
 }
 
 void VansAssetDocument::Reset()
@@ -90,8 +76,15 @@ bool VansAssetDocument::Load(const std::filesystem::path& path, std::string& err
     Reset();
     try
     {
+        VansReadFileLease file;
+        if (const auto openError = VansOpenRead(path, file))
+        {
+            error = openError.Message();
+            VansIOAudit::Record(VansIOAudit::CurrentContext(), VansIOOperation::Read, path, false);
+            return false;
+        }
 		std::string bytes;
-		if (!VansFileStorage::ReadAllBytes(path, bytes, error))
+		if (!VansFileStorage::ReadAllBytes(file, path, bytes, error))
 			return false;
         AssetDocumentJson root;
 		if (!VansJsonDocumentCodec::Parse(bytes, root, error))
@@ -103,9 +96,7 @@ bool VansAssetDocument::Load(const std::filesystem::path& path, std::string& err
         }
         *m_Root = DecodeSerializedValueJson(root);
         m_Path = std::filesystem::absolute(path).lexically_normal();
-		m_LoadedFingerprint = FingerprintLoadedAssetBytes(m_Path, bytes, error);
-        if (!m_LoadedFingerprint.exists)
-            return false;
+        m_LoadedFingerprint = FingerprintLoadedAssetBytes(file, bytes);
         m_Loaded = true;
         m_CurrentStateId = 1;
         m_SavedStateId = 1;

@@ -10,13 +10,8 @@ bool VansNavigationMeshStorage::Load(const std::filesystem::path& path,
     std::shared_ptr<const VansNavigationMeshAsset>& asset, std::string& error)
 try
 {
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) { error = "Could not read navigation asset size: " + ec.message(); return false; }
-    if (size == 0 || size > VansNavigationMeshCodec::maximumAssetBytes)
-    { error = "Navigation asset exceeds byte capacity or is empty"; return false; }
     std::string bytes;
-    return VansFileStorage::ReadByteRange(path,0,size,bytes,error) &&
+    return VansFileStorage::ReadAllBytes(path, bytes, error, VansNavigationMeshCodec::maximumAssetBytes) &&
         VansNavigationMeshCodec::Decode(bytes,asset,error);
 }
 catch(const std::bad_alloc&) { error="Navigation asset load allocation failed"; return false; }

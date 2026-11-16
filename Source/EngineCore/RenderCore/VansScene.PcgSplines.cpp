@@ -9,6 +9,7 @@
 #include "WaterCore/VansWaterSystem.h"
 #include "WaterCore/VansWaterGeometryClipmap.h"
 #include "../RuntimeCore/VansThreadContract.h"
+#include "../TerrainCore/VansTerrainBrush.h"
 #include <cstring>
 #include <mutex>
 #include <cmath>
@@ -211,17 +212,23 @@ std::shared_ptr<const Vans::VansTerrainAsset> VansScene::ResolveEffectiveTerrain
     return Vans::VansProjectManager::Get().GetAssetObjectRepository().ResolveLatest<Vans::VansTerrainAsset>(guid);
 }
 
-bool VansScene::PublishSplineField(std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> field, std::string& error)
+bool VansScene::PublishSplineField(std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> field,
+    std::string& error, bool retainFixedProbeLayout, const Vans::VansTerrainDirtyRect* changedHeights)
 {
     if (!field || !field->effectiveTerrain) {error="Incomplete spline field cannot be published.";return false;}
     if (field==m_SplineField) return true;
     if (m_WaterSystem && !VansWaterGeometryClipmap::ValidateRiverFieldBudget(*field,GetWaterConfig().m_Geometry,error)) return false;
     if (!UpdateSplineSurfaceRenderNodes(*field,error)) return false;
     const bool terrainChanged=!m_SplineField || m_SplineField->effectiveTerrain!=field->effectiveTerrain;
+    const bool entire=!m_SplineField || m_SplineField->terrainFingerprint!=field->terrainFingerprint ||
+        m_SplineField->resolution!=field->resolution;
+    const auto* localHeights = !entire && changedHeights && changedHeights->valid ? changedHeights : nullptr;
     if (terrainChanged && m_TerrainPhysicsNode)
     {
         auto& physics=VansEngine::VansPhysicsSystem::GetInstance();
-        bool collisionUpdated=false;
+        bool collisionUpdated = localHeights && m_TerrainPhysicsNode->UpdateSurfaceRegion(
+            m_SplineField->effectiveTerrain, field->effectiveTerrain, *localHeights);
+        if (!collisionUpdated)
         {
             std::lock_guard<std::mutex> guard(physics.GetSimulationMutex());
             collisionUpdated=m_TerrainPhysicsNode->UpdateSurface(field->effectiveTerrain);
@@ -240,12 +247,11 @@ bool VansScene::PublishSplineField(std::shared_ptr<const Vans::VansPcgSplineFiel
     if (terrainChanged && m_TerrainRenderNode)
     {
         const auto& terrain=*field->effectiveTerrain;
-        const bool entire=!m_SplineField || m_SplineField->terrainFingerprint!=field->terrainFingerprint ||
-            m_SplineField->resolution!=field->resolution;
         const auto upload=[&](std::uint32_t x,std::uint32_t y,std::uint32_t width,std::uint32_t height) {
             if (!width || !height) return;
             VansRenderTerrainRegionUpload change;
             change.assetGuid=field->terrainGuid.ToString();change.x=x;change.y=y;change.width=width;change.height=height;
+            change.retainFixedProbeLayout = retainFixedProbeLayout && !entire;
             change.bytes.resize(std::size_t(width)*height*sizeof(std::uint16_t));
             for (std::uint32_t row=0;row<height;++row)
                 std::memcpy(change.bytes.data()+std::size_t(row)*width*2,
@@ -253,6 +259,7 @@ bool VansScene::PublishSplineField(std::shared_ptr<const Vans::VansPcgSplineFiel
             QueueTerrainRegionUpload(std::move(change));
         };
         if (entire) upload(0,0,terrain.width,terrain.height);
+        else if (localHeights) upload(localHeights->minX,localHeights->minY,localHeights->Width(),localHeights->Height());
         else for (const auto key:field->changedTiles)
         {
             const std::uint32_t tx=static_cast<std::uint32_t>(key),tz=static_cast<std::uint32_t>(key>>32);

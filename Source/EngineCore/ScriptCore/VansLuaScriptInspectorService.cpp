@@ -1,4 +1,5 @@
 #include "VansLuaScriptInspectorService.h"
+#include "VansLuaFileReader.h"
 #include "VansScriptContext.h"
 #include "../Util/VansCursorMode.h"
 
@@ -316,10 +317,11 @@ LuaScriptFieldDefaultsResult VansLuaScriptInspectorService::BuildDefaultFieldDat
         return result;
     }
     luaL_openlibs(state.get());
+    VansInstallLuaFileReaders(state.get());
     InstallEditorLuaStubs(state.get());
     VansInstallLuaProjectSearchPath(state.get(), projectRoot);
 
-    if (luaL_loadfile(state.get(), absolutePath.string().c_str()) != LUA_OK ||
+    if (VansLoadLuaFile(state.get(), absolutePath) != LUA_OK ||
         lua_pcall(state.get(), 0, 1, 0) != LUA_OK)
     {
         result.message = lua_tostring(state.get(), -1) ? lua_tostring(state.get(), -1) : "Cannot load Lua script";

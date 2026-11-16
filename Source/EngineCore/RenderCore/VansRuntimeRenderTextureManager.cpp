@@ -58,6 +58,13 @@ bool VansRuntimeRenderTextureManager::Remove(const std::string& name)
 	return true;
 }
 
+VansTexture* VansRuntimeRenderTextureManager::Release(const std::string& name)
+{
+    const auto found=m_RuntimeRenderTextures.find(name);
+    if(found==m_RuntimeRenderTextures.end())return nullptr;
+    auto* texture=found->second;m_RuntimeRenderTextures.erase(found);return texture;
+}
+
 void VansRuntimeRenderTextureManager::Clear()
 {
 	for (auto& kv : m_RuntimeRenderTextures)

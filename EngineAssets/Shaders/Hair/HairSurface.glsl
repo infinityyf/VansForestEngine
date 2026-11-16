@@ -4,6 +4,7 @@
 #define VANS_SURFACE_COOKIES
 #include "../Common/CameraData.glsl"
 #define LightCBBind 0
+#define VANS_WORLD_SHADOW_RECEIVER
 #include "../Lights/LightsData.glsl"
 #include "HairIndirectLighting.glsl"
 #include "../BRDF/BRDFHair.glsl"

@@ -1,13 +1,16 @@
 #pragma once
 
 #include "VansGISettings.h"
+#include "VansGIWorldProbeKey.h"
 #include "VansLayoutConstraints.h"
 #include "../GeometryCore/VansSceneGeometrySnapshot.h"
 #include <array>
 #include <memory>
+#include <map>
 
 namespace VansGraphics
 {
+    class VansRenderBoundsIndex;
     constexpr uint32_t GIInvalidAddress = UINT32_MAX;
     constexpr uint32_t GIMaxLayoutDepth = 24u;
     constexpr uint32_t GILeafAddressBit = 0x80000000u;
@@ -24,7 +27,7 @@ namespace VansGraphics
         // x：子节点首址，或带高位标记的叶地址；yzw：分割面的世界坐标位模式。
         // 直接比较上传的分割面，避免反复归一化造成边界错侧。
         glm::uvec4 addressAndSplit{GIInvalidAddress, 0u, 0u, 0u};
-        glm::uvec4 lighting{GIInvalidAddress, GIInvalidAddress, 0u, 0u}; // 独立父层记录、父节点；命中叶时不读取。
+        glm::uvec4 lighting{GIInvalidAddress, GIInvalidAddress, 0u, 0u}; // 父层记录、父节点、邻域覆盖记录（索引加一）、保留。
         bool IsBranch() const { return (addressAndSplit.x & GILeafAddressBit) == 0u; }
         uint32_t LeafAddress() const
         { return IsBranch() || addressAndSplit.x == GIInvalidAddress ? GIInvalidAddress : addressAndSplit.x & ~GILeafAddressBit; }
@@ -76,7 +79,13 @@ namespace VansGraphics
     public:
         bool Build(const std::vector<GIResolvedRegion>& regions, const GIProbePlacementSettings& settings,
             const VansSceneGeometrySnapshot& geometry, const IVansLayoutConstraints* constraints,
-            std::string& error);
+            std::string& error, bool fixedWorld = false, const VansRenderBoundsIndex* receivers = nullptr);
+        bool BuildFixedWorld(const GIResolvedRegion& domain, const VansGIFixedWorldSettings& settings,
+            const VansSceneGeometrySnapshot& geometry, const IVansLayoutConstraints* constraints,
+            uint64_t sceneEpoch, std::string& error, const VansRenderBoundsIndex* receivers = nullptr);
+        const std::vector<VansGIWorldProbeKey>& WorldKeys() const { return m_WorldKeys; }
+        bool IsFixedWorld() const { return m_IsFixedWorld; }
+        const std::map<std::array<uint32_t,3>,uint32_t>& FixedRoots() const { return m_FixedRoots; }
         uint32_t LocateLeaf(uint32_t region, const glm::vec3& position, uint32_t* visitedNodes = nullptr) const;
         uint32_t LocateNode(uint32_t region, const glm::vec3& position, uint32_t* visitedNodes = nullptr) const;
         const std::vector<GIProbeLayoutRegion>& Regions() const { return m_Regions; }
@@ -99,6 +108,9 @@ namespace VansGraphics
         std::vector<std::array<uint32_t, 6>> m_CoarseNeighbors;
         std::vector<GIProbeLayoutStencil> m_Stencils;
         GIProbeLayoutStats m_Stats;
+        std::vector<VansGIWorldProbeKey> m_WorldKeys;
+        bool m_IsFixedWorld = false;
+        std::map<std::array<uint32_t,3>,uint32_t> m_FixedRoots;
     };
 
     // 单一只读 GPU 寻址数据；规则布局只携带区域记录，不复制规则网格的位置。

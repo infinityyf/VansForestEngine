@@ -10,6 +10,8 @@
 
 namespace Vans
 {
+	class VansDirectoryMount;
+
 	struct VansShaderArtifactPrepareResult
 	{
 		VansShaderCompileResult compileResult;
@@ -66,11 +68,13 @@ namespace Vans
 		bool TryLoadArtifact(
 			const VansShaderCompileRequest& request,
 			const std::filesystem::path& root,
+			const VansDirectoryMount& mount,
 			const std::string& artifactKey,
 			VansShaderArtifactPrepareResult& outResult) const;
 		bool TryLoadActive(
 			const VansShaderCompileRequest& request,
 			const std::filesystem::path& root,
+			const VansDirectoryMount& mount,
 			VansShaderArtifactPrepareResult& outResult) const;
 		bool PersistImmutableArtifact(
 			const VansShaderCompileRequest& request,

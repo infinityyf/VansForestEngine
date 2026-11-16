@@ -172,6 +172,8 @@ namespace VansGraphics
 		// Per-frame update, called by VansScene.
 		void Update(const VansAnimationFrameContext& context);
 		void PrepareAnimationFrame(const VansAnimationFrameContext& context);
+		bool CanPreparePoseInWorker() const;
+		void PreparePoseInWorker(float deltaTime, const glm::mat4& ownerWorld);
 		void GatherAnimationWorldQueries();
 		void ResolveAnimationWorldQueries(const std::vector<VansWorldQueryResult>& results);
 		bool HasAnimationWorldQueries() const;

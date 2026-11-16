@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#define GI_LAYOUT_ACCESS
+#include "../GI/GIProbeQueueRoot.glsl"
+layout(local_size_x=128) in;
+layout(set=0,binding=13,std430) coherent buffer GIAllocationAvailability
+{
+    uint words[];
+} availabilityMask;
+
+// Each group covers the 1024 slots represented by one hierarchy branch.
+shared uint slotFlags[128];
+shared uint exhaustedByLeaf[32];
+
+void main()
+{
+    uint directory=giLayout.words[4].x,frame=queueInput.value.frame.x;
+    uvec4 pool=giLayout.words[directory+1u];
+    uint requestHeader=directory+pool.z;
+    if(min(giLayout.words[requestHeader].x,pool.w)==0u)return;
+
+    uint lane=gl_LocalInvocationIndex,branch=gl_WorkGroupID.x;
+    uint leafWords=(pool.y+31u)/32u;
+    uint flags=0u;
+    for(uint round=0u;round<8u;++round)
+    {
+        uint slot=branch*1024u+round*128u+lane;
+        if(slot>=pool.y)break;
+        uvec4 old=giLayout.words[directory+pool.x+slot];
+        bool exhausted=old.y==0xffffffffu;
+        bool available=!exhausted && (old.x==GI_INVALID_ADDRESS || (old.z!=frame && old.w!=frame));
+        if(available)flags|=1u<<round;
+        if(exhausted)flags|=1u<<(round+8u);
+    }
+    slotFlags[lane]=flags;
+    barrier();
+
+    if(lane<32u)
+    {
+        uint round=lane/4u,firstLane=(lane%4u)*32u;
+        uint mask=0u,exhausted=0u;
+        for(uint bit=0u;bit<32u;++bit)
+        {
+            uint flags=slotFlags[firstLane+bit];
+            mask|=((flags>>round)&1u)<<bit;
+            exhausted+=(flags>>(round+8u))&1u;
+        }
+        uint leaf=branch*32u+lane;
+        if(leaf<leafWords)availabilityMask.words[leaf]=mask;
+        exhaustedByLeaf[lane]=exhausted;
+    }
+    barrier();
+
+    if(lane==0u)
+    {
+        uint exhausted=0u;
+        for(uint leaf=0u;leaf<32u;++leaf)exhausted+=exhaustedByLeaf[leaf];
+        // The allocator consumes the temporary count before rebuilding branch masks.
+        availabilityMask.words[leafWords+branch]=exhausted;
+    }
+}

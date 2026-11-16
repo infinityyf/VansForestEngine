@@ -255,6 +255,7 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
         if (!VansPcgSplineEvaluator::Evaluate(spline,asset.sampleSpacing,asset.curveTolerance,curve.evaluated,error))
         {error=spline.name+": "+error;return {};}
         auto identity=asset;identity.splines={spline};
+        identity.terrainHeightOverrides.clear();
         auto& shape=identity.splines.front();
         // 道路显示方式和投影深度只影响渲染代理，不应使地形/植被控制纹理失效。
         shape.roadRenderMode=VansPcgRoadRenderMode::Mesh;shape.projectedDepth=2.0f;shape.roadDecalMaterial={};shape.decalSortPriority=0;
@@ -320,6 +321,31 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
     }
     if (index.size()>VANS_SPLINE_MAX_ATLAS_PAGES) {error="Spline field resident tile budget exceeded (2048).";return {};}
     auto effective=std::make_shared<VansTerrainAsset>(*terrain);
+    std::vector<bool> heightOverrideMask;
+    std::uint64_t overrideFingerprint = 0;
+    if (!asset.terrainHeightOverrides.empty())
+    {
+        heightOverrideMask.resize(effective->heights.size(), false);
+        VansPcgSplineAsset overrideIdentity;
+        overrideIdentity.terrainHeightOverrides = asset.terrainHeightOverrides;
+        overrideFingerprint = VansPcgSplineAssetCodec::ContentHash(overrideIdentity);
+        const auto firstSample = [size](float world, std::uint32_t count) {
+            const double sample = (double(world) / size + 0.5) * count - 0.5;
+            return static_cast<std::uint32_t>(std::ceil(std::clamp(sample, 0.0, double(count))));
+        };
+        for (const auto& bounds : asset.terrainHeightOverrides)
+        {
+            const auto x0 = firstSample(bounds.minimum[0], terrain->width);
+            const auto x1 = firstSample(bounds.maximum[0], terrain->width);
+            const auto z0 = firstSample(bounds.minimum[1], terrain->height);
+            const auto z1 = firstSample(bounds.maximum[1], terrain->height);
+            for (auto z = z0; z < z1; ++z)
+            {
+                const auto row = heightOverrideMask.begin() + std::size_t(z) * terrain->width;
+                std::fill(row + x0, row + x1, true);
+            }
+        }
+    }
     const auto terrainRegion=[&](std::uint32_t tx,std::uint32_t tz) {
         const double x0=double(tx)*VANS_SPLINE_TILE_SIZE/output->resolution;
         const double z0=double(tz)*VANS_SPLINE_TILE_SIZE/output->resolution;
@@ -340,6 +366,11 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
             fingerprint=ContinueUint64LittleEndianFnv1a64(fingerprint,curves[c.curve].hash);
             terrainShapeFingerprint=ContinueUint64LittleEndianFnv1a64(
                 terrainShapeFingerprint,curves[c.curve].terrainShapeHash);
+        }
+        if (overrideFingerprint != 0)
+        {
+            fingerprint = ContinueUint64LittleEndianFnv1a64(fingerprint, overrideFingerprint);
+            terrainShapeFingerprint = ContinueUint64LittleEndianFnv1a64(terrainShapeFingerprint, overrideFingerprint);
         }
         const auto old=previous?previous->FindTile(tx,tz):nullptr;
         const bool reuse=old && old->fingerprint==fingerprint;
@@ -441,6 +472,7 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
         for (int z=region[1];z<region[3];++z) for (int x=region[0];x<region[2];++x)
         {
             const auto pixel=std::size_t(z)*terrain->width+x;
+            if (!heightOverrideMask.empty() && heightOverrideMask[pixel]) continue;
             if (old && old->terrainShapeFingerprint==terrainShapeFingerprint && previous->terrainFingerprint==output->terrainFingerprint)
             {effective->heights[pixel]=previous->effectiveTerrain->heights[pixel];continue;}
             const glm::vec2 world((float(x)+.5f)/terrain->width*size-size*.5f,(float(z)+.5f)/terrain->height*size-size*.5f);

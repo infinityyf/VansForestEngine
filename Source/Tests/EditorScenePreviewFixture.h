@@ -82,7 +82,7 @@ struct ScenePreviewFixture
     }
 
     nlohmann::json Load(const std::string& projectRoot, const std::string& scenePath = {}, bool applyProjectRendering = false,
-        RuntimeSceneLoadMode mode = RuntimeSceneLoadMode::Editor)
+        RuntimeSceneLoadMode mode = RuntimeSceneLoadMode::Editor, const nlohmann::json& giOverride = nullptr)
     {
         Vans::VansProjectOpenRequest open;
         open.m_ProjectRootPath = projectRoot;
@@ -137,7 +137,13 @@ struct ScenePreviewFixture
             std::cerr<<"[ScenePreviewDocument] "<<diagnostic.propertyPointer<<": "<<diagnostic.message<<'\n';
         Check(bool(document),"Scene preview authoring document failed to load");
         Check(document.document->RefreshPrefabView(error),error);
-        const auto expanded=Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(document.document->SerializedRootSnapshot());
+        auto expanded=Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(document.document->SerializedRootSnapshot());
+        // 在同一生产 Scene loader 初始化前选择 GI；不先初始化另一套资源，也不写项目文件。
+        if(!giOverride.is_null())
+        {
+            Check(giOverride.is_object(),"GI scene fixture override must be an object");
+            expanded["settings"]["globalIllumination"].merge_patch(nlohmann::ordered_json::parse(giOverride.dump()));
+        }
         Check(Vans::ComputeFileFingerprint(path,after,&error),error);
         Check(before.size==after.size && before.writeTime==after.writeTime && before.contentHash==after.contentHash,
             "Scene source changed while the fixture expanded prefabs");

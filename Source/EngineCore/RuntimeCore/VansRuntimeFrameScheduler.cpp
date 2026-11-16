@@ -78,5 +78,8 @@ void VansRuntimeFrameScheduler::RunGameplay(
 		VansEventBus::Get().Flush(VansEventLane::RenderPrep);
 		VansEventBus::Get().Flush(VansEventLane::Diagnostics);
 	}
+
+	if (policy.m_IsGameplayActive)
+		runtimePort.AdvanceCrowd(context);
 }
 } // namespace Vans

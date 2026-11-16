@@ -18,7 +18,10 @@ float GI_ClampReceiverBias(float requested, float distanceToObstacle, float epsi
 #ifdef GI_RECEIVER_BIAS_BINDING
 #define GI_RECEIVER_BIAS_READ_GLSL
 #include "../GI/GIReceiverVisibilityData.glsl"
-layout(set=1,binding=GI_RECEIVER_BIAS_BINDING,std430) readonly buffer ReceiverBiasInput
+#ifndef GI_RECEIVER_BIAS_SET
+#define GI_RECEIVER_BIAS_SET 1
+#endif
+layout(set=GI_RECEIVER_BIAS_SET,binding=GI_RECEIVER_BIAS_BINDING,std430) readonly buffer ReceiverBiasInput
 {
     uvec4 receiverBiasHeader;
     GIReceiverBiasRecord receiverBiasRecords[];

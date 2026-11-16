@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/SSGI/SSGIAngularPartition.glsl"
+layout(local_size_x=32) in;
+layout(set=1,binding=0,std430) readonly buffer Scores {float scores[];};
+layout(set=1,binding=1,std430) writeonly buffer Measures {vec4 measures[];};
+layout(set=1,binding=2,std430) writeonly buffer Records {uvec4 records[];};
+shared uint leaves[32];
+void main()
+{
+    uint lane=gl_LocalInvocationIndex,scenario=gl_WorkGroupID.x;
+    if(lane==0u)
+    {
+        float values[16];for(uint root=0u;root<16u;++root)
+        {
+            values[root]=scores[scenario*16u+root];
+            if(scenario>=1024u)
+            {
+                vec3 direction=SSGI_PartitionDirectionMeasure(SSGI_PartitionPack(root,vec2(0.5))).xyz;
+                values[root]=SSGI_LumenImportanceScore(max(SSGI_DiffuseGuideBRDF(direction.z),0.0),0.0);
+            }
+        }
+        SSGI_BuildAngularPartition(values,leaves);
+    }
+    barrier();
+    if(lane>=SSGI_PARTITION_COUNT)return;
+    uint leaf=leaves[lane];
+    uint packed=SSGI_PartitionPack(leaf,SSGI_PartitionJitter(scenario,17u,leaf));
+    measures[scenario*31u+lane]=SSGI_PartitionDirectionMeasure(packed);
+    records[scenario*31u+lane]=uvec4(packed,leaf,SSGI_PartitionFineCell(leaf,0u),leaf<16u?4u:1u);
+}

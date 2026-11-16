@@ -101,6 +101,8 @@ namespace VansGraphics
 
 		VkDeviceSize GetBufferSize() const { return m_BufferSize; }
 		VkDeviceSize GetAllocationSize() const;
+		// 只读诊断：返回实际分配的内存类型和属性，不发布 allocation 或 allocator。
+		bool GetAllocationMemoryProperties(uint32_t& memoryTypeIndex, VkMemoryPropertyFlags& properties) const;
 	private:
 		//transition a buffer: can transition usage or used queue
 	//add barrier to memory manager

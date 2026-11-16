@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansEditorObjectReference.h"
+#include "VansAuthoringHistory.h"
 #include "../AssetCore/Serialization/VansSerializedValue.h"
 
 #include <string>
@@ -11,6 +12,7 @@
 namespace Vans
 {
 class VansSceneDocument;
+struct SceneDocumentSnapshot;
 struct VansSceneAuthoringValue
 {
     DocumentPropertyPath path;
@@ -23,6 +25,7 @@ struct VansSceneAuthoringResult
 {
 	bool success = false;
 	std::string message;
+    bool requiresStructuralProjection = false;
 
 	explicit operator bool() const { return success; }
 };

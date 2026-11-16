@@ -1,6 +1,7 @@
 #include "../EngineCore/AuthoringCore/Navigation/VansNavigationBakePublication.h"
 #include "../EngineCore/NavigationCore/Storage/VansNavigationSettingsStorage.h"
 #include "../EngineCore/AuthoringCore/Pcg/VansPlantLodOrchestrator.h"
+#include "../EngineCore/AuthoringCore/ModelLod/VansModelLodBuilder.h"
 #include "../EngineCore/PcgCore/Storage/VansPlantTypeAssetStorage.h"
 #include "../EngineCore/AnimationCore/VansAnimatorIO.h"
 #include "../EngineCore/AnimationCore/VansAnimationClip.h"
@@ -15,6 +16,7 @@
 #include "../EngineCore/AssetCore/VansAssetObjectRepository.h"
 #include "../EngineCore/AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../EngineCore/AssetCore/Importers/VansModelImporter.h"
+#include "../EngineCore/AssetCore/Importers/VansAssimpFileReader.h"
 #include "../EngineCore/AssetCore/Storage/VansAssetMetaStorage.h"
 #include "../EngineCore/AssetCore/Storage/VansStagedFileTransaction.h"
 #include "../EngineCore/AssetCore/Storage/VansJsonFileStorage.h"
@@ -46,13 +48,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <nlohmann/json.hpp>
-#include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 #include <glm/gtx/matrix_decompose.hpp>
@@ -93,7 +95,8 @@ namespace
 		InspectSkeleton,
 		ValidateLuaScript,
 		BakeNavigation,
-		BuildPcgLods
+		BuildPcgLods,
+		BuildModelLods
 	};
 
 	struct Options
@@ -110,6 +113,9 @@ namespace
 		std::vector<fs::path> sourceRoots;
 		fs::path scriptPath;
 		std::string entryName;
+		Vans::VansAssetGuid modelLodMaterial;
+		std::vector<float> modelLodRatios;
+		float modelLodError = Vans::VansModelLodSettings{}.maximumError;
 		std::vector<std::string> boneNames;
 		bool write = false;
 		bool showHelp = false;
@@ -121,6 +127,8 @@ namespace
 			<< "ForestAssetTool\n"
 			<< "Usage:\n"
             << "  ForestAssetTool build-pcg-lods --project <path> --source <asset-relative-vplant> (--dry-run|--write)\n"
+			<< "  ForestAssetTool build-model-lods --project <path> --source <asset-relative-model> --material <guid>"
+				" [--ratio <number>]... [--max-error <number>] (--dry-run|--write)\n"
 			<< "  ForestAssetTool rewrite-animation-assets --project <path> --dry-run\n"
 			<< "  ForestAssetTool rewrite-animation-assets --project <path> --write\n"
 			<< "  ForestAssetTool validate-animation-assets --project <path>\n"
@@ -160,6 +168,7 @@ namespace
 		else if (command == "inspect-skeleton") options.command = Command::InspectSkeleton;
 		else if (command == "validate-lua-script") options.command = Command::ValidateLuaScript;
 		else if (command == "build-pcg-lods") options.command = Command::BuildPcgLods;
+		else if (command == "build-model-lods") options.command = Command::BuildModelLods;
 		else if (command == "bake-navigation") options.command = Command::BakeNavigation;
 		else if (command == "--help" || command == "-h") options.showHelp = true;
 		else
@@ -198,6 +207,33 @@ namespace
 					return false;
 				}
 				options.sourcePath = argv[index];
+			}
+			else if (options.command == Command::BuildModelLods && argument == "--material")
+			{
+				if (++index >= argc || !Vans::VansAssetGuid::TryParse(argv[index],options.modelLodMaterial))
+				{
+					error = "Model LOD requires a material GUID.";
+					return false;
+				}
+			}
+			else if (options.command == Command::BuildModelLods && (argument == "--ratio" || argument == "--max-error"))
+			{
+				if (++index >= argc)
+				{
+					error = "Missing value for " + argument;
+					return false;
+				}
+				const std::string_view value=argv[index];
+				float number=0.f;
+				const auto end=value.data()+value.size();
+				const auto parsed=std::from_chars(value.data(),end,number);
+				if (parsed.ec!=std::errc{} || parsed.ptr!=end || !std::isfinite(number))
+				{
+					error = "Invalid value for " + argument;
+					return false;
+				}
+				if (argument=="--ratio") options.modelLodRatios.push_back(number);
+				else options.modelLodError=number;
 			}
 			else if (argument == "--skeleton")
 			{
@@ -348,6 +384,8 @@ namespace
 		}
         if (options.command == Command::BuildPcgLods && (modeCount != 1 || options.sourcePath.empty()))
         { error = "LOD build requires --source and exactly one of --dry-run or --write."; return false; }
+		if (options.command == Command::BuildModelLods && (modeCount!=1 || options.sourcePath.empty() || !options.modelLodMaterial.IsValid()))
+		{ error = "Model LOD build requires --source, --material and exactly one of --dry-run or --write."; return false; }
 		if (options.command == Command::BakeNavigation
 			&& (modeCount != 1 || !options.write || options.sourcePath.empty()
 				|| options.outputPath.empty() || options.navigationMapId.empty()))
@@ -1248,8 +1286,8 @@ namespace
 
 			const std::string desiredAnimationName = clipStem.substr(
 				matchedSource->stem().string().size() + 1);
-			Assimp::Importer importer;
-			const aiScene* scene = importer.ReadFile(matchedSource->string(),
+			Vans::VansAssimpFileReader importer;
+			const aiScene* scene = importer.ReadFile(*matchedSource,
 				aiProcess_Triangulate | aiProcess_FlipUVs);
 			if (!scene || !scene->HasAnimations())
 			{
@@ -1540,6 +1578,33 @@ namespace
         return 0;
     }
 
+	int BuildModelLods(const fs::path& assetsRoot,const Options& options)
+	{
+		const auto path=fs::weakly_canonical(assetsRoot/options.sourcePath);
+		if (!IsWithin(path,assetsRoot)) { std::cerr<<"Model must be inside project Assets.\n";return 2; }
+		Vans::VansAssetDatabase database(assetsRoot);
+		const auto scan=database.Scan(Vans::VansAssetOperationPolicy::ReadOnly());
+		if (!scan) { for (const auto& issue:scan.errors) std::cerr<<issue<<'\n';return 2; }
+		Vans::VansAssetMeta meta;
+		std::string error;
+		if (!Vans::VansAssetMetaStorage::Load(Vans::VansAssetMeta::MetaPathFor(path),meta,error))
+		{ std::cerr<<error<<'\n';return 1; }
+		Vans::VansModelLodSettings settings;
+		if (!options.modelLodRatios.empty()) settings.ratios=options.modelLodRatios;
+		settings.maximumError=options.modelLodError;
+		Vans::VansModelLodAsset result;
+		const auto mode=options.write?Vans::VansModelLodBuildMode::Publish:Vans::VansModelLodBuildMode::Inspect;
+		if (!Vans::VansModelLodBuilder::Build(database,{{meta.guid,options.modelLodMaterial}},settings,mode,
+			Vans::VansModelLodGeometryPurpose::ModelRenderer,result,error))
+		{ std::cerr<<error<<'\n';return 1; }
+		std::cout<<"Model LOD key="<<result.buildKey<<'\n';
+		for (size_t level=0;level<result.levels.size();++level)
+			for (const auto& part:result.levels[level].parts)
+				std::cout<<"LOD"<<level+1<<" model="<<part.model.ToString()<<" triangles="<<part.triangleCount
+					<<" error="<<part.error<<'\n';
+		return 0;
+	}
+
 	int Run(const Options& options)
 	{
 		std::error_code fileError;
@@ -1557,6 +1622,8 @@ namespace
 		}
 		if (options.command == Command::BuildPcgLods)
             return BuildPcgLods(fs::weakly_canonical(assetsRoot),options);
+		if (options.command == Command::BuildModelLods)
+			return BuildModelLods(fs::weakly_canonical(assetsRoot),options);
 		if (options.command == Command::ImportAnimationFbx)
 			return ImportAnimationFbx(projectRoot, fs::weakly_canonical(assetsRoot), options);
 		if (options.command == Command::BakeRetargetClips)

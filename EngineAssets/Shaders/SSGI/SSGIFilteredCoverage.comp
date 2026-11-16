@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../Common/CameraData.glsl"
+
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=1,binding=2) uniform sampler2D positions;
+layout(set=1,binding=4,rgba16f) readonly uniform image2D filteredGI;
+layout(set=1,binding=5,std430) buffer Coverage
+{
+    // 前 64 字节是同一帧槽的原方向统计。
+    layout(offset=64) uvec4 counts; // 有效表面、完全缺测、16×16 最大缺测数、非有限像素
+    uvec4 anomalies; // x 为已饱和到 FP16 上限的有限 RGB 像素。
+    vec4 position;
+    vec4 direction;
+} coverage;
+
+shared uvec4 localCounts[64];
+shared uint localSaturated[64];
+
+void main()
+{
+    ivec2 first = ivec2(gl_WorkGroupID.xy * 16u + gl_LocalInvocationID.xy * 2u);
+    ivec2 size = imageSize(filteredGI);
+    uvec4 counts = uvec4(0u);
+    uint saturated = 0u;
+    for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 2; ++x)
+    {
+        ivec2 pixel = first + ivec2(x, y);
+        if (any(greaterThanEqual(pixel, size))) continue;
+        float depth = texelFetch(positions, pixel, 0).w;
+        vec4 result = imageLoad(filteredGI, pixel);
+        bool valid = depth > 0.0 && depth < FarPlane;
+        bool finite = !any(isnan(result)) && !any(isinf(result));
+        counts.x += uint(valid);
+        counts.y += uint(valid && result.a == 0.0);
+        counts.w += uint(!finite);
+        saturated += uint(finite && any(greaterThanEqual(abs(result.rgb), vec3(65504.0))));
+    }
+    localCounts[gl_LocalInvocationIndex] = counts;
+    localSaturated[gl_LocalInvocationIndex] = saturated;
+    barrier();
+    if (gl_LocalInvocationIndex != 0u) return;
+    for (uint lane = 1u; lane < 64u; ++lane)
+    {
+        counts += localCounts[lane];
+        saturated += localSaturated[lane];
+    }
+    if (counts.x > 0u) atomicAdd(coverage.counts.x, counts.x);
+    if (counts.y > 0u)
+    {
+        atomicAdd(coverage.counts.y, counts.y);
+        atomicMax(coverage.counts.z, counts.y);
+    }
+    if (counts.w > 0u) atomicAdd(coverage.counts.w, counts.w);
+    if (saturated > 0u) atomicAdd(coverage.anomalies.x, saturated);
+    if (all(equal(gl_WorkGroupID.xy, uvec2(0u))))
+    {
+        coverage.position = cameraPosition;
+        coverage.direction = cameraDirection;
+    }
+}

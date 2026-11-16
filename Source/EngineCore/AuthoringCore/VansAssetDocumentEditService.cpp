@@ -107,9 +107,7 @@ public:
     AssetDocumentEditResult Undo(VansAssetDocument& document) override
     {
         VansSerializedValue candidate = document.SerializedRootSnapshot();
-        AssetDocumentEditResult result = m_HadOldValue
-            ? WriteAt(candidate, m_PropertyPointer, m_OldValue)
-            : RemoveAt(candidate, m_PropertyPointer);
+        const auto result = ProjectUndo(candidate);
         if (result)
             document.RestoreEditedSerializedRoot(std::move(candidate), m_BeforeState);
         return result;
@@ -118,10 +116,21 @@ public:
     AssetDocumentEditResult Redo(VansAssetDocument& document) override
     {
         VansSerializedValue candidate = document.SerializedRootSnapshot();
-        AssetDocumentEditResult result = WriteAt(candidate, m_PropertyPointer, m_NewValue);
+        const auto result = ProjectRedo(candidate);
         if (result)
             document.RestoreEditedSerializedRoot(std::move(candidate), m_AfterState);
         return result;
+    }
+
+    AssetDocumentEditResult ProjectUndo(VansSerializedValue& root) const
+    {
+        return m_HadOldValue ? WriteAt(root, m_PropertyPointer, m_OldValue) :
+            RemoveAt(root, m_PropertyPointer);
+    }
+
+    AssetDocumentEditResult ProjectRedo(VansSerializedValue& root) const
+    {
+        return WriteAt(root, m_PropertyPointer, m_NewValue);
     }
 
 private:
@@ -259,6 +268,48 @@ public:
 namespace
 {
 
+std::optional<AssetDocumentEditResult> PrepareEdit(VansAssetDocument& document,
+    const VansSerializedValue& before, const VansSerializedValue& after,
+    const VansPrepareAssetDocumentEdit& prepare,
+    std::function<AssetDocumentEditResult(VansAssetDocument&)> commit)
+{
+    const auto owner = VansAssetDocumentRegistry::Get().Find(document.Path());
+    if (!owner || &owner->sourceDocument != &document)
+        return AssetDocumentEditResult{false, "Prepared edits require an open source document"};
+
+    std::weak_ptr<VansOpenAssetDocument> weak = owner;
+    const auto state = document.CurrentStateId();
+    const auto metaState = owner->metaDocument.CurrentStateId();
+    const auto revision = VansAuthoringHistory::CurrentRevision();
+    const auto pending = prepare(owner->sourcePath, before, after, {
+        [weak, state, metaState, revision]
+        {
+            const auto current = weak.lock();
+            return current && current->sourceDocument.CurrentStateId() == state &&
+                current->metaDocument.CurrentStateId() == metaState &&
+                VansAuthoringHistory::CurrentRevision() == revision &&
+                VansAssetDocumentRegistry::Get().Find(current->sourcePath) == current;
+        },
+        [weak, commit = std::move(commit)]
+        {
+            if (const auto current = weak.lock())
+            {
+                const auto result = commit(current->sourceDocument);
+                if (!result)
+                    current->lastError = result.message;
+            }
+        },
+        [weak](std::string error)
+        {
+            if (const auto current = weak.lock())
+                current->lastError = std::move(error);
+        }
+    });
+    if (pending && pending->preparing)
+        owner->lastError.clear();
+    return pending;
+}
+
 AssetDocumentEditResult ExecuteCommand(
     VansAssetDocument& document,
     std::unique_ptr<AssetDocumentEditCommand> command)
@@ -288,8 +339,18 @@ AssetDocumentEditResult ExecuteCommand(
 AssetDocumentEditResult VansAssetDocumentEditService::Set(
     VansAssetDocument& document,
     const std::string& propertyPointer,
-    VansSerializedValue value)
+    VansSerializedValue value, const VansPrepareAssetDocumentEdit& prepare)
 {
+    if (prepare)
+    {
+        const auto before = document.SerializedRootSnapshot();
+        auto after = before;
+        if (const auto result = WriteAt(after, propertyPointer, value); !result)
+            return result;
+        if (const auto pending = PrepareEdit(document, before, after, prepare,
+            [propertyPointer, value](VansAssetDocument& source) { return Set(source, propertyPointer, value); }))
+            return *pending;
+    }
     return ExecuteCommand(document, std::make_unique<EditorInternal::SetAssetPropertyCommand>(
         propertyPointer, std::move(value)));
 }
@@ -322,18 +383,18 @@ AssetDocumentEditResult VansAssetDocumentEditService::RecordExternalEdit(
 AssetDocumentEditResult VansAssetDocumentEditService::Set(
     VansAssetDocument& document,
     const DocumentPropertyPath& path,
-    VansSerializedValue value)
+    VansSerializedValue value, const VansPrepareAssetDocumentEdit& prepare)
 {
     if (AssetDocumentEditResult validation = ValidateAssetDocumentPath(path); !validation)
         return validation;
-    return Set(document, ToDocumentPropertyPointer(path), std::move(value));
+    return Set(document, ToDocumentPropertyPointer(path), std::move(value), prepare);
 }
 
 AssetDocumentEditResult VansAssetDocumentEditService::SetAndAssignObjectReference(
     VansAssetDocument& document,
     const DocumentPropertyPath& path,
     VansSerializedValue value,
-    const ObjectReferenceAssignment& assignment)
+    const ObjectReferenceAssignment& assignment, const VansPrepareAssetDocumentEdit& prepare)
 {
     if (AssetDocumentEditResult validation = ValidateAssetDocumentPath(path); !validation)
         return validation;
@@ -361,8 +422,7 @@ AssetDocumentEditResult VansAssetDocumentEditService::SetAndAssignObjectReferenc
         return { false, pathError };
     }
 
-    return ExecuteCommand(document, std::make_unique<EditorInternal::SetAssetPropertyCommand>(
-        ToDocumentPropertyPointer(path), std::move(value)));
+    return Set(document, ToDocumentPropertyPointer(path), std::move(value), prepare);
 }
 
 AssetDocumentEditResult VansAssetDocumentEditService::AssignObjectReference(
@@ -404,13 +464,28 @@ VansAuthoringHistorySnapshot VansAssetDocumentEditService::HistorySnapshot(
 	};
 }
 
-AssetDocumentEditResult VansAssetDocumentEditService::Undo(VansAssetDocument& document)
+AssetDocumentEditResult VansAssetDocumentEditService::Undo(
+    VansAssetDocument& document, const VansPrepareAssetDocumentEdit& prepare)
 {
     VansAssetDocumentEditHistory* history = VansAssetDocumentEditAccess::FindHistory(document, false);
     if (!history || history->undo.empty())
         return { false, "No asset edit to undo" };
 	history->DiscardStaleRedo();
-	VansAssetDocumentEditHistory::Entry entry = std::move(history->undo.back());
+	if (prepare)
+    {
+        if (const auto* command = dynamic_cast<const EditorInternal::SetAssetPropertyCommand*>(
+            history->undo.back().command.get()))
+        {
+            const auto before = document.SerializedRootSnapshot();
+            auto after = before;
+            if (const auto result = command->ProjectUndo(after); !result)
+                return result;
+            if (const auto pending = PrepareEdit(document, before, after, prepare,
+                [](VansAssetDocument& source) { return Undo(source); }))
+                return *pending;
+        }
+    }
+    VansAssetDocumentEditHistory::Entry entry = std::move(history->undo.back());
     history->undo.pop_back();
 	AssetDocumentEditResult result = entry.command->Undo(document);
     if (result)
@@ -425,7 +500,8 @@ AssetDocumentEditResult VansAssetDocumentEditService::Undo(VansAssetDocument& do
     return result;
 }
 
-AssetDocumentEditResult VansAssetDocumentEditService::Redo(VansAssetDocument& document)
+AssetDocumentEditResult VansAssetDocumentEditService::Redo(
+    VansAssetDocument& document, const VansPrepareAssetDocumentEdit& prepare)
 {
     VansAssetDocumentEditHistory* history = VansAssetDocumentEditAccess::FindHistory(document, false);
     if (!history)
@@ -433,7 +509,21 @@ AssetDocumentEditResult VansAssetDocumentEditService::Redo(VansAssetDocument& do
 	history->DiscardStaleRedo();
 	if (history->redo.empty())
         return { false, "No asset edit to redo" };
-	VansAssetDocumentEditHistory::Entry entry = std::move(history->redo.back());
+	if (prepare)
+    {
+        if (const auto* command = dynamic_cast<const EditorInternal::SetAssetPropertyCommand*>(
+            history->redo.back().command.get()))
+        {
+            const auto before = document.SerializedRootSnapshot();
+            auto after = before;
+            if (const auto result = command->ProjectRedo(after); !result)
+                return result;
+            if (const auto pending = PrepareEdit(document, before, after, prepare,
+                [](VansAssetDocument& source) { return Redo(source); }))
+                return *pending;
+        }
+    }
+    VansAssetDocumentEditHistory::Entry entry = std::move(history->redo.back());
     history->redo.pop_back();
 	AssetDocumentEditResult result = entry.command->Redo(document);
     if (result)

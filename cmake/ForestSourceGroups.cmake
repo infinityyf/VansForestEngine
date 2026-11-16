@@ -4,6 +4,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/ForestSourceManifest.cmake")
 
 function(forest_collect_engine_sources)
     set(manifest_sources
+        ${FOREST_IO_CORE_SOURCES}
         ${FOREST_RUNTIME_CORE_SOURCES}
         ${FOREST_EDITOR_CORE_SOURCES}
         ${FOREST_PACKAGING_CORE_SOURCES}

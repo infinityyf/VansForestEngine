@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define REFLECTION_CAPTURE_SET 2
+#include "GIPointLightMain.glsl"

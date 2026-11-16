@@ -24,5 +24,7 @@ namespace Vans::EditorAPI
 		virtual Vans::VansSceneEnvironmentSettingsConfig GetEnvironmentSettings() const = 0;
 		virtual void ApplyEnvironmentSettings(const Vans::VansSceneEnvironmentSettingsConfig& settings) = 0;
 		virtual void CommitEnvironmentSettings() = 0;
+		virtual bool RequestSkyLightingRebuild() = 0;
+		virtual Vans::VansSkyLightingRebuildState GetSkyLightingRebuildState() const = 0;
 	};
 }

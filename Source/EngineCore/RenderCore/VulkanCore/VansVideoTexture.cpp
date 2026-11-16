@@ -44,7 +44,7 @@ bool VansVideoTexture::Open(VansVKDevice* device,
 
     auto decodeSession = std::make_unique<VansEngine::VansMediaDecodeSession>();
     std::string error;
-    if (!decodeSession->OpenVideo(filePath, error))
+    if (!decodeSession->OpenVideo(filePath, error, &m_ShouldStop))
     {
         VANS_LOG_ERROR("[VansVideoTexture] 打开视频失败: " << filePath << " (" << error << ")");
         return false;

@@ -4,6 +4,8 @@
 #include "../VansAssetDatabase.h"
 #include "../VansTextureResidentMip.h"
 #include "../VansDerivedArtifactLayout.h"
+#include "../../IOCore/VansReadFile.h"
+#include "../../Util/VansFileFingerprint.h"
 
 #include <algorithm>
 #include <array>
@@ -12,10 +14,10 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 #include <glm/glm.hpp>
 
+#define STBI_NO_STDIO
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
@@ -26,66 +28,20 @@ namespace Vans
 {
 namespace
 {
-constexpr std::array<char, 8> kArtifactMagic = { 'V', 'A', 'N', 'S', 'T', 'E', 'X', '\0' };
-constexpr std::uint32_t kFormatBC3 = static_cast<std::uint32_t>(VansCookedTextureFormat::BC3);
-constexpr std::uint32_t kFormatRGBA8 = static_cast<std::uint32_t>(VansCookedTextureFormat::RGBA8);
-constexpr std::uint32_t kFormatR8 = static_cast<std::uint32_t>(VansCookedTextureFormat::R8);
-constexpr std::uint32_t kFormatRG8 = static_cast<std::uint32_t>(VansCookedTextureFormat::RG8);
-constexpr std::uint64_t kMaxArtifactBytes = 2ull * 1024ull * 1024ull * 1024ull;
-constexpr std::uint64_t kBufferCopyOffsetAlignment = 4u;
-
-struct TextureArtifactHeader
-{
-    char magic[8]{};
-    std::uint32_t version = 0;
-    std::uint32_t format = 0;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::uint32_t mipCount = 0;
-    std::uint32_t reserved = 0;
-    std::uint64_t sourceSize = 0;
-    std::int64_t sourceWriteTime = 0;
-    std::uint64_t metaSize = 0;
-    std::int64_t metaWriteTime = 0;
-    std::uint64_t tableOffset = 0;
-    std::uint64_t dataOffset = 0;
-    std::uint64_t dataSize = 0;
-};
-
-struct TextureArtifactMip
-{
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::uint64_t offset = 0;
-    std::uint64_t size = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<TextureArtifactHeader>);
-static_assert(std::is_trivially_copyable_v<TextureArtifactMip>);
-
 struct FileStamp
 {
     std::uint64_t size = 0;
     std::int64_t writeTime = 0;
 };
 
-bool GetFileStamp(const std::filesystem::path& path, FileStamp& result, std::string& error)
+bool OpenCookedTexture(const std::filesystem::path& path, VansReadFileLease& file, std::string& error)
 {
-    std::error_code ec;
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec)
+    if (const auto openError = VansOpenRead(path, file))
     {
-        error = "Cannot query file size: " + path.string() + " (" + ec.message() + ")";
+        VansIOAudit::Record(VansIOAudit::CurrentContext(), VansIOOperation::ReadRange, path, false);
+        error = "Cannot open cooked texture: " + path.u8string() + " (" + openError.Message() + ")";
         return false;
     }
-    const auto writeTime = std::filesystem::last_write_time(path, ec);
-    if (ec)
-    {
-        error = "Cannot query file timestamp: " + path.string() + " (" + ec.message() + ")";
-        return false;
-    }
-    result.size = static_cast<std::uint64_t>(size);
-    result.writeTime = static_cast<std::int64_t>(writeTime.time_since_epoch().count());
     return true;
 }
 
@@ -96,18 +52,6 @@ std::wstring LowerExtension(const std::filesystem::path& path)
         return static_cast<wchar_t>(std::towlower(value));
     });
     return extension;
-}
-
-int CalculateMipCount(int width, int height)
-{
-    int count = 1;
-    while (width > 1 || height > 1)
-    {
-        width = std::max(1, width / 2);
-        height = std::max(1, height / 2);
-        ++count;
-    }
-    return count;
 }
 
 // 原始覆盖率保持不变；每级 mip 的双线性 footprint 都有相邻表面属性，且不越过图集 tile。
@@ -272,128 +216,30 @@ std::vector<std::uint8_t> PackUncompressed(
     return result;
 }
 
-bool TryCalculateMipSize(
-    std::uint32_t format,
-    std::uint32_t width,
-    std::uint32_t height,
-    std::uint64_t& result)
-{
-    if (format == kFormatBC3)
-    {
-        const std::uint64_t blocksX = (static_cast<std::uint64_t>(width) + 3u) / 4u;
-        const std::uint64_t blocksY = (static_cast<std::uint64_t>(height) + 3u) / 4u;
-        if (blocksX > kMaxArtifactBytes / 16u ||
-            blocksY > kMaxArtifactBytes / (blocksX * 16u))
-        {
-            return false;
-        }
-        result = blocksX * blocksY * 16u;
-        return true;
-    }
-    std::uint64_t bytesPerTexel = 0;
-    if (format == kFormatR8)
-        bytesPerTexel = 1u;
-    else if (format == kFormatRG8)
-        bytesPerTexel = 2u;
-    else if (format == kFormatRGBA8)
-        bytesPerTexel = 4u;
-    if (bytesPerTexel != 0)
-    {
-        if (height == 0 || width > kMaxArtifactBytes / bytesPerTexel / height)
-            return false;
-        result = static_cast<std::uint64_t>(width) * height * bytesPerTexel;
-        return true;
-    }
-    return false;
-}
-
-std::uint64_t AlignBufferCopyOffset(std::uint64_t value)
-{
-    return (value + kBufferCopyOffsetAlignment - 1u) &
-        ~(kBufferCopyOffsetAlignment - 1u);
-}
-
 bool ReadHeaderAndTable(
+    const VansReadFileLease& file,
     const std::filesystem::path& artifactPath,
-    TextureArtifactHeader& header,
-    std::vector<TextureArtifactMip>& mips,
+    VansTextureArtifact::Header& header,
+    std::vector<VansCookedTextureMip>& mips,
     std::string& error)
 {
-    std::string headerBytes;
-    if (!VansFileStorage::ReadByteRange(artifactPath, 0, sizeof(header), headerBytes, error))
+    std::array<char, VansTextureArtifact::HeaderBytes> bytes;
+    if (!VansFileStorage::ReadByteRange(file, artifactPath, 0, bytes.data(), bytes.size(), error))
+        return false;
+
+    if (const char* invalid = VansTextureArtifact::DecodeHeader(bytes.data(), bytes.size(), file.Size(), header))
     {
-        error = "Cannot open cooked texture: " + artifactPath.string();
+        error = std::string(invalid) + ": " + artifactPath.string();
         return false;
     }
 
-    std::memcpy(&header, headerBytes.data(), sizeof(header));
-    if (std::memcmp(header.magic, kArtifactMagic.data(), kArtifactMagic.size()) != 0)
-    {
-        error = "Cooked texture has an invalid header: " + artifactPath.string();
+    std::vector<char> table(header.mipCount * VansTextureArtifact::MipEntryBytes);
+    if (!VansFileStorage::ReadByteRange(file, artifactPath, header.tableOffset, table.data(), table.size(), error))
         return false;
-    }
-    if (header.version != VansTextureCooker::ArtifactVersion ||
-        (header.format != kFormatBC3 && header.format != kFormatRGBA8 &&
-            header.format != kFormatR8 && header.format != kFormatRG8) ||
-        header.width == 0 || header.height == 0 || header.mipCount == 0 || header.mipCount > 32 ||
-        header.dataSize == 0 || header.dataSize > kMaxArtifactBytes)
-    {
-        error = "Cooked texture header is unsupported or corrupt: " + artifactPath.string();
-        return false;
-    }
 
-    const std::uint64_t expectedTableSize = static_cast<std::uint64_t>(header.mipCount) * sizeof(TextureArtifactMip);
-    if (header.tableOffset < sizeof(TextureArtifactHeader) ||
-        header.dataOffset < header.tableOffset + expectedTableSize)
+    if (const char* invalid = VansTextureArtifact::DecodeMipTable(header, table.data(), table.size(), mips))
     {
-        error = "Cooked texture offsets are invalid: " + artifactPath.string();
-        return false;
-    }
-
-    std::error_code ec;
-    const std::uint64_t fileSize = static_cast<std::uint64_t>(std::filesystem::file_size(artifactPath, ec));
-    if (ec || header.dataOffset > fileSize || header.dataSize > fileSize - header.dataOffset)
-    {
-        error = "Cooked texture payload is truncated: " + artifactPath.string();
-        return false;
-    }
-
-    std::string tableBytes;
-    if (!VansFileStorage::ReadByteRange(artifactPath, header.tableOffset, expectedTableSize, tableBytes, error))
-    {
-        error = "Cannot read cooked texture mip table: " + artifactPath.string();
-        return false;
-    }
-
-    mips.resize(header.mipCount);
-    std::memcpy(mips.data(), tableBytes.data(), static_cast<std::size_t>(expectedTableSize));
-
-    std::uint32_t expectedWidth = header.width;
-    std::uint32_t expectedHeight = header.height;
-    std::uint64_t expectedOffset = 0;
-    for (const TextureArtifactMip& mip : mips)
-    {
-		expectedOffset = AlignBufferCopyOffset(expectedOffset);
-        std::uint64_t expectedSize = 0;
-        if (!TryCalculateMipSize(header.format, expectedWidth, expectedHeight, expectedSize))
-        {
-            error = "Cooked texture mip dimensions overflow: " + artifactPath.string();
-            return false;
-        }
-        if (mip.width != expectedWidth || mip.height != expectedHeight ||
-            mip.offset != expectedOffset || mip.size != expectedSize ||
-            expectedOffset > header.dataSize || expectedSize > header.dataSize - expectedOffset)
-        {
-            error = "Cooked texture mip table is corrupt: " + artifactPath.string();
-            return false;
-        }
-        expectedOffset += expectedSize;
-        expectedWidth = std::max(1u, expectedWidth / 2u);
-        expectedHeight = std::max(1u, expectedHeight / 2u);
-    }
-    if (expectedOffset != header.dataSize)
-    {
-        error = "Cooked texture payload size does not match its mip table: " + artifactPath.string();
+        error = std::string(invalid) + ": " + artifactPath.string();
         return false;
     }
     return true;
@@ -403,12 +249,14 @@ bool IsArtifactCurrent(
     const std::filesystem::path& artifactPath,
     const FileStamp& sourceStamp,
     const FileStamp& metaStamp,
-    std::uint32_t expectedFormat)
+    VansCookedTextureFormat expectedFormat)
 {
-    TextureArtifactHeader header{};
-    std::vector<TextureArtifactMip> mips;
+    VansTextureArtifact::Header header;
+    std::vector<VansCookedTextureMip> mips;
     std::string ignored;
-    if (!ReadHeaderAndTable(artifactPath, header, mips, ignored))
+    VansReadFileLease file;
+    if (!OpenCookedTexture(artifactPath, file, ignored) ||
+        !ReadHeaderAndTable(file, artifactPath, header, mips, ignored))
         return false;
     return header.sourceSize == sourceStamp.size &&
         header.sourceWriteTime == sourceStamp.writeTime &&
@@ -416,11 +264,9 @@ bool IsArtifactCurrent(
         header.format == expectedFormat;
 }
 
-bool HeaderMatches(const TextureArtifactHeader& actual, const TextureArtifactHeader& expected)
+bool HeaderMatches(const VansTextureArtifact::Header& actual, const VansTextureArtifact::Header& expected)
 {
-    return std::memcmp(actual.magic, expected.magic, sizeof(actual.magic)) == 0 &&
-        actual.version == expected.version &&
-        actual.format == expected.format &&
+    return actual.format == expected.format &&
         actual.width == expected.width &&
         actual.height == expected.height &&
         actual.mipCount == expected.mipCount &&
@@ -434,8 +280,8 @@ bool HeaderMatches(const TextureArtifactHeader& actual, const TextureArtifactHea
 }
 
 bool MipTableMatches(
-    const std::vector<TextureArtifactMip>& actual,
-    const std::vector<TextureArtifactMip>& expected)
+    const std::vector<VansCookedTextureMip>& actual,
+    const std::vector<VansCookedTextureMip>& expected)
 {
     if (actual.size() != expected.size())
         return false;
@@ -454,18 +300,16 @@ bool MipTableMatches(
 
 bool PublishArtifact(
     const std::filesystem::path& artifactPath,
-    const TextureArtifactHeader& header,
-    const std::vector<TextureArtifactMip>& mips,
+    const VansTextureArtifact::Header& header,
+    const std::vector<VansCookedTextureMip>& mips,
     const std::vector<std::uint8_t>& data,
     std::string& error)
 {
     try
     {
         std::string bytes;
-        bytes.reserve(sizeof(header) + mips.size() * sizeof(TextureArtifactMip) + data.size());
-        bytes.append(reinterpret_cast<const char*>(&header), sizeof(header));
-        if (!mips.empty())
-            bytes.append(reinterpret_cast<const char*>(mips.data()), mips.size() * sizeof(TextureArtifactMip));
+        bytes.reserve(VansTextureArtifact::HeaderBytes + mips.size() * VansTextureArtifact::MipEntryBytes + data.size());
+        VansTextureArtifact::AppendMetadata(bytes, header, mips);
         if (!data.empty())
             bytes.append(reinterpret_cast<const char*>(data.data()), data.size());
 
@@ -477,11 +321,13 @@ bool PublishArtifact(
         VansStagedFileTransaction transaction;
         transaction.Add(std::move(stage));
 
-        TextureArtifactHeader verification{};
-        std::vector<TextureArtifactMip> verificationMips;
-        if (!ReadHeaderAndTable(stagedPath, verification, verificationMips, error))
+        VansTextureArtifact::Header verification;
+        std::vector<VansCookedTextureMip> verificationMips;
         {
-            return false;
+            VansReadFileLease file;
+            if (!OpenCookedTexture(stagedPath, file, error) ||
+                !ReadHeaderAndTable(file, stagedPath, verification, verificationMips, error))
+                return false;
         }
         if (!HeaderMatches(verification, header) || !MipTableMatches(verificationMips, mips))
         {
@@ -531,21 +377,27 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     const VansDerivedArtifactLocation artifact = VansDerivedArtifactLayout::ImportedRuntimeCache(
         artifactRoot, VansAssetType::Texture, meta.guid);
     result.artifactPath = artifact.path;
-    FileStamp sourceStamp{};
-    FileStamp metaStamp{};
-    if (!GetFileStamp(sourcePath, sourceStamp, result.error) || !GetFileStamp(metaPath, metaStamp, result.error))
+    VansReadFileLease sourceFile;
+    VansReadFileLease metaFile;
+    const auto sourceError = VansOpenRead(sourcePath, sourceFile);
+    const auto metaError = sourceError ? VansIOError{} : VansOpenRead(metaPath, metaFile);
+    if (sourceError || metaError)
     {
         result.status = VansTextureCookStatus::Failed;
+        result.error = "Cannot open texture input: " + (sourceError ? sourcePath : metaPath).u8string() +
+            " (" + (sourceError ? sourceError : metaError).Message() + ")";
         result.artifactPath.clear();
         return result;
     }
+    const FileStamp sourceStamp{ sourceFile.Size(), FileWriteTimeTicks(sourceFile.Metadata()) };
+    const FileStamp metaStamp{ metaFile.Size(), FileWriteTimeTicks(metaFile.Metadata()) };
     const bool useCompress = meta.ReadBoolSetting("useCompress", true);
     const int importChannel = meta.ReadIntSetting("importChannel", 4);
-    const std::uint32_t cookedFormat = useCompress
-        ? kFormatBC3
-        : importChannel == 1 ? kFormatR8
-        : importChannel == 2 ? kFormatRG8
-        : kFormatRGBA8;
+    const auto cookedFormat = useCompress
+        ? VansCookedTextureFormat::BC3
+        : importChannel == 1 ? VansCookedTextureFormat::R8
+        : importChannel == 2 ? VansCookedTextureFormat::RG8
+        : VansCookedTextureFormat::RGBA8;
     if (IsArtifactCurrent(result.artifactPath, sourceStamp, metaStamp, cookedFormat))
     {
         result.status = VansTextureCookStatus::UpToDate;
@@ -555,7 +407,21 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     int width = 0;
     int height = 0;
     int sourceChannels = 0;
-    stbi_uc* loaded = stbi_load(sourcePath.string().c_str(), &width, &height, &sourceChannels, 4);
+    stbi_uc* loaded = nullptr;
+    {
+        std::string bytes;
+        if (const auto readError = VansReadAll(sourceFile, bytes, (std::numeric_limits<int>::max)()))
+        {
+            result.status = VansTextureCookStatus::Failed;
+            result.error = "Cannot read texture for offline cooking: " + sourcePath.string() +
+                " (" + readError.Message() + ")";
+            result.artifactPath.clear();
+            return result;
+        }
+        loaded = stbi_load_from_memory(
+            reinterpret_cast<const stbi_uc*>(bytes.data()), static_cast<int>(bytes.size()),
+            &width, &height, &sourceChannels, 4);
+    }
     if (!loaded || width <= 0 || height <= 0)
     {
         result.status = VansTextureCookStatus::Failed;
@@ -567,7 +433,7 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     }
 
     const std::size_t baseBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
-    if (baseBytes > kMaxArtifactBytes)
+    if (baseBytes > VansTextureArtifact::MaxPayloadBytes)
     {
         stbi_image_free(loaded);
         result.status = VansTextureCookStatus::Failed;
@@ -588,23 +454,23 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     const auto coverage=colorCoverage?AlphaCoverage(rgba,width,height,atlasColumns,atlasRows,.5f):std::vector<float>{};
     if(objectNormal||linearCoverage)DilateCoveredAttributes(rgba,width,height,atlasColumns,atlasRows);
 
-    const int mipCount = CalculateMipCount(width, height);
-    std::vector<TextureArtifactMip> artifactMips;
+    const auto mipCount = VansTextureArtifact::CountMips(width, height);
+    std::vector<VansCookedTextureMip> artifactMips;
     artifactMips.reserve(static_cast<std::size_t>(mipCount));
     std::vector<std::uint8_t> artifactData;
     artifactData.reserve(useCompress ? baseBytes / 3u + 256u : baseBytes);
 
     int mipWidth = width;
     int mipHeight = height;
-    for (int mipIndex = 0; mipIndex < mipCount; ++mipIndex)
+    for (std::uint32_t mipIndex = 0; mipIndex < mipCount; ++mipIndex)
     {
         std::vector<std::uint8_t> mipPayload = useCompress
             ? CompressBC3(rgba.data(), mipWidth, mipHeight)
             : PackUncompressed(rgba.data(), mipWidth, mipHeight, importChannel);
         const std::size_t alignedOffset = static_cast<std::size_t>(
-			AlignBufferCopyOffset(artifactData.size()));
-		if (alignedOffset > kMaxArtifactBytes ||
-			mipPayload.size() > kMaxArtifactBytes - alignedOffset)
+            VansTextureArtifact::AlignMipOffset(artifactData.size()));
+        if (alignedOffset > VansTextureArtifact::MaxPayloadBytes ||
+            mipPayload.size() > VansTextureArtifact::MaxPayloadBytes - alignedOffset)
         {
             result.status = VansTextureCookStatus::Failed;
             result.error = "Cooked texture mip chain exceeds the artifact size limit: " + sourcePath.string();
@@ -612,7 +478,7 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
             return result;
         }
 		artifactData.resize(alignedOffset, 0u);
-        TextureArtifactMip mip{};
+        VansCookedTextureMip mip;
         mip.width = static_cast<std::uint32_t>(mipWidth);
         mip.height = static_cast<std::uint32_t>(mipHeight);
         mip.offset = static_cast<std::uint64_t>(artifactData.size());
@@ -631,9 +497,7 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
         }
     }
 
-    TextureArtifactHeader header{};
-    std::memcpy(header.magic, kArtifactMagic.data(), kArtifactMagic.size());
-    header.version = ArtifactVersion;
+    VansTextureArtifact::Header header;
     header.format = cookedFormat;
     header.width = static_cast<std::uint32_t>(width);
     header.height = static_cast<std::uint32_t>(height);
@@ -642,8 +506,8 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     header.sourceWriteTime = sourceStamp.writeTime;
     header.metaSize = metaStamp.size;
     header.metaWriteTime = metaStamp.writeTime;
-    header.tableOffset = sizeof(TextureArtifactHeader);
-    header.dataOffset = header.tableOffset + artifactMips.size() * sizeof(TextureArtifactMip);
+    header.tableOffset = VansTextureArtifact::HeaderBytes;
+    header.dataOffset = header.tableOffset + artifactMips.size() * VansTextureArtifact::MipEntryBytes;
     header.dataSize = artifactData.size();
 
     if (!PublishArtifact(result.artifactPath, header, artifactMips, artifactData, result.error))
@@ -662,13 +526,25 @@ bool VansTextureCooker::LoadArtifact(
     std::string& error,
     std::uint32_t maxResidentDimension)
 {
-    TextureArtifactHeader header{};
-    std::vector<TextureArtifactMip> artifactMips;
-    if (!ReadHeaderAndTable(artifactPath, header, artifactMips, error))
+    VansReadFileLease file;
+    return OpenCookedTexture(artifactPath, file, error) &&
+        LoadArtifact(file, artifactPath, result, error, maxResidentDimension);
+}
+
+bool VansTextureCooker::LoadArtifact(
+    const VansReadFileLease& file,
+    const std::filesystem::path& artifactPath,
+    VansCookedTextureData& result,
+    std::string& error,
+    std::uint32_t maxResidentDimension)
+{
+    VansTextureArtifact::Header header;
+    std::vector<VansCookedTextureMip> artifactMips;
+    if (!ReadHeaderAndTable(file, artifactPath, header, artifactMips, error))
         return false;
 
     VansCookedTextureData loaded;
-    loaded.format = static_cast<VansCookedTextureFormat>(header.format);
+    loaded.format = header.format;
     const std::size_t firstMip = SelectTextureResidentMip(
         header.width, header.height, maxResidentDimension);
     if (firstMip >= artifactMips.size())
@@ -679,19 +555,14 @@ bool VansTextureCooker::LoadArtifact(
     const std::uint64_t firstOffset = artifactMips[firstMip].offset;
     loaded.width = artifactMips[firstMip].width;
     loaded.height = artifactMips[firstMip].height;
-    std::string payloadBytes;
-    if (!VansFileStorage::ReadByteRange(artifactPath, header.dataOffset + firstOffset,
-        header.dataSize - firstOffset, payloadBytes, error))
-    {
-        error = "Cannot read cooked texture payload: " + artifactPath.string();
+    loaded.data.resize(static_cast<std::size_t>(header.dataSize - firstOffset));
+    if (!VansFileStorage::ReadByteRange(file, artifactPath, header.dataOffset + firstOffset,
+        loaded.data.data(), loaded.data.size(), error))
         return false;
-    }
-    loaded.data.resize(payloadBytes.size());
-    std::memcpy(loaded.data.data(), payloadBytes.data(), payloadBytes.size());
     loaded.mips.reserve(artifactMips.size() - firstMip);
     for (std::size_t index = firstMip; index < artifactMips.size(); ++index)
     {
-        const TextureArtifactMip& mip = artifactMips[index];
+        const VansCookedTextureMip& mip = artifactMips[index];
         loaded.mips.push_back({ mip.width, mip.height, mip.offset - firstOffset, mip.size });
     }
 

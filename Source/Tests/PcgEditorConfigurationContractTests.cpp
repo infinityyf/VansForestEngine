@@ -9,6 +9,7 @@
 #include "../EngineCore/PcgCore/Serialization/VansPlantTypeAssetCodec.h"
 #include "../EngineCore/PcgCore/Serialization/VansPcgSplineAssetCodec.h"
 #include "../EngineCore/PcgCore/VansPcgMaskAsset.h"
+#include "../EngineCore/TerrainCore/VansTerrainAsset.h"
 #include "../EngineCore/SceneCore/VansSceneDocumentLoader.h"
 #include "../EngineCore/EditorCore/VansSceneEditService.h"
 #include "../EngineCore/EditorCore/VansEditorAssetSaveService.h"
@@ -91,7 +92,10 @@ bool RunPcgEditorConfigurationContractTests()
 		std::ifstream input(path,std::ios::binary);
 		return std::string(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());
 	};
-	const auto apiPreview=readSource(engineRoot/"Source/EngineCore/EngineAPILayer/Private/EngineAPIImpl.PcgPreview.cpp");
+	const auto resourceEdits=readSource(engineRoot/"Source/EngineCore/EngineAPILayer/Private/EngineAPIImpl.RenderResources.cpp");
+	const auto previewStart=resourceEdits.find("PcgEditorOperationResult EngineAPIImpl::CommitPcgPreview");
+	const auto previewEnd=resourceEdits.find("void EngineAPIImpl::BeginProjectRenderResourceUpdate",previewStart);
+	const auto apiPreview=previewStart==std::string::npos ? std::string{} : resourceEdits.substr(previewStart,previewEnd-previewStart);
 	const auto renderProjector=readSource(engineRoot/"Source/EngineCore/RenderCore/PcgCore/VansPcgPreviewProjector.cpp");
 	const auto apiSplines=readSource(engineRoot/"Source/EngineCore/EngineAPILayer/Private/EngineAPIImpl.PcgSplines.cpp");
 	const auto authoringSplineSession=readSource(engineRoot/"Source/EngineCore/AuthoringCore/Pcg/VansPcgSplineAuthoringSession.cpp");
@@ -110,10 +114,12 @@ bool RunPcgEditorConfigurationContractTests()
 	const std::array<const char*,7> forbiddenApiGpuTokens={
 		"VulkanCore/","VkDevice","VansMesh","VansGrassMaterial","VK_NULL_HANDLE",
 		"VansSceneProjectResourceBuilder","IVansRenderThreadTransaction"};
-	if(!check(apiPreview.find("VansPcgPreviewProjector::Project")!=std::string::npos &&
+	if(!check(apiPreview.find("PrepareRenderResourceUpdate")!=std::string::npos &&
 		std::none_of(forbiddenApiGpuTokens.begin(),forbiddenApiGpuTokens.end(),
 			[&](const char* token){return apiPreview.find(token)!=std::string::npos;}) &&
-		renderProjector.find("ExecuteRenderThreadTransaction")!=std::string::npos &&
+		resourceEdits.find("VansPcgPreviewProjector::Prepare")!=std::string::npos &&
+		renderProjector.find("IVansRenderThreadTransaction")!=std::string::npos &&
+		renderProjector.find("LoadTextures(")==std::string::npos &&
 		renderProjector.find("VansSceneProjectResourceBuilder")!=std::string::npos &&
 		renderProjector.find("VansGrassMaterial")!=std::string::npos,
 		"PCG preview GPU projection escaped its RenderCore owner"))return false;
@@ -269,24 +275,35 @@ bool RunPcgEditorConfigurationContractTests()
 			session.Document() && session.WorkingAsset().name=="User spline",
 			"Spline authoring session could not bind and decode its document"))return false;
 		std::string sessionError;
-		if(!check(session.BeginEdit(sessionError),sessionError))return false;
-		auto draftSpline=session.WorkingAsset();draftSpline.name="Draft spline";
-		if(!check(session.ReplaceDraft(draftSpline,sessionError) && session.Dragging() &&
-			session.WorkingAsset().name=="Draft spline" && !session.Document()->IsDirty(),
+		if(!check(session.BeginEdit(splineRoad.id,sessionError),sessionError))return false;
+		auto draftRoad=session.WorkingAsset().splines.front();draftRoad.name="Draft road";
+		if(!check(session.ReplaceRoadDraft(draftRoad,sessionError) && session.Dragging() &&
+			session.WorkingAsset().splines.front().name=="Draft road" && !session.Document()->IsDirty(),
 			"Spline drag draft wrote the document or lost its working copy"))return false;
 		session.CancelEdit();
 		if(!check(!session.RequestPreview(manager.GetAssetObjectRepository(),{},sessionError) &&
-			session.WorkingAsset().name=="User spline" && sessionError=="Spline terrain is unavailable.",
+			session.WorkingAsset().splines.front().name==splineRoad.name && sessionError=="Spline terrain is unavailable.",
 			"Spline cancel did not restore the document snapshot before preview validation"))return false;
-		if(!check(session.BeginEdit(sessionError),sessionError))return false;
-		draftSpline=session.WorkingAsset();draftSpline.name="Committed spline";
-		if(!check(session.CommitAsset(draftSpline,sessionError) && !session.Dragging() &&
+		if(!check(session.BeginEdit(splineRoad.id,sessionError),sessionError))return false;
+		draftRoad.name="Committed road";
+		bool roadChanged=false;
+		if(!check(session.ReplaceRoadDraft(draftRoad,sessionError) &&
+			session.CommitRoadDraft(roadChanged,sessionError) && roadChanged && !session.Dragging() &&
 			session.Document()->IsDirty() && !fs::exists(splinePath.string()+".tmp"),
 			"Spline commit did not remain an in-memory authoring transaction"))return false;
 		const auto undone=VansAssetDocumentEditService::Undo(session.Document()->sourceDocument);
-		if(!check(undone && session.SynchronizeDocument(manager.GetAssetObjectRepository(),true) &&
-			session.WorkingAsset().name=="User spline",
-			"Spline session did not follow document undo"))return false;
+		const auto terrainOverride=std::make_shared<VansTerrainAsset>();
+		if(!check(undone && session.RequestPreview(manager.GetAssetObjectRepository(),terrainOverride,sessionError) &&
+			session.TakeBuildRequest().kind==VansPcgSplinePreviewKind::RoadCommit &&
+			session.WorkingAsset().splines.front().name==splineRoad.name,
+			"Spline session did not preserve the road preview path through Undo"))return false;
+		if(!check(VansAssetDocumentEditService::Redo(session.Document()->sourceDocument).success &&
+			session.RequestPreview(manager.GetAssetObjectRepository(),terrainOverride,sessionError) &&
+			session.TakeBuildRequest().kind==VansPcgSplinePreviewKind::RoadCommit &&
+			session.WorkingAsset().splines.front().name==draftRoad.name &&
+			VansAssetDocumentEditService::Undo(session.Document()->sourceDocument).success &&
+			session.SynchronizeDocument(manager.GetAssetObjectRepository(),true),
+			"Spline session did not preserve the road preview path through Redo"))return false;
 	}
 	{
 		const auto rollbackDirectory=directory/"Assets/CreationRollback";
@@ -448,25 +465,37 @@ bool RunPcgEditorConfigurationContractTests()
         PcgSplineEditRequest edit;edit.documentState=selected->documentState;edit.spline=selected->splines.front();
         edit.phase=PcgSplineEditPhase::Begin;
         if(!check(api.ApplyPcgSplineEdit(edit).success,"Cannot begin the cache fixture draft"))return false;
+        edit.phase=PcgSplineEditPhase::Commit;
+        if(!check(api.ApplyPcgSplineEdit(edit).success && !api.GetPcgSplineStatus().dirty &&
+            !api.GetPcgSplineStatus().canUndo && api.GetPcgSplineStatus().documentState==selected->documentState,
+            "An unmoved road control committed a document edit"))return false;
+        edit.phase=PcgSplineEditPhase::Begin;
+        if(!check(api.ApplyPcgSplineEdit(edit).success,"Cannot restart a road drag"))return false;
         edit.phase=PcgSplineEditPhase::Update;edit.spline.points.front().position[1]=2;
-        const auto failedPreview=api.ApplyPcgSplineEdit(edit);
+        const auto draftPreview=api.ApplyPcgSplineEdit(edit);
         const auto updated=api.GetPcgSplineSnapshot();
-        if(!check(!failedPreview.success && updated->dirty && !updated->canUndo &&
+        if(!check(draftPreview.success && updated->dirty && !updated->canUndo && !updated->building &&
+            updated->documentState==selected->documentState &&
             updated->splines.front().points.front().position[1]==2 &&
             selected->splines.front().points.front().position[1]==0 &&
             updated==api.GetPcgSplineSnapshot(),
-            "A failed terrain preview left a stale spline draft cache or mutated a retained snapshot"))return false;
+            "A road drag tried to build a terrain field or mutated its retained snapshot or document"))return false;
         edit.phase=PcgSplineEditPhase::Cancel;
         api.ApplyPcgSplineEdit(edit);
         const auto canceled=api.GetPcgSplineSnapshot();
         if(!check(!canceled->dirty && canceled->splines.front().points.front().position[1]==0,
             "Cancel did not restore cached spline points from the unchanged document"))return false;
-        edit.phase=PcgSplineEditPhase::Apply;edit.spline=canceled->splines.front();
+        edit.phase=PcgSplineEditPhase::Begin;edit.spline=canceled->splines.front();
+        if(!check(api.ApplyPcgSplineEdit(edit).success,"Cannot begin the committed road drag"))return false;
+        edit.phase=PcgSplineEditPhase::Update;
         edit.spline.points.front().position[1]=3;
-        api.ApplyPcgSplineEdit(edit);
+        if(!check(api.ApplyPcgSplineEdit(edit).success,"The road draft requires a terrain field"))return false;
+        edit.phase=PcgSplineEditPhase::Commit;
+        const auto commit=api.ApplyPcgSplineEdit(edit);
         const auto committed=api.GetPcgSplineSnapshot();
         const auto splineDocument=registry.Find(splinePath);
-        if(!check(committed->dirty && committed->canUndo &&
+        if(!check(!commit.success && commit.message=="Spline terrain is unavailable." &&
+            committed->dirty && committed->canUndo &&
             committed->splines.front().points.front().position[1]==3 && splineDocument,
             "Commit did not invalidate the spline cache and preserve its authoring history"))return false;
         if(!check(VansAssetDocumentEditService::Undo(splineDocument->sourceDocument).success,

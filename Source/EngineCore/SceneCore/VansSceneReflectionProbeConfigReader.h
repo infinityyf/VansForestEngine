@@ -1,14 +1,15 @@
 #pragma once
 
 #include "VansSceneReflectionProbeConfig.h"
+#include "../AssetCore/Serialization/VansSerializedValue.h"
 
 namespace Vans
 {
-struct VansSerializedValue;
-
 class VansSceneReflectionProbeConfigReader
 {
 public:
-	static VansSceneReflectionProbeConfig Read(const VansSerializedValue& sceneSettings);
+    static bool Read(const VansSerializedValue& sceneRoot, VansSceneReflectionProbeConfig& config, std::string& error);
+    static bool Validate(const VansSceneReflectionProbeConfig& config, std::string& error);
+    static VansSerializedValue Write(const VansSceneReflectionProbeConfig& config);
 };
 }

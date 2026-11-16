@@ -2,6 +2,7 @@
 #include "../EngineCore/AuthoringCore/Pcg/VansPlantLodOrchestrator.h"
 #include "../EngineCore/AssetCore/VansAssetDatabase.h"
 #include "../EngineCore/AssetCore/VansDerivedArtifactLayout.h"
+#include "../EngineCore/AssetCore/Importers/VansAssimpFileReader.h"
 #include "../EngineCore/AssetCore/Storage/VansAssetMetaStorage.h"
 #include "../EngineCore/AssetCore/Storage/VansFileStorage.h"
 #include "../EngineCore/PcgCore/Serialization/VansPlantTypeAssetCodec.h"
@@ -11,6 +12,7 @@
 #include "../EngineCore/SceneCore/VansSceneRuntimeProjection.h"
 #include "../EngineCore/SceneCore/VansSceneContentBuildPlan.h"
 #include <assimp/Importer.hpp>
+#include <assimp/material.h>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 #include <filesystem>
@@ -84,8 +86,13 @@ bool RunModelLodContractTests()
         const auto model=VansAssetGuid::New(),material=VansAssetGuid::New();
         std::string error;
         const auto source=root/"Assets/Grid.obj";
+        const auto sidecars = root / "Assets" / "sidecars";
+        fs::create_directories(sidecars);
+        check(VansFileStorage::WriteAtomicBytes(sidecars / "Grid.mtl",
+            "newmtl grid_material\nKd 0.17 0.43 0.71\n", error), error);
         // UV 与位置具有可检查的关系；非单位导入缩放只能应用一次。
         std::ostringstream mesh;
+        mesh << "mtllib sidecars/Grid.mtl\nusemtl grid_material\n";
         const int width=17;
         for(int y=0;y<width;++y)for(int x=0;x<width;++x)
             mesh<<"v "<<x<<' '<<y<<" 0\nvt "<<x/16.f<<' '<<y/16.f<<'\n';
@@ -96,6 +103,39 @@ bool RunModelLodContractTests()
             mesh<<"f "<<b<<'/'<<b<<"/1 "<<d<<'/'<<d<<"/1 "<<c<<'/'<<c<<"/1\n";
         }
         check(VansFileStorage::WriteAtomicBytes(source,mesh.str(),error),error);
+        {
+            VansAssimpFileReader importer;
+            const auto* scene = importer.ReadFile(source, aiProcess_Triangulate);
+            check(scene && scene->mNumMeshes == 1, "OBJ source could not be read through IOCore");
+            const auto materialIndex = scene->mMeshes[0]->mMaterialIndex;
+            aiColor3D color;
+            check(materialIndex < scene->mNumMaterials &&
+                scene->mMaterials[materialIndex]->Get(AI_MATKEY_COLOR_DIFFUSE, color) == AI_SUCCESS &&
+                std::abs(color.r - 0.17f) < 0.0001f && std::abs(color.b - 0.71f) < 0.0001f,
+                "OBJ import did not read relative MTL bytes through IOCore");
+        }
+        {
+            const auto gltfRoot = root / "gltf-probe";
+            fs::create_directories(gltfRoot / "sidecars");
+            const auto gltf = gltfRoot / "Sidecar.gltf";
+            const float vertices[] = {0.f, 0.f, 0.f, 2.f, 0.f, 0.f, 0.f, 3.f, 0.f};
+            check(VansFileStorage::WriteAtomicBytes(gltfRoot / "sidecars" / "positions.bin",
+                std::string(reinterpret_cast<const char*>(vertices), sizeof(vertices)), error), error);
+            check(VansFileStorage::WriteAtomicBytes(gltf, R"gltf({
+                "asset": {"version":"2.0"},
+                "buffers": [{"uri":"sidecars/positions.bin","byteLength":36}],
+                "bufferViews": [{"buffer":0,"byteLength":36,"target":34962}],
+                "accessors": [{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[2,3,0]}],
+                "meshes": [{"primitives":[{"attributes":{"POSITION":0}}]}],
+                "nodes": [{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
+            })gltf", error), error);
+            VansAssimpFileReader importer;
+            const auto* scene = importer.ReadFile(gltf, aiProcess_Triangulate);
+            check(scene && scene->mNumMeshes == 1 && scene->mMeshes[0]->mNumVertices == 3 &&
+                std::abs(scene->mMeshes[0]->mVertices[1].x - 2.f) < 0.0001f,
+                "glTF import did not read relative BIN bytes through IOCore");
+        }
+        std::cout << "ASSIMP_SIDECAR_IO_PASS objMtl=1 gltfBin=1\n";
         VansAssetMeta meta;meta.guid=model;meta.importer="ModelImporter";
         meta.SetSerializedSettings(VansSerializedValue::Object({{"scaleFactor",VansSerializedValue::Float(.5)},
             {"loadMultiMesh",VansSerializedValue::Bool(true)}}));

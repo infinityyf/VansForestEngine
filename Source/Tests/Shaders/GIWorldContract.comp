@@ -35,7 +35,10 @@ void main()
     {
         h=GIWorldTraceVoxels(vec3(.1,.5,.5),vec3(1,0,0),0,6,true,0,-1,GIWorldScatterStepBudget());
         results[76]=vec4(h.t,h.transmission,h.valid?1:0,float(h.failure));
-        results[77]=GIWorldTraceHeight(vec3(-4,2,-4),vec3(0,-1,0),0,10).material;return;
+        // At (-4,-4) the 128x128 color cache footprint is centered between four texels.
+        vec2 hitXZ = vec2(-4.0);
+        GIWorldHit ground = GIWorldTraceHeight(vec3(hitXZ.x, 2.0, hitXZ.y), vec3(0,-1,0), 0, 10);
+        results[77]=GIWorldHitMaterial(ground, hitXZ);return;
     }
     if(i==37u)
     {

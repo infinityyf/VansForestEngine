@@ -1,15 +1,17 @@
 #include "VansShaderCompiler.h"
+#include "VansShaderSpirvReader.h"
 
 #include "../../Storage/VansFileStorage.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
-#include <cstring>
 #include <cwctype>
 #include <functional>
+#include <map>
 #include <regex>
 #include <sstream>
 #include <unordered_set>
@@ -19,6 +21,9 @@ namespace Vans
 	namespace
 	{
 		constexpr DWORD kCompileTimeoutMs = 60000;
+		constexpr std::array<std::string_view, 11> ProgramStages = {
+			"vert", "tesc", "tese", "geom", "frag", "comp", "rgen", "rahit", "rchit", "rmiss", "rint"
+		};
 		std::atomic<std::uint64_t> g_TemporaryDirectorySequence{ 1 };
 
 		std::filesystem::path NormalizePath(const std::filesystem::path& path)
@@ -56,12 +61,7 @@ namespace Vans
 
 		bool IsSupportedStage(const std::string& stage)
 		{
-			static const std::unordered_set<std::string> stages =
-			{
-				"vert", "tesc", "tese", "geom", "frag", "comp",
-				"rgen", "rmiss", "rahit", "rchit", "rint"
-			};
-			return stages.find(stage) != stages.end();
+			return std::find(ProgramStages.begin(), ProgramStages.end(), stage) != ProgramStages.end();
 		}
 
 		std::string SanitizeName(std::string value)
@@ -164,31 +164,14 @@ namespace Vans
 
 		bool ReadSpirv(const std::filesystem::path& path, std::vector<std::uint32_t>& words, std::string& error)
 		{
-			std::string bytes;
-			std::string readError;
-			if (!VansFileStorage::ReadAllBytes(path, bytes, readError))
+			VansReadFileLease file;
+			if (const auto openError = VansOpenRead(path, file))
 			{
-				error = "Cannot read compiler output: " + path.string();
-				if (!readError.empty())
-					error += " (" + readError + ")";
+				VansIOAudit::Record(VansIOAudit::CurrentContext(), VansIOOperation::Read, path, false);
+				error = "Cannot read compiler output: " + path.u8string() + " (" + openError.Message() + ")";
 				return false;
 			}
-
-			if (bytes.empty() || bytes.size() % sizeof(std::uint32_t) != 0)
-			{
-				error = "Invalid SPIR-V byte size: " + path.string();
-				return false;
-			}
-
-			words.resize(bytes.size() / sizeof(std::uint32_t));
-			std::memcpy(words.data(), bytes.data(), bytes.size());
-
-			if (words.empty() || words.front() != 0x07230203u)
-			{
-				error = "Compiler output is not valid SPIR-V: " + path.string();
-				return false;
-			}
-			return true;
+			return VansReadSpirvWords(file, path, words, error, UINT64_MAX);
 		}
 
 		std::filesystem::path ResolveInclude(
@@ -217,6 +200,77 @@ namespace Vans
 			found = false;
 			return NormalizePath(candidates.front());
 		}
+	}
+
+	bool VansShaderCompiler::ResolveProgramStages(const std::filesystem::path& folder,
+		const std::vector<std::filesystem::path>& explicitFiles,
+		std::vector<VansShaderStageCompileSource>& stages, std::string& error)
+	{
+		namespace fs = std::filesystem;
+		std::map<std::string, std::vector<fs::path>> candidates;
+		if (explicitFiles.empty())
+		{
+			std::error_code ec;
+			for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+			{
+				if (!it->is_regular_file(ec)) continue;
+				const auto stage = LowerExtension(it->path());
+				if (IsSupportedStage(stage)) candidates[stage].push_back(it->path());
+			}
+			if (ec)
+			{
+				error = "Cannot enumerate shader folder '" + folder.string() + "': " + ec.message();
+				return false;
+			}
+		}
+		else
+		{
+			for (const auto& file : explicitFiles)
+			{
+				const auto stage = LowerExtension(file);
+				if (!IsSupportedStage(stage))
+				{
+					error = "Unsupported explicit shader stage '" + file.string() + "'";
+					return false;
+				}
+				candidates[stage].push_back(file.is_relative() ? folder / file : file);
+			}
+		}
+		if (candidates.empty())
+		{
+			error = "No shader stages in '" + folder.string() + "'";
+			return false;
+		}
+
+		std::vector<VansShaderStageCompileSource> resolved;
+		const auto folderName = (folder.has_filename() ? folder : folder.parent_path()).filename().string();
+		for (const auto stage : ProgramStages)
+		{
+			const auto it = candidates.find(std::string(stage));
+			if (it == candidates.end()) continue;
+			const auto& files = it->second;
+			auto selected = files.begin();
+			if (files.size() > 1)
+			{
+				const auto canonical = [&](const fs::path& file)
+				{
+					const auto stem = file.stem().string();
+					return std::equal(stem.begin(), stem.end(), folderName.begin(), folderName.end(),
+						[](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+				};
+				if (!explicitFiles.empty() || std::count_if(files.begin(), files.end(), canonical) != 1)
+				{
+					error = "Ambiguous " + std::string(stage) + " shader stage in '" + folder.string() +
+						"'. Register one explicit source per stage.";
+					return false;
+				}
+				selected = std::find_if(files.begin(), files.end(), canonical);
+			}
+			resolved.push_back({std::string(stage), *selected, "main"});
+		}
+		stages = std::move(resolved);
+		error.clear();
+		return true;
 	}
 
 	bool VansShaderCompiler::IsShaderSourceExtension(const std::filesystem::path& path)

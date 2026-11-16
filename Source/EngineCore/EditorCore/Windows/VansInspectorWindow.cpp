@@ -41,6 +41,7 @@
 
 #include "imgui.h"
 #include <stb_image.h>
+#include "../../IOCore/VansReadFile.h"
 #define GLM_ENABLE_EXPERIMENTAL
 #include <../../GLM/glm.hpp>
 #include <../../GLM/gtc/quaternion.hpp>
@@ -2164,8 +2165,49 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
 			}
             const bool navigation=type=="NavigationSurface" || type=="NavigationSource" || type=="NavigationModifier" || type=="NavigationAgent" || type=="NavigationObstacle" || type=="NavigationLink";
             if(navigation) changed|=DrawNavigationData(api,*data,type,Vans::ReadSerializedStringField(component,"id"),pointer);
+            if (type == "ModelRenderer")
+            {
+                using Policy = Vans::VansTextureStreamingNode;
+                auto* editor = VansEditorWindow::GetSceneEditService();
+                const auto policy = Vans::ParseTextureStreamingNode(
+                    Vans::ReadSerializedStringField(*data, "textureStreaming", "Inherit"));
+                const bool preparing = editor && editor->IsPreparingEdit();
+                ImGui::BeginDisabled(!editor || preparing || static_cast<bool>(m_SceneEntityDraft));
+                if (ImGui::BeginCombo("Texture Streaming", policy ? Vans::TextureStreamingNodeName(*policy) : "Invalid"))
+                {
+                    for (const auto option : {Policy::Inherit, Policy::Allow, Policy::Resident})
+                    {
+                        const bool selected = option == policy;
+                        const char* name = Vans::TextureStreamingNodeName(option);
+                        if (ImGui::Selectable(name, selected) && !selected)
+                        {
+                            Vans::EditorAPI::IRenderEditorAPI& renderAPI = api;
+                            const auto result = editor->Set(Vans::MakeDocumentPropertyPath(
+                                Vans::DocumentPropertySpace::Scene, pointer + "/data/textureStreaming"),
+                                Vans::VansSerializedValue::String(name),
+                                [render = &renderAPI](const auto& candidate, auto publication)
+                                {
+                                    return render->PrepareSceneRenderResourceEdit(candidate, std::move(publication));
+                                });
+                            if (!result)
+                                VANS_LOG_WARN("[Inspector] " << result.message);
+                        }
+                        if (selected)
+                            ImGui::SetItemDefaultFocus();
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+                if (preparing)
+                    ImGui::TextDisabled("Preparing render resources...");
+                else if (editor && !editor->PreparedEditError().empty())
+                    ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error),
+                        "%s", editor->PreparedEditError().c_str());
+            }
             if(!navigation && type!="Cloth") for (auto& [fieldName, fieldValue] : data->objectFields)
             {
+                if (type == "ModelRenderer" && fieldName == "textureStreaming")
+                    continue;
                 if (type == "Script" &&
                     fieldName == "fields" &&
                     fieldValue.kind == Vans::VansSerializedValue::Kind::Object)
@@ -2181,46 +2223,58 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                     continue;
                 }
 
-                if (fieldName == "materialOverrides" &&
+                if (type == "ModelRenderer" &&
+                    (fieldName == "materialOverrides" || fieldName == "submeshMaterialOverrides") &&
                     fieldValue.kind == Vans::VansSerializedValue::Kind::Object)
                 {
-                    const Vans::ObjectReferenceSlotDescriptor materialSlot =
-                        Vans::VansEditorPropertyDescriptorRegistry::ProjectAssetReferenceSlot(
-                            Vans::EditorAPI::AssetType::Material);
-                    bool overridesChanged = false;
-                    if (fieldValue.objectFields.empty())
+                    auto* editor = VansEditorWindow::GetSceneEditService();
+                    ImGui::BeginDisabled(!editor || editor->IsPreparingEdit() || static_cast<bool>(m_SceneEntityDraft));
+                    const auto materialSlot = Vans::VansEditorPropertyDescriptorRegistry::ProjectAssetReferenceSlot(
+                        Vans::EditorAPI::AssetType::Material);
+                    auto candidate = fieldValue;
+                    const auto fieldPath = pointer + "/data/" + fieldName;
+                    bool edited = false;
+                    if (candidate.objectFields.empty() && fieldName == "materialOverrides")
                     {
                         Vans::VansSerializedValue reference;
-                        Vans::NormalizeObjectReferenceSlotValue(
-                            reference,
-                            materialSlot);
-                        if (DrawSerializedAssetReference(m_ActiveAPI,
-                            "Material 0",
-                            reference,
-                            pointer + "/data/materialOverrides/default",
-                            materialSlot) &&
-                            !Vans::ReadObjectReferenceSlotHandle(
-                                reference,
-                                materialSlot).guid.empty())
+                        Vans::NormalizeObjectReferenceSlotValue(reference, materialSlot);
+                        if (DrawSerializedAssetReference(&assetAPI, "Material 0", reference, fieldPath + "/default", materialSlot) &&
+                            !Vans::ReadObjectReferenceSlotHandle(reference, materialSlot).guid.empty())
                         {
-                            Vans::SetSerializedObjectField(fieldValue, "default", std::move(reference));
-                            overridesChanged = true;
+                            Vans::SetSerializedObjectField(candidate, "default", std::move(reference));
+                            edited = true;
                         }
                     }
                     else
                     {
                         std::size_t slotIndex = 0;
-                        for (auto& [slotName, slotValue] : fieldValue.objectFields)
+                        for (auto& [slotName, slotValue] : candidate.objectFields)
                         {
-                            overridesChanged |= DrawSerializedAssetReference(m_ActiveAPI,
-                                "Material " + std::to_string(slotIndex),
-                                slotValue,
-                                pointer + "/data/materialOverrides/" + EscapePointerToken(slotName),
-                                materialSlot);
-                            ++slotIndex;
+                            const std::string label = fieldName == "submeshMaterialOverrides"
+                                ? "Submesh Material " + slotName : "Material " + std::to_string(slotIndex++);
+                            edited |= DrawSerializedAssetReference(&assetAPI, label, slotValue,
+                                fieldPath + "/" + EscapePointerToken(slotName), materialSlot);
                         }
                     }
-                    changed |= overridesChanged;
+                    ImGui::EndDisabled();
+                    if (edited)
+                    {
+                        Vans::EditorAPI::IRenderEditorAPI& renderAPI = api;
+                        const auto result = editor->Set(
+                            Vans::MakeDocumentPropertyPath(Vans::DocumentPropertySpace::Scene, fieldPath), candidate,
+                            [render = &renderAPI, entity = Vans::VansEditorSelectionService::Get().EntityGuid()](
+                                const auto& snapshot, auto publication)
+                            {
+                                return render->PrepareSceneRenderResourceEdit(snapshot, std::move(publication), entity);
+                            });
+                        if (result.requiresStructuralProjection)
+                        {
+                            fieldValue = std::move(candidate);
+                            changed = true;
+                        }
+                        else if (!result)
+                            VANS_LOG_WARN("[Inspector] " << result.message);
+                    }
                     continue;
                 }
 
@@ -2643,8 +2697,10 @@ bool VansInspectorWindow::Impl::LoadAssetDocuments(const std::filesystem::path& 
     if (Vans::VansAssetDatabase::Classify(sourcePath) == Vans::VansAssetType::Texture)
     {
         int channels = 0;
-        stbi_info(sourcePath.string().c_str(), &m_TextureSourceWidth,
-            &m_TextureSourceHeight, &channels);
+        std::string bytes;
+        if (!Vans::VansReadAll(sourcePath, bytes, (std::numeric_limits<int>::max)()) && !bytes.empty())
+            stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()),
+                static_cast<int>(bytes.size()), &m_TextureSourceWidth, &m_TextureSourceHeight, &channels);
     }
     m_AssetDocuments = Vans::VansAssetDocumentRegistry::Get().GetOrOpen(sourcePath);
     m_Error = m_AssetDocuments ? m_AssetDocuments->lastError : "Cannot open asset document";
@@ -2837,36 +2893,32 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                     if (const auto* property = Vans::FindObjectField(candidateRoot, propertyKey))
                         editedProperty = *property;
                 }
-                bool editApplied = false;
+                const auto prepare = selectedType == Vans::VansAssetType::Material
+                    ? Vans::PrepareMaterialAssetPreview(static_cast<Vans::EditorAPI::IRenderEditorAPI&>(api))
+                    : Vans::VansPrepareAssetDocumentEdit{};
+                Vans::AssetDocumentEditResult result;
                 if (m_PendingObjectReferenceEdit)
                 {
                     const Vans::ObjectReferenceAssignment edit = *m_PendingObjectReferenceEdit;
-                    const Vans::AssetDocumentEditResult result =
-                        Vans::VansAssetDocumentEditService::SetAndAssignObjectReference(
-                            m_AssetDocuments->sourceDocument,
-                            Vans::MakeInspectorDocumentPropertyPath(propertyPointer),
-                            editedProperty,
-                            edit);
-                    if (!result)
-                        VANS_LOG_ERROR("[Inspector] " << result.message);
-                    editApplied = static_cast<bool>(result);
+                    result = Vans::VansAssetDocumentEditService::SetAndAssignObjectReference(
+                        m_AssetDocuments->sourceDocument,
+                        Vans::MakeInspectorDocumentPropertyPath(propertyPointer),
+                        std::move(editedProperty), edit, prepare);
                     m_PendingObjectReferenceEdit.reset();
                 }
                 else
                 {
-                    const Vans::AssetDocumentEditResult result =
-                        Vans::VansAssetDocumentEditService::Set(
-                            m_AssetDocuments->sourceDocument,
-                            Vans::MakeInspectorDocumentPropertyPath(propertyPointer),
-                            editedProperty);
-                    if (!result)
-                        VANS_LOG_ERROR("[Inspector] " << result.message);
-                    editApplied = static_cast<bool>(result);
+                    result = Vans::VansAssetDocumentEditService::Set(
+                        m_AssetDocuments->sourceDocument,
+                        Vans::MakeInspectorDocumentPropertyPath(propertyPointer),
+                        std::move(editedProperty), prepare);
                 }
 
-                if (editApplied)
+                m_Error = result.message;
+                if (!result)
+                    VANS_LOG_ERROR("[Inspector] " << result.message);
+                if (result && !result.preparing)
                 {
-                    m_Error.clear();
                     sceneInteractionAPI.ApplyRuntimeMaterialPreviewChange(
                         Vans::BuildRuntimeMaterialPreviewChange(
                             selected,
@@ -2973,10 +3025,18 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
             ImGui::TreePop();
         }
     }
-    if (!m_Error.empty()) ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", m_Error.c_str());
+    const auto& error = m_Error.empty() && m_AssetDocuments ? m_AssetDocuments->lastError : m_Error;
+    if (!error.empty()) ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", error.c_str());
 
     properties.Close();
     const bool dirty = m_AssetDocuments && m_AssetDocuments->IsDirty();
+    if (selectedType == Vans::VansAssetType::Texture && !dirty && m_ActiveAPI &&
+        ImGui::Button("Reimport Streamed Texture", ImVec2(-1.0f, 0.0f)))
+    {
+        Vans::EditorAPI::IAssetAuthoringEditorAPI& assetAuthoring = *m_ActiveAPI;
+        const auto result = assetAuthoring.ReimportStreamedTexture(selected.string());
+        m_Error = result.success ? std::string{} : result.message;
+    }
     if (!dirty) ImGui::BeginDisabled();
     if (ImGui::Button("Apply", ImVec2(-1.0f, 0.0f)))
         if (!SaveAssetDocuments()) VANS_LOG_ERROR("[Inspector] " << m_Error);

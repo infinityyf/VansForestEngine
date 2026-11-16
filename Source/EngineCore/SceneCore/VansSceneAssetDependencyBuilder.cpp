@@ -441,12 +441,42 @@ namespace
         }
     }
 
+	VansTextureStreamFallback StreamFallbackForSlot(std::string_view slot)
+	{
+		constexpr std::string_view suffix = "_texture";
+		if (slot.size() >= suffix.size() && slot.substr(slot.size() - suffix.size()) == suffix)
+			slot.remove_suffix(suffix.size());
+		if (slot == "normal") return VansTextureStreamFallback::Normal;
+		if (slot == "metal" || slot == "metallic") return VansTextureStreamFallback::Black;
+		if (slot == "basecolor" || slot == "roughness" || slot == "ao") return VansTextureStreamFallback::White;
+		return VansTextureStreamFallback::None;
+	}
+
 	void CollectMaterialDependencies(
 		const VansMaterialAuthoringAsset& material,
 		const std::unordered_map<std::string, VansAssetRecord>& recordsByGuid,
 		const VansAssetObjectRepository& objectRepository,
-		VansSceneAssetDependencyBuildResult& result)
+		VansSceneAssetDependencyBuildResult& result,
+		bool modelSurface,
+		std::unordered_map<std::string, VansTextureStreamFallback>* textureUses, bool vegetationMaterial)
 	{
+		const auto unbound = [](const VansSerializedValue& value) {
+			return value.kind == VansSerializedValue::Kind::Null ||
+				(value.kind == VansSerializedValue::Kind::Object && value.objectFields.empty());
+		};
+		const bool streamable = modelSurface && material.materialType == "pbr" &&
+			!ReadSerializedBoolField(material.parameters, "alphaTest", false) &&
+			unbound(material.shader) && unbound(material.shaderPasses) && unbound(material.customTextures);
+		const auto recordUse = [&](const std::string& guid, VansTextureStreamFallback fallback)
+		{
+			if (vegetationMaterial)
+				result.vegetationTextureGuids.insert(guid);
+			if (!textureUses)
+				return;
+			const auto [entry, inserted] = textureUses->emplace(guid, fallback);
+			if (!inserted && entry->second != fallback)
+				entry->second = VansTextureStreamFallback::None;
+		};
 		const std::string preferredRoot = material.preferredImportModel;
 		const std::string generatedFor = ReadSerializedStringField(material.importSource, "generatedFor");
 		auto logTexture = [&](const std::string& slot, const std::string& textureGuid)
@@ -468,6 +498,7 @@ namespace
 				if (TryReadAssetGuidReference(texture, textureGuid))
 				{
 					const std::string guidText = textureGuid.ToString();
+					recordUse(guidText, streamable ? StreamFallbackForSlot(slot) : VansTextureStreamFallback::None);
 					logTexture(slot, guidText);
 					CollectIndexedAssetReference(texture, VansAssetType::Texture,
 						"Material '" + material.guid + "'.textures['" + slot + "']",
@@ -502,7 +533,9 @@ namespace
 				if (TryReadAssetGuidReference(*texture, textureGuid))
 				{
 					const std::string guidText = textureGuid.ToString();
-					logTexture(ReadSerializedStringField(entry, "slot"), guidText);
+					const auto slot = ReadSerializedStringField(entry, "slot");
+					recordUse(guidText, streamable ? StreamFallbackForSlot(slot) : VansTextureStreamFallback::None);
+					logTexture(slot, guidText);
 					CollectIndexedAssetReference(*texture, VansAssetType::Texture,
 						"Material '" + material.guid + "'.textures['" +
 						ReadSerializedStringField(entry, "slot") + "']",
@@ -525,6 +558,10 @@ namespace
 				"Material '" + material.guid + "'.shader", recordsByGuid, result);
 		collectObjectValues(material.shaderPasses, VansAssetType::Shader, "shaderPasses");
 		collectObjectValues(material.customTextures, VansAssetType::Texture, "customTextures");
+		if ((textureUses || vegetationMaterial) && material.customTextures.kind == VansSerializedValue::Kind::Object)
+			for (const auto& [name, reference] : material.customTextures.objectFields)
+				if (const auto guid = ReadAssetGuidReference(reference); !guid.empty())
+					recordUse(guid, VansTextureStreamFallback::None);
 		if (const VansSerializedValue* skinProfile = FindObjectField(material.parameters, "skinProfile"))
 			CollectIndexedAssetReference(*skinProfile, VansAssetType::SkinProfile,
 				"Material '" + material.guid + "'.parameters.skinProfile", recordsByGuid, result);
@@ -573,6 +610,8 @@ namespace
 		std::string guid;
 		VansAssetType expectedType = VansAssetType::Unknown;
 		std::string chain;
+		bool streamableModelSurface = false;
+		bool cpuGeometryOnly = false;
 	};
 
 	void AppendDependencyError(
@@ -588,7 +627,8 @@ namespace
 		VansAssetType expectedType,
 		const std::string& chain,
 		std::vector<TypedAssetDependency>& dependencies,
-		VansSceneAssetDependencyBuildResult& result)
+		VansSceneAssetDependencyBuildResult& result,
+		bool cpuGeometryOnly = false)
 	{
 		if (reference == nullptr)
 			return;
@@ -602,7 +642,8 @@ namespace
 				+ " must reference a current-project or engine asset by GUID; paths and cross-project references are not allowed");
 			return;
 		}
-		dependencies.push_back({ guidText, expectedType, chain + " -> " + guidText });
+		dependencies.push_back({ guidText, expectedType, chain + " -> " + guidText,
+			false, cpuGeometryOnly });
 	}
 
 	void CollectGuidObjectAssetReference(
@@ -785,6 +826,26 @@ namespace
 	{
 		const VansSerializedValue* settings = ReadSerializedObjectField(sceneDocument, "settings");
 		if (settings == nullptr) return;
+		std::optional<VansSceneCrowdConfig> crowd;
+		std::string crowdError;
+		if (!ReadSceneCrowdConfig(*settings, crowd, crowdError))
+			AppendDependencyError(result, crowdError);
+		else if (crowd)
+		{
+            for (const auto& representation : crowd->representations)
+            {
+                const auto key = "settings.crowd.representations." + representation.id;
+                dependencies.push_back({representation.model.ToString(), VansAssetType::Model, key + ".model"});
+                dependencies.push_back({representation.idleClip.ToString(), VansAssetType::AnimationClip, key + ".idleClip"});
+                dependencies.push_back({representation.walkClip.ToString(), VansAssetType::AnimationClip, key + ".walkClip"});
+                for (const auto& set : representation.materialSets)
+                    for (const auto& material : set)
+                        dependencies.push_back({material.ToString(), VansAssetType::Material, key + ".materialSets"});
+                for (const auto& lod : representation.lods)
+                    for (const auto& model : lod.models)
+                        dependencies.push_back({model.ToString(), VansAssetType::Model, key + ".lods.models"});
+            }
+		}
 		if (const VansSerializedValue* terrain = ReadSerializedObjectField(*settings, "terrain"))
 		{
 			const VansSerializedValue* asset = FindObjectField(*terrain, "asset");
@@ -796,12 +857,6 @@ namespace
 			else
 				CollectStrictAssetReference(FindObjectField(*asset, "guid"), VansAssetType::Terrain,
 					"Scene settings.terrain.asset", dependencies, result);
-		}
-		if (const VansSerializedValue* vegetation = ReadVegetationField(sceneDocument))
-		{
-			const VansSerializedValue* asset = FindObjectField(*vegetation, "asset");
-			CollectGuidObjectAssetReference(asset, VansAssetType::VegetationConfig,
-				"Scene settings.vegetation.asset", dependencies, result);
 		}
 		if (const VansSerializedValue* splines = FindObjectField(*settings, "pcgSplines"))
 		{
@@ -819,7 +874,8 @@ namespace
 	void CollectModelRendererDependencies(
 		const VansSerializedValue& entities,
 		std::vector<TypedAssetDependency>& dependencies,
-		VansSceneAssetDependencyBuildResult& result)
+		VansSceneAssetDependencyBuildResult& result,
+		VansTextureStreamingMode streamingMode)
 	{
 		if (entities.kind != VansSerializedValue::Kind::Array)
 			return;
@@ -844,6 +900,16 @@ namespace
 					result);
 				if (!data)
 					continue;
+				const auto nodeMode = ParseTextureStreamingNode(ReadSerializedStringField(*data, "textureStreaming", "Inherit"));
+				const auto* authoredMode = FindObjectField(*data, "textureStreaming");
+				if (!nodeMode || (authoredMode && authoredMode->kind != VansSerializedValue::Kind::String))
+				{
+					AppendDependencyError(result, owner + ".textureStreaming must be Inherit, Allow, or Resident");
+					continue;
+				}
+				const bool streamable = AllowsModelTextureStreaming(streamingMode, *nodeMode) &&
+					ReadSerializedStringField(*data, "renderType", "opaque") == "opaque" &&
+					!FindObjectField(*data, "renderRole");
 
 				for (const char* fieldName : { "materialOverrides", "submeshMaterialOverrides" })
 				{
@@ -873,12 +939,15 @@ namespace
 									"'] must be an empty binding or a Material GUID reference");
 							continue;
 						}
+						const auto count = dependencies.size();
 						CollectStrictAssetReference(
 							&material,
 							VansAssetType::Material,
 							owner + "." + fieldName + "['" + slot + "']",
 							dependencies,
 							result);
+						if (dependencies.size() != count)
+							dependencies.back().streamableModelSurface = streamable;
 					}
 				}
 			}
@@ -1254,7 +1323,8 @@ namespace
                     const auto* mesh=FindObjectField(*data,"cpuMesh");
                     const auto* guid=mesh?FindObjectField(*mesh,"guid"):nullptr;
                     if(guid && guid->kind==VansSerializedValue::Kind::String && !guid->stringValue.empty())
-                        CollectStrictAssetReference(mesh,VansAssetType::Model,"NavigationSource.cpuMesh",dependencies,result);
+                        CollectStrictAssetReference(mesh, VansAssetType::Model, "NavigationSource.cpuMesh",
+                            dependencies, result, /*cpuGeometryOnly=*/true);
                 }
 				else if (type == "AIAgent")
 				{
@@ -1301,7 +1371,10 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 	const std::unordered_map<std::string, std::string>& runtimeAssetBindings,
 	const VansAssetObjectRepository& objectRepository,
 	VansAssetDatabase* builtInAssetDatabase,
-	const std::vector<VansAssetGuid>& projectRenderPasses)
+	const std::vector<VansAssetGuid>& projectRenderPasses,
+	VansTextureStreamingMode streamingMode,
+	const VansSceneMaterialPlanCandidate* materialCandidate,
+	const VansPcgResourcePlan* vegetationResources)
 {
 	VansSceneAssetDependencyBuildResult result;
 	const VansSerializedValue& sceneDocument = inputDocument;
@@ -1398,12 +1471,12 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 	std::unordered_set<std::string> rectLightEmissiveTextures;
 	std::unordered_map<std::string, int> localFogFieldTextureRequiredChannels;
 	std::vector<TypedAssetDependency> modelRendererDependencies;
-	const auto collectEntityDependencies = [&](const VansSerializedValue& entityArray)
+	const auto collectEntityDependencies = [&](const VansSerializedValue& entityArray, VansTextureStreamingMode nodeStreamingMode)
 	{
 		CollectCatalogComponentDependencies(entityArray, catalogDependencies, result);
 		CollectScriptFieldAssetDependencies(entityArray, catalogDependencies, result);
 		CollectModelRendererDependencies(
-			entityArray, modelRendererDependencies, result);
+			entityArray, modelRendererDependencies, result, nodeStreamingMode);
 		CollectCpuGeometryDependencies(entityArray, cpuGeometryModels);
 		CollectAnimationDependencies(entityArray, animationDependencies, result);
 		CollectTimelineDependencies(entityArray, timelineDependencies, result);
@@ -1419,12 +1492,14 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 		CollectLocalFogDependencies(
 			entityArray, localFogDependencies, localFogFieldTextureRequiredChannels, result);
 	};
-	collectEntityDependencies(*entities);
+	collectEntityDependencies(*entities, streamingMode);
 	for (const auto& prefab : prefabDependencyAssets)
-		collectEntityDependencies(prefab->entities);
+		collectEntityDependencies(prefab->entities, VansTextureStreamingMode::Disabled);
 	CollectSceneSettingDependencies(sceneDocument, sceneSettingDependencies, result);
-	result.requiredModels.insert(cpuGeometryModels.begin(), cpuGeometryModels.end());
-	if (const VansSerializedValue* vegetationConfig = ReadVegetationField(sceneDocument))
+	auto fixedMaterials = result.requiredMaterials;
+	std::unordered_set<std::string> vegetationMaterials;
+	VansPcgResourcePlan authoredVegetation;
+	if (const auto* vegetationConfig = vegetationResources ? nullptr : ReadVegetationField(sceneDocument))
 	{
 		const std::string vegetationGuidText =
 			VansVegetationConfigCodec::ReadReferenceGuid(*vegetationConfig);
@@ -1441,7 +1516,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 		else
 		{
 			const std::optional<VansAssetRecord> record = database.Find(vegetationGuid);
-			if (!record || record->type != VansAssetType::VegetationConfig)
+			if (!record || record->type != VansAssetType::VegetationConfig || record->state == VansAssetState::Missing)
 			{
 				result.errors.push_back(
 					"Vegetation configuration GUID is not registered as a vegetation asset: " +
@@ -1472,18 +1547,32 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 		if (vegetationResolved)
 		{
 			result.requiredAssets.insert(vegetationGuidText);
-			const auto pcg = BuildPcgResourcePlan(effectiveVegetation, objectRepository,
+			authoredVegetation = BuildPcgResourcePlan(effectiveVegetation, objectRepository,
 				[&](VansAssetGuid guid) { return database.Find(guid); });
-			if (!pcg) result.errors.push_back(pcg.error);
-			else for (const auto& resource : pcg.resources)
+			vegetationResources = &authoredVegetation;
+		}
+	}
+	if (vegetationResources)
+	{
+		if (!*vegetationResources)
+			result.errors.push_back(vegetationResources->error);
+		else for (const auto& resource : vegetationResources->resources)
+		{
+			const std::string guid = resource.guid.ToString();
+			result.requiredAssets.insert(guid);
+			if (resource.meshCpuData) pcgGrassModels.insert(guid);
+			if (resource.maskPixels) pcgPixelTextures.insert(guid);
+			else if (resource.type == VansAssetType::Model) result.requiredModels.insert(guid);
+			else if (resource.type == VansAssetType::Material)
 			{
-				const std::string guid = resource.guid.ToString();
-				result.requiredAssets.insert(guid);
-				if (resource.meshCpuData) pcgGrassModels.insert(guid);
-				if (resource.maskPixels) pcgPixelTextures.insert(guid);
-				else if (resource.type == VansAssetType::Model) result.requiredModels.insert(guid);
-				else if (resource.type == VansAssetType::Material) result.requiredMaterials.insert(guid);
-                else if (resource.type == VansAssetType::Texture) result.requiredTextures.insert(guid);
+				result.requiredMaterials.insert(guid);
+				if (resource.requiresFixedTextures)
+					vegetationMaterials.insert(guid);
+			}
+			else if (resource.type == VansAssetType::Texture)
+			{
+				result.requiredTextures.insert(guid);
+				result.vegetationTextureGuids.insert(guid);
 			}
 		}
 	}
@@ -1552,6 +1641,10 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 	std::sort(result.resourcePlan.projectRenderPasses.begin(), result.resourcePlan.projectRenderPasses.end(),
 		[](const auto& a, const auto& b) { return a.definition.order == b.definition.order ? a.definition.passId < b.definition.passId : a.definition.order < b.definition.order; });
 	std::unordered_set<std::string> expandedTimelines;
+	const bool trackStreaming = streamingMode != VansTextureStreamingMode::Disabled;
+	if (trackStreaming)
+		fixedMaterials.insert(vegetationMaterials.begin(), vegetationMaterials.end());
+	std::unordered_set<std::string> modelSurfaceMaterials;
 	while (!pendingDependencies.empty())
 	{
 		TypedAssetDependency dependency = std::move(pendingDependencies.front());
@@ -1559,8 +1652,15 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 		result.requiredAssets.insert(dependency.guid);
 		switch (dependency.expectedType)
 		{
-		case VansAssetType::Model: result.requiredModels.insert(dependency.guid); break;
-		case VansAssetType::Material: result.requiredMaterials.insert(dependency.guid); break;
+		case VansAssetType::Model:
+			if (!dependency.cpuGeometryOnly)
+				result.requiredModels.insert(dependency.guid);
+			break;
+		case VansAssetType::Material:
+			result.requiredMaterials.insert(dependency.guid);
+			if (trackStreaming)
+				(dependency.streamableModelSurface ? modelSurfaceMaterials : fixedMaterials).insert(dependency.guid);
+			break;
 		case VansAssetType::Texture: result.requiredTextures.insert(dependency.guid); break;
 		case VansAssetType::Shader: result.requiredShaders.insert(dependency.guid); break;
 		default: break;
@@ -1591,6 +1691,33 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 					dependency.chain + " has no AI Behavior memory object");
 				continue;
 			}
+		}
+		else if (record.type == VansAssetType::PcgSpline)
+		{
+			const auto asset = ResolveMemoryAsset<VansPcgSplineAsset>(objectRepository, record);
+			if (!asset)
+			{
+				AppendDependencyError(result, dependency.chain + " has no PCG Spline memory object");
+				continue;
+			}
+			if (asset->terrain.IsValid())
+				pendingDependencies.push_back({asset->terrain.ToString(), VansAssetType::Terrain,
+					dependency.chain + ".terrain"});
+			std::unordered_set<VansAssetGuid> materials;
+			for (const auto& spline : asset->splines)
+			{
+				if (!spline.enabled || spline.points.size() < 2 || spline.kind == VansPcgSplineKind::River)
+					continue;
+				if (spline.material.IsValid())
+					materials.insert(spline.material);
+				if (spline.kind == VansPcgSplineKind::Road &&
+					spline.roadRenderMode == VansPcgRoadRenderMode::ProjectedDecal &&
+					spline.roadDecalMaterial.IsValid())
+					materials.insert(spline.roadDecalMaterial);
+			}
+			for (const auto& material : materials)
+				pendingDependencies.push_back({material.ToString(), VansAssetType::Material,
+					dependency.chain + ".splines.material"});
 		}
 		else if (record.type == VansAssetType::NavigationMesh)
 		{
@@ -1773,38 +1900,42 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
     ExpandParticleDependencies(assetRecordsByGuid, objectRepository, result);
     if (!result.errors.empty()) return result;
 
-	// Runtime scene projection publishes every project Material into the scene material
-	// manager so name-based model material resolution keeps working even without an
-	// explicit scene GUID override.  The GPU resource closure must mirror that policy;
-	// otherwise a packaged build can contain the Material authoring snapshot while
-	// omitting its texture artifacts.
-	for (const VansAssetRecord& record : database.All())
-	{
-		if (record.type != VansAssetType::Material || record.state == VansAssetState::Missing)
-			continue;
-		result.requiredMaterials.insert(record.guid.ToString());
-		result.requiredAssets.insert(record.guid.ToString());
-	}
+	// Lua 可以启用已配置的 Pass。构建资源计划时尚无 shader 访问范围，整个可访问表按固定驻留处理。
+	const bool projectPassRequiresConservativeResidency = !result.resourcePlan.projectRenderPasses.empty();
+	const bool trackTextureUses = !modelSurfaceMaterials.empty() && !projectPassRequiresConservativeResidency;
+	std::unordered_map<std::string, VansTextureStreamFallback> textureUses;
+	if (trackTextureUses)
+		for (const auto& guid : result.requiredTextures)
+			textureUses.emplace(guid, VansTextureStreamFallback::None);
 
-	for (const VansAssetRecord& record : database.All())
+	result.resourcePlan.materialGuids.assign(result.requiredMaterials.begin(), result.requiredMaterials.end());
+	std::sort(result.resourcePlan.materialGuids.begin(), result.resourcePlan.materialGuids.end());
+	for (const auto& guid : result.resourcePlan.materialGuids)
 	{
-		if (record.type != VansAssetType::Material || record.state == VansAssetState::Missing)
+		const auto found = assetRecordsByGuid.find(guid);
+		if (found == assetRecordsByGuid.end() || found->second.type != VansAssetType::Material ||
+			found->second.state == VansAssetState::Missing)
+		{
+			AppendDependencyError(result, "Material '" + guid + "' is missing from the asset database");
 			continue;
+		}
+		const auto& record = found->second;
 
-		VansMaterialAuthoringAsset material;
-		const auto memoryMaterial = ResolveMemoryAsset<VansMaterialAuthoringAsset>(
-			objectRepository, record);
-		if (memoryMaterial)
-			material = *memoryMaterial;
-		else
+		const bool useCandidate = materialCandidate && materialCandidate->guid == record.guid;
+		const auto memoryMaterial = useCandidate ? nullptr :
+			ResolveMemoryAsset<VansMaterialAuthoringAsset>(objectRepository, record);
+		const auto* material = useCandidate ? &materialCandidate->material : memoryMaterial.get();
+		if (!material)
 		{
 			AppendDependencyError(result,
 				"Material '" + record.guid.ToString() + "' has no memory object");
 			continue;
 		}
 
-		if (result.requiredMaterials.find(record.guid.ToString()) != result.requiredMaterials.end())
-			CollectMaterialDependencies(material, assetRecordsByGuid, objectRepository, result);
+		const bool modelSurface = trackTextureUses &&
+			modelSurfaceMaterials.count(guid) != 0 && fixedMaterials.count(guid) == 0;
+		CollectMaterialDependencies(*material, assetRecordsByGuid, objectRepository, result, modelSurface,
+			trackTextureUses ? &textureUses : nullptr, vegetationMaterials.count(guid) != 0);
 	}
 	if (!result.errors.empty())
 		return result;
@@ -1821,6 +1952,18 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 		}
 		request.retainRgba8Pixels =
 			rectLightEmissiveTextures.count(request.assetGuid) != 0;
+		const auto assetStreaming = meta.ReadStringSetting("textureStreaming", "Auto");
+		if (assetStreaming != "Auto" && assetStreaming != "Resident")
+		{
+			AppendDependencyError(result, "Texture " + request.assetGuid + " textureStreaming must be Auto or Resident");
+			return;
+		}
+		if (assetStreaming == "Auto" && request.textureType == SceneTexture2D &&
+			request.needMip && request.precision == "low8" && !request.retainRgba8Pixels)
+		{
+			if (const auto use = textureUses.find(request.assetGuid); use != textureUses.end())
+				request.streamFallback = use->second;
+		}
 		if (request.retainRgba8Pixels && !SupportsRectLightEmissive(request))
 		{
 			AppendDependencyError(result,
@@ -1831,9 +1974,20 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 		result.resourcePlan.textures.push_back(std::move(request));
 	};
 
+	const auto gpuModels = std::move(result.requiredModels);
+	result.requiredModels = cpuGeometryModels;
+	result.requiredModels.insert(gpuModels.begin(), gpuModels.end());
 	for (const VansAssetRecord& record : database.All())
 	{
 		if (record.state == VansAssetState::Missing)
+			continue;
+		const auto recordGuid = record.guid.ToString();
+		if ((record.type == VansAssetType::Model && !result.requiredModels.count(recordGuid)) ||
+			(record.type == VansAssetType::Texture && !result.requiredTextures.count(recordGuid)) ||
+			(record.type == VansAssetType::Shader && !result.requiredShaders.count(recordGuid)) ||
+			(record.type != VansAssetType::Model && record.type != VansAssetType::Texture &&
+			 record.type != VansAssetType::Shader && record.type != VansAssetType::Audio &&
+			 record.type != VansAssetType::Video))
 			continue;
 
 		VansAssetMeta meta;
@@ -1874,8 +2028,11 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 					database.ArtifactRoot(), record.type, record.guid);
 			if (artifact)
 				request.artifactPath = artifact.path.string();
-			request.needTangent = meta.ReadBoolSetting("generateTangents", true);
-			request.supportRayTracing = meta.ReadBoolSetting("buildRayTracingData", true);
+			request.uploadGpu = gpuModels.count(request.assetGuid) != 0;
+			request.sourceFingerprint = record.sourceFingerprint;
+			const bool buildRayTracing = meta.ReadBoolSetting("buildRayTracingData", true);
+			request.needTangent = meta.ReadBoolSetting("generateTangents", true) || buildRayTracing;
+			request.supportRayTracing = request.uploadGpu && buildRayTracing;
 			request.needCpuData = meta.ReadBoolSetting("keepCpuMeshData", false) ||
 				pcgGrassModels.find(record.guid.ToString()) != pcgGrassModels.end() ||
 				cpuGeometryModels.find(record.guid.ToString()) != cpuGeometryModels.end();
@@ -2043,6 +2200,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 				VansSceneMeshResourceRequest request;
 				request.name = record->guid.ToString();
 				request.assetGuid = record->guid.ToString();
+				request.sourceFingerprint = record->sourceFingerprint;
 				request.path = record->sourcePath.string();
 				const VansDerivedArtifactLocation artifact =
 					VansDerivedArtifactLayout::ImportedRuntimeCache(

@@ -159,6 +159,42 @@ bool VansNavigationAvoidance::AddObstacle(std::uint64_t identity,std::uint32_t m
     if(m_State->Insert(body,minimum,maximum)<0) { m_State->incomplete=true; return false; }
     ++m_State->obstacles; return true;
 }
+
+bool VansNavigationAvoidance::CollectAgentCandidates(
+    int agent, float rangeMeters, std::vector<std::uint64_t>& identities) const
+{
+    identities.clear();
+    if (!m_State || m_State->incomplete || agent<0 || agent>=m_State->count ||
+        !(rangeMeters>=0.f && rangeMeters<=m_State->settings.queryRangeMeters))
+        return false;
+
+    const auto& state=*m_State;
+    const auto& self=state.bodies[static_cast<std::size_t>(agent)];
+    if (self.obstacle)
+        return false;
+
+    const double cellSize=state.settings.queryRangeMeters;
+    const double localX=static_cast<double>(self.position.x)-self.x*cellSize;
+    const double localZ=static_cast<double>(self.position.z)-self.z*cellSize;
+    const int firstX=self.x-(localX<=rangeMeters?1:0);
+    const int lastX=self.x+(cellSize-localX<=rangeMeters?1:0);
+    const int firstZ=self.z-(localZ<=rangeMeters?1:0);
+    const int lastZ=self.z+(cellSize-localZ<=rangeMeters?1:0);
+    for (int z=firstZ;z<=lastZ;++z)
+        for (int x=firstX;x<=lastX;++x)
+            for (int entry=state.buckets[state.Hash(x,z,self.map)];entry>=0;
+                entry=state.entries[static_cast<std::size_t>(entry)].next)
+            {
+                const auto& node=state.entries[static_cast<std::size_t>(entry)];
+                if (node.x!=x || node.z!=z || node.body==agent)
+                    continue;
+                const auto& body=state.bodies[static_cast<std::size_t>(node.body)];
+                if (!body.obstacle && body.map==self.map)
+                    identities.push_back(body.identity);
+            }
+    return true;
+}
+
 VansNavigationAvoidanceResult VansNavigationAvoidance::SelectVelocity(int agent,const glm::vec3& preferred,float maximumSpeed,const VansNavigationLocalBoundary& boundary)
 {
     VansNavigationAvoidanceResult result;

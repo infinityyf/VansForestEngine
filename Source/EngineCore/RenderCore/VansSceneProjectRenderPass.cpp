@@ -7,6 +7,21 @@
 
 namespace VansGraphics
 {
+const std::vector<VansRenderNode*>& VansScene::GetSceneDrawNodes(VansProjectSceneBucket bucket) const
+{
+    switch (bucket)
+    {
+    case VansProjectSceneBucket::Opaque: return m_OpaqueRenderNodes;
+    case VansProjectSceneBucket::ForwardOpaque: return m_ForwardOpaquePreAtmosphereRenderNodes;
+    case VansProjectSceneBucket::Transparent: return m_TransParentRenderNodes;
+    case VansProjectSceneBucket::Hair: return m_HairRenderNodes;
+    case VansProjectSceneBucket::Decal: return m_DecalRenderNodes;
+    case VansProjectSceneBucket::PostProcess: return m_PostProcessRenderNodes;
+    }
+    static const std::vector<VansRenderNode*> empty;
+    return empty;
+}
+
 void VansScene::ExtractProjectRenderPassFrame(VansRenderSceneFrameSnapshot& snapshot, const glm::vec3& cameraPosition)
 {
     VANS_ASSERT_MAIN_THREAD();

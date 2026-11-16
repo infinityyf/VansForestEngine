@@ -11,7 +11,7 @@ layout(set=1, binding=7, std430) readonly buffer HairGIProbeStateBuffer
     GIProbeState states[];
 } hairGIStates[GI_MAX_REGION_COUNT];
 
-#define GI_LOAD_PROBE_STATE(region, probe) hairGIStates[nonuniformEXT(region)].states[probe]
+#define GI_LOAD_PROBE_STATE_AT_ADDRESS(region, probe) hairGIStates[nonuniformEXT(region)].states[probe]
 #define GI_LAYOUT_SET 1
 #define GI_LAYOUT_BINDING 8
 #include "../GI/GIProbeLayoutData.glsl"

@@ -42,8 +42,22 @@ inline VansSerializedValue WriteSceneEnvironmentSettings(const VansSceneEnvironm
 			}));
 		}
 		const auto& cloud = settings.volumetricClouds;
+        const auto& sky = settings.skyLighting;
+        const auto& capture = sky.capture;
         return VansSerializedValue::Object({
-                { "skyLighting", VansSerializedValue::Object({ { "intensity", VansSerializedValue::Float(settings.skyLighting.intensity) } }) },
+                { "skyLighting", VansSerializedValue::Object({
+                    { "enabled", VansSerializedValue::Bool(sky.enabled) },
+                    { "intensity", VansSerializedValue::Float(sky.intensity) },
+                    { "capture", VansSerializedValue::Object({
+                        { "referencePosition", double3(capture.referencePosition) },
+                        { "resolution", VansSerializedValue::Int(capture.resolution) },
+                        { "mipCount", VansSerializedValue::Int(capture.mipCount) },
+                        { "specularSamples", VansSerializedValue::Int(capture.specularSamples) },
+                        { "diffuseResolution", VansSerializedValue::Int(capture.diffuseResolution) },
+                        { "diffuseSamples", VansSerializedValue::Int(capture.diffuseSamples) },
+                        { "groundRadianceLimit", float3(capture.groundRadianceLimit) }
+                    }) }
+                }) },
 				{ "planet", VansSerializedValue::Object({
 					{ "centerWorldMeters", double3(settings.planet.centerWorldMeters) },
 					{ "bottomRadiusMeters", VansSerializedValue::Float(settings.planet.bottomRadiusMeters) },

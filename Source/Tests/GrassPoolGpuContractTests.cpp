@@ -196,7 +196,9 @@ bool RunGrassPoolGpuContractTests()
             plant->variants.push_back(variant);
             const auto source = [&](int64_t cell, uint32_t count) {
                 auto result = std::make_shared<Vans::VansPcgBatchSource>();
-                result->key = {"contract", "grass", "main", cell, 0}; result->plant = plant;
+                result->key = {"contract", "grass", "main", cell, 0};
+                result->plant = plant;
+                result->cellSize = 16;
                 for (uint32_t index=0; index<count; ++index)
                 {
                     Vans::VansPcgPoint point;

@@ -77,6 +77,32 @@ PcgSplineItem ToPublic(const VansPcgSpline& source)
     }
     return result;
 }
+PcgSplineItem ProjectSplineView(const VansPcgSpline& spline, const VansPcgSplineAsset& asset,
+    PcgSplineGuide* guide)
+{
+    auto item = ToPublic(spline);
+    if (!spline.enabled) return item;
+    VansPcgEvaluatedSpline evaluated;
+    std::string error;
+    if (!VansPcgSplineEvaluator::Evaluate(spline, asset.sampleSpacing, asset.curveTolerance, evaluated, error))
+        return item;
+    for (std::size_t i = 0; i < spline.points.size(); ++i)
+        item.points[i].effectiveFlowSpeed = spline.points[i].speed *
+            VansPcgSplineEvaluator::EndpointFade(spline, evaluated.pointDistances[i], evaluated.length);
+    if (!guide) return item;
+    guide->id = spline.id;
+    const auto point = [](glm::vec3 p) { return std::array<float,3>{p.x,p.y,p.z}; };
+    for (const auto& sample : evaluated.samples)
+    {
+        auto right = sample.right;
+        right.y = std::tan(glm::radians(sample.bankAngleDegrees));
+        guide->center.push_back(point(sample.position));
+        guide->left.push_back(point(sample.position - right * sample.leftWidth));
+        guide->right.push_back(point(sample.position + right * sample.rightWidth));
+    }
+    return item;
+}
+
 bool FromPublic(const PcgSplineItem& source,VansPcgSpline& result,std::string& error)
 {
     if (source.kind!=static_cast<PcgSplineKind>(result.kind)) {error="Spline kind cannot change.";return false;}
@@ -176,6 +202,8 @@ void EngineAPIImpl::UpdatePcgSplineAuthoring()
     }
     state.SynchronizeDocument(manager.GetAssetObjectRepository(),m_PlayState==EnginePlayState::Edit);
     if (m_PlayState!=EnginePlayState::Edit) return;
+    // Road 手势只改作者轮廓。保留已提交请求和 Terrain 通知，手势结束后再推进。
+    if (state.RoadBeforeEdit()) return;
     if (scene && scene->IsSceneReady() && m_PcgSplinePreview)
     {
         auto message=state.Message();
@@ -277,26 +305,46 @@ std::shared_ptr<const PcgSplineSnapshot> EngineAPIImpl::GetPcgSplineSnapshot() c
     {
         const auto& state=*m_PcgSplineAuthoring;
         const auto& working=state.WorkingAsset();
+        if (const auto* before = state.RoadBeforeEdit(); before && m_PcgSplineSnapshot &&
+            m_PcgSplineSnapshotWorkingState >= state.RoadEditBaseWorkingStateId() &&
+            m_PcgSplineSnapshotField.lock() == field && m_PcgSplineSnapshot->assetGuid == status.assetGuid &&
+            m_PcgSplineSnapshot->documentState == status.documentState &&
+            m_PcgSplineSnapshot->toolEnabled == status.toolEnabled)
+        {
+            const auto road = std::find_if(working.splines.begin(), working.splines.end(),
+                [&](const auto& spline) { return spline.id == before->id; });
+            const auto index = static_cast<std::size_t>(road - working.splines.begin());
+            if (road != working.splines.end() && index < m_PcgSplineSnapshot->splines.size() &&
+                m_PcgSplineSnapshot->splines[index].id == road->id &&
+                m_PcgSplineSnapshot->splines[index].enabled == road->enabled)
+            {
+                *snapshot = *m_PcgSplineSnapshot;
+                static_cast<PcgSplineStatus&>(*snapshot) = status;
+                if (m_PcgSplineSnapshotWorkingState != workingState)
+                {
+                    const auto guide = std::find_if(result.guides.begin(), result.guides.end(),
+                        [&](const auto& value) { return value.id == road->id; });
+                    PcgSplineGuide updatedGuide;
+                    result.splines[index] = ProjectSplineView(*road, working, status.toolEnabled ? &updatedGuide : nullptr);
+                    if (guide != result.guides.end())
+                    {
+                        if (updatedGuide.id.empty()) result.guides.erase(guide);
+                        else *guide = std::move(updatedGuide);
+                    }
+                    else if (!updatedGuide.id.empty())
+                        result.guides.push_back(std::move(updatedGuide));
+                }
+                m_PcgSplineSnapshotWorkingState = workingState;
+                m_PcgSplineSnapshot = std::move(snapshot);
+                return m_PcgSplineSnapshot;
+            }
+        }
         result.splines.reserve(working.splines.size());
         for (const auto& spline:working.splines)
         {
-            result.splines.push_back(ToPublic(spline));
-            if (!spline.enabled) continue;
-            VansPcgEvaluatedSpline evaluated;std::string error;
-            if (!VansPcgSplineEvaluator::Evaluate(spline,working.sampleSpacing,working.curveTolerance,evaluated,error)) continue;
-            for (std::size_t i=0;i<spline.points.size();++i)
-                result.splines.back().points[i].effectiveFlowSpeed=spline.points[i].speed*
-                    VansPcgSplineEvaluator::EndpointFade(spline,evaluated.pointDistances[i],evaluated.length);
-            if (!state.ToolEnabled()) continue;
-            PcgSplineGuide guide;guide.id=spline.id;
-            const auto point=[](glm::vec3 p) {return std::array<float,3>{p.x,p.y,p.z};};
-            for (const auto& sample:evaluated.samples)
-            {
-                auto right=sample.right;right.y=std::tan(glm::radians(sample.bankAngleDegrees));
-                guide.center.push_back(point(sample.position));guide.left.push_back(point(sample.position-right*sample.leftWidth));
-                guide.right.push_back(point(sample.position+right*sample.rightWidth));
-            }
-            result.guides.push_back(std::move(guide));
+            PcgSplineGuide guide;
+            result.splines.push_back(ProjectSplineView(spline, working, status.toolEnabled ? &guide : nullptr));
+            if (!guide.id.empty()) result.guides.push_back(std::move(guide));
         }
         if (field)
         {
@@ -352,7 +400,11 @@ PcgEditorOperationResult EngineAPIImpl::FinishPcgSplineEdit()
     if (!m_PcgSplineAuthoring) return {true,{}};
     auto& state=*m_PcgSplineAuthoring;
     std::string error;
-    if (!state.FinishEdit(error)) return {false,error};
+    bool roadChanged = false;
+    if (!state.FinishEdit(roadChanged, error)) return {false,error};
+    if (roadChanged && !state.RequestPreview(VansProjectManager::Get().GetAssetObjectRepository(),
+            ResolvePcgSplineTerrainOverride(), error, VansPcgSplinePreviewKind::RoadCommit))
+        state.SetMessage(std::move(error));
     return {true,{}};
 }
 
@@ -363,18 +415,45 @@ PcgEditorOperationResult EngineAPIImpl::ApplyPcgSplineEdit(const PcgSplineEditRe
     if (!openDocument || m_PlayState!=EnginePlayState::Edit) return {false,"Open an editable spline asset."};
     auto& document=openDocument->sourceDocument;
     if (request.phase==PcgSplineEditPhase::Cancel)
-    {state.CancelEdit();return RequestPcgSplinePreview();}
+    {
+        const bool road = state.RoadBeforeEdit() != nullptr;
+        state.CancelEdit();
+        if (road) return {true,{}};
+        return RequestPcgSplinePreview();
+    }
     if (request.documentState!=document.CurrentStateId())
     {state.CancelEdit();RequestPcgSplinePreview();return {false,"Spline changed in another editor. Reload the selection."};}
     if (request.phase==PcgSplineEditPhase::Begin)
     {
         std::string error;
-        return {state.BeginEdit(error),error};
+        return {state.BeginEdit(request.spline.id,error),error};
     }
+    const auto& working = state.WorkingAsset();
+    const auto current = std::find_if(working.splines.begin(), working.splines.end(),
+        [&](const auto& item) { return item.id == request.spline.id; });
+    if (current == working.splines.end()) return {false,"The spline no longer exists."};
+    if (current->locked && request.spline.locked) return {false,"Unlock the spline before editing."};
+    if (const auto* before = state.RoadBeforeEdit())
+    {
+        if (current->id != before->id ||
+            (request.phase != PcgSplineEditPhase::Update && request.phase != PcgSplineEditPhase::Commit))
+            return {false,"Finish editing the active road first."};
+        auto road = *current;
+        std::string error;
+        if (!FromPublic(request.spline, road, error) || !state.ReplaceRoadDraft(std::move(road), error))
+            return {false,error};
+        if (request.phase == PcgSplineEditPhase::Update) return {true,{}};
+        bool changed = false;
+        if (!state.CommitRoadDraft(changed, error)) return {false,error};
+        if (!changed) return {true,{}};
+        const auto& repository = VansProjectManager::Get().GetAssetObjectRepository();
+        return {state.RequestPreview(repository, ResolvePcgSplineTerrainOverride(), error,
+            VansPcgSplinePreviewKind::RoadCommit),error};
+    }
+    if (request.phase == PcgSplineEditPhase::Commit && current->kind == VansPcgSplineKind::Road)
+        return {false,"Begin a road edit before committing it."};
     auto asset=state.WorkingAsset();
-    auto found=std::find_if(asset.splines.begin(),asset.splines.end(),[&](const auto& item){return item.id==request.spline.id;});
-    if (found==asset.splines.end()) return {false,"The spline no longer exists."};
-    if (found->locked && request.spline.locked) return {false,"Unlock the spline before editing."};
+    auto found=asset.splines.begin() + (current - working.splines.begin());
     std::string error;
     if (!FromPublic(request.spline,*found,error)) return {false,error};
     if (!ValidateSplineDecalMaterial(*found,error)) return {false,error};
@@ -383,7 +462,12 @@ PcgEditorOperationResult EngineAPIImpl::ApplyPcgSplineEdit(const PcgSplineEditRe
         if (!state.ReplaceDraft(std::move(asset),error)) return {false,error};
         return RequestPcgSplinePreview();
     }
-    if (!state.CommitAsset(std::move(asset),error)) return {false,error};
+    const auto kind = current->kind == VansPcgSplineKind::Road
+        ? VansPcgSplinePreviewKind::RoadCommit : VansPcgSplinePreviewKind::Standard;
+    if (!state.CommitAsset(std::move(asset),error,kind)) return {false,error};
+    if (kind == VansPcgSplinePreviewKind::RoadCommit)
+        return {state.RequestPreview(VansProjectManager::Get().GetAssetObjectRepository(),
+            ResolvePcgSplineTerrainOverride(), error, kind),error};
     return RequestPcgSplinePreview();
 }
 

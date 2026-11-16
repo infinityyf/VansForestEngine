@@ -12,6 +12,8 @@
 #include <memory>
 #include "../AssetCore/VansHeightfieldData.h"
 
+namespace Vans { struct VansTerrainDirtyRect; }
+
 namespace VansEngine
 {
     using namespace physx;
@@ -41,6 +43,8 @@ namespace VansEngine
 
         bool Initialize(const TerrainPhysicsProperties& properties);
         bool UpdateSurface(std::shared_ptr<const Vans::VansTerrainAsset> surface);
+        bool UpdateSurfaceRegion(const std::shared_ptr<const Vans::VansTerrainAsset>& previous,
+            std::shared_ptr<const Vans::VansTerrainAsset> surface, const Vans::VansTerrainDirtyRect& region);
         // 读取实际 PhysX 高度采样；内容未变时共享已有不可变 CPU 数据。
         bool CaptureCollisionSurface(std::uint64_t maximumBytes,
             VansPhysicsHeightfieldSnapshot& snapshot, std::string& error) const;
@@ -54,7 +58,8 @@ namespace VansEngine
             const Vans::VansTerrainAsset& surface,
             std::vector<PxHeightFieldSample>& samples,
             PxU32& rowCount,
-            PxU32& columnCount);
+            PxU32& columnCount,
+            const Vans::VansTerrainDirtyRect* region = nullptr);
         static PxHeightFieldGeometry BuildHeightFieldGeometry(
             PxHeightField* heightField,
             PxU32 rowCount,

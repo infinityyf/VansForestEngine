@@ -26,7 +26,10 @@ namespace VansGraphics
     {
         m_Header = {};
         m_Bounds.clear();
+        m_ProbeCells.clear();
         m_Words.assign(2u, 0u);
+        m_ResidentWords.clear();
+        m_Resident.clear();
         m_MaxCandidateCount = 0;
     }
 
@@ -79,7 +82,7 @@ namespace VansGraphics
         float cellSize = std::max(8.0f, std::max({extent.x, extent.y, extent.z}) / 256.0f);
         glm::uvec3 dimensions(1u);
         uint32_t cellCount = 1;
-        std::vector<glm::uvec3> first(bounds.size()), last(bounds.size());
+        std::vector<CellRange> probeCells(bounds.size());
         for (;;)
         {
             // 上界点在整格边界时也有合法 cell，避免盒外边缘被地址检查丢弃。
@@ -90,9 +93,10 @@ namespace VansGraphics
             {
                 for (size_t i = 0; i < bounds.size(); ++i)
                 {
-                    first[i] = glm::min(glm::uvec3(glm::max(glm::floor((bounds[i].minimum - origin) / cellSize), glm::vec3(0.0f))), dimensions - 1u);
-                    last[i] = glm::min(glm::uvec3(glm::max(glm::floor((bounds[i].maximum - origin) / cellSize), glm::vec3(0.0f))), dimensions - 1u);
-                    const glm::uvec3 size = last[i] - first[i] + 1u;
+                    auto& [first, last] = probeCells[i];
+                    first = glm::min(glm::uvec3(glm::max(glm::floor((bounds[i].minimum - origin) / cellSize), glm::vec3(0.0f))), dimensions - 1u);
+                    last = glm::min(glm::uvec3(glm::max(glm::floor((bounds[i].maximum - origin) / cellSize), glm::vec3(0.0f))), dimensions - 1u);
+                    const glm::uvec3 size = last - first + 1u;
                     references += uint64_t(size.x) * size.y * size.z;
                 }
             }
@@ -109,9 +113,10 @@ namespace VansGraphics
         std::vector<uint32_t> counts(cellCount, 0u);
         const auto visitCells = [&](size_t probe, const auto& visit)
         {
-            for (uint32_t z = first[probe].z; z <= last[probe].z; ++z)
-                for (uint32_t y = first[probe].y; y <= last[probe].y; ++y)
-                    for (uint32_t x = first[probe].x; x <= last[probe].x; ++x)
+            const auto& [first, last] = probeCells[probe];
+            for (uint32_t z = first.z; z <= last.z; ++z)
+                for (uint32_t y = first.y; y <= last.y; ++y)
+                    for (uint32_t x = first.x; x <= last.x; ++x)
                         visit(LinearIndex({x, y, z}, dimensions));
         };
         for (size_t i = 0; i < bounds.size(); ++i)
@@ -140,9 +145,59 @@ namespace VansGraphics
         m_Header.inverseCellSize = glm::vec4(glm::vec3(1.0f / cellSize), 0.0f);
         m_Header.dimensionsAndCellCount = glm::uvec4(dimensions, cellCount);
         m_Bounds = std::move(bounds);
+        m_ProbeCells = std::move(probeCells);
         m_Words = std::move(words);
+        m_ResidentWords.clear();
+        m_Resident.clear();
         m_MaxCandidateCount = maxCandidates;
         return true;
+    }
+
+    bool VansReflectionProbeSpatialIndex::UpdateResidency(const std::vector<VansReflectionProbeGPU>& probes)
+    {
+        if (probes.size() != m_ProbeCells.size())
+            throw std::invalid_argument("Reflection residency must use its matching logical index");
+        const bool initial = m_ResidentWords.empty();
+        if (initial)
+        {
+            m_ResidentWords = m_Words;
+            m_Resident.assign(probes.size(), 0u);
+            for (uint32_t i = 0; i < m_Header.dimensionsAndCellCount.w; ++i)
+                m_ResidentWords[i * 2u + 1u] = 0;
+        }
+        const glm::uvec3 dimensions(m_Header.dimensionsAndCellCount);
+        std::vector<uint32_t> dirtyCells;
+        std::vector<uint8_t> dirty;
+        for (size_t probe = 0; probe < probes.size(); ++probe)
+        {
+            const uint8_t active = (probes[probe].regionAndFlags.y & 1u) != 0u;
+            if (m_Resident[probe] == active) continue;
+            if (dirty.empty()) dirty.resize(m_Header.dimensionsAndCellCount.w, 0u);
+            m_Resident[probe] = active;
+            const auto& [first, last] = m_ProbeCells[probe];
+            for (uint32_t z = first.z; z <= last.z; ++z)
+                for (uint32_t y = first.y; y <= last.y; ++y)
+                    for (uint32_t x = first.x; x <= last.x; ++x)
+                    {
+                        const auto cell = LinearIndex({x, y, z}, dimensions);
+                        if (dirty[cell]) continue;
+                        dirty[cell] = 1;
+                        dirtyCells.push_back(cell);
+                    }
+        }
+        for (uint32_t cell : dirtyCells)
+        {
+            const uint32_t offset = m_Words[cell * 2u];
+            const uint32_t count = m_Words[cell * 2u + 1u];
+            uint32_t ready = 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const uint32_t probe = m_Words[offset + i];
+                if (m_Resident[probe]) m_ResidentWords[offset + ready++] = probe;
+            }
+            m_ResidentWords[cell * 2u + 1u] = ready;
+        }
+        return initial || !dirtyCells.empty();
     }
 
     glm::uvec2 VansReflectionProbeSpatialIndex::QueryRange(const glm::vec3& position) const

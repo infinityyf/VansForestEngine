@@ -6,12 +6,14 @@
 #include "../../PcgCore/VansPcgTerrainSurface.h"
 #include "../../PcgCore/VansPcgUpdatePlanner.h"
 #include "../../SceneCore/Serialization/VansVegetationConfigCodec.h"
+#include "../../TerrainCore/VansTerrainBrush.h"
 #include "../../Util/VansJobSystem.h"
 #include "../../Util/VansLog.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <future>
 #include <set>
@@ -26,10 +28,50 @@ constexpr auto PcgSplineVegetationSubmitInterval = std::chrono::milliseconds(16)
 struct SplineBuildResult
 {
 	std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> field;
+	std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> heightBaseline;
+	Vans::VansTerrainDirtyRect changedHeights;
 	std::string error;
 	std::uint64_t request = 0;
+	Vans::VansPcgSplinePreviewKind kind = Vans::VansPcgSplinePreviewKind::Standard;
 	double milliseconds = 0;
 };
+
+Vans::VansTerrainDirtyRect FindHeightChanges(const Vans::VansPcgSplineFieldSnapshot& field,
+	const Vans::VansPcgSplineFieldSnapshot& previous)
+{
+	const auto& before = *previous.effectiveTerrain;
+	const auto& after = *field.effectiveTerrain;
+	Vans::VansTerrainDirtyRect changes;
+	if (&before == &after || field.terrainFingerprint != previous.terrainFingerprint ||
+		before.width != after.width || before.height != after.height)
+		return changes;
+	for (std::uint32_t y = 0; y < after.height; ++y)
+	{
+		const auto offset = std::size_t(y) * after.width;
+		const auto* oldRow = before.heights.data() + offset;
+		const auto* newRow = after.heights.data() + offset;
+		if (std::memcmp(oldRow, newRow, after.width * sizeof(*oldRow)) == 0) continue;
+		const auto first = std::mismatch(oldRow, oldRow + after.width, newRow).first;
+		auto last = oldRow + after.width - 1;
+		while (*last == newRow[last - oldRow]) --last;
+		changes.Include({std::uint32_t(first - oldRow), y, std::uint32_t(last - oldRow), y, true});
+	}
+	// PxHeightFieldDesc 至少需要两行两列，扩边时保留未改变的邻居样本。
+	if (changes.valid)
+	{
+		if (changes.minX == changes.maxX)
+		{
+			if (changes.maxX + 1 < after.width) ++changes.maxX;
+			else --changes.minX;
+		}
+		if (changes.minY == changes.maxY)
+		{
+			if (changes.maxY + 1 < after.height) ++changes.maxY;
+			else --changes.minY;
+		}
+	}
+	return changes;
+}
 
 struct SplineVegetationResult
 {
@@ -198,11 +240,17 @@ bool VansPcgSplinePreviewSession::QueueBuild(
 		{
 			SplineBuildResult result;
 			result.request = request.requestId;
+			result.kind = request.kind;
 			const auto start = std::chrono::steady_clock::now();
 			try
 			{
 				result.field = Vans::VansPcgSplineFieldBuilder::Build(
 					request.asset, request.terrain, previous, result.error);
+				if (request.kind == Vans::VansPcgSplinePreviewKind::RoadCommit && result.field && previous)
+				{
+					result.changedHeights = FindHeightChanges(*result.field, *previous);
+					result.heightBaseline = previous;
+				}
 			}
 			catch (const std::exception& exception)
 			{
@@ -233,13 +281,17 @@ void VansPcgSplinePreviewSession::Tick(
 		m_State->fieldFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
 	{
 		auto result = m_State->fieldFuture.get();
-		if (result.request == currentRequest || (dragging && result.request < currentRequest))
+		if (result.request == currentRequest || (dragging &&
+			result.kind != Vans::VansPcgSplinePreviewKind::RoadCommit && result.request < currentRequest))
 		{
 			if (!result.field) message = result.error;
 			else
 			{
 				const auto start = std::chrono::steady_clock::now();
-				if (scene.PublishSplineField(result.field, message))
+				const auto* changedHeights = result.heightBaseline == scene.GetSplineFieldSnapshot()
+					? &result.changedHeights : nullptr;
+				if (scene.PublishSplineField(result.field, message,
+					result.kind == Vans::VansPcgSplinePreviewKind::RoadCommit, changedHeights))
 				{
 					message.clear();
 					const double publishMs = std::chrono::duration<double, std::milli>(

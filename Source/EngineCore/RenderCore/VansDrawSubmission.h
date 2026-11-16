@@ -1,5 +1,7 @@
 #pragma once
 #include "ShadowCore/VansWorldShadowCache.h"
+#include "VansRenderProxyHandle.h"
+#include "VansRenderBootstrapSettings.h"
 
 #if defined _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -30,10 +32,18 @@ namespace VansGraphics
 		std::vector<std::vector<VansShadowDrawCandidate>>;
 	struct VansCascadeShadowDrawPlan
 	{
-		std::array<std::vector<VansShadowDrawCandidate>, 4> cascades;
+		std::array<std::vector<VansShadowDrawCandidate>, LIGHT_CASCADE_COUNT> cascades;
 		std::vector<VansShadowDrawCandidate> withoutCascade;
         std::vector<VansShadowDrawCandidate> worldStatic;
         VansWorldShadowInput worldInput;
+
+        void Clear()
+        {
+            for (auto& cascade : cascades) cascade.clear();
+            withoutCascade.clear();
+            worldStatic.clear();
+            worldInput = {};
+        }
 	};
 
 	// CPU/GPU 共用的逐实例提交记录。字段与 Common/VansDrawSubmission.glsl 保持一致。
@@ -76,6 +86,7 @@ namespace VansGraphics
 		std::vector<VkDescriptorSet> descriptorSets;
 		VansGeometryKey geometry;
 		VansDrawInstanceDataGPU instanceData;
+        VansRenderProxyHandle mainCameraProxy; // CPU metadata only; 16B instance ABI stays unchanged.
 		std::uint64_t pipelineHash = 0;
 		std::uint64_t descriptorHash = 0;
 		std::uint64_t orderGroup = 0;
@@ -122,15 +133,22 @@ namespace VansGraphics
 		}
         // Positive admission is valid only inside the same frozen recording
         // context. Failed or unvisited sources always follow the full builder.
+        const VansDrawPacket* FindReusable(std::size_t source, const void* identity) const
+        {
+            if (source >= m_Entries.size() || m_Context.recordingSerial == 0)
+                return nullptr;
+            const auto& entry = m_Entries[source];
+            return entry.generation == m_Generation && entry.identity == identity ? &entry.packet : nullptr;
+        }
         bool CanReuse(std::size_t source,const void* identity) const
         {
-            return source<m_Entries.size() && m_Context.recordingSerial!=0 &&
-                m_Entries[source].generation==m_Generation && m_Entries[source].identity==identity;
+            return FindReusable(source,identity)!=nullptr;
         }
         bool TryReuse(std::size_t source,const void* identity,std::int32_t view,VansDrawPacket& packet) const
         {
-            if (!CanReuse(source,identity)) return false;
-            packet=m_Entries[source].packet;
+            const auto* reused=FindReusable(source,identity);
+            if (!reused) return false;
+            packet=*reused;
             packet.instanceData.passUser0=view;
             return true;
         }
@@ -219,6 +237,18 @@ namespace VansGraphics
 		VansDrawPacketWriter(const VansDrawPacketWriter&) = delete;
 		VansDrawPacketWriter& operator=(const VansDrawPacketWriter&) = delete;
 
+		// The frozen packet replaces every field and can reuse destination descriptor storage.
+		void AppendReused(const VansDrawPacket& frozen, std::int32_t view)
+		{
+			auto& packets = m_Submission.packets;
+			if (m_Count == packets.size())
+				packets.push_back(frozen);
+			else
+				packets[m_Count] = frozen;
+			packets[m_Count].instanceData.passUser0 = view;
+			++m_Count;
+		}
+
 		template<class BuildPacket>
 		void Append(BuildPacket&& build)
 		{
@@ -232,6 +262,13 @@ namespace VansGraphics
 		VansDrawSubmissionList& m_Submission;
 		std::size_t m_Count = 0;
 	};
+
+    // Optional CPU diagnostic callback. No instance/GPU layout field is added.
+    struct VansDrawBatchObserver
+    {
+        void* context = nullptr;
+        void (*beforeBatch)(void*, std::size_t) = nullptr;
+    };
 
 	class VansDrawSubmission
 	{
@@ -267,11 +304,19 @@ namespace VansGraphics
 			VansVKCommandBuffer& commandBuffer,
 			const VansDrawSubmissionList& submission,
 			std::size_t batchBegin,
-			std::size_t batchEnd);
+			std::size_t batchEnd, const VansDrawBatchObserver* observer = nullptr);
 
         static void RecordBatches(VansVKCommandBuffer& commandBuffer,const VansDrawSubmissionList& submission,
-            const std::vector<VansDrawBatch>& batches,std::size_t batchBegin,std::size_t batchEnd);
+            const std::vector<VansDrawBatch>& batches,std::size_t batchBegin,std::size_t batchEnd,
+            const VansDrawBatchObserver* observer = nullptr);
 
+        static bool IsBatchRecordable(const VansDrawSubmissionList& submission, const VansDrawBatch& batch);
 		static bool AreBatchCompatible(const VansDrawPacket& lhs, const VansDrawPacket& rhs);
+    private:
+        template<bool Observe>
+        static void RecordBatchesImpl(VansVKCommandBuffer& commandBuffer,
+            const VansDrawSubmissionList& submission, const std::vector<VansDrawBatch>& batches,
+            std::size_t batchBegin, std::size_t batchEnd, const VansDrawBatchObserver* observer);
+
 	};
 }

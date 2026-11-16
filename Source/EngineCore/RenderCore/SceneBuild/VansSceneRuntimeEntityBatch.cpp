@@ -1,7 +1,9 @@
 #include "VansSceneAssembly.h"
 #include "../VansRenderNode.h"
+#include "../VulkanCore/VansMesh.h"
 #include "../../SceneCore/VansSceneObjectBuildPlan.h"
 #include "../../ScriptCore/VansScriptContext.h"
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include <stdexcept>
@@ -140,6 +142,19 @@ Vans::VansSceneEntityBatchResult VansGraphics::VansSceneAssembly::CreateEntityBa
     bool success = objectBuild.m_Built;
     for (const auto& object : buildPlan.objects)
         success = (m_Scene.FindObjectByGuid(object.entityGuid) != nullptr) && success;
+    if (success)
+    {
+        const bool addsRayTracingGeometry = std::any_of(m_Scene.m_OpaqueRenderNodes.begin(),
+            m_Scene.m_OpaqueRenderNodes.end(), [&](const auto* node)
+            {
+                return node && identities.count(node->m_EntityGuid.empty() ? node->m_ParentEntityGuid : node->m_EntityGuid) &&
+                    node->IsEnabled() &&
+                    node->m_RayTracingEnabled && !node->m_HasSkeletonBone && !node->m_AnimationEnabled &&
+                    !node->m_ClothRenderBinding && node->m_Mesh && node->m_Mesh->m_SupportRayTracing;
+            });
+        if (addsRayTracingGeometry)
+            success = m_Scene.ReplaceRayTracingGeometry({}, objectBuild.m_Error);
+    }
     if (!success)
     {
         for (auto it = buildPlan.objects.rbegin(); it != buildPlan.objects.rend(); ++it)

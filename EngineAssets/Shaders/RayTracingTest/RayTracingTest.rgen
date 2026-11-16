@@ -23,6 +23,7 @@ layout(set = 0, binding = 11, std430) buffer hitEmissionBuffer { f16vec4 emissio
 layout(set = 0, binding = 9, std430) readonly buffer ProbeStateBuffer { GIProbeState states[]; } probeStates;
 
 #include "../GI/GIProbeDispatch.glsl"
+#include "../GI/GIProbeSkyTrace.glsl"
 
 void main()
 {
@@ -35,19 +36,21 @@ void main()
     if ((work.w & (GI_WORK_REUSE_GEOMETRY|GI_WORK_DEFERRED)) != 0u) return;
     uint directionCount=GI_WorkRayCount(activeProbeLinear);
     if(localRay>=directionCount)return;
-    ivec3 probeIndex = GI_WorkProbeCoordinate(work.x, probeCounts);
+    ivec3 probeIndex = GI_WorkProbeCoordinate(GI_ProbeStateAddress(giProbeWork.header.z,work.x), probeCounts);
 
     vec3 volumeMin = giDispatch.regionParams.xyz - vec3(probeCounts) * giDispatch.gridParams.xyz * 0.5;
     uint probeLinear = work.x;
+    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,probeLinear,
+        probeStates.states[GI_ProbeStateAddress(giProbeWork.header.z,probeLinear)].relocationAndConfidence.xyz))return;
     vec3 probeWorld = GI_LayoutProbePosition(giProbeWork.header.z, work.x, probeCounts, volumeMin, giDispatch.gridParams.xyz) +
-        probeStates.states[probeLinear].relocationAndConfidence.xyz;
+        probeStates.states[GI_ProbeStateAddress(giProbeWork.header.z,probeLinear)].relocationAndConfidence.xyz;
     vec3 rayDirection = GI_ProbeRayDirection(localRay, directionCount);
     // Alpha-tested surfaces use the program's any-hit stage.  Fully transparent
     // materials are excluded from the GI TLAS during scene construction.
     // Probe 可落在表面或实体内，必须保留零距离几何供 relocation 与分类使用。
     // 跳过近处顶面会让贴地 Probe 反而穿过薄地板底面脱离，污染后续距离矩与光照。
     traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0xFF, 0, 0, 0, probeWorld, 0.0,
-        rayDirection, giDispatch.traceParams.x, 0);
+        rayDirection, GI_ProbeTraceDistance(giProbeWork.header.z, probeWorld, rayDirection), 0);
 
     uint bufferIndex = GI_WorkRayOffset(activeProbeLinear) + localRay;
     hitPositionInfoBuffer.hitDistance[bufferIndex] = hitResult.hitDistance;

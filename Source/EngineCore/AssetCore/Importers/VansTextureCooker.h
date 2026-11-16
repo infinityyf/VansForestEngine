@@ -1,5 +1,6 @@
 #pragma once
 
+#include "VansTextureArtifact.h"
 #include "../VansAssetMeta.h"
 
 #include <cstdint>
@@ -9,22 +10,7 @@
 
 namespace Vans
 {
-enum class VansCookedTextureFormat : std::uint32_t
-{
-    Unknown = 0,
-    BC3 = 1,
-    RGBA8 = 2,
-    R8 = 3,
-    RG8 = 4
-};
-
-struct VansCookedTextureMip
-{
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::uint64_t offset = 0;
-    std::uint64_t size = 0;
-};
+class VansReadFileLease;
 
 struct VansCookedTextureData
 {
@@ -53,8 +39,6 @@ struct VansTextureCookResult
 class VansTextureCooker
 {
 public:
-    static constexpr std::uint32_t ArtifactVersion = 1;
-
     static VansTextureCookResult CookIfNeeded(
         const std::filesystem::path& sourcePath,
         const std::filesystem::path& metaPath,
@@ -62,6 +46,13 @@ public:
         const std::filesystem::path& artifactRoot);
 
     static bool LoadArtifact(
+        const std::filesystem::path& artifactPath,
+        VansCookedTextureData& result,
+        std::string& error,
+        std::uint32_t maxResidentDimension = 0);
+
+    static bool LoadArtifact(
+        const VansReadFileLease& file,
         const std::filesystem::path& artifactPath,
         VansCookedTextureData& result,
         std::string& error,

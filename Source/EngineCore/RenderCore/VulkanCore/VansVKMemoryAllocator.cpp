@@ -26,7 +26,7 @@ namespace VansGraphics
 		return instance;
 	}
 
-	bool VansVKMemoryAllocator::Initialize(VansVKDevice& device, uint32_t apiVersion)
+	bool VansVKMemoryAllocator::Initialize(VansVKDevice& device, uint32_t apiVersion, bool memoryBudgetEnabled)
 	{
 		if (m_Allocator != nullptr)
 		{
@@ -51,6 +51,8 @@ namespace VansGraphics
 		info.pVulkanFunctions = &vkFns;
 		info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT
 		           | VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT;
+		if (memoryBudgetEnabled)
+			info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 
 		VkResult result = vmaCreateAllocator(&info, &m_Allocator);
 		if (result != VK_SUCCESS)
@@ -59,8 +61,34 @@ namespace VansGraphics
 			m_Allocator = nullptr;
 			return false;
 		}
-		VANS_LOG("[VMA] allocator initialized (apiVersion=1.2, BDA + dedicated allocation enabled)");
+		m_FrameIndex = 0;
+		VANS_LOG("[VMA] allocator initialized (apiVersion=1.2, BDA + dedicated allocation enabled), heapBudget="
+			<< (memoryBudgetEnabled ? "driver" : "estimated"));
 		return true;
+	}
+
+	void VansVKMemoryAllocator::BeginFrame()
+	{
+		if (m_Allocator)
+			vmaSetCurrentFrameIndex(m_Allocator, ++m_FrameIndex);
+	}
+
+	VansVKHeapBudget VansVKMemoryAllocator::QueryLargestDeviceLocalHeap() const
+	{
+		if (!m_Allocator)
+			return {};
+		const VkPhysicalDeviceMemoryProperties* properties = nullptr;
+		vmaGetMemoryProperties(m_Allocator, &properties);
+		VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+		vmaGetHeapBudgets(m_Allocator, budgets);
+		VansVKHeapBudget result;
+		for (uint32_t heap = 0; heap < properties->memoryHeapCount; ++heap)
+		{
+			const auto& budget = budgets[heap];
+			if ((properties->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && budget.budget > result.budget)
+				result = {budget.budget, budget.usage, budget.statistics.blockBytes, budget.statistics.allocationBytes};
+		}
+		return result;
 	}
 
 	void VansVKMemoryAllocator::Shutdown()
@@ -183,8 +211,14 @@ namespace VansGraphics
 		VansMemoryUsage usage,
 		bool preferDedicated,
 		VkImage&       outImage,
-		VmaAllocation& outAllocation)
+		VmaAllocation& outAllocation,
+		VkDeviceSize allocationLimit,
+		VkDeviceSize* requiredAllocationBytes,
+		VkDeviceSize heapReserveBytes,
+		bool* budgetDenied)
 	{
+		if (requiredAllocationBytes) *requiredAllocationBytes = 0;
+		if (budgetDenied) *budgetDenied = false;
 		if (m_Allocator == nullptr)
 		{
 			VANS_LOG_ERROR("[VMA] CreateImage called before Initialize.");
@@ -199,14 +233,72 @@ namespace VansGraphics
 			allocInfo.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
 		}
 
-		VkResult result = vmaCreateImage(
-			m_Allocator, &imageInfo, &allocInfo,
-			&outImage, &outAllocation, nullptr);
+		VkResult result;
+		if (allocationLimit == VK_WHOLE_SIZE && !heapReserveBytes)
+		{
+			result = vmaCreateImage(m_Allocator, &imageInfo, &allocInfo, &outImage, &outAllocation, nullptr);
+		}
+		else
+		{
+			if (usage != VansMemoryUsage::GpuOnly) return false;
+			// 已创建的 image 走显式内存属性。AUTO 需要 VMA 自行接收 image create info。
+			allocInfo.usage = VMA_MEMORY_USAGE_UNKNOWN;
+			// 以同一张 VkImage 的原生要求做准入，避免分配后才发现超过硬预算。
+			const VkDevice device = m_Device->GetLogicDevice();
+			VkImage image = VK_NULL_HANDLE;
+			result = vkCreateImage(device, &imageInfo, nullptr, &image);
+			if (result == VK_SUCCESS)
+			{
+				VkMemoryRequirements requirements{};
+				vkGetImageMemoryRequirements(device, image, &requirements);
+				if (requiredAllocationBytes) *requiredAllocationBytes = requirements.size;
+				if (heapReserveBytes)
+				{
+					const VkPhysicalDeviceMemoryProperties* properties = nullptr;
+					vmaGetMemoryProperties(m_Allocator, &properties);
+					VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+					vmaGetHeapBudgets(m_Allocator, budgets);
+					for (uint32_t type = 0; type < properties->memoryTypeCount; ++type)
+					{
+						const uint32_t bit = 1u << type;
+						const auto& memoryType = properties->memoryTypes[type];
+						const auto& heap = budgets[memoryType.heapIndex];
+						const auto free = heap.budget > heap.usage ? heap.budget - heap.usage : 0;
+						if ((requirements.memoryTypeBits & bit) && (memoryType.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+							free > heapReserveBytes && requirements.size <= free - heapReserveBytes)
+							allocInfo.memoryTypeBits |= bit;
+					}
+					allocInfo.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+				}
+				if (requirements.size > allocationLimit || (heapReserveBytes && !allocInfo.memoryTypeBits))
+				{
+					if (budgetDenied) *budgetDenied = true;
+					vkDestroyImage(device, image, nullptr);
+					outImage = VK_NULL_HANDLE;
+					outAllocation = nullptr;
+					return false;
+				}
+				VmaAllocation allocation = nullptr;
+				result = vmaAllocateMemoryForImage(m_Allocator, image, &allocInfo, &allocation, nullptr);
+				if (result == VK_SUCCESS) result = vmaBindImageMemory(m_Allocator, allocation, image);
+				if (result == VK_SUCCESS)
+				{
+					outImage = image;
+					outAllocation = allocation;
+					return true;
+				}
+				vkDestroyImage(device, image, nullptr);
+				if (allocation) vmaFreeMemory(m_Allocator, allocation);
+			}
+		}
 		if (result != VK_SUCCESS)
 		{
-			VANS_LOG_ERROR("[VMA] vmaCreateImage failed: " << result
-			               << " extent=" << imageInfo.extent.width
-			               << "x" << imageInfo.extent.height);
+			if (heapReserveBytes && result == VK_ERROR_OUT_OF_DEVICE_MEMORY && budgetDenied)
+				*budgetDenied = true;
+			else
+				VANS_LOG_ERROR("[VMA] vmaCreateImage failed: " << result
+				               << " extent=" << imageInfo.extent.width
+				               << "x" << imageInfo.extent.height);
 			outImage      = VK_NULL_HANDLE;
 			outAllocation = nullptr;
 			return false;
@@ -322,6 +414,18 @@ namespace VansGraphics
 		VmaAllocationInfo info{};
 		vmaGetAllocationInfo(m_Allocator, allocation, &info);
 		return info.size;
+	}
+
+	bool VansVKMemoryAllocator::GetAllocationMemoryProperties(VmaAllocation allocation,
+		uint32_t& memoryTypeIndex, VkMemoryPropertyFlags& properties) const
+	{
+		memoryTypeIndex=UINT32_MAX;properties=0;
+		if (!m_Allocator || !allocation) return false;
+		VmaAllocationInfo info{};
+		vmaGetAllocationInfo(m_Allocator,allocation,&info);
+		memoryTypeIndex=info.memoryType;
+		vmaGetAllocationMemoryProperties(m_Allocator,allocation,&properties);
+		return true;
 	}
 
 	VansGpuMemorySnapshot VansVKMemoryAllocator::QueryMemorySnapshot() const

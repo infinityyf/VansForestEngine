@@ -29,6 +29,8 @@
 #include "../EngineCore/NavigationCore/VansNavigationWorld.h"
 #include "../EngineCore/EventCore/VansEventBus.h"
 #include "../EngineCore/SceneRuntime/VansSceneNavigationRuntime.h"
+#include "../EngineCore/SceneRuntime/Crowd/VansCrowdWorld.h"
+#include "../EngineCore/NavigationCore/VansNavigationAvoidance.h"
 #include "../EngineCore/SceneRuntime/VansRuntimeNavigationSources.h"
 #include "../EngineCore/SceneRuntime/VansPcgPhysicsInstances.h"
 #include "../EngineCore/PcgCore/VansPcgResourcePlan.h"
@@ -43,6 +45,7 @@
 #include "../EngineCore/PhysicsCore/Serialization/VansCollisionLayerJsonCodec.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsNode.h"
 #include "../EngineCore/PhysicsCore/VansTerrainPhysicsNode.h"
+#include "../EngineCore/TerrainCore/VansTerrainBrush.h"
 #include "../EngineCore/NavigationCore/Detail/VansNavigationHeightfieldInput.h"
 #include "../EngineCore/PhysicsCore/VansCharacterControllerNode.h"
 #include "../EngineCore/RuntimeCore/VansRuntimePhaseGuard.h"
@@ -1242,6 +1245,15 @@ bool CheckNavigationSourceCollection()
         liveTerrain.heightfield!=frozenTerrain && liveTerrain.heightfield->samples[7]!=frozenTerrain->samples[7] &&
         frozenTerrain->samples==snapshot.sources.front().heightfield->samples && physical.UpdateSurface(terrain),
         "Terrain change reused a stale capture or modified frozen samples")) return false;
+    const VansTerrainDirtyRect roadPatch{6,0,7,1,true};
+    if(!Expect(physical.UpdateSurfaceRegion(terrain,editedTerrain,roadPatch) &&
+        physical.CaptureCollisionSurface(4*1024*1024,liveTerrain,error),
+        "Terrain collision region did not publish")) return false;
+    const auto regionalTerrain=liveTerrain.heightfield;
+    if(!Expect(!physical.UpdateSurfaceRegion(terrain,editedTerrain,roadPatch) &&
+        physical.UpdateSurface(editedTerrain) && physical.CaptureCollisionSurface(4*1024*1024,liveTerrain,error) &&
+        regionalTerrain->samples==liveTerrain.heightfield->samples && physical.UpdateSurface(terrain),
+        "Terrain collision region accepted a stale base or differed from the complete sample update")) return false;
     physx::PxShape* shape=nullptr; physical.GetActor()->getShapes(&shape,1);
     for(const auto point:std::array<glm::vec2,6>{{{-13,-13},{-10,-10},{-5,-1},{1,5},{5,9},{13,13}}})
     {
@@ -4159,7 +4171,7 @@ bool CheckStandaloneLuaLinkDriver(VansEngine::VansPhysicsSystem& physics)
         auto* script=new VansLuaScriptComponent(); script->m_ComponentGuid=VansAssetGuid::FromStableName("NavigationContract","LuaLinkScript").ToString();
         script->m_ComponentName="LuaScript"; script->m_OwnerObject=object;
         const auto example=completionOnly?"NavigationAgentMove.lua":"NavigationLinkTraversal.lua";
-        script->m_ScriptPath=(std::filesystem::path(__FILE__).parent_path().parent_path().parent_path()/"EngineDoc/Examples"/example).string();
+        script->m_ScriptPath=(std::filesystem::path(__FILE__).parent_path()/"Fixtures/Navigation"/example).string();
         VansScriptSerializedFieldValue linkField; linkField.type=VansScriptSerializedFieldType::ObjectReference;
         linkField.objectReference.domain="SceneEntity"; linkField.objectReference.entityGuid=linkOwner.entityGuid; script->m_SerializedFields["link"]=linkField;
         VansScriptSerializedFieldValue goal; goal.type=VansScriptSerializedFieldType::Float; goal.floatValue=goalZ; script->m_SerializedFields["goal_z"]=goal;
@@ -6515,9 +6527,185 @@ bool RunNavigationSourceCaptureContractTests()
     return true;
 }
 
+bool RunCrowdContactContractTests()
+{
+    using namespace Vans;
+    std::string error;
+    VansNavigationAvoidance grid;
+    if (!Expect(grid.Initialize(5, {}, error), error)) return false;
+    const auto add = [&](std::uint64_t id, const glm::vec3& position, std::uint32_t map)
+    {
+        VansNavigationAvoidanceAgent body;
+        body.identity = id;
+        body.position = position;
+        body.map = map;
+        body.radiusMeters = .32f;
+        body.heightMeters = 1.8f;
+        return grid.AddAgent(body);
+    };
+    const int self = add(1, {-.25f, 0.f, -.25f}, 7);
+    if (!Expect(self >= 0 && add(2, {.25f, 0.f, .25f}, 7) >= 0 &&
+        add(3, {.25f, 4.f, -.25f}, 7) >= 0 &&
+        add(4, {.25f, 0.f, .25f}, 8) >= 0 &&
+        add(5, {4.f, 0.f, 4.f}, 7) >= 0, "Crowd contact grid could not admit its fixture"))
+        return false;
+    std::vector<std::uint64_t> candidates;
+    if (!Expect(grid.CollectAgentCandidates(self, .75f, candidates), "Crowd grid could not query adjacent cells"))
+        return false;
+    std::sort(candidates.begin(), candidates.end());
+    if (!Expect(candidates == std::vector<std::uint64_t>{2, 3},
+        "Crowd contact candidates missed a cell or mixed maps") ||
+        !Expect(!grid.CollectAgentCandidates(self, 4.f, candidates) && candidates.empty(),
+            "Crowd contact query accepted an uncovered range"))
+        return false;
+
+    const std::vector<VansCrowdRoute> routes{
+        {{{-9.f, 0.f, -.45f}, {9.f, 0.f, -.45f}, {9.f, 0.f, -6.f}, {-9.f, 0.f, -6.f}}, 9, .8f},
+        {{{.45f, 0.f, -9.f}, {.45f, 0.f, 9.f}, {6.f, 0.f, 9.f}, {6.f, 0.f, -9.f}}, 11, .8f}};
+    const VansCrowdMovementSettings movement;
+    VansCrowdWorld world;
+    if (!Expect(world.Initialize(routes, movement, error), error)) return false;
+    auto previous = world.Motion();
+    float minimumGap = (std::numeric_limits<float>::max)();
+    for (int step = 0; step < 360; ++step)
+    {
+        world.Advance(1.0 / 30.0);
+        const auto& current = world.Motion();
+        for (std::size_t i = 0; i < current.size(); ++i)
+            for (std::size_t j = 0; j < i; ++j)
+            {
+                const glm::vec3 start = previous[i].position - previous[j].position;
+                const glm::vec3 end = current[i].position - current[j].position;
+                const auto relativeMove = end - start;
+                const float speedSquared = glm::dot(relativeMove, relativeMove);
+                const float t = speedSquared > 0.f
+                    ? std::clamp(-glm::dot(start, relativeMove) / speedSquared, 0.f, 1.f) : 0.f;
+                minimumGap = (std::min)(minimumGap, glm::length(start + relativeMove * t));
+            }
+        previous = current;
+    }
+    if (!Expect(minimumGap >= 2.f * movement.radius - 1.e-4f && minimumGap < 1.3f,
+        "Crossing crowd failed swept contact clearance or did not exercise close approaches") ||
+        !Expect(std::all_of(previous.begin(), previous.end(), [](const auto& agent) { return agent.distance > 1.0; }),
+            "Crossing crowd agents did not make progress"))
+        return false;
+    std::cout << "[CrowdContact] PASS agents=" << previous.size() << " minSweptGapMeters=" << minimumGap << '\n';
+
+    VansCrowdWorld interactionWorld;
+    if (!Expect(interactionWorld.Initialize(routes, movement, error, 1), error)) return false;
+    const auto initial = interactionWorld.Motion().front();
+    const auto initialMotionState = interactionWorld.MotionState();
+    VansCrowdProximity proximity;
+    if (!Expect(interactionWorld.FindNearestResident(initial.position, .1f, &proximity) == initial.id &&
+            proximity.residentDistance == 0.0 && proximity.routeDistance == 0.0 &&
+            proximity.maximumSpeed >= movement.walkSpeed,
+        "Crowd interaction lookup missed the nearest resident or its proximity facts") ||
+        !Expect(interactionWorld.FindNearestResident({200.f, 20.f, 200.f}, 2.f, &proximity) == 0 &&
+            std::isinf(proximity.residentDistance) && proximity.routeDistance > 200.0,
+        "Far query did not return a conservative absence bound")) return false;
+    std::vector<std::uint32_t> nearby;
+    interactionWorld.FindNearbyResidents(initial.position, 30.f, 3, nearby);
+    if (!Expect(nearby.size() == 3 && nearby.front() == initial.id &&
+            nearby[1] != nearby[2] && interactionWorld.FindNearestResident(initial.position, 30.f) == nearby.front(),
+            "Crowd candidate query failed nearest ordering or result limit")) return false;
+    VansCrowdControlLease lease, rejected;
+    if (!Expect(interactionWorld.BeginInteraction(initial.id, lease, error), error) ||
+        !Expect(lease.token && lease.motion.id==initial.id && lease.motion.position==initial.position &&
+            !interactionWorld.IsCrowdControlled(initial.id) &&
+            interactionWorld.FindNearestResident(initial.position, .1f)==0,
+            "Resident did not leave crowd ownership and picking") ||
+        !Expect(!interactionWorld.BeginInteraction(initial.id, rejected, error) &&
+            !interactionWorld.BeginInteraction(2, rejected, error), "Crowd accepted a duplicate or over-capacity lease"))
+        return false;
+    nearby.clear();
+    interactionWorld.FindNearbyResidents(initial.position, .1f, 3, nearby);
+    if (!Expect(nearby.empty(), "Detached resident appeared in the bounded candidate query")) return false;
+    for (int step=0;step<30;++step) interactionWorld.Advance(1.0/30.0);
+    const auto& detached = interactionWorld.Motion().front();
+    const auto detachedMotionState = interactionWorld.MotionState();
+    if (!Expect(detachedMotionState.controlRevision == initialMotionState.controlRevision + 1 &&
+            std::abs(detachedMotionState.simulationSeconds - 1.0) < 1.e-9,
+            "Crowd motion state failed to publish the lease or simulation clock") ||
+        !Expect(detached.position==initial.position && detached.distance==initial.distance,
+        "Detached resident was moved by the crowd") ||
+        !Expect(!interactionWorld.EndInteraction(initial.id, lease.token+1, initial.position, initial.heading, error),
+            "Crowd accepted a stale interaction token") ||
+        !Expect(!interactionWorld.EndInteraction(initial.id, lease.token, {200.f, 0.f, 200.f}, 0.f, error),
+            "Crowd accepted a return outside the walking route") ||
+        !Expect(!interactionWorld.EndInteraction(initial.id, lease.token, interactionWorld.Motion()[1].position, 0.f, error),
+            "Crowd accepted an occupied return pose") ||
+        !Expect(!interactionWorld.IsCrowdControlled(initial.id), "Rejected return released the lease"))
+        return false;
+    const auto returnPosition = initial.position+glm::vec3(.2f, 0.f, 0.f);
+    if (!Expect(interactionWorld.EndInteraction(initial.id, lease.token, returnPosition, initial.heading, error), error) ||
+        !Expect(interactionWorld.IsCrowdControlled(initial.id) && detached.position==returnPosition,
+            "Crowd did not rejoin at the controller's return pose"))
+        return false;
+    if (!Expect(interactionWorld.MotionState().controlRevision == detachedMotionState.controlRevision + 1,
+        "Crowd motion state did not invalidate cached proximity on a successful return")) return false;
+    for (int step=0;step<15;++step) interactionWorld.Advance(1.0/30.0);
+    if (!Expect(detached.distance>initial.distance, "Returned resident did not resume its route") ||
+        !Expect(interactionWorld.BeginInteraction(initial.id, rejected, error) && rejected.token!=lease.token,
+            "Crowd did not renew the lease after rejoin"))
+        return false;
+    std::cout << "[CrowdInteraction] PASS nearest, detach, lease capacity, stale token, blocked return and resume\n";
+
+    auto distantRoutes = routes;
+    for (auto& point : distantRoutes.back().points)
+        point.x += 200.0f;
+    VansCrowdWorld ranged;
+    if (!Expect(ranged.Initialize(distantRoutes, movement, error), error)) return false;
+    const auto distantBefore = ranged.Motion().back();
+    // Compare the bounded search to the exact scan at route edges and across inactive routes.
+    for (const auto& agent : ranged.Motion())
+        for (const auto& offset : {glm::vec3(0.f), glm::vec3(.6f, 1.3f, -.8f), glm::vec3(1.5f, 0.f, 1.5f)})
+        {
+            const auto query = agent.position + offset;
+            std::uint32_t expected = 0;
+            double bestSquared = 4.0;
+            for (const auto& other : ranged.Motion())
+            {
+                const auto delta = glm::dvec3(other.position) - glm::dvec3(query);
+                const double squared = glm::dot(delta, delta);
+                if (squared < bestSquared || (!expected && squared == bestSquared))
+                {
+                    expected = other.id;
+                    bestSquared = squared;
+                }
+            }
+            if (!Expect(ranged.FindNearestResident(query, 2.f, &proximity) == expected &&
+                    (!expected || proximity.routeDistance <= std::sqrt(bestSquared)),
+                "Crowd route bounds pruned a valid resident or changed nearest ordering")) return false;
+        }
+    const VansCrowdActivityRange west{{0.f, 0.f, 0.f}, 20.f};
+    const VansCrowdActivityRange east{{200.f, 0.f, 0.f}, 20.f};
+    if (!Expect(west.Contains({20.f, 0.f, 0.f}) && !west.Contains({0.f, 20.01f, 0.f}),
+        "Crowd activity distance must include the boundary and account for height"))
+        return false;
+    for (int step=0;step<90;++step) ranged.Advance(1.0/30.0, west);
+    const auto westBefore = ranged.Motion().front();
+    const auto& distant = ranged.Motion().back();
+    if (!Expect(westBefore.distance > 0.0 && westBefore.activeSeconds > 2.9 &&
+            distant.id == distantBefore.id && distant.position == distantBefore.position &&
+            distant.heading == distantBefore.heading && distant.speed == distantBefore.speed &&
+            distant.distance == distantBefore.distance && distant.activeSeconds == 0.0,
+        "Far crowd changed position, route progress, or animation time"))
+        return false;
+    for (int step=0;step<90;++step) ranged.Advance(1.0/30.0, east);
+    const auto& westFrozen = ranged.Motion().front();
+    if (!Expect(westFrozen.position == westBefore.position && westFrozen.distance == westBefore.distance &&
+            westFrozen.activeSeconds == westBefore.activeSeconds && distant.distance > distantBefore.distance &&
+            std::abs(distant.activeSeconds - 3.0) < 1.e-8,
+        "Crowd did not freeze on departure and resume without catch-up on arrival"))
+        return false;
+    std::cout << "[CrowdDistance] PASS distance boundary, motion and animation freeze, camera relocation and resume\n";
+    return true;
+}
+
 bool RunNavigationAIContractTests()
 {
 	using namespace Vans;
+	if (!RunCrowdContactContractTests()) return false;
 	if (!RunNavigationSourceCaptureContractTests()) return false;
 	if (!CheckNavigationAuthoringPreview() || !CheckNavigationSettingsCodec() || !CheckNavigationPrefabReferences() || !CheckPhysicsNavigationSourceEquivalence() || !CheckCommittedPcgCollisionSources() || !CheckNavigationSourceCollection() || !CheckNavigationCompressedLayers() || !CheckNavigationCarveBackend()) return false;
 	if (!Expect(VansAssetDatabase::Classify("test.vnavmesh") ==

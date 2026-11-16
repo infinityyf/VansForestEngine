@@ -464,6 +464,19 @@ void Fixture::TestLightingContribution()
         std::memcpy(&records[i].anchor.w,&snapshot,sizeof(snapshot));
     }
     records[9].anchor.w=0.0f; // 新补测：距离矩估计被实际全遮挡纠正。
+    auto* header=static_cast<glm::uvec4*>(current->GetMappedPtr());
+    const glm::uvec4 savedHeader=*header;
+    *header=glm::uvec4(1u,12u,1u,2u);
+    const glm::vec4 treeSurface(1.f,1.f,1.f,float(128u | (128u<<8u) | (11u<<16u)));
+    records[0].surface=treeSurface;
+    records[0].anchor.z=1.f;
+    records[1].anchor.z=2.f;
+    for(uint32_t i=12u;i<14u;++i)
+    {
+        records[i]=records[0];
+        records[i].anchor.z=0.f;
+        records[i].metadata.w=1u;
+    }
     auto close=[](glm::vec4 a,glm::vec4 b){return glm::all(glm::lessThanEqual(glm::abs(a-b),glm::vec4(2e-6f)));};
     for(uint32_t variant=0;variant<3;++variant)
     {
@@ -517,13 +530,26 @@ void Fixture::TestLightingContribution()
         }
         if(variant==1)Check(close(values[0],glm::vec4(0)),"baseline distance moments were bypassed");
         if(variant==2)Check(values[2*4].w>0 && values[2*4].x==0,"Visible black published DDGI lost support");
+        const auto neighborBlocked=values[12*4+2],neighborVisible=values[13*4+2];
+        const auto neighborUnknown=values[14*4+2],neighborBlack=values[15*4+2];
+        Check(close(neighborBlocked,glm::vec4(0,0,0,1)) &&
+            close(neighborUnknown,glm::vec4(0)) && close(neighborBlack,glm::vec4(0,0,0,1)),
+            "Neighbor coverage confused confirmed darkness, legal black, or missing visibility");
+        const glm::vec3 expectedNeighbor=variant==0?glm::vec3(2,.5f,.1f)/glm::pi<float>():glm::vec3(0);
+        Check(close(neighborVisible,glm::vec4(expectedNeighbor,1)),
+            "Neighbor coverage bypassed moments or ignored a confirmed visible probe");
         for(uint32_t i=0;i<4;++i)
         {
             Check(close(values[(12+i)*4],glm::vec4(glm::vec3(previewPixels[i]),1)),"GI RGB preview alpha is not opaque");
             Check(close(values[(12+i)*4+1],previewPixels[i]),"preview changed runtime RGBA metadata");
         }
+        Check(close(values[12*4+3],glm::vec4(1,1,0,0)) &&
+              close(values[13*4+3],glm::vec4(1,1,1,.25f)) &&
+              close(values[14*4+3],glm::vec4(0,0,0,.25f)) && close(values[15*4+3],glm::vec4(0,0,0,.25f)),
+            "Alternate receiver bypassed primary occlusion, surface matching, or the material gate");
     }
-    std::cout<<"[GIReceiverLightingGPU] known/unknown/blocked/black/correction + RGB-only preview: PASS"<<std::endl;
+    *header=savedHeader;
+    std::cout<<"[GIReceiverLightingGPU] known/unknown/blocked/black/correction, neighbor coverage, RGB-only preview: PASS"<<std::endl;
 }
 
 void Fixture::TestRegionTransition()

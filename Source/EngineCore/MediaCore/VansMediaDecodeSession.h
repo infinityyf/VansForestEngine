@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,11 +34,13 @@ public:
     VansMediaDecodeSession& operator=(const VansMediaDecodeSession&) = delete;
 
     bool OpenAudio(
-        const std::string& filePath,
+        const std::filesystem::path& filePath,
         int targetChannels,
         int targetSampleRate,
-        std::string& error);
-    bool OpenVideo(const std::string& filePath, std::string& error);
+        std::string& error,
+        const std::atomic<bool>* stopRequested = nullptr);
+    bool OpenVideo(const std::filesystem::path& filePath, std::string& error,
+        const std::atomic<bool>* stopRequested = nullptr);
     void Close();
 
     bool IsOpen() const;

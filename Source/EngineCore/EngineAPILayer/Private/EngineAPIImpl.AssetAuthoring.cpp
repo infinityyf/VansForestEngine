@@ -24,8 +24,12 @@
 #include "../../MaterialCore/VansClothMaterialParameters.h"
 #include "../../PcgCore/VansPcgMaskAsset.h"
 #include "../../ProjectSystem/VansProjectManager.h"
+#include "../../RenderCore/SceneBuild/VansSceneProjectResourceBuilder.h"
+#include "../../RenderCore/VulkanCore/VansTexture.h"
+#include "../../RenderCore/VulkanCore/VansVKDevice.h"
 #include "../../SceneCore/Prefab/VansPrefabAsset.h"
 #include "../../SceneCore/VansAssetObjectBootstrapper.h"
+#include "../../SceneCore/VansSceneAssetDependencyBuilder.h"
 #include "../../SceneCore/VansSceneLocalVolumetricFogComponentConfig.h"
 #include "../../TerrainCore/VansTerrainAsset.h"
 #include "../../TimelineCore/VansTimelineTypes.h"
@@ -519,6 +523,71 @@ namespace Vans::EditorAPI
 				}
 			}
 		}
+		return result;
+	}
+
+	AssetRefreshResult EngineAPIImpl::ReimportStreamedTexture(const std::string& assetPath)
+	{
+		AssetRefreshResult result;
+		auto& project = VansProjectManager::Get();
+		auto* database = project.GetAssetDatabase();
+		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
+		const auto indexed = database ? database->Find(std::filesystem::path(assetPath)) : std::nullopt;
+		if (!scene || !indexed || indexed->type != VansAssetType::Texture)
+		{
+			result.message = "Select an indexed texture in the current project";
+			return result;
+		}
+
+		const auto guid = indexed->guid.ToString();
+		auto* texture = dynamic_cast<VansGraphics::VansTexture*>(scene->FindPlannedTextureAssetByGuid(guid));
+		if (!texture || !VansGraphics::VansVKDevice::GetTextureStreamHandle(*texture))
+		{
+			result.message = "The current scene does not stream this texture";
+			return result;
+		}
+
+		result = RefreshProjectAsset(assetPath, false);
+		if (!result.success)
+			return result;
+		result.success = false;
+
+		const auto meta = project.GetAssetObjectRepository().ResolveLatest<VansAssetMeta>(indexed->guid);
+		VansSceneTextureResourceRequest request;
+		request.assetGuid = guid;
+		if (!meta || !VansSceneAssetDependencyBuilder::ApplyTextureImportSettings(request, *meta, result.message))
+		{
+			if (result.message.empty()) result.message = "Texture import settings are unavailable";
+			return result;
+		}
+		if (meta->ReadStringSetting("textureStreaming", "Auto") != "Auto" || !request.needMip || request.precision != "low8")
+		{
+			result.message = "The current texture import settings require a scene residency change";
+			return result;
+		}
+		if (!VansGraphics::VansSceneProjectResourceBuilder::MatchesTextureStreamSampler(*texture, request.addressMode))
+		{
+			result.message = "The active stream uses a different sampler address mode. Reload the scene to apply this setting.";
+			return result;
+		}
+
+		const auto artifact = database->EnsureTextureArtifact(indexed->guid);
+		if (!artifact.HasArtifact())
+		{
+			result.message = artifact.error.empty() ? "The texture could not produce a cooked mip chain" : artifact.error;
+			return result;
+		}
+		const auto refreshed = database->Find(indexed->guid);
+		if (!refreshed)
+		{
+			result.message = "The cooked texture is no longer indexed";
+			return result;
+		}
+
+		const auto context = VansSceneResourceLoadContext::ForEditor(project.GetProjectRootPath(),
+			project.GetPathResolver().GetEngineRoot(), {*refreshed}, database->ArtifactRoot());
+		result.success = VansGraphics::VansSceneProjectResourceBuilder::ReplaceTextureStreamSource(
+			*scene, *texture, request, context, result.message);
 		return result;
 	}
 

@@ -59,17 +59,18 @@ layout(set = 1, binding = 24) uniform sampler2D probeCacheSurface;
 #define SSGI_HISTORY_BINDING 28
 #include "SSGIHistory.glsl"
 
-GIProbeState LoadFullResolutionProbeState(
-    uint regionIndex, uint probeLinearIndex)
-{
-    return probeStateBuffers[nonuniformEXT(regionIndex)].states[probeLinearIndex];
-}
-
-#define GI_LOAD_PROBE_STATE(regionIndex, probeLinearIndex) \
-    LoadFullResolutionProbeState(regionIndex, probeLinearIndex)
 #define GI_LAYOUT_SET 1
 #define GI_LAYOUT_BINDING 25
 #include "../GI/GIProbeLayoutData.glsl"
+GIProbeState LoadFullResolutionProbeState(
+    uint regionIndex, uint address)
+{
+    if(address==GI_INVALID_ADDRESS)return GIProbeState(vec4(0),vec4(0),uvec4(0));
+    return probeStateBuffers[nonuniformEXT(regionIndex)].states[address];
+}
+
+#define GI_LOAD_PROBE_STATE_AT_ADDRESS(regionIndex, probeLinearIndex) \
+    LoadFullResolutionProbeState(regionIndex, probeLinearIndex)
 #define GI_RECEIVER_BINDING 26
 #define GI_RECEIVER_BIAS_BINDING 27
 #include "../GIReceiverBias/GIReceiverBiasCommon.glsl"

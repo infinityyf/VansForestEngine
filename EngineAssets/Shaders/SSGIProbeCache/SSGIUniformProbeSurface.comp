@@ -1,0 +1,28 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../SSGI/SSGIDirectionalCoverage.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=9) uniform sampler2D currentPosition;
+layout(set=0,binding=10) uniform sampler2D currentNormal;
+layout(set=0,binding=14) uniform sampler2D currentDepth;
+layout(set=0,binding=15,rgba16f) writeonly uniform image2D probeSurface;
+layout(push_constant) uniform UniformProbeSurfaceParameters { float farPlane; };
+
+void main()
+{
+    ivec2 cache=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(cache,imageSize(probeSurface))))return;
+    ivec2 size=textureSize(currentPosition,0);
+    ivec2 anchor=SSGI_UniformProbeAnchor(cache,size);
+    vec4 position=texelFetch(currentPosition,anchor,0);
+    vec4 surface=vec4(0,1,0,farPlane);
+    if(SSGI_UniformProbeSurfaceValid(position,texelFetch(currentDepth,anchor,0).r,farPlane))
+    {
+        vec3 shading=normalize(texelFetch(currentNormal,anchor,0).xyz);
+        float footprint;
+        vec3 geometry=SSGI_DirectionalGeometricNormal(currentPosition,currentNormal,anchor,size,position,shading,footprint);
+        surface=vec4(geometry,position.w);
+    }
+    imageStore(probeSurface,cache,surface);
+}

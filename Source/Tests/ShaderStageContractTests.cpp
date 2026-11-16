@@ -18,8 +18,9 @@ namespace
 {
 using namespace VansGraphics;
 namespace fs = std::filesystem;
-constexpr std::array<const char*, 6> ProgramNames{
-    "Skin", "Subsurface", "HIZSeed", "OcclusionHIZSeed", "ReflectionProbeCapture", "ClothProbeCapture"};
+constexpr std::array<const char*, 8> ProgramNames{
+    "Skin", "Subsurface", "HIZSeed", "OcclusionHIZSeed", "ReflectionProbeCapture", "ClothProbeCapture",
+    "SSGIProbeCache", "SSGIUniformProbeSurface"};
 void Check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 unsigned validationErrors = 0;
 VKAPI_ATTR VkBool32 VKAPI_CALL Validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -176,20 +177,26 @@ bool TestShaderStageSharingContract()
                 "Registered graphics state changed");
             Check(!probe || (entry.frontFace == VK_FRONT_FACE_CLOCKWISE && entry.pushConstantSize == sizeof(float) * 28),
                 "Probe capture raster or push constant contract changed");
-            Check(!compute || entry.pushConstantSize == 0, "HiZ seed push constant contract changed");
+            const size_t expectedComputePush = entry.name == "SSGIUniformProbeSurface" ? sizeof(float) : 0;
+            Check(!compute || entry.pushConstantSize == expectedComputePush, "Compute push constant contract changed");
             Vans::VansShaderCompileRequest request;
             request.programId = entry.name; request.sourceFolder = engine / entry.relativePath;
             request.includeRoots.push_back(engine / "EngineAssets/Shaders");
-            if (entry.explicitStageFiles.empty())
-            {
-                for (const auto& file : fs::directory_iterator(request.sourceFolder))
-                    if (file.path().extension() == ".vert" || file.path().extension() == ".frag" || file.path().extension() == ".comp")
-                        request.stages.push_back({file.path().extension().string().substr(1), file.path(), "main"});
-            }
-            else for (const auto& [stage, file] : entry.explicitStageFiles)
-                request.stages.push_back({stage == VK_SHADER_STAGE_COMPUTE_BIT ? "comp" :
-                    stage == VK_SHADER_STAGE_VERTEX_BIT ? "vert" : "frag", request.sourceFolder / file, "main"});
+            std::vector<fs::path> stageFiles;
+            for (const auto& stage : entry.explicitStageFiles) stageFiles.emplace_back(stage.second);
+            std::string stageError;
+            Check(Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder, stageFiles, request.stages, stageError),
+                stageError.c_str());
             Check(request.stages.size() == (compute ? 1u : 2u), "Unexpected registered stage count");
+            if (entry.name == "SSGIProbeCache")
+            {
+                Check(request.stages.front().sourcePath.filename() == "SSGIProbeCache.comp",
+                    "Cook selected a sibling instead of the canonical SSGI cache source");
+                std::vector<Vans::VansShaderStageCompileSource> rejected;
+                Check(!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder,
+                    {"SSGIProbeCache.comp", "SSGIUniformProbeSurface.comp"}, rejected, stageError) && rejected.empty(),
+                    "One shader program accepted two compute stages");
+            }
             const auto dependencies = compiler.ScanDependencies(request);
             Check(dependencies.unresolvedDependencies.empty(), "Source dependency unresolved");
             auto files = dependencies.resolvedDependencies;
@@ -214,6 +221,8 @@ bool TestShaderStageSharingContract()
         Check(original.at("Skin").at(VK_SHADER_STAGE_VERTEX_BIT) == original.at("Subsurface").at(VK_SHADER_STAGE_VERTEX_BIT), "Surface vertex programs differ");
         Check(original.at("Skin").at(VK_SHADER_STAGE_FRAGMENT_BIT) != original.at("Subsurface").at(VK_SHADER_STAGE_FRAGMENT_BIT), "Material fragment programs were merged");
         Check(original.at("HIZSeed").at(VK_SHADER_STAGE_COMPUTE_BIT) == original.at("OcclusionHIZSeed").at(VK_SHADER_STAGE_COMPUTE_BIT), "HiZ seed programs differ");
+        Check(original.at("SSGIProbeCache").at(VK_SHADER_STAGE_COMPUTE_BIT) !=
+            original.at("SSGIUniformProbeSurface").at(VK_SHADER_STAGE_COMPUTE_BIT), "SSGI sibling stages were merged");
         EditorPort port;
         std::set<fs::path> sharedSources;
         for (const auto& program : port.QueryShaderProgramSources()) for (const auto& stage : program.stages)

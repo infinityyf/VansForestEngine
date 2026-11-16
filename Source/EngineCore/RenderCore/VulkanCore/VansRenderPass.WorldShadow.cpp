@@ -24,7 +24,7 @@ namespace VansGraphics
             {VK_SUBPASS_EXTERNAL,0,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                 VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,0},
-            {0,VK_SUBPASS_EXTERNAL,VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            {0,VK_SUBPASS_EXTERNAL,VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,0}};
         m_WorldShadowPass.CreateRenderPass(m_LogicDevice,attachments,subpasses,dependencies,{size,size});
         m_WorldShadowPass.m_FrameBuffers.resize(2);
@@ -39,12 +39,15 @@ namespace VansGraphics
                 m_WorldShadowCastSets,VansDescriptorLifetimeRole::PassPersistent))
             throw std::runtime_error("World shadow view descriptors failed");
         descriptors->BeginDescriptorUpdate();
+        const VansWorldShadowData noShadow{};
         for (uint32_t slot=0;slot<VansCommandRecordingConfig::MaximumFramesInFlight;++slot)
         {
             for (auto* buffer:{&m_WorldShadowCastBuffers[slot],&m_WorldShadowSampleBuffers[slot]})
                 if (!buffer->CreatVulkanBuffer(m_LogicDevice,sizeof(VansWorldShadowData),VK_FORMAT_UNDEFINED,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
                     throw std::runtime_error("World shadow view upload allocation failed");
+            if (!m_WorldShadowSampleBuffers[slot].SetBufferData(&noShadow,0,sizeof(noShadow)))
+                throw std::runtime_error("World shadow sample initialization failed");
             descriptors->WriteBufferDescriptor(m_WorldShadowCastSets[slot],0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 {{m_WorldShadowCastBuffers[slot].GetNativeBuffer(),0,sizeof(VansWorldShadowData)}});
         }

@@ -31,11 +31,18 @@ public:
         const std::filesystem::path& assetsRoot,std::string_view buildKey);
     static VansDerivedArtifactLocation PlantBillboardAuthoringAssetSet(
         const std::filesystem::path& assetsRoot,std::string_view buildKey);
+    static VansDerivedArtifactLocation ReflectionProbeAuthoringAssetSet(
+        const std::filesystem::path& assetsRoot, VansAssetGuid sceneGuid, VansAssetGuid partitionGuid);
+    static std::filesystem::path ReflectionProbeAssetRoot(const std::filesystem::path& assetsRoot);
+    static constexpr std::string_view ReflectionProbeManifestName = "partition.json";
+    static std::filesystem::path ReflectionProbeCubeName(VansAssetGuid probeGuid);
     static VansDerivedArtifactLocation PcgSplineRegenerableCache(
         const std::filesystem::path& projectRoot,VansAssetGuid splineGuid);
     static VansDerivedArtifactLocation ImportedRuntimeCache(
         const std::filesystem::path& artifactRoot,VansAssetType type,VansAssetGuid assetGuid);
     static VansDerivedArtifactLocation ProjectBuiltInArtifactRoot(
+        const std::filesystem::path& artifactRoot);
+    static VansDerivedArtifactLocation ProjectFileFingerprints(
         const std::filesystem::path& artifactRoot);
     static VansDerivedArtifactLocation ProjectShaderCache(
         const std::filesystem::path& artifactRoot);

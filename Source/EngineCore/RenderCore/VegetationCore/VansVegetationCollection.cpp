@@ -1,10 +1,12 @@
 #include "../VulkanCore/VansTexture.h"
 #include "VansVegetationCollection.h"
+#include "../../PcgCore/VansPcgResourcePlan.h"
 #include "../ShadowCore/VansWorldShadowCache.h"
 #include "VansVegetationSystem.h"
 #include "../VansScene.h"
 #include "../VansMaterial.h"
 #include "../GICore/VansGIVoxelSource.h"
+#include "../GICore/VansGIWorldData.h"
 #include "../VulkanCore/VansVKDevice.h"
 #include "../VulkanCore/VansMesh.h"
 #include "../../Util/VansLog.h"
@@ -34,36 +36,70 @@ std::string VoxelSourceKey(const Vans::VansPcgBatchKey& key)
     auto field=[](const std::string& value){return std::to_string(value.size())+":"+value+"/";};
     return "pcg/"+field(key.region)+field(key.layer)+field(key.variant)+std::to_string(key.x)+"/"+std::to_string(key.z);
 }
-float GiAdmissionDistance(const Vans::VansPlantRenderSettings& render)
+float GiAdmissionDistance(const Vans::VansPlantRenderSettings& render,bool retained=false)
 {
     if(!render.giEnabled)return 0;
-    float distance=render.lodDistances.at(1)*(1.f-render.lodHysteresis);
+    const float factor=retained?1.f+render.lodHysteresis:1.f-render.lodHysteresis;
+    float distance=render.lodDistances.at(1)*factor;
     if(render.cullingEnabled && render.maximumRenderDistance>0)distance=std::min(distance,render.maximumRenderDistance);
     return distance;
 }
 GIVoxelSource CaptureVoxelSource(VansScene& scene,const Vans::VansPcgBatchSource& source,
-    const std::optional<glm::vec3>& camera,std::vector<uint64_t>& selectedIds,const std::vector<uint64_t>* previousIds=nullptr)
+    const std::optional<glm::vec3>& camera,std::vector<size_t>& selectedMembers,
+    const std::vector<size_t>* previousMembers=nullptr,const GIWorldBounds* bakeBounds=nullptr,
+    bool allInstances=false)
 {
     GIVoxelSource result;result.key=VoxelSourceKey(source.key);result.modelIdentity=source.plant;
-    if(!camera || !source.plant->render.giEnabled)return result;
+    if((!camera && !bakeBounds && !allInstances) || !source.plant->render.giEnabled)return result;
     const auto variant=std::find_if(source.plant->variants.begin(),source.plant->variants.end(),[&](const auto& v){return v.id==source.key.variant;});
     if(variant==source.plant->variants.end())throw std::invalid_argument("GI vegetation variant is unavailable.");
     const auto& render=source.plant->render;
-    const float distance=GiAdmissionDistance(render);
+    const float admission=GiAdmissionDistance(render);
+    const float retention=previousMembers?std::max(admission,GiAdmissionDistance(render,true)):admission;
+    const float admissionSquared=admission*admission,retentionSquared=retention*retention;
+    size_t retainedIndex=0;
     const auto variantTransform=PlacementMatrix(variant->offset,variant->rotation,variant->scale);
-    for(const auto& point:source.points)
+    for(size_t index=0;index<source.points.size();++index)
     {
+        const auto& point=source.points[index];
+        const bool retained=previousMembers && retainedIndex<previousMembers->size() &&
+            (*previousMembers)[retainedIndex]==index;
+        if(retained)++retainedIndex;
+        const float distanceSquared=retained?retentionSquared:admissionSquared;
         const auto rotation=glm::quat(point.rotation[3],point.rotation[0],point.rotation[1],point.rotation[2]);
         const auto root=glm::vec3(point.position[0],point.position[1],point.position[2])+rotation*
             (glm::vec3(point.scale[0],point.scale[1],point.scale[2])*glm::vec3(variantTransform[3]));
-        const auto delta=root-*camera;
-        if(glm::dot(delta,delta)>distance*distance)continue;
-        auto transform=PlacementMatrix(point.position,point.rotation,point.scale)*variantTransform;
-        if(std::abs(glm::determinant(glm::mat3(transform)))<1.e-10f)continue;
-        selectedIds.push_back(point.id);result.instances.push_back(transform);
+        if (bakeBounds)
+        {
+            if (glm::any(glm::lessThan(root, bakeBounds->minimum)) || glm::any(glm::greaterThan(root, bakeBounds->maximum)))
+                continue;
+        }
+        else if (!allInstances)
+        {
+            const auto delta=root-*camera;
+            if(glm::dot(delta,delta)>distanceSquared)continue;
+        }
+        // Previously admitted points in this immutable source have already
+        // passed the transform validity test.
+        if(!retained)
+        {
+            const auto transform=PlacementMatrix(point.position,point.rotation,point.scale)*variantTransform;
+            if(std::abs(glm::determinant(glm::mat3(transform)))<1.e-10f)continue;
+            if(!previousMembers)result.instances.push_back(transform);
+        }
+        selectedMembers.push_back(index);
     }
-    // Filtering precedes material/geometry capture: far trees allocate no GI source resources.
-    if(result.instances.empty() || (previousIds && *previousIds==selectedIds))return result;
+    // Material and geometry capture follows the membership test. The full batch is only used for the load-time proxy.
+    if(selectedMembers.empty() || (previousMembers && *previousMembers==selectedMembers))return result;
+    if(previousMembers)
+    {
+        result.instances.reserve(selectedMembers.size());
+        for(const auto index:selectedMembers)
+        {
+            const auto& point=source.points[index];
+            result.instances.push_back(PlacementMatrix(point.position,point.rotation,point.scale)*variantTransform);
+        }
+    }
     if(variant->giProxy.levels.size()!=1)throw std::invalid_argument("Near GI proxy has not been baked.");
     for(const auto& part:variant->giProxy.levels.front().parts)
     {
@@ -131,6 +167,24 @@ void ResolveParts(VansScene& scene, const Vans::VansPlantVariant& variant, Veget
         }
     }
 }
+
+void ResolveLodParts(VansScene& scene, const Vans::VansPlantVariant& variant,
+    const Vans::VansModelLodLevel& level, VegetationBatch& batch)
+{
+    Vans::VansPlantVariant selected = variant;
+    selected.parts.clear();
+    for (const auto& sourcePart : level.parts)
+    {
+        if (sourcePart.sourcePart >= variant.parts.size())
+            throw std::invalid_argument("Invalid plant LOD source part.");
+        auto part = variant.parts[sourcePart.sourcePart];
+        part.mesh = sourcePart.model;
+        part.material = sourcePart.material;
+        part.submesh = sourcePart.submesh;
+        selected.parts.push_back(std::move(part));
+    }
+    ResolveParts(scene, selected, batch);
+}
 }
 
 namespace
@@ -160,7 +214,9 @@ const Vans::VansPlantVariant& FindVariant(const Vans::VansPcgBatchSource& source
         throw std::invalid_argument("PCG model variant is unavailable.");
     return *found;
 }
-GrassInstance MakeGrassInstance(const Vans::VansPcgBatchSource& source,
+}
+
+GrassInstance VansVegetationCollection::MakeGrassInstance(const Vans::VansPcgBatchSource& source,
     const Vans::VansPlantVariant& variant, const Vans::VansPcgPoint& point)
 {
     GrassInstance result;
@@ -174,13 +230,39 @@ GrassInstance MakeGrassInstance(const Vans::VansPcgBatchSource& source,
         source.plant->grass.scatterRadiusMax) * extent;
     return result;
 }
+
+std::vector<GrassRenderConfig> VansVegetationCollection::ResolveGrassGeometry(VansScene& scene,
+    const std::shared_ptr<const Vans::VansPlantTypeAsset>& plant, const Vans::VansPlantVariant& variant)
+{
+    VegetationBatch batch;
+    batch.plant = plant;
+    ResolveParts(scene, variant, batch);
+    if (variant.geometry != Vans::VansPlantGeometry::Mesh) return std::move(batch.grassParts);
+    const auto originalCount = batch.grassParts.size();
+    for (size_t level = 0; level < variant.lod.levels.size(); ++level)
+    {
+        const auto first = batch.grassParts.size();
+        ResolveLodParts(scene, variant, variant.lod.levels[level], batch);
+        if (batch.grassParts.size() - first != originalCount)
+            throw std::invalid_argument("Grass LOD submeshes must match their original skinning sources.");
+        for (size_t i = first; i < batch.grassParts.size(); ++i)
+        {
+            batch.grassParts[i].lod = uint32_t(level + 1);
+            batch.grassParts[i].skinningSource = batch.grassParts[i - first].mesh;
+        }
+    }
+    return std::move(batch.grassParts);
+}
+
+namespace
+{
 VansRenderAABB GrassCellBounds(const Vans::VansPcgBatchSource& source)
 {
     const auto& variant = FindVariant(source);
     VansRenderAABB result;
     for (const auto& point : source.points)
     {
-        const auto instance = MakeGrassInstance(source, variant, point);
+        const auto instance = VansVegetationCollection::MakeGrassInstance(source, variant, point);
         const glm::vec3 center(instance.modelMatrix[3]);
         if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) ||
             !std::isfinite(instance.boundsRadius) || instance.boundsRadius < 0) return {};
@@ -201,29 +283,19 @@ std::shared_ptr<VansVegetationSystem> CreateBatch(VansScene& scene,VkDevice devi
     if (variant==batch.plant->variants.end()) throw std::invalid_argument("PCG model variant is unavailable.");
     batch.bladeWidth=variant->bladeWidth;
     batch.grass = std::move(grassInstances);
-    ResolveParts(scene,*variant,batch);
+    if (batch.plant->category == Vans::VansPlantCategory::Grass)
+        batch.grassParts = VansVegetationCollection::ResolveGrassGeometry(scene, batch.plant, *variant);
+    else
+        ResolveParts(scene,*variant,batch);
     const auto appendDerived=[&](const Vans::VansModelLodLevel& level) {
-        Vans::VansPlantVariant selected=*variant;selected.parts.clear();
-        for(const auto& sourcePart:level.parts) {
-            if(sourcePart.sourcePart>=variant->parts.size())throw std::invalid_argument("Invalid plant LOD source part.");
-            auto part=variant->parts[sourcePart.sourcePart];part.mesh=sourcePart.model;part.material=sourcePart.material;part.submesh=sourcePart.submesh;
-            selected.parts.push_back(std::move(part));
-        }
-        ResolveParts(scene,selected,batch);
+        ResolveLodParts(scene, *variant, level, batch);
     };
-    const auto originalGrassCount=batch.grassParts.size();
-    if(variant->geometry==Vans::VansPlantGeometry::Mesh)
+    if(batch.plant->category==Vans::VansPlantCategory::Tree && variant->geometry==Vans::VansPlantGeometry::Mesh)
     for(size_t level=0;level<variant->lod.levels.size();++level) {
-        const auto treeFirst=batch.treeParts.size(),grassFirst=batch.grassParts.size();
+        const auto treeFirst=batch.treeParts.size();
         appendDerived(variant->lod.levels[level]);
         for(size_t i=treeFirst;i<batch.treeParts.size();++i) {
             batch.treeParts[i].lod=uint32_t(level+1);batch.treeParts[i].purpose=TreeDrawPurpose::MainOnly;
-        }
-        if(batch.plant->category==Vans::VansPlantCategory::Grass) {
-            if(batch.grassParts.size()-grassFirst!=originalGrassCount)throw std::invalid_argument("Grass LOD submeshes must match their original skinning sources.");
-            for(size_t i=grassFirst;i<batch.grassParts.size();++i) {
-                batch.grassParts[i].lod=uint32_t(level+1);batch.grassParts[i].skinningSource=batch.grassParts[i-grassFirst].mesh;
-            }
         }
     }
     Vans::VansPlantTreeRuntimeBounds treeBounds;
@@ -244,8 +316,8 @@ std::shared_ptr<VansVegetationSystem> CreateBatch(VansScene& scene,VkDevice devi
         batch.treeParts.push_back({mesh,material,TreePartType::Billboard,2,
             {a[0],a[1],a[2],a[3]},{float(l[0]),float(l[1]),float(l[2]),float(l[3])},TreeDrawPurpose::MainOnly});
         auto& part=batch.treeParts.back();
-        part.visibilityPositive=static_cast<VansTexture*>(scene.FindTextureAssetByGuid(billboard.visibilityPositive.ToString()));
-        part.visibilityNegative=static_cast<VansTexture*>(scene.FindTextureAssetByGuid(billboard.visibilityNegative.ToString()));
+        part.visibilityPositive=static_cast<VansTexture*>(scene.FindPlannedTextureAssetByGuid(billboard.visibilityPositive.ToString()));
+        part.visibilityNegative=static_cast<VansTexture*>(scene.FindPlannedTextureAssetByGuid(billboard.visibilityNegative.ToString()));
         if(!part.visibilityPositive||!part.visibilityNegative)throw std::invalid_argument("Tree billboard directional visibility was not preloaded.");
     }
     if (batch.plant->category == Vans::VansPlantCategory::Tree)
@@ -491,12 +563,25 @@ VansVegetationCollection::GrassPoolBuild VansVegetationCollection::BuildGrassPoo
     return build;
 }
 bool VansVegetationCollection::Apply(VansScene& scene,VansVKDevice& resourceDevice,
-    const Vans::VansPcgBatchUpdate& update,std::string& error)
+    const Vans::VansPcgBatchUpdate& update,std::string& error,
+    std::shared_ptr<const Vans::VansPcgResourcePlan> recipeResources)
 {
     error.clear();
     const auto device=resourceDevice.GetLogicDevice();
     try
     {
+        if (recipeResources && (!update.replaceAll || !*recipeResources))
+            throw std::invalid_argument("A PCG recipe resource plan requires a complete vegetation replacement.");
+        const auto& activeResources = recipeResources ? recipeResources : m_RecipeResources;
+        std::unordered_set<const Vans::VansPlantTypeAsset*> checked;
+        for (const auto& [key, source] : update.batches)
+        {
+            if (!source || !source->plant || !(key==source->key) || !update.Contains(key))
+                throw std::invalid_argument("PCG batch update contains a foreign target.");
+            if (activeResources && checked.insert(source->plant.get()).second &&
+                !activeResources->CoversPlantTextureUses(*source->plant))
+                throw std::invalid_argument("PCG texture consumers require the prepared recipe preview.");
+        }
         auto next=m_GrassCells;
         auto treeCells=m_TreeCells;
         for(auto it=treeCells.begin();it!=treeCells.end();)
@@ -506,8 +591,6 @@ bool VansVegetationCollection::Apply(VansScene& scene,VansVKDevice& resourceDevi
             }
             else ++it;
         for(const auto& entry:update.batches) {
-            if(!entry.second || !(entry.first==entry.second->key) || !update.Contains(entry.first))
-                throw std::invalid_argument("PCG batch update contains a foreign target.");
             if(entry.second->plant->category==Vans::VansPlantCategory::Tree)treeCells[entry.first]=entry.second;
         }
         const auto treeSources=GroupTreeBatches(treeCells);
@@ -532,21 +615,45 @@ bool VansVegetationCollection::Apply(VansScene& scene,VansVKDevice& resourceDevi
         }
         for (const auto& entry : update.batches)
         {
-            if (!entry.second || !(entry.first==entry.second->key) || !update.Contains(entry.first))
-                throw std::invalid_argument("PCG batch update contains a foreign target.");
             if (entry.second->plant->category==Vans::VansPlantCategory::Tree || next.count(entry.first)) continue;
             GrassCell batch;
             batch.source=entry.second;batch.roots=BatchRootBounds(*entry.second);
             batch.worldBounds=GrassCellBounds(*entry.second);
             const auto& render=batch.source->plant->render;
-            if (!Vans::ResolvePcgGrassResidencyExitDistance(render.cullDistance,update.cellSize,batch.exitDistance))
+            if (!Vans::ResolvePcgGrassResidencyExitDistance(render.cullDistance,entry.second->cellSize,batch.exitDistance))
                 throw std::invalid_argument("Invalid PCG grass residency distance or cell size.");
             batch.resident=!render.cullingEnabled ||
                 (m_HasView && WithinDistance(batch.roots,m_CameraX,m_CameraZ,render.cullDistance));
             next.emplace(entry.first,std::move(batch));
         }
-        std::vector<TreeGiCell> giCells;giCells.reserve(treeCells.size());
-        for(const auto& entry:treeCells)giCells.push_back({entry.second,BatchRootBounds(*entry.second),GiAdmissionDistance(entry.second->plant->render)});
+        if(treeCells.size()>=std::numeric_limits<std::uint32_t>::max())
+            throw std::invalid_argument("PCG tree cell count exceeds its spatial index capacity.");
+        std::vector<TreeGiCell> giCells;
+        std::vector<VansRenderBoundsIndex::Entry> giEntries;
+        giCells.reserve(treeCells.size());giEntries.reserve(treeCells.size());
+        float maximumGiDistance=0;
+        for(const auto& entry:treeCells)
+        {
+            const auto roots=BatchRootBounds(*entry.second);
+            const auto& render=entry.second->plant->render;
+            const float admission=GiAdmissionDistance(render);
+            const float distance=std::max(admission,GiAdmissionDistance(render,true));
+            if(!(distance>0.f))continue;
+            maximumGiDistance=std::max(maximumGiDistance,distance);
+            const glm::vec3 minimum(roots.min[0],0,roots.min[1]);
+            const glm::vec3 maximum(roots.max[0],0,roots.max[1]);
+            VansRenderBounds bounds;
+            if(std::isfinite(minimum.x) && std::isfinite(minimum.z) &&
+                std::isfinite(maximum.x) && std::isfinite(maximum.z))
+            {
+                bounds=MakeRenderBoundsFromLocalAABB(minimum,maximum,glm::mat4(1));
+                bounds.aabb={minimum,maximum};
+            }
+            giEntries.push_back({static_cast<std::uint32_t>(giCells.size()),bounds,true});
+            giCells.push_back({entry.second,roots,admission,distance});
+        }
+        VansRenderBoundsIndex giBoundsIndex;
+        giBoundsIndex.Build(std::move(giEntries));
         if (next.size() >= std::numeric_limits<std::uint32_t>::max())
             throw std::invalid_argument("PCG grass cell count exceeds its spatial index capacity.");
         std::vector<GrassCell*> indexedCells;
@@ -603,7 +710,8 @@ bool VansVegetationCollection::Apply(VansScene& scene,VansVKDevice& resourceDevi
         m_IndexedGrassCells.swap(indexedCells);
         m_ResidentGrassCells.swap(residentCells);
         m_MaximumGrassCullDistance=maximumCullDistance;
-        m_TreeGiCells.swap(giCells);m_GIRefreshNeeded=true;
+        m_TreeGiCells.swap(giCells);m_TreeGiBoundsIndex=std::move(giBoundsIndex);
+        m_MaximumTreeGiDistance=maximumGiDistance;m_GIRefreshNeeded=true;
         grassBuild.Log(m_GrassPools.size());
         size_t treeInstances=0,treeDrawBatches=0,treeShadowBatches=0;
         for(const auto& entry:m_TreeBatches) {
@@ -613,6 +721,8 @@ bool VansVegetationCollection::Apply(VansScene& scene,VansVKDevice& resourceDevi
                 treeShadowBatches+=entry.second.source->plant->render.castShadows && config.purpose!=TreeDrawPurpose::MainOnly;
             }
         }
+        if (recipeResources)
+            m_RecipeResources = std::move(recipeResources);
         VANS_LOG("[TreeLOD] cells="<<m_TreeCells.size()<<" species="<<m_TreeBatches.size()
             <<" instances="<<treeInstances<<" mainIndirectBatches="<<treeDrawBatches
             <<" shadowIndirectBatchesPerCascade="<<treeShadowBatches);
@@ -629,6 +739,44 @@ void VansVegetationCollection::ForEach(const std::function<void(VansVegetationSy
         visit(*entry.second.system);
     for (const auto& entry : m_TreeBatches)
         if (entry.second.system) visit(*entry.second.system);
+}
+
+std::vector<VansReflectionTreeBatch> VansVegetationCollection::BuildReflectionTreeBatches() const
+{
+    std::vector<VansReflectionTreeBatch> batches;
+    batches.reserve(m_TreeBatches.size());
+    for (const auto& [key, batch] : m_TreeBatches)
+        if (batch.system && batch.system->HasTrees())
+            batches.push_back({batch.system.get(), batch.system->BuildReflectionTreeIndex()});
+    return batches;
+}
+
+VansRenderBoundsIndex VansVegetationCollection::BuildReflectionGrassIndex() const
+{
+    std::vector<VansRenderBoundsIndex::Entry> entries;
+    entries.reserve(m_IndexedGrassCells.size());
+    for (uint32_t i = 0; i < m_IndexedGrassCells.size(); ++i)
+    {
+        const auto& world = m_IndexedGrassCells[i]->worldBounds;
+        VansRenderBounds bounds;
+        if (world.IsValid()) bounds = MakeRenderBoundsFromLocalAABB(world.min, world.max, glm::mat4(1.0f));
+        entries.push_back({i, bounds, world.IsValid()});
+    }
+    VansRenderBoundsIndex index;
+    index.Build(std::move(entries));
+    return index;
+}
+
+void VansVegetationCollection::VisitReflectionGrassCells(const VansRenderBoundsIndex& bounds, const glm::mat4& worldToClip,
+    const std::function<void(const Vans::VansPcgBatchSource&, const Vans::VansPlantVariant&)>& visitor) const
+{
+    std::vector<uint32_t> indices;
+    bounds.QueryClipFrustum(worldToClip, UINT32_MAX, indices);
+    for (const auto index : indices)
+    {
+        const auto& source = *m_IndexedGrassCells[index]->source;
+        visitor(source, FindVariant(source));
+    }
 }
 void VansVegetationCollection::ForEachViewRelevant(const std::function<void(VansVegetationSystem&)>& visit) const
 {
@@ -759,18 +907,58 @@ bool VansVegetationCollection::UpdateResidency(VansScene& scene,VansVKDevice& re
     }
 }
 
+VansRenderBoundsIndex VansVegetationCollection::BuildTreeReceiverIndex() const
+{
+    std::vector<VansRenderBoundsIndex::Entry> entries;
+    for (const auto& batch : m_TreeBatches)
+        batch.second.system->AppendTreeReceiverBounds(entries);
+    VansRenderBoundsIndex index;
+    index.Build(std::move(entries));
+    return index;
+}
+
 void VansVegetationCollection::CollectGIVoxelSources(VansScene& scene,std::vector<GIVoxelSource>& sources) const
 {
     m_GIRefreshNeeded=true;
     m_GIPublishedTreeCells.clear();
     for(const auto& [key,source]:m_TreeCells)
     {
-        std::vector<uint64_t> ids;auto captured=CaptureVoxelSource(scene,*source,m_GICameraPosition,ids);
-        if(captured.availability!=GIVoxelSourceAvailability::Available||ids.empty())continue;
-        m_GIPublishedTreeCells.emplace(key,GiMembership{source,std::move(ids)});
+        std::vector<size_t> members;auto captured=CaptureVoxelSource(scene,*source,m_GICameraPosition,members);
+        if(captured.availability!=GIVoxelSourceAvailability::Available||members.empty())continue;
+        m_GIPublishedTreeCells.emplace(key,GiMembership{source,std::move(members)});
         sources.push_back(std::move(captured));
     }
 }
+
+void VansVegetationCollection::CollectReflectionBakeGIVoxelSources(VansScene& scene, const GIWorldBounds& bounds,
+    std::vector<GIVoxelSource>& sources) const
+{
+    const auto center = (bounds.minimum + bounds.maximum) * 0.5f;
+    const auto extent = (bounds.maximum - bounds.minimum) * 0.5f;
+    std::vector<uint32_t> cells;
+    m_TreeGiBoundsIndex.QueryXZRadius({center.x, center.z}, glm::length(glm::vec2(extent.x, extent.z)), cells);
+    for (const auto index : cells)
+    {
+        const auto& source = *m_TreeGiCells[index].source;
+        std::vector<size_t> members;
+        auto captured = CaptureVoxelSource(scene, source, std::nullopt, members, nullptr, &bounds);
+        if (captured.availability != GIVoxelSourceAvailability::Available)
+            throw std::runtime_error("Reflection GI requires the tree voxel proxy for " + source.key.variant);
+        if (!members.empty()) sources.push_back(std::move(captured));
+    }
+}
+void VansVegetationCollection::CollectFarGIVoxelSources(VansScene& scene, std::vector<GIVoxelSource>& sources) const
+{
+    // 批次已经按树种和变体合并。静态场只在 GI 世界建立时读取这些实例。
+    for (const auto& entry : m_TreeBatches)
+    {
+        std::vector<size_t> members;
+        auto source = CaptureVoxelSource(scene, *entry.second.source, std::nullopt, members, nullptr, nullptr, true);
+        if (source.availability == GIVoxelSourceAvailability::Available && !source.instances.empty())
+            sources.push_back(std::move(source));
+    }
+}
+
 void VansVegetationCollection::RefreshGIVoxelSources(VansScene& scene)
 {
     if(!scene.GetGIVoxelSourceManager().IsBound())
@@ -780,24 +968,38 @@ void VansVegetationCollection::RefreshGIVoxelSources(VansScene& scene)
     bool retry=false;
     std::set<Vans::VansPcgBatchKey> nearCells;
     GIVoxelSourceChanges changes;
+    changes.residencyOnly = !m_GIRefreshNeeded && m_GIPendingRemovedSources.empty();
     auto published=m_GIPublishedTreeCells;
     for(const auto& key:m_GIPendingRemovedSources)changes.removed.push_back(key);
     for(auto it=published.begin();it!=published.end();)
         if(!m_TreeCells.count(it->first))it=published.erase(it);else ++it;
-    for(const auto& cell:m_TreeGiCells)
+    std::vector<std::uint32_t> nearbyGiCells;
+    if(m_GICameraPosition && m_MaximumTreeGiDistance>0.f)
+        m_TreeGiBoundsIndex.QueryXZRadius({m_GICameraPosition->x,m_GICameraPosition->z},
+            m_MaximumTreeGiDistance,nearbyGiCells);
+    // The index returns source indices in the same order as the tree-cell map.
+    std::vector<size_t> members;
+    for(const auto index:nearbyGiCells)
     {
-        if(!m_GICameraPosition || cell.distance<=0 || !WithinDistance(cell.roots,m_GICameraPosition->x,m_GICameraPosition->z,cell.distance))continue;
+        const auto& cell=m_TreeGiCells[index];
+        if(!WithinDistance(cell.roots,m_GICameraPosition->x,m_GICameraPosition->z,cell.retention))continue;
         const auto& source=cell.source;const auto& key=source->key;
-        nearCells.insert(key);
         const auto previous=published.find(key);
-        const auto* previousIds=previous!=published.end() && previous->second.source==source?&previous->second.ids:nullptr;
-        std::vector<uint64_t> ids;auto captured=CaptureVoxelSource(scene,*source,m_GICameraPosition,ids,previousIds);
-        if(ids.empty())
+        if(previous!=published.end() && previous->second.source!=source)changes.residencyOnly=false;
+        // The prior point indices are meaningful only for this immutable source revision.
+        const auto* previousMembers=previous!=published.end() && previous->second.source==source?
+            &previous->second.members:nullptr;
+        if(!previousMembers && (cell.admission<=0 ||
+            !WithinDistance(cell.roots,m_GICameraPosition->x,m_GICameraPosition->z,cell.admission)))continue;
+        nearCells.insert(key);
+        members.clear();
+        auto captured=CaptureVoxelSource(scene,*source,m_GICameraPosition,members,previousMembers);
+        if(members.empty())
         {
             if(previous!=published.end()){changes.removed.push_back(captured.key);published.erase(previous);}
             continue;
         }
-        const bool same=previous!=published.end()&&previous->second.source==source&&previous->second.ids==ids;
+        const bool same=previous!=published.end()&&previous->second.source==source&&previous->second.members==members;
         if(captured.availability!=GIVoxelSourceAvailability::Available)
         {
             retry=true;
@@ -806,7 +1008,7 @@ void VansVegetationCollection::RefreshGIVoxelSources(VansScene& scene)
             continue;
         }
         if(same)continue;
-        changes.updated.push_back(std::move(captured));published[key]={source,std::move(ids)};
+        changes.updated.push_back(std::move(captured));published[key]={source,std::move(members)};
     }
     for(auto it=published.begin();it!=published.end();)
         if(!nearCells.count(it->first)) {

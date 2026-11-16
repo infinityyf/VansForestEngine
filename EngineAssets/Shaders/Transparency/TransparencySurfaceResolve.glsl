@@ -94,6 +94,7 @@ vec4 TransparencyResolveSurfacePixel(uvec2 pixel,vec2 uv,vec4 background,out boo
     }
     uint dense=TransparencyDensePixel(pixel,transparencyFrame);
     if(dense==VANS_TRANSPARENCY_EMPTY_KEY || range.status==TRANSPARENCY_RANGE_INVALID || range.status==TRANSPARENCY_RANGE_REPLAY) return background;
+    stateOffset=TransparencyResolveStateOffset(transparencyFrame,stateOffset);
     uint pixels=transparencyFrame.frontKeyCapacity/VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
     uint words=uint(transparencyMetadata.length());
     if(stateOffset==0u || pixels>words/VANS_TRANSPARENCY_RESOLVE_STATE_WORDS ||

@@ -1,6 +1,7 @@
 #include "VansSceneAssetPlacementService.h"
 
 #include "VansSceneEditService.h"
+#include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 
 #include <utility>
 #include <vector>
@@ -39,19 +40,21 @@ VansSceneAssetPlacementService::Result VansSceneAssetPlacementService::PlaceMode
     {
         std::vector<Vans::VansSerializedValue> runtimeSceneEntities =
             payload.sceneEntities;
+        std::vector<std::string> entityGuids;
+        entityGuids.reserve(runtimeSceneEntities.size());
+        for (auto it = runtimeSceneEntities.rbegin(); it != runtimeSceneEntities.rend(); ++it)
+            entityGuids.push_back(Vans::ReadSerializedStringField(*it, "id"));
         auto createRuntimeEntities =
-            [&editorAPI, runtimeSceneEntities]()
+            [&editorAPI, runtimeSceneEntities](const Vans::VansSceneDocument&)
             {
                 Vans::EditorAPI::RuntimeSceneEntitiesCreateRequest createRequest;
                 createRequest.sceneEntities = runtimeSceneEntities;
                 return editorAPI.CreateRuntimeSceneEntities(createRequest).created;
             };
         hooks.afterExecute = createRuntimeEntities;
-        hooks.afterUndo = [&editorAPI, runtimeEntityGuid = payload.runtimeEntityGuid]()
+        hooks.afterUndo = [&editorAPI, entityGuids = std::move(entityGuids)](const Vans::VansSceneDocument&)
         {
-            Vans::EditorAPI::RuntimeEntityDestroyRequest destroyRequest;
-            destroyRequest.entityGuid = runtimeEntityGuid;
-            return editorAPI.DestroyRuntimeEntity(destroyRequest).destroyed;
+            return editorAPI.DestroyRuntimeSceneEntities(entityGuids);
         };
         hooks.afterRedo = createRuntimeEntities;
     }
@@ -60,7 +63,7 @@ VansSceneAssetPlacementService::Result VansSceneAssetPlacementService::PlaceMode
         editService.AppendEntities(std::move(entities), std::move(hooks));
     if (!result)
         return { false, result.message, {} };
-    if (expectsRuntimeAppend && !result.runtimeChangeApplied)
+    if (expectsRuntimeAppend && !result.preparing && !result.runtimeChangeApplied)
         return { false, "Runtime model entity creation failed", {} };
     return { true, {}, payload.runtimeEntityGuid };
 }

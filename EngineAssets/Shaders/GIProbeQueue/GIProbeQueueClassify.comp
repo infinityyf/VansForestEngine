@@ -18,50 +18,111 @@ void main()
         GIProbeQueueRegion info=queueInput.value.regions[region];
         uint ordinal=(index-info.shape.z+queueStorage.cursors[region].y)%info.work.x;
         uint probe=queueInput.payload[info.work.y+ordinal/4u][ordinal%4u];
+        bool fixedWorld=(info.shape.y&GI_QUEUE_FIXED_WORLD)!=0u;
+        if(fixedWorld)probe=GI_ProbeLogicalAtSlot(probe);
         uint physical=GI_AtlasPhysicalProbe(region,probe);
         GIQueueCandidate candidate=GIQueueCandidate(GIProbeWorkEntry(uvec4(0),uvec4(0)),uvec4(0));
         if(physical!=GI_INVALID_ADDRESS)
         {
-            GIProbeState state=queueStates[nonuniformEXT(region)].values[probe];
-            GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[probe];
-            if((queueInput.value.events.w&(1u<<region))!=0u)control.requests.w=frame;
+            GIProbeState state=queueStates[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)];
+            GIProbeQueueControl control=queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)];
+            bool reset=(queueInput.value.events.w&(1u<<region))!=0u;
+            if(reset || (info.shape.y&GI_QUEUE_WORLD_RESIDENCY_REFRESH)!=0u)control.requests.w=frame;
+            // 固定布局的接收面标记已来自本帧 primary stamp。复用持久 lane
+            // 记录严格失效，和相机近域体素驻留导致的待重追分开。
+            if(fixedWorld && reset)control.requests.x=frame;
             GIProbeGeometryIdentity previous=queueIdentities[nonuniformEXT(region)].values[physical];
             vec3 base=GI_LayoutProbePosition(region,probe,ivec3(info.dimensions.xyz),info.minimum.xyz,info.spacing.xyz);
+            float probeSpacing=fixedWorld?GI_LayoutPosition(region,probe).w:min(info.spacing.x,min(info.spacing.y,info.spacing.z));
+            uint targetRays=fixedWorld && probeSpacing>4.0?100u:info.work.w;
             bool sameOrigin=GI_GeometryOriginMatches(previous,probe,base,state.relocationAndConfidence.xyz);
             bool validGeometry=sameOrigin && (previous.identity.y==100u || previous.identity.y==info.work.w);
-            bool cold=state.metadata.x==0u || GI_ProbeTraceOriginChanged(state,min(info.spacing.x,min(info.spacing.y,info.spacing.z)));
-            bool geometryUpgrade=validGeometry && previous.identity.y<info.work.w && !cold;
-            bool upgrade=!cold && state.metadata.z<info.work.w;
+            bool originChanged=GI_ProbeTraceOriginChanged(state,probeSpacing);
+            // Fixed-world 已发布值仍属于 traceOffset 处的有效球面；下一原点提议
+            // 不是“从未发布”。不能让持续 relocation 抢占真正缺数据的 cold 桶。
+            bool cold=state.metadata.x==0u || (!fixedWorld && originChanged);
+            bool geometryUpgrade=validGeometry && previous.identity.y<targetRays && !cold;
+            bool upgrade=!cold && state.metadata.z<targetRays;
             bool geometryDirty=control.requests.w>control.service.z;
+            vec3 origin=base+state.relocationAndConfidence.xyz;
+            bool requested=!fixedWorld || GI_ProbeHasCurrentRequest(region,probe);
+            bool inSupport=!fixedWorld || (requested && GI_ProbeWithinSupportEnvelope(region,probe,state.relocationAndConfidence.xyz));
+            // 严格域保持旧的几何失效流程；新增 halo 只清除本帧实际请求的支撑。
+            if(fixedWorld && control.requests.x>control.service.z && ((requested && inSupport) ||
+                GI_ProbeWithinStrictFrustum(region,probe,state.relocationAndConfidence.xyz)))
+            {
+                state.metadata.x=0u;
+                queueStates[nonuniformEXT(region)].values[physical]=state;
+                cold=true;
+            }
             bool expired=validGeometry && frame-control.service.z>=max(info.shape.w,1u);
-            uint rays=!validGeometry?100u:geometryUpgrade?info.work.w:previous.identity.y;
-            rays=min(rays,info.work.w);
+            uint rays=!validGeometry?100u:geometryUpgrade?targetRays:previous.identity.y;
+            // 同一世界位置已经升到完整角分辨率后，relocation 只使几何缓存失效，
+            // 不退回 100 方向；否则两套方向反复改变最近表面，原点可能持续来回移动。
+            if(fixedWorld && previous.identity.w!=0u && previous.identity.x==probe &&
+                all(equal(previous.basePosition.xyz,base)) && previous.identity.y==targetRays)
+                rays=targetRays;
+            rays=min(rays,targetRays);
             bool reuse=validGeometry && !geometryDirty && !expired && !geometryUpgrade;
             bool receiver=control.requests.x!=0u && frame-control.requests.x<=2u;
             bool support=control.requests.y!=0u && frame-control.requests.y<=2u;
-            vec3 origin=base+state.relocationAndConfidence.xyz;
+            if(fixedWorld)
+            {
+                uint directory=giLayout.words[4].x;
+                uint primaryStamps=directory+giLayout.words[directory+3u].x;
+                receiver=requested && inSupport && giLayout.words[primaryStamps+probe/4u][probe%4u]==frame;
+                support=requested && !receiver;
+                if(receiver && !GI_ProbeWithinStrictFrustum(region,probe,state.relocationAndConfidence.xyz))
+                    atomicAdd(queueStats.regions[region].support.w,1u);
+            }
             // A sparse probe can support both fine leaves and coarse parents;
             // its minimum physical spacing alone would miss the parent reach.
             vec3 extent=GI_LayoutRegionIsSparse(region)?vec3(GI_LayoutVisibilityRange(region,probe)):info.spacing.xyz;
             extent+=vec3(max(GI_LayoutRegionSize(region).w,0.0));
             bool predicted=GI_ProbeSupportInView(queueInput.value.viewProjection,base,extent);
+            if(fixedWorld)
+            {
+                predicted=inSupport && requested;
+            }
             bool visible=receiver || predicted;
             uint lightStamp=max(control.requests.z,queueInput.value.frame.y);
             bool pendingLight=lightStamp>control.service.y;
             if(visible && cold && control.demand.x==0u)control.demand.x=frame;
             if(visible && upgrade && control.demand.y==0u)control.demand.y=frame;
             if(visible && pendingLight && control.demand.z==0u)control.demand.z=frame;
-            uint category=GI_ProbeUpdateCategory(visible,cold,geometryDirty,pendingLight,upgrade,support,expired);
+            uint category=GI_ProbeUpdateCategory(fixedWorld?receiver:visible,cold,geometryDirty,pendingLight,upgrade,support,expired);
             uint age=frame-(state.metadata.x==1u?state.metadata.y:control.demand.w);
+            if(fixedWorld)
+            {
+                atomicAdd(queueStats.regions[region].fixedWorld.y,1u);
+                if(requested)atomicAdd(queueStats.regions[region].fixedWorld.x,1u);
+                if(requested && inSupport)
+                {
+                    atomicAdd(queueStats.regions[region].fixedWorld.z,1u);
+                    if(state.metadata.x==1u)atomicAdd(queueStats.regions[region].fixedWorld.w,1u);
+                    atomicMax(queueStats.regions[region].residency.w,age);
+                }
+            }
             // 稳态近处细层更频繁，远处粗层分帧轮转；显式需求和未完成项不受降频阻挡。
             float finest=queueInput.value.viewPosition.w;
             float distanceBand=floor(log2(max(1.0,distance(origin,queueInput.value.viewPosition.xyz)/finest)));
-            float precisionBand=floor(log2(max(1.0,min(info.spacing.x,min(info.spacing.y,info.spacing.z))/finest)));
+            float precisionBand=floor(log2(max(1.0,probeSpacing/finest)));
             uint band=min(uint(2.0*distanceBand+precisionBand),10u);
             uint interval=1u<<band;
             // Visibility sets priority, not a request to relight every visible probe every frame.
-            bool due=receiver || cold || upgrade || geometryDirty || pendingLight || support || expired || age>=interval;
-            uint bucket=GI_ProbeUpdateBucket(category,age,distanceBand);
+            bool due=(!fixedWorld && receiver) || cold || originChanged || upgrade || geometryDirty || pendingLight || support || expired || age>=interval;
+            // cold/expired/relight 都不能绕过本帧需求与同一有界支撑域。
+            if(fixedWorld)due=due && inSupport && requested;
+            due=due && GI_ProbeRelocationRetryDue(fixedWorld,state.metadata.x==1u,
+                state.relocationAndConfidence.w>0.0,geometryDirty,frame,control.service.x);
+            float priorityBand=distanceBand;
+            if(fixedWorld && receiver && cold)
+            {
+                // 同龄的可见 cold 请求先建立覆盖粗层，老请求仍优先。
+                float coarseDebt=floor(log2(max(1.0,GI_LayoutRegionMin(region).w/probeSpacing)));
+                priorityBand=min(7.0,2.0*coarseDebt+min(distanceBand,1.0));
+            }
+            uint bucket=GI_ProbeUpdateBucket(category,age,priorityBand);
             uint flags=(reuse?GI_WORK_REUSE_GEOMETRY:GI_WORK_RESET_GEOMETRY)|(rays<info.work.w?GI_WORK_STARTUP:0u);
             uint demandFlags=(visible?GI_QUEUE_VISIBLE:0u)|(visible&&cold?GI_QUEUE_COLD:0u)|
                 (visible&&upgrade?GI_QUEUE_UPGRADE:0u)|(pendingLight?GI_QUEUE_RELIGHT:0u);
@@ -72,8 +133,8 @@ void main()
             candidate.cost=uvec4(!reuse&&hardware?rays:0u,!reuse&&world?rays:0u,world?rays:0u,world?rays:0u);
             if(visible&&cold)atomicAdd(queueStats.regions[region].demand.x,1u);
             if(visible&&upgrade)atomicAdd(queueStats.regions[region].demand.y,1u);
-            if(pendingLight)atomicAdd(queueStats.regions[region].demand.z,1u);
-            queueControls[nonuniformEXT(region)].values[probe]=control;
+            if(pendingLight && (!fixedWorld || visible))atomicAdd(queueStats.regions[region].demand.z,1u);
+            queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)]=control;
             if(due)atomicAdd(histogram[bucket],1u);
             else candidate=GIQueueCandidate(GIProbeWorkEntry(uvec4(0),uvec4(0)),uvec4(0));
         }

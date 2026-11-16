@@ -1267,7 +1267,7 @@ void VansGraphics::VansRenderPassManager::SetupVansShadowRenderPass(VkDevice& lo
 	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
 #endif
 
-	// Create 4 framebuffers — one per cascade layer
+	// One framebuffer per cascade layer.
 	m_VansShadowPass.m_FrameBuffers.resize(cascadeCount);
 	for (int i = 0; i < cascadeCount; ++i)
 	{
@@ -1295,6 +1295,8 @@ void VansGraphics::VansRenderPassManager::SetupVansShadowRenderPass(VkDevice& lo
 			m_CascadeShadowMapDepthImage.m_ImageAspect
 		});
 
+	EnsureWorldShadowResources();
+	PrepareWorldShadowImage(command_buffer);
 	EndSubmitAndResetOneTimeCommand(command_buffer, queue, logic_device, "SetupVansShadowRenderPass");
 }
 
@@ -1305,7 +1307,7 @@ bool VansGraphics::VansRenderPassManager::EnsureCascadeShadowReuseResources(bool
     if (m_CascadeShadowReuseAllocationFailed) return false;
     const auto size=kVansRenderBootstrapSettings.cascadeShadowMapSize;
     const auto layers=kVansRenderBootstrapSettings.cascadeCount;
-    if (layers!=4 || !m_StaticCascadeShadowDepth.CreateVulkanImage(m_LogicDevice,{size,size,1},VK_FORMAT_D32_SFLOAT,
+    if (!m_StaticCascadeShadowDepth.CreateVulkanImage(m_LogicDevice,{size,size,1},VK_FORMAT_D32_SFLOAT,
         1,layers,VK_IMAGE_TYPE_2D,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,VK_SAMPLE_COUNT_1_BIT))
     { DestroyCascadeShadowReuseResources();m_CascadeShadowReuseAllocationFailed=true;return false; }
     auto attachments=m_VansShadowPass.m_AttachmentDescs;
@@ -2505,10 +2507,10 @@ void VansGraphics::VansRenderPassManager::DestroyRenderPass()
 	DestroyWorldShadowResources();
 	DestroyCascadeShadowReuseResources();
 	m_VansShadowPass.DestroyRenderPass(m_LogicDevice);
-	for (int i = 0; i < 4; ++i)
+	for (VkImageView view : m_CascadeDepthLayerViews)
 	{
-		if (m_CascadeDepthLayerViews[i] != VK_NULL_HANDLE)
-			VansGraphics::vkDestroyImageView(m_LogicDevice, m_CascadeDepthLayerViews[i], nullptr);
+		if (view != VK_NULL_HANDLE)
+			VansGraphics::vkDestroyImageView(m_LogicDevice, view, nullptr);
 	}
 	if (m_CascadeShadowArrayView != VK_NULL_HANDLE)
 		VansGraphics::vkDestroyImageView(m_LogicDevice, m_CascadeShadowArrayView, nullptr);

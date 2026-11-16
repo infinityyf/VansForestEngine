@@ -13,7 +13,17 @@ VansGraphics::VansSSGIParameters VansGraphics::BuildSSGIParameters(
     uint32_t regionCount = 0u;
     float maxTraceDistance = 1.0f;
     float fadeStartRatio = 0.75f;
-    for (const GIProbeRegionDesc* desc : BuildActiveGIRegionOrder(gi))
+    if(gi.mode==VansGIMode::FixedWorldDDGI)
+    {
+        // Runtime layout owns the full-scene bounds/grid. The UBO carries only
+        // mode-owned query parameters; authored clipmap regions cannot affect it.
+        regionCount=1u;auto& destination=data.regions[0];
+        destination.volumeSizeAndBias=glm::vec4(0,0,0,gi.fixedWorld.normalBias);
+        destination.traceParams=glm::vec4(gi.fixedWorld.trace.maxDistance,0.75f,0.f,0.f);
+        destination.gridDimensionsAndPriority=glm::vec4(1,1,1,0);
+        maxTraceDistance=gi.fixedWorld.trace.maxDistance;
+    }
+    else for (const GIProbeRegionDesc* desc : BuildActiveGIRegionOrder(gi))
     {
         if (regionCount >= kGIMaximumRegionCount)
             continue;
@@ -34,5 +44,6 @@ VansGraphics::VansSSGIParameters VansGraphics::BuildSSGIParameters(
         gi.probeOnlyDeferredExposure,
         0.0f,
         0.0f);
+    data.directionalReconstruction=glm::vec4(gi.mode==VansGIMode::FixedWorldDDGI && !gi.fullAngularWorldFallbackReference?1.f:0.f,0,0,0);
     return data;
 }

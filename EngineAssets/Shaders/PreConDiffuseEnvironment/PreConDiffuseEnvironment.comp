@@ -7,7 +7,7 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform samplerCube inputCubemap;
-layout(set = 0, binding = 1, rgba32f) uniform writeonly imageCube diffuseCubemap;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly imageCube diffuseCubemap;
 layout(set = 0, binding = 3) uniform EnvironmentFilterInfo
 {
     uvec4 filterInfo; // x=resolution, y=mipCount, z=diffuse samples, w=specular samples
@@ -16,12 +16,6 @@ layout(set = 0, std430, binding = 4) buffer SHCoefficientsBuffer
 {
     float shCoefficients[27]; // 按 R[9]、G[9]、B[9] 排列，匹配现有材质的数据约定。
 };
-
-vec2 EnvironmentHammersley(uint index, uint sampleCount)
-{
-    return vec2(float(index) / float(max(sampleCount, 1u)),
-        RadicalInverse_VdC(index));
-}
 
 vec3 CosineSampleHemisphere(vec2 xi)
 {
@@ -37,14 +31,16 @@ vec3 EvaluateDiffuseIrradiance(vec3 normal)
         ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
     vec3 tangent = normalize(cross(up, normal));
     vec3 bitangent = cross(normal, tangent);
-    uint sampleCount = max(filterInfo.z, 1u);
+    // 低分辨率漫反射一次生成，细分样本降低窄亮云带在整半球积分中的方差。
+    uint sampleCount = max(filterInfo.z, 1u) * 4u;
+    float midpoint = 0.5 / float(sampleCount);
     float faceResolution = float(textureSize(inputCubemap, 0).x);
     float maxLod = float(textureQueryLevels(inputCubemap) - 1);
     vec3 sum = vec3(0.0);
     for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex)
     {
         vec3 local = CosineSampleHemisphere(
-            EnvironmentHammersley(sampleIndex, sampleCount));
+            EnvironmentHammersley(sampleIndex, sampleCount) + midpoint);
         vec3 sampleDirection = normalize(
             tangent * local.x + bitangent * local.y + normal * local.z);
         float lod = EnvironmentSampleLod(sampleDirection, local.z / PI,
@@ -80,13 +76,13 @@ void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     uint face = gl_GlobalInvocationID.z;
-    uint resolution = max(filterInfo.x, 1u);
+    uint resolution = uint(imageSize(diffuseCubemap).x);
     if (face >= 6u || any(greaterThanEqual(pixel, ivec2(resolution))))
         return;
 
     vec3 normal = CubemapDirectionFromPixel(pixel, face, resolution);
     imageStore(diffuseCubemap, ivec3(pixel, int(face)),
-        vec4(max(EvaluateDiffuseIrradiance(normal), vec3(0.0)), 1.0));
+        vec4(clamp(EvaluateDiffuseIrradiance(normal), vec3(0.0), vec3(65504.0)), 1.0));
     if (all(equal(gl_GlobalInvocationID, uvec3(0u))))
         UpdateSHCoefficients();
 }

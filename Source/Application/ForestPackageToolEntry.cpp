@@ -1,9 +1,9 @@
+#include "../EngineCore/AssetCore/Storage/VansJsonFileStorage.h"
 #include "../EngineCore/PackagingCore/VansGamePackageBuilder.h"
 
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <sstream>
+#include <nlohmann/json.hpp>
 #include <string>
 
 #ifdef _WIN32
@@ -42,61 +42,6 @@ namespace
 			return fs::path(buffer).parent_path();
 #endif
 		return fs::absolute(argv0).parent_path();
-	}
-
-	std::string ReadTextFile(const fs::path& path)
-	{
-		std::ifstream file(path, std::ios::binary);
-		if (!file)
-			return {};
-
-		std::ostringstream stream;
-		stream << file.rdbuf();
-		return stream.str();
-	}
-
-	std::string ReadJsonStringField(const std::string& json, const std::string& fieldName)
-	{
-		const std::string key = "\"" + fieldName + "\"";
-		const std::size_t keyPos = json.find(key);
-		if (keyPos == std::string::npos)
-			return {};
-
-		const std::size_t colonPos = json.find(':', keyPos + key.size());
-		if (colonPos == std::string::npos)
-			return {};
-
-		const std::size_t quoteStart = json.find('"', colonPos + 1);
-		if (quoteStart == std::string::npos)
-			return {};
-
-		std::string value;
-		bool escaping = false;
-		for (std::size_t i = quoteStart + 1; i < json.size(); ++i)
-		{
-			const char c = json[i];
-			if (escaping)
-			{
-				switch (c)
-				{
-				case 'n': value.push_back('\n'); break;
-				case 'r': value.push_back('\r'); break;
-				case 't': value.push_back('\t'); break;
-				default: value.push_back(c); break;
-				}
-				escaping = false;
-				continue;
-			}
-			if (c == '\\')
-			{
-				escaping = true;
-				continue;
-			}
-			if (c == '"')
-				break;
-			value.push_back(c);
-		}
-		return value;
 	}
 
 	void PrintUsage()
@@ -219,14 +164,17 @@ namespace
 
 		const fs::path projectRoot = fs::absolute(options.projectRootPath).lexically_normal();
 		const fs::path projectConfigPath = projectRoot / "ForestProject.json";
-		const std::string configText = ReadTextFile(projectConfigPath);
-		if (configText.empty())
+		nlohmann::json config;
+		std::string readError;
+		if (!Vans::VansJsonFileStorage::Read(projectConfigPath, config, readError))
 		{
-			error = "Cannot read project config: " + projectConfigPath.string();
+			error = "Cannot read project config: " + projectConfigPath.string() + " (" + readError + ")";
 			return false;
 		}
 
-		options.scenePath = ReadJsonStringField(configText, "defaultScene");
+		const auto scene = config.find("defaultScene");
+		if (scene != config.end() && scene->is_string())
+			options.scenePath = scene->get<std::string>();
 		if (options.scenePath.empty())
 		{
 			error = "ForestProject.json does not specify defaultScene";

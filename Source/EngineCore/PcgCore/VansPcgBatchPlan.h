@@ -17,6 +17,7 @@ struct VansPcgBatchSource
 {
     VansPcgBatchKey key;
     std::shared_ptr<const VansPlantTypeAsset> plant;
+    float cellSize = 0;
     std::vector<VansPcgPoint> points;
 };
 struct VansPcgBatchUpdate
