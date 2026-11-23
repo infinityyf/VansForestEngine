@@ -1,0 +1,23 @@
+{
+  "engineRoot": "D:/WorkSpace/ForestEngine/ForestEngine/ForestEngine",
+  "scene": "Scenes/DemoHall2.json",
+  "output": "D:/WorkSpace/ForestEngine/EngineDoc/07_Evidence/Rendering/DirectionalSceneLighting_20261123/visual_native_02",
+  "width": 3840,
+  "height": 2160,
+  "exposureCompensation": -0.550000011920929,
+  "warmupFrames": 256,
+  "framesPerScale": 1024,
+  "directionalIndex": 0,
+  "camera": {
+    "position": [470, 66, 144],
+    "rotationDegrees": [-5, 0, 0],
+    "fieldOfView": 60
+  },
+  "sequence": [
+    { "label": "scale_1", "scale": 1 },
+    { "label": "scale_1_repeat", "scale": 1 },
+    { "label": "scale_05", "scale": 0.5 },
+    { "label": "scale_0", "scale": 0 },
+    { "label": "scale_1_restored", "scale": 1 }
+  ]
+}

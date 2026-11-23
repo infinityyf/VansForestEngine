@@ -3,6 +3,7 @@
 #include "VansBaseWindowComponent.h"
 #include "../../EngineAPILayer/Public/EngineDTOs.h"
 #include "../../EngineAPILayer/Public/INavigationEditorAPI.h"
+#include "../../PhysicsCore/VansPhysicsTiming.h"
 #include <cstdint>
 
 #include <cstddef>
@@ -14,12 +15,23 @@ namespace Vans::EditorAPI { class IGAFEditorAPI; }
 
 namespace VansGraphics
 {
+	struct VansEditorDebugViewState;
 	class VansProjectSettingsWindow final : public VansBaseWindowComponent
 	{
 	public:
+		explicit VansProjectSettingsWindow(VansEditorDebugViewState& debugViewState)
+			: m_DebugViewState(debugViewState) {}
 		void ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI) override;
+		// 项目关闭时只丢弃窗口草稿；实际配置及保存仍由领域 API 持有。
+		void ResetProjectDrafts();
 
 	private:
+		VansEditorDebugViewState& m_DebugViewState;
+		std::string m_ProjectRoot;
+		std::array<char, 260> m_DefaultScene{}, m_AssetsRoot{}, m_ArtifactRoot{};
+		std::array<char, 260> m_RenderSettings{}, m_PhysicsSettings{}, m_CollisionLayers{};
+		VansEngine::VansPhysicsTiming m_PhysicsTiming;
+		Vans::EditorAPI::ProjectConfigEditResult m_LastEditResult;
 		void ReloadGAF(Vans::EditorAPI::IGAFEditorAPI& editorAPI, const std::string& projectRoot);
 		void SyncTemplateBuffer();
 		void SelectTemplate(std::size_t index);

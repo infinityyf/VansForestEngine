@@ -53,6 +53,7 @@ public:
 
 	std::uint16_t GetTypeId() const override { return m_TypeId; }
 	std::size_t Size() const override { return m_Data.size(); }
+	std::uint64_t GetStructureRevision() const { return m_StructureRevision; }
 
 	VansComponentHandle Add(
 		VansEntityHandle owner,
@@ -89,6 +90,7 @@ public:
 		m_OwnerDenseIndices[OwnerKey(owner)].push_back(dense);
 		if (!m_Headers.back().stableGuid.empty())
 			m_GuidIndex[m_Headers.back().stableGuid] = handle;
+		++m_StructureRevision;
 		return handle;
 	}
 
@@ -202,11 +204,13 @@ public:
 		m_SlotGenerations[handle.index] = NextRuntimeGeneration(
 			m_SlotGenerations[handle.index]);
 		m_FreeSlots.push_back(handle.index);
+		++m_StructureRevision;
 		return true;
 	}
 
 	void Clear() override
 	{
+		++m_StructureRevision;
 		for (const VansComponentHeader& header : m_Headers)
 		{
 			const std::uint32_t slot = header.self.index;
@@ -295,6 +299,7 @@ private:
 	}
 
 	std::uint16_t m_TypeId = VansInvalidComponentTypeId;
+	std::uint64_t m_StructureRevision = 0;
 	std::vector<T> m_Data;
 	std::vector<VansComponentHeader> m_Headers;
 	std::vector<std::uint32_t> m_SlotGenerations;

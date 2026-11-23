@@ -1,10 +1,13 @@
 #include "VansSceneViewCommands.h"
 #include "../SceneCore/VansSceneEntityFactory.h"
+#include "../SceneCore/VansComponentTypeCatalog.h"
 #include "VansEditorWindow.h"
+#include "VansEditorWidgets.h"
 #include "VansPrefabEditService.h"
 #include "../AuthoringCore/VansAssetDocumentEditService.h"
 #include "VansEditorAssetSaveService.h"
 #include "VansEditorSelectionService.h"
+#include "Windows/VansInspectorWindow.h"
 #include "../SceneCore/VansSceneDocument.h"
 #include "../SceneCore/VansSceneSchema.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
@@ -28,9 +31,30 @@ using Json = nlohmann::ordered_json;
 using PrefabRequest = VansPrefabRequest;
 using PrefabSession = VansEditorPrefabStage;
 Json JsonOf(const Vans::VansSerializedValue& value) { return Vans::EncodeSerializedValueJson<Json>(value); }
+
+std::string DescribeSceneLoadFailure(
+    std::string message, const Vans::EditorAPI::RuntimeSceneLoadResult& result)
+{
+    for (const auto& diagnostic : result.diagnostics)
+    {
+        message += "\n";
+        message += diagnostic.message;
+    }
+    return message;
+}
 }
 
 bool VansEditorWindow::HasPrefabSession() { return m_PrefabSession.HasStage(); }
+bool VansEditorWindow::IsSceneDocumentDirty()
+{
+    const auto* document = GetSceneDocument();
+    if (!document)
+        return false;
+    if (const auto* inspector = Window<VansInspectorWindow>(); inspector && inspector->HasPendingEntityDraft())
+        return true;
+    const auto* stage = m_PrefabSession.Stage();
+    return stage ? document->CurrentStateId() != stage->savedState : document->IsDirty();
+}
 bool VansEditorWindow::HasPendingPrefabRequests() { return m_PrefabSession.HasPendingRequests(); }
 std::string VansEditorWindow::ActiveDocumentToken()
 {
@@ -60,35 +84,51 @@ void VansEditorWindow::QueuePrefabOpen(std::string path)
 bool VansEditorWindow::RefreshActiveScenePreview()
 {
     if (!GetSceneDocument() || !GetEditorAPI()) return false;
+    constexpr const char* previewFailure = "Prefab preview failed";
 	auto* session = m_PrefabSession.Stage();
 	auto& status = m_PrefabSession.Status();
 	auto& runtimeSceneAPI =
 		static_cast<Vans::EditorAPI::IRuntimeSceneEditorAPI&>(*GetEditorAPI());
     Vans::EditorAPI::RuntimeSceneLoadRequest request;
     request.mode = Vans::EditorAPI::RuntimeSceneLoadMode::Editor;
-    request.ensureResourceDependencies = true;
-    request.document.sourcePath = session ? session->asset->sourcePath.string() : GetSceneDocument()->SourcePath().string();
-    auto preview = JsonOf(GetSceneDocument()->SerializedRootSnapshot());
     if (session)
     {
-        // 灯光只属于运行预览，不进入作者文档、Hierarchy 或资产文件。
-        auto light = JsonOf(Vans::VansSceneEntityFactory::BuildEmptyEntity({},
-            Vans::VansAssetGuid::FromStableName(preview.at("sceneGuid"), "prefab-preview-light").ToString()));
-        light["name"] = "Prefab Preview Light";
-        light["components"][0]["data"]["rotation"] = {-0.3535534, 0.3535534, 0.1464466, 0.8535534};
-        light["components"].push_back({{"id", Vans::VansAssetGuid::FromStableName(preview.at("sceneGuid"), "prefab-preview-light-component").ToString()},
-            {"type", "DirectionalLight"}, {"version", 1}, {"enabled", true}, {"data", {{"color", {1.0, 0.98, 0.95}}, {"intensity", 3.0}}}});
-        preview["entities"].push_back(std::move(light));
+        // 灯光仅加入运行预览，资产文档和舞台 Hierarchy 只包含 Prefab 实体。
+        using Value = Vans::VansSerializedValue;
+        auto preview = GetSceneDocument()->SerializedRootSnapshot();
+        const auto sceneGuid = Vans::ReadSerializedStringField(preview, "sceneGuid");
+        auto light = Vans::VansSceneEntityFactory::BuildEmptyEntity({},
+            Vans::VansAssetGuid::FromStableName(sceneGuid, "prefab-preview-light").ToString());
+        Vans::SetSerializedObjectField(light, "name", Value::String("Prefab Preview Light"));
+        auto& components = Vans::FindObjectField(light, "components")->arrayItems;
+        auto* transform = Vans::FindObjectField(components.front(), "data");
+        Vans::SetSerializedObjectField(*transform, "rotation",
+            Value::Array({Value::Float(-0.3535534), Value::Float(-0.3535534),
+                Value::Float(-0.1464466), Value::Float(0.8535534)}));
+        auto lightData = Vans::VansComponentTypeCatalog::CreateDefaultData("DirectionalLight");
+        Vans::SetSerializedObjectField(lightData, "color",
+            Value::Array({Value::Float(1.0), Value::Float(0.98), Value::Float(0.95)}));
+        Vans::SetSerializedObjectField(lightData, "intensity", Value::Float(3.0));
+        components.push_back(Value::Object({
+            {"id", Value::String(Vans::VansAssetGuid::FromStableName(
+                sceneGuid, "prefab-preview-light-component").ToString())},
+            {"type", Value::String("DirectionalLight")},
+            {"version", Value::Int(1)}, {"enabled", Value::Bool(true)},
+            {"data", std::move(lightData)}
+        }));
+        Vans::FindObjectField(preview, "entities")->arrayItems.push_back(std::move(light));
+        request.document = Vans::VansSceneRuntimeSnapshot::FromResolved(std::move(preview), session->asset->sourcePath);
     }
-    request.document.canonicalJson = preview.dump();
-    request.document.authoringStateId = GetSceneDocument()->CurrentStateId();
+    else
+        request.document = GetSceneDocument()->CreateRuntimeSnapshot();
     const auto result = runtimeSceneAPI.LoadRuntimeScene(request);
     if (!result)
     {
-        status = "Prefab preview failed";
-        for (const auto& diagnostic : result.diagnostics) status += ": " + diagnostic.message;
+        status = DescribeSceneLoadFailure(previewFailure, result);
         return false;
     }
+    if (status.rfind(previewFailure, 0) == 0)
+        status.clear();
     DetachEditorViewportCamerasFromSceneTransforms();
     return true;
 }
@@ -129,15 +169,20 @@ void VansEditorWindow::DrawPrefabToolbar()
 	auto* session = m_PrefabSession.Stage();
 	auto& status = m_PrefabSession.Status();
 	auto& toolbarCache = m_PrefabSession.ToolbarCache();
+    const auto sameLineFor = [](const char* label)
+    {
+        VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f);
+    };
     if (session)
     {
-        ImGui::Text("Prefab: %s%s", session->asset->sourcePath.filename().string().c_str(),
-            GetSceneDocument() && GetSceneDocument()->CurrentStateId() != session->savedState ? " *" : "");
-        if (ImGui::Button("Save Prefab")) SavePrefabSession();
-        ImGui::SameLine();
-        if (ImGui::Button("Back to Scene")) m_PrefabSession.Queue({PrefabRequest::Kind::Close});
-        ImGui::SameLine();
-        if (ImGui::Button("Discard")) m_PrefabSession.Queue({PrefabRequest::Kind::Discard});
+        const std::string caption = "Prefab / " + session->asset->sourcePath.stem().u8string() +
+            (IsSceneDocumentDirty() ? " *" : "");
+        VansEditorWidgets::PanelHeader(caption.c_str(), VansEditorIcon::Cube);
+        if (ImGui::Button(u8"保存###Save Prefab")) SavePrefabSession();
+        sameLineFor(u8"返回场景");
+        if (ImGui::Button(u8"返回场景###Back to Scene")) m_PrefabSession.Queue({PrefabRequest::Kind::Close});
+        sameLineFor(u8"放弃修改");
+        if (ImGui::Button(u8"放弃修改###Discard Prefab")) m_PrefabSession.Queue({PrefabRequest::Kind::Discard});
     }
     else if (GetSceneDocument())
     {
@@ -157,17 +202,21 @@ void VansEditorWindow::DrawPrefabToolbar()
             toolbarCache.documentState = GetSceneDocument()->CurrentStateId();
             toolbarCache.selectionRevision = selectionRevision;
             toolbarCache.selectedEntity = selected;
-            toolbarCache.sourceAsset = Vans::VansPrefabEditService::SourceAsset(*GetSceneDocument(), selected);
+            const auto instance = Vans::VansPrefabEditService::InspectInstance(*GetSceneDocument(), selected);
+            toolbarCache.isInstanceRoot = instance.isInstanceRoot;
+            toolbarCache.hasOverrides = instance.hasOverrides;
             toolbarCache.valid = true;
         }
-        if (!toolbarCache.sourceAsset.empty())
+        if (toolbarCache.isInstanceRoot)
         {
-            ImGui::TextUnformatted("Prefab Instance");
-            if (ImGui::Button("Apply Overrides")) m_PrefabSession.Queue({PrefabRequest::Kind::Apply, selected});
-            ImGui::SameLine();
-            if (ImGui::Button("Revert Overrides")) m_PrefabSession.Queue({PrefabRequest::Kind::Revert, selected});
-            ImGui::SameLine();
-            if (ImGui::Button("Unpack")) m_PrefabSession.Queue({PrefabRequest::Kind::Unpack, selected});
+            VansEditorWidgets::PanelHeader(u8"Prefab 实例", VansEditorIcon::Cube);
+            ImGui::BeginDisabled(!toolbarCache.hasOverrides);
+            if (ImGui::Button(u8"应用覆写###Apply Overrides")) m_PrefabSession.Queue({PrefabRequest::Kind::Apply, selected});
+            sameLineFor(u8"还原覆写");
+            if (ImGui::Button(u8"还原覆写###Revert Overrides")) m_PrefabSession.Queue({PrefabRequest::Kind::Revert, selected});
+            ImGui::EndDisabled();
+            sameLineFor(u8"解除实例");
+            if (ImGui::Button(u8"解除实例###Unpack")) m_PrefabSession.Queue({PrefabRequest::Kind::Unpack, selected});
         }
     }
     if (!status.empty()) ImGui::TextWrapped("%s", status.c_str());
@@ -198,9 +247,20 @@ void VansEditorWindow::ProcessPrefabRequests()
                 if (!assetDocument || !Vans::VansPrefabCodec::Decode(assetDocument->sourceDocument.SerializedRootSnapshot(), asset, status)) continue;
                 Vans::VansSceneData data; data.sceneGuid = Vans::VansAssetGuid::New();
                 data.settings = Vans::VansSceneSchema::MakeDefaultSettings();
+                // 舞台使用普通场景设置，保留共享天空与直接光照。
+                using Value = Vans::VansSerializedValue;
+                Vans::SetSerializedObjectField(data.settings, "postProcess", Value::Object({
+                    {"exposure", Value::Object({{"exposureCompensation", Value::Float(4.0)}})},
+                    {"bloom", Value::Object({{"enable", Value::Bool(false)}})}
+                }));
+                Vans::SetSerializedObjectField(data.settings, "globalIllumination", Value::Object({
+                    {"world", Value::Object({{"enabled", Value::Bool(false)}})},
+                    {"regions", Value::Array({})}
+                }));
                 auto stage = Vans::VansSceneSchema::SerializeSceneJson(data);
                 stage["entities"] = JsonOf(asset.entities);
-                auto document = Vans::VansSceneDocument::CreateInMemory(Vans::DecodeSerializedValueJson(stage), Vans::VansPrefabEditService::Lookup(*api), status);
+                auto document = Vans::VansSceneDocument::CreateInMemory(Vans::DecodeSerializedValueJson(stage),
+                    Vans::VansPrefabEditService::Lookup(*api), status, api->GetSceneProjectIdentity());
                 if (!document) continue;
                 auto candidate = std::make_unique<PrefabSession>();
                 candidate->asset = assetDocument; candidate->root = asset.rootEntity;
@@ -224,6 +284,10 @@ void VansEditorWindow::ProcessPrefabRequests()
                     sceneInteractionAPI.RestoreEditorViewportCamera(camera);
                     VANS_LOG_ERROR("[Prefab] Stage open failed: " << status); continue;
                 }
+                // 从主光所在的一侧取景；退出时恢复原场景相机。
+                auto stageCamera = sceneInteractionAPI.CaptureEditorViewportCamera();
+                stageCamera.rotationDegrees = {-15.0f, -45.0f, 0.0f};
+                sceneInteractionAPI.RestoreEditorViewportCamera(stageCamera);
                 Vans::VansEditorSelectionService::Get().SelectEntity(asset.rootEntity, "PrefabStage");
                 Vans::VansSceneViewCommands::RequestFrameSelection();
                 VANS_LOG("[Prefab] Opened isolated stage: " << request.path << " entities=" << asset.entities.arrayItems.size());
@@ -232,21 +296,51 @@ void VansEditorWindow::ProcessPrefabRequests()
             if (request.kind == PrefabRequest::Kind::Close || request.kind == PrefabRequest::Kind::Discard)
             {
                 if (!session) continue;
-                if (request.kind == PrefabRequest::Kind::Close && GetSceneDocument()->CurrentStateId() != session->savedState)
+                if (request.kind == PrefabRequest::Kind::Close && IsSceneDocumentDirty())
                 { status = "Save Prefab or choose Discard before returning to the scene"; continue; }
-                if (session->previousSceneState.Document() &&
-                    !session->previousSceneState.Document()->RefreshPrefabView(status)) continue;
+                if (auto* previousDocument = session->previousSceneState.Document())
+                {
+                    if (!previousDocument->RefreshPrefabView(status))
+                    {
+                        status = "Could not return to scene\n" + status;
+                        VANS_LOG_WARN("[Prefab] " << status);
+                        continue;
+                    }
+                    const auto stageCamera = sceneInteractionAPI.CaptureEditorViewportCamera();
+                    Vans::EditorAPI::RuntimeSceneLoadRequest loadRequest;
+                    loadRequest.document = previousDocument->CreateRuntimeSnapshot();
+                    loadRequest.mode = Vans::EditorAPI::RuntimeSceneLoadMode::Editor;
+                    const auto result = runtimeSceneAPI.LoadRuntimeScene(loadRequest);
+                    if (!result)
+                    {
+                        auto failure = DescribeSceneLoadFailure("Could not return to scene", result);
+                        if (result.finalState == Vans::EditorAPI::RuntimeSceneLoadFinalState::Empty)
+                        {
+                            if (RefreshActiveScenePreview())
+                                sceneInteractionAPI.RestoreEditorViewportCamera(stageCamera);
+                            else
+                                failure += "\n" + status;
+                        }
+                        status = std::move(failure);
+                        VANS_LOG_WARN("[Prefab] " << status);
+                        continue;
+                    }
+                    DetachEditorViewportCamerasFromSceneTransforms();
+                }
+                else
+                {
+                    runtimeSceneAPI.UnloadRuntimeScene();
+                    if (runtimeSceneAPI.IsRuntimeSceneReady() || runtimeSceneAPI.IsRuntimeSceneSwitching())
+                    {
+                        status = "Could not unload Prefab preview";
+                        VANS_LOG_WARN("[Prefab] " << status);
+                        continue;
+                    }
+                }
                 auto selection = session->previousSelection;
                 const auto camera = session->previousCamera;
-                auto previousSceneState = std::move(session->previousSceneState);
-                m_SceneDocumentSession.Restore(std::move(previousSceneState));
+                m_SceneDocumentSession.Restore(std::move(session->previousSceneState));
                 m_PrefabSession.End();
-                session = nullptr;
-                if (GetSceneDocument())
-                {
-                    RefreshActiveScenePreview();
-                }
-                else runtimeSceneAPI.UnloadRuntimeScene();
                 Vans::VansSceneViewCommands::Clear();
                 sceneInteractionAPI.RestoreEditorViewportCamera(camera);
                 Vans::VansEditorSelectionService::Get().Apply(Vans::EditorSelectionOperation::Replace, selection.objects, selection.active, "PrefabStageReturn");

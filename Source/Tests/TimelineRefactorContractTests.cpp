@@ -1,6 +1,7 @@
 #include "TimelineRefactorContractTests.h"
 
 #include "../EngineCore/TimelineCore/VansTimelineCompiler.h"
+#include "../EngineCore/TimelineCore/VansTimelineDependencyBuilder.h"
 #include "../EngineCore/TimelineCore/VansTimelinePayloadSchemaRegistry.h"
 #include "../EngineCore/TimelineCore/VansTimelineSerialization.h"
 #include "../EngineCore/TimelineCore/VansTimelineTrackExtensionRegistry.h"
@@ -25,7 +26,10 @@
 #include "../EngineCore/SceneRuntime/Transform/VansTransformStore.h"
 #include "../EngineCore/EditorCore/Timeline/VansTimelineTrackDescriptorRegistry.h"
 #include "../EngineCore/EditorCore/Timeline/VansTimelineEditService.h"
+#include "../EngineCore/AuthoringCore/VansAssetDocumentRegistry.h"
 #include "../EngineCore/AssetCore/Storage/VansFileStorage.h"
+#include "../EngineCore/AssetCore/Serialization/VansSerializedValueAccess.h"
+#include "../EngineCore/AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../EngineCore/AudioCore/Timeline/VansAudioTimelineIntegration.h"
 #include "../EngineCore/AudioCore/VansAudioManager.h"
 
@@ -34,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -107,6 +112,7 @@ public:
 		{ return State{ context.writer, value }; });
 		value = sample->weight;
 		lastTarget = target.object;
+		lastEditorPreview = context.editorPreview;
 		++applyCount;
 		return { Vans::VansTimelineApplyStatus::Applied, { handle, {}, {}, resource } };
 	}
@@ -142,6 +148,7 @@ public:
 	std::string failTrackId;
 	Vans::VansTimelineResourceId resource;
 	Vans::VansGenerationHandle lastTarget;
+	bool lastEditorPreview = false;
 
 private:
 	Vans::VansTimelineModuleApplierState<State> m_States;
@@ -581,7 +588,7 @@ bool TestTimelinePropertyTransformContract()
 	const auto& compiledSection = compiledTrack.sections.front();
 	Vans::VansTimelineApplyContext context{
 		*compiled.timeline, compiledTrack, &compiledSection, { 0, 1 }, { 0, 1 },
-		Vans::VansTimelineSessionKind::External, { 0, 1 }, {},
+		false, { 0, 1 }, {},
 		Vans::VansTimelineBlendMode::Override, Vans::VansTimelineCompletionMode::RestoreState };
 	Vans::VansResolvedTimelineTarget target;
 	target.entity = entity;
@@ -657,12 +664,399 @@ bool TestTimelineSerializationContract()
 	return true;
 }
 
+namespace
+{
+bool TestTimelineExtensionFieldEditing(Vans::VansTimelineEditService& edit)
+{
+	using Type = Vans::VansTimelineValueType;
+	using Value = Vans::VansSerializedValue;
+	struct Case
+	{
+		std::string_view trackType;
+		const char* identity;
+		const char* typeField;
+		const char* inheritedType;
+		const char* overrideType;
+		const char* newType;
+		Type expectedInherited;
+		Type expectedOverride;
+		Type expectedNew;
+		Vans::VansTimelineValue key;
+	};
+	const Case cases[] = {
+		{ Vans::TimelineNames::AnimatorParameter, "parameterName", "parameterType", "Trigger", "Int", "Vector3",
+			Type::Bool, Type::Int32, Type::Vec3, Vans::VansTimelineVec3{{ 1, 2, 3 }} },
+		{ Vans::TimelineNames::MaterialParameter, "parameterName", "parameterType", "ColorLinear", "Vec2", "Float",
+			Type::ColorLinear, Type::Vec2, Type::Float, 1.5f },
+		{ Vans::TimelineNames::UIState, "screen", "valueType", "String", "Int64", "Bool",
+			Type::String, Type::Int64, Type::Bool, true },
+		{ "Action.Parameter", "variable", "valueType", "Vec3", "Double", "Int32",
+			Type::Vec3, Type::Double, Type::Int32, std::int32_t{42} }
+	};
+	for (const auto& fixture : cases)
+	{
+		const auto type = Vans::VansMakeStableId<Vans::VansTimelineTrackTypeTag>(fixture.trackType);
+		const auto initialFields = Value::Object({
+			{ fixture.identity, Value::String("Track identity") },
+			{ fixture.typeField, Value::String(fixture.inheritedType) }
+		});
+		auto trackFields = initialFields;
+		if (fixture.trackType == Vans::TimelineNames::MaterialParameter)
+			Vans::SetSerializedObjectField(trackFields, "materialSlotId", Value::String("slot"));
+		if (fixture.trackType == "Action.Parameter")
+			Vans::SetSerializedObjectField(trackFields, "actionScope", Value::String("HostQuery"));
+		const auto track = edit.AddTrack(type, fixture.trackType == Vans::TimelineNames::UIState ? "" : "probe-binding",
+			{}, trackFields);
+		if (!ExpectTimeline(track.success, "Could not stage the registered dynamic Timeline track")) return false;
+
+		Vans::VansTimelineSection inherited;
+		inherited.extensionData = Value::Object({ { fixture.identity, Value::String("Section identity") } });
+		const auto first = edit.AddSection(track.objectId, inherited);
+		Vans::VansTimelineSection overridden;
+		overridden.startTick = 1;
+		const auto second = edit.AddSection(track.objectId, overridden);
+		const auto& sections = [&]() -> const std::vector<Vans::VansTimelineSection>&
+		{
+			return edit.Asset().tracks.back().sections;
+		};
+		if (!ExpectTimeline(first && second && sections().size() == 2 &&
+			sections()[0].channels.front().type == fixture.expectedInherited,
+			"Adding a partial override lost the inherited Timeline channel type")) return false;
+
+		const auto override = Value::Object({ { fixture.typeField, Value::String(fixture.overrideType) } });
+		auto updated = trackFields;
+		Vans::SetSerializedObjectField(updated, fixture.typeField, Value::String(fixture.newType));
+		const auto firstChannelId = sections()[0].channels.front().id;
+		const auto secondChannelId = sections()[1].channels.front().id;
+		if (!ExpectTimeline(edit.SetExtensionData(track.objectId, second.objectId, override) &&
+			edit.SetExtensionData(track.objectId, {}, updated) &&
+			sections()[0].channels.front().id == firstChannelId &&
+			sections()[0].channels.front().type == fixture.expectedNew &&
+			sections()[1].channels.front().id == secondChannelId &&
+			sections()[1].channels.front().type == fixture.expectedOverride &&
+			edit.Undo() && sections()[0].channels.front().type == fixture.expectedInherited &&
+			sections()[1].channels.front().type == fixture.expectedOverride &&
+			edit.Redo() && sections()[0].channels.front().type == fixture.expectedNew,
+			"Timeline field edits did not preserve independent section types or undo atomically")) return false;
+
+		if (!ExpectTimeline(edit.SetExtensionData(track.objectId, second.objectId, Value::Object({})) &&
+			!sections()[1].extensionData && sections()[1].channels.front().type == fixture.expectedNew &&
+			edit.AddKey(track.objectId, first.objectId, 0, { {}, 0, fixture.key }),
+			"Restoring the track value did not restore the inherited channel type")) return false;
+		const auto revision = edit.Document()->sourceDocument.CurrentStateId();
+		if (!ExpectTimeline(!edit.SetExtensionData(track.objectId, {}, trackFields) &&
+			!edit.SetExtensionData(track.objectId, first.objectId, override) &&
+			edit.Document()->sourceDocument.CurrentStateId() == revision &&
+			Vans::VansTimelineValuesEqual(sections()[0].channels.front().keys.front().value, fixture.key) &&
+			sections()[1].channels.front().type == fixture.expectedNew,
+			"Rejected type edits changed compatible channels, keys, or history")) return false;
+
+		auto locked = edit.Asset();
+		locked.tracks.back().sections[1].locked = true;
+		if (!ExpectTimeline(edit.ReplaceAsset(std::move(locked)) &&
+			!edit.SetExtensionData(track.objectId, second.objectId, override),
+			"Timeline section field edit bypassed the section lock")) return false;
+	}
+	Vans::VansTimelineCompileOptions options;
+	options.extensions = TimelineCatalog().trackExtensions;
+	if (!ExpectTimeline(static_cast<bool>(Vans::VansTimelineCompiler::Compile(edit.Asset(), options)),
+		"Edited schema-driven Timeline tracks failed to compile")) return false;
+	std::cout << "TIMELINE_DYNAMIC_CHANNEL_PASS tracks=4 inherited=type+override retag=atomic history=undo+redo keyed=protected\n";
+	return true;
+}
+}
+
+bool TestTimelineCatalogAuthoring(Vans::VansTimelineEditService& edit, std::vector<Vans::VansTimelineAsset>* fixtures)
+{
+	using namespace Vans;
+	using Json=nlohmann::ordered_json;
+	const auto saved=edit.Asset();
+	const auto& extensions=edit.TrackExtensions();
+	const auto descriptors=VansTimelineTrackDescriptorRegistry::Build(extensions);
+	Json report=Json::array(); bool passed=true; std::size_t fields=0,channels=0;
+	for(const auto& extension:extensions.All())
+	{
+		Json row={{"type",extension.stableName},{"category",extension.category},
+			{"flags",static_cast<std::uint32_t>(extension.flags)},{"binding",static_cast<int>(extension.binding)},
+			{"asset_kind",extension.sectionAssetKind},
+			{"fields",Json::array()},{"channels",Json::array()},{"outputs",Json::array()}};
+		for(const auto& field:extension.sourceSchema.fields) {
+			row["fields"].push_back({{"name",field.name},{"type",VansTimelineSerialization::ValueTypeName(field.type)},
+				{"required",field.required},{"enum",field.enumValues},
+				{"default",EncodeSerializedValueJson<Json>(VansTimelineEncodeSourceValue(field.defaultValue))}}); ++fields;
+		}
+		for(const auto& channel:extension.sourceSchema.channels) {
+			row["channels"].push_back({{"name",channel.name},{"type",VansTimelineSerialization::ValueTypeName(channel.type)},
+				{"required",channel.required},{"type_field",channel.typeField}}); ++channels;
+		}
+		for(const auto& output:extension.outputs) row["outputs"].push_back({{"name",output.stableName},{"applier_required",output.applierRequired}});
+		const auto run=[&]() -> bool {
+			const auto check=[&](bool condition,const char* stage,const std::string& error={}) {
+				if(!condition) {row["failed_stage"]=stage;row["error"]=error;}
+				return condition;
+			};
+			const auto op=[&](TimelineEditResult result,const char* stage) {return check(result.success,stage,result.message);};
+			const auto* descriptor=VansTimelineTrackDescriptorRegistry::Find(descriptors,extension.typeId);
+			if(!check(descriptor && descriptor->stableName==extension.stableName && descriptor->schema==&extension.sourceSchema,
+				"descriptor_identity")) return false;
+			if(!check(extension.sectionAssetKind.empty() || descriptor->sectionAssetType!=EditorAPI::AssetType::Unknown,
+				"declared_asset_picker")) return false;
+			if(extension.stableName==TimelineNames::MaterialSwitch &&
+				!check(extension.sectionAssetKind=="Material" && descriptor->sectionAssetType==EditorAPI::AssetType::Material,
+					"material_switch_picker")) return false;
+			auto base=MakeProbeAsset(); base.tracks.clear();
+			if(!op(edit.ReplaceAsset(base),"reset_owned_document")) return false;
+			const auto binding=extension.binding==VansTimelineBindingRequirement::None ? "" : "probe-binding";
+			const auto added=extension.stableName==TimelineNames::Property ?
+				edit.AddPropertyTrack("probe-binding","Transform.Position") : edit.AddTrack(extension.typeId,binding);
+			if(!op(added,"add_track_from_catalog")) return false;
+			auto data=edit.Asset().tracks.front().extensionData; bool configured=false;
+			for(const auto& field:extension.sourceSchema.fields)
+				if(field.required && field.type==VansTimelineValueType::String) {
+					const auto* value=VansTimelineFindSourceField(data,field.name);
+					if(value && value->kind==VansSerializedValue::Kind::String && value->stringValue.empty()) {
+						SetSerializedObjectField(data,field.name,VansSerializedValue::String("Catalog_"+field.name)); configured=true;
+					}
+				}
+			if(configured && !op(edit.SetExtensionData(added.objectId,{},std::move(data)),"configure_required_identity")) return false;
+			row["configured_required_strings"]=configured;
+			if(descriptor->supportsSections) {
+				VansTimelineSection section; section.startTick=100; section.durationTicks=descriptor->pointOnly ? 1 : 100;
+				const auto created=edit.AddSection(added.objectId,section);
+				if(!op(created,"add_typed_section")) return false;
+				const auto original=edit.Asset().tracks.front().sections.front();
+				row["created_channels"]=Json::array();
+				for(const auto& channel:original.channels) row["created_channels"].push_back({{"name",channel.name},
+					{"type",VansTimelineSerialization::ValueTypeName(channel.type)}});
+				if(!op(edit.RenameObject(created.objectId,u8"联合验收片段"),"rename_section")) return false;
+				const auto copied=edit.DuplicateSection(added.objectId,created.objectId,200);
+				if(!op(copied,"duplicate_section") || !check(copied.objectId!=created.objectId,"new_section_identity") ||
+					!op(edit.Undo(),"undo_duplicate") || !op(edit.Redo(),"redo_duplicate")) return false;
+				if(!check(edit.Asset().tracks.front().sections.size()==2,"duplicate_topology")) return false;
+				if(!op(edit.Undo(),"remove_duplicate_with_undo") || !op(edit.RemoveObject(created.objectId),"remove_section") ||
+					!op(edit.Undo(),"undo_remove_section")) return false;
+				if(!op(edit.SetTrackLocked(added.objectId,true),"lock_track")) return false;
+				const auto lockState=edit.Document()->sourceDocument.CurrentStateId();
+				if(!check(!edit.AddSection(added.objectId,section) && edit.Document()->sourceDocument.CurrentStateId()==lockState,
+					"locked_add_atomic")) return false;
+				if(!op(edit.Undo(),"undo_track_lock")) return false;
+			}
+			VansTimelineGroup group; group.name=u8"联合验收分组";
+			const auto grouped=edit.AddGroup(group);
+			if(!op(grouped,"add_group") || !op(edit.MoveTrack(added.objectId,grouped.objectId),"move_into_group")) return false;
+			const auto copy=edit.PasteTrack(edit.Asset().tracks.front());
+			if(!op(copy,"paste_track") || !check(copy.objectId!=added.objectId,"new_track_identity") ||
+				!op(edit.Undo(),"undo_paste_track")) return false;
+			VansTimelineAsset decoded; std::string error;
+			if(!check(VansTimelineSerialization::Decode(VansTimelineSerialization::Encode(edit.Asset()),decoded,error),"codec_roundtrip",error)) return false;
+			if(!check(decoded.tracks.size()==1 && decoded.tracks.front().type.typeId==extension.typeId &&
+				decoded.tracks.front().groupId==grouped.objectId,"codec_identity")) return false;
+			row["authored_track"]=VansTimelineSerialization::Encode(decoded)["tracks"][0];
+			if(!extension.sectionAssetKind.empty()) {
+				auto dependencyFixture=decoded;
+				dependencyFixture.tracks.front().sections.front().assetGuid="catalog-section-dependency";
+				VansTimelineDiagnostics diagnostics;
+				const auto dependencies=VansTimelineDependencyBuilder::CollectDirect(dependencyFixture,extensions,diagnostics);
+				if(!check(diagnostics.empty() && std::any_of(dependencies.begin(),dependencies.end(),[&](const auto& dependency) {
+					return dependency.guid=="catalog-section-dependency" && dependency.stableType==extension.sectionAssetKind;
+				}),"section_asset_dependency")) return false;
+				row["asset_picker_and_dependency"]=true;
+			}
+			if(fixtures) fixtures->push_back(decoded);
+			row["status"]="AUTHORING_STRUCTURE_PASS_RUNTIME_BUSINESS_SEPARATE";
+			return true;
+		};
+		if(!run()) {row["status"]="FAILED";passed=false;}
+		report.push_back(std::move(row));
+	}
+	const auto restored=edit.ReplaceAsset(saved);
+	std::cout<<"TIMELINE_CATALOG_AUTHORING "<<report.dump()<<"\n";
+	std::cout<<"TIMELINE_CATALOG_AUTHORING_SUMMARY tracks="<<report.size()<<" fields="<<fields<<" channels="<<channels
+		<<" result="<<(passed && restored ? "PASS" : "FAIL")<<" scope=authoring_structure_not_runtime_business\n";
+	return passed && restored;
+}
+
+static bool TestTimelineSourcePhaseEditing(Vans::VansTimelineEditService& edit)
+{
+	using namespace Vans;
+	const auto saved = edit.Asset();
+	for (bool lockTrack : {false,true})
+	{
+		auto locked = MakeProbeAsset();
+		locked.tracks.front().locked = lockTrack;
+		locked.tracks.front().sections.front().locked = !lockTrack;
+		if (!ExpectTimeline(edit.ReplaceAsset(locked).success,"Locked Timeline fixture could not load")) return false;
+		const auto state=edit.Document()->sourceDocument.CurrentStateId();
+		const auto root=VansTimelineSerialization::Encode(edit.Asset());
+		const std::unordered_set<VansTimelineId> keys{"probe-key"}, sections{"probe-section"};
+		if (!ExpectTimeline(!edit.AddKey("probe-track","probe-section",0,{{},10,VansTimelineVec3{{1,2,3}}}) &&
+			!edit.MoveKey("probe-track","probe-section",0,"probe-key",100) &&
+			!edit.SetKeyValue("probe-track","probe-section",0,"probe-key",VansTimelineVec3{{3,2,1}}) &&
+			!edit.ReplaceChannelKeys("probe-track","probe-section",0,{}) &&
+			!edit.MoveKeysBy(keys,10) && !edit.DuplicateKeys(keys,10) &&
+			!edit.MoveSection("probe-track","probe-section",1) && !edit.MoveSectionsBy(sections,1) &&
+			!edit.SplitSection("probe-track","probe-section",400) && !edit.ScaleSection("probe-track","probe-section",800) &&
+			!edit.RenameObject("probe-section","Changed") && !edit.RemoveObject("probe-key") &&
+			!edit.RemoveObject("probe-channel") && !edit.RemoveObject("probe-section") &&
+			edit.Document()->sourceDocument.CurrentStateId()==state && VansTimelineSerialization::Encode(edit.Asset())==root,
+			"Timeline lock was bypassed by a direct key/section command or changed history")) return false;
+		if(lockTrack && !ExpectTimeline(!edit.AddSection("probe-track",{}) && !edit.MoveTrack("probe-track",{},{}),
+			"Locked Timeline track accepted a structural command")) return false;
+	}
+	auto mixed=MakeProbeAsset(); auto second=mixed.tracks.front().sections.front();
+	second.id="locked-section"; second.channels.front().id="locked-channel";
+	second.channels.front().keys.front().id="locked-key"; second.locked=true;
+	mixed.tracks.front().sections.push_back(second);
+	if(!ExpectTimeline(edit.ReplaceAsset(mixed).success,"Mixed lock fixture could not load")) return false;
+	const auto mixedState=edit.Document()->sourceDocument.CurrentStateId();
+	const auto mixedRoot=VansTimelineSerialization::Encode(edit.Asset());
+	if(!ExpectTimeline(!edit.MoveKeysBy({"probe-key","locked-key"},10) &&
+		!edit.DuplicateKeys({"probe-key","locked-key"},10) &&
+		!edit.MoveSectionsBy({"probe-section","locked-section"},10) &&
+		edit.Document()->sourceDocument.CurrentStateId()==mixedState && VansTimelineSerialization::Encode(edit.Asset())==mixedRoot,
+		"Mixed locked selection partially changed unlocked Timeline objects")) return false;
+	for (double invalid : {-1.0,std::numeric_limits<double>::infinity(),std::numeric_limits<double>::quiet_NaN(),
+		static_cast<double>(std::numeric_limits<VansTimelineTick>::max())})
+	{
+		auto bad=MakeProbeAsset(); bad.tracks.front().sections.front().sourceOffsetTicks=invalid;
+		if(!ExpectTimeline(!edit.ReplaceAsset(bad) && edit.Document()->sourceDocument.CurrentStateId()==mixedState,
+			"Invalid source offset was published to authoring history")) return false;
+	}
+	std::cout<<"TIMELINE_LOCK_COMMAND_PASS scopes=track+section mixed=atomic source_phase_invalid=4 history=unchanged\n";
+	std::size_t cases = 0, samples = 0;
+	const auto map = [](const auto& section, VansTimelineTick tick)
+	{
+		return VansTimelineSectionTimeMapper::Map(tick, section.startTick, section.durationTicks,
+			section.sourceInTick, section.sourceOutTick, section.playRate, section.reverse,
+			section.loopMode, section.loopCount, section.sourceOffsetTicks);
+	};
+	for (double rate : { .1, .3, .5, 1.0, 1.3, 1.95, 2.7, 5.0 })
+	for (bool reverse : { false, true })
+	for (auto loop : { VansTimelineLoopMode::None, VansTimelineLoopMode::Loop, VansTimelineLoopMode::PingPong })
+	for (double phase : { 0.0, .25, 111.3 })
+	for (bool implicitSpan : { false, true })
+	{
+		auto asset = MakeProbeAsset();
+		auto& source = asset.tracks.front().sections.front();
+		source.startTick = 17; source.durationTicks = loop == VansTimelineLoopMode::None ? 180 : 223;
+		source.sourceInTick = 13; source.sourceOutTick = implicitSpan ? -1 : (loop == VansTimelineLoopMode::None ? 1013 : 126);
+		source.sourceOffsetTicks = phase; source.playRate = rate; source.reverse = reverse;
+		source.loopMode = loop; source.loopCount = 32; source.ranges.clear();
+		source.channels.front().keys.front().interpolation = VansTimelineInterpolation::Linear;
+		source.channels.front().keys.push_back({ "phase-tail", 1900, VansTimelineVec3{{9,5,2}}, VansTimelineInterpolation::Linear });
+		const auto cut = source.startTick + 23;
+		if (!map(source, cut).active) continue;
+		if (!ExpectTimeline(edit.ReplaceAsset(asset).success, "Source-phase matrix could not stage its source curve")) return false;
+		const auto split = edit.SplitSection("probe-track", "probe-section", cut);
+		if (!ExpectTimeline(split.success, split.message.c_str())) return false;
+		const auto halves = edit.Asset().tracks.front().sections;
+		if (!ExpectTimeline(halves.size() == 2 && halves.front().sourceInTick == source.sourceInTick &&
+			halves.back().sourceInTick == source.sourceInTick && halves.back().channels.front().keys.size() == 2,
+			"Mapped split changed the source window or truncated interpolation neighbours")) return false;
+		for (VansTimelineTick local = 0; local < source.durationTicks; ++local)
+		{
+			const auto tick = source.startTick + local;
+			const auto before = map(source, tick), after = map(local < 23 ? halves.front() : halves.back(), tick);
+			if (before.active != after.active || (before.active &&
+				(before.localTick != after.localTick || before.loopIndex != after.loopIndex || before.reversed != after.reversed)))
+			{
+				std::cerr << "TIMELINE_PHASE_MISMATCH rate=" << rate << " reverse=" << reverse << " loop=" << int(loop)
+					<< " phase=" << phase << " implicit=" << implicitSpan << " local=" << local
+					<< " before=" << before.localTick << " after=" << after.localTick << '\n';
+				return false;
+			}
+			if (before.active)
+			{
+				const auto a = VansTimelineEvaluator::SampleChannel(source.channels.front(), before.localTick);
+				const auto b = VansTimelineEvaluator::SampleChannel(halves.back().channels.front(), after.localTick);
+				if (!ExpectTimeline(a && b && VansTimelineValuesEqual(*a, *b), "Mapped split changed its sampled curve value")) return false;
+			}
+			++samples;
+		}
+		VansTimelineAsset decoded; std::string error;
+		if (!ExpectTimeline(VansTimelineSerialization::Decode(VansTimelineSerialization::Encode(edit.Asset()), decoded, error), error.c_str())) return false;
+		VansTimelineCompileOptions options; options.extensions = TimelineCatalog().trackExtensions;
+		const auto compiled = VansTimelineCompiler::Compile(decoded, options);
+		if (!ExpectTimeline(compiled && compiled.timeline->Tracks(VansTimelineEvaluationPhase::PostScript).front().sections.back().sourceOffsetTicks == halves.back().sourceOffsetTicks,
+			"Source phase was lost by serialization or compilation")) return false;
+		if (!ExpectTimeline(edit.Undo() && edit.Asset().tracks.front().sections.size() == 1 &&
+			edit.Redo() && edit.Asset().tracks.front().sections.size() == 2,
+			"Mapped split was not one Undo/Redo transaction")) return false;
+		const auto repeatTick = cut + 11;
+		const auto repeatedActive = map(source, repeatTick).active;
+		const auto repeatedState = edit.Document()->sourceDocument.CurrentStateId();
+		const auto secondCut = edit.SplitSection("probe-track", split.objectId, repeatTick);
+		if (!ExpectTimeline(secondCut.success == repeatedActive && (repeatedActive ||
+			edit.Document()->sourceDocument.CurrentStateId() == repeatedState),
+			"Repeated split did not respect the active source interval atomically")) return false;
+		if (repeatedActive)
+		{
+			const auto third = edit.Asset().tracks.front().sections.back();
+			for (auto tick = repeatTick; tick < source.startTick + source.durationTicks; ++tick)
+			{
+				const auto a = map(source, tick), b = map(third, tick);
+				if (!ExpectTimeline(a.active == b.active && (!a.active || (a.localTick == b.localTick && a.reversed == b.reversed)),
+					"Repeated split changed its source-clock phase")) return false;
+			}
+		}
+		if (!ExpectTimeline(static_cast<bool>(edit.ReplaceAsset(asset)), "Mapped scale fixture could not reload")) return false;
+		const auto resplit = edit.SplitSection("probe-track", "probe-section", cut);
+		if (!ExpectTimeline(resplit && edit.ScaleSection("probe-track", resplit.objectId, halves.back().durationTicks * 2),
+			"A phase-shifted section could not scale")) return false;
+		const auto scaled = edit.Asset().tracks.front().sections.back();
+		for (VansTimelineTick local = 0; local < halves.back().durationTicks; ++local)
+		{
+			const auto a = map(halves.back(), cut + local), b = map(scaled, cut + local * 2);
+			if (!ExpectTimeline(a.active == b.active && (!a.active || (a.localTick == b.localTick && a.reversed == b.reversed)),
+				"Scaling a split section changed its source start or samples")) return false;
+		}
+		if (!ExpectTimeline(edit.ReplaceAsset(asset) && edit.TrimSection("probe-track", "probe-section", source.startTick + 7, source.durationTicks - 7),
+			"Mapped trim rejected a valid source offset")) return false;
+		const auto trimmed = edit.Asset().tracks.front().sections.front();
+		for (auto tick = trimmed.startTick; tick < trimmed.startTick + trimmed.durationTicks; ++tick)
+		{
+			const auto a = map(source, tick), b = map(trimmed, tick);
+			if (!ExpectTimeline(a.active == b.active && (!a.active || (a.localTick == b.localTick && a.reversed == b.reversed)),
+				"Trim changed the retained source samples")) return false;
+		}
+		++cases;
+	}
+	auto originAsset=MakeProbeAsset(); originAsset.tracks.front().sections.front().playRate=.1;
+	if(!ExpectTimeline(edit.ReplaceAsset(originAsset).success,"Trim-back origin fixture could not load")) return false;
+	const auto originFirst=edit.SplitSection("probe-track","probe-section",1);
+	const auto originSecond=originFirst ? edit.SplitSection("probe-track",originFirst.objectId,6) : TimelineEditResult{};
+	if(!ExpectTimeline(originSecond && edit.TrimSection("probe-track",originSecond.objectId,0,1000),
+		"Decimal split roundoff prevented restoring the original source start")) return false;
+	const auto originSections=edit.Asset().tracks.front().sections;
+	const auto restored=std::find_if(originSections.begin(),originSections.end(),[&](const auto& section){return section.id==originSecond.objectId;});
+	if(!ExpectTimeline(restored!=originSections.end() && restored->sourceOffsetTicks==0.0 && !std::signbit(restored->sourceOffsetTicks),
+		"Restored source origin did not retain canonical positive zero")) return false;
+	for(VansTimelineTick tick=0;tick<1000;++tick)
+		if(!ExpectTimeline(map(*restored,tick).localTick==map(originAsset.tracks.front().sections.front(),tick).localTick,
+			"Trimming a repeated split back to its origin changed the source clock")) return false;
+	if (!ExpectTimeline(edit.ReplaceAsset(saved).success, "Source-phase matrix did not restore the caller document")) return false;
+	std::cout << "TIMELINE_SOURCE_PHASE_PASS cases=" << cases << " samples=" << samples
+		<< " rates=8 reverse=2 modes=3 offsets=3 spans=explicit+implicit history=atomic codec=compiled repeated_split=1 scale_after_split=1 trim=preserved trim_back_origin=1000\n";
+	return true;
+}
+
 bool TestTimelineEditorInteractionContract()
 {
+	auto& registry = Vans::VansAssetDocumentRegistry::Get();
+	struct CloseDocuments { ~CloseDocuments() { Vans::VansAssetDocumentRegistry::Get().Clear(); } } cleanup;
+	const auto path = std::filesystem::temp_directory_path() / "TimelineEditorInteraction.vtimeline";
+	auto asset = MakeProbeAsset();
+	Vans::VansTimelineRange range;
+	range.id = "probe-range";
+	range.startTick = 200;
+	range.endTick = 450;
+	asset.tracks.front().sections.front().ranges.push_back(range);
+	std::string error;
+	const auto document = registry.CreateInMemory(path, Vans::VansTimelineSerialization::EncodeSerialized(asset),
+		Vans::VansSerializedValue::Object({}), false, error);
 	Vans::VansTimelineEditService edit;
-	Vans::VansTimelineAsset asset = MakeProbeAsset();
-	if (!ExpectTimeline(static_cast<bool>(edit.BeginInteraction()), "Timeline editor interaction did not begin")) return false;
-	if (!ExpectTimeline(static_cast<bool>(edit.ReplaceAsset(asset)), "Timeline editor could not install its working asset")) return false;
+	if (!ExpectTimeline(document && edit.Open(path) && edit.BeginInteraction(),
+		"Timeline editor interaction could not begin on an open document")) return false;
 	if (!ExpectTimeline(static_cast<bool>(edit.MoveSection("probe-track", "probe-section", 100)),
 		"Timeline editor section move was rejected")) return false;
 	if (!ExpectTimeline(static_cast<bool>(edit.TrimSection("probe-track", "probe-section", 100, 800)),
@@ -685,7 +1079,253 @@ bool TestTimelineEditorInteractionContract()
 	if (!ExpectTimeline(moved != section.channels.front().keys.end() && moved->tick == 120,
 		"Timeline editor key move did not update the requested key")) return false;
 	if (!ExpectTimeline(static_cast<bool>(edit.CancelInteraction()), "Timeline editor interaction did not cancel cleanly")) return false;
-	return ExpectTimeline(!edit.IsInteracting(), "Timeline editor interaction remained active after cancel");
+	if (!ExpectTimeline(!edit.IsInteracting(), "Timeline editor interaction remained active after cancel")) return false;
+
+	const auto copiedSection = edit.Asset().tracks.front().sections.front();
+	const auto pasted = edit.PasteSection("probe-track", copiedSection, asset.durationTicks);
+	if (!ExpectTimeline(pasted.success, pasted.message.c_str())) return false;
+	const auto& sections = edit.Asset().tracks.front().sections;
+	const auto copy = std::find_if(sections.begin(), sections.end(),
+		[&](const auto& item) { return item.id == pasted.objectId; });
+	if (!ExpectTimeline(copy != sections.end() &&
+		copy->startTick == asset.durationTicks - copiedSection.durationTicks &&
+		copy->ranges.front().id != range.id && copy->ranges.front().endTick == range.endTick &&
+		copy->channels.front().id != copiedSection.channels.front().id &&
+		copy->channels.front().keys.front().id != copiedSection.channels.front().keys.front().id,
+		"Timeline paste did not preserve values and allocate nested identities")) return false;
+	if (!ExpectTimeline(edit.Undo().success && edit.Asset().tracks.front().sections.size() == 1,
+		"Timeline paste did not undo in one command")) return false;
+
+	auto rippleAsset = edit.Asset();
+	auto& clips = rippleAsset.tracks.front().sections;
+	clips.front().durationTicks = 500;
+	const auto initialPayload = clips.front().channels.front().keys.front().value;
+	auto following = clips.front();
+	following.id = "ripple-next";
+	following.startTick = 600;
+	following.durationTicks = 200;
+	following.channels.front().id = "ripple-next-channel";
+	following.channels.front().keys.front().id = "ripple-next-key";
+	following.ranges.clear();
+	clips.push_back(following);
+	if (!ExpectTimeline(edit.ReplaceAsset(std::move(rippleAsset)).success,
+		"Timeline ripple fixture could not be staged")) return false;
+	if (!ExpectTimeline(edit.RippleMoveSection("probe-track", "probe-section", 100).success &&
+		edit.Asset().tracks.front().sections.back().startTick == 700,
+		"Timeline ripple move did not move the following section")) return false;
+	if (!ExpectTimeline(edit.RippleTrimSection("probe-track", "probe-section", 100, 450).success &&
+		edit.Asset().tracks.front().sections.back().startTick == 650 &&
+		edit.Asset().tracks.front().sections.front().ranges.front().id == range.id &&
+		Vans::VansTimelineValuesEqual(
+			edit.Asset().tracks.front().sections.front().channels.front().keys.front().value, initialPayload),
+		"Timeline ripple trim did not preserve nested data and move the following section")) return false;
+	const auto validRippleRevision = document->sourceDocument.CurrentStateId();
+	if (!ExpectTimeline(!edit.RippleTrimSection("probe-track", "probe-section", 100, 400) &&
+		document->sourceDocument.CurrentStateId() == validRippleRevision &&
+		edit.Asset().tracks.front().sections.back().startTick == 650,
+		"An invalid ripple trim changed the following sections or the history")) return false;
+	auto lockedRipple = edit.Asset();
+	lockedRipple.tracks.front().sections.back().locked = true;
+	if (!ExpectTimeline(edit.ReplaceAsset(std::move(lockedRipple)).success &&
+		!edit.RippleMoveSection("probe-track", "probe-section", 200) &&
+		edit.Asset().tracks.front().sections.front().startTick == 100,
+		"Ripple move bypassed the lock on a following section")) return false;
+	if (!ExpectTimeline(edit.Undo().success && edit.Undo().success &&
+		edit.Asset().tracks.front().sections.back().startTick == 700 &&
+		edit.Redo().success && edit.Asset().tracks.front().sections.back().startTick == 650,
+		"Ripple trim did not preserve atomic Undo/Redo")) return false;
+	if (!ExpectTimeline(edit.SlipSection("probe-track", "probe-section", 25).success &&
+		edit.Asset().tracks.front().sections.front().sourceInTick == 25 &&
+		edit.Asset().tracks.front().sections.front().sourceOutTick == 1025 &&
+		edit.Asset().tracks.front().sections.front().startTick == 100 &&
+		edit.Asset().tracks.front().sections.back().startTick == 650,
+		"Timeline source slip changed the timeline placement or the source interval size")) return false;
+	if (!ExpectTimeline(!edit.SlipSection("probe-track", "probe-section", std::numeric_limits<Vans::VansTimelineTick>::max()),
+		"Timeline source slip accepted an overflowing source interval")) return false;
+
+	auto splitAsset = asset;
+	auto& splitSource = splitAsset.tracks.front().sections.front();
+	splitSource.channels.front().keys.push_back({ "probe-tail-key", 900,
+		Vans::VansTimelineVec3{{ 9.0, 5.0, 2.0 }}, Vans::VansTimelineInterpolation::Linear });
+	splitSource.channels.front().keys.front().interpolation = Vans::VansTimelineInterpolation::Auto;
+	splitSource.easeInTicks = 100;
+	splitSource.easeOutTicks = 100;
+	if (!ExpectTimeline(edit.ReplaceAsset(splitAsset).success,
+		"Timeline split fixture could not be staged")) return false;
+	const auto splitRevision = document->sourceDocument.CurrentStateId();
+	if (!ExpectTimeline(!edit.SplitSection("probe-track", "probe-section", 50) &&
+		document->sourceDocument.CurrentStateId() == splitRevision,
+		"Timeline split accepted a position inside a fade")) return false;
+	const auto split = edit.SplitSection("probe-track", "probe-section", 400);
+	const auto& halves = edit.Asset().tracks.front().sections;
+	if (!ExpectTimeline(split.success && halves.size() == 2 &&
+		halves.front().id == splitSource.id && halves.back().id == split.objectId &&
+		halves.front().ranges.front().endTick == 400 && halves.back().ranges.front().endTick == 50 &&
+		halves.front().ranges.front().id != halves.back().ranges.front().id &&
+		halves.front().channels.front().keys.back().id == "probe-tail-key" &&
+		halves.back().channels.front().keys.back().id != "probe-tail-key",
+		"Timeline split lost nested values or reused right-side identities")) return false;
+	const auto sampleAt = [](const Vans::VansTimelineSection& section, Vans::VansTimelineTick tick)
+	{
+		const auto sampled = Vans::VansTimelineSectionTimeMapper::Map(tick,
+			section.startTick, section.durationTicks, section.sourceInTick, section.sourceOutTick,
+			section.playRate, section.reverse, section.loopMode, section.loopCount, section.sourceOffsetTicks);
+		return sampled.active ? Vans::VansTimelineEvaluator::SampleChannel(section.channels.front(), sampled.localTick)
+			: std::nullopt;
+	};
+	for (Vans::VansTimelineTick tick = 0; tick < splitSource.durationTicks; ++tick)
+	{
+		const auto originalValue = sampleAt(splitSource, tick);
+		const auto splitValue = sampleAt(tick < 400 ? halves.front() : halves.back(), tick);
+		if (!ExpectTimeline(originalValue && splitValue && Vans::VansTimelineValuesEqual(*originalValue, *splitValue),
+			"Timeline split changed the source sample")) return false;
+	}
+	if (!ExpectTimeline(edit.Undo().success && edit.Asset().tracks.front().sections.size() == 1 &&
+		edit.Redo().success && edit.Asset().tracks.front().sections.size() == 2,
+		"Timeline split did not preserve atomic Undo and Redo")) return false;
+	std::cout << "TIMELINE_SPLIT_SOURCE_PASS samples=1000 ranges=clipped ids=stable+new history=undo+redo\n";
+
+	auto retimeAsset = asset;
+	auto& retimeSource = retimeAsset.tracks.front().sections.front();
+	retimeSource.durationTicks = 400;
+	retimeSource.sourceInTick = 100;
+	retimeSource.sourceOutTick = 500;
+	retimeSource.easeInTicks = 20;
+	retimeSource.easeOutTicks = 30;
+	retimeSource.ranges.front().endTick = 350;
+	retimeSource.channels.front().keys.front().tick = 100;
+	retimeSource.channels.front().keys.front().interpolation = Vans::VansTimelineInterpolation::Linear;
+	retimeSource.channels.front().keys.push_back({ "probe-retime-tail", 499,
+		Vans::VansTimelineVec3{{ 9.0, 5.0, 2.0 }}, Vans::VansTimelineInterpolation::Linear });
+	const auto& retimed = [&]() -> const Vans::VansTimelineSection&
+	{
+		return edit.Asset().tracks.front().sections.front();
+	};
+	if (!ExpectTimeline(edit.ReplaceAsset(retimeAsset) && edit.BeginInteraction() &&
+		edit.ScaleSection("probe-track", "probe-section", 600) &&
+		edit.ScaleSection("probe-track", "probe-section", 800) && edit.CommitInteraction() &&
+		retimed().durationTicks == 800 && retimed().playRate == 0.5 &&
+		retimed().sourceInTick == 100 && retimed().sourceOutTick == 500 &&
+		retimed().easeInTicks == 40 && retimed().easeOutTicks == 60 &&
+		retimed().ranges.front().startTick == 400 && retimed().ranges.front().endTick == 700 &&
+		retimed().channels.front().keys.front().tick == 100 &&
+		retimed().channels.front().keys.back().id == "probe-retime-tail" &&
+		retimed().channels.front().keys.back().tick == 499,
+		"Timeline scale compounded the interaction or changed stored source keys")) return false;
+	for (Vans::VansTimelineTick tick = 0; tick < 400; ++tick)
+	{
+		const auto originalValue = sampleAt(retimeSource, tick);
+		const auto scaledValue = sampleAt(retimed(), 2 * tick);
+		if (!ExpectTimeline(originalValue && scaledValue && Vans::VansTimelineValuesEqual(*originalValue, *scaledValue),
+			"Timeline scale changed a source sample")) return false;
+	}
+	if (!ExpectTimeline(edit.Undo() && retimed().durationTicks == 400 && edit.Redo() &&
+		retimed().durationTicks == 800, "Timeline scale did not preserve atomic Undo and Redo")) return false;
+
+	retimeSource.durationTicks = 300;
+	retimeSource.sourceOutTick = 250;
+	retimeSource.playRate = 0.5;
+	retimeSource.loopMode = Vans::VansTimelineLoopMode::PingPong;
+	retimeSource.ranges.front().endTick = 250;
+	retimeSource.channels.front().keys.back().tick = 249;
+	const auto mapAt = [&](Vans::VansTimelineTick tick)
+	{
+		const auto& section = retimed();
+		return Vans::VansTimelineSectionTimeMapper::Map(tick, section.startTick, section.durationTicks,
+			section.sourceInTick, section.sourceOutTick, section.playRate, section.reverse,
+			section.loopMode, section.loopCount, section.sourceOffsetTicks);
+	};
+	if (!ExpectTimeline(edit.ReplaceAsset(retimeAsset) &&
+		!edit.LoopExtendSection("probe-track", "probe-section", 299) &&
+		edit.LoopExtendSection("probe-track", "probe-section", 750) &&
+		retimed().loopMode == Vans::VansTimelineLoopMode::PingPong && retimed().loopCount == 3 &&
+		mapAt(299).localTick == 249 && mapAt(300).reversed && mapAt(300).localTick == 249 &&
+		mapAt(599).localTick == 100 && !mapAt(600).reversed && mapAt(600).localTick == 100 &&
+		mapAt(749).active && mapAt(749).localTick == 174 && !mapAt(750).active &&
+		edit.Undo() && retimed().loopCount == 1 && edit.Redo() && retimed().loopCount == 3,
+		"Timeline loop extension changed the source interval, direction, or undo history")) return false;
+
+	retimeSource.sourceOutTick = 0;
+	retimeSource.loopMode = Vans::VansTimelineLoopMode::None;
+	retimeSource.playRate = 1.0;
+	if (!ExpectTimeline(edit.ReplaceAsset(retimeAsset) &&
+		edit.LoopExtendSection("probe-track", "probe-section", 601) &&
+		retimed().sourceOutTick == 400 && retimed().loopCount == 3 &&
+		mapAt(299).localTick == 399 && mapAt(300).localTick == 100 && mapAt(600).localTick == 100,
+		"Timeline loop extension grew an implicit source span instead of looping it")) return false;
+	if (!ExpectTimeline(edit.SetTrackLocked("probe-track", true) &&
+		!edit.ScaleSection("probe-track", "probe-section", 400) &&
+		!edit.LoopExtendSection("probe-track", "probe-section", 700),
+		"Timeline retiming bypassed the track lock")) return false;
+	const auto overflowLoop = Vans::VansTimelineSectionTimeMapper::Map(4294967296ll, 0, 4294967297ll,
+		0, 1, 1.0, false, Vans::VansTimelineLoopMode::Loop, 1, 0.0);
+	if (!ExpectTimeline(!overflowLoop.active, "Timeline mapper narrowed an overflowing loop index")) return false;
+	std::cout << "TIMELINE_RETIME_SOURCE_PASS samples=400 scale=interaction loops=source-span+pingpong history=undo+redo\n";
+
+	if (!ExpectTimeline(edit.ReplaceAsset(asset).success, "Timeline clipboard fixture could not be restored")) return false;
+
+	if (!ExpectTimeline(edit.SetTrackLocked("probe-track", true).success,
+		"Timeline clipboard test could not lock the destination")) return false;
+	const auto state = document->sourceDocument.CurrentStateId();
+	if (!ExpectTimeline(!edit.PasteSection("probe-track", copiedSection, 0) &&
+		document->sourceDocument.CurrentStateId() == state,
+		"Timeline paste touched a locked destination")) return false;
+	const auto pastedTrack = edit.PasteTrack(edit.Asset().tracks.front());
+	if (!ExpectTimeline(pastedTrack.success && edit.Asset().tracks.size() == 2 &&
+		edit.Asset().tracks.back().id == pastedTrack.objectId &&
+		edit.Asset().tracks.back().sections.front().ranges.front().id != range.id,
+		"Timeline track copy lost the nested range or reused its identity")) return false;
+	if (!ExpectTimeline(edit.Undo().success && edit.Asset().tracks.size() == 1,
+		"Timeline track paste did not undo in one command")) return false;
+
+	Vans::VansTimelineBinding cameraBinding;
+	cameraBinding.kind = Vans::VansTimelineBindingKind::SceneComponent;
+	cameraBinding.targetGuid = "probe-entity";
+	cameraBinding.componentGuid = "probe-camera";
+	cameraBinding.componentType = "camera";
+	const auto camera = edit.AddBinding(cameraBinding);
+	const auto catalog = TimelineCatalog();
+	if (!ExpectTimeline(camera && catalog && edit.Asset().bindings.size() == 2,
+		"Timeline property test could not stage a camera component binding")) return false;
+	const auto suggested = edit.PropertyAccessorsForBinding(edit.Asset().bindings.back());
+	const auto beforeInvalid = document->sourceDocument.CurrentStateId();
+	if (!ExpectTimeline(suggested.size() == 3 &&
+		!edit.AddPropertyTrack(camera.objectId, "Transform.Position") &&
+		!edit.AddPropertyTrack(camera.objectId, "Unknown.Property") &&
+		document->sourceDocument.CurrentStateId() == beforeInvalid,
+		"Timeline property picker included or created an incompatible accessor")) return false;
+	for (const auto& accessor : catalog.propertyAccess->Descriptors())
+	{
+		const auto track = edit.AddPropertyTrack("probe-binding", accessor.stableName);
+		const auto property = track ? edit.AddSection(track.objectId, {}) : Vans::TimelineEditResult{};
+		const auto& created = edit.Asset().tracks.back();
+		if (!ExpectTimeline(track && property && created.id == track.objectId &&
+			created.sections.front().channels.size() == 1 &&
+			created.sections.front().channels.front().type == accessor.valueType,
+			"Timeline could not create a typed section from a registered property accessor")) return false;
+	}
+	const auto retargeted = edit.AddPropertyTrack("probe-binding", "Camera.FieldOfView");
+	const auto propertySection = retargeted ? edit.AddSection(retargeted.objectId, {}) : Vans::TimelineEditResult{};
+	if (!ExpectTimeline(retargeted && propertySection &&
+		edit.SetPropertyTrackAccessor(retargeted.objectId, "Transform.Rotation") &&
+		edit.Asset().tracks.back().sections.front().channels.front().type == Vans::VansTimelineValueType::Quaternion &&
+		edit.Undo() &&
+		edit.Asset().tracks.back().sections.front().channels.front().type == Vans::VansTimelineValueType::Float &&
+		edit.AddKey(retargeted.objectId, propertySection.objectId, 0, { "property-value", 0, 55.0f }) &&
+		edit.SetPropertyTrackAccessor(retargeted.objectId, "Camera.NearClip") &&
+		edit.Asset().tracks.back().sections.front().channels.front().keys.front().id == "property-value",
+		"Timeline property retarget did not keep channel types, keys, or history consistent")) return false;
+	const auto keyedState = document->sourceDocument.CurrentStateId();
+	if (!ExpectTimeline(!edit.SetPropertyTrackAccessor(retargeted.objectId, "Transform.Position") &&
+		document->sourceDocument.CurrentStateId() == keyedState,
+		"Timeline property retarget replaced a channel with incompatible keys")) return false;
+	Vans::VansTimelineCompileOptions propertyOptions;
+	propertyOptions.extensions = catalog.trackExtensions;
+	if (!ExpectTimeline(static_cast<bool>(Vans::VansTimelineCompiler::Compile(edit.Asset(), propertyOptions)),
+		"Registry-authored Timeline property tracks did not compile")) return false;
+	std::cout << "TIMELINE_PROPERTY_AUTHORING_PASS accessors=" << catalog.propertyAccess->Descriptors().size()
+		<< " camera_only=" << suggested.size() << " keyed_values=preserved incompatible=rejected\n";
+	return TestTimelineExtensionFieldEditing(edit) && TestTimelineSourcePhaseEditing(edit) && TestTimelineCatalogAuthoring(edit);
 }
 
 bool TestTimelineCompileEvaluateContract()
@@ -1253,23 +1893,54 @@ bool TestTimelineStationaryContinuousContract()
 		{}, { 0, 1 }, 1 } };
 	const auto created = sessions.Create(desc);
 	if (!created || !sessions.Play(created.handle)) return false;
-	const auto evaluateFrame = [&]
+	const auto evaluateFrame = [&](Vans::VansTimelineSessionHandle handle)
 	{
-		sessions.Evaluate(created.handle, Vans::VansTimelineEvaluationPhase::PostScript);
-		sessions.Evaluate(created.handle, Vans::VansTimelineEvaluationPhase::Camera);
+		sessions.Evaluate(handle, Vans::VansTimelineEvaluationPhase::PostScript);
+		sessions.Evaluate(handle, Vans::VansTimelineEvaluationPhase::Camera);
 	};
 	sessions.Advance(created.handle, 1.0 / 60000.0);
-	evaluateFrame();
+	evaluateFrame(created.handle);
 	sessions.Advance(created.handle, 0.0);
-	evaluateFrame();
+	evaluateFrame(created.handle);
 	if (!sessions.Pause(created.handle)) return false;
 	sessions.Advance(created.handle, 1.0);
-	evaluateFrame();
+	evaluateFrame(created.handle);
 	if (!ExpectTimeline(applier->applyCount == 3 && applier->restoreCount == 0,
 		"continuous Camera output was not resubmitted on zero-delta and paused frames")) return false;
-	if (!sessions.Release(created.handle)) return false;
-	return ExpectTimeline(applier->restoreCount == 1 && applier->value == 0.0,
-		"stationary continuous output did not restore on Session release");
+	if (!ExpectTimeline(sessions.Release(created.handle) && applier->restoreCount == 1 && applier->value == 0.0,
+		"stationary continuous output did not restore on Session release")) return false;
+
+	desc.kind = Vans::VansTimelineSessionKind::Preview;
+	const auto preview = sessions.Create(desc);
+	const auto seek = [&](Vans::VansTimelineTick tick)
+	{
+		return sessions.Seek(preview.handle, tick, Vans::VansTimelineSeekPolicy::ContinuousOnly);
+	};
+	const auto query = [&] { return sessions.Query(preview.handle).value(); };
+	if (!ExpectTimeline(preview && seek(200) && query().state == Vans::VansTimelinePlayerState::Paused,
+		"Seeking a stopped preview did not hold the selected frame")) return false;
+	evaluateFrame(preview.handle);
+	sessions.Advance(preview.handle, 1.0);
+	evaluateFrame(preview.handle);
+	if (!ExpectTimeline(applier->applyCount == 5 && query().tick == 200 && applier->restoreCount == 1,
+		"Preview stopped submitting its Camera output after a stationary seek")) return false;
+	if (!sessions.Play(preview.handle) || !seek(500)) return false;
+	sessions.Advance(preview.handle, 0.001);
+	if (!ExpectTimeline(query().tick == 500, "Playback advanced before evaluating the ruler seek")) return false;
+	evaluateFrame(preview.handle);
+	sessions.Advance(preview.handle, 0.001);
+	if (!ExpectTimeline(query().tick > 500, "Playback did not resume after the ruler frame")) return false;
+	evaluateFrame(preview.handle);
+	sessions.Advance(preview.handle, 1.0);
+	evaluateFrame(preview.handle);
+	if (!ExpectTimeline(query().state == Vans::VansTimelinePlayerState::Completed && query().tick == 1000 &&
+		applier->restoreCount == 2 && seek(400) && query().state == Vans::VansTimelinePlayerState::Paused,
+		"Completed preview did not restore before a new seek")) return false;
+	evaluateFrame(preview.handle);
+	if (!ExpectTimeline(sessions.Release(preview.handle) && applier->restoreCount == 3 && applier->value == 0.0,
+		"Preview Stop did not restore the selected Camera output")) return false;
+	std::cout << "TIMELINE_PREVIEW_CAMERA_HOLD_PASS phases=2 seek=stopped+playing+completed restore=end+stop\n";
+	return true;
 }
 
 bool TestTimelineEventContract()
@@ -1403,6 +2074,39 @@ bool TestTimelineSubTimelineContract()
 	child.parameters.push_back(inheritedParameter);
 	child.tracks.front().condition.parameterId = inheritedParameter.id;
 	child.tracks.front().condition.expectedValue = 4.0f;
+	Vans::VansTimelineTrack cameraTrack;
+	cameraTrack.id = "nested-camera-track";
+	cameraTrack.type = Vans::VansTimelineTrackTypeRef::FromName(std::string(Vans::TimelineNames::CameraProperty));
+	cameraTrack.bindingId = "probe-binding";
+	Vans::VansTimelineSection cameraSection;
+	cameraSection.id = "nested-camera-section";
+	cameraSection.durationTicks = 50;
+	cameraSection.sourceOutTick = 50;
+	cameraTrack.sections.push_back(std::move(cameraSection));
+	child.tracks.push_back(std::move(cameraTrack));
+	Vans::VansTimelinePayloadSchema payloadSchema;
+	payloadSchema.stableName = "Test.NestedPreview";
+	const auto payloadType = Vans::VansMakeStableId<Vans::VansTimelinePayloadTypeTag>(payloadSchema.stableName);
+	for (const bool editorSafe : { true, false })
+	{
+		const std::string id = editorSafe ? "safe" : "unsafe";
+		child.markers.push_back({ id + "-marker", editorSafe ? 12 : 13, id, {}, {}, false, true,
+			editorSafe, "EveryCrossing", payloadType, Vans::VansSerializedValue::Object({}) });
+		Vans::VansTimelineTrack signalTrack;
+		signalTrack.id = id + "-signal-track";
+		signalTrack.type = Vans::VansTimelineTrackTypeRef::FromName(std::string(Vans::TimelineNames::EventSignal));
+		signalTrack.extensionData = Vans::VansSerializedValue::Object({
+			{ "signalId", Vans::VansSerializedValue::String(id + "-signal") },
+			{ "payloadType", Vans::VansSerializedValue::String(payloadSchema.stableName) },
+			{ "payload", Vans::VansSerializedValue::Object({}) },
+			{ "firePolicy", Vans::VansSerializedValue::String("EveryCrossing") },
+			{ "editorSafe", Vans::VansSerializedValue::Bool(editorSafe) } });
+		Vans::VansTimelineSection signalSection;
+		signalSection.id = id + "-signal-section";
+		signalSection.startTick = editorSafe ? 12 : 13;
+		signalTrack.sections.push_back(std::move(signalSection));
+		child.tracks.push_back(std::move(signalTrack));
+	}
 	Vans::VansTimelineAsset root;
 	root.durationTicks = 100;
 	root.playbackRange = { 0, 100 };
@@ -1430,10 +2134,16 @@ bool TestTimelineSubTimelineContract()
 	auto applier = std::make_shared<ProbeSampleApplier>();
 	applier->m_Type = Vans::VansMakeStableId<Vans::VansTimelineOutputTypeTag>(
 		std::string(Vans::TimelineNames::Transform) + ".Output");
+	auto camera = std::make_shared<ProbeSampleApplier>();
+	camera->m_Type = Vans::VansMakeStableId<Vans::VansTimelineOutputTypeTag>(
+		std::string(Vans::TimelineNames::CameraProperty) + ".Output");
 	Vans::VansTimelineApplierRegistry appliers;
+	Vans::VansTimelinePayloadSchemaRegistry payloads;
 	std::string error;
-	if (!appliers.Register(applier, error) || !appliers.Seal(false, error)) return false;
-	Vans::VansTimelineSessionService sessions(*TimelineCatalog().clocks, appliers);
+	if (!payloads.Register(std::move(payloadSchema), error) || !payloads.Seal(false, error) ||
+		!appliers.Register(applier, error) || !appliers.Register(camera, error) || !appliers.Seal(false, error))
+		return false;
+	Vans::VansTimelineSessionService sessions(*TimelineCatalog().clocks, appliers, &payloads);
 	Vans::VansTimelineSessionDesc desc;
 	desc.timeline = compiled.timeline;
 	desc.clockType = std::string(Vans::TimelineClockNames::Manual);
@@ -1447,7 +2157,7 @@ bool TestTimelineSubTimelineContract()
 	if (!created || !sessions.Play(created.handle)) return false;
 	sessions.Advance(created.handle, 10.0 / 60000.0);
 	sessions.Evaluate(created.handle, Vans::VansTimelineEvaluationPhase::PostScript);
-	if (!ExpectTimeline(applier->applyCount == 1 &&
+	if (!ExpectTimeline(applier->applyCount == 1 && !applier->lastEditorPreview &&
 		applier->lastTarget == injectedTarget,
 		"SubTimeline did not inherit and apply its runtime binding")) return false;
 	if (!sessions.Release(created.handle)) return false;
@@ -1463,7 +2173,65 @@ bool TestTimelineSubTimelineContract()
 	const auto failed = sessions.Query(failingRoot.handle);
 	if (!ExpectTimeline(failed && failed->state == Vans::VansTimelinePlayerState::Error,
 		"SubTimeline apply failure did not propagate to the parent Session")) return false;
-	return sessions.Release(failingRoot.handle);
+	if (!sessions.Release(failingRoot.handle)) return false;
+	applier->failApply = false;
+
+	desc.kind = Vans::VansTimelineSessionKind::Preview;
+	const auto preview = sessions.Create(desc);
+	if (!preview) return false;
+	std::vector<std::string> markers;
+	std::vector<std::string> signals;
+	auto markerConnection = Vans::VansEventBus::Get().Subscribe<Vans::VansTimelineMarkerReachedEvent>(
+		[&](const auto& event) { if (event.context.root == preview.handle) markers.push_back(event.markerId); },
+		Vans::VansEventLane::GameLogic);
+	auto signalConnection = Vans::VansEventBus::Get().Subscribe<Vans::VansTimelineSignalFiredEvent>(
+		[&](const auto& event) { if (event.context.root == preview.handle) signals.push_back(event.signalId); },
+		Vans::VansEventLane::GameLogic);
+	const auto evaluate = [&]
+	{
+		sessions.Evaluate(preview.handle, Vans::VansTimelineEvaluationPhase::PostScript);
+		sessions.Evaluate(preview.handle, Vans::VansTimelineEvaluationPhase::Camera);
+		Vans::VansEventBus::Get().Flush(Vans::VansEventLane::GameLogic);
+	};
+	using SeekPolicy = Vans::VansTimelineSeekPolicy;
+	const auto seek = [&](Vans::VansTimelineTick tick, SeekPolicy policy)
+	{
+		if (!sessions.Seek(preview.handle, tick, policy)) return false;
+		evaluate();
+		return true;
+	};
+	if (!seek(20, SeekPolicy::SafeEdges)) return false;
+	const auto initialCameraFrames = camera->applyCount;
+	evaluate();
+	if (!ExpectTimeline(camera->lastEditorPreview && applier->lastEditorPreview && camera->value == 1.0 &&
+		camera->applyCount == initialCameraFrames + 1 && markers.empty() && signals.empty(),
+		"A paused SubTimeline lost its Camera frame or bypassed preview event restrictions")) return false;
+	if (!ExpectTimeline(sessions.SetPreviewOptions(preview.handle, true, true) &&
+		seek(0, SeekPolicy::ContinuousOnly) && seek(20, SeekPolicy::ContinuousOnly) &&
+		markers.empty() && signals.empty(),
+		"Continuous-only preview seeking published child edges")) return false;
+	if (!ExpectTimeline(seek(0, SeekPolicy::ContinuousOnly) && seek(20, SeekPolicy::SafeEdges) &&
+		markers == std::vector<std::string>{ "safe-marker" } && signals == std::vector<std::string>{ "safe-signal" },
+		"Safe Events did not limit child markers and signals to editor-safe crossings")) return false;
+	if (!ExpectTimeline(sessions.SetPreviewOptions(preview.handle, false, true) &&
+		seek(0, SeekPolicy::ContinuousOnly) && seek(20, SeekPolicy::SafeEdges) &&
+		markers.size() == 1 && signals.size() == 1,
+		"Disabling Safe Events did not reach the existing child Session")) return false;
+
+	const auto restoreCount = camera->restoreCount;
+	if (!sessions.SetPreviewOptions(preview.handle, true, false)) return false;
+	evaluate();
+	if (!ExpectTimeline(camera->restoreCount == restoreCount + 1 && camera->value == 0.0 &&
+		sessions.Query(preview.handle)->tick == 20, "Disabling SubTimelines did not restore its camera in place")) return false;
+	if (!sessions.SetPreviewOptions(preview.handle, true, true)) return false;
+	evaluate();
+	if (!ExpectTimeline(camera->value == 1.0 && sessions.Query(preview.handle)->tick == 20 &&
+		markers.size() == 1 && signals.size() == 1, "Re-enabling SubTimelines replayed old edges or lost the current frame"))
+		return false;
+	if (!ExpectTimeline(sessions.Release(preview.handle) && camera->restoreCount == restoreCount + 2 &&
+		camera->value == 0.0, "Closing nested preview did not restore its Camera output")) return false;
+	std::cout << "TIMELINE_NESTED_PREVIEW_PASS camera=held+restored markers=safe-only signals=safe-only options=live\n";
+	return true;
 }
 
 bool TestTimelinePreAnimatedStackContract()
@@ -1550,7 +2318,7 @@ bool TestTimelineTimeContract()
 	if (!ExpectTimeline(Vans::VansTimelineTime::FormatTimecode(oneMinute, ntsc, true) == "00:00:59;28",
 		"drop-frame timecode changed")) return false;
 	const auto pingPong = Vans::VansTimelineSectionTimeMapper::Map(
-		150, 0, 400, 10, 110, 1.0, false, Vans::VansTimelineLoopMode::PingPong, 4);
+		150, 0, 400, 10, 110, 1.0, false, Vans::VansTimelineLoopMode::PingPong, 4, 0.0);
 	return ExpectTimeline(pingPong.active && pingPong.localTick == 59 && pingPong.reversed,
 		"ping-pong section mapping changed");
 }

@@ -5,6 +5,7 @@
 #include "../../EngineAPILayer/Public/PcgSplineDTOs.h"
 #include "../VansGizmos.h"
 #include "../VansEditorCameraController.h"
+#include "../VansEditorWidgets.h"
 #include <string>
 #include <vector>
 #include <memory>
@@ -19,6 +20,13 @@ namespace VansGraphics
 {
 	class VansCamera;
 	struct VansEditorDebugViewState;
+	struct VansEditorSceneInputRegion
+	{
+		ImGuiID viewportId = 0;
+		ImVec2 origin{};
+		ImVec2 size{};
+		VansEditorWidgets::ViewportImageInteraction interaction;
+	};
 
 	class VansSceneWindow : public VansBaseWindowComponent
 	{
@@ -28,7 +36,7 @@ namespace VansGraphics
 		{
 		}
 
-        bool IsGameCursorViewportInteractive() const { return m_GameCursorViewportInteractive; }
+        const VansEditorSceneInputRegion& InputRegion() const { return m_InputRegion; }
 		void SetSceneEditService(Vans::VansSceneEditService* sceneEdits)
 		{
 			m_SceneEdits = sceneEdits;
@@ -42,7 +50,7 @@ namespace VansGraphics
 	private:
 		VansEditorDebugViewState& m_DebugViewState;
 
-        bool m_GameCursorViewportInteractive = false;
+        VansEditorSceneInputRegion m_InputRegion;
 		VansGraphics::VansCamera* m_Camera = nullptr;
 		Vans::VansSceneEditService* m_SceneEdits = nullptr;
 		VansEditorCameraController m_CameraController;

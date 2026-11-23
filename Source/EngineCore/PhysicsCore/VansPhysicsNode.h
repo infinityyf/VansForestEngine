@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <string>
 #include <memory>
 #include <vector>
@@ -177,6 +179,9 @@ namespace VansEngine
         // PhysX objects
         physx::PxRigidActor* m_Actor = nullptr;
         std::uint64_t m_CollisionIdentity = 0;
+        // Published under the simulation lock after actual static geometry changes.
+        // Zero selects native inspection for a dynamic actor or a missing shape.
+        std::atomic<std::uint64_t> m_StaticCollisionRevision{0};
         physx::PxMaterial* m_Material = nullptr;
         physx::PxShape* m_Shape = nullptr;
         glm::vec3 m_AppliedShapeScale = glm::vec3(1.0f);

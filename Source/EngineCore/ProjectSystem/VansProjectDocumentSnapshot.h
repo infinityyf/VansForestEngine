@@ -4,6 +4,7 @@
 #include "../GameplayActionSchema/VansGAFProjectConfiguration.h"
 #include "../PhysicsCore/VansCollisionLayerConfig.h"
 #include "VansProjectSettings.h"
+#include "../Util/VansFileFingerprint.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -46,12 +47,11 @@ struct VansProjectDocumentSnapshot
 	bool m_HasGAFConfiguration = false;
 };
 
-struct VansProjectDocumentFingerprint
+struct VansProjectDocumentObservation
 {
-	bool m_Valid = false;
-	bool m_Exists = false;
-	std::uintmax_t m_Size = 0;
-	std::uint64_t m_ContentHash = 0;
-	std::filesystem::file_time_type m_WriteTime{};
+	VansProjectDocumentDomain domain;
+	VansFileReadSnapshot file;
 };
+
+using VansProjectDocumentFingerprints = std::unordered_map<std::string, VansProjectDocumentObservation>;
 } // namespace Vans

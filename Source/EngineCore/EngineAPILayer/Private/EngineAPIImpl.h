@@ -10,8 +10,6 @@
 #include "../../AuthoringCore/IVansSceneAuthoringHost.h"
 #include "../../AuthoringCore/VansAuthoringHistory.h"
 #include "../../GameplayActionDebug/VansGameplayActionDebug.h"
-#include "../../RuntimeUI/Public/VansUIRuntimeHandles.h"
-#include "../../RenderCore/VulkanCore/VansVKImage.h"
 
 #include <memory>
 #include <optional>
@@ -22,6 +20,7 @@ namespace Vans::EditorAPI
 {
 	class EngineAPIImpl;
 	class VansEditorPreviewRegistry;
+	class VansProjectDirectoryCatalog;
 	class VansRenderTexturePreviewSession;
 	class VansAnimationPreviewSessionOwner;
 	class VansEditorSceneQuery;
@@ -36,6 +35,8 @@ namespace VansRuntime
 namespace VansGraphics
 {
 	class VansRenderSystem;
+	class VansVKUIDocumentPreview;
+	class VansAnimationNode;
 	class VansPcgSplinePreviewSession;
 	struct GIProbeLayoutSnapshot;
 }
@@ -120,7 +121,9 @@ namespace Vans::EditorAPI
 		PcgInstanceSnapshot GetPcgInstances(const PcgBrushTarget& target,uint64_t offset) override;
 		PcgEditorOperationResult EditPcgInstance(const PcgInstanceEditRequest& request) override;
 		ProjectBrowserRootSnapshot GetProjectBrowserRoot() const override;
-		AssetDragPayload CreateAssetDragPayload(const std::string& assetPath) override;
+		std::optional<AssetEntry> ResolveAssetPath(const std::filesystem::path& assetPath) const override;
+		std::shared_ptr<const ProjectDirectorySnapshot> GetProjectDirectorySnapshot(
+			const std::filesystem::path& directory) override;
 		AssetGuidResolution ResolveAssetGuid(const std::string& assetGuid) const override;
         ParticleAuthoringSchemaSnapshot GetParticleAuthoringSchema() const override;
 		ShaderAuthoringSchemaSnapshot GetShaderAuthoringSchema(
@@ -130,8 +133,10 @@ namespace Vans::EditorAPI
 		ProjectAssetCreateResult CreateProjectAsset(const ProjectAssetCreateRequest& request) override;
         EditorViewportCameraState CaptureEditorViewportCamera() const override;
         void RestoreEditorViewportCamera(const EditorViewportCameraState& state) override;
-		Vans::VansSerializedValue QueryPrefabAsset(const std::string& guid) const override;
-		AssetRefreshResult RefreshProjectAsset(const std::string& assetPath, bool importIfMissing) override;
+		std::shared_ptr<const Vans::VansPrefabAsset> QueryPrefabAsset(const std::string& guid) const override;
+		Vans::VansSceneProjectIdentity GetSceneProjectIdentity() const override;
+		AssetRefreshResult RefreshProjectAssets(
+			const std::vector<std::filesystem::path>& assetPaths, bool importIfMissing) override;
 		AssetRefreshResult ReimportStreamedTexture(const std::string& assetPath) override;
 		AssetWorkingCopyPublishResult PublishAssetWorkingCopy(
 			const AssetWorkingCopyPublishRequest& request) override;
@@ -188,8 +193,11 @@ namespace Vans::EditorAPI
         void ProcessPendingRenderResourceChanges() override;
 		ApplyCommandRecordingSettingsResult SetCommandRecordingSettings(
 			const CommandRecordingSettingsSnapshot& settings) override;
-		std::vector<RenderTexturePreview> QueryRenderTexturePreviews(RenderTextureFilter filter) const override;
-		std::vector<RenderTextureSourceInfo> QueryAvailableRenderTextures(RenderTextureFilter filter) const override;
+        std::vector<RenderTexturePreview> QueryRenderTextureDiagnostics(RenderTextureDiagnosticGroup group,
+            std::string_view resourceKey, std::uint32_t layer, std::uint32_t mip) const override;
+        void FinishRenderTextureDiagnostics() override;
+        RenderTexturePreview QueryReflectionProbePreview(ReflectionProbePreviewRequest request) const override;
+        std::vector<RenderTextureSourceInfo> QueryAvailableRenderTextures(RenderTextureSearch search) const override;
 		RenderTexturePreviewRegistrationResult RegisterRenderTexturePreview(const std::string& resourceKey, const RenderTexturePreviewViewSpec& view) override;
 		void UnregisterRenderTexturePreview(std::uint64_t registration) override;
 		std::vector<RenderTexturePreview> QueryRegisteredRenderTexturePreviews() const override;
@@ -249,6 +257,7 @@ namespace Vans::EditorAPI
 		bool DestroyRuntimeSceneEntities(const std::vector<std::string>& entityGuids) override;
 		RuntimeEntityReparentResult ReparentRuntimeEntity(const RuntimeEntityReparentRequest& request) override;
 		std::string GetProjectRootPath() const override;
+		const std::vector<std::string>& GetProjectScriptSearchPaths() const override;
 		bool IsRuntimeSceneReady() const override;
 		bool IsRuntimeSceneSwitching() const override;
 		RuntimeSceneLoadResult LoadRuntimeScene(const RuntimeSceneLoadRequest& request) override;
@@ -291,6 +300,12 @@ namespace Vans::EditorAPI
 			const std::string& canonicalJson) const override;
 		AnimationRigDocumentEncodeResult EncodeAnimationRigDocument(
 			const AnimationRigDocumentDTO& document) const override;
+		AnimationRigCompileResult CompileAnimationRigDocument(
+			const std::string& canonicalJson) const override;
+		RetargetProfileCompileResult CompileRetargetProfileDocument(
+			const std::string& sourcePath, const std::string& canonicalJson,
+			const VansSerializedValue* resolvedSceneDraft,
+			const std::string& sceneDraftPath) const override;
 		BoneMaskCompileResult CompileBoneMaskDocument(
 			const VansBoneMaskDocumentDTO& document,
 			const AssetSkeletonSnapshot& skeleton) const override;
@@ -322,9 +337,12 @@ namespace Vans::EditorAPI
 			const AnimationPreviewAttachmentTransformRequest& request) override;
 		AnimationPreviewAttachmentEditResult SetAnimationPreviewAttachmentBinding(
 			const AnimationPreviewAttachmentBindingRequest& request) override;
-		AnimationPreviewRigEditResult AdoptAnimationPreviewRig(
-			const AnimationPreviewRigAdoptRequest& request) override;
+		AnimationPreviewSavePreparation PrepareAnimationPreviewSave(
+			const AnimationPreviewSaveRequest& request) override;
 		void DestroyAnimationPreview(AnimationPreviewSessionId sessionId) override;
+		std::vector<TimelinePayloadSchemaInfo> GetTimelinePayloadSchemas() const override;
+		bool ValidateTimelinePayload(std::uint64_t typeId,
+			const VansSerializedValue& payload, std::string& error) const override;
 		TimelinePreviewResult StartTimelinePreview(const TimelinePreviewStartRequest& request) override;
 		TimelinePreviewResult ConfigureTimelinePreviewPlayback(
 			const TimelinePreviewPlaybackRequest& request) override;
@@ -396,25 +414,7 @@ namespace Vans::EditorAPI
 		void StartRuntimePhysicsIfNeeded() override;
 		void PauseRuntimePhysics() override;
 		void ResumeRuntimePhysics() override;
-		void SyncRuntimePhysicsTransforms() override;
-		void PrepareRuntimeCharacterLocomotion(double deltaSeconds) override;
-		void FlushRuntimeCharacterControllerTransforms() override;
-		void UpdateRuntimeNonCameraScripts() override;
-		void AdvanceCameraRuntime(double deltaSeconds) override;
-		void UpdateRuntimeActionsEarly(double deltaSeconds) override;
-		void PrepareRuntimeNavigation() override;
-		void UpdateRuntimeNavigation(double deltaSeconds) override;
-		void UpdateRuntimeAI(double deltaSeconds) override;
-		void RunRuntimeActionLateContinuation() override;
-		void UpdateRuntimeTimelinesPostScript(double deltaSeconds) override;
-		void BeginRuntimeCameraControlFrame() override;
-		void UpdateRuntimeCameraScripts() override;
-		void CaptureRuntimeCameraControlBase() override;
-		void UpdateRuntimeTimelinesCamera(double deltaSeconds) override;
-		void UpdateTimelinePreviewsPostScript(double deltaSeconds) override;
-		void UpdateTimelinePreviewsCamera(double deltaSeconds) override;
-		void ResolveRuntimeCameraControlFrame() override;
-		void AdvanceRuntimeCrowd(double deltaSeconds) override;
+		void RunRuntimeGameplayFrame(double deltaSeconds) override;
 		void InitializeRuntimeScripts() override;
 		void SetupRuntimeScriptProjectVenv(const std::string& projectRootPath) override;
 		void ReloadRuntimeScripts() override;
@@ -438,18 +438,18 @@ namespace Vans::EditorAPI
 		void StepRuntimeVehicle(float deltaTimeSeconds);
 		std::shared_ptr<VansEditorSceneQuery> m_EditorSceneQueryCache;
 		std::shared_ptr<VansEditorPreviewRegistry> m_EditorPreviewRegistry;
+		std::shared_ptr<VansProjectDirectoryCatalog> m_ProjectDirectoryCatalog;
 		mutable std::unique_ptr<VansRenderTexturePreviewSession> m_RenderTexturePreviewSession;
 		void EnsureRenderTexturePreviewSession() const;
 		std::unique_ptr<VansAnimationPreviewSessionOwner> m_AnimationPreviewSessionOwner;
-		RenderTexturePreview BuildReflectionProbePreview(RenderTextureFilter filter) const;
 		bool BakeReflectionSelection(std::optional<size_t> selection);
-		RenderTexturePreview BuildWaterTexturePreview(RenderTextureFilter filter) const;
 		bool SetRuntimeComponentEnabled(
 			const std::string& entityGuid,
 			const std::string& componentGuid,
 			const std::string& componentType,
 			bool enabled);
-		bool ReloadSceneAnimationDefinitions(std::string& error);
+		bool ReloadSceneAnimationDefinitions(std::string& error,
+			VansGraphics::VansAnimationNode* onlyNode = nullptr);
         bool ApplyNavigationComponentPreview(const std::vector<RuntimeNavigationComponentEdit>& edits);
 		std::shared_ptr<Vans::VansTerrainAuthoringSession> EnsureTerrainAuthoringSession(
 			std::string& error) const;
@@ -516,11 +516,16 @@ namespace Vans::EditorAPI
 		mutable std::shared_ptr<const GIProbeDebugSnapshot> m_GIProbeDebugSnapshot;
 		UIDocumentId m_NextUIDocumentId = 1;
 		UIPreviewId m_NextUIPreviewId = 1;
-		std::unordered_map<UIDocumentId, std::shared_ptr<VansRuntime::VansUIDocument>> m_UIDocuments;
-		std::unordered_map<UIDocumentId, std::string> m_UIDocumentSourcePaths;
-		std::unordered_map<UIDocumentId, VansRuntime::VansUIHandleId> m_UIScreenPreviewHandles;
+		struct LoadedUIDocument
+		{
+			std::shared_ptr<VansRuntime::VansUIDocument> document;
+			UIDocumentSnapshot metadata;
+			bool previewRequested = false;
+		};
+		std::unordered_map<UIDocumentId, LoadedUIDocument> m_UIDocuments;
 		mutable VansLocalFogFieldPreviewService m_LocalFogFieldPreviewService;
 		mutable std::shared_ptr<Vans::VansTerrainAuthoringSession> m_TerrainAuthoringSession;
+		mutable std::weak_ptr<const Vans::VansTerrainAsset> m_TerrainRuntimeSnapshot;
 		TerrainBrushConfiguration m_TerrainBrushConfiguration;
 		bool m_TerrainStrokeActive = false;
 		TerrainBrushTool m_ActiveTerrainStrokeTool = TerrainBrushTool::Raise;
@@ -528,23 +533,14 @@ namespace Vans::EditorAPI
 		float m_TerrainStrokeLastPixelX = 0.0f;
 		float m_TerrainStrokeLastPixelY = 0.0f;
 
-		struct UIPreviewGpuResource
+		struct UIPreviewResource
 		{
 			UIDocumentId documentId = 0;
-			std::uint32_t width = 0;
-			std::uint32_t height = 0;
-			VansGraphics::VansVKImage colorImage;
-			VkRenderPass renderPass = VK_NULL_HANDLE;
-			VkFramebuffer framebuffer = VK_NULL_HANDLE;
-			EditorTextureHandle texture = nullptr;
-			std::uint64_t textureRegistration = 0;
+			std::shared_ptr<VansGraphics::VansVKUIDocumentPreview> preview;
 		};
-		struct UIPreviewTransactionState;
-		class UIPreviewRenderTransaction;
+		std::unordered_map<UIPreviewId, UIPreviewResource> m_UIPreviewResources;
 
-		std::unordered_map<UIPreviewId, UIPreviewGpuResource> m_UIPreviewResources;
-
-		void DestroyUIPreviewResource(UIPreviewGpuResource& resource);
+		void DestroyUIPreviewResource(UIPreviewResource& resource);
 		void DestroyUIPreviewsForDocument(UIDocumentId documentId);
 		void DestroyAllUIPreviewResources();
 		void CloseAllUIDocuments();

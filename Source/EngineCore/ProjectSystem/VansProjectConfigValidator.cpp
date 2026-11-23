@@ -2,7 +2,10 @@
 
 #include "VansProjectConfig.h"
 
+#include "../IOCore/VansReadFile.h"
+
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <unordered_set>
 #include <utility>
@@ -36,7 +39,18 @@ namespace Vans
 				first == "Scripts";
 		}
 
-		void ValidateRequiredPath(
+		bool NormalizeScriptRoot(const std::string& input, fs::path& entry)
+	{
+		std::string path = input;
+		std::replace(path.begin(), path.end(), '\\', '/');
+		while (path.size() > 1 && path.back() == '/')
+			path.pop_back();
+		return path.find_first_of(";?") == std::string::npos &&
+			!VansNormalizeContentEntry(fs::u8path(path), entry) &&
+			VansProjectConfigValidator::IsSafeProjectRelativePath(entry.generic_u8string());
+	}
+
+	void ValidateRequiredPath(
 			VansProjectConfigDiagnostics& diagnostics,
 			const std::string& propertyPointer,
 			const std::string& value)
@@ -81,6 +95,34 @@ namespace Vans
 		}
 
 		return IsAllowedTopLevelDirectory(normalized);
+	}
+
+	bool VansProjectConfigValidator::NormalizeScriptSearchPaths(
+		std::vector<std::string>& paths,
+		std::string& error)
+	{
+		std::vector<std::string> normalized;
+		std::unordered_set<std::string> seen;
+		for (std::size_t index = 0; index < paths.size(); ++index)
+		{
+			fs::path entry;
+			if (!NormalizeScriptRoot(paths[index], entry))
+			{
+				error = "/scriptSearchPaths/" + std::to_string(index) + ": Invalid project script root: " + paths[index];
+				return false;
+			}
+			auto path = entry.generic_u8string();
+			auto key = path;
+#ifdef _WIN32
+			std::transform(key.begin(), key.end(), key.begin(),
+				[](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+#endif
+			if (seen.insert(std::move(key)).second)
+				normalized.push_back(std::move(path));
+		}
+		paths = std::move(normalized);
+		error.clear();
+		return true;
 	}
 
 	VansProjectConfigDiagnostics VansProjectConfigValidator::Validate(const VansProjectConfig& config)
@@ -132,10 +174,10 @@ namespace Vans
 
 		for (std::size_t index = 0; index < config.scriptSearchPaths.size(); ++index)
 		{
-			ValidateRequiredPath(
-				diagnostics,
-				"/scriptSearchPaths/" + std::to_string(index),
-				config.scriptSearchPaths[index]);
+			fs::path entry;
+			if (!NormalizeScriptRoot(config.scriptSearchPaths[index], entry))
+				AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error,
+					"/scriptSearchPaths/" + std::to_string(index), "Invalid project script root.");
 		}
 
 		if (config.scriptSearchPaths.empty())

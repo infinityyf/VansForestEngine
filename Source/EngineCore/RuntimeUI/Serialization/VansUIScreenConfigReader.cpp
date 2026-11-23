@@ -21,11 +21,22 @@ namespace VansRuntime
 			return VansUIScreenLayer::Screen;
 		}
 
-		VansUIInputMode ParseInputMode(const std::string& value)
+		VansUIInputMode ReadInputMode(const Vans::VansSerializedValue& policy, const char* field,
+			std::vector<std::string>& diagnostics)
 		{
-			if (value == "ConsumeIfHit") return VansUIInputMode::ConsumeIfHit;
-			if (value == "Exclusive") return VansUIInputMode::Exclusive;
-			if (value == "Modal") return VansUIInputMode::Modal;
+			const auto* item = Vans::FindObjectField(policy, field);
+			if (!item)
+				return VansUIInputMode::PassThrough;
+
+			if (item->kind == Vans::VansSerializedValue::Kind::String)
+			{
+				const auto& value = item->stringValue;
+				if (value == "PassThrough") return VansUIInputMode::PassThrough;
+				if (value == "ConsumeIfHit") return VansUIInputMode::ConsumeIfHit;
+				if (value == "Exclusive") return VansUIInputMode::Exclusive;
+				if (value == "Modal") return VansUIInputMode::Modal;
+			}
+			diagnostics.push_back(std::string("Unsupported UI input mode: inputPolicy.") + field);
 			return VansUIInputMode::PassThrough;
 		}
 
@@ -37,17 +48,27 @@ namespace VansRuntime
 			return Vans::ReadSerializedStringField(*field, "guid");
 		}
 
-		void ReadGuidReferenceArray(const Vans::VansSerializedValue& root, const char* fieldName, std::vector<std::string>& out)
+		void ReadGuidReferenceArray(const Vans::VansSerializedValue& root, const char* fieldName,
+			std::vector<std::string>& out, std::vector<std::string>& diagnostics)
 		{
-			const Vans::VansSerializedValue* field = Vans::FindObjectField(root, fieldName);
-			if (!field || field->kind != Vans::VansSerializedValue::Kind::Array)
+			const auto* field = Vans::FindObjectField(root, fieldName);
+			if (!field)
 				return;
-			for (const Vans::VansSerializedValue& item : field->arrayItems)
-				if (item.kind == Vans::VansSerializedValue::Kind::Object)
-				{
-					const std::string guid = Vans::ReadSerializedStringField(item, "guid");
-					if (!guid.empty()) out.push_back(guid);
-				}
+			if (field->kind != Vans::VansSerializedValue::Kind::Array)
+			{
+				diagnostics.push_back(std::string("UI screen reference list must be an array: ") + fieldName);
+				return;
+			}
+			for (std::size_t i = 0; i < field->arrayItems.size(); ++i)
+			{
+				const auto& item = field->arrayItems[i];
+				const std::string guid = Vans::ReadSerializedStringField(item, "guid");
+				if (guid.empty())
+					diagnostics.push_back(std::string("UI screen reference requires a GUID: ") +
+						fieldName + "/" + std::to_string(i));
+				else
+					out.push_back(guid);
+			}
 		}
 
 		void ReadStringArray(const Vans::VansSerializedValue& root, const char* fieldName, std::vector<std::string>& out)
@@ -92,19 +113,6 @@ namespace VansRuntime
 			}
 		}
 
-		VansUIVariantMap ReadVariantMapField(
-			const Vans::VansSerializedValue& root,
-			const char* fieldName)
-		{
-			VansUIVariantMap result;
-			const Vans::VansSerializedValue* field = Vans::FindObjectField(root, fieldName);
-			if (!field || field->kind != Vans::VansSerializedValue::Kind::Object)
-				return result;
-
-			for (const auto& [name, value] : field->objectFields)
-				result.emplace(name, ReadVariant(value));
-			return result;
-		}
 	}
 
 	bool VansUIScreenConfigReader::Read(
@@ -129,15 +137,17 @@ namespace VansRuntime
 		if (const Vans::VansSerializedValue* inputPolicy = Vans::FindObjectField(root, "inputPolicy");
 			inputPolicy && inputPolicy->kind == Vans::VansSerializedValue::Kind::Object)
 		{
-			config.inputPolicy.mouse = ParseInputMode(Vans::ReadSerializedStringField(*inputPolicy, "mouse", "PassThrough"));
-			config.inputPolicy.keyboard = ParseInputMode(Vans::ReadSerializedStringField(*inputPolicy, "keyboard", "PassThrough"));
-			config.inputPolicy.gamepad = ParseInputMode(Vans::ReadSerializedStringField(*inputPolicy, "gamepad", "PassThrough"));
-			config.inputPolicy.touch = ParseInputMode(Vans::ReadSerializedStringField(*inputPolicy, "touch", "PassThrough"));
+			config.inputPolicy.mouse = ReadInputMode(*inputPolicy, "mouse", diagnostics);
+			config.inputPolicy.keyboard = ReadInputMode(*inputPolicy, "keyboard", diagnostics);
+			config.inputPolicy.gamepad = ReadInputMode(*inputPolicy, "gamepad", diagnostics);
+			config.inputPolicy.touch = ReadInputMode(*inputPolicy, "touch", diagnostics);
 		}
+		else if (Vans::FindObjectField(root, "inputPolicy"))
+			diagnostics.push_back("UI screen inputPolicy must be an object.");
 
-		ReadGuidReferenceArray(root, "themes", config.themeAssetGuids);
-		ReadGuidReferenceArray(root, "tokens", config.tokenAssetGuids);
-		ReadGuidReferenceArray(root, "localization", config.localizationAssetGuids);
+		ReadGuidReferenceArray(root, "themes", config.themeAssetGuids, diagnostics);
+		ReadGuidReferenceArray(root, "tokens", config.tokenAssetGuids, diagnostics);
+		ReadGuidReferenceArray(root, "localization", config.localizationAssetGuids, diagnostics);
 		ReadStringArray(root, "dependencies", config.dependencies);
 
 		if (const Vans::VansSerializedValue* viewModel = Vans::FindObjectField(root, "viewModel");
@@ -154,16 +164,27 @@ namespace VansRuntime
 			for (const Vans::VansSerializedValue& event : events->arrayItems)
 			{
 				if (event.kind != Vans::VansSerializedValue::Kind::Object)
+				{
+					diagnostics.push_back("UI screen event entry must be an object.");
 					continue;
+				}
 				VansUIScreenEventBindingConfig binding;
 				binding.source = Vans::ReadSerializedStringField(event, "source");
 				binding.eventName = Vans::ReadSerializedStringField(event, "event");
 				binding.action = Vans::ReadSerializedStringField(event, "action");
-				binding.params = ReadVariantMapField(event, "params");
-				if (!binding.source.empty() && !binding.eventName.empty() && !binding.action.empty())
-					config.events.push_back(std::move(binding));
+				if (const auto* params = Vans::FindObjectField(event, "params"))
+				{
+					if (params->kind != Vans::VansSerializedValue::Kind::Object)
+						diagnostics.push_back("UI screen event params must be an object.");
+					else
+						binding.params = std::get<VansUIVariantMap>(ReadVariant(*params).value);
+				}
+				config.events.push_back(std::move(binding));
 			}
 		}
+
+		else if (Vans::FindObjectField(root, "events"))
+			diagnostics.push_back("UI screen events must be an array.");
 
 		if (const Vans::VansSerializedValue* states = Vans::FindObjectField(root, "states");
 			states && states->kind == Vans::VansSerializedValue::Kind::Array)
@@ -171,14 +192,16 @@ namespace VansRuntime
 			for (const Vans::VansSerializedValue& stateValue : states->arrayItems)
 			{
 				if (stateValue.kind != Vans::VansSerializedValue::Kind::Object)
+				{
+					diagnostics.push_back("UI screen state group must be an object.");
 					continue;
+				}
 
 				VansUIScreenStateGroupConfig state;
 				state.name = Vans::ReadSerializedStringField(stateValue, "name");
 				state.defaultState = Vans::ReadSerializedStringField(stateValue, "default");
 				ReadStringArray(stateValue, "values", state.values);
-				if (!state.name.empty())
-					config.states.push_back(std::move(state));
+				config.states.push_back(std::move(state));
 			}
 		}
 

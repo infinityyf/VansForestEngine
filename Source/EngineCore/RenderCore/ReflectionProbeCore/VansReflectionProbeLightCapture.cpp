@@ -41,7 +41,7 @@ namespace VansGraphics
         static_assert(sizeof(VansReflectionProbeSunDraw) == 80);
 
         constexpr uint32_t MaxPunctualLights = VANS_MAX_POINT_LIGHTS + VANS_MAX_SPOT_LIGHTS;
-        constexpr uint32_t MaxPunctualViews = VANS_MAX_POINT_LIGHTS * 6 + VANS_MAX_SPOT_LIGHTS;
+        constexpr uint32_t MaxPunctualViews = VANS_MAX_POINT_LIGHTS * 6 + VANS_MAX_SPOT_LIGHTS + VANS_MAX_RECT_LIGHTS * 2;
         constexpr uint16_t TileGutter = 4;
 
         struct alignas(16) CapturePunctualLight
@@ -61,10 +61,19 @@ namespace VansGraphics
         };
         static_assert(sizeof(CapturePunctualView) == 80);
 
+        struct alignas(16) CaptureRectLight
+        {
+            VansRectLightGPU values;
+            glm::ivec4 indices; // Cookie槽、首个视图、单/双面视图数。
+            glm::vec4 bias;
+        };
+        static_assert(sizeof(CaptureRectLight) == 128);
+
         struct alignas(16) CapturePunctualData
         {
             glm::ivec4 info;
             std::array<CapturePunctualLight, MaxPunctualLights> lights;
+            std::array<CaptureRectLight, VANS_MAX_RECT_LIGHTS> rectLights;
             std::array<CapturePunctualView, MaxPunctualViews> views;
         };
     }
@@ -135,13 +144,24 @@ namespace VansGraphics
         for (const auto& light : frame.punctualShadow.lights)
         {
             const bool point = light.type == VansPunctualShadowLightType::Point;
-            if ((!point && light.type != VansPunctualShadowLightType::Spot) ||
+            const bool rect = light.type == VansPunctualShadowLightType::Rect;
+            if ((!point && !rect && light.type != VansPunctualShadowLightType::Spot) ||
                 !std::isfinite(light.radius) || light.radius <= 0.0f ||
                 !std::isfinite(light.intensity) || light.intensity <= 0.0f) continue;
-            const uint32_t cookieSlot = (point ? LIGHT_COOKIE_POINT_OFFSET : LIGHT_COOKIE_SPOT_OFFSET) + light.gpuLightIndex;
+            const uint32_t cookieSlot = (point ? LIGHT_COOKIE_POINT_OFFSET : rect ? LIGHT_COOKIE_RECT_OFFSET : LIGHT_COOKIE_SPOT_OFFSET) + light.gpuLightIndex;
             if (!std::binary_search(lightSlots.begin(), lightSlots.end(), cookieSlot)) continue;
-            const uint32_t viewCount = light.settings.castShadows && light.settings.policy != VansShadowPolicy::Disabled &&
-                light.settings.shadowCasterMask ? (point ? 6u : 1u) : 0u;
+            const bool shadows = light.settings.castShadows && light.settings.policy != VansShadowPolicy::Disabled &&
+                light.settings.shadowCasterMask;
+            if (rect)
+            {
+                if (light.gpuLightIndex >= frame.light.rectLights.size()) return false;
+                const auto& values = frame.light.rectLights[light.gpuLightIndex];
+                const uint32_t views = shadows ? (values.m_TwoSided > 0.5f ? 2u : 1u) : 0u;
+                m_RectLights.push_back({light, values, cookieSlot, views});
+                m_ViewCapacity += views;
+                continue;
+            }
+            const uint32_t viewCount = shadows ? (point ? 6u : 1u) : 0u;
             if (point && light.gpuLightIndex < frame.light.pointLights.size())
             {
                 const auto& values = frame.light.pointLights[light.gpuLightIndex];
@@ -156,7 +176,8 @@ namespace VansGraphics
             else return false;
             m_ViewCapacity += viewCount;
         }
-        if (m_PunctualLights.size() > MaxPunctualLights || m_ViewCapacity > MaxPunctualViews) return false;
+        if (m_PunctualLights.size() > MaxPunctualLights || m_RectLights.size() > VANS_MAX_RECT_LIGHTS ||
+            m_ViewCapacity > MaxPunctualViews || sizeof(CapturePunctualData) > m_Device.GetDeviceProperties().limits.maxStorageBufferRange) return false;
 
         std::vector<VansRenderBoundsIndex::Entry> casterEntries;
         for (auto* node : nodes)
@@ -221,6 +242,7 @@ namespace VansGraphics
             m_TileSize = m_ViewCapacity <= 128 ? 256 : 128;
             m_TilesPerRow = uint32_t(std::ceil(std::sqrt(float(m_ViewCapacity))));
             const uint32_t extent = m_TileSize * m_TilesPerRow;
+            if (extent > m_Device.GetDeviceProperties().limits.maxImageDimension2D) return false;
             if (!m_PunctualDepth.CreateVulkanImage(device, {extent, extent, 1}, VK_FORMAT_D32_SFLOAT,
                 1, 1, VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                 VK_SAMPLE_COUNT_1_BIT, false, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, true))
@@ -244,7 +266,7 @@ namespace VansGraphics
         VANS_LOG("[ReflectionProbe] Local sun workspace ready: opaqueCasters=" << m_Casters.size()
             << " direction=" << m_DirectionIntensity.x << ',' << m_DirectionIntensity.y << ',' << m_DirectionIntensity.z
             << " intensity=" << m_DirectionIntensity.w << " layers=" << LayerCount << " resolution=" << Resolution
-            << " punctualLights=" << m_PunctualLights.size() << " punctualViews=" << m_ViewCapacity
+            << " punctualLights=" << m_PunctualLights.size() << " rectLights=" << m_RectLights.size() << " punctualViews=" << m_ViewCapacity
             << " punctualTileSize=" << m_TileSize);
         return true;
     }
@@ -396,6 +418,37 @@ namespace VansGraphics
                 block.gutter = TileGutter;
                 view.worldToShadow = toVulkanDepth * BuildPunctualShadowMatrix(light, face, block);
                 // Clip W is forward distance, and row X has magnitude cot(halfFov).
+                const auto& matrix = view.worldToShadow;
+                const float texelScale = 2.0f / (float(m_TileSize) * glm::length(glm::vec3(
+                    matrix[0][0], matrix[1][0], matrix[2][0])));
+                view.tileAndScale = {float((usedViews % m_TilesPerRow) * m_TileSize),
+                    float((usedViews / m_TilesPerRow) * m_TileSize), texelScale, light.settings.sourceRadius};
+                VansWorldShadowData cast{};
+                cast.viewProjection = matrix;
+                cast.lightDirection = glm::vec4(-matrix[0][3], -matrix[1][3], -matrix[2][3], 0.0f);
+                cast.state = {1, 0, m_TileSize, 0};
+                stageView(LayerCount + usedViews, cast);
+                viewMasks.push_back(light.settings.shadowCasterMask);
+            }
+        }
+        for (const auto& source : m_RectLights)
+        {
+            const auto& light = source.shadow;
+            const auto delta = light.position - glm::clamp(light.position, receivers.min, receivers.max);
+            if (!(glm::dot(delta, delta) < light.radius * light.radius)) continue;
+            auto& output = punctual.rectLights[punctual.info.w++];
+            output.values = source.values;
+            output.indices = {int(source.cookieSlot), int(usedViews), int(source.viewCount), 0};
+            output.bias = {light.settings.normalBiasTexels, light.settings.depthBiasTexels, 0.0f, 0.0f};
+            for (uint32_t face = 0; face < source.viewCount; ++face, ++usedViews)
+            {
+                auto& view = punctual.views[usedViews];
+                VansShadowAtlasBlock block;
+                block.resolution = uint16_t(m_TileSize);
+                block.gutter = TileGutter;
+                auto sided = light;
+                if (face) sided.direction = -sided.direction;
+                view.worldToShadow = toVulkanDepth * BuildPunctualShadowMatrix(sided, 0, block);
                 const auto& matrix = view.worldToShadow;
                 const float texelScale = 2.0f / (float(m_TileSize) * glm::length(glm::vec3(
                     matrix[0][0], matrix[1][0], matrix[2][0])));

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace Vans { struct VansOpenAssetDocument; }
 namespace Vans::EditorAPI { class IAnimationEditorAPI; class IAssetEditorAPI; }
@@ -24,17 +25,19 @@ namespace VansGraphics
 	private:
 		bool DecodeDocument();
 		bool CommitDocument();
+		bool HasDocumentConflict() const;
 		bool Save(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
 		bool Undo();
 		bool Redo();
 		void RefreshSkeleton();
 		void Recompile();
 		void DrawToolbar(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
+		void DrawWorkspace();
 		void DrawSkeletonTree();
 		void DrawSkeletonPreview();
 		void DrawRulesPanel();
 		void DrawDiagnostics();
-		void DrawBoneTreeNode(int boneIndex);
+		void DrawBoneTreeNode(int boneIndex, const std::vector<bool>& visible);
 		void SelectBone(int boneIndex);
 		void AddRule(Vans::EditorAPI::VansBoneMaskRuleModeDTO mode);
 		void ApplyTemplate(const char* templateName);
@@ -53,6 +56,8 @@ namespace VansGraphics
 		Vans::EditorAPI::VansBoneMaskDocumentDTO m_Asset;
 		Vans::EditorAPI::BoneMaskCompileResult m_Compiled;
 		Vans::EditorAPI::AssetSkeletonSnapshot m_Skeleton;
+		std::vector<int> m_BoneRoots;
+		std::vector<std::vector<int>> m_BoneChildren;
 		std::unordered_set<int> m_SelectedBones;
 		int m_SelectedRule = -1;
 		char m_Search[128]{};

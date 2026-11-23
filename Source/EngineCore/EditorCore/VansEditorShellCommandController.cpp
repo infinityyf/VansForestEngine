@@ -2,6 +2,17 @@
 
 namespace VansGraphics
 {
+	VansEditorAuthoringShortcuts VansEditorShellCommandController::PollAuthoringShortcuts(ImGuiInputFlags route)
+	{
+		if (ImGui::GetIO().WantTextInput)
+			return {};
+		return {
+			ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, route),
+			ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Z, route),
+			ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Y, route)
+		};
+	}
+
 	VansEditorShellShortcutResolution VansEditorShellCommandController::ResolveShortcut(
 		const VansEditorShellShortcutState& state)
 	{

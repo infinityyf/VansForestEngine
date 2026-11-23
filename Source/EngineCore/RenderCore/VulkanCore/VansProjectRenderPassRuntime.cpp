@@ -445,56 +445,96 @@ bool VansProjectRenderPassRuntime::Prepare(VansVKDevice& backend,VansScene& scen
         }
     }
     if (m_Owner) backend.RetireAfterCurrentFrame([old=std::move(m_Owner)] {});
-    m_Owner=std::move(candidate);++m_Generation;PublishSnapshot();error.clear();return true;
+    m_Owner=std::move(candidate);++m_Generation;ClearSubmittedExports();PublishSnapshot();error.clear();return true;
 }
 const std::vector<VansSubmitResourceAccess>& VansProjectRenderPassRuntime::RecordedResources() const { return m_RecordedResources; }
-bool VansProjectRenderPassRuntime::BindOutputDescriptors(VkDevice device, VkDescriptorSet globalSet, VkDescriptorImageInfo neutral) const
+void VansProjectRenderPassRuntime::ResetOutputBindings()
 {
     VANS_ASSERT_RENDER_THREAD();
-    if (!device || !globalSet || !neutral.imageView || !neutral.sampler) return false;
-    std::array<VkDescriptorImageInfo,Vans::VansProjectRenderTextureSlotCount> images;
-    images.fill(neutral);
-    if (m_Owner) for (std::size_t pi=0;pi<m_Owner->passes.size();++pi)
-    {
-        auto& pass=m_Owner->passes[pi];
-        if (pass.lastSubmittedSlot==UINT32_MAX) continue;
-        const auto& definitions=m_Owner->configuration->passes[pi].definition.targets;
-        for (std::size_t ti=0;ti<definitions.size();++ti)
-        {
-            const auto slot=definitions[ti].exportSlot;
-            if (slot==UINT32_MAX) continue;
-            if (slot>=images.size()) return false;
-            auto& image=pass.targetSlots[pass.lastSubmittedSlot].targets[ti];
-            images[slot]={image.GetSampler(),image.GetImageView(),VK_IMAGE_LAYOUT_GENERAL};
-        }
-    }
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet=globalSet;write.dstBinding=GLOBAL_BINDING_PROJECT_RENDER_TEXTURES;
-    write.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.descriptorCount=static_cast<std::uint32_t>(images.size());write.pImageInfo=images.data();
-    vkUpdateDescriptorSets(device,1,&write,0,nullptr);
-    return true;
+    m_OutputBindings = {};
 }
-std::vector<VansSubmitResourceAccess> VansProjectRenderPassRuntime::ExportedReadResources() const
+
+VansProjectRenderPassRuntime::OutputBindingResult VansProjectRenderPassRuntime::BindOutputDescriptors(
+    VkDevice device, std::uint32_t slot, VkDescriptorSet globalSet, VkDescriptorImageInfo neutral)
 {
     VANS_ASSERT_RENDER_THREAD();
-    std::vector<VansSubmitResourceAccess> result;
-    if (m_Owner) for (std::size_t pi=0;pi<m_Owner->passes.size();++pi)
+    if (!device || !globalSet || !neutral.imageView || !neutral.sampler || slot >= m_OutputBindings.size())
+        return OutputBindingResult::Invalid;
+
+    const auto sameImage = [](const VkDescriptorImageInfo& lhs, const VkDescriptorImageInfo& rhs)
     {
-        auto& pass=m_Owner->passes[pi];
-        if (pass.lastSubmittedSlot==UINT32_MAX) continue;
-        const auto& config=m_Owner->configuration->passes[pi];
-        for (std::size_t ti=0;ti<config.definition.targets.size();++ti)
+        return lhs.sampler == rhs.sampler && lhs.imageView == rhs.imageView && lhs.imageLayout == rhs.imageLayout;
+    };
+    auto& bound = m_OutputBindings[slot];
+    if (bound.set == globalSet && bound.revision == m_ExportRevision && sameImage(bound.neutral, neutral))
+        return OutputBindingResult::Unchanged;
+
+    auto images = m_SubmittedExportImages;
+    for (auto& image : images)
+        if (!image.imageView)
+            image = neutral;
+
+    const bool changed = bound.set != globalSet || bound.generation != m_ExportGeneration ||
+        !std::equal(images.begin(), images.end(), bound.images.begin(), sameImage);
+    if (changed)
+    {
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = globalSet;
+        write.dstBinding = GLOBAL_BINDING_PROJECT_RENDER_TEXTURES;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.descriptorCount = static_cast<std::uint32_t>(images.size());
+        write.pImageInfo = images.data();
+        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    }
+    bound = {globalSet, m_ExportRevision, m_ExportGeneration, neutral, images};
+    return changed ? OutputBindingResult::Written : OutputBindingResult::Unchanged;
+}
+
+const std::vector<VansSubmitResourceAccess>& VansProjectRenderPassRuntime::ExportedReadResources() const
+{
+    VANS_ASSERT_RENDER_THREAD();
+    return m_SubmittedExportReads;
+}
+
+void VansProjectRenderPassRuntime::RefreshSubmittedExports()
+{
+    const bool hadExports = !m_SubmittedExportReads.empty();
+    m_SubmittedExportReads.clear();
+    m_SubmittedExportImages = {};
+    for (std::size_t pi = 0; pi < m_Owner->passes.size(); ++pi)
+    {
+        auto& pass = m_Owner->passes[pi];
+        if (pass.lastSubmittedSlot == UINT32_MAX)
+            continue;
+        const auto& config = m_Owner->configuration->passes[pi];
+        for (std::size_t ti = 0; ti < config.definition.targets.size(); ++ti)
         {
-            const auto& definition=config.definition.targets[ti];
-            if (definition.exportSlot==UINT32_MAX) continue;
-            auto& image=pass.targetSlots[pass.lastSubmittedSlot].targets[ti];
-            result.push_back(ImageAccess("project:"+config.guid.ToString()+"/"+definition.name+"/slot"+std::to_string(pass.lastSubmittedSlot),
-                image,false,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_ACCESS_SHADER_READ_BIT));
+            const auto& definition = config.definition.targets[ti];
+            if (definition.exportSlot >= m_SubmittedExportImages.size())
+                continue;
+            auto& image = pass.targetSlots[pass.lastSubmittedSlot].targets[ti];
+            m_SubmittedExportImages[definition.exportSlot] =
+                {image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
+            m_SubmittedExportReads.push_back(ImageAccess(
+                "project:" + config.guid.ToString() + "/" + definition.name + "/slot" + std::to_string(pass.lastSubmittedSlot),
+                image, false, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_ACCESS_SHADER_READ_BIT));
         }
     }
-    return result;
+    m_ExportGeneration = m_SubmittedExportReads.empty() ? 0 : m_Owner->generation;
+    if (hadExports || !m_SubmittedExportReads.empty())
+        ++m_ExportRevision;
 }
+
+void VansProjectRenderPassRuntime::ClearSubmittedExports()
+{
+    if (m_SubmittedExportReads.empty())
+        return;
+    m_SubmittedExportReads.clear();
+    m_SubmittedExportImages = {};
+    m_ExportGeneration = 0;
+    ++m_ExportRevision;
+}
+
 VansProjectRenderPassRuntimeSnapshot VansProjectRenderPassRuntime::CaptureSnapshot() const
 { std::lock_guard<std::mutex> lock(m_SnapshotMutex); return m_Snapshot; }
 void VansProjectRenderPassRuntime::PublishSnapshot(const std::string& error)
@@ -529,10 +569,13 @@ void VansProjectRenderPassRuntime::Release(VansVKDevice& device)
     VANS_ASSERT_RENDER_THREAD();
     if (!m_Owner && m_RecordedResources.empty() && m_RecordedPasses.empty()) return;
     if (m_Owner) device.RetireAfterCurrentFrame([owner = std::move(m_Owner)] {});
+    ClearSubmittedExports();
     m_RecordedResources.clear(); m_RecordedPasses.clear(); PublishSnapshot();
 }
 void VansProjectRenderPassRuntime::ShutdownAtIdle()
 {
+    ClearSubmittedExports();
+    m_OutputBindings = {};
     m_Owner.reset(); m_RecordedResources.clear(); m_RecordedPasses.clear(); PublishSnapshot();
 }
 bool VansProjectRenderPassRuntime::ValidateShaderCandidate(const std::string& name,
@@ -572,17 +615,25 @@ void VansProjectRenderPassRuntime::ResolveSubmission(bool submitted)
         pass.diagnostic = pass.pendingDiagnostic;
         pass.diagnostic.submitted = pass.pendingDiagnostic.enabled;
     }
+    bool exportSlotsChanged = false;
     if (submitted && m_Owner) for (const auto i : m_RecordedPasses)
-    { auto& pass = m_Owner->passes[i]; pass.targetSlots[pass.recordedTargetSlot].initialized = true;
-      pass.targetSlots[pass.recordedTargetSlot].worldTexelOrigin = pass.recordedWorldTexelOrigin;
-      pass.targetSlots[pass.recordedTargetSlot].worldRect = pass.recordedWorldRect;
-      pass.previousSubmittedSlot = pass.lastSubmittedSlot; pass.lastSubmittedSlot = pass.recordedTargetSlot; }
+    {
+        auto& pass = m_Owner->passes[i];
+        auto& target = pass.targetSlots[pass.recordedTargetSlot];
+        target.initialized = true;
+        target.worldTexelOrigin = pass.recordedWorldTexelOrigin;
+        target.worldRect = pass.recordedWorldRect;
+        exportSlotsChanged |= pass.lastSubmittedSlot != pass.recordedTargetSlot;
+        pass.previousSubmittedSlot = pass.lastSubmittedSlot;
+        pass.lastSubmittedSlot = pass.recordedTargetSlot;
+    }
     if (m_Owner) for (const auto i : m_RecordedPasses)
     {
         auto& pass = m_Owner->passes[i]; auto& target = pass.targetSlots[pass.recordedTargetSlot];
         for (auto& image : target.targets) image.SetTrackedImageLayout(target.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
     }
     m_RecordedPasses.clear();
+    if (exportSlotsChanged) RefreshSubmittedExports();
     if (submitted) PublishSnapshot();
 }
 
@@ -604,6 +655,7 @@ bool VansProjectRenderPassRuntime::Record(VansVKDevice& backend, VansScene& scen
     const auto commitOwner = [&] {
         if (!replacingOwner) return;
         if (previousOwner) backend.RetireAfterCurrentFrame([old = previousOwner] {});
+        ClearSubmittedExports();
         ++m_Generation;
     };
     if (!frame.configuration || frame.configuration->passes.empty()) { Release(backend); error.clear(); return true; }

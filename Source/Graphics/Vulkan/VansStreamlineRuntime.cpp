@@ -10,6 +10,8 @@
 #endif
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <sstream>
@@ -69,6 +71,16 @@ namespace
 			VANS_LOG_ERROR("[Streamline] " << message);
 			break;
 		case sl::LogType::eWarn:
+			if (std::strstr(message, "Exceeded VRAM budget") != nullptr)
+			{
+				// Sustained pressure can produce this warning on every successful dispatch.
+				static std::atomic<std::int64_t> nextBudgetLogSecond{0};
+				const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count();
+				auto next = nextBudgetLogSecond.load(std::memory_order_relaxed);
+				if (now < next || !nextBudgetLogSecond.compare_exchange_strong(
+					next, now + 5, std::memory_order_relaxed)) break;
+			}
 			VANS_LOG_WARN("[Streamline] " << message);
 			break;
 		default:
@@ -517,8 +529,12 @@ namespace VansGraphics
 
 		const sl::BaseStructure* inputs[] = { &viewport };
 		auto* evaluate = reinterpret_cast<PFun_slEvaluateFeature*>(m_EvaluateFeature);
-		return evaluate(
-			sl::kFeatureDLSS, *frameToken, inputs, 1, commandBuffer) == sl::Result::eOk;
+		const sl::Result result = evaluate(sl::kFeatureDLSS, *frameToken, inputs, 1, commandBuffer);
+		// Streamline 2.11 reports this budget warning only after evaluation succeeds.
+		if (result == sl::Result::eOk || result == sl::Result::eWarnOutOfVRAM)
+			return true;
+		VANS_LOG_WARN("[DLSS] slEvaluateFeature returned " << static_cast<int>(result));
+		return false;
 #endif
 	}
 

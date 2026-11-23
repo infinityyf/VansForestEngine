@@ -21,14 +21,29 @@ namespace VansRuntime
     std::shared_ptr<VansUIComponentInstance> VansUIComponentRegistry::LoadComponent(
         const std::string& configAssetGuid)
     {
-        std::shared_ptr<const VansUIAssetDocument> document;
         std::string error;
+        auto component = CreateComponent(configAssetGuid, VansUIDocumentUsage::Scene, error);
+        if (component)
+            m_Components.emplace(component->GetHandleId(), component);
+        else
+            VANS_LOG_ERROR("[RuntimeUI] " << configAssetGuid << ": " << error);
+        return component;
+    }
+
+    std::shared_ptr<VansUIComponentInstance> VansUIComponentRegistry::LoadComponentPreview(
+        const std::string& configAssetGuid, std::string& error)
+    {
+        return CreateComponent(configAssetGuid, VansUIDocumentUsage::Offscreen, error);
+    }
+
+    std::shared_ptr<VansUIComponentInstance> VansUIComponentRegistry::CreateComponent(
+        const std::string& configAssetGuid, VansUIDocumentUsage usage, std::string& error)
+    {
+        error.clear();
+        std::shared_ptr<const VansUIAssetDocument> document;
         if (!VansUIAssetResolver::ResolveDocument(
             configAssetGuid, Vans::VansAssetType::UIComponent, document, error))
-        {
-            VANS_LOG_ERROR("[RuntimeUI] Failed to resolve UI component asset '" << configAssetGuid << "': " << error);
             return nullptr;
-        }
 
         VansUIComponentConfig config;
         config.sourceAssetGuid = configAssetGuid;
@@ -36,24 +51,26 @@ namespace VansRuntime
         if (!VansUIComponentConfigReader::Read(document->root, config, diagnostics) ||
             !VansUIDocumentValidator::ValidateComponentConfig(config, diagnostics))
         {
-            for (const std::string& diagnostic : diagnostics)
-                VANS_LOG_ERROR("[RuntimeUI] " << configAssetGuid << ": " << diagnostic);
+            for (const auto& diagnostic : diagnostics)
+            {
+                if (!error.empty())
+                    error += '\n';
+                error += diagnostic;
+            }
             return nullptr;
         }
 
-        auto uiDocument = VansUISystem::Get().LoadDocument(config.xamlAssetGuid);
+        auto uiDocument = VansUISystem::Get().LoadDocument(config.xamlAssetGuid, usage);
         if (!uiDocument)
         {
-            VANS_LOG_ERROR("[RuntimeUI] Failed to resolve UI component XAML '" << config.xamlAssetGuid << "'");
+            error = "Failed to load UI component XAML " + config.xamlAssetGuid;
             return nullptr;
         }
 
-        auto component = std::make_shared<VansUIComponentInstance>(
-            AllocateUIHandle(),
+        return std::make_shared<VansUIComponentInstance>(
+            usage == VansUIDocumentUsage::Scene ? AllocateUIHandle() : kInvalidUIHandle,
             std::move(config),
             std::move(uiDocument));
-        m_Components[component->GetHandleId()] = component;
-        return component;
     }
 
     std::shared_ptr<VansUIComponentInstance> VansUIComponentRegistry::GetComponent(

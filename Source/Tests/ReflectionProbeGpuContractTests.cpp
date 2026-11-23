@@ -211,8 +211,8 @@ namespace
     {
         auto root = std::filesystem::current_path();
         const std::filesystem::path relative = pages
-            ? "EngineAssets/Validation/ReflectionProbe/ReflectionProbePagesContractcomp.spv"
-            : "EngineAssets/Validation/ReflectionProbe/ReflectionProbeIndexContractcomp.spv";
+            ? "Source/Tests/Fixtures/ReflectionProbe/ReflectionProbePagesContractcomp.spv"
+            : "Source/Tests/Fixtures/ReflectionProbe/ReflectionProbeIndexContractcomp.spv";
         for (;;)
         {
             if (std::filesystem::exists(root / relative)) return root / relative;

@@ -19,9 +19,6 @@ namespace VansGraphics
 		static VansMaterial* CreateMaterialForType(VansMaterialType materialType);
 		static void PopulateMaterialPassShaders(VansScene& scene, VansMaterial* material, VansMaterialType materialType);
 		static void ApplyMaterialShaderOverrides(VansScene& scene, VansMaterial* material);
-		static VansTexture* ResolveMaterialTexture(VansScene& scene, const Vans::VansSceneMaterialConfig& sceneMaterial,
-			const char* key, bool coveredByMaterialTable = false);
-		static VansTexture* ResolveMaterialTextureOrDefault(VansScene& scene, const Vans::VansSceneMaterialConfig& sceneMaterial, const char* key, const char* fallback);
 		static std::unique_ptr<IVansRenderThreadTransaction> PrepareRendererMaterialBindings(
 			VansScene& scene, std::string entityGuid,
 			Vans::VansSceneModelMaterialBindings before, Vans::VansSceneModelMaterialBindings after);
@@ -31,7 +28,9 @@ namespace VansGraphics
 			std::unordered_set<std::string>& textureGuids);
 		static bool ApplyShaderBindings(VansScene& scene, const std::string& guid,
 			const Vans::VansSceneMaterialConfig& before, const Vans::VansSceneMaterialConfig& after, std::string& error);
-		static bool PopulateMaterial(VansScene& scene, VansMaterial* material, VansMaterialType materialType, const Vans::VansSceneMaterialConfig& sceneMaterial, std::string& error);
-		static bool LoadMaterials(VansScene& scene, const Vans::VansSceneMaterialConfigs& materialData, std::string& error);
+		static bool PopulateMaterial(VansScene& scene, VansMaterial* material, VansMaterialType materialType, const Vans::VansSceneMaterialConfig& sceneMaterial,
+			const Vans::VansSceneProjectContext& project, std::string& error);
+		static bool LoadMaterials(VansScene& scene, const Vans::VansSceneMaterialConfigs& materialData,
+			const Vans::VansSceneProjectContext& project, std::string& error);
 	};
 }

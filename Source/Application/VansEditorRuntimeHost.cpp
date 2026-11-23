@@ -1,4 +1,4 @@
-﻿#include "VansEditorRuntimeHost.h"
+#include "VansEditorRuntimeHost.h"
 
 #include "../EngineCore/AudioCore/VansAudioDeviceConfig.h"
 #include "../EngineCore/EditorCore/VansEditorWindow.h"
@@ -13,7 +13,7 @@
 #include "../EngineCore/RenderCore/VansRenderSystem.h"
 #include "../EngineCore/RenderCore/VansScene.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
-#include "../EngineCore/RenderCore/VulkanCore/VansGUIVulkanBackEnd.h"
+#include "../EditorBackend/Vulkan/VansGUIVulkanBackEnd.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RuntimeUI/Public/VansUISystem.h"
 #include "../EngineCore/Util/VansLog.h"
@@ -141,20 +141,23 @@ bool VansEditorRuntimeHost::StartGraphicsSystem()
 	VansEditorWindow::AttachEditorAPIHost(*this);
 	m_EditorAPIAttached = true;
 
-	if (!VansEditorWindow::CreateVansEditorWindow(1280 * 2, 720 * 2, VULKAN))
+	std::string windowError;
+	if (!m_Window.Create(1280 * 2, 720 * 2, "ForestEngine", windowError))
 	{
-		VANS_LOG_ERROR("[ForestEngine] Failed to create editor window!");
+		VANS_LOG_ERROR("[ForestEngine] Failed to create editor window: " << windowError);
 		return false;
 	}
-	m_WindowCreated = true;
 	VANS_LOG("[ForestEngine] Editor window created");
+	if (!VansEditorWindow::InitializeEditorShell(m_Window))
+		return false;
+	m_EditorShellInitialized = true;
 
 	if (const char* autoProject = std::getenv("FORESTENGINE_AUTOPEN_PROJECT"))
 		VansEditorWindow::QueueProjectOpenForAutomation(autoProject);
 	if (std::getenv("FORESTENGINE_AUTOPEN_SKELETON_DEBUG"))
 		VansEditorWindow::EnableSkeletonDebugForAutomation();
 
-	auto device = std::make_unique<VansVKDevice>(VkExtent2D{1280, 720}, &VansEditorWindow::NativeWindow());
+	auto device = std::make_unique<VansVKDevice>(VkExtent2D{1280, 720}, &m_Window, VansPresentationMode::Offscreen, true);
 	if (!device->IsInitialized())
 	{
 		VANS_LOG_ERROR("[ForestEngine] Failed to initialize Vulkan device!");
@@ -185,17 +188,6 @@ bool VansEditorRuntimeHost::StartGraphicsSystem()
 	}
 	VANS_LOG("[ForestEngine] Engine shaders registered and loaded");
 
-	if (const char* cookedOutput = std::getenv("FORESTENGINE_COOKED_SHADER_OUTPUT"))
-	{
-		std::string error;
-		if (!VansShaderManager::Get().ExportCookedShaderArtifacts(cookedOutput, error))
-		{
-			VANS_LOG_ERROR("[ShaderCook] " << error);
-			return false;
-		}
-		VANS_LOG("[ShaderCook] Exported active shader artifacts to " << cookedOutput);
-	}
-
 	return true;
 }
 
@@ -203,12 +195,6 @@ void VansEditorRuntimeHost::Run()
 {
 	if (m_State != Vans::VansRuntimeLifecycleState::GraphicsReady)
 		return;
-	if (std::getenv("FORESTENGINE_COOK_SHADERS_AND_EXIT") != nullptr)
-	{
-		VANS_LOG("[ShaderCook] Cook-only launch completed; skipping main loop");
-		return;
-	}
-
 	m_Camera = std::make_unique<VansCamera>(m_Device.get());
 	m_State = Vans::VansRuntimeLifecycleState::Running;
 	if (!RunEditorLoop())
@@ -272,7 +258,7 @@ bool VansEditorRuntimeHost::RunEditorLoop()
 	m_Services.StartSimulation();
 	VANS_LOG("[ForestEngine] Physics simulation started");
 
-	VansEditorWindow::StartEditorLoop(*m_Camera, *m_RenderSystem);
+	VansEditorWindow::StartEditorLoop(m_Window, *m_Camera, *m_RenderSystem);
 	if (m_RenderSystem->GetState() == VansGraphics::VansRenderSystemState::Fatal)
 		VANS_LOG("[ForestEngine] Render execution ended in a terminal state; continuing shutdown.");
 	else if (!m_RenderSystem->Quiesce())
@@ -296,7 +282,8 @@ void VansEditorRuntimeHost::ResetRenderExecutionAfterFailure()
 
 bool VansEditorRuntimeHost::HasAcquiredResources() const
 {
-	return m_Services.HasActiveResources() || m_WindowCreated || m_ShadersRegistered ||
+	return m_Services.HasActiveResources() || m_Window.GetNativeWindowHandle() ||
+		m_EditorShellInitialized || m_ShadersRegistered ||
 		m_UiInitializationAttempted || m_EditorAPIAttached || m_Device || m_GuiBackend || m_Scene || m_Camera || m_RenderSystem;
 }
 
@@ -365,6 +352,8 @@ void VansEditorRuntimeHost::ReleaseAcquiredResources(Vans::VansRuntimeLifecycleS
 			VANS_LOG("[ForestEngine] Deferred GPU deletes drained before GUI teardown");
 	}
 
+	if (m_GuiBackend) m_GuiBackend->DestroyPlatformWindows();
+
 	if (m_RenderSystem)
 	{
 		if (m_GuiBackend &&
@@ -392,15 +381,14 @@ void VansEditorRuntimeHost::ReleaseAcquiredResources(Vans::VansRuntimeLifecycleS
 		VANS_LOG("[ForestEngine] GUI backend shutdown complete");
 	}
 
-	if (m_WindowCreated)
+	if (m_EditorShellInitialized)
 	{
 		if (m_EditorAPI)
 			m_EditorAPI->BindSceneAuthoring(nullptr);
 		m_AuthoringSceneDocument = nullptr;
 		m_AuthoringSceneEdits = nullptr;
-		VansEditorWindow::DestroyVansEditorWindow();
-		m_WindowCreated = false;
-		VANS_LOG("[ForestEngine] Editor window released");
+		VansEditorWindow::ShutdownEditorShell();
+		m_EditorShellInitialized = false;
 	}
 	if (m_Services.HasActiveResources())
 	{
@@ -437,6 +425,12 @@ void VansEditorRuntimeHost::ReleaseAcquiredResources(Vans::VansRuntimeLifecycleS
 		m_GuiBackend.reset();
 		::m_GUIBackEnd = nullptr;
 		VANS_LOG("[ForestEngine] GUI backend released");
+	}
+
+	if (m_Window.GetNativeWindowHandle())
+	{
+		m_Window.Destroy();
+		VANS_LOG("[ForestEngine] Editor window released");
 	}
 
 	if (m_Services.HasActiveResources())

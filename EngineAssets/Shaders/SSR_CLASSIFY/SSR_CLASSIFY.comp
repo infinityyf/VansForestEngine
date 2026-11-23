@@ -3,6 +3,7 @@
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
 #include "../Common/SSRRay.glsl"
+#include "../Common/SSRResolution.h"
 #include "../BRDF/ReflectionProbeData.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -32,12 +33,13 @@ void main()
         activeMask[lane] = 0u;
     barrier();
 
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (all(lessThan(pixel, ivec2(ScreenParams.xy))))
+    ivec2 tracePixel = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(tracePixel, imageSize(traceRadiance))))
     {
-        imageStore(traceRadiance, pixel, vec4(0.0));
-        imageStore(traceDistance, pixel, vec4(0.0));
+        imageStore(traceRadiance, tracePixel, vec4(0.0));
+        imageStore(traceDistance, tracePixel, vec4(0.0));
 
+        ivec2 pixel = VansSSRSourcePixel(tracePixel, ivec2(ScreenParams.xy), uint(FrameIndex));
         vec4 position = texelFetch(inputPosition, pixel, 0);
         vec3 normal = texelFetch(inputNormal, pixel, 0).xyz;
         float roughness = texelFetch(inputRoughness, pixel, 0).a;

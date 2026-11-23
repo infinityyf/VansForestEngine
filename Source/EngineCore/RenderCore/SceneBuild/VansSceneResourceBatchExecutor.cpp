@@ -3,6 +3,8 @@
 #include "../VansScene.h"
 #include "VansSceneProjectResourceBuilder.h"
 #include "VansSceneResourceArtifactPrewarmer.h"
+#include "VansSceneShaderPrograms.h"
+#include "../VansShaderManager.h"
 #include "../VulkanCore/VansVKDevice.h"
 #include "../VulkanCore/VansTexture.h"
 #include "../../ProjectSystem/VansProjectManager.h"
@@ -64,14 +66,15 @@ void VansSceneResourceBatchExecutor::FinalizeResourceBatch(VansScene& scene)
 }
 
 bool VansSceneResourceBatchExecutor::Execute(VansScene& scene, const Vans::VansSceneResourceBuildPlan& resourcePlan,
-	const Vans::VansSerializedValue& sceneDocument,
-	std::vector<Vans::VansSceneTextureResourceRequest>* textureReadmissions)
+	Vans::VansProjectManager& project, const Vans::VansSerializedValue& sceneDocument,
+	std::vector<Vans::VansSceneTextureResourceRequest>* textureReadmissions,
+	std::vector<VansPreparedProjectShaderReplacement>* shaderReplacements)
 {
-    auto& project = Vans::VansProjectManager::Get();
     Vans::VansSceneResourceBuildPlan meshArtifacts;
     meshArtifacts.meshes = resourcePlan.meshes;
     PrewarmEditorBatch(project, meshArtifacts);
-    return ExecuteBatch(scene, resourcePlan, EditorLoadContext(project), &sceneDocument, textureReadmissions);
+    const EditorBatch editor{project, sceneDocument, textureReadmissions, shaderReplacements};
+    return ExecuteBatch(scene, resourcePlan, EditorLoadContext(project), &editor);
 }
 
 bool VansSceneResourceBatchExecutor::Execute(
@@ -79,16 +82,28 @@ bool VansSceneResourceBatchExecutor::Execute(
 	const Vans::VansSceneResourceBuildPlan& resourcePlan,
 	const Vans::VansSceneResourceLoadContext& loadContext)
 {
-	return ExecuteBatch(scene, resourcePlan, loadContext, nullptr, nullptr);
+	return ExecuteBatch(scene, resourcePlan, loadContext, nullptr);
 }
 
 bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 	const Vans::VansSceneResourceBuildPlan& resourcePlan, const Vans::VansSceneResourceLoadContext& loadContext,
-	const Vans::VansSerializedValue* sceneDocument,
-	std::vector<Vans::VansSceneTextureResourceRequest>* textureReadmissions)
+	const EditorBatch* editor)
 {
 	VANS_PROFILE_SCOPE("SceneLoad.ResourceBatch", Vans::ProfileCategory::IO);
 	const auto totalStart = SceneLoadClock::now();
+
+	auto& shaderRegistry = VansShaderManager::Get();
+	std::vector<VansShaderEntry> shaders;
+	std::vector<VansShaderEntry> shaderChanges;
+	auto* shaderReplacements = editor ? editor->shaderReplacements : nullptr;
+	std::string shaderError;
+	if (!PrepareSceneShaderPrograms(resourcePlan.shaders, loadContext, shaders, shaderError) ||
+		!ValidateRegisteredSceneShaderPrograms(shaders, shaderRegistry, shaderError,
+			shaderReplacements ? &shaderChanges : nullptr))
+	{
+		VANS_LOG_ERROR("[SceneResource] " << shaderError);
+		return false;
+	}
 
 	VansVKDevice* vkDevice = scene.GetRuntimeResourceDevice();
 	if (!vkDevice)
@@ -109,11 +124,13 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 	const auto* textures = &resourcePlan.textures;
 	Vans::VansSceneResourceBuildPlan importedTextures;
 	std::optional<Vans::VansSceneResourceLoadContext> textureContext;
-	if (sceneDocument)
+	auto* textureReadmissions = editor ? editor->textureReadmissions : nullptr;
+	if (editor)
 	{
 		importedTextures.textures = *textures;
 		std::string error;
-		if (!VansSceneProjectResourceBuilder::IncludeImportedModelTextures(scene, *sceneDocument, importedTextures.textures, error))
+		if (!VansSceneProjectResourceBuilder::IncludeImportedModelTextures(
+			scene, editor->project, editor->document, importedTextures.textures, error))
 		{
 			VANS_LOG_ERROR("[SceneResource] Imported model texture planning failed: " << error);
 			return false;
@@ -136,9 +153,8 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 		}
         if (!importedTextures.textures.empty())
         {
-            auto& project = Vans::VansProjectManager::Get();
-            PrewarmEditorBatch(project, importedTextures);
-            textureContext = EditorLoadContext(project);
+            PrewarmEditorBatch(editor->project, importedTextures);
+            textureContext = EditorLoadContext(editor->project);
         }
 		textures = &importedTextures.textures;
 	}
@@ -190,17 +206,28 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 	scene.LoadProjectVideoResources(resolvedVideos);
 	LogSceneLoadPhase("resource.video", phaseStart);
 
-	if (resourcePlan.loadRegisteredShaders || !resourcePlan.shaders.empty())
+	if (!shaders.empty())
 	{
 		phaseStart = SceneLoadClock::now();
-		if (!VansSceneProjectResourceBuilder::RegisterShaders(
-			scene,
-			resourcePlan.shaders,
-			loadContext,
-			nativeDevice,
-			resourcePlan.loadRegisteredShaders))
+		// Live materials keep their current Shader until the scene has been unloaded.
+		if (!shaderChanges.empty())
 		{
-			VANS_LOG_ERROR("[SceneResource] Required shader batch failed; resource finalization aborted.");
+			if (!shaderRegistry.PrepareProjectShaderReplacements(shaderChanges, nativeDevice,
+				*shaderReplacements, shaderError))
+			{
+				VANS_LOG_ERROR("[SceneResource] " << shaderError);
+				return false;
+			}
+			shaders.erase(std::remove_if(shaders.begin(), shaders.end(), [&](const auto& entry)
+			{
+				return std::any_of(shaderChanges.begin(), shaderChanges.end(),
+					[&](const auto& change) { return change.assetGuid == entry.assetGuid; });
+			}), shaders.end());
+		}
+		if (!shaderRegistry.InstallProjectShaderPrograms(shaders, nativeDevice,
+			resourcePlan.loadRegisteredShaders, shaderError))
+		{
+			VANS_LOG_ERROR("[SceneResource] " << shaderError);
 			return false;
 		}
 		LogSceneLoadPhase("resource.shaders", phaseStart);

@@ -26,7 +26,7 @@ namespace VansEngine
 		Blend
 	};
 
-	// 每个刚体可附着多个独立形状；位置和旋转均相对骨骼原点。
+	// 形状偏移使用模型长度单位和骨骼旋转基底，几何大小使用物理世界单位。
 	struct RagdollShapeConfig
 	{
 		std::string shapeType = "capsule";
@@ -72,7 +72,7 @@ namespace VansEngine
 	struct RagdollJointConfig
 	{
 		std::string childBoneName;
-		// 显式关节坐标使用父/子骨骼的局部基底，与当前播放姿态无关。
+		// 显式关节帧使用父/子骨骼旋转基底，平移使用模型长度单位。
 		bool hasLocalFrames = false;
 		glm::vec3 parentFramePosition{0.0f}, parentFrameRotation{0.0f};
 		glm::vec3 childFramePosition{0.0f}, childFrameRotation{0.0f};

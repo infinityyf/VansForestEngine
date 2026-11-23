@@ -24,8 +24,7 @@ void EvaluateRectLight_Cloth(RectLightData light, BRDFData brdf, ClothMaterialPa
     EvaluateClothRectangle(area,cloth,brdf.albedo,area.worldToFrame*delta,
         area.worldToFrame*(light.right_range.xyz*light.position_halfW.w),
         area.worldToFrame*(light.up_intensity.xyz*light.normal_halfH.w),d,g,s);
-    float window = clamp(1.0-pow(distanceSquared/max(range*range,1e-6),2.0),0.0,1.0);
-    window = window*window*pow(window*window,max(light.attenuationExp-2.0,0.0));
+    float window = RectLightRangeWindow(distanceSquared, range);
     // 多边形立体角已经包含面积和距离；这里只叠加现有有限范围窗口。
     vec3 radiance = light.color_twoSided.rgb * light.up_intensity.w * window;
     vec3 diffuseRadiance = radiance, ggxRadiance = radiance, sheenRadiance = radiance;
@@ -36,7 +35,7 @@ void EvaluateRectLight_Cloth(RectLightData light, BRDFData brdf, ClothMaterialPa
         float solidAngle;
         vec2 diffuseUV = ComputeRectLightIrradianceUV(light,brdf.positionWS,solidAngle);
         float maxMip = float(textureQueryLevels(rectLightEmissive)-1);
-        float baseLOD = max(0.0,0.5*log2(max(PI/max(solidAngle,1e-6),1.0)));
+        float baseLOD = RectLightEmissionBaseLod(solidAngle);
         float diffuseLOD = clamp(baseLOD+light.texLodBias,0.0,maxMip);
         bool validUV;
         vec3 normal = vec3(area.worldToFrame[0].z,area.worldToFrame[1].z,area.worldToFrame[2].z);
@@ -57,6 +56,7 @@ void AddClothRectLight(uint index, BRDFData brdf, ClothMaterialPayload cloth, Cl
     sampler2DShadow shadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT], bool fallbackSelected, inout LightResult result)
 {
     RectLightData light = GetRectLight(int(index));
+    if (!RectLightAffectsPosition(light, brdf.positionWS)) return;
     light.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET +int(index),brdf.positionWS);
     vec3 d,s;
     EvaluateRectLight_Cloth(light,brdf,cloth,area,d,s);
@@ -161,9 +161,9 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
 #ifdef TILE_LIGHT
     TileLightHeader tileLightHdr = GetFragTileLightHeader();
 
-    for (uint ptk = 0u; ptk < tileLightHdr.pointCount; ++ptk)
+    for (TileLightIterator ptk = GetTilePointLights(tileLightHdr); AdvanceTileLight(ptk);)
     {
-        uint i = tileLightIndices[tileLightHdr.pointOffset + ptk];
+        uint i = ptk.lightIndex;
         PointLightData pl = GetPointLight(int(i));
         vec3 lightDir = pl.position.xyz - brdf.positionWS;
         float dist = length(lightDir);
@@ -197,9 +197,9 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
         lightResult.directSpecular += sR * pl.color.rgb * pl.intensity * attenuation;
     }
 
-    for (uint spk = 0u; spk < tileLightHdr.spotCount; ++spk)
+    for (TileLightIterator spk = GetTileSpotLights(tileLightHdr); AdvanceTileLight(spk);)
     {
-        uint i = tileLightIndices[tileLightHdr.spotOffset + spk];
+        uint i = spk.lightIndex;
         SpotLightData sl = GetSpotLight(int(i));
         vec3 lightDir = sl.position.xyz - brdf.positionWS;
         float dist = length(lightDir);
@@ -315,10 +315,14 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
     {
         ClothShadingData surface = ClothShadingData(brdf.albedo,brdf.normal,brdf.viewDirection,brdf.roughness);
         ClothAreaLightingData area = PrepareClothAreaLighting(surface,cloth,clothTangent);
+#ifdef TILE_LIGHT
+        for (TileLightIterator k = GetTileRectLights(tileLightHdr); AdvanceTileLight(k);)
+#else
         for (uint k = 0u; k < clothRectCount; ++k)
+#endif
         {
 #ifdef TILE_LIGHT
-            uint index = tileLightIndices[tileLightHdr.rectOffset+k];
+            uint index = k.lightIndex;
             bool fallbackSelected = IsRectShadowFallbackSelected(tileLightHdr,index);
 #else
             uint index = k;

@@ -53,6 +53,7 @@ VansCompiledTimelineSection CompileSection(
 	section.durationTicks = source.durationTicks;
 	section.sourceInTick = source.sourceInTick;
 	section.sourceOutTick = source.sourceOutTick;
+	section.sourceOffsetTicks = source.sourceOffsetTicks;
 	section.playRate = source.playRate;
 	section.reverse = source.reverse;
 	section.loopMode = source.loopMode;

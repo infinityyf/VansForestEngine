@@ -121,6 +121,11 @@ bool projectSphereToPreviousFrame(
 
 bool conservativePreviousFrameHiZOccluded(vec3 sphereCenter, float sphereRadius)
 {
+    // FrameParams.w marks a screen-history reset. The camera matrices already
+    // belong to the new view, while the previous depth image still does not.
+    if (FrameParams.w > 0.5)
+        return false;
+
     vec2 uvMin;
     vec2 uvMax;
     float sphereNearDepth;

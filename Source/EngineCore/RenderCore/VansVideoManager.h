@@ -51,7 +51,7 @@ namespace VansGraphics
         //     "name"     : "MyVideo",        // 引擎内唯一标识（材质引用时使用）
         //     "path"     : "Videos/clip.mp4",// 相对于 projectRoot 的路径
         //     "loop"     : true,             // 可选，默认 true
-        //     "autoplay" : true,             // 可选，默认 true
+        //     "autoplay" : false,            // scene load autoplay policy
         //     "srgb"     : true              // 可选，默认 true
         //   }
         void Load(const std::vector<Vans::VansSceneVideoResourceRequest>& videos,
@@ -63,7 +63,7 @@ namespace VansGraphics
         VansVideoTexture* GetByAssetGuid(const std::string& assetGuid) const;
 		static constexpr std::uint32_t InvalidRuntimeIndex =
 			(std::numeric_limits<std::uint32_t>::max)();
-		std::uint32_t FindRuntimeIndex(const VansVideoTexture* video) const;
+		std::uint32_t FindRuntimeIndex(const std::string& assetGuid) const;
 		VansVideoTexture* GetByRuntimeIndex(std::uint32_t index) const;
 
         // ── 每帧驱动 ─────────────────────────────────────────────────────────
@@ -85,8 +85,8 @@ namespace VansGraphics
         // 在 UnloadScene() 中调用，替代原来错误的 Clear()。
         void PauseAll();
 
-        // 恢复所有视频播放（场景加载完成后调用）
-        void PlayAll();
+        // 场景装配成功后，仅恢复资产声明自动播放的视频。
+        void ResumeAutoplay();
 
         // ── 项目卸载时清理 ───────────────────────────────────────────────
         // 停止所有后台解码线程，释放全部 FFmpeg 和 GPU 资源。
@@ -99,7 +99,8 @@ namespace VansGraphics
     private:
         // name → VansVideoTexture（unique_ptr 持有所有权）
         std::unordered_map<std::string, std::unique_ptr<VansVideoTexture>> m_Videos;
-        std::unordered_map<std::string, VansVideoTexture*> m_VideosByAssetGuid;
+        std::unordered_map<std::string, std::uint32_t> m_VideosByAssetGuid;
+        std::uint64_t m_NextResourceId = 1;
 		// 只在 project load/unload 的 RT idle 区间修改；逐帧快照使用稳定索引。
 		std::vector<VansVideoTexture*> m_RuntimeVideos;
         std::vector<VansVideoFrameUpload> m_RecordedFrameUploads;

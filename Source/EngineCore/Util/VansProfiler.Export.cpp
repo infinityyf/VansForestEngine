@@ -63,6 +63,19 @@ namespace
 
 }
 
+std::vector<const Vans::VansProfileCapture::CpuScopeMap::value_type*>
+Vans::VansProfileCapture::GetSortedCpuScopes() const
+{
+    std::vector<const CpuScopeMap::value_type*> scopes;
+    scopes.reserve(m_CpuScopes.size());
+    for (const auto& entry : m_CpuScopes) scopes.push_back(&entry);
+    const auto key = [](const CpuScopeKey& scope) {
+        return std::make_tuple(scope.trackId, scope.category, std::string_view(scope.name.data()));
+    };
+    std::sort(scopes.begin(), scopes.end(), [&](const auto* a, const auto* b) { return key(a->first) < key(b->first); });
+    return scopes;
+}
+
 bool Vans::VansProfileCapture::DumpJson(const char* outputDir, const nlohmann::json* metadata) const
 {
     if (!m_Active || outputDir == nullptr || *outputDir == '\0')
@@ -189,26 +202,50 @@ bool Vans::VansProfileCapture::DumpJson(const char* outputDir, const nlohmann::j
     report["baselineMainWorkUs"] = statisticsJson(m_BaselineCpu);
     report["baselineGpuTimestampSpanUs"] = statisticsJson(m_BaselineGpu);
     report["gpuScopesUs"] = json::object();
+    json series{{"units", "microseconds"}, {"frameIndices", json::array()},
+        {"gpuScopesUs", json::object()}, {"cpuScopes", json::array()}};
+    for (const auto& sample : m_Samples) series["frameIndices"].push_back(sample.frameIndex);
     for (const auto& scope : m_GpuScopes)
-        report["gpuScopesUs"][scope.first] = statisticsJson(Summarize(scope.second));
-    report["cpuScopes"] = json::array();
-    for (const auto& entry : m_CpuScopes)
     {
-        const auto& scope = entry.second;
-        report["cpuScopes"].push_back({ {"trackId", std::get<0>(entry.first)}, {"track", scope.trackName},
-            {"name", std::get<2>(entry.first)}, {"category", ProfileCategoryName(std::get<1>(entry.first))}, {"wait", scope.wait},
+        report["gpuScopesUs"][scope.first] = statisticsJson(Summarize(scope.second));
+        series["gpuScopesUs"][scope.first] = scope.second;
+    }
+    report["cpuScopes"] = json::array();
+    for (const auto* entry : GetSortedCpuScopes())
+    {
+        const auto& key = entry->first;
+        const auto& scope = entry->second;
+        report["cpuScopes"].push_back({ {"trackId", key.trackId}, {"track", scope.trackName},
+            {"name", key.name.data()}, {"category", ProfileCategoryName(key.category)}, {"wait", scope.wait},
             {"inclusiveUs", statisticsJson(Summarize(scope.inclusive))},
             {"exclusiveUs", statisticsJson(Summarize(scope.exclusive))},
             {"callsPerFrame", statisticsJson(Summarize(scope.calls))} });
+        series["cpuScopes"].push_back({ {"trackId", key.trackId}, {"track", scope.trackName},
+            {"name", key.name.data()}, {"category", ProfileCategoryName(key.category)}, {"wait", scope.wait},
+            {"inclusiveUs", scope.inclusive}, {"exclusiveUs", scope.exclusive}, {"callsPerFrame", scope.calls} });
     }
     report["scopeAccounting"] = "Same category/name scopes are summed per track per Main window; absent scopes contribute zero. CPU inclusive/self integrate intersections with the physical Main work window. Self excludes the union of direct child intersections on the same thread/domain. Calls count event instances intersecting each window; long scopes can contribute to multiple windows. Nested scopes and concurrent threads overlap; their sum is not frame time.";
     report["gpuCrossFrameTimingScope"] = "Comparable only when calibrated timestamps were enabled on the logical device for every contiguous sample. The gap subtracts the previous frame's recorded GPU scope envelope from the next frame's first recorded scope; it does not measure display cadence or account for GPU work outside recorded scopes.";
-    report["acceptanceScope"] = m_Settings.requireStableMeasurement?
-        "Timing stability only; verify scene, camera, DLSS initialization and background work separately before using this capture as a performance comparison.":
-        "Contiguous elapsed route measurement after stable settling; scene, camera, rendering settings and FPS thresholds require independent acceptance.";
+    if (m_Settings.stableWindows == 0)
+        report["acceptanceScope"] = "Fixed-window diagnostic with contiguous valid frames. Timing spikes are retained when measurement stability is disabled.";
+    else
+        report["acceptanceScope"] = m_Settings.requireStableMeasurement
+            ? "Timing stability only; verify scene, camera, DLSS initialization and background work separately before using this capture as a performance comparison."
+            : "Contiguous elapsed route measurement after stable settling; scene, camera, rendering settings and FPS thresholds require independent acceptance.";
     try
     {
         std::filesystem::create_directories(outputDir);
+        if (!m_Samples.empty())
+        {
+            // Scope series already collected for the aggregate report. Save them
+            // after timing ends so rolling trace eviction cannot erase measured rows.
+            constexpr auto fileName = "profile_frame_scopes.json";
+            std::ofstream output(std::filesystem::path(outputDir) / fileName);
+            output << series;
+            output.close();
+            if (output.fail()) return false;
+            report["frameScopesFile"] = fileName;
+        }
         std::ofstream output(std::filesystem::path(outputDir) / "profile_capture.json");
         output << report.dump(2);
         output.close();
@@ -329,14 +366,16 @@ bool Vans::VansProfileCapture::DumpInputWindow(const char* outputDir) const
             auto values = json::array(); for (size_t index : selected) values.push_back(entry.second[index]);
             gpu[entry.first] = std::move(values);
         }
-        for (const auto& entry : m_CpuScopes)
+        for (const auto* entry : GetSortedCpuScopes())
         {
+            const auto& key = entry->first;
+            const auto& scope = entry->second;
             json inclusive = json::array(), self = json::array(), calls = json::array();
             for (size_t index : selected)
-            { inclusive.push_back(entry.second.inclusive[index]); self.push_back(entry.second.exclusive[index]); calls.push_back(entry.second.calls[index]); }
-            cpu.push_back({{"trackId", std::get<0>(entry.first)}, {"track", entry.second.trackName},
-                {"name", std::get<2>(entry.first)}, {"category", ProfileCategoryName(std::get<1>(entry.first))},
-                {"waitScopeAnyRecorded", entry.second.wait}, {"inclusiveUs", std::move(inclusive)},
+            { inclusive.push_back(scope.inclusive[index]); self.push_back(scope.exclusive[index]); calls.push_back(scope.calls[index]); }
+            cpu.push_back({{"trackId", key.trackId}, {"track", scope.trackName},
+                {"name", key.name.data()}, {"category", ProfileCategoryName(key.category)},
+                {"waitScopeAnyRecorded", scope.wait}, {"inclusiveUs", std::move(inclusive)},
                 {"selfUs", std::move(self)}, {"calls", std::move(calls)}});
         }
     }

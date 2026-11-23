@@ -1,0 +1,32 @@
+{
+  "defaultTagRoots": [
+    "Action",
+    "State",
+    "Effect",
+    "Cue",
+    "Cooldown",
+    "Target"
+  ],
+  "cook": {
+    "deterministic": true,
+    "stripEditorMetadata": true,
+    "treatWarningsAsErrors": false
+  },
+  "diagnostics": {
+    "enabled": true,
+    "maximumActionTraceEntries": 4096,
+    "maximumRecentEventsPerAction": 64,
+    "maximumCompletedActionSnapshots": 256
+  },
+  "performance": {
+    "maximumActiveActionsPerHost": 64,
+    "maximumTasksPerAction": 64,
+    "maximumGraphTransitionsPerTick": 1024,
+    "maximumEffectsPerHost": 256,
+    "maximumCueHistoryPerHost": 4096,
+    "minimumEffectPeriodSeconds": 0.004166666666666667,
+    "maximumEffectPulsesPerTick": 256,
+    "maximumPayloadBytes": 4096
+  },
+  "templateDirectory": "EngineAssets/GAF/Templates"
+}

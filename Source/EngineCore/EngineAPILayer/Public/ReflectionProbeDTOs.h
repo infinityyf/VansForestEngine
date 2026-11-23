@@ -36,7 +36,6 @@ namespace Vans::EditorAPI
 		Vec3 volumeMin = { -20.0f, -14.0f, -20.0f };
 		Vec3 volumeMax = { 20.0f, 26.0f, 20.0f };
 		float uniformSpacing = 7.0f;
-		float uniformBoxSizeScale = 1.0f;
 		std::uint32_t uniformProbeResolution = 64;
 		std::uint32_t maxProbeCount = 256;
 	};

@@ -10,6 +10,15 @@
 
 namespace VansGraphics
 {
+VkDescriptorSet VansScene::GetCurrentDecalPassDescriptorSet() const
+{
+    // 新 Scene 的已选槽可能不同于设备遗留槽；创建节点时与 Scene 的 Global/Object 保持一致。
+    for (std::uint32_t slot = 0; slot < m_GlobalDescriptorSets.size(); ++slot)
+        if (m_GlobalDescriptorSet != VK_NULL_HANDLE && m_GlobalDescriptorSets[slot] == m_GlobalDescriptorSet)
+            return GetDecalPassDescriptorSet(slot);
+    return VK_NULL_HANDLE;
+}
+
 bool VansScene::UpdateDecalPassDescriptorSet(
     std::uint32_t slot, std::uint32_t gbufferTargetSlot)
 {

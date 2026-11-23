@@ -114,8 +114,6 @@ namespace VansGraphics
 
 		//GPU 数据
 		ModelDataStruct m_ModelData;
-		VansRenderBounds m_WorldBounds;
-		bool m_HasWorldBounds = false;
 
 		// 共享 Transform SSBO 中的槽位索引。默认 -1 表示"未分配槽位"：
 		// PrepareInstanceTransformData 仅为 Opaque/Transparent/Decal 节点分配真实索引，
@@ -182,20 +180,19 @@ namespace VansGraphics
 		// Helper function to compute model matrix from transform
 		void ComputeModelDataFromTransform();
 		void UpdateWorldBoundsFromModelData();
-		// 只复用模型/法线矩阵计算；运动历史和实例保留分量仍在原帧边界更新。
-		Vans::VansTransform m_ModelTransformInput{};
-		bool m_ModelTransformValid = false;
-		// 两条既有矩阵路径分别保存完整输入和派生 bounds，不合并浮点计算顺序。
-		struct WorldBoundsMemo
-		{
-			std::array<glm::vec3, 5> localInputs{};
-			VansRenderBounds result;
-			bool initialized = false;
-		};
-		WorldBoundsMemo m_TransformBoundsMemo;
-		Vans::VansTransform m_TransformBoundsInput{};
-		WorldBoundsMemo m_ModelBoundsMemo;
-		glm::mat4 m_ModelBoundsInput{1.0f};
+
+	private:
+		void PublishWorldBounds(const VansRenderBounds& bounds);
+		VansRenderBounds m_WorldBounds;
+		bool m_HasWorldBounds = false;
+		// 已发布的 bounds 由节点拥有。写入端推进版本，帧消费者只读同一结果。
+		std::uint32_t m_ModelTransformId = UINT32_MAX;
+		std::uint64_t m_ModelTransformRevision = 0;
+		std::uint32_t m_BoundsTransformId = UINT32_MAX;
+		std::uint64_t m_BoundsTransformValueRevision = 0;
+		std::uint64_t m_BoundsLocalOBBRevision = 0;
+		std::uint64_t m_TransformBoundsRevision = 0;
+		bool m_TransformBoundsPublished = false;
 
 	public:
 		void virtual CreateDescriptorSets(VansCamera* camera, VansLightManager& lightManager, VansMaterialManager& materialManager) {};
@@ -238,8 +235,9 @@ namespace VansGraphics
 		void PrepareModelDataForRenderFrame();
 		const ModelDataStruct& GetPreparedModelData() const { return m_ModelData; }
 		void UpdateWorldBoundsFromTransform();
-		bool HasWorldBounds() const { return m_HasWorldBounds && m_WorldBounds.IsValid(); }
+		bool HasWorldBounds() const { return m_HasWorldBounds; }
 		const VansRenderBounds& GetWorldBounds() const { return m_WorldBounds; }
+		std::uint64_t GetTransformBoundsRevision() const { return m_TransformBoundsRevision; }
 
 		void BeforeDrawCall();
 
@@ -419,6 +417,7 @@ namespace VansGraphics
 	class VansDeferredRenderNode : public VansRenderNode
 	{
 		std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameInputSetDirty{};
+		std::array<VkBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_ReceiverVisibilityWriteBuffer{};
 	public:
 
 		VansDeferredRenderNode(VkDevice& device, RenderNodeType type) : VansRenderNode(device, type) {}

@@ -104,6 +104,14 @@ namespace VansEngine
         VansAudioOneShotHandle PlayOneShot(const VansAudioOneShotRequest& request);
         bool StopOneShot(VansAudioOneShotHandle handle);
 
+        // Freeze mix before gameplay. Scene-selected voices supply this frame's
+        // ducking inputs. TickAll advances the faders for the next frame.
+        void BeginMixFrame();
+        bool IsMixFrameActive() const { return m_MixFrameActive; }
+        float GetFrameBusGain(const VansAudioVoice& voice) const;
+        void ApplyVoiceMix(VansAudioVoice& voice) const;
+        void SubmitSelectedDuckingVoice(const VansAudioVoice& voice);
+
         // ── 每帧驱动（VansScene::Tick 中调用） ──────────────────────────────
         // deltaTime : 本帧耗时（秒），用于推进 Bus fade 与 ducking fade
         // camPosX/Y/Z : 主摄像机世界坐标（传给 OpenAL Listener）
@@ -125,13 +133,11 @@ namespace VansEngine
         void ApplyMixConfig(const VansAudioMixConfig& config);
         void AddDuckingRule(AudioDuckingRule rule);
         void ClearDuckingRules();
-        void UpdateDucking(const std::vector<std::string>& activeBusNames);
         AudioBusState GetBusState(const std::string& busName) const;
         float GetEffectiveBusGain(const std::string& busName) const;
         float GetEffectiveBusLowpassHighFrequencyGain(const std::string& busName) const;
         std::vector<AudioBusDebugEntry> GetBusDebugSnapshot() const;
         std::vector<AudioDuckingRuleDebugEntry> GetDuckingRuleDebugSnapshot() const;
-        void BeginVoiceLeaseFrame();
         void RecordVoiceLeaseTransition(bool hardwareActiveBefore, bool hardwareActiveAfter);
         AudioVoiceLeaseFrameStats GetVoiceLeaseFrameStats() const { return m_VoiceLeaseFrameStats; }
         void SuppressResourceAutoPlay(const std::string& sourceName);
@@ -150,26 +156,48 @@ namespace VansEngine
 
     private:
         // asset GUID → VansAudioNode（unique_ptr 持有所有权）
-        AudioBusState& EnsureBus(const std::string& busName);
-        const AudioBusState* FindBus(const std::string& busName) const;
+        struct BusMix
+        {
+            float gain = 1.0f;
+            float lowpass = 1.0f;
+        };
+
+        struct Bus
+        {
+            AudioBusState state;
+            BusMix frameMix;
+            int selectedVoices = 0;
+            float duckingTarget = 1.0f;
+            float duckingAttack = 0.0f;
+            float duckingRelease = 0.0f;
+            bool hasActiveDuckingRule = false;
+        };
+
+        struct DuckingRule
+        {
+            AudioDuckingRule rule;
+            bool active = false;
+        };
+
+        AudioBusState& EditBus(const std::string& busName);
+        const AudioBusState& ReadBus(const std::string& normalizedName) const;
         bool HasSoloedBus() const;
-        void TickBusFades(float deltaTime);
-        void ApplyBusGains();
+        static BusMix ResolveMix(const AudioBusState& master, const AudioBusState& bus,
+                                 bool anySoloed, bool isMaster);
+        BusMix GetLiveMix(const std::string& normalizedName) const;
+        BusMix GetVoiceMix(const VansAudioVoice& voice) const;
+        void AdvanceBusMix(float deltaTime);
 
         std::unordered_map<std::string, std::unique_ptr<VansAudioNode>> m_Nodes;
-        std::unordered_map<std::string, AudioBusState> m_Buses;
+        std::unordered_map<std::string, Bus> m_Buses;
+        BusMix m_DefaultFrameMix;
+        bool m_MixFrameActive = false;
+        bool m_MixDirty = true;
         std::unordered_map<std::string, AudioBusSnapshot> m_NamedSnapshots;
-        std::vector<AudioDuckingRule> m_DuckingRules;
-        std::unordered_set<std::string> m_ActiveDuckingRuleKeys;
-        std::unordered_map<std::string, int> m_ActiveBusVoiceCounts;
+        std::vector<DuckingRule> m_DuckingRules;
         std::unordered_set<std::string> m_SuppressedResourceAutoPlay;
         AudioVoiceLeaseFrameStats m_VoiceLeaseFrameStats;
-        struct OneShot
-        {
-            std::unique_ptr<VansAudioSourceBinding> binding;
-            bool observedPlaying = false;
-        };
-        Vans::VansGenerationPool<OneShot> m_OneShots;
+        Vans::VansGenerationPool<std::unique_ptr<VansAudioSourceBinding>> m_OneShots;
     };
 
 } // namespace VansEngine

@@ -12,8 +12,5 @@ namespace Vans::EditorAPI
 		virtual void StartRuntimePhysicsIfNeeded() = 0;
 		virtual void PauseRuntimePhysics() = 0;
 		virtual void ResumeRuntimePhysics() = 0;
-		virtual void SyncRuntimePhysicsTransforms() = 0;
-		virtual void PrepareRuntimeCharacterLocomotion(double deltaSeconds) = 0;
-		virtual void FlushRuntimeCharacterControllerTransforms() = 0;
 	};
 }

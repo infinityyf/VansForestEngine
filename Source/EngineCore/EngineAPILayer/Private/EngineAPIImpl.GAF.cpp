@@ -6,7 +6,9 @@
 #include "../../GameplayActionAdapters/Combat/VansCombatActionService.h"
 #include "../../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../../RenderCore/VansScene.h"
+#include "../../TimelineCore/VansTimelineSerialization.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -23,6 +25,44 @@
 
 namespace Vans::EditorAPI
 {
+	namespace
+	{
+		std::shared_ptr<const VansTimelinePayloadSchemaRegistry> GetRegisteredTimelinePayloads(
+			const VansGraphics::VansScene* scene)
+		{
+			const auto* gameplay = scene ? scene->GetGameplayRuntime() : nullptr;
+			auto payloads = gameplay ? gameplay->Assets().PayloadSchemas() : nullptr;
+			return payloads && payloads->IsSealed() ? payloads : nullptr;
+		}
+	}
+
+	std::vector<TimelinePayloadSchemaInfo> EngineAPIImpl::GetTimelinePayloadSchemas() const
+	{
+		const auto payloads = GetRegisteredTimelinePayloads(static_cast<const VansGraphics::VansScene*>(m_Scene));
+		if (!payloads) return {};
+		std::vector<TimelinePayloadSchemaInfo> result;
+		result.reserve(payloads->Schemas().size());
+		for (const auto& schema : payloads->Schemas())
+		{
+			TimelinePayloadSchemaInfo entry{schema.typeId.value, schema.stableName, {}};
+			entry.fields.reserve(schema.fields.size());
+			for (const auto& field : schema.fields)
+				entry.fields.push_back({field.name, VansTimelineSerialization::ValueTypeName(field.type), field.required});
+			result.push_back(std::move(entry));
+		}
+		std::sort(result.begin(), result.end(), [](const auto& left, const auto& right)
+			{ return left.stableName < right.stableName; });
+		return result;
+	}
+
+	bool EngineAPIImpl::ValidateTimelinePayload(std::uint64_t typeId,
+		const VansSerializedValue& payload, std::string& error) const
+	{
+		const auto payloads = GetRegisteredTimelinePayloads(static_cast<const VansGraphics::VansScene*>(m_Scene));
+		if (!payloads) { error = "Event.PayloadRegistryUnavailable"; return false; }
+		return payloads->Validate(VansTimelinePayloadTypeId{typeId}, payload, error);
+	}
+
 	GAFEditorDocumentSnapshot EngineAPIImpl::OpenGAFAsset(const std::string& sourcePath)
 	{
 		return GameplayActionAuthoringBridge::Open(sourcePath);
@@ -288,12 +328,10 @@ namespace Vans::EditorAPI
 		if (!m_GAFBreakpointHits.empty())
 			SetPlayState(EnginePlayState::Pause);
 		std::string recordError;
-		if (m_GAFTraceRecorder && m_GAFTraceRecorder->IsRecording() &&
-			!m_GAFTraceRecorder->Record(snapshot, recordError))
-		{
-			m_GAFTraceRecorder->End();
-			m_GAFTraceRecorder.reset();
-		}
+		// A budget/manifest failure rejects this frame, not the accepted prefix.
+		// Keep that recording available to StopAndSave or CancelRecording.
+		if (m_GAFTraceRecorder && m_GAFTraceRecorder->IsRecording())
+			m_GAFTraceRecorder->Record(snapshot, recordError);
 		GAFRuntimeDebugSnapshot result = BuildGAFDebugDTO(snapshot, &runtime->Assets(),
 			m_GAFTraceRecorder && m_GAFTraceRecorder->IsRecording(), false, 0, 0);
 		for (const Vans::VansActionBreakpointHit& hit : m_GAFBreakpointHits)
@@ -490,10 +528,10 @@ namespace Vans::EditorAPI
 				result.message = "No Gameplay Trace recording is active";
 				return result;
 			}
-			result.success = Vans::VansGameplayTraceRecorder::Save(
+			result.success = m_GAFTraceRecorder->StopAndSave(
 				command.path.empty() ? std::filesystem::path(m_GAFTracePath) :
-					std::filesystem::path(command.path), m_GAFTraceRecorder->End(), error);
-			m_GAFTraceRecorder.reset();
+					std::filesystem::path(command.path), error);
+			if (result.success) m_GAFTraceRecorder.reset();
 			result.message = std::move(error);
 			break;
 		case GAFTraceCommandKind::CancelRecording:

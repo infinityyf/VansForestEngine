@@ -85,6 +85,7 @@
 //  2016-08-27: Vulkan: Fix Vulkan example for use when a depth buffer is active.
 
 #include "../../../Source/Graphics/Vulkan/VansVKFunctions.h"
+#include "../../../../Source/EngineCore/Util/VansProfiler.h"
 using namespace VansGraphics;
 
 
@@ -536,6 +537,7 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
 
     if (draw_data->TotalVtxCount > 0)
     {
+        VANS_PROFILE_SCOPE("EditorUI::UploadVerticesIndices", Vans::ProfileCategory::CommandRecord);
         // Create or resize the vertex/index buffers
         size_t vertex_size = AlignBufferSize(draw_data->TotalVtxCount * sizeof(ImDrawVert), bd->BufferMemoryAlignment);
         size_t index_size = AlignBufferSize(draw_data->TotalIdxCount * sizeof(ImDrawIdx), bd->BufferMemoryAlignment);
@@ -1156,7 +1158,7 @@ bool    ImGui_ImplVulkan_Init(ImGui_ImplVulkan_InitInfo* info)
     ImGuiViewport* main_viewport = ImGui::GetMainViewport();
     main_viewport->RendererUserData = IM_NEW(ImGui_ImplVulkan_ViewportData)();
 
-    if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+    if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) && !info->ExternalViewportManagement)
         ImGui_ImplVulkan_InitPlatformInterface();
 
     return true;
@@ -1178,7 +1180,8 @@ void ImGui_ImplVulkan_Shutdown()
     main_viewport->RendererUserData = nullptr;
 
     // Clean up windows
-    ImGui_ImplVulkan_ShutdownPlatformInterface();
+    if (!bd->VulkanInitInfo.ExternalViewportManagement)
+        ImGui_ImplVulkan_ShutdownPlatformInterface();
 
     io.BackendRendererName = nullptr;
     io.BackendRendererUserData = nullptr;
@@ -1651,6 +1654,25 @@ void ImGui_ImplVulkanH_DestroyAllViewportsRenderBuffers(VkDevice device, const V
 // This is an _advanced_ and _optional_ feature, allowing the backend to create and handle multiple viewports simultaneously.
 // If you are new to dear imgui or creating a new binding for dear imgui, it is recommended that you completely ignore this section first..
 //--------------------------------------------------------------------------------------------------------
+
+// Forest Editor 只复用上传缓冲，不在这里创建窗口或提交 WSI 工作。
+void ImGui_ImplVulkan_CreateViewportRenderData(ImGuiViewport* viewport)
+{
+    IM_ASSERT(viewport->RendererUserData == nullptr);
+    viewport->RendererUserData = IM_NEW(ImGui_ImplVulkan_ViewportData)();
+}
+
+void ImGui_ImplVulkan_DestroyViewportRenderData(ImGuiViewport* viewport)
+{
+    if (auto* vd = (ImGui_ImplVulkan_ViewportData*)viewport->RendererUserData)
+    {
+        IM_ASSERT(!vd->WindowOwned);
+        auto& info = ImGui_ImplVulkan_GetBackendData()->VulkanInitInfo;
+        ImGui_ImplVulkan_DestroyWindowRenderBuffers(info.Device, &vd->RenderBuffers, info.Allocator);
+        IM_DELETE(vd);
+        viewport->RendererUserData = nullptr;
+    }
+}
 
 static void ImGui_ImplVulkan_CreateWindow(ImGuiViewport* viewport)
 {

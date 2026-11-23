@@ -11,7 +11,6 @@
 #include "../VulkanCore/VansShader.h"
 #include <memory>
 #include <future>
-namespace Vans { struct VansShaderCookProgram; }
 
 namespace VansGraphics
 {
@@ -20,6 +19,7 @@ namespace VansGraphics
     class VansVKDevice;
     class VansVKCommandBuffer;
     class VansTexture;
+    enum class VansGIWorldProgram : std::uint8_t;
     struct VansFrameSubmitNode;
     struct GIWorldBakeScope
     {
@@ -94,14 +94,12 @@ namespace VansGraphics
         {auto changed=m_PendingLightingBounds;m_PendingLightingBounds.reset();return changed;}
         bool IsPositionValid(glm::vec3 position, float clearance) const override;
         std::optional<GIWorldBounds> TerrainBounds() const;
+        GIWorldLayoutSnapshot CaptureLayoutSnapshot() const;
         VansGeometrySurfaceMeasure MeasureSurface(
             glm::vec3 minimum, glm::vec3 maximum) const override;
         void SetViewCenter(glm::vec3 center) { m_ViewCenter=center; }
         void InvalidateSources() { m_SourceDirty=true; }
         bool SourcesDirty() const { return m_SourceDirty; }
-        static bool CookShaders(const std::string& shaderRoot,
-            const std::filesystem::path& artifactRoot,
-            std::vector<Vans::VansShaderCookProgram>& programs,std::string& error);
         VkDescriptorSetLayout Layout() const { return m_Layout; }
         VkDescriptorSet Descriptor() const { return m_Sets.empty()?VK_NULL_HANDLE:m_Sets[0]; }
         VansComputeShader& Geometry() { return *m_Geometry; }
@@ -119,7 +117,7 @@ namespace VansGraphics
         bool CoarseReady() const { return m_Builder.LevelCount() && !m_PendingCoarseBricks &&
             (uint32_t(m_Parameters.grid.w)&(1u<<(m_Builder.LevelCount()-1u)))!=0u; }
     private:
-        std::unique_ptr<VansComputeShader> LoadShader(const std::string& file,uint32_t pushBytes=0);
+        std::unique_ptr<VansComputeShader> LoadShader(VansGIWorldProgram program);
         std::vector<glm::vec4> CaptureTexture(VansTexture* texture,uint32_t& width,uint32_t& height,uint32_t maximum=512,bool footprint=false);
         void CaptureGeometry(const std::vector<GIVoxelSource>& sources,std::vector<GIWorldInstance>& instances);
         void MakeBuffer(VansVKBuffer& buffer,const void* data,size_t bytes,VkBufferUsageFlags usage,size_t capacity=0);

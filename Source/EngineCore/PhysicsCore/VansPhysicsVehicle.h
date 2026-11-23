@@ -7,6 +7,7 @@
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <utility>
 
 namespace VansEngine
 {
@@ -254,6 +255,8 @@ namespace VansEngine
 
         bool Initialize(VansPhysicsSystem* physicsSystem, const PxTransform& startPose, std::string& error);
         void Step(float dt);
+        bool SetSimulationEnabled(bool enabled);
+        bool IsSimulationEnabled() const { return m_SimulationEnabled; }
 
         // Control
         void SetInputs(float throttle, float brake, float steer, float handbrake);
@@ -342,20 +345,14 @@ namespace VansEngine
         void SetBodyRenderNodeName(const std::string& name) { m_BodyRenderNodeName = name; }
         const std::string& GetBodyRenderNodeName() const { return m_BodyRenderNodeName; }
 
-        void SetTireRenderNodeNames(const std::vector<std::string>& names) { m_TireRenderNodeNames = names; }
-        const std::vector<std::string>& GetTireRenderNodeNames() const { return m_TireRenderNodeNames; }
-
         // Preferred object-level transform bindings. These allow vehicles to
         // drive regular render objects, empty objects, and MultiMeshRoot entities.
         void SetBodyTransformID(uint32_t transformID) { m_BodyTransformID = transformID; }
         uint32_t GetBodyTransformID() const { return m_BodyTransformID; }
 
-        void SetTireTransformIDs(const std::vector<uint32_t>& transformIDs) { m_TireTransformIDs = transformIDs; }
-        const std::vector<uint32_t>& GetTireTransformIDs() const { return m_TireTransformIDs; }
-
-        void SetWheelVisualBindings(const std::vector<std::vector<VansVehicleVisualBinding>>& bindings)
+        void SetWheelVisualBindings(std::vector<std::vector<VansVehicleVisualBinding>> bindings)
         {
-            m_WheelVisualBindings = bindings;
+            m_WheelVisualBindings = std::move(bindings);
         }
         const std::vector<std::vector<VansVehicleVisualBinding>>& GetWheelVisualBindings() const
         {
@@ -543,14 +540,13 @@ namespace VansEngine
         PxVehiclePhysXRoadGeometryQueryState m_RoadGeometryQueryStates[PxVehicleLimits::eMAX_NB_WHEELS];
 
         VansPhysicsSystem* m_PhysicsSystem = nullptr;
+        // The main thread publishes participation under SimulationMutex.
+        bool m_SimulationEnabled = false;
 
         // Render node name for the car body mesh
         std::string m_BodyRenderNodeName;
-        // Render node names per wheel (index matches vehicle wheel index: 0=FL,1=FR,2=RL,3=RR)
-        std::vector<std::string> m_TireRenderNodeNames;
 
         uint32_t m_BodyTransformID = UINT32_MAX;
-        std::vector<uint32_t> m_TireTransformIDs;
         std::vector<std::vector<VansVehicleVisualBinding>> m_WheelVisualBindings;
     };
 }

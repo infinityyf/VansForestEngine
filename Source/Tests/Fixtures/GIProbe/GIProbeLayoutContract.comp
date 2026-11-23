@@ -1,0 +1,145 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define GI_LAYOUT_SET 0
+#define GI_LAYOUT_BINDING 0
+#define GI_LAYOUT_ACCESS
+#include "../../../../EngineAssets/Shaders/GI/GIProbeLayoutData.glsl"
+#define GI_DEPENDENCY_FRAME 42u
+#include "../../../../EngineAssets/Shaders/GI/GIProbeDependencyRequest.glsl"
+#include "../../../../EngineAssets/Shaders/GI/GIProbeCommon.glsl"
+#include "../../../../EngineAssets/Shaders/GI/GIProbeStateData.glsl"
+// 滚动测试只查询规则候选集，稀疏已发布状态不参与这些输入。
+#define GI_LOAD_PROBE_STATE_AT_ADDRESS(region, probe) GIProbeState(vec4(0),vec4(0),uvec4(1,0,0,GI_ProbeSlotGenerationAtPhysical(probe)))
+#include "../../../../EngineAssets/Shaders/GI/GIProbeCandidates.glsl"
+#include "../../../../EngineAssets/Shaders/GI/GIProbeQueuePolicy.glsl"
+#include "../../../../EngineAssets/Shaders/SSGI/SSGISurface.glsl"
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 1, std430) readonly buffer Queries { vec4 queries[]; };
+struct Result
+{
+    uvec4 metadata;
+    vec4 minimumAndSpacing;
+    uvec4 corners[2];
+    vec4 positions[8];
+    vec4 samplePositionAndLeaf;
+    vec4 weights[2];
+};
+layout(set = 0, binding = 2, std430) writeonly buffer Results { Result results[]; };
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= queries.length()) return;
+    vec3 point = queries[index].xyz;
+    if(queries[index].w==-4.0 || queries[index].w==-5.0)
+    {
+        GIProbeCandidateLayers layers=GI_GatherProbeCandidateLayers(0u,ivec3(1),point,vec3(0),vec3(0),vec3(1),0.0);
+        Result value;
+        value.metadata=uvec4(0);value.minimumAndSpacing=vec4(0,0,layers.coarseWeight,GI_FixedWorldQueryLevel(point));
+        value.samplePositionAndLeaf=vec4(layers.fine.samplePosition,0);
+        for(uint i=0u;i<8u;++i)
+        {
+            if(queries[index].w==-5.0 && layers.fine.weights[i]>0.0)
+            {GI_RequestTransportProbe(0u,layers.fine.probes[i]);GI_RequestTransportProbe(0u,layers.fine.probes[i]);}
+            value.corners[i/4u][i%4u]=layers.fine.probes[i];value.weights[i/4u][i%4u]=layers.fine.weights[i];
+            value.positions[i]=vec4(layers.fine.positions[i],0);
+            if(layers.fine.probes[i]!=GI_INVALID_ADDRESS && layers.fine.weights[i]>0.0)
+                value.minimumAndSpacing.x=max(value.minimumAndSpacing.x,GI_LayoutPosition(0u,layers.fine.probes[i]).w);
+            if(layers.coarse.probes[i]!=GI_INVALID_ADDRESS && layers.coarse.weights[i]>0.0)
+                value.minimumAndSpacing.y=max(value.minimumAndSpacing.y,GI_LayoutPosition(0u,layers.coarse.probes[i]).w);
+        }
+        results[index]=value;return;
+    }
+    if (queries[index].w < 0.0)
+    {
+        if (queries[index].w < -1.5)
+        {
+            // Exercise all six surface orientations, with and without material
+            // normal detail. Shorter positive samples belong to an adjoining wall.
+            vec3 geometric = normalize(point);
+            vec3 tangent = normalize(cross(abs(geometric.y) < .9 ? vec3(0,1,0) : vec3(1,0,0), geometric));
+            vec3 bitangent = cross(geometric, tangent);
+            vec3 normal = queries[index].w < -2.5 ? .6 * tangent + .8 * geometric : geometric;
+            vec4 center = vec4(0,0,0,1);
+            vec3 dx = SSGI_SurfaceDerivative(center, vec4(-.01*tangent,1), vec4(.0001*tangent-.001*geometric,1),
+                normal, normal, bitangent);
+            vec3 dy = SSGI_SurfaceDerivative(center, vec4(-.01*bitangent,1), vec4(.0001*bitangent-.001*geometric,1),
+                normal, normal, bitangent);
+            Result value;
+            value.metadata = uvec4(0);
+            value.minimumAndSpacing = vec4(SSGI_NormalFromDerivatives(dx,dy,normal),max(length(dx),length(dy)));
+            value.samplePositionAndLeaf = vec4(SSGI_NormalFromDerivatives(vec3(0),vec3(0),normal),0);
+            value.corners[0] = value.corners[1] = uvec4(0);
+            value.weights[0] = value.weights[1] = vec4(0);
+            for (uint i = 0u; i < 8u; ++i) value.positions[i] = vec4(0);
+            results[index] = value;
+            return;
+        }
+        // Execute the production view/category/bucket policy, including probes
+        // farther than the old four-meter cut and supports crossing each plane.
+        mat4 viewProjection = mat4(1.0);
+        viewProjection[0][0] = viewProjection[1][1] = 0.1;
+        viewProjection[2][2] = 0.01;
+        bool visible = GI_ProbeSupportInView(viewProjection, point, vec3(1.0));
+        uint category = GI_ProbeUpdateCategory(visible, true, false, false, false, false, false);
+        Result value;
+        value.metadata = uvec4(uint(visible), category, GI_ProbeUpdateBucket(category, 16u, 4.0),
+            uint(GI_ProbeUpdateBucket(4u, 24u, 7.0) < GI_ProbeUpdateBucket(4u, 0u, 0.0)));
+        value.minimumAndSpacing = value.samplePositionAndLeaf = vec4(0.0);
+        value.corners[0] = value.corners[1] = uvec4(0);
+        value.weights[0] = value.weights[1] = vec4(0.0);
+        for (uint i = 0u; i < 8u; ++i) value.positions[i] = vec4(0.0);
+        results[index] = value;
+        return;
+    }
+    uint region = uint(queries[index].w);
+    if (GI_LayoutRegionScrolls(region))
+    {
+        Result value;
+        // 故意提供过期的作者边界，确认生产查询会使用布局中的运行时地址。
+        GIProbeCandidates candidates = GI_GatherProbeCandidates(region, ivec3(1), point, vec3(0), vec3(-999), vec3(1), 0.0);
+        vec3 minimum = vec3(-999), size = vec3(1);
+        GI_LayoutBlendBounds(region, minimum, size);
+        value.metadata = uvec4(GI_INVALID_ADDRESS, GI_LayoutSelectRegion(point), 8u, 2u);
+        value.minimumAndSpacing = vec4(minimum, GI_LayoutRegionMin(region).w);
+        value.samplePositionAndLeaf = vec4(candidates.samplePosition, GI_VolumeFade(point, minimum, size, GI_LayoutRegionTrace(region).y));
+        for (uint i = 0u; i < 8u; ++i)
+        {
+            uint id = candidates.probes[i];
+            value.corners[i/4u][i%4u] = id;
+            value.weights[i/4u][i%4u] = candidates.weights[i];
+            vec3 origin = GI_LayoutProbePosition(region, id, ivec3(1), vec3(-999), vec3(1));
+            float spacing = GI_LayoutRegionMin(region).w;
+            float rangeError = abs(GI_LayoutVisibilityRange(region,id) - (length(vec3(spacing)) + 0.45 * spacing));
+            value.positions[i] = vec4(candidates.positions[i], distance(origin,candidates.positions[i]) + rangeError);
+        }
+        results[index] = value; return;
+    }
+    uint leaf = GI_LayoutRegionIsSparse(region) ? GI_LayoutLocateLeaf(region, point) : GI_INVALID_ADDRESS;
+    Result value;
+    value.metadata = uvec4(leaf, GI_LayoutSelectRegion(point), 0u, uint(GI_LayoutRegionIsSparse(region)));
+    value.minimumAndSpacing = vec4(0);
+    value.weights[0] = value.weights[1] = vec4(0);
+    value.corners[0] = value.corners[1] = uvec4(GI_INVALID_ADDRESS);
+    for (uint corner = 0u; corner < 8u; ++corner) value.positions[corner] = vec4(0);
+    vec3 samplePosition = vec3(0.0);
+    vec3 sampleNormal = vec3(0.0);
+    sampleNormal[(index / 3u) % 3u] = ((index / 9u) & 1u) == 0u ? 1.0 : -1.0;
+    float bias = float((index / 18u) % 4u) * 0.25;
+    uint sampleLeaf = GI_LayoutRegionIsSparse(region) ? GI_LayoutLocateSample(region, point, sampleNormal, bias, samplePosition) : GI_INVALID_ADDRESS;
+    value.samplePositionAndLeaf = vec4(samplePosition, uintBitsToFloat(sampleLeaf));
+    if (leaf != GI_INVALID_ADDRESS)
+    {
+        value.minimumAndSpacing = GI_LayoutCellMinimum(leaf);
+        vec3 fraction = clamp((point - value.minimumAndSpacing.xyz) / value.minimumAndSpacing.w, vec3(0), vec3(1));
+        GI_LayoutCellWeights(leaf, fraction, value.weights[0], value.weights[1]);
+        for (uint corner = 0u; corner < 8u; ++corner)
+        {
+            uint local = GI_LayoutCellProbe(region, leaf, corner);
+            value.corners[corner / 4u][corner % 4u] = local;
+            if (local == GI_INVALID_ADDRESS) continue;
+            ++value.metadata.z;
+            value.positions[corner] = GI_LayoutPosition(region, local);
+        }
+    }
+    results[index] = value;
+}

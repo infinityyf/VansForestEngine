@@ -1,0 +1,79 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../../EngineAssets/Shaders/BRDF/ReflectionProbeData.glsl"
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 37, std430) readonly buffer Queries { vec4 positions[]; };
+layout(set = 0, binding = 38, std430) writeonly buffer Results { uvec4 values[]; };
+
+// 测试 oracle 保留修改前的候选语义，完整遍历仅在此验证 shader 中执行。
+void ReferenceCandidates(vec3 P, out float weights[4], out int indices[4], out float coverageSum)
+{
+    weights = float[](0.0, 0.0, 0.0, 0.0);
+    indices = int[](-1, -1, -1, -1);
+    coverageSum = 0.0;
+    if (reflectionProbeUniformGridDimensionsAndFlags.w != 0u)
+    {
+		vec3 gridPosition = (P - reflectionProbeUniformGridOrigin.xyz) *
+			reflectionProbeUniformGridInvCellSize.xyz;
+        ivec3 dimensions = ivec3(reflectionProbeUniformGridDimensionsAndFlags.xyz);
+		ivec3 primaryCell = clamp(ivec3(floor(gridPosition)), ivec3(0), dimensions - ivec3(1));
+		vec3 primaryCenter = vec3(primaryCell) + vec3(0.5);
+		ivec3 neighborCell = primaryCell + ivec3(mix(
+			vec3(-1.0), vec3(1.0), greaterThanEqual(gridPosition, primaryCenter)));
+
+		// A validated uniform grid has boxes contained by their cell and fades no
+		// wider than half a cell. Consequently only one neighbour per axis can
+		// influence P: 2 x 2 x 2 = at most eight probes instead of 27.
+		for (int z = 0; z < 2; ++z)
+		for (int y = 0; y < 2; ++y)
+		for (int x = 0; x < 2; ++x)
+        {
+			ivec3 candidateCell = ivec3(
+				x == 0 ? primaryCell.x : neighborCell.x,
+				y == 0 ? primaryCell.y : neighborCell.y,
+				z == 0 ? primaryCell.z : neighborCell.z);
+            if (any(lessThan(candidateCell, ivec3(0))) || any(greaterThanEqual(candidateCell, dimensions)))
+                continue;
+            uint i = uint(candidateCell.x + dimensions.x *
+                (candidateCell.y + dimensions.y * candidateCell.z));
+            if (i < reflectionProbeCount)
+            {
+                float influence = ReflectionProbeInfluence(P, reflectionProbes[i]);
+                coverageSum += influence;
+				ReflectionProbeInsertCandidate(
+					ReflectionProbeWeightFromInfluence(influence, reflectionProbes[i]),
+					int(i), weights, indices);
+            }
+        }
+    }
+    else
+    {
+        for (uint i = 0u; i < reflectionProbeCount; ++i)
+        {
+            float influence = ReflectionProbeInfluence(P, reflectionProbes[i]);
+            coverageSum += influence;
+			ReflectionProbeInsertCandidate(
+				ReflectionProbeWeightFromInfluence(influence, reflectionProbes[i]),
+				int(i), weights, indices);
+        }
+    }
+
+}
+void main()
+{
+    uint query = gl_GlobalInvocationID.x;
+    if (query >= positions.length()) return;
+    float weights[4], expectedWeights[4], coverage, expectedCoverage;
+    int indices[4], expectedIndices[4];
+    ReflectionProbeGatherCandidates(positions[query].xyz, weights, indices, coverage);
+    ReferenceCandidates(positions[query].xyz, expectedWeights, expectedIndices, expectedCoverage);
+    uint mismatch = 0u;
+    for (int i = 0; i < 4; ++i)
+    {
+        if (indices[i] != expectedIndices[i]) mismatch |= 1u;
+        if (abs(weights[i] - expectedWeights[i]) > 1e-6 || isnan(weights[i])) mismatch |= 2u;
+    }
+    if (abs(coverage - expectedCoverage) > 1e-6 || isnan(coverage)) mismatch |= 4u;
+    values[query] = uvec4(mismatch, ReflectionProbeCandidateRange(positions[query].xyz).y,
+        floatBitsToUint(coverage), uint(indices[0]));
+}

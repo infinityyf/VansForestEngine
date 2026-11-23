@@ -1,9 +1,10 @@
 #pragma once
 
 #include "AssetTypes.h"
-#include "EngineIds.h"
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <vector>
 
 namespace Vans::EditorAPI
 {
@@ -22,20 +23,27 @@ namespace Vans::EditorAPI
 
 	struct AssetEntry
 	{
-		AssetId id = InvalidAssetId;
 		std::string guid;
 		std::string name;
 		std::string relativePath;
 		AssetType type = AssetType::Unknown;
 	};
 
-	struct AssetDragPayload
+	struct ProjectDirectoryEntry
 	{
-		bool available = false;
-		std::string guid;
-		std::string sourcePath;
-		std::string displayName;
-		AssetType assetType = AssetType::Unknown;
+		std::filesystem::path path;
+		std::string name;
+		std::string stem;
+		std::string extension;
+		AssetType type = AssetType::Unknown;
+		std::string assetGuid;
+		bool directory = false;
+		bool opensAuthoring = false;
+	};
+
+	struct ProjectDirectorySnapshot
+	{
+		std::vector<ProjectDirectoryEntry> entries;
 		std::string error;
 	};
 

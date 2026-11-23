@@ -139,6 +139,8 @@ bool VansRegisterDefaultGameplayAssetCompilers(
 class VansGameplayAssetCompiler
 {
 public:
+	static void AppendAuthoringDiagnostics(
+		VansAssetType type, const VansSerializedValue& root, VansGameplayDiagnostics& diagnostics);
 	static VansGameplayCompileResult Compile(const VansGameplayCookedAsset& cooked);
 	static VansGameplayCompileResult Compile(
 		const VansGameplayCookedAsset& cooked,

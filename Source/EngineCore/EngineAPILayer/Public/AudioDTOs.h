@@ -84,6 +84,7 @@ namespace Vans::EditorAPI
 		float wetGain = 0.0f;
 		float effectiveWetGain = 0.0f;
 		int priority = 0;
+		bool enabled = false;
 		bool affectsListener = false;
 		bool selected = false;
 	};

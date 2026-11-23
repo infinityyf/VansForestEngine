@@ -15,6 +15,9 @@
 #include "../GIWorld/GIWorldScattering.glsl"
 #include "../GIWorld/GIWorldScatterData.glsl"
 #endif
+#ifndef REFLECTION_CAPTURE_SET
+#define VANS_GI_WORLD_LIGHT_INDEX 1
+#endif
 #include "../Lights/LightsData.glsl"
 #ifdef REFLECTION_CAPTURE_SET
 #include "GIOffscreenDirectLighting.glsl"
@@ -95,10 +98,11 @@ void main()
     uint resultIndex = GI_WorkRayOffset(activeLinear)+localRay;
     uvec4 work = giProbeWork.entries[activeLinear].scheduling;
     if((work.w&GI_WORK_DEFERRED)!=0u)return;
-    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,
-        giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz))return;
     uint directionCount=GI_WorkRayCount(activeLinear);
     if(localRay>=directionCount)return;
+    uint stateAddress=GI_ProbeStateAddress(giProbeWork.header.z,work.x);
+    vec3 traceOffset=giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[stateAddress].relocationAndConfidence.xyz;
+    if((work.w&GI_WORK_SUPPORT_VALIDATED)==0u && !GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,traceOffset))return;
 #ifdef GI_WORLD_ENABLED
     float worldTransmission = float(rayRadiance.radiance[resultIndex].w);
     if (hitPositionInfoBuffer.hitDistance[resultIndex] < -1.5) { rayRadiance.radiance[resultIndex] = f16vec4(0); return; }
@@ -108,7 +112,7 @@ void main()
     vec3 rayDirection = GI_ProbeRayDirection(localRay, directionCount);
     float hitT = hitPositionInfoBuffer.hitDistance[resultIndex];
     vec3 origin = GI_LayoutProbePosition(giProbeWork.header.z, work.x, probeCounts, volumeMin, giDispatch.gridParams.xyz) +
-        giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz;
+        traceOffset;
     vec4 hitPos = vec4(origin + rayDirection * max(hitT, 0.0), hitT < 0.0 ? 0.0 : 1.0);
     // 每个八面体方向同时提供几何与光照，没有额外的几何专用射线。
         vec3 newRadiance;

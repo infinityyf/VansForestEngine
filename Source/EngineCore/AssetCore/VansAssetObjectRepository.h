@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <typeindex>
@@ -114,13 +115,18 @@ public:
 	// 后台任务持有不可变资产指针快照，不捕获项目仓库的生命周期。
 	std::shared_ptr<const VansAssetObjectRepository> CreateSnapshot() const;
 	bool FindInfo(VansAssetGuid guid, VansAssetObjectSnapshotInfo& outInfo) const;
-	bool Remove(VansAssetGuid guid);
+	std::vector<std::pair<VansAssetGuid, std::uint64_t>> SeedRefresh(
+		const std::vector<VansAssetRecord>& records, VansAssetObjectRepository& candidates) const;
+	bool Remove(VansAssetGuid guid, std::optional<std::uint64_t> expectedGeneration = {});
+	bool AdoptNewObjects(VansAssetObjectRepository& candidates,
+		std::vector<VansAssetObjectHandle<void>>& published, std::string& error);
 	// 原子接管 staged 仓库，并推进现有 GUID 的 generation，保证旧 handle 失效。
 	bool ReplaceWith(VansAssetObjectRepository& stagedRepository, std::string& error);
 	void Clear();
 	std::size_t Size() const;
 
 private:
+	friend class VansAssetDatabase;
 	struct Entry
 	{
 		VansAssetType assetType = VansAssetType::Unknown;

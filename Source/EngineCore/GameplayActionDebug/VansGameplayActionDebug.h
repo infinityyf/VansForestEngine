@@ -116,6 +116,8 @@ public:
 		std::size_t maximumApproximateBytes, std::string& error);
 	bool Record(VansGameplayDebugSnapshot snapshot, std::string& error);
 	VansGameplayTraceArchive End();
+	// A failed write keeps the current recording available for retry or cancel.
+	bool StopAndSave(const std::filesystem::path& path, std::string& error);
 	bool IsRecording() const { return m_Recording; }
 	static bool Save(const std::filesystem::path& path,
 		const VansGameplayTraceArchive& archive, std::string& error);

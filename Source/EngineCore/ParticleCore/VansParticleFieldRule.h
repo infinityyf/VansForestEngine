@@ -13,5 +13,6 @@ struct VansParticleFieldRule
     double minimum = 0.0;
     double maximum = 0.0;
     double step = 0.01;
+    bool textureReference = false;
 };
 }

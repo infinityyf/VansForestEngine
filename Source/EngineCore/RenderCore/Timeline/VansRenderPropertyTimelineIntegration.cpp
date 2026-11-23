@@ -6,6 +6,7 @@
 #include "../VansGraphicsDevice.h"
 #include "../../SceneRuntime/VansRuntimeComponentTypes.h"
 #include "../../SceneRuntime/VansRuntimeWorld.h"
+#include "../../SceneCore/VansSceneLightComponentConfig.h"
 #include "../../TimelineCore/VansTimelineTrackExtensionRegistry.h"
 #include "../../TimelineRuntime/VansTimelineEvaluator.h"
 #include "../../TimelineRuntime/VansTimelineModuleApplierState.h"
@@ -187,7 +188,7 @@ bool CaptureLight(const VansRuntimeLightComponent& runtime, VansComponentHandle 
 	return true;
 }
 
-void RestoreLight(const LightSnapshot& snapshot)
+void ApplyLightSnapshot(const LightSnapshot& snapshot)
 {
 	if (!snapshot.manager || snapshot.index < 0) return;
 	const std::size_t index = static_cast<std::size_t>(snapshot.index);
@@ -217,7 +218,6 @@ void RestoreLight(const LightSnapshot& snapshot)
 		auto& shadows = snapshot.manager->GetRectShadowRegistrations();
 		if (snapshot.hasShadow && index < shadows.size()) shadows[index].settings = snapshot.shadow;
 	}
-	snapshot.manager->RefreshDerivedLightingState();
 }
 
 class LightTimelineApplier final : public IVansTimelineOutputApplier
@@ -237,13 +237,11 @@ public:
 		VansComponentHandle component; VansRuntimeLightComponent* runtime = ResolveLight(m_World, target, &component);
 		if (!runtime) return { VansTimelineApplyStatus::Failed, {}, "Light track requires a runtime Light component" };
 		std::string captureError;
-		auto [restore, state] = m_State.Acquire(context.writer, [&]
-		{
-			LightSnapshot snapshot; CaptureLight(*runtime, component, context.writer, snapshot, captureError); return snapshot;
-		});
-		if (!captureError.empty()) { m_State.Release(restore); return { VansTimelineApplyStatus::Failed, {}, captureError }; }
-		VansLightManager& manager = *runtime->lightManager;
-		const std::size_t index = static_cast<std::size_t>(runtime->lightIndex);
+		LightSnapshot previous;
+		if (!CaptureLight(*runtime, component, context.writer, previous, captureError))
+			return { VansTimelineApplyStatus::Failed, {}, captureError };
+		// 一个输出可能有多个通道；先校验并计算完整候选，失败不能留下部分光照写入。
+		LightSnapshot candidate = previous;
 		for (const VansTimelineChannel& channel : context.section->channels)
 		{
 			const auto value = VansTimelineEvaluator::SampleChannel(channel, sample->localTick);
@@ -255,28 +253,34 @@ public:
 			};
 			if (runtime->kind == VansRuntimeLightKind::Directional)
 			{
-				auto& light = manager.GetDirectionLights()[index];
+				auto& light = std::get<VansDirectionalLight>(candidate.light);
 				if (property == "color" || property == "temperature") light.m_Color = BlendColor(light.m_Color, sampledColor(light.m_Color), context.blendMode);
 				else if (property == "intensity") light.m_Intensity = static_cast<float>(std::max(0.0, BlendNumber(light.m_Intensity, Number(*value, light.m_Intensity), context.blendMode)));
+				else if (property == "sceneDirectScale")
+				{
+					const double scale = BlendNumber(light.m_SceneDirectScale,
+						Number(*value, light.m_SceneDirectScale), context.blendMode);
+					if (!TryNormalizeSceneDirectScale(scale, light.m_SceneDirectScale))
+						return { VansTimelineApplyStatus::Failed, {}, "Directional Light sceneDirectScale must be finite within [0, 1]" };
+				}
 				else return { VansTimelineApplyStatus::Failed, {}, "Directional Light property is unavailable: " + property };
 			}
 			else if (runtime->kind == VansRuntimeLightKind::Point)
 			{
-				auto& light = manager.GetPointLights()[index];
+				auto& light = std::get<VansPointLight>(candidate.light);
 				if (property == "color" || property == "temperature") light.m_Color = BlendColor(light.m_Color, sampledColor(light.m_Color), context.blendMode);
 				else if (property == "intensity") light.m_Intensity = static_cast<float>(std::max(0.0, BlendNumber(light.m_Intensity, Number(*value, light.m_Intensity), context.blendMode)));
 				else if (property == "range" || property == "radius") light.m_Radius = static_cast<float>(std::max(0.0, BlendNumber(light.m_Radius, Number(*value, light.m_Radius), context.blendMode)));
 				else if (property == "castShadows")
 				{
-					auto& shadows = manager.GetPointShadowRegistrations();
-					if (index >= shadows.size()) return { VansTimelineApplyStatus::Failed, {}, "Point Light shadow registration is unavailable" };
-					shadows[index].settings.castShadows = Boolean(*value, false);
+					if (!candidate.hasShadow) return { VansTimelineApplyStatus::Failed, {}, "Point Light shadow registration is unavailable" };
+					candidate.shadow.castShadows = Boolean(*value, false);
 				}
 				else return { VansTimelineApplyStatus::Failed, {}, "Point Light property is unavailable: " + property };
 			}
 			else if (runtime->kind == VansRuntimeLightKind::Spot)
 			{
-				auto& light = manager.GetSpotLight()[index];
+				auto& light = std::get<VansSpotLight>(candidate.light);
 				if (property == "color" || property == "temperature") light.m_Color = BlendColor(light.m_Color, sampledColor(light.m_Color), context.blendMode);
 				else if (property == "intensity") light.m_Intensity = static_cast<float>(std::max(0.0, BlendNumber(light.m_Intensity, Number(*value, light.m_Intensity), context.blendMode)));
 				else if (property == "range" || property == "radius") light.m_Radius = static_cast<float>(std::max(0.0, BlendNumber(light.m_Radius, Number(*value, light.m_Radius), context.blendMode)));
@@ -284,30 +288,36 @@ public:
 				else if (property == "outerCone") light.m_OuterCutOff = static_cast<float>(BlendNumber(light.m_OuterCutOff, Number(*value, light.m_OuterCutOff), context.blendMode));
 				else if (property == "castShadows")
 				{
-					auto& shadows = manager.GetSpotShadowRegistrations();
-					if (index >= shadows.size()) return { VansTimelineApplyStatus::Failed, {}, "Spot Light shadow registration is unavailable" };
-					shadows[index].settings.castShadows = Boolean(*value, false);
+					if (!candidate.hasShadow) return { VansTimelineApplyStatus::Failed, {}, "Spot Light shadow registration is unavailable" };
+					candidate.shadow.castShadows = Boolean(*value, false);
 				}
 				else return { VansTimelineApplyStatus::Failed, {}, "Spot Light property is unavailable: " + property };
 			}
 			else
 			{
-				auto& light = manager.GetRectLights()[index];
+				auto& light = std::get<VansRectLight>(candidate.light);
 				if (property == "color" || property == "temperature") light.m_Color = BlendColor(light.m_Color, sampledColor(light.m_Color), context.blendMode);
-				else if (property == "intensity") light.m_Intensity = static_cast<float>(std::max(0.0, BlendNumber(light.m_Intensity, Number(*value, light.m_Intensity), context.blendMode)));
-				else if (property == "range") light.m_Range = static_cast<float>(std::max(0.0, BlendNumber(light.m_Range, Number(*value, light.m_Range), context.blendMode)));
-				else if (property == "width") light.m_HalfWidth = static_cast<float>(std::max(0.0, BlendNumber(light.m_HalfWidth * 2.0, Number(*value, light.m_HalfWidth * 2.0), context.blendMode)) * 0.5);
-				else if (property == "height") light.m_HalfHeight = static_cast<float>(std::max(0.0, BlendNumber(light.m_HalfHeight * 2.0, Number(*value, light.m_HalfHeight * 2.0), context.blendMode)) * 0.5);
+				else if (property == "luminousFluxLumens") light.m_LuminousFluxLumens = static_cast<float>(BlendNumber(light.m_LuminousFluxLumens, Number(*value, light.m_LuminousFluxLumens), context.blendMode));
+				else if (property == "range") light.m_Range = static_cast<float>(BlendNumber(light.m_Range, Number(*value, light.m_Range), context.blendMode));
+				else if (property == "width") light.m_HalfWidth = static_cast<float>(BlendNumber(light.m_HalfWidth * 2.0, Number(*value, light.m_HalfWidth * 2.0), context.blendMode) * 0.5);
+				else if (property == "height") light.m_HalfHeight = static_cast<float>(BlendNumber(light.m_HalfHeight * 2.0, Number(*value, light.m_HalfHeight * 2.0), context.blendMode) * 0.5);
 				else if (property == "castShadows")
 				{
-					auto& shadows = manager.GetRectShadowRegistrations();
-					if (index >= shadows.size()) return { VansTimelineApplyStatus::Failed, {}, "Rect Light shadow registration is unavailable" };
-					shadows[index].settings.castShadows = Boolean(*value, false);
+					if (!candidate.hasShadow) return { VansTimelineApplyStatus::Failed, {}, "Rect Light shadow registration is unavailable" };
+					candidate.shadow.castShadows = Boolean(*value, false);
 				}
 				else return { VansTimelineApplyStatus::Failed, {}, "Rect Light property is unavailable: " + property };
 			}
 		}
-		manager.RefreshDerivedLightingState();
+        if (runtime->kind == VansRuntimeLightKind::Rect)
+        {
+            VansRectLightGPU prepared{};
+            if (!VansLightManager::BuildPreparedRectLight(std::get<VansRectLight>(candidate.light),prepared))
+                return {VansTimelineApplyStatus::Failed,{},"Rect Light candidate violates author photometry constraints"};
+        }
+		auto [restore, state] = m_State.Acquire(context.writer, [&] { return previous; });
+		if (!state) return { VansTimelineApplyStatus::Failed, {}, "Light restore state is unavailable" };
+		ApplyLightSnapshot(candidate);
 		const std::uint64_t instance = (static_cast<std::uint64_t>(component.generation) << 32) |
 			(static_cast<std::uint64_t>(component.typeId) << 16) | (component.index + 1ull);
 		return { VansTimelineApplyStatus::Applied,
@@ -317,8 +327,24 @@ public:
 	{
 		LightSnapshot* state = m_State.Resolve(token.handle);
 		if (!state) return false;
-		if (m_World.GetComponentHeader(state->component)) RestoreLight(*state);
-		return m_State.Release(token.handle);
+		bool restored = true;
+		if (m_World.GetComponentHeader(state->component))
+		{
+			// 删除其它灯会交换稠密槽；稳定组件仍有效时必须重新解析当前槽位。
+			VansResolvedTimelineTarget target; target.component = state->component;
+			const auto* runtime = ResolveLight(m_World, target);
+			LightSnapshot current; std::string error;
+			restored = runtime && runtime->lightManager == state->manager && runtime->kind == state->kind &&
+				CaptureLight(*runtime, state->component, state->writer, current, error);
+			if (restored)
+			{
+				LightSnapshot restore = *state;
+				restore.index = current.index;
+				ApplyLightSnapshot(restore);
+			}
+		}
+		const bool released = m_State.Release(token.handle);
+		return released && restored;
 	}
 	void ReleaseWriter(VansTimelineWriterHandle writer) override { m_State.ReleaseWriter(writer); }
 	void ReleaseAll() override { m_State.Clear(); }
@@ -695,6 +721,8 @@ bool VansRegisterRenderPropertyTimelineExtensions(
 			VansMakeTimelineChannelSchema("color", F::ColorLinear),
 			VansMakeTimelineChannelSchema("temperature", F::Float),
 			VansMakeTimelineChannelSchema("intensity", F::Float),
+			VansMakeTimelineChannelSchema("sceneDirectScale", F::Float),
+			VansMakeTimelineChannelSchema("luminousFluxLumens", F::Float),
 			VansMakeTimelineChannelSchema("range", F::Float),
 			VansMakeTimelineChannelSchema("radius", F::Float),
 			VansMakeTimelineChannelSchema("innerCone", F::Float),
@@ -712,10 +740,12 @@ bool VansRegisterRenderPropertyTimelineExtensions(
 			VansMakeTimelineSourceField("instancePolicy", F::Enum, std::string("PerEntityRuntimeInstance"), false,
 				{ "PerEntityRuntimeInstance" }) },
 			{ VansMakeTimelineChannelSchema("value", F::Float, true, "parameterType") }, false, false }), error)) return false;
-	return registry.Register(VansMakeTimelineSampleExtension(
+	auto materialSwitch = VansMakeTimelineSampleExtension(
 		TimelineNames::MaterialSwitch, "Material Switch", "Render", VansTimelineEvaluationPhase::PostScript,
 		VansTimelineBindingRequirement::Required, VansTimelineContinuousTrackFlags(false),
-		{ { VansMakeTimelineSourceField("materialSlotId", F::String, std::string(), true) }, {}, false, false }), error);
+		{ { VansMakeTimelineSourceField("materialSlotId", F::String, std::string(), true) }, {}, false, false });
+	materialSwitch.sectionAssetKind = "Material";
+	return registry.Register(std::move(materialSwitch), error);
 }
 
 bool VansRegisterRenderTimelinePropertyAccessors(

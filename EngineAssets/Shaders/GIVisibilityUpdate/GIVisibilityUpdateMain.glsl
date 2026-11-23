@@ -58,7 +58,7 @@ void main()
     if((work.w&GI_WORK_DEFERRED)!=0u)return;
     uint physical=GI_AtlasPhysicalProbe(giProbeWork.header.z,work.x);
     if(physical==GI_INVALID_ADDRESS)return;
-    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,
+    if((work.w&GI_WORK_SUPPORT_VALIDATED)==0u && !GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,
         states.values[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz))return;
     uint lane=gl_LocalInvocationIndex,rays=GI_WorkRayCount(entry),offset=GI_WorkRayOffset(entry);
 #ifdef GI_WORLD_ENABLED

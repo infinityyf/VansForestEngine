@@ -17,6 +17,7 @@
 #include "../EngineCore/RuntimeCore/VansFramePhase.h"
 #include "../EngineCore/AudioCore/VansAudioMixConfig.h"
 #include "../EngineCore/ScriptCore/VansScriptContext.h"
+#include "../EngineCore/VansTimer.h"
 
 #include <nlohmann/json.hpp>
 #include <filesystem>
@@ -35,6 +36,14 @@ void Check(bool value, const std::string& error)
 }
 
 using VansTests::ScenePreviewFixture;
+
+void SubmitPreviewFrame(ScenePreviewFixture& fixture, const char* stage)
+{
+    VansTimer::Update();
+    Check(fixture.renderer.BeginFrame(fixture.camera) && bool(fixture.renderer.SubmitFrame()) &&
+        fixture.renderer.WaitForIdle(), "Actual Editor preview frame submission failed");
+    std::cout << "[ScenePreviewGPU] FRAME_SUBMITTED stage=" << stage << '\n';
+}
 
 struct PreviewSession
 {
@@ -146,6 +155,27 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
     request.animatorAssetGuid = animator.at("guid").get<std::string>();
     auto* original = node->GetCharacterMotionController();
     auto* target = node->GetController();
+    const auto targetParameters = target->GetParameters();
+    const auto targetPostProcess = [&]
+    {
+        nlohmann::json graph;
+        if (const auto definition = target->CloneTargetPostProcessGraph())
+            definition->SerializeToJsonObject(graph);
+        return graph;
+    };
+    const auto originalPostProcess = retarget ? targetPostProcess() : nlohmann::json{};
+    const auto checkRetargetDefinition = [&]
+    {
+        if (!retarget) return;
+        Check(targetPostProcess() == originalPostProcess, "Source update replaced the Retarget target post-process graph");
+        const auto& parameters = target->GetParameters();
+        for (const auto& [name, parameter] : targetParameters)
+        {
+            const auto found = parameters.find(name);
+            Check(found != parameters.end() && found->second.type == parameter.type,
+                "Source update replaced the Retarget target parameter " + name);
+        }
+    };
     const auto originalState = node->GetState();
     const auto originalSpeed = node->GetSpeed();
     const auto renderNodes = fixture.scene.GetAnimationRenderNodes(node);
@@ -157,6 +187,7 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
         Check(fixture.scene.GetAnimationRenderNodes(node) == renderNodes, "Preview replaced the Render association");
         Check(fixture.scene.BeginExternalAnimationEvaluation(node), "Preview retained its external owner");
         fixture.scene.EndExternalAnimationEvaluation(node);
+        checkRetargetDefinition();
     };
     const auto created = fixture.api.CreateAnimationPreview(request);
     PreviewSession session{fixture.api, created.sessionId};
@@ -169,6 +200,8 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
     }
     Check(node->GetCharacterMotionController() != original, "Preview did not replace its Controller");
     Check(!retarget || node->GetController() == target, "Retarget preview replaced the target Controller");
+    Check(created.retargetTargetAnimatorGuid == (retarget ? node->GetAnimatorAssetGuid() : std::string{}),
+        "Preview did not identify the Scene's actual target Animator");
     Check(fixture.scene.GetAnimationRenderNodes(node) == renderNodes, "Preview replaced the Render association");
     auto* preview = node->GetCharacterMotionController();
     const auto duplicate = fixture.api.CreateAnimationPreview(request);
@@ -177,6 +210,7 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
         "Duplicate Preview changed the active session");
     Check(!fixture.scene.BeginExternalAnimationEvaluation(node), "Preview failed to reserve external evaluation");
     fixture.api.TickAnimationPreview(session.id, 1.0f / 60.0f);
+    SubmitPreviewFrame(fixture, "active-preview");
     auto snapshot = fixture.api.GetAnimationPreviewSnapshot(session.id);
     Check(snapshot.available && snapshot.compiled && snapshot.sceneTarget && !snapshot.bones.empty(),
         "Real preview evaluation did not publish a pose snapshot");
@@ -197,6 +231,7 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
     Check(updated.success && updated.displayedRevision == 1, "Preview definition update failed: " + updated.message);
     Check(node->GetCharacterMotionController() != preview, "Preview definition update did not exchange its Controller");
     Check(!retarget || node->GetController() == target, "Definition update changed the Retarget target Controller");
+    checkRetargetDefinition();
     preview = node->GetCharacterMotionController();
     update.revision = 2;
     update.canonicalJson = "{";
@@ -253,6 +288,7 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
     Check(!fixture.api.GetAnimationPreviewSnapshot(session.id).available, "Destroyed Preview still published a snapshot");
     session.id = 0;
     checkRestored();
+    SubmitPreviewFrame(fixture, "restored-controller");
     if (!retarget)
     {
         // 仅替换运行时 Rig 身份，触发 Controller 已交换之后的真实作者会话失败。
@@ -288,7 +324,8 @@ void TestAnimationScenePreviewGpu(VansGraphics::VansVKDevice& device, const std:
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
     Check(!Vans::VansProjectManager::Get().IsProjectLoaded(), "Scene preview fixture requires an unopened project");
     ScenePreviewFixture fixture(device);
-    const auto root = fixture.Load(projectRoot);
+    const auto root = fixture.Load(projectRoot, {}, true);
+    SubmitPreviewFrame(fixture, "baseline");
     std::size_t direct = 0, retargeted = 0, failed = 0;
     for (const auto& entity : root.at("entities"))
     {

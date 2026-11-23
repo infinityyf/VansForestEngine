@@ -10,6 +10,7 @@
 #include "../VansScene.h"
 #include "../VansCamera.h"
 #include "../VansShaderManager.h"
+#include "../VansShaderPrograms.h"
 #include "VansGIVoxelSource.h"
 #include "../TerrainCore/VansTerrain.h"
 #include "../../TerrainCore/VansTerrainHeightEncoding.h"
@@ -28,7 +29,6 @@
 #include <set>
 #include <cfloat>
 #include <climits>
-#include "../../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 
 namespace VansGraphics
 {
@@ -65,14 +65,23 @@ namespace VansGraphics
         }
         return usage;
     }
-    std::unique_ptr<VansComputeShader> VansGIWorld::LoadShader(const std::string& file,uint32_t pushBytes)
+    std::unique_ptr<VansComputeShader> VansGIWorld::LoadShader(VansGIWorldProgram program)
     {
-        auto shader=std::make_unique<VansComputeShader>();
-        VansPipelineProgramDesc desc{};desc.name="GIWorld/"+file;desc.shaderPath=m_ShaderFolder;desc.kind=VansPipelineProgramKind::Compute;desc.pushConstantSize=pushBytes;
-        shader->SetName(desc.name);shader->SetPipelineProgramDesc(desc);shader->SetArtifactRoot(m_ShaderArtifactRoot);
-        Require(shader->InitShader(m_Device->GetLogicDevice(),m_ShaderFolder,{{VK_SHADER_STAGE_COMPUTE_BIT,file+".comp"}}),"GI world shader load failed");
-        // InitShader 会重置接口；与 ShaderManager 一样，在加载成功后发布计算管线和常量范围。
-        shader->SetPipelineProgramDesc(desc);shader->SetPushConstant(pushBytes);
+        const auto entry = MakeGIWorldShaderEntry(program);
+        auto shader = std::make_unique<VansComputeShader>();
+        VansPipelineProgramDesc desc{};
+        desc.name = entry.name;
+        desc.shaderPath = m_ShaderFolder;
+        desc.kind = VansPipelineProgramKind::Compute;
+        desc.pushConstantSize = entry.pushConstantSize;
+        shader->SetName(desc.name);
+        shader->SetPipelineProgramDesc(desc);
+        shader->SetArtifactRoot(m_ShaderArtifactRoot);
+        Require(shader->InitShader(m_Device->GetLogicDevice(), m_ShaderFolder, entry.explicitStageFiles),
+            "GI world shader load failed");
+        // InitShader 重置接口，加载后再发布计算管线和常量范围。
+        shader->SetPipelineProgramDesc(desc);
+        shader->SetPushConstant(entry.pushConstantSize);
         return shader;
     }
     void VansGIWorld::MakeBuffer(VansVKBuffer& buffer,const void* data,size_t bytes,VkBufferUsageFlags usage,size_t capacity)
@@ -186,9 +195,9 @@ namespace VansGraphics
         m_MaterialInputs=materials;
         m_QueryPublication.generation=++WorldGeneration;
         auto* base=VansShaderManager::Get().FindComputeShader("GIPointLight");Require(base,"GI base shader is missing");
-        m_ShaderFolder=(std::filesystem::path(base->GetShaderFolder()).parent_path()/"GIWorld").string();
+        m_ShaderFolder=(std::filesystem::path(base->GetShaderFolder()).parent_path()/VansGIWorldShaderDirectory).string();
         m_ShaderArtifactRoot=base->GetArtifactRoot();
-        m_TextureCaptureShader=LoadShader("GIWorldTexture",16);
+        m_TextureCaptureShader=LoadShader(VansGIWorldProgram::Texture);
         m_Materials.push_back(glm::vec4(.5f,.5f,.5f,1));
         std::vector<GIVoxelSource> sources;
         if (bakeScope)
@@ -335,10 +344,13 @@ namespace VansGraphics
         Require(manager->CreateDesciptorSetLayout(bindings,m_Layout)&&manager->AllocateDescriptorSet({m_Layout},m_Sets),"GI world descriptors failed");
         manager->BeginDescriptorUpdate();for(uint32_t i=0;i<m_Buffers.size();++i)manager->WriteBufferDescriptor(m_Sets[0],i,i?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             {{m_Buffers[i].GetNativeBuffer(),0,m_Buffers[i].GetBufferSize()}});manager->UpdateDescriptorSets();
-        m_Geometry=LoadShader("GIWorldGeometry",sizeof(VansGIProbeDispatchParameters));
-        m_Trace=LoadShader("GIWorldTrace",sizeof(VansGIProbeDispatchParameters));m_Lighting=LoadShader("GIWorldLighting",sizeof(VansGIProbeDispatchParameters));
-        m_Visibility=LoadShader("GIWorldReceiverVisibility");m_Bias=LoadShader("GIWorldReceiverBias");
-        m_Atlas=LoadShader("GIWorldAtlas",sizeof(VansGIProbeDispatchParameters));m_State=LoadShader("GIWorldState",sizeof(VansGIProbeDispatchParameters));
+        m_Geometry = LoadShader(VansGIWorldProgram::Geometry);
+        m_Trace = LoadShader(VansGIWorldProgram::Trace);
+        m_Lighting = LoadShader(VansGIWorldProgram::Lighting);
+        m_Visibility = LoadShader(VansGIWorldProgram::ReceiverVisibility);
+        m_Bias = LoadShader(VansGIWorldProgram::ReceiverBias);
+        m_Atlas = LoadShader(VansGIWorldProgram::Atlas);
+        m_State = LoadShader(VansGIWorldProgram::State);
     }
     void VansGIWorld::AppendFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages,
         VansGIWorldFrameAccess mode) const
@@ -437,6 +449,11 @@ namespace VansGraphics
         return GIWorldBounds{{-halfSize, range.x, -halfSize}, {halfSize, range.y, halfSize}};
     }
 
+    GIWorldLayoutSnapshot VansGIWorld::CaptureLayoutSnapshot() const
+    {
+        return {m_Height, m_Builder.Instances()};
+    }
+
     VansGeometrySurfaceMeasure VansGIWorld::MeasureSurface(glm::vec3 lo,glm::vec3 hi) const
     {
         VansGeometrySurfaceMeasure measure;
@@ -467,22 +484,6 @@ namespace VansGraphics
             }
         }
         return measure;
-    }
-    bool VansGIWorld::CookShaders(const std::string& shaderRoot,
-        const std::filesystem::path& artifactRoot,
-        std::vector<Vans::VansShaderCookProgram>& programs,std::string& error)
-    {
-        for(const char* name:{"GIWorldTexture","GIWorldGeometry","GIWorldTrace","GIWorldLighting","GIWorldReceiverVisibility","GIWorldReceiverBias","GIWorldAtlas","GIWorldState"})
-        {
-            Vans::VansShaderCompileRequest request;request.programId=std::string("GIWorld/")+name;
-            request.sourceFolder=std::filesystem::path(shaderRoot)/"GIWorld";request.includeRoots.push_back(shaderRoot);
-            request.artifactRoot=artifactRoot;
-            request.stages.push_back({"comp",request.sourceFolder/(std::string(name)+".comp")});
-            auto prepared=Vans::VansShaderArtifactCache::Get().Prepare(request,false);
-            if(!prepared.success||!Vans::VansShaderArtifactCache::Get().CommitActive(prepared)){error="Failed to cook "+request.programId;return false;}
-            programs.push_back({request.programId,prepared.artifactRoot});
-        }
-        return true;
     }
     VansGIWorld::LayoutIndex VansGIWorld::BuildLayoutIndex(const std::vector<GIWorldInstance>& instances)
     {

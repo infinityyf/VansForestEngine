@@ -27,6 +27,7 @@ namespace Vans::EditorAPI
         std::vector<std::string> choices;
         bool hasLimits = false;
         double minimum = 0, maximum = 0, step = 0.01;
+        bool textureReference = false;
     };
 
     struct ParticleAuthoringSchemaSnapshot

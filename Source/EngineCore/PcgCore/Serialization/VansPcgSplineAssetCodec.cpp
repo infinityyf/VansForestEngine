@@ -54,7 +54,10 @@ bool VansPcgSplineAssetCodec::Decode(const Value& root, VansPcgSplineAsset& asse
         r.String("id",s.id); r.String("name",s.name);
         r.EnumField("kind",s.kind,{{"road",VansPcgSplineKind::Road},{"river",VansPcgSplineKind::River},{"decal",VansPcgSplineKind::Decal}});
         if (s.kind==VansPcgSplineKind::Road)
+        {
             r.OptionalEnumField("roadRenderMode",s.roadRenderMode,{{"mesh",VansPcgRoadRenderMode::Mesh},{"projectedDecal",VansPcgRoadRenderMode::ProjectedDecal}});
+            if (r.OptionalField("junctionFusionEnabled")) r.Bool("junctionFusionEnabled",s.junctionFusionEnabled);
+        }
         r.Bool("enabled",s.enabled); r.Bool("locked",s.locked);
         if (s.kind!=VansPcgSplineKind::Decal) r.IntegerField("priority",s.priority);
         if (s.kind!=VansPcgSplineKind::River) r.OptionalIntegerField("decalSortPriority",s.decalSortPriority);
@@ -154,6 +157,7 @@ bool VansPcgSplineAssetCodec::Encode(const VansPcgSplineAsset& asset, Value& roo
         {
             splineFields.emplace_back("roadDecalMaterial",PcgValue::Reference(s.roadDecalMaterial,"material"));
             splineFields.emplace_back("roadRenderMode",Value::String(RoadRenderModeName(s.roadRenderMode)));
+            if (s.junctionFusionEnabled) splineFields.emplace_back("junctionFusionEnabled",Value::Bool(true));
             splineFields.emplace_back("decalSortPriority",Value::Int(s.decalSortPriority));
             splineFields.emplace_back("projectedDepth",Value::Float(s.projectedDepth));
         }

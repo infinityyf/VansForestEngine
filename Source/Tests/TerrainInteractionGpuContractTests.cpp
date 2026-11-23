@@ -114,7 +114,7 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
     camera.viewProjectionMatrix=camera.unjitteredViewProjectionMatrix=camera.lastUnjitteredViewProjectionMatrix=projection;
     camera.screenParams={width,width,1.0f/width,1.0f/width};
     Buffer(device,targets.camera,sizeof(camera),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,&camera);
-    struct alignas(16) ShadowLights {glm::uvec4 counts{};glm::vec4 softShadow{};VansDirectionalLight direction{};} lights;
+    struct alignas(16) ShadowLights {glm::uvec4 counts{};glm::vec4 softShadow{};VansDirectionalLightGPU direction{};} lights;
     for (auto& matrix : lights.direction.m_ShadowMatrix) matrix=projection;
     Buffer(device,targets.light,sizeof(lights),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,&lights);
     const std::array<glm::vec4,7> weather{};const std::array<glm::uvec4,2> metadata{};
@@ -163,7 +163,13 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
         Check(device.RegisterRuntimeRenderTextureSource(std::move(source),error),error.c_str());
     }
     struct SourcesCleanup {VansVKDevice& device;~SourcesCleanup(){device.WaitForDevice();for(int i=0;i<3;++i)device.UnregisterRuntimeRenderTextureSource("external:terrain-test-"+std::to_string(i));}} cleanup{device};
-    device.RefreshRuntimeRenderTextureCatalog();
+    const auto previousBrowserSnapshot = device.QueryRuntimeRenderTextures();
+    device.RefreshRuntimeRenderTextureCatalog(false);
+    Check(device.QueryRuntimeRenderTextures() == previousBrowserSnapshot,
+        "Terrain source capture rebuilt browser metadata");
+    Check(device.ResolveSampledRenderTexture("external:terrain-test-0").worldRect ==
+        std::optional<glm::vec4>{glm::vec4(-.8f,-.8f,1.6f,1.6f)},
+        "Terrain source capture omitted the produced world rectangle");
     Vans::VansTerrainInteraction input;input.window.worldRect={-.8f,-.8f,1.6f,1.6f};input.edgeFadeMeters=0;
     std::array<float,20> detailReference{};
     for (const auto slots : {1u,2u}) for (int test=0;test<9;++test)

@@ -42,6 +42,8 @@ public:
 
 	/// Refresh the recent projects list (e.g. after opening a project).
 	void RefreshRecentProjects(EditorAPI::IProjectEditorAPI& projectAPI);
+	// 实际项目加载仍归 Shell/API；选择页只显示返回的失败原因。
+	void ReportOpenFailure(const std::string& message);
 
 	const std::string& GetSelectedProjectPath() const { return m_SelectedPath; }
 	const std::string& GetNewProjectName()      const { return m_NewProjectName; }

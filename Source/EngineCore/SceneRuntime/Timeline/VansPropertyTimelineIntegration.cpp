@@ -267,11 +267,12 @@ public:
 			descriptor->read(access, created.previous, readError); return created;
 		});
 		if (!readError.empty()) { m_State.Release(restore); return { VansTimelineApplyStatus::Failed, {}, readError }; }
-		VansTimelineValue current;
-		if (!descriptor->read(access, current, error)) return { VansTimelineApplyStatus::Failed, {}, error };
 		VansTimelineValue blended;
-		if (!BlendValue(current, *sampled, context.blendMode, blended, error) ||
-			!descriptor->write(access, blended, error))
+		if (!BlendValue(state->previous, *sampled, context.blendMode, blended, error))
+			return { VansTimelineApplyStatus::Failed, {}, error };
+		// 与通道采样共用数值/四元数插值；片段淡入淡出同样作用于属性轨道。
+		blended = VansTimelineEvaluator::InterpolateValue(state->previous, blended, sample->weight);
+		if (!descriptor->write(access, blended, error))
 			return { VansTimelineApplyStatus::Failed, {}, error };
 		NotifyWritten(*descriptor, access);
 		return { VansTimelineApplyStatus::Applied, { restore, {}, {}, access.resource } };

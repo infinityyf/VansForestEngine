@@ -1,10 +1,13 @@
 #pragma once
 
 #include "VansRenderProxyHandle.h"
+#include "GeometryCore/VansRenderBoundsIndex.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -13,17 +16,39 @@ namespace VansGraphics
 	constexpr std::uint32_t VANS_INVALID_RENDER_TRANSFORM_SLOT =
 		(std::numeric_limits<std::uint32_t>::max)();
 
+	enum VansRenderSpatialView : std::uint32_t
+	{
+		VansRenderSpatialCamera = 1u << 0,
+		VansRenderSpatialCascade = 1u << 1
+	};
+
+	struct VansRenderSpatialData final
+	{
+		VansRenderBounds bounds;
+		std::uint32_t views = 0;
+		std::uint32_t boundedViews = 0;
+
+		friend bool operator==(const VansRenderSpatialData& a, const VansRenderSpatialData& b)
+		{
+			return a.views == b.views && a.boundedViews == b.boundedViews &&
+				(a.boundedViews == 0 || SameRenderQueryBounds(a.bounds, b.bounds));
+		}
+	};
+
 	// 代理中的静态绑定由类型化 mutation 更新；逐帧矩阵仍由 frame snapshot 提供。
 	struct VansRenderProxyStaticData final
 	{
 		std::uint32_t transformSlot = VANS_INVALID_RENDER_TRANSFORM_SLOT;
 		bool enabled = true;
+		VansRenderSpatialData spatial;
+		std::string spatialDebugName;
 
 		friend bool operator==(
 			const VansRenderProxyStaticData& left,
 			const VansRenderProxyStaticData& right)
 		{
-			return left.transformSlot == right.transformSlot && left.enabled == right.enabled;
+			return left.transformSlot == right.transformSlot && left.enabled == right.enabled &&
+				left.spatial == right.spatial && left.spatialDebugName == right.spatialDebugName;
 		}
 
 		friend bool operator!=(
@@ -95,12 +120,23 @@ namespace VansGraphics
 		std::size_t m_ActiveCount = 0;
 	};
 
+	struct VansRenderMainCameraCullDataView final
+	{
+		std::string_view nodeName;
+		const VansRenderBounds* bounds = nullptr;
+		// 动态明细使用 0。静态代理在提交变更时递增。
+		std::uint64_t boundsRevision = 0;
+	};
+
 	// 此 store 只在 render-consume 侧应用 mutation 和解析句柄。
 	class VansRenderWorld final
 	{
 	public:
 		bool Apply(const VansRenderMutationBatch& batch);
 		const VansRenderProxyStaticData* Resolve(VansRenderProxyHandle handle) const;
+		VansRenderMainCameraCullDataView ResolveMainCameraCullData(VansRenderProxyHandle handle) const;
+		void QueryStaticBounds(const VansRenderClipFrustum& frustum, VansRenderSpatialView view,
+			std::vector<VansRenderProxyHandle>& visible);
 
 		std::size_t ActiveProxyCount() const { return m_ActiveProxyCount; }
 		std::uint64_t RejectedMutationBatchCount() const { return m_RejectedMutationBatchCount; }
@@ -110,10 +146,26 @@ namespace VansGraphics
 		{
 			std::uint32_t generation = 0;
 			bool active = false;
+			bool hasValidBounds = false;
+			std::uint64_t boundsRevision = 0;
 			VansRenderProxyStaticData staticData;
+			VansRenderBoundsIndex::EntryIndex boundedEntry = VansRenderBoundsIndex::InvalidIndex;
+			VansRenderBoundsIndex::EntryIndex unboundedEntry = VansRenderBoundsIndex::InvalidIndex;
 		};
 
+		struct SlotChange
+		{
+			std::uint32_t index;
+			Slot slot;
+		};
+
+		const Slot* ResolveSlot(VansRenderProxyHandle handle) const;
+		void ApplySpatialChanges();
 		std::vector<Slot> m_Slots;
+		std::vector<SlotChange> m_Changes;
+		std::vector<std::uint64_t> m_MutationOrder;
+		VansRenderBoundsIndex m_StaticBounds;
+		std::vector<std::uint32_t> m_SpatialQueryIndices;
 		std::size_t m_ActiveProxyCount = 0;
 		std::uint64_t m_RejectedMutationBatchCount = 0;
 	};

@@ -101,8 +101,11 @@ double Milliseconds(Clock::time_point begin){return std::chrono::duration<double
 double Percentile(std::vector<double> values,double percentile)
 {std::sort(values.begin(),values.end());return values[std::min(values.size()-1,size_t(std::ceil(values.size()*percentile)-1))];}
 
-void Run(VansVKDevice& device,bool async,int width,int height,uint32_t videoCount,int frames)
+void Run(VansVKDevice& device,bool async,int width,int height,uint32_t videoCount,int frames,
+    const std::vector<int>& sampledFrames = {})
 {
+    const bool sampling = !sampledFrames.empty();
+    Check(!sampling || sampledFrames.size() == size_t(frames), "Invalid video sample sequence");
     Fixture fixture;std::array<std::filesystem::path,2> paths{fixture.Write(width,height,frames,0),fixture.Write(width,height,frames,1)};
     Harness h(device);auto& command=device.GetImmediateGraphicsCommandBuffer();
     VkQueue compute=device.GetGraphicsQueue();
@@ -123,13 +126,13 @@ void Run(VansVKDevice& device,bool async,int width,int height,uint32_t videoCoun
     Check(vkCreateSemaphore(h.device,&semaphore,nullptr,&h.gate)==VK_SUCCESS,"Video test gate allocation failed");
     std::vector<Vans::VansSceneVideoResourceRequest> requests;
     for(uint32_t i=0;i<videoCount;++i)
-    {Vans::VansSceneVideoResourceRequest request;request.name="pressure-"+std::to_string(i);request.assetGuid=request.name;request.path=paths[i%2].string();request.autoplay=true;request.loop=false;request.srgb=true;requests.push_back(request);}
+    {Vans::VansSceneVideoResourceRequest request;request.name="pressure-"+std::to_string(i);request.assetGuid=request.name;request.path=paths[i%2].string();request.autoplay=!sampling;request.loop=false;request.srgb=true;requests.push_back(request);}
     h.videos.Load(requests,&device);
     std::vector<VansVideoTexture*> videos;std::vector<VansRenderRectLightVideoFrameData> bindings;
     for(uint32_t i=0;i<videoCount;++i)
     {
         auto* video=h.videos.Get(requests[i].name);Check(video&&video->IsReady(),"Video pressure decode initialization failed");videos.push_back(video);
-        const auto index=h.videos.FindRuntimeIndex(video);bindings.push_back({index,int(i*2)});bindings.push_back({index,int(i*2+1)});
+        const auto index=h.videos.FindRuntimeIndex(requests[i].assetGuid);bindings.push_back({index,int(i*2)});bindings.push_back({index,int(i*2+1)});
     }
     h.target.InitTextureArray(command,256,256,int(videoCount*2),VK_FORMAT_R8G8B8A8_SRGB,true);
     const uint32_t mips=h.target.GetImage().GetImageCreateInfo().mipLevels,samples=4+8*mips;
@@ -151,7 +154,7 @@ void Run(VansVKDevice& device,bool async,int width,int height,uint32_t videoCoun
     VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,16};
     VkPipelineLayoutCreateInfo pipelineLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pipelineLayout.setLayoutCount=1;pipelineLayout.pSetLayouts=&h.setLayout;pipelineLayout.pushConstantRangeCount=1;pipelineLayout.pPushConstantRanges=&range;
     Check(vkCreatePipelineLayout(h.device,&pipelineLayout,nullptr,&h.layout)==VK_SUCCESS,"Video pipeline layout failed");
-    std::ifstream shaderFile("EngineAssets/Validation/GIProbe/VideoUploadContractcomp.spv",std::ios::binary|std::ios::ate);
+    std::ifstream shaderFile("Source/Tests/Fixtures/GIProbe/VideoUploadContractcomp.spv",std::ios::binary|std::ios::ate);
     Check(bool(shaderFile),"Video validation shader missing");const auto length=shaderFile.tellg();Check(length>0&&size_t(length)%4==0,"Video shader size invalid");
     std::vector<uint32_t> spirv(size_t(length)/4);shaderFile.seekg(0);shaderFile.read(reinterpret_cast<char*>(spirv.data()),length);
     VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};module.codeSize=size_t(length);module.pCode=spirv.data();
@@ -182,7 +185,8 @@ void Run(VansVKDevice& device,bool async,int width,int height,uint32_t videoCoun
         {
             const auto* data=reinterpret_cast<const glm::vec4*>(static_cast<const uint8_t*>(h.readback.GetMappedPtr())+(slot*videoCount+video)*stride);
             const uint32_t corner=sample<4?sample:(sample-4)%4,mip=sample<4?0:((sample-4)/4)%mips;
-            const float expected=sample>=4&&mip==mips-1?.5f:float((pending[slot]-pending[slot]/3+video+(corner&1)+((corner>>1)&1))%2);
+            const int expectedFrame = sampling ? sampledFrames[pending[slot]] : pending[slot];
+            const float expected=sample>=4&&mip==mips-1?.5f:float((expectedFrame-expectedFrame/3+video+(corner&1)+((corner>>1)&1))%2);
             const auto actual=data[sample];
             Check(std::abs(actual.x-expected)<.006f&&std::abs(actual.y-expected)<.006f&&std::abs(actual.z-expected)<.006f&&actual.w==1,
                 "Video frame/layer/mip overwritten: frame="+std::to_string(pending[slot])+" video="+std::to_string(video)+" sample="+std::to_string(sample)+" expected="+std::to_string(expected)+" actual="+std::to_string(actual.x));
@@ -196,10 +200,27 @@ void Run(VansVKDevice& device,bool async,int width,int height,uint32_t videoCoun
         const uint32_t slot=uint32_t(frame)%2;retire(slot);double selectedMs=0,waitingMs=0;
         for(auto* video:videos)
         {
-            auto begin=Clock::now();bool selected=video->Tick(frame?1.0:0.0);selectedMs+=Milliseconds(begin);
+            const double targetTime = sampling ? sampledFrames[frame] + 0.25 : 0.0;
+            if (sampling)
+            {
+                if (frame)
+                {
+                    const double previousTime = sampledFrames[frame-1] + 0.25;
+                    Check(video->RequestSampleAt(previousTime) && !video->Tick(1.0),
+                        "Repeating a settled paused sample produced a redundant upload");
+                }
+                Check(!video->IsPlaying() && video->RequestSampleAt(targetTime + 1.0) &&
+                    video->RequestSampleAt(targetTime), "Paused sample request was rejected");
+            }
+            auto begin=Clock::now();bool selected=video->Tick(sampling?0.0:frame?1.0:0.0);selectedMs+=Milliseconds(begin);
             const auto deadline=Clock::now()+std::chrono::seconds(10);
             while(!selected&&Clock::now()<deadline)
-            {begin=Clock::now();std::this_thread::sleep_for(std::chrono::milliseconds(1));waitingMs+=Milliseconds(begin);begin=Clock::now();selected=video->Tick(0);selectedMs+=Milliseconds(begin);}
+            {
+                begin=Clock::now();std::this_thread::sleep_for(std::chrono::milliseconds(1));waitingMs+=Milliseconds(begin);
+                if (sampling)
+                    Check(video->RequestSampleAt(targetTime), "In-flight paused sample request was rejected");
+                begin=Clock::now();selected=video->Tick(0);selectedMs+=Milliseconds(begin);
+            }
             Check(selected,"Video pressure decoder did not supply the next frame");
         }
         auto& writer=h.writeCommands[slot]->value;auto& reader=h.readCommands[slot]->value;
@@ -214,8 +235,11 @@ void Run(VansVKDevice& device,bool async,int width,int height,uint32_t videoCoun
         for(const auto& upload:uploads)
         {
             const bool unchanged=frame>0&&frame%3==0;
-            Check((upload.result.radianceChange==0)==unchanged,"Video content response disagrees with the selected pixels");
-            unchangedUploads+=unchanged?1u:0u;
+            if (sampling)
+                Check(upload.result.presentationTime == sampledFrames[frame], "Paused upload used a stale or future video frame");
+            else
+                Check((upload.result.radianceChange==0)==unchanged,"Video content response disagrees with the selected pixels");
+            unchangedUploads += upload.result.radianceChange == 0.0f ? 1u : 0u;
         }
         Check(writer.EndCommandBufferRecord(),"Video writer end failed");
         h.writers[slot].Reset();VansFrameSubmitNode producer;producer.name="VideoUpload";producer.commandBuffers={writer.GetVKCommandBuffer()};producer.fence=writer.m_CommandBufferFinishSubmitFence;
@@ -246,7 +270,7 @@ void Run(VansVKDevice& device,bool async,int width,int height,uint32_t videoCoun
         if(frame>=4){recordMs.push_back(elapsed);selectMs.push_back(selectedMs);decodeWaitMs.push_back(waitingMs);}
     }
     retire(0);retire(1);Check(validationErrors==0,"Video synchronization validation failed");
-    std::cout<<"[VideoGPU] PASS queue="<<(async?"compute":"graphics")<<" size="<<width<<"x"<<height<<" videos="<<videoCount<<" frames="<<frames<<" gatedPairs="<<gatedPairs
+    std::cout<<"[VideoGPU] PASS transport="<<(sampling?"TimelineClock":"FreeRun")<<" queue="<<(async?"compute":"graphics")<<" size="<<width<<"x"<<height<<" videos="<<videoCount<<" frames="<<frames<<" gatedPairs="<<gatedPairs
         <<" unchangedUploads="<<unchangedUploads<<" stagingBytes="<<uint64_t(width)*height*4*videoCount*2<<" recordCpuMedianMs="<<Percentile(recordMs,.5)<<" recordCpuP95Ms="<<Percentile(recordMs,.95)
         <<" selectCpuP95Ms="<<Percentile(selectMs,.95)<<" decodeWaitP95Ms="<<Percentile(decodeWaitMs,.95)<<" validationErrors="<<validationErrors<<'\n';
 }
@@ -271,6 +295,7 @@ bool TestVideoUploadGpuContract()
 #endif
         // 基础发布用例的象限边界与数组格点对齐；缩放过滤已有独立颜色合同。
         Run(*device,false,256,256,4,16);Run(*device,true,256,256,4,16);
+        Run(*device,true,256,256,2,16, {0, 1, 5, 4, 2, 6, 3, 7, 8, 15, 9, 12, 10, 14, 13, 11});
         if(std::getenv("FORESTENGINE_VIDEO_UPLOAD_BENCHMARK")){Run(*device,true,1920,1080,4,64);Run(*device,true,3840,2160,2,64);}
         Check(validationErrors==0,"Video validation errors observed");return true;
     }

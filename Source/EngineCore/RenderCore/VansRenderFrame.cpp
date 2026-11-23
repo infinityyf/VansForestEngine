@@ -1,5 +1,4 @@
 #include "VansRenderFrame.h"
-#include "../Util/VansProfiler.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -118,8 +117,8 @@ bool VansGraphics::VansRenderFrameBuilder::SetScene(
 				!scene.particles.empty() || !scene.rectLightVideos.empty() ||
 				scene.materials.prepared ||
 				scene.gi.prepared || scene.postProcess.prepared ||
-				!scene.mainCameraCullInputs.empty() || !scene.textureDemand.empty() || !scene.shadowCasters.empty() ||
-				!scene.punctualShadowJobs.empty() || scene.features.Any())) ||
+				!scene.mainCameraCull.Inputs().empty() || !scene.textureDemand.empty() || !scene.shadowCasters.empty() ||
+				scene.features.Any())) ||
 		(scene.sceneReady &&
 			(!scene.light.IsComplete() || !scene.punctualShadow.IsComplete() ||
 				!scene.gi.prepared || !scene.postProcess.prepared ||
@@ -133,39 +132,8 @@ bool VansGraphics::VansRenderFrameBuilder::SetScene(
 			{
 				return !transform.proxy.IsValid();
 			}) ||
-		std::any_of(
-			scene.mainCameraCullInputs.begin(),
-			scene.mainCameraCullInputs.end(),
-			[](const VansRenderMainCameraCullInput& input)
-			{
-				return !input.proxy.IsValid();
-			}) ||
 		!scene.punctualShadowJobs.empty())
 		return false;
-
-	if (!scene.shadowCasters.empty())
-	{
-		VANS_PROFILE_SCOPE("Shadow::PrepareCascadeVisibility", Vans::ProfileCategory::RenderPrepare);
-		std::optional<std::array<VansRenderClipFrustum, kVansRenderBootstrapSettings.cascadeCount>> frusta;
-		if (!scene.light.directionalLights.empty())
-		{
-			const auto& matrices = scene.light.directionalLights.front().m_ShadowMatrix;
-			frusta = std::array{VansRenderClipFrustum(matrices[0]), VansRenderClipFrustum(matrices[1]),
-				VansRenderClipFrustum(matrices[2])};
-		}
-		for (auto& caster : scene.shadowCasters)
-		{
-			if (!frusta || !caster.hasBounds)
-			{
-				caster.directionalCascadeMask = VansRenderShadowCasterInput::AllDirectionalCascades;
-				continue;
-			}
-			caster.directionalCascadeMask = 0;
-			for (std::size_t cascade = 0; cascade < frusta->size(); ++cascade)
-				if ((*frusta)[cascade].Intersects(caster.bounds))
-					caster.directionalCascadeMask |= static_cast<std::uint8_t>(1u << cascade);
-		}
-	}
 
 	m_Scene = std::move(scene);
 	return true;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace VansGraphics
@@ -48,5 +49,6 @@ namespace VansGraphics
 		void* m_NativeWindow = nullptr;
 		bool m_MissingModuleLogged = false;
 		std::string m_Message;
+		std::optional<std::uint32_t> m_CaptureCountAtRequest;
 	};
 }

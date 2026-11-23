@@ -52,7 +52,8 @@ namespace VansRuntime
         void SetScreenSize(uint32_t width, uint32_t height);
 
         // 加载 / 卸载文档
-        std::shared_ptr<VansNoesisDocument> LoadDocument(const std::string& xamlUri);
+        std::shared_ptr<VansNoesisDocument> LoadDocument(const std::string& xamlUri,
+            VansUIDocumentUsage usage);
         void UnloadDocument(const std::shared_ptr<VansNoesisDocument>& doc);
 
         // 查询输入捕获状态
@@ -80,6 +81,7 @@ namespace VansRuntime
         // renderPass：激活的 VkRenderPass 句柄（供 Noesis 懒编译 PSO 用）
         // sampleCount：MSAA 采样数，无 MSAA 时传 1
         void RenderDocumentsPass(VkRenderPass renderPass, uint32_t sampleCount);
+        void ShutdownDocumentPreviewRenderer(const std::shared_ptr<VansUIDocument>& document);
         bool PrepareDocumentPreview(const std::shared_ptr<VansUIDocument>& document,
                                     VkCommandBuffer cmd,
                                     double totalTimeSeconds);
@@ -93,7 +95,7 @@ namespace VansRuntime
         void SetupLicense(const VansUIInitDesc& desc);
         void InstallProviders();
         void RegisterTypes();
-        std::vector<std::shared_ptr<VansNoesisDocument>> SnapshotActiveDocuments() const;
+        std::vector<std::shared_ptr<VansNoesisDocument>> SnapshotSceneDocuments() const;
 
         VansGraphics::VansVKDevice*                      m_Device         = nullptr;
         bool                                             m_Initialized    = false;
@@ -113,7 +115,12 @@ namespace VansRuntime
 
         // 所有活跃 Document
         mutable std::mutex m_DocumentsMutex;
-        std::vector<std::shared_ptr<VansNoesisDocument>> m_Documents;
+        struct DocumentEntry
+        {
+            std::shared_ptr<VansNoesisDocument> document;
+            VansUIDocumentUsage usage;
+        };
+        std::vector<DocumentEntry> m_Documents;
         // Main removes documents from the active set immediately, but retains
         // them until RT has shut down their IRenderer instances.
         std::vector<std::shared_ptr<VansNoesisDocument>> m_RetiredDocuments;

@@ -40,6 +40,7 @@ void VansWeatherWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		return;
 
 	Vans::EditorAPI::ISceneSettingsEditorAPI& settingsAPI = editorAPI;
+	const bool canPersist = editorAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit;
 	Vans::EditorAPI::RainWeatherSettingsSnapshot settings =
 		settingsAPI.GetRainWeatherSettings();
 
@@ -52,7 +53,11 @@ void VansWeatherWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 
 	if (!settings.available)
 	{
-		ImGui::TextDisabled("Load a Scene to edit and preview rain weather.");
+		m_Status.clear();
+		m_StatusIsError = false;
+		ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("Load a Scene to edit and preview rain weather.");
+        ImGui::PopTextWrapPos();
 		ImGui::End();
 		return;
 	}
@@ -79,10 +84,12 @@ void VansWeatherWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
             const auto result = settingsAPI.ApplyWindWeatherSettings(wind);
             accepted = result.accepted; m_Status = result.message; m_StatusIsError = !accepted;
         }
-        if (windCommit && accepted && !settingsAPI.CommitWindWeatherSettings()) {
+        if (windCommit && accepted && canPersist && !settingsAPI.CommitWindWeatherSettings()) {
             m_Status = "Unable to update Scene wind document"; m_StatusIsError = true;
         }
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("Direction follows airflow. Turbulence affects hair.");
+        ImGui::PopTextWrapPos();
     }
 	DrawRuntimeState(settings);
 	bool changed = false;
@@ -156,11 +163,13 @@ void VansWeatherWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 	ImGui::TextWrapped(
 		"Rain settings preview the current Scene runtime immediately. Puddle fill preview changes only the current accumulated water level; Terrain > Layers owns the persistent puddle Noise shape.");
 	properties.Close();
+	ImGui::BeginDisabled(!canPersist);
 	const bool applyToDocument = VansEditorWidgets::PrimaryButton("Apply to Scene Document");
-	ImGui::TextDisabled("Disk write requires Save / Save All");
-	if ((commitAfterEdit || applyToDocument) && previewAccepted)
+	ImGui::EndDisabled();
+	ImGui::TextDisabled("%s", canPersist ? "Disk write requires Save / Save All" : "Play changes affect runtime only");
+	if (canPersist && (commitAfterEdit || applyToDocument) && previewAccepted)
 	{
-		const bool windCommitted = settingsAPI.CommitWindWeatherSettings();
+		const bool windCommitted = !applyToDocument || settingsAPI.CommitWindWeatherSettings();
 		const bool committed = settingsAPI.CommitRainWeatherSettings() && windCommitted;
 		m_Status = committed
 			? "Scene document updated; use Save or Save All to write disk."

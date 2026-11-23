@@ -1,0 +1,14 @@
+{
+  "scene": "Scenes/DemoHall2.json",
+  "width": 768,
+  "height": 432,
+  "position": [514.83, 27.98, 107.89],
+  "rotation": [-14.57, 81.12, 0],
+  "maxFrames": 48,
+  "staticWarmFrames": 8,
+  "staticFrames": 8,
+  "minPcgRoutes": 1,
+  "minSplineSources": 1,
+  "verifyScreenFeedback": true,
+  "verifyBasePhysicalTiles": true
+}

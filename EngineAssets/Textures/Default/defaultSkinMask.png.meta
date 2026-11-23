@@ -1,0 +1,14 @@
+{
+    "guid": "b4b0a914-7e03-4b9a-92e9-fd6e73f32842",
+    "importer": "TextureImporter",
+    "version": 1,
+    "settings": {
+        "colorSpace": "linear",
+        "useCompress": false,
+        "needMip": false,
+        "precision": "low8",
+        "importChannel": 4,
+        "addressMode": "repeat"
+    },
+    "subAssets": {}
+}

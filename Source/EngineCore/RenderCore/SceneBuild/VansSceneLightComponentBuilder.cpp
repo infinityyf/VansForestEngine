@@ -282,10 +282,12 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 		VansDirectionalLight dirLight;
 		dirLight.m_Color = ReadColorOrWhite(dl.color);
 		dirLight.m_Intensity = dl.intensity.value_or(1.0f);
+		dirLight.m_SceneDirectScale = dl.sceneDirectScale;
 		dirLight.m_Direction = glm::vec3(0.0f, 1.0f, 0.0f);
 
 		int idx = static_cast<int>(lightManager.GetDirectionLights().size());
-		lightManager.AddDirectionalLight(dirLight);
+		if (!lightManager.AddDirectionalLight(dirLight))
+        { result.error = "DirectionalLight capacity or author values rejected"; return result; }
 
 		auto* dlComp = new VansScriptDirectionalLightComponent();
 		dlComp->m_LightManager = &lightManager;
@@ -311,7 +313,8 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 		const VansPunctualShadowSettings shadowSettings = ReadShadowSettings(pl.shadow, true);
 
 		int idx = static_cast<int>(lightManager.GetPointLights().size());
-		lightManager.AddPointLight(pointLight, shadowSettings);
+		if (!lightManager.AddPointLight(pointLight, shadowSettings))
+        { result.error = "PointLight capacity or author values rejected"; return result; }
 
 		auto* plComp = new VansScriptPointLightComponent();
 		plComp->m_LightManager = &lightManager;
@@ -343,7 +346,8 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 		const VansPunctualShadowSettings shadowSettings = ReadShadowSettings(sl.shadow, true);
 
 		int idx = static_cast<int>(lightManager.GetSpotLight().size());
-		lightManager.AddSpotLight(spotLight, shadowSettings);
+		if (!lightManager.AddSpotLight(spotLight, shadowSettings))
+        { result.error = "SpotLight capacity or author values rejected"; return result; }
 
 		auto* slComp = new VansScriptSpotLightComponent();
 		slComp->m_LightManager = &lightManager;
@@ -360,15 +364,15 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 	{
 		ensureObjectTransform();
 		const Vans::VansSceneRectLightComponentConfig& rl = *config.rectLight;
+		if (rl.emissiveTextureGuid && !rl.emissiveTextureGuid->empty() && dependencies.rectEmissiveTexture == nullptr)
+		{ result.error = "RectLight emissive texture dependency is unavailable"; return result; }
 		VansRectLight rectLight{};
 		rectLight.m_Color = ReadColorOrWhite(rl.color);
-		rectLight.m_Intensity = rl.intensity.value_or(50.0f);
+		rectLight.m_LuminousFluxLumens = rl.luminousFluxLumens.value_or(1000.0f);
 		rectLight.m_HalfWidth = rl.width.value_or(1.0f) * 0.5f;
 		rectLight.m_HalfHeight = rl.height.value_or(1.0f) * 0.5f;
 		rectLight.m_Range = rl.range.value_or(10.0f);
 		rectLight.m_TwoSided = rl.twoSided.value_or(false) ? 1.0f : 0.0f;
-		rectLight.m_AttenuationExp = rl.attenuationExp.value_or(2.0f);
-		rectLight.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
 		rectLight.m_Position = glm::vec3(0.0f);
 		rectLight.m_Normal = glm::vec3(0.0f, 0.0f, 1.0f);
 		rectLight.m_Right = glm::vec3(1.0f, 0.0f, 0.0f);
@@ -379,7 +383,8 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 			ReadShadowSettings(rl.shadow, false);
 
 		int idx = static_cast<int>(lightManager.GetRectLights().size());
-		lightManager.AddRectLight(rectLight, shadowSettings);
+		if (!lightManager.AddRectLight(rectLight, shadowSettings))
+        { result.error = "RectLight capacity or author values rejected"; return result; }
 
 		auto* rlComp = new VansScriptRectLightComponent();
 		rlComp->m_LightManager = &lightManager;
@@ -388,18 +393,26 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 
 		if (dependencies.rectEmissiveTexture != nullptr)
 		{
-			UploadRectLightEmissive(
+			if (!UploadRectLightEmissive(
 				materialManager,
 				lightManager,
 				object.m_ObjectName,
 				*dependencies.rectEmissiveTexture,
-				idx);
+				idx))
+			{
+				delete rlComp;
+				result.error = "RectLight emissive texture upload or texture-slot admission failed";
+				if (!lightManager.RemoveRectLight(static_cast<uint32_t>(idx)))
+					result.error += "; failed to roll back the unpublished light";
+				return result;
+			}
 		}
 
 		object.AddComponent(rlComp);
 		result.rectLight = rlComp;
 		VANS_LOG("[LoadSceneObjects] 创建面光源组件 '" << object.m_ObjectName << "' idx=" << idx);
 	}
+	result.success = true;
 	return result;
 }
 
@@ -409,10 +422,7 @@ void VansSceneLightComponentBuilder::BindVideo(
 {
 	auto* rlComp = object.GetComponent<VansScriptRectLightComponent>();
 	auto* videoComp = object.GetComponent<VansScriptVideoComponent>();
-	if (rlComp == nullptr ||
-		videoComp == nullptr ||
-		rlComp->m_VideoComponent != nullptr ||
-		videoComp->m_VideoTex == nullptr)
+	if (!rlComp || !videoComp)
 	{
 		return;
 	}
@@ -427,11 +437,10 @@ void VansSceneLightComponentBuilder::BindVideo(
 		return;
 
 	VansMaterialManager& materialManager = *scene.GetMaterialManager();
-	rlComp->m_VideoComponent = videoComp;
 	WriteWhiteRectLightEmissiveFallback(materialManager, textureSlot);
 
 	VANS_LOG("[LoadSceneObjects] 面光源 '" << object.m_ObjectName
-		<< "' 自动绑定 VideoComponent '" << videoComp->m_VideoAssetGuid
+		<< "' 自动绑定 VideoComponent '" << videoComp->GetAssetGuid()
 		<< "' slot=" << textureSlot);
 }
 }

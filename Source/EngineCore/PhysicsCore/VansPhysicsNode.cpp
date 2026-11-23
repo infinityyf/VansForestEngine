@@ -18,7 +18,11 @@
 namespace VansEngine
 {
 
-    namespace { std::atomic<std::uint64_t> nextCollisionIdentity{1}; }
+    namespace
+    {
+        std::atomic<std::uint64_t> nextCollisionIdentity{1};
+        std::atomic<std::uint64_t> nextStaticCollisionRevision{1};
+    }
 	using namespace physx;
 
     bool VansPhysicsNode::ResetMotion(const glm::vec3& position, const glm::vec3& rotationDegrees,
@@ -190,6 +194,7 @@ namespace VansEngine
 
     void VansPhysicsNode::ShutdownLocked()
     {
+        m_StaticCollisionRevision.store(0, std::memory_order_release);
         if (m_Actor)
         {
             // Remove from scene first
@@ -309,6 +314,9 @@ namespace VansEngine
 
         // Add to scene
         scene->addActor(*m_Actor);
+        if (m_Properties.bodyType == PhysicsBodyType::Static && !m_Properties.isTrigger)
+            m_StaticCollisionRevision.store(nextStaticCollisionRevision.fetch_add(1, std::memory_order_relaxed),
+                std::memory_order_release);
     }
 
     void VansPhysicsNode::CreateCollisionShape(const Vans::VansTriangleMeshData* collisionMesh)
@@ -650,8 +658,10 @@ namespace VansEngine
 
 		if (m_Properties.bodyType == PhysicsBodyType::Static && !m_Properties.isTrigger)
 		{
-			m_Actor->setGlobalPose(transform);
-			return;
+            m_Actor->setGlobalPose(transform);
+            m_StaticCollisionRevision.store(nextStaticCollisionRevision.fetch_add(1, std::memory_order_relaxed),
+                std::memory_order_release);
+            return;
 		}
 
 		if (m_Properties.bodyType != PhysicsBodyType::Kinematic && !m_Properties.isTrigger)

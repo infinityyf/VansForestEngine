@@ -5,6 +5,7 @@
 #include "VansEntityRegistry.h"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <initializer_list>
 #include <cstddef>
@@ -131,6 +132,9 @@ public:
 			m_Entities.IsHierarchyActive(owner));
 	}
 
+	// Scene composition can synchronize a domain after the complete command batch.
+	using PostCommitObserver = std::function<void(const VansRuntimeWorld&)>;
+	void SetPostCommitObserver(PostCommitObserver observer) { m_PostCommitObserver = std::move(observer); }
 	VansRuntimeCommandCommitResult CommitCommands(VansRuntimeCommandCommitPoint commitPoint);
 	void RecomputeComponentEffectiveEnabled();
 	void Clear();
@@ -148,6 +152,7 @@ private:
 
 	VansEntityRegistry m_Entities;
 	VansEntityCommandBuffer m_Commands;
+	PostCommitObserver m_PostCommitObserver;
 	std::unordered_map<std::uint16_t, std::unique_ptr<IVansComponentStorage>> m_ComponentStorages;
 	bool m_CommandCommitInProgress = false;
 	bool m_ComponentEffectiveEnabledDirty = false;

@@ -1,6 +1,8 @@
 #include "../../SceneCore/VansSceneEnvironmentAuthoring.h"
+#include "../../../EditorBackend/VansGUIBackEnd.h"
 #include "../../SceneCore/VansSceneRainAuthoring.h"
 #include "../../SceneCore/VansSceneWindAuthoring.h"
+#include "../../SceneCore/VansSceneLightComponentConfig.h"
 #include "../../AICore/VansAIWorld.h"
 #include "../../RenderCore/VansCameraControlArbiter.h"
 #include "../../ParticleCore/Authoring/VansParticleAuthoringSchema.h"
@@ -9,21 +11,21 @@
 #include "VansEditorValueConversions.h"
 #include "../../Util/VansProfiler.h"
 #include "VansRenderTexturePreviewSession.h"
+#include "../../RenderCore/VulkanCore/VansVKUIDocumentPreview.h"
 #include "VansEditorPreviewRegistry.h"
 #include "../../AssetCore/VansDerivedArtifactLayout.h"
-#include "../../RenderCore/PcgCore/VansPcgSplineFieldResources.h"
 #include "../../RenderCore/WaterCore/VansWaterGeometryClipmap.h"
 
 #include "AnimationAuthoringBridge.h"
 #include "AnimationPreviewAttachmentAuthoringService.h"
-#include "AnimationPreviewAdoptService.h"
 #include "AnimationPreviewRigAuthoringService.h"
 #include "AnimationPreviewParameterEditing.h"
+#include "../../AnimationCore/Storage/VansAnimationRigStorage.h"
+#include "../../AnimationCore/Serialization/VansRetargetProfileJsonCodec.h"
 #include "EngineCommandContext.h"
 #include "ModelAssetPlacementPreparationService.h"
 #include "RuntimeGeneratedMaterialAssetService.h"
 #include "VansMaterialLiveEditService.h"
-#include "VansEditorTextureBridge.h"
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/VansAssetGuid.h"
 #include "../../AssetCore/VansAssetMeta.h"
@@ -44,6 +46,7 @@
 #include "../../RenderCore/Serialization/VansPostProcessProfileJsonCodec.h"
 #include "../../RenderCore/ReflectionProbeCore/VansReflectionProbeSystem.h"
 #include "../../RenderCore/VansScene.h"
+#include "../../RenderCore/VansSceneRuntimeFramePort.h"
 #include "../../RenderCore/VansRenderNode.h"
 #include "../../RenderCore/VansShaderManager.h"
 #include "../../RenderCore/SceneBuild/VansSceneProjectResourceBuilder.h"
@@ -54,6 +57,7 @@
 #include "../../RenderCore/WaterCore/VansWaterSystem.h"
 #include "../../RenderCore/WeatherCore/VansRainRenderSystem.h"
 #include "../../RenderCore/VulkanCore/VansMesh.h"
+#include "../../RenderCore/VansRenderSettings.h"
 #include "../../RenderCore/VulkanCore/VansVKDevice.h"
 #include "../../RenderCore/VulkanCore/VansVKDescriptorManager.h"
 #include "../../RenderCore/VulkanCore/VansVKImage.h"
@@ -68,6 +72,8 @@
 
 #include "../../VansTimer.h"
 #include "../../SceneCore/VansSceneDocument.h"
+#include "../../SceneCore/VansSceneAnimationComponentReader.h"
+#include "../../SceneCore/Storage/VansSceneFileStorage.h"
 #include "../../SceneCore/VansSceneEntityFactory.h"
 #include "../../SceneCore/VansSceneLocalVolumetricFogComponentConfig.h"
 #include "../../SceneCore/VansSceneRuntimeProjection.h"
@@ -78,6 +84,8 @@
 #include "../../SceneCore/VansSceneResourceLoadContext.h"
 #include "../../TimelineCore/VansTimelineTypes.h"
 #include "../../SceneRuntime/VansRuntimeComponentTypes.h"
+#include "../../RuntimeUI/Public/VansUIComponent.h"
+#include "../../RuntimeUI/Public/VansUIComponentRegistry.h"
 #include "../../RuntimeUI/Public/VansUIDocument.h"
 #include "../../RuntimeUI/Public/VansUIScreen.h"
 #include "../../RuntimeUI/Public/VansUISystem.h"
@@ -113,7 +121,9 @@
 #include <mutex>
 #include <array>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -140,106 +150,6 @@ namespace Vans::EditorAPI
 		using Detail::ToEditorVec3;
 		using Detail::ToRuntimeVec3;
 		using Detail::Vec3SerializedValue;
-
-		struct RenderSettingsTransactionState final
-		{
-			enum class Operation
-			{
-				ApplyUpscaler,
-				ApplyCommandRecording,
-				ApplyTransparency,
-				ApplyProjectRuntimeConfig,
-				RefreshPipelineCachePath
-			};
-
-			Operation operation = Operation::ApplyUpscaler;
-			VansGraphics::VansUpscalerConfig upscalerConfig;
-			VansGraphics::VansUpscalerSelectionChange upscalerSelection;
-			VansGraphics::VansRenderRuntimeConfig runtimeConfig;
-			CommandRecordingSettingsSnapshot commandRecording;
-			VansGraphics::VansTransparencyConfig transparency;
-			std::string transparencyError;
-			std::uint32_t outputWidth = 0;
-			std::uint32_t outputHeight = 0;
-		};
-
-		// EngineAPILayer 只负责 DTO/设置翻译；所有会改变 Vulkan backend 的操作
-		// 都作为有序事务进入 RenderThread，不能从 Editor/Main 直接写 device。
-		class RenderSettingsTransaction final
-			: public VansGraphics::IVansRenderThreadTransaction
-		{
-		public:
-			explicit RenderSettingsTransaction(
-				std::shared_ptr<RenderSettingsTransactionState> state)
-				: m_State(std::move(state)) {}
-
-			bool Execute(VansGraphics::VansGraphicsDevice& backend) override
-			{
-				VANS_ASSERT_RENDER_THREAD();
-				auto* device = dynamic_cast<VansGraphics::VansVKDevice*>(&backend);
-				if (!m_State || !device)
-					return false;
-
-				switch (m_State->operation)
-				{
-				case RenderSettingsTransactionState::Operation::ApplyUpscaler:
-					m_State->upscalerSelection = device->RequestUpscalerConfig(
-						m_State->upscalerConfig,
-						m_State->outputWidth,
-						m_State->outputHeight);
-					if (!m_State->upscalerSelection.accepted)
-						return false;
-					// 在事务返回前完成 resolution-owned 资源切换，使下一次
-					// Main BuildRenderViewSnapshot 读取到匹配的新 render extent。
-					device->CommitRenderRuntimeConfigAtSafePoint();
-					{
-						const VkExtent2D outputExtent = device->GetUpscalerOutputExtent();
-						m_State->outputWidth = outputExtent.width;
-						m_State->outputHeight = outputExtent.height;
-					}
-					return true;
-				case RenderSettingsTransactionState::Operation::ApplyCommandRecording:
-				{
-					const bool applied = device->ApplyCommandRecordingSettings(
-						m_State->commandRecording.parallelEnabled,
-						m_State->commandRecording.framesInFlight,
-						m_State->commandRecording.asyncComputeRequested);
-					if (!applied && device->HasFSRContextDestructionFailure())
-						device->CommitRenderRuntimeConfigAtSafePoint();
-					return applied;
-				}
-				case RenderSettingsTransactionState::Operation::ApplyProjectRuntimeConfig:
-				{
-					device->GetPipelineCacheService().RefreshPersistencePath();
-					const VkExtent2D outputExtent = device->GetUpscalerOutputExtent();
-					m_State->upscalerSelection = device->ApplyRenderRuntimeConfig(
-						m_State->runtimeConfig,
-						outputExtent.width,
-						outputExtent.height);
-					if (!m_State->upscalerSelection.accepted)
-					{
-						if (device->HasFSRContextDestructionFailure())
-							device->CommitRenderRuntimeConfigAtSafePoint();
-						return false;
-					}
-					device->CommitRenderRuntimeConfigAtSafePoint();
-					const VkExtent2D appliedOutputExtent = device->GetUpscalerOutputExtent();
-					m_State->outputWidth = appliedOutputExtent.width;
-					m_State->outputHeight = appliedOutputExtent.height;
-					return true;
-				}
-				case RenderSettingsTransactionState::Operation::ApplyTransparency:
-					return device->ApplyTransparencyConfigAtSafePoint(m_State->transparency, m_State->transparencyError);
-				case RenderSettingsTransactionState::Operation::RefreshPipelineCachePath:
-					device->GetPipelineCacheService().RefreshPersistencePath();
-					return true;
-				}
-				return false;
-			}
-
-		private:
-			std::shared_ptr<RenderSettingsTransactionState> m_State;
-		};
 
 		void ApplyRuntimeUIOutputExtent(std::uint32_t width, std::uint32_t height)
 		{
@@ -402,7 +312,6 @@ namespace Vans::EditorAPI
 		}
 
 		using PreviewTextureCache = VansEditorPreviewRegistry::PreviewTextureCache;
-		using LayerPreviewCache = VansEditorPreviewRegistry::LayerPreviewCache;
 
 		void RetireImageView(VansEditorPreviewRegistry& previewState,
 			VansGraphics::VansVKDevice* device, VkDevice logicalDevice, VkImageView view)
@@ -414,16 +323,16 @@ namespace Vans::EditorAPI
 
 		std::filesystem::path ResolveEditorUIAssetPath(const std::string& path)
 		{
-			std::filesystem::path candidate(path);
+			const auto candidate = std::filesystem::u8path(path);
 			if (candidate.is_absolute())
 				return candidate;
 
 			auto& projectManager = Vans::VansProjectManager::Get();
 			if (projectManager.IsProjectLoaded())
-				return std::filesystem::path(projectManager.ResolveAssetPath(path));
+				return std::filesystem::u8path(projectManager.ResolveAssetPath(path));
 
 			const std::string& engineRoot = projectManager.GetPathResolver().GetEngineRoot();
-			return engineRoot.empty() ? candidate : std::filesystem::path(engineRoot) / path;
+			return engineRoot.empty() ? candidate : std::filesystem::u8path(engineRoot) / candidate;
 		}
 
 		const char* UIScreenLayerToString(VansRuntime::VansUIScreenLayer layer)
@@ -442,111 +351,10 @@ namespace Vans::EditorAPI
 			}
 		}
 
-		void RecordPreviewImageBarrier(
-			VkCommandBuffer cmd,
-			VkImage image,
-			VkImageLayout oldLayout,
-			VkImageLayout newLayout,
-			VkAccessFlags srcAccess,
-			VkAccessFlags dstAccess,
-			VkPipelineStageFlags srcStage,
-			VkPipelineStageFlags dstStage)
-		{
-			VkImageMemoryBarrier barrier{};
-			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			barrier.srcAccessMask = srcAccess;
-			barrier.dstAccessMask = dstAccess;
-			barrier.oldLayout = oldLayout;
-			barrier.newLayout = newLayout;
-			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			barrier.image = image;
-			barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			barrier.subresourceRange.baseMipLevel = 0;
-			barrier.subresourceRange.levelCount = 1;
-			barrier.subresourceRange.baseArrayLayer = 0;
-			barrier.subresourceRange.layerCount = 1;
-			VansGraphics::vkCmdPipelineBarrier(
-				cmd,
-				srcStage,
-				dstStage,
-				0,
-				0,
-				nullptr,
-				0,
-				nullptr,
-				1,
-				&barrier);
-		}
-
-		bool CreateUIPreviewRenderPass(
-			VkDevice device,
-			VkFormat format,
-			VkRenderPass& renderPass,
-			std::string& error)
-		{
-			VkAttachmentDescription colorAttachment{};
-			colorAttachment.format = format;
-			colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-			colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-			colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-			colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-			colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-			colorAttachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-			colorAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-			VkAttachmentReference colorReference{};
-			colorReference.attachment = 0;
-			colorReference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-			VkSubpassDescription subpass{};
-			subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-			subpass.colorAttachmentCount = 1;
-			subpass.pColorAttachments = &colorReference;
-
-			VkSubpassDependency dependencies[2]{};
-			dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-			dependencies[0].dstSubpass = 0;
-			dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-			dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-			dependencies[0].srcAccessMask = 0;
-			dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-			dependencies[1].srcSubpass = 0;
-			dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-			dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-			dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-			dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-			dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-
-			VkRenderPassCreateInfo createInfo{};
-			createInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-			createInfo.attachmentCount = 1;
-			createInfo.pAttachments = &colorAttachment;
-			createInfo.subpassCount = 1;
-			createInfo.pSubpasses = &subpass;
-			createInfo.dependencyCount = 2;
-			createInfo.pDependencies = dependencies;
-
-			const VkResult result = VansGraphics::vkCreateRenderPass(
-				device,
-				&createInfo,
-				nullptr,
-				&renderPass);
-			if (result != VK_SUCCESS)
-			{
-				error = "Failed to create UI preview render pass.";
-				return false;
-			}
-			return true;
-		}
-
 		bool ReadEditorUIScreenConfig(const std::string& path,
 		                              VansRuntime::VansUIScreenConfig& config,
 		                              std::vector<std::string>& diagnostics)
 		{
-			if (path.find(".vui.") == std::string::npos)
-				return false;
-
 			VansRuntime::VansUIAssetDocument document;
 			std::string error;
 			if (!VansRuntime::VansUIDocumentLoader::Load(ResolveEditorUIAssetPath(path), document, error))
@@ -562,29 +370,6 @@ namespace Vans::EditorAPI
 				VansRuntime::VansUIDocumentValidator::ValidateScreenConfig(config, diagnostics);
 		}
 
-		void AppendScreenConfigDiagnostics(const std::string& path, UIDiagnosticsSnapshot& diagnostics)
-		{
-			if (path.find(".vui.") == std::string::npos)
-				return;
-
-			VansRuntime::VansUIScreenConfig config;
-			std::vector<std::string> configDiagnostics;
-			const bool configOk = ReadEditorUIScreenConfig(path, config, configDiagnostics);
-
-			diagnostics.messages.push_back(configOk ? "Config: valid screen asset." : "Config: invalid screen asset.");
-			for (const std::string& message : configDiagnostics)
-				diagnostics.messages.push_back(message);
-
-			diagnostics.messages.push_back("XAML asset: " + config.xamlAssetGuid);
-			diagnostics.messages.push_back("Budget: drawCalls <= " + std::to_string(config.performanceBudget.maxDrawCalls)
-				+ ", textureMB <= " + std::to_string(config.performanceBudget.maxTextureMemoryMB)
-				+ ", layoutMs <= " + std::to_string(config.performanceBudget.maxLayoutMs));
-			for (const std::string& tokenAssetGuid : config.tokenAssetGuids)
-				diagnostics.messages.push_back("Tokens: " + tokenAssetGuid);
-			for (const std::string& localizationAssetGuid : config.localizationAssetGuids)
-				diagnostics.messages.push_back("Localization: " + localizationAssetGuid);
-		}
-
 		void ClearEditorRenderTexturePreviewCaches(
 			VansEditorPreviewRegistry& previewState,
 			VansGraphics::VansVKDevice* device)
@@ -597,23 +382,6 @@ namespace Vans::EditorAPI
 				cache = {};
 			}
 			previewState.imageCaches.clear();
-			for (auto& cache : previewState.frameImageCaches)
-				for (auto& target : cache.targets)
-			{
-				previewState.RetireTexture(target.registration, device);
-				RetireImageView(previewState, device, logicalDevice, target.opaqueView);
-				target = {};
-			}
-			previewState.frameImageCaches.clear();
-
-			for (auto& cache : previewState.layerCaches)
-			{
-				previewState.RetireTexture(cache.registration, device);
-				RetireImageView(previewState, device, logicalDevice, cache.view);
-				cache = {};
-			}
-			previewState.layerCaches.clear();
-
 			auto& viewportCache = previewState.viewportCache;
 			previewState.RetireTexture(viewportCache.registration, device);
 			viewportCache = {};
@@ -664,12 +432,12 @@ namespace Vans::EditorAPI
 				cache.imageView = imageView;
 				cache.sampler = sampler;
 				cache.layout = layout;
-				cache.registration = previewState.RegisterTexture(
+				cache.registration = previewState.RegisterTextureFromMain(
 					"render-texture:" + std::to_string(id),
+					image,
 					sampler,
 					opaque ? cache.opaqueView : imageView,
 					layout,
-					image.GetImage(),
 					cache.texture);
 			}
 
@@ -697,178 +465,6 @@ namespace Vans::EditorAPI
 				it = caches.insert(caches.end(), PreviewTextureCache{ id });
 			return BuildImagePreviewInCache(previewState, device, *it, id, name,
 				image, layout, samplerOverride, opaque);
-		}
-
-		RenderTexturePreview BuildFrameImagePreview(
-			VansEditorPreviewRegistry& previewState,
-			VansGraphics::VansVKDevice* device,
-			VansGraphics::VansRenderPassManager& passes,
-			RenderTextureId id,
-			const char* name,
-			VansGraphics::VansVKImage& first,
-			VansGraphics::VansVKImage* second,
-			bool opaque = false)
-		{
-			auto& caches = previewState.frameImageCaches;
-			auto it = std::find_if(caches.begin(), caches.end(),
-				[id](const VansEditorPreviewRegistry::FramePreviewTextureCache& cache)
-				{ return cache.id == id; });
-			if (it == caches.end())
-				it = caches.insert(caches.end(),
-					VansEditorPreviewRegistry::FramePreviewTextureCache{ id });
-			RenderTexturePreview preview = BuildImagePreviewInCache(
-				previewState, device, it->targets[0], id, name, first,
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, opaque);
-			if (!preview.texture)
-				return preview;
-			if (passes.GetGBufferFrameTargetCount() == 1)
-			{
-				Vans::Editor::VansEditorTextureBridge::UnregisterFrameTextureVariant(
-					preview.texture);
-				return preview;
-			}
-			if (second == nullptr)
-				return { id, preview.name, nullptr, 0, 0 };
-			const EditorTextureHandle alternate = BuildImagePreviewInCache(
-				previewState, device, it->targets[1], id, name, *second,
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE, opaque).texture;
-			if (!Vans::Editor::VansEditorTextureBridge::RegisterFrameTextureVariant(
-				preview.texture, alternate))
-				preview.texture = nullptr;
-			return preview;
-		}
-
-		RenderTexturePreview BuildFrameImagePreviewById(
-			VansEditorPreviewRegistry& previewState,
-			VansGraphics::VansVKDevice* device,
-			VansGraphics::VansRenderPassManager& passes,
-			RenderTextureId id)
-		{
-			const bool hasSecond = passes.GetGBufferFrameTargetCount() > 1;
-			switch (id)
-			{
-			case 100:
-				return BuildFrameImagePreview(previewState, device, passes, id,
-					"GBuffer 0 (Albedo + Roughness)", passes.GetGbuffer0(0),
-					hasSecond ? &passes.GetGbuffer0(1) : nullptr);
-			case 101:
-				return BuildFrameImagePreview(previewState, device, passes, id,
-					"GBuffer 1 (Metallic + AO + MatID)", passes.GetGbuffer1(0),
-					hasSecond ? &passes.GetGbuffer1(1) : nullptr);
-			case 102:
-				return BuildFrameImagePreview(previewState, device, passes, id,
-					"GBuffer 2 (WorldPos + LinearDepth)", passes.GetGbuffer2(0),
-					hasSecond ? &passes.GetGbuffer2(1) : nullptr);
-			case 103:
-				return BuildFrameImagePreview(previewState, device, passes, id,
-					"Normal", passes.GetNormal(0),
-					hasSecond ? &passes.GetNormal(1) : nullptr, true);
-			case 140:
-				return BuildFrameImagePreview(previewState, device, passes, id,
-					"Motion Vector", passes.GetMotionVector(0),
-					hasSecond ? &passes.GetMotionVector(1) : nullptr);
-			default:
-				return {};
-			}
-		}
-
-		void RetireSecondFramePreviewTargets(
-			VansEditorPreviewRegistry& previewState,
-			VansGraphics::VansVKDevice* device)
-		{
-			const VkDevice logicalDevice = device ? device->GetLogicDevice() : VK_NULL_HANDLE;
-			for (auto& cache : previewState.frameImageCaches)
-			{
-				if (cache.targets[0].texture)
-					Vans::Editor::VansEditorTextureBridge::UnregisterFrameTextureVariant(
-						cache.targets[0].texture);
-				auto& second = cache.targets[1];
-				previewState.RetireTexture(second.registration, device);
-				RetireImageView(previewState, device, logicalDevice, second.opaqueView);
-				second = {};
-			}
-		}
-
-		void RefreshCachedFrameImagePreviews(
-			VansEditorPreviewRegistry& previewState,
-			VansGraphics::VansVKDevice* device,
-			VansGraphics::VansRenderPassManager& passes)
-		{
-			if (passes.GetGBufferFrameTargetCount() == 0)
-				return;
-			std::vector<RenderTextureId> activeIds;
-			activeIds.reserve(previewState.frameImageCaches.size());
-			for (const auto& cache : previewState.frameImageCaches)
-				activeIds.push_back(cache.id);
-			for (RenderTextureId id : activeIds)
-				BuildFrameImagePreviewById(previewState, device, passes, id);
-		}
-
-		RenderTexturePreview BuildLayerImagePreview(
-			VansEditorPreviewRegistry& previewState,
-			VansGraphics::VansVKDevice* renderDevice,
-			RenderTextureId id,
-			const char* name,
-			VansGraphics::VansVKImage& image,
-			std::uint32_t requestedLayer,
-			std::uint32_t requestedMip,
-			VkImageLayout layout)
-		{
-			RenderTexturePreview preview;
-			preview.id = id;
-			preview.name = name ? name : "";
-
-			const VkDevice logicalDevice = renderDevice ? renderDevice->GetLogicDevice() : VK_NULL_HANDLE;
-			if (logicalDevice == VK_NULL_HANDLE || image.GetImage() == VK_NULL_HANDLE || image.GetSampler() == VK_NULL_HANDLE)
-				return preview;
-
-			const uint32_t layerCount = std::max(image.GetImageCreateInfo().arrayLayers, 1u);
-			const uint32_t layer = std::min(requestedLayer, layerCount - 1u);
-			const uint32_t mipCount = std::max(image.GetImageCreateInfo().mipLevels, 1u);
-			const uint32_t mipLevel = std::min(requestedMip, mipCount - 1u);
-
-			auto& caches = previewState.layerCaches;
-
-			auto it = std::find_if(caches.begin(), caches.end(),
-				[id](const LayerPreviewCache& cache)
-				{
-					return cache.id == id;
-				});
-			if (it == caches.end())
-				it = caches.insert(caches.end(), LayerPreviewCache{ id });
-
-			if (!it->texture || it->image != image.GetImage() ||
-				it->layer != layer || it->mipLevel != mipLevel)
-			{
-				previewState.RetireTexture(it->registration, renderDevice);
-				it->texture = nullptr;
-				if (it->view != VK_NULL_HANDLE)
-				{
-					RetireImageView(previewState, renderDevice, logicalDevice, it->view);
-					it->view = VK_NULL_HANDLE;
-				}
-
-				it->view = image.CreateLayerMipView(logicalDevice, layer, mipLevel);
-				it->image = image.GetImage();
-				it->layer = layer;
-				it->mipLevel = mipLevel;
-				if (it->view != VK_NULL_HANDLE)
-				{
-					it->registration = previewState.RegisterTexture(
-						"render-layer:" + std::to_string(id),
-						image.GetSampler(),
-						it->view,
-						layout,
-						image.GetImage(),
-						it->texture);
-				}
-			}
-
-			VkExtent3D extent = image.GetImageDimension();
-			preview.texture = it->texture;
-			preview.width = (std::max)(extent.width >> mipLevel, 1u);
-			preview.height = (std::max)(extent.height >> mipLevel, 1u);
-			return preview;
 		}
 
 		VansGraphics::VansTerrain* GetRuntimeTerrain(VansGraphics::VansScene* scene)
@@ -1212,8 +808,10 @@ namespace Vans::EditorAPI
 			float originalSpeed = 1.0f;
 			bool originalSceneStateCaptured = false;
 			bool replacedRetargetSourceController = false;
+			bool reloadAnimationOnStop = false;
 			std::unique_ptr<VansGraphics::VansAnimGraph> originalTargetPostProcess;
 			std::unique_ptr<VansGraphics::VansAnimGraph> originalFinalComposition;
+			std::unordered_map<std::string, VansGraphics::AnimatorParameter> originalTargetParameters;
 			std::vector<VansGraphics::VansAnimationTargetBinding> originalTargetBindings;
 			std::uint64_t bindingRevision = 0;
 			std::unique_ptr<VansGraphics::VansAnimationController>
@@ -1243,6 +841,21 @@ namespace Vans::EditorAPI
 			float lastUpdateMilliseconds = 0.0f;
 			std::string diagnostic;
 		};
+
+	static void ApplyRetargetPreviewParameters(const AnimationPreviewSessionState& session,
+		VansGraphics::VansAnimationController& target, const VansGraphics::VansAnimationController& source)
+	{
+		auto parameters = source.GetParameters();
+		for (const auto& [name, parameter] : session.originalTargetParameters)
+			parameters.insert_or_assign(name, parameter);
+		for (auto& [name, parameter] : parameters)
+		{
+			const auto current = target.GetParameters().find(name);
+			if (current != target.GetParameters().end() && current->second.type == parameter.type)
+				parameter = current->second;
+		}
+		target.ReplaceParameters(std::move(parameters));
+	}
 
 	class VansAnimationPreviewSessionOwner final
 	{
@@ -1328,10 +941,10 @@ namespace Vans::EditorAPI
 				}
 				m_State->textureRegistration = m_State->previewState->RegisterTexture(
 					"animation:" + std::to_string(m_State->sessionId),
+					m_State->renderer->GetColorImage(),
 					m_State->renderer->GetColorImage().GetSampler(),
 					m_State->renderer->GetColorImage().GetImageView(),
 					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-					m_State->renderer->GetColorImage().GetImage(),
 					m_State->texture);
 				if (!m_State->texture)
 				{
@@ -1774,6 +1387,12 @@ namespace Vans::EditorAPI
 			return binding;
 		}
 
+        bool IsValidRectAuthorLight(const VansGraphics::VansRectLight& candidate)
+        {
+            VansGraphics::VansRectLightGPU prepared{};
+            return VansGraphics::VansLightManager::BuildPreparedRectLight(candidate, prepared);
+        }
+
 		bool ApplyRuntimeLightEdit(
 			const RuntimeLightEdit& patch,
 			const RuntimeLightBinding& binding)
@@ -1781,7 +1400,13 @@ namespace Vans::EditorAPI
 			if (!binding.manager)
 				return false;
 
-            if (patch.writeCookie && binding.index >= 0 &&
+            float sceneDirectScale = patch.sceneDirectScale;
+            if (patch.writeSceneDirectScale &&
+                (patch.type != RuntimePreviewLightType::Directional ||
+                    !Vans::TryNormalizeSceneDirectScale(patch.sceneDirectScale, sceneDirectScale)))
+                return false;
+
+            if (patch.type != RuntimePreviewLightType::Rect && patch.writeCookie && binding.index >= 0 &&
                 VansGraphics::VansLightCookieOffset(static_cast<unsigned>(patch.type)) + binding.index < VansGraphics::VANS_LIGHT_COOKIE_COUNT)
                 binding.manager->Cookie(static_cast<unsigned>(patch.type), binding.index) = VansGraphics::VansLightCookieSettings(patch.cookie);
 			switch (patch.type)
@@ -1796,6 +1421,8 @@ namespace Vans::EditorAPI
 					light.m_Color = ToRuntimeVec3(patch.color);
 				if (patch.writeIntensity)
 					light.m_Intensity = patch.intensity;
+				if (patch.writeSceneDirectScale)
+					light.m_SceneDirectScale = sceneDirectScale;
 				return true;
 			}
 			case RuntimePreviewLightType::Point:
@@ -1835,41 +1462,32 @@ namespace Vans::EditorAPI
 				auto& lights = binding.manager->GetRectLights();
 				if (binding.index < 0 || binding.index >= static_cast<int>(lights.size()))
 					return false;
-				auto& light = lights[static_cast<std::size_t>(binding.index)];
+				auto candidate = lights[static_cast<std::size_t>(binding.index)];
 				if (patch.writeColor)
-					light.m_Color = ToRuntimeVec3(patch.color);
-				if (patch.writeIntensity)
-					light.m_Intensity = patch.intensity;
+					candidate.m_Color = ToRuntimeVec3(patch.color);
+				if (patch.writeLuminousFluxLumens)
+					candidate.m_LuminousFluxLumens = patch.luminousFluxLumens;
 				if (patch.writeRectWidth)
-					light.m_HalfWidth = patch.rectWidth * 0.5f;
+					candidate.m_HalfWidth = patch.rectWidth * 0.5f;
 				if (patch.writeRectHeight)
-					light.m_HalfHeight = patch.rectHeight * 0.5f;
+					candidate.m_HalfHeight = patch.rectHeight * 0.5f;
 				if (patch.writeRectRange)
-					light.m_Range = patch.rectRange;
+					candidate.m_Range = patch.rectRange;
 				if (patch.writeRectTwoSided)
-					light.m_TwoSided = patch.rectTwoSided;
-				if (patch.writeRectShadow)
-				{
-					auto& registrations = binding.manager->GetRectShadowRegistrations();
-					if (static_cast<std::size_t>(binding.index) < registrations.size())
-						registrations[static_cast<std::size_t>(binding.index)].settings.castShadows = patch.rectShadowIndex >= 0.0f;
-				}
-				return true;
+					candidate.m_TwoSided = patch.rectTwoSided;
+                if (!IsValidRectAuthorLight(candidate)) return false;
+                auto& registrations = binding.manager->GetRectShadowRegistrations();
+                if (patch.writeRectShadow && static_cast<std::size_t>(binding.index) >= registrations.size()) return false;
+                // 全部物理参数通过后再提交，拒绝时不能留下cookie或阴影的部分更新。
+                if (patch.writeCookie)
+                    binding.manager->Cookie(3, static_cast<unsigned>(binding.index)) = VansGraphics::VansLightCookieSettings(patch.cookie);
+                if (patch.writeRectShadow)
+                    registrations[static_cast<std::size_t>(binding.index)].settings.castShadows = patch.rectShadowIndex >= 0.0f;
+                lights[static_cast<std::size_t>(binding.index)] = candidate;
+                return true;
 			}
 			}
 			return false;
-		}
-
-		void CommitRuntimeLighting(VansGraphics::VansScene* scene)
-		{
-			if (!scene)
-				return;
-
-			VansGraphics::VansLightManager* lightManager = scene->GetLightManager();
-			if (!lightManager)
-				return;
-
-			lightManager->RefreshDerivedLightingState();
 		}
 
 		LightingSettingsSnapshot CaptureLightingSettings(VansGraphics::VansLightManager* lightManager)
@@ -1877,6 +1495,7 @@ namespace Vans::EditorAPI
 			LightingSettingsSnapshot snapshot;
 			if (!lightManager)
 				return snapshot;
+			snapshot.available = true;
 
 			const auto& directionalLights = lightManager->GetDirectionLights();
 			snapshot.directionalLights.reserve(directionalLights.size());
@@ -1887,6 +1506,7 @@ namespace Vans::EditorAPI
 				light.direction = ToEditorVec3(source.m_Direction);
 				light.color = ToEditorVec3(source.m_Color);
 				light.intensity = source.m_Intensity;
+				light.sceneDirectScale = source.m_SceneDirectScale;
 				snapshot.directionalLights.push_back(light);
 			}
 
@@ -1957,7 +1577,7 @@ namespace Vans::EditorAPI
 				light.position = ToEditorVec3(source.m_Position);
 				light.normal = ToEditorVec3(source.m_Normal);
 				light.color = ToEditorVec3(source.m_Color);
-				light.intensity = source.m_Intensity;
+				light.luminousFluxLumens = source.m_LuminousFluxLumens;
 				light.width = source.m_HalfWidth * 2.0f;
 				light.height = source.m_HalfHeight * 2.0f;
 				light.range = source.m_Range;
@@ -1970,12 +1590,42 @@ namespace Vans::EditorAPI
 			return snapshot;
 		}
 
-		void ApplyLightingSettingsToManager(
+        bool PrepareLightingSettings(VansGraphics::VansLightManager* manager,
+            const LightingSettingsSnapshot& settings, std::vector<VansGraphics::VansRectLight>& candidates)
+        {
+            if (!manager) return false;
+            for (const auto& light : settings.directionalLights)
+            {
+                float scale;
+                if (!Vans::TryNormalizeSceneDirectScale(light.sceneDirectScale, scale)) return false;
+            }
+            const auto& lights = manager->GetRectLights();
+            const auto count = std::min(lights.size(), settings.rectLights.size());
+            candidates.clear(); candidates.reserve(count);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto& source = settings.rectLights[i];
+                auto candidate = lights[i];
+                candidate.m_Position = ToRuntimeVec3(source.position);
+                candidate.m_Normal = ToRuntimeVec3(source.normal);
+                candidate.m_Color = ToRuntimeVec3(source.color);
+                candidate.m_LuminousFluxLumens = source.luminousFluxLumens;
+                candidate.m_HalfWidth = source.width * 0.5f;
+                candidate.m_HalfHeight = source.height * 0.5f;
+                candidate.m_Range = source.range;
+                candidate.m_TwoSided = source.twoSided ? 1.0f : 0.0f;
+                if (!IsValidRectAuthorLight(candidate)) return false;
+                candidates.push_back(candidate);
+            }
+            return true;
+        }
+
+		bool ApplyLightingSettingsToManager(
 			VansGraphics::VansLightManager* lightManager,
 			const LightingSettingsSnapshot& settings)
 		{
-			if (!lightManager)
-				return;
+            std::vector<VansGraphics::VansRectLight> rectCandidates;
+            if (!PrepareLightingSettings(lightManager, settings, rectCandidates)) return false;
 
 			auto& directionalLights = lightManager->GetDirectionLights();
 			const std::size_t directionalCount = std::min(directionalLights.size(), settings.directionalLights.size());
@@ -1986,6 +1636,7 @@ namespace Vans::EditorAPI
 				directionalLights[i].m_Direction = ToRuntimeVec3(source.direction);
 				directionalLights[i].m_Color = ToRuntimeVec3(source.color);
 				directionalLights[i].m_Intensity = source.intensity;
+				directionalLights[i].m_SceneDirectScale = source.sceneDirectScale == 0.0f ? 0.0f : source.sceneDirectScale;
 			}
 
 			auto applyShadow = [](const PointLightSettings::PunctualShadowSettings& source,
@@ -2054,17 +1705,11 @@ namespace Vans::EditorAPI
 			{
                 lightManager->Cookie(3, static_cast<unsigned>(i)) = VansGraphics::VansLightCookieSettings(settings.rectLights[i].cookie);
 				const RectLightSettings& source = settings.rectLights[i];
-				rectLights[i].m_Position = ToRuntimeVec3(source.position);
-				rectLights[i].m_Normal = ToRuntimeVec3(source.normal);
-				rectLights[i].m_Color = ToRuntimeVec3(source.color);
-				rectLights[i].m_Intensity = source.intensity;
-				rectLights[i].m_HalfWidth = std::max(source.width * 0.5f, 0.001f);
-				rectLights[i].m_HalfHeight = std::max(source.height * 0.5f, 0.001f);
-				rectLights[i].m_Range = std::max(source.range, 0.01f);
-				rectLights[i].m_TwoSided = source.twoSided ? 1.0f : 0.0f;
+				rectLights[i] = rectCandidates[i];
 				if (i < rectRegistrations.size())
 					applyShadow(source.shadow, rectRegistrations[i].settings);
 			}
+            return true;
 		}
 
 		RuntimeTransformEdit MakeFullTransformEdit(const RuntimeTransformSnapshot& snapshot)
@@ -2162,14 +1807,9 @@ namespace Vans::EditorAPI
 				if (!lightManager)
 					return;
 
-				if (!m_HasBefore)
-				{
-					m_Before = CaptureLightingSettings(lightManager);
-					m_HasBefore = true;
-				}
-
-				ApplyLightingSettingsToManager(lightManager, m_Settings);
-				CommitRuntimeLighting(scene);
+                auto before = m_HasBefore ? LightingSettingsSnapshot{} : CaptureLightingSettings(lightManager);
+                if (!ApplyLightingSettingsToManager(lightManager, m_Settings)) return;
+                if (!m_HasBefore) { m_Before=std::move(before); m_HasBefore=true; }
 			}
 
 			void Undo(EngineCommandContext& context) override
@@ -2183,7 +1823,6 @@ namespace Vans::EditorAPI
 					return;
 
 				ApplyLightingSettingsToManager(lightManager, m_Before);
-				CommitRuntimeLighting(scene);
 			}
 
 			std::string GetDescription() const override
@@ -2193,7 +1832,7 @@ namespace Vans::EditorAPI
 
 			bool CanMergeWith(const IVansEditorRuntimeCommand& other) const override
 			{
-				return dynamic_cast<const SetLightingSettingsCommand*>(&other) != nullptr;
+				return m_HasBefore && dynamic_cast<const SetLightingSettingsCommand*>(&other) != nullptr;
 			}
 
 			bool MergeWith(const IVansEditorRuntimeCommand& other, EngineCommandContext& context) override
@@ -2202,9 +1841,11 @@ namespace Vans::EditorAPI
 				if (!next)
 					return false;
 
-				m_Settings = next->m_Settings;
-				Execute(context);
-				return true;
+                auto* scene=static_cast<VansGraphics::VansScene*>(context.GetScene());
+                auto* manager=scene ? scene->GetLightManager() : nullptr;
+                if (!ApplyLightingSettingsToManager(manager,next->m_Settings)) return false;
+                m_Settings=next->m_Settings;
+                return true;
 			}
 
 		private:
@@ -3119,6 +2760,7 @@ namespace Vans::EditorAPI
 			m_PcgSplineSnapshot.reset();
 			m_PcgSplineSnapshotField.reset();
 			m_TerrainAuthoringSession.reset();
+			m_TerrainRuntimeSnapshot.reset();
 			m_TerrainStrokeActive = false;
 			m_UndoStack.clear();
 			m_RedoStack.clear();
@@ -3232,7 +2874,7 @@ namespace Vans::EditorAPI
         ParticleAuthoringSchemaSnapshot result;
         for (const auto& field : VansGraphics::VansParticleAuthoringSchema::Fields())
             result.fields.push_back({field.pathPattern, field.choices, field.hasLimits,
-                field.minimum, field.maximum, field.step});
+                field.minimum, field.maximum, field.step, field.textureReference});
         result.defaults = VansGraphics::VansParticleAuthoringSchema::Defaults();
         return result;
     }
@@ -3273,7 +2915,8 @@ namespace Vans::EditorAPI
         scene->GetCamera()->ApplyView(view);
     }
 
-	bool EngineAPIImpl::ReloadSceneAnimationDefinitions(std::string& error)
+	bool EngineAPIImpl::ReloadSceneAnimationDefinitions(std::string& error,
+		VansGraphics::VansAnimationNode* onlyNode)
 	{
 		error.clear();
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
@@ -3287,11 +2930,27 @@ namespace Vans::EditorAPI
 			std::unique_ptr<VansGraphics::VansAnimationController> controller;
 			std::string stateDiagnostic;
 		};
+		std::unordered_map<VansGraphics::VansAnimationNode*, AnimationPreviewSessionState*> previewNodes;
+		for (const auto& [id, session] : m_AnimationPreviewSessionOwner->sessions)
+		{
+			if (session && session->targetKind == AnimationPreviewTargetKind::SceneAnimationComponent &&
+				session->sceneContentRevision == m_SceneContentRevision && session->originalSceneController)
+			{
+				if (auto* node = ResolveSceneAnimationPreviewNode(scene, session->entityGuid, session->animationComponentGuid))
+					previewNodes.emplace(node, session.get());
+			}
+		}
+
 		std::vector<PendingReload> pending;
 		for (VansGraphics::VansAnimationNode* node : scene->GetAnimationNodes())
 		{
-			if (!node)
+			if (!node || (onlyNode && onlyNode != node))
 				continue;
+			if (const auto preview = previewNodes.find(node); preview != previewNodes.end())
+			{
+				preview->second->reloadAnimationOnStop = true;
+				continue;
+			}
 			if (VansGraphics::VansAnimationController* previous = node->GetController())
 			{
 				if (!node->GetAnimatorAssetGuid().empty())
@@ -3502,59 +3161,27 @@ namespace Vans::EditorAPI
 
 		if (auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device))
 		{
-			// CommitRenderRuntimeConfigAtSafePoint may recreate FinalDisplayColor.
+			// Applying project render settings may recreate FinalDisplayColor.
 			// Invalidate editor-owned descriptors at the mutation boundary so the
 			// next viewport frame always registers the replacement image view.
 			ClearEditorRenderTexturePreviewCaches(*m_EditorPreviewRegistry, device);
 
-			auto state = std::make_shared<RenderSettingsTransactionState>();
-			state->operation =
-				RenderSettingsTransactionState::Operation::ApplyProjectRuntimeConfig;
-			state->runtimeConfig =
-				projectManager.GetProjectSettings().GetRenderRuntimeConfig();
-			bool applied = false;
-			if (m_RenderSystem)
-			{
-				applied = m_RenderSystem->ExecuteRenderThreadTransaction(
-					std::make_unique<RenderSettingsTransaction>(state));
-			}
-			else
-			{
-				// RenderSystem 尚未绑定时只可能处于 backend 启动前，不存在并发 RT。
-				device->GetPipelineCacheService().RefreshPersistencePath();
-				const VkExtent2D outputExtent = device->GetUpscalerOutputExtent();
-				state->upscalerSelection = device->ApplyRenderRuntimeConfig(
-					state->runtimeConfig,
-					outputExtent.width,
-					outputExtent.height);
-				applied = state->upscalerSelection.accepted;
-				if (applied)
-				{
-					device->CommitRenderRuntimeConfigAtSafePoint();
-					const VkExtent2D appliedOutputExtent = device->GetUpscalerOutputExtent();
-					state->outputWidth = appliedOutputExtent.width;
-					state->outputHeight = appliedOutputExtent.height;
-				}
-				else if (device->HasFSRContextDestructionFailure())
-				{
-					device->CommitRenderRuntimeConfigAtSafePoint();
-				}
-			}
-			if (!applied)
+			const auto applied = ApplyRenderSettings(*device, m_RenderSystem,
+				projectManager.GetProjectSettings().GetRenderRuntimeConfig());
+			if (!applied.accepted)
 			{
 				result.success = false;
-				result.message = state->upscalerSelection.error.empty()
-					? "Render-thread project settings application failed"
-					: state->upscalerSelection.error;
+				result.message = applied.error;
 				return result;
 			}
-			ApplyRuntimeUIOutputExtent(state->outputWidth, state->outputHeight);
+			ApplyRuntimeUIOutputExtent(applied.outputExtent.width, applied.outputExtent.height);
 		}
 		return result;
 	}
 
 	void EngineAPIImpl::CloseProject()
 	{
+		m_ProjectDirectoryCatalog.reset();
 		ReleaseRuntimePreviewResources();
 		m_LocalFogFieldPreviewService.Clear();
 
@@ -3569,21 +3196,10 @@ namespace Vans::EditorAPI
 				static_cast<double>(physicsTiming.fixedTimeStep));
 			if (auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device))
 			{
-				if (m_RenderSystem)
-				{
-					auto state = std::make_shared<RenderSettingsTransactionState>();
-					state->operation = RenderSettingsTransactionState::Operation::RefreshPipelineCachePath;
-					if (!m_RenderSystem->ExecuteRenderThreadTransaction(
-						std::make_unique<RenderSettingsTransaction>(state)))
-					{
-						VANS_LOG_ERROR(
-							"[EngineAPI] Render-thread pipeline-cache path refresh failed");
-					}
-				}
-				else
-				{
-					device->GetPipelineCacheService().RefreshPersistencePath();
-				}
+				const auto refreshed = ApplyRenderSettings(*device, m_RenderSystem,
+					VansGraphics::VansRefreshPipelineCachePath{});
+				if (!refreshed.accepted)
+					VANS_LOG_ERROR("[EngineAPI] Pipeline-cache path refresh failed: " << refreshed.error);
 			}
 		}
 	}
@@ -3738,12 +3354,12 @@ namespace Vans::EditorAPI
 			cache.image = image.GetImage();
 			cache.imageView = imageView;
 			cache.sampler = sampler;
-			cache.registration = m_EditorPreviewRegistry->RegisterTexture(
+			cache.registration = m_EditorPreviewRegistry->RegisterTextureFromMain(
 				"viewport:final-display",
+				image,
 				sampler,
 				imageView,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				image.GetImage(),
 				cache.texture);
 		}
 
@@ -3825,40 +3441,18 @@ namespace Vans::EditorAPI
 			result.message = "Unknown upscaler backend or quality";
 			return result;
 		}
-		Vans::VansProjectRenderOutputSettings outputSettings;
-		outputSettings.width = settings.outputWidth;
-		outputSettings.height = settings.outputHeight;
+		Vans::VansProjectRenderOutputSettings outputSettings{settings.outputWidth, settings.outputHeight};
+		if (!VansGraphics::VansUpscaleResolutionPolicy::ValidateOutputExtent(
+			{outputSettings.width, outputSettings.height}, false, 0u, result.message))
+			return result;
 		config.fsrSharpness = settings.fsrSharpness;
 		config.fsrDebugView = settings.fsrDebugView;
-		if (!VansGraphics::VansUpscaleResolutionPolicy::ValidateConfig(
-			config, result.message) ||
-			!VansGraphics::VansUpscaleResolutionPolicy::ValidateOutputExtent(
-				{ outputSettings.width, outputSettings.height },
-				false, 0u, result.message))
-		{
-			return result;
-		}
-
 		auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
 		if (!device)
 		{
 			result.message = "Render device is unavailable";
 			return result;
 		}
-		const VansGraphics::VansUpscalerCapabilities capabilities =
-			device->GetUpscalerCapabilities(config.backend);
-		if (config.backend != VansGraphics::VansUpscalerBackend::DLSS &&
-			(!capabilities.compiledIn ||
-			 !capabilities.runtimeAvailable ||
-			 !capabilities.deviceSupported ||
-			 !capabilities.Supports(config.quality)))
-		{
-			result.message = capabilities.unavailableReason.empty()
-				? "Selected upscaler configuration is unavailable"
-				: capabilities.unavailableReason;
-			return result;
-		}
-
 		auto& projectManager = Vans::VansProjectManager::Get();
 		if (projectManager.IsProjectLoaded())
 		{
@@ -3871,43 +3465,12 @@ namespace Vans::EditorAPI
 			}
 		}
 
-		VansGraphics::VansUpscalerSelectionChange selection;
-		std::uint32_t appliedOutputWidth = 0;
-		std::uint32_t appliedOutputHeight = 0;
-		bool backendApplied = false;
-		if (m_RenderSystem)
+		ClearEditorRenderTexturePreviewCaches(*m_EditorPreviewRegistry, device);
+		const auto applied = ApplyRenderSettings(*device, m_RenderSystem,
+			VansGraphics::VansUpscalerSettingsChange{config, outputSettings});
+		if (!applied.accepted)
 		{
-			auto state = std::make_shared<RenderSettingsTransactionState>();
-			state->operation = RenderSettingsTransactionState::Operation::ApplyUpscaler;
-			state->upscalerConfig = config;
-			state->outputWidth = outputSettings.width;
-			state->outputHeight = outputSettings.height;
-			backendApplied = m_RenderSystem->ExecuteRenderThreadTransaction(
-				std::make_unique<RenderSettingsTransaction>(state));
-			selection = state->upscalerSelection;
-			appliedOutputWidth = state->outputWidth;
-			appliedOutputHeight = state->outputHeight;
-		}
-		else
-		{
-			selection = device->RequestUpscalerConfig(
-				config,
-				outputSettings.width,
-				outputSettings.height);
-			if (selection.accepted)
-			{
-				device->CommitRenderRuntimeConfigAtSafePoint();
-				const VkExtent2D outputExtent = device->GetUpscalerOutputExtent();
-				appliedOutputWidth = outputExtent.width;
-				appliedOutputHeight = outputExtent.height;
-			}
-			backendApplied = selection.accepted;
-		}
-		if (!backendApplied || !selection.accepted)
-		{
-			result.message = selection.error.empty()
-				? "Render-thread upscaler settings application failed"
-				: selection.error;
+			result.message = applied.error;
 			return result;
 		}
 		if (projectManager.IsProjectLoaded())
@@ -3920,13 +3483,17 @@ namespace Vans::EditorAPI
 				return result;
 			}
 		}
-		ApplyRuntimeUIOutputExtent(appliedOutputWidth, appliedOutputHeight);
-
+		ApplyRuntimeUIOutputExtent(applied.outputExtent.width, applied.outputExtent.height);
 		result.accepted = true;
-		result.runtimeFallbackExpected = selection.fallbackActive;
-		result.message = result.runtimeFallbackExpected
-			? "Settings applied in memory; runtime will use a supported fallback"
-			: "Upscaler settings applied in memory";
+		if (applied.fallbackReason != VansGraphics::VansUpscalerFallbackReason::None)
+		{
+			result.message = applied.fallbackMessage;
+			result.message += " (active backend: ";
+			result.message += VansGraphics::ToString(applied.effective.backend);
+			result.message += ")";
+		}
+		else
+			result.message = "Upscaler settings applied in memory";
 		return result;
 	}
 
@@ -3953,18 +3520,12 @@ namespace Vans::EditorAPI
 		auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
 		if (device)
 		{
-			if (m_RenderSystem)
+			const auto applied = ApplyRenderSettings(*device, m_RenderSystem, requested);
+			if (!applied.accepted)
 			{
-				auto state = std::make_shared<RenderSettingsTransactionState>();
-				state->operation = RenderSettingsTransactionState::Operation::ApplyTransparency;
-				state->transparency = requested;
-				if (!m_RenderSystem->ExecuteRenderThreadTransaction(std::make_unique<RenderSettingsTransaction>(state)))
-				{
-					result.message = state->transparencyError.empty() ? "Transparency render-thread transaction failed" : state->transparencyError;
-					return result;
-				}
+				result.message = applied.error;
+				return result;
 			}
-			else if (!device->ApplyTransparencyConfigAtSafePoint(requested, result.message)) return result;
 		}
 		if (!projects.SetProjectTransparencySettings(requested, result.message)) return result;
 		result.accepted = true;
@@ -3994,42 +3555,25 @@ namespace Vans::EditorAPI
 		const CommandRecordingSettingsSnapshot& settings)
 	{
 		ApplyCommandRecordingSettingsResult result;
-		auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
-		auto* passes = VansGraphics::VansRenderPassManager::GetInstance();
-		if (device && passes && m_EditorPreviewRegistry &&
-			settings.framesInFlight < passes->GetGBufferFrameTargetCount())
-			RetireSecondFramePreviewTargets(*m_EditorPreviewRegistry, device);
-		bool backendApplied = device == nullptr;
-		if (device)
+		if (!VansGraphics::VansCommandRecordingConfig::ValidFramesInFlight(settings.framesInFlight))
 		{
-			if (m_RenderSystem)
-			{
-				auto state = std::make_shared<RenderSettingsTransactionState>();
-				state->operation =
-					RenderSettingsTransactionState::Operation::ApplyCommandRecording;
-				state->commandRecording = settings;
-				backendApplied = m_RenderSystem->ExecuteRenderThreadTransaction(
-					std::make_unique<RenderSettingsTransaction>(state));
-			}
-			else
-			{
-				backendApplied = device->ApplyCommandRecordingSettings(
-					settings.parallelEnabled,
-					settings.framesInFlight,
-					settings.asyncComputeRequested);
-				if (!backendApplied && device->HasFSRContextDestructionFailure())
-					device->CommitRenderRuntimeConfigAtSafePoint();
-			}
-		}
-		if (!backendApplied)
-		{
-			result.message = "Render-thread command-recording settings application failed";
-			VANS_LOG_ERROR("[EngineAPI] " << result.message);
+			result.message = "Invalid frames-in-flight setting";
 			return result;
 		}
+		auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
+		if (device)
+		{
+			const auto applied = ApplyRenderSettings(*device, m_RenderSystem,
+				VansGraphics::VansCommandRecordingConfig{
+					settings.parallelEnabled, settings.framesInFlight, settings.asyncComputeRequested});
+			if (!applied.accepted)
+			{
+				result.message = applied.error;
+				VANS_LOG_ERROR("[EngineAPI] " << result.message);
+				return result;
+			}
+		}
 
-		if (device && passes && m_EditorPreviewRegistry)
-			RefreshCachedFrameImagePreviews(*m_EditorPreviewRegistry, device, *passes);
 		auto& projectManager = Vans::VansProjectManager::Get();
 		if (projectManager.IsProjectLoaded())
 		{
@@ -4057,10 +3601,10 @@ namespace Vans::EditorAPI
 			*static_cast<VansGraphics::VansVKDevice*>(m_Device),*m_RenderSystem,m_EditorPreviewRegistry,
 			engineRoot/"EngineAssets"/"Editor"/"Shaders"/"RenderTexturePreview",VansDerivedArtifactLayout::EngineShaderCache(engineRoot).path);
 	}
-	std::vector<RenderTextureSourceInfo> EngineAPIImpl::QueryAvailableRenderTextures(RenderTextureFilter filter) const
+	std::vector<RenderTextureSourceInfo> EngineAPIImpl::QueryAvailableRenderTextures(RenderTextureSearch search) const
 	{
 		EnsureRenderTexturePreviewSession();
-		return m_RenderTexturePreviewSession ? m_RenderTexturePreviewSession->Sources(std::move(filter)) : std::vector<RenderTextureSourceInfo>{};
+		return m_RenderTexturePreviewSession ? m_RenderTexturePreviewSession->Sources(search) : std::vector<RenderTextureSourceInfo>{};
 	}
 	RenderTexturePreviewRegistrationResult EngineAPIImpl::RegisterRenderTexturePreview(const std::string& key,const RenderTexturePreviewViewSpec& view)
 	{
@@ -4071,141 +3615,19 @@ namespace Vans::EditorAPI
 	{ if (m_RenderTexturePreviewSession) m_RenderTexturePreviewSession->Unregister(registration); }
 	std::vector<RenderTexturePreview> EngineAPIImpl::QueryRegisteredRenderTexturePreviews() const
 	{ return m_RenderTexturePreviewSession ? m_RenderTexturePreviewSession->Previews() : std::vector<RenderTexturePreview>{}; }
-	std::vector<RenderTexturePreview> EngineAPIImpl::QueryRenderTexturePreviews(RenderTextureFilter filter) const
-	{
-		std::vector<RenderTexturePreview> previews;
-		auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
-		if (filter.category == "water")
-		{
-			RenderTexturePreview preview = BuildWaterTexturePreview(filter);
-			if (preview.texture)
-				previews.push_back(preview);
-			return previews;
-		}
-		if (filter.category == "pcg_splines")
-		{
-			const auto* scene=static_cast<VansGraphics::VansScene*>(m_Scene);
-			const auto* fields=scene?scene->GetSplineFieldResources():nullptr;
-			const char* names[]={"Height (road / river)","Velocity (world X / Z)","Coverage (R road / G river / B wetness / A terrain)","River coordinates and weights","River coordinate Jacobians","Spline vegetation exclusion"};
-			if (fields) for(std::size_t i=0;i<6;++i) if(auto* texture=fields->Texture(i))
-				previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device,380+i,names[i],texture->GetImage(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_NULL_HANDLE,true));
-			return previews;
-		}
-
-		if (filter.category == "reflection_probe")
-		{
-			RenderTexturePreview preview = BuildReflectionProbePreview(filter);
-			if (preview.texture)
-				previews.push_back(preview);
-			return previews;
-		}
-
-		auto* renderPassManager = VansGraphics::VansRenderPassManager::GetInstance();
-		if (!renderPassManager)
-			return previews;
-
-		if (filter.category == "gbuffer")
-		{
-			if (renderPassManager->GetGBufferFrameTargetCount() == 0)
-				return previews;
-			for (RenderTextureId id : { 100u, 101u, 102u, 103u })
-				previews.push_back(BuildFrameImagePreviewById(
-					*m_EditorPreviewRegistry, device, *renderPassManager, id));
-			return previews;
-		}
-
-		if (filter.category == "water_gbuffer")
-		{
-			previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 120, "WaterGBuf Normal", renderPassManager->GetWaterGBufNormal(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
-			previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 121, "WaterGBuf WorldPos+Depth (RGBA16F)", renderPassManager->GetWaterGBufLinearDepth(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
-			return previews;
-		}
-
-		if (filter.category == "render_debug")
-		{
-			if (renderPassManager->GetGBufferFrameTargetCount() > 0)
-				previews.push_back(BuildFrameImagePreviewById(
-					*m_EditorPreviewRegistry, device, *renderPassManager, 140));
-			const VansGraphics::VansUpscalerRuntimeDiagnostics upscalerDiagnostics =
-				device->GetUpscalerDiagnostics();
-			if (upscalerDiagnostics.contextReady &&
-				upscalerDiagnostics.effective.backend ==
-					VansGraphics::VansUpscalerBackend::FSR)
-			{
-				previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 158, "FSR Reactive Mask", device->GetFSRReactiveMaskImage(), VK_IMAGE_LAYOUT_GENERAL));
-				previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 159, "FSR Transparency + Composition", device->GetFSRTransparencyAndCompositionImage(), VK_IMAGE_LAYOUT_GENERAL));
-			}
-
-			auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-			auto* materialManager = scene ? scene->GetMaterialManager() : nullptr;
-			if (materialManager)
-			{
-				// 直接预览现有 AO 纹理，沿用 API 层的句柄缓存和资源失效处理。
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_GTAO_RAW))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 168, "GTAO Raw (Render Resolution)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_GTAO_RESULT))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 169, "GTAO Denoised (Deferred Input)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_SSRAA_RESULT))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 141, "SSR Filtered (Deferred Input)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansVKSSGI::TextureResult))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 142, "SSGI Reconstruct (Raw)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, true));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansVKSSGI::TextureFilterResult))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 167, "SSGI Filtered (Deferred)", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, true));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_SCREEN_SPACE_SHADOW_RESULT))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 144, "Screen Space Shadow", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_EXPOSURE_LUMINANCE))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 145, "Exposure Luminance", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_EXPOSURE_CURRENT))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 146, "Exposure Current EV", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(
-					VansGraphics::VansMaterialManager::RT_UPSCALER_EXPOSURE))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 166, "FSR Exposure Multiplier", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_PREFILTER))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 147, "Bloom Prefilter", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_MIP0))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 148, "Bloom Mip 0", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_MIP1))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 149, "Bloom Mip 1", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_MIP2))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 150, "Bloom Mip 2", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_MIP3))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 151, "Bloom Mip 3", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_UP_MIP2))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 155, "Bloom Upsample Mip 2", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_UP_MIP1))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 156, "Bloom Upsample Mip 1", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_UP_MIP0))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 157, "Bloom Upsample Mip 0", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_BASE))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 154, "Bloom Base", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_BLOOM_RESULT))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 152, "Bloom Result", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-				if (auto* texture = materialManager->GetRuntimeRenderTexture(VansGraphics::VansMaterialManager::RT_DOF_RESULT))
-					previews.push_back(BuildImagePreview(*m_EditorPreviewRegistry, device, 153, "Depth of Field Result", texture->GetImage(), VK_IMAGE_LAYOUT_GENERAL));
-			}
-			return previews;
-		}
-
-		if (filter.category == "hair_debug")
-		{
-            const auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-            if (!device || !scene || !std::any_of(scene->GetHairRenderNodes().begin(), scene->GetHairRenderNodes().end(),
-                [](const VansGraphics::VansRenderNode* node) { return node && node->IsEnabled(); }))
-                return previews;
-            device->RequestHairDebugPreview();
-            auto* image = device->GetHairDebugPreview();
-            if (!image) return previews;
-            const char* names[] = { "Coverage (all fragments)", "Optical depth / 16", "Nearest depth (log distance)",
-                "Second depth (log distance)", "Third depth (log distance)", "Near-layer weight / (1 + weight)",
-                "Normalized radiance (display mapped)", "Premultiplied color (display mapped)" };
-            for (uint32_t i = 0; i < 8; ++i)
-                previews.push_back(BuildLayerImagePreview(*m_EditorPreviewRegistry, device, 460 + i,
-                    names[i], *image, i, 0, VK_IMAGE_LAYOUT_GENERAL));
-			return previews;
-		}
-
-		return previews;
-	}
+    std::vector<RenderTexturePreview> EngineAPIImpl::QueryRenderTextureDiagnostics(RenderTextureDiagnosticGroup group,
+        std::string_view resourceKey, std::uint32_t layer, std::uint32_t mip) const
+    {
+        EnsureRenderTexturePreviewSession();
+        return m_RenderTexturePreviewSession
+            ? m_RenderTexturePreviewSession->DiagnosticPreviews(group, resourceKey, layer, mip)
+            : std::vector<RenderTexturePreview>{};
+    }
+    void EngineAPIImpl::FinishRenderTextureDiagnostics()
+    {
+        if (m_RenderTexturePreviewSession)
+            m_RenderTexturePreviewSession->FinishDiagnostics();
+    }
 
 	std::uint32_t EngineAPIImpl::GetAmbientSkyCacheDebugMode() const
 	{
@@ -4681,91 +4103,16 @@ namespace Vans::EditorAPI
 			return result;
 		}
 		const std::string assetGuid = assetRecord->guid.ToString();
-		std::shared_ptr<VansRuntime::VansUIDocument> document;
-		VansRuntime::VansUIHandleId screenHandle = VansRuntime::kInvalidUIHandle;
-		const std::filesystem::path sourcePath(path);
-		if (sourcePath.extension() == ".json" && path.find(".vui.") != std::string::npos)
+		auto& ui = VansRuntime::VansUISystem::Get();
+		LoadedUIDocument loaded;
+		auto& snapshot = loaded.metadata;
+		if (assetRecord->type == Vans::VansAssetType::UIScreen)
 		{
-			auto screen = VansRuntime::VansUISystem::Get().LoadScreen(assetGuid);
+			const auto screen = ui.LoadScreenPreview(assetGuid);
 			if (screen)
 			{
-				screenHandle = screen->GetHandleId();
-				document = screen->GetDocument();
-			}
-		}
-		else
-		{
-			document = VansRuntime::VansUISystem::Get().LoadDocument(assetGuid);
-		}
-		if (!document)
-		{
-			result.error = "Failed to load UI document: " + path;
-			return result;
-		}
-
-		document->Show();
-		result.documentId = m_NextUIDocumentId++;
-		result.sourcePath = path;
-		result.success = true;
-		m_UIDocuments[result.documentId] = std::move(document);
-		m_UIDocumentSourcePaths[result.documentId] = path;
-		if (screenHandle != VansRuntime::kInvalidUIHandle)
-			m_UIScreenPreviewHandles[result.documentId] = screenHandle;
-		return result;
-	}
-
-	void EngineAPIImpl::CloseUIDocument(UIDocumentId documentId)
-	{
-		DestroyUIPreviewsForDocument(documentId);
-
-		const auto it = m_UIDocuments.find(documentId);
-		if (it == m_UIDocuments.end())
-			return;
-		const auto screenIt = m_UIScreenPreviewHandles.find(documentId);
-		if (screenIt != m_UIScreenPreviewHandles.end())
-		{
-			VansRuntime::VansUISystem::Get().CloseScreen(screenIt->second);
-			m_UIScreenPreviewHandles.erase(screenIt);
-		}
-		else if (it->second)
-		{
-			VansRuntime::VansUISystem::Get().UnloadDocument(it->second);
-		}
-		m_UIDocuments.erase(it);
-		m_UIDocumentSourcePaths.erase(documentId);
-	}
-
-	void EngineAPIImpl::SetUIDocumentVisible(UIDocumentId documentId, bool visible)
-	{
-		const auto it = m_UIDocuments.find(documentId);
-		if (it == m_UIDocuments.end() || !it->second)
-			return;
-		if (visible)
-			it->second->Show();
-		else
-			it->second->Hide();
-	}
-
-	UIDocumentSnapshot EngineAPIImpl::GetUIDocumentSnapshot(UIDocumentId documentId) const
-	{
-		UIDocumentSnapshot snapshot{};
-		const auto it = m_UIDocuments.find(documentId);
-		if (it == m_UIDocuments.end() || !it->second)
-			return snapshot;
-
-		snapshot.valid = true;
-		snapshot.documentId = documentId;
-		const auto sourceIt = m_UIDocumentSourcePaths.find(documentId);
-		snapshot.sourcePath = sourceIt != m_UIDocumentSourcePaths.end()
-			? sourceIt->second
-			: it->second->GetSourcePath();
-		snapshot.visible = it->second->IsVisible();
-		if (snapshot.sourcePath.find(".vui.") != std::string::npos)
-		{
-			VansRuntime::VansUIScreenConfig config;
-			std::vector<std::string> diagnostics;
-			if (ReadEditorUIScreenConfig(snapshot.sourcePath, config, diagnostics))
-			{
+				loaded.document = screen->GetDocument();
+				const auto& config = screen->GetConfig();
 				snapshot.assetKind = "Screen";
 				snapshot.name = config.name;
 				snapshot.xamlAssetGuid = config.xamlAssetGuid;
@@ -4775,22 +4122,101 @@ namespace Vans::EditorAPI
 				snapshot.tokenAssetGuids = config.tokenAssetGuids;
 				snapshot.localizationAssetGuids = config.localizationAssetGuids;
 				snapshot.dependencies = config.dependencies;
-				snapshot.performanceBudget.maxDrawCalls = config.performanceBudget.maxDrawCalls;
-				snapshot.performanceBudget.maxTextureMemoryMB = config.performanceBudget.maxTextureMemoryMB;
-				snapshot.performanceBudget.maxLayoutMs = config.performanceBudget.maxLayoutMs;
-				snapshot.performanceBudget.maxBindingUpdatesPerFrame =
-					config.performanceBudget.maxBindingUpdatesPerFrame;
-				snapshot.performanceBudget.maxAnimations = config.performanceBudget.maxAnimations;
-				for (const VansRuntime::VansUIScreenEventBindingConfig& event : config.events)
-				{
-					snapshot.events.push_back(UIScreenEventSummary{
-						event.source,
-						event.eventName,
-						event.action
-					});
-				}
+				snapshot.performanceBudget = {
+					config.performanceBudget.maxDrawCalls,
+					config.performanceBudget.maxTextureMemoryMB,
+					config.performanceBudget.maxLayoutMs,
+					config.performanceBudget.maxBindingUpdatesPerFrame,
+					config.performanceBudget.maxAnimations
+				};
+				for (const auto& event : config.events)
+					snapshot.events.push_back({event.source, event.eventName, event.action});
+			}
+			else
+			{
+				VansRuntime::VansUIScreenConfig config;
+				std::vector<std::string> diagnostics;
+				if (!ReadEditorUIScreenConfig(path, config, diagnostics) && !diagnostics.empty())
+					result.error = diagnostics.front();
 			}
 		}
+		else if (assetRecord->type == Vans::VansAssetType::UIComponent)
+		{
+			const auto component = VansRuntime::VansUIComponentRegistry::Get().LoadComponentPreview(
+				assetGuid, result.error);
+			if (component)
+			{
+				loaded.document = component->GetDocument();
+				const auto& config = component->GetConfig();
+				snapshot.assetKind = "Component";
+				snapshot.name = config.name;
+				snapshot.xamlAssetGuid = config.xamlAssetGuid;
+				snapshot.defaultState = component->GetState();
+				for (const auto& property : config.publicProperties)
+					snapshot.componentProperties.push_back({property.name, property.type, property.binding});
+				for (const auto& event : config.events)
+					snapshot.events.push_back({event.source, event.name, event.action});
+			}
+		}
+		else if (assetRecord->type == Vans::VansAssetType::UIXaml)
+		{
+			loaded.document = ui.LoadDocument(assetGuid, VansRuntime::VansUIDocumentUsage::Offscreen);
+			snapshot.assetKind = "XAML";
+			snapshot.name = std::filesystem::u8path(path).filename().u8string();
+			snapshot.xamlAssetGuid = assetGuid;
+		}
+		else
+		{
+			result.error = "Select a UI screen, component or XAML asset: " + path;
+			return result;
+		}
+
+		if (!loaded.document)
+		{
+			if (result.error.empty())
+				result.error = "Failed to load UI document: " + path;
+			return result;
+		}
+
+		loaded.document->Show();
+		result.documentId = m_NextUIDocumentId++;
+		result.success = true;
+		snapshot.valid = true;
+		snapshot.documentId = result.documentId;
+		snapshot.sourcePath = path;
+		m_UIDocuments.emplace(result.documentId, std::move(loaded));
+		return result;
+	}
+
+	void EngineAPIImpl::CloseUIDocument(UIDocumentId documentId)
+	{
+		const auto it = m_UIDocuments.find(documentId);
+		if (it == m_UIDocuments.end())
+			return;
+
+		DestroyUIPreviewsForDocument(documentId);
+		const auto& loaded = it->second;
+		if (loaded.previewRequested && m_RenderSystem)
+			VansGraphics::VansVKUIDocumentPreview::ShutdownDocumentRenderer(*m_RenderSystem, loaded.document);
+		VansRuntime::VansUISystem::Get().UnloadDocument(loaded.document);
+		m_UIDocuments.erase(it);
+	}
+
+	void EngineAPIImpl::SetUIDocumentVisible(UIDocumentId documentId, bool visible)
+	{
+		const auto it = m_UIDocuments.find(documentId);
+		if (it != m_UIDocuments.end())
+			it->second.document->SetVisible(visible);
+	}
+
+	UIDocumentSnapshot EngineAPIImpl::GetUIDocumentSnapshot(UIDocumentId documentId) const
+	{
+		const auto it = m_UIDocuments.find(documentId);
+		if (it == m_UIDocuments.end())
+			return {};
+
+		UIDocumentSnapshot snapshot = it->second.metadata;
+		snapshot.visible = it->second.document->IsVisible();
 		return snapshot;
 	}
 
@@ -4808,254 +4234,21 @@ namespace Vans::EditorAPI
 
 		diagnostics.messages.push_back("Document: " + snapshot.sourcePath);
 		diagnostics.messages.push_back(snapshot.visible ? "Visibility: visible" : "Visibility: hidden");
-		diagnostics.messages.push_back("Preview texture: offscreen render target available.");
-		AppendScreenConfigDiagnostics(snapshot.sourcePath, diagnostics);
+		if (snapshot.assetKind == "Screen" || snapshot.assetKind == "Component")
+			diagnostics.messages.push_back(snapshot.assetKind + " configuration validated at load.");
+		const bool hasTexture = std::any_of(m_UIPreviewResources.begin(), m_UIPreviewResources.end(),
+			[documentId](const auto& entry)
+			{
+				return entry.second.documentId == documentId && entry.second.preview->Texture();
+			});
+		diagnostics.messages.push_back(hasTexture ? "Offscreen preview rendered." : "No preview texture available.");
 		return diagnostics;
 	}
 
-	struct EngineAPIImpl::UIPreviewTransactionState
+	void EngineAPIImpl::DestroyUIPreviewResource(UIPreviewResource& resource)
 	{
-		enum class Operation
-		{
-			Render,
-			Destroy
-		};
-
-		Operation operation = Operation::Render;
-		VansEditorPreviewRegistry* previewState = nullptr;
-		std::shared_ptr<VansRuntime::VansUIDocument> document;
-		UIPreviewGpuResource resource;
-		std::string error;
-	};
-
-	class EngineAPIImpl::UIPreviewRenderTransaction final
-		: public VansGraphics::IVansRenderThreadTransaction
-	{
-	public:
-		explicit UIPreviewRenderTransaction(
-			std::shared_ptr<UIPreviewTransactionState> state)
-			: m_State(std::move(state))
-		{
-		}
-
-		bool Execute(VansGraphics::VansGraphicsDevice& backend) override
-		{
-			VANS_ASSERT_RENDER_THREAD();
-			auto* device = dynamic_cast<VansGraphics::VansVKDevice*>(&backend);
-			if (!device || !m_State)
-				return false;
-
-			if (m_State->operation == UIPreviewTransactionState::Operation::Destroy)
-			{
-				if (!backend.WaitForIdle())
-				{
-					m_State->error = "Failed to idle the render backend before destroying a UI preview.";
-					return false;
-				}
-				DestroyResource(*device, m_State->resource);
-				return true;
-			}
-
-			return RenderPreview(*device);
-		}
-
-	private:
-		void DestroyResource(
-			VansGraphics::VansVKDevice& device,
-			UIPreviewGpuResource& resource)
-		{
-			if (m_State->previewState)
-				m_State->previewState->ReleaseTextureNow(
-					resource.textureRegistration);
-			resource.texture = nullptr;
-
-			VkDevice logicalDevice = device.GetLogicDevice();
-			if (resource.framebuffer != VK_NULL_HANDLE)
-			{
-				VansGraphics::vkDestroyFramebuffer(
-					logicalDevice, resource.framebuffer, nullptr);
-				resource.framebuffer = VK_NULL_HANDLE;
-			}
-			if (resource.renderPass != VK_NULL_HANDLE)
-			{
-				VansGraphics::vkDestroyRenderPass(
-					logicalDevice, resource.renderPass, nullptr);
-				resource.renderPass = VK_NULL_HANDLE;
-			}
-			resource.colorImage.DestroyVulkanImage(logicalDevice);
-		}
-
-		bool Fail(
-			VansGraphics::VansVKDevice& device,
-			std::string message,
-			bool resetImmediateCommandBuffer = false)
-		{
-			if (resetImmediateCommandBuffer)
-				device.GetImmediateGraphicsCommandBuffer().ResetCommandBuffer(false);
-			m_State->error = std::move(message);
-			DestroyResource(device, m_State->resource);
-			return false;
-		}
-
-		bool RenderPreview(VansGraphics::VansVKDevice& device)
-		{
-			if (!m_State->document)
-			{
-				m_State->error = "UI preview document is no longer valid.";
-				return false;
-			}
-
-			UIPreviewGpuResource& resource = m_State->resource;
-			VkDevice logicalDevice = device.GetLogicDevice();
-			const VkFormat previewFormat = VK_FORMAT_R8G8B8A8_UNORM;
-			VkExtent3D extent{ resource.width, resource.height, 1 };
-			if (!resource.colorImage.CreateVulkanImage(
-				logicalDevice,
-				extent,
-				previewFormat,
-				1,
-				1,
-				VK_IMAGE_TYPE_2D,
-				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-					VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-				VK_SAMPLE_COUNT_1_BIT,
-				false,
-				false,
-				true,
-				VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-			{
-				return Fail(device, "Failed to create UI preview color target.");
-			}
-
-			if (!CreateUIPreviewRenderPass(
-				logicalDevice, previewFormat, resource.renderPass, m_State->error))
-			{
-				return Fail(device, std::move(m_State->error));
-			}
-
-			VkImageView attachment = resource.colorImage.GetImageView();
-			VkFramebufferCreateInfo framebufferInfo{};
-			framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-			framebufferInfo.renderPass = resource.renderPass;
-			framebufferInfo.attachmentCount = 1;
-			framebufferInfo.pAttachments = &attachment;
-			framebufferInfo.width = resource.width;
-			framebufferInfo.height = resource.height;
-			framebufferInfo.layers = 1;
-			if (VansGraphics::vkCreateFramebuffer(
-				logicalDevice, &framebufferInfo, nullptr, &resource.framebuffer) != VK_SUCCESS)
-			{
-				return Fail(device, "Failed to create UI preview framebuffer.");
-			}
-
-			auto& commandBuffer = device.GetImmediateGraphicsCommandBuffer();
-			if (!commandBuffer.ResetCommandBuffer(false) ||
-				!commandBuffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
-			{
-				return Fail(device, "Failed to begin UI preview command buffer.");
-			}
-
-			VkCommandBuffer rawCmd = commandBuffer.GetVKCommandBuffer();
-			RecordPreviewImageBarrier(
-				rawCmd,
-				resource.colorImage.GetImage(),
-				VK_IMAGE_LAYOUT_UNDEFINED,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				0,
-				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-				VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
-			resource.colorImage.SetTrackedImageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-
-			if (!VansRuntime::VansUISystem::Get().PrepareDocumentPreview(
-				m_State->document,
-				static_cast<void*>(rawCmd),
-				0.0))
-			{
-				commandBuffer.EndCommandBufferRecord();
-				return Fail(
-					device,
-					"Failed to prepare the UI document render tree for preview.",
-					true);
-			}
-
-			VkClearValue clearValue{};
-			clearValue.color = { { 0.02f, 0.02f, 0.035f, 1.0f } };
-			VkRenderPassBeginInfo beginInfo{};
-			beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-			beginInfo.renderPass = resource.renderPass;
-			beginInfo.framebuffer = resource.framebuffer;
-			beginInfo.renderArea.offset = { 0, 0 };
-			beginInfo.renderArea.extent = { resource.width, resource.height };
-			beginInfo.clearValueCount = 1;
-			beginInfo.pClearValues = &clearValue;
-			commandBuffer.BeginRenderPass(beginInfo);
-			const bool rendered =
-				VansRuntime::VansUISystem::Get().RenderDocumentPreviewPass(
-					m_State->document,
-					static_cast<void*>(resource.renderPass),
-					1);
-			commandBuffer.EndRenderPass();
-			resource.colorImage.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-			if (!rendered || !commandBuffer.EndCommandBufferRecord())
-			{
-				return Fail(device, "Failed to record UI preview command buffer.", true);
-			}
-
-			const bool submitted = VansGraphics::VansVKCommandBuffer::SubmitCommands(
-				device.GetGraphicsQueue(),
-				logicalDevice,
-				{ rawCmd },
-				{},
-				{},
-				commandBuffer.m_CommandBufferFinishSubmitFence);
-			commandBuffer.ResetCommandBuffer(false);
-			if (!submitted)
-				return Fail(device, "Failed to submit UI preview command buffer.");
-
-			if (!m_State->previewState)
-				return Fail(device, "Editor preview registry is unavailable.");
-			resource.textureRegistration = m_State->previewState->RegisterTexture(
-				"ui-document:" + std::to_string(resource.documentId),
-				resource.colorImage.GetSampler(),
-				resource.colorImage.GetImageView(),
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				resource.colorImage.GetImage(),
-				resource.texture);
-			if (!resource.texture)
-				return Fail(device, "Failed to register UI preview texture for editor.");
-			return true;
-		}
-
-		std::shared_ptr<UIPreviewTransactionState> m_State;
-	};
-
-	void EngineAPIImpl::DestroyUIPreviewResource(UIPreviewGpuResource& resource)
-	{
-		if (resource.colorImage.GetImage() == VK_NULL_HANDLE &&
-			resource.framebuffer == VK_NULL_HANDLE &&
-			resource.renderPass == VK_NULL_HANDLE && !resource.texture)
-		{
-			return;
-		}
-		if (!m_RenderSystem)
-		{
-			VANS_LOG_ERROR("[UIEditor] Cannot destroy preview without the RenderSystem owner.");
-			return;
-		}
-
-		auto state = std::make_shared<UIPreviewTransactionState>();
-		state->operation = UIPreviewTransactionState::Operation::Destroy;
-		state->previewState = m_EditorPreviewRegistry.get();
-		state->resource = std::move(resource);
-		if (!m_RenderSystem->ExecuteRenderThreadTransaction(
-			std::make_unique<UIPreviewRenderTransaction>(state)))
-		{
-			VANS_LOG_ERROR("[UIEditor] " << (state->error.empty()
-				? "Render-thread UI preview destruction failed." : state->error));
-		}
-
-		resource = {};
+		if (resource.preview)
+			VansGraphics::VansVKUIDocumentPreview::Retire(*m_RenderSystem, std::move(resource.preview));
 	}
 
 	void EngineAPIImpl::DestroyUIPreviewsForDocument(UIDocumentId documentId)
@@ -5092,16 +4285,13 @@ namespace Vans::EditorAPI
 			CloseUIDocument(documentId);
 
 		DestroyAllUIPreviewResources();
-		m_UIDocuments.clear();
-		m_UIDocumentSourcePaths.clear();
-		m_UIScreenPreviewHandles.clear();
 	}
 
 	UIPreviewResult EngineAPIImpl::RequestUIPreview(const UIPreviewRequest& request)
 	{
 		UIPreviewResult result{};
-		const UIDocumentSnapshot snapshot = GetUIDocumentSnapshot(request.documentId);
-		if (!snapshot.valid)
+		const auto docIt = m_UIDocuments.find(request.documentId);
+		if (docIt == m_UIDocuments.end())
 		{
 			result.message = "No valid UI document for preview request.";
 			return result;
@@ -5113,48 +4303,30 @@ namespace Vans::EditorAPI
 			return result;
 		}
 
-		const auto docIt = m_UIDocuments.find(request.documentId);
-		if (docIt == m_UIDocuments.end() || !docIt->second)
-		{
-			result.message = "UI document handle is no longer valid.";
-			return result;
-		}
-
 		const std::uint32_t width = std::max<std::uint32_t>(1, request.width);
 		const std::uint32_t height = std::max<std::uint32_t>(1, request.height);
-		docIt->second->SetSize(width, height);
-		// IView layout/update is Main-affine.  The resulting render tree and every
-		// Vulkan action below are consumed by the ordered RenderThread transaction.
-		docIt->second->Update(0.0);
+		auto& loaded = docIt->second;
+		loaded.document->SetSize(width, height);
+		loaded.document->Update(0.0);
+		loaded.previewRequested = true;
 
-		auto state = std::make_shared<UIPreviewTransactionState>();
-		state->operation = UIPreviewTransactionState::Operation::Render;
-		state->previewState = m_EditorPreviewRegistry.get();
-		state->document = docIt->second;
-		state->resource.documentId = request.documentId;
-		state->resource.width = width;
-		state->resource.height = height;
-		if (!m_RenderSystem->ExecuteRenderThreadTransaction(
-			std::make_unique<UIPreviewRenderTransaction>(state)))
-		{
-			result.message = state->error.empty()
-				? "Render-thread UI preview transaction failed."
-				: state->error;
+		auto preview = VansGraphics::VansVKUIDocumentPreview::Render(*m_RenderSystem, m_EditorPreviewRegistry,
+			loaded.document, "ui-document:" + std::to_string(request.documentId), width, height, result.message);
+		if (!preview)
 			return result;
-		}
 
 		result.previewId = m_NextUIPreviewId++;
-		result.texture = state->resource.texture;
+		result.texture = preview->Texture();
 		result.success = true;
 		result.message = "Offscreen UI preview rendered.";
-		m_UIPreviewResources.emplace(result.previewId, std::move(state->resource));
+		m_UIPreviewResources.emplace(result.previewId, UIPreviewResource{ request.documentId, std::move(preview) });
 		return result;
 	}
 
 	EditorTextureHandle EngineAPIImpl::GetUIPreviewTexture(UIPreviewId id) const
 	{
 		const auto it = m_UIPreviewResources.find(id);
-		return it != m_UIPreviewResources.end() ? it->second.texture : nullptr;
+		return it != m_UIPreviewResources.end() ? it->second.preview->Texture() : nullptr;
 	}
 
 	VansGraphics::GIFrameCostSnapshot EngineAPIImpl::GetGIFrameCost() const
@@ -5319,23 +4491,16 @@ namespace Vans::EditorAPI
 			return region;
 		};
 
-		if (!settings.regions.empty())
+		const auto oldRegions = std::move(gi.regions);
+		gi.regions.clear();
+		gi.regions.reserve(settings.regions.size());
+		for (size_t index = 0; index < settings.regions.size(); ++index)
 		{
-			const std::vector<VansGraphics::GIProbeRegionDesc> oldRegions = gi.regions;
-			gi.regions.clear();
-			gi.regions.reserve(settings.regions.size());
-			for (size_t index = 0; index < settings.regions.size(); ++index)
-			{
-				const VansGraphics::GIProbeRegionDesc fallback =
-					index < oldRegions.size() ? oldRegions[index] : VansGraphics::GIProbeRegionDesc{};
-				gi.regions.push_back(buildRegion(settings.regions[index], fallback));
-			}
-			gi.selectedRegionIndex = std::min<std::uint32_t>(
-				settings.selectedRegionIndex,
-				static_cast<std::uint32_t>(gi.regions.size() - 1u));
+			const VansGraphics::GIProbeRegionDesc fallback =
+				index < oldRegions.size() ? oldRegions[index] : VansGraphics::GIProbeRegionDesc{};
+			gi.regions.push_back(buildRegion(settings.regions[index], fallback));
 		}
-
-        if(settings.mode==VansGIMode::FixedWorldDDGI && settings.regions.empty())gi.regions.clear();
+		gi.selectedRegionIndex = settings.selectedRegionIndex;
 		gi.maxIndirectRadiance = std::max(settings.maxIndirectRadiance, 0.0f);
 		gi.maxProbeRadiance = std::max(settings.maxProbeRadiance, 0.0f);
 		if (!VansGraphics::ScreenProbeHardwareTraceDistanceValid(settings.screenProbeHardwareTraceDistance))
@@ -5553,6 +4718,7 @@ namespace Vans::EditorAPI
 		snapshot.available = true;
 		snapshot.enabled = stats.enabled;
 		snapshot.historyValid = stats.historyValid;
+		snapshot.periodicRefreshResult = stats.periodicRefreshResult;
 		snapshot.candidateCount = stats.candidateCount;
 		snapshot.frustumVisibleCount = stats.frustumVisibleCount;
 		snapshot.hizCulledCount = stats.hizCulledCount;
@@ -5656,79 +4822,6 @@ namespace Vans::EditorAPI
 			}
 		}
 		return previews;
-	}
-
-	RenderTexturePreview EngineAPIImpl::BuildWaterTexturePreview(RenderTextureFilter filter) const
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
-		if (!scene || !device)
-			return {};
-
-		auto* waterSystem = scene->GetWaterSystem();
-		if (!waterSystem)
-			return {};
-
-		auto build = [&](RenderTextureId id, const char* name, VansGraphics::VansVKImage& image, std::uint32_t layer)
-		{
-			return BuildLayerImagePreview(
-				*m_EditorPreviewRegistry,
-				device,
-				id,
-				name,
-				image,
-				layer,
-				filter.mipLevel,
-				VK_IMAGE_LAYOUT_GENERAL);
-		};
-
-		const std::string& textureName = filter.name;
-		if (textureName == "displacement")
-			return build(200, "Water Displacement", waterSystem->GetDisplacementImage(), filter.layer);
-		if (textureName == "derivative")
-			return build(201, "Water Derivative / FFT Normal Source", waterSystem->GetDerivativeImage(), filter.layer);
-		if (textureName == "flow_map")
-			return build(202, "Water Flow Map", waterSystem->GetFlowMapImage(), 0u);
-		if (textureName == "reflection")
-			return build(203, "Reflection", waterSystem->GetReflectionImage(), 0u);
-		if (textureName == "refraction")
-			return build(204, "Refraction", waterSystem->GetRefractionImage(), 0u);
-		if (textureName == "thickness")
-			return build(206, "Thickness", waterSystem->GetThicknessImage(), 0u);
-		if (textureName == "background_pyramid")
-		{
-			auto* renderPassManager = VansGraphics::VansRenderPassManager::GetInstance();
-			return renderPassManager
-				? BuildLayerImagePreview(
-					*m_EditorPreviewRegistry,
-					device, 207, "Water Background Pyramid",
-					renderPassManager->GetWaterBackgroundPyramid(), 0u,
-					filter.mipLevel, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-				: RenderTexturePreview{};
-		}
-		if (textureName == "detail_normal")
-		{
-			VansGraphics::VansTexture* detailNormal = waterSystem->GetDetailNormalTexture();
-			return detailNormal
-				? BuildLayerImagePreview(
-					*m_EditorPreviewRegistry,
-					device, 208, "Water Detail Wave Normal", detailNormal->GetImage(),
-					0u, filter.mipLevel, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-				: RenderTexturePreview{};
-		}
-
-		auto* fft = waterSystem->GetFFT();
-		if (!fft)
-			return {};
-
-		if (textureName == "fft_h0")
-			return build(220, "FFT H0 Spectrum", fft->GetH0SpectrumImage(), filter.layer);
-		if (textureName == "fft_ping0")
-			return build(221, "FFT Ping-Pong 0", fft->GetPingPongImage(0), filter.layer);
-		if (textureName == "fft_ping1")
-			return build(222, "FFT Ping-Pong 1", fft->GetPingPongImage(1), filter.layer);
-
-		return {};
 	}
 
 	WaterSettingsSnapshot EngineAPIImpl::GetWaterSettings() const
@@ -5851,11 +4944,8 @@ namespace Vans::EditorAPI
 				waterNode->GetTransformScale());
 		}
 
-		Vans::VansSerializedValue waterSettings = WaterSerializedValue(nextConfig);
-		for (auto& [fieldName, fieldValue] : waterSettings.objectFields)
-			CommitScenePropertyValue(
-				"/settings/water/" + fieldName,
-				std::move(fieldValue));
+		if (m_PlayState == EnginePlayState::Edit)
+			CommitScenePropertyValue("/settings/water", WaterSerializedValue(nextConfig));
 	}
 
 	WaterRuntimeStats EngineAPIImpl::GetWaterRuntimeStats() const
@@ -6078,18 +5168,16 @@ namespace Vans::EditorAPI
 
         if (m_RenderSystem && !m_RenderSystem->WaitForIdle())
         { result.message = "Could not synchronize runtime entity creation with RenderThread"; return result; }
+		const auto sceneProject = Vans::VansProjectManager::Get().CaptureSceneProjectContext();
 		Vans::VansSceneContentBuildPlan buildPlan;
 		if (!Vans::VansSceneRuntimeProjection::BuildRuntimeSceneEntityPlan(
-			entityArray, GetProjectRootPath(),
-			[](Vans::VansAssetGuid guid)
-			{ return Vans::VansProjectManager::Get().FindAssetRecord(guid); },
-			buildPlan, result.message))
+			entityArray, sceneProject.findAssetRecord, buildPlan, result.message))
 		{
 			return result;
         }
         VkDevice logicalDevice = device->GetLogicDevice();
 		auto batchResult = VansSceneAssembly::CreateEntityBatch(
-			*scene, logicalDevice, buildPlan.objects, GetProjectRootPath());
+			*scene, logicalDevice, buildPlan.objects, sceneProject);
 		result.created = batchResult.success;
 		result.entityGuids = std::move(batchResult.entityGuids);
 		result.message = std::move(batchResult.error);
@@ -6177,6 +5265,11 @@ namespace Vans::EditorAPI
 		return Vans::VansProjectManager::Get().GetProjectRootPath();
 	}
 
+	const std::vector<std::string>& EngineAPIImpl::GetProjectScriptSearchPaths() const
+	{
+		return Vans::VansProjectManager::Get().GetConfig().scriptSearchPaths;
+	}
+
 	bool EngineAPIImpl::IsRuntimeSceneReady() const
 	{
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
@@ -6219,40 +5312,25 @@ namespace Vans::EditorAPI
 			return result;
 		}
 
-		Vans::VansSerializedValue sceneDocument;
-		try
+		auto& project = Vans::VansProjectManager::Get();
+		const auto sceneProject = project.CaptureSceneProjectContext();
+		Vans::SceneDiagnostics diagnostics;
+		const auto document = request.document.ValidateForProject(sceneProject, diagnostics);
+		for (const auto& diagnostic : diagnostics)
 		{
-			const Vans::SceneJson sceneJson = Vans::SceneJson::parse(request.document.canonicalJson);
-			const Vans::SceneDiagnostics diagnostics = Vans::VansSceneSchema::ValidateSceneJson(sceneJson);
-			for (const Vans::SceneDiagnostic& diagnostic : diagnostics)
-			{
-				result.diagnostics.push_back({
-					diagnostic.severity == Vans::SceneDiagnosticSeverity::Error
-						? "scene_document_invalid"
-						: "scene_document_warning",
-					diagnostic.propertyPointer.empty()
-						? diagnostic.message
-						: diagnostic.propertyPointer + ": " + diagnostic.message });
-			}
-			const bool hasError = std::any_of(
-				diagnostics.begin(), diagnostics.end(),
-				[](const Vans::SceneDiagnostic& diagnostic)
-				{
-					return diagnostic.severity == Vans::SceneDiagnosticSeverity::Error;
-				});
-			if (hasError)
-				return result;
-			sceneDocument = Vans::DecodeSerializedValueJson(sceneJson);
+			result.diagnostics.push_back({
+				diagnostic.severity == Vans::SceneDiagnosticSeverity::Error
+					? "scene_document_invalid" : "scene_document_warning",
+				diagnostic.propertyPointer.empty()
+					? diagnostic.message : diagnostic.propertyPointer + ": " + diagnostic.message });
 		}
-		catch (const std::exception& error)
-		{
-			result.diagnostics.push_back({ "scene_document_parse_failed", error.what() });
+		if (!document)
 			return result;
-		}
 
-		const std::filesystem::path sceneSourcePath(request.document.sourcePath);
-        auto& project = Vans::VansProjectManager::Get();
+		const auto& sceneDocument = document->Root();
+		const auto& sceneSourcePath = document->SourcePath();
         std::vector<Vans::VansSceneTextureResourceRequest> textureReadmissions;
+        std::vector<VansGraphics::VansPreparedProjectShaderReplacement> shaderReplacements;
         if (!m_RenderSystem || !m_RenderSystem->WaitForIdle())
         {
             result.diagnostics.push_back({"render_thread_idle_failed", "Render thread could not reach idle before scene load"});
@@ -6266,7 +5344,7 @@ namespace Vans::EditorAPI
 				result.diagnostics.push_back({ "project_asset_database_unbound", "Project asset database is not available" });
 				return result;
 			}
-			if (!scene->LoadProjectAssets(*database, sceneDocument, sceneSourcePath, device))
+			if (!scene->LoadProjectAssets(project, sceneDocument, sceneSourcePath, device))
 			{
 				result.diagnostics.push_back({ "project_resource_load_failed", "Project resources could not be loaded from the scene snapshot" });
 				return result;
@@ -6274,8 +5352,8 @@ namespace Vans::EditorAPI
 		}
         else
         {
-            auto* database = project.GetAssetDatabase();
-            if (!database || !scene->EnsureProjectAssetDependencies(*database, sceneDocument, sceneSourcePath, textureReadmissions))
+            if (!scene->EnsureProjectAssetDependencies(project, sceneDocument, sceneSourcePath,
+                textureReadmissions, shaderReplacements))
             {
                 result.diagnostics.push_back({"project_resource_load_failed", "Scene resource dependencies could not be loaded"});
                 return result;
@@ -6284,7 +5362,7 @@ namespace Vans::EditorAPI
 
         VansGraphics::VansPreparedSceneContent prepared;
         std::string preparationError;
-        if(!scene->PrepareSceneForRendering(sceneDocument,sceneSourcePath,prepared,preparationError))
+        if (!scene->PrepareSceneForRendering(*document, sceneProject, prepared, preparationError))
         {
             result.diagnostics.push_back({"scene_projection_failed",preparationError});
             return result;
@@ -6317,7 +5395,7 @@ namespace Vans::EditorAPI
 		m_PcgPreviewError.clear();
 		m_EditorSceneQueryCache.reset();
 		const VansGraphics::VansSceneLoadResult sceneLoad =
-			scene->LoadSceneForRendering(prepared, device, runtimeMode);
+			scene->LoadSceneForRendering(prepared, sceneProject, device, runtimeMode, &shaderReplacements, true);
 		if (!sceneLoad.m_Loaded || !scene->IsSceneReady())
 		{
 			result.finalState = scene->IsSceneReady()
@@ -6333,7 +5411,7 @@ namespace Vans::EditorAPI
 
 		result.success = true;
 		result.finalState = RuntimeSceneLoadFinalState::Ready;
-		scene->AdmitResidentTextureStreamsAtIdle(textureReadmissions);
+		scene->AdmitResidentTextureStreamsAtIdle(project, textureReadmissions);
 		result.contentRevision = ++m_SceneContentRevision;
 		if (const auto* settings = Vans::FindObjectField(sceneDocument, "settings"))
 			if (const auto* vegetation = Vans::FindObjectField(*settings, "vegetation"))
@@ -6379,7 +5457,7 @@ namespace Vans::EditorAPI
 		if (!scene)
 			return;
 
-		if (!scene->AreResourcesLoaded())
+		if (!scene->AreResourcesLoaded() && !VansGraphics::VansShaderManager::Get().HasProjectShaderPrograms())
 			return;
 		if (m_RenderSystem)
 		{
@@ -7155,7 +6233,7 @@ namespace Vans::EditorAPI
 				appendRig(animNode,
 					animNode->GetRetargetSourceSkeleton(),
 					animNode->GetRetargetSourceController(),
-					ownerWorld,
+					animNode->GetRetargetSourceWorldTransform(ownerWorld),
 					"Retarget Source",
 					true);
 			}
@@ -7193,9 +6271,20 @@ namespace Vans::EditorAPI
 		snapshot.bones.reserve(skeleton.bones.size());
 		for (std::size_t index = 0; index < skeleton.bones.size(); ++index)
 		{
+			const auto& source = skeleton.bones[index];
 			AssetSkeletonBoneSnapshot bone;
-			bone.name = skeleton.bones[index].name;
-			bone.parentIndex = skeleton.bones[index].parentIndex;
+			bone.name = source.name;
+			bone.guid = source.guid;
+			bone.canonicalPath = source.canonicalPath;
+			for (const auto* key : { &source.name, &source.canonicalPath, &source.guid })
+			{
+				if (skeleton.FindBoneIndex(*key) == static_cast<int>(index))
+				{
+					bone.authoringKey = *key;
+					break;
+				}
+			}
+			bone.parentIndex = source.parentIndex;
 			bone.bindPosition = ToEditorVec3(glm::vec3(bindGlobals[index][3]));
 			snapshot.bones.push_back(std::move(bone));
 		}
@@ -7237,6 +6326,183 @@ namespace Vans::EditorAPI
 		const AnimationRigDocumentDTO& document) const
 	{
 		return AnimationAuthoringBridge::EncodeAnimationRig(document);
+	}
+
+	AnimationRigCompileResult EngineAPIImpl::CompileAnimationRigDocument(
+		const std::string& canonicalJson) const
+	{
+		AnimationRigCompileResult result;
+		VansGraphics::VansAnimationRigAsset asset;
+		try
+		{
+			if (!VansGraphics::VansAnimationRigStorage::DeserializeFromJsonObject(
+				nlohmann::json::parse(canonicalJson), asset, result.message))
+				return result;
+		}
+		catch (const nlohmann::json::exception& error)
+		{
+			result.message = error.what();
+			return result;
+		}
+
+		VansGraphics::Skeleton importedSkeleton;
+		std::string sourcePath;
+		if (!LoadAnimationPreviewSkeleton(asset.skeletonGuid, importedSkeleton, sourcePath, result.message))
+			return result;
+		VansGraphics::Skeleton skeleton;
+		VansGraphics::VansCompiledAnimationRig rig;
+		if (!VansGraphics::VansAnimationRigCompiler::BuildRuntimeSkeleton(asset, importedSkeleton, skeleton, result.message) ||
+			!VansGraphics::VansAnimationRigCompiler::Compile(asset, skeleton, rig, result.message))
+			return result;
+		result.success = true;
+		result.bones = skeleton.bones.size();
+		result.virtualBones = skeleton.virtualBoneLinks.size();
+		result.chains = rig.chains.size();
+		result.sockets = rig.sockets.size();
+		result.skeletonName = std::filesystem::path(sourcePath).filename().u8string();
+		return result;
+	}
+
+	RetargetProfileCompileResult EngineAPIImpl::CompileRetargetProfileDocument(
+		const std::string& sourcePath, const std::string& canonicalJson,
+		const VansSerializedValue* resolvedSceneDraft, const std::string& sceneDraftPath) const
+	{
+		using namespace VansGraphics;
+		namespace fs = std::filesystem;
+		RetargetProfileCompileResult result;
+		VansRetargetProfileAsset profile;
+		try
+		{
+			if (!VansRetargetProfileJsonCodec::Decode(
+				nlohmann::json::parse(canonicalJson), profile, result.message))
+				return result;
+		}
+		catch (const nlohmann::json::exception& error)
+		{
+			result.message = error.what();
+			return result;
+		}
+
+		auto& project = VansProjectManager::Get();
+		const auto asset = project.FindAssetRecordByPath(fs::u8path(sourcePath));
+		if (!asset || asset->type != VansAssetType::RetargetProfile)
+		{
+			result.message = "Retarget Profile does not resolve in the current project";
+			return result;
+		}
+		VansRetargetRuntimeDesc desc;
+		desc.profileAssetGuid = asset->guid.ToString();
+		desc.ApplyProfile(profile);
+		std::set<std::tuple<std::string, std::string, std::string>> checked;
+		const auto compileScene = [&](const VansSerializedValue& root, const std::string& label)
+		{
+			const auto* entities = FindObjectField(root, "entities");
+			if (!entities || entities->kind != VansSerializedValue::Kind::Array)
+				return true;
+			for (const auto& entity : entities->arrayItems)
+			{
+				const auto animation = VansSceneAnimationComponentReader::ReadFromAuthoringEntity(entity);
+				if (!animation || !animation->valid || !animation->enabled || !animation->retarget ||
+					!animation->retarget->enabled || animation->retarget->profileGuid != desc.profileAssetGuid)
+					continue;
+
+				const auto& binding = *animation->retarget;
+				const auto fail = [&](std::string reason)
+				{
+					result.message = label + " / " + ReadSerializedStringField(entity, "name") + ": " + reason;
+					return false;
+				};
+				std::string error;
+				const auto sourceAnimator = ResolveProjectAnimationObject<AnimatorAssetData>(
+					binding.sourceAnimatorGuid, VansAssetType::AnimatorController, error);
+				if (!sourceAnimator) return fail(std::move(error));
+				std::string targetRigGuid = animation->rigGuid;
+				if (targetRigGuid.empty())
+				{
+					const auto targetAnimator = ResolveProjectAnimationObject<AnimatorAssetData>(
+						animation->animatorGuid, VansAssetType::AnimatorController, error);
+					if (!targetAnimator) return fail(std::move(error));
+					targetRigGuid = targetAnimator->animationRigGuid;
+				}
+				const auto& sourceRigGuid = sourceAnimator->animationRigGuid;
+				if (!checked.emplace(binding.sourceModelGuid, sourceRigGuid, targetRigGuid).second)
+					continue;
+
+				const auto sourceRigAsset = ResolveProjectAnimationObject<VansAnimationRigAsset>(
+					sourceRigGuid, VansAssetType::AnimationRig, error);
+				if (!sourceRigAsset) return fail(std::move(error));
+				const auto targetRigAsset = ResolveProjectAnimationObject<VansAnimationRigAsset>(
+					targetRigGuid, VansAssetType::AnimationRig, error);
+				if (!targetRigAsset) return fail(std::move(error));
+
+				const auto buildSkeleton = [&](const std::string& modelGuid,
+					const VansAnimationRigAsset& rig, Skeleton& skeleton)
+				{
+					Skeleton physical;
+					std::string modelPath;
+					return LoadAnimationPreviewSkeleton(modelGuid, physical, modelPath, error) &&
+						VansAnimationRigCompiler::BuildRuntimeSkeleton(rig, physical, skeleton, error);
+				};
+				Skeleton sourceSkeleton, targetSkeleton;
+				if (!buildSkeleton(binding.sourceModelGuid, *sourceRigAsset, sourceSkeleton))
+					return fail("Source skeleton: " + error);
+				if (!buildSkeleton(targetRigAsset->skeletonGuid, *targetRigAsset, targetSkeleton))
+					return fail("Target skeleton: " + error);
+				VansCompiledAnimationRig targetRig;
+				if (!VansAnimationRigCompiler::Compile(*targetRigAsset, targetSkeleton, targetRig, error))
+					return fail("Target Rig: " + error);
+				VansRetargetProcessor processor;
+				if (!processor.Build(sourceSkeleton, targetSkeleton, targetRig, desc, &error))
+					return fail(error.empty() ? "Could not compile the Source -> Target map" : std::move(error));
+				++result.bindings;
+			}
+			return true;
+		};
+
+		const auto rootPath = fs::u8path(project.GetProjectRootPath());
+		const auto absoluteScene = [&](const std::string& path)
+		{
+			const auto scene = fs::u8path(path);
+			return (scene.is_absolute() ? scene : rootPath / scene).lexically_normal();
+		};
+		const auto draftPath = sceneDraftPath.empty() ? fs::path{} : absoluteScene(sceneDraftPath);
+		if (resolvedSceneDraft && !compileScene(*resolvedSceneDraft,
+			draftPath.empty() ? "Scene draft" : draftPath.filename().u8string()))
+			return result;
+
+		std::set<fs::path> scenePaths;
+		const auto& defaultScene = project.GetSceneManager().GetDefaultScenePath();
+		if (!defaultScene.empty()) scenePaths.insert(absoluteScene(defaultScene));
+		std::error_code scanError;
+		fs::recursive_directory_iterator scan(rootPath / "Scenes", fs::directory_options::skip_permission_denied, scanError);
+		for (const fs::recursive_directory_iterator end; scan != end && !scanError; scan.increment(scanError))
+		{
+			std::error_code entryError;
+			auto ext = scan->path().extension().u8string();
+			std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return std::tolower(ch); });
+			if (ext == ".json" && scan->is_regular_file(entryError))
+				scenePaths.insert(scan->path().lexically_normal());
+		}
+
+		const auto prefabLookup = VansPrefabResolver::FromRepository(project.GetAssetObjectRepository());
+		for (const auto& scenePath : scenePaths)
+		{
+			if (resolvedSceneDraft && scenePath == draftPath) continue;
+			SceneJson json;
+			std::string error;
+			if (!VansSceneFileStorage::ReadSceneDocument(scenePath, json, error)) continue;
+			auto root = DecodeSerializedValueJson(json);
+			if (FindObjectField(root, "prefabInstances"))
+			{
+				VansSerializedValue resolved;
+				if (VansPrefabResolver::ResolveScene(root, prefabLookup, resolved, error))
+					root = std::move(resolved);
+			}
+			if (!compileScene(root, scenePath.lexically_relative(rootPath).generic_u8string()))
+				return result;
+		}
+		result.success = true;
+		return result;
 	}
 
 	BoneMaskCompileResult EngineAPIImpl::CompileBoneMaskDocument(
@@ -7381,6 +6647,7 @@ namespace Vans::EditorAPI
 			{
 				session->originalTargetPostProcess = node->GetController()->CloneTargetPostProcessGraph();
 				session->originalFinalComposition = node->GetController()->CloneFinalCompositionGraph();
+				session->originalTargetParameters = node->GetController()->GetParameters();
 			}
 			bool controllerExchanged = false;
 			if (useRetarget)
@@ -7469,10 +6736,14 @@ namespace Vans::EditorAPI
 			}
 			session->playing = true;
 			session->speed = 1.0f;
+			if (useRetarget)
+				ApplyRetargetPreviewParameters(*session, *targetController, *node->GetCharacterMotionController());
 			SetSceneAnimationPreviewSpeed(*node, session->speed);
 			node->Play(scene->CreateAnimationFrameContext(*node, VansGraphics::VansAnimationEvaluationPurpose::EditorPreview));
 			result.success = true;
 			result.sessionId = session->id;
+			if (useRetarget)
+				result.retargetTargetAnimatorGuid = node->GetAnimatorAssetGuid();
 			result.message = useRetarget
 				? "Preview uses the Scene target's Retarget chain"
 				: "Preview Animator matches the Scene target Skeleton directly";
@@ -7581,9 +6852,31 @@ namespace Vans::EditorAPI
 			result.message = "Scene preview target expired";
 			return result;
 		}
+		const bool retarget = sceneNode && sceneNode->IsRetargetEnabled();
+		std::optional<VansGraphics::AnimatorAssetData> targetDefinition;
+		if (update.targetAnimatorCanonicalJson)
+		{
+			try
+			{
+				if (!retarget)
+					throw std::runtime_error("Target Animator definition requires a retargeted Scene preview");
+				const auto root = nlohmann::json::parse(*update.targetAnimatorCanonicalJson);
+				targetDefinition.emplace();
+				if (!VansGraphics::VansAnimatorIO::DeserializeFromJsonObject(root, *targetDefinition, compileError))
+					throw std::runtime_error(compileError.empty() ? "Target Animator snapshot decode failed" : compileError);
+			}
+			catch (const std::exception& exception)
+			{
+				session.diagnostic = exception.what();
+				result.message = session.diagnostic;
+				result.displayedRevision = session.displayedRevision;
+				result.usingLastGoodDefinition = sceneNode || session.controller != nullptr;
+				return result;
+			}
+		}
 		VansGraphics::VansAnimatorRuntimeCompileOptions options;
 		options.enableTargetPostProcess = !sceneNode;
-			options.enableFinalComposition = !sceneNode;
+		options.enableFinalComposition = !sceneNode;
 		options.enableRootMotion = true;
 		options.enableDebugMetrics = true;
 		options.rigResolver = [](const std::string& guid, std::string& error)
@@ -7639,12 +6932,9 @@ namespace Vans::EditorAPI
 			}
 			std::unique_ptr<VansGraphics::VansAnimGraph> post;
 			std::unique_ptr<VansGraphics::VansAnimGraph> composition;
-			if (const auto* definition = asset.FindTargetPostProcessGraph())
-			{
-				nlohmann::json json;
-				definition->SerializeToJsonObject(json);
-				post = VansGraphics::VansAnimGraph::DeserializeFromJsonObject(json);
-			}
+			const auto* postAsset = retarget ? (targetDefinition ? &*targetDefinition : nullptr) : &asset;
+			if (const auto* definition = postAsset ? postAsset->FindTargetPostProcessGraph() : nullptr)
+				post = definition->Clone();
 			if (const auto* definition = asset.FindFinalCompositionGraph())
 				composition = definition->Clone();
 			// 在独立候选 Controller 上验证目标骨架图，通过后才交换会话实例。
@@ -7655,7 +6945,9 @@ namespace Vans::EditorAPI
 				|| (post && !validation.SetTargetPostProcessGraph(std::move(post), compileError))
 				|| (composition && !validation.SetFinalCompositionGraph(std::move(composition), compileError)))
 			{
+				session.diagnostic = compileError;
 				result.message = compileError;
+				result.displayedRevision = session.displayedRevision;
 				result.usingLastGoodDefinition = true;
 				return result;
 			}
@@ -7665,14 +6957,17 @@ namespace Vans::EditorAPI
 				compiled->TransferRuntimeStateFrom(*current, session.skeleton, transferDiagnostic);
 			}
 			std::unique_ptr<VansGraphics::VansAnimationController> previous;
-			if (sceneNode->IsRetargetEnabled())
+			if (retarget)
 			{
-				target->ReplaceParameterDefinitions(*compiled, true);
 				if (!sceneNode->ExchangeRetargetSourceController(std::move(compiled), previous))
 				{ result.message = "Source Animator exchange failed"; return result; }
-				post = validation.CloneTargetPostProcessGraph();
-				if (post) target->SetTargetPostProcessGraph(std::move(post), compileError);
-				else target->ClearTargetPostProcessGraph();
+				ApplyRetargetPreviewParameters(session, *target, *sceneNode->GetCharacterMotionController());
+				if (targetDefinition)
+				{
+					post = validation.CloneTargetPostProcessGraph();
+					if (post) target->SetTargetPostProcessGraph(std::move(post), compileError);
+					else target->ClearTargetPostProcessGraph();
+				}
 				composition = validation.CloneFinalCompositionGraph();
 				if (composition) target->SetFinalCompositionGraph(std::move(composition), compileError);
 				else target->ClearFinalCompositionGraph();
@@ -8516,11 +7811,11 @@ namespace Vans::EditorAPI
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
 		auto* node = ResolveSceneAnimationPreviewNode(scene, session.entityGuid, session.animationComponentGuid);
 		if (!node || session.sceneContentRevision != m_SceneContentRevision) return false;
-		if (!AnimationPreviewAdoptService::AdoptScene(
-			m_AnimationPreviewSessionOwner->attachmentAuthoring,
-			MakeAnimationPreviewWriteToken(session),
-			request.expectedAttachmentRevision,
-			*scene, request.savedTransformEntities)) return false;
+		const auto adopt = m_AnimationPreviewSessionOwner->attachmentAuthoring.PrepareSavedTransforms(
+			MakeAnimationPreviewWriteToken(session), request.expectedAttachmentRevision,
+			*scene, request.savedTransformEntities);
+		if (!adopt) return false;
+		adopt();
 		session.originalTargetBindings = node->GetTargetBindings();
 		return true;
 	}
@@ -8561,53 +7856,77 @@ namespace Vans::EditorAPI
 		return result;
 	}
 
-	AnimationPreviewRigEditResult EngineAPIImpl::AdoptAnimationPreviewRig(
-		const AnimationPreviewRigAdoptRequest& request)
+	AnimationPreviewSavePreparation EngineAPIImpl::PrepareAnimationPreviewSave(
+		const AnimationPreviewSaveRequest& request)
 	{
-		auto found = m_AnimationPreviewSessionOwner->sessions.find(request.sessionId);
+		const auto failure = [](std::string message)
+		{
+			AnimationPreviewSavePreparation failed;
+			failed.message = std::move(message);
+			return failed;
+		};
+		const auto found = m_AnimationPreviewSessionOwner->sessions.find(request.sessionId);
 		if (found == m_AnimationPreviewSessionOwner->sessions.end() || !found->second)
-			return { false, 0, false, "Animation preview session does not exist" };
-		AnimationPreviewSessionState& session = *found->second;
+			return failure("Animation preview session does not exist");
+		auto& session = *found->second;
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
+		const bool sceneTarget = session.targetKind == AnimationPreviewTargetKind::SceneAnimationComponent;
+		if (sceneTarget && session.sceneContentRevision != m_SceneContentRevision)
+			return failure("Animation preview Scene target expired");
 		auto* controller = ResolveAnimationPreviewPoseController(session, scene);
 		if (!controller)
-			return { false, 0, false, "Animation Rig adoption target is unavailable" };
-		AnimationPreviewRigContext context;
-		VansGraphics::VansAnimationController* contextController = nullptr;
-		const VansGraphics::Skeleton* skeleton = nullptr;
-		if (!ResolveAnimationPreviewRigContext(
-			session, scene, context, contextController, skeleton))
-			return { false, 0, false, "Animation Rig adoption target is unavailable" };
-		const AnimationPreviewRigSnapshot snapshot =
-			m_AnimationPreviewSessionOwner->rigAuthoring.GetSnapshot(
-				context, *contextController, *skeleton);
-		if (!snapshot.available || snapshot.rigRevision != request.expectedRigRevision)
+			return failure("Animation Rig save target is unavailable");
+
+		const auto token = MakeAnimationPreviewWriteToken(session);
+		auto result = m_AnimationPreviewSessionOwner->rigAuthoring.PrepareSave(
+			token, request.expectedRigRevision, *controller);
+		if (!result.commit)
+			return result;
+
+		std::function<void()> commitScene;
+		if (request.scene)
 		{
-			return { false, snapshot.rigRevision, true,
-				"Animation Rig adoption revision does not match the preview" };
-		}
-		if (session.targetKind == AnimationPreviewTargetKind::SceneAnimationComponent
-			&& !session.replacedRetargetSourceController
-			&& session.originalSceneController)
-		{
-			const VansGraphics::VansCompiledAnimationRig* savedRig =
-				controller->GetAnimationRig();
-			std::string error;
-			if (!savedRig)
-				error = "saved compiled Rig is unavailable";
-			if (!savedRig || !session.originalSceneController->ReplaceAnimationRig(
-				*savedRig, error))
+			auto* node = sceneTarget
+				? ResolveSceneAnimationPreviewNode(scene, session.entityGuid, session.animationComponentGuid)
+				: nullptr;
+			if (!node || request.scene->sessionId != request.sessionId)
+				return failure("Animation setup save target is unavailable");
+			auto commitTransforms = m_AnimationPreviewSessionOwner->attachmentAuthoring.PrepareSavedTransforms(
+				token, request.scene->expectedAttachmentRevision, *scene, request.scene->savedTransformEntities);
+			if (!commitTransforms)
+				return failure("Animation attachment revision or target expired");
+			commitScene = [&session, bindings = node->GetTargetBindings(),
+				commitTransforms = std::move(commitTransforms)]() mutable
 			{
-				return { false, request.expectedRigRevision, true,
-					"Saved Animation Rig could not be applied to the suspended Scene controller: "
-					+ error };
-			}
-			session.originalSceneController->SetAnimationRigAssetGuid(
-				controller->GetAnimationRigAssetGuid());
+				commitTransforms();
+				session.originalTargetBindings = std::move(bindings);
+			};
 		}
-		return AnimationPreviewAdoptService::AdoptRig(
-			m_AnimationPreviewSessionOwner->rigAuthoring,
-			MakeAnimationPreviewWriteToken(session), request, *controller);
+
+		using PreparedRig = VansGraphics::VansAnimationController::PreparedRigReplacement;
+		std::shared_ptr<PreparedRig> suspendedRig;
+		if (result.rigDirty && sceneTarget && !session.replacedRetargetSourceController &&
+			session.originalSceneController)
+		{
+			std::string error;
+			auto prepared = session.originalSceneController->PrepareAnimationRigReplacement(
+				*controller->GetAnimationRig(), error);
+			if (!prepared)
+				return failure("Suspended Scene controller rejected the Rig: " + error);
+			suspendedRig = std::make_shared<PreparedRig>(std::move(*prepared));
+		}
+		result.commit = [&session, commitRig = std::move(result.commit), commitScene = std::move(commitScene),
+			suspendedRig = std::move(suspendedRig), rigGuid = controller->GetAnimationRigAssetGuid()]() mutable
+		{
+			if (suspendedRig)
+			{
+				session.originalSceneController->CommitAnimationRigReplacement(std::move(*suspendedRig));
+				session.originalSceneController->SetAnimationRigAssetGuid(std::move(rigGuid));
+			}
+			commitRig();
+			if (commitScene) commitScene();
+		};
+		return result;
 	}
 
 	void EngineAPIImpl::DestroyAnimationPreview(AnimationPreviewSessionId sessionId)
@@ -8655,7 +7974,7 @@ namespace Vans::EditorAPI
 				if (session.replacedRetargetSourceController && node->GetController())
 				{
 					std::string graphError;
-					if (session.originalSceneController) node->GetController()->ReplaceParameterDefinitions(*session.originalSceneController, false);
+					node->GetController()->ReplaceParameters(std::move(session.originalTargetParameters));
 					if (session.originalTargetPostProcess)
 						node->GetController()->SetTargetPostProcessGraph(std::move(session.originalTargetPostProcess), graphError);
 					else node->GetController()->ClearTargetPostProcessGraph();
@@ -8687,6 +8006,12 @@ namespace Vans::EditorAPI
 					break;
 				}
 				scene->EndExternalAnimationEvaluation(node);
+				if (controllerRestored && session.reloadAnimationOnStop)
+				{
+					std::string reloadError;
+					if (!ReloadSceneAnimationDefinitions(reloadError, node))
+						VANS_LOG_WARN("[AnimationPreview] " << reloadError);
+				}
 				if (Vans::VansRuntimeWorld* world = scene->GetRuntimeWorld())
 				{
 					for (const auto& [component, enabled] :
@@ -8731,9 +8056,8 @@ namespace Vans::EditorAPI
 			error = "Scene has no editable terrain asset";
 			return {};
 		}
-		if (m_TerrainAuthoringSession &&
-			m_TerrainAuthoringSession->WorkingAsset().sourcePath ==
-				terrain->GetAssetSnapshot()->sourcePath)
+		const auto& runtimeSnapshot = terrain->GetAssetSnapshot();
+		if (m_TerrainAuthoringSession && m_TerrainRuntimeSnapshot.lock() == runtimeSnapshot)
 			return m_TerrainAuthoringSession;
 
 		auto& project = Vans::VansProjectManager::Get();
@@ -8759,10 +8083,14 @@ namespace Vans::EditorAPI
 			}
 			imagePaths[index] = imageRecord->sourcePath;
 		}
-		m_TerrainAuthoringSession = Vans::VansTerrainAuthoringSession::Open(
+		const auto session = Vans::VansTerrainAuthoringSession::Open(
 			*record, asset, std::move(imagePaths),
 			project.GetAssetObjectRepository(), error);
-		return m_TerrainAuthoringSession;
+		if (!session)
+			return {};
+		m_TerrainAuthoringSession = session;
+		m_TerrainRuntimeSnapshot = runtimeSnapshot;
+		return session;
 	}
 
 	VansTerrainInteraction EngineAPIImpl::GetTerrainInteraction() const
@@ -9134,6 +8462,20 @@ namespace Vans::EditorAPI
 	{
 		TerrainBrushInputResult result;
 		std::string error;
+		if (input.phase == TerrainBrushInputPhase::End || input.phase == TerrainBrushInputPhase::Cancel)
+		{
+			result.success = true;
+			if (!m_TerrainStrokeActive || !m_TerrainAuthoringSession)
+				return result;
+
+			if (input.phase == TerrainBrushInputPhase::Cancel)
+				m_TerrainAuthoringSession->CancelStroke();
+			else
+				result.success = m_TerrainAuthoringSession->EndStroke(result.message);
+			m_TerrainStrokeActive = false;
+			QueueTerrainPixelChange();
+			return result;
+		}
 		const auto session = EnsureTerrainAuthoringSession(error);
 		if (!session || m_PlayState != EnginePlayState::Edit || !m_TerrainBrushConfiguration.enabled)
 		{
@@ -9151,17 +8493,6 @@ namespace Vans::EditorAPI
 		if (result.hit)
 			result.worldPosition = { hit[0], hit[1], hit[2] };
 
-		if (input.phase == TerrainBrushInputPhase::End)
-		{
-			if (m_TerrainStrokeActive && !session->EndStroke(error))
-			{
-				result.success = false;
-				result.message = std::move(error);
-			}
-			m_TerrainStrokeActive = false;
-			QueueTerrainPixelChange();
-			return result;
-		}
 		if (input.phase == TerrainBrushInputPhase::Hover || !result.hit)
 			return result;
 
@@ -9318,9 +8649,11 @@ namespace Vans::EditorAPI
 		std::string error;
 		const auto session = EnsureTerrainAuthoringSession(error);
 		if (!session) { result.message = std::move(error); return result; }
+		const bool rebind = session->HasPendingImageRebind();
 		const Vans::VansAuthoringSaveResult saved = SaveAuthoringDocument(session->Document());
 		result.success = saved.success;
 		result.message = saved.message;
+		result.reloadScene = saved.success && rebind;
 		return result;
 	}
 
@@ -9450,8 +8783,6 @@ namespace Vans::EditorAPI
 			const bool lightApplied = ApplyRuntimeLightEdit(
 				lightEdit,
 				ResolveRuntimeLightBinding(scene, lightEdit.type, lightEdit.entityGuid));
-			if (lightApplied)
-				CommitRuntimeLighting(scene);
 			applied = lightApplied || applied;
 			failed = !lightApplied || failed;
 		}
@@ -9663,6 +8994,8 @@ namespace Vans::EditorAPI
 				runtimeWorld->CommitCommands(
 					Vans::VansRuntimeCommandCommitPoint::AuthoringTransaction);
 				runtimeEffectiveEnabled = runtimeWorld->IsComponentEffectivelyEnabled(runtimeComponent);
+				if (runtimeComponent.typeId == Vans::VansRuntimeComponentType_Vehicle)
+					return scene->ApplyRuntimeComponentEnabled(runtimeComponent, runtimeEffectiveEnabled);
 				projectedByRuntime = scene->ApplyRuntimeComponentEnabled(
 					runtimeComponent,
 					runtimeEffectiveEnabled);
@@ -9837,6 +9170,9 @@ namespace Vans::EditorAPI
 
 	void EngineAPIImpl::ApplyLightingSettings(const LightingSettingsSnapshot& settings)
 	{
+        auto* scene=static_cast<VansGraphics::VansScene*>(m_Scene);
+        std::vector<VansGraphics::VansRectLight> candidates;
+        if (!PrepareLightingSettings(scene ? scene->GetLightManager() : nullptr, settings, candidates)) return;
 		SubmitCommand(std::make_unique<SetLightingSettingsCommand>(settings));
 	}
 
@@ -9860,6 +9196,8 @@ namespace Vans::EditorAPI
     }
     bool EngineAPIImpl::CommitWindWeatherSettings()
     {
+        if (m_PlayState != EnginePlayState::Edit)
+            return false;
         const auto settings = GetWindWeatherSettings();
         if (!settings.available) return false;
         const bool committed = CommitScenePropertyValue("/settings/weather/wind", Vans::WriteSceneWindSettings(settings));
@@ -9909,6 +9247,8 @@ namespace Vans::EditorAPI
 
 	bool EngineAPIImpl::CommitRainWeatherSettings()
 	{
+		if (m_PlayState != EnginePlayState::Edit)
+			return false;
 		const RainWeatherSettingsSnapshot settings = GetRainWeatherSettings();
 		if (!settings.available)
 			return false;
@@ -9939,6 +9279,8 @@ namespace Vans::EditorAPI
 
 	void EngineAPIImpl::CommitPostProcessSettings()
 	{
+		if (m_PlayState != EnginePlayState::Edit)
+			return;
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
 		auto* materialManager = scene ? scene->GetMaterialManager() : nullptr;
 		if (!materialManager)
@@ -9968,6 +9310,8 @@ namespace Vans::EditorAPI
 
     void EngineAPIImpl::CommitEnvironmentSettings()
     {
+        if (m_PlayState != EnginePlayState::Edit)
+            return;
 		CommitScenePropertyValue(
 			"/settings/environment",
 			Vans::WriteSceneEnvironmentSettings(GetEnvironmentSettings()));
@@ -10224,142 +9568,47 @@ namespace Vans::EditorAPI
 		scene->GetVehicle()->Step(deltaTimeSeconds);
 	}
 
-	void EngineAPIImpl::SyncRuntimePhysicsTransforms()
+	void EngineAPIImpl::RunRuntimeGameplayFrame(double deltaSeconds)
 	{
+		class VansEditorRuntimeFramePreviewPort final : public IVansRuntimeFramePreviewPort
+		{
+		public:
+			VansEditorRuntimeFramePreviewPort(EngineAPIImpl& editor, VansGraphics::VansScene* scene)
+				: m_Editor(editor), m_Scene(scene)
+			{
+			}
+
+			void AfterPrepareNavigation() override
+			{
+				m_Editor.TickNavigationAuthoringPreview();
+			}
+
+			void UpdatePostScriptControllers(const VansRuntimeFrameContext&) override
+			{
+				m_Scene->UpdateTimelinePreviewsPostScript(VansGraphics::VansTimer::GetRealDeltaTime());
+			}
+
+			void UpdateCameraControllers(const VansRuntimeFrameContext& frame) override
+			{
+				m_Scene->UpdateTimelinePreviewsCamera(frame.m_DeltaSeconds);
+			}
+
+		private:
+			EngineAPIImpl& m_Editor;
+			VansGraphics::VansScene* m_Scene;
+		};
+
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene || !scene->IsSceneReady())
-			return;
-
-		scene->UpdatePhysicsTransforms();
-	}
-
-	void EngineAPIImpl::FlushRuntimeCharacterControllerTransforms()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene || !scene->IsSceneReady())
-			return;
-
-		scene->UpdateCharControllerTransforms();
-	}
-
-	void EngineAPIImpl::PrepareRuntimeCharacterLocomotion(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene || !scene->IsSceneReady())
-			return;
-		scene->PrepareCharacterLocomotion(static_cast<float>(deltaSeconds));
-	}
-
-	void EngineAPIImpl::UpdateRuntimeNonCameraScripts()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene || !scene->IsSceneReady() || !m_ScriptContext)
-			return;
-
-		m_ScriptContext->SetScene(scene);
-		m_ScriptContext->VansScriptUpdateNonCameraScripts();
-	}
-
-	void EngineAPIImpl::AdvanceCameraRuntime(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady())
-			scene->AdvanceCameraRuntime(deltaSeconds);
-	}
-
-	void EngineAPIImpl::UpdateRuntimeActionsEarly(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady())
-			scene->UpdateActionsEarly(deltaSeconds);
-	}
-
-	void EngineAPIImpl::PrepareRuntimeNavigation()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady()) scene->PrepareNavigation();
-		TickNavigationAuthoringPreview();
-	}
-	void EngineAPIImpl::UpdateRuntimeNavigation(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady()) scene->UpdateNavigation(deltaSeconds);
-	}
-
-	void EngineAPIImpl::UpdateRuntimeAI(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady())
-			scene->UpdateAI(deltaSeconds);
-	}
-
-	void EngineAPIImpl::RunRuntimeActionLateContinuation()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady())
-			scene->RunActionLateContinuation();
-	}
-
-	void EngineAPIImpl::UpdateRuntimeTimelinesPostScript(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady())
-			scene->UpdateTimelinesPostScript(deltaSeconds);
-	}
-
-	void EngineAPIImpl::UpdateRuntimeCameraScripts()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene || !scene->IsSceneReady() || !m_ScriptContext)
-			return;
-
-		m_ScriptContext->SetScene(scene);
-		m_ScriptContext->VansScriptUpdateCameraScripts();
-	}
-
-	void EngineAPIImpl::BeginRuntimeCameraControlFrame()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady()) scene->BeginCameraControlFrame();
-	}
-
-	void EngineAPIImpl::CaptureRuntimeCameraControlBase()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady()) scene->CaptureCameraControlBase();
-	}
-
-	void EngineAPIImpl::UpdateRuntimeTimelinesCamera(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady())
-			scene->UpdateTimelinesCamera(deltaSeconds);
-	}
-
-	void EngineAPIImpl::UpdateTimelinePreviewsPostScript(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady())
-			scene->UpdateTimelinePreviewsPostScript(deltaSeconds);
-	}
-
-	void EngineAPIImpl::UpdateTimelinePreviewsCamera(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady())
-			scene->UpdateTimelinePreviewsCamera(deltaSeconds);
-	}
-
-	void EngineAPIImpl::AdvanceRuntimeCrowd(double deltaSeconds)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady()) scene->AdvanceCrowd(deltaSeconds);
-	}
-
-	void EngineAPIImpl::ResolveRuntimeCameraControlFrame()
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (scene && scene->IsSceneReady()) scene->ResolveCameraControlFrame();
+		const bool sceneReady = scene && scene->IsSceneReady();
+		const VansRuntimeFramePolicy policy{
+			sceneReady,
+			sceneReady && IsRuntimePhysicsRunning(),
+			sceneReady && m_PlayState == EnginePlayState::Play,
+			sceneReady
+		};
+		VansSceneRuntimeFramePort runtimePort(scene, m_ScriptContext);
+		VansEditorRuntimeFramePreviewPort previewPort(*this, scene);
+		VansRuntimeFrameScheduler::RunGameplay(runtimePort, &previewPort, policy, {deltaSeconds});
 	}
 
 	TimelinePreviewResult EngineAPIImpl::GetTimelinePreview(const std::string& previewId) const
@@ -10418,7 +9667,7 @@ namespace Vans::EditorAPI
 	{
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
 		if (!scene || !scene->ConfigureTimelinePreviewPlayback(request.previewId,
-			request.playRate, request.direction, request.loopPlaybackRange))
+			request.playRate, request.direction, request.loopPlaybackRange, request.safeEvents, request.includeSubTimelines))
 			return { false, TimelinePreviewState::Detached, 0, "Timeline preview is unavailable" };
 		return GetTimelinePreview(request.previewId);
 	}

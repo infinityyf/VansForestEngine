@@ -14,10 +14,9 @@
 #include <array>
 #include <cctype>
 #include <filesystem>
+#include <map>
 #include <nlohmann/json.hpp>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -37,98 +36,25 @@ std::string NormalizeDocumentPath(std::filesystem::path path)
 	return value;
 }
 
-std::uint64_t HashDocumentBytes(const std::string& bytes)
-{
-	constexpr std::uint64_t kOffset = 14695981039346656037ull;
-	constexpr std::uint64_t kPrime = 1099511628211ull;
-	std::uint64_t hash = kOffset;
-	for (const unsigned char value : bytes)
-	{
-		hash ^= value;
-		hash *= kPrime;
-	}
-	return hash;
-}
-
-VansProjectDocumentFingerprint CaptureFingerprint(const fs::path& path)
-{
-	VansProjectDocumentFingerprint fingerprint;
-	std::error_code ec;
-	fingerprint.m_Exists = fs::exists(path, ec);
-	if (ec)
-		return fingerprint;
-	if (!fingerprint.m_Exists)
-	{
-		fingerprint.m_Valid = true;
-		return fingerprint;
-	}
-
-	std::string bytes;
-	std::string error;
-	if (!VansFileStorage::ReadAllBytes(path, bytes, error))
-		return fingerprint;
-	fingerprint.m_Size = bytes.size();
-	fingerprint.m_ContentHash = HashDocumentBytes(bytes);
-	fingerprint.m_WriteTime = fs::last_write_time(path, ec);
-	fingerprint.m_Valid = !ec;
-	return fingerprint;
-}
-
-void CaptureFingerprint(const fs::path& path,
-	std::unordered_map<std::string, VansProjectDocumentFingerprint>& fingerprints)
-{
-	fingerprints[NormalizeDocumentPath(path)] = CaptureFingerprint(path);
-}
-
-bool IsUnchanged(const fs::path& path,
-	const std::unordered_map<std::string, VansProjectDocumentFingerprint>& expectedFingerprints, std::string& error)
-{
-	const auto expected = expectedFingerprints.find(NormalizeDocumentPath(path));
-	if (expected == expectedFingerprints.end())
-	{
-		std::error_code ec;
-		if (!fs::exists(path, ec) && !ec)
-			return true;
-		error = "Project document target was not loaded and cannot overwrite an existing file: " + path.string();
-		return false;
-	}
-	if (!expected->second.m_Valid)
-	{
-		error = "Project document has no valid load fingerprint: " + path.string();
-		return false;
-	}
-
-	const VansProjectDocumentFingerprint current = CaptureFingerprint(path);
-	const VansProjectDocumentFingerprint& loaded = expected->second;
-	if (!current.m_Valid || current.m_Exists != loaded.m_Exists || current.m_Size != loaded.m_Size ||
-		current.m_ContentHash != loaded.m_ContentHash ||
-		(current.m_Exists && current.m_WriteTime != loaded.m_WriteTime))
-	{
-		error = "Project document changed on disk after it was loaded: " + path.string();
-		return false;
-	}
-	return true;
-}
 } // namespace
 
-std::unordered_map<std::string, VansProjectDocumentFingerprint> VansProjectDocumentStorage::CaptureFingerprints(
-	const std::string& projectRootPath, const VansProjectConfig& config)
+void VansProjectDocumentStorage::RecordRead(VansProjectDocumentFingerprints& fingerprints,
+	const fs::path& path, VansProjectDocumentDomain domain, VansFileReadSnapshot snapshot, bool decoded)
 {
-	std::unordered_map<std::string, VansProjectDocumentFingerprint> fingerprints;
-	CaptureFingerprint(fs::path(projectRootPath) / "ForestProject.json", fingerprints);
-	if (!config.renderSettings.empty())
-		CaptureFingerprint(fs::path(projectRootPath) / config.renderSettings, fingerprints);
-	if (!config.physicsSettings.empty())
-		CaptureFingerprint(fs::path(projectRootPath) / config.physicsSettings, fingerprints);
-	if (!config.navigationSettings.empty())
-		CaptureFingerprint(fs::path(projectRootPath) / config.navigationSettings, fingerprints);
-	if (!config.collisionLayerSettings.empty())
-		CaptureFingerprint(fs::path(projectRootPath) / config.collisionLayerSettings, fingerprints);
-	if (!config.audioSettings.empty())
-		CaptureFingerprint(fs::path(projectRootPath) / config.audioSettings, fingerprints);
-	for (const std::string_view fileName : VansGAFProjectConfiguration::DocumentFileNames())
-		CaptureFingerprint(fs::path(projectRootPath) / "ProjectSettings" / fileName, fingerprints);
-	return fingerprints;
+	if (!decoded && snapshot.state == VansFileReadSnapshot::State::Present)
+		snapshot = {};
+	const auto inserted = fingerprints.try_emplace(
+		NormalizeDocumentPath(path), VansProjectDocumentObservation{domain, snapshot});
+	if (!inserted.second)
+		inserted.first->second.file = {};
+}
+
+void VansProjectDocumentStorage::RecordCreateTarget(VansProjectDocumentFingerprints& fingerprints,
+	const fs::path& path, VansProjectDocumentDomain domain)
+{
+	// 修改设置的输出路径只授权创建。若路径已有观察记录，继续按原身份保存。
+	fingerprints.try_emplace(NormalizeDocumentPath(path), VansProjectDocumentObservation{
+		domain, {VansFileReadSnapshot::State::Missing, {}}});
 }
 
 bool VansProjectDocumentStorage::Save(const VansProjectDocumentSaveRequest& request,
@@ -149,27 +75,6 @@ bool VansProjectDocumentStorage::Save(const VansProjectDocumentSaveRequest& requ
 	for (std::size_t index = 0; index < gafPaths.size(); ++index)
 		gafPaths[index] = projectSettingsDirectory / gafFileNames[index];
 
-	std::vector<fs::path> dirtyPaths;
-	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::ProjectConfig))
-		dirtyPaths.push_back(configPath);
-	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::RenderSettings))
-		dirtyPaths.push_back(renderSettingsPath);
-	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::PhysicsSettings))
-		dirtyPaths.push_back(physicsSettingsPath);
-	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::NavigationSettings))
-		dirtyPaths.push_back(navigationSettingsPath);
-	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::CollisionLayers))
-		dirtyPaths.push_back(collisionLayersPath);
-	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::AudioMix))
-		dirtyPaths.push_back(audioMixPath);
-	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::GAFConfiguration))
-		dirtyPaths.insert(dirtyPaths.end(), gafPaths.begin(), gafPaths.end());
-	for (const fs::path& path : dirtyPaths)
-	{
-		if (!IsUnchanged(path, request.m_ExpectedFingerprints, error))
-			return false;
-	}
-
 	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::ProjectConfig))
 	{
 		VansProjectConfigDiagnostics diagnostics;
@@ -177,35 +82,51 @@ bool VansProjectDocumentStorage::Save(const VansProjectDocumentSaveRequest& requ
 			return false;
 	}
 
-	VansStagedFileTransaction transaction;
-	const auto stageJson = [&](const fs::path& path, const nlohmann::json& root)
+	struct PendingDocument
 	{
-		VansStagedFile stage;
-		if (!VansJsonFileStorage::StageWrite(path, root, stage, error))
+		fs::path path;
+		nlohmann::json root;
+	};
+	// 按规范化目标顺序获取事务句柄，别名不能重复占用同一路径。
+	std::map<std::string, PendingDocument> documents;
+	const auto queueJson = [&](const fs::path& path, VansProjectDocumentDomain domain, nlohmann::json root)
+	{
+		const auto key = NormalizeDocumentPath(path);
+		const auto expected = request.m_ExpectedFingerprints.find(key);
+		if (expected == request.m_ExpectedFingerprints.end() ||
+			expected->second.domain != domain ||
+			expected->second.file.state == VansFileReadSnapshot::State::Unavailable)
+		{
+			error = "Project document was not loaded and cannot be saved: " + path.u8string();
 			return false;
-		transaction.Add(std::move(stage));
+		}
+		if (!documents.try_emplace(key, PendingDocument{path, std::move(root)}).second)
+		{
+			error = "Multiple project documents target the same path: " + path.u8string();
+			return false;
+		}
 		return true;
 	};
 	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::ProjectConfig) &&
-		!stageJson(configPath, VansProjectConfigJsonCodec::EncodeProjectConfig(request.m_Config)))
+		!queueJson(configPath, VansProjectDocumentDomain::ProjectConfig, VansProjectConfigJsonCodec::EncodeProjectConfig(request.m_Config)))
 		return false;
 	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::RenderSettings) &&
-		!stageJson(renderSettingsPath,
+		!queueJson(renderSettingsPath, VansProjectDocumentDomain::RenderSettings,
 			VansProjectSettingsJsonCodec::EncodeRenderSettings(request.m_Documents.m_Settings.BuildRenderSettingsData())))
 		return false;
 	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::PhysicsSettings) &&
-		!stageJson(physicsSettingsPath,
+		!queueJson(physicsSettingsPath, VansProjectDocumentDomain::PhysicsSettings,
 			VansProjectSettingsJsonCodec::EncodePhysicsSettings(
 				request.m_Documents.m_Settings.BuildPhysicsSettingsData())))
 		return false;
 	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::NavigationSettings) &&
-		!stageJson(navigationSettingsPath,
+		!queueJson(navigationSettingsPath, VansProjectDocumentDomain::NavigationSettings,
 			EncodeSerializedValueJson<nlohmann::json>(VansNavigationSettingsJsonCodec::Encode(
 				request.m_Documents.m_Settings.GetNavigationSettings()))))
 		return false;
 	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::CollisionLayers) &&
 		(!request.m_Documents.m_HasCollisionLayerDocument ||
-			!stageJson(collisionLayersPath,
+			!queueJson(collisionLayersPath, VansProjectDocumentDomain::CollisionLayers,
 				EncodeSerializedValueJson<nlohmann::json>(request.m_Documents.m_CollisionLayerDocument))))
 	{
 		if (!request.m_Documents.m_HasCollisionLayerDocument)
@@ -214,7 +135,7 @@ bool VansProjectDocumentStorage::Save(const VansProjectDocumentSaveRequest& requ
 	}
 	if (HasProjectDocumentDomain(request.m_DirtyMask, VansProjectDocumentDomain::AudioMix) &&
 		(!request.m_Documents.m_HasAudioMixDocument ||
-			!stageJson(audioMixPath,
+			!queueJson(audioMixPath, VansProjectDocumentDomain::AudioMix,
 				EncodeSerializedValueJson<nlohmann::json>(request.m_Documents.m_AudioMixDocument))))
 	{
 		if (!request.m_Documents.m_HasAudioMixDocument)
@@ -230,22 +151,45 @@ bool VansProjectDocumentStorage::Save(const VansProjectDocumentSaveRequest& requ
 				error = "GAF project configuration is unavailable";
 			return false;
 		}
-		const VansGAFProjectConfigurationDocuments documents =
-			VansGAFProjectConfiguration::EncodeDocuments(request.m_Documents.m_GAFConfiguration);
-		const VansSerializedValue* roots[] = {&documents.settings, &documents.schemaRegistry,
-			&documents.validationRules, &documents.templates};
+		const auto gafDocuments = VansGAFProjectConfiguration::EncodeDocuments(request.m_Documents.m_GAFConfiguration);
+		const VansSerializedValue* roots[] = {&gafDocuments.settings, &gafDocuments.schemaRegistry,
+			&gafDocuments.validationRules, &gafDocuments.templates};
 		for (std::size_t index = 0; index < gafPaths.size(); ++index)
 		{
-			if (!stageJson(gafPaths[index], EncodeSerializedValueJson<nlohmann::json>(*roots[index])))
+			if (!queueJson(gafPaths[index], VansProjectDocumentDomain::GAFConfiguration, EncodeSerializedValueJson<nlohmann::json>(*roots[index])))
 				return false;
 		}
 	}
-	if (!transaction.Publish(error))
+	VansStagedFileTransaction transaction;
+	for (const auto& [key, document] : documents)
+	{
+		VansStagedFile stage;
+		if (!VansJsonFileStorage::StageWrite(document.path, document.root, stage, error))
+			return false;
+		const auto& snapshot = request.m_ExpectedFingerprints.at(key).file;
+		if (snapshot.state == VansFileReadSnapshot::State::Missing)
+			stage.requireAbsent = true;
+		else
+			stage.expectedTarget = snapshot.fingerprint;
+		transaction.Add(std::move(stage));
+	}
+	if (!transaction.PreparePublish(error))
 		return false;
 
 	result.m_Fingerprints = request.m_ExpectedFingerprints;
-	for (const fs::path& path : dirtyPaths)
-		CaptureFingerprint(path, result.m_Fingerprints);
+	for (const auto& [key, document] : documents)
+	{
+		std::string bytes;
+		if (!VansFileStorage::ReadAllBytes(document.path, bytes, error, UINT64_MAX,
+			&result.m_Fingerprints.at(key).file))
+		{
+			const auto readError = "Cannot verify saved project document " + document.path.u8string() + ": " + error;
+			error = readError;
+			transaction.Rollback(error);
+			return false;
+		}
+	}
+	transaction.Commit();
 	error.clear();
 	return true;
 }

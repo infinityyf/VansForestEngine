@@ -10,10 +10,11 @@ namespace VansEngine
 bool VansAudioMixConfigStorage::Load(
 	const std::filesystem::path& path,
 	VansAudioMixConfig& config,
-	std::string& error)
+	std::string& error,
+	Vans::VansFileReadSnapshot* snapshot)
 {
 	nlohmann::json root;
-	if (!Vans::VansJsonFileStorage::Read(path, root, error))
+	if (!Vans::VansJsonFileStorage::Read(path, root, error, snapshot))
 		return false;
 	if (!VansAudioMixConfigJsonCodec::Decode(root, config, error))
 	{

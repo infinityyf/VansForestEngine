@@ -119,4 +119,4 @@ bool TestDecalRenderingContract()
     return true;
 }
 
-std::filesystem::path DecalContractShaderPath() { return EngineRoot() / "EngineAssets/Validation/Decal/DecalContractcomp.spv"; }
+std::filesystem::path DecalContractShaderPath() { return EngineRoot() / "Source/Tests/Fixtures/Decal/DecalContractcomp.spv"; }

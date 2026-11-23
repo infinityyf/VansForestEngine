@@ -46,6 +46,9 @@ public:
 		const std::filesystem::path& path,
 		VansSerializedValue& root,
 		std::string& error);
+	static bool ValidateSource(
+		VansAssetType type, const VansSerializedValue& root, std::string& error,
+		const VansGAFProjectConfiguration* configuration = nullptr);
 	static bool SaveSourceAtomic(
 		const std::filesystem::path& path,
 		const VansSerializedValue& root,
@@ -56,6 +59,11 @@ public:
 		const VansSerializedValue& source,
 		const VansGAFProjectConfiguration& configuration,
 		VansGameplayDiagnostics& diagnostics);
+	static bool BuildExtensionRegistries(
+		const VansGAFProjectConfiguration* configuration,
+		VansGAFTypeRegistry& types,
+		VansGAFSchemaRegistry& schemas,
+		std::string& error);
 	static void AppendExtensionDiagnostics(
 		VansAssetType type,
 		const VansSerializedValue& source,

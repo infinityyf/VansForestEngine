@@ -13,6 +13,7 @@ namespace VansGraphics
 {
     class VansVKDevice;
     class VansAtmosphereSystem;
+    struct VansAtmosphereLightingFrame;
     class VansVolumetricCloudSystem;
     class VansQueueTimelines;
     class VansCrossFrameResourceLedger;
@@ -33,12 +34,14 @@ namespace VansGraphics
         };
         bool Initialize(VansVKDevice& device, VansVKCommandBuffer& commandBuffer,
             VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem& clouds,
-            const Vans::VansSceneSkyLightingSettingsConfig& settings);
+            const Vans::VansSceneSkyLightingSettingsConfig& settings,
+            const VansAtmosphereLightingFrame& lighting);
         enum class RebuildResult { Unchanged, Submitted, Failed };
         RebuildResult BeginRebuild(VansVKDevice& device, VansAtmosphereSystem& atmosphere,
             VansVolumetricCloudSystem& clouds, const Vans::VansSceneSkyLightingSettingsConfig& settings,
             VansQueueTimelines& timelines, VansCrossFrameResourceLedger* ledger,
-            const VansQueueTimelinePoint& inputsReady, bool force);
+            const VansQueueTimelinePoint& inputsReady, bool force,
+            const VansAtmosphereLightingFrame& lighting);
         bool HasPendingRebuild() const { return bool(m_Pending); }
         VansQueueTimelinePoint RebuildCompletion() const;
         VkResult PollRebuild();
@@ -70,7 +73,8 @@ namespace VansGraphics
         };
         bool PrepareCaptureInputs(VansVKDevice& device,
             VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem& clouds,
-            const Vans::VansSceneSkyLightingSettingsConfig& settings, CaptureInputs& inputs) const;
+            const Vans::VansSceneSkyLightingSettingsConfig& settings,
+            const VansAtmosphereLightingFrame& lighting, CaptureInputs& inputs) const;
         bool RecordCapture(VansVKCommandBuffer& command, const CaptureInputs& inputs,
             const Vans::VansSceneSkyLightingSettingsConfig& settings, CaptureWork& work);
         void LogPublication(float intensity) const;

@@ -218,16 +218,10 @@ void VansEntityCommandBuffer::AddScriptComponent(
 }
 
 void VansEntityCommandBuffer::AddVideoComponent(
-	VansEntityHandle entity, std::string stableGuid, std::string assetGuid,
-	VansGraphics::VansVideoTexture* videoTexture,
-	VansGraphics::VansVideoManager* videoManager,
-	int bindlessFirstSlot, bool enabled)
+	VansEntityHandle entity, std::string stableGuid, std::string assetGuid, bool enabled)
 {
 	VansRuntimeVideoComponent component;
 	component.assetGuid = std::move(assetGuid);
-	component.videoTexture = videoTexture;
-	component.videoManager = videoManager;
-	component.bindlessFirstSlot = bindlessFirstSlot;
 	AddComponentCommand(entity, VansRuntimeComponentType_Video, std::move(stableGuid),
 		std::move(component), enabled);
 }

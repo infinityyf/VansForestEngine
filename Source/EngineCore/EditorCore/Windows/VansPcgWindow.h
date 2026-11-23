@@ -13,6 +13,10 @@ namespace VansGraphics
     class VansPcgWindow : public VansBaseWindowComponent
     {
     private:
+        bool m_RevealWorkspace = false;
+        bool m_RevealDeferred = false;
+        bool m_RevealPoint = false;
+        bool BeginWorkspacePanel(const char* name, const char* anchor);
         int m_Category = -1;
         Vans::EditorAPI::PcgSplineItem m_SplineDraft;
         std::uint64_t m_SplineDraftState=0;
@@ -40,7 +44,8 @@ namespace VansGraphics
         Vans::EditorAPI::PcgBrushTarget m_InstanceTarget;
         Vans::EditorAPI::PcgInstanceSnapshot m_Instances;
         Vans::EditorAPI::PcgInstanceItem m_InstanceDraft;
-		void ShowInstances(Vans::EditorAPI::IPcgEditorAPI&,const Vans::EditorAPI::PcgBrushSnapshot&);
+		void ShowInstances(Vans::EditorAPI::IPcgEditorAPI&,const Vans::EditorAPI::PcgBrushSnapshot&,
+            const Vans::EditorAPI::PcgLayerSnapshot&);
 		void ShowLayerActions(Vans::EditorAPI::IPcgEditorAPI&,Vans::EditorAPI::IAssetEditorAPI&,
 			const Vans::EditorAPI::PcgEditorSnapshot&,int category);
 		void ShowConfiguration(Vans::EditorAPI::IPcgEditorAPI&,Vans::EditorAPI::IAssetEditorAPI&,

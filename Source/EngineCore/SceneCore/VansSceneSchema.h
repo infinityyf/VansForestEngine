@@ -51,6 +51,7 @@ class VansSceneSchema
 {
 public:
     static VansSerializedValue MakeDefaultSettings();
+    static SceneDiagnostics ValidateSceneHeader(const SceneJson& root);
     static SceneDiagnostics ValidateSceneJson(const SceneJson& root);
     static SceneDiagnostics ValidateEntityGraph(const SceneJson& entities);
     static SceneDiagnostics ValidateEntityComponents(const VansSerializedValue& entities);

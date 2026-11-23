@@ -1,8 +1,8 @@
 #pragma once
 #include "VansCursorMode.h"
 #include <unordered_map>
-#include <unordered_set>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <mutex>
 #include <array>
@@ -22,6 +22,12 @@ namespace Vans
         Button6 = 5,
         Button7 = 6,
         Button8 = 7
+    };
+
+    struct VansWindowLogicalSize
+    {
+        int width = 0;
+        int height = 0;
     };
 
     // Key state for frame-based queries
@@ -58,6 +64,10 @@ namespace Vans
         // Lifecycle
         void Initialize(GLFWwindow* window);
         void Shutdown();
+        // 宿主选择本帧输入来源。回调安装窗口不变；外部窗口事件须由宿主回调链转发。
+        // nullptr 暂停输入。切换前释放按键/光标，不能把旧窗口状态带到新窗口。
+        void SetInputWindow(GLFWwindow* window);
+        GLFWwindow* GetInputWindow() const { return m_Window; }
 
         // 请求状态与宿主/焦点约束后的生效状态分别查询。修改仅允许主线程。
         void SetCursorMode(VansCursorMode mode);
@@ -67,7 +77,8 @@ namespace Vans
 
         // Call once per frame at the start of the update loop
         void Update();
-        void RefreshPolledState();
+        // 宿主已筛选/排序原生事件时关闭窗口轮询，避免重新读回被拦截的键鼠；手柄仍轮询。
+        void RefreshPolledState(bool pollWindowState = true);
 
         // -------- Raw Key Queries --------
 
@@ -137,7 +148,8 @@ namespace Vans
 
         // -------- Utility --------
 
-        GLFWwindow* GetWindow() const { return m_Window; }
+        VansWindowLogicalSize GetWindowLogicalSize() const;
+        static int ResolveKeyName(std::string_view name);
 
     private:
         VansInputManager();
@@ -158,6 +170,7 @@ namespace Vans
 
     private:
         GLFWwindow* m_Window = nullptr;
+        GLFWwindow* m_CallbackWindow = nullptr;
         bool        m_Initialized = false;
 
         // Key states: glfwKey -> state
@@ -184,10 +197,6 @@ namespace Vans
         double m_ScrollDeltaY = 0.0;
         double m_ScrollAccumX = 0.0;
         double m_ScrollAccumY = 0.0;
-
-        // Keys that received events this frame (for state transitions)
-        std::unordered_set<int> m_KeysUpdatedThisFrame;
-        std::unordered_set<int> m_MouseButtonsUpdatedThisFrame;
 
         struct GamepadState
         {

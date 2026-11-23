@@ -141,7 +141,8 @@ namespace VansGraphics
 
     bool VansSkyLighting::Initialize(VansVKDevice& device, VansVKCommandBuffer& command,
         VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem& clouds,
-        const Vans::VansSceneSkyLightingSettingsConfig& settings)
+        const Vans::VansSceneSkyLightingSettingsConfig& settings,
+        const VansAtmosphereLightingFrame& lighting)
     {
         if (m_Resources || m_Pending) return false;
         auto logicalDevice = device.GetLogicDevice();
@@ -151,7 +152,7 @@ namespace VansGraphics
                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) return false;
 
         CaptureInputs inputs;
-        if (!PrepareCaptureInputs(device, atmosphere, clouds, settings, inputs)) return false;
+        if (!PrepareCaptureInputs(device, atmosphere, clouds, settings, lighting, inputs)) return false;
         const bool submitted = RecordCapture(command, inputs, settings, work) &&
             VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), logicalDevice,
                 {command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence);
@@ -166,7 +167,8 @@ namespace VansGraphics
 
     bool VansSkyLighting::PrepareCaptureInputs(VansVKDevice& device,
         VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem& clouds,
-        const Vans::VansSceneSkyLightingSettingsConfig& settings, CaptureInputs& inputs) const
+        const Vans::VansSceneSkyLightingSettingsConfig& settings,
+        const VansAtmosphereLightingFrame& lighting, CaptureInputs& inputs) const
     {
         inputs.sourceHash = CaptureSettingsKey(settings);
         if (!settings.enabled) return true;
@@ -179,7 +181,7 @@ namespace VansGraphics
         inputs.cloud = clouds.BuildRuntimeParameters();
         inputs.noise = clouds.GetSamplingResources(device.GetFrameResourceSlot());
         if (!inputs.captureShader || !inputs.diffuseShader || !inputs.specularShader ||
-            !atmosphere.GetSkyCaptureInputs({position[0], position[1], position[2]}, inputs.atmosphere) ||
+            !atmosphere.GetSkyCaptureInputs({position[0], position[1], position[2]}, lighting, inputs.atmosphere) ||
             !inputs.noise.mainNoise.imageView || !inputs.noise.detailNoise.imageView) return false;
 
         // Only hash inputs used by the cubemap, independently of the view and exposure.
@@ -197,7 +199,7 @@ namespace VansGraphics
         Hash(hash, glm::uvec2(medium.lutSampleCounts));
         Hash(hash, medium.lutDimensions);
         Hash(hash, frame.planetCenterRelativeToCameraMeters);
-        for (const auto& body : frame.celestialBodies)
+        for (const auto& body : frame.lighting.celestialBodies)
         {
             Hash(hash, body.directionAndValidity);
             Hash(hash, body.topOfAtmosphereIrradiance);
@@ -207,8 +209,8 @@ namespace VansGraphics
         {
             Hash(hash, inputs.cloud.medium);
             Hash(hash, inputs.cloud.shadowRayMarchParameters.z);
-            Hash(hash, frame.preparedMainLightDirectionAndValidity);
-            Hash(hash, frame.preparedMainLightColorAndIntensity);
+            Hash(hash, frame.lighting.preparedMainLightDirectionAndValidity);
+            Hash(hash, frame.lighting.preparedMainLightColorAndIntensity);
         }
         for (const auto* shader : {inputs.captureShader, inputs.diffuseShader, inputs.specularShader})
             Hash(hash, shader->GetShaderBinaryHash());
@@ -370,7 +372,8 @@ namespace VansGraphics
     VansSkyLighting::RebuildResult VansSkyLighting::BeginRebuild(VansVKDevice& device, VansAtmosphereSystem& atmosphere,
         VansVolumetricCloudSystem& clouds, const Vans::VansSceneSkyLightingSettingsConfig& settings,
         VansQueueTimelines& timelines, VansCrossFrameResourceLedger* ledger,
-        const VansQueueTimelinePoint& inputsReady, bool force)
+        const VansQueueTimelinePoint& inputsReady, bool force,
+        const VansAtmosphereLightingFrame& lighting)
     {
         if (!m_Resources || m_Pending || !timelines.IsReady() || (settings.enabled && !inputsReady))
             return RebuildResult::Failed;
@@ -379,7 +382,7 @@ namespace VansGraphics
         m_NextAutomaticCheck = now + std::chrono::milliseconds(250);
 
         CaptureInputs inputs;
-        if (!PrepareCaptureInputs(device, atmosphere, clouds, settings, inputs)) return RebuildResult::Failed;
+        if (!PrepareCaptureInputs(device, atmosphere, clouds, settings, lighting, inputs)) return RebuildResult::Failed;
         if (!force && inputs.sourceHash == ContentIdentity()) return RebuildResult::Unchanged;
 
         auto next = std::make_unique<CaptureWork>(device.GetLogicDevice());

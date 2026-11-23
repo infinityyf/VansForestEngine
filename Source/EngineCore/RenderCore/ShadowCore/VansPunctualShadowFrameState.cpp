@@ -3,8 +3,10 @@
 #include "../VansRenderBounds.h"
 #include "../GeometryCore/VansRenderBoundsIndex.h"
 #include "../../Util/VansProfiler.h"
+#include "../../Util/VansJobSystem.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace
 {
@@ -23,65 +25,16 @@ VansGraphics::VansPunctualShadowFrameState::VansPunctualShadowFrameState()
 	PublishDebugSnapshot();
 }
 
-bool VansGraphics::VansPunctualShadowFrameState::ValidateFrameInput(
-	const VansRenderSceneFrameSnapshot& snapshot)
-{
-	if (!snapshot.sceneReady)
-		return true;
-	if (!snapshot.light.IsComplete() || !snapshot.punctualShadow.IsComplete())
-		return false;
-
-	m_InputLightIds.clear();
-	m_InputLightIds.reserve(snapshot.punctualShadow.lights.size());
-	for (const VansPunctualShadowLightInput& input : snapshot.punctualShadow.lights)
-	{
-		if (input.stableLightId == 0)
-			return false;
-		m_InputLightIds.push_back(input.stableLightId);
-		switch (input.type)
-		{
-		case VansPunctualShadowLightType::Point:
-			if (input.gpuLightIndex >= snapshot.light.pointLights.size()) return false;
-			break;
-		case VansPunctualShadowLightType::Spot:
-			if (input.gpuLightIndex >= snapshot.light.spotLights.size()) return false;
-			break;
-		case VansPunctualShadowLightType::Rect:
-			if (input.gpuLightIndex >= snapshot.light.rectLights.size()) return false;
-			break;
-		default:
-			return false;
-		}
-	}
-
-	std::sort(m_InputLightIds.begin(), m_InputLightIds.end());
-	if (std::adjacent_find(m_InputLightIds.begin(), m_InputLightIds.end()) != m_InputLightIds.end())
-		return false;
-	m_InputCasterIds.clear();
-	m_InputCasterIds.reserve(snapshot.shadowCasters.size());
-	for (const VansRenderShadowCasterInput& caster : snapshot.shadowCasters)
-	{
-		if (!caster.proxy.IsValid()) return false;
-		m_InputCasterIds.push_back(MakeRenderProxyStableId(caster.proxy));
-	}
-	std::sort(m_InputCasterIds.begin(), m_InputCasterIds.end());
-	if (std::adjacent_find(m_InputCasterIds.begin(), m_InputCasterIds.end()) != m_InputCasterIds.end())
-		return false;
-	return true;
-}
-
-bool VansGraphics::VansPunctualShadowFrameState::PrepareFrame(
+void VansGraphics::VansPunctualShadowFrameState::PreparePublishedFrame(
 	VansRenderSceneFrameSnapshot& snapshot,
 	std::uint64_t frameIndex)
 {
 	VANS_PROFILE_SCOPE("Shadow::PrepareFrame", Vans::ProfileCategory::RenderPrepare);
-	if (!ValidateFrameInput(snapshot))
-		return false;
 
 	if (!m_HasSceneEpoch || m_SceneEpoch != snapshot.sceneEpoch)
 	{
 		m_Manager.Reset();
-		m_Casters.clear();
+		m_Casters.Clear();
 		m_CasterGeneration = 0;
 		m_CasterBoundsIndex.Build({});
 		m_CasterBoundsEntries.clear();
@@ -95,7 +48,7 @@ bool VansGraphics::VansPunctualShadowFrameState::PrepareFrame(
 		snapshot.punctualShadowJobs.clear();
 		snapshot.features.hasPunctualShadowJobs = false;
 		PublishDebugSnapshot();
-		return true;
+		return;
 	}
 
 	UpdateCasterState(snapshot.shadowCasters);
@@ -108,7 +61,6 @@ bool VansGraphics::VansPunctualShadowFrameState::PrepareFrame(
 	BuildCasterLists(snapshot.shadowCasters, snapshot.punctualShadowJobs);
 	snapshot.features.hasPunctualShadowJobs = !snapshot.punctualShadowJobs.empty();
 	PublishDebugSnapshot();
-	return true;
 }
 
 void VansGraphics::VansPunctualShadowFrameState::UpdateCasterState(
@@ -116,15 +68,15 @@ void VansGraphics::VansPunctualShadowFrameState::UpdateCasterState(
 {
 	if (++m_CasterGeneration == 0)
 	{
-		for (auto& previous : m_Casters) previous.second.seenGeneration = 0;
+		m_Casters.VisitValues([](auto& previous) { previous.seenGeneration = 0; });
 		m_CasterGeneration = 1;
 	}
 	bool requiresGlobalInvalidation = false;
 
 	for (const VansRenderShadowCasterInput& caster : casters)
 	{
-		auto insertion = m_Casters.try_emplace(caster.proxy);
-		auto& history = insertion.first->second;
+		auto insertion = m_Casters.TryEmplace(caster.proxy);
+		auto& history = *insertion.first;
 		if (!caster.hasBounds || (!insertion.second && !history.input.hasBounds))
 		{
 			// An older unbounded caster could have written into any resident view.
@@ -152,21 +104,16 @@ void VansGraphics::VansPunctualShadowFrameState::UpdateCasterState(
 		history.seenGeneration = m_CasterGeneration;
 	}
 
-	for (auto previous = m_Casters.begin(); previous != m_Casters.end();)
-	{
-		if (previous->second.seenGeneration == m_CasterGeneration)
-		{
-			++previous;
-			continue;
-		}
-		const auto& removed = previous->second.input;
+	m_Casters.EraseIf([&](VansRenderProxyHandle, const CasterHistory& previous) {
+		if (previous.seenGeneration == m_CasterGeneration) return false;
+		const auto& removed = previous.input;
 		if (removed.hasBounds)
 			m_Manager.InvalidateCastersInBounds(
 				ToShadowAABB(removed.bounds.aabb), {}, VansShadowDirty_CasterGeometry);
 		else
 			requiresGlobalInvalidation = true;
-		previous = m_Casters.erase(previous);
-	}
+		return true;
+	});
 	if (requiresGlobalInvalidation)
 		m_Manager.InvalidateAllCasters(VansShadowDirty_CasterGeometry);
 }
@@ -187,16 +134,42 @@ void VansGraphics::VansPunctualShadowFrameState::BuildCasterLists(
 		VANS_PROFILE_SCOPE("Shadow::UpdateBoundsIndex", Vans::ProfileCategory::RenderPrepare);
 		m_CasterBoundsIndex.Update(m_CasterBoundsEntries);
 	}
-	for (VansPunctualShadowRenderJob& job : jobs)
+	const auto buildRange = [&](std::size_t begin, std::size_t end,
+		std::vector<std::uint32_t>& candidates)
 	{
-		m_CasterBoundsIndex.QueryClipFrustum(job.worldToShadow, job.shadowCasterMask, m_CasterCandidates);
-		job.casterHandles.clear();
-		job.casterHandles.reserve(m_CasterCandidates.size());
-		for (std::uint32_t casterIndex : m_CasterCandidates)
+		for (std::size_t i = begin; i < end; ++i)
 		{
-			job.casterHandles.push_back(casters[casterIndex].proxy);
+			auto& job = jobs[i];
+			m_CasterBoundsIndex.QueryClipFrustum(job.worldToShadow, job.shadowCasterMask, candidates);
+			job.casterHandles.clear();
+			job.casterHandles.reserve(candidates.size());
+			for (std::uint32_t casterIndex : candidates)
+				job.casterHandles.push_back(casters[casterIndex].proxy);
 		}
+	};
+	if (jobs.size() < 8 || !Vans::VansJobSystem::Get().IsRunning())
+	{
+		buildRange(0, jobs.size(), m_CasterCandidates);
+		return;
 	}
+	// 索引先完整更新；各任务只读索引和 caster，写互不重叠的 job。
+	// 每个视图仍保留原查询和 source 顺序，汇合后才允许发布本帧结果。
+	constexpr std::size_t taskCount = 4;
+	std::vector<Vans::VansJobSystem::Job> tasks;
+	tasks.reserve(taskCount);
+	for (std::size_t task = 0; task < taskCount; ++task)
+	{
+		const auto begin = jobs.size() * task / taskCount;
+		const auto end = jobs.size() * (task + 1) / taskCount;
+		tasks.emplace_back([&, begin, end] {
+			std::vector<std::uint32_t> candidates;
+			buildRange(begin, end, candidates);
+		});
+	}
+	const auto group = Vans::VansJobSystem::Get().QueueJobGroup(tasks);
+	group->Wait();
+	if (group->HasErrors())
+		throw std::runtime_error(group->GetError());
 }
 
 void VansGraphics::VansPunctualShadowFrameState::ResolveLightMetaIndices(
@@ -207,7 +180,7 @@ void VansGraphics::VansPunctualShadowFrameState::ResolveLightMetaIndices(
 		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
 	for (VansSpotLight& light : lightFrame.spotLights)
 		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
-	for (VansRectLight& light : lightFrame.rectLights)
+	for (VansRectLightGPU& light : lightFrame.rectLights)
 		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
 
 	for (const VansPunctualShadowLightInput& input : inputs)

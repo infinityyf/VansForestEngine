@@ -3,6 +3,7 @@
 #include "VansProjectConfigDiagnostics.h"
 
 #include <string>
+#include <vector>
 
 namespace Vans
 {
@@ -27,6 +28,7 @@ namespace Vans
 			const VansProjectConfig& config,
 			VansProjectConfigDiagnostics& diagnostics,
 			std::string& error);
+		static bool NormalizeScriptSearchPaths(std::vector<std::string>& paths, std::string& error);
 		static bool IsSafeProjectRelativePath(const std::string& relativePath);
 		static std::string NormalizeProjectRelativePath(const std::string& relativePath);
 	};

@@ -23,6 +23,32 @@ struct VansEditorFontConfiguration
 	std::vector<std::string> fallbackCandidates;
 };
 
+struct VansEditorGraphLayoutConfiguration
+{
+	float leftRatio = 0.0f;
+	float rightRatio = 0.0f;
+	float resultsRatio = 0.0f;
+	float outlineRatio = 0.0f;
+};
+
+struct VansEditorTerrainLayoutConfiguration
+{
+	float leftRatio = 0.0f;
+	float rightRatio = 0.0f;
+	float bottomRatio = 0.0f;
+	float vegetationRatio = 0.0f;
+};
+
+struct VansEditorAnimationLayoutConfiguration
+{
+	float leftRatio = 0.0f;
+	float rightRatio = 0.0f;
+	float timelineRatio = 0.0f;
+	float curveRatio = 0.0f;
+	float trackTreeRatio = 0.0f;
+	float resourcesRatio = 0.0f;
+};
+
 struct VansEditorStyleConfiguration
 {
 	float windowRounding = 0.0f;
@@ -52,14 +78,21 @@ struct VansEditorStyleConfiguration
 	float labelMinimum = 0.0f;
 	float labelMaximum = 0.0f;
 	float stackedPropertyWidth = 0.0f;
-	float hierarchyWidth = 0.0f;
-	float inspectorWidth = 0.0f;
-	float browserTreeWidth = 0.0f;
+	float dockLeftRatio = 0.0f;
+	float dockRightRatio = 0.0f;
+	float dockFolderRatio = 0.0f;
 	float assetTileWidth = 0.0f;
 	float assetTileHeight = 0.0f;
 	float assetIconSize = 0.0f;
-	float bottomPanelHeight = 0.0f;
+	float dockBottomRatio = 0.0f;
+	VansEditorGraphLayoutConfiguration graphLayout;
+	VansEditorTerrainLayoutConfiguration terrainLayout;
+	VansEditorAnimationLayoutConfiguration animationLayout;
 	std::array<float, 2> animationPreviewSize{};
+	std::array<float, 2> documentWindowSize{};
+	std::array<float, 2> documentMinimumSize{};
+	std::array<float, 2> dialogWindowSize{};
+	std::array<float, 2> dialogMinimumSize{};
 	float bindingListWidth = 0.0f;
 	float bindingColumnsMinimum = 0.0f;
 	float startupContentWidth = 0.0f;

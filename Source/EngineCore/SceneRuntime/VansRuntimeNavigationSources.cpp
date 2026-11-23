@@ -77,6 +77,38 @@ public:
             m_Surfaces.push_back(std::move(prepared));
         }
     }
+    // Explicit surfaces can look up the smaller set of authored owner GUIDs
+    // directly. Mixed/implicit surfaces still use the authoritative Physics storage.
+    bool CollectExplicitPhysicsOwners(const VansRuntimeWorld& runtime,
+        const VansComponentStorage<VansRuntimePhysicsComponent>& physics,
+        std::vector<VansEntityHandle>& owners) const
+    {
+        std::size_t references = 0;
+        for (const auto& prepared : m_Surfaces)
+        {
+            if (prepared.record->surface.collection != VansNavigationCollection::ExplicitSources ||
+                prepared.sources.size() > physics.Size() - references)
+                return false;
+            references += prepared.sources.size();
+        }
+
+        owners.reserve(owners.size() + references);
+        for (const auto& prepared : m_Surfaces)
+        {
+            const std::string* previousOwner = nullptr;
+            for (const auto* reference : prepared.sources)
+            {
+                if (previousOwner && *previousOwner == reference->entityGuid)
+                    continue;
+                previousOwner = &reference->entityGuid;
+                const auto owner = runtime.Entities().FindByGuid(reference->entityGuid);
+                if (owner.IsValid() && physics.FindFirstOwnedBy(owner).IsValid())
+                    owners.push_back(owner);
+            }
+        }
+        return true;
+    }
+
     // 显式源集合不需要为无关物理对象复制 GUID、祖先链与记录。这里只做保守 owner 预筛。
     bool MaySelectImplicitOwner(const std::string& owner) const
     {
@@ -191,11 +223,21 @@ try
 		const auto ownerKey=[](VansEntityHandle h){return (static_cast<std::uint64_t>(h.generation)<<32)|h.index;};
 		{
 			VANS_PROFILE_SCOPE("Navigation::CollectSourceOwners", Vans::ProfileCategory::RenderPrepare);
-			owners.reserve((physics ? physics->Size() : 0) + (sources ? sources->Size() : 0));
-            if (physics) for (const auto& header : physics->Headers())
-                if (const auto* owner = runtime.Entities().Get(header.owner))
-                    if (selectionIndex.MaySelectImplicitOwner(owner->stableGuid)) owners.push_back(header.owner);
-			if(sources) for(const auto& h:sources->Headers()) if(runtime.IsAlive(h.owner)) owners.push_back(h.owner);
+            if (sources)
+            {
+                owners.reserve(sources->Size());
+                for (const auto& header : sources->Headers())
+                    if (runtime.IsAlive(header.owner))
+                        owners.push_back(header.owner);
+            }
+            if (physics && !selectionIndex.CollectExplicitPhysicsOwners(runtime, *physics, owners))
+            {
+                owners.reserve(owners.size() + physics->Size());
+                for (const auto& header : physics->Headers())
+                    if (const auto* owner = runtime.Entities().Get(header.owner))
+                        if (selectionIndex.MaySelectImplicitOwner(owner->stableGuid))
+                            owners.push_back(header.owner);
+            }
 			// Preserve the old map's generation/index order and deduplication.
 			std::sort(owners.begin(),owners.end(),[&](auto a,auto b){return ownerKey(a)<ownerKey(b);});
 			owners.erase(std::unique(owners.begin(),owners.end()),owners.end());

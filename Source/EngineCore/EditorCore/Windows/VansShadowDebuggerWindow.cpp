@@ -209,6 +209,8 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 	const float pageUsage = snapshot.totalPages > 0
 		? static_cast<float>(snapshot.usedPages) / static_cast<float>(snapshot.totalPages)
 		: 0.0f;
+	VansEditorWidgets::PanelHeader(u8"阴影诊断", VansEditorIcon::Light);
+	ImGui::PushTextWrapPos(0.0f);
 	ImGui::Text("Atlas %ux%u x %u | Pages %u/%u | Resident %u lights / %u views",
 		snapshot.atlasSize, snapshot.atlasSize, snapshot.atlasCount, snapshot.usedPages, snapshot.totalPages,
 		snapshot.residentLights, snapshot.residentViews);
@@ -218,6 +220,7 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 		static_cast<unsigned long long>(snapshot.dirtyTexelsThisFrame),
 		snapshot.fallbackLights,
 		snapshot.allocationFailures);
+	ImGui::PopTextWrapPos();
 
 	if (ImGui::BeginTabBar("ShadowDebuggerTabs"))
 	{
@@ -235,9 +238,11 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 		{
 			if (ImGui::BeginTable("PunctualShadowLights", 11,
 				(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-				ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
-				ImVec2(0.0f, 420.0f)))
+				ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollX,
+				ImVec2(0.0f, std::max(160.0f, ImGui::GetContentRegionAvail().y)),
+				std::max(ImGui::GetContentRegionAvail().x, 840.0f * VansEditorTheme::ContentScale())))
 			{
+				ImGui::TableSetupScrollFreeze(1, 1);
 				ImGui::TableSetupColumn("Light");
 				ImGui::TableSetupColumn("Shadow Type");
 				ImGui::TableSetupColumn("Runtime");
@@ -306,7 +311,7 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 				renderAPI.ApplyPunctualScreenSpaceShadowSettings(m_DraftSettings);
 				m_LastSnapshotTime = -1.0;
 			}
-			ImGui::SameLine();
+			VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Long-range preset (20 / 96)").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 			if (ImGui::Button("Long-range preset (20 / 96)"))
 			{
 				m_DraftSettings.maxTraceDistance = 20.0f;
@@ -317,7 +322,7 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 				renderAPI.ApplyPunctualScreenSpaceShadowSettings(m_DraftSettings);
 				m_LastSnapshotTime = -1.0;
 			}
-			ImGui::SameLine();
+			VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Use runtime values").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 			if (ImGui::Button("Use runtime values"))
 				m_DraftSettings = snapshot.screenSpaceSettings;
 
@@ -329,6 +334,49 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 				snapshot.screenSpaceSettings.maxSteps,
 				snapshot.screenSpaceSettings.strength);
 			DrawPreview(snapshot.screenSpacePreview);
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(u8"方向光级联"))
+		{
+			constexpr auto depthKey = "shadow.csm";
+			const auto sources = renderAPI.QueryAvailableRenderTextures({depthKey});
+			const auto source = std::find_if(sources.begin(), sources.end(), [depthKey](const auto& item)
+			{
+				return item.resourceKey == depthKey && item.previewable && item.layers > 0;
+			});
+			// The layout of the cascade array is fixed while the render catalog is refreshed.
+			if (source != sources.end())
+				m_DirectionalCascadeCount = static_cast<int>(source->layers);
+			if (m_DirectionalCascadeCount > 0)
+			{
+				m_DirectionalCascade = std::clamp(m_DirectionalCascade, 1, m_DirectionalCascadeCount);
+				const auto cascadeLabel = std::to_string(m_DirectionalCascade);
+				ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 9.0f));
+				if (ImGui::BeginCombo("Cascade", cascadeLabel.c_str()))
+				{
+					for (int cascade = 1; cascade <= m_DirectionalCascadeCount; ++cascade)
+					{
+						const auto label = std::to_string(cascade);
+						const bool selected = cascade == m_DirectionalCascade;
+						if (ImGui::Selectable(label.c_str(), selected))
+							m_DirectionalCascade = cascade;
+						if (selected)
+							ImGui::SetItemDefaultFocus();
+					}
+					ImGui::EndCombo();
+				}
+			}
+			const auto previews = renderAPI.QueryRenderTextureDiagnostics(RenderTextureDiagnosticGroup::DirectionalShadow,
+				depthKey, static_cast<std::uint32_t>(m_DirectionalCascade - 1));
+			if (source == sources.end() || previews.empty())
+				ImGui::TextDisabled("Directional shadow depth is not available.");
+			else
+			{
+				const auto& preview = previews.front();
+				ImGui::TextDisabled("%s | %u x %u | Frame %llu", source->format.c_str(), source->width,
+					source->height, static_cast<unsigned long long>(preview.frameSerial));
+				DrawPreview(preview, std::max(ImGui::GetFrameHeight() * 2.0f, ImGui::GetContentRegionAvail().y));
+			}
 			ImGui::EndTabItem();
 		}
 		ImGui::EndTabBar();

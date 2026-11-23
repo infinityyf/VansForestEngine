@@ -39,6 +39,8 @@ std::string ToUIString(const VansTimelineValue& value)
 bool ToBool(const VansTimelineValue& value, bool fallback)
 {
 	if (const auto* typed = std::get_if<bool>(&value)) return *typed;
+	if (const auto* typed = std::get_if<std::int32_t>(&value)) return *typed != 0;
+	if (const auto* typed = std::get_if<std::int64_t>(&value)) return *typed != 0;
 	if (const auto* typed = std::get_if<float>(&value)) return *typed != 0.0f;
 	if (const auto* typed = std::get_if<double>(&value)) return *typed != 0.0;
 	return fallback;
@@ -88,6 +90,23 @@ public:
 		if (!context.section->channels.empty())
 			if (const auto value = VansTimelineEvaluator::SampleChannel(context.section->channels.front(), sample->localTick))
 				sampled = *value;
+		VansRuntime::VansUIElementHandle element;
+		std::string previousProperty;
+		const std::string property = descriptor == "Element.Text" ? "Text" :
+			descriptor == "Element.Visible" ? "Visible" : descriptor;
+		if (targetKind == "ViewModel" && (!screen->GetViewModel() || descriptor.empty()))
+			return { VansTimelineApplyStatus::Failed, {}, "UI ViewModel target is invalid" };
+		if (targetKind != "Screen" && targetKind != "ViewModel")
+		{
+			if (elementName.empty() || descriptor.empty())
+				return { VansTimelineApplyStatus::Failed, {}, "UI element target is incomplete" };
+			element = screen->FindElement(elementName);
+			if (!element.IsValid()) return { VansTimelineApplyStatus::Failed, {}, "UI element is missing" };
+			// 先确认能读回原值，拒绝无法恢复的目标，不产生空的恢复记录。
+			if (!element.TryGetProperty(property, previousProperty))
+				return { VansTimelineApplyStatus::Failed, {}, "UI element property is unsupported or not text-readable: " + descriptor };
+		}
+		const bool hadRestore = m_State.ResolveWriter(context.writer) != nullptr;
 		auto [restore, state] = m_State.Acquire(context.writer, [&]
 		{
 			UIRestoreState result; result.writer = context.writer; result.screen = screen;
@@ -101,13 +120,7 @@ public:
 			}
 			else
 			{
-				auto element = screen->FindElement(elementName);
-				if (element.IsValid())
-				{
-					if (descriptor == "Element.Visible") result.previousVisible = element.IsVisible();
-					else if (descriptor == "Element.Text") result.previousText = element.GetText();
-					else element.TryGetProperty(descriptor, result.previousText);
-				}
+				result.previousText = previousProperty;
 			}
 			return result;
 		});
@@ -122,13 +135,12 @@ public:
 		}
 		else
 		{
-			if (elementName.empty() || descriptor.empty())
-				return { VansTimelineApplyStatus::Failed, {}, "UI element target is incomplete" };
-			auto element = screen->FindElement(elementName);
-			if (!element.IsValid()) return { VansTimelineApplyStatus::Failed, {}, "UI element is missing" };
 			if (descriptor == "Element.Visible") element.SetVisible(ToBool(sampled, true));
-			else if (descriptor == "Element.Text") element.SetText(ToUIString(sampled));
-			else element.SetProperty(descriptor, ToUIString(sampled));
+			else if (!element.SetProperty(property, ToUIString(sampled)))
+			{
+				if (!hadRestore) m_State.Release(restore);
+				return { VansTimelineApplyStatus::Failed, {}, "UI element property write rejected: " + descriptor };
+			}
 		}
 		const VansTimelineResourceId resource{ VansStableHash64("UI.Property"),
 			VansStableHash64(screenName + "#" + targetKind + "#" + elementName + "#" + descriptor) };
@@ -138,6 +150,7 @@ public:
 	{
 		UIRestoreState* state = m_State.Resolve(token.handle);
 		if (!state || !state->screen) return false;
+		bool restored = true;
 		if (state->targetKind == "Screen") state->previousVisible ? state->screen->Show() : state->screen->Hide();
 		else if (state->targetKind == "ViewModel")
 		{
@@ -150,12 +163,13 @@ public:
 			auto element = state->screen->FindElement(state->element);
 			if (element.IsValid())
 			{
-				if (state->descriptor == "Element.Visible") element.SetVisible(state->previousVisible);
-				else if (state->descriptor == "Element.Text") element.SetText(state->previousText);
-				else element.SetProperty(state->descriptor, state->previousText);
+				restored = element.SetProperty(state->descriptor == "Element.Text" ? "Text" :
+					state->descriptor == "Element.Visible" ? "Visible" : state->descriptor,
+					state->previousText);
 			}
+			else restored = false;
 		}
-		return m_State.Release(token.handle);
+		return m_State.Release(token.handle) && restored;
 	}
 	void ReleaseWriter(VansTimelineWriterHandle writer) override { m_State.ReleaseWriter(writer); }
 	void ReleaseAll() override { m_State.Clear(); }

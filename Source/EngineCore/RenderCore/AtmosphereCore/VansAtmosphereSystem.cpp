@@ -394,7 +394,8 @@ void VansAtmosphereSystem::BindGlobalDescriptors(
 	descriptors->CommitDescriptorUpdates();
 }
 
-void VansAtmosphereSystem::UploadEnvironmentParameters(std::uint64_t frameIndex)
+void VansAtmosphereSystem::UploadEnvironmentParameters(std::uint64_t frameIndex,
+    const VansAtmosphereLightingFrame& lighting)
 {
 	if (!m_Scene)
 		return;
@@ -486,12 +487,13 @@ void VansAtmosphereSystem::UploadEnvironmentParameters(std::uint64_t frameIndex)
 	VansCamera* camera = m_Scene->GetCamera();
 	const glm::dvec3 cameraWorld = camera
 		? glm::dvec3(camera->GetPosition()) : glm::dvec3(0.0);
-	const auto frame = BuildFrameParameters(cameraWorld, frameIndex);
+	const auto frame = BuildFrameParameters(cameraWorld, frameIndex, lighting);
 	m_FrameParamsBuffers.at(slot).SetBufferData(&frame, 0, sizeof(frame));
 }
 
 VansAtmosphereFrameParamsGPU VansAtmosphereSystem::BuildFrameParameters(
-	const glm::dvec3& cameraWorld, std::uint64_t frameIndex) const
+	const glm::dvec3& cameraWorld, std::uint64_t frameIndex,
+    const VansAtmosphereLightingFrame& lighting) const
 {
 	const auto& environment = m_Scene->GetEnvironmentSettings();
 	VansAtmosphereFrameParamsGPU frame{};
@@ -516,51 +518,16 @@ VansAtmosphereFrameParamsGPU VansAtmosphereSystem::BuildFrameParameters(
 	frame.surfaceCompositionFlags = glm::uvec4(
 		m_Scene->HasWaterNodes() ? 1u : 0u, 0u, 0u, 0u);
 
-	auto* lightManager = m_Scene->GetLightManager();
-	const auto& lights = lightManager->GetDirectionLights();
-	const bool hasPreparedMainLight = !lights.empty();
-	const VansCelestialLightingState& preparedMainLight =
-		lightManager->GetMainCelestialLightingState();
-	frame.preparedMainLightDirectionAndValidity = glm::vec4(
-		glm::normalize(preparedMainLight.direction), hasPreparedMainLight ? 1.0f : 0.0f);
-	frame.preparedMainLightColorAndIntensity = glm::vec4(
-		glm::max(preparedMainLight.color, glm::vec3(0.0f)),
-		(glm::max)(preparedMainLight.intensity, 0.0f));
-
-	for (std::size_t bodyIndex = 0;
-		bodyIndex < environment.physicalAtmosphere.celestialBodies.size() &&
-		bodyIndex < VansMaxCelestialBodies;
-		++bodyIndex)
-	{
-		const auto& body = environment.physicalAtmosphere.celestialBodies[bodyIndex];
-		const VansScriptObject* object = m_Scene->FindObjectByGuid(body.lightEntityId);
-		const auto* component = object
-			? object->GetComponent<VansScriptDirectionalLightComponent>() : nullptr;
-		if (!component || component->m_LightIndex < 0 ||
-			static_cast<std::size_t>(component->m_LightIndex) >= lights.size())
-		{
-			continue;
-		}
-		const VansDirectionalLight& light = lights[component->m_LightIndex];
-		const glm::vec3 direction = glm::normalize(light.m_Direction);
-		const glm::vec3 irradiance = glm::max(light.m_Color * light.m_Intensity, glm::vec3(0.0f));
-		auto& gpuBody = frame.celestialBodies[bodyIndex];
-		gpuBody.directionAndValidity = glm::vec4(direction, 1.0f);
-		gpuBody.topOfAtmosphereIrradiance = glm::vec4(irradiance, 0.0f);
-		gpuBody.diskParameters = glm::vec4(
-			body.disk.enabled ? body.disk.angularRadiusRadians : 0.0f,
-			body.disk.featherRadians,
-			body.disk.radianceScale,
-			body.disk.occlusionStrength);
-	}
+	frame.lighting = lighting;
 	return frame;
 }
 
-bool VansAtmosphereSystem::GetSkyCaptureInputs(const glm::dvec3& referencePosition, SkyCaptureInputs& inputs)
+bool VansAtmosphereSystem::GetSkyCaptureInputs(const glm::dvec3& referencePosition,
+    const VansAtmosphereLightingFrame& lighting, SkyCaptureInputs& inputs)
 {
 	if (!m_HasUploadedStaticParams || !m_TransmittanceReady || !m_MultiScatteringReady) return false;
 	inputs.atmosphere = m_LastUploadedStaticParams;
-	inputs.frame = BuildFrameParameters(referencePosition, 0);
+	inputs.frame = BuildFrameParameters(referencePosition, 0, lighting);
 	inputs.transmittance = {m_TransmittanceLut.GetSampler(), m_TransmittanceLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
 	inputs.multiScattering = {m_MultiScatteringLut.GetSampler(), m_MultiScatteringLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
 	return true;
@@ -619,11 +586,11 @@ void VansAtmosphereSystem::BarrierForSampling(
 
 bool VansAtmosphereSystem::RecordStaticLutUpdates(
 	VansVKCommandBuffer& commandBuffer,
-	std::uint64_t frameIndex)
+	std::uint64_t frameIndex, const VansAtmosphereLightingFrame& lighting)
 {
 	if (!m_Initialized || m_GlobalSet == VK_NULL_HANDLE)
 		return false;
-	UploadEnvironmentParameters(frameIndex);
+	UploadEnvironmentParameters(frameIndex, lighting);
 	const std::vector<VkDescriptorSetLayout> layouts = {
 		m_Scene->GetGlobalDescriptorSetLayout(), m_PassLayout
 	};

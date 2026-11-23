@@ -1,4 +1,5 @@
 #pragma once
+#include "../../RenderCore/VansRenderTexturePreviewView.h"
 
 #include "AnimationAuthoringDTOs.h"
 #include "RuntimeTransformDTOs.h"
@@ -52,11 +53,18 @@ namespace Vans::EditorAPI
 		std::string error;
 	};
 
-	struct UIScreenEventSummary
+	struct UIEventBindingSummary
 	{
 		std::string source;
 		std::string eventName;
 		std::string action;
+	};
+
+	struct UIComponentPropertySummary
+	{
+		std::string name;
+		std::string type;
+		std::string binding;
 	};
 
 	struct UIScreenPerformanceBudgetSummary
@@ -83,7 +91,9 @@ namespace Vans::EditorAPI
 		std::vector<std::string> tokenAssetGuids;
 		std::vector<std::string> localizationAssetGuids;
 		std::vector<std::string> dependencies;
-		std::vector<UIScreenEventSummary> events;
+		std::vector<UIEventBindingSummary> events;
+		std::string defaultState;
+		std::vector<UIComponentPropertySummary> componentProperties;
 		UIScreenPerformanceBudgetSummary performanceBudget;
 	};
 
@@ -152,6 +162,8 @@ namespace Vans::EditorAPI
 		std::string entityGuid;
 		bool writeColor = false;
 		bool writeIntensity = false;
+		bool writeSceneDirectScale = false;
+		bool writeLuminousFluxLumens = false;
 		bool writeRadius = false;
 		bool writeInnerCutoff = false;
 		bool writeOuterCutoff = false;
@@ -162,6 +174,8 @@ namespace Vans::EditorAPI
 		bool writeRectShadow = false;
 		Vec3 color;
 		float intensity = 0.0f;
+		float sceneDirectScale = 1.0f;
+		float luminousFluxLumens = 0.0f;
 		float radius = 0.0f;
 		float innerCutoffRadians = 0.0f;
 		float outerCutoffRadians = 0.0f;
@@ -291,22 +305,6 @@ namespace Vans::EditorAPI
 		Unchanged,
 		Empty,
 		Ready
-	};
-
-	struct RuntimeSceneDocumentSnapshot
-	{
-		std::string sourcePath;
-		std::string canonicalJson;
-		std::uint64_t authoringStateId = 0;
-
-		bool Empty() const { return sourcePath.empty() || canonicalJson.empty(); }
-	};
-
-	struct RuntimeSceneLoadRequest
-	{
-		RuntimeSceneDocumentSnapshot document;
-		RuntimeSceneLoadMode mode = RuntimeSceneLoadMode::Editor;
-        bool ensureResourceDependencies = false;
 	};
 
 	struct RuntimeSceneLoadDiagnostic
@@ -456,16 +454,16 @@ namespace Vans::EditorAPI
 		std::string lastOpened;
 	};
 
-	struct RenderTextureFilter
-	{
-		std::string category;
-		std::string name;
-		std::uint32_t layer = 0;
-		std::uint32_t mipLevel = 0;
-		std::uint32_t probeIndex = 0;
-		std::uint32_t face = 0;
-		float roughness = 0.0f;
-	};
+    using RenderTextureDiagnosticGroup = VansGraphics::VansRenderTextureDiagnosticGroup;
+    struct RenderTextureSearch
+    {
+        std::string name;
+    };
+    struct ReflectionProbePreviewRequest
+    {
+        std::uint32_t probeIndex = 0, face = 0;
+        float roughness = 0.0f;
+    };
 
     struct ProjectRenderPassFrameDiagnostic
     {
@@ -500,15 +498,10 @@ namespace Vans::EditorAPI
 		std::uint32_t height = 0;
 		std::uint64_t registration = 0, generation = 0, frameSerial = 0;
 		std::string resourceKey, status;
+		std::string format;
 	};
-	enum class RenderTexturePreviewChannel : std::uint8_t {RGBA, R, G, B, A};
-	struct RenderTexturePreviewViewSpec
-	{
-		std::uint32_t layer = 0, mipLevel = 0;
-		RenderTexturePreviewChannel channel = RenderTexturePreviewChannel::RGBA;
-		float minimum = 0.0f, maximum = 1.0f, exposure = 0.0f, gamma = 1.0f;
-		bool previousFrame = false, opaque = true;
-	};
+	using RenderTexturePreviewChannel = VansGraphics::VansRenderTexturePreviewChannel;
+	using RenderTexturePreviewViewSpec = VansGraphics::VansRenderTexturePreviewViewSpec;
 	struct RenderTextureSourceInfo
 	{
 		std::string resourceKey,name,category,owner,format,status;
@@ -737,7 +730,6 @@ namespace Vans::EditorAPI
 	struct ApplyUpscalerSettingsResult
 	{
 		bool accepted = false;
-		bool runtimeFallbackExpected = false;
 		std::string message;
 	};
 
@@ -895,6 +887,7 @@ namespace Vans::EditorAPI
 		std::uint32_t culledDrawCallCount = 0;
 		std::uint32_t drawnDrawCallCount = 0;
 		std::vector<MainCameraHiZCulledNodeSnapshot> culledNodes;
+		bool periodicRefreshResult = false;
 	};
 
 	struct ModelAssetPlacementRequest
@@ -1133,7 +1126,8 @@ namespace Vans::EditorAPI
 		Hover,
 		Begin,
 		Update,
-		End
+		End,
+		Cancel
 	};
 
 	struct TerrainBrushInput
@@ -1157,6 +1151,7 @@ namespace Vans::EditorAPI
 	{
 		bool success = false;
 		std::string message;
+		bool reloadScene = false;
 	};
 
 	struct DirectionalLightSettings
@@ -1165,6 +1160,7 @@ namespace Vans::EditorAPI
 		Vec3 direction = { 0.0f, -1.0f, 0.0f };
 		Vec3 color = { 1.0f, 1.0f, 1.0f };
 		float intensity = 1.0f;
+		float sceneDirectScale = 1.0f;
 	};
 
 	struct PointLightSettings
@@ -1214,7 +1210,7 @@ namespace Vans::EditorAPI
 		Vec3 position;
 		Vec3 normal = { 0.0f, 0.0f, 1.0f };
 		Vec3 color = { 1.0f, 1.0f, 1.0f };
-		float intensity = 1.0f;
+		float luminousFluxLumens = 1000.0f;
 		float width = 1.0f;
 		float height = 1.0f;
 		float range = 10.0f;
@@ -1224,6 +1220,7 @@ namespace Vans::EditorAPI
 
 	struct LightingSettingsSnapshot
 	{
+		bool available = false;
 		std::vector<DirectionalLightSettings> directionalLights;
 		std::vector<PointLightSettings> pointLights;
 		std::vector<SpotLightSettings> spotLights;

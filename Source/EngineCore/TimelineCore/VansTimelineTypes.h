@@ -236,9 +236,10 @@ struct VansTimelineSectionTimeMap
 class VansTimelineSectionTimeMapper
 {
 public:
+	static long double SnapTickBoundary(long double value, long double calculationMagnitude);
 	static VansTimelineSectionTimeMap Map(VansTimelineTick timelineTick, VansTimelineTick startTick,
 		VansTimelineTick durationTicks, VansTimelineTick sourceInTick, VansTimelineTick sourceOutTick,
-		double playRate, bool reverse, VansTimelineLoopMode loopMode, std::int32_t loopCount);
+		double playRate, bool reverse, VansTimelineLoopMode loopMode, std::int32_t loopCount, double sourceOffsetTicks);
 };
 
 class VansTimelineEdgeCrossing

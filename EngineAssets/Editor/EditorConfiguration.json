@@ -1,0 +1,156 @@
+{
+  "fonts": {
+    "sizePixels": 14.0,
+    "primaryCandidates": [
+      "segoeui.ttf"
+    ],
+    "fallbackCandidates": [
+      "msyh.ttc",
+      "simhei.ttf",
+      "simsun.ttc"
+    ],
+    "headingSizePixels": 17.0,
+    "captionSizePixels": 12.0,
+    "monospaceSizePixels": 13.0,
+    "emphasisCandidates": [
+      "seguisb.ttf",
+      "segoeui.ttf"
+    ],
+    "monospaceCandidates": [
+      "consola.ttf",
+      "segoeui.ttf"
+    ]
+  },
+  "style": {
+    "windowRounding": 0.0,
+    "childRounding": 0.0,
+    "frameRounding": 0.0,
+    "popupRounding": 0.0,
+    "scrollbarRounding": 0.0,
+    "grabRounding": 0.0,
+    "tabRounding": 0.0,
+    "windowPadding": [
+      5.0,
+      5.0
+    ],
+    "framePadding": [
+      5.0,
+      2.0
+    ],
+    "itemSpacing": [
+      5.0,
+      2.0
+    ],
+    "itemInnerSpacing": [
+      3.0,
+      2.0
+    ],
+    "indentSpacing": 16.0,
+    "scrollbarSize": 14.0,
+    "grabMinSize": 12.0,
+    "windowBorderSize": 1.0,
+    "childBorderSize": 1.0,
+    "frameBorderSize": 1.0,
+    "popupBorderSize": 1.0,
+    "tabBorderSize": 1.0,
+    "windowTitleAlign": [
+      0.02,
+      0.5
+    ],
+    "rowHeight": 20.0,
+    "headerHeight": 22.0,
+    "toolbarHeight": 32.0,
+    "labelRatio": 0.34,
+    "labelMinimum": 82.0,
+    "labelMaximum": 220.0,
+    "stackedPropertyWidth": 320.0,
+    "dockLeftRatio": 0.187,
+    "dockRightRatio": 0.243,
+    "dockFolderRatio": 0.524,
+    "assetTileWidth": 88.0,
+    "assetTileHeight": 98.0,
+    "assetIconSize": 36.0,
+    "dockBottomRatio": 0.301,
+    "animationPreviewSize": [
+      960.0,
+      720.0
+    ],
+    "documentWindowSize": [
+      1600.0,
+      860.0
+    ],
+    "documentMinimumSize": [
+      800.0,
+      520.0
+    ],
+    "dialogWindowSize": [
+      900.0,
+      520.0
+    ],
+    "dialogMinimumSize": [
+      480.0,
+      280.0
+    ],
+    "bindingListWidth": 220.0,
+    "bindingColumnsMinimum": 600.0,
+    "startupContentWidth": 840.0,
+    "startupColumnsMinimum": 700.0,
+    "startupPanelHeight": 480.0,
+    "graphLayout": {
+      "leftRatio": 0.176,
+      "rightRatio": 0.234,
+      "resultsRatio": 0.203,
+      "outlineRatio": 0.26
+    },
+    "terrainLayout": {
+      "leftRatio": 0.207,
+      "rightRatio": 0.239,
+      "bottomRatio": 0.291,
+      "vegetationRatio": 0.251
+    },
+    "animationLayout": {
+      "leftRatio": 0.176,
+      "rightRatio": 0.233,
+      "timelineRatio": 0.53,
+      "curveRatio": 0.378,
+      "trackTreeRatio": 0.249,
+      "resourcesRatio": 0.637
+    }
+  },
+  "toolbar": {
+    "buttonWidth": 30.0,
+    "buttonHeight": 26.0,
+    "buttonSpacing": 3.0
+  },
+  "windows": {
+    "Light": false,
+    "Scriptor": false,
+    "Console": true,
+    "Profiler": false,
+    "ProjectSettings": false,
+    "UIEditor": false,
+    "AudioDebug": false,
+    "GAFDebugger": false,
+    "AIDebug": false,
+    "SkeletonDebug": false,
+    "MotionMatchingDebug": false,
+    "GBuffer": false,
+    "ShadowDebugger": false,
+    "WaterGBuffer": false,
+    "RenderDebug": false,
+    "ParticleDebug": false,
+    "HiZCull": false,
+    "HairDebug": false,
+    "Water": false,
+    "Weather": false,
+    "Terrain": false,
+    "Pcg": false,
+    "PostProcess": false,
+    "ReflectionProbe": false,
+    "GI": false,
+    "RenderTexturePreview": false
+  },
+  "package": {
+    "platform": "Windows"
+  }
+}

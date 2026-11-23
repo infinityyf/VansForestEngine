@@ -69,12 +69,32 @@ namespace
 
 }
 
+void VansRetargetRuntimeDesc::ApplyProfile(const VansRetargetProfileAsset& profile)
+{
+	translationScaleMode = profile.translationScaleMode;
+	translationScale = profile.explicitTranslationScale;
+	rootAlignment = profile.rootAlignment;
+	targetModelSpaceAlignment = profile.targetModelSpaceAlignment;
+	limbChains = profile.limbChains;
+	controlBones = profile.controlBones;
+	boneMappings = profile.boneMappings;
+	outputModelRotation = profile.outputModelRotation;
+}
+
 bool VansRetargetProcessor::Build(
 	const Skeleton& sourceSkeleton,
 	const Skeleton& targetSkeleton,
 	const VansCompiledAnimationRig& targetRig,
-	const VansRetargetRuntimeDesc& desc)
+	const VansRetargetRuntimeDesc& desc,
+	std::string* diagnostic)
 {
+	if (diagnostic) diagnostic->clear();
+	const auto fail = [&](const std::string& reason)
+	{
+		if (diagnostic) *diagnostic = reason;
+		m_Valid = false;
+		return false;
+	};
 	m_BoneMap.clear();
 	m_LimbChains.clear();
 	m_ControlBones.clear();
@@ -161,12 +181,13 @@ bool VansRetargetProcessor::Build(
 			|| !controlBones.insert(control.bone).second
 			|| std::any_of(targetSkeleton.virtualBoneLinks.begin(), targetSkeleton.virtualBoneLinks.end(),
 				[bone, reference](const auto& link) { return link.boneIndex == bone || link.boneIndex == reference; }))
-			return false;
+			return fail("Invalid target control bone '" + control.bone + "' or reference '" + control.referenceBone + "'");
 		m_ControlBones.push_back({bone, reference});
 	}
 	// 参考骨必须是已完成求解的姿态，禁止控制帧之间的顺序依赖或循环。
 	for (const auto& control : desc.controlBones)
-		if (controlBones.count(control.referenceBone)) return false;
+		if (controlBones.count(control.referenceBone))
+			return fail("Target control bone '" + control.bone + "' references another control bone");
 	if (!desc.boneMappings.empty())
 	{
 		// 异名映射必须使用模型空间绑定参考，不能直接复用源局部旋转轴。
@@ -184,13 +205,15 @@ bool VansRetargetProcessor::Build(
 			if (entry.sourceIndex < 0 || entry.targetIndex < 0 || !targets.insert(entry.targetIndex).second
 				|| !std::isfinite(entry.rotationBlend) || entry.rotationBlend < 0 || entry.rotationBlend > 1
 				|| (!mapping.rotationReferenceBone.empty() && entry.rotationReferenceIndex < 0)
-				|| (mapping.rotationReferenceBone.empty() && entry.rotationBlend != 1.0f)) return false;
+				|| (mapping.rotationReferenceBone.empty() && entry.rotationBlend != 1.0f))
+				return fail("Invalid explicit bone mapping '" + mapping.sourceBone + "' -> '" + mapping.targetBone + "'");
 			if (entry.rotationReferenceIndex >= 0)
 			{
 				int ancestor = sourceSkeleton.bones[entry.sourceIndex].parentIndex;
 				while (ancestor >= 0 && ancestor != entry.rotationReferenceIndex)
 					ancestor = sourceSkeleton.bones[ancestor].parentIndex;
-				if (ancestor < 0) return false;
+				if (ancestor < 0)
+					return fail("Rotation reference '" + mapping.rotationReferenceBone + "' is not an ancestor of '" + mapping.sourceBone + "'");
 			}
 			m_BoneMap.push_back(entry);
 		}
@@ -241,7 +264,7 @@ bool VansRetargetProcessor::Build(
 			|| !sourceChainValid || !targetChainValid
 			|| !std::isfinite(chainDesc.positionWeight)
 			|| chainDesc.positionWeight <= 0.0f || chainDesc.positionWeight > 1.0f)
-			return false;
+			return fail("Invalid source hierarchy or target Rig chain for limb mapping '" + chainDesc.name + "'");
 		m_LimbChains.push_back(std::move(chain));
 	}
 	m_Stats.limbChainCount = static_cast<uint32_t>(m_LimbChains.size());
@@ -270,7 +293,8 @@ bool VansRetargetProcessor::Build(
 			m_TargetModelSpaceCorrection = Mat4FromMat3(sourceBasis * glm::inverse(targetBasis));
 			m_HasTargetModelSpaceCorrection = true;
 		}
-		else if (!desc.boneMappings.empty()) return m_Valid = false;
+		else if (!desc.boneMappings.empty())
+			return fail("Explicit mappings need a valid pelvis, head and hand pair or foot pair on the bound skeletons");
 	}
 	if (m_Valid && desc.rootAlignment == VansRetargetRootAlignment::FeetToOwner)
 	{
@@ -307,7 +331,8 @@ bool VansRetargetProcessor::Build(
 		m_RootAlignmentCorrection = glm::translate(glm::mat4(1.0f), bindOffset);
 		m_HasRootAlignmentCorrection = glm::length(bindOffset) > 1.0e-5f;
 	}
-	return m_Valid;
+	if (!m_Valid) return fail("Source and target skeletons have no mapped bones");
+	return true;
 }
 
 glm::quat VansRetargetProcessor::GetSourceToTargetModelRotation() const

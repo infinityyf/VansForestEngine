@@ -1,4 +1,5 @@
 #include "ClothEditorContractTests.h"
+#include "../EngineCore/AssetCore/Importers/VansMultiMeshSource.h"
 #include "ClothRenderReference.h"
 #include "EditorScenePreviewFixture.h"
 #include "../EngineCore/RenderCore/VansSceneCloth.h"
@@ -152,9 +153,11 @@ struct ClothEditorFrameSource final : VansGraphics::IVansRenderFrameSource
     {
         auto input=context;
         input.timing.deltaSeconds=gameplayDelta;input.timing.renderDeltaSeconds=renderDelta;
-        auto output=scene->PrepareMainThreadRenderFrame(input);
+        using Output=std::optional<VansGraphics::VansRenderFrameSourceOutput>;
+        // 直接接收返回值；避免转发实参再次保留整份快照临时。
+        auto output=std::unique_ptr<Output>(new Output(scene->PrepareMainThreadRenderFrame(input)));
         if(rejectPreparedFrame){rejectPreparedFrame=false;return std::nullopt;}
-        return output;
+        return std::move(*output);
     }
 };
 
@@ -172,9 +175,10 @@ public:
         VansTests::Check(snapshot.cloth.size()==m_Instances,"Configured Cloth instances must reach RenderThread");
         for(const auto& name:m_Names)
         {
-            const auto found=std::find_if(snapshot.mainCameraCullInputs.begin(),snapshot.mainCameraCullInputs.end(),
-                [&](const auto& input){return input.nodeName==name;});
-            VansTests::Check(found!=snapshot.mainCameraCullInputs.end() && backend.IsCurrentRenderProxyEnabled(found->proxy) &&
+            const auto& cullInputs=snapshot.mainCameraCull.Inputs();
+            const auto found=std::find_if(cullInputs.begin(),cullInputs.end(),
+                [&](const auto& input){return backend.ResolveCurrentMainCameraCullData(input).nodeName==name;});
+            VansTests::Check(found!=cullInputs.end() && backend.IsCurrentRenderProxyEnabled(found->proxy) &&
                 backend.ShouldDrawMainCameraProxy(found->proxy),"Cloth instance was absent or culled: "+name);
         }
         device.BeginUIRenderPass();device.EndUIRenderPass();return true;
@@ -193,14 +197,16 @@ public:
     {
         auto& device=static_cast<VansGraphics::VansVKDevice&>(backend);
         VansTests::Check(device.WaitForIdle(),"Cloth recording switch could not retire frames");
+        const auto previous=device.GetConfiguredFramesInFlight();
+        const auto applied=device.ApplyRenderSettingsAtSafePoint(
+            VansGraphics::VansCommandRecordingConfig{true,m_Slots,m_Async});
         if(m_Slots==3)
         {
-            const auto previous=device.GetConfiguredFramesInFlight();
-            VansTests::Check(!device.ApplyCommandRecordingSettings(true,m_Slots,m_Async) &&
+            VansTests::Check(!applied.accepted &&
                 device.GetConfiguredFramesInFlight()==previous,"Unsupported third Cloth frame slot changed the active renderer");
             return true;
         }
-        VansTests::Check(device.ApplyCommandRecordingSettings(true,m_Slots,m_Async) &&
+        VansTests::Check(applied.accepted &&
             device.GetConfiguredFramesInFlight()==m_Slots,"Cloth recording settings were rejected");
         std::cout<<"[ClothRecording] slots="<<m_Slots<<" asyncRequested="<<m_Async<<" asyncEffective="<<device.IsAsyncComputeEnabled()<<'\n';
         return true;
@@ -569,7 +575,7 @@ void TestClothMeshImportGpu(VansGraphics::VansVKDevice& device,const std::string
     std::string fingerprint,error;
     Vans::VansFileFingerprint before,after;
     Check(Vans::ComputeFileFingerprint(sourcePath,before,&error),error);
-    Check(VansGraphics::VansMesh::ProbeSubmeshCount(sourcePath)==1,"Cloth import fixture requires one actual submesh");
+    Check(Vans::ProbeModelSourceSectionCount(sourcePath)==1,"Cloth import fixture requires one actual submesh");
     VansGraphics::VansMesh mesh(true,false);
     mesh.LoadMesh(device.GetLogicDevice(),device.GetGraphicsQueue(),
         &device.GetImmediateGraphicsCommandBuffer(),sourcePath,true);
@@ -612,7 +618,8 @@ void TestHangingClothSceneGpu(VansGraphics::VansVKDevice& device,const std::stri
         std::ifstream input(optionsPath);Check(bool(input),"Hanging Cloth options file missing");input>>options;
     }
     ClothEditorFrameSource frameSource;
-    VansTests::ScenePreviewFixture fixture(device,&frameSource);frameSource.scene=&fixture.scene;
+    auto fixtureOwner=std::make_unique<VansTests::ScenePreviewFixture>(device,&frameSource);
+    auto& fixture=*fixtureOwner;frameSource.scene=&fixture.scene;
     fixture.Load(projectRoot,scenePath,false,play?RuntimeSceneLoadMode::Runtime:RuntimeSceneLoadMode::Editor);
     if(options.contains("previewExposureCompensation"))
     {
@@ -784,6 +791,34 @@ void TestHangingClothSceneGpu(VansGraphics::VansVKDevice& device,const std::stri
     {
         Check(beforePause[i].geometry->currentWorldPositions==afterPause[i].geometry->currentWorldPositions,"Paused hanging Cloth positions changed");
         Check(beforePause[i].geometry==afterPause[i].geometry,"Paused Cloth rebuilt unchanged immutable geometry");
+    }
+    {
+        const auto& surface=surfaces.front();const auto guid=surface.node->m_EntityGuid;
+        const auto original=fixture.api.GetRuntimeTransform(guid,RuntimeTransformSpace::World);
+        Check(original.available,"Static Cloth root transform is unavailable");
+        RuntimeEntityPreviewChange move;move.hasTransform=true;move.transform.entityGuid=guid;
+        move.transform.space=RuntimeTransformSpace::World;move.transform.writeRotation=move.transform.writeScale=false;
+        move.transform.position={original.position.x+.125f,original.position.y,original.position.z};
+        Check(fixture.api.ApplyRuntimeEntityPreviewChange(move),"Static Cloth root move failed");
+        const auto moved=render(0,false,"static_pin_root_changed");
+        const auto verifyPins=[&](const auto& frames)
+        {
+            const auto found=std::find_if(frames.begin(),frames.end(),[&](const auto& frame){return frame.entityGuid==guid;});
+            Check(found!=frames.end(),"Static Cloth root move lost its frame");
+            const auto& raw=surface.node->m_Mesh->GetMeshRawPositionData();
+            for(const auto vertex:surface.pinned)
+                Check(glm::distance(glm::vec3(found->geometry->currentWorldPositions[vertex]),
+                    glm::vec3(found->model*glm::vec4(raw[vertex*8],raw[vertex*8+1],raw[vertex*8+2],1)))<.001f,
+                    "Static Cloth root move reused obsolete world-space pins");
+            return found->geometry;
+        };
+        const auto movedGeometry=verifyPins(moved);
+        Check(verifyPins(render(0,false,"static_pin_root_unchanged"))==movedGeometry,
+            "Unchanged static Cloth root rebuilt its presentation");
+        move.transform.position=original.position;
+        Check(fixture.api.ApplyRuntimeEntityPreviewChange(move),"Static Cloth root restoration failed");
+        verifyPins(render(0,false,"static_pin_root_restored"));
+        std::cout<<"CLOTH_STATIC_PIN_INPUT_PASS unchanged=retained root_change=recomputed restore=preserved\n";
     }
     render(1.0/60,false,"resume");
     for(const auto& s:surfaces)Check(fixture.api.GetClothStatus(s.node->m_EntityGuid).steps>0,"Hanging Cloth resume did not advance");

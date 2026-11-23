@@ -1,6 +1,7 @@
 #include "VansSceneContentBuildExecutor.h"
 
-#include "../../ProjectSystem/VansProjectManager.h"
+#include "../../ProjectSystem/VansProjectSettings.h"
+#include "../../SceneCore/VansSceneProjectContext.h"
 #include "../../AssetCore/VansAssetObjectRepository.h"
 #include "../../Util/VansLog.h"
 #include "VansSceneEnvironmentNodeBuilder.h"
@@ -37,7 +38,7 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 	VansVKDevice& device,
 	const Vans::VansSceneContentBuildPlan& buildPlan,
 	const std::filesystem::path& sceneSourcePath,
-	const std::string& projectRoot)
+	const Vans::VansSceneProjectContext& project)
 {
 	const auto failure = [](VansSceneContentBuildFailure reason, std::string error)
 	{
@@ -53,10 +54,9 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
         return failure(VansSceneContentBuildFailure::DomainInitializationFailed, windError);
 	ApplyPostProcessSettings(*scene.GetMaterialManager(), renderSettings.postProcess);
 	ApplyMainCameraHiZCullSettings(scene, renderSettings.mainCameraHiZCulling);
-	if (Vans::VansProjectManager::Get().IsProjectLoaded())
+	if (!project.root.empty())
 	{
-		const Vans::VansProjectSettings& projectSettings =
-			Vans::VansProjectManager::Get().GetProjectSettings();
+		const auto& projectSettings = project.settings;
 		ApplyProjectMainCameraHiZCullSettings(
 			scene,
 			projectSettings.GetMainCameraHiZCullSettings());
@@ -69,16 +69,16 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 				"Project camera lens settings failed: " + cameraSettingsError);
 		}
 	}
-	scene.GetReflectionProbeSystem()->LoadFromSceneConfig(buildPlan.reflectionProbes, sceneSourcePathString, projectRoot);
+	scene.GetReflectionProbeSystem()->LoadFromSceneConfig(buildPlan.reflectionProbes, sceneSourcePathString, project.root);
 	ApplyGISettings(scene, renderSettings.globalIllumination);
 
 	std::string materialError;
-    if (!VansSceneMaterialBuilder::LoadMaterials(scene, buildPlan.materials, materialError))
+    if (!VansSceneMaterialBuilder::LoadMaterials(scene, buildPlan.materials, project, materialError))
         return failure(VansSceneContentBuildFailure::MaterialBuildFailed, materialError);
 
 	const VansSceneObjectBuildResult objectBuild =
 		VansSceneAssembly::BuildObjects(
-			scene, nativeDevice, buildPlan.objects, projectRoot);
+			scene, nativeDevice, buildPlan.objects, project);
 	if (!objectBuild.m_Built)
 	{
 		return failure(
@@ -105,7 +105,7 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 	{
 		std::string error;
 		auto field = Vans::VansPcgSplineFieldStorage::Load(
-			Vans::VansPcgSplineFieldStorage::CachePath(projectRoot,buildPlan.splineAssetGuid),
+			Vans::VansPcgSplineFieldStorage::CachePath(project.root,buildPlan.splineAssetGuid),
 			*buildPlan.splines,buildPlan.terrain->asset,error);
 		if (field) VANS_LOG("[PCG] Loaded baked spline fields.");
 		else field=Vans::VansPcgSplineFieldBuilder::Build(*buildPlan.splines, buildPlan.terrain->asset, {}, error);
@@ -147,7 +147,7 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 	{
 		std::string error;
 		if (!VansSceneEnvironmentNodeBuilder::BuildVegetationNode(scene, nativeDevice,
-			buildPlan.vegetation ? *buildPlan.vegetation : Vans::VansPcgRecipeAsset{}, error))
+			buildPlan.vegetation ? *buildPlan.vegetation : Vans::VansPcgRecipeAsset{}, project.repository, error))
 		{
 			VANS_LOG_ERROR("[SceneBuild] Vegetation node build failed: " << error);
 			return failure(
@@ -169,21 +169,21 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 		}
 	}
 
-	const auto domains=VansSceneAssembly::InitializeDomains(scene);
+	const auto domains=VansSceneAssembly::InitializeDomains(scene, project);
 	if(!domains.m_Built) return failure(VansSceneContentBuildFailure::DomainInitializationFailed,domains.m_Error);
 	if (buildPlan.crowd)
 	{
 		std::string error;
-		if (!scene.ConfigureCrowd(device, *buildPlan.crowd, error))
+		if (!scene.ConfigureCrowd(device, *buildPlan.crowd, project.repository, error))
 			return failure(VansSceneContentBuildFailure::DomainInitializationFailed, std::move(error));
 	}
 	{
 		std::string error;
-		if (!VansSceneRenderNodeBuilder::BuildDeferredNode(scene, nativeDevice, error))
+		if (!VansSceneRenderNodeBuilder::BuildScreenPassNodes(scene, nativeDevice, error))
 		{
-			VANS_LOG_ERROR("[SceneBuild] Deferred node build failed: " << error);
+			VANS_LOG_ERROR("[SceneBuild] Screen pass build failed: " << error);
 			return failure(
-				VansSceneContentBuildFailure::DeferredNodeBuildFailed,
+				VansSceneContentBuildFailure::ScreenPassBuildFailed,
 				std::move(error));
 		}
 	}
@@ -312,13 +312,14 @@ void VansSceneContentBuildExecutor::ApplyGISettings(
 		ApplyOptionalValue(config->ambientSkyCache.enabled, giSettings.ambientSkyCache.enabled);
 		ApplyOptionalValue(config->ambientSkyCache.gridSpacing, giSettings.ambientSkyCache.gridSpacing);
 		ApplyOptionalValue(config->ambientSkyCache.cellUpdatesPerFrame, giSettings.ambientSkyCache.cellUpdatesPerFrame);
-		if (!config->regions.empty())
+		if (config->regions)
 		{
+			const auto& regions = *config->regions;
 			giSettings.regions.clear();
-			giSettings.regions.reserve(config->regions.size());
-			for (size_t index = 0; index < config->regions.size(); ++index)
+			giSettings.regions.reserve(regions.size());
+			for (size_t index = 0; index < regions.size(); ++index)
 			{
-				const Vans::VansSceneGIRegionSettingsConfig& sourceRegion = config->regions[index];
+				const Vans::VansSceneGIRegionSettingsConfig& sourceRegion = regions[index];
 				GIProbeRegionDesc region{};
                 region.mode = sourceRegion.mode == "adaptive" ? GIProbeRegionMode::Adaptive : GIProbeRegionMode::RegularGrid;
 				region.stableId = sourceRegion.stableId.value_or(static_cast<uint32_t>(index + 1u));

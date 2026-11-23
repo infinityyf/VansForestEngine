@@ -182,6 +182,7 @@ add_library(ForestExternalImGui STATIC
         "${FOREST_EXTERNAL_DIR}/GUI/imgui-1.90.2/imgui_draw.cpp"
     "${FOREST_EXTERNAL_DIR}/GUI/imgui-1.90.2/imgui_tables.cpp"
     "${FOREST_EXTERNAL_DIR}/GUI/imgui-1.90.2/imgui_widgets.cpp"
+    "${FOREST_EXTERNAL_DIR}/GUI/imgui-1.90.2/misc/cpp/imgui_stdlib.cpp"
     "${FOREST_EXTERNAL_DIR}/GUI/ImGuizmo/ImGuizmo.cpp"
     "${FOREST_EXTERNAL_DIR}/GUI/ImGuiNode/imgui_node_editor.cpp"
     "${FOREST_EXTERNAL_DIR}/GUI/ImGuiNode/imgui_node_editor_api.cpp"

@@ -19,7 +19,6 @@ namespace Vans::EditorAPI
 	{
 		Timeline,
 		AnimatorController,
-		AnimationRig,
 		BoneMask,
 		ActionDefinition,
 		ActionSet,
@@ -36,7 +35,8 @@ namespace Vans::EditorAPI
 		AudioReverbPreset,
 		AudioBusSnapshot,
 		AudioDuckingRules,
-		ClothMaterial
+		ClothMaterial,
+		GAFEditorLayout
 	};
 
 	struct ProjectAssetCreateRequest
@@ -44,6 +44,7 @@ namespace Vans::EditorAPI
 		std::string directoryPath;
 		ProjectAssetCreationKind kind = ProjectAssetCreationKind::Timeline;
 		std::string name;
+		std::string animationRigGuid;
 	};
 
 	struct ProjectAssetCreateResult
@@ -51,6 +52,7 @@ namespace Vans::EditorAPI
 		bool success = false;
 		std::string message;
 		std::string assetPath;
+		std::string assetGuid;
 	};
 
 	enum class LocalFogFieldPreviewKind : std::uint8_t
@@ -85,6 +87,7 @@ namespace Vans::EditorAPI
 	{
 		bool success = false;
 		std::string message;
+		std::string previewError;
 	};
 
 	struct AssetWorkingCopyPublishRequest

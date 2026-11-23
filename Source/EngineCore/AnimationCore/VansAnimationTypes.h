@@ -327,52 +327,7 @@ namespace VansGraphics
 			return true;
 		}
 
-		std::uint64_t ComputeSignature() const
-		{
-			std::uint64_t hash = 14695981039346656037ull;
-			const auto addByte = [&hash](unsigned char byte)
-			{
-				hash ^= byte;
-				hash *= 1099511628211ull;
-			};
-			const auto addString = [&addByte](const std::string& value)
-			{
-				for (const unsigned char character : value)
-					addByte(character);
-				addByte(0xffu);
-			};
-			const auto addUint32 = [&addByte](std::uint32_t value)
-			{
-				for (int shift = 0; shift < 32; shift += 8)
-					addByte(static_cast<unsigned char>((value >> shift) & 0xffu));
-			};
-
-			addString(sourceSkeletonGuid);
-			addUint32(static_cast<std::uint32_t>(bones.size()));
-			for (std::size_t index = 0; index < bones.size(); ++index)
-			{
-				const BoneInfo& bone = bones[index];
-				addString(bone.guid);
-				addString(bone.canonicalPath);
-				addUint32(static_cast<std::uint32_t>(bone.parentIndex + 1));
-				for (int column = 0; column < 4; ++column)
-				{
-					for (int row = 0; row < 4; ++row)
-					{
-						std::uint32_t bits = 0;
-						std::memcpy(&bits, &bone.localTransform[column][row], sizeof(bits));
-						addUint32(bits);
-					}
-				}
-			}
-			for (const VirtualBoneLink& link : virtualBoneLinks)
-			{
-				addUint32(static_cast<std::uint32_t>(link.boneIndex + 1));
-				addUint32(static_cast<std::uint32_t>(link.sourceBoneIndex + 1));
-				addUint32(static_cast<std::uint32_t>(link.targetBoneIndex + 1));
-			}
-			return hash;
-		}
+		std::uint64_t ComputeSignature() const;
 
 		bool MatchesAnimationLayout(const Skeleton& other, std::string* reason = nullptr) const
 		{

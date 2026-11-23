@@ -72,7 +72,7 @@ void main()
     uint physical=GI_AtlasPhysicalProbe(region,work.x);
     if(physical==0xffffffffu)return;
     GIProbeState state=states[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,work.x)];
-    if(!GI_ProbeUpdateEligible(region,work.x,state.relocationAndConfidence.xyz))
+    if((work.w&GI_WORK_SUPPORT_VALIDATED)==0u && !GI_ProbeUpdateEligible(region,work.x,state.relocationAndConfidence.xyz))
     {
         if(lane==0u)giProbeWork.entries[activeIndex].scheduling.w|=GI_WORK_DEFERRED;
         return;

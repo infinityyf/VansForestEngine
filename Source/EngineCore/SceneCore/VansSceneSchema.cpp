@@ -7,6 +7,7 @@
 #include "VansSceneNavigationComponentReader.h"
 #include "VansSceneHairPhysicsConfig.h"
 #include "VansSceneClothConfig.h"
+#include "VansSceneLightComponentReader.h"
 
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 
@@ -115,6 +116,16 @@ void ValidateEntityComponentSemantics(
 
         const Json* data = component.contains("data") && component["data"].is_object()
             ? &component["data"] : nullptr;
+        if (type == "DirectionalLight")
+        {
+            VansSceneDirectionalLightComponentConfig config;
+            std::string error;
+            if (!data || !VansSceneLightComponentReader::ReadDirectionalLight(
+                DecodeSerializedValueJson(*data), config, error))
+                Error(diagnostics, componentPointer + "/data/sceneDirectScale",
+                    error.empty() ? "DirectionalLight.data must be an object" : std::move(error));
+            continue;
+        }
         if (type == "ModelRenderer")
         {
             hasModelRenderer = true;
@@ -341,7 +352,7 @@ VansSerializedValue VansSceneSchema::MakeDefaultSettings()
 	});
 }
 
-SceneDiagnostics VansSceneSchema::ValidateSceneJson(const Json& root)
+SceneDiagnostics VansSceneSchema::ValidateSceneHeader(const Json& root)
 {
     SceneDiagnostics diagnostics;
     if (!root.is_object())
@@ -356,13 +367,18 @@ SceneDiagnostics VansSceneSchema::ValidateSceneJson(const Json& root)
     if (!root.contains("sceneGuid") || !ReadGuid(root["sceneGuid"], sceneGuid))
         Error(diagnostics, "/sceneGuid", "Scene requires a valid sceneGuid");
     if (!root.contains("entities") || !root["entities"].is_array())
-    {
         Error(diagnostics, "/entities", "Scene requires an entities array");
-        return diagnostics;
-    }
+    return diagnostics;
+}
 
-    const auto graphDiagnostics = ValidateEntityGraph(root["entities"]);
-    diagnostics.insert(diagnostics.end(), graphDiagnostics.begin(), graphDiagnostics.end());
+SceneDiagnostics VansSceneSchema::ValidateSceneJson(const Json& root)
+{
+    SceneDiagnostics diagnostics = ValidateSceneHeader(root);
+    if (root.is_object() && root.contains("entities") && root["entities"].is_array())
+    {
+        const auto graphDiagnostics = ValidateEntityGraph(root["entities"]);
+        diagnostics.insert(diagnostics.end(), graphDiagnostics.begin(), graphDiagnostics.end());
+    }
     return diagnostics;
 }
 

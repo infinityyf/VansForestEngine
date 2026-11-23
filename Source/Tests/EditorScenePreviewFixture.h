@@ -104,22 +104,9 @@ struct ScenePreviewFixture
         Check(renderer.InitializeFrameExecution(), "Real render-thread initialization failed");
         if (applyProjectRendering)
         {
-            struct ApplyRendering final : IVansRenderThreadTransaction
-            {
-                VansRenderRuntimeConfig config;
-                explicit ApplyRendering(VansRenderRuntimeConfig config) : config(std::move(config)) {}
-                bool Execute(VansGraphicsDevice& backend) override
-                {
-                    auto& device = static_cast<VansVKDevice&>(backend);
-                    const auto extent = device.GetUpscalerOutputExtent();
-                    const auto applied = device.ApplyRenderRuntimeConfig(config, extent.width, extent.height);
-                    Check(applied.accepted, applied.error);
-                    device.CommitRenderRuntimeConfigAtSafePoint();
-                    return true;
-                }
-            };
-            Check(renderer.ExecuteRenderThreadTransaction(std::make_unique<ApplyRendering>(
-                project.GetProjectSettings().GetRenderRuntimeConfig())), "Project rendering setup failed");
+            const auto applied = ApplyRenderSettings(device, &renderer,
+                project.GetProjectSettings().GetRenderRuntimeConfig());
+            Check(applied.accepted, applied.error);
         }
         scene.BindRenderThreadTransactionExecutor(&renderer);
         api.BindRenderSystem(&renderer);
@@ -132,11 +119,11 @@ struct ScenePreviewFixture
         nlohmann::json root;
         input >> root;
         // 与正式 Editor 一样展开 prefab；把磁盘作者文档直接交给 runtime 会漏掉整个实例集合。
-        auto document=Vans::VansSceneDocumentLoader::Load(path,Vans::VansPrefabEditService::Lookup(api));
+        auto document=Vans::VansSceneDocumentLoader::Load(path,
+            Vans::VansPrefabEditService::Lookup(api), api.GetSceneProjectIdentity());
         for(const auto& diagnostic:document.diagnostics)
             std::cerr<<"[ScenePreviewDocument] "<<diagnostic.propertyPointer<<": "<<diagnostic.message<<'\n';
         Check(bool(document),"Scene preview authoring document failed to load");
-        Check(document.document->RefreshPrefabView(error),error);
         auto expanded=Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(document.document->SerializedRootSnapshot());
         // 在同一生产 Scene loader 初始化前选择 GI；不先初始化另一套资源，也不写项目文件。
         if(!giOverride.is_null())
@@ -157,9 +144,8 @@ struct ScenePreviewFixture
             <<" prefabInstances="<<instanceCount<<" expandedEntities="<<expanded.at("entities").size()<<'\n';
         RuntimeSceneLoadRequest request;
         request.mode = mode;
-        request.document.sourcePath = path.string();
-        request.document.canonicalJson = expandedBytes;
-        request.document.authoringStateId=document.document->CurrentStateId();
+        request.document = giOverride.is_null() ? document.document->CreateRuntimeSnapshot() :
+            Vans::VansSceneRuntimeSnapshot::FromResolved(Vans::DecodeSerializedValueJson(expanded), path);
         const auto loaded = api.LoadRuntimeScene(request);
         for (const auto& diagnostic : loaded.diagnostics)
             std::cerr << "[ScenePreviewGPU] " << diagnostic.code << ": " << diagnostic.message << '\n';
@@ -172,7 +158,8 @@ struct ScenePreviewFixture
 class CaptureEditorFrame final : public VansGraphics::IVansRenderThreadTransaction
 {
 public:
-    explicit CaptureEditorFrame(std::filesystem::path path):path(std::move(path)){}
+    explicit CaptureEditorFrame(std::filesystem::path path, VansGraphics::VansDisplayCapture* result = nullptr)
+        : path(std::move(path)), result(result) {}
     bool Execute(VansGraphics::VansGraphicsDevice& backend) override
     {
         VansGraphics::VansDisplayCapture capture;std::string error;
@@ -186,10 +173,12 @@ public:
         Check(bool(output),"Editor frame capture write failed");
         Check(std::count_if(capture.rgb.begin(),capture.rgb.end(),[](uint8_t value){return value>1;})>128,
             "Editor acceptance capture is black; verify scene output and lighting");
+        if (result) *result = std::move(capture);
         return true;
     }
 private:
     std::filesystem::path path;
+    VansGraphics::VansDisplayCapture* result;
 };
 
 }

@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace Vans
 {
@@ -22,6 +23,8 @@ struct SceneObjectReferenceResolution
     explicit operator bool() const { return success; }
 };
 
+std::vector<EditorObjectHandle> ListSceneObjectComponents(
+    const VansSceneDocument& document, const std::string& entityGuid);
 SceneObjectReferenceResolution ResolveSceneObjectReference(
     const VansSceneDocument& document,
     const ObjectReferenceSlotDescriptor& slot,

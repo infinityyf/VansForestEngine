@@ -35,6 +35,9 @@ namespace VansGraphics
 	class VansSceneVehicleComponentBuilder
 	{
 	public:
+		static bool ValidateCapacity(const Vans::VansSceneObjectBuildPlan& plan,
+			const VansScene* currentScene, std::string& error);
+
 		static VansSceneVehicleBuildResult BuildVehicles(
 			VansScene& scene,
 			const std::vector<VansSceneVehicleBuildRequest>& requests);

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "Neutral Skin Baseline",
+  "description": "Stable neutral Skin profile used by the Skin BRDF validation scene.",
+  "basePreset": "neutral",
+  "scattering": {
+    "scatterColor": [1.0, 0.47, 0.34],
+    "scatterAmount": 0.66,
+    "diffusionRadiusScale": 1.0,
+    "ambientScatterScale": 0.34,
+    "scatterRadiusScale": [1.0, 0.82, 0.62],
+    "boundaryColorBleed": 1.0,
+    "profileLutLayer": 0
+  },
+  "surface": {
+    "roughness": 0.56,
+    "normalStrength": 0.32,
+    "specularScale": 1.0,
+    "primaryRoughnessScale": 0.72,
+    "secondaryRoughnessScale": 1.68,
+    "skinIor": 1.4,
+    "specularLobeMix": 0.72
+  },
+  "transmission": {
+    "transmissionScale": 0.72,
+    "thinnessScale": 0.82,
+    "transmissionDepthScale": 1.0
+  }
+}

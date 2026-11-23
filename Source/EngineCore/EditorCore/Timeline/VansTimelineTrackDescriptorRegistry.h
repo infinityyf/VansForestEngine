@@ -13,10 +13,10 @@ struct VansTimelineTrackDescriptor
 	std::string stableName;
 	std::string displayName;
 	std::string category;
-	bool bindingRequired = false;
+	VansTimelineBindingRequirement binding = VansTimelineBindingRequirement::None;
 	bool supportsSections = false;
 	bool supportsChannels = false;
-	bool supportsRanges = false;
+	bool pointOnly = false;
 	EditorAPI::AssetType sectionAssetType = EditorAPI::AssetType::Unknown;
 	const VansTimelineSourceSchema* schema = nullptr;
 };

@@ -14,6 +14,7 @@ class VansVKCommandBuffer;
 class VansGraphicsShader;
 class VansComputeShader;
 struct GlobalStateData;
+struct VansSurfaceWeatherFrameData;
 
 // RenderThread-owned rain presentation. Weather scalar evolution remains in
 // WeatherCore; this object owns only scene-persistent Vulkan descriptors.
@@ -30,7 +31,7 @@ public:
 	bool SelectFrameDescriptorSets(VkDescriptorSet globalSet,
 		std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
 	void Shutdown();
-	void GenerateSurfaceRipple(VansVKCommandBuffer& commandBuffer);
+	void GenerateSurfaceRipple(VansVKCommandBuffer& commandBuffer, const VansSurfaceWeatherFrameData& weather);
 	void Render(VansVKCommandBuffer& commandBuffer, GlobalStateData& globalState);
 	bool RecordSource(VansVKCommandBuffer& commandBuffer, GlobalStateData& globalState,
 		std::uint32_t firstToken, std::uint32_t sourceMode,const VkRect2D& region);

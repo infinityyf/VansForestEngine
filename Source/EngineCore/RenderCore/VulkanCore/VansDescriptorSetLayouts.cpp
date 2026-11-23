@@ -253,10 +253,14 @@ void VansDescriptorSetLayoutFactory::CreateAndAllocate_Global(
 		VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
 		VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 
-	VansVKDescriptorManager::GetInstance()->CreateDesciptorSetLayoutWithFlags(
+	if (!VansVKDescriptorManager::GetInstance()->CreateDesciptorSetLayoutWithFlags(
 		bindings, bindingFlags,
 		VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-		outLayout);
+		outLayout))
+	{
+		outSets.clear();
+		return;
+	}
 
 	std::vector<VkDescriptorSetLayout> layouts(setCount, outLayout);
 	VansVKDescriptorManager::GetInstance()->AllocateDescriptorSet(
@@ -1100,6 +1104,7 @@ void VansDescriptorSetLayoutFactory::CreateAndAllocate_TileLightBuild(
 		{TILE_BUILD_BINDING_INDICES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
 		// binding 2: TileLightBuildParams UBO (per-dispatch tile grid dimensions)
 		{TILE_BUILD_BINDING_PARAMS,  VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+		{TILE_BUILD_BINDING_PROJECTED_LIGHTS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
 	};
 	CreateLayoutAndAllocateSets(bindings, outLayout, outSets, setCount);
 }

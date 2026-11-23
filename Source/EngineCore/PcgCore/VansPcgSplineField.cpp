@@ -1,4 +1,5 @@
 #include "VansPcgSplineField.h"
+#include "VansPcgRoadJunction.h"
 #include "Serialization/VansPcgSplineAssetCodec.h"
 #include "../TerrainCore/VansTerrainHeightEncoding.h"
 #include "../Util/VansFileFingerprint.h"
@@ -64,11 +65,20 @@ struct Curve
     std::uint64_t hash = 0;
     std::uint64_t terrainShapeHash = 0;
     std::uint64_t surfaceHash = 0;
+    std::vector<VansPcgRoadCut> cuts;
+    std::vector<const VansPcgRoadJunction*> junctionSurfaces;
+};
+struct JunctionField
+{
+    const VansPcgRoadJunction* shape;
+    std::uint64_t hash;
+    bool excludeVegetation;
 };
 struct Candidate
 {
     std::size_t curve = 0;
     std::vector<std::size_t> segments;
+    std::vector<JunctionField> junctions;
 };
 struct Contribution
 {
@@ -165,7 +175,73 @@ float DeformHeight(float base, const Curve& curve, const Contribution& c)
     return glm::mix(base,target,weight);
 }
 
-std::shared_ptr<VansPcgSplineSurface> BuildSurface(const Curve& curve)
+void AppendJunctionSurface(VansPcgSplineSurface& mesh,const VansPcgRoadJunction& patch,
+    const std::vector<Curve>& curves,float centerOffset)
+{
+    // Each entry chart meets the existing strip at its exact UVs. Only the
+    // outside contour reaches U=0/1, including the rounded corner edges.
+    const auto center=patch.center+glm::vec3(0,centerOffset,0);
+    const auto count=patch.boundary.size();
+    std::vector<glm::vec3> rim=patch.boundary,normals(count,glm::vec3(0));
+    for (std::size_t i=0;i<patch.entrances.size();++i)
+    {
+        const auto& a=patch.entrances[i];const auto& b=patch.entrances[(i+1)%patch.entrances.size()];
+        const auto end=b.firstVertex?b.firstVertex:count;
+        for (auto j=a.firstVertex;j<end;++j)
+            rim[j].y+=glm::mix(curves[a.road].source->surfaceOffset,curves[b.road].source->surfaceOffset,patch.boundaryWeights[j]);
+    }
+    glm::vec3 centerNormal(0);
+    for (std::size_t i=0;i<count;++i)
+    {
+        const auto j=(i+1)%count;
+        const auto n=glm::cross(rim[j]-center,rim[i]-center);
+        normals[i]+=n;normals[j]+=n;centerNormal+=n;
+    }
+    centerNormal=glm::normalize(centerNormal);
+    for (auto& n:normals) n=glm::normalize(n);
+    for (std::size_t i=0;i<patch.entrances.size();++i)
+    {
+        const auto& a=patch.entrances[i];const auto& b=patch.entrances[(i+1)%patch.entrances.size()];
+        const auto end=b.firstVertex?b.firstVertex:count;
+        for (auto j=a.firstVertex;j<end;++j)
+        {
+            const auto k=(j+1)%count;
+            const bool portal=j==a.firstVertex;
+            const float nextWeight=j+1==end?1.f:patch.boundaryWeights[k];
+            const bool nextArm=!portal && patch.boundaryWeights[j]+nextWeight>1;
+            const auto& entry=nextArm?b:a;
+            const auto& road=*curves[entry.road].source;
+            const auto& station=curves[entry.road].evaluated.samples[entry.row];
+            const auto along=[&](glm::vec3 p) {
+                return (road.coordinateOffset+road.coordinateSign*(station.distance+
+                    glm::dot(p-station.position,station.tangent)))/road.textureRepeat;
+            };
+            const bool positive=(entry.forward==(road.coordinateSign>0));
+            const float ccwU=positive?1.f:0.f,cwU=1-ccwU;
+            const float u0=(portal || nextArm)?cwU:ccwU;
+            const float u1=nextArm?cwU:ccwU;
+            const float v0=portal?along(station.position):along(patch.boundary[j]);
+            float v1=portal?v0:along(patch.boundary[k]);
+            if (!portal && std::abs(v1-v0)<.0001f)
+                v1=v0+glm::distance(rim[j],rim[k])/road.textureRepeat;
+            const auto add=[&](glm::vec3 position,glm::vec3 normal,float u,float v) {
+                VansPcgSplineSurfaceVertex vertex;
+                vertex.position=position;vertex.normal=normal;vertex.uv={u,v};
+                const auto right=station.right*road.coordinateSign;
+                vertex.tangent=glm::vec4(glm::normalize(right-normal*glm::dot(right,normal)),1);
+                mesh.vertices.push_back(vertex);
+            };
+            const auto base=static_cast<std::uint32_t>(mesh.vertices.size());
+            const float centerU=station.leftWidth/(station.leftWidth+station.rightWidth);
+            add(center,centerNormal,.5f+road.coordinateSign*(centerU-.5f),along(patch.center));
+            add(rim[k],normals[k],u1,v1);
+            add(rim[j],normals[j],u0,v0);
+            mesh.indices.insert(mesh.indices.end(),{base,base+1,base+2});
+        }
+    }
+}
+
+std::shared_ptr<VansPcgSplineSurface> BuildSurface(const Curve& curve,const std::vector<Curve>& curves)
 {
     auto mesh=std::make_shared<VansPcgSplineSurface>();
     const auto& spline=*curve.source;
@@ -194,7 +270,15 @@ std::shared_ptr<VansPcgSplineSurface> BuildSurface(const Curve& curve)
         }
     }
     for (std::uint32_t i=0;i+3<mesh->vertices.size();i+=2)
+    {
+        const auto row=i/2;
+        if (std::any_of(curve.cuts.begin(),curve.cuts.end(),[row](const auto& cut){
+            return row>=cut.first && row<cut.last;
+        })) continue;
         mesh->indices.insert(mesh->indices.end(),{i,i+1,i+2,i+1,i+3,i+2});
+    }
+    for (const auto* patch:curve.junctionSurfaces)
+        AppendJunctionSurface(*mesh,*patch,curves,spline.surfaceOffset);
     return mesh;
 }
 }
@@ -282,6 +366,45 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
     const auto tileCount=(output->resolution+VANS_SPLINE_TILE_SIZE-1)/VANS_SPLINE_TILE_SIZE;
     const float tileMeters=output->texelSize*VANS_SPLINE_TILE_SIZE;
     std::map<std::uint64_t,std::vector<Candidate>> index;
+    std::vector<const VansPcgEvaluatedSpline*> fusionRoads(curves.size(),nullptr);
+    std::vector<std::uint64_t> sourceSurfaceHashes;
+    for (std::size_t i=0;i<curves.size();++i)
+    {
+        sourceSurfaceHashes.push_back(curves[i].surfaceHash);
+        if (curves[i].source->kind==VansPcgSplineKind::Road && curves[i].source->junctionFusionEnabled)
+            fusionRoads[i]=&curves[i].evaluated;
+    }
+    const auto junctions=BuildPcgRoadJunctions(fusionRoads,asset.curveTolerance,&output->warnings);
+    std::vector<std::vector<JunctionField>> roadFields(curves.size());
+    for (const auto& patch:junctions)
+    {
+        auto shapeHash=ComputeMemoryFnv1a64(&patch.center,sizeof(patch.center));
+        shapeHash=ContinueMemoryFnv1a64(shapeHash,patch.boundary.data(),patch.boundary.size()*sizeof(glm::vec3));
+        auto presentation=patch.cuts.front().road;
+        std::size_t terrainOwner=presentation;
+        bool exclude=false;
+        for (const auto cut:patch.cuts)
+        {
+            auto& curve=curves[cut.road];
+            curve.cuts.push_back(cut);
+            curve.surfaceHash=ContinueUint64LittleEndianFnv1a64(curve.surfaceHash,cut.first);
+            curve.surfaceHash=ContinueUint64LittleEndianFnv1a64(curve.surfaceHash,cut.last);
+            terrainOwner=std::max(terrainOwner,cut.road);
+            exclude|=curve.source->excludeVegetation;
+            const auto& owner=*curves[presentation].source;
+            if (std::tie(curve.source->decalSortPriority,curve.source->id)>std::tie(owner.decalSortPriority,owner.id))
+                presentation=cut.road;
+        }
+        curves[presentation].junctionSurfaces.push_back(&patch);
+        curves[presentation].surfaceHash=ContinueUint64LittleEndianFnv1a64(curves[presentation].surfaceHash,shapeHash);
+        for (const auto& entry:patch.entrances)
+        {
+            auto& hash=curves[presentation].surfaceHash;
+            hash=ContinueUint64LittleEndianFnv1a64(hash,sourceSurfaceHashes[entry.road]);
+            hash=ContinueUint64LittleEndianFnv1a64(hash,entry.row);
+        }
+        roadFields[terrainOwner].push_back({&patch,shapeHash,exclude});
+    }
     for (std::size_t ci=0;ci<curves.size();++ci)
     {
         const auto& curve=curves[ci];
@@ -290,7 +413,7 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
             const auto found=previous?previous->surfaces.find(curve.source->id):output->surfaces.end();
             output->surfaces.emplace(curve.source->id,
                 previous && found!=previous->surfaces.end() && found->second->fingerprint==curve.surfaceHash?
-                    found->second:BuildSurface(curve));
+                    found->second:BuildSurface(curve,curves));
             continue;
         }
         std::map<std::uint64_t,std::vector<std::size_t>> segments;
@@ -310,13 +433,37 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
             for (int z=minTile.y;z<=maxTile.y;++z) for (int x=minTile.x;x<=maxTile.x;++x)
                 segments[VansPcgSplineFieldSnapshot::TileKey(x,z)].push_back(si);
         }
-        for (auto& [key,list]:segments) index[key].push_back({ci,std::move(list)});
+        std::map<std::uint64_t,std::vector<JunctionField>> junctionTiles;
+        for (const auto field:roadFields[ci])
+        {
+            const auto tile=[&](glm::vec2 p) {
+                return glm::clamp(glm::ivec2(glm::floor((p+size*.5f)/tileMeters)),glm::ivec2(0),glm::ivec2(tileCount-1));
+            };
+            const auto lo=tile(field.shape->minimum-2*output->texelSize),hi=tile(field.shape->maximum+2*output->texelSize);
+            for (int z=lo.y;z<=hi.y;++z) for (int x=lo.x;x<=hi.x;++x)
+            {
+                const auto key=VansPcgSplineFieldSnapshot::TileKey(x,z);
+                segments.try_emplace(key);
+                junctionTiles[key].push_back(field);
+            }
+        }
+        for (auto& [key,list]:segments)
+        {
+            Candidate candidate{ci,std::move(list),{}};
+            const auto it=junctionTiles.find(key);
+            if (it!=junctionTiles.end()) candidate.junctions=std::move(it->second);
+            index[key].push_back(std::move(candidate));
+        }
         if (curve.source->kind==VansPcgSplineKind::Road)
         {
             const auto found=previous?previous->surfaces.find(curve.source->id):output->surfaces.end();
             if (previous && found!=previous->surfaces.end() && found->second->fingerprint==curve.surfaceHash)
                 output->surfaces.emplace(curve.source->id,found->second);
-            else output->surfaces.emplace(curve.source->id,BuildSurface(curve));
+            else
+            {
+                auto surface=BuildSurface(curve,curves);
+                if (!surface->indices.empty()) output->surfaces.emplace(curve.source->id,std::move(surface));
+            }
         }
     }
     if (index.size()>VANS_SPLINE_MAX_ATLAS_PAGES) {error="Spline field resident tile budget exceeded (2048).";return {};}
@@ -366,6 +513,12 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
             fingerprint=ContinueUint64LittleEndianFnv1a64(fingerprint,curves[c.curve].hash);
             terrainShapeFingerprint=ContinueUint64LittleEndianFnv1a64(
                 terrainShapeFingerprint,curves[c.curve].terrainShapeHash);
+            for (const auto& patch:c.junctions)
+            {
+                fingerprint=ContinueUint64LittleEndianFnv1a64(fingerprint,patch.hash);
+                fingerprint=ContinueUint64LittleEndianFnv1a64(fingerprint,patch.excludeVegetation);
+                terrainShapeFingerprint=ContinueUint64LittleEndianFnv1a64(terrainShapeFingerprint,patch.hash);
+            }
         }
         if (overrideFingerprint != 0)
         {
@@ -397,6 +550,17 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
                 for (std::size_t ci=0;ci<candidates.size();++ci)
                 {
                     const auto& candidate=candidates[ci];const auto& curve=curves[candidate.curve];
+                    float junctionHeight=0;
+                    const auto patch=std::find_if(candidate.junctions.begin(),candidate.junctions.end(),[&](const auto& field){
+                        return field.shape->HeightAt(world,junctionHeight);
+                    });
+                    if (patch!=candidate.junctions.end())
+                    {
+                        tile->heights[pixel].x=junctionHeight;
+                        tile->coverage[pixel].x=tile->coverage[pixel].w=1;
+                        if (patch->excludeVegetation) tile->vegetationExclusion[pixel]=1;
+                        continue;
+                    }
                     const auto c=EvaluateAt(curve,candidate,world);
                     if (!c.valid) continue;
                     if (curve.source->excludeVegetation)
@@ -478,7 +642,14 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
             const glm::vec2 world((float(x)+.5f)/terrain->width*size-size*.5f,(float(z)+.5f)/terrain->height*size-size*.5f);
             float h=VansTerrainHeightEncoding::DecodeWorld(
                 terrain->heights[pixel], terrain->settings.maxHeight, terrain->settings.heightOffset);
-            for (const auto& candidate:candidates) h=DeformHeight(h,curves[candidate.curve],EvaluateAt(curves[candidate.curve],candidate,world));
+            for (const auto& candidate:candidates)
+            {
+                float height=0;
+                if (std::any_of(candidate.junctions.begin(),candidate.junctions.end(),[&](const auto& field){
+                    return field.shape->HeightAt(world,height);
+                })) h=height;
+                else h=DeformHeight(h,curves[candidate.curve],EvaluateAt(curves[candidate.curve],candidate,world));
+            }
             const float normalized=(h-terrain->settings.heightOffset)/terrain->settings.maxHeight;
             if (normalized<0 || normalized>1) {error="Spline deformation lies outside terrain's encodable height range.";return {};}
             effective->heights[pixel]=VansTerrainHeightEncoding::EncodeNormalized(normalized);

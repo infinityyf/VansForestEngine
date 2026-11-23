@@ -1,4 +1,5 @@
 #include "VansGameplayAssetStorage.h"
+#include "VansGameplayAssetCompiler.h"
 
 #include "../GameplayActionCore/VansGAFExtensionRegistry.h"
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
@@ -207,21 +208,6 @@ void ValidateValueDeclarations(
 	}
 }
 
-bool BuildExtensionRegistries(
-	const VansGAFProjectConfiguration* configuration,
-	VansGAFTypeRegistry& types,
-	VansGAFSchemaRegistry& schemas,
-	std::string& error)
-{
-	if (!VansRegisterDefaultEngineGAFTypes(types, error) ||
-		(configuration && !configuration->RegisterConfiguredTypes(types, error)) ||
-		!types.Seal(error)) return false;
-	schemas.BindTypes(types);
-	return VansRegisterDefaultEngineGAFSchemas(schemas, error) &&
-		(!configuration || configuration->RegisterConfiguredSchemas(schemas, error)) &&
-		schemas.Seal(error);
-}
-
 std::string CookPolicyFingerprint(const VansGAFProjectConfiguration& configuration)
 {
 	std::string result = "|gaf-cook-policy|deterministic=" +
@@ -356,6 +342,21 @@ bool ReadLittleEndian(const std::string& bytes, std::size_t& offset, T& value)
 }
 }
 
+bool VansGameplayAssetStorage::BuildExtensionRegistries(
+	const VansGAFProjectConfiguration* configuration,
+	VansGAFTypeRegistry& types,
+	VansGAFSchemaRegistry& schemas,
+	std::string& error)
+{
+	if (!VansRegisterDefaultEngineGAFTypes(types, error) ||
+		(configuration && !configuration->RegisterConfiguredTypes(types, error)) ||
+		!types.Seal(error)) return false;
+	schemas.BindTypes(types);
+	return VansRegisterDefaultEngineGAFSchemas(schemas, error) &&
+		(!configuration || configuration->RegisterConfiguredSchemas(schemas, error)) &&
+		schemas.Seal(error);
+}
+
 bool VansGameplayAssetStorage::LoadSource(
 	const std::filesystem::path& path,
 	VansSerializedValue& root,
@@ -441,13 +442,12 @@ void VansGameplayAssetStorage::AppendExtensionDiagnostics(
 		schemas, diagnostics);
 }
 
-bool VansGameplayAssetStorage::SaveSourceAtomic(
-	const std::filesystem::path& path,
+bool VansGameplayAssetStorage::ValidateSource(
+	VansAssetType type,
 	const VansSerializedValue& root,
 	std::string& error,
 	const VansGAFProjectConfiguration* configuration)
 {
-	const VansAssetType type = VansAssetDatabase::Classify(path);
 	const VansGameplayAssetSchemaRegistry& schemas = VansGameplayAssetSchemaRegistry::BuiltIns();
 	if (!schemas.Resolve(type))
 	{
@@ -463,6 +463,7 @@ bool VansGameplayAssetStorage::SaveSourceAtomic(
 		return false;
 	}
 	AppendExtensionDiagnostics(type, root, extensionSchemas, diagnostics);
+	VansGameplayAssetCompiler::AppendAuthoringDiagnostics(type, root, diagnostics);
 	if (configuration)
 	{
 		AppendProjectDiagnostics(type, root, *configuration, diagnostics);
@@ -486,8 +487,16 @@ bool VansGameplayAssetStorage::SaveSourceAtomic(
 			}
 		return false;
 	}
-	return VansJsonFileStorage::WriteAtomic(path,
-		EncodeSerializedValueJson<VansJsonFileStorage::OrderedJson>(root), error);
+	return true;
+}
+
+bool VansGameplayAssetStorage::SaveSourceAtomic(
+	const std::filesystem::path& path, const VansSerializedValue& root, std::string& error,
+	const VansGAFProjectConfiguration* configuration)
+{
+	return ValidateSource(VansAssetDatabase::Classify(path), root, error, configuration) &&
+		VansJsonFileStorage::WriteAtomic(path,
+			EncodeSerializedValueJson<VansJsonFileStorage::OrderedJson>(root), error);
 }
 
 VansGameplayCookResult VansGameplayAssetStorage::Cook(

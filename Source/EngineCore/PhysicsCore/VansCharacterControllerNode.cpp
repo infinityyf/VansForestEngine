@@ -12,6 +12,7 @@
 #include "../RuntimeCore/VansThreadContract.h"
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include "../Util/VansLog.h"
+#include "../Util/VansProfiler.h"
 #include <../../GLM/gtc/matrix_transform.hpp>
 #include <../../GLM/gtx/quaternion.hpp>
 #include <algorithm>
@@ -273,7 +274,7 @@ namespace VansEngine
             {
                 DiscardPendingMove();
                 // 读取骨骼原点，而不是形状中心，保持胶囊/角色 Transform 的相对位置。
-                SetPosition(boneWorldPos + m_Properties.m_PositionOffset);
+                SetPositionLocked(boneWorldPos + m_Properties.m_PositionOffset);
                 SyncTransformFromController();
                 return {};
             }
@@ -511,6 +512,12 @@ namespace VansEngine
 
     void VansCharacterControllerNode::SetPosition(const glm::vec3& pos)
     {
+        std::lock_guard lock(VansPhysicsSystem::GetInstance().GetSimulationMutex());
+        SetPositionLocked(pos);
+    }
+
+    void VansCharacterControllerNode::SetPositionLocked(const glm::vec3& pos)
+    {
         if (!m_Native->controller) return;
         m_Native->groundState.valid=false;
         m_Native->movementBase={};
@@ -594,6 +601,12 @@ namespace VansEngine
 
     bool VansCharacterControllerNode::CanResizeCapsule(float cylinderHeight) const
     {
+        std::lock_guard lock(VansPhysicsSystem::GetInstance().GetSimulationMutex());
+        return CanResizeCapsuleLocked(cylinderHeight);
+    }
+
+    bool VansCharacterControllerNode::CanResizeCapsuleLocked(float cylinderHeight) const
+    {
         if (!m_Native->controller || !std::isfinite(cylinderHeight) || cylinderHeight <= 0.0f)
             return false;
         const float oldHeight = m_Properties.m_Height;
@@ -631,7 +644,8 @@ namespace VansEngine
 
     bool VansCharacterControllerNode::ResizeCapsule(float cylinderHeight,std::optional<bool> crouched)
     {
-        if (!CanResizeCapsule(cylinderHeight)) return false;
+        std::lock_guard lock(VansPhysicsSystem::GetInstance().GetSimulationMutex());
+        if (!CanResizeCapsuleLocked(cylinderHeight)) return false;
         const float oldHeight=m_Properties.m_Height;
         if (std::abs(cylinderHeight-oldHeight)<=1.e-5f) {
             if (crouched) m_Native->crouched=*crouched;
@@ -650,6 +664,27 @@ namespace VansEngine
     bool VansCharacterControllerNode::IsCrouched() const
     {
         return m_Native->crouched;
+    }
+
+    glm::vec3 VansCharacterControllerNode::CaptureCapsuleCenter() const
+    {
+        std::lock_guard lock(VansPhysicsSystem::GetInstance().GetSimulationMutex());
+        return GetPosition();
+    }
+
+    VansCharacterCapsuleState VansCharacterControllerNode::CaptureCapsuleState() const
+    {
+        std::lock_guard lock(VansPhysicsSystem::GetInstance().GetSimulationMutex());
+        return {
+            GetPosition(),
+            m_Properties.m_UpDirection,
+            m_Properties.m_Radius,
+            m_Properties.m_Radius + 0.5f * m_Properties.m_Height,
+            m_Properties.m_SlopeLimit,
+            m_Properties.m_LayerName,
+            m_TransformID,
+            IsCrouched()
+        };
     }
 
     glm::vec3 VansCharacterControllerNode::GetPosition() const
@@ -777,12 +812,19 @@ namespace VansEngine
 
     void VansCharacterControllerNode::SyncControllerFromTransform()
     {
+        VANS_PROFILE_SCOPE("Physics::SyncCCTFromTransform", Vans::ProfileCategory::Physics);
+        std::unique_lock lock(VansPhysicsSystem::GetInstance().GetSimulationMutex(), std::defer_lock);
+        {
+            VANS_PROFILE_WAIT("Physics::WaitSimulationLock.SyncCCTFromTransform");
+            lock.lock();
+        }
+        VANS_PROFILE_SCOPE("Physics::SyncCCTFromTransformLocked", Vans::ProfileCategory::Physics);
         if (!m_Native->controller || m_TransformID == UINT32_MAX) return;
 
         const Vans::VansTransform& t =
             Vans::VansTransformStore::Read(m_TransformID);
         glm::vec3 capsuleCenter = t.m_Position + m_Properties.m_PositionOffset;
-        SetPosition(capsuleCenter);
+        SetPositionLocked(capsuleCenter);
     }
 
 	void VansCharacterControllerNode::DiscardPendingMove()
@@ -822,6 +864,7 @@ namespace VansEngine
     void VansCharacterControllerNode::SetCollisionEnabled(bool enabled)
     {
         VANS_ASSERT_MAIN_THREAD();
+        std::lock_guard lock(VansPhysicsSystem::GetInstance().GetSimulationMutex());
         if (m_CollisionEnabled == enabled || !m_Native->controller)
             return;
         m_CollisionEnabled = enabled;

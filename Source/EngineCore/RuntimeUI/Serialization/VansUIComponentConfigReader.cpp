@@ -68,7 +68,10 @@ namespace VansRuntime
             for (const Vans::VansSerializedValue& propertyValue : properties->arrayItems)
             {
                 if (propertyValue.kind != Vans::VansSerializedValue::Kind::Object)
+                {
+                    diagnostics.push_back("UI component public property entry must be an object.");
                     continue;
+                }
 
                 VansUIComponentPropertyConfig property;
                 property.name = Vans::ReadSerializedStringField(propertyValue, "name");
@@ -77,10 +80,12 @@ namespace VansRuntime
                 if (const Vans::VansSerializedValue* defaultValue = Vans::FindObjectField(propertyValue, "default"))
                     property.defaultValue = ReadVariant(*defaultValue);
 
-                if (!property.name.empty())
-                    config.publicProperties.push_back(std::move(property));
+                config.publicProperties.push_back(std::move(property));
             }
         }
+
+        else if (Vans::FindObjectField(root, "publicProperties"))
+            diagnostics.push_back("UI component publicProperties must be an array.");
 
         if (const Vans::VansSerializedValue* events = Vans::FindObjectField(root, "events");
             events && events->kind == Vans::VansSerializedValue::Kind::Array)
@@ -88,7 +93,10 @@ namespace VansRuntime
             for (const Vans::VansSerializedValue& eventValue : events->arrayItems)
             {
                 if (eventValue.kind != Vans::VansSerializedValue::Kind::Object)
+                {
+                    diagnostics.push_back("UI component event entry must be an object.");
                     continue;
+                }
 
                 VansUIComponentEventConfig event;
                 event.source = Vans::ReadSerializedStringField(eventValue, "source");
@@ -97,16 +105,19 @@ namespace VansRuntime
                     event.name = Vans::ReadSerializedStringField(eventValue, "event");
                 event.action = Vans::ReadSerializedStringField(eventValue, "action");
                 event.actionParam = Vans::ReadSerializedStringField(eventValue, "actionParam");
-                if (const Vans::VansSerializedValue* params = Vans::FindObjectField(eventValue, "params");
-                    params && params->kind == Vans::VansSerializedValue::Kind::Object)
+                if (const auto* params = Vans::FindObjectField(eventValue, "params"))
                 {
-                    for (const auto& [name, paramValue] : params->objectFields)
-                        event.params.emplace(name, ReadVariant(paramValue));
+                    if (params->kind != Vans::VansSerializedValue::Kind::Object)
+                        diagnostics.push_back("UI component event params must be an object.");
+                    else
+                        event.params = std::get<VansUIVariantMap>(ReadVariant(*params).value);
                 }
-                if (!event.name.empty())
-                    config.events.push_back(std::move(event));
+                config.events.push_back(std::move(event));
             }
         }
+
+        else if (Vans::FindObjectField(root, "events"))
+            diagnostics.push_back("UI component events must be an array.");
 
         if (const Vans::VansSerializedValue* states = Vans::FindObjectField(root, "states");
             states && states->kind == Vans::VansSerializedValue::Kind::Array)
@@ -114,13 +125,15 @@ namespace VansRuntime
             for (const Vans::VansSerializedValue& stateValue : states->arrayItems)
             {
                 if (stateValue.kind != Vans::VansSerializedValue::Kind::Object)
+                {
+                    diagnostics.push_back("UI component state entry must be an object.");
                     continue;
+                }
 
                 VansUIComponentStateConfig state;
                 state.name = Vans::ReadSerializedStringField(stateValue, "name");
                 state.isDefault = Vans::ReadSerializedBoolField(stateValue, "default", false);
-                if (!state.name.empty())
-                    config.states.push_back(std::move(state));
+                config.states.push_back(std::move(state));
             }
         }
 

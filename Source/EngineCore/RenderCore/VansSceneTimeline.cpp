@@ -222,8 +222,11 @@ bool VansGraphics::VansScene::PlayTimelinePreview(const std::string& id)
 bool VansGraphics::VansScene::PauseTimelinePreview(const std::string& id)
 { return m_TimelineRuntime && m_TimelineRuntime->PausePreview(id); }
 bool VansGraphics::VansScene::ConfigureTimelinePreviewPlayback(
-	const std::string& id, double rate, int direction, bool loop)
-{ return m_TimelineRuntime && m_TimelineRuntime->ConfigurePreview(id, rate, direction, loop); }
+	const std::string& id, double rate, int direction, bool loop, bool safeEvents, bool includeSubTimelines)
+{
+	return m_TimelineRuntime && m_TimelineRuntime->ConfigurePreview(
+		id, rate, direction, loop, safeEvents, includeSubTimelines);
+}
 bool VansGraphics::VansScene::SeekTimelinePreview(const std::string& id, std::int64_t tick, bool safeEdges)
 {
 	return m_TimelineRuntime && m_TimelineRuntime->SeekPreview(id, tick,

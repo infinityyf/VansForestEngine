@@ -11,7 +11,9 @@
 #include "../../AnimationCore/VansAnimationClipLoader.h"
 #include "../../AnimationCore/VansSkinnedMeshLoader.h"
 #include "../../AssetCore/VansAssetMeta.h"
-#include "../../ProjectSystem/VansProjectManager.h"
+#include "../../AssetCore/VansAssetObjectRepository.h"
+#include "../../ProjectSystem/VansProjectSettings.h"
+#include "../../SceneCore/VansSceneProjectContext.h"
 #include "../../PhysicsCore/VansCharacterControllerNode.h"
 #include "../../PhysicsCore/VansRagdollSystem.h"
 #include "../../ScriptCore/VansScriptContext.h"
@@ -42,24 +44,9 @@ namespace VansGraphics
 			return count;
 		}
 
-		void ApplyRetargetProfile(
-			const VansRetargetProfileAsset& profile,
-			VansRetargetRuntimeDesc& desc,
-			const std::string& profileGuid)
-		{
-			desc.profileAssetGuid = profileGuid;
-			desc.translationScaleMode = profile.translationScaleMode;
-			desc.translationScale = profile.explicitTranslationScale;
-			desc.rootAlignment = profile.rootAlignment;
-			desc.targetModelSpaceAlignment = profile.targetModelSpaceAlignment;
-			desc.limbChains = profile.limbChains;
-			desc.controlBones = profile.controlBones;
-			desc.boneMappings = profile.boneMappings;
-			desc.outputModelRotation = profile.outputModelRotation;
-		}
-
 		template <typename T>
 		std::shared_ptr<const T> ResolveConfigAssetObject(
+			const Vans::VansAssetObjectRepository& repository,
 			const std::string& guidText,
 			Vans::VansAssetType expectedType,
 			const std::string& label,
@@ -72,8 +59,6 @@ namespace VansGraphics
 				return nullptr;
 			}
 			Vans::VansAssetObjectSnapshotInfo info;
-			const Vans::VansAssetObjectRepository& repository =
-				Vans::VansProjectManager::Get().GetAssetObjectRepository();
 			if (!repository.FindInfo(guid, info) || info.assetType != expectedType)
 			{
 				error = label + " is not loaded in the object repository: " + guidText;
@@ -86,6 +71,7 @@ namespace VansGraphics
 		}
 
 		bool ResolveAnimationAssetPath(
+			const Vans::VansSceneProjectContext& project,
 			const std::string& guidText,
 			Vans::VansAssetType expectedType,
 			const std::string& label,
@@ -101,7 +87,7 @@ namespace VansGraphics
 				error = label + " has an invalid asset GUID '" + guidText + "'";
 				return false;
 			}
-			const auto record = Vans::VansProjectManager::Get().FindAssetRecord(guid);
+			const auto record = project.findAssetRecord(guid);
 			if (!record)
 			{
 				error = label + " cannot resolve asset GUID '" + guidText + "' (hint: '" + pathHint + "')";
@@ -118,13 +104,8 @@ namespace VansGraphics
 				return false;
 			}
 			outPath = !record->artifactPath.empty() ? record->artifactPath : record->sourcePath;
-			if (outPath.is_relative() && Vans::VansProjectManager::Get().IsProjectLoaded())
-			{
-				const std::filesystem::path projectRelative =
-					std::filesystem::path(Vans::VansProjectManager::Get().GetProjectRootPath()) / outPath;
-				if (std::filesystem::exists(projectRelative))
-					outPath = projectRelative.lexically_normal();
-			}
+			if (!outPath.empty() && outPath.is_relative())
+				outPath = (std::filesystem::path(project.root) / outPath).lexically_normal();
 			if (outPath.empty() || !std::filesystem::exists(outPath))
 			{
 				error = label + " GUID '" + guidText + "' has no readable runtime asset (hint: '" + pathHint + "')";
@@ -135,13 +116,14 @@ namespace VansGraphics
 		}
 
 		bool LoadSkeletonFromModel(
+			const Vans::VansAssetObjectRepository& repository,
 			const std::string& modelGuid,
 			const std::string& fullModelPath,
 			Skeleton& outSkeleton)
 		{
 			std::string error;
 			const auto meta = ResolveConfigAssetObject<Vans::VansAssetMeta>(
-				modelGuid, Vans::VansAssetType::Model, "Skeleton Model", error);
+				repository, modelGuid, Vans::VansAssetType::Model, "Skeleton Model", error);
 			if (!meta)
 			{
 				VANS_LOG_WARN("[Retarget] failed to resolve source Skeleton metadata: "
@@ -159,6 +141,7 @@ namespace VansGraphics
 		}
 
 		std::unique_ptr<VansAnimationController> LoadAnimatorController(
+			const Vans::VansSceneProjectContext& project,
 			const std::string& animatorGuid,
 			const Skeleton& skeleton,
 			const MotionMatchingSettings* motionMatchingSettings,
@@ -169,6 +152,7 @@ namespace VansGraphics
 		{
 			std::string animatorError;
 			const auto assetData = ResolveConfigAssetObject<AnimatorAssetData>(
+				project.repository,
 				animatorGuid,
 				Vans::VansAssetType::AnimatorController,
 				"Animator",
@@ -186,29 +170,28 @@ namespace VansGraphics
 			options.enableRootMotion = enableRootMotion;
 			options.extractGraphRootMotion = extractGraphRootMotion;
 			options.normalizeRootPose = normalizeRootPose;
-			options.rigResolver = [](const std::string& guid, std::string& error)
+			options.rigResolver = [&repository = project.repository](const std::string& guid, std::string& error)
 			{
-				return ResolveConfigAssetObject<VansAnimationRigAsset>(guid,
+				return ResolveConfigAssetObject<VansAnimationRigAsset>(repository, guid,
 					Vans::VansAssetType::AnimationRig, "Animation Rig", error);
 			};
-			options.queryProfileResolver = [](const std::string& profile, std::uint32_t& mask, std::string& error)
+			options.queryProfileResolver = [&settings = project.settings](const std::string& profile, std::uint32_t& mask, std::string& error)
 			{
-				return Vans::VansProjectManager::Get().GetProjectSettings()
-					.ResolvePhysicsQueryProfile(profile, mask, error);
+				return settings.ResolvePhysicsQueryProfile(profile, mask, error);
 			};
 			auto controller = VansAnimatorRuntimeCompiler::Compile(
 				*assetData,
 				skeleton,
-				[](const AnimatorClipRef& ref,
+				[&repository = project.repository](const AnimatorClipRef& ref,
 					std::shared_ptr<const VansAnimationClipAsset>& clip,
 					std::string& error)
 				{
-					clip = ResolveConfigAssetObject<VansAnimationClipAsset>(ref.assetGuid,
+					clip = ResolveConfigAssetObject<VansAnimationClipAsset>(repository, ref.assetGuid,
 						Vans::VansAssetType::AnimationClip,
 						"Animation Clip '" + ref.name + "'", error);
 					return clip != nullptr;
 				},
-				[](const VansAnimationLayerDefinition& layer,
+				[&repository = project.repository](const VansAnimationLayerDefinition& layer,
 					std::shared_ptr<const VansBoneMaskAsset>& mask, std::string& error)
 				{
 					if (layer.maskGuid.empty() && layer.maskPathHint.empty())
@@ -216,7 +199,7 @@ namespace VansGraphics
 						mask.reset();
 						return true;
 					}
-					mask = ResolveConfigAssetObject<VansBoneMaskAsset>(layer.maskGuid,
+					mask = ResolveConfigAssetObject<VansBoneMaskAsset>(repository, layer.maskGuid,
 						Vans::VansAssetType::BoneMask,
 						"Bone Mask for Layer '" + layer.name + "'", error);
 					return mask != nullptr;
@@ -277,7 +260,7 @@ namespace VansGraphics
 		const Vans::VansSceneAnimationComponentConfig& animConfig,
 		const std::string& objectName,
         const std::string& entityGuid,
-		const std::string& projectRoot)
+		const Vans::VansSceneProjectContext& project)
 	{
 		VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
 		VkDevice device = vkDevice->GetLogicDevice();
@@ -347,6 +330,7 @@ namespace VansGraphics
 		{
 			std::string resolveError;
 			const auto assetData = ResolveConfigAssetObject<AnimatorAssetData>(
+				project.repository,
 				animatorGuid,
 				Vans::VansAssetType::AnimatorController,
 				"Animator",
@@ -367,29 +351,28 @@ namespace VansGraphics
 			options.extractGraphRootMotion = animConfig.extractGraphRootMotion;
 			options.normalizeRootPose = animConfig.normalizeRootPose;
 			options.animationRigGuidOverride = animConfig.rigGuid;
-			options.rigResolver = [](const std::string& guid, std::string& error)
+			options.rigResolver = [&repository = project.repository](const std::string& guid, std::string& error)
 			{
-				return ResolveConfigAssetObject<VansAnimationRigAsset>(guid,
+				return ResolveConfigAssetObject<VansAnimationRigAsset>(repository, guid,
 					Vans::VansAssetType::AnimationRig, "Animation Rig", error);
 			};
-			options.queryProfileResolver = [](const std::string& profile, std::uint32_t& mask, std::string& error)
+			options.queryProfileResolver = [&settings = project.settings](const std::string& profile, std::uint32_t& mask, std::string& error)
 			{
-				return Vans::VansProjectManager::Get().GetProjectSettings()
-					.ResolvePhysicsQueryProfile(profile, mask, error);
+				return settings.ResolvePhysicsQueryProfile(profile, mask, error);
 			};
 			auto compiledController = VansAnimatorRuntimeCompiler::Compile(
 				*assetData,
 				meshAsset->m_AnimImportResult.skeleton,
-				[](const AnimatorClipRef& ref,
+				[&repository = project.repository](const AnimatorClipRef& ref,
 					std::shared_ptr<const VansAnimationClipAsset>& clip,
 					std::string& error)
 				{
-					clip = ResolveConfigAssetObject<VansAnimationClipAsset>(ref.assetGuid,
+					clip = ResolveConfigAssetObject<VansAnimationClipAsset>(repository, ref.assetGuid,
 						Vans::VansAssetType::AnimationClip,
 						"Animation Clip '" + ref.name + "'", error);
 					return clip != nullptr;
 				},
-				[](const VansAnimationLayerDefinition& layer,
+				[&repository = project.repository](const VansAnimationLayerDefinition& layer,
 					std::shared_ptr<const VansBoneMaskAsset>& mask, std::string& error)
 				{
 					if (layer.maskGuid.empty() && layer.maskPathHint.empty())
@@ -397,7 +380,7 @@ namespace VansGraphics
 						mask.reset();
 						return true;
 					}
-					mask = ResolveConfigAssetObject<VansBoneMaskAsset>(layer.maskGuid,
+					mask = ResolveConfigAssetObject<VansBoneMaskAsset>(repository, layer.maskGuid,
 						Vans::VansAssetType::BoneMask,
 						"Bone Mask for Layer '" + layer.name + "'", error);
 					return mask != nullptr;
@@ -423,7 +406,7 @@ namespace VansGraphics
 				bool usedExternClips = false;
 				if (!externClips.empty())
 				{
-					const std::string fullExternPath = projectRoot + externClips;
+					const std::string fullExternPath = project.root + externClips;
 					std::vector<VansAnimationClip> extClips;
 					if (VansAnimationClipLoader::ExtractClipsFromFBX(
 						fullExternPath,
@@ -609,6 +592,7 @@ namespace VansGraphics
 			std::filesystem::path sourceModelPath;
 			std::string resolveError;
 			if (!ResolveAnimationAssetPath(
+				project,
 				retargetConfig.sourceModelGuid,
 				Vans::VansAssetType::Model,
 				"Retarget Source Model",
@@ -623,7 +607,7 @@ namespace VansGraphics
 
 			Skeleton sourceSkeleton;
 			if (!LoadSkeletonFromModel(
-				retargetConfig.sourceModelGuid, fullSourceModelPath, sourceSkeleton))
+				project.repository, retargetConfig.sourceModelGuid, fullSourceModelPath, sourceSkeleton))
 			{
 				VANS_LOG_WARN("[Retarget] '" << objectName << "' failed to load source skeleton: "
 					<< fullSourceModelPath);
@@ -634,7 +618,7 @@ namespace VansGraphics
 				animConfig.motionMatching ? &(*animConfig.motionMatching) : nullptr;
 			std::unique_ptr<VansAnimationController> sourceController =
 				LoadAnimatorController(
-					retargetConfig.sourceAnimatorGuid,
+					project, retargetConfig.sourceAnimatorGuid,
 					sourceSkeleton,
 					mmSettings,
 					enableRootMotion,
@@ -654,6 +638,7 @@ namespace VansGraphics
 			retargetDesc.debugDraw = retargetConfig.debugDraw;
 			std::string retargetProfileError;
 			const auto retargetProfile = ResolveConfigAssetObject<VansRetargetProfileAsset>(
+				project.repository,
 				retargetConfig.profileGuid,
 				Vans::VansAssetType::RetargetProfile,
 				"Retarget Profile",
@@ -664,7 +649,8 @@ namespace VansGraphics
 					<< retargetProfileError);
 				return failRetarget();
 			}
-			ApplyRetargetProfile(*retargetProfile, retargetDesc, retargetConfig.profileGuid);
+			retargetDesc.profileAssetGuid = retargetConfig.profileGuid;
+			retargetDesc.ApplyProfile(*retargetProfile);
 			std::string retargetBuildError;
 			if (!animNode->ConfigureRetargetSource(
 				sourceSkeleton,
@@ -771,7 +757,7 @@ namespace VansGraphics
 		VansScriptObject* obj,
 		VansAnimationNode* animNode,
 		const Vans::VansSceneRagdollComponentConfig& ragdollConfig,
-		const std::string& projectRoot)
+		const Vans::VansAssetObjectRepository& repository)
 	{
 		if (obj == nullptr || animNode == nullptr)
 			return false;
@@ -784,8 +770,7 @@ namespace VansGraphics
 		}
 
 		std::string error;
-		const auto profile = ResolveConfigAssetObject<VansEngine::RagdollProfile>(
-			profileGuid,
+		const auto profile = ResolveConfigAssetObject<VansEngine::RagdollProfile>(repository, profileGuid,
 			Vans::VansAssetType::RagdollProfile,
 			"Ragdoll Profile",
 			error);
@@ -848,7 +833,7 @@ namespace VansGraphics
 	VansSceneAnimationBuildResult VansSceneAnimationComponentBuilder::BuildAnimations(
 		VansScene& scene,
 		const std::vector<PendingAnimationComponent>& pendingAnimations,
-		const std::string& projectRoot)
+		const Vans::VansSceneProjectContext& project)
 	{
 		VansSceneAnimationBuildResult result;
 		for (const PendingAnimationComponent& pending : pendingAnimations)
@@ -865,7 +850,7 @@ namespace VansGraphics
 				*pending.animationConfig,
 				pending.objectName,
 				pending.obj ? pending.obj->m_EntityGuid : std::string{},
-				projectRoot);
+				project);
 			pending.component->m_AnimNode = animationNode;
 
 			if (!animationNode)
@@ -887,7 +872,7 @@ namespace VansGraphics
 					pending.obj,
 					animationNode,
 					*pending.animationConfig->ragdoll,
-					projectRoot))
+					project.repository))
 				{
 					result.error = "Ragdoll runtime could not be created for object '" +
 						pending.objectName + "'";

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 namespace Vans::EditorAPI { class IAnimationEditorAPI; class IAssetEditorAPI; }
 namespace ax { namespace NodeEditor { struct EditorContext; } }
@@ -78,6 +79,9 @@ namespace VansGraphics
 		std::string m_ActiveGraphId;
 		std::unique_ptr<AnimGraphEditState> m_EditState;
 		ax::NodeEditor::EditorContext* m_NodeEditorCtx = nullptr;
+		float m_NodeLayoutScale = 1.0f;
+		// NodeEditor 会把画布位置取整；缓存最近一次呈现位置，只回写用户移动的差量。
+		std::unordered_map<int, ImVec2> m_NodeCanvasPositions;
 		int m_ContextNodeId        = -1;
 		int m_ContextLinkId        = -1;
 		int m_CreateNewNodeFromPin = -1;
@@ -87,6 +91,14 @@ namespace VansGraphics
 		std::vector<NavigationFrame> m_NavigationStack;
 		void DrawMenuBar(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
 		void DrawLeftPanel();
+		enum class InspectorSection { None, Node, Document };
+		InspectorSection m_InspectorRequest = InspectorSection::None;
+		enum class DocumentSection { None, GraphSet, Layer, Slot, Composition };
+		DocumentSection m_DocumentFocus = DocumentSection::None;
+		void ActivateGraph(const std::string& graphId);
+		void DrawAnimatorOutline();
+		void DrawInspectorPanel();
+		void DrawAnimatorStructure();
 		void DrawLayersPanel();
 		void DrawSlotsPanel();
 		bool IsEditingTargetPostProcessGraph() const;
@@ -95,6 +107,7 @@ namespace VansGraphics
 		void DrawGraphCanvas();
 		void DrawStatusBar();
 		void DrawNavigationBar();
+		void FitGraphView(bool selectedOnly);
 		void DrawGraphEditorCanvas();
 		void DrawSubgraphPreviewCanvas();
 		void DrawStateMachineSubgraphPreview(Vans::EditorAPI::AnimationNodeDTO* node);
@@ -110,6 +123,7 @@ namespace VansGraphics
 		void ApplyNodePositions();
 		void ReadNodePositions();
 		bool CommitWorkingCopyToDocument();
+		bool HasDocumentConflict() const;
 		bool ReloadWorkingCopyFromDocument();
 		bool Undo();
 		bool Redo();

@@ -32,7 +32,7 @@ namespace VansGraphics
 			VkDevice& device,
 			const Vans::VansSceneRenderNodeConfigs& renderNodes,
 			std::string& error);
-		static bool BuildDeferredNode(VansScene& scene, VkDevice& device, std::string& error);
+		static bool BuildScreenPassNodes(VansScene& scene, VkDevice& device, std::string& error);
         static std::function<bool(std::string&)> PrepareMaterialOverride(
             VansScene& scene, const Vans::VansSceneRenderNodeConfig& before,
             const Vans::VansSceneRenderNodeConfig& after);

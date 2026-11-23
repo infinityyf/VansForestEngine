@@ -4,7 +4,12 @@
 #include "ModelLodDTOs.h"
 #include "../../AssetCore/Serialization/VansSerializedValue.h"
 
+#include <filesystem>
+#include <memory>
 #include <string>
+#include <vector>
+
+namespace Vans { struct VansPrefabAsset; struct VansSceneProjectIdentity; }
 
 namespace Vans::EditorAPI
 {
@@ -19,9 +24,10 @@ namespace Vans::EditorAPI
 		virtual LocalFogFieldPreviewSnapshot GetLocalFogFieldPreview(
 			const LocalFogFieldPreviewRequest& request) const = 0;
 		virtual ProjectAssetCreateResult CreateProjectAsset(const ProjectAssetCreateRequest& request) = 0;
-		virtual Vans::VansSerializedValue QueryPrefabAsset(const std::string& guid) const = 0;
-		virtual AssetRefreshResult RefreshProjectAsset(
-			const std::string& assetPath, bool importIfMissing) = 0;
+		virtual std::shared_ptr<const Vans::VansPrefabAsset> QueryPrefabAsset(const std::string& guid) const = 0;
+		virtual Vans::VansSceneProjectIdentity GetSceneProjectIdentity() const = 0;
+		virtual AssetRefreshResult RefreshProjectAssets(
+			const std::vector<std::filesystem::path>& assetPaths, bool importIfMissing) = 0;
 		virtual AssetRefreshResult ReimportStreamedTexture(const std::string& assetPath) = 0;
 		virtual AssetWorkingCopyPublishResult PublishAssetWorkingCopy(
 			const AssetWorkingCopyPublishRequest& request) = 0;

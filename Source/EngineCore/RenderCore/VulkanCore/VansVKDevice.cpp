@@ -25,14 +25,19 @@
 #include <cstring>
 
 #ifdef _WIN32
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
 #endif
 
 namespace VansGraphics
 {
-	VansVKDevice::VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider)
+	VansVKDevice::VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider,
+		VansPresentationMode presentationMode, bool requirePresentCompletion)
 	{
+		m_PresentationMode = presentationMode;
+		m_RequirePresentCompletion = requirePresentCompletion;
 		m_RenderWidth = resolution.width;
 		m_RenderHeight = resolution.height;
 		m_GraphicsAPI = GRAPHICS_API::VULKAN;
@@ -415,17 +420,6 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansVKDevice::WaitForQueue(VkQueue queue)
-	{
-		VkResult result = VansGraphics::vkQueueWaitIdle(queue);
-		if (VK_SUCCESS != result)
-		{
-			VANS_LOG_ERROR("Waiting for all operations submitted to queue failed.");
-			return false;
-		}
-		return true;
-	}
-
 	bool VansVKDevice::WaitForDevice()
 	{
 		VkResult result = VansGraphics::vkDeviceWaitIdle(m_VansVKLogicDevice);
@@ -694,24 +688,6 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansVKDevice::CreateVKEvent(VkEvent& eventHandle)
-	{
-		VkEventCreateInfo event_create_info =
-		{
-			VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
-			nullptr,
-			0
-		};
-
-		VkResult result = VansGraphics::vkCreateEvent(m_VansVKLogicDevice, &event_create_info, nullptr, &eventHandle);
-		if (VK_SUCCESS != result)
-		{
-			VANS_LOG_ERROR("Could not create an event.");
-			return false;
-		}
-		return true;
-	}
-
 	void VansVKDevice::DestroyVKFence(VkFence& fence)
 	{
 		if (fence == VK_NULL_HANDLE)
@@ -726,14 +702,6 @@ namespace VansGraphics
 			return;
 		VansGraphics::vkDestroySemaphore(m_VansVKLogicDevice, semaphore, nullptr);
 		semaphore = VK_NULL_HANDLE;
-	}
-
-	void VansVKDevice::DestroyVKEvent(VkEvent& eventHandle)
-	{
-		if (eventHandle == VK_NULL_HANDLE)
-			return;
-		VansGraphics::vkDestroyEvent(m_VansVKLogicDevice, eventHandle, nullptr);
-		eventHandle = VK_NULL_HANDLE;
 	}
 
 	bool VansVKDevice::PrepareVulkanLibrary()
@@ -845,6 +813,9 @@ namespace VansGraphics
 
 	bool VansVKDevice::CreateVulkanLogicDevice(std::vector<char const*>& desired_extensions)
 	{
+		m_PresentCompletionEnabled = false;
+		if (m_RequirePresentCompletion)
+			desired_extensions.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
 		m_CalibratedTimestampsEnabled = false;
 		uint32_t devices_count = 0;
 		VkResult result = VK_SUCCESS;
@@ -888,6 +859,17 @@ namespace VansGraphics
 				continue;
 			}
 
+
+			// 按宿主显式请求启用呈现完成栅栏；默认设备路径不增加扩展要求。
+			VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
+			if (m_RequirePresentCompletion)
+			{
+				VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+				available.pNext = &maintenance;
+				vkGetPhysicalDeviceFeatures2(device, &available);
+				if (!maintenance.swapchainMaintenance1) continue;
+				maintenance.pNext = &m_DeviceFeatures2;
+			}
 
 			//check feature
 			if (!CheckPhysicDeviceFeature(device, IsExtensionSupported(available_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME)))
@@ -964,7 +946,7 @@ namespace VansGraphics
 			VkDeviceCreateInfo device_create_info =
 			{
 				 VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-				 &m_DeviceFeatures2,
+				 m_RequirePresentCompletion ? static_cast<void*>(&maintenance) : static_cast<void*>(&m_DeviceFeatures2),
 				 0,
 				 static_cast<uint32_t>(queue_create_infos.size()),
 				 queue_create_infos.size() > 0 ? &queue_create_infos[0] : nullptr,
@@ -1001,6 +983,7 @@ namespace VansGraphics
 
 			m_CalibratedTimestampsEnabled = calibratedExtension != nullptr;
 			m_MemoryBudgetEnabled = memoryBudgetEnabled;
+			m_PresentCompletionEnabled = m_RequirePresentCompletion;
 			VANS_LOG("[VansVKDevice] Selected physical device: " << selectedProperties.deviceName);
 			return true;
 		}
@@ -1210,6 +1193,12 @@ namespace VansGraphics
 #endif
 		};
 
+		if (m_RequirePresentCompletion)
+		{
+			desired_instance_extrensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+			desired_instance_extrensions.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+		}
+
 		std::vector<char const*> desired_instance_layers =
 		{
 		};
@@ -1293,7 +1282,8 @@ namespace VansGraphics
 			VANS_LOG_WARN("[PipelineCache] Persistent cache disabled for this run");
 		}
 
-		if (!m_VansVKSurface.CreateVulkanSwapChain(m_VansVKPhysicalDevice, m_VansVKLogicDevice))
+		if (HasWindowPresentation() &&
+			!m_VansVKSurface.CreateVulkanSwapChain(m_VansVKPhysicalDevice, m_VansVKLogicDevice))
 		{
 			return false;
 		}

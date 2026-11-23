@@ -291,7 +291,7 @@ struct VansSceneGISettingsConfig
 	VansSceneGIWorldConfig world;
 	VansSceneGIProbePlacementConfig placement;
 	VansSceneGIAmbientSkyCacheConfig ambientSkyCache;
-	std::vector<VansSceneGIRegionSettingsConfig> regions;
+	std::optional<std::vector<VansSceneGIRegionSettingsConfig>> regions;
 	std::optional<float> maxIndirectRadiance;
 	std::optional<float> maxProbeRadiance;
 	std::optional<float> screenProbeHardwareTraceDistance;

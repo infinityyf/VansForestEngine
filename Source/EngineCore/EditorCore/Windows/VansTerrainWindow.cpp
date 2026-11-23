@@ -47,6 +47,37 @@ const char* BrushPatternName(Vans::EditorAPI::TerrainBrushPattern pattern)
 	}
 	return "Smooth Circle";
 }
+struct BrushPresentation { const char* caption; VansEditorIcon icon; };
+BrushPresentation BrushPatternPresentation(Vans::EditorAPI::TerrainBrushPattern pattern)
+{
+	using Pattern = Vans::EditorAPI::TerrainBrushPattern;
+	switch (pattern) {
+	case Pattern::SmoothCircle: return {u8"柔圆", VansEditorIcon::BrushSmoothCircle};
+	case Pattern::LinearCircle: return {u8"线性", VansEditorIcon::BrushLinearCircle};
+	case Pattern::Sphere: return {u8"球面", VansEditorIcon::BrushSphere};
+	case Pattern::Tip: return {u8"尖峰", VansEditorIcon::BrushTip};
+	case Pattern::SoftSquare: return {u8"软方", VansEditorIcon::BrushSoftSquare};
+	case Pattern::Ridge: return {u8"山脊", VansEditorIcon::BrushRidge};
+	case Pattern::Crater: return {u8"环形", VansEditorIcon::BrushCrater};
+	case Pattern::Rocky: return {u8"岩石", VansEditorIcon::BrushRocky};
+	}
+	return {u8"柔圆", VansEditorIcon::BrushSmoothCircle};
+}
+BrushPresentation BrushToolPresentation(Vans::EditorAPI::TerrainBrushTool tool)
+{
+	using Tool = Vans::EditorAPI::TerrainBrushTool;
+	switch (tool) {
+	case Tool::Raise: return {u8"抬高", VansEditorIcon::Raise};
+	case Tool::Lower: return {u8"降低", VansEditorIcon::Lower};
+	case Tool::SmoothHeight: return {u8"平滑", VansEditorIcon::Smooth};
+	case Tool::Flatten: return {u8"压平", VansEditorIcon::Flatten};
+	case Tool::Noise: return {u8"噪声", VansEditorIcon::Noise};
+	case Tool::PaintLayer: return {u8"绘制", VansEditorIcon::Paint};
+	case Tool::EraseLayer: return {u8"擦除", VansEditorIcon::Erase};
+	case Tool::SmoothWeights: return {u8"平滑", VansEditorIcon::Smooth};
+	}
+	return {u8"地形", VansEditorIcon::Terrain};
+}
 }
 
 void VansTerrainWindow::ReleaseRvtPhysicalPreview(Vans::EditorAPI::IRenderEditorAPI& renderAPI)
@@ -77,7 +108,7 @@ void VansTerrainWindow::ReleaseRvtPreview(Vans::EditorAPI::IRenderEditorAPI& ren
 
 void VansTerrainWindow::DrawRvtFeedback(Vans::EditorAPI::IRenderEditorAPI& renderAPI, unsigned mipCount)
 {
-	ImGui::Checkbox("Screen mip and tile feedback", &m_RvtShowFeedback);
+	VansEditorWidgets::BooleanProperty("Screen mip and tile feedback", u8"屏幕 Mip 反馈", &m_RvtShowFeedback, true);
 	if (!m_RvtShowFeedback)
 	{
 		if (m_RvtFeedbackRegistration)
@@ -96,8 +127,7 @@ void VansTerrainWindow::DrawRvtFeedback(Vans::EditorAPI::IRenderEditorAPI& rende
 		m_RvtFeedbackRegistration = registration.registration;
 	}
 
-	ImGui::TextWrapped("Virtual pages requested by visible terrain. Hue identifies mip; brightness varies by tile ID. "
-		"Saturated = PCG spline, pastel = Base, black = no request. Mip uses original render-pixel gradients.");
+	ImGui::TextWrapped(u8"可见地形请求的虚拟页：色相表示 Mip，亮度区分页。鲜艳色为 PCG 样条，浅色为 Base，黑色表示无请求；Mip 使用原始渲染像素梯度。");
 	const auto previews = renderAPI.QueryRegisteredRenderTexturePreviews();
 	const auto feedback = std::find_if(previews.begin(), previews.end(), [this](const auto& value)
 	{
@@ -110,10 +140,10 @@ void VansTerrainWindow::DrawRvtFeedback(Vans::EditorAPI::IRenderEditorAPI& rende
 	}
 	if (!feedback->texture || !feedback->width || !feedback->height)
 	{
-		ImGui::TextDisabled("Waiting for screen feedback. %s", feedback->status.c_str());
+		ImGui::TextDisabled(u8"等待屏幕反馈。%s", feedback->status.c_str());
 		return;
 	}
-	ImGui::Text("%u x %u  |  Feedback frame %llu", feedback->width, feedback->height,
+	ImGui::Text(u8"%u × %u  |  反馈帧 %llu", feedback->width, feedback->height,
 		static_cast<unsigned long long>(feedback->frameSerial));
 	const float width = std::min(480.0f, std::max(1.0f, ImGui::GetContentRegionAvail().x));
 	ImGui::Image(feedback->texture, {width, width * feedback->height / feedback->width});
@@ -133,12 +163,12 @@ void VansTerrainWindow::DrawRvtBaseGallery(Vans::EditorAPI::IRenderEditorAPI& re
 {
 	const int lastGroup = (static_cast<int>(capacity) - 1) / RvtBaseTilesPerGroup;
 	m_RvtBaseGalleryGroup = std::clamp(m_RvtBaseGalleryGroup, 0, lastGroup);
-	if (ImGui::SliderInt("Tile group", &m_RvtBaseGalleryGroup, 0, lastGroup))
+	if (VansEditorWidgets::CompactPropertyRow(u8"物理页组", [&] { return ImGui::SliderInt("Tile group", &m_RvtBaseGalleryGroup, 0, lastGroup); }))
 		ReleaseRvtBaseGallery(renderAPI);
 
 	const unsigned firstSlot = m_RvtBaseGalleryGroup * RvtBaseTilesPerGroup;
 	const unsigned count = std::min(static_cast<unsigned>(RvtBaseTilesPerGroup), capacity - firstSlot);
-	ImGui::TextDisabled("Physical layers %u-%u  |  Click a tile to inspect", firstSlot, firstSlot + count - 1);
+	ImGui::TextDisabled(u8"物理层 %u–%u；点击查看", firstSlot, firstSlot + count - 1);
 	for (unsigned i = 0; i < count; ++i)
 	{
 		auto& registration = m_RvtBaseGalleryRegistrations[i];
@@ -191,10 +221,10 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 	if (!diagnostics.available)
 	{
 		ReleaseRvtPreview(renderAPI);
-		ImGui::TextDisabled("Waiting for a terrain frame.");
+		ImGui::TextDisabled(u8"等待地形帧。");
 		return;
 	}
-	ImGui::Text("Requested %s  |  Effective %s", diagnostics.requested ? "On" : "Off",
+	ImGui::TextWrapped(u8"请求 %s  |  生效 %s", diagnostics.requested ? "On" : "Off",
 		diagnostics.effective ? "On" : "Off");
 	if (!diagnostics.message.empty())
 		ImGui::TextWrapped("%s", diagnostics.message.c_str());
@@ -204,18 +234,18 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 		return;
 	}
 
-	ImGui::Text("Frame %llu  |  Ready Base pages %u / %u  |  %.2f MiB",
+	ImGui::TextWrapped(u8"帧 %llu  |  Base 驻留 %u / %u  |  %.2f MiB",
 		static_cast<unsigned long long>(diagnostics.frameIndex), diagnostics.baseResidentPages,
 		diagnostics.capacity, static_cast<double>(diagnostics.allocatedBytes) / (1024.0 * 1024.0));
-	ImGui::Text("Base queued %u  |  Built %u  |  Evicted %u", diagnostics.queued, diagnostics.built,
+	ImGui::TextWrapped(u8"Base 排队 %u  |  已构建 %u  |  已移出 %u", diagnostics.queued, diagnostics.built,
 		diagnostics.evicted);
-	ImGui::Text("Projected PCG splines owned by RVT %u", diagnostics.routedSplineDecals);
-	ImGui::Text("PCG pages resident %u / %u  |  Mapped %u  |  Evicted %u", diagnostics.decalResidentPages,
+	ImGui::TextWrapped(u8"RVT 接管的 PCG 样条 %u", diagnostics.routedSplineDecals);
+	ImGui::TextWrapped(u8"PCG 驻留 %u / %u  |  已映射 %u  |  已移出 %u", diagnostics.decalResidentPages,
 		diagnostics.decalCapacity, diagnostics.decalRoutedPages, diagnostics.decalEvicted);
-	ImGui::Text("Feedback frame %llu  |  Base %u  |  PCG %u",
+	ImGui::TextWrapped(u8"反馈帧 %llu  |  Base %u  |  PCG %u",
 		static_cast<unsigned long long>(diagnostics.feedbackFrame),
 		diagnostics.feedbackBaseRequests, diagnostics.feedbackPcgRequests);
-	ImGui::Text("Feedback dropped  |  Base %u  |  PCG %u",
+	ImGui::TextWrapped(u8"丢弃反馈  |  Base %u  |  PCG %u",
 		diagnostics.feedbackBaseDropped, diagnostics.feedbackPcgDropped);
 
 	if (m_RvtGeneration != diagnostics.generation)
@@ -227,7 +257,7 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 		ReleaseRvtPreview(renderAPI);
 	}
 	DrawRvtFeedback(renderAPI, std::max(diagnostics.mipCount, diagnostics.decalMipCount));
-	if (ImGui::Checkbox("Inspect PCG decal cache", &m_RvtInspectDecals))
+	if (VansEditorWidgets::BooleanProperty("Inspect PCG decal cache", u8"检查 PCG 缓存", &m_RvtInspectDecals, true))
 	{
 		m_RvtPhysicalSlot = -1;
 		ReleaseRvtPhysicalPreview(renderAPI);
@@ -241,7 +271,7 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 	{
 		ReleaseRvtPhysicalPreview(renderAPI);
 		ReleaseRvtBaseGallery(renderAPI);
-		ImGui::TextDisabled("Waiting for physical cache allocation.");
+		ImGui::TextDisabled(u8"等待物理缓存分配。");
 		return;
 	}
 
@@ -254,7 +284,7 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 	for (std::size_t mip = 0; mip < mappedByMip.size(); ++mip)
 		if (mappedByMip[mip])
 			mappedSummary += "  M" + std::to_string(mip) + "=" + std::to_string(mappedByMip[mip]);
-	ImGui::TextWrapped("Mapped pages by mip%s", mappedSummary.empty() ? "  None" : mappedSummary.c_str());
+	ImGui::TextWrapped(u8"Mip 映射页%s", mappedSummary.empty() ? "  None" : mappedSummary.c_str());
 
 	const auto resident = std::find_if(pages.begin(), pages.end(), [](const auto& page)
 	{
@@ -268,7 +298,7 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 	}
 	const int lastSlot = static_cast<int>(capacity) - 1;
 	int slot = std::clamp(m_RvtPhysicalSlot, 0, lastSlot);
-	if (ImGui::SliderInt("Physical slot", &slot, 0, lastSlot))
+	if (VansEditorWidgets::CompactPropertyRow(u8"物理槽位", [&] { return ImGui::SliderInt("Physical slot", &slot, 0, lastSlot); }))
 	{
 		m_RvtPhysicalSlot = slot;
 		if (!m_RvtInspectDecals)
@@ -280,29 +310,29 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 		return page.state == TerrainRvtPageState::Ready && page.physicalSlot == static_cast<unsigned>(slot);
 	});
 	if (selected == pages.end())
-		ImGui::TextDisabled("Slot %d has no resident virtual page.", slot);
+		ImGui::TextDisabled(u8"槽位 %d 没有驻留虚拟页。", slot);
 	else
 	{
 		const char* mapping = selected->mapped
-			? (selected->requested ? "Mapped / requested" : "Mapped / retained") : "Cached / unmapped";
+			? (selected->requested ? u8"已映射／请求中" : u8"已映射／保留") : u8"已缓存／未映射";
 		const auto axis = std::max(1u, baseAxis >> std::min(selected->mip, 31u));
 		const float pageMeters = diagnostics.worldSize / static_cast<float>(axis);
 		const float terrainMin = -0.5f * diagnostics.worldSize;
-		ImGui::Text("Slot %d  |  Mip %u, X %u, Z %u  |  %s", slot, selected->mip, selected->x,
+		ImGui::TextWrapped(u8"槽位 %d  |  Mip %u, X %u, Z %u  |  %s", slot, selected->mip, selected->x,
 			selected->z, mapping);
-		ImGui::TextDisabled("World XZ %.2f, %.2f m  |  %.2f m per side",
+		ImGui::TextDisabled(u8"世界 XZ %.2f, %.2f m  |  边长 %.2f m",
 			terrainMin + pageMeters * selected->x, terrainMin + pageMeters * selected->z, pageMeters);
 		if (m_RvtInspectDecals)
-			ImGui::TextDisabled("%u PCG contributors  |  GPU pixels %u", selected->contributorCount, selected->demandPixels);
+			ImGui::TextDisabled(u8"PCG 来源 %u  |  GPU 像素 %u", selected->contributorCount, selected->demandPixels);
 	}
 
-	ImGui::TextUnformatted("Physical cache texture");
+	ImGui::TextUnformatted(u8"物理缓存纹理");
 	RenderTexturePreviewViewSpec view;
 	const char* key = "terrain.rvt.pcgAtlas";
 	if (!m_RvtInspectDecals)
 	{
 		const char* channels[] = {"Base color", "Ambient occlusion", "Tangent normal", "Roughness"};
-		if (ImGui::Combo("Base channel", &m_RvtBasePreviewChannel, channels, static_cast<int>(std::size(channels))))
+		if (VansEditorWidgets::CompactPropertyRow(u8"Base 通道", [&] { return ImGui::Combo("Base channel", &m_RvtBasePreviewChannel, channels, static_cast<int>(std::size(channels))); }))
 		{
 			ReleaseRvtPhysicalPreview(renderAPI);
 			ReleaseRvtBaseGallery(renderAPI);
@@ -310,7 +340,7 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 		key = m_RvtBasePreviewChannel < 2 ? "terrain.rvt.baseColor" : "terrain.rvt.baseSurface";
 		if (m_RvtBasePreviewChannel == 1 || m_RvtBasePreviewChannel == 3)
 			view.channel = RenderTexturePreviewChannel::A;
-		if (ImGui::Checkbox("Show Base physical tiles", &m_RvtShowBaseGallery))
+		if (VansEditorWidgets::BooleanProperty("Show Base physical tiles", u8"Base 物理页", &m_RvtShowBaseGallery, true))
 		{
 			m_RvtBaseGalleryGroup = slot / RvtBaseTilesPerGroup;
 			ReleaseRvtBaseGallery(renderAPI);
@@ -348,14 +378,14 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 		return;
 	}
 
-	ImGui::Text("%u x %u  |  Preview frame %llu", preview->width, preview->height,
+	ImGui::Text(u8"%u × %u  |  预览帧 %llu", preview->width, preview->height,
 		static_cast<unsigned long long>(preview->frameSerial));
 	const float availableWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
 	const float width = static_cast<float>(preview->width);
 	const float height = static_cast<float>(preview->height);
 	if (!m_RvtInspectDecals)
 	{
-		ImGui::TextDisabled("Base layer %d detail", slot);
+		ImGui::TextDisabled(u8"Base 层 %d 细节", slot);
 		const float scale = std::min(availableWidth / width, 2.0f);
 		ImGui::Image(preview->texture, {width * scale, height * scale});
 		return;
@@ -366,13 +396,13 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 	const unsigned extent = diagnostics.decalPageExtent;
 	if (columns == 0 || extent == 0)
 	{
-		ImGui::TextDisabled("Waiting for physical atlas layout.");
+		ImGui::TextDisabled(u8"等待物理图集布局。");
 		return;
 	}
 	const unsigned rows = (capacity * channelCount + columns - 1) / columns;
 	if (preview->width != columns * extent || preview->height != rows * extent)
 	{
-		ImGui::TextDisabled("Physical atlas layout is updating.");
+		ImGui::TextDisabled(u8"物理图集布局更新中。");
 		return;
 	}
 	const float fit = std::min(availableWidth / width, 1.0f);
@@ -391,11 +421,11 @@ void VansTerrainWindow::DrawRvtDiagnostics(Vans::EditorAPI::IRenderEditorAPI& re
 			slot = m_RvtPhysicalSlot;
 		}
 	}
-	ImGui::TextDisabled("%u x %u physical channel tiles  |  Click a tile to select its slot", columns, rows);
-	ImGui::TextWrapped("The atlas contains the actual cached channel tiles, including page borders. Unused trailing tiles are padding.");
-	ImGui::Text("Slot %d detail  |  %u x %u per channel", slot, extent, extent);
-	const char* channelNames[] = {"Road color", "Road normal", "Road roughness",
-		"Spline color", "Spline normal", "Spline roughness"};
+	ImGui::TextDisabled(u8"%u × %u 个物理通道块；点击选择槽位", columns, rows);
+	ImGui::TextWrapped(u8"图集显示实际缓存的通道块及页边界；尾部未使用的块为填充区。");
+	ImGui::Text(u8"槽位 %d 细节  |  每通道 %u × %u", slot, extent, extent);
+	const char* channelNames[] = {u8"道路颜色", u8"道路法线", u8"道路粗糙度",
+		u8"样条颜色", u8"样条法线", u8"样条粗糙度"};
 	const float tileDisplay = std::min(std::max(1.0f, (availableWidth - ImGui::GetStyle().ItemSpacing.x) * 0.5f), static_cast<float>(extent));
 	for (unsigned row = 0; row < 3; ++row)
 	{
@@ -430,7 +460,7 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
         return;
     }
 
-    if (!ImGui::Begin("Terrain"))
+    if (!ImGui::Begin("Terrain", VansEditorWindow::WindowOpenState(VansEditorWindowId::Terrain)))
     {
         ReleaseRvtPreview(renderAPI);
         ImGui::End();
@@ -444,7 +474,8 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
     if (!terrain.available || !currentSettings.available)
     {
         ReleaseRvtPreview(renderAPI);
-		ImGui::TextDisabled("No editable terrain asset is loaded.");
+		VansEditorWidgets::PanelHeader(u8"地形工具 / Terrain", VansEditorIcon::Terrain);
+		ImGui::TextWrapped(u8"当前未加载可编辑的地形资源。");
 		if (!terrain.message.empty())
 			ImGui::TextWrapped("%s", terrain.message.c_str());
         ImGui::End();
@@ -517,8 +548,18 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			Pattern::Crater,
 			Pattern::Rocky
 		};
-		VansEditorWidgets::GroupHeader("Brush");
-		if (ImGui::BeginCombo("Pattern", BrushPatternName(brush.pattern)))
+		VansEditorWidgets::GroupHeader(u8"画笔形状");
+		for (std::size_t index = 0; index < std::size(patterns); ++index) {
+			if (index) VansEditorWidgets::SameLineIfFits(VansEditorWidgets::ToolTileWidth());
+			const auto presentation = BrushPatternPresentation(patterns[index]);
+			if (VansEditorWidgets::ToolTile(BrushPatternName(patterns[index]), presentation.caption,
+				presentation.icon, brush.pattern == patterns[index])) {
+				brush.pattern = patterns[index];
+				configureBrush();
+			}
+		}
+		// 原 Combo 保持自身及原选择项的身份；工具格只是相同配置的直达入口。
+		if (const VansEditorWidgets::VansPropertyCombo combo("Pattern", BrushPatternName(brush.pattern), 0, u8"笔刷形状", true); combo)
 		{
 			for (const Pattern pattern : patterns)
 			{
@@ -530,13 +571,13 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 				}
 				if (selected) ImGui::SetItemDefaultFocus();
 			}
-			ImGui::EndCombo();
 		}
-		if (VansGraphics::VansEditorWidgets::PropertyRow("Radius", [&] { return ImGui::DragFloat("Radius", &brush.radius, 0.25f, 0.25f,
+		VansEditorWidgets::GroupHeader(u8"画笔参数");
+		if (VansGraphics::VansEditorWidgets::CompactPropertyRow(u8"半径", [&] { return ImGui::DragFloat("Radius", &brush.radius, 0.25f, 0.25f,
 			std::max(1.0f, currentSettings.terrainSize * 0.25f), "%.2f m"); })) configureBrush();
-		if (VansGraphics::VansEditorWidgets::PropertyRow("Strength", [&] { return ImGui::SliderFloat("Strength", &brush.strength, 0.001f, 1.0f, "%.3f"); })) configureBrush();
-		if (VansGraphics::VansEditorWidgets::PropertyRow("Hardness", [&] { return ImGui::SliderFloat("Hardness", &brush.hardness, 0.0f, 1.0f, "%.2f"); })) configureBrush();
-		if (ImGui::SliderAngle("Rotation", &brush.rotationRadians, -180.0f, 180.0f, "%.0f deg"))
+		if (VansGraphics::VansEditorWidgets::CompactPropertyRow(u8"强度", [&] { return ImGui::SliderFloat("Strength", &brush.strength, 0.001f, 1.0f, "%.3f"); })) configureBrush();
+		if (VansGraphics::VansEditorWidgets::CompactPropertyRow(u8"硬度", [&] { return ImGui::SliderFloat("Hardness", &brush.hardness, 0.0f, 1.0f, "%.2f"); })) configureBrush();
+		if (VansEditorWidgets::CompactPropertyRow(u8"旋转", [&] { return ImGui::SliderAngle("Rotation", &brush.rotationRadians, -180.0f, 180.0f, "%.0f deg"); }))
 			configureBrush();
 	};
 	const auto applySettings = [&]()
@@ -550,32 +591,38 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		m_HasSettingsDraft = false;
 	};
 
+	VansEditorWidgets::PanelHeader(u8"地形工具 / Terrain", VansEditorIcon::Terrain);
 	ImGui::BeginDisabled(!terrain.editable);
-	if (ImGui::Checkbox("Edit Terrain", &brush.enabled)) configureBrush();
+	if (VansEditorWidgets::BooleanProperty("Edit Terrain", u8"启用地形编辑", &brush.enabled, true)) configureBrush();
 	ImGui::EndDisabled();
-	ImGui::SameLine();
 	ImGui::TextDisabled("%ux%u  %s", terrain.width, terrain.height,
-		terrain.dirty ? "Modified" : "Saved");
+		terrain.dirty ? u8"已修改" : u8"已保存");
 
 	ImGui::BeginDisabled(!terrain.editable || !terrain.canUndo);
-	if (ImGui::Button("Undo")) operation(terrainAPI.UndoTerrainEdit());
+	if (VansEditorWidgets::IconButton("Undo", u8"撤销笔触 / Ctrl+Z", VansEditorIcon::Undo)) operation(terrainAPI.UndoTerrainEdit());
 	ImGui::EndDisabled();
 	ImGui::SameLine();
 	ImGui::BeginDisabled(!terrain.editable || !terrain.canRedo);
-	if (ImGui::Button("Redo")) operation(terrainAPI.RedoTerrainEdit());
+	if (VansEditorWidgets::IconButton("Redo", u8"重做笔触 / Ctrl+Y", VansEditorIcon::Redo)) operation(terrainAPI.RedoTerrainEdit());
 	ImGui::EndDisabled();
 	ImGui::SameLine();
 	ImGui::BeginDisabled(!terrain.editable || !terrain.dirty);
-	if (ImGui::Button("Revert")) operation(terrainAPI.RevertTerrainEdits());
+	if (VansEditorWidgets::IconButton("Revert", u8"放弃地形修改", VansEditorIcon::Refresh)) operation(terrainAPI.RevertTerrainEdits());
 	ImGui::SameLine();
-	if (ImGui::Button("Save")) operation(terrainAPI.SaveTerrainAsset());
+	if (VansEditorWidgets::IconButton("Save", u8"保存地形", VansEditorIcon::Save))
+	{
+		const auto result = terrainAPI.SaveTerrainAsset();
+		operation(result);
+		if (result.reloadScene)
+			VansEditorWindow::ReloadCurrentSceneForEditing();
+	}
 	ImGui::EndDisabled();
 	if (!terrain.editable)
-		ImGui::TextDisabled("Terrain authoring is available in Edit mode.");
+		ImGui::TextWrapped(u8"地形编辑仅在 Edit 模式可用。");
 	if (!m_StatusMessage.empty())
 		ImGui::TextWrapped("%s", m_StatusMessage.c_str());
-	ImGui::TextDisabled("Ctrl+Z / Ctrl+Y undo or redo one completed terrain stroke.");
 	VansGraphics::VansEditorWidgets::TaskSpacing();
+	VansEditorWidgets::VansScrollableBody body("##terrain-properties", 0);
 
     if (ImGui::BeginTabBar("TerrainTabs"))
     {
@@ -592,8 +639,9 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			};
 			for (std::size_t index = 0; index < std::size(tools); ++index)
 			{
-				if (index != 0) ImGui::SameLine();
-				if (ImGui::RadioButton(tools[index].first, brush.tool == tools[index].second))
+				if (index != 0) VansEditorWidgets::SameLineIfFits(VansEditorWidgets::ToolTileWidth());
+				const auto presentation = BrushToolPresentation(tools[index].second);
+				if (VansEditorWidgets::ToolTile(tools[index].first, presentation.caption, presentation.icon, brush.tool == tools[index].second))
 				{
 					brush.tool = tools[index].second;
 					if (configureBrush()) m_LastSculptTool = brush.tool;
@@ -601,9 +649,9 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			}
 			drawBrushControls();
 			if (brush.tool == Vans::EditorAPI::TerrainBrushTool::Flatten &&
-				VansGraphics::VansEditorWidgets::PropertyRow("Target Height", [&] { return ImGui::SliderFloat("Target Height", &brush.flattenHeight, 0.0f, 1.0f, "%.3f"); }))
+				VansGraphics::VansEditorWidgets::CompactPropertyRow(u8"目标高度", [&] { return ImGui::SliderFloat("Target Height", &brush.flattenHeight, 0.0f, 1.0f, "%.3f"); }))
 				configureBrush();
-			ImGui::TextDisabled("LMB sculpts. Hold Shift to invert Raise/Lower.");
+			ImGui::TextWrapped(u8"鼠标左键雕刻；按住 Shift 反转抬高／降低。");
 			ImGui::EndDisabled();
 			ImGui::EndTabItem();
 		}
@@ -619,64 +667,74 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 			};
 			for (std::size_t index = 0; index < std::size(tools); ++index)
 			{
-				if (index != 0) ImGui::SameLine();
-				if (ImGui::RadioButton(tools[index].first, brush.tool == tools[index].second))
+				if (index != 0) VansEditorWidgets::SameLineIfFits(VansEditorWidgets::ToolTileWidth());
+				const auto presentation = BrushToolPresentation(tools[index].second);
+				if (VansEditorWidgets::ToolTile(tools[index].first, presentation.caption, presentation.icon, brush.tool == tools[index].second))
 				{
 					brush.tool = tools[index].second;
 					if (configureBrush()) m_LastPaintTool = brush.tool;
 				}
 			}
-			VansEditorWidgets::GroupHeader("Layer");
+			VansEditorWidgets::GroupHeader(u8"绘制图层");
 			for (const auto& layer : terrain.layers)
 			{
 				const std::string label = std::to_string(layer.index + 1u) + ". " + layer.name +
 					"##terrainLayer" + std::to_string(layer.index);
-				if (ImGui::Selectable(label.c_str(), brush.selectedLayer == layer.index))
+				if (VansEditorWidgets::IconSelectable(label.c_str(), layer.name.c_str(), VansEditorIcon::Texture, brush.selectedLayer == layer.index))
 				{
 					brush.selectedLayer = layer.index;
 					configureBrush();
 				}
 			}
 			drawBrushControls();
-			ImGui::TextDisabled("Eight normalized channels are stored across Splat0 RGBA and Splat1 RGBA.");
-			ImGui::TextDisabled("Hold Shift to invert Paint/Erase.");
+			ImGui::TextWrapped(u8"8 个归一化图层通道：Splat0 / Splat1 RGBA。");
+			ImGui::TextWrapped(u8"按住 Shift 反转绘制／擦除。");
 			ImGui::EndDisabled();
 			ImGui::EndTabItem();
 		}
 
 		if (ImGui::BeginTabItem("Layers"))
 		{
-			for (const auto& layer : terrain.layers)
-			{
-				const char* mapName = layer.index < 4u ? "Splat0" : "Splat1";
-				const char channel = "RGBA"[layer.index % 4u];
-				ImGui::Text("%u  %s", layer.index + 1u, layer.name.c_str());
-				ImGui::SameLine();
-				ImGui::TextDisabled("%s.%c  %s", mapName, channel, layer.id.c_str());
+			VansEditorWidgets::PanelHeader(u8"地形图层", VansEditorIcon::Texture);
+			if (ImGui::BeginTable("##terrain-layer-info", 3,
+				ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable)) {
+				ImGui::TableSetupColumn(u8"序号", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize()*2);
+				ImGui::TableSetupColumn(u8"名称", ImGuiTableColumnFlags_WidthStretch);
+				ImGui::TableSetupColumn(u8"通道", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize()*5);
+				ImGui::TableHeadersRow();
+				for (const auto& layer : terrain.layers) {
+					ImGui::TableNextRow(); ImGui::TableNextColumn();
+					ImGui::Text("%u", layer.index+1u); ImGui::TableNextColumn();
+					ImGui::TextUnformatted(layer.name.c_str());
+					if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", layer.name.c_str(), layer.id.c_str());
+					ImGui::TableNextColumn();
+					ImGui::Text("%s.%c", layer.index < 4u ? "Splat0" : "Splat1", "RGBA"[layer.index%4u]);
+				}
+				ImGui::EndTable();
 			}
-			VansEditorWidgets::GroupHeader("Wet Surface");
-			ImGui::TextDisabled("Wet film changes albedo/roughness only. Accumulated water is a separate water-layer response.");
+			VansEditorWidgets::PanelHeader(u8"湿润表面", VansEditorIcon::Texture);
+			ImGui::TextWrapped(u8"湿润层影响颜色和粗糙度；积水使用独立的水层响应。");
 			ImGui::BeginDisabled(!terrain.editable);
-			VansGraphics::VansEditorWidgets::PropertyRow("Wet albedo scale", [&] { return ImGui::SliderFloat("Wet albedo scale", &m_SettingsDraft.wetAlbedoScale, 0.0f, 1.0f, "%.2f"); });
+			VansEditorWidgets::CompactPropertyRow(u8"湿润颜色倍率", [&] { return ImGui::SliderFloat("Wet albedo scale", &m_SettingsDraft.wetAlbedoScale, 0.0f, 1.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Linear-space color multiplier at full wetness.");
-			VansGraphics::VansEditorWidgets::PropertyRow("Wet roughness", [&] { return ImGui::SliderFloat("Wet roughness", &m_SettingsDraft.wetRoughness, 0.0f, 1.0f, "%.2f"); });
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"完全湿润时的线性空间颜色倍率。");
+			VansEditorWidgets::CompactPropertyRow(u8"湿润粗糙度", [&] { return ImGui::SliderFloat("Wet roughness", &m_SettingsDraft.wetRoughness, 0.0f, 1.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Maximum target roughness. Already smoother layers remain unchanged.");
-			VansEditorWidgets::GroupHeader("Puddle Depth Field");
-			VansGraphics::VansEditorWidgets::PropertyRow("Noise scale", [&] { return ImGui::DragFloat("Noise scale", &m_SettingsDraft.puddleNoiseScaleMeters, 0.25f, 0.25f, 256.0f, "%.2f m"); });
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"目标粗糙度上限；原本更光滑的图层保持不变。");
+			VansEditorWidgets::PanelHeader(u8"积水深度场", VansEditorIcon::Noise);
+			VansEditorWidgets::CompactPropertyRow(u8"噪声尺度", [&] { return ImGui::DragFloat("Noise scale", &m_SettingsDraft.puddleNoiseScaleMeters, 0.25f, 0.25f, 256.0f, "%.2f m"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			VansGraphics::VansEditorWidgets::PropertyRow("Noise detail scale", [&] { return ImGui::SliderFloat("Noise detail scale", &m_SettingsDraft.puddleNoiseDetailScale, 1.01f, 8.0f, "%.2f"); });
+			VansEditorWidgets::CompactPropertyRow(u8"细节尺度", [&] { return ImGui::SliderFloat("Noise detail scale", &m_SettingsDraft.puddleNoiseDetailScale, 1.01f, 8.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			VansGraphics::VansEditorWidgets::PropertyRow("Puddle coverage threshold", [&] { return ImGui::SliderFloat("Puddle coverage threshold", &m_SettingsDraft.puddleNoiseThreshold, 0.0f, 1.0f, "%.2f"); });
+			VansEditorWidgets::CompactPropertyRow(u8"积水阈值", [&] { return ImGui::SliderFloat("Puddle coverage threshold", &m_SettingsDraft.puddleNoiseThreshold, 0.0f, 1.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Lower values expose more of the Noise field as puddle area; higher values expose less.");
-			VansGraphics::VansEditorWidgets::PropertyRow("Puddle softness", [&] { return ImGui::SliderFloat("Puddle softness", &m_SettingsDraft.puddleNoiseSoftness, 0.001f, 0.5f, "%.3f"); });
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"阈值越低，积水覆盖范围越大；阈值越高，覆盖范围越小。");
+			VansEditorWidgets::CompactPropertyRow(u8"积水柔和度", [&] { return ImGui::SliderFloat("Puddle softness", &m_SettingsDraft.puddleNoiseSoftness, 0.001f, 0.5f, "%.3f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Width of the continuous basin-depth transition; flood level grows and shrinks through this gradient.");
-			VansGraphics::VansEditorWidgets::PropertyRow("Puddle strength", [&] { return ImGui::SliderFloat("Puddle strength", &m_SettingsDraft.puddleNoiseStrength, 0.0f, 1.0f, "%.2f"); });
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"连续盆地深度的过渡宽度；水位沿此梯度扩展或收缩。");
+			VansEditorWidgets::CompactPropertyRow(u8"积水强度", [&] { return ImGui::SliderFloat("Puddle strength", &m_SettingsDraft.puddleNoiseStrength, 0.0f, 1.0f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-			VansGraphics::VansEditorWidgets::PropertyRow("Noise seed", [&] { return ImGui::DragFloat("Noise seed", &m_SettingsDraft.puddleNoiseSeed, 1.0f, -65536.0f, 65536.0f, "%.0f"); });
+			VansEditorWidgets::CompactPropertyRow(u8"噪声种子", [&] { return ImGui::DragFloat("Noise seed", &m_SettingsDraft.puddleNoiseSeed, 1.0f, -65536.0f, 65536.0f, "%.0f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
 			ImGui::EndDisabled();
 			ImGui::EndTabItem();
@@ -685,62 +743,59 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 		if (ImGui::BeginTabItem("LOD & Detail"))
         {
 			ImGui::BeginDisabled(!terrain.editable);
-            if (ImGui::Checkbox("Enable Tessellation", &m_SettingsDraft.tessellationEnabled))
+            VansEditorWidgets::PanelHeader(u8"几何细分", VansEditorIcon::Terrain);
+            if (VansEditorWidgets::BooleanProperty("Enable Tessellation", u8"启用细分", &m_SettingsDraft.tessellationEnabled, true))
 				applySettings();
-            VansGraphics::VansEditorWidgets::TaskSpacing();
 
             if (m_SettingsDraft.tessellationEnabled)
-                ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Success), "Tessellation ACTIVE");
+                ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Success), u8"细分已启用");
             else
-                ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Warning), "Tessellation OFF (using VS path)");
-            VansGraphics::VansEditorWidgets::TaskSpacing();
+                ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Warning), u8"细分已关闭（VS 路径）");
 
-            VansGraphics::VansEditorWidgets::PropertyRow("Tess Distance (m)", [&] { return ImGui::DragFloat("Tess Distance (m)", &m_SettingsDraft.tessellationDistance, 1.0f, 1.0f, 2000.0f, "%.0f"); });
+            VansEditorWidgets::CompactPropertyRow(u8"细分距离 (m)", [&] { return ImGui::DragFloat("Tess Distance (m)", &m_SettingsDraft.tessellationDistance, 1.0f, 1.0f, 2000.0f, "%.0f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Patches within this distance use GPU tessellation. Beyond: VS-only path.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"范围内使用 GPU 细分，范围外使用 VS 路径。");
 
-            VansGraphics::VansEditorWidgets::PropertyRow("Max Tess Level", [&] { return ImGui::SliderFloat("Max Tess Level", &m_SettingsDraft.maxTessellationLevel, 1.0f, 64.0f, "%.0f"); });
+            VansEditorWidgets::CompactPropertyRow(u8"最大细分级别", [&] { return ImGui::SliderFloat("Max Tess Level", &m_SettingsDraft.maxTessellationLevel, 1.0f, 64.0f, "%.0f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Maximum triangle subdivision level. Higher = more detail but more GPU cost.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"三角形最大细分级别；级别越高，细节和 GPU 成本越高。");
 
-            VansGraphics::VansEditorWidgets::PropertyRow("Target Edge Pixels", [&] { return ImGui::DragFloat("Target Edge Pixels", &m_SettingsDraft.tessellationTargetPixels, 0.5f, 2.0f, 64.0f, "%.1f"); });
+            VansEditorWidgets::CompactPropertyRow(u8"边长目标 (px)", [&] { return ImGui::DragFloat("Target Edge Pixels", &m_SettingsDraft.tessellationTargetPixels, 0.5f, 2.0f, 64.0f, "%.1f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Target screen-space length per tessellated edge. Lower values add detail and GPU cost.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"细分边在屏幕上的目标长度；数值越小，细节和 GPU 成本越高。");
 
-            VansGraphics::VansEditorWidgets::TaskSpacing();
-            ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "Material Height Detail");
+            VansEditorWidgets::PanelHeader(u8"材质高度细节", VansEditorIcon::Raise);
 
-            if (ImGui::Checkbox("Enable Height Detail", &m_SettingsDraft.heightDetailEnabled))
+            if (VansEditorWidgets::BooleanProperty("Enable Height Detail", u8"启用高度细节", &m_SettingsDraft.heightDetailEnabled, true))
 				applySettings();
 
             if (m_SettingsDraft.heightDetailEnabled)
             {
-                VansGraphics::VansEditorWidgets::PropertyRow("Strength (m)", [&] { return ImGui::DragFloat("Strength (m)", &m_SettingsDraft.heightDetailStrength, 0.001f, 0.0f, 0.5f, "%.3f"); });
+                VansEditorWidgets::CompactPropertyRow(u8"位移强度 (m)", [&] { return ImGui::DragFloat("Strength (m)", &m_SettingsDraft.heightDetailStrength, 0.001f, 0.0f, 0.5f, "%.3f"); });
 				if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mask-map height displacement in world meters. 0.03 = up to 3cm. Only active on tessellated terrain.");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"Mask 高度位移，单位为米；0.03 表示最多 3 cm，仅在细分地形上生效。");
 
-                VansGraphics::VansEditorWidgets::PropertyRow("Fade Start", [&] { return ImGui::SliderFloat("Fade Start", &m_SettingsDraft.heightDetailFadeStart, 0.0f, 1.0f, "%.2f"); });
+                VansEditorWidgets::CompactPropertyRow(u8"淡出起点", [&] { return ImGui::SliderFloat("Fade Start", &m_SettingsDraft.heightDetailFadeStart, 0.0f, 1.0f, "%.2f"); });
 				if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Distance ratio where height detail begins fading out. 0.7 = fade starts at 70%% of tess distance.");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"高度细节开始淡出的距离比例；0.7 表示从细分距离的 70%% 开始淡出。");
             }
 
-            VansGraphics::VansEditorWidgets::TaskSpacing();
-            VansGraphics::VansEditorWidgets::PropertyRow("Material AO Floor", [&] { return ImGui::SliderFloat("Material AO Floor", &m_SettingsDraft.ambientOcclusionFloor, 0.0f, 1.0f, "%.2f"); });
+            VansEditorWidgets::PanelHeader(u8"材质遮蔽与 LOD", VansEditorIcon::Grid);
+            VansEditorWidgets::CompactPropertyRow(u8"材质 AO 下限", [&] { return ImGui::SliderFloat("Material AO Floor", &m_SettingsDraft.ambientOcclusionFloor, 0.0f, 1.0f, "%.2f"); });
             if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Minimum material ambient visibility. GTAO contact occlusion remains active.");
-            VansGraphics::VansEditorWidgets::TaskSpacing();
-            ImGui::Text("Terrain Size: %.0f m", m_SettingsDraft.terrainSize);
-            VansGraphics::VansEditorWidgets::PropertyRow("Finest LOD Distance", [&] { return ImGui::DragFloat("Finest LOD Distance", &m_SettingsDraft.lodBaseDistance, 1.0f, 1.0f, 4096.0f, "%.0f m"); });
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"材质环境可见度下限；GTAO 接触遮蔽仍保持生效。");
+            ImGui::TextDisabled(u8"地形尺寸：%.0f m", m_SettingsDraft.terrainSize);
+            VansEditorWidgets::CompactPropertyRow(u8"最高 LOD 距离", [&] { return ImGui::DragFloat("Finest LOD Distance", &m_SettingsDraft.lodBaseDistance, 1.0f, 1.0f, 4096.0f, "%.0f m"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Outer distance of the finest regular-grid LOD.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"最高精度规则网格 LOD 的外边界距离。");
 
-            VansGraphics::VansEditorWidgets::PropertyRow("LOD Range Ratio", [&] { return ImGui::DragFloat("LOD Range Ratio", &m_SettingsDraft.lodRangeRatio, 0.1f, 2.0f, 8.0f, "%.1f"); });
+            VansEditorWidgets::CompactPropertyRow(u8"LOD 距离倍率", [&] { return ImGui::DragFloat("LOD Range Ratio", &m_SettingsDraft.lodRangeRatio, 0.1f, 2.0f, 8.0f, "%.1f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Distance growth between adjacent CDLOD levels. Values below 2 cannot maintain a balanced quadtree.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"相邻 CDLOD 级别的距离倍率；小于 2 无法保持四叉树平衡。");
 
-            VansGraphics::VansEditorWidgets::PropertyRow("Morph Start Ratio", [&] { return ImGui::SliderFloat("Morph Start Ratio", &m_SettingsDraft.morphStartRatio, 0.05f, 0.95f, "%.2f"); });
+            VansEditorWidgets::CompactPropertyRow(u8"渐变起点", [&] { return ImGui::SliderFloat("Morph Start Ratio", &m_SettingsDraft.morphStartRatio, 0.05f, 0.95f, "%.2f"); });
 			if (ImGui::IsItemDeactivatedAfterEdit()) applySettings();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fraction of each LOD range where geometry starts morphing to the next coarser surface.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"各 LOD 范围内，几何开始向下一级较粗表面渐变的位置比例。");
 			ImGui::EndDisabled();
             ImGui::EndTabItem();
         }
@@ -748,12 +803,12 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
         ImGui::EndTabBar();
     }
 
-    if (VansEditorWidgets::SectionHeader("Runtime Virtual Texture"))
+    if (VansEditorWidgets::SectionHeader("Runtime Virtual Texture", u8"运行虚拟纹理 / RVT"))
     {
 		ImGui::BeginDisabled(!terrain.editable);
-		if (ImGui::Checkbox("Enable Terrain RVT", &m_SettingsDraft.rvtEnabled))
+		if (VansEditorWidgets::BooleanProperty("Enable Terrain RVT", u8"启用 Terrain RVT", &m_SettingsDraft.rvtEnabled, true))
 			applySettings();
-		VansEditorWidgets::PropertyRow("Texels per meter", [&]
+		VansEditorWidgets::CompactPropertyRow(u8"每米纹素", [&]
 		{
 			return ImGui::InputFloat("Texels per meter", &m_SettingsDraft.rvtTexelsPerMeter, 0.0f, 0.0f, "%.2f");
 		});
@@ -765,24 +820,24 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
     else
         ReleaseRvtPreview(renderAPI);
 
-    if (VansEditorWidgets::SectionHeader("Runtime Interaction"))
+    if (VansEditorWidgets::SectionHeader("Runtime Interaction", u8"运行交互"))
     {
-        bool apply=ImGui::Checkbox("Enable Interaction",&m_InteractionDraft.enabled);
-        if (ImGui::Checkbox("Camera-centered Pixel Snapping",&m_InteractionDraft.window.cameraCentered)) m_InteractionDraftDirty=true;
-        if (VansGraphics::VansEditorWidgets::PropertyRow("World Minimum XZ", [&] { return ImGui::DragFloat2("World Minimum XZ",&m_InteractionDraft.window.worldRect.x,0.1f); })) m_InteractionDraftDirty=true;
-        if (VansGraphics::VansEditorWidgets::PropertyRow("World Range XZ (m)", [&] { return ImGui::DragFloat2("World Range XZ (m)",&m_InteractionDraft.window.worldRect.z,0.1f,0.001f,10000); })) m_InteractionDraftDirty=true;
+        bool apply=VansEditorWidgets::BooleanProperty("Enable Interaction", u8"启用运行交互", &m_InteractionDraft.enabled, true);
+        if (VansEditorWidgets::BooleanProperty("Camera-centered Pixel Snapping", u8"跟随相机对齐", &m_InteractionDraft.window.cameraCentered, true)) m_InteractionDraftDirty=true;
+        if (VansEditorWidgets::PropertyRow(u8"世界原点 XZ", [&] { return ImGui::DragFloat2("World Minimum XZ",&m_InteractionDraft.window.worldRect.x,0.1f); })) m_InteractionDraftDirty=true;
+        if (VansEditorWidgets::PropertyRow(u8"范围 XZ (m)", [&] { return ImGui::DragFloat2("World Range XZ (m)",&m_InteractionDraft.window.worldRect.z,0.1f,0.001f,10000); })) m_InteractionDraftDirty=true;
         int resolution[2]={static_cast<int>(m_InteractionDraft.window.resolution.x),static_cast<int>(m_InteractionDraft.window.resolution.y)};
-        if (VansGraphics::VansEditorWidgets::PropertyRow("Window Resolution", [&] { return ImGui::InputInt2("Window Resolution",resolution); }))
+        if (VansEditorWidgets::PropertyRow(u8"窗口分辨率", [&] { return ImGui::InputInt2("Window Resolution",resolution); }))
         {
             m_InteractionDraftDirty=true;
             for (int i=0;i<2;++i) m_InteractionDraft.window.resolution[i]=static_cast<unsigned>(std::max(resolution[i],0));
         }
         const auto resources=renderAPI.QueryAvailableRenderTextures({});
-        const auto texture=[&](const char* label,std::string& key)
+        const auto texture=[&](const char* label,const char* caption,std::string& key)
         {
             const auto selected=std::find_if(resources.begin(),resources.end(),[&](const auto& resource){return resource.resourceKey==key;});
             const char* name=key.empty()?"Neutral":selected==resources.end()?key.c_str():selected->name.c_str();
-            if (ImGui::BeginCombo(label,name))
+            if (VansEditorWidgets::VansPropertyCombo combo{label,name,0,caption,true})
             {
                 if (ImGui::Selectable("Neutral",key.empty())) {key.clear();m_InteractionDraftDirty=true;}
                 for (const auto& resource : resources)
@@ -793,25 +848,25 @@ void VansTerrainWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
                     {key=resource.resourceKey;m_InteractionDraft.window.resolution={resource.width,resource.height};m_InteractionDraftDirty=true;}
                     ImGui::PopID();
                 }
-                ImGui::EndCombo();
             }
         };
-        texture("Albedo RT",m_InteractionDraft.albedo);
-        texture("World Normal RT",m_InteractionDraft.normal);
-        texture("Height RT",m_InteractionDraft.height);
-        if (VansGraphics::VansEditorWidgets::PropertyRow("Albedo Strength", [&] { return ImGui::SliderFloat("Albedo Strength",&m_InteractionDraft.albedoStrength,0,1); })) m_InteractionDraftDirty=true;
-        if (VansGraphics::VansEditorWidgets::PropertyRow("Normal Strength", [&] { return ImGui::SliderFloat("Normal Strength",&m_InteractionDraft.normalStrength,0,1); })) m_InteractionDraftDirty=true;
-        if (VansGraphics::VansEditorWidgets::PropertyRow("Height Channel Weights", [&] { return ImGui::DragFloat4("Height Channel Weights",&m_InteractionDraft.heightWeights.x,0.01f); })) m_InteractionDraftDirty=true;
-        if (VansGraphics::VansEditorWidgets::PropertyRow("Displacement Bound (m)", [&] { return ImGui::DragFloat("Displacement Bound (m)",&m_InteractionDraft.maxDisplacementMeters,0.001f,0,10); })) m_InteractionDraftDirty=true;
-        if (VansGraphics::VansEditorWidgets::PropertyRow("Window Edge Fade (m)", [&] { return ImGui::DragFloat("Window Edge Fade (m)",&m_InteractionDraft.edgeFadeMeters,0.01f,0,100); })) m_InteractionDraftDirty=true;
-        apply=ImGui::Button("Apply Interaction") || apply;
+        texture("Albedo RT",u8"颜色 RT",m_InteractionDraft.albedo);
+        texture("World Normal RT",u8"世界法线 RT",m_InteractionDraft.normal);
+        texture("Height RT",u8"高度 RT",m_InteractionDraft.height);
+        if (VansEditorWidgets::CompactPropertyRow(u8"颜色强度", [&] { return ImGui::SliderFloat("Albedo Strength",&m_InteractionDraft.albedoStrength,0,1); })) m_InteractionDraftDirty=true;
+        if (VansEditorWidgets::CompactPropertyRow(u8"法线强度", [&] { return ImGui::SliderFloat("Normal Strength",&m_InteractionDraft.normalStrength,0,1); })) m_InteractionDraftDirty=true;
+        if (VansEditorWidgets::PropertyRow(u8"高度通道权重", [&] { return ImGui::DragFloat4("Height Channel Weights",&m_InteractionDraft.heightWeights.x,0.01f); })) m_InteractionDraftDirty=true;
+        if (VansEditorWidgets::CompactPropertyRow(u8"位移边界 (m)", [&] { return ImGui::DragFloat("Displacement Bound (m)",&m_InteractionDraft.maxDisplacementMeters,0.001f,0,10); })) m_InteractionDraftDirty=true;
+        if (VansEditorWidgets::CompactPropertyRow(u8"边缘淡出 (m)", [&] { return ImGui::DragFloat("Window Edge Fade (m)",&m_InteractionDraft.edgeFadeMeters,0.01f,0,100); })) m_InteractionDraftDirty=true;
+        apply=VansEditorWidgets::HistoryButton("Apply Interaction",u8"应用交互设置") || apply;
         if (apply)
         {
             const auto result=terrainAPI.ApplyTerrainInteraction(m_InteractionDraft);
             if (result.success) m_InteractionDraftDirty=false;
-            m_StatusMessage=result.success?"Runtime interaction applied":result.message;
+            m_StatusMessage=result.success?u8"运行交互设置已应用":result.message;
         }
     }
+    body.Close();
     ImGui::End();
 }
 

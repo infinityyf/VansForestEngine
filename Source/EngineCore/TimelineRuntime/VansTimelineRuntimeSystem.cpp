@@ -346,13 +346,15 @@ bool VansTimelineRuntimeSystem::PausePreview(const std::string& id)
 }
 
 bool VansTimelineRuntimeSystem::ConfigurePreview(
-	const std::string& id, double playRate, int direction, bool loopPlaybackRange)
+	const std::string& id, double playRate, int direction, bool loopPlaybackRange,
+	bool safeEvents, bool includeSubTimelines)
 {
 	const auto found = m_Previews.find(id);
 	if (found == m_Previews.end()) return false;
 	return m_Sessions->ConfigurePlayback(found->second, playRate, direction,
 		loopPlaybackRange ? VansTimelineLoopMode::Loop : VansTimelineLoopMode::None,
-		loopPlaybackRange ? INT32_MAX : 1);
+		loopPlaybackRange ? INT32_MAX : 1) &&
+		m_Sessions->SetPreviewOptions(found->second, safeEvents, includeSubTimelines);
 }
 
 bool VansTimelineRuntimeSystem::SeekPreview(

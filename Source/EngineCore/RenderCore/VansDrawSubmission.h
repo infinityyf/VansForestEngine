@@ -92,6 +92,7 @@ namespace VansGraphics
 		std::uint64_t orderGroup = 0;
 		std::uint64_t stableOrder = 0;
 		float cameraDepth = 0.0f;
+		bool isStaticShadowCaster = false; // 仅 CPU 分批分类，不进入实例 ABI 或排序键。
 		// 清空全部值，仅保留 descriptor 数组容量；不保留任何可绘制状态。
 		void Reset();
 	};
@@ -131,39 +132,38 @@ namespace VansGraphics
 			}
 			m_Entries.resize(sourceCount);
 		}
-        // Positive admission is valid only inside the same frozen recording
-        // context. Failed or unvisited sources always follow the full builder.
-        const VansDrawPacket* FindReusable(std::size_t source, const void* identity) const
-        {
-            if (source >= m_Entries.size() || m_Context.recordingSerial == 0)
-                return nullptr;
-            const auto& entry = m_Entries[source];
-            return entry.generation == m_Generation && entry.identity == identity ? &entry.packet : nullptr;
-        }
-        bool CanReuse(std::size_t source,const void* identity) const
-        {
-            return FindReusable(source,identity)!=nullptr;
-        }
-        bool TryReuse(std::size_t source,const void* identity,std::int32_t view,VansDrawPacket& packet) const
-        {
-            const auto* reused=FindReusable(source,identity);
-            if (!reused) return false;
-            packet=*reused;
-            packet.instanceData.passUser0=view;
-            return true;
-        }
+		const VansDrawPacket* FindReusable(std::size_t source, const void* identity) const
+		{
+			if (source >= m_Entries.size() || m_Context.recordingSerial == 0) return nullptr;
+			const auto& entry = m_Entries[source];
+			return entry.generation == m_Generation && entry.identity == identity ? &entry.packet : nullptr;
+		}
+		struct PreparedPacket
+		{
+			const VansDrawPacket* packet = nullptr;
+			bool outputPrepared = false;
+		};
+		template<class BuildPacket>
+		PreparedPacket Prepare(std::size_t source, const void* identity,
+			BuildPacket&& build, VansDrawPacket& scratch)
+		{
+			if (const auto* ready = FindReusable(source, identity)) return {ready, false};
+			if (source >= m_Entries.size() || m_Context.recordingSerial == 0)
+				return std::forward<BuildPacket>(build)(scratch) ? PreparedPacket{&scratch, true} : PreparedPacket{};
+			auto& entry = m_Entries[source];
+			entry.generation = 0;
+			if (!std::forward<BuildPacket>(build)(scratch)) return {};
+			entry.packet = scratch; entry.identity = identity; entry.generation = m_Generation;
+			return {&entry.packet, true};
+		}
 		template<class BuildPacket>
 		bool Build(std::size_t source, const void* identity, std::int32_t view,
 			BuildPacket&& build, VansDrawPacket& packet)
 		{
-            if (TryReuse(source,identity,view,packet)) return true;
-            if (source>=m_Entries.size() || m_Context.recordingSerial==0)
-                return std::forward<BuildPacket>(build)(packet);
-            auto& entry=m_Entries[source];
-            entry.generation=0;
-            if (!std::forward<BuildPacket>(build)(packet)) return false;
-            entry.packet=packet;entry.identity=identity;entry.generation=m_Generation;
-            packet.instanceData.passUser0=view;
+			const auto prepared = Prepare(source, identity, std::forward<BuildPacket>(build), packet);
+			if (!prepared.packet) return false;
+			if (!prepared.outputPrepared) packet = *prepared.packet;
+			packet.instanceData.passUser0 = view;
 			return true;
 		}
 	private:
@@ -176,6 +176,30 @@ namespace VansGraphics
 		Context m_Context;
 		std::uint64_t m_Generation = 1;
 		std::vector<Entry> m_Entries;
+	};
+
+	enum class VansShadowPacketMaterialization { All, DynamicOnly };
+	// 仅连接当前 view 的准备与物化；冻结源仍由原 frame-reuse owner 持有。
+	struct VansPreparedShadowDraw
+	{
+		struct StabilityObservation { VansRenderProxyHandle proxy; glm::mat4 model; };
+		struct Source
+		{
+			const VansDrawPacket* frozen = nullptr;
+			std::size_t ownedIndex = 0;
+			bool isStatic = false;
+		};
+		std::vector<Source> sources;
+		std::vector<VansDrawPacket> ownedPackets;
+		std::vector<StabilityObservation> stabilityObservations;
+		std::uint64_t sceneEpoch = 0, recordingSerial = 0;
+		bool ready = false;
+		const VansDrawPacket* Resolve(const Source& source) const
+		{
+			return source.frozen ? source.frozen :
+				(source.ownedIndex < ownedPackets.size() ? &ownedPackets[source.ownedIndex] : nullptr);
+		}
+		void ReleaseReferences() { sources.clear(); stabilityObservations.clear(); ready = false; }
 	};
 
 	// Packet state is frozen after batching until all Record calls finish.
@@ -227,20 +251,22 @@ namespace VansGraphics
 	class VansDrawPacketWriter final
 	{
 	public:
-		explicit VansDrawPacketWriter(VansDrawSubmissionList& submission) : m_Submission(submission)
+		explicit VansDrawPacketWriter(std::vector<VansDrawPacket>& packets) : m_Packets(packets) {}
+		explicit VansDrawPacketWriter(VansDrawSubmissionList& submission) : m_Packets(submission.packets)
 		{
-			m_Submission.batches.clear();
-			m_Submission.instanceData.clear();
-			m_Submission.stats = {};
+			submission.batches.clear();
+			submission.instanceData.clear();
+			submission.stats = {};
 		}
-		~VansDrawPacketWriter() { m_Submission.packets.resize(m_Count); }
+		~VansDrawPacketWriter() { m_Packets.resize(m_Count); }
+		std::size_t Count() const { return m_Count; }
 		VansDrawPacketWriter(const VansDrawPacketWriter&) = delete;
 		VansDrawPacketWriter& operator=(const VansDrawPacketWriter&) = delete;
 
 		// The frozen packet replaces every field and can reuse destination descriptor storage.
 		void AppendReused(const VansDrawPacket& frozen, std::int32_t view)
 		{
-			auto& packets = m_Submission.packets;
+			auto& packets = m_Packets;
 			if (m_Count == packets.size())
 				packets.push_back(frozen);
 			else
@@ -252,14 +278,14 @@ namespace VansGraphics
 		template<class BuildPacket>
 		void Append(BuildPacket&& build)
 		{
-			auto& packets = m_Submission.packets;
+			auto& packets = m_Packets;
 			if (m_Count == packets.size()) packets.emplace_back();
 			else packets[m_Count].Reset();
 			if (std::forward<BuildPacket>(build)(packets[m_Count])) ++m_Count;
 		}
 
 	private:
-		VansDrawSubmissionList& m_Submission;
+		std::vector<VansDrawPacket>& m_Packets;
 		std::size_t m_Count = 0;
 	};
 
@@ -273,6 +299,8 @@ namespace VansGraphics
 	class VansDrawSubmission
 	{
 	public:
+		static bool MaterializeShadowPackets(const VansPreparedShadowDraw& prepared,
+			VansShadowPacketMaterialization mode, std::int32_t view, VansDrawSubmissionList& submission);
 		static bool BuildGeometryPacket(VkDevice& device, VansMesh& mesh, VansGraphicsShader& shader,
 			const std::vector<VkDescriptorSetLayout>& layouts, const std::vector<VkDescriptorSet>& sets,
 			GlobalStateData globalState, VansDrawPacket& packet);

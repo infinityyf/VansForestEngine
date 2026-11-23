@@ -7,10 +7,62 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 
 namespace
 {
 constexpr std::uint64_t MaxLuaChunkBytes = 64 * 1024 * 1024;
+char projectPathKey;
+char projectPatternsKey;
+char fileModulesKey;
+
+std::string RegistryString(lua_State* state, const void* key)
+{
+    lua_rawgetp(state, LUA_REGISTRYINDEX, key);
+    const char* value = lua_tostring(state, -1);
+    std::string result = value ? value : "";
+    lua_pop(state, 1);
+    return result;
+}
+
+void SetRegistryString(lua_State* state, const void* key, const std::string& value)
+{
+    lua_pushlstring(state, value.data(), value.size());
+    lua_rawsetp(state, LUA_REGISTRYINDEX, key);
+}
+
+template<class Visit>
+void ForEachLuaPath(std::string_view path, Visit visit)
+{
+    while (!path.empty())
+    {
+        const auto separator = path.find(LUA_PATH_SEP);
+        visit(path.substr(0, separator));
+        if (separator == std::string_view::npos)
+            break;
+        path.remove_prefix(separator + 1);
+    }
+}
+
+void ForgetFileModules(lua_State* state)
+{
+    lua_rawgetp(state, LUA_REGISTRYINDEX, &fileModulesKey);
+    lua_getfield(state, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+    if (lua_istable(state, -2) && lua_istable(state, -1))
+    {
+        lua_pushnil(state);
+        while (lua_next(state, -3) != 0)
+        {
+            lua_pop(state, 1);
+            lua_pushvalue(state, -1);
+            lua_pushnil(state);
+            lua_rawset(state, -4);
+        }
+    }
+    lua_pop(state, 2);
+    lua_newtable(state);
+    lua_rawsetp(state, LUA_REGISTRYINDEX, &fileModulesKey);
+}
 
 std::filesystem::path DecodeLuaPath(const char* filename)
 {
@@ -164,6 +216,13 @@ int SearchLuaModule(lua_State* state)
     if (!path)
         return luaL_error(state, "'package.path' must be a string");
     const int resultCount = LoadLuaModule(state, name, path);
+    if (resultCount == 2)
+    {
+        lua_rawgetp(state, LUA_REGISTRYINDEX, &fileModulesKey);
+        lua_pushboolean(state, 1);
+        lua_setfield(state, -2, name);
+        lua_pop(state, 1);
+    }
     return resultCount == 0 ? lua_error(state) : resultCount;
 }
 
@@ -193,6 +252,9 @@ int VansLoadLuaFile(lua_State* state, const std::filesystem::path& path)
 
 void VansInstallLuaFileReaders(lua_State* state)
 {
+    lua_newtable(state);
+    lua_rawsetp(state, LUA_REGISTRYINDEX, &fileModulesKey);
+
     lua_pushcfunction(state, LuaLoadFile);
     lua_setglobal(state, "loadfile");
     lua_pushcfunction(state, LuaDoFile);
@@ -206,4 +268,59 @@ void VansInstallLuaFileReaders(lua_State* state)
     lua_pushcclosure(state, SearchLuaModule, 1);
     lua_rawseti(state, -2, 2); // Lua 源文件搜索。preload 与原生动态库搜索保持原有顺序。
     lua_pop(state, 2);
+}
+
+void VansInstallLuaProjectSearchPath(lua_State* state, const std::filesystem::path& projectRoot,
+    const std::vector<std::string>& relativeRoots, bool reloadModules)
+{
+    if (!state)
+        return;
+
+    const auto root = projectRoot.lexically_normal();
+    const auto projectPath = root.generic_u8string();
+    std::string patterns;
+    Vans::VansDirectoryMount project;
+    if (!relativeRoots.empty() && !Vans::VansMountDirectory(root, project))
+    {
+        for (const auto& relative : relativeRoots)
+        {
+            std::filesystem::path directory;
+            if (project.ResolvePath(std::filesystem::u8path(relative), directory) ||
+                directory.generic_u8string().find_first_of(";?") != std::string::npos)
+                continue;
+            patterns += (directory / "?.lua").generic_u8string() + LUA_PATH_SEP;
+            patterns += (directory / "?" / "init.lua").generic_u8string() + LUA_PATH_SEP;
+        }
+    }
+    const auto previousPatterns = RegistryString(state, &projectPatternsKey);
+    if (!reloadModules && patterns == previousPatterns && projectPath == RegistryString(state, &projectPathKey))
+        return;
+
+    lua_getglobal(state, "package");
+    if (!lua_istable(state, -1))
+    {
+        lua_pop(state, 1);
+        return;
+    }
+
+    SetRegistryString(state, &projectPatternsKey, patterns);
+    lua_getfield(state, -1, "path");
+    const char* currentPath = lua_tostring(state, -1);
+    std::unordered_set<std::string_view> ownedPatterns;
+    ForEachLuaPath(previousPatterns, [&](std::string_view pattern) { ownedPatterns.insert(pattern); });
+    ForEachLuaPath(currentPath ? currentPath : "", [&](std::string_view pattern)
+    {
+        if (!ownedPatterns.count(pattern))
+        {
+            patterns.append(pattern);
+            patterns += LUA_PATH_SEP;
+        }
+    });
+    lua_pop(state, 1);
+    lua_pushlstring(state, patterns.data(), patterns.size());
+    lua_setfield(state, -2, "path");
+    lua_pop(state, 1);
+    ForgetFileModules(state);
+
+    SetRegistryString(state, &projectPathKey, projectPath);
 }

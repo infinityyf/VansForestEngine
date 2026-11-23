@@ -1,4 +1,5 @@
 #include "VansPunctualShadowManager.h"
+#include "../../../../EngineAssets/Shaders/Lights/PunctualShadowOwner.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,18 +15,20 @@ namespace
 	constexpr uint32_t kMaxStaleBoostFrames = 16;
 	constexpr float kAtlasFadeInStep = 1.0f / 6.0f;
 	constexpr float kAtlasFadeOutStep = 1.0f / 8.0f;
-	constexpr uint32_t kShadowOwnerSignature = 0xA5000000u;
-	constexpr uint32_t kShadowOwnerAtlasShift = 16u;
+	static_assert(LIGHT_MAX_POINT_COUNT <= PUNCTUAL_SHADOW_OWNER_INDEX_MASK + 1u &&
+		LIGHT_MAX_SPOT_COUNT <= PUNCTUAL_SHADOW_OWNER_INDEX_MASK + 1u &&
+		LIGHT_MAX_RECT_COUNT <= PUNCTUAL_SHADOW_OWNER_INDEX_MASK + 1u,
+		"Punctual shadow owner index must cover every uploaded light slot");
 
 	uint32_t BuildShadowOwnerKey(
 		VansGraphics::VansPunctualShadowLightType type,
 		uint32_t gpuLightIndex,
 		uint32_t atlasIndex)
 	{
-		return kShadowOwnerSignature |
-			((atlasIndex & 0x3u) << kShadowOwnerAtlasShift) |
-			((static_cast<uint32_t>(type) & 0x3u) << 8u) |
-			(gpuLightIndex & 0xffu);
+		return PUNCTUAL_SHADOW_OWNER_SIGNATURE |
+			((atlasIndex & 0x3u) << PUNCTUAL_SHADOW_OWNER_ATLAS_SHIFT) |
+			((static_cast<uint32_t>(type) & 0x3u) << PUNCTUAL_SHADOW_OWNER_TYPE_SHIFT) |
+			(gpuLightIndex & PUNCTUAL_SHADOW_OWNER_INDEX_MASK);
 	}
 
 	bool NearlyEqual(float a, float b, float epsilon = kEpsilon)

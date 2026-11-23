@@ -11,8 +11,8 @@
 #include "../EngineAPILayer/Public/IReflectionProbeEditorAPI.h"
 #include "../EngineAPILayer/Public/IRenderEditorAPI.h"
 #include "imgui.h"
-#include "../Util/VansInputManager.h"
 #include "../Util/VansLog.h"
+
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -360,6 +360,7 @@ void VansGizmos::Draw(Vans::EditorAPI::IEngineEditorAPI& api,
         {
             const glm::mat4 viewProjection = camera->GetProjectiveMatrix() * camera->GetViewMatrix();
             ImDrawList* drawList = ImGui::GetWindowDrawList();
+            drawList->PushClipRect(windowPos, ImVec2(windowPos.x + windowSize.x, windowPos.y + windowSize.y), true);
             auto project = [&](const glm::vec3& world, ImVec2& screen) -> bool
             {
                 glm::vec4 clip = viewProjection * glm::vec4(world, 1.0f);
@@ -406,6 +407,7 @@ void VansGizmos::Draw(Vans::EditorAPI::IEngineEditorAPI& api,
                             bone.name.c_str());
                 }
             }
+            drawList->PopClipRect();
         }
     }
 
@@ -529,19 +531,19 @@ void VansGizmos::Draw(Vans::EditorAPI::IEngineEditorAPI& api,
 
 void VansGizmos::HandleHotkeys()
 {
-    // Only fire when no text widget is active (avoids conflicts with input fields)
-    if (ImGui::GetIO().WantCaptureKeyboard) return;
+    // Edit 工具读取当前 ImGui 帧，不能借用只面向 Play 的引擎输入状态。
+    if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
+        ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput || ImGui::GetIO().AppFocusLost ||
+        ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return;
 
-    auto& input = Vans::VansInputManager::Get();
+    if (ImGui::IsKeyPressed(ImGuiKey_W, false)) m_Mode  = GizmoMode::Translate;
+    if (ImGui::IsKeyPressed(ImGuiKey_E, false)) m_Mode  = GizmoMode::Rotate;
+    if (ImGui::IsKeyPressed(ImGuiKey_R, false)) m_Mode  = GizmoMode::Scale;
 
-    if (input.IsKeyPressed(GLFW_KEY_W)) m_Mode  = GizmoMode::Translate;
-    if (input.IsKeyPressed(GLFW_KEY_E)) m_Mode  = GizmoMode::Rotate;
-    if (input.IsKeyPressed(GLFW_KEY_R)) m_Mode  = GizmoMode::Scale;
-
-    if (input.IsKeyPressed(GLFW_KEY_X))
+    if (ImGui::IsKeyPressed(ImGuiKey_X, false))
         m_Space = (m_Space == GizmoSpace::World) ? GizmoSpace::Local : GizmoSpace::World;
 
-    if (input.IsKeyPressed(GLFW_KEY_ESCAPE))
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
         Vans::VansEditorSelectionService::Get().Clear("GizmoDelete");
 }
 

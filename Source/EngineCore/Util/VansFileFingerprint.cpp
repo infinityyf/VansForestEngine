@@ -95,7 +95,7 @@ bool ComputeFileFingerprint(
 std::int64_t FileWriteTimeTicks(const VansReadFileMetadata& metadata)
 {
 #ifdef _WIN32
-	// 保持现有 MSVC .vtex/.vmesh 缓存中自 1601 年起的 100 ns 时间刻度。
+	// 保持现有 MSVC .vmesh 缓存中自 1601 年起的 100 ns 时间刻度。
 	constexpr std::int64_t windowsEpochOffset = 11644473600LL;
 	return (metadata.modifiedSeconds + windowsEpochOffset) * 10000000LL + metadata.modifiedNanoseconds / 100;
 #else

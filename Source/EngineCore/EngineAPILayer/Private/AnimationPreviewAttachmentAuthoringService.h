@@ -3,6 +3,7 @@
 #include "AnimationPreviewWriteToken.h"
 #include "../Public/EngineDTOs.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -40,6 +41,9 @@ namespace Vans::EditorAPI
 			VansGraphics::VansScene& scene,
 			const std::string& targetEntityGuid,
 			const std::string& targetAnimationComponentGuid);
+		std::function<void()> PrepareSavedTransforms(AnimationPreviewWriteToken writeToken,
+			std::uint64_t expectedRevision, const VansGraphics::VansScene& scene,
+			const std::vector<std::string>& entities);
 		bool EndSession(
 			AnimationPreviewSessionId sessionId,
 			std::string& error);
@@ -50,12 +54,6 @@ namespace Vans::EditorAPI
 
 	private:
 		struct Impl;
-		friend class AnimationPreviewAdoptService;
-		bool AdoptLocalTransforms(
-			AnimationPreviewWriteToken writeToken,
-			std::uint64_t expectedRevision,
-			VansGraphics::VansScene& scene,
-			const std::vector<std::string>& entities);
 		std::unique_ptr<Impl> m_Impl;
 	};
 }

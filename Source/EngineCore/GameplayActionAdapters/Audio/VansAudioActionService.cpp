@@ -118,7 +118,7 @@ VansActionCommandResult VansAudioActionService::Execute(const VansActionCommand&
 		voice->SetLoop(true);
 		voice->SetVolume(asset->GetVolume() * volume);
 		voice->SetPitch(asset->GetPitch() * pitch);
-		voice->SetBusGain(m_Audio.GetEffectiveBusGain(voice->GetBusName()));
+		m_Audio.ApplyVoiceMix(*voice);
 		voice->Play();
 		return { VansActionError::None, m_Loops.Emplace(Loop{ std::move(source) }) };
 	}
@@ -165,10 +165,7 @@ void VansAudioActionService::Tick(double deltaSeconds)
 	{
 		auto* voice = loop.source->GetVoice();
 		voice->Tick();
-		const auto& bus = voice->GetBusName();
-		voice->SetBusGain(m_Audio.GetEffectiveBusGain(bus));
-		voice->SetBusLowpassHighFrequencyGain(
-			m_Audio.GetEffectiveBusLowpassHighFrequencyGain(bus));
+		m_Audio.ApplyVoiceMix(*voice);
 		if (loop.fadeRemaining > 0.0f)
 		{
 			loop.fadeRemaining = std::max(0.0f, loop.fadeRemaining - static_cast<float>(std::max(0.0, deltaSeconds)));

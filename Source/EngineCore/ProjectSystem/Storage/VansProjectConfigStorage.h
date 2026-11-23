@@ -5,6 +5,7 @@
 
 namespace Vans
 {
+struct VansFileReadSnapshot;
 	struct RecentProjectEntry;
 	struct VansProjectConfig;
 
@@ -14,7 +15,8 @@ namespace Vans
 		static bool LoadProjectConfig(
 			const std::string& filePath,
 			VansProjectConfig& config,
-			std::string& error);
+			std::string& error,
+			VansFileReadSnapshot* snapshot = nullptr);
 
 		static bool SaveProjectConfig(
 			const std::string& filePath,

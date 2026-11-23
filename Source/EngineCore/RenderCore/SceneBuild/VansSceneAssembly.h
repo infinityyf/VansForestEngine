@@ -14,15 +14,15 @@ public:
 		VansScene& scene,
 		VkDevice& device,
 		const Vans::VansSceneObjectBuildPlan& objectBuildPlan,
-		const std::string& projectRoot);
+		const Vans::VansSceneProjectContext& project);
 
 	static Vans::VansSceneEntityBatchResult CreateEntityBatch(
 		VansScene& scene,
 		VkDevice& device,
 		const Vans::VansSceneObjectBuildPlan& buildPlan,
-		const std::string& projectRoot);
+		const Vans::VansSceneProjectContext& project);
 	// 对象和环境源发布完成后装配导航、AI 与 Timeline；追加对象复用现有 owner。
-	static VansSceneObjectBuildResult InitializeDomains(VansScene& scene);
+	static VansSceneObjectBuildResult InitializeDomains(VansScene& scene, const Vans::VansSceneProjectContext& project);
 
 private:
 	explicit VansSceneAssembly(VansScene& scene)
@@ -43,12 +43,12 @@ private:
 	VansSceneObjectBuildResult BuildObjectsInternal(
 		VkDevice& device,
 		const Vans::VansSceneObjectBuildPlan& objectBuildPlan,
-		const std::string& projectRoot);
+		const Vans::VansSceneProjectContext& project);
 	Vans::VansSceneEntityBatchResult CreateEntityBatchInternal(
 		VkDevice& device,
 		const Vans::VansSceneObjectBuildPlan& buildPlan,
-		const std::string& projectRoot);
-	VansSceneObjectBuildResult InitializeDomainsInternal();
+		const Vans::VansSceneProjectContext& project);
+	VansSceneObjectBuildResult InitializeDomainsInternal(const Vans::VansSceneProjectContext& project);
 
 	VansScene& m_Scene;
 	decltype(VansScene::m_SceneObjects)& m_SceneObjects;

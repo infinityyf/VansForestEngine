@@ -4,6 +4,7 @@
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace Vans
@@ -37,9 +38,11 @@ namespace Vans::EditorAPI
         virtual void ProcessPendingRenderResourceChanges() = 0;
 		virtual ApplyCommandRecordingSettingsResult SetCommandRecordingSettings(
 			const CommandRecordingSettingsSnapshot& settings) = 0;
-		virtual std::vector<RenderTexturePreview> QueryRenderTexturePreviews(
-			RenderTextureFilter filter) const = 0;
-		virtual std::vector<RenderTextureSourceInfo> QueryAvailableRenderTextures(RenderTextureFilter filter) const = 0;
+        virtual std::vector<RenderTexturePreview> QueryRenderTextureDiagnostics(RenderTextureDiagnosticGroup group,
+            std::string_view resourceKey = {}, std::uint32_t layer = 0, std::uint32_t mip = 0) const = 0;
+        virtual void FinishRenderTextureDiagnostics() = 0;
+        virtual RenderTexturePreview QueryReflectionProbePreview(ReflectionProbePreviewRequest request) const = 0;
+        virtual std::vector<RenderTextureSourceInfo> QueryAvailableRenderTextures(RenderTextureSearch search) const = 0;
 		virtual RenderTexturePreviewRegistrationResult RegisterRenderTexturePreview(const std::string& resourceKey, const RenderTexturePreviewViewSpec& view) = 0;
 		virtual void UnregisterRenderTexturePreview(std::uint64_t registration) = 0;
 		virtual std::vector<RenderTexturePreview> QueryRegisteredRenderTexturePreviews() const = 0;

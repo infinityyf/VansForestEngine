@@ -874,30 +874,49 @@ bool VansAnimationController::SetAnimationRig(
 	VansGroundQueryProfileResolver queryProfileResolver,
 	std::string& error)
 {
+	auto prepared = PrepareAnimationRigReplacement(std::move(rig), std::move(queryProfileResolver), error);
+	if (!prepared) return false;
+	CommitAnimationRigReplacement(std::move(*prepared));
+	return true;
+}
+
+std::optional<VansAnimationController::PreparedRigReplacement> VansAnimationController::PrepareAnimationRigReplacement(
+	VansCompiledAnimationRig rig, VansGroundQueryProfileResolver queryProfileResolver, std::string& error) const
+{
 	error.clear();
 	auto candidateRig = std::make_unique<VansCompiledAnimationRig>(std::move(rig));
 	if (!candidateRig->skeleton || candidateRig->skeleton->bones.empty())
 	{
 		error = "Animation Controller requires a compiled Rig bound to a Skeleton";
-		return false;
+		return std::nullopt;
 	}
 	const Skeleton* compiledSkeleton = candidateRig->skeleton;
 	if (!candidateRig->BindSkeleton(*compiledSkeleton, error))
-		return false;
+		return std::nullopt;
 	std::unique_ptr<VansProceduralGraphRuntime> candidateRuntime;
 	if (m_TargetPostProcessGraph)
 	{
 		candidateRuntime = std::make_unique<VansProceduralGraphRuntime>();
 		if (!candidateRuntime->Configure(*m_TargetPostProcessGraph, *candidateRig,
 			queryProfileResolver, error))
-			return false;
+			return std::nullopt;
 		if (m_ProceduralRuntime) candidateRuntime->TransferStateForRigReplacement(*m_ProceduralRuntime);
 	}
-	m_AnimationRig = std::move(candidateRig);
-	m_QueryProfileResolver = std::move(queryProfileResolver);
+	return PreparedRigReplacement{std::move(candidateRig), std::move(candidateRuntime), std::move(queryProfileResolver)};
+}
+
+std::optional<VansAnimationController::PreparedRigReplacement> VansAnimationController::PrepareAnimationRigReplacement(
+	VansCompiledAnimationRig rig, std::string& error) const
+{
+	return PrepareAnimationRigReplacement(std::move(rig), m_QueryProfileResolver, error);
+}
+
+void VansAnimationController::CommitAnimationRigReplacement(PreparedRigReplacement prepared)
+{
+	m_AnimationRig = std::move(prepared.rig);
+	m_QueryProfileResolver = std::move(prepared.queryProfileResolver);
 	if (m_TargetPostProcessGraph)
-		m_ProceduralRuntime = std::move(candidateRuntime);
-	return true;
+		m_ProceduralRuntime = std::move(prepared.runtime);
 }
 
 bool VansAnimationController::ReplaceAnimationRig(
@@ -1460,6 +1479,11 @@ void VansAnimationController::ReplaceParameterDefinitions(const VansAnimationCon
 		const auto old = m_Parameters.find(name);
 		if (old != m_Parameters.end() && old->second.type == parameter.type) parameter = old->second;
 	}
+	m_Parameters = std::move(parameters);
+}
+
+void VansAnimationController::ReplaceParameters(std::unordered_map<std::string, AnimatorParameter> parameters)
+{
 	m_Parameters = std::move(parameters);
 }
 

@@ -1,32 +1,9 @@
 #include "VansTimelineTrackExtension.h"
 
-#include "../AssetCore/Serialization/VansSerializedValueAccess.h"
-
-#include <algorithm>
 #include <unordered_set>
 
 namespace Vans
 {
-namespace
-{
-VansSerializedValue MergeTimelineExtensionData(
-	const VansSerializedValue& base,
-	const VansSerializedValue& overrides)
-{
-	if (base.kind != VansSerializedValue::Kind::Object ||
-		overrides.kind != VansSerializedValue::Kind::Object) return overrides;
-	VansSerializedValue result = base;
-	for (const auto& [name, value] : overrides.objectFields)
-	{
-		auto found = std::find_if(result.objectFields.begin(), result.objectFields.end(),
-			[&](const auto& field) { return field.first == name; });
-		if (found == result.objectFields.end()) result.objectFields.emplace_back(name, value);
-		else found->second = value;
-	}
-	return result;
-}
-}
-
 void VansValidateTimelineExtensionSchema(
 	const VansTimelineTrack& track,
 	const VansTimelineSourceSchema& schema,
@@ -53,7 +30,7 @@ void VansValidateTimelineExtensionSchema(
 	for (const VansTimelineSection& section : track.sections)
 	{
 		const VansSerializedValue effectiveData = section.extensionData
-			? MergeTimelineExtensionData(track.extensionData, *section.extensionData)
+			? VansMergeTimelineExtensionData(track.extensionData, *section.extensionData)
 			: track.extensionData;
 		if (section.extensionData)
 		{
@@ -103,7 +80,7 @@ bool VansCompileTimelineExtensionSchema(
 		VansTimelineCompiledDataView view = trackData;
 		if (section.extensionData)
 		{
-			const VansSerializedValue merged = MergeTimelineExtensionData(
+			const VansSerializedValue merged = VansMergeTimelineExtensionData(
 				track.extensionData, *section.extensionData);
 			valid = writer.WriteSchema(schema, merged, view, diagnostics, section.id) && valid;
 		}

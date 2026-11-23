@@ -8,7 +8,7 @@ struct ForestRuntimeHandle
 
 FOREST_RUNTIME_API int ForestRuntime_GetAbiVersion()
 {
-	return 1;
+	return ForestRuntimeAbiVersion;
 }
 
 FOREST_RUNTIME_API ForestRuntimeHandle* ForestRuntime_Create()
@@ -40,9 +40,9 @@ FOREST_RUNTIME_API int ForestRuntime_LoadCurrentScene(ForestRuntimeHandle* runti
 	return runtime && runtime->m_Host.LoadCurrentScene() ? 1 : 0;
 }
 
-FOREST_RUNTIME_API int ForestRuntime_Tick(ForestRuntimeHandle* runtime, float deltaTimeSeconds)
+FOREST_RUNTIME_API int ForestRuntime_Tick(ForestRuntimeHandle* runtime)
 {
-	return runtime && runtime->m_Host.Tick(deltaTimeSeconds) ? 1 : 0;
+	return runtime && runtime->m_Host.Tick() ? 1 : 0;
 }
 
 FOREST_RUNTIME_API int ForestRuntime_RenderFrame(ForestRuntimeHandle* runtime)

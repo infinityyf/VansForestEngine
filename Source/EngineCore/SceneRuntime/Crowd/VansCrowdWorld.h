@@ -19,6 +19,9 @@ struct VansCrowdRoute
     std::vector<glm::vec3> points;
     std::uint32_t count = 0;
     float halfWidth = 1.0f;
+    // Mark matching world-space waypoints on the routes that meet at a junction.
+    std::vector<std::uint32_t> junctionPoints;
+    std::uint16_t junctionWeight = 1;
 };
 
 struct VansCrowdMovementSettings
@@ -95,6 +98,20 @@ public:
         float heading, std::string& error);
 
 private:
+    struct Exit
+    {
+        std::size_t route;
+        float progress;
+        std::uint64_t cumulativeWeight;
+    };
+
+    struct JunctionVisit
+    {
+        float progress;
+        std::size_t point;
+        std::size_t junction;
+    };
+
     struct Route
     {
         std::vector<glm::vec3> points;
@@ -102,8 +119,8 @@ private:
         float halfWidth = 0.0f;
         glm::dvec3 boundsMin{0.0};
         glm::dvec3 boundsMax{0.0};
-        std::size_t firstAgent = 0;
-        std::size_t endAgent = 0;
+        std::vector<std::size_t> residents;
+        std::vector<JunctionVisit> junctions;
     };
 
     struct Agent
@@ -113,15 +130,21 @@ private:
         float schedule = 0.0f;
         glm::vec3 velocity{0.0f};
         std::uint64_t controlToken = 0;
+        std::size_t routeSlot = 0;
+        std::uint32_t choiceState = 0;
+        std::size_t nextJunction = 0;
     };
 
     static glm::vec3 Sample(const Route& route, float progress, glm::vec2& tangent);
     static float ProjectForward(const Route& route, float progress, const glm::vec2& position, float advance);
+    static std::size_t NextJunction(const Route& route, float progress);
     void Step(float delta, const VansCrowdActivityRange& range);
+    void ChooseExit(std::size_t resident, std::size_t junction);
 
     VansCrowdMovementSettings m_Settings;
     std::unique_ptr<VansNavigationAvoidance> m_Avoidance;
     std::vector<Route> m_Routes;
+    std::vector<std::vector<Exit>> m_Junctions;
     std::vector<Agent> m_Agents;
     std::vector<VansCrowdAgentMotion> m_Motion;
     std::vector<int> m_AvoidanceIndices;

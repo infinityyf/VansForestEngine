@@ -1,4 +1,5 @@
 #include "VansAssetDatabase.h"
+#include "VansAssetObjectRepository.h"
 #include "VansTextureResidentMip.h"
 #include "VansDerivedArtifactLayout.h"
 #include "Importers/VansTextureCooker.h"
@@ -291,9 +292,73 @@ bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePat
     return RegisterOrRefresh(sourcePath, policy, error, artifactCooked, nullptr);
 }
 
+bool VansAssetDatabase::RegisterNew(const std::filesystem::path& sourcePath,
+    VansAssetGuid expectedGuid, VansAssetRecord& registered, std::string& error)
+{
+    return RegisterOrRefresh(sourcePath, VansAssetOperationPolicy::ReadOnly(),
+        error, nullptr, nullptr, &expectedGuid, &registered);
+}
+
+bool VansAssetDatabase::UndoNewRegistration(const VansAssetRecord& registered)
+{
+    std::unique_lock lock(m_Mutex);
+    const auto path = m_ByPath.find(PathKey(registered.sourcePath));
+    const auto record = m_ByGuid.find(registered.guid);
+    if (path == m_ByPath.end() || path->second != registered.guid ||
+        record == m_ByGuid.end() || record->second.generation != registered.generation)
+        return false;
+
+    m_ByPath.erase(path);
+    m_ByGuid.erase(record);
+    m_CatalogRevision.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
 bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePath,
     const VansAssetOperationPolicy& policy, std::string& error, bool* artifactCooked,
-    ScanFingerprints* fingerprints)
+    ScanFingerprints* fingerprints, const VansAssetGuid* expectedNewGuid, VansAssetRecord* registered)
+{
+    VansAssetRecord record;
+    if (!ReadRecord(sourcePath, policy, record, error, artifactCooked, fingerprints))
+        return false;
+
+    const auto key = PathKey(record.sourcePath);
+    std::unique_lock lock(m_Mutex);
+    if (expectedNewGuid && (record.guid != *expectedNewGuid || m_ByPath.count(key) || m_ByGuid.count(record.guid)))
+    {
+        error = "New asset path or GUID is no longer available: " + record.sourcePath.u8string();
+        return false;
+    }
+    if (!ValidateRegistration(record, key, error))
+        return false;
+
+    auto& live = m_ByGuid[record.guid];
+    record.generation = live.generation + 1;
+    const bool newPath = m_ByPath.insert_or_assign(key, record.guid).second;
+    live = std::move(record);
+    if (newPath)
+        m_CatalogRevision.fetch_add(1, std::memory_order_release);
+    if (registered)
+        *registered = live;
+    return true;
+}
+
+bool VansAssetDatabase::PrepareRefresh(const std::filesystem::path& sourcePath,
+    const VansAssetOperationPolicy& policy, VansAssetRecord& record, std::string& error) const
+{
+    if (!ReadRecord(sourcePath, policy, record, error, nullptr, nullptr))
+        return false;
+    std::shared_lock lock(m_Mutex);
+    if (!ValidateRegistration(record, PathKey(record.sourcePath), error))
+        return false;
+    const auto live = m_ByGuid.find(record.guid);
+    record.generation = live == m_ByGuid.end() ? 0 : live->second.generation;
+    return true;
+}
+
+bool VansAssetDatabase::ReadRecord(const std::filesystem::path& sourcePath,
+    const VansAssetOperationPolicy& policy, VansAssetRecord& record, std::string& error,
+    bool* artifactCooked, ScanFingerprints* fingerprints) const
 {
     if (artifactCooked)
         *artifactCooked = false;
@@ -313,12 +378,8 @@ bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePat
 
     const std::filesystem::path metaPath = VansAssetMeta::MetaPathFor(normalized);
     VansAssetMeta meta;
-    if (std::filesystem::exists(metaPath, ec))
-    {
-        if (!VansAssetMetaStorage::Load(metaPath, meta, error))
-            return false;
-    }
-    else
+    VansFileReadSnapshot metaSnapshot;
+    if (!std::filesystem::exists(metaPath, ec))
     {
         if (policy.meta != VansAssetMetaPolicy::CreateMissing)
         {
@@ -330,6 +391,8 @@ bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePat
         if (!VansAssetMetaStorage::SaveAtomic(metaPath, meta, error))
             return false;
     }
+    if (!VansAssetMetaStorage::Load(metaPath, meta, error, &metaSnapshot))
+        return false;
     if (meta.importer != ImporterFor(type))
     {
         error = "Asset importer does not match source extension: " + normalized.string();
@@ -345,16 +408,19 @@ bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePat
         return fingerprints ? fingerprints->Resolve(m_AssetsRoot, path, out, error) :
             ComputeFileFingerprint(path, out, &error);
     };
-    VansFileFingerprint sourceFingerprint, metaFingerprint;
-    if (!fingerprint(normalized, sourceFingerprint) || !fingerprint(metaPath, metaFingerprint))
+    VansFileFingerprint sourceFingerprint;
+    if (!fingerprint(normalized, sourceFingerprint))
         return false;
+    const auto textureInputKey = type == VansAssetType::Texture
+        ? VansTextureCooker::InputKey(normalized, meta, sourceFingerprint.contentHash)
+        : 0;
 
     std::filesystem::path cookedArtifactPath;
     std::string textureCookError;
     if (type == VansAssetType::Texture && policy.artifact == VansAssetArtifactPolicy::CookIfNeeded)
     {
         const VansTextureCookResult textureCook = VansTextureCooker::CookIfNeeded(
-            normalized, metaPath, meta, m_ArtifactRoot);
+            normalized, meta, m_ArtifactRoot, sourceFingerprint);
         cookedArtifactPath = textureCook.artifactPath;
         textureCookError = textureCook.error;
         if (textureCook.status == VansTextureCookStatus::Cooked)
@@ -374,7 +440,7 @@ bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePat
 	{
 		const VansDerivedArtifactLocation artifact =
 			VansDerivedArtifactLayout::ImportedRuntimeCache(m_ArtifactRoot, type, meta.guid);
-		if (artifact && std::filesystem::is_regular_file(artifact.path, ec))
+		if (artifact && VansTextureCooker::IsArtifactCurrent(artifact.path, textureInputKey))
 			cookedArtifactPath = artifact.path;
 	}
 	else if (type == VansAssetType::Model && !m_ArtifactRoot.empty())
@@ -385,21 +451,7 @@ bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePat
 			cookedArtifactPath = artifact.path;
 	}
 
-    std::unique_lock lock(m_Mutex);
-    const std::wstring key = PathKey(normalized);
-    if (const auto existing = m_ByGuid.find(meta.guid); existing != m_ByGuid.end() &&
-        existing->second.state != VansAssetState::Missing && PathKey(existing->second.sourcePath) != key)
-    {
-        error = "Duplicate asset guid in " + normalized.string() + " and " + existing->second.sourcePath.string();
-        return false;
-    }
-    if (const auto existing = m_ByPath.find(key); existing != m_ByPath.end() && existing->second != meta.guid)
-    {
-        error = "Case-insensitive asset path collision: " + normalized.string();
-        return false;
-    }
-
-    VansAssetRecord& record = m_ByGuid[meta.guid];
+    record = {};
     record.guid = meta.guid;
     record.type = type;
     record.sourcePath = normalized;
@@ -421,7 +473,8 @@ bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePat
         : VansAssetArtifactFormat::Imported;
     record.sourceHash = sourceFingerprint.contentHash;
     record.sourceFingerprint = sourceFingerprint;
-    record.metaHash = metaFingerprint.contentHash;
+    record.metaHash = metaSnapshot.fingerprint.contentHash;
+    record.textureInputKey = textureInputKey;
     record.hasSkeletalMesh = type == VansAssetType::Model && std::any_of(
         meta.subAssets.begin(), meta.subAssets.end(), [](const auto& subAsset) {
             return subAsset.first.rfind("bone:", 0) == 0;
@@ -431,9 +484,129 @@ bool VansAssetDatabase::RegisterOrRefresh(const std::filesystem::path& sourcePat
     record.state = record.artifactPath.empty()
         ? VansAssetState::Discovered
         : VansAssetState::CpuReady;
-    ++record.generation;
-    record.error = textureCookError;
-    m_ByPath[key] = meta.guid;
+    record.error = std::move(textureCookError);
+    auto decodedMeta = std::make_shared<VansAssetMetaReadSnapshot>();
+    decodedMeta->meta = std::move(meta);
+    decodedMeta->fingerprint = metaSnapshot.fingerprint;
+    record.metaSnapshot = std::move(decodedMeta);
+    return true;
+}
+
+bool VansAssetDatabase::ReadMetadata(const VansAssetRecord& record,
+    std::shared_ptr<const VansAssetMetaReadSnapshot>& snapshot, std::string& error)
+{
+    snapshot.reset();
+    error.clear();
+    if (record.metaSnapshot)
+    {
+        const auto& indexed = *record.metaSnapshot;
+        VansFileFingerprint current;
+        // 复验文件身份与 change time；稳定身份命中时不再读取或解码 Meta 内容。
+        if (indexed.meta.guid != record.guid || indexed.fingerprint.contentHash != record.metaHash ||
+            !ComputeFileFingerprint(record.metaPath, current, &error, &indexed.fingerprint) ||
+            current.contentHash != record.metaHash)
+        {
+            if (error.empty())
+                error = "Asset metadata changed after indexing: " + record.metaPath.u8string();
+            return false;
+        }
+        snapshot = record.metaSnapshot;
+        return true;
+    }
+
+    auto decoded = std::make_shared<VansAssetMetaReadSnapshot>();
+    VansFileReadSnapshot fileSnapshot;
+    if (!VansAssetMetaStorage::Load(record.metaPath, decoded->meta, error, &fileSnapshot))
+        return false;
+    decoded->fingerprint = fileSnapshot.fingerprint;
+    snapshot = std::move(decoded);
+    return true;
+}
+
+bool VansAssetDatabase::ValidateRegistration(const VansAssetRecord& record,
+    const std::wstring& key, std::string& error) const
+{
+    if (const auto existing = m_ByGuid.find(record.guid); existing != m_ByGuid.end() &&
+        existing->second.state != VansAssetState::Missing && PathKey(existing->second.sourcePath) != key)
+    {
+        error = "Duplicate asset guid in " + record.sourcePath.string() + " and " + existing->second.sourcePath.string();
+        return false;
+    }
+    if (const auto existing = m_ByPath.find(key); existing != m_ByPath.end() && existing->second != record.guid)
+    {
+        error = "Case-insensitive asset path collision: " + record.sourcePath.string();
+        return false;
+    }
+    return true;
+}
+
+bool VansAssetDatabase::PublishRefreshes(std::vector<VansAssetRecord> records,
+    VansAssetObjectRepository& repository, VansAssetObjectRepository& candidates,
+    const std::vector<std::pair<VansAssetGuid, std::uint64_t>>& objectGenerations, std::string& error)
+{
+    // Candidates are local to this save. The live index and objects move together under both locks.
+    decltype(m_ByPath) stagedPaths;
+    decltype(m_ByGuid) stagedRecords;
+    stagedPaths.reserve(records.size());
+    stagedRecords.reserve(records.size());
+    for (auto& record : records)
+    {
+        if (!stagedPaths.emplace(PathKey(record.sourcePath), record.guid).second ||
+            !stagedRecords.emplace(record.guid, std::move(record)).second)
+        {
+            error = "Asset refresh contains a duplicate path or GUID";
+            return false;
+        }
+    }
+
+    std::scoped_lock lock(m_Mutex, repository.m_Mutex);
+    std::size_t newPaths = 0, newRecords = 0, newObjects = 0;
+    for (const auto& [key, guid] : stagedPaths)
+    {
+        const auto& record = stagedRecords.at(guid);
+        if (!ValidateRegistration(record, key, error))
+            return false;
+        const auto current = m_ByGuid.find(guid);
+        if ((current == m_ByGuid.end() ? 0 : current->second.generation) != record.generation)
+        {
+            error = "Asset index changed during refresh: " + record.sourcePath.string();
+            return false;
+        }
+        newPaths += m_ByPath.count(key) == 0;
+        newRecords += current == m_ByGuid.end();
+    }
+    for (const auto& [guid, generation] : objectGenerations)
+    {
+        const auto current = repository.m_Entries.find(guid);
+        if ((current == repository.m_Entries.end() ? 0 : current->second.generation) != generation)
+        {
+            error = "Asset object changed during refresh: " + guid.ToString();
+            return false;
+        }
+        newObjects += current == repository.m_Entries.end() && candidates.m_Entries.count(guid) != 0;
+    }
+
+    if (newPaths) m_ByPath.reserve(m_ByPath.size() + newPaths);
+    if (newRecords) m_ByGuid.reserve(m_ByGuid.size() + newRecords);
+    if (newObjects) repository.m_Entries.reserve(repository.m_Entries.size() + newObjects);
+    m_ByPath.merge(stagedPaths);
+    for (auto& [guid, record] : stagedRecords)
+    {
+        ++record.generation;
+        const auto current = m_ByGuid.find(guid);
+        if (current != m_ByGuid.end())
+            current->second = std::move(record);
+    }
+    m_ByGuid.merge(stagedRecords);
+    for (auto& [guid, entry] : candidates.m_Entries)
+    {
+        const auto current = repository.m_Entries.find(guid);
+        if (current != repository.m_Entries.end())
+            current->second = std::move(entry);
+    }
+    repository.m_Entries.merge(candidates.m_Entries);
+    if (newPaths)
+        m_CatalogRevision.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -500,7 +673,8 @@ bool VansAssetDatabase::RegisterMemoryAsset(VansAssetRecord record, std::string&
 	record.memoryOnly = true;
 	if (record.generation == 0) record.generation = 1;
 	m_ByGuid[record.guid] = record;
-	m_ByPath[key] = record.guid;
+	if (m_ByPath.insert_or_assign(key, record.guid).second)
+		m_CatalogRevision.fetch_add(1, std::memory_order_release);
 	return true;
 }
 
@@ -519,15 +693,20 @@ VansTextureArtifactEnsureResult VansAssetDatabase::EnsureTextureArtifact(VansAss
         return result;
     }
 
-    VansAssetMeta meta;
-    if (!VansAssetMetaStorage::Load(indexedRecord->metaPath, meta, result.error))
-        return result;
-
-    const VansTextureCookResult cook = VansTextureCooker::CookIfNeeded(
-        indexedRecord->sourcePath,
-        indexedRecord->metaPath,
-        meta,
-        m_ArtifactRoot);
+    std::shared_ptr<const VansAssetMetaReadSnapshot> metaSnapshot;
+    VansFileFingerprint source;
+    VansTextureCookResult cook;
+    cook.status = VansTextureCookStatus::Failed;
+    const auto* verifiedSource = indexedRecord->sourceFingerprint ? &*indexedRecord->sourceFingerprint : nullptr;
+    if (ReadMetadata(*indexedRecord, metaSnapshot, cook.error) &&
+        ComputeFileFingerprint(indexedRecord->sourcePath, source, &cook.error, verifiedSource))
+    {
+        if (metaSnapshot->meta.guid != guid || metaSnapshot->fingerprint.contentHash != indexedRecord->metaHash ||
+            source.contentHash != indexedRecord->sourceHash)
+            cook.error = "Texture source or metadata changed after indexing: " + indexedRecord->sourcePath.u8string();
+        else
+            cook = VansTextureCooker::CookIfNeeded(indexedRecord->sourcePath, metaSnapshot->meta, m_ArtifactRoot, source);
+    }
     result.artifactPath = cook.artifactPath;
     result.error = cook.error;
     switch (cook.status)
@@ -549,7 +728,8 @@ VansTextureArtifactEnsureResult VansAssetDatabase::EnsureTextureArtifact(VansAss
 
     std::unique_lock lock(m_Mutex);
     const auto found = m_ByGuid.find(guid);
-    if (found == m_ByGuid.end() || found->second.state == VansAssetState::Missing ||
+    if (found == m_ByGuid.end() || found->second.generation != indexedRecord->generation ||
+        found->second.state == VansAssetState::Missing ||
         PathKey(found->second.sourcePath) != PathKey(indexedRecord->sourcePath))
     {
         result.status = VansTextureArtifactEnsureStatus::Failed;
@@ -587,7 +767,7 @@ VansTextureArtifactEnsureResult VansAssetDatabase::EnsureTextureArtifact(VansAss
     return result;
 }
 
-bool VansAssetDatabase::UpdateImportedArtifact(
+bool VansAssetDatabase::UpdateMeshArtifact(
     VansAssetGuid guid,
     const std::filesystem::path& artifactPath,
     std::string error)
@@ -600,7 +780,8 @@ bool VansAssetDatabase::UpdateImportedArtifact(
 
     std::unique_lock lock(m_Mutex);
     const auto found = m_ByGuid.find(guid);
-    if (found == m_ByGuid.end() || found->second.state == VansAssetState::Missing)
+    if (found == m_ByGuid.end() || found->second.type != VansAssetType::Model ||
+        found->second.state == VansAssetState::Missing)
         return false;
 
     VansAssetRecord& record = found->second;
@@ -637,6 +818,7 @@ bool VansAssetDatabase::RemovePath(const std::filesystem::path& sourcePath)
         ++record->second.generation;
     }
     m_ByPath.erase(path);
+    m_CatalogRevision.fetch_add(1, std::memory_order_release);
     return true;
 }
 

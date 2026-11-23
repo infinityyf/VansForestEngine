@@ -3,13 +3,14 @@
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 namespace VansRuntime
 {
 	namespace
 	{
-		VansUIVariant ReadVariant(const Vans::VansSerializedValue& value)
+		std::optional<VansUIVariant> ReadVariant(const Vans::VansSerializedValue& value)
 		{
 			switch (value.kind)
 			{
@@ -22,21 +23,34 @@ namespace VansRuntime
 			case Vans::VansSerializedValue::Kind::String:
 				return VansUIVariant(value.stringValue);
 			default:
-				return VansUIVariant();
+				return std::nullopt;
 			}
 		}
 
 		void ReadTokenGroup(
 			const Vans::VansSerializedValue& root,
 			const char* groupName,
-			VansUIVariantMap& outGroup)
+			VansUIVariantMap& outGroup,
+			std::vector<std::string>& diagnostics)
 		{
-			const Vans::VansSerializedValue* group = Vans::FindObjectField(root, groupName);
-			if (!group || group->kind != Vans::VansSerializedValue::Kind::Object)
+			const auto* group = Vans::FindObjectField(root, groupName);
+			if (!group)
 				return;
+			if (group->kind != Vans::VansSerializedValue::Kind::Object)
+			{
+				diagnostics.push_back(std::string("UI theme token group must be an object: ") + groupName);
+				return;
+			}
 
 			for (const auto& [name, value] : group->objectFields)
-				outGroup.emplace(name, ReadVariant(value));
+			{
+				if (name.empty())
+					diagnostics.push_back(std::string("UI theme token key must not be empty in ") + groupName);
+				else if (auto token = ReadVariant(value))
+					outGroup.emplace(name, std::move(*token));
+				else
+					diagnostics.push_back(std::string("Unsupported UI theme token type: ") + groupName + "." + name);
+			}
 		}
 	}
 
@@ -54,10 +68,10 @@ namespace VansRuntime
 		config.schemaVersion = static_cast<std::uint32_t>(
 			std::max<std::int64_t>(1, Vans::ReadSerializedIntField(root, "schemaVersion", 1)));
 		config.name = Vans::ReadSerializedStringField(root, "name", "ThemeTokens");
-		ReadTokenGroup(root, "colors", config.colors);
-		ReadTokenGroup(root, "font", config.font);
-		ReadTokenGroup(root, "spacing", config.spacing);
-		ReadTokenGroup(root, "motion", config.motion);
+		ReadTokenGroup(root, "colors", config.colors, diagnostics);
+		ReadTokenGroup(root, "font", config.font, diagnostics);
+		ReadTokenGroup(root, "spacing", config.spacing, diagnostics);
+		ReadTokenGroup(root, "motion", config.motion, diagnostics);
 
 		if (config.colors.empty() && config.font.empty() && config.spacing.empty() && config.motion.empty())
 			diagnostics.push_back("UI theme tokens must contain at least one token group.");

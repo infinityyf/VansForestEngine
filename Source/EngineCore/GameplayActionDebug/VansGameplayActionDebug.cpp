@@ -712,6 +712,15 @@ VansGameplayTraceArchive VansGameplayTraceRecorder::End()
 	return std::move(m_Archive);
 }
 
+bool VansGameplayTraceRecorder::StopAndSave(
+	const std::filesystem::path& path, std::string& error)
+{
+	if (!m_Recording) { error = "Gameplay trace recorder is not active"; return false; }
+	if (!Save(path, m_Archive, error)) return false;
+	End();
+	return true;
+}
+
 bool VansGameplayTraceRecorder::Save(
 	const std::filesystem::path& path,
 	const VansGameplayTraceArchive& archive,

@@ -1,4 +1,5 @@
 #include "VansSceneAnimationPreviewWindow.h"
+#include "../VansEditorWidgets.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAnimationEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAnimationPreviewEditorAPI.h"
@@ -19,7 +20,8 @@ bool EditRigText(const char* label, std::string& value)
 {
 	char buffer[512]{};
 	std::memcpy(buffer, value.data(), std::min(value.size(), sizeof(buffer) - 1));
-	if (!ImGui::InputText(label, buffer, sizeof(buffer))) return false;
+	if (!VansEditorWidgets::PropertyRow(label, [&]
+		{ return ImGui::InputText(label, buffer, sizeof(buffer)); })) return false;
 	value = buffer;
 	return true;
 }
@@ -40,7 +42,7 @@ bool VansSceneAnimationPreviewWindow::ApplyRigWorkingCopy(IEngineEditorAPI& api,
 	const auto applied = previewAPI.SetAnimationPreviewRigDefinition({m_SessionId, m_RigSnapshot.rigRevision, document});
 	if (!applied.success) { m_Message = applied.message; return false; }
 	const auto edited = Vans::VansAssetDocumentEditService::ReplaceRoot(asset->sourceDocument,
-		Vans::DecodeSerializedValueJson(nlohmann::json::parse(encoded.canonicalJson)));
+		Vans::DecodeSerializedValueJson(nlohmann::json::parse(encoded.canonicalJson)), m_RigDocumentStateId);
 	if (!edited && edited.message != "Asset property is unchanged")
 	{
 		const auto rollback = previewAPI.SetAnimationPreviewRigDefinition({m_SessionId, applied.acceptedRevision, before.document});
@@ -50,7 +52,8 @@ bool VansSceneAnimationPreviewWindow::ApplyRigWorkingCopy(IEngineEditorAPI& api,
 	}
 	m_RigDocumentStateId = asset->sourceDocument.CurrentStateId();
 	RefreshRigSnapshot(previewAPI);
-	m_Message = "Rig applied to preview and working copy; Save Animation Setup writes the asset";
+	m_Message = edited.previewError.empty() ? "Rig working copy applied. Use Save Animation Setup to publish."
+		: "Rig working copy applied. " + edited.previewError;
 	return true;
 }
 
@@ -93,13 +96,12 @@ void VansSceneAnimationPreviewWindow::ChangeRigHistory(IEngineEditorAPI& api, bo
 bool VansSceneAnimationPreviewWindow::DrawBoneNameCombo(const char* label, std::string& name)
 {
 	bool changed = false;
-	if (ImGui::BeginCombo(label, name.empty() ? "Choose bone..." : name.c_str()))
+	if (const VansEditorWidgets::VansPropertyCombo combo{label, name.empty() ? u8"选择骨骼…" : name.c_str()}; combo)
 	{
 		m_ConstraintBoneFilter.Draw();
 		for (const auto& bone : m_Snapshot.bones)
 			if (m_ConstraintBoneFilter.Matches(bone.name) && ImGui::Selectable(bone.name.c_str(), bone.name == name))
 			{ name = bone.name; changed = true; }
-		ImGui::EndCombo();
 	}
 	return changed;
 }
@@ -108,32 +110,43 @@ void VansSceneAnimationPreviewWindow::DrawRigConstraintEditor(IEngineEditorAPI& 
 {
 	IAnimationPreviewEditorAPI& previewAPI = api;
 	auto working = previewAPI.GetAnimationPreviewWorkingRigDocument(m_SessionId);
-	if (!working.success) return;
-	if (ImGui::TreeNode("Joint Limits"))
+	if (!working.success)
 	{
-		if (ImGui::BeginCombo("Configured Limit", m_LimitOriginalBone.empty() ? "New limit" : m_LimitOriginalBone.c_str()))
+		ImGui::TextWrapped("%s", working.message.c_str());
+		return;
+	}
+	if (VansEditorWidgets::SectionHeader("Joint Limits", u8"关节限制"))
+	{
+		ImGui::PushID("Joint Limits");
+		if (const VansEditorWidgets::VansPropertyCombo combo{"Configured Limit",
+			m_LimitOriginalBone.empty() ? u8"新建限制" : m_LimitOriginalBone.c_str(), 0, u8"当前限制"}; combo)
 		{
 			for (const auto& limit : working.document.jointLimits)
 				if (ImGui::Selectable(limit.bone.c_str(), m_LimitOriginalBone == limit.bone))
 				{ m_LimitDraft = limit; m_LimitOriginalBone = limit.bone; m_LimitDraftDirty = false; }
-			ImGui::EndCombo();
 		}
 		if (ImGui::Button("New Limit"))
 		{ m_LimitDraft = {}; m_LimitOriginalBone.clear(); m_LimitDraftDirty = false; }
 		m_LimitDraftDirty |= DrawBoneNameCombo("Limited Bone", m_LimitDraft.bone);
 		int kind = static_cast<int>(m_LimitDraft.kind);
-		if (ImGui::Combo("Limit Type", &kind, "Hinge\0Swing / Twist\0Locked\0"))
+		if (VansEditorWidgets::PropertyRow(u8"限制类型", [&]
+			{ return ImGui::Combo("Limit Type", &kind, u8"铰链\0摆动与扭转\0锁定\0"); }))
 		{ m_LimitDraft.kind = static_cast<AnimationRigJointLimitKind>(kind); m_LimitDraftDirty = true; }
 		if (m_LimitDraft.kind != AnimationRigJointLimitKind::Locked)
 		{
-			m_LimitDraftDirty |= ImGui::DragFloat3("Twist Axis (bind local)", &m_LimitDraft.axisLocal.x, 0.01f);
-			m_LimitDraftDirty |= ImGui::DragFloat("Min Twist (deg)", &m_LimitDraft.minDegrees, 0.5f, -180, 180);
-			m_LimitDraftDirty |= ImGui::DragFloat("Max Twist (deg)", &m_LimitDraft.maxDegrees, 0.5f, -180, 180);
+			m_LimitDraftDirty |= VansEditorWidgets::PropertyRow(u8"绑定局部扭转轴", [&]
+				{ return VansEditorWidgets::VectorProperty("Twist Axis (bind local)", &m_LimitDraft.axisLocal.x, 3, 0.01f); });
+			m_LimitDraftDirty |= VansEditorWidgets::PropertyRow(u8"扭转下限（°）", [&]
+				{ return ImGui::DragFloat("Min Twist (deg)", &m_LimitDraft.minDegrees, 0.5f, -180, 180); });
+			m_LimitDraftDirty |= VansEditorWidgets::PropertyRow(u8"扭转上限（°）", [&]
+				{ return ImGui::DragFloat("Max Twist (deg)", &m_LimitDraft.maxDegrees, 0.5f, -180, 180); });
 		}
 		if (m_LimitDraft.kind == AnimationRigJointLimitKind::SwingTwist)
 		{
-			m_LimitDraftDirty |= ImGui::DragFloat3("Swing Reference Axis", &m_LimitDraft.swingReferenceAxisLocal.x, 0.01f);
-			m_LimitDraftDirty |= ImGui::DragFloat2("Swing Cone (deg)", &m_LimitDraft.swingLimitDegrees.x, 0.5f, 0, 180);
+			m_LimitDraftDirty |= VansEditorWidgets::PropertyRow(u8"摆动参考轴", [&]
+				{ return VansEditorWidgets::VectorProperty("Swing Reference Axis", &m_LimitDraft.swingReferenceAxisLocal.x, 3, 0.01f); });
+			m_LimitDraftDirty |= VansEditorWidgets::PropertyRow(u8"摆动范围（°）", [&]
+				{ return VansEditorWidgets::VectorProperty("Swing Cone (deg)", &m_LimitDraft.swingLimitDegrees.x, 2, 0.5f, 0, 180); });
 			ImGui::TextWrapped("Swing reference must be perpendicular to twist. Cone X uses the reference axis; Y uses twist cross reference.");
 		}
 		ImGui::TextWrapped("Angles are relative to the bone's bind-local rotation. Hinge permits one axis; Locked keeps bind rotation. Limits apply when a constraint writes the bone. Rotation Distribution blends toward the limited pose; full activation enforces the final limits.");
@@ -152,7 +165,7 @@ void VansSceneAnimationPreviewWindow::DrawRigConstraintEditor(IEngineEditorAPI& 
 				{ m_LimitOriginalBone = m_LimitDraft.bone; m_LimitDraftDirty = false; }
 			}
 		}
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Remove Limit").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 		ImGui::BeginDisabled(m_LimitOriginalBone.empty());
 		if (ImGui::Button("Remove Limit"))
 		{
@@ -164,26 +177,26 @@ void VansSceneAnimationPreviewWindow::DrawRigConstraintEditor(IEngineEditorAPI& 
 		}
 		ImGui::EndDisabled();
 		if (m_LimitDraftDirty) ImGui::TextDisabled("Limit draft has unapplied edits");
-		ImGui::TreePop();
+		ImGui::PopID();
 	}
-	if (ImGui::TreeNode("Rotation Distribution"))
+	if (VansEditorWidgets::SectionHeader("Rotation Distribution", u8"旋转分配"))
 	{
-		if (ImGui::BeginCombo("Rig Profile", m_RotationOriginalId.empty() ? "New profile" : m_RotationOriginalId.c_str()))
+		ImGui::PushID("Rotation Distribution");
+		if (const VansEditorWidgets::VansPropertyCombo combo{"Rig Profile",
+			m_RotationOriginalId.empty() ? u8"新建配置" : m_RotationOriginalId.c_str(), 0, u8"当前配置"}; combo)
 		{
 			for (const auto& profile : working.document.rotationDistributions)
 				if (ImGui::Selectable(profile.id.c_str(), profile.id == m_RotationOriginalId))
 				{ m_RotationDraft = profile; m_RotationOriginalId = profile.id; m_RotationDraftDirty = false; }
-			ImGui::EndCombo();
 		}
 		if (ImGui::Button("New Rotation Profile"))
 		{ m_RotationDraft = {}; m_RotationOriginalId.clear(); m_RotationDraftDirty = false; }
 		m_RotationDraftDirty |= EditRigText("Profile ID", m_RotationDraft.id);
-		if (ImGui::BeginCombo("Rotation Goal", m_RotationDraft.goal.c_str()))
+		if (const VansEditorWidgets::VansPropertyCombo combo{"Rotation Goal", m_RotationDraft.goal.c_str(), 0, u8"旋转目标"}; combo)
 		{
 			for (const auto& goal : working.document.goals)
 				if (ImGui::Selectable(goal.id.c_str(), goal.id == m_RotationDraft.goal))
 				{ m_RotationDraft.goal = goal.id; m_RotationDraftDirty = true; }
-			ImGui::EndCombo();
 		}
 		m_RotationDraftDirty |= DrawBoneNameCombo("Base Bone", m_RotationDraft.baseBone);
 		m_RotationDraftDirty |= ImGui::SliderFloat("Base Twist Fraction", &m_RotationDraft.baseFraction, 0, 1);
@@ -215,7 +228,7 @@ void VansSceneAnimationPreviewWindow::DrawRigConstraintEditor(IEngineEditorAPI& 
 				{ m_RotationOriginalId = m_RotationDraft.id; m_RotationDraftDirty = false; }
 			}
 		}
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Remove Rotation Profile").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 		ImGui::BeginDisabled(m_RotationOriginalId.empty());
 		if (ImGui::Button("Remove Rotation Profile"))
 		{
@@ -231,7 +244,7 @@ void VansSceneAnimationPreviewWindow::DrawRigConstraintEditor(IEngineEditorAPI& 
 		ImGui::EndDisabled();
 		ImGui::TextWrapped("Use position IK followed by this node. Set the corresponding Limb IK Tip Rotation to Preserve Input so this node owns orientation. Apply IK Graph to preview.");
 		if (m_RotationDraftDirty) ImGui::TextDisabled("Rotation profile draft has unapplied edits");
-		ImGui::TreePop();
+		ImGui::PopID();
 	}
 
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../AssetCore/Serialization/VansSerializedValue.h"
+#include "../Util/VansFileFingerprint.h"
 #include "VansGAFDiagnosticsSettings.h"
 #include "VansGAFPerformanceBudget.h"
 #include "VansGameplaySchemaTypes.h"
@@ -98,11 +99,10 @@ struct VansGAFProjectConfiguration
 		VansGAFProjectConfiguration& configuration, std::string& error);
 	static bool LoadForProject(const std::filesystem::path& projectRoot,
 		const std::filesystem::path& engineRoot,
-		VansGAFProjectConfiguration& configuration, std::string& error);
+		VansGAFProjectConfiguration& configuration, std::string& error,
+		std::array<VansFileReadSnapshot, 4>* projectSnapshots = nullptr);
 	static bool EnsureProjectFiles(const std::filesystem::path& projectSettingsDirectory,
 		const std::filesystem::path& builtInSettingsDirectory, std::string& error);
-	static bool Save(const std::filesystem::path& projectSettingsDirectory,
-		const VansGAFProjectConfiguration& configuration, std::string& error);
 	static std::array<std::string_view, 4> DocumentFileNames();
 	static bool DecodeDocuments(
 		const VansGAFProjectConfigurationDocuments& documents,

@@ -11,6 +11,7 @@
 #include <mutex>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <deque>
 #include <memory>
@@ -328,6 +329,27 @@ namespace Vans
             bool wait = false;
             std::vector<double> inclusive, exclusive, calls;
         };
+        struct CpuScopeKey
+        {
+            uint32_t trackId;
+            ProfileCategory category;
+            std::array<char, sizeof(ProfileEvent::name)> name;
+            bool operator==(const CpuScopeKey& other) const
+            {
+                return trackId == other.trackId && category == other.category &&
+                    std::string_view(name.data()) == other.name.data();
+            }
+        };
+        struct CpuScopeKeyHash
+        {
+            size_t operator()(const CpuScopeKey& key) const
+            {
+                const auto nameHash = std::hash<std::string_view>{}(key.name.data());
+                return nameHash ^ (static_cast<size_t>(key.trackId) * 131u + static_cast<size_t>(key.category));
+            }
+        };
+        using CpuScopeMap = std::unordered_map<CpuScopeKey, CpuScopeSamples, CpuScopeKeyHash>;
+        std::vector<const CpuScopeMap::value_type*> GetSortedCpuScopes() const;
         Settings m_Settings;
         bool m_Active = false;
         Phase m_Phase = Phase::Settling;
@@ -340,8 +362,8 @@ namespace Vans
         uint32_t m_StableWindows = 0;
         Statistics m_BaselineCpu, m_BaselineGpu;
         std::vector<Sample> m_Window, m_Samples;
-        std::map<std::string, std::vector<double>> m_GpuScopes;
-        std::map<std::tuple<uint32_t, ProfileCategory, std::string>, CpuScopeSamples> m_CpuScopes;
+        std::map<std::string, std::vector<double>, std::less<>> m_GpuScopes;
+        CpuScopeMap m_CpuScopes;
     };
 
     class VansCpuProfiler
@@ -369,7 +391,7 @@ namespace Vans
         void RecordFlow(const char* name, uint64_t flowId, uint64_t groupFlowId = 0);
 
         bool PeekReadyFrame(uint64_t& frameIndex) const;
-        bool CollectReadyFrame(uint64_t frameIndex, ProfileFrame& frame);
+        bool CollectReadyFrame(uint64_t frameIndex, VansProfileFrameInfo& frame);
 
         uint32_t RegisterCurrentThread(const char* name, uint32_t color = 0xff62c96bu);
         bool Push(const char* name, ProfileCategory category, uint16_t flags = ProfileEventFlagNone);
@@ -384,7 +406,7 @@ namespace Vans
         {
             std::mutex mutex;
             ProfileTrack track;
-            std::deque<ProfileEvent> events;
+            std::vector<ProfileEvent> events;
             ProfileEvent stack[MAX_DEPTH] = {};
             uint32_t depth = 0;
             std::atomic_bool exited{false};
@@ -509,6 +531,8 @@ namespace Vans
         void BeginFrame(uint64_t frameIndex);
         uint64_t GetRecordingFrameIndex() const;
         void MarkSubmittedFrameRetired(uint64_t frameIndex);
+        uint64_t TrackGraphicsPostSubmitWork(void* fence);
+        void RetireGraphicsPostSubmitWork(uint64_t frameIndex, void* fence, bool completed = true);
         void ReclaimDiscardedFramesAtDeviceIdle();
         void BeginQueue(void* cmd, VansGpuQueueLane lane);
         bool Push(void* cmd, const char* name, VansGpuQueueLane lane = VansGpuQueueLane::Graphics);
@@ -558,6 +582,7 @@ namespace Vans
             bool calibrationValid = false;
             uint64_t localClockId[2] = {};
             bool submissionRetired = false;
+            void* graphicsPostSubmitFence = nullptr;
             bool laneBegun[LANE_COUNT] = {};
             bool overflow = false;
             uint32_t droppedEvents = 0;
@@ -623,6 +648,7 @@ namespace Vans
         void BeginRenderFrame(uint64_t frameIndex);
         void EndRenderFrame(uint64_t frameIndex, bool submitted);
         void RecordPresentQueued();
+        void FlushPresentIntervals();
         void ConfigureInputWindow(const VansProfileInputWindow& options);
         void RecordSubmittedInput(const VansProfileSubmittedInput& input);
         void RecordInputBackendSerial(uint64_t serial);
@@ -652,12 +678,38 @@ namespace Vans
         void ProcessCompletedFrames();
         bool TryPopGpuFrame(VansGpuResolvedFrame& frame);
         static void BuildTrackEventRanges(ProfileFrame& frame);
+        void BuildCaptureSnapshot(const VansProfileFrameInfo& frame, ProfileFrame& output) const;
+        const VansProfileFrameInfo* FindLatestCompletedFrame() const;
         void IngestEvent(const ProfileEvent& event);
+        void AppendHistoryEvent(const ProfileEvent& event);
+        void PopHistoryEvent();
         void AddGap(const VansProfileGap& gap);
         void TrimHistory();
+        struct EventBlock
+        {
+            static constexpr size_t SIZE = 128;
+            uint64_t firstFrame = UINT64_MAX, lastFrame = 0;
+            double firstHostUs = std::numeric_limits<double>::infinity();
+            double lastHostUs = -std::numeric_limits<double>::infinity();
+            size_t openCount = 0;
+            void IncludeClosed(const ProfileEvent& event);
+            bool MayContainFrame(uint64_t frameIndex) const;
+            bool MayIntersectHost(double beginUs, double endUs) const;
+        };
+        template<class SelectBlock, class VisitEvent>
+        void VisitHistory(SelectBlock selectBlock, VisitEvent visitEvent) const;
+        struct OpenTraceEvent
+        {
+            ProfileEvent* event;
+            size_t block;
+        };
         VansProfileTrace m_Trace;
-        std::unordered_map<uint64_t, ProfileEvent*> m_EventLookup;
-        ProfileFrame m_PublishedFrame;
+        std::deque<EventBlock> m_EventBlocks;
+        size_t m_FirstEvent = 0;
+        std::unordered_map<uint64_t, OpenTraceEvent> m_OpenEvents;
+        std::unique_ptr<ProfileFrame> m_CollectionFrame;
+        mutable ProfileFrame m_PublishedFrame;
+        mutable uint64_t m_PublishedRevision = UINT64_MAX;
         mutable std::unique_ptr<ProfileFrame> m_GpuPublishedFrame;
         mutable uint64_t m_GpuPublishedRevision = UINT64_MAX;
         std::vector<ProfileEvent> m_DrainedEvents;

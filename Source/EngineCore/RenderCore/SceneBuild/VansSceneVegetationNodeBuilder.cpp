@@ -6,7 +6,6 @@
 #include "../../PcgCore/VansPcgTerrainSurface.h"
 #include "../../PcgCore/VansPcgCollisionPlan.h"
 #include "../../TerrainCore/VansTerrainAsset.h"
-#include "../../ProjectSystem/VansProjectManager.h"
 #include "../../Util/VansLog.h"
 #include <algorithm>
 namespace VansGraphics
@@ -15,11 +14,10 @@ bool VansSceneEnvironmentNodeBuilder::BuildVegetationNode(
     VansScene& scene,
     VkDevice& device,
     const Vans::VansPcgRecipeAsset& recipe,
-    std::string& error)
+    const Vans::VansAssetObjectRepository& repository, std::string& error)
 {
     auto* resourceDevice=scene.GetRuntimeResourceDevice();
     if (!resourceDevice) { error="Vegetation requires the scene's runtime resource device.";return false; }
-    auto& repository=Vans::VansProjectManager::Get().GetAssetObjectRepository();
     Vans::VansPcgUpdatePlan plan;
     if (!Vans::VansPcgUpdatePlanner::PlanRecipe(recipe,repository,
         [&](const Vans::VansPcgSurfaceBinding& binding,std::string& error){

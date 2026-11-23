@@ -1,24 +1,27 @@
-#include "../VansEditorWidgets.h"
-#include "../VansEditorTheme.h"
-#include "../VansEditorConfiguration.h"
 #include "VansUIEditorWindow.h"
-#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
+#include "../VansEditorConfiguration.h"
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "../VansEditorWindow.h"
+#include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IUIEditorAPI.h"
 #include "../../Util/VansLog.h"
 
 #include "imgui.h"
+#include "misc/cpp/imgui_stdlib.h"
 
 #include <algorithm>
-#include <cstring>
-#include <string>
+#include <utility>
 
 using namespace VansGraphics;
+using Vans::EditorAPI::UIDocumentSnapshot;
+using Vans::EditorAPI::UIPreviewRequest;
 
-VansUIEditorWindow::VansUIEditorWindow()
+void VansUIEditorWindow::Open(std::string assetPath)
 {
-    std::strncpy(m_XamlPathBuf, "UI/Screens/HUD_Main.vui.json", sizeof(m_XamlPathBuf) - 1);
+    m_RequestedAssetPath = std::move(assetPath);
+    *VansEditorWindow::WindowOpenState(VansEditorWindowId::UIEditor) = true;
 }
 
 void VansUIEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api)
@@ -29,169 +32,185 @@ void VansUIEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api)
 
 void VansUIEditorWindow::DrawUIEditorContents(Vans::EditorAPI::IUIEditorAPI& api)
 {
-    if (!VansEditorWindow::IsWindowOpen(VansEditorWindowId::UIEditor))
+    bool* open = VansEditorWindow::WindowOpenState(VansEditorWindowId::UIEditor);
+    if (!*open)
+    {
+        UnloadPreview(api);
         return;
+    }
 
     ImGui::SetNextWindowSize(ImVec2(720.0f, 520.0f), ImGuiCond_FirstUseEver);
-    const bool contentVisible = ImGui::Begin("UI Editor");
+    if (!m_RequestedAssetPath.empty())
+    {
+        ImGui::SetNextWindowCollapsed(false);
+        ImGui::SetNextWindowFocus();
+    }
+    const bool contentVisible = ImGui::Begin("UI Editor", open);
+    if (!contentVisible || !*open)
+    {
+        ImGui::End();
+        if (!*open)
+        {
+            m_RequestedAssetPath.clear();
+            UnloadPreview(api);
+        }
+        return;
+    }
 
-    ImGui::Text("UI Document:");
-    const float actionWidth = 72.0f * VansEditorTheme::ContentScale();
+    UIDocumentSnapshot snapshot = api.GetUIDocumentSnapshot(m_PreviewDocumentId);
+    if (m_PreviewDocumentId && !snapshot.valid)
+    {
+        UnloadPreview(api);
+        m_LastStatus.clear();
+    }
+
+    if (!m_RequestedAssetPath.empty())
+    {
+        m_AssetPath = std::exchange(m_RequestedAssetPath, {});
+        LoadPreview(api, m_AssetPath, true);
+        snapshot = api.GetUIDocumentSnapshot(m_PreviewDocumentId);
+    }
+
+    ImGui::TextUnformatted("UI document path");
+    const float scale = VansEditorTheme::ContentScale();
+    const float actionWidth = 72.0f * scale;
     const float actionsWidth = actionWidth * 2.0f + ImGui::GetStyle().ItemSpacing.x * 2.0f;
     const float availableWidth = ImGui::GetContentRegionAvail().x;
     ImGui::SetNextItemWidth(availableWidth > actionsWidth + VansEditorTheme::Metrics().labelMinimum
         ? availableWidth - actionsWidth : -1.0f);
-    ImGui::InputText("##uipath", m_XamlPathBuf, sizeof(m_XamlPathBuf));
-
+    const bool pathSubmitted = ImGui::InputTextWithHint("##uipath", "Project path to a UI screen, component or XAML asset",
+        &m_AssetPath, ImGuiInputTextFlags_EnterReturnsTrue);
     VansEditorWidgets::SameLineIfFits(actionWidth);
-    if (ImGui::Button("Load", ImVec2(actionWidth, 0.0f)))
-        LoadPreview(api);
-
+    ImGui::BeginDisabled(m_AssetPath.empty());
+    const bool loadPressed = VansEditorWidgets::PrimaryButton("Load", ImVec2(actionWidth, 0.0f));
+    ImGui::EndDisabled();
     VansEditorWidgets::SameLineIfFits(actionWidth);
-    if (ImGui::Button("Unload", ImVec2(actionWidth, 0.0f)))
-        UnloadPreview(api);
+    ImGui::BeginDisabled(!snapshot.valid);
+    const bool unloadPressed = ImGui::Button("Unload", ImVec2(actionWidth, 0.0f));
+    ImGui::EndDisabled();
 
-    const bool reloadKeyDown = ImGui::IsKeyDown(ImGuiKey_F5);
-    if (reloadKeyDown && !m_ReloadKeyWasDown && m_PreviewDocumentId != 0)
+    if (unloadPressed)
     {
-        const Vans::EditorAPI::UIDocumentSnapshot snapshot =
-            api.GetUIDocumentSnapshot(m_PreviewDocumentId);
-        const std::string reloadPath = snapshot.valid ? snapshot.sourcePath : std::string(m_XamlPathBuf);
         UnloadPreview(api);
-        std::strncpy(m_XamlPathBuf, reloadPath.c_str(), sizeof(m_XamlPathBuf) - 1);
-        m_XamlPathBuf[sizeof(m_XamlPathBuf) - 1] = '\0';
-        LoadPreview(api);
+        snapshot = {};
     }
-    m_ReloadKeyWasDown = reloadKeyDown;
-
-    if (!contentVisible)
+    else if (!m_AssetPath.empty() && (pathSubmitted || loadPressed))
     {
-        ImGui::End();
-        return;
+        LoadPreview(api, m_AssetPath, true);
+        snapshot = api.GetUIDocumentSnapshot(m_PreviewDocumentId);
+    }
+    else if (snapshot.valid && ImGui::Shortcut(ImGuiKey_F5))
+    {
+        LoadPreview(api, snapshot.sourcePath, snapshot.visible);
+        snapshot = api.GetUIDocumentSnapshot(m_PreviewDocumentId);
     }
 
     if (!m_LastStatus.empty())
     {
-        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(
+            m_LoadFailed ? VansEditorColor::Error : VansEditorColor::Secondary));
         ImGui::TextWrapped("%s", m_LastStatus.c_str());
+        ImGui::PopStyleColor();
     }
+    VansEditorWidgets::TaskSpacing();
 
-    VansGraphics::VansEditorWidgets::TaskSpacing();
-
-    ImGui::BeginChild("UIEdMeta", ImVec2(std::min(260.0f * VansEditorTheme::ContentScale(),
-        ImGui::GetContentRegionAvail().x * 0.35f), 0.0f), false);
-    DrawMetaPanel(api);
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float metaWidth = std::min(280.0f * scale, width * 0.4f);
+    if (ImGui::BeginChild("UIEdMeta", ImVec2(metaWidth, 0.0f)))
+        DrawMetaPanel(api, snapshot);
     ImGui::EndChild();
 
     ImGui::SameLine();
 
-    ImGui::BeginChild("UIEdPreview", ImVec2(0.0f, 0.0f), false);
-    DrawPreviewViewport(api);
+    if (ImGui::BeginChild("UIEdPreview", ImVec2(0.0f, 0.0f),
+        0, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+    {
+        DrawPreviewViewport(api, snapshot);
+    }
     ImGui::EndChild();
 
     ImGui::End();
 }
 
-void VansUIEditorWindow::LoadPreview(Vans::EditorAPI::IUIEditorAPI& api)
+void VansUIEditorWindow::LoadPreview(
+    Vans::EditorAPI::IUIEditorAPI& api, const std::string& path, bool visible)
 {
-    UnloadPreview(api);
-
-    const std::string path(m_XamlPathBuf);
-    Vans::EditorAPI::UIDocumentOpenResult result = api.OpenUIDocument(path);
+    const auto result = api.OpenUIDocument(path);
     if (!result.success)
     {
+        m_LoadFailed = true;
         m_LastStatus = result.error.empty() ? "Failed to load UI document." : result.error;
         VANS_LOG_WARN("[UIEditor] " << m_LastStatus);
         return;
     }
 
+    UIPreviewRequest request{};
+    request.documentId = result.documentId;
+    const auto preview = api.RequestUIPreview(request);
+    if (!preview.success)
+    {
+        api.CloseUIDocument(result.documentId);
+        m_LoadFailed = true;
+        m_LastStatus = preview.message.empty() ? "Failed to render UI preview." : preview.message;
+        VANS_LOG_WARN("[UIEditor] " << m_LastStatus);
+        return;
+    }
+
+    UnloadPreview(api);
+    m_AssetPath = result.sourcePath;
     m_PreviewDocumentId = result.documentId;
-    Vans::EditorAPI::UIPreviewRequest previewRequest{};
-    previewRequest.documentId = m_PreviewDocumentId;
-    const Vans::EditorAPI::UIPreviewResult preview = api.RequestUIPreview(previewRequest);
     m_PreviewId = preview.previewId;
-    m_LastStatus = preview.message.empty()
-        ? "UI document loaded."
-        : "UI document loaded. " + preview.message;
+    api.SetUIDocumentVisible(m_PreviewDocumentId, visible);
+    m_LastStatus.clear();
 }
 
 void VansUIEditorWindow::UnloadPreview(Vans::EditorAPI::IUIEditorAPI& api)
 {
-    if (m_PreviewDocumentId == 0)
-        return;
-
-    api.CloseUIDocument(m_PreviewDocumentId);
+    if (m_PreviewDocumentId)
+        api.CloseUIDocument(m_PreviewDocumentId);
     m_PreviewDocumentId = 0;
     m_PreviewId = 0;
-    m_LastStatus = "UI document unloaded.";
+    m_LoadFailed = false;
+    m_LastStatus.clear();
 }
 
-void VansUIEditorWindow::DrawMetaPanel(Vans::EditorAPI::IUIEditorAPI& api)
+void VansUIEditorWindow::DrawMetaPanel(Vans::EditorAPI::IUIEditorAPI& api, UIDocumentSnapshot& snapshot)
 {
-    ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "Document");
-    VansGraphics::VansEditorWidgets::TaskSpacing();
-
-    const Vans::EditorAPI::UIDocumentSnapshot snapshot =
-        api.GetUIDocumentSnapshot(m_PreviewDocumentId);
+    VansEditorWidgets::GroupHeader("Document");
     if (!snapshot.valid)
     {
         ImGui::TextDisabled("No document loaded.");
         return;
     }
 
-    ImGui::Text("Source:");
+    ImGui::TextWrapped("%s", snapshot.name.c_str());
     ImGui::TextWrapped("%s", snapshot.sourcePath.c_str());
-    ImGui::Spacing();
-    ImGui::Text("Visible: %s", snapshot.visible ? "Yes" : "No");
-
-    if (snapshot.visible)
+    ImGui::TextUnformatted(snapshot.visible ? "Visible" : "Hidden");
+    ImGui::SameLine();
+    if (ImGui::Button(snapshot.visible ? "Hide" : "Show"))
     {
-        if (ImGui::Button("Hide"))
-            api.SetUIDocumentVisible(snapshot.documentId, false);
-    }
-    else
-    {
-        if (ImGui::Button("Show"))
-            api.SetUIDocumentVisible(snapshot.documentId, true);
+        snapshot.visible = !snapshot.visible;
+        api.SetUIDocumentVisible(snapshot.documentId, snapshot.visible);
     }
 
-    if (!snapshot.assetKind.empty())
+    ImGui::TextWrapped("XAML asset %s", snapshot.xamlAssetGuid.c_str());
+    if (snapshot.assetKind == "Screen")
     {
-        ImGui::Spacing();
         VansGraphics::VansEditorWidgets::TaskSpacing();
-        ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Success), "Screen");
-        ImGui::Text("Name: %s", snapshot.name.c_str());
-        ImGui::TextWrapped("XAML asset: %s", snapshot.xamlAssetGuid.c_str());
+        VansEditorWidgets::GroupHeader("Screen");
         ImGui::Text("Layer: %s", snapshot.layer.c_str());
         ImGui::Text("Z Order: %d", snapshot.zOrder);
 
         ImGui::Spacing();
-        ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "Events");
-        if (snapshot.events.empty())
-        {
-            ImGui::TextDisabled("No declared events.");
-        }
-        else
-        {
-            for (const Vans::EditorAPI::UIScreenEventSummary& event : snapshot.events)
-            {
-                ImGui::BulletText("%s.%s -> %s",
-                    event.source.c_str(),
-                    event.eventName.c_str(),
-                    event.action.c_str());
-            }
-        }
-
-        ImGui::Spacing();
-        ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "Resources");
+        VansEditorWidgets::GroupHeader("Resources");
         for (const std::string& theme : snapshot.themeAssetGuids)
-            ImGui::BulletText("Theme: %s", theme.c_str());
+            ImGui::TextWrapped("Theme %s", theme.c_str());
         for (const std::string& token : snapshot.tokenAssetGuids)
-            ImGui::BulletText("Tokens: %s", token.c_str());
+            ImGui::TextWrapped("Tokens %s", token.c_str());
         for (const std::string& loc : snapshot.localizationAssetGuids)
-            ImGui::BulletText("Localization: %s", loc.c_str());
+            ImGui::TextWrapped("Localization %s", loc.c_str());
         for (const std::string& dependency : snapshot.dependencies)
-            ImGui::BulletText("Dependency: %s", dependency.c_str());
+            ImGui::TextWrapped("Dependency %s", dependency.c_str());
         if (snapshot.themeAssetGuids.empty() && snapshot.tokenAssetGuids.empty() &&
             snapshot.localizationAssetGuids.empty() && snapshot.dependencies.empty())
         {
@@ -199,7 +218,7 @@ void VansUIEditorWindow::DrawMetaPanel(Vans::EditorAPI::IUIEditorAPI& api)
         }
 
         ImGui::Spacing();
-        ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "Budget");
+        VansEditorWidgets::GroupHeader("Budget");
         ImGui::Text("Draw Calls <= %u", snapshot.performanceBudget.maxDrawCalls);
         ImGui::Text("Texture MB <= %u", snapshot.performanceBudget.maxTextureMemoryMB);
         ImGui::Text("Layout <= %.2f ms", snapshot.performanceBudget.maxLayoutMs);
@@ -207,50 +226,72 @@ void VansUIEditorWindow::DrawMetaPanel(Vans::EditorAPI::IUIEditorAPI& api)
         ImGui::Text("Animations <= %u", snapshot.performanceBudget.maxAnimations);
     }
 
-    ImGui::Spacing();
-    VansGraphics::VansEditorWidgets::TaskSpacing();
-    ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "Diagnostics");
-    const Vans::EditorAPI::UIDiagnosticsSnapshot diagnostics =
-        api.GetUIDiagnostics(snapshot.documentId);
-    for (const std::string& message : diagnostics.messages)
-        ImGui::BulletText("%s", message.c_str());
-}
-
-void VansUIEditorWindow::DrawPreviewViewport(Vans::EditorAPI::IUIEditorAPI& api)
-{
-    ImVec2 avail = ImGui::GetContentRegionAvail();
-    ImVec2 cursor = ImGui::GetCursorScreenPos();
-    ImDrawList* drawList = ImGui::GetWindowDrawList();
-    drawList->AddRectFilled(
-        cursor,
-        ImVec2(cursor.x + avail.x, cursor.y + avail.y),
-        IM_COL32(15, 15, 30, 255));
-
-    Vans::EditorAPI::EditorTextureHandle texture = nullptr;
-    if (m_PreviewId != 0)
-        texture = api.GetUIPreviewTexture(m_PreviewId);
-
-    ImGui::Dummy(avail);
-    if (texture)
+    if (snapshot.assetKind == "Component")
     {
-        const float targetAspect = 1280.0f / 720.0f;
-        ImVec2 imageSize = avail;
-        if (imageSize.x / std::max(1.0f, imageSize.y) > targetAspect)
-            imageSize.x = imageSize.y * targetAspect;
-        else
-            imageSize.y = imageSize.x / targetAspect;
-
-        ImGui::SetCursorScreenPos(ImVec2(
-            cursor.x + (avail.x - imageSize.x) * 0.5f,
-            cursor.y + (avail.y - imageSize.y) * 0.5f));
-        ImGui::Image(texture, imageSize);
-        return;
+        VansEditorWidgets::TaskSpacing();
+        VansEditorWidgets::GroupHeader("Component");
+        if (!snapshot.defaultState.empty())
+            ImGui::TextWrapped("Default state %s", snapshot.defaultState.c_str());
+        for (const auto& property : snapshot.componentProperties)
+        {
+            const std::string& target = property.binding.empty() ? property.name : property.binding;
+            ImGui::TextWrapped("%s (%s) -> %s", property.name.c_str(), property.type.c_str(), target.c_str());
+        }
     }
 
-    const char* message = "Preview texture is not available.";
-    const ImVec2 textSize = ImGui::CalcTextSize(message);
-    ImGui::SetCursorScreenPos(ImVec2(
-        cursor.x + (avail.x - textSize.x) * 0.5f,
-        cursor.y + (avail.y - textSize.y) * 0.5f));
-    ImGui::Text("%s", message);
+    if (snapshot.assetKind == "Screen" || snapshot.assetKind == "Component")
+    {
+        ImGui::Spacing();
+        VansEditorWidgets::GroupHeader("Events");
+        if (snapshot.events.empty())
+            ImGui::TextDisabled("No declared events.");
+        for (const auto& event : snapshot.events)
+        {
+            if (event.action.empty())
+                ImGui::TextWrapped("%s.%s", event.source.c_str(), event.eventName.c_str());
+            else
+                ImGui::TextWrapped("%s.%s -> %s", event.source.c_str(), event.eventName.c_str(), event.action.c_str());
+        }
+    }
+
+    VansEditorWidgets::TaskSpacing();
+    if (VansEditorWidgets::SectionHeader("Diagnostics", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        for (const auto& message : api.GetUIDiagnostics(snapshot.documentId).messages)
+            ImGui::TextWrapped("%s", message.c_str());
+    }
+}
+
+void VansUIEditorWindow::DrawPreviewViewport(
+    Vans::EditorAPI::IUIEditorAPI& api, const UIDocumentSnapshot& snapshot)
+{
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    if (avail.x <= 0.0f || avail.y <= 0.0f)
+        return;
+
+    const ImVec2 cursor = ImGui::GetCursorScreenPos();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->AddRectFilled(cursor, ImVec2(cursor.x + avail.x, cursor.y + avail.y),
+        VansEditorTheme::ColorU32(VansEditorColor::Surface0));
+    const auto texture = snapshot.visible ? api.GetUIPreviewTexture(m_PreviewId) : nullptr;
+    if (texture)
+    {
+        constexpr UIPreviewRequest request{};
+        const float aspect = static_cast<float>(request.width) / request.height;
+        const float width = std::min(avail.x, avail.y * aspect);
+        const float height = width / aspect;
+        const ImVec2 min(cursor.x + (avail.x - width) * 0.5f, cursor.y + (avail.y - height) * 0.5f);
+        drawList->AddImage(texture, min, ImVec2(min.x + width, min.y + height));
+    }
+    else
+    {
+        const char* message = !snapshot.valid ? "Load a UI asset to preview"
+            : (!snapshot.visible ? "Preview hidden" : "Preview texture unavailable");
+        const ImVec2 textSize = ImGui::CalcTextSize(message, nullptr, false, avail.x);
+        drawList->AddText(nullptr, 0.0f,
+            ImVec2(cursor.x + std::max(0.0f, (avail.x - textSize.x) * 0.5f),
+                cursor.y + std::max(0.0f, (avail.y - textSize.y) * 0.5f)),
+            VansEditorTheme::ColorU32(VansEditorColor::Muted), message, nullptr, avail.x);
+    }
+    ImGui::Dummy(avail);
 }

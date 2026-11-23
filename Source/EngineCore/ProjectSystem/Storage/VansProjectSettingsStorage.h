@@ -5,6 +5,7 @@
 
 namespace Vans
 {
+struct VansFileReadSnapshot;
 	struct VansProjectPhysicsSettingsData;
 	struct VansProjectRenderSettingsData;
 
@@ -15,7 +16,8 @@ namespace Vans
 			const std::string& filePath,
 			VansProjectRenderSettingsData& settings,
 			std::vector<std::string>& warnings,
-			std::string& error);
+			std::string& error,
+			VansFileReadSnapshot* snapshot = nullptr);
 
 		static bool SaveRenderSettings(
 			const std::string& filePath,
@@ -25,7 +27,8 @@ namespace Vans
 		static bool LoadPhysicsSettings(
 			const std::string& filePath,
 			VansProjectPhysicsSettingsData& settings,
-			std::string& error);
+			std::string& error,
+			VansFileReadSnapshot* snapshot = nullptr);
 
 		static bool SavePhysicsSettings(
 			const std::string& filePath,

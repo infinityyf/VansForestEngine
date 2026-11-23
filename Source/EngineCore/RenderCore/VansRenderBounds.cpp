@@ -83,12 +83,26 @@ bool VansGraphics::RenderBoundsChanged(
 	if (!a.IsValid())
 		return false;
 
+	return RenderOBBChanged(a.obb, b.obb, epsilon);
+}
+
+bool VansGraphics::RenderOBBChanged(const VansRenderOBB& a, const VansRenderOBB& b, float epsilon)
+{
 	const glm::vec3 eps(epsilon);
-	return glm::any(glm::greaterThan(glm::abs(a.obb.center - b.obb.center), eps)) ||
-		glm::any(glm::greaterThan(glm::abs(a.obb.axisX - b.obb.axisX), eps)) ||
-		glm::any(glm::greaterThan(glm::abs(a.obb.axisY - b.obb.axisY), eps)) ||
-		glm::any(glm::greaterThan(glm::abs(a.obb.axisZ - b.obb.axisZ), eps)) ||
-		glm::any(glm::greaterThan(glm::abs(a.obb.halfExtent - b.obb.halfExtent), eps));
+	return glm::any(glm::greaterThan(glm::abs(a.center - b.center), eps)) ||
+		glm::any(glm::greaterThan(glm::abs(a.axisX - b.axisX), eps)) ||
+		glm::any(glm::greaterThan(glm::abs(a.axisY - b.axisY), eps)) ||
+		glm::any(glm::greaterThan(glm::abs(a.axisZ - b.axisZ), eps)) ||
+		glm::any(glm::greaterThan(glm::abs(a.halfExtent - b.halfExtent), eps));
+}
+
+bool VansGraphics::SameRenderQueryBounds(const VansRenderBounds& a, const VansRenderBounds& b)
+{
+	return a.valid == b.valid && a.obb.valid == b.obb.valid &&
+		a.aabb.min == b.aabb.min && a.aabb.max == b.aabb.max &&
+		a.obb.center == b.obb.center && a.obb.axisX == b.obb.axisX &&
+		a.obb.axisY == b.obb.axisY && a.obb.axisZ == b.obb.axisZ &&
+		a.obb.halfExtent == b.obb.halfExtent;
 }
 
 VansGraphics::VansRenderClipFrustum::VansRenderClipFrustum(const glm::mat4& worldToClip)
@@ -109,10 +123,11 @@ VansGraphics::VansRenderClipFrustum::VansRenderClipFrustum(const glm::mat4& worl
 
 bool VansGraphics::VansRenderClipFrustum::Intersects(const VansRenderBounds& bounds) const
 {
-	if (!bounds.IsValid())
-		return true;
+	return !bounds.IsValid() || IntersectsOBB(bounds.obb);
+}
 
-	const VansRenderOBB& obb = bounds.obb;
+bool VansGraphics::VansRenderClipFrustum::IntersectsOBB(const VansRenderOBB& obb) const
+{
 	for (const glm::vec4& plane : m_Planes)
 	{
 		const glm::vec3 normal(plane);
@@ -145,6 +160,29 @@ bool VansGraphics::VansRenderClipFrustum::IntersectsAABB(
 			return false;
 	}
 	return true;
+}
+
+VansGraphics::VansRenderClipFrustum::BoxRelation
+VansGraphics::VansRenderClipFrustum::ClassifyAABB(const VansRenderAABB& bounds) const
+{
+	const glm::vec3 center = bounds.min * 0.5f + bounds.max * 0.5f;
+	const glm::vec3 halfExtent = bounds.max * 0.5f - bounds.min * 0.5f;
+	const glm::vec3 magnitude = glm::max(glm::abs(bounds.min), glm::abs(bounds.max));
+	bool inside = true;
+	for (const glm::vec4& plane : m_Planes)
+	{
+		const glm::vec3 normal(plane);
+		const glm::vec3 absNormal = glm::abs(normal);
+		const float distance = glm::dot(normal, center) + plane.w;
+		const float projectedExtent = glm::dot(absNormal, halfExtent);
+		// 包围盒合并及叶 OBB 的投影舍入都纳入边界余量。
+		const float error = (32.0f * std::numeric_limits<float>::epsilon()) *
+			(glm::dot(absNormal, magnitude) + std::abs(plane.w));
+		if (distance + projectedExtent < -error)
+			return BoxRelation::Outside;
+		inside &= distance - projectedExtent > error;
+	}
+	return inside ? BoxRelation::Inside : BoxRelation::Intersecting;
 }
 
 bool VansGraphics::RenderBoundsIntersectsClipFrustum(const VansRenderBounds& bounds, const glm::mat4& worldToClip)

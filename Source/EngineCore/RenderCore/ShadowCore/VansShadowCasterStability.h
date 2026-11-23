@@ -19,6 +19,14 @@ namespace VansGraphics
             if (m_Epoch==epoch) return;
             m_Slots.clear();m_Epoch=epoch;
         }
+        bool Preview(VansRenderProxyHandle handle,const glm::mat4& frozenModel) const
+        {
+            if (!handle.IsValid()) return false;
+            if (handle.index>=m_Slots.size() || m_Slots[handle.index].generation!=handle.generation)
+                return true;
+            const auto& slot=m_Slots[handle.index];
+            return !slot.dynamic && std::memcmp(&slot.model,&frozenModel,sizeof(glm::mat4))==0;
+        }
         bool Observe(VansRenderProxyHandle handle,const glm::mat4& frozenModel)
         {
             if (!handle.IsValid()) return false;

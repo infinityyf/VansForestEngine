@@ -1,4 +1,5 @@
 #include "VansVKDevice.h"
+#include "../../../../EngineAssets/Shaders/Common/SSRResolution.h"
 #include "../../../../EngineAssets/Shaders/SSGI/SSGIReconstructSplitPolicy.h"
 
 #include "VansVKDescriptorManager.h"
@@ -16,6 +17,7 @@
 #include "../GICore/VansGIFrameCost.h"
 
 
+#include "../../../../EngineAssets/Shaders/TileLight/TileLightBuildShared.h"
 #include <algorithm>
 
 #include <cstddef>
@@ -262,9 +264,10 @@ namespace VansGraphics
         if (!passes || !manager || slot >= m_GIReceiverDescSetGeneration.size() ||
             target >= passes->GetGBufferFrameTargetCount())
             throw std::logic_error("GI receiver descriptor frame selection is unavailable");
-        if (IsFeatureDescriptorCurrent(m_GIReceiverDescSetGeneration[slot]) &&
-            m_GIReceiverGBufferTargetSlot[slot] == target) return;
         auto& receiver = manager->m_GIReceiverVisibility;
+        const auto writeBuffer = receiver.WriteBuffer().GetNativeBuffer();
+        if (IsFeatureDescriptorCurrent(m_GIReceiverDescSetGeneration[slot]) &&
+            m_GIReceiverGBufferTargetSlot[slot] == target && m_GIReceiverWriteBuffer[slot] == writeBuffer) return;
         const auto gi = rayTracingContext.BuildGIConsumerDescriptors();
         auto* historyA = manager->GetRuntimeRenderTexture(VansVKSSGI::TextureSurfaceHistoryA);
         auto* historyB = manager->GetRuntimeRenderTexture(VansVKSSGI::TextureSurfaceHistoryB);
@@ -291,10 +294,11 @@ namespace VansGraphics
             descriptors->WriteBufferDescriptor(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 {{buffer.GetNativeBuffer(), 0, buffer.GetBufferSize()}});
         };
-        bindBuffer(9u, receiver.history); bindBuffer(10u, receiver.current);
+        bindBuffer(9u, receiver.PublishedBuffer()); bindBuffer(10u, receiver.WriteBuffer());
         bindBuffer(11u, receiver.work); bindBuffer(12u, receiver.anchors); bindBuffer(15u, receiver.bias);
         descriptors->CommitDescriptorUpdates();
         m_GIReceiverGBufferTargetSlot[slot] = target;
+        m_GIReceiverWriteBuffer[slot] = writeBuffer;
         MarkFeatureDescriptorCurrent(m_GIReceiverDescSetGeneration[slot]);
     }
 
@@ -308,18 +312,20 @@ namespace VansGraphics
 			renderPassManager == nullptr ||
 			gbufferTargetSlot >= renderPassManager->GetGBufferFrameTargetCount())
 			return;
+		VansMaterialManager* manager = m_Scene->GetMaterialManager();
+		if (manager == nullptr || manager->m_SkyLighting.DiffuseIrradiance() == nullptr)
+			return;
+		const auto receiverWriteBuffer = manager->m_GIReceiverVisibility.WriteBuffer().GetNativeBuffer();
 		// Only the retired frame slot may be rewritten. A target change refreshes
 		// every SSGI reader in this slot before it records GPU commands.
 		if (IsFeatureDescriptorCurrent(m_GIDataDescSetGeneration[frameSlot]) &&
-			m_GIDataGBufferTargetSlot[frameSlot] == gbufferTargetSlot)
+			m_GIDataGBufferTargetSlot[frameSlot] == gbufferTargetSlot &&
+			m_GIDataReceiverWriteBuffer[frameSlot] == receiverWriteBuffer)
 			return;
 		const bool resetReceiverHistory = std::none_of(
 			m_GIDataDescSetGeneration.begin(), m_GIDataDescSetGeneration.end(),
 			[this](uint64_t generation) { return IsFeatureDescriptorCurrent(generation); });
 
-		VansMaterialManager* manager = m_Scene->GetMaterialManager();
-		if (manager == nullptr || manager->m_SkyLighting.DiffuseIrradiance() == nullptr)
-			return;
 		VansVKImage& skyDiffuse = manager->m_SkyLighting.DiffuseIrradiance()->GetImage();
         auto& ssgiSky=manager->m_SSGI.directional?manager->m_SkyLighting.Radiance()->GetImage():skyDiffuse;
 
@@ -583,7 +589,7 @@ namespace VansGraphics
                 descriptorManager->WriteBufferDescriptor(set,36u,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,giDescriptors->scheduleControls);
             }
         }
-        const VkDescriptorBufferInfo receiverInfo{receiver.current.GetNativeBuffer(), 0, receiver.current.GetBufferSize()};
+        const VkDescriptorBufferInfo receiverInfo{receiver.WriteBuffer().GetNativeBuffer(), 0, receiver.WriteBuffer().GetBufferSize()};
         descriptorManager->WriteBufferDescriptor(ssgiSet, 26u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {receiverInfo});
         for (uint32_t historyWrite = 0u; historyWrite < 2u; ++historyWrite)
             descriptorManager->WriteBufferDescriptor(
@@ -745,6 +751,7 @@ namespace VansGraphics
 
 		MarkFeatureDescriptorCurrent(m_GIDataDescSetGeneration[frameSlot]);
 		m_GIDataGBufferTargetSlot[frameSlot] = gbufferTargetSlot;
+		m_GIDataReceiverWriteBuffer[frameSlot] = receiverWriteBuffer;
 
 	}
 
@@ -1130,7 +1137,7 @@ namespace VansGraphics
 			VK_PIPELINE_STAGE_HOST_BIT,
 			{ computeToHost });
 
-		m_MainCameraVisibilityState.MarkDispatched();
+		m_MainCameraVisibilityState.MarkDispatched(m_CameraData.lastViewMatrix);
 	}
 
 
@@ -1524,10 +1531,12 @@ namespace VansGraphics
 
 		{
 			VANS_GPU_SCOPE_LANE(commandBuffer, "SSR.Classify", queueLane);
+			const auto traceWidth = VansSSRTraceExtent(m_RenderWidth);
+			const auto traceHeight = VansSSRTraceExtent(m_RenderHeight);
 			computeCmd.EnsureComputeShader(*manager->m_SSRClassifyShader,
 				{ m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSRTraceSetLayout });
 			computeCmd.DispatchCompute(*manager->m_SSRClassifyShader,
-				(m_RenderWidth + 7) / 8, (m_RenderHeight + 7) / 8, 1, traceSets);
+				(traceWidth + 7) / 8, (traceHeight + 7) / 8, 1, traceSets);
 		}
 		VkMemoryBarrier classifyToPrepare = {};
 		classifyToPrepare.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1560,13 +1569,16 @@ namespace VansGraphics
 			computeCmd.EnsureComputeShader(*manager->m_SSRTraceShader,
 				{ m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSRTraceSetLayout });
 			computeCmd.DispatchComputeIndirect(
-				*manager->m_SSRTraceShader, controlBuffer, sizeof(uint32_t), traceSets);
+				*manager->m_SSRTraceShader, controlBuffer, sizeof(uint32_t), traceSets,
+				&m_TemporalReprojectionJitterUV, sizeof(m_TemporalReprojectionJitterUV));
 		}
 		RecordShaderWriteToReadMemoryDependency(computeCmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 		{
 			VANS_GPU_SCOPE_LANE(commandBuffer, "SSR.TemporalAA", queueLane);
 			computeCmd.EnsureComputeShader(*manager->m_SSRTemporalAAShader, { m_Scene->GetGlobalDescriptorSetLayout(), manager->m_SSRAASetLayout });
-			computeCmd.DispatchCompute(*manager->m_SSRTemporalAAShader, (m_RenderWidth + 7) / 8, (m_RenderHeight + 7) / 8, 1, { m_Scene->GetGlobalDescriptorSet(), manager->m_SSRAADescriptorSets[frameSlot] });
+			computeCmd.DispatchCompute(*manager->m_SSRTemporalAAShader, (m_RenderWidth + 7) / 8, (m_RenderHeight + 7) / 8, 1,
+				{ m_Scene->GetGlobalDescriptorSet(), manager->m_SSRAADescriptorSets[frameSlot] },
+				&m_TemporalReprojectionJitterUV, sizeof(m_TemporalReprojectionJitterUV));
 		}
 	}
 
@@ -1698,17 +1710,17 @@ namespace VansGraphics
 
 	void VansVKDevice::UpdateGIData(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd)
 	{
-		UpdateAmbientSkyCache(computeCmd);
 		UpdateGIDataDescriptorSets(renderPassManager);
 		const uint32_t frameSlot = GetFrameResourceSlot();
-		if (frameSlot >= m_GIDataDescSetGeneration.size() ||
+		VansMaterialManager* manager = m_Scene->GetMaterialManager();
+		if (manager == nullptr || frameSlot >= m_GIDataDescSetGeneration.size() ||
 			!IsFeatureDescriptorCurrent(m_GIDataDescSetGeneration[frameSlot]) ||
 			m_GIDataGBufferTargetSlot[frameSlot] != GetCurrentGBufferTargetSlot())
 			return;
+		if (m_GIDataReceiverWriteBuffer[frameSlot] != manager->m_GIReceiverVisibility.WriteBuffer().GetNativeBuffer())
+			throw std::logic_error("GI consumer descriptors have a stale receiver visibility buffer");
 
-		VansMaterialManager* manager = m_Scene->GetMaterialManager();
-		if (manager == nullptr ||
-			manager->m_SSGI.shader == nullptr ||
+		if (manager->m_SSGI.shader == nullptr ||
 			manager->m_SSGI.probeCacheShader == nullptr ||
 			manager->m_SSGI.temporalShader == nullptr ||
 			manager->m_SSGI.atrousShader == nullptr)
@@ -1717,9 +1729,7 @@ namespace VansGraphics
 		}
 
         // Cache trace 和 Temporal 必须读取同一帧历史与 jitter；在两者之前统一上传。
-        const glm::vec2 jitterDelta =
-            ExtractTemporalJitterUV(m_CameraData.lastViewProjectionMatrix, m_CameraData.lastUnjitteredViewProjectionMatrix) -
-            ExtractTemporalJitterUV(m_CameraData.viewProjectionMatrix, m_CameraData.unjitteredViewProjectionMatrix);
+        const glm::vec2 jitterDelta = m_TemporalReprojectionJitterUV;
         const auto temporalData = manager->m_SSGI.history.PrepareFrame(m_RenderWidth,m_RenderHeight,jitterDelta,
             rayTracingContext.GetAcceptedProbeLightingSlot());
         manager->m_SSGI.RecordLightingHistory(computeCmd,frameSlot,temporalData,rayTracingContext.GetProbeLightingFeedback());
@@ -1788,6 +1798,8 @@ namespace VansGraphics
 				{{ frame.header.GetNativeBuffer(), 0, frame.header.GetBufferSize() }});
 			desc->WriteBufferDescriptor(set, TILE_BUILD_BINDING_INDICES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 				{{ frame.indices.GetNativeBuffer(), 0, frame.indices.GetBufferSize() }});
+			desc->WriteBufferDescriptor(set, TILE_BUILD_BINDING_PROJECTED_LIGHTS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				{{ frame.projectedLights.GetNativeBuffer(), 0, frame.projectedLights.GetBufferSize() }});
 			desc->WriteBufferDescriptor(set, TILE_BUILD_BINDING_PARAMS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 				{{ manager->m_TileLightBuildParamsCBBuffer.GetNativeBuffer(), 0,
 					manager->m_TileLightBuildParamsCBBuffer.GetBufferSize() }});
@@ -1807,8 +1819,19 @@ namespace VansGraphics
 		uint32_t groupsX = (manager->m_TileLightGridX + 7) / 8;
 		uint32_t groupsY = (manager->m_TileLightGridY + 7) / 8;
 		cmd.EnsureComputeShader(*manager->m_TileLightBuildShader, { m_Scene->GetGlobalDescriptorSetLayout(), manager->m_TileLightBuildSetLayout });
-		cmd.DispatchCompute(*manager->m_TileLightBuildShader, groupsX, groupsY, 1,
-			{ m_Scene->GetGlobalDescriptorSet(), manager->m_TileLightBuildDescriptorSets[frameSlot] });
+		const std::vector<VkDescriptorSet> sets{ m_Scene->GetGlobalDescriptorSet(), manager->m_TileLightBuildDescriptorSets[frameSlot] };
+		constexpr uint32_t largestLightCapacity = std::max({LIGHT_MAX_POINT_COUNT, LIGHT_MAX_SPOT_COUNT, LIGHT_MAX_RECT_COUNT});
+		constexpr uint32_t projectionGroups = (largestLightCapacity + TILE_LIGHT_PROJECTION_GROUP_SIZE - 1)
+			/ TILE_LIGHT_PROJECTION_GROUP_SIZE;
+		const uint32_t projectLights = 1u;
+		cmd.DispatchCompute(*manager->m_TileLightBuildShader, projectionGroups, 1, 1, sets,
+			&projectLights, sizeof(projectLights));
+		RecordShaderWriteToReadMemoryDependency(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+		const uint32_t buildLists = 0u;
+		cmd.DispatchCompute(*manager->m_TileLightBuildShader, groupsX, groupsY, 1, sets,
+			&buildLists, sizeof(buildLists));
 		// 计算队列只声明本队列的读阶段；Deferred 的跨队列读取由 semaphore 保证。
 		RecordShaderWriteToReadMemoryDependency(
 			cmd,
@@ -2353,9 +2376,8 @@ void VansGraphics::VansVKDevice::UpdateGIReceiverVisibility(VansVKCommandBuffer&
     barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
-    command.CopyBuffer(receiver.current.GetNativeBuffer(), receiver.history.GetNativeBuffer(), 0, 0, receiver.current.GetBufferSize());
-    work.historyCopyBytes += receiver.current.GetBufferSize() + rayTracingContext.CopyPublishedProbeStateHistory(command);
+    work.historyCopyBytes += rayTracingContext.CopyPublishedProbeStateHistory(command);
     barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    // 历史拷贝仍只完成录制；帧号和已消费几何状态由提交结果一起确认。
+    // 提交成功后，本次写入的接收者缓冲成为下一帧历史。
 }

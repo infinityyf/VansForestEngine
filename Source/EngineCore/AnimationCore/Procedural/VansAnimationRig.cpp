@@ -375,14 +375,24 @@ namespace VansGraphics
 			compiled.maxStepDegrees = source.maxStepDegrees;
 			compiled.forwardAxisLocal = source.forwardAxisLocal;
 			compiled.upAxisLocal = source.upAxisLocal;
-			for (const std::string& boneName : source.bones)
-				compiled.boneIndices.push_back(skeleton.FindBoneIndex(boneName));
-			if (compiled.goalIndex < 0
-				|| std::find(compiled.boneIndices.begin(), compiled.boneIndices.end(), -1)
-					!= compiled.boneIndices.end()
-				|| !IsContinuous(skeleton, compiled.boneIndices))
+			if (compiled.goalIndex < 0)
 			{
-				error = "Animation Rig chain '" + source.id + "' must be continuous and reference a valid goal";
+				error = "Animation Rig chain '" + source.id + "' references unknown goal '" + source.goal + "'";
+				return false;
+			}
+			for (const std::string& boneName : source.bones)
+			{
+				const int bone = skeleton.FindBoneIndex(boneName);
+				if (bone < 0)
+				{
+					error = "Animation Rig chain '" + source.id + "' references an unknown or ambiguous bone '" + boneName + "'";
+					return false;
+				}
+				compiled.boneIndices.push_back(bone);
+			}
+			if (!IsContinuous(skeleton, compiled.boneIndices))
+			{
+				error = "Animation Rig chain '" + source.id + "' must follow the skeleton hierarchy without gaps";
 				return false;
 			}
 			if (outRig.goals[static_cast<std::size_t>(compiled.goalIndex)].effectorBoneIndex

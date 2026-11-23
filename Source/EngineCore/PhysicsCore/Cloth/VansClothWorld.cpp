@@ -504,6 +504,7 @@ CapsuleSupport ClosestCapsuleSupport(const glm::vec3& point,const glm::vec4& a,c
 // 仅作用于表现输出/初始化，不把视觉修正反馈到积分历史。
 void ProjectContacts(Instance& instance,const VansClothFrameInput& input,std::vector<glm::vec3>& positions,bool presentation)
 {
+    if(input.spheresWorld.empty() && input.capsuleSpherePairs.empty())return;
     const auto project=[&](glm::vec3& point,const glm::vec3& center,float radius)
     {
         const auto delta=point-center;const float distance=glm::length(delta);
@@ -590,6 +591,7 @@ bool ValidateFrameInput(const Instance& instance,const VansClothFrameInput& inpu
         {error="Cloth collision sphere is invalid";return false;}
     for(auto index:input.capsuleSpherePairs)if(index>=input.spheresWorld.size())
     {error="Cloth capsule endpoint is outside the sphere input";return false;}
+    if(input.spheresWorld.empty() && input.capsuleSpherePairs.empty())return true;
     for(std::size_t p=0;p<input.pinnedWorld.size();++p)
     {
         const auto point=input.pinnedWorld[p];

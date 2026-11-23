@@ -306,6 +306,7 @@ namespace VansGraphics
 		//uipass（ImGui 编辑器面板 → swapchain）
 		void SetupVansUIRenderPass(VkDevice& logic_device, VansVKCommandBuffer& command_buffer, VkQueue& queue, VansVKSurface& surface, const VkExtent2D& renderResolution);
 
+		static VkFormat ChooseUIStencilFormat(VkPhysicalDevice physicalDevice);
 		void SetupVansSceneUIRenderPass(
 			VkDevice& logicDevice,
 			VkPhysicalDevice physicalDevice,
@@ -317,6 +318,7 @@ namespace VansGraphics
 			VansVKImage& hdrInput,
 			const VkExtent2D& displayExtent);
 		void DestroyDisplayPostProcessPass();
+		bool HasDisplayRenderPasses() const;
 
 		// 与主渲染分辨率一起创建、销毁；空纹理仅在创建时清零。
         void SetupVansDecalRenderPass(VkDevice& logic_device, VansVKCommandBuffer& commandBuffer,

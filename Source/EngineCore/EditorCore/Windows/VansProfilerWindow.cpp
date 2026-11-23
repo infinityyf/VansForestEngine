@@ -4,11 +4,13 @@
 #include "../VansEditorTheme.h"
 #include "../VansEditorWindow.h"
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <cstdlib>
@@ -38,25 +40,57 @@ void VansGraphics::VansProfilerWindow::DrawProfilerContents()
     VansEditorFontScope font(VansEditorFont::Monospace);
     const int64_t verifyStart = m_VerifyOutputDirectory.empty() ? 0 : Vans::VansCpuProfiler::NowNs();
     if (!m_VerifyOutputDirectory.empty() && m_VerifyStage == 0) ImGui::SetNextWindowFocus();
-    const bool visible = ImGui::Begin("Profiler", nullptr, ImGuiWindowFlags_NoScrollbar);
+    const bool visible = ImGui::Begin("Profiler", VansEditorWindow::WindowOpenState(VansEditorWindowId::Profiler), ImGuiWindowFlags_NoScrollWithMouse);
     if (!visible) { ImGui::End(); return; }
     const auto& trace = Vans::VansProfiler::Get().GetTrace();
     if (trace.frames.empty()) { ImGui::TextUnformatted("Waiting for captured frames"); ImGui::End(); return; }
-    if (!m_VerifyOutputDirectory.empty() && m_VerifyStage == 0 && trace.frames.size() >= 64) m_VerifyStage = 1;
-    if (m_FollowLatest || m_SelectedFrame == UINT64_MAX) m_SelectedFrame = Vans::VansProfiler::Get().GetTimeline().frameIndex;
+    if (!m_VerifyOutputDirectory.empty() && m_VerifyStage == 0 && trace.frames.size() >= 64 &&
+        std::any_of(trace.frames.rbegin(), trace.frames.rend(), [](const auto& frame)
+        { return frame.gpuStatus == Vans::VansProfileGpuStatus::Complete; }))
+        m_VerifyStage = 1;
+    if (m_FollowLatest || m_SelectedFrame == UINT64_MAX)
+    {
+        const auto latest = std::find_if(trace.frames.rbegin(), trace.frames.rend(),
+            [](const auto& frame) { return frame.frameEndNs != 0; });
+        if (latest != trace.frames.rend()) m_SelectedFrame = latest->frameIndex;
+    }
     if (m_SelectedFrame < trace.frames.front().frameIndex)
     { m_SelectedFrame = trace.frames.front().frameIndex; m_ResetView = true; }
-    Vans::VansProfiler::Get().BuildFrameSnapshot(m_SelectedFrame, *m_Logical);
-    DrawToolbar();
-    DrawFrameHistory();
-    PrepareWindow();
-    DrawInspector();
+    if (m_LogicalRevision != trace.revision || m_Logical->frameIndex != m_SelectedFrame)
+    {
+        Vans::VansProfiler::Get().BuildFrameSnapshot(m_SelectedFrame, *m_Logical);
+        m_LogicalRevision = trace.revision;
+    }
+    const float paneHeight = ImGui::GetContentRegionAvail().y / VansEditorTheme::ContentScale();
+    const bool compact = paneHeight < 350.0f;
+    const bool shortPane = paneHeight < 190.0f;
+    DrawToolbar(compact, shortPane);
+    DrawInspector(compact);
     int drawnView = -1;
     if (ImGui::BeginTabBar("ProfilerViews"))
     {
-        if (ImGui::BeginTabItem("Timeline", nullptr, (m_VerifyStage == 1 || m_VerifyStage == 4) ? ImGuiTabItemFlags_SetSelected : 0)) { drawnView = 0; DrawTimeline(); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Call Tree / Interval", nullptr, m_VerifyStage == 2 ? ImGuiTabItemFlags_SetSelected : 0)) { drawnView = 1; DrawHierarchy(); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Events", nullptr, m_VerifyStage == 3 ? ImGuiTabItemFlags_SetSelected : 0)) { drawnView = 2; DrawRawEvents(); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Timeline", nullptr, (m_VerifyStage == 1 || m_VerifyStage == 4) ? ImGuiTabItemFlags_SetSelected : 0))
+        {
+            drawnView = 0;
+            DrawTimelineView(shortPane);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Call Tree / Interval", nullptr, m_VerifyStage == 2 ? ImGuiTabItemFlags_SetSelected : 0))
+        {
+            drawnView = 1;
+            DrawFrameHistory(shortPane);
+            PrepareWindow();
+            DrawHierarchy();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Events", nullptr, m_VerifyStage == 3 ? ImGuiTabItemFlags_SetSelected : 0))
+        {
+            drawnView = 2;
+            DrawFrameHistory(shortPane);
+            PrepareWindow();
+            DrawRawEvents();
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
     }
     if (verifyStart && m_VerifyStage >= 1 && m_VerifyStage <= 3 && drawnView == m_VerifyStage - 1)
@@ -103,15 +137,34 @@ void VansGraphics::VansProfilerWindow::AdvanceVerification()
     if (++m_VerifyStageFrames < 8) return;
     m_VerifyStage = 7;
     const auto& trace = profiler.GetTrace();
+    uint32_t windowGpuEvents = 0;
+    for (uint32_t index = 0; index < m_Window->eventCount; ++index)
+        if (m_Window->events[index].flags & Vans::ProfileEventFlagGpu) ++windowGpuEvents;
     nlohmann::json report{{"normalEditor", true}, {"sessionId", trace.sessionId},
         {"frames", trace.frames.size()}, {"events", trace.events.size()}, {"storageBytes", trace.GetStorageBytes()},
         {"selectedFrame", m_SelectedFrame}, {"selectedEvent", m_SelectedEventId},
         {"windowEvents", m_Window->eventCount}, {"windowTracks", m_Window->trackCount},
+        {"windowHostMappedGpuEvents", windowGpuEvents},
+        {"selectedGpuStatus", Vans::GetProfileGpuStatusName(m_Logical->gpuStatus)},
         {"windowTruncated", m_Window->overflow}, {"historySelection", !m_FollowLatest},
         {"pauseResume", !profiler.IsPaused()}, {"viewBeginUs", m_ViewStartUs}, {"viewEndUs", m_ViewEndUs},
         {"drawVertices", ImGui::GetWindowDrawList()->VtxBuffer.Size},
         {"drawIndices", ImGui::GetWindowDrawList()->IdxBuffer.Size}, {"callTreeExpansion", "first three levels during verification"},
         {"scope", "Native ImGui drawing/data-path verification; pixel appearance and manual interaction are not inferred."}};
+    const auto& io = ImGui::GetIO();
+    const auto& atlas = *io.Fonts;
+    const auto atlasPixels = static_cast<uint64_t>(std::max(0, atlas.TexWidth)) * std::max(0, atlas.TexHeight);
+    uint64_t glyphs = 0;
+    for (const auto* font : atlas.Fonts) glyphs += font->Glyphs.Size;
+    // 纹素载荷与驱动实际分配不同；帧几何取上一已完成的 ImGui::Render，不伪装当前未完成帧。
+    report["fontAtlas"] = {{"fontRoles", atlas.Fonts.Size}, {"glyphs", glyphs},
+        {"width", atlas.TexWidth}, {"height", atlas.TexHeight}, {"gpuFormat", "RGBA8"},
+        {"gpuTexelPayloadBytes", atlasPixels * 4},
+        {"cpuTexelPayloadBytes", atlasPixels * ((atlas.TexPixelsAlpha8 ? 1 : 0) + (atlas.TexPixelsRGBA32 ? 4 : 0))},
+        {"scope", "Pixel payload only; excludes font glyph/index structures, staging and Vulkan allocator overhead"}};
+    report["previousCompletedFrameGeometry"] = {{"vertices", io.MetricsRenderVertices},
+        {"indices", io.MetricsRenderIndices}, {"renderWindows", io.MetricsRenderWindows},
+        {"activeWindows", io.MetricsActiveWindows}};
     const char* views[] = {"timeline", "callTree", "events"};
     for (unsigned index = 0; index < 3; ++index)
         report["drawCpuUs"][views[index]] = {{"samples", m_VerifySamples[index]},
@@ -126,48 +179,94 @@ void VansGraphics::VansProfilerWindow::AdvanceVerification()
     catch (const std::exception&) { /* 验证产物不可写时不得改变正常 Editor 行为。 */ }
 }
 
-void VansGraphics::VansProfilerWindow::DrawToolbar()
+void VansGraphics::VansProfilerWindow::DrawToolbar(bool compact, bool shortPane)
 {
     auto& profiler = Vans::VansProfiler::Get();
     const auto& frame = *m_Logical;
+    const auto& style = ImGui::GetStyle();
+    const float scale = VansEditorTheme::ContentScale();
+    const auto placeCheckbox = [&](const char* label, bool& value) {
+        VansEditorWidgets::SameLineIfFits(ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x);
+        return ImGui::Checkbox(label, &value);
+    };
+    const auto placeButton = [&](const char* label) {
+        VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x);
+        return ImGui::Button(label);
+    };
     bool paused = profiler.IsPaused();
     if (ImGui::Checkbox("Pause capture", &paused)) profiler.SetPaused(paused);
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Live", &m_FollowLatest)) m_ResetView = true;
-    ImGui::SameLine(); ImGui::Checkbox("CPU", &m_ShowCpu);
-    ImGui::SameLine(); ImGui::Checkbox("GPU", &m_ShowGpu);
-    ImGui::SameLine(); ImGui::Checkbox("Task flows", &m_ShowFlows);
-    ImGui::SameLine();
-    if (ImGui::Button("Export trace")) profiler.DumpTraceJson();
-    ImGui::SameLine();
-    if (ImGui::Button("Fit")) m_ResetView = true;
-    ImGui::SetNextItemWidth(110);
-    if (ImGui::SliderInt("Context frames", &m_ContextFrames, 1, 8)) m_ResetView = true;
-    ImGui::SameLine(); ImGui::SetNextItemWidth(220); ImGui::InputText("Search", m_SearchText, sizeof(m_SearchText));
-    ImGui::SameLine(); ImGui::SetNextItemWidth(180);
-    const auto* selectedTrack = Vans::FindProfileTrack(*m_Window, m_SelectedTrack);
-    if (ImGui::BeginCombo("Thread / queue", selectedTrack ? selectedTrack->name : "All tracks"))
-    {
-        if (ImGui::Selectable("All tracks", m_SelectedTrack == 0)) m_SelectedTrack = 0;
-        for (const auto& track : profiler.GetTrace().tracks)
+    if (placeCheckbox("Live", m_FollowLatest)) m_ResetView = true;
+    placeCheckbox("CPU", m_ShowCpu);
+    placeCheckbox("GPU", m_ShowGpu);
+    placeCheckbox("Task flows", m_ShowFlows);
+    if (placeButton("Export trace")) profiler.DumpTraceJson();
+    if (placeButton("Fit")) m_ResetView = true;
+
+    const auto drawFilters = [&](bool inlineFields) {
+        const float fullWidth = ImGui::GetContentRegionAvail().x;
+        const auto placeField = [&](const char* label, float desiredWidth, bool first = false) {
+            const float labelWidth = ImGui::CalcTextSize(label).x + style.ItemInnerSpacing.x;
+            const float width = std::clamp(fullWidth - labelWidth, 1.0f, desiredWidth * scale);
+            if (inlineFields && !first)
+                VansEditorWidgets::SameLineIfFits(width + labelWidth);
+            ImGui::SetNextItemWidth(width);
+        };
+        placeField("Context frames", 66.0f, true);
+        if (ImGui::SliderInt("Context frames", &m_ContextFrames, 1, 8)) m_ResetView = true;
+        placeField("Search", 126.0f);
+        ImGui::InputText("Search", m_SearchText, sizeof(m_SearchText));
+        placeField("Thread / queue", 106.0f);
+        const auto* selectedTrack = Vans::FindProfileTrack(*m_Window, m_SelectedTrack);
+        if (ImGui::BeginCombo("Thread / queue", selectedTrack ? selectedTrack->name : "All tracks"))
         {
-            ImGui::PushID(static_cast<int>(track.trackId));
-            char label[144]; std::snprintf(label, sizeof(label), "%s [%llu / %u]", track.name, track.threadId, track.trackId);
-            if (ImGui::Selectable(label, m_SelectedTrack == track.trackId)) m_SelectedTrack = track.trackId;
-            ImGui::PopID();
+            if (ImGui::Selectable("All tracks", m_SelectedTrack == 0)) m_SelectedTrack = 0;
+            for (const auto& track : profiler.GetTrace().tracks)
+            {
+                ImGui::PushID(static_cast<int>(track.trackId));
+                char label[144]; std::snprintf(label, sizeof(label), "%s [%llu / %u]", track.name, track.threadId, track.trackId);
+                if (ImGui::Selectable(label, m_SelectedTrack == track.trackId)) m_SelectedTrack = track.trackId;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
         }
-        ImGui::EndCombo();
+    };
+    if (shortPane)
+    {
+        if (placeButton("Filters"))
+            ImGui::OpenPopup("ProfilerFilters");
+        const float popupWidth = std::min(320.0f * scale, ImGui::GetWindowViewport()->WorkSize.x * .8f);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(popupWidth, 0), ImVec2(popupWidth, FLT_MAX));
+        ImGui::SetNextWindowViewport(ImGui::GetWindowViewport()->ID);
+        if (ImGui::BeginPopup("ProfilerFilters"))
+        {
+            drawFilters(false);
+            ImGui::Separator();
+            DrawTimeRangeControls();
+            ImGui::EndPopup();
+        }
+    }
+    else
+    {
+        drawFilters(true);
     }
     char mainText[40] = "unavailable", renderText[40] = "unavailable", latencyText[40] = "unavailable";
     if (frame.frameStartNs && frame.frameEndNs >= frame.frameStartNs) std::snprintf(mainText, sizeof(mainText), "%.3f ms", frame.mainWorkUs * .001);
     if (frame.renderStartNs && frame.renderEndNs >= frame.renderStartNs) std::snprintf(renderText, sizeof(renderText), "%.3f ms", (frame.renderEndNs - frame.renderStartNs) / 1e6);
     if (frame.frameStartNs && frame.renderEndNs) std::snprintf(latencyText, sizeof(latencyText), "%.3f ms", (frame.renderEndNs - frame.frameStartNs) / 1e6);
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::Text("Logical #%llu | Main work %s | Render %s | submit latency %s", frame.frameIndex, mainText, renderText, latencyText);
+    if (shortPane)
+        VansEditorWidgets::SameLineIfFits(ImGui::GetTreeNodeToLabelSpacing() + ImGui::CalcTextSize("Frame details").x);
+    const bool showDetails = ImGui::TreeNodeEx("Frame details", compact ? ImGuiTreeNodeFlags_None : ImGuiTreeNodeFlags_DefaultOpen);
+    if (!showDetails)
+    {
+        ImGui::PopTextWrapPos();
+        return;
+    }
     if (frame.mainIntervalUs > 0) ImGui::Text("Previous Main Begin interval %.3f ms", frame.mainIntervalUs * .001);
     else ImGui::TextDisabled("Previous Main Begin interval unavailable");
     if (frame.presentIntervalUs > 0) ImGui::Text("Present enqueue interval %.3f ms (%.1f /s)", frame.presentIntervalUs * .001, 1e6 / frame.presentIntervalUs);
     else ImGui::TextDisabled("Present enqueue cadence unavailable");
-    ImGui::SameLine();
     if (frame.gpuStatus == Vans::VansProfileGpuStatus::Complete)
         ImGui::Text("| GPU recorded %s %.3f ms", frame.gpuTimelineComparable ? "envelope" : "max queue span", frame.gpuDurationUs * .001);
     else if (frame.gpuDurationUs > 0)
@@ -201,38 +300,60 @@ void VansGraphics::VansProfilerWindow::DrawToolbar()
         {
             const auto value = static_cast<Vans::ProfileCategory>(category);
             bool enabled = IsCategoryVisible(value);
-            if (ImGui::Checkbox(Vans::ProfileCategoryName(value), &enabled))
+            const char* label = Vans::ProfileCategoryName(value);
+            const bool changed = category == 0 ? ImGui::Checkbox(label, &enabled) : placeCheckbox(label, enabled);
+            if (changed)
                 m_FilterMask = enabled ? m_FilterMask | CategoryBit(value) : m_FilterMask & ~CategoryBit(value);
-            if (category % 6 != 5) ImGui::SameLine();
         }
         ImGui::TreePop();
     }
+    ImGui::TreePop();
+    ImGui::PopTextWrapPos();
 }
 
-void VansGraphics::VansProfilerWindow::DrawFrameHistory()
+void VansGraphics::VansProfilerWindow::DrawFrameHistory(bool shortPane)
 {
-    const auto& frames = Vans::VansProfiler::Get().GetTrace().frames;
-    ImGui::TextDisabled("Frame history: Main work height. Click a bar to inspect retained events.");
+    const auto& trace = Vans::VansProfiler::Get().GetTrace();
+    const auto& frames = trace.frames;
+    const auto retentionCutoff = std::max(trace.retainedStartNs, trace.lossMetadataBeforeNs);
+    double maximum = 16667;
+    for (const auto& frame : frames)
+        maximum = std::max(maximum, frame.mainWorkUs);
+    if (!shortPane)
+        ImGui::TextDisabled("Main work (ms)  |  0–%.1f", maximum * .001);
     const auto origin = ImGui::GetCursorScreenPos();
-    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x), height = 54;
+    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float height = (shortPane ? 18.0f : 42.0f) * VansEditorTheme::ContentScale();
     ImGui::InvisibleButton("Frame history - Main work (click to inspect)", ImVec2(width, height));
     auto* draw = ImGui::GetWindowDrawList();
-    double maximum = 16667;
-    for (const auto& frame : frames) maximum = std::max(maximum, frame.mainWorkUs);
+    const auto border = VansEditorTheme::ColorU32(VansEditorColor::Line);
+    const auto line = VansEditorTheme::ColorU32(VansEditorColor::Success);
+    const auto incomplete = VansEditorTheme::ColorU32(VansEditorColor::Muted);
+    draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height), VansEditorTheme::ColorU32(VansEditorColor::Surface1));
+    draw->AddLine(ImVec2(origin.x, origin.y + height * .5f), ImVec2(origin.x + width, origin.y + height * .5f), border);
     const double dx = width / frames.size();
+    ImVec2 previous{};
     for (size_t index = 0; index < frames.size(); ++index)
     {
         const auto& frame = frames[index];
-        const float x = origin.x + static_cast<float>(index * dx);
-        const float top = origin.y + height * static_cast<float>(1 - frame.mainWorkUs / maximum);
-        draw->AddRectFilled(ImVec2(x, top), ImVec2(x + static_cast<float>(dx), origin.y + height),
-            frame.frameIndex == m_SelectedFrame ? IM_COL32(240, 190, 70, 255) : IM_COL32(90, 145, 175, 255));
+        const auto sampleColor = frame.frameStartNs < retentionCutoff ? incomplete : line;
+        const float x = origin.x + static_cast<float>((index + .5) * dx);
+        const ImVec2 point(x, origin.y + height * static_cast<float>(1 - std::clamp(frame.mainWorkUs / maximum, 0.0, 1.0)));
+        if (index)
+            draw->AddLine(previous, point, sampleColor);
+        else if (frames.size() == 1)
+            draw->AddCircleFilled(point, 1.5f, sampleColor);
+        if (frame.frameIndex == m_SelectedFrame)
+            draw->AddLine(ImVec2(x, origin.y), ImVec2(x, origin.y + height), VansEditorTheme::ColorU32(VansEditorColor::Warning));
+        previous = point;
     }
     if (ImGui::IsItemHovered())
     {
         const auto index = std::min(frames.size() - 1, static_cast<size_t>(std::max(0.0, (ImGui::GetIO().MousePos.x - origin.x) / dx)));
-        ImGui::SetTooltip("Logical #%llu | Main work %.3f ms | GPU %s\nClick: select complete event history", frames[index].frameIndex,
-            frames[index].mainWorkUs * .001, Vans::GetProfileGpuStatusName(frames[index].gpuStatus));
+        const auto& frame = frames[index];
+        ImGui::SetTooltip("Logical #%llu | Main work %.3f ms | GPU %s\n%s", frame.frameIndex,
+            frame.mainWorkUs * .001, Vans::GetProfileGpuStatusName(frame.gpuStatus),
+            frame.frameStartNs < retentionCutoff ? "Some event detail is outside retained history" : "Click to inspect retained events");
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
         {
             m_SelectedFrame = frames[index].frameIndex; m_FollowLatest = false; m_ResetView = true;
@@ -256,17 +377,29 @@ void VansGraphics::VansProfilerWindow::PrepareWindow()
         m_ViewEndUs = std::max({m_ViewStartUs + 100, m_ViewEndUs, m_Logical->timelineDurationUs});
         m_ResetView = false;
     }
-    profiler.BuildWindowSnapshot(m_OriginUs + m_ViewStartUs, m_OriginUs + m_ViewEndUs, *m_Window);
+    RefreshWindowSnapshot();
 }
 
-void VansGraphics::VansProfilerWindow::DrawInspector()
+void VansGraphics::VansProfilerWindow::RefreshWindowSnapshot()
+{
+    auto& profiler = Vans::VansProfiler::Get();
+    const auto revision = profiler.GetTrace().revision;
+    const double beginUs = m_OriginUs + m_ViewStartUs, endUs = m_OriginUs + m_ViewEndUs;
+    if (m_WindowRevision == revision && m_WindowBeginUs == beginUs && m_WindowEndUs == endUs) return;
+    profiler.BuildWindowSnapshot(beginUs, endUs, *m_Window);
+    m_WindowRevision = revision;
+    m_WindowBeginUs = beginUs;
+    m_WindowEndUs = endUs;
+}
+
+void VansGraphics::VansProfilerWindow::DrawInspector(bool compact)
 {
     if (!m_SelectedEventId) return;
     const auto& trace = Vans::VansProfiler::Get().GetTrace();
     const auto selected = std::find_if(trace.events.begin(), trace.events.end(), [&](const auto& event) { return event.eventId == m_SelectedEventId; });
     if (selected == trace.events.end()) { ImGui::TextDisabled("Selected event was evicted from bounded history"); return; }
     const auto& event = *selected;
-    if (ImGui::TreeNodeEx("Selected event", ImGuiTreeNodeFlags_DefaultOpen))
+    if (ImGui::TreeNodeEx("Selected event", compact ? ImGuiTreeNodeFlags_None : ImGuiTreeNodeFlags_DefaultOpen))
     {
         char logicalFrame[40] = "unattributed";
         if (event.logicalFrameIndex != UINT64_MAX) std::snprintf(logicalFrame, sizeof(logicalFrame), "#%llu", event.logicalFrameIndex);
@@ -299,20 +432,76 @@ void VansGraphics::VansProfilerWindow::DrawInspector()
     }
 }
 
-void VansGraphics::VansProfilerWindow::DrawTimeline()
+void VansGraphics::VansProfilerWindow::DrawTimelineView(bool shortPane)
+{
+    const auto available = ImGui::GetContentRegionAvail();
+    const float scale = VansEditorTheme::ContentScale();
+    const bool showCalls = available.x >= 800.0f * scale && available.y >= 100.0f * scale;
+    if (!showCalls)
+    {
+        DrawFrameHistory(shortPane);
+        PrepareWindow();
+        DrawTimeline(shortPane);
+        return;
+    }
+
+    const float height = available.y - 2.0f * ImGui::GetStyle().CellPadding.y;
+    if (!ImGui::BeginTable("ProfilerTimelineLayout", 2, ImGuiTableFlags_BordersInnerV |
+        ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_SizingStretchProp))
+        return;
+    ImGui::TableSetupColumn("Calls", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("History and tracks", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+    ImGui::TableNextRow();
+    // Update the interval from timeline input before rendering its call statistics.
+    ImGui::TableSetColumnIndex(1);
+    if (ImGui::BeginChild("ProfilerTimelineChart", ImVec2(0, height), ImGuiChildFlags_None,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+    {
+        DrawFrameHistory(shortPane);
+        PrepareWindow();
+        DrawTimeline(shortPane);
+    }
+    ImGui::EndChild();
+    ImGui::TableSetColumnIndex(0);
+    if (ImGui::BeginChild("ProfilerTimelineCalls", ImVec2(0, height)))
+        DrawHierarchy(true);
+    ImGui::EndChild();
+    ImGui::EndTable();
+}
+
+void VansGraphics::VansProfilerWindow::DrawTimeRangeControls()
+{
+    ImGui::TextUnformatted("Host time (ms)");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip("Relative to selected Main Begin. Wheel zooms, middle drag pans. Statistics use the visible interval.");
+    const float timeLabelWidth = ImGui::CalcTextSize("Begin us").x + ImGui::GetStyle().ItemInnerSpacing.x;
+    const float timeWidth = std::clamp(ImGui::GetContentRegionAvail().x - timeLabelWidth,
+        1.0f, 120.0f * VansEditorTheme::ContentScale());
+    VansEditorWidgets::SameLineIfFits(timeWidth + timeLabelWidth);
+    ImGui::SetNextItemWidth(timeWidth);
+    if (ImGui::InputDouble("Begin us", &m_ViewStartUs, 0, 0, "%.3f us")) m_FollowLatest = false;
+    VansEditorWidgets::SameLineIfFits(timeWidth + timeLabelWidth);
+    ImGui::SetNextItemWidth(timeWidth);
+    if (ImGui::InputDouble("End us", &m_ViewEndUs, 0, 0, "%.3f us")) m_FollowLatest = false;
+    if (!std::isfinite(m_ViewStartUs) || !std::isfinite(m_ViewEndUs))
+        m_ResetView = true;
+    else
+        m_ViewEndUs = std::max(m_ViewStartUs + .01, m_ViewEndUs);
+}
+
+void VansGraphics::VansProfilerWindow::DrawTimeline(bool shortPane)
 {
     const double preparedBegin = m_ViewStartUs, preparedEnd = m_ViewEndUs;
-    ImGui::TextDisabled("Host ruler: milliseconds relative to selected Main Begin. Wheel zoom at pointer; middle drag pans. Statistics use this visible interval.");
-    ImGui::SetNextItemWidth(180);
-    if (ImGui::InputDouble("Begin us", &m_ViewStartUs, 0, 0, "%.3f us")) m_FollowLatest = false;
-    ImGui::SameLine(); ImGui::SetNextItemWidth(180);
-    if (ImGui::InputDouble("End us", &m_ViewEndUs, 0, 0, "%.3f us")) m_FollowLatest = false;
-    if (!std::isfinite(m_ViewStartUs) || !std::isfinite(m_ViewEndUs)) { m_ResetView = true; PrepareWindow(); }
+    if (!shortPane)
+        DrawTimeRangeControls();
+    if (m_ResetView)
+        PrepareWindow();
     m_ViewEndUs = std::max(m_ViewStartUs + .01, m_ViewEndUs);
     const auto origin = ImGui::GetCursorScreenPos();
-    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ScrollbarSize);
     auto* draw = ImGui::GetWindowDrawList();
-    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::GetIO().MousePos.y >= origin.y)
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::GetIO().MousePos.y >= origin.y &&
+        ImGui::GetIO().MousePos.x >= origin.x && ImGui::GetIO().MousePos.x < origin.x + width)
     {
         auto& io = ImGui::GetIO();
         const double span = m_ViewEndUs - m_ViewStartUs;
@@ -327,17 +516,40 @@ void VansGraphics::VansProfilerWindow::DrawTimeline()
         { const double delta = io.MouseDelta.x * span / width; m_ViewStartUs -= delta; m_ViewEndUs -= delta; m_FollowLatest = false; }
     }
     if (preparedBegin != m_ViewStartUs || preparedEnd != m_ViewEndUs)
-        Vans::VansProfiler::Get().BuildWindowSnapshot(m_OriginUs + m_ViewStartUs, m_OriginUs + m_ViewEndUs, *m_Window);
+        RefreshWindowSnapshot();
     const double span = m_ViewEndUs - m_ViewStartUs;
-    const double step = std::pow(10.0, std::floor(std::log10(span / 8)));
-    ImGui::InvisibleButton("Host time ruler", ImVec2(width, 24));
-    for (double value = std::ceil(m_ViewStartUs / step) * step; value < m_ViewEndUs; value += step)
+    const float rulerHeight = ImGui::GetTextLineHeightWithSpacing();
+    ImGui::InvisibleButton("Host time ruler", ImVec2(width, rulerHeight));
+    if (std::isfinite(span) && span > 0.0)
     {
-        const float x = origin.x + static_cast<float>((value - m_ViewStartUs) / span * width);
-        char label[48]; std::snprintf(label, sizeof(label), "%.3f", value * .001);
-        draw->AddText(ImVec2(x, origin.y), IM_COL32(190, 195, 200, 255), label);
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const float nominalLabelWidth = ImGui::CalcTextSize("-000.000").x + gap;
+        const double interval = span / std::clamp(width / nominalLabelWidth, 1.0f, 12.0f);
+        const double decade = std::pow(10.0, std::floor(std::log10(interval)));
+        const double unit = interval / decade;
+        const double step = decade * (unit <= 1.0 ? 1.0 : unit <= 2.0 ? 2.0 : unit <= 5.0 ? 5.0 : 10.0);
+        const int digits = static_cast<int>(std::clamp(-std::floor(std::log10(step * .001)), 0.0, 6.0));
+        const double firstTick = std::ceil(m_ViewStartUs / step) * step;
+        float nextLabelX = origin.x;
+        for (int tick = 0; tick <= 12; ++tick)
+        {
+            const double value = firstTick + tick * step;
+            if (!(value <= m_ViewEndUs))
+                break;
+            const float x = origin.x + static_cast<float>((value - m_ViewStartUs) / span * width);
+            char label[48];
+            std::snprintf(label, sizeof(label), "%.*f", digits, value * .001);
+            const float labelEnd = x + ImGui::CalcTextSize(label).x;
+            if (x < nextLabelX || labelEnd > origin.x + width)
+                continue;
+            draw->AddText(ImVec2(x, origin.y), ImGui::GetColorU32(ImGuiCol_TextDisabled), label);
+            nextLabelX = labelEnd + gap;
+        }
     }
-    ImGui::BeginChild("ProfilerTracks", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::BeginChild("ProfilerTracks", ImVec2(0, 0), ImGuiChildFlags_None,
+        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_AlwaysVerticalScrollbar);
+    if (!m_Window->eventCount)
+        ImGui::TextDisabled("No retained host events in this interval");
     const auto child = ImGui::GetCursorScreenPos();
     m_FlowSources.clear(); m_FlowTargets.clear();
     float cursorY = child.y;
@@ -366,11 +578,17 @@ void VansGraphics::VansProfilerWindow::DrawTimeline()
             ImVec2(child.x + static_cast<float>(projection.end), hostBottom), IM_COL32(230, 70, 60, 35));
     }
     if (m_ShowFlows)
+    {
+        std::sort(m_FlowSources.begin(), m_FlowSources.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
         for (const auto& target : m_FlowTargets)
         {
-            for (const auto& source : m_FlowSources)
-                if (source.first == target.first) draw->AddLine(source.second, target.second, IM_COL32(235, 190, 80, 110));
+            const auto source = std::lower_bound(m_FlowSources.begin(), m_FlowSources.end(), target.first,
+                [](const auto& item, uint64_t id) { return item.first < id; });
+            for (auto match = source; match != m_FlowSources.end() && match->first == target.first; ++match)
+                draw->AddLine(match->second, target.second, IM_COL32(235, 190, 80, 110));
         }
+    }
     draw->PopClipRect();
     // 无校准的 GPU 明确另起时钟域，绝不复用 Host ruler。
     if (m_ShowGpu)
@@ -398,6 +616,8 @@ void VansGraphics::VansProfilerWindow::DrawTrackLane(const Vans::ProfileFrame& f
         if (IsVisible(frame.events[index])) depth = std::max(depth, frame.events[index].depth);
     const float header = 21, bar = 18, height = header + (depth + 1) * bar + 4;
     auto* draw = ImGui::GetWindowDrawList();
+    const auto mouse = ImGui::GetIO().MousePos;
+    const bool hovered = ImGui::IsWindowHovered();
     char trackLabel[160];
     std::snprintf(trackLabel, sizeof(trackLabel), "%s  [track %u | %s %llu]", track.name, track.trackId,
         track.type == Vans::ProfileTrackType::CpuThread ? "TID" : "queue", track.threadId);
@@ -426,15 +646,14 @@ void VansGraphics::VansProfilerWindow::DrawTrackLane(const Vans::ProfileFrame& f
             draw->AddText(ImVec2(x0 + 3, y), IM_COL32(255, 255, 255, 230), event.name);
             draw->PopClipRect();
         }
-        const auto mouse = ImGui::GetIO().MousePos;
         // 精确区间命中；不可用 2px 最小宽度侵占相邻事件。短事件也可从 Events 表选择。
-        if (ImGui::IsWindowHovered() && mouse.x >= x0 && mouse.x < x1 && mouse.y >= y && mouse.y < y + bar - 2)
+        if (hovered && mouse.x >= x0 && mouse.x < x1 && mouse.y >= y && mouse.y < y + bar - 2)
         {
             ImGui::SetTooltip("%s\nLogical #%llu | event %llu | %.3f us%s", event.name, event.logicalFrameIndex,
                 event.eventId, event.endUs - event.startUs, (event.flags & Vans::ProfileEventFlagOpen) ? " (open)" : "");
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) m_SelectedEventId = event.eventId;
         }
-        if (event.flowId && (event.flags & Vans::ProfileEventFlagFlow))
+        if (m_ShowFlows && event.flowId && (event.flags & Vans::ProfileEventFlagFlow))
         {
             const bool source = std::strstr(event.name, "Submit") || std::strstr(event.name, "GroupDone");
             auto& points = source ? m_FlowSources : m_FlowTargets;
@@ -446,13 +665,42 @@ void VansGraphics::VansProfilerWindow::DrawTrackLane(const Vans::ProfileFrame& f
     cursorY = ImGui::GetCursorScreenPos().y;
 }
 
-void VansGraphics::VansProfilerWindow::DrawHierarchy()
+void VansGraphics::VansProfilerWindow::DrawHierarchy(bool compact)
 {
+    if (!compact)
+    {
+        ImGui::Text("Host interval wall span %.3f ms. Per-track elapsed sums may exceed it. Calls = event instances intersecting interval.",
+            (m_ViewEndUs - m_ViewStartUs) * .001);
+        ImGui::TextDisabled("Self subtracts the union of direct child intersections on the same track/domain. Search/category filters do not change Self. Unmapped GPU uses Events / independent panels.");
+    }
+    const auto flags = ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
+    if (!ImGui::BeginTable("ProfilerCallTree", compact ? 3 : 8, flags))
+        return;
+    if (compact)
+    {
+        ImGui::TableSetupColumn("Call path", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Incl. ms", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Calls", ImGuiTableColumnFlags_WidthFixed);
+    }
+    else
+    {
+        for (const char* label : {"Call path", "Track", "Inclusive ms", "Self ms", "Calls", "Mean ms", "Max ms", "Category"})
+            ImGui::TableSetupColumn(label);
+    }
+    ImGui::TableHeadersRow();
     const auto& frame = *m_Window;
+    if (!frame.eventCount)
+    {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("No retained calls");
+        ImGui::EndTable();
+        return;
+    }
     const auto statistics = Vans::ComputeProfileStatistics(frame.events.data(), frame.eventCount,
         m_OriginUs + m_ViewStartUs, m_OriginUs + m_ViewEndUs);
     m_HierarchyRows.clear();
-    using Key = std::tuple<uint32_t, uint64_t, int, Vans::ProfileCategory, std::string>;
+    using Key = std::tuple<uint32_t, uint64_t, int, Vans::ProfileCategory, std::string_view>;
     std::map<Key, size_t> rows;
     std::unordered_map<uint64_t, size_t> eventRows;
     for (uint32_t index = 0; index < frame.eventCount; ++index)
@@ -478,12 +726,6 @@ void VansGraphics::VansProfilerWindow::DrawHierarchy()
         row.maxUs = std::max(row.maxUs, statistics[index].inclusiveUs); row.calls += statistics[index].calls;
         eventRows[event.eventId] = found->second;
     }
-    ImGui::Text("Host interval wall span %.3f ms. Per-track elapsed sums may exceed it. Calls = event instances intersecting interval.",
-        (m_ViewEndUs - m_ViewStartUs) * .001);
-    ImGui::TextDisabled("Self subtracts the union of direct child intersections on the same track/domain. Search/category filters do not change Self. Unmapped GPU uses Events / independent panels.");
-    if (!ImGui::BeginTable("ProfilerCallTree", 8, ImGuiTableFlags_Resizable | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) return;
-    for (const char* label : {"Call path", "Track", "Inclusive ms", "Self ms", "Calls", "Mean ms", "Max ms", "Category"}) ImGui::TableSetupColumn(label);
-    ImGui::TableHeadersRow();
     const std::function<void(size_t)> drawRow = [&](size_t index)
     {
         const auto& row = m_HierarchyRows[index];
@@ -499,14 +741,23 @@ void VansGraphics::VansProfilerWindow::DrawHierarchy()
             const auto flags = ImGuiTreeNodeFlags_SpanAvailWidth | (row.children.empty() ? ImGuiTreeNodeFlags_Leaf : 0);
             if (!m_VerifyOutputDirectory.empty() && m_VerifyStage == 2 && row.depth < 3) ImGui::SetNextItemOpen(true, ImGuiCond_Always);
             open = ImGui::TreeNodeEx("call", flags, "%s", row.name);
-            const auto* track = Vans::FindProfileTrack(frame, row.trackId);
-            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(track ? track->name : "?");
-            ImGui::TableSetColumnIndex(2); ImGui::Text("%.4f", row.inclusiveUs * .001);
-            ImGui::TableSetColumnIndex(3); ImGui::Text("%.4f", row.selfUs * .001);
-            ImGui::TableSetColumnIndex(4); ImGui::Text("%u", row.calls);
-            ImGui::TableSetColumnIndex(5); ImGui::Text("%.4f", row.inclusiveUs / row.calls * .001);
-            ImGui::TableSetColumnIndex(6); ImGui::Text("%.4f", row.maxUs * .001);
-            ImGui::TableSetColumnIndex(7); ImGui::TextUnformatted(Vans::ProfileCategoryName(row.category));
+            if (compact)
+            {
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                    ImGui::SetTooltip("%s\n%s | %s", row.name, rowTrack->name, Vans::ProfileCategoryName(row.category));
+                ImGui::TableSetColumnIndex(1); ImGui::Text("%.4f", row.inclusiveUs * .001);
+                ImGui::TableSetColumnIndex(2); ImGui::Text("%u", row.calls);
+            }
+            else
+            {
+                ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(rowTrack->name);
+                ImGui::TableSetColumnIndex(2); ImGui::Text("%.4f", row.inclusiveUs * .001);
+                ImGui::TableSetColumnIndex(3); ImGui::Text("%.4f", row.selfUs * .001);
+                ImGui::TableSetColumnIndex(4); ImGui::Text("%u", row.calls);
+                ImGui::TableSetColumnIndex(5); ImGui::Text("%.4f", row.inclusiveUs / row.calls * .001);
+                ImGui::TableSetColumnIndex(6); ImGui::Text("%.4f", row.maxUs * .001);
+                ImGui::TableSetColumnIndex(7); ImGui::TextUnformatted(Vans::ProfileCategoryName(row.category));
+            }
         }
         if (open) for (const auto child : row.children) drawRow(child);
         if (matches && open) ImGui::TreePop();

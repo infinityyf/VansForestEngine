@@ -18,7 +18,8 @@ void main()
         uint page = transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile.y * transparencyFrame.tileColumns + tile.x];
         if (page != VANS_TRANSPARENCY_OVERFLOW_PAGE) discard;
     }
-    GlassSurfaceEvaluation surface = EvaluateGlassSurface();
+    GlassSurfaceEvaluation surface;
+    EvaluateGlassSurface(true, surface);
     vec2 uv=gl_FragCoord.xy/max(ScreenParams.xy,vec2(1.0));
     vec3 ray=positionWS-cameraPosition.xyz;
     float distance=length(ray);

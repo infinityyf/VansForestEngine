@@ -10,28 +10,7 @@
 //   layout(set=0, binding=10) readonly buffer TileLightIndexList → tileLightIndices[]
 // ============================================================================
 
-// --- Tile 尺寸（与 FogVolumeCommon.glsl 中 TILE_SIZE 保持一致）---
-#define TILE_LIGHT_TILE_SIZE 8
-
-// --- 每 tile 最大索引槽数（固定步长分配，无需 atomic）---
-#define TILE_LIGHT_MAX_PT_PER_TILE   64  // 与 MAX_POINT_LIGHTS 对齐
-#define TILE_LIGHT_MAX_SP_PER_TILE   64  // 单 tile 的重叠预算，独立于全场景聚光灯容量
-#define TILE_LIGHT_MAX_RECT_PER_TILE 16  // 与 MAX_RECT_LIGHTS=32 对齐，单 tile 罕见超过 16
-
-// --- TileLight Header：记录某 tile 内点光/聚光/面光的索引范围 ---
-struct TileLightHeader
-{
-    uint pointOffset;  // 在 tileLightIndices 中点光源索引起始位置（固定步长）
-    uint pointCount;   // 该 tile 覆盖的点光源实际数量
-    uint spotOffset;   // 聚光灯索引起始位置
-    uint spotCount;    // 该 tile 覆盖的聚光灯实际数量
-    uint rectOffset;   // 面光源（RectLight）索引起始位置
-    uint rectCount;    // 该 tile 覆盖的面光源实际数量
-    uint fallbackPoint0;
-    uint fallbackPoint1;
-    uint fallbackSpot;
-    uint fallbackRect;
-};
+#include "TileLightLayout.h"
 
 bool IsPointShadowFallbackSelected(TileLightHeader header, uint lightIndex)
 {
@@ -60,6 +39,43 @@ readonly buffer TileLightIndexList
 {
     uint tileLightIndices[];
 };
+
+// Ascending indices preserve the accumulation order of the original full light loop.
+// Only set bits are visited; each mask word is fetched once per iterator.
+struct TileLightIterator
+{
+    uint nextWord;
+    uint endWord;
+    uint bits;
+    uint baseIndex;
+    uint nextBase;
+    uint lightIndex;
+};
+
+TileLightIterator MakeTileLightIterator(uint offset, uint words, uint count)
+{
+    return TileLightIterator(offset, offset + (count == 0u ? 0u : words), 0u, 0u, 0u, 0u);
+}
+TileLightIterator GetTilePointLights(TileLightHeader header)
+{ return MakeTileLightIterator(header.pointOffset, uint(TILE_LIGHT_POINT_WORDS), header.pointCount); }
+TileLightIterator GetTileSpotLights(TileLightHeader header)
+{ return MakeTileLightIterator(header.spotOffset, uint(TILE_LIGHT_SPOT_WORDS), header.spotCount); }
+TileLightIterator GetTileRectLights(TileLightHeader header)
+{ return MakeTileLightIterator(header.rectOffset, uint(TILE_LIGHT_RECT_WORDS), header.rectCount); }
+
+bool AdvanceTileLight(inout TileLightIterator iterator)
+{
+    while (iterator.bits == 0u)
+    {
+        if (iterator.nextWord == iterator.endWord) return false;
+        iterator.bits = tileLightIndices[iterator.nextWord++];
+        iterator.baseIndex = iterator.nextBase;
+        iterator.nextBase += 32u;
+    }
+    iterator.lightIndex = iterator.baseIndex + uint(findLSB(iterator.bits));
+    iterator.bits &= iterator.bits - 1u;
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // GetFragTileLightHeader — 根据当前片元坐标返回对应 tile 的 TileLightHeader

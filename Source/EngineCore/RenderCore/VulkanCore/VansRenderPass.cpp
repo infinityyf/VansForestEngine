@@ -1701,24 +1701,26 @@ void VansGraphics::VansRenderPassManager::SetupVansUIRenderPass(VkDevice& logic_
 	m_LogicDevice = logic_device;
 }
 
-void VansGraphics::VansRenderPassManager::SetupVansSceneUIRenderPass(
-	VkDevice& logicDevice, VkPhysicalDevice physicalDevice,
-	VkImageView finalDisplayImageView, const VkExtent2D& displayExtent)
+VkFormat VansGraphics::VansRenderPassManager::ChooseUIStencilFormat(VkPhysicalDevice physicalDevice)
 {
-	// Noesis geometry clips use stencil. Keep this attachment independent of
-	// scene depth/stencil so UI cannot modify scene effects or depth contents.
-	VkFormat stencilFormat = VK_FORMAT_UNDEFINED;
 	for (VkFormat candidate : { VK_FORMAT_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT,
 		VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM_S8_UINT })
 	{
 		VkFormatProperties properties{};
 		vkGetPhysicalDeviceFormatProperties(physicalDevice, candidate, &properties);
 		if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
-		{
-			stencilFormat = candidate;
-			break;
-		}
+			return candidate;
 	}
+	return VK_FORMAT_UNDEFINED;
+}
+
+void VansGraphics::VansRenderPassManager::SetupVansSceneUIRenderPass(
+	VkDevice& logicDevice, VkPhysicalDevice physicalDevice,
+	VkImageView finalDisplayImageView, const VkExtent2D& displayExtent)
+{
+	// Noesis geometry clips use stencil. Keep this attachment independent of
+	// scene depth/stencil so UI cannot modify scene effects or depth contents.
+	const VkFormat stencilFormat = ChooseUIStencilFormat(physicalDevice);
 	if (stencilFormat == VK_FORMAT_UNDEFINED || !m_SceneUIStencilImage.CreateVulkanImage(logicDevice,
 		{ displayExtent.width, displayExtent.height, 1 }, stencilFormat, 1, 1,
 		VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
@@ -1786,6 +1788,8 @@ void VansGraphics::VansRenderPassManager::SetupVansSceneUIRenderPass(
 	m_VansSceneUIPass.m_FrameBuffers[0].CreateFrameBuffer(
 		logicDevice, m_VansSceneUIPass.m_RenderPass, image_views,
 		{ displayExtent.width, displayExtent.height, 1 });
+	if (m_VansSceneUIPass.m_FrameBuffers[0].GetFrameBuffer() == VK_NULL_HANDLE)
+		throw std::runtime_error("Could not create the runtime UI framebuffer");
 }
 
 void VansGraphics::VansRenderPassManager::SetupVansDisplayPostProcessPass(
@@ -1794,7 +1798,7 @@ void VansGraphics::VansRenderPassManager::SetupVansDisplayPostProcessPass(
 	const VkExtent2D& displayExtent)
 {
 	m_DisplayPostProcessInput = &hdrInput;
-	m_FinalDisplayColorImage.CreateVulkanImage(
+	if (!m_FinalDisplayColorImage.CreateVulkanImage(
 		logic_device,
 		{ displayExtent.width, displayExtent.height, 1 },
 		VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -1806,7 +1810,8 @@ void VansGraphics::VansRenderPassManager::SetupVansDisplayPostProcessPass(
 		VK_SAMPLE_COUNT_1_BIT,
 		false,
 		false,
-		true);
+		true))
+		throw std::runtime_error("Could not allocate the final display image");
 
 	std::vector<VkAttachmentDescription> attachments =
 	{
@@ -1844,6 +1849,8 @@ void VansGraphics::VansRenderPassManager::SetupVansDisplayPostProcessPass(
 		m_VansDisplayPostProcessPass.m_RenderPass,
 		{ m_FinalDisplayColorImage.GetImageView() },
 		{ displayExtent.width, displayExtent.height, 1 });
+	if (m_VansDisplayPostProcessPass.m_FrameBuffers[0].GetFrameBuffer() == VK_NULL_HANDLE)
+		throw std::runtime_error("Could not create the final display framebuffer");
 	m_FinalDisplayColorImage.SetTrackedImageLayout(VK_IMAGE_LAYOUT_UNDEFINED);
 }
 
@@ -2545,6 +2552,15 @@ void VansGraphics::VansRenderPassManager::DestroyDisplayPostProcessPass()
 	m_VansDisplayPostProcessPass.DestroyRenderPass(m_LogicDevice);
 	m_FinalDisplayColorImage.DestroyVulkanImage(m_LogicDevice);
 	m_DisplayPostProcessInput = nullptr;
+}
+
+bool VansGraphics::VansRenderPassManager::HasDisplayRenderPasses() const
+{
+	const auto ready = [](const VansVKRenderPass& pass) {
+		return pass.m_RenderPass != VK_NULL_HANDLE && !pass.m_FrameBuffers.empty() &&
+			pass.m_FrameBuffers.front().GetFrameBuffer() != VK_NULL_HANDLE;
+	};
+	return ready(m_VansDisplayPostProcessPass) && ready(m_VansSceneUIPass);
 }
 
 bool VansGraphics::VansRenderPassManager::RecreateUIRenderPass(VansVKCommandBuffer& command_buffer, VkQueue& queue, VansVKSurface& surface, const VkExtent2D& renderResolution)

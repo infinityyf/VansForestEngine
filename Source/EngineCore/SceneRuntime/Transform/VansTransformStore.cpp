@@ -1,10 +1,20 @@
 #include "VansTransformStore.h"
 
 #include <cassert>
+#include <cstring>
+
+namespace
+{
+	bool SameVectorValue(const glm::vec3& a, const glm::vec3& b)
+	{
+		return std::memcmp(&a.x, &b.x, 3 * sizeof(float)) == 0;
+	}
+}
 
 std::vector<Vans::VansTransform> Vans::VansTransformStore::m_Transforms;
 std::vector<std::uint32_t> Vans::VansTransformStore::m_Generations;
 std::vector<std::uint64_t> Vans::VansTransformStore::m_TransformRevisions;
+std::vector<std::uint64_t> Vans::VansTransformStore::m_ValueRevisions;
 std::vector<std::uint8_t> Vans::VansTransformStore::m_Allocated;
 std::vector<std::uint8_t> Vans::VansTransformStore::m_Dirty;
 std::vector<std::uint32_t> Vans::VansTransformStore::m_DirtyIds;
@@ -29,11 +39,13 @@ std::uint32_t Vans::VansTransformStore::Allocate()
 		m_Transforms.emplace_back();
 		m_Generations.push_back(1u);
 		m_TransformRevisions.push_back(0u);
+		m_ValueRevisions.push_back(0u);
 		m_Allocated.push_back(0);
 		m_Dirty.push_back(0);
 		id = static_cast<std::uint32_t>(m_Transforms.size() - 1);
 	}
 	m_Allocated[id] = 1;
+	++m_ValueRevisions[id];
 	m_TransformRevisions[id] = AdvanceRevision();
 #ifdef _DEBUG
 	m_AllocatedIds.insert(id);
@@ -69,7 +81,13 @@ const Vans::VansTransform& Vans::VansTransformStore::Read(std::uint32_t id)
 void Vans::VansTransformStore::Write(std::uint32_t id, const VansTransform& transform)
 {
 	assert(IsAllocated(id) && "VansTransformStore::Write received an invalid id");
-	m_Transforms[id] = transform;
+	auto& current = m_Transforms[id];
+	if (SameVectorValue(current.m_Position, transform.m_Position) &&
+		SameVectorValue(current.m_Rotation, transform.m_Rotation) &&
+		SameVectorValue(current.m_Scale, transform.m_Scale))
+		return;
+	current = transform;
+	++m_ValueRevisions[id];
 }
 
 void Vans::VansTransformStore::MarkDirty(std::uint32_t id)

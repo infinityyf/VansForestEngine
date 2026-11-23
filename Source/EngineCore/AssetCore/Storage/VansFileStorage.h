@@ -10,6 +10,7 @@
 namespace Vans
 {
 class VansReadFileLease;
+struct VansFileReadSnapshot;
 
 enum class VansIODomain
 {
@@ -88,13 +89,15 @@ public:
         const std::filesystem::path& path,
         std::string& bytes,
         std::string& error,
-        std::uint64_t maxBytes = UINT64_MAX);
+        std::uint64_t maxBytes = UINT64_MAX,
+        VansFileReadSnapshot* snapshot = nullptr);
     static bool ReadAllBytes(
         const VansReadFileLease& file,
         const std::filesystem::path& path,
         std::string& bytes,
         std::string& error,
-        std::uint64_t maxBytes = UINT64_MAX);
+        std::uint64_t maxBytes = UINT64_MAX,
+        VansFileReadSnapshot* snapshot = nullptr);
     static bool ReadByteRange(
         const VansReadFileLease& file,
         const std::filesystem::path& path,

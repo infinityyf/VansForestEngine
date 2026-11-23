@@ -13,12 +13,13 @@ namespace Vans
 bool VansAssetMetaStorage::Load(
     const std::filesystem::path& metaPath,
     VansAssetMeta& result,
-    std::string& error)
+    std::string& error,
+    VansFileReadSnapshot* snapshot)
 {
     try
     {
         nlohmann::ordered_json root;
-        if (!VansJsonFileStorage::Read(metaPath, root, error))
+        if (!VansJsonFileStorage::Read(metaPath, root, error, snapshot))
             return false;
         return VansAssetMetaJsonCodec::Decode(
             DecodeSerializedValueJson(root), metaPath, result, error);

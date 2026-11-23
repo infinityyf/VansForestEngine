@@ -68,6 +68,7 @@
 #include "../EngineCore/AssetCore/VansSkeletalMeshImportSettings.h"
 #include "../EngineCore/AssetCore/VansAssetObjectRepository.h"
 #include "../EngineCore/AICore/VansAIBehaviorAsset.h"
+#include "../EngineCore/EditorCore/VansEditorAssetIconCatalog.h"
 #include "../EngineCore/AnimationCore/VansAnimationClip.h"
 #include "../EngineCore/AnimationCore/VansAnimationNode.h"
 #include "../EngineCore/AnimationCore/VansAnimationSampler.h"
@@ -88,6 +89,7 @@
 #include "../EngineCore/RenderCore/GeometryCore/VansSceneSurfaceQuery.h"
 #include "../EngineCore/NavigationCore/VansNavigationMap.h"
 #include "../EngineCore/NavigationCore/Storage/VansNavigationMeshStorage.h"
+#include "../EngineCore/ProjectSystem/Storage/VansProjectDocumentStorage.h"
 #include "../EngineCore/ProjectSystem/Storage/VansProjectSettingsStorage.h"
 #include "../EngineCore/PhysicsCore/VansCharacterControllerNode.h"
 #include "../EngineCore/PhysicsCore/VansPhysics.h"
@@ -134,6 +136,29 @@ bool ExpectGAF(bool value, const char* message)
 {
 	if (!value) std::cerr << "[GAF] " << message << '\n';
 	return value;
+}
+
+bool SaveContractGafConfiguration(const std::filesystem::path& projectRoot,
+	const std::filesystem::path& engineRoot, const Vans::VansGAFProjectConfiguration& configuration,
+	std::string& error)
+{
+	std::array<Vans::VansFileReadSnapshot, 4> snapshots;
+	Vans::VansGAFProjectConfiguration current;
+	if (!Vans::VansGAFProjectConfiguration::LoadForProject(projectRoot, engineRoot, current, error, &snapshots))
+		return false;
+
+	Vans::VansProjectDocumentSaveRequest request;
+	request.m_ProjectRootPath = projectRoot.string();
+	request.m_DirtyMask = Vans::ProjectDocumentMask(Vans::VansProjectDocumentDomain::GAFConfiguration);
+	request.m_Documents.m_GAFConfiguration = configuration;
+	request.m_Documents.m_HasGAFConfiguration = true;
+	const auto names = Vans::VansGAFProjectConfiguration::DocumentFileNames();
+	for (std::size_t index = 0; index < names.size(); ++index)
+		Vans::VansProjectDocumentStorage::RecordRead(request.m_ExpectedFingerprints,
+			projectRoot / "ProjectSettings" / names[index], Vans::VansProjectDocumentDomain::GAFConfiguration,
+			snapshots[index], true);
+	Vans::VansProjectDocumentSaveResult result;
+	return Vans::VansProjectDocumentStorage::Save(request, result, error);
 }
 
 Vans::VansEngineTimelineCatalog TimelineCatalog()
@@ -3138,8 +3163,8 @@ bool TestGAFPackagingContract()
 	projectConfiguration.settings.performance.maximumActiveActionsPerHost = 65;
 	projectConfiguration.settings.performance.minimumEffectPeriodSeconds = 0.125;
 	projectConfiguration.settings.performance.maximumEffectPulsesPerTick = 7;
-	if (!Vans::VansGAFProjectConfiguration::Save(
-		projectRoot / "ProjectSettings", projectConfiguration, error))
+	if (!SaveContractGafConfiguration(
+		projectRoot, sourceRoot, projectConfiguration, error))
 		return ExpectGAF(false, error.c_str());
 	Vans::VansGAFProjectConfiguration savedConfiguration;
 	if (!Vans::VansGAFProjectConfiguration::Load(
@@ -3153,22 +3178,22 @@ bool TestGAFPackagingContract()
 	Vans::VansGAFProjectConfiguration invalidConfiguration = savedConfiguration;
 	invalidConfiguration.settings.performance.maximumActiveActionsPerHost = 0;
 	std::string invalidConfigurationError;
-	if (!ExpectGAF(!Vans::VansGAFProjectConfiguration::Save(
-		projectRoot / "ProjectSettings", invalidConfiguration, invalidConfigurationError) &&
+	if (!ExpectGAF(!SaveContractGafConfiguration(
+		projectRoot, sourceRoot, invalidConfiguration, invalidConfigurationError) &&
 		!invalidConfigurationError.empty(),
 		"GAF project configuration accepted a zero runtime budget")) return false;
 	invalidConfiguration = savedConfiguration;
 	invalidConfiguration.settings.performance.minimumEffectPeriodSeconds = 0.0;
 	invalidConfigurationError.clear();
-	if (!ExpectGAF(!Vans::VansGAFProjectConfiguration::Save(
-		projectRoot / "ProjectSettings", invalidConfiguration, invalidConfigurationError) &&
+	if (!ExpectGAF(!SaveContractGafConfiguration(
+		projectRoot, sourceRoot, invalidConfiguration, invalidConfigurationError) &&
 		!invalidConfigurationError.empty(),
 		"GAF project configuration accepted a zero Effect period minimum")) return false;
 	invalidConfiguration = savedConfiguration;
 	invalidConfiguration.settings.performance.maximumEffectPulsesPerTick = 0;
 	invalidConfigurationError.clear();
-	if (!ExpectGAF(!Vans::VansGAFProjectConfiguration::Save(
-		projectRoot / "ProjectSettings", invalidConfiguration, invalidConfigurationError) &&
+	if (!ExpectGAF(!SaveContractGafConfiguration(
+		projectRoot, sourceRoot, invalidConfiguration, invalidConfigurationError) &&
 		!invalidConfigurationError.empty(),
 		"GAF project configuration accepted a zero Effect pulse budget")) return false;
 	failureStage = "index and author gameplay assets";
@@ -3928,8 +3953,8 @@ bool TestGAFAssetSchemaAndCookContract()
 		return ExpectGAF(false, error.c_str());
 	Vans::VansGAFProjectConfiguration externalTemplateConfiguration = configuration;
 	externalTemplateConfiguration.settings.templateDirectory = "GAFTemplates";
-	if (!Vans::VansGAFProjectConfiguration::Save(
-		templateProject / "ProjectSettings", externalTemplateConfiguration, error))
+	if (!SaveContractGafConfiguration(
+		templateProject, sourceRoot, externalTemplateConfiguration, error))
 		return ExpectGAF(false, error.c_str());
 	std::filesystem::create_directories(templateProject / "GAFTemplates");
 	Vans::VansSerializedValue externalActionTemplate = actionTemplate->second;
@@ -4208,6 +4233,116 @@ bool TestGAFAssetSchemaAndCookContract()
 			compiled.asset.contentHash == cooked.asset.contentHash,
 			"GAF 模板无法编译为强类型运行时资产")) return false;
 	}
+	// 对照领域 Schema 和注册输入目录，核对配置文档的全部声明字段都到达 Editor DTO。
+	{
+		using namespace Vans;
+		using namespace Vans::EditorAPI;
+		const auto findField = [](const auto& self, const auto& fields, const std::string& path)
+			-> const GAFEditorFieldSnapshot*
+		{
+			for (const auto& field : fields)
+			{
+				if (field.path == path) return &field;
+				if (const auto* child = self(self, field.children, path)) return child;
+			}
+			return nullptr;
+		};
+		for (auto type : { VansAssetType::AttributeSet, VansAssetType::CameraRigProfile,
+			VansAssetType::CameraShakeProfile, VansAssetType::DamageProfile, VansAssetType::GameplayCue,
+			VansAssetType::GameplayEffect, VansAssetType::GameplayTagTree, VansAssetType::PayloadSchema,
+			VansAssetType::TargetingPolicy })
+		{
+			const auto* schema = schemas.Resolve(type);
+			if (!ExpectGAF(schema != nullptr, "M7 configuration schema is missing")) return false;
+			const auto path = templateProject / ("FieldCoverage" + schema->extension);
+			const auto sample = configuration.templates.find(schema->assetKind);
+			auto source = sample == configuration.templates.end() ? schemas.CreateDefault(type) : sample->second;
+			if (type == VansAssetType::DamageProfile)
+				SetSerializedObjectField(source, "damageId", VansSerializedValue::String("Damage.FieldCoverage"));
+			if (type == VansAssetType::GameplayEffect)
+				SetSerializedPointer(source, "/duration/policy", VansSerializedValue::String("Infinite"), &error);
+			if (!VansGameplayAssetStorage::SaveSourceAtomic(path, source, error)) return ExpectGAF(false, error.c_str());
+			auto document = GameplayActionAuthoringBridge::Open(path.string());
+			if (!ExpectGAF(document.success && document.cookable, document.message.c_str())) return false;
+			const auto baseline = document.canonicalJson;
+			nlohmann::json rows = nlohmann::json::array();
+			nlohmann::json variants = nlohmann::json::array();
+			const auto verify = [&](const auto& self, const VansGameplayPropertySchema& declared,
+				const std::string& fieldPath) -> bool
+			{
+				const auto* projected = findField(findField, document.fields, fieldPath);
+				if (!projected)
+				{
+					std::cerr << "M7 missing field " << schema->assetKind << ' ' << fieldPath << '\n';
+					return false;
+				}
+				if (!ExpectGAF(projected->required == declared.required &&
+					projected->readOnly == declared.readOnly && projected->enumValues == declared.enumValues,
+					"M7 Editor field lost its declared constraints")) return false;
+				rows.push_back({{"path", fieldPath}, {"kind", static_cast<unsigned>(projected->kind)},
+					{"required", projected->required}, {"readOnly", projected->readOnly},
+					{"choices", projected->enumValues}});
+				std::string childPrefix = fieldPath;
+				if (declared.kind == VansGameplayPropertyKind::Array && declared.hasArrayElement)
+				{
+					if (!projected->arraySize)
+					{
+						GAFEditorArrayEditRequest request;
+						request.sourcePath = path.string(); request.fieldPath = fieldPath;
+						request.value = projected->arrayElementDefault;
+						const auto added = GameplayActionAuthoringBridge::EditArray(request);
+						if (!ExpectGAF(added.success, added.message.c_str())) return false;
+						document = added.document;
+					}
+					childPrefix += "/0";
+				}
+				for (const auto& child : declared.children)
+					if (!self(self, child, childPrefix + "/" + child.path)) return false;
+				const auto operation = std::find_if(declared.children.begin(), declared.children.end(),
+					[](const auto& child) { return child.path == "type" && !child.enumValues.empty(); });
+				const bool typedInputs = std::any_of(declared.children.begin(), declared.children.end(),
+					[](const auto& child) { return child.path == "inputs"; });
+				if (declared.kind == VansGameplayPropertyKind::Array && typedInputs && operation != declared.children.end())
+					for (const auto& variant : operation->enumValues)
+					{
+						GAFEditorFieldEditRequest request;
+						request.sourcePath = path.string(); request.fieldPath = childPrefix + "/type";
+						request.value.kind = GAFEditorValueKind::String; request.value.stringValue = variant;
+						const auto* current = findField(findField, document.fields, request.fieldPath);
+						if (!current || current->value.stringValue != variant)
+						{
+							const auto changed = GameplayActionAuthoringBridge::SetField(request);
+							if (!ExpectGAF(changed.success, changed.message.c_str())) return false;
+							document = changed.document;
+						}
+						const auto* registered = cameraSchemas.Resolve(variant);
+						const auto* inputs = findField(findField, document.fields, childPrefix + "/inputs");
+						if (!ExpectGAF(registered && inputs && inputs->registeredInputs,
+							"M7 operation did not project its registered inputs")) return false;
+						nlohmann::json inputPaths = nlohmann::json::array();
+						for (const auto& input : registered->fields)
+						{
+							const auto inputPath = childPrefix + "/inputs/" + input.name;
+							const auto* row = findField(findField, document.fields, inputPath);
+							if (!ExpectGAF(row && row->required == input.required,
+								"M7 operation omitted a registered input")) return false;
+							inputPaths.push_back(inputPath);
+						}
+						variants.push_back({{"type", variant}, {"inputs", inputPaths}});
+					}
+				return true;
+			};
+			for (const auto& field : schema->fields)
+				if (!verify(verify, field, field.path)) return false;
+			const auto restored = GameplayActionAuthoringBridge::Revert(path.string());
+			if (!ExpectGAF(restored.success && !restored.document.dirty && restored.document.cookable &&
+				restored.document.canonicalJson == baseline,
+				"M7 configuration coverage changed its saved source")) return false;
+			std::cout << "EDITOR_M7_GAF_FIELDS " << nlohmann::json{{"asset", schema->assetKind},
+				{"fields", rows}, {"variants", variants}, {"revert", true}}.dump() << '\n';
+		}
+		std::cout << "EDITOR_M7_GAF_FIELDS_PASS assets=9 declared_fields=complete registered_variants=complete\n";
+	}
 	const auto hasDiagnostic = [](const Vans::VansGameplayDiagnostics& diagnostics,
 		std::string_view code, std::string_view fieldPath)
 	{
@@ -4255,6 +4390,274 @@ bool TestGAFAssetSchemaAndCookContract()
 	const Vans::VansGameplayCookResult targetingHandlerBaseline =
 		Vans::VansGameplayAssetStorage::Cook(Vans::VansAssetType::TargetingPolicy,
 			targetingHandlerSource);
+	// The Editor must derive the same typed input and diagnostics as source validation and Cook.
+	{
+		using namespace Vans::EditorAPI;
+		using Value = Vans::VansSerializedValue;
+		const auto path = templateProject / "TypedInputs.vtargeting";
+		auto source = targetingHandlerSource;
+		auto* steps = Vans::FindObjectField(source, "steps");
+		steps->arrayItems.push_back(Value::Object({
+			{ "type", Value::String("Targeting.Limit.Count") },
+			{ "inputs", Value::Object({}) }
+		}));
+		if (!Vans::VansGameplayAssetStorage::SaveSourceAtomic(path, source, error))
+			return ExpectGAF(false, error.c_str());
+
+		const std::string countPath = "/steps/1/inputs/count";
+		const auto find = [&](const auto& self, const auto& fields, const std::string& fieldPath)
+			-> const GAFEditorFieldSnapshot*
+		{
+			for (const auto& field : fields)
+			{
+				if (field.path == fieldPath) return &field;
+				if (const auto* child = self(self, field.children, fieldPath)) return child;
+			}
+			return nullptr;
+		};
+		const auto opened = GameplayActionAuthoringBridge::Open(path.string());
+		const auto* count = find(find, opened.fields, countPath);
+		if (!ExpectGAF(opened.success && opened.cookable && count && !count->exists &&
+			count->kind == GAFEditorPropertyKind::Int && count->value.intValue == 1,
+			"GAF Editor did not project the operation's registered integer default")) return false;
+		const auto edit = [&](const std::string& fieldPath, GAFEditorValueKind kind,
+			const std::string& stringValue, std::int64_t intValue = 0)
+		{
+			GAFEditorFieldEditRequest request;
+			request.sourcePath = path.string();
+			request.fieldPath = fieldPath;
+			request.value.kind = kind;
+			request.value.stringValue = stringValue;
+			request.value.intValue = intValue;
+			return GameplayActionAuthoringBridge::SetField(request);
+		};
+		const auto invalid = edit(countPath, GAFEditorValueKind::String, "wrong type");
+		count = find(find, invalid.document.fields, countPath);
+		auto broken = source;
+		if (!Vans::SetSerializedPointer(broken, countPath, Value::String("wrong type"), &error))
+			return ExpectGAF(false, error.c_str());
+		const auto saveDiagnostics = Vans::VansAssetDocumentTypeRegistry::Get().ValidateBeforeSave(
+			Vans::VansAssetType::TargetingPolicy, path, broken);
+		if (!ExpectGAF(invalid.success && !invalid.document.cookable && count &&
+			!count->diagnostics.empty() && count->diagnostics.front().code == "GAF-INPUT-TYPE" &&
+			std::any_of(saveDiagnostics.begin(), saveDiagnostics.end(), [&countPath](const auto& d)
+			{
+				return d.propertyPath == countPath && d.severity == Vans::VansAssetDocumentDiagnosticSeverity::Error;
+			}), "Typed input diagnostics diverged between the Editor, Cook and save gate")) return false;
+
+		const auto fixed = edit(countPath, GAFEditorValueKind::Int, {}, 4);
+		const auto switched = edit("/steps/1/type", GAFEditorValueKind::String, "Targeting.Filter.ValidEntity");
+		const auto undone = GameplayActionAuthoringBridge::Undo(path.string());
+		count = find(find, undone.document.fields, countPath);
+		const auto reset = GameplayActionAuthoringBridge::ResetField(path.string(), countPath);
+		const auto* resetCount = find(find, reset.document.fields, countPath);
+		if (!ExpectGAF(fixed.success && fixed.document.cookable && switched.success && switched.document.cookable &&
+			!find(find, switched.document.fields, countPath) && undone.success && count && count->exists &&
+			count->value.intValue == 4 && reset.success && resetCount && !resetCount->exists &&
+			resetCount->value.intValue == 1,
+			"Targeting type transition, undo or inherited input reset lost the authored value")) return false;
+		std::cout << "EDITOR_GAF_TYPED_INPUT_PASS registered_default=1 inline_diagnostic=1 save_gate=1 type_undo=1 reset_inherits=1\n";
+	}
+	// Cover the authoring shapes that share runtime compilation with the save gate.
+	{
+		using namespace Vans;
+		using namespace Vans::EditorAPI;
+		using Value = VansSerializedValue;
+		const auto findField = [](const auto& self, const auto& fields, const std::string& path)
+			-> const GAFEditorFieldSnapshot*
+		{
+			for (const auto& field : fields)
+			{
+				if (field.path == path) return &field;
+				if (const auto* child = self(self, field.children, path)) return child;
+			}
+			return nullptr;
+		};
+		const auto setText = [](const auto& file, const char* path, const char* text)
+		{
+			GAFEditorFieldEditRequest request;
+			request.sourcePath = file.string();
+			request.fieldPath = path;
+			request.value.kind = GAFEditorValueKind::String;
+			request.value.stringValue = text;
+			return GameplayActionAuthoringBridge::SetField(request);
+		};
+		const auto blocked = [](VansAssetType type, const auto& file, const Value& source, const char* code)
+		{
+			const auto diagnostics = VansAssetDocumentTypeRegistry::Get().ValidateBeforeSave(type, file, source);
+			return std::any_of(diagnostics.begin(), diagnostics.end(), [code](const auto& issue)
+			{
+				return issue.severity == VansAssetDocumentDiagnosticSeverity::Error &&
+					issue.message.find(code) != std::string::npos;
+			});
+		};
+
+		const auto cuePath = templateProject / "CueAuthoring.vcue";
+		auto cue = configuration.templates.at("GameplayCue");
+		SetSerializedObjectField(cue, "bindings", Value::Array({ Value::Object({
+			{ "type", Value::String("Gameplay.Cue.Invoke") },
+			{ "inputs", Value::Object({
+				{ "capability", Value::String("Cue.Audio") },
+				{ "invoke", Value::Object({ { "command", Value::String("Audio.Play") } }) }
+			}) }
+		}) }));
+		if (!VansGameplayAssetStorage::SaveSourceAtomic(cuePath, cue, error)) return ExpectGAF(false, error.c_str());
+		auto cueDocument = GameplayActionAuthoringBridge::Open(cuePath.string());
+		const auto* command = findField(findField, cueDocument.fields, "/bindings/0/inputs/update/command");
+		if (!ExpectGAF(cueDocument.cookable && command && !command->exists &&
+			command->kind == GAFEditorPropertyKind::String, "Cue command projection omitted optional Update")) return false;
+		const auto setMap = [&cuePath](const char* path, const char* json)
+		{
+			GAFEditorFieldEditRequest request;
+			request.sourcePath = cuePath.string();
+			request.fieldPath = path;
+			request.value.kind = GAFEditorValueKind::Object;
+			request.value.canonicalJson = json;
+			return GameplayActionAuthoringBridge::SetField(request);
+		};
+		const auto values = setMap("/bindings/0/inputs/invoke/values",
+			R"({"low/pass~mix":false,"gain":0.75,"metadata":{"label":"Step"}})");
+		const auto bindings = setMap("/bindings/0/inputs/invoke/bindings", R"({"volume":"Intensity"})");
+		const auto* boundRow = findField(findField, bindings.document.fields, "/bindings/0/inputs/invoke/bindings/volume");
+		const auto* constantRow = findField(findField, bindings.document.fields, "/bindings/0/inputs/invoke/values/low~1pass~0mix");
+		const auto* gainRow = findField(findField, values.document.fields, "/bindings/0/inputs/invoke/values/gain");
+		if (!ExpectGAF(values.success && values.document.cookable && bindings.success && bindings.document.cookable &&
+			boundRow && boundRow->kind == GAFEditorPropertyKind::Enum && boundRow->value.stringValue == "Intensity" &&
+			std::find(boundRow->enumValues.begin(), boundRow->enumValues.end(), "Payload") != boundRow->enumValues.end() &&
+			constantRow && constantRow->kind == GAFEditorPropertyKind::Bool &&
+			gainRow && gainRow->kind == GAFEditorPropertyKind::Float,
+			"Cue maps did not project typed fields and runtime source choices")) return false;
+		const auto conflicting = setMap("/bindings/0/inputs/invoke/bindings", R"({"gain":"Intensity"})");
+		const auto undoConflict = GameplayActionAuthoringBridge::Undo(cuePath.string());
+		if (!ExpectGAF(conflicting.success && !conflicting.document.cookable &&
+			undoConflict.success && undoConflict.document.cookable,
+			"Cue save validation accepted both a constant and a source for one command field")) return false;
+		const auto invalidSource = setText(cuePath, "/bindings/0/inputs/invoke/bindings/volume", "InvalidSource");
+		const auto undoSource = GameplayActionAuthoringBridge::Undo(cuePath.string());
+		const auto removeBinding = setMap("/bindings/0/inputs/invoke/bindings", "{}");
+		const auto undoRemoval = GameplayActionAuthoringBridge::Undo(cuePath.string());
+		if (!ExpectGAF(invalidSource.success && !invalidSource.document.cookable &&
+			undoSource.success && undoSource.document.cookable &&
+			removeBinding.success && removeBinding.document.cookable &&
+			undoRemoval.success && undoRemoval.document.canonicalJson == bindings.document.canonicalJson,
+			"Cue source validation or undoable map removal failed")) return false;
+		const auto cueEdit = setText(cuePath, "/bindings/0/inputs/update/command", "Audio.Update");
+		const auto cueReset = GameplayActionAuthoringBridge::ResetField(cuePath.string(), "/bindings/0/inputs/update");
+		const auto badCueEdit = setText(cuePath, "/bindings/0/inputs/invoke/command", "");
+		if (!SetSerializedPointer(cue, "/bindings/0/inputs/invoke/command", Value::String({}), &error))
+			return ExpectGAF(false, error.c_str());
+		if (!ExpectGAF(cueEdit.success && cueEdit.document.cookable &&
+			cueReset.success && cueReset.document.cookable && badCueEdit.success && !badCueEdit.document.cookable &&
+			blocked(VansAssetType::GameplayCue, cuePath, cue, "GAF-CUE-COMMAND"),
+			"Cue edit/reset or required-command save validation failed")) return false;
+
+		const auto effectPath = templateProject / "EffectAuthoring.veffect";
+		auto effect = configuration.templates.at("GameplayEffect");
+		SetSerializedObjectField(effect, "extensions", Value::Array({ Value::Object({
+			{ "type", Value::String("Gameplay.Effect.CueBinding") },
+			{ "inputs", Value::Object({ { "phase", Value::String("Execute") } }) }
+		}) }));
+		if (!VansJsonFileStorage::WriteAtomic(effectPath, EncodeSerializedValueJson<VansJsonFileStorage::OrderedJson>(effect), error))
+			return ExpectGAF(false, error.c_str());
+		GAFEditorArrayEditRequest append;
+		append.sourcePath = effectPath.string();
+		append.fieldPath = "/extensions/0/inputs/assets";
+		append.operation = GAFEditorArrayOperation::Append;
+		append.value.kind = GAFEditorValueKind::String;
+		append.value.stringValue = "Cue.Authoring";
+		const auto added = GameplayActionAuthoringBridge::EditArray(append);
+		const auto* ref = findField(findField, added.document.fields, append.fieldPath + "/0");
+		if (!ExpectGAF(added.success && added.document.cookable && ref &&
+			ref->kind == GAFEditorPropertyKind::AssetReference &&
+			ref->allowedAssetTypes == std::vector<AssetType>{ AssetType::GameplayCue },
+			"Effect did not materialize the registered Cue reference list")) return false;
+
+		const auto tagsPath = templateProject / "TagAuthoring.vtagtree";
+		auto tags = configuration.templates.at("GameplayTagTree");
+		SetSerializedObjectField(tags, "tags", Value::Array({ Value::String("Review"), Value::String("Review.Item") }));
+		if (!VansGameplayAssetStorage::SaveSourceAtomic(tagsPath, tags, error)) return ExpectGAF(false, error.c_str());
+		auto tagDocument = GameplayActionAuthoringBridge::Open(tagsPath.string());
+		const auto* name = findField(findField, tagDocument.fields, "/tags/1/name");
+		const auto tagEdit = setText(tagsPath, "/tags/1/description", "Promoted legacy tag");
+		const auto tagUndo = GameplayActionAuthoringBridge::Undo(tagsPath.string());
+		SetSerializedObjectField(tags, "tags", Value::Array({ Value::String("Review"), Value::String("Review") }));
+		if (!ExpectGAF(tagDocument.cookable && name && name->value.stringValue == "Review.Item" &&
+			tagEdit.success && tagEdit.document.cookable && tagUndo.success &&
+			tagUndo.document.canonicalJson == tagDocument.canonicalJson &&
+			blocked(VansAssetType::GameplayTagTree, tagsPath, tags, "GAF-TAG-DEFINITION"),
+			"Legacy tag projection/promotion or duplicate save validation failed")) return false;
+
+		const auto payloadPath = templateProject / "PayloadAuthoring.vpayloadschema";
+		auto payload = configuration.templates.at("PayloadSchema");
+		auto* fields = FindObjectField(payload, "fields");
+		const auto duplicate = fields->arrayItems.front();
+		fields->arrayItems.push_back(duplicate);
+		if (!ExpectGAF(blocked(VansAssetType::PayloadSchema, payloadPath, payload, "GAF-PAYLOAD-SCHEMA"),
+			"Payload authoring accepted duplicate field IDs")) return false;
+		const auto layoutPath = templateProject / "LayoutAuthoring.gafeditorlayout";
+		auto layout = configuration.templates.at("GAFEditorLayout");
+		SetSerializedObjectField(layout, "panels", Value::Object({
+			{"outline", Value::Bool(true)}, {"split", Value::Float(0.25)},
+			{"options", Value::Object({{"visible", Value::Bool(true)}})}
+		}));
+		if (!VansGameplayAssetStorage::SaveSourceAtomic(layoutPath, layout, error))
+			return ExpectGAF(false, error.c_str());
+		const auto layoutDocument = GameplayActionAuthoringBridge::Open(layoutPath.string());
+		const auto* graphRef = findField(findField, layoutDocument.fields, "/assetGuid");
+		const auto* panel = findField(findField, layoutDocument.fields, "/panels/outline");
+		const auto* graphView = findField(findField, layoutDocument.fields, "/graphView");
+		GAFEditorFieldEditRequest visibility;
+		visibility.sourcePath = layoutPath.string();
+		visibility.fieldPath = "/panels/outline";
+		visibility.value.kind = GAFEditorValueKind::Bool;
+		visibility.value.boolValue = false;
+		const auto layoutEdited = GameplayActionAuthoringBridge::SetField(visibility);
+		const auto* editedPanel = findField(findField, layoutEdited.document.fields, visibility.fieldPath);
+		const auto* options = findField(findField, layoutEdited.document.fields, "/panels/options");
+		const auto layoutUndo = GameplayActionAuthoringBridge::Undo(layoutPath.string());
+		if (!ExpectGAF(layoutDocument.success && !layoutDocument.cookable && layoutDocument.diagnostics.empty() &&
+			graphRef && graphRef->kind == GAFEditorPropertyKind::AssetReference &&
+			graphRef->allowedAssetTypes == std::vector<AssetType>{ AssetType::ActionGraph } &&
+			panel && panel->kind == GAFEditorPropertyKind::Bool && panel->value.boolValue &&
+			graphView && graphView->kind == GAFEditorPropertyKind::Map &&
+			layoutEdited.success && editedPanel && !editedPanel->value.boolValue &&
+			options && options->value.canonicalJson == R"({"visible":true})" &&
+			layoutUndo.success && layoutUndo.document.canonicalJson == layoutDocument.canonicalJson,
+			"GAF editor layout lost typed fields, retained data, or history")) return false;
+		std::size_t projectedFields = 0;
+		const auto checkAuthoring = [&](VansAssetType type, const Value& document)
+		{
+			const auto* descriptor = schemas.Resolve(type);
+			if (!descriptor) return false;
+			const auto path = templateProject / (descriptor->assetKind + descriptor->extension);
+			if (!VansGameplayAssetStorage::SaveSourceAtomic(path, document, error)) return false;
+			const auto snapshot = GameplayActionAuthoringBridge::Open(path.string());
+			if (!snapshot.success || snapshot.assetKind != descriptor->assetKind ||
+				VansGraphics::VansEditorAssetIconCatalog::TypeForDisplayName(descriptor->assetKind) != snapshot.assetType)
+				return false;
+			for (const auto& schemaField : descriptor->fields)
+			{
+				const auto* projected = findField(findField, snapshot.fields, schemaField.path);
+				if (!projected || projected->displayName.empty() || projected->readOnly != schemaField.readOnly)
+					return false;
+				++projectedFields;
+			}
+			return true;
+		};
+		for (const auto& asset : cases)
+		{
+			const auto* descriptor = schemas.Resolve(asset.type);
+			if (!ExpectGAF(descriptor && checkAuthoring(asset.type,
+				configuration.templates.at(descriptor->assetKind)), asset.extension)) return false;
+		}
+		if (!ExpectGAF(checkAuthoring(VansAssetType::DamageProfile,
+			schemas.CreateDefault(VansAssetType::DamageProfile)), "DamageProfile authoring surface is incomplete"))
+			return false;
+		std::cout << "EDITOR_GAF_DOCUMENT_MATRIX_PASS types=" << (sizeof(cases) / sizeof(cases[0]) + 1)
+			<< " fields=" << projectedFields << '\n';
+		std::cout << "EDITOR_GAF_LAYOUT_PASS typed_fields=1 graph_reference=1 undo=1 editor_only=1\n";
+		std::cout << "EDITOR_GAF_PRIMITIVE_FORMS_PASS cue_commands=1 cue_maps=1 cue_save_gate=1 effect_reference_list=1 legacy_tag_undo=1 payload_save_gate=1\n";
+	}
 	Vans::VansSerializedValue graphEnumSource = configuration.templates.at("ActionGraph");
 	if (!Vans::SetSerializedPointer(graphEnumSource, "/nodes/0/kind",
 		Vans::VansSerializedValue::String("Flow"), &error))
@@ -4538,6 +4941,74 @@ bool TestGAFAssetSchemaAndCookContract()
 	if (!ExpectGAF(graphDocument.success && graphDocument.graph.available &&
 		graphDocument.graph.nodes.size() == 1,
 		"GAF Graph editor bridge did not expose the graph snapshot")) return false;
+	// Exercise the same request path used by the graph inspector for every registered property.
+	std::size_t graphPropertyCount = 0;
+	for (const auto& type : graphNodeCatalog)
+	{
+		using namespace Vans::EditorAPI;
+		GAFGraphEditRequest request;
+		request.sourcePath = graphEditorAsset.string();
+		request.nodeGuid = "field-matrix-node";
+		request.nodeType = type.type;
+		request.operation = GAFGraphEditOperation::AddNode;
+		const auto added = GameplayActionAuthoringBridge::EditGraph(request);
+		if (!ExpectGAF(added.success, type.type.c_str())) return false;
+		request.operation = GAFGraphEditOperation::SetNodeProperty;
+		for (const auto& property : type.properties)
+		{
+			request.propertyName = property.name;
+			request.value = property.defaultValue;
+			switch (property.kind)
+			{
+			case GAFEditorPropertyKind::Bool:
+				request.value.boolValue = !request.value.boolValue; break;
+			case GAFEditorPropertyKind::Array:
+				request.value.canonicalJson = R"(["matrix"])"; break;
+			case GAFEditorPropertyKind::Int:
+				request.value.intValue += !property.hasMaximum || request.value.intValue < property.maximum ? 1 : 0;
+				break;
+			case GAFEditorPropertyKind::Float:
+				request.value.floatValue += !property.hasMaximum || request.value.floatValue + 0.125 <= property.maximum ? 0.125 : 0.0;
+				break;
+			case GAFEditorPropertyKind::String:
+			case GAFEditorPropertyKind::AssetReference:
+				request.value.stringValue = "matrix"; break;
+			case GAFEditorPropertyKind::Payload:
+				request.value.kind = GAFEditorValueKind::Json;
+				request.value.canonicalJson = R"({"matrix":true})"; break;
+			default: return ExpectGAF(false, "Uncovered graph property kind");
+			}
+			const auto edited = GameplayActionAuthoringBridge::EditGraph(request);
+			const auto issue = type.type + "." + property.name + ": " + edited.message;
+			if (!ExpectGAF(edited.success && edited.document.graph.nodes.size() == 2, issue.c_str()))
+				return false;
+			const auto& projected = edited.document.graph.nodes.back().propertyValues;
+			const auto found = std::find_if(projected.begin(), projected.end(), [&](const auto& field) {
+				return field.name == request.propertyName;
+			});
+			if (!ExpectGAF(found != projected.end(), issue.c_str())) return false;
+			const auto& expected = request.value;
+			const auto& actual = found->value;
+			bool matches = false;
+			switch (expected.kind)
+			{
+			case GAFEditorValueKind::Bool: matches = actual.boolValue == expected.boolValue; break;
+			case GAFEditorValueKind::Int: matches = actual.intValue == expected.intValue; break;
+			case GAFEditorValueKind::Float: matches = actual.floatValue == expected.floatValue; break;
+			case GAFEditorValueKind::String: matches = actual.stringValue == expected.stringValue; break;
+			default: matches = actual.canonicalJson == expected.canonicalJson; break;
+			}
+			if (!ExpectGAF(matches && (expected.kind == GAFEditorValueKind::Json ||
+				actual.kind == expected.kind), issue.c_str())) return false;
+			++graphPropertyCount;
+		}
+		request.operation = GAFGraphEditOperation::RemoveNode;
+		const auto removed = GameplayActionAuthoringBridge::EditGraph(request);
+		if (!ExpectGAF(removed.success && removed.document.canonicalJson == graphDocument.canonicalJson,
+			"Graph matrix did not return to its original document")) return false;
+	}
+	std::cout << "EDITOR_GAF_GRAPH_PROPERTY_MATRIX_PASS nodes=" << graphNodeCatalog.size()
+		<< " properties=" << graphPropertyCount << '\n';
 	Vans::EditorAPI::GAFGraphEditRequest graphEdit;
 	graphEdit.sourcePath = graphEditorAsset.string();
 	graphEdit.operation = Vans::EditorAPI::GAFGraphEditOperation::AddNode;
@@ -7601,7 +8072,7 @@ bool TestDemoHallCharacterFacingContract()
             const auto q=*projection.transform->rotation;
             Vans::VansSceneContentBuildPlan runtimePlan;
             if(!Vans::VansSceneRuntimeProjection::BuildRuntimeSceneEntityPlan(
-                Vans::VansSerializedValue::Array({Vans::DecodeSerializedValueJson(entity)}),project.string(),
+                Vans::VansSerializedValue::Array({Vans::DecodeSerializedValueJson(entity)}),
                 [&](Vans::VansAssetGuid guid){return authoringAssets.Find(guid);},runtimePlan,error) || runtimePlan.objects.objects.size()!=1)
                 return ExpectGAF(false,error.empty()?"Actual runtime character did not project":error.c_str());
             if(!runtimePlan.objects.objects.front().transform)return ExpectGAF(false,"Runtime character transform is missing");

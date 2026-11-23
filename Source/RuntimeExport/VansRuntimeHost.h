@@ -22,6 +22,7 @@ class VansScriptContext;
 namespace Vans
 {
 class VansRuntimeWindow;
+class VansPackageReadLease;
 
 class VansRuntimeHost final
 {
@@ -35,7 +36,7 @@ class VansRuntimeHost final
 	bool LoadPackage(const char* manifestPath);
 	bool OpenWindow(int width, int height, const char* title);
 	bool LoadCurrentScene();
-	bool Tick(float deltaTimeSeconds);
+	bool Tick();
 	bool RenderFrame();
 	bool ShouldClose() const;
 	void Shutdown();
@@ -74,6 +75,7 @@ class VansRuntimeHost final
 	VansRuntimeServices m_Services;
 	VansRuntimeLifecycleState m_State = VansRuntimeLifecycleState::Stopped;
 	VansDirectoryMount m_ContentMount;
+	std::unique_ptr<VansPackageReadLease> m_PackageReadLease;
 	std::string m_LoadedScene;
 	std::string m_ResourcePlan;
 	std::string m_ProjectRoot;
@@ -89,6 +91,5 @@ class VansRuntimeHost final
 	bool m_ProfileCaptureFrame = false;
 	bool m_ProfileCloseRequested = false;
 	bool m_FrameExecutionStarted = false;
-	bool m_SurfaceResizePending = false;
 };
 } // namespace Vans

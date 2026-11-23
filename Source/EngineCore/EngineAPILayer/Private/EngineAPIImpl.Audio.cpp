@@ -201,16 +201,15 @@ namespace Vans::EditorAPI
 				continue;
 
 			const std::uint32_t transformId = Detail::ResolveRuntimeEntityTransformId(*runtimeWorld, entity);
-			const bool hasTransform = Vans::VansTransformStore::IsAllocated(transformId);
+			const Vans::VansTransform* transform = Vans::VansTransformStore::IsAllocated(transformId)
+				? &Vans::VansTransformStore::Read(transformId) : nullptr;
 			glm::vec3 objectPosition(0.0f);
-			if (hasTransform)
+			if (transform)
 			{
-				const Vans::VansTransform& transform =
-					Vans::VansTransformStore::Read(transformId);
 				objectPosition = glm::vec3(
-					transform.m_Position.x,
-					transform.m_Position.y,
-					transform.m_Position.z);
+					transform->m_Position.x,
+					transform->m_Position.y,
+					transform->m_Position.z);
 			}
 
 			const std::vector<Vans::VansComponentHandle> components =
@@ -281,30 +280,14 @@ namespace Vans::EditorAPI
 					if (!zone)
 						continue;
 
-					VansEngine::AudioReverbZoneState zoneState;
-					zoneState.shape = VansEngine::AudioReverbZoneShapeFromString(zone->shape);
-					zoneState.centerX = objectPosition.x;
-					zoneState.centerY = objectPosition.y;
-					zoneState.centerZ = objectPosition.z;
-					zoneState.radius = zone->radius;
-					zoneState.halfExtentX = zone->halfExtentX;
-					zoneState.halfExtentY = zone->halfExtentY;
-					zoneState.halfExtentZ = zone->halfExtentZ;
-					zoneState.fadeDistance = zone->fadeDistance;
-					zoneState.wetGain = zone->wetGain;
-					zoneState.priority = zone->priority;
-					zoneState.preset = VansEngine::AudioReverbPresetFromString(zone->preset);
-					zoneState.presetParameters = zone->presetParameters;
-					zoneState.overridePresetParameters = zone->overridePresetParameters;
-
-					const VansEngine::AudioReverbZoneEvaluation evaluation =
-						snapshot.listenerAvailable
-						? VansEngine::EvaluateReverbZone(
-							listenerPosition.x,
-							listenerPosition.y,
-							listenerPosition.z,
-							zoneState)
-						: VansEngine::AudioReverbZoneEvaluation{};
+					const bool enabled = runtimeWorld->IsComponentEffectivelyEnabled(component);
+					VansEngine::AudioReverbZoneEvaluation evaluation;
+					if (snapshot.listenerAvailable && transform && enabled)
+					{
+						const auto zoneState = VansGraphics::VansScene::MakeAudioReverbZoneState(*zone, *transform);
+						evaluation = VansEngine::EvaluateReverbZone(
+							listenerPosition.x, listenerPosition.y, listenerPosition.z, zoneState);
+					}
 					if (VansEngine::ShouldSelectReverbZoneCandidate(
 						selectedReverbEvaluation,
 						evaluation))
@@ -319,15 +302,18 @@ namespace Vans::EditorAPI
 						component.typeId == Vans::VansRuntimeComponentType_AudioVolume
 						? "AudioVolume"
 						: "AudioReverbZone";
-					zoneDebug.shape = VansEngine::AudioReverbZoneShapeToString(zoneState.shape);
-					zoneDebug.preset = zone->overridePresetParameters
-						? (VansEngine::AudioReverbPresetToString(zoneState.preset) + std::string(" custom"))
-						: VansEngine::AudioReverbPresetToString(zoneState.preset);
+					zoneDebug.shape = VansEngine::AudioReverbZoneShapeToString(
+						VansEngine::AudioReverbZoneShapeFromString(zone->shape));
+					zoneDebug.preset = VansEngine::AudioReverbPresetToString(
+						VansEngine::AudioReverbPresetFromString(zone->preset));
+					if (zone->overridePresetParameters)
+						zoneDebug.preset += " custom";
 					zoneDebug.position = Vec3{ objectPosition.x, objectPosition.y, objectPosition.z };
 					zoneDebug.blend = evaluation.blend;
-					zoneDebug.wetGain = zoneState.wetGain;
+					zoneDebug.wetGain = zone->wetGain;
 					zoneDebug.effectiveWetGain = evaluation.wetGain;
-					zoneDebug.priority = zoneState.priority;
+					zoneDebug.priority = zone->priority;
+					zoneDebug.enabled = enabled;
 					zoneDebug.affectsListener = evaluation.affectsListener;
 					snapshot.reverbZoneCount += 1;
 					if (zoneDebug.affectsListener)
@@ -336,7 +322,7 @@ namespace Vans::EditorAPI
 				}
 			}
 		}
-		if (selectedReverbZoneIndex >= 0 &&
+		if (selectedReverbZoneIndex >= 0 && selectedReverbEvaluation.wetGain > 0.0f &&
 			selectedReverbZoneIndex < static_cast<int>(snapshot.reverbZones.size()))
 		{
 			snapshot.reverbZones[static_cast<std::size_t>(selectedReverbZoneIndex)].selected = true;

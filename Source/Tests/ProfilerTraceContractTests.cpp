@@ -366,6 +366,24 @@ void CheckStableCaptureDiscontinuity()
         "Pause/disable retained an invalid stable measurement across a capture gap");
     frame->frameIndex = 15; capture.Observe(*frame, 15);
     Require(capture.GetNextFrameIndex() == 20, "Old in-flight results entered a resumed stable capture");
+
+    settings.stableWindows = 0;
+    settings.requireStableMeasurement = false;
+    capture.Start(settings, 30);
+    frame->frameIndex = 30;
+    capture.Observe(*frame, 30);
+    capture.BreakContinuity(32);
+    Require(capture.GetPhase() == VansProfileCapture::Phase::Measuring && capture.GetSamples().empty(),
+        "Fixed-window capture must restart measuring after a discontinuity");
+    for (uint64_t index = 32; index <= 34; ++index)
+    {
+        frame->frameIndex = index;
+        frame->mainWorkUs = index == 33 ? 4000 : 1000;
+        capture.Observe(*frame, double(index));
+    }
+    Require(capture.GetPhase() == VansProfileCapture::Phase::Complete && capture.GetStableWindows() == 0 &&
+        capture.GetSamples().size() == 3 && capture.GetSamples()[1].cpuUs == 4000,
+        "Fixed-window capture discarded a valid frame-time spike");
 }
 
 void CheckCollectionOverhead()
@@ -413,6 +431,19 @@ void CheckCapacityAndExport()
     Require(!gaps.empty() && gaps[0].reason == VansProfileGapReason::CpuFrames, "Frame metadata overflow silently replaced a slot");
     local->SetRecording(false);
     auto& profiler = VansProfiler::Get(); profiler.SetPaused(false); profiler.SetCaptureEnabled(true);
+    profiler.BeginFrame();
+    const auto longFrame = profiler.GetActiveFrameIndex();
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    std::thread worker([&]
+    {
+        VansCpuProfiler::Get().BindTraceContext(longFrame, 0);
+        VansCpuScopeTimer scope("Survives history eviction", ProfileCategory::Other);
+        entered.set_value();
+        gate.wait();
+    });
+    entered.get_future().wait();
+    profiler.EndFrame();
     for (unsigned frame = 0; frame < 140; ++frame)
     {
         profiler.BeginFrame();
@@ -421,13 +452,34 @@ void CheckCapacityAndExport()
     }
     profiler.BeginFrame(); profiler.EndFrame();
     const auto& trace = profiler.GetTrace();
-    Require(trace.evictedEvents > 0 && trace.GetStorageBytes() <= VansProfileTrace::BYTE_LIMIT && trace.events.size() <= VansProfileTrace::EVENT_LIMIT,
-        "Continuous trace exceeded byte/event cap or hid eviction");
     auto window = std::make_unique<ProfileFrame>();
     double end = 0; for (const auto& event : trace.events) if (event.clockDomain == VansProfileClockDomain::Host) end = std::max(end, event.endUs);
     profiler.BuildWindowSnapshot(trace.retainedStartNs / 1000.0 + 1.0, end + 1, *window);
-    Require(window->eventCount > ProfileFrame::MAX_EVENTS && !window->overflow,
-        "Multi-frame UI projection still uses a single-frame event cap");
+    const bool validWindow = window->eventCount > ProfileFrame::MAX_EVENTS && !window->overflow;
+    const auto findLong = [](const ProfileFrame& frame) {
+        return std::find_if(frame.events.begin(), frame.events.begin() + frame.eventCount,
+            [](const auto& event) { return std::strcmp(event.name, "Survives history eviction") == 0; });
+    };
+    const auto open = findLong(*window);
+    const bool foundOpen = open != window->events.begin() + window->eventCount && (open->flags & ProfileEventFlagOpen);
+    const auto longId = foundOpen ? open->eventId : 0;
+    const auto openEnd = foundOpen ? open->endUs : end;
+    release.set_value();
+    worker.join();
+    Require(trace.evictedEvents > 0 && trace.GetStorageBytes() <= VansProfileTrace::BYTE_LIMIT && trace.events.size() <= VansProfileTrace::EVENT_LIMIT,
+        "Continuous trace exceeded byte/event cap or hid eviction");
+    Require(validWindow, "Multi-frame UI projection still uses a single-frame event cap");
+    Require(foundOpen, "History eviction hid a live interval from the host projection");
+    profiler.BeginFrame(); profiler.EndFrame();
+    const auto closedEnd = VansCpuProfiler::NowNs() / 1000.0;
+    profiler.BuildWindowSnapshot(openEnd, closedEnd, *window);
+    const auto closed = findLong(*window);
+    Require(closed != window->events.begin() + window->eventCount && closed->eventId == longId &&
+        !(closed->flags & ProfileEventFlagOpen) && closed->endUs >= openEnd,
+        "Closing a retained scope lost its identity or its updated host interval");
+    profiler.BuildFrameSnapshot(longFrame, *window);
+    Require(findLong(*window) != window->events.begin() + window->eventCount,
+        "Closing a retained scope lost its original logical frame");
     for (uint64_t i = 0; i < 20; ++i)
     { VansGpuResolvedFrame gpu; gpu.frameIndex = 90000 + i; gpu.status = VansProfileGpuStatus::Failed; profiler.SubmitGpuFrame(gpu); }
     profiler.BeginFrame(); profiler.EndFrame();

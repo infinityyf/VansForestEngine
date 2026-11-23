@@ -55,7 +55,7 @@ namespace VansGraphics
 
 		void CreateSwapChainCreateParams();
 
-		VansSwapChainCreateParams m_VansSwapChainCreateParams;
+		VansSwapChainCreateParams m_VansSwapChainCreateParams{};
 
 
 	public:
@@ -91,21 +91,21 @@ namespace VansGraphics
 		VkSurfaceFormatKHR GetSurfaceFormatFormat() { return m_VansSwapChainCreateParams.desired_surface_format; }
 
 	public:
-		VkPresentModeKHR m_VansVKPresentMode;
+		VkPresentModeKHR m_VansVKPresentMode = VK_PRESENT_MODE_FIFO_KHR;
 
-		uint32_t m_VansVKImageCount;
+		uint32_t m_VansVKImageCount = 0;
 
-		VkExtent2D m_VansVKSwapChainImageExtent;
+		VkExtent2D m_VansVKSwapChainImageExtent{};
 
-		VkSurfaceTransformFlagBitsKHR m_VansVKSwapChainImageTransform;
+		VkSurfaceTransformFlagBitsKHR m_VansVKSwapChainImageTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 
-		VkFormat m_VansVKSwapChainImageFormat;
+		VkFormat m_VansVKSwapChainImageFormat = VK_FORMAT_UNDEFINED;
 
-		VkColorSpaceKHR m_VansVKSwapChainColorSpace;
+		VkColorSpaceKHR m_VansVKSwapChainColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 
 		VkSwapchainKHR m_VansVKOldSwapChain = VK_NULL_HANDLE;
 
-		VkImageUsageFlags m_VansVKSwapChainImageUsage;
+		VkImageUsageFlags m_VansVKSwapChainImageUsage = 0;
 	private:
 		VkSwapchainKHR m_VansVKSwapChain = VK_NULL_HANDLE;
 

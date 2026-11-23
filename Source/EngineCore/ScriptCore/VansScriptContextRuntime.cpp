@@ -1,3 +1,4 @@
+#include <type_traits>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -34,7 +35,6 @@
 #include "../ParticleCore/Serialization/VansParticleAssetJsonCodec.h"
 #include "../ParticleCore/VansParticleManager.h"
 #include "../PhysicsCore/VansCharacterControllerNode.h"
-#include "../PhysicsCore/VansPhysics.h"
 #include "../PhysicsCore/VansPhysicsQuery.h"
 #include "../PhysicsCore/VansCollisionLayerManager.h"
 #include "../PhysicsCore/VansRagdollSystem.h"
@@ -47,14 +47,13 @@
 #include "../RenderCore/VansRenderNode.h"
 #include "../RenderCore/VansScene.h"
 #include "../RenderCore/Decal/VansImpactDecalSystem.h"
-#include "../RenderCore/VansVideoManager.h"
-#include "../RenderCore/VulkanCore/VansVideoTexture.h"
 #include "../RuntimeCore/VansFramePhase.h"
 #include "../RuntimeCore/VansThreadContract.h"
 #include "../RuntimeUI/Public/VansUIScreen.h"
 #include "../RuntimeUI/Public/VansUISystem.h"
 #include "../SceneRuntime/VansRuntimeComponentTypes.h"
 #include "../SceneRuntime/VansRuntimeWorld.h"
+#include "../SceneCore/VansSceneLightComponentConfig.h"
 #include "../Util/VansInputManager.h"
 #include "../Util/VansLog.h"
 #include "../Util/VansProfiler.h"
@@ -62,10 +61,8 @@
 
 #include <array>
 
-#include <GLFW/glfw3.h>
 #include <algorithm>
 #include <cassert>
-#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -369,14 +366,6 @@ void SyncRuntimeAudioComponent(VansScriptAudioComponent* audio)
 		return;
 	if (auto* scene = Scene())
 		scene->SyncRuntimeAudioComponentFromFacade(*audio);
-}
-
-void SyncRuntimeVideoComponent(VansScriptVideoComponent* video)
-{
-	if (!video)
-		return;
-	if (auto* scene = Scene())
-		scene->SyncRuntimeVideoComponentFromFacade(*video);
 }
 
 template <typename T>
@@ -866,6 +855,7 @@ int LuaComponentSetEnabled(lua_State* L)
 	auto* component = handle ? handle->component : nullptr;
 	if (!component)
 		return 0;
+	VANS_PROFILE_SCOPE("Script::ComponentSetEnabled", Vans::ProfileCategory::Script);
 
 	const bool enabled = lua_toboolean(L, 2) != 0;
 	auto* scene = Scene();
@@ -877,6 +867,8 @@ int LuaComponentSetEnabled(lua_State* L)
 		runtimeWorld->Commands().SetComponentEnabled(handle->runtimeComponent, enabled);
 		runtimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
 		runtimeEffectiveEnabled = runtimeWorld->IsComponentEffectivelyEnabled(handle->runtimeComponent);
+		if (handle->runtimeComponent.typeId == Vans::VansRuntimeComponentType_Vehicle)
+			return 0; // The commit observer mirrors actual PhysX participation.
 		projectedByRuntime = scene->ApplyRuntimeComponentEnabled(
 			handle->runtimeComponent,
 			runtimeEffectiveEnabled);
@@ -922,7 +914,7 @@ int LuaComponentPlay(lua_State* L)
 	}
 	else if (auto* video = dynamic_cast<VansScriptVideoComponent*>(component))
 	{
-		if (video->m_VideoTex) video->m_VideoTex->Play();
+		video->Play();
 	}
 	else if (auto* particle = dynamic_cast<VansScriptParticleComponent*>(component))
 	{
@@ -930,6 +922,7 @@ int LuaComponentPlay(lua_State* L)
 	}
 	else if (auto* anim = dynamic_cast<VansScriptAnimationComponent*>(component))
 	{
+		VANS_PROFILE_SCOPE("Script::AnimationPlay", Vans::ProfileCategory::Animation);
 		if (anim->m_AnimNode) anim->m_AnimNode->Play(
 			AnimationPlaybackContext(*anim->m_AnimNode));
 	}
@@ -945,7 +938,7 @@ int LuaComponentPause(lua_State* L)
 	}
 	else if (auto* video = dynamic_cast<VansScriptVideoComponent*>(component))
 	{
-		if (video->m_VideoTex) video->m_VideoTex->Pause();
+		video->Pause();
 	}
 	else if (auto* particle = dynamic_cast<VansScriptParticleComponent*>(component))
 	{
@@ -964,6 +957,10 @@ int LuaComponentStop(lua_State* L)
 	if (auto* audio = dynamic_cast<VansScriptAudioComponent*>(component))
 	{
 		if (auto* voice = AudioVoice(audio)) voice->Stop();
+	}
+	else if (auto* video = dynamic_cast<VansScriptVideoComponent*>(component))
+	{
+		video->Stop();
 	}
 	else if (auto* particle = dynamic_cast<VansScriptParticleComponent*>(component))
 	{
@@ -985,7 +982,7 @@ int LuaComponentResume(lua_State* L)
 	}
 	else if (auto* video = dynamic_cast<VansScriptVideoComponent*>(component))
 	{
-		if (video->m_VideoTex) video->m_VideoTex->Play();
+		video->Play();
 	}
 	else if (auto* particle = dynamic_cast<VansScriptParticleComponent*>(component))
 	{
@@ -993,8 +990,8 @@ int LuaComponentResume(lua_State* L)
 	}
 	else if (auto* anim = dynamic_cast<VansScriptAnimationComponent*>(component))
 	{
-		if (anim->m_AnimNode) anim->m_AnimNode->Play(
-			AnimationPlaybackContext(*anim->m_AnimNode));
+		VANS_PROFILE_SCOPE("Script::AnimationResume", Vans::ProfileCategory::Animation);
+		if (anim->m_AnimNode) anim->m_AnimNode->Resume();
 	}
 	return 0;
 }
@@ -1082,7 +1079,7 @@ int LuaComponentIsPlaying(lua_State* L)
 	if (auto* audio = dynamic_cast<VansScriptAudioComponent*>(component))
 		value = AudioVoice(audio) && AudioVoice(audio)->IsPlaying();
 	else if (auto* video = dynamic_cast<VansScriptVideoComponent*>(component))
-		value = video->m_VideoTex && video->m_VideoTex->IsPlaying();
+		value = video->IsPlaying();
 	else if (auto* particle = dynamic_cast<VansScriptParticleComponent*>(component))
 	{
 		value = particle->IsPlaying();
@@ -1099,7 +1096,7 @@ int LuaComponentIsPaused(lua_State* L)
 	if (auto* audio = dynamic_cast<VansScriptAudioComponent*>(component))
 		value = AudioVoice(audio) && AudioVoice(audio)->IsPaused();
 	else if (auto* video = dynamic_cast<VansScriptVideoComponent*>(component))
-		value = video->m_VideoTex && video->m_VideoTex->IsReady() && !video->m_VideoTex->IsPlaying();
+		value = video->IsPaused();
 	else if (auto* particle = dynamic_cast<VansScriptParticleComponent*>(component))
 	{
 		value = particle->GetRuntime() != nullptr && !particle->IsPlaying();
@@ -1363,11 +1360,7 @@ int LuaComponentSetPosition(lua_State* L)
 	if (auto* cct = dynamic_cast<VansScriptCharacterControllerComponent*>(component))
 	{
 		if (cct->m_ControllerNode)
-		{
-			// 瞬移会写入控制器的运动学刚体，必须等待物理模拟完成。
-			std::lock_guard<std::mutex> lock(VansEngine::VansPhysicsSystem::GetInstance().GetSimulationMutex());
 			cct->m_ControllerNode->SetPosition(position);
-		}
 	}
 	else if (auto* audio = dynamic_cast<VansScriptAudioComponent*>(component))
 	{
@@ -1382,8 +1375,6 @@ int LuaComponentSyncFromTransform(lua_State* L)
 	auto* cct = dynamic_cast<VansScriptCharacterControllerComponent*>(component);
 	if (cct && cct->m_ControllerNode)
 	{
-		auto& physics = VansEngine::VansPhysicsSystem::GetInstance();
-		std::lock_guard<std::mutex> simLock(physics.GetSimulationMutex());
 		cct->m_ControllerNode->SyncControllerFromTransform();
 	}
 	else if (auto* body = dynamic_cast<VansScriptPhysicsComponent*>(component);
@@ -1403,12 +1394,7 @@ int LuaComponentGetPosition(lua_State* L)
 	{
 		if (cct->m_ControllerNode)
 		{
-			glm::vec3 position;
-			{
-				std::lock_guard<std::mutex> lock(VansEngine::VansPhysicsSystem::GetInstance().GetSimulationMutex());
-				position = cct->m_ControllerNode->GetPosition();
-			}
-			PushVec3(L, position);
+			PushVec3(L, cct->m_ControllerNode->CaptureCapsuleCenter());
 			return 1;
 		}
 	}
@@ -1418,27 +1404,22 @@ int LuaComponentGetPosition(lua_State* L)
 
 int LuaComponentGetCapsuleState(lua_State* L)
 {
-	auto* cct=dynamic_cast<VansScriptCharacterControllerComponent*>(CheckComponent(L,1)->component);
-	if(!cct||!cct->m_ControllerNode){lua_pushnil(L);return 1;}
-	const auto* node=cct->m_ControllerNode;
-	VansEngine::CharControllerProperties properties;
-	glm::vec3 center;
-	bool crouched = false;
+	auto* cct = dynamic_cast<VansScriptCharacterControllerComponent*>(CheckComponent(L, 1)->component);
+	if (!cct || !cct->m_ControllerNode)
 	{
-		std::lock_guard<std::mutex> lock(VansEngine::VansPhysicsSystem::GetInstance().GetSimulationMutex());
-		center=node->GetPosition();
-		properties=node->GetProperties();
-		crouched=node->IsCrouched();
+		lua_pushnil(L);
+		return 1;
 	}
-	lua_createtable(L,0,8);
-	lua_pushboolean(L,crouched);lua_setfield(L,-2,"crouched");
-	PushVec3(L,center);lua_setfield(L,-2,"center");
-	PushVec3(L,properties.m_UpDirection);lua_setfield(L,-2,"axis");
-	lua_pushnumber(L,properties.m_Radius);lua_setfield(L,-2,"radius");
-	lua_pushnumber(L,properties.m_Radius+.5f*properties.m_Height);lua_setfield(L,-2,"half_height");
-	lua_pushnumber(L,properties.m_SlopeLimit);lua_setfield(L,-2,"walkable_floor_cosine");
-	lua_pushstring(L,properties.m_LayerName.c_str());lua_setfield(L,-2,"collision_layer");
-	lua_pushinteger(L,node->GetTransformID());lua_setfield(L,-2,"transform_id");
+	const auto state = cct->m_ControllerNode->CaptureCapsuleState();
+	lua_createtable(L, 0, 8);
+	lua_pushboolean(L, state.crouched); lua_setfield(L, -2, "crouched");
+	PushVec3(L, state.center); lua_setfield(L, -2, "center");
+	PushVec3(L, state.axis); lua_setfield(L, -2, "axis");
+	lua_pushnumber(L, state.radius); lua_setfield(L, -2, "radius");
+	lua_pushnumber(L, state.halfHeight); lua_setfield(L, -2, "half_height");
+	lua_pushnumber(L, state.walkableFloorCosine); lua_setfield(L, -2, "walkable_floor_cosine");
+	lua_pushstring(L, state.collisionLayer.c_str()); lua_setfield(L, -2, "collision_layer");
+	lua_pushinteger(L, state.transformId); lua_setfield(L, -2, "transform_id");
 	return 1;
 }
 
@@ -1452,13 +1433,8 @@ int LuaComponentResizeCapsule(lua_State* L)
 		luaL_checktype(L,3,LUA_TBOOLEAN);
 		crouched=lua_toboolean(L,3)!=0;
 	}
-	bool resized = false;
-	if (cct && cct->m_ControllerNode)
-	{
-		auto& physics = VansEngine::VansPhysicsSystem::GetInstance();
-		std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
-		resized = cct->m_ControllerNode->ResizeCapsule(cylinderHeight,crouched);
-	}
+	const bool resized = cct && cct->m_ControllerNode &&
+		cct->m_ControllerNode->ResizeCapsule(cylinderHeight, crouched);
 	lua_pushboolean(L, resized);
 	return 1;
 }
@@ -1467,12 +1443,8 @@ int LuaComponentCanResizeCapsule(lua_State* L)
 {
     auto* cct=dynamic_cast<VansScriptCharacterControllerComponent*>(CheckComponent(L,1)->component);
     const float height=static_cast<float>(luaL_checknumber(L,2));
-    bool allowed=false;
-    if (cct && cct->m_ControllerNode) {
-        std::lock_guard<std::mutex> lock(VansEngine::VansPhysicsSystem::GetInstance().GetSimulationMutex());
-        allowed=cct->m_ControllerNode->CanResizeCapsule(height);
-    }
-    lua_pushboolean(L,allowed);return 1;
+    lua_pushboolean(L, cct && cct->m_ControllerNode && cct->m_ControllerNode->CanResizeCapsule(height));
+    return 1;
 }
 
 int LuaComponentIsGrounded(lua_State* L)
@@ -1487,8 +1459,6 @@ int LuaComponentSetCollisionEnabled(lua_State* L)
 {
 	auto* cct = dynamic_cast<VansScriptCharacterControllerComponent*>(CheckComponent(L, 1)->component);
 	if (!cct || !cct->m_ControllerNode) { lua_pushboolean(L, 0); return 1; }
-	auto& physics = VansEngine::VansPhysicsSystem::GetInstance();
-	std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
 	cct->m_ControllerNode->SetCollisionEnabled(lua_toboolean(L, 2) != 0);
 	lua_pushboolean(L, 1);
 	return 1;
@@ -2432,7 +2402,7 @@ int LuaComponentGetFilePath(lua_State* L)
 		lua_pushstring(L, voice ? voice->GetFilePath().c_str() : "");
 	}
 	else if (auto* video = dynamic_cast<VansScriptVideoComponent*>(component))
-		lua_pushstring(L, video->m_VideoAssetGuid.c_str());
+		lua_pushstring(L, video->GetAssetGuid().c_str());
 	else if (auto* particle = dynamic_cast<VansScriptParticleComponent*>(component))
 		lua_pushstring(L, particle->m_ParticleAssetGuid.c_str());
 	else
@@ -2736,6 +2706,11 @@ int LuaComponentAddVelocityAtPosition(lua_State* L)
 	return 1;
 }
 
+// 显式选择作者态可写访问器，避免 const 重载参与成员指针推导。
+constexpr auto DirectionalLightSourceAccessor =
+    static_cast<std::vector<VansGraphics::VansDirectionalLight>& (VansGraphics::VansLightManager::*)()>(
+        &VansGraphics::VansLightManager::GetDirectionLights);
+
 template<typename LightComponent, typename LightVectorGetter>
 bool GetLightIntensity(LightComponent* light, LightVectorGetter getter, float& out)
 {
@@ -2745,7 +2720,9 @@ bool GetLightIntensity(LightComponent* light, LightVectorGetter getter, float& o
 	const std::size_t index = static_cast<std::size_t>(light->m_LightIndex);
 	if (index >= lights.size())
 		return false;
-	out = lights[index].m_Intensity;
+	if constexpr (std::is_same_v<LightComponent, VansScriptRectLightComponent>)
+		out = lights[index].m_LuminousFluxLumens;
+	else out = lights[index].m_Intensity;
 	return true;
 }
 
@@ -2758,7 +2735,14 @@ bool SetLightIntensity(LightComponent* light, LightVectorGetter getter, float va
 	const std::size_t index = static_cast<std::size_t>(light->m_LightIndex);
 	if (index >= lights.size())
 		return false;
-	lights[index].m_Intensity = value;
+	if constexpr (std::is_same_v<LightComponent, VansScriptRectLightComponent>)
+    {
+        auto candidate=lights[index]; candidate.m_LuminousFluxLumens=value;
+        VansGraphics::VansRectLightGPU prepared{};
+        if (!VansGraphics::VansLightManager::BuildPreparedRectLight(candidate,prepared)) return false;
+        lights[index]=candidate;
+    }
+	else lights[index].m_Intensity = value;
 	return true;
 }
 
@@ -2794,7 +2778,7 @@ int LuaComponentGetIntensity(lua_State* L)
 	float value = 0.0f;
 	bool ok = false;
 	if (auto* light = dynamic_cast<VansScriptDirectionalLightComponent*>(component))
-		ok = GetLightIntensity(light, &VansGraphics::VansLightManager::GetDirectionLights, value);
+		ok = GetLightIntensity(light, DirectionalLightSourceAccessor, value);
 	else if (auto* light = dynamic_cast<VansScriptPointLightComponent*>(component))
 		ok = GetLightIntensity(light, &VansGraphics::VansLightManager::GetPointLights, value);
 	else if (auto* light = dynamic_cast<VansScriptSpotLightComponent*>(component))
@@ -2810,7 +2794,7 @@ int LuaComponentSetIntensity(lua_State* L)
 	auto* component = CheckComponent(L, 1)->component;
 	const float value = static_cast<float>(luaL_checknumber(L, 2));
 	if (auto* light = dynamic_cast<VansScriptDirectionalLightComponent*>(component))
-		SetLightIntensity(light, &VansGraphics::VansLightManager::GetDirectionLights, value);
+		SetLightIntensity(light, DirectionalLightSourceAccessor, value);
 	else if (auto* light = dynamic_cast<VansScriptPointLightComponent*>(component))
 		SetLightIntensity(light, &VansGraphics::VansLightManager::GetPointLights, value);
 	else if (auto* light = dynamic_cast<VansScriptSpotLightComponent*>(component))
@@ -2820,13 +2804,41 @@ int LuaComponentSetIntensity(lua_State* L)
 	return 0;
 }
 
+int LuaComponentGetSceneDirectScale(lua_State* L)
+{
+	auto* light = dynamic_cast<VansScriptDirectionalLightComponent*>(CheckComponent(L, 1)->component);
+	if (!light || !light->m_LightManager || light->m_LightIndex < 0)
+		return luaL_error(L, "sceneDirectScale requires a live DirectionalLight component");
+	const auto& lights = light->m_LightManager->GetDirectionLights();
+	if (static_cast<std::size_t>(light->m_LightIndex) >= lights.size())
+		return luaL_error(L, "DirectionalLight binding is unavailable");
+	lua_pushnumber(L, lights[static_cast<std::size_t>(light->m_LightIndex)].m_SceneDirectScale);
+	return 1;
+}
+
+int LuaComponentSetSceneDirectScale(lua_State* L)
+{
+	const double value = luaL_checknumber(L, 2);
+	float normalized;
+	if (!Vans::TryNormalizeSceneDirectScale(value, normalized))
+		return luaL_error(L, "sceneDirectScale must be finite within [0, 1]");
+	auto* light = dynamic_cast<VansScriptDirectionalLightComponent*>(CheckComponent(L, 1)->component);
+	if (!light || !light->m_LightManager || light->m_LightIndex < 0)
+		return luaL_error(L, "sceneDirectScale requires a live DirectionalLight component");
+	auto& lights = light->m_LightManager->GetDirectionLights();
+	if (static_cast<std::size_t>(light->m_LightIndex) >= lights.size())
+		return luaL_error(L, "DirectionalLight binding is unavailable");
+	lights[static_cast<std::size_t>(light->m_LightIndex)].m_SceneDirectScale = normalized;
+	return 0;
+}
+
 int LuaComponentGetColor(lua_State* L)
 {
 	auto* component = CheckComponent(L, 1)->component;
 	glm::vec3 value(0.0f);
 	bool ok = false;
 	if (auto* light = dynamic_cast<VansScriptDirectionalLightComponent*>(component))
-		ok = GetLightColor(light, &VansGraphics::VansLightManager::GetDirectionLights, value);
+		ok = GetLightColor(light, DirectionalLightSourceAccessor, value);
 	else if (auto* light = dynamic_cast<VansScriptPointLightComponent*>(component))
 		ok = GetLightColor(light, &VansGraphics::VansLightManager::GetPointLights, value);
 	else if (auto* light = dynamic_cast<VansScriptSpotLightComponent*>(component))
@@ -2842,7 +2854,7 @@ int LuaComponentSetColor(lua_State* L)
 	auto* component = CheckComponent(L, 1)->component;
 	const glm::vec3 value = ReadVec3(L, 2);
 	if (auto* light = dynamic_cast<VansScriptDirectionalLightComponent*>(component))
-		SetLightColor(light, &VansGraphics::VansLightManager::GetDirectionLights, value);
+		SetLightColor(light, DirectionalLightSourceAccessor, value);
 	else if (auto* light = dynamic_cast<VansScriptPointLightComponent*>(component))
 		SetLightColor(light, &VansGraphics::VansLightManager::GetPointLights, value);
 	else if (auto* light = dynamic_cast<VansScriptSpotLightComponent*>(component))
@@ -3467,6 +3479,7 @@ int LuaTimelineResume(lua_State* L)
 int LuaTimelineStop(lua_State* L)
 {
 	const char* componentGuid = luaL_checkstring(L, 1);
+	VANS_PROFILE_SCOPE("Script::TimelineStop", Vans::ProfileCategory::Script);
 	auto* scene = Scene();
 	lua_pushboolean(L, scene && scene->StopRuntimeTimeline(componentGuid));
 	return 1;
@@ -3493,46 +3506,7 @@ int KeyFromLua(lua_State* L, int index)
 {
 	if (lua_isinteger(L, index))
 		return static_cast<int>(lua_tointeger(L, index));
-
-	std::string key = luaL_checkstring(L, index);
-	std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) {
-		return static_cast<char>(std::toupper(ch));
-	});
-	if (key.size() == 1)
-	{
-		const unsigned char ch = static_cast<unsigned char>(key[0]);
-		if (std::isalpha(ch))
-			return GLFW_KEY_A + (std::toupper(ch) - 'A');
-		if (std::isdigit(ch))
-			return GLFW_KEY_0 + (ch - '0');
-	}
-	if (key == "W") return GLFW_KEY_W;
-	if (key == "A") return GLFW_KEY_A;
-	if (key == "S") return GLFW_KEY_S;
-	if (key == "D") return GLFW_KEY_D;
-	if (key == "UP") return GLFW_KEY_UP;
-	if (key == "DOWN") return GLFW_KEY_DOWN;
-	if (key == "LEFT") return GLFW_KEY_LEFT;
-	if (key == "RIGHT") return GLFW_KEY_RIGHT;
-	if (key == "ESC" || key == "ESCAPE") return GLFW_KEY_ESCAPE;
-	if (key == "ENTER" || key == "RETURN") return GLFW_KEY_ENTER;
-	if (key == "TAB") return GLFW_KEY_TAB;
-	if (key == "BACKSPACE") return GLFW_KEY_BACKSPACE;
-	if (key == "SPACE") return GLFW_KEY_SPACE;
-	if (key == "SHIFT") return GLFW_KEY_LEFT_SHIFT;
-	if (key == "LEFT_SHIFT") return GLFW_KEY_LEFT_SHIFT;
-	if (key == "RIGHT_SHIFT") return GLFW_KEY_RIGHT_SHIFT;
-	if (key == "LEFT_ALT") return GLFW_KEY_LEFT_ALT;
-	if (key == "RIGHT_ALT") return GLFW_KEY_RIGHT_ALT;
-	if (key == "CTRL" || key == "CONTROL") return GLFW_KEY_LEFT_CONTROL;
-	if (key == "LEFT_CONTROL") return GLFW_KEY_LEFT_CONTROL;
-	if (key == "RIGHT_CONTROL") return GLFW_KEY_RIGHT_CONTROL;
-	if (key == "E") return GLFW_KEY_E;
-	if (key == "Q") return GLFW_KEY_Q;
-	if (key == "M") return GLFW_KEY_M;
-	if (key == "R") return GLFW_KEY_R;
-	if (key == "F") return GLFW_KEY_F;
-	return GLFW_KEY_UNKNOWN;
+	return Vans::VansInputManager::ResolveKeyName(luaL_checkstring(L, index));
 }
 
 Vans::MouseButton MouseButtonFromLua(lua_State* L, int index)
@@ -3935,12 +3909,9 @@ int LuaInputGetUIMousePosition(lua_State* L)
 
 int LuaInputGetWindowSize(lua_State* L)
 {
-	int width = 0;
-	int height = 0;
-	if (GLFWwindow* window = Vans::VansInputManager::Get().GetWindow())
-		glfwGetWindowSize(window, &width, &height);
-	lua_pushinteger(L, width);
-	lua_pushinteger(L, height);
+	const auto size = Vans::VansInputManager::Get().GetWindowLogicalSize();
+	lua_pushinteger(L, size.width);
+	lua_pushinteger(L, size.height);
 	return 2;
 }
 
@@ -3950,14 +3921,9 @@ int LuaInputGetUIViewSize(lua_State* L)
 	double height = 0.0;
 	if (!VansRuntime::VansUISystem::Get().GetViewSize(width, height))
 	{
-		if (GLFWwindow* window = Vans::VansInputManager::Get().GetWindow())
-		{
-			int windowWidth = 0;
-			int windowHeight = 0;
-			glfwGetWindowSize(window, &windowWidth, &windowHeight);
-			width = static_cast<double>(windowWidth);
-			height = static_cast<double>(windowHeight);
-		}
+		const auto size = Vans::VansInputManager::Get().GetWindowLogicalSize();
+		width = size.width;
+		height = size.height;
 	}
 
 	lua_pushnumber(L, width);
@@ -4184,12 +4150,11 @@ void VansScriptComponent::RefreshEffectiveEnabled()
 	if (effective) OnEnable(); else OnDisable();
 }
 
-void VansScriptObject::SetActive(bool active)
+void VansScriptObject::SetActive(bool active, bool hierarchyActive)
 {
-	if (m_Active == active) return;
 	m_Active = active;
 	for (auto* comp : m_Components)
-		if (comp) comp->ApplyOwnerActive(active);
+		if (comp) comp->ApplyOwnerActive(hierarchyActive);
 }
 
 void VansScriptObject::AddComponent(VansScriptComponent* comp)
@@ -4519,19 +4484,6 @@ bool VansScriptAudioComponent::SwitchSource(const std::string& assetGuid)
 		SyncRuntimeAudioComponent(this);
 	}
 	return switched;
-}
-
-bool VansScriptVideoComponent::SwitchSource(const std::string& assetGuid)
-{
-	if (!m_VideoManager) return false;
-	auto* newVideo = m_VideoManager->GetByAssetGuid(assetGuid);
-	if (!newVideo) return false;
-	if (m_VideoTex && m_VideoTex->IsPlaying())
-		m_VideoTex->Pause();
-	m_VideoTex = newVideo;
-	m_VideoAssetGuid = assetGuid;
-	SyncRuntimeVideoComponent(this);
-	return true;
 }
 
 void VansScriptParticleComponent::Play() { Control(VansParticleControl::Play); }
@@ -5052,38 +5004,13 @@ void VansScriptContext::SetActiveProjectRoot(const std::string& projectRoot)
 		InstallLuaSearchPath();
 }
 
-void VansInstallLuaProjectSearchPath(
-	lua_State* luaState,
-	const std::filesystem::path& projectRoot)
+void VansScriptContext::InstallLuaSearchPath(bool reloadModules)
 {
-	if (!luaState || projectRoot.empty()) return;
-	lua_getglobal(luaState, "package");
-	if (!lua_istable(luaState, -1))
-	{
-		lua_pop(luaState, 1);
-		return;
-	}
-	lua_getfield(luaState, -1, "path");
-	std::string current = lua_tostring(luaState, -1) ? lua_tostring(luaState, -1) : "";
-	lua_pop(luaState, 1);
-	const std::filesystem::path root = projectRoot.lexically_normal();
-	const std::array<std::string, 4> projectPatterns{
-		(root / "Scripts" / "?.lua").generic_u8string(),
-		(root / "Scripts" / "?" / "init.lua").generic_u8string(),
-		(root / "?.lua").generic_u8string(),
-		(root / "?" / "init.lua").generic_u8string()
-	};
-	for (auto pattern = projectPatterns.rbegin(); pattern != projectPatterns.rend(); ++pattern)
-		if (current.find(*pattern) == std::string::npos)
-			current = *pattern + ";" + current;
-	lua_pushstring(luaState, current.c_str());
-	lua_setfield(luaState, -2, "path");
-	lua_pop(luaState, 1);
-}
-
-void VansScriptContext::InstallLuaSearchPath()
-{
-	VansInstallLuaProjectSearchPath(m_LuaState, m_ActiveProjectRoot);
+	const auto& project = Vans::VansProjectManager::Get();
+	const auto roots = project.IsProjectLoaded() && project.GetProjectRootPath() == m_ActiveProjectRoot
+		? &project.GetConfig().scriptSearchPaths : nullptr;
+	static const std::vector<std::string> noRoots;
+	VansInstallLuaProjectSearchPath(m_LuaState, m_ActiveProjectRoot, roots ? *roots : noRoots, reloadModules);
 }
 
 void VansScriptContext::RegisterLuaBindings()
@@ -5269,6 +5196,8 @@ void VansScriptContext::RegisterLuaBindings()
 		{ "has_runtime_body", LuaComponentHasRuntimeBody },
 		{ "get_intensity", LuaComponentGetIntensity },
 		{ "set_intensity", LuaComponentSetIntensity },
+		{ "get_scene_direct_scale", LuaComponentGetSceneDirectScale },
+		{ "set_scene_direct_scale", LuaComponentSetSceneDirectScale },
 		{ "get_color", LuaComponentGetColor },
 		{ "set_color", LuaComponentSetColor },
 		{ "get_radius", LuaComponentGetRadius },
@@ -5434,9 +5363,13 @@ void VansScriptContext::ClearTrackedModules()
 void VansScriptContext::ReloadAllLuaScripts()
 {
 	for (const auto& scheduled : m_ScheduledScripts)
+		if (scheduled.component) scheduled.component->Teardown();
+
+	RefreshActiveProjectRoot();
+	InstallLuaSearchPath(true);
+	for (const auto& scheduled : m_ScheduledScripts)
 	{
 		if (!scheduled.component) continue;
-		scheduled.component->Teardown();
 		scheduled.component->Instantiate();
 		scheduled.component->Enable();
 		if (m_Scene && !scheduled.componentGuid.empty())
@@ -5626,7 +5559,7 @@ void VansScriptContext::VansScriptPreUpdate()
 void VansScriptContext::UpdateScriptComponents(bool cameraScriptsOnly, bool skipCameraScripts)
 {
 	if (!m_Scene) return;
-	const float deltaTime = static_cast<float>(VansGraphics::VansTimer::GetLastFrameDelta());
+	const float deltaTime = static_cast<float>(VansGraphics::VansTimer::GetDeltaTime());
 	for (ScheduledScript& scheduled : m_ScheduledScripts)
 	{
 		if (cameraScriptsOnly && !scheduled.cameraScript) continue;

@@ -7,6 +7,8 @@
 
 #include <string>
 
+namespace Vans { class VansAssetObjectRepository; }
+
 namespace VansGraphics
 {
 class VansScene;
@@ -24,7 +26,7 @@ public:
         VansScene& scene,
         VkDevice& device,
         const Vans::VansPcgRecipeAsset& vegetationConfig,
-        std::string& error);
+        const Vans::VansAssetObjectRepository& repository, std::string& error);
     static bool BuildWaterNode(
         VansScene& scene,
         VansVKDevice& device,

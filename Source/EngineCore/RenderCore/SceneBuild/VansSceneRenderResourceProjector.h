@@ -25,10 +25,13 @@ public:
     };
     static ConsumerTextureChanges InspectConsumerTextures(VansScene& scene,
         const std::vector<Vans::VansSceneTextureResourceRequest>& requests);
+    static std::unordered_set<std::string> InspectConsumerMeshes(VansScene& scene,
+        const std::vector<Vans::VansSceneMeshResourceRequest>& requests);
 
     struct ConsumerCommit
     {
         std::function<bool(std::string&)> applyStructure;
+        std::unordered_set<std::string> requiredMeshGuids;
         std::unordered_set<std::string> requiredShaderGuids;
         std::unique_ptr<IVansRenderThreadTransaction> publishFixedConsumers;
         std::vector<Vans::VansSceneTextureResourceRequest> restoreStreams;

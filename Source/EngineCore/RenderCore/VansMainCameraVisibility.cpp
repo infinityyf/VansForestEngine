@@ -18,14 +18,7 @@ bool VansGraphics::TryGetStaticNodeWorldBounds(VansRenderNode* node, VansRenderB
 	if (!node->HasWorldBounds())
 		return false;
 	bounds = node->GetWorldBounds();
-	return bounds.IsValid();
-}
-
-bool VansGraphics::IsNodeVisibleInFrustum(VansRenderNode* node, const glm::mat4& worldToClip)
-{
-	VansRenderBounds bounds;
-	return !TryGetStaticNodeWorldBounds(node, bounds) ||
-		RenderBoundsIntersectsClipFrustum(bounds, worldToClip);
+	return true;
 }
 
 void VansGraphics::VansScene::SetMainCameraHiZCullSettings(

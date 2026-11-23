@@ -1,4 +1,5 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #define SSGI_PARTITIONED 1
+#define SSGI_HEMISPHERE_MOMENTS 1
 #include "SSGIDirectionalReconstructMain.glsl"

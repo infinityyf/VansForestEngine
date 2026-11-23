@@ -9,32 +9,33 @@ namespace VansGraphics
 {
     // -----------------------------------------------------------------------
     // Script browser window - lists all .lua files found under the current
-    // project's Scripts/ directory and allows selecting / editing them.
+    // configured project script roots and allows selecting and editing them.
     // -----------------------------------------------------------------------
     class VansScriptorWindow : public VansBaseWindowComponent
     {
     public:
-        VansScriptorWindow();
         void ShowWindow(Vans::EditorAPI::IEngineEditorAPI&) override;
-
-        // The currently selected .lua file (absolute path)
-        static std::filesystem::path m_SelectedScript;
+        bool HasUnsavedChanges() const { return m_Dirty; }
+        bool SavePendingChanges(Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI);
 
     private:
         void DrawScriptorContents(Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI);
         void RefreshFileList();
-        void LoadSelectedFile();
-        void SaveCurrentFile(Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI);
+        bool LoadFile(const std::filesystem::path& path);
+        bool SaveCurrentFile(Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI);
 
         std::vector<std::filesystem::path> m_LuaFiles;
+        std::vector<std::string> m_ScriptRoots;
+        std::filesystem::path m_PendingScript;
         bool m_NeedsRefresh = true;
         std::string m_ProjectRootPath;
 
         // ---- Editor buffer ----
-        static constexpr size_t EDIT_BUF_SIZE = 1024 * 256; // 256 KB max
         std::string m_EditBuffer;          // in-memory editor content
         std::filesystem::path m_LoadedPath; // path that m_EditBuffer corresponds to
         bool m_Dirty = false;              // unsaved changes?
+        std::string m_StatusMessage;
+        bool m_StatusIsError = false;
 
         // ---- Font scale for the text editor ----
         float m_EditorFontScale = 1.0f;

@@ -1,12 +1,19 @@
 #pragma once
 #include "VansBaseWindowComponent.h"
+#include <string>
+#include <vector>
+
+namespace Vans::EditorAPI { class IRenderEditorAPI; struct RenderTexturePreview; }
 namespace VansGraphics
 {
-	class VansGBufferWindow : public VansBaseWindowComponent
-	{
-	public:
+    void DrawDiagnosticTextureGrid(const char* id,
+        const std::vector<Vans::EditorAPI::RenderTexturePreview>& previews,
+        std::string* selectedKey = nullptr);
 
-	private:
-		void ShowWindow(Vans::EditorAPI::IEngineEditorAPI&) override;
-	};
+    class VansGBufferWindow : public VansBaseWindowComponent
+    {
+    public:
+        void ShowWindow(Vans::EditorAPI::IEngineEditorAPI&) override;
+        void ShowWindow(Vans::EditorAPI::IRenderEditorAPI&);
+    };
 }

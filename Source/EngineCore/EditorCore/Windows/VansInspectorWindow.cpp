@@ -7,6 +7,7 @@
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
 #include "../../AuthoringCore/VansAssetDocumentRegistry.h"
 #include "../VansEditorAssetSaveService.h"
+#include "../VansAssetDocumentTypeRegistry.h"
 #include "../VansEditorMaterialSchemaService.h"
 #include "../../AuthoringCore/VansEditorObjectReference.h"
 #include "../VansEditorPropertyDescriptorRegistry.h"
@@ -23,13 +24,18 @@
 #include "../VansSceneEditService.h"
 #include "../VansSceneObjectReferenceResolver.h"
 #include "../../EngineAPILayer/Public/IAudioPreviewSession.h"
+#include "../../AudioCore/VansAudioBusSnapshotAsset.h"
+#include "../../AudioCore/VansAudioDuckingRulesAsset.h"
+#include "../../AudioCore/VansAudioReverbPresetAsset.h"
 #include "../../AssetCore/VansAssetGuid.h"
 #include "../../AssetCore/VansAssetDatabase.h"
+#include "../../AssetCore/VansRenderPassAsset.h"
 #include "../../AssetCore/VansTextureResidentMip.h"
 #include "../../MaterialCore/VansClothMaterialParameters.h"
 #include "../../AssetCore/VansMaterialAuthoringAsset.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../../AssetCore/Serialization/VansSerializedObjectReference.h"
+#include "../../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../../GameplayActionSchema/VansGameplayAssetSchema.h"
 #include "../../GameplayActionSchema/VansGameplayActionHostAuthoring.h"
 #include "../../SceneCore/VansSceneDocument.h"
@@ -40,6 +46,9 @@
 #include "../../Util/VansLog.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
+#include "misc/cpp/imgui_stdlib.h"
+#include <nlohmann/json.hpp>
 #include <stb_image.h>
 #include "../../IOCore/VansReadFile.h"
 #define GLM_ENABLE_EXPERIMENTAL
@@ -60,7 +69,9 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -82,18 +93,193 @@ std::string EscapePointerToken(const std::string& token)
     return result;
 }
 
-const std::vector<const char*>* EnumOptions(const std::string& key)
+const char* TransformFieldCaption(const std::string& field)
 {
+    if (field == "position") return u8"位置 (Position)";
+    if (field == "rotation") return u8"旋转 (Rotation)";
+    if (field == "scale") return u8"缩放 (Scale)";
+    return nullptr;
+}
+
+bool MatchesPropertyLabel(const std::string& label, std::string_view query)
+{
+    if (query.empty())
+        return true;
+    if (label.empty())
+        return false;
+    if (Lower(label).find(query) != std::string::npos ||
+        Lower(FriendlyLabel(label)).find(query) != std::string::npos)
+        return true;
+    const char* caption = TransformFieldCaption(label);
+    return caption && Lower(caption).find(query) != std::string::npos;
+}
+
+std::string CollectionEntryLabel(const std::string& collection,
+    const Vans::VansSerializedValue& value, std::size_t index)
+{
+    const char* field = "module";
+    if (collection == "emitters" || collection == "sockets" || collection == "virtualBones")
+        field = "name";
+    else if (collection == "chains" || collection == "goals" || collection == "contacts" ||
+        collection == "rotationDistributions" || collection == "limbMappings")
+        field = "id";
+    else if (collection == "jointLimits" || collection == "controlBones")
+        field = "bone";
+    else if (collection == "boneMappings")
+        field = "targetBone";
+    else if (collection == "bodies")
+        field = "bone_name";
+    else if (collection == "joints")
+        field = "child_bone_name";
+    else if (collection == "buses")
+        field = "bus";
+    else if (collection == "rules")
+    {
+        const auto trigger = Vans::ReadSerializedStringField(value, "triggerBus");
+        const auto target = Vans::ReadSerializedStringField(value, "targetBus");
+        if (!trigger.empty() && !target.empty())
+            return trigger + " > " + target;
+    }
+    if (collection == "disabled_collision_pairs" && value.arrayItems.size() == 2 &&
+        value.arrayItems[0].kind == Vans::VansSerializedValue::Kind::String &&
+        value.arrayItems[1].kind == Vans::VansSerializedValue::Kind::String)
+        return value.arrayItems[0].stringValue + " / " + value.arrayItems[1].stringValue;
+    const std::string name = Vans::ReadSerializedStringField(value, field);
+    return name.empty() ? "Element " + std::to_string(index) : name;
+}
+
+std::string_view AudioDocumentType(Vans::VansAssetType type)
+{
+    switch (type)
+    {
+    case Vans::VansAssetType::AudioBusSnapshot: return "AudioBusSnapshot";
+    case Vans::VansAssetType::AudioDuckingRules: return "AudioDuckingRules";
+    case Vans::VansAssetType::AudioReverbPreset: return "AudioReverbPreset";
+    default: return {};
+    }
+}
+
+bool IsAudioMixAsset(std::string_view type)
+{
+    return type == "AudioBusSnapshot" || type == "AudioDuckingRules";
+}
+
+constexpr std::array<const char*, 3> AudioSnapshotOverrideFields{
+    "muted", "soloed", "lowpassHighFrequencyGain"
+};
+
+bool MatchesAudioSnapshotOverride(std::string_view query)
+{
+    return std::any_of(AudioSnapshotOverrideFields.begin(), AudioSnapshotOverrideFields.end(),
+        [query](const char* field) { return MatchesPropertyLabel(field, query); });
+}
+
+bool MatchesSerializedProperty(const std::string& label,
+    const Vans::VansSerializedValue& value, std::string_view query, bool audioSnapshot = false)
+{
+    if (MatchesPropertyLabel(label, query))
+        return true;
+
+    using Kind = Vans::VansSerializedValue::Kind;
+    if (value.kind == Kind::Object && !Vans::FindObjectField(value, "domain"))
+    {
+        return std::any_of(value.objectFields.begin(), value.objectFields.end(),
+            [query, audioSnapshot](const auto& field)
+            {
+                return MatchesSerializedProperty(field.first, field.second, query, audioSnapshot);
+            });
+    }
+    if (value.kind == Kind::Array)
+    {
+        if (audioSnapshot && label == "buses" && !value.arrayItems.empty() && MatchesAudioSnapshotOverride(query))
+            return true;
+        // Numeric data has no field names. A property array is traversed only
+        // through object/array entries, using their displayed labels.
+        for (std::size_t index = 0; index < value.arrayItems.size(); ++index)
+        {
+            const auto& entry = value.arrayItems[index];
+            if ((entry.kind == Kind::Object || entry.kind == Kind::Array) &&
+                MatchesSerializedProperty(CollectionEntryLabel(label, entry, index), entry, query, audioSnapshot))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool DrawPropertyFilter(const char* id, std::string& search, ImGuiStorage& filteredStorage)
+{
+    ImGui::SetNextItemWidth(-1.0f);
+    const bool changed = ImGui::InputTextWithHint(id, u8"筛选属性…", &search,
+        ImGuiInputTextFlags_EscapeClearsAll);
+    if (changed)
+        filteredStorage.Clear();
+    return changed;
+}
+
+const std::vector<const char*> AudioBusNames{"SFX", "Music", "UI", "Ambient", "Voice", "Master"};
+
+bool DrawAudioBusName(std::string& name)
+{
+    const auto& style = ImGui::GetStyle();
+    ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() - style.ItemInnerSpacing.x);
+    bool edited = ImGui::InputText("##value", &name);
+    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+    if (ImGui::BeginCombo("##busChoices", nullptr, ImGuiComboFlags_NoPreview | ImGuiComboFlags_PopupAlignLeft))
+    {
+        for (const char* bus : AudioBusNames)
+        {
+            if (ImGui::Selectable(bus, name == bus) && name != bus)
+            {
+                name = bus;
+                edited = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    return edited;
+}
+
+using RenderPassValue = Vans::VansSerializedValue;
+
+const std::vector<const char*>* RenderPassEnumOptions(
+    const std::string& field, const std::string& parent)
+{
+    static const std::vector<const char*> source{"scene", "projectInstances"};
+    static const std::vector<const char*> history{"none", "previousFrame"};
+    static const std::vector<const char*> size{"absolute", "renderResolution"};
+    static const std::vector<const char*> colorFormat{
+        "r8_unorm", "rgba8_unorm", "rgba16_sfloat", "rgba32_sfloat"};
+    static const std::vector<const char*> lifetime{"frameLocal", "persistent"};
+    static const std::vector<const char*> load{"clear", "load", "copyPrevious"};
+    static const std::vector<const char*> bufferRole{"uniformInput", "storageInput"};
+    if (parent.empty() && field == "history") return &history;
+    if (parent == "source" && field == "kind") return &source;
+    if (parent == "sharedSize" && field == "mode") return &size;
+    if (parent == "color" && field == "format") return &colorFormat;
+    if (parent == "color" || parent == "depth")
+    {
+        if (field == "lifetime") return &lifetime;
+        if (field == "load") return &load;
+    }
+    if (field == "role") return &bufferRole;
+    return nullptr;
+}
+
+const std::vector<const char*>* EnumOptions(const std::string& key,
+    const std::string& authoringType, const std::string& parentKey)
+{
+    if (authoringType == "RenderPass")
+        return RenderPassEnumOptions(key, parentKey);
     static const std::vector<const char*> bodyType{ "static", "dynamic", "kinematic" };
     static const std::vector<const char*> colliderType{ "box", "sphere", "capsule", "mesh", "convex" };
     static const std::vector<const char*> renderType{ "opaque", "transparent", "decal" };
     static const std::vector<const char*> rayTracingMode{ "auto", "enabled", "disabled" };
     static const std::vector<const char*> materialType{
-        "pbr", "pbr_emissive", "coat", "transparent", "pbr_transmission", "skin", "cloth", "hair", "subsurface", "grass", "emissive", "decal" };
+        "pbr", "pbr_emissive", "coat", "transparent", "pbr_transmission", "skin", "cloth", "hair",
+        "subsurface", "grass", "emissive", "decal", "tree", "customShader", "post_process", "deferred" };
     static const std::vector<const char*> colorSpace{ "sRGB", "linear" };
     static const std::vector<const char*> playMode{ "static", "streaming" };
     static const std::vector<const char*> attenuationMode{ "linear", "inverse", "exponential" };
-    static const std::vector<const char*> audioBus{ "SFX", "Music", "UI", "Ambient", "Voice", "Master" };
     static const std::vector<const char*> audioControlKind{
         "AudioReverbPreset", "AudioBusSnapshot", "AudioDuckingRules"
     };
@@ -111,6 +297,11 @@ const std::vector<const char*>* EnumOptions(const std::string& key)
 	static const std::vector<const char*> actionGrantPersistence{
 		"Transient", "OwnerLifetime", "Persistent"
 	};
+    static const std::vector<const char*> uiInputModes{"PassThrough", "ConsumeIfHit", "Exclusive", "Modal"};
+    if (authoringType == "UIScreen" && parentKey == "inputPolicy" &&
+        (key == "mouse" || key == "keyboard" || key == "gamepad" || key == "touch"))
+        return &uiInputModes;
+
     const std::string field = Lower(key);
     if (field == "bodytype") return &bodyType;
     if (field == "collidertype") return &colliderType;
@@ -121,7 +312,7 @@ const std::vector<const char*>* EnumOptions(const std::string& key)
     if (field == "playmode") return &playMode;
     if (field == "attenuationmode") return &attenuationMode;
     if (field == "bus" || field == "triggerbus" || field == "targetbus")
-        return &audioBus;
+        return &AudioBusNames;
     if (field == "assetkind") return &audioControlKind;
     if (field == "preset") return &reverbPreset;
     if (field == "occlusionmaterial") return &audioOcclusionMaterial;
@@ -195,6 +386,46 @@ std::optional<Vans::VansSerializedValue> DefaultSerializedArrayElement(
     const Vans::EditorAPI::ParticleAuthoringSchemaSnapshot& particleSchema)
 {
     using Value = Vans::VansSerializedValue;
+    if (componentType == "UIScreen" || componentType == "UIComponent")
+    {
+        const bool screen = componentType == "UIScreen";
+        const auto empty = Value::String({});
+        if (pointer == "/asset/events")
+        {
+            auto event = Value::Object({{"source", empty}, {"action", empty}, {"params", Value::Object({})}});
+            Vans::SetSerializedObjectField(event, screen ? "event" : "name", Value::String("Click"));
+            if (!screen)
+                Vans::SetSerializedObjectField(event, "actionParam", empty);
+            return event;
+        }
+        if (pointer == "/asset/states")
+            return screen ? Value::Object({{"name", empty}, {"default", empty}, {"values", Value::Array({})}})
+                : Value::Object({{"name", empty}, {"default", Value::Bool(false)}});
+        if (!screen && pointer == "/asset/publicProperties")
+            return Value::Object({{"name", empty}, {"type", Value::String("String")},
+                {"binding", empty}, {"default", Value::String({})}});
+        if (screen && pointer == "/asset/dependencies")
+            return empty;
+        if (screen && label == "values" && pointer.rfind("/asset/states/", 0) == 0)
+            return empty;
+    }
+    if (componentType == "RetargetProfile")
+    {
+        const auto empty = Value::String({});
+        if (pointer == "/asset/limbMappings")
+            return Value::Object({
+                {"id", empty},
+                {"sourceBones", Value::Array({empty, empty, empty})},
+                {"targetChain", empty}, {"positionWeight", Value::Float(1.0)}
+            });
+        if (pointer == "/asset/boneMappings")
+            return Value::Object({
+                {"sourceBone", empty}, {"targetBone", empty}, {"rotationReferenceBone", empty},
+                {"rotationBlend", Value::Float(1.0)}, {"copyTranslationDelta", Value::Bool(false)}
+            });
+        if (pointer == "/asset/controlBones")
+            return Value::Object({{"bone", empty}, {"referenceBone", empty}});
+    }
     const std::string field = Lower(label);
     const std::string path = Lower(pointer);
     if (path.find("/asset/") != std::string::npos)
@@ -215,25 +446,82 @@ std::optional<Vans::VansSerializedValue> DefaultSerializedArrayElement(
         if (field == "capsules") return Value::Object({{"sphereA",Value::String("")},{"sphereB",Value::String("")}});
         if (field != "weldgroups" && path.find("/weldgroups/") != std::string::npos) return Value::Int(0);
     }
-    if (field == "rules" || path.find("/rules") != std::string::npos)
-    {
-        return Value::Object({
-            { "triggerBus", Value::String("Voice") },
-            { "targetBus", Value::String("Music") },
-            { "targetGain", Value::Float(0.35) },
-            { "attackSeconds", Value::Float(0.08) },
-            { "releaseSeconds", Value::Float(0.35) },
-            { "enabled", Value::Bool(true) }
-        });
-    }
-    if (field == "buses" || path.find("/buses") != std::string::npos)
-    {
-        return Value::Object({
-            { "bus", Value::String("Music") },
-            { "gain", Value::Float(1.0) }
-        });
-    }
+    if (componentType == "AudioDuckingRules" && pointer == "/asset/rules")
+        return VansEngine::VansAudioMixValueCodec::EncodeDuckingRule({});
+    if (componentType == "AudioBusSnapshot" && pointer == "/asset/buses")
+        return Value::Object({{"bus", Value::String({})},
+            {"gain", Value::Float(VansEngine::AudioBusSnapshotEntry{}.gain)}});
     return std::nullopt;
+}
+
+std::string_view ProfileComponentType(Vans::VansAssetType assetType)
+{
+    switch (assetType)
+    {
+    case Vans::VansAssetType::RetargetProfile: return "RetargetProfile";
+    case Vans::VansAssetType::RagdollProfile: return "RagdollProfile";
+    case Vans::VansAssetType::SkinProfile: return "SkinProfile";
+    default: return {};
+    }
+}
+
+const std::vector<const char*>* ProfileEnumOptions(
+    const std::string& componentType, const std::string& parent, const std::string& field)
+{
+    if (componentType == "RetargetProfile")
+    {
+        static const std::vector<const char*> rootAlignment{"none", "feetToOwner"};
+        static const std::vector<const char*> modelAlignment{"none", "sourceBindPose", "targetBindPose"};
+        if (field == "rootAlignment") return &rootAlignment;
+        if (field == "targetModelSpaceAlignment") return &modelAlignment;
+    }
+    if (componentType == "RagdollProfile")
+    {
+        static const std::vector<const char*> jointMotion{"locked", "limited", "free"};
+        static const std::vector<const char*> driveMode{"slerp", "swing_twist"};
+        if (parent == "linear_motion" || field == "swing_y_motion" || field == "swing_z_motion" ||
+            field == "twist_motion") return &jointMotion;
+        if (field == "angular_drive_mode") return &driveMode;
+    }
+    return nullptr;
+}
+
+bool DrawRetargetTranslationScale(Vans::VansSerializedValue& value, bool readOnly)
+{
+    using Value = Vans::VansSerializedValue;
+    const auto current = Vans::ReadSerializedStringField(value, "mode");
+    bool changed = false;
+    BeginProperty("Mode");
+    if (readOnly)
+        ImGui::TextDisabled("%s", current.c_str());
+    else if (ImGui::BeginCombo("##ScaleMode", current.c_str()))
+    {
+        for (const char* mode : {"autoPelvis", "compatibleSkeleton", "explicit"})
+        {
+            if (ImGui::Selectable(mode, current == mode) && current != mode)
+            {
+                value = Value::Object({{"mode", Value::String(mode)}});
+                if (std::string_view(mode) == "explicit")
+                    Vans::SetSerializedObjectField(value, "value", Value::Float(1.0));
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (Vans::ReadSerializedStringField(value, "mode") == "explicit")
+    {
+        auto* number = Vans::FindObjectField(value, "value");
+        double scale = number ? Vans::ReadSerializedNumber(*number) : 1.0;
+        BeginProperty("Scale");
+        if (readOnly)
+            ImGui::TextDisabled("%.4g", scale);
+        else if (ImGui::InputDouble("##Scale", &scale, 0.0, 0.0, "%.7g"))
+        {
+            Vans::SetSerializedObjectField(value, "value", Value::Float(scale));
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 const Vans::EditorAPI::NavigationAuthoringField* NavigationField(
@@ -262,6 +550,153 @@ bool EnsureSerializedField(
     return true;
 }
 
+RenderPassValue DefaultRenderPassSize(const std::string& mode)
+{
+    using Value = RenderPassValue;
+    if (mode == "renderResolution")
+        return Value::Object({{"mode", Value::String(mode)}, {"scale", Value::Float(1)}});
+    return Value::Object({{"mode", Value::String("absolute")},
+        {"width", Value::Int(1024)}, {"height", Value::Int(1024)}});
+}
+
+RenderPassValue DefaultRenderPassTarget(bool depth, std::string name, const RenderPassValue& size)
+{
+    using Value = RenderPassValue;
+    return Value::Object({{"name", Value::String(std::move(name))},
+        {"format", Value::String(depth ? "d32_sfloat" : "rgba8_unorm")},
+        {"size", size}, {"usage", Value::Array({Value::String(depth ? "depthAttachment" : "colorAttachment")})},
+        {"lifetime", Value::String("frameLocal")}, {"load", Value::String("clear")},
+        {"store", Value::String("store")},
+        {"initialClear", Value::Array({Value::Float(depth ? 1.0 : 0.0),
+            Value::Float(0), Value::Float(0), Value::Float(0)})}});
+}
+
+std::string NextRenderPassName(const RenderPassValue& items, const std::string& prefix)
+{
+    for (std::size_t number = 1;; ++number)
+    {
+        const auto name = prefix + std::to_string(number);
+        if (std::none_of(items.arrayItems.begin(), items.arrayItems.end(), [&](const auto& entry)
+            { return Vans::ReadSerializedStringField(entry, "name") == name; }))
+            return name;
+    }
+}
+
+RenderPassValue DefaultRenderPassBuffer(std::string name, bool instances, std::int64_t binding)
+{
+    using Value = RenderPassValue;
+    return Value::Object({{"name", Value::String(std::move(name))},
+        {"role", Value::String(instances ? "instanceInput" : "uniformInput")},
+        {"layout", Value::String(instances ? "projectDrawInstance" : "custom")},
+        {"binding", Value::Int(binding)}, {"stride", Value::Int(instances ? 96 : 16)},
+        {"maxElements", Value::Int(instances ? 256 : 1)},
+        {"update", Value::String("perFrame")}, {"lifetime", Value::String("frameLocal")}});
+}
+
+std::int64_t NextRenderPassBinding(const RenderPassValue& root)
+{
+    std::array<bool, Vans::VansProjectRenderPassDescriptorBindingLimit + 1> occupied{};
+    occupied[0] = true;
+    for (const char* collection : {"buffers", "textures"})
+        if (const auto* array = Vans::FindObjectField(root, collection))
+            for (const auto& entry : array->arrayItems)
+            {
+                const auto* binding = Vans::FindObjectField(entry, "binding");
+                const auto index = binding ? binding->intValue : 1;
+                if (index > 0 && index < static_cast<std::int64_t>(occupied.size()))
+                    occupied[static_cast<std::size_t>(index)] = true;
+            }
+    return std::find(occupied.begin(), occupied.end(), false) - occupied.begin();
+}
+
+void AddRenderPassDisplayFields(RenderPassValue& root)
+{
+    using Value = RenderPassValue;
+    const Vans::VansRenderPassAsset defaults;
+    EnsureSerializedField(root, "enabled", Value::Bool(defaults.enabled));
+    EnsureSerializedField(root, "history", Value::String("none"));
+    EnsureSerializedField(root, "cameraWorldRect", Value::String({}));
+    EnsureSerializedField(root, "buffers", Value::Array({}));
+    EnsureSerializedField(root, "textures", Value::Array({}));
+    EnsureSerializedField(root, "parameters", Value::Object({}));
+    EnsureSerializedField(root, "budgetBytes", Value::Int(defaults.budgetBytes));
+    EnsureSerializedField(root, "maxDraws", Value::Int(defaults.maxDraws));
+    EnsureSerializedField(root, "filter", Value::Object({}));
+    auto& filter = *Vans::FindObjectField(root, "filter");
+    EnsureSerializedField(filter, "renderableKinds", Value::Array({Value::String("mesh")}));
+    EnsureSerializedField(filter, "layers", Value::Array({}));
+    EnsureSerializedField(filter, "cameraVisibleOnly", Value::Bool(defaults.cameraVisibleOnly));
+
+    if (auto* targets = Vans::FindObjectField(root, "targets"))
+        EnsureSerializedField(*targets, "color", Value::Array({}));
+    if (auto* buffers = Vans::FindObjectField(root, "buffers"))
+        for (auto& buffer : buffers->arrayItems)
+        {
+            EnsureSerializedField(buffer, "binding", Value::Int(1));
+            if (Vans::ReadSerializedStringField(buffer, "role") == "instanceInput")
+                EnsureSerializedField(buffer, "stride", Value::Int(96));
+        }
+}
+
+void ApplyRenderPassSourceEdit(RenderPassValue& root, RenderPassValue& source)
+{
+    using Value = RenderPassValue;
+    if (Vans::ReadSerializedStringField(source, "kind") == "scene")
+    {
+        source = Value::Object({{"kind", Value::String("scene")}});
+        if (auto* buffers = Vans::FindObjectField(root, "buffers"))
+        {
+            auto& entries = buffers->arrayItems;
+            const auto first = std::remove_if(entries.begin(), entries.end(), [](const auto& entry) {
+                return Vans::ReadSerializedStringField(entry, "role") == "instanceInput";
+            });
+            entries.erase(first, entries.end());
+        }
+        return;
+    }
+
+    const auto binding = NextRenderPassBinding(root);
+    EnsureSerializedField(root, "buffers", Value::Array({}));
+    auto& buffers = *Vans::FindObjectField(root, "buffers");
+    EnsureSerializedField(source, "stream", Value::String(NextRenderPassName(buffers, "instances")));
+    EnsureSerializedField(source, "mesh", Value::Object({}));
+    EnsureSerializedField(source, "overflow", Value::String("rejectNew"));
+    const auto stream = Vans::ReadSerializedStringField(source, "stream");
+    const auto input = std::find_if(buffers.arrayItems.begin(), buffers.arrayItems.end(), [](const auto& entry) {
+        return Vans::ReadSerializedStringField(entry, "role") == "instanceInput";
+    });
+    if (input == buffers.arrayItems.end())
+        buffers.arrayItems.push_back(DefaultRenderPassBuffer(stream, true, binding));
+    else
+        Vans::SetSerializedObjectField(*input, "name", Value::String(stream));
+}
+
+bool DrawRenderPassUsage(RenderPassValue& usage, const std::string& attachment, bool readOnly)
+{
+    bool changed = false;
+    ImGui::TextUnformatted("Usage");
+    ImGui::BeginDisabled(true);
+    bool required = true;
+    ImGui::Checkbox(attachment.c_str(), &required);
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(readOnly);
+    for (const char* flag : {"sampled", "transferSrc", "transferDst"})
+    {
+        const auto entry = std::find_if(usage.arrayItems.begin(), usage.arrayItems.end(),
+            [&](const auto& item) { return item.stringValue == flag; });
+        bool enabled = entry != usage.arrayItems.end();
+        if (!ImGui::Checkbox(flag, &enabled))
+            continue;
+        if (enabled)
+            usage.arrayItems.push_back(RenderPassValue::String(flag));
+        else
+            usage.arrayItems.erase(entry);
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    return changed;
+}
+
 void MergeSerializedDefaults(Vans::VansSerializedValue& target, const Vans::VansSerializedValue& defaults)
 {
     using Value = Vans::VansSerializedValue;
@@ -271,6 +706,93 @@ void MergeSerializedDefaults(Vans::VansSerializedValue& target, const Vans::Vans
         if (auto* field = Vans::FindObjectField(target, name)) MergeSerializedDefaults(*field, fallback);
         else Vans::SetSerializedObjectField(target, name, fallback);
     }
+}
+
+void MergeAudioMixAuthoringDefaults(Vans::VansSerializedValue& root, std::string_view type)
+{
+    using Value = Vans::VansSerializedValue;
+    if (type == "AudioBusSnapshot")
+    {
+        EnsureSerializedField(root, "displayName", Value::String(Vans::VansAudioBusSnapshotAsset{}.displayName));
+        EnsureSerializedField(root, "fadeSeconds", Value::Float(VansEngine::AudioBusSnapshot{}.fadeSeconds));
+        EnsureSerializedField(root, "buses", Value::Array({}));
+        for (auto& bus : Vans::FindObjectField(root, "buses")->arrayItems)
+        {
+            if (bus.kind != Value::Kind::Object)
+                continue;
+            EnsureSerializedField(bus, "bus", Value::String({}));
+            EnsureSerializedField(bus, "gain", Value::Float(VansEngine::AudioBusSnapshotEntry{}.gain));
+        }
+    }
+    else if (type == "AudioDuckingRules")
+    {
+        EnsureSerializedField(root, "displayName", Value::String(Vans::VansAudioDuckingRulesAsset{}.displayName));
+        EnsureSerializedField(root, "rules", Value::Array({}));
+        auto defaults = VansEngine::VansAudioMixValueCodec::EncodeDuckingRule({});
+        Vans::SetSerializedObjectField(defaults, "triggerBus", Value::String({}));
+        Vans::SetSerializedObjectField(defaults, "targetBus", Value::String({}));
+        for (auto& rule : Vans::FindObjectField(root, "rules")->arrayItems)
+            MergeSerializedDefaults(rule, defaults);
+    }
+}
+
+bool DrawAudioSnapshotOverrides(Vans::VansSerializedValue& entry, bool readOnly, std::string_view query)
+{
+    using Value = Vans::VansSerializedValue;
+    bool changed = false;
+    for (const char* key : AudioSnapshotOverrideFields)
+    {
+        if (!MatchesPropertyLabel(key, query))
+            continue;
+        const auto* field = Vans::FindObjectField(entry, key);
+        const bool lowpass = std::string_view(key) == "lowpassHighFrequencyGain";
+        const bool valid = field && (lowpass
+            ? (field->kind == Value::Kind::Int || field->kind == Value::Kind::Float)
+            : field->kind == Value::Kind::Bool);
+        const char* label = lowpass ? "Lowpass High Frequency Gain" : key[0] == 'm' ? "Muted" : "Soloed";
+        ImGui::PushID(key);
+        BeginProperty(label);
+        ImGui::BeginDisabled(readOnly);
+        if (lowpass)
+        {
+            bool overrideGain = field != nullptr;
+            if (ImGui::Checkbox("Override", &overrideGain))
+            {
+                if (overrideGain)
+                    Vans::SetSerializedObjectField(entry, key, Value::Float(1.0));
+                else
+                    Vans::EraseSerializedObjectField(entry, key);
+                changed = true;
+            }
+            else if (overrideGain)
+            {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(-1.0f);
+                float gain = valid ? static_cast<float>(Vans::ReadSerializedNumber(*field)) : 1.0f;
+                if (ImGui::DragFloat("##gain", &gain, 0.01f, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
+                {
+                    Vans::SetSerializedObjectField(entry, key, Value::Float(gain));
+                    changed = true;
+                }
+            }
+        }
+        else
+        {
+            const char* options[]{"Inherit", "Off", "On"};
+            int selection = !field ? 0 : valid ? (field->boolValue ? 2 : 1) : -1;
+            if (ImGui::Combo("##value", &selection, options, IM_ARRAYSIZE(options)))
+            {
+                if (selection == 0)
+                    Vans::EraseSerializedObjectField(entry, key);
+                else
+                    Vans::SetSerializedObjectField(entry, key, Value::Bool(selection == 2));
+                changed = true;
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    }
+    return changed;
 }
 
 void MergeParticleAuthoringSchema(Vans::VansSerializedValue& root,
@@ -353,23 +875,21 @@ bool DrawParticleModuleAddMenu(Vans::VansSerializedValue& stack,
     return changed;
 }
 
-bool NormalizeAudioImportSettings(Vans::VansSerializedValue& settings)
+void FillAudioImportDefaults(Vans::VansSerializedValue& settings)
 {
     using Value = Vans::VansSerializedValue;
-    bool changed = false;
-    changed |= EnsureSerializedField(settings, "playMode", Value::String("static"));
-    changed |= EnsureSerializedField(settings, "loop", Value::Bool(false));
-    changed |= EnsureSerializedField(settings, "autoPlay", Value::Bool(false));
-    changed |= EnsureSerializedField(settings, "volume", Value::Float(1.0));
-    changed |= EnsureSerializedField(settings, "pitch", Value::Float(1.0));
-    changed |= EnsureSerializedField(settings, "spatial", Value::Bool(false));
-    changed |= EnsureSerializedField(settings, "referenceDistance", Value::Float(1.0));
-    changed |= EnsureSerializedField(settings, "maxDistance", Value::Float(100.0));
-    changed |= EnsureSerializedField(settings, "rolloff", Value::Float(1.0));
-    changed |= EnsureSerializedField(settings, "attenuationMode", Value::String("linear"));
-    changed |= EnsureSerializedField(settings, "reverbSend", Value::Float(0.0));
-    changed |= EnsureSerializedField(settings, "bus", Value::String("SFX"));
-    return changed;
+    EnsureSerializedField(settings, "playMode", Value::String("static"));
+    EnsureSerializedField(settings, "loop", Value::Bool(false));
+    EnsureSerializedField(settings, "autoPlay", Value::Bool(false));
+    EnsureSerializedField(settings, "volume", Value::Float(1.0));
+    EnsureSerializedField(settings, "pitch", Value::Float(1.0));
+    EnsureSerializedField(settings, "spatial", Value::Bool(false));
+    EnsureSerializedField(settings, "referenceDistance", Value::Float(1.0));
+    EnsureSerializedField(settings, "maxDistance", Value::Float(100.0));
+    EnsureSerializedField(settings, "rolloff", Value::Float(1.0));
+    EnsureSerializedField(settings, "attenuationMode", Value::String("linear"));
+    EnsureSerializedField(settings, "reverbSend", Value::Float(0.0));
+    EnsureSerializedField(settings, "bus", Value::String("SFX"));
 }
 
 Vans::EditorAPI::AudioPreviewSettings BuildAudioPreviewSettings(const Vans::VansSerializedValue* settings)
@@ -421,6 +941,7 @@ std::filesystem::path NormalizePreviewPath(std::filesystem::path path)
 bool MergeLuaScriptFieldDefaults(
     Vans::VansSerializedValue& data,
     Vans::EditorAPI::IAssetAuthoringEditorAPI& assetAuthoringAPI,
+    const std::vector<std::string>& scriptRoots,
     std::vector<Vans::LuaScriptFieldDescriptor>* descriptors)
 {
     if (data.kind != Vans::VansSerializedValue::Kind::Object)
@@ -449,6 +970,13 @@ bool MergeLuaScriptFieldDefaults(
     static std::unordered_map<std::string, LuaFieldSchemaCacheEntry> fieldDefaultsCache;
     static std::unordered_map<std::string, std::chrono::steady_clock::time_point>
         fieldDefaultsRetryAfter;
+    static std::vector<std::string> cachedScriptRoots;
+    if (cachedScriptRoots != scriptRoots)
+    {
+        cachedScriptRoots = scriptRoots;
+        fieldDefaultsCache.clear();
+        fieldDefaultsRetryAfter.clear();
+    }
     const Vans::EditorAPI::ProjectBrowserRootSnapshot projectRoot =
 		assetAuthoringAPI.GetProjectBrowserRoot();
     std::filesystem::path absoluteScriptPath(scriptPath);
@@ -476,7 +1004,7 @@ bool MergeLuaScriptFieldDefaults(
         }
         const Vans::LuaScriptFieldDefaultsResult result =
             Vans::VansLuaScriptInspectorService::BuildDefaultFieldData(
-                projectRoot.rootPath, scriptPath, entryName);
+                projectRoot.rootPath, scriptRoots, scriptPath, entryName);
         if (!result)
         {
             fieldDefaultsRetryAfter[key] = now + std::chrono::seconds(1);
@@ -488,9 +1016,15 @@ bool MergeLuaScriptFieldDefaults(
         fieldDefaultsRetryAfter.erase(key);
         LuaFieldSchemaCacheEntry entry;
         entry.fields = Vans::VansSerializedValue::Object({});
+        std::unordered_map<std::string, std::size_t> defaultIndices;
+        defaultIndices.reserve(result.fields.size());
         for (const auto& [name, value] : result.fields)
             if (!name.empty() && !value.IsNull())
-                Vans::SetSerializedObjectField(entry.fields, name, value);
+            {
+                const auto [position, inserted] = defaultIndices.emplace(name, entry.fields.objectFields.size());
+                if (inserted) entry.fields.objectFields.emplace_back(name, value);
+                else entry.fields.objectFields[position->second].second = value;
+            }
         entry.descriptors = result.descriptors;
         found = fieldDefaultsCache.emplace(key, std::move(entry)).first;
     }
@@ -502,11 +1036,14 @@ bool MergeLuaScriptFieldDefaults(
     if (!scriptFields || scriptFields->kind != Vans::VansSerializedValue::Kind::Object)
         return changed;
 
+    std::unordered_set<std::string> present;
+    present.reserve(scriptFields->objectFields.size() + found->second.fields.objectFields.size());
+    for (const auto& [fieldName, fieldValue] : scriptFields->objectFields) present.insert(fieldName);
     for (const auto& [fieldName, fieldValue] : found->second.fields.objectFields)
     {
-        if (!Vans::FindObjectField(*scriptFields, fieldName))
+        if (present.insert(fieldName).second)
         {
-            Vans::SetSerializedObjectField(*scriptFields, fieldName, fieldValue);
+            scriptFields->objectFields.emplace_back(fieldName, fieldValue);
             changed = true;
         }
     }
@@ -568,54 +1105,6 @@ bool TryDrawSerializedLuaNumericField(
 
     ImGui::PopID();
     return false;
-}
-
-bool RebuildRuntimeEntityFromSceneDocument(
-    Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI,
-    Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI,
-    const Vans::VansSceneDocument& document,
-    const std::string& entityGuid,
-    const char* logPrefix)
-{
-    if (entityGuid.empty())
-        return false;
-
-    const auto sceneSnapshot = document.CreateSnapshot();
-    const Vans::VansSerializedValue& sceneRoot = sceneSnapshot.Root();
-    const Vans::VansSerializedValue* entities = Vans::FindObjectField(sceneRoot, "entities");
-    if (!entities || entities->kind != Vans::VansSerializedValue::Kind::Array)
-        return false;
-
-    const Vans::VansSerializedValue* entityToRebuild = nullptr;
-    for (const Vans::VansSerializedValue& entity : entities->arrayItems)
-    {
-        const std::string id = Vans::ReadSerializedStringField(entity, "id");
-        if (id == entityGuid)
-            entityToRebuild = &entity;
-    }
-    if (!entityToRebuild)
-        return false;
-
-    Vans::EditorAPI::RuntimeEntityDestroyRequest destroyRequest;
-    destroyRequest.entityGuid = entityGuid;
-    if (!runtimeSceneAPI.DestroyRuntimeEntity(destroyRequest).destroyed)
-    {
-        VANS_LOG_WARN(logPrefix << " runtime destroy failed for entity '" << entityGuid << "'");
-        return false;
-    }
-
-    Vans::EditorAPI::RuntimeSceneEntitiesCreateRequest createRequest;
-    createRequest.sceneEntities.push_back(*entityToRebuild);
-    const Vans::EditorAPI::RuntimeSceneEntitiesCreateResult createResult =
-        runtimeSceneAPI.CreateRuntimeSceneEntities(createRequest);
-    if (!createResult.created)
-    {
-        if (!createResult.message.empty())
-            VANS_LOG_WARN(logPrefix << " runtime rebuild failed: " << createResult.message);
-        return false;
-    }
-
-    return Vans::RestoreRuntimeChildHierarchy(sceneInteractionAPI, document, entityGuid);
 }
 
 const Vans::VansSerializedValue* ReadLocalFogObjectField(
@@ -884,30 +1373,36 @@ void DrawLocalVolumetricFogDiagnostics(
 			DrawLocalFogDiagnostic(errorColor, "Detail Noise", "must use Repeat while Flow is active");
 	}
 	if (shapeSamples || detailSamples)
-		ImGui::TextDisabled("2D fields use Local XZ and are extruded along Local Y.");
-	ImGui::TextDisabled("Configured upper bound: %d field texture fetches per volume/froxel hit.",
-		configuredTextureFetches);
+		ImGui::TextWrapped("2D fields use Local XZ and are extruded along Local Y.");
+	ImGui::TextWrapped("Configured upper bound: %d field texture fetches per volume/froxel hit.", configuredTextureFetches);
 }
 
 }
 
 struct VansInspectorWindow::Impl
 {
+    explicit Impl(VansEditorSceneDocumentSession& sceneDocuments) : m_SceneDocuments(sceneDocuments) {}
+    VansEditorSceneDocumentSession& m_SceneDocuments;
+
     void ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api);
     void DrawSceneEntity(Vans::EditorAPI::IEngineEditorAPI& api);
 	void DrawSceneSubObject(Vans::EditorAPI::IEngineEditorAPI& api);
     void DrawSceneSettings();
     void DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api);
+    void DrawRigCompilation(Vans::EditorAPI::IAnimationEditorAPI& api);
+    void DrawProfileValidation(Vans::EditorAPI::IAnimationEditorAPI& animation,
+        Vans::VansAssetType type, const Vans::VansSerializedValue& root);
     void DrawAudioAssetPreview(const std::filesystem::path& sourcePath,
-        const Vans::VansSerializedValue& metaRoot);
+        const Vans::VansSerializedValue& settings);
     bool DrawSerializedValue(const std::string& label, Vans::VansSerializedValue& value,
         const std::string& pointer, bool readOnly = false,
-        const std::string& componentType = {}, const std::string& parentKey = {});
+        const std::string& componentType = {}, const std::string& parentKey = {},
+        std::string_view query = {});
     bool DrawSerializedLuaScriptFields(Vans::VansSerializedValue& fields,
         const std::vector<Vans::LuaScriptFieldDescriptor>& descriptors,
-        const std::string& pointer);
+        const std::string& pointer, std::string_view query);
     bool DrawComponent(Vans::EditorAPI::IEngineEditorAPI& api, Vans::VansSerializedValue& component,
-        const std::string& pointer, bool& removeRequested);
+        const std::string& pointer, std::string_view query, bool& displayed, bool& removeRequested);
     bool DrawClothData(Vans::EditorAPI::IClothEditorAPI& api,Vans::VansSerializedValue& data,
         const std::string& componentGuid,const std::string& pointer);
     bool DrawNavigationData(Vans::EditorAPI::INavigationEditorAPI& api,Vans::VansSerializedValue& data,
@@ -919,8 +1414,25 @@ struct VansInspectorWindow::Impl
     int m_TextureSourceWidth = 0;
     int m_TextureSourceHeight = 0;
     std::shared_ptr<Vans::VansOpenAssetDocument> m_AssetDocuments;
+    std::optional<std::pair<Vans::VansAssetDocumentStateId, Vans::EditorAPI::AnimationRigCompileResult>> m_RigCompilation;
+    InspectorControls::UIResourceKeyDraft m_UIResourceKeyDraft;
+    std::string m_RenderPassParameterName;
+    std::optional<Vans::VansAssetDocumentStateId> m_SourceSaveErrorState;
+    std::optional<std::pair<Vans::VansAssetDocumentStateId, std::vector<Vans::VansAssetDocumentDiagnostic>>> m_ProfileValidation;
     bool m_ClothMaterialDocument = false;
     std::string m_Error;
+    std::string m_PropertySearch;
+    std::string m_AssetPropertySearch;
+    std::string m_AddComponentSearch;
+    const Vans::VansSceneDocument* m_EntityDocument = nullptr;
+    std::string m_EntityGuid;
+    std::string m_EntityEditError;
+    Vans::SceneStateId m_EntityFeedbackState = 0;
+    std::string m_LodBuildMessage;
+    bool m_HasPreparedSceneEdit = false;
+    std::string m_AssetReferenceSearch;
+    ImGuiStorage m_FilteredPropertyStorage;
+    ImGuiStorage m_FilteredAssetPropertyStorage;
     std::vector<std::string> m_CollisionLayerNames;
     std::unique_ptr<Vans::EditorAPI::IAudioPreviewSession> m_AudioPreview;
     Vans::EditorAPI::IEngineEditorAPI* m_ActiveAPI = nullptr;
@@ -930,8 +1442,6 @@ struct VansInspectorWindow::Impl
     struct NavigationDraft { Vans::VansSerializedValue original,edited; };
     std::map<std::string,NavigationDraft> m_NavigationDrafts;
     std::string m_NavigationDraftEntity;
-    bool m_PendingVehicleRebuild = false;
-    std::string m_PendingVehicleRebuildEntityGuid;
     std::optional<Vans::ObjectReferenceAssignment> m_PendingObjectReferenceEdit;
     struct SceneEntityDraft
     {
@@ -939,6 +1449,8 @@ struct VansInspectorWindow::Impl
         Vans::SceneDocumentSnapshot origin;
         std::string entityGuid;
         Vans::VansSerializedValue value;
+        ImGuiID activeItem = 0;
+        bool textInput = false;
     };
     std::optional<SceneEntityDraft> m_SceneEntityDraft;
     struct ClothDraft
@@ -953,13 +1465,20 @@ struct VansInspectorWindow::Impl
     std::optional<ClothDraft> m_ClothDraft;
 };
 
-VansInspectorWindow::VansInspectorWindow(Vans::EditorAPI::IAudioEditorAPI& audioAPI)
-    : m_Impl(std::make_unique<Impl>())
+VansInspectorWindow::VansInspectorWindow(Vans::EditorAPI::IAudioEditorAPI& audioAPI,
+    VansEditorSceneDocumentSession& sceneDocuments)
+    : m_Impl(std::make_unique<Impl>(sceneDocuments))
 {
     m_Impl->m_AudioPreview = audioAPI.CreateAudioPreviewSession();
 }
 
 VansInspectorWindow::~VansInspectorWindow() = default;
+
+bool VansInspectorWindow::HasPendingEntityDraft() const
+{
+    return m_Impl->m_SceneEntityDraft &&
+        m_Impl->m_SceneEntityDraft->document == m_Impl->m_SceneDocuments.Document();
+}
 
 void VansInspectorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api)
 {
@@ -969,31 +1488,40 @@ void VansInspectorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api)
 bool VansInspectorWindow::Impl::DrawSerializedLuaScriptFields(
     Vans::VansSerializedValue& fields,
     const std::vector<Vans::LuaScriptFieldDescriptor>& descriptors,
-    const std::string& pointer)
+    const std::string& pointer, std::string_view query)
 {
     if (fields.kind != Vans::VansSerializedValue::Kind::Object)
         fields = Vans::VansSerializedValue::Object({});
 
     bool changed = false;
-    std::vector<std::string> rendered;
+    std::unordered_set<std::string> rendered;
     rendered.reserve(descriptors.size());
+    // 索引只指向当前作者值的成员序号；补入缺省值时不保留会被 vector 扩容失效的地址。
+    std::unordered_map<std::string, std::size_t> fieldIndices;
+    fieldIndices.reserve(fields.objectFields.size() + descriptors.size());
+    for (std::size_t index = 0; index < fields.objectFields.size(); ++index)
+        fieldIndices.emplace(fields.objectFields[index].first, index);
     for (const Vans::LuaScriptFieldDescriptor& descriptor : descriptors)
     {
         if (descriptor.name.empty())
             continue;
 
-        Vans::VansSerializedValue* field = Vans::FindObjectField(fields, descriptor.name);
-        if (!field && Vans::HasLuaScriptFieldDefault(descriptor))
+        auto position = fieldIndices.find(descriptor.name);
+        if (position == fieldIndices.end() && Vans::HasLuaScriptFieldDefault(descriptor))
         {
-            Vans::SetSerializedObjectField(fields, descriptor.name, descriptor.defaultValue);
-            field = Vans::FindObjectField(fields, descriptor.name);
-            changed = true;
+            const auto index = fields.objectFields.size();
+            fields.objectFields.emplace_back(descriptor.name, descriptor.defaultValue);
+            position = fieldIndices.emplace(descriptor.name, index).first;
         }
-        if (!field)
+        if (position == fieldIndices.end())
+            continue;
+        Vans::VansSerializedValue* field = &fields.objectFields[position->second].second;
+        rendered.insert(descriptor.name);
+        if (!MatchesSerializedProperty(descriptor.name, *field, query))
             continue;
 
-        changed |= Vans::NormalizeLuaScriptFieldValue(*field, descriptor);
-        rendered.push_back(descriptor.name);
+        // 缺省值与类型整理只用于本帧显示，真正的控件操作才构成编辑。
+        Vans::NormalizeLuaScriptFieldValue(*field, descriptor);
         const std::string fieldPointer = pointer + "/" + EscapePointerToken(descriptor.name);
         Vans::ObjectReferenceSlotDescriptor objectReferenceSlot;
         if (Vans::VansEditorPropertyDescriptorRegistry::TryResolveLuaScriptFieldObjectReferenceSlot(
@@ -1006,11 +1534,12 @@ bool VansInspectorWindow::Impl::DrawSerializedLuaScriptFields(
                     descriptor.name,
                     *field,
                     fieldPointer,
-                    objectReferenceSlot);
+                    objectReferenceSlot,
+                    m_AssetReferenceSearch);
             }
             else
             {
-                changed |= DrawSerializedEditorObjectReference(VansEditorWindow::GetSceneDocument(), m_PendingObjectReferenceEdit,
+                changed |= DrawSerializedEditorObjectReference(m_SceneDocuments.Document(), m_PendingObjectReferenceEdit,
                     descriptor.name,
                     *field,
                     fieldPointer,
@@ -1026,13 +1555,14 @@ bool VansInspectorWindow::Impl::DrawSerializedLuaScriptFields(
                 fieldPointer,
                 false,
                 "Script",
-                "fields");
+                "fields",
+                query);
         }
     }
 
     for (auto& [fieldName, fieldValue] : fields.objectFields)
     {
-        if (std::find(rendered.begin(), rendered.end(), fieldName) != rendered.end())
+        if (rendered.find(fieldName) != rendered.end())
             continue;
         changed |= DrawSerializedValue(
             fieldName,
@@ -1040,7 +1570,8 @@ bool VansInspectorWindow::Impl::DrawSerializedLuaScriptFields(
             pointer + "/" + EscapePointerToken(fieldName),
             false,
             "Script",
-            "fields");
+            "fields",
+            query);
     }
     return changed;
 }
@@ -1103,7 +1634,9 @@ bool VansInspectorWindow::Impl::DrawNavigationData(Vans::EditorAPI::INavigationE
     ImGui::BeginDisabled(!dirty || !validation.valid);
     if(ImGui::Button("Apply Component"))
     { data=draft.edited; draft.original=data; applied=true; }
-    ImGui::EndDisabled(); ImGui::SameLine(); ImGui::BeginDisabled(!dirty);
+    ImGui::EndDisabled();
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Revert Component").x + ImGui::GetStyle().FramePadding.x * 2);
+    ImGui::BeginDisabled(!dirty);
     if(ImGui::Button("Revert Component")) draft={data,data};
     ImGui::EndDisabled();
     return applied;
@@ -1115,10 +1648,94 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
     const std::string& pointer,
     bool readOnly,
     const std::string& componentType,
-    const std::string& parentKey)
+    const std::string& parentKey,
+    std::string_view query)
 {
+    const bool renderPass = componentType == "RenderPass";
+    const bool terrainAsset = componentType == "Terrain";
+    const bool audioSnapshot = componentType == "AudioBusSnapshot";
+    const bool snapshotBus = audioSnapshot && parentKey == "buses" &&
+        value.kind == Vans::VansSerializedValue::Kind::Object;
+    if (!MatchesSerializedProperty(label, value, query, audioSnapshot) &&
+        !(snapshotBus && MatchesAudioSnapshotOverride(query)))
+        return false;
+    const bool filtering = !query.empty();
+    if (MatchesPropertyLabel(label, query))
+        query = {};
+    if (componentType == "UIController" && (label == "preload" || label == "autoOpen"))
+    {
+        ImGui::BeginDisabled(readOnly);
+        const bool edited = DrawUIAssetReferences(m_ActiveAPI, FriendlyLabel(label), value, pointer,
+            Vans::EditorAPI::AssetType::UIScreen, m_AssetReferenceSearch);
+        ImGui::EndDisabled();
+        return edited && !readOnly;
+    }
+    const bool compactCollection = !filtering &&
+        ((componentType == "AnimationRig" &&
+            (label == "semanticBones" || label == "attachmentProfiles" || label == "chains" ||
+             label == "contacts" || label == "goals" || label == "jointLimits" ||
+             label == "rotationDistributions" || label == "sockets" || label == "virtualBones")) ||
+         (componentType == "RetargetProfile" &&
+            (label == "limbMappings" || label == "boneMappings" || label == "controlBones" ||
+             parentKey == "limbMappings" || parentKey == "boneMappings" || parentKey == "controlBones")) ||
+         (componentType == "RagdollProfile" &&
+            (label == "bodies" || label == "joints" || label == "disabled_collision_pairs" ||
+             label == "additional_shapes" || label == "convex_vertices" || parentKey == "bodies" ||
+             parentKey == "joints" || parentKey == "disabled_collision_pairs")) ||
+         (renderPass && (parentKey == "color" || parentKey == "buffers" || parentKey == "textures" ||
+             parentKey == "parameters")) ||
+         (componentType == "SkinProfile" && (label == "scattering" || label == "surface" ||
+             label == "transmission")) ||
+         (terrainAsset && (label == "layers" || parentKey == "layers")));
+
     ImGui::PushID(pointer.c_str());
     bool changed = false;
+    if (terrainAsset && (pointer == "/asset/heightmap" || parentKey == "splatmaps" ||
+        (pointer.rfind("/asset/layers/", 0) == 0 &&
+         (label == "albedo" || label == "normal" || label == "roughness"))))
+    {
+        const auto slot = Vans::VansEditorPropertyDescriptorRegistry::ProjectAssetReferenceSlot(
+            Vans::EditorAPI::AssetType::Texture, Vans::ObjectReferenceStoragePolicy::EditorObjectReference);
+        ImGui::PopID();
+        ImGui::BeginDisabled(readOnly);
+        const bool edited = DrawSerializedAssetReference(m_ActiveAPI, label, value, pointer,
+            slot, m_AssetReferenceSearch);
+        ImGui::EndDisabled();
+        if (edited && !readOnly)
+            value = Vans::MakeSerializedProjectAssetObjectReference(
+                Vans::ReadSerializedStringField(value, "guid"), "texture");
+        return edited && !readOnly;
+    }
+    if (renderPass)
+    {
+        using AssetType = Vans::EditorAPI::AssetType;
+        AssetType referenceType = AssetType::Unknown;
+        if (parentKey == "shaders") referenceType = AssetType::Shader;
+        if (pointer == "/asset/source/mesh") referenceType = AssetType::Model;
+        if (label == "asset" && pointer.rfind("/asset/textures/", 0) == 0) referenceType = AssetType::Texture;
+        if (referenceType != AssetType::Unknown)
+        {
+            ImGui::PopID();
+            ImGui::BeginDisabled(readOnly);
+            const bool edited = DrawSerializedAssetReference(m_ActiveAPI, label, value, pointer,
+                Vans::VansEditorPropertyDescriptorRegistry::ProjectAssetReferenceSlot(referenceType),
+                m_AssetReferenceSearch);
+            ImGui::EndDisabled();
+            return edited;
+        }
+        if (label == "usage" && (parentKey == "color" || parentKey == "depth"))
+        {
+            const bool edited = DrawRenderPassUsage(value,
+                parentKey == "depth" ? "depthAttachment" : "colorAttachment", readOnly);
+            ImGui::PopID();
+            return edited;
+        }
+        readOnly |= pointer == "/asset/anchor" || pointer == "/asset/executor" ||
+            pointer == "/asset/source/overflow" || pointer == "/asset/filter/renderableKinds" ||
+            pointer == "/asset/targets/depth/format" ||
+            ((parentKey == "color" || parentKey == "depth") && (label == "store" || label == "samples")) ||
+            (pointer.rfind("/asset/buffers/", 0) == 0 && (label == "update" || label == "lifetime"));
+    }
     if(componentType=="Cloth")
     {
         if(label=="simulationMesh")
@@ -1156,7 +1773,7 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                 }
                 else if(label=="entityGuid")
                 {
-                    if(auto* document=VansEditorWindow::GetSceneDocument())
+                    if(auto* document=m_SceneDocuments.Document())
                     {
                         const auto snapshot=document->CreateSnapshot();
                         if(const auto* entities=Vans::FindObjectField(snapshot.Root(),"entities"))
@@ -1264,19 +1881,16 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
             return changed;
         }
     }
-    if (!readOnly && label == "data" && value.kind == Vans::VansSerializedValue::Kind::Object &&
-        (componentType == "DirectionalLight" || componentType == "PointLight" || componentType == "SpotLight" || componentType == "RectLight") &&
-        !Vans::FindObjectField(value, "cookie") && ImGui::Button("Add Cookie Settings"))
+    Vans::EditorPropertyDescriptor propertyDescriptor = renderPass
+        ? Vans::EditorPropertyDescriptor{}
+        : Vans::VansEditorPropertyDescriptorRegistry::Resolve(componentType, parentKey, label);
+    if (componentType == "Particle" && ParticleAssetIsTextureReference(m_ParticleSchema, pointer))
     {
-        const auto defaults = Vans::VansComponentTypeCatalog::CreateDefaultData(componentType);
-        if (const auto* cookie = Vans::FindObjectField(defaults, "cookie"))
-        {
-            value.objectFields.emplace_back("cookie", *cookie);
-            changed = true;
-        }
+        propertyDescriptor.kind = Vans::EditorPropertyKind::ObjectReference;
+        propertyDescriptor.source = Vans::EditorPropertyDescriptorSource::Declared;
+        propertyDescriptor.objectReferenceSlot = Vans::VansEditorPropertyDescriptorRegistry::ProjectAssetReferenceSlot(
+            Vans::EditorAPI::AssetType::Texture, Vans::ObjectReferenceStoragePolicy::GuidString);
     }
-    const Vans::EditorPropertyDescriptor propertyDescriptor =
-        Vans::VansEditorPropertyDescriptorRegistry::Resolve(componentType, parentKey, label);
     const Vans::ObjectReferenceSlotDescriptor* objectReferenceSlot =
         propertyDescriptor.IsObjectReference() ? &propertyDescriptor.objectReferenceSlot : nullptr;
     const Vans::EditorAPI::AssetType assetType = objectReferenceSlot
@@ -1290,60 +1904,132 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
     if (objectReferenceSlot && objectReferenceSlot->expectedDomain == Vans::EditorObjectDomain::ProjectAsset &&
         assetType != Vans::EditorAPI::AssetType::Unknown)
     {
-        const bool normalizedProjectAssetReference =
-            Vans::NormalizeObjectReferenceSlotValue(value, *objectReferenceSlot);
-        if (value.kind == Vans::VansSerializedValue::Kind::String)
+        // Normalize a display copy. Asset fields are persisted by an explicit
+        // assignment, or as part of the domain's ordinary authoring transaction.
+        auto reference = value;
+        Vans::NormalizeObjectReferenceSlotValue(reference, *objectReferenceSlot);
+        auto slot = *objectReferenceSlot;
+        bool drawReference = false;
+        if (reference.kind == Vans::VansSerializedValue::Kind::String)
         {
-            const bool isEmptyOrKnownGuid = value.stringValue.empty() ||
-				(m_ActiveAPI && static_cast<Vans::EditorAPI::IAssetEditorAPI&>(*m_ActiveAPI)
-					.ResolveAssetGuid(value.stringValue).found);
-            if (allowProjectAssetSlot ||
-                (!value.stringValue.empty() && isEmptyOrKnownGuid))
-            {
-                ImGui::PopID();
-                Vans::ObjectReferenceSlotDescriptor stringReferenceSlot = *objectReferenceSlot;
-                stringReferenceSlot.storagePolicy = Vans::ObjectReferenceStoragePolicy::GuidString;
-                const bool slotEdited = DrawSerializedAssetReference(m_ActiveAPI, label, value, pointer, stringReferenceSlot);
-                return normalizedProjectAssetReference || slotEdited;
-            }
+            drawReference = allowProjectAssetSlot || (!reference.stringValue.empty() && m_ActiveAPI &&
+                static_cast<Vans::EditorAPI::IAssetEditorAPI&>(*m_ActiveAPI).ResolveAssetGuid(reference.stringValue).found);
+            slot.storagePolicy = Vans::ObjectReferenceStoragePolicy::GuidString;
         }
-        else if (value.kind == Vans::VansSerializedValue::Kind::Object &&
-            Vans::FindObjectField(value, "guid") != nullptr)
+        else if (reference.kind == Vans::VansSerializedValue::Kind::Object)
+            drawReference = Vans::FindObjectField(reference, "guid") != nullptr;
+        if (drawReference)
         {
             ImGui::PopID();
-            const bool slotEdited = DrawSerializedAssetReference(m_ActiveAPI, label, value, pointer, *objectReferenceSlot);
-            return normalizedProjectAssetReference || slotEdited;
+            ImGui::BeginDisabled(readOnly);
+            const bool edited = DrawSerializedAssetReference(m_ActiveAPI, label, reference, pointer, slot, m_AssetReferenceSearch);
+            ImGui::EndDisabled();
+            if (edited && !readOnly)
+                value = std::move(reference);
+            return edited && !readOnly;
         }
     }
     if (value.kind == Vans::VansSerializedValue::Kind::Object &&
         Vans::FindObjectField(value, "domain") != nullptr)
     {
         ImGui::PopID();
-        return DrawSerializedEditorObjectReference(VansEditorWindow::GetSceneDocument(), m_PendingObjectReferenceEdit, label, value, pointer, objectReferenceSlot);
+        return DrawSerializedEditorObjectReference(m_SceneDocuments.Document(), m_PendingObjectReferenceEdit,
+            label, value, pointer, objectReferenceSlot, readOnly);
     }
     const std::string loweredParentKey = Lower(parentKey);
-    if (value.kind == Vans::VansSerializedValue::Kind::Object &&
+    if (componentType == "Material" && value.kind == Vans::VansSerializedValue::Kind::Object &&
         loweredParentKey.find("parameters") != std::string::npos &&
         (Vans::FindObjectField(value, "value") || Vans::FindObjectField(value, "default")))
     {
+        const bool edited = DrawSerializedMaterialParameter(label, value, readOnly);
         ImGui::PopID();
-        return DrawSerializedMaterialParameter(label, value, readOnly);
+        return edited;
+    }
+
+    if (!readOnly && componentType == "UIComponent" && label == "default")
+    {
+        constexpr std::string_view propertiesPrefix = "/asset/publicProperties/";
+        const std::string_view address = pointer;
+        const auto field = address.find('/', propertiesPrefix.size());
+        using Kind = Vans::VansSerializedValue::Kind;
+        if (address.substr(0, propertiesPrefix.size()) == propertiesPrefix && field != std::string_view::npos &&
+            address.substr(field) == "/default" && value.kind != Kind::Object && value.kind != Kind::Array)
+        {
+            const bool edited = InspectorControls::DrawUIComponentDefault(value);
+            ImGui::PopID();
+            return edited;
+        }
     }
 
     switch (value.kind)
     {
     case Vans::VansSerializedValue::Kind::Object:
     {
-        const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen |
-            ImGuiTreeNodeFlags_SpanAvailWidth;
-        if (ImGui::TreeNodeEx(FriendlyLabel(label).c_str(), flags))
+        const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth |
+            (compactCollection ? 0 : ImGuiTreeNodeFlags_DefaultOpen);
+        if (ImGui::TreeNodeEx("##Object", flags, "%s", FriendlyLabel(label).c_str()))
         {
+            if (componentType == "RetargetProfile" && pointer == "/asset/translationScale")
+            {
+                changed = DrawRetargetTranslationScale(value, readOnly);
+                ImGui::TreePop();
+                break;
+            }
 			const std::string semanticParent =
 				Vans::ReadSerializedStringField(value, "module", label);
+            const bool passTargets = renderPass && pointer == "/asset/targets";
+            const bool passParameters = renderPass && pointer == "/asset/parameters";
+            const bool passColor = renderPass && pointer.rfind("/asset/targets/color/", 0) == 0 &&
+                parentKey == "color";
+            const bool passDepth = renderPass && pointer == "/asset/targets/depth";
+            const bool instanceInput = renderPass && pointer.rfind("/asset/buffers/", 0) == 0 &&
+                Vans::ReadSerializedStringField(value, "role") == "instanceInput";
+            RenderPassValue sharedSize;
+            if (passTargets)
+            {
+                const auto* colors = Vans::FindObjectField(value, "color");
+                const auto* depth = Vans::FindObjectField(value, "depth");
+                const auto* first = colors && !colors->arrayItems.empty() ? &colors->arrayItems.front() : depth;
+                const auto* size = first ? Vans::FindObjectField(*first, "size") : nullptr;
+                sharedSize = size ? *size : DefaultRenderPassSize("absolute");
+                const auto mode = Vans::ReadSerializedStringField(sharedSize, "mode");
+                if (mode == "renderResolution")
+                    EnsureSerializedField(sharedSize, "scale", RenderPassValue::Float(1));
+                if (DrawSerializedValue("sharedSize", sharedSize, pointer + "/sharedSize", readOnly,
+                    componentType, label, query))
+                {
+                    const auto newMode = Vans::ReadSerializedStringField(sharedSize, "mode");
+                    if (newMode != mode)
+                        sharedSize = DefaultRenderPassSize(newMode);
+                    if (auto* editableColors = Vans::FindObjectField(value, "color"))
+                        for (auto& target : editableColors->arrayItems)
+                            Vans::SetSerializedObjectField(target, "size", sharedSize);
+                    if (auto* editableDepth = Vans::FindObjectField(value, "depth"))
+                        Vans::SetSerializedObjectField(*editableDepth, "size", sharedSize);
+                    changed = first != nullptr;
+                }
+            }
+            std::string removedParameter;
             for (auto& [fieldName, fieldValue] : value.objectFields)
             {
+                if ((passColor || passDepth) && fieldName == "size")
+                    continue;
+                if (passColor && (fieldName == "exportChannel" || fieldName == "exportSlot"))
+                    continue;
+                if (passParameters && !readOnly && query.empty())
+                {
+                    ImGui::PushID(fieldName.c_str());
+                    if (ImGui::SmallButton("Remove"))
+                        removedParameter = fieldName;
+                    ImGui::SameLine();
+                    ImGui::PopID();
+                }
+                if (snapshotBus && std::find(AudioSnapshotOverrideFields.begin(), AudioSnapshotOverrideFields.end(),
+                    fieldName) != AudioSnapshotOverrideFields.end())
+                    continue;
                 const std::string childPointer = pointer + "/" + EscapePointerToken(fieldName);
-                const bool identity = fieldName == "id" || fieldName == "guid" ||
+                const bool editableLimbId = componentType == "RetargetProfile" && parentKey == "limbMappings";
+                const bool identity = (fieldName == "id" && !editableLimbId) || fieldName == "guid" ||
                     fieldName == "sceneGuid" || fieldName == "schemaVersion" ||
                     fieldName == "version" || fieldName == "importer" ||
                     fieldName == "assetKind" ||
@@ -1353,10 +2039,97 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                     fieldName,
                     fieldValue,
                     childPointer,
-                    readOnly || identity,
+                    readOnly || (identity && !passParameters) ||
+                        (instanceInput && (fieldName == "name" || fieldName == "role" ||
+                            fieldName == "layout" || fieldName == "stride")),
                     componentType,
-                    semanticParent);
+                    passDepth ? "depth" : passColor ? "color" : semanticParent,
+                    query);
             }
+            if (!removedParameter.empty())
+            {
+                Vans::EraseSerializedObjectField(value, removedParameter);
+                changed = true;
+            }
+            if (passParameters && !readOnly && query.empty())
+            {
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::InputTextWithHint("##ParameterName", "Parameter Name", &m_RenderPassParameterName);
+                ImGui::BeginDisabled(m_RenderPassParameterName.empty() || value.objectFields.size() >= 64 ||
+                    Vans::FindObjectField(value, m_RenderPassParameterName));
+                if (ImGui::SmallButton("Add Parameter"))
+                {
+                    std::int64_t afterLast = 0;
+                    for (const auto& [name, entry] : value.objectFields)
+                    {
+                        const auto* offset = Vans::FindObjectField(entry, "offset");
+                        const auto* numbers = Vans::FindObjectField(entry, "value");
+                        if (offset && numbers && offset->intValue >= 0 && offset->intValue <= 65280 &&
+                            numbers->arrayItems.size() <= 64)
+                            afterLast = std::max(afterLast, offset->intValue +
+                                static_cast<std::int64_t>((numbers->arrayItems.size() + 3) / 4) * 16);
+                    }
+                    Vans::SetSerializedObjectField(value, m_RenderPassParameterName, RenderPassValue::Object({
+                        {"offset", RenderPassValue::Int(afterLast <= 65280 ? afterLast : 0)},
+                        {"value", RenderPassValue::Array({RenderPassValue::Float(0)})}
+                    }));
+                    m_RenderPassParameterName.clear();
+                    changed = true;
+                }
+                ImGui::EndDisabled();
+            }
+            if (passTargets && !readOnly && query.empty())
+            {
+                auto& colors = *Vans::FindObjectField(value, "color");
+                ImGui::BeginDisabled(colors.arrayItems.size() >= 4);
+                if (ImGui::SmallButton("Add Color Target"))
+                {
+                    colors.arrayItems.push_back(DefaultRenderPassTarget(false,
+                        NextRenderPassName(colors, "color"), sharedSize));
+                    changed = true;
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (Vans::FindObjectField(value, "depth"))
+                {
+                    if (ImGui::SmallButton("Remove Depth Target"))
+                    {
+                        Vans::EraseSerializedObjectField(value, "depth");
+                        changed = true;
+                    }
+                }
+                else if (ImGui::SmallButton("Add Depth Target"))
+                {
+                    Vans::SetSerializedObjectField(value, "depth",
+                        DefaultRenderPassTarget(true, NextRenderPassName(colors, "depth"), sharedSize));
+                    changed = true;
+                }
+            }
+            if (passColor)
+            {
+                const auto currentChannel = Vans::ReadSerializedStringField(value, "exportChannel");
+                auto channel = RenderPassValue::String(currentChannel);
+                if (DrawSerializedValue("exportChannel", channel, pointer + "/exportChannel",
+                    readOnly, componentType, parentKey, query))
+                {
+                    if (channel.stringValue.empty())
+                    {
+                        Vans::EraseSerializedObjectField(value, "exportChannel");
+                        Vans::EraseSerializedObjectField(value, "exportSlot");
+                    }
+                    else
+                    {
+                        Vans::SetSerializedObjectField(value, "exportChannel", std::move(channel));
+                        EnsureSerializedField(value, "exportSlot", RenderPassValue::Int(0));
+                    }
+                    changed = true;
+                }
+                if (auto* slot = Vans::FindObjectField(value, "exportSlot"))
+                    changed |= DrawSerializedValue("exportSlot", *slot, pointer + "/exportSlot",
+                        readOnly, componentType, parentKey, query);
+            }
+            if (snapshotBus)
+                changed |= DrawAudioSnapshotOverrides(value, readOnly, query);
 			if (!readOnly && Lower(componentType) == "localvolumetricfog" &&
 				Lower(label) == "flow")
 			{
@@ -1385,7 +2158,10 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
     {
         const bool attachmentGuideReferences = componentType == "HairPhysics" && label == "guides" &&
             pointer.find("/attachments/") != std::string::npos;
-        const bool numericVector = componentType != "Cloth" && !attachmentGuideReferences && value.arrayItems.size() >= 2 && value.arrayItems.size() <= 4 &&
+        const bool passParameterValue = renderPass && label == "value" &&
+            pointer.rfind("/asset/parameters/", 0) == 0;
+        const bool numericVector = !passParameterValue && componentType != "Cloth" &&
+            !attachmentGuideReferences && value.arrayItems.size() >= 2 && value.arrayItems.size() <= 4 &&
             std::all_of(value.arrayItems.begin(), value.arrayItems.end(),
                 [](const Vans::VansSerializedValue& item)
                 {
@@ -1398,7 +2174,11 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
             for (std::size_t i = 0; i < value.arrayItems.size(); ++i)
                 values[i] = static_cast<float>(Vans::ReadSerializedNumber(value.arrayItems[i]));
 
-            BeginProperty(label);
+            const char* transformCaption = componentType == "Transform" ? TransformFieldCaption(label) : nullptr;
+            if (transformCaption)
+                VansEditorWidgets::BeginProperty(transformCaption);
+            else
+                BeginProperty(label);
             if (readOnly)
             {
                 std::string display = "[";
@@ -1411,7 +2191,9 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                 display += "]";
                 ImGui::TextDisabled("%s", display.c_str());
             }
-            else if (Lower(label) == "rotation" && value.arrayItems.size() == 4)
+            else if ((Lower(label) == "rotation" ||
+                (componentType == "RetargetProfile" && label == "outputRotation")) &&
+                value.arrayItems.size() == 4)
             {
                 const glm::quat quaternion(values[3], values[0], values[1], values[2]);
                 glm::vec3 euler = glm::degrees(glm::eulerAngles(quaternion));
@@ -1440,7 +2222,7 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
             else
             {
                 bool edited = false;
-                if (componentType == "HairPhysics")
+                if (componentType == "HairPhysics" || componentType == "RagdollProfile")
                     edited = VansEditorWidgets::VectorProperty("##value", values.data(),
                         static_cast<int>(value.arrayItems.size()), 0.001f, 0.0f, 0.0f, "%.5f");
                 else
@@ -1458,15 +2240,46 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
             }
         }
         else if (ImGui::TreeNodeEx(FriendlyLabel(label).c_str(),
-            componentType == "HairPhysics" ? ImGuiTreeNodeFlags_None : ImGuiTreeNodeFlags_DefaultOpen))
+            componentType == "HairPhysics" || compactCollection ? ImGuiTreeNodeFlags_None : ImGuiTreeNodeFlags_DefaultOpen))
         {
+            const bool terrainSplats = terrainAsset && pointer == "/asset/splatmaps";
+            const bool terrainLayers = terrainAsset && pointer == "/asset/layers";
+            const bool fixedArity = terrainSplats || (componentType == "RetargetProfile" && label == "sourceBones") ||
+                (componentType == "RagdollProfile" && (label == "linear_motion" ||
+                    label == "drive_position_enabled" || label == "drive_velocity_enabled" ||
+                    parentKey == "disabled_collision_pairs"));
             for (std::size_t index = 0; index < value.arrayItems.size();)
             {
+                std::string elementLabel = CollectionEntryLabel(label, value.arrayItems[index], index);
+                if (terrainLayers)
+                    elementLabel = Vans::ReadSerializedStringField(value.arrayItems[index], "name", elementLabel);
+                if (renderPass && (pointer == "/asset/targets/color" || pointer == "/asset/buffers" ||
+                    pointer == "/asset/textures"))
+                    elementLabel = Vans::ReadSerializedStringField(value.arrayItems[index], "name", elementLabel);
+                if (renderPass && pointer == "/asset/shaders")
+                    elementLabel = "Shader " + std::to_string(index + 1);
+                if (terrainSplats)
+                    elementLabel = "Splat " + std::to_string(index);
+                else if (fixedArity && index < 3)
+                {
+                    static constexpr const char* limbLabels[]{"Root", "Middle", "Tip"};
+                    static constexpr const char* axisLabels[]{"X", "Y", "Z"};
+                    static constexpr const char* pairLabels[]{"First Bone", "Second Bone"};
+                    elementLabel = label == "sourceBones" ? limbLabels[index] :
+                        parentKey == "disabled_collision_pairs" && index < 2 ? pairLabels[index] : axisLabels[index];
+                }
+                if (!MatchesSerializedProperty(elementLabel, value.arrayItems[index], query, audioSnapshot) &&
+                    !(audioSnapshot && label == "buses" && MatchesAudioSnapshotOverride(query)))
+                {
+                    ++index;
+                    continue;
+                }
                 const std::string elementPointer = pointer + "/" + std::to_string(index);
-                if (!readOnly)
+                if (!readOnly && !fixedArity)
                 {
                     ImGui::PushID(elementPointer.c_str());
-                    if(componentType=="Cloth" && label=="pins")
+                    if ((componentType == "Cloth" && label == "pins") ||
+                        (renderPass && pointer == "/asset/shaders"))
                     {
                         ImGui::BeginDisabled(index==0);
                         if(ImGui::SmallButton("Up")){std::swap(value.arrayItems[index],value.arrayItems[index-1]);changed=true;}
@@ -1475,7 +2288,14 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                         if(ImGui::SmallButton("Down")){std::swap(value.arrayItems[index],value.arrayItems[index+1]);changed=true;}
                         ImGui::EndDisabled();ImGui::SameLine();
                     }
-                    if (ImGui::SmallButton("Remove"))
+                    const bool requiredPassEntry = renderPass &&
+                        (((pointer == "/asset/shaders" || passParameterValue) && value.arrayItems.size() == 1) ||
+                         (pointer == "/asset/buffers" &&
+                             Vans::ReadSerializedStringField(value.arrayItems[index], "role") == "instanceInput"));
+                    ImGui::BeginDisabled(requiredPassEntry || (terrainLayers && value.arrayItems.size() == 1));
+                    const bool remove = ImGui::SmallButton("Remove");
+                    ImGui::EndDisabled();
+                    if (remove)
                     {
                         value.arrayItems.erase(value.arrayItems.begin() + static_cast<std::ptrdiff_t>(index));
                         changed = true;
@@ -1486,16 +2306,36 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                     ImGui::PopID();
                 }
                 changed |= DrawSerializedValue(
-                    "Element " + std::to_string(index),
+                    elementLabel,
                     value.arrayItems[index],
                     elementPointer,
                     readOnly,
                     componentType,
-                    label);
+                    label,
+                    query);
                 ++index;
             }
-            if (!readOnly)
+            if (!readOnly && !fixedArity)
             {
+                if (componentType == "Vehicle" && label == "tireObjects" && ImGui::BeginMenu("Add Tire"))
+                {
+                    if (const auto* document = m_SceneDocuments.Document())
+                    {
+                        const auto snapshot = document->CreateSnapshot();
+                        std::set<std::string> names;
+                        if (const auto* entities = Vans::FindObjectField(snapshot.Root(), "entities"))
+                            for (const auto& entity : entities->arrayItems)
+                            {
+                                const auto name = Vans::ReadSerializedStringField(entity, "name");
+                                if (!name.empty() && names.insert(name).second && ImGui::MenuItem(name.c_str()))
+                                {
+                                    value.arrayItems.push_back(Vans::VansSerializedValue::String(name));
+                                    changed = true;
+                                }
+                            }
+                    }
+                    ImGui::EndMenu();
+                }
                 if(const auto* field=NavigationField(m_NavigationSchema,componentType,label,m_NavigationActiveMap))
                 {
                     if(!field->choices.empty() && ImGui::BeginMenu("Add Item"))
@@ -1516,6 +2356,42 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                         { value.arrayItems.push_back(field->arrayElement); changed=true; }
                         ImGui::EndDisabled();
                     }
+                }
+                if (renderPass && query.empty())
+                {
+                    using Value = RenderPassValue;
+                    const bool boundCollection = pointer == "/asset/buffers" || pointer == "/asset/textures";
+                    const bool bindingsFull = boundCollection && m_AssetDocuments &&
+                        NextRenderPassBinding(m_AssetDocuments->sourceDocument.SerializedRootSnapshot()) >
+                            Vans::VansProjectRenderPassDescriptorBindingLimit;
+                    const auto add = [&](const char* caption, std::size_t maximum, auto makeEntry)
+                    {
+                        const bool canAdd = value.arrayItems.size() < maximum && !bindingsFull;
+                        ImGui::BeginDisabled(!canAdd);
+                        if (ImGui::SmallButton(caption) && canAdd)
+                        {
+                            value.arrayItems.push_back(makeEntry());
+                            changed = true;
+                        }
+                        ImGui::EndDisabled();
+                        if (bindingsFull && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip("Descriptor bindings 1–31 are all in use.");
+                    };
+                    if (pointer == "/asset/shaders")
+                        add("Add Shader", 64, [] { return Value::Object({}); });
+                    else if (pointer == "/asset/filter/layers")
+                        add("Add Layer", 64, [] { return Value::String({}); });
+                    else if (pointer == "/asset/buffers")
+                        add("Add Buffer", Vans::VansProjectRenderPassBufferLimit, [&] {
+                            return DefaultRenderPassBuffer(NextRenderPassName(value, "buffer"), false, 0);
+                        });
+                    else if (pointer == "/asset/textures")
+                        add("Add Texture", Vans::VansProjectRenderPassSampledTextureLimit, [&] {
+                            return Value::Object({{"name", Value::String(NextRenderPassName(value, "texture"))},
+                                {"asset", Value::Object({})}, {"binding", Value::Int(0)}});
+                        });
+                    else if (passParameterValue)
+                        add("Add Component", 64, [] { return Value::Float(0); });
                 }
 				changed |= DrawParticleModuleAddMenu(value, pointer, m_ParticleSchema);
 				if (std::optional<Vans::VansSerializedValue> defaultElement =
@@ -1559,15 +2435,20 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
         {
             ImGui::TextDisabled("%lld", static_cast<long long>(edited));
         }
-        else if (pointer == "/meta/settings/maxResidentDimension")
+        else if (pointer == "/meta/settings/maxResidentDimension" ||
+            (renderPass && ((label == "offset" && pointer.rfind("/asset/parameters/", 0) == 0) ||
+                (label == "stride" && pointer.rfind("/asset/buffers/", 0) == 0))))
         {
-            const std::int64_t step = 256;
+            const std::int64_t step = renderPass ? 16 : 256;
             if (ImGui::InputScalar("##value", ImGuiDataType_S64, &edited, &step))
             {
                 value = Vans::VansSerializedValue::Int(edited);
                 changed = true;
             }
-            ImGui::SetItemTooltip("0 = original resolution; positive values cap the longest GPU mip edge in pixels");
+            if (renderPass)
+                ImGui::SetItemTooltip("Byte count, aligned to 16");
+            else
+                ImGui::SetItemTooltip("0 = original resolution; positive values cap the longest GPU mip edge in pixels");
         }
         else if (IsNormalizedField(label))
         {
@@ -1578,7 +2459,7 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                 changed = true;
             }
         }
-        else if (AudioControlAssetScalarLimits(label, pointer, minValue, maxValue, speed))
+        else if (AudioControlAssetScalarLimits(label, pointer, componentType, minValue, maxValue, speed))
         {
             float numeric = static_cast<float>(edited);
             if (ImGui::DragFloat("##value", &numeric, speed, minValue, maxValue, "%.3f"))
@@ -1674,12 +2555,15 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
         BeginProperty(label);
         if (readOnly)
             ImGui::TextDisabled("%.4f", edited);
-        else if (componentType == "HairPhysics" || componentType == "Cloth")
+        else if (componentType == "HairPhysics" || componentType == "Cloth" ||
+            componentType == "RagdollProfile")
         {
             // Compliance and fixed timestep need scientific precision; the
             // generic three-decimal drag would round useful values to zero.
             double precise = value.floatValue;
-            if (ImGui::InputDouble("##value", &precise, 0.0, 0.0, "%.7g", ImGuiInputTextFlags_EnterReturnsTrue))
+            const auto flags = componentType == "RagdollProfile" ? ImGuiInputTextFlags_None :
+                ImGuiInputTextFlags_EnterReturnsTrue;
+            if (ImGui::InputDouble("##value", &precise, 0.0, 0.0, "%.7g", flags))
             {
                 value = Vans::VansSerializedValue::Float(precise);
                 changed = true;
@@ -1701,7 +2585,7 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                 changed = true;
             }
         }
-        else if (AudioControlAssetScalarLimits(label, pointer, minValue, maxValue, speed))
+        else if (AudioControlAssetScalarLimits(label, pointer, componentType, minValue, maxValue, speed))
         {
             if (ImGui::DragFloat("##value", &edited, speed, minValue, maxValue, "%.3f"))
             {
@@ -1765,7 +2649,9 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
         BeginProperty(label);
         if (readOnly)
         {
-            ImGui::TextDisabled("%s", current.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", current.c_str());
+            ImGui::PopStyleColor();
         }
         else if(const auto* field=NavigationField(m_NavigationSchema,componentType,parentKey=="data"?label:parentKey,m_NavigationActiveMap))
         {
@@ -1839,7 +2725,30 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
 				ImGui::EndCombo();
 			}
 		}
-		else if (const auto* options = EnumOptions(label))
+		else if (const auto* options = ProfileEnumOptions(componentType, parentKey, label))
+        {
+            if (ImGui::BeginCombo("##value", current.c_str()))
+            {
+                for (const char* option : *options)
+                    if (ImGui::Selectable(option, current == option) && current != option)
+                    {
+                        value = Vans::VansSerializedValue::String(option);
+                        changed = true;
+                    }
+                ImGui::EndCombo();
+            }
+        }
+        else if (IsAudioMixAsset(componentType) &&
+            (label == "bus" || label == "triggerBus" || label == "targetBus"))
+        {
+            auto name = current;
+            if (DrawAudioBusName(name))
+            {
+                value = Vans::VansSerializedValue::String(std::move(name));
+                changed = true;
+            }
+        }
+        else if (const auto* options = EnumOptions(label, componentType, parentKey))
         {
             if (ImGui::BeginCombo("##value", current.c_str()))
             {
@@ -1895,21 +2804,21 @@ bool VansInspectorWindow::Impl::DrawClothData(Vans::EditorAPI::IClothEditorAPI& 
     ImGui::BeginDisabled(!status.configured);
     if (ImGui::Button(status.preview?"Stop Cloth Preview":"Preview Cloth"))
         api.SetClothPreview(entityGuid,!status.preview,!status.preview,draft.error);
-    ImGui::SameLine();
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Reset Cloth").x + ImGui::GetStyle().FramePadding.x * 2);
     if (ImGui::Button("Reset Cloth")) api.SetClothPreview(entityGuid,status.preview,true,draft.error);
     ImGui::EndDisabled();
-    ImGui::Text("Fixed ticks %u | Integration samples %u",status.steps,status.substeps);
-    ImGui::Text("Native iterations %u | Dropped catch-up time %.4f s",status.nativeIterations,status.droppedSeconds);
-    ImGui::Text("Contacts %u | Stretch %.4f",status.contacts,status.maximumStretchRatio);
-    ImGui::Text("Presentation corrections %u | Maximum %.6f m",status.presentationCorrections,status.maximumPresentationCorrection);
-    ImGui::SliderFloat("Simulation detail",&draft.simulationBake.triangleRatio,.05f,1.f,"%.2f");
-    ImGui::InputFloat("Maximum surface error (m)",&draft.simulationBake.maximumErrorMeters,.001f,.005f,"%.4f");
+    ImGui::TextWrapped("Fixed ticks %u | Integration samples %u",status.steps,status.substeps);
+    ImGui::TextWrapped("Native iterations %u | Dropped catch-up time %.4f s",status.nativeIterations,status.droppedSeconds);
+    ImGui::TextWrapped("Contacts %u | Stretch %.4f",status.contacts,status.maximumStretchRatio);
+    ImGui::TextWrapped("Presentation corrections %u | Maximum %.6f m",status.presentationCorrections,status.maximumPresentationCorrection);
+    VansEditorWidgets::PropertyRow("Simulation detail", [&] { return ImGui::SliderFloat("##detail",&draft.simulationBake.triangleRatio,.05f,1.f,"%.2f"); });
+    VansEditorWidgets::PropertyRow("Maximum surface error (m)", [&] { return ImGui::InputFloat("##error",&draft.simulationBake.maximumErrorMeters,.001f,.005f,"%.4f"); });
     if(ImGui::Button("Bake Simulation Mesh"))
     {
         Value baked;
         if(api.BakeClothSimulationMesh(entityGuid,draft.edited,draft.simulationBake,baked,draft.error))draft.edited=std::move(baked);
     }
-    ImGui::SameLine();
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Use Source Simulation").x + ImGui::GetStyle().FramePadding.x * 2);
     if(ImGui::Button("Use Source Simulation"))
         if(auto* meshBinding=Vans::FindObjectField(draft.edited,"meshBinding"))
             if(auto* simulation=Vans::FindObjectField(*meshBinding,"simulationMesh"))*simulation=Value{};
@@ -1934,13 +2843,13 @@ bool VansInspectorWindow::Impl::DrawClothData(Vans::EditorAPI::IClothEditorAPI& 
                 (!status.preview || api.SetClothPreview(entityGuid,false,false,draft.error)))
                 selection.BeginClothVertices(entityGuid,draft.mesh.fingerprint);
         }
-        if(ImGui::InputInt("Pin vertex",&draft.vertex) && selecting && draft.vertex>=0 &&
+        if(VansEditorWidgets::PropertyRow("Pin vertex", [&] { return ImGui::InputInt("Pin vertex",&draft.vertex); }) && selecting && draft.vertex>=0 &&
             static_cast<std::size_t>(draft.vertex)<draft.mesh.positions.size())selection.SelectClothVertex(std::uint32_t(draft.vertex));
         const bool vertexValid=draft.vertex>=0 && static_cast<std::size_t>(draft.vertex)<draft.mesh.positions.size();
         if (vertexValid)
         {
             const auto& p=draft.mesh.positions[draft.vertex];
-            ImGui::TextDisabled("Model position: %.6f, %.6f, %.6f",p.x,p.y,p.z);
+            ImGui::TextWrapped("Model position: %.6f, %.6f, %.6f",p.x,p.y,p.z);
         }
         ImGui::BeginDisabled(!vertexValid || !pins);
         if (ImGui::Button("Pin selected vertex"))
@@ -1953,9 +2862,10 @@ bool VansInspectorWindow::Impl::DrawClothData(Vans::EditorAPI::IClothEditorAPI& 
                 {"vertex",Value::Int(draft.vertex)},{"influences",Value::Array({})}}));
         }
         ImGui::EndDisabled();
-        ImGui::InputInt("Seam vertex A",&draft.seamA);ImGui::InputInt("Seam vertex B",&draft.seamB);
-        ImGui::SameLine();
+        VansEditorWidgets::PropertyRow("Seam vertex A", [&] { return ImGui::InputInt("Seam vertex A",&draft.seamA); });
+        VansEditorWidgets::PropertyRow("Seam vertex B", [&] { return ImGui::InputInt("Seam vertex B",&draft.seamB); });
         if(ImGui::SmallButton("Use selected vertex for A"))draft.seamA=draft.vertex;
+        VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Use selected vertex for B").x + ImGui::GetStyle().FramePadding.x * 2);
         if(ImGui::SmallButton("Use selected vertex for B"))draft.seamB=draft.vertex;
         const bool seamValid=groups && draft.seamA>=0 && draft.seamB>=0 && draft.seamA!=draft.seamB &&
             static_cast<std::size_t>(draft.seamA)<draft.mesh.positions.size() && static_cast<std::size_t>(draft.seamB)<draft.mesh.positions.size();
@@ -1987,7 +2897,7 @@ bool VansInspectorWindow::Impl::DrawClothData(Vans::EditorAPI::IClothEditorAPI& 
             if (pins) for (auto& pin:pins->arrayItems) Vans::SetSerializedObjectField(pin,"influences",Value::Array({}));
         }
         ImGui::TextWrapped("Animation pins require 1-4 bones with weights totaling one. Parent the Cloth root beneath the selected animation source before applying. Collision proxies may follow bones or sockets through their Transform parent.");
-        if (ImGui::Button("Rebind current mesh and clear pins/seams"))
+        if (ImGui::Button("Rebind mesh / clear pins"))
         {
             if (api.GetClothAuthoringMesh(entityGuid,draft.mesh,draft.error))
             {
@@ -2014,7 +2924,7 @@ bool VansInspectorWindow::Impl::DrawClothData(Vans::EditorAPI::IClothEditorAPI& 
     {
         auto& weatherAPI=static_cast<Vans::EditorAPI::ISceneSettingsEditorAPI&>(*m_ActiveAPI);
         const auto wind=weatherAPI.GetWindWeatherSettings();
-        ImGui::Text("Weather wind: %.2f m/s | X %.2f, Z %.2f",wind.speedMetersPerSecond,wind.directionX,wind.directionZ);
+        ImGui::TextWrapped("Weather wind: %.2f m/s | X %.2f, Z %.2f",wind.speedMetersPerSecond,wind.directionX,wind.directionZ);
         if(ImGui::SmallButton("Open Scene weather settings"))Vans::VansEditorSelectionService::Get().SelectScene("ClothWeather");
     }
     for (auto& field:draft.edited.objectFields)
@@ -2024,16 +2934,19 @@ bool VansInspectorWindow::Impl::DrawClothData(Vans::EditorAPI::IClothEditorAPI& 
     {
         data=draft.edited;applied=true;
     }
-    ImGui::SameLine();
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Discard Cloth Edits").x + ImGui::GetStyle().FramePadding.x * 2);
     if (ImGui::Button("Discard Cloth Edits"))
-    { draft.edited=data;draft.original=data;draft.error.clear(); }
+    {
+        draft.edited=data;draft.original=data;draft.error.clear();
+        m_EntityEditError.clear();
+    }
     if (!draft.error.empty()) ImGui::TextWrapped("%s",draft.error.c_str());
     return applied;
 }
 
 bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI& api,
     Vans::VansSerializedValue& component,
-    const std::string& pointer, bool& removeRequested)
+    const std::string& pointer, std::string_view query, bool& displayed, bool& removeRequested)
 {
 	Vans::EditorAPI::IAssetAuthoringEditorAPI& assetAuthoringAPI = api;
 	Vans::EditorAPI::IAssetEditorAPI& assetAPI = api;
@@ -2041,6 +2954,39 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
         component = Vans::VansSerializedValue::Object({});
 
     const std::string type = Vans::ReadSerializedStringField(component, "type", "Component");
+    std::optional<Vans::VansSerializedValue> scriptDisplayData;
+    std::vector<Vans::LuaScriptFieldDescriptor> scriptFieldDescriptors;
+    const auto prepareScriptDisplay = [&](const Vans::VansSerializedValue& data) -> Vans::VansSerializedValue&
+    {
+        if (!scriptDisplayData)
+        {
+            scriptDisplayData = data;
+            MergeLuaScriptFieldDefaults(
+                *scriptDisplayData,
+                assetAuthoringAPI,
+                static_cast<Vans::EditorAPI::IProjectEditorAPI&>(api).GetProjectScriptSearchPaths(),
+                &scriptFieldDescriptors);
+        }
+        return *scriptDisplayData;
+    };
+    if (MatchesPropertyLabel(type, query))
+        query = {};
+    else
+    {
+        const auto* data = Vans::FindObjectField(component, "data");
+        if (!data || data->kind != Vans::VansSerializedValue::Kind::Object)
+            return false;
+        const bool hasMatchingControl = (type == "ModelRenderer" &&
+            (MatchesPropertyLabel("Texture Streaming", query) ||
+                (Vans::ReadSerializedStringField(*data, "renderType") == "decal" &&
+                    MatchesPropertyLabel("Decal Sort Priority", query)))) ||
+            (Vans::VansComponentTypeCatalog::HasTrait(type, Vans::VansComponentTypeTrait::Light) &&
+                !Vans::FindObjectField(*data, "cookie") && MatchesPropertyLabel("Cookie", query));
+        if (!hasMatchingControl &&
+            !MatchesSerializedProperty({}, type == "Script" ? prepareScriptDisplay(*data) : *data, query))
+            return false;
+    }
+    displayed = true;
     ImGui::PushID(pointer.c_str());
     bool enabled = Vans::ReadSerializedBoolField(component, "enabled", true);
     const auto header = VansEditorWidgets::ComponentHeader(type.c_str(), enabled);
@@ -2069,7 +3015,8 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
     }
     if (ImGui::BeginPopupContextItem("ComponentMenu"))
     {
-        if (type != "Transform" && ImGui::MenuItem("Remove Component")) removeRequested = true;
+        if (type != "Transform" &&
+            VansEditorWidgets::MenuItem("Remove Component", u8"移除组件")) removeRequested = true;
         ImGui::TextDisabled("ID: %s", Vans::ReadSerializedStringField(component, "id").c_str());
         ImGui::EndPopup();
     }
@@ -2083,17 +3030,29 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
             data = Vans::FindObjectField(component, "data");
         }
 
-        std::vector<Vans::LuaScriptFieldDescriptor> scriptFieldDescriptors;
+        const bool headerChanged = changed;
+        changed = false;
+        Vans::VansSerializedValue* authoredData = data;
         if (type == "Script")
         {
-            changed |= MergeLuaScriptFieldDefaults(
-                *data,
-                assetAuthoringAPI,
-                &scriptFieldDescriptors);
+            // 选择或展开组件不能把脚本发现的缺省值写入场景和 Undo。
+            data = &prepareScriptDisplay(*data);
         }
 
         if (data && data->kind == Vans::VansSerializedValue::Kind::Object)
         {
+            if (Vans::VansComponentTypeCatalog::HasTrait(type, Vans::VansComponentTypeTrait::Light) &&
+                !Vans::FindObjectField(*data, "cookie") &&
+                (query.empty() || MatchesPropertyLabel("Cookie", query)) &&
+                ImGui::Button("Add Cookie Settings"))
+            {
+                const auto defaults = Vans::VansComponentTypeCatalog::CreateDefaultData(type);
+                if (const auto* cookie = Vans::FindObjectField(defaults, "cookie"))
+                {
+                    data->objectFields.emplace_back("cookie", *cookie);
+                    changed = true;
+                }
+            }
             if (type == "Cloth")
                 changed |= DrawClothData(api,*data,Vans::ReadSerializedStringField(component,"id"),pointer+"/data");
             if (type == "HairPhysics")
@@ -2133,13 +3092,13 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                 ImGui::BeginDisabled(!status.configured);
                 if (ImGui::Button(status.preview ? "Stop preview" : "Start preview"))
                     hairAPI.SetHairPhysicsPreview(entityGuid, !status.preview, !status.preview, m_Error);
-                ImGui::SameLine();
+                VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Reset simulation").x + ImGui::GetStyle().FramePadding.x * 2);
                 if (ImGui::Button("Reset simulation"))
                     hairAPI.SetHairPhysicsPreview(entityGuid, status.preview, true, m_Error);
                 ImGui::EndDisabled();
-                ImGui::Text("Guides %u | Segments %u | Substeps %u | Contacts %u", status.guides, status.segments, status.steps, status.contacts);
-                ImGui::Text("Additional scalp vertices %u | Additional guide points %u", status.attachedVertices, status.attachedPoints);
-                ImGui::Text("Length ratio %.4f | Colliders %u | Dropped time %.4f s", status.maximumStretchRatio, status.colliders, status.droppedSeconds);
+                ImGui::TextWrapped("Guides %u | Segments %u | Substeps %u | Contacts %u", status.guides, status.segments, status.steps, status.contacts);
+                ImGui::TextWrapped("Additional scalp vertices %u | Additional guide points %u", status.attachedVertices, status.attachedPoints);
+                ImGui::TextWrapped("Length ratio %.4f | Colliders %u | Dropped time %.4f s", status.maximumStretchRatio, status.colliders, status.droppedSeconds);
                 if (status.unsupportedColliders) ImGui::TextWrapped("%u nearby shapes require sphere/capsule proxies for hair collision.", status.unsupportedColliders);
                 if (status.colliderBudgetExceeded) ImGui::TextWrapped("Hair collision query reached its shape budget.");
                 if (!status.diagnostic.empty()) ImGui::TextWrapped("%s", status.diagnostic.c_str());
@@ -2165,15 +3124,16 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
 			}
             const bool navigation=type=="NavigationSurface" || type=="NavigationSource" || type=="NavigationModifier" || type=="NavigationAgent" || type=="NavigationObstacle" || type=="NavigationLink";
             if(navigation) changed|=DrawNavigationData(api,*data,type,Vans::ReadSerializedStringField(component,"id"),pointer);
-            if (type == "ModelRenderer")
+            if (type == "ModelRenderer" && MatchesPropertyLabel("Texture Streaming", query))
             {
                 using Policy = Vans::VansTextureStreamingNode;
-                auto* editor = VansEditorWindow::GetSceneEditService();
+                auto* editor = m_SceneDocuments.EditService();
                 const auto policy = Vans::ParseTextureStreamingNode(
                     Vans::ReadSerializedStringField(*data, "textureStreaming", "Inherit"));
                 const bool preparing = editor && editor->IsPreparingEdit();
                 ImGui::BeginDisabled(!editor || preparing || static_cast<bool>(m_SceneEntityDraft));
-                if (ImGui::BeginCombo("Texture Streaming", policy ? Vans::TextureStreamingNodeName(*policy) : "Invalid"))
+                if (VansEditorWidgets::VansPropertyCombo combo{"Texture Streaming",
+                    policy ? Vans::TextureStreamingNodeName(*policy) : "Invalid"})
                 {
                     for (const auto option : {Policy::Inherit, Policy::Allow, Policy::Resident})
                     {
@@ -2189,24 +3149,23 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                                 {
                                     return render->PrepareSceneRenderResourceEdit(candidate, std::move(publication));
                                 });
+                            m_HasPreparedSceneEdit = true;
+                            m_EntityEditError = result ? std::string{} : result.message;
                             if (!result)
                                 VANS_LOG_WARN("[Inspector] " << result.message);
                         }
                         if (selected)
                             ImGui::SetItemDefaultFocus();
                     }
-                    ImGui::EndCombo();
                 }
                 ImGui::EndDisabled();
-                if (preparing)
-                    ImGui::TextDisabled("Preparing render resources...");
-                else if (editor && !editor->PreparedEditError().empty())
-                    ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error),
-                        "%s", editor->PreparedEditError().c_str());
+
             }
             if(!navigation && type!="Cloth") for (auto& [fieldName, fieldValue] : data->objectFields)
             {
                 if (type == "ModelRenderer" && fieldName == "textureStreaming")
+                    continue;
+                if (!MatchesSerializedProperty(fieldName, fieldValue, query))
                     continue;
                 if (type == "Script" &&
                     fieldName == "fields" &&
@@ -2217,7 +3176,8 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                         changed |= DrawSerializedLuaScriptFields(
                             fieldValue,
                             scriptFieldDescriptors,
-                            pointer + "/data/fields");
+                            pointer + "/data/fields",
+                            MatchesPropertyLabel(fieldName, query) ? std::string_view{} : query);
                         ImGui::TreePop();
                     }
                     continue;
@@ -2227,7 +3187,7 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                     (fieldName == "materialOverrides" || fieldName == "submeshMaterialOverrides") &&
                     fieldValue.kind == Vans::VansSerializedValue::Kind::Object)
                 {
-                    auto* editor = VansEditorWindow::GetSceneEditService();
+                    auto* editor = m_SceneDocuments.EditService();
                     ImGui::BeginDisabled(!editor || editor->IsPreparingEdit() || static_cast<bool>(m_SceneEntityDraft));
                     const auto materialSlot = Vans::VansEditorPropertyDescriptorRegistry::ProjectAssetReferenceSlot(
                         Vans::EditorAPI::AssetType::Material);
@@ -2238,7 +3198,8 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                     {
                         Vans::VansSerializedValue reference;
                         Vans::NormalizeObjectReferenceSlotValue(reference, materialSlot);
-                        if (DrawSerializedAssetReference(&assetAPI, "Material 0", reference, fieldPath + "/default", materialSlot) &&
+                        if (DrawSerializedAssetReference(&assetAPI, "Material 0", reference,
+                            fieldPath + "/default", materialSlot, m_AssetReferenceSearch) &&
                             !Vans::ReadObjectReferenceSlotHandle(reference, materialSlot).guid.empty())
                         {
                             Vans::SetSerializedObjectField(candidate, "default", std::move(reference));
@@ -2253,7 +3214,7 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                             const std::string label = fieldName == "submeshMaterialOverrides"
                                 ? "Submesh Material " + slotName : "Material " + std::to_string(slotIndex++);
                             edited |= DrawSerializedAssetReference(&assetAPI, label, slotValue,
-                                fieldPath + "/" + EscapePointerToken(slotName), materialSlot);
+                                fieldPath + "/" + EscapePointerToken(slotName), materialSlot, m_AssetReferenceSearch);
                         }
                     }
                     ImGui::EndDisabled();
@@ -2267,6 +3228,8 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                             {
                                 return render->PrepareSceneRenderResourceEdit(snapshot, std::move(publication), entity);
                             });
+                        m_HasPreparedSceneEdit = !result.requiresStructuralProjection;
+                        m_EntityEditError = result || result.requiresStructuralProjection ? std::string{} : result.message;
                         if (result.requiresStructuralProjection)
                         {
                             fieldValue = std::move(candidate);
@@ -2284,9 +3247,10 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
                     pointer + "/data/" + EscapePointerToken(fieldName),
                     false,
                     type,
-                    "data");
+                    "data",
+                    query);
             }
-            if (type == "ModelRenderer" &&
+            if (type == "ModelRenderer" && MatchesPropertyLabel("Decal Sort Priority", query) &&
                 Vans::ReadSerializedStringField(*data, "renderType", "opaque") == "decal")
             {
                 if (Vans::FindObjectField(*data, "decalSortPriority"))
@@ -2317,10 +3281,11 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
 			if (type == "LocalVolumetricFog")
 				DrawLocalVolumetricFogDiagnostics(assetAPI, assetAuthoringAPI, *data);
         }
+        if (type == "Script" && changed)
+            *authoredData = std::move(*scriptDisplayData);
+        changed |= headerChanged;
         ImGui::Unindent(8.0f);
     }
-    if (type == "Vehicle" && changed)
-        m_PendingVehicleRebuild = true;
     ImGui::PopID();
     return changed;
 }
@@ -2344,61 +3309,86 @@ void VansInspectorWindow::Impl::DrawSceneSubObject(
 		animationAPI.GetSceneSkeletonNodePose(request);
 	if (!pose.available)
 	{
-		ImGui::TextDisabled("The selected skeleton node is no longer available.");
+		ImGui::TextWrapped(u8"选中的骨骼节点已不可用。");
 		return;
 	}
 
-	auto drawTransform = [](const char* label,
+	const auto drawTransform = [](const char* id, const char* label,
 		const Vans::EditorAPI::RuntimeTransformSnapshot& transform)
 	{
-		if (!ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_DefaultOpen))
+		if (!VansEditorWidgets::SectionHeader(id, label, ImGuiTreeNodeFlags_DefaultOpen))
 			return;
 		if (!transform.available)
-			ImGui::TextDisabled("Unavailable");
+			ImGui::TextDisabled(u8"不可用");
 		else
 		{
-			ImGui::Text("Position  %.4f  %.4f  %.4f",
+			ImGui::TextWrapped(u8"位置  %.4f  %.4f  %.4f",
 				transform.position.x, transform.position.y, transform.position.z);
-            const auto& q=transform.rotation;
-            const auto degrees=glm::degrees(glm::eulerAngles(glm::quat(q.w,q.x,q.y,q.z)));
-            ImGui::Text("Rotation  %.3f  %.3f  %.3f",degrees.x,degrees.y,degrees.z);
-			ImGui::Text("Scale     %.4f  %.4f  %.4f",
+			const auto& q = transform.rotation;
+			const auto degrees = glm::degrees(glm::eulerAngles(glm::quat(q.w, q.x, q.y, q.z)));
+			ImGui::TextWrapped(u8"旋转  %.3f  %.3f  %.3f", degrees.x, degrees.y, degrees.z);
+			ImGui::TextWrapped(u8"缩放  %.4f  %.4f  %.4f",
 				transform.scale.x, transform.scale.y, transform.scale.z);
 		}
-		ImGui::TreePop();
+	};
+	const auto drawIdentity = [](const char* label, const std::string& value)
+	{
+		ImGui::TextDisabled("%s", label);
+		ImGui::TextWrapped("%s", value.c_str());
 	};
 
-	ImGui::TextUnformatted(pose.name.c_str());
-	ImGui::TextDisabled(handle.subObjectKind == Vans::SceneSubObjectKind::Bone
-		? "Animated Bone (read-only pose)" : "Rig Socket (read-only runtime pose)");
-	VansGraphics::VansEditorWidgets::TaskSpacing();
-	ImGui::Text("Owner Entity: %s", pose.entityGuid.c_str());
-	ImGui::Text("Animation Component: %s", pose.animationComponentGuid.c_str());
-	ImGui::Text("Skeleton: %s", pose.skeletonGuid.c_str());
-	ImGui::Text("Pose Revision: %llu",
-		static_cast<unsigned long long>(pose.poseRevision));
-	ImGui::Text(handle.subObjectKind == Vans::SceneSubObjectKind::Bone
-		? "Bone GUID: %s" : "Socket GUID: %s", pose.anchorGuid.c_str());
-	if (!pose.boneGuid.empty() && handle.subObjectKind == Vans::SceneSubObjectKind::Socket)
-		ImGui::Text("Bone GUID: %s", pose.boneGuid.c_str());
-	if (!pose.canonicalPath.empty())
-		ImGui::Text("Path: %s", pose.canonicalPath.c_str());
-	drawTransform(handle.subObjectKind == Vans::SceneSubObjectKind::Socket
-		? "Socket Offset" : "Local Transform", pose.localTransform);
-	drawTransform("Model Transform", pose.modelTransform);
-	drawTransform("World Transform", pose.worldTransform);
+	const bool isSocket = handle.subObjectKind == Vans::SceneSubObjectKind::Socket;
+	VansEditorWidgets::ObjectHeading(pose.name.c_str(),
+		isSocket ? u8"Socket（只读运行时姿态）" : u8"动画骨骼（只读姿态）");
+	VansEditorWidgets::TaskSpacing();
+	if (VansEditorWidgets::SectionHeader("Anchor Identity", u8"锚点标识", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		drawIdentity(u8"所属实体 GUID", pose.entityGuid);
+		drawIdentity(u8"动画组件 GUID", pose.animationComponentGuid);
+		drawIdentity(u8"骨架 GUID", pose.skeletonGuid);
+		drawIdentity(isSocket ? "Socket GUID" : u8"骨骼 GUID", pose.anchorGuid);
+		if (isSocket && !pose.boneGuid.empty())
+			drawIdentity(u8"骨骼 GUID", pose.boneGuid);
+		if (!pose.canonicalPath.empty())
+			drawIdentity(u8"骨骼路径", pose.canonicalPath);
+		drawIdentity(u8"姿态版本", std::to_string(pose.poseRevision));
+	}
+	if (isSocket)
+		drawTransform("Socket Offset", u8"Socket 偏移", pose.localTransform);
+	else
+		drawTransform("Local Transform", u8"局部变换", pose.localTransform);
+	drawTransform("Model Transform", u8"模型变换", pose.modelTransform);
+	drawTransform("World Transform", u8"世界变换", pose.worldTransform);
 }
 
 void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAPI& api)
 {
 	Vans::EditorAPI::IAssetAuthoringEditorAPI& assetAuthoringAPI = api;
+	Vans::EditorAPI::IAssetEditorAPI& assetAPI = api;
 	Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI = api;
 	Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI = api;
-    Vans::VansSceneDocument* document = VansEditorWindow::GetSceneDocument();
-    Vans::VansSceneEditService* editor = VansEditorWindow::GetSceneEditService();
+    Vans::VansSceneDocument* document = m_SceneDocuments.Document();
+    Vans::VansSceneEditService* editor = m_SceneDocuments.EditService();
     if (!document || !editor) return;
     const std::string& selected = Vans::VansEditorSelectionService::Get().EntityGuid();
+    if (m_EntityDocument != document || m_EntityGuid != selected)
+    {
+        m_EntityDocument = document;
+        m_EntityGuid = selected;
+        m_EntityEditError.clear();
+        m_LodBuildMessage.clear();
+        m_HasPreparedSceneEdit = false;
+        m_Error.clear();
+    }
     const auto sceneSnapshot = document->CreateSnapshot();
+    if (m_EntityFeedbackState != sceneSnapshot.stateId)
+    {
+        m_EntityEditError.clear();
+        m_HasPreparedSceneEdit = false;
+        m_EntityFeedbackState = sceneSnapshot.stateId;
+    }
+    if (editor->IsPreparingEdit())
+        m_HasPreparedSceneEdit = true;
     const Vans::VansSerializedValue& sceneRoot = sceneSnapshot.Root();
     const Vans::VansSerializedValue* entities = Vans::FindObjectField(sceneRoot, "entities");
     if (!entities || entities->kind != Vans::VansSerializedValue::Kind::Array)
@@ -2433,9 +3423,29 @@ void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAP
         }
         ImGui::PopFont();
         ImGui::TextDisabled("Entity %s", selected.substr(0, 8).c_str());
-        VansGraphics::VansEditorWidgets::TaskSpacing();
+        if (editor->IsPreparingEdit())
+            ImGui::TextDisabled("Preparing render resources...");
+        else
+        {
+            const auto& error = m_HasPreparedSceneEdit && !editor->PreparedEditError().empty()
+                ? editor->PreparedEditError() : m_EntityEditError;
+            if (!error.empty())
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Error));
+                ImGui::TextWrapped("%s", error.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        const bool queryChanged = DrawPropertyFilter("##PropertyFilter", m_PropertySearch, m_FilteredPropertyStorage);
+        const std::string propertyQuery = Lower(m_PropertySearch);
 
         VansEditorWidgets::VansScrollableBody properties("EntityProperties", ImGui::GetFrameHeightWithSpacing());
+        if (queryChanged)
+            ImGui::SetScrollY(0.0f);
+        auto* propertyStorage = ImGui::GetStateStorage();
+        if (!propertyQuery.empty())
+            ImGui::SetStateStorage(&m_FilteredPropertyStorage);
+        bool displayed = false;
         Vans::VansSerializedValue* editedComponents =
             Vans::FindObjectField(editedEntity, "components");
         if (editedComponents && editedComponents->kind == Vans::VansSerializedValue::Kind::Array)
@@ -2460,7 +3470,7 @@ void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAP
             {
                 bool remove = false;
                 const bool componentChanged=DrawComponent(api, editedComponents->arrayItems[componentIndex],
-                    pointer + "/components/" + std::to_string(componentIndex), remove);
+                    pointer + "/components/" + std::to_string(componentIndex), propertyQuery, displayed, remove);
                 changed|=componentChanged;
                 const bool cloth=Vans::ReadSerializedStringField(editedComponents->arrayItems[componentIndex],"type")=="Cloth";
                 clothComponentEdited|=cloth && (componentChanged || remove);
@@ -2482,13 +3492,15 @@ void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAP
 			for (Vans::VansSerializedValue& component : editedComponents->arrayItems)
 			{
 				if (Vans::ReadSerializedStringField(component, "type") != "LODGroup") continue;
+                if (!MatchesPropertyLabel("LODGroup", propertyQuery) &&
+                    !MatchesPropertyLabel("Generate / Refresh LOD Assets", propertyQuery)) continue;
+                displayed = true;
 				if (ImGui::Button("Generate / Refresh LOD Assets", ImVec2(-1.0f, 0.0f)))
 				{
 					Vans::EditorAPI::ModelLodBuildRequest request;
 					request.entityGuid = selected;
 					const auto built = assetAuthoringAPI.BuildModelLods(request);
-					static std::string lodBuildMessage;
-					lodBuildMessage = built.message;
+					m_LodBuildMessage = built.message;
 					if (built.success)
 					{
 						using Value = Vans::VansSerializedValue;
@@ -2518,20 +3530,53 @@ void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAP
 							structuralRuntimeRebuild = true;
 						}
 					}
-					if (!lodBuildMessage.empty()) ImGui::TextWrapped("%s", lodBuildMessage.c_str());
 				}
+                if (!m_LodBuildMessage.empty()) ImGui::TextWrapped("%s", m_LodBuildMessage.c_str());
 			}
         }
 
+        if (!propertyQuery.empty() && !displayed)
+            ImGui::TextDisabled(u8"没有匹配的属性");
+        ImGui::SetStateStorage(propertyStorage);
         properties.Close();
-        if (ImGui::Button("Add Component", ImVec2(-1.0f, 0.0f))) ImGui::OpenPopup("AddComponent");
+        if (ImGui::Button(u8"+ 添加组件###Add Component", ImVec2(-1.0f, 0.0f)))
+        {
+            m_AddComponentSearch.clear();
+            ImGui::OpenPopup("AddComponent");
+        }
+        if (ImGui::IsPopupOpen("AddComponent"))
+        {
+            const ImVec2 buttonMin = ImGui::GetItemRectMin();
+            const ImVec2 buttonMax = ImGui::GetItemRectMax();
+            const auto& viewport = *ImGui::GetWindowViewport();
+            const float spacing = ImGui::GetStyle().ItemSpacing.y;
+            const float above = buttonMin.y - viewport.WorkPos.y - spacing;
+            const float below = viewport.WorkPos.y + viewport.WorkSize.y - buttonMax.y - spacing;
+            const float rowHeight = ImGui::GetFrameHeightWithSpacing();
+            const float preferredHeight = rowHeight * 12.0f;
+            const bool openAbove = above >= preferredHeight || above >= below;
+            const float height = std::clamp(openAbove ? above : below, rowHeight * 3.0f, preferredHeight);
+            const float width = std::min(buttonMax.x - buttonMin.x, rowHeight * 12.0f);
+            ImGui::SetNextWindowPos(ImVec2(buttonMax.x, openAbove ? buttonMin.y - spacing : buttonMax.y + spacing),
+                ImGuiCond_Always, ImVec2(1.0f, openAbove ? 1.0f : 0.0f));
+            ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
+        }
         if (ImGui::BeginPopup("AddComponent"))
         {
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ComponentFilter", u8"搜索组件…", &m_AddComponentSearch,
+                ImGuiInputTextFlags_EscapeClearsAll);
+            ImGui::BeginChild("ComponentChoices");
+            const std::string componentQuery = Lower(m_AddComponentSearch);
+            bool hasComponent = false;
             for (const Vans::VansComponentTypeDescriptor& descriptor : Vans::VansComponentTypeCatalog::All())
             {
 				if (!descriptor.inspectorAddable)
 					continue;
 				const std::string type(descriptor.authoringType);
+                if (!MatchesPropertyLabel(type, componentQuery)) continue;
+                hasComponent = true;
 				const bool singleton = descriptor.singleton;
                 bool alreadyPresent = false;
                 if (singleton)
@@ -2561,6 +3606,35 @@ void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAP
                     editedComponents = Vans::FindObjectField(editedEntity, "components");
                 }
                 auto created=MakeSerializedComponent(type);
+                if (type == "Vehicle")
+                    Vans::SetSerializedObjectField(*Vans::FindObjectField(created, "data"), "bodyObject",
+                        Vans::VansSerializedValue::String(Vans::ReadSerializedStringField(editedEntity, "name")));
+                if (type == "ModelRenderer")
+                {
+                    const auto project = static_cast<Vans::EditorAPI::IProjectEditorAPI&>(api).GetProjectConfigSnapshot();
+                    const auto cube = std::find_if(project.runtimeAssetBindings.begin(), project.runtimeAssetBindings.end(),
+                        [](const auto& binding) { return binding.key == "cube"; });
+                    const auto resolved = cube != project.runtimeAssetBindings.end() ? assetAPI.ResolveAssetGuid(cube->value) :
+                        Vans::EditorAPI::AssetGuidResolution{};
+                    if (!resolved.found || resolved.asset.type != Vans::EditorAPI::AssetType::Model)
+                    {
+                        m_EntityEditError = "ModelRenderer requires the project's cube model binding; configure it in Project Settings.";
+                        continue;
+                    }
+                    const auto placement = runtimeSceneAPI.PrepareModelAssetPlacement({cube->value, {}});
+                    const Vans::VansSerializedValue* defaults = nullptr;
+                    if (placement.prepared && placement.sceneEntities.size() == 1)
+                        if (const auto* components = Vans::FindObjectField(placement.sceneEntities.front(), "components"))
+                            for (const auto& component : components->arrayItems)
+                                if (Vans::ReadSerializedStringField(component, "type") == "ModelRenderer")
+                                    defaults = Vans::FindObjectField(component, "data");
+                    if (!defaults)
+                    {
+                        m_EntityEditError = placement.message.empty() ? "The cube binding must prepare one model entity." : placement.message;
+                        continue;
+                    }
+                    *Vans::FindObjectField(created, "data") = *defaults;
+                }
                 if (type=="Cloth")
                 {
                     Vans::EditorAPI::ClothAuthoringMesh mesh;
@@ -2576,23 +3650,36 @@ void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAP
                 structuralRuntimeRebuild|=type!="Cloth";
                 ImGui::CloseCurrentPopup();
             }
+            if (!hasComponent)
+                ImGui::TextDisabled(u8"没有匹配的组件");
+            ImGui::EndChild();
             ImGui::EndPopup();
         }
-        if (m_SceneEntityDraft && (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || !ImGui::IsAnyItemActive() ||
+        if (m_SceneEntityDraft && (ImGui::GetActiveID() != m_SceneEntityDraft->activeItem ||
+            !ImGui::IsAnyItemActive() ||
+            (m_SceneEntityDraft->textInput ? !ImGui::GetIO().WantTextInput : !ImGui::IsMouseDown(ImGuiMouseButton_Left)) ||
             !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))) changed = true;
+        if (changed && Vans::SerializedValuesEqual(selectedEntity, editedEntity))
+        {
+            const auto restore = Vans::BuildRuntimeEntityPreviewChange(selectedEntity);
+            if (m_SceneEntityDraft && !restore.Empty() && !sceneInteractionAPI.ApplyRuntimeEntityPreviewChange(restore))
+                VansEditorWindow::ReloadCurrentSceneForEditing();
+            m_SceneEntityDraft.reset();
+            return;
+        }
         if (changed)
         {
-            const bool discreteStructureEdit = structuralRuntimeRebuild;
-            if (!m_PendingVehicleRebuild)
-                structuralRuntimeRebuild |= Vans::RequiresRuntimeEntityRebuild(selectedEntity, editedEntity);
-            if (!discreteStructureEdit && !m_PendingObjectReferenceEdit && ImGui::IsAnyItemActive() &&
-                ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::GetIO().WantTextInput &&
+            structuralRuntimeRebuild |= Vans::RequiresRuntimeEntityRebuild(selectedEntity, editedEntity);
+            if (!m_PendingObjectReferenceEdit && ImGui::IsAnyItemActive() &&
+                (!m_SceneEntityDraft || m_SceneEntityDraft->activeItem == ImGui::GetActiveID()) &&
+                (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::GetIO().WantTextInput) &&
                 ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
             {
                 if (!m_SceneEntityDraft)
-                    m_SceneEntityDraft = SceneEntityDraft{document, sceneSnapshot, selected, editedEntity};
+                    m_SceneEntityDraft = SceneEntityDraft{document, sceneSnapshot, selected, editedEntity,
+                        ImGui::GetActiveID(), ImGui::GetIO().WantTextInput};
                 else m_SceneEntityDraft->value = editedEntity;
-                if (!structuralRuntimeRebuild && !m_PendingVehicleRebuild)
+                if (!structuralRuntimeRebuild)
                 {
                     const auto preview = Vans::BuildRuntimeEntityPreviewChange(editedEntity);
                     if (preview.Empty() || !sceneInteractionAPI.ApplyRuntimeEntityPreviewChange(preview))
@@ -2606,60 +3693,39 @@ void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAP
                 return;
             }
             m_SceneEntityDraft.reset();
+            Vans::VansSceneEditPreparer prepare;
+            if (structuralRuntimeRebuild)
+                prepare = Vans::PrepareRuntimeEntityRebuild(static_cast<Vans::EditorAPI::IRenderEditorAPI&>(api),
+                    runtimeSceneAPI, sceneInteractionAPI, *document, selected,
+                    [] { VansEditorWindow::ReloadCurrentSceneForEditing(); });
             Vans::SceneEditResult result;
             if (m_PendingObjectReferenceEdit)
             {
                 const Vans::ObjectReferenceAssignment edit = *m_PendingObjectReferenceEdit;
                 result = editor->SetAndAssignObjectReference(
                     Vans::MakeDocumentPropertyPath(Vans::DocumentPropertySpace::Scene, pointer),
-                    editedEntity,
-                    edit);
+                    editedEntity, edit, std::move(prepare));
                 m_PendingObjectReferenceEdit.reset();
             }
-            else if(clothComponentEdited && !structuralRuntimeRebuild)
-                result=Vans::CommitRuntimeEntityPreview(sceneInteractionAPI,*editor,*document,editedEntity);
+            else if (clothComponentEdited && !structuralRuntimeRebuild)
+                result = Vans::CommitRuntimeEntityPreview(sceneInteractionAPI, *editor, *document, editedEntity);
             else
-            {
                 result = editor->Set(
                     Vans::MakeDocumentPropertyPath(Vans::DocumentPropertySpace::Scene, pointer),
-                    editedEntity);
-            }
+                    editedEntity, std::move(prepare));
+            m_HasPreparedSceneEdit = result.preparing;
+            m_EntityEditError = result ? std::string{} : result.message;
             if (!result)
             {
-                VANS_LOG_ERROR("[Inspector] " << result.message);
+                VANS_LOG_WARN("[Inspector] " << result.message);
                 if (!sceneInteractionAPI.ApplyRuntimeEntityPreviewChange(Vans::BuildRuntimeEntityPreviewChange(selectedEntity)))
                     VansEditorWindow::ReloadCurrentSceneForEditing();
-                m_PendingVehicleRebuild = false;
-                m_PendingVehicleRebuildEntityGuid.clear();
             }
-            else
+            else if (!result.preparing && !result.runtimeChangeApplied)
             {
-                if(!result.runtimeChangeApplied && structuralRuntimeRebuild)
-                {
-                    m_PendingVehicleRebuild = false;
-                    m_PendingVehicleRebuildEntityGuid.clear();
-                    if (!RebuildRuntimeEntityFromSceneDocument(
-                        runtimeSceneAPI,
-                        sceneInteractionAPI,
-                        *document,
-                        selected,
-                        "[InspectorComponent]"))
-                    {
-                        VansEditorWindow::ReloadCurrentSceneForEditing();
-                    }
-                }
-                else if(!result.runtimeChangeApplied)
-                {
-                    const Vans::EditorAPI::RuntimeEntityPreviewChange previewChange =
-                        Vans::BuildRuntimeEntityPreviewChange(editedEntity);
-                    if (!previewChange.Empty() &&
-                        !sceneInteractionAPI.ApplyRuntimeEntityPreviewChange(previewChange))
-                    {
-                        VansEditorWindow::ReloadCurrentSceneForEditing();
-                    }
-                }
-                if (m_PendingVehicleRebuild)
-                    m_PendingVehicleRebuildEntityGuid = selected;
+                const auto previewChange = Vans::BuildRuntimeEntityPreviewChange(editedEntity);
+                if (!previewChange.Empty() && !sceneInteractionAPI.ApplyRuntimeEntityPreviewChange(previewChange))
+                    VansEditorWindow::ReloadCurrentSceneForEditing();
             }
         }
         return;
@@ -2669,8 +3735,8 @@ void VansInspectorWindow::Impl::DrawSceneEntity(Vans::EditorAPI::IEngineEditorAP
 
 void VansInspectorWindow::Impl::DrawSceneSettings()
 {
-    Vans::VansSceneDocument* document = VansEditorWindow::GetSceneDocument();
-    Vans::VansSceneEditService* editor = VansEditorWindow::GetSceneEditService();
+    Vans::VansSceneDocument* document = m_SceneDocuments.Document();
+    Vans::VansSceneEditService* editor = m_SceneDocuments.EditService();
     if (!document || !editor) return;
     const auto sceneSnapshot = document->CreateSnapshot();
     const Vans::VansSerializedValue& sceneRoot = sceneSnapshot.Root();
@@ -2690,7 +3756,14 @@ void VansInspectorWindow::Impl::DrawSceneSettings()
 bool VansInspectorWindow::Impl::LoadAssetDocuments(const std::filesystem::path& sourcePath)
 {
     if (sourcePath != m_AssetPath)
+    {
         m_AudioPreview->Stop();
+        m_AssetPropertySearch.clear();
+        m_FilteredAssetPropertyStorage.Clear();
+        m_RigCompilation.reset();
+        m_SourceSaveErrorState.reset();
+        m_ProfileValidation.reset();
+    }
     m_AssetPath = sourcePath;
     m_TextureSourceWidth = 0;
     m_TextureSourceHeight = 0;
@@ -2711,6 +3784,7 @@ bool VansInspectorWindow::Impl::LoadAssetDocuments(const std::filesystem::path& 
 bool VansInspectorWindow::Impl::SaveAssetDocuments(bool reloadSceneOnSuccess)
 {
     m_Error.clear();
+    m_SourceSaveErrorState.reset();
     if (!m_ActiveAPI)
     {
         m_Error = "Engine editor API is not available";
@@ -2722,6 +3796,13 @@ bool VansInspectorWindow::Impl::SaveAssetDocuments(bool reloadSceneOnSuccess)
     if (!result)
     {
         m_Error = result.message;
+        const auto type = Vans::VansAssetDatabase::Classify(m_AssetPath);
+        if (m_AssetDocuments && (type == Vans::VansAssetType::AnimationRig ||
+            type == Vans::VansAssetType::AIBehavior ||
+            !ProfileComponentType(type).empty() || type == Vans::VansAssetType::UILocalization ||
+            type == Vans::VansAssetType::UIThemeTokens || type == Vans::VansAssetType::UIScreen ||
+            type == Vans::VansAssetType::UIComponent || !AudioDocumentType(type).empty()))
+            m_SourceSaveErrorState = m_AssetDocuments->sourceDocument.CurrentStateId();
         for (const std::string& error : result.errors)
             VANS_LOG_ERROR("[AssetSave] " << error);
         return false;
@@ -2733,14 +3814,10 @@ bool VansInspectorWindow::Impl::SaveAssetDocuments(bool reloadSceneOnSuccess)
 
 void VansInspectorWindow::Impl::DrawAudioAssetPreview(
     const std::filesystem::path& sourcePath,
-    const Vans::VansSerializedValue& metaRoot)
+    const Vans::VansSerializedValue& settings)
 {
-    if (!IsAudioMetaRoot(metaRoot))
-        return;
-
     const std::filesystem::path previewPath = NormalizePreviewPath(sourcePath);
-    const Vans::VansSerializedValue* settings = Vans::FindObjectField(metaRoot, "settings");
-    const Vans::EditorAPI::AudioPreviewSettings previewSettings = BuildAudioPreviewSettings(settings);
+    const Vans::EditorAPI::AudioPreviewSettings previewSettings = BuildAudioPreviewSettings(&settings);
 
     const bool sameAsset = !m_AudioPreview->CurrentPath().empty() &&
         NormalizePreviewPath(m_AudioPreview->CurrentPath()).wstring() == previewPath.wstring();
@@ -2780,11 +3857,87 @@ void VansInspectorWindow::Impl::DrawAudioAssetPreview(
     ImGui::PopID();
 }
 
+void VansInspectorWindow::Impl::DrawRigCompilation(Vans::EditorAPI::IAnimationEditorAPI& api)
+{
+    auto& document = m_AssetDocuments->sourceDocument;
+    const auto state = document.CurrentStateId();
+    if (ImGui::Button(u8"编译动画 Rig###Compile Animation Rig", ImVec2(-1.0f, 0.0f)))
+    {
+        const auto root = Vans::EncodeSerializedValueJson<nlohmann::json>(document.SerializedRootSnapshot());
+        m_RigCompilation.emplace(state, api.CompileAnimationRigDocument(root.dump()));
+    }
+    if (!m_RigCompilation)
+        return;
+    if (m_RigCompilation->first != state)
+    {
+        VansEditorWidgets::StatusLabel(u8"属性已变更，需重新编译", VansEditorColor::Warning);
+        return;
+    }
+    const auto& compiled = m_RigCompilation->second;
+    if (compiled.success)
+    {
+        VansEditorWidgets::StatusLabel(u8"骨架编译通过", VansEditorColor::Success);
+        ImGui::TextWrapped("%s", compiled.skeletonName.c_str());
+        ImGui::TextWrapped(u8"骨骼 %zu（虚拟 %zu）  IK 链 %zu  Socket %zu",
+            compiled.bones, compiled.virtualBones, compiled.chains, compiled.sockets);
+    }
+    else
+    {
+        VansEditorWidgets::StatusLabel(u8"骨架编译失败", VansEditorColor::Error);
+        if (compiled.message != m_Error)
+            ImGui::TextWrapped("%s", compiled.message.c_str());
+    }
+}
+
+void VansInspectorWindow::Impl::DrawProfileValidation(Vans::EditorAPI::IAnimationEditorAPI& animation,
+    Vans::VansAssetType type, const Vans::VansSerializedValue& root)
+{
+    const auto state = m_AssetDocuments->sourceDocument.CurrentStateId();
+    if (m_ProfileValidation && m_ProfileValidation->first != state)
+        m_ProfileValidation.reset();
+    if (ImGui::Button(u8"校验资源###Validate Profile", ImVec2(-1.0f, 0.0f)))
+    {
+        auto diagnostics = Vans::VansAssetDocumentTypeRegistry::Get().ValidateBeforeSave(type, m_AssetPath, root);
+        if (type == Vans::VansAssetType::RetargetProfile && diagnostics.empty())
+        {
+            const auto* scene = m_SceneDocuments.Document();
+            const auto snapshot = scene ? scene->CreateSnapshot() : Vans::SceneDocumentSnapshot{};
+            const auto compiled = animation.CompileRetargetProfileDocument(
+                m_AssetPath.u8string(), Vans::EncodeSerializedValueJson<nlohmann::json>(root).dump(),
+                snapshot.HasRoot() ? &snapshot.Root() : nullptr, snapshot.sourcePath.u8string());
+            std::string message = compiled.message;
+            if (compiled.success)
+                message = compiled.bindings > 0
+                    ? u8"映射编译通过，已验证骨架组合 " + std::to_string(compiled.bindings)
+                    : u8"资源字段校验通过，项目场景暂无绑定";
+            diagnostics.push_back({compiled.success ? Vans::VansAssetDocumentDiagnosticSeverity::Info
+                : Vans::VansAssetDocumentDiagnosticSeverity::Error, {}, std::move(message)});
+        }
+        m_ProfileValidation.emplace(state, std::move(diagnostics));
+    }
+    if (!m_ProfileValidation)
+        return;
+    if (m_ProfileValidation->second.empty())
+        VansEditorWidgets::StatusLabel(u8"资源字段校验通过", VansEditorColor::Success);
+    for (const auto& diagnostic : m_ProfileValidation->second)
+    {
+        if (diagnostic.severity == Vans::VansAssetDocumentDiagnosticSeverity::Info)
+        {
+            VansEditorWidgets::StatusLabel(diagnostic.message.c_str(), VansEditorColor::Success);
+            continue;
+        }
+        const bool error = diagnostic.severity == Vans::VansAssetDocumentDiagnosticSeverity::Error;
+        ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(
+            error ? VansEditorColor::Error : VansEditorColor::Warning));
+        ImGui::TextWrapped("%s", diagnostic.message.c_str());
+        ImGui::PopStyleColor();
+    }
+}
+
 void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api)
 {
 	Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI = api;
     const std::filesystem::path selected = Vans::VansEditorSelectionService::Get().AssetPath();
-	const std::string selectedExtension = Lower(selected.extension().string());
 	const Vans::VansAssetType selectedType = Vans::VansAssetDatabase::Classify(selected);
 	const bool gameplayAuthoringAsset = Vans::VansGameplayAssetSchemaRegistry::IsGameplayAssetType(
 		selectedType);
@@ -2793,9 +3946,54 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
 		selectedType == Vans::VansAssetType::BoneMask ||
 		selectedType == Vans::VansAssetType::Timeline ||
 		gameplayAuthoringAsset;
-    if (selected != m_AssetPath) LoadAssetDocuments(selected);
-    VansEditorWidgets::ObjectHeading(selected.filename().string().c_str(), selected.parent_path().string().c_str());
-    VansEditorWidgets::VansScrollableBody properties("AssetProperties", ImGui::GetFrameHeightWithSpacing());
+    if (selected != m_AssetPath)
+    {
+        m_RenderPassParameterName.clear();
+        LoadAssetDocuments(selected);
+    }
+    VansEditorWidgets::ObjectHeading(selected.filename().u8string().c_str(), selected.parent_path().u8string().c_str());
+    const bool hasSource = !structuredAuthoringAsset && m_AssetDocuments && m_AssetDocuments->sourceDocument.IsLoaded();
+    const bool hasMeta = m_AssetDocuments && m_AssetDocuments->metaDocument.IsLoaded();
+    if (selectedType == Vans::VansAssetType::Unknown && !hasSource && !hasMeta)
+    {
+        std::error_code fileError;
+        if (std::filesystem::is_regular_file(selected, fileError))
+        {
+            ImGui::TextDisabled("File");
+            const auto bytes = std::filesystem::file_size(selected, fileError);
+            if (!fileError) ImGui::Text("%llu bytes", static_cast<unsigned long long>(bytes));
+            ImGui::TextWrapped("This file has no registered asset authoring schema.");
+            return;
+        }
+    }
+    const bool isRig = hasSource && selectedType == Vans::VansAssetType::AnimationRig;
+    const std::string profileType(ProfileComponentType(selectedType));
+    const bool uiScreen = selectedType == Vans::VansAssetType::UIScreen;
+    const bool uiComponent = selectedType == Vans::VansAssetType::UIComponent;
+    const auto audioType = AudioDocumentType(selectedType);
+    const bool audioSnapshot = selectedType == Vans::VansAssetType::AudioBusSnapshot;
+    const bool renderPass = selectedType == Vans::VansAssetType::RenderPass;
+    const bool terrainAsset = selectedType == Vans::VansAssetType::Terrain;
+    const std::string authoringType = isRig ? "AnimationRig" : renderPass ? "RenderPass" :
+        terrainAsset ? "Terrain" : selectedType == Vans::VansAssetType::Material ? "Material" :
+        selectedType == Vans::VansAssetType::Shader ? "Shader" :
+        selectedType == Vans::VansAssetType::Particle ? "Particle" :
+        uiScreen ? "UIScreen" : uiComponent ? "UIComponent" :
+        audioType.empty() ? profileType : std::string(audioType);
+    const bool queryChanged = (hasSource || hasMeta) && DrawPropertyFilter(
+        "##AssetPropertyFilter", m_AssetPropertySearch, m_FilteredAssetPropertyStorage);
+    const std::string propertyQuery = Lower(m_AssetPropertySearch);
+    const bool canReimport = selectedType == Vans::VansAssetType::Texture &&
+        m_ActiveAPI && !(m_AssetDocuments && m_AssetDocuments->IsDirty());
+    const float rowHeight = ImGui::GetFrameHeightWithSpacing();
+    VansEditorWidgets::VansScrollableBody properties("AssetProperties", rowHeight * (canReimport ? 2.0f : 1.0f));
+    ImGui::PushID(selected.u8string().c_str());
+    if (queryChanged)
+        ImGui::SetScrollY(0.0f);
+    auto* assetPropertyStorage = ImGui::GetStateStorage();
+    if (!propertyQuery.empty())
+        ImGui::SetStateStorage(&m_FilteredAssetPropertyStorage);
+    bool hasMatchingProperty = false;
     if (m_AssetDocuments)
     {
         ImGui::TextDisabled("Source: %s  Meta: %s",
@@ -2816,16 +4014,159 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
 		VansGraphics::VansEditorWidgets::TaskSpacing();
 	}
 
-    if (!structuredAuthoringAsset && m_AssetDocuments && m_AssetDocuments->sourceDocument.IsLoaded())
+    if (uiScreen || uiComponent || selectedType == Vans::VansAssetType::UIXaml)
     {
+        ImGui::BeginDisabled(m_AssetDocuments && m_AssetDocuments->IsDirty());
+        if (ImGui::Button("Preview in UI Editor", ImVec2(-1.0f, 0.0f)))
+            VansEditorWindow::OpenUIAssetPreview(selected);
+        ImGui::EndDisabled();
+    }
+
+    if (hasSource)
+    {
+        if (m_SourceSaveErrorState &&
+            *m_SourceSaveErrorState != m_AssetDocuments->sourceDocument.CurrentStateId())
+        {
+            m_SourceSaveErrorState.reset();
+            m_AssetDocuments->lastError.clear();
+            m_Error.clear();
+        }
+        if (isRig)
+        {
+            DrawRigCompilation(api);
+            if (!m_Error.empty())
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Error));
+                ImGui::TextWrapped("%s", m_Error.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
         Vans::VansSerializedValue displayRootValue =
             m_AssetDocuments->sourceDocument.SerializedRootSnapshot();
+        if (!profileType.empty())
+            DrawProfileValidation(api, selectedType, displayRootValue);
         if (displayRootValue.kind != Vans::VansSerializedValue::Kind::Object)
             displayRootValue = Vans::VansSerializedValue::Object({});
-        Vans::MergeMaterialAuthoringSchema(api, displayRootValue);
+        if (renderPass)
+            AddRenderPassDisplayFields(displayRootValue);
+        std::optional<Vans::VansSerializedValue> storedReverbParameters;
+        Vans::VansSerializedValue effectiveReverbParameters;
+        if (selectedType == Vans::VansAssetType::AudioReverbPreset)
+        {
+            Vans::VansAudioReverbPresetAsset reverb;
+            std::string error;
+            if (Vans::ReadAudioReverbPresetAsset(displayRootValue, reverb, error))
+            {
+                using Value = Vans::VansSerializedValue;
+                EnsureSerializedField(displayRootValue, "displayName", Value::String(reverb.displayName));
+                effectiveReverbParameters = Vans::WriteAudioReverbPresetParameters(reverb.parameters);
+                if (auto* parameters = Vans::FindObjectField(displayRootValue, "parameters"))
+                {
+                    storedReverbParameters = *parameters;
+                    MergeSerializedDefaults(*parameters, effectiveReverbParameters);
+                }
+                else
+                {
+                    EnsureSerializedField(displayRootValue, "preset", Value::String("generic"));
+                    MergeSerializedDefaults(displayRootValue, effectiveReverbParameters);
+                }
+            }
+        }
+        else if (IsAudioMixAsset(audioType))
+            MergeAudioMixAuthoringDefaults(displayRootValue, audioType);
+        if (selectedType == Vans::VansAssetType::RetargetProfile)
+        {
+            using Value = Vans::VansSerializedValue;
+            EnsureSerializedField(displayRootValue, "boneMappings", Value::Array({}));
+            EnsureSerializedField(displayRootValue, "controlBones", Value::Array({}));
+            EnsureSerializedField(displayRootValue, "outputRotation",
+                Value::Array({Value::Float(0), Value::Float(0), Value::Float(0), Value::Float(1)}));
+        }
+        const bool themeTokens = selectedType == Vans::VansAssetType::UIThemeTokens;
+        const bool localization = selectedType == Vans::VansAssetType::UILocalization;
+        if (themeTokens)
+        {
+            using Value = Vans::VansSerializedValue;
+            EnsureSerializedField(displayRootValue, "name", Value::String("ThemeTokens"));
+            for (const char* group : {"colors", "font", "spacing", "motion"})
+                EnsureSerializedField(displayRootValue, group, Value::Object({}));
+        }
+        if (localization)
+        {
+            using Value = Vans::VansSerializedValue;
+            EnsureSerializedField(displayRootValue, "locale", Value::String("default"));
+            EnsureSerializedField(displayRootValue, "strings", Value::Object({}));
+        }
+        if (uiScreen || uiComponent)
+        {
+            using Value = Vans::VansSerializedValue;
+            EnsureSerializedField(displayRootValue, "xaml", Value::Object({}));
+            EnsureSerializedField(displayRootValue, "events", Value::Array({}));
+            EnsureSerializedField(displayRootValue, "states", Value::Array({}));
+            if (uiScreen)
+            {
+                for (const char* field : {"themes", "tokens", "localization", "dependencies"})
+                    EnsureSerializedField(displayRootValue, field, Value::Array({}));
+                EnsureSerializedField(displayRootValue, "inputPolicy", Value::Object({}));
+                auto& input = *Vans::FindObjectField(displayRootValue, "inputPolicy");
+                if (input.kind == Value::Kind::Object)
+                    for (const char* field : {"mouse", "keyboard", "gamepad", "touch"})
+                        EnsureSerializedField(input, field, Value::String("PassThrough"));
+            }
+            else
+            {
+                EnsureSerializedField(displayRootValue, "publicProperties", Value::Array({}));
+                auto& properties = *Vans::FindObjectField(displayRootValue, "publicProperties");
+                for (auto& property : properties.arrayItems)
+                {
+                    if (property.kind != Value::Kind::Object)
+                        continue;
+                    EnsureSerializedField(property, "binding", Value::String({}));
+                    EnsureSerializedField(property, "default", Value::Null());
+                }
+            }
+        }
+        if (selectedType == Vans::VansAssetType::Shader &&
+            ImGui::Button(u8"查看 Shader 日志", ImVec2(-1.0f, 0.0f)))
+        {
+            std::string programName = Vans::ReadSerializedStringField(displayRootValue, "name");
+            if (programName.empty() && hasMeta)
+                programName = Vans::ReadSerializedStringField(
+                    m_AssetDocuments->metaDocument.SerializedRootSnapshot(), "guid");
+            VansEditorWindow::OpenConsoleWithFilter(
+                programName.empty() ? selected.filename().u8string() : std::move(programName));
+        }
+        if (selectedType == Vans::VansAssetType::Material)
+            Vans::MergeMaterialAuthoringSchema(api, displayRootValue);
         m_ClothMaterialDocument = selectedType == Vans::VansAssetType::Material &&
             Vans::ReadSerializedStringField(displayRootValue, "materialType") == "cloth";
-        if (m_ClothMaterialDocument && ImGui::BeginCombo("Fabric preset", "Choose optical parameters"))
+        if (selectedType == Vans::VansAssetType::Particle)
+            MergeParticleAuthoringSchema(displayRootValue, m_ParticleSchema);
+        const auto isUIResourceEntries = [themeTokens, localization](const std::string& key)
+        {
+            return (localization && key == "strings") ||
+                (themeTokens && (key == "colors" || key == "font" || key == "spacing" || key == "motion"));
+        };
+        const auto matchesUIResourceEntries = [&](const std::string& key, const Vans::VansSerializedValue& value)
+        {
+            return MatchesPropertyLabel(key, propertyQuery) ||
+                std::any_of(value.objectFields.begin(), value.objectFields.end(),
+                    [&](const auto& entry) { return Lower(entry.first).find(propertyQuery) != std::string::npos; });
+        };
+        const bool showFabricPreset = m_ClothMaterialDocument && MatchesPropertyLabel("Fabric preset", propertyQuery);
+        if (propertyQuery.empty() || showFabricPreset ||
+            std::any_of(displayRootValue.objectFields.begin(), displayRootValue.objectFields.end(),
+                [&](const auto& field)
+                {
+                    return isUIResourceEntries(field.first)
+                        ? matchesUIResourceEntries(field.first, field.second)
+                        : MatchesSerializedProperty(field.first, field.second, propertyQuery, audioSnapshot);
+                }))
+        {
+            ImGui::SeparatorText(u8"资源属性");
+            hasMatchingProperty = true;
+        }
+        if (showFabricPreset && ImGui::BeginCombo("Fabric preset", "Choose optical parameters"))
         {
             for (const auto& preset : Vans::GetClothMaterialPresets())
             {
@@ -2866,19 +4207,74 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                     sceneInteractionAPI.ApplyRuntimeMaterialPreviewChange(Vans::BuildRuntimeMaterialPreviewChange(
                         selected, m_AssetDocuments->sourceDocument.SerializedRootSnapshot(), "/asset/parameters"));
                 }
-                else VANS_LOG_ERROR("[Inspector] " << result.message);
+                else
+                {
+                    m_Error = result.message;
+                    VANS_LOG_ERROR("[Inspector] " << result.message);
+                }
             }
             ImGui::EndCombo();
         }
-        if (selectedExtension == ".particle")
-            MergeParticleAuthoringSchema(displayRootValue, m_ParticleSchema);
         for (auto& [propertyKey, propertyValue] : displayRootValue.objectFields)
         {
             const std::string propertyPointer = "/asset/" + EscapePointerToken(propertyKey);
-            const bool identity = propertyKey == "schemaVersion" || propertyKey == "guid";
-            if (DrawSerializedValue(propertyKey, propertyValue, propertyPointer, identity))
+            const bool identity = propertyKey == "schemaVersion" || propertyKey == "guid" ||
+                ((isRig || !profileType.empty() || !audioType.empty()) &&
+                    (propertyKey == "assetKind" || propertyKey == "version"));
+            using AssetType = Vans::EditorAPI::AssetType;
+            AssetType referenceType = AssetType::Unknown;
+            if (uiScreen)
+            {
+                if (propertyKey == "themes") referenceType = AssetType::UIXaml;
+                else if (propertyKey == "tokens") referenceType = AssetType::UIThemeTokens;
+                else if (propertyKey == "localization") referenceType = AssetType::UILocalization;
+            }
+            bool propertyEdited = false;
+            if ((uiScreen || uiComponent) && propertyKey == "xaml")
+            {
+                if (!MatchesSerializedProperty(propertyKey, propertyValue, propertyQuery))
+                    continue;
+                propertyEdited = DrawSerializedAssetReference(&api, "XAML", propertyValue, propertyPointer,
+                    Vans::VansEditorPropertyDescriptorRegistry::ProjectAssetReferenceSlot(AssetType::UIXaml),
+                    m_AssetReferenceSearch);
+            }
+            else if (referenceType != AssetType::Unknown)
+            {
+                if (!MatchesSerializedProperty(propertyKey, propertyValue, propertyQuery))
+                    continue;
+                propertyEdited = DrawUIAssetReferences(&api, FriendlyLabel(propertyKey), propertyValue,
+                    propertyPointer, referenceType, m_AssetReferenceSearch);
+            }
+            else if (isUIResourceEntries(propertyKey))
+            {
+                if (!matchesUIResourceEntries(propertyKey, propertyValue))
+                    continue;
+                const auto query = MatchesPropertyLabel(propertyKey, propertyQuery)
+                    ? std::string_view{} : std::string_view(propertyQuery);
+                const std::string caption = FriendlyLabel(propertyKey);
+                propertyEdited = InspectorControls::DrawUIResourceEntries(caption.c_str(), propertyValue,
+                    themeTokens, query, m_UIResourceKeyDraft);
+            }
+            else
+            {
+                propertyEdited = DrawSerializedValue(propertyKey, propertyValue, propertyPointer, identity,
+                    authoringType, {}, propertyQuery);
+            }
+
+            if (propertyEdited)
             {
                 Vans::VansSerializedValue editedProperty = propertyValue;
+                if (storedReverbParameters && propertyKey == "parameters")
+                {
+                    // Keep untouched preset-derived fields sparse, so later preset edits still affect them.
+                    for (const auto& [name, inherited] : effectiveReverbParameters.objectFields)
+                    {
+                        const auto* edited = Vans::FindObjectField(editedProperty, name);
+                        if (!Vans::FindObjectField(*storedReverbParameters, name) &&
+                            edited && Vans::SerializedValuesEqual(*edited, inherited))
+                            Vans::EraseSerializedObjectField(editedProperty, name);
+                    }
+                }
                 if (m_ClothMaterialDocument)
                 {
                     Vans::VansSerializedValue candidateRoot;
@@ -2897,7 +4293,28 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                     ? Vans::PrepareMaterialAssetPreview(static_cast<Vans::EditorAPI::IRenderEditorAPI&>(api))
                     : Vans::VansPrepareAssetDocumentEdit{};
                 Vans::AssetDocumentEditResult result;
-                if (m_PendingObjectReferenceEdit)
+                if (renderPass)
+                {
+                    auto& document = m_AssetDocuments->sourceDocument;
+                    const auto state = document.CurrentStateId();
+                    auto root = document.SerializedRootSnapshot();
+                    if (propertyKey == "source")
+                        ApplyRenderPassSourceEdit(root, editedProperty);
+                    if (propertyKey == "buffers" || propertyKey == "textures")
+                    {
+                        const auto* previous = Vans::FindObjectField(root, propertyKey);
+                        const auto previousSize = previous ? previous->arrayItems.size() : 0;
+                        if (editedProperty.arrayItems.size() > previousSize)
+                            Vans::SetSerializedObjectField(editedProperty.arrayItems.back(),
+                                "binding", RenderPassValue::Int(NextRenderPassBinding(root)));
+                    }
+                    if (propertyKey == "cameraWorldRect" && editedProperty.stringValue.empty())
+                        Vans::EraseSerializedObjectField(root, propertyKey);
+                    else
+                        Vans::SetSerializedObjectField(root, propertyKey, std::move(editedProperty));
+                    result = Vans::VansAssetDocumentEditService::ReplaceRoot(document, std::move(root), state);
+                }
+                else if (m_PendingObjectReferenceEdit)
                 {
                     const Vans::ObjectReferenceAssignment edit = *m_PendingObjectReferenceEdit;
                     result = Vans::VansAssetDocumentEditService::SetAndAssignObjectReference(
@@ -2931,22 +4348,27 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
     }
 	else if (!structuredAuthoringAsset) ImGui::TextDisabled("Binary asset");
 
-    if (m_AssetDocuments && m_AssetDocuments->metaDocument.IsLoaded())
+    if (hasMeta)
     {
         const Vans::VansSerializedValue metaRoot = m_AssetDocuments->metaDocument.SerializedRootSnapshot();
         const bool audioMeta = IsAudioMetaRoot(metaRoot);
-        DrawAudioAssetPreview(selected, metaRoot);
-        if (const Vans::VansSerializedValue* settingsValue = Vans::FindObjectField(metaRoot, "settings"))
+        const auto* settingsValue = Vans::FindObjectField(metaRoot, "settings");
+        if (settingsValue || audioMeta)
         {
-            Vans::VansSerializedValue editedSettings = *settingsValue;
+            auto editedSettings = settingsValue ? *settingsValue : Vans::VansSerializedValue::Object({});
+            if (audioMeta)
+            {
+                FillAudioImportDefaults(editedSettings);
+                DrawAudioAssetPreview(selected, editedSettings);
+            }
             if (selectedType == Vans::VansAssetType::Texture)
                 EnsureSerializedField(editedSettings, "maxResidentDimension",
                     Vans::VansSerializedValue::Int(0));
-            const bool normalizedSettings =
-                audioMeta ? NormalizeAudioImportSettings(editedSettings) : false;
-            const bool edited = DrawSerializedValue(
-                "Import Settings", editedSettings, "/meta/settings");
-            if (selectedType == Vans::VansAssetType::Texture &&
+            const bool showImportSettings = MatchesSerializedProperty("Import Settings", editedSettings, propertyQuery);
+            hasMatchingProperty |= showImportSettings;
+            const bool edited = DrawSerializedValue("Import Settings", editedSettings, "/meta/settings",
+                false, {}, {}, propertyQuery);
+            if (showImportSettings && selectedType == Vans::VansAssetType::Texture &&
                 m_TextureSourceWidth > 0 && m_TextureSourceHeight > 0)
             {
                 const Vans::VansSerializedValue* capValue =
@@ -2973,7 +4395,7 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                 else
                     ImGui::TextDisabled("Resident resolution limit is invalid");
             }
-            if (edited || normalizedSettings)
+            if (edited)
             {
                 if (selectedType == Vans::VansAssetType::Texture)
                 {
@@ -2994,30 +4416,27 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                         m_AssetDocuments->metaDocument,
                         Vans::MakeDocumentPropertyPath(Vans::DocumentPropertySpace::AssetMeta, "/settings"),
                         std::move(editedSettings));
+                m_Error = result.message;
                 if (!result)
                     VANS_LOG_ERROR("[Inspector] " << result.message);
             }
         }
-        else if (audioMeta)
+        const bool showIdentity = MatchesPropertyLabel("Asset Identity", propertyQuery);
+        const auto* guid = Vans::FindObjectField(metaRoot, "guid");
+        const auto* importer = Vans::FindObjectField(metaRoot, "importer");
+        const bool showGuid = guid && (showIdentity || MatchesPropertyLabel("GUID", propertyQuery));
+        const bool showImporter = importer && (showIdentity || MatchesPropertyLabel("Importer", propertyQuery));
+        hasMatchingProperty |= showGuid || showImporter;
+        if (!propertyQuery.empty() && (showGuid || showImporter))
+            ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+        if ((showGuid || showImporter) && ImGui::TreeNode("Asset Identity"))
         {
-            Vans::VansSerializedValue editedSettings = Vans::VansSerializedValue::Object({});
-            NormalizeAudioImportSettings(editedSettings);
-            const Vans::AssetDocumentEditResult result =
-                Vans::VansAssetDocumentEditService::Set(
-                    m_AssetDocuments->metaDocument,
-                    Vans::MakeDocumentPropertyPath(Vans::DocumentPropertySpace::AssetMeta, "/settings"),
-                    std::move(editedSettings));
-            if (!result)
-                VANS_LOG_ERROR("[Inspector] " << result.message);
-        }
-        if (ImGui::TreeNode("Asset Identity"))
-        {
-            if (const Vans::VansSerializedValue* guid = Vans::FindObjectField(metaRoot, "guid"))
+            if (showGuid)
             {
                 Vans::VansSerializedValue displayGuid = *guid;
                 DrawSerializedValue("GUID", displayGuid, "/meta/guid", true);
             }
-            if (const Vans::VansSerializedValue* importer = Vans::FindObjectField(metaRoot, "importer"))
+            if (showImporter)
             {
                 Vans::VansSerializedValue displayImporter = *importer;
                 DrawSerializedValue("Importer", displayImporter, "/meta/importer", true);
@@ -3025,12 +4444,21 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
             ImGui::TreePop();
         }
     }
+    if (!propertyQuery.empty() && !hasMatchingProperty)
+        ImGui::TextDisabled(u8"没有匹配的属性");
     const auto& error = m_Error.empty() && m_AssetDocuments ? m_AssetDocuments->lastError : m_Error;
-    if (!error.empty()) ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", error.c_str());
+    if (!isRig && !error.empty())
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Error));
+        ImGui::TextWrapped("%s", error.c_str());
+        ImGui::PopStyleColor();
+    }
 
+    ImGui::SetStateStorage(assetPropertyStorage);
+    ImGui::PopID();
     properties.Close();
     const bool dirty = m_AssetDocuments && m_AssetDocuments->IsDirty();
-    if (selectedType == Vans::VansAssetType::Texture && !dirty && m_ActiveAPI &&
+    if (canReimport && !dirty &&
         ImGui::Button("Reimport Streamed Texture", ImVec2(-1.0f, 0.0f)))
     {
         Vans::EditorAPI::IAssetAuthoringEditorAPI& assetAuthoring = *m_ActiveAPI;
@@ -3045,7 +4473,6 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
 
 void VansInspectorWindow::Impl::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& api)
 {
-	Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI = api;
 	Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI = api;
 	Vans::EditorAPI::IParticleEditorAPI& particleAPI = api;
     m_AudioPreview->Tick();
@@ -3053,11 +4480,12 @@ void VansInspectorWindow::Impl::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ap
     m_ActiveAPI = &api;
     if (m_SceneEntityDraft)
     {
-        const auto* document = VansEditorWindow::GetSceneDocument();
+        const auto* document = m_SceneDocuments.Document();
         const auto current = document ? document->CreateSnapshot() : Vans::SceneDocumentSnapshot{};
         if (document != m_SceneEntityDraft->document || &current.Root() != &m_SceneEntityDraft->origin.Root() ||
             Vans::VansEditorSelectionService::Get().EntityGuid() != m_SceneEntityDraft->entityGuid ||
-            ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+            ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+            api.GetPlayState() != Vans::EditorAPI::EnginePlayState::Edit)
         {
             if (document == m_SceneEntityDraft->document)
             {
@@ -3066,8 +4494,6 @@ void VansInspectorWindow::Impl::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ap
                     VansEditorWindow::ReloadCurrentSceneForEditing();
             }
             m_SceneEntityDraft.reset();
-            m_PendingVehicleRebuild = false;
-            m_PendingVehicleRebuildEntityGuid.clear();
         }
     }
     // 隐藏时仍允许已有拖拽草稿沿原路径提交或恢复，不构建闲置属性内容。
@@ -3081,32 +4507,32 @@ void VansInspectorWindow::Impl::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ap
     m_PendingObjectReferenceEdit.reset();
 	const Vans::EditorObjectHandle& activeSelection =
 		Vans::VansEditorSelectionService::Get().Snapshot().active;
-    if (Vans::VansEditorSelectionService::Get().IsSceneSelected()) DrawSceneSettings();
+    const bool canEditScene = api.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit;
+    const auto* sceneEdits = m_SceneDocuments.EditService();
+    const bool preparingSceneEdit = sceneEdits && sceneEdits->IsPreparingEdit();
+    const bool sceneSelection = Vans::VansEditorSelectionService::Get().IsSceneSelected() ||
+        !Vans::VansEditorSelectionService::Get().EntityGuid().empty();
+    if (!canEditScene && sceneSelection)
+    {
+        ImGui::TextWrapped("Stop Play to edit the Scene document. These properties show authored values.");
+        m_SceneEntityDraft.reset();
+    }
+    if (Vans::VansEditorSelectionService::Get().IsSceneSelected())
+    {
+        ImGui::BeginDisabled(!canEditScene || preparingSceneEdit); DrawSceneSettings(); ImGui::EndDisabled();
+    }
 	else if (activeSelection.domain == Vans::EditorObjectDomain::SceneSubObject)
 		DrawSceneSubObject(api);
-    else if (!Vans::VansEditorSelectionService::Get().EntityGuid().empty()) DrawSceneEntity(api);
+    else if (!Vans::VansEditorSelectionService::Get().EntityGuid().empty())
+    {
+        ImGui::BeginDisabled(!canEditScene || preparingSceneEdit); DrawSceneEntity(api); ImGui::EndDisabled();
+    }
     else if (!Vans::VansEditorSelectionService::Get().AssetPath().empty()) DrawAsset(api);
     else ImGui::TextDisabled("Select an entity or project asset");
     }
     ImGui::End();
     m_ActiveAPI = nullptr;
 
-    if (m_PendingVehicleRebuild && !m_SceneEntityDraft && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
-    {
-        m_PendingVehicleRebuild = false;
-        const std::string entityGuid = m_PendingVehicleRebuildEntityGuid;
-        m_PendingVehicleRebuildEntityGuid.clear();
-        const Vans::VansSceneDocument* document = VansEditorWindow::GetSceneDocument();
-        if (!document ||
-            !RebuildRuntimeEntityFromSceneDocument(
-                runtimeSceneAPI,
-                sceneInteractionAPI,
-                *document,
-                entityGuid,
-                "[InspectorVehicle]"))
-        {
-            VansEditorWindow::ReloadCurrentSceneForEditing();
-        }
-    }
+
 }
 }

@@ -89,7 +89,7 @@ VansGraphics::VansEditorSceneLoadController::Execute(
 		return VansEditorSceneLoadOutcome::DocumentLoadFailed;
 	}
 
-	if (!operations.refreshPrefabView())
+	if (context.canReuseCurrentDocument && !operations.refreshPrefabView())
 	{
 		operations.clearPendingRequest();
 		return VansEditorSceneLoadOutcome::PrefabRefreshFailed;

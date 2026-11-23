@@ -153,7 +153,7 @@ namespace
         descriptors->CommitDescriptorUpdates();
         const uint32_t push[]{mipCount, cubeCount};
         resources.shader.SetArtifactRoot(std::filesystem::current_path() / "Library/Artifacts/Shaders");
-        Check(resources.shader.InitShader(resources.device, "EngineAssets/Validation/ReflectionProbe",
+        Check(resources.shader.InitShader(resources.device, "Source/Tests/Fixtures/ReflectionProbe",
             {{VK_SHADER_STAGE_COMPUTE_BIT, "ReflectionProbeStreamSample.comp"}}), "Stream sample shader load failed");
         resources.shader.SetPushConstant(sizeof(push));
         auto& command = device.GetImmediateGraphicsCommandBuffer();
@@ -436,9 +436,11 @@ bool TestReflectionProbeResourcesGpuContract()
             manifest.probes.push_back({authored.id, authored.capturePosition, authored.nearPlane,
                 authored.farPlane, authored.cullingMask, authored.resolution, authored.mipCount, 128u,
                 encoded.size(), {}});
-            VansReflectionProbeBakeStorage bake;
-            Check(bake.Prepare(cacheRoot, manifest, cacheError) && bake.DeletePrevious(cacheError) &&
-                bake.StageCube(authored.id, encoded, cacheError) && bake.Commit(cacheError), cacheError);
+            {
+                VansReflectionProbeBakeStorage bake;
+                Check(bake.Prepare(cacheRoot, manifest, cacheError) && bake.DeletePrevious(cacheError) &&
+                    bake.StageCube(authored.id, encoded, cacheError) && bake.Commit(cacheError), cacheError);
+            }
             struct Jobs
             {
                 Jobs() { Vans::VansJobSystem::Get().Initialize(2); }
@@ -507,8 +509,14 @@ bool TestReflectionProbeResourcesGpuContract()
                 auto previewLease = retainPreview ? page.lock() : nullptr;
                 frame(probes, 1, 18.0);
                 if (!previewLease)
-                    Check(page.expired() && probes.GetEditorSnapshot()->bytes == 0,
+                {
+                    Check(page.expired() && upload.AllocatedPageBytes() == 0,
                         "Both frame slots retired without returning the page budget");
+                    // The editor snapshot samples the budget before publishing the frame slot.
+                    frame(probes, 0, 18.0);
+                    Check(probes.GetEditorSnapshot()->bytes == 0,
+                        "The next streaming tick failed to publish the returned page budget");
+                }
                 probes.Clear(device->GetLogicDevice());
                 if (previewLease)
                 {

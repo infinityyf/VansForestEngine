@@ -68,7 +68,7 @@ public:
 	bool PlayPreview(const std::string& previewId);
 	bool PausePreview(const std::string& previewId);
 	bool ConfigurePreview(const std::string& previewId, double playRate, int direction,
-		bool loopPlaybackRange);
+		bool loopPlaybackRange, bool safeEvents, bool includeSubTimelines);
 	bool SeekPreview(const std::string& previewId, VansTimelineTick tick, VansTimelineSeekPolicy policy);
 	bool StopPreview(const std::string& previewId);
 	bool GetPreviewState(const std::string& previewId,

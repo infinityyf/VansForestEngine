@@ -7,7 +7,7 @@
 
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
-#include "../../ProjectSystem/VansProjectManager.h"
+#include "../../SceneCore/VansSceneProjectContext.h"
 #include "../../Util/VansLog.h"
 
 #include <algorithm>
@@ -280,9 +280,10 @@ namespace VansGraphics
 
 	}
 
-VansTexture* VansSceneMaterialBuilder::ResolveMaterialTexture(
+static VansTexture* ResolveMaterialTexture(
 	VansScene& scene,
 	const Vans::VansSceneMaterialConfig& sceneMaterial,
+	const Vans::VansSceneProjectContext& project,
 	const char* key, bool coveredByMaterialTable)
 {
 	const Vans::VansSerializedValue* textureField = FindDirectMaterialField(sceneMaterial, key);
@@ -296,7 +297,7 @@ VansTexture* VansSceneMaterialBuilder::ResolveMaterialTexture(
             Vans::VansAssetGuid textureGuid;
             if (Vans::VansAssetGuid::TryParse(textureName, textureGuid))
             {
-                const auto record = Vans::VansProjectManager::Get().FindAssetRecord(textureGuid);
+                const auto record = project.findAssetRecord(textureGuid);
                 if (record && record->type == Vans::VansAssetType::Texture &&
                     record->state != Vans::VansAssetState::Missing)
                 {
@@ -305,9 +306,11 @@ VansTexture* VansSceneMaterialBuilder::ResolveMaterialTexture(
                         keyName == "diffuse_texture" ||
                         keyName == "albedo_texture" ||
 						keyName == "emissive_texture";
-					const std::filesystem::path runtimePath = !record->artifactPath.empty()
+					std::filesystem::path runtimePath = !record->artifactPath.empty()
 						? record->artifactPath
 						: record->sourcePath;
+					if (!runtimePath.empty() && runtimePath.is_relative())
+						runtimePath = (std::filesystem::path(project.root) / runtimePath).lexically_normal();
 					texture = scene.FindOrLoadTexture(runtimePath.string(), isSRGB);
                 }
             }
@@ -324,15 +327,6 @@ VansTexture* VansSceneMaterialBuilder::ResolveMaterialTexture(
         return texture;
     }
     return nullptr;
-}
-
-VansTexture* VansSceneMaterialBuilder::ResolveMaterialTextureOrDefault(
-    VansScene& scene,
-    const Vans::VansSceneMaterialConfig& sceneMaterial,
-    const char* key,
-    const char* fallback)
-{
-    return scene.ResolveTextureAssetOrDefault(ResolveMaterialTexture(scene, sceneMaterial, key), fallback);
 }
 
 namespace
@@ -735,8 +729,18 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
     VansScene& scene,
     VansMaterial* material,
     VansMaterialType matType,
-    const Vans::VansSceneMaterialConfig& sceneMaterial, std::string& error)
+    const Vans::VansSceneMaterialConfig& sceneMaterial,
+    const Vans::VansSceneProjectContext& project, std::string& error)
 {
+    const auto resolveTexture = [&](const char* key, bool coveredByMaterialTable = false)
+    {
+        return ResolveMaterialTexture(scene, sceneMaterial, project, key, coveredByMaterialTable);
+    };
+    const auto resolveOrDefault = [&](const char* key, const char* fallback)
+    {
+        return scene.ResolveTextureAssetOrDefault(resolveTexture(key), fallback);
+    };
+
     if (!material)
     { error = "Material allocation failed"; return false; }
 
@@ -752,9 +756,9 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
         auto* pbr = static_cast<VansPBRMaterial*>(material);
         for (const auto& slot : PbrTextureSlots)
         {
-            auto* texture = ResolveMaterialTexture(scene, sceneMaterial, slot.field, true);
+            auto* texture = resolveTexture(slot.field, true);
             if (!texture && slot.alternateField)
-                texture = ResolveMaterialTexture(scene, sceneMaterial, slot.alternateField, true);
+                texture = resolveTexture(slot.alternateField, true);
             pbr->*slot.member = scene.ResolveTextureAssetOrDefault(texture, slot.fallback);
         }
         glm::vec3 pbrColor = ReadMaterialVec3Field(sceneMaterial, "color", glm::vec3(1.0f));
@@ -785,25 +789,25 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
         {
             const std::string field = std::string(slot) + "_texture";
             if (Vans::FindObjectField(sceneMaterial.root, field) &&
-                !ResolveMaterialTexture(scene, sceneMaterial, field.c_str()))
+                !resolveTexture(field.c_str()))
             {
                 error = "Cloth texture slot '" + std::string(slot) + "' references an unavailable texture";
                 return false;
             }
         }
-        cloth->m_BaseColorTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "basecolor_texture", "defaultAlbedo");
-        cloth->m_NormalTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        cloth->m_RoughnessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultRoughness");
-        cloth->m_AoTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "ao_texture", "defaultAo");
+        cloth->m_BaseColorTexture = resolveOrDefault("basecolor_texture", "defaultAlbedo");
+        cloth->m_NormalTexture = resolveOrDefault("normal_texture", "defaultNormal");
+        cloth->m_RoughnessTexture = resolveOrDefault("roughness_texture", "defaultRoughness");
+        cloth->m_AoTexture = resolveOrDefault("ao_texture", "defaultAo");
         const auto* parameters = Vans::FindObjectField(sceneMaterial.root, "parameters");
         if (!parameters || !Vans::ReadClothMaterialParameters(*parameters, cloth->m_Params, error))
         {
             if (!parameters) error = "Cloth runtime configuration has no parameter object";
             return false;
         }
-        cloth->m_SheenMaskTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "sheenMask_texture", "defaultAo");
-        cloth->m_FiberDirectionTexture = ResolveMaterialTexture(scene, sceneMaterial, "fiberDirection_texture");
-        cloth->m_OpacityTexture = ResolveMaterialTexture(scene, sceneMaterial, "opacity_texture");
+        cloth->m_SheenMaskTexture = resolveOrDefault("sheenMask_texture", "defaultAo");
+        cloth->m_FiberDirectionTexture = resolveTexture("fiberDirection_texture");
+        cloth->m_OpacityTexture = resolveTexture("opacity_texture");
         if (cloth->m_Params.alphaMode == Vans::VansClothAlphaMode::Mask &&
             !cloth->m_OpacityTexture)
         { error = "Cloth opacity texture could not be resolved"; return false; }
@@ -826,28 +830,28 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
                 << "': unknown skinProfile '" << skinProfile << "', keeping neutral profile.");
         }
 
-        skin->m_BaseColorTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "basecolor_texture", "defaultAlbedo");
-        skin->m_NormalTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        skin->m_RoughnessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultRoughness");
-        skin->m_CavityTexture = ResolveMaterialTexture(scene, sceneMaterial, "cavity_texture");
+        skin->m_BaseColorTexture = resolveOrDefault("basecolor_texture", "defaultAlbedo");
+        skin->m_NormalTexture = resolveOrDefault("normal_texture", "defaultNormal");
+        skin->m_RoughnessTexture = resolveOrDefault("roughness_texture", "defaultRoughness");
+        skin->m_CavityTexture = resolveTexture("cavity_texture");
         if (!skin->m_CavityTexture)
-            skin->m_CavityTexture = ResolveMaterialTexture(scene, sceneMaterial, "ao_texture");
+            skin->m_CavityTexture = resolveTexture("ao_texture");
         skin->m_CavityTexture = scene.ResolveTextureAssetOrDefault(skin->m_CavityTexture, "defaultSkinCavity");
-        skin->m_ScatterMaskTexture = ResolveMaterialTexture(scene, sceneMaterial, "scatter_mask_texture");
+        skin->m_ScatterMaskTexture = resolveTexture("scatter_mask_texture");
         if (!skin->m_ScatterMaskTexture)
-            skin->m_ScatterMaskTexture = ResolveMaterialTexture(scene, sceneMaterial, "sss_mask_texture");
+            skin->m_ScatterMaskTexture = resolveTexture("sss_mask_texture");
         if (!skin->m_ScatterMaskTexture)
-            skin->m_ScatterMaskTexture = ResolveMaterialTexture(scene, sceneMaterial, "subsurface_mask_texture");
+            skin->m_ScatterMaskTexture = resolveTexture("subsurface_mask_texture");
         skin->m_ScatterMaskTexture = scene.ResolveTextureAssetOrDefault(skin->m_ScatterMaskTexture, "defaultSkinMask");
         const bool hasExplicitThinnessTexture =
             FindDirectMaterialField(sceneMaterial, "thickness_texture") != nullptr ||
             FindDirectMaterialField(sceneMaterial, "transmission_texture") != nullptr ||
             FindDirectMaterialField(sceneMaterial, "thinness_texture") != nullptr;
-        skin->m_ThicknessTexture = ResolveMaterialTexture(scene, sceneMaterial, "thickness_texture");
+        skin->m_ThicknessTexture = resolveTexture("thickness_texture");
         if (!skin->m_ThicknessTexture)
-            skin->m_ThicknessTexture = ResolveMaterialTexture(scene, sceneMaterial, "transmission_texture");
+            skin->m_ThicknessTexture = resolveTexture("transmission_texture");
         if (!skin->m_ThicknessTexture)
-            skin->m_ThicknessTexture = ResolveMaterialTexture(scene, sceneMaterial, "thinness_texture");
+            skin->m_ThicknessTexture = resolveTexture("thinness_texture");
         skin->m_ThicknessTexture = scene.ResolveTextureAssetOrDefault(skin->m_ThicknessTexture, "defaultSkinMask");
         skin->m_SkinParams.profileLUT.y = hasExplicitThinnessTexture ? 1.0f : 0.0f;
         glm::vec3 scatterColor = ReadMaterialVec3Field(sceneMaterial, "subsurfaceColor", skin->m_BasePBRParam.m_albedo);
@@ -938,14 +942,14 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
     case VansMaterialType::VAN_HAIR:
     {
         auto* hair = static_cast<VansHairMaterial*>(material);
-        hair->m_AlbedoTexture = ResolveMaterialTexture(scene, sceneMaterial, "basecolor_texture");
+        hair->m_AlbedoTexture = resolveTexture("basecolor_texture");
 		hair->m_AlbedoTexture = scene.ResolveTextureAssetOrDefault(hair->m_AlbedoTexture, "defaultAlbedo");
-        hair->m_AlphaTexture = ResolveMaterialTexture(scene, sceneMaterial, "alpha_texture");
+        hair->m_AlphaTexture = resolveTexture("alpha_texture");
         if (!hair->m_AlphaTexture) { error = "Hair alpha texture could not be resolved"; return false; }
-        hair->m_NormalTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        hair->m_RoughnessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultAo");
-        hair->m_AOTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "ao_texture", "defaultAo");
-        hair->m_FlowTexture = ResolveMaterialTexture(scene, sceneMaterial, "flow_texture");
+        hair->m_NormalTexture = resolveOrDefault("normal_texture", "defaultNormal");
+        hair->m_RoughnessTexture = resolveOrDefault("roughness_texture", "defaultAo");
+        hair->m_AOTexture = resolveOrDefault("ao_texture", "defaultAo");
+        hair->m_FlowTexture = resolveTexture("flow_texture");
         auto parameters = sceneMaterial.root;
         // Runtime projection adds only identity and texture bindings to the typed parameters.
         for (auto it = parameters.objectFields.begin(); it != parameters.objectFields.end(); )
@@ -966,10 +970,10 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
     case VansMaterialType::VAN_SUBSURFACE:
     {
         auto* sss = static_cast<VansSubsurfaceMaterial*>(material);
-        sss->m_BaseColorTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "basecolor_texture", "defaultAlbedo");
-        sss->m_NormalTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        sss->m_ThicknessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "thickness_texture", "defaultAo");
-        sss->m_RoughnessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultRoughness");
+        sss->m_BaseColorTexture = resolveOrDefault("basecolor_texture", "defaultAlbedo");
+        sss->m_NormalTexture = resolveOrDefault("normal_texture", "defaultNormal");
+        sss->m_ThicknessTexture = resolveOrDefault("thickness_texture", "defaultAo");
+        sss->m_RoughnessTexture = resolveOrDefault("roughness_texture", "defaultRoughness");
         sss->m_SubsurfacePower = std::max(
             ReadMaterialFloatField(sceneMaterial, "scatteringDistance",
                 ReadMaterialFloatField(sceneMaterial, "subsurfacePower", 12.0f)), 0.01f);
@@ -1009,14 +1013,16 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
                         Vans::VansAssetGuid textureGuid;
                         if (Vans::VansAssetGuid::TryParse(textureName, textureGuid))
                         {
-                            const auto record = Vans::VansProjectManager::Get().FindAssetRecord(textureGuid);
+                            const auto record = project.findAssetRecord(textureGuid);
                             if (record && record->type == Vans::VansAssetType::Texture &&
                                 record->state != Vans::VansAssetState::Missing)
                             {
                                 const bool isSRGB = slotName == "diffuse" || slotName == "basecolor" || slotName == "baseColor";
-								const std::filesystem::path runtimePath = !record->artifactPath.empty()
+								std::filesystem::path runtimePath = !record->artifactPath.empty()
 									? record->artifactPath
 									: record->sourcePath;
+								if (!runtimePath.empty() && runtimePath.is_relative())
+									runtimePath = (std::filesystem::path(project.root) / runtimePath).lexically_normal();
 								tex = scene.FindOrLoadTexture(runtimePath.string(), isSRGB);
                             }
                         }
@@ -1033,13 +1039,13 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
     case VansMaterialType::VAN_PBR_TRANSMISSION:
     {
         auto* glass = static_cast<VansTransmissionMaterial*>(material);
-        glass->m_BaseColorTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "basecolor_texture", "defaultAlbedo");
-        glass->m_NormalTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        glass->m_RoughnessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultRoughness");
-        glass->m_ThicknessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "thickness_texture", "defaultAo");
-        glass->m_ReflectionTexture = ResolveMaterialTexture(scene, sceneMaterial, "reflection_texture");
+        glass->m_BaseColorTexture = resolveOrDefault("basecolor_texture", "defaultAlbedo");
+        glass->m_NormalTexture = resolveOrDefault("normal_texture", "defaultNormal");
+        glass->m_RoughnessTexture = resolveOrDefault("roughness_texture", "defaultRoughness");
+        glass->m_ThicknessTexture = resolveOrDefault("thickness_texture", "defaultAo");
+        glass->m_ReflectionTexture = resolveTexture("reflection_texture");
         if (glass->m_ReflectionTexture == nullptr)
-            glass->m_ReflectionTexture = ResolveMaterialTexture(scene, sceneMaterial, "reflectionTexture");
+            glass->m_ReflectionTexture = resolveTexture("reflectionTexture");
         glass->m_ReflectionTexture = scene.ResolveTextureAssetOrDefault(glass->m_ReflectionTexture, "defaultAo");
 
         glm::vec3 baseColor = ReadMaterialVec3Field(sceneMaterial, "color", glm::vec3(1.0f));
@@ -1086,11 +1092,11 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
     case VansMaterialType::VAN_GRASS:
     {
         auto* grass = static_cast<VansGrassMaterial*>(material);
-        grass->m_AlbedoTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "basecolor_texture", "defaultAlbedo");
-        grass->m_NormalTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        grass->m_RoughnessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultRoughness");
-        grass->m_TranslucencyTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "translucency_texture", "defaultAo");
-        grass->m_AOTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "ao_texture", "defaultAo");
+        grass->m_AlbedoTexture = resolveOrDefault("basecolor_texture", "defaultAlbedo");
+        grass->m_NormalTexture = resolveOrDefault("normal_texture", "defaultNormal");
+        grass->m_RoughnessTexture = resolveOrDefault("roughness_texture", "defaultRoughness");
+        grass->m_TranslucencyTexture = resolveOrDefault("translucency_texture", "defaultAo");
+        grass->m_AOTexture = resolveOrDefault("ao_texture", "defaultAo");
         grass->m_GrassParams.aoStrength = std::clamp(
             ReadMaterialFloatField(sceneMaterial, "aoStrength", grass->m_GrassParams.aoStrength), 0.0f, 1.0f);
         grass->m_GrassParams.normalStrength = std::clamp(
@@ -1113,7 +1119,7 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
         emissive->m_BasePBRParam.m_metallic = 0.0f;
         emissive->m_BasePBRParam.m_ao = 1.0f;
         emissive->m_BasePBRParam.padding = -1.0f - std::max(emissive->m_BasePBRParam.m_roughness, 0.0f);
-        emissive->m_EmissiveTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "emissive_texture", "defaultAlbedo");
+        emissive->m_EmissiveTexture = resolveOrDefault("emissive_texture", "defaultAlbedo");
 
         const std::string videoName = ReadDirectStringField(sceneMaterial, "emissive_video");
         if (!videoName.empty())
@@ -1135,14 +1141,14 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
     case VansMaterialType::VAN_PBR_EMISSIVE:
     {
         auto* emissive = static_cast<VansEmissiveMaterial*>(material);
-        emissive->m_BaseColorTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "basecolor_texture", "defaultAlbedo");
-        emissive->m_NormalTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        emissive->m_MetalTexture = ResolveMaterialTexture(scene, sceneMaterial, "metallic_texture");
+        emissive->m_BaseColorTexture = resolveOrDefault("basecolor_texture", "defaultAlbedo");
+        emissive->m_NormalTexture = resolveOrDefault("normal_texture", "defaultNormal");
+        emissive->m_MetalTexture = resolveTexture("metallic_texture");
         if (emissive->m_MetalTexture == nullptr)
-            emissive->m_MetalTexture = ResolveMaterialTexture(scene, sceneMaterial, "metal_texture");
+            emissive->m_MetalTexture = resolveTexture("metal_texture");
         emissive->m_MetalTexture = scene.ResolveTextureAssetOrDefault(emissive->m_MetalTexture, "defaultMetal");
-        emissive->m_RoughnessTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultRoughness");
-        emissive->m_EmissiveTexture = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "emissive_texture", "defaultMetal");
+        emissive->m_RoughnessTexture = resolveOrDefault("roughness_texture", "defaultRoughness");
+        emissive->m_EmissiveTexture = resolveOrDefault("emissive_texture", "defaultMetal");
 
         glm::vec3 pbrColor = ReadMaterialVec3Field(sceneMaterial, "color", glm::vec3(1.0f));
         pbrColor = ReadMaterialVec3Field(sceneMaterial, "basecolor", pbrColor);
@@ -1184,11 +1190,11 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
             ReadMaterialFloatField(sceneMaterial, "splineEdgeNoiseScale", 1.0f), 0.01f, 100.0f);
         decal->m_CustomMaterialPayload.values[5].x = -1.0f;
         decal->m_CustomTextureSlots = {{"basecolor", 0}, {"normal", 1}, {"roughness", 2}, {"coverage", 3}};
-        decal->m_CustomTextures["basecolor"] = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "basecolor_texture", "defaultAlbedo");
-        decal->m_CustomTextures["normal"] = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "normal_texture", "defaultNormal");
-        decal->m_CustomTextures["roughness"] = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "roughness_texture", "defaultRoughness");
-        decal->m_CustomTextures["coverage"] = ResolveMaterialTextureOrDefault(scene, sceneMaterial, "coverage_texture", "defaultAo");
-        if (auto* noise=ResolveMaterialTexture(scene,sceneMaterial,"noise_texture"))
+        decal->m_CustomTextures["basecolor"] = resolveOrDefault("basecolor_texture", "defaultAlbedo");
+        decal->m_CustomTextures["normal"] = resolveOrDefault("normal_texture", "defaultNormal");
+        decal->m_CustomTextures["roughness"] = resolveOrDefault("roughness_texture", "defaultRoughness");
+        decal->m_CustomTextures["coverage"] = resolveOrDefault("coverage_texture", "defaultAo");
+        if (auto* noise=resolveTexture("noise_texture"))
         {
             decal->m_CustomTextureSlots["noise"] = 4;
             decal->m_CustomTextures["noise"] = noise;
@@ -1201,7 +1207,8 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
     return true;
 }
 
-	bool VansSceneMaterialBuilder::LoadMaterials(VansScene& scene, const Vans::VansSceneMaterialConfigs& materialData, std::string& error)
+	bool VansSceneMaterialBuilder::LoadMaterials(VansScene& scene, const Vans::VansSceneMaterialConfigs& materialData,
+		const Vans::VansSceneProjectContext& project, std::string& error)
 	{
 		for (const Vans::VansSceneMaterialConfig& sceneMaterial : materialData)
 		{
@@ -1212,7 +1219,7 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
 			VansMaterial* material = CreateMaterialForType(materialType);
 			material->m_MaterialType = materialType;
 			PopulateMaterialPassShaders(scene, material, materialType);
-			if (!PopulateMaterial(scene, material, materialType, sceneMaterial, error))
+			if (!PopulateMaterial(scene, material, materialType, sceneMaterial, project, error))
             {
                 delete material;
                 error = materialName + ": " + error;

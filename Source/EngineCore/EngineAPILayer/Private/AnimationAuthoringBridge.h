@@ -2,22 +2,10 @@
 
 #include "../Public/EngineDTOs.h"
 
+namespace Vans { struct VansSerializedValue; }
+
 namespace Vans::EditorAPI
 {
-	enum class AnimationAuthoringAssetKind { Animator, BoneMask, AnimationRig };
-
-	struct AnimationAuthoringAssetCreateRequest
-	{
-		std::string directoryPath;
-		AnimationAuthoringAssetKind kind = AnimationAuthoringAssetKind::Animator;
-	};
-
-	struct AnimationAuthoringAssetCreateResult
-	{
-		bool success = false;
-		std::string message;
-		std::string assetPath;
-	};
 
 	class AnimationAuthoringBridge final
 	{
@@ -31,7 +19,9 @@ namespace Vans::EditorAPI
 		static BoneMaskCompileResult CompileBoneMask(
 			const VansBoneMaskDocumentDTO& document,
 			const AssetSkeletonSnapshot& skeleton);
-		static AnimationAuthoringAssetCreateResult CreateAsset(
-			const AnimationAuthoringAssetCreateRequest& request);
+		static bool EncodeNewAnimator(const std::string& name, const std::string& rigGuid,
+			VansSerializedValue& source, std::string& error);
+		static bool EncodeNewBoneMask(const std::string& name,
+			VansSerializedValue& source, std::string& error);
 	};
 }

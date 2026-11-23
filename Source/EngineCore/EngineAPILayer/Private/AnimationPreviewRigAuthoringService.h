@@ -67,6 +67,8 @@ namespace Vans::EditorAPI
 			VansGraphics::VansAnimationController& controller,
 			const VansGraphics::Skeleton& skeleton,
 			const AnimationPreviewRigAttachmentProfileRequest& request);
+		AnimationPreviewSavePreparation PrepareSave(AnimationPreviewWriteToken writeToken,
+			std::uint64_t expectedRevision, const VansGraphics::VansAnimationController& controller);
 		bool EndSession(
 			AnimationPreviewSessionId sessionId,
 			std::string& error);
@@ -77,11 +79,6 @@ namespace Vans::EditorAPI
 
 	private:
 		struct Impl;
-		friend class AnimationPreviewAdoptService;
-		AnimationPreviewRigEditResult Adopt(
-			AnimationPreviewWriteToken writeToken,
-			const AnimationPreviewRigAdoptRequest& request,
-			VansGraphics::VansAnimationController& controller);
 		std::unique_ptr<Impl> m_Impl;
 	};
 }

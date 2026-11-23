@@ -221,9 +221,14 @@ void Verify(VansVKDevice& device,VkQueue computeQueue,std::uint32_t slots,bool a
         Check(producer.value.ResetCommandBuffer(false),"producer reset");
         if(scrolling&&frame==6)
         {
+            const auto reads = runtime.ExportedReadResources();
             auto abandoned=input; abandoned.passes[0].worldTexelOrigin={50,50};
             Check(runtime.Record(device,scene,abandoned,producer.value,frame%slots,slots,{32,32},1,error),error);
             runtime.ResolveSubmission(false);
+            const auto& retainedReads = runtime.ExportedReadResources();
+            Check(std::equal(reads.begin(), reads.end(), retainedReads.begin(), retainedReads.end(),
+                [](const auto& a, const auto& b) { return a.physical == b.physical && a.name == b.name; }),
+                "abandoned submission changed committed exported reads");
             Check(producer.value.ResetCommandBuffer(false),"abandoned scroll reset");
         }
         Check(runtime.Record(device,scene,input,producer.value,frame%slots,slots,{32,32},1,error),error);
@@ -296,9 +301,11 @@ void Verify(VansVKDevice& device,VkQueue computeQueue,std::uint32_t slots,bool a
         if(overlap&&frame==1)Check(pendingFrame[0]!=UINT32_MAX&&pendingFrame[1]!=UINT32_MAX,
             "two frame submissions must remain unretired simultaneously");
         device.RefreshRuntimeRenderTextureCatalog();const auto catalog=device.QueryRuntimeRenderTextures();
-        Check(catalog.size()==1&&catalog[0].key==key&&catalog[0].initialized,"project output did not enter common discovery catalog");
-        Check(device.ResolveRuntimeRenderTexture(key,catalog[0].generation,false)==output &&
-            (!frame || device.ResolveRuntimeRenderTexture(key,catalog[0].generation,true)==previous),"preview catalog selected the wrong history image");
+        Check(catalog->size()==1&&catalog->front().key==key&&catalog->front().initialized,"project output did not enter common discovery catalog");
+        device.RefreshRuntimeRenderTextureCatalog();
+        Check(device.QueryRuntimeRenderTextures() == catalog, "Stable output republished browser metadata");
+        Check(device.ResolveRuntimeRenderTexture(key,catalog->front().generation,false)==output &&
+            (!frame || device.ResolveRuntimeRenderTexture(key,catalog->front().generation,true)==previous),"preview catalog selected the wrong history image");
     }
     for(std::uint32_t slot=0;slot<slots;++slot)retire(slot);
     auto& producer=*producers[0];
@@ -436,7 +443,8 @@ void VerifyOutputSampling(VansVKDevice& device, bool alpha = false)
         }
     } owned{device};
     Check(owned.display.CreateVulkanImage(logic,{32,32,1},VK_FORMAT_R8G8B8A8_UNORM,1,1,VK_IMAGE_TYPE_2D,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,VK_SAMPLE_COUNT_1_BIT),"sampling display allocation");
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_SAMPLE_COUNT_1_BIT,false,false,true),"sampling display allocation");
     Check(owned.readback.CreatVulkanBuffer(logic,32*32*4,VK_FORMAT_UNDEFINED,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)&&owned.readback.PersistentMap(),"sampling readback allocation");
     VkAttachmentDescription attachment{};attachment.format=VK_FORMAT_R8G8B8A8_UNORM;attachment.samples=VK_SAMPLE_COUNT_1_BIT;
@@ -455,11 +463,20 @@ void VerifyOutputSampling(VansVKDevice& device, bool alpha = false)
     fb.renderPass=owned.pass;fb.attachmentCount=1;fb.pAttachments=&view;fb.width=fb.height=32;fb.layers=1;
     Check(vkCreateFramebuffer(logic,&fb,nullptr,&owned.framebuffer)==VK_SUCCESS,"sampling framebuffer");
     VansDescriptorSetLayoutFactory::CreateAndAllocate_Global(owned.layout,owned.sets,MAX_BINDLESS_TEXTURES,2);
-    VansShaderEntry entry;entry.name="OutputSamplingGPU";entry.relativePath="EngineAssets/Validation/ProjectRenderPass";
+    using Binding = VansProjectRenderPassRuntime::OutputBindingResult;
+    const VkDescriptorImageInfo emptyOutput{owned.display.GetSampler(), owned.display.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
+    for (std::uint32_t slot = 0; slot < owned.sets.size(); ++slot)
+    {
+        Check(runtime.BindOutputDescriptors(logic, slot, owned.sets[slot], emptyOutput) == Binding::Written,
+            "empty owner must initialize neutral descriptors in every frame slot");
+        Check(runtime.BindOutputDescriptors(logic, slot, owned.sets[slot], emptyOutput) == Binding::Unchanged,
+            "stable neutral descriptors must skip the Vulkan write");
+    }
+    VansShaderEntry entry;entry.name="OutputSamplingGPU";entry.relativePath="Source/Tests/Fixtures/ProjectRenderPass";
     entry.depthTest=entry.depthWrite=VK_FALSE;entry.cullMode=VK_CULL_MODE_NONE;entry.colorAttachmentCount=1;
     entry.explicitStageFiles={{VK_SHADER_STAGE_VERTEX_BIT,"OutputSample.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"OutputSample.frag"}};
     Check(VansShaderManager::Get().ConfigureGraphicsShader(owned.shader,entry,entry.relativePath),"sampling Shader state");
-    owned.shader.SetArtifactRoot(std::filesystem::current_path()/"Library/Artifacts/Shaders");
+    owned.shader.SetArtifactRoot(std::filesystem::temp_directory_path() / "ProjectPassGPUShaders");
     Check(owned.shader.InitShader(logic,entry.relativePath,entry.explicitStageFiles),"sampling Shader loading");
     VerifySampledImageContract(owned.shader,resources.projectRenderPasses[0].definition);
     GlobalStateData pipelineState;pipelineState.currentRenderPass=owned.pass;
@@ -470,10 +487,10 @@ void VerifyOutputSampling(VansVKDevice& device, bool alpha = false)
     Check(submission.timelines.Initialize(logic,device.GetGraphicsQueue(),compute),"sampling timelines");
     for(auto* graph:{&submission.prelude[0],&submission.consumer[0]})
     {graph->Bind(logic,device.GetGraphicsQueue(),compute);graph->SetQueueTimelines(&submission.timelines);graph->SetCrossFrameResourceLedger(&submission.ledger);}
-    for(std::uint32_t frame=0;frame<3;++frame)
+    for(std::uint32_t frame=0;frame<4;++frame)
     {
         VANS_INIT_MAIN_THREAD();
-        if(frame==2){resources.projectRenderPasses[0].definition.targets[0].width=64;Check(state.Configure(resources,error),error);}
+        if(frame==3){resources.projectRenderPasses[0].definition.targets[0].width=64;Check(state.Configure(resources,error),error);}
         VansProjectDrawInstance instance;instance.color=frame==0?glm::vec4(1,0,0,1):glm::vec4(0,0,1,1);
         if (alpha) instance.color.a=0.5f;
         Check(state.SubmitInstances("configured-draw",{instance},error),error);const auto input=state.CaptureFrame();
@@ -483,7 +500,20 @@ void VerifyOutputSampling(VansVKDevice& device, bool alpha = false)
         start.commandBuffers={producer.value.GetVKCommandBuffer()};start.resources=runtime.RecordedResources();start.fence=producer.value.m_CommandBufferFinishSubmitFence;
         prelude.AddNode(std::move(start));Check(prelude.Execute(),prelude.GetLastError());runtime.ResolveSubmission(true);
         const auto snapshot=runtime.CaptureSnapshot();auto* output=runtime.ResolveTarget(snapshot.targets[0].resourceKey,snapshot.generation,snapshot.targets[0].currentSlot);
-        Check(output&&runtime.BindOutputDescriptors(logic,owned.sets[frame%2],{output->GetSampler(),output->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}),"sampling binding");
+        Check(output != nullptr, "sampling output");
+        const VkDescriptorImageInfo neutral{output->GetSampler(), output->GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
+        const auto slot = frame % 2;
+        const auto expectedBinding = frame == 2 ? Binding::Unchanged : Binding::Written;
+        Check(runtime.BindOutputDescriptors(logic, slot, owned.sets[slot], neutral) == expectedBinding,
+            "reused frame slot must retain its descriptors when the committed images match");
+        Check(runtime.BindOutputDescriptors(logic, slot, owned.sets[slot], neutral) == Binding::Unchanged,
+            "stable export must skip the Vulkan write");
+        if (frame == 3)
+        {
+            runtime.ResetOutputBindings();
+            Check(runtime.BindOutputDescriptors(logic, slot, owned.sets[slot], neutral) == Binding::Written,
+                "a new descriptor allocation must initialize even with the same handle");
+        }
         Check(consumer.value.ResetCommandBuffer(false)&&consumer.value.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"sampling begin");
         const auto cb=consumer.value.GetVKCommandBuffer();VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
@@ -514,12 +544,23 @@ void VerifyOutputSampling(VansVKDevice& device, bool alpha = false)
         if (alpha)
         {
             const std::array<int,4> expected=frame==0?std::array<int,4>{128,0,0,128}:
-                frame==1?std::array<int,4>{64,0,128,192}:std::array<int,4>{0,0,128,128};
+                frame==1?std::array<int,4>{64,0,128,192}:
+                frame==2?std::array<int,4>{32,0,192,224}:std::array<int,4>{0,0,128,128};
             for (std::size_t channel=0;channel<4;++channel)
                 Check(std::abs(int(bytes[channel])-expected[channel])<=1,"automatic attachment count alpha blend/history output differs");
         }
         else Check(bytes[0]==(frame==0?255:0)&&bytes[1]==0&&bytes[2]==(frame==0?0:255)&&bytes[3]==255,"Shader sampled stale generation or wrong frame-slot output");
     }
+    runtime.Release(device);
+    Check(runtime.ExportedReadResources().empty(), "retired owner left exported graph reads");
+    for (std::uint32_t slot = 0; slot < owned.sets.size(); ++slot)
+    {
+        Check(runtime.BindOutputDescriptors(logic, slot, owned.sets[slot], emptyOutput) == Binding::Written,
+            "retired exports must be replaced with neutral descriptors");
+        Check(runtime.BindOutputDescriptors(logic, slot, owned.sets[slot], emptyOutput) == Binding::Unchanged,
+            "retired slot must stop writing after neutral publication");
+    }
+    std::cout<<"[ProjectPassGPU] export binding writes=8 stable_skips=9 alpha="<<alpha<<" PASS\n";
     std::cout<<"[ProjectPassGPU] exported RT graphics sampling/frame-slot/resize alpha="<<alpha<<" PASS\n";
 }
 void VerifyTireMRT(VansVKDevice& device)
@@ -603,7 +644,7 @@ void VerifyTireMRT(VansVKDevice& device)
         const auto half=[&](int output,int channel){return glm::unpackHalf1x16(reinterpret_cast<const std::uint16_t*>(bytes+colorBytes+(output-1)*floatBytes)[center*4+channel]);};
         Check(std::abs(half(2,0)-.03f)<.0001f&&std::abs(half(2,1)-.006f)<.0001f&&std::abs(half(2,2)-.75f)<.001f,"weaker stamp erased maximum deformation/history");
         Check(half(1,1)>.99f&&half(1,0)>.49f&&half(1,0)<.51f,"MRT sampled normal");
-        device.RefreshRuntimeRenderTextureCatalog();Check(device.QueryRuntimeRenderTextures().size()==3,"three MRT previews must be discoverable");
+        device.RefreshRuntimeRenderTextureCatalog();Check(device.QueryRuntimeRenderTextures()->size()==3,"three MRT previews must be discoverable");
     }
     std::cout<<"[ProjectPassGPU] sampled textures/MRT alpha/MAX deformation/history/three previews PASS\n";
 }
@@ -623,7 +664,7 @@ void VerifyUnifiedSurfaceProducer(VansVKDevice& device,const std::string& projec
     entry.assetGuid=definition.shaders[0].ToString();entry.explicitStageFiles={{VK_SHADER_STAGE_VERTEX_BIT,"SurfaceStamp.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"SurfaceStamp.frag"}};
     entry.depthTest=entry.depthWrite=VK_FALSE;entry.cullMode=VK_CULL_MODE_NONE;entry.colorAttachmentCount=3;entry.colorAttachmentBlends={"alpha","alpha","max"};
     auto& shaders=VansShaderManager::Get();shaders.RegisterGraphicsShader(resources.shaders[0].name,entry);
-    Check(shaders.LoadAll("",std::filesystem::current_path()/"Library/Artifacts/Shaders",device.GetLogicDevice()),"production SurfaceStamp shader load");
+    Check(shaders.LoadAll("",std::filesystem::temp_directory_path() / "ProjectPassGPUShaders",device.GetLogicDevice()),"production SurfaceStamp shader load");
     Command upload(device,device.GetGraphicsQueueFamilyIndex());std::array<VansTexture,6> textures;
     const std::array<std::array<std::uint8_t,4>,6> pixels{{{128,32,16,255},{179,153,230,255},{128,128,128,255},{200,200,200,255},{128,128,255,255},{143,143,143,255}}};
     VansScene scene;
@@ -694,7 +735,7 @@ void VerifyUnifiedSurfaceProducer(VansVKDevice& device,const std::string& projec
         Check(std::abs(half(2,8,0)-.012f)<.0001f&&std::abs(half(2,24,0)-.026f)<.0003f,"shared height retains both producer depths in meters");
         Check(std::abs(half(1,8,0)-.5f)>.05f&&half(1,24,1)>.99f,"shared normal receives actual foot and tire writes");
         for(const auto& target:snapshot.targets)Check(target.worldRect&&*target.worldRect==glm::vec4(-1,-1,2,2),"all semantic publications retain their actual produced world window");
-        device.RefreshRuntimeRenderTextureCatalog();Check(device.QueryRuntimeRenderTextures().size()==3,"three MRT previews must be discoverable");
+        device.RefreshRuntimeRenderTextureCatalog();Check(device.QueryRuntimeRenderTextures()->size()==3,"three MRT previews must be discoverable");
     }
     std::cout<<"[SurfaceInteractionGPU] production shader, feet + tires in shared albedo/normal/height, persistent history, authoritative window, three previews PASS\n";
 }
@@ -713,14 +754,38 @@ void VerifyConfigurationApply(VansVKDevice& device)
     } executor(device);
     VANS_INIT_MAIN_THREAD();
     auto resources=Resources();std::string error;
-    VansMesh mesh;mesh.SetName(resources.meshes[0].name);
-    const std::array<glm::vec2,3> vertices{{{-.5f,-.5f},{.5f,-.5f},{0,.5f}}};
-    const std::array<std::uint32_t,3> indices{{0,1,2}};
-    mesh.InitFromRawData(device.GetLogicDevice(),vertices.data(),3,sizeof(glm::vec2),indices.data(),3,
-        {{0,sizeof(glm::vec2),VK_VERTEX_INPUT_RATE_VERTEX}},{{0,0,VK_FORMAT_R32G32_SFLOAT,0}});
-    VansScene scene;scene.AddMeshAsset(&mesh);
+    const auto root = std::filesystem::current_path();
+    auto& shader = resources.shaders.front();
+    shader.name = "ProjectPassApplyGPU";
+    shader.source = "Source/Tests/Fixtures/ProjectRenderPass";
+    shader.artifactRoot = std::filesystem::temp_directory_path() / "ProjectPassApply";
+    shader.stages = {{"vertex", "Draw.vert"}, {"fragment", "Draw.frag"}};
+    shader.depthTest = shader.depthWrite = false;
+    shader.cull = "none";
+    shader.colorAttachmentCount = 1;
+    const auto guid = resources.projectRenderPasses[0].definition.shaders[0];
+    const auto foreign = Vans::VansAssetGuid::FromStableName("ProjectPassGPU", "foreign-asset");
+    Vans::VansAssetRecord shaderRecord;
+    shaderRecord.guid = guid;
+    shaderRecord.type = Vans::VansAssetType::Shader;
+    shaderRecord.sourcePath = root / shader.source;
+    auto foreignRecord = shaderRecord;
+    foreignRecord.guid = foreign;
+    const auto createMesh = [&]()
+    {
+        auto mesh = std::make_unique<VansMesh>();
+        mesh->SetName(resources.meshes[0].name);
+        const std::array<glm::vec2,3> vertices{{{-.5f,-.5f},{.5f,-.5f},{0,.5f}}};
+        const std::array<std::uint32_t,3> indices{{0,1,2}};
+        mesh->InitFromRawData(device.GetLogicDevice(), vertices.data(), 3, sizeof(glm::vec2), indices.data(), 3,
+            {{0,sizeof(glm::vec2),VK_VERTEX_INPUT_RATE_VERTEX}}, {{0,0,VK_FORMAT_R32G32_SFLOAT,0}});
+        return mesh;
+    };
+    auto mesh = createMesh();
+    VansScene scene;
+    scene.AddMeshAsset(mesh.get());
     struct Cleanup{VansVKDevice& device;~Cleanup(){VANS_INIT_RENDER_THREAD();device.WaitForDevice();device.ProjectRenderPassRuntime().ShutdownAtIdle();device.DrainDeferredDeletesAfterDeviceIdle();}}cleanup{device};
-    const auto context=Vans::VansSceneResourceLoadContext::ForEditor(std::filesystem::current_path(),std::filesystem::current_path(),{});
+    const auto context = Vans::VansSceneResourceLoadContext::ForEditor(root, root, {shaderRecord, foreignRecord});
     const auto apply=[&](const auto& plan)
     {
         const auto request=VansSceneRenderResourceProjector::Begin(scene,executor,plan,context,
@@ -741,9 +806,10 @@ void VerifyConfigurationApply(VansVKDevice& device)
     Check(!apply(invalid)&&!error.empty()&&scene.ProjectRenderPasses().Configuration()==published&&
         device.ProjectRenderPassRuntime().CaptureSnapshot().generation==generation,
         "GPU budget rejection must retain both Main configuration and GPU generation");
-    invalid=resources;const auto foreign=Vans::VansAssetGuid::FromStableName("ProjectPassGPU","foreign-asset");
+    invalid=resources;
     invalid.projectRenderPasses[0].definition.shaders={foreign};invalid.shaders[0].assetGuid=foreign.ToString();
-    Check(!apply(invalid)&&!error.empty()&&scene.ProjectRenderPasses().Configuration()==published&&
+    Check(!apply(invalid)&&error.find(guid.ToString())!=std::string::npos&&
+        error.find(foreign.ToString())!=std::string::npos&&scene.ProjectRenderPasses().Configuration()==published&&
         device.ProjectRenderPassRuntime().CaptureSnapshot().generation==generation,
         "same runtime Shader name from a different GUID must not replace an existing asset");
     const auto retained=scene.ProjectRenderPasses().CaptureFrame();
@@ -762,7 +828,23 @@ void VerifyConfigurationApply(VansVKDevice& device)
     auto empty=resources;empty.projectRenderPasses.clear();Check(apply(empty),error);
     Check(scene.ProjectRenderPasses().Configuration()->passes.empty()&&device.ProjectRenderPassRuntime().CaptureSnapshot().targets.empty(),
         "empty Apply must release the project generation");
-    std::cout<<"[ProjectPassGPU] configuration Apply/prepare/atomic-rejection/resize/empty PASS\n";
+    Check(device.WaitForDevice(), "project close idle barrier");
+    auto& registry = VansShaderManager::Get();
+    auto* retainedEngineShader = registry.FindShader("ProjectPassGPU");
+    mesh.release();
+    scene.UnloadProjectResources(&device);
+    Check(!registry.FindShaderEntry(shader.name) && registry.FindShader("ProjectPassGPU") == retainedEngineShader,
+        "project close must retire project Shader bindings and preserve engine bindings");
+
+    mesh = createMesh();
+    scene.AddMeshAsset(mesh.get());
+    resources.projectRenderPasses = resized.projectRenderPasses;
+    resources.projectRenderPasses[0].definition.shaders = {foreign};
+    shader.assetGuid = foreign.ToString();
+    Check(apply(resources), error);
+    const auto* rebound = registry.FindShaderEntry(shader.name);
+    Check(rebound && rebound->assetGuid == foreign.ToString(), "another project must be able to reuse the Shader name");
+    std::cout<<"[ProjectPassGPU] configuration Apply/prepare/atomic-rejection/resize/empty/project-close PASS\n";
 }
 }
 bool RunProjectRenderPassGpuContractTests(const std::string& interactionProjectRoot)
@@ -783,7 +865,7 @@ bool RunProjectRenderPassGpuContractTests(const std::string& interactionProjectR
         info.messageSeverity=VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;info.messageType=VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT|VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT;info.pfnUserCallback=Validation;
         VkDebugUtilsMessengerEXT messenger=VK_NULL_HANDLE;Check(create(device->GetInstance(),&info,nullptr,&messenger)==VK_SUCCESS,"debug messenger");
         struct MessengerCleanup{VkInstance instance;VkDebugUtilsMessengerEXT handle;PFN_vkDestroyDebugUtilsMessengerEXT destroy;~MessengerCleanup(){destroy(instance,handle,nullptr);}} messengerCleanup{device->GetInstance(),messenger,destroy};
-        auto& shaders=VansShaderManager::Get();VansShaderEntry entry;entry.relativePath="EngineAssets/Validation/ProjectRenderPass";
+        auto& shaders=VansShaderManager::Get();VansShaderEntry entry;entry.relativePath="Source/Tests/Fixtures/ProjectRenderPass";
         entry.assetGuid=Vans::VansAssetGuid::FromStableName("ProjectPassGPU","shader").ToString();
         entry.explicitStageFiles={{VK_SHADER_STAGE_VERTEX_BIT,"Draw.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"Draw.frag"}};
         entry.depthTest=entry.depthWrite=VK_FALSE;entry.cullMode=VK_CULL_MODE_NONE;entry.colorAttachmentCount=1;
@@ -795,7 +877,7 @@ bool RunProjectRenderPassGpuContractTests(const std::string& interactionProjectR
         entry.colorAttachmentCount=3;entry.enableAlphaBlend=false;entry.colorAttachmentBlends={"alpha","alpha","max"};
         entry.explicitStageFiles[VK_SHADER_STAGE_FRAGMENT_BIT]="TireMRT.frag";
         shaders.RegisterGraphicsShader("TireMRTGPU",entry);
-        Check(shaders.LoadAll(std::filesystem::current_path().generic_string()+"/",std::filesystem::current_path()/"Library/Artifacts/Shaders",device->GetLogicDevice()),"fixture shader load");
+        Check(shaders.LoadAll(std::filesystem::current_path().generic_string()+"/",std::filesystem::temp_directory_path() / "ProjectPassGPUShaders",device->GetLogicDevice()),"fixture shader load");
         struct ShaderCleanup{~ShaderCleanup(){VansShaderManager::Get().Clear();}} shaderCleanup;
         VerifyInputBufferContract(*shaders.FindGraphicsShader("ProjectPassGPU"));
         VkQueue compute=VK_NULL_HANDLE;vkGetDeviceQueue(device->GetLogicDevice(),device->GetComputeQueueFamilyIndex(),0,&compute);

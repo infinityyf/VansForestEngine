@@ -2,11 +2,14 @@
 
 #include "VansGISettings.h"
 #include "VansGIWorldProbeKey.h"
+#include "VansGIWorldData.h"
 #include "VansLayoutConstraints.h"
 #include "../GeometryCore/VansSceneGeometrySnapshot.h"
+#include "../VansRenderBounds.h"
 #include <array>
 #include <memory>
 #include <map>
+#include <optional>
 
 namespace VansGraphics
 {
@@ -83,34 +86,82 @@ namespace VansGraphics
         bool BuildFixedWorld(const GIResolvedRegion& domain, const VansGIFixedWorldSettings& settings,
             const VansSceneGeometrySnapshot& geometry, const IVansLayoutConstraints* constraints,
             uint64_t sceneEpoch, std::string& error, const VansRenderBoundsIndex* receivers = nullptr);
-        const std::vector<VansGIWorldProbeKey>& WorldKeys() const { return m_WorldKeys; }
-        bool IsFixedWorld() const { return m_IsFixedWorld; }
-        const std::map<std::array<uint32_t,3>,uint32_t>& FixedRoots() const { return m_FixedRoots; }
+        // 复用空间表时只重生场景身份；失败保持原布局与键不变。
+        bool RebindFixedWorldEpoch(uint64_t sceneEpoch, std::string& error);
+        uint64_t RetainedBytes() const;
+        const std::vector<VansGIWorldProbeKey>& WorldKeys() const { return *m_WorldKeys; }
+        bool IsFixedWorld() const { return m_Data->m_IsFixedWorld; }
+        const std::map<std::array<uint32_t,3>,uint32_t>& FixedRoots() const { return m_Data->m_FixedRoots; }
         uint32_t LocateLeaf(uint32_t region, const glm::vec3& position, uint32_t* visitedNodes = nullptr) const;
         uint32_t LocateNode(uint32_t region, const glm::vec3& position, uint32_t* visitedNodes = nullptr) const;
-        const std::vector<GIProbeLayoutRegion>& Regions() const { return m_Regions; }
-        const std::vector<uint32_t>& Roots() const { return m_Roots; }
-        const std::vector<GIProbeLayoutNode>& Nodes() const { return m_Nodes; }
-        const std::vector<GIProbeLayoutCell>& Leaves() const { return m_Leaves; }
-        const std::vector<GIProbeLayoutCell>& ParentCells() const { return m_ParentCells; }
-        const std::vector<GIProbeLayoutPosition>& Positions() const { return m_Positions; }
-        const std::vector<std::array<uint32_t, 6>>& CoarseNeighbors() const { return m_CoarseNeighbors; }
-        const std::vector<GIProbeLayoutStencil>& Stencils() const { return m_Stencils; }
-        const GIProbeLayoutStats& Stats() const { return m_Stats; }
+        const std::vector<GIProbeLayoutRegion>& Regions() const { return m_Data->m_Regions; }
+        const std::vector<uint32_t>& Roots() const { return m_Data->m_Roots; }
+        const std::vector<GIProbeLayoutNode>& Nodes() const { return m_Data->m_Nodes; }
+        const std::vector<GIProbeLayoutCell>& Leaves() const { return m_Data->m_Leaves; }
+        const std::vector<GIProbeLayoutCell>& ParentCells() const { return m_Data->m_ParentCells; }
+        const std::vector<GIProbeLayoutPosition>& Positions() const { return m_Data->m_Positions; }
+        const std::vector<std::array<uint32_t, 6>>& CoarseNeighbors() const { return m_Data->m_CoarseNeighbors; }
+        const std::vector<GIProbeLayoutStencil>& Stencils() const { return m_Data->m_Stencils; }
+        const GIProbeLayoutStats& Stats() const { return m_Data->m_Stats; }
         std::shared_ptr<const GIProbeLayoutSnapshot> CapturePositionSnapshot() const;
     private:
-        std::vector<GIProbeLayoutRegion> m_Regions;
-        std::vector<uint32_t> m_Roots;
-        std::vector<GIProbeLayoutNode> m_Nodes;
-        std::vector<GIProbeLayoutCell> m_Leaves;
-        std::vector<GIProbeLayoutCell> m_ParentCells;
-        std::vector<GIProbeLayoutPosition> m_Positions;
-        std::vector<std::array<uint32_t, 6>> m_CoarseNeighbors;
-        std::vector<GIProbeLayoutStencil> m_Stencils;
-        GIProbeLayoutStats m_Stats;
-        std::vector<VansGIWorldProbeKey> m_WorldKeys;
-        bool m_IsFixedWorld = false;
-        std::map<std::array<uint32_t,3>,uint32_t> m_FixedRoots;
+        // 仅候选构建器写入新 storage；已发布布局与缓存只共享读取。
+        struct SpatialData
+        {
+            std::vector<GIProbeLayoutRegion> m_Regions;
+            std::vector<uint32_t> m_Roots;
+            std::vector<GIProbeLayoutNode> m_Nodes;
+            std::vector<GIProbeLayoutCell> m_Leaves;
+            std::vector<GIProbeLayoutCell> m_ParentCells;
+            std::vector<GIProbeLayoutPosition> m_Positions;
+            std::vector<std::array<uint32_t, 6>> m_CoarseNeighbors;
+            std::vector<GIProbeLayoutStencil> m_Stencils;
+            GIProbeLayoutStats m_Stats;
+            bool m_IsFixedWorld = false;
+            std::map<std::array<uint32_t,3>,uint32_t> m_FixedRoots;
+        };
+        std::shared_ptr<SpatialData> m_Data = std::make_shared<SpatialData>();
+        std::shared_ptr<const std::vector<VansGIWorldProbeKey>> m_WorldKeys =
+            std::make_shared<const std::vector<VansGIWorldProbeKey>>();
+    };
+
+    // 完整构建输入由各 owner 捕获；不以路径、指针或近似 hash 决定命中。
+    struct VansGIFixedWorldLayoutInputs
+    {
+        GIResolvedRegion domain;
+        VansGIFixedWorldSettings settings;
+        VansSceneGeometrySnapshot geometry;
+        std::vector<VansRenderAABB> receivers;
+        std::optional<GIWorldLayoutSnapshot> constraints;
+        bool Equals(const VansGIFixedWorldLayoutInputs& other) const;
+        uint64_t RetainedBytes() const;
+    private:
+        friend class VansGIFixedWorldLayoutCache;
+        bool EqualsUsingOpaque(const VansGIFixedWorldLayoutInputs& other,
+            const std::vector<VansGeometryTriangle>& opaque) const;
+    };
+
+    // 一个成功发布结果；只共享不可变空间表，不持有 Vulkan 或可变场景对象。
+    class VansGIFixedWorldLayoutCache
+    {
+    public:
+        static constexpr uint64_t MaximumRetainedBytes = 2ull * 1024ull * 1024ull * 1024ull;
+        bool TryReuse(const VansGIFixedWorldLayoutInputs& inputs, uint64_t sceneEpoch,
+            VansGIProbeLayout& output, std::string& error) const;
+        // 只能由完整资源事务成功后的消费者调用；拒绝项不替换当前成功结果。
+        bool Publish(VansGIFixedWorldLayoutInputs&& inputs, const VansGIProbeLayout& layout,
+            uint64_t* requestedBytes = nullptr) noexcept;
+        void Clear() { m_Entry.reset(); m_RetainedBytes = 0; }
+        uint64_t RetainedBytes() const { return m_RetainedBytes; }
+    private:
+        struct Entry
+        {
+            VansGIFixedWorldLayoutInputs inputs; // opaque 查询已消费为空，比较值由下列唯一数组拥有。
+            std::vector<VansGeometryTriangle> opaque;
+            VansGIProbeLayout layout;
+        };
+        std::optional<Entry> m_Entry;
+        uint64_t m_RetainedBytes = 0;
     };
 
     // 单一只读 GPU 寻址数据；规则布局只携带区域记录，不复制规则网格的位置。

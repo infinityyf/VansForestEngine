@@ -3,9 +3,10 @@
 #include "VansEditorTextureBridge.h"
 #include "../../RenderCore/VansRenderSystem.h"
 #include "../../RenderCore/VulkanCore/VansVKDevice.h"
+#include "../../RenderCore/VulkanCore/VansVKPreviewTextureSink.h"
 #include "../../RenderCore/VulkanCore/VansTexture.h"
 #include "../../Util/VansLog.h"
-#include <array>
+#include "../../RuntimeCore/VansThreadContract.h"
 #include <functional>
 #include <exception>
 #include <mutex>
@@ -15,7 +16,7 @@
 
 namespace Vans::EditorAPI
 {
-	class VansEditorPreviewRegistry final
+	class VansEditorPreviewRegistry final : public VansGraphics::IVansVKPreviewTextureSink
 	{
 	public:
 		using RegistrationId = std::uint64_t;
@@ -37,23 +38,6 @@ namespace Vans::EditorAPI
 			RegistrationId registration = 0;
 		};
 
-		struct FramePreviewTextureCache
-		{
-			RenderTextureId id = 0;
-			std::array<PreviewTextureCache, 2> targets;
-		};
-
-		struct LayerPreviewCache
-		{
-			RenderTextureId id = 0;
-			VkImage image = VK_NULL_HANDLE;
-			VkImageView view = VK_NULL_HANDLE;
-			std::uint32_t layer = UINT32_MAX;
-			std::uint32_t mipLevel = UINT32_MAX;
-			EditorTextureHandle texture = nullptr;
-			RegistrationId registration = 0;
-		};
-
 		struct SinglePreviewCache
 		{
 			VansGraphics::VansTexture* sourceTexture = nullptr;
@@ -70,16 +54,64 @@ namespace Vans::EditorAPI
 			return m_NextRegistrationId++;
 		}
 
+		RegistrationId RegisterTextureFromMain(
+			std::string owner, VansGraphics::VansVKImage& image, VkSampler sampler,
+			VkImageView imageView, VkImageLayout layout, EditorTextureHandle& texture,
+			std::uint32_t mipLevel = 0)
+		{
+			VANS_ASSERT_MAIN_THREAD();
+			texture = nullptr;
+			if (!m_RenderSystem) return 0;
+			// 仅首次注册或源代际/视图变化进入维护事务；普通帧复用原注册。
+			class RegistrationTransaction final : public VansGraphics::IVansRenderThreadTransaction
+			{
+			public:
+				RegistrationTransaction(VansEditorPreviewRegistry& registry, std::string owner,
+					VansGraphics::VansVKImage& image, VkSampler sampler, VkImageView view,
+					VkImageLayout layout, EditorTextureHandle& texture, std::uint32_t mip,
+					RegistrationId& registration)
+					: m_Registry(registry), m_Owner(std::move(owner)), m_Image(image), m_Sampler(sampler),
+					  m_View(view), m_Layout(layout), m_Texture(texture), m_Mip(mip), m_Registration(registration) {}
+				// 只分配新的 descriptor 并保活原生分配，不改图像/已提交 descriptor。
+				// 不等待 GPU，也不能提前消费本 UI 帧尚待提交的旧纹理退役。
+				bool RequiresIdle() const override { return false; }
+				bool Execute(VansGraphics::VansGraphicsDevice&) override
+				{
+					m_Registration = m_Registry.RegisterTexture(std::move(m_Owner), m_Image,
+						m_Sampler, m_View, m_Layout, m_Texture, m_Mip);
+					return m_Registration != 0;
+				}
+			private:
+				VansEditorPreviewRegistry& m_Registry;
+				std::string m_Owner;
+				VansGraphics::VansVKImage& m_Image;
+				VkSampler m_Sampler;
+				VkImageView m_View;
+				VkImageLayout m_Layout;
+				EditorTextureHandle& m_Texture;
+				std::uint32_t m_Mip;
+				RegistrationId& m_Registration;
+			};
+			RegistrationId registration = 0;
+			if (!m_RenderSystem->ExecuteRenderThreadTransaction(std::make_unique<RegistrationTransaction>(
+				*this, std::move(owner), image, sampler, imageView, layout, texture, mipLevel, registration)))
+				return 0;
+			return registration;
+		}
+
 		RegistrationId RegisterTexture(
 			std::string owner,
+			VansGraphics::VansVKImage& image,
 			VkSampler sampler,
 			VkImageView imageView,
 			VkImageLayout layout,
-			VkImage image,
-			EditorTextureHandle& texture)
+			EditorTextureHandle& texture,
+			std::uint32_t mipLevel = 0) override
 		{
+			texture = nullptr;
+
 			texture = Vans::Editor::VansEditorTextureBridge::RegisterTexture(
-				sampler, imageView, layout, image);
+				image, sampler, imageView, layout, mipLevel);
 			if (!texture)
 				return 0;
 
@@ -89,7 +121,7 @@ namespace Vans::EditorAPI
 			return id;
 		}
 
-		void ReleaseTextureNow(RegistrationId& id)
+		void ReleaseTextureNow(RegistrationId& id) override
 		{
 			const EditorTextureHandle texture = TakeTexture(id);
 			id = 0;
@@ -115,31 +147,8 @@ namespace Vans::EditorAPI
 		{
 			if (m_RenderSystem && std::this_thread::get_id() == m_MainThreadId)
 			{
-				if (m_RenderSystem->QueueFrameRetirement(destroy))
-					return;
-				if (m_RenderSystem->WaitForIdle())
-				{
-					destroy();
-					return;
-				}
-				// Fatal cleanup still runs through the RenderThread operation port. A
-				// failed wait must never drop the callback and release its captured GPU owner.
-				class RetirementTransaction final : public VansGraphics::IVansRenderThreadTransaction
-				{
-				public:
-					explicit RetirementTransaction(std::function<void()> release) : m_Release(std::move(release)) {}
-					bool CanExecuteAfterFatal() const override { return true; }
-					bool Execute(VansGraphics::VansGraphicsDevice& backend) override
-					{
-						if (!backend.WaitForIdle() && !backend.HasDeviceLost()) return false;
-						m_Release(); return true;
-					}
-				private:
-					std::function<void()> m_Release;
-				};
-				if (m_RenderSystem->ExecuteRenderThreadTransaction(std::make_unique<RetirementTransaction>(destroy))) return;
-				VANS_LOG_ERROR("[EditorPreview] Resource retirement could not establish a GPU completion boundary.");
-				std::terminate();
+				m_RenderSystem->RetireAfterFrame(std::move(destroy));
+				return;
 			}
 			if (device)
 				device->EnqueueDeferredDelete(std::move(destroy));
@@ -177,8 +186,6 @@ namespace Vans::EditorAPI
 		}
 
 		std::vector<PreviewTextureCache> imageCaches;
-		std::vector<FramePreviewTextureCache> frameImageCaches;
-		std::vector<LayerPreviewCache> layerCaches;
 		SinglePreviewCache viewportCache;
 		std::shared_ptr<VansGraphics::IVansRenderFrameTextureBinding> reflectionProbeBinding;
 

@@ -51,6 +51,11 @@ void main()
         DirectBRDF_Cloth(surface.shading, cloth, surface.tangent, L, diffuse, specular);
         direct += (diffuse + specular) * radiance;
     }
+    // 布料的离线反弹沿既有 diffuse 契约，面积几何和发光分布与实时路径共用。
+    for (int i = 0; i < capturePunctual.info.w; ++i)
+        direct += surface.shading.albedo * ClothDiffuseReflectanceScale(max(dot(N, V), 1e-4), cloth) *
+            (vec3(1.0) - cloth.transmittanceRoughness.rgb) *
+            CaptureRectDiffuseRadiance(i, worldPosition, N, geometricNormal, footprint);
     float NoV = max(dot(N, V), 1e-4);
     vec3 tau = cloth.transmittanceRoughness.rgb;
     // Probe capture records outgoing radiance without recursive specular IBL,

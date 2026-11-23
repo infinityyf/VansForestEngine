@@ -10,23 +10,12 @@
 
 namespace VansGraphics
 {
-	class VansCamera;
 	class VansRenderNode;
 
 	enum VansMainCameraCullFlags : uint32_t
 	{
 		VANS_MAIN_CAMERA_CULL_FORCE_VISIBLE = 1u << 0,
 		VANS_MAIN_CAMERA_CULL_TRANSPARENT = 1u << 1,
-	};
-
-	struct VansMainCameraCullCandidate
-	{
-		uint64_t nodeId = 0;
-		std::string nodeName;
-		VansRenderBounds bounds;
-		VansMainCameraCullClass cullClass = VansMainCameraCullClass::Opaque;
-		uint32_t flags = 0;
-		uint32_t visibilityIndex = 0;
 	};
 
 	struct alignas(16) VansMainCameraCullObjectGPU
@@ -55,7 +44,6 @@ namespace VansGraphics
 
 	struct VansMainCameraHiZHistoryState
 	{
-		glm::mat4 previousViewProjection = glm::mat4(1.0f);
 		glm::vec3 previousCameraPosition = glm::vec3(0.0f);
 		glm::vec3 previousCameraForward = glm::vec3(0.0f, 0.0f, -1.0f);
 		glm::uvec2 previousExtent{ 0u, 0u };
@@ -77,6 +65,7 @@ namespace VansGraphics
 		uint32_t drawnDrawCallCount = 0;
 		bool enabled = false;
 		bool historyValid = false;
+		bool periodicRefreshResult = false;
 	};
 
 	struct VansMainCameraHiZCulledNodeDebug
@@ -94,5 +83,4 @@ namespace VansGraphics
 	};
 
 	bool TryGetStaticNodeWorldBounds(VansRenderNode* node, VansRenderBounds& bounds);
-	bool IsNodeVisibleInFrustum(VansRenderNode* node, const glm::mat4& worldToClip);
 }

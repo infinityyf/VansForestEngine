@@ -3,11 +3,13 @@
 #include "VansPunctualShadowManager.h"
 #include "../VansRenderSceneSnapshot.h"
 #include "../GeometryCore/VansRenderBoundsIndex.h"
+#include "../VansRenderProxyLookup.h"
 
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
+
+namespace VansTests { struct VansPunctualShadowFrameAccess; }
 
 namespace VansGraphics
 {
@@ -22,11 +24,10 @@ namespace VansGraphics
 		VansPunctualShadowFrameState(const VansPunctualShadowFrameState&) = delete;
 		VansPunctualShadowFrameState& operator=(const VansPunctualShadowFrameState&) = delete;
 
-		bool PrepareFrame(VansRenderSceneFrameSnapshot& snapshot, std::uint64_t frameIndex);
 		const VansRenderShadowCasterInput* FindCaster(VansRenderProxyHandle proxy) const
 		{
-			const auto found = m_Casters.find(proxy);
-			return found != m_Casters.end() ? &found->second.input : nullptr;
+			const auto* found = m_Casters.Find(proxy);
+			return found ? &found->input : nullptr;
 		}
 		void NotifyRenderJobsSubmitted();
 
@@ -45,7 +46,10 @@ namespace VansGraphics
 		std::uint32_t GetTotalAtlasPages() const;
 
 	private:
-		bool ValidateFrameInput(const VansRenderSceneFrameSnapshot& snapshot);
+		friend class VansVKDevice;
+		friend struct VansTests::VansPunctualShadowFrameAccess;
+		// 只消费 VansRenderFrameBuilder 已校验、由 submission 接管的快照。
+		void PreparePublishedFrame(VansRenderSceneFrameSnapshot& snapshot, std::uint64_t frameIndex);
 		void UpdateCasterState(const std::vector<VansRenderShadowCasterInput>& casters);
 		void BuildCasterLists(
 			const std::vector<VansRenderShadowCasterInput>& casters,
@@ -64,13 +68,7 @@ namespace VansGraphics
 			VansRenderShadowCasterInput input;
 			std::uint64_t seenGeneration = 0;
 		};
-		std::unordered_map<
-			VansRenderProxyHandle,
-			CasterHistory,
-			VansRenderProxyHandleHash> m_Casters;
-		// Backend-owned scratch retains capacity; full proxy identity includes generation.
-		std::vector<std::uint32_t> m_InputLightIds;
-		std::vector<std::uint64_t> m_InputCasterIds;
+		VansRenderProxyLookup<CasterHistory> m_Casters;
 		std::uint64_t m_CasterGeneration = 0;
 		std::uint64_t m_SceneEpoch = 0;
 		bool m_HasSceneEpoch = false;

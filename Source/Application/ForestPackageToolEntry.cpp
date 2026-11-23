@@ -1,9 +1,7 @@
-#include "../EngineCore/AssetCore/Storage/VansJsonFileStorage.h"
 #include "../EngineCore/PackagingCore/VansGamePackageBuilder.h"
 
 #include <filesystem>
 #include <iostream>
-#include <nlohmann/json.hpp>
 #include <string>
 
 #ifdef _WIN32
@@ -55,7 +53,7 @@ namespace
 			<< "  --engine-root <path>     Engine source root containing EngineAssets.\n"
 			<< "  --binary-dir <path>      Directory containing ForestGameLauncher.exe and ForestRuntime.dll.\n"
 			<< "  --no-engine-assets       Do not copy EngineAssets.\n"
-			<< "  --no-library             Do not copy project Library.\n"
+			<< "  --no-library             Omit the cooked project resource plan and its artifacts.\n"
 			<< "  --no-cache-prewarm       Do not build missing cooked resource caches before packaging.\n"
 			<< "  --no-binaries            Do not copy launcher/runtime binaries.\n"
 			<< "  --no-overwrite           Fail if the package output already exists.\n"
@@ -149,39 +147,7 @@ namespace
 		return true;
 	}
 
-	fs::path ResolveProjectRelativePath(const fs::path& projectRoot, const std::string& value)
-	{
-		const fs::path path(value);
-		if (path.is_absolute())
-			return path;
-		return projectRoot / path;
-	}
 
-	bool ResolveDefaultScene(PackageToolOptions& options, std::string& error)
-	{
-		if (!options.scenePath.empty())
-			return true;
-
-		const fs::path projectRoot = fs::absolute(options.projectRootPath).lexically_normal();
-		const fs::path projectConfigPath = projectRoot / "ForestProject.json";
-		nlohmann::json config;
-		std::string readError;
-		if (!Vans::VansJsonFileStorage::Read(projectConfigPath, config, readError))
-		{
-			error = "Cannot read project config: " + projectConfigPath.string() + " (" + readError + ")";
-			return false;
-		}
-
-		const auto scene = config.find("defaultScene");
-		if (scene != config.end() && scene->is_string())
-			options.scenePath = scene->get<std::string>();
-		if (options.scenePath.empty())
-		{
-			error = "ForestProject.json does not specify defaultScene";
-			return false;
-		}
-		return true;
-	}
 }
 
 int main(int argc, char** argv)
@@ -210,20 +176,11 @@ int main(int argc, char** argv)
 		return 2;
 	}
 
-	if (!ResolveDefaultScene(options, error))
-	{
-		std::cerr << "[ForestPackageTool] " << error << std::endl;
-		return 3;
-	}
-
-	const fs::path projectRoot = fs::absolute(options.projectRootPath).lexically_normal();
-	const fs::path scenePath = ResolveProjectRelativePath(projectRoot, options.scenePath).lexically_normal();
-
 	Vans::VansGamePackageRequest request;
 	request.platform = options.platform;
-	request.projectRootPath = projectRoot.string();
+	request.projectRootPath = options.projectRootPath;
 	request.engineRootPath = options.engineRootPath;
-	request.scenePath = scenePath.string();
+	request.scenePath = options.scenePath;
 	request.binarySourceDirectory = options.binarySourceDirectory;
 	request.includeEngineAssets = options.includeEngineAssets;
 	request.includeLibrary = options.includeLibrary;

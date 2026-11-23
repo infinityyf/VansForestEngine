@@ -14,7 +14,7 @@
 //   rl.normal_halfH.xyz  = "light forward" — the direction the rect radiates.
 //   The 4 rectangle corners are p ± rl.right * halfW ± rl.up * halfH.
 //   Front face is the side the normal points away from (i.e. surface point is
-//   in front when dot(rl.normal, rl.position - surface) > 0).
+//   in front when dot(rl.normal, surface - rl.position) > 0).
 // =============================================================================
 
 #ifndef RECT_LIGHT_LTC_GLSL
@@ -22,71 +22,7 @@
 
 // ── Polygon irradiance integral (Heitz et al. 2016, "Real-Time Polygonal-Light
 //    Shading with Linearly Transformed Cosines", listing 1) ─────────────────
-float LTC_IntegrateEdge(vec3 v1, vec3 v2)
-{
-    float x = dot(v1, v2);
-    float y = abs(x);
-
-    // Rational approximation of theta * sin(theta) / sin(theta) where
-    // theta = acos(x). Constants taken from the paper supplementary code.
-    float a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
-    float b = 3.4175940 + (4.1616724 + y) * y;
-    float v = a / b;
-
-    float theta_sintheta = (x > 0.0) ? v : 0.5 * inversesqrt(max(1.0 - x * x, 1e-7)) - v;
-    return cross(v1, v2).z * theta_sintheta;
-}
-
-// Evaluate LTC over a rectangle (4 corners in the local Z-up cosine frame).
-// Returns the unnormalised diffuse irradiance E in [0..2π].
-float LTC_EvaluateRect(mat3 Minv, vec3 N, vec3 V, vec3 P,
-                       vec3 p0, vec3 p1, vec3 p2, vec3 p3, bool twoSided)
-{
-    // Construct an orthonormal basis aligned with the surface tangent frame.
-    // When V ≈ N (view direction nearly collinear with surface normal, e.g. top-down view),
-    // V - N*dot(V,N) approaches zero and normalize() produces NaN / garbage, causing the
-    // LTC integral to collapse to zero (looks like the light disappears into shadow).
-    // Fix: fall back to an arbitrary perpendicular vector when the projected component is
-    // too small, matching the approach used in Heitz et al. reference implementation.
-    vec3 T1_raw = V - N * dot(V, N);
-    float T1_len = length(T1_raw);
-    vec3 T1;
-    if (T1_len > 1e-4)
-    {
-        T1 = T1_raw / T1_len;
-    }
-    else
-    {
-        // Pick a stable fallback tangent perpendicular to N.
-        vec3 up = abs(N.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-        T1 = normalize(cross(up, N));
-    }
-    vec3 T2 = cross(N, T1);
-
-    // Rotate Minv into that frame (rows of Minv multiplied by the basis).
-    Minv = Minv * transpose(mat3(T1, T2, N));
-
-    // Transform polygon vertices into the LTC cosine space.
-    vec3 L0 = Minv * (p0 - P);
-    vec3 L1 = Minv * (p1 - P);
-    vec3 L2 = Minv * (p2 - P);
-    vec3 L3 = Minv * (p3 - P);
-
-    // Project to unit hemisphere.
-    L0 = normalize(L0);
-    L1 = normalize(L1);
-    L2 = normalize(L2);
-    L3 = normalize(L3);
-
-    // Sum signed edge integrals.
-    float sum = 0.0;
-    sum += LTC_IntegrateEdge(L0, L1);
-    sum += LTC_IntegrateEdge(L1, L2);
-    sum += LTC_IntegrateEdge(L2, L3);
-    sum += LTC_IntegrateEdge(L3, L0);
-
-    return twoSided ? abs(sum) : max(0.0, -sum);
-}
+#include "RectLightGeometry.glsl"
 
 #include "../Lights/RectLightEmission.glsl"
 
@@ -119,17 +55,6 @@ vec2 ComputeRectLightSpecularUV(RectLightData rl, vec3 N, vec3 V, vec3 P, out bo
     return clamp(vec2(u, v), 0.0, 1.0);
 }
 
-// 距离衰减：与 SpotLight 保持类似的 smooth windowing：在 range 处衰减到 0。
-float RectLightDistanceAttenuation(float distSq, float range, float exponent)
-{
-    float invR2 = 1.0 / max(range * range, 1e-6);
-    float window = clamp(1.0 - (distSq * invR2) * (distSq * invR2), 0.0, 1.0);
-    window *= window;
-    float falloff = 1.0 / max(distSq, 1e-4);
-    // exponent 接近 2 时退化为标准 inverse-square；提供 1..3 的可调钝化。
-    return falloff * window * pow(window, max(exponent - 2.0, 0.0));
-}
-
 // 面光源 LTC 主入口。
 // 参数：
 //   rl              已加载的 RectLightData
@@ -140,7 +65,7 @@ float RectLightDistanceAttenuation(float distSq, float range, float exponent)
 //   diffuseColor    Lambert albedo
 //   F0              Fresnel reflectance at normal incidence
 // 输出：
-//   outDiffuse / outSpecular 已乘以光源 color * intensity，但**未乘**阴影。
+//   outDiffuse / outSpecular 已乘以光源 color * Le，但**未乘**阴影。
 void EvaluateRectLightLTC(
     RectLightData rl,
     vec3 N, vec3 V, vec3 P,
@@ -154,12 +79,13 @@ void EvaluateRectLightLTC(
     vec3 toLight = center - P;
     float distSq = dot(toLight, toLight);
     float range = rl.right_range.w;
-    if (distSq > range * range) return;
+    if (range <= 0.0 || distSq >= range * range) return;
 
     // 单面光源：背面贡献为 0（facing <= 0 表示 P 在光源法线反方向，即光源背面）
     bool twoSided = rl.color_twoSided.w > 0.5;
     float facing = dot(rl.normal_halfH.xyz, -toLight);
-    if (!twoSided && facing <= 0.0) return;
+    if ((!twoSided && facing <= 0.0) || facing == 0.0 ||
+        rl.position_halfW.w <= 0.0 || rl.normal_halfH.w <= 0.0) return;
 
     // 4 角点（顺时针 / 逆时针均可，IntegrateEdge 是有向的）
     vec3 R = rl.right_range.xyz;
@@ -190,40 +116,16 @@ void EvaluateRectLightLTC(
     vec4 t2 = LTC_SampleAmp(NoV, roughness);
     vec3 specFresnel = F0 * t2.x + (1.0 - F0) * t2.y;
 
-    float specPolygon, diffPolygon;
-    bool backFace = twoSided && (facing <= 0.0);
-
-    if (backFace) {
-        // 背面高光：将多边形关于着色点 P 的表面平面做镜像
-        // 使多边形从地平线以下翻到以上，LTC 矩阵得以在正确半球内求值，形状正确
-        vec3 q0 = p0 - 2.0 * dot(p0 - P, N) * N;
-        vec3 q1 = p1 - 2.0 * dot(p1 - P, N) * N;
-        vec3 q2 = p2 - 2.0 * dot(p2 - P, N) * N;
-        vec3 q3 = p3 - 2.0 * dot(p3 - P, N) * N;
-        specPolygon = LTC_EvaluateRect(Minv, N, V, P, q0, q1, q2, q3, false);
-        // 背面漫反射：原始多边形位于地平线以下，abs(sum) 正确计算辐照度
-        diffPolygon = LTC_EvaluateRect(mat3(1.0), N, V, P, p0, p1, p2, p3, true);
-    } else {
-        specPolygon = LTC_EvaluateRect(Minv, N, V, P, p0, p1, p2, p3, false);
-        diffPolygon = LTC_EvaluateRect(mat3(1.0), N, V, P, p0, p1, p2, p3, false);
-    }
+    // 双面只改变发光面的绕序；不能把接收面背后的多边形镜像到正半球。
+    bool backFace = twoSided && facing < 0.0;
+    float specPolygon = LTC_EvaluateRect(Minv, N, V, P, p0, p1, p2, p3, backFace);
+    float diffPolygon = RectLightDiffuseGeometry(rl, N, P);
 
     // specFresnel = F0 * t2.x + (1-F0) * t2.y 已将 amplitude(t2.x) 嵌入 F0 权重项，
     // amplitude 只应用一次。去掉单独的 specPolygon *= t2.x 避免双重放大（→ 高光溢出变白）。
 
-    // 距离衰减 + 光源色 × 强度
-    // 用光源半尺寸（halfSize）软化 distSq，解决两类奇点：
-    //   - 正下方中心最亮：近处 softDistSq ≈ halfSize²，衰减上界有界而非趋向无穷
-    //   - 共面亮条：分母不含 perpDist，共面时 distSq = 横向距离²，不为 0
-    //   - 远处（distSq >> halfSize²）：自然退化为平方反比衰减
-    // 参考：Lagarde & de Rousiers, "Moving Frostbite to Physically Based Rendering"
-    float halfSize  = max(halfW, halfH);
-    float softDistSq = distSq + halfSize * halfSize;
-    float invR2     = 1.0 / max(range * range, 1e-6);
-    float wf        = distSq * invR2;
-    float window    = clamp(1.0 - wf * wf, 0.0, 1.0);
-    window          = window * window * pow(window * window, max(rl.attenuationExp - 2.0, 0.0));
-    float atten     = window / max(softDistSq, 1e-4);
+    // 共用半径窗口；LTC 角积分之外不再次除距离平方。
+    float atten = RectLightRangeWindow(distSq, range);
     vec3 baseTint = rl.color_twoSided.rgb * rl.up_intensity.w * atten;
 
     // diffuse/specular 分别持有独立的 lightTerm，默认相同（均匀色光源）
@@ -256,11 +158,7 @@ void EvaluateRectLightLTC(
         vec2 finalSpecUV = useSpecUV ? specUV : irradianceUV;
 
         vec3 diffTexColor = textureLod(rectLightEmissive, vec3(irradianceUV,  float(texSlot)), diffLod).rgb;
-        // roughness 近 0 时贴图图案只应出现在 specular（镜面反射图像），
-        // diffuse 侧退回纯白（不带纹理色调），避免平滑表面的 diffuse 中残留纹理图案。
-        // roughness^2 过渡曲线：< 0.5 基本为白，> 0.7 基本为全纹理。
-        float diffTexBlend = clamp(roughness * roughness * 4.0, 0.0, 1.0);
-        diffTexColor = mix(vec3(1.0), diffTexColor, diffTexBlend);
+        // 光源 diffuse 发光分布不由接收面 roughness 改写。
         vec3 specTexColor = textureLod(rectLightEmissive, vec3(finalSpecUV,   float(texSlot)), specLod).rgb;
 
         diffLightTerm = diffTexColor * baseTint;

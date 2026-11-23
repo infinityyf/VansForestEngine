@@ -36,7 +36,7 @@ namespace VansGraphics
 		static VansSceneAnimationBuildResult BuildAnimations(
 			VansScene& scene,
 			const std::vector<PendingAnimationComponent>& pendingAnimations,
-			const std::string& projectRoot);
+			const Vans::VansSceneProjectContext& project);
 
 	private:
 		static VansAnimationNode* BuildAnimationRuntime(
@@ -44,13 +44,13 @@ namespace VansGraphics
 			const Vans::VansSceneAnimationComponentConfig& animationConfig,
 			const std::string& objectName,
 			const std::string& entityGuid,
-			const std::string& projectRoot);
+			const Vans::VansSceneProjectContext& project);
 
 		static bool BuildRagdollRuntime(
 			VansScene& scene,
 			VansScriptObject* obj,
 			VansAnimationNode* animNode,
 			const Vans::VansSceneRagdollComponentConfig& ragdollConfig,
-			const std::string& projectRoot);
+			const Vans::VansAssetObjectRepository& repository);
 	};
 }

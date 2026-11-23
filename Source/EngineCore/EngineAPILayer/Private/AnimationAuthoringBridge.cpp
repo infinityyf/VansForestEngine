@@ -3,10 +3,10 @@
 #include "../../AnimationCore/VansAnimatorIO.h"
 #include "../../AnimationCore/Storage/VansAnimationRigStorage.h"
 #include "../../AnimationCore/Storage/VansBoneMaskStorage.h"
+#include "../../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../../AssetCore/VansAssetGuid.h"
 
 #include <algorithm>
-#include <filesystem>
 #include <nlohmann/json.hpp>
 
 namespace Vans::EditorAPI
@@ -1087,6 +1087,8 @@ namespace Vans::EditorAPI
 			result.semanticBones.assign(source.semanticBones.begin(), source.semanticBones.end());
 			std::sort(result.semanticBones.begin(), result.semanticBones.end(),
 				[](const auto& left, const auto& right) { return left.first < right.first; });
+			for (const auto& bone : source.virtualBones)
+				result.virtualBones.push_back({ bone.name, bone.sourceBone, bone.targetBone });
 			for (const auto& socket : source.sockets)
 			{
 				AnimationRigSocketDTO item;
@@ -1186,6 +1188,8 @@ namespace Vans::EditorAPI
 			result.modelUp = { source.modelUp.x, source.modelUp.y, source.modelUp.z };
 			for (const auto& semantic : source.semanticBones)
 				result.semanticBones.emplace(semantic.first, semantic.second);
+			for (const auto& bone : source.virtualBones)
+				result.virtualBones.push_back({ bone.name, bone.sourceBone, bone.targetBone });
 			for (const auto& socket : source.sockets)
 			{
 				VansGraphics::VansRigSocketDefinition item;
@@ -1277,17 +1281,6 @@ namespace Vans::EditorAPI
 			return result;
 		}
 
-		std::filesystem::path MakeUniquePath(const std::filesystem::path& directory,
-			const std::string& baseName, const std::string& extension)
-		{
-			for (int index = 0; index < 1000; ++index)
-			{
-				const std::string suffix = index == 0 ? "" : " " + std::to_string(index);
-				const auto candidate = directory / (baseName + suffix + extension);
-				if (!std::filesystem::exists(candidate)) return candidate;
-			}
-			return {};
-		}
 	}
 
 	AnimatorDocumentDecodeResult AnimationAuthoringBridge::DecodeAnimator(const std::string& canonicalJson)
@@ -1386,12 +1379,16 @@ namespace Vans::EditorAPI
 			return result;
 		}
 		VansGraphics::Skeleton skeleton;
+		skeleton.sourceSkeletonGuid = snapshot.assetGuid;
 		skeleton.bones.resize(snapshot.bones.size());
 		for (std::size_t index = 0; index < snapshot.bones.size(); ++index)
 		{
+			const auto& source = snapshot.bones[index];
 			auto& bone = skeleton.bones[index];
-			bone.id = static_cast<int>(index); bone.name = snapshot.bones[index].name;
-			bone.parentIndex = snapshot.bones[index].parentIndex;
+			bone.name = source.name;
+			bone.guid = source.guid;
+			bone.canonicalPath = source.canonicalPath;
+			bone.parentIndex = source.parentIndex;
 		}
 		for (std::size_t index = 0; index < skeleton.bones.size(); ++index)
 		{
@@ -1404,6 +1401,9 @@ namespace Vans::EditorAPI
 		const auto compiled = VansGraphics::VansBoneMaskCompiler::Compile(ToNative(document), skeleton);
 		result.valid = compiled.valid; result.allZero = compiled.allZero; result.allOne = compiled.allOne;
 		result.rootWeight = compiled.rootWeight; result.weights = compiled.weights; result.activeBones = compiled.activeBones;
+		result.channelWeights.reserve(compiled.channelWeights.size());
+		for (const auto& weights : compiled.channelWeights)
+			result.channelWeights.push_back({ weights.x, weights.y, weights.z });
 		for (const auto& diagnostic : compiled.diagnostics)
 			result.diagnostics.push_back({ BridgeEnum<VansBoneMaskDiagnosticSeverityDTO>(diagnostic.severity),
 				diagnostic.ruleId, diagnostic.message });
@@ -1411,56 +1411,56 @@ namespace Vans::EditorAPI
 		return result;
 	}
 
-	AnimationAuthoringAssetCreateResult AnimationAuthoringBridge::CreateAsset(
-		const AnimationAuthoringAssetCreateRequest& request)
+	bool AnimationAuthoringBridge::EncodeNewAnimator(const std::string& name, const std::string& rigGuid,
+		VansSerializedValue& source, std::string& error)
 	{
-		AnimationAuthoringAssetCreateResult result;
-		const std::filesystem::path directory(request.directoryPath);
-		if (directory.empty() || !std::filesystem::is_directory(directory))
-		{
-			result.message = "Choose a project folder before creating an animation asset";
-			return result;
-		}
-		std::string error;
-		if (request.kind == AnimationAuthoringAssetKind::BoneMask)
-		{
-			const auto path = MakeUniquePath(directory, "New Bone Mask", ".vbonemask");
-			VansGraphics::VansBoneMaskAsset asset;
-			asset.id = Vans::VansAssetGuid::New().ToString(); asset.name = path.stem().string();
-			result.success = !path.empty() && VansGraphics::VansBoneMaskStorage::SaveAtomic(path, asset, error);
-			result.assetPath = result.success ? path.string() : std::string{};
-		}
-		else if (request.kind == AnimationAuthoringAssetKind::AnimationRig)
-		{
-			const auto path = MakeUniquePath(directory, "New Animation Rig", ".vanimrig");
-			VansGraphics::VansAnimationRigAsset asset;
-			asset.name = path.stem().string();
-			result.success = !path.empty()
-				&& VansGraphics::VansAnimationRigStorage::SaveAtomic(path, asset, error);
-			result.assetPath = result.success ? path.string() : std::string{};
-		}
-		else
-		{
-			const auto path = MakeUniquePath(directory, "New Animator", ".vanimator");
-			VansGraphics::AnimatorAssetData asset; asset.name = path.stem().string();
-			VansGraphics::AnimatorGraphAsset graph; graph.id = Vans::VansAssetGuid::New().ToString();
-			graph.name = "Base Graph"; graph.role = VansGraphics::AnimatorGraphAsset::Role::Pose;
-			graph.graph = std::make_unique<VansGraphics::VansAnimGraph>();
-			const int entry = graph.graph->AddNode(VansGraphics::VansAnimGraph::CreateNodeByType(VansGraphics::VansAnimGraphNodeType::Entry));
-			const int output = graph.graph->AddNode(VansGraphics::VansAnimGraph::CreateNodeByType(VansGraphics::VansAnimGraphNodeType::Output));
-			graph.graph->GetNode(entry)->m_EditorLayout.x = 40.0f; graph.graph->GetNode(output)->m_EditorLayout.x = 360.0f;
-			graph.graph->AddLink(entry, 0, output, 0); const std::string graphId = graph.id; asset.graphs.push_back(std::move(graph));
-			VansGraphics::VansAnimationLayerDefinition base; base.id = Vans::VansAssetGuid::New().ToString();
-			base.name = "Base"; base.kind = VansGraphics::VansAnimationLayerKind::Base;
-			const std::string baseLayerId = base.id; asset.layers.push_back(std::move(base));
-			VansGraphics::VansAnimationGraphSetDefinition graphSet;
-			graphSet.id = Vans::VansAssetGuid::New().ToString(); graphSet.name = "Default";
-			graphSet.bindings.push_back({ baseLayerId, graphId, true });
-			asset.defaultGraphSetId = graphSet.id; asset.graphSets.push_back(std::move(graphSet));
-			result.success = !path.empty() && VansGraphics::VansAnimatorIO::Save(path.string(), asset, error);
-			result.assetPath = result.success ? path.string() : std::string{};
-		}
-		result.message = result.success ? "Animation asset created" : error;
-		return result;
+		using namespace VansGraphics;
+		AnimatorAssetData asset;
+		asset.name = name;
+		asset.animationRigGuid = rigGuid;
+
+		AnimatorGraphAsset graph;
+		graph.id = VansAssetGuid::New().ToString();
+		graph.name = "Base Graph";
+		graph.role = AnimatorGraphAsset::Role::Pose;
+		graph.graph = std::make_unique<VansAnimGraph>();
+		const int entry = graph.graph->AddNode(VansAnimGraph::CreateNodeByType(VansAnimGraphNodeType::Entry));
+		const int output = graph.graph->AddNode(VansAnimGraph::CreateNodeByType(VansAnimGraphNodeType::Output));
+		graph.graph->GetNode(entry)->m_EditorLayout.x = 40.0f;
+		graph.graph->GetNode(output)->m_EditorLayout.x = 360.0f;
+		graph.graph->AddLink(entry, 0, output, 0);
+		asset.graphs.push_back(std::move(graph));
+
+		VansAnimationLayerDefinition base;
+		base.id = VansAssetGuid::New().ToString();
+		base.name = "Base";
+		base.kind = VansGraphics::VansAnimationLayerKind::Base;
+		asset.layers.push_back(std::move(base));
+
+		VansAnimationGraphSetDefinition graphSet;
+		graphSet.id = VansAssetGuid::New().ToString();
+		graphSet.name = "Default";
+		graphSet.bindings.push_back({asset.layers.front().id, asset.graphs.front().id, true});
+		asset.defaultGraphSetId = graphSet.id;
+		asset.graphSets.push_back(std::move(graphSet));
+
+		nlohmann::json encoded;
+		if (!VansAnimatorIO::SerializeToJsonObject(asset, encoded, error))
+			return false;
+		source = DecodeSerializedValueJson(encoded);
+		return true;
+	}
+
+	bool AnimationAuthoringBridge::EncodeNewBoneMask(const std::string& name,
+		VansSerializedValue& source, std::string& error)
+	{
+		VansGraphics::VansBoneMaskAsset asset;
+		asset.id = VansAssetGuid::New().ToString();
+		asset.name = name;
+		nlohmann::json encoded;
+		if (!VansGraphics::VansBoneMaskStorage::SerializeToJsonObject(asset, encoded, error))
+			return false;
+		source = DecodeSerializedValueJson(encoded);
+		return true;
 	}
 }

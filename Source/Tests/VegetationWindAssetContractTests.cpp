@@ -1,9 +1,11 @@
 #include "../EngineCore/AssetCore/Importers/VansVegetationWindReader.h"
+#include "../EngineCore/AssetCore/Importers/VansMeshCacheWriter.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
 #include "../EngineCore/AuthoringCore/ModelLod/VansModelLodBuildData.h"
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -16,6 +18,15 @@ bool RunVegetationWindAssetContractTests(const std::string& directory)
     namespace fs=std::filesystem;
     try
     {
+        const auto fixtureRoot = fs::temp_directory_path() / ("ForestWindCache_" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        if (!fs::create_directory(fixtureRoot))
+            throw std::runtime_error("Could not create wind cache scratch directory");
+        struct FixtureCleanup
+        {
+            fs::path root;
+            ~FixtureCleanup() { std::error_code error; fs::remove_all(root, error); }
+        } cleanup{ fixtureRoot };
         unsigned files=0;size_t totalVertices=0,totalBones=0;
         for(const auto& entry:fs::directory_iterator(directory))
         {
@@ -43,10 +54,9 @@ bool RunVegetationWindAssetContractTests(const std::string& directory)
                 if(!Vans::RemapVegetationWindMesh(source,*imported->mMeshes[m],mapped,error)) throw std::runtime_error(error);
                 if(mapped.vertices.size()!=imported->mMeshes[m]->mNumVertices)throw std::runtime_error("Vertex remap count mismatch");
             }
-            const auto cache=fs::path(directory).parent_path()/"ValidationCache"/(entry.path().stem().string()+".vmesh");
-            fs::remove(cache); // This contract verifies both a fresh cook and a cache-only load.
-            const auto status=VansGraphics::VansMesh::BuildMeshCache(entry.path().string(),true,true,1.f,{},cache.string(),error);
-            if(status!=VansGraphics::VansMeshCacheBuildStatus::Cooked && status!=VansGraphics::VansMeshCacheBuildStatus::Current)
+            const auto cache = fixtureRoot / (entry.path().stem().string() + ".vmesh");
+            const auto status = Vans::BuildMeshCache(entry.path().string(), true, true, 1.f, {}, cache.string(), error);
+            if (status != Vans::VansMeshCacheBuildStatus::Cooked)
                 throw std::runtime_error("Wind cache cook: "+error);
             VkDevice device=VK_NULL_HANDLE;VkQueue queue=VK_NULL_HANDLE;
             VansGraphics::VansMesh cached(true,false);

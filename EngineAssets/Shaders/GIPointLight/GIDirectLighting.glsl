@@ -2,6 +2,7 @@
 #define VANS_GI_DIRECT_LIGHTING_GLSL
 #include "../Lights/LightCookie.glsl"
 #include "../Lights/RectLightEmission.glsl"
+#include "../Lighting/RectLightGeometry.glsl"
 
 float FetchGICascadeDepth(sampler2D shadowMap, ivec2 texel)
 {
@@ -57,11 +58,73 @@ float SampleGICascadeShadow(vec3 positionWS, vec3 normalWS, sampler2D shadowMap)
     return mix(1.0, visibility / float(sampleCount), confidence);
 }
 
+
+#ifdef VANS_GI_WORLD_LIGHT_INDEX
+struct GILocalLightQuery
+{
+    uvec3 rows;
+    uint activeWords;
+    bool indexed;
+};
+
+GILocalLightQuery GI_QueryLocalLights(vec3 position)
+{
+    GILocalLightQuery query;
+    query.indexed=uGIWorldLightOriginEnabled.w>0.0 && !any(isnan(position)) && !any(isinf(position));
+    query.activeWords=0u;
+    query.rows=uvec3(0u);
+    if(query.indexed)
+    {
+        uvec3 cell=uvec3(clamp((position-uGIWorldLightOriginEnabled.xyz)*uGIWorldLightScale.xyz,
+            vec3(0.0),vec3(63.0)));
+        query.rows=(uvec3(0,64,128)+cell)*24u;
+        query.activeWords=uGIWorldLightMasks[query.rows.x] & uGIWorldLightMasks[query.rows.y] &
+            uGIWorldLightMasks[query.rows.z];
+    }
+    return query;
+}
+
+struct GILocalLightCursor
+{
+    uint words;
+    uint entries;
+    uint base;
+    uint firstWord;
+};
+GILocalLightCursor GI_LocalLightCursor(GILocalLightQuery query,uint firstWord,uint wordCount)
+{
+    uint words=((1u<<wordCount)-1u) << firstWord;
+    return GILocalLightCursor(query.activeWords & words,0u,0u,firstWord);
+}
+
+uint GI_NextLocalLight(GILocalLightQuery query,inout GILocalLightCursor cursor)
+{
+    if(!query.indexed) return cursor.base++;
+    while(cursor.entries==0u)
+    {
+        if(cursor.words==0u) return 0xffffffffu;
+        uint word=uint(findLSB(cursor.words));
+        cursor.words&=cursor.words-1u;
+        cursor.base=(word-cursor.firstWord)*32u;
+        uint column=word+1u;
+        cursor.entries=uGIWorldLightMasks[query.rows.x+column] & uGIWorldLightMasks[query.rows.y+column] &
+            uGIWorldLightMasks[query.rows.z+column];
+    }
+    uint localIndex=uint(findLSB(cursor.entries));
+    cursor.entries&=cursor.entries-1u;
+    return cursor.base+localIndex;
+}
+
+#endif
+
 uint CalculateDirectDiffuse(vec3 positionWS, vec3 normalWS, float footprintMeters, sampler2DArray rectEmission, sampler2D shadowMap, sampler2DShadow punctualShadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT], vec4 surfaceAlbedoRoughness, inout vec3 diffuseResult)
 {
     diffuseResult = vec3(0.0);
     vec3 albedo = clamp(surfaceAlbedoRoughness.rgb, vec3(0.0), vec3(1.0));
     vec3 samplePos = positionWS;
+#ifdef VANS_GI_WORLD_LIGHT_INDEX
+    GILocalLightQuery query=GI_QueryLocalLights(samplePos);
+#endif
 
     // GI stores outgoing diffuse radiance, including the Lambert albedo / PI term.
     float dirNoL = max(dot(normalWS, uDirectionLight.direction.xyz), 0.0);
@@ -81,7 +144,13 @@ uint CalculateDirectDiffuse(vec3 positionWS, vec3 normalWS, float footprintMeter
 #endif
     diffuseResult += dirNoL * directionalIrradiance * dirShadow * albedo * INV_PI;
 
+#ifdef VANS_GI_WORLD_LIGHT_INDEX
+    GILocalLightCursor points=GI_LocalLightCursor(query,0u,uint(LIGHT_MAX_POINT_COUNT / 32));
+    for (uint lightIndex=GI_NextLocalLight(query,points);lightIndex<uPointLightCount;
+         lightIndex=GI_NextLocalLight(query,points))
+#else
     for (uint lightIndex = 0u; lightIndex < uPointLightCount; ++lightIndex)
+#endif
     {
         PointLightData pointLight = GetPointLight(int(lightIndex));
         vec3 lightDirection = pointLight.position.xyz - samplePos;
@@ -100,7 +169,13 @@ uint CalculateDirectDiffuse(vec3 positionWS, vec3 normalWS, float footprintMeter
         diffuseResult += noL * pointLight.color.rgb * pointLight.intensity * attenuation * albedo * INV_PI;
     }
 
+#ifdef VANS_GI_WORLD_LIGHT_INDEX
+    GILocalLightCursor spots=GI_LocalLightCursor(query,0u+uint(LIGHT_MAX_POINT_COUNT / 32),uint(LIGHT_MAX_SPOT_COUNT / 32));
+    for (uint lightIndex=GI_NextLocalLight(query,spots);lightIndex<uSpotLightCount;
+         lightIndex=GI_NextLocalLight(query,spots))
+#else
     for (uint lightIndex = 0u; lightIndex < uSpotLightCount; ++lightIndex)
+#endif
     {
         SpotLightData spotLight = GetSpotLight(int(lightIndex));
         vec3 lightDirection = spotLight.position.xyz - samplePos;
@@ -128,11 +203,14 @@ uint CalculateDirectDiffuse(vec3 positionWS, vec3 normalWS, float footprintMeter
         diffuseResult += noL * spotLight.color.rgb * spotLight.intensity * attenuation * coneAttenuation * albedo * INV_PI;
     }
 
-    // Probe-hit shading has no camera direction, so it uses a diffuse-only
-    // solid-angle approximation for rectangular emitters instead of the
-    // view-dependent LTC BRDF path.  This keeps area lights in the DDGI
-    // transport graph and uses the same punctual shadow atlas as raster.
+    // GI 命中与 raster 共用归一化 diffuse 矩形积分和窗口；材质反射率单独应用。
+#ifdef VANS_GI_WORLD_LIGHT_INDEX
+    GILocalLightCursor rectangles=GI_LocalLightCursor(query,0u+uint(LIGHT_MAX_POINT_COUNT / 32)+uint(LIGHT_MAX_SPOT_COUNT / 32),uint(LIGHT_MAX_RECT_COUNT / 32));
+    for (uint lightIndex=GI_NextLocalLight(query,rectangles);lightIndex<GetRectLightCount();
+         lightIndex=GI_NextLocalLight(query,rectangles))
+#else
     for (uint lightIndex = 0u; lightIndex < GetRectLightCount(); ++lightIndex)
+#endif
     {
         RectLightData rectLight = GetRectLight(int(lightIndex));
         vec3 toLight = rectLight.position_halfW.xyz - samplePos;
@@ -149,10 +227,9 @@ uint CalculateDirectDiffuse(vec3 positionWS, vec3 normalWS, float footprintMeter
         if (lightFacing <= 0.0)
             continue;
 
-        float area = 4.0 * rectLight.position_halfW.w * rectLight.normal_halfH.w;
-        float rangeFade = 1.0 - distance / max(range, 1e-4);
-        rangeFade *= rangeFade;
-        float solidAngle = area * lightFacing / max(distanceSquared, 1e-4);
+        float geometry = RectLightDiffuseGeometry(rectLight, normalWS, samplePos);
+        if (geometry <= 0.0) continue;
+        float rangeFade = RectLightRangeWindow(distanceSquared, range);
         float shadow = SampleRectShadowMapBRDF(samplePos, normalWS, lightDirection,
             punctualShadowMap, int(lightIndex));
         vec3 emissionTint = vec3(1.0);
@@ -165,9 +242,9 @@ uint CalculateDirectDiffuse(vec3 positionWS, vec3 normalWS, float footprintMeter
             emissionTint = textureLod(rectEmission, vec3(uv, rectLight.textureSlot), lod).rgb;
         }
         shadow *= SampleLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(lightIndex), samplePos, footprintMeters);
-        diffuseResult += max(dot(normalWS, lightDirection), 0.0) * emissionTint *
-            rectLight.color_twoSided.rgb * rectLight.up_intensity.w * solidAngle *
-            rangeFade * shadow * albedo * INV_PI;
+        // geometry 已是 E/pi；相同发光量与窗口仅应用一次。
+        diffuseResult += emissionTint * rectLight.color_twoSided.rgb *
+            rectLight.up_intensity.w * geometry * rangeFade * shadow * albedo;
     }
     return 0u;
 }

@@ -2,9 +2,11 @@
 #include "../../NavigationCore/VansNavigationAvoidance.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <utility>
 
 namespace Vans
@@ -108,6 +110,13 @@ float VansCrowdWorld::ProjectForward(const Route& route, float progress, const g
     return best;
 }
 
+std::size_t VansCrowdWorld::NextJunction(const Route& route, float progress)
+{
+    const auto next = std::upper_bound(route.junctions.begin(), route.junctions.end(), progress,
+        [](float p, const JunctionVisit& visit) { return p < visit.progress; });
+    return next == route.junctions.end() ? 0 : static_cast<std::size_t>(next - route.junctions.begin());
+}
+
 bool VansCrowdWorld::Initialize(const std::vector<VansCrowdRoute>& routes,
     const VansCrowdMovementSettings& settings, std::string& error, std::uint32_t independentLimit)
 {
@@ -123,23 +132,24 @@ bool VansCrowdWorld::Initialize(const std::vector<VansCrowdRoute>& routes,
     }
 
     std::vector<Route> compiled;
+    std::map<std::array<float, 3>, std::size_t> junctionIds;
+    std::vector<std::vector<Exit>> junctions;
     std::vector<Agent> agents;
     std::vector<VansCrowdAgentMotion> motion;
     compiled.reserve(routes.size());
     double maximumSlope = 0.0;
     for (const auto& source : routes)
     {
-        if (source.points.size() < 3 || source.count == 0 || source.count > kMaximumAgents - motion.size() ||
-            !std::isfinite(source.halfWidth) || source.halfWidth < settings.radius)
+        if (source.points.size() < 3 || source.count > kMaximumAgents - motion.size() ||
+            !std::isfinite(source.halfWidth) || source.halfWidth < settings.radius || source.junctionWeight == 0)
         {
-            error = "Crowd route needs three or more points, positive capacity and enough clearance for an agent.";
+            error = "Invalid crowd route geometry, spawn count, junction weight or clearance.";
             return false;
         }
         Route route;
         route.points = source.points;
         route.halfWidth = source.halfWidth;
         route.boundsMin = route.boundsMax = source.points.front();
-        route.firstAgent = motion.size();
         route.distances.reserve(route.points.size() + 1);
         route.distances.push_back(0.0f);
         for (std::size_t i = 0; i < route.points.size(); ++i)
@@ -161,6 +171,30 @@ bool VansCrowdWorld::Initialize(const std::vector<VansCrowdRoute>& routes,
             maximumSlope = (std::max)(maximumSlope, std::abs(end.y - point.y) / segmentLength);
         }
 
+        for (const auto point : source.junctionPoints)
+        {
+            if (point >= route.points.size())
+            {
+                error = "Crowd junction point is outside its route.";
+                return false;
+            }
+            const auto xyz = route.points[point];
+            auto entry = junctionIds.emplace(std::array<float, 3>{xyz.x, xyz.y, xyz.z}, junctions.size());
+            if (entry.second) junctions.emplace_back();
+            const auto junction = entry.first->second;
+            auto& exits = junctions[junction];
+            const auto weight = (exits.empty() ? 0 : exits.back().cumulativeWeight) + source.junctionWeight;
+            exits.push_back({compiled.size(), route.distances[point], weight});
+            route.junctions.push_back({route.distances[point], point, junction});
+        }
+        std::sort(route.junctions.begin(), route.junctions.end(),
+            [](const auto& a, const auto& b) { return a.point < b.point; });
+        for (std::size_t j = 1; j < route.junctions.size(); ++j)
+            if (route.junctions[j].point == route.junctions[j - 1].point)
+            {
+                error = "Duplicate crowd junction point on a route.";
+                return false;
+            }
         for (std::uint32_t i = 0; i < source.count; ++i)
         {
             const float progress = route.distances.back() * (static_cast<float>(i) + 0.5f) / source.count;
@@ -177,6 +211,10 @@ bool VansCrowdWorld::Initialize(const std::vector<VansCrowdRoute>& routes,
             const float cycle = settings.walkSeconds + settings.idleSeconds;
             const float phase = static_cast<float>((id * 2654435761u) >> 8u) / 16777216.0f;
             agents.push_back({compiled.size(), progress, phase * cycle, glm::vec3(0.0f)});
+            agents.back().routeSlot = route.residents.size();
+            agents.back().choiceState = id * 2654435761u;
+            agents.back().nextJunction = NextJunction(route, progress);
+            route.residents.push_back(motion.size());
             motion.push_back({id, position, std::atan2(tangent.x, tangent.y), 0.0f, 0.0});
         }
         // Full route width encloses both simulated positions and valid return poses.
@@ -185,10 +223,14 @@ bool VansCrowdWorld::Initialize(const std::vector<VansCrowdRoute>& routes,
         const auto padding = glm::dvec3(route.halfWidth, 0.0, route.halfWidth) + rounding;
         route.boundsMin -= padding;
         route.boundsMax += padding;
-        route.endAgent = motion.size();
         compiled.push_back(std::move(route));
     }
 
+    if (std::any_of(junctions.begin(), junctions.end(), [](const auto& exits) { return exits.size() < 2; }))
+    {
+        error = "A crowd junction needs two or more marked exits at the same position.";
+        return false;
+    }
     if (motion.empty())
     {
         error = "Crowd population is empty.";
@@ -208,6 +250,7 @@ bool VansCrowdWorld::Initialize(const std::vector<VansCrowdRoute>& routes,
     m_Settings = settings;
     m_Avoidance = std::move(avoidance);
     m_Routes = std::move(compiled);
+    m_Junctions = std::move(junctions);
     m_Agents = std::move(agents);
     m_Motion = std::move(motion);
     m_AvoidanceIndices.resize(m_Motion.size());
@@ -251,13 +294,14 @@ std::uint32_t VansCrowdWorld::FindNearestResident(const glm::vec3& origin, float
         routeSquared = (std::min)(routeSquared, boundsSquared);
         if (boundsSquared > nearestSquared)
             continue;
-        for (std::size_t i = route.firstAgent; i < route.endAgent; ++i)
+        for (const auto i : route.residents)
         {
             if (m_Agents[i].controlToken)
                 continue;
             const auto offset = glm::dvec3(m_Motion[i].position) - center;
             const double distanceSquared = glm::dot(offset, offset);
-            if (distanceSquared < nearestSquared || (!nearest && distanceSquared == nearestSquared))
+            if (distanceSquared < nearestSquared || (distanceSquared == nearestSquared &&
+                (!nearest || m_Motion[i].id < nearest)))
             {
                 nearest = m_Motion[i].id;
                 nearestSquared = distanceSquared;
@@ -287,7 +331,7 @@ void VansCrowdWorld::FindNearbyResidents(const glm::vec3& origin, float rangeMet
         const auto toBounds = center - glm::clamp(center, route.boundsMin, route.boundsMax);
         if (glm::dot(toBounds, toBounds) > rangeSquared)
             continue;
-        for (std::size_t i = route.firstAgent; i < route.endAgent; ++i)
+        for (const auto i : route.residents)
         {
             if (m_Agents[i].controlToken)
                 continue;
@@ -393,6 +437,7 @@ bool VansCrowdWorld::EndInteraction(std::uint32_t id, std::uint64_t token, const
     motion.position = anchor;
     motion.heading = heading;
     agent.progress = std::fmod(progress, route.distances.back());
+    agent.nextJunction = NextJunction(route, agent.progress);
     agent.controlToken = 0;
     --m_IndependentCount;
     ++m_MotionState.controlRevision;
@@ -412,6 +457,32 @@ void VansCrowdWorld::Advance(double seconds, const VansCrowdActivityRange& range
         m_Accumulator -= kStepSeconds;
         m_MotionState.simulationSeconds += kStepSeconds;
     }
+}
+
+void VansCrowdWorld::ChooseExit(std::size_t resident, std::size_t junction)
+{
+    auto& agent = m_Agents[resident];
+    auto& state = agent.choiceState;
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    const auto& exits = m_Junctions[junction];
+    const auto draw = (static_cast<double>(state) / 4294967296.0) * exits.back().cumulativeWeight;
+    const auto& exit = *std::upper_bound(exits.begin(), exits.end(), draw,
+        [](double value, const Exit& candidate) { return value < candidate.cumulativeWeight; });
+    if (agent.route != exit.route)
+    {
+        auto& previous = m_Routes[agent.route].residents;
+        previous[agent.routeSlot] = previous.back();
+        m_Agents[previous.back()].routeSlot = agent.routeSlot;
+        previous.pop_back();
+        auto& next = m_Routes[exit.route].residents;
+        agent.routeSlot = next.size();
+        next.push_back(resident);
+        agent.route = exit.route;
+    }
+    agent.progress = exit.progress;
+    agent.nextJunction = NextJunction(m_Routes[agent.route], agent.progress);
 }
 
 void VansCrowdWorld::Step(float delta, const VansCrowdActivityRange& range)
@@ -466,24 +537,40 @@ void VansCrowdWorld::Step(float delta, const VansCrowdActivityRange& range)
 
         const auto& route = m_Routes[agent.route];
         glm::vec2 tangent;
-        const glm::vec3 guide = Sample(route, agent.progress + m_Settings.radius, tangent);
+        const JunctionVisit* junction = nullptr;
+        float remaining = std::numeric_limits<float>::infinity();
+        if (!route.junctions.empty())
+        {
+            junction = &route.junctions[agent.nextJunction];
+            remaining = junction->progress - agent.progress;
+            if (remaining <= 0.f) remaining += route.distances.back();
+        }
+        const float maximumStep = m_Settings.walkSpeed * delta;
+        const bool approaching = remaining <= (std::max)(maximumStep, m_Settings.radius);
+        const glm::vec3 guide = approaching ? route.points[junction->point] :
+            Sample(route, agent.progress + m_Settings.radius, tangent);
         const glm::vec2 toward = Horizontal(guide - motion.position);
         const float towardLength = glm::length(toward);
         if (towardLength <= 1.0e-5f)
+        {
+            if (approaching) ChooseExit(i, junction->junction);
             continue;
+        }
 
         const glm::vec2 preferred = toward * (m_Settings.walkSpeed / towardLength);
         const auto decision = m_Avoidance->SelectVelocity(m_AvoidanceIndices[i],
             {preferred.x, 0.0f, preferred.y}, m_Settings.walkSpeed, {});
         const float clearance = route.halfWidth - m_Settings.radius;
-        const auto tryMove = [&](const glm::vec2& move)
+        const auto tryMove = [&](const glm::vec2& move, bool arrive = false)
         {
             const float distance = glm::length(move);
             if (distance <= 1.0e-5f)
                 return false;
             const glm::vec2 horizontalNext = Horizontal(motion.position) + move;
-            const float progress = ProjectForward(route, agent.progress, horizontalNext, distance);
-            const glm::vec3 center = Sample(route, progress, tangent);
+            float progress = ProjectForward(route, agent.progress, horizontalNext, distance);
+            if (approaching && !arrive)
+                progress = (std::min)(progress, std::nextafter(agent.progress + remaining, agent.progress));
+            const auto center = arrive ? guide : Sample(route, progress, tangent);
             if (DistanceSquared(horizontalNext - Horizontal(center)) > clearance * clearance)
                 return false;
             const glm::vec3 next{horizontalNext.x, center.y, horizontalNext.y};
@@ -522,6 +609,7 @@ void VansCrowdWorld::Step(float delta, const VansCrowdActivityRange& range)
             motion.speed = travelled / delta;
             agent.velocity = displacement / delta;
             agent.progress = std::fmod(progress, route.distances.back());
+            if (arrive) ChooseExit(i, junction->junction);
             if (travelled > 1.0e-5f)
             {
                 // Turn presentation toward the actual displacement without changing avoidance or route progress.
@@ -534,14 +622,18 @@ void VansCrowdWorld::Step(float delta, const VansCrowdActivityRange& range)
             }
             return true;
         };
+        if (approaching && towardLength <= maximumStep)
+        {
+            tryMove(toward, true);
+            continue;
+        }
         const glm::vec2 avoided = Horizontal(decision.velocity);
         if (glm::dot(avoided, preferred) > m_Settings.walkSpeed * m_Settings.walkSpeed * 0.4f &&
             tryMove(avoided * delta))
             continue;
         // A detour sample can point outside a narrow route or stall at its corner.
         // Move back toward the route and let the same continuous contact check decide.
-        const float maximumStep = m_Settings.walkSpeed * delta;
-        const auto next = Sample(route, agent.progress + maximumStep, tangent);
+        const auto next = approaching ? guide : Sample(route, agent.progress + maximumStep, tangent);
         const auto correction = Horizontal(next - motion.position);
         const float length = glm::length(correction);
         if (length > 1.0e-5f)

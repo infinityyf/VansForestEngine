@@ -8,37 +8,39 @@
 #include "../../TimelineRuntime/VansTimelineModuleApplierState.h"
 #include "../../TimelineRuntime/VansTimelineSampleExtension.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace VansGraphics
 {
 namespace
 {
-VansVideoTexture* ResolveVideo(Vans::VansRuntimeWorld& world, VansVideoManager& manager,
-	const Vans::VansResolvedTimelineTarget& target, const std::string& assetGuid)
+const std::string& ResolveAssetGuid(Vans::VansRuntimeWorld& world,
+	const Vans::VansResolvedTimelineTarget& target, const std::string& sectionAssetGuid)
 {
-	auto* storage = world.FindStorage<Vans::VansRuntimeVideoComponent>(
+	const auto* storage = world.FindStorage<Vans::VansRuntimeVideoComponent>(
 		Vans::VansRuntimeComponentType_Video);
-	if (storage && world.IsAlive(target.entity))
-		for (Vans::VansComponentHandle component : world.CollectComponentsOwnedBy(target.entity))
-			if (component.typeId == Vans::VansRuntimeComponentType_Video)
-				if (const auto* runtime = storage->Get(component))
-					if (runtime->videoTexture) return runtime->videoTexture;
-	return assetGuid.empty() ? nullptr : manager.GetByAssetGuid(assetGuid);
+	if (storage)
+		if (const auto* runtime = storage->Get(
+			world.FindComponentOwnedBy(target.entity, Vans::VansRuntimeComponentType_Video)))
+			if (!runtime->assetGuid.empty()) return runtime->assetGuid;
+	return sectionAssetGuid;
 }
 
-std::string String(const Vans::VansTimelineCompiledDataReader& reader,
-	const Vans::VansTimelineCompiledDataView& data, std::size_t slot)
+bool IsTimelineClock(const Vans::VansTimelineApplyContext& context)
 {
-	const auto* value = reader.ValueAt(data, slot);
-	const auto* typed = value ? std::get_if<std::string>(value) : nullptr;
-	return typed ? *typed : std::string{};
+	const Vans::VansTimelineCompiledDataReader reader(
+		context.timeline.CompiledBytes(), context.timeline.CompiledValues());
+	const auto* value = reader.ValueAt(context.section->extensionData, 0);
+	const auto* mode = value ? std::get_if<std::string>(value) : nullptr;
+	return mode && *mode == "TimelineClock";
 }
 
 struct MediaRestoreState
 {
 	Vans::VansTimelineWriterHandle writer;
-	VansVideoTexture* video = nullptr;
+	std::string assetGuid;
+	std::uint64_t resourceId = 0;
 	bool playing = false;
 	double time = 0.0;
 	double rate = 1.0;
@@ -58,52 +60,102 @@ public:
 		const Vans::VansResolvedTimelineTarget& target, Vans::VansTimelineOutputPayloadView view) override
 	{
 		const auto* sample = view.As<Vans::VansTimelineSampleOutput>();
-		if (!sample || !context.section) return { Vans::VansTimelineApplyStatus::Failed, {}, "Media output is invalid" };
-		VansVideoTexture* video = ResolveVideo(m_World, m_Manager, target, context.section->assetGuid);
-		if (!video) return { Vans::VansTimelineApplyStatus::Failed, {}, "Media video is unavailable" };
-		const Vans::VansTimelineCompiledDataReader reader(context.timeline.CompiledBytes(), context.timeline.CompiledValues());
-		const std::string syncMode = String(reader, context.section->extensionData, 0);
+		if (!sample) return { Vans::VansTimelineApplyStatus::Failed, {}, "Media output is invalid" };
 		if (!sample->active) return { Vans::VansTimelineApplyStatus::Ignored };
-		auto [restore, state] = m_State.Acquire(context.writer, [&]
-		{ return MediaRestoreState{ context.writer, video, video->IsPlaying(),
-			video->GetPlayTime(), video->GetPlaybackRate() }; });
-		(void)state;
-		const double seconds = Vans::VansTimelineTime::TickToSeconds(sample->localTick, context.timeline.Timebase());
+		if (!context.section) return { Vans::VansTimelineApplyStatus::Failed, {}, "Media section is unavailable" };
+		const auto& assetGuid = ResolveAssetGuid(m_World, target, context.section->assetGuid);
+		auto* video = m_Manager.GetByAssetGuid(assetGuid);
+		if (!video || !video->IsReady())
+			return { Vans::VansTimelineApplyStatus::Failed, {}, "Media video is unavailable" };
+		const bool timelineClock = IsTimelineClock(context);
 		if (context.section->reverse)
-			return { Vans::VansTimelineApplyStatus::Failed, {}, "Media reverse playback is unavailable" };
-		if (syncMode == "TimelineClock")
+			return { Vans::VansTimelineApplyStatus::Failed, {}, "Media reverse sections are unavailable" };
+
+		const std::uint64_t resourceId = video->GetResourceId();
+		const std::uint64_t writerKey = Vans::VansTimelineHandleKey(context.writer);
+		auto writer = m_ByWriter.find(writerKey);
+		Vans::VansTimelineRestoreHandle restore;
+		if (writer != m_ByWriter.end())
+			for (const auto handle : writer->second)
+				if (m_States.Resolve(handle)->resourceId == resourceId)
+				{
+					restore = handle;
+					break;
+				}
+		const bool capture = !restore.IsValid();
+		MediaRestoreState previous;
+		if (capture)
+			previous = { context.writer, assetGuid, resourceId, video->IsPlaying(),
+				video->GetSourcePosition(), video->GetPlaybackRate() };
+		const double seconds = Vans::VansTimelineTime::TickToSeconds(sample->localTick, context.timeline.Timebase());
+		if (timelineClock)
 		{
-			video->SetPlaybackRate(0.0);
-			if (!video->Seek(seconds)) return { Vans::VansTimelineApplyStatus::Failed, {}, "Media seek failed" };
-			video->Pause();
+			if (!video->RequestSampleAt(seconds))
+				return { Vans::VansTimelineApplyStatus::Failed, {}, "Media sample request failed" };
 		}
 		else
 		{
-			video->SetPlaybackRate(std::abs(context.section->playRate));
-			if ((sample->entered || sample->rebuild) && !video->Seek(seconds))
+			if ((capture || sample->entered || sample->rebuild) && !video->Seek(seconds))
 				return { Vans::VansTimelineApplyStatus::Failed, {}, "Media section start seek failed" };
-			video->Play();
+			video->SetPlaybackRate(std::abs(context.section->playRate));
+			if (capture || sample->entered || sample->rebuild || !video->IsFinished())
+				video->Play();
+		}
+		if (capture)
+		{
+			restore = m_States.Emplace(std::move(previous));
+			m_ByWriter[writerKey].push_back(restore);
 		}
 		return { Vans::VansTimelineApplyStatus::Applied,
-			{ restore, {}, {}, { Vans::VansStableHash64("Media.Video"),
-				static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(video)) } } };
+			{ restore, {}, {}, { Vans::VansStableHash64("Media.Video"), resourceId } } };
 	}
 	bool Restore(Vans::VansTimelineRestoreToken token) override
 	{
-		MediaRestoreState* state = m_State.Resolve(token.handle);
-		if (!state || !state->video) return false;
-		state->video->SetPlaybackRate(state->rate);
-		state->video->Seek(state->time);
-		if (state->playing) state->video->Play();
-		else state->video->Pause();
-		return m_State.Release(token.handle);
+		const auto* state = m_States.Resolve(token.handle);
+		if (!state) return false;
+		auto* video = m_Manager.GetByAssetGuid(state->assetGuid);
+		bool restored = true;
+		if (video && video->GetResourceId() == state->resourceId)
+		{
+			video->SetPlaybackRate(state->rate);
+			if (state->playing)
+			{
+				restored = video->Seek(state->time);
+				if (restored) video->Play();
+			}
+			else
+				restored = video->RequestSampleAt(state->time);
+		}
+		Discard(token);
+		return restored;
 	}
-	void ReleaseWriter(Vans::VansTimelineWriterHandle writer) override { m_State.ReleaseWriter(writer); }
-	void ReleaseAll() override { m_State.Clear(); }
+	void Discard(Vans::VansTimelineRestoreToken token) override
+	{
+		const auto* state = m_States.Resolve(token.handle);
+		if (!state) return;
+		const auto writer = m_ByWriter.find(Vans::VansTimelineHandleKey(state->writer));
+		auto& handles = writer->second;
+		handles.erase(std::remove(handles.begin(), handles.end(), token.handle), handles.end());
+		if (writer->second.empty()) m_ByWriter.erase(writer);
+		m_States.Release(token.handle);
+	}
+	void ReleaseWriter(Vans::VansTimelineWriterHandle writer) override
+	{
+		const auto handles = m_ByWriter.find(Vans::VansTimelineHandleKey(writer));
+		if (handles == m_ByWriter.end()) return;
+		for (const auto handle : handles->second) m_States.Release(handle);
+		m_ByWriter.erase(handles);
+	}
+	void ReleaseAll() override
+	{
+		m_States.Clear();
+		m_ByWriter.clear();
+	}
 private:
 	Vans::VansRuntimeWorld& m_World;
 	VansVideoManager& m_Manager;
-	Vans::VansTimelineModuleApplierState<MediaRestoreState> m_State;
+	Vans::VansGenerationPool<MediaRestoreState> m_States;
+	std::unordered_map<std::uint64_t, std::vector<Vans::VansTimelineRestoreHandle>> m_ByWriter;
 };
 }
 
@@ -112,14 +164,12 @@ bool VansRegisterMediaTimelineExtensions(Vans::VansTimelineTrackExtensionRegistr
 	using F = Vans::VansTimelineValueType;
 	auto descriptor = Vans::VansMakeTimelineSampleExtension(
 		Vans::TimelineNames::Media, "Media", "Media", Vans::VansTimelineEvaluationPhase::PostScript,
-		Vans::VansTimelineBindingRequirement::Required, Vans::VansTimelineContinuousTrackFlags(false),
+		Vans::VansTimelineBindingRequirement::Required,
+		Vans::VansTimelineTrackFlags::Continuous | Vans::VansTimelineTrackFlags::SupportsSections |
+			Vans::VansTimelineTrackFlags::SeekRebuildable | Vans::VansTimelineTrackFlags::Reversible |
+			Vans::VansTimelineTrackFlags::Deterministic,
 		{ { Vans::VansMakeTimelineSourceField("syncMode", F::Enum, std::string("TimelineClock"), false,
 				{ "TimelineClock", "FreeRun" }) }, {}, false, false });
-	descriptor.flags = Vans::VansTimelineTrackFlags::Continuous |
-		Vans::VansTimelineTrackFlags::SupportsSections |
-		Vans::VansTimelineTrackFlags::SeekRebuildable |
-		Vans::VansTimelineTrackFlags::Reversible |
-		Vans::VansTimelineTrackFlags::Deterministic;
 	descriptor.sectionAssetKind = "Video";
 	return registry.Register(std::move(descriptor), error);
 }

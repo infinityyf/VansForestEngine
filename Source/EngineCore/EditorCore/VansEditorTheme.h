@@ -30,7 +30,9 @@ public:
 	static void Apply(const VansEditorConfiguration& configuration, float contentScale);
 	// 当前 UI pass 写入 sRGB swapchain，主题色须以线性值交给 ImGui 顶点。
 	static ImVec4 FromSRGB(unsigned rgb, float alpha = 1.0f);
+	static ImVec4 FromSRGB(const ImVec4& rgba);
 	static ImVec4 Color(VansEditorColor color);
+	static ImU32 ColorU32(VansEditorColor color, float alpha = 1.0f);
 	static ImFont* Font(VansEditorFont role);
 	static const VansEditorStyleConfiguration& Metrics();
 	static float ContentScale();

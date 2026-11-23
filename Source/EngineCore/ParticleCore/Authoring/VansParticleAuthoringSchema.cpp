@@ -47,6 +47,15 @@ const std::vector<VansParticleFieldRule>& VansParticleAuthoringSchema::Fields()
         range(emitter + "spawn/bursts/*/cycles", 0, 100000, 1);
         range(emitter + "spawn/bursts/*/interval", 0, 3600);
         choice(renderer + "type", {"None", "Billboard", "Ribbon"});
+        for (const char* reference : {"textureGuid", "sixWayLighting/positiveAxesTextureGuid",
+            "sixWayLighting/negativeAxesTextureGuid", "spriteCard/lookupTextureGuid",
+            "spriteCard/breakupTextureGuid"})
+        {
+            VansParticleFieldRule field;
+            field.pathPattern = renderer + reference;
+            field.textureReference = true;
+            result.push_back(std::move(field));
+        }
         choice(renderer + "simulationOrder", {"Stable", "OldestFirst", "NewestFirst"});
         choice(renderer + "renderSortMode", {"None", "ByDistance"});
         choice(renderer + "lightingMode", {"UnlitFlipbook", "SixWayLit", "SpriteCard"});
@@ -121,17 +130,26 @@ Vans::VansSerializedValue VansParticleAuthoringSchema::Defaults()
 {
     VansParticleAsset asset;
     VansParticleEmitter emitter;
+    const auto emitterDefault = Vans::EncodeSerializedValueJson<ParticleJsonValue>(
+        VansParticleEmitterJsonCodec::EncodeEmitter(emitter));
+    emitter.m_RendererConfig.m_Card.sequences.emplace_back();
+    auto color = std::make_unique<VansInitColorModule>();
+    color->m_AlphaScales.emplace_back();
+    emitter.m_InitModules.push_back(std::move(color));
+    const auto collectionDefaults = Vans::EncodeSerializedValueJson<ParticleJsonValue>(
+        VansParticleEmitterJsonCodec::EncodeEmitter(emitter));
     const BurstConfig burst;
     auto key = ParticleJsonValue{{"t", 1.0}, {"value", 1.0}};
     auto stop = ParticleJsonValue{{"t", 1.0}, {"color", {1.0, 1.0, 1.0, 0.0}}};
     const ParticleJsonValue root = {{"asset", Vans::EncodeSerializedValueJson<ParticleJsonValue>(
             VansParticleAssetJsonCodec::Encode(asset))},
-        {"emitter", Vans::EncodeSerializedValueJson<ParticleJsonValue>(
-            VansParticleEmitterJsonCodec::EncodeEmitter(emitter))},
+        {"emitter", emitterDefault},
         {"modules", Vans::EncodeSerializedValueJson<ParticleJsonValue>(
             VansParticleEmitterJsonCodec::ModuleDefaults())},
         {"arrayElements", {{"curve", key}, {"keys", key}, {"minKeys", key}, {"maxKeys", key}, {"stops", stop},
-            {"bursts", {{"time", burst.time}, {"count", burst.count}, {"cycles", burst.cycles}, {"interval", burst.interval}}}}}};
+            {"bursts", {{"time", burst.time}, {"count", burst.count}, {"cycles", burst.cycles}, {"interval", burst.interval}}},
+            {"sequences", collectionDefaults.at("renderer").at("spriteCard").at("sequences").at(0)},
+            {"alphaScales", collectionDefaults.at("initialize").at(0).at("alphaScales").at(0)}}}};
     return Vans::DecodeSerializedValueJson(root);
 }
 

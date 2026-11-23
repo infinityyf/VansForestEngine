@@ -9,6 +9,25 @@
 #include "ReflectionProbePunctual.glsl"
 #include "ReflectionProbeSun.glsl"
 
+layout(set = REFLECTION_CAPTURE_SET, binding = 12) uniform sampler2D captureLTC1;
+layout(set = REFLECTION_CAPTURE_SET, binding = 13) uniform sampler2D captureLTC2;
+vec2 CaptureLTCCoords(float NoV, float roughness)
+{
+    return vec2(clamp(roughness, 0.0, 1.0), sqrt(clamp(1.0 - NoV, 0.0, 1.0))) * (63.0 / 64.0) + (0.5 / 64.0);
+}
+vec4 CaptureLTCMatrix(float NoV, float roughness) { return texture(captureLTC1, CaptureLTCCoords(NoV, roughness)); }
+vec4 CaptureLTCAmp(float NoV, float roughness) { return texture(captureLTC2, CaptureLTCCoords(NoV, roughness)); }
+#define LTC_SampleMatrix CaptureLTCMatrix
+#define LTC_SampleAmp CaptureLTCAmp
+#define RECT_LIGHT_EMISSIVE_ENABLED
+#define rectLightEmissive captureRectEmission
+#include "../Lighting/RectLightLTC.glsl"
+#undef rectLightEmissive
+#undef RECT_LIGHT_EMISSIVE_ENABLED
+#undef LTC_SampleAmp
+#undef LTC_SampleMatrix
+
+
 layout(set = REFLECTION_CAPTURE_SET, binding = 3) uniform samplerCube skyDiffuseEnvironment;
 layout(set = REFLECTION_CAPTURE_SET, binding = 4) uniform sampler2DArray giIrradianceAtlas[GI_MAX_REGION_COUNT];
 layout(set = REFLECTION_CAPTURE_SET, binding = 5) uniform sampler2DArray giVisibilityAtlas[GI_MAX_REGION_COUNT];
@@ -135,6 +154,23 @@ vec3 ShadeCaptureSurface(vec3 worldPosition, vec3 geometricNormal, vec3 N, vec3 
         if (!any(greaterThan(radiance, vec3(0.0)))) continue;
         vec3 directBRDF = CaptureDirectBRDF(baseColor, F0, roughness, metallic, frontNormal, V, L, foliage.specularScale);
         direct += (directBRDF + CaptureFoliageBacklight(foliage, N, V, L)) * radiance;
+    }
+
+    for (int i = 0; i < capturePunctual.info.w; ++i)
+    {
+        CaptureRectLight source = capturePunctual.rectLights[i];
+        vec3 delta = source.values.position_halfW.xyz - worldPosition;
+        float distanceSquared = dot(delta, delta);
+        if (distanceSquared <= 1e-12 || distanceSquared >= source.values.right_range.w * source.values.right_range.w) continue;
+        vec3 diffuse, specular;
+        EvaluateRectLightLTC(source.values, frontNormal, V, worldPosition, roughness,
+            baseColor * (1.0 - metallic), F0, diffuse, specular);
+        vec3 L = delta * inversesqrt(distanceSquared);
+        float visibility = SampleCaptureRectShadow(source, worldPosition, geometricNormal, L) *
+            SampleLightCookie(source.indices.x, worldPosition, footprint);
+        direct += (diffuse + specular * foliage.specularScale) * visibility;
+        if (foliage.enabled)
+            direct += foliage.transmission * CaptureRectDiffuseRadiance(i, worldPosition, -N, geometricNormal, footprint);
     }
 
     return direct + indirect * ao;

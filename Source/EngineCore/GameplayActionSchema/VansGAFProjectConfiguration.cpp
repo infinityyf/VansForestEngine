@@ -26,9 +26,13 @@ constexpr const char* kConfigurationFiles[] = {
 	"GAFTemplates.json"
 };
 
-bool ReadRequired(const std::filesystem::path& path, Json& root, std::string& error)
+bool ReadRequired(const std::filesystem::path& path, Json& root, std::string& error,
+	const VansReadFileLease* file, VansFileReadSnapshot* snapshot)
 {
-	if (!VansJsonFileStorage::Read(path, root, error))
+	const bool read = file
+		? VansJsonFileStorage::Read(*file, path, root, error, snapshot)
+		: VansJsonFileStorage::Read(path, root, error);
+	if (!read)
 	{
 		error = path.filename().string() + ": " + error;
 		return false;
@@ -421,6 +425,23 @@ bool DecodeConfigurationJsonDocuments(
 			configuration.templates.emplace(entry.key(), DecodeSerializedValueJson(entry.value()));
 	return configuration.Validate(error);
 }
+
+bool LoadConfigurationFiles(const std::filesystem::path& directory,
+	VansGAFProjectConfiguration& configuration, std::string& error,
+	const std::array<VansReadFileLease, 4>* files = nullptr,
+	std::array<VansFileReadSnapshot, 4>* snapshots = nullptr)
+{
+	std::array<Json, 4> documents;
+	for (std::size_t index = 0; index < documents.size(); ++index)
+	{
+		const auto path = directory / kConfigurationFiles[index];
+		if (!ReadRequired(path, documents[index], error,
+			files ? &(*files)[index] : nullptr, snapshots ? &(*snapshots)[index] : nullptr))
+			return false;
+	}
+	return DecodeConfigurationJsonDocuments(
+		documents[0], documents[1], documents[2], documents[3], configuration, error);
+}
 }
 
 bool VansGAFProjectConfiguration::Load(
@@ -428,16 +449,7 @@ bool VansGAFProjectConfiguration::Load(
 	VansGAFProjectConfiguration& configuration,
 	std::string& error)
 {
-	Json settings;
-	Json schemas;
-	Json validation;
-	Json templates;
-	if (!ReadRequired(directory / "GAFSettings.json", settings, error) ||
-		!ReadRequired(directory / "GAFSchemaRegistry.json", schemas, error) ||
-		!ReadRequired(directory / "GAFValidationRules.json", validation, error) ||
-		!ReadRequired(directory / "GAFTemplates.json", templates, error)) return false;
-	return DecodeConfigurationJsonDocuments(
-		settings, schemas, validation, templates, configuration, error);
+	return LoadConfigurationFiles(directory, configuration, error);
 }
 
 std::array<std::string_view, 4> VansGAFProjectConfiguration::DocumentFileNames()
@@ -474,17 +486,33 @@ bool VansGAFProjectConfiguration::LoadForProject(
 	const std::filesystem::path& projectRoot,
 	const std::filesystem::path& engineRoot,
 	VansGAFProjectConfiguration& configuration,
-	std::string& error)
+	std::string& error,
+	std::array<VansFileReadSnapshot, 4>* projectSnapshots)
 {
+	if (projectSnapshots)
+		*projectSnapshots = {};
 	const std::filesystem::path projectDirectory = projectRoot / "ProjectSettings";
+	std::array<VansReadFileLease, 4> files;
 	bool projectConfigurationComplete = true;
-	for (const char* fileName : kConfigurationFiles)
-		projectConfigurationComplete = projectConfigurationComplete &&
-			std::filesystem::is_regular_file(projectDirectory / fileName);
-	const std::filesystem::path directory = projectConfigurationComplete
-		? projectDirectory
-		: engineRoot / "EngineAssets/GAF/ProjectSettings";
-	if (!Load(directory, configuration, error))
+	for (std::size_t index = 0; index < files.size(); ++index)
+	{
+		const auto path = projectDirectory / kConfigurationFiles[index];
+		const auto open = VansOpenRead(path, files[index]);
+		if (!open)
+			continue;
+		if (open.code != VansIOErrorCode::NotFound)
+		{
+			error = path.string() + ": " + open.Message();
+			return false;
+		}
+		projectConfigurationComplete = false;
+		if (projectSnapshots)
+			(*projectSnapshots)[index].state = VansFileReadSnapshot::State::Missing;
+	}
+	const bool loaded = projectConfigurationComplete
+		? LoadConfigurationFiles(projectDirectory, configuration, error, &files, projectSnapshots)
+		: Load(engineRoot / "EngineAssets/GAF/ProjectSettings", configuration, error);
+	if (!loaded)
 	{
 		error = std::string(projectConfigurationComplete ? "project" : "built-in") +
 			" GAF configuration: " + error;
@@ -513,106 +541,40 @@ bool VansGAFProjectConfiguration::EnsureProjectFiles(
 		error = "cannot create GAF project settings directory: " + directoryError.message();
 		return false;
 	}
+	VansStagedFileTransaction transaction;
 	for (const char* fileName : kConfigurationFiles)
 	{
-		const std::filesystem::path target = projectSettingsDirectory / fileName;
-		if (std::filesystem::is_regular_file(target)) continue;
+		const auto target = projectSettingsDirectory / fileName;
+		VansReadFileLease existing;
+		const auto open = VansOpenRead(target, existing);
+		if (!open)
+			continue;
+		if (open.code != VansIOErrorCode::NotFound)
+		{
+			error = "Cannot inspect GAF project file " + target.u8string() + ": " + open.Message();
+			return false;
+		}
+
 		std::string bytes;
+		VansStagedFile stage;
 		if (!VansFileStorage::ReadAllBytes(builtInSettingsDirectory / fileName, bytes, error) ||
-			!VansFileStorage::WriteAtomicBytes(target, bytes, error))
+			!VansFileStorage::StageWriteBytes(target, bytes, stage, error))
 		{
 			error = std::string("cannot initialize ") + fileName + ": " + error;
 			return false;
 		}
+		stage.requireAbsent = true;
+		transaction.Add(std::move(stage));
 	}
+	if (!transaction.PreparePublish(error))
+		return false;
 	VansGAFProjectConfiguration projectConfiguration;
-	return Load(projectSettingsDirectory, projectConfiguration, error);
-}
-
-bool VansGAFProjectConfiguration::Save(
-	const std::filesystem::path& directory,
-	const VansGAFProjectConfiguration& configuration,
-	std::string& error)
-{
-	if (!configuration.Validate(error)) return false;
-	std::error_code directoryError;
-	std::filesystem::create_directories(directory, directoryError);
-	if (directoryError)
+	if (!Load(projectSettingsDirectory, projectConfiguration, error))
 	{
-		error = "cannot create GAF project settings directory: " + directoryError.message();
+		transaction.Rollback(error);
 		return false;
 	}
-	const std::array<Json, 4> documents{
-		BuildSettingsJson(configuration), BuildSchemaJson(configuration),
-		BuildValidationJson(configuration), BuildTemplatesJson(configuration)
-	};
-	std::array<std::string, 4> previousBytes;
-	std::array<bool, 4> hadPrevious{};
-	for (std::size_t index = 0; index < std::size(kConfigurationFiles); ++index)
-	{
-		const std::filesystem::path path = directory / kConfigurationFiles[index];
-		if (!std::filesystem::is_regular_file(path)) continue;
-		std::string readError;
-		hadPrevious[index] = VansFileStorage::ReadAllBytes(path, previousBytes[index], readError);
-		if (!hadPrevious[index])
-		{
-			error = std::string("cannot snapshot ") + kConfigurationFiles[index] + ": " + readError;
-			return false;
-		}
-	}
-	const auto restoreFiles = [&](std::size_t count, std::string& restoreFailure)
-	{
-		for (std::size_t restoreIndex = 0; restoreIndex < count; ++restoreIndex)
-		{
-			const std::filesystem::path path = directory / kConfigurationFiles[restoreIndex];
-			if (hadPrevious[restoreIndex])
-			{
-				std::string restoreError;
-				if (!VansFileStorage::WriteAtomicBytes(
-					path, previousBytes[restoreIndex], restoreError))
-				{
-					restoreFailure = std::string(kConfigurationFiles[restoreIndex]) +
-						": " + restoreError;
-					return false;
-				}
-			}
-			else
-			{
-				std::error_code removeError;
-				std::filesystem::remove(path, removeError);
-				if (removeError)
-				{
-					restoreFailure = std::string(kConfigurationFiles[restoreIndex]) +
-						": " + removeError.message();
-					return false;
-				}
-			}
-		}
-		return true;
-	};
-	for (std::size_t index = 0; index < documents.size(); ++index)
-	{
-		if (VansJsonFileStorage::WriteAtomic(directory / kConfigurationFiles[index], documents[index], error))
-			continue;
-		const std::string writeError = std::string(kConfigurationFiles[index]) + ": " + error;
-		std::string restoreFailure;
-		if (!restoreFiles(index, restoreFailure))
-			error = writeError + "; previous files could not be restored: " + restoreFailure;
-		else
-			error = writeError;
-		return false;
-	}
-	VansGAFProjectConfiguration verified;
-	if (!Load(directory, verified, error))
-	{
-		const std::string verificationError =
-			"saved GAF project configuration failed verification: " + error;
-		std::string restoreFailure;
-		error = restoreFiles(documents.size(), restoreFailure)
-			? verificationError
-			: verificationError + "; previous files could not be restored: " + restoreFailure;
-		return false;
-	}
+	transaction.Commit();
 	return true;
 }
 

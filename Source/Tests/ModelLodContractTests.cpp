@@ -15,6 +15,7 @@
 #include <assimp/material.h>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -57,7 +58,7 @@ bool TestLodComponentMembershipView()
     struct VansDerivedLodComponent final:VansScriptLodGroupComponent {};
     auto* earlier=new VansDerivedLodComponent;
     owners[3]->AddComponent(earlier);
-    earlier->SetEnabled(false);owners[3]->SetActive(false);
+    earlier->SetEnabled(false);owners[3]->SetActive(false, false);
     const auto& two=view.Refresh(objects,objectRevision,membershipRevision);
     if (!matchesOriginal() || two.size()!=2 || two[0]!=earlier || two[1]!=late) return false;
     // 删除 owner 后不再解引用其组件；切场景在删除组件前清空派生视图。
@@ -235,7 +236,22 @@ bool RunModelLodContractTests()
         plant.variants={variant};plant.render.lodDistances={50,200};
         VansSerializedValue encoded;VansPlantTypeAsset decoded;
         check(VansPlantTypeAssetCodec::Encode(plant,encoded,error) && VansPlantTypeAssetCodec::Decode(encoded,decoded,error),error);
-        check(decoded.render.lodDistances==plant.render.lodDistances && decoded.Dependencies().size()==6,"LOD references or shared distance policy lost");
+        const auto dependencies = decoded.Dependencies();
+        check(decoded.render.lodDistances == plant.render.lodDistances &&
+            dependencies == plant.Dependencies(), "LOD references or shared distance policy changed on round trip");
+        const auto hasDependency = [&](VansAssetGuid guid) {
+            return !guid.IsValid() || std::binary_search(dependencies.begin(), dependencies.end(), guid);
+        };
+        const auto& billboard = *variant.billboard;
+        check(hasDependency(model) && hasDependency(material) &&
+            hasDependency(billboard.model) && hasDependency(billboard.material) &&
+            hasDependency(billboard.visibilityPositive) && hasDependency(billboard.visibilityNegative),
+            "Missing a base or billboard asset dependency");
+        for (const auto* lod : {&variant.lod, &variant.shadowProxy, &variant.giProxy})
+            for (const auto& level : lod->levels)
+                for (const auto& part : level.parts)
+                    check(hasDependency(part.model) && hasDependency(part.material),
+                        "Missing a rendered LOD or proxy dependency");
         // 256 个生成 cell、两个树种，只能产生两个树种渲染组；实例数保持不变。
         using Collection=VansGraphics::VansVegetationCollection;
         Collection::CellSources cells;auto shared=std::make_shared<VansPlantTypeAsset>(plant);
@@ -306,7 +322,7 @@ bool RunModelLodContractTests()
         VansSceneContentBuildPlan lodPlan;
         std::string lodPlanError;
         check(VansSceneRuntimeProjection::BuildRuntimeSceneEntityPlan(
-            VansSerializedValue::Array({lodEntity}), root.string(),
+            VansSerializedValue::Array({lodEntity}),
             [](VansAssetGuid) { return std::optional<VansAssetRecord>{}; },
             lodPlan, lodPlanError),
             "LODGroup scene projection failed: " + lodPlanError);

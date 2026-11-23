@@ -108,14 +108,15 @@ void ApplyColliderType(const std::string& colliderType, VansEngine::PhysicsNodeP
 // ===========================================================================
 
 VansEngine::VansPhysicsVehicle* VansGraphics::VansScene::BuildVehicleRuntime(
-    VansEngine::VansPhysicsSystem* physicsSystem, const glm::vec3& position,
-    const std::string& bodyRenderNodeName, const std::vector<std::string>& tireRenderNodeNames,
-    uint32_t bodyTransformID, const std::vector<uint32_t>& tireTransformIDs,
+    const glm::vec3& position,
+    const std::string& bodyRenderNodeName, uint32_t bodyTransformID,
     const VansEngine::VansVehicleTuning& tuning,
-    const std::vector<std::vector<VansEngine::VansVehicleVisualBinding>>& wheelVisualBindings,
+    std::vector<std::vector<VansEngine::VansVehicleVisualBinding>> wheelVisualBindings,
     std::string& error)
 {
     error.clear();
+    auto& physicsSystem = VansEngine::VansPhysicsSystem::GetInstance();
+    std::lock_guard<std::mutex> lock(physicsSystem.GetSimulationMutex());
     if (m_Vehicle)
     {
         error = "Scene already owns a vehicle runtime";
@@ -127,10 +128,8 @@ VansEngine::VansPhysicsVehicle* VansGraphics::VansScene::BuildVehicleRuntime(
     auto vehicle = std::make_unique<VansEngine::VansPhysicsVehicle>();
     vehicle->SetTuning(tuning);
     vehicle->SetBodyRenderNodeName(bodyRenderNodeName);
-    vehicle->SetTireRenderNodeNames(tireRenderNodeNames);
     vehicle->SetBodyTransformID(bodyTransformID);
-    vehicle->SetTireTransformIDs(tireTransformIDs);
-    vehicle->SetWheelVisualBindings(wheelVisualBindings);
+    vehicle->SetWheelVisualBindings(std::move(wheelVisualBindings));
 
     const PxVec3 upAxis = tuning.BuildFrame().getVrtAxis();
     const PxVec3 startPosition(position.x, position.y, position.z);
@@ -143,11 +142,36 @@ VansEngine::VansPhysicsVehicle* VansGraphics::VansScene::BuildVehicleRuntime(
     }
     PxTransform startPose(startPosition + upAxis * tuning.startHeightOffset, startRotation);
 
-    if (!vehicle->Initialize(physicsSystem, startPose, error))
+    if (!vehicle->Initialize(&physicsSystem, startPose, error))
         return nullptr;
 
     m_Vehicle = vehicle.release();
     return m_Vehicle;
+}
+
+bool VansGraphics::VansScene::BindVehicleActivation(VansScriptVehicleComponent& facade)
+{
+    const auto component = m_RuntimeWorld->FindComponentByGuid(
+        facade.m_ComponentGuid, Vans::VansRuntimeComponentType_Vehicle);
+    const auto* initial = m_RuntimeWorld->GetComponentHeader(component);
+    if (!initial || !facade.m_Vehicle->SetSimulationEnabled(initial->effectiveEnabled))
+        return false;
+
+    facade.MirrorRuntimeEnabledState(initial->selfEnabled, initial->effectiveEnabled);
+    m_RuntimeWorld->SetPostCommitObserver(
+        [&facade, component, requested = initial->effectiveEnabled](const Vans::VansRuntimeWorld& world) mutable
+        {
+            const auto* header = world.GetComponentHeader(component);
+            const bool effective = header && header->effectiveEnabled;
+            if (requested != effective)
+            {
+                requested = effective;
+                if (!facade.m_Vehicle->SetSimulationEnabled(effective))
+                    VANS_LOG_ERROR("[Vehicle] PhysX rejected participation change for component " << facade.m_ComponentGuid);
+            }
+            facade.MirrorRuntimeEnabledState(header && header->selfEnabled, facade.m_Vehicle->IsSimulationEnabled());
+        });
+    return true;
 }
 
 void VansGraphics::VansScene::RegisterPhysicsNode(VansEngine::VansPhysicsNode* physicsNode)
@@ -370,7 +394,7 @@ void VansGraphics::VansScene::UpdatePhysicsTransforms()
     }
 
     // ── Update vehicle render node transforms ────────────────────────────────
-    if (m_Vehicle)
+    if (m_Vehicle && m_Vehicle->IsSimulationEnabled())
     {
         // Helper: convert PxQuat to Euler angles in degrees for Vans::VansTransform
         auto PxQuatToEulerDeg = [](const PxQuat& q) -> glm::vec3
@@ -407,37 +431,12 @@ void VansGraphics::VansScene::UpdatePhysicsTransforms()
             }
         }
 
-        // Update tire object transforms (one per wheel index). Fall back to legacy render node bindings.
-        const std::vector<std::vector<VansEngine::VansVehicleVisualBinding>>& wheelVisualBindings =
-            m_Vehicle->GetWheelVisualBindings();
-        if (!wheelVisualBindings.empty())
+        const auto& wheelVisualBindings = m_Vehicle->GetWheelVisualBindings();
+        for (uint32_t wheel = 0; wheel < wheelVisualBindings.size(); ++wheel)
         {
-            const uint32_t numWheelGroups = static_cast<uint32_t>(wheelVisualBindings.size());
-            for (uint32_t wi = 0; wi < numWheelGroups; ++wi)
-            {
-                PxTransform wheelPose = m_Vehicle->GetWheelVisualWorldPose(wi);
-                for (const VansEngine::VansVehicleVisualBinding& binding : wheelVisualBindings[wi])
-                    writeTransform(binding.transformID, wheelPose, binding.pivotLocal);
-            }
-            return;
-        }
-
-        const std::vector<uint32_t>& tireTransformIDs = m_Vehicle->GetTireTransformIDs();
-        const std::vector<std::string>& tireNodeNames = m_Vehicle->GetTireRenderNodeNames();
-        const uint32_t numTires = static_cast<uint32_t>(std::max(tireTransformIDs.size(), tireNodeNames.size()));
-        for (uint32_t wi = 0; wi < numTires; ++wi)
-        {
-            PxTransform wheelPose = m_Vehicle->GetWheelVisualWorldPose(wi);
-            if (wi < tireTransformIDs.size() && writeTransform(tireTransformIDs[wi], wheelPose))
-                continue;
-
-            if (wi >= tireNodeNames.size())
-                continue;
-            const std::string& tireName = tireNodeNames[wi];
-            if (tireName.empty()) continue;
-            VansRenderNode* tireNode = FindRenderNodeByName(tireName);
-            if (tireNode)
-                writeTransform(tireNode->m_TransformID, wheelPose);
+            const PxTransform pose = m_Vehicle->GetWheelVisualWorldPose(wheel);
+            for (const auto& binding : wheelVisualBindings[wheel])
+                writeTransform(binding.transformID, pose, binding.pivotLocal);
         }
     }
 }

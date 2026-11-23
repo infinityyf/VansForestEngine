@@ -10,8 +10,7 @@ namespace Vans::VansTextureArtifact
 namespace
 {
 constexpr char Magic[8] = "VANSTEX";
-// 保持现有产物的磁盘标识和小端布局。
-constexpr std::uint32_t FormatVersion = 1;
+constexpr std::uint32_t FormatVersion = 2;
 constexpr std::uint64_t MipOffsetAlignment = 4;
 
 template <class UInt>
@@ -33,14 +32,6 @@ void AppendLittleEndian(std::string& output, UInt value)
         std::memcpy(bytes + i, &byte, 1);
     }
     output.append(bytes, sizeof(bytes));
-}
-
-std::int64_t DecodeTimestamp(const std::uint8_t* bytes)
-{
-    const auto bits = ReadLittleEndian<std::uint64_t>(bytes);
-    if (bits <= static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()))
-        return static_cast<std::int64_t>(bits);
-    return -1 - static_cast<std::int64_t>(~bits);
 }
 
 struct TexelBlock
@@ -135,13 +126,10 @@ const char* DecodeHeader(const void* data, std::size_t size, std::uint64_t fileS
     header.width = ReadLittleEndian<std::uint32_t>(bytes + 16);
     header.height = ReadLittleEndian<std::uint32_t>(bytes + 20);
     header.mipCount = ReadLittleEndian<std::uint32_t>(bytes + 24);
-    header.sourceSize = ReadLittleEndian<std::uint64_t>(bytes + 32);
-    header.sourceWriteTime = DecodeTimestamp(bytes + 40);
-    header.metaSize = ReadLittleEndian<std::uint64_t>(bytes + 48);
-    header.metaWriteTime = DecodeTimestamp(bytes + 56);
-    header.tableOffset = ReadLittleEndian<std::uint64_t>(bytes + 64);
-    header.dataOffset = ReadLittleEndian<std::uint64_t>(bytes + 72);
-    header.dataSize = ReadLittleEndian<std::uint64_t>(bytes + 80);
+    header.inputKey = ReadLittleEndian<std::uint64_t>(bytes + 32);
+    header.tableOffset = ReadLittleEndian<std::uint64_t>(bytes + 40);
+    header.dataOffset = ReadLittleEndian<std::uint64_t>(bytes + 48);
+    header.dataSize = ReadLittleEndian<std::uint64_t>(bytes + 56);
     if (version != FormatVersion || GetTexelBlock(header.format).bytes == 0 ||
         header.width == 0 || header.height == 0 || header.mipCount == 0 ||
         header.mipCount > CountMips(header.width, header.height) ||
@@ -211,10 +199,7 @@ void AppendMetadata(std::string& bytes, const Header& header, const std::vector<
     AppendLittleEndian(bytes, header.height);
     AppendLittleEndian(bytes, header.mipCount);
     AppendLittleEndian(bytes, std::uint32_t{0});
-    AppendLittleEndian(bytes, header.sourceSize);
-    AppendLittleEndian(bytes, static_cast<std::uint64_t>(header.sourceWriteTime));
-    AppendLittleEndian(bytes, header.metaSize);
-    AppendLittleEndian(bytes, static_cast<std::uint64_t>(header.metaWriteTime));
+    AppendLittleEndian(bytes, header.inputKey);
     AppendLittleEndian(bytes, header.tableOffset);
     AppendLittleEndian(bytes, header.dataOffset);
     AppendLittleEndian(bytes, header.dataSize);

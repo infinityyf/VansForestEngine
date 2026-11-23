@@ -1,4 +1,5 @@
 #include "../../SceneCore/VansSceneReflectionProbeConfigReader.h"
+#include "../../../EditorBackend/VansGUIBackEnd.h"
 #include "EngineAPIImpl.h"
 #include "VansEditorPreviewRegistry.h"
 #include "VansEditorValueConversions.h"
@@ -50,8 +51,8 @@ namespace Vans::EditorAPI
                     const auto view = page->PreviewFaceView(m_Layer, m_Mip);
                     auto* image = page->ReadyImage();
                     if (!view || !image) return nullptr;
-                    m_Registration = registry->RegisterTexture("reflection-probe", page->Descriptor().sampler, view,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, image->GetImage(), m_Texture);
+                    m_Registration = registry->RegisterTexture("reflection-probe", *image, page->Descriptor().sampler, view,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, m_Texture, m_Mip);
                 }
                 if (m_Texture)
                     m_Device->RetireAfterCurrentFrame([binding = shared_from_this(), page] {});
@@ -106,7 +107,6 @@ namespace Vans::EditorAPI
 			settings.placement.volumeMin = ToEditorVec3(placement.volumeMin);
 			settings.placement.volumeMax = ToEditorVec3(placement.volumeMax);
 			settings.placement.uniformSpacing = placement.uniformSpacing;
-			settings.placement.uniformBoxSizeScale = placement.uniformBoxSizeScale;
 			settings.placement.uniformProbeResolution = placement.uniformProbeResolution;
 			settings.placement.maxProbeCount = placement.maxProbeCount;
 
@@ -184,7 +184,6 @@ namespace Vans::EditorAPI
 			placement.volumeMin = ToRuntimeVec3(settings.placement.volumeMin);
 			placement.volumeMax = ToRuntimeVec3(settings.placement.volumeMax);
 			placement.uniformSpacing = settings.placement.uniformSpacing;
-			placement.uniformBoxSizeScale = settings.placement.uniformBoxSizeScale;
 			if (Vans::ReflectionProbeMipCount(settings.placement.uniformProbeResolution))
 				placement.uniformProbeResolution = settings.placement.uniformProbeResolution;
 			placement.maxProbeCount = std::clamp(settings.placement.maxProbeCount, 1u, 4096u);
@@ -280,7 +279,7 @@ namespace Vans::EditorAPI
             SaveReflectionProbeConfiguration();
     }
 
-	RenderTexturePreview EngineAPIImpl::BuildReflectionProbePreview(RenderTextureFilter filter) const
+	RenderTexturePreview EngineAPIImpl::QueryReflectionProbePreview(ReflectionProbePreviewRequest request) const
 	{
 		RenderTexturePreview preview;
 		preview.name = "Reflection Probe";
@@ -293,15 +292,15 @@ namespace Vans::EditorAPI
 			binding.reset();
 		};
 		const auto runtime = probes->GetEditorSnapshot();
-		const auto index = static_cast<size_t>(filter.probeIndex);
+		const auto index = static_cast<size_t>(request.probeIndex);
 		if (!runtime || index >= runtime->results.size()) { clear(); return preview; }
 		const auto& result = runtime->results[index];
 		if (!result.valid || result.texturePage >= runtime->pages.size()) { clear(); return preview; }
 		auto page = runtime->pages[result.texturePage].lock();
 		if (!page) { clear(); return preview; }
 
-		const auto face = std::min(filter.face, 5u);
-		const auto mip = static_cast<uint32_t>(std::round(std::clamp(filter.roughness, 0.0f, 1.0f) *
+		const auto face = std::min(request.face, 5u);
+		const auto mip = static_cast<uint32_t>(std::round(std::clamp(request.roughness, 0.0f, 1.0f) *
 			float(std::max(1u, result.mipCount) - 1)));
 		const auto layer = result.arrayLayer * 6u + face;
 		const auto previous = std::static_pointer_cast<ReflectionFrameBinding>(binding);

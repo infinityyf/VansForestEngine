@@ -1,4 +1,5 @@
 #pragma once
+#include "../VansRenderSettings.h"
 #include <unordered_set>
 #include <unordered_map>
 #include <atomic>
@@ -32,7 +33,7 @@
 #include "../RayTracingCore/VansRayTracingGeometry.h"
 #include <vector>
 
-#include "../../ScriptCore/VansCommonUtils.h"
+#include "../../Util/VansCommonUtils.h"
 #include "../FidelityFXCore/VansFSR.h"
 #include "../DLSSCore/VansDLSS.h"
 #include "../UpscalingCore/VansUpscalerManager.h"
@@ -99,6 +100,7 @@ namespace VansGraphics
             bool valid = false;
             uint64_t renderFrameSerial = 0, sceneEpoch = 0, featureDescriptorGeneration = 0;
             uint32_t frameSlot = UINT32_MAX, gbufferTargetSlot = UINT32_MAX, historyReadIndex = UINT32_MAX;
+            std::uint64_t gbufferTargetGeneration = 0;
             VkBuffer biasBuffer = VK_NULL_HANDLE;
             VkDeviceSize biasBytes = 0;
             bool biasRecorded = false, biasMeasured = false;
@@ -110,6 +112,16 @@ namespace VansGraphics
             glm::vec2 reconstructionClipPlanes{};
         };
         AcceptedGICaptureIdentity m_AcceptedGICaptureIdentity{};
+        struct RecordedGBufferProducer
+        {
+            const char* submitNode = nullptr;
+            std::uint64_t serial = 0;
+            std::uint64_t sceneEpoch = 0;
+            std::uint64_t targetGeneration = 0;
+            std::uint32_t frameSlot = UINT32_MAX;
+            std::uint32_t targetSlot = UINT32_MAX;
+        };
+        RecordedGBufferProducer m_RecordedGBufferProducer;
 		VansCameraDataGPU m_CameraData{};
 		VansCameraDataGPU m_CameraDataBeforePendingFrame{};
 		bool m_CameraFramePendingSubmission = false;
@@ -126,6 +138,7 @@ namespace VansGraphics
 		bool m_AtmosphereFrameRecorded = false;
 		glm::mat4 m_UnjitteredCameraProjection{ 1.0f };
 		VansTemporalJitter m_CameraTemporalJitter{};
+		glm::vec2 m_TemporalReprojectionJitterUV{0.0f};
         VansGILightingContentChanges m_GILightingContentChanges;
         std::vector<VkDescriptorImageInfo> m_LightCookieDescriptors;
         std::vector<VkDescriptorSet> m_LightCookieDescriptorSets;
@@ -135,7 +148,8 @@ namespace VansGraphics
 		VansVKDrawInstanceArena m_DrawInstanceArena;
 		VansProjectRenderPassRuntime m_ProjectRenderPassRuntime;
 		VansRuntimeRenderTextureCatalog m_RenderTextureCatalog;
-		std::atomic<bool> m_RenderTextureCatalogRequested{false};
+        static constexpr std::uint32_t RenderTextureCatalogRequested = 1u << 31;
+        std::atomic<std::uint32_t> m_RenderTextureCatalogRequested{0};
 		std::uint32_t m_CameraRenderFrameIndex = 0;
 		std::uint32_t m_CurrentCameraFrameIndex = 0;
 		bool m_CameraFrameResourcesReady = false;
@@ -157,6 +171,8 @@ namespace VansGraphics
 		VansPunctualShadowDrawPlan m_CurrentPunctualShadowDrawPlan;
 		VansRenderFrameTimingSnapshot m_CurrentRenderTiming{};
 		VansRenderWorld m_RenderWorld;
+		std::vector<VansRenderProxyHandle> m_StaticCasterQuery;
+		std::vector<std::uint8_t> m_CurrentCascadeMasks;
 		std::vector<std::uint64_t> m_CurrentTransformKeys;
 		std::vector<std::uint32_t> m_CurrentTransformIndices;
 		VansPunctualShadowFrameState m_PunctualShadowFrameState;
@@ -185,7 +201,6 @@ namespace VansGraphics
 		//梭有cmd都写在这
 	public :
 
-		bool SetDeviceBufferData(VansVKBuffer& dest_buffer, void* data, int data_offset, int data_size, VkDeviceSize buffer_offset, VkDeviceSize buffer_size);
 
 		bool SetDeviceImageData(VansVKImage& dest_image, VansVKCommandBuffer& cmd, void* data, int data_offset, int data_size, VkOffset3D image_offset, VkExtent3D image_size, int mip_level, int layer_level);
 		bool SetDeviceImageData(VansVKImage& dest_image, VansVKCommandBuffer& cmd, void* data, int data_offset, int data_size, VkOffset3D image_offset, VkExtent3D image_size, int mip_level, int layer_level, VkImageLayout finalLayout);
@@ -253,7 +268,7 @@ namespace VansGraphics
 		VansFSR m_FSRController;
 		VansDLSS m_DLSSController;
 		VansUpscalerManager m_UpscalerManager;
-		VansVKImage m_UpscalerOutputImage;
+		VansVKImage m_UpscalerOutputImage{};
 		VkExtent2D m_UpscalerOutputExtent{ 0, 0 };
 		// Renderer-owned target resolution. Editor Scene panels only scale the
 		// produced image and must never feed their panel dimensions back here.
@@ -262,6 +277,9 @@ namespace VansGraphics
 		bool m_FSREnabled = false;
 		bool m_DLSSEnabled = false;
 		bool m_PresentFinalDisplayToSwapchain = false;
+		VansPresentationMode m_PresentationMode = VansPresentationMode::Window;
+		bool m_RequirePresentCompletion = false;
+		bool m_PresentCompletionEnabled = false;
 		std::uint64_t m_RecordedTemporalFrameNumber = 0;
 
 		bool BuildFSRFrameInput(VansFSRFrameInput& output);
@@ -287,7 +305,28 @@ namespace VansGraphics
 		VkExtent2D CalculateUpscalerOutputExtent() const;
 		VkExtent2D CalculateUpscalerRenderExtent() const;
 		void RecreateSceneResolutionResources(const VkExtent2D& renderExtent);
-		void ProcessPendingUpscalerConfig();
+		bool ProcessPendingUpscalerConfig(std::string& error);
+		bool PreparePendingUpscalerConfig(VansVKImage& output, std::string& error);
+		void CommitPendingUpscalerConfig(VansVKImage& output);
+		void InitializeEffectiveUpscaler();
+		bool CreateUpscalerOutputImage(VansVKImage& image, const VkExtent2D& outputExtent);
+		struct UpscalerRequestState
+		{
+			VansUpscalerManager manager;
+			VkExtent2D extent;
+			bool dirty;
+			float sharpness;
+			bool debugView;
+		};
+		UpscalerRequestState CaptureUpscalerRequestState() const;
+		void RestoreUpscalerRequestState(UpscalerRequestState state);
+		bool StageRenderRuntimeConfig(const VansRenderRuntimeConfig& config,
+			VansVKImage* preparedOutput, std::string& error);
+		VansUpscalerSelectionChange RequestUpscalerConfig(const VansUpscalerConfig& config,
+			const VansRenderOutputConfig& output, bool allowFsrFallback = true);
+		bool ApplyCommandRecordingSettings(bool parallelEnabled, uint32_t framesInFlight, bool asyncComputeEnabled);
+		bool ApplyTransparencyConfigAtSafePoint(const VansTransparencyConfig& config, std::string& error);
+		bool RecoverFailedFSRAtSafePoint(std::string& error);
 		void DeactivateFailedFSRContext();
 		bool ApplyFrameContextRingStateAtIdle(uint32_t framesInFlight);
 		void ApplyAsyncComputeStateAtIdle(bool enabled);
@@ -299,6 +338,8 @@ namespace VansGraphics
 		void EndUIRenderPass() override;
 
 		bool CanRecordCurrentFrame() const override { return CurrentFrameContext().frameSubmitSucceeded; }
+		bool HasWindowPresentation() const override { return m_PresentationMode == VansPresentationMode::Window; }
+		bool HasPresentCompletionFences() const { return m_PresentCompletionEnabled; }
 		bool CurrentFrameRequiresSurfaceResize() const override { return CurrentFrameContext().surfaceResizeRequired; }
 		bool HasDeviceLost() const override { return m_DeviceLost; }
 		VansGpuMemorySnapshot QueryGpuMemorySnapshot() const override;
@@ -329,46 +370,15 @@ namespace VansGraphics
 			float& outPixelY) override;
 		float GetTemporalUpscaleMipBias() const override;
 
-		VansUpscalerSelectionChange RequestUpscalerConfig(
-			const VansUpscalerConfig& config,
-			uint32_t outputWidth,
-			uint32_t outputHeight);
-		VansUpscalerSelectionChange ApplyRenderRuntimeConfig(
-			const VansRenderRuntimeConfig& config,
-			uint32_t outputWidth,
-			uint32_t outputHeight);
-		// Project opening is a renderer safe point. Commit the requested backend
-		// and resolution before any scene-owned resources are created at that size.
-		void CommitRenderRuntimeConfigAtSafePoint()
-		{
-			ProcessPendingUpscalerConfig();
-		}
+		// Startup stages settings before BeforeRendering creates render targets.
+		bool ConfigureRenderSettingsForStartup(const VansRenderRuntimeConfig& config, std::string& error);
+		VansRenderSettingsResult ApplyRenderSettingsAtSafePoint(const VansRenderSettingsChange& change);
 		void RequestUpscalerHistoryReset(VansUpscalerResetReason reason)
 		{
 			m_UpscalerManager.GetHistory().RequestReset(reason);
 		}
 		void SetRuntimeSwapchainPresentationEnabled(bool enabled) { m_PresentFinalDisplayToSwapchain = enabled; }
-		const VansUpscalerConfig& GetDesiredUpscalerConfig() const
-		{
-			return m_UpscalerManager.GetDesiredConfig();
-		}
-		const VansUpscalerConfig& GetEffectiveUpscalerConfig() const
-		{
-			return m_UpscalerManager.GetEffectiveConfig();
-		}
-		VansUpscalerFallbackReason GetUpscalerFallbackReason() const
-		{
-			return m_UpscalerManager.GetFallbackReason();
-		}
-		const std::string& GetUpscalerFallbackMessage() const
-		{
-			return m_UpscalerManager.GetFallbackMessage();
-		}
 		VansUpscalerRuntimeDiagnostics GetUpscalerDiagnostics() const;
-		bool HasFSRContextDestructionFailure() const
-		{
-			return m_FSRController.HasContextDestructionFailure();
-		}
 		VansUpscalerCapabilities GetUpscalerCapabilities(VansUpscalerBackend backend) const;
 		bool IsParallelCommandRecordingEnabled() const { return m_EnableParallelCommandRecording; }
 		uint32_t GetConfiguredFramesInFlight() const { return m_ConfiguredFramesInFlight; }
@@ -387,11 +397,6 @@ namespace VansGraphics
 		const VansNearMediaQualityConfig& GetNearMediaQualityConfig() const { return m_NearMediaQualityConfig; }
 		const VansCloudShadowQualityConfig& GetCloudShadowQualityConfig() const { return m_CloudShadowQualityConfig; }
 		const VansTransparencyConfig& GetTransparencyConfig() const { return m_TransparencyConfig; }
-		bool ApplyTransparencyConfigAtSafePoint(const VansTransparencyConfig& config, std::string& error);
-		bool ApplyCommandRecordingSettings(
-			bool parallelEnabled,
-			uint32_t framesInFlight,
-			bool asyncComputeEnabled);
 		VkExtent2D GetUpscalerOutputExtent() const { return CalculateUpscalerOutputExtent(); }
 
 		// 窗口大小改变时重建交换链和UI渲染pass
@@ -420,9 +425,15 @@ namespace VansGraphics
 		VansProjectRenderPassRuntime& ProjectRenderPassRuntime() { return m_ProjectRenderPassRuntime; }
 		const VansProjectRenderPassRuntime& ProjectRenderPassRuntime() const { return m_ProjectRenderPassRuntime; }
 		bool ShouldDrawProjectPassProxy(VansRenderProxyHandle proxy) { return m_MainCameraVisibilityState.ShouldDraw(proxy); }
-		std::vector<VansRuntimeRenderTextureInfo> QueryRuntimeRenderTextures()
-		{ m_RenderTextureCatalogRequested.store(true,std::memory_order_release); return m_RenderTextureCatalog.CaptureSnapshot(); }
-		void RefreshRuntimeRenderTextureCatalog();
+        VansRuntimeRenderTextureCatalog::BrowserSnapshot QueryRuntimeRenderTextures(std::uint32_t diagnosticGroups = 0)
+        {
+            m_RenderTextureCatalogRequested.fetch_or(RenderTextureCatalogRequested | diagnosticGroups,
+                std::memory_order_release);
+            return m_RenderTextureCatalog.CaptureSnapshot();
+        }
+        VansRuntimeRenderTextureCatalog::BrowserSnapshot PeekRuntimeRenderTextures() const
+        { return m_RenderTextureCatalog.CaptureSnapshot(); }
+		void RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadata = true);
 		bool RegisterRuntimeRenderTextureSource(VansRuntimeRenderTextureCatalog::Source source, std::string& error)
 		{ return m_RenderTextureCatalog.RegisterSource(std::move(source),error); }
 		void UnregisterRuntimeRenderTextureSource(const std::string& key) { m_RenderTextureCatalog.UnregisterSource(key); }
@@ -431,6 +442,8 @@ namespace VansGraphics
 		VansVKImage* ResolveRuntimeRenderTexture(const std::string& key, std::uint64_t generation, bool previousFrame = false)
 		{ return m_RenderTextureCatalog.Resolve(key,generation,GetFrameResourceSlot(),GetCurrentGBufferTargetSlot(),previousFrame); }
 		std::uint64_t GetFrameRecordingSerial() const { return CurrentFrameContext().frameNumber; }
+        void RetainOverlayTextureInput(VansVKImage& image)
+        { CurrentFrameSlot().textureReaderLeases.push_back(image.RetainNativeResources()); }
 		VansResolvedRenderTexture ResolveSampledRenderTexture(const std::string& key)
 		{ return m_RenderTextureCatalog.ResolveSampled(key,GetFrameResourceSlot(),GetCurrentGBufferTargetSlot()); }
 		bool ShouldDrawMainCameraProxy(VansRenderProxyHandle proxy)
@@ -448,6 +461,12 @@ namespace VansGraphics
 		{
 			return m_PunctualShadowFrameState.FindCaster(proxy);
 		}
+		std::uint8_t GetCurrentCascadeCasterMask(const VansRenderShadowCasterInput& caster) const;
+		VansRenderMainCameraCullDataView ResolveCurrentMainCameraCullData(
+			const VansRenderMainCameraCullInput& input) const
+		{
+			return m_CurrentRenderSceneSnapshot.ResolveMainCameraCullData(input, m_RenderWorld);
+		}
 		const VansRenderViewSnapshot& GetCurrentRenderViewSnapshot() const
 		{
 			return m_CurrentRenderView;
@@ -460,9 +479,9 @@ namespace VansGraphics
 		{
 			return m_CurrentRenderTiming;
 		}
-		VansMainCameraVisibilityDebugSnapshot CaptureMainCameraVisibilityDebugSnapshot() const
+		VansMainCameraVisibilityDebugSnapshot CaptureMainCameraVisibilityDebugSnapshot(bool includeCulledNodes = true) const
 		{
-			return m_MainCameraVisibilityState.GetDebugSnapshot();
+			return m_MainCameraVisibilityState.GetDebugSnapshot(includeCulledNodes);
 		}
 		const VansCameraDataGPU& GetCameraData() const { return m_CameraData; }
 		VansTemporalCameraSnapshot CaptureTemporalCameraSnapshot() const;
@@ -505,13 +524,11 @@ namespace VansGraphics
 
 		bool CreateVKSemaphore(VkSemaphore& semaphore);
 
-		bool CreateVKEvent(VkEvent& eventHandle);
 
 		void DestroyVKFence(VkFence& fence);
 
 		void DestroyVKSemaphore(VkSemaphore& semaphore);
 
-		void DestroyVKEvent(VkEvent& eventHandle);
 
 		//获取physics device
 		VkPhysicalDevice GetPhysicalDevice() { return m_VansVKPhysicalDevice; }
@@ -546,7 +563,6 @@ namespace VansGraphics
 
 		VansVKCommandBuffer& GetImmediateGraphicsCommandBuffer() { return m_ImmediateGraphicsCommandBuffer; }
 
-		void SetNativeWindowProvider(INativeWindowProvider* provider) { m_NativeWindowProvider = provider; }
 
 		GlobalStateData& GetGlobalRenderStateData() { return m_globalRenderStateData; }
 
@@ -554,7 +570,6 @@ namespace VansGraphics
 
 		uint32_t GetComputeQueueFamilyIndex() { return m_ComputeQueueFamilyIndex; }
 
-		uint32_t GetPresentQueueFamilyIndex() { return m_PresentQueueFamilyIndex; }
 
 		const std::vector<uint32_t>& GetSharingQueueFamilyIndices() const { return m_SharingQueueFamilyIndices; }
 
@@ -710,8 +725,10 @@ namespace VansGraphics
 		uint64_t m_FeatureDescriptorGeneration = 1;
 		std::array<uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIDataDescSetGeneration{};
 		std::array<uint32_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIDataGBufferTargetSlot{};
+		std::array<VkBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIDataReceiverWriteBuffer{};
         std::array<uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIReceiverDescSetGeneration{};
         std::array<uint32_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIReceiverGBufferTargetSlot{};
+        std::array<VkBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIReceiverWriteBuffer{};
 		uint64_t m_GTAODescSetGeneration = 0;
 		uint64_t m_HZBDescSetGeneration = 0;
 		uint64_t m_HIZSeedDescSetGeneration = 0;
@@ -1226,13 +1243,14 @@ namespace VansGraphics
 		void RefreshAsyncComputeState();
 		void NotifyPunctualShadowJobsSubmitted();
 	public:
-		VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider = nullptr);
+		VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider = nullptr,
+			VansPresentationMode presentationMode = VansPresentationMode::Window,
+			bool requirePresentCompletion = false);
 		~VansVKDevice() override;
 
 		bool IsInitialized() const { return m_VulkanInitialized; }
 
 		// vkQueueWaitIdle wait for all command buffer in this queue
-		bool WaitForQueue(VkQueue queue);
 
 		bool WaitForDevice();
 

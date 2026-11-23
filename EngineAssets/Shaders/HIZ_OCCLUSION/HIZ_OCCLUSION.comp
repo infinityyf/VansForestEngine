@@ -16,12 +16,28 @@ void main()
     if (pixelCoord.x >= dstSize.x || pixelCoord.y >= dstSize.y)
         return;
 
-    ivec2 srcCoord = pixelCoord * 2;
-    float d0 = imageLoad(hizSource, clamp(srcCoord,               ivec2(0), srcSize - 1)).r;
-    float d1 = imageLoad(hizSource, clamp(srcCoord + ivec2(1, 0), ivec2(0), srcSize - 1)).r;
-    float d2 = imageLoad(hizSource, clamp(srcCoord + ivec2(0, 1), ivec2(0), srcSize - 1)).r;
-    float d3 = imageLoad(hizSource, clamp(srcCoord + ivec2(1, 1), ivec2(0), srcSize - 1)).r;
+    ivec2 first = pixelCoord * 2;
+    ivec2 second = min(first + 1, srcSize - 1);
+    float maxDepth = max(
+        max(imageLoad(hizSource, first).r, imageLoad(hizSource, ivec2(second.x, first.y)).r),
+        max(imageLoad(hizSource, ivec2(first.x, second.y)).r, imageLoad(hizSource, second).r));
 
-    float maxDepth = max(max(d0, d1), max(d2, d3));
+    // Sample the complete normalized footprint of this mip cell. With an odd
+    // source extent, its right or bottom boundary overlaps a third source cell.
+    bvec2 overlapsThird = greaterThan(srcSize, dstSize * 2);
+    if (overlapsThird.x)
+    {
+        int thirdX = first.x + 2;
+        maxDepth = max(maxDepth, max(imageLoad(hizSource, ivec2(thirdX, first.y)).r,
+            imageLoad(hizSource, ivec2(thirdX, second.y)).r));
+    }
+    if (overlapsThird.y)
+    {
+        int thirdY = first.y + 2;
+        maxDepth = max(maxDepth, max(imageLoad(hizSource, ivec2(first.x, thirdY)).r,
+            imageLoad(hizSource, ivec2(second.x, thirdY)).r));
+        if (overlapsThird.x)
+            maxDepth = max(maxDepth, imageLoad(hizSource, first + 2).r);
+    }
     imageStore(hizResult, pixelCoord, vec4(maxDepth, 0.0, 0.0, 0.0));
 }

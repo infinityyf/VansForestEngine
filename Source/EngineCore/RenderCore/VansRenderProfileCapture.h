@@ -17,6 +17,7 @@ struct VansRenderProfileCaptureOptions
 	std::uint64_t warmupFrames = 128;
 	double warmupSeconds=30.0,minimumMeasurementSeconds=0.0;
 	bool requireStableMeasurement=true;
+	bool captureFixedWindow = false;
 	std::optional<std::uint32_t> measurementFrames;
 	bool exitAfterDump = false;
     bool captureDisplay = false;

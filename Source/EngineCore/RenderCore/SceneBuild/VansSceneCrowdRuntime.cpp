@@ -1,7 +1,6 @@
 #include "VansSceneCrowdRuntime.h"
 
 #include "../../AssetCore/VansAssetObjectRepository.h"
-#include "../../ProjectSystem/VansProjectManager.h"
 #include "../../RuntimeCore/VansThreadContract.h"
 #include "../../SceneCore/VansSceneCrowdConfig.h"
 #include "../../Util/VansLog.h"
@@ -41,12 +40,11 @@ bool SameSkinBinding(const Skeleton& base, const Skeleton& lod)
 }
 
 bool VansScene::ConfigureCrowd(VansVKDevice& device, const Vans::VansSceneCrowdConfig& config,
-    std::string& error)
+    const Vans::VansAssetObjectRepository& assets, std::string& error)
 {
     auto runtime = std::make_unique<VansSceneCrowdRuntime>();
     if (!runtime->Initialize(config, error))
         return false;
-    auto& assets = Vans::VansProjectManager::Get().GetAssetObjectRepository();
     std::vector<std::unique_ptr<VansVKCrowdDraw>> draws;
     for (const auto& type : config.representations)
     {

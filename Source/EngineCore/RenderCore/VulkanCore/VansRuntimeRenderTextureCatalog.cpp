@@ -44,50 +44,141 @@ bool VansRuntimeRenderTextureCatalog::RegisterSource(Source source,std::string& 
 void VansRuntimeRenderTextureCatalog::UnregisterSource(const std::string& key)
 {
     VANS_ASSERT_RENDER_THREAD();
-    m_RegisteredSources.erase(key); m_Entries.erase(key);
+    if (!m_RegisteredSources.erase(key))
+        return;
+    m_Entries.erase(key);
     std::lock_guard<std::mutex> lock(m_Mutex);
-    m_Snapshot.erase(std::remove_if(m_Snapshot.begin(),m_Snapshot.end(),[&](const auto& info){return info.key==key;}),m_Snapshot.end());
+    if (std::none_of(m_Snapshot->begin(), m_Snapshot->end(),
+        [&](const auto& info) { return info.key == key; }))
+        return;
+    auto snapshot = std::make_shared<BrowserEntries>();
+    snapshot->reserve(m_Snapshot->size() - 1);
+    for (const auto& info : *m_Snapshot)
+        if (info.key != key)
+            snapshot->push_back(info);
+    m_Snapshot = std::move(snapshot);
 }
-void VansRuntimeRenderTextureCatalog::Publish(std::vector<Source> sources, std::uint64_t epoch)
+
+void VansRuntimeRenderTextureCatalog::Publish(
+    std::vector<Source> sources, std::uint64_t epoch, bool publishBrowserMetadata)
 {
     VANS_ASSERT_RENDER_THREAD();
-    for (const auto& [key,source]:m_RegisteredSources) sources.push_back(source);
-    std::unordered_set<std::string> seen;
-    std::vector<VansRuntimeRenderTextureInfo> snapshot;
+    sources.reserve(sources.size() + m_RegisteredSources.size());
+    for (const auto& [key, source] : m_RegisteredSources)
+        sources.push_back(source);
+
+    ++m_Publication;
     for (auto& source : sources)
     {
-        if (source.key.empty() || !seen.insert(source.key).second) continue;
+        if (source.key.empty())
+            continue;
         auto& entry = m_Entries[source.key];
-        std::vector<VkImage> identities;
-        for (auto* image : source.images) identities.push_back(image ? image->GetImage() : VK_NULL_HANDLE);
-        const bool changed = entry.identities != identities || entry.epoch != epoch || entry.source.ownerGeneration != source.ownerGeneration;
-        const auto generation = changed || !entry.info.generation ? ++m_Generation : entry.info.generation;
-        entry.source = std::move(source); entry.identities = std::move(identities); entry.epoch = epoch;
-        entry.info = {};
-        auto& info = entry.info; const auto& value = entry.source;
-        info.key = value.key; info.name = value.name; info.category = value.category; info.owner = value.owner;
-        info.generation = generation; info.frameSlots = static_cast<std::uint32_t>(value.images.size()); info.history = value.history;
-        info.previousAvailable = value.history && value.initialized && value.previousSlot < value.images.size() &&
-            value.images[value.previousSlot] && value.images[value.previousSlot]->GetImageLayout()!=VK_IMAGE_LAYOUT_UNDEFINED;
-        for (auto* image : value.images) if (image && image->GetImage())
+        if (entry.publication == m_Publication)
+            continue;
+        entry.publication = m_Publication;
+        auto& info = entry.info;
+
+        bool changed = !info.generation || entry.epoch != epoch ||
+            entry.source.ownerGeneration != source.ownerGeneration ||
+            entry.allocationRevisions.size() != source.images.size();
+        entry.allocationRevisions.resize(source.images.size());
+        bool initialized = false;
+        const VkImageCreateInfo* imageInfo = nullptr;
+        for (std::size_t slot = 0; slot < source.images.size(); ++slot)
         {
-            const auto& create = image->GetImageCreateInfo();
-            info.width = create.extent.width; info.height = create.extent.height;
-            info.layers = create.arrayLayers; info.mips = create.mipLevels; info.samples = create.samples;
-            info.format = create.format; info.usage = create.usage;
-            info.initialized = value.initialized && image->GetImageLayout() != VK_IMAGE_LAYOUT_UNDEFINED;
-            if (info.initialized) break;
+            auto* image = source.images[slot];
+            const auto allocation = image ? image->GetAllocationRevision() : 0;
+            changed |= entry.allocationRevisions[slot] != allocation;
+            entry.allocationRevisions[slot] = allocation;
+            if (allocation && !initialized)
+            {
+                imageInfo = &image->GetImageCreateInfo();
+                initialized = source.initialized && image->GetImageLayout() != VK_IMAGE_LAYOUT_UNDEFINED;
+            }
         }
-        info.status = !info.width ? "notCreated" : !info.initialized ? "notProduced" :
-            !(info.usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ? "usageDisallowsPreview" : "available";
-        snapshot.push_back(info);
+        const bool previousAvailable = source.history && source.initialized &&
+            source.previousSlot < source.images.size() && source.images[source.previousSlot] &&
+            source.images[source.previousSlot]->GetImageLayout() != VK_IMAGE_LAYOUT_UNDEFINED;
+        const auto width = imageInfo ? imageInfo->extent.width : 0u;
+        const auto height = imageInfo ? imageInfo->extent.height : 0u;
+        const auto layers = imageInfo ? imageInfo->arrayLayers : 0u;
+        const auto mips = imageInfo ? imageInfo->mipLevels : 0u;
+        const auto samples = imageInfo ? static_cast<std::uint32_t>(imageInfo->samples) : 0u;
+        const auto format = imageInfo ? imageInfo->format : VK_FORMAT_UNDEFINED;
+        const auto usage = imageInfo ? imageInfo->usage : VkImageUsageFlags{0};
+        if (changed || info.initialized != initialized || info.previousAvailable != previousAvailable ||
+            info.history != source.history || info.name != source.name || info.category != source.category ||
+            info.owner != source.owner || info.width != width || info.height != height ||
+            info.layers != layers || info.mips != mips || info.samples != samples ||
+            info.format != format || info.usage != usage ||
+            info.diagnosticGroup != source.diagnosticGroup || info.displayOrder != source.displayOrder ||
+            info.displayLayer != source.displayLayer || info.displayOpaque != source.displayOpaque)
+        {
+            if (changed)
+                info.generation = ++m_Generation;
+            info.key = source.key;
+            info.name = source.name;
+            info.category = source.category;
+            info.owner = source.owner;
+            info.frameSlots = static_cast<std::uint32_t>(source.images.size());
+            info.history = source.history;
+            info.initialized = initialized;
+            info.previousAvailable = previousAvailable;
+            info.width = width;
+            info.height = height;
+            info.layers = layers;
+            info.mips = mips;
+            info.samples = samples;
+            info.format = format;
+            info.usage = usage;
+            info.diagnosticGroup = source.diagnosticGroup;
+            info.displayLayer = source.displayLayer;
+            info.displayOrder = source.displayOrder;
+            info.displayOpaque = source.displayOpaque;
+            info.status = !width ? "notCreated" : !initialized ? "notProduced" :
+                !(usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+                    ? "usageDisallowsPreview" : "available";
+            m_BrowserMetadataDirty = true;
+        }
+
+        // Current/previous slot and world rectangle belong to the producer's
+        // latest accepted output, even when all browser metadata is stable.
+        entry.source = std::move(source);
+        entry.epoch = epoch;
     }
-    for (auto it = m_Entries.begin(); it != m_Entries.end();) if (!seen.count(it->first)) it = m_Entries.erase(it); else ++it;
-    std::sort(snapshot.begin(),snapshot.end(),[](const auto& a,const auto& b) { return a.key < b.key; });
-    std::lock_guard<std::mutex> lock(m_Mutex); m_Snapshot = std::move(snapshot);
+    for (auto it = m_Entries.begin(); it != m_Entries.end();)
+    {
+        const bool keepDiagnostics = !publishBrowserMetadata && it->second.epoch == epoch &&
+            it->second.info.diagnosticGroup != VansRenderTextureDiagnosticGroup::None;
+        if (it->second.publication == m_Publication || keepDiagnostics)
+            ++it;
+        else
+        {
+            it = m_Entries.erase(it);
+            m_BrowserMetadataDirty = true;
+        }
+    }
+    if (!publishBrowserMetadata || !m_BrowserMetadataDirty)
+        return;
+    auto snapshot = std::make_shared<BrowserEntries>();
+    snapshot->reserve(m_Entries.size());
+    for (const auto& [key, entry] : m_Entries)
+        snapshot->push_back(entry.info);
+    std::sort(snapshot->begin(), snapshot->end(),
+        [](const auto& a, const auto& b) { return a.key < b.key; });
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_Snapshot = std::move(snapshot);
+    }
+    m_BrowserMetadataDirty = false;
 }
-std::vector<VansRuntimeRenderTextureInfo> VansRuntimeRenderTextureCatalog::CaptureSnapshot() const
-{ std::lock_guard<std::mutex> lock(m_Mutex); return m_Snapshot; }
+
+VansRuntimeRenderTextureCatalog::BrowserSnapshot VansRuntimeRenderTextureCatalog::CaptureSnapshot() const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    return m_Snapshot;
+}
+
 VansVKImage* VansRuntimeRenderTextureCatalog::Resolve(const std::string& key,std::uint64_t generation,std::uint32_t frameSlot,std::uint32_t gbufferSlot,bool previousFrame)
 {
     VANS_ASSERT_RENDER_THREAD();
@@ -106,7 +197,9 @@ VansResolvedRenderTexture VansRuntimeRenderTextureCatalog::ResolveSampled(const 
 {
     VANS_ASSERT_RENDER_THREAD();
     const auto found=m_Entries.find(key);
-    if (found==m_Entries.end()) return {};
+    if (found==m_Entries.end() ||
+        found->second.info.diagnosticGroup != VansRenderTextureDiagnosticGroup::None)
+        return {};
     const auto& entry=found->second;
     auto* image=Resolve(key,entry.info.generation,frameSlot,gbufferSlot);
     if (!image) return {};
@@ -119,10 +212,14 @@ VansResolvedRenderTexture VansRuntimeRenderTextureCatalog::ResolveSampled(const 
     const auto slot=source.currentSlot!=UINT32_MAX?source.currentSlot:
         source.slots==VansRenderTextureSlotBinding::Single?0u:
         source.slots==VansRenderTextureSlotBinding::GBuffer?gbufferSlot:frameSlot;
-    return {image,key+"/slot"+std::to_string(slot),source.worldRect};
+    return {image, key + "/slot" + std::to_string(slot), source.worldRect, entry.info.generation};
 }
 void VansRuntimeRenderTextureCatalog::Clear()
 {
-    m_Entries.clear(); m_RegisteredSources.clear(); std::lock_guard<std::mutex> lock(m_Mutex); m_Snapshot.clear();
+    m_Entries.clear();
+    m_RegisteredSources.clear();
+    m_BrowserMetadataDirty = false;
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    m_Snapshot = std::make_shared<const BrowserEntries>();
 }
 }

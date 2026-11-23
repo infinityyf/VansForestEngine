@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace VansGraphics
 {
@@ -28,7 +29,8 @@ bool EditText(const char* label, std::string& value)
 {
 	char buffer[512]{};
 	std::memcpy(buffer, value.data(), std::min(value.size(), sizeof(buffer)-1));
-	if (!ImGui::InputText(label, buffer, sizeof(buffer))) return false;
+	if (!VansEditorWidgets::PropertyRow(label, [&]
+		{ return ImGui::InputText(label, buffer, sizeof(buffer)); })) return false;
 	value = buffer;
 	return true;
 }
@@ -64,7 +66,7 @@ bool InsertBefore(AnimationGraphDTO& graph, int successor, std::unique_ptr<Anima
 
 void VansSceneAnimationPreviewWindow::AddRotationDistributionNode()
 {
-	auto* graph = TargetGraph(m_AnimatorDocument.get());
+	auto* graph = TargetGraph(GetIKAnimatorDocument());
 	if (!graph) { m_Message = "Animator has no Target Post Process graph"; return; }
 	for (const auto& [id, node] : graph->nodes)
 		if (node->GetType() == VansAnimGraphNodeType::RotationDistribution && node->m_RotationProfileId == m_RotationOriginalId)
@@ -81,31 +83,96 @@ bool VansSceneAnimationPreviewWindow::ApplyAnimatorWorkingCopy(IEngineEditorAPI&
 	IAnimationPreviewEditorAPI& previewAPI = api;
 	IAssetEditorAPI& assetAPI = api;
 	if (!m_AnimatorDocument) return false;
-	auto sharedDocument = Vans::VansAssetDocumentRegistry::Get().GetOrOpen(assetAPI.ResolveAssetGuid(m_SelectedAnimatorGuid).sourcePath);
-	if (!sharedDocument || sharedDocument->sourceDocument.CurrentStateId() != m_AnimatorDocumentStateId)
-	{ m_Message = "Animator was edited elsewhere; reload its working copy before applying"; return false; }
-	const auto encoded = animationAPI.EncodeAnimatorDocument(*m_AnimatorDocument);
+	auto& registry = Vans::VansAssetDocumentRegistry::Get();
+	const auto& targetGuid = GetIKAnimatorGuid();
+	const bool separateTarget = !targetGuid.empty() && targetGuid != m_SelectedAnimatorGuid;
+	auto source = registry.GetOrOpen(assetAPI.ResolveAssetGuid(m_SelectedAnimatorGuid).sourcePath);
+	auto target = separateTarget ? registry.GetOrOpen(assetAPI.ResolveAssetGuid(targetGuid).sourcePath)
+		: targetGuid.empty() ? nullptr : source;
+	auto& editedStateId = separateTarget ? m_TargetAnimatorDocumentStateId : m_AnimatorDocumentStateId;
+	if (!source || source->sourceDocument.CurrentStateId() != m_AnimatorDocumentStateId ||
+		(separateTarget && (!target || !m_TargetAnimatorDocument ||
+			target->sourceDocument.CurrentStateId() != editedStateId)))
+	{
+		m_Message = "An Animator was edited elsewhere. Reload the working copies before applying.";
+		return false;
+	}
+	if (recordEdit && !target)
+	{
+		m_Message = "The Scene target has no Animator asset to edit";
+		return false;
+	}
+	auto encoded = animationAPI.EncodeAnimatorDocument(*m_AnimatorDocument);
 	if (!encoded.success) { m_Message = encoded.message; return false; }
-	const auto snapshot = previewAPI.GetAnimationPreviewSnapshot(m_SessionId);
 	AnimationPreviewDefinitionUpdate update;
 	update.sessionId = m_SessionId;
-	update.revision = snapshot.requestedRevision + 1;
-	update.canonicalJson = encoded.canonicalJson;
+	update.revision = previewAPI.GetAnimationPreviewSnapshot(m_SessionId).requestedRevision + 1;
+	update.canonicalJson = std::move(encoded.canonicalJson);
+	if (m_RigSnapshot.retargetEnabled && target)
+	{
+		if (separateTarget)
+		{
+			auto encodedTarget = animationAPI.EncodeAnimatorDocument(*m_TargetAnimatorDocument);
+			if (!encodedTarget.success) { m_Message = encodedTarget.message; return false; }
+			update.targetAnimatorCanonicalJson = std::move(encodedTarget.canonicalJson);
+		}
+		else update.targetAnimatorCanonicalJson = update.canonicalJson;
+	}
 	const auto applied = previewAPI.UpdateAnimationPreviewDefinition(update);
 	if (!applied.success) { m_Message = applied.message; return false; }
+	std::string previewError;
 	if (recordEdit)
 	{
-		const auto resolved = assetAPI.ResolveAssetGuid(m_SelectedAnimatorGuid);
-		auto document = Vans::VansAssetDocumentRegistry::Get().GetOrOpen(resolved.sourcePath);
-		if (!document) { m_Message = "Animator document is unavailable"; return false; }
-		const auto edit = Vans::VansAssetDocumentEditService::ReplaceRoot(document->sourceDocument,
-			Vans::DecodeSerializedValueJson(nlohmann::json::parse(encoded.canonicalJson)));
-		if (!edit && edit.message != "Asset property is unchanged") { m_Message = edit.message; return false; }
+		const auto& editedJson = update.targetAnimatorCanonicalJson ? *update.targetAnimatorCanonicalJson : update.canonicalJson;
+		const auto edit = Vans::VansAssetDocumentEditService::ReplaceRoot(target->sourceDocument,
+			Vans::DecodeSerializedValueJson(nlohmann::json::parse(editedJson)), editedStateId);
+		if (!edit && edit.message != "Asset property is unchanged")
+		{
+			update.revision = previewAPI.GetAnimationPreviewSnapshot(m_SessionId).requestedRevision + 1;
+			update.canonicalJson = Vans::EncodeSerializedValueJson<nlohmann::json>(
+				source->sourceDocument.SerializedRootSnapshot()).dump();
+			if (update.targetAnimatorCanonicalJson)
+				update.targetAnimatorCanonicalJson = Vans::EncodeSerializedValueJson<nlohmann::json>(
+					target->sourceDocument.SerializedRootSnapshot()).dump();
+			const auto restored = previewAPI.UpdateAnimationPreviewDefinition(update);
+			m_Message = edit.message;
+			if (!restored.success) m_Message += " | Preview restore failed: " + restored.message;
+			return false;
+		}
+		previewError = edit.previewError;
+		editedStateId = target->sourceDocument.CurrentStateId();
 	}
-	m_AnimatorDocumentStateId = sharedDocument->sourceDocument.CurrentStateId();
 	m_AnimatorDraftDirty = false;
-	m_Message = "Animator working copy applied; use Save Animation Setup to publish";
+	m_Message = previewError.empty() ? "Animator working copy applied. Use Save Animation Setup to publish."
+		: "Animator working copy applied. " + previewError;
 	return true;
+}
+
+void VansSceneAnimationPreviewWindow::ChangeAnimatorHistory(IEngineEditorAPI& api, bool redo)
+{
+	IAssetEditorAPI& assetAPI = api;
+	const auto& targetGuid = GetIKAnimatorGuid();
+	auto target = Vans::VansAssetDocumentRegistry::Get().Find(assetAPI.ResolveAssetGuid(targetGuid).sourcePath);
+	const auto expectedStateId = targetGuid == m_SelectedAnimatorGuid
+		? m_AnimatorDocumentStateId : m_TargetAnimatorDocumentStateId;
+	if (!target || target->sourceDocument.CurrentStateId() != expectedStateId || m_AnimatorDraftDirty)
+	{
+		m_Message = "Apply the draft or reload the Animator working copies before changing history";
+		return;
+	}
+	auto& document = target->sourceDocument;
+	using Edits = Vans::VansAssetDocumentEditService;
+	const auto edited = redo ? Edits::Redo(document) : Edits::Undo(document);
+	if (!edited) { m_Message = edited.message; return; }
+	if (LoadAnimatorDocument(api) && ApplyAnimatorWorkingCopy(api, false))
+	{
+		m_Message = edited.message.empty() ? (redo ? "Animator edit redone" : "Animator edit undone") : edited.message;
+		return;
+	}
+	const auto error = m_Message;
+	const auto restored = redo ? Edits::Undo(document) : Edits::Redo(document);
+	if (restored) LoadAnimatorDocument(api);
+	m_Message = restored ? error : error + " | Animator history restore failed: " + restored.message;
 }
 
 bool VansSceneAnimationPreviewWindow::ApplyTargetBindingsToDocument(
@@ -124,6 +191,13 @@ bool VansSceneAnimationPreviewWindow::ApplyTargetBindingsToDocument(
 	for (const auto& binding : m_TargetBindings)
 		bindings.push_back({{"id", binding.id}, {"target", {{"domain", "SceneEntity"},
 			{"guid", binding.targetEntityGuid}, {"entityGuid", binding.targetEntityGuid}}}});
+	const auto property = nlohmann::json::json_pointer(pointer);
+	if (root.contains(property) ? root.at(property) == bindings : bindings.empty())
+	{
+		RefreshRigSnapshot(previewAPI);
+		m_Message = "Scene IK bindings are unchanged";
+		return true;
+	}
 	const auto edited = edits->Set({Vans::DocumentPropertySpace::Scene, pointer}, Vans::DecodeSerializedValueJson(bindings));
 	if (!edited && edited.message != "Scene property is unchanged")
 	{
@@ -175,12 +249,11 @@ void VansSceneAnimationPreviewWindow::ReloadSceneTargetEdits(
 
 bool VansSceneAnimationPreviewWindow::SaveAnimationSetup(IEngineEditorAPI& api)
 {
-	IAnimationEditorAPI& animationAPI = api;
 	IAnimationPreviewEditorAPI& previewAPI = api;
 	IAssetEditorAPI& assetAPI = api;
 	if (m_LimitDraftDirty || m_RotationDraftDirty)
 	{ m_Message = "Apply or discard the Limit / Rotation Profile draft before saving"; return false; }
-	if (!ApplyAnimatorWorkingCopy(api, true) || !ApplyTargetBindingsToDocument(previewAPI)) return false;
+	if (!ApplyAnimatorWorkingCopy(api, m_AnimatorDraftDirty) || !ApplyTargetBindingsToDocument(previewAPI)) return false;
 	auto* scene = VansEditorWindow::GetSceneDocument();
 	auto* edits = VansEditorWindow::GetSceneEditService();
 	if (!scene || !edits) return false;
@@ -193,32 +266,29 @@ bool VansSceneAnimationPreviewWindow::SaveAnimationSetup(IEngineEditorAPI& api)
 			if (!changed && changed.message != "Scene entity transform is unchanged") { m_Message = changed.message; return false; }
 			m_AppliedTargetTransforms.push_back(attachment.entityGuid);
 		}
-	auto workingRig = previewAPI.GetAnimationPreviewWorkingRigDocument(m_SessionId);
-	if (!workingRig.success) { m_Message = workingRig.message; return false; }
-	const auto rigJson = animationAPI.EncodeAnimationRigDocument(workingRig.document);
-	if (!rigJson.success) { m_Message = rigJson.message; return false; }
-	auto rig = Vans::VansAssetDocumentRegistry::Get().GetOrOpen(m_RigSnapshot.rigAssetPath);
-	auto animator = Vans::VansAssetDocumentRegistry::Get().GetOrOpen(assetAPI.ResolveAssetGuid(m_SelectedAnimatorGuid).sourcePath);
-	if (!rig || !animator) return false;
-	if (rig->sourceDocument.CurrentStateId() != m_RigDocumentStateId)
-	{m_Message="Rig was edited elsewhere; restart preview before saving";return false;}
-	const auto edited = Vans::VansAssetDocumentEditService::ReplaceRoot(rig->sourceDocument,
-		Vans::DecodeSerializedValueJson(nlohmann::json::parse(rigJson.canonicalJson)));
-	if (!edited && edited.message != "Asset property is unchanged") { m_Message = edited.message; return false; }
-	m_RigDocumentStateId = rig->sourceDocument.CurrentStateId();
-	const auto saved = Vans::VansEditorAssetSaveService::Get().SaveSceneAndAssets(api, *scene, {animator, rig});
+	const auto preparation = previewAPI.PrepareAnimationPreviewSave({
+		m_SessionId, m_RigSnapshot.rigRevision,
+		AnimationPreviewSceneAdoptRequest{m_SessionId, m_RigSnapshot.attachmentRevision, m_AppliedTargetTransforms}});
+	const auto rig = StageRigDocument(preparation);
+	if (!rig) return false;
+	std::vector<std::shared_ptr<Vans::VansOpenAssetDocument>> assets{ rig };
+	const auto& animatorGuid = GetIKAnimatorGuid();
+	if (!animatorGuid.empty())
+	{
+		auto animator = Vans::VansAssetDocumentRegistry::Get().Find(assetAPI.ResolveAssetGuid(animatorGuid).sourcePath);
+		if (!animator) { m_Message = "Animator working copy is unavailable"; return false; }
+		assets.push_back(std::move(animator));
+	}
+	const auto saved = Vans::VansEditorAssetSaveService::Get().SaveSceneAndAssets(
+		api, *scene, assets, preparation.commit);
 	if (!saved) { m_Message = saved.message; return false; }
-	if (!previewAPI.AdoptAnimationPreviewRig({m_SessionId, m_RigSnapshot.rigRevision}).success ||
-		!previewAPI.AdoptAnimationPreviewSceneChanges({
-			m_SessionId, m_RigSnapshot.attachmentRevision,
-			m_AppliedTargetTransforms }))
-	{ m_Message = "Files saved; preview baseline adoption failed"; return false; }
-	m_Message = "Scene, Animator and Rig saved";
+	m_Message = saved.previewError.empty() ? "Animation setup saved" : "Animation setup saved. " + saved.previewError;
 	RefreshRigSnapshot(previewAPI);
 	return true;
 }
 
-void VansSceneAnimationPreviewWindow::DrawGoalFields(int id, AnimationGoalDefinitionDTO& goal)
+void VansSceneAnimationPreviewWindow::DrawGoalFields(IAnimationPreviewEditorAPI& previewAPI,
+	int id, AnimationGoalDefinitionDTO& goal)
 {
 
 		ImGui::PushID(id+81000);
@@ -229,10 +299,26 @@ void VansSceneAnimationPreviewWindow::DrawGoalFields(int id, AnimationGoalDefini
 		if (ImGui::BeginCombo("Weight Parameter",goal.weightParameter.empty()?"Constant":goal.weightParameter.c_str()))
 		{
 			if (ImGui::Selectable("Constant",goal.weightParameter.empty())) {goal.weightParameter.clear();m_AnimatorDraftDirty=true;}
-			for (const auto& parameter : m_AnimatorDocument->parameters)
+			for (const auto& parameter : m_PreviewParameters)
 				if (parameter.type == AnimatorParamType::Float && ImGui::Selectable(parameter.name.c_str(),goal.weightParameter==parameter.name))
 				{goal.weightParameter=parameter.name;m_AnimatorDraftDirty=true;}
 			ImGui::EndCombo();
+		}
+		const auto parameter = m_FloatParameters.find(goal.weightParameter);
+		if (parameter != m_FloatParameters.end())
+		{
+			float value = parameter->second;
+			if (VansEditorWidgets::PropertyRow(u8"预览权重", [&]
+				{ return ImGui::DragFloat("##Preview Goal Weight", &value, 0.01f, 0.0f, 1.0f); }))
+			{
+				AnimationPreviewParameterValue update;
+				update.sessionId = m_SessionId;
+				update.name = goal.weightParameter;
+				update.type = AnimationPreviewParameterType::Float;
+				update.floatValue = value;
+				if (previewAPI.SetAnimationPreviewParameter(update)) parameter->second = value;
+				else m_Message = "Animator parameter update was rejected: " + goal.weightParameter;
+			}
 		}
 		ImGui::PopID();
 }
@@ -240,14 +326,15 @@ void VansSceneAnimationPreviewWindow::DrawGoalFields(int id, AnimationGoalDefini
 void VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& api)
 {
 	IAnimationPreviewEditorAPI& previewAPI = api;
-	VansEditorWidgets::GroupHeader("Transform Target IK");
+	VansEditorWidgets::GroupHeader(u8"IK 目标绑定");
+	if (m_RigSnapshot.retargetEnabled && !m_TargetAnimatorLabel.empty())
+		ImGui::TextDisabled(u8"目标 Animator  %s", m_TargetAnimatorLabel.c_str());
 	auto* scene = VansEditorWindow::GetSceneDocument();
 	auto* sceneEdits = VansEditorWindow::GetSceneEditService();
-	auto* graph = TargetGraph(m_AnimatorDocument.get());
+	auto* graph = TargetGraph(GetIKAnimatorDocument());
 	bool inlineAnchorVisible = false;
 	bool visibleGoal = false;
 
-	ImGui::TextWrapped("Choose a target, then Edit Position or Edit Rotation. The selected anchor's pose and IK weights appear here.");
 	if (m_SelectedBinding >= m_TargetBindings.size()) m_SelectedBinding = 0;
 	const bool columns = ImGui::GetContentRegionAvail().x >= VansEditorTheme::Metrics().bindingColumnsMinimum &&
 		ImGui::BeginTable("IKBindingColumns", 2, ImGuiTableFlags_Resizable | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize));
@@ -263,6 +350,8 @@ void VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 		if (ImGui::Selectable(m_TargetBindings[i].id.c_str(), m_SelectedBinding == i)) m_SelectedBinding = i;
 		ImGui::PopID();
 	}
+	if (m_TargetBindings.empty())
+		ImGui::TextDisabled(u8"尚未添加 IK 绑定");
 	if (columns) ImGui::TableNextColumn();
 	for (std::size_t i=0; i<m_TargetBindings.size(); ++i)
 	{
@@ -272,9 +361,9 @@ void VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 		EditText("Binding", binding.id);
 		DrawSceneEntityCombo(api, "Target Object", binding.targetEntityGuid, m_TargetObjectFilter);
 		ImGui::BeginDisabled(binding.targetEntityGuid.empty());
-		const bool editPosition = ImGui::SmallButton("Edit Position");
-		ImGui::SameLine();
-		const bool editRotation = ImGui::SmallButton("Edit Rotation");
+		const bool editPosition = ImGui::SmallButton(u8"编辑位置###Edit Position");
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"编辑旋转").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+		const bool editRotation = ImGui::SmallButton(u8"编辑旋转###Edit Rotation");
 		ImGui::EndDisabled();
 		if (editPosition || editRotation)
 		{
@@ -289,8 +378,8 @@ void VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 				m_GizmoOperation = editRotation ? GizmoOperation::Rotate : GizmoOperation::Translate;
 			}
 		}
-		ImGui::SameLine();
-		if (ImGui::SmallButton("Remove Binding"))
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"移除绑定").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+		if (ImGui::SmallButton(u8"移除绑定###Remove Binding"))
 		{ m_TargetBindings.erase(m_TargetBindings.begin()+i); ImGui::PopID(); break; }
 		const auto status = std::find_if(m_RigSnapshot.targetBindings.begin(), m_RigSnapshot.targetBindings.end(),
 			[&](const auto& item){return item.id == binding.id;});
@@ -306,7 +395,7 @@ void VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 				for (auto& [id, node] : graph->nodes)
 					if (node->GetType() == VansAnimGraphNodeType::Goal && node->m_Goal.binding == binding.id)
 					{
-						DrawGoalFields(id, node->m_Goal);
+						DrawGoalFields(previewAPI, id, node->m_Goal);
 						visibleGoal = true;
 					}
 				if (visibleGoal)
@@ -320,9 +409,9 @@ void VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 		}
 		ImGui::PopID();
 	}
-	if (ImGui::Button("Add Binding")) m_TargetBindings.push_back({"target"+std::to_string(m_TargetBindings.size()+1),m_SelectedSceneEntityGuid,{}});
-	ImGui::SameLine();
-	if (ImGui::Button("Apply Bindings")) ApplyTargetBindingsToDocument(api);
+	if (ImGui::Button(u8"添加绑定###Add Binding")) m_TargetBindings.push_back({"target"+std::to_string(m_TargetBindings.size()+1),m_SelectedSceneEntityGuid,{}});
+	VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"应用绑定").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+	if (VansEditorWidgets::PrimaryButton(u8"应用绑定###Apply Bindings")) ApplyTargetBindingsToDocument(api);
 	ImGui::BeginDisabled(!scene || !sceneEdits || m_SelectedAttachmentGuid.empty());
 	if (ImGui::Button("Create Empty Anchor under Selected Object"))
 	{
@@ -348,7 +437,7 @@ void VansSceneAnimationPreviewWindow::DrawTransformIKEditor(IEngineEditorAPI& ap
 void VansSceneAnimationPreviewWindow::DrawIKGraphEditor(IEngineEditorAPI& api)
 {
 	IAnimationPreviewEditorAPI& previewAPI = api;
-	auto* graph = TargetGraph(m_AnimatorDocument.get());
+	auto* graph = TargetGraph(GetIKAnimatorDocument());
 	if (graph)
 	{
 
@@ -356,7 +445,7 @@ void VansSceneAnimationPreviewWindow::DrawIKGraphEditor(IEngineEditorAPI& api)
 			if (node->GetType() == VansAnimGraphNodeType::Goal
 				)
 			{
-				DrawGoalFields(id, node->m_Goal);
+				DrawGoalFields(previewAPI, id, node->m_Goal);
 			}
 		auto rig = previewAPI.GetAnimationPreviewWorkingRigDocument(m_SessionId);
 		if (rig.success && ImGui::BeginCombo("IK Chain",m_NewChainId.empty()?"Choose chain...":m_NewChainId.c_str()))
@@ -365,8 +454,9 @@ void VansSceneAnimationPreviewWindow::DrawIKGraphEditor(IEngineEditorAPI& api)
 				if (chain.solver != AnimationRigSolverKind::Aim && ImGui::Selectable(chain.id.c_str(),chain.id==m_NewChainId)) m_NewChainId=chain.id;
 			ImGui::EndCombo();
 		}
-		if (ImGui::TreeNode("Define Bone Chain"))
+		if (VansEditorWidgets::SectionHeader("Define Bone Chain", u8"定义骨链"))
 		{
+			ImGui::PushID("Define Bone Chain");
 			if (ImGui::Button("Load Selected Chain") && rig.success)
 				for (const auto& chain : rig.document.chains) if (chain.id==m_NewChainId) m_ChainDraft=chain;
 			EditText("Chain ID",m_ChainDraft.id);
@@ -403,10 +493,11 @@ void VansSceneAnimationPreviewWindow::DrawIKGraphEditor(IEngineEditorAPI& api)
 			}
 			ImGui::EndDisabled();
 			if (!rigDocumentCurrent) ImGui::TextWrapped("Rig was edited elsewhere; restart preview to reload it.");
-			ImGui::TreePop();
+			ImGui::PopID();
 		}
-		if (ImGui::TreeNode("IK Rotation Ownership"))
+		if (VansEditorWidgets::SectionHeader("IK Rotation Ownership", u8"IK 旋转控制"))
 		{
+			ImGui::PushID("IK Rotation Ownership");
 			for (auto& [id, node] : graph->nodes)
 			{
 				ImGui::PushID(id + 99000);
@@ -439,10 +530,11 @@ void VansSceneAnimationPreviewWindow::DrawIKGraphEditor(IEngineEditorAPI& api)
 				}
 				ImGui::PopID();
 			}
-			ImGui::TreePop();
+			ImGui::PopID();
 		}
-		if (ImGui::TreeNode("Pose Checkpoints"))
+		if (VansEditorWidgets::SectionHeader("Pose Checkpoints", u8"姿态检查点"))
 		{
+			ImGui::PushID("Pose Checkpoints");
 			for(auto& [id,node]:graph->nodes) if(node->GetType()==VansAnimGraphNodeType::PoseCheckpoint)
 			{
 				ImGui::PushID(id+95000);
@@ -468,7 +560,7 @@ void VansSceneAnimationPreviewWindow::DrawIKGraphEditor(IEngineEditorAPI& api)
 				checkpoint->m_CheckpointId=m_CheckpointDraftId;checkpoint->m_CheckpointBones={m_CheckpointDraftBone};
 				if(InsertBefore(*graph,successor,std::move(checkpoint)))m_AnimatorDraftDirty=true;
 			}
-			ImGui::TreePop();
+			ImGui::PopID();
 		}
 		EditText("New IK Binding",m_NewBindingId);
 		if (ImGui::Button("Add IK for Chain") && rig.success)
@@ -511,63 +603,64 @@ void VansSceneAnimationPreviewWindow::DrawPreviewHistory(IEngineEditorAPI& api)
 		ImGui::BeginGroup();
 		ImGui::TextDisabled("%s", scope);
 	};
-	const float groupWidth = ImGui::CalcTextSize("UndoRedo").x + ImGui::GetStyle().FramePadding.x * 4.0f + ImGui::GetStyle().ItemSpacing.x;
+	const float groupWidth = ImGui::CalcTextSize(u8"撤销").x + ImGui::CalcTextSize(u8"重做").x +
+		ImGui::GetStyle().FramePadding.x * 4.0f + ImGui::GetStyle().ItemSpacing.x;
 	historyGroup("Rig");
 	if (asset)
 	{
 		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanUndo(asset->sourceDocument));
-		if (VansEditorWidgets::HistoryButton("Undo Rig Edit", "Undo")) ChangeRigHistory(api, false);
+		if (VansEditorWidgets::HistoryButton("Undo Rig Edit", u8"撤销")) ChangeRigHistory(api, false);
 		ImGui::EndDisabled();
 		ImGui::SameLine();
 		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanRedo(asset->sourceDocument));
-		if (VansEditorWidgets::HistoryButton("Redo Rig Edit", "Redo")) ChangeRigHistory(api, true);
+		if (VansEditorWidgets::HistoryButton("Redo Rig Edit", u8"重做")) ChangeRigHistory(api, true);
 		ImGui::EndDisabled();
 	}
 	else ImGui::TextDisabled("No Rig working copy");
 	ImGui::EndGroup();
 	VansEditorWidgets::SameLineIfFits(groupWidth);
-	historyGroup("Scene");
+	historyGroup(u8"场景");
 	if (sceneEdits)
 	{
 		ImGui::BeginDisabled(!sceneEdits->CanUndo());
-		if (VansEditorWidgets::HistoryButton("Undo Scene Edit", "Undo")) {m_Message=sceneEdits->Undo().message;ReloadSceneTargetEdits(api);}
+		if (VansEditorWidgets::HistoryButton("Undo Scene Edit", u8"撤销")) {m_Message=sceneEdits->Undo().message;ReloadSceneTargetEdits(api);}
 		ImGui::EndDisabled();
 		ImGui::SameLine();
 		ImGui::BeginDisabled(!sceneEdits->CanRedo());
-		if (VansEditorWidgets::HistoryButton("Redo Scene Edit", "Redo")) {m_Message=sceneEdits->Redo().message;ReloadSceneTargetEdits(api);}
+		if (VansEditorWidgets::HistoryButton("Redo Scene Edit", u8"重做")) {m_Message=sceneEdits->Redo().message;ReloadSceneTargetEdits(api);}
 		ImGui::EndDisabled();
 	}
 	else ImGui::TextDisabled("No Scene history");
 	ImGui::EndGroup();
 	VansEditorWidgets::SameLineIfFits(groupWidth);
 	historyGroup("Animator");
-	auto document=Vans::VansAssetDocumentRegistry::Get().Find(assetAPI.ResolveAssetGuid(m_SelectedAnimatorGuid).sourcePath);
-	if(document)
+	const auto& targetGuid = GetIKAnimatorGuid();
+	auto document = targetGuid.empty() ? nullptr : Vans::VansAssetDocumentRegistry::Get().Find(
+		assetAPI.ResolveAssetGuid(targetGuid).sourcePath);
+	if (document)
 	{
-		bool reload=false;
-		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanUndo(document->sourceDocument));
-		if(VansEditorWidgets::HistoryButton("Undo Animator Edit", "Undo")) reload=bool(Vans::VansAssetDocumentEditService::Undo(document->sourceDocument));
+		ImGui::BeginDisabled(m_AnimatorDraftDirty || !Vans::VansAssetDocumentEditService::CanUndo(document->sourceDocument));
+		if (VansEditorWidgets::HistoryButton("Undo Animator Edit", u8"撤销")) ChangeAnimatorHistory(api, false);
 		ImGui::EndDisabled();
 		ImGui::SameLine();
-		ImGui::BeginDisabled(!Vans::VansAssetDocumentEditService::CanRedo(document->sourceDocument));
-		if(VansEditorWidgets::HistoryButton("Redo Animator Edit", "Redo")) reload=bool(Vans::VansAssetDocumentEditService::Redo(document->sourceDocument));
+		ImGui::BeginDisabled(m_AnimatorDraftDirty || !Vans::VansAssetDocumentEditService::CanRedo(document->sourceDocument));
+		if (VansEditorWidgets::HistoryButton("Redo Animator Edit", u8"重做")) ChangeAnimatorHistory(api, true);
 		ImGui::EndDisabled();
-		if(reload && LoadAnimatorDocument(api)) ApplyAnimatorWorkingCopy(api,false);
 	}
 	else ImGui::TextDisabled("No Animator working copy");
 	ImGui::EndGroup();
 	VansEditorWidgets::TaskSpacing();
-	const bool dirty = m_RigSnapshot.rigRevision > 0;
+	const bool dirty = m_RigSnapshot.rigDirty || (asset && asset->sourceDocument.IsDirty());
 	ImGui::BeginDisabled(!dirty);
-	if (ImGui::Button("Save Rig Changes")) SaveRigChanges(api, "Animation Rig changes saved");
+	if (ImGui::Button(u8"仅保存 Rig###Save Rig Changes")) SaveRigChanges(api, u8"Rig 已保存");
 	ImGui::EndDisabled();
-	VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Save Animation Setup").x + ImGui::GetStyle().FramePadding.x * 2);
-	if (VansEditorWidgets::PrimaryButton("Save Animation Setup")) SaveAnimationSetup(api);
-	VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Reload Animator Working Copy").x + ImGui::GetStyle().FramePadding.x * 2.0f);
-	if (ImGui::Button("Reload Animator Working Copy") && LoadAnimatorDocument(api)) ApplyAnimatorWorkingCopy(api,false);
-	VansEditorWidgets::StatusLabel(dirty ? "Rig Modified" : "Rig Saved",
+	VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"保存动画设置").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+	if (VansEditorWidgets::PrimaryButton(u8"保存动画设置###Save Animation Setup")) SaveAnimationSetup(api);
+	ImGui::SetItemTooltip(u8"保存场景、IK 所属 Animator 和目标 Rig。");
+	VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"重载 Animator").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+	if (ImGui::Button(u8"重载 Animator###Reload Animator Working Copy") && LoadAnimatorDocument(api)) ApplyAnimatorWorkingCopy(api,false);
+	VansEditorWidgets::StatusLabel(dirty ? u8"Rig 有未保存修改" : u8"Rig 无未保存修改",
 		dirty ? VansEditorColor::Warning : VansEditorColor::Success);
-	ImGui::TextWrapped("Save Rig Changes: Rig only. Save Animation Setup: Scene, selected Animator and target Rig working copies.");
 }
 
 }

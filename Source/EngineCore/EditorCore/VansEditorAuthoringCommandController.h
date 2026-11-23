@@ -17,6 +17,7 @@ namespace VansGraphics
 	enum class VansEditorAuthoringCommandOutcome
 	{
 		Executed,
+		Deferred,
 		SaveFailed,
 		ExitRejectedDirtyScene,
 		ExitRejectedDirtyAssets,

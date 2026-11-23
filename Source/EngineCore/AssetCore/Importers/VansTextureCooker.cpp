@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <glm/glm.hpp>
@@ -28,12 +29,6 @@ namespace Vans
 {
 namespace
 {
-struct FileStamp
-{
-    std::uint64_t size = 0;
-    std::int64_t writeTime = 0;
-};
-
 bool OpenCookedTexture(const std::filesystem::path& path, VansReadFileLease& file, std::string& error)
 {
     if (const auto openError = VansOpenRead(path, file))
@@ -52,6 +47,44 @@ std::wstring LowerExtension(const std::filesystem::path& path)
         return static_cast<wchar_t>(std::towlower(value));
     });
     return extension;
+}
+
+struct CookSettings
+{
+    VansCookedTextureFormat format;
+    int channels;
+    std::string mipFilter;
+    int atlasColumns;
+    int atlasRows;
+
+    std::uint64_t InputKey(std::uint64_t sourceHash) const
+    {
+        auto hash = ContinueUint64LittleEndianFnv1a64(sourceHash, static_cast<std::uint64_t>(format));
+        hash = ContinueMemoryFnv1a64(hash, mipFilter.data(), mipFilter.size());
+        hash = ContinueUint64LittleEndianFnv1a64(hash, static_cast<std::uint64_t>(atlasColumns));
+        hash = ContinueUint64LittleEndianFnv1a64(hash, static_cast<std::uint64_t>(atlasRows));
+        return hash ? hash : 1;
+    }
+};
+
+std::optional<CookSettings> ReadCookSettings(const std::filesystem::path& sourcePath, const VansAssetMeta& meta)
+{
+    const auto extension = LowerExtension(sourcePath);
+    if (extension != L".png" && extension != L".jpg" && extension != L".jpeg" && extension != L".tga")
+        return std::nullopt;
+    const auto precision = meta.ReadStringSetting("precision", "low8");
+    if (precision != "low8" && precision != "8" && precision != "rgba8")
+        return std::nullopt;
+
+    const int channels = meta.ReadIntSetting("importChannel", 4);
+    const bool compress = meta.ReadBoolSetting("useCompress", true);
+    if (channels != 4 && (compress || (channels != 1 && channels != 2)))
+        return std::nullopt;
+    const auto format = compress ? VansCookedTextureFormat::BC3 :
+        channels == 1 ? VansCookedTextureFormat::R8 :
+        channels == 2 ? VansCookedTextureFormat::RG8 : VansCookedTextureFormat::RGBA8;
+    return CookSettings{format, channels, meta.ReadStringSetting("mipFilter", "box"),
+        meta.ReadIntSetting("mipAtlasColumns", 1), meta.ReadIntSetting("mipAtlasRows", 1)};
 }
 
 // 原始覆盖率保持不变；每级 mip 的双线性 footprint 都有相邻表面属性，且不越过图集 tile。
@@ -245,35 +278,13 @@ bool ReadHeaderAndTable(
     return true;
 }
 
-bool IsArtifactCurrent(
-    const std::filesystem::path& artifactPath,
-    const FileStamp& sourceStamp,
-    const FileStamp& metaStamp,
-    VansCookedTextureFormat expectedFormat)
-{
-    VansTextureArtifact::Header header;
-    std::vector<VansCookedTextureMip> mips;
-    std::string ignored;
-    VansReadFileLease file;
-    if (!OpenCookedTexture(artifactPath, file, ignored) ||
-        !ReadHeaderAndTable(file, artifactPath, header, mips, ignored))
-        return false;
-    return header.sourceSize == sourceStamp.size &&
-        header.sourceWriteTime == sourceStamp.writeTime &&
-        header.metaSize == metaStamp.size && header.metaWriteTime == metaStamp.writeTime &&
-        header.format == expectedFormat;
-}
-
 bool HeaderMatches(const VansTextureArtifact::Header& actual, const VansTextureArtifact::Header& expected)
 {
     return actual.format == expected.format &&
         actual.width == expected.width &&
         actual.height == expected.height &&
         actual.mipCount == expected.mipCount &&
-        actual.sourceSize == expected.sourceSize &&
-        actual.sourceWriteTime == expected.sourceWriteTime &&
-        actual.metaSize == expected.metaSize &&
-        actual.metaWriteTime == expected.metaWriteTime &&
+        actual.inputKey == expected.inputKey &&
         actual.tableOffset == expected.tableOffset &&
         actual.dataOffset == expected.dataOffset &&
         actual.dataSize == expected.dataSize;
@@ -350,57 +361,53 @@ bool PublishArtifact(
 }
 }
 
-bool VansTextureCooker::IsEligible(const std::filesystem::path& sourcePath, const VansAssetMeta& meta)
+std::uint64_t VansTextureCooker::InputKey(
+    const std::filesystem::path& sourcePath, const VansAssetMeta& meta, std::uint64_t sourceHash)
 {
-    const std::wstring extension = LowerExtension(sourcePath);
-    if (extension != L".png" && extension != L".jpg" && extension != L".jpeg" && extension != L".tga")
+    const auto settings = ReadCookSettings(sourcePath, meta);
+    return settings ? settings->InputKey(sourceHash) : 0;
+}
+
+bool VansTextureCooker::IsArtifactCurrent(const std::filesystem::path& artifactPath, std::uint64_t inputKey)
+{
+    if (!inputKey)
         return false;
-    const std::string precision = meta.ReadStringSetting("precision", "low8");
-    if (precision != "low8" && precision != "8" && precision != "rgba8")
-        return false;
-    const int importChannel = meta.ReadIntSetting("importChannel", 4);
-    const bool useCompress = meta.ReadBoolSetting("useCompress", true);
-    return useCompress ? importChannel == 4
-        : importChannel == 1 || importChannel == 2 || importChannel == 4;
+    VansTextureArtifact::Header header;
+    std::vector<VansCookedTextureMip> mips;
+    std::string error;
+    VansReadFileLease file;
+    return OpenCookedTexture(artifactPath, file, error) &&
+        ReadHeaderAndTable(file, artifactPath, header, mips, error) &&
+        header.inputKey == inputKey &&
+        header.mipCount == VansTextureArtifact::CountMips(header.width, header.height);
 }
 
 VansTextureCookResult VansTextureCooker::CookIfNeeded(
     const std::filesystem::path& sourcePath,
-    const std::filesystem::path& metaPath,
     const VansAssetMeta& meta,
-    const std::filesystem::path& artifactRoot)
+    const std::filesystem::path& artifactRoot,
+    const VansFileFingerprint& source)
 {
     VansTextureCookResult result;
-    if (artifactRoot.empty() || !IsEligible(sourcePath, meta))
+    const auto settings = ReadCookSettings(sourcePath, meta);
+    if (artifactRoot.empty() || !settings)
         return result;
 
-    const VansDerivedArtifactLocation artifact = VansDerivedArtifactLayout::ImportedRuntimeCache(
+    const auto artifact = VansDerivedArtifactLayout::ImportedRuntimeCache(
         artifactRoot, VansAssetType::Texture, meta.guid);
-    result.artifactPath = artifact.path;
-    VansReadFileLease sourceFile;
-    VansReadFileLease metaFile;
-    const auto sourceError = VansOpenRead(sourcePath, sourceFile);
-    const auto metaError = sourceError ? VansIOError{} : VansOpenRead(metaPath, metaFile);
-    if (sourceError || metaError)
-    {
-        result.status = VansTextureCookStatus::Failed;
-        result.error = "Cannot open texture input: " + (sourceError ? sourcePath : metaPath).u8string() +
-            " (" + (sourceError ? sourceError : metaError).Message() + ")";
-        result.artifactPath.clear();
-        return result;
-    }
-    const FileStamp sourceStamp{ sourceFile.Size(), FileWriteTimeTicks(sourceFile.Metadata()) };
-    const FileStamp metaStamp{ metaFile.Size(), FileWriteTimeTicks(metaFile.Metadata()) };
-    const bool useCompress = meta.ReadBoolSetting("useCompress", true);
-    const int importChannel = meta.ReadIntSetting("importChannel", 4);
-    const auto cookedFormat = useCompress
-        ? VansCookedTextureFormat::BC3
-        : importChannel == 1 ? VansCookedTextureFormat::R8
-        : importChannel == 2 ? VansCookedTextureFormat::RG8
-        : VansCookedTextureFormat::RGBA8;
-    if (IsArtifactCurrent(result.artifactPath, sourceStamp, metaStamp, cookedFormat))
+    const auto inputKey = settings->InputKey(source.contentHash);
+    if (IsArtifactCurrent(artifact.path, inputKey))
     {
         result.status = VansTextureCookStatus::UpToDate;
+        result.artifactPath = artifact.path;
+        return result;
+    }
+
+    VansReadFileLease sourceFile;
+    if (const auto error = VansOpenRead(sourcePath, sourceFile))
+    {
+        result.status = VansTextureCookStatus::Failed;
+        result.error = "Cannot open texture input: " + sourcePath.u8string() + " (" + error.Message() + ")";
         return result;
     }
 
@@ -415,7 +422,12 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
             result.status = VansTextureCookStatus::Failed;
             result.error = "Cannot read texture for offline cooking: " + sourcePath.string() +
                 " (" + readError.Message() + ")";
-            result.artifactPath.clear();
+            return result;
+        }
+        if (ComputeMemoryFnv1a64(bytes.data(), bytes.size()) != source.contentHash)
+        {
+            result.status = VansTextureCookStatus::Failed;
+            result.error = "Texture source changed after indexing: " + sourcePath.u8string();
             return result;
         }
         loaded = stbi_load_from_memory(
@@ -428,7 +440,6 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
         result.error = "Cannot decode texture for offline cooking: " + sourcePath.string();
         if (loaded)
             stbi_image_free(loaded);
-        result.artifactPath.clear();
         return result;
     }
 
@@ -438,15 +449,16 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
         stbi_image_free(loaded);
         result.status = VansTextureCookStatus::Failed;
         result.error = "Texture is too large for the offline cooker: " + sourcePath.string();
-        result.artifactPath.clear();
         return result;
     }
 
     std::vector<std::uint8_t> rgba(loaded, loaded + baseBytes);
     stbi_image_free(loaded);
-    const auto mipFilter=meta.ReadStringSetting("mipFilter","box");
+    const auto& mipFilter = settings->mipFilter;
     const bool colorCoverage=mipFilter=="colorCoverage",objectNormal=mipFilter=="normalCoverage",linearCoverage=mipFilter=="attributeCoverage";
-    const int atlasColumns=meta.ReadIntSetting("mipAtlasColumns",1),atlasRows=meta.ReadIntSetting("mipAtlasRows",1);
+    const int atlasColumns = settings->atlasColumns;
+    const int atlasRows = settings->atlasRows;
+    const bool useCompress = settings->format == VansCookedTextureFormat::BC3;
     if((mipFilter!="box"&&!colorCoverage&&!objectNormal&&!linearCoverage)||atlasColumns<1||atlasRows<1||
         width%atlasColumns||height%atlasRows) {
         result.status=VansTextureCookStatus::Failed;result.error="Invalid texture mip filter or atlas layout: "+sourcePath.string();return result;
@@ -466,7 +478,7 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     {
         std::vector<std::uint8_t> mipPayload = useCompress
             ? CompressBC3(rgba.data(), mipWidth, mipHeight)
-            : PackUncompressed(rgba.data(), mipWidth, mipHeight, importChannel);
+            : PackUncompressed(rgba.data(), mipWidth, mipHeight, settings->channels);
         const std::size_t alignedOffset = static_cast<std::size_t>(
             VansTextureArtifact::AlignMipOffset(artifactData.size()));
         if (alignedOffset > VansTextureArtifact::MaxPayloadBytes ||
@@ -474,7 +486,6 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
         {
             result.status = VansTextureCookStatus::Failed;
             result.error = "Cooked texture mip chain exceeds the artifact size limit: " + sourcePath.string();
-            result.artifactPath.clear();
             return result;
         }
 		artifactData.resize(alignedOffset, 0u);
@@ -498,25 +509,22 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     }
 
     VansTextureArtifact::Header header;
-    header.format = cookedFormat;
+    header.format = settings->format;
     header.width = static_cast<std::uint32_t>(width);
     header.height = static_cast<std::uint32_t>(height);
     header.mipCount = static_cast<std::uint32_t>(artifactMips.size());
-    header.sourceSize = sourceStamp.size;
-    header.sourceWriteTime = sourceStamp.writeTime;
-    header.metaSize = metaStamp.size;
-    header.metaWriteTime = metaStamp.writeTime;
+    header.inputKey = inputKey;
     header.tableOffset = VansTextureArtifact::HeaderBytes;
     header.dataOffset = header.tableOffset + artifactMips.size() * VansTextureArtifact::MipEntryBytes;
     header.dataSize = artifactData.size();
 
-    if (!PublishArtifact(result.artifactPath, header, artifactMips, artifactData, result.error))
+    if (!PublishArtifact(artifact.path, header, artifactMips, artifactData, result.error))
     {
         result.status = VansTextureCookStatus::Failed;
-        result.artifactPath.clear();
         return result;
     }
     result.status = VansTextureCookStatus::Cooked;
+    result.artifactPath = artifact.path;
     return result;
 }
 

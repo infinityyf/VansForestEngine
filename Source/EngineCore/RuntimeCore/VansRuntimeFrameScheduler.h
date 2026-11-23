@@ -20,6 +20,7 @@ class IVansRuntimeFramePort
   public:
 	virtual ~IVansRuntimeFramePort() = default;
 
+	virtual void BeginAudioMixFrame() = 0;
 	virtual void SyncPhysicsTransforms(const VansRuntimeFrameContext& context) = 0;
 	virtual void UpdateNonCameraScripts(const VansRuntimeFrameContext& context) = 0;
 	virtual void AdvanceCameraRuntime(const VansRuntimeFrameContext& context) = 0;
@@ -44,6 +45,7 @@ class IVansRuntimeFramePreviewPort
   public:
 	virtual ~IVansRuntimeFramePreviewPort() = default;
 
+	virtual void AfterPrepareNavigation() = 0;
 	virtual void UpdatePostScriptControllers(const VansRuntimeFrameContext& context) = 0;
 	virtual void UpdateCameraControllers(const VansRuntimeFrameContext& context) = 0;
 };

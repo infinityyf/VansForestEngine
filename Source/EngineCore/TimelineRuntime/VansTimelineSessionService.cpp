@@ -56,12 +56,12 @@ void VansTimelineSessionService::PublishLifecycle(
 
 void VansTimelineSessionService::PublishCrossedMarkers(Session& session)
 {
+	const auto* preview = EditorPreviewRoot(session);
 	for (const VansTimelineTraversalSegment& segment : session.traversal)
 		for (const VansTimelineMarker& marker : session.timeline->Markers())
 		{
 			if (!marker.runtimeObservable ||
-				(session.kind == VansTimelineSessionKind::Preview &&
-					(!session.previewSafeEvents || !marker.editorSafe)) ||
+				(preview && (!preview->previewSafeEvents || !marker.editorSafe)) ||
 				!VansTimelineEvaluator::Crossed(segment, marker.tick) ||
 				!PolicyAllows(marker.firePolicy, segment, marker.id, session.firedOnce, session.firedPerLoop))
 				continue;
@@ -91,6 +91,7 @@ void VansTimelineSessionService::PublishCrossedMarkers(Session& session)
 
 void VansTimelineSessionService::PublishSignalOutputs(Session& session)
 {
+	const auto* preview = EditorPreviewRoot(session);
 	const VansTimelineTrackTypeId signalType = VansMakeStableId<VansTimelineTrackTypeTag>(TimelineNames::EventSignal);
 	const VansTimelineCompiledDataReader reader(session.timeline->CompiledBytes(), session.timeline->CompiledValues());
 	for (const VansTimelineEvaluationOutput& output : session.outputs)
@@ -112,8 +113,7 @@ void VansTimelineSessionService::PublishSignalOutputs(Session& session)
 		const auto* payload = payloadValue ? std::get_if<VansTimelineStructValue>(payloadValue) : nullptr;
 		const VansTimelineValue* editorSafeValue = reader.ValueAt(track.sections[output.sectionIndex].extensionData, 6);
 		const auto* editorSafe = editorSafeValue ? std::get_if<bool>(editorSafeValue) : nullptr;
-		if (session.kind == VansTimelineSessionKind::Preview &&
-			(!session.previewSafeEvents || !editorSafe || !*editorSafe)) continue;
+		if (preview && (!preview->previewSafeEvents || !editorSafe || !*editorSafe)) continue;
 		const std::string signalId = stringAt(0);
 		const std::string policy = stringAt(5);
 		const VansTimelineTraversalSegment* crossing = nullptr;
@@ -211,8 +211,6 @@ void VansTimelineSessionService::ReconcileChildSessions(Session& session)
 						if (desc.timeline->ParameterSlot(parameter.id) != VansInvalidTimelineSlot)
 							desc.inheritedParameterOverrides.push_back({ parameter.id, *value });
 				desc.restoreStateOnStop = session.restoreStateOnStop;
-				desc.previewSafeEvents = session.previewSafeEvents;
-				desc.includeSubTimelines = true;
 				desc.debugLabel = section.id;
 				const VansTimelineSessionResult created = Create(desc);
 				if (!created)
@@ -230,8 +228,9 @@ void VansTimelineSessionService::ReconcileChildSessions(Session& session)
 					child->timeline->PlaybackRange().startTick, child->timeline->PlaybackRange().endTick);
 				child->clock->SetAbsolute(child->clockHandle, tick, true);
 				BuildTraversal(*child, tick, VansTimelineEvaluationReason::Playback,
-					sample->rebuild ? VansTimelineSeekPolicy::RebuildActive : VansTimelineSeekPolicy::AllEdges,
+					output.seekPolicy,
 					child->clock->Sample(child->clockHandle).discontinuitySerial, false);
+				if (child->traversal.empty()) QueueStationaryEvaluation(*child);
 				Evaluate(childIt->second, VansTimelineEvaluationPhase::PostScript);
 				if (HasNewSessionError(childIt->second, firstDiagnostic))
 				{
@@ -295,6 +294,20 @@ VansTimelineSessionService::Session* VansTimelineSessionService::Resolve(VansTim
 const VansTimelineSessionService::Session* VansTimelineSessionService::Resolve(VansTimelineSessionHandle handle) const
 {
 	return m_Sessions.Resolve(handle);
+}
+
+const VansTimelineSessionService::Session* VansTimelineSessionService::EditorPreviewRoot(const Session& session) const
+{
+	const auto* root = Resolve(session.root);
+	return root && root->kind == VansTimelineSessionKind::Preview ? root : nullptr;
+}
+
+void VansTimelineSessionService::QueueStationaryEvaluation(Session& session)
+{
+	const auto serial = session.clock->Sample(session.clockHandle).discontinuitySerial;
+	session.traversal.push_back({ session.currentTick, session.currentTick,
+		VansTimelineEvaluationReason::Playback, VansTimelineSeekPolicy::ContinuousOnly,
+		session.direction, session.loopIteration, serial, false, false });
 }
 
 void VansTimelineSessionService::AddDiagnostic(
@@ -453,6 +466,12 @@ bool VansTimelineSessionService::Seek(
 {
 	Session* session = Resolve(handle);
 	if (!session) return false;
+	if (session->kind == VansTimelineSessionKind::Preview &&
+		(session->state == VansTimelinePlayerState::Stopped || session->state == VansTimelinePlayerState::Completed))
+	{
+		session->clock->SetPaused(session->clockHandle, true);
+		session->state = VansTimelinePlayerState::Paused;
+	}
 	tick = std::clamp(tick, session->timeline->PlaybackRange().startTick, session->timeline->PlaybackRange().endTick);
 	session->clock->SetAbsolute(session->clockHandle, tick, true);
 	BuildTraversal(*session, tick, VansTimelineEvaluationReason::Jump, policy,
@@ -485,6 +504,20 @@ bool VansTimelineSessionService::SetParameter(
 {
 	Session* session = Resolve(handle);
 	return session && session->parameters.Set(*session->timeline, id, value);
+}
+
+bool VansTimelineSessionService::SetPreviewOptions(
+	VansTimelineSessionHandle handle, bool safeEvents, bool includeSubTimelines)
+{
+	Session* session = Resolve(handle);
+	if (!session || session->kind != VansTimelineSessionKind::Preview) return false;
+	const bool updateChildren = session->includeSubTimelines != includeSubTimelines;
+	session->previewSafeEvents = safeEvents;
+	session->includeSubTimelines = includeSubTimelines;
+	if (updateChildren && session->traversal.empty() &&
+		(session->state == VansTimelinePlayerState::Paused || session->state == VansTimelinePlayerState::Playing))
+		QueueStationaryEvaluation(*session);
+	return true;
 }
 
 std::optional<VansTimelineSessionView> VansTimelineSessionService::Query(
@@ -593,6 +626,8 @@ void VansTimelineSessionService::Advance(VansTimelineSessionHandle handle, doubl
 {
 	Session* session = Resolve(handle);
 	if (!session || session->state != VansTimelinePlayerState::Playing) return;
+	// A ruler seek must reach both evaluation phases before playback advances again.
+	if (session->kind == VansTimelineSessionKind::Preview && !session->traversal.empty()) return;
 	double localClockRate = 1.0;
 	for (const VansCompiledTimelineTrack& track :
 		session->timeline->Tracks(VansTimelineEvaluationPhase::PostScript))
@@ -677,10 +712,7 @@ void VansTimelineSessionService::Evaluate(
 	{
 		if (session->state != VansTimelinePlayerState::Playing &&
 			session->state != VansTimelinePlayerState::Paused) return;
-		const VansTimelineClockSample sample = session->clock->Sample(session->clockHandle);
-		session->traversal.push_back({ session->currentTick, session->currentTick,
-			VansTimelineEvaluationReason::Playback, VansTimelineSeekPolicy::ContinuousOnly,
-			session->direction, session->loopIteration, sample.discontinuitySerial, false, false });
+		QueueStationaryEvaluation(*session);
 	}
 	const std::size_t firstEvaluationDiagnostic = m_Diagnostics.size();
 	VansTimelineEvaluator::Evaluate(*session->timeline, phase, session->traversal,
@@ -688,9 +720,10 @@ void VansTimelineSessionService::Evaluate(
 		session->hierarchicalBias, session->arena, session->outputs, m_Diagnostics);
 	for (std::size_t index = firstEvaluationDiagnostic; index < m_Diagnostics.size(); ++index)
 		if (!m_Diagnostics[index].session.IsValid()) m_Diagnostics[index].session = session->handle;
+	const bool editorPreview = EditorPreviewRoot(*session) != nullptr;
 	for (VansTimelineEvaluationOutput& output : session->outputs)
 	{
-		output.sessionKind = session->kind;
+		output.editorPreview = editorPreview;
 		const VansCompiledTimelineTrack* track = output.trackIndex < session->timeline->Tracks(output.phase).size()
 			? &session->timeline->Tracks(output.phase)[output.trackIndex] : nullptr;
 		output.applierSlot = m_Appliers.SlotOf(output.typeId);

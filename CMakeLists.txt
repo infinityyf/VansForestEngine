@@ -19,13 +19,7 @@ add_subdirectory(Source/EngineCore/IOCore)
 include(ForestPcgSplineCompiler)
 include(ForestModelLod)
 
-add_custom_target(ForestEngineBuiltInAssets
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_SOURCE_DIR}/EngineAssets"
-        "${CMAKE_CURRENT_BINARY_DIR}/EngineAssets"
-    COMMENT "Copying ForestEngine built-in assets"
-    VERBATIM
-)
+include(ForestEngineAssets)
 
 add_library(ForestRuntimeCore STATIC
     ${FOREST_RUNTIME_CORE_SOURCES}
@@ -51,11 +45,27 @@ add_library(Forest::PackagingCore ALIAS ForestPackagingCore)
 
 forest_apply_common_settings(ForestPackagingCore)
 forest_apply_source_groups(ForestPackagingCore)
+target_include_directories(ForestPackagingCore PRIVATE "${FOREST_ENGINE_ASSET_GENERATED_DIR}")
 
 target_link_libraries(ForestPackagingCore
     PUBLIC
         ForestRuntimeCore
 )
+
+add_library(ForestAssetAuthoring STATIC
+    ${FOREST_ASSET_AUTHORING_SOURCES}
+)
+forest_apply_common_settings(ForestAssetAuthoring)
+forest_apply_source_groups(ForestAssetAuthoring)
+target_link_libraries(ForestAssetAuthoring
+    PUBLIC
+        ForestRuntimeCore
+    PRIVATE
+        meshoptimizer
+)
+if(MSVC)
+    target_compile_options(ForestAssetAuthoring PRIVATE /bigobj)
+endif()
 
 add_library(ForestEditorCore STATIC
     ${FOREST_EDITOR_CORE_SOURCES}
@@ -80,6 +90,7 @@ target_link_libraries(ForestEditorCore
         ForestExternalImGui
     PRIVATE
         ForestPackagingCore
+        ForestAssetAuthoring
         meshoptimizer
 )
 add_executable(ForestEditor
@@ -126,7 +137,7 @@ set_target_properties(ForestAssetTool PROPERTIES OUTPUT_NAME "ForestAssetTool")
 
 target_link_libraries(ForestAssetTool
     PRIVATE
-		ForestEditorCore
+        ForestAssetAuthoring
 )
 
 forest_copy_runtime_dlls(ForestAssetTool)

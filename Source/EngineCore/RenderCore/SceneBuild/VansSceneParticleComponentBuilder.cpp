@@ -1,6 +1,6 @@
 #include "../../SceneRuntime/Transform/VansTransformStore.h"
 #include "VansSceneParticleComponentBuilder.h"
-#include "../../ProjectSystem/VansProjectManager.h"
+#include "../../AssetCore/VansAssetObjectRepository.h"
 #include "../../ScriptCore/VansScriptContext.h"
 
 namespace VansGraphics
@@ -52,7 +52,8 @@ void VansSceneParticleReservation::Release()
 
 VansSceneParticleReservation VansSceneParticleComponentBuilder::Reserve(
 	VansScene& scene,
-	const Vans::VansSceneParticleComponentConfig& config)
+	const Vans::VansSceneParticleComponentConfig& config,
+	const Vans::VansAssetObjectRepository& repository)
 {
 	VansSceneParticleReservation reservation;
 	if (config.assetGuid.empty())
@@ -68,8 +69,7 @@ VansSceneParticleReservation VansSceneParticleComponentBuilder::Reserve(
 		return reservation;
 	}
 
-	reservation.m_Asset = Vans::VansProjectManager::Get().GetAssetObjectRepository()
-		.ResolveLatest<VansParticleAsset>(assetGuid);
+	reservation.m_Asset = repository.ResolveLatest<VansParticleAsset>(assetGuid);
 	if (!reservation.m_Asset)
 	{
 		reservation.m_Error = "Particle memory asset is unavailable: '" + config.assetGuid + "'";

@@ -13,6 +13,7 @@
 #include "../SceneCore/VansSceneDocument.h"
 #include "../Util/VansLog.h"
 
+#include <filesystem>
 #include <utility>
 
 namespace VansGraphics
@@ -35,6 +36,10 @@ namespace VansGraphics
 			? Vans::VansAssetDocumentEditService::HistorySnapshot(
 				selectedAssetDocument->sourceDocument)
 			: Vans::VansAuthoringHistorySnapshot{};
+		const Vans::VansAuthoringHistorySnapshot assetMetaHistory = selectedAssetDocument
+			? Vans::VansAssetDocumentEditService::HistorySnapshot(
+				selectedAssetDocument->metaDocument)
+			: Vans::VansAuthoringHistorySnapshot{};
 		const Vans::EditorAPI::EditorCommandHistorySnapshot runtimeHistory =
 			runtimeHistoryAPI.GetRuntimeCommandHistory();
 		const Vans::EditorAPI::PcgSplineStatus splineEditor =
@@ -44,18 +49,22 @@ namespace VansGraphics
 			terrainAPI.GetTerrainEditorSnapshot();
 		const bool terrainEditingActive = terrainEditor.available && terrainEditor.editable &&
 			terrainEditor.brushEnabled;
+		const bool selectedSceneTerrain = terrainEditor.available && terrainEditor.editable &&
+			selectedAssetDocument &&
+			selectedAssetDocument->sourcePath == std::filesystem::path(terrainEditor.sourcePath).lexically_normal();
 
-		auto applyAssetHistory = [selectedAssetDocument, render = &renderAPI, api = &sceneInteractionAPI](bool redo)
+		auto applyAssetHistory = [selectedAssetDocument, render = &renderAPI, api = &sceneInteractionAPI](
+			bool redo, bool metadata)
 		{
 			if (!selectedAssetDocument)
 				return false;
-			auto& source = selectedAssetDocument->sourceDocument;
-			const bool material = Vans::VansAssetDatabase::Classify(selectedAssetDocument->sourcePath) ==
+			auto& document = metadata ? selectedAssetDocument->metaDocument : selectedAssetDocument->sourceDocument;
+			const bool material = !metadata && Vans::VansAssetDatabase::Classify(selectedAssetDocument->sourcePath) ==
 				Vans::VansAssetType::Material;
-			const auto before = material ? source.SerializedRootSnapshot() : Vans::VansSerializedValue::Null();
+			const auto before = material ? document.SerializedRootSnapshot() : Vans::VansSerializedValue::Null();
 			const auto prepare = material ? Vans::PrepareMaterialAssetPreview(*render) : Vans::VansPrepareAssetDocumentEdit{};
-			const auto result = redo ? Vans::VansAssetDocumentEditService::Redo(source, prepare) :
-				Vans::VansAssetDocumentEditService::Undo(source, prepare);
+			const auto result = redo ? Vans::VansAssetDocumentEditService::Redo(document, prepare) :
+				Vans::VansAssetDocumentEditService::Undo(document, prepare);
 			if (!result)
 			{
 				VANS_LOG_ERROR("[AssetEdit] " << result.message);
@@ -63,7 +72,7 @@ namespace VansGraphics
 			}
 			if (material && !result.preparing)
 			{
-				const auto after = source.SerializedRootSnapshot();
+				const auto after = document.SerializedRootSnapshot();
 				auto change = Vans::BuildRuntimeMaterialPreviewChange(selectedAssetDocument->sourcePath, after);
 				const auto unchanged = [&](const char* key)
 				{
@@ -130,10 +139,14 @@ namespace VansGraphics
 				applySceneRuntimePatchOrReload(result);
 				return static_cast<bool>(result);
 			});
-		history.AddSource(Vans::VansEditorHistorySource::Asset, assetHistory,
-			[applyAssetHistory]() { return applyAssetHistory(false); },
-			[applyAssetHistory]() { return applyAssetHistory(true); });
-		if (terrainEditingActive)
+		if (!selectedSceneTerrain)
+			history.AddSource(Vans::VansEditorHistorySource::Asset, assetHistory,
+				[applyAssetHistory]() { return applyAssetHistory(false, false); },
+				[applyAssetHistory]() { return applyAssetHistory(true, false); });
+		history.AddSource(Vans::VansEditorHistorySource::Asset, assetMetaHistory,
+			[applyAssetHistory]() { return applyAssetHistory(false, true); },
+			[applyAssetHistory]() { return applyAssetHistory(true, true); });
+		if (terrainEditingActive || selectedSceneTerrain)
 		{
 			history.AddSource(Vans::VansEditorHistorySource::Terrain,
 				{ terrainEditor.undoSequence, terrainEditor.redoSequence },

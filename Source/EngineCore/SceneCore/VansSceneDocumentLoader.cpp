@@ -84,7 +84,7 @@ bool VansSceneDocumentLoader::IsSceneDocumentFile(const std::filesystem::path& p
     return true;
 }
 
-SceneDocumentLoadResult VansSceneDocumentLoader::Load(const std::filesystem::path& path, VansPrefabLookup prefabLookup)
+SceneDocumentLoadResult VansSceneDocumentLoader::Load(const std::filesystem::path& path, VansPrefabLookup prefabLookup, VansSceneProjectIdentity project)
 {
     VansReadFileLease file;
     if (const auto openError = VansOpenRead(path, file))
@@ -95,11 +95,11 @@ SceneDocumentLoadResult VansSceneDocumentLoader::Load(const std::filesystem::pat
         result.diagnostics.push_back({ SceneDiagnosticSeverity::Error, "", openError.Message() });
         return result;
     }
-    return Load(file, path, std::move(prefabLookup));
+    return Load(file, path, std::move(prefabLookup), project);
 }
 
 SceneDocumentLoadResult VansSceneDocumentLoader::Load(const VansReadFileLease& file,
-    const std::filesystem::path& path, VansPrefabLookup prefabLookup)
+    const std::filesystem::path& path, VansPrefabLookup prefabLookup, VansSceneProjectIdentity project)
 {
 	VansScopedIOContext ioContext(
 		VansIODomain::Authoring, "SceneDocument.Load", false);
@@ -123,12 +123,23 @@ SceneDocumentLoadResult VansSceneDocumentLoader::Load(const VansReadFileLease& f
         }
         document->m_Root = std::make_shared<const VansSerializedValue>(
             DecodeSerializedValueJson(parsedRoot));
-        if (!document->SetPrefabLookup(std::move(prefabLookup), error))
-            document->m_Diagnostics.push_back({ SceneDiagnosticSeverity::Error, "/prefabInstances", error });
+        document->m_ProjectIdentity = project;
         document->m_SourcePath = std::filesystem::absolute(path).lexically_normal();
         document->m_LoadedFingerprint = FingerprintLoadedBytes(file, bytes);
+        if (VansSceneDocument::NeedsPrefabResolution(*document->m_Root))
+        {
+            if (!document->SetPrefabLookup(std::move(prefabLookup), error))
+                document->m_Diagnostics = std::make_shared<const SceneDiagnostics>(
+                    SceneDiagnostics{{SceneDiagnosticSeverity::Error, "/prefabInstances", error}});
+        }
+        else
+        {
+            document->m_PrefabLookup = std::move(prefabLookup);
+            document->m_Diagnostics = std::make_shared<const SceneDiagnostics>(
+                VansSceneSchema::ValidateSceneJson(parsedRoot));
+        }
 
-        result.diagnostics = document->m_Diagnostics;
+        result.diagnostics = document->Diagnostics();
         result.document = std::move(document);
     }
     catch (const std::exception& parseError)

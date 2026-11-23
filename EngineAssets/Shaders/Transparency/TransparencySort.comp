@@ -11,44 +11,73 @@ uint RecordSlot(uint pixel, uint protectedOffset, uint index)
     return index < VANS_TRANSPARENCY_FRONT_LAYER_COUNT ? pixel * VANS_TRANSPARENCY_FRONT_LAYER_COUNT + index :
         params.frame.frontKeyCapacity + protectedOffset + index - VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
 }
-void SwapOrder(uint a, uint b)
+// 每个 invocation 独占自己的列；只缓存堆顶 16 项的 key/置换，完整记录数不受限制。
+const uint SortCacheRanks = 16u;
+shared uvec2 sortKeyCache[VANS_TRANSPARENCY_SORT_GROUP_SIZE * SortCacheRanks];
+shared uint sortOrderCache[VANS_TRANSPARENCY_SORT_GROUP_SIZE * SortCacheRanks];
+uint OrderCacheSlot(uint index)
 {
-    uvec2 key = transparencyFrontKeys[a];
-    uint order = transparencyRecords[a].mediaPrefixIndex;
-    transparencyFrontKeys[a] = transparencyFrontKeys[b];
-    transparencyRecords[a].mediaPrefixIndex = transparencyRecords[b].mediaPrefixIndex;
-    transparencyFrontKeys[b] = key;
-    transparencyRecords[b].mediaPrefixIndex = order;
+    return index * VANS_TRANSPARENCY_SORT_GROUP_SIZE + gl_LocalInvocationID.x;
+}
+uvec2 LoadKey(uint pixel, uint offset, uint index)
+{
+    if (index < SortCacheRanks) return sortKeyCache[OrderCacheSlot(index)];
+    return transparencyFrontKeys[RecordSlot(pixel,offset,index)];
+}
+uint LoadOrder(uint pixel, uint offset, uint index)
+{
+    if (index < SortCacheRanks) return sortOrderCache[OrderCacheSlot(index)];
+    return transparencyRecords[RecordSlot(pixel,offset,index)].mediaPrefixIndex;
+}
+void StoreOrder(uint pixel, uint offset, uint index, uint order)
+{
+    if (index < SortCacheRanks) sortOrderCache[OrderCacheSlot(index)] = order;
+    else transparencyRecords[RecordSlot(pixel,offset,index)].mediaPrefixIndex = order;
+}
+void StoreKeyOrder(uint pixel, uint offset, uint index, uvec2 key, uint order)
+{
+    if (index < SortCacheRanks)
+    {
+        uint cacheSlot = OrderCacheSlot(index);
+        sortKeyCache[cacheSlot] = key;
+        sortOrderCache[cacheSlot] = order;
+    }
+    else
+    {
+        uint slot = RecordSlot(pixel,offset,index);
+        transparencyFrontKeys[slot] = key;
+        transparencyRecords[slot].mediaPrefixIndex = order;
+    }
+}
+void SwapOrder(uint pixel, uint offset, uint a, uint b)
+{
+    uvec2 key = LoadKey(pixel,offset,a);
+    uint order = LoadOrder(pixel,offset,a);
+    StoreKeyOrder(pixel,offset,a,LoadKey(pixel,offset,b),LoadOrder(pixel,offset,b));
+    StoreKeyOrder(pixel,offset,b,key,order);
 }
 void Sift(uint pixel, uint offset, uint root, uint count)
 {
     if (root >= count/2u) return;
-    uint destination = RecordSlot(pixel,offset,root);
-    uvec2 key = transparencyFrontKeys[destination];
-    uint order = transparencyRecords[destination].mediaPrefixIndex;
+    uint destination = root;
+    uvec2 key = LoadKey(pixel,offset,root);
+    uint order = LoadOrder(pixel,offset,root);
     bool moved = false;
     while (root < count/2u)
     {
         uint child = root*2u+1u;
-        uint childSlot = RecordSlot(pixel,offset,child);
-        uvec2 childKey = transparencyFrontKeys[childSlot];
+        uvec2 childKey = LoadKey(pixel,offset,child);
         if (child+1u < count)
         {
-            uint nextSlot = RecordSlot(pixel,offset,child+1u);
-            uvec2 nextKey = transparencyFrontKeys[nextSlot];
+            uvec2 nextKey = LoadKey(pixel,offset,child+1u);
             if (TransparencyKeyLess(childKey,nextKey))
-            { ++child; childSlot = nextSlot; childKey = nextKey; }
+            { ++child; childKey = nextKey; }
         }
         if (!TransparencyKeyLess(key,childKey)) break;
-        transparencyFrontKeys[destination] = childKey;
-        transparencyRecords[destination].mediaPrefixIndex = transparencyRecords[childSlot].mediaPrefixIndex;
-        root = child; destination = childSlot; moved = true;
+        StoreKeyOrder(pixel,offset,destination,childKey,LoadOrder(pixel,offset,child));
+        root = child; destination = child; moved = true;
     }
-    if (moved)
-    {
-        transparencyFrontKeys[destination] = key;
-        transparencyRecords[destination].mediaPrefixIndex = order;
-    }
+    if (moved) StoreKeyOrder(pixel,offset,destination,key,order);
 }
 bool RecordMatches(uint slot)
 {
@@ -116,28 +145,33 @@ void main()
     }
     // Prefix 尚未发布；借用该字段保存置换，排序阶段不反复搬运 48 B record。
     for (uint index = 0u; index < total; ++index)
-        transparencyRecords[RecordSlot(pixel,offset,index)].mediaPrefixIndex = index;
+    {
+        uint slot = RecordSlot(pixel,offset,index);
+        if (index < SortCacheRanks)
+        {
+            uint cacheSlot = OrderCacheSlot(index);
+            sortKeyCache[cacheSlot] = transparencyFrontKeys[slot];
+            sortOrderCache[cacheSlot] = index;
+        }
+        else transparencyRecords[slot].mediaPrefixIndex = index;
+    }
     // 短数组只移动 key/置换；16 是算法分界，不是记录数量或质量上限。
     if (total <= 16u)
     {
         for (uint index = 1u; index < total; ++index)
         {
-            uint slot = RecordSlot(pixel,offset,index);
-            uvec2 key = transparencyFrontKeys[slot];
-            uint order = transparencyRecords[slot].mediaPrefixIndex;
+            uvec2 key = LoadKey(pixel,offset,index);
+            uint order = LoadOrder(pixel,offset,index);
             uint destination = index;
             while (destination > 0u)
             {
-                uint previous = RecordSlot(pixel,offset,destination-1u);
-                if (!TransparencyKeyLess(key,transparencyFrontKeys[previous])) break;
-                uint target = RecordSlot(pixel,offset,destination);
-                transparencyFrontKeys[target] = transparencyFrontKeys[previous];
-                transparencyRecords[target].mediaPrefixIndex = transparencyRecords[previous].mediaPrefixIndex;
+                uint previous = destination-1u;
+                uvec2 previousKey = LoadKey(pixel,offset,previous);
+                if (!TransparencyKeyLess(key,previousKey)) break;
+                StoreKeyOrder(pixel,offset,destination,previousKey,LoadOrder(pixel,offset,previous));
                 --destination;
             }
-            uint target = RecordSlot(pixel,offset,destination);
-            transparencyFrontKeys[target] = key;
-            transparencyRecords[target].mediaPrefixIndex = order;
+            StoreKeyOrder(pixel,offset,destination,key,order);
         }
     }
     else
@@ -145,7 +179,7 @@ void main()
         for (uint index = total/2u; index > 0u; --index) Sift(pixel,offset,index-1u,total);
         for (uint end = total-1u; end > 0u; --end)
         {
-            SwapOrder(RecordSlot(pixel,offset,0u),RecordSlot(pixel,offset,end));
+            SwapOrder(pixel,offset,0u,end);
             Sift(pixel,offset,0u,end);
         }
     }
@@ -153,7 +187,7 @@ void main()
     for (uint first = 0u; first < total; ++first)
     {
         uint firstSlot = RecordSlot(pixel,offset,first);
-        uint next = transparencyRecords[firstSlot].mediaPrefixIndex;
+        uint next = LoadOrder(pixel,offset,first);
         if (next == first) continue;
         VansTransparencySurfaceRecordGPU saved = transparencyRecords[firstSlot];
         uint destination = first;
@@ -165,21 +199,23 @@ void main()
             if (next == first)
             {
                 transparencyRecords[destinationSlot] = saved;
-                transparencyRecords[destinationSlot].mediaPrefixIndex = destination;
+                StoreOrder(pixel,offset,destination,destination);
                 complete = true;
                 break;
             }
             VansTransparencySurfaceRecordGPU value = transparencyRecords[RecordSlot(pixel,offset,next)];
+            uint nextOrder = LoadOrder(pixel,offset,next);
             transparencyRecords[destinationSlot] = value;
-            transparencyRecords[destinationSlot].mediaPrefixIndex = destination;
+            StoreOrder(pixel,offset,destination,destination);
             destination = next;
-            next = value.mediaPrefixIndex;
+            next = nextOrder;
         }
         if (!complete) { ReportInvalid(); return; }
     }
     for (uint index = 0u; index < total; ++index)
     {
         uint slot = RecordSlot(pixel,offset,index);
+        if (index < SortCacheRanks) transparencyFrontKeys[slot] = LoadKey(pixel,offset,index);
         transparencyRecords[slot].mediaPrefixIndex = 0u;
         if (!RecordMatches(slot)) { ReportInvalid(); return; }
     }

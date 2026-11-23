@@ -159,6 +159,7 @@ bool VansGraphics::VansRenderDocCapture::CaptureNextFrame()
 	{
 		API(m_API)->SetActiveWindow(m_VulkanDevicePointer, m_NativeWindow);
 	}
+	m_CaptureCountAtRequest = API(m_API)->GetNumCaptures();
 	API(m_API)->TriggerCapture();
 	m_Message = "Capture requested. The next presented frame will be saved.";
 	VANS_LOG("RenderDoc capture requested for the next frame");
@@ -229,5 +230,11 @@ VansGraphics::VansRenderDocStatus VansGraphics::VansRenderDocCapture::QueryStatu
 		}
 	}
 
+	if (m_CaptureCountAtRequest && status.captureCount > *m_CaptureCountAtRequest && !status.lastCapturePath.empty())
+	{
+		m_CaptureCountAtRequest.reset();
+		m_Message = "Capture saved.";
+		status.message = m_Message;
+	}
 	return status;
 }

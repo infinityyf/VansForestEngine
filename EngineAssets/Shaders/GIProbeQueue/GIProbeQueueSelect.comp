@@ -24,17 +24,20 @@ bool Admit(uint candidateIndex,GIQueueCandidate candidate)
         candidate.cost.y>remaining.z || any(greaterThan(candidate.cost.zw,worldLighting)))return false;
     uint region=GI_QueueRegion(candidateIndex),probe=candidate.work.scheduling.x;
     GIProbeQueueRegion info=queueInput.value.regions[region];
+    uint stateAddress=GI_ProbeStateAddress(region,probe);
+    if(stateAddress==GI_INVALID_ADDRESS)return false;
     if((info.shape.y&GI_QUEUE_FIXED_WORLD)!=0u)
     {
         if(!GI_ProbeUpdateEligible(region,probe,
-            queueStates[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)].relocationAndConfidence.xyz))return false;
+            queueStates[nonuniformEXT(region)].values[stateAddress].relocationAndConfidence.xyz))return false;
+        candidate.work.scheduling.w|=GI_WORK_SUPPORT_VALIDATED;
     }
     if(info.work.w>scratchRemaining || queueWorks[nonuniformEXT(region)].header.x>=info.work.z ||
-        queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)].service.x==queueInput.value.frame.x)return false;
+        queueControls[nonuniformEXT(region)].values[stateAddress].service.x==queueInput.value.frame.x)return false;
     uint workIndex=queueWorks[nonuniformEXT(region)].header.x++;
     queueWorks[nonuniformEXT(region)].entries[workIndex]=candidate.work;
-    queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)].service.x=queueInput.value.frame.x;
-    queueControls[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)].service.w=workIndex;
+    queueControls[nonuniformEXT(region)].values[stateAddress].service.x=queueInput.value.frame.x;
+    queueControls[nonuniformEXT(region)].values[stateAddress].service.w=workIndex;
     remaining-=uvec4(1,candidate.cost.xy,rays);worldLighting-=candidate.cost.zw;scratchRemaining-=info.work.w;
     queueStats.regions[region].jobs.x++;
     queueStats.regions[region].lighting.zw+=candidate.cost.xy;

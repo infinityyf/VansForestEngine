@@ -6,6 +6,7 @@
 #define LightCBBind 0
 #define VANS_WORLD_SHADOW_RECEIVER
 #include "../Lights/LightsData.glsl"
+#include "../Lighting/RectLightGeometry.glsl"
 #include "HairIndirectLighting.glsl"
 #include "../BRDF/BRDFHair.glsl"
 #define TILE_LIGHT
@@ -57,11 +58,11 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
         if(visibility>0.0)
             direct=EvaluateHairScattering(hair,L)*uDirectionLight.color.rgb*uDirectionLight.intensity*visibility;
     }
-    // 共享列表仅做屏幕投影裁剪，不依赖不透明深度。面光列表容量小于总数，单独遍历以免漏光。
+    // 共享列表只做保守屏幕投影裁剪，不依赖不透明深度；三类位集都覆盖完整灯光容量。
     TileLightHeader tile=GetFragTileLightHeader();
-    for(uint item=0u;item<tile.pointCount;++item)
+    for (TileLightIterator item = GetTilePointLights(tile); AdvanceTileLight(item);)
     {
-        uint i=tileLightIndices[tile.pointOffset+item];
+        uint i = item.lightIndex;
         PointLightData light=GetPointLight(int(i));
         if(light.intensity<=0.0) continue;
         vec3 delta=light.position.xyz-positionWS; float d=length(delta);
@@ -73,9 +74,9 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
         if(shadow<=0.0||attenuation<=0.0) continue;
         direct+=EvaluateHairScattering(hair,L)*light.color.rgb*light.intensity*attenuation*shadow*SampleSurfaceLightCookie(1+int(i),positionWS);
     }
-    for(uint item=0u;item<tile.spotCount;++item)
+    for (TileLightIterator item = GetTileSpotLights(tile); AdvanceTileLight(item);)
     {
-        uint i=tileLightIndices[tile.spotOffset+item];
+        uint i = item.lightIndex;
         SpotLightData light=GetSpotLight(int(i));
         if(light.intensity<=0.0) continue;
         vec3 delta=light.position.xyz-positionWS; float d=length(delta);
@@ -89,8 +90,9 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
         if(shadow<=0.0||attenuation<=0.0) continue;
         direct+=EvaluateHairScattering(hair,L)*light.color.rgb*light.intensity*attenuation*shadow*SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET +int(i),positionWS);
     }
-    for(uint i=0u;i<GetRectLightCount();++i)
+    for (TileLightIterator item = GetTileRectLights(tile); AdvanceTileLight(item);)
     {
+        uint i = item.lightIndex;
         RectLightData light=GetRectLight(int(i));
         if(light.up_intensity.w<=0.0) continue;
         float centerDistance=length(light.position_halfW.xyz-positionWS);
@@ -103,7 +105,7 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
             vec3 delta=P-positionWS; float d=max(length(delta),1e-4); L=delta/d;
             float emitterCos=dot(light.normal_halfH.xyz,-L);
             emitterCos=light.color_twoSided.w>0.5?abs(emitterCos):max(emitterCos,0.0);
-            float weight=area*0.25*emitterCos/(d*d)*pow(max(1.0-centerDistance/light.right_range.w,0.0),max(light.attenuationExp,1.0));
+            float weight=area*0.25*emitterCos/(d*d)*RectLightRangeWindow(centerDistance*centerDistance,light.right_range.w);
             if(weight<=0.0) continue;
             float shadow=SampleRectShadowMapBRDF(positionWS,N,L,punctualShadowMap,int(i));
             if(shadow<=0.0) continue;

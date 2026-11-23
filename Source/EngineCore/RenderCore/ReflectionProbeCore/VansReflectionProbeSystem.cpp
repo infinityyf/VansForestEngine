@@ -881,7 +881,8 @@ namespace VansGraphics
 
 		auto* descriptors = VansVKDescriptorManager::GetInstance();
 		auto* ies = scene.GetIESProfileManager();
-		if (!ies->IsGPUResourcesCreated()) return fail();
+        auto* rectEmission = materialManager->GetRuntimeRenderTexture(VansMaterialManager::RT_RECT_LIGHT_EMISSIVE);
+        if (!ies->IsGPUResourcesCreated() || !rectEmission || !materialManager->m_LTC1 || !materialManager->m_LTC2) return fail();
 
 		const std::vector<VkDescriptorSetLayoutBinding> bindings = {
 			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
@@ -894,7 +895,10 @@ namespace VansGraphics
             { 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
             { 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
             { 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
-            { 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr }
+            { 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr }
 		};
 		std::vector<VkDescriptorSet> captureSets;
 		if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(
@@ -919,6 +923,13 @@ namespace VansGraphics
             {lights.PunctualLightDescriptor()});
         descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             {{ies->GetIESProfileTexture().GetSampler(), ies->GetIESProfileArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+        for (const auto& binding : {std::pair<uint32_t, VansTexture*>{11, rectEmission},
+            {12, materialManager->m_LTC1}, {13, materialManager->m_LTC2}})
+        {
+            auto& image = binding.second->GetImage();
+            descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, binding.first, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                {{image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+        }
 		descriptors->CommitDescriptorUpdates();
 
 		const VkExtent3D extent{ m_State->m_CaptureResolution, m_State->m_CaptureResolution, 1u };
@@ -1291,7 +1302,9 @@ namespace VansGraphics
         auto& ies = scene.GetIESProfileManager()->GetIESProfileTexture();
         const VansGIOffscreenLightInputs giLights{lights.DepthDescriptor(), lights.PunctualDepthDescriptor(),
             {ies.GetSampler(), scene.GetIESProfileManager()->GetIESProfileArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-            lights.LightDescriptor(), lights.PunctualLightDescriptor()};
+            lights.LightDescriptor(), lights.PunctualLightDescriptor(),
+            {scene.GetMaterialManager()->m_RectLightEmissiveArray->GetImage().GetSampler(),
+             scene.GetMaterialManager()->m_RectLightEmissiveArray->GetImage().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
         std::string error;
         bool committed = false;
         for (const auto& partition : config.m_Partitions)

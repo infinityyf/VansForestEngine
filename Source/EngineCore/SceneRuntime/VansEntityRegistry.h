@@ -44,6 +44,8 @@ public:
 	bool IsAlive(VansEntityHandle entity) const;
 
 	VansEntityHandle FindByGuid(const std::string& guid) const;
+	// GUID 映射或实体存活集合变化时失效；不代表层级或组件状态的版本。
+	std::uint64_t GetLookupRevision() const { return m_LookupRevision; }
 
 	bool SetName(VansEntityHandle entity, const std::string& name);
 	bool SetParent(VansEntityHandle child, VansEntityHandle parent);
@@ -72,5 +74,6 @@ private:
 	std::vector<std::uint32_t> m_FreeSlots;
 	std::unordered_map<std::string, VansEntityHandle> m_GuidIndex;
 	std::size_t m_AliveCount = 0;
+	std::uint64_t m_LookupRevision = 1;
 };
 }

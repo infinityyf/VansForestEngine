@@ -131,6 +131,15 @@ namespace VansGraphics
         float Sample(glm::vec2 world) const;
     };
 
+    // 与布局约束读取完全相同的 CPU 输入；模板保持不可变共享租约。
+    struct GIWorldLayoutSnapshot
+    {
+        GIWorldHeightData height;
+        std::vector<GIWorldInstance> instances;
+        bool Equals(const GIWorldLayoutSnapshot& other) const;
+        uint64_t RetainedBytes() const;
+    };
+
     bool BakeGIWorldTemplate(const std::vector<GIWorldMesh>& meshes, float voxelSize,
         uint32_t maxCells, GIWorldTemplate& output, std::string& error);
     GIWorldInstance MakeGIWorldInstance(std::shared_ptr<const GIWorldTemplate> model, const glm::mat4& transform);

@@ -551,6 +551,7 @@ namespace VansGraphics
 		TILE_BUILD_BINDING_GRID    = 0,  // TileLightHeader SSBO (write)
 		TILE_BUILD_BINDING_INDICES = 1,  // TileLight Index SSBO  (write)
 		TILE_BUILD_BINDING_PARAMS  = 2,  // TileLightBuildParams UBO (read)
+		TILE_BUILD_BINDING_PROJECTED_LIGHTS = 3,
 	};
 
 	// --- HIZ Compute Pass ---

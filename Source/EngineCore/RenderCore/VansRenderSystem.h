@@ -72,6 +72,7 @@ namespace VansGraphics
 		// Main queues retirement while building the next overlay. The callback
 		// follows that overlay through the ordered render queue and its GPU fence.
 		bool QueueFrameRetirement(std::function<void()> destroy);
+		void RetireAfterFrame(std::function<void()> destroy);
 
 		bool RequestSurfaceResize(std::uint32_t width, std::uint32_t height);
 		bool WaitForIdle();

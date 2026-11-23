@@ -12,6 +12,21 @@
 
 namespace Vans
 {
+EditorObjectHandle MakeSceneAnimationAnchorHandle(
+    SceneSubObjectKind kind, const std::string& entityGuid, const std::string& componentGuid,
+    const std::string& anchorGuid, const std::string& name)
+{
+    EditorObjectHandle handle;
+    handle.domain = EditorObjectDomain::SceneSubObject;
+    handle.guid = handle.subObjectGuid = anchorGuid;
+    handle.entityGuid = entityGuid;
+    handle.componentGuid = componentGuid;
+    handle.componentType = "Animation";
+    handle.subObjectKind = kind;
+    handle.subObjectName = handle.displayName = name;
+    return handle;
+}
+
 namespace
 {
 constexpr const char* kEditorObjectHandlePayloadHeader = "VANS_OBJECT_REF_HANDLE\n";

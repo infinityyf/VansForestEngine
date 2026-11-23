@@ -57,15 +57,10 @@ namespace
         ImGui::SameLine();
         ImGui::TextDisabled("layer %u, mip %u", requestedLayer, requestedMip);
 
-        Vans::EditorAPI::RenderTextureFilter filter;
-        filter.category = "water";
-        filter.name = textureName;
-        filter.layer = requestedLayer;
-        filter.mipLevel = requestedMip;
-        std::vector<Vans::EditorAPI::RenderTexturePreview> previews =
-            editorAPI.QueryRenderTexturePreviews(filter);
-        const Vans::EditorAPI::RenderTexturePreview preview =
-            previews.empty() ? Vans::EditorAPI::RenderTexturePreview{} : previews.front();
+        const auto previews = editorAPI.QueryRenderTextureDiagnostics(
+            Vans::EditorAPI::RenderTextureDiagnosticGroup::Water, textureName,
+            requestedLayer, requestedMip);
+        const auto preview = previews.empty() ? Vans::EditorAPI::RenderTexturePreview{} : previews.front();
         if (!preview.texture || preview.width == 0 || preview.height == 0)
         {
             ImGui::TextDisabled("(not created)");
@@ -124,7 +119,8 @@ void VansWaterWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
     if (!VansEditorWindow::IsWindowOpen(VansEditorWindowId::Water))
         return;
 
-    if (!ImGui::Begin("Water"))
+    ImGui::SetNextWindowSize(ImVec2(460.0f, 720.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Water", VansEditorWindow::WindowOpenState(VansEditorWindowId::Water)))
     {
         ImGui::End();
         return;
@@ -134,17 +130,21 @@ void VansWaterWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 
     if (!settings.available)
     {
-        ImGui::TextDisabled("Scene has no water config. Add a water block to Scene JSON and reload.");
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("Open a Scene with water settings to edit and preview water.");
+        ImGui::PopTextWrapPos();
         ImGui::End();
         return;
     }
 
+    VansEditorWidgets::ObjectHeading("Water", "Scene parameters / runtime statistics / texture previews");
     bool changed = false;
 
     if (ImGui::BeginTabBar("WaterTabs"))
     {
         if (ImGui::BeginTabItem("Parameters"))
         {
+            VansEditorWidgets::VansScrollableBody properties("WaterParameters", 0.0f);
             if (VansEditorWidgets::SectionHeader("Presets", ImGuiTreeNodeFlags_DefaultOpen))
             {
                 for (int i = 0; i < kWaterPresetCount; ++i)
@@ -155,8 +155,10 @@ void VansWaterWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
                         ApplyPreset(settings, preset);
                         changed = true;
                     }
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("%s", preset.description);
+                    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(preset.description).x);
+                    ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Secondary));
+                    ImGui::TextWrapped("%s", preset.description);
+                    ImGui::PopStyleColor();
                 }
                 VansGraphics::VansEditorWidgets::TaskSpacing();
             }
@@ -180,6 +182,9 @@ void VansWaterWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 
             if (VansEditorWidgets::SectionHeader("Detail Normal", ImGuiTreeNodeFlags_DefaultOpen))
             {
+                ImGui::TextDisabled("Encoding: %s; layers: %u",
+                    settings.detailNormal.decodeMode == 0 ? "RG reconstruct Z" : "Unsupported",
+                    settings.detailNormal.layerCount);
                 ImGui::TextDisabled("Built-in: %s", stats.detailNormalRuntimeAlias.c_str());
                 ImGui::SameLine();
                 ImGui::TextColored(
@@ -382,11 +387,13 @@ void VansWaterWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
                 changed |= VansGraphics::VansEditorWidgets::PropertyRow("Edge Fade", [&] { return ImGui::DragFloat("Edge Fade", &settings.ssrEdgeFadePixels, 0.5f, 0.0f, 128.0f, "%.1f px"); });
             }
 
+            properties.Close();
             ImGui::EndTabItem();
         }
 
         if (ImGui::BeginTabItem("LOD Debug"))
         {
+            VansEditorWidgets::VansScrollableBody properties("WaterLodDebug", 0.0f);
             if (stats.systemInitialized)
             {
                 ImGui::Text("Patches: %u", stats.patchCount);
@@ -410,64 +417,67 @@ void VansWaterWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
                 ImGui::TextDisabled("Water system not initialized.");
             }
 
+            properties.Close();
             ImGui::EndTabItem();
         }
 
         if (ImGui::BeginTabItem("Textures"))
         {
+            VansEditorWidgets::VansScrollableBody properties("WaterTextures", 0.0f);
             if (!stats.systemInitialized)
             {
                 ImGui::TextDisabled("Water system not initialized.");
             }
             else
             {
-                static int waterLayer = 0;
+                auto& waterLayer = m_WaterLayer;
                 waterLayer = std::clamp(waterLayer, 0, stats.maxSpectrumCascade);
                 VansGraphics::VansEditorWidgets::PropertyRow("Spectrum Cascade", [&] { return ImGui::SliderInt("Spectrum Cascade", &waterLayer, 0, stats.maxSpectrumCascade); });
-                DisplayWaterTexture(renderAPI, "Water Displacement", "displacement", static_cast<std::uint32_t>(waterLayer));
+                DisplayWaterTexture(renderAPI, "Water Displacement", "water.displacement", static_cast<std::uint32_t>(waterLayer));
 
                 VansGraphics::VansEditorWidgets::TaskSpacing();
-                DisplayWaterTexture(renderAPI, "Surface dPdx", "derivative", static_cast<std::uint32_t>(waterLayer * 2));
+                DisplayWaterTexture(renderAPI, "Surface dPdx", "water.derivative", static_cast<std::uint32_t>(waterLayer * 2));
 
                 VansGraphics::VansEditorWidgets::TaskSpacing();
-                DisplayWaterTexture(renderAPI, "Flow Map", "flow_map");
+                DisplayWaterTexture(renderAPI, "Flow Map", "water.flow_map");
 
                 VansEditorWidgets::GroupHeader("Detail & Scene Color Pyramid");
                 const int maxDetailMip = stats.detailNormalMipCount > 0u
                     ? static_cast<int>(stats.detailNormalMipCount - 1u) : 0;
-                static int detailMip = 0;
+                auto& detailMip = m_DetailMip;
                 detailMip = std::clamp(detailMip, 0, maxDetailMip);
                 VansGraphics::VansEditorWidgets::PropertyRow("Detail Normal Mip", [&] { return ImGui::SliderInt("Detail Normal Mip", &detailMip, 0, maxDetailMip); });
-                DisplayWaterTexture(renderAPI, "Detail Wave Normal", "detail_normal", 0u, static_cast<std::uint32_t>(detailMip));
+                DisplayWaterTexture(renderAPI, "Detail Wave Normal", "water.detail_normal", 0u, static_cast<std::uint32_t>(detailMip));
 
                 const int maxBackgroundMip = stats.waterBackgroundPyramidMipCount > 0u
                     ? static_cast<int>(stats.waterBackgroundPyramidMipCount - 1u) : 0;
-                static int backgroundMip = 0;
+                auto& backgroundMip = m_BackgroundMip;
                 backgroundMip = std::clamp(backgroundMip, 0, maxBackgroundMip);
                 VansGraphics::VansEditorWidgets::PropertyRow("Water Background Mip", [&] { return ImGui::SliderInt("Water Background Mip", &backgroundMip, 0, maxBackgroundMip); });
-                DisplayWaterTexture(renderAPI, "Water Background Pyramid", "background_pyramid", 0u, static_cast<std::uint32_t>(backgroundMip));
+                DisplayWaterTexture(renderAPI, "Water Background Pyramid", "water.background_pyramid", 0u, static_cast<std::uint32_t>(backgroundMip));
 
                 if (stats.fftAvailable)
                 {
                     VansEditorWidgets::GroupHeader("FFT Internal");
 
-                    static int fftLod = 0;
+                    auto& fftLod = m_FftLod;
                     fftLod = std::clamp(fftLod, 0, stats.maxSpectrumCascade);
                     VansGraphics::VansEditorWidgets::PropertyRow("FFT H0 Cascade", [&] { return ImGui::SliderInt("FFT H0 Cascade", &fftLod, 0, stats.maxSpectrumCascade); });
-                    DisplayWaterTexture(renderAPI, "FFT H0 Spectrum", "fft_h0", static_cast<std::uint32_t>(fftLod));
+                    DisplayWaterTexture(renderAPI, "FFT H0 Spectrum", "water.fft_h0", static_cast<std::uint32_t>(fftLod));
 
                     const char* fieldNames[] = { "Height", "Displacement X", "Displacement Z" };
-                    static int fftField = 0;
-                    ImGui::Combo("FFT Spatial Field", &fftField, fieldNames, IM_ARRAYSIZE(fieldNames));
+                    auto& fftField = m_FftField;
+                    VansEditorWidgets::PropertyRow("FFT Spatial Field", [&] {
+                        return ImGui::Combo("FFT Spatial Field", &fftField, fieldNames, IM_ARRAYSIZE(fieldNames)); });
                     const std::uint32_t fieldLayer = static_cast<std::uint32_t>(fftLod * stats.fftFieldCount + fftField);
 
                     if (ImGui::BeginTable("FFTInternalTexTable", 2, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
                     {
                         ImGui::TableNextColumn();
-                        DisplayWaterTexture(renderAPI, "FFT Ping-Pong 0", "fft_ping0", fieldLayer);
+                        DisplayWaterTexture(renderAPI, "FFT Ping-Pong 0", "water.fft_ping0", fieldLayer);
 
                         ImGui::TableNextColumn();
-                        DisplayWaterTexture(renderAPI, "FFT Ping-Pong 1", "fft_ping1", fieldLayer);
+                        DisplayWaterTexture(renderAPI, "FFT Ping-Pong 1", "water.fft_ping1", fieldLayer);
 
                         ImGui::EndTable();
                     }
@@ -477,20 +487,21 @@ void VansWaterWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
                 if (ImGui::BeginTable("WaterTexTable", 2, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
                 {
                     ImGui::TableNextColumn();
-                    DisplayWaterTexture(renderAPI, "Reflection", "reflection");
+                    DisplayWaterTexture(renderAPI, "Reflection", "water.reflection");
 
                     ImGui::TableNextColumn();
-                    DisplayWaterTexture(renderAPI, "Refraction", "refraction");
+                    DisplayWaterTexture(renderAPI, "Refraction", "water.refraction");
 
                     ImGui::TableNextColumn();
 
                     ImGui::TableNextColumn();
-                    DisplayWaterTexture(renderAPI, "Thickness", "thickness");
+                    DisplayWaterTexture(renderAPI, "Thickness", "water.thickness");
 
                     ImGui::EndTable();
                 }
             }
 
+            properties.Close();
             ImGui::EndTabItem();
         }
 

@@ -1,5 +1,7 @@
 #include "VansShaderCompiler.h"
 #include "VansShaderSpirvReader.h"
+#include "VansShaderScratchDirectory.h"
+#include "../../../Util/VansFileFingerprint.h"
 
 #include "../../Storage/VansFileStorage.h"
 
@@ -7,24 +9,36 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <cwctype>
-#include <functional>
+#include <cstdlib>
+#include <iomanip>
+#include <limits>
 #include <map>
-#include <regex>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Vans
 {
+	struct VansShaderCompilerExecutable
+	{
+		std::filesystem::path path;
+		std::string fingerprint;
+		HANDLE lease = INVALID_HANDLE_VALUE;
+		~VansShaderCompilerExecutable()
+		{
+			if (lease != INVALID_HANDLE_VALUE) CloseHandle(lease);
+		}
+	};
+
 	namespace
 	{
 		constexpr DWORD kCompileTimeoutMs = 60000;
 		constexpr std::array<std::string_view, 11> ProgramStages = {
 			"vert", "tesc", "tese", "geom", "frag", "comp", "rgen", "rahit", "rchit", "rmiss", "rint"
 		};
-		std::atomic<std::uint64_t> g_TemporaryDirectorySequence{ 1 };
 
 		std::filesystem::path NormalizePath(const std::filesystem::path& path)
 		{
@@ -40,7 +54,7 @@ namespace Vans
 
 		std::wstring PathKey(const std::filesystem::path& path)
 		{
-			std::wstring key = NormalizePath(path).wstring();
+			std::wstring key = path.wstring();
 #if defined(_WIN32)
 			std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return std::towlower(c); });
 #endif
@@ -64,17 +78,6 @@ namespace Vans
 			return std::find(ProgramStages.begin(), ProgramStages.end(), stage) != ProgramStages.end();
 		}
 
-		std::string SanitizeName(std::string value)
-		{
-			for (char& c : value)
-			{
-				const unsigned char byte = static_cast<unsigned char>(c);
-				if (!std::isalnum(byte) && c != '_' && c != '-')
-					c = '_';
-			}
-			return value.empty() ? "Shader" : value;
-		}
-
 		std::wstring QuoteArgument(const std::filesystem::path& path)
 		{
 			return L"\"" + path.wstring() + L"\"";
@@ -90,6 +93,8 @@ namespace Vans
 		}
 
 		bool RunCompilerProcess(
+			const std::filesystem::path& executable,
+			const std::filesystem::path& workingDirectory,
 			const std::wstring& commandLine,
 			const std::filesystem::path& logPath,
 			DWORD& exitCode,
@@ -125,14 +130,14 @@ namespace Vans
 			mutableCommand.push_back(L'\0');
 
 			const BOOL created = CreateProcessW(
-				nullptr,
+				executable.c_str(),
 				mutableCommand.data(),
 				nullptr,
 				nullptr,
 				TRUE,
 				CREATE_NO_WINDOW,
 				nullptr,
-				nullptr,
+				workingDirectory.c_str(),
 				&startup,
 				&process);
 			if (!created)
@@ -180,26 +185,172 @@ namespace Vans
 			const VansShaderCompileRequest& request,
 			bool& found)
 		{
-			std::vector<std::filesystem::path> candidates;
-			candidates.push_back(includingFile.parent_path() / includeText);
-			candidates.push_back(request.sourceFolder / includeText);
-			for (const auto& root : request.includeRoots)
-				candidates.push_back(root / includeText);
-
-			std::error_code ec;
-			for (const auto& candidate : candidates)
+			const auto includePath = std::filesystem::u8path(includeText);
+			const auto local = includingFile.parent_path() / includePath;
+			const auto exists = [](const std::filesystem::path& path)
 			{
-				if (std::filesystem::is_regular_file(candidate, ec) && !ec)
-				{
-					found = true;
+				std::error_code ec;
+				return std::filesystem::is_regular_file(path, ec);
+			};
+			found = true;
+			if (exists(local)) return NormalizePath(local);
+			const auto source = request.sourceFolder / includePath;
+			if (source != local && exists(source)) return NormalizePath(source);
+			for (const auto& root : request.includeRoots)
+			{
+				const auto candidate = root / includePath;
+				if (candidate != local && candidate != source && exists(candidate))
 					return NormalizePath(candidate);
+			}
+			found = false;
+			return NormalizePath(local);
+		}
+
+		struct IncludeToken
+		{
+			std::size_t begin;
+			std::size_t length;
+			std::string path;
+		};
+
+		bool ParseIncludes(std::string_view source, std::vector<IncludeToken>& includes)
+		{
+			// Form preprocessing lines before stripping comments. Keep original offsets
+			// for rewriting only the include operand when materializing the snapshot.
+			std::string text;
+			std::vector<std::size_t> offsets;
+			if (source.find("\\\n") != std::string_view::npos ||
+				source.find("\\\r\n") != std::string_view::npos)
+			{
+				for (std::size_t i = 0; i < source.size(); ++i)
+				{
+					if (source.substr(i, 2) == "\\\n") { ++i; continue; }
+					if (source.substr(i, 3) == "\\\r\n") { i += 2; continue; }
+					offsets.push_back(i);
+					text.push_back(source[i]);
 				}
-				ec.clear();
+			}
+			else text.assign(source);
+
+			bool block = false;
+			bool lineComment = false;
+			char quote = 0;
+			for (std::size_t i = 0; i < text.size(); ++i)
+			{
+				const char ch = text[i];
+				if (ch == '\n' || ch == '\r') { lineComment = false; quote = 0; continue; }
+				if (lineComment) { text[i] = ' '; continue; }
+				const char next = i + 1 < text.size() ? text[i + 1] : '\0';
+				if (block)
+				{
+					text[i] = ' ';
+					if (ch == '*' && next == '/') { text[++i] = ' '; block = false; }
+				}
+				else if (quote)
+				{
+					if (ch == quote) quote = 0;
+				}
+				else if (ch == '"' || ch == '\'') quote = ch;
+				else if (ch == '/' && (next == '/' || next == '*'))
+				{
+					block = next == '*';
+					lineComment = next == '/';
+					text[i] = text[i + 1] = ' ';
+					++i;
+				}
 			}
 
-			found = false;
-			return NormalizePath(candidates.front());
+			const auto white = [](char ch) { return std::isspace(static_cast<unsigned char>(ch)) != 0; };
+			const auto identifier = [](char ch)
+			{
+				return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+			};
+			const auto original = [&](std::size_t i) { return offsets.empty() ? i : offsets[i]; };
+			std::size_t lineOffset = text.compare(0, 3, "\xef\xbb\xbf") == 0 ? 3 : 0;
+			while (lineOffset < text.size())
+			{
+				const auto lineEnd = text.find('\n', lineOffset);
+				auto line = std::string_view(text).substr(lineOffset, lineEnd == std::string::npos
+					? text.size() - lineOffset : lineEnd - lineOffset);
+				std::size_t i = 0;
+				while (i < line.size() && white(line[i])) ++i;
+				if (i < line.size() && line[i] == '#')
+				{
+					++i;
+					while (i < line.size() && white(line[i])) ++i;
+					const auto directive = i;
+					while (i < line.size() && identifier(line[i])) ++i;
+					if (line.substr(directive, i - directive) == "include")
+					{
+						while (i < line.size() && white(line[i])) ++i;
+						if (i == line.size() || (line[i] != '"' && line[i] != '<')) return false;
+						const auto end = line.find(line[i] == '"' ? '"' : '>', i + 1);
+						if (end == std::string_view::npos || end == i + 1) return false;
+						const auto begin = original(lineOffset + i);
+						includes.push_back({begin, original(lineOffset + end) + 1 - begin,
+							std::string(line.substr(i + 1, end - i - 1))});
+					}
+				}
+				if (lineEnd == std::string::npos) break;
+				lineOffset = lineEnd + 1;
+			}
+			return true;
 		}
+
+		std::shared_ptr<const VansShaderCompilerExecutable> BindCompiler(std::string& diagnostic)
+		{
+			static std::mutex mutex;
+			static std::wstring lastPathEnvironment;
+			static std::filesystem::path compilerPath;
+			static VansFileFingerprint verified;
+			std::lock_guard<std::mutex> lock(mutex);
+			const wchar_t* environment = _wgetenv(L"PATH");
+			const std::wstring_view pathEnvironment = environment ? environment : L"";
+			if (compilerPath.empty() || pathEnvironment != lastPathEnvironment)
+			{
+				std::array<wchar_t, 32768> resolved{};
+				const DWORD length = SearchPathW(nullptr, L"glslangValidator.exe", nullptr,
+					static_cast<DWORD>(resolved.size()), resolved.data(), nullptr);
+				if (length == 0 || length >= resolved.size())
+				{
+					diagnostic = "Cannot resolve glslangValidator.exe";
+					return {};
+				}
+				compilerPath = NormalizePath(std::filesystem::path(resolved.data()));
+				lastPathEnvironment.assign(pathEnvironment);
+				verified = {};
+			}
+
+			auto executable = std::make_shared<VansShaderCompilerExecutable>();
+			executable->path = compilerPath;
+			// Exclude replacement and writes while the key is in use and the stages run.
+			executable->lease = CreateFileW(compilerPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (executable->lease == INVALID_HANDLE_VALUE)
+			{
+				diagnostic = "Cannot open glslangValidator.exe: " + compilerPath.u8string();
+				compilerPath.clear();
+				return {};
+			}
+			VansFileFingerprint fingerprint;
+			if (!ComputeFileFingerprint(compilerPath, fingerprint, &diagnostic, &verified)) return {};
+			verified = fingerprint;
+			executable->fingerprint = compilerPath.generic_u8string() + "|" +
+				std::to_string(fingerprint.contentHash);
+			return executable;
+		}
+
+		std::string SnapshotFileName(std::size_t index)
+		{
+			return std::to_string(index) + ".glsl";
+		}
+
+		void HashField(std::uint64_t& hash, std::string_view value)
+		{
+			hash = ContinueUint64LittleEndianFnv1a64(hash, value.size());
+			hash = ContinueMemoryFnv1a64(hash, value.data(), value.size());
+		}
+
 	}
 
 	bool VansShaderCompiler::ResolveProgramStages(const std::filesystem::path& folder,
@@ -279,134 +430,219 @@ namespace Vans
 		return IsSupportedStage(extension) || extension == "glsl";
 	}
 
-	VansShaderDependencyScanResult VansShaderCompiler::ScanDependencies(const VansShaderCompileRequest& request) const
+
+	VansShaderSourceSnapshot VansShaderCompiler::CaptureSources(const VansShaderCompileRequest& request) const
 	{
-		VansShaderDependencyScanResult result;
-		std::unordered_set<std::wstring> visited;
+		VansShaderSourceSnapshot snapshot;
+		snapshot.m_ProgramId = request.programId;
+		snapshot.m_SourceRevision = request.sourceRevision;
+		snapshot.m_ArtifactRoot = request.artifactRoot;
+
+		constexpr auto missing = (std::numeric_limits<std::size_t>::max)();
+		constexpr std::uint64_t maxSourceBytes = 64ull * 1024 * 1024;
+		std::unordered_map<std::wstring, std::size_t> visited;
 		std::unordered_set<std::wstring> resolved;
 		std::unordered_set<std::wstring> unresolved;
-		const std::regex includePattern(R"(^\s*#\s*include\s*[\"<]([^\">]+)[\">])");
-
-		std::function<void(const std::filesystem::path&)> scanFile;
-		scanFile = [&](const std::filesystem::path& inputPath)
+		auto& dependencies = snapshot.m_Dependencies;
+		const auto recordMissing = [&](const std::filesystem::path& path)
 		{
-			const std::filesystem::path path = NormalizePath(inputPath);
-			const std::wstring key = PathKey(path);
-			if (!visited.emplace(key).second)
-				return;
-
-			std::string source;
-			std::string readError;
-			if (!VansFileStorage::ReadAllBytes(path, source, readError))
-			{
-				if (unresolved.emplace(key).second)
-					result.unresolvedDependencies.push_back(path);
-				return;
-			}
-
-			std::istringstream input(source);
-			std::string line;
-			while (std::getline(input, line))
-			{
-				std::smatch match;
-				if (!std::regex_search(line, match, includePattern) || match.size() < 2)
-					continue;
-
-				bool found = false;
-				const std::filesystem::path dependency = ResolveInclude(path, match[1].str(), request, found);
-				const std::wstring dependencyKey = PathKey(dependency);
-				if (!found)
-				{
-					if (unresolved.emplace(dependencyKey).second)
-						result.unresolvedDependencies.push_back(dependency);
-					continue;
-				}
-
-				if (resolved.emplace(dependencyKey).second)
-					result.resolvedDependencies.push_back(dependency);
-				scanFile(dependency);
-			}
+			if (unresolved.emplace(PathKey(path)).second)
+				dependencies.unresolvedDependencies.push_back(path);
 		};
 
-		for (const auto& stage : request.stages)
-			scanFile(stage.sourcePath);
-		return result;
+		const auto capture = [&](auto&& self, const std::filesystem::path& inputPath) -> std::size_t
+		{
+			const auto path = NormalizePath(inputPath);
+			const auto key = PathKey(path);
+			const auto existing = visited.find(key);
+			if (existing != visited.end()) return existing->second;
+
+			std::string bytes, error;
+			if (!VansFileStorage::ReadAllBytes(path, bytes, error, maxSourceBytes) || bytes.empty())
+			{
+				recordMissing(path);
+				visited.emplace(key, missing);
+				return missing;
+			}
+			const auto index = snapshot.m_Files.size();
+			std::vector<IncludeToken> includes;
+			if (!ParseIncludes(bytes, includes))
+			{
+				dependencies.diagnostics.push_back("Unsupported include directive in '" + path.u8string() + "'");
+				visited.emplace(key, missing);
+				return missing;
+			}
+			visited.emplace(key, index);
+			snapshot.m_Files.push_back({path, std::move(bytes), {}});
+			for (const auto& include : includes)
+			{
+				bool found = false;
+				const auto dependency = ResolveInclude(path, include.path, request, found);
+				if (!found) { recordMissing(dependency); continue; }
+				if (resolved.emplace(PathKey(dependency)).second)
+					dependencies.resolvedDependencies.push_back(dependency);
+				const auto destination = self(self, dependency);
+				if (destination != missing)
+					snapshot.m_Files[index].includes.push_back({include.begin, include.length, destination});
+			}
+			return index;
+		};
+
+		for (const auto& source : request.stages)
+		{
+			const auto index = capture(capture, source.sourcePath);
+			if (index != missing)
+				snapshot.m_Stages.push_back({source.stage.empty() ? LowerExtension(source.sourcePath) :
+					source.stage, source.entryPoint, index});
+		}
+		return snapshot;
 	}
 
-	VansShaderCompileResult VansShaderCompiler::Compile(const VansShaderCompileRequest& request) const
+	VansShaderDependencyScanResult VansShaderCompiler::ScanDependencies(const VansShaderCompileRequest& request) const
+	{
+		return std::move(CaptureSources(request).m_Dependencies);
+	}
+
+	VansShaderSourceSnapshot VansShaderCompiler::CaptureInputs(const VansShaderCompileRequest& request) const
+	{
+		auto snapshot = CaptureSources(request);
+		if (snapshot.m_ProgramId.empty() || snapshot.m_Stages.empty() ||
+			snapshot.m_Stages.size() != request.stages.size() ||
+			!snapshot.m_Dependencies.unresolvedDependencies.empty() ||
+			!snapshot.m_Dependencies.diagnostics.empty())
+		{
+			if (snapshot.m_Dependencies.diagnostics.empty())
+				snapshot.m_Dependencies.diagnostics.emplace_back("Shader source/dependency set is incomplete");
+			return snapshot;
+		}
+		std::unordered_set<std::string> stageNames;
+		for (const auto& stage : snapshot.m_Stages)
+		{
+			if (!IsSupportedStage(stage.name) || !stageNames.insert(stage.name).second ||
+				stage.entryPoint.empty() ||
+				!std::all_of(stage.entryPoint.begin(), stage.entryPoint.end(),
+					[](unsigned char c) { return std::isalnum(c) || c == '_'; }))
+			{
+				snapshot.m_Dependencies.diagnostics.push_back("Invalid or duplicate stage/entry point in '" +
+					snapshot.m_Files[stage.fileIndex].path.u8string() + "'");
+				return snapshot;
+			}
+		}
+		std::string error;
+		snapshot.m_Executable = BindCompiler(error);
+		if (!snapshot.m_Executable)
+		{
+			snapshot.m_Dependencies.diagnostics.push_back(std::move(error));
+			return snapshot;
+		}
+		const auto options = std::wstring(SpirvArgument) + L" " + std::wstring(TargetArguments);
+		snapshot.m_CompilerFingerprint = snapshot.m_Executable->fingerprint + "|" +
+			std::string(options.begin(), options.end());
+		std::uint64_t hash = VANS_FNV1A64_OFFSET_BASIS;
+		HashField(hash, snapshot.m_CompilerFingerprint);
+		for (const auto& stage : snapshot.m_Stages)
+		{
+			HashField(hash, stage.name);
+			HashField(hash, stage.entryPoint);
+			hash = ContinueUint64LittleEndianFnv1a64(hash, stage.fileIndex);
+		}
+		hash = ContinueUint64LittleEndianFnv1a64(hash, snapshot.m_Stages.size());
+		for (const auto& file : snapshot.m_Files)
+		{
+			HashField(hash, file.path.generic_u8string());
+			HashField(hash, file.bytes);
+			hash = ContinueUint64LittleEndianFnv1a64(hash, file.includes.size());
+			for (const auto& include : file.includes)
+			{
+				hash = ContinueUint64LittleEndianFnv1a64(hash, include.begin);
+				hash = ContinueUint64LittleEndianFnv1a64(hash, include.length);
+				hash = ContinueUint64LittleEndianFnv1a64(hash, include.fileIndex);
+			}
+		}
+		std::ostringstream key;
+		key << std::hex << std::setw(16) << std::setfill('0') << hash;
+		snapshot.m_Fingerprint = key.str();
+		return snapshot;
+	}
+
+	VansShaderCompileResult VansShaderCompiler::Compile(const VansShaderSourceSnapshot& snapshot) const
 	{
 		VansShaderCompileResult result;
-		result.programId = request.programId;
-		result.sourceRevision = request.sourceRevision;
-		result.dependencies = ScanDependencies(request);
-
-		if (request.programId.empty() || request.stages.empty())
+		result.programId = snapshot.m_ProgramId;
+		result.sourceRevision = snapshot.m_SourceRevision;
+		result.dependencies = snapshot.m_Dependencies;
+		if (snapshot.m_Fingerprint.empty() || !snapshot.m_Executable)
 		{
-			result.diagnostics.emplace_back("Shader compile request has no program id or stages");
+			result.diagnostics = result.dependencies.diagnostics;
 			return result;
 		}
-
-		std::filesystem::path temporaryRoot = request.artifactRoot;
-		if (temporaryRoot.empty())
-			temporaryRoot = std::filesystem::temp_directory_path() / "ForestEngine" / "ShaderHotReload";
-		temporaryRoot /= ".tmp";
-		temporaryRoot /= SanitizeName(request.programId) + "_" +
-			std::to_string(request.sourceRevision) + "_" +
-			std::to_string(g_TemporaryDirectorySequence.fetch_add(1, std::memory_order_relaxed));
 
 		std::error_code ec;
-		std::filesystem::create_directories(temporaryRoot, ec);
+		const auto root = snapshot.m_ArtifactRoot.empty()
+			? std::filesystem::temp_directory_path(ec) / "ForestEngine" / "ShaderHotReload"
+			: snapshot.m_ArtifactRoot;
 		if (ec)
 		{
-			result.diagnostics.emplace_back("Cannot create shader temporary directory: " + temporaryRoot.string());
+			result.diagnostics.emplace_back("Cannot resolve the shader temporary root: " + ec.message());
 			return result;
 		}
-
-		for (std::size_t index = 0; index < request.stages.size(); ++index)
+		const VansShaderScratchDirectory temporary(root / ".tmp", ec);
+		if (ec)
 		{
-			const auto& stage = request.stages[index];
-			const std::string stageName = stage.stage.empty() ? LowerExtension(stage.sourcePath) : stage.stage;
-			if (!IsSupportedStage(stageName))
+			result.diagnostics.emplace_back("Cannot create shader temporary directory: " + ec.message());
+			return result;
+		}
+		const auto& directory = temporary.Path();
+		for (std::size_t index = 0; index < snapshot.m_Files.size(); ++index)
+		{
+			const auto& file = snapshot.m_Files[index];
+			auto bytes = file.bytes;
+			for (auto include = file.includes.rbegin(); include != file.includes.rend(); ++include)
+				bytes.replace(include->begin, include->length, "\"" + SnapshotFileName(include->fileIndex) + "\"");
+			std::string error;
+			if (!VansFileStorage::WriteAtomicBytes(directory / SnapshotFileName(index), bytes, error))
 			{
-				result.diagnostics.emplace_back("Unsupported shader stage '" + stageName + "': " + stage.sourcePath.string());
-				break;
+				result.diagnostics.push_back("Cannot materialize shader source '" + file.path.u8string() + "': " + error);
+				return result;
 			}
-
-			const std::filesystem::path outputPath = temporaryRoot / (std::to_string(index) + ".spv");
-			const std::filesystem::path logPath = temporaryRoot / (std::to_string(index) + ".log");
-			std::wstring command = L"glslangValidator " + std::wstring(SpirvArgument) +
-				L" " + QuoteArgument(stage.sourcePath) + L" -o " + QuoteArgument(outputPath) +
-				L" " + std::wstring(TargetArguments);
-			for (const auto& includeRoot : request.includeRoots)
-				command += L" -I" + QuoteArgument(includeRoot);
-
-			DWORD exitCode = ERROR_GEN_FAILURE;
-			std::string processDiagnostic;
-			if (!RunCompilerProcess(command, logPath, exitCode, processDiagnostic))
-			{
-				std::ostringstream message;
-				message << "Shader compile failed for " << stage.sourcePath.string()
-					<< " (exit=" << exitCode << ")";
-				if (!processDiagnostic.empty())
-					message << "\n" << processDiagnostic;
-				result.diagnostics.push_back(message.str());
-				break;
-			}
-
-			VansCompiledShaderStage compiled;
-			compiled.stage = stageName;
-			compiled.entryPoint = stage.entryPoint;
-			std::string readError;
-			if (!ReadSpirv(outputPath, compiled.spirv, readError))
-			{
-				result.diagnostics.push_back(std::move(readError));
-				break;
-			}
-			result.stages.emplace_back(std::move(compiled));
 		}
 
-		result.success = result.stages.size() == request.stages.size();
-		std::filesystem::remove_all(temporaryRoot, ec);
+		for (std::size_t index = 0; index < snapshot.m_Stages.size(); ++index)
+		{
+			const auto& stage = snapshot.m_Stages[index];
+			const auto& originalPath = snapshot.m_Files[stage.fileIndex].path;
+
+			const auto outputPath = directory / (std::to_string(index) + ".spv");
+			const auto logPath = directory / (std::to_string(index) + ".log");
+			std::wstring command = QuoteArgument(snapshot.m_Executable->path) + L" " +
+				std::wstring(SpirvArgument) + L" " + std::wstring(TargetArguments) +
+				L" -S " + std::wstring(stage.name.begin(), stage.name.end()) + L" -o " +
+				QuoteArgument(outputPath) + L" " + QuoteArgument(directory / SnapshotFileName(stage.fileIndex));
+			if (stage.entryPoint != "main")
+			{
+				const std::wstring entry(stage.entryPoint.begin(), stage.entryPoint.end());
+				command += L" --source-entrypoint " + entry + L" -e " + entry;
+			}
+
+			DWORD exitCode = ERROR_GEN_FAILURE;
+			std::string diagnostic;
+			if (!RunCompilerProcess(snapshot.m_Executable->path, directory, command, logPath, exitCode, diagnostic))
+			{
+				result.diagnostics.push_back("Shader compile failed for " + originalPath.u8string() +
+					" (exit=" + std::to_string(exitCode) + ")\n" + diagnostic);
+				break;
+			}
+			VansCompiledShaderStage compiled;
+			compiled.stage = stage.name;
+			compiled.entryPoint = stage.entryPoint;
+			if (!ReadSpirv(outputPath, compiled.spirv, diagnostic))
+			{
+				result.diagnostics.push_back(std::move(diagnostic));
+				break;
+			}
+			result.stages.push_back(std::move(compiled));
+		}
+		result.success = result.stages.size() == snapshot.m_Stages.size();
 		return result;
 	}
 }

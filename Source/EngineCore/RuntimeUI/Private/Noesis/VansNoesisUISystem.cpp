@@ -8,6 +8,7 @@
 #include "../../../AssetCore/VansBuiltInAssetCatalog.h"
 #include "../../../ProjectSystem/VansProjectManager.h"
 #include "../../../Util/VansLog.h"
+#include "../../../Util/VansProfiler.h"
 #include "../../../RuntimeCore/VansThreadContract.h"
 
 #include <NsCore/Log.h>
@@ -207,7 +208,8 @@ void VansNoesisUISystem::ShutdownRendering()
     {
         std::lock_guard<std::mutex> lock(m_DocumentsMutex);
         documents.reserve(m_Documents.size() + m_RetiredDocuments.size());
-        documents.insert(documents.end(), m_Documents.begin(), m_Documents.end());
+        for (const auto& entry : m_Documents)
+            documents.push_back(entry.document);
         documents.insert(
             documents.end(), m_RetiredDocuments.begin(), m_RetiredDocuments.end());
     }
@@ -225,6 +227,7 @@ void VansNoesisUISystem::ShutdownRendering()
 
 void VansNoesisUISystem::Update(float deltaTime)
 {
+    VANS_PROFILE_SCOPE("RuntimeUI::Update", Vans::ProfileCategory::RuntimeUI);
     VANS_ASSERT_MAIN_THREAD();
     if (!m_Initialized)
     {
@@ -239,19 +242,20 @@ void VansNoesisUISystem::Update(float deltaTime)
         m_InputAdapter->Update();
     }
 
-    for (auto& doc : m_Documents)
+    for (const auto& entry : m_Documents)
     {
-        if (doc && doc->IsVisible())
+        if (entry.usage == VansUIDocumentUsage::Scene && entry.document->IsVisible())
         {
-            doc->Update(m_TotalTimeSeconds);
+            entry.document->Update(m_TotalTimeSeconds);
         }
     }
 }
 
 void VansNoesisUISystem::RenderOffscreenPass(VkCommandBuffer cmd)
 {
+    VANS_PROFILE_SCOPE("RuntimeUI::RenderOffscreen", Vans::ProfileCategory::RuntimeUI);
     VANS_ASSERT_RENDER_THREAD();
-    m_RenderFrameDocuments = SnapshotActiveDocuments();
+    m_RenderFrameDocuments = SnapshotSceneDocuments();
     if (!m_Initialized || m_RenderFrameDocuments.empty())
     {
         return;
@@ -277,6 +281,7 @@ void VansNoesisUISystem::RenderOffscreenPass(VkCommandBuffer cmd)
 
 void VansNoesisUISystem::RenderDocumentsPass(VkRenderPass renderPass, uint32_t sampleCount)
 {
+    VANS_PROFILE_SCOPE("RuntimeUI::RenderDocuments", Vans::ProfileCategory::RuntimeUI);
     VANS_ASSERT_RENDER_THREAD();
     if (!m_Initialized || m_RenderFrameDocuments.empty())
     {
@@ -295,6 +300,14 @@ void VansNoesisUISystem::RenderDocumentsPass(VkRenderPass renderPass, uint32_t s
         }
     }
     m_RenderFrameDocuments.clear();
+}
+
+void VansNoesisUISystem::ShutdownDocumentPreviewRenderer(
+    const std::shared_ptr<VansUIDocument>& document)
+{
+    VANS_ASSERT_RENDER_THREAD();
+    if (const auto noesisDocument = std::dynamic_pointer_cast<VansNoesisDocument>(document))
+        noesisDocument->ShutdownRenderer();
 }
 
 bool VansNoesisUISystem::PrepareDocumentPreview(
@@ -353,7 +366,7 @@ void VansNoesisUISystem::SetScreenSize(uint32_t width, uint32_t height)
             static_cast<float>(m_ScreenHeight));
     }
 
-    for (const auto& doc : SnapshotActiveDocuments())
+    for (const auto& doc : SnapshotSceneDocuments())
     {
         if (doc)
         {
@@ -362,7 +375,8 @@ void VansNoesisUISystem::SetScreenSize(uint32_t width, uint32_t height)
     }
 }
 
-std::shared_ptr<VansNoesisDocument> VansNoesisUISystem::LoadDocument(const std::string& xamlUri)
+std::shared_ptr<VansNoesisDocument> VansNoesisUISystem::LoadDocument(
+    const std::string& xamlUri, VansUIDocumentUsage usage)
 {
     VANS_ASSERT_MAIN_THREAD();
     assert(m_Initialized && "VansNoesisUISystem: 调用 LoadDocument 前必须先 Initialize");
@@ -388,16 +402,16 @@ std::shared_ptr<VansNoesisDocument> VansNoesisUISystem::LoadDocument(const std::
     // consumes the document.
     view->SetSize(m_ScreenWidth, m_ScreenHeight);
 
-    // Construct the document (which registers the view with the input adapter)
+    // Only scene documents receive the runtime input stream.
     auto doc = std::make_shared<VansNoesisDocument>(
         std::move(view),
         std::move(content),
         xamlUri,
-        m_InputAdapter.get());
+        usage == VansUIDocumentUsage::Scene ? m_InputAdapter.get() : nullptr);
 
     {
         std::lock_guard<std::mutex> lock(m_DocumentsMutex);
-        m_Documents.push_back(doc);
+        m_Documents.push_back({doc, usage});
     }
     return doc;
 }
@@ -406,21 +420,30 @@ void VansNoesisUISystem::UnloadDocument(const std::shared_ptr<VansNoesisDocument
 {
     VANS_ASSERT_MAIN_THREAD();
     std::lock_guard<std::mutex> lock(m_DocumentsMutex);
-    auto it = std::find(m_Documents.begin(), m_Documents.end(), doc);
+    const auto it = std::find_if(m_Documents.begin(), m_Documents.end(),
+        [&doc](const DocumentEntry& entry) { return entry.document == doc; });
     if (it != m_Documents.end())
     {
-        // Keep the View alive until RT has called IRenderer::Shutdown. This
-        // protects an N-1 render snapshot while Main unloads frame N.
-        m_RetiredDocuments.push_back(*it);
+        // Scene documents may still be in the current render snapshot. Offscreen
+        // requests are synchronous; their renderer is shut down before unload.
+        if (it->usage == VansUIDocumentUsage::Scene || doc->IsRendererInitialized())
+            m_RetiredDocuments.push_back(doc);
         m_Documents.erase(it);
     }
 }
 
 std::vector<std::shared_ptr<VansNoesisDocument>>
-VansNoesisUISystem::SnapshotActiveDocuments() const
+VansNoesisUISystem::SnapshotSceneDocuments() const
 {
     std::lock_guard<std::mutex> lock(m_DocumentsMutex);
-    return m_Documents;
+    std::vector<std::shared_ptr<VansNoesisDocument>> documents;
+    documents.reserve(m_Documents.size());
+    for (const auto& entry : m_Documents)
+    {
+        if (entry.usage == VansUIDocumentUsage::Scene)
+            documents.push_back(entry.document);
+    }
+    return documents;
 }
 
 bool VansNoesisUISystem::WantsMouse() const

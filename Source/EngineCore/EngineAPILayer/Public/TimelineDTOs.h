@@ -7,6 +7,20 @@
 
 namespace Vans::EditorAPI
 {
+	struct TimelinePayloadFieldInfo
+	{
+		std::string name;
+		std::string type;
+		bool required = false;
+	};
+
+	struct TimelinePayloadSchemaInfo
+	{
+		std::uint64_t typeId = 0;
+		std::string stableName;
+		std::vector<TimelinePayloadFieldInfo> fields;
+	};
+
 	enum class TimelinePreviewState { Detached, Stopped, Playing, Paused, Completed, Error };
 
 	struct TimelinePreviewStartRequest
@@ -25,6 +39,8 @@ namespace Vans::EditorAPI
 		double playRate = 1.0;
 		int direction = 1;
 		bool loopPlaybackRange = false;
+		bool safeEvents = false;
+		bool includeSubTimelines = true;
 	};
 
 	struct TimelinePreviewResult

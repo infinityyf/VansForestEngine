@@ -31,6 +31,7 @@ public:
 	bool Register(VansTimelinePayloadSchema schema, std::string& error);
 	bool Seal(bool allowEmpty, std::string& error);
 	const VansTimelinePayloadSchema* Resolve(VansTimelinePayloadTypeId typeId) const;
+	const std::vector<VansTimelinePayloadSchema>& Schemas() const { return m_Schemas; }
 	bool Validate(VansTimelinePayloadTypeId typeId, const VansSerializedValue& payload,
 		std::string& error) const;
 	bool IsSealed() const { return m_Sealed; }

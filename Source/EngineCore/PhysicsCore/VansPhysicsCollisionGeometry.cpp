@@ -273,14 +273,43 @@ bool VansPhysicsCollisionGeometry::Capture(const VansPhysicsNode& node,float tol
 	VansPhysicsCollisionGeometrySnapshot& output,std::string& error)
 try
 {
-	if(!Positive(tolerance)) { error="Collision capture requires a positive finite tolerance"; return false; }
-	std::lock_guard<std::mutex> lock(VansPhysicsSystem::GetInstance().GetSimulationMutex());
-	if(!node.m_Actor || !node.m_Shape) { error="Included Physics node has no actual collision shape"; return false; }
+    if (!Positive(tolerance))
+    {
+        error = "Collision capture requires a positive finite tolerance";
+        return false;
+    }
+    const auto canReuse = [&](std::uint64_t revision)
+    {
+        return revision && output.staticRevision == revision && output.toleranceMeters == tolerance && output.geometry;
+    };
+    if (canReuse(node.m_StaticCollisionRevision.load(std::memory_order_acquire)))
+    {
+        error.clear();
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(VansPhysicsSystem::GetInstance().GetSimulationMutex());
+    const auto revision = node.m_StaticCollisionRevision.load(std::memory_order_relaxed);
+    if (canReuse(revision))
+    {
+        error.clear();
+        return true;
+    }
+    if (!node.m_Actor || !node.m_Shape)
+    {
+        error = "Included Physics node has no actual collision shape";
+        return false;
+    }
 	const physx::PxGeometryHolder native(node.m_Shape->getGeometry());
 	const auto pose=node.m_Actor->getGlobalPose()*node.m_Shape->getLocalPose();
 	if(!pose.isValid()) { error="Actual Physics collision pose is invalid"; return false; }
 	const auto signature=ShapeSignature(native,pose,tolerance);
-	if(output.geometry && output.signature==signature) { error.clear(); return true; }
+    if (output.geometry && output.signature == signature)
+    {
+        output.staticRevision = revision;
+        output.toleranceMeters = tolerance;
+        error.clear();
+        return true;
+    }
 	auto geometry=std::make_shared<Vans::VansTriangleMeshData>();
 	if(!ExportNative(native,pose,tolerance,maximumBytes,*geometry,error)) return false;
     glm::vec3 minimum((std::numeric_limits<float>::max)()),maximum=-minimum;
@@ -289,7 +318,9 @@ try
         const glm::vec3 p(geometry->positions[i*3],geometry->positions[i*3+1],geometry->positions[i*3+2]);
         minimum=glm::min(minimum,p); maximum=glm::max(maximum,p);
     }
-	output={signature,std::move(geometry),minimum,maximum}; error.clear(); return true;
+    output = {signature, std::move(geometry), minimum, maximum, revision, tolerance};
+    error.clear();
+    return true;
 }
 catch(const std::bad_alloc&) { error="Actual Physics CPU snapshot allocation failed"; return false; }
 }

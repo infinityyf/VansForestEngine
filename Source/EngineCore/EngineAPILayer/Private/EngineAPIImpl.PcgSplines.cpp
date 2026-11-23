@@ -52,6 +52,7 @@ PcgSplineItem ToPublic(const VansPcgSpline& source)
     result.kind=static_cast<PcgSplineKind>(source.kind);result.enabled=source.enabled;result.locked=source.locked;
     result.roadDecalMaterialGuid=source.roadDecalMaterial.IsValid()?source.roadDecalMaterial.ToString():"";
     result.roadRenderMode=static_cast<PcgRoadRenderMode>(source.roadRenderMode);result.projectedDepth=source.projectedDepth;
+    result.junctionFusionEnabled=source.junctionFusionEnabled;
     result.excludeVegetation=source.excludeVegetation;result.vegetationFade=source.vegetationFade;
     result.priority=source.priority;result.shoulder=source.shoulder;result.blendWidth=source.blendWidth;
     result.decalSortPriority=source.decalSortPriority;
@@ -115,6 +116,7 @@ bool FromPublic(const PcgSplineItem& source,VansPcgSpline& result,std::string& e
     result.excludeVegetation=source.excludeVegetation;result.vegetationFade=source.vegetationFade;
     result.shoulder=source.shoulder;result.blendWidth=source.blendWidth;result.surfaceOffset=source.surfaceOffset;
     result.roadRenderMode=static_cast<VansPcgRoadRenderMode>(source.roadRenderMode);result.projectedDepth=source.projectedDepth;
+    result.junctionFusionEnabled=source.junctionFusionEnabled;
     result.waterSurfaceDrop=source.waterSurfaceDrop;
     result.waterBlendWidthMeters=source.waterBlendWidthMeters;
     result.waterBlendStartMeters=source.waterBlendStartMeters;result.waterBlendEndMeters=source.waterBlendEndMeters;

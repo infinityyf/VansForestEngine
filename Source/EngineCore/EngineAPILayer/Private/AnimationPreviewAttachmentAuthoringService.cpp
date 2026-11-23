@@ -424,28 +424,34 @@ namespace Vans::EditorAPI
 		return result;
 	}
 
-	bool AnimationPreviewAttachmentAuthoringService::AdoptLocalTransforms(
+	std::function<void()> AnimationPreviewAttachmentAuthoringService::PrepareSavedTransforms(
 		AnimationPreviewWriteToken writeToken,
 		std::uint64_t expectedRevision,
-		VansGraphics::VansScene& scene,
+		const VansGraphics::VansScene& scene,
 		const std::vector<std::string>& entities)
 	{
 		auto found = m_Impl->sessions.find(writeToken.sessionId);
 		if (found == m_Impl->sessions.end() || !Matches(writeToken, found->second)
 			|| found->second.revision != expectedRevision)
-			return false;
+			return {};
+		auto& state = found->second;
+		std::vector<std::pair<std::string, VansLocalTransform>> transforms;
+		transforms.reserve(entities.size());
 		for (const auto& entity : entities)
 		{
-			auto original = found->second.originals.find(entity);
-			if (original != found->second.originals.end())
-			{
-				VansLocalTransform local;
-				if (!scene.TryGetEntityLocalTransformByGuid(entity, local)) return false;
-				original->second.local = local;
-			}
-			found->second.dirtyEntities.erase(entity);
+			VansLocalTransform local;
+			if (!state.originals.count(entity) || !scene.TryGetEntityLocalTransformByGuid(entity, local))
+				return {};
+			transforms.emplace_back(entity, local);
 		}
-		return true;
+		return [&state, transforms = std::move(transforms)]()
+		{
+			for (const auto& [entity, local] : transforms)
+			{
+				state.originals.at(entity).local = local;
+				state.dirtyEntities.erase(entity);
+			}
+		};
 	}
 
 	bool AnimationPreviewAttachmentAuthoringService::EndSession(

@@ -298,7 +298,7 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
     }
     if (const auto* buffers = Field(root, "buffers"))
     {
-        if (buffers->kind != Value::Kind::Array || buffers->arrayItems.size() > 16)
+        if (buffers->kind != Value::Kind::Array || buffers->arrayItems.size() > VansProjectRenderPassBufferLimit)
             return Fail(error, "renderPass.buffers", "expected at most 16 buffers");
         std::unordered_set<std::uint32_t> bindings;
         std::unordered_set<std::string> bufferNames;
@@ -316,7 +316,7 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
                 return Fail(error, "renderPass.buffers", "input buffers require perFrame/frameLocal");
             std::int64_t binding = 1, stride = 0, count = 0;
             if (buffer.role == "instanceInput" && buffer.layout == "projectDrawInstance") stride = 96;
-            if (!Integer(value, "binding", binding, 1, 31, "renderPass.buffers", error, false) ||
+            if (!Integer(value, "binding", binding, 1, VansProjectRenderPassDescriptorBindingLimit, "renderPass.buffers", error, false) ||
                 !Integer(value, "stride", stride, 16, 65536, "renderPass.buffers", error, stride == 0) ||
                 !Integer(value, "maxElements", count, 1, 1048576, "renderPass.buffers", error)) return false;
             if (stride % 16 != 0 || (buffer.role != "instanceInput" && buffer.role != "uniformInput" && buffer.role != "storageInput"))
@@ -346,7 +346,7 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
             std::int64_t binding = 0;
             if (!Object(value, {"name", "asset", "binding"}, "renderPass.textures", error) ||
                 !Text(value, "name", texture.name, "renderPass.textures", error) ||
-                !Integer(value, "binding", binding, 1, 31, "renderPass.textures", error)) return false;
+                !Integer(value, "binding", binding, 1, VansProjectRenderPassDescriptorBindingLimit, "renderPass.textures", error)) return false;
             const auto* reference = Field(value, "asset");
             if (!reference || !TryReadAssetGuidReference(*reference, texture.asset) || !texture.asset.IsValid())
                 return Fail(error, "renderPass.textures.asset", "expected texture GUID reference");

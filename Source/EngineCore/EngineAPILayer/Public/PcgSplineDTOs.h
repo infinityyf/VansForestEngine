@@ -29,6 +29,7 @@ struct PcgSplineItem
     std::string roadDecalMaterialGuid;
     PcgSplineKind kind=PcgSplineKind::Road;
     PcgRoadRenderMode roadRenderMode=PcgRoadRenderMode::Mesh;
+    bool junctionFusionEnabled=false;
     bool enabled=true,locked=false,excludeVegetation=false;
     float vegetationFade=2;
     float waterSurfaceDrop=.15f;

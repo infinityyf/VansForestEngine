@@ -5,6 +5,54 @@
 #include <unordered_map>
 #include <algorithm>
 #include <numeric>
+#include <array>
+
+namespace
+{
+	bool ValidateSampledDescriptorCapacity(VkPhysicalDevice physicalDevice,
+		const std::vector<VkDescriptorSetLayoutBinding>& bindings, VkDescriptorSetLayoutCreateFlags flags)
+	{
+		VkPhysicalDeviceDescriptorIndexingProperties indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+		VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+		properties.pNext = &indexing;
+		VansGraphics::vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
+		const bool updateAfterBind = (flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0;
+		const auto& limits = properties.properties.limits;
+		const uint64_t samplerSetLimit = updateAfterBind ? indexing.maxDescriptorSetUpdateAfterBindSamplers : limits.maxDescriptorSetSamplers;
+		const uint64_t imageSetLimit = updateAfterBind ? indexing.maxDescriptorSetUpdateAfterBindSampledImages : limits.maxDescriptorSetSampledImages;
+		const uint64_t samplerStageLimit = updateAfterBind ? indexing.maxPerStageDescriptorUpdateAfterBindSamplers : limits.maxPerStageDescriptorSamplers;
+		const uint64_t imageStageLimit = updateAfterBind ? indexing.maxPerStageDescriptorUpdateAfterBindSampledImages : limits.maxPerStageDescriptorSampledImages;
+		uint64_t samplers = 0, images = 0;
+		std::array<uint64_t, 32> stageSamplers{}, stageImages{};
+		for (const auto& binding : bindings)
+		{
+			const bool sampler = binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+				binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			const bool image = binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+				binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+				binding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+			samplers += sampler ? binding.descriptorCount : 0u;
+			images += image ? binding.descriptorCount : 0u;
+			for (uint32_t bit = 0; bit < 32; ++bit)
+				if (binding.stageFlags & (VkShaderStageFlags(1u) << bit))
+				{
+					stageSamplers[bit] += sampler ? binding.descriptorCount : 0u;
+					stageImages[bit] += image ? binding.descriptorCount : 0u;
+				}
+		}
+		// 全局 Cookie 与 bindless 等 binding 一并计数，不单独检查扩大的 Cookie 数字。
+		if (samplers > samplerSetLimit || images > imageSetLimit ||
+			*std::max_element(stageSamplers.begin(), stageSamplers.end()) > samplerStageLimit ||
+			*std::max_element(stageImages.begin(), stageImages.end()) > imageStageLimit)
+		{
+			VANS_LOG_ERROR("[Descriptors] Sampled descriptor capacity exceeded: samplers=" << samplers
+				<< "/" << samplerSetLimit << " images=" << images << "/" << imageSetLimit
+				<< " updateAfterBind=" << updateAfterBind);
+			return false;
+		}
+		return true;
+	}
+}
 
 VansGraphics::VansVKDescriptorManager* VansGraphics::VansVKDescriptorManager::instance = nullptr;
 
@@ -250,6 +298,7 @@ bool VansGraphics::VansVKDescriptorManager::CreateDesciptorSetLayoutWithFlags(
 			return true;
 		}
 	}
+	if (!ValidateSampledDescriptorCapacity(m_PhysicalDevice, bindings, layoutFlags)) return false;
 	// flags 与各 binding 成对参与完整结构比较，不把不同 bindless 语义合并。
 	VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{};
 	flagsInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;

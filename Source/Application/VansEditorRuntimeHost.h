@@ -2,6 +2,7 @@
 
 #include "../EngineCore/RuntimeCore/VansRuntimeLifecycle.h"
 #include "../EngineCore/RuntimeCore/VansRuntimeServices.h"
+#include "../EngineCore/RuntimeCore/VansRuntimeWindow.h"
 #include "../EngineCore/EditorCore/IVansEditorAPIHost.h"
 #include "../EngineCore/AuthoringCore/IVansAuthoringSaveHost.h"
 #include "../EngineCore/AuthoringCore/IVansSceneAuthoringHost.h"
@@ -67,7 +68,8 @@ class VansEditorRuntimeHost final :
 
 	Vans::VansRuntimeLifecycleState m_State = Vans::VansRuntimeLifecycleState::Stopped;
 	Vans::VansRuntimeServices m_Services;
-	bool m_WindowCreated = false;
+	Vans::VansRuntimeWindow m_Window;
+	bool m_EditorShellInitialized = false;
 	bool m_ShadersRegistered = false;
 	bool m_UiInitializationAttempted = false;
 	bool m_EditorAPIAttached = false;

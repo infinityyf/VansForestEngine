@@ -91,7 +91,6 @@ struct VansTimelineTrackExtensionDescriptor
 	std::string displayName;
 	std::string category;
 	std::string sectionAssetKind;
-	bool editorVisible = true;
 };
 
 void VansValidateTimelineExtensionSchema(

@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0) uniform sampler2D video;
+layout(set=0,binding=1) uniform sampler2DArray emitters;
+layout(std430,set=0,binding=2) buffer Results { vec4 values[]; } result;
+layout(push_constant) uniform Params { uint outputOffset; uint firstLayer; uint secondLayer; uint mipCount; } p;
+void main()
+{
+    uint index=gl_GlobalInvocationID.x;
+    if(index>=4u+8u*p.mipCount)return;
+    if(index<4u)
+    {
+        ivec2 size=textureSize(video,0);
+        ivec2 pixel=ivec2((index&1u)!=0u?size.x-1:0,(index&2u)!=0u?size.y-1:0);
+        result.values[p.outputOffset+index]=texelFetch(video,pixel,0);
+    }
+    else
+    {
+        uint sampleIndex=index-4u,corner=sampleIndex%4u,mip=(sampleIndex/4u)%p.mipCount;
+        uint layer=sampleIndex/(4u*p.mipCount)==0u?p.firstLayer:p.secondLayer;
+        ivec2 size=textureSize(emitters,int(mip)).xy;
+        ivec2 pixel=ivec2((corner&1u)!=0u?size.x-1:0,(corner&2u)!=0u?size.y-1:0);
+        result.values[p.outputOffset+index]=texelFetch(emitters,ivec3(pixel,int(layer)),int(mip));
+    }
+}

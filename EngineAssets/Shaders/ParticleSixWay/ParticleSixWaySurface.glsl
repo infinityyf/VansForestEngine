@@ -171,10 +171,10 @@ vec3 EvalSixWayLighting(SixWaySample sixWay)
         mainShadow * pushConst.sixWayParams0.x;
 
     TileLightHeader tile = GetFragTileLightHeader();
-    for (uint slot = 0u; slot < tile.pointCount; ++slot)
-        AccumulatePointLight(tileLightIndices[tile.pointOffset + slot], sixWay, result);
-    for (uint slot = 0u; slot < tile.spotCount; ++slot)
-        AccumulateSpotLight(tileLightIndices[tile.spotOffset + slot], sixWay, result);
+    for (TileLightIterator slot = GetTilePointLights(tile); AdvanceTileLight(slot);)
+        AccumulatePointLight(slot.lightIndex, sixWay, result);
+    for (TileLightIterator slot = GetTileSpotLights(tile); AdvanceTileLight(slot);)
+        AccumulateSpotLight(slot.lightIndex, sixWay, result);
 
     result += EvalEnvironmentGI(sixWay);
     return result;

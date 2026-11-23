@@ -216,7 +216,7 @@ Json SectionJson(const VansTimelineSection& section)
 	Json result{
 		{ "id", section.id }, { "name", section.name }, { "startTick", section.startTick },
 		{ "durationTicks", section.durationTicks }, { "sourceInTick", section.sourceInTick },
-		{ "sourceOutTick", section.sourceOutTick }, { "playRate", section.playRate },
+		{ "sourceOutTick", section.sourceOutTick }, { "sourceOffsetTicks", section.sourceOffsetTicks }, { "playRate", section.playRate },
 		{ "reverse", section.reverse }, { "loopMode", EnumToName(section.loopMode, LoopModes, "None") },
 		{ "loopCount", section.loopCount }, { "preRollTicks", section.preRollTicks },
 		{ "postRollTicks", section.postRollTicks }, { "easeInTicks", section.easeInTicks },
@@ -242,6 +242,7 @@ bool ReadSection(const Json& source, VansTimelineSection& section)
 	section.durationTicks = source.value("durationTicks", VansTimelineTick{ 1 });
 	section.sourceInTick = source.value("sourceInTick", VansTimelineTick{});
 	section.sourceOutTick = source.value("sourceOutTick", VansTimelineTick{ -1 });
+	section.sourceOffsetTicks = source.value("sourceOffsetTicks", 0.0);
 	section.playRate = source.value("playRate", 1.0); section.reverse = source.value("reverse", false);
 	if (!ParseEnum(source.value("loopMode", "None"), LoopModes, section.loopMode) ||
 		!ParseEnum(source.value("preExtrapolation", "None"), Extrapolations, section.preExtrapolation) ||

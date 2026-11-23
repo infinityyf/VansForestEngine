@@ -6,10 +6,11 @@
 #include <cstdint>
 #include <string>
 
-namespace Vans::EditorAPI { class IRenderEditorAPI; struct RenderTexturePreviewViewSpec; }
+namespace Vans::EditorAPI { class IRenderEditorAPI; }
 
 namespace VansGraphics
 {
+    struct VansRenderTexturePreviewViewSpec;
     class VansTerrainWindow : public VansBaseWindowComponent
     {
     private:
@@ -25,7 +26,7 @@ namespace VansGraphics
 			const Vans::EditorAPI::TerrainRvtDiagnosticsSnapshot& diagnostics);
 		void DrawRvtFeedback(Vans::EditorAPI::IRenderEditorAPI& renderAPI, unsigned mipCount);
 		void DrawRvtBaseGallery(Vans::EditorAPI::IRenderEditorAPI& renderAPI, const char* key,
-			const Vans::EditorAPI::RenderTexturePreviewViewSpec& view, unsigned capacity);
+			const VansRenderTexturePreviewViewSpec& view, unsigned capacity);
 		void ReleaseRvtPreview(Vans::EditorAPI::IRenderEditorAPI& renderAPI);
 		void ReleaseRvtPhysicalPreview(Vans::EditorAPI::IRenderEditorAPI& renderAPI);
 		void ReleaseRvtBaseGallery(Vans::EditorAPI::IRenderEditorAPI& renderAPI);

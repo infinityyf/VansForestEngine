@@ -13,30 +13,37 @@ bool VansRegisterCombatGameplayAssetSchemas(VansGameplayAssetSchemaRegistry& reg
     schema.assetKind = "DamageProfile";
     if (const VansAssetTypeDescriptor* assetType = VansAssetDatabase::Describe(schema.assetType))
         schema.extension = assetType->canonicalExtension;
-    const auto field = [](std::string path, K kind, V value)
+    const auto field = [](std::string path, const char* caption, K kind, V value)
     {
         VansGameplayPropertySchema f;
         f.fieldId = VansMakeStableId<VansActionFieldIdTag>(path);
-        f.path = path; f.displayName = path.substr(1); f.group = "Damage";
-        f.kind = kind; f.defaultValue = std::move(value); f.required = true;
+        f.path = std::move(path);
+        f.displayName = caption;
+        f.group = "Damage";
+        f.kind = kind;
+        f.defaultValue = std::move(value);
+        f.required = true;
         return f;
     };
     schema.fields = {
-        field("/assetKind", K::String, V::String("DamageProfile")),
-        field("/damageId", K::String, V::String("")),
-        field("/displayName", K::String, V::String("Damage")),
-        field("/healthAttribute", K::String, V::String("Health")),
-        field("/baseDamage", K::Float, V::Float(0)),
-        field("/rangeModifier", K::Float, V::Float(1)),
-        field("/rangeStepMeters", K::Float, V::Float(1)),
-        field("/deathImpulse", K::Float, V::Float(0)),
-        field("/regions", K::Array, V::Array({}))
+        field("/assetKind", "Asset Kind", K::String, V::String("DamageProfile")),
+        field("/damageId", "Stable Id", K::String, V::String("")),
+        field("/displayName", "Display Name", K::String, V::String("Damage")),
+        field("/healthAttribute", "Health Attribute", K::String, V::String("Health")),
+        field("/baseDamage", "Base Damage", K::Float, V::Float(0)),
+        field("/rangeModifier", "Range Modifier", K::Float, V::Float(1)),
+        field("/rangeStepMeters", "Range Step (m)", K::Float, V::Float(1)),
+        field("/deathImpulse", "Death Impulse", K::Float, V::Float(0)),
+        field("/regions", "Hit Regions", K::Array, V::Array({}))
     };
+    schema.fields.front().readOnly = true;
     auto& regions = schema.fields.back();
     regions.hasArrayElement = true; regions.arrayElementKind = K::Object;
     regions.arrayElementDefault = V::Object({{"region", V::String("")}, {"multiplier", V::Float(1)}});
-    auto name = field("/regions/region", K::String, V::String("")); name.path = "region";
-    auto multiplier = field("/regions/multiplier", K::Float, V::Float(1)); multiplier.path = "multiplier";
+    auto name = field("/regions/region", "Region", K::String, V::String(""));
+    name.path = "region";
+    auto multiplier = field("/regions/multiplier", "Multiplier", K::Float, V::Float(1));
+    multiplier.path = "multiplier";
     regions.children = {name, multiplier};
     return registry.Register(std::move(schema), error);
 }

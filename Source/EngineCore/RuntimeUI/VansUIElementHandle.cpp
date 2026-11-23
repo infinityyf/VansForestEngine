@@ -1,5 +1,7 @@
 #include "Public/VansUIElementHandle.h"
 
+#include <NsCore/Boxing.h>
+
 #include <NsGui/BaseButton.h>
 #include <NsGui/Canvas.h>
 #include <NsGui/ContentControl.h>
@@ -13,6 +15,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -36,8 +40,11 @@ namespace VansRuntime
         {
             char* parseEnd = nullptr;
             const double parsed = std::strtod(value.c_str(), &parseEnd);
-            if (parseEnd == value.c_str())
+            if (parseEnd == value.c_str() || !std::isfinite(parsed) ||
+                std::abs(parsed) > std::numeric_limits<float>::max())
                 return false;
+            while (*parseEnd && std::isspace(static_cast<unsigned char>(*parseEnd))) ++parseEnd;
+            if (parseEnd != value.data() + value.size()) return false;
             result = static_cast<float>(parsed);
             return true;
         }
@@ -75,6 +82,10 @@ namespace VansRuntime
             const char* text = textBlock->GetText();
             return text ? text : "";
         }
+
+        if (auto* control = Noesis::DynamicCast<Noesis::ContentControl*>(element))
+            if (Noesis::Boxing::CanUnbox<Noesis::String>(control->GetContent()))
+                return Noesis::Boxing::Unbox<Noesis::String>(control->GetContent()).Str();
 
         return {};
     }
@@ -115,42 +126,68 @@ namespace VansRuntime
         }
     }
 
-    void VansUIElementHandle::SetProperty(const std::string& property,
+    bool VansUIElementHandle::SetProperty(const std::string& property,
                                           const std::string& value)
     {
         if (!IsValid())
-            return;
+            return false;
 
         const std::string name = Lowercase(property);
+        auto* element = GetElement(m_NativeElement);
         if (name == "text" || name == "content")
         {
+            if (!Noesis::DynamicCast<Noesis::TextBlock*>(element) &&
+                !Noesis::DynamicCast<Noesis::ContentControl*>(element)) return false;
             SetText(value);
-            return;
+            return true;
         }
 
-        auto* element = GetElement(m_NativeElement);
         if (name == "visible" || name == "visibility")
         {
             const std::string normalizedValue = Lowercase(value);
-            element->SetVisibility(
-                normalizedValue == "false" || normalizedValue == "0" ||
-                normalizedValue == "hidden" || normalizedValue == "collapsed"
-                    ? Noesis::Visibility_Collapsed
-                    : Noesis::Visibility_Visible);
-            return;
+            const bool hidden = normalizedValue == "false" || normalizedValue == "0" ||
+                normalizedValue == "hidden" || normalizedValue == "collapsed";
+            if (!hidden && normalizedValue != "true" && normalizedValue != "1" && normalizedValue != "visible")
+                return false;
+            element->SetVisibility(normalizedValue == "hidden" ? Noesis::Visibility_Hidden :
+                hidden ? Noesis::Visibility_Collapsed : Noesis::Visibility_Visible);
+            return true;
         }
 
         if (name == "opacity")
         {
 			float parsed = 0.0f;
-			if (ParseFloat(value, parsed))
-				element->SetOpacity(std::clamp(parsed, 0.0f, 1.0f));
-			return;
+			if (!ParseFloat(value, parsed)) return false;
+			element->SetOpacity(std::clamp(parsed, 0.0f, 1.0f));
+			return true;
+        }
+
+        if (Lowercase(value) == "auto")
+        {
+            const float automatic = std::numeric_limits<float>::quiet_NaN();
+            if (name == "canvas.left" || name == "left")
+            {
+                Noesis::Canvas::SetLeft(element, automatic);
+                return true;
+            }
+            if (name == "canvas.top" || name == "top")
+            {
+                Noesis::Canvas::SetTop(element, automatic);
+                return true;
+            }
+            if (name == "width" || name == "height")
+            {
+                auto* target = Noesis::DynamicCast<Noesis::FrameworkElement*>(element);
+                if (!target) return false;
+                if (name == "width") target->SetWidth(automatic); else target->SetHeight(automatic);
+                return true;
+            }
+            return false;
         }
 
 		float parsed = 0.0f;
 		if (!ParseFloat(value, parsed))
-			return;
+			return false;
 
 		if (name == "rotation" || name == "rotate.angle")
 		{
@@ -161,26 +198,28 @@ namespace VansRuntime
 				element->SetRenderTransform(rotation);
 			}
 			rotation->SetAngle(parsed);
-			return;
+			return true;
 		}
 		if (name == "canvas.left" || name == "left")
 		{
 			Noesis::Canvas::SetLeft(element, parsed);
-			return;
+			return true;
 		}
 		if (name == "canvas.top" || name == "top")
 		{
 			Noesis::Canvas::SetTop(element, parsed);
-			return;
+			return true;
 		}
 		if (name == "width" || name == "height")
 		{
+			if (parsed < 0) return false;
 			if (auto* frameworkElement = Noesis::DynamicCast<Noesis::FrameworkElement*>(element))
 			{
 				if (name == "width") frameworkElement->SetWidth(parsed);
 				else frameworkElement->SetHeight(parsed);
+				return true;
 			}
-			return;
+			return false;
 		}
 		if (name == "translatex" || name == "translate.x" ||
 			name == "translatey" || name == "translate.y")
@@ -193,7 +232,9 @@ namespace VansRuntime
 			}
 			if (name == "translatex" || name == "translate.x") translation->SetX(parsed);
 			else translation->SetY(parsed);
+			return true;
 		}
+        return false;
     }
 
 	bool VansUIElementHandle::TryGetProperty(const std::string& property, std::string& value) const
@@ -205,6 +246,13 @@ namespace VansRuntime
 		const std::string name = Lowercase(property);
 		if (name == "text" || name == "content")
 		{
+			auto* native = GetElement(m_NativeElement);
+			if (!Noesis::DynamicCast<Noesis::TextBlock*>(native))
+			{
+				auto* control = Noesis::DynamicCast<Noesis::ContentControl*>(native);
+				if (!control || (control->GetContent() && !Noesis::Boxing::CanUnbox<Noesis::String>(control->GetContent())))
+					return false;
+			}
 			value = GetText();
 			return true;
 		}
@@ -212,7 +260,9 @@ namespace VansRuntime
 		auto* element = GetElement(m_NativeElement);
 		if (name == "visible" || name == "visibility")
 		{
-			value = IsVisible() ? "true" : "false";
+			const auto visibility = element->GetVisibility();
+			value = visibility == Noesis::Visibility_Hidden ? "hidden" :
+				visibility == Noesis::Visibility_Collapsed ? "collapsed" : "visible";
 			return true;
 		}
 		if (name == "opacity")
@@ -228,19 +278,22 @@ namespace VansRuntime
 		}
 		if (name == "canvas.left" || name == "left")
 		{
-			value = std::to_string(Noesis::Canvas::GetLeft(element));
+			const float offset = Noesis::Canvas::GetLeft(element);
+			value = std::isnan(offset) ? "auto" : std::to_string(offset);
 			return true;
 		}
 		if (name == "canvas.top" || name == "top")
 		{
-			value = std::to_string(Noesis::Canvas::GetTop(element));
+			const float offset = Noesis::Canvas::GetTop(element);
+			value = std::isnan(offset) ? "auto" : std::to_string(offset);
 			return true;
 		}
 		if (name == "width" || name == "height")
 		{
 			if (auto* frameworkElement = Noesis::DynamicCast<Noesis::FrameworkElement*>(element))
 			{
-				value = std::to_string(name == "width" ? frameworkElement->GetWidth() : frameworkElement->GetHeight());
+				const float extent = name == "width" ? frameworkElement->GetWidth() : frameworkElement->GetHeight();
+				value = std::isnan(extent) ? "auto" : std::to_string(extent);
 				return true;
 			}
 			return false;

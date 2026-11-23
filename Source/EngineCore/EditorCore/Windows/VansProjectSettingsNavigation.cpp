@@ -86,13 +86,13 @@ bool DrawSettingsValue(const std::string& name,Value& value,const std::string& p
                     auto& field=value.objectFields[index];
                     ImGui::PushID(static_cast<int>(index));
                     changed|=DrawSettingsValue(field.first,field.second,path+"/"+field.first,schema,root);
-                    ImGui::SameLine();
-                    if(ImGui::SmallButton("Remove"))
+                    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"删除").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+                    if(VansEditorWidgets::HistoryButton("Remove",u8"删除"))
                     { value.objectFields.erase(value.objectFields.begin()+index); changed=true; }
                     else ++index;
                     ImGui::PopID();
                 }
-                if(ImGui::BeginMenu("Add Area Cost"))
+                if(VansEditorWidgets::BeginMenu("Add Area Cost",u8"添加区域成本"))
                 {
                     for(const auto& area:DirectoryNames(root,path))
                         if(ImGui::MenuItem(area.c_str(),nullptr,false,!Vans::FindObjectField(value,area)))
@@ -115,8 +115,8 @@ bool DrawSettingsValue(const std::string& name,Value& value,const std::string& p
                     changed|=DrawSettingsValue(title,element,path,schema,root);
                     if(prototype)
                     {
-                        ImGui::SameLine();
-                        if(ImGui::SmallButton("Remove"))
+                        VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"删除").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+                        if(VansEditorWidgets::HistoryButton("Remove",u8"删除"))
                         { value.arrayItems.erase(value.arrayItems.begin()+index); changed=true; ImGui::PopID(); continue; }
                     }
                     ++index; ImGui::PopID();
@@ -126,7 +126,7 @@ bool DrawSettingsValue(const std::string& name,Value& value,const std::string& p
                     ImGui::BeginDisabled(value.arrayItems.size()>=prototype->maximumItems);
                     if(prototype->element.kind==Value::Kind::String)
                     {
-                        if(ImGui::BeginMenu("Add Reference"))
+                        if(VansEditorWidgets::BeginMenu("Add Reference",u8"添加引用"))
                         {
                             for(const auto& reference:DirectoryNames(root,path))
                             {
@@ -138,7 +138,7 @@ bool DrawSettingsValue(const std::string& name,Value& value,const std::string& p
                             ImGui::EndMenu();
                         }
                     }
-                    else if(ImGui::SmallButton("Add Item"))
+                    else if(VansEditorWidgets::HistoryButton("Add Item",u8"添加条目"))
                     {
                         auto element=prototype->element; AssignNewIdentity(element,value);
                         value.arrayItems.push_back(std::move(element)); changed=true;
@@ -151,40 +151,37 @@ bool DrawSettingsValue(const std::string& name,Value& value,const std::string& p
     }
     else
     {
-        ImGui::SetNextItemWidth(220);
         switch(value.kind)
         {
-        case Value::Kind::Bool: changed=ImGui::Checkbox(label.c_str(),&value.boolValue); break;
-        case Value::Kind::Int: changed=ImGui::InputScalar(label.c_str(),ImGuiDataType_S64,&value.intValue); break;
-        case Value::Kind::Float: changed=ImGui::InputScalar(label.c_str(),ImGuiDataType_Double,&value.floatValue); break;
+        case Value::Kind::Bool: changed=VansEditorWidgets::BooleanProperty(label.c_str(),label.c_str(),&value.boolValue,true); break;
+        case Value::Kind::Int: changed=VansEditorWidgets::CompactPropertyRow(label.c_str(), [&] { return ImGui::InputScalar(label.c_str(),ImGuiDataType_S64,&value.intValue); }); break;
+        case Value::Kind::Float: changed=VansEditorWidgets::CompactPropertyRow(label.c_str(), [&] { return ImGui::InputScalar(label.c_str(),ImGuiDataType_Double,&value.floatValue); }); break;
         case Value::Kind::String:
         {
             const auto choices=std::find_if(schema.choiceFields.begin(),schema.choiceFields.end(),
                 [&](const auto& field){return field.path==path;});
             if(choices!=schema.choiceFields.end())
             {
-                if(ImGui::BeginCombo(label.c_str(),value.stringValue.c_str()))
+                if(VansEditorWidgets::VansPropertyCombo combo{label.c_str(),value.stringValue.c_str(),0,label.c_str(),true})
                 {
                     for(const auto& option:choices->choices)
                         if(ImGui::Selectable(option.label.c_str(),option.value.stringValue==value.stringValue))
                         { value=option.value; changed=true; }
-                    ImGui::EndCombo();
                 }
             }
             else if(path=="maps/profiles" || path=="queryFilters/excludedAreas" || path=="areas/default")
             {
-                if(ImGui::BeginCombo(label.c_str(),value.stringValue.c_str()))
+                if(VansEditorWidgets::VansPropertyCombo combo{label.c_str(),value.stringValue.c_str(),0,label.c_str(),true})
                 {
                     for(const auto& option:DirectoryNames(root,path))
                         if(ImGui::Selectable(option.c_str(),option==value.stringValue))
                         { value.stringValue=option; changed=true; }
-                    ImGui::EndCombo();
                 }
             }
             else
             {
                 std::array<char,256> buffer{}; std::snprintf(buffer.data(),buffer.size(),"%s",value.stringValue.c_str());
-                if(ImGui::InputText(label.c_str(),buffer.data(),buffer.size()))
+                if(VansEditorWidgets::PropertyRow(label.c_str(), [&] { return ImGui::InputText(label.c_str(),buffer.data(),buffer.size()); }))
                 { value.stringValue=buffer.data(); changed=true; }
             }
             break;
@@ -199,7 +196,7 @@ bool DrawSettingsValue(const std::string& name,Value& value,const std::string& p
 void VansProjectSettingsWindow::DrawNavigationSettings(Vans::EditorAPI::INavigationEditorAPI& api)
 {
     const auto current=api.GetNavigationSettings();
-    if(!current.available) { ImGui::TextDisabled("No navigation project settings available"); return; }
+    if(!current.available) { ImGui::TextDisabled(u8"没有可用的项目导航配置"); return; }
     const bool dirty=m_NavigationInitialized && !Vans::SerializedValuesEqual(m_NavigationDraft,m_NavigationOriginal);
     bool externalChange=m_NavigationInitialized && !Vans::SerializedValuesEqual(current.document,m_NavigationOriginal);
     if(!m_NavigationInitialized || m_NavigationProjectRoot!=current.projectRoot || (externalChange && !dirty))
@@ -210,22 +207,23 @@ void VansProjectSettingsWindow::DrawNavigationSettings(Vans::EditorAPI::INavigat
         m_NavigationValidation=api.ValidateNavigationSettingsDocument(m_NavigationDraft);
         externalChange=false;
     }
-    ImGui::TextWrapped("Edit profiles, maps, areas, filters and query budgets. Apply updates memory; Save Project Documents persists changes.");
+    ImGui::TextWrapped(u8"编辑 Profile、地图、区域、过滤器及查询预算。应用更新内存；保存项目文档写入磁盘。");
     if(!current.runtimeDiagnostic.empty()) ImGui::TextWrapped("Navigation: %s",current.runtimeDiagnostic.c_str());
-    if(externalChange && dirty) ImGui::TextWrapped("Navigation settings changed externally. Reload before applying this draft.");
+    if(externalChange && dirty) ImGui::TextWrapped(u8"导航配置已在外部修改；重新加载后再应用草稿。");
     ImGui::BeginDisabled(!current.editable);
     if(DrawSettingsValue("Navigation Settings",m_NavigationDraft,"",current,m_NavigationDraft))
         m_NavigationValidation=api.ValidateNavigationSettingsDocument(m_NavigationDraft);
     if(!m_NavigationValidation.valid) ImGui::TextWrapped("%s",m_NavigationValidation.error.c_str());
     ImGui::BeginDisabled(!m_NavigationValidation.valid || externalChange || Vans::SerializedValuesEqual(m_NavigationDraft,m_NavigationOriginal));
-    if(ImGui::Button("Apply Navigation Settings"))
+    if(VansEditorWidgets::HistoryButton("Apply Navigation Settings",u8"应用导航设置"))
     {
         const auto applied=api.ApplyNavigationSettings(m_NavigationDraft,m_NavigationOriginal);
-        m_NavigationApplyMessage=applied.valid?"Applied in memory. Save project documents to persist.":applied.error;
+        m_NavigationApplyMessage=applied.valid?u8"已应用到内存；保存项目文档后写入磁盘。":applied.error;
         if(applied.valid) m_NavigationOriginal=m_NavigationDraft;
     }
-    ImGui::EndDisabled(); ImGui::SameLine();
-    if(ImGui::Button("Reload Navigation Settings"))
+    ImGui::EndDisabled();
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"重新加载").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+    if(VansEditorWidgets::HistoryButton("Reload Navigation Settings",u8"重新加载"))
     {
         m_NavigationDraft=current.document; m_NavigationOriginal=current.document;
         m_NavigationApplyMessage.clear(); m_NavigationValidation=api.ValidateNavigationSettingsDocument(m_NavigationDraft);
@@ -233,8 +231,7 @@ void VansProjectSettingsWindow::DrawNavigationSettings(Vans::EditorAPI::INavigat
     ImGui::EndDisabled();
     if(!m_NavigationApplyMessage.empty()) ImGui::TextWrapped("%s",m_NavigationApplyMessage.c_str());
 
-    VansGraphics::VansEditorWidgets::TaskSpacing();
-    ImGui::TextUnformatted("Scene Navigation Build");
+    VansEditorWidgets::PanelHeader(u8"场景导航构建 / Build",VansEditorIcon::Spline);
     const auto preview=api.GetNavigationBuildPreview();
     const auto* maps=Vans::FindObjectField(current.document,"maps");
     if(maps && !maps->arrayItems.empty())
@@ -243,29 +240,28 @@ void VansProjectSettingsWindow::DrawNavigationSettings(Vans::EditorAPI::INavigat
         { return Vans::ReadSerializedStringField(map,"id")==m_NavigationPreviewMap; });
         if(!selected) m_NavigationPreviewMap=Vans::ReadSerializedStringField(maps->arrayItems.front(),"id");
         ImGui::BeginDisabled(!preview.editable || preview.busy);
-        if(ImGui::BeginCombo("Build Map",m_NavigationPreviewMap.c_str()))
+        if(VansEditorWidgets::VansPropertyCombo combo{"Build Map",m_NavigationPreviewMap.c_str(),0,u8"构建地图"})
         {
             for(const auto& map:maps->arrayItems)
             {
                 const auto id=Vans::ReadSerializedStringField(map,"id");
                 if(ImGui::Selectable(id.c_str(),id==m_NavigationPreviewMap)) m_NavigationPreviewMap=id;
             }
-            ImGui::EndCombo();
         }
         ImGui::BeginDisabled(!Vans::SerializedValuesEqual(m_NavigationDraft,m_NavigationOriginal));
-        if(ImGui::Button("Build Preview"))
+        if(VansEditorWidgets::HistoryButton("Build Preview",u8"构建预览"))
         {
             const auto built=api.BuildNavigationPreview(m_NavigationPreviewMap);
-            m_NavigationPreviewMessage=built.valid?"Building an in-memory candidate from current applied settings.":built.error;
+            m_NavigationPreviewMessage=built.valid?u8"正在根据已应用配置构建内存预览。":built.error;
         }
         ImGui::EndDisabled(); ImGui::EndDisabled();
-        ImGui::SameLine();
+        VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"取消 / 清除预览").x + ImGui::GetStyle().FramePadding.x * 2.0f);
         ImGui::BeginDisabled(!preview.requestId);
-        if(ImGui::Button("Cancel / Clear Preview"))
+        if(VansEditorWidgets::HistoryButton("Cancel / Clear Preview",u8"取消 / 清除预览"))
         { api.CancelNavigationPreview(); m_NavigationPreviewMessage.clear(); }
         ImGui::EndDisabled();
     }
-    if(!preview.available) ImGui::TextDisabled("Open an editable scene to build navigation.");
+    if(!preview.available) ImGui::TextDisabled(u8"打开可编辑场景后可构建导航。");
     if(preview.requestId)
     {
         ImGui::Text("%s / %s: %s (%.1f ms)",preview.mapId.c_str(),
@@ -284,12 +280,12 @@ void VansProjectSettingsWindow::DrawNavigationSettings(Vans::EditorAPI::INavigat
             m_NavigationBakePreviewId=preview.requestId;
         }
         ImGui::BeginDisabled(!preview.editable);
-        ImGui::InputText("Project-relative .vnavmesh output",m_NavigationBakeOutput.data(),m_NavigationBakeOutput.size());
+        VansEditorWidgets::PropertyRow(u8"项目内 .vnavmesh 路径", [&] { return ImGui::InputText("Project-relative .vnavmesh output",m_NavigationBakeOutput.data(),m_NavigationBakeOutput.size()); });
         ImGui::BeginDisabled(!m_NavigationBakeOutput.front());
-        if(ImGui::Button("Bake and Bind Map Surfaces"))
+        if(VansEditorWidgets::HistoryButton("Bake and Bind Map Surfaces",u8"烘焙并绑定地图 Surface"))
         {
             const auto baked=api.BakeNavigationPreview(m_NavigationBakeOutput.data());
-            m_NavigationPreviewMessage=baked.valid?"Baked asset published. Save the Scene to persist any changed Surface bindings.":baked.error;
+            m_NavigationPreviewMessage=baked.valid?u8"烘焙资源已发布；保存场景后写入已更改的 Surface 绑定。":baked.error;
         }
         ImGui::EndDisabled(); ImGui::EndDisabled();
     }

@@ -446,7 +446,7 @@ std::string VansGraphics::VansFrameSubmitOrchestrator::BuildCrossFrameWaitSummar
 
 std::optional<VansGraphics::VansQueueTimelinePoint>
 VansGraphics::VansFrameSubmitOrchestrator::GetSubmittedTimelinePoint(
-	const std::string& nodeName) const
+	std::string_view nodeName) const
 {
 	for (const auto& [name, point] : m_SubmittedTimelinePoints)
 	{

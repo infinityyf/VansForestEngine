@@ -43,9 +43,6 @@ namespace VansGraphics
 		}
 
 	public:
-		//copy date between buffers
-		static void CopyBufferData(VansVKCommandBuffer& command_buffer, VansVKBuffer& source_buffer, VansVKBuffer& dest_buffer, const std::vector<VkBufferCopy>& regions);
-
 		//copy deate from buffer to image
 		//copyinfo定义了buffer中的imge长宽，layout为了正确的upload image
 		static void CopyBufferToImage(VansVKCommandBuffer& command_buffer, VansVKBuffer& source_buffer, VansVKImage& dest_image, VkImageLayout layout, const std::vector<VkBufferImageCopy>& regions);

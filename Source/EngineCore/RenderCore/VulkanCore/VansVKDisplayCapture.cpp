@@ -213,7 +213,8 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
         const bool resourcesMatch=accepted.valid && finalComparison.resourceCommitGeneration==accepted.ssgiResourceCommitGeneration;
         const bool historyMatches=accepted.valid && ssgi.history.HasHistory() && accepted.historyReadIndex<2u &&
             (ssgi.history.WriteIndex()^1u)==accepted.historyReadIndex;
-        const bool gbufferSlotValid=accepted.valid && accepted.gbufferTargetSlot<passes->GetGBufferFrameTargetCount();
+        const bool gbufferSlotValid=accepted.valid && accepted.gbufferTargetSlot<passes->GetGBufferFrameTargetCount() &&
+            accepted.gbufferTargetGeneration==passes->GetGBufferFrameTargetGeneration();
         const bool acceptedSelection=accepted.valid && sceneMatches && descriptorsMatch && recordedMatches &&
             resourcesMatch && historyMatches && gbufferSlotValid;
         const bool biasResourceMatches=accepted.valid && accepted.biasBuffer!=VK_NULL_HANDLE &&
@@ -274,7 +275,8 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
             completedProbes.queueInput.renderFrameSerial==completedProbes.renderFrameNumber;
         const nlohmann::json acceptedIdentity{{"available",accepted.valid},
             {"renderFrameSerial",accepted.renderFrameSerial},{"frameSlot",accepted.frameSlot},
-            {"gbufferTargetSlot",accepted.gbufferTargetSlot},{"historyReadIndex",accepted.historyReadIndex},
+            {"gbufferTargetSlot",accepted.gbufferTargetSlot},{"gbufferTargetGeneration",accepted.gbufferTargetGeneration},
+            {"historyReadIndex",accepted.historyReadIndex},
             {"sceneEpoch",accepted.sceneEpoch},{"featureDescriptorGeneration",accepted.featureDescriptorGeneration},
             {"ssgiResourceCommitGeneration",accepted.ssgiResourceCommitGeneration},
             {"queueRecorded",accepted.queueRecorded},{"expectedQueueSerial32",accepted.expectedQueueSerial32},
@@ -620,7 +622,7 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
             metadata["buffers"]["receiverBias"]={{"available",false},
                 {"reason","Receiver bias resource is unavailable"}};
 
-        const auto& visibility = manager->m_GIReceiverVisibility.current;
+        const auto& visibility = manager->m_GIReceiverVisibility.PublishedBuffer();
         if (retiredMatches && completedWork.consumers.receiver.preparedAnchors != 0u &&
             visibility.GetNativeBuffer() != VK_NULL_HANDLE && visibility.GetBufferSize() >= 16u)
         {

@@ -30,6 +30,7 @@ VansEntityHandle VansEntityRegistry::CreateEntity(const VansEntityCreateDesc& de
 	if (!desc.stableGuid.empty())
 		m_GuidIndex[desc.stableGuid] = handle;
 	++m_AliveCount;
+	++m_LookupRevision;
 
 	if (desc.parent.IsValid())
 		SetParent(handle, desc.parent);
@@ -65,6 +66,7 @@ bool VansEntityRegistry::DestroyEntity(VansEntityHandle entity, VansDestroyChild
 	slot->generation = NextRuntimeGeneration(slot->generation);
 	m_FreeSlots.push_back(entity.index);
 	--m_AliveCount;
+	++m_LookupRevision;
 	return true;
 }
 
@@ -157,6 +159,7 @@ std::vector<VansEntityHandle> VansEntityRegistry::CollectAliveEntities() const
 
 void VansEntityRegistry::Clear()
 {
+	++m_LookupRevision;
 	m_GuidIndex.clear();
 	m_FreeSlots.clear();
 	m_FreeSlots.reserve(m_Slots.size());

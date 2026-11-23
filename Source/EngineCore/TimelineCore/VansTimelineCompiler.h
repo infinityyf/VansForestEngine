@@ -32,6 +32,8 @@ struct VansCompiledTimelineSection
 	VansTimelineTick durationTicks = 1;
 	VansTimelineTick sourceInTick = 0;
 	VansTimelineTick sourceOutTick = -1;
+	// 源时钟的已播放偏移；分割/修剪保留循环相位，缩放不改变该偏移。
+	double sourceOffsetTicks = 0.0;
 	double playRate = 1.0;
 	bool reverse = false;
 	VansTimelineLoopMode loopMode = VansTimelineLoopMode::None;

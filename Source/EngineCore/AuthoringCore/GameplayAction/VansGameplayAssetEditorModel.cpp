@@ -347,7 +347,7 @@ AssetDocumentEditResult VansGameplayAssetEditorModel::AppendArrayItem(
 	const VansSerializedValue* array = FindSerializedPointer(snapshot, path);
 	if (!array || array->kind != VansSerializedValue::Kind::Array)
 		return { false, "GAF field is not an array" };
-	std::vector<VansSerializedValue> items = array->arrayItems;
+	auto items = array->arrayItems;
 	items.push_back(std::move(value));
 	return ReplaceArray(path, std::move(items));
 }

@@ -1,6 +1,7 @@
 #include "VansHierarchyViewModel.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../../SceneCore/VansSceneParentReference.h"
+#include "../../SceneCore/VansComponentTypeCatalog.h"
 #include <algorithm>
 #include <tuple>
 #include <utility>
@@ -11,6 +12,34 @@ namespace
 {
 std::string AnchorKey(const std::string& component, const std::string& anchor)
 { return "@anchor/" + component + "/" + anchor; }
+
+bool ContainsName(std::string_view name, std::string_view filter)
+{
+    const auto foldAscii = [](unsigned char value)
+    {
+        return value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value;
+    };
+    return std::search(name.begin(), name.end(), filter.begin(), filter.end(),
+        [&](char a, char b) { return foldAscii(a) == foldAscii(b); }) != name.end();
+}
+std::pair<int,VansGraphics::VansEditorIcon> ComponentIcon(std::string_view type)
+{
+    using Icon=VansGraphics::VansEditorIcon;
+    const auto* descriptor=VansComponentTypeCatalog::Find(type);
+    if(!descriptor) return {0,Icon::Cube};
+    const auto canonical=descriptor->authoringType;
+    // 视觉优先级与组件数组顺序无关，不改变组件分类和业务规则。
+    if(canonical=="Camera") return {100,Icon::Camera};
+    if(VansComponentTypeCatalog::HasTrait(type,VansComponentTypeTrait::Light)) return {90,Icon::Light};
+    if(canonical=="Timeline") return {80,Icon::Timeline};
+    if(canonical=="UIController") return {75,Icon::Screen};
+    if(canonical=="Audio") return {70,Icon::Audio};
+    if(VansComponentTypeCatalog::HasTrait(type,VansComponentTypeTrait::Animation)) return {65,Icon::Bone};
+    if(VansComponentTypeCatalog::HasTrait(type,VansComponentTypeTrait::Particle)) return {60,Icon::Particle};
+    if(canonical=="ModelRenderer") return {20,Icon::Cube};
+    if(canonical=="Script") return {10,Icon::Script};
+    return {0,Icon::Cube};
+}
 bool SameTopology(const EditorAPI::SceneSkeletonHierarchySnapshot& a,
     const EditorAPI::SceneSkeletonHierarchySnapshot& b)
 {
@@ -44,11 +73,18 @@ std::string VansHierarchyViewModel::ObjectKey(const EditorObjectHandle& handle)
         return AnchorKey(handle.componentGuid,handle.subObjectGuid);
     return {};
 }
-void VansHierarchyViewModel::SetDocument(SceneDocumentSnapshot snapshot)
+bool VansHierarchyViewModel::SetDocument(SceneDocumentSnapshot snapshot)
 {
-    if (&m_Document.Root()==&snapshot.Root()) return;
-    m_Document=std::move(snapshot);
+    if (&m_Document.Root() == &snapshot.Root())
+        return false;
+    m_Document = std::move(snapshot);
     RebuildNodes();
+    return true;
+}
+bool VansHierarchyViewModel::ContainsEntity(const std::string& guid) const
+{
+    const auto node = m_NodeIndex.find(guid);
+    return node != m_NodeIndex.end() && m_Nodes[node->second].kind == Kind::Entity;
 }
 void VansHierarchyViewModel::SetSkeletons(EditorAPI::SceneSkeletonHierarchySnapshot skeletons)
 {
@@ -70,10 +106,16 @@ void VansHierarchyViewModel::RebuildNodes()
         node.name=ReadSerializedStringField(entity,"name","Unnamed Entity");
         node.handle.domain=EditorObjectDomain::SceneEntity;
         node.handle.guid=node.handle.entityGuid=node.key;node.handle.displayName=node.name;
+        int iconPriority=0;
         if (const auto* components=FindObjectField(entity,"components"))
             if (components->kind==VansSerializedValue::Kind::Array)
                 for (const auto& component:components->arrayItems)
-                    if (ReadSerializedStringField(component,"type")=="Animation") {node.animated=true;break;}
+                {
+                    const auto type=ReadSerializedStringField(component,"type");
+                    if(type=="Animation") node.animated=true;
+                    const auto [priority,icon]=ComponentIcon(type);
+                    if(priority>iconPriority){iconPriority=priority;node.icon=icon;}
+                }
         if (node.animated) m_AnimationEntities.push_back(node.key);
         if (const auto* parent=FindObjectField(entity,"parent"))
         {
@@ -89,10 +131,11 @@ void VansHierarchyViewModel::RebuildNodes()
         {
             if (guid.empty()) return;
             Node node;node.kind=kind;node.key=AnchorKey(rig.animationComponentGuid,guid);node.parent=parent;node.name=name;
-            auto& handle=node.handle;handle.domain=EditorObjectDomain::SceneSubObject;handle.guid=handle.subObjectGuid=guid;
-            handle.entityGuid=rig.entityGuid;handle.componentGuid=rig.animationComponentGuid;handle.componentType="Animation";
-            handle.subObjectKind=kind==Kind::Bone?SceneSubObjectKind::Bone:SceneSubObjectKind::Socket;
-            handle.subObjectName=handle.displayName=name;m_Nodes.push_back(std::move(node));
+            node.icon=kind==Kind::Bone?VansGraphics::VansEditorIcon::Bone:VansGraphics::VansEditorIcon::Socket;
+            node.handle = MakeSceneAnimationAnchorHandle(
+                kind == Kind::Bone ? SceneSubObjectKind::Bone : SceneSubObjectKind::Socket,
+                rig.entityGuid, rig.animationComponentGuid, guid, name);
+            m_Nodes.push_back(std::move(node));
         };
         for (const auto& bone:rig.bones)
         {
@@ -127,6 +170,13 @@ void VansHierarchyViewModel::SetExpanded(const std::string& key,bool expanded)
     if (expanded) m_RowsDirty=m_Expanded.insert(key).second || m_RowsDirty;
     else m_RowsDirty=(m_Expanded.erase(key)!=0) || m_RowsDirty;
 }
+void VansHierarchyViewModel::SetFilter(std::string_view text)
+{
+    if (m_Filter == text)
+        return;
+    m_Filter = text;
+    m_RowsDirty = true;
+}
 void VansHierarchyViewModel::Reveal(const std::string& key)
 {
     std::unordered_set<std::string> visited;auto current=key;
@@ -141,14 +191,50 @@ bool VansHierarchyViewModel::UpdateVisibleRows()
 {
     if(!m_RowsDirty)return false;
     m_Rows.clear();m_RowIndex.clear();std::vector<bool> visited(m_Nodes.size(),false);
+    const bool filtering = IsFiltering();
+    std::vector<bool> included;
+    if (filtering)
+    {
+        included.resize(m_Nodes.size(), false);
+        for (std::size_t index = 0; index < m_Nodes.size(); ++index)
+        {
+            if (!ContainsName(m_Nodes[index].name, m_Filter))
+                continue;
+            // Each parent is marked once, even when several descendants match.
+            auto next = index;
+            while (!included[next])
+            {
+                included[next] = true;
+                const auto parent = m_NodeIndex.find(m_Nodes[next].parent);
+                if (parent == m_NodeIndex.end())
+                    break;
+                next = parent->second;
+            }
+        }
+    }
     // 显式栈避免合法的深层作者层级耗尽调用栈；非法循环也不会卡住 Editor。
     std::vector<Row> stack;
     for(auto i=m_Roots.rbegin();i!=m_Roots.rend();++i)stack.push_back({*i,0});
     while(!stack.empty())
     {
-        const auto row=stack.back();stack.pop_back();if(visited[row.node])continue;visited[row.node]=true;
-        const auto& node=m_Nodes[row.node];m_RowIndex.emplace(node.key,m_Rows.size());m_Rows.push_back(row);
-        if(IsExpanded(node.key))for(auto i=node.children.rbegin();i!=node.children.rend();++i)stack.push_back({*i,row.depth+1});
+        auto row = stack.back();
+        stack.pop_back();
+        if (visited[row.node] || (filtering && !included[row.node]))
+            continue;
+        visited[row.node] = true;
+        const auto& node = m_Nodes[row.node];
+        if (filtering || IsExpanded(node.key))
+        {
+            for (auto child = node.children.rbegin(); child != node.children.rend(); ++child)
+            {
+                if (filtering && !included[*child])
+                    continue;
+                stack.push_back({*child, row.depth + 1});
+                row.hasFilteredChildren = filtering;
+            }
+        }
+        m_RowIndex.emplace(node.key, m_Rows.size());
+        m_Rows.push_back(row);
     }
     m_RowsDirty=false;
     return true;

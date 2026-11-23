@@ -23,6 +23,7 @@ namespace VansGraphics
 	{
 	public:
 		virtual ~IVansRenderThreadTransactionExecutor() = default;
+		// Returns only after execution completed or the transaction was rejected.
 		virtual bool ExecuteRenderThreadTransaction(
 			std::unique_ptr<IVansRenderThreadTransaction> transaction) = 0;
 	};

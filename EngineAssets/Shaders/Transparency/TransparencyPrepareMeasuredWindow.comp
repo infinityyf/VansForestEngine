@@ -34,6 +34,11 @@ uint SelectionOffset()
     return BandBudgetOffset(VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS);
 }
 
+uint ActiveTileMaskOffset()
+{
+    return SelectionOffset() + 1u;
+}
+
 uint DepthBand(uint priority)
 {
     const float depth = uintBitsToFloat(0x3f800001u - (priority & ~TileSelected));
@@ -139,6 +144,8 @@ void BudgetTile(uint group, uint lane)
         atomicOr(transparencyMeasurement[params.window.admissionOffset + VANS_TRANSPARENCY_ADMISSION_INPUT_ERRORS], 1u);
     const uint cost = tileOverflow == 0u ? tileFragments : 0xffffffffu;
     transparencyMeasurement[TileBudgetOffset() + tile] = cost;
+    if (packed)
+        atomicOr(transparencyMeasurement[ActiveTileMaskOffset() + tile / 32u], 1u << (tile % 32u));
     const uint band = BandBudgetOffset(DepthBand(activity));
     atomicAdd(transparencyMeasurement[band], 1u);
     AddBandCost(band + 1u, cost, band + 3u);
@@ -189,17 +196,25 @@ void ChoosePackedTiles()
             boundary = band;
     }
 
-    // 只有实测工作量确实超过物理池时才按深度带筛选。
+    // 预算阶段已发布本窗口有片元的瓦片。按字和位从低到高遍历，保持光栅顺序。
     if (boundary < VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS)
     {
-        for (uint tile = 0u; tile < params.window.tileCount; ++tile)
+        const uint maskOffset = ActiveTileMaskOffset();
+        const uint maskWords = (params.window.tileCount + 31u) / 32u;
+        for (uint word = 0u; word < maskWords; ++word)
         {
-            const uint address = params.window.measurementActivityOffset + tile;
-            const uint activity = transparencyMeasurement[address];
-            if (activity == 0u || DepthBand(activity) != boundary) continue;
-            const uvec3 cost = uvec3(1u, transparencyMeasurement[TileBudgetOffset() + tile],
-                transparencyMeasurement[params.window.measurementQueryOffset + tile]);
-            if (TryPackedDemand(admitted, cost, packedLayout)) transparencyMeasurement[address] = activity | TileSelected;
+            uint remaining = transparencyMeasurement[maskOffset + word];
+            while (remaining != 0u)
+            {
+                const uint tile = word * 32u + uint(findLSB(remaining));
+                remaining &= remaining - 1u;
+                const uint address = params.window.measurementActivityOffset + tile;
+                const uint activity = transparencyMeasurement[address];
+                if (DepthBand(activity) != boundary) continue;
+                const uvec3 cost = uvec3(1u, transparencyMeasurement[TileBudgetOffset() + tile],
+                    transparencyMeasurement[params.window.measurementQueryOffset + tile]);
+                if (TryPackedDemand(admitted, cost, packedLayout)) transparencyMeasurement[address] = activity | TileSelected;
+            }
         }
     }
     transparencyMeasurement[SelectionOffset()] = boundary + 1u;

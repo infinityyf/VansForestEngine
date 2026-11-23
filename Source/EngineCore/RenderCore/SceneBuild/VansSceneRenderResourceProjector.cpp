@@ -1,5 +1,6 @@
 #include "VansSceneRenderResourceProjector.h"
 #include "VansSceneProjectResourceBuilder.h"
+#include "VansSceneShaderPrograms.h"
 #include "../VansScene.h"
 #include "../VansShaderManager.h"
 #include "../VansRenderThreadTransaction.h"
@@ -30,6 +31,8 @@ struct VansSceneRenderResourceProjector::Request
     std::unique_ptr<IVansRenderThreadTransaction> bindingCommit;
     ConsumerCommit consumers;
     std::vector<std::unique_ptr<VansAsset>> stagedTextures;
+    std::vector<std::unique_ptr<VansAsset>> stagedMeshes;
+    std::vector<VansShaderEntry> preparedShaders;
     std::vector<std::string> stagedShaders;
     bool structureStaged = false;
     bool restoreStreamsOnCancel = false;
@@ -55,6 +58,9 @@ public:
         {
             candidate.residency.Cancel(*device);
             DiscardShaders(*candidate.scene, candidate.stagedShaders);
+            for (auto& mesh : candidate.stagedMeshes)
+                candidate.scene->m_AssetRegistry.RemoveMesh(mesh.get());
+            candidate.stagedMeshes.clear();
             if (candidate.structureStaged)
             {
                 for (auto& texture : candidate.stagedTextures)
@@ -70,7 +76,10 @@ public:
             return true;
         }
         if (m_Phase == Phase::Begin)
-            return candidate.residency.Begin(*candidate.scene, candidate.resources.textures, candidate.loadContext, *device, candidate.error, candidate.textureGuids);
+        {
+            return PrepareShaders(candidate) && candidate.residency.Begin(*candidate.scene,
+                candidate.resources.textures, candidate.loadContext, *device, candidate.error, candidate.textureGuids);
+        }
         if (m_Phase == Phase::FinishStructure)
         {
             Finish(candidate, *device);
@@ -82,9 +91,12 @@ public:
             return true;
         if (status != VansTextureResidencyStatus::Ready)
             return false;
+        if (!InstallShaders(candidate, *device))
+            return false;
+        if (!PrepareConsumerMeshes(candidate, *device))
+            return false;
         ColdTextures cold{*candidate.scene};
         if (!RegisterColdTextures(candidate, *device, cold.assets) ||
-            !PrepareShaders(candidate, *device, candidate.consumers.requiredShaderGuids, candidate.stagedShaders) ||
             (candidate.passes && !PreparePasses(candidate, *device)))
             return false;
         if (candidate.bindingCommit && !candidate.bindingCommit->Execute(backend))
@@ -107,14 +119,16 @@ public:
         }
         else
         {
-            ReleaseColdTextures(cold.assets);
+            ReleaseStagedAssets(cold.assets);
+            ReleaseStagedAssets(candidate.stagedMeshes);
+            candidate.stagedShaders.clear();
             candidate.restoreStreamsOnCancel = false;
             Finish(candidate, *device);
         }
         return true;
     }
 
-    static void ReleaseColdTextures(std::vector<std::unique_ptr<VansAsset>>& textures)
+    static void ReleaseStagedAssets(std::vector<std::unique_ptr<VansAsset>>& textures)
     {
         for (auto& texture : textures)
             texture.release();
@@ -122,6 +136,33 @@ public:
     }
 
 private:
+    static bool PrepareConsumerMeshes(Request& candidate, VansVKDevice& device)
+    {
+        auto remaining = candidate.consumers.requiredMeshGuids;
+        auto native = device.GetLogicDevice();
+        for (const auto& request : candidate.resources.meshes)
+        {
+            if (!remaining.erase(request.assetGuid))
+                continue;
+            const auto* existing = dynamic_cast<const VansMesh*>(candidate.scene->GetMeshAsset(request.name));
+            if (existing && existing->HasGpuGeometry())
+                continue;
+            if (!candidate.loadContext.ResolveMesh(request).artifactAvailable ||
+                !VansSceneProjectResourceBuilder::LoadMeshes(*candidate.scene, {request}, candidate.loadContext, native, &device))
+            {
+                candidate.error = "Scene consumer mesh preparation failed: " + request.assetGuid;
+                return false;
+            }
+            candidate.stagedMeshes.emplace_back(candidate.scene->GetMeshAsset(request.name));
+        }
+        if (!remaining.empty())
+        {
+            candidate.error = "A consumer mesh is missing from the scene resource plan";
+            return false;
+        }
+        return true;
+    }
+
     static void DiscardShaders(VansScene& scene, std::vector<std::string>& shaders)
     {
         if (shaders.empty())
@@ -132,56 +173,52 @@ private:
         scene.SyncShaderAssetsFromShaderManager();
     }
 
-    static bool PrepareShaders(Request& candidate, VansVKDevice& device,
-        const std::unordered_set<std::string>& required, std::vector<std::string>& staged)
+    static bool PrepareShaders(Request& candidate)
     {
-        if (required.empty())
-            return true;
-        auto& manager = VansShaderManager::Get();
-        std::vector<Vans::VansSceneShaderResourceRequest> shaders;
-        std::unordered_set<std::string> names;
-        std::size_t matched = 0;
-        for (const auto& shader : candidate.resources.shaders)
+        auto& registry = VansShaderManager::Get();
+        std::vector<VansShaderEntry> programs;
+        if (!PrepareSceneShaderPrograms(candidate.resources.shaders, candidate.loadContext, programs, candidate.error) ||
+            !ValidateRegisteredSceneShaderPrograms(programs, registry, candidate.error))
+            return false;
+
+        auto required = candidate.consumers.requiredShaderGuids;
+        if (candidate.passes)
+            for (const auto& pass : candidate.resources.projectRenderPasses)
+                for (const auto& shader : pass.definition.shaders)
+                    required.insert(shader.ToString());
+
+        for (auto& entry : programs)
         {
-            if (!required.count(shader.assetGuid))
+            if (!required.erase(entry.assetGuid))
                 continue;
-            ++matched;
-            if (!names.insert(shader.name).second)
+            if (entry.kind != VansManagedShaderKind::Graphics)
             {
-                candidate.error = "Candidate Shader runtime name is duplicated: " + shader.name;
+                candidate.error = "Material and project passes require a graphics Shader: " + entry.assetGuid;
                 return false;
             }
-            if (const auto* entry = manager.FindShaderEntry(shader.name))
-            {
-                if (entry->assetGuid != shader.assetGuid || !manager.FindGraphicsShader(shader.name))
-                {
-                    candidate.error = "Project Shader runtime name is occupied or unavailable: " + shader.name;
-                    return false;
-                }
-                continue;
-            }
-            if (shader.kind != "graphics")
-            {
-                candidate.error = "Material and project passes require a graphics Shader: " + shader.assetGuid;
-                return false;
-            }
-            shaders.push_back(shader);
+            candidate.preparedShaders.push_back(std::move(entry));
         }
-        if (matched != required.size())
+        if (!required.empty())
         {
-            candidate.error = "A required graphics Shader is missing from the scene resource plan";
+            candidate.error = "A required graphics Shader is missing from the scene resource plan: " + *required.begin();
             return false;
         }
-        if (shaders.empty())
+        return true;
+    }
+
+    static bool InstallShaders(Request& candidate, VansVKDevice& device)
+    {
+        if (candidate.preparedShaders.empty())
             return true;
-        for (const auto& shader : shaders)
-            staged.push_back(shader.name);
+        auto& registry = VansShaderManager::Get();
+        const auto revision = registry.GetSourceRegistryRevision();
         auto native = device.GetLogicDevice();
-        if (!VansSceneProjectResourceBuilder::RegisterShaders(*candidate.scene, shaders, candidate.loadContext, native, true))
-        {
-            candidate.error = "Candidate Shader loading failed";
+        if (!ValidateRegisteredSceneShaderPrograms(candidate.preparedShaders, registry, candidate.error) ||
+            !registry.InstallProjectShaderPrograms(candidate.preparedShaders, native, true,
+                candidate.error, &candidate.stagedShaders))
             return false;
-        }
+        if (registry.GetSourceRegistryRevision() != revision)
+            candidate.scene->SyncShaderAssetsFromShaderManager();
         return true;
     }
 
@@ -288,7 +325,6 @@ private:
     {
         auto* device = &backend;
         std::vector<std::unique_ptr<VansAsset>> newMeshes;
-        std::vector<std::string> newShaders;
         bool committed=false;
         struct Rollback
         {
@@ -297,14 +333,10 @@ private:
         } rollback{[&] {
             device->WaitForDevice();
             for(auto& mesh:newMeshes)candidate.scene->m_AssetRegistry.RemoveMesh(mesh.get());
-            DiscardShaders(*candidate.scene, newShaders);
         },committed};
-        std::unordered_set<std::string> meshGuids,shaderGuids;
+        std::unordered_set<std::string> meshGuids;
         for(const auto& pass:candidate.frame.configuration->passes)
-        {
             if(pass.definition.instanceMesh.IsValid())meshGuids.insert(pass.definition.instanceMesh.ToString());
-            for(const auto& guid:pass.definition.shaders)shaderGuids.insert(guid.ToString());
-        }
         auto native=device->GetLogicDevice();
         for(const auto& mesh:candidate.resources.meshes)
         {
@@ -319,12 +351,9 @@ private:
                 newMeshes.emplace_back(candidate.scene->GetMeshAsset(mesh.name));
             }
         }
-        if (!PrepareShaders(candidate, backend, shaderGuids, newShaders))
-            return false;
         if(!device->ProjectRenderPassRuntime().Prepare(*device,*candidate.scene,candidate.frame,device->GetEffectiveFramesInFlight(),
             {candidate.width,candidate.height},candidate.epoch,candidate.error))return false;
         for(auto& mesh:newMeshes)mesh.release();
-        candidate.scene->SyncShaderAssetsFromShaderManager();
         committed=true;
         return true;
     }
@@ -332,6 +361,19 @@ private:
     std::shared_ptr<Request> m_Candidate;
     Phase m_Phase;
 };
+
+std::unordered_set<std::string> VansSceneRenderResourceProjector::InspectConsumerMeshes(VansScene& scene,
+    const std::vector<Vans::VansSceneMeshResourceRequest>& requests)
+{
+    std::unordered_set<std::string> missing;
+    for (const auto& request : requests)
+    {
+        const auto* mesh = dynamic_cast<const VansMesh*>(scene.GetMeshAsset(request.name));
+        if (!mesh || !mesh->HasGpuGeometry())
+            missing.insert(request.assetGuid);
+    }
+    return missing;
+}
 
 VansSceneRenderResourceProjector::ConsumerTextureChanges VansSceneRenderResourceProjector::InspectConsumerTextures(
     VansScene& scene, const std::vector<Vans::VansSceneTextureResourceRequest>& requests)
@@ -431,7 +473,8 @@ VansSceneRenderResourceApplyStatus VansSceneRenderResourceProjector::Advance(con
             return Status::Failed;
         }
         // 运行时已经发布消费者。即使后端停止，也保留它们持有的纹理。
-        Transaction::ReleaseColdTextures(candidate->stagedTextures);
+        Transaction::ReleaseStagedAssets(candidate->stagedTextures);
+        Transaction::ReleaseStagedAssets(candidate->stagedMeshes);
         candidate->stagedShaders.clear();
         candidate->structureStaged = false;
         candidate->restoreStreamsOnCancel = false;

@@ -24,26 +24,34 @@ public:
 private:
 	void Refresh(Vans::EditorAPI::IGAFEditorAPI& editorAPI);
 	void ApplyOperation(const Vans::EditorAPI::GAFEditorOperationResult& result);
+	bool Save(Vans::EditorAPI::IGAFEditorAPI& editorAPI);
+	void CompleteClose();
+	void ResetGraphView();
 	void DrawMenuBar(Vans::EditorAPI::IGAFEditorAPI& editorAPI);
 	void DrawToolbar(Vans::EditorAPI::IGAFEditorAPI& editorAPI);
 	void DrawOverview();
 	void DrawProperties(
 		Vans::EditorAPI::IGAFEditorAPI& editorAPI,
 		Vans::EditorAPI::IAssetEditorAPI& assetAPI);
+	void DrawMap(Vans::EditorAPI::IGAFEditorAPI& editorAPI,
+		const Vans::EditorAPI::GAFEditorFieldSnapshot& field);
 	void DrawProperty(
 		Vans::EditorAPI::IGAFEditorAPI& editorAPI,
 		Vans::EditorAPI::IAssetEditorAPI& assetAPI,
-		Vans::EditorAPI::GAFEditorFieldSnapshot field);
-	void DrawStructuredChildren(
-		Vans::EditorAPI::IGAFEditorAPI& editorAPI,
-		Vans::EditorAPI::IAssetEditorAPI& assetAPI,
-		const std::string& tableId,
-		const std::vector<Vans::EditorAPI::GAFEditorFieldSnapshot>& children);
+		const Vans::EditorAPI::GAFEditorFieldSnapshot& field,
+		unsigned depth = 0);
 	void DrawDiagnostics() const;
 	void DrawDiff(Vans::EditorAPI::IGAFEditorAPI& editorAPI);
 	void DrawGraph(
 		Vans::EditorAPI::IGAFEditorAPI& editorAPI,
 		Vans::EditorAPI::IAssetEditorAPI& assetAPI);
+	void DrawGraphOutline();
+	void AddGraphNode(Vans::EditorAPI::IGAFEditorAPI& editorAPI, const std::string& type);
+	void DrawGraphPalette(Vans::EditorAPI::IGAFEditorAPI& editorAPI);
+	void DrawGraphCanvas(Vans::EditorAPI::IGAFEditorAPI& editorAPI, float height);
+	void DrawGraphInspector(Vans::EditorAPI::IGAFEditorAPI& editorAPI,
+		Vans::EditorAPI::IAssetEditorAPI& assetAPI);
+	void DrawGraphResults();
 	void DrawGraphPropertyEditor(Vans::EditorAPI::IGAFEditorAPI& editorAPI);
 	void ApplyGraphOperation(
 		Vans::EditorAPI::IGAFEditorAPI& editorAPI,
@@ -59,13 +67,20 @@ private:
 	bool m_IsOpen = false;
 	bool m_NeedsRefresh = false;
 	bool m_CloseRequested = false;
+	bool m_FocusRequested = false;
+	bool m_SelectGraphOnOpen = false;
 	std::string m_Path;
+	std::string m_PendingOpenPath;
 	std::string m_BaselineCanonicalJson;
 	std::string m_LastError;
 	Vans::EditorAPI::GAFEditorDocumentSnapshot m_Document;
 	Vans::EditorAPI::GAFSemanticDiffResult m_Diff;
 	std::unordered_map<std::string, std::size_t> m_ArraySelection;
+	std::string m_MapKeyDraft;
+	int m_MapValueType = 0;
 	std::vector<std::string> m_TagCatalog;
+	std::string m_TagPickerSearch;
+	std::string m_AssetPickerSearch;
 	bool m_StructuredEditorOpen = false;
 	std::string m_StructuredPath;
 	Vans::EditorAPI::GAFEditorValueKind m_StructuredKind =

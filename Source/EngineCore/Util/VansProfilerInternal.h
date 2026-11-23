@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <cstdio>
 #include <cmath>
+#include <cstring>
 
 // Profiler 内部名称复制与时间戳运算，保留字节截断、空值和 tick 精度。
 namespace Vans::ProfilerDetail
@@ -28,7 +28,11 @@ namespace Vans::ProfilerDetail
     {
         if (destination == nullptr || destinationSize == 0u)
             return;
-        std::snprintf(destination, destinationSize, "%s", source != nullptr ? source : "?");
+        if (!source) source = "?";
+        uint32_t length = 0;
+        while (length + 1 < destinationSize && source[length]) ++length;
+        std::memcpy(destination, source, length);
+        destination[length] = '\0';
     }
 
     inline int64_t GpuTimestampDelta(uint64_t value, uint64_t reference, uint32_t validBits)

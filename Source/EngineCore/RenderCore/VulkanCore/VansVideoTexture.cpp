@@ -3,7 +3,9 @@
 #include "../../MediaCore/VansMediaDecodeSession.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
+#include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace VansGraphics
 {
@@ -36,11 +38,10 @@ bool VansVideoTexture::Open(VansVKDevice* device,
     Close();
     m_VkDevice = device;
     m_Loop = loop;
+    m_AutoPlay = autoPlay;
     m_IsSrgb = isSrgb;
     m_PlayTime = 0.0;
     m_ShouldStop.store(false);
-    m_NeedRestart.store(false);
-    m_SeekRequestSeconds.store(-1.0);
 
     auto decodeSession = std::make_unique<VansEngine::VansMediaDecodeSession>();
     std::string error;
@@ -102,8 +103,7 @@ bool VansVideoTexture::Open(VansVKDevice* device,
     m_IsReady.store(true);
 
     // ── 3. 启动后台解码线程 ──────────────────────────────────────────────────
-    if (autoPlay)
-        m_Playing.store(true);
+    m_Transport.store(autoPlay ? Transport::Playing : Transport::Paused);
 
     m_DecodeThread = std::thread(&VansVideoTexture::DecodeThreadFunc, this);
 
@@ -119,8 +119,11 @@ bool VansVideoTexture::Open(VansVKDevice* device,
 void VansVideoTexture::Close()
 {
     // 通知后台线程退出
-    m_ShouldStop.store(true);
-    m_Playing.store(false);
+    {
+        std::lock_guard lock(m_QueueMutex);
+        m_ShouldStop.store(true);
+        m_Transport.store(Transport::Paused);
+    }
     m_ProducerCv.notify_all();
 
     if (m_DecodeThread.joinable())
@@ -131,9 +134,9 @@ void VansVideoTexture::Close()
     // 清空帧队列
     {
         std::lock_guard<std::mutex> lock(m_QueueMutex);
-        while (!m_FrameQueue.empty())
-            m_FrameQueue.pop();
-		RecycleFramePixelsLocked(m_LastFramePixels);
+        QueueSeekLocked(0.0);
+        m_SeekRequest.reset();
+        RecycleFramePixelsLocked(m_LastFramePixels);
         ClearFramePixelPoolLocked();
     }
 
@@ -144,6 +147,7 @@ void VansVideoTexture::Close()
     m_Height       = 0;
     m_VideoDuration = 0.0;
     m_PlayTime     = 0.0;
+    m_PlaybackRate = 1.0;
     m_HasPendingUpload = false;
     m_UploadRecorded = false; m_PendingRadianceChange = m_RecordedRadianceChange = 0.0f;
     std::vector<uint8_t>().swap(m_LastFramePixels);
@@ -155,120 +159,199 @@ void VansVideoTexture::Close()
     }
 }
 
-// ===========================================================================
-// Stop — 停止播放并将解码位置重置到视频起点
-//
-// 与 Pause() 的区别：Pause 仅暂停，保留当前播放进度；
-// Stop 额外通知解码线程 seek 回第 0 帧，下次 Play() 从头开始。
-// 主线程调用安全（m_PlayTime 仅主线程写）。
-// ===========================================================================
-void VansVideoTexture::Stop()
+double VansVideoTexture::GetSourcePosition() const
 {
-    if (!m_IsReady.load())
-        return;
+    if (m_Loop && m_VideoDuration > 0.0 && m_PlayTime > m_VideoDuration)
+        return std::fmod(m_PlayTime, m_VideoDuration);
+    return ClampPosition(m_PlayTime);
+}
 
-    // 1. 停止播放
-    m_Playing.store(false);
+double VansVideoTexture::ClampPosition(double seconds) const
+{
+    return std::clamp(seconds, 0.0, std::max(0.0, m_VideoDuration));
+}
 
-    // 2. 通知解码线程执行 seek 回起点并重置 ptsOffset
-    m_NeedRestart.store(true);
-    m_ProducerCv.notify_all();
-
-	std::lock_guard<std::mutex> pendingLock(m_PendingFrameMutex);
-
-    // 3. 清空主线程侧的待显示帧队列（旧帧已不需要）
+void VansVideoTexture::QueueSeekLocked(double seconds)
+{
+    ++m_TransportEpoch;
+    m_SeekRequest = seconds;
+    m_DecodeEnded = false;
+    m_DecodeFailed = false;
+    m_Finished = false;
+    m_SamplePresentedTime.reset();
+    RecycleFramePixelsLocked(m_SampleFrame.pixels);
+    while (!m_FrameQueue.empty())
     {
-        std::lock_guard<std::mutex> lock(m_QueueMutex);
-        while (!m_FrameQueue.empty())
-        {
-            VideoFrameData frame = std::move(m_FrameQueue.front());
-            m_FrameQueue.pop();
-            RecycleFramePixelsLocked(frame.pixels);
-        }
-        RecycleFramePixelsLocked(m_LastFramePixels);
+        RecycleFramePixelsLocked(m_FrameQueue.front().pixels);
+        m_FrameQueue.pop();
     }
-
-    // 4. 重置播放时间（仅主线程写）
-    m_PlayTime = 0.0;
     m_HasPendingUpload = false;
     m_PendingRadianceChange = 0.0f;
 }
 
-bool VansVideoTexture::Seek(double seconds)
+void VansVideoTexture::Play()
 {
-	if (!m_IsReady.load()) return false;
-	const double target = std::clamp(seconds, 0.0, std::max(0.0, m_VideoDuration));
-	std::lock_guard<std::mutex> pendingLock(m_PendingFrameMutex);
-	{
-		std::lock_guard<std::mutex> lock(m_QueueMutex);
-		while (!m_FrameQueue.empty())
-		{
-			VideoFrameData frame = std::move(m_FrameQueue.front());
-			m_FrameQueue.pop();
-			RecycleFramePixelsLocked(frame.pixels);
-		}
-		RecycleFramePixelsLocked(m_LastFramePixels);
-	}
-	m_PlayTime = target;
-	m_HasPendingUpload = false;
-	m_PendingRadianceChange = 0.0f;
-	m_SeekRequestSeconds.store(target);
-	m_ProducerCv.notify_all();
-	return true;
+    if (!IsReady() || IsPlaying())
+        return;
+    {
+        std::lock_guard pendingLock(m_PendingFrameMutex);
+        std::lock_guard queueLock(m_QueueMutex);
+        if (m_Transport.load() == Transport::Sampling || m_Finished || m_DecodeFailed)
+        {
+            m_PlayTime = m_Finished ? 0.0 : GetSourcePosition();
+            QueueSeekLocked(m_PlayTime);
+        }
+        m_Transport.store(Transport::Playing);
+    }
+    m_ProducerCv.notify_one();
 }
 
-// ===========================================================================
-// Tick — 推进播放时间，挑选队列中 pts <= m_PlayTime 的最新帧
-// ===========================================================================
-bool VansVideoTexture::Tick(double deltaTime)
+void VansVideoTexture::Pause()
 {
-    if (!m_IsReady.load() || !m_Playing.load())
+    if (m_Transport.load() == Transport::Paused)
+        return;
+    {
+        std::lock_guard pendingLock(m_PendingFrameMutex);
+        std::lock_guard queueLock(m_QueueMutex);
+        if (m_Transport.load() == Transport::Sampling)
+            QueueSeekLocked(GetSourcePosition());
+        m_Transport.store(Transport::Paused);
+    }
+    m_ProducerCv.notify_one();
+}
+
+void VansVideoTexture::Stop()
+{
+    if (!IsReady())
+        return;
+    {
+        std::lock_guard pendingLock(m_PendingFrameMutex);
+        std::lock_guard queueLock(m_QueueMutex);
+        m_Transport.store(Transport::Paused);
+        m_PlayTime = 0.0;
+        QueueSeekLocked(m_PlayTime);
+    }
+    m_ProducerCv.notify_one();
+}
+
+bool VansVideoTexture::Seek(double seconds)
+{
+    if (!IsReady() || !std::isfinite(seconds))
+        return false;
+    {
+        std::lock_guard pendingLock(m_PendingFrameMutex);
+        std::lock_guard queueLock(m_QueueMutex);
+        if (m_Transport.load() == Transport::Sampling)
+            m_Transport.store(Transport::Paused);
+        m_PlayTime = ClampPosition(seconds);
+        QueueSeekLocked(m_PlayTime);
+    }
+    m_ProducerCv.notify_one();
+    return true;
+}
+
+bool VansVideoTexture::RequestSampleAt(double seconds)
+{
+    if (!IsReady() || !std::isfinite(seconds))
         return false;
 
-    m_PlayTime += deltaTime * m_PlaybackRate;
+    // Consecutive clock samples reuse decoded frames. Scrubs that overtake
+    // the cursor by a large interval or move before its cached frame seek.
+    constexpr double SequentialWindowSeconds = 0.5;
+    const double target = ClampPosition(seconds);
+    if (m_Transport.load() == Transport::Sampling)
+    {
+        std::lock_guard queueLock(m_QueueMutex);
+        if (target == m_SampleTarget)
+            return !m_DecodeFailed;
+        const double earliest = m_SampleFrame.pixels.empty()
+            ? m_SamplePresentedTime.value_or(m_SampleTarget)
+            : m_SampleFrame.pts;
+        if (!m_DecodeFailed && target >= earliest &&
+            target - m_SampleTarget <= SequentialWindowSeconds)
+        {
+            m_PlayTime = m_SampleTarget = target;
+            m_ProducerCv.notify_one();
+            return true;
+        }
+    }
+    {
+        std::lock_guard pendingLock(m_PendingFrameMutex);
+        std::lock_guard queueLock(m_QueueMutex);
+        m_PlayTime = m_SampleTarget = target;
+        QueueSeekLocked(target);
+        m_Transport.store(Transport::Sampling);
+    }
+    m_ProducerCv.notify_one();
+    return true;
+}
 
-    // 从队列中取出所有已到期帧，仅保留最新一帧用于渲染（追帧）
+bool VansVideoTexture::Tick(double deltaTime)
+{
+    const auto transport = m_Transport.load();
+    if (!IsReady() || transport == Transport::Paused)
+        return false;
+
+    const bool sampling = transport == Transport::Sampling;
+    if (!sampling)
+        m_PlayTime += deltaTime * m_PlaybackRate;
+
     VideoFrameData frameToUpload;
-    bool           hasFrame = false;
-
+    bool consumed = false;
     {
         VANS_PROFILE_SCOPE("Video::Tick.SelectFrameLock", Vans::ProfileCategory::Video);
-        std::lock_guard<std::mutex> lock(m_QueueMutex);
+        std::lock_guard queueLock(m_QueueMutex);
+        auto& selected = sampling ? m_SampleFrame : frameToUpload;
         while (!m_FrameQueue.empty() && m_FrameQueue.front().pts <= m_PlayTime)
         {
-            if (hasFrame)
-            {
-                RecycleFramePixelsLocked(frameToUpload.pixels);
-            }
-            frameToUpload = std::move(m_FrameQueue.front());
+            RecycleFramePixelsLocked(selected.pixels);
+            selected = std::move(m_FrameQueue.front());
             m_FrameQueue.pop();
-            hasFrame = true;
+            consumed = true;
         }
-    }
-
-    if (hasFrame)
-    {
-        VANS_PROFILE_SCOPE("Video::Tick.PublishPendingFrame", Vans::ProfileCategory::Video);
-        // 通知后台线程队列有空位
-        m_ProducerCv.notify_one();
-
-        std::lock_guard<std::mutex> pendingLock(m_PendingFrameMutex);
-        m_PendingRadianceChange=std::min(1.0f,m_PendingRadianceChange+
-            MeasureTextureRadianceChange(m_LastFramePixels,frameToUpload.pixels,m_Width,m_Height,m_IsSrgb));
+        if (sampling && !m_DecodeFailed)
         {
-            std::lock_guard<std::mutex> lock(m_QueueMutex);
-            RecycleFramePixelsLocked(m_LastFramePixels);
+            if (!m_SamplePresentedTime && selected.pixels.empty() && !m_FrameQueue.empty())
+            {
+                // A stream can begin after the requested timestamp.
+                selected = std::move(m_FrameQueue.front());
+                m_FrameQueue.pop();
+                consumed = true;
+            }
+            if (m_DecodeEnded || !m_FrameQueue.empty())
+            {
+                if (!selected.pixels.empty())
+                {
+                    m_SamplePresentedTime = selected.pts;
+                    frameToUpload = std::move(selected);
+                }
+            }
         }
+        else if (!sampling && m_FrameQueue.empty())
+        {
+            m_Finished = m_DecodeEnded && !m_DecodeFailed && m_PlayTime >= m_VideoDuration;
+            if (m_Finished || m_DecodeFailed)
+                m_Transport.store(Transport::Paused);
+        }
+    }
+    if (consumed)
+        m_ProducerCv.notify_one();
+    if (frameToUpload.pixels.empty())
+        return false;
 
-        // 缓存本帧像素：供后续图形命令录制阶段上传，也供面光源 emissive 数组层复用。
-        // 使用 std::move 避免逐字节拷贝整个帧缓冲（1080p ≈ 8 MB）
-        m_LastFramePixels = std::move(frameToUpload.pixels);
-        m_HasPendingUpload = true;
-
-        return true;
+    VANS_PROFILE_SCOPE("Video::Tick.PublishPendingFrame", Vans::ProfileCategory::Video);
+    std::lock_guard pendingLock(m_PendingFrameMutex);
+    m_PendingRadianceChange = std::min(1.0f, m_PendingRadianceChange +
+        MeasureTextureRadianceChange(m_LastFramePixels, frameToUpload.pixels, m_Width, m_Height, m_IsSrgb));
+    {
+        std::lock_guard queueLock(m_QueueMutex);
+        RecycleFramePixelsLocked(m_LastFramePixels);
     }
 
-    return false;
+    m_LastFramePixels = std::move(frameToUpload.pixels);
+    m_PendingPresentationTime = frameToUpload.pts;
+    m_HasPendingUpload = true;
+    return true;
 }
 
 VansVideoUploadResult VansVideoTexture::RecordPendingUploads(VansVKCommandBuffer& cmd, uint32_t frameSlot,
@@ -287,13 +370,14 @@ VansVideoUploadResult VansVideoTexture::RecordPendingUploads(VansVKCommandBuffer
 
     // 将待上传请求移交给本次录制；任何失败都由提交结果恢复一次。
     m_UploadRecorded = true;
+    m_RecordedEpoch = m_TransportEpoch;
     m_RecordedRadianceChange = m_PendingRadianceChange;
     m_HasPendingUpload = false;
     m_PendingRadianceChange = 0.0f;
     const int bytes = m_Width * m_Height * 4;
     if (!RecordFrameUpload(cmd, frameSlot, m_LastFramePixels.data(), bytes))
         throw std::runtime_error("Video texture upload recording failed");
-    const VansVideoUploadResult result{true,m_RecordedRadianceChange,layerMask};
+    const VansVideoUploadResult result{true,m_RecordedRadianceChange,layerMask,m_PendingPresentationTime};
     // 后续仅访问稳定的 GPU 资源，Main 可立即发布下一帧像素。
     pendingLock.unlock();
     for (uint32_t layer = 0; layer < 32; ++layer)
@@ -310,7 +394,7 @@ void VansVideoTexture::ResolveRecordedUploads(bool submitted)
 {
     std::lock_guard<std::mutex> pendingLock(m_PendingFrameMutex);
     if(!m_UploadRecorded)return;
-    if(!submitted && !m_LastFramePixels.empty())
+    if(!submitted && m_RecordedEpoch == m_TransportEpoch && !m_LastFramePixels.empty())
     {
         m_HasPendingUpload=true;
         m_PendingRadianceChange=std::min(1.0f,m_PendingRadianceChange+m_RecordedRadianceChange);
@@ -444,112 +528,90 @@ VkSampler VansVideoTexture::GetSampler()
 // ===========================================================================
 void VansVideoTexture::DecodeThreadFunc()
 {
-    if (!m_DecodeSession)
-    {
-        VANS_LOG_ERROR("[VansVideoTexture] DecodeThreadFunc: 媒体会话未初始化");
-        return;
-    }
-
     const int rgbaBufSize = m_Width * m_Height * 4;
-    double    ptsOffset   = 0.0; // 循环时累加视频总时长，保持 PTS 单调递增
+    double ptsOffset = 0.0;
+    using DecodeStatus = VansEngine::VansMediaDecodeStatus;
 
-    while (!m_ShouldStop.load())
+    for (;;)
     {
-		const double seekSeconds = m_SeekRequestSeconds.exchange(-1.0);
-		if (seekSeconds >= 0.0)
-		{
-			ptsOffset = 0.0;
-			std::string error;
-			if (!m_DecodeSession->Seek(seekSeconds, error))
-				VANS_LOG_WARN("[VansVideoTexture] 视频跳转失败: " << error);
-		}
-        // Stop() 请求：清空队列、复位媒体会话和 ptsOffset。
-        if (m_NeedRestart.exchange(false))
+        VideoFrameData frame;
+        std::optional<double> seek;
+        Transport transport;
+        uint64_t epoch;
         {
-            {
-                std::lock_guard<std::mutex> lock(m_QueueMutex);
-                while (!m_FrameQueue.empty())
-                {
-                    VideoFrameData oldFrame = std::move(m_FrameQueue.front());
-                    m_FrameQueue.pop();
-                    RecycleFramePixelsLocked(oldFrame.pixels);
-                }
-            }
-            ptsOffset = 0.0;
-            std::string error;
-            if (!m_DecodeSession->Reset(error))
-                VANS_LOG_WARN("[VansVideoTexture] 视频复位失败: " << error);
-        }
-
-        // 暂停时不预解码，队列满时等待主线程消费。
-        {
-            std::unique_lock<std::mutex> lock(m_QueueMutex);
-            m_ProducerCv.wait(lock, [this] {
-                return (static_cast<int>(m_FrameQueue.size()) < MAX_QUEUE_SIZE
-                        && m_Playing.load())
-                    || m_ShouldStop.load()
-                    || m_NeedRestart.load()
-                    || m_SeekRequestSeconds.load() >= 0.0;
+            std::unique_lock queueLock(m_QueueMutex);
+            m_ProducerCv.wait(queueLock, [this] {
+                if (m_ShouldStop.load() || m_SeekRequest)
+                    return true;
+                if (m_DecodeEnded || m_DecodeFailed || m_FrameQueue.size() >= MAX_QUEUE_SIZE)
+                    return false;
+                const auto mode = m_Transport.load();
+                return mode == Transport::Playing || (mode == Transport::Sampling &&
+                    (m_FrameQueue.empty() || m_FrameQueue.back().pts <= m_SampleTarget));
             });
             if (m_ShouldStop.load())
-                break;
-            if (m_NeedRestart.load() || m_SeekRequestSeconds.load() >= 0.0)
-                continue;
-        }
+                return;
 
-        VideoFrameData frame;
-        {
-            std::lock_guard<std::mutex> lock(m_QueueMutex);
-            frame.pixels = AcquireFramePixelsLocked(rgbaBufSize);
+            epoch = m_TransportEpoch;
+            transport = m_Transport.load();
+            seek = std::exchange(m_SeekRequest, {});
+            if (!seek)
+                frame.pixels = AcquireFramePixelsLocked(rgbaBufSize);
         }
 
         std::string error;
-        double presentationTime = 0.0;
+        if (seek)
         {
-            VANS_PROFILE_SCOPE("Video::Decode.MediaFrame", Vans::ProfileCategory::Video);
-            const VansEngine::VansMediaDecodeStatus status = m_DecodeSession->DecodeVideoFrame(
-                frame.pixels,
-                presentationTime,
-                VansEngine::VansMediaEndPolicy::StopAtInputEnd,
-                error);
-            if (status == VansEngine::VansMediaDecodeStatus::EndOfStream)
+            ptsOffset = 0.0;
+            if (!m_DecodeSession->Seek(*seek, error))
             {
-                std::lock_guard<std::mutex> lock(m_QueueMutex);
-                RecycleFramePixelsLocked(frame.pixels);
-                if (!m_Loop || m_ShouldStop.load())
-                    break;
-
-                ptsOffset += (m_VideoDuration > 0.0 ? m_VideoDuration : 1.0);
-                if (!m_DecodeSession->Reset(error))
+                std::lock_guard queueLock(m_QueueMutex);
+                if (epoch == m_TransportEpoch && !m_ShouldStop.load())
                 {
-                    VANS_LOG_ERROR("[VansVideoTexture] 循环复位失败: " << error);
-                    break;
+                    m_DecodeFailed = true;
+                    VANS_LOG_ERROR("[VansVideoTexture] 视频跳转失败: " << error);
                 }
-                continue;
             }
-            if (status == VansEngine::VansMediaDecodeStatus::Failed)
-            {
-                std::lock_guard<std::mutex> lock(m_QueueMutex);
-                RecycleFramePixelsLocked(frame.pixels);
-                VANS_LOG_ERROR("[VansVideoTexture] 视频帧解码失败: " << error);
-                break;
-            }
-        }
-
-        if (m_ShouldStop.load() || m_NeedRestart.load() ||
-            m_SeekRequestSeconds.load() >= 0.0)
-        {
-            std::lock_guard<std::mutex> lock(m_QueueMutex);
-            RecycleFramePixelsLocked(frame.pixels);
             continue;
         }
 
-        frame.pts = ptsOffset + presentationTime;
+        double presentationTime = 0.0;
+        DecodeStatus status;
         {
-            VANS_PROFILE_SCOPE("Video::Decode.QueuePush", Vans::ProfileCategory::Video);
-            std::lock_guard<std::mutex> lock(m_QueueMutex);
-            m_FrameQueue.push(std::move(frame));
+            VANS_PROFILE_SCOPE("Video::Decode.MediaFrame", Vans::ProfileCategory::Video);
+            const auto policy = transport == Transport::Sampling
+                ? VansEngine::VansMediaEndPolicy::DrainDecoder
+                : VansEngine::VansMediaEndPolicy::StopAtInputEnd;
+            status = m_DecodeSession->DecodeVideoFrame(frame.pixels, presentationTime, policy, error);
         }
+        const bool loop = status == DecodeStatus::EndOfStream &&
+            transport == Transport::Playing && m_Loop && !m_ShouldStop.load();
+        if (loop && !m_DecodeSession->Reset(error))
+            status = DecodeStatus::Failed;
+
+        VANS_PROFILE_SCOPE("Video::Decode.QueuePush", Vans::ProfileCategory::Video);
+        std::lock_guard queueLock(m_QueueMutex);
+        if (epoch != m_TransportEpoch || m_ShouldStop.load())
+        {
+            RecycleFramePixelsLocked(frame.pixels);
+            continue;
+        }
+        if (status == DecodeStatus::FrameReady)
+        {
+            frame.pts = ptsOffset + presentationTime;
+            m_FrameQueue.push(std::move(frame));
+            continue;
+        }
+        RecycleFramePixelsLocked(frame.pixels);
+        if (status == DecodeStatus::Failed)
+        {
+            m_DecodeFailed = true;
+            VANS_LOG_ERROR("[VansVideoTexture] 视频帧解码失败: " << error);
+        }
+        else if (loop)
+            ptsOffset += m_VideoDuration > 0.0 ? m_VideoDuration : 1.0;
+        else
+            m_DecodeEnded = true;
     }
 }
 

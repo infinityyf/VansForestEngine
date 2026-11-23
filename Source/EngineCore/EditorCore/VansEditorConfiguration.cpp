@@ -69,6 +69,26 @@ bool ReadFiniteFloat(
 	return true;
 }
 
+bool ReadLayoutRatios(const Json& object, std::string_view address,
+	std::initializer_list<std::pair<const char*, float*>> fields, std::string& error)
+{
+	if (!object.is_object() || object.size() != fields.size())
+	{
+		error = std::string(address) + " must contain the exact workspace layout fields";
+		return false;
+	}
+	for (const auto& field : fields)
+	{
+		if (!ReadFiniteFloat(object, field.first, *field.second, address, error, true)) return false;
+		if (*field.second >= 1.0f)
+		{
+			error = std::string(address) + "." + field.first + " must be less than one";
+			return false;
+		}
+	}
+	return true;
+}
+
 bool ReadVector2(
 	const Json& object,
 	std::string_view field,
@@ -165,9 +185,10 @@ bool VansEditorConfiguration::Decode(
 		"scrollbarSize", "grabMinSize", "windowBorderSize", "childBorderSize",
 		"frameBorderSize", "popupBorderSize", "tabBorderSize", "windowTitleAlign",
 		"rowHeight", "headerHeight", "toolbarHeight", "labelRatio",
-		"labelMinimum", "labelMaximum", "stackedPropertyWidth", "hierarchyWidth", "inspectorWidth",
-		"browserTreeWidth", "assetTileWidth", "assetTileHeight", "assetIconSize", "bottomPanelHeight",
-		"animationPreviewSize", "bindingListWidth", "bindingColumnsMinimum",
+		"labelMinimum", "labelMaximum", "stackedPropertyWidth", "dockLeftRatio", "dockRightRatio",
+		"dockFolderRatio", "assetTileWidth", "assetTileHeight", "assetIconSize", "dockBottomRatio",
+		"graphLayout", "terrainLayout", "animationLayout",
+		"animationPreviewSize", "documentWindowSize", "documentMinimumSize", "dialogWindowSize", "dialogMinimumSize", "bindingListWidth", "bindingColumnsMinimum",
 		"startupContentWidth", "startupColumnsMinimum", "startupPanelHeight" }, "style", error) ||
 		!ReadFiniteFloat(style, "windowRounding", next.style.windowRounding, "style", error) ||
 		!ReadFiniteFloat(style, "childRounding", next.style.childRounding, "style", error) ||
@@ -195,14 +216,36 @@ bool VansEditorConfiguration::Decode(
 		{"headerHeight", &next.style.headerHeight}, {"toolbarHeight", &next.style.toolbarHeight},
 		{"labelRatio", &next.style.labelRatio}, {"labelMinimum", &next.style.labelMinimum},
 		{"labelMaximum", &next.style.labelMaximum}, {"stackedPropertyWidth", &next.style.stackedPropertyWidth},
-		{"hierarchyWidth", &next.style.hierarchyWidth}, {"inspectorWidth", &next.style.inspectorWidth},
-		{"browserTreeWidth", &next.style.browserTreeWidth}, {"assetTileWidth", &next.style.assetTileWidth},
+		{"dockLeftRatio", &next.style.dockLeftRatio}, {"dockRightRatio", &next.style.dockRightRatio},
+		{"dockFolderRatio", &next.style.dockFolderRatio}, {"assetTileWidth", &next.style.assetTileWidth},
 		{"assetTileHeight", &next.style.assetTileHeight}, {"assetIconSize", &next.style.assetIconSize},
-		{"bottomPanelHeight", &next.style.bottomPanelHeight},
+		{"dockBottomRatio", &next.style.dockBottomRatio},
 		{"bindingListWidth", &next.style.bindingListWidth}, {"bindingColumnsMinimum", &next.style.bindingColumnsMinimum},
 		{"startupContentWidth", &next.style.startupContentWidth}, {"startupColumnsMinimum", &next.style.startupColumnsMinimum},
 		{"startupPanelHeight", &next.style.startupPanelHeight}})
 		if (!ReadFiniteFloat(style, field.first, *field.second, "style", error, true)) return false;
+	if (!ReadLayoutRatios(style["graphLayout"], "style.graphLayout", {
+		{"leftRatio", &next.style.graphLayout.leftRatio}, {"rightRatio", &next.style.graphLayout.rightRatio},
+		{"resultsRatio", &next.style.graphLayout.resultsRatio}, {"outlineRatio", &next.style.graphLayout.outlineRatio}}, error) ||
+		!ReadLayoutRatios(style["terrainLayout"], "style.terrainLayout", {
+			{"leftRatio", &next.style.terrainLayout.leftRatio}, {"rightRatio", &next.style.terrainLayout.rightRatio},
+			{"bottomRatio", &next.style.terrainLayout.bottomRatio}, {"vegetationRatio", &next.style.terrainLayout.vegetationRatio}}, error) ||
+		!ReadLayoutRatios(style["animationLayout"], "style.animationLayout", {
+			{"leftRatio", &next.style.animationLayout.leftRatio}, {"rightRatio", &next.style.animationLayout.rightRatio},
+			{"timelineRatio", &next.style.animationLayout.timelineRatio}, {"curveRatio", &next.style.animationLayout.curveRatio},
+			{"trackTreeRatio", &next.style.animationLayout.trackTreeRatio},
+			{"resourcesRatio", &next.style.animationLayout.resourcesRatio}}, error)) return false;
+	if (next.style.graphLayout.leftRatio + next.style.graphLayout.rightRatio >= 0.7f ||
+		next.style.terrainLayout.leftRatio + next.style.terrainLayout.rightRatio >= 0.7f ||
+		next.style.animationLayout.leftRatio + next.style.animationLayout.rightRatio >= 0.7f ||
+		next.style.graphLayout.resultsRatio >= 0.6f || next.style.graphLayout.outlineRatio >= 0.8f ||
+		next.style.terrainLayout.bottomRatio >= 0.6f || next.style.terrainLayout.vegetationRatio >= 0.8f ||
+		next.style.animationLayout.timelineRatio >= 0.8f || next.style.animationLayout.curveRatio >= 0.6f ||
+		next.style.animationLayout.trackTreeRatio >= 0.6f || next.style.animationLayout.resourcesRatio >= 0.8f)
+	{
+		error = "style workspace columns and vertical regions leave too little editing space";
+		return false;
+	}
 	if (!ReadVector2(style, "animationPreviewSize", next.style.animationPreviewSize, "style", error) ||
 		next.style.animationPreviewSize[0] <= 0.0f || next.style.animationPreviewSize[1] <= 0.0f)
 	{
@@ -210,12 +253,27 @@ bool VansEditorConfiguration::Decode(
 		return false;
 	}
 	if (next.style.startupColumnsMinimum > next.style.startupContentWidth ||
+		next.style.dockLeftRatio + next.style.dockRightRatio >= 0.7f ||
+		next.style.dockBottomRatio >= 0.6f || next.style.dockFolderRatio >= 0.8f ||
 		next.style.labelRatio >= 1.0f || next.style.labelMinimum > next.style.labelMaximum ||
 		next.style.assetIconSize > next.style.assetTileWidth || next.style.assetIconSize > next.style.assetTileHeight)
 	{
 		error = "style label range, ratio, asset tile or startup dimensions are invalid";
 		return false;
 	}
+	if (!ReadVector2(style, "documentWindowSize", next.style.documentWindowSize, "style", error) ||
+		!ReadVector2(style, "documentMinimumSize", next.style.documentMinimumSize, "style", error) ||
+		!ReadVector2(style, "dialogWindowSize", next.style.dialogWindowSize, "style", error) ||
+		!ReadVector2(style, "dialogMinimumSize", next.style.dialogMinimumSize, "style", error)) return false;
+	for (int axis = 0; axis < 2; ++axis)
+		if (next.style.documentMinimumSize[axis] <= 0.0f ||
+			next.style.documentWindowSize[axis] < next.style.documentMinimumSize[axis] ||
+			next.style.dialogMinimumSize[axis] <= 0.0f ||
+			next.style.dialogWindowSize[axis] < next.style.dialogMinimumSize[axis])
+		{
+			error = "style document/dialog dimensions must be positive and at least the minimum size";
+			return false;
+		}
 
 	const Json& toolbar = root["toolbar"];
 	if (!RequireExactFields(toolbar, { "buttonWidth", "buttonHeight", "buttonSpacing" }, "toolbar", error) ||

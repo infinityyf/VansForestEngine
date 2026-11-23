@@ -1,4 +1,5 @@
 #include "VansEditorWindow.h"
+#include "../../EditorBackend/VansGUIBackEnd.h"
 #include "VansEditorConfiguration.h"
 #include "VansEditorAutomationCameraRoute.h"
 #include "VansEditorAutomationGIMetrics.h"
@@ -8,6 +9,7 @@
 #include "VansEditorWidgets.h"
 #include "VansEditorShellCommandController.h"
 #include "VansEditorShellMenu.h"
+#include "VansEditorWorkspaces.h"
 #include "VansEditorPlayCommandController.h"
 #include "VansEditorPlayToolbar.h"
 #include "VansEditorProjectSwitchController.h"
@@ -72,12 +74,13 @@
 #include "../Util/VansJobSystem.h"
 #include "../EventCore/VansEventBus.h"
 #include <array>
+#include <charconv>
 #include <optional>
 #include <sstream>
+#include <string_view>
 #include "../Util/VansInputManager.h"
 #include "../Util/VansLog.h"
 #include "../RuntimeCore/VansFramePhase.h"
-#include "../RuntimeCore/VansRuntimeFrameScheduler.h"
 
 #include "../AssetCore/VansAssetGuid.h"
 #include "../AssetCore/VansAssetDatabase.h"
@@ -91,6 +94,7 @@
 #include "../SceneCore/VansSceneParentReference.h"
 #include "../AuthoringCore/VansAssetDocumentRegistry.h"
 #include "VansEditorAssetSaveService.h"
+#include "../RuntimeCore/VansRuntimeWindow.h"
 #include "VansEditorHistoryAdapter.h"
 #include "VansSceneEditService.h"
 #include "VansEditorSelectionService.h"
@@ -99,6 +103,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "backends/imgui_impl_glfw.h"
+#include "GLFW/glfw3.h"
 #include "ImGuizmo.h"
 
 #include <iostream>
@@ -122,135 +127,6 @@
 namespace
 {
     Vans::EditorAPI::IEngineEditorAPI& GetMutableEditorAPI();
-
-	class VansEditorRuntimeFramePort final :
-		public Vans::IVansRuntimeFramePort,
-		public Vans::IVansRuntimeFramePreviewPort
-	{
-	  public:
-		explicit VansEditorRuntimeFramePort(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
-			: m_RuntimeFrameAPI(editorAPI), m_RuntimePhysicsAPI(editorAPI)
-		{
-		}
-
-		void SyncPhysicsTransforms(const Vans::VansRuntimeFrameContext&) override
-		{
-			VANS_PROFILE_SCOPE("Physics::SyncRigidBodies", Vans::ProfileCategory::Physics);
-			m_RuntimePhysicsAPI.SyncRuntimePhysicsTransforms();
-		}
-
-		void UpdateNonCameraScripts(const Vans::VansRuntimeFrameContext&) override
-		{
-			VANS_PROFILE_SCOPE("Script::Update", Vans::ProfileCategory::Script);
-			m_RuntimeFrameAPI.UpdateRuntimeNonCameraScripts();
-		}
-
-		void AdvanceCameraRuntime(const Vans::VansRuntimeFrameContext& context) override
-		{
-			m_RuntimeFrameAPI.AdvanceCameraRuntime(context.m_DeltaSeconds);
-		}
-
-		void UpdateActionsEarly(const Vans::VansRuntimeFrameContext& context) override
-		{
-			VANS_PROFILE_SCOPE("GameplayAction::TickEarly", Vans::ProfileCategory::Script);
-			m_RuntimeFrameAPI.UpdateRuntimeActionsEarly(context.m_DeltaSeconds);
-		}
-
-		void PrepareNavigation(const Vans::VansRuntimeFrameContext&) override
-		{
-			m_RuntimeFrameAPI.PrepareRuntimeNavigation();
-		}
-		void UpdateNavigation(const Vans::VansRuntimeFrameContext& context) override
-		{
-			m_RuntimeFrameAPI.UpdateRuntimeNavigation(context.m_DeltaSeconds);
-		}
-
-		void UpdateAI(const Vans::VansRuntimeFrameContext& context) override
-		{
-			VANS_PROFILE_SCOPE("AI::Update", Vans::ProfileCategory::Script);
-			m_RuntimeFrameAPI.UpdateRuntimeAI(context.m_DeltaSeconds);
-		}
-
-		void PrepareCharacterLocomotion(const Vans::VansRuntimeFrameContext& context) override
-		{
-			m_RuntimePhysicsAPI.PrepareRuntimeCharacterLocomotion(context.m_DeltaSeconds);
-		}
-
-		void FlushCharacterControllerTransforms(const Vans::VansRuntimeFrameContext&) override
-		{
-			VANS_PROFILE_SCOPE("Physics::FlushCharacterController", Vans::ProfileCategory::Physics);
-			m_RuntimePhysicsAPI.FlushRuntimeCharacterControllerTransforms();
-		}
-
-		void UpdateTimelinesPostScript(const Vans::VansRuntimeFrameContext& context) override
-		{
-			VANS_PROFILE_SCOPE("Timeline::PostScript", Vans::ProfileCategory::Script);
-			m_RuntimeFrameAPI.UpdateRuntimeTimelinesPostScript(context.m_DeltaSeconds);
-		}
-
-		void RunActionLateContinuation(const Vans::VansRuntimeFrameContext&) override
-		{
-			m_RuntimeFrameAPI.RunRuntimeActionLateContinuation();
-		}
-
-		void BeginCameraControlFrame(const Vans::VansRuntimeFrameContext&) override
-		{
-			m_RuntimeFrameAPI.BeginRuntimeCameraControlFrame();
-		}
-
-		void UpdateCameraScripts(const Vans::VansRuntimeFrameContext&) override
-		{
-			VANS_PROFILE_SCOPE("Script::UpdateCameraScripts", Vans::ProfileCategory::Script);
-			m_RuntimeFrameAPI.UpdateRuntimeCameraScripts();
-		}
-
-		void CaptureCameraControlBase(const Vans::VansRuntimeFrameContext&) override
-		{
-			m_RuntimeFrameAPI.CaptureRuntimeCameraControlBase();
-		}
-
-		void UpdateTimelinesCamera(const Vans::VansRuntimeFrameContext& context) override
-		{
-			VANS_PROFILE_SCOPE("Timeline::Camera", Vans::ProfileCategory::Script);
-			m_RuntimeFrameAPI.UpdateRuntimeTimelinesCamera(context.m_DeltaSeconds);
-		}
-
-		void AdvanceCrowd(const Vans::VansRuntimeFrameContext& context) override
-		{
-			m_RuntimeFrameAPI.AdvanceRuntimeCrowd(context.m_DeltaSeconds);
-		}
-
-		void ResolveCameraControlFrame(const Vans::VansRuntimeFrameContext&) override
-		{
-			m_RuntimeFrameAPI.ResolveRuntimeCameraControlFrame();
-		}
-
-		void UpdatePostScriptControllers(const Vans::VansRuntimeFrameContext& context) override
-		{
-			m_RuntimeFrameAPI.UpdateTimelinePreviewsPostScript(context.m_DeltaSeconds);
-		}
-
-		void UpdateCameraControllers(const Vans::VansRuntimeFrameContext& context) override
-		{
-			m_RuntimeFrameAPI.UpdateTimelinePreviewsCamera(context.m_DeltaSeconds);
-		}
-
-	  private:
-		Vans::EditorAPI::IRuntimeFrameEditorAPI& m_RuntimeFrameAPI;
-		Vans::EditorAPI::IRuntimePhysicsEditorAPI& m_RuntimePhysicsAPI;
-	};
-
-    Vans::EditorAPI::RuntimeSceneDocumentSnapshot BuildRuntimeSceneDocumentSnapshot(
-        const Vans::VansSceneDocument& document)
-    {
-        Vans::EditorAPI::RuntimeSceneDocumentSnapshot snapshot;
-        snapshot.sourcePath = document.SourcePath().string();
-        snapshot.canonicalJson =
-            Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(
-                document.SerializedRootSnapshot()).dump();
-        snapshot.authoringStateId = document.CurrentStateId();
-        return snapshot;
-    }
 
 	bool PublishOpenAssetWorkingCopy(
 		Vans::EditorAPI::IAssetAuthoringEditorAPI& assetAuthoringAPI,
@@ -286,6 +162,13 @@ namespace
         if (!editorAPI)
             throw std::logic_error("Editor API host is not attached");
         return *editorAPI;
+    }
+
+    bool HasUnsavedAssetEdits(const VansGraphics::VansEditorWindowRegistry& windows)
+    {
+        const auto* scriptor = windows.Find<VansGraphics::VansScriptorWindow>();
+        return Vans::VansAssetDocumentRegistry::Get().HasDirtyDocuments() ||
+            (scriptor && scriptor->HasUnsavedChanges());
     }
 
     std::string GetEditorPackageEngineRoot()
@@ -613,32 +496,13 @@ namespace
 }
 
 
-static void glfw_error_callback(int error, const char* description)
-{
-    VANS_LOG_ERROR("GLFW Error " << error << ":" << description);
-}
-
-static bool CheckGraphicsAPI(VansGraphics::GRAPHICS_API api)
-{
-    switch (api)
-    {
-    case VansGraphics::VULKAN:
-        // RenderCore owns Vulkan loader selection and capability validation.
-        // Querying through GLFW here would load the system Vulkan loader before
-        // the optional Streamline interposer can become the single dispatch source.
-        return true;
-    case VansGraphics::INVALIDE:
-    default:
-        return false;
-        break;
-    }
-}
-
 VansGraphics::VansEditorWindowCatalog VansGraphics::VansEditorWindow::m_WindowCatalog;
+VansGraphics::VansEditorWorkspaces VansGraphics::VansEditorWindow::m_Workspaces;
 VansGraphics::VansEditorPackageSession VansGraphics::VansEditorWindow::m_PackageSession;
 VansGraphics::VansEditorPrefabSession VansGraphics::VansEditorWindow::m_PrefabSession;
 std::unique_ptr<VansGraphics::VansEditorConfiguration>
 	VansGraphics::VansEditorWindow::m_EditorConfiguration;
+std::string VansGraphics::VansEditorWindow::m_WindowTitle;
 
 bool VansGraphics::VansEditorWindow::IsWindowOpen(VansEditorWindowId id)
 {
@@ -648,6 +512,20 @@ bool VansGraphics::VansEditorWindow::IsWindowOpen(VansEditorWindowId id)
 bool* VansGraphics::VansEditorWindow::WindowOpenState(VansEditorWindowId id)
 {
 	return m_WindowCatalog.OpenState(id);
+}
+
+void VansGraphics::VansEditorWindow::OpenAndFocusWindow(VansEditorWindowId id)
+{
+    m_WindowCatalog.OpenAndRequestFocus(id);
+}
+
+void VansGraphics::VansEditorWindow::OpenRenderTexturePreview(const Vans::EditorAPI::RenderTextureSourceInfo& source)
+{
+	if (auto* window = Window<VansRenderTexturePreviewWindow>())
+	{
+		*WindowOpenState(VansEditorWindowId::RenderTexturePreview) = true;
+		window->FocusTextureSource(source);
+	}
 }
 
 bool VansGraphics::VansEditorWindow::DrawSceneAnimationPreviewViewportHandle(
@@ -676,7 +554,6 @@ void VansGraphics::VansEditorWindow::RequestSceneLoad(const std::string& scenePa
 	m_SceneLoadSession.Request(scenePath);
 }
 
-VansGraphics::VansBasicWindow VansGraphics::VansEditorWindow::m_VansEditorWindow;
 VansGraphics::VansEditorDebugViewState VansGraphics::VansEditorWindow::m_DebugViewState;
 //支持多个相机
 std::vector<VansGraphics::VansCamera*> VansGraphics::VansEditorWindow::m_Cameras;
@@ -687,12 +564,8 @@ Vans::IVansEditorAPIHost* VansGraphics::VansEditorWindow::m_EditorAPIHost = null
 std::uint64_t VansGraphics::VansEditorWindow::m_RuntimeMultiMeshExpansionScannedStateId = 0;
 VansGraphics::VansEditorProjectSession VansGraphics::VansEditorWindow::m_ProjectSession;
 VansGraphics::VansEditorSceneDocumentSession VansGraphics::VansEditorWindow::m_SceneDocumentSession;
+std::optional<VansGraphics::VansEditorWindow::PendingInspectorSave> VansGraphics::VansEditorWindow::m_PendingInspectorSave;
 VansGraphics::VansEditorSceneLoadSession VansGraphics::VansEditorWindow::m_SceneLoadSession;
-
-VansGraphics::VansBasicWindow& VansGraphics::VansEditorWindow::NativeWindow()
-{
-	return m_VansEditorWindow;
-}
 
 void VansGraphics::VansEditorWindow::EnableSkeletonDebugForAutomation()
 {
@@ -749,7 +622,8 @@ void VansGraphics::VansEditorWindow::ReloadCurrentSceneForEditing()
 
 void VansGraphics::VansEditorWindow::ProcessRuntimeMultiMeshHierarchyExpansion()
 {
-    if (!IsEditing() || m_SceneLoadSession.HasPendingRequest())
+    // Prefab stage edits the authored template and its stable object identities.
+    if (!IsEditing() || HasPrefabSession() || m_SceneLoadSession.HasPendingRequest())
         return;
     auto& editorAPI = GetMutableEditorAPI();
 	Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI = editorAPI;
@@ -903,9 +777,10 @@ void VansGraphics::VansEditorWindow::ProcessRuntimeMultiMeshHierarchyExpansion()
     ReloadCurrentSceneForEditing();
 }
 
-bool VansGraphics::VansEditorWindow::CreateVansEditorWindow(int width, int height, GRAPHICS_API api)
+bool VansGraphics::VansEditorWindow::InitializeEditorShell(Vans::VansRuntimeWindow& window)
 {
 	m_EditorConfiguration.reset();
+	m_WindowTitle.clear();
 	auto configuration = std::make_unique<VansEditorConfiguration>();
 	std::string configurationError;
 	const std::filesystem::path configurationPath = VansEditorConfiguration::ResolveBuiltInPath();
@@ -921,37 +796,8 @@ bool VansGraphics::VansEditorWindow::CreateVansEditorWindow(int width, int heigh
 
     VansConsole::Get().InitializeEventSubscription();
 
-    glfwSetErrorCallback(glfw_error_callback);
-    if (!glfwInit())
-    {
-        return false;
-    }
-
-    // Create window with Vulkan context
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-
-    if (!CheckGraphicsAPI(api))
-    {
-        glfwTerminate();
-        return false;
-    }
-
-    m_VansEditorWindow.m_VansGraphicsHandle = glfwCreateWindow(width, height, "ForestEngine", nullptr, nullptr);
-    if (!m_VansEditorWindow.m_VansGraphicsHandle)
-    {
-        VANS_LOG_ERROR("[Editor] Failed to create GLFW window");
-        m_VansEditorWindow.m_VansGraphicsHandle = nullptr;
-        glfwTerminate();
-        return false;
-    }
-
-    // Initialize input manager — must be BEFORE ImGui GLFW init so ImGui can chain
-    Vans::VansInputManager::Get().Initialize(m_VansEditorWindow.m_VansGraphicsHandle);
-
-    // Register framebuffer resize callback — sets the rebuild flag for the main loop
-    glfwSetFramebufferSizeCallback(m_VansEditorWindow.m_VansGraphicsHandle, [](GLFWwindow*, int, int) {
-        m_VansEditorWindow.m_WindowStatus.swapChainRebuild = true;
-    });
+    // Initialize input before ImGui so its GLFW backend can chain callbacks.
+    Vans::VansInputManager::Get().Initialize(window.GetGLFWWindow());
 
     // Register Physics Pre-Step Callback for Vehicle
     static_cast<Vans::EditorAPI::IRuntimePhysicsEditorAPI&>(GetMutableEditorAPI())
@@ -1040,6 +886,7 @@ void VansGraphics::VansEditorWindow::OpenAssetForAuthoring(const std::string& so
 {
 	const Vans::VansAssetType assetType = Vans::VansAssetDatabase::Classify(sourcePath);
     if (assetType == Vans::VansAssetType::Prefab) { QueuePrefabOpen(sourcePath); return; }
+
 	if (assetType == Vans::VansAssetType::AnimatorController)
 	{
 		if (auto* animationGraphWindow = Window<VansAnimGraphEditorWindow>())
@@ -1066,11 +913,27 @@ void VansGraphics::VansEditorWindow::OpenAssetForAuthoring(const std::string& so
 		if (auto* gameplayActionWindow = Window<VansGameplayActionEditorWindow>())
 			gameplayActionWindow->Open(sourcePath);
 		else VANS_LOG_WARN("[GAFEditor] Gameplay Action Editor is not initialized");
-		if (auto* debuggerWindow = Window<VansGAFDebuggerWindow>())
-			debuggerWindow->SetSimulationSourcePath(sourcePath);
 		return;
 	}
 	VANS_LOG_WARN("[Editor] Unsupported authoring asset: " << sourcePath);
+}
+
+void VansGraphics::VansEditorWindow::SetGAFDebuggerAuthoringSource(const std::string& sourcePath)
+{
+	if (auto* debuggerWindow = Window<VansGAFDebuggerWindow>())
+		debuggerWindow->SetSimulationSourcePath(sourcePath);
+}
+
+void VansGraphics::VansEditorWindow::OpenUIAssetPreview(const std::filesystem::path& sourcePath)
+{
+    if (auto* uiEditor = Window<VansUIEditorWindow>())
+        uiEditor->Open(sourcePath.u8string());
+}
+
+void VansGraphics::VansEditorWindow::OpenConsoleWithFilter(std::string query)
+{
+	if (auto* console = Window<VansConsoleWindow>())
+		console->OpenWithFilter(std::move(query));
 }
 
 void VansGraphics::VansEditorWindow::DrawBuildMenu()
@@ -1079,7 +942,7 @@ void VansGraphics::VansEditorWindow::DrawBuildMenu()
     auto& editorAPI = GetMutableEditorAPI();
 	Vans::EditorAPI::IProjectEditorAPI& projectAPI = editorAPI;
 
-    if (!ImGui::BeginMenu("Build"))
+    if (!ImGui::BeginMenu(u8"构建"))
         return;
 
     const std::string projectRootPath = projectAPI.GetProjectRootPath();
@@ -1105,7 +968,7 @@ void VansGraphics::VansEditorWindow::DrawBuildMenu()
 		context.request.engineRootPath = GetEditorPackageEngineRoot();
 		context.request.scenePath = m_SceneLoadSession.CurrentScenePath();
 		context.sceneDirty = GetSceneDocument() && GetSceneDocument()->IsDirty();
-		context.assetsDirty = Vans::VansAssetDocumentRegistry::Get().HasDirtyDocuments();
+		context.assetsDirty = HasUnsavedAssetEdits(m_WindowRegistry);
 		context.projectDocumentsDirty = projectAPI.GetProjectConfigSnapshot().dirty;
 		const VansEditorPackageStatus& status = m_PackageSession.Execute(context);
 		if (status.outcome == VansEditorPackageOutcome::DirtyScene ||
@@ -1146,6 +1009,7 @@ void VansGraphics::VansEditorWindow::DrawBuildMenu()
 
 void VansGraphics::VansEditorWindow::CreateWindowComponents()
 {
+	m_PendingInspectorSave.reset();
 	m_WindowRegistry.Clear();
 
     // Create the project selector overlay and reset project-session state.
@@ -1154,13 +1018,13 @@ void VansGraphics::VansEditorWindow::CreateWindowComponents()
 	m_WindowRegistry.Add<VansHierachuWindow>();
 	m_WindowRegistry.Add<VansLightWindow>();
 	m_WindowRegistry.Add<VansProjectWindow>();
-	m_WindowRegistry.Add<VansProjectSettingsWindow>();
+	m_WindowRegistry.Add<VansProjectSettingsWindow>(m_DebugViewState);
 	auto& sceneWindow = m_WindowRegistry.Add<VansSceneWindow>(m_DebugViewState);
 	sceneWindow.SetSceneEditService(GetSceneEditService());
 	m_WindowRegistry.Add<VansInspectorWindow>(
-        static_cast<Vans::EditorAPI::IAudioEditorAPI&>(GetMutableEditorAPI()));
+        static_cast<Vans::EditorAPI::IAudioEditorAPI&>(GetMutableEditorAPI()), m_SceneDocumentSession);
 	m_WindowRegistry.Add<VansGBufferWindow>();
-	m_WindowRegistry.Add<VansRenderDebugWindow>();
+	m_WindowRegistry.Add<VansRenderDebugWindow>(m_Workspaces);
 	m_WindowRegistry.Add<VansScriptorWindow>();
 	m_WindowRegistry.Add<VansConsoleWindow>();
 	m_WindowRegistry.Add<VansProfilerWindow>();
@@ -1183,7 +1047,7 @@ void VansGraphics::VansEditorWindow::CreateWindowComponents()
 	m_WindowRegistry.Add<VansAudioDebugWindow>();
 	m_WindowRegistry.Add<VansSkeletonDebugWindow>(m_DebugViewState);
 	m_WindowRegistry.Add<VansParticleDebugWindow>();
-	m_WindowRegistry.Add<VansMotionMatchingDebugWindow>();
+	m_WindowRegistry.Add<VansMotionMatchingDebugWindow>(m_DebugViewState);
 	m_WindowRegistry.Add<VansAIDebugWindow>();
 	m_WindowRegistry.Add<VansRenderTexturePreviewWindow>();
 
@@ -1234,7 +1098,7 @@ void VansGraphics::VansEditorWindow::ProcessPendingSceneLoad()
 	{
 		pendingDocumentLoad = Vans::VansSceneDocumentLoader::Load(
 			scenePath,
-			Vans::VansPrefabEditService::Lookup(editorAPI));
+			Vans::VansPrefabEditService::Lookup(editorAPI), editorAPI.GetSceneProjectIdentity());
 		if (!pendingDocumentLoad)
 		{
 			for (const auto& diagnostic : pendingDocumentLoad.diagnostics)
@@ -1255,7 +1119,7 @@ void VansGraphics::VansEditorWindow::ProcessPendingSceneLoad()
 	operations.loadRuntimeScene = [&](Vans::EditorAPI::RuntimeSceneLoadMode mode)
 	{
 		Vans::EditorAPI::RuntimeSceneLoadRequest request;
-		request.document = BuildRuntimeSceneDocumentSnapshot(*sceneDocument);
+		request.document = sceneDocument->CreateRuntimeSnapshot();
 		request.mode = mode;
 		const Vans::EditorAPI::RuntimeSceneLoadResult result =
 			runtimeSceneAPI.LoadRuntimeScene(request);
@@ -1329,7 +1193,7 @@ void VansGraphics::VansEditorWindow::ProcessPendingProjectLoad()
 	context.request = *pendingRequest;
 	context.hasPrefabSession = HasPrefabSession();
 	context.sceneDirty = GetSceneDocument() && GetSceneDocument()->IsDirty();
-	context.assetsDirty = Vans::VansAssetDocumentRegistry::Get().HasDirtyDocuments();
+	context.assetsDirty = HasUnsavedAssetEdits(m_WindowRegistry);
 	context.projectDocumentsDirty = projectAPI.GetProjectConfigSnapshot().dirty;
 
 	VansEditorProjectSwitchOperations operations;
@@ -1341,7 +1205,12 @@ void VansGraphics::VansEditorWindow::ProcessPendingProjectLoad()
 	{
 		runtimeSceneAPI.UnloadRuntimeProjectResources();
 	};
-	operations.closeProject = [&projectAPI] { projectAPI.CloseProject(); };
+	operations.closeProject = [&projectAPI]
+	{
+		projectAPI.CloseProject();
+		if (auto* settings = Window<VansProjectSettingsWindow>())
+			settings->ResetProjectDrafts();
+	};
 	operations.clearAssetHistories = []
 	{
 		Vans::VansAssetDocumentEditService::ClearAllHistories();
@@ -1369,7 +1238,12 @@ void VansGraphics::VansEditorWindow::ProcessPendingProjectLoad()
 	const VansEditorProjectSwitchResult switchResult =
 		VansEditorProjectSwitchController::Execute(context, operations);
 	if (!switchResult.Opened())
+	{
+		if (switchResult.outcome == VansEditorProjectSwitchOutcome::OpenFailed)
+			if (auto* selector = m_ProjectSession.Selector())
+				selector->ReportOpenFailure(switchResult.projectOpenResult.message);
 		return;
+	}
 	const Vans::EditorAPI::ProjectOpenResult& projectOpenResult =
 		switchResult.projectOpenResult;
 
@@ -1422,8 +1296,11 @@ void VansGraphics::VansEditorWindow::QueueProjectOpenForAutomation(const std::st
 }
 
 std::unique_ptr<VansGraphics::IVansRenderFrameOverlay>
-VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
+VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device, Vans::VansRuntimeWindow& window)
 {
+    m_Workspaces.ApplyPending(m_WindowCatalog);
+    const char* requestedTool = m_WindowCatalog.TakeRequestedFocus();
+
     // Start the Dear ImGui frame
     m_GUIBackEnd->BeginFrame();
 	auto& playModeAPI = static_cast<Vans::EditorAPI::IPlayModeEditorAPI&>(GetMutableEditorAPI());
@@ -1446,6 +1323,11 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
     // of the normal editor windows.
     if (!m_ProjectSession.IsLoaded())
     {
+        if (!m_WindowTitle.empty())
+        {
+            glfwSetWindowTitle(window.GetGLFWWindow(), "ForestEngine");
+            m_WindowTitle.clear();
+        }
         auto& editorAPI = GetMutableEditorAPI();
 		Vans::EditorAPI::IProjectEditorAPI& projectAPI = editorAPI;
         Vans::VansProjectSelector* projectSelector = m_ProjectSession.Selector();
@@ -1471,12 +1353,13 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
             break;
         }
         case Vans::ProjectSelectorResult::Cancelled:
-            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+            window.RequestClose();
             break;
         default:
             break;
         }
 
+        m_GUIBackEnd->SetInputViewport(0, VansGUIViewportInputMode::None);
         playModeAPI.UpdateGameCursorViewport(false);
 
         // Render the ImGui frame (project selector only)
@@ -1518,19 +1401,12 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
         if (opt_fullscreen)
             ImGui::PopStyleVar(2);
 
-        // 提交 DockSpace
         ImGuiIO& io = ImGui::GetIO();
-        if (io.ConfigFlags & ImGuiConfigFlags_DockingEnable)
-        {
-            ImGuiID dockspace_id = ImGui::GetID("MyDockSpace");
-            VansEditorWidgets::BuildInitialDockLayout(dockspace_id, ImGui::GetContentRegionAvail());
-            ImGui::DockSpace(dockspace_id, ImVec2(0.0f, 0.0f), dockspace_flags);
-        }
 
         // 顶部菜单栏
 		const bool editingMode = IsEditing();
 		const bool sceneDocumentReady = editingMode && GetSceneDocument() && GetSceneDocument()->IsHealthy();
-		const bool hasDirtyAssets = Vans::VansAssetDocumentRegistry::Get().HasDirtyDocuments();
+		const bool hasDirtyAssets = HasUnsavedAssetEdits(m_WindowRegistry);
 		std::shared_ptr<Vans::VansOpenAssetDocument> selectedAssetDocument;
 		if (!Vans::VansEditorSelectionService::Get().AssetPath().empty())
 			selectedAssetDocument = Vans::VansAssetDocumentRegistry::Get().Find(Vans::VansEditorSelectionService::Get().AssetPath());
@@ -1552,7 +1428,8 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 				return PublishOpenAssetWorkingCopy(
 					*assetAuthoringAPIAddress, document, error);
 			});
-		const bool hasDirtyProjectDocuments = projectAPI.GetProjectConfigSnapshot().dirty;
+		const auto project = projectAPI.GetProjectConfigSnapshot();
+		const bool hasDirtyProjectDocuments = project.dirty;
 		const std::string& selectedEntityGuid = Vans::VansEditorSelectionService::Get().EntityGuid();
 		const auto selectedAnimationBinding = selectedEntityGuid.empty()
 			? Vans::EditorAPI::AnimationAssetBindingSnapshot{}
@@ -1573,8 +1450,7 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 			[] { ReloadCurrentSceneForEditing(); });
 		VansEditorAuthoringCommandContext authoringCommandContext;
 		authoringCommandContext.hasPrefabSession = HasPrefabSession();
-		authoringCommandContext.sceneDirty =
-			GetSceneDocument() && GetSceneDocument()->IsDirty();
+		authoringCommandContext.sceneDirty = IsSceneDocumentDirty();
 		authoringCommandContext.assetsDirty = hasDirtyAssets;
 		authoringCommandContext.projectDocumentsDirty = hasDirtyProjectDocuments;
 		VansEditorAuthoringCommandOperations authoringCommandOperations;
@@ -1613,8 +1489,19 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 				for (const std::string& error : result.errors)
 					VANS_LOG_ERROR("[AssetSave] " << error);
 			}
+			bool scriptSaved = true;
+			if (result)
+			{
+				if (auto* scriptor = Window<VansScriptorWindow>(); scriptor && scriptor->HasUnsavedChanges())
+				{
+					Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI = editorAPI;
+					scriptSaved = scriptor->SavePendingChanges(scriptLifecycleAPI);
+					if (!scriptSaved) *WindowOpenState(VansEditorWindowId::Scriptor) = true;
+				}
+			}
+			// 脚本由原生命周期接口重载；这里只保留资源文档写盘触发的场景重载。
 			return VansEditorAuthoringSaveStatus{
-				static_cast<bool>(result), result.wroteFile };
+				static_cast<bool>(result) && scriptSaved, result.wroteFile };
 		};
 		authoringCommandOperations.saveProjectDocuments = [&]()
 		{
@@ -1628,9 +1515,9 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 		{
 			ReloadCurrentSceneForEditing();
 		};
-		authoringCommandOperations.requestExit = []
+		authoringCommandOperations.requestExit = [&window]
 		{
-			glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+			window.RequestClose();
 		};
 		authoringCommandOperations.logWarning = [](const std::string& message)
 		{
@@ -1638,6 +1525,17 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 		};
 		auto executeAuthoringCommand = [&](VansEditorAuthoringCommand command)
 		{
+			if (command == VansEditorAuthoringCommand::SaveScene || command == VansEditorAuthoringCommand::SaveAll)
+			{
+				const auto* inspector = Window<VansInspectorWindow>();
+				const auto* document = GetSceneDocument();
+				const auto* edits = GetSceneEditService();
+				if (document && ((inspector && inspector->HasPendingEntityDraft()) || (edits && edits->IsPreparingEdit())))
+				{
+					m_PendingInspectorSave = PendingInspectorSave{command, document, ActiveDocumentToken(), document->CurrentStateId()};
+					return VansEditorAuthoringCommandOutcome::Deferred;
+				}
+			}
 			return VansEditorAuthoringCommandController::Execute(
 				command, authoringCommandContext, authoringCommandOperations);
 		};
@@ -1672,11 +1570,13 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 		shortcutState.sceneDocumentReady = sceneDocumentReady;
 		shortcutState.canUndo = editorHistory.CanUndo();
 		shortcutState.canRedo = editorHistory.CanRedo();
-		if (editingMode && !io.WantTextInput && io.KeyCtrl)
+		if (editingMode && !io.WantTextInput)
 		{
-			shortcutState.savePressed = ImGui::IsKeyPressed(ImGuiKey_S, false);
-			shortcutState.undoPressed = ImGui::IsKeyPressed(ImGuiKey_Z, false);
-			shortcutState.redoPressed = ImGui::IsKeyPressed(ImGuiKey_Y, false);
+			const auto commands = VansEditorShellCommandController::PollAuthoringShortcuts(ImGuiInputFlags_RouteGlobal);
+			const bool saveAll = ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_S, ImGuiInputFlags_RouteGlobal);
+			shortcutState.savePressed = commands.save || saveAll;
+			shortcutState.undoPressed = commands.undo;
+			shortcutState.redoPressed = commands.redo;
 		}
 		const VansEditorShellShortcutResolution shortcut =
 			VansEditorShellCommandController::ResolveShortcut(shortcutState);
@@ -1684,7 +1584,8 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 			VansEditorShellCommandController::Execute(shortcut.command, shellCommandOperations);
 
 		VansEditorShellMenuState menuState;
-		menuState.canSaveScene = sceneDocumentReady && GetSceneDocument()->IsDirty();
+		menuState.workspace = m_Workspaces.Active();
+		menuState.canSaveScene = sceneDocumentReady && authoringCommandContext.sceneDirty;
 		menuState.canSaveAsset = selectedAssetDirty;
 		menuState.canSaveProjectDocuments = hasDirtyProjectDocuments;
 		menuState.canSaveAll = menuState.canSaveScene || hasDirtyAssets || hasDirtyProjectDocuments;
@@ -1706,7 +1607,7 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 		menuState.wireframeMode = &m_DebugViewState.wireframeMode;
 		menuState.vehicleDebugGizmos = &m_DebugViewState.vehicleDebugGizmos;
 
-		VansEditorShellMenu::Draw(menuState, m_WindowCatalog,
+		const auto workspaceRequest = VansEditorShellMenu::Draw(menuState, m_WindowCatalog,
 			[&](const VansEditorShellCommand& command)
 			{
 				VansEditorShellCommandController::Execute(command, shellCommandOperations);
@@ -1726,6 +1627,68 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
 					});
 			});
 
+		m_Workspaces.Request(workspaceRequest);
+
+        // 菜单和工具栏先占据真实高度，再提交剩余工作区。
+        bool initialLayoutBuilt = false;
+        const float statusHeight = VansEditorTheme::Metrics().rowHeight;
+        if (io.ConfigFlags & ImGuiConfigFlags_DockingEnable)
+        {
+            const ImGuiID dockspace_id=ImGui::GetID("MyDockSpace");
+            ImVec2 dockSize = ImGui::GetContentRegionAvail();
+            dockSize.y = std::max(1.0f, dockSize.y-statusHeight-ImGui::GetStyle().ItemSpacing.y);
+            // 主窗由宿主拥有，ImGui 不保证为它更新独立平台窗的 IsMinimized 标志。
+            // 直接消费窗口 owner 的状态，仅派生本帧 dock 标志，不保存第二份最小化状态。
+            const auto frameDockFlags = dockspace_flags |
+                (glfwGetWindowAttrib(window.GetGLFWWindow(), GLFW_ICONIFIED) == GLFW_TRUE
+                    ? ImGuiDockNodeFlags_KeepAliveOnly : ImGuiDockNodeFlags_None);
+            initialLayoutBuilt = m_Workspaces.DrawDockSpace(dockspace_id, dockSize, frameDockFlags);
+        }
+        ImGui::PushStyleColor(ImGuiCol_ChildBg,VansEditorTheme::Color(VansEditorColor::Surface2));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(5.0f*VansEditorTheme::ContentScale(),0));
+        ImGui::BeginChild("##EditorStatus",ImVec2(0,statusHeight),true,
+            ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::AlignTextToFramePadding();
+        const auto* prefabStage = m_PrefabSession.Stage();
+        const std::string sceneName = prefabStage ? prefabStage->asset->sourcePath.stem().u8string() :
+            std::filesystem::u8path(m_SceneLoadSession.CurrentScenePath()).stem().u8string();
+        const bool authoringDirty = authoringCommandContext.sceneDirty || authoringCommandContext.assetsDirty ||
+            authoringCommandContext.projectDocumentsDirty;
+        std::string title = "ForestEngine";
+        if (!project.projectName.empty())
+            title += u8" — " + project.projectName;
+        if (!sceneName.empty())
+            title += (prefabStage ? u8" — Prefab / " : u8" — ") + sceneName;
+        if (authoringDirty)
+            title += " *";
+        if (title != m_WindowTitle)
+        {
+            glfwSetWindowTitle(window.GetGLFWWindow(), title.c_str());
+            m_WindowTitle = std::move(title);
+        }
+
+        ImGui::Text(u8"%s  |  %s  |  已选择 %zu 个对象",
+            authoringDirty ? u8"有未保存修改" : u8"就绪", sceneName.empty() ? u8"未加载场景" : sceneName.c_str(),
+            Vans::VansEditorSelectionService::Get().Snapshot().objects.size());
+        const auto playState = playModeAPI.GetPlayState();
+        const char* modeLabel = playState == Vans::EditorAPI::EnginePlayState::Pause ? u8"暂停" :
+            playState == Vans::EditorAPI::EnginePlayState::Play ? u8"运行" : u8"编辑预览";
+        const float scale = VansEditorTheme::ContentScale();
+        const float modeWidth = ImGui::CalcTextSize(modeLabel).x + 24.0f * scale;
+        const float modeX = ImGui::GetWindowWidth() - modeWidth;
+        if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x < ImGui::GetWindowPos().x + modeX)
+        {
+            ImGui::SameLine(modeX);
+            const ImVec2 dot = ImGui::GetCursorScreenPos();
+            const auto color = playState == Vans::EditorAPI::EnginePlayState::Pause
+                ? VansEditorColor::Warning : VansEditorColor::Success;
+            ImGui::GetWindowDrawList()->AddRectFilled(
+                ImVec2(dot.x, dot.y + 4.0f * scale), ImVec2(dot.x + 8.0f * scale, dot.y + 12.0f * scale),
+                VansEditorTheme::ColorU32(color));
+            ImGui::SetCursorPosX(modeX + 12.0f * scale);
+            ImGui::TextUnformatted(modeLabel);
+        }
+        ImGui::EndChild();ImGui::PopStyleVar();ImGui::PopStyleColor();
         //绘制所有窗口
         for (const auto& window : m_WindowRegistry.All())
             window->Update(editorAPI);
@@ -1734,24 +1697,57 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device)
             VANS_PROFILE_SCOPE(typeid(*window).name(), Vans::ProfileCategory::Editor);
             window->ShowWindow(editorAPI);
         }
+        if (m_PendingInspectorSave)
+        {
+            const auto* document = GetSceneDocument();
+            const auto* edits = GetSceneEditService();
+            const auto* inspector = Window<VansInspectorWindow>();
+            if (document != m_PendingInspectorSave->document || ActiveDocumentToken() != m_PendingInspectorSave->documentToken ||
+                playModeAPI.GetPlayState() != Vans::EditorAPI::EnginePlayState::Edit)
+                m_PendingInspectorSave.reset();
+            else if (!(inspector && inspector->HasPendingEntityDraft()) && !(edits && edits->IsPreparingEdit()))
+            {
+                const auto request = std::move(*m_PendingInspectorSave);
+                m_PendingInspectorSave.reset();
+                if (document->CurrentStateId() == request.originState)
+                    VANS_LOG_WARN("[Editor] Scene save cancelled because the pending Inspector edit was rejected");
+                else
+                    executeAuthoringCommand(request.command);
+            }
+        }
+        if (requestedTool)
+            ImGui::SetWindowFocus(requestedTool);
+        else if (initialLayoutBuilt)
+            ImGui::SetWindowFocus(VansEditorWorkspaces::DefaultFocus(m_Workspaces.Active()));
 
         ImGui::End();
     }
 
 
 
-	auto* cursorSceneWindow = Window<VansSceneWindow>();
-    playModeAPI.UpdateGameCursorViewport(cursorSceneWindow && cursorSceneWindow->IsGameCursorViewportInteractive() &&
-        !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) &&
-        ImGui::GetDragDropPayload() == nullptr);
+    const auto* inputSceneWindow = Window<VansSceneWindow>();
+    const auto inputRegion = inputSceneWindow ? inputSceneWindow->InputRegion() : VansEditorSceneInputRegion{};
+    const bool sceneInteractive = VansEditorWidgets::CanReceiveViewportInput(inputRegion.interaction);
+    // 先结束旧输入来源，再更新运行时 UI 映射，避免跨窗口的按住状态/坐标串用。
+    auto inputMode = VansGUIViewportInputMode::None;
+    if (VansEditorWidgets::CanReceiveViewportCommands(inputRegion.interaction))
+        inputMode = sceneInteractive && playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Play
+            ? VansGUIViewportInputMode::Gameplay : VansGUIViewportInputMode::SceneCommands;
+    m_GUIBackEnd->SetInputViewport(inputRegion.viewportId, inputMode);
+    VansRuntime::VansUISystem::Get().SetSceneViewport(inputRegion.origin.x, inputRegion.origin.y,
+        inputRegion.size.x, inputRegion.size.y);
+    playModeAPI.UpdateGameCursorViewport(sceneInteractive);
 
-    //GUI handle rendeing
+
+    static_cast<Vans::EditorAPI::IRenderEditorAPI&>(GetMutableEditorAPI()).FinishRenderTextureDiagnostics();
     ImGui::Render();
+    m_Workspaces.FinishFrame(m_WindowCatalog);
 
     return m_GUIBackEnd->CaptureDrawData(ImGui::GetDrawData());
 }
 
 void VansGraphics::VansEditorWindow::StartEditorLoop(
+    Vans::VansRuntimeWindow& window,
     VansGraphics::VansCamera& camera,
     VansGraphics::VansRenderSystem& renderSystem)
 {
@@ -1765,29 +1761,18 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;     // Enable Keyboard Controls
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;      // Enable Gamepad Controls
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;         // Enable Docking
-	// Platform viewport renderer callbacks submit Vulkan work directly from Main.
-	// Keep docking, but leave multi-viewport disabled until viewport packets use
-	// the render-system work stream as well.
-	io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
+    // 窗口系统只在 Main 执行；GUI 帧包与 GPU 生命周期由 EditorBackend 独立管理。
+    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
 
-	if (io.IniFilename)
-	{
-		Vans::VansScopedIOContext context(Vans::VansIODomain::UserPreference, "Editor.LoadDockLayout");
-		std::string layout;
-		std::string error;
-		if (Vans::VansFileStorage::ReadAllBytes(std::filesystem::u8path(io.IniFilename),
-			layout, error, std::numeric_limits<int>::max() - 1) && !layout.empty())
-			ImGui::LoadIniSettingsFromMemory(layout.data(), layout.size());
-		// 保留 SDK 自动保存，禁止第一帧再次按路径读取布局。
-		ImGui::GetCurrentContext()->SettingsLoaded = true;
-	}
+	m_Workspaces.Initialize(io.IniFilename, m_WindowCatalog);
 
 	float contentScaleX = 1.0f, contentScaleY = 1.0f;
-	glfwGetWindowContentScale(m_VansEditorWindow.m_VansGraphicsHandle, &contentScaleX, &contentScaleY);
+	glfwGetWindowContentScale(window.GetGLFWWindow(), &contentScaleX, &contentScaleY);
 	VansEditorTheme::Apply(*m_EditorConfiguration, contentScaleX);
 
     //初始化GUI的graphics back end
-    m_GUIBackEnd->InitBackEnd(*m_GraphicsDevice, m_VansEditorWindow.m_VansGraphicsHandle);
+    m_GUIBackEnd->InitBackEnd(*m_GraphicsDevice, window.GetGLFWWindow(), renderSystem);
 	if (!renderSystem.ExecuteRenderThreadTransaction(
 		m_GUIBackEnd->CreateRenderThreadInitialization()))
 	{
@@ -1838,6 +1823,39 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 	unsigned automationPlayReadyFrames=0;
 	bool automationPlayUIActionSent=false;
 	std::chrono::steady_clock::time_point automationPlayConfirmedAt{};
+    // 仅显式原生验证延迟和重复既有 Play 流程；普通启动保持原有行为。
+    unsigned automationPreviewFramesRequired = 0;
+    unsigned automationPlayCycles = 1;
+    unsigned automationPlayCycle = 0;
+    unsigned completedPreviewFrames = 0;
+    std::vector<VansRenderFrameId> automationPreviewFrames;
+    std::string automationPreviewScenePath;
+    std::optional<VansRenderFrameId> automationPlayFirstFrame;
+    bool automationPlayFirstCompleted = false;
+    const auto readAutomationCount = [&](const char* name, unsigned maximum, unsigned& result)
+    {
+        const char* value = std::getenv(name);
+        if (!value) return true;
+        const std::string_view text(value);
+        unsigned count = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), count);
+        if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+            count > maximum || automationPlayObservationSeconds <= 0.0)
+        {
+            VANS_LOG_ERROR("[Editor] Invalid explicit Play automation option: " << name);
+            window.RequestClose();
+            return false;
+        }
+        result = count;
+        return true;
+    };
+    if (!readAutomationCount("FORESTENGINE_AUTOPLAY_PREVIEW_FRAMES", 1000000u, automationPreviewFramesRequired) ||
+        !readAutomationCount("FORESTENGINE_AUTOPLAY_CYCLES", 64u, automationPlayCycles) || !automationPlayCycles)
+    {
+        VANS_LOG_ERROR("[Editor] Play automation requires valid frame counts and at least one cycle");
+        automationPlayObservationSeconds = 0.0;
+        window.RequestClose();
+    }
 	std::optional<std::array<float,6>> automationCameraPose;
 	std::optional<std::array<float,6>> automationPlayCameraPose;
 	bool automationCameraPoseApplied=false;
@@ -1856,7 +1874,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 		else
 		{
 			VANS_LOG_ERROR("[Editor] "<<name<<" requires six finite values: position XYZ, rotation XYZ in degrees");
-			glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+			window.RequestClose();
 		}
 	};
 	readAutomationCameraPose("FORESTENGINE_EDITOR_PREVIEW_CAMERA_POSE",automationCameraPose);
@@ -1884,7 +1902,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             catch(const std::exception& error)
             {
                 VANS_LOG_ERROR("[Editor] Invalid automation camera route: "<<error.what());
-                glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+                window.RequestClose();
             }
         }
 
@@ -1892,7 +1910,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     if(const char* plan=std::getenv("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN");plan&&*plan)
     {
         VANS_LOG_ERROR("[GIEvents] Native event observation requires profiler support in this build");
-        glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+        window.RequestClose();
     }
 #endif
 #if VANS_PROFILER_ENABLED
@@ -1901,7 +1919,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     catch(const std::exception& error)
     {
         VANS_LOG_ERROR("[GIEvents] Invalid native event plan: "<<error.what());
-        glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+        window.RequestClose();
     }
     auto profileOptions = VansRenderProfileCaptureOptions::FromEnvironment();
     const char* rebuildSky = std::getenv("FORESTENGINE_EDITOR_REBUILD_SKY_LIGHTING");
@@ -1920,7 +1938,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         else
         {
             VANS_LOG_ERROR("[Editor] Reflection probe capture view must be 1 or 8–11");
-            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+            window.RequestClose();
         }
     }
     Vans::VansProfileInputWindow automationInputWindow;
@@ -1936,7 +1954,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             end > automationPlayCameraRoute->Duration() + 1.0)
         {
             VANS_LOG_ERROR("[Profiler] Invalid optional route-window diagnostic");
-            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+            window.RequestClose();
         }
         else automationInputWindow = {true, begin, end};
     }
@@ -1946,7 +1964,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         if(!profileOptions.outputDirectory.empty())
         {
             VANS_LOG_ERROR("[GIEvents] Event QA cannot share a detailed stable-profile capture");
-            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+            window.RequestClose();
         }
         *VansEditorWindow::WindowOpenState(VansEditorWindowId::Profiler)=false;
     }
@@ -1986,7 +2004,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         if(!automationPlayCameraRoute || !profileOptions.outputDirectory.empty() || !intervals || !*intervals)
         {
             VANS_LOG_ERROR("[Editor] Route cadence requires a route, present timing output and no detailed profile capture");
-            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+            window.RequestClose();
         }
         else
         {
@@ -2152,34 +2170,110 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     const auto finishAutomationGpuProfileFrame = [&](bool capturedThisFrame)
     {
         if (automationGpuProfile.FinishFrame(capturedThisFrame, renderSystem))
-            glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+            window.RequestClose();
     };
 #endif
 
-    // Main loop
-	while (!glfwWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle))
+    // 系统关闭与菜单退出共用作者门禁；先释放控件焦点，让未提交输入完成原有事务。
+    int closeAfterGuiFrame = -1;
+	while (true)
 	{
-		if (automationPlayConfirmed
+        const bool retryClose = closeAfterGuiFrame >= 0 && ImGui::GetFrameCount() > closeAfterGuiFrame;
+        if (window.ShouldClose() || retryClose)
+        {
+            if (renderSystem.GetState() == VansRenderSystemState::Fatal)
+                break;
+            glfwSetWindowShouldClose(window.GetGLFWWindow(), GLFW_FALSE);
+            automationCloseSeconds = 0.0;
+            automationPlayObservationSeconds = 0.0;
+            if (ImGui::GetActiveID() != 0)
+            {
+                ImGuiContextHook releaseFocus;
+                releaseFocus.Type = ImGuiContextHookType_NewFramePost;
+                releaseFocus.Callback = [](ImGuiContext* context, ImGuiContextHook* hook) {
+                    ImGui::ClearActiveID(); ImGui::RemoveContextHook(context, hook->HookId); };
+                ImGui::AddContextHook(ImGui::GetCurrentContext(), &releaseFocus);
+                closeAfterGuiFrame = ImGui::GetFrameCount();
+            }
+            else
+            {
+                closeAfterGuiFrame = -1;
+                auto& closeAPI = GetMutableEditorAPI();
+                Vans::EditorAPI::IProjectEditorAPI& projectAPI = closeAPI;
+                const auto* inspector = Window<VansInspectorWindow>();
+                VansEditorAuthoringCommandContext closeContext;
+                closeContext.hasPrefabSession = HasPrefabSession();
+                closeContext.sceneDirty = IsSceneDocumentDirty() || (inspector && inspector->HasPendingEntityDraft());
+                closeContext.assetsDirty = HasUnsavedAssetEdits(m_WindowRegistry);
+                closeContext.projectDocumentsDirty = projectAPI.GetProjectConfigSnapshot().dirty;
+                VansEditorAuthoringCommandOperations closeOperations;
+                closeOperations.requestExit = [] {};
+                closeOperations.logWarning = [](const std::string& message) { VANS_LOG_WARN(message); };
+                if (VansEditorAuthoringCommandController::Execute(VansEditorAuthoringCommand::Exit,
+                    closeContext, closeOperations) == VansEditorAuthoringCommandOutcome::Executed)
+                    break;
+            }
+        }
+        if (automationPlayFirstFrame)
+        {
+            if (const auto outcome = renderSystem.GetFrameOutcome(*automationPlayFirstFrame))
+            {
+                if (outcome->status == VansRenderFrameStatus::PresentQueued ||
+                    outcome->status == VansRenderFrameStatus::SubmittedWithoutPresent)
+                {
+                    automationPlayFirstCompleted = true;
+                    const double confirmToObservedCompletionMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - automationPlayConfirmedAt).count();
+                    VANS_LOG("[Editor] Automation Play first completed Editor frame: cycle=" << automationPlayCycle
+                        << " frame=" << automationPlayFirstFrame->Value() << " status="
+                        << (outcome->status == VansRenderFrameStatus::PresentQueued
+                            ? "PresentQueued" : "SubmittedWithoutPresent")
+                        << " confirmToObservedCompletionMs=" << confirmToObservedCompletionMs);
+                }
+                automationPlayFirstFrame.reset();
+            }
+        }
+		if (automationPlayConfirmed && automationPlayObservationSeconds > 0.0
+            && (automationPlayFirstCompleted || (automationPreviewFramesRequired == 0u && automationPlayCycles == 1u))
+            && (automationPlayUIAction.empty() || automationPlayUIActionSent ||
+                (automationPreviewFramesRequired == 0u && automationPlayCycles == 1u))
 			&& std::chrono::duration<double>(std::chrono::steady_clock::now()
 				- automationPlayConfirmedAt).count() >= automationPlayObservationSeconds)
 		{
 			VANS_LOG("[Editor] Automation Play observation completed after "
-				<< automationPlayObservationSeconds << " seconds");
-			glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
-			continue;
+				<< automationPlayObservationSeconds << " seconds; cycle=" << automationPlayCycle);
+            if (automationPlayCycle < automationPlayCycles)
+            {
+                ExecutePlayCommand(VansEditorPlayCommand::Stop);
+                automationPlayRequested = false;
+                automationPlayConfirmed = false;
+                automationPlayUIActionSent = false;
+                automationPlayReadyFrames = 0;
+                completedPreviewFrames = 0;
+                automationPreviewFrames.clear();
+                automationPreviewScenePath.clear();
+                automationPlayFirstFrame.reset();
+                automationPlayFirstCompleted = false;
+                VANS_LOG("[Editor] Automation Stop requested; nextCycle=" << automationPlayCycle + 1u);
+            }
+            else
+            {
+                window.RequestClose();
+                continue;
+            }
 		}
 		if (automationCloseSeconds > 0.0
 			&& std::chrono::duration<double>(std::chrono::steady_clock::now()
 				- automationStartedAt).count() >= automationCloseSeconds)
 		{
 			VANS_LOG("[Editor] Automation close timeout reached");
-			glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+			window.RequestClose();
 			continue;
 		}
 		if (renderSystem.GetState() == VansRenderSystemState::Fatal)
 		{
 			VANS_LOG_ERROR("[Editor] Render system entered a fatal state; closing the editor loop.");
-			glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+			window.RequestClose();
 			continue;
 		}
         VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
@@ -2246,6 +2340,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         }
         Vans::VansProfiler::Get().SetCaptureEnabled(
             profilerFrameActive
+			&& !automationGIEvents && !automationCadenceOutput
 			&& (VansEditorWindow::IsWindowOpen(VansEditorWindowId::Profiler) || automationGpuProfileCapture));
         if(automationCadenceOutput && Vans::VansProfiler::Get().IsCaptureEnabled())
             ++automationCadenceProfiledFrames;
@@ -2264,45 +2359,13 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 
         {
             VANS_PROFILE_SCOPE("Frame::PollEvents", Vans::ProfileCategory::Frame);
-            glfwPollEvents();
-            Vans::VansInputManager::Get().RefreshPolledState();
+            window.PollEvents();
         }
-        Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Input);
 
-        // Resize swap chain?
-        if (m_VansEditorWindow.m_WindowStatus.swapChainRebuild)
-        {
-            int width, height;
-            glfwGetFramebufferSize(m_VansEditorWindow.m_VansGraphicsHandle, &width, &height);
-            if (width > 0 && height > 0)
-            {
-                const bool resized = renderSystem.RequestSurfaceResize(
-                    static_cast<uint32_t>(width),
-                    static_cast<uint32_t>(height));
-				if (!resized)
-				{
-#if VANS_PROFILER_ENABLED
-					finishAutomationGpuProfileFrame(automationGpuProfileCapture);
-#endif
-					glfwWaitEventsTimeout(0.01);
-					continue;
-				}
-
-                // NOTE: internal render resolution is unchanged, so camera aspect ratio
-                // and all SSGI/SSR/GBuffer render targets are unaffected.
-
-                m_VansEditorWindow.m_WindowStatus.swapChainRebuild = false;
-            }
-            else
-            {
-                // Window minimized — skip rendering this frame
-#if VANS_PROFILER_ENABLED
-                finishAutomationGpuProfileFrame(automationGpuProfileCapture);
-#endif
-                glfwWaitEventsTimeout(0.01);
-                continue;
-            }
-        }
+        // Editor WSI 在 GUI 后端根据实际 framebuffer 快照独立更新。
+        // 工具窗尺寸/最小化不能调用引擎的输出 resize，也不能阻止其他可见窗口更新。
+        if (window.HasFramebufferResizeRequest())
+            window.ClearFramebufferResizeRequest();
 
         {
             VANS_PROFILE_SCOPE("JobSystem::ProcessMainThreadJobs", Vans::ProfileCategory::JobSystem);
@@ -2318,7 +2381,6 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 
         auto& editorAPI = GetMutableEditorAPI();
 		Vans::EditorAPI::IPlayModeEditorAPI& playModeAPI = editorAPI;
-		Vans::EditorAPI::IRuntimePhysicsEditorAPI& runtimePhysicsAPI = editorAPI;
 		Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI = editorAPI;
 
         // ── Script update BEFORE CCT flush and BEFORE rendering ──────────
@@ -2332,23 +2394,8 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         //                                      (zero-frame lag)
         //   ④ VansScriptUpdateCameraScripts — camera follows refreshed CCT transform
         //   ⑤ RenderSystem frame build — snapshot and render with up-to-date positions
-		VansEditorRuntimeFramePort framePort(editorAPI);
-		const bool isSceneReady = runtimeSceneAPI.IsRuntimeSceneReady();
-		const Vans::VansRuntimeFramePolicy framePolicy{
-			isSceneReady,
-			isSceneReady && runtimePhysicsAPI.IsRuntimePhysicsRunning(),
-			isSceneReady && playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Play,
-			isSceneReady
-		};
-		const Vans::VansRuntimeFrameContext frameContext{
-			VansGraphics::VansTimer::GetDeltaTime()
-		};
-		Vans::VansRuntimeFrameScheduler::RunGameplay(
-			framePort, &framePort, framePolicy, frameContext);
-		// Noesis IView is Main-affine. Update publishes an immutable render-tree
-		// snapshot that the RT consumes later in this frame.
-		VansRuntime::VansUISystem::Get().Update(
-			static_cast<float>(VansGraphics::VansTimer::GetDeltaTime()));
+		Vans::EditorAPI::IRuntimeFrameEditorAPI& runtimeFrameAPI = editorAPI;
+
 
         // ── Deferred resource & scene loading ───────────────────────────
         // Process pending loads BEFORE command buffer recording.
@@ -2366,7 +2413,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
                 automationGIEvents->BeforeMaintenance();
                 if(automationGIEvents->Finished())
                 {
-                    glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+                    window.RequestClose();
                     continue; // 替换处理前先恢复原场景。
                 }
             }
@@ -2379,7 +2426,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 			!renderSystem.WaitForIdle())
 		{
 			VANS_LOG_ERROR("[Editor] Failed to drain render work before structural scene maintenance.");
-			glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle, true);
+			window.RequestClose();
 			continue;
 		}
 
@@ -2395,18 +2442,47 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 			ProcessPendingSceneLoad();
 			ProcessPrefabRequests();
 		}
+        if (automationPlayObservationSeconds > 0.0 && !automationPlayRequested)
+        {
+            const bool previewReady = m_ProjectSession.IsLoaded() && !m_SceneLoadSession.HasPendingRequest() &&
+                runtimeSceneAPI.IsRuntimeSceneReady() && playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit;
+            if (!previewReady || automationPreviewScenePath != m_SceneLoadSession.CurrentScenePath())
+            {
+                automationPreviewScenePath = previewReady ? m_SceneLoadSession.CurrentScenePath() : std::string{};
+                completedPreviewFrames = 0;
+                automationPreviewFrames.clear();
+            }
+            else
+            {
+                // Editor core 无窗口呈现时也会成功处理帧；此处统计完成结果，不声明 GUI present 或 scanout。
+                automationPreviewFrames.erase(std::remove_if(automationPreviewFrames.begin(), automationPreviewFrames.end(),
+                    [&](VansRenderFrameId frame)
+                    {
+                        const auto outcome = renderSystem.GetFrameOutcome(frame);
+                        if (!outcome) return false;
+                        if (outcome->status == VansRenderFrameStatus::PresentQueued ||
+                            outcome->status == VansRenderFrameStatus::SubmittedWithoutPresent)
+                            ++completedPreviewFrames;
+                        return true;
+                    }), automationPreviewFrames.end());
+            }
+        }
 		if (automationPlayObservationSeconds > 0.0
 			&& !automationPlayRequested
 			&& m_ProjectSession.IsLoaded()
 			&& !m_SceneLoadSession.HasPendingRequest()
 			&& runtimeSceneAPI.IsRuntimeSceneReady()
 			&& playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit
-			&& !m_SceneLoadSession.CurrentScenePath().empty())
+			&& !m_SceneLoadSession.CurrentScenePath().empty()
+            && completedPreviewFrames >= automationPreviewFramesRequired)
 		{
 			VANS_LOG("[Editor] Automation triggering Play after Editor scene load: "
-				<< m_SceneLoadSession.CurrentScenePath());
+				<< m_SceneLoadSession.CurrentScenePath() << " cycle=" << automationPlayCycle + 1u
+                << " completedPreviewFrames=" << completedPreviewFrames);
 			ExecutePlayCommand(VansEditorPlayCommand::Play);
 			automationPlayRequested = true;
+            ++automationPlayCycle;
+            automationPreviewFrames.clear();
 		}
 		if (automationPlayRequested
 			&& !automationPlayConfirmed
@@ -2417,7 +2493,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 			automationPlayConfirmed = true;
 			automationPlayConfirmedAt = std::chrono::steady_clock::now();
 			VANS_LOG("[Editor] Automation Play confirmed: "
-				<< m_SceneLoadSession.CurrentScenePath());
+				<< m_SceneLoadSession.CurrentScenePath() << " cycle=" << automationPlayCycle);
 		}
 		if(automationPlayConfirmed && !automationPlayUIAction.empty() && !automationPlayUIActionSent &&
 			++automationPlayReadyFrames>=3)
@@ -2526,9 +2602,6 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             VANS_PROFILE_SCOPE("Editor::ShaderHotReload", Vans::ProfileCategory::IO);
             shaderHotReloadController.TickAndApply(editorAPI);
         }
-        Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Diagnostics);
-        Vans::VansEventBus::Get().Flush(Vans::VansEventLane::RenderPrep);
-        static_cast<Vans::EditorAPI::IRenderEditorAPI&>(editorAPI).ProcessPendingRenderResourceChanges();
         // Build the editor overlay before publishing the immutable render frame.
         // Editor actions can therefore complete rare ordered RT maintenance
         // while no frame packet is open, and the following extraction captures
@@ -2538,8 +2611,20 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 		std::unique_ptr<IVansRenderFrameOverlay> editorOverlay;
         {
             VANS_PROFILE_SCOPE("Editor::DrawWindows", Vans::ProfileCategory::Editor);
-			editorOverlay = DrawEditorWindows(*m_GraphicsDevice);
+			editorOverlay = DrawEditorWindows(*m_GraphicsDevice, window);
 		}
+        // Editor 完成本帧控件/焦点决议并发布被接受的原生事件，再执行本帧游戏输入。
+        // Script → CCT → Camera 的领域顺序及后续 RenderFrame 发布保持不变。
+        Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Input);
+		runtimeFrameAPI.RunRuntimeGameplayFrame(VansGraphics::VansTimer::GetDeltaTime());
+		// Noesis IView is Main-affine. Update publishes an immutable render-tree
+		// snapshot that the RT consumes later in this frame.
+		VansRuntime::VansUISystem::Get().Update(
+			static_cast<float>(VansGraphics::VansTimer::GetDeltaTime()));
+        Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Diagnostics);
+        Vans::VansEventBus::Get().Flush(Vans::VansEventLane::RenderPrep);
+        static_cast<Vans::EditorAPI::IRenderEditorAPI&>(editorAPI).ProcessPendingRenderResourceChanges();
+
 		// 显式采集在相机仲裁及窗口交互后逐帧覆盖，紧接着发布不可变渲染视图。
 		const std::array<float,6>* automationFramePose=nullptr;
 		if(!m_SceneLoadSession.HasPendingRequest() && runtimeSceneAPI.IsRuntimeSceneReady())
@@ -2581,13 +2666,14 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
                 m_ProjectSession.IsLoaded() && playModeAPI.GetPlayState()==Vans::EditorAPI::EnginePlayState::Edit;
             const bool ready=modeReady && !m_SceneLoadSession.HasPendingRequest() &&
                 runtimeSceneAPI.IsRuntimeSceneReady() && !runtimeSceneAPI.IsRuntimeSceneSwitching();
-            const std::string scope=editorAPI.GetProjectRootPath()+"|"+m_SceneLoadSession.CurrentScenePath()+"|"+
+            const auto& projectAPI = static_cast<Vans::EditorAPI::IProjectEditorAPI&>(editorAPI);
+            const std::string scope=projectAPI.GetProjectRootPath()+"|"+m_SceneLoadSession.CurrentScenePath()+"|"+
                 std::to_string(GetSceneDocument()?GetSceneDocument()->CurrentStateId():0u)+"|"+
                 std::to_string(static_cast<unsigned>(playModeAPI.GetPlayState()));
             try { automationGIEvents->Ready(ready,scope,m_SceneLoadSession.CurrentScenePath()); }
             catch(const std::exception& error) { automationGIEvents->Cancel(error.what(),ready); }
             if(automationGIEvents->Finished())
-            {glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);continue;}
+            {window.RequestClose();continue;}
         }
 #endif
 	{
@@ -2613,9 +2699,16 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 #endif
 			const auto submitResult = renderSystem.SubmitFrame(std::move(editorOverlay));
 			if (submitResult.surfaceResizeRequired)
-				m_VansEditorWindow.m_WindowStatus.swapChainRebuild = true;
+				window.RequestFramebufferResize();
 			if (!submitResult)
 				VANS_LOG_ERROR("[Editor] Render-system frame submission failed.");
+            if (submitResult && automationPlayObservationSeconds > 0.0 && !automationPlayRequested &&
+                automationPreviewFramesRequired > 0u && !m_SceneLoadSession.HasPendingRequest() &&
+                runtimeSceneAPI.IsRuntimeSceneReady() && playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit)
+                automationPreviewFrames.push_back(submitResult.frameId);
+            if (submitResult && automationPlayConfirmed && !automationPlayFirstCompleted && !automationPlayFirstFrame &&
+                !m_SceneLoadSession.HasPendingRequest() && playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Play)
+                automationPlayFirstFrame = submitResult.frameId;
 #if VANS_PROFILER_ENABLED
             if(submitResult && submittedView)
             {
@@ -2664,7 +2757,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
                 {
                     try { automationGIEvents->Finalize(collectAutomationMetadata?collectAutomationMetadata():nlohmann::json::object(),"accepted plan boundary"); }
                     catch(const std::exception& error) { VANS_LOG_ERROR("[GIEvents] Finalization failed: "<<error.what()); }
-                    glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+                    window.RequestClose();
                 }
             }
 #endif
@@ -2688,7 +2781,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
                 if(file){file<<report.dump(2)<<'\n';file.flush();}
                 if(!file)VANS_LOG_ERROR("[Editor] Route cadence report could not be saved");
                 else VANS_LOG("[Editor] Route cadence complete; detailedProfilerFrames="<<automationCadenceProfiledFrames);
-                glfwSetWindowShouldClose(m_VansEditorWindow.m_VansGraphicsHandle,true);
+                window.RequestClose();
             }
 #endif
         }
@@ -2704,17 +2797,19 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     // 所有退出原因都保留未完成采样，不把稳定性拒绝或 Play 观察结束变成无证据退出。
     automationGpuProfile.DumpIncomplete(renderSystem);
 #endif
+    m_Workspaces.Save(m_WindowCatalog);
     m_Cameras.clear();
 
 }
 
-void VansGraphics::VansEditorWindow::DestroyVansEditorWindow()
+void VansGraphics::VansEditorWindow::ShutdownEditorShell()
 {
     Vans::VansAssetDocumentRegistry::Get().ClearWorkingCopyPublisher();
     VansConsole::Get().ShutdownEventSubscription();
 
 	m_ProjectSession.Shutdown();
 	m_PrefabSession.Reset();
+	m_PendingInspectorSave.reset();
 	m_WindowRegistry.Clear();
 
     // Destroy GPU profiler
@@ -2734,12 +2829,6 @@ void VansGraphics::VansEditorWindow::DestroyVansEditorWindow()
         ImGui::DestroyContext();
     }
 
-    if (m_VansEditorWindow.m_VansGraphicsHandle)
-    {
-        glfwDestroyWindow(m_VansEditorWindow.m_VansGraphicsHandle);
-        m_VansEditorWindow.m_VansGraphicsHandle = nullptr;
-    }
-    glfwTerminate();
 	m_EditorConfiguration.reset();
 }
 

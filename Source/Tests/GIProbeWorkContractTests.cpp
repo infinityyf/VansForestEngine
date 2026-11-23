@@ -365,12 +365,12 @@ namespace
     void TextureLightingContentOwnership()
     {
         VansRenderLightFrameData frame;
-        VansRectLight rect{}; rect.m_Position=glm::vec3(20,0,0); rect.m_Color=glm::vec3(1);
+        VansRectLightGPU rect{}; rect.m_Position=glm::vec3(20,0,0); rect.m_Color=glm::vec3(1);
         rect.m_Intensity=1; rect.m_Range=3; rect.m_TextureSlot=7;
         frame.rectLights.push_back(rect); rect.m_Position.x=60; frame.rectLights.push_back(rect);
         VansPointLight point{}; point.m_Position=glm::vec3(-40,0,0); point.m_Color=glm::vec3(1);
         point.m_Intensity=1; point.m_Radius=2; frame.pointLights.push_back(point);
-        VansDirectionalLight sun{}; sun.m_Direction=glm::vec3(0,1,0); sun.m_Color=glm::vec3(1);
+        VansDirectionalLightGPU sun{}; sun.m_Direction=glm::vec3(0,1,0); sun.m_Color=glm::vec3(1);
         sun.m_Intensity=1; frame.directionalLights.push_back(sun);
         VansGILightingChangeTracker tracker; tracker.Update(frame);
         VansGILightingContentChanges content; content.AddRectLayer(7,.02f);
@@ -464,7 +464,7 @@ namespace
         frame.pointLights[0].m_Intensity=1; check(1,"Light-on did not respond immediately");
         frame.pointLights[0].m_Color=glm::vec3(0,0,1); check(1,"Large chromatic change was masked by luminance");
         frame.pointLights[0].m_Position.x=20; check(1,"Light teleport retained old response");
-        VansDirectionalLight sun{}; sun.m_Color=glm::vec3(1); sun.m_Intensity=1; sun.m_Direction=glm::vec3(0,1,0);
+        VansDirectionalLightGPU sun{}; sun.m_Color=glm::vec3(1); sun.m_Intensity=1; sun.m_Direction=glm::vec3(0,1,0);
         frame.directionalLights.push_back(sun); check(1,"Directional addition was treated as smooth motion");
         frame.directionalLights[0].m_Direction=glm::normalize(glm::vec3(.001f,1,0)); check(.125f,"Slow celestial motion discarded accumulation");
         frame.skyLighting.radianceScale=1; tracker.Update(frame);
@@ -526,7 +526,7 @@ namespace
         Check(tracker.Update(frame).local.has_value(), "Spot cone change was ignored");
         frame.spotLights[0].m_IESIntensityScale = 2.0f;
         Check(tracker.Update(frame).local.has_value(), "Spot IES scale was ignored");
-        VansRectLight rect{};
+        VansRectLightGPU rect{};
         rect.m_Position = glm::vec3(100,0,0); rect.m_Range = 10.0f;
         rect.m_HalfWidth = 3.0f; rect.m_HalfHeight = 4.0f; rect.m_Intensity = 1.0f;
         rect.m_Color = glm::vec3(1.0f);
@@ -539,10 +539,10 @@ namespace
         Check(tracker.Update(frame).local.has_value(), "Rect texture LOD change was ignored");
         frame.rectLights[0].m_TwoSided = 1.0f;
         Check(tracker.Update(frame).local.has_value(), "Rect sidedness change was ignored");
-        frame.rectLights[0].m_AttenuationExp = 2.0f;
-        Check(tracker.Update(frame).local.has_value(), "Rect attenuation change was ignored");
+        frame.rectLights[0].m_Intensity *= 0.5f;
+        Check(tracker.Update(frame).local.has_value(), "Prepared Rect radiance change was ignored");
 
-        VansDirectionalLight directional{};
+        VansDirectionalLightGPU directional{};
         directional.m_Direction = glm::vec3(0,1,0); directional.m_Color = glm::vec3(1.0f); directional.m_Intensity = 1.0f;
         frame.directionalLights.push_back(directional);
         Check(tracker.Update(frame).global, "Added directional light did not invalidate global radiance");
@@ -748,11 +748,13 @@ namespace
                 throw std::runtime_error("GI saved settings failed production decode: " + error);
             Check(config.globalIllumination.has_value(), "GI saved settings missing after production decode");
             const auto& decoded = *config.globalIllumination;
+            Check(decoded.regions && decoded.regions->size() == 2, "Authored GI regions did not round trip");
+            const auto& regions = *decoded.regions;
             Check(decoded.mode == VansGIModeName(settings.mode),"GI initialization mode did not round trip");
             Check(decoded.fixedWorldMinProbeSpacing == .5f && decoded.fixedWorldLevelCount == settings.fixedWorld.levelCount &&
                 decoded.fixedWorldResidentPoolMiB == 384 && decoded.fixedWorldSkyTraceMaxDistance == settings.fixedWorld.skyTraceMaxDistance,
                 "Fixed-world settings did not round trip");
-            for (int invalid = 0; invalid < 21; ++invalid)
+            for (int invalid = 0; invalid < 22; ++invalid)
             {
                 auto rejected = json["settings"];
                 auto& gi = rejected["globalIllumination"];
@@ -777,6 +779,7 @@ namespace
                 if (invalid == 18) gi["mode"] = 1;
                 if (invalid == 19) gi["fixedWorld"]["skyTraceMaxDistance"] = -1;
                 if (invalid == 20) gi["fixedWorld"]["skyTraceMaxDistance"] = "invalid";
+                if (invalid == 21) gi["regions"] = nlohmann::json::object();
                 Vans::VansSceneRenderSettingsConfig rejectedConfig;
                 Check(!Vans::VansSceneRenderSettingsConfigReader::Read(Vans::DecodeSerializedValueJson(rejected), rejectedConfig, error) && !error.empty(),
                     "Invalid or obsolete GI placement config was silently accepted");
@@ -785,27 +788,52 @@ namespace
                 decoded.ambientSkyCache.enabled == true && decoded.ambientSkyCache.gridSpacing == 6.0f &&
                 !json["settings"]["globalIllumination"]["ambientSkyCache"].contains("queriesPerFrame"),
                 "Sky cell budget did not round trip through the sole current schema");
-            Check(decoded.regions[0].trace.maxDistance == 83.0f && decoded.regions[0].trace.minVoxelSize == .125f &&
-                decoded.regions[0].trace.scatterMinVoxelSize == 1.5f && decoded.regions[1].trace.maxDistance == 192.0f &&
-                decoded.regions[1].trace.minVoxelSize == 1.0f && decoded.regions[1].trace.scatterMinVoxelSize == 2.0f &&
+            Check(regions[0].trace.maxDistance == 83.0f && regions[0].trace.minVoxelSize == .125f &&
+                regions[0].trace.scatterMinVoxelSize == 1.5f && regions[1].trace.maxDistance == 192.0f &&
+                regions[1].trace.minVoxelSize == 1.0f && regions[1].trace.scatterMinVoxelSize == 2.0f &&
                 !json["settings"]["globalIllumination"]["regions"][0].contains("maxRayDistance"),
                 "Trace settings did not round trip through the current scene schema");
-            Check(decoded.regions[1].worldOnly==true && decoded.regions[0].worldOnly==false,"World region scope lost during explicit save/reload");
-            Check(decoded.regions[1].followView==true && decoded.regions[0].followView==false,"Scrolling mode lost during explicit save/reload");
+            Check(regions[1].worldOnly==true && regions[0].worldOnly==false,"World region scope lost during explicit save/reload");
+            Check(regions[1].followView==true && regions[0].followView==false,"Scrolling mode lost during explicit save/reload");
             Check(decoded.world.enabled==enabled&&decoded.world.voxelSize==.5f&&decoded.world.coverageDistance==128&&decoded.world.extinctionScale==1.25f&&
                 decoded.world.levelCount==4&&decoded.world.maxBricks==2048&&decoded.world.bricksPerFrame==32&&decoded.world.maxTraceSteps==384,"World GI settings lost values during explicit save/reload");
-            Check((decoded.regions[0].mode == "adaptive") == enabled && decoded.placement.minProbeSpacing == 0.125f
+            Check((regions[0].mode == "adaptive") == enabled && decoded.placement.minProbeSpacing == 0.125f
                 && decoded.placement.maxProbeSpacing == 3.25f && decoded.placement.parentProbeMaxSize == 2.75f
                 && decoded.placement.maxProbeUpdatesPerFrame == 777 && decoded.placement.maxRaysPerFrame == 23456,
                 "GI placement lost values during explicit save/reload");
-            Check(decoded.regions.size() == 2 && decoded.regions[0].size.has_value() && !decoded.regions[0].gridDimensions.has_value()
-                && decoded.regions[1].gridDimensions.has_value() && !decoded.regions[1].size.has_value()
-                && decoded.regions[1].enabled == false, "saved derived grid replaced authored region mode");
+            Check(regions[0].size.has_value() && !regions[0].gridDimensions.has_value()
+                && regions[1].gridDimensions.has_value() && !regions[1].size.has_value()
+                && regions[1].enabled == false, "saved derived grid replaced authored region mode");
             api.SaveReflectionProbeConfiguration();
 			const auto reflectionAfter = authoring.Take();
             Check(reflectionAfter.size() == 1 && Vans::EncodeSerializedValueJson<nlohmann::json>(reflectionBefore)
                 == Vans::EncodeSerializedValueJson<nlohmann::json>(reflectionAfter[0].value),
                 "GI configuration changed reflection ownership");
+        }
+        auto empty = api.GetGISettings();
+        empty.regions.clear();
+        empty.selectedRegionIndex = 7;
+        Check(api.ApplyGISettings(empty) && scene->GetGISettings().regions.empty() &&
+            scene->GetGISettings().selectedRegionIndex == 0 &&
+            BuildActiveGIRegionOrder(scene->GetGISettings()).empty(),
+            "An explicit empty GI region array recreated a default probe region");
+        api.SaveGIConfiguration();
+        const auto saved = authoring.Take();
+        Check(saved.size() == 1, "Empty GI region configuration did not stage a scene edit");
+        auto gi = Vans::EncodeSerializedValueJson<nlohmann::json>(saved[0].value);
+        Check(gi["regions"].is_array() && gi["regions"].empty(), "Empty GI region array was not stored");
+        for (bool explicitRegions : {true, false})
+        {
+            if (!explicitRegions) gi.erase("regions");
+            const auto settings = Vans::DecodeSerializedValueJson(nlohmann::json{
+                {"environment", fixture["settings"]["environment"]}, {"globalIllumination", gi}});
+            Vans::VansSceneRenderSettingsConfig config;
+            std::string error;
+            Check(Vans::VansSceneRenderSettingsConfigReader::Read(settings, config, error) &&
+                config.globalIllumination &&
+                config.globalIllumination->regions.has_value() == explicitRegions &&
+                (!explicitRegions || config.globalIllumination->regions->empty()),
+                "GI settings did not distinguish omitted regions from an explicit empty array");
         }
     }
 }

@@ -63,6 +63,7 @@ template<class Owner,size_t Count> std::vector<PcgConfigurationField> ToPublicFi
         PcgConfigurationField field;
         field.name=descriptor.name;
         field.label=tree && descriptor.treeLabel[0]?descriptor.treeLabel:descriptor.label;
+        field.caption=tree && descriptor.treeCaption[0]?descriptor.treeCaption:descriptor.caption;
         field.editorSpeed=descriptor.editorSpeed;field.minimum=descriptor.minimum;field.maximum=descriptor.maximum;
         field.hasMinimum=descriptor.hasMinimum;field.hasMaximum=descriptor.hasMaximum;
         field.editorConstrained=descriptor.editorConstrained;

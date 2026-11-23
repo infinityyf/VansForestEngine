@@ -20,9 +20,9 @@ class VansSceneDocumentLoader
 {
 public:
     static bool IsSceneDocumentFile(const std::filesystem::path& path, std::string* error = nullptr);
-    static SceneDocumentLoadResult Load(const std::filesystem::path& path, VansPrefabLookup prefabLookup = {});
+    static SceneDocumentLoadResult Load(const std::filesystem::path& path, VansPrefabLookup prefabLookup = {}, VansSceneProjectIdentity project = {});
     static SceneDocumentLoadResult Load(const VansReadFileLease& file,
-        const std::filesystem::path& path, VansPrefabLookup prefabLookup = {});
+        const std::filesystem::path& path, VansPrefabLookup prefabLookup = {}, VansSceneProjectIdentity project = {});
     static SceneFileFingerprint Fingerprint(const std::filesystem::path& path, std::string* error = nullptr);
 };
 }

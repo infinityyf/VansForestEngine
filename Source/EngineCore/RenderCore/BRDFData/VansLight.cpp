@@ -1,17 +1,13 @@
 #include "VansLight.h"
-#include "../../../EngineCore/RenderCore/VulkanCore/VansVKDescriptorManager.h"
-#include "../../../EngineCore/RenderCore/VulkanCore/VansDescriptorSetLayouts.h"
 #include "../VansRenderBootstrapSettings.h"
-#include "../../../EngineCore/VansTimer.h"
-#include "../VansCamera.h"
+#include "../../SceneCore/VansSceneLightComponentConfig.h"
 #include "../../Util/VansLog.h"
-#include <iostream>
+#include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
-#include <cstdlib>
 #include <limits>
 
 namespace
@@ -247,18 +243,6 @@ namespace
 		return result;
 	}
 
-	VansGraphics::VansCascadeCameraData MakeFallbackCascadeCamera(const glm::vec3& cameraPosition)
-	{
-		VansGraphics::VansCascadeCameraData camera{};
-		camera.position = cameraPosition;
-		camera.forward = glm::vec3(0.0f, 0.0f, -1.0f);
-		camera.up = glm::vec3(0.0f, 1.0f, 0.0f);
-		camera.verticalFovRadians = glm::radians(45.0f);
-		camera.aspectRatio = 1.0f;
-		camera.nearPlane = 0.01f;
-		camera.farPlane = 10000.0f;
-		return camera;
-	}
 
 	float ClampSpotOuterCutoff(float angle)
 	{
@@ -291,24 +275,41 @@ namespace
 	{
 		const std::size_t paddedByteCount = sizeof(T) * static_cast<std::size_t>(maxCount);
 		assert(offset + paddedByteCount <= payload.size());
-		const size_t copyCount = (std::min)(values.size(), static_cast<size_t>(maxCount));
+		assert(values.size() <= maxCount);
+		const size_t copyCount = values.size();
 		if (copyCount > 0)
 			std::memcpy(payload.data() + offset, values.data(), sizeof(T) * copyCount);
 		offset += paddedByteCount;
 	}
 }
 
-void VansGraphics::VansLightManager::AddDirectionalLight(const VansDirectionalLight& light)
+bool VansGraphics::VansLightManager::AddDirectionalLight(const VansDirectionalLight& light)
 {
-	m_DirectionalLights.push_back(light);
+	if (m_DirectionalLights.size() >= VANS_MAX_DIRECTION_LIGHTS)
+	{
+		VANS_LOG_ERROR("[LightAdmission] Directional capacity exceeded: " << VANS_MAX_DIRECTION_LIGHTS);
+		return false;
+	}
+	float scale = 1.0f;
+    if (!Vans::TryNormalizeSceneDirectScale(light.m_SceneDirectScale, scale))
+        return false;
+    auto source = light;
+    source.m_SceneDirectScale = scale;
+    m_DirectionalLights.push_back(source);
     m_Cookies[0].emplace_back();
     m_CookieTransforms[0].emplace_back(0.0f);
+	return true;
 }
 
-void VansGraphics::VansLightManager::AddPointLight(
+bool VansGraphics::VansLightManager::AddPointLight(
 	const VansPointLight& light,
 	const VansPunctualShadowSettings& shadowSettings)
 {
+	if (m_PointLights.size() >= VANS_MAX_POINT_LIGHTS || m_NextStableLightId == 0)
+	{
+		VANS_LOG_ERROR("[LightAdmission] Point capacity or stable identity exhausted: " << VANS_MAX_POINT_LIGHTS);
+		return false;
+	}
 	VansPointLight gpuLight = light;
 	gpuLight.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
 	m_PointLights.push_back(gpuLight);
@@ -317,31 +318,111 @@ void VansGraphics::VansLightManager::AddPointLight(
 	VansPunctualShadowSettings pointShadowSettings = shadowSettings;
 	pointShadowSettings.updateMode = VansShadowUpdateMode::EveryFrame;
 	m_PointShadowRegistrations.push_back({ m_NextStableLightId++, pointShadowSettings });
+	return true;
 }
 
-void VansGraphics::VansLightManager::AddSpotLight(
+bool VansGraphics::VansLightManager::AddSpotLight(
 	const VansSpotLight& light,
 	const VansPunctualShadowSettings& shadowSettings)
 {
+	if (m_SpotLights.size() >= VANS_MAX_SPOT_LIGHTS || m_NextStableLightId == 0)
+	{
+		VANS_LOG_ERROR("[LightAdmission] Spot capacity or stable identity exhausted: " << VANS_MAX_SPOT_LIGHTS);
+		return false;
+	}
 	VansSpotLight gpuLight = light;
 	gpuLight.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
 	m_SpotLights.push_back(gpuLight);
     m_Cookies[2].emplace_back();
     m_CookieTransforms[2].emplace_back(0.0f);
 	m_SpotShadowRegistrations.push_back({ m_NextStableLightId++, shadowSettings });
+	return true;
 }
 
-void VansGraphics::VansLightManager::AddRectLight(
+bool VansGraphics::VansLightManager::AddRectLight(
 	const VansRectLight& light,
 	const VansPunctualShadowSettings& shadowSettings)
 {
-	VansRectLight gpuLight = light;
-	gpuLight.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
-	gpuLight.m_TextureSlot = -1.0f;
-	m_RectLights.push_back(gpuLight);
+	VansRectLightGPU prepared{};
+	if (m_RectLights.size() >= VANS_MAX_RECT_LIGHTS || m_NextStableLightId == 0 ||
+		!BuildPreparedRectLight(light, prepared))
+	{
+		VANS_LOG_ERROR("[LightAdmission] Rect capacity exhausted or invalid author lighting: count=" << m_RectLights.size()
+			<< " capacity=" << VANS_MAX_RECT_LIGHTS);
+		return false;
+	}
+	VansRectLight authorLight = light;
+	authorLight.m_TextureSlot = -1.0f;
+	m_RectLights.push_back(authorLight);
     m_Cookies[3].emplace_back();
     m_CookieTransforms[3].emplace_back(0.0f);
 	m_RectShadowRegistrations.push_back({ m_NextStableLightId++, shadowSettings });
+	return true;
+}
+
+bool VansGraphics::VansLightManager::ValidateCapacity(std::string* error) const
+{
+	const auto reject = [&](const char* text) { if (error) *error = text; return false; };
+	if (m_DirectionalLights.size() > VANS_MAX_DIRECTION_LIGHTS ||
+		m_PointLights.size() > VANS_MAX_POINT_LIGHTS || m_SpotLights.size() > VANS_MAX_SPOT_LIGHTS ||
+		m_RectLights.size() > VANS_MAX_RECT_LIGHTS)
+		return reject("Light count exceeds the shared CPU/GPU capacity");
+	if (m_PointShadowRegistrations.size() != m_PointLights.size() ||
+		m_SpotShadowRegistrations.size() != m_SpotLights.size() ||
+		m_RectShadowRegistrations.size() != m_RectLights.size())
+		return reject("Light and stable shadow registration identities differ");
+	const size_t counts[] = {m_DirectionalLights.size(),m_PointLights.size(),m_SpotLights.size(),m_RectLights.size()};
+	for (size_t kind = 0; kind < 4; ++kind)
+		if (m_Cookies[kind].size() != counts[kind] || m_CookieTransforms[kind].size() != counts[kind])
+			return reject("Light and cookie identities differ");
+	if (error) error->clear();
+	return true;
+}
+
+bool VansGraphics::VansLightManager::BuildPreparedRectLight(const VansRectLight& source, VansRectLightGPU& output)
+{
+	if (!IsFiniteVec3(source.m_Position) || !IsFiniteVec3(source.m_Normal) ||
+		!IsFiniteVec3(source.m_Right) || !IsFiniteVec3(source.m_Up) || !IsFiniteVec3(source.m_Color) ||
+		!IsFiniteFloat(source.m_HalfWidth) || source.m_HalfWidth <= 0.0f ||
+		!IsFiniteFloat(source.m_HalfHeight) || source.m_HalfHeight <= 0.0f ||
+		!IsFiniteFloat(source.m_WorldScale.x) || source.m_WorldScale.x <= 0.0f ||
+		!IsFiniteFloat(source.m_WorldScale.y) || source.m_WorldScale.y <= 0.0f ||
+		!IsFiniteFloat(source.m_LuminousFluxLumens) || source.m_LuminousFluxLumens < 0.0f ||
+		!IsFiniteFloat(source.m_Range) || source.m_Range <= 0.0f ||
+		!IsFiniteFloat(source.m_TwoSided) || (source.m_TwoSided != 0.0f && source.m_TwoSided != 1.0f) ||
+		!IsFiniteFloat(source.m_TextureSlot) || source.m_TextureSlot < -1.0f ||
+		source.m_TextureSlot >= float(VANS_MAX_RECT_EMISSION_TEXTURES) ||
+		source.m_TextureSlot != std::floor(source.m_TextureSlot) ||
+		!IsFiniteFloat(source.m_TexLodBias) || glm::any(glm::lessThan(source.m_Color, glm::vec3(0.0f))) ||
+		glm::dot(source.m_Normal, source.m_Normal) <= MIN_DIRECTION_LENGTH_SQ ||
+		glm::dot(source.m_Right, source.m_Right) <= MIN_DIRECTION_LENGTH_SQ ||
+		glm::dot(source.m_Up, source.m_Up) <= MIN_DIRECTION_LENGTH_SQ)
+		return false;
+	// 保留项目采用的scene-linear尺度；单双面共分同一份作者总流明。
+	constexpr double photometricToSceneLinear = 0.01;
+	constexpr double pi = 3.14159265358979323846;
+	const double halfWidth = double(source.m_HalfWidth) * double(source.m_WorldScale.x);
+	const double halfHeight = double(source.m_HalfHeight) * double(source.m_WorldScale.y);
+	if (halfWidth > (std::numeric_limits<float>::max)() || halfHeight > (std::numeric_limits<float>::max)()) return false;
+	const double area = 4.0 * halfWidth * halfHeight;
+	const double le = photometricToSceneLinear * double(source.m_LuminousFluxLumens) /
+		(pi * area * (source.m_TwoSided > 0.5f ? 2.0 : 1.0));
+	if (!std::isfinite(le) || le > (std::numeric_limits<float>::max)()) return false;
+	output = {};
+	output.m_Position = source.m_Position;
+	output.m_HalfWidth = static_cast<float>(halfWidth);
+	output.m_Normal = glm::normalize(source.m_Normal);
+	output.m_HalfHeight = static_cast<float>(halfHeight);
+	output.m_Right = glm::normalize(source.m_Right);
+	output.m_Range = source.m_Range;
+	output.m_Up = glm::normalize(source.m_Up);
+	output.m_Intensity = static_cast<float>(le);
+	output.m_Color = source.m_Color;
+	output.m_TwoSided = source.m_TwoSided;
+	output.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
+	output.m_TextureSlot = source.m_TextureSlot;
+	output.m_TexLodBias = source.m_TexLodBias;
+	return true;
 }
 
 bool VansGraphics::VansLightManager::RemoveDirectionalLight(uint32_t index)
@@ -439,7 +520,10 @@ bool VansGraphics::VansLightManager::RemoveRectLight(uint32_t index)
 int VansGraphics::VansLightManager::AcquireRectLightTextureSlot(uint32_t lightIndex)
 {
 	if (lightIndex >= m_RectLights.size())
+	{
+		VANS_LOG_ERROR("[LightAdmission] Rect emission slot requested for invalid light: " << lightIndex);
 		return -1;
+	}
 
 	VansRectLight& light = m_RectLights[lightIndex];
 	const int assignedSlot = static_cast<int>(light.m_TextureSlot);
@@ -460,6 +544,7 @@ int VansGraphics::VansLightManager::AcquireRectLightTextureSlot(uint32_t lightIn
 		light.m_TextureSlot = static_cast<float>(textureSlot);
 		return static_cast<int>(textureSlot);
 	}
+	VANS_LOG_ERROR("[LightAdmission] Rect emission texture capacity exceeded: " << VANS_MAX_RECT_EMISSION_TEXTURES);
 	return -1;
 }
 
@@ -511,43 +596,26 @@ VansGraphics::VansLightManager::ComputeCelestialLightingState(
 	const bool useMoonKey = nightBlend > 0.5f;
 
 	const glm::vec3 moonTint(0.42f, 0.48f, 0.70f);
-	state.sunDirection = sunDirection;
-	state.moonDirection = moonDirection;
 	state.direction = useMoonKey ? moonDirection : sunDirection;
 	state.color = useMoonKey
 		? glm::max(light.m_Color * moonTint, glm::vec3(0.0f))
 		: ComputeAtmosphereSunColor(sunDirection, light.m_Color);
 	state.intensity = (std::max)(
 		light.m_Intensity * (useMoonKey ? 0.035f : 1.0f), 0.0f);
-	state.moonBlend = nightBlend;
-
-	const float moonElevation = SmoothStep01(
-		-0.06f, 0.24f, moonDirection.y);
-	const float nightDiffuseScale = glm::mix(
-		0.018f, 0.065f, moonElevation);
-	state.skyDiffuseScale = glm::mix(
-		1.0f, nightDiffuseScale, nightBlend);
 	return state;
 }
 
-void VansGraphics::VansLightManager::UpdateLightShadowMatrixData(const VansCascadeCameraData& cameraData)
+void VansGraphics::VansLightManager::UpdateLightShadowMatrixData(
+    const VansCascadeCameraData& cameraData, VansPreparedDirectionalLighting& prepared)
 {
 	const int cascadeCount = static_cast<int>(kVansRenderBootstrapSettings.cascadeCount);
 	const float* cascadeSplits = kVansRenderBootstrapSettings.cascadeSplits.data();
 	const int cascadeMapSize = static_cast<int>(kVansRenderBootstrapSettings.cascadeShadowMapSize);
 
-	int directionLightCount = static_cast<int>(m_DirectionalLights.size());
-	if (directionLightCount <= 0)
-		m_MainCelestialLightingState = VansCelestialLightingState{};
-	for (int dirLightIndex = 0; dirLightIndex < directionLightCount; dirLightIndex++)
-	{
-		auto& dirLight = m_DirectionalLights[dirLightIndex];
-		const VansCelestialLightingState celestialState =
-			ComputeCelestialLightingState(dirLight);
-		if (dirLightIndex == 0)
-			m_MainCelestialLightingState = celestialState;
-		auto lightDir = NormalizeLightDirectionSafe(
-			celestialState.direction, glm::vec3(0.0f, -1.0f, 0.0f));
+    for (auto& dirLight : prepared.sceneLights)
+    {
+        const auto lightDir = NormalizeLightDirectionSafe(
+            dirLight.m_Direction, glm::vec3(0.0f, -1.0f, 0.0f));
 
 		dirLight.m_CascadeSplits = glm::vec4(cascadeSplits[0], cascadeSplits[1], cascadeSplits[2], 0.0f);
 
@@ -582,9 +650,10 @@ VansGraphics::VansLightManager::BuildPunctualShadowFrameInput(
 	const VansCascadeCameraData& cameraData)
 {
 	VansRenderPunctualShadowFrameInput frameInput;
+	if (!ValidateCapacity()) return frameInput;
 	frameInput.lights.reserve(m_PointLights.size() + m_SpotLights.size() + m_RectLights.size());
 
-	const uint32_t pointLightCount = static_cast<uint32_t>((std::min)(m_PointLights.size(), static_cast<size_t>(VANS_MAX_POINT_LIGHTS)));
+	const uint32_t pointLightCount = static_cast<uint32_t>(m_PointLights.size());
 	for (uint32_t lightIndex = 0; lightIndex < pointLightCount && lightIndex < m_PointShadowRegistrations.size(); ++lightIndex)
 	{
 		VansPointLight& light = m_PointLights[lightIndex];
@@ -603,7 +672,7 @@ VansGraphics::VansLightManager::BuildPunctualShadowFrameInput(
 		frameInput.lights.push_back(input);
 	}
 
-	const uint32_t spotLightCount = static_cast<uint32_t>((std::min)(m_SpotLights.size(), static_cast<size_t>(VANS_MAX_SPOT_LIGHTS)));
+	const uint32_t spotLightCount = static_cast<uint32_t>(m_SpotLights.size());
 	for (uint32_t lightIndex = 0; lightIndex < spotLightCount && lightIndex < m_SpotShadowRegistrations.size(); ++lightIndex)
 	{
 		VansSpotLight& light = m_SpotLights[lightIndex];
@@ -625,11 +694,11 @@ VansGraphics::VansLightManager::BuildPunctualShadowFrameInput(
 		frameInput.lights.push_back(input);
 	}
 
-	const uint32_t rectLightCount = static_cast<uint32_t>((std::min)(m_RectLights.size(), static_cast<size_t>(VANS_MAX_RECT_LIGHTS)));
+	const uint32_t rectLightCount = static_cast<uint32_t>(m_RectLights.size());
 	for (uint32_t lightIndex = 0; lightIndex < rectLightCount && lightIndex < m_RectShadowRegistrations.size(); ++lightIndex)
 	{
-		VansRectLight& light = m_RectLights[lightIndex];
-		light.m_Normal = NormalizeLightDirectionSafe(light.m_Normal, glm::vec3(0.0f, 0.0f, 1.0f));
+		VansRectLightGPU light{};
+		if (!BuildPreparedRectLight(m_RectLights[lightIndex], light)) return {};
 
 		VansPunctualShadowLightInput input;
 		input.stableLightId = m_RectShadowRegistrations[lightIndex].stableLightId;
@@ -659,45 +728,38 @@ VansGraphics::VansLightManager::BuildPunctualShadowFrameInput(
 	return frameInput;
 }
 
-void VansGraphics::VansLightManager::UpdateLightShadowMatrixData(const glm::vec3& cameraPosition)
+VansGraphics::VansPreparedDirectionalLighting
+VansGraphics::VansLightManager::PrepareDirectionalLighting() const
 {
-	UpdateLightShadowMatrixData(MakeFallbackCascadeCamera(cameraPosition));
-}
-
-std::vector<VansGraphics::VansDirectionalLight>
-VansGraphics::VansLightManager::BuildPreparedDirectionalLights()
-{
-	std::vector<VansDirectionalLight> preparedLights = m_DirectionalLights;
-	if (preparedLights.empty())
-		m_MainCelestialLightingState = VansCelestialLightingState{};
-	for (size_t lightIndex = 0; lightIndex < preparedLights.size(); ++lightIndex)
-	{
-		auto& light = preparedLights[lightIndex];
-		const VansCelestialLightingState celestialState =
-			ComputeCelestialLightingState(light);
-		if (lightIndex == 0)
-			m_MainCelestialLightingState = celestialState;
-		light.m_Direction = celestialState.direction;
-		light.m_Color = celestialState.color;
-		light.m_Intensity = celestialState.intensity;
-	}
-	return preparedLights;
-}
-
-void VansGraphics::VansLightManager::RefreshDerivedLightingState()
-{
-	(void)BuildPreparedDirectionalLights();
+    VansPreparedDirectionalLighting prepared;
+    if (!ValidateCapacity()) return prepared;
+    prepared.sceneLights.reserve(m_DirectionalLights.size());
+    for (const auto& source : m_DirectionalLights)
+    {
+        float scale = 1.0f;
+        if (!Vans::TryNormalizeSceneDirectScale(source.m_SceneDirectScale, scale)) return {};
+        const auto celestial = ComputeCelestialLightingState(source);
+        if (prepared.sceneLights.empty()) prepared.mainCelestial = celestial;
+        VansDirectionalLightGPU light{};
+        light.m_Direction = celestial.direction;
+        light.m_Color = celestial.color;
+        light.m_Intensity = celestial.intensity * scale;
+        for (auto& matrix : light.m_ShadowMatrix) matrix = glm::mat4(1.0f);
+        prepared.sceneLights.push_back(light);
+    }
+    prepared.valid = true;
+    return prepared;
 }
 
 std::size_t VansGraphics::VansLightManager::GetLightBufferPayloadSize()
 {
 	return sizeof(uint32_t) * 4 + sizeof(float) * 4 +
-		sizeof(VansDirectionalLight) * VANS_MAX_DIRECTION_LIGHTS +
+		sizeof(VansDirectionalLightGPU) * VANS_MAX_DIRECTION_LIGHTS +
 		sizeof(VansPointLight) * VANS_MAX_POINT_LIGHTS +
 		sizeof(VansSpotLight) * VANS_MAX_SPOT_LIGHTS +
-		sizeof(VansRectLight) * VANS_MAX_RECT_LIGHTS +
+		sizeof(VansRectLightGPU) * VANS_MAX_RECT_LIGHTS +
 		sizeof(VansPunctualShadowGPU) * VANS_MAX_PUNCTUAL_LIGHTS +
-		sizeof(VansPunctualShadowViewGPU) * VANS_MAX_PUNCTUAL_SHADOW_VIEWS;
+		sizeof(VansPunctualShadowViewGPU) * VANS_MAX_PUNCTUAL_SHADOW_VIEWS + sizeof(WorldLightIndex::Index);
 }
 
 bool VansGraphics::VansLightManager::BuildRenderLightBufferPayload(
@@ -740,36 +802,50 @@ bool VansGraphics::VansLightManager::BuildRenderLightBufferPayload(
 	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_RECT_LIGHTS, frameData.rectLights);
 	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_PUNCTUAL_LIGHTS, shadowData);
 	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_PUNCTUAL_SHADOW_VIEWS, shadowViews);
+	if (frameData.worldLightIndex)
+		AppendFramePayloadBytes(outPayload, offset, frameData.worldLightIndex.get(), sizeof(WorldLightIndex::Index));
+	else
+		offset += sizeof(WorldLightIndex::Index);
 	assert(offset == outPayload.size());
 	return true;
 }
 
 VansGraphics::VansRenderLightFrameData
-VansGraphics::VansLightManager::BuildRenderLightFrameData()
+VansGraphics::VansLightManager::BuildRenderLightFrameData(VansPreparedDirectionalLighting prepared)
 {
-	const std::vector<VansDirectionalLight> preparedDirectionalLights =
-		BuildPreparedDirectionalLights();
 	VansRenderLightFrameData frameData;
-	frameData.directionalLights.assign(
-		preparedDirectionalLights.begin(),
-		preparedDirectionalLights.begin() + (std::min)(
-			preparedDirectionalLights.size(),
-			static_cast<size_t>(VANS_MAX_DIRECTION_LIGHTS)));
-	frameData.pointLights.assign(
-		m_PointLights.begin(),
-		m_PointLights.begin() + (std::min)(m_PointLights.size(), static_cast<size_t>(VANS_MAX_POINT_LIGHTS)));
-	frameData.spotLights.assign(
-		m_SpotLights.begin(),
-		m_SpotLights.begin() + (std::min)(m_SpotLights.size(), static_cast<size_t>(VANS_MAX_SPOT_LIGHTS)));
-	frameData.rectLights.assign(
-		m_RectLights.begin(),
-		m_RectLights.begin() + (std::min)(m_RectLights.size(), static_cast<size_t>(VANS_MAX_RECT_LIGHTS)));
+	if (!prepared.valid || !ValidateCapacity()) return frameData;
+	frameData.directionalLights = std::move(prepared.sceneLights);
+	frameData.pointLights = m_PointLights;
+	frameData.spotLights = m_SpotLights;
+	frameData.rectLights.reserve(m_RectLights.size());
+	for (const auto& source : m_RectLights)
+	{
+		VansRectLightGPU prepared{};
+		if (!BuildPreparedRectLight(source, prepared)) return {};
+		frameData.rectLights.push_back(prepared);
+	}
+	m_WorldLightIndex.Prepare({static_cast<uint32_t>(frameData.pointLights.size()),
+		static_cast<uint32_t>(frameData.spotLights.size()), static_cast<uint32_t>(frameData.rectLights.size())});
+	uint32_t index = 0;
 	for (VansPointLight& light : frameData.pointLights)
+	{
 		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
+		m_WorldLightIndex.Record(index++, light.m_Position, std::abs(light.m_Radius));
+	}
+	index = WorldLightIndex::PointSlots;
 	for (VansSpotLight& light : frameData.spotLights)
+	{
 		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
-	for (VansRectLight& light : frameData.rectLights)
+		m_WorldLightIndex.Record(index++, light.m_Position, std::abs(light.m_Radius));
+	}
+	index = WorldLightIndex::PointSlots + WorldLightIndex::SpotSlots;
+	for (VansRectLightGPU& light : frameData.rectLights)
+	{
 		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
+		m_WorldLightIndex.Record(index++, light.m_Position, std::abs(light.m_Range));
+	}
+	frameData.worldLightIndex = m_WorldLightIndex.Finish();
 	frameData.punctualShadowMapWidth =
 		kVansRenderBootstrapSettings.punctualShadowAtlasWidth;
 	frameData.frameSequence = m_LightFrameSequence += 1.0f;
@@ -792,7 +868,7 @@ void VansGraphics::VansLightManager::ClearLights()
 	m_RectShadowRegistrations.clear();
 	m_NextStableLightId = 1;
 	m_LightFrameSequence = 0.0f;
-	m_MainCelestialLightingState = VansCelestialLightingState{};
+	m_WorldLightIndex = {};
 }
 
 

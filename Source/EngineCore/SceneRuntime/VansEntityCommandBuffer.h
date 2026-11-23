@@ -104,9 +104,6 @@ public:
 		VansEntityHandle entity,
 		std::string stableGuid,
 		std::string assetGuid,
-		VansGraphics::VansVideoTexture* videoTexture,
-		VansGraphics::VansVideoManager* videoManager,
-		int bindlessFirstSlot,
 		bool enabled);
 	void AddParticleComponent(
 		VansEntityHandle entity,

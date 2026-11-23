@@ -329,6 +329,30 @@ void VansGraphics::VansDrawSubmission::SortPackets(
 	packets.swap(scratch);
 }
 
+bool VansGraphics::VansDrawSubmission::MaterializeShadowPackets(const VansPreparedShadowDraw& prepared,
+    VansShadowPacketMaterialization mode, std::int32_t view, VansDrawSubmissionList& submission)
+{
+    if (!prepared.ready)
+    {
+        submission.Clear();
+        return false;
+    }
+    bool valid = true;
+    {
+        VansDrawPacketWriter writer(submission);
+        for (const auto& source : prepared.sources)
+        {
+            if (mode == VansShadowPacketMaterialization::DynamicOnly && source.isStatic) continue;
+            const auto* packet = prepared.Resolve(source);
+            if (!packet) { valid = false; break; }
+            writer.AppendReused(*packet, view);
+            submission.packets[writer.Count() - 1].isStaticShadowCaster = source.isStatic;
+        }
+    }
+    if (!valid) submission.Clear();
+    return valid;
+}
+
 void VansGraphics::VansDrawSubmission::BuildBatches(VansDrawSubmissionList& submission)
 {
 	submission.batches.clear();

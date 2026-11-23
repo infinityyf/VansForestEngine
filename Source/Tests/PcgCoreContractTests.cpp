@@ -7,6 +7,8 @@
 #include "../EngineCore/PcgCore/VansPcgInfluence.h"
 #include "../EngineCore/PcgCore/VansPcgRuntimePolicy.h"
 #include "../EngineCore/PcgCore/VansPcgSplineField.h"
+#include "../EngineCore/PcgCore/VansPcgRoadJunction.h"
+#include "../EngineCore/PcgCore/Storage/VansPcgSplineAssetStorage.h"
 #include "../EngineCore/PcgCore/Serialization/VansPcgSplineAssetCodec.h"
 #include "../EngineCore/PcgCore/Storage/VansPcgSplineFieldStorage.h"
 #include "../EngineCore/AssetCore/VansDerivedArtifactLayout.h"
@@ -29,6 +31,117 @@ bool Check(bool condition, const std::string& message)
 {
 	if (!condition) std::cerr << "[PcgCore] " << message << '\n';
 	return condition;
+}
+
+bool TestRoadJunctions(VansPcgSplineAsset asset, std::shared_ptr<const VansTerrainAsset> terrain)
+{
+    asset.terrainHeightOverrides.clear();
+    asset.splines.clear();
+    const auto road=[](const std::string& id,std::initializer_list<std::array<float,3>> positions) {
+        VansPcgSpline r;
+        r.id=r.name=id;r.material=VansAssetGuid::New();r.junctionFusionEnabled=true;
+        for (auto pos:positions)
+        {
+            VansPcgSplinePoint p;p.id=id+std::to_string(r.points.size());p.position=pos;
+            p.outgoing=VansPcgSplineSegmentMode::Line;r.points.push_back(p);
+        }
+        return r;
+    };
+    auto main=road("main",{{-24,10,0},{24,10,0}});
+    auto branch=road("branch",{{0,10,-24},{0,10,.0028f}});
+    branch.roadRenderMode=VansPcgRoadRenderMode::ProjectedDecal;branch.roadDecalMaterial=branch.material;
+    std::string error;
+    VansPcgEvaluatedSpline a,b,self;
+    const auto evaluate=[&](const auto& spline,auto& result){
+        return VansPcgSplineEvaluator::Evaluate(spline,.5f,.025f,result,error);
+    };
+    if (!evaluate(main,a) || !evaluate(branch,b)) return Check(false,error);
+    auto patches=BuildPcgRoadJunctions({&a,&b},.025f);
+    if (!Check(patches.size()==1 && patches[0].cuts.size()==2 &&
+        patches[0].cuts[1].last==b.samples.size()-1,"T junction terminal snap failed")) return false;
+    float height=0;
+    if (!Check(patches[0].HeightAt({3.3f,-3.3f},height) && std::abs(height-10)<.001f &&
+        !patches[0].HeightAt({5.8f,-5.8f},height),"T junction rounded corner footprint is incorrect")) return false;
+    // Two close junctions may share a cut row but cannot remove the same strip interval.
+    auto nearby=road("nearby",{{8,10,-24},{8,10,0}});
+    VansPcgEvaluatedSpline neighbor;
+    if (!evaluate(nearby,neighbor)) return Check(false,error);
+    auto close=BuildPcgRoadJunctions({&a,&b,&neighbor},.025f);
+    if (!Check(close.size()==2,"Close T junctions lost a shared approach")) return false;
+    auto overlay=main;
+    overlay.id="narrow";
+    for (auto& p:overlay.points) p.leftWidth=p.rightWidth=1;
+    if (!evaluate(overlay,neighbor)) return Check(false,error);
+    auto coincident=BuildPcgRoadJunctions({&a,&b,&neighbor},.025f);
+    if (!Check(coincident.size()==1 && coincident[0].cuts.size()==3 && coincident[0].entrances.size()==3,
+        "Coincident approaches did not share one portal")) return false;
+    // Oblique terminal on a bending host. Their centerline crossing has no
+    // line of sight to part of the outside contour of the merged junction.
+    auto shortRoad=road("short",{{-25,10,2.1f},{0,10,0},{4.4f,10,-.35f}});
+    auto bend=road("bend",{{-7.5f,10,-25},{-7.5f,10,-11},{-6.4f,10,-6.3f},{-3.8f,10,-2.5f},
+        {-2,10,-1},{0,10,0},{2.3f,10,.7f},{7,10,1.4f},{25,10,1.7f}});
+    for (auto& p:shortRoad.points) p.leftWidth=p.rightWidth=2.9f;
+    for (auto& p:bend.points) p.leftWidth=p.rightWidth=2.25f;
+    VansPcgEvaluatedSpline shortShape,bendShape;
+    if (!evaluate(shortRoad,shortShape) || !evaluate(bend,bendShape)) return Check(false,error);
+    auto oblique=BuildPcgRoadJunctions({&shortShape,&bendShape},.025f);
+    if (!Check(oblique.size()==1 && oblique[0].entrances.size()==3 && oblique[0].HeightAt({0,0},height)
+        && std::abs(height-10)<.001f,"Curved oblique junction has a hole at the crossing")) return false;
+    auto figure=road("self",{{-20,10,-20},{20,10,20},{20,10,-20},{-20,10,20}});
+    if (!evaluate(figure,self)) return Check(false,error);
+    auto crossed=BuildPcgRoadJunctions({&self},.025f);
+    if (!Check(crossed.size()==1 && crossed[0].cuts.size()==2 &&
+        crossed[0].cuts[0].road==crossed[0].cuts[1].road,"Self-crossing lost a branch")) return false;
+    auto bridge=branch;
+    for (auto& p:bridge.points) p.position[1]+=4;
+    if (!evaluate(bridge,b) || !Check(BuildPcgRoadJunctions({&a,&b},.025f).empty(),"Grade separated roads joined")) return false;
+    asset.splines={main,branch};
+    for (auto& r:asset.splines) r.junctionFusionEnabled=false;
+    const auto original=VansPcgSplineFieldBuilder::Build(asset,terrain,{},error);
+    if (!Check(bool(original),error)) return false;
+    for (int i=0;i<2;++i)
+    {
+        asset.splines[i].junctionFusionEnabled=true;
+        auto single=VansPcgSplineFieldBuilder::Build(asset,terrain,original,error);
+        if (!Check(single && single->surfaces.at("main")->indices==original->surfaces.at("main")->indices &&
+            single->surfaces.at("branch")->indices==original->surfaces.at("branch")->indices,"One-sided fusion")) return false;
+        asset.splines[i].junctionFusionEnabled=false;
+    }
+    for (auto& r:asset.splines) r.junctionFusionEnabled=true;
+    const auto fused=VansPcgSplineFieldBuilder::Build(asset,terrain,original,error);
+    if (!Check(fused && fused->surfaces.at("main")->vertices.size()>original->surfaces.at("main")->vertices.size() &&
+        fused->surfaces.at("branch")->indices.size()<original->surfaces.at("branch")->indices.size(),
+        "Mixed Mesh/Decal junction failed to cut both roads and publish one center")) return false;
+    auto ordered=asset;
+    ordered.splines[1].decalSortPriority=8;
+    auto reordered=VansPcgSplineFieldBuilder::Build(ordered,terrain,fused,error);
+    if (!Check(reordered && reordered->surfaces.at("branch")->vertices.size()>fused->surfaces.at("branch")->vertices.size()
+        && reordered->surfaces.at("main")->vertices.size()<fused->surfaces.at("main")->vertices.size()
+        && reordered->effectiveTerrain->heights==fused->effectiveTerrain->heights,
+        "Changing coverage order failed to transfer the shared surface or changed terrain")) return false;
+    auto third=road("third",{{-20,10,-20},{20,10,20}});
+    third.junctionFusionEnabled=false;asset.splines.push_back(third);
+    auto three=VansPcgSplineFieldBuilder::Build(asset,terrain,fused,error);
+    if (!Check(three && three->surfaces.at("main")==fused->surfaces.at("main") &&
+        three->surfaces.at("branch")==fused->surfaces.at("branch"),"Disabled third road changed the junction")) return false;
+    asset.splines.pop_back();asset.splines[1].junctionFusionEnabled=false;
+    const auto restored=VansPcgSplineFieldBuilder::Build(asset,terrain,three,error);
+    if (!Check(restored && restored->surfaces.at("main")->indices==original->surfaces.at("main")->indices &&
+        restored->effectiveTerrain->heights==original->effectiveTerrain->heights,"Disabling B left a stale cut or terrain grade in A")) return false;
+    VansSerializedValue encoded;
+    VansPcgSplineAsset decoded;
+    if (!Check(VansPcgSplineAssetCodec::Encode(asset,encoded,error) && VansPcgSplineAssetCodec::Decode(encoded,decoded,error)
+        && decoded.splines[0].junctionFusionEnabled && !decoded.splines[1].junctionFusionEnabled,
+        "Spline asset round-trip lost enabled or legacy-default fusion state: "+error)) return false;
+    asset.splines={figure};
+    auto selfOn=VansPcgSplineFieldBuilder::Build(asset,terrain,{},error);
+    asset.splines[0].junctionFusionEnabled=false;
+    auto selfOff=VansPcgSplineFieldBuilder::Build(asset,terrain,selfOn,error);
+    if (!Check(selfOn && selfOff && selfOn->surfaces.at("self")->vertices.size()>selfOff->surfaces.at("self")->vertices.size()
+        && selfOff->surfaces.at("self")->indices.size()==6*(self.samples.size()-1),
+        "Disabling a self-crossing did not restore the entire source strip")) return false;
+    std::cout<<"[PcgRoadJunction] T, self, grade, oblique, close/coincident approaches, mixed modes, sort priority, opt-in, serialization and restoration passed\n";
+    return true;
 }
 
 VansPcgMask MakeMask(const std::string& layer, std::uint32_t width = 256, std::uint32_t height = 128)
@@ -429,6 +542,34 @@ bool TestChunkSpacingAndLocality()
 		"Independent grass layers shared candidate identity")) return false;
 	return true;
 }
+}
+
+bool CheckPcgRoadJunctionAsset(const char* path)
+{
+    Vans::VansPcgSplineAsset asset;
+    std::string error;
+    if (!Check(Vans::VansPcgSplineAssetStorage::Load(path,asset,error),error)) return false;
+    std::vector<Vans::VansPcgEvaluatedSpline> evaluated(asset.splines.size());
+    std::vector<const Vans::VansPcgEvaluatedSpline*> roads(asset.splines.size());
+    std::size_t participants=0;
+    for (std::size_t i=0;i<roads.size();++i)
+    {
+        const auto& s=asset.splines[i];
+        if (!s.enabled || !s.junctionFusionEnabled || s.kind!=Vans::VansPcgSplineKind::Road || s.points.size()<2) continue;
+        if (!Check(Vans::VansPcgSplineEvaluator::Evaluate(s,asset.sampleSpacing,asset.curveTolerance,evaluated[i],error),error)) return false;
+        roads[i]=&evaluated[i];++participants;
+    }
+    std::vector<std::string> warnings;
+    const auto patches=Vans::BuildPcgRoadJunctions(roads,asset.curveTolerance,&warnings);
+    for (const auto& warning:warnings) std::cout<<"[RoadJunction] "<<warning<<"\n";
+    for (const auto& p:patches)
+    {
+        std::cout<<"[RoadJunction] XZ "<<p.center.x<<" "<<p.center.z<<" boundary "<<p.boundary.size()<<" roads";
+        for (auto cut:p.cuts) std::cout<<" "<<asset.splines[cut.road].id;
+        std::cout<<"\n";
+    }
+    std::cout<<"[RoadJunction] enabled="<<participants<<" junctions="<<patches.size()<<"\n";
+    return Check(!patches.empty(),"No eligible road junctions generated");
 }
 
 bool RunPcgCoreContractTests()
@@ -955,6 +1096,7 @@ bool RunPcgCoreContractTests()
         asset.splines={road};const auto roadField=VansPcgSplineFieldBuilder::Build(asset,terrain,{},error);
         if (!Check(roadField && roadField->surfaces.size()==1,error)) return false;
         const auto& vertices=roadField->surfaces.at(road.id)->vertices;
+        if (!TestRoadJunctions(asset,terrain)) return false;
         for(std::size_t i=0;i<vertices.size();i+=2)
         {
             const auto& left=vertices[i];const auto& right=vertices[i+1];

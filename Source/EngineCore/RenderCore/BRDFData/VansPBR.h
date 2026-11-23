@@ -1,5 +1,5 @@
 #pragma once
-#include "../../ScriptCore/VansCommonUtils.h"
+#include "../../Util/VansCommonUtils.h"
 
 namespace VansGraphics
 {

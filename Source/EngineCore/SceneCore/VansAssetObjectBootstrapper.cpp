@@ -667,9 +667,11 @@ VansAssetObjectBootstrapResult VansAssetObjectBootstrapper::Publish(
 	const std::vector<VansAssetRecord>& records,
 	VansAssetObjectRepository& repository,
 	const std::vector<VansAssetRecord>& resourceRecords,
-	VansNavigationSettings navigationSettings)
+	VansNavigationSettings navigationSettings,
+	const VansAssetObjectRepository* resourceObjects)
 {
 	VansAssetObjectBootstrapResult result;
+	const auto& existingObjects = resourceObjects ? *resourceObjects : repository;
 	std::unordered_map<VansAssetGuid, const VansAssetRecord*> indexedRecords;
 	std::unordered_map<VansAssetGuid, std::uint64_t> currentSourceContentHashes;
 	std::unordered_map<VansAssetGuid, VansAssetGuid> pcgPixelOwners;
@@ -683,7 +685,7 @@ VansAssetObjectBootstrapResult VansAssetObjectBootstrapper::Publish(
 		{
 			indexedRecords.emplace(record.guid, &record);
 			if (record.type == VansAssetType::PcgMask && !publishingGuids.count(record.guid))
-				if (const auto mask = repository.ResolveLatest<VansPcgMaskAsset>(record.guid))
+				if (const auto mask = existingObjects.ResolveLatest<VansPcgMaskAsset>(record.guid))
 					pcgPixelOwners.emplace(mask->pixelAsset, record.guid);
 		}
 	for (const VansAssetRecord& record : records)
@@ -980,22 +982,23 @@ VansAssetObjectBootstrapResult VansAssetObjectBootstrapper::Publish(
 		std::error_code existsError;
 		if (!std::filesystem::is_regular_file(record.metaPath, existsError)) continue;
 
-		VansAssetMeta meta;
+		std::shared_ptr<const VansAssetMetaReadSnapshot> metaSnapshot;
 		std::string error;
-		if (!VansAssetMetaStorage::Load(record.metaPath, meta, error) || !meta.HasObjectSettings())
+		if (!VansAssetDatabase::ReadMetadata(record, metaSnapshot, error) || !metaSnapshot->meta.HasObjectSettings())
 		{
 			if (error.empty()) error = "asset metadata settings must be an object";
 			result.errors.push_back(
 				"Asset metadata '" + record.guid.ToString() + "' cannot publish: " + error);
 			continue;
 		}
+		const std::shared_ptr<const VansAssetMeta> meta(metaSnapshot, &metaSnapshot->meta);
 
 		const auto currentSource = currentSourceContentHashes.find(record.guid);
 		if (currentSource != currentSourceContentHashes.end())
 		{
 			if (!repository.PublishView<VansAssetMeta>(
 				record.guid, record.type, currentSource->second,
-				std::make_shared<const VansAssetMeta>(std::move(meta)), error).IsValid())
+				meta, error).IsValid())
 				result.errors.push_back(
 					"Asset metadata '" + record.guid.ToString() + "' cannot publish: " + error);
 			else
@@ -1007,7 +1010,7 @@ VansAssetObjectBootstrapResult VansAssetObjectBootstrapper::Publish(
 		if (!Supports(record.type) &&
 			repository.Publish<VansAssetMeta>(
 				record.guid, record.type, contentHash,
-				std::make_shared<const VansAssetMeta>(std::move(meta)), {}, error).IsValid())
+				meta, {}, error).IsValid())
 		{
 			++result.published;
 			continue;

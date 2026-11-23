@@ -191,7 +191,8 @@ namespace VansGraphics
                 {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, compute, nullptr},
                 {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, compute, nullptr},
                 {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, compute, nullptr},
-                {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, compute, nullptr}},
+                {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, compute, nullptr},
+                {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, compute, nullptr}},
                 m_LightLayout, m_LightSets), "Could not allocate reflection GI light descriptors");
             auto* descriptors = VansVKDescriptorManager::GetInstance();
             const auto set = m_LightSets.front();
@@ -201,6 +202,7 @@ namespace VansGraphics
             descriptors->WriteImageDescriptor(set, 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {lights.punctualDepth});
             descriptors->WriteBufferDescriptor(set, 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {lights.punctual});
             descriptors->WriteImageDescriptor(set, 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {lights.ies});
+            descriptors->WriteImageDescriptor(set, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {lights.rectEmission});
             descriptors->CommitDescriptorUpdates();
 
             auto* base = VansShaderManager::Get().FindComputeShader("GIPointLight");

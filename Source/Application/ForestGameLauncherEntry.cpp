@@ -1,9 +1,9 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
-#include <chrono>
 #include <cstdlib>
 
+#include "../EngineCore/RuntimeCore/VansPackageReadLease.h"
 #include "../RuntimeExport/ForestRuntimeCAPI.h"
 
 #ifdef _WIN32
@@ -95,7 +95,7 @@ namespace
 		using LoadPackageFn = int (*)(ForestRuntimeHandle*, const char*);
 		using CreateWindowFn = int (*)(ForestRuntimeHandle*, int, int, const char*);
 		using LoadCurrentSceneFn = int (*)(ForestRuntimeHandle*);
-		using TickFn = int (*)(ForestRuntimeHandle*, float);
+		using TickFn = decltype(&ForestRuntime_Tick);
 		using RenderFrameFn = int (*)(ForestRuntimeHandle*);
 		using ShouldCloseFn = int (*)(ForestRuntimeHandle*);
 		using ShutdownFn = void (*)(ForestRuntimeHandle*);
@@ -178,12 +178,19 @@ int main(int argc, char** argv)
 	std::cout << "Content root: " << contentRoot.string() << std::endl;
 
 #ifdef _WIN32
+	Vans::VansPackageReadLease packageLease;
+	std::string packageLeaseError;
+	if (!packageLease.Open(packageRoot, packageLeaseError))
+	{
+		std::cerr << "[ForestGameLauncher] " << packageLeaseError << std::endl;
+		return 3;
+	}
 	ForestRuntimeApi runtimeApi;
 	if (!runtimeApi.Load(runtimeDllPath))
 		return 3;
 
 	const int abiVersion = runtimeApi.GetAbiVersion();
-	if (abiVersion != 1)
+	if (abiVersion != ForestRuntimeAbiVersion)
 	{
 		std::cerr << "[ForestGameLauncher] Unsupported ForestRuntime ABI version: "
 			<< abiVersion << std::endl;
@@ -204,7 +211,7 @@ int main(int argc, char** argv)
 			<< runtimeApi.GetLastError(runtime) << std::endl;
 		exitCode = 6;
 	}
-	else if (!runtimeApi.Tick(runtime, 0.0f))
+	else if (!runtimeApi.Tick(runtime))
 	{
 		std::cerr << "[ForestGameLauncher] Runtime tick failed: "
 			<< runtimeApi.GetLastError(runtime) << std::endl;
@@ -236,13 +243,9 @@ int main(int argc, char** argv)
 		{
 			std::cout << "Runtime handoff reached render-loop stage." << std::endl;
 			int renderedFrames = 0;
-			auto lastFrameTime = std::chrono::steady_clock::now();
 			while (!runtimeApi.ShouldClose(runtime))
 			{
-				const auto now = std::chrono::steady_clock::now();
-				const std::chrono::duration<float> delta = now - lastFrameTime;
-				lastFrameTime = now;
-				if (!runtimeApi.Tick(runtime, delta.count()) || !runtimeApi.RenderFrame(runtime))
+				if (!runtimeApi.Tick(runtime) || !runtimeApi.RenderFrame(runtime))
 				{
 					std::cerr << "[ForestGameLauncher] Runtime frame failed: "
 						<< runtimeApi.GetLastError(runtime) << std::endl;

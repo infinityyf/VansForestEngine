@@ -5,7 +5,6 @@
 
 #endif
 #include "vulkan/vulkan.h"
-#include <assimp/matrix4x4.h>
 
 #include "../VansGraphicsBuffer.h"
 #include "../VansAsset.h"
@@ -14,7 +13,8 @@
 #include "../../AssetCore/VansVegetationWindData.h"
 #include "VansVKBuffer.h"
 #include "../../AnimationCore/VansAnimationTypes.h"
-#include "VansSubMesh.h"
+#include "../../AssetCore/Importers/VansMeshMaterialInfo.h"
+#include "../GeometryCore/VansMeshLodSkin.h"
 #include <array>
 #include <GLM/glm.hpp>
 #include <string>
@@ -23,20 +23,13 @@
 #include <memory>
 using namespace VansGraphics;
 
-struct aiScene;
-struct aiMesh;
 namespace Vans { class VansReadFileLease; struct VansFileFingerprint; }
 namespace VansGraphics { class VansVKDevice; class VansVKCommandBuffer; }
+namespace VansTests { struct VansRenderNodeBoundsAccess; }
 
 namespace VansGraphics
 {
-	enum class VansMeshCacheBuildStatus
-	{
-		Current,
-		Cooked,
-		NotEligible,
-		Failed
-	};
+
 
 	struct VansMeshLocalOBB
 	{
@@ -68,22 +61,11 @@ namespace VansGraphics
 		VkDeviceSize MemoryOffset;
 	};
 
-	struct VansMeshLodSkin
-	{
-		uint64_t paletteSignature = 0;
-		uint32_t boneCount = 0;
-		uint32_t sourceSection = 0;
-		std::vector<VertexBoneData> vertices;
-
-		bool IsValid(size_t vertexCount) const;
-		bool Matches(const Skeleton& skeleton, uint32_t section, size_t vertexCount) const;
-		static uint64_t PaletteSignature(const Skeleton& skeleton);
-	};
-
 	class VansMesh : public VansAsset
 	{
 		friend class VansVKCommandBuffer;
 		friend class VansRayTracing;
+		friend struct VansTests::VansRenderNodeBoundsAccess;
 
 	private:
 		VansVKBuffer m_VertexBuffer;
@@ -149,8 +131,9 @@ namespace VansGraphics
 		bool HasLocalBounds() const { return m_HasLocalBounds; }
 		glm::vec3 GetLocalBoundsMin() const { return m_LocalBoundsMin; }
 		glm::vec3 GetLocalBoundsMax() const { return m_LocalBoundsMax; }
-		bool HasLocalOBB() const { return m_LocalOBB.IsValid(); }
+		bool HasLocalOBB() const { return m_LocalOBB.valid; }
 		const VansMeshLocalOBB& GetLocalOBB() const { return m_LocalOBB; }
+		std::uint64_t GetLocalOBBRevision() const { return m_LocalOBBRevision; }
 		bool HasCPUPlacementData() const
 		{
 			return m_MeshRawPositionDataEnableCPURead && m_MeshRawPositionData.size() >= 24;
@@ -199,6 +182,7 @@ namespace VansGraphics
 		glm::vec3 m_LocalBoundsMin = glm::vec3(0.0f);
 		glm::vec3 m_LocalBoundsMax = glm::vec3(0.0f);
 		VansMeshLocalOBB m_LocalOBB;
+		std::uint64_t m_LocalOBBRevision = 0;
 
 		//标记CPU数据释放生效
 		bool m_MeshRawDataCPULoaded;
@@ -240,19 +224,7 @@ namespace VansGraphics
 		bool m_HasNodeTransformAnimation = false;
 		VansAnimationImportResult m_AnimImportResult;
 
-		// Optional path to an external FBX that provides animation clips only.
-		// When set, animation clips from this file replace the origin model's clips.
-		// Bone weights and skeleton come from the origin model.
-		std::string m_ExternAnimationPath;
-
-		// Root motion: when true, the root bone's per-frame translation/rotation
-		// is extracted and applied to the entity's world-space transform.
-		bool m_RootMotion = false;
-		std::string m_RootBoneName;  // optional override; empty = auto-detect
-
-		// True if the FBX scene node tree contains a "Bip01" node (Character Studio rig).
-		bool m_HasBip01 = false;
-		// Per-submesh bone weight arrays (parallel to m_SubMeshes), kept for reference.
+		// Per-submesh skin weights used by the runtime and authoring tools.
 		std::vector<std::vector<VertexBoneData>> m_SubMeshBoneData;
 
 		// Multi-mesh support: when true this mesh acts as a container for per-material slices.
@@ -272,14 +244,6 @@ namespace VansGraphics
 			return index < m_SubmeshMaterialInfos.size() ? m_SubmeshMaterialInfos[index] : m_SubmeshMaterialInfos.front();
 		}
 
-		// Internal helper to populate this mesh from an already-loaded aiScene/aiMesh (avoids re-reading files per submesh).
-		bool LoadMeshSubmeshFromScene(VkDevice& logic_device, VkQueue& queue, VansVKCommandBuffer* commandbuffer,
-			const aiScene* scene, aiMesh* mesh, const aiMatrix4x4* meshTransform = nullptr,
-			bool import_tangent = false, bool supportRayTracing = false, float scaleFactor = 1.0f,
-			bool keepImportDataAfterUpload = false);
-
-		// Loads the whole file then splits it into per-material VansMesh slices stored in m_SubMeshes.
-		// Also populates m_SubmeshMaterialInfos with texture paths and material metadata.
 		void LoadMultiMesh(VkDevice& logic_device, VkQueue& queue, VansVKCommandBuffer* commandbuffer,
 			const std::string& file_name, bool import_tangent = false,
 			bool supportRayTracing = false, bool needCPUData = false, float scaleFactor = 1.0f,
@@ -293,17 +257,8 @@ namespace VansGraphics
 
 		// Lightweight probe: open the file with Assimp and return the number of aiMeshes
 		// without uploading any GPU data.  Used by the scene loader for auto-detection.
-		static uint32_t ProbeSubmeshCount(const std::string& file_name);
 
-		static bool IsMeshCacheCurrent(const std::string& cachePath, const std::string& sourcePath,
-			bool import_tangent, bool expectMultiMesh, float scaleFactor,
-			const Vans::VansFileFingerprint* verifiedSource = nullptr);
 
-		static VansMeshCacheBuildStatus BuildMeshCache(const std::string& file_name, bool import_tangent,
-			bool expectMultiMesh, float scaleFactor,
-			const Vans::VansSkeletalMeshImportSettings& skeletalImport,
-			const std::string& cachePath, std::string& error,
-			const Vans::VansFileFingerprint* verifiedSource = nullptr);
 
 		void BuildBLAS(VansVKDevice& device, VansVKCommandBuffer& commandBuffer);
 
@@ -331,6 +286,7 @@ namespace VansGraphics
 		//用于记录这个blas在整体中的索引
 
 		void ResetLocalBounds();
+		void PublishLocalOBB(VansMeshLocalOBB bounds);
 		void ExpandLocalBounds(const glm::vec3& point);
 		void RebuildLocalBoundsFromRawPositions();
 		void RebuildLocalOBBFromPositions(const std::vector<glm::vec3>& positions);

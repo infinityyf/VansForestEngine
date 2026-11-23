@@ -81,25 +81,27 @@ bool RunTreeLodGpuContractTests()
         {
             Resources r{device->GetLogicDevice()};
             constexpr uint32_t count=6,lods=3;
+            constexpr uint32_t batchCapacity = 131;
             struct Camera {glm::vec4 position{},direction{};std::array<glm::mat4,13> matrices;glm::vec4 screen{},frame{},params{};} camera;
             for(auto& matrix:camera.matrices)matrix=glm::mat4(1);
             camera.matrices[1]=glm::perspectiveRH_ZO(glm::radians(60.f),1.f,.1f,2000.f);
+            camera.matrices[4]=camera.matrices[1];
             camera.matrices[11]=camera.matrices[1];
-            std::array<TreeInstanceGPU,count> trees{};
+            std::array<TreeInstanceGPU,batchCapacity> trees{};
             const std::array<float,count> distances{10,80,250,1000,63,500};
             for(uint32_t i=0;i<count;++i){trees[i].modelMatrix=glm::translate(glm::mat4(1),glm::vec3(i==5?10000.f:0.f,0,-distances[i]));
                 trees[i].boundsSphere=glm::vec4(glm::vec3(trees[i].modelMatrix[3]),1);
                 trees[i].staticBoundsSphere=trees[i].boundsSphere;}
             constexpr uint32_t firstFarList=lods*3;
             std::array<uint32_t,firstFarList+1> counts{};
-            std::array<uint32_t,count*(firstFarList+1)> indices{};
-            std::array<TreeLodStateGPU,count> lodStates{};
+            std::array<uint32_t,batchCapacity*(firstFarList+1)> indices{};
+            std::array<TreeLodStateGPU,batchCapacity> lodStates{};
             std::array<TreeSpeciesCullInfo,lods> infos{};
             for(uint32_t i=0;i<lods;++i)infos[i]={i*count,count,{0,0}};
             VansRenderLightFrameData lightFrame;
             lightFrame.prepared=true;
             lightFrame.punctualShadowMapWidth=1;
-            VansDirectionalLight sun{};
+            VansDirectionalLightGPU sun{};
             sun.m_Intensity=1.0f;
             lightFrame.directionalLights.push_back(sun);
             std::vector<std::uint8_t> lightPayload;
@@ -112,8 +114,10 @@ bool RunTreeLodGpuContractTests()
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),"GPU buffer allocation failed");
                 Require(r.buffers[i].SetBufferData(data[i],0,sizes[i]),"GPU buffer upload failed");
             }
-            Require(r.image.CreateVulkanImage(r.device,{1,1,1},VK_FORMAT_R32_SFLOAT,1,1,VK_IMAGE_TYPE_2D,
-                VK_IMAGE_USAGE_SAMPLED_BIT,VK_SAMPLE_COUNT_1_BIT,false,false,true),"Dummy Hi-Z allocation failed");
+            constexpr uint32_t depthMips = 5;
+            Require(r.image.CreateVulkanImage(r.device,{16,16,1},VK_FORMAT_R32_SFLOAT,depthMips,1,VK_IMAGE_TYPE_2D,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                VK_SAMPLE_COUNT_1_BIT,false,false,true),"Hi-Z fixture allocation failed");
             std::array<VkDescriptorSetLayoutBinding,2> globalBindings{{
                 {0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
                 {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}}};
@@ -152,13 +156,32 @@ bool RunTreeLodGpuContractTests()
             const auto dispatch=[&](){
                 counts.fill(0);Require(r.buffers[2].SetBufferData(counts.data(),0,sizeof(counts)),"Count reset failed");
                 vkResetCommandBuffer(command,0);VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};Require(vkBeginCommandBuffer(command,&begin)==VK_SUCCESS,"Begin failed");
-                if(first){VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;barrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                    barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.image=r.image.GetImage();barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
-                    vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,1,&barrier);first=false;}
+                if (first)
+                {
+                    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barrier.image = r.image.GetImage();
+                    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,depthMips,0,1};
+                    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0,0,nullptr,0,nullptr,1,&barrier);
+                    const VkClearColorValue occluder{{1.0f,0.0f,0.0f,0.0f}};
+                    vkCmdClearColorImage(command,barrier.image,barrier.newLayout,&occluder,1,&barrier.subresourceRange);
+                    barrier.oldLayout = barrier.newLayout;
+                    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0,0,nullptr,0,nullptr,1,&barrier);
+                    first = false;
+                }
                 VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};ready.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
                 vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
                 vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,r.pipeline);vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,r.pipelineLayout,0,2,sets.data(),0,nullptr);
-                vkCmdPushConstants(command,r.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);vkCmdDispatch(command,1,1,1);
+                vkCmdPushConstants(command,r.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pc),&pc);
+                vkCmdDispatch(command,(pc.instanceCount + 63u) / 64u,1,1);
                 ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
                 vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&ready,0,nullptr,0,nullptr);
                 Require(vkEndCommandBuffer(command)==VK_SUCCESS,"End failed");VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
@@ -168,6 +191,18 @@ bool RunTreeLodGpuContractTests()
             };
             dispatch();
             Require(counts==decltype(counts){2,1,2,2,1,0,2,1,0},"Near/mid/far bins, frustum or shadow grouping mismatch");
+            const auto withoutHistory = counts;
+            pc.hizEnabled = 1;
+            pc.hizMipCount = depthMips;
+            camera.frame.x = 1.0f;
+            Require(r.buffers[0].SetBufferData(&camera,0,sizeof(camera)),"Hi-Z camera upload failed");
+            dispatch();
+            Require(counts[0] < withoutHistory[0],"Stable Hi-Z did not reject an occluded tree");
+            camera.frame.w = 1.0f;
+            Require(r.buffers[0].SetBufferData(&camera,0,sizeof(camera)),"Camera cut upload failed");
+            dispatch();
+            Require(counts == withoutHistory,"A discarded camera history changed main or shadow admission");
+            pc.hizEnabled = 0;
 			const auto* gpuLods=static_cast<const TreeLodStateGPU*>(r.buffers[6].GetMappedPtr());
 			Require(gpuLods[3].quality.x==2,"1000m tree disappeared instead of using LOD2");
 			lodStates[4].quality.x=1;Require(r.buffers[6].SetBufferData(lodStates.data(),0,sizeof(lodStates)),"LOD state upload failed");dispatch();
@@ -278,7 +313,56 @@ bool RunTreeLodGpuContractTests()
             dispatch();
             Require(gpuLods[0].quality.z == 16 && gpuLods[1].quality.z == 17,
                 "Billboard hysteresis changed near an azimuth boundary");
-            std::cout<<"[TreeLodGPU] PASS: distance bins, atlas views, hysteresis, independent cascade shadow lists\n";
+
+            // Two complete workgroups and a partial one share the same lists.
+            const std::array<glm::vec3, 5> positions{{
+                {0,0,-10}, {0,0,-80}, {0,0,-250}, {40,0,-50}, {400,0,-50}}};
+            std::array<std::vector<uint32_t>, firstFarList+1> expected;
+            for (uint32_t i = 0; i < batchCapacity; ++i)
+            {
+                const uint32_t kind = i % positions.size();
+                trees[i].modelMatrix = glm::translate(identity, positions[kind]);
+                trees[i].boundsSphere = trees[i].staticBoundsSphere = glm::vec4(positions[kind], 1.0f);
+                if (kind < lods)
+                    expected[kind].push_back(i);
+                if (kind == 0u)
+                    expected[3].push_back(i);
+                if (kind == 1u || kind == 2u)
+                    expected[7].push_back(i);
+                if (kind == 0u || kind == 3u)
+                    expected[firstFarList].push_back(i);
+            }
+            sun.m_ShadowMatrix[0] = glm::orthoRH_NO(-10.f,10.f,-10.f,10.f,.1f,30.f);
+            sun.m_ShadowMatrix[1] = glm::orthoRH_NO(-10.f,10.f,-10.f,10.f,30.f,300.f);
+            sun.m_ShadowMatrix[2] = glm::orthoRH_NO(-300.f,300.f,-10.f,10.f,.1f,300.f);
+            lightFrame.directionalLights[0] = sun;
+            pc.instanceCount = batchCapacity;
+            pc.cullingEnabled = 1;
+            pc.shadowCascadeCount = 2;
+            pc.farShadowCascadeMask = 1u << 2u;
+            pc.shadowDistance = pc.maximumRenderDistance = 300.0f;
+            pc.billboardMaximumScreenHeight = 240.0f;
+            for (uint32_t lod = 0; lod < lods; ++lod)
+                infos[lod] = {lod * batchCapacity, batchCapacity, {0,0}};
+            lodStates.fill(TreeLodStateGPU{});
+            Require(VansLightManager::BuildRenderLightBufferPayload(lightFrame, {}, {}, lightPayload) &&
+                r.buffers[5].SetBufferData(lightPayload.data(),0,lightPayload.size()) &&
+                r.buffers[1].SetBufferData(trees.data(),0,sizeof(trees)) &&
+                r.buffers[4].SetBufferData(infos.data(),0,sizeof(infos)) &&
+                r.buffers[6].SetBufferData(lodStates.data(),0,sizeof(lodStates)), "Multi-workgroup setup failed");
+            dispatch();
+            for (uint32_t list = 0; list < counts.size(); ++list)
+            {
+                if (counts[list] != expected[list].size())
+                    throw std::runtime_error("Multi-workgroup list count differs in bin " +
+                        std::to_string(list) + " (actual " + std::to_string(counts[list]) +
+                        ", expected " + std::to_string(expected[list].size()) + ")");
+                const auto* firstIndex = gpuIndices + list * batchCapacity;
+                std::vector<uint32_t> actual(firstIndex, firstIndex + counts[list]);
+                std::sort(actual.begin(), actual.end());
+                Require(actual == expected[list], "Multi-workgroup list membership differs");
+            }
+            std::cout<<"[TreeLodGPU] PASS: distance bins, atlas views, hysteresis, Hi-Z cut, independent cascade shadow lists, multi-workgroup membership\n";
         }
         Require(validationErrors==0,"Vulkan validation reported errors");return true;
     }catch(const std::exception& exception){std::cerr<<"[TreeLodGPU] "<<exception.what()<<'\n';return false;}

@@ -30,6 +30,12 @@ bool ProjectConfigExists(const std::string& path)
 
 namespace Vans {
 
+void VansProjectSelector::ReportOpenFailure(const std::string& message)
+{
+	m_StatusMessage = u8"项目操作失败：" + (message.empty() ? std::string(u8"请查看日志中的详细原因。") : message);
+	m_StatusIsError = true;
+}
+
 void VansProjectSelector::RefreshRecentProjects(EditorAPI::IProjectEditorAPI& projectAPI)
 {
 	m_RecentProjects = projectAPI.GetRecentProjects();
@@ -72,11 +78,13 @@ ProjectSelectorResult VansProjectSelector::Render(EditorAPI::IProjectEditorAPI& 
 	const float contentWidth = std::min(metrics.startupContentWidth, ImGui::GetContentRegionAvail().x);
 	const float contentX = (windowW - contentWidth) * 0.5f;
 	const bool stacked = contentWidth < metrics.startupColumnsMinimum;
-	const float gap = 32.0f * scale;
+	const float gap = ImGui::GetStyle().ItemSpacing.x * 2.0f;
 	const float recentWidth = stacked ? contentWidth : (contentWidth - gap) * 0.42f;
 	const float actionWidth = stacked ? contentWidth : contentWidth - gap - recentWidth;
 	ImGui::SetCursorPos(ImVec2(contentX, std::max(24.0f * scale, ImGui::GetWindowHeight() * 0.09f)));
-	VansGraphics::VansEditorWidgets::ObjectHeading("ForestEngine", "Select a project to start working");
+	ImGui::BeginGroup();
+	VansGraphics::VansEditorWidgets::ObjectHeading("ForestEngine", u8"选择项目开始工作");
+	ImGui::EndGroup();
 	VansGraphics::VansEditorWidgets::TaskSpacing();
 	const float panelHeight = std::max(240.0f * scale,
 		std::min(metrics.startupPanelHeight, ImGui::GetContentRegionAvail().y - 80.0f * scale));
@@ -98,13 +106,11 @@ ProjectSelectorResult VansProjectSelector::Render(EditorAPI::IProjectEditorAPI& 
 		{
 			if (ImGui::BeginTabItem("Open Project"))
 			{
-				ImGui::Spacing();
 				RenderOpenProjectPanel();
 				ImGui::EndTabItem();
 			}
 			if (ImGui::BeginTabItem("Create Project"))
 			{
-				ImGui::Spacing();
 				RenderCreateProjectPanel();
 				ImGui::EndTabItem();
 			}
@@ -131,7 +137,7 @@ ProjectSelectorResult VansProjectSelector::Render(EditorAPI::IProjectEditorAPI& 
 	// ── Bottom bar ─────────────────────────────────────────────
 	ImGui::Spacing();
 	ImGui::SetCursorPosX(contentX);
-	if (ImGui::Button("Quit", ImVec2(100 * scale, 30 * scale)))
+	if (VansGraphics::VansEditorWidgets::HistoryButton("Quit", u8"退出"))
 	{
 		m_Result = ProjectSelectorResult::Cancelled;
 	}
@@ -146,12 +152,12 @@ ProjectSelectorResult VansProjectSelector::Render(EditorAPI::IProjectEditorAPI& 
 // -----------------------------------------------------------------------
 void VansProjectSelector::RenderRecentProjectsList()
 {
-	VansGraphics::VansEditorWidgets::GroupHeader("Recent Projects");
+	VansGraphics::VansEditorWidgets::PanelHeader(u8"最近项目", VansGraphics::VansEditorIcon::Folder);
 
 	if (m_RecentProjects.empty())
 	{
-		ImGui::TextDisabled("No recent projects found.");
-		ImGui::TextDisabled("Open or create a project to get started.");
+		ImGui::TextDisabled(u8"暂无最近项目。");
+		ImGui::TextDisabled(u8"打开或创建项目以开始工作。");
 		return;
 	}
 
@@ -199,7 +205,7 @@ void VansProjectSelector::RenderRecentProjectsList()
 			{
 				m_RecentProjectsLoaded = false;
 				m_SelectedRecentIndex = -1;
-				m_StatusMessage = "Project folder no longer exists: " + entry.path;
+				m_StatusMessage = u8"项目目录已不存在：" + entry.path;
 				m_StatusIsError = true;
 			}
 		}
@@ -226,12 +232,11 @@ void VansProjectSelector::RenderRecentProjectsList()
 	}
 
 	// Open selected button
-	ImGui::Spacing();
 	VansGraphics::VansEditorWidgets::TaskSpacing();
 
 	bool hasSelection = m_SelectedRecentIndex >= 0 && m_SelectedRecentIndex < static_cast<int>(m_RecentProjects.size());
 	if (!hasSelection) ImGui::BeginDisabled();
-	if (ImGui::Button("Open Selected", ImVec2(180 * VansGraphics::VansEditorTheme::ContentScale(), 36 * VansGraphics::VansEditorTheme::ContentScale())))
+	if (VansGraphics::VansEditorWidgets::HistoryButton("Open Selected", u8"打开选中项目"))
 	{
 		auto& entry = m_RecentProjects[m_SelectedRecentIndex];
 		std::string path = entry.path;
@@ -248,7 +253,7 @@ void VansProjectSelector::RenderRecentProjectsList()
 		{
 			m_RecentProjectsLoaded = false;
 			m_SelectedRecentIndex = -1;
-			m_StatusMessage = "Project folder no longer exists.";
+			m_StatusMessage = u8"项目目录已不存在。";
 			m_StatusIsError = true;
 		}
 	}
@@ -260,15 +265,16 @@ void VansProjectSelector::RenderRecentProjectsList()
 // -----------------------------------------------------------------------
 void VansProjectSelector::RenderOpenProjectPanel()
 {
-	const float scale = VansGraphics::VansEditorTheme::ContentScale();
-	const float browseWidth = 90.0f * scale;
-	ImGui::TextWrapped("Browse for an existing project folder containing ForestProject.json.");
+	VansGraphics::VansEditorWidgets::PanelHeader(u8"打开现有项目", VansGraphics::VansEditorIcon::Folder);
+	const float browseWidth = ImGui::CalcTextSize(u8"浏览…").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+	ImGui::TextWrapped(u8"选择包含 ForestProject.json 的项目目录。");
 	ImGui::Spacing();
 
 	ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - browseWidth - ImGui::GetStyle().ItemSpacing.x));
-	ImGui::InputText("##BrowsePath", m_BufBrowsePath, sizeof(m_BufBrowsePath));
+	if (ImGui::InputText("##BrowsePath", m_BufBrowsePath, sizeof(m_BufBrowsePath)))
+		m_StatusMessage.clear();
 	ImGui::SameLine();
-	if (ImGui::Button("Browse...##Open", ImVec2(browseWidth, 0)))
+	if (VansGraphics::VansEditorWidgets::HistoryButton("Browse...##Open", u8"浏览…"))
 	{
 		std::string path;
 		OpenFolderBrowseDialog(path);
@@ -283,12 +289,11 @@ void VansProjectSelector::RenderOpenProjectPanel()
 		}
 	}
 
-	ImGui::Spacing();
-	ImGui::Spacing();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 
 	bool canOpen = (strlen(m_BufBrowsePath) > 0);
 	if (!canOpen) ImGui::BeginDisabled();
-	if (VansGraphics::VansEditorWidgets::PrimaryButton("Open Project", ImVec2(200 * scale, 40 * scale)))
+	if (VansGraphics::VansEditorWidgets::HistoryButton("Open Project", u8"打开项目"))
 	{
 		std::string path(m_BufBrowsePath);
 		std::replace(path.begin(), path.end(), '\\', '/');
@@ -302,7 +307,7 @@ void VansProjectSelector::RenderOpenProjectPanel()
 		}
 		else
 		{
-			m_StatusMessage = "ForestProject.json not found in: " + path;
+			m_StatusMessage = u8"没有找到 ForestProject.json：" + path;
 			m_StatusIsError = true;
 		}
 	}
@@ -314,18 +319,20 @@ void VansProjectSelector::RenderOpenProjectPanel()
 // -----------------------------------------------------------------------
 void VansProjectSelector::RenderCreateProjectPanel()
 {
-	const float scale = VansGraphics::VansEditorTheme::ContentScale();
-	const float browseWidth = 90.0f * scale;
-	ImGui::Text("Project Name:");
+	VansGraphics::VansEditorWidgets::PanelHeader(u8"创建项目", VansGraphics::VansEditorIcon::Document);
+	const float browseWidth = ImGui::CalcTextSize(u8"浏览…").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+	ImGui::Text(u8"项目名称");
 	ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-	ImGui::InputText("##NewName", m_BufNewName, sizeof(m_BufNewName));
+	if (ImGui::InputText("##NewName", m_BufNewName, sizeof(m_BufNewName)))
+		m_StatusMessage.clear();
 
 	ImGui::Spacing();
-	ImGui::Text("Location:");
+	ImGui::Text(u8"项目位置");
 	ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - browseWidth - ImGui::GetStyle().ItemSpacing.x));
-	ImGui::InputText("##NewLocation", m_BufNewLocation, sizeof(m_BufNewLocation));
+	if (ImGui::InputText("##NewLocation", m_BufNewLocation, sizeof(m_BufNewLocation)))
+		m_StatusMessage.clear();
 	ImGui::SameLine();
-	if (ImGui::Button("Browse...##Create", ImVec2(browseWidth, 0)))
+	if (VansGraphics::VansEditorWidgets::HistoryButton("Browse...##Create", u8"浏览…"))
 	{
 		std::string path;
 		OpenFolderBrowseDialog(path);
@@ -336,6 +343,7 @@ void VansProjectSelector::RenderCreateProjectPanel()
 #else
 			strncpy(m_BufNewLocation, path.c_str(), sizeof(m_BufNewLocation) - 1);
 #endif
+			m_StatusMessage.clear();
 		}
 	}
 
@@ -349,16 +357,15 @@ void VansProjectSelector::RenderCreateProjectPanel()
 			location += '/';
 		std::string fullPath = location + name;
 		ImGui::Spacing();
-		ImGui::TextDisabled("Project will be created at:");
+		ImGui::TextDisabled(u8"将创建于：");
 		ImGui::TextWrapped("%s", fullPath.c_str());
 	}
 
-	ImGui::Spacing();
-	ImGui::Spacing();
+	VansGraphics::VansEditorWidgets::TaskSpacing();
 
 	bool canCreate = (strlen(m_BufNewName) > 0) && (strlen(m_BufNewLocation) > 0);
 	if (!canCreate) ImGui::BeginDisabled();
-	if (VansGraphics::VansEditorWidgets::PrimaryButton("Create Project", ImVec2(200 * scale, 40 * scale)))
+	if (VansGraphics::VansEditorWidgets::HistoryButton("Create Project", u8"创建项目"))
 	{
 		std::string loc(m_BufNewLocation);
 		std::replace(loc.begin(), loc.end(), '\\', '/');
@@ -390,7 +397,7 @@ void VansProjectSelector::OpenFolderBrowseDialog(std::string& outPath)
 		DWORD options = 0;
 		pDialog->GetOptions(&options);
 		pDialog->SetOptions(options | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST);
-		pDialog->SetTitle(L"Select Project Folder");
+		pDialog->SetTitle(L"选择项目目录");
 
 		hr = pDialog->Show(NULL);
 		if (SUCCEEDED(hr))

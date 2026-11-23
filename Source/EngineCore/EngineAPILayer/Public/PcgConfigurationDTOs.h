@@ -48,6 +48,8 @@ struct PcgConfigurationField
     float editorSpeed=.01f,minimum=0,maximum=0;
     bool hasMinimum=false,hasMaximum=false,editorConstrained=false;
     uint32_t minimumCount=0,maximumCount=0,editorOrder=0;
+    // Presentation only; not serialized and not interpreted when applying field values.
+    std::string caption;
 };
 inline PcgConfigurationField* FindPcgConfigurationField(
     std::vector<PcgConfigurationField>& fields,std::string_view name)

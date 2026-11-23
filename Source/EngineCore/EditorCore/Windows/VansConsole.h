@@ -36,6 +36,7 @@ struct VansConsoleEntry
     VansConsoleSeverity severity = VansConsoleSeverity::Info;
     std::string         message;
     std::string         timestamp;  // HH:MM:SS
+    std::uint64_t       sequence = 0;
 };
 
 class VansConsole
@@ -106,8 +107,6 @@ public:
         ++m_Revision;
     }
 
-    bool ScrollToBottom = true;
-
 private:
     VansConsole() = default;
 
@@ -119,6 +118,7 @@ private:
         entry.type = type;
         entry.severity = severity;
         entry.message = msg;
+        entry.sequence = ++m_Revision;
 
         // Timestamp
         std::time_t now = std::time(nullptr);
@@ -140,10 +140,6 @@ private:
         // Keep a reasonable cap
         if (m_Entries.size() > MaxEntries)
             m_Entries.pop_front();
-
-        ++m_Revision;
-
-        ScrollToBottom = true;
     }
 
     mutable std::mutex          m_Mutex;

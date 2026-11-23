@@ -8,5 +8,7 @@ namespace VansGraphics
 	{
 	public:
 		void ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI) override;
+	private:
+		bool m_PendingSceneCommit = false;
 	};
 }

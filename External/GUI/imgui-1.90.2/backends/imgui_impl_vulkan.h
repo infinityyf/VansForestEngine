@@ -85,6 +85,8 @@ struct ImGui_ImplVulkan_InitInfo
     // (Optional)
     VkPipelineCache                 PipelineCache;
     uint32_t                        Subpass;
+    // Forest Editor 私有扩展：窗口由 Main 管理，GPU 数据由 RenderThread 管理。
+    bool                            ExternalViewportManagement;
 
     // (Optional) Dynamic Rendering
     // Need to explicitly enable VK_KHR_dynamic_rendering extension to use this, even for Vulkan 1.3.
@@ -102,6 +104,8 @@ struct ImGui_ImplVulkan_InitInfo
 // Follow "Getting Started" link and check examples/ folder to learn about using backends!
 IMGUI_IMPL_API bool         ImGui_ImplVulkan_Init(ImGui_ImplVulkan_InitInfo* info);
 IMGUI_IMPL_API void         ImGui_ImplVulkan_Shutdown();
+IMGUI_IMPL_API void         ImGui_ImplVulkan_CreateViewportRenderData(ImGuiViewport* viewport);
+IMGUI_IMPL_API void         ImGui_ImplVulkan_DestroyViewportRenderData(ImGuiViewport* viewport);
 IMGUI_IMPL_API void         ImGui_ImplVulkan_NewFrame();
 IMGUI_IMPL_API void         ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer command_buffer, VkPipeline pipeline = VK_NULL_HANDLE);
 IMGUI_IMPL_API bool         ImGui_ImplVulkan_CreateFontsTexture();

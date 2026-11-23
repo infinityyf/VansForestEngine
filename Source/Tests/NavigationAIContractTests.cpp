@@ -30,6 +30,7 @@
 #include "../EngineCore/EventCore/VansEventBus.h"
 #include "../EngineCore/SceneRuntime/VansSceneNavigationRuntime.h"
 #include "../EngineCore/SceneRuntime/Crowd/VansCrowdWorld.h"
+#include "../EngineCore/SceneCore/VansSceneCrowdConfig.h"
 #include "../EngineCore/NavigationCore/VansNavigationAvoidance.h"
 #include "../EngineCore/SceneRuntime/VansRuntimeNavigationSources.h"
 #include "../EngineCore/SceneRuntime/VansPcgPhysicsInstances.h"
@@ -684,6 +685,11 @@ bool CheckPhysicsNavigationSourceEquivalence()
                 nativeBox.worldTransform==offlineBox.worldTransform && nativeBox.halfExtents==offlineBox.halfExtents,
                 "Box primitive facts do not preserve the actual absolute/clamped scale-update convention")) return false;
         }
+        const auto retained = captured.geometry;
+        node.Shutdown();
+        if (!Expect(!VansPhysicsCollisionGeometry::Capture(node, .05f, 4*1024*1024, captured, error) &&
+                captured.geometry == retained, "A retired static collider reused its previous snapshot as live geometry"))
+            return false;
     }
     VansTransform prototypePose; prototypePose.m_Position={0,0,0}; prototypePose.m_Rotation={0,0,0}; prototypePose.m_Scale={1,1,1};
     PhysicsNodeProperties prototype; prototype.enabled=true; prototype.boxExtents={.7f,.4f,1.2f};
@@ -920,6 +926,14 @@ bool CheckCommittedPcgCollisionSources()
     plant.grass.boneCount=3; plant.grass.bladeHeight=1;
     VansPlantVariant variant; variant.id="solid"; variant.name=variant.id; variant.geometry=VansPlantGeometry::Mesh;
     variant.weight=1; variant.cullingRadius=4; variant.parts={{"surface",VansPlantPartKind::Surface,guid("Appearance"),-1,materialGuid}};
+    variant.lod.buildKey = "pcg-collision-contract";
+    variant.lod.centerRadius = {0, 0, 0, 4};
+    variant.lod.sourceBounds = {-1, 0, -1, 1, 2, 1};
+    variant.lod.rootRadiusXZ = 1;
+    variant.lod.levels = {
+        {{{guid("AppearanceLod1"), materialGuid, -1, 0, 24, 0.01f}}},
+        {{{guid("AppearanceLod2"), materialGuid, -1, 0, 8, 0.02f}}}
+    };
     variant.offset={100,20,30}; variant.scale={3,2,4}; // Render calibration must not move the collision prototype.
     variant.collision=VansPlantCollisionPrototype{modelGuid,"Environment"}; plant.variants.push_back(variant);
     variant.id="visual"; variant.name=variant.id; variant.collision.reset(); plant.variants.push_back(variant);
@@ -3772,8 +3786,9 @@ bool CheckStandaloneLuaDriver(VansEngine::VansPhysicsNode& floor,VansEngine::Van
     object.transform = VansSceneTransformConfig{};
     plan.objects.push_back(object);
     VkDevice device = VK_NULL_HANDLE;
-    auto built = VansSceneAssembly::BuildObjects(scene, device, plan, "");
-    if(built.m_Built) built=VansSceneAssembly::InitializeDomains(scene);
+    const auto sceneProject = VansProjectManager::Get().CaptureSceneProjectContext();
+    auto built = VansSceneAssembly::BuildObjects(scene, device, plan, sceneProject);
+    if(built.m_Built) built=VansSceneAssembly::InitializeDomains(scene,sceneProject);
     if (!Expect(built.m_Built, built.m_Error)) return false;
     auto* runtime = scene.GetRuntimeWorld();
     const auto entity = runtime->Entities().FindByGuid(object.entityGuid);
@@ -4137,7 +4152,9 @@ bool CheckStandaloneLuaLinkDriver(VansEngine::VansPhysicsSystem& physics)
         linkOwner.navigationLink->runtime.radiusMeters=.6f;
         linkOwner.componentGuids["navigation_link"]=VansAssetGuid::FromStableName("NavigationContract","LuaLinkComponent").ToString();
         plan.objects={actor,linkOwner}; VkDevice device=VK_NULL_HANDLE;
-        auto built=VansSceneAssembly::BuildObjects(scene,device,plan,""); if(built.m_Built) built=VansSceneAssembly::InitializeDomains(scene);
+        const auto sceneProject = VansProjectManager::Get().CaptureSceneProjectContext();
+        auto built=VansSceneAssembly::BuildObjects(scene,device,plan,sceneProject);
+        if(built.m_Built) built=VansSceneAssembly::InitializeDomains(scene,sceneProject);
         if(!Expect(built.m_Built,built.m_Error)) return false;
         auto* runtime=scene.GetRuntimeWorld(); auto* object=scene.FindObjectByGuid(actor.entityGuid);
         auto* linkObject=scene.FindObjectByGuid(linkOwner.entityGuid);
@@ -6699,6 +6716,122 @@ bool RunCrowdContactContractTests()
         "Crowd did not freeze on departure and resume without catch-up on arrival"))
         return false;
     std::cout << "[CrowdDistance] PASS distance boundary, motion and animation freeze, camera relocation and resume\n";
+    const std::vector<VansCrowdRoute> branches{
+        {{{0,0,0}, {-5,0,1}, {-5,0,-1}}, 1, .55f, {0}},
+        {{{0,0,0}, {5,0,-1}, {5,0,1}}, 1, .55f, {0}}};
+    VansCrowdWorld branching;
+    if (!Expect(branching.Initialize(branches, movement, error), error)) return false;
+    bool crossed[2]{};
+    for (int step = 0; step < 3600; ++step)
+    {
+        const auto before = branching.Motion();
+        branching.Advance(1.0 / 30.0);
+        for (std::size_t i = 0; i < before.size(); ++i)
+        {
+            const auto& current = branching.Motion()[i];
+            if (!Expect(glm::distance(current.position, before[i].position) <= movement.walkSpeed / 30.f + .0001f,
+                "Resident teleported at a route junction")) return false;
+            if (crossed[i] || (i == 0 ? current.position.x < 2.f : current.position.x > -2.f)) continue;
+            nearby.clear();
+            branching.FindNearbyResidents(current.position, .1f, 1, nearby);
+            if (!Expect(nearby.size() == 1 && nearby[0] == current.id &&
+                branching.FindNearestResident(current.position, .1f) == current.id &&
+                branching.BeginInteraction(current.id, lease, error) &&
+                branching.EndInteraction(current.id, lease.token, current.position, current.heading, error),
+                "Picking or lease return used the spawn route after crossing a junction")) return false;
+            crossed[i] = true;
+        }
+    }
+    if (!Expect(crossed[0] && crossed[1], "Residents did not independently change routes")) return false;
+    auto invalid = branches;
+    invalid[1].junctionPoints.clear();
+    if (!Expect(!branching.Initialize(invalid, movement, error), "Accepted a disconnected crowd junction")) return false;
+    auto transit = branches;
+    transit[1].count = 0;
+    transit[1].junctionWeight = 65535;
+    if (!Expect(branching.Initialize(transit, movement, error) && branching.Motion().size() == 1, error)) return false;
+    bool visited = false;
+    for (int step = 0; step < 900 && !visited; ++step)
+    {
+        branching.Advance(1.0 / 30.0);
+        visited = branching.Motion().front().position.x > 2.f;
+    }
+    if (!Expect(visited, "An unpopulated connecting route was unreachable")) return false;
+    std::cout << "[CrowdJunction] PASS both route transfers, continuous motion, local queries and return\n";
+    return true;
+}
+
+bool RunCrowdSceneMovementContract(const std::filesystem::path& scene)
+{
+    using namespace Vans;
+    nlohmann::json root;
+    std::string error;
+    if (!Expect(VansJsonFileStorage::Read(scene, root, error), error) ||
+        !Expect(root.contains("settings"), "Missing scene settings")) return false;
+    std::optional<VansSceneCrowdConfig> config;
+    if (!Expect(ReadSceneCrowdConfig(DecodeSerializedValueJson(root.at("settings")), config, error), error) ||
+        !Expect(config.has_value(), "Missing crowd configuration")) return false;
+    VansCrowdWorld world;
+    VansCrowdMovementSettings settings;
+    if (!Expect(world.Initialize(config->routes, settings, error, config->independentLimit), error)) return false;
+
+    struct Bounds { glm::vec3 lo, hi; };
+    std::vector<Bounds> spawnBounds;
+    for (const auto& route : config->routes)
+    {
+        auto lo = route.points.front(), hi = lo;
+        for (const auto& p : route.points) { lo = glm::min(lo, p); hi = glm::max(hi, p); }
+        spawnBounds.insert(spawnBounds.end(), route.count, Bounds{lo - route.halfWidth, hi + route.halfWidth});
+    }
+    const auto& motion = world.Motion();
+    std::vector<bool> leftSpawnRoute(motion.size());
+    std::vector<glm::vec3> previous(motion.size());
+    std::vector<double> distanceAt150s(motion.size());
+    double stepMilliseconds = 0.0;
+    constexpr int steps = 180 * 30;
+    for (int step = 0; step < steps; ++step)
+    {
+        for (std::size_t i = 0; i < motion.size(); ++i) previous[i] = motion[i].position;
+        const auto start = std::chrono::steady_clock::now();
+        world.Advance(1.0 / 30.0);
+        stepMilliseconds += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        for (std::size_t i = 0; i < motion.size(); ++i)
+        {
+            const auto& p = motion[i].position;
+            if (step == 150 * 30 - 1) distanceAt150s[i] = motion[i].distance;
+            const auto delta = p - previous[i];
+            if (!Expect(glm::length(glm::vec2(delta.x, delta.z)) <= settings.walkSpeed / 30.f + .001f,
+                "Noncontinuous horizontal movement in scene crowd")) return false;
+            if (step % 30 != 0) continue;
+            if (!Expect(world.FindNearestResident(p, .01f) == motion[i].id,
+                "Resident absent from its current route's local query")) return false;
+            const auto& bounds = spawnBounds[i];
+            if (glm::any(glm::lessThan(p, bounds.lo)) || glm::any(glm::greaterThan(p, bounds.hi)))
+                leftSpawnRoute[i] = true;
+        }
+    }
+    const auto moved = std::count_if(motion.begin(), motion.end(), [](const auto& m) { return m.distance > .5; });
+    std::vector<std::size_t> density;
+    std::size_t movingLast30s = 0;
+    for (std::size_t i = 0; i < motion.size(); ++i)
+    {
+        if (motion[i].distance - distanceAt150s[i] > .5) ++movingLast30s;
+        std::size_t around = 0;
+        for (const auto& other : motion)
+        {
+            const auto offset = other.position - motion[i].position;
+            if (offset.x * offset.x + offset.z * offset.z <= 400.f) ++around;
+        }
+        density.push_back(around);
+    }
+    std::sort(density.begin(), density.end());
+    std::cout << "[CrowdSceneMovement] PASS agents=" << motion.size() << " routes=" << config->routes.size()
+        << " seconds=180 movedOverHalfMeter=" << moved << " leftSpawnRouteBounds="
+        << std::count(leftSpawnRoute.begin(), leftSpawnRoute.end(), true)
+        << " movingLast30s=" << movingLast30s << " finalMedianWithin20m=" << density[density.size()/2]
+        << " finalMaxWithin20m=" << density.back()
+        << " meanAllActiveStepMs=" << stepMilliseconds / steps << '\n';
     return true;
 }
 
@@ -7615,7 +7748,7 @@ bool RunDemoHallNavigationContractTests(const std::filesystem::path& root, VansG
         const auto& from=route.first;const auto& to=route.second;
         auto pose=VansTransformStore::Read(agentTransform);pose.m_Position=from;
         VansTransformStore::Write(agentTransform,pose);
-        {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());controller.SyncControllerFromTransform();}
+        controller.SyncControllerFromTransform();
         controller.SeedGroundedContact(true);
         for(int frame=0;frame<30;++frame)tick();
         VansNavigationMoveOptions options;options.arrivalRadius=.2f;
@@ -7667,8 +7800,7 @@ bool RunDemoHallNavigationContractTests(const std::filesystem::path& root, VansG
         VansAssetDatabase authoringAssets(root/"Assets",root/"Library/Artifacts");
         const auto scan=authoringAssets.Scan(VansAssetOperationPolicy::ReadOnly());
         if(!Expect(static_cast<bool>(scan),scan.errors.empty()?"Pursuit source asset index failed":scan.errors.front())) return false;
-        if(!VansSceneRuntimeProjection::BuildRuntimeSceneEntityPlan(VansSerializedValue::Array({DecodeSerializedValueJson(*whisperSource)}),
-            root.string(),[&](VansAssetGuid requested){return authoringAssets.Find(requested);},plan,error)) return Expect(false,error);
+        if(!VansSceneRuntimeProjection::BuildRuntimeSceneEntityPlan(VansSerializedValue::Array({DecodeSerializedValueJson(*whisperSource)}),[&](VansAssetGuid requested){return authoringAssets.Find(requested);},plan,error)) return Expect(false,error);
         const auto whisper=plan.objects.objects.begin();
         const auto playerPhysics=VansScenePhysicsComponentReader::ReadAuthoringComponents(DecodeSerializedValueJson(*player));
         if(!Expect(whisper!=plan.objects.objects.end() && whisper->aiAgent && playerPhysics.characterController,
@@ -7680,7 +7812,7 @@ bool RunDemoHallNavigationContractTests(const std::filesystem::path& root, VansG
         runtime.AddComponent(agentOwner,VansRuntimeComponentType_Animation,VansRuntimeAnimationComponent{whisperAnimation},"Indoor.Whisper.Animation");
         auto pose=VansTransformStore::Read(agentTransform);pose.m_Position=start;
         VansTransformStore::Write(agentTransform,pose);VansTransformStore::MarkDirty(agentTransform);
-        {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());controller.SyncControllerFromTransform();}
+        controller.SyncControllerFromTransform();
         controller.SeedGroundedContact(true);
         whisperAnimation->SetTransformID(agentTransform);
         auto* animator=whisperAnimation->GetCharacterMotionController();animator->Play();
@@ -7762,7 +7894,7 @@ bool RunDemoHallNavigationContractTests(const std::filesystem::path& root, VansG
         const auto movedTarget=point({-107,42,-95});
         auto movedPose=VansTransformStore::Read(playerTransform);movedPose.m_Position=movedTarget;
         VansTransformStore::Write(playerTransform,movedPose);VansTransformStore::MarkDirty(playerTransform);
-        {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());playerController.SyncControllerFromTransform();}
+        playerController.SyncControllerFromTransform();
         const auto previousRequest=world.CaptureAgent(agentOwner)->request.serial;
         bool reachedMovedTarget=false;
         for(int frame=0;frame<1800;++frame)
@@ -7795,8 +7927,8 @@ bool RunDemoHallNavigationContractTests(const std::filesystem::path& root, VansG
             VansTransformStore::Write(agentTransform,pose);VansTransformStore::MarkDirty(agentTransform);
             movedPose=VansTransformStore::Read(playerTransform);movedPose.m_Position=route.second;
             VansTransformStore::Write(playerTransform,movedPose);VansTransformStore::MarkDirty(playerTransform);
-            {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
-                controller.SyncControllerFromTransform();playerController.SyncControllerFromTransform();}
+            controller.SyncControllerFromTransform();
+            playerController.SyncControllerFromTransform();
             controller.SeedGroundedContact(true);
             bool pursued=false,reachedFloor=false,temporarilyOccluded=false;
             for(int frame=0;frame<3600;++frame)
@@ -7825,8 +7957,8 @@ bool RunDemoHallNavigationContractTests(const std::filesystem::path& root, VansG
         const auto visibleTarget=point({-87.2f,42,-82});
         movedPose=VansTransformStore::Read(playerTransform);movedPose.m_Position=visibleTarget;
         VansTransformStore::Write(playerTransform,movedPose);VansTransformStore::MarkDirty(playerTransform);
-        {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
-            controller.SyncControllerFromTransform();playerController.SyncControllerFromTransform();}
+        controller.SyncControllerFromTransform();
+        playerController.SyncControllerFromTransform();
         controller.SeedGroundedContact(true);
         bool observed=false;
         for(int frame=0;frame<120;++frame)
@@ -7842,7 +7974,7 @@ bool RunDemoHallNavigationContractTests(const std::filesystem::path& root, VansG
         if(!world.Pause(world.CaptureAgent(agentOwner)->request,"Indoor.Whisper.AI",error))return Expect(false,error);
         const auto unseenTarget=point({0,42,0});
         movedPose.m_Position=unseenTarget;VansTransformStore::Write(playerTransform,movedPose);VansTransformStore::MarkDirty(playerTransform);
-        {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());playerController.SyncControllerFromTransform();}
+        playerController.SyncControllerFromTransform();
         for(int frame=0;frame<60;++frame)
         {
             if(!aiTick())return Expect(false,error);

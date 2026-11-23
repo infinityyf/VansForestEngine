@@ -1,5 +1,7 @@
 #include "../Common/Common.glsl"
 #include "LightCapacity.h"
+#include "PunctualShadowOwner.h"
+#include "RectLightData.glsl"
 #ifdef VANS_WORLD_SHADOW_RECEIVER
 #include "WorldShadowSampling.glsl"
 #endif
@@ -48,29 +50,6 @@ struct SpotLightData
     float pad0;
 };
 
-// ── RectLight (area light, evaluated via LTC) ─────────────────────────────
-// Layout strictly mirrors the compact 96-byte VansRectLight record.
-//   position_halfW  : xyz = world-space center,         w = half width  (along Right)
-//   normal_halfH    : xyz = light forward (radiates +Z),w = half height (along Up)
-//   right_range     : xyz = world Right basis,          w = influence range
-//   up_intensity    : xyz = world Up basis,             w = intensity
-//   color_twoSided  : rgb = colour,                     w = 0 or 1 (two-sided)
-//   shadowMetaIndex : indirection into the cached punctual-shadow metadata.
-//                     z = emissiveTextureSlot (-1 => no texture, >=0 => rectLightEmissive 层索引)
-//                     w = texLodBias (发光贴图 LOD 偏移，默认 0.0)
-struct RectLightData
-{
-    vec4 position_halfW;
-    vec4 normal_halfH;
-    vec4 right_range;
-    vec4 up_intensity;
-    vec4 color_twoSided;
-    uint shadowMetaIndex;
-    float attenuationExp;
-    float textureSlot;
-    float texLodBias;
-};
-
 struct PunctualShadowData
 {
     uint firstView;
@@ -112,9 +91,6 @@ struct LightResult
 #define PUNCTUAL_SHADOW_HERO               (1u << 2u)
 #define PUNCTUAL_SHADOW_AFFECTS_FOG        (1u << 3u)
 #define PUNCTUAL_SHADOW_AFFECTS_GI         (1u << 4u)
-#define PUNCTUAL_SHADOW_OWNER_SIGNATURE    0xA5000000u
-#define PUNCTUAL_SHADOW_OWNER_ATLAS_SHIFT  16u
-#define PUNCTUAL_SHADOW_OWNER_ATLAS_MASK   (0x3u << PUNCTUAL_SHADOW_OWNER_ATLAS_SHIFT)
 #define PUNCTUAL_SHADOW_ATLAS_COUNT        2u
 
 #if !defined(LightCBBind)
@@ -136,6 +112,11 @@ layout(set=LightCBBind, binding=LightBinding, std430) readonly buffer LightsData
     RectLightData uRectLights[MAX_RECT_LIGHTS];
     PunctualShadowData uPunctualShadows[MAX_PUNCTUAL_SHADOWS];
     PunctualShadowViewData uPunctualShadowViews[MAX_PUNCTUAL_SHADOW_VIEWS];
+#ifdef VANS_GI_WORLD_LIGHT_INDEX
+    vec4 uGIWorldLightOriginEnabled;
+    vec4 uGIWorldLightScale;
+    uint uGIWorldLightMasks[3 * 64 * 24];
+#endif
 };
 
 #ifdef SCREEN_SPACE_PUNCTUAL_SHADOW
@@ -269,23 +250,16 @@ RectLightData GetRectLight(int index)
     return uRectLights[index];
 }
 
-// 用于 Tile 粗筛：以"前向半深"为球心，半径同时罩住矩形 4 个角与 m_Range 处的远端圆。
-// 双面发光时退化为以 Position 为球心的更大球。
+// Range窗口按接收点到灯中心的距离定义；该球完整覆盖单双面有效支持域。
+// 原前移半range球会漏掉发光面侧向、仍在range内的接收点。
 vec3 GetRectSphereCenter(RectLightData rl)
 {
-    if (rl.color_twoSided.w > 0.5)
-        return rl.position_halfW.xyz;
-    return rl.position_halfW.xyz + rl.normal_halfH.xyz * (rl.right_range.w * 0.5);
+    return rl.position_halfW.xyz;
 }
 
 float GetRectSphereRadius(RectLightData rl)
 {
-    float halfW = rl.position_halfW.w;
-    float halfH = rl.normal_halfH.w;
-    float range = rl.right_range.w;
-    if (rl.color_twoSided.w > 0.5)
-        return sqrt(range * range + halfW * halfW + halfH * halfH);
-    return sqrt(0.25 * range * range + halfW * halfW + halfH * halfH);
+    return max(rl.right_range.w, 0.0);
 }
 
 #include "PunctualShadowFace.glsl"
@@ -303,10 +277,11 @@ uint GetPunctualShadowMetaIndex(uint lightType, int lightIndex)
 
 bool IsPunctualShadowOwner(PunctualShadowData shadow, uint lightType, int lightIndex)
 {
-    if (lightIndex < 0 || lightIndex > 255)
+    if (lightIndex < 0 || uint(lightIndex) > PUNCTUAL_SHADOW_OWNER_INDEX_MASK)
         return false;
     uint expected = PUNCTUAL_SHADOW_OWNER_SIGNATURE |
-        ((lightType & 0x3u) << 8u) | (uint(lightIndex) & 0xffu);
+        ((lightType & 0x3u) << PUNCTUAL_SHADOW_OWNER_TYPE_SHIFT) |
+        (uint(lightIndex) & PUNCTUAL_SHADOW_OWNER_INDEX_MASK);
     return (shadow.ownerKey & ~PUNCTUAL_SHADOW_OWNER_ATLAS_MASK) == expected;
 }
 
@@ -450,9 +425,15 @@ float SamplePunctualShadowAtlas(
             atlasUV + kernel * penumbraTexels * atlasTexel,
             shadowView.atlasClamp.xy,
             shadowView.atlasClamp.zw);
+#ifdef VANS_GLASS_FIXED_LIGHTING_MIP
+        visibility += atlasIndex == 0u
+            ? textureLod(shadowMap[0], vec3(sampleUV, depthReference), 0.0)
+            : textureLod(shadowMap[1], vec3(sampleUV, depthReference), 0.0);
+#else
         visibility += atlasIndex == 0u
             ? texture(shadowMap[0], vec3(sampleUV, depthReference))
             : texture(shadowMap[1], vec3(sampleUV, depthReference));
+#endif
     }
     visibility /= float(tapCount);
     return mix(1.0, visibility, clamp(shadow.atlasWeight, 0.0, 1.0));
@@ -914,9 +895,9 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
     TileLightHeader _tileLightHdr = GetFragTileLightHeader();
 
     // 点光源（仅遍历当前 tile 内的光源）
-    for (uint _ptk = 0u; _ptk < _tileLightHdr.pointCount; ++_ptk)
+    for (TileLightIterator _ptk = GetTilePointLights(_tileLightHdr); AdvanceTileLight(_ptk);)
     {
-        uint i = tileLightIndices[_tileLightHdr.pointOffset + _ptk];
+        uint i = _ptk.lightIndex;
         PointLightData pointLight = GetPointLight(int(i));
         vec3 lightDirection = pointLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
@@ -959,9 +940,9 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
     }
 
     // 聚光灯
-    for (uint _spk = 0u; _spk < _tileLightHdr.spotCount; ++_spk)
+    for (TileLightIterator _spk = GetTileSpotLights(_tileLightHdr); AdvanceTileLight(_spk);)
     {
-        uint i = tileLightIndices[_tileLightHdr.spotOffset + _spk];
+        uint i = _spk.lightIndex;
         SpotLightData spotLight = GetSpotLight(int(i));
         vec3 lightDirection = spotLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
@@ -1016,10 +997,12 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
     {
         vec3 ltcF0_t = mix(brdfData.fresnel0, brdfData.albedo, brdfData.metallic);
         vec3 ltcDiffColor_t = brdfData.albedo * (1.0 - brdfData.metallic);
-        for (uint _rck = 0u; _rck < _tileLightHdr.rectCount; ++_rck)
-        {
-            uint i = tileLightIndices[_tileLightHdr.rectOffset + _rck];
+        for (TileLightIterator _rck = GetTileRectLights(_tileLightHdr); AdvanceTileLight(_rck);)
+    {
+        uint i = _rck.lightIndex;
             RectLightData rl = GetRectLight(int(i));
+            if (!RectLightAffectsPosition(rl, brdfData.positionWS) ||
+                !RectLightMayReachReceiverSide(rl, brdfData.positionWS, brdfData.normal)) continue;
         rl.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(i), brdfData.positionWS);
             vec3 rectD = vec3(0.0);
             vec3 rectS = vec3(0.0);

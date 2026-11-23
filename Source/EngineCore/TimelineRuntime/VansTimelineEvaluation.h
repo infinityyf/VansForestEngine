@@ -66,8 +66,9 @@ struct VansTimelineEvaluationOutput
 	VansTimelineCompletionMode completion = VansTimelineCompletionMode::RestoreState;
 	VansTimelineSessionHandle session;
 	VansTimelineSessionHandle root;
-	VansTimelineSessionKind sessionKind = VansTimelineSessionKind::External;
+	bool editorPreview = false;
 	VansTimelineEvaluationPhase phase = VansTimelineEvaluationPhase::PostScript;
+	VansTimelineSeekPolicy seekPolicy = VansTimelineSeekPolicy::ContinuousOnly;
 	std::uint32_t trackIndex = UINT32_MAX;
 	std::uint32_t sectionIndex = UINT32_MAX;
 	VansTimelineId sourceTrackId;

@@ -21,6 +21,8 @@ namespace VansGraphics
 	public:
 		virtual ~IVansRenderFrameOverlay() = default;
 		virtual bool Record(VansGraphicsDevice& device) = 0;
+		// 通用帧后消费者在有序 RenderThread 上接收实际提交结果；无载荷的宿主不执行。
+		virtual bool AfterSubmit(VansGraphicsDevice&, bool submitted) { return true; }
 	};
 
 	enum class VansRenderSubmissionPrepareStatus
@@ -123,18 +125,13 @@ namespace VansGraphics
 		friend class VansRenderFrameBuilder;
 		friend class VansRenderFrameSubmission;
 
-		VansRenderSceneFrameSnapshot TakeSceneForRendering()
-		{
-			return std::move(m_Scene);
-		}
-
 		VansRenderFramePacket(
 			VansRenderFrameId frameId,
 			VansLogicFrameId sourceLogicFrameId,
 			VansSurfaceEpoch surfaceEpoch,
 			VansRenderViewSnapshot view,
 			VansRenderFrameTimingSnapshot timing,
-			VansRenderSceneFrameSnapshot scene)
+			VansRenderSceneFrameSnapshot&& scene)
 			: m_FrameId(frameId),
 			  m_SourceLogicFrameId(sourceLogicFrameId),
 			  m_SurfaceEpoch(surfaceEpoch),
@@ -160,7 +157,7 @@ namespace VansGraphics
 		VansRenderFrameSubmission(
 			VansRenderWorkSerial workSerial,
 			VansRenderMutationBatch mutationsBeforeFrame,
-			VansRenderFramePacket frame)
+			VansRenderFramePacket&& frame)
 			: m_WorkSerial(workSerial),
 			  m_MutationsBeforeFrame(std::move(mutationsBeforeFrame)),
 			  m_Frame(std::move(frame))
@@ -184,7 +181,8 @@ namespace VansGraphics
 		{
 			if (m_SceneConsumed)
 				return false;
-			output = m_Frame.TakeSceneForRendering();
+			// 直接交给最终 owner，避免按值返回整份快照后再次 move。
+			output = std::move(m_Frame.m_Scene);
 			m_SceneConsumed = true;
 			return true;
 		}

@@ -1,4 +1,6 @@
 #include "VansSceneAssembly.h"
+#include "VansSceneVehicleComponentBuilder.h"
+#include "../../SceneCore/VansSceneProjectContext.h"
 #include "../VansRenderNode.h"
 #include "../VulkanCore/VansMesh.h"
 #include "../../SceneCore/VansSceneObjectBuildPlan.h"
@@ -13,22 +15,28 @@ Vans::VansSceneEntityBatchResult VansGraphics::VansSceneAssembly::CreateEntityBa
 	VansScene& scene,
 	VkDevice& device,
 	const Vans::VansSceneObjectBuildPlan& buildPlan,
-	const std::string& projectRoot)
+	const Vans::VansSceneProjectContext& project)
 {
 	return VansSceneAssembly(scene).CreateEntityBatchInternal(
-		device, buildPlan, projectRoot);
+		device, buildPlan, project);
 }
 
 Vans::VansSceneEntityBatchResult VansGraphics::VansSceneAssembly::CreateEntityBatchInternal(
     VkDevice& device,
     const Vans::VansSceneObjectBuildPlan& buildPlan,
-    const std::string& projectRoot)
+    const Vans::VansSceneProjectContext& project)
 {
     VANS_ASSERT_MAIN_THREAD();
 	Vans::VansSceneEntityBatchResult result;
 	if (!m_Scene.IsSceneReady())
 	{
 		result.error = "Runtime entity batch requires a ready Scene";
+		return result;
+	}
+	if (!project.IsCurrent() || m_Scene.m_SceneProjectGeneration != project.generation ||
+		m_Scene.m_SceneProjectRepository != &project.repository)
+	{
+		result.error = "Runtime entity batch belongs to a different project session";
 		return result;
 	}
 	if (!m_RuntimeWorld ||
@@ -38,6 +46,9 @@ Vans::VansSceneEntityBatchResult VansGraphics::VansSceneAssembly::CreateEntityBa
 		result.error = "Runtime entity batch requires initialized Scene runtimes";
 		return result;
 	}
+	if (!VansSceneVehicleComponentBuilder::ValidateCapacity(buildPlan, &m_Scene, result.error))
+		return result;
+
     std::unordered_set<std::string> identities;
 	std::unordered_map<std::string, const Vans::VansSceneObjectBuildConfig*> batchObjects;
     for (const auto& object : buildPlan.objects)
@@ -111,8 +122,8 @@ Vans::VansSceneEntityBatchResult VansGraphics::VansSceneAssembly::CreateEntityBa
     const auto existingNodes = m_Scene.CollectSSBOManagedRenderNodes();
     const std::unordered_set<VansRenderNode*> existingRenderNodes(existingNodes.begin(), existingNodes.end());
     VansSceneObjectBuildResult objectBuild =
-        BuildObjectsInternal(device, buildPlan, projectRoot);
-    if(objectBuild.m_Built) objectBuild=InitializeDomainsInternal();
+        BuildObjectsInternal(device, buildPlan, project);
+    if(objectBuild.m_Built) objectBuild=InitializeDomainsInternal(project);
     if (objectBuild.m_Built)
     {
         // The EngineAPI caller has reached the existing render idle boundary.

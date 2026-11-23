@@ -80,6 +80,33 @@ const VansSerializedValue* FindSceneComponentByGuidOrType(
 }
 }
 
+std::vector<EditorObjectHandle> ListSceneObjectComponents(
+    const VansSceneDocument& document, const std::string& entityGuid)
+{
+    std::vector<EditorObjectHandle> result;
+    if (entityGuid.empty()) return result;
+    const auto snapshot = document.CreateSnapshot();
+    const auto* entity = FindSceneEntityByGuid(snapshot.Root(), entityGuid);
+    const auto* components = entity ? FindObjectField(*entity, "components") : nullptr;
+    if (!components || components->kind != VansSerializedValue::Kind::Array) return result;
+
+    const auto entityName = ReadSerializedStringField(*entity, "name", entityGuid.substr(0, 8));
+    result.reserve(components->arrayItems.size());
+    for (const auto& component : components->arrayItems)
+    {
+        EditorObjectHandle handle;
+        handle.componentGuid = ReadSerializedStringField(component, "id");
+        handle.componentType = ReadSerializedStringField(component, "type");
+        if (handle.componentGuid.empty() || handle.componentType.empty()) continue;
+        handle.domain = EditorObjectDomain::SceneComponent;
+        handle.guid = handle.componentGuid;
+        handle.entityGuid = entityGuid;
+        handle.displayName = entityName + " / " + handle.componentType;
+        result.push_back(std::move(handle));
+    }
+    return result;
+}
+
 SceneObjectReferenceResolution ResolveSceneObjectReference(
     const VansSceneDocument& document,
     const ObjectReferenceSlotDescriptor& slot,

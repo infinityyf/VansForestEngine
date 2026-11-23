@@ -601,9 +601,9 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
 #ifdef TILE_LIGHT
     TileLightHeader tileLightHdr = GetFragTileLightHeader();
 
-    for (uint ptk = 0u; ptk < tileLightHdr.pointCount; ++ptk)
+    for (TileLightIterator ptk = GetTilePointLights(tileLightHdr); AdvanceTileLight(ptk);)
     {
-        uint i = tileLightIndices[tileLightHdr.pointOffset + ptk];
+        uint i = ptk.lightIndex;
         PointLightData pointLight = GetPointLight(int(i));
         vec3 lightDirection = pointLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
@@ -642,9 +642,9 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         lightResult.directSpecular += sR * litAttenuation * pointEnergy;
     }
 
-    for (uint spk = 0u; spk < tileLightHdr.spotCount; ++spk)
+    for (TileLightIterator spk = GetTileSpotLights(tileLightHdr); AdvanceTileLight(spk);)
     {
-        uint i = tileLightIndices[tileLightHdr.spotOffset + spk];
+        uint i = spk.lightIndex;
         SpotLightData spotLight = GetSpotLight(int(i));
         vec3 lightDirection = spotLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
@@ -692,10 +692,11 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         lightResult.directSpecular += sR * litAttenuation * spotEnergy;
     }
 
-    for (uint rck = 0u; rck < tileLightHdr.rectCount; ++rck)
+    for (TileLightIterator rck = GetTileRectLights(tileLightHdr); AdvanceTileLight(rck);)
     {
-        uint i = tileLightIndices[tileLightHdr.rectOffset + rck];
+        uint i = rck.lightIndex;
         RectLightData rectLight = GetRectLight(int(i));
+        if (!RectLightAffectsPosition(rectLight, brdfData.positionWS)) continue;
         rectLight.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(i), brdfData.positionWS);
         vec3 rectD = vec3(0.0);
         vec3 rectS = vec3(0.0);

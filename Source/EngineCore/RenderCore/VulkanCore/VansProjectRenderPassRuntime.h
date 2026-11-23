@@ -1,7 +1,9 @@
 #pragma once
 #include "../VansProjectRenderPassState.h"
+#include "../VansRenderRuntimeConfig.h"
 #include "VansFrameSubmitOrchestrator.h"
 #include "VansVKImage.h"
+#include <array>
 #include <memory>
 #include <mutex>
 
@@ -56,17 +58,38 @@ public:
     bool HasRecordedWork() const { return !m_RecordedPasses.empty(); }
     VansProjectRenderPassRuntimeSnapshot CaptureSnapshot() const;
     VansVKImage* ResolveTarget(const std::string& key, std::uint64_t generation, std::uint32_t frameSlot, bool requireInitialized = true);
-    // 只更新已退役的 Scene 帧槽；未产生内容的通道绑定中性纹理。
-    bool BindOutputDescriptors(VkDevice device, VkDescriptorSet globalSet, VkDescriptorImageInfo neutral) const;
-    std::vector<VansSubmitResourceAccess> ExportedReadResources() const;
+    enum class OutputBindingResult { Invalid, Unchanged, Written };
+    void ResetOutputBindings();
+    // Only the retired frame slot may be written. Unpublished channels use the neutral image.
+    OutputBindingResult BindOutputDescriptors(VkDevice device, std::uint32_t slot,
+        VkDescriptorSet globalSet, VkDescriptorImageInfo neutral);
+    const std::vector<VansSubmitResourceAccess>& ExportedReadResources() const;
     void Release(VansVKDevice& device);
     // 调用者已经等待设备空闲；关闭阶段必须早于 DescriptorPool 销毁。
     void ShutdownAtIdle();
     bool ValidateShaderCandidate(const std::string& name,
         const std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>>& stages, std::string& error) const;
 private:
+    using OutputImages = std::array<VkDescriptorImageInfo, Vans::VansProjectRenderTextureSlotCount>;
+    struct OutputBinding
+    {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        std::uint64_t revision = 0;
+        std::uint64_t generation = 0;
+        VkDescriptorImageInfo neutral{};
+        OutputImages images{};
+    };
+
+    void RefreshSubmittedExports();
+    void ClearSubmittedExports();
+
     struct Owner;
     std::shared_ptr<Owner> m_Owner;
+    OutputImages m_SubmittedExportImages{};
+    std::vector<VansSubmitResourceAccess> m_SubmittedExportReads;
+    std::uint64_t m_ExportRevision = 0;
+    std::uint64_t m_ExportGeneration = 0;
+    std::array<OutputBinding, VansCommandRecordingConfig::MaximumFramesInFlight> m_OutputBindings{};
     std::uint64_t m_Generation = 0;
     std::vector<std::size_t> m_RecordedPasses;
     std::vector<VansSubmitResourceAccess> m_RecordedResources;

@@ -250,11 +250,6 @@ namespace VansGraphics
 		NormalizeGIWorldSettings(settings.world);
 		NormalizeGIProbePlacementSettings(settings.placement);
 		NormalizeGIAmbientSkyCacheSettings(settings.ambientSkyCache);
-		if (settings.regions.empty() && settings.mode == VansGIMode::ClipmapDDGI)
-		{
-			settings.regions.push_back(GIProbeRegionDesc{});
-		}
-
 		uint32_t nextStableId = 1;
 		for (GIProbeRegionDesc& region : settings.regions)
 		{

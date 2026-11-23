@@ -26,13 +26,9 @@ bool VansPixelAuthoringSessionBase::InitializePixelSession(
 	bool appendMissingPath,
 	std::string& error)
 {
-	m_Record = record;
-	m_Repository = &repository;
-	m_Document = std::move(document);
-	m_PixelPaths = std::move(pixelPaths);
-	m_LoadedPixelFingerprints.clear();
-	m_LoadedPixelFingerprints.reserve(m_PixelPaths.size());
-	for (const auto& path : m_PixelPaths)
+	std::vector<VansAssetFileFingerprint> fingerprints;
+	fingerprints.reserve(pixelPaths.size());
+	for (const auto& path : pixelPaths)
 	{
 		auto fingerprint = VansAssetDocument::Fingerprint(path, error);
 		if (!error.empty()) return false;
@@ -42,8 +38,13 @@ bool VansPixelAuthoringSessionBase::InitializePixelSession(
 			if (appendMissingPath) error += ": " + path.string();
 			return false;
 		}
-		m_LoadedPixelFingerprints.push_back(fingerprint);
+		fingerprints.push_back(fingerprint);
 	}
+	m_Record = record;
+	m_Repository = &repository;
+	m_Document = std::move(document);
+	m_PixelPaths = std::move(pixelPaths);
+	m_LoadedPixelFingerprints = std::move(fingerprints);
 	m_ObservedPixelFingerprints.assign(m_PixelPaths.size(), {});
 	return true;
 }

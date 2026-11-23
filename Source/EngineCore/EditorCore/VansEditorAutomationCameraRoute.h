@@ -66,7 +66,13 @@ namespace VansGraphics
             if(upper==keys.end())return keys.back();
             const auto& lower=*(upper-1);
             const float fraction=float((seconds-lower.seconds)/(upper->seconds-lower.seconds));
-            return {seconds,glm::mix(lower.position,upper->position,fraction),glm::mix(lower.rotation,upper->rotation,fraction)};
+            // A hold must publish the key values exactly. Even equal inputs to
+            // glm::mix can round differently as the fraction changes.
+            const auto position = lower.position == upper->position
+                ? lower.position : glm::mix(lower.position, upper->position, fraction);
+            const auto rotation = lower.rotation == upper->rotation
+                ? lower.rotation : glm::mix(lower.rotation, upper->rotation, fraction);
+            return {seconds, position, rotation};
         }
     };
 }

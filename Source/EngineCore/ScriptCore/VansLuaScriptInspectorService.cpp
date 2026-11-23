@@ -295,6 +295,7 @@ LuaScriptFieldDescriptor ReadFieldDescriptor(
 
 LuaScriptFieldDefaultsResult VansLuaScriptInspectorService::BuildDefaultFieldData(
     const std::filesystem::path& projectRoot,
+    const std::vector<std::string>& scriptRoots,
     const std::string& scriptPath,
     const std::string& entryName)
 {
@@ -319,7 +320,7 @@ LuaScriptFieldDefaultsResult VansLuaScriptInspectorService::BuildDefaultFieldDat
     luaL_openlibs(state.get());
     VansInstallLuaFileReaders(state.get());
     InstallEditorLuaStubs(state.get());
-    VansInstallLuaProjectSearchPath(state.get(), projectRoot);
+    VansInstallLuaProjectSearchPath(state.get(), projectRoot, scriptRoots);
 
     if (VansLoadLuaFile(state.get(), absolutePath) != LUA_OK ||
         lua_pcall(state.get(), 0, 1, 0) != LUA_OK)

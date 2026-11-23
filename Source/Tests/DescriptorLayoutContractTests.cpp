@@ -10,6 +10,23 @@ namespace
 using namespace VansGraphics;
 uint64_t creates = 0, destroys = 0;
 std::vector<VkDescriptorSetLayoutBinding> createdBindings;
+constexpr uint32_t sampledSetLimit = 128;
+constexpr uint32_t sampledStageLimit = 64;
+constexpr uint32_t updateAfterBindSetLimit = 256;
+constexpr uint32_t updateAfterBindStageLimit = 128;
+VKAPI_ATTR void VKAPI_CALL GetProperties(VkPhysicalDevice, VkPhysicalDeviceProperties2* properties)
+{
+    auto& limits = properties->properties.limits;
+    limits.maxDescriptorSetSamplers = sampledSetLimit;
+    limits.maxDescriptorSetSampledImages = sampledSetLimit;
+    limits.maxPerStageDescriptorSamplers = sampledStageLimit;
+    limits.maxPerStageDescriptorSampledImages = sampledStageLimit;
+    auto* indexing = static_cast<VkPhysicalDeviceDescriptorIndexingProperties*>(properties->pNext);
+    indexing->maxDescriptorSetUpdateAfterBindSamplers = updateAfterBindSetLimit;
+    indexing->maxDescriptorSetUpdateAfterBindSampledImages = updateAfterBindSetLimit;
+    indexing->maxPerStageDescriptorUpdateAfterBindSamplers = updateAfterBindStageLimit;
+    indexing->maxPerStageDescriptorUpdateAfterBindSampledImages = updateAfterBindStageLimit;
+}
 VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, const VkDescriptorSetLayoutCreateInfo* info,
     const VkAllocationCallbacks*, VkDescriptorSetLayout* result)
 {
@@ -26,20 +43,24 @@ bool TestDescriptorLayoutSharingContract()
     using namespace VansGraphics;
     const auto create = VansGraphics::vkCreateDescriptorSetLayout;
     const auto destroy = VansGraphics::vkDestroyDescriptorSetLayout;
+    const auto getProperties = VansGraphics::vkGetPhysicalDeviceProperties2;
     auto* manager = VansVKDescriptorManager::GetInstance();
     struct Restore
     {
         PFN_vkCreateDescriptorSetLayout create;
         PFN_vkDestroyDescriptorSetLayout destroy;
+        PFN_vkGetPhysicalDeviceProperties2 getProperties;
         ~Restore()
         {
             VansVKDescriptorManager::GetInstance()->DestroyDescriptorPool();
             VansGraphics::vkCreateDescriptorSetLayout = create;
             VansGraphics::vkDestroyDescriptorSetLayout = destroy;
+            VansGraphics::vkGetPhysicalDeviceProperties2 = getProperties;
         }
-    } restore{create, destroy};
+    } restore{create, destroy, getProperties};
     VansGraphics::vkCreateDescriptorSetLayout = Create;
     VansGraphics::vkDestroyDescriptorSetLayout = Destroy;
+    VansGraphics::vkGetPhysicalDeviceProperties2 = GetProperties;
     VkPhysicalDevice physical{}; VkDevice device{}; VkCommandBuffer command{};
     manager->BindDevice(physical, device, command);
     creates = destroys = 0;
@@ -98,6 +119,37 @@ bool TestDescriptorLayoutSharingContract()
         Check(manager->CreateDesciptorSetLayout(bindings,shared) && shared == saved, "Repeated effect recreated its layout");
         const auto stats = manager->GetDiagnostics();
         Check(stats.sharedLayoutCount == 7 && stats.layoutCacheHits == 257, "Layout cache grew per instance");
+        // 容量查询属于布局创建边界；分别验证每阶段和整集合上限，且不能调用 Vulkan 创建。
+        for (const bool updateAfterBind : {false, true})
+        {
+            const uint32_t stageLimit = updateAfterBind ? updateAfterBindStageLimit : sampledStageLimit;
+            std::vector<VkDescriptorSetLayoutBinding> atCapacity{
+                {40, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, stageLimit, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+                {41, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, stageLimit, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+            const std::vector<VkDescriptorBindingFlags> capacityFlags(atCapacity.size(),
+                updateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
+            VkDescriptorSetLayout allowed{};
+            Check(manager->CreateDesciptorSetLayoutWithFlags(atCapacity, capacityFlags,
+                updateAfterBind ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0, allowed),
+                "Exact sampled descriptor capacity was rejected");
+            manager->ReleaseDescriptorSetLayout(allowed);
+            const auto expectRejected = [&](const std::vector<VkDescriptorSetLayoutBinding>& value)
+            {
+                const auto createsBefore = creates;
+                VkDescriptorSetLayout rejected{};
+                const std::vector<VkDescriptorBindingFlags> flags(value.size(),
+                    updateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
+                Check(!manager->CreateDesciptorSetLayoutWithFlags(value, flags,
+                    updateAfterBind ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
+                    rejected) && !rejected && creates == createsBefore,
+                    "Sampled descriptor capacity overflow reached Vulkan layout creation");
+            };
+            expectRejected({{40, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, stageLimit + 1,
+                VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}});
+            atCapacity.push_back({42, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+            expectRejected(atCapacity);
+        }
         // 检查实际 Deferred 工厂到 Vulkan 边界的布局，冻结当前 Shader ABI。
         VkDescriptorSetLayout deferred{};
         std::vector<VkDescriptorSet> sets;

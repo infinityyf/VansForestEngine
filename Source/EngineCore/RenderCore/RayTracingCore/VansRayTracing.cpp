@@ -144,6 +144,7 @@ VansGraphics::VansGIProbeMemory VansGraphics::VansRayTracing::CaptureMemorySnaps
         memory.physicalProbes = m_State->settings.mode==VansGIMode::FixedWorldDDGI?
             uint32_t(region.probeStateBuffer.GetBufferSize()/48u):region.physicalProbeCount;
         memory.storageDimensions = region.storageDimensions;
+        memory.raysPerProbe = region.resolved.raysPerProbe;
         memory.rayCapacity = region.workCapacity*region.directionStride;
         for (const auto* buffer : { &region.geometryIdentities, &region.geometryHitCache, &region.geometryMaterialCache, &region.geometryScatterCache,
             &region.lightingWorkMetadata,
@@ -170,6 +171,20 @@ VansGraphics::VansGIProbeMemory VansGraphics::VansRayTracing::CaptureMemorySnaps
     addTexture(result.shared, m_State->m_EmptyGIVisibility);
     for (auto* texture : m_State->m_GIRTPreviewTextures) addTexture(result.previews, texture);
     return result;
+}
+
+void VansGraphics::VansRayTracing::SetFixedWorldLayoutReuse(bool enabled)
+{
+    if (enabled)
+    {
+        if (!m_FixedWorldLayoutCache) m_FixedWorldLayoutCache = std::make_shared<VansGIFixedWorldLayoutCache>();
+    }
+    else
+    {
+        if (m_FixedWorldLayoutCache) m_FixedWorldLayoutCache->Clear();
+        m_FixedWorldLayoutCache.reset();
+        m_PendingFixedWorldLayoutInputs.reset();
+    }
 }
 
 void VansGraphics::VansRayTracing::CleanupSceneResources(VkDevice device)
@@ -425,6 +440,7 @@ bool VansGraphics::VansRayTracing::CreateRayTracingResource(VansVKDevice* device
             });
         if (m_WorldLayoutEpoch == UINT64_MAX) throw std::runtime_error("GI layout epoch exhausted");
         pending->m_WorldLayoutEpoch = m_WorldLayoutEpoch + 1;
+        pending->m_FixedWorldLayoutCache = m_FixedWorldLayoutCache;
         pending->InitializeSceneResources(device, commandBuffer, scene, geometry, settings, materials);
         std::shared_ptr<const GIProbeLayoutSnapshot> publishedLayout;
         if (pending->IsReady() && pending->UsesSparseGI())
@@ -439,6 +455,21 @@ bool VansGraphics::VansRayTracing::CreateRayTracingResource(VansVKDevice* device
         m_MemoryPublication->PublishProbes(memory, oldAllocationBytes);
         m_WorkPublication->PublishProbes({});
         std::atomic_store(&m_PublishedGIProbeLayout, std::move(publishedLayout));
+        // 候选 GPU 资源和发布数据全部成功后才允许替换单项 CPU 缓存。
+        if (m_FixedWorldLayoutCache && pending->m_PendingFixedWorldLayoutInputs)
+        {
+            uint64_t requestedBytes = 0;
+            const bool stored = m_FixedWorldLayoutCache->Publish(
+                std::move(*pending->m_PendingFixedWorldLayoutInputs), m_State->m_ProbeLayout, &requestedBytes);
+            try
+            {
+                VANS_LOG("[GILayoutCache] cache=" << (stored ? "stored" :
+                    requestedBytes > VansGIFixedWorldLayoutCache::MaximumRetainedBytes ? "overBudget" : "rejected")
+                    << " epoch=" << m_WorldLayoutEpoch << " retainedBytes=" << m_FixedWorldLayoutCache->RetainedBytes()
+                    << " requestedBytes=" << requestedBytes);
+            }
+            catch (...) {} // 资源已经提交，诊断输出失败不得伪报事务回滚。
+        }
         m_ResourceError.clear();
         return true;
     }
@@ -483,7 +514,7 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     std::vector<const GIProbeRegionDesc*> activeRegions = BuildActiveGIRegionOrder(gi);
     if (!fixedWorld && activeRegions.empty())
     {
-        VANS_LOG_WARN("[CreateRayTracingResource] No enabled GI probe region found, skipping RT GI resource creation.");
+        VANS_LOG("[CreateRayTracingResource] No enabled GI probe regions; using empty GI resources.");
         InitializeEmptyGIResources(*device, *commandBuffer);
         return;
     }
@@ -586,11 +617,37 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             throw std::runtime_error("GI geometry capture failed: " + error);
         auto fixedRegions = resolvedRegions;
         for (auto& region : fixedRegions) if (!IsAdaptiveGIRegion(region)) region.enabled = false;
-        const bool built = fixedWorld ? m_State->m_ProbeLayout.BuildFixedWorld(fixedRegions.front(), gi.fixedWorld,
-            geometry, m_State->world.get(), m_WorldLayoutEpoch, error, &fixedReceivers) : m_State->m_ProbeLayout.Build(
-            fixedRegions, gi.placement, geometry, m_State->world.get(), error);
+        using Clock = std::chrono::steady_clock;
+        const auto milliseconds = [](Clock::time_point start)
+        { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
+        bool reused = false;
+        double compareMs = 0.0;
+        const bool cacheEnabled = fixedWorld && m_FixedWorldLayoutCache && !bakeScope;
+        if (cacheEnabled)
+        {
+            auto inputs = std::make_unique<VansGIFixedWorldLayoutInputs>();
+            inputs->domain = fixedRegions.front(); inputs->settings = gi.fixedWorld;
+            inputs->geometry = std::move(geometry);
+            inputs->receivers = fixedReceivers.CaptureBoundedAABBs();
+            if (m_State->world) inputs->constraints = m_State->world->CaptureLayoutSnapshot();
+            const auto compareStart = Clock::now();
+            reused = m_FixedWorldLayoutCache->TryReuse(*inputs, m_WorldLayoutEpoch, m_State->m_ProbeLayout, error);
+            compareMs = milliseconds(compareStart);
+            if (!reused && !error.empty()) throw std::runtime_error("GI layout cache rebinding failed: " + error);
+            m_PendingFixedWorldLayoutInputs = std::move(inputs);
+        }
+        const auto buildStart = Clock::now();
+        const bool built = reused || (fixedWorld ? m_State->m_ProbeLayout.BuildFixedWorld(fixedRegions.front(), gi.fixedWorld,
+            cacheEnabled ? m_PendingFixedWorldLayoutInputs->geometry : geometry,
+            m_State->world.get(), m_WorldLayoutEpoch, error, &fixedReceivers) : m_State->m_ProbeLayout.Build(
+            fixedRegions, gi.placement, geometry, m_State->world.get(), error));
         if (!built)
             throw std::runtime_error("GI sparse layout failed: " + error);
+        if (fixedWorld)
+            VANS_LOG("[GILayoutCache] cache=" << (!cacheEnabled ? "disabled" : reused ? "hit" : "miss")
+                << " epoch=" << m_WorldLayoutEpoch << " retainedBytes="
+                << (m_FixedWorldLayoutCache ? m_FixedWorldLayoutCache->RetainedBytes() : 0u)
+                << " compareMs=" << compareMs << " buildMs=" << milliseconds(buildStart));
         const auto& stats = m_State->m_ProbeLayout.Stats();
         VANS_LOG("[GILayout] leaves=" << m_State->m_ProbeLayout.Leaves().size() << " nodes=" << m_State->m_ProbeLayout.Nodes().size()
             << " spacing=" << stats.finestSpacing << ".." << stats.coarsestSpacing

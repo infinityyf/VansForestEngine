@@ -1,4 +1,5 @@
 #include "VansRuntimeHost.h"
+#include "../EngineCore/RuntimeCore/VansPackageReadLease.h"
 
 #include "../EngineCore/AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 #include "../EngineCore/AssetCore/VansAssetDatabase.h"
@@ -7,6 +8,7 @@
 #include "../EngineCore/PhysicsCore/VansPhysics.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsVehicle.h"
 #include "../EngineCore/ProjectSystem/VansProjectManager.h"
+#include "../EngineCore/SceneCore/VansSceneProjectContext.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneProjectResourceBuilder.h"
 #include "../EngineCore/RenderCore/VansCamera.h"
 #include "../EngineCore/RenderCore/VansGraphicsDevice.h"
@@ -16,7 +18,7 @@
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RuntimeCore/VansPackageManifest.h"
-#include "../EngineCore/RuntimeCore/VansRuntimeFrameScheduler.h"
+#include "../EngineCore/RenderCore/VansSceneRuntimeFramePort.h"
 #include "../EngineCore/RuntimeCore/VansRuntimePhaseGuard.h"
 #include "../EngineCore/RuntimeCore/VansRuntimeWindow.h"
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
@@ -61,107 +63,6 @@ void ReleaseActiveRuntime(VansRuntimeHost* runtime)
 	if (g_ActiveRuntime == runtime)
 		g_ActiveRuntime = nullptr;
 }
-
-class VansRuntimeSceneFramePort final : public IVansRuntimeFramePort
-{
-  public:
-	VansRuntimeSceneFramePort(VansGraphics::VansScene& scene, VansScriptContext* scriptContext)
-		: m_Scene(scene), m_ScriptContext(scriptContext)
-	{
-	}
-
-	void SyncPhysicsTransforms(const VansRuntimeFrameContext&) override
-	{
-		m_Scene.UpdatePhysicsTransforms();
-	}
-
-	void UpdateNonCameraScripts(const VansRuntimeFrameContext&) override
-	{
-		if (!m_ScriptContext)
-			return;
-		m_ScriptContext->SetScene(&m_Scene);
-		m_ScriptContext->VansScriptUpdateNonCameraScripts();
-	}
-
-	void AdvanceCameraRuntime(const VansRuntimeFrameContext& context) override
-	{
-		m_Scene.AdvanceCameraRuntime(context.m_DeltaSeconds);
-	}
-
-	void UpdateActionsEarly(const VansRuntimeFrameContext& context) override
-	{
-		m_Scene.UpdateActionsEarly(context.m_DeltaSeconds);
-	}
-
-	void PrepareNavigation(const VansRuntimeFrameContext&) override
-	{
-		m_Scene.PrepareNavigation();
-	}
-	void UpdateNavigation(const VansRuntimeFrameContext& context) override
-	{
-		m_Scene.UpdateNavigation(context.m_DeltaSeconds);
-	}
-
-	void UpdateAI(const VansRuntimeFrameContext& context) override
-	{
-		m_Scene.UpdateAI(context.m_DeltaSeconds);
-	}
-
-	void PrepareCharacterLocomotion(const VansRuntimeFrameContext& context) override
-	{
-		m_Scene.PrepareCharacterLocomotion(static_cast<float>(context.m_DeltaSeconds));
-	}
-
-	void FlushCharacterControllerTransforms(const VansRuntimeFrameContext&) override
-	{
-		m_Scene.UpdateCharControllerTransforms();
-	}
-
-	void UpdateTimelinesPostScript(const VansRuntimeFrameContext& context) override
-	{
-		m_Scene.UpdateTimelinesPostScript(context.m_DeltaSeconds);
-	}
-
-	void RunActionLateContinuation(const VansRuntimeFrameContext&) override
-	{
-		m_Scene.RunActionLateContinuation();
-	}
-
-	void BeginCameraControlFrame(const VansRuntimeFrameContext&) override
-	{
-		m_Scene.BeginCameraControlFrame();
-	}
-
-	void UpdateCameraScripts(const VansRuntimeFrameContext&) override
-	{
-		if (m_ScriptContext)
-			m_ScriptContext->VansScriptUpdateCameraScripts();
-	}
-
-	void CaptureCameraControlBase(const VansRuntimeFrameContext&) override
-	{
-		m_Scene.CaptureCameraControlBase();
-	}
-
-	void UpdateTimelinesCamera(const VansRuntimeFrameContext& context) override
-	{
-		m_Scene.UpdateTimelinesCamera(context.m_DeltaSeconds);
-	}
-
-	void AdvanceCrowd(const VansRuntimeFrameContext& context) override
-	{
-		m_Scene.AdvanceCrowd(context.m_DeltaSeconds);
-	}
-
-	void ResolveCameraControlFrame(const VansRuntimeFrameContext&) override
-	{
-		m_Scene.ResolveCameraControlFrame();
-	}
-
-  private:
-	VansGraphics::VansScene& m_Scene;
-	VansScriptContext* m_ScriptContext = nullptr;
-};
 
 Vans::VansAssetArtifactFormat ArtifactFormatFromString(const std::string& value)
 {
@@ -301,7 +202,6 @@ void VansRuntimeHost::RollbackSceneSession()
 
 void VansRuntimeHost::ShutdownGraphics()
 {
-	m_SurfaceResizePending = false;
 	// 只加载包的无窗口路径未启动 Physics，不触碰其主线程回调。
 	if (m_Services.IsStarted())
 		VansEngine::VansPhysicsSystem::GetInstance().SetPreSimulateCallback(nullptr);
@@ -352,7 +252,7 @@ void VansRuntimeHost::ShutdownGraphics()
 	// initializes the input manager. Keep shutdown symmetric with the
 	// window lifecycle so the generic headless API does not assert on an
 	// uninitialized main-thread contract.
-	if (m_Window)
+	if (m_Window && m_Window->GetNativeWindowHandle())
 		Vans::VansInputManager::Get().Shutdown();
     // 项目 Pass 的旧代际仍持有 Shader 管线引用；在 Shader owner 释放前完成退役。
     if (m_Device && !m_Device->DrainDeferredDeletesAfterDeviceIdle())
@@ -381,6 +281,13 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 	}
 
 	const fs::path manifest = fs::absolute(fs::path(manifestPath)).lexically_normal();
+	auto packageReadLease = std::make_unique<VansPackageReadLease>();
+	std::string leaseError;
+	if (!packageReadLease->Open(manifest.parent_path().parent_path(), leaseError))
+	{
+		SetError(std::move(leaseError));
+		return false;
+	}
 	const Vans::VansPackageManifestLoadResult manifestLoad = Vans::VansPackageManifestIO::Load(manifest);
 	if (!manifestLoad)
 	{
@@ -437,7 +344,6 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 	}
 	VansProjectOpenRequest openRequest;
 	openRequest.m_ProjectRootPath = contentRoot.string();
-	openRequest.m_Options.m_UpdateLastOpenedAt = false;
 	openRequest.m_Options.m_UpdateRecentProjects = false;
 	openRequest.m_Options.m_LoadProjectSettings = true;
 	openRequest.m_Options.m_AssetLoadMode = resourcePlan.empty()
@@ -452,6 +358,7 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 
 	m_State = VansRuntimeLifecycleState::ProjectReady;
 	m_ContentMount = std::move(contentMount);
+	m_PackageReadLease = std::move(packageReadLease);
 	m_LoadedScene = scene;
 	m_ResourcePlan = resourcePlan;
 	m_ProjectRoot = projectManager.GetProjectRootPath();
@@ -494,16 +401,11 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 		SetError("Vulkan device initialization failed");
 		return false;
 	}
-	const VansGraphics::VansUpscalerSelectionChange upscalerSelection =
-		device->ApplyRenderRuntimeConfig(
-			Vans::VansProjectManager::Get().GetProjectSettings().GetRenderRuntimeConfig(),
-			static_cast<std::uint32_t>(width > 0 ? width : 1280),
-			static_cast<std::uint32_t>(height > 0 ? height : 720));
-	if (!upscalerSelection.accepted)
+	std::string settingsError;
+	if (!device->ConfigureRenderSettingsForStartup(
+		Vans::VansProjectManager::Get().GetProjectSettings().GetRenderRuntimeConfig(), settingsError))
 	{
-		SetError(upscalerSelection.error.empty()
-			? "Runtime render settings application failed"
-			: upscalerSelection.error);
+		SetError(settingsError.empty() ? "Runtime render settings application failed" : settingsError);
 		return false;
 	}
 
@@ -532,9 +434,10 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 	}
 	m_FrameExecutionStarted = true;
 	m_Scene->BindRenderThreadTransactionExecutor(m_RenderSystem.get());
+	const VkExtent2D outputExtent = m_Device->GetUpscalerOutputExtent();
 	VansRuntime::VansUIInitDesc uiDesc{};
-	uiDesc.m_Width = static_cast<std::uint32_t>(width > 0 ? width : 1280);
-	uiDesc.m_Height = static_cast<std::uint32_t>(height > 0 ? height : 720);
+	uiDesc.m_Width = outputExtent.width;
+	uiDesc.m_Height = outputExtent.height;
 	if (!VansRuntime::VansUISystem::Get().InitializeWithDevice(uiDesc, m_Device.get()))
 	{
 		SetError("Runtime UI frontend initialization failed");
@@ -619,8 +522,10 @@ bool VansRuntimeHost::LoadCurrentScene()
 		SetError("Cannot open packaged scene: " + scenePath.u8string() + " (" + sceneError.Message() + ")");
 		return false;
 	}
+	const auto sceneProject = projectManager.CaptureSceneProjectContext();
 	Vans::SceneDocumentLoadResult sceneDocumentLoad = Vans::VansSceneDocumentLoader::Load(
-		sceneFile, scenePath, Vans::VansPrefabResolver::FromRepository(projectManager.GetAssetObjectRepository()));
+		sceneFile, scenePath, Vans::VansPrefabResolver::FromRepository(sceneProject.repository),
+		sceneProject.Identity());
 	if (!sceneDocumentLoad)
 	{
 		std::string message = "Cannot load packaged scene document: " + scenePath.string();
@@ -629,11 +534,19 @@ bool VansRuntimeHost::LoadCurrentScene()
 		SetError(message);
 		return false;
 	}
-	const Vans::VansSerializedValue sceneDocument = sceneDocumentLoad.document->SerializedRootSnapshot();
+	Vans::SceneDiagnostics diagnostics;
+	const auto document = sceneDocumentLoad.document->CreateRuntimeSnapshot().ValidateForProject(sceneProject, diagnostics);
+	if (!document)
+	{
+		SetError(diagnostics.empty() ? "Packaged scene snapshot is invalid" : diagnostics.front().message);
+		return false;
+	}
+	for (const auto& diagnostic : diagnostics)
+		VANS_LOG_WARN("[SceneDocument] " << diagnostic.propertyPointer << " " << diagnostic.message);
 	VansRuntimePhaseGuard sceneGuard([this] { RollbackSceneSession(); });
 	if (!m_ResourcePlan.empty())
 	{
-		if (!m_Scene->LoadPackagedProjectAssets(packagePlan, m_Device.get()))
+		if (!m_Scene->LoadPackagedProjectAssets(projectManager, packagePlan, m_Device.get()))
 		{
 			SetError("Packaged project asset loading failed for scene: " + scenePath.string());
 			return false;
@@ -647,7 +560,7 @@ bool VansRuntimeHost::LoadCurrentScene()
 			SetError("Packaged project has no asset database");
 			return false;
 		}
-		if (!m_Scene->LoadProjectAssets(*database, sceneDocument, scenePath, m_Device.get()))
+		if (!m_Scene->LoadProjectAssets(projectManager, document->Root(), scenePath, m_Device.get()))
 		{
 			SetError("Project asset loading failed for scene: " + scenePath.string());
 			return false;
@@ -670,10 +583,10 @@ bool VansRuntimeHost::LoadCurrentScene()
 
     VansGraphics::VansPreparedSceneContent prepared;
     std::string preparationError;
-    if(!m_Scene->PrepareSceneForRendering(sceneDocument,scenePath,prepared,preparationError))
+    if (!m_Scene->PrepareSceneForRendering(*document, sceneProject, prepared, preparationError))
     {SetError("Scene content preparation failed: "+preparationError);return false;}
 	const VansGraphics::VansSceneLoadResult sceneLoad = m_Scene->LoadSceneForRendering(
-        prepared,m_Device.get(),VansGraphics::VansSceneLoadMode::Runtime);
+        prepared,sceneProject,m_Device.get(),VansGraphics::VansSceneLoadMode::Runtime);
 	if (!sceneLoad.m_Loaded || !m_Scene->IsSceneReady())
 	{
 		std::string message = "Scene failed to become ready: " + scenePath.string();
@@ -737,7 +650,7 @@ void VansRuntimeHost::EndProfileFrame()
 #endif
 }
 
-bool VansRuntimeHost::Tick(float)
+bool VansRuntimeHost::Tick()
 {
 	if (!IsProjectReady())
 	{
@@ -759,7 +672,7 @@ bool VansRuntimeHost::Tick(float)
 	}
 	if (IsSceneReady() && m_Scene && m_Scene->IsSceneReady())
 	{
-		VansRuntimeSceneFramePort framePort(*m_Scene, m_ScriptContext.get());
+		VansSceneRuntimeFramePort framePort(m_Scene.get(), m_ScriptContext.get());
 		const VansRuntimeFramePolicy framePolicy{ true, m_Services.IsSimulationRunning(), true, true };
 		const VansRuntimeFrameContext frameContext{ VansGraphics::VansTimer::GetDeltaTime() };
 		VansRuntimeFrameScheduler::RunGameplay(framePort, nullptr, framePolicy, frameContext);
@@ -778,21 +691,21 @@ bool VansRuntimeHost::RenderFrame()
 		return false;
 	}
 
-	m_SurfaceResizePending = m_Window->ConsumeFramebufferResize() || m_SurfaceResizePending;
-	if (m_SurfaceResizePending)
+	if (m_Window->HasFramebufferResizeRequest())
 	{
-		int width = 0;
-		int height = 0;
-		glfwGetFramebufferSize(m_Window->GetGLFWWindow(), &width, &height);
+		const auto [width, height] = m_Window->GetFramebufferSize();
 		if (width <= 0 || height <= 0)
+		{
+			m_Window->WaitEventsTimeout(0.01);
 			return true;
+		}
 		if (!m_RenderSystem->RequestSurfaceResize(
 			static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)))
 		{
 			SetError("Runtime surface resize failed");
 			return false;
 		}
-		m_SurfaceResizePending = false;
+		m_Window->ClearFramebufferResizeRequest();
 	}
 
 	Vans::VansEventBus::Get().Flush(Vans::VansEventLane::RenderPrep);
@@ -802,7 +715,8 @@ bool VansRuntimeHost::RenderFrame()
 		return false;
 	}
 	const VansGraphics::VansRenderFrameSubmitResult submitResult = m_RenderSystem->SubmitFrame();
-	m_SurfaceResizePending = m_SurfaceResizePending || submitResult.surfaceResizeRequired;
+	if (submitResult.surfaceResizeRequired)
+		m_Window->RequestFramebufferResize();
 	if (!submitResult)
 	{
 		SetError("Render-system frame submission failed");
@@ -849,6 +763,7 @@ void VansRuntimeHost::Shutdown()
 	Vans::VansShaderArtifactCache::ResetRuntimeConfiguration();
 	m_ContentMount.StopAccepting();
 	m_ContentMount = {};
+	m_PackageReadLease.reset();
 	ReleaseActiveRuntime(this);
 }
 

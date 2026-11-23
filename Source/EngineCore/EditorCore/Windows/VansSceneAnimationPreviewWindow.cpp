@@ -4,7 +4,7 @@
 #include "VansSceneAnimationPreviewWindow.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
-#include "../Animation/VansAnimationRigSaveService.h"
+#include "../VansEditorAssetSaveService.h"
 #include "../VansEditorWindow.h"
 #include "../VansSceneEditService.h"
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <utility>
 
 namespace VansGraphics
@@ -66,11 +67,19 @@ namespace VansGraphics
             const auto degrees=glm::degrees(glm::eulerAngles(glm::quat(q.w,q.x,q.y,q.z)));
             float rotation[3]={degrees.x,degrees.y,degrees.z};
 			float scale[3] = { transform.scale.x, transform.scale.y, transform.scale.z };
-			bool changed = ImGui::DragFloat3("Position", position, 0.005f, 0.0f, 0.0f, "%.4f");
-            const bool rotationChanged=ImGui::DragFloat3("Rotation",rotation,.25f,0,0,"%.2f deg");
-            changed=rotationChanged || changed;
-			changed = ImGui::DragFloat3("Scale", scale, 0.005f, 0.001f, 1000.0f,
-				"%.4f") || changed;
+			const bool positionChanged = VansEditorWidgets::PropertyRow(u8"位置", [&]
+			{
+				return VansEditorWidgets::VectorProperty("Position", position, 3, 0.005f, 0.0f, 0.0f, "%.4f");
+			});
+			const bool rotationChanged = VansEditorWidgets::PropertyRow(u8"旋转", [&]
+			{
+				return VansEditorWidgets::VectorProperty("Rotation", rotation, 3, 0.25f, 0.0f, 0.0f, "%.2f deg");
+			});
+			const bool scaleChanged = VansEditorWidgets::PropertyRow(u8"缩放", [&]
+			{
+				return VansEditorWidgets::VectorProperty("Scale", scale, 3, 0.005f, 0.001f, 1000.0f, "%.4f");
+			});
+			const bool changed = positionChanged || rotationChanged || scaleChanged;
 			if (changed)
 			{
 				transform.position = { position[0], position[1], position[2] };
@@ -93,12 +102,14 @@ namespace VansGraphics
 
 	bool VansSceneAnimationPreviewWindow::NamePrefixFilter::Draw()
 	{
-		const float clearWidth = ImGui::CalcTextSize("Clear").x + ImGui::GetStyle().FramePadding.x * 2;
-		ImGui::SetNextItemWidth((std::max)(40.0f,
-			ImGui::GetContentRegionAvail().x - clearWidth - ImGui::GetStyle().ItemSpacing.x));
-		bool changed = ImGui::InputTextWithHint("##NamePrefix", "Name prefix...", text.data(), text.size());
-		ImGui::SameLine();
-		if (ImGui::Button("Clear"))
+		const float clearWidth = ImGui::CalcTextSize(u8"清除").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+		const float fieldWidth = ImGui::GetContentRegionAvail().x - clearWidth - ImGui::GetStyle().ItemSpacing.x;
+		const bool inlineClear = fieldWidth >= ImGui::GetFrameHeight();
+		ImGui::SetNextItemWidth(inlineClear ? fieldWidth : -1.0f);
+		bool changed = ImGui::InputTextWithHint("##NamePrefix", u8"按名称开头筛选…", text.data(), text.size());
+		if (inlineClear)
+			ImGui::SameLine();
+		if (ImGui::Button(u8"清除###Clear"))
 		{
 			text.fill(0);
 			changed = true;
@@ -128,7 +139,8 @@ namespace VansGraphics
 			[&](const auto& entity) { return entity.entityGuid == selectedGuid; });
 		const char* preview = selected == m_SceneEntities.end()
 			? (selectedGuid.empty() ? "Choose Scene Object..." : selectedGuid.c_str()) : selected->name.c_str();
-		if (!ImGui::BeginCombo(label, preview, ImGuiComboFlags_HeightLarge)) return false;
+		const VansEditorWidgets::VansPropertyCombo combo(label, preview, ImGuiComboFlags_HeightLarge);
+		if (!combo) return false;
 		const bool opened = ImGui::IsWindowAppearing();
 		if (opened)
 		{
@@ -159,7 +171,6 @@ namespace VansGraphics
 				}
 			}
 		ImGui::EndChild();
-		ImGui::EndCombo();
 		return changed;
 	}
 
@@ -181,9 +192,15 @@ namespace VansGraphics
 			m_ActivePreviewAPI->DestroyAnimationPreview(m_SessionId);
 		}
 		m_SessionId = 0;
+		m_FooterHeight = 0.0f;
 		m_LimitDraft = {}; m_RotationDraft = {};
 		m_LimitOriginalBone.clear(); m_RotationOriginalId.clear();
 		m_LimitDraftDirty = m_RotationDraftDirty = false;
+		m_AnimatorDraftDirty = false;
+		m_AnimatorDocument.reset();
+		m_TargetAnimatorDocument.reset();
+		m_TargetAnimatorGuid.clear();
+		m_TargetAnimatorLabel.clear();
 		m_Snapshot = {};
 		m_RigSnapshot = {};
 		m_SceneEntities.clear();
@@ -195,66 +212,108 @@ namespace VansGraphics
 		m_TransformTarget = TransformTarget::None;
 	}
 
+	const std::string& VansSceneAnimationPreviewWindow::GetIKAnimatorGuid() const
+	{
+		return m_RigSnapshot.retargetEnabled ? m_TargetAnimatorGuid : m_SelectedAnimatorGuid;
+	}
+
+	Vans::EditorAPI::AnimatorDocumentDTO* VansSceneAnimationPreviewWindow::GetIKAnimatorDocument()
+	{
+		const auto& guid = GetIKAnimatorGuid();
+		if (guid.empty()) return nullptr;
+		return guid == m_SelectedAnimatorGuid ? m_AnimatorDocument.get() : m_TargetAnimatorDocument.get();
+	}
+
 	bool VansSceneAnimationPreviewWindow::LoadAnimatorDocument(
 		Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 	{
 		Vans::EditorAPI::IAnimationEditorAPI& animationAPI = editorAPI;
 		Vans::EditorAPI::IAssetEditorAPI& assetAPI = editorAPI;
-		const auto resolved = assetAPI.ResolveAssetGuid(m_SelectedAnimatorGuid);
-		if (!resolved.found || resolved.sourcePath.empty())
+		const auto load = [&](const std::string& guid, std::uint64_t& stateId, std::string* label)
+			-> std::unique_ptr<Vans::EditorAPI::AnimatorDocumentDTO>
 		{
-			m_Message = "Selected Animator asset could not be resolved";
-			return false;
-		}
-		auto document = Vans::VansAssetDocumentRegistry::Get().GetOrOpen(
-			resolved.sourcePath);
-		if (!document || !document->sourceDocument.IsLoaded())
+			const auto resolved = assetAPI.ResolveAssetGuid(guid);
+			auto document = resolved.found
+				? Vans::VansAssetDocumentRegistry::Get().GetOrOpen(resolved.sourcePath) : nullptr;
+			if (!document || !document->sourceDocument.IsLoaded())
+			{
+				m_Message = document ? document->lastError : "Animator document could not be opened";
+				return {};
+			}
+			const auto root = Vans::EncodeSerializedValueJson<nlohmann::json>(document->sourceDocument.SerializedRootSnapshot());
+			auto decoded = animationAPI.DecodeAnimatorDocument(root.dump());
+			if (!decoded.success || !decoded.document)
+			{
+				m_Message = decoded.message;
+				return {};
+			}
+			stateId = document->sourceDocument.CurrentStateId();
+			if (label)
+				*label = std::filesystem::u8path(resolved.sourcePath).filename().u8string();
+			return std::move(decoded.document);
+		};
+		std::uint64_t sourceStateId = 0, targetStateId = 0;
+		auto source = load(m_SelectedAnimatorGuid, sourceStateId, nullptr);
+		if (!source) return false;
+		const auto& targetGuid = GetIKAnimatorGuid();
+		std::unique_ptr<Vans::EditorAPI::AnimatorDocumentDTO> target;
+		std::string targetLabel = m_SelectedAnimatorLabel;
+		if (!targetGuid.empty() && targetGuid != m_SelectedAnimatorGuid)
 		{
-			m_Message = document ? document->lastError
-				: "Selected Animator document could not be opened";
-			return false;
+			target = load(targetGuid, targetStateId, &targetLabel);
+			if (!target) return false;
 		}
-		const nlohmann::json root = Vans::EncodeSerializedValueJson<nlohmann::json>(
-			document->sourceDocument.SerializedRootSnapshot());
-		auto decoded = animationAPI.DecodeAnimatorDocument(root.dump());
-		if (!decoded.success || !decoded.document)
+		m_AnimatorDocumentStateId = sourceStateId;
+		m_TargetAnimatorDocumentStateId = targetStateId;
+		m_TargetAnimatorLabel = targetGuid.empty() ? std::string{} : std::move(targetLabel);
+		const bool keepValues = m_AnimatorDocument != nullptr;
+		m_AnimatorDocument = std::move(source);
+		m_TargetAnimatorDocument = std::move(target);
+		RefreshParameterControls(keepValues);
+		if (!keepValues)
 		{
-			m_Message = decoded.message;
-			return false;
+			m_SelectedSlotId.clear();
+			m_SelectedClipName.clear();
 		}
-		m_AnimatorDocumentStateId = document->sourceDocument.CurrentStateId();
-		m_AnimatorDocument = std::move(decoded.document);
-		ResetParameterValues();
-		m_SelectedGraphSetId = m_AnimatorDocument->defaultGraphSetId;
-		m_SelectedSlotId.clear();
-		m_SelectedClipName.clear();
 		return true;
 	}
 
-	void VansSceneAnimationPreviewWindow::ResetParameterValues()
+	void VansSceneAnimationPreviewWindow::RefreshParameterControls(bool keepValues)
 	{
-		m_FloatParameters.clear();
-		m_BoolParameters.clear();
-		m_IntParameters.clear();
-		m_VectorParameters.clear();
-		m_QuaternionParameters.clear();
-		if (!m_AnimatorDocument)
-			return;
-		for (const auto& parameter : m_AnimatorDocument->parameters)
+		if (!keepValues)
+		{
+			m_FloatParameters.clear();
+			m_BoolParameters.clear();
+			m_IntParameters.clear();
+			m_VectorParameters.clear();
+			m_QuaternionParameters.clear();
+		}
+		m_PreviewParameters = m_AnimatorDocument->parameters;
+		if (m_TargetAnimatorDocument)
+		{
+			for (const auto& target : m_TargetAnimatorDocument->parameters)
+			{
+				const auto found = std::find_if(m_PreviewParameters.begin(), m_PreviewParameters.end(),
+					[&](const auto& parameter) { return parameter.name == target.name; });
+				if (found == m_PreviewParameters.end()) m_PreviewParameters.push_back(target);
+				else *found = target;
+			}
+		}
+		for (const auto& parameter : m_PreviewParameters)
 		{
 			switch (parameter.type)
 			{
 			case Vans::EditorAPI::AnimatorParamType::Float:
-				m_FloatParameters[parameter.name] = parameter.floatVal; break;
+				m_FloatParameters.try_emplace(parameter.name, parameter.floatVal); break;
 			case Vans::EditorAPI::AnimatorParamType::Bool:
 			case Vans::EditorAPI::AnimatorParamType::Trigger:
-				m_BoolParameters[parameter.name] = parameter.boolVal; break;
+				m_BoolParameters.try_emplace(parameter.name, parameter.boolVal); break;
 			case Vans::EditorAPI::AnimatorParamType::Int:
-				m_IntParameters[parameter.name] = parameter.intVal; break;
+				m_IntParameters.try_emplace(parameter.name, parameter.intVal); break;
 			case Vans::EditorAPI::AnimatorParamType::Vector3:
-				m_VectorParameters[parameter.name] = parameter.vec3Val; break;
+				m_VectorParameters.try_emplace(parameter.name, parameter.vec3Val); break;
 			case Vans::EditorAPI::AnimatorParamType::Quaternion:
-				m_QuaternionParameters[parameter.name] = parameter.quatVal; break;
+				m_QuaternionParameters.try_emplace(parameter.name, parameter.quatVal); break;
 			}
 		}
 	}
@@ -272,8 +331,6 @@ namespace VansGraphics
 			m_Message = "Choose both an Animator and a Scene Skeleton";
 			return;
 		}
-		if (!LoadAnimatorDocument(editorAPI))
-			return;
 		Vans::EditorAPI::AnimationPreviewCreateRequest request;
 		request.targetKind =
 			Vans::EditorAPI::AnimationPreviewTargetKind::SceneAnimationComponent;
@@ -287,7 +344,9 @@ namespace VansGraphics
 			return;
 		}
 		m_SessionId = created.sessionId;
+		m_TargetAnimatorGuid = created.retargetTargetAnimatorGuid;
 		RefreshRigSnapshot(previewAPI);
+		if (!LoadAnimatorDocument(editorAPI)) { StopPreview(); return; }
 		m_TargetBindings = m_RigSnapshot.targetBindings;
 		m_AppliedTargetTransforms.clear();
 		// 预览始终从共享文档读取 Rig，保存后重开也能使用新增骨链。
@@ -323,14 +382,15 @@ namespace VansGraphics
 	void VansSceneAnimationPreviewWindow::DrawSessionControls(
 		Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI)
 	{
-		if (ImGui::Button(m_Playing ? "Pause" : "Play"))
+		if (VansEditorWidgets::ModeButton(
+			m_Playing ? u8"暂停###PreviewPlayback" : u8"播放###PreviewPlayback", m_Playing))
 		{
 			m_Playing = !m_Playing;
 			previewAPI.SetAnimationPreviewPlayback(
 				{ m_SessionId, m_Playing, m_Speed, false, 0.0f });
 		}
-		ImGui::SameLine();
-		if (ImGui::Button("Step"))
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"单步").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+		if (ImGui::Button(u8"单步###Step"))
 		{
 			previewAPI.SetAnimationPreviewPlayback(
 				{ m_SessionId, true, m_Speed, false, 0.0f });
@@ -339,13 +399,14 @@ namespace VansGraphics
 			previewAPI.SetAnimationPreviewPlayback(
 				{ m_SessionId, false, m_Speed, false, 0.0f });
 		}
-		ImGui::SameLine();
-		if (ImGui::Button("Stop Preview"))
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"停止预览").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+		if (ImGui::Button(u8"停止预览###Stop Preview"))
 		{
 			StopPreview();
 			return;
 		}
-		if (ImGui::SliderFloat("Speed", &m_Speed, 0.0f, 3.0f, "%.2f"))
+		if (VansEditorWidgets::PropertyRow(u8"速度", [&]
+			{ return ImGui::SliderFloat("Speed", &m_Speed, 0.0f, 3.0f, "%.2f"); }))
 			previewAPI.SetAnimationPreviewPlayback(
 				{ m_SessionId, m_Playing, m_Speed, false, 0.0f });
 
@@ -353,8 +414,8 @@ namespace VansGraphics
 		{
 			float time = m_Snapshot.currentTime;
 			ImGui::BeginDisabled(!m_Snapshot.seekSupported);
-			if (ImGui::SliderFloat("Timeline", &time, 0.0f, m_Snapshot.duration,
-				"%.3f s"))
+			if (VansEditorWidgets::PropertyRow(u8"时间", [&]
+				{ return ImGui::SliderFloat("Timeline", &time, 0.0f, m_Snapshot.duration, "%.3f s"); }))
 			{
 				m_Playing = false;
 				Vans::EditorAPI::AnimationPreviewPlaybackRequest request;
@@ -367,17 +428,17 @@ namespace VansGraphics
 			}
 			ImGui::EndDisabled();
 			if (!m_Snapshot.seekSupported)
-				ImGui::TextDisabled("%s", m_Snapshot.seekUnavailableReason.c_str());
+				ImGui::TextWrapped("%s", m_Snapshot.seekUnavailableReason.c_str());
 		}
 	}
 
 	void VansSceneAnimationPreviewWindow::DrawParameters(
 		Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI)
 	{
-		if (!m_AnimatorDocument || !VansEditorWidgets::SectionHeader("Parameters",
+		if (!m_AnimatorDocument || !VansEditorWidgets::SectionHeader("Parameters", u8"参数",
 			ImGuiTreeNodeFlags_DefaultOpen))
 			return;
-		for (const auto& parameter : m_AnimatorDocument->parameters)
+		for (const auto& parameter : m_PreviewParameters)
 		{
 			ImGui::PushID(parameter.name.c_str());
 			Vans::EditorAPI::AnimationPreviewParameterValue value;
@@ -388,20 +449,20 @@ namespace VansGraphics
 			{
 			case Vans::EditorAPI::AnimatorParamType::Float:
 				value.type = Vans::EditorAPI::AnimationPreviewParameterType::Float;
-				changed = ImGui::DragFloat(parameter.name.c_str(),
-					&m_FloatParameters[parameter.name], 0.01f);
+				changed = VansEditorWidgets::PropertyRow(parameter.name.c_str(), [&]
+				{ return ImGui::DragFloat(parameter.name.c_str(), &m_FloatParameters[parameter.name], 0.01f); });
 				value.floatValue = m_FloatParameters[parameter.name];
 				break;
 			case Vans::EditorAPI::AnimatorParamType::Bool:
 				value.type = Vans::EditorAPI::AnimationPreviewParameterType::Bool;
-				changed = ImGui::Checkbox(parameter.name.c_str(),
+				changed = VansEditorWidgets::BooleanProperty(parameter.name.c_str(), parameter.name.c_str(),
 					&m_BoolParameters[parameter.name]);
 				value.boolValue = m_BoolParameters[parameter.name];
 				break;
 			case Vans::EditorAPI::AnimatorParamType::Int:
 				value.type = Vans::EditorAPI::AnimationPreviewParameterType::Int;
-				changed = ImGui::DragInt(parameter.name.c_str(),
-					&m_IntParameters[parameter.name], 1.0f);
+				changed = VansEditorWidgets::PropertyRow(parameter.name.c_str(), [&]
+				{ return ImGui::DragInt(parameter.name.c_str(), &m_IntParameters[parameter.name], 1.0f); });
 				value.intValue = m_IntParameters[parameter.name];
 				break;
 			case Vans::EditorAPI::AnimatorParamType::Trigger:
@@ -413,7 +474,8 @@ namespace VansGraphics
 				value.type = Vans::EditorAPI::AnimationPreviewParameterType::Vector3;
 				auto& source = m_VectorParameters[parameter.name];
 				float data[3] = { source.x, source.y, source.z };
-				changed = ImGui::DragFloat3(parameter.name.c_str(), data, 0.01f);
+				changed = VansEditorWidgets::PropertyRow(parameter.name.c_str(), [&]
+				{ return VansEditorWidgets::VectorProperty(parameter.name.c_str(), data, 3, 0.01f); });
 				source = { data[0], data[1], data[2] };
 				value.vectorValue = { source.x, source.y, source.z };
 				break;
@@ -423,7 +485,8 @@ namespace VansGraphics
 				value.type = Vans::EditorAPI::AnimationPreviewParameterType::Quaternion;
 				auto& source = m_QuaternionParameters[parameter.name];
 				float data[4] = { source.x, source.y, source.z, source.w };
-				changed = ImGui::DragFloat4(parameter.name.c_str(), data, 0.01f);
+				changed = VansEditorWidgets::PropertyRow(parameter.name.c_str(), [&]
+				{ return VansEditorWidgets::VectorProperty(parameter.name.c_str(), data, 4, 0.01f); });
 				source = { data[0], data[1], data[2], data[3] };
 				value.quaternionValue = { source.x, source.y, source.z, source.w };
 				break;
@@ -440,58 +503,69 @@ namespace VansGraphics
 	{
 		if (!m_AnimatorDocument)
 			return;
-		if (VansEditorWidgets::SectionHeader("Graph Sets & Slots", ImGuiTreeNodeFlags_DefaultOpen))
+		if (VansEditorWidgets::SectionHeader("Graph Sets & Slots", u8"图集与插槽", ImGuiTreeNodeFlags_DefaultOpen))
 		{
-			const auto graphSet = std::find_if(
-				m_AnimatorDocument->graphSets.begin(), m_AnimatorDocument->graphSets.end(),
-				[&](const auto& item) { return item.id == m_SelectedGraphSetId; });
-			const char* graphSetLabel = graphSet == m_AnimatorDocument->graphSets.end()
-				? "Choose Graph Set..." : graphSet->name.c_str();
-			if (ImGui::BeginCombo("Graph Set", graphSetLabel))
+			const auto graphSetName = [&](const std::string& id)
+			{
+				const auto found = std::find_if(
+					m_AnimatorDocument->graphSets.begin(), m_AnimatorDocument->graphSets.end(),
+					[&](const auto& item) { return item.id == id; });
+				return found == m_AnimatorDocument->graphSets.end() ? id.c_str() : found->name.c_str();
+			};
+			const auto& active = m_Snapshot.activeGraphSetId;
+			if (const VansEditorWidgets::VansPropertyCombo combo{
+				"Graph Set", active.empty() ? u8"选择图集…" : graphSetName(active), 0, u8"图集"}; combo)
 			{
 				for (const auto& item : m_AnimatorDocument->graphSets)
 				{
-					if (ImGui::Selectable(item.name.c_str(), item.id == m_SelectedGraphSetId))
-					{
-						m_SelectedGraphSetId = item.id;
-						if (!previewAPI.SwitchAnimationPreviewGraphSet(
-							{ m_SessionId, item.id }))
-							m_Message = "Graph Set switch was rejected";
-					}
+					ImGui::PushID(item.id.c_str());
+					if (ImGui::Selectable(item.name.c_str(), item.id == active) &&
+						!previewAPI.SwitchAnimationPreviewGraphSet({ m_SessionId, item.id }))
+						m_Message = u8"图集切换被拒绝";
+					ImGui::PopID();
 				}
-				ImGui::EndCombo();
 			}
+			if (!m_Snapshot.incomingGraphSetId.empty())
+				ImGui::TextWrapped(u8"正在切换至 %s  %.0f%%", graphSetName(m_Snapshot.incomingGraphSetId),
+					m_Snapshot.graphSetTransitionProgress * 100.0f);
 
 			const auto slot = std::find_if(
 				m_AnimatorDocument->slots.begin(), m_AnimatorDocument->slots.end(),
 				[&](const auto& item) { return item.id == m_SelectedSlotId; });
 			const char* slotLabel = slot == m_AnimatorDocument->slots.end()
-				? "Choose Slot..." : slot->name.c_str();
-			if (ImGui::BeginCombo("Slot", slotLabel))
+				? u8"选择插槽…" : slot->name.c_str();
+			if (const VansEditorWidgets::VansPropertyCombo combo{"Slot", slotLabel, 0, u8"插槽"}; combo)
 			{
 				for (const auto& item : m_AnimatorDocument->slots)
+				{
+					ImGui::PushID(item.id.c_str());
 					if (ImGui::Selectable(item.name.c_str(), item.id == m_SelectedSlotId))
 						m_SelectedSlotId = item.id;
-				ImGui::EndCombo();
+					ImGui::PopID();
+				}
 			}
 			const auto clip = std::find_if(
 				m_AnimatorDocument->clipRefs.begin(), m_AnimatorDocument->clipRefs.end(),
 				[&](const auto& item) { return item.name == m_SelectedClipName; });
 			const char* clipLabel = clip == m_AnimatorDocument->clipRefs.end()
-				? "Choose Clip..." : clip->name.c_str();
-			if (ImGui::BeginCombo("Slot Clip", clipLabel))
+				? u8"选择片段…" : clip->name.c_str();
+			if (const VansEditorWidgets::VansPropertyCombo combo{"Slot Clip", clipLabel, 0, u8"插槽片段"}; combo)
 			{
 				for (const auto& item : m_AnimatorDocument->clipRefs)
 					if (ImGui::Selectable(item.name.c_str(), item.name == m_SelectedClipName))
 						m_SelectedClipName = item.name;
-				ImGui::EndCombo();
 			}
-			const bool canTrigger = !m_SelectedSlotId.empty() && !m_SelectedClipName.empty();
+			const bool canTrigger = slot != m_AnimatorDocument->slots.end() && clip != m_AnimatorDocument->clipRefs.end();
 			ImGui::BeginDisabled(!canTrigger);
-			if (ImGui::Button("Trigger Slot") && !previewAPI.TriggerAnimationPreviewSlot(
+			if (ImGui::Button(u8"播放片段###Trigger Slot") && !previewAPI.TriggerAnimationPreviewSlot(
 				{ m_SessionId, m_SelectedSlotId, m_SelectedClipName, 1.0f, 1, 0 }))
-				m_Message = "Slot request was rejected";
+				m_Message = u8"插槽播放请求被拒绝";
 			ImGui::EndDisabled();
+			const auto playback = std::find_if(m_Snapshot.slots.rbegin(), m_Snapshot.slots.rend(),
+				[&](const auto& item) { return item.slotId == m_SelectedSlotId; });
+			if (playback != m_Snapshot.slots.rend())
+				ImGui::TextWrapped("%s  %s  %.2f s", playback->clipName.c_str(),
+					playback->state.c_str(), playback->playbackTime);
 		}
 	}
 
@@ -679,61 +753,57 @@ namespace VansGraphics
 		}
 	}
 
+	std::shared_ptr<Vans::VansOpenAssetDocument> VansSceneAnimationPreviewWindow::StageRigDocument(
+		const Vans::EditorAPI::AnimationPreviewSavePreparation& preparation)
+	{
+		if (!preparation.commit)
+		{
+			m_Message = preparation.message;
+			return {};
+		}
+		auto document = Vans::VansAssetDocumentRegistry::Get().GetOrOpen(preparation.rigAssetPath);
+		if (!document || !document->sourceDocument.IsLoaded())
+		{
+			m_Message = document ? document->lastError : "Animation Rig document could not be opened";
+			return {};
+		}
+		if (preparation.rigAssetPath != m_RigSnapshot.rigAssetPath ||
+			document->sourceDocument.CurrentStateId() != m_RigDocumentStateId)
+		{
+			m_Message = "Rig was edited elsewhere; restart preview before saving";
+			return {};
+		}
+		if (!preparation.rigDirty && !document->sourceDocument.IsDirty())
+			return document;
+		const auto edit = Vans::VansAssetDocumentEditService::ReplaceRoot(
+			document->sourceDocument,
+			Vans::DecodeSerializedValueJson(nlohmann::json::parse(preparation.canonicalRigJson)), m_RigDocumentStateId);
+		if (!edit && edit.message != "Asset property is unchanged")
+		{
+			m_Message = edit.message;
+			return {};
+		}
+		m_RigDocumentStateId = document->sourceDocument.CurrentStateId();
+		return document;
+	}
+
 	bool VansSceneAnimationPreviewWindow::SaveRigChanges(
 		Vans::EditorAPI::IEngineEditorAPI& editorAPI,
 		const char* successMessage)
 	{
-		Vans::EditorAPI::IAnimationEditorAPI& animationAPI = editorAPI;
 		Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI = editorAPI;
-		auto working = previewAPI.GetAnimationPreviewWorkingRigDocument(m_SessionId);
-		if (!working.success)
-		{
-			m_Message = working.message;
-			return false;
-		}
-		const auto encoded = animationAPI.EncodeAnimationRigDocument(working.document);
-		if (!encoded.success)
-		{
-			m_Message = encoded.message;
-			return false;
-		}
-		auto document = Vans::VansAssetDocumentRegistry::Get().GetOrOpen(
-			m_RigSnapshot.rigAssetPath);
-		if (!document || !document->sourceDocument.IsLoaded())
-		{
-			m_Message = document ? document->lastError
-				: "Animation Rig document could not be opened";
-			return false;
-		}
-		if (document->sourceDocument.CurrentStateId() != m_RigDocumentStateId)
-		{
-			m_Message = "Rig was edited elsewhere; restart preview before saving";
-			return false;
-		}
-		const auto edit = Vans::VansAssetDocumentEditService::ReplaceRoot(
-			document->sourceDocument,
-			Vans::DecodeSerializedValueJson(nlohmann::json::parse(encoded.canonicalJson)));
-		if (!edit && edit.message != "Asset property is unchanged")
-		{
-			m_Message = edit.message;
-			return false;
-		}
-		m_RigDocumentStateId = document->sourceDocument.CurrentStateId();
-		const auto saved = Vans::VansAnimationRigSaveService::Save(document);
+		const auto preparation = previewAPI.PrepareAnimationPreviewSave(
+			{m_SessionId, m_RigSnapshot.rigRevision, {}});
+		const auto document = StageRigDocument(preparation);
+		if (!document) return false;
+		const auto saved = Vans::VansEditorAssetSaveService::Get().SaveAsset(
+			editorAPI, document, preparation.commit);
 		if (!saved)
 		{
 			m_Message = saved.message;
 			return false;
 		}
-		const auto adopted = previewAPI.AdoptAnimationPreviewRig(
-			{ m_SessionId, m_RigSnapshot.rigRevision });
-		if (!adopted.success)
-		{
-			m_Message = "Animation Rig file was saved, but the active preview "
-				"could not adopt the saved baseline: " + adopted.message;
-			return false;
-		}
-		m_Message = successMessage;
+		m_Message = saved.previewError.empty() ? successMessage : "Rig saved. " + saved.previewError;
 		RefreshRigSnapshot(previewAPI);
 		return true;
 	}
@@ -747,23 +817,27 @@ namespace VansGraphics
 			ImGui::TextDisabled("%s", m_RigSnapshot.diagnostic.c_str());
 			return;
 		}
-		VansEditorWidgets::GroupHeader("Sockets & Preview Objects");
-		ImGui::TextDisabled("Rig: %s", m_RigSnapshot.rigAssetPath.c_str());
+		ImGui::TextWrapped("Rig  %s", m_RigSnapshot.rigAssetPath.c_str());
 		if (m_RigSnapshot.retargetEnabled)
 		{
 			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info),
 				"Auto Retarget: Source Animator -> Scene Target Skeleton");
-			ImGui::TextDisabled("Profile: %s", m_RigSnapshot.retargetProfilePath.c_str());
+			ImGui::TextWrapped(u8"重定向配置  %s", m_RigSnapshot.retargetProfilePath.c_str());
 		}
-		if (ImGui::BeginTable("PreviewSocketLists", 2,
-			(ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_Resizable))
+		const bool columns = ImGui::GetContentRegionAvail().x >= VansEditorTheme::Metrics().bindingColumnsMinimum &&
+			ImGui::BeginTable("PreviewSocketLists", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV);
+		const float listHeight = ImGui::GetTextLineHeightWithSpacing() * (columns ? 8.0f : 4.0f);
+		if (columns)
 		{
 			ImGui::TableSetupColumn("Sockets");
 			ImGui::TableSetupColumn("Temporary Bindings");
 			ImGui::TableNextColumn();
+		}
+		{
+			VansEditorWidgets::GroupHeader(u8"Socket 列表");
 			ImGui::PushID("SocketList");
 			const bool socketFilterChanged = m_SocketFilter.Draw();
-			ImGui::BeginChild("Items", ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 8));
+			ImGui::BeginChild("Items", ImVec2(0, listHeight));
 			if (socketFilterChanged) ImGui::SetScrollY(0);
 			int visibleSockets = 0;
 			for (const auto& socket : m_RigSnapshot.sockets)
@@ -782,13 +856,17 @@ namespace VansGraphics
 					m_TransformTarget = TransformTarget::Socket;
 				}
 			}
-			if (visibleSockets == 0) ImGui::TextDisabled("No matching sockets");
+			if (visibleSockets == 0) ImGui::TextDisabled(u8"没有匹配的 Socket");
 			ImGui::EndChild();
 			ImGui::PopID();
+		}
+		if (columns)
 			ImGui::TableNextColumn();
+		{
+			VansEditorWidgets::GroupHeader(u8"预览挂件");
 			ImGui::PushID("AttachmentList");
 			const bool attachmentFilterChanged = m_AttachmentFilter.Draw();
-			ImGui::BeginChild("Items", ImVec2(0, ImGui::GetTextLineHeightWithSpacing() * 8));
+			ImGui::BeginChild("Items", ImVec2(0, listHeight));
 			if (attachmentFilterChanged) ImGui::SetScrollY(0);
 			int visibleAttachments = 0;
 			for (const auto& attachment : m_RigSnapshot.attachments)
@@ -809,14 +887,15 @@ namespace VansGraphics
 					m_TransformTarget = TransformTarget::Attachment;
 				}
 			}
-			if (visibleAttachments == 0) ImGui::TextDisabled("No matching objects");
+			if (visibleAttachments == 0) ImGui::TextDisabled(u8"没有匹配的对象");
 			ImGui::EndChild();
 			ImGui::PopID();
-			ImGui::EndTable();
 		}
+		if (columns)
+			ImGui::EndTable();
 
 		DrawSceneEntityCombo(previewAPI, "Scene Object", m_SelectedSceneEntityGuid, m_SceneObjectFilter);
-		if (ImGui::BeginCombo("Attach To", m_SelectedBindAnchorLabel.c_str()))
+		if (const VansEditorWidgets::VansPropertyCombo combo{"Attach To", m_SelectedBindAnchorLabel.c_str(), 0, u8"挂接锚点"}; combo)
 		{
 			if (ImGui::BeginMenu("Sockets"))
 			{
@@ -860,24 +939,33 @@ namespace VansGraphics
 				}
 				ImGui::EndMenu();
 			}
-			ImGui::EndCombo();
 		}
 		int policy = static_cast<int>(m_BindPolicy);
-		if (ImGui::Combo("Bind Policy", &policy, "Keep World\0Keep Local\0Snap\0"))
+		if (VansEditorWidgets::PropertyRow(u8"变换策略", [&]
+			{ return ImGui::Combo("Bind Policy", &policy, u8"保持世界变换\0保持局部变换\0对齐到锚点\0"); }))
 			m_BindPolicy = policy == 0
 				? Vans::EditorAPI::RuntimeReparentTransformPolicy::KeepWorld
 				: policy == 1
 					? Vans::EditorAPI::RuntimeReparentTransformPolicy::KeepLocal
 					: Vans::EditorAPI::RuntimeReparentTransformPolicy::Snap;
-		if (ImGui::BeginCombo("Attachment Pose", m_BindPoseCheckpoint.empty() ? "Final Pose" : m_BindPoseCheckpoint.c_str()))
+		if (const VansEditorWidgets::VansPropertyCombo combo{"Attachment Pose",
+			m_BindPoseCheckpoint.empty() ? u8"最终姿态" : m_BindPoseCheckpoint.c_str(), 0, u8"挂件姿态"}; combo)
 		{
-			if (ImGui::Selectable("Final Pose", m_BindPoseCheckpoint.empty())) m_BindPoseCheckpoint.clear();
-			if (m_AnimatorDocument) for (const auto& graph : m_AnimatorDocument->graphs)
+			if (ImGui::Selectable(u8"最终姿态###Final Pose", m_BindPoseCheckpoint.empty())) m_BindPoseCheckpoint.clear();
+			const auto showCheckpoints = [&](const auto& graph)
+			{
 				if (graph.graph) for (const auto& [id, node] : graph.graph->nodes)
 					if (node->GetType() == VansAnimGraphNodeType::PoseCheckpoint &&
 						ImGui::Selectable(node->m_CheckpointId.c_str(), m_BindPoseCheckpoint == node->m_CheckpointId))
 						m_BindPoseCheckpoint = node->m_CheckpointId;
-			ImGui::EndCombo();
+			};
+			if (m_AnimatorDocument) for (const auto& graph : m_AnimatorDocument->graphs)
+				if (!m_RigSnapshot.retargetEnabled || GetIKAnimatorDocument() == m_AnimatorDocument.get() ||
+					graph.role != Vans::EditorAPI::AnimatorGraphRole::TargetPostProcess)
+					showCheckpoints(graph);
+			if (m_TargetAnimatorDocument) for (const auto& graph : m_TargetAnimatorDocument->graphs)
+				if (graph.role == Vans::EditorAPI::AnimatorGraphRole::TargetPostProcess)
+					showCheckpoints(graph);
 		}
 		const bool canBind = !m_SelectedSceneEntityGuid.empty()
 			&& !m_SelectedBindAnchorGuid.empty()
@@ -989,24 +1077,25 @@ namespace VansGraphics
 			return;
 		}
 
-		if (ImGui::BeginCombo("Animator", m_SelectedAnimatorLabel.c_str()))
+		if (const VansEditorWidgets::VansPropertyCombo combo{"Animator", m_SelectedAnimatorLabel.c_str()}; combo)
 		{
 			const auto animators = assetAPI.QueryAssets({
 				Vans::EditorAPI::AssetType::AnimatorController, false,
 				Vans::EditorAPI::AssetQueryCapability::Any });
 			for (const auto& asset : animators)
 			{
-				if (ImGui::Selectable(asset.relativePath.c_str(),
+				const std::string label = asset.name + "###" + asset.guid;
+				if (ImGui::Selectable(label.c_str(),
 					asset.guid == m_SelectedAnimatorGuid))
 				{
 					if (m_SelectedAnimatorGuid != asset.guid) StopPreview();
 					m_SelectedAnimatorGuid = asset.guid;
-					m_SelectedAnimatorLabel = asset.relativePath;
+					m_SelectedAnimatorLabel = asset.name;
 				}
+				ImGui::SetItemTooltip("%s", asset.relativePath.c_str());
 			}
-			ImGui::EndCombo();
 		}
-		if (ImGui::BeginCombo("Scene Skeleton", m_SelectedRigLabel.c_str()))
+		if (const VansEditorWidgets::VansPropertyCombo combo{"Scene Skeleton", m_SelectedRigLabel.c_str(), 0, u8"场景骨架"}; combo)
 		{
 			const auto sceneRigs = animationAPI.GetSceneSkeletonHierarchy("");
 			for (const auto& rig : sceneRigs.rigs)
@@ -1025,18 +1114,28 @@ namespace VansGraphics
 					m_SelectedRigLabel = rig.nodeName;
 				}
 			}
-			ImGui::EndCombo();
 		}
+		float footerStart = -1.0f;
+		const auto drawMessages = [&]
+		{
+			if (!m_Message.empty())
+				ImGui::TextWrapped("%s", m_Message.c_str());
+			if (m_SessionId != 0 && !m_Snapshot.diagnostic.empty())
+			{
+				ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Error));
+				ImGui::TextWrapped("%s", m_Snapshot.diagnostic.c_str());
+				ImGui::PopStyleColor();
+			}
+		};
 		if (m_SessionId == 0)
 		{
 			const bool canStart = !m_SelectedAnimatorGuid.empty()
 				&& !m_SelectedEntityGuid.empty();
 			ImGui::BeginDisabled(!canStart);
-			if (ImGui::Button("Start Scene Preview"))
+			if (VansEditorWidgets::PrimaryButton(u8"开始场景预览###Start Scene Preview"))
 				StartPreview(editorAPI);
 			ImGui::EndDisabled();
-			ImGui::TextDisabled(
-				"The selected Animator is compiled against the target's direct or Retarget Source Skeleton automatically.");
+			ImGui::TextWrapped(u8"Animator 会自动按目标的原生骨架或重定向源骨架编译。");
 		}
 		else
 		{
@@ -1068,32 +1167,35 @@ namespace VansGraphics
 				DrawSessionControls(previewAPI);
 				if (m_SessionId != 0)
 				{
-					// 顶部播放与底部历史常驻；Tab 只切换详情绘制，Tick 仍在原帧点。
-					const float footer = ImGui::GetFrameHeightWithSpacing() *
-						(ImGui::GetContentRegionAvail().x < metrics.bindingColumnsMinimum ? 11.0f : 7.0f);
-					ImGui::BeginChild("PreviewTaskContent", ImVec2(0, std::max(100.0f, ImGui::GetContentRegionAvail().y - footer)));
-					if (ImGui::BeginTabBar("PreviewTasks"))
+					// 预留上帧历史和诊断的实际高度；按钮组或错误换行后随下一帧更新。
+					const float rowHeight = ImGui::GetFrameHeightWithSpacing();
+					const float footer = m_FooterHeight > 0.0f ? m_FooterHeight : rowHeight * 6.0f;
+					ImGui::BeginChild("PreviewTaskContent", ImVec2(0,
+						std::max(rowHeight * 2.0f, ImGui::GetContentRegionAvail().y - footer)));
+					if (ImGui::BeginTabBar("PreviewTasks", ImGuiTabBarFlags_FittingPolicyScroll))
 					{
-						if (ImGui::BeginTabItem("Playback & Parameters"))
+						if (ImGui::BeginTabItem(u8"播放与参数###Playback & Parameters"))
 						{ DrawParameters(previewAPI); DrawGraphSetsAndSlots(previewAPI); ImGui::EndTabItem(); }
-						if (ImGui::BeginTabItem("IK Bindings"))
+						if (ImGui::BeginTabItem(u8"IK 绑定###IK Bindings"))
 						{ DrawTransformIKEditor(editorAPI); ImGui::EndTabItem(); }
-						if (ImGui::BeginTabItem("Rig Constraints"))
+						if (ImGui::BeginTabItem(u8"Rig 约束###Rig Constraints"))
 						{ DrawRigConstraintEditor(editorAPI); DrawIKGraphEditor(editorAPI); ImGui::EndTabItem(); }
-						if (ImGui::BeginTabItem("Sockets & Attachments"))
+						if (ImGui::BeginTabItem(u8"Socket 与挂件###Sockets & Attachments"))
 						{ DrawSocketAndAttachmentEditor(editorAPI); ImGui::EndTabItem(); }
 						ImGui::EndTabBar();
 					}
 					ImGui::EndChild();
+					footerStart = ImGui::GetCursorPosY();
+					// 诊断增减只改变详情区高度，底部历史与保存按钮保持原位置。
+					drawMessages();
 					DrawPreviewHistory(editorAPI);
 				}
 			}
 		}
-		if (!m_Message.empty())
-			ImGui::TextWrapped("%s", m_Message.c_str());
-		if (m_SessionId != 0 && !m_Snapshot.diagnostic.empty())
-			ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s",
-				m_Snapshot.diagnostic.c_str());
+		if (footerStart >= 0.0f)
+			m_FooterHeight = ImGui::GetCursorPosY() - footerStart + ImGui::GetStyle().ItemSpacing.y;
+		else
+			drawMessages();
 		ImGui::End();
 	}
 

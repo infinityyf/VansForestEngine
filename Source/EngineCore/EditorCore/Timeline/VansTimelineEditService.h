@@ -6,12 +6,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 namespace Vans
 {
 struct VansOpenAssetDocument;
 class VansTimelineTrackExtensionRegistry;
+class VansTimelinePropertyAccessRegistry;
 namespace EditorAPI { class IEngineEditorAPI; }
 
 struct TimelineEditResult
@@ -19,6 +21,8 @@ struct TimelineEditResult
 	bool success = false;
 	std::string message;
 	VansTimelineId objectId;
+	bool conflict = false;
+	std::string previewError;
 
 	explicit operator bool() const { return success; }
 };
@@ -28,6 +32,8 @@ class VansTimelineEditService
 public:
 	TimelineEditResult Open(const std::filesystem::path& sourcePath);
 	TimelineEditResult Reload();
+	bool NeedsReload() const;
+	bool HasConflict() const;
 	TimelineEditResult Save(EditorAPI::IEngineEditorAPI& editorAPI);
 	TimelineEditResult RevertToSaved();
 	TimelineEditResult Undo();
@@ -44,6 +50,11 @@ public:
 	TimelineEditResult MoveMarker(VansTimelineId markerId, VansTimelineTick tick);
 	TimelineEditResult AddTrack(VansTimelineTrackTypeId type, VansTimelineId bindingId,
 		VansTimelineId groupId = {}, VansSerializedValue extensionData = VansSerializedValue::Object({}));
+	std::vector<std::string_view> PropertyAccessorsForBinding(const VansTimelineBinding& binding) const;
+	TimelineEditResult AddPropertyTrack(VansTimelineId bindingId, std::string_view accessorName);
+	TimelineEditResult SetPropertyTrackAccessor(const VansTimelineId& trackId, std::string_view accessorName);
+	TimelineEditResult SetExtensionData(const VansTimelineId& trackId, const VansTimelineId& sectionId,
+		VansSerializedValue data);
 	TimelineEditResult AddSection(VansTimelineId trackId, VansTimelineSection section);
 	TimelineEditResult AddKey(VansTimelineId trackId, VansTimelineId sectionId,
 		std::size_t channelIndex, VansTimelineKey key);
@@ -67,9 +78,12 @@ public:
 		VansTimelineTick startTick, VansTimelineTick durationTicks);
 	TimelineEditResult ScaleSection(VansTimelineId trackId, VansTimelineId sectionId, VansTimelineTick durationTicks);
 	TimelineEditResult LoopExtendSection(VansTimelineId trackId, VansTimelineId sectionId, VansTimelineTick durationTicks);
+	bool CanRetimeSection(const VansTimelineTrack& track, const VansTimelineSection& section) const;
 	TimelineEditResult SplitSection(VansTimelineId trackId, VansTimelineId sectionId, VansTimelineTick splitTick);
+	bool CanSplitSection(const VansTimelineTrack& track, const VansTimelineSection& section, VansTimelineTick splitTick) const;
 	TimelineEditResult DuplicateSection(VansTimelineId trackId, VansTimelineId sectionId, VansTimelineTick offsetTicks);
 	TimelineEditResult PasteSection(VansTimelineId trackId, VansTimelineSection section, VansTimelineTick startTick);
+	TimelineEditResult PasteTrack(VansTimelineTrack track);
 	TimelineEditResult MoveTrack(VansTimelineId trackId, VansTimelineId groupId, VansTimelineId beforeTrackId = {});
 	TimelineEditResult SetTrackLocked(VansTimelineId trackId, bool locked);
 	TimelineEditResult SetPlaybackRange(VansTimelineTick startTick, VansTimelineTick endTick);
@@ -78,7 +92,6 @@ public:
 	TimelineEditResult ReplaceAsset(VansTimelineAsset asset);
 
 	const VansTimelineAsset& Asset() const { return m_Asset; }
-	VansTimelineAsset& PreviewAsset() { return m_Asset; }
 	const VansTimelineDiagnostics& Diagnostics() const { return m_Diagnostics; }
 	const std::shared_ptr<VansOpenAssetDocument>& Document() const { return m_Document; }
 	bool IsDirty() const;
@@ -95,12 +108,18 @@ private:
 	TimelineEditResult FinishMutation(VansTimelineId objectId = {});
 	VansTimelineTrack* FindTrack(const VansTimelineId& id);
 	VansTimelineSection* FindSection(VansTimelineTrack& track, const VansTimelineId& id);
+	const VansTimelineSection& SectionAtInteractionStart(
+		const VansTimelineId& trackId, const VansTimelineSection& section) const;
 
 	std::filesystem::path m_SourcePath;
 	std::shared_ptr<VansOpenAssetDocument> m_Document;
 	VansTimelineAsset m_Asset;
 	VansTimelineDiagnostics m_Diagnostics;
 	std::optional<VansTimelineAsset> m_InteractionSnapshot;
+	std::uint64_t m_DocumentStateId = 0;
+	std::uint64_t m_LastAttemptedStateId = 0;
+	bool m_DraftConflict = false;
 	const VansTimelineTrackExtensionRegistry* m_TrackExtensions = nullptr;
+	const VansTimelinePropertyAccessRegistry* m_PropertyAccess = nullptr;
 };
 }

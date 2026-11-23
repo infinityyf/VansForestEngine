@@ -83,6 +83,7 @@ public:
 	bool Seek(VansTimelineSessionHandle handle, VansTimelineTick tick, VansTimelineSeekPolicy policy);
 	bool ConfigurePlayback(VansTimelineSessionHandle handle, double playRate, int direction,
 		VansTimelineLoopMode loopMode, std::int32_t loopCount = 1);
+	bool SetPreviewOptions(VansTimelineSessionHandle handle, bool safeEvents, bool includeSubTimelines);
 	bool SetParameter(VansTimelineSessionHandle handle, VansTimelineParameterId id, const VansTimelineValue& value);
 	std::optional<VansTimelineSessionView> Query(VansTimelineSessionHandle handle) const;
 	bool Release(VansTimelineSessionHandle handle);
@@ -148,6 +149,8 @@ private:
 
 	Session* Resolve(VansTimelineSessionHandle handle);
 	const Session* Resolve(VansTimelineSessionHandle handle) const;
+	const Session* EditorPreviewRoot(const Session& session) const;
+	void QueueStationaryEvaluation(Session& session);
 	void AddDiagnostic(VansTimelineSessionHandle handle, std::string code, std::string message);
 	void BuildTraversal(Session& session, VansTimelineTick requestedTick,
 		VansTimelineEvaluationReason reason, VansTimelineSeekPolicy policy, std::uint64_t clockSerial,

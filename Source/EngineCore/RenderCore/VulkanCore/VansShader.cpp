@@ -109,6 +109,38 @@ ShaderInterface ReflectMaterialPassInterface(const VansGraphics::ShaderModuleDat
     return result;
 }
 
+bool ValidateMaterialPassInterface(
+    const std::map<VkShaderStageFlagBits, VansGraphics::ShaderModuleData>& candidate,
+    const std::map<VkShaderStageFlagBits, VansGraphics::ShaderModuleData>& active,
+    std::string& error)
+{
+    if (candidate.size() != active.size())
+    {
+        error = "Shader stage set differs from the active material pass";
+        return false;
+    }
+    try
+    {
+        for (const auto& [stage, module] : candidate)
+        {
+            const auto original = active.find(stage);
+            if (original == active.end() ||
+                (module.m_ShaderSPIRVCode != original->second.m_ShaderSPIRVCode &&
+                    ReflectMaterialPassInterface(module) != ReflectMaterialPassInterface(original->second)))
+            {
+                error = "Shader interface differs from the active material pass";
+                return false;
+            }
+        }
+    }
+    catch (const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
+    }
+    return true;
+}
+
 std::filesystem::path FindShaderRoot(const std::filesystem::path& sourceFolder)
 {
 	std::filesystem::path current = sourceFolder;
@@ -155,14 +187,13 @@ bool CompileShaderModuleData(
 	const std::string& programId,
 	const std::filesystem::path& artifactRoot,
 	std::map<VkShaderStageFlagBits, VansGraphics::ShaderModuleData>& outModuleData,
-	Vans::VansShaderArtifactPrepareResult& outPrepared)
+	Vans::VansShaderArtifactPrepareResult& outPrepared, bool allowFallback)
 {
 	outModuleData.clear();
 	Vans::VansShaderCompileRequest request;
 	request.programId = programId.empty() ? shader_folder : programId;
 	request.sourceFolder = shader_folder;
 	request.artifactRoot = artifactRoot;
-	request.includeRoots.push_back(FindShaderRoot(request.sourceFolder));
 	const auto resolveStage = [shaderType](const std::string& name)
 	{
 		if (shaderType == VansGraphics::ShaderType::Normal)
@@ -177,8 +208,10 @@ bool CompileShaderModuleData(
 		}
 		return static_cast<VkShaderStageFlagBits>(0);
 	};
-	if (!Vans::VansShaderArtifactCache::IsCookedOnlyMode())
+	const bool cookedRuntime = Vans::VansShaderArtifactCache::IsCookedOnlyMode();
+	if (!cookedRuntime)
 	{
+		request.includeRoots.push_back(FindShaderRoot(request.sourceFolder));
 		std::vector<std::filesystem::path> files;
 		files.reserve(explicitStageFiles.size());
 		for (const auto& entry : explicitStageFiles) files.emplace_back(entry.second);
@@ -203,7 +236,8 @@ bool CompileShaderModuleData(
 		}
 	}
 
-	outPrepared = Vans::VansShaderArtifactCache::Get().Prepare(request, true);
+	auto& cache = Vans::VansShaderArtifactCache::Get();
+	outPrepared = cookedRuntime ? cache.LoadCooked(request) : cache.Prepare(request, allowFallback);
 	for (const std::string& diagnostic : outPrepared.compileResult.diagnostics)
 	{
 		if (outPrepared.success)
@@ -291,7 +325,8 @@ bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::str
 	return InitShader(logic_device, shader_folder, {});
 }
 
-bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::string& shader_folder, const std::map<VkShaderStageFlagBits, std::string>& stageFiles)
+bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::string& shader_folder,
+	const std::map<VkShaderStageFlagBits, std::string>& stageFiles, Vans::VansShaderArtifactSelection* deferredArtifact)
 {
 	m_ShaderFolder = shader_folder;
 	m_ShaderType = ShaderType::Normal;
@@ -311,7 +346,7 @@ bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::str
 	Vans::VansShaderArtifactPrepareResult prepared;
 	bool result = CompileShaderModuleData(
 		m_ShaderFolder, m_ShaderType, m_ExplicitStageFiles,
-		m_PipelineProgramDesc.name, m_ArtifactRoot, moduleData, prepared);
+		m_PipelineProgramDesc.name, m_ArtifactRoot, moduleData, prepared, deferredArtifact == nullptr);
 	if (!result)
 	{
 		VANS_LOG_ERROR("shader translation failed");
@@ -328,7 +363,10 @@ bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::str
 	DestroyShaderModuleData(logic_device, m_ShaderModuleDataMap);
 	m_ShaderModuleDataMap = std::move(moduleData);
 	m_PipelineProgramDesc.shaderBinaryHash = prepared.binaryHash;
-	if (!Vans::VansShaderArtifactCache::Get().CommitActive(prepared))
+	if (deferredArtifact)
+		*deferredArtifact = prepared.Selection();
+	else if (!Vans::VansShaderArtifactCache::IsCookedOnlyMode() &&
+		!Vans::VansShaderArtifactCache::Get().CommitActive(prepared))
 		VANS_LOG_WARN("[ShaderArtifact] Failed to commit active artifact for '" << m_PipelineProgramDesc.name << "'");
 
 	m_LogicDevice = logic_device;
@@ -342,6 +380,7 @@ bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::str
 
 bool VansGraphics::VansShader::ReplaceShaderModulesFromSPIRV(
 	const std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>>& stageSpirv,
+	bool preserveMaterialPassInterface,
 	std::string& error)
 {
 	if (stageSpirv.empty())
@@ -371,6 +410,9 @@ bool VansGraphics::VansShader::ReplaceShaderModulesFromSPIRV(
 		std::memcpy(moduleData.m_ShaderSPIRVCode.data(), words.data(), moduleData.m_ShaderSPIRVCode.size());
 		candidate.emplace(stage, std::move(moduleData));
 	}
+
+	if (preserveMaterialPassInterface && !ValidateMaterialPassInterface(candidate, m_ShaderModuleDataMap, error))
+		return false;
 
 	if (!CreateShaderModulesFromData(m_LogicDevice, candidate))
 	{
@@ -407,7 +449,8 @@ bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, cons
 	return InitRayTracingShader(logic_device, shader_folder, {});
 }
 
-bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder, const std::map<VkShaderStageFlagBits, std::string>& stageFiles)
+bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder,
+	const std::map<VkShaderStageFlagBits, std::string>& stageFiles, Vans::VansShaderArtifactSelection* deferredArtifact)
 {
 	std::string shader_folder_string = shader_folder;
 	m_ShaderFolder = shader_folder;
@@ -425,7 +468,7 @@ bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, cons
 	Vans::VansShaderArtifactPrepareResult prepared;
 	bool result = CompileShaderModuleData(
 		shader_folder_string, ShaderType::RayTracing, m_ExplicitStageFiles,
-		m_PipelineProgramDesc.name, m_ArtifactRoot, moduleData, prepared);
+		m_PipelineProgramDesc.name, m_ArtifactRoot, moduleData, prepared, deferredArtifact == nullptr);
 	if (!result)
 	{
 		VANS_LOG_ERROR("shader translation failed");
@@ -441,7 +484,10 @@ bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, cons
 	DestroyShaderModuleData(logic_device, m_ShaderModuleDataMap);
 	m_ShaderModuleDataMap = std::move(moduleData);
 	m_PipelineProgramDesc.shaderBinaryHash = prepared.binaryHash;
-	if (!Vans::VansShaderArtifactCache::Get().CommitActive(prepared))
+	if (deferredArtifact)
+		*deferredArtifact = prepared.Selection();
+	else if (!Vans::VansShaderArtifactCache::IsCookedOnlyMode() &&
+		!Vans::VansShaderArtifactCache::Get().CommitActive(prepared))
 		VANS_LOG_WARN("[ShaderArtifact] Failed to commit active artifact for '" << m_PipelineProgramDesc.name << "'");
 	m_LogicDevice = logic_device;
 
@@ -470,25 +516,7 @@ bool VansGraphics::VansGraphicsShader::CanReplaceMaterialPass(const VansGraphics
         error = "Shader pipeline contract differs from the active material pass";
         return false;
     }
-    try
-    {
-        for (const auto& [stage, module] : m_ShaderModuleDataMap)
-        {
-            const auto original = current.m_ShaderModuleDataMap.find(stage);
-            if (original == current.m_ShaderModuleDataMap.end() ||
-                ReflectMaterialPassInterface(module) != ReflectMaterialPassInterface(original->second))
-            {
-                error = "Shader interface differs from the active material pass";
-                return false;
-            }
-        }
-    }
-    catch (const std::exception& exception)
-    {
-        error = exception.what();
-        return false;
-    }
-    return true;
+    return ValidateMaterialPassInterface(m_ShaderModuleDataMap, current.m_ShaderModuleDataMap, error);
 }
 
 VansGraphics::VansVKGraphicsPipeline* VansGraphics::VansGraphicsShader::GetGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data,const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)

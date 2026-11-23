@@ -1,7 +1,7 @@
 #include "VansSceneResourceArtifactPrewarmer.h"
 
 #include "../../AssetCore/VansDerivedArtifactLayout.h"
-#include "../VulkanCore/VansMesh.h"
+#include "../../AssetCore/Importers/VansMeshCacheWriter.h"
 #include "../../Util/VansLog.h"
 
 #include <optional>
@@ -89,7 +89,7 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
             : ResolveProjectPath(projectRoot, request.artifactPath);
         const bool importTangents = Vans::RequiresMeshTangentImport(request);
         std::string error;
-        const VansMeshCacheBuildStatus status = VansMesh::BuildMeshCache(
+        const Vans::VansMeshCacheBuildStatus status = Vans::BuildMeshCache(
             record->sourcePath.string(),
             importTangents,
             request.loadMultiMesh,
@@ -100,24 +100,24 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
 
         switch (status)
         {
-        case VansMeshCacheBuildStatus::Current:
+        case Vans::VansMeshCacheBuildStatus::Current:
             ++result.meshUpToDate;
-            owner->UpdateImportedArtifact(guid, cachePath);
+            owner->UpdateMeshArtifact(guid, cachePath);
             break;
-        case VansMeshCacheBuildStatus::Cooked:
+        case Vans::VansMeshCacheBuildStatus::Cooked:
             ++result.meshCooked;
-            owner->UpdateImportedArtifact(guid, cachePath);
+            owner->UpdateMeshArtifact(guid, cachePath);
             VANS_LOG("[ResourceArtifactPrewarm] Cooked mesh "
                 << record->sourcePath.string() << " -> " << cachePath.string());
             break;
-        case VansMeshCacheBuildStatus::NotEligible:
+        case Vans::VansMeshCacheBuildStatus::NotEligible:
             ++result.meshNotEligible;
-            owner->UpdateImportedArtifact(guid, {});
+            owner->UpdateMeshArtifact(guid, {});
             break;
-        case VansMeshCacheBuildStatus::Failed:
+        case Vans::VansMeshCacheBuildStatus::Failed:
         default:
             ++result.meshFailed;
-            owner->UpdateImportedArtifact(guid, {}, error);
+            owner->UpdateMeshArtifact(guid, {}, error);
             PushError(result, error.empty()
                 ? "Failed to cook mesh cache: " + record->sourcePath.string()
                 : error);

@@ -16,6 +16,8 @@ namespace VansRuntime
     class VansUIViewModel;
     class VansUIScreenManager;
 
+    enum class VansUIDocumentUsage { Scene, Offscreen };
+
     // UI 子系统初始化描述
     struct VansUIInitDesc
     {
@@ -66,7 +68,9 @@ namespace VansRuntime
         // ── 文档管理 ──────────────────────────────────────────────
 
         // UI document and screen assets are resolved from the project memory repository by GUID.
-        std::shared_ptr<VansUIDocument> LoadDocument(const std::string& xamlAssetGuid);
+        std::shared_ptr<VansUIDocument> LoadDocument(const std::string& xamlAssetGuid,
+            VansUIDocumentUsage usage = VansUIDocumentUsage::Scene);
+        std::shared_ptr<VansUIScreen> LoadScreenPreview(const std::string& screenAssetGuid);
         std::shared_ptr<VansUIScreen> LoadScreen(const std::string& screenAssetGuid);
         std::shared_ptr<VansUIScreen> LoadScreen(const std::string& screenAssetGuid,
                                                  std::shared_ptr<VansUIViewModel> vm);
@@ -118,6 +122,7 @@ namespace VansRuntime
         // Editor/runtime tool rendering for one document into an already-created
         // render target. nativeCmdBuffer is a VkCommandBuffer and nativeRenderPass
         // is the active-compatible VkRenderPass.
+        void ShutdownDocumentPreviewRenderer(const std::shared_ptr<VansUIDocument>& document);
         bool PrepareDocumentPreview(const std::shared_ptr<VansUIDocument>& document,
                                     void* nativeCmdBuffer,
                                     double totalTimeSeconds);

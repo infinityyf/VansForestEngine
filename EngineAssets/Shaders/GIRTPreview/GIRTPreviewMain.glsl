@@ -69,17 +69,30 @@ void main()
     if (pixel.x >= grid.x || pixel.y >= grid.y)
         return;
 
-    int raysPerProbe = max(int(preview.gridParams.w), 1);
-    int zSlice=preview.selectionParams.y<0.0?
-        (giProbeWork.header.x>0u?int(giProbeWork.entries[0].scheduling.x)/max(grid.x*grid.y,1):0):
-        clamp(int(preview.selectionParams.y),0,grid.z-1);
+    const uint sliceArea = uint(grid.x * grid.y);
+    const bool fixedWorld = GI_LayoutIsFixedWorld();
+    int zSlice = clamp(int(preview.selectionParams.y), 0, grid.z - 1);
+    if (preview.selectionParams.y < 0.0)
+    {
+        for (uint entry = 0u; entry < giProbeWork.header.x; ++entry)
+        {
+            const uvec4 work = giProbeWork.entries[entry].scheduling;
+            if ((work.w & GI_WORK_DEFERRED) != 0u)
+                continue;
+            // Fixed World queues logical probes, while the preview is indexed by resident atlas slots.
+            const uint slot = fixedWorld ? GI_AtlasPhysicalProbe(giProbeWork.header.z, work.x) : work.x;
+            if (slot >= sliceArea * uint(grid.z))
+                continue;
+            zSlice = int(slot / sliceArea);
+            break;
+        }
+    }
     int raysPerActiveProbe = max(int(giProbeWork.header.y), 1);
     int rayIndex = clamp(int(preview.selectionParams.z), 0, raysPerActiveProbe - 1);
     int mode = int(preview.selectionParams.x);
     float exposure = max(preview.selectionParams.w, 0.001);
-    ivec3 probeCoord = ivec3(pixel, zSlice);
     int probeIndex = zSlice * grid.x * grid.y + pixel.y * grid.x + pixel.x;
-    if(GI_LayoutIsFixedWorld())
+    if (fixedWorld)
     {
         uint logical=GI_ProbeLogicalAtSlot(uint(probeIndex));
         if(logical==GI_INVALID_ADDRESS){imageStore(outputImage,pixel,vec4(0));return;}
@@ -93,7 +106,8 @@ void main()
     if(activeProbe)
     {
         activeProbe=(giProbeWork.entries[activeLinear].scheduling.w&GI_WORK_DEFERRED)==0u;
-        raysPerActiveProbe=int(GI_WorkRayCount(activeLinear));
+        raysPerActiveProbe = int(GI_WorkRayCount(activeLinear));
+        activeProbe = activeProbe && raysPerActiveProbe > 0;
     }
     rayIndex = min(rayIndex, raysPerActiveProbe - 1);
     uint sampleIndex = GI_WorkRayOffset(activeLinear) + uint(rayIndex);

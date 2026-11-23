@@ -113,6 +113,7 @@ namespace VansGraphics
 		bool IsRetargetEnabled() const { return m_RetargetEnabled; }
 		bool UsesRetargetSource() const { return m_RetargetEnabled && m_SourceController && !m_TargetGraphSetActive; }
 		const Skeleton& GetRetargetSourceSkeleton() const { return m_SourceSkeleton; }
+		glm::mat4 GetRetargetSourceWorldTransform(const glm::mat4& ownerWorld) const;
 		VansAnimationController* GetRetargetSourceController() { return m_SourceController.get(); }
 		const VansAnimationController* GetRetargetSourceController() const { return m_SourceController.get(); }
 		const VansRetargetRuntimeDesc& GetRetargetRuntimeDesc() const { return m_RetargetDesc; }

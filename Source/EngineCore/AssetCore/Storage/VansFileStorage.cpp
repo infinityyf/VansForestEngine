@@ -1,10 +1,11 @@
 #include "VansFileStorage.h"
 
 #include "../../IOCore/VansReadFile.h"
+#include "../../Util/VansFileFingerprint.h"
 
 #include <chrono>
 #include <atomic>
-#include <fstream>
+#include <algorithm>
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
@@ -32,24 +33,48 @@ std::filesystem::path MakeTemporaryPath(const std::filesystem::path& target)
 {
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
     auto path = target;
-    path += ".tmp." + std::to_string(nonce);
+    path += ".tmp." + std::to_string(GetCurrentProcessId()) + "." + std::to_string(nonce);
     return path;
 }
 
-bool FlushFile(const std::filesystem::path& path)
+bool WriteNewTemporaryFile(const std::filesystem::path& path, const std::string& bytes,
+    bool& created, std::string& error)
 {
-#ifdef _WIN32
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
+    {
+        error = "Cannot create exclusive temporary file: " +
+            std::error_code(static_cast<int>(GetLastError()), std::system_category()).message();
         return false;
-    const bool flushed = FlushFileBuffers(file) != FALSE;
+    }
+
+    created = true;
+    DWORD failure = ERROR_SUCCESS;
+    for (std::size_t offset = 0; offset < bytes.size();)
+    {
+        const auto count = static_cast<DWORD>((std::min)(bytes.size() - offset, std::size_t{1} << 30u));
+        DWORD written = 0;
+        if (!WriteFile(file, bytes.data() + offset, count, &written, nullptr))
+        {
+            failure = GetLastError();
+            break;
+        }
+        if (written != count)
+        {
+            failure = ERROR_WRITE_FAULT;
+            break;
+        }
+        offset += written;
+    }
+    if (failure == ERROR_SUCCESS && !FlushFileBuffers(file))
+        failure = GetLastError();
     CloseHandle(file);
-    return flushed;
-#else
-    (void)path;
-    return true;
-#endif
+    if (failure == ERROR_SUCCESS)
+        return true;
+    error = "Cannot write temporary file: " +
+        std::error_code(static_cast<int>(failure), std::system_category()).message();
+    return false;
 }
 }
 
@@ -126,12 +151,22 @@ bool VansFileStorage::ReadAllBytes(
     const std::filesystem::path& path,
     std::string& bytes,
     std::string& error,
-    std::uint64_t maxBytes)
+    std::uint64_t maxBytes,
+    VansFileReadSnapshot* snapshot)
 {
-    const auto result = VansReadAll(path, bytes, maxBytes);
-    error = result.Message();
-    VansIOAudit::Record(VansIOOperation::Read, path, !result);
-    return !result;
+    if (snapshot)
+        *snapshot = {};
+    VansReadFileLease file;
+    if (const auto open = VansOpenRead(path, file))
+    {
+        if (snapshot && open.code == VansIOErrorCode::NotFound)
+            snapshot->state = VansFileReadSnapshot::State::Missing;
+        bytes.clear();
+        error = open.Message();
+        VansIOAudit::Record(VansIOOperation::Read, path, false);
+        return false;
+    }
+    return ReadAllBytes(file, path, bytes, error, maxBytes, snapshot);
 }
 
 bool VansFileStorage::ReadAllBytes(
@@ -139,11 +174,23 @@ bool VansFileStorage::ReadAllBytes(
     const std::filesystem::path& path,
     std::string& bytes,
     std::string& error,
-    std::uint64_t maxBytes)
+    std::uint64_t maxBytes,
+    VansFileReadSnapshot* snapshot)
 {
     const auto result = VansReadAll(file, bytes, maxBytes);
     error = result.Message();
     VansIOAudit::Record(VansIOOperation::Read, path, !result);
+    if (snapshot)
+    {
+        *snapshot = {};
+        if (!result)
+        {
+            const auto metadata = file.Metadata();
+            snapshot->state = VansFileReadSnapshot::State::Present;
+            snapshot->fingerprint = {metadata.size, FileWriteTimeTicks(metadata),
+                ComputeMemoryFnv1a64(bytes.data(), bytes.size()), metadata};
+        }
+    }
     return !result;
 }
 
@@ -192,29 +239,23 @@ bool VansFileStorage::StageWriteBytes(
 
     stage.targetPath = path;
     stage.temporaryPath = MakeTemporaryPath(path);
+    bool created = false;
     try
     {
-        std::ofstream output(stage.temporaryPath, std::ios::binary | std::ios::trunc);
-        if (!output)
-            throw std::runtime_error("Cannot create temporary file");
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        output.flush();
-        if (!output)
-            throw std::runtime_error("Cannot write temporary file");
-        output.close();
+        if (!WriteNewTemporaryFile(stage.temporaryPath, bytes, created, error))
+            throw std::runtime_error(error);
 
         std::string verification;
         if (VansReadAll(stage.temporaryPath, verification, bytes.size()) || verification != bytes)
             throw std::runtime_error("Temporary file verification failed");
-        if (!FlushFile(stage.temporaryPath))
-            throw std::runtime_error("Failed flushing temporary file");
         VansIOAudit::Record(VansIOOperation::StageWrite, path, true);
         return true;
     }
     catch (const std::exception& exception)
     {
         std::error_code ignored;
-        std::filesystem::remove(stage.temporaryPath, ignored);
+        if (created)
+            std::filesystem::remove(stage.temporaryPath, ignored);
         stage = {};
         error = exception.what();
         VansIOAudit::Record(VansIOOperation::StageWrite, path, false);

@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -174,7 +175,7 @@ namespace VansGraphics
 		const std::string& GetLastError() const { return m_LastError; }
 		bool WasDeviceLost() const { return m_DeviceLost; }
 		std::optional<VansQueueTimelinePoint> GetSubmittedTimelinePoint(
-			const std::string& nodeName) const;
+			std::string_view nodeName) const;
 
 	private:
 		bool ValidateRecordedNodes(bool final, std::string* error) const;

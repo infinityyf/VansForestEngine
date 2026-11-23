@@ -39,8 +39,9 @@ void RecordProbeDemand(uint probe,uint roles)
     if((roles&GI_DEMAND_TARGET)!=0u)
     {
         uint stamps=directory+giLayout.words[directory+3u].x;
-        // A transport request does not stamp primary. A later primary can upgrade it.
-        request=atomicMax(giLayout.words[stamps+probe/4u][probe%4u],frame)!=frame;
+        // All primary requests also pin. The first primary owns both operations
+        // against the immutable mapping; transport and pin-only uses stay independent.
+        if (atomicMax(giLayout.words[stamps+probe/4u][probe%4u],frame)==frame) return;
     }
     if(!request && !pin)return;
 
@@ -127,7 +128,9 @@ void RegisterNodeCells(uint locatedNode,float minimumDesired,float maximumDesire
     // desired spacing; missing finer fallback cells otherwise stay unallocated.
     // minDesired alone would miss that fallback if one pixel has a target
     // while another sharing this node has a desired larger than every cell.
-    if(!maximumHasTarget && leaf!=GI_INVALID_ADDRESS)RegisterCell(leaf,GI_DEMAND_TARGET);
+    // The traversal already pins this leaf. Retain that role if its fallback
+    // executes directly after a workgroup hash collision.
+    if(!maximumHasTarget && leaf!=GI_INVALID_ADDRESS)RegisterCell(leaf,GI_DEMAND_TARGET|GI_DEMAND_READ_PIN);
 }
 
 void RegisterNode(uint node,float desired)

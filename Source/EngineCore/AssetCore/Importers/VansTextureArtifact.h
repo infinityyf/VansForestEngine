@@ -35,7 +35,7 @@ struct VansTextureMipSlice
 
 namespace VansTextureArtifact
 {
-inline constexpr std::size_t HeaderBytes = 88;
+inline constexpr std::size_t HeaderBytes = 64;
 inline constexpr std::size_t MipEntryBytes = 24;
 inline constexpr std::uint64_t MaxPayloadBytes = 2ull * 1024 * 1024 * 1024;
 
@@ -45,10 +45,7 @@ struct Header
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t mipCount = 0;
-    std::uint64_t sourceSize = 0;
-    std::int64_t sourceWriteTime = 0;
-    std::uint64_t metaSize = 0;
-    std::int64_t metaWriteTime = 0;
+    std::uint64_t inputKey = 0;
     std::uint64_t tableOffset = 0;
     std::uint64_t dataOffset = 0;
     std::uint64_t dataSize = 0;

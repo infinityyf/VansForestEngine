@@ -25,7 +25,7 @@ namespace VansGraphics
 		TerrainBuildFailed,
 		VegetationBuildFailed,
 		WaterBuildFailed,
-		DeferredNodeBuildFailed,
+		ScreenPassBuildFailed,
 		DomainInitializationFailed,
 	};
 
@@ -45,7 +45,7 @@ namespace VansGraphics
 			VansVKDevice& device,
 			const Vans::VansSceneContentBuildPlan& buildPlan,
 			const std::filesystem::path& sceneSourcePath,
-			const std::string& projectRoot);
+			const Vans::VansSceneProjectContext& project);
 
 	private:
 		static void ApplyPostProcessSettings(

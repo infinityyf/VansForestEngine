@@ -1,5 +1,4 @@
 #include "VansAudioManager.h"
-#include "VansAudioDecoder.h"
 #include "VansAudioMixConfig.h"
 #include "VansAudioSystem.h"
 #include "../SceneCore/VansSceneResourcePlan.h"
@@ -8,7 +7,6 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
-#include <limits>
 #include <utility>
 
 namespace VansEngine
@@ -58,7 +56,7 @@ void VansAudioManager::Load(
         props.m_ReverbSend = entry.reverbSend;
         props.m_BusName = entry.bus;
         props.m_LowpassHighFrequencyGain = entry.lowpassHighFrequencyGain;
-        EnsureBus(props.m_BusName);
+        EditBus(props.m_BusName);
 
         auto node = std::make_unique<VansAudioNode>();
         if (!node->Open(props))
@@ -125,20 +123,18 @@ VansAudioOneShotHandle VansAudioManager::PlayOneShot(const VansAudioOneShotReque
     voice->SetRolloff(request.rolloff);
     voice->SetReverbSend(request.reverbSend);
     voice->SetPosition(request.positionX, request.positionY, request.positionZ);
-    voice->SetBusGain(GetEffectiveBusGain(request.bus));
-    voice->SetBusLowpassHighFrequencyGain(
-        GetEffectiveBusLowpassHighFrequencyGain(request.bus));
+    ApplyVoiceMix(*voice);
     if (request.startSeconds > 0.0) voice->Seek(request.startSeconds);
     voice->Play();
-    return m_OneShots.Emplace(OneShot{ std::move(binding), true });
+    return m_OneShots.Emplace(std::move(binding));
 }
 
 bool VansAudioManager::StopOneShot(VansAudioOneShotHandle handle)
 {
-    OneShot* oneShot = m_OneShots.Resolve(handle);
-    if (!oneShot) return false;
-    if (oneShot->binding && oneShot->binding->GetVoice())
-        oneShot->binding->GetVoice()->Stop();
+    auto* binding = m_OneShots.Resolve(handle);
+    if (!binding) return false;
+    if (auto* voice = (*binding)->GetVoice())
+        voice->Stop();
     return m_OneShots.Release(handle);
 }
 
@@ -171,11 +167,13 @@ void VansAudioManager::TickAll(
         camVelY,
         camVelZ);
 
+    if (!m_MixFrameActive)
+        BeginMixFrame();
+
     std::vector<VansAudioOneShotHandle> completedOneShots;
-    m_OneShots.ForEach([&](VansAudioOneShotHandle handle, OneShot& oneShot)
+    m_OneShots.ForEach([&](VansAudioOneShotHandle handle, auto& binding)
     {
-        if (!oneShot.binding) { completedOneShots.push_back(handle); return; }
-        VansAudioVoice* voice = oneShot.binding->GetVoice();
+        VansAudioVoice* voice = binding->GetVoice();
         if (!voice)
         {
             completedOneShots.push_back(handle);
@@ -183,101 +181,179 @@ void VansAudioManager::TickAll(
         }
         voice->Tick();
         voice->UpdateDistanceGain(camPosX, camPosY, camPosZ);
-        const auto& bus = voice->GetBusName();
-        voice->SetBusGain(GetEffectiveBusGain(bus));
-        voice->SetBusLowpassHighFrequencyGain(
-            GetEffectiveBusLowpassHighFrequencyGain(bus));
-        oneShot.observedPlaying = oneShot.observedPlaying || voice->IsPlaying();
-        if (oneShot.observedPlaying && !voice->IsPlaying() && !voice->IsPaused())
+        ApplyVoiceMix(*voice);
+        if (!voice->IsPlaying() && !voice->IsPaused())
             completedOneShots.push_back(handle);
     });
     for (VansAudioOneShotHandle handle : completedOneShots) m_OneShots.Release(handle);
-
-    TickBusFades(static_cast<float>(deltaTime));
-    ApplyBusGains();
 
     for (auto& [name, node] : m_Nodes)
     {
         if (node)
         {
+            ApplyVoiceMix(*node);
             node->Tick();
         }
     }
+
+    AdvanceBusMix(static_cast<float>(deltaTime));
+    m_MixFrameActive = false;
 }
 
-AudioBusState& VansAudioManager::EnsureBus(const std::string& busName)
+AudioBusState& VansAudioManager::EditBus(const std::string& busName)
 {
-    const std::string normalized = NormalizeAudioBusName(busName);
-    return m_Buses.try_emplace(normalized).first->second;
+    auto [it, inserted] = m_Buses.try_emplace(NormalizeAudioBusName(busName));
+    if (inserted)
+        it->second.frameMix = m_DefaultFrameMix;
+    m_MixDirty = true;
+    return it->second.state;
 }
 
-const AudioBusState* VansAudioManager::FindBus(const std::string& busName) const
+const AudioBusState& VansAudioManager::ReadBus(const std::string& normalizedName) const
 {
-    const std::string normalized = NormalizeAudioBusName(busName);
-    const auto it = m_Buses.find(normalized);
-    return it == m_Buses.end() ? nullptr : &it->second;
+    static const AudioBusState neutral;
+    const auto it = m_Buses.find(normalizedName);
+    return it == m_Buses.end() ? neutral : it->second.state;
 }
 
 bool VansAudioManager::HasSoloedBus() const
 {
-    for (const auto& [name, bus] : m_Buses)
+    return std::any_of(m_Buses.begin(), m_Buses.end(), [](const auto& entry)
     {
-        if (bus.soloed)
-            return true;
+        return entry.second.state.soloed;
+    });
+}
+
+VansAudioManager::BusMix VansAudioManager::ResolveMix(
+    const AudioBusState& master, const AudioBusState& bus,
+    bool anySoloed, bool isMaster)
+{
+    return { ComputeAudioBusEffectiveGain(master, bus, anySoloed, isMaster),
+             ComputeAudioBusEffectiveLowpassGain(master, bus, isMaster) };
+}
+
+VansAudioManager::BusMix VansAudioManager::GetLiveMix(const std::string& normalizedName) const
+{
+    return ResolveMix(ReadBus("Master"), ReadBus(normalizedName),
+        HasSoloedBus(), normalizedName == "Master");
+}
+
+VansAudioManager::BusMix VansAudioManager::GetVoiceMix(const VansAudioVoice& voice) const
+{
+    const std::string& busName = voice.GetBusName();
+    if (!m_MixFrameActive)
+        return GetLiveMix(busName);
+    const auto it = m_Buses.find(busName);
+    return it == m_Buses.end() ? m_DefaultFrameMix : it->second.frameMix;
+}
+
+void VansAudioManager::BeginMixFrame()
+{
+    m_MixFrameActive = true;
+    m_VoiceLeaseFrameStats = {};
+    if (m_MixDirty)
+    {
+        const AudioBusState& master = ReadBus("Master");
+        const bool anySoloed = HasSoloedBus();
+        m_DefaultFrameMix = ResolveMix(master, AudioBusState{}, anySoloed, false);
+        for (auto& [name, bus] : m_Buses)
+            bus.frameMix = ResolveMix(master, bus.state, anySoloed, name == "Master");
+        m_MixDirty = false;
     }
-    return false;
-}
-
-void VansAudioManager::TickBusFades(float deltaTime)
-{
     for (auto& [name, bus] : m_Buses)
-        TickAudioBusFade(bus, deltaTime);
+        bus.selectedVoices = 0;
 }
 
-void VansAudioManager::ApplyBusGains()
+float VansAudioManager::GetFrameBusGain(const VansAudioVoice& voice) const
 {
-    AudioBusState& master = EnsureBus("Master");
-    const bool anySoloed = HasSoloedBus();
-    for (auto& [name, node] : m_Nodes)
+    return GetVoiceMix(voice).gain;
+}
+
+void VansAudioManager::ApplyVoiceMix(VansAudioVoice& voice) const
+{
+    const BusMix mix = GetVoiceMix(voice);
+    voice.SetBusGain(mix.gain);
+    voice.SetBusLowpassHighFrequencyGain(mix.lowpass);
+}
+
+void VansAudioManager::SubmitSelectedDuckingVoice(const VansAudioVoice& voice)
+{
+    const auto it = m_Buses.find(voice.GetBusName());
+    if (it != m_Buses.end())
+        ++it->second.selectedVoices;
+}
+
+void VansAudioManager::AdvanceBusMix(float deltaTime)
+{
+    for (DuckingRule& entry : m_DuckingRules)
     {
-        if (!node)
+        const AudioDuckingRule& rule = entry.rule;
+        entry.active = rule.enabled && m_Buses.at(rule.triggerBusName).selectedVoices > 0;
+        if (!rule.enabled)
             continue;
 
-        const std::string& busName = node->GetBusName();
-        AudioBusState& bus = m_Buses.try_emplace(busName).first->second;
-        bus.Normalize();
-        const bool busIsMaster = busName == "Master";
-        node->SetBusGain(ComputeAudioBusEffectiveGain(master, bus, anySoloed, busIsMaster));
-        node->SetBusLowpassHighFrequencyGain(
-            ComputeAudioBusEffectiveLowpassGain(master, bus, busIsMaster));
+        Bus& target = m_Buses.at(rule.targetBusName);
+        target.duckingRelease = std::max(target.duckingRelease, rule.releaseSeconds);
+        if (!entry.active)
+            continue;
+
+        if (!target.hasActiveDuckingRule || rule.targetGain < target.duckingTarget)
+        {
+            target.duckingTarget = rule.targetGain;
+            target.duckingAttack = rule.attackSeconds;
+            target.hasActiveDuckingRule = true;
+        }
+        else if (rule.targetGain == target.duckingTarget)
+        {
+            target.duckingAttack = std::min(target.duckingAttack, rule.attackSeconds);
+        }
+    }
+
+    for (auto& [name, bus] : m_Buses)
+    {
+        AudioBusState& state = bus.state;
+        const float gainBefore = state.gain;
+        const float duckingBefore = state.duckingGain;
+        if (bus.duckingTarget != state.duckingTargetGain)
+        {
+            StartAudioBusDuckingFade(state, bus.duckingTarget,
+                bus.hasActiveDuckingRule ? bus.duckingAttack : bus.duckingRelease);
+        }
+        bus.duckingTarget = 1.0f;
+        bus.duckingAttack = 0.0f;
+        bus.duckingRelease = 0.0f;
+        bus.hasActiveDuckingRule = false;
+        if (deltaTime > 0.0f && (IsAudioBusFading(state) || IsAudioBusDuckingFading(state)))
+            TickAudioBusFade(state, deltaTime);
+        m_MixDirty |= gainBefore != state.gain || duckingBefore != state.duckingGain;
     }
 }
 
 void VansAudioManager::SetBusGain(const std::string& busName, float gain)
 {
-    AudioBusState& bus = EnsureBus(busName);
+    AudioBusState& bus = EditBus(busName);
     SetAudioBusGainImmediate(bus, gain);
 }
 
 void VansAudioManager::SetBusLowpassHighFrequencyGain(const std::string& busName, float highFrequencyGain)
 {
-    AudioBusState& bus = EnsureBus(busName);
+    AudioBusState& bus = EditBus(busName);
     bus.lowpassHighFrequencyGain = std::clamp(highFrequencyGain, 0.0f, 1.0f);
 }
 
 void VansAudioManager::SetBusMuted(const std::string& busName, bool muted)
 {
-    EnsureBus(busName).muted = muted;
+    EditBus(busName).muted = muted;
 }
 
 void VansAudioManager::SetBusSoloed(const std::string& busName, bool soloed)
 {
-    EnsureBus(busName).soloed = soloed;
+    EditBus(busName).soloed = soloed;
 }
 
 void VansAudioManager::FadeBusGain(const std::string& busName, float targetGain, float fadeSeconds)
 {
-    AudioBusState& bus = EnsureBus(busName);
+    AudioBusState& bus = EditBus(busName);
     StartAudioBusGainFade(bus, targetGain, fadeSeconds);
 }
 
@@ -285,7 +361,7 @@ void VansAudioManager::ApplyBusSnapshot(const AudioBusSnapshot& snapshot)
 {
     for (const AudioBusSnapshotEntry& entry : snapshot.buses)
     {
-        AudioBusState& bus = EnsureBus(entry.busName);
+        AudioBusState& bus = EditBus(entry.busName);
         StartAudioBusGainFade(bus, entry.gain, snapshot.fadeSeconds);
         if (entry.overrideMuted)
             bus.muted = entry.muted;
@@ -309,7 +385,7 @@ void VansAudioManager::ApplyMixConfig(const VansAudioMixConfig& config)
 {
     for (const VansAudioMixBusConfig& busConfig : config.buses)
     {
-        AudioBusState& bus = EnsureBus(busConfig.busName);
+        AudioBusState& bus = EditBus(busConfig.busName);
         SetAudioBusGainImmediate(bus, busConfig.gain);
         bus.muted = busConfig.muted;
         bus.soloed = busConfig.soloed;
@@ -331,94 +407,33 @@ void VansAudioManager::AddDuckingRule(AudioDuckingRule rule)
     rule.Normalize();
     if (rule.triggerBusName == rule.targetBusName)
         return;
-    EnsureBus(rule.triggerBusName);
-    EnsureBus(rule.targetBusName);
-    m_DuckingRules.push_back(std::move(rule));
+    EditBus(rule.triggerBusName);
+    EditBus(rule.targetBusName);
+    m_DuckingRules.push_back({ std::move(rule), false });
 }
 
 void VansAudioManager::ClearDuckingRules()
 {
     m_DuckingRules.clear();
-    m_ActiveDuckingRuleKeys.clear();
-    m_ActiveBusVoiceCounts.clear();
     for (auto& [name, bus] : m_Buses)
-        StartAudioBusDuckingFade(bus, 1.0f, 0.0f);
-}
-
-void VansAudioManager::UpdateDucking(const std::vector<std::string>& activeBusNames)
-{
-    m_ActiveBusVoiceCounts.clear();
-    for (const std::string& busName : activeBusNames)
-        m_ActiveBusVoiceCounts[NormalizeAudioBusName(busName)] += 1;
-
-    struct TargetState
-    {
-        float targetGain = 1.0f;
-        float fadeSeconds = 0.0f;
-        bool hasActiveRule = false;
-    };
-
-    std::unordered_map<std::string, TargetState> desiredTargets;
-    std::unordered_set<std::string> activeRuleKeys;
-
-    for (std::size_t ruleIndex = 0; ruleIndex < m_DuckingRules.size(); ++ruleIndex)
-    {
-        AudioDuckingRule rule = m_DuckingRules[ruleIndex];
-        rule.Normalize();
-        if (!rule.enabled)
-            continue;
-
-        TargetState& target = desiredTargets[rule.targetBusName];
-        target.fadeSeconds = std::max(target.fadeSeconds, rule.releaseSeconds);
-
-        if (m_ActiveBusVoiceCounts[rule.triggerBusName] <= 0)
-            continue;
-
-        const std::string ruleKey = std::to_string(ruleIndex) + ":" + rule.triggerBusName + ">" + rule.targetBusName;
-        activeRuleKeys.insert(ruleKey);
-        if (!target.hasActiveRule || rule.targetGain < target.targetGain)
-        {
-            target.targetGain = rule.targetGain;
-            target.fadeSeconds = rule.attackSeconds;
-            target.hasActiveRule = true;
-        }
-        else if (rule.targetGain == target.targetGain)
-        {
-            target.fadeSeconds = std::min(target.fadeSeconds, rule.attackSeconds);
-        }
-    }
-
-    for (auto& [targetBusName, target] : desiredTargets)
-    {
-        AudioBusState& bus = EnsureBus(targetBusName);
-        StartAudioBusDuckingFade(bus, target.targetGain, target.fadeSeconds);
-    }
-    m_ActiveDuckingRuleKeys = std::move(activeRuleKeys);
+        SetAudioBusDuckingGainImmediate(bus.state, 1.0f);
+    m_MixDirty = true;
 }
 
 AudioBusState VansAudioManager::GetBusState(const std::string& busName) const
 {
-    if (const AudioBusState* bus = FindBus(busName))
-        return *bus;
-    return AudioBusState{};
+    return ReadBus(NormalizeAudioBusName(busName));
 }
 
 float VansAudioManager::GetEffectiveBusGain(const std::string& busName) const
 {
-    const std::string normalized = NormalizeAudioBusName(busName);
-    const AudioBusState master = GetBusState("Master");
-    const AudioBusState bus = GetBusState(normalized);
-    return ComputeAudioBusEffectiveGain(master, bus, HasSoloedBus(), normalized == "Master");
+    return GetLiveMix(NormalizeAudioBusName(busName)).gain;
 }
 
 float VansAudioManager::GetEffectiveBusLowpassHighFrequencyGain(
     const std::string& busName) const
 {
-    const std::string normalized = NormalizeAudioBusName(busName);
-    return ComputeAudioBusEffectiveLowpassGain(
-        GetBusState("Master"),
-        GetBusState(normalized),
-        normalized == "Master");
+    return GetLiveMix(NormalizeAudioBusName(busName)).lowpass;
 }
 
 std::vector<AudioBusDebugEntry> VansAudioManager::GetBusDebugSnapshot() const
@@ -426,22 +441,22 @@ std::vector<AudioBusDebugEntry> VansAudioManager::GetBusDebugSnapshot() const
     std::vector<AudioBusDebugEntry> snapshot;
     snapshot.reserve(m_Buses.size());
 
-    const AudioBusState master = GetBusState("Master");
+    const AudioBusState& master = ReadBus("Master");
     const bool anySoloed = HasSoloedBus();
     for (const auto& [name, bus] : m_Buses)
     {
         snapshot.push_back(AudioBusDebugEntry{
             name,
-            bus,
-            ComputeAudioBusEffectiveGain(master, bus, anySoloed, name == "Master"),
-            m_ActiveBusVoiceCounts.count(name) != 0 ? m_ActiveBusVoiceCounts.at(name) : 0 });
+            bus.state,
+            ComputeAudioBusEffectiveGain(master, bus.state, anySoloed, name == "Master"),
+            bus.selectedVoices });
     }
 
     std::sort(snapshot.begin(), snapshot.end(),
         [](const AudioBusDebugEntry& lhs, const AudioBusDebugEntry& rhs)
         {
-            if (lhs.name == "Master") return true;
-            if (rhs.name == "Master") return false;
+            if (lhs.name == "Master" || rhs.name == "Master")
+                return lhs.name == "Master" && rhs.name != "Master";
             return lhs.name < rhs.name;
         });
     return snapshot;
@@ -451,22 +466,9 @@ std::vector<AudioDuckingRuleDebugEntry> VansAudioManager::GetDuckingRuleDebugSna
 {
     std::vector<AudioDuckingRuleDebugEntry> snapshot;
     snapshot.reserve(m_DuckingRules.size());
-    for (std::size_t ruleIndex = 0; ruleIndex < m_DuckingRules.size(); ++ruleIndex)
-    {
-        AudioDuckingRule rule = m_DuckingRules[ruleIndex];
-        rule.Normalize();
-        const std::string ruleKey =
-            std::to_string(ruleIndex) + ":" + rule.triggerBusName + ">" + rule.targetBusName;
-        snapshot.push_back(AudioDuckingRuleDebugEntry{
-            rule,
-            m_ActiveDuckingRuleKeys.count(ruleKey) != 0 });
-    }
+    for (const DuckingRule& entry : m_DuckingRules)
+        snapshot.push_back({ entry.rule, entry.active });
     return snapshot;
-}
-
-void VansAudioManager::BeginVoiceLeaseFrame()
-{
-    m_VoiceLeaseFrameStats = {};
 }
 
 void VansAudioManager::RecordVoiceLeaseTransition(
@@ -499,6 +501,7 @@ void VansAudioManager::PlayAutoPlay()
 
         if (node->IsAutoPlay())
         {
+            ApplyVoiceMix(*node);
             node->Play();
             VANS_LOG("[VansAudioManager] AutoPlay: " << name);
         }
@@ -508,10 +511,10 @@ void VansAudioManager::PlayAutoPlay()
 void VansAudioManager::StopAll()
 {
 	std::vector<VansAudioOneShotHandle> oneShots;
-	m_OneShots.ForEach([&](VansAudioOneShotHandle handle, OneShot& oneShot)
+	m_OneShots.ForEach([&](VansAudioOneShotHandle handle, auto& binding)
 	{
-		if (oneShot.binding && oneShot.binding->GetVoice())
-			oneShot.binding->GetVoice()->Stop();
+		if (auto* voice = binding->GetVoice())
+			voice->Stop();
 		oneShots.push_back(handle);
 	});
 	for (VansAudioOneShotHandle handle : oneShots) m_OneShots.Release(handle);
@@ -522,6 +525,16 @@ void VansAudioManager::StopAll()
             node->Stop();
         }
     }
+    for (DuckingRule& entry : m_DuckingRules)
+        entry.active = false;
+    for (auto& [name, bus] : m_Buses)
+    {
+        bus.selectedVoices = 0;
+        SetAudioBusDuckingGainImmediate(bus.state, 1.0f);
+    }
+    m_VoiceLeaseFrameStats = {};
+    m_MixDirty = true;
+    m_MixFrameActive = false;
 }
 
 void VansAudioManager::Clear()
@@ -538,8 +551,9 @@ void VansAudioManager::Clear()
     m_Buses.clear();
     m_NamedSnapshots.clear();
     m_DuckingRules.clear();
-    m_ActiveDuckingRuleKeys.clear();
-    m_ActiveBusVoiceCounts.clear();
+    m_VoiceLeaseFrameStats = {};
+    m_MixDirty = true;
+    m_MixFrameActive = false;
     m_SuppressedResourceAutoPlay.clear();
 }
 

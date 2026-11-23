@@ -81,6 +81,9 @@ struct ObjectReferenceAssignment
 
 constexpr const char* VansObjectReferenceDragPayloadType = "VANS_OBJECT_REF";
 
+EditorObjectHandle MakeSceneAnimationAnchorHandle(
+    SceneSubObjectKind kind, const std::string& entityGuid, const std::string& componentGuid,
+    const std::string& anchorGuid, const std::string& name);
 EditorAPI::AssetType EditorAssetTypeFromString(const std::string& value);
 DocumentPropertyPath MakeDocumentPropertyPath(DocumentPropertySpace space, std::string documentPropertyPointer);
 DocumentPropertyPath MakeInspectorDocumentPropertyPath(std::string inspectorPropertyPointer);

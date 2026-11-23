@@ -1,6 +1,9 @@
+﻿#include "../VansEditorShellCommandController.h"
 #include "../VansEditorTheme.h"
 #include "../VansEditorWidgets.h"
+#include "../VansEditorConfiguration.h"
 #include "VansAnimGraphEditorWindow.h"
+#include "VansAnimationClipEventsPanel.h"
 #include "../../EngineAPILayer/Public/IAnimationEditorAPI.h"
 #include "../../EngineAPILayer/Public/IAssetEditorAPI.h"
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
@@ -76,6 +79,16 @@ using namespace VansGraphics;
 namespace ne = ax::NodeEditor;
 namespace
 {
+	class ScopedNodeEditorContext final
+	{
+	public:
+		explicit ScopedNodeEditorContext(ne::EditorContext* context) : m_Previous(ne::GetCurrentEditor())
+		{ ne::SetCurrentEditor(context); }
+		~ScopedNodeEditorContext() { ne::SetCurrentEditor(m_Previous); }
+	private:
+		ne::EditorContext* m_Previous;
+	};
+
 	struct DecodedAnimGraphPin
 	{
 		int nodeId = -1;
@@ -101,7 +114,7 @@ namespace
 	{
 		char buffer[256]{};
 		strncpy(buffer, value.c_str(), sizeof(buffer) - 1);
-		if (!ImGui::InputText(label, buffer, sizeof(buffer)))
+		if (!VansEditorWidgets::PropertyRow(label, [&] { return ImGui::InputText(label, buffer, sizeof(buffer)); }))
 			return false;
 		value = buffer;
 		return true;
@@ -161,6 +174,7 @@ void VansAnimGraphEditorWindow::Open(const std::string& animatorFilePath)
 	}
 	m_AssetData.reset();
 	m_TargetGraph = nullptr;
+	m_NodeCanvasPositions.clear();
 	m_ActiveGraphId.clear();
 	m_NeedsDecode = true;
 	m_EditState->name.clear();
@@ -191,9 +205,8 @@ void VansAnimGraphEditorWindow::Close()
 {
 	if (m_NodeEditorCtx)
 	{
-		ne::SetCurrentEditor(m_NodeEditorCtx);
+		ScopedNodeEditorContext context(m_NodeEditorCtx);
 		ReadNodePositions();
-		ne::SetCurrentEditor(nullptr);
 	}
 	if (m_EditState->isDirty || (m_Document && m_Document->IsDirty()))
 	{
@@ -206,6 +219,9 @@ void VansAnimGraphEditorWindow::Close()
 
 void VansAnimGraphEditorWindow::CloseImmediately()
 {
+	m_InspectorRequest = InspectorSection::None;
+	m_DocumentFocus = DocumentSection::None;
+	m_NodeCanvasPositions.clear();
 	if (m_NodeEditorCtx)
 	{
 		ne::DestroyEditor(m_NodeEditorCtx);
@@ -246,10 +262,10 @@ void VansAnimGraphEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		CloseImmediately();
 		return;
 	}
-	ImGui::SetNextWindowSize(ImVec2(1200, 700), ImGuiCond_FirstUseEver);
+	VansEditorWidgets::PrepareDocumentWindow();
 	char title[256];
 	const bool documentDirty = m_Document && m_Document->IsDirty();
-	snprintf(title, sizeof(title), "Animation Graph Editor - %s%s###AnimGraphEditor",
+	snprintf(title, sizeof(title), u8"动画图 - %s%s###AnimGraphEditor",
 	         m_EditState->name.c_str(),
 	         (m_EditState->isDirty || documentDirty) ? " *" : "");
 	const bool windowVisible = ImGui::Begin(title, &m_IsOpen, ImGuiWindowFlags_MenuBar);
@@ -263,11 +279,6 @@ void VansAnimGraphEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			return;
 		}
 	}
-	if (!windowVisible)
-	{
-		ImGui::End();
-		return;
-	}
 	if (!m_EditState->isDirty
 		&& m_DocumentStateId != m_Document->sourceDocument.CurrentStateId())
 		ReloadWorkingCopyFromDocument();
@@ -276,18 +287,22 @@ void VansAnimGraphEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 	if (m_CloseRequested)
 		ImGui::OpenPopup("UnsavedChanges");
 	bool closeAfterPopup = false;
+	VansEditorWidgets::PrepareCompactPopup(true);
 	if (ImGui::BeginPopupModal("UnsavedChanges", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 	{
-		ImGui::Text("You have unsaved changes. Save before closing?");
-		if (ImGui::Button("Save") && Save(editorAPI))
+		VansEditorWidgets::PanelHeader(u8"未保存的修改", VansEditorIcon::Document);
+		ImGui::TextWrapped(u8"当前动画图有未保存的修改。是否保存后关闭？");
+		ImGui::Separator();
+		if (VansEditorWidgets::HistoryButton("Save", u8"保存并关闭") && Save(editorAPI))
 		{
 			ImGui::CloseCurrentPopup();
 			closeAfterPopup = true;
 		}
-		ImGui::SameLine();
-		if (ImGui::Button("Discard"))
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"放弃并关闭").x + ImGui::GetStyle().FramePadding.x * 2);
+		if (VansEditorWidgets::HistoryButton("Discard", u8"放弃并关闭"))
 		{
-			if (!m_Document || Vans::VansAssetDocumentEditService::RevertToSaved(m_Document->sourceDocument))
+			if (!m_Document || HasDocumentConflict() ||
+				Vans::VansAssetDocumentEditService::RevertToSaved(m_Document->sourceDocument))
 			{
 				ImGui::CloseCurrentPopup();
 				closeAfterPopup = true;
@@ -295,8 +310,9 @@ void VansAnimGraphEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			else
 				m_LastError = "Unable to discard Animator document edits";
 		}
-		ImGui::SameLine();
-		if (ImGui::Button("Cancel")) { m_CloseRequested = false; ImGui::CloseCurrentPopup(); }
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"取消").x + ImGui::GetStyle().FramePadding.x * 2);
+		if (VansEditorWidgets::HistoryButton("Cancel", u8"取消")) { m_CloseRequested = false; ImGui::CloseCurrentPopup(); }
+		if (!m_LastError.empty()) ImGui::TextWrapped("%s", m_LastError.c_str());
 		ImGui::EndPopup();
 	}
 	if (closeAfterPopup)
@@ -305,36 +321,66 @@ void VansAnimGraphEditorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		ImGui::End();
 		return;
 	}
+	if (!windowVisible)
+	{
+		ImGui::End();
+		return;
+	}
 	DrawMenuBar(editorAPI);
+	if (!m_IsOpen)
+	{
+		ImGui::End();
+		return;
+	}
+	const bool conflict = HasDocumentConflict();
+	if (conflict)
+	{
+		ImGui::TextWrapped("The shared Animator changed. This draft has been kept.");
+		if (ImGui::Button("Discard Draft and Reload")) ReloadWorkingCopyFromDocument();
+	}
+	ImGui::BeginDisabled(conflict);
 	DrawNavigationBar();
-	float leftPanelWidth = 220.0f;
+	const float workspaceWidth = ImGui::GetContentRegionAvail().x;
+	const float leftPanelWidth = workspaceWidth * VansEditorTheme::Metrics().graphLayout.leftRatio;
+	const float propertiesWidth = workspaceWidth * VansEditorTheme::Metrics().graphLayout.rightRatio;
+	const float canvasWidth = std::max(1.0f, workspaceWidth-leftPanelWidth-propertiesWidth-ImGui::GetStyle().ItemSpacing.x*2.0f);
 	ImGui::BeginChild("LeftPanel", ImVec2(leftPanelWidth, -ImGui::GetFrameHeightWithSpacing()),
 	                   ImGuiChildFlags_None);
+	const VansEditorWidgets::VansPanelIdentity propertiesIdentity;
 	DrawLeftPanel();
 	ImGui::EndChild();
 	ImGui::SameLine();
 	// Animation Graph Editor只负责Animator资产的图编辑。场景动画预览由
 	// Animation/Scene Animation Preview独立窗口持有，避免编辑文档与场景
 	// 临时状态共享生命周期。
-	ImGui::BeginChild("AnimationWorkspace", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()));
+	ImGui::BeginChild("AnimationWorkspace", ImVec2(canvasWidth, -ImGui::GetFrameHeightWithSpacing()));
 	ImGui::BeginChild("GraphCanvas", ImVec2(0, 0));
 	DrawGraphCanvas();
 	ImGui::EndChild();
 	ImGui::EndChild();
-	DrawStatusBar();
-	if (m_EditState->isDirty && !ImGui::IsAnyItemActive())
-		CommitWorkingCopyToDocument();
-	if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows))
+	ImGui::SameLine();
+	ImGui::BeginChild("NodeProperties", ImVec2(0, -ImGui::GetFrameHeightWithSpacing()), true);
+	// 重排节点属性但保留原 LeftPanel 的控件 ID 和折叠 storage。
 	{
-		if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S))
-			Save(editorAPI);
-		if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z))
-			Undo();
-		if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y))
-			Redo();
-		if (IsRootGraphView() && ImGui::IsKeyPressed(ImGuiKey_F))
-			ne::NavigateToContent();
+		VansEditorWidgets::VansPanelIdentityScope identity(propertiesIdentity);
+		DrawInspectorPanel();
 	}
+	ImGui::EndChild();
+	ImGui::EndDisabled();
+	DrawStatusBar();
+	if (m_EditState->isDirty && !HasDocumentConflict() && !ImGui::IsAnyItemActive())
+		CommitWorkingCopyToDocument();
+	if (static_cast<Vans::EditorAPI::IPlayModeEditorAPI&>(editorAPI).GetPlayState() ==
+		Vans::EditorAPI::EnginePlayState::Edit)
+	{
+		const auto commands = VansEditorShellCommandController::PollAuthoringShortcuts(ImGuiInputFlags_RouteFocused);
+		if (commands.save) Save(editorAPI);
+		else if (commands.undo) Undo();
+		else if (commands.redo) Redo();
+	}
+	if (ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) &&
+		IsRootGraphView() && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F))
+		FitGraphView(false);
 	ImGui::End();
 }
 // ============================================================================
@@ -347,41 +393,276 @@ void VansAnimGraphEditorWindow::DrawGraphCanvas()
 		DrawSubgraphPreviewCanvas();
 		return;
 	}
-	ne::SetCurrentEditor(m_NodeEditorCtx);
+	ScopedNodeEditorContext context(m_NodeEditorCtx);
 	// 专业画布的边界有业务意义；几何仍消费公共主题，不沿用库内默认圆角。
 	auto& nodeStyle = ne::GetStyle();
+	const float scale = VansEditorTheme::ContentScale();
+	const float padding = ImGui::GetStyle().FramePadding.x;
+	nodeStyle.NodePadding = ImVec4(padding, padding, padding, padding);
+	nodeStyle.NodeBorderWidth = scale;
+	nodeStyle.HoveredNodeBorderWidth = scale;
+	nodeStyle.SelectedNodeBorderWidth = 2.0f * scale;
+	nodeStyle.LinkStrength = 80.0f * scale;
 	nodeStyle.NodeRounding = ImGui::GetStyle().FrameRounding;
 	nodeStyle.GroupRounding = ImGui::GetStyle().FrameRounding;
 	nodeStyle.PinRounding = ImGui::GetStyle().FrameRounding;
+	nodeStyle.Colors[ne::StyleColor_Bg] = VansEditorTheme::Color(VansEditorColor::Surface3);
+	nodeStyle.Colors[ne::StyleColor_Grid] = VansEditorTheme::Color(VansEditorColor::Surface1);
+	nodeStyle.Colors[ne::StyleColor_NodeBg] = VansEditorTheme::Color(VansEditorColor::Surface1);
+	nodeStyle.Colors[ne::StyleColor_NodeBorder] = VansEditorTheme::Color(VansEditorColor::ControlBorder);
+	nodeStyle.Colors[ne::StyleColor_HovNodeBorder] = VansEditorTheme::Color(VansEditorColor::Secondary);
+	nodeStyle.Colors[ne::StyleColor_SelNodeBorder] = VansEditorTheme::Color(VansEditorColor::Warning);
+	nodeStyle.Colors[ne::StyleColor_HovLinkBorder] = VansEditorTheme::Color(VansEditorColor::Secondary);
+	nodeStyle.Colors[ne::StyleColor_SelLinkBorder] = VansEditorTheme::Color(VansEditorColor::Warning);
+	nodeStyle.Colors[ne::StyleColor_GroupBg] = VansEditorTheme::Color(VansEditorColor::Surface1);
+	nodeStyle.Colors[ne::StyleColor_GroupBorder] = VansEditorTheme::Color(VansEditorColor::ControlBorder);
 	ne::Begin("AnimGraphCanvas");
-	if (m_EditState->needsInitialLayout)
+	const bool fitInitialLayout = m_EditState->needsInitialLayout;
+	if (fitInitialLayout)
 	{
 		ApplyNodePositions();
 		m_EditState->needsInitialLayout = false;
-		ne::NavigateToContent(0.0f);
+	}
+	else if (std::fabs(m_NodeLayoutScale - scale) > 0.001f)
+	{
+		// 作者坐标是逻辑单位；DPI 改变只重投影，先按旧比例读取已有拖动。
+		ReadNodePositions();
+		ApplyNodePositions();
 	}
 	DrawGraphEditorCanvas();
 	ne::End();
-	ne::SetCurrentEditor(nullptr);
+	// End 已完成本帧拖动；在普通作者事务提交前回读，保证撤销与保存可见。
+	ReadNodePositions();
+	// 此时所有节点已有实际边界；提前取景只看到位置，可能裁掉最右侧节点。
+	if (fitInitialLayout) ne::NavigateToContent(0.0f);
+	// 节点库在 End 中处理本帧选择；Begin 会更新上一帧快照，提前读取会漏掉单击。
+	SyncSelection();
 }
 // ============================================================================
 //  宸︿晶闈㈡澘
 // ============================================================================
 void VansAnimGraphEditorWindow::DrawLeftPanel()
 {
-	ImGui::Text("Animator");
-	VansEditorWidgets::TaskSpacing();
+	VansEditorWidgets::PanelHeader(u8"图表 / Animator", VansEditorIcon::Node);
+	// TabBar 本身也压入 ID；各页继续沿用重排前 LeftPanel 的字段身份。
+	const VansEditorWidgets::VansPanelIdentity originalIdentity;
+	if (ImGui::BeginTabBar("##animator-sections"))
+	{
+		if (ImGui::BeginTabItem(u8"图表###structure", nullptr, ImGuiTabItemFlags_NoPushId))
+		{
+			VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+			VansEditorWidgets::VansScrollableBody body("##animator-structure", 0);
+			DrawAnimatorOutline();
+			body.Close();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(u8"参数###parameters", nullptr, ImGuiTabItemFlags_NoPushId))
+		{
+			VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+			VansEditorWidgets::VansScrollableBody body("##animator-parameters", 0);
+			DrawParametersPanel();
+			body.Close();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(u8"动画资源###clips", nullptr, ImGuiTabItemFlags_NoPushId))
+		{
+			VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+			VansEditorWidgets::VansScrollableBody body("##animator-clips", 0);
+			DrawClipsPanel();
+			body.Close();
+			ImGui::EndTabItem();
+		}
+		ImGui::EndTabBar();
+	}
+}
+void VansAnimGraphEditorWindow::ActivateGraph(const std::string& graphId)
+{
+	if (m_NodeEditorCtx)
+	{
+		ScopedNodeEditorContext context(m_NodeEditorCtx);
+		ReadNodePositions();
+		// 图切换已经清空工作副本选择；节点库也需同步，才能再次单击同一节点。
+		ne::ClearSelection();
+	}
+	m_ActiveGraphId = graphId;
+	m_TargetGraph = m_AssetData->FindGraph(graphId);
+	m_EditState->selectedNodeId = -1;
+	m_EditState->selectedLinkId = -1;
+	m_EditState->needsInitialLayout = true;
+	m_NavigationStack.clear();
+}
+void VansAnimGraphEditorWindow::DrawAnimatorOutline()
+{
+	if (!m_AssetData) return;
+	auto findBinding = [&](VansAnimationGraphSetDefinition& graphSet,
+		const std::string& layerId) -> VansAnimationGraphBindingDefinition*
+	{
+		for (auto& binding : graphSet.bindings)
+			if (binding.layerId == layerId) return &binding;
+		return nullptr;
+	};
+	if (m_EditState->selectedGraphSetId.empty())
+		m_EditState->selectedGraphSetId = m_AssetData->defaultGraphSetId;
+	auto selectedGraphSet = [&]()
+	{
+		return std::find_if(m_AssetData->graphSets.begin(), m_AssetData->graphSets.end(),
+			[&](const VansAnimationGraphSetDefinition& graphSet)
+			{ return graphSet.id == m_EditState->selectedGraphSetId; });
+	};
+	if (selectedGraphSet() == m_AssetData->graphSets.end() && !m_AssetData->graphSets.empty())
+		m_EditState->selectedGraphSetId = m_AssetData->graphSets.front().id;
+
+	VansEditorWidgets::ObjectHeading(m_EditState->name.c_str(), u8"选择图表、Layer 或 Slot 查看配置");
+	if (VansEditorWidgets::SectionHeader(u8"图表集 / Graph Sets", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		for (std::size_t index = 0; index < m_AssetData->graphSets.size(); ++index)
+		{
+			auto& graphSet = m_AssetData->graphSets[index];
+			ImGui::PushID(static_cast<int>(index) + 3000);
+			const std::string label = (graphSet.id == m_AssetData->defaultGraphSetId ? "[Default] " : "")
+				+ graphSet.name;
+			if (VansEditorWidgets::IconSelectable(label.c_str(), label.c_str(), VansEditorIcon::Folder, graphSet.id == m_EditState->selectedGraphSetId))
+			{
+				m_EditState->selectedGraphSetId = graphSet.id;
+				m_DocumentFocus = DocumentSection::GraphSet;
+				m_InspectorRequest = InspectorSection::Document;
+				if (auto* binding = findBinding(graphSet, m_EditState->selectedLayerId);
+					binding && binding->enabled) ActivateGraph(binding->graphId);
+			}
+			ImGui::PopID();
+		}
+	}
+	if (VansEditorWidgets::SectionHeader(u8"图层 / Layers", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		for (std::size_t index = 0; index < m_AssetData->layers.size(); ++index)
+		{
+			VansAnimationLayerDefinition& layer = m_AssetData->layers[index];
+			ImGui::PushID(static_cast<int>(index) + 4000);
+			const bool selected = layer.id == m_EditState->selectedLayerId;
+			const std::string label = (layer.kind == VansAnimationLayerKind::Base ? "[Base] " : "[Overlay] ") + layer.name;
+			if (VansEditorWidgets::IconSelectable(label.c_str(), label.c_str(), VansEditorIcon::Node, selected))
+			{
+				m_EditState->selectedLayerId = layer.id;
+				m_DocumentFocus = DocumentSection::Layer;
+				m_InspectorRequest = InspectorSection::Document;
+				if (auto graphSet = selectedGraphSet(); graphSet != m_AssetData->graphSets.end())
+					if (auto* binding = findBinding(*graphSet, layer.id); binding && binding->enabled)
+						ActivateGraph(binding->graphId);
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Mask: %s", layer.maskPathHint.c_str());
+			ImGui::PopID();
+		}
+
+	}
+	if (VansEditorWidgets::SectionHeader(u8"插槽 / Slots", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		for (std::size_t index = 0; index < m_AssetData->slots.size(); ++index)
+		{
+			VansAnimationSlotDefinition& slot = m_AssetData->slots[index];
+			ImGui::PushID(static_cast<int>(index) + 6000);
+			if (VansEditorWidgets::IconSelectable(slot.name.c_str(), slot.name.c_str(), VansEditorIcon::Socket, slot.id == m_EditState->selectedSlotId))
+			{
+				m_EditState->selectedSlotId = slot.id;
+				m_DocumentFocus = DocumentSection::Slot;
+				m_InspectorRequest = InspectorSection::Document;
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("ID: %s\nLayer: %s", slot.id.c_str(), slot.layerId.c_str());
+			ImGui::PopID();
+		}
+
+	}
+	if (VansEditorWidgets::SectionHeader(u8"合成 / Composition", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		AnimatorGraphAsset* targetPostProcess = nullptr;
+		for (AnimatorGraphAsset& graph : m_AssetData->graphs)
+		{
+			if (graph.role == AnimatorGraphAsset::Role::TargetPostProcess)
+			{
+				targetPostProcess = &graph;
+				break;
+			}
+		}
+		if (targetPostProcess)
+		{
+			const bool selected = targetPostProcess->id == m_ActiveGraphId;
+			if (VansEditorWidgets::IconSelectable(("[Target Post Process] " + targetPostProcess->name).c_str(), targetPostProcess->name.c_str(), VansEditorIcon::Node, selected))
+			{
+				m_EditState->selectedLayerId.clear();
+				m_DocumentFocus = DocumentSection::Composition;
+				m_InspectorRequest = InspectorSection::Document;
+				ActivateGraph(targetPostProcess->id);
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Runs after Layer composition and after Retarget on the target skeleton");
+		}
+		AnimatorGraphAsset* finalComposition = nullptr;
+		for (AnimatorGraphAsset& graph : m_AssetData->graphs)
+		{
+			if (graph.role == AnimatorGraphAsset::Role::FinalComposition)
+			{
+				finalComposition = &graph;
+				break;
+			}
+		}
+		if (finalComposition)
+		{
+			const bool selected = finalComposition->id == m_ActiveGraphId;
+			if (VansEditorWidgets::IconSelectable(("[Final Composition] " + finalComposition->name).c_str(), finalComposition->name.c_str(), VansEditorIcon::Node, selected))
+			{
+				m_EditState->selectedLayerId.clear();
+				m_DocumentFocus = DocumentSection::Composition;
+				m_InspectorRequest = InspectorSection::Document;
+				ActivateGraph(finalComposition->id);
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Blends the composed target pose with authored playback branches");
+		}
+	}
+}
+void VansAnimGraphEditorWindow::DrawInspectorPanel()
+{
+	VansEditorWidgets::PanelHeader(u8"属性 / Properties", VansEditorIcon::Settings);
+	const VansEditorWidgets::VansPanelIdentity originalIdentity;
+	if (ImGui::BeginTabBar("##animator-inspector"))
+	{
+		const auto requested = m_InspectorRequest;
+		if (ImGui::BeginTabItem(u8"节点###node-properties", nullptr, ImGuiTabItemFlags_NoPushId |
+			(requested == InspectorSection::Node ? ImGuiTabItemFlags_SetSelected : 0)))
+		{
+			VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+			VansEditorWidgets::VansScrollableBody body("##animator-node-properties", 0);
+			DrawPropertiesPanel();
+			body.Close();
+			ImGui::EndTabItem();
+		}
+		if (ImGui::BeginTabItem(u8"文档###document-properties", nullptr, ImGuiTabItemFlags_NoPushId |
+			(requested == InspectorSection::Document ? ImGuiTabItemFlags_SetSelected : 0)))
+		{
+			VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+			VansEditorWidgets::VansScrollableBody body("##animator-document-properties", 0);
+			DrawAnimatorStructure();
+			body.Close();
+			ImGui::EndTabItem();
+		}
+		m_InspectorRequest = InspectorSection::None;
+		ImGui::EndTabBar();
+	}
+}
+void VansAnimGraphEditorWindow::DrawAnimatorStructure()
+{
+	if (!m_AssetData) return;
 	if (EditStringProperty("Name", m_EditState->name))
 		m_EditState->isDirty = true;
 	if(m_AssetData && ImGui::Checkbox("Restore Import Root Pose",&m_AssetData->normalizeRootPose))
 		m_EditState->isDirty=true;
 	if(m_AssetData && ImGui::Checkbox("External Pose Target Allows Graph Sets",&m_AssetData->externalPoseTargetAllowsGraphSets))m_EditState->isDirty=true;
-	if(m_AssetData && ImGui::BeginCombo("External Pose Overlay Graph Set",m_AssetData->externalPoseLayerGraphSetId.empty()?"None":m_AssetData->externalPoseLayerGraphSetId.c_str()))
+	if (auto combo = VansEditorWidgets::VansPropertyCombo("External Pose Overlay Graph Set",m_AssetData->externalPoseLayerGraphSetId.empty()?"None":m_AssetData->externalPoseLayerGraphSetId.c_str()))
 	{
 		if(ImGui::Selectable("None",m_AssetData->externalPoseLayerGraphSetId.empty())){m_AssetData->externalPoseLayerGraphSetId.clear();m_EditState->isDirty=true;}
 		for(const auto& set:m_AssetData->graphSets)if(ImGui::Selectable(set.name.c_str(),m_AssetData->externalPoseLayerGraphSetId==set.id))
 		{m_AssetData->externalPoseLayerGraphSetId=set.id;m_EditState->isDirty=true;}
-		ImGui::EndCombo();
 	}
 	if(m_AssetData && ImGui::Checkbox("Compose After Procedural Solve",&m_AssetData->finalCompositionAfterProcedural))
 		m_EditState->isDirty=true;
@@ -391,100 +672,97 @@ void VansAnimGraphEditorWindow::DrawLeftPanel()
 	DrawLayersPanel();
 	ImGui::Spacing();
 	DrawSlotsPanel();
-	ImGui::Spacing();
-	DrawParametersPanel();
-	ImGui::Spacing();
-	ImGui::Spacing();
-	DrawClipsPanel();
-	ImGui::Spacing();
-	ImGui::Spacing();
-	DrawPropertiesPanel();
 }
 void VansAnimGraphEditorWindow::DrawParametersPanel()
 {
-	ImGui::Text("Parameters");
-	VansEditorWidgets::TaskSpacing();
-	for (int i = 0; i < (int)m_EditState->parameters.size(); ++i)
+	VansEditorWidgets::PanelHeader(u8"参数 / Parameters", VansEditorIcon::Settings);
+	const bool compact = ImGui::GetContentRegionAvail().x < ImGui::GetFontSize() * 15.0f;
+	const VansEditorWidgets::VansPanelIdentity originalIdentity;
+	if (ImGui::BeginTable("##animator-parameter-table", compact ? 2 : 4,
+		ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
 	{
-		auto& param = m_EditState->parameters[i];
-		ImGui::PushID(i);
-		const char* typeNames[] = { "float", "bool", "int", "trigger", "vector3", "quaternion" };
-		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "[%s]",
-		                   typeNames[(int)param.type]);
-		ImGui::SameLine();
-		char nameBuf[128];
-		strncpy(nameBuf, param.name.c_str(), sizeof(nameBuf));
-		nameBuf[sizeof(nameBuf) - 1] = '\0';
-		ImGui::SetNextItemWidth(100.0f);
-		if (ImGui::InputText("##name", nameBuf, sizeof(nameBuf)))
+		ImGui::TableSetupColumn(u8"名称", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+		if (!compact)
 		{
-			param.name = nameBuf;
-			m_EditState->isDirty = true;
+			ImGui::TableSetupColumn(u8"类型", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 3.6f);
+			ImGui::TableSetupColumn(u8"默认值", ImGuiTableColumnFlags_WidthStretch, 1.3f);
 		}
-		// ============================================================================
-		// ============================================================================
-		// ?????
-		switch (param.type)
+		ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFrameHeight());
+		ImGui::TableHeadersRow();
 		{
-		case AnimatorParamType::Float:
-			ImGui::SetNextItemWidth(60.0f);
-			if (ImGui::DragFloat("##val", &param.floatVal, 0.01f))
-				m_EditState->isDirty = true;
-			break;
-		case AnimatorParamType::Bool:
-			if (ImGui::Checkbox("##val", &param.boolVal))
-				m_EditState->isDirty = true;
-			break;
-		case AnimatorParamType::Int:
-			ImGui::SetNextItemWidth(60.0f);
-			if (ImGui::InputInt("##val", &param.intVal))
-				m_EditState->isDirty = true;
-			break;
-		case AnimatorParamType::Trigger:
-			ImGui::TextDisabled("(auto-reset)");
-			break;
-		case AnimatorParamType::Vector3:
-			ImGui::SetNextItemWidth(150.0f);
-			if (ImGui::DragFloat3("##val", &param.vec3Val.x, 0.01f))
-				m_EditState->isDirty = true;
-			break;
-		case AnimatorParamType::Quaternion:
-		{
-			float q[4] = { param.quatVal.x, param.quatVal.y, param.quatVal.z, param.quatVal.w };
-			ImGui::SetNextItemWidth(190.0f);
-			if (ImGui::DragFloat4("##val", q, 0.01f))
+			VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+			for (int i = 0; i < (int)m_EditState->parameters.size(); ++i)
 			{
-				const float length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-				if (length > 1.0e-6f)
-					param.quatVal = { q[0] / length, q[1] / length, q[2] / length, q[3] / length };
-				else
-					param.quatVal = {};
-				m_EditState->isDirty = true;
+				auto& param = m_EditState->parameters[i];
+				ImGui::PushID(i);
+				ImGui::TableNextRow();
+				ImGui::TableSetColumnIndex(0);
+				char nameBuf[128]{};
+				strncpy(nameBuf, param.name.c_str(), sizeof(nameBuf)-1);
+				ImGui::SetNextItemWidth(-1);
+				if (ImGui::InputText("##name", nameBuf, sizeof(nameBuf)))
+				{ param.name = nameBuf; m_EditState->isDirty = true; }
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", param.name.c_str());
+				const char* typeNames[] = { "Float", "Bool", "Int", "Trigger", "Vec3", "Quat" };
+				if (!compact) ImGui::TableSetColumnIndex(1);
+				ImGui::AlignTextToFramePadding();
+				ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Secondary), "%s", typeNames[(int)param.type]);
+				if (!compact) ImGui::TableSetColumnIndex(2);
+				ImGui::SetNextItemWidth(-1);
+				switch (param.type)
+				{
+				case AnimatorParamType::Float:
+					if (ImGui::DragFloat("##val", &param.floatVal, 0.01f)) m_EditState->isDirty = true;
+					break;
+				case AnimatorParamType::Bool:
+					if (ImGui::Checkbox("##val", &param.boolVal)) m_EditState->isDirty = true;
+					break;
+				case AnimatorParamType::Int:
+					if (ImGui::InputInt("##val", &param.intVal)) m_EditState->isDirty = true;
+					break;
+				case AnimatorParamType::Trigger:
+					ImGui::TextWrapped(u8"自动复位");
+					break;
+				case AnimatorParamType::Vector3:
+					if (VansEditorWidgets::VectorProperty("##val", &param.vec3Val.x, 3, 0.01f)) m_EditState->isDirty = true;
+					break;
+				case AnimatorParamType::Quaternion:
+				{
+					float q[4] = { param.quatVal.x, param.quatVal.y, param.quatVal.z, param.quatVal.w };
+					if (VansEditorWidgets::VectorProperty("##val", q, 4, 0.01f))
+					{
+						const float length = std::sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+						if (length > 1.0e-6f) param.quatVal = { q[0]/length, q[1]/length, q[2]/length, q[3]/length };
+						else param.quatVal = {};
+						m_EditState->isDirty = true;
+					}
+					break;
+				}
+				}
+				ImGui::TableSetColumnIndex(compact ? 1 : 3);
+				if (ImGui::SmallButton("X"))
+				{
+					m_EditState->parameters.erase(m_EditState->parameters.begin()+i);
+					m_EditState->isDirty = true;
+					--i;
+				}
+				ImGui::PopID();
 			}
-			break;
 		}
-		}
-		// 鍒犻櫎鎸夐挳
-		ImGui::SameLine();
-		if (ImGui::SmallButton("X"))
-		{
-			m_EditState->parameters.erase(m_EditState->parameters.begin() + i);
-			m_EditState->isDirty = true;
-			--i;
-		}
-		ImGui::PopID();
+		ImGui::EndTable();
 	}
-	// ============================================================================
-	// ????
-	if (ImGui::Button("+ Add Parameter"))
+	if (VansEditorWidgets::HistoryButton("+ Add Parameter", u8"添加参数"))
 		ImGui::OpenPopup("AddParamPopup");
+	VansEditorWidgets::PrepareCompactPopup();
 	if (ImGui::BeginPopup("AddParamPopup"))
 	{
 		static char newParamName[128] = "";
 		static int newParamType = 0;
-		ImGui::InputText("Name", newParamName, sizeof(newParamName));
-		ImGui::Combo("Type", &newParamType, "Float\0Bool\0Int\0Trigger\0Vector3\0Quaternion\0");
-		if (ImGui::Button("Add") && strlen(newParamName) > 0)
+		VansEditorWidgets::PanelHeader(u8"添加参数", VansEditorIcon::Settings);
+		VansEditorWidgets::PropertyRow(u8"名称 / Name", [&] { return ImGui::InputText("Name", newParamName, sizeof(newParamName)); });
+		VansEditorWidgets::PropertyRow(u8"类型 / Type", [&] { return ImGui::Combo("Type", &newParamType, "Float\0Bool\0Int\0Trigger\0Vector3\0Quaternion\0"); });
+		ImGui::Separator();
+		if (VansEditorWidgets::HistoryButton("Add", u8"添加") && strlen(newParamName) > 0)
 		{
 			AnimatorParameter p;
 			p.name = newParamName;
@@ -499,95 +777,81 @@ void VansAnimGraphEditorWindow::DrawParametersPanel()
 }
 void VansAnimGraphEditorWindow::DrawClipsPanel()
 {
-	ImGui::Text("Clips");
-	VansEditorWidgets::TaskSpacing();
-	for (int i = 0; i < (int)m_EditState->clipRefs.size(); ++i)
+	VansEditorWidgets::PanelHeader(u8"动画资源 / Clips", VansEditorIcon::Timeline);
+	const VansEditorWidgets::VansPanelIdentity originalIdentity;
+	if (ImGui::BeginTable("##animator-clip-table", 3,
+		ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
 	{
-		auto& clip = m_EditState->clipRefs[i];
-		ImGui::PushID(i + 1000);
-		bool selected = false;
-		ImGui::Selectable(clip.name.c_str(), &selected);
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("%s\nGUID: %s", clip.pathHint.c_str(), clip.assetGuid.c_str());
-		ImGui::SameLine();
-		if (ImGui::SmallButton("Events"))
+		ImGui::TableSetupColumn(u8"动画资源", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn(u8"事件", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize()*4);
+		ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFrameHeight());
+		ImGui::TableHeadersRow();
 		{
-			if (Vans::EditorAPI::OpenAnimationClipEvents(clip.assetGuid, m_ClipEvents, m_LastError))
+			VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+			for (int i = 0; i < (int)m_EditState->clipRefs.size(); ++i)
 			{
-				m_ClipEventsDirty = false;
-				ImGui::OpenPopup("Clip Events");
-			}
-		}
-		if (ImGui::BeginPopupModal("Clip Events", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-		{
-			ImGui::Text("%s | %.3f seconds%s", clip.name.c_str(), m_ClipEvents.duration,
-				m_ClipEventsDirty ? " | Modified" : "");
-			ImGui::TextWrapped("Events follow Clip playback time. GAF subscriptions decide what each event does.");
-			for (size_t index = 0; index < m_ClipEvents.events.size(); ++index)
-			{
-				auto& event = m_ClipEvents.events[index];
-				ImGui::PushID(static_cast<int>(index));
-				char name[256], payload[1024];
-				std::snprintf(name, sizeof(name), "%s", event.name.c_str());
-				std::snprintf(payload, sizeof(payload), "%s", event.payloadJson.c_str());
-				ImGui::SetNextItemWidth(125);
-				m_ClipEventsDirty |= ImGui::DragFloat("Time (s)", &event.time, 0.001f, 0, m_ClipEvents.duration, "%.3f");
-				ImGui::SameLine();
-				ImGui::SetNextItemWidth(225);
-				if (ImGui::InputText("Name", name, sizeof(name))) { event.name = name; m_ClipEventsDirty = true; }
-				ImGui::SetNextItemWidth(440);
-				if (ImGui::InputText("Payload (JSON)", payload, sizeof(payload))) { event.payloadJson = payload; m_ClipEventsDirty = true; }
-				if (ImGui::SmallButton("Remove"))
-				{ m_ClipEvents.events.erase(m_ClipEvents.events.begin() + index); m_ClipEventsDirty = true; --index; }
-				VansEditorWidgets::TaskSpacing();
+				auto& clip = m_EditState->clipRefs[i];
+				ImGui::PushID(i + 1000);
+				ImGui::TableNextRow();
+				ImGui::TableSetColumnIndex(0);
+				VansEditorWidgets::IconSelectable(clip.name.c_str(), clip.name.c_str(), VansEditorIcon::Timeline);
+				if (ImGui::IsItemHovered())
+					ImGui::SetTooltip("%s\nGUID: %s", clip.pathHint.c_str(), clip.assetGuid.c_str());
+				ImGui::TableSetColumnIndex(1);
+				if (VansEditorWidgets::HistoryButton("Events", u8"事件"))
+				{
+					if (Vans::EditorAPI::OpenAnimationClipEvents(clip.assetGuid, m_ClipEvents, m_LastError))
+					{
+						m_ClipEventsDirty = false;
+						ImGui::OpenPopup("Clip Events");
+					}
+				}
+				VansEditorWidgets::PrepareDialogWindow();
+				if (ImGui::BeginPopupModal("Clip Events", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking))
+				{
+					const auto action = DrawAnimationClipEventsPanel(m_ClipEvents, m_ClipEventsDirty, clip.name.c_str(), m_LastError);
+					if (action == VansAnimationClipEventsAction::Save)
+					{
+						if (Vans::EditorAPI::SaveAnimationClipEvents(m_ClipEvents, m_LastError)) m_ClipEventsDirty = false;
+					}
+					else if (action == VansAnimationClipEventsAction::Close) ImGui::CloseCurrentPopup();
+					ImGui::EndPopup();
+				}
+				ImGui::TableSetColumnIndex(2);
+				if (ImGui::SmallButton("X"))
+				{
+					m_EditState->clipRefs.erase(m_EditState->clipRefs.begin() + i);
+					m_EditState->isDirty = true;
+					--i;
+				}
 				ImGui::PopID();
 			}
-			if (ImGui::Button("Add Event"))
-			{ m_ClipEvents.events.push_back({0, 0.0f, "NewEvent", "null"}); m_ClipEventsDirty = true; }
-			ImGui::SameLine();
-			if (ImGui::Button("Save Clip Events"))
-			{
-				if (Vans::EditorAPI::SaveAnimationClipEvents(m_ClipEvents, m_LastError)) m_ClipEventsDirty = false;
-			}
-			ImGui::SameLine();
-			if (ImGui::Button(m_ClipEventsDirty ? "Discard and Close" : "Close")) ImGui::CloseCurrentPopup();
-			if (!m_LastError.empty()) ImGui::TextWrapped("%s", m_LastError.c_str());
-			ImGui::EndPopup();
 		}
-		ImGui::SameLine(ImGui::GetContentRegionAvail().x - 20);
-		if (ImGui::SmallButton("X"))
-		{
-			m_EditState->clipRefs.erase(m_EditState->clipRefs.begin() + i);
-			m_EditState->isDirty = true;
-			--i;
-		}
-		ImGui::PopID();
+		ImGui::EndTable();
 	}
-	if (ImGui::Button("+ Add Clip"))
+	if (VansEditorWidgets::HistoryButton("+ Add Clip", u8"添加动画资源"))
 		ImGui::OpenPopup("AddClipPopup");
+	VansEditorWidgets::PrepareCompactPopup();
 	if (ImGui::BeginPopup("AddClipPopup"))
 	{
 		static char newClipName[128] = "";
 		static char newClipPath[256] = "";
-		ImGui::InputText("Name", newClipName, sizeof(newClipName));
-		ImGui::InputText("Path (.vclip)", newClipPath, sizeof(newClipPath));
-		if (ImGui::Button("Add") && strlen(newClipName) > 0 && strlen(newClipPath) > 0)
+		VansEditorWidgets::PanelHeader(u8"添加动画资源 / Clip", VansEditorIcon::Timeline);
+		VansEditorWidgets::PropertyRow(u8"名称 / Name", [&] { return ImGui::InputText("Name", newClipName, sizeof(newClipName)); });
+		VansEditorWidgets::PropertyRow(u8"资源路径 (.vclip)", [&] { return ImGui::InputText("Path (.vclip)", newClipPath, sizeof(newClipPath)); });
+		ImGui::Separator();
+		if (VansEditorWidgets::HistoryButton("Add", u8"添加") && strlen(newClipName) > 0 && strlen(newClipPath) > 0)
 		{
-			const Vans::EditorAPI::AssetDragPayload asset = m_AssetAPI
-				? m_AssetAPI->CreateAssetDragPayload(newClipPath)
-				: Vans::EditorAPI::AssetDragPayload{};
-			if (!asset.available || asset.assetType != Vans::EditorAPI::AssetType::AnimationClip
-				|| asset.guid.empty())
+			const auto asset = m_AssetAPI ? m_AssetAPI->ResolveAssetPath(newClipPath) : std::nullopt;
+			if (!asset || asset->type != Vans::EditorAPI::AssetType::AnimationClip)
 			{
-				m_LastError = asset.error.empty()
-					? "Clip path must resolve to a registered Animation Clip asset"
-					: asset.error;
+				m_LastError = "Clip path must resolve to a registered Animation Clip asset";
 			}
 			else
 			{
 				AnimatorClipRef ref;
 				ref.name = newClipName;
-				ref.assetGuid = asset.guid;
+				ref.assetGuid = asset->guid;
 				ref.pathHint = newClipPath;
 				m_EditState->clipRefs.push_back(std::move(ref));
 				m_EditState->isDirty = true;
@@ -597,6 +861,7 @@ void VansAnimGraphEditorWindow::DrawClipsPanel()
 				ImGui::CloseCurrentPopup();
 			}
 		}
+		if (!m_LastError.empty()) ImGui::TextWrapped("%s", m_LastError.c_str());
 		ImGui::EndPopup();
 	}
 }
@@ -607,35 +872,35 @@ void VansAnimGraphEditorWindow::DrawMenuBar(Vans::EditorAPI::IEngineEditorAPI& e
 {
 	if (ImGui::BeginMenuBar())
 	{
-		if (ImGui::BeginMenu("File"))
+		if (VansEditorWidgets::BeginMenu("File", u8"文件"))
 		{
-			if (ImGui::MenuItem("Save", "Ctrl+S"))
+			if (VansEditorWidgets::MenuItem("Save", u8"保存", "Ctrl+S", false, true, VansEditorIcon::Save))
 				Save(editorAPI);
 			ImGui::Separator();
-			if (ImGui::MenuItem("Close"))
+			if (VansEditorWidgets::MenuItem("Close", u8"关闭", nullptr, false, true, VansEditorIcon::Document))
 				Close();
 			ImGui::EndMenu();
 		}
-		if (ImGui::BeginMenu("View"))
+		if (VansEditorWidgets::BeginMenu("View", u8"视图"))
 		{
 			if (!IsRootGraphView())
 				ImGui::BeginDisabled();
-			if (ImGui::MenuItem("Fit All Nodes"))
-				ne::NavigateToContent();
-			if (ImGui::MenuItem("Fit Selected"))
-				ne::NavigateToSelection(true);
+			if (VansEditorWidgets::MenuItem("Fit All Nodes", u8"适配全部节点", nullptr, false, true, VansEditorIcon::Search))
+				FitGraphView(false);
+			if (VansEditorWidgets::MenuItem("Fit Selected", u8"适配选中节点", nullptr, false, true, VansEditorIcon::Move))
+				FitGraphView(true);
 			if (!IsRootGraphView())
 				ImGui::EndDisabled();
 			ImGui::EndMenu();
 		}
-		if (ImGui::BeginMenu("Edit"))
+		if (VansEditorWidgets::BeginMenu("Edit", u8"编辑"))
 		{
 			const bool canUndo = m_EditState->isDirty || (m_Document
 				&& Vans::VansAssetDocumentEditService::CanUndo(m_Document->sourceDocument));
 			const bool canRedo = m_Document
 				&& Vans::VansAssetDocumentEditService::CanRedo(m_Document->sourceDocument);
-			if (ImGui::MenuItem("Undo", "Ctrl+Z", false, canUndo)) Undo();
-			if (ImGui::MenuItem("Redo", "Ctrl+Y", false, canRedo)) Redo();
+			if (VansEditorWidgets::MenuItem("Undo", u8"撤销", "Ctrl+Z", false, canUndo, VansEditorIcon::Undo)) Undo();
+			if (VansEditorWidgets::MenuItem("Redo", u8"重做", "Ctrl+Y", false, canRedo, VansEditorIcon::Redo)) Redo();
 			ImGui::EndMenu();
 		}
 		ImGui::EndMenuBar();
@@ -670,21 +935,6 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 	VansEditorWidgets::TaskSpacing();
 	if (!m_AssetData)
 		return;
-	auto activateGraph = [&](const std::string& graphId)
-	{
-		if (m_NodeEditorCtx)
-		{
-			ne::SetCurrentEditor(m_NodeEditorCtx);
-			ReadNodePositions();
-			ne::SetCurrentEditor(nullptr);
-		}
-		m_ActiveGraphId = graphId;
-		m_TargetGraph = m_AssetData->FindGraph(graphId);
-		m_EditState->selectedNodeId = -1;
-		m_EditState->selectedLinkId = -1;
-		m_EditState->needsInitialLayout = true;
-		m_NavigationStack.clear();
-	};
 	auto makeUniqueId = [](const std::string& prefix, const auto& exists)
 	{
 		std::string id = prefix;
@@ -704,34 +954,34 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 	{
 		bool changed = false;
 		ImGui::PushID(id);
-		changed |= ImGui::DragFloat("Duration", &transition.duration, 0.01f, 0.0f, 10.0f);
+		changed |= VansEditorWidgets::PropertyRow("Duration", [&] { return ImGui::DragFloat("Duration", &transition.duration, 0.01f, 0.0f, 10.0f); });
 		int curve = static_cast<int>(transition.curve);
-		if (ImGui::Combo("Curve", &curve, "Linear\0Smooth Step\0"))
+		if (VansEditorWidgets::PropertyRow("Curve", [&] { return ImGui::Combo("Curve", &curve, "Linear\0Smooth Step\0"); }))
 		{
 			transition.curve = static_cast<Vans::EditorAPI::VansGraphSetBlendCurve>(curve);
 			changed = true;
 		}
 		int phase = static_cast<int>(transition.phase);
-		if (ImGui::Combo("Phase Handoff", &phase, "Restart\0Normalized Time\0Marker Sync\0"))
+		if (VansEditorWidgets::PropertyRow("Phase Handoff", [&] { return ImGui::Combo("Phase Handoff", &phase, "Restart\0Normalized Time\0Marker Sync\0"); }))
 		{
 			transition.phase = static_cast<Vans::EditorAPI::VansGraphSetPhasePolicy>(phase);
 			changed = true;
 		}
 		int events = static_cast<int>(transition.events);
-		if (ImGui::Combo("Transition Events", &events, "Dominant Source\0Weighted Both\0"))
+		if (VansEditorWidgets::PropertyRow("Transition Events", [&] { return ImGui::Combo("Transition Events", &events, "Dominant Source\0Weighted Both\0"); }))
 		{
 			transition.events = static_cast<Vans::EditorAPI::VansGraphSetEventPolicy>(events);
 			changed = true;
 		}
 		int rootMotion = static_cast<int>(transition.rootMotion);
-		if (ImGui::Combo("Transition Root Motion", &rootMotion,
-			"Blend\0Dominant Source\0Incoming Only\0"))
+		if (VansEditorWidgets::PropertyRow("Transition Root Motion", [&] { return ImGui::Combo("Transition Root Motion", &rootMotion,
+			"Blend\0Dominant Source\0Incoming Only\0"); }))
 		{
 			transition.rootMotion = static_cast<Vans::EditorAPI::VansGraphSetRootMotionPolicy>(rootMotion);
 			changed = true;
 		}
 		int interruption = static_cast<int>(transition.interruption);
-		if (ImGui::Combo("Interruption", &interruption, "Queue Latest\0Reject\0Force\0"))
+		if (VansEditorWidgets::PropertyRow("Interruption", [&] { return ImGui::Combo("Interruption", &interruption, "Queue Latest\0Reject\0Force\0"); }))
 		{
 			transition.interruption = static_cast<Vans::EditorAPI::VansGraphSetInterruptionPolicy>(interruption);
 			changed = true;
@@ -752,19 +1002,10 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 		m_EditState->selectedGraphSetId = m_AssetData->graphSets.front().id;
 
 	VansEditorWidgets::GroupHeader("Graph Sets");
-	for (std::size_t index = 0; index < m_AssetData->graphSets.size(); ++index)
+	if (m_DocumentFocus == DocumentSection::GraphSet)
 	{
-		auto& graphSet = m_AssetData->graphSets[index];
-		ImGui::PushID(static_cast<int>(index) + 3000);
-		const std::string label = (graphSet.id == m_AssetData->defaultGraphSetId ? "[Default] " : "")
-			+ graphSet.name;
-		if (ImGui::Selectable(label.c_str(), graphSet.id == m_EditState->selectedGraphSetId))
-		{
-			m_EditState->selectedGraphSetId = graphSet.id;
-			if (auto* binding = findBinding(graphSet, m_EditState->selectedLayerId);
-				binding && binding->enabled) activateGraph(binding->graphId);
-		}
-		ImGui::PopID();
+		ImGui::SetScrollHereY(0);
+		m_DocumentFocus = DocumentSection::None;
 	}
 	if (ImGui::SmallButton("+ Graph Set"))
 	{
@@ -789,13 +1030,13 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 	auto activeSet = selectedGraphSet();
 	if (activeSet != m_AssetData->graphSets.end())
 	{
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Make Default").x + ImGui::GetStyle().FramePadding.x*2);
 		if (ImGui::SmallButton("Make Default"))
 		{
 			m_AssetData->defaultGraphSetId = activeSet->id;
 			m_EditState->isDirty = true;
 		}
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Delete Graph Set").x + ImGui::GetStyle().FramePadding.x*2);
 		if (m_AssetData->graphSets.size() <= 1) ImGui::BeginDisabled();
 		if (ImGui::SmallButton("Delete Graph Set"))
 		{
@@ -816,7 +1057,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 		if (m_AssetData->graphSets.size() <= 1) ImGui::EndDisabled();
 		if (EditStringProperty("Graph Set Name", activeSet->name)) m_EditState->isDirty = true;
 		const auto* motionGraph=m_AssetData->FindGraph(activeSet->characterMotionGraphId);
-		if (ImGui::BeginCombo("Character Motion Graph",motionGraph?activeSet->characterMotionGraphId.c_str():"None"))
+		if (auto combo = VansEditorWidgets::VansPropertyCombo("Character Motion Graph",motionGraph?activeSet->characterMotionGraphId.c_str():"None"))
 		{
 			if (ImGui::Selectable("None",activeSet->characterMotionGraphId.empty()))
 			{ activeSet->characterMotionGraphId.clear(); m_EditState->isDirty=true; }
@@ -824,11 +1065,10 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 			{
 				if (graph.role!=AnimatorGraphAsset::Role::Pose) continue;
 				if (ImGui::Selectable(graph.name.c_str(),activeSet->characterMotionGraphId==graph.id))
-				{ activeSet->characterMotionGraphId=graph.id; activateGraph(graph.id); m_EditState->isDirty=true; }
+				{ activeSet->characterMotionGraphId=graph.id; ActivateGraph(graph.id); m_EditState->isDirty=true; }
 			}
-			ImGui::EndCombo();
 		}
-		if (motionGraph && ImGui::SmallButton("Edit Character Motion Graph")) activateGraph(activeSet->characterMotionGraphId);
+		if (motionGraph && ImGui::SmallButton("Edit Character Motion Graph")) ActivateGraph(activeSet->characterMotionGraphId);
 		VansEditorWidgets::GroupHeader("Default Transition");
 		if (editTransitionPolicy("default", m_AssetData->defaultGraphSetTransition))
 			m_EditState->isDirty = true;
@@ -893,23 +1133,10 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 		}
 	}
 	VansEditorWidgets::GroupHeader("Layer Stack");
-
-	for (std::size_t index = 0; index < m_AssetData->layers.size(); ++index)
+	if (m_DocumentFocus == DocumentSection::Layer)
 	{
-		VansAnimationLayerDefinition& layer = m_AssetData->layers[index];
-		ImGui::PushID(static_cast<int>(index) + 4000);
-		const bool selected = layer.id == m_EditState->selectedLayerId;
-		const std::string label = (layer.kind == VansAnimationLayerKind::Base ? "[Base] " : "[Overlay] ") + layer.name;
-		if (ImGui::Selectable(label.c_str(), selected))
-		{
-			m_EditState->selectedLayerId = layer.id;
-			if (auto graphSet = selectedGraphSet(); graphSet != m_AssetData->graphSets.end())
-				if (auto* binding = findBinding(*graphSet, layer.id); binding && binding->enabled)
-					activateGraph(binding->graphId);
-		}
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Mask: %s", layer.maskPathHint.c_str());
-		ImGui::PopID();
+		ImGui::SetScrollHereY(0);
+		m_DocumentFocus = DocumentSection::None;
 	}
 
 	std::size_t selectedIndex = m_AssetData->layers.size();
@@ -954,7 +1181,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 			graphSet.bindings.push_back({ layerId, enabled ? graphId : std::string{}, enabled });
 		}
 		m_EditState->selectedLayerId = layerId;
-		activateGraph(graphId);
+		ActivateGraph(graphId);
 		m_EditState->isDirty = true;
 		selectedIndex = m_AssetData->layers.size() - 1;
 	}
@@ -962,7 +1189,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 	{
 		VansAnimationLayerDefinition& selectedLayer = m_AssetData->layers[selectedIndex];
 		const bool overlay = selectedLayer.kind == VansAnimationLayerKind::Overlay;
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Duplicate").x + ImGui::GetStyle().FramePadding.x*2);
 		if (!overlay) ImGui::BeginDisabled();
 		bool duplicatedLayer = false;
 		if (ImGui::SmallButton("Duplicate"))
@@ -1022,7 +1249,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 			copy.name += " Copy";
 			m_AssetData->layers.insert(m_AssetData->layers.begin() + selectedIndex + 1, copy);
 			m_EditState->selectedLayerId = layerId;
-			if (!graphToActivate.empty()) activateGraph(graphToActivate);
+			if (!graphToActivate.empty()) ActivateGraph(graphToActivate);
 			m_EditState->isDirty = true;
 			selectedIndex += 1;
 			duplicatedLayer = true;
@@ -1032,7 +1259,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 			if (!overlay) ImGui::EndDisabled();
 			return;
 		}
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Delete").x + ImGui::GetStyle().FramePadding.x*2);
 		if (ImGui::SmallButton("Delete"))
 		{
 			const std::string removedLayerId = selectedLayer.id;
@@ -1081,7 +1308,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 			m_EditState->selectedLayerId = m_AssetData->layers.front().id;
 			if (auto graphSet = selectedGraphSet(); graphSet != m_AssetData->graphSets.end())
 				if (auto* binding = findBinding(*graphSet, m_EditState->selectedLayerId);
-					binding && binding->enabled) activateGraph(binding->graphId);
+					binding && binding->enabled) ActivateGraph(binding->graphId);
 			m_EditState->isDirty = true;
 			selectedIndex = 0;
 		}
@@ -1104,7 +1331,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 				reorderedLayer = true;
 			}
 			if (!canMoveUp) ImGui::EndDisabled();
-			ImGui::SameLine();
+			VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Move Down").x + ImGui::GetStyle().FramePadding.x*2);
 			if (!canMoveDown) ImGui::BeginDisabled();
 			if (ImGui::SmallButton("Move Down"))
 			{
@@ -1150,7 +1377,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 						for (const auto& graph : m_AssetData->graphs)
 							if (graph.id == binding->graphId) { selectedGraph = &graph; break; }
 						const char* preview = selectedGraph ? selectedGraph->name.c_str() : "(select Pose Graph)";
-						if (ImGui::BeginCombo("Pose Graph", preview))
+						if (auto combo = VansEditorWidgets::VansPropertyCombo("Pose Graph", preview))
 						{
 							for (const auto& graph : m_AssetData->graphs)
 							{
@@ -1158,11 +1385,10 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 								if (ImGui::Selectable(graph.name.c_str(), graph.id == binding->graphId))
 								{
 									binding->graphId = graph.id;
-									activateGraph(graph.id);
+									ActivateGraph(graph.id);
 									m_EditState->isDirty = true;
 								}
 							}
-							ImGui::EndCombo();
 						}
 						if (ImGui::SmallButton("+ New Pose Graph"))
 						{
@@ -1177,7 +1403,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 							graph.graph->AddLink(entry, 0, output, 0);
 							binding->graphId = graph.id;
 							m_AssetData->graphs.push_back(std::move(graph));
-							activateGraph(binding->graphId);
+							ActivateGraph(binding->graphId);
 							m_EditState->isDirty = true;
 						}
 					}
@@ -1188,50 +1414,48 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 				if (EditStringProperty("Mask Path", layer.maskPathHint)) m_EditState->isDirty = true;
 				if (ImGui::SmallButton("Assign Mask From Path"))
 				{
-					const Vans::EditorAPI::AssetDragPayload asset = m_AssetAPI
-						? m_AssetAPI->CreateAssetDragPayload(layer.maskPathHint)
-						: Vans::EditorAPI::AssetDragPayload{};
-					if (asset.available && asset.assetType == Vans::EditorAPI::AssetType::BoneMask && !asset.guid.empty())
+					const auto asset = m_AssetAPI ? m_AssetAPI->ResolveAssetPath(layer.maskPathHint) : std::nullopt;
+					if (asset && asset->type == Vans::EditorAPI::AssetType::BoneMask)
 					{
-						layer.maskGuid = asset.guid;
+						layer.maskGuid = asset->guid;
 						m_LastError.clear();
 						m_EditState->isDirty = true;
 					}
 					else
-						m_LastError = asset.error.empty() ? "Mask path must resolve to a Bone Mask asset" : asset.error;
+						m_LastError = "Mask path must resolve to a registered Bone Mask asset";
 				}
 				ImGui::TextDisabled("Mask GUID: %s", layer.maskGuid.empty() ? "(required)" : layer.maskGuid.c_str());
 
 				int blendMode = static_cast<int>(layer.blendMode);
-				if (ImGui::Combo("Blend Mode", &blendMode, "Override\0Additive\0")) { layer.blendMode = static_cast<VansLayerBlendMode>(blendMode); m_EditState->isDirty = true; }
+				if (VansEditorWidgets::PropertyRow("Blend Mode", [&] { return ImGui::Combo("Blend Mode", &blendMode, "Override\0Additive\0"); })) { layer.blendMode = static_cast<VansLayerBlendMode>(blendMode); m_EditState->isDirty = true; }
 				int rotationSpace = static_cast<int>(layer.rotationSpace);
-				if (ImGui::Combo("Rotation Space", &rotationSpace, "Local\0Mesh\0")) { layer.rotationSpace = static_cast<VansRotationBlendSpace>(rotationSpace); m_EditState->isDirty = true; }
+				if (VansEditorWidgets::PropertyRow("Rotation Space", [&] { return ImGui::Combo("Rotation Space", &rotationSpace, "Local\0Mesh\0"); })) { layer.rotationSpace = static_cast<VansRotationBlendSpace>(rotationSpace); m_EditState->isDirty = true; }
 				if (ImGui::Checkbox("Linear Rotation Blend", &layer.linearRotationBlend)) m_EditState->isDirty = true;
 				if (layer.blendMode == VansLayerBlendMode::Additive)
 				{
 					int referenceMode = static_cast<int>(layer.additiveReference);
-					if (ImGui::Combo("Reference", &referenceMode, "Bind Pose\0First Frame\0Clip Time\0Reference Clip\0")) { layer.additiveReference = static_cast<VansAdditiveReferenceMode>(referenceMode); m_EditState->isDirty = true; }
+					if (VansEditorWidgets::PropertyRow("Reference", [&] { return ImGui::Combo("Reference", &referenceMode, "Bind Pose\0First Frame\0Clip Time\0Reference Clip\0"); })) { layer.additiveReference = static_cast<VansAdditiveReferenceMode>(referenceMode); m_EditState->isDirty = true; }
 					if (layer.additiveReference == VansAdditiveReferenceMode::ReferenceClip && EditStringProperty("Reference Clip", layer.referenceClipName)) m_EditState->isDirty = true;
 					if ((layer.additiveReference == VansAdditiveReferenceMode::ClipTime || layer.additiveReference == VansAdditiveReferenceMode::ReferenceClip)
-						&& ImGui::DragFloat("Reference Time", &layer.referenceTime, 0.01f, 0.0f)) m_EditState->isDirty = true;
+						&& VansEditorWidgets::PropertyRow("Reference Time", [&] { return ImGui::DragFloat("Reference Time", &layer.referenceTime, 0.01f, 0.0f); })) m_EditState->isDirty = true;
 				}
 				if (ImGui::Checkbox("Weight Parameter", &layer.useWeightParameter)) m_EditState->isDirty = true;
 				if (layer.useWeightParameter)
 				{
 					if (EditStringProperty("Weight Param", layer.weightParameter)) m_EditState->isDirty = true;
 				}
-				else if (ImGui::SliderFloat("Weight", &layer.fixedWeight, 0.0f, 1.0f)) m_EditState->isDirty = true;
-				if (ImGui::DragFloat("Weight Smoothing", &layer.weightSmoothingTime, 0.01f, 0.0f)) m_EditState->isDirty = true;
+				else if (VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::SliderFloat("Weight", &layer.fixedWeight, 0.0f, 1.0f); })) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Weight Smoothing", [&] { return ImGui::DragFloat("Weight Smoothing", &layer.weightSmoothingTime, 0.01f, 0.0f); })) m_EditState->isDirty = true;
 				if (EditStringProperty("Weight Curve", layer.weightCurve)) m_EditState->isDirty = true;
 				if (!layer.weightCurve.empty()
 					&& EditStringProperty("Weight Curve Source Layer", layer.weightCurveSourceLayerId)) m_EditState->isDirty = true;
 				if (!layer.weightCurve.empty()
-					&& ImGui::SliderFloat("Curve Default", &layer.weightCurveDefault, 0.0f, 1.0f))
+					&& VansEditorWidgets::PropertyRow("Curve Default", [&] { return ImGui::SliderFloat("Curve Default", &layer.weightCurveDefault, 0.0f, 1.0f); }))
 					m_EditState->isDirty = true;
-				if (ImGui::DragFloat("Activation Blend In", &layer.activationBlendInSeconds, 0.01f, 0.0f)) m_EditState->isDirty = true;
-				if (ImGui::DragFloat("Activation Blend Out", &layer.activationBlendOutSeconds, 0.01f, 0.0f)) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Activation Blend In", [&] { return ImGui::DragFloat("Activation Blend In", &layer.activationBlendInSeconds, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Activation Blend Out", [&] { return ImGui::DragFloat("Activation Blend Out", &layer.activationBlendOutSeconds, 0.01f, 0.0f); })) m_EditState->isDirty = true;
 				int activationCurve = static_cast<int>(layer.activationCurve);
-				if (ImGui::Combo("Activation Curve", &activationCurve, "Linear\0Smooth Step\0"))
+				if (VansEditorWidgets::PropertyRow("Activation Curve", [&] { return ImGui::Combo("Activation Curve", &activationCurve, "Linear\0Smooth Step\0"); }))
 				{
 					layer.activationCurve = static_cast<VansLayerActivationCurve>(activationCurve);
 					m_EditState->isDirty = true;
@@ -1239,7 +1463,7 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 				if (ImGui::Checkbox("Restart On Activation", &layer.restartOnActivation)) m_EditState->isDirty = true;
 				if (ImGui::Checkbox("Dynamic Additive", &layer.dynamicAdditive)) m_EditState->isDirty = true;
 				if (layer.dynamicAdditive
-					&& ImGui::SliderFloat("Dynamic Additive Weight", &layer.dynamicAdditiveWeight, 0.0f, 1.0f))
+					&& VansEditorWidgets::PropertyRow("Dynamic Additive Weight", [&] { return ImGui::SliderFloat("Dynamic Additive Weight", &layer.dynamicAdditiveWeight, 0.0f, 1.0f); }))
 					m_EditState->isDirty = true;
 				if (layer.dynamicAdditive)
 				{
@@ -1247,28 +1471,28 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 				if (EditStringProperty("Dynamic Reference Layer", layer.dynamicAdditiveReferenceLayerId)) m_EditState->isDirty = true;
 				if (EditStringProperty("Dynamic Weight Parameter", layer.dynamicAdditiveWeightParameter)) m_EditState->isDirty = true;
 				int additiveSpace = static_cast<int>(layer.dynamicAdditiveRotationSpace);
-				if (ImGui::Combo("Dynamic Rotation Space", &additiveSpace, "Local\0Mesh\0"))
+				if (VansEditorWidgets::PropertyRow("Dynamic Rotation Space", [&] { return ImGui::Combo("Dynamic Rotation Space", &additiveSpace, "Local\0Mesh\0"); }))
 				{
 					layer.dynamicAdditiveRotationSpace = static_cast<VansRotationBlendSpace>(additiveSpace);
 					m_EditState->isDirty = true;
 				}
 				}
-				if (ImGui::DragFloat("Inertialization Half Life", &layer.inertializationHalfLife, 0.01f, 0.0f)) m_EditState->isDirty = true;
-				if (ImGui::DragFloat("Inertialization Max Duration", &layer.inertializationMaxDuration, 0.01f, 0.0f)) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Inertialization Half Life", [&] { return ImGui::DragFloat("Inertialization Half Life", &layer.inertializationHalfLife, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Inertialization Max Duration", [&] { return ImGui::DragFloat("Inertialization Max Duration", &layer.inertializationMaxDuration, 0.01f, 0.0f); })) m_EditState->isDirty = true;
 			}
 
 			int rootMotion = static_cast<int>(layer.rootMotion);
-			if (ImGui::Combo("Root Motion", &rootMotion, "Ignore\0Base\0Blend By Root Weight\0Override\0")) { layer.rootMotion = static_cast<VansLayerRootMotionMode>(rootMotion); m_EditState->isDirty = true; }
+			if (VansEditorWidgets::PropertyRow("Root Motion", [&] { return ImGui::Combo("Root Motion", &rootMotion, "Ignore\0Base\0Blend By Root Weight\0Override\0"); })) { layer.rootMotion = static_cast<VansLayerRootMotionMode>(rootMotion); m_EditState->isDirty = true; }
 			int curves = static_cast<int>(layer.curves);
-			if (ImGui::Combo("Curves", &curves, "Base Only\0Override\0Blend\0Normalize\0Min\0Max\0Accumulate\0")) { layer.curves = static_cast<VansLayerCurveMode>(curves); m_EditState->isDirty = true; }
+			if (VansEditorWidgets::PropertyRow("Curves", [&] { return ImGui::Combo("Curves", &curves, "Base Only\0Override\0Blend\0Normalize\0Min\0Max\0Accumulate\0"); })) { layer.curves = static_cast<VansLayerCurveMode>(curves); m_EditState->isDirty = true; }
 			int events = static_cast<int>(layer.events);
-			if (ImGui::Combo("Events", &events, "Ignore\0Active Only\0Always\0")) { layer.events = static_cast<VansLayerEventMode>(events); m_EditState->isDirty = true; }
-			if (ImGui::SliderFloat("Event Threshold", &layer.eventWeightThreshold, 0.0f, 1.0f)) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Events", [&] { return ImGui::Combo("Events", &events, "Ignore\0Active Only\0Always\0"); })) { layer.events = static_cast<VansLayerEventMode>(events); m_EditState->isDirty = true; }
+			if (VansEditorWidgets::PropertyRow("Event Threshold", [&] { return ImGui::SliderFloat("Event Threshold", &layer.eventWeightThreshold, 0.0f, 1.0f); })) m_EditState->isDirty = true;
 			int nodeTracks = static_cast<int>(layer.nodeTracks);
-			if (ImGui::Combo("Node Tracks", &nodeTracks, "Ignore\0Override\0")) { layer.nodeTracks = static_cast<VansLayerNodeTrackMode>(nodeTracks); m_EditState->isDirty = true; }
+			if (VansEditorWidgets::PropertyRow("Node Tracks", [&] { return ImGui::Combo("Node Tracks", &nodeTracks, "Ignore\0Override\0"); })) { layer.nodeTracks = static_cast<VansLayerNodeTrackMode>(nodeTracks); m_EditState->isDirty = true; }
 			if (ImGui::Checkbox("Update At Zero Weight", &layer.updateWhenWeightIsZero)) m_EditState->isDirty = true;
 			int syncMode = static_cast<int>(layer.sync);
-			if (ImGui::Combo("Sync Mode", &syncMode, "Independent\0Normalized Time\0Marker Sync\0Synced Graph\0"))
+			if (VansEditorWidgets::PropertyRow("Sync Mode", [&] { return ImGui::Combo("Sync Mode", &syncMode, "Independent\0Normalized Time\0Marker Sync\0Synced Graph\0"); }))
 			{
 				layer.sync = static_cast<VansLayerSyncMode>(syncMode);
 				if (layer.sync == VansLayerSyncMode::Independent) layer.syncLeaderLayerId.clear();
@@ -1281,6 +1505,12 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 		}
 	}
 
+	VansEditorWidgets::GroupHeader(u8"合成 / Composition");
+	if (m_DocumentFocus == DocumentSection::Composition)
+	{
+		ImGui::SetScrollHereY(0);
+		m_DocumentFocus = DocumentSection::None;
+	}
 	AnimatorGraphAsset* targetPostProcess = nullptr;
 	for (AnimatorGraphAsset& graph : m_AssetData->graphs)
 	{
@@ -1290,18 +1520,8 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 			break;
 		}
 	}
-	if (targetPostProcess)
-	{
-		const bool selected = targetPostProcess->id == m_ActiveGraphId;
-		if (ImGui::Selectable(("[Target Post Process] " + targetPostProcess->name).c_str(), selected))
-		{
-			m_EditState->selectedLayerId.clear();
-			activateGraph(targetPostProcess->id);
-		}
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Runs after Layer composition and after Retarget on the target skeleton");
-	}
-	else if (ImGui::Button("+ Target Post Process"))
+	if (targetPostProcess) ImGui::TextWrapped("Target Post Process: %s", targetPostProcess->name.c_str());
+	if (!targetPostProcess && ImGui::Button("+ Target Post Process"))
 	{
 		std::string graphId = "graph-target-post-process";
 		int suffix = 2;
@@ -1338,18 +1558,8 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 			break;
 		}
 	}
-	if (finalComposition)
-	{
-		const bool selected = finalComposition->id == m_ActiveGraphId;
-		if (ImGui::Selectable(("[Final Composition] " + finalComposition->name).c_str(), selected))
-		{
-			m_EditState->selectedLayerId.clear();
-			activateGraph(finalComposition->id);
-		}
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("Blends the composed target pose with authored playback branches");
-	}
-	else if (ImGui::Button("+ Final Composition"))
+	if (finalComposition) ImGui::TextWrapped("Final Composition: %s", finalComposition->name.c_str());
+	if (!finalComposition && ImGui::Button("+ Final Composition"))
 	{
 		std::string graphId = "graph-final-composition";
 		int suffix = 2;
@@ -1368,28 +1578,22 @@ void VansAnimGraphEditorWindow::DrawLayersPanel()
 		graphAsset.graph->GetNode(outputId)->m_EditorLayout.x = 360.0f;
 		graphAsset.graph->AddLink(inputId, 0, outputId, 0);
 		m_AssetData->graphs.push_back(std::move(graphAsset));
-		activateGraph(graphId);
+		ActivateGraph(graphId);
 		m_EditState->isDirty = true;
 	}
 }
 
 void VansAnimGraphEditorWindow::DrawSlotsPanel()
 {
-	ImGui::Text("Slots");
+	VansEditorWidgets::GroupHeader(u8"插槽 / Slots");
+	if (m_DocumentFocus == DocumentSection::Slot)
+	{
+		ImGui::SetScrollHereY(0);
+		m_DocumentFocus = DocumentSection::None;
+	}
 	VansEditorWidgets::TaskSpacing();
 	if (!m_AssetData)
 		return;
-	for (std::size_t index = 0; index < m_AssetData->slots.size(); ++index)
-	{
-		VansAnimationSlotDefinition& slot = m_AssetData->slots[index];
-		ImGui::PushID(static_cast<int>(index) + 6000);
-		if (ImGui::Selectable(slot.name.c_str(), slot.id == m_EditState->selectedSlotId))
-			m_EditState->selectedSlotId = slot.id;
-		if (ImGui::IsItemHovered())
-			ImGui::SetTooltip("ID: %s\nLayer: %s", slot.id.c_str(), slot.layerId.c_str());
-		ImGui::PopID();
-	}
-
 	if (ImGui::SmallButton("Create From Selected Slot Node"))
 	{
 		VansAnimGraphNode* selectedNode = m_TargetGraph
@@ -1436,19 +1640,19 @@ void VansAnimGraphEditorWindow::DrawSlotsPanel()
 	ImGui::TextDisabled("ID: %s", selected->id.c_str());
 	ImGui::TextDisabled("Layer: %s", selected->layerId.c_str());
 	int concurrency = static_cast<int>(selected->concurrency);
-	if (ImGui::Combo("Concurrency", &concurrency, "Replace\0Queue\0Reject\0"))
+	if (VansEditorWidgets::PropertyRow("Concurrency", [&] { return ImGui::Combo("Concurrency", &concurrency, "Replace\0Queue\0Reject\0"); }))
 	{
 		selected->concurrency = static_cast<VansSlotConcurrency>(concurrency);
 		m_EditState->isDirty = true;
 	}
 	int queueDepth = static_cast<int>(selected->maxQueueDepth);
-	if (ImGui::InputInt("Max Queue", &queueDepth))
+	if (VansEditorWidgets::PropertyRow("Max Queue", [&] { return ImGui::InputInt("Max Queue", &queueDepth); }))
 	{
 		selected->maxQueueDepth = static_cast<std::uint32_t>((std::max)(0, queueDepth));
 		m_EditState->isDirty = true;
 	}
-	if (ImGui::DragFloat("Blend In", &selected->defaultBlendIn, 0.01f, 0.0f)) m_EditState->isDirty = true;
-	if (ImGui::DragFloat("Blend Out", &selected->defaultBlendOut, 0.01f, 0.0f)) m_EditState->isDirty = true;
+	if (VansEditorWidgets::PropertyRow("Blend In", [&] { return ImGui::DragFloat("Blend In", &selected->defaultBlendIn, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+	if (VansEditorWidgets::PropertyRow("Blend Out", [&] { return ImGui::DragFloat("Blend Out", &selected->defaultBlendOut, 0.01f, 0.0f); })) m_EditState->isDirty = true;
 	if (ImGui::Checkbox("Interruptible", &selected->interruptible)) m_EditState->isDirty = true;
 	if (ImGui::SmallButton("Remove Slot Binding"))
 	{
@@ -1473,12 +1677,19 @@ bool VansAnimGraphEditorWindow::IsEditingTargetPostProcessGraph() const
 void VansAnimGraphEditorWindow::DrawNavigationBar()
 {
     VansEditorWidgets::TaskSpacing();
-    if (IsRootGraphView())
-        ImGui::BeginDisabled();
-    if (ImGui::Button("< Back"))
+    const bool rootView = IsRootGraphView();
+    ImGui::BeginDisabled(rootView);
+    if (VansEditorWidgets::HistoryButton("< Back", u8"返回"))
         NavigateBack();
-    if (IsRootGraphView())
-        ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!IsRootGraphView());
+    if (VansEditorWidgets::IconButton("##fit-all-nodes", u8"适配全部节点 (F)", VansEditorIcon::Search))
+        FitGraphView(false);
+    ImGui::SameLine();
+    if (VansEditorWidgets::IconButton("##fit-selected-nodes", u8"适配选中节点", VansEditorIcon::Move))
+        FitGraphView(true);
+    ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextUnformatted("Graph");
     for (const auto& frame : m_NavigationStack)
@@ -1489,6 +1700,13 @@ void VansAnimGraphEditorWindow::DrawNavigationBar()
         ImGui::TextUnformatted(frame.title.c_str());
     }
     VansEditorWidgets::TaskSpacing();
+}
+void VansAnimGraphEditorWindow::FitGraphView(bool selectedOnly)
+{
+    if (!m_NodeEditorCtx || !IsRootGraphView()) return;
+    ScopedNodeEditorContext context(m_NodeEditorCtx);
+    if (selectedOnly) ne::NavigateToSelection(true);
+    else ne::NavigateToContent();
 }
 bool VansAnimGraphEditorWindow::CanOpenNodeSubgraph(VansAnimGraphNode* node) const
 {
@@ -1567,6 +1785,7 @@ void VansAnimGraphEditorWindow::DrawMotionMatchingSubgraphPreview(VansAnimGraphN
     ImGui::BulletText("Pose Output");
     ImGui::BulletText("Fallback Pose");
 }
+static VansEditorIcon GetNodeIcon(VansAnimGraphNodeType type);
 void VansAnimGraphEditorWindow::DrawGraphEditorCanvas()
 {
 	if (!m_TargetGraph) return;
@@ -1624,6 +1843,7 @@ void VansAnimGraphEditorWindow::DrawGraphEditorCanvas()
 				&& ne::AcceptDeletedItem())
 			{
 				m_TargetGraph->RemoveNode(nodeId);
+				m_NodeCanvasPositions.erase(nodeId);
 				m_EditState->isDirty = true;
 			}
 			else
@@ -1632,6 +1852,8 @@ void VansAnimGraphEditorWindow::DrawGraphEditorCanvas()
 	}
 	ne::EndDelete();
 
+	// NodeEditor 的画布会临时转换 ImGui 鼠标坐标；原生菜单必须回到屏幕空间。
+	ne::Suspend();
 	static ImVec2 createPosition(0.0f, 0.0f);
 	if (ne::ShowBackgroundContextMenu())
 	{
@@ -1652,75 +1874,114 @@ void VansAnimGraphEditorWindow::DrawGraphEditorCanvas()
 			if (nodeId >= 0)
 			{
 				ne::SetNodePosition(AnimGraphIds::MakeNodeId(nodeId), createPosition);
+				auto* added = m_TargetGraph->GetNode(nodeId);
+				added->m_EditorLayout.x = createPosition.x / m_NodeLayoutScale;
+				added->m_EditorLayout.y = createPosition.y / m_NodeLayoutScale;
+				m_NodeCanvasPositions[nodeId] = ne::GetNodePosition(AnimGraphIds::MakeNodeId(nodeId));
 				m_EditState->isDirty = true;
 			}
 			ImGui::CloseCurrentPopup();
 		};
+		// 此目录只描述已有入口的分类和文字，不替代节点工厂或扩大各图的可添加类型。
+		enum class NodeCategory { Source, Blend, Logic, Pose, IK };
+		enum class NodeContext { Standard, PostProcess, Both };
+		struct NodeMenuItem { const char* id; const char* caption; VansAnimGraphNodeType type; NodeCategory category; NodeContext context; };
+		static const NodeMenuItem items[] = {
+			{"Clip", u8"动画片段 / Clip", VansAnimGraphNodeType::Clip, NodeCategory::Source, NodeContext::Standard},
+			{"Blend", u8"混合 / Blend", VansAnimGraphNodeType::Blend, NodeCategory::Blend, NodeContext::Both},
+			{"Blend 1D", u8"一维混合 / Blend 1D", VansAnimGraphNodeType::Blend1D, NodeCategory::Blend, NodeContext::Both},
+			{"Blend Space 2D", u8"二维混合空间 / Blend Space 2D", VansAnimGraphNodeType::BlendSpace2D, NodeCategory::Blend, NodeContext::Both},
+			{"Multi-Way Blend", u8"多路混合 / Multi-Way Blend", VansAnimGraphNodeType::MultiWayBlend, NodeCategory::Blend, NodeContext::Both},
+			{"Modify Curve", u8"修改曲线 / Modify Curve", VansAnimGraphNodeType::ModifyCurve, NodeCategory::Pose, NodeContext::Both},
+			{"Component Bone Scale", u8"组件空间骨骼缩放", VansAnimGraphNodeType::ComponentBoneScale, NodeCategory::Pose, NodeContext::Both},
+			{"Component Bone Transform", u8"组件空间骨骼变换", VansAnimGraphNodeType::ComponentBoneTransform, NodeCategory::Pose, NodeContext::Both},
+			{"If Condition", u8"条件 / If Condition", VansAnimGraphNodeType::IfCondition, NodeCategory::Logic, NodeContext::Both},
+			{"Switch", u8"分支 / Switch", VansAnimGraphNodeType::Switch, NodeCategory::Logic, NodeContext::Both},
+			{"Blend List By Enum", u8"枚举混合 / Blend List By Enum", VansAnimGraphNodeType::BlendListByEnum, NodeCategory::Blend, NodeContext::Standard},
+			{"Pose Snapshot", u8"姿态快照 / Pose Snapshot", VansAnimGraphNodeType::PoseSnapshot, NodeCategory::Source, NodeContext::Standard},
+			{"Additive Blend", u8"叠加混合 / Additive Blend", VansAnimGraphNodeType::AdditiveBlend, NodeCategory::Blend, NodeContext::Both},
+			{"Inertialization", u8"惯性化 / Inertialization", VansAnimGraphNodeType::Inertialization, NodeCategory::Blend, NodeContext::Standard},
+			{"Pose History Blend", u8"历史姿态混合 / Pose History Blend", VansAnimGraphNodeType::PoseHistoryBlend, NodeCategory::Blend, NodeContext::Standard},
+			{"Speed Scale", u8"速度缩放 / Speed Scale", VansAnimGraphNodeType::SpeedScale, NodeCategory::Blend, NodeContext::Standard},
+			{"State Machine", u8"状态机 / State Machine", VansAnimGraphNodeType::StateMachine, NodeCategory::Logic, NodeContext::Standard},
+			{"Motion Matching", u8"运动匹配 / Motion Matching", VansAnimGraphNodeType::MotionMatching, NodeCategory::Source, NodeContext::Standard},
+			{"Slot", u8"插槽 / Slot", VansAnimGraphNodeType::Slot, NodeCategory::Source, NodeContext::Standard},
+			{"Goal", u8"目标 / Goal", VansAnimGraphNodeType::Goal, NodeCategory::Pose, NodeContext::Both},
+			{"Aim Constraint", u8"朝向约束 / Aim Constraint", VansAnimGraphNodeType::AimConstraint, NodeCategory::Pose, NodeContext::Both},
+			{"Grounding", u8"地面适配 / Grounding", VansAnimGraphNodeType::Grounding, NodeCategory::IK, NodeContext::PostProcess},
+			{"Limb IK", u8"肢体 IK", VansAnimGraphNodeType::LimbIK, NodeCategory::IK, NodeContext::PostProcess},
+			{"Chain IK", u8"链式 IK", VansAnimGraphNodeType::ChainIK, NodeCategory::IK, NodeContext::PostProcess},
+			{"Pose Checkpoint", u8"姿态检查点 / Pose Checkpoint", VansAnimGraphNodeType::PoseCheckpoint, NodeCategory::IK, NodeContext::PostProcess},
+			{"Rotation Distribution", u8"旋转分配 / Rotation Distribution", VansAnimGraphNodeType::RotationDistribution, NodeCategory::IK, NodeContext::PostProcess},
+		};
+		struct Category { const char* id; const char* caption; NodeCategory category; };
+		static const Category categories[] = {
+			{"Source", u8"输入与资源", NodeCategory::Source}, {"Blend", u8"姿态混合", NodeCategory::Blend},
+			{"Logic", u8"逻辑与状态", NodeCategory::Logic}, {"Pose", u8"姿态与骨骼", NodeCategory::Pose},
+			{"IK", u8"后处理与 IK", NodeCategory::IK}
+		};
 		const bool targetPostProcess = IsEditingTargetPostProcessGraph();
-		if (!targetPostProcess && ImGui::MenuItem("Clip")) addNode(VansAnimGraphNodeType::Clip);
-		if (ImGui::MenuItem("Blend")) addNode(VansAnimGraphNodeType::Blend);
-		if (ImGui::MenuItem("Blend 1D")) addNode(VansAnimGraphNodeType::Blend1D);
-		if (ImGui::MenuItem("Blend Space 2D")) addNode(VansAnimGraphNodeType::BlendSpace2D);
-		if (ImGui::MenuItem("Multi-Way Blend")) addNode(VansAnimGraphNodeType::MultiWayBlend);
-			if (ImGui::MenuItem("Modify Curve")) addNode(VansAnimGraphNodeType::ModifyCurve);
-		if (ImGui::MenuItem("Component Bone Scale")) addNode(VansAnimGraphNodeType::ComponentBoneScale);
-		if (ImGui::MenuItem("Component Bone Transform")) addNode(VansAnimGraphNodeType::ComponentBoneTransform);
-		if (ImGui::MenuItem("If Condition")) addNode(VansAnimGraphNodeType::IfCondition);
-		if (ImGui::MenuItem("Switch")) addNode(VansAnimGraphNodeType::Switch);
-		if (!targetPostProcess && ImGui::MenuItem("Blend List By Enum")) addNode(VansAnimGraphNodeType::BlendListByEnum);
-		if (!targetPostProcess && ImGui::MenuItem("Pose Snapshot")) addNode(VansAnimGraphNodeType::PoseSnapshot);
-		if (ImGui::MenuItem("Additive Blend")) addNode(VansAnimGraphNodeType::AdditiveBlend);
-		if (!targetPostProcess && ImGui::MenuItem("Inertialization")) addNode(VansAnimGraphNodeType::Inertialization);
-		if (!targetPostProcess && ImGui::MenuItem("Pose History Blend")) addNode(VansAnimGraphNodeType::PoseHistoryBlend);
-		if (!targetPostProcess && ImGui::MenuItem("Speed Scale")) addNode(VansAnimGraphNodeType::SpeedScale);
-		if (!targetPostProcess && ImGui::MenuItem("State Machine")) addNode(VansAnimGraphNodeType::StateMachine);
-		if (!targetPostProcess && ImGui::MenuItem("Motion Matching")) addNode(VansAnimGraphNodeType::MotionMatching);
-		if (!targetPostProcess && ImGui::MenuItem("Slot")) addNode(VansAnimGraphNodeType::Slot);
-		if (ImGui::MenuItem("Goal")) addNode(VansAnimGraphNodeType::Goal);
-		if (ImGui::MenuItem("Aim Constraint")) addNode(VansAnimGraphNodeType::AimConstraint);
-		if (targetPostProcess && ImGui::MenuItem("Grounding")) addNode(VansAnimGraphNodeType::Grounding);
-		if (targetPostProcess && ImGui::MenuItem("Limb IK")) addNode(VansAnimGraphNodeType::LimbIK);
-		if (targetPostProcess && ImGui::MenuItem("Chain IK")) addNode(VansAnimGraphNodeType::ChainIK);
-		if (targetPostProcess && ImGui::MenuItem("Pose Checkpoint")) addNode(VansAnimGraphNodeType::PoseCheckpoint);
-		if (targetPostProcess && ImGui::MenuItem("Rotation Distribution")) addNode(VansAnimGraphNodeType::RotationDistribution);
+		const auto available = [targetPostProcess](const NodeMenuItem& item) {
+			return item.context == NodeContext::Both || (targetPostProcess ?
+				item.context == NodeContext::PostProcess : item.context == NodeContext::Standard);
+		};
+		const VansEditorWidgets::VansPanelIdentity originalIdentity;
+		if (VansEditorWidgets::BeginMenu("AddNode", u8"添加节点", true, VansEditorIcon::Node))
+		{
+			for (const auto& category : categories)
+			{
+				const bool hasItems = std::any_of(std::begin(items), std::end(items), [&](const NodeMenuItem& item) {
+					return item.category == category.category && available(item); });
+				if (hasItems && VansEditorWidgets::BeginMenu(category.id, category.caption, true, VansEditorIcon::Folder))
+				{
+					// 分类不改变原创建命令 ID；原 Popup 身份只用于 item，不覆盖分类自身的导航身份。
+					{
+						VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+						for (const auto& item : items)
+							if (item.category == category.category && available(item) &&
+								VansEditorWidgets::MenuItem(item.id, item.caption, nullptr, false, true, GetNodeIcon(item.type)))
+								addNode(item.type);
+					}
+					ImGui::EndMenu();
+				}
+			}
+			ImGui::EndMenu();
+		}
 		ImGui::EndPopup();
 	}
 
+	ne::Resume();
 	ne::NodeId doubleClickedNode = ne::GetDoubleClickedNode();
 	if (doubleClickedNode)
 		OpenNodeSubgraph(static_cast<int>(doubleClickedNode.Get()));
 	// ============================================================================
 	// ????
-	SyncSelection();
 }
-static ImU32 GetNodeHeaderColor(VansAnimGraphNodeType type)
+static VansEditorIcon GetNodeIcon(VansAnimGraphNodeType type)
 {
 	switch (type)
 	{
-    case VansAnimGraphNodeType::Entry:         return IM_COL32(80,  200, 120, 255);  // 绿
-    case VansAnimGraphNodeType::Output:        return IM_COL32(220, 80,  80,  255);  // 红
-    case VansAnimGraphNodeType::Clip:          return IM_COL32(80,  140, 220, 255);  // 蓝
-    case VansAnimGraphNodeType::Blend:         return IM_COL32(160, 100, 220, 255);  // 紫
-	case VansAnimGraphNodeType::Blend1D:       return IM_COL32(140, 110, 200, 255);
-	case VansAnimGraphNodeType::BlendSpace2D:  return IM_COL32(120, 100, 220, 255);
-	case VansAnimGraphNodeType::MultiWayBlend: return IM_COL32(120, 100, 220, 255);
-	case VansAnimGraphNodeType::ModifyCurve: return IM_COL32(90, 150, 160, 255);
-	case VansAnimGraphNodeType::ComponentBoneScale: return IM_COL32(100, 165, 155, 255);
-	case VansAnimGraphNodeType::ComponentBoneTransform: return IM_COL32(100, 165, 155, 255);
-	case VansAnimGraphNodeType::IfCondition:   return IM_COL32(230, 160, 50,  255);  // ?
-	case VansAnimGraphNodeType::Switch:        return IM_COL32(210, 200, 60,  255);  // ?
-	case VansAnimGraphNodeType::BlendListByEnum: return IM_COL32(190, 170, 80, 255);
-	case VansAnimGraphNodeType::PoseSnapshot: return IM_COL32(110, 170, 180, 255);
-	case VansAnimGraphNodeType::AdditiveBlend: return IM_COL32(100, 180, 180, 255);  // ?
-	case VansAnimGraphNodeType::Inertialization: return IM_COL32(100, 160, 180, 255);
-	case VansAnimGraphNodeType::PoseHistoryBlend: return IM_COL32(100, 160, 180, 255);
-	case VansAnimGraphNodeType::SpeedScale:    return IM_COL32(180, 140, 100, 255);  // ?
-	case VansAnimGraphNodeType::StateMachine:  return IM_COL32(180, 180, 180, 255);  // ?
-	case VansAnimGraphNodeType::MotionMatching:return IM_COL32(90,  190, 150, 255);
-	case VansAnimGraphNodeType::Slot:          return IM_COL32(205, 105, 145, 255);
-	case VansAnimGraphNodeType::TargetPoseInput:return IM_COL32(70, 190, 210, 255);
+	case VansAnimGraphNodeType::Entry: return VansEditorIcon::Play;
+	case VansAnimGraphNodeType::Output: return VansEditorIcon::Screen;
+	case VansAnimGraphNodeType::Clip: return VansEditorIcon::Timeline;
+	case VansAnimGraphNodeType::Slot: return VansEditorIcon::Socket;
+	case VansAnimGraphNodeType::TargetPoseInput:
+	case VansAnimGraphNodeType::ComponentBoneScale:
+	case VansAnimGraphNodeType::ComponentBoneTransform: return VansEditorIcon::Bone;
+	default: return VansEditorIcon::Node;
 	}
-	return IM_COL32(150, 150, 150, 255);
+}
+static ImVec4 GetPinColor(Vans::EditorAPI::AnimGraphPinType type)
+{
+	using PinType = Vans::EditorAPI::AnimGraphPinType;
+	switch (type)
+	{
+	case PinType::Pose: return VansEditorTheme::Color(VansEditorColor::Info);
+	case PinType::Float: return VansEditorTheme::Color(VansEditorColor::Success);
+	case PinType::Bool: return VansEditorTheme::Color(VansEditorColor::Error);
+	case PinType::Int: return VansEditorTheme::Color(VansEditorColor::Warning);
+	}
+	return VansEditorTheme::Color(VansEditorColor::Secondary);
 }
 static const char* GetNodeSubtitle(VansAnimGraphNode* node)
 {
@@ -1773,55 +2034,80 @@ static const char* GetNodeSubtitle(VansAnimGraphNode* node)
 void VansAnimGraphEditorWindow::DrawGraphNode(VansAnimGraphNode* node)
 {
 	if (!node) return;
-	int nodeId = node->GetNodeId();
-	ImU32 headerColor = GetNodeHeaderColor(node->GetType());
-	ne::BeginNode(AnimGraphIds::MakeNodeId(nodeId));
-	// ============================================================================
-	// ???????? + ????
-	ImGui::PushStyleColor(ImGuiCol_Text, headerColor);
-	ImGui::Text("[%s]", VansAnimGraphNode::TypeToString(node->GetType()));
-	ImGui::PopStyleColor();
-	ImGui::SameLine();
-	ImGui::Text("%s", node->GetName().c_str());
-	const char* subtitle = GetNodeSubtitle(node);
-	if (subtitle && subtitle[0] != '\0')
-	{
-		ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Muted), "%s", subtitle);
-	}
-	ImGui::Dummy(ImVec2(100, 0));
+	const int nodeId = node->GetNodeId();
+	const float scale = VansEditorTheme::ContentScale();
+	const float fontSize = ImGui::GetFontSize();
+	const float gap = ImGui::GetStyle().ItemSpacing.x;
+	const float padding = ImGui::GetStyle().FramePadding.x;
+	const float pinSize = fontSize * .65f;
+	const char* typeName = VansAnimGraphNode::TypeToString(node->GetType());
+	const std::string caption = node->GetName().empty() ? typeName : node->GetName();
+	std::string subtitle = typeName;
+	if (const char* detail = GetNodeSubtitle(node); detail && detail[0]) subtitle += std::string(" / ") + detail;
 	auto pins = node->GetPins();
-	// 鏀堕泦 Input / Output pin 鍒楄〃
 	std::vector<const AnimGraphPin*> inputPins, outputPins;
+	float pinTextWidth = 0;
 	for (auto& pin : pins)
 	{
+		pinTextWidth = std::max(pinTextWidth, ImGui::CalcTextSize(pin.name.c_str()).x);
 		if (pin.kind == AnimGraphPinKind::Input)
 			inputPins.push_back(&pin);
 		else
 			outputPins.push_back(&pin);
 	}
-	size_t rowCount = (std::max)(inputPins.size(), outputPins.size());
+	const float width = std::clamp(std::max(ImGui::CalcTextSize(caption.c_str()).x + fontSize + gap,
+		2.0f * (pinTextWidth + pinSize + gap) + gap), 170.0f * scale, 320.0f * scale);
+	const float halfWidth = (width - gap) * .5f;
+	ne::BeginNode(AnimGraphIds::MakeNodeId(nodeId));
+	const ImVec2 header = ImGui::GetCursorScreenPos();
+	const float headerHeight = fontSize * 2.0f + ImGui::GetStyle().ItemSpacing.y;
+	auto* draw = ImGui::GetWindowDrawList();
+	draw->AddRectFilled(ImVec2(header.x - padding, header.y - padding),
+		ImVec2(header.x + width + padding, header.y + headerHeight), VansEditorTheme::ColorU32(VansEditorColor::Surface2));
+	draw->AddLine(ImVec2(header.x - padding, header.y - padding),
+		ImVec2(header.x + width + padding, header.y - padding), VansEditorTheme::ColorU32(VansEditorColor::ControlBorder), scale);
+	draw->AddLine(ImVec2(header.x - padding, header.y + headerHeight),
+		ImVec2(header.x + width + padding, header.y + headerHeight), VansEditorTheme::ColorU32(VansEditorColor::Line), scale);
+	DrawEditorIcon(GetNodeIcon(node->GetType()), header, fontSize);
+	const ImVec4 titleClip(header.x + fontSize + gap, header.y, header.x + width, header.y + headerHeight);
+	draw->AddText(ImGui::GetFont(), fontSize, ImVec2(titleClip.x, header.y),
+		VansEditorTheme::ColorU32(VansEditorColor::Text), caption.c_str(), nullptr, 0, &titleClip);
+	draw->AddText(ImGui::GetFont(), fontSize, ImVec2(titleClip.x, header.y + fontSize),
+		VansEditorTheme::ColorU32(VansEditorColor::Secondary), subtitle.c_str(), nullptr, 0, &titleClip);
+	ImGui::Dummy(ImVec2(width, headerHeight));
+	if (ImGui::IsItemHovered() && (ImGui::CalcTextSize(caption.c_str()).x > width-fontSize-gap ||
+		ImGui::CalcTextSize(subtitle.c_str()).x > width-fontSize-gap))
+		ImGui::SetTooltip("%s\n%s", caption.c_str(), subtitle.c_str());
+	const auto drawPin = [&](const AnimGraphPin* pin, bool output)
+	{
+		const float rowHeight = VansEditorTheme::Metrics().rowHeight;
+		if (!pin) { ImGui::Dummy(ImVec2(halfWidth, rowHeight)); return; }
+		ne::BeginPin(output ? AnimGraphIds::MakeOutputPin(nodeId, pin->pinIndex) : AnimGraphIds::MakeInputPin(nodeId, pin->pinIndex),
+			output ? ne::PinKind::Output : ne::PinKind::Input);
+		const ImVec2 origin = ImGui::GetCursorScreenPos();
+		ImGui::Dummy(ImVec2(halfWidth, rowHeight));
+		const ImVec2 square(origin.x + (output ? halfWidth-pinSize : 0), origin.y+(rowHeight-pinSize)*.5f);
+		const ImVec2 squareEnd(square.x+pinSize, square.y+pinSize);
+		draw->AddRectFilled(square, squareEnd, ImGui::GetColorU32(GetPinColor(pin->type)));
+		draw->AddRect(square, squareEnd, VansEditorTheme::ColorU32(VansEditorColor::ControlBorder), 0, 0, scale);
+		const float textLeft = origin.x + (output ? 0 : pinSize+gap);
+		const float textRight = origin.x + halfWidth - (output ? pinSize+gap : 0);
+		const ImVec4 clip(textLeft, origin.y, textRight, origin.y+rowHeight);
+		const float textX = output ? std::max(textLeft, textRight-ImGui::CalcTextSize(pin->name.c_str()).x) : textLeft;
+		draw->AddText(ImGui::GetFont(), fontSize, ImVec2(textX, origin.y+(rowHeight-fontSize)*.5f),
+			VansEditorTheme::ColorU32(VansEditorColor::Text), pin->name.c_str(), nullptr, 0, &clip);
+		// 整个文字行仍可连线；连线锚点落在真实方形端口中心。
+		ne::PinRect(origin, ImVec2(origin.x+halfWidth, origin.y+rowHeight));
+		const ImVec2 pivot(square.x+pinSize*.5f, square.y+pinSize*.5f);
+		ne::PinPivotRect(pivot, pivot);
+		ne::EndPin();
+	};
+	const size_t rowCount = (std::max)(inputPins.size(), outputPins.size());
 	for (size_t row = 0; row < rowCount; ++row)
 	{
-		// Input pin
-		if (row < inputPins.size())
-		{
-			ne::BeginPin(AnimGraphIds::MakeInputPin(nodeId, inputPins[row]->pinIndex),
-			             ne::PinKind::Input);
-			ImGui::Text(">> %s", inputPins[row]->name.c_str());
-			ne::EndPin();
-		}
-		else
-		{
-			ImGui::Text("");  // 鍗犱綅
-		}
-		if (row < outputPins.size())
-		{
-			ImGui::SameLine(120);
-			ne::BeginPin(AnimGraphIds::MakeOutputPin(nodeId, outputPins[row]->pinIndex),
-			             ne::PinKind::Output);
-			ImGui::Text("%s >>", outputPins[row]->name.c_str());
-			ne::EndPin();
-		}
+		drawPin(row < inputPins.size() ? inputPins[row] : nullptr, false);
+		ImGui::SameLine(0, gap);
+		drawPin(row < outputPins.size() ? outputPins[row] : nullptr, true);
 	}
 	ne::EndNode();
 }
@@ -1833,16 +2119,18 @@ void VansAnimGraphEditorWindow::DrawGraphLinks()
 		ne::PinId startPin = AnimGraphIds::MakeOutputPin(link.fromNodeId, link.fromPinIndex);
 		ne::PinId endPin   = AnimGraphIds::MakeInputPin(link.toNodeId, link.toPinIndex);
 		ne::LinkId linkId  = AnimGraphIds::MakeLinkId(link.linkId);
-		ne::Link(linkId, startPin, endPin, ImVec4(0.9f, 0.9f, 0.9f, 1.0f), 2.0f);
+		auto color = VansEditorTheme::Color(VansEditorColor::Secondary);
+		if (const auto* source = m_TargetGraph->GetNode(link.fromNodeId))
+			for (const auto& pin : source->GetPins())
+				if (pin.kind == AnimGraphPinKind::Output && pin.pinIndex == link.fromPinIndex) color = GetPinColor(pin.type);
+		ne::Link(linkId, startPin, endPin, color, 2.0f * VansEditorTheme::ContentScale());
 	}
 }
 void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 {
-	ImGui::Text("Properties");
-	VansEditorWidgets::TaskSpacing();
 	if (!m_TargetGraph || m_EditState->selectedNodeId < 0)
 	{
-		ImGui::TextDisabled("Select a node to view properties.");
+		ImGui::TextDisabled(u8"选择节点查看属性，或切换到文档配置。");
 		return;
 	}
 	VansAnimGraphNode* node = m_TargetGraph->GetNode(m_EditState->selectedNodeId);
@@ -1850,7 +2138,8 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "[%s]",
 	                   VansAnimGraphNode::TypeToString(node->GetType()));
 	std::string nodeName = node->GetName();
-	if (EditStringProperty("Name", nodeName))
+	// 文档名与节点名现在同时可见，不能继续共享旧 LeftPanel 的 Name ID。
+	if (EditStringProperty("Name##Node", nodeName))
 	{
 		node->SetName(nodeName);
 		m_EditState->isDirty = true;
@@ -1861,7 +2150,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		AnimatorParamType requiredType, bool optional = true)
 	{
 		bool changed = false;
-		if (ImGui::BeginCombo(label, value.empty() ? "(none)" : value.c_str()))
+		if (auto combo = VansEditorWidgets::VansPropertyCombo(label, value.empty() ? "(none)" : value.c_str()))
 		{
 			if (optional && ImGui::Selectable("(none)", value.empty()))
 			{
@@ -1875,7 +2164,6 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 					value = parameter.name;
 					changed = true;
 				}
-			ImGui::EndCombo();
 		}
 		return changed;
 	};
@@ -1885,7 +2173,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		VansEditorWidgets::GroupHeader(label);
 		changed |= EditStringProperty("Goal ID", goal.goalId);
 		int source = static_cast<int>(goal.source);
-		if (ImGui::Combo("Source", &source, "Binding\0Parameters\0Fixed Model Space\0Pose Bone\0"))
+		if (VansEditorWidgets::PropertyRow("Source", [&] { return ImGui::Combo("Source", &source, "Binding\0Parameters\0Fixed Model Space\0Pose Bone\0"); }))
 		{
 			goal.source = static_cast<AnimationGoalSource>(source);
 			changed = true;
@@ -1910,14 +2198,14 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		}
 		else
 		{
-			changed |= ImGui::DragFloat3("Position", &goal.fixedPositionModel.x, 0.01f);
-			changed |= ImGui::DragFloat4("Rotation (xyzw)", &goal.fixedRotationModel.x, 0.01f);
+			changed |= VansEditorWidgets::PropertyRow("Position", [&] { return ImGui::DragFloat3("Position", &goal.fixedPositionModel.x, 0.01f); });
+			changed |= VansEditorWidgets::PropertyRow("Rotation (xyzw)", [&] { return ImGui::DragFloat4("Rotation (xyzw)", &goal.fixedRotationModel.x, 0.01f); });
 
 		}
 		changed |= EditStringProperty("Pole Bone", goal.poleBoneName);
-		changed |= ImGui::DragFloat3("Pole Offset (Local)", &goal.poleOffsetLocal.x, 0.1f);
-		changed |= ImGui::SliderFloat("Position Weight", &goal.fixedPositionWeight, 0.0f, 1.0f);
-		changed |= ImGui::SliderFloat("Rotation Weight", &goal.fixedRotationWeight, 0.0f, 1.0f);
+		changed |= VansEditorWidgets::PropertyRow("Pole Offset (Local)", [&] { return ImGui::DragFloat3("Pole Offset (Local)", &goal.poleOffsetLocal.x, 0.1f); });
+		changed |= VansEditorWidgets::PropertyRow("Position Weight", [&] { return ImGui::SliderFloat("Position Weight", &goal.fixedPositionWeight, 0.0f, 1.0f); });
+		changed |= VansEditorWidgets::PropertyRow("Rotation Weight", [&] { return ImGui::SliderFloat("Rotation Weight", &goal.fixedRotationWeight, 0.0f, 1.0f); });
 		changed |= editParameterBinding("Weight Parameter", goal.weightParameter, AnimatorParamType::Float);
 		changed |= EditStringProperty("Weight Curve", goal.weightCurve);
 		if (goal.source == AnimationGoalSource::PoseBone)
@@ -1932,7 +2220,8 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		{
 			ImGui::PushID(index + 24000);
 			changed |= EditStringProperty("ID", values[static_cast<std::size_t>(index)]);
-			if (ImGui::SameLine(); ImGui::SmallButton("Remove"))
+			VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Remove").x + ImGui::GetStyle().FramePadding.x*2);
+			if (ImGui::SmallButton("Remove"))
 			{
 				values.erase(values.begin() + index);
 				changed = true;
@@ -1953,7 +2242,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	case VansAnimGraphNodeType::LayeredBlendPerBone:
 	{
 		int curveMode = static_cast<int>(node->m_LayerCurveMode);
-		if (ImGui::Combo("Curves", &curveMode, "Base Only\0Override\0Blend\0Normalize\0Min\0Max\0Accumulate\0"))
+		if (VansEditorWidgets::PropertyRow("Curves", [&] { return ImGui::Combo("Curves", &curveMode, "Base Only\0Override\0Blend\0Normalize\0Min\0Max\0Accumulate\0"); }))
 		{ node->m_LayerCurveMode = static_cast<VansLayerCurveMode>(curveMode); m_EditState->isDirty = true; }
 		if (ImGui::Checkbox("Linear Rotation Blend", &node->m_LinearRotationBlend)) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Mesh Space Rotation Only", &node->m_MeshSpaceRotationOnly))
@@ -1966,7 +2255,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 			}
 			m_EditState->isDirty = true;
 		}
-		if (ImGui::SliderFloat("Weight", &node->m_LayerFixedWeight, 0, 1)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::SliderFloat("Weight", &node->m_LayerFixedWeight, 0, 1); })) m_EditState->isDirty = true;
 		if (EditStringProperty("Weight Parameter", node->m_LayerWeightParameter)) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Use Weight Parameter", &node->m_UseLayerWeightParameter)) m_EditState->isDirty = true;
 		break;
@@ -1976,21 +2265,21 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		auto* n = static_cast<AnimGraphClipNode*>(node);
 		if (EditStringProperty("Clip", n->m_ClipName)) m_EditState->isDirty = true;
 		if (EditStringProperty("Sync Group", n->m_SyncGroup)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Speed", &n->m_Speed, 0.01f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Speed", [&] { return ImGui::DragFloat("Speed", &n->m_Speed, 0.01f); })) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Loop", &n->m_Loop)) m_EditState->isDirty = true;
 		if (EditStringProperty("Sample Time Parameter (seconds)", n->m_SampleTimeParameter)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Sample Time (-1 = playback)", &n->m_SampleTime,.001f,-1,1000)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Sample Time (-1 = playback)", [&] { return ImGui::DragFloat("Sample Time (-1 = playback)", &n->m_SampleTime,.001f,-1,1000); })) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("External Time Motion / Events", &n->m_SampleTimeOutputs)) m_EditState->isDirty = true;
 		if(EditStringProperty("Sample Epoch Parameter",n->m_SampleEpochParameter))m_EditState->isDirty=true;
 		if(ImGui::Checkbox("Traverse From Zero On Epoch",&n->m_SampleFromZeroOnEpoch))m_EditState->isDirty=true;
 		if(ImGui::Checkbox("Root Translation In Reference Frame",&n->m_RootMotionReferenceSpace))m_EditState->isDirty=true;
-		if (ImGui::DragFloat("Start Position (seconds)", &n->m_StartPosition,.001f,0,1000)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Start Position (seconds)", [&] { return ImGui::DragFloat("Start Position (seconds)", &n->m_StartPosition,.001f,0,1000); })) m_EditState->isDirty = true;
 		if (EditStringProperty("Loop Parameter (bool)", n->m_LoopParameter)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Additive Reference Time (-1 = off)", &n->m_AdditiveReferenceTime,.01f,-1,1000)) m_EditState->isDirty=true;
+		if (VansEditorWidgets::PropertyRow("Additive Reference Time (-1 = off)", [&] { return ImGui::DragFloat("Additive Reference Time (-1 = off)", &n->m_AdditiveReferenceTime,.01f,-1,1000); })) m_EditState->isDirty=true;
 		if (EditStringProperty("Additive Reference Clip (empty = self)", n->m_AdditiveReferenceClip)) m_EditState->isDirty=true;
 		{
 			int mode=static_cast<int>(n->m_AdditiveMode);
-			if(ImGui::Combo("Additive Mode",&mode,"Local: spherical, post multiply\0Local: linear, pre multiply\0Mesh rotation: linear\0Local: spherical, pre multiply\0"))
+			if(VansEditorWidgets::PropertyRow("Additive Mode", [&] { return ImGui::Combo("Additive Mode",&mode,"Local: spherical, post multiply\0Local: linear, pre multiply\0Mesh rotation: linear\0Local: spherical, pre multiply\0"); }))
 			{n->m_AdditiveMode=static_cast<VansGraphics::VansAdditivePoseMode>(mode);m_EditState->isDirty=true;}
 		}
 		break;
@@ -1999,21 +2288,21 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	{
 		auto* n = static_cast<AnimGraphBlendNode*>(node);
 		if (EditStringProperty("Parameter", n->m_ParamName)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Fixed Alpha", &n->m_FixedAlpha, 0.0f, 1.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Fixed Alpha", [&] { return ImGui::SliderFloat("Fixed Alpha", &n->m_FixedAlpha, 0.0f, 1.0f); })) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Map Alpha Range", &n->m_MapAlpha)) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Linear Rotation Blend", &n->m_LinearRotationBlend)) m_EditState->isDirty = true;
 		if (n->m_MapAlpha)
 		{
-			if (ImGui::DragFloat("Input Minimum", &n->m_AlphaInMin, .01f)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("Input Maximum", &n->m_AlphaInMax, .01f)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("Output Minimum", &n->m_AlphaOutMin, .01f)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("Output Maximum", &n->m_AlphaOutMax, .01f)) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Input Minimum", [&] { return ImGui::DragFloat("Input Minimum", &n->m_AlphaInMin, .01f); })) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Input Maximum", [&] { return ImGui::DragFloat("Input Maximum", &n->m_AlphaInMax, .01f); })) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Output Minimum", [&] { return ImGui::DragFloat("Output Minimum", &n->m_AlphaOutMin, .01f); })) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Output Maximum", [&] { return ImGui::DragFloat("Output Maximum", &n->m_AlphaOutMax, .01f); })) m_EditState->isDirty = true;
 		}
 		if (ImGui::Checkbox("Interpolate Alpha", &n->m_InterpolateAlpha)) m_EditState->isDirty = true;
 		if (n->m_InterpolateAlpha)
 		{
-			if (ImGui::DragFloat("Increasing Speed", &n->m_AlphaSpeedIncreasing, .1f, 0, 100)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("Decreasing Speed", &n->m_AlphaSpeedDecreasing, .1f, 0, 100)) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Increasing Speed", [&] { return ImGui::DragFloat("Increasing Speed", &n->m_AlphaSpeedIncreasing, .1f, 0, 100); })) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Decreasing Speed", [&] { return ImGui::DragFloat("Decreasing Speed", &n->m_AlphaSpeedDecreasing, .1f, 0, 100); })) m_EditState->isDirty = true;
 		}
 		if (ImGui::Checkbox("Use Parameter", &n->m_UseParam)) m_EditState->isDirty = true;
 		break;
@@ -2021,7 +2310,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	case VansAnimGraphNodeType::MultiWayBlend:
 	{
 		int count = static_cast<int>(node->m_WeightParameters.size());
-		if (ImGui::InputInt("Pose Count", &count))
+		if (VansEditorWidgets::PropertyRow("Pose Count", [&] { return ImGui::InputInt("Pose Count", &count); }))
 		{
 			node->m_WeightParameters.resize(static_cast<size_t>(std::clamp(count, 1, 32)));
 			m_EditState->isDirty = true;
@@ -2037,18 +2326,18 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	case VansAnimGraphNodeType::ModifyCurve:
 	{
 		int mode=static_cast<int>(node->m_CurveMode);
-		if (ImGui::Combo("Mode",&mode,"Blend\0Scale\0"))
+		if (VansEditorWidgets::PropertyRow("Mode", [&] { return ImGui::Combo("Mode",&mode,"Blend\0Scale\0"); }))
 		{ node->m_CurveMode=static_cast<VansGraphics::VansCurveModifyMode>(mode); m_EditState->isDirty=true; }
-		if (ImGui::DragFloat("Alpha",&node->m_CurveAlpha,.01f,0,1)) m_EditState->isDirty=true;
+		if (VansEditorWidgets::PropertyRow("Alpha", [&] { return ImGui::DragFloat("Alpha",&node->m_CurveAlpha,.01f,0,1); })) m_EditState->isDirty=true;
 		if (EditStringProperty("Alpha Parameter",node->m_CurveAlphaParameter)) m_EditState->isDirty=true;
 		int count=static_cast<int>(node->m_Curves.size());
-		if (ImGui::InputInt("Curve Count",&count))
+		if (VansEditorWidgets::PropertyRow("Curve Count", [&] { return ImGui::InputInt("Curve Count",&count); }))
 		{ node->m_Curves.resize(static_cast<size_t>(std::clamp(count,0,256))); m_EditState->isDirty=true; }
 		for (int i=0;i<static_cast<int>(node->m_Curves.size());++i)
 		{
 			ImGui::PushID(i); auto& c=node->m_Curves[i];
 			if (EditStringProperty("Curve",c.name)) m_EditState->isDirty=true;
-			if (ImGui::DragFloat("Value",&c.value,.01f)) m_EditState->isDirty=true;
+			if (VansEditorWidgets::PropertyRow("Value", [&] { return ImGui::DragFloat("Value",&c.value,.01f); })) m_EditState->isDirty=true;
 			if (EditStringProperty("Value Parameter",c.parameter)) m_EditState->isDirty=true;
 			ImGui::PopID();
 		}
@@ -2058,12 +2347,12 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	{
 		if(EditStringProperty("Bone",node->m_BoneScaleName))m_EditState->isDirty=true;
 		float scale[]={node->m_BoneScaleX,node->m_BoneScaleY,node->m_BoneScaleZ};
-		if(ImGui::DragFloat3("Scale Multiplier",scale,.01f))
+		if(VansEditorWidgets::PropertyRow("Scale Multiplier", [&] { return ImGui::DragFloat3("Scale Multiplier",scale,.01f); }))
 		{
 			node->m_BoneScaleX=scale[0];node->m_BoneScaleY=scale[1];node->m_BoneScaleZ=scale[2];
 			m_EditState->isDirty=true;
 		}
-		if(ImGui::DragFloat("Alpha",&node->m_BoneScaleAlpha,.01f,0,1))m_EditState->isDirty=true;
+		if(VansEditorWidgets::PropertyRow("Alpha", [&] { return ImGui::DragFloat("Alpha",&node->m_BoneScaleAlpha,.01f,0,1); }))m_EditState->isDirty=true;
 		if(EditStringProperty("Alpha Parameter",node->m_BoneScaleAlphaParameter))m_EditState->isDirty=true;
 		break;
 	}
@@ -2073,7 +2362,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		if(EditStringProperty("Position Parameter",node->m_BonePositionParameter))m_EditState->isDirty=true;
 		if(EditStringProperty("Rotation Parameter",node->m_BoneRotationParameter))m_EditState->isDirty=true;
 		if(EditStringProperty("Alpha Parameter",node->m_BoneTransformAlphaParameter))m_EditState->isDirty=true;
-		if(ImGui::DragFloat("Alpha",&node->m_BoneTransformAlpha,.01f,0,1))m_EditState->isDirty=true;
+		if(VansEditorWidgets::PropertyRow("Alpha", [&] { return ImGui::DragFloat("Alpha",&node->m_BoneTransformAlpha,.01f,0,1); }))m_EditState->isDirty=true;
 		if(ImGui::Checkbox("Add Position",&node->m_BonePositionAdditive))m_EditState->isDirty=true;
 		if(ImGui::Checkbox("Add Rotation",&node->m_BoneRotationAdditive))m_EditState->isDirty=true;
 		if(ImGui::Checkbox("World Space",&node->m_BoneTransformWorldSpace))m_EditState->isDirty=true;
@@ -2115,28 +2404,29 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		{
 			auto& g=n->m_SampleGrid;
 			int dimensions[2]={g.columns,g.rows};
-			if(ImGui::InputInt2("Grid Points X/Y",dimensions))
+			if(VansEditorWidgets::PropertyRow("Grid Points X/Y", [&] { return ImGui::InputInt2("Grid Points X/Y",dimensions); }))
 			{
 				g.columns=std::clamp(dimensions[0],2,128);g.rows=std::clamp(dimensions[1],2,128);
 				g.cells.resize(size_t(g.columns)*g.rows,{{0,1}});
 				m_EditState->isDirty=true;
 			}
-			if(ImGui::DragFloat("Grid Min X",&g.minX,.01f))m_EditState->isDirty=true;
-			if(ImGui::DragFloat("Grid Max X",&g.maxX,.01f))m_EditState->isDirty=true;
-			if(ImGui::DragFloat("Grid Min Y",&g.minY,.01f))m_EditState->isDirty=true;
-			if(ImGui::DragFloat("Grid Max Y",&g.maxY,.01f))m_EditState->isDirty=true;
+			if(VansEditorWidgets::PropertyRow("Grid Min X", [&] { return ImGui::DragFloat("Grid Min X",&g.minX,.01f); }))m_EditState->isDirty=true;
+			if(VansEditorWidgets::PropertyRow("Grid Max X", [&] { return ImGui::DragFloat("Grid Max X",&g.maxX,.01f); }))m_EditState->isDirty=true;
+			if(VansEditorWidgets::PropertyRow("Grid Min Y", [&] { return ImGui::DragFloat("Grid Min Y",&g.minY,.01f); }))m_EditState->isDirty=true;
+			if(VansEditorWidgets::PropertyRow("Grid Max Y", [&] { return ImGui::DragFloat("Grid Max Y",&g.maxY,.01f); }))m_EditState->isDirty=true;
 			for(size_t i=0;i<g.cells.size();++i)
 			{
 				ImGui::PushID(static_cast<int>(i));
 				if(ImGui::TreeNode("Grid Point","Point %d",static_cast<int>(i)))
 				{
 					auto& cell=g.cells[i];int count=static_cast<int>(cell.size());
-					if(ImGui::SliderInt("Influences",&count,1,3)){cell.resize(count);m_EditState->isDirty=true;}
+					if(VansEditorWidgets::PropertyRow("Influences", [&] { return ImGui::SliderInt("Influences",&count,1,3); }))
+					{cell.resize(count);m_EditState->isDirty=true;}
 					for(size_t j=0;j<cell.size();++j)
 					{
 						ImGui::PushID(static_cast<int>(j));
-						if(ImGui::InputInt("Sample Index",&cell[j].sampleIndex))m_EditState->isDirty=true;
-						if(ImGui::DragFloat("Weight",&cell[j].weight,.01f,0,1))m_EditState->isDirty=true;
+						if(VansEditorWidgets::PropertyRow("Sample Index", [&] { return ImGui::InputInt("Sample Index",&cell[j].sampleIndex); }))m_EditState->isDirty=true;
+						if(VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::DragFloat("Weight",&cell[j].weight,.01f,0,1); }))m_EditState->isDirty=true;
 						ImGui::PopID();
 					}
 					ImGui::TreePop();
@@ -2144,11 +2434,11 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 				ImGui::PopID();
 			}
 		}
-		if (ImGui::Checkbox("Synchronize Clip Samples", &n->m_SynchronizeSamples)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow(u8"同步采样", [&] { return ImGui::Checkbox("Synchronize Clip Samples", &n->m_SynchronizeSamples); })) m_EditState->isDirty = true;
 		if (EditStringProperty("Sync Group", n->m_SyncGroup)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Start Position", &n->m_StartPosition, 0.0f, 1.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("X Cubic Filter Window", &n->m_CubicFilterWindowX, 0.01f, 0, 10)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Y Cubic Filter Window", &n->m_CubicFilterWindowY, 0.01f, 0, 10)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Start Position", [&] { return ImGui::SliderFloat("Start Position", &n->m_StartPosition, 0.0f, 1.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("X Cubic Filter Window", [&] { return ImGui::DragFloat("X Cubic Filter Window", &n->m_CubicFilterWindowX, 0.01f, 0, 10); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Y Cubic Filter Window", [&] { return ImGui::DragFloat("Y Cubic Filter Window", &n->m_CubicFilterWindowY, 0.01f, 0, 10); })) m_EditState->isDirty = true;
 		ImGui::Text("Samples: %d", static_cast<int>(n->m_BlendSpaceSamples.size()));
 		for (int index = 0; index < static_cast<int>(n->m_BlendSpaceSamples.size()); ++index)
 		{
@@ -2162,16 +2452,16 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	case VansAnimGraphNodeType::IfCondition:
 	{
 		auto* n = static_cast<AnimGraphIfConditionNode*>(node);
-		const char* opStr[] = { ">", "<", "==", "!=", ">=", "<=" };
+		const char* opStr[] = { ">", "<", "==", "!=", ">=", "<=", "abs >=", "abs <" };
 		if (EditStringProperty("Parameter", n->m_ParamName)) m_EditState->isDirty = true;
 		int operation = static_cast<int>(n->m_CompareOp);
-		if (ImGui::Combo("Operation", &operation, opStr, 6))
+		if (VansEditorWidgets::PropertyRow("Operation", [&] { return ImGui::Combo("Operation", &operation, opStr, IM_ARRAYSIZE(opStr)); }))
 		{
 			n->m_CompareOp = static_cast<CompareOp>(operation);
 			m_EditState->isDirty = true;
 		}
-		if (ImGui::DragFloat("Float Value", &n->m_FloatVal, 0.01f)) m_EditState->isDirty = true;
-		if (ImGui::InputInt("Int Value", &n->m_IntVal)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Float Value", [&] { return ImGui::DragFloat("Float Value", &n->m_FloatVal, 0.01f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Int Value", [&] { return ImGui::InputInt("Int Value", &n->m_IntVal); })) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Bool Value", &n->m_BoolVal)) m_EditState->isDirty = true;
 		break;
 	}
@@ -2179,7 +2469,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	{
 		auto* n = static_cast<AnimGraphSwitchNode*>(node);
 		if (EditStringProperty("Parameter", n->m_ParamName)) m_EditState->isDirty = true;
-		if (ImGui::InputInt("Case Count", &n->m_CaseCount))
+		if (VansEditorWidgets::PropertyRow("Case Count", [&] { return ImGui::InputInt("Case Count", &n->m_CaseCount); }))
 		{
 			n->m_CaseCount = (std::max)(1, n->m_CaseCount);
 			m_EditState->isDirty = true;
@@ -2191,7 +2481,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		auto* n = node;
 		if (EditStringProperty("Enum Parameter", n->m_ParamName)) m_EditState->isDirty = true;
 		int count = static_cast<int>(n->m_EnumValues.size());
-		if (ImGui::InputInt("Enum Case Count", &count))
+		if (VansEditorWidgets::PropertyRow("Enum Case Count", [&] { return ImGui::InputInt("Enum Case Count", &count); }))
 		{
 			n->m_EnumValues.resize(static_cast<std::size_t>(std::clamp(count, 1, 32)));
 			n->m_BlendTimes.resize(n->m_EnumValues.size() + 1, .2f);
@@ -2199,19 +2489,23 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		}
 		if (n->m_BlendTimes.size() != n->m_EnumValues.size() + 1)
 			n->m_BlendTimes.resize(n->m_EnumValues.size() + 1, .2f);
-		if (ImGui::DragFloat("Default Blend Time", &n->m_BlendTimes[0], .01f, 0.0f, 10.0f))
+		if (VansEditorWidgets::PropertyRow("Default Blend Time", [&] { return ImGui::DragFloat("Default Blend Time", &n->m_BlendTimes[0], .01f, 0.0f, 10.0f); }))
 			m_EditState->isDirty = true;
 		for (std::size_t index = 0; index < n->m_EnumValues.size(); ++index)
 		{
 			ImGui::PushID(static_cast<int>(index));
-			if (ImGui::InputInt("Enum Value", &n->m_EnumValues[index])) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("Blend Time", &n->m_BlendTimes[index + 1], .01f, 0.0f, 10.0f))
+			if (VansEditorWidgets::PropertyRow("Enum Value", [&] { return ImGui::InputInt("Enum Value", &n->m_EnumValues[index]); })) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Blend Time", [&] { return ImGui::DragFloat("Blend Time", &n->m_BlendTimes[index + 1], .01f, 0.0f, 10.0f); }))
 				m_EditState->isDirty = true;
 			ImGui::PopID();
 		}
 		if (ImGui::Checkbox("Hermite Cubic", &n->m_HermiteCubic)) m_EditState->isDirty = true;
 		break;
 	}
+	case VansAnimGraphNodeType::SaveCachedPose:
+	case VansAnimGraphNodeType::UseCachedPose:
+		if (EditStringProperty("Cache Name", node->m_CacheName)) m_EditState->isDirty = true;
+		break;
 	case VansAnimGraphNodeType::PoseSnapshot:
 	{
 		if (EditStringProperty("Snapshot Name", node->m_CacheName)) m_EditState->isDirty = true;
@@ -2222,11 +2516,11 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		auto* n = static_cast<AnimGraphAdditiveBlendNode*>(node);
 		{
 			int mode=static_cast<int>(n->m_AdditiveMode);
-			if(ImGui::Combo("Additive Mode",&mode,"Local: spherical, post multiply\0Local: linear, pre multiply\0Mesh rotation: linear\0Local: spherical, pre multiply\0"))
+			if(VansEditorWidgets::PropertyRow("Additive Mode", [&] { return ImGui::Combo("Additive Mode",&mode,"Local: spherical, post multiply\0Local: linear, pre multiply\0Mesh rotation: linear\0Local: spherical, pre multiply\0"); }))
 			{n->m_AdditiveMode=static_cast<VansGraphics::VansAdditivePoseMode>(mode);m_EditState->isDirty=true;}
 		}
 		if (EditStringProperty("Parameter", n->m_ParamName)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Weight", &n->m_FixedWeight, 0.0f, 1.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::SliderFloat("Weight", &n->m_FixedWeight, 0.0f, 1.0f); })) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Use Parameter", &n->m_UseParam)) m_EditState->isDirty = true;
 		if(n->m_AdditiveMode==VansGraphics::VansAdditivePoseMode::LocalSphericalLeft)
 		{
@@ -2239,7 +2533,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 			{
 				if(EditStringProperty("Mask ID",n->m_AdditiveBoneMask.id))m_EditState->isDirty=true;
 				if(EditStringProperty("Mask Name",n->m_AdditiveBoneMask.name))m_EditState->isDirty=true;
-				if(ImGui::SliderFloat("Mask Default Weight",&n->m_AdditiveBoneMask.defaultWeight,0,1))m_EditState->isDirty=true;
+				if(VansEditorWidgets::PropertyRow("Mask Default Weight", [&] { return ImGui::SliderFloat("Mask Default Weight",&n->m_AdditiveBoneMask.defaultWeight,0,1); }))m_EditState->isDirty=true;
 				ImGui::Text("Explicit weights: %zu, TRS channels: %zu",n->m_AdditiveBoneMask.explicitWeights.size(),n->m_AdditiveBoneMask.explicitChannelWeights.size());
 			}
 		}
@@ -2258,24 +2552,24 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		if(ImGui::Checkbox("Retain Current Mask Weights",&node->m_HistoryRetainCurrentMaskWeights))m_EditState->isDirty=true;
 		if(ImGui::Checkbox("Union Mask Coverage",&node->m_HistoryUnionCoverage))m_EditState->isDirty=true;
 		if(ImGui::Checkbox("Align Root Children To World",&node->m_HistoryAlignRootChildren))m_EditState->isDirty=true;
-		if(ImGui::DragFloat("Damping Seconds",&node->m_HistoryDampingSeconds,.001f,0,10))m_EditState->isDirty=true;
+		if(VansEditorWidgets::PropertyRow("Damping Seconds", [&] { return ImGui::DragFloat("Damping Seconds",&node->m_HistoryDampingSeconds,.001f,0,10); }))m_EditState->isDirty=true;
 		ImGui::Text("Masks: %zu (empty = full pose)",node->m_HistoryMasks.size());
 		if(ImGui::Button("Add History Mask")){Vans::EditorAPI::VansBoneMaskDocumentDTO mask;mask.id="history-mask-"+std::to_string(node->m_HistoryMasks.size());mask.name="History Mask";mask.defaultWeight=1;node->m_HistoryMasks.push_back(std::move(mask));m_EditState->isDirty=true;}
-		for(std::size_t i=0;i<node->m_HistoryMasks.size();++i){ImGui::PushID(static_cast<int>(i));auto& mask=node->m_HistoryMasks[i];if(EditStringProperty("Mask ID",mask.id))m_EditState->isDirty=true;if(EditStringProperty("Mask Name",mask.name))m_EditState->isDirty=true;if(ImGui::SliderFloat("Default Weight",&mask.defaultWeight,0,1))m_EditState->isDirty=true;ImGui::Text("Bone weights: %zu, channels: %zu",mask.explicitWeights.size(),mask.explicitChannelWeights.size());ImGui::PopID();}
-		if(node->m_HistoryDampingSeconds>0){auto& mask=node->m_HistoryDampingMask;if(mask.id.empty()){mask.id="history-damping";mask.name="Damping Mask";mask.defaultWeight=1;}if(EditStringProperty("Damping Mask ID",mask.id))m_EditState->isDirty=true;if(EditStringProperty("Damping Mask Name",mask.name))m_EditState->isDirty=true;if(ImGui::SliderFloat("Damping Default Weight",&mask.defaultWeight,0,1))m_EditState->isDirty=true;}
+		for(std::size_t i=0;i<node->m_HistoryMasks.size();++i){ImGui::PushID(static_cast<int>(i));auto& mask=node->m_HistoryMasks[i];if(EditStringProperty("Mask ID",mask.id))m_EditState->isDirty=true;if(EditStringProperty("Mask Name",mask.name))m_EditState->isDirty=true;if(VansEditorWidgets::PropertyRow("Default Weight", [&] { return ImGui::SliderFloat("Default Weight",&mask.defaultWeight,0,1); }))m_EditState->isDirty=true;ImGui::Text("Bone weights: %zu, channels: %zu",mask.explicitWeights.size(),mask.explicitChannelWeights.size());ImGui::PopID();}
+		if(node->m_HistoryDampingSeconds>0){auto& mask=node->m_HistoryDampingMask;if(mask.id.empty()){mask.id="history-damping";mask.name="Damping Mask";mask.defaultWeight=1;}if(EditStringProperty("Damping Mask ID",mask.id))m_EditState->isDirty=true;if(EditStringProperty("Damping Mask Name",mask.name))m_EditState->isDirty=true;if(VansEditorWidgets::PropertyRow("Damping Default Weight", [&] { return ImGui::SliderFloat("Damping Default Weight",&mask.defaultWeight,0,1); }))m_EditState->isDirty=true;}
 		break;
 	}
 	case VansAnimGraphNodeType::Inertialization:
-		if (ImGui::DragFloat("Teleport Distance (m)", &node->m_TeleportDistance, 0.01f, 0.0f, 1000.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Teleport Distance (m)", [&] { return ImGui::DragFloat("Teleport Distance (m)", &node->m_TeleportDistance, 0.01f, 0.0f, 1000.0f); })) m_EditState->isDirty = true;
 		if(EditStringProperty("Inertial Trigger",node->m_TriggerParameter))m_EditState->isDirty=true;
 		if(EditStringProperty("Duration Parameter",node->m_DurationParameter))m_EditState->isDirty=true;
-		if(ImGui::DragFloat("Inertial Duration",&node->m_Duration,.01f,0,10))m_EditState->isDirty=true;
+		if(VansEditorWidgets::PropertyRow("Inertial Duration", [&] { return ImGui::DragFloat("Inertial Duration",&node->m_Duration,.01f,0,10); }))m_EditState->isDirty=true;
 		break;
 	case VansAnimGraphNodeType::SpeedScale:
 	{
 		auto* n = static_cast<AnimGraphSpeedScaleNode*>(node);
 		if (EditStringProperty("Parameter", n->m_ParamName)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Speed", &n->m_FixedSpeed, 0.01f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Speed", [&] { return ImGui::DragFloat("Speed", &n->m_FixedSpeed, 0.01f); })) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Use Parameter", &n->m_UseParam)) m_EditState->isDirty = true;
 		break;
 	}
@@ -2285,7 +2579,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		auto chooseState = [&](const char* label, std::string& value, bool allowAny)
 		{
 			bool changed = false;
-			if (ImGui::BeginCombo(label, value.empty() ? "(none)" : value.c_str()))
+			if (auto combo = VansEditorWidgets::VansPropertyCombo(label, value.empty() ? "(none)" : value.c_str()))
 			{
 				if (allowAny && ImGui::Selectable("Any State (*)", value == "*"))
 				{
@@ -2298,14 +2592,13 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 						value = state.name;
 						changed = true;
 					}
-				ImGui::EndCombo();
 			}
 			return changed;
 		};
 		auto chooseClip = [&](const char* label, std::string& value)
 		{
 			bool changed = false;
-			if (ImGui::BeginCombo(label, value.empty() ? "(none)" : value.c_str()))
+			if (auto combo = VansEditorWidgets::VansPropertyCombo(label, value.empty() ? "(none)" : value.c_str()))
 			{
 				for (const AnimatorClipRef& clip : m_EditState->clipRefs)
 					if (ImGui::Selectable(clip.name.c_str(), clip.name == value))
@@ -2313,7 +2606,6 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 						value = clip.name;
 						changed = true;
 					}
-				ImGui::EndCombo();
 			}
 			return changed;
 		};
@@ -2321,17 +2613,27 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		VansEditorWidgets::GroupHeader("States");
 		if (ImGui::Checkbox("Skip First Update Transition", &n->m_SkipFirstUpdateTransition)) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Linear Rotation Blend", &n->m_LinearRotationBlend)) m_EditState->isDirty = true;
-		if (ImGui::InputInt("Max Transitions Per Frame", &n->m_MaxTransitionsPerFrame))
+		if (VansEditorWidgets::PropertyRow("Max Transitions Per Frame", [&] { return ImGui::InputInt("Max Transitions Per Frame", &n->m_MaxTransitionsPerFrame); }))
 		{
 			n->m_MaxTransitionsPerFrame = std::max(1, n->m_MaxTransitionsPerFrame);
 			m_EditState->isDirty = true;
 		}
-		for (int index = 0; index < static_cast<int>(n->m_States.size()); ++index)
 		{
-			ImGui::PushID(index + 8100);
-			if (ImGui::Selectable(n->m_States[index].name.c_str(), m_SelectedStateIndex == index))
-				m_SelectedStateIndex = index;
-			ImGui::PopID();
+			const VansEditorWidgets::VansPanelIdentity originalIdentity;
+			const float rows = static_cast<float>(std::clamp<size_t>(n->m_States.size(), 1, 6));
+			ImGui::BeginChild("##states-list", ImVec2(0, rows * ImGui::GetTextLineHeightWithSpacing() +
+				ImGui::GetStyle().WindowPadding.y * 2), true);
+			{
+				VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+				for (int index = 0; index < static_cast<int>(n->m_States.size()); ++index)
+				{
+					ImGui::PushID(index + 8100);
+					if (ImGui::Selectable(n->m_States[index].name.c_str(), m_SelectedStateIndex == index))
+						m_SelectedStateIndex = index;
+					ImGui::PopID();
+				}
+			}
+			ImGui::EndChild();
 		}
 		if (ImGui::SmallButton("+ State"))
 		{
@@ -2384,17 +2686,17 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 			}
 			if (state.conduit && EditStringProperty("Entry Bool Parameter", state.entryConditionParameter)) m_EditState->isDirty = true;
 			if (chooseClip("Clip", state.clipName)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("Speed", &state.speed, 0.01f)) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Speed", [&] { return ImGui::DragFloat("Speed", &state.speed, 0.01f); })) m_EditState->isDirty = true;
 			if (EditStringProperty("Speed Parameter", state.speedParameter)) m_EditState->isDirty = true;
-			if (ImGui::InputInt("Pose Node Id", &state.poseNodeId)) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Pose Node Id", [&] { return ImGui::InputInt("Pose Node Id", &state.poseNodeId); })) m_EditState->isDirty = true;
 			if (ImGui::Checkbox("Always Reset On Entry", &state.alwaysResetOnEntry)) m_EditState->isDirty = true;
 			if (EditStringProperty("Entered Event", state.enteredEvent)) m_EditState->isDirty = true;
 			if (EditStringProperty("Left Event", state.leftEvent)) m_EditState->isDirty = true;
 			if (EditStringProperty("Fully Blended Event", state.fullyBlendedEvent)) m_EditState->isDirty = true;
 			if (ImGui::Checkbox("Loop", &state.loop)) m_EditState->isDirty = true;
 			if (ImGui::Checkbox("Root Motion", &state.rootMotion)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("Start Time", &state.startTime, 0.01f, 0.0f)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("End Time (-1 = Clip End)", &state.endTime, 0.01f, -1.0f)) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Start Time", [&] { return ImGui::DragFloat("Start Time", &state.startTime, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("End Time (-1 = Clip End)", [&] { return ImGui::DragFloat("End Time (-1 = Clip End)", &state.endTime, 0.01f, -1.0f); })) m_EditState->isDirty = true;
 			if (ImGui::RadioButton("Default State", n->m_DefaultStateName == state.name))
 			{
 				n->m_DefaultStateName = state.name;
@@ -2420,17 +2722,27 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		}
 
 		VansEditorWidgets::GroupHeader("Transitions");
-		for (int index = 0; index < static_cast<int>(n->m_Transitions.size()); ++index)
 		{
-			const AnimatorTransition& transition = n->m_Transitions[index];
-			const std::string label = transition.fromState + " -> " + transition.toState;
-			ImGui::PushID(index + 9100);
-			if (ImGui::Selectable(label.c_str(), m_SelectedTransitionIndex == index))
+			const VansEditorWidgets::VansPanelIdentity originalIdentity;
+			const float rows = static_cast<float>(std::clamp<size_t>(n->m_Transitions.size(), 1, 6));
+			ImGui::BeginChild("##transitions-list", ImVec2(0, rows * ImGui::GetTextLineHeightWithSpacing() +
+				ImGui::GetStyle().WindowPadding.y * 2), true);
 			{
-				m_SelectedTransitionIndex = index;
-				m_SelectedConditionIndex = -1;
+				VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+				for (int index = 0; index < static_cast<int>(n->m_Transitions.size()); ++index)
+				{
+					const AnimatorTransition& transition = n->m_Transitions[index];
+					const std::string label = transition.fromState + " -> " + transition.toState;
+					ImGui::PushID(index + 9100);
+					if (ImGui::Selectable(label.c_str(), m_SelectedTransitionIndex == index))
+					{
+						m_SelectedTransitionIndex = index;
+						m_SelectedConditionIndex = -1;
+					}
+					ImGui::PopID();
+				}
 			}
-			ImGui::PopID();
+			ImGui::EndChild();
 		}
 		if (!n->m_States.empty() && ImGui::SmallButton("+ Transition"))
 		{
@@ -2452,7 +2764,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 			ImGui::PushID("TransitionInspector");
 			if (chooseState("From", transition.fromState, true)) m_EditState->isDirty = true;
 			if (chooseState("To", transition.toState, false)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat("Blend Duration", &transition.blendDuration, 0.01f, 0.0f)) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Blend Duration", [&] { return ImGui::DragFloat("Blend Duration", &transition.blendDuration, 0.01f, 0.0f); })) m_EditState->isDirty = true;
 			if (ImGui::Checkbox("Require Fully Blended Source", &transition.requireSourceFullyBlended)) m_EditState->isDirty = true;
 			if (ImGui::Checkbox("Wait For Relevant Clip End", &transition.requireRelevantClipFinished)) m_EditState->isDirty = true;
 			if (ImGui::Checkbox("Inertialization", &transition.inertialization)) m_EditState->isDirty = true;
@@ -2461,16 +2773,16 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 				transition.blendCurve = { {0, 0, 0, 0}, {1, 1, 0, 0} };
 				m_EditState->isDirty = true;
 			}
-			ImGui::SameLine();
+			VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Use Linear Blend").x + ImGui::GetStyle().FramePadding.x*2);
 			if (ImGui::Button("Use Linear Blend")) { transition.blendCurve.clear(); m_EditState->isDirty = true; }
 			for (size_t keyIndex = 0; keyIndex < transition.blendCurve.size(); ++keyIndex)
 			{
 				ImGui::PushID(static_cast<int>(keyIndex));
 				auto& key = transition.blendCurve[keyIndex];
-				if (ImGui::DragFloat("Time", &key.time, 0.01f, 0, 1)) m_EditState->isDirty = true;
-				if (ImGui::DragFloat("Value", &key.value, 0.01f)) m_EditState->isDirty = true;
-				if (ImGui::DragFloat("Arrive Tangent", &key.arriveTangent, 0.01f)) m_EditState->isDirty = true;
-				if (ImGui::DragFloat("Leave Tangent", &key.leaveTangent, 0.01f)) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Time", [&] { return ImGui::DragFloat("Time", &key.time, 0.01f, 0, 1); })) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Value", [&] { return ImGui::DragFloat("Value", &key.value, 0.01f); })) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Arrive Tangent", [&] { return ImGui::DragFloat("Arrive Tangent", &key.arriveTangent, 0.01f); })) m_EditState->isDirty = true;
+				if (VansEditorWidgets::PropertyRow("Leave Tangent", [&] { return ImGui::DragFloat("Leave Tangent", &key.leaveTangent, 0.01f); })) m_EditState->isDirty = true;
 				ImGui::PopID();
 			}
 			if (ImGui::TreeNode("Duration Scale Curve"))
@@ -2480,10 +2792,10 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 				for (size_t i=0;i<transition.durationScaleCurve.size();++i)
 				{
 					ImGui::PushID(static_cast<int>(i)); auto& key=transition.durationScaleCurve[i];
-					if (ImGui::DragFloat("Time",&key.time,.01f,0,1)) m_EditState->isDirty=true;
-					if (ImGui::DragFloat("Value",&key.value,.01f,0,1)) m_EditState->isDirty=true;
-					if (ImGui::DragFloat("Arrive Tangent",&key.arriveTangent,.01f)) m_EditState->isDirty=true;
-					if (ImGui::DragFloat("Leave Tangent",&key.leaveTangent,.01f)) m_EditState->isDirty=true;
+					if (VansEditorWidgets::PropertyRow("Time", [&] { return ImGui::DragFloat("Time",&key.time,.01f,0,1); })) m_EditState->isDirty=true;
+					if (VansEditorWidgets::PropertyRow("Value", [&] { return ImGui::DragFloat("Value",&key.value,.01f,0,1); })) m_EditState->isDirty=true;
+					if (VansEditorWidgets::PropertyRow("Arrive Tangent", [&] { return ImGui::DragFloat("Arrive Tangent",&key.arriveTangent,.01f); })) m_EditState->isDirty=true;
+					if (VansEditorWidgets::PropertyRow("Leave Tangent", [&] { return ImGui::DragFloat("Leave Tangent",&key.leaveTangent,.01f); })) m_EditState->isDirty=true;
 					ImGui::PopID();
 				}
 				ImGui::TreePop();
@@ -2493,8 +2805,8 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 				for (auto it = transition.boneBlendFactors.begin(); it != transition.boneBlendFactors.end();)
 				{
 					ImGui::PushID(it->first.c_str());
-					if (ImGui::DragFloat(it->first.c_str(), &it->second, 0.01f, 0.00001f, 100.0f)) m_EditState->isDirty = true;
-					ImGui::SameLine();
+					if (VansEditorWidgets::PropertyRow(it->first.c_str(), [&] { return ImGui::DragFloat(it->first.c_str(), &it->second, 0.01f, 0.00001f, 100.0f); })) m_EditState->isDirty = true;
+					VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Remove").x + ImGui::GetStyle().FramePadding.x*2);
 					const bool remove = ImGui::SmallButton("Remove");
 					ImGui::PopID();
 					if (remove) { it = transition.boneBlendFactors.erase(it); m_EditState->isDirty = true; }
@@ -2503,18 +2815,28 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 				ImGui::TreePop();
 			}
 			if (ImGui::Checkbox("Has Exit Time", &transition.hasExitTime)) m_EditState->isDirty = true;
-			if (transition.hasExitTime && ImGui::SliderFloat("Exit Time", &transition.exitTime, 0.0f, 1.0f)) m_EditState->isDirty = true;
+			if (transition.hasExitTime && VansEditorWidgets::PropertyRow("Exit Time", [&] { return ImGui::SliderFloat("Exit Time", &transition.exitTime, 0.0f, 1.0f); })) m_EditState->isDirty = true;
 			if (ImGui::Checkbox("Automatic Remaining Time", &transition.automaticRemainingTime)) m_EditState->isDirty = true;
 			if (ImGui::Checkbox("Match Any Condition (OR)", &transition.matchAnyCondition)) m_EditState->isDirty = true;
 			VansEditorWidgets::GroupHeader("Conditions");
-			for (int index = 0; index < static_cast<int>(transition.conditions.size()); ++index)
 			{
-				ImGui::PushID(index + 10100);
-				const std::string label = transition.conditions[index].paramName.empty()
-					? "(unbound)" : transition.conditions[index].paramName;
-				if (ImGui::Selectable(label.c_str(), m_SelectedConditionIndex == index))
-					m_SelectedConditionIndex = index;
-				ImGui::PopID();
+				const VansEditorWidgets::VansPanelIdentity originalIdentity;
+				const float rows = static_cast<float>(std::clamp<size_t>(transition.conditions.size(), 1, 4));
+				ImGui::BeginChild("##conditions-list", ImVec2(0, rows * ImGui::GetTextLineHeightWithSpacing() +
+					ImGui::GetStyle().WindowPadding.y * 2), true);
+				{
+					VansEditorWidgets::VansPanelIdentityScope identity(originalIdentity);
+					for (int index = 0; index < static_cast<int>(transition.conditions.size()); ++index)
+					{
+						ImGui::PushID(index + 10100);
+						const std::string label = transition.conditions[index].paramName.empty()
+							? "(unbound)" : transition.conditions[index].paramName;
+						if (ImGui::Selectable(label.c_str(), m_SelectedConditionIndex == index))
+							m_SelectedConditionIndex = index;
+						ImGui::PopID();
+					}
+				}
+				ImGui::EndChild();
 			}
 			if (ImGui::SmallButton("+ Condition"))
 			{
@@ -2535,27 +2857,29 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 			{
 				TransitionCondition& condition = transition.conditions[m_SelectedConditionIndex];
 				int conditionSource = static_cast<int>(condition.source);
-				if (ImGui::Combo("Source", &conditionSource, "Parameter\0Machine Weight\0State Elapsed Time\0"))
+				if (VansEditorWidgets::PropertyRow("Source", [&] { return ImGui::Combo("Source", &conditionSource, "Parameter\0Machine Weight\0State Elapsed Time\0"); }))
 				{
 					condition.source = static_cast<AnimatorConditionSource>(conditionSource);
 					condition.paramName.clear(); condition.machineNodeId = -1;
 					m_EditState->isDirty = true;
 				}
 				if (condition.source != AnimatorConditionSource::Parameter
-					&& ImGui::InputInt("Machine Node (-1: current)", &condition.machineNodeId)) m_EditState->isDirty = true;
-				if (condition.source == AnimatorConditionSource::Parameter && ImGui::BeginCombo("Parameter", condition.paramName.empty() ? "(none)" : condition.paramName.c_str()))
+					&& VansEditorWidgets::PropertyRow("Machine Node (-1: current)", [&] { return ImGui::InputInt("Machine Node (-1: current)", &condition.machineNodeId); })) m_EditState->isDirty = true;
+				if (condition.source == AnimatorConditionSource::Parameter)
 				{
-					for (const AnimatorParameter& parameter : m_EditState->parameters)
+					if (auto combo = VansEditorWidgets::VansPropertyCombo("Parameter", condition.paramName.empty() ? "(none)" : condition.paramName.c_str()))
 					{
-						if (parameter.type == AnimatorParamType::Vector3 || parameter.type == AnimatorParamType::Quaternion) continue;
-						if (ImGui::Selectable(parameter.name.c_str(), parameter.name == condition.paramName))
+						for (const AnimatorParameter& parameter : m_EditState->parameters)
 						{
-							condition.paramName = parameter.name;
-							condition.op = CompareOp::Equal;
-							m_EditState->isDirty = true;
+							if (parameter.type == AnimatorParamType::Vector3 || parameter.type == AnimatorParamType::Quaternion) continue;
+							if (ImGui::Selectable(parameter.name.c_str(), parameter.name == condition.paramName))
+							{
+								condition.paramName = parameter.name;
+								condition.op = CompareOp::Equal;
+								m_EditState->isDirty = true;
+							}
 						}
 					}
-					ImGui::EndCombo();
 				}
 				const auto parameter = std::find_if(m_EditState->parameters.begin(), m_EditState->parameters.end(),
 					[&](const AnimatorParameter& value) { return value.name == condition.paramName; });
@@ -2565,7 +2889,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 				if (boolean)
 				{
 					operation = condition.op == CompareOp::NotEqual ? 1 : 0;
-					if (ImGui::Combo("Operation", &operation, "Equal\0Not Equal\0"))
+					if (VansEditorWidgets::PropertyRow("Operation", [&] { return ImGui::Combo("Operation", &operation, "Equal\0Not Equal\0"); }))
 					{
 						condition.op = operation == 0 ? CompareOp::Equal : CompareOp::NotEqual;
 						m_EditState->isDirty = true;
@@ -2574,16 +2898,16 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 				}
 				else
 				{
-					if (ImGui::Combo("Operation", &operation, ">\0<\0==\0!=\0>=\0<=\0abs >=\0abs <\0"))
+					if (VansEditorWidgets::PropertyRow("Operation", [&] { return ImGui::Combo("Operation", &operation, ">\0<\0==\0!=\0>=\0<=\0abs >=\0abs <\0"); }))
 					{
 						condition.op = static_cast<CompareOp>(operation);
 						m_EditState->isDirty = true;
 					}
 					if (parameter != m_EditState->parameters.end() && parameter->type == AnimatorParamType::Int)
 					{
-						if (ImGui::InputInt("Value", &condition.intVal)) m_EditState->isDirty = true;
+						if (VansEditorWidgets::PropertyRow("Value", [&] { return ImGui::InputInt("Value", &condition.intVal); })) m_EditState->isDirty = true;
 					}
-					else if (ImGui::DragFloat("Value", &condition.floatVal, 0.01f)) m_EditState->isDirty = true;
+					else if (VansEditorWidgets::PropertyRow("Value", [&] { return ImGui::DragFloat("Value", &condition.floatVal, 0.01f); })) m_EditState->isDirty = true;
 				}
 				if (ImGui::SmallButton("Delete Condition"))
 				{
@@ -2640,7 +2964,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		auto* n = static_cast<AnimGraphAimConstraintNode*>(node);
 		if (EditStringProperty("Rig Chain ID", n->m_ChainId)) m_EditState->isDirty = true;
 		int mode = static_cast<int>(n->m_AimSettings.mode);
-		if (ImGui::Combo("Aim Mode", &mode, "Look At Point\0Look At Direction\0Pitch Offset\0Weapon Ray\0"))
+		if (VansEditorWidgets::PropertyRow("Aim Mode", [&] { return ImGui::Combo("Aim Mode", &mode, "Look At Point\0Look At Direction\0Pitch Offset\0Weapon Ray\0"); }))
 		{
 			n->m_AimSettings.mode = static_cast<Vans::EditorAPI::AnimationAimConstraintMode>(mode);
 			m_EditState->isDirty = true;
@@ -2660,14 +2984,14 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		if (mode == 3)
 		{
 			if (EditStringProperty("Weapon Geometry Bone", n->m_GeometryBone)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat3("Muzzle Local", &n->m_AimSettings.muzzleLocal.x, 0.01f)) m_EditState->isDirty = true;
-			if (ImGui::DragFloat3("Barrel Local", &n->m_AimSettings.barrelLocal.x, 0.01f)) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Muzzle Local", [&] { return ImGui::DragFloat3("Muzzle Local", &n->m_AimSettings.muzzleLocal.x, 0.01f); })) m_EditState->isDirty = true;
+			if (VansEditorWidgets::PropertyRow("Barrel Local", [&] { return ImGui::DragFloat3("Barrel Local", &n->m_AimSettings.barrelLocal.x, 0.01f); })) m_EditState->isDirty = true;
 		}
-		if (ImGui::DragFloat2("Yaw Min / Max", &n->m_AimSettings.minYawDegrees, 0.5f, -180.0f, 180.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat2("Pitch Min / Max", &n->m_AimSettings.minPitchDegrees, 0.5f, -180.0f, 180.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Max Angular Speed", &n->m_AimSettings.maxAngularSpeedDegrees, 1.0f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Weight", &n->m_AimSettings.weight, 0.0f, 1.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Target Half-Life", &n->m_TargetHalfLife, 0.005f, 0.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Yaw Min / Max", [&] { return ImGui::DragFloat2("Yaw Min / Max", &n->m_AimSettings.minYawDegrees, 0.5f, -180.0f, 180.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Pitch Min / Max", [&] { return ImGui::DragFloat2("Pitch Min / Max", &n->m_AimSettings.minPitchDegrees, 0.5f, -180.0f, 180.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Angular Speed", [&] { return ImGui::DragFloat("Max Angular Speed", &n->m_AimSettings.maxAngularSpeedDegrees, 1.0f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::SliderFloat("Weight", &n->m_AimSettings.weight, 0.0f, 1.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Target Half-Life", [&] { return ImGui::DragFloat("Target Half-Life", &n->m_TargetHalfLife, 0.005f, 0.0f); })) m_EditState->isDirty = true;
 		break;
 	}
 	case VansAnimGraphNodeType::Grounding:
@@ -2677,39 +3001,39 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		if (editStringList("Rig Contact IDs", settings.contacts)) m_EditState->isDirty = true;
 		if (EditStringProperty("Physics Query Profile", settings.query.profile)) m_EditState->isDirty = true;
 		if (EditStringProperty("Plant Signal", settings.plantSignal)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Probe Start", &settings.query.startDistanceAgainstApproach, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Probe End", &settings.query.endDistanceAlongApproach, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Max Step Up", &settings.query.maxStepUp, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Max Step Down", &settings.query.maxStepDown, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Max Slope", &settings.query.maxSlopeDegrees, 0.0f, 89.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Max Plane Residual", &settings.query.maxPlaneResidual, 0.001f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Max Normal Deviation", &settings.query.maxNormalDeviationDegrees, 0.0f, 89.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Probe Start", [&] { return ImGui::DragFloat("Probe Start", &settings.query.startDistanceAgainstApproach, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Probe End", [&] { return ImGui::DragFloat("Probe End", &settings.query.endDistanceAlongApproach, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Step Up", [&] { return ImGui::DragFloat("Max Step Up", &settings.query.maxStepUp, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Step Down", [&] { return ImGui::DragFloat("Max Step Down", &settings.query.maxStepDown, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Slope", [&] { return ImGui::SliderFloat("Max Slope", &settings.query.maxSlopeDegrees, 0.0f, 89.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Plane Residual", [&] { return ImGui::DragFloat("Max Plane Residual", &settings.query.maxPlaneResidual, 0.001f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Normal Deviation", [&] { return ImGui::SliderFloat("Max Normal Deviation", &settings.query.maxNormalDeviationDegrees, 0.0f, 89.0f); })) m_EditState->isDirty = true;
 		VansEditorWidgets::GroupHeader("Contact Alignment");
-		if (ImGui::DragFloat("Full Contact Height", &settings.alignment.fullContactHeight, 0.005f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Contact Fade Height", &settings.alignment.contactFadeHeight, 0.005f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Normal Half-Life", &settings.alignment.normalHalfLife, 0.005f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Rotation Weight", &settings.alignment.rotationWeight, 0.0f, 1.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Full Contact Height", [&] { return ImGui::DragFloat("Full Contact Height", &settings.alignment.fullContactHeight, 0.005f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Contact Fade Height", [&] { return ImGui::DragFloat("Contact Fade Height", &settings.alignment.contactFadeHeight, 0.005f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Normal Half-Life", [&] { return ImGui::DragFloat("Normal Half-Life", &settings.alignment.normalHalfLife, 0.005f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Rotation Weight", [&] { return ImGui::SliderFloat("Rotation Weight", &settings.alignment.rotationWeight, 0.0f, 1.0f); })) m_EditState->isDirty = true;
 		VansEditorWidgets::GroupHeader("Plant Lock");
 		if (ImGui::Checkbox("Lock Enabled", &settings.plant.lockEnabled)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Enter Phase", &settings.plant.enterPhase, 0.0f, 1.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Exit Phase", &settings.plant.exitPhase, 0.0f, 1.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Unplant Distance", &settings.plant.unplantDistance, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Replant Distance", &settings.plant.replantDistance, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Unplant Angle", &settings.plant.unplantAngleDegrees, 0.0f, 90.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Replant Angle", &settings.plant.replantAngleDegrees, 0.0f, 90.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Enter Phase", [&] { return ImGui::SliderFloat("Enter Phase", &settings.plant.enterPhase, 0.0f, 1.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Exit Phase", [&] { return ImGui::SliderFloat("Exit Phase", &settings.plant.exitPhase, 0.0f, 1.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Unplant Distance", [&] { return ImGui::DragFloat("Unplant Distance", &settings.plant.unplantDistance, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Replant Distance", [&] { return ImGui::DragFloat("Replant Distance", &settings.plant.replantDistance, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Unplant Angle", [&] { return ImGui::SliderFloat("Unplant Angle", &settings.plant.unplantAngleDegrees, 0.0f, 90.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Replant Angle", [&] { return ImGui::SliderFloat("Replant Angle", &settings.plant.replantAngleDegrees, 0.0f, 90.0f); })) m_EditState->isDirty = true;
 		int pivot = static_cast<int>(settings.plant.pivot);
-		if (ImGui::Combo("Plant Pivot", &pivot, "Heel\0Ball\0Ankle\0"))
+		if (VansEditorWidgets::PropertyRow("Plant Pivot", [&] { return ImGui::Combo("Plant Pivot", &pivot, "Heel\0Ball\0Ankle\0"); }))
 		{
 			settings.plant.pivot = static_cast<AnimationPlantPivot>(pivot);
 			m_EditState->isDirty = true;
 		}
-		if (ImGui::DragFloat("Lock Weight Half-Life", &settings.plant.weightHalfLife, 0.005f, 0.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Lock Weight Half-Life", [&] { return ImGui::DragFloat("Lock Weight Half-Life", &settings.plant.weightHalfLife, 0.005f, 0.0f); })) m_EditState->isDirty = true;
 		VansEditorWidgets::GroupHeader("Pelvis");
-		if (ImGui::DragFloat("Max Up Offset", &settings.pelvis.maxUpOffset, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Max Down Offset", &settings.pelvis.maxDownOffset, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Max Horizontal Offset", &settings.pelvis.maxHorizontalOffset, 0.01f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Pelvis Half-Life", &settings.pelvis.halfLife, 0.005f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Weight", &settings.weight, 0.0f, 1.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Up Offset", [&] { return ImGui::DragFloat("Max Up Offset", &settings.pelvis.maxUpOffset, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Down Offset", [&] { return ImGui::DragFloat("Max Down Offset", &settings.pelvis.maxDownOffset, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Horizontal Offset", [&] { return ImGui::DragFloat("Max Horizontal Offset", &settings.pelvis.maxHorizontalOffset, 0.01f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Pelvis Half-Life", [&] { return ImGui::DragFloat("Pelvis Half-Life", &settings.pelvis.halfLife, 0.005f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::SliderFloat("Weight", &settings.weight, 0.0f, 1.0f); })) m_EditState->isDirty = true;
 		break;
 	}
 	case VansAnimGraphNodeType::LimbIK:
@@ -2717,13 +3041,13 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		auto* n = static_cast<AnimGraphLimbIKNode*>(node);
 		if (editStringList("Rig Chain IDs", n->m_ChainIds)) m_EditState->isDirty = true;
 		int mode = static_cast<int>(n->m_LimbSettings.tipRotationMode);
-		if (ImGui::Combo("Tip Rotation", &mode, "Preserve Input\0Match Goal\0Follow Chain\0"))
+		if (VansEditorWidgets::PropertyRow("Tip Rotation", [&] { return ImGui::Combo("Tip Rotation", &mode, "Preserve Input\0Match Goal\0Follow Chain\0"); }))
 		{
 			n->m_LimbSettings.tipRotationMode = static_cast<AnimationLimbTipRotationMode>(mode);
 			m_EditState->isDirty = true;
 		}
-		if (ImGui::DragFloat("Position Tolerance", &n->m_LimbSettings.positionTolerance, 0.0001f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Weight", &n->m_LimbSettings.weight, 0.0f, 1.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Position Tolerance", [&] { return ImGui::DragFloat("Position Tolerance", &n->m_LimbSettings.positionTolerance, 0.0001f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::SliderFloat("Weight", &n->m_LimbSettings.weight, 0.0f, 1.0f); })) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Commit Clamped Pose", &n->m_LimbSettings.commitClampedPose)) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Linear Pose Blend", &n->m_LimbSettings.linearPoseBlend)) m_EditState->isDirty = true;
 		break;
@@ -2739,9 +3063,9 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	{
 		auto* n = static_cast<AnimGraphChainIKNode*>(node);
 		if (editStringList("Rig Chain IDs", n->m_ChainIds)) m_EditState->isDirty = true;
-		if (ImGui::InputInt("Max Iterations", &n->m_ChainSettings.maxIterations)) m_EditState->isDirty = true;
-		if (ImGui::DragFloat("Position Tolerance", &n->m_ChainSettings.positionTolerance, 0.0001f, 0.0f)) m_EditState->isDirty = true;
-		if (ImGui::SliderFloat("Weight", &n->m_ChainSettings.weight, 0.0f, 1.0f)) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Max Iterations", [&] { return ImGui::InputInt("Max Iterations", &n->m_ChainSettings.maxIterations); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Position Tolerance", [&] { return ImGui::DragFloat("Position Tolerance", &n->m_ChainSettings.positionTolerance, 0.0001f, 0.0f); })) m_EditState->isDirty = true;
+		if (VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::SliderFloat("Weight", &n->m_ChainSettings.weight, 0.0f, 1.0f); })) m_EditState->isDirty = true;
 		if (ImGui::Checkbox("Commit Clamped Pose", &n->m_ChainSettings.commitClampedPose)) m_EditState->isDirty = true;
 		break;
 	}
@@ -2753,6 +3077,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 void VansAnimGraphEditorWindow::SyncSelection()
 {
 	if (!ne::HasSelectionChanged()) return;
+	const int previousNode = m_EditState->selectedNodeId;
 	m_EditState->selectedNodeId = -1;
 	m_EditState->selectedLinkId = -1;
 	int selCount = ne::GetSelectedObjectCount();
@@ -2767,6 +3092,9 @@ void VansAnimGraphEditorWindow::SyncSelection()
 		if (linkCount > 0)
 			m_EditState->selectedLinkId = (int)selectedLinks[0].Get() - 1000000;
 	}
+	if (m_EditState->selectedNodeId >= 0 && previousNode != m_EditState->selectedNodeId &&
+		m_InspectorRequest != InspectorSection::Document)
+		m_InspectorRequest = InspectorSection::Node;
 }
 // ============================================================================
 //  AnimGraph layout
@@ -2774,29 +3102,43 @@ void VansAnimGraphEditorWindow::SyncSelection()
 void VansAnimGraphEditorWindow::ApplyNodePositions()
 {
 	if (!m_TargetGraph) return;
+	m_NodeLayoutScale = VansEditorTheme::ContentScale();
+	m_NodeCanvasPositions.clear();
 	for (auto& [id, node] : m_TargetGraph->GetNodes())
 	{
 		ne::SetNodePosition(
 			AnimGraphIds::MakeNodeId(id),
-			ImVec2(node->m_EditorLayout.x, node->m_EditorLayout.y));
+			ImVec2(node->m_EditorLayout.x * m_NodeLayoutScale, node->m_EditorLayout.y * m_NodeLayoutScale));
+		m_NodeCanvasPositions[id] = ne::GetNodePosition(AnimGraphIds::MakeNodeId(id));
 	}
 }
 void VansAnimGraphEditorWindow::ReadNodePositions()
 {
-	if (!m_TargetGraph) return;
+	if (!m_TargetGraph || m_EditState->needsInitialLayout) return;
 	for (auto& [id, node] : m_TargetGraph->GetNodes())
 	{
 		ImVec2 pos = ne::GetNodePosition(AnimGraphIds::MakeNodeId(id));
-		if (std::fabs(node->m_EditorLayout.x - pos.x) > 0.01f
-		    || std::fabs(node->m_EditorLayout.y - pos.y) > 0.01f)
+		const auto previous = m_NodeCanvasPositions.find(id);
+		if (previous == m_NodeCanvasPositions.end()) continue;
+		const ImVec2 delta(pos.x - previous->second.x, pos.y - previous->second.y);
+		if (std::fabs(delta.x) > 0.01f || std::fabs(delta.y) > 0.01f)
+		{
 			m_EditState->isDirty = true;
-		node->m_EditorLayout.x = pos.x;
-		node->m_EditorLayout.y = pos.y;
+			node->m_EditorLayout.x += delta.x / m_NodeLayoutScale;
+			node->m_EditorLayout.y += delta.y / m_NodeLayoutScale;
+			previous->second = pos;
+		}
 	}
 }
 // ============================================================================
 // ============================================================================
 // ============================================================================
+bool VansAnimGraphEditorWindow::HasDocumentConflict() const
+{
+	return m_EditState->isDirty && m_Document &&
+		m_DocumentStateId != m_Document->sourceDocument.CurrentStateId();
+}
+
 bool VansAnimGraphEditorWindow::CommitWorkingCopyToDocument()
 {
 	if (!m_EditState->isDirty)
@@ -2804,6 +3146,11 @@ bool VansAnimGraphEditorWindow::CommitWorkingCopyToDocument()
 	if (!m_AssetData || !m_Document || !m_AnimationAPI)
 	{
 		m_LastError = "Animator authoring API is not available";
+		return false;
+	}
+	if (HasDocumentConflict())
+	{
+		m_LastError = "The shared Animator changed. This draft has been kept.";
 		return false;
 	}
 	m_AssetData->name = m_EditState->name;
@@ -2819,7 +3166,7 @@ bool VansAnimGraphEditorWindow::CommitWorkingCopyToDocument()
 	const nlohmann::json canonicalRoot = nlohmann::json::parse(encoded.canonicalJson);
 	const Vans::AssetDocumentEditResult editResult = Vans::VansAssetDocumentEditService::ReplaceRoot(
 		m_Document->sourceDocument,
-		Vans::DecodeSerializedValueJson(canonicalRoot));
+		Vans::DecodeSerializedValueJson(canonicalRoot), m_DocumentStateId);
 	if (!editResult && editResult.message != "Asset property is unchanged")
 	{
 		m_LastError = editResult.message;
@@ -2827,7 +3174,7 @@ bool VansAnimGraphEditorWindow::CommitWorkingCopyToDocument()
 	}
 	m_EditState->isDirty = false;
 	m_DocumentStateId = m_Document->sourceDocument.CurrentStateId();
-	m_LastError.clear();
+	m_LastError = editResult.previewError.empty() ? std::string{} : "Animator draft updated. " + editResult.previewError;
 	return true;
 }
 
@@ -2885,6 +3232,12 @@ bool VansAnimGraphEditorWindow::ReloadWorkingCopyFromDocument()
 		m_ActiveGraphId = resolveSelectedBindingGraph();
 		m_TargetGraph = m_AssetData->FindGraph(m_ActiveGraphId);
 	}
+	if (m_NodeEditorCtx)
+	{
+		ScopedNodeEditorContext context(m_NodeEditorCtx);
+		// 历史重载同步清空节点库选择，之后单击原节点仍能触发属性选择。
+		ne::ClearSelection();
+	}
 	m_EditState->selectedNodeId = -1;
 	m_EditState->selectedLinkId = -1;
 	m_EditState->needsInitialLayout = true;
@@ -2901,8 +3254,8 @@ bool VansAnimGraphEditorWindow::Undo()
 		return false;
 	if (m_EditState->isDirty && !CommitWorkingCopyToDocument())
 	{
-		// 无效的瞬时工作副本尚未进入共享文档，Undo 先恢复最后一份有效快照。
-		return ReloadWorkingCopyFromDocument();
+		// 校验失败时 Undo 恢复最新有效快照。共享文档发生冲突时保留当前草稿。
+		return !HasDocumentConflict() && ReloadWorkingCopyFromDocument();
 	}
 	const Vans::AssetDocumentEditResult result =
 		Vans::VansAssetDocumentEditService::Undo(m_Document->sourceDocument);
@@ -2911,7 +3264,9 @@ bool VansAnimGraphEditorWindow::Undo()
 		m_LastError = result.message;
 		return false;
 	}
-	return ReloadWorkingCopyFromDocument();
+	if (!ReloadWorkingCopyFromDocument()) return false;
+	if (!result.previewError.empty()) m_LastError = "Animator history applied. " + result.previewError;
+	return true;
 }
 
 bool VansAnimGraphEditorWindow::Redo()
@@ -2927,53 +3282,38 @@ bool VansAnimGraphEditorWindow::Redo()
 		m_LastError = result.message;
 		return false;
 	}
-	return ReloadWorkingCopyFromDocument();
+	if (!ReloadWorkingCopyFromDocument()) return false;
+	if (!result.previewError.empty()) m_LastError = "Animator history applied. " + result.previewError;
+	return true;
 }
 
 bool VansAnimGraphEditorWindow::Save(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 {
-	if (!m_EditState->isDirty)
+	if (!m_EditState->isDirty && (!m_Document || !m_Document->IsDirty()))
+		return true;
+	if (m_EditState->isDirty)
 	{
-		if (!m_Document || !m_Document->IsDirty())
-			return true;
-		const Vans::VansAssetSaveResult pendingSave =
-			Vans::VansEditorAssetSaveService::Get().SaveAsset(editorAPI, m_Document);
-		if (!pendingSave)
+		if (!m_AssetData || !m_TargetGraph || !m_Document)
 		{
-			m_LastError = pendingSave.message.empty() ? "Animator save failed" : pendingSave.message;
+			m_LastError = "Animator document is not available";
 			return false;
 		}
-		m_LastError.clear();
-		return true;
-	}
-	if (!m_AssetData || !m_TargetGraph || !m_Document)
-	{
-		m_LastError = "Animator document is not available";
-		return false;
-	}
-	if (m_NodeEditorCtx)
-	{
-		ne::SetCurrentEditor(m_NodeEditorCtx);
-		ReadNodePositions();
-		ne::SetCurrentEditor(nullptr);
+		if (!HasDocumentConflict() && m_NodeEditorCtx)
+		{
+			ScopedNodeEditorContext context(m_NodeEditorCtx);
+			ReadNodePositions();
+		}
+		if (!CommitWorkingCopyToDocument())
+			return false;
 	}
 
-	if (!CommitWorkingCopyToDocument())
+	const auto saved = Vans::VansEditorAssetSaveService::Get().SaveAsset(editorAPI, m_Document);
+	if (!saved)
 	{
-		VANS_LOG_ERROR("[AnimGraphEditor] Validation failed: " << m_LastError);
-		return false;
-	}
-
-	const Vans::VansAssetSaveResult saveResult =
-		Vans::VansEditorAssetSaveService::Get().SaveAsset(editorAPI, m_Document);
-	if (!saveResult)
-	{
-		m_LastError = saveResult.message.empty() ? "Animator save failed" : saveResult.message;
+		m_LastError = saved.message.empty() ? "Animator save failed" : saved.message;
 		VANS_LOG_ERROR("[AnimGraphEditor] Save failed: " << m_LastError);
 		return false;
 	}
-
-	m_EditState->isDirty = false;
-	m_LastError.clear();
+	m_LastError = saved.previewError.empty() ? std::string{} : "Animator saved. " + saved.previewError;
 	return true;
 }

@@ -43,6 +43,7 @@ struct ParticleRestoreState
 	float time = 0.0f;
 	std::uint32_t seed = 0;
 	float rate = 1.0f;
+	bool stopped = false;
 };
 
 class ParticleTimelineApplier final : public IVansTimelineOutputApplier
@@ -66,7 +67,9 @@ public:
 		if (!particle->CanSeek())
 			return { VansTimelineApplyStatus::Failed, {}, "Moving Ribbon requires recorded source poses for Timeline resimulation" };
 		const ParticleRestoreState restoreState{ context.writer, handle, particle->IsPlaying(), particle->GetPlayTime(),
-			particle->GetRandomSeed(), particle->GetSimulationRate() };
+			particle->GetRandomSeed(), particle->GetSimulationRate(),
+			particle->GetState() == VansGraphics::VansParticlePlaybackState::Stopped };
+		const bool firstActive = sample->active && !m_State.ResolveWriter(context.writer);
 		std::vector<VansGraphics::VansParticleCommand> commands;
 		const auto queue = [&](VansGraphics::VansParticleControl control, float value = 0.0f,
 			std::uint32_t index = 0)
@@ -82,7 +85,8 @@ public:
 		const auto* seekPolicy = seekValue ? std::get_if<std::string>(seekValue) : nullptr;
 		if (sample->active)
 		{
-			if (sample->entered || sample->rebuild)
+			// 首次从片段中间预览也必须应用配置；ValueOnly seek 不一定产生跨入边沿。
+			if (firstActive || sample->entered || sample->rebuild)
 			{
 				queue(VansGraphics::VansParticleControl::Seed, 0, static_cast<std::uint32_t>(std::max(0.0,
 					Number(reader.ValueAt(context.section->extensionData, 3), 0.0))));
@@ -107,7 +111,7 @@ public:
 				const float targetTime = static_cast<float>(std::max(0.0,
 					VansTimelineTime::TickToSeconds(sample->localTick, context.timeline.Timebase()) + prewarm));
 				if (seekPolicy && *seekPolicy == "DeterministicResimulate" &&
-					(sample->entered || sample->rebuild || std::abs(particle->GetPlayTime() - targetTime) > 0.05f))
+					(firstActive || sample->entered || sample->rebuild || std::abs(particle->GetPlayTime() - targetTime) > 0.05f))
 					queue(VansGraphics::VansParticleControl::Seek, targetTime);
 				queue(VansGraphics::VansParticleControl::Play);
 			}
@@ -132,12 +136,19 @@ public:
         const auto* particle = m_Particles.Resolve(state->particle);
         if (!particle) return m_State.Release(token.handle);
         if (!particle->CanSeek()) { m_State.Release(token.handle); return false; }
-        const bool queued = m_Particles.QueueBatch({
+        std::vector<VansGraphics::VansParticleCommand> commands{
             { state->particle, VansGraphics::VansParticleControl::Seed, 0.0f, state->seed },
-            { state->particle, VansGraphics::VansParticleControl::SimulationRate, state->rate, 0 },
-            { state->particle, VansGraphics::VansParticleControl::Seek, state->time, 0 },
-            { state->particle, state->playing ? VansGraphics::VansParticleControl::Play : VansGraphics::VansParticleControl::Pause, 0.0f, 0 }
-        });
+            { state->particle, VansGraphics::VansParticleControl::SimulationRate, state->rate, 0 }
+        };
+        // 原本停止的实例恢复停止，不能留下一个 Seek(0) 后暂停的活动模拟。
+        if (state->stopped) commands.push_back({ state->particle, VansGraphics::VansParticleControl::Stop });
+        else
+        {
+            commands.push_back({ state->particle, VansGraphics::VansParticleControl::Seek, state->time, 0 });
+            commands.push_back({ state->particle,
+                state->playing ? VansGraphics::VansParticleControl::Play : VansGraphics::VansParticleControl::Pause });
+        }
+        const bool queued = m_Particles.QueueBatch(commands);
 		const bool released = m_State.Release(token.handle);
 		return queued && released;
 	}

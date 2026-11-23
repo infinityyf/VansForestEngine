@@ -5,7 +5,7 @@
 #include "../EngineCore/EditorCore/VansEditorWindow.h"
 #include "../EngineCore/EditorCore/Windows/VansTerrainWindow.h"
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
-#include "../EngineCore/RenderCore/VulkanCore/VansGUIVulkanBackEnd.h"
+#include "../EditorBackend/Vulkan/VansGUIVulkanBackEnd.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
 #include "../EngineCore/RenderCore/Decal/VansTerrainRvtPairSelection.h"
 #include "../EngineCore/VansTimer.h"
@@ -34,16 +34,6 @@ struct TerrainPreviewWindow final : INativeWindowProvider
     {
         if (handle) glfwDestroyWindow(handle);
         glfwTerminate();
-    }
-};
-
-class TerrainPreviewOverlay final : public IVansRenderFrameOverlay
-{
-    bool Record(VansGraphicsDevice& device) override
-    {
-        device.BeginUIRenderPass();
-        device.EndUIRenderPass();
-        return true;
     }
 };
 
@@ -293,8 +283,10 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         window.handle = glfwCreateWindow(width, height, "Forest Terrain RVT Editor contract", nullptr, nullptr);
         Check(window.handle != nullptr, "Terrain RVT Editor window creation failed");
-        auto device = std::make_unique<VansVKDevice>(VkExtent2D{width, height}, &window);
-        Check(device->IsInitialized(), "Terrain RVT Editor device creation failed");
+        auto device = std::make_unique<VansVKDevice>(
+            VkExtent2D{width, height}, &window, VansPresentationMode::Offscreen, true);
+        Check(device->IsInitialized() && !device->HasWindowPresentation(),
+            "Terrain RVT Editor offscreen device creation failed");
         VansTests::ScenePreviewFixture fixture(*device);
         fixture.Load(projectRoot, config.value("scene", std::string{}), config.value("projectRendering", true));
         const auto terrain = fixture.api.GetTerrainEditorSnapshot();
@@ -338,12 +330,13 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
                 fixture.renderer.WaitForIdle();
                 fixture.api.ReleaseRuntimePreviewResources();
                 fixture.device.DrainDeferredDeletesAfterDeviceIdle();
+                gui.DestroyPlatformWindows();
                 fixture.renderer.ExecuteRenderThreadTransaction(gui.CreateRenderThreadShutdown());
                 gui.ShutdownBackEnd();
                 m_GUIBackEnd = previous;
             }
         } guiState{fixture, gui};
-        gui.InitBackEnd(*device, window.handle);
+        gui.InitBackEnd(*device, window.handle, fixture.renderer);
         m_GUIBackEnd = &gui;
 
         auto& io = ImGui::GetIO();
@@ -406,12 +399,12 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
         Check(panelWindow && panelWindow->Active, "Terrain window was not submitted to ImGui");
         const char* foldout = "Runtime Virtual Texture";
         const auto foldoutId = panelWindow->GetID(foldout);
-        Check(labels.find(foldout) != std::string::npos, "Terrain RVT foldout header was not drawn. UI log: " + labels.substr(0, 400));
-        Check(!panelWindow->StateStorage.GetBool(foldoutId) && labels.find("Enable Terrain RVT") == std::string::npos,
+        Check(labels.find(u8"运行虚拟纹理 / RVT") != std::string::npos, "Terrain RVT foldout header was not drawn. UI log: " + labels.substr(0, 400));
+        Check(!panelWindow->StateStorage.GetBool(foldoutId) && labels.find(u8"启用 Terrain RVT") == std::string::npos,
             "Terrain RVT foldout must start collapsed");
         draw(foldout);
         Check(panelWindow->StateStorage.GetBool(foldoutId), "Terrain RVT foldout did not open on activation");
-        Check(labels.find("Enable Terrain RVT") != std::string::npos && labels.find("Texels per meter") != std::string::npos,
+        Check(labels.find(u8"启用 Terrain RVT") != std::string::npos && labels.find(u8"每米纹素") != std::string::npos,
             "Terrain RVT foldout must show the actual settings controls");
         if (!initialSettings.rvtEnabled)
             draw("Enable Terrain RVT");
@@ -432,11 +425,11 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
         {
             VansTimer::Update();
             Check(fixture.renderer.BeginFrame(fixture.camera), "Terrain RVT Editor frame preparation failed");
-            if (!overlay) overlay = std::make_unique<TerrainPreviewOverlay>();
             const auto submitted = fixture.renderer.SubmitFrame(std::move(overlay));
             Check(bool(submitted) && fixture.renderer.WaitForIdle(), "Terrain RVT Editor frame retirement failed");
             const auto outcome = fixture.renderer.GetFrameOutcome(submitted.frameId);
-            Check(outcome && outcome->status == VansRenderFrameStatus::PresentQueued, "Terrain RVT Editor frame not presented");
+            Check(outcome && outcome->status == VansRenderFrameStatus::SubmittedWithoutPresent,
+                "Terrain RVT Editor offscreen frame was not submitted");
             const auto snapshot = fixture.api.GetTerrainRvtDiagnostics();
             if (cacheTrace)
                 cacheTrace << snapshot.frameIndex << ',' << snapshot.feedbackFrame << ','
@@ -595,15 +588,15 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
             return image;
         };
         draw();
-        Check(labels.find("Requested On  |  Effective On") != std::string::npos &&
-            labels.find("Frame " + std::to_string(diagnostics.frameIndex) + "  |  Ready Base pages " +
+        Check(labels.find(u8"请求 On  |  生效 On") != std::string::npos &&
+            labels.find(u8"帧 " + std::to_string(diagnostics.frameIndex) + u8"  |  Base 驻留 " +
                 std::to_string(diagnostics.baseResidentPages)) != std::string::npos &&
-            labels.find("Projected PCG splines owned by RVT " + std::to_string(splineSources)) != std::string::npos &&
-            labels.find("PCG pages resident " + std::to_string(diagnostics.decalResidentPages) + " / " +
-                std::to_string(diagnostics.decalCapacity) + "  |  Mapped " +
+            labels.find(u8"RVT 接管的 PCG 样条 " + std::to_string(splineSources)) != std::string::npos &&
+            labels.find(u8"PCG 驻留 " + std::to_string(diagnostics.decalResidentPages) + " / " +
+                std::to_string(diagnostics.decalCapacity) + u8"  |  已映射 " +
                 std::to_string(diagnostics.decalRoutedPages)) != std::string::npos &&
-            labels.find("Mapped pages by mip") != std::string::npos &&
-            labels.find("Physical cache texture") != std::string::npos,
+            labels.find(u8"Mip 映射页") != std::string::npos &&
+            labels.find(u8"物理缓存纹理") != std::string::npos,
             "Terrain RVT panel did not show the accepted frame counters");
 
         const auto baseImage = drawPreview("terrain.rvt.baseColor");

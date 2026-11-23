@@ -2,6 +2,8 @@
 
 #include <string>
 
+namespace Vans { struct VansFileReadSnapshot; }
+
 namespace VansEngine
 {
 	struct VansCollisionLayerConfig;
@@ -20,7 +22,8 @@ namespace VansEngine
 		static VansCollisionLayerLoadStatus Load(
 			const std::string& path,
 			VansCollisionLayerConfig& config,
-			std::string& error);
+			std::string& error,
+			Vans::VansFileReadSnapshot* snapshot = nullptr);
 		static bool SaveAtomic(
 			const std::string& path,
 			const VansCollisionLayerConfig& config,

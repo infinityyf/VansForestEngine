@@ -47,7 +47,7 @@ struct VansSceneObjectBuildConfig
     std::optional<VansSceneHairPhysicsConfig> hairPhysics;
     std::optional<VansSceneClothConfig> cloth;
     bool clothEnabled = true;
-	VansSceneVehicleObjectConfig vehicleObject;
+	std::optional<VansSceneVehicleComponentConfig> vehicle;
 	VansSceneLightComponentConfig lightComponents;
 	VansSceneCameraMediaComponentConfig cameraMediaComponents;
 	std::optional<VansSceneAudioReverbZoneConfig> audioReverbZone;

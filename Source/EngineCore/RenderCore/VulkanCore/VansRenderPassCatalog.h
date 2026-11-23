@@ -46,6 +46,7 @@ namespace VansGraphics
 		constexpr const char* SSR = "SSR";
 		constexpr const char* GITrace = "GI Geometry Trace";
 		constexpr const char* GIProbeUpdate = "GI Probe Update";
+		constexpr const char* AmbientSkyCache = "Ambient Sky Cache";
 		constexpr const char* AtmosphereStaticLuts = "Atmosphere Static LUTs";
 		constexpr const char* CloudShadow = "Cloud Shadow";
 		constexpr const char* AtmosphereViewLuts = "Atmosphere View LUTs";

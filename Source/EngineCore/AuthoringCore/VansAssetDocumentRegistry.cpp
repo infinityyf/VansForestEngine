@@ -120,29 +120,40 @@ void VansAssetDocumentRegistry::ClearWorkingCopyPublisher()
 	m_WorkingCopyPublisher = {};
 }
 
-bool VansAssetDocumentRegistry::PublishWorkingCopy(const VansAssetDocument& changedDocument)
+VansOpenAssetDocument* VansAssetDocumentRegistry::FindOwner(const VansAssetDocument& document) const
 {
-	for (const auto& [path, document] : m_Documents)
+	const auto& path = document.Path();
+	if (const auto source = m_Documents.find(PathKey(path)); source != m_Documents.end() &&
+		source->second && &source->second->sourceDocument == &document)
+		return source->second.get();
+	if (path.extension() == L".meta")
 	{
-		(void)path;
-		if (!document ||
-			(&document->sourceDocument != &changedDocument &&
-			 &document->metaDocument != &changedDocument))
-			continue;
-		if (!m_WorkingCopyPublisher)
-			return true;
-		std::string error;
-		if (!m_WorkingCopyPublisher(*document, error))
-		{
-			document->lastError = error.empty()
-				? "Asset working copy could not publish a runtime preview snapshot"
-				: std::move(error);
-			return false;
-		}
-		document->lastError.clear();
-		return true;
+		auto sourcePath = path;
+		sourcePath.replace_extension();
+		if (const auto source = m_Documents.find(PathKey(sourcePath)); source != m_Documents.end() &&
+			source->second && &source->second->metaDocument == &document)
+			return source->second.get();
 	}
-	return true;
+	return nullptr;
+}
+
+std::string VansAssetDocumentRegistry::PublishWorkingCopy(const VansAssetDocument& changedDocument)
+{
+	auto* owner = FindOwner(changedDocument);
+	if (!owner)
+		return "Asset document is not open in the authoring registry";
+	if (!m_WorkingCopyPublisher)
+		return {};
+	std::string error;
+	if (!m_WorkingCopyPublisher(*owner, error))
+	{
+		owner->lastError = error.empty()
+			? "Asset working copy could not publish a runtime preview snapshot"
+			: std::move(error);
+		return owner->lastError;
+	}
+	owner->lastError.clear();
+	return {};
 }
 
 void VansAssetDocumentRegistry::Clear()

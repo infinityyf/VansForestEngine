@@ -13,6 +13,8 @@ struct VansPhysicsCollisionGeometrySnapshot
 	std::uint64_t signature = 0;
 	std::shared_ptr<const Vans::VansTriangleMeshData> geometry;
 	glm::vec3 boundsMinimum{0}, boundsMaximum{0};
+    std::uint64_t staticRevision = 0;
+    float toleranceMeters = 0.0f;
 };
 // 实际 Box 的世界姿态与半尺寸；没有物理对象、锁或 backend 类型。
 struct VansPhysicsBoxShapeSnapshot

@@ -278,9 +278,14 @@ namespace VansGraphics
         descriptorManager->WriteBufferDescriptor(set, TERRAIN_BINDING_INTERACTION_PARAMS,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, {{interaction.GetNativeBuffer(),0,sizeof(neutral)}});
         // 未绑定的语义由 channels=0 返回中性值；占位描述符仅保持合法，shader 不读取它。
+        auto& heightImage = m_HeightMap->GetImage();
+        const InteractionImageBinding interactionPlaceholder{
+            { heightImage.GetSampler(), heightImage.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            heightImage.GetImage() };
+        frame.interactionImages.fill(interactionPlaceholder);
         for (const auto binding : {TERRAIN_BINDING_INTERACTION_ALBEDO,TERRAIN_BINDING_INTERACTION_NORMAL,TERRAIN_BINDING_INTERACTION_HEIGHT})
             descriptorManager->WriteImageDescriptor(set,binding,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                {{m_HeightMap->GetImage().GetSampler(),m_HeightMap->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+                { interactionPlaceholder.descriptor });
         descriptorManager->WriteImageDescriptor(set, TERRAIN_BINDING_HEIGHT_MAP,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             {{ m_HeightMap->GetImage().GetSampler(), m_HeightMap->GetImage().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
@@ -335,8 +340,10 @@ namespace VansGraphics
         params.heightFade={m_TessellationDistance*0.7f,m_TessellationDistance,0,0};
         m_InteractionReads.clear(); m_InteractionHeightPadding=0;
         auto& placeholder=m_HeightMap->GetImage();
-        const VkDescriptorImageInfo neutral{placeholder.GetSampler(),placeholder.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        std::array<VkDescriptorImageInfo,3> images{neutral,neutral,neutral};
+        const InteractionImageBinding neutral{
+            { placeholder.GetSampler(), placeholder.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            placeholder.GetImage() };
+        std::array<InteractionImageBinding, 3> images{ neutral, neutral, neutral };
         std::array<VansResolvedRenderTexture,3> resolved;
         const std::array<const std::string*,3> keys{&input.albedo,&input.normal,&input.height};
         std::string error;
@@ -364,9 +371,10 @@ namespace VansGraphics
         for (std::size_t i=0; i<3; ++i) if (params.channels[i] && resolved[i].image)
         {
             auto& image=*resolved[i].image;
-            images[i]={image.GetSampler(),image.GetImageView(),image.GetImageLayout()};
+            images[i] = { { image.GetSampler(), image.GetImageView(), image.GetImageLayout() },
+                image.GetImage(), resolved[i].generation };
             VansSubmitResourceAccess read;
-            read.name=resolved[i].physicalKey; read.image=true; read.persistent=true;
+            read.name=std::move(resolved[i].physicalKey); read.image=true; read.persistent=true;
             read.stages=VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT; read.access=VK_ACCESS_SHADER_READ_BIT;
             read.layout=image.GetImageLayout(); read.physical=VansPhysicalResourceIdentity::ForImage(image.GetImage());
             m_InteractionReads.push_back(std::move(read));
@@ -374,14 +382,24 @@ namespace VansGraphics
         if (params.channels.z) m_InteractionHeightPadding=input.maxDisplacementMeters;
         if (!error.empty() && error!=m_InteractionError) VANS_LOG_WARN("[TerrainInteraction] " << error);
         m_InteractionError=std::move(error);
-        if (!m_FrameResources.at(slot).interactionParams.SetBufferData(&params,0,sizeof(params)))
+        auto& frame = m_FrameResources.at(slot);
+        if (!frame.interactionParams.SetBufferData(&params,0,sizeof(params)))
             throw std::runtime_error("Terrain interaction upload failed.");
-        auto* descriptors=VansVKDescriptorManager::GetInstance();
+        if (images == frame.interactionImages)
+            return;
+
+        auto* descriptors = VansVKDescriptorManager::GetInstance();
         descriptors->BeginDescriptorUpdate();
-        for (std::size_t i=0; i<3; ++i)
-            descriptors->WriteImageDescriptor(m_DescriptorSets.at(slot),TERRAIN_BINDING_INTERACTION_ALBEDO+static_cast<uint32_t>(i),
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{images[i]});
+        for (std::size_t i = 0; i < images.size(); ++i)
+        {
+            if (images[i] == frame.interactionImages[i])
+                continue;
+            descriptors->WriteImageDescriptor(m_DescriptorSets.at(slot),
+                TERRAIN_BINDING_INTERACTION_ALBEDO + static_cast<uint32_t>(i),
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { images[i].descriptor });
+        }
         descriptors->CommitDescriptorUpdates();
+        frame.interactionImages = images;
     }
 
     void VansTerrain::BuildPatchMesh()

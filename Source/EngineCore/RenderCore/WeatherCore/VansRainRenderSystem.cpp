@@ -1,6 +1,7 @@
 #include "VansRainRenderSystem.h"
 
 #include "../VansScene.h"
+#include "VansSurfaceWeather.h"
 #include "../VansShaderManager.h"
 #include "../VulkanCore/VansDescriptorSetLayouts.h"
 #include "../VulkanCore/VansRenderPass.h"
@@ -38,13 +39,42 @@ bool VansRainRenderSystem::Initialize(VansScene& scene)
 	if (device == nullptr || !m_SurfaceRippleImage.CreateVulkanImage(
 		device->GetLogicDevice(), { SurfaceRippleResolution, SurfaceRippleResolution, 1 },
 		VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, VK_IMAGE_TYPE_2D,
-		VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
 		VK_SAMPLE_COUNT_1_BIT, false, false, true, VK_SAMPLER_ADDRESS_MODE_REPEAT))
 	{
 		VANS_LOG_ERROR("[Rain] Failed to create shared surface-ripple normal texture");
 		Shutdown();
 		return false;
 	}
+	// 在发布采样描述符之前初始化干燥表面所用的中性法线。
+	auto& initialization = device->GetImmediateGraphicsCommandBuffer();
+	if (!initialization.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
+	{
+		Shutdown();
+		return false;
+	}
+	m_SurfaceRippleImage.SetImageMemoryBarrier(initialization, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, { m_SurfaceRippleImage.GetImage(), 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
+			VK_QUEUE_FAMILY_IGNORED, VK_IMAGE_ASPECT_COLOR_BIT });
+	VkClearColorValue neutral{};
+	neutral.float32[1] = neutral.float32[3] = 1.0f;
+	initialization.ClearColorImage(m_SurfaceRippleImage, VK_IMAGE_LAYOUT_GENERAL, neutral);
+	m_SurfaceRippleImage.SetImageMemoryBarrier(initialization, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		{ m_SurfaceRippleImage.GetImage(), VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
+			VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_IMAGE_ASPECT_COLOR_BIT });
+	if (!initialization.EndCommandBufferRecord() ||
+		!VansVKCommandBuffer::SubmitCommands(device->GetGraphicsQueue(), device->GetLogicDevice(),
+			{ initialization.GetVKCommandBuffer() }, {}, {}, initialization.m_CommandBufferFinishSubmitFence) ||
+		!initialization.ResetCommandBuffer(false))
+	{
+		VANS_LOG_ERROR("[Rain] Failed to initialize neutral surface-ripple normal");
+		Shutdown();
+		return false;
+	}
+
 	if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom({
 		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 		{ 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
@@ -220,26 +250,26 @@ void VansRainRenderSystem::Shutdown()
 	m_Scene = nullptr;
 }
 
-void VansRainRenderSystem::GenerateSurfaceRipple(VansVKCommandBuffer& commandBuffer)
+void VansRainRenderSystem::GenerateSurfaceRipple(VansVKCommandBuffer& commandBuffer,
+	const VansSurfaceWeatherFrameData& weather)
 {
+	if (!weather.enabled || weather.normalizedIntensity <= 0.0f)
+		return;
 	if (!m_Scene || !m_SurfaceRippleShader || m_SurfaceRippleSets.empty() ||
 		!m_SurfaceRippleImage.HasResources())
 		return;
 	VANS_GPU_SCOPE(commandBuffer.GetVKCommandBuffer(), "Surface Weather Ripple");
 	VkImageMemoryBarrier toCompute{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-	const VkImageLayout oldLayout = m_SurfaceRippleImage.GetImageLayout();
-	toCompute.srcAccessMask = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT;
+	toCompute.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
 	toCompute.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-	toCompute.oldLayout = oldLayout;
+	toCompute.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 	toCompute.newLayout = VK_IMAGE_LAYOUT_GENERAL;
 	toCompute.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	toCompute.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	toCompute.image = m_SurfaceRippleImage.GetImage();
 	toCompute.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 	commandBuffer.PipelineBarrier(
-		oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {}, {}, { toCompute });
-	m_SurfaceRippleImage.SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);
+		VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {}, {}, { toCompute });
 	commandBuffer.EnsureComputeShader(*m_SurfaceRippleShader,
 		{ m_Scene->GetGlobalDescriptorSetLayout(), m_SurfaceRippleLayout });
 	commandBuffer.DispatchCompute(*m_SurfaceRippleShader,

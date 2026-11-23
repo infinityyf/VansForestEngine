@@ -54,12 +54,13 @@ void main()
     if(localRay>=directionCount)return;
     rayLinear=GI_WorkRayOffset(activeIndex)+localRay;
     ivec3 counts=ivec3(giDispatch.dispatchParams.xyz);
-    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,
-        giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz))return;
+    uint stateAddress=GI_ProbeStateAddress(giProbeWork.header.z,work.x);
+    vec3 traceOffset=giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[stateAddress].relocationAndConfidence.xyz;
+    if((work.w&GI_WORK_SUPPORT_VALIDATED)==0u && !GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,traceOffset))return;
     vec3 volumeSize=vec3(counts)*giDispatch.gridParams.xyz;
     vec3 volumeMin=giDispatch.regionParams.xyz-volumeSize*0.5;
     vec3 origin=GI_LayoutProbePosition(giProbeWork.header.z,work.x,counts,volumeMin,giDispatch.gridParams.xyz)+
-        giProbeStates[nonuniformEXT(giProbeWork.header.z)].states[GI_ProbeStateAddress(giProbeWork.header.z,work.x)].relocationAndConfidence.xyz;
+        traceOffset;
     vec3 direction=GI_ProbeRayDirection(localRay,directionCount);
     float previous=gwTable.w!=0u?hitPositionInfoBuffer.hitDistance[rayLinear]:-1.0;
     if(gwTable.w==0u)

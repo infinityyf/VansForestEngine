@@ -56,7 +56,8 @@ namespace VansGraphics
 		Vans::SceneStateId documentState = 0;
 		std::uint64_t selectionRevision = 0;
 		std::string selectedEntity;
-		std::string sourceAsset;
+		bool isInstanceRoot = false;
+		bool hasOverrides = false;
 		bool valid = false;
 	};
 

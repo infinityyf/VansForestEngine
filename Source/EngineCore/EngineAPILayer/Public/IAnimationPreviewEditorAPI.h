@@ -45,8 +45,8 @@ namespace Vans::EditorAPI
 			const AnimationPreviewAttachmentTransformRequest& request) = 0;
 		virtual AnimationPreviewAttachmentEditResult SetAnimationPreviewAttachmentBinding(
 			const AnimationPreviewAttachmentBindingRequest& request) = 0;
-		virtual AnimationPreviewRigEditResult AdoptAnimationPreviewRig(
-			const AnimationPreviewRigAdoptRequest& request) = 0;
+		virtual AnimationPreviewSavePreparation PrepareAnimationPreviewSave(
+			const AnimationPreviewSaveRequest& request) = 0;
 		virtual void DestroyAnimationPreview(AnimationPreviewSessionId sessionId) = 0;
 	};
 }

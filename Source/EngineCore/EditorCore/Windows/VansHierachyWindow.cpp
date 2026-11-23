@@ -1,4 +1,5 @@
 #include "../VansEditorWidgets.h"
+#include "../VansEditorConfiguration.h"
 #include "VansHierachyWindow.h"
 #include "../Hierarchy/VansHierarchyViewModel.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
@@ -24,6 +25,8 @@
 #include "../../Util/VansProfiler.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
+#include "misc/cpp/imgui_stdlib.h"
 
 #include <algorithm>
 #include <optional>
@@ -180,7 +183,7 @@ void ReparentDroppedEntity(
     }
     if (result.changed)
     {
-        Vans::VansEditorSelectionService::Get().SelectEntity(childGuid, "Hierarchy");
+        Vans::VansEditorSelectionService::Get().SelectEntity(childGuid, "HierarchyReparent");
     }
 }
 }
@@ -189,10 +192,11 @@ void ReparentDroppedEntity(
 struct VansHierachuWindow::View
 {
     Vans::VansHierarchyViewModel model;
-    std::string documentToken, revealTarget, dragSource, focusTarget;
-    float contentWidth = 0, measuredFontSize = 0, measuredIndent = 0, measuredPadding = 0;
+    std::string documentToken, revealTarget, dragSource, focusTarget, search;
+    float contentWidth = 0, measuredFontSize = 0, measuredIndent = 0, measuredCaptionOffset = 0;
     ImFont* measuredFont = nullptr;
-    bool widthDirty = true;
+    ImVec2 scroll{};
+    bool widthDirty = true, restoreScroll = true, prefabStage = false;
 };
 VansHierachuWindow::VansHierachuWindow() : m_View(std::make_unique<View>()) {}
 VansHierachuWindow::~VansHierachuWindow() = default;
@@ -201,29 +205,87 @@ void VansHierachuWindow::Update(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 {
     VANS_PROFILE_SCOPE("Editor::HierarchyUpdate", Vans::ProfileCategory::Editor);
     const auto token=VansEditorWindow::ActiveDocumentToken();
-    if(m_View->documentToken!=token)
+    const bool prefabStage = VansEditorWindow::HasPrefabSession();
+    bool restoredSceneView = false;
+    if (m_View->documentToken != token || m_View->prefabStage != prefabStage)
     {
-        *m_View=View{};m_View->documentToken=token;m_SelectionRevision=0;
+        restoredSceneView = !prefabStage && m_SuspendedSceneView &&
+            m_SuspendedSceneView->documentToken == token;
+        if (restoredSceneView)
+        {
+            m_View = std::move(m_SuspendedSceneView);
+            m_View->restoreScroll = true;
+        }
+        else
+        {
+            if (prefabStage && !m_View->prefabStage && !m_View->documentToken.empty())
+            {
+                m_View->focusTarget.clear();
+                m_View->revealTarget.clear();
+                m_View->dragSource.clear();
+                m_SuspendedSceneView = std::move(m_View);
+            }
+            else if (!prefabStage)
+                m_SuspendedSceneView.reset();
+            m_View = std::make_unique<View>();
+            m_View->documentToken = token;
+            m_View->prefabStage = prefabStage;
+        }
+        m_SelectionRevision = 0;
     }
     const auto* document=VansEditorWindow::GetSceneDocument();
-    m_View->model.SetDocument(document?document->CreateSnapshot():Vans::SceneDocumentSnapshot{});
-    const auto selection=Vans::VansEditorSelectionService::Get().Snapshot();
+    const bool documentChanged = m_View->model.SetDocument(
+        document ? document->CreateSnapshot() : Vans::SceneDocumentSnapshot{});
+    auto& selectionService = Vans::VansEditorSelectionService::Get();
+    if (documentChanged && document)
+    {
+        // 使用已发布的作者快照；等待中的结构编辑可能失败。
+        const auto& selection = selectionService.Snapshot();
+        std::vector<Vans::EditorObjectHandle> missing;
+        for (const auto& object : selection.objects)
+        {
+            if (object.domain != Vans::EditorObjectDomain::SceneEntity &&
+                object.domain != Vans::EditorObjectDomain::SceneSubObject)
+                continue;
+            const auto& owner = object.entityGuid.empty() ? object.guid : object.entityGuid;
+            if (!m_View->model.ContainsEntity(owner))
+                missing.push_back(object);
+        }
+        if (!missing.empty())
+        {
+            const auto active = selection.active;
+            selectionService.Apply(Vans::EditorSelectionOperation::Remove, missing, active, "SceneObjectRemoved");
+        }
+    }
+    const auto& selection = selectionService.Snapshot();
     if(selection.revision!=m_SelectionRevision)
     {
         m_SelectionRevision=selection.revision;
-        m_View->revealTarget=selection.source=="Hierarchy"?std::string{}:
+        // 点击的行已经可见。创建或改挂后，由 Reveal 展开新位置的父链。
+        m_View->revealTarget=(restoredSceneView || selection.source=="Hierarchy")?std::string{}:
             Vans::VansHierarchyViewModel::ObjectKey(selection.active);
     }
     Vans::EditorAPI::IAnimationEditorAPI& animationAPI = editorAPI;
     Vans::EditorAPI::SceneSkeletonHierarchySnapshot skeletons;
-    for(const auto& owner:m_View->model.AnimationEntities())
-        if(m_View->model.IsExpanded(owner) || !m_View->revealTarget.empty())
-        {
-            auto value=animationAPI.GetSceneSkeletonHierarchy(owner);
-            for(auto& rig:value.rigs)skeletons.rigs.push_back(std::move(rig));
-        }
+    const bool filtering = m_View->model.IsFiltering();
+    if (filtering && !m_View->model.AnimationEntities().empty())
+    {
+        // One traversal covers collapsed anchors and entities attached to them.
+        skeletons = animationAPI.GetSceneSkeletonHierarchy({});
+    }
+    else
+    {
+        for (const auto& owner : m_View->model.AnimationEntities())
+            if (m_View->model.IsExpanded(owner) || !m_View->revealTarget.empty())
+            {
+                auto value = animationAPI.GetSceneSkeletonHierarchy(owner);
+                for (auto& rig : value.rigs)
+                    skeletons.rigs.push_back(std::move(rig));
+            }
+    }
     m_View->model.SetSkeletons(std::move(skeletons));
-    if(!m_View->revealTarget.empty())m_View->model.Reveal(m_View->revealTarget);
+    if (!filtering && !m_View->revealTarget.empty())
+        m_View->model.Reveal(m_View->revealTarget);
     if (m_View->model.UpdateVisibleRows()) m_View->widthDirty = true;
 }
 
@@ -233,7 +295,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
 	Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI = editorAPI;
     Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI = editorAPI;
     VANS_PROFILE_SCOPE("Editor::HierarchyWindow", Vans::ProfileCategory::Editor);
-    if (!ImGui::Begin("Hierarchy", nullptr, ImGuiWindowFlags_HorizontalScrollbar))
+    if (!ImGui::Begin("Hierarchy"))
     {
         ImGui::End();
         return;
@@ -251,7 +313,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
     const Vans::VansSerializedValue* entities = Vans::FindObjectField(sceneRoot, "entities");
     if (!entities || entities->kind != Vans::VansSerializedValue::Kind::Array)
     {
-        ImGui::TextDisabled("No Scene document loaded");
+        ImGui::TextDisabled(u8"未加载场景");
         ImGui::End();
         return;
     }
@@ -282,7 +344,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                 VANS_LOG_WARN("[Hierarchy] " << result.message);
             VansEditorWindow::ReloadCurrentSceneForEditing();
         }
-        Vans::VansEditorSelectionService::Get().SelectEntity(result.entityGuid, "Hierarchy");
+        Vans::VansEditorSelectionService::Get().SelectEntity(result.entityGuid, "HierarchyCreate");
     };
 
     auto createLocalVolumetricFog = [&editorAPI, document]()
@@ -320,29 +382,42 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
         Vans::VansEditorSelectionService::Get().SelectEntity(result.entityGuid, "Hierarchy");
     };
 
-    if (ImGui::Button("+ Create"))
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::InputTextWithHint("##HierarchyFilter", u8"搜索场景对象…", &m_View->search,
+        ImGuiInputTextFlags_EscapeClearsAll))
+    {
+        m_View->model.SetFilter(m_View->search);
+        m_View->focusTarget.clear();
+        if (m_View->model.UpdateVisibleRows())
+            m_View->widthDirty = true;
+    }
+
+    if (ImGui::Button(u8"+ 创建"))
         ImGui::OpenPopup("HierarchyCreateMenu");
-	static int reparentPolicyIndex = 0;
-	static constexpr const char* reparentPolicyLabels[] = {
-		"Keep World", "Keep Local", "Snap"
-	};
-	ImGui::SameLine();
-	ImGui::SetNextItemWidth(116.0f);
-	ImGui::Combo("##HierarchyReparentPolicy", &reparentPolicyIndex,
-		reparentPolicyLabels, IM_ARRAYSIZE(reparentPolicyLabels));
-	if (ImGui::IsItemHovered())
-		ImGui::SetTooltip("Transform policy used when dropping an entity onto a parent");
-	const Vans::ReparentTransformPolicy reparentPolicy = reparentPolicyIndex == 1
-		? Vans::ReparentTransformPolicy::KeepLocal
-		: (reparentPolicyIndex == 2 ? Vans::ReparentTransformPolicy::Snap
-			: Vans::ReparentTransformPolicy::KeepWorld);
+    static constexpr const char* reparentPolicyLabels[] = {
+        u8"保持世界变换", u8"保持局部变换", u8"对齐父对象"
+    };
+    static constexpr Vans::ReparentTransformPolicy reparentPolicies[] = {
+        Vans::ReparentTransformPolicy::KeepWorld,
+        Vans::ReparentTransformPolicy::KeepLocal,
+        Vans::ReparentTransformPolicy::Snap
+    };
+    static int reparentPolicyIndex = 0;
+    const float policyWidth = 116.0f * VansEditorTheme::ContentScale();
+    VansEditorWidgets::SameLineIfFits(policyWidth);
+    ImGui::SetNextItemWidth(std::min(policyWidth, ImGui::GetContentRegionAvail().x));
+    ImGui::Combo("##HierarchyReparentPolicy", &reparentPolicyIndex,
+        reparentPolicyLabels, IM_ARRAYSIZE(reparentPolicyLabels));
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(u8"拖放对象到新父节点时的变换处理");
+    const auto reparentPolicy = reparentPolicies[reparentPolicyIndex];
     if (ImGui::BeginPopup("HierarchyCreateMenu"))
     {
-        if (ImGui::MenuItem("Empty Object"))
+        if (VansEditorWidgets::MenuItem("Empty Object", u8"空对象"))
             createEmptyObject(std::nullopt);
-		if (ImGui::BeginMenu("Visual Effects"))
+		if (VansEditorWidgets::BeginMenu("Visual Effects", u8"视觉效果"))
 		{
-			if (ImGui::MenuItem("Local Volumetric Fog"))
+			if (VansEditorWidgets::MenuItem("Local Volumetric Fog", u8"局部体积雾"))
 				createLocalVolumetricFog();
 			ImGui::EndMenu();
 		}
@@ -351,14 +426,27 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
 			ParentReferenceFromHandle(
 				Vans::VansEditorSelectionService::Get().Snapshot().active);
         ImGui::BeginDisabled(!selectedParent);
-        if (ImGui::MenuItem("Empty Child"))
+        if (VansEditorWidgets::MenuItem("Empty Child", u8"空子对象"))
             createEmptyObject(selectedParent);
         ImGui::EndDisabled();
         ImGui::EndPopup();
     }
-    VansEditorWidgets::TaskSpacing();
+    const ImVec2 header = ImGui::GetCursorScreenPos();
+    const ImVec2 headerSize(ImGui::GetContentRegionAvail().x, VansEditorTheme::Metrics().rowHeight);
+    auto* drawList = ImGui::GetWindowDrawList();
+    const auto headerEnd = ImVec2(header.x + headerSize.x, header.y + headerSize.y);
+    drawList->AddRectFilled(header, headerEnd, VansEditorTheme::ColorU32(VansEditorColor::Surface2));
+    drawList->AddRect(header, headerEnd, VansEditorTheme::ColorU32(VansEditorColor::ControlBorder));
+    drawList->AddText(ImVec2(header.x + ImGui::GetStyle().FramePadding.x,
+        header.y + (headerSize.y - ImGui::GetFontSize()) * 0.5f),
+        VansEditorTheme::ColorU32(VansEditorColor::Text), u8"名称");
+    ImGui::Dummy(headerSize);
+    if (m_View->restoreScroll)
+        ImGui::SetNextWindowScroll(m_View->scroll);
+    VansEditorWidgets::VansScrollableBody tree("##HierarchyRows", 0.0f, ImGuiWindowFlags_HorizontalScrollbar);
 
-    if (ImGui::Selectable("Scene Settings", Vans::VansEditorSelectionService::Get().IsSceneSelected()))
+    if (VansEditorWidgets::IconSelectable("Scene Settings", u8"场景设置", VansEditorIcon::Scene,
+        Vans::VansEditorSelectionService::Get().IsSceneSelected()))
         Vans::VansEditorSelectionService::Get().SelectScene("Hierarchy");
     if (ImGui::BeginDragDropTarget())
     {
@@ -378,46 +466,112 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
             m_View->revealTarget.clear();
         }
     };
-    const auto selectRow = [&](const Vans::EditorObjectHandle& handle)
+    const auto selectRow = [&](const Vans::EditorObjectHandle& handle, bool mouseSelected)
     {
-        if (!ImGui::IsItemClicked() || ImGui::IsItemToggledOpen()) return;
         auto& service = Vans::VansEditorSelectionService::Get();
         service.Apply(ImGui::GetIO().KeyCtrl ? Vans::EditorSelectionOperation::Toggle :
             ImGui::GetIO().KeyShift ? Vans::EditorSelectionOperation::Add : Vans::EditorSelectionOperation::Replace,
             {handle}, handle, "Hierarchy");
-        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) Vans::VansSceneViewCommands::RequestFrameSelection();
+        if (mouseSelected && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+            Vans::VansSceneViewCommands::RequestFrameSelection();
     };
 
     using Model=Vans::VansHierarchyViewModel;
+    const auto& rows = m_View->model.VisibleRows();
+    const bool filtering = m_View->model.IsFiltering();
+    const bool canNavigate = ImGui::IsWindowFocused() && !ImGui::GetIO().WantTextInput &&
+        !ImGui::IsAnyItemActive() && !ImGui::GetDragDropPayload();
+    const auto focusTarget = std::exchange(m_View->focusTarget, {});
+    const auto labelPrefix = [](Model::Kind kind) {
+        return kind == Model::Kind::Socket ? "[Socket] " : "";
+    };
     const auto treeRow=[&](const Model::Node& node)
     {
+        const auto rowIndex = m_View->model.FindVisibleRow(node.key);
+        const bool hasChildren = filtering
+            ? rowIndex && rows[*rowIndex].hasFilteredChildren
+            : node.HasChildren();
+        const bool expanded = filtering ? hasChildren : m_View->model.IsExpanded(node.key);
         ImGuiTreeNodeFlags flags=ImGuiTreeNodeFlags_SpanAvailWidth|ImGuiTreeNodeFlags_OpenOnArrow|
             ImGuiTreeNodeFlags_NoTreePushOnOpen;
-        if(!node.HasChildren())flags|=ImGuiTreeNodeFlags_Leaf;
-        if(IsSelectedHandle(node.handle))flags|=ImGuiTreeNodeFlags_Selected;
-        const bool focusRequested=node.key==m_View->focusTarget;
-        if(focusRequested)ImGui::SetKeyboardFocusHere();
-        ImGui::SetNextItemOpen(m_View->model.IsExpanded(node.key),ImGuiCond_Always);
-        const bool open=ImGui::TreeNodeEx(node.key.c_str(),flags,
-            node.kind==Model::Kind::Socket?"[Socket] %s":"%s",node.name.c_str());
-        if(node.HasChildren() && open!=m_View->model.IsExpanded(node.key))m_View->model.SetExpanded(node.key,open);
-        if(focusRequested) {ImGui::SetScrollHereY(.5f);m_View->focusTarget.clear();}
-        // 扁平绘制不使用 ImGui TreePush；父子键盘导航仍按模型中的稳定关系进行。
-        if(ImGui::IsItemFocused() && !ImGui::IsItemToggledOpen())
+        if (!hasChildren) flags |= ImGuiTreeNodeFlags_Leaf;
+        const bool selected=IsSelectedHandle(node.handle);
+        if(selected)flags|=ImGuiTreeNodeFlags_Selected;
+        ImGui::SetNextItemOpen(expanded, ImGuiCond_Always);
+        if(selected) ImGui::PushStyleColor(ImGuiCol_HeaderHovered,VansEditorTheme::Color(VansEditorColor::AccentSoft));
+        const std::string socketCaption = node.kind == Model::Kind::Socket
+            ? labelPrefix(node.kind) + node.name : std::string{};
+        const char* caption = socketCaption.empty() ? node.name.c_str() : socketCaption.c_str();
+        const bool open = VansEditorWidgets::IconTreeNode(node.key.c_str(), caption, node.icon, flags);
+        if(selected) ImGui::PopStyleColor();
+        const auto itemId = ImGui::GetItemID();
+        const auto* context = ImGui::GetCurrentContext();
+        const bool mouseSelected = ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen();
+        // A mouse-focused row can activate before ImGui starts drawing its navigation highlight.
+        const bool keyboardSelected = canNavigate && ImGui::IsItemFocused() &&
+            (context->NavActivatePressedId == itemId || ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+             ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) || ImGui::IsKeyPressed(ImGuiKey_Space, false));
+        const bool focusRequested = canNavigate && node.key == focusTarget;
+        if (mouseSelected || focusRequested)
+            ImGui::SetFocusID(itemId, ImGui::GetCurrentWindow());
+        if (focusRequested)
         {
-            if(ImGui::IsKeyPressed(ImGuiKey_LeftArrow,false) && (!node.HasChildren() || !open))
-                m_View->focusTarget=node.parent;
-            else if(ImGui::IsKeyPressed(ImGuiKey_RightArrow,false) && open && !node.children.empty())
-                m_View->focusTarget=m_View->model.Nodes()[node.children.front()].key;
+            ImGui::NavRestoreHighlightAfterMove();
+            ImGui::SetScrollHereY(0.5f);
         }
-        revealRow(node.key);selectRow(node.handle);
+        if (keyboardSelected)
+            ImGui::NavRestoreHighlightAfterMove();
+        // The clipped rows have no ImGui TreePush relationship. Use the visible
+        // order for vertical movement and the model's links for parent/child movement.
+        bool arrowHandled = false;
+        if (canNavigate && !focusRequested && rowIndex && ImGui::IsItemFocused())
+        {
+            const auto index = *rowIndex;
+            const auto focusRow = [&](std::size_t target) {
+                m_View->focusTarget = m_View->model.Nodes()[rows[target].node].key;
+            };
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false))
+            {
+                arrowHandled = true;
+                if (hasChildren && expanded && !filtering)
+                    m_View->model.SetExpanded(node.key, false);
+                else if (m_View->model.FindVisibleRow(node.parent))
+                    m_View->focusTarget = node.parent;
+            }
+            else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false))
+            {
+                arrowHandled = true;
+                if (hasChildren && !expanded)
+                    m_View->model.SetExpanded(node.key, true);
+                else if (index + 1 < rows.size() && rows[index + 1].depth == rows[index].depth + 1)
+                    focusRow(index + 1);
+            }
+            else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))
+            {
+                arrowHandled = true;
+                if (index > 0) focusRow(index - 1);
+            }
+            else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow))
+            {
+                arrowHandled = true;
+                if (index + 1 < rows.size()) focusRow(index + 1);
+            }
+        }
+        if (arrowHandled)
+            ImGui::NavMoveRequestCancel();
+        else if (!filtering && hasChildren && open != expanded)
+            m_View->model.SetExpanded(node.key, open);
+        revealRow(node.key);
+        if (mouseSelected || keyboardSelected)
+            selectRow(node.handle, mouseSelected);
     };
     const auto drawAnchor=[&](const Model::Node& node)
     {
         treeRow(node);
         if(ImGui::BeginPopupContextItem((node.key+"/context").c_str()))
         {
-            if(ImGui::MenuItem("Create Empty Child"))createEmptyObject(ParentReferenceFromHandle(node.handle));
+            if (VansEditorWidgets::MenuItem("Create Empty Child", u8"创建空子对象"))
+                createEmptyObject(ParentReferenceFromHandle(node.handle));
             ImGui::EndPopup();
         }
         if(ImGui::BeginDragDropTarget())
@@ -477,7 +631,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                     return;
 
                 if (const auto* doc = VansEditorWindow::GetSceneDocument())
-                    if (!Vans::VansPrefabEditService::SourceAsset(*doc, id).empty())
+                    if (Vans::VansPrefabEditService::InspectInstance(*doc, id).isInstanceRoot)
                     { VansEditorWindow::QueuePrefabDelete(id); return; }
                 for (std::size_t i = 0; i < entities->arrayItems.size(); ++i)
                 {
@@ -518,7 +672,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                             return false;
                         }
 
-                        if (Vans::RestoreRuntimeChildHierarchy(sceneInteractionAPI, document, entityGuid))
+                        if (Vans::RestoreRuntimeChildHierarchy(sceneInteractionAPI, document.CreateSnapshot(), entityGuid))
                             return true;
                         runtimeSceneAPI.DestroyRuntimeEntity({entityGuid});
                         return false;
@@ -611,7 +765,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
             const bool isSelected = (Vans::VansEditorSelectionService::Get().EntityGuid() == id);
             if (ImGui::BeginPopupContextItem(id.c_str()))
             {
-                if (ImGui::MenuItem("Create Empty Child"))
+                if (VansEditorWidgets::MenuItem("Create Empty Child", u8"创建空子对象"))
                 {
 					Vans::VansSceneParentReference parent;
 					parent.kind = Vans::VansSceneParentKind::Entity;
@@ -620,14 +774,14 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                     ImGui::CloseCurrentPopup();
                 }
                 ImGui::Separator();
-                if (ImGui::MenuItem("Duplicate"))
+                if (VansEditorWidgets::MenuItem("Duplicate", u8"复制对象"))
                 {
                     duplicateEntity();
                     ImGui::CloseCurrentPopup();
                     ImGui::EndPopup();
                     return false;
                 }
-                if (ImGui::MenuItem("Delete"))
+                if (VansEditorWidgets::MenuItem("Delete", u8"删除"))
                 {
                     deleteEntity();
                     ImGui::CloseCurrentPopup();
@@ -647,24 +801,27 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
 
         return true;
     };
-    const auto& rows=m_View->model.VisibleRows();
+    if (filtering && rows.empty())
+        ImGui::TextDisabled(u8"没有匹配的场景对象");
     const auto& style = ImGui::GetStyle();
+    const float labelStart = VansEditorWidgets::IconTreeCaptionOffset();
     if (m_View->widthDirty || m_View->measuredFont != ImGui::GetFont() ||
         m_View->measuredFontSize != ImGui::GetFontSize() || m_View->measuredIndent != style.IndentSpacing ||
-        m_View->measuredPadding != style.FramePadding.x)
+        m_View->measuredCaptionOffset != labelStart)
     {
         m_View->contentWidth = 0;
+        const float socketPrefix = ImGui::CalcTextSize(labelPrefix(Model::Kind::Socket)).x;
         for (const auto& row : rows)
         {
             const auto& node = m_View->model.Nodes()[row.node];
-            const float prefix = node.kind == Model::Kind::Socket ? ImGui::CalcTextSize("[Socket] ").x : 0;
+            const float prefix = node.kind == Model::Kind::Socket ? socketPrefix : 0.0f;
             m_View->contentWidth = std::max(m_View->contentWidth, row.depth * style.IndentSpacing +
-                ImGui::GetFontSize() + style.FramePadding.x * 2 + prefix + ImGui::CalcTextSize(node.name.c_str()).x);
+                labelStart + prefix + ImGui::CalcTextSize(node.name.c_str()).x);
         }
         m_View->measuredFont = ImGui::GetFont();
         m_View->measuredFontSize = ImGui::GetFontSize();
         m_View->measuredIndent = style.IndentSpacing;
-        m_View->measuredPadding = style.FramePadding.x;
+        m_View->measuredCaptionOffset = labelStart;
         m_View->widthDirty = false;
     }
     // 与 Console 的范围保留方式一致，长名称离开视窗后横向滚动范围仍然稳定。
@@ -678,7 +835,7 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
         if(auto row=m_View->model.FindVisibleRow(key))clipper.IncludeItemByIndex(static_cast<int>(*row));
     };
     includeKey(m_View->revealTarget);
-    includeKey(m_View->focusTarget);
+    includeKey(focusTarget);
     for(const auto& object:Vans::VansEditorSelectionService::Get().Snapshot().objects)
         includeKey(Model::ObjectKey(object));
     if(ImGui::GetDragDropPayload())includeKey(m_View->dragSource);
@@ -709,6 +866,16 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
         }
         ImGui::EndDragDropTarget();
     }
+    if (m_View->restoreScroll)
+    {
+        // 子窗口第一次 Begin 仍依据上个文档的内容尺寸裁切滚动范围。
+        ImGui::SetScrollX(m_View->scroll.x);
+        ImGui::SetScrollY(m_View->scroll.y);
+        m_View->restoreScroll = false;
+    }
+    else
+        m_View->scroll = ImVec2(ImGui::GetScrollX(), ImGui::GetScrollY());
+    tree.Close();
     ImGui::End();
 }
 }

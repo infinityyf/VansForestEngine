@@ -13,11 +13,12 @@ namespace Vans
 	bool VansProjectConfigStorage::LoadProjectConfig(
 		const std::string& filePath,
 		VansProjectConfig& config,
-		std::string& error)
+		std::string& error,
+		VansFileReadSnapshot* snapshot)
 	{
 		nlohmann::json root;
 		std::string readError;
-		if (!VansJsonFileStorage::Read(filePath, root, readError))
+		if (!VansJsonFileStorage::Read(filePath, root, readError, snapshot))
 		{
 			error = "Cannot read: " + filePath + " (" + readError + ")";
 			return false;

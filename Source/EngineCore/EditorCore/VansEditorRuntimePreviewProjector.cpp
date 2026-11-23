@@ -10,6 +10,7 @@
 #include "../SceneCore/VansSceneParentReference.h"
 #include "../EngineAPILayer/Public/ISceneInteractionEditorAPI.h"
 #include "../EngineAPILayer/Public/IRenderEditorAPI.h"
+#include "../EngineAPILayer/Public/IRuntimeSceneEditorAPI.h"
 
 #define GLM_ENABLE_EXPERIMENTAL
 #include <../../GLM/glm.hpp>
@@ -60,12 +61,22 @@ bool AppendRuntimeLightPreview(
 	{
 		applyCookie(config.cookie);
 		if (config.color) { edit.color = {(*config.color)[0], (*config.color)[1], (*config.color)[2]}; edit.writeColor = true; }
-		if (config.intensity) { edit.intensity = *config.intensity; edit.writeIntensity = true; }
+		using T = std::decay_t<decltype(config)>;
+		if constexpr (std::is_same_v<T, VansSceneRectLightComponentConfig>)
+		{
+			if (config.luminousFluxLumens) { edit.luminousFluxLumens = *config.luminousFluxLumens; edit.writeLuminousFluxLumens = true; }
+		}
+		else if (config.intensity) { edit.intensity = *config.intensity; edit.writeIntensity = true; }
 	};
 	std::visit([&](const auto& config)
 	{
 		applyCommon(config);
 		using T = std::decay_t<decltype(config)>;
+		if constexpr (std::is_same_v<T, VansSceneDirectionalLightComponentConfig>)
+		{
+			edit.sceneDirectScale = config.sceneDirectScale;
+			edit.writeSceneDirectScale = true;
+		}
 		if constexpr (std::is_same_v<T, VansScenePointLightComponentConfig> ||
 			std::is_same_v<T, VansSceneSpotLightComponentConfig>)
 			if (config.radius) { edit.radius = *config.radius; edit.writeRadius = true; }
@@ -84,7 +95,7 @@ bool AppendRuntimeLightPreview(
 		}
 	}, projection.config);
 
-    if (edit.writeCookie || edit.writeColor || edit.writeIntensity || edit.writeRadius ||
+    if (edit.writeCookie || edit.writeColor || edit.writeIntensity || edit.writeSceneDirectScale || edit.writeLuminousFluxLumens || edit.writeRadius ||
         edit.writeInnerCutoff || edit.writeOuterCutoff ||
         edit.writeRectWidth || edit.writeRectHeight || edit.writeRectRange ||
         edit.writeRectTwoSided || edit.writeRectShadow)
@@ -431,9 +442,8 @@ SceneEditResult CommitRuntimeEntityPreview(EditorAPI::ISceneInteractionEditorAPI
 }
 
 bool RestoreRuntimeChildHierarchy(EditorAPI::ISceneInteractionEditorAPI& api,
-    const VansSceneDocument& document, const std::string& parentGuid)
+    const SceneDocumentSnapshot& snapshot, const std::string& parentGuid)
 {
-    const auto snapshot = document.CreateSnapshot();
     const auto* entities = FindObjectField(snapshot.Root(), "entities");
     if (!entities || entities->kind != VansSerializedValue::Kind::Array) return false;
     for (const auto& entity : entities->arrayItems)
@@ -444,6 +454,72 @@ bool RestoreRuntimeChildHierarchy(EditorAPI::ISceneInteractionEditorAPI& api,
         if (change.Empty() || !api.ApplyRuntimeEntityPreviewChange(change)) return false;
     }
     return true;
+}
+
+VansSceneEditPreparer PrepareRuntimeEntityRebuild(EditorAPI::IRenderEditorAPI& render,
+    EditorAPI::IRuntimeSceneEditorAPI& runtime, EditorAPI::ISceneInteractionEditorAPI& interaction,
+    const VansSceneDocument& document, std::string entityGuid, std::function<void()> recoverScene)
+{
+    return [&render, &runtime, &interaction, &document, entityGuid = std::move(entityGuid),
+        recoverScene = std::move(recoverScene)](const SceneDocumentSnapshot& candidate, VansAuthoringPublication publication)
+    {
+        const auto before = document.CreateSnapshot();
+        const auto findEntity = [&entityGuid](const SceneDocumentSnapshot& snapshot) -> const VansSerializedValue*
+        {
+            const auto* entities = FindObjectField(snapshot.Root(), "entities");
+            if (entities && entities->kind == VansSerializedValue::Kind::Array)
+                for (const auto& entity : entities->arrayItems)
+                    if (ReadSerializedStringField(entity, "id") == entityGuid)
+                        return &entity;
+            return nullptr;
+        };
+        const auto* target = findEntity(candidate);
+        const auto* previous = findEntity(before);
+        if (!target || !previous)
+            return VansSceneAuthoringResult{false, "The entity is no longer available for rebuilding"};
+        publication.applyRuntimeStructure = [&runtime, &interaction, before, candidate,
+            entityGuid, target = *target, previous = *previous, recoverScene](std::string& error)
+        {
+            if (!runtime.DestroyRuntimeEntity({entityGuid}).destroyed)
+            {
+                error = "The current runtime entity could not be synchronized for rebuilding";
+                return false;
+            }
+            try
+            {
+                const auto result = runtime.CreateRuntimeSceneEntities({{target}});
+                if (result.created && RestoreRuntimeChildHierarchy(interaction, candidate, entityGuid))
+                    return true;
+                error = result.created ? "The rebuilt entity could not restore its child hierarchy" : result.message;
+                if (error.empty())
+                    error = "The runtime rejected the entity edit";
+            }
+            catch (const std::exception& exception)
+            {
+                error = exception.what();
+            }
+            // 作者文档尚未发布。创建失败的 batch 已回滚；成功创建后继承关系失败则先移除候选。
+            bool recovered = false;
+            try
+            {
+                runtime.DestroyRuntimeEntity({entityGuid});
+                recovered = runtime.CreateRuntimeSceneEntities({{previous}}).created &&
+                    RestoreRuntimeChildHierarchy(interaction, before, entityGuid);
+            }
+            catch (const std::exception& exception)
+            {
+                error += "\n" + std::string(exception.what());
+            }
+            if (!recovered)
+            {
+                error += "\nThe previous runtime entity could not be restored; reloading the authored Scene";
+                if (recoverScene)
+                    recoverScene();
+            }
+            return false;
+        };
+        return render.PrepareSceneRenderResourceEdit(candidate, std::move(publication));
+    };
 }
 
 EditorAPI::RuntimeEntityPreviewChange BuildRuntimeEntityPreviewChangeFromSceneRoot(

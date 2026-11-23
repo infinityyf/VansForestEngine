@@ -9,10 +9,11 @@
 namespace Vans
 {
 bool VansNavigationSettingsStorage::Load(const std::filesystem::path& path,
-	VansNavigationSettings& settings, std::string& error)
+	VansNavigationSettings& settings, std::string& error,
+	VansFileReadSnapshot* snapshot)
 {
 	nlohmann::json root;
-	if (!VansJsonFileStorage::Read(path, root, error)) return false;
+	if (!VansJsonFileStorage::Read(path, root, error, snapshot)) return false;
 	return VansNavigationSettingsJsonCodec::Decode(DecodeSerializedValueJson(root), settings, error);
 }
 

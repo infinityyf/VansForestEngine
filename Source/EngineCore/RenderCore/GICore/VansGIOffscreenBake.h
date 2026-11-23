@@ -12,6 +12,7 @@ namespace VansGraphics
     {
         VkDescriptorImageInfo sunDepth, punctualDepth, ies;
         VkDescriptorBufferInfo sun, punctual;
+        VkDescriptorImageInfo rectEmission;
     };
 
     // Lives for one explicit Editor bake partition, through the last capture fence.

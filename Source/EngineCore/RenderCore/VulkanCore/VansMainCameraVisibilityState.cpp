@@ -1,4 +1,4 @@
-#include "VansMainCameraVisibilityState.h"
+﻿#include "VansMainCameraVisibilityState.h"
 
 #include "../VansRenderFrame.h"
 #include "VansVKDevice.h"
@@ -18,12 +18,6 @@ namespace
 	bool NearlyEqual(float a, float b, float epsilon)
 	{
 		return std::abs(a - b) <= epsilon;
-	}
-
-	glm::vec3 SafeNormalize(const glm::vec3& v, const glm::vec3& fallback)
-	{
-		const float len2 = glm::dot(v, v);
-		return len2 > 1.0e-8f ? glm::normalize(v) : fallback;
 	}
 }
 
@@ -126,7 +120,7 @@ bool VansGraphics::VansMainCameraVisibilityState::EnsureActiveGpuResources(
 	return true;
 }
 
-bool VansGraphics::VansMainCameraVisibilityState::ConsumeActiveReadback()
+bool VansGraphics::VansMainCameraVisibilityState::ConsumeActiveReadback(const VansRenderViewSnapshot& view)
 {
 	VANS_PROFILE_SCOPE("Visibility::MainCamera.ConsumeActiveReadback", Vans::ProfileCategory::RenderPrepare);
 	FrameSlot& slot = ActiveSlot();
@@ -152,45 +146,52 @@ bool VansGraphics::VansMainCameraVisibilityState::ConsumeActiveReadback()
 		slot.pendingVisibilityReadback = false;
 		return false;
 	}
+	if (!IsCameraMotionCompatible(view, slot.dispatchedSourcePose))
+	{
+		slot.pendingVisibilityReadback = false;
+		m_LastConsumedFrameSerial = slot.dispatchedFrameSerial;
+		ClearRetiredResult();
+		return true;
+	}
 
 	{
 		VANS_PROFILE_SCOPE("Visibility::MainCamera.ReadbackInvalidate", Vans::ProfileCategory::RenderPrepare);
 		slot.visibilityBuffer.InvalidateMappedRange(0, sizeof(uint32_t) * count);
 	}
 	const auto* visibility = static_cast<const uint32_t*>(slot.visibilityBuffer.GetMappedPtr());
-	{
-		VANS_PROFILE_SCOPE("Visibility::MainCamera.ReadbackReset", Vans::ProfileCategory::RenderPrepare);
-		m_DrawVisibilityByNodeId.clear();
-	}
 	uint32_t culledCount = 0;
 	size_t debugCount = 0;
 	{
-		VANS_PROFILE_SCOPE("Visibility::MainCamera.ReadbackDecodeDebug", Vans::ProfileCategory::RenderPrepare);
+		VANS_PROFILE_SCOPE("Visibility::MainCamera.ReadbackReset", Vans::ProfileCategory::RenderPrepare);
+		m_DrawVisibilityByProxy.Clear();
+		m_DrawVisibilityByProxy.Reserve(count);
+	}
+	{
+		VANS_PROFILE_SCOPE("Visibility::MainCamera.ReadbackDecode", Vans::ProfileCategory::RenderPrepare);
 		for (uint32_t index = 0; index < count; ++index)
 		{
 			const bool visible = visibility[index] != 0;
 			const uint64_t nodeId = slot.dispatchedNodeIds[index];
-			m_DrawVisibilityByNodeId[nodeId] = {visible,index};
+			const VansRenderProxyHandle proxy{static_cast<std::uint32_t>(nodeId),
+				static_cast<std::uint32_t>(nodeId >> 32u)};
+			*m_DrawVisibilityByProxy.TryEmplace(proxy).first = {visible,index};
 			if (!visible)
 			{
 				++culledCount;
-				if (index < slot.candidates.size())
+				if (slot.captureDebugCandidates)
 				{
-					const VansMainCameraCullCandidate& candidate = slot.candidates[index];
 					if (debugCount == m_PendingCulledDebugNodes.size())
 						m_PendingCulledDebugNodes.emplace_back();
-					auto& debugNode = m_PendingCulledDebugNodes[debugCount++];
-					debugNode.nodeId = nodeId;
-					debugNode.nodeName = candidate.nodeName;
-					debugNode.cullClass = candidate.cullClass;
-					debugNode.bounds = candidate.bounds;
+					m_PendingCulledDebugNodes[debugCount++] = slot.debugCandidates[index];
 				}
 			}
 		}
 	}
 	m_PendingCulledDebugNodes.resize(debugCount);
 	m_Stats.hizCulledCount = culledCount;
+	m_Stats.periodicRefreshResult = slot.periodicRefresh;
 	m_LastConsumedFrameSerial = slot.dispatchedFrameSerial;
+	m_RetiredSourcePose = slot.dispatchedSourcePose;
     m_GpuResultCount=count;
     if(m_GpuDrawEnabled)
     {
@@ -203,26 +204,28 @@ bool VansGraphics::VansMainCameraVisibilityState::ConsumeActiveReadback()
 	return true;
 }
 
-void VansGraphics::VansMainCameraVisibilityState::UpdateHistory(
-	const VansRenderViewSnapshot& viewSnapshot)
+bool VansGraphics::VansMainCameraVisibilityState::IsCameraMotionCompatible(
+	const VansRenderViewSnapshot& view, const HiZSourcePose& source) const
+{
+	const glm::vec3 displacement = view.position - source.position;
+	const float distance = m_Settings.cameraMotionDisableDistance;
+	const float alignment = std::clamp(glm::dot(view.forward, source.forward), -1.0f, 1.0f);
+	return glm::dot(displacement, displacement) <= distance * distance &&
+		std::acos(alignment) <= m_Settings.cameraMotionDisableAngleRadians;
+}
+
+bool VansGraphics::VansMainCameraVisibilityState::UpdateHistory(
+	const VansRenderViewSnapshot& viewSnapshot, bool occlusionPolicyChanged)
 {
 	VANS_PROFILE_SCOPE("Visibility::MainCamera.UpdateHistory", Vans::ProfileCategory::RenderPrepare);
 	const glm::uvec2 extent{ viewSnapshot.viewportWidth, viewSnapshot.viewportHeight };
-	const glm::mat4 viewProjection = viewSnapshot.projection * viewSnapshot.view;
-	const glm::vec3 cameraPosition = viewSnapshot.position;
-	const glm::vec3 cameraForward = SafeNormalize(
-		viewSnapshot.forward,
-		glm::vec3(0.0f, 0.0f, -1.0f));
 
-	bool invalidate = !m_History.hasValidHistory;
+	bool invalidate = occlusionPolicyChanged || !m_History.hasValidHistory ||
+		viewSnapshot.historyReset != VansRenderViewHistoryReset::None;
 	if (m_History.hasValidHistory)
 	{
-		const VansMainCameraHiZCullSettings& settings = m_Settings;
-		const float moved = glm::length(cameraPosition - m_History.previousCameraPosition);
-		const float dotForward = std::clamp(glm::dot(cameraForward, m_History.previousCameraForward), -1.0f, 1.0f);
-		const float angle = std::acos(dotForward);
-		invalidate |= moved > settings.cameraMotionDisableDistance;
-		invalidate |= angle > settings.cameraMotionDisableAngleRadians;
+		invalidate |= !IsCameraMotionCompatible(viewSnapshot,
+			{m_History.previousCameraPosition, m_History.previousCameraForward});
 		invalidate |= extent.x != m_History.previousExtent.x ||
 			extent.y != m_History.previousExtent.y;
 		invalidate |= !NearlyEqual(
@@ -242,23 +245,42 @@ void VansGraphics::VansMainCameraVisibilityState::UpdateHistory(
 	if (invalidate)
 	{
 		m_History.invalidFrames = std::max(m_History.invalidFrames, 2u);
-		m_DrawVisibilityByNodeId.clear();
-        ClearGpuDrawSource();
+		InvalidateHiZResults();
 	}
 	else if (m_History.invalidFrames > 0)
 	{
 		--m_History.invalidFrames;
 	}
 
-	m_History.previousViewProjection = viewProjection;
-	m_History.previousCameraPosition = cameraPosition;
-	m_History.previousCameraForward = cameraForward;
+	m_History.previousCameraPosition = viewSnapshot.position;
+	m_History.previousCameraForward = viewSnapshot.forward;
 	m_History.previousExtent = extent;
 	m_History.previousFov = viewSnapshot.fieldOfViewRadians;
 	m_History.previousNearClip = viewSnapshot.nearClip;
 	m_History.previousFarClip = viewSnapshot.farClip;
 	m_History.hasValidHistory = true;
 	m_Stats.historyValid = m_History.invalidFrames == 0;
+	return invalidate;
+}
+
+void VansGraphics::VansMainCameraVisibilityState::ClearRetiredResult()
+{
+	m_DrawVisibilityByProxy.Clear();
+	ClearGpuDrawSource();
+	m_PendingCulledDebugNodes.clear();
+	m_Stats.hizCulledCount = 0;
+	m_Stats.periodicRefreshResult = false;
+}
+
+void VansGraphics::VansMainCameraVisibilityState::InvalidateHiZResults()
+{
+	ClearRetiredResult();
+	// Pending results from both slots still describe the previous view.
+	for (FrameSlot& slot : m_FrameSlots)
+	{
+		slot.pendingVisibilityReadback = false;
+		slot.recordedFramePendingSubmission = false;
+	}
 }
 
 bool VansGraphics::VansMainCameraVisibilityState::ShouldCullClassRunHiZ(
@@ -287,38 +309,56 @@ bool VansGraphics::VansMainCameraVisibilityState::ShouldCullClassRunHiZ(
 void VansGraphics::VansMainCameraVisibilityState::AppendCandidate(
 	FrameSlot& slot,
 	const VansRenderMainCameraCullInput& input,
-	const VansRenderClipFrustum& frustum)
+	const VansRenderClipFrustum& frustum,
+	const VansRenderSceneFrameSnapshot& sceneSnapshot,
+	const VansRenderWorld& renderWorld)
 {
-	if (!input.proxy.IsValid() || !input.hasBounds || !input.bounds.IsValid())
+	const auto proxy = input.proxy;
+	if (proxy.index >= m_CurrentCullBySlot.size())
+		m_CurrentCullBySlot.resize(std::size_t(proxy.index) + 1);
+	auto& current = m_CurrentCullBySlot[proxy.index];
+	const bool staticVisible = current.generation == proxy.generation && current.frustumVisible;
+	current.generation = proxy.generation;
+	const bool retained = input.detailIndex == VansRenderMainCameraCullInput::Retained;
+	if (retained && !staticVisible)
 	{
-		if (input.proxy.IsValid())
-			m_CurrentCullByNodeId[MakeRenderProxyStableId(input.proxy)].frustumVisible = true;
+		current.frustumVisible = false;
+		return;
+	}
+	const auto detail = sceneSnapshot.ResolveMainCameraCullData(input, renderWorld);
+	if (!detail.bounds)
+	{
+		current.frustumVisible = true;
 		++m_Stats.forcedVisibleCount;
 		return;
 	}
-	const VansRenderBounds& bounds = input.bounds;
-	const uint64_t nodeId = MakeRenderProxyStableId(input.proxy);
-	const bool frustumVisible = frustum.Intersects(bounds);
-	auto& current = m_CurrentCullByNodeId[nodeId];
-	current.frustumVisible = frustumVisible;
-	if (!frustumVisible)
+
+	const auto& bounds = *detail.bounds;
+	current.frustumVisible = retained || frustum.IntersectsOBB(bounds.obb);
+	if (!current.frustumVisible)
 		return;
 
 	++m_Stats.frustumVisibleCount;
 	if (!ShouldCullClassRunHiZ(input.cullClass))
 		return;
 
+	const uint64_t nodeId = MakeRenderProxyStableId(proxy);
 	uint32_t flags = 0;
 	if (input.cullClass == VansMainCameraCullClass::Transparent)
 		flags |= VANS_MAIN_CAMERA_CULL_TRANSPARENT;
 
-	auto [entry, inserted] = m_CullHistoryByNodeId.try_emplace(nodeId);
-	auto& history = entry->second;
-	if (inserted || RenderBoundsChanged(bounds, history.bounds, 1.0e-3f))
+	auto [entry, inserted] = m_CullHistoryByProxy.TryEmplace(proxy);
+	auto& history = *entry;
+	const bool checkBounds = detail.boundsRevision == 0 || detail.boundsRevision != history.boundsRevision;
+	if (inserted || history.lastCandidateFrame != m_FrameIndex - 1u ||
+		(checkBounds && RenderOBBChanged(bounds.obb, history.bounds, 1.0e-3f)))
 	{
-		history.bounds = bounds;
+		history.bounds = bounds.obb;
 		history.forcedFrames = std::max(m_Settings.forceVisibleFramesAfterChange, 1u);
+		history.firstCompatibleSerial = m_CurrentFrameSerial;
 	}
+	history.boundsRevision = detail.boundsRevision;
+	history.lastCandidateFrame = m_FrameIndex;
 
 	if (history.forcedFrames > 0)
 	{
@@ -330,30 +370,36 @@ void VansGraphics::VansMainCameraVisibilityState::AppendCandidate(
 	if (m_History.invalidFrames > 0)
 		flags |= VANS_MAIN_CAMERA_CULL_FORCE_VISIBLE;
 
-	const uint32_t refreshEvery = std::max(m_Settings.refreshCulledEveryNFrames, 1u);
-	if ((m_FrameIndex % refreshEvery) == 0)
+	if (slot.periodicRefresh || m_Settings.refreshCulledEveryNFrames <= 1u)
 		flags |= VANS_MAIN_CAMERA_CULL_FORCE_VISIBLE;
 
 	const auto candidateIndex = static_cast<uint32_t>(slot.gpuObjects.size());
-	if (candidateIndex == slot.candidates.size())
-		slot.candidates.emplace_back();
-	auto& candidate = slot.candidates[candidateIndex];
-	candidate.nodeId = nodeId;
-	candidate.nodeName = input.nodeName;
-	candidate.bounds = bounds;
-	candidate.cullClass = input.cullClass;
-	candidate.flags = flags;
-	candidate.visibilityIndex = candidateIndex;
+	if (slot.captureDebugCandidates)
+	{
+		if (candidateIndex == slot.debugCandidates.size())
+			slot.debugCandidates.emplace_back();
+		auto& candidate = slot.debugCandidates[candidateIndex];
+		candidate.nodeId = nodeId;
+		candidate.nodeName = detail.nodeName;
+		candidate.cullClass = input.cullClass;
+		candidate.bounds = bounds;
+	}
 
 	VansMainCameraCullObjectGPU gpuObject;
 	gpuObject.center = glm::vec4(bounds.obb.center, 1.0f);
 	gpuObject.axisXHalf = glm::vec4(bounds.obb.axisX * bounds.obb.halfExtent.x, 0.0f);
 	gpuObject.axisYHalf = glm::vec4(bounds.obb.axisY * bounds.obb.halfExtent.y, 0.0f);
 	gpuObject.axisZHalf = glm::vec4(bounds.obb.axisZ * bounds.obb.halfExtent.z, 0.0f);
-	gpuObject.nodeIndex = candidate.visibilityIndex;
+	gpuObject.nodeIndex = candidateIndex;
 	gpuObject.flags = flags;
 
 	current.hasHiZCandidate = true;
+	// The retired bit is usable only for a continuous candidate with the same bounds.
+	if (m_LastConsumedFrameSerial >= history.firstCompatibleSerial)
+	{
+		if (const auto* retired = m_DrawVisibilityByProxy.Find(proxy))
+			current.hiZ = *retired;
+	}
 	slot.gpuObjects.push_back(gpuObject);
 	slot.dispatchedNodeIds.push_back(nodeId);
 }
@@ -361,6 +407,7 @@ void VansGraphics::VansMainCameraVisibilityState::AppendCandidate(
 void VansGraphics::VansMainCameraVisibilityState::PrepareFrame(
 	const VansRenderViewSnapshot& view,
 	const VansRenderSceneFrameSnapshot& sceneSnapshot,
+	VansRenderWorld& renderWorld,
 	uint32_t frameSlotIndex,
 	uint64_t frameSerial)
 {
@@ -374,56 +421,96 @@ void VansGraphics::VansMainCameraVisibilityState::PrepareFrame(
     slot.drawSnapshotRead=slot.drawSnapshotSource=VK_NULL_HANDLE;
     slot.drawSnapshotCount=0;slot.drawSnapshotSerial=0;slot.drawSnapshotProducerCommand=VK_NULL_HANDLE;slot.drawSnapshotRecorded=false;
 
-	const bool readbackConsumed = ConsumeActiveReadback();
-	{
-		VANS_PROFILE_SCOPE("Visibility::MainCamera.ResetCandidates", Vans::ProfileCategory::RenderPrepare);
-		// The previous readback is consumed. Reuse candidate strings in
-		// this retired slot while building the new dispatch order.
-		slot.gpuObjects.clear();
-		slot.dispatchedNodeIds.clear();
-		m_CurrentCullByNodeId.clear();
-	}
 	m_Stats.candidateCount = 0;
 	m_Stats.frustumVisibleCount = 0;
 	m_Stats.forcedVisibleCount = 0;
-	m_Settings = sceneSnapshot.mainCameraHiZCullSettings;
+	const bool hiZWasEnabled = m_Stats.enabled;
+	const auto& nextSettings = sceneSnapshot.mainCameraHiZCullSettings;
+	const bool occlusionPolicyChanged = m_Settings.depthBiasMeters != nextSettings.depthBiasMeters ||
+		m_Settings.maxScreenCoverageForCull != nextSettings.maxScreenCoverageForCull ||
+		(m_Settings.refreshCulledEveryNFrames <= 1u) != (nextSettings.refreshCulledEveryNFrames <= 1u);
+	m_Settings = nextSettings;
 	m_Stats.enabled = sceneSnapshot.sceneReady && m_Settings.enabled;
 	m_DrawCallStatsFrameSerial.store(frameSerial, std::memory_order_release);
 	m_DrawCallStatsPacked.store(0, std::memory_order_relaxed);
 
-	if (!m_Stats.enabled)
+	if (!sceneSnapshot.sceneReady)
 	{
-		slot.candidates.clear();
-		m_DrawVisibilityByNodeId.clear();
-        ClearGpuDrawSource();
-		m_PendingCulledDebugNodes.clear();
-		m_CullHistoryByNodeId.clear();
+		slot.gpuObjects.clear();
+		slot.debugCandidates.clear();
+		m_CurrentCullBySlot.clear();
+		InvalidateHiZResults();
+		m_CullHistoryByProxy.Clear();
 		m_History = VansMainCameraHiZHistoryState{};
 		m_Stats.historyValid = false;
-		m_Stats.hizCulledCount = 0;
-		for (FrameSlot& frameSlot : m_FrameSlots)
-		{
-			frameSlot.pendingVisibilityReadback = false;
-			frameSlot.recordedFramePendingSubmission = false;
-		}
 		PublishDebugSnapshot(true);
 		return;
 	}
 
-	UpdateHistory(view);
+	bool publishCulledNodes = false;
+	if (m_Stats.enabled)
+	{
+		const bool historyInvalidated = UpdateHistory(view, occlusionPolicyChanged);
+		// 先按退役帧槽原先的采集状态解码，再为本帧设置采集状态。
+		const bool readbackConsumed = ConsumeActiveReadback(view);
+		const bool retiredResultExpired = !readbackConsumed && !m_DrawVisibilityByProxy.Empty() &&
+			!IsCameraMotionCompatible(view, m_RetiredSourcePose);
+		if (retiredResultExpired)
+			ClearRetiredResult();
+		publishCulledNodes = historyInvalidated || readbackConsumed || retiredResultExpired;
+		// 调试请求覆盖整个在途帧槽环，允许读取端跨帧获取结果。
+		if (m_DebugCaptureRequested.exchange(false, std::memory_order_relaxed))
+			m_DebugCaptureFrames = kFrameSlotCount;
+		slot.captureDebugCandidates = m_DebugCaptureFrames > 0;
+		if (slot.captureDebugCandidates)
+			--m_DebugCaptureFrames;
+	}
+	else
+	{
+		slot.captureDebugCandidates = false;
+		if (hiZWasEnabled)
+		{
+			InvalidateHiZResults();
+			m_CullHistoryByProxy.Clear();
+			m_History = VansMainCameraHiZHistoryState{};
+			m_Stats.historyValid = false;
+			m_DebugCaptureFrames = 0;
+			publishCulledNodes = true;
+		}
+	}
+	if (!slot.captureDebugCandidates)
+		slot.debugCandidates.clear();
+	{
+		VANS_PROFILE_SCOPE("Visibility::MainCamera.ResetCandidates", Vans::ProfileCategory::RenderPrepare);
+		slot.gpuObjects.clear();
+		slot.dispatchedNodeIds.clear();
+		m_CurrentCullBySlot.clear();
+	}
+	const uint32_t refreshEvery = std::max(m_Settings.refreshCulledEveryNFrames, 1u);
+	slot.periodicRefresh = m_Stats.enabled && refreshEvery > 1u && (m_FrameIndex % refreshEvery) == 0;
 
+	// 视锥使用当前视图，关闭历史遮挡时仍保留当前帧的视锥结果。
 	const glm::mat4 viewProjection = view.projection * view.view;
 	const VansRenderClipFrustum frustum(viewProjection);
+	renderWorld.QueryStaticBounds(frustum, VansRenderSpatialCamera, m_StaticVisibilityQuery);
+	for (const auto proxy : m_StaticVisibilityQuery)
+	{
+		if (proxy.index >= m_CurrentCullBySlot.size())
+			m_CurrentCullBySlot.resize(std::size_t(proxy.index) + 1);
+		m_CurrentCullBySlot[proxy.index].generation = proxy.generation;
+	}
 	{
 		VANS_PROFILE_SCOPE("Visibility::MainCamera.CandidateLoop", Vans::ProfileCategory::RenderPrepare);
-		for (const VansRenderMainCameraCullInput& input : sceneSnapshot.mainCameraCullInputs)
-			AppendCandidate(slot, input, frustum);
+		for (const VansRenderMainCameraCullInput& input : sceneSnapshot.mainCameraCull.Inputs())
+			AppendCandidate(slot, input, frustum, sceneSnapshot, renderWorld);
 	}
 
-	slot.candidates.resize(slot.gpuObjects.size());
-	m_Stats.candidateCount = static_cast<uint32_t>(slot.candidates.size());
-	++m_FrameIndex;
-	PublishDebugSnapshot(readbackConsumed);
+	if (slot.captureDebugCandidates)
+		slot.debugCandidates.resize(slot.gpuObjects.size());
+	m_Stats.candidateCount = static_cast<uint32_t>(slot.gpuObjects.size());
+	if (m_Stats.enabled)
+		++m_FrameIndex;
+	PublishDebugSnapshot(publishCulledNodes);
 }
 
 bool VansGraphics::VansMainCameraVisibilityState::UploadActiveCandidates(VansVKDevice& device)
@@ -451,7 +538,7 @@ bool VansGraphics::VansMainCameraVisibilityState::UploadActiveCandidates(VansVKD
 
 bool VansGraphics::VansMainCameraVisibilityState::HasActiveCandidates() const
 {
-	return !ActiveSlot().candidates.empty();
+	return !ActiveSlot().gpuObjects.empty();
 }
 
 bool VansGraphics::VansMainCameraVisibilityState::HasRecordedActiveCull() const
@@ -459,7 +546,7 @@ bool VansGraphics::VansMainCameraVisibilityState::HasRecordedActiveCull() const
 
 uint32_t VansGraphics::VansMainCameraVisibilityState::GetActiveCandidateCount() const
 {
-	return static_cast<uint32_t>(ActiveSlot().candidates.size());
+	return static_cast<uint32_t>(ActiveSlot().gpuObjects.size());
 }
 
 VansGraphics::VansVKBuffer&
@@ -474,20 +561,27 @@ VansGraphics::VansMainCameraVisibilityState::GetActiveVisibilityBuffer()
 	return ActiveSlot().visibilityBuffer;
 }
 
+const VansGraphics::VansMainCameraVisibilityState::CurrentCullRecord*
+VansGraphics::VansMainCameraVisibilityState::FindCurrentCull(VansRenderProxyHandle proxy) const
+{
+	if (proxy.index >= m_CurrentCullBySlot.size())
+		return nullptr;
+	const auto& record = m_CurrentCullBySlot[proxy.index];
+	return record.generation == proxy.generation ? &record : nullptr;
+}
+
 bool VansGraphics::VansMainCameraVisibilityState::ShouldDraw(VansRenderProxyHandle proxy)
 {
-	if (!m_Settings.enabled || !proxy.IsValid())
+	if (!proxy.IsValid())
 		return true;
-	const uint64_t nodeId = MakeRenderProxyStableId(proxy);
-	const auto current = m_CurrentCullByNodeId.find(nodeId);
-	if (current != m_CurrentCullByNodeId.end() && !current->second.frustumVisible)
+	const auto* current = FindCurrentCull(proxy);
+	if (!current)
+		return true;
+	if (!current->frustumVisible)
 		return false;
-	const auto visibilityIt = m_DrawVisibilityByNodeId.find(nodeId);
-	const bool visible = visibilityIt == m_DrawVisibilityByNodeId.end()
-		? true
-		: visibilityIt->second.visible;
-	if (current == m_CurrentCullByNodeId.end() || !current->second.hasHiZCandidate)
-		return visible;
+	if (!current->hasHiZCandidate)
+		return true;
+	const bool visible = current->hiZ.visible;
 
 	const uint64_t preCullIncrement = 1u;
 	const uint64_t culledIncrement = visible ? 0u : (uint64_t{ 1 } << 32u);
@@ -497,11 +591,17 @@ bool VansGraphics::VansMainCameraVisibilityState::ShouldDraw(VansRenderProxyHand
 	return visible;
 }
 
-void VansGraphics::VansMainCameraVisibilityState::MarkDispatched()
+void VansGraphics::VansMainCameraVisibilityState::MarkDispatched(const glm::mat4& depthSourceView)
 {
 	FrameSlot& slot = ActiveSlot();
 	// Candidate preparation emitted the dense IDs in dispatch order.
 	slot.dispatchedFrameSerial = m_CurrentFrameSerial;
+	// Match the previous, successfully submitted camera bound to the Hi-Z shader.
+	const glm::mat3 worldFromView = glm::transpose(glm::mat3(depthSourceView));
+	slot.dispatchedSourcePose = {
+		-(worldFromView * glm::vec3(depthSourceView[3])),
+		-worldFromView[2]
+	};
 	slot.pendingVisibilityReadback = !slot.dispatchedNodeIds.empty();
 	slot.recordedFramePendingSubmission = slot.pendingVisibilityReadback;
 }
@@ -532,13 +632,17 @@ void VansGraphics::VansMainCameraVisibilityState::PublishDebugSnapshot(bool publ
 }
 
 VansGraphics::VansMainCameraVisibilityDebugSnapshot
-VansGraphics::VansMainCameraVisibilityState::GetDebugSnapshot() const
+VansGraphics::VansMainCameraVisibilityState::GetDebugSnapshot(bool includeCulledNodes) const
 {
+	if (includeCulledNodes)
+		m_DebugCaptureRequested.store(true, std::memory_order_relaxed);
 	VansMainCameraVisibilityDebugSnapshot snapshot;
 	uint64_t publishedFrameSerial = 0;
 	{
 		std::lock_guard<std::mutex> lock(m_DebugMutex);
-		snapshot = m_PublishedDebugSnapshot;
+		snapshot.stats = m_PublishedDebugSnapshot.stats;
+		if (includeCulledNodes)
+			snapshot.culledNodes = m_PublishedDebugSnapshot.culledNodes;
 		publishedFrameSerial = m_PublishedDebugFrameSerial;
 	}
 	const uint64_t drawCallFrameSerial =
@@ -557,7 +661,8 @@ void VansGraphics::VansMainCameraVisibilityState::Reset()
 {
 	for (FrameSlot& slot : m_FrameSlots)
 	{
-		slot.candidates.clear();
+		slot.debugCandidates.clear();
+		slot.captureDebugCandidates = false;
 		slot.gpuObjects.clear();
 		slot.dispatchedNodeIds.clear();
 		slot.dispatchedFrameSerial = 0;
@@ -570,11 +675,13 @@ void VansGraphics::VansMainCameraVisibilityState::Reset()
 	m_Settings = VansMainCameraHiZCullSettings{};
 	m_History = VansMainCameraHiZHistoryState{};
 	m_Stats = VansMainCameraVisibilityStats{};
+	m_DebugCaptureRequested.store(false, std::memory_order_relaxed);
+	m_DebugCaptureFrames = 0;
 	m_PendingCulledDebugNodes.clear();
-	m_CurrentCullByNodeId.clear();
-	m_DrawVisibilityByNodeId.clear();
+	m_CurrentCullBySlot.clear();
+	m_DrawVisibilityByProxy.Clear();
     ClearGpuDrawSource();
-	m_CullHistoryByNodeId.clear();
+	m_CullHistoryByProxy.Clear();
 	m_DrawCallStatsFrameSerial.store(0, std::memory_order_release);
 	m_DrawCallStatsPacked.store(0, std::memory_order_relaxed);
 	m_LastConsumedFrameSerial = 0;
@@ -622,8 +729,8 @@ bool VansGraphics::VansMainCameraVisibilityState::RecordGpuDrawSnapshot(
     if(!m_GpuDrawEnabled)return false;
     auto& slot=ActiveSlot();
     if(slot.drawSnapshotRecorded)return true;
-    const uint32_t count=m_DrawVisibilityByNodeId.empty()?0u:m_GpuResultCount;
-    if(!m_DrawVisibilityByNodeId.empty() && count==0u)return false;
+    const uint32_t count=m_DrawVisibilityByProxy.Empty()?0u:m_GpuResultCount;
+    if(!m_DrawVisibilityByProxy.Empty() && count==0u)return false;
     slot.drawSnapshotSerial=m_LastConsumedFrameSerial;slot.drawSnapshotCount=count;
     if(count==0u)
     {
@@ -696,12 +803,10 @@ void VansGraphics::VansMainCameraVisibilityState::InitializeActiveVisibilityGpu(
 
 glm::uvec2 VansGraphics::VansMainCameraVisibilityState::GetGpuDrawDecision(VansRenderProxyHandle proxy) const
 {
-    if(!m_Settings.enabled || !proxy.IsValid())return {UINT32_MAX,1u};
-    const auto id=MakeRenderProxyStableId(proxy);
-    const auto current=m_CurrentCullByNodeId.find(id);
-    if(current!=m_CurrentCullByNodeId.end() && !current->second.frustumVisible)return {UINT32_MAX,0u};
-    const auto known=m_DrawVisibilityByNodeId.find(id);
-    return {known==m_DrawVisibilityByNodeId.end()?UINT32_MAX:known->second.resultIndex,1u};
+    if(!proxy.IsValid())return {UINT32_MAX,1u};
+    const auto* current = FindCurrentCull(proxy);
+    if (!current) return {UINT32_MAX, 1u};
+    return {current->hiZ.resultIndex, current->frustumVisible ? 1u : 0u};
 }
 
 VkBuffer VansGraphics::VansMainCameraVisibilityState::GetGpuDrawSnapshotBuffer() const

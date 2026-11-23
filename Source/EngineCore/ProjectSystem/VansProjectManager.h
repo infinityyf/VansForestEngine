@@ -34,6 +34,8 @@ namespace VansEngine
 
 namespace Vans
 {
+struct VansSceneProjectContext;
+struct VansSceneProjectIdentity;
 
 class VansAssetDatabase;
 
@@ -46,7 +48,6 @@ enum class VansProjectAssetLoadMode
 
 struct VansProjectOpenOptions
 {
-	bool m_UpdateLastOpenedAt = false;
 	bool m_UpdateRecentProjects = true;
 	bool m_LoadProjectSettings = true;
 	bool m_UseFingerprintCache = false;
@@ -121,6 +122,8 @@ class VansProjectManager
 	{
 		return m_Config.projectName;
 	}
+	VansSceneProjectContext CaptureSceneProjectContext() const;
+	VansSceneProjectIdentity GetSceneProjectIdentity() const;
 	const VansProjectConfig& GetConfig() const
 	{
 		return m_Config;
@@ -209,7 +212,6 @@ class VansProjectManager
 	// ── Recent projects (delegates to RecentProjects namespace) ───
 
 	std::vector<RecentProjectEntry> GetRecentProjects() const;
-	void AddToRecentProjects(const std::string& path);
 
   private:
 	VansProjectManager();
@@ -220,6 +222,7 @@ class VansProjectManager
 	void MarkProjectDocumentsDirty(std::uint8_t documentMask);
 
 	bool m_Loaded = false;
+	std::uint64_t m_ProjectGeneration = 0;
 	std::string m_ProjectRootPath; // absolute, trailing '/'
 	VansProjectConfig m_Config;
 	VansProjectSettings m_ProjectSettings;
@@ -237,7 +240,7 @@ class VansProjectManager
 	std::vector<VansAssetRecord> m_PackagedAssetRecords;
 	std::unordered_map<std::string, std::size_t> m_PackagedAssetRecordsByGuid;
 	std::unordered_map<std::string, std::size_t> m_PackagedAssetRecordsByPath;
-	std::unordered_map<std::string, VansProjectDocumentFingerprint> m_ProjectDocumentFingerprints;
+	VansProjectDocumentFingerprints m_ProjectDocumentFingerprints;
 	std::uint8_t m_ProjectDocumentDirtyMask = 0;
 	std::uint64_t m_ProjectDocumentStateId = 0;
 	std::uint64_t m_ProjectDocumentSavedStateId = 0;

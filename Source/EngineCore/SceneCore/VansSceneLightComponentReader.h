@@ -9,10 +9,11 @@ struct VansSerializedValue;
 class VansSceneLightComponentReader
 {
 public:
-	static VansSceneLightComponentConfig ReadComponents(const VansSerializedValue& components);
-	static VansSceneDirectionalLightComponentConfig ReadDirectionalLight(const VansSerializedValue& lightNode);
+	static bool ReadDirectionalLight(const VansSerializedValue& lightNode,
+		VansSceneDirectionalLightComponentConfig& outConfig, std::string& outError);
 	static VansScenePointLightComponentConfig ReadPointLight(const VansSerializedValue& lightNode);
 	static VansSceneSpotLightComponentConfig ReadSpotLight(const VansSerializedValue& lightNode);
-	static VansSceneRectLightComponentConfig ReadRectLight(const VansSerializedValue& lightNode);
+	static bool ReadRectLight(const VansSerializedValue& lightNode,
+		VansSceneRectLightComponentConfig& outConfig, std::string& outError);
 };
 }

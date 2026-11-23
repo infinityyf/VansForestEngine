@@ -26,7 +26,7 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     const VkDeviceSize bytes = 16 + recordCount * sizeof(VansGIReceiverVisibility::Record);
     if (!command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
         throw std::runtime_error("Failed to begin GI receiver visibility initialization");
-    for (auto* buffer : {&receiver.current, &receiver.history, &receiver.bias})
+    for (auto* buffer : {&m_Visibility[0], &m_Visibility[1], &receiver.bias})
     {
         const VkDeviceSize allocation = buffer == &receiver.bias ? 16 + VkDeviceSize(width) * height * 32 : bytes;
         if (!buffer->CreatVulkanBuffer(logicalDevice, allocation, VK_FORMAT_R32_UINT, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
@@ -65,7 +65,7 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     receiver.invalidateShader = VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityInvalidate");
     if (!receiver.prepareShader || !receiver.reprojectShader || !receiver.invalidateShader)
         throw std::runtime_error("GI receiver visibility shaders are unavailable");
-    receiver.state.frame = 0;
+    receiver.state = {};
     receiver.enabled = std::getenv("FOREST_DISABLE_GI_RECEIVER_VISIBILITY") == nullptr;
     VANS_LOG("[GIReceiverVisibility] cache=" << width << "x" << height << ", rayBudget=" << VansGIReceiverVisibility::RayBudget
         << ", historyBytes=" << bytes * 2
@@ -78,9 +78,9 @@ void VansGraphics::VansVKGIReceiverVisibility::Destroy(VkDevice device)
     auto* descriptors = VansVKDescriptorManager::GetInstance();
     descriptors->DestroyDescriptorSet(sets);
     descriptors->ReleaseDescriptorSetLayout(layout);
-    for (auto* buffer : {&bias, &current, &history, &work, &anchors})
+    for (auto* buffer : {&bias, &m_Visibility[0], &m_Visibility[1], &work, &anchors})
         buffer->DestroyVulkanBuffer(device);
-    state.frame = 0;
+    state = {};
     alternateShader = nullptr;
     RefreshMemory();
     m_MemoryPublication.reset();
@@ -90,7 +90,7 @@ void VansGraphics::VansVKGIReceiverVisibility::RefreshMemory() const
 {
     if (!m_MemoryPublication) return;
     VansGIMemoryUsage usage;
-    for (const auto* buffer : {&bias, &current, &history, &work, &anchors})
+    for (const auto* buffer : {&bias, &m_Visibility[0], &m_Visibility[1], &work, &anchors})
     {
         usage.bufferCapacityBytes += buffer->GetBufferSize();
         usage.bufferAllocationBytes += buffer->GetAllocationSize();

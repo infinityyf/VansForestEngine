@@ -135,7 +135,6 @@ public:
 		{
 			return TransformRestoreState{ context.writer, target.entity, transform };
 		});
-		(void)state;
 		glm::vec3 sampledPosition = transform.m_Position;
 		glm::quat sampledRotation = glm::quat(glm::radians(transform.m_Rotation));
 		glm::vec3 sampledScale = transform.m_Scale;
@@ -164,7 +163,8 @@ public:
 			DecomposeTransform(Vans::VansTransformStore::Read(origin).GetModelMatrix() * local,
 				sampledPosition, sampledRotation, sampledScale);
 		}
-		const Vans::VansTransform base = transform;
+		// 混合以本 writer 的预动画值为基准；重复求值不能再次叠加上一帧输出。
+		const Vans::VansTransform& base = state->previous;
 		const glm::quat baseRotation = glm::quat(glm::radians(base.m_Rotation));
 		if (context.blendMode == VansTimelineBlendMode::Additive || context.blendMode == VansTimelineBlendMode::Relative)
 		{ sampledPosition += base.m_Position; sampledRotation = glm::normalize(baseRotation * sampledRotation); sampledScale *= base.m_Scale; }
@@ -348,23 +348,25 @@ public:
 		}
 		const std::uint32_t axisMask = static_cast<std::uint32_t>(Number(
 			reader.ValueAt(context.section->extensionData, 7), 0x7));
-		auto blendAxes = [&](glm::vec3& current, const glm::vec3& desired)
+		auto blendAxes = [&](glm::vec3& current, const glm::vec3& base, const glm::vec3& desired)
 		{
 			for (int axis = 0; axis < 3; ++axis)
-				if (axisMask & (1u << axis)) current[axis] = glm::mix(current[axis], desired[axis], weight);
+				if (axisMask & (1u << axis)) current[axis] = glm::mix(base[axis], desired[axis], weight);
 		};
-		if (kind == "Parent" || kind == "Position" || kind == "Point") blendAxes(transform.m_Position, desiredPosition);
+		if (kind == "Parent" || kind == "Position" || kind == "Point")
+			blendAxes(transform.m_Position, state->previous.m_Position, desiredPosition);
 		if (kind == "Parent" || kind == "Rotation" || kind == "Orient" || kind == "Aim" || kind == "LookAt")
 		{
 			if (useCameraEuler)
-				transform.m_Rotation = BlendEulerDegrees(transform.m_Rotation, desiredCameraEuler, weight);
+				transform.m_Rotation = BlendEulerDegrees(state->previous.m_Rotation, desiredCameraEuler, weight);
 			else
 			{
-				const glm::quat current = glm::quat(glm::radians(transform.m_Rotation));
+				const glm::quat current = glm::quat(glm::radians(state->previous.m_Rotation));
 				transform.m_Rotation = glm::degrees(glm::eulerAngles(glm::slerp(current, desiredRotation, weight)));
 			}
 		}
-		if (kind == "Parent" || kind == "Scale") blendAxes(transform.m_Scale, desiredScale);
+		if (kind == "Parent" || kind == "Scale")
+			blendAxes(transform.m_Scale, state->previous.m_Scale, desiredScale);
 		Vans::VansTransformStore::Write(targetId, transform);
 		Vans::VansTransformStore::MarkDirty(targetId);
 		m_Access->NotifyWritten(targetId);

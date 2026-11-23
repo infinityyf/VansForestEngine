@@ -30,8 +30,11 @@ public:
     bool Record(VansGraphics::VansGraphicsDevice& device) override
     {
         auto& backend = static_cast<VansGraphics::VansVKDevice&>(device);
-        const auto& inputs = backend.GetCurrentRenderSceneSnapshot().mainCameraCullInputs;
-        const auto input = std::find_if(inputs.begin(), inputs.end(), [&](const auto& candidate) { return candidate.nodeName == node.m_NodeName; });
+        const auto& inputs = backend.GetCurrentRenderSceneSnapshot().mainCameraCull.Inputs();
+        const auto input = std::find_if(inputs.begin(), inputs.end(), [&](const auto& candidate)
+        {
+            return backend.ResolveCurrentMainCameraCullData(candidate).nodeName == node.m_NodeName;
+        });
         VansTests::Check(input != inputs.end(), "Hair draw proxy is absent from the render snapshot");
         VansTests::Check(backend.IsCurrentRenderProxyEnabled(input->proxy), "Hair draw proxy is disabled");
         VansTests::Check(backend.ShouldDrawMainCameraProxy(input->proxy), "Hair draw proxy is culled");

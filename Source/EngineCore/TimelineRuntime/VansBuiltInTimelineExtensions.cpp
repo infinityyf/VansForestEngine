@@ -89,7 +89,7 @@ double SampleClockRate(
 		if (!VansTimelineEvaluator::IsInside(section, tick)) continue;
 		const VansTimelineSectionTimeMap mapped = VansTimelineSectionTimeMapper::Map(
 			tick, section.startTick, section.durationTicks, section.sourceInTick, section.sourceOutTick,
-			section.playRate, section.reverse, section.loopMode, section.loopCount);
+			section.playRate, section.reverse, section.loopMode, section.loopCount, section.sourceOffsetTicks);
 		double rate = 1.0;
 		if (!section.channels.empty())
 			if (const auto value = VansTimelineEvaluator::SampleChannel(section.channels.front(), mapped.localTick))
@@ -157,7 +157,7 @@ bool VansRegisterTimelineRuntimeExtensions(
 			VansMakeTimelineSourceField("dispatchTiming", F::Enum, std::string("SameFrame"), false,
 				{ "SameFrame", "NextFrame" }),
 			VansMakeTimelineSourceField("firePolicy", F::Enum, std::string("EveryCrossing"), false,
-				{ "ForwardOnly", "BackwardOnly", "Both", "ExactSeek", "OncePerPlayback", "OncePerLoop", "EveryCrossing" }),
+				VansTimelineEventFirePolicies()),
 			VansMakeTimelineSourceField("editorSafe", F::Bool, false) }, {}, false, false }, nullptr);
 	eventSignal.outputs.front().applierRequired = false;
 	eventSignal.validate = ValidateEventSignal;

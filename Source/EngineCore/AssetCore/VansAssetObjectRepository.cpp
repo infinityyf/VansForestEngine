@@ -24,6 +24,22 @@ std::shared_ptr<const VansAssetObjectRepository> VansAssetObjectRepository::Crea
     return snapshot;
 }
 
+std::vector<std::pair<VansAssetGuid, std::uint64_t>> VansAssetObjectRepository::SeedRefresh(
+	const std::vector<VansAssetRecord>& records, VansAssetObjectRepository& candidates) const
+{
+	std::vector<std::pair<VansAssetGuid, std::uint64_t>> expected;
+	expected.reserve(records.size());
+	std::shared_lock lock(m_Mutex);
+	for (const auto& record : records)
+	{
+		const auto live = m_Entries.find(record.guid);
+		expected.emplace_back(record.guid, live == m_Entries.end() ? 0 : live->second.generation);
+		if (live != m_Entries.end())
+			candidates.m_Entries.emplace(record.guid, live->second);
+	}
+	return expected;
+}
+
 std::uint64_t VansAssetObjectRepository::PublishErased(
 	VansAssetGuid guid,
 	VansAssetType assetType,
@@ -180,11 +196,12 @@ bool VansAssetObjectRepository::FindInfo(
 	return true;
 }
 
-bool VansAssetObjectRepository::Remove(VansAssetGuid guid)
+bool VansAssetObjectRepository::Remove(VansAssetGuid guid, std::optional<std::uint64_t> expectedGeneration)
 {
 	std::unique_lock lock(m_Mutex);
 	const auto found = m_Entries.find(guid);
-	if (found == m_Entries.end() || !found->second.object)
+	if (found == m_Entries.end() || !found->second.object ||
+		(expectedGeneration && found->second.generation != *expectedGeneration))
 		return false;
 	found->second.generation = NextGeneration(found->second.generation);
 	found->second.contentHash = 0;
@@ -192,6 +209,45 @@ bool VansAssetObjectRepository::Remove(VansAssetGuid guid)
 	found->second.object.reset();
 	found->second.views.clear();
 	found->second.dependencies.clear();
+	return true;
+}
+
+bool VansAssetObjectRepository::AdoptNewObjects(VansAssetObjectRepository& candidates,
+	std::vector<VansAssetObjectHandle<void>>& published, std::string& error)
+{
+	if (this == &candidates)
+	{
+		error = "Candidate and destination repositories must be distinct";
+		return false;
+	}
+	std::scoped_lock lock(m_Mutex, candidates.m_Mutex);
+	for (const auto& [guid, entry] : candidates.m_Entries)
+	{
+		const auto found = m_Entries.find(guid);
+		if (!entry.object || (found != m_Entries.end() &&
+			(found->second.object || found->second.assetType != entry.assetType)))
+		{
+			error = "New asset object identity is occupied: " + guid.ToString();
+			return false;
+		}
+	}
+
+	published.clear();
+	published.reserve(candidates.m_Entries.size());
+	m_Entries.reserve(m_Entries.size() + candidates.m_Entries.size());
+	while (!candidates.m_Entries.empty())
+	{
+		auto node = candidates.m_Entries.extract(candidates.m_Entries.begin());
+		const auto previous = m_Entries.find(node.key());
+		if (previous != m_Entries.end())
+		{
+			node.mapped().generation = NextGeneration(previous->second.generation);
+			m_Entries.erase(previous);
+		}
+		published.push_back({node.key(), node.mapped().generation});
+		m_Entries.insert(std::move(node));
+	}
+	error.clear();
 	return true;
 }
 

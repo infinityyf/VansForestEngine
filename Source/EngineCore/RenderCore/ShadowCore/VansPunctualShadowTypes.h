@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../VansRenderProxyHandle.h"
-#include "../../ScriptCore/VansCommonUtils.h"
+#include "../../Util/VansCommonUtils.h"
 #include "../../../../EngineAssets/Shaders/Lights/LightCapacity.h"
 
 #include <array>

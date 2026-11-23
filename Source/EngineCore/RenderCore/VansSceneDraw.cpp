@@ -122,6 +122,8 @@ namespace
         count = mesh->GetIndexCount() / 3u;
         return true;
     }
+
+
 }
 
 // ===========================================================================
@@ -143,7 +145,8 @@ void VansGraphics::VansScene::PrepareShadowSortCaches(std::uint64_t sceneEpoch)
     VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
     if (m_ShadowSortCacheEpoch == sceneEpoch) return;
     for (auto& slot : m_CascadeShadowSortCaches)
-        for (auto& cache : slot) cache.Reset();
+        for (auto& view : slot)
+            for (auto& cache : view) cache.Reset();
     for (auto& slot : m_PunctualShadowSortCaches)
         for (auto& cache : slot) cache.Reset();
     m_DirectionalShadowCasterStability.ResetForScene(sceneEpoch);
@@ -185,7 +188,8 @@ void VansGraphics::VansScene::BuildCascadeShadowDrawPlan(VansCascadeShadowDrawPl
                 plan.worldInput.Observe(&*pose,sizeof(*pose));
             }
         }
-        const auto cascadeMask = caster ? caster->directionalCascadeMask : VansRenderShadowCasterInput::AllDirectionalCascades;
+        const auto cascadeMask = caster ? vkDevice->GetCurrentCascadeCasterMask(*caster)
+                                       : VansRenderShadowCasterInput::AllDirectionalCascades;
         for (std::size_t cascade = 0; cascade < plan.cascades.size(); ++cascade)
             if (cascadeMask & (1u << cascade))
                 plan.cascades[cascade].push_back(candidate);
@@ -235,114 +239,124 @@ void VansGraphics::VansScene::DrawShadowNodes(
 }
 
 bool VansGraphics::VansScene::BuildShadowDrawSubmission(
-    GlobalStateData globalStateData,
-    VansDrawSubmissionList& submission,
-    const VansCascadeShadowDrawPlan& plan)
+    GlobalStateData globalStateData, VansDrawSubmissionList& submission, const VansCascadeShadowDrawPlan& plan)
 {
-    VANS_PROFILE_SCOPE("Shadow::BuildSubmission", Vans::ProfileCategory::CommandRecord);
+    auto& prepared=m_CascadeShadowPreparationScratch;
+    const bool built=PrepareShadowDrawSubmission(globalStateData,plan,prepared) &&
+        MaterializeShadowDrawSubmission(globalStateData,prepared,VansShadowPacketMaterialization::All,submission);
+    prepared.ReleaseReferences();
+    if (!built) submission.Clear();
+    return built;
+}
+
+bool VansGraphics::VansScene::PrepareShadowDrawSubmission(
+    GlobalStateData globalStateData,const VansCascadeShadowDrawPlan& plan,VansPreparedShadowDraw& prepared)
+{
+    VANS_PROFILE_SCOPE("Shadow::BuildSubmission",Vans::ProfileCategory::CommandRecord);
     VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
-
-    VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
-    if (vkDevice == nullptr)
+    prepared.ReleaseReferences();
+    auto* vkDevice=dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
+    if (!vkDevice) { prepared.ownedPackets.clear();return false; }
+    prepared.sceneEpoch=vkDevice->GetCurrentRenderSceneSnapshot().sceneEpoch;
+    prepared.recordingSerial=vkDevice->GetFrameRecordingSerial();
+    m_CascadePacketFrameReuse.Begin({prepared.sceneEpoch,prepared.recordingSerial,globalStateData.currentRenderPass,
+        globalStateData.currentSubpass,globalStateData.rasterizationSamples,globalStateData.sampleShadingEnable,
+        globalStateData.minSampleShading,globalStateData.pSampleMask},m_OpaqueRenderNodes.size()+m_HairRenderNodes.size());
+    const auto& candidates=globalStateData.cascadeIndex>=0 && globalStateData.cascadeIndex<static_cast<int>(plan.cascades.size())
+        ? plan.cascades[globalStateData.cascadeIndex] : plan.withoutCascade;
+    prepared.sources.reserve(candidates.size());
     {
-        submission.Clear();
-        return false;
-    }
-
-    m_CascadePacketFrameReuse.Begin({ vkDevice->GetCurrentRenderSceneSnapshot().sceneEpoch,
-        vkDevice->GetFrameRecordingSerial(), globalStateData.currentRenderPass,
-        globalStateData.currentSubpass, globalStateData.rasterizationSamples,
-        globalStateData.sampleShadingEnable, globalStateData.minSampleShading, globalStateData.pSampleMask },
-        m_OpaqueRenderNodes.size() + m_HairRenderNodes.size());
-
-    const auto& candidates = globalStateData.cascadeIndex >= 0 &&
-        globalStateData.cascadeIndex < static_cast<int>(plan.cascades.size())
-        ? plan.cascades[globalStateData.cascadeIndex]
-        : plan.withoutCascade;
-    {
-        VansDrawPacketWriter packetWriter(submission);
-        const auto appendCaster = [&](VansRenderNode* node, std::uint64_t order)
+        VansDrawPacketWriter ownedWriter(prepared.ownedPackets);
+        for (const auto& candidate:candidates)
         {
-            // Only sources already built successfully in this frozen frame can
-            // bypass repeated admission. Dedicated Hair sources never take it.
-            const auto* reusable = order < m_OpaqueRenderNodes.size()
-                ? m_CascadePacketFrameReuse.FindReusable(order, node)
-                : nullptr;
-            if (reusable)
-            {
-                packetWriter.AppendReused(*reusable,globalStateData.cascadeIndex);
-                return;
-            }
-            if (!IsRenderNodeEnabledForCurrentFrame(node)) return;
-            auto* opaque = static_cast<VansCommonRenderNode*>(node);
-            if (!opaque->m_SupportShadow) return;
+            auto* node=candidate.node;const auto order=candidate.stableOrder;
+            if (const auto* ready=order<m_OpaqueRenderNodes.size() ? m_CascadePacketFrameReuse.FindReusable(order,node) : nullptr)
+            { prepared.sources.push_back({ready,0,false});continue; }
+            if (!IsRenderNodeEnabledForCurrentFrame(node)) continue;
+            auto* common=static_cast<VansCommonRenderNode*>(node);
+            if (!common->m_SupportShadow) continue;
             if (!node->m_Material)
             {
                 VANS_LOG_ERROR("[VansScene] Skipping cascade shadow for node '" << node->m_NodeName
                     << "': material is not resolved.");
-                return;
+                continue;
             }
-            VansGraphicsShader* shadowShader = node->m_Material->GetPassShader(VansPass::SHADOW);
-            if (shadowShader == nullptr) return;
-
-            packetWriter.Append([&](VansDrawPacket& packet)
+            auto* shader=node->m_Material->GetPassShader(VansPass::SHADOW);
+            if (!shader) continue;
+            const auto build=[&](VansDrawPacket& output)
             {
-                const auto build = [&](VansDrawPacket& output)
-                {
-                    return node->BuildPassDrawPacket(
-                        vkDevice->GetLogicDevice(),
-                        globalStateData,
-                        VansPass::SHADOW,
-                        shadowShader,
-                        opaque->m_ShadowDescSets,
-                        opaque->m_ShadowDescSetLayouts,
-                        globalStateData.cascadeIndex,
-                        0,
-                        order,
-                        0.0f,
-                        output);
-                };
-                // Hair and all deformed/custom vertex paths keep their existing construction.
-                if (node->m_Material->m_MaterialType == VAN_HAIR || node->BuildVertexFeatureMask() != 0)
-                    return build(packet);
-                return m_CascadePacketFrameReuse.Build(order, node, globalStateData.cascadeIndex, build, packet);
-            });
-        };
-
-        for (const VansShadowDrawCandidate& candidate : candidates)
-            appendCaster(candidate.node, candidate.stableOrder);
+                return node->BuildPassDrawPacket(vkDevice->GetLogicDevice(),globalStateData,VansPass::SHADOW,shader,
+                    common->m_ShadowDescSets,common->m_ShadowDescSetLayouts,globalStateData.cascadeIndex,0,order,0.0f,output);
+            };
+            if (node->m_Material->m_MaterialType==VAN_HAIR || node->BuildVertexFeatureMask()!=0)
+            {
+                const auto index=ownedWriter.Count();ownedWriter.Append(build);
+                if (ownedWriter.Count()!=index) prepared.sources.push_back({nullptr,index,false});
+                continue;
+            }
+            auto& scratch=m_ShadowPacketPreparationScratch;scratch.Reset();
+            const auto ready=m_CascadePacketFrameReuse.Prepare(order,node,build,scratch);
+            if (!ready.packet) continue;
+            if (ready.packet==&scratch)
+            {
+                const auto index=ownedWriter.Count();ownedWriter.AppendReused(scratch,globalStateData.cascadeIndex);
+                prepared.sources.push_back({nullptr,index,false});
+            }
+            else prepared.sources.push_back({ready.packet,0,false});
+        }
     }
+    prepared.ready=true;
+    return true;
+}
 
-    VANS_PROFILE_SCOPE("Shadow::FinalizeSubmission", Vans::ProfileCategory::CommandRecord);
-    PrepareShadowSortCaches(vkDevice->GetCurrentRenderSceneSnapshot().sceneEpoch);
-    const auto slot = vkDevice->GetFrameResourceSlot();
-    // 帧槽 descriptor 会改变排序；排列按槽和视图分别保留，仍逐次完整校验当前键。
-    auto* sortCache = slot < m_CascadeShadowSortCaches.size() && globalStateData.cascadeIndex >= 0 &&
-        globalStateData.cascadeIndex < static_cast<int>(m_CascadeShadowSortCaches[slot].size())
-        ? &m_CascadeShadowSortCaches[slot][globalStateData.cascadeIndex] : nullptr;
-    const bool finalized = FinalizeDrawSubmission(VansDrawSortPolicy::State, submission, sortCache);
+bool VansGraphics::VansScene::MaterializeShadowDrawSubmission(
+    GlobalStateData globalStateData,VansPreparedShadowDraw& prepared,VansShadowPacketMaterialization mode,
+    VansDrawSubmissionList& submission)
+{
+    VANS_PROFILE_SCOPE("Shadow::MaterializeSubmission",Vans::ProfileCategory::CommandRecord);
+    auto* device=dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
+    if (!device || prepared.sceneEpoch!=device->GetCurrentRenderSceneSnapshot().sceneEpoch ||
+        prepared.recordingSerial!=device->GetFrameRecordingSerial() ||
+        !VansDrawSubmission::MaterializeShadowPackets(prepared,mode,globalStateData.cascadeIndex,submission))
+    { submission.Clear();return false; }
+    VANS_PROFILE_SCOPE("Shadow::FinalizeSubmission",Vans::ProfileCategory::CommandRecord);
+    PrepareShadowSortCaches(prepared.sceneEpoch);
+    const auto slot=device->GetFrameResourceSlot();
+    auto* sortCache=slot<m_CascadeShadowSortCaches.size() && globalStateData.cascadeIndex>=0 &&
+        globalStateData.cascadeIndex<static_cast<int>(m_CascadeShadowSortCaches[slot].size())
+        ? &m_CascadeShadowSortCaches[slot][globalStateData.cascadeIndex][mode==VansShadowPacketMaterialization::DynamicOnly ? 1 : 0] : nullptr;
+    const bool finalized=FinalizeDrawSubmission(VansDrawSortPolicy::State,submission,sortCache);
+    // Observe 同一冻结 model 幂等；只在本 view 完成物化/上传后确认，失败不改变历史。
+    if (finalized)
+        for (const auto& observation:prepared.stabilityObservations)
+            m_DirectionalShadowCasterStability.Observe(observation.proxy,observation.model);
     return finalized;
 }
 
-bool VansGraphics::VansScene::BuildCascadeShadowReuseInput(const VansDrawSubmissionList& submission,
-    int cascade,VansVKCascadeShadowInput& input)
+bool VansGraphics::VansScene::BuildCascadeShadowReuseInput(int cascade,VansVKCascadeShadowInput& input)
 {
     VANS_PROFILE_SCOPE("Shadow::BuildStaticCacheInput",Vans::ProfileCategory::CommandRecord);
     auto* device=static_cast<VansVKDevice*>(m_GraphicsDevice);
     const auto& snapshot=device->GetCurrentRenderSceneSnapshot();
-    input.key.casters.clear();input.staticIndices=0;input.isStatic.assign(submission.packets.size(),0);
-    if (cascade<0 || cascade>=LIGHT_CASCADE_COUNT || snapshot.light.directionalLights.empty()) return false;
+    input.key.casters.clear();input.prepared.stabilityObservations.clear();input.staticBatches.clear();input.dynamicBatches.clear();
+    for (auto& source:input.prepared.sources) source.isStatic=false;
+    if (!input.prepared.ready || input.prepared.sceneEpoch!=snapshot.sceneEpoch ||
+        input.prepared.recordingSerial!=device->GetFrameRecordingSerial() ||
+        cascade<0 || cascade>=LIGHT_CASCADE_COUNT || snapshot.light.directionalLights.empty()) return false;
     input.key.sceneEpoch=snapshot.sceneEpoch;
     input.key.viewProjection=snapshot.light.directionalLights[0].m_ShadowMatrix[cascade];
     for (int c=0;c<4;++c) for (int r=0;r<4;++r)
         if (!std::isfinite(input.key.viewProjection[c][r])) return false;
     input.sourceKeys.Begin(snapshot.sceneEpoch,device->GetFrameRecordingSerial(),m_OpaqueRenderNodes.size());
-    for (std::size_t i=0;i<submission.packets.size();++i)
+    input.prepared.stabilityObservations.reserve(input.prepared.sources.size());
+    for (auto& source:input.prepared.sources)
     {
-        const auto& packet=submission.packets[i];
-        if (packet.stableOrder>=m_OpaqueRenderNodes.size() || packet.instanceData.vertexFeatureMask) continue;
-        auto* node=m_OpaqueRenderNodes[packet.stableOrder];
-        if (!input.sourceKeys.Observe(packet.stableOrder,node,packet,[&](VansVKCascadeShadowCasterKey& key)
+        const auto* packet=input.prepared.Resolve(source);
+        if (!packet) return false;
+        if (packet->stableOrder>=m_OpaqueRenderNodes.size() || packet->instanceData.vertexFeatureMask) continue;
+        auto* node=m_OpaqueRenderNodes[packet->stableOrder];
+        const VansVKCascadeShadowCasterKey* current=nullptr;
+        if (!input.sourceKeys.Observe(packet->stableOrder,node,*packet,[&](VansVKCascadeShadowCasterKey& key)
         {
             auto* material=node ? node->m_Material : nullptr;
             auto* shader=material ? material->GetPassShader(VansPass::SHADOW) : nullptr;
@@ -350,22 +364,24 @@ bool VansGraphics::VansScene::BuildCascadeShadowReuseInput(const VansDrawSubmiss
             if (!material || material->m_MaterialType!=VAN_PBR || !shader || shader->m_AssetName!="Shadow" ||
                 !mesh || !node->m_SourceMesh || node->m_SubmeshIndex==UINT32_MAX ||
                 mesh->m_HasAnimation || mesh->m_HasNodeTransformAnimation || node->m_SourceMesh->m_HasAnimation ||
-                node->m_ClothRenderBinding)
-                return false;
+                node->m_ClothRenderBinding) return false;
             const auto proxy=FindMainRenderProxyHandle(node);
             const auto* transform=device->FindCurrentRenderTransform(proxy);
             if (!transform || !shader->GetShaderBinaryHash()) return false;
             bool finite=true;
             for (int c=0;c<4;++c) for (int r=0;r<4;++r) finite=finite && std::isfinite(transform->modelMatrix[c][r]);
-            if (!finite || !m_DirectionalShadowCasterStability.Observe(proxy,transform->modelMatrix)) return false;
-            key={MakeRenderProxyStableId(proxy),mesh->GetGeometryContentRevision(),
-                shader->GetShaderBinaryHash(),packet.pipelineHash,packet.geometry,transform->modelMatrix};
+            if (!finite) return false;
+            key={proxy,mesh->GetGeometryContentRevision(),shader->GetShaderBinaryHash(),
+                packet->pipelineHash,packet->geometry,transform->modelMatrix};
+            if (!m_DirectionalShadowCasterStability.Preview(proxy,transform->modelMatrix))
+            { input.prepared.stabilityObservations.push_back({proxy,transform->modelMatrix});return false; }
             return true;
-        })) continue;
-        input.isStatic[i]=1;input.staticIndices+=packet.geometry.indexCount;
+        },&current)) continue;
+        source.isStatic=true;
+        input.prepared.stabilityObservations.push_back({current->proxy,current->model});
     }
     input.sourceKeys.AppendCurrentView(input.key.casters);
-    return !input.key.casters.empty() && input.Partition(submission.batches);
+    return !input.key.casters.empty();
 }
 
 void VansGraphics::VansScene::DrawVegetationShadowNode(VansVKCommandBuffer& cmd, GlobalStateData globalStateData)
@@ -379,14 +395,14 @@ VansGraphics::VansScene::BuildPunctualShadowNodeLookup() const
 {
     VANS_PROFILE_SCOPE("Shadow::BuildNodeLookup", Vans::ProfileCategory::RenderPrepare);
     PunctualShadowNodeLookup lookup;
-    lookup.reserve(m_OpaqueRenderNodes.size() + m_HairRenderNodes.size());
+    lookup.Reserve(m_OpaqueRenderNodes.size() + m_HairRenderNodes.size());
     std::uint64_t stableOrder = 0;
     const auto appendNode = [&](VansRenderNode* node)
     {
         const std::uint64_t order = stableOrder++;
         const VansRenderProxyHandle handle = FindMainRenderProxyHandle(node);
         if (handle.IsValid())
-            lookup.emplace(handle, VansShadowDrawCandidate{ node, order });
+            lookup.Emplace(handle, VansShadowDrawCandidate{ node, order });
     };
     for (VansRenderNode* node : m_OpaqueRenderNodes)
         appendNode(node);
@@ -416,9 +432,9 @@ VansGraphics::VansScene::BuildPunctualShadowDrawPlan(
         selectedNodes.reserve(job.casterHandles.size());
         for (const VansRenderProxyHandle& handle : job.casterHandles)
         {
-            const auto range = nodeLookup.equal_range(handle);
-            for (auto it = range.first; it != range.second; ++it)
-                selectedNodes.push_back(it->second);
+            nodeLookup.ForEach(handle, [&](const VansShadowDrawCandidate& candidate) {
+                selectedNodes.push_back(candidate);
+            });
         }
         std::sort(selectedNodes.begin(), selectedNodes.end(),
             [](const VansShadowDrawCandidate& a,

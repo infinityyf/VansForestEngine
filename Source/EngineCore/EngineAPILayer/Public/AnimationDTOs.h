@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -140,6 +142,9 @@ namespace Vans::EditorAPI
 	struct AssetSkeletonBoneSnapshot
 	{
 		std::string name;
+		std::string guid;
+		std::string canonicalPath;
+		std::string authoringKey;
 		int parentIndex = -1;
 		Vec3 bindPosition;
 	};
@@ -151,6 +156,13 @@ namespace Vans::EditorAPI
 		std::string sourcePath;
 		std::string error;
 		std::vector<AssetSkeletonBoneSnapshot> bones;
+	};
+
+	struct RetargetProfileCompileResult
+	{
+		bool success = false;
+		std::size_t bindings = 0;
+		std::string message;
 	};
 
 	enum class AnimationRigSolverKind { Limb, CCD, FABRIK, Aim };
@@ -247,6 +259,13 @@ namespace Vans::EditorAPI
 		float sweepRadius = 0.035f;
 	};
 
+	struct AnimationRigVirtualBoneDTO
+	{
+		std::string name;
+		std::string sourceBone;
+		std::string targetBone;
+	};
+
 	struct AnimationRigDocumentDTO
 	{
 		std::string name;
@@ -261,6 +280,7 @@ namespace Vans::EditorAPI
 		std::vector<AnimationRigJointLimitDTO> jointLimits;
 		std::vector<AnimationRigRotationDistributionDTO> rotationDistributions;
 		std::vector<AnimationRigContactDTO> contacts;
+		std::vector<AnimationRigVirtualBoneDTO> virtualBones;
 	};
 
 	struct AnimationRigDocumentDecodeResult
@@ -274,6 +294,17 @@ namespace Vans::EditorAPI
 	{
 		bool success = false;
 		std::string canonicalJson;
+		std::string message;
+	};
+
+	struct AnimationRigCompileResult
+	{
+		bool success = false;
+		std::size_t bones = 0;
+		std::size_t virtualBones = 0;
+		std::size_t chains = 0;
+		std::size_t sockets = 0;
+		std::string skeletonName;
 		std::string message;
 	};
 
@@ -301,6 +332,7 @@ namespace Vans::EditorAPI
 		bool success = false;
 		AnimationPreviewSessionId sessionId = 0;
 		std::string message;
+		std::string retargetTargetAnimatorGuid;
 	};
 
 	// Immutable current authoring snapshot. canonicalJson is produced by the
@@ -310,6 +342,8 @@ namespace Vans::EditorAPI
 		AnimationPreviewSessionId sessionId = 0;
 		std::uint64_t revision = 0;
 		std::string canonicalJson;
+		// 重定向目标的作者定义。未提供时保留场景目标正在使用的后处理图。
+		std::optional<std::string> targetAnimatorCanonicalJson;
 	};
 
 	struct AnimationPreviewUpdateResult
@@ -450,6 +484,7 @@ namespace Vans::EditorAPI
 		AnimationPreviewSessionId sessionId = 0;
 		std::uint64_t sceneContentRevision = 0;
 		std::uint64_t rigRevision = 0;
+		bool rigDirty = false;
 		std::uint64_t attachmentRevision = 0;
 		std::string entityGuid;
 		std::string animationComponentGuid;
@@ -538,10 +573,21 @@ namespace Vans::EditorAPI
 		bool active = true;
 	};
 
-	struct AnimationPreviewRigAdoptRequest
+	struct AnimationPreviewSaveRequest
 	{
 		AnimationPreviewSessionId sessionId = 0;
 		std::uint64_t expectedRigRevision = 0;
+		std::optional<AnimationPreviewSceneAdoptRequest> scene;
+	};
+
+	struct AnimationPreviewSavePreparation
+	{
+		bool rigDirty = false;
+		std::string rigAssetPath;
+		std::string canonicalRigJson;
+		std::string message;
+		// Consumed synchronously by the save owner after adopting the written documents.
+		std::function<void()> commit;
 	};
 
 	struct AnimationPreviewEventSnapshot

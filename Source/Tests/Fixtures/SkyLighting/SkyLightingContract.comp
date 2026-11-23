@@ -1,0 +1,16 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../../../../EngineAssets/Shaders/SkyLighting/SkyLighting.glsl"
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) buffer Results { vec4 result[]; };
+layout(set=0,binding=1) uniform samplerCube rawSky;
+layout(set=0,binding=2) uniform samplerCube diffuseSky;
+layout(set=0,binding=3) uniform samplerCube specularSky;
+void main()
+{
+    vec3 direction = normalize(vec3(1.0, 2.0, 3.0));
+    result[0] = vec4(SampleSkyRadiance(rawSky, direction), 1.0);
+    result[1] = vec4(SampleSkyDiffuseCube(diffuseSky, direction), 1.0);
+    result[2] = vec4(SampleSkyDiffuseIrradiance(diffuseSky, direction) / 3.14159265358979323846, 1.0);
+    result[3] = vec4(SampleSkySpecularCube(specularSky, direction, 0.0), 1.0);
+}

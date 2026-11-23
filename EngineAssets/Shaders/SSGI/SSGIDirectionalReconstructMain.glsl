@@ -30,8 +30,18 @@ layout(set=1,binding=SSGI_SPLIT_RECONSTRUCT_MASK_BINDING,std430) readonly buffer
 layout(set=1,binding=37) uniform sampler2DArray partitionRadiance;
 layout(set=1,binding=38) uniform usampler2DArray partitionLeaves;
 shared vec4 partitionX[32],partitionY[32],partitionZ[32],partitionArea[32];
+#ifdef SSGI_HEMISPHERE_MOMENTS
+shared vec4 partitionIntegrand[7][33];
+#define partitionR partitionIntegrand[0]
+#define partitionG partitionIntegrand[1]
+#define partitionB partitionIntegrand[2]
+#define partitionConfidence partitionIntegrand[4]
+#define partitionResponse partitionIntegrand[5]
+#define partitionAvailability partitionIntegrand[6]
+#else
 shared vec4 partitionR[32],partitionG[32],partitionB[32];
 shared vec4 partitionConfidence[32],partitionResponse[32],partitionAvailability[32];
+#endif
 #endif
 #ifdef SSGI_SPLIT_RECONSTRUCT
 #define SSGI_RECONSTRUCT_GROUP_SIZE_X SSGI_SPLIT_RECONSTRUCT_GROUP_SIZE_X
@@ -90,6 +100,10 @@ shared vec4 directionMeasure[64];
 #endif
 shared uvec4 pixelCounts[SSGI_RECONSTRUCT_GROUP_SIZE_X*SSGI_RECONSTRUCT_GROUP_SIZE_Y];
 
+#ifdef SSGI_HEMISPHERE_MOMENTS
+#include "SSGIPartitionHemisphereMoments.glsl"
+#endif
+
 bool SSGI_CanUseWorldIrradiance(vec3 position)
 {
     if(!(directionalReconstruction.x>0.5) || GI_LayoutRegionCount()==0u)return false;
@@ -134,6 +148,9 @@ void main()
     ivec2 base=ivec2(floor((vec2(gl_WorkGroupID.xy*uvec2(SSGI_RECONSTRUCT_GROUP_SIZE_X,SSGI_RECONSTRUCT_GROUP_SIZE_Y))-float(SSGI_DIRECTIONAL_TILE_SIZE/2u))/float(SSGI_DIRECTIONAL_TILE_SIZE)));
 #endif
 #ifndef SSGI_SPLIT_WORLD
+#ifdef SSGI_HEMISPHERE_MOMENTS
+    bool uniformSignal = true;
+#endif
     for(uint tap=0u;tap<4u;++tap)
     {
         ivec2 cache=clamp(base+ivec2(tap&1u,tap>>1u),ivec2(0),cacheSize-1);
@@ -141,6 +158,10 @@ void main()
         if(lane<32u)
         {
             vec4 value=texelFetch(partitionRadiance,ivec3(cache,int(lane)),0);
+#ifdef SSGI_HEMISPHERE_MOMENTS
+            if (lane == 31u)
+                uniformSignal = uniformSignal && value.x == 1.0;
+#endif
             if(!SSGI_IsFinite(value))value=vec4(0);
             uint leaf=texelFetch(partitionLeaves,ivec3(cache,int(lane)),0).r;
             vec4 measure=leaf==SSGI_PARTITION_INVALID?vec4(0):SSGI_PartitionDirectionMeasure(leaf);
@@ -165,7 +186,15 @@ void main()
         }
     }
 #endif
+#ifdef SSGI_HEMISPHERE_MOMENTS
+    if (lane == 31u)
+        hemisphereUniformSignal = uniformSignal;
+    pixelCounts[lane] = uvec4(0);
+    if (lane == 0u)
+        hemisphereMixedDirections = 0u;
+#else
     pixelCounts[lane]=uvec4(0);barrier();
+#endif
     bool inside=all(greaterThanEqual(pixel,ivec2(0))) && all(lessThan(pixel,size));
 #ifdef SSGI_SPLIT_WORLD
     // 非回退 lane 不读 GBuffer、不写 raw；仍参与两个统一 barrier。
@@ -177,9 +206,21 @@ void main()
     vec4 normalData=valid?texelFetch(inputNormal,pixel,0):vec4(0);
     float normalLengthSquared=dot(normalData.xyz,normalData.xyz);
     valid=valid && normalLengthSquared>1e-12 && SSGI_IsFinite(normalData) && !isinf(normalLengthSquared);
+#ifdef SSGI_HEMISPHERE_MOMENTS
+    vec3 normal = valid ? normalData.xyz * inversesqrt(normalLengthSquared) : vec3(0.0);
+    hemisphereNormal[lane] = vec4(normal, valid ? 1.0 : 0.0);
+    barrier();
+    // The publisher guarantees complete support and no quantized response
+    // for the group's four anchors. The branch is uniform across all lanes.
+    if (hemisphereUniformSignal)
+        SSGI_BuildHemisphereMoments(lane);
+    if (valid)
+    {
+#else
     if(valid)
     {
         vec3 normal=normalData.xyz*inversesqrt(normalLengthSquared);
+#endif
         float footprint=0.0;
         vec3 geometry=normal;
         float material=round(texelFetch(inputMaterial,pixel,0).z);
@@ -252,6 +293,49 @@ void main()
             vec4 frontR=vec4(0),frontG=vec4(0),frontB=vec4(0),backR=vec4(0),backG=vec4(0),backB=vec4(0);
             vec4 massFront=vec4(0),massBack=vec4(0),tapConfidence=vec4(0),tapResponse=vec4(0);
             vec4 tapAvailableFront=vec4(0),tapAvailableBack=vec4(0);
+#ifdef SSGI_HEMISPHERE_MOMENTS
+            if (translucency > 0.0 || !hemisphereUniformSignal)
+            {
+                for(uint direction=0u;direction<31u;++direction)
+                {
+                    vec4 cosine=normal.x*partitionX[direction]+normal.y*partitionY[direction]+normal.z*partitionZ[direction];
+                    vec4 a=max(cosine,vec4(0))*partitionArea[direction];
+                    if(translucency<=0.0 && !any(greaterThan(a,vec4(0))))continue;
+                    frontR+=partitionR[direction]*a;frontG+=partitionG[direction]*a;frontB+=partitionB[direction]*a;
+                    massFront+=a;tapConfidence+=partitionConfidence[direction]*a;
+                    tapResponse+=partitionResponse[direction]*a;tapAvailableFront+=partitionAvailability[direction]*a;
+                    if(translucency>0.0)
+                    {
+                        vec4 b=max(-cosine,vec4(0))*partitionArea[direction];
+                        backR+=partitionR[direction]*b;backG+=partitionG[direction]*b;backB+=partitionB[direction]*b;
+                        massBack+=b;tapAvailableBack+=partitionAvailability[direction]*b;
+                    }
+                }
+            }
+            else
+            {
+                frontR = SSGI_ReadHemisphereMoment(0u, normal);
+                frontG = SSGI_ReadHemisphereMoment(1u, normal);
+                frontB = SSGI_ReadHemisphereMoment(2u, normal);
+                massFront = SSGI_ReadHemisphereMoment(3u, normal);
+                tapConfidence = SSGI_ReadHemisphereMoment(4u, normal);
+                uint mixed = hemisphereMixedDirections;
+                while (mixed != 0u)
+                {
+                    uint direction = uint(findLSB(mixed));
+                    mixed &= mixed - 1u;
+                    vec4 cosine = normal.x * partitionX[direction] + normal.y * partitionY[direction] +
+                        normal.z * partitionZ[direction];
+                    vec4 a = max(cosine, vec4(0.0)) * hemisphereMixedMeasure[direction];
+                    frontR += partitionR[direction] * a;
+                    frontG += partitionG[direction] * a;
+                    frontB += partitionB[direction] * a;
+                    massFront += a;
+                    tapConfidence += partitionConfidence[direction] * a;
+                }
+                tapAvailableFront = massFront;
+            }
+#else
             for(uint direction=0u;direction<31u;++direction)
             {
                 vec4 cosine=normal.x*partitionX[direction]+normal.y*partitionY[direction]+normal.z*partitionZ[direction];
@@ -267,6 +351,7 @@ void main()
                     massBack+=b;tapAvailableBack+=partitionAvailability[direction]*b;
                 }
             }
+#endif
             vec4 blend=vec4(weights[0],weights[1],weights[2],weights[3]);
             vec4 frontWeight=blend/max(massFront,vec4(1e-6)),backWeight=blend/max(massBack,vec4(1e-6));
             front=vec3(dot(frontR,frontWeight),dot(frontG,frontWeight),dot(frontB,frontWeight));

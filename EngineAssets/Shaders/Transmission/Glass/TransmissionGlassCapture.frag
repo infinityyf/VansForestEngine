@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : enable
 #define VANS_SURFACE_COOKIES
+#define VANS_GLASS_FIXED_LIGHTING_MIP
 #include "TransmissionGlassSurface.glsl"
 #include "../../Transparency/TransparencyFragment.glsl"
 #include "../../Transparency/TransparencyMotion.glsl"
@@ -18,7 +19,13 @@ void main()
             coverage, coverage, TransparencyGeometryMotion(), length(positionWS-cameraPosition.xyz), TransparencyGeometryMotionPolicy() | VANS_TRANSPARENCY_MOTION_REFRACTIVE);
         return;
     }
-    GlassSurfaceEvaluation surface = EvaluateGlassSurface();
+    uvec2 key;
+    uint densePixel;
+    bool admitted = TransparencyResolveFragmentKey(gl_FragCoord.z, token, key) &&
+        TransparencyResolveFragmentPixel(uvec2(gl_FragCoord.xy), key, densePixel);
+    GlassSurfaceEvaluation surface;
+    EvaluateGlassSurface(admitted, surface);
+    if (!admitted) return;
     TransparencyRadianceQueryPayload payload = TransparencyRadianceQueryPayload(surface.query.positionAndMinimumDistance,
         surface.query.directionAndMaximumDistance, vec4(surface.query.environmentRadiance, SceneColorLod(surface.roughness)),
         surface.query.policy);
@@ -27,10 +34,13 @@ void main()
         atomicOr(transparencyMetadata[transparencyFrame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_CAPTURE_ERRORS], 1u);
         return;
     }
-    uint slot = TransparencyRecordFragment(gl_FragCoord.z, token, (VANS_TRANSPARENCY_KIND_SURFACE | VANS_TRANSPARENCY_FLAG_RADIANCE_QUERY), 0u,
+    uint slot;
+    TransparencyCaptureSurface(key, densePixel, transparencyFrame,
+        (VANS_TRANSPARENCY_KIND_SURFACE | VANS_TRANSPARENCY_FLAG_RADIANCE_QUERY), 0u,
         TransparencyScreenQueryTransport(surface.sourceRadiance,surface.transmission,
             surface.query.environmentRadiance,coverage,surface.query.policy.w),
-        coverage, coverage, TransparencyGeometryMotion(), length(positionWS-cameraPosition.xyz), TransparencyGeometryMotionPolicy() | VANS_TRANSPARENCY_MOTION_REFRACTIVE);
+        coverage, coverage, TransparencyGeometryMotion(), length(positionWS-cameraPosition.xyz),
+        TransparencyGeometryMotionPolicy() | VANS_TRANSPARENCY_MOTION_REFRACTIVE, slot);
     if (slot != VANS_TRANSPARENCY_EMPTY_KEY)
     {
         uint index=TransparencyAllocateQueryPayload();

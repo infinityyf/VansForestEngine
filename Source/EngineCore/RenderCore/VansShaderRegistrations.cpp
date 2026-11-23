@@ -1,4 +1,8 @@
+#include "VansShaderPrograms.h"
 #include "VansShaderManager.h"
+#include "../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
+
+#include <array>
 #include <tuple>
 #include "VansGBufferLayout.h"
 #include "VansMaterial.h"
@@ -11,25 +15,67 @@
 #include "ReflectionProbeCore/VansReflectionProbeSystem.h"
 #include "RayTracingCore/VansRayTracing.h"
 
-// ---------------------------------------------------------------------------
-// RegisterEngineShaders declares every built-in engine shader in one place.
-//
-// Two-step registration:
-//   Step 1: RegisterShader: one entry per unique shader (keyed by name).
-//   Step 2: RegisterMaterialPasses: maps each material type to { pass, shader }.
-// ---------------------------------------------------------------------------
-void RegisterEngineShaders(bool registerScreenProbeRayQuery)
+namespace VansGraphics
 {
-    auto& reg = VansGraphics::VansShaderManager::Get();
-    reg.RegisterComputeShaderFile("TerrainRvtBake", "EngineAssets/Shaders/Terrain/Rvt", "TerrainRvtBake.comp", 16);
-    reg.RegisterComputeShaderFile("TerrainRvtFeedback", "EngineAssets/Shaders/TerrainRvtFeedback",
+namespace
+{
+    struct GIWorldShader
+    {
+        const char* sourceStem;
+        int pushConstantSize;
+    };
+
+    constexpr std::array<GIWorldShader, static_cast<std::size_t>(VansGIWorldProgram::Count)> GIWorldShaders{{
+        {"GIWorldTexture", 16},
+        {"GIWorldGeometry", sizeof(VansGIProbeDispatchParameters)},
+        {"GIWorldTrace", sizeof(VansGIProbeDispatchParameters)},
+        {"GIWorldLighting", sizeof(VansGIProbeDispatchParameters)},
+        {"GIWorldReceiverVisibility", 0},
+        {"GIWorldReceiverBias", 0},
+        {"GIWorldAtlas", sizeof(VansGIProbeDispatchParameters)},
+        {"GIWorldState", sizeof(VansGIProbeDispatchParameters)},
+    }};
+}
+
+VansShaderEntry MakeGIWorldShaderEntry(VansGIWorldProgram program)
+{
+    const auto& entry = GIWorldShaders.at(static_cast<std::size_t>(program));
+    const std::string stem = entry.sourceStem;
+    return MakeComputeShaderEntry(std::string(VansGIWorldShaderDirectory) + "/" + stem,
+        std::string("EngineAssets/Shaders/") + VansGIWorldShaderDirectory,
+        entry.pushConstantSize, stem + ".comp");
+}
+
+void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltInShaderSet set,
+    const std::function<void(VansShaderEntry&&)>& visit)
+{
+    const auto RegisterGraphicsShader = [&](const std::string& name, VansShaderEntry entry)
+    {
+        visit(MakeGraphicsShaderEntry(name, std::move(entry)));
+    };
+    const auto RegisterComputeShader = [&](std::string name, std::string path, int pushConstantSize = 0)
+    {
+        visit(MakeComputeShaderEntry(std::move(name), std::move(path), pushConstantSize));
+    };
+    const auto RegisterComputeShaderFile = [&](std::string name, std::string path, std::string file,
+        int pushConstantSize = 0)
+    {
+        visit(MakeComputeShaderEntry(std::move(name), std::move(path), pushConstantSize, std::move(file)));
+    };
+    const auto RegisterRayTracingShader = [&](std::string name, std::string path, int pushConstantSize = 0)
+    {
+        visit(MakeRayTracingShaderEntry(std::move(name), std::move(path), pushConstantSize));
+    };
+
+    RegisterComputeShaderFile("TerrainRvtBake", "EngineAssets/Shaders/Terrain/Rvt", "TerrainRvtBake.comp", 16);
+    RegisterComputeShaderFile("TerrainRvtFeedback", "EngineAssets/Shaders/TerrainRvtFeedback",
         "TerrainRvtFeedback.comp", 32);
-    reg.RegisterComputeShaderFile("TerrainRvtDecalBake", "EngineAssets/Shaders/TerrainRvtDecalBake",
+    RegisterComputeShaderFile("TerrainRvtDecalBake", "EngineAssets/Shaders/TerrainRvtDecalBake",
         "TerrainRvtDecalBake.comp", 32);
-    reg.RegisterComputeShaderFile("ClothSurfaceFrames","EngineAssets/Shaders/ClothDeformation","ClothSurfaceFrames.comp");
-    reg.RegisterComputeShaderFile("ClothSkinCache","EngineAssets/Shaders/ClothDeformation","ClothSkinCache.comp");
-    reg.RegisterComputeShaderFile("ClothPackVertices","EngineAssets/Shaders/ClothDeformation","ClothPackVertices.comp",16);
-    reg.RegisterComputeShaderFile("CrowdPrepare", "EngineAssets/Shaders/Crowd", "CrowdPrepare.comp", 32);
+    RegisterComputeShaderFile("ClothSurfaceFrames","EngineAssets/Shaders/ClothDeformation","ClothSurfaceFrames.comp");
+    RegisterComputeShaderFile("ClothSkinCache","EngineAssets/Shaders/ClothDeformation","ClothSkinCache.comp");
+    RegisterComputeShaderFile("ClothPackVertices","EngineAssets/Shaders/ClothDeformation","ClothPackVertices.comp",16);
+    RegisterComputeShaderFile("CrowdPrepare", "EngineAssets/Shaders/Crowd", "CrowdPrepare.comp", 32);
     VansGraphics::VansShaderEntry crowdSurface{
         "CrowdSurface", "EngineAssets/Shaders/Crowd", VK_TRUE, VK_TRUE,
         VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT, 12, false, false,
@@ -39,7 +85,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_VERTEX_BIT, "CrowdSurface.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "../UnLit/Deferred/UnLit.frag"},
     };
-    reg.RegisterGraphicsShader("CrowdSurface", std::move(crowdSurface));
+    RegisterGraphicsShader("CrowdSurface", std::move(crowdSurface));
     VansGraphics::VansShaderEntry crowdShadow{
         "CrowdShadow", "EngineAssets/Shaders/Crowd", VK_TRUE, VK_TRUE,
         VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, 12, false, false, 0
@@ -48,13 +94,13 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_VERTEX_BIT, "CrowdShadow.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "../Shadow/Shadow.frag"},
     };
-    reg.RegisterGraphicsShader("CrowdShadow", std::move(crowdShadow));
+    RegisterGraphicsShader("CrowdShadow", std::move(crowdShadow));
 
     // -----------------------------------------------------------------------
     // Step 1: Register all shaders by name (one entry per unique shader)
     // -----------------------------------------------------------------------
 
-    reg.RegisterGraphicsShader("Unlit", {
+    RegisterGraphicsShader("Unlit", {
         "Unlit",
         "EngineAssets/Shaders/UnLit/Deferred",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
@@ -72,7 +118,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         { VK_SHADER_STAGE_FRAGMENT_BIT, "UnLitAlphaTest.frag" },
     };
     unlitAlphaTest.materialPasses = { VansGraphics::VansPass::GBUFFER };
-    reg.RegisterGraphicsShader("UnlitAlphaTest", std::move(unlitAlphaTest));
+    RegisterGraphicsShader("UnlitAlphaTest", std::move(unlitAlphaTest));
 
     VansGraphics::VansShaderEntry cascadeShadow{
         "Shadow",
@@ -81,7 +127,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         0, false
     };
     cascadeShadow.colorAttachmentCount = 0;
-    reg.RegisterGraphicsShader("Shadow", std::move(cascadeShadow));
+    RegisterGraphicsShader("Shadow", std::move(cascadeShadow));
 
     VansGraphics::VansShaderEntry cascadeShadowAlphaTest{
         "ShadowAlphaTest",
@@ -91,7 +137,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     };
     cascadeShadowAlphaTest.colorAttachmentCount = 0;
     cascadeShadowAlphaTest.materialPasses = { VansGraphics::VansPass::SHADOW };
-    reg.RegisterGraphicsShader("ShadowAlphaTest", std::move(cascadeShadowAlphaTest));
+    RegisterGraphicsShader("ShadowAlphaTest", std::move(cascadeShadowAlphaTest));
 
     VansGraphics::VansShaderEntry punctualShadow = {
         "PunctualShadow",
@@ -104,7 +150,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     // 因此这里把正面定义为顺时针，让 CullBack 能正确剔除位于模型内部的点光/
     // 聚光灯所看到的内侧背面，避免这些背面写入 shadowmap。
     punctualShadow.frontFace = VK_FRONT_FACE_CLOCKWISE;
-    reg.RegisterGraphicsShader("PunctualShadow", std::move(punctualShadow));
+    RegisterGraphicsShader("PunctualShadow", std::move(punctualShadow));
 
     VansGraphics::VansShaderEntry punctualShadowAlphaTest = {
         "PunctualShadowAlphaTest",
@@ -114,7 +160,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     };
     punctualShadowAlphaTest.frontFace = VK_FRONT_FACE_CLOCKWISE;
     punctualShadowAlphaTest.materialPasses = { VansGraphics::VansPass::PUNCTUAL_SHADOW };
-    reg.RegisterGraphicsShader("PunctualShadowAlphaTest", std::move(punctualShadowAlphaTest));
+    RegisterGraphicsShader("PunctualShadowAlphaTest", std::move(punctualShadowAlphaTest));
 
     VansGraphics::VansShaderEntry skin{
         "Skin",
@@ -125,9 +171,9 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     skin.explicitStageFiles = {
         {VK_SHADER_STAGE_VERTEX_BIT, "../../Common/DeformedSurface.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "UnlitSkin.frag"}};
-    reg.RegisterGraphicsShader("Skin", std::move(skin));
+    RegisterGraphicsShader("Skin", std::move(skin));
 
-    reg.RegisterGraphicsShader("Cloth", {
+    RegisterGraphicsShader("Cloth", {
         "Cloth",
         "EngineAssets/Shaders/Cloth/Deferred",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
@@ -143,7 +189,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_VERTEX_BIT, "../../Shadow/AlphaTest/ShadowAlphaTest.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "ClothShadow.frag"}};
     clothShadow.materialPasses = {VansGraphics::VansPass::SHADOW};
-    reg.RegisterGraphicsShader("ClothShadow", std::move(clothShadow));
+    RegisterGraphicsShader("ClothShadow", std::move(clothShadow));
 
     VansGraphics::VansShaderEntry clothPunctualShadow{
         "ClothPunctualShadow", "EngineAssets/Shaders/Cloth/PunctualShadow",
@@ -153,9 +199,9 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_VERTEX_BIT, "../../PunctualShadow/AlphaTest/PunctualShadowAlphaTest.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "ClothPunctualShadow.frag"}};
     clothPunctualShadow.materialPasses = {VansGraphics::VansPass::PUNCTUAL_SHADOW};
-    reg.RegisterGraphicsShader("ClothPunctualShadow", std::move(clothPunctualShadow));
+    RegisterGraphicsShader("ClothPunctualShadow", std::move(clothPunctualShadow));
 
-    reg.RegisterGraphicsShader("HairVisibility", {
+    RegisterGraphicsShader("HairVisibility", {
         "HairVisibility",
         "EngineAssets/Shaders/Hair/Visibility",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
@@ -169,9 +215,9 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         0, false
     };
     hairCascadeShadow.colorAttachmentCount = 0;
-    reg.RegisterGraphicsShader("HairShadow", std::move(hairCascadeShadow));
+    RegisterGraphicsShader("HairShadow", std::move(hairCascadeShadow));
 
-    reg.RegisterGraphicsShader("HairPunctualShadow", {
+    RegisterGraphicsShader("HairPunctualShadow", {
         "HairPunctualShadow",
         "EngineAssets/Shaders/Hair/PunctualShadow",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
@@ -187,35 +233,35 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     };
     hairDepth.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"HairDepthResolve.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT,"HairDepthResolve.frag"}};
-    reg.RegisterGraphicsShader("HairDepthResolve", std::move(hairDepth));
+    RegisterGraphicsShader("HairDepthResolve", std::move(hairDepth));
 
     VansGraphics::VansShaderEntry packedHairDepth{"HairPackedDepthResolve", "EngineAssets/Shaders/Hair/DepthResolve",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE,
         sizeof(VansGraphics::VansTransparencyResolveParamsGPU), false, false, 0};
     packedHairDepth.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"HairDepthResolve.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT,"HairPackedDepthResolve.frag"}};
-    reg.RegisterGraphicsShader("HairPackedDepthResolve", std::move(packedHairDepth));
+    RegisterGraphicsShader("HairPackedDepthResolve", std::move(packedHairDepth));
     VansGraphics::VansShaderEntry packedHairSeed{"HairPackedLightingSeed", "EngineAssets/Shaders/Hair/DepthResolve",
         VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE,
         sizeof(VansGraphics::VansTransparencyResolveParamsGPU), false, false, 1, true};
     packedHairSeed.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"HairDepthResolve.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT,"HairPackedLightingSeed.frag"}};
-    reg.RegisterGraphicsShader("HairPackedLightingSeed", std::move(packedHairSeed));
+    RegisterGraphicsShader("HairPackedLightingSeed", std::move(packedHairSeed));
 
-    reg.RegisterGraphicsShader("HairLighting", {
+    RegisterGraphicsShader("HairLighting", {
         "HairLighting",
         "EngineAssets/Shaders/Hair/Lighting",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
         0, false, false, 1, true
     });
 
-    reg.RegisterGraphicsShader("HairLightingSky", {
+    RegisterGraphicsShader("HairLightingSky", {
         "HairLightingSky", "EngineAssets/Shaders/Hair/LightingSky",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
         0, false, false, 1, true
     });
 
-    reg.RegisterGraphicsShader("HairComposite", {
+    RegisterGraphicsShader("HairComposite", {
         "HairComposite",
         "EngineAssets/Shaders/Hair/Composite",
         VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE,
@@ -226,17 +272,17 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         VK_FALSE,VK_FALSE,VK_COMPARE_OP_NEVER,VK_CULL_MODE_NONE,sizeof(VansGraphics::VansTransparencyResolveParamsGPU),false,false,1};
     transparencyComposite.explicitStageFiles={{VK_SHADER_STAGE_VERTEX_BIT,"TransparencyComposite.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT,"TransparencyComposite.frag"}};
-    reg.RegisterGraphicsShader("TransparencyComposite",transparencyComposite);
+    RegisterGraphicsShader("TransparencyComposite",transparencyComposite);
     transparencyComposite.name="TransparencyCompositeAlpha";
     transparencyComposite.colorAttachmentCount=-1;
     transparencyComposite.enablePremultipliedAlphaBlend=true;
-    reg.RegisterGraphicsShader("TransparencyCompositeAlpha",transparencyComposite);
+    RegisterGraphicsShader("TransparencyCompositeAlpha",transparencyComposite);
 
-    reg.RegisterGraphicsShader("HairLightingMedia", {
+    RegisterGraphicsShader("HairLightingMedia", {
         "HairLightingMedia", "EngineAssets/Shaders/Hair/LightingMedia",
         VK_TRUE,VK_FALSE,VK_COMPARE_OP_LESS_OR_EQUAL,VK_CULL_MODE_NONE,0,false,false,1,true
     });
-    reg.RegisterGraphicsShader("HairLightingMediaSky", {
+    RegisterGraphicsShader("HairLightingMediaSky", {
         "HairLightingMediaSky", "EngineAssets/Shaders/Hair/LightingMediaSky",
         VK_TRUE,VK_FALSE,VK_COMPARE_OP_LESS_OR_EQUAL,VK_CULL_MODE_NONE,0,false,false,1,true
     });
@@ -251,7 +297,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_FRAGMENT_BIT,"HairCapture.frag"}
     };
     hairCapture.materialPasses = {VansGraphics::VansPass::TRANSPARENCY_CAPTURE};
-    reg.RegisterGraphicsShader("HairCapture", std::move(hairCapture));
+    RegisterGraphicsShader("HairCapture", std::move(hairCapture));
 
     VansGraphics::VansShaderEntry hairQueryCapture{
         "HairQueryCapture", "EngineAssets/Shaders/Hair/Capture",
@@ -263,7 +309,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_FRAGMENT_BIT,"HairQueryCapture.frag"}
     };
     hairQueryCapture.materialPasses = {VansGraphics::VansPass::HAIR_QUERY_CAPTURE};
-    reg.RegisterGraphicsShader("HairQueryCapture", std::move(hairQueryCapture));
+    RegisterGraphicsShader("HairQueryCapture", std::move(hairQueryCapture));
 
     VansGraphics::VansShaderEntry hairQueryCaptureSky{
         "HairQueryCaptureSky", "EngineAssets/Shaders/Hair/Capture",
@@ -275,9 +321,9 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_FRAGMENT_BIT,"HairQueryCaptureSky.frag"}
     };
     hairQueryCaptureSky.materialPasses = {VansGraphics::VansPass::HAIR_QUERY_CAPTURE_SKY};
-    reg.RegisterGraphicsShader("HairQueryCaptureSky", std::move(hairQueryCaptureSky));
+    RegisterGraphicsShader("HairQueryCaptureSky", std::move(hairQueryCaptureSky));
 
-    reg.RegisterGraphicsShader("TransparentSimpleColor", {
+    RegisterGraphicsShader("TransparentSimpleColor", {
         "TransparentSimpleColor",
         "EngineAssets/Shaders/UnlitTransparent/SimpleColor",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
@@ -293,7 +339,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_VERTEX_BIT, "SimpleColorCapture.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "SimpleColorCapture.frag"}
     };
-    reg.RegisterGraphicsShader("SimpleColorCapture", simpleColorCapture);
+    RegisterGraphicsShader("SimpleColorCapture", simpleColorCapture);
 
     VansGraphics::VansShaderEntry transmissionGlass = {
         "TransmissionGlass",
@@ -306,7 +352,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_VERTEX_BIT, "TransmissionGlass.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "TransmissionGlass.frag"}
     };
-    reg.RegisterGraphicsShader("TransmissionGlass", transmissionGlass);
+    RegisterGraphicsShader("TransmissionGlass", transmissionGlass);
     VansGraphics::VansShaderEntry glassCapture = {
         "TransmissionGlassCapture", "EngineAssets/Shaders/Transmission/Glass",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
@@ -316,23 +362,23 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_VERTEX_BIT, "TransmissionGlassCapture.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "TransmissionGlassCapture.frag"}
     };
-    reg.RegisterGraphicsShader("TransmissionGlassCapture", std::move(glassCapture));
+    RegisterGraphicsShader("TransmissionGlassCapture", std::move(glassCapture));
 
-    reg.RegisterGraphicsShader("Deferred", {
+    RegisterGraphicsShader("Deferred", {
         "Deferred",
         "EngineAssets/Shaders/Deferred",
         VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE,
         0, false, false, 2
     });
 
-    reg.RegisterGraphicsShader("Postprocess", {
+    RegisterGraphicsShader("Postprocess", {
         "Postprocess",
         "EngineAssets/Shaders/PostProcess",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE,
         0, false
     });
 
-    reg.RegisterGraphicsShader("SkyMotionVector", {
+    RegisterGraphicsShader("SkyMotionVector", {
         "SkyMotionVector",
         "EngineAssets/Shaders/SkyMotionVector",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
@@ -350,9 +396,9 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     subsurface.explicitStageFiles = {
         {VK_SHADER_STAGE_VERTEX_BIT, "../../Common/DeformedSurface.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "Subsurface.frag"}};
-    reg.RegisterGraphicsShader("Subsurface", std::move(subsurface));
+    RegisterGraphicsShader("Subsurface", std::move(subsurface));
 
-    reg.RegisterGraphicsShader("GrassGBuffer", {
+    RegisterGraphicsShader("GrassGBuffer", {
         "GrassGBuffer",
         "EngineAssets/Shaders/Grass/Deferred",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
@@ -365,9 +411,9 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         sizeof(VansGraphics::GrassShadowPushConstants), false
     };
     grassCascadeShadow.colorAttachmentCount = 0;
-    reg.RegisterGraphicsShader("GrassShadow", std::move(grassCascadeShadow));
+    RegisterGraphicsShader("GrassShadow", std::move(grassCascadeShadow));
 
-    reg.RegisterGraphicsShader("TreeGBuffer", {
+    RegisterGraphicsShader("TreeGBuffer", {
         "TreeGBuffer",
         "EngineAssets/Shaders/Tree/Deferred",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
@@ -380,9 +426,9 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     {
         VansGraphics::VansShaderEntry shadow{std::get<0>(entry),std::get<1>(entry),
             VK_TRUE,VK_TRUE,VK_COMPARE_OP_LESS_OR_EQUAL,VK_CULL_MODE_NONE,std::get<2>(entry),false};
-        shadow.colorAttachmentCount=0;reg.RegisterGraphicsShader(std::get<0>(entry),std::move(shadow));
+        shadow.colorAttachmentCount=0;RegisterGraphicsShader(std::get<0>(entry),std::move(shadow));
     }
-    reg.RegisterGraphicsShader("TreeBillboard", {
+    RegisterGraphicsShader("TreeBillboard", {
         "TreeBillboard", "EngineAssets/Shaders/Tree/Billboard",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
         sizeof(VansGraphics::TreeDrawPushConstants), false, false, VansGraphics::VansGBufferColorAttachmentCount
@@ -395,7 +441,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         sizeof(VansGraphics::TreeShadowPushConstants), false
     };
     treeCascadeShadow.colorAttachmentCount = 0;
-    reg.RegisterGraphicsShader("TreeShadow", std::move(treeCascadeShadow));
+    RegisterGraphicsShader("TreeShadow", std::move(treeCascadeShadow));
 
     VansGraphics::VansShaderEntry treeBillboardShadow{
         "TreeBillboardShadow", "EngineAssets/Shaders/Tree/BillboardShadow",
@@ -406,9 +452,9 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         {VK_SHADER_STAGE_VERTEX_BIT, "TreeBillboardShadow.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "../WorldShadow/TreeWorldShadow.frag"},
     };
-    reg.RegisterGraphicsShader("TreeBillboardShadow", std::move(treeBillboardShadow));
+    RegisterGraphicsShader("TreeBillboardShadow", std::move(treeBillboardShadow));
 
-    reg.RegisterGraphicsShader("Emissive", {
+    RegisterGraphicsShader("Emissive", {
         "Emissive",
         "EngineAssets/Shaders/Emissive/Deferred",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
@@ -427,7 +473,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         16, true
     };
     particle.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"Particle.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"Particle.frag"}};
-    reg.RegisterGraphicsShader("Particle", std::move(particle));
+    RegisterGraphicsShader("Particle", std::move(particle));
 
     for (const std::string output : {"Alpha", "Additive", "HalfBlendAdd"})
         for (const bool soft : {false,true})
@@ -443,7 +489,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
                 {VK_SHADER_STAGE_FRAGMENT_BIT,soft ? "ParticleCardSoft.frag" : "ParticleCard.frag"}};
             card.enableAdditiveBlend = output == "Additive";
             card.enablePremultipliedAlphaBlend = output == "HalfBlendAdd";
-            reg.RegisterGraphicsShader(name,std::move(card));
+            RegisterGraphicsShader(name,std::move(card));
         }
 
 	VansGraphics::VansShaderEntry rainStreak{
@@ -456,7 +502,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
 		{ VK_SHADER_STAGE_FRAGMENT_BIT, "RainStreak.frag" }
 	};
 	rainStreak.enablePremultipliedAlphaBlend = true;
-	reg.RegisterGraphicsShader("RainStreak", std::move(rainStreak));
+	RegisterGraphicsShader("RainStreak", std::move(rainStreak));
 
 	VansGraphics::VansShaderEntry rainSplash{
 		"RainSplash", "EngineAssets/Shaders/Weather",
@@ -468,7 +514,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
 		{ VK_SHADER_STAGE_FRAGMENT_BIT, "RainSplash.frag" }
 	};
 	rainSplash.enableAdditiveBlend = true;
-	reg.RegisterGraphicsShader("RainSplash", std::move(rainSplash));
+	RegisterGraphicsShader("RainSplash", std::move(rainSplash));
 	for (const auto* name : {"RainStreak", "RainSplash"})
 	{
 		const bool splash = std::string(name) == "RainSplash";
@@ -481,7 +527,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
 			{VK_SHADER_STAGE_VERTEX_BIT, splash ? "RainSplashSource.vert" : "RainStreak.vert"},
 			{VK_SHADER_STAGE_FRAGMENT_BIT, sourceName + ".frag"}
 		};
-		reg.RegisterGraphicsShader(sourceName, std::move(capture));
+		RegisterGraphicsShader(sourceName, std::move(capture));
 	}
 
     VansGraphics::VansShaderEntry ribbon{
@@ -493,7 +539,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         { VK_SHADER_STAGE_VERTEX_BIT, "ParticleRibbon.vert" },
         { VK_SHADER_STAGE_FRAGMENT_BIT, "ParticleRibbon.frag" },
     };
-    reg.RegisterGraphicsShader("ParticleRibbon", std::move(ribbon));
+    RegisterGraphicsShader("ParticleRibbon", std::move(ribbon));
     // 软交界按资产选择独立程序；关闭时不声明场景深度采样器。
     VansGraphics::VansShaderEntry ribbonSoft{
         "ParticleRibbonSoft", "EngineAssets/Shaders/ParticleRibbon",
@@ -504,7 +550,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         { VK_SHADER_STAGE_VERTEX_BIT, "ParticleRibbon.vert" },
         { VK_SHADER_STAGE_FRAGMENT_BIT, "ParticleRibbonSoft.frag" },
     };
-    reg.RegisterGraphicsShader("ParticleRibbonSoft", std::move(ribbonSoft));
+    RegisterGraphicsShader("ParticleRibbonSoft", std::move(ribbonSoft));
 
     // Six-way smoke lighting particle shader.
     // - Keeps the regular transparent particle render state.
@@ -517,7 +563,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         80, true
     };
     sixWay.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"ParticleSixWay.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"ParticleSixWay.frag"}};
-    reg.RegisterGraphicsShader("ParticleSixWay", std::move(sixWay));
+    RegisterGraphicsShader("ParticleSixWay", std::move(sixWay));
 
     const auto captureParticle = [&](const std::string& name, const std::string& folder,
         const std::string& vertex, const std::string& fragment)
@@ -528,7 +574,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         capture.colorAttachmentCount = 0;
         capture.materialPasses = {VansGraphics::VansPass::TRANSPARENCY_CAPTURE};
         capture.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,vertex},{VK_SHADER_STAGE_FRAGMENT_BIT,fragment}};
-        reg.RegisterGraphicsShader(name+"Capture", std::move(capture));
+        RegisterGraphicsShader(name+"Capture", std::move(capture));
     };
     captureParticle("Particle", "EngineAssets/Shaders/Particle", "ParticleCapture.vert", "ParticleCapture.frag");
     captureParticle("ParticleSixWay", "EngineAssets/Shaders/ParticleSixWay", "ParticleSixWayCapture.vert", "ParticleSixWayCapture.frag");
@@ -547,19 +593,19 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     // - GREATER_OR_EQUAL accepts scene geometry inside the decal volume.
     // - depthWrite = FALSE avoids writing decal volume depth.
 
-    reg.RegisterGraphicsShader("Decal", {
+    RegisterGraphicsShader("Decal", {
         "Decal",
         "EngineAssets/Shaders/Decal",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_CULL_MODE_FRONT_BIT,
         0, false, true
     });
-    reg.RegisterGraphicsShader("RoadDecal", {
+    RegisterGraphicsShader("RoadDecal", {
         "RoadDecal",
         "EngineAssets/Shaders/RoadDecal",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_CULL_MODE_FRONT_BIT,
         0, false, true
     });
-    reg.RegisterGraphicsShader("SplineDecal", {
+    RegisterGraphicsShader("SplineDecal", {
         "SplineDecal",
         "EngineAssets/Shaders/SplineDecal",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_CULL_MODE_FRONT_BIT,
@@ -570,7 +616,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE, 0, false, false
     };
     decalResolve.colorAttachmentCount = 3;
-    reg.RegisterGraphicsShader("TerrainRvtDecalResolve", std::move(decalResolve));
+    RegisterGraphicsShader("TerrainRvtDecalResolve", std::move(decalResolve));
 
     // -----------------------------------------------------------------------
 
@@ -581,7 +627,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         sizeof(VansGraphics::WaterPatchPushConstant), false
     };
     waterGBufferShader.colorAttachmentCount = 4;
-    reg.RegisterGraphicsShader("WaterGBuffer", std::move(waterGBufferShader));
+    RegisterGraphicsShader("WaterGBuffer", std::move(waterGBufferShader));
 
     VansGraphics::VansShaderEntry waterCompositeShader{
         "WaterComposite", "EngineAssets/Shaders/Water/WaterComposite",
@@ -589,14 +635,14 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         0, false
     };
     waterCompositeShader.colorAttachmentCount = 1;
-    reg.RegisterGraphicsShader("WaterComposite", std::move(waterCompositeShader));
-    reg.RegisterGraphicsShader("Terrain", {
+    RegisterGraphicsShader("WaterComposite", std::move(waterCompositeShader));
+    RegisterGraphicsShader("Terrain", {
         "Terrain", "EngineAssets/Shaders/Terrain/Deferred",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
         0, false, false, VansGraphics::VansGBufferColorAttachmentCount
     });
 
-    reg.RegisterGraphicsShader("PBREmissive", {
+    RegisterGraphicsShader("PBREmissive", {
         "PBREmissive",
         "EngineAssets/Shaders/Emissive/Deferred",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
@@ -608,7 +654,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         sizeof(int), false
     };
     terrainCascadeShadow.colorAttachmentCount = 0;
-    reg.RegisterGraphicsShader("TerrainShadow", std::move(terrainCascadeShadow));
+    RegisterGraphicsShader("TerrainShadow", std::move(terrainCascadeShadow));
     VansGraphics::VansShaderEntry terrainTessShader{
         "TerrainTess", "EngineAssets/Shaders/Terrain/DeferredTess",
         VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_CULL_MODE_NONE,
@@ -617,7 +663,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     terrainTessShader.colorAttachmentCount = VansGraphics::VansGBufferColorAttachmentCount;
     terrainTessShader.primitiveTopology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
     terrainTessShader.patchControlPoints = 3;
-    reg.RegisterGraphicsShader("TerrainTess", std::move(terrainTessShader));
+    RegisterGraphicsShader("TerrainTess", std::move(terrainTessShader));
 
     VansGraphics::VansShaderEntry reflectionProbeCaptureShader{
         "ReflectionProbeCapture", "EngineAssets/Shaders/ReflectionProbeCapture",
@@ -629,7 +675,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     reflectionProbeCaptureShader.explicitStageFiles = {
         {VK_SHADER_STAGE_VERTEX_BIT, "ReflectionProbeCapture.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "ReflectionProbeCapture.frag"}};
-    reg.RegisterGraphicsShader("ReflectionProbeCapture", std::move(reflectionProbeCaptureShader));
+    RegisterGraphicsShader("ReflectionProbeCapture", std::move(reflectionProbeCaptureShader));
 
     VansGraphics::VansShaderEntry clothProbeCaptureShader{
         "ClothProbeCapture", "EngineAssets/Shaders/ReflectionProbeCapture",
@@ -640,7 +686,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     clothProbeCaptureShader.explicitStageFiles = {
         {VK_SHADER_STAGE_VERTEX_BIT, "ReflectionProbeCapture.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "ClothProbeCapture.frag"}};
-    reg.RegisterGraphicsShader("ClothProbeCapture", std::move(clothProbeCaptureShader));
+    RegisterGraphicsShader("ClothProbeCapture", std::move(clothProbeCaptureShader));
 
     VansGraphics::VansShaderEntry terrainProbeCapture{
         "TerrainProbeCapture", "EngineAssets/Shaders/ReflectionProbeCapture",
@@ -650,7 +696,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     terrainProbeCapture.explicitStageFiles = {
         {VK_SHADER_STAGE_VERTEX_BIT, "TerrainProbeCapture.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "TerrainProbeCapture.frag"}};
-    reg.RegisterGraphicsShader("TerrainProbeCapture", std::move(terrainProbeCapture));
+    RegisterGraphicsShader("TerrainProbeCapture", std::move(terrainProbeCapture));
 
     for (const char* name : {"TreeProbeCapture", "TreeBillboardProbeCapture", "GrassProbeCapture"})
     {
@@ -662,7 +708,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         vegetationCapture.explicitStageFiles = {
             {VK_SHADER_STAGE_VERTEX_BIT, std::string(name) + ".vert"},
             {VK_SHADER_STAGE_FRAGMENT_BIT, std::string(name) + ".frag"}};
-        reg.RegisterGraphicsShader(name, std::move(vegetationCapture));
+        RegisterGraphicsShader(name, std::move(vegetationCapture));
     }
 
     VansGraphics::VansShaderEntry reflectionProbeSunShadow{
@@ -672,7 +718,7 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
     reflectionProbeSunShadow.explicitStageFiles = {
         {VK_SHADER_STAGE_VERTEX_BIT, "ReflectionProbeSunShadow.vert"},
         {VK_SHADER_STAGE_FRAGMENT_BIT, "ReflectionProbeSunShadow.frag"}};
-    reg.RegisterGraphicsShader("ReflectionProbeSunShadow", std::move(reflectionProbeSunShadow));
+    RegisterGraphicsShader("ReflectionProbeSunShadow", std::move(reflectionProbeSunShadow));
 
     VansGraphics::VansShaderEntry reflectionProbeCaptureSkyShader{
         "ReflectionProbeCaptureSky", "EngineAssets/Shaders/ReflectionProbeCaptureSky",
@@ -680,134 +726,193 @@ void RegisterEngineShaders(bool registerScreenProbeRayQuery)
         0, false
     };
     reflectionProbeCaptureSkyShader.colorAttachmentCount = 1;
-    reg.RegisterGraphicsShader("ReflectionProbeCaptureSky", std::move(reflectionProbeCaptureSkyShader));
-    reg.RegisterComputeShader("PreConDiffuseEnvironment", "EngineAssets/Shaders/PreConDiffuseEnvironment");
-    reg.RegisterComputeShader("PreConSpecularEnvironment", "EngineAssets/Shaders/PreConSpecularEnvironment");
-    reg.RegisterComputeShaderFile("SSGI", "EngineAssets/Shaders/SSGI", "SSGI.comp");
-	reg.RegisterComputeShader("AmbientSkyTransmittance", "EngineAssets/Shaders/AmbientSkyTransmittance", sizeof(VansAmbientSkyCachePushConstants));
-    reg.RegisterComputeShader("SSGIProbeCache", "EngineAssets/Shaders/SSGIProbeCache");
-    reg.RegisterComputeShaderFile("SSGIDirectionalProbeCache","EngineAssets/Shaders/SSGIProbeCache","SSGIDirectionalProbeCache.comp");
-    reg.RegisterComputeShaderFile("SSGIDirectionalReconstruct","EngineAssets/Shaders/SSGI","SSGIDirectionalReconstruct.comp");
-    reg.RegisterComputeShaderFile("SSGIPartitionProbeCache","EngineAssets/Shaders/SSGIProbeCache","SSGIPartitionProbeCache.comp",sizeof(uint32_t));
-    if (registerScreenProbeRayQuery)
-        reg.RegisterComputeShaderFile("SSGIPartitionNearTrace","EngineAssets/Shaders/SSGIProbeCache","SSGIPartitionNearTrace.comp",4u*sizeof(uint32_t));
-    reg.RegisterComputeShaderFile("SSGIUniformProbeSurface","EngineAssets/Shaders/SSGIProbeCache","SSGIUniformProbeSurface.comp",sizeof(float));
-    reg.RegisterComputeShaderFile("SSGIPartitionReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionReconstruct.comp",sizeof(uint32_t));
-    reg.RegisterComputeShaderFile("SSGIPartitionScreenReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionScreenReconstruct.comp");
-    reg.RegisterComputeShaderFile("SSGIPartitionWorldFallbackReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionWorldFallbackReconstruct.comp");
-    reg.RegisterComputeShaderFile("SSGIReconstructCompare","EngineAssets/Shaders/SSGI","SSGIReconstructCompare.comp");
-    reg.RegisterComputeShaderFile("SSGIFilteredCoverage","EngineAssets/Shaders/SSGI","SSGIFilteredCoverage.comp");
-    reg.RegisterComputeShader("GIReceiverVisibilityPrepare", "EngineAssets/Shaders/GIReceiverVisibilityPrepare", 32);
-    reg.RegisterComputeShaderFile("GIReceiverVisibilityAlternate", "EngineAssets/Shaders/GIReceiverVisibilityPrepare",
+    RegisterGraphicsShader("ReflectionProbeCaptureSky", std::move(reflectionProbeCaptureSkyShader));
+    RegisterComputeShader("PreConDiffuseEnvironment", "EngineAssets/Shaders/PreConDiffuseEnvironment");
+    RegisterComputeShader("PreConSpecularEnvironment", "EngineAssets/Shaders/PreConSpecularEnvironment");
+    RegisterComputeShaderFile("SSGI", "EngineAssets/Shaders/SSGI", "SSGI.comp");
+	RegisterComputeShader("AmbientSkyTransmittance", "EngineAssets/Shaders/AmbientSkyTransmittance", sizeof(VansAmbientSkyCachePushConstants));
+    RegisterComputeShader("SSGIProbeCache", "EngineAssets/Shaders/SSGIProbeCache");
+    RegisterComputeShaderFile("SSGIDirectionalProbeCache","EngineAssets/Shaders/SSGIProbeCache","SSGIDirectionalProbeCache.comp");
+    RegisterComputeShaderFile("SSGIDirectionalReconstruct","EngineAssets/Shaders/SSGI","SSGIDirectionalReconstruct.comp");
+    RegisterComputeShaderFile("SSGIPartitionProbeCache","EngineAssets/Shaders/SSGIProbeCache","SSGIPartitionProbeCache.comp",sizeof(uint32_t));
+    if (target.screenProbeRayQuery)
+        RegisterComputeShaderFile("SSGIPartitionNearTrace","EngineAssets/Shaders/SSGIProbeCache","SSGIPartitionNearTrace.comp",4u*sizeof(uint32_t));
+    RegisterComputeShaderFile("SSGIUniformProbeSurface","EngineAssets/Shaders/SSGIProbeCache","SSGIUniformProbeSurface.comp",sizeof(float));
+    RegisterComputeShaderFile("SSGIPartitionReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionReconstruct.comp",sizeof(uint32_t));
+    RegisterComputeShaderFile("SSGIPartitionScreenReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionScreenReconstruct.comp");
+    RegisterComputeShaderFile("SSGIPartitionWorldFallbackReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionWorldFallbackReconstruct.comp");
+    RegisterComputeShaderFile("SSGIReconstructCompare","EngineAssets/Shaders/SSGI","SSGIReconstructCompare.comp");
+    RegisterComputeShaderFile("SSGIFilteredCoverage","EngineAssets/Shaders/SSGI","SSGIFilteredCoverage.comp");
+    RegisterComputeShader("GIReceiverVisibilityPrepare", "EngineAssets/Shaders/GIReceiverVisibilityPrepare", 32);
+    RegisterComputeShaderFile("GIReceiverVisibilityAlternate", "EngineAssets/Shaders/GIReceiverVisibilityPrepare",
         "GIReceiverVisibilityAlternate.comp", 32);
-    reg.RegisterComputeShader("GIReceiverVisibilityReproject", "EngineAssets/Shaders/GIReceiverVisibilityReproject", 80);
-    reg.RegisterComputeShader("GIReceiverVisibilityInvalidate", "EngineAssets/Shaders/GIReceiverVisibilityInvalidate", 96);
-    reg.RegisterRayTracingShader("GIReceiverBias", "EngineAssets/Shaders/GIReceiverBias");
-    reg.RegisterRayTracingShader("GIReceiverVisibilityTrace", "EngineAssets/Shaders/GIReceiverVisibilityTrace");
-    reg.RegisterComputeShader("SSGITemporal", "EngineAssets/Shaders/SSGITemporal");
-    reg.RegisterComputeShaderFile("SSGIAdvanceLighting", "EngineAssets/Shaders/SSGI", "SSGIAdvanceLighting.comp");
-    reg.RegisterComputeShader("SSGIAtrous", "EngineAssets/Shaders/SSGIAtrous", sizeof(VansGraphics::VansSSGIAtrousPushConstants));
-    reg.RegisterComputeShader("HIZ", "EngineAssets/Shaders/HIZ");
-    reg.RegisterComputeShaderFile("HIZSeed", "EngineAssets/Shaders/HIZ_SEED", "HIZ_SEED.comp");
-    reg.RegisterComputeShader("OcclusionHIZ", "EngineAssets/Shaders/HIZ_OCCLUSION");
-    reg.RegisterComputeShaderFile("OcclusionHIZSeed", "EngineAssets/Shaders/HIZ_SEED", "HIZ_SEED.comp");
-    reg.RegisterComputeShader("MainCameraHiZCull", "EngineAssets/Shaders/MainCameraHiZCull", sizeof(VansGraphics::VansMainCameraHiZCullPushConstants));
-    reg.RegisterComputeShaderFile("MainOpaqueCompact", "EngineAssets/Shaders/MainOpaqueCompact",
+    RegisterComputeShader("GIReceiverVisibilityReproject", "EngineAssets/Shaders/GIReceiverVisibilityReproject", 80);
+    RegisterComputeShader("GIReceiverVisibilityInvalidate", "EngineAssets/Shaders/GIReceiverVisibilityInvalidate", 96);
+    RegisterRayTracingShader("GIReceiverBias", "EngineAssets/Shaders/GIReceiverBias");
+    RegisterRayTracingShader("GIReceiverVisibilityTrace", "EngineAssets/Shaders/GIReceiverVisibilityTrace");
+    RegisterComputeShader("SSGITemporal", "EngineAssets/Shaders/SSGITemporal");
+    RegisterComputeShaderFile("SSGIAdvanceLighting", "EngineAssets/Shaders/SSGI", "SSGIAdvanceLighting.comp");
+    RegisterComputeShader("SSGIAtrous", "EngineAssets/Shaders/SSGIAtrous", sizeof(VansGraphics::VansSSGIAtrousPushConstants));
+    RegisterComputeShader("HIZ", "EngineAssets/Shaders/HIZ");
+    RegisterComputeShaderFile("HIZSeed", "EngineAssets/Shaders/HIZ_SEED", "HIZ_SEED.comp");
+    RegisterComputeShader("OcclusionHIZ", "EngineAssets/Shaders/HIZ_OCCLUSION");
+    RegisterComputeShaderFile("OcclusionHIZSeed", "EngineAssets/Shaders/HIZ_SEED", "HIZ_SEED.comp");
+    RegisterComputeShader("MainCameraHiZCull", "EngineAssets/Shaders/MainCameraHiZCull", sizeof(VansGraphics::VansMainCameraHiZCullPushConstants));
+    RegisterComputeShaderFile("MainOpaqueCompact", "EngineAssets/Shaders/MainOpaqueCompact",
         "MainOpaqueCompact.comp", 16);
-    reg.RegisterComputeShader("GTAODepth", "EngineAssets/Shaders/GTAO/Depth", sizeof(VansGraphics::VansGTAOParameters));
-    reg.RegisterComputeShader("GTAOMain", "EngineAssets/Shaders/GTAO/Main", sizeof(VansGraphics::VansGTAOParameters));
-    reg.RegisterComputeShader("GTAODenoise", "EngineAssets/Shaders/GTAO/Denoise");
-	reg.RegisterComputeShaderFile("SurfaceWeatherRipple", "EngineAssets/Shaders/Weather", "SurfaceWeatherRipple.comp");
-    reg.RegisterComputeShader("ScreenSpaceShadow", "EngineAssets/Shaders/ScreenSpaceShadow");
-	reg.RegisterComputeShader("CascadeShadowMinMaxSeed", "EngineAssets/Shaders/CascadeShadowMinMaxSeed");
-	reg.RegisterComputeShader("CascadeShadowMinMaxReduce", "EngineAssets/Shaders/CascadeShadowMinMaxReduce");
-	reg.RegisterComputeShader("SSRClassify", "EngineAssets/Shaders/SSR_CLASSIFY");
-	reg.RegisterComputeShader("SSRPrepareIndirect", "EngineAssets/Shaders/SSR_PREPARE_INDIRECT");
-    reg.RegisterComputeShader("SSRTrace", "EngineAssets/Shaders/SSR_TRACE");
-    reg.RegisterComputeShader("SSRTemporalAA", "EngineAssets/Shaders/SSR_TEMPORALAA");
-	reg.RegisterComputeShaderFile("AtmosphereTransmittance", "EngineAssets/Shaders/Atmosphere", "TransmittanceLUT.comp");
-	reg.RegisterComputeShaderFile("AtmosphereMultiScattering", "EngineAssets/Shaders/Atmosphere", "MultiScatteringLUT.comp");
-	reg.RegisterComputeShaderFile("AtmosphereSkyView", "EngineAssets/Shaders/Atmosphere", "SkyViewLUT.comp");
-	reg.RegisterComputeShaderFile("AtmosphereAerialPerspective", "EngineAssets/Shaders/Atmosphere", "AerialPerspective.comp");
-	reg.RegisterComputeShaderFile("SceneMediaBackgroundResolve", "EngineAssets/Shaders/Transparency", "SceneMediaBackgroundResolve.comp");
-    reg.RegisterComputeShaderFile("TransparencyRainSourceInit","EngineAssets/Shaders/Transparency","TransparencyRainSourceInit.comp",0);
-    reg.RegisterComputeShaderFile("TransparencyRainBackground","EngineAssets/Shaders/Transparency","TransparencyRainBackground.comp",sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
-    reg.RegisterComputeShaderFile("TransparencyRainBackgroundClear","EngineAssets/Shaders/Transparency","TransparencyRainBackgroundClear.comp",sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
-    reg.RegisterComputeShaderFile("TransparencyRainInverseClear","EngineAssets/Shaders/Transparency","TransparencyRainInverseClear.comp",0);
-    reg.RegisterComputeShaderFile("TransparencyRainPrefix","EngineAssets/Shaders/Transparency","TransparencyRainPrefix.comp",sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
-	reg.RegisterComputeShaderFile("TransparencyAllocate", "EngineAssets/Shaders/Transparency", "TransparencyAllocate.comp", sizeof(VansGraphics::VansTransparencyCaptureParamsGPU));
-	reg.RegisterComputeShaderFile("TransparencyScan", "EngineAssets/Shaders/Transparency", "TransparencyScan.comp", sizeof(VansGraphics::VansTransparencyScanParamsGPU));
-	reg.RegisterComputeShaderFile("TransparencySort", "EngineAssets/Shaders/Transparency", "TransparencySort.comp", sizeof(VansGraphics::VansTransparencyCaptureParamsGPU));
-	reg.RegisterComputeShaderFile("TransparencyPrepareMeasuredWindow", "EngineAssets/Shaders/Transparency",
+    RegisterComputeShader("GTAODepth", "EngineAssets/Shaders/GTAO/Depth", sizeof(VansGraphics::VansGTAOParameters));
+    RegisterComputeShader("GTAOMain", "EngineAssets/Shaders/GTAO/Main", sizeof(VansGraphics::VansGTAOParameters));
+    RegisterComputeShader("GTAODenoise", "EngineAssets/Shaders/GTAO/Denoise");
+	RegisterComputeShaderFile("SurfaceWeatherRipple", "EngineAssets/Shaders/Weather", "SurfaceWeatherRipple.comp");
+    RegisterComputeShader("ScreenSpaceShadow", "EngineAssets/Shaders/ScreenSpaceShadow");
+	RegisterComputeShader("CascadeShadowMinMaxSeed", "EngineAssets/Shaders/CascadeShadowMinMaxSeed");
+	RegisterComputeShader("CascadeShadowMinMaxReduce", "EngineAssets/Shaders/CascadeShadowMinMaxReduce");
+	RegisterComputeShader("SSRClassify", "EngineAssets/Shaders/SSR_CLASSIFY");
+	RegisterComputeShader("SSRPrepareIndirect", "EngineAssets/Shaders/SSR_PREPARE_INDIRECT");
+    RegisterComputeShader("SSRTrace", "EngineAssets/Shaders/SSR_TRACE", sizeof(glm::vec2));
+    RegisterComputeShader("SSRTemporalAA", "EngineAssets/Shaders/SSR_TEMPORALAA", sizeof(glm::vec2));
+	RegisterComputeShaderFile("AtmosphereTransmittance", "EngineAssets/Shaders/Atmosphere", "TransmittanceLUT.comp");
+	RegisterComputeShaderFile("AtmosphereMultiScattering", "EngineAssets/Shaders/Atmosphere", "MultiScatteringLUT.comp");
+	RegisterComputeShaderFile("AtmosphereSkyView", "EngineAssets/Shaders/Atmosphere", "SkyViewLUT.comp");
+	RegisterComputeShaderFile("AtmosphereAerialPerspective", "EngineAssets/Shaders/Atmosphere", "AerialPerspective.comp");
+	RegisterComputeShaderFile("SceneMediaBackgroundResolve", "EngineAssets/Shaders/Transparency", "SceneMediaBackgroundResolve.comp");
+    RegisterComputeShaderFile("TransparencyRainSourceInit","EngineAssets/Shaders/Transparency","TransparencyRainSourceInit.comp",0);
+    RegisterComputeShaderFile("TransparencyRainBackground","EngineAssets/Shaders/Transparency","TransparencyRainBackground.comp",sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
+    RegisterComputeShaderFile("TransparencyRainBackgroundClear","EngineAssets/Shaders/Transparency","TransparencyRainBackgroundClear.comp",sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
+    RegisterComputeShaderFile("TransparencyRainInverseClear","EngineAssets/Shaders/Transparency","TransparencyRainInverseClear.comp",0);
+    RegisterComputeShaderFile("TransparencyRainPrefix","EngineAssets/Shaders/Transparency","TransparencyRainPrefix.comp",sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
+	RegisterComputeShaderFile("TransparencyAllocate", "EngineAssets/Shaders/Transparency", "TransparencyAllocate.comp", sizeof(VansGraphics::VansTransparencyCaptureParamsGPU));
+	RegisterComputeShaderFile("TransparencyScan", "EngineAssets/Shaders/Transparency", "TransparencyScan.comp", sizeof(VansGraphics::VansTransparencyScanParamsGPU));
+	RegisterComputeShaderFile("TransparencySort", "EngineAssets/Shaders/Transparency", "TransparencySort.comp", sizeof(VansGraphics::VansTransparencyCaptureParamsGPU));
+	RegisterComputeShaderFile("TransparencyPrepareMeasuredWindow", "EngineAssets/Shaders/Transparency",
 		"TransparencyPrepareMeasuredWindow.comp", sizeof(VansGraphics::VansTransparencyMeasuredWindowParamsGPU));
-    reg.RegisterComputeShaderFile("TransparencyTemporalOutput", "EngineAssets/Shaders/Transparency", "TransparencyTemporalOutput.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
-    reg.RegisterComputeShaderFile("TemporalCompositionMasks", "EngineAssets/Shaders/TemporalUpscale", "TemporalCompositionMasks.comp", 2u*sizeof(std::uint32_t));
-	reg.RegisterComputeShaderFile("TransparencySurfaceResolve", "EngineAssets/Shaders/Transparency", "TransparencySurfaceResolve.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
-    reg.RegisterComputeShaderFile("CloudSurfacePrefix", "EngineAssets/Shaders/Cloud", "CloudSurfacePrefix.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
-    reg.RegisterComputeShaderFile("CloudHairLightingPrefix", "EngineAssets/Shaders/Cloud", "CloudHairLightingPrefix.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
-    reg.RegisterComputeShaderFile("CloudHairPackedLightingPrefix", "EngineAssets/Shaders/Cloud", "CloudHairPackedLightingPrefix.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
-	reg.RegisterComputeShaderFile("LocalMediaInjection", "EngineAssets/Shaders/Atmosphere", "LocalMediaInjection.comp");
-	reg.RegisterComputeShaderFile("NearMediaLighting", "EngineAssets/Shaders/Atmosphere", "NearMediaLighting.comp");
-	reg.RegisterComputeShaderFile("LocalMediaTemporalResolve", "EngineAssets/Shaders/Atmosphere", "LocalMediaTemporalResolve.comp");
-	reg.RegisterComputeShaderFile("LocalMediaIntegration", "EngineAssets/Shaders/Atmosphere", "LocalMediaIntegration.comp");
-	reg.RegisterComputeShaderFile("NearMediaUnifiedInjection", "EngineAssets/Shaders/Atmosphere", "NearMediaUnifiedInjection.comp");
-	reg.RegisterComputeShaderFile("VolumetricParticleTemporalResolve", "EngineAssets/Shaders/Atmosphere", "VolumetricParticleTemporalResolve.comp");
-	reg.RegisterComputeShaderFile("VolumetricCloudRayMarch", "EngineAssets/Shaders/Cloud", "CloudRayMarch.comp");
-	reg.RegisterComputeShaderFile("VolumetricCloudShadow", "EngineAssets/Shaders/Cloud", "CloudShadow.comp");
-    reg.RegisterComputeShader("TileLightBuild", "EngineAssets/Shaders/TileLight");
-    reg.RegisterComputeShader("HairDebug", "EngineAssets/Shaders/Hair/Debug");
-    reg.RegisterComputeShader("PunctualShadowDebug", "EngineAssets/Shaders/PunctualShadowDebug");
-    reg.RegisterComputeShader("ExposureLuminance", "EngineAssets/Shaders/PostProcess/ExposureLuminance");
-    reg.RegisterComputeShader("ExposureAdapt", "EngineAssets/Shaders/PostProcess/ExposureAdapt");
-    reg.RegisterComputeShader("BloomPrefilter", "EngineAssets/Shaders/PostProcess/BloomPrefilter");
-    reg.RegisterComputeShader("BloomDownsample", "EngineAssets/Shaders/PostProcess/BloomDownsample");
-    reg.RegisterComputeShader("BloomUpsample", "EngineAssets/Shaders/PostProcess/BloomUpsample");
-    reg.RegisterComputeShader("BloomShape", "EngineAssets/Shaders/PostProcess/BloomShape");
-    reg.RegisterComputeShader("DepthOfField", "EngineAssets/Shaders/PostProcess/DepthOfField");
-    reg.RegisterComputeShader("GIPointLight", "EngineAssets/Shaders/GIPointLight", sizeof(VansGraphics::VansGIProbeDispatchParameters));
-    reg.RegisterComputeShaderFile("GILightingHistogram", "EngineAssets/Shaders/GILightingWork", "GILightingHistogram.comp", sizeof(VansGraphics::VansGIProbeDispatchParameters));
-    reg.RegisterComputeShaderFile("GILightingPrefix", "EngineAssets/Shaders/GILightingWork", "GILightingPrefix.comp");
-    reg.RegisterComputeShaderFile("GILightingScatter", "EngineAssets/Shaders/GILightingWork", "GILightingScatter.comp");
+    RegisterComputeShaderFile("TransparencyTemporalOutput", "EngineAssets/Shaders/Transparency", "TransparencyTemporalOutput.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
+    RegisterComputeShaderFile("TemporalCompositionMasks", "EngineAssets/Shaders/TemporalUpscale", "TemporalCompositionMasks.comp", 2u*sizeof(std::uint32_t));
+	RegisterComputeShaderFile("TransparencySurfaceResolve", "EngineAssets/Shaders/Transparency", "TransparencySurfaceResolve.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
+    RegisterComputeShaderFile("CloudSurfacePrefix", "EngineAssets/Shaders/Cloud", "CloudSurfacePrefix.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
+    RegisterComputeShaderFile("CloudHairLightingPrefix", "EngineAssets/Shaders/Cloud", "CloudHairLightingPrefix.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
+    RegisterComputeShaderFile("CloudHairPackedLightingPrefix", "EngineAssets/Shaders/Cloud", "CloudHairPackedLightingPrefix.comp", sizeof(VansGraphics::VansTransparencyResolveParamsGPU));
+	RegisterComputeShaderFile("LocalMediaInjection", "EngineAssets/Shaders/Atmosphere", "LocalMediaInjection.comp");
+	RegisterComputeShaderFile("NearMediaLighting", "EngineAssets/Shaders/Atmosphere", "NearMediaLighting.comp");
+	RegisterComputeShaderFile("LocalMediaTemporalResolve", "EngineAssets/Shaders/Atmosphere", "LocalMediaTemporalResolve.comp");
+	RegisterComputeShaderFile("LocalMediaIntegration", "EngineAssets/Shaders/Atmosphere", "LocalMediaIntegration.comp");
+	RegisterComputeShaderFile("NearMediaUnifiedInjection", "EngineAssets/Shaders/Atmosphere", "NearMediaUnifiedInjection.comp");
+	RegisterComputeShaderFile("VolumetricParticleTemporalResolve", "EngineAssets/Shaders/Atmosphere", "VolumetricParticleTemporalResolve.comp");
+	RegisterComputeShaderFile("VolumetricCloudRayMarch", "EngineAssets/Shaders/Cloud", "CloudRayMarch.comp");
+	RegisterComputeShaderFile("VolumetricCloudShadow", "EngineAssets/Shaders/Cloud", "CloudShadow.comp");
+    RegisterComputeShader("TileLightBuild", "EngineAssets/Shaders/TileLight", sizeof(uint32_t));
+    RegisterComputeShader("HairDebug", "EngineAssets/Shaders/Hair/Debug");
+    RegisterComputeShader("PunctualShadowDebug", "EngineAssets/Shaders/PunctualShadowDebug");
+    RegisterComputeShader("ExposureLuminance", "EngineAssets/Shaders/PostProcess/ExposureLuminance");
+    RegisterComputeShader("ExposureAdapt", "EngineAssets/Shaders/PostProcess/ExposureAdapt");
+    RegisterComputeShader("BloomPrefilter", "EngineAssets/Shaders/PostProcess/BloomPrefilter");
+    RegisterComputeShader("BloomDownsample", "EngineAssets/Shaders/PostProcess/BloomDownsample");
+    RegisterComputeShader("BloomUpsample", "EngineAssets/Shaders/PostProcess/BloomUpsample");
+    RegisterComputeShader("BloomShape", "EngineAssets/Shaders/PostProcess/BloomShape");
+    RegisterComputeShader("DepthOfField", "EngineAssets/Shaders/PostProcess/DepthOfField");
+    RegisterComputeShader("GIPointLight", "EngineAssets/Shaders/GIPointLight", sizeof(VansGraphics::VansGIProbeDispatchParameters));
+    RegisterComputeShaderFile("GILightingHistogram", "EngineAssets/Shaders/GILightingWork", "GILightingHistogram.comp", sizeof(VansGraphics::VansGIProbeDispatchParameters));
+    RegisterComputeShaderFile("GILightingPrefix", "EngineAssets/Shaders/GILightingWork", "GILightingPrefix.comp");
+    RegisterComputeShaderFile("GILightingScatter", "EngineAssets/Shaders/GILightingWork", "GILightingScatter.comp");
     for(const char* name:{"GIProbeQueueInit","GIProbeQueueClassify","GIProbeQueuePrefix","GIProbeQueueScatter","GIProbeQueueSelect","GIWorldProbeAllocate",
         "GIWorldProbeAllocatePrepare","GIWorldProbeAllocatePrepared"})
-        reg.RegisterComputeShaderFile(name,"EngineAssets/Shaders/GIProbeQueue",std::string(name)+".comp");
-    reg.RegisterComputeShaderFile("GIProbeQueueRetire", "EngineAssets/Shaders/GIProbeQueue",
+        RegisterComputeShaderFile(name,"EngineAssets/Shaders/GIProbeQueue",std::string(name)+".comp");
+    RegisterComputeShaderFile("GIProbeQueueRetire", "EngineAssets/Shaders/GIProbeQueue",
         "GIProbeQueueRetire.comp", sizeof(uint32_t));
-    reg.RegisterComputeShaderFile("GIWorldProbeDemand","EngineAssets/Shaders/GIProbeQueue","GIWorldProbeDemand.comp",sizeof(glm::vec4));
-    reg.RegisterComputeShaderFile("GIWorldProbeDemandCollect","EngineAssets/Shaders/GIProbeQueue","GIWorldProbeDemandCollect.comp",sizeof(glm::vec4));
-    reg.RegisterComputeShaderFile("GIWorldProbeDemandIndirect","EngineAssets/Shaders/GIProbeQueue","GIWorldProbeDemandIndirect.comp",sizeof(glm::vec4));
-    reg.RegisterComputeShaderFile("GIWorldProbeDemandSparse","EngineAssets/Shaders/GIProbeQueue","GIWorldProbeDemandSparse.comp",sizeof(glm::vec4));
-    reg.RegisterComputeShader("GIVisibilityUpdate", "EngineAssets/Shaders/GIVisibilityUpdate", sizeof(VansGraphics::VansGIProbeDispatchParameters));
-    reg.RegisterComputeShader("GIProbeState", "EngineAssets/Shaders/GIProbeState", sizeof(VansGraphics::VansGIProbeDispatchParameters));
-    reg.RegisterComputeShader("GIProbeGeometry", "EngineAssets/Shaders/GIProbeGeometry", sizeof(VansGraphics::VansGIProbeDispatchParameters));
-    reg.RegisterComputeShader("GIRTPreview", "EngineAssets/Shaders/GIRTPreview", sizeof(VansGraphics::GIRTPreviewPushConstant));
-    reg.RegisterComputeShaderFile("GIWorldPreview", "EngineAssets/Shaders/GIWorld", "GIWorldPreview.comp", sizeof(VansGraphics::GIRTPreviewPushConstant));
-    reg.RegisterComputeShader("ReflectionProbePrefilter", "EngineAssets/Shaders/ReflectionProbePrefilter", sizeof(VansGraphics::VansReflectionProbeSystem::PrefilterPushConstants));
-    reg.RegisterComputeShader("GrassBoneSim", "EngineAssets/Shaders/GrassBoneSim", sizeof(VansGraphics::GrassSimPushConstants));
-    reg.RegisterComputeShader("GrassCull", "EngineAssets/Shaders/GrassCull", sizeof(VansGraphics::GrassCullPushConstants));
-    reg.RegisterComputeShader("TreeWind", "EngineAssets/Shaders/TreeWind", sizeof(VansGraphics::TreeWindPushConstants));
-    reg.RegisterComputeShader("TreeCull", "EngineAssets/Shaders/TreeCull", sizeof(VansGraphics::TreeCullPushConstants));
-    reg.RegisterComputeShader("ResolveOpaqueTemporalHints","EngineAssets/Shaders/TemporalHints/Resolve",sizeof(uint32_t)*2);
-    reg.RegisterComputeShader("ComposeOpaqueTemporalHints","EngineAssets/Shaders/TemporalHints/Compose",sizeof(uint32_t)*2);
-    reg.RegisterComputeShader("MergeOpaqueFSRMask","EngineAssets/Shaders/TemporalHints/MergeFSR",sizeof(uint32_t)*2);
-    reg.RegisterComputeShader("WaterWave", "EngineAssets/Shaders/Water/WaterWave");
-    reg.RegisterComputeShader("WaterWaveParticle", "EngineAssets/Shaders/Water/WaveParticle");
-    reg.RegisterComputeShader("WaterFlowMap", "EngineAssets/Shaders/Water/FlowMap");
-    reg.RegisterComputeShader("WaterSSR", "EngineAssets/Shaders/Water/SSR");
-    reg.RegisterComputeShaderFile("SkyEnvironmentCapture", "EngineAssets/Shaders/SkyLighting",
+    RegisterComputeShaderFile("GIWorldProbeDemand","EngineAssets/Shaders/GIProbeQueue","GIWorldProbeDemand.comp",sizeof(glm::vec4));
+    RegisterComputeShaderFile("GIWorldProbeDemandCollect","EngineAssets/Shaders/GIProbeQueue","GIWorldProbeDemandCollect.comp",sizeof(glm::vec4));
+    RegisterComputeShaderFile("GIWorldProbeDemandIndirect","EngineAssets/Shaders/GIProbeQueue","GIWorldProbeDemandIndirect.comp",sizeof(glm::vec4));
+    RegisterComputeShaderFile("GIWorldProbeDemandSparse","EngineAssets/Shaders/GIProbeQueue","GIWorldProbeDemandSparse.comp",sizeof(glm::vec4));
+    RegisterComputeShader("GIVisibilityUpdate", "EngineAssets/Shaders/GIVisibilityUpdate", sizeof(VansGraphics::VansGIProbeDispatchParameters));
+    RegisterComputeShader("GIProbeState", "EngineAssets/Shaders/GIProbeState", sizeof(VansGraphics::VansGIProbeDispatchParameters));
+    RegisterComputeShader("GIProbeGeometry", "EngineAssets/Shaders/GIProbeGeometry", sizeof(VansGraphics::VansGIProbeDispatchParameters));
+    RegisterComputeShader("GIRTPreview", "EngineAssets/Shaders/GIRTPreview", sizeof(VansGraphics::GIRTPreviewPushConstant));
+    RegisterComputeShaderFile("GIWorldPreview", "EngineAssets/Shaders/GIWorld", "GIWorldPreview.comp", sizeof(VansGraphics::GIRTPreviewPushConstant));
+    RegisterComputeShader("ReflectionProbePrefilter", "EngineAssets/Shaders/ReflectionProbePrefilter", sizeof(VansGraphics::VansReflectionProbeSystem::PrefilterPushConstants));
+    RegisterComputeShader("GrassBoneSim", "EngineAssets/Shaders/GrassBoneSim", sizeof(VansGraphics::GrassSimPushConstants));
+    RegisterComputeShader("GrassCull", "EngineAssets/Shaders/GrassCull", sizeof(VansGraphics::GrassCullPushConstants));
+    RegisterComputeShader("TreeWind", "EngineAssets/Shaders/TreeWind", sizeof(VansGraphics::TreeWindPushConstants));
+    RegisterComputeShader("TreeCull", "EngineAssets/Shaders/TreeCull", sizeof(VansGraphics::TreeCullPushConstants));
+    RegisterComputeShader("ResolveOpaqueTemporalHints","EngineAssets/Shaders/TemporalHints/Resolve",sizeof(uint32_t)*2);
+    RegisterComputeShader("ComposeOpaqueTemporalHints","EngineAssets/Shaders/TemporalHints/Compose",sizeof(uint32_t)*2);
+    RegisterComputeShader("MergeOpaqueFSRMask","EngineAssets/Shaders/TemporalHints/MergeFSR",sizeof(uint32_t)*2);
+    RegisterComputeShader("WaterWave", "EngineAssets/Shaders/Water/WaterWave");
+    RegisterComputeShader("WaterWaveParticle", "EngineAssets/Shaders/Water/WaveParticle");
+    RegisterComputeShader("WaterFlowMap", "EngineAssets/Shaders/Water/FlowMap");
+    RegisterComputeShader("WaterSSR", "EngineAssets/Shaders/Water/SSR");
+    RegisterComputeShaderFile("SkyEnvironmentCapture", "EngineAssets/Shaders/SkyLighting",
         "SkyEnvironmentCapture.comp", sizeof(VansGraphics::VansSkyLighting::CapturePushConstants));
-    reg.RegisterComputeShader("WaterRefraction", "EngineAssets/Shaders/Water/Refraction");
-    reg.RegisterComputeShader("WaterThickness", "EngineAssets/Shaders/Water/SSS");
-    reg.RegisterComputeShader("WaterVolume", "EngineAssets/Shaders/Water/Volume");
-    reg.RegisterComputeShader("WaterVolumeFilter", "EngineAssets/Shaders/Water/VolumeFilter");
-    reg.RegisterComputeShader("WaterFFTInit", "EngineAssets/Shaders/Water/FFT/Init");
-    reg.RegisterComputeShader("WaterFFTEvolve", "EngineAssets/Shaders/Water/FFT/Evolve");
-    reg.RegisterComputeShader("WaterFFTIter", "EngineAssets/Shaders/Water/FFT/Iter", sizeof(VansGraphics::VansWaterFFT::IterPushConstants));
-    reg.RegisterComputeShader("WaterFFTExtract", "EngineAssets/Shaders/Water/FFT/Extract");
-    reg.RegisterComputeShader("WaterFFTExtractSlope", "EngineAssets/Shaders/Water/FFT/ExtractSlope");
-    reg.RegisterRayTracingShader("RayTracingTest", "EngineAssets/Shaders/RayTracingTest", sizeof(VansGraphics::VansGIProbeDispatchParameters));
+    RegisterComputeShader("WaterRefraction", "EngineAssets/Shaders/Water/Refraction");
+    RegisterComputeShader("WaterThickness", "EngineAssets/Shaders/Water/SSS");
+    RegisterComputeShader("WaterVolume", "EngineAssets/Shaders/Water/Volume");
+    RegisterComputeShader("WaterVolumeFilter", "EngineAssets/Shaders/Water/VolumeFilter");
+    RegisterComputeShader("WaterFFTInit", "EngineAssets/Shaders/Water/FFT/Init");
+    RegisterComputeShader("WaterFFTEvolve", "EngineAssets/Shaders/Water/FFT/Evolve");
+    RegisterComputeShader("WaterFFTIter", "EngineAssets/Shaders/Water/FFT/Iter", sizeof(VansGraphics::VansWaterFFT::IterPushConstants));
+    RegisterComputeShader("WaterFFTExtract", "EngineAssets/Shaders/Water/FFT/Extract");
+    RegisterComputeShader("WaterFFTExtractSlope", "EngineAssets/Shaders/Water/FFT/ExtractSlope");
+    RegisterRayTracingShader("RayTracingTest", "EngineAssets/Shaders/RayTracingTest", sizeof(VansGraphics::VansGIProbeDispatchParameters));
 
-    // Step 2: Register material type to { pass name, shader name } mappings.
+    if (set == VansBuiltInShaderSet::Package)
+    {
+        for (std::size_t index = 0; index < GIWorldShaders.size(); ++index)
+            visit(MakeGIWorldShaderEntry(static_cast<VansGIWorldProgram>(index)));
+    }
+}
+
+bool PrepareShaderProgramForCook(const std::string& programId,
+    const std::filesystem::path& sourceFolder, const std::vector<std::filesystem::path>& explicitFiles,
+    const std::filesystem::path& includeRoot, const std::filesystem::path& artifactRoot,
+    Vans::VansShaderArtifactSelection& selection, std::string& error)
+{
+    Vans::VansShaderCompileRequest request;
+    request.programId = programId;
+    request.sourceFolder = sourceFolder;
+    request.includeRoots.push_back(includeRoot);
+    request.artifactRoot = artifactRoot;
+    if (!Vans::VansShaderCompiler::ResolveProgramStages(sourceFolder, explicitFiles, request.stages, error))
+    {
+        error = "Shader program '" + programId + "': " + error;
+        return false;
+    }
+    return Vans::VansShaderArtifactCache::Get().PrepareForCook(request, selection, error);
+}
+
+bool PrepareBuiltInShaderArtifacts(const std::filesystem::path& engineRoot,
+    const std::filesystem::path& artifactRoot, VansShaderTargetCapabilities target,
+    std::vector<Vans::VansShaderArtifactSelection>& output, std::string& error)
+{
+    const auto includeRoot = engineRoot / "EngineAssets" / "Shaders";
+    std::vector<Vans::VansShaderArtifactSelection> programs;
+    bool prepared = true;
+    VisitBuiltInShaderPrograms(target, VansBuiltInShaderSet::Package, [&](VansShaderEntry&& entry)
+    {
+        if (!prepared)
+            return;
+        std::vector<std::filesystem::path> files;
+        files.reserve(entry.explicitStageFiles.size());
+        for (const auto& stage : entry.explicitStageFiles)
+            files.emplace_back(stage.second);
+
+        Vans::VansShaderArtifactSelection selection;
+        prepared = PrepareShaderProgramForCook(entry.name, engineRoot / entry.relativePath, files,
+            includeRoot, artifactRoot, selection, error);
+        if (prepared)
+            programs.push_back(std::move(selection));
+    });
+    if (prepared)
+        output = std::move(programs);
+    return prepared;
+}
+}
+
+void RegisterEngineShaders(bool registerScreenProbeRayQuery)
+{
+    auto& reg = VansGraphics::VansShaderManager::Get();
+    VansGraphics::VisitBuiltInShaderPrograms({registerScreenProbeRayQuery}, VansGraphics::VansBuiltInShaderSet::Startup,
+        [&](VansGraphics::VansShaderEntry&& entry) { reg.RegisterShader(std::move(entry)); });
+
+    // Attach runtime material pass routing after registering the shader programs.
 
 
     reg.RegisterMaterialPasses(VansGraphics::VAN_PBR, {

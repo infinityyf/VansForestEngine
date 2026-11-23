@@ -55,7 +55,7 @@ void VansEvaluateTimelineSampleExtension(VansTimelineExtensionEvaluationContext&
 		(entered ? section.startTick : section.startTick + section.durationTicks - 1);
 	const VansTimelineSectionTimeMap mapped = VansTimelineSectionTimeMapper::Map(sampleTick,
 		section.startTick, section.durationTicks, section.sourceInTick, section.sourceOutTick,
-		section.playRate, section.reverse, section.loopMode, section.loopCount);
+		section.playRate, section.reverse, section.loopMode, section.loopCount, section.sourceOffsetTicks);
 	VansTimelineSampleOutput payload;
 	payload.timelineTick = context.traversal.currentTick;
 	payload.localTick = mapped.active ? mapped.localTick : 0;

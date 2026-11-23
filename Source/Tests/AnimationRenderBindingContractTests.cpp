@@ -1,3 +1,7 @@
+#include <optional>
+#include <thread>
+#include <atomic>
+#include <array>
 #include "AnimationRenderBindingContractTests.h"
 #include "ClothRenderReference.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
@@ -41,6 +45,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <map>
 #include <stdexcept>
@@ -175,6 +180,86 @@ bool IsCleared(const VansBindingContractRenderNode& node)
         state.featureMask == VANS_VERTEX_FEATURE_NONE && !state.poseSource &&
         !state.gpuBinding && state.submeshIndex == 0 &&
         !state.boneIDBuffer && !state.boneWeightBuffer;
+}
+
+
+void TestSkeletonSignatureMemoContract()
+{
+    const auto make = [](unsigned scenario)
+    {
+        Skeleton skeleton;
+        skeleton.sourceSkeletonGuid = "signature-contract";
+        for (int index = 0; index < 4; ++index)
+        {
+            BoneInfo bone;
+            bone.guid = "b-" + std::to_string(index);
+            bone.canonicalPath = "/root/b" + std::to_string(index);
+            bone.parentIndex = index == 0 ? -1 : 0;
+            bone.localTransform = glm::mat4(1);
+            bone.localTransform[3][0] = float(index) * .25f;
+            skeleton.bones.push_back(bone);
+        }
+        Skeleton::VirtualBoneLink link;
+        link.boneIndex = 3; link.sourceBoneIndex = 1; link.targetBoneIndex = 2;
+        skeleton.virtualBoneLinks.push_back(link);
+        const auto bits = [](float& target, std::uint32_t value) { std::memcpy(&target, &value, sizeof(value)); };
+        switch (scenario)
+        {
+        case 1: skeleton.sourceSkeletonGuid += "x"; break;
+        case 2: skeleton.bones[0].guid += "x"; break;
+        case 3: skeleton.bones[1].canonicalPath += "x"; break;
+        case 4: skeleton.bones[2].parentIndex = 1; break;
+        case 5: skeleton.bones[3].localTransform[2][1] = .5f; break;
+        case 6: skeleton.bones.pop_back(); break;
+        case 7: { auto bone = skeleton.bones.back(); bone.guid = "extra"; bone.canonicalPath = "/root/extra"; bone.parentIndex = 2; skeleton.bones.push_back(bone); break; }
+        case 8: std::swap(skeleton.bones[1], skeleton.bones[2]); break;
+        case 9: skeleton.virtualBoneLinks[0].boneIndex = 2; break;
+        case 10: skeleton.virtualBoneLinks[0].sourceBoneIndex = 0; break;
+        case 11: skeleton.virtualBoneLinks[0].targetBoneIndex = 1; break;
+        case 12: link.boneIndex = 2; link.sourceBoneIndex = 0; link.targetBoneIndex = 1; skeleton.virtualBoneLinks.push_back(link); break;
+        case 13: skeleton.virtualBoneLinks.clear(); break;
+        case 14: bits(skeleton.bones[0].localTransform[0][1], 0x80000000u); break;
+        case 15: bits(skeleton.bones[3].localTransform[1][1], 0x7fc01234u); break;
+        case 16: skeleton.signature = 123; skeleton.bones[0].name = "ignored display"; skeleton.bones[0].offsetMatrix = glm::mat4(2); skeleton.globalInverseTransform = glm::mat4(2); break;
+        case 17: skeleton.bones.clear(); break;
+        case 18: link.boneIndex = 2; link.sourceBoneIndex = 0; link.targetBoneIndex = 1; skeleton.virtualBoneLinks.insert(skeleton.virtualBoneLinks.begin(), link); break;
+        case 19: bits(skeleton.bones[3].localTransform[3][3], 0x7f800000u); break;
+        case 20: skeleton.sourceSkeletonGuid.clear(); break;
+        case 21: skeleton.bones[0].guid = std::string("b-\0z", 4); break;
+        case 22: skeleton.bones[1].canonicalPath = std::string("path\0tail", 9); break;
+        case 23: skeleton.bones[2].parentIndex = -2; break;
+        }
+        return skeleton;
+    };
+    constexpr std::array<std::uint64_t,24> expected = { 0xd0b12f3a05f4d731ull, 0xe06fedb7f144c4c5ull, 0xa6f13997a7fca685ull, 0xb90b964c520daa05ull, 0x7b21b4dae90161b0ull, 0xfdf9c2184242bbecull, 0xc940f59484b2f925ull, 0xaf9dc5f9cad81b4ull, 0xb3de148392088697ull, 0x499404890246b4a6ull, 0xf1abc041a7710632ull, 0x30b68331afbf1aa0ull, 0x81dfbb50ca1b8a91ull, 0xcb205c9e1b83d784ull, 0xbdc3c8cb7fd54fb1ull, 0xf89ce52a32eada3ull, 0xd0b12f3a05f4d731ull, 0xf7555a0476d3aa82ull, 0x8f94f37407635bc1ull, 0xd45a90a6eb5fa671ull, 0x261573c154838b58ull, 0x8d28a874d8c67f8bull, 0x239860cfa7338557ull, 0x7bba939a05543742ull };
+    std::optional<Skeleton> reused;
+    for (unsigned round = 0; round < 3; ++round)
+        for (unsigned scenario = 0; scenario < expected.size(); ++scenario)
+        {
+            reused.emplace(make(scenario));
+            for (unsigned repeat = 0; repeat < 3; ++repeat)
+                Require(reused->ComputeSignature() == expected[scenario], "Skeleton signature changed or retained stale inputs");
+        }
+    std::vector<Skeleton> churn;
+    for (unsigned i = 0; i < 40; ++i) churn.push_back(make(i % expected.size()));
+    for (unsigned i = 0; i < churn.size(); ++i)
+        Require(churn[i].ComputeSignature() == expected[i % expected.size()], "Signature memo eviction changed identity");
+    std::atomic<bool> correct{true};
+    std::vector<std::thread> workers;
+    for (unsigned worker = 0; worker < 4; ++worker)
+        workers.emplace_back([&]
+        {
+            std::optional<Skeleton> value;
+            for (unsigned round = 0; round < 4; ++round)
+                for (unsigned scenario = 0; scenario < expected.size(); ++scenario)
+                {
+                    value.emplace(make(scenario));
+                    if (value->ComputeSignature() != expected[scenario]) correct.store(false);
+                }
+        });
+    for (auto& worker : workers) worker.join();
+    Require(correct.load(), "Concurrent signature calculation changed identity");
+    std::cout << "SKELETON_SIGNATURE_MEMO_CONTRACT_PASS golden=24 reuse=72 eviction=40 threads=4 canonical=unchanged\n";
 }
 
 void TestBindingAndEvaluation()
@@ -360,6 +445,7 @@ bool RunAnimationRenderBindingContractTests()
 {
     try
     {
+        TestSkeletonSignatureMemoContract();
         TestBindingAndEvaluation();
         std::cout << "ANIMATION_RENDER_BINDING_PASS admission=path_or_name sampling=path_first "
             "duplicates=preserved prepare_resolve=same_frame rejection=atomic empty_tracks=no_restore\n";
@@ -486,6 +572,46 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
     auto prepared=std::make_shared<VansClothPreparedMesh>();
     Require(VansPrepareClothMesh(source,fingerprint,{},pinned,settings,std::nullopt,*prepared,error),error.c_str());
     Require(prepared->dynamicEdges.size()==4,"Cloth dynamic edge cache retained the fully fixed top edge");
+    {
+        VansClothWorld contactWorld;VansClothFrameInput input;
+        input.instance=contactWorld.Create(prepared,settings,error);input.pinnedWorld=prepared->pinnedLocalPositions;
+        Require(input.instance.IsValid(),error.c_str());
+        std::vector<glm::vec3> rest;VansClothRestPositions(*prepared,input.rootWorld,rest);
+        std::size_t freeParticle=rest.size();float clearance=0;
+        for(std::size_t particle=0;particle<rest.size();++particle)
+        {
+            if(prepared->initialWorldParticles[particle].w==0)continue;
+            float nearest=(std::numeric_limits<float>::max)();
+            for(const auto& pin:input.pinnedWorld)nearest=std::min(nearest,glm::distance(rest[particle],pin));
+            if(nearest>clearance){clearance=nearest;freeParticle=particle;}
+        }
+        const float radius=.01f,contactDistance=radius+settings.thickness+prepared->surfaceEnvelope;
+        Require(freeParticle<rest.size() && clearance>contactDistance+.001f,"Cloth contact transition needs a free receiver away from pins");
+        const auto sample=[&]
+        {
+            VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
+            Require(AdvanceClothFrame(contactWorld,0,1.0/120,8,{input},error),error.c_str());
+            const auto positions=*contactWorld.PresentationPositions(input.instance);
+            for(std::size_t pin=0;pin<input.pinnedWorld.size();++pin)
+                Require(positions[prepared->pinnedParticles[pin]]==input.pinnedWorld[pin],"Cloth contact path changed a fixed pin");
+            return positions;
+        };
+        Require(sample()[freeParticle]==rest[freeParticle],"Empty Cloth contacts changed the rest presentation");
+        auto invalid=input;invalid.pinnedWorld.front().x=std::numeric_limits<float>::quiet_NaN();
+        Require(!contactWorld.ValidateInput(invalid,error),"Empty contacts skipped finite pin validation");
+        invalid=input;invalid.capsuleSpherePairs={0,0};
+        Require(!contactWorld.ValidateInput(invalid,error),"Empty contacts skipped capsule endpoint validation");
+        input.spheresWorld.emplace_back(rest[freeParticle],radius);
+        Require(contactWorld.ValidateInput(input,error),error.c_str());
+        const auto projected=sample();
+        Require(contactWorld.Diagnostics(input.instance)->contacts>0 &&
+            glm::distance(projected[freeParticle],rest[freeParticle])>=contactDistance-1.e-4f,
+            "Cloth contacts did not activate after an empty-shape frame");
+        input.spheresWorld.clear();
+        Require(sample()[freeParticle]==rest[freeParticle],"Empty Cloth contacts retained the previous sphere projection");
+        std::cout<<"CLOTH_EMPTY_CONTACT_PASS empty_sphere_empty=preserved pins=preserved finite_and_indices=validated\n";
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    }
     auto skeleton=MakeSkeleton("ClothGpuSkeleton");
     BoneInfo bone;bone.id=1;bone.parentIndex=0;bone.name="pin";bone.guid="exact-pin-guid";bone.canonicalPath="/root/pin";
     skeleton.bones.push_back(bone);skeleton.bones[0].children.push_back(1);skeleton.BuildTopologicalOrder();skeleton.RebuildIdentityMapsAndSignature();

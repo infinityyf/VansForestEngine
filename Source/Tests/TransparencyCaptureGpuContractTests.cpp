@@ -1734,14 +1734,16 @@ void TestResources(VansVKDevice& device)
     auto& allocator = VansVKMemoryAllocator::Get();
     const auto baseline = allocator.QueryMemorySnapshot();
     const auto originalConfig = device.GetTransparencyConfig();
-    std::string configurationError;
-    Check(device.ApplyTransparencyConfigAtSafePoint({true, 32u}, configurationError) &&
-        device.GetTransparencyConfig().enabled && allocator.QueryMemorySnapshot().allocationCount == baseline.allocationCount,
+    const auto applied = device.ApplyRenderSettingsAtSafePoint(VansTransparencyConfig{true, 32u});
+    Check(applied.accepted && device.GetTransparencyConfig().enabled &&
+        allocator.QueryMemorySnapshot().allocationCount == baseline.allocationCount,
         "An empty scene could not change transparency strategy without allocating capture pools");
-    Check(!device.ApplyTransparencyConfigAtSafePoint({false, 0u}, configurationError) &&
-        device.GetTransparencyConfig().enabled && device.GetTransparencyConfig().captureBudgetMiB == 32u,
+    const auto rejectedConfiguration = device.ApplyRenderSettingsAtSafePoint(VansTransparencyConfig{false, 0u});
+    Check(!rejectedConfiguration.accepted && device.GetTransparencyConfig().enabled &&
+        device.GetTransparencyConfig().captureBudgetMiB == 32u,
         "Rejected transparency configuration changed the active backend strategy");
-    Check(device.ApplyTransparencyConfigAtSafePoint(originalConfig, configurationError), configurationError);
+    const auto restored = device.ApplyRenderSettingsAtSafePoint(originalConfig);
+    Check(restored.accepted, restored.error);
     VansTransparencyCaptureResources resources;
     std::string error;
     VansTransparencyCaptureRequest request{17u, 17u, 0u, 0u, 2u, 0u};
@@ -2150,6 +2152,74 @@ void TestSameFrameMeasurement(VansVKDevice& backend)
         "overCapacity=3 invalidAdmission=1 singleSubmitNoHostCount=1 recovery=2 boundedNearTile=3\n";
 }
 
+void TestPackedAdmissionRasterOrder(VansVKDevice& backend)
+{
+    constexpr std::uint32_t tileSize = VANS_TRANSPARENCY_TILE_SIZE;
+    constexpr std::uint32_t tileCount = 70u;
+    constexpr std::uint32_t tailWidth = 11u;
+    constexpr std::uint32_t width = (tileCount - 1u) * tileSize + tailWidth;
+    constexpr VkDeviceSize wordSize = sizeof(std::uint32_t);
+    constexpr VkDeviceSize bytes = tileCount * wordSize;
+    constexpr std::uint32_t selected = 0x80000000u;
+    auto& device = backend.GetLogicDevice();
+    VansTransparencyCaptureResources resources;
+    const VansTransparencyCaptureRequest request{width, tileSize, tileCount, 0u, 1u, 16u << 20u};
+    std::string error;
+    Check(resources.ConfigureAtIdle(backend, request, error), error);
+    Check(resources.ConfigureMeasurementAtIdle(backend, width, tileSize, 1u << 20u, error), error);
+    Raster raster(backend);
+    raster.Initialize(resources, 0u);
+    Readback feedback(device);
+    Check(feedback.value.CreatVulkanBuffer(device, bytes, VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && feedback.value.PersistentMap(),
+        "Packed admission readback allocation failed");
+    const std::vector<RasterSurface> surfaces{{.42f, 1u, {1.f, .2f, .1f, .5f}}};
+    for (const std::uint32_t first : {31u, 32u})
+    {
+        Command command(backend);
+        Check(command.value.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+            resources.RecordMeasurementBegin(0u, first, 1u, command.value), "Packed admission measurement begin failed");
+        for (const auto tile : {first, first + 1u, tileCount - 1u})
+        {
+            raster.captureScissor = {{static_cast<std::int32_t>(tile * tileSize), 0},
+                {tile == tileCount - 1u ? tailWidth : tileSize, tileSize}};
+            raster.Draw(command.value, *resources.GetMeasurementParameters(), surfaces);
+        }
+        Check(resources.RecordClear(0u, command.value), "Packed admission capture clear failed");
+        auto window = resources.GetMeasuredWindowParameters({0u, 0u, width, tileSize}, 65535u, 65535u, true, true);
+        Check(window.has_value(), "Packed admission window missing");
+        // With the alpha mask, 360 records fit a full tile plus the tail. Two full tiles need over 400.
+        window->packedRecordCapacity = 360u;
+        window->operation = VANS_TRANSPARENCY_WINDOW_BUDGET_TILES;
+        raster.Dispatch(command.value, raster.prepareMeasuredWindow, &*window, sizeof(*window), tileCount);
+        window->operation = VANS_TRANSPARENCY_WINDOW_CHOOSE_TILES;
+        raster.Dispatch(command.value, raster.prepareMeasuredWindow, &*window, sizeof(*window), 1u);
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        command.value.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, {barrier});
+        const VkBufferCopy copy{window->measurementActivityOffset * wordSize, 0u, bytes};
+        vkCmdCopyBuffer(command.value.GetVKCommandBuffer(), resources.GetMeasurementBuffer()->GetNativeBuffer(),
+            feedback.value.GetNativeBuffer(), 1u, &copy);
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        command.value.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, {barrier});
+        Check(command.value.EndCommandBufferRecord() && VansVKCommandBuffer::SubmitCommands(backend.GetGraphicsQueue(),
+            device, {command.value.GetVKCommandBuffer()}, {}, {}, command.value.m_CommandBufferFinishSubmitFence),
+            "Packed admission submit failed");
+        feedback.value.InvalidateMappedRange(0u, bytes);
+        const auto* activity = static_cast<const std::uint32_t*>(feedback.value.GetMappedPtr());
+        for (std::uint32_t tile = 0; tile < tileCount; ++tile)
+        {
+            Check(((activity[tile] & selected) != 0u) == (tile == first || tile == tileCount - 1u) &&
+                (activity[tile] != 0u) == (tile == first || tile == first + 1u || tile == tileCount - 1u),
+                "Packed admission did not preserve raster order across sparse tile groups");
+        }
+    }
+    std::cout << "TRANSPARENCY_PACKED_ADMISSION_RASTER_ORDER_GPU_PASS tiles=70 frames=2 partialTail=1\n";
+}
+
 void TestRasterCoverageProof(VansVKDevice& backend)
 {
     auto& device=backend.GetLogicDevice();
@@ -2472,6 +2542,7 @@ bool RunTransparencyCaptureGpuContractTests()
         TestIndexedPrimitiveRanges(device);
         TestRasterCoverageProof(device);
         TestSameFrameMeasurement(device);
+        TestPackedAdmissionRasterOrder(device);
         TestParticleMotionVertices(device);
         TestResources(device);
         TestSharedSceneColorSnapshots(device);

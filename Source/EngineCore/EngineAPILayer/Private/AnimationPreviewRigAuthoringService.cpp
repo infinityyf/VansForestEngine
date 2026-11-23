@@ -27,10 +27,12 @@ namespace Vans::EditorAPI
 			AnimationPreviewWriteToken writeToken;
 			VansGraphics::VansAnimationRigAsset workingAsset;
 			std::optional<VansGraphics::VansCompiledAnimationRig> originalCompiledRig;
+			nlohmann::json savedDefinition;
 			std::string rigAssetGuid;
 			std::string rigAssetPath;
 			std::uint64_t revision = 0;
 			bool overrideActive = false;
+			bool dirty = false;
 		};
 
 		bool Matches(
@@ -191,6 +193,8 @@ namespace Vans::EditorAPI
 		state.writeToken = writeToken;
 		state.workingAsset = *rigAsset;
 		state.originalCompiledRig = *compiledRig;
+		if (!VansGraphics::VansAnimationRigStorage::SerializeToJsonObject(*rigAsset, state.savedDefinition, error))
+			return false;
 		state.rigAssetGuid = controller.GetAnimationRigAssetGuid();
 		state.rigAssetPath = authoringPath.lexically_normal().string();
 		m_Impl->sessions.insert_or_assign(writeToken.sessionId, std::move(state));
@@ -215,6 +219,7 @@ namespace Vans::EditorAPI
 		}
 		const RigSessionState& state = found->second;
 		snapshot.rigRevision = state.revision;
+		snapshot.rigDirty = state.dirty;
 		if (skeleton.bones.empty() || !controller.GetAnimationRig())
 		{
 			snapshot.diagnostic = "Animation preview Rig target is unavailable";
@@ -304,22 +309,34 @@ namespace Vans::EditorAPI
 		if (found == m_Impl->sessions.end() || !Matches(context.writeToken, found->second)
 			|| found->second.revision != expectedRevision)
 		{ result.message = "Animation Rig context or revision expired"; return result; }
+		auto& state = found->second;
 		VansGraphics::VansAnimationRigAsset candidate;
+		nlohmann::json requested;
+		bool definitionChanged;
 		try
 		{
-			if (!VansGraphics::VansAnimationRigStorage::DeserializeFromJsonObject(
-				nlohmann::json::parse(canonicalJson),candidate,result.message)) return result;
+			requested = nlohmann::json::parse(canonicalJson);
+			nlohmann::json current;
+			if (!VansGraphics::VansAnimationRigStorage::SerializeToJsonObject(state.workingAsset, current, result.message))
+				return result;
+			definitionChanged = requested != current;
+			if (!VansGraphics::VansAnimationRigStorage::DeserializeFromJsonObject(requested, candidate, result.message))
+				return result;
 		}
 		catch (const std::exception& exception) {result.message=exception.what();return result;}
 		VansGraphics::VansCompiledAnimationRig compiled;
 		if (!VansGraphics::VansAnimationRigCompiler::Compile(candidate,skeleton,compiled,result.message)
 			|| !controller.ReplaceAnimationRig(std::move(compiled),result.message))
 		{result.usingLastGoodRig=true;return result;}
-		found->second.workingAsset=std::move(candidate);
-		found->second.overrideActive=true;
-		result.acceptedRevision=++found->second.revision;
+		state.workingAsset = std::move(candidate);
+		// 场景控制器可能仍使用旧版 Rig。即使工作定义相同，也同步预览并保留停止后的恢复入口。
+		state.overrideActive = true;
+		state.dirty = requested != state.savedDefinition;
+		if (definitionChanged)
+			++state.revision;
+		result.acceptedRevision = state.revision;
 		result.success=true;
-		result.message="Animation Rig working definition applied";
+		result.message = definitionChanged ? "Animation Rig working definition applied" : "Animation Rig definition is unchanged";
 		return result;
 	}
 
@@ -392,6 +409,7 @@ namespace Vans::EditorAPI
 		state.workingAsset = std::move(candidateAsset);
 		state.revision++;
 		state.overrideActive = true;
+		state.dirty = true;
 		result.success = true;
 		result.acceptedRevision = state.revision;
 		result.message = "Animation Rig socket preview updated";
@@ -499,6 +517,7 @@ namespace Vans::EditorAPI
 		state.workingAsset = std::move(candidateAsset);
 		state.revision++;
 		state.overrideActive = true;
+		state.dirty = true;
 		result.success = true;
 		result.acceptedRevision = state.revision;
 		result.message = request.remove
@@ -507,37 +526,42 @@ namespace Vans::EditorAPI
 		return result;
 	}
 
-	AnimationPreviewRigEditResult AnimationPreviewRigAuthoringService::Adopt(
+	AnimationPreviewSavePreparation AnimationPreviewRigAuthoringService::PrepareSave(
 		AnimationPreviewWriteToken writeToken,
-		const AnimationPreviewRigAdoptRequest& request,
-		VansGraphics::VansAnimationController& controller)
+		std::uint64_t expectedRevision,
+		const VansGraphics::VansAnimationController& controller)
 	{
-		AnimationPreviewRigEditResult result;
-		auto found = m_Impl->sessions.find(request.sessionId);
-		if (found == m_Impl->sessions.end() || request.sessionId != writeToken.sessionId
-			|| !Matches(writeToken, found->second))
+		AnimationPreviewSavePreparation result;
+		auto found = m_Impl->sessions.find(writeToken.sessionId);
+		if (found == m_Impl->sessions.end() || !Matches(writeToken, found->second))
 		{
 			result.message = "Animation preview Rig session is unavailable";
 			return result;
 		}
-		result.acceptedRevision = found->second.revision;
-		if (request.expectedRigRevision != found->second.revision)
+		auto& state = found->second;
+		if (expectedRevision != state.revision)
 		{
-			result.message = "Animation Rig adoption revision does not match the preview";
+			result.message = "Animation Rig save revision does not match the preview";
 			return result;
 		}
 		const auto* compiledRig = controller.GetAnimationRig();
-		if (!compiledRig)
+		if (!compiledRig || controller.GetAnimationRigAssetGuid() != state.rigAssetGuid)
 		{
-			result.message = "Animation Rig adoption target is unavailable";
+			result.message = "Animation Rig save target is unavailable";
 			return result;
 		}
-		found->second.originalCompiledRig = *compiledRig;
-		found->second.revision = 0;
-		found->second.overrideActive = false;
-		result.success = true;
-		result.acceptedRevision = 0;
-		result.message = "Animation Rig preview adopted";
+		if (!GetWorkingCanonicalJson(writeToken.sessionId, result.canonicalRigJson, result.message))
+			return result;
+		result.rigAssetPath = state.rigAssetPath;
+		result.rigDirty = state.dirty;
+		result.commit = [&state, baseline = *compiledRig,
+			savedDefinition = nlohmann::json::parse(result.canonicalRigJson)]() mutable
+		{
+			state.originalCompiledRig = std::move(baseline);
+			state.savedDefinition = std::move(savedDefinition);
+			state.overrideActive = false;
+			state.dirty = false;
+		};
 		return result;
 	}
 

@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <utility>
 #include <stdexcept>
 #include <unordered_set>
@@ -15,6 +16,103 @@
 
 namespace Vans
 {
+namespace
+{
+bool HasErrors(const SceneDiagnostics& diagnostics)
+{
+    return std::any_of(diagnostics.begin(), diagnostics.end(), [](const SceneDiagnostic& diagnostic)
+    {
+        return diagnostic.severity == SceneDiagnosticSeverity::Error;
+    });
+}
+
+bool PrefabDependenciesAreCurrent(const VansPrefabSceneIndex* index, const VansPrefabLookup& lookup)
+{
+    if (!index || index->assets.empty())
+        return true;
+    return lookup && std::all_of(index->assets.begin(), index->assets.end(), [&](const auto& entry)
+    {
+        return lookup(entry.first) == entry.second;
+    });
+}
+}
+
+VansSceneRuntimeSnapshot VansSceneRuntimeSnapshot::FromResolved(
+    VansSerializedValue root, std::filesystem::path sourcePath)
+{
+    VansSceneRuntimeSnapshot snapshot;
+    snapshot.m_Root = std::make_shared<const VansSerializedValue>(std::move(root));
+    snapshot.m_SourcePath = std::move(sourcePath);
+    return snapshot;
+}
+
+bool VansValidatedSceneSnapshot::IsCurrentFor(const VansSceneProjectContext& project) const
+{
+    return m_Root && !m_SourcePath.empty() && project.IsCurrent() && m_Repository == &project.repository &&
+        m_ProjectGeneration == project.generation &&
+        (!m_PrefabIndex || PrefabDependenciesAreCurrent(
+            m_PrefabIndex.get(), VansPrefabResolver::FromRepository(project.repository)));
+}
+
+std::optional<VansValidatedSceneSnapshot> VansSceneRuntimeSnapshot::ValidateForProject(
+    const VansSceneProjectContext& project, SceneDiagnostics& diagnostics) const
+{
+    diagnostics.clear();
+    if (Empty() || !project.IsCurrent())
+    {
+        diagnostics.push_back({SceneDiagnosticSeverity::Error, "", "Scene snapshot or project session is unavailable"});
+        return std::nullopt;
+    }
+    const bool sameProject = m_Repository == &project.repository && m_ProjectGeneration == project.generation;
+    if (m_Repository && !sameProject)
+    {
+        diagnostics.push_back({SceneDiagnosticSeverity::Error, "", "Scene snapshot belongs to a different project session"});
+        return std::nullopt;
+    }
+    try
+    {
+        VansValidatedSceneSnapshot result;
+        result.m_SourcePath = m_SourcePath;
+        result.m_Repository = &project.repository;
+        result.m_ProjectGeneration = project.generation;
+        if (sameProject && m_Diagnostics &&
+            (m_PrefabIndex || !m_AuthoringRoot || !VansSceneDocument::NeedsPrefabResolution(*m_AuthoringRoot)) &&
+            (!m_PrefabIndex || PrefabDependenciesAreCurrent(
+                m_PrefabIndex.get(), VansPrefabResolver::FromRepository(project.repository))))
+        {
+            diagnostics = *m_Diagnostics;
+            result.m_Root = m_Root;
+            result.m_PrefabIndex = m_PrefabIndex;
+        }
+        else if (m_AuthoringRoot && VansSceneDocument::NeedsPrefabResolution(*m_AuthoringRoot))
+        {
+            VansSceneDocument current;
+            current.m_Root = m_AuthoringRoot;
+            std::string error;
+            if (!current.SetPrefabLookup(VansPrefabResolver::FromRepository(project.repository), error))
+            {
+                diagnostics.push_back({SceneDiagnosticSeverity::Error, "/prefabInstances", std::move(error)});
+                return std::nullopt;
+            }
+            diagnostics = current.Diagnostics();
+            result.m_Root = current.m_ResolvedRoot;
+            result.m_PrefabIndex = current.m_PrefabIndex;
+        }
+        else
+        {
+            diagnostics = VansSceneSchema::ValidateSceneJson(EncodeSerializedValueJson<SceneJson>(*m_Root));
+            result.m_Root = m_Root;
+        }
+        if (!HasErrors(diagnostics))
+            return result;
+    }
+    catch (const std::exception& error)
+    {
+        diagnostics.push_back({SceneDiagnosticSeverity::Error, "", error.what()});
+    }
+    return std::nullopt;
+}
+
 SceneDocumentSnapshot::SceneDocumentSnapshot() = default;
 
 SceneDocumentSnapshot::SceneDocumentSnapshot(
@@ -68,12 +166,14 @@ VansSerializedValue VansSceneDocument::SerializedRootSnapshot() const
     return m_ResolvedRoot ? *m_ResolvedRoot : *m_Root;
 }
 
-std::unique_ptr<VansSceneDocument> VansSceneDocument::CreateInMemory(VansSerializedValue root, VansPrefabLookup lookup, std::string& error)
+std::unique_ptr<VansSceneDocument> VansSceneDocument::CreateInMemory(VansSerializedValue root,
+    VansPrefabLookup lookup, std::string& error, VansSceneProjectIdentity project)
 {
     auto document = std::make_unique<VansSceneDocument>();
+    document->m_ProjectIdentity = project;
     document->m_Root = std::make_shared<const VansSerializedValue>(std::move(root));
     if (!document->SetPrefabLookup(std::move(lookup), error)) return {};
-    if (!document->IsHealthy()) { error = document->m_Diagnostics.front().message; return {}; }
+    if (!document->IsHealthy()) { error = document->Diagnostics().front().message; return {}; }
     return document;
 }
 
@@ -81,24 +181,38 @@ bool VansSceneDocument::SetPrefabLookup(VansPrefabLookup lookup, std::string& er
 {
     auto previous = m_PrefabLookup;
     m_PrefabLookup = std::move(lookup);
-    if (RefreshPrefabView(error)) return true;
+    if (RebuildResolvedViewFromAuthoring(m_Root, error)) return true;
     m_PrefabLookup = std::move(previous);
     return false;
 }
 
+bool VansSceneDocument::NeedsPrefabResolution(const VansSerializedValue& root)
+{
+    const auto* instances = FindObjectField(root, "prefabInstances");
+    return instances && (instances->kind != VansSerializedValue::Kind::Array || !instances->arrayItems.empty());
+}
+
 bool VansSceneDocument::RefreshPrefabView(std::string& error)
 {
-    return RebuildResolvedViewFromAuthoring(*m_Root, error);
+    if (m_Diagnostics && (m_PrefabIndex || !NeedsPrefabResolution(*m_Root)) &&
+        PrefabDependenciesAreCurrent(m_PrefabIndex.get(), m_PrefabLookup))
+    {
+        error.clear();
+        return true;
+    }
+    return RebuildResolvedViewFromAuthoring(m_Root, error);
+}
+
+const SceneDiagnostics& VansSceneDocument::Diagnostics() const
+{
+    static const SceneDiagnostics empty;
+    return m_Diagnostics ? *m_Diagnostics : empty;
 }
 
 bool VansSceneDocument::IsHealthy() const
 {
-    for (const SceneDiagnostic& diagnostic : m_Diagnostics)
-    {
-        if (diagnostic.severity == SceneDiagnosticSeverity::Error)
-            return false;
-    }
-    return m_Root && m_Root->kind == VansSerializedValue::Kind::Object;
+    return m_Diagnostics && !HasErrors(*m_Diagnostics) &&
+        m_Root && m_Root->kind == VansSerializedValue::Kind::Object;
 }
 
 SceneDocumentSnapshot VansSceneDocument::CreateSnapshot() const
@@ -110,6 +224,19 @@ SceneDocumentSnapshot VansSceneDocument::CreateSnapshot() const
         m_CurrentStateId
     };
     snapshot.authoringRoot = m_Root;
+    return snapshot;
+}
+
+VansSceneRuntimeSnapshot VansSceneDocument::CreateRuntimeSnapshot() const
+{
+    VansSceneRuntimeSnapshot snapshot;
+    snapshot.m_Root = m_ResolvedRoot ? m_ResolvedRoot : m_Root;
+    snapshot.m_AuthoringRoot = m_Root;
+    snapshot.m_SourcePath = m_SourcePath;
+    snapshot.m_Diagnostics = m_Diagnostics;
+    snapshot.m_PrefabIndex = m_PrefabIndex;
+    snapshot.m_Repository = m_ProjectIdentity.repository;
+    snapshot.m_ProjectGeneration = m_ProjectIdentity.generation;
     return snapshot;
 }
 
@@ -193,6 +320,7 @@ std::unique_ptr<VansSceneDocument> VansSceneDocument::ForkForEdit() const
     candidate->m_SourcePath = m_SourcePath;
     candidate->m_LoadedFingerprint = m_LoadedFingerprint;
     candidate->m_Diagnostics = m_Diagnostics;
+    candidate->m_ProjectIdentity = m_ProjectIdentity;
     candidate->m_CurrentStateId = m_CurrentStateId;
     candidate->m_SavedStateId = m_SavedStateId;
     candidate->m_NextStateId = m_NextStateId;
@@ -212,24 +340,22 @@ void VansSceneDocument::AdoptEditedState(VansSceneDocument& candidate) noexcept
 void VansSceneDocument::RestoreAuthoringRoot(VansSerializedValue root, SceneStateId state)
 {
     std::string error;
-    if (!RebuildResolvedViewFromAuthoring(std::move(root), error))
+    if (!RebuildResolvedViewFromAuthoring(std::make_shared<const VansSerializedValue>(std::move(root)), error))
         throw std::runtime_error(error);
     m_CurrentStateId = state;
     if (state >= m_NextStateId) m_NextStateId = state + 1;
 }
 
 bool VansSceneDocument::RebuildResolvedViewFromAuthoring(
-    VansSerializedValue authoringRoot,
+    std::shared_ptr<const VansSerializedValue> authoringRoot,
     std::string& error,
     std::shared_ptr<const VansSerializedValue> propertyView)
 {
     error.clear();
-    auto nextRoot = std::make_shared<const VansSerializedValue>(std::move(authoringRoot));
     std::shared_ptr<const VansSerializedValue> nextResolvedRoot = std::move(propertyView);
     auto nextIndex = m_PrefabIndex;
-    const VansSerializedValue* instances = FindObjectField(*nextRoot, "prefabInstances");
-    if (!nextResolvedRoot && instances &&
-        !(instances->kind == VansSerializedValue::Kind::Array && instances->arrayItems.empty()))
+    SceneDiagnostics diagnostics;
+    if (!nextResolvedRoot && NeedsPrefabResolution(*authoringRoot))
     {
         if (!m_PrefabLookup)
         {
@@ -238,15 +364,17 @@ bool VansSceneDocument::RebuildResolvedViewFromAuthoring(
         }
         VansSerializedValue resolved;
         auto index = std::make_shared<VansPrefabSceneIndex>();
-        if (!VansPrefabResolver::ResolveScene(*nextRoot, m_PrefabLookup, resolved, error, index.get()))
+        if (!VansPrefabResolver::ResolveScene(*authoringRoot, m_PrefabLookup, resolved, error, index.get(), &diagnostics))
             return false;
         nextResolvedRoot = std::make_shared<const VansSerializedValue>(std::move(resolved));
         nextIndex = std::move(index);
     }
+    else
+        diagnostics = VansSceneSchema::ValidateSceneJson(
+            EncodeSerializedValueJson<SceneJson>(nextResolvedRoot ? *nextResolvedRoot : *authoringRoot));
 
-    SceneDiagnostics nextDiagnostics = VansSceneSchema::ValidateSceneJson(
-        EncodeSerializedValueJson<SceneJson>(nextResolvedRoot ? *nextResolvedRoot : *nextRoot));
-    m_Root = std::move(nextRoot);
+    auto nextDiagnostics = std::make_shared<const SceneDiagnostics>(std::move(diagnostics));
+    m_Root = std::move(authoringRoot);
     m_ResolvedRoot = std::move(nextResolvedRoot);
     m_PrefabIndex = m_ResolvedRoot ? std::move(nextIndex) : nullptr;
     m_Diagnostics = std::move(nextDiagnostics);
@@ -336,7 +464,8 @@ void VansSceneDocument::PublishEditedRoot(VansSerializedValue root)
             authoring = std::move(captured);
         }
     }
-    if (!RebuildResolvedViewFromAuthoring(std::move(authoring), error, std::move(propertyView)))
+    if (!RebuildResolvedViewFromAuthoring(std::make_shared<const VansSerializedValue>(std::move(authoring)),
+        error, std::move(propertyView)))
         throw std::runtime_error(error);
 }
 

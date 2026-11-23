@@ -1,4 +1,5 @@
 #include "../VansEditorWidgets.h"
+#include "../VansEditorAssetIconCatalog.h"
 #include "VansInspectorValueControls.h"
 #include "../../AssetCore/Serialization/VansSerializedPathPattern.h"
 #include "../../EngineAPILayer/Public/ParticleDTOs.h"
@@ -7,6 +8,8 @@
 #include "../../EngineAPILayer/Public/IAssetEditorAPI.h"
 #include "../VansSceneObjectReferenceResolver.h"
 #include "imgui.h"
+#include "imgui_internal.h"
+#include "misc/cpp/imgui_stdlib.h"
 
 #include <algorithm>
 #include <array>
@@ -248,6 +251,22 @@ const Vans::EditorAPI::ParticleAuthoringField* ParticleAssetField(
     return nullptr;
 }
 
+void ShowAssetReferencePath(const std::string& path)
+{
+    const auto& viewport = *ImGui::GetWindowViewport();
+    const auto& style = ImGui::GetStyle();
+    const float availableWidth = viewport.Size.x - (style.WindowPadding.x + style.DisplaySafeAreaPadding.x) * 2.0f;
+    const float textWidth = std::max(1.0f, std::min(ImGui::GetFontSize() * 32.0f, availableWidth));
+    ImGui::SetNextWindowViewport(viewport.ID);
+    if (ImGui::BeginTooltip())
+    {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + textWidth);
+        ImGui::TextUnformatted(path.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
 }
 
 bool ParticleAssetScalarLimits(const Vans::EditorAPI::ParticleAuthoringSchemaSnapshot& schema,
@@ -266,6 +285,13 @@ const std::vector<std::string>* ParticleAssetEnumOptions(
 {
     const auto* field = ParticleAssetField(schema, pointer);
     return field && !field->choices.empty() ? &field->choices : nullptr;
+}
+
+bool ParticleAssetIsTextureReference(const Vans::EditorAPI::ParticleAuthoringSchemaSnapshot& schema,
+    const std::string& pointer)
+{
+    const auto* field = ParticleAssetField(schema, pointer);
+    return field && field->textureReference;
 }
 
 bool AudioComponentScalarLimits(const std::string& label, const std::string& componentType,
@@ -329,11 +355,11 @@ bool AudioComponentScalarLimits(const std::string& label, const std::string& com
 }
 
 bool AudioControlAssetScalarLimits(const std::string& label, const std::string& pointer,
-    float& minValue, float& maxValue, float& speed)
+    const std::string& assetType, float& minValue, float& maxValue, float& speed)
 {
     const std::string field = Lower(label);
     const std::string path = Lower(pointer);
-    if (path.find("/rules/") != std::string::npos)
+    if (assetType == "AudioDuckingRules" && path.rfind("/asset/rules/", 0) == 0)
     {
         if (field == "targetgain")
         {
@@ -350,21 +376,21 @@ bool AudioControlAssetScalarLimits(const std::string& label, const std::string& 
             return true;
         }
     }
-    if (path.find("/buses/") != std::string::npos && field == "gain")
+    if (assetType == "AudioBusSnapshot" && path.rfind("/asset/buses/", 0) == 0 && field == "gain")
     {
         minValue = 0.0f;
         maxValue = 4.0f;
         speed = 0.01f;
         return true;
     }
-    if (field == "fadeseconds")
+    if (assetType == "AudioBusSnapshot" && path == "/asset/fadeseconds")
     {
         minValue = 0.0f;
         maxValue = 60.0f;
         speed = 0.01f;
         return true;
     }
-    if (path.find("/parameters/") != std::string::npos)
+    if (assetType == "AudioReverbPreset")
     {
         if (field == "density" || field == "diffusion" || field == "gain" || field == "gainhf")
         {
@@ -387,6 +413,7 @@ bool AudioControlAssetScalarLimits(const std::string& label, const std::string& 
 std::string FriendlyLabel(const std::string& key)
 {
     if (key.empty()) return "Property";
+    if (key == "sceneDirectScale") return u8"场景直射贡献";
     std::string label;
     label.reserve(key.size() + 8);
     for (std::size_t i = 0; i < key.size(); ++i)
@@ -469,7 +496,7 @@ bool IsNormalizedField(const std::string& key)
     const std::string field = Lower(key);
     return field == "metallic" || field == "roughness" || field == "ao" ||
         field == "opacity" || field == "alpha" || field == "alphacoverage" ||
-        field == "transmission" || field == "subsurfaceamount" ||
+        field == "transmission" || field == "subsurfaceamount" || field == "scenedirectscale" ||
         field.find("blend") != std::string::npos;
 }
 
@@ -528,6 +555,210 @@ std::string SerializedValueDisplayString(const Vans::VansSerializedValue& value)
     return {};
 }
 
+}
+
+namespace
+{
+using Value = Vans::VansSerializedValue;
+using Kind = Value::Kind;
+
+constexpr std::array<std::pair<Kind, const char*>, 4> UITokenKinds{{
+    {Kind::String, "Text"}, {Kind::Bool, "Boolean"}, {Kind::Int, "Integer"}, {Kind::Float, "Number"}
+}};
+
+Value DefaultUITokenValue(Kind kind)
+{
+    switch (kind)
+    {
+    case Kind::Bool: return Value::Bool(false);
+    case Kind::Int: return Value::Int(0);
+    case Kind::Float: return Value::Float(0.0);
+    default: return Value::String({});
+    }
+}
+
+bool DrawUIScalarType(Value& value, const char* untypedLabel, bool allowNone = false)
+{
+    const auto type = std::find_if(UITokenKinds.begin(), UITokenKinds.end(),
+        [&](const auto& option) { return option.first == value.kind; });
+    return VansEditorWidgets::CompactPropertyRow("Type", [&]
+    {
+        if (!ImGui::BeginCombo("##type", type == UITokenKinds.end() ? untypedLabel : type->second))
+            return false;
+        bool changed = false;
+        if (allowNone && ImGui::Selectable("None", value.kind == Kind::Null) && value.kind != Kind::Null)
+        {
+            value = Value::Null();
+            changed = true;
+        }
+        for (const auto& [kind, label] : UITokenKinds)
+        {
+            if (ImGui::Selectable(label, value.kind == kind) && value.kind != kind)
+            {
+                value = DefaultUITokenValue(kind);
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+        return changed;
+    });
+}
+
+bool DrawUIResourceValue(Value& value)
+{
+    ImGui::SetNextItemWidth(-1.0f);
+    switch (value.kind)
+    {
+    case Kind::String:
+    {
+        std::string edited = value.stringValue;
+        if (!ImGui::InputTextMultiline("##value", &edited,
+            ImVec2(-1.0f, ImGui::GetFrameHeight() + ImGui::GetTextLineHeight()),
+            ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CtrlEnterForNewLine) ||
+            edited == value.stringValue)
+            return false;
+        value.stringValue = std::move(edited);
+        return true;
+    }
+    case Kind::Bool:
+        return ImGui::Checkbox("##value", &value.boolValue);
+    case Kind::Int:
+        return ImGui::InputScalar("##value", ImGuiDataType_S64, &value.intValue, nullptr, nullptr,
+            "%lld", ImGuiInputTextFlags_EnterReturnsTrue);
+    case Kind::Float:
+        return ImGui::InputDouble("##value", &value.floatValue, 0.0, 0.0, "%.17g",
+            ImGuiInputTextFlags_EnterReturnsTrue);
+    default:
+        ImGui::TextDisabled("Unsupported value type");
+        return false;
+    }
+}
+
+bool DrawUIResourceKeyPopup(Value& entries, UIResourceKeyDraft& draft)
+{
+    if (!ImGui::IsPopupOpen("Entry key"))
+        return false;
+
+    VansEditorWidgets::PrepareCompactPopup(true);
+    if (!ImGui::BeginPopup("Entry key"))
+        return false;
+
+    if (ImGui::IsWindowAppearing())
+        ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(-1.0f);
+    const bool submitted = ImGui::InputTextWithHint("##key", "Key", &draft.key,
+        ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool apply = VansEditorWidgets::PrimaryButton(draft.originalKey ? "Rename" : "Add");
+    const auto original = draft.originalKey
+        ? std::find_if(entries.objectFields.begin(), entries.objectFields.end(), [&](const auto& field)
+            {
+                return field.first == *draft.originalKey;
+            })
+        : entries.objectFields.end();
+    bool changed = false;
+    if (submitted || apply)
+    {
+        if (draft.key.empty())
+            draft.error = "Enter a key.";
+        else if (draft.originalKey && original == entries.objectFields.end())
+            draft.error = "The entry no longer exists.";
+        else if (original != entries.objectFields.end() && draft.key == original->first)
+            ImGui::CloseCurrentPopup();
+        else if (Vans::FindObjectField(entries, draft.key))
+            draft.error = "That key is already in use.";
+        else
+        {
+            if (original == entries.objectFields.end())
+                entries.objectFields.emplace_back(draft.key, Value::String({}));
+            else
+                original->first = draft.key;
+            changed = true;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    if (!changed && original != entries.objectFields.end())
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("Remove"))
+        {
+            entries.objectFields.erase(original);
+            changed = true;
+            ImGui::CloseCurrentPopup();
+        }
+    }
+
+    if (!draft.error.empty())
+        ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "%s", draft.error.c_str());
+    ImGui::EndPopup();
+    return changed;
+}
+}
+
+bool DrawUIComponentDefault(Value& value)
+{
+    VansEditorWidgets::GroupHeader("Default value");
+    bool changed = DrawUIScalarType(value, "None", true);
+    if (value.kind != Kind::Null)
+        changed |= DrawUIResourceValue(value);
+    return changed;
+}
+
+bool DrawUIResourceEntries(const char* section, Value& entries, bool themeTokens,
+    std::string_view query, UIResourceKeyDraft& keyDraft)
+{
+    ImGui::PushID(section);
+    if (!VansEditorWidgets::SectionHeader(section, ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        ImGui::PopID();
+        return false;
+    }
+
+    if (entries.kind != Kind::Object)
+    {
+        ImGui::TextDisabled("Expected key/value entries.");
+        const bool reset = ImGui::Button("Replace with empty group");
+        if (reset)
+            entries = Value::Object({});
+        ImGui::PopID();
+        return reset;
+    }
+
+    std::optional<std::string> editKey;
+    bool changed = false;
+    for (std::size_t i = 0; i < entries.objectFields.size(); ++i)
+    {
+        auto& [key, value] = entries.objectFields[i];
+        if (Lower(key).find(query) == std::string::npos)
+            continue;
+        ImGui::PushID(static_cast<int>(i));
+        if (ImGui::SmallButton("Key..."))
+            editKey = key;
+        ImGui::SameLine();
+        ImGui::TextWrapped("%s", key.c_str());
+
+        if (themeTokens)
+            changed |= DrawUIScalarType(value, "Unsupported");
+        if (themeTokens || value.kind == Kind::String)
+            changed |= DrawUIResourceValue(value);
+        else if (ImGui::Button("Replace with text"))
+        {
+            value = Value::String({});
+            changed = true;
+        }
+
+        ImGui::Separator();
+        ImGui::PopID();
+    }
+
+    const bool add = ImGui::Button(themeTokens ? "Add token" : "Add string");
+    if (editKey || add)
+    {
+        keyDraft = {editKey, editKey.value_or(std::string{}), {}};
+        ImGui::OpenPopup("Entry key");
+    }
+    changed |= DrawUIResourceKeyPopup(entries, keyDraft);
+    ImGui::PopID();
+    return changed;
 }
 
 bool DrawSerializedMaterialParameter(
@@ -667,7 +898,8 @@ bool DrawSerializedAssetReference(
     const std::string& label,
     Vans::VansSerializedValue& reference,
     const std::string& pointer,
-    const Vans::ObjectReferenceSlotDescriptor& objectSlot)
+    const Vans::ObjectReferenceSlotDescriptor& objectSlot,
+    std::string& search)
 {
     if (!api)
         return false;
@@ -700,16 +932,25 @@ bool DrawSerializedAssetReference(
 
     const Vans::EditorObjectHandle currentHandle =
         Vans::ReadObjectReferenceSlotHandle(reference, objectSlot);
-    const std::string guidText = currentHandle.guid;
+    const std::string& guidText = currentHandle.guid;
 
     std::string preview = "None (" + std::string(AssetTypeName(expectedType)) + ")";
+    std::string previewPath;
     bool missing = false;
     if (!guidText.empty())
     {
 		const Vans::EditorAPI::AssetGuidResolution resolved =
 			api->ResolveAssetGuid(guidText);
         if (resolved.found)
+        {
             preview = resolved.asset.name;
+            previewPath = resolved.asset.relativePath;
+            if (expectedType != Vans::EditorAPI::AssetType::Unknown && resolved.asset.type != expectedType)
+            {
+                preview = "Wrong type: " + preview;
+                missing = true;
+            }
+        }
         else
         {
             preview = "Missing: " + guidText.substr(0, 8);
@@ -720,43 +961,110 @@ bool DrawSerializedAssetReference(
     BeginProperty(label);
     bool changed = false;
     ImGui::PushID(pointer.c_str());
+    const bool disabled = (ImGui::GetCurrentContext()->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+    const auto& viewport = *ImGui::GetWindowViewport();
+    const auto& style = ImGui::GetStyle();
+    const float width = ImGui::CalcItemWidth();
+    const float frameY = ImGui::GetCursorScreenPos().y;
+    const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
+    const float controlsHeight = ImGui::GetFrameHeightWithSpacing() + rowHeight + style.WindowPadding.y * 2.0f;
+    const float roomAbove = frameY - viewport.Pos.y - style.DisplaySafeAreaPadding.y;
+    const float roomBelow = viewport.Pos.y + viewport.Size.y -
+        frameY - ImGui::GetFrameHeight() - style.DisplaySafeAreaPadding.y;
+    const float listHeightBudget = std::clamp(std::max(roomAbove, roomBelow) - controlsHeight,
+        rowHeight, rowHeight * 9.0f);
+    // Keep this combo in the Inspector's native viewport. Its longest result must
+    // not size the popup or cause ImGui to create a second platform window.
+    ImGui::SetNextWindowViewport(viewport.ID);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f),
+        ImVec2(width, controlsHeight + listHeightBudget));
     if (missing)
         ImGui::PushStyleColor(ImGuiCol_Text, VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error));
-    if (ImGui::BeginCombo("##asset", preview.c_str()))
+    const bool open = ImGui::BeginCombo("##asset", preview.c_str());
+    if (open)
     {
-        static char search[128]{};
-        ImGui::SetNextItemWidth(-1.0f);
-        ImGui::InputTextWithHint("##search", "Search assets...", search, sizeof(search));
-        const std::string filter = Lower(search);
-        if (ImGui::Selectable("None", guidText.empty()))
+        if (missing)
+            ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Text));
+        if (ImGui::IsWindowAppearing())
         {
-            changed |= assignReference("", expectedType);
+            search.clear();
+            ImGui::SetKeyboardFocusHere();
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        const bool queryChanged = ImGui::InputTextWithHint("##search", u8"搜索资源…", &search,
+            ImGuiInputTextFlags_EscapeClearsAll);
+        const std::string filter = Lower(search);
+        if (ImGui::Selectable(u8"清除引用###None", guidText.empty(), ImGuiSelectableFlags_NoAutoClosePopups))
+        {
+            changed = !guidText.empty() && assignReference("", expectedType);
+            ImGui::CloseCurrentPopup();
         }
         Vans::EditorAPI::AssetTypeFilter assetFilter;
         assetFilter.type = expectedType;
         assetFilter.includeUnknown = expectedType == Vans::EditorAPI::AssetType::Unknown;
-		const Vans::EditorAPI::IAssetEditorAPI& assetAPI = *api;
-		for (const Vans::EditorAPI::AssetEntry& asset : assetAPI.QueryAssets(assetFilter))
+        const auto assets = api->QueryAssets(assetFilter);
+        std::vector<const Vans::EditorAPI::AssetEntry*> matches;
+        matches.reserve(assets.size());
+        for (const auto& asset : assets)
         {
-            if (!filter.empty() && Lower(asset.name).find(filter) == std::string::npos)
-                continue;
-            const std::string candidateGuid = asset.guid;
-            if (candidateGuid.empty())
-                continue;
-            const std::string itemLabel = asset.name + "##" + candidateGuid;
-            const bool selected = candidateGuid == guidText;
-            if (ImGui::Selectable(itemLabel.c_str(), selected))
-            {
-                changed |= assignReference(candidateGuid, asset.type);
-            }
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("%s", asset.relativePath.c_str());
+            if (!asset.guid.empty() && (filter.empty() || Lower(asset.name).find(filter) != std::string::npos ||
+                Lower(asset.relativePath).find(filter) != std::string::npos))
+                matches.push_back(&asset);
         }
+        if (matches.empty())
+            ImGui::TextDisabled(u8"没有匹配的资源");
+        else
+        {
+            const float listHeight = std::min(listHeightBudget, rowHeight * static_cast<float>(matches.size()));
+            if (ImGui::BeginChild("##matches", ImVec2(0.0f, listHeight), ImGuiChildFlags_None,
+                ImGuiWindowFlags_NoSavedSettings))
+            {
+                if (queryChanged || ImGui::IsWindowAppearing())
+                    ImGui::SetScrollY(0.0f);
+                ImGuiListClipper clipper;
+                clipper.Begin(static_cast<int>(matches.size()), rowHeight);
+                while (clipper.Step())
+                {
+                    for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
+                    {
+                        const auto& asset = *matches[static_cast<std::size_t>(index)];
+                        ImGui::PushID(asset.guid.c_str());
+                        const ImVec2 origin = ImGui::GetCursorScreenPos();
+                        const bool selected = asset.guid == guidText;
+                        if (ImGui::Selectable("##assetChoice", selected, ImGuiSelectableFlags_NoAutoClosePopups,
+                            ImVec2(0.0f, ImGui::GetTextLineHeight())))
+                        {
+                            changed = !selected && assignReference(asset.guid, asset.type);
+                            ImGui::CloseCurrentPopup();
+                        }
+                        if (ImGui::IsItemVisible())
+                        {
+                            const float iconSize = ImGui::GetTextLineHeight();
+                            VansEditorAssetIconCatalog::Draw(asset.type, origin, iconSize);
+                            const ImVec2 textStart(origin.x + iconSize + style.ItemInnerSpacing.x, origin.y);
+                            const ImVec2 textEnd(ImGui::GetItemRectMax().x - style.ItemInnerSpacing.x,
+                                origin.y + iconSize);
+                            if (textEnd.x > textStart.x)
+                                ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), textStart, textEnd,
+                                    textEnd.x, textEnd.x, asset.name.data(), asset.name.data() + asset.name.size(), nullptr);
+                        }
+                        if (ImGui::IsItemHovered())
+                            ShowAssetReferencePath(asset.relativePath.empty() ? asset.name : asset.relativePath);
+                        ImGui::PopID();
+                    }
+                }
+            }
+            ImGui::EndChild();
+        }
+        if (missing)
+            ImGui::PopStyleColor();
         ImGui::EndCombo();
     }
     if (missing)
         ImGui::PopStyleColor();
-    if (ImGui::BeginDragDropTarget())
+    if (!open && !previewPath.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ShowAssetReferencePath(previewPath);
+    if (!open && !disabled && ImGui::BeginDragDropTarget())
     {
         if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(Vans::VansObjectReferenceDragPayloadType))
         {
@@ -773,20 +1081,68 @@ bool DrawSerializedAssetReference(
     return changed;
 }
 
+bool DrawUIAssetReferences(const Vans::EditorAPI::IAssetEditorAPI* api,
+    const std::string& label, Value& references, const std::string& pointer,
+    Vans::EditorAPI::AssetType expectedType, std::string& search)
+{
+    ImGui::PushID(pointer.c_str());
+    bool changed = false;
+    if (VansEditorWidgets::SectionHeader(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        if (references.kind != Kind::Array)
+        {
+            ImGui::TextDisabled("Expected a list of asset references.");
+            if (ImGui::Button("Replace with empty list"))
+            {
+                references = Value::Array({});
+                changed = true;
+            }
+        }
+        else
+        {
+            const Vans::ObjectReferenceSlotDescriptor slot{
+                Vans::EditorObjectDomain::ProjectAsset, expectedType, {},
+                Vans::ObjectReferenceStoragePolicy::GuidObject
+            };
+            for (std::size_t i = 0; i < references.arrayItems.size(); ++i)
+            {
+                auto& item = references.arrayItems[i];
+                if (!DrawSerializedAssetReference(api, "Asset " + std::to_string(i + 1), item,
+                    pointer + "/" + std::to_string(i), slot, search))
+                    continue;
+                if (Vans::ReadSerializedStringField(item, "guid").empty())
+                    references.arrayItems.erase(references.arrayItems.begin() + i);
+                changed = true;
+                break;
+            }
+            auto candidate = Value::Object({});
+            if (!changed && DrawSerializedAssetReference(api, "Add reference", candidate,
+                pointer + "/" + std::to_string(references.arrayItems.size()), slot, search))
+            {
+                references.arrayItems.push_back(std::move(candidate));
+                changed = true;
+            }
+        }
+    }
+    ImGui::PopID();
+    return changed;
+}
+
 bool DrawSerializedEditorObjectReference(
     const Vans::VansSceneDocument* document,
     std::optional<Vans::ObjectReferenceAssignment>& pendingAssignment,
     const std::string& label,
     Vans::VansSerializedValue& reference,
     const std::string& pointer,
-    const Vans::ObjectReferenceSlotDescriptor* declaredSlot)
+    const Vans::ObjectReferenceSlotDescriptor* declaredSlot, bool readOnly)
 {
     bool changed = false;
+    auto displayReference = reference;
     if (declaredSlot &&
         (declaredSlot->expectedDomain == Vans::EditorObjectDomain::SceneEntity ||
             declaredSlot->expectedDomain == Vans::EditorObjectDomain::SceneComponent))
     {
-        changed |= Vans::NormalizeObjectReferenceSlotValue(reference, *declaredSlot);
+        Vans::NormalizeObjectReferenceSlotValue(displayReference, *declaredSlot);
     }
     else if (reference.kind != Vans::VansSerializedValue::Kind::Object)
     {
@@ -800,7 +1156,7 @@ bool DrawSerializedEditorObjectReference(
         slot.storagePolicy = Vans::ObjectReferenceStoragePolicy::EditorObjectReference;
 
     const Vans::EditorObjectHandle storedHandle =
-        Vans::ReadObjectReferenceSlotHandle(reference, slot);
+        Vans::ReadObjectReferenceSlotHandle(displayReference, slot);
     const Vans::EditorObjectDomain expectedDomain =
         declaredSlot && declaredSlot->expectedDomain != Vans::EditorObjectDomain::Unknown
             ? declaredSlot->expectedDomain
@@ -875,6 +1231,11 @@ bool DrawSerializedEditorObjectReference(
     }
 
     BeginProperty(label);
+    if (readOnly)
+    {
+        ImGui::TextDisabled("%s", preview.c_str());
+        return false;
+    }
     ImGui::PushID(pointer.c_str());
     const ImGuiStyle& style = ImGui::GetStyle();
     const float clearWidth = ImGui::CalcTextSize("Clear").x + style.FramePadding.x * 2.0f;

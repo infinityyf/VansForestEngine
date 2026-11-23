@@ -1,6 +1,4 @@
 #include "VansSceneProjectResourceBuilder.h"
-#include "../VansGBufferLayout.h"
-
 #include "../VansGraphicsDevice.h"
 #include "../VansShaderManager.h"
 #include "../TextureStreaming/VansTextureStreaming.h"
@@ -118,95 +116,6 @@ std::filesystem::path ResolvePathUnderPrefix(const std::string& pathPrefix, cons
     return std::filesystem::path(pathPrefix) / fsPath;
 }
 
-VkShaderStageFlagBits ParseShaderStageName(const std::string& stageName)
-{
-    static const std::unordered_map<std::string, VkShaderStageFlagBits> stages = {
-        { "vertex", VK_SHADER_STAGE_VERTEX_BIT },
-        { "vert", VK_SHADER_STAGE_VERTEX_BIT },
-        { "fragment", VK_SHADER_STAGE_FRAGMENT_BIT },
-        { "frag", VK_SHADER_STAGE_FRAGMENT_BIT },
-        { "compute", VK_SHADER_STAGE_COMPUTE_BIT },
-        { "comp", VK_SHADER_STAGE_COMPUTE_BIT },
-        { "geometry", VK_SHADER_STAGE_GEOMETRY_BIT },
-        { "geom", VK_SHADER_STAGE_GEOMETRY_BIT },
-        { "tessControl", VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT },
-        { "tesc", VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT },
-        { "tessEval", VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT },
-        { "tese", VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT },
-        { "rayGen", VK_SHADER_STAGE_RAYGEN_BIT_KHR },
-        { "rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR },
-        { "miss", VK_SHADER_STAGE_MISS_BIT_KHR },
-        { "rmiss", VK_SHADER_STAGE_MISS_BIT_KHR },
-        { "closestHit", VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR },
-        { "rchit", VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR },
-        { "anyHit", VK_SHADER_STAGE_ANY_HIT_BIT_KHR },
-        { "rahit", VK_SHADER_STAGE_ANY_HIT_BIT_KHR },
-        { "intersection", VK_SHADER_STAGE_INTERSECTION_BIT_KHR },
-        { "rint", VK_SHADER_STAGE_INTERSECTION_BIT_KHR },
-    };
-    auto it = stages.find(stageName);
-    return it != stages.end() ? it->second : static_cast<VkShaderStageFlagBits>(0);
-}
-
-VkCompareOp ParseCompareOp(const std::string& value, VkCompareOp fallback)
-{
-    static const std::unordered_map<std::string, VkCompareOp> ops = {
-        { "never", VK_COMPARE_OP_NEVER },
-        { "less", VK_COMPARE_OP_LESS },
-        { "equal", VK_COMPARE_OP_EQUAL },
-        { "lessOrEqual", VK_COMPARE_OP_LESS_OR_EQUAL },
-        { "greater", VK_COMPARE_OP_GREATER },
-        { "notEqual", VK_COMPARE_OP_NOT_EQUAL },
-        { "greaterOrEqual", VK_COMPARE_OP_GREATER_OR_EQUAL },
-        { "always", VK_COMPARE_OP_ALWAYS },
-    };
-    auto it = ops.find(value);
-    return it != ops.end() ? it->second : fallback;
-}
-
-VkCullModeFlags ParseCullMode(const std::string& value, VkCullModeFlags fallback)
-{
-    if (value == "none") return VK_CULL_MODE_NONE;
-    if (value == "front") return VK_CULL_MODE_FRONT_BIT;
-    if (value == "back") return VK_CULL_MODE_BACK_BIT;
-    if (value == "frontAndBack") return VK_CULL_MODE_FRONT_AND_BACK;
-    return fallback;
-}
-
-VkPolygonMode ParsePolygonMode(const std::string& value, VkPolygonMode fallback)
-{
-    if (value == "fill") return VK_POLYGON_MODE_FILL;
-    if (value == "line" || value == "wireframe") return VK_POLYGON_MODE_LINE;
-    if (value == "point") return VK_POLYGON_MODE_POINT;
-    return fallback;
-}
-
-VkFrontFace ParseFrontFace(const std::string& value, VkFrontFace fallback)
-{
-    if (value == "clockwise" || value == "cw") return VK_FRONT_FACE_CLOCKWISE;
-    if (value == "counterClockwise" || value == "ccw") return VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    return fallback;
-}
-
-VkPrimitiveTopology ParsePrimitiveTopology(const std::string& value, VkPrimitiveTopology fallback)
-{
-    static const std::unordered_map<std::string, VkPrimitiveTopology> topologies = {
-        { "pointList", VK_PRIMITIVE_TOPOLOGY_POINT_LIST },
-        { "lineList", VK_PRIMITIVE_TOPOLOGY_LINE_LIST },
-        { "lineStrip", VK_PRIMITIVE_TOPOLOGY_LINE_STRIP },
-        { "triangleList", VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
-        { "triangleStrip", VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP },
-        { "triangleFan", VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN },
-        { "lineListWithAdjacency", VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY },
-        { "lineStripWithAdjacency", VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY },
-        { "triangleListWithAdjacency", VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY },
-        { "triangleStripWithAdjacency", VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY },
-        { "patchList", VK_PRIMITIVE_TOPOLOGY_PATCH_LIST },
-    };
-    auto it = topologies.find(value);
-    return it != topologies.end() ? it->second : fallback;
-}
-
 }
 
 }
@@ -299,95 +208,6 @@ bool VansSceneProjectResourceBuilder::LoadShadersFromRegistry(VansScene& scene,
 
     // Populate VansScene shader assets for backward compatibility with
     // scene shader lookups used by material-pass binding.
-    scene.SyncShaderAssetsFromShaderManager();
-	return true;
-}
-
-bool VansSceneProjectResourceBuilder::RegisterShaders(VansScene& scene,
-    const std::vector<Vans::VansSceneShaderResourceRequest>& shaders,
-    const Vans::VansSceneResourceLoadContext& loadContext,
-    VkDevice& device,
-    bool loadRegisteredShaders)
-{
-    auto& manager = VansGraphics::VansShaderManager::Get();
-	bool valid = true;
-	std::vector<VansShaderEntry> resolvedEntries;
-	resolvedEntries.reserve(shaders.size());
-
-    for (const Vans::VansSceneShaderResourceRequest& shaderRequest : shaders)
-    {
-        VansShaderEntry entry{};
-        entry.name = shaderRequest.name;
-        entry.assetGuid = shaderRequest.assetGuid;
-        if (entry.name.empty())
-        {
-			VANS_LOG_ERROR("[VansScene] Shader asset is missing its required name");
-			valid = false;
-            continue;
-        }
-
-		const Vans::VansResolvedSceneResourcePath resolved = loadContext.ResolveShader(shaderRequest);
-		if (!resolved.valid)
-		{
-			VANS_LOG_ERROR("[VansScene] Shader asset '" << entry.name
-				<< "' cannot be resolved from asset index: " << resolved.error);
-			valid = false;
-			continue;
-		}
-
-		entry.relativePath = resolved.sourcePath.string();
-		entry.artifactRoot = shaderRequest.artifactRoot;
-        entry.kind = shaderRequest.kind == "compute"
-            ? VansManagedShaderKind::Compute
-            : (shaderRequest.kind == "rayTracing" || shaderRequest.kind == "raytracing"
-                ? VansManagedShaderKind::RayTracing
-                : VansManagedShaderKind::Graphics);
-        entry.pushConstantSize = std::max(shaderRequest.pushConstantSize, 0);
-        if (entry.kind == VansManagedShaderKind::Graphics && shaderRequest.pushConstantSize < 0)
-            entry.pushConstantSize = 0;
-        entry.depthTest = shaderRequest.depthTest ? VK_TRUE : VK_FALSE;
-        entry.depthWrite = shaderRequest.depthWrite ? VK_TRUE : VK_FALSE;
-        entry.depthCompareOp = ParseCompareOp(shaderRequest.depthCompare, VK_COMPARE_OP_LESS_OR_EQUAL);
-        entry.cullMode = ParseCullMode(shaderRequest.cull, VK_CULL_MODE_BACK_BIT);
-        entry.enableAlphaBlend = shaderRequest.alphaBlend;
-        entry.enableDecalBlend = shaderRequest.decalBlend;
-        entry.enableAdditiveBlend = shaderRequest.additiveBlend;
-        entry.additiveBlendAttachmentMask = shaderRequest.additiveBlendAttachmentMask;
-        entry.enablePremultipliedAlphaBlend = shaderRequest.premultipliedAlphaBlend;
-        entry.colorAttachmentCount = shaderRequest.colorAttachmentCount;
-        entry.colorAttachmentBlends = shaderRequest.colorAttachmentBlends;
-        if (entry.colorAttachmentCount < 0 && shaderRequest.renderPath == "deferredSurface")
-            entry.colorAttachmentCount = VansGBufferColorAttachmentCount;
-        entry.polygonMode = ParsePolygonMode(shaderRequest.polygonMode, VK_POLYGON_MODE_FILL);
-        entry.frontFace = ParseFrontFace(shaderRequest.frontFace, VK_FRONT_FACE_COUNTER_CLOCKWISE);
-        entry.primitiveTopology = ParsePrimitiveTopology(shaderRequest.primitiveTopology, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        entry.patchControlPoints = std::max(shaderRequest.patchControlPoints, 1u);
-        entry.materialPasses = shaderRequest.materialPasses;
-
-        for (const auto& [stageName, stageFile] : shaderRequest.stages)
-        {
-            VkShaderStageFlagBits stage = ParseShaderStageName(stageName);
-            if (stage == 0)
-            {
-				VANS_LOG_ERROR("[VansScene] Shader '" << entry.name
-                    << "' has unknown stage '" << stageName << "'");
-				valid = false;
-                continue;
-            }
-            entry.explicitStageFiles[stage] = stageFile;
-        }
-
-		resolvedEntries.push_back(std::move(entry));
-    }
-	if (!valid)
-		return false;
-
-	for (VansShaderEntry& entry : resolvedEntries)
-		manager.RegisterShader(std::move(entry));
-
-	const bool loaded = !loadRegisteredShaders || manager.LoadAll("", {}, device);
-	if (!loaded)
-		return false;
     scene.SyncShaderAssetsFromShaderManager();
 	return true;
 }
@@ -875,9 +695,9 @@ VansSceneTextureUsageCollector::VansSceneTextureUsageCollector(const VansScene& 
 }
 
 void VansSceneTextureUsageCollector::Observe(const VansRenderNode& node,const VansMesh* mesh,
-    const VansRenderMainCameraCullInput& visibility) const
+    VansMainCameraCullClass cullClass, const VansRenderBounds& bounds) const
 {
-    if (!m_Frustum || visibility.cullClass != VansMainCameraCullClass::Opaque ||
+    if (!m_Frustum || cullClass != VansMainCameraCullClass::Opaque ||
         !node.m_Material || node.m_Material->m_MaterialType != VAN_PBR)
         return;
     const auto& material = *static_cast<const VansPBRMaterial*>(node.m_Material);
@@ -889,7 +709,7 @@ void VansSceneTextureUsageCollector::Observe(const VansRenderNode& node,const Va
             handles[count++] = handle;
     if (count == 0)
         return;
-    const auto dimension = EstimateTextureStreamDimension(visibility.bounds, m_View, *m_Frustum,
+    const auto dimension = EstimateTextureStreamDimension(bounds, m_View, *m_Frustum,
         mesh ? mesh->GetPrimaryUvSpan() : 1.0f);
     if (dimension != 0)
         for (std::size_t i = 0; i < count; ++i)
@@ -947,9 +767,9 @@ bool MakeFixedTextureRequest(const Vans::VansAssetRecord& record, const Vans::Va
     return Vans::VansSceneAssetDependencyBuilder::ApplyTextureImportSettings(request, *meta, error);
 }
 
-std::optional<Vans::VansAssetRecord> FindIndexedImportedTexture(const std::string& path, bool srgb)
+std::optional<Vans::VansAssetRecord> FindIndexedImportedTexture(
+    const Vans::VansProjectManager& project, const std::string& path, bool srgb)
 {
-    const auto& project = Vans::VansProjectManager::Get();
     const auto* database = project.GetAssetDatabase();
     if (!database)
         return std::nullopt;
@@ -966,7 +786,7 @@ std::optional<Vans::VansAssetRecord> FindIndexedImportedTexture(const std::strin
 }
 
 bool VansSceneProjectResourceBuilder::IncludeImportedModelTextures(VansScene& scene,
-    const Vans::VansSerializedValue& document, std::vector<Vans::VansSceneTextureResourceRequest>& textures,
+    const Vans::VansProjectManager& project, const Vans::VansSerializedValue& document, std::vector<Vans::VansSceneTextureResourceRequest>& textures,
     std::string& error)
 {
     const auto renderers = Vans::VansSceneRuntimeProjection::ProjectModelRenderers(document);
@@ -977,10 +797,10 @@ bool VansSceneProjectResourceBuilder::IncludeImportedModelTextures(VansScene& sc
     textureIndices.reserve(textures.size() + paths.size());
     for (std::size_t i = 0; i < textures.size(); ++i)
         textureIndices.emplace(textures[i].assetGuid, i);
-    const auto& repository = Vans::VansProjectManager::Get().GetAssetObjectRepository();
+    const auto& repository = project.GetAssetObjectRepository();
     for (const auto& [path, srgb] : paths)
     {
-        const auto record = FindIndexedImportedTexture(path, srgb);
+        const auto record = FindIndexedImportedTexture(project, path, srgb);
         if (!record)
             continue;
         const auto [found, added] = textureIndices.emplace(record->guid.ToString(), textures.size());
@@ -1000,7 +820,7 @@ bool VansSceneProjectResourceBuilder::IncludeImportedModelTextures(VansScene& sc
 bool VansSceneProjectResourceBuilder::ResolveImportedTextureForBinding(VansScene& scene,
     const std::string& path, bool srgb, VansTexture*& texture, std::string& error)
 {
-    if (const auto record = FindIndexedImportedTexture(path, srgb))
+    if (const auto record = FindIndexedImportedTexture(Vans::VansProjectManager::Get(), path, srgb))
     {
         const auto guid = record->guid.ToString();
         const auto access = scene.IsSceneReady() ? FixedTextureAccess::Prepared : FixedTextureAccess::AllowColdLoad;

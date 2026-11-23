@@ -800,8 +800,8 @@ void Fixture::TestResourceOwner()
                 memory.receiver.bufferCapacityBytes > 0 && memory.receiver.imageAllocationBytes == 0,
                 "receiver memory snapshot differs from actual allocations");
             const uint64_t pixels = uint64_t(extent.x) * extent.y;
-            Check(receiver.current.GetBufferSize() == 16 + pixels * sizeof(Record) &&
-                receiver.history.GetBufferSize() == receiver.current.GetBufferSize() &&
+            Check(receiver.WriteBuffer().GetBufferSize() == 16 + pixels * sizeof(Record) &&
+                receiver.PublishedBuffer().GetBufferSize() == receiver.WriteBuffer().GetBufferSize() &&
                 receiver.bias.GetBufferSize() == 16 + pixels * 32 &&
                 receiver.anchors.GetBufferSize() == pixels * 4 &&
                 receiver.work.GetBufferSize() == VansGIReceiverVisibility::WorkBytes,
@@ -823,7 +823,7 @@ void Fixture::TestResourceOwner()
             Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             uint64_t offset = 0;
-            for (auto* buffer : {&receiver.current, &receiver.history, &receiver.bias})
+            for (const auto* buffer : std::array<const VansVKBuffer*, 3>{&receiver.WriteBuffer(), &receiver.PublishedBuffer(), &receiver.bias})
             {
                 Command().CopyBuffer(buffer->GetNativeBuffer(), readback->GetNativeBuffer(), 0, offset, 16);
                 Command().CopyBuffer(buffer->GetNativeBuffer(), readback->GetNativeBuffer(), buffer->GetBufferSize()-16, offset+16, 16);
@@ -834,6 +834,17 @@ void Fixture::TestResourceOwner()
             End();
             const auto* values = static_cast<const uint32_t*>(readback->GetMappedPtr());
             for (uint32_t i = 0; i < 24; ++i) Check(values[i] == 0, "receiver history was not cleared");
+
+            const auto initialWrite = receiver.WriteBuffer().GetNativeBuffer();
+            const auto initialHistory = receiver.PublishedBuffer().GetNativeBuffer();
+            receiver.state.ResolveRecordedFrame(true);
+            Check(receiver.PublishedBuffer().GetNativeBuffer() == initialWrite &&
+                receiver.WriteBuffer().GetNativeBuffer() == initialHistory,
+                "successful receiver publication did not rotate the existing buffers");
+            receiver.state.ResolveRecordedFrame(false);
+            Check(receiver.state.frame == 0 && receiver.WriteBuffer().GetNativeBuffer() == initialHistory &&
+                receiver.PublishedBuffer().GetNativeBuffer() == initialWrite,
+                "failed receiver recording published the write buffer");
             readback->DestroyVulkanBuffer(device->GetLogicDevice());
             receiver.state.frame = 37;
             receiver.Destroy(device->GetLogicDevice());

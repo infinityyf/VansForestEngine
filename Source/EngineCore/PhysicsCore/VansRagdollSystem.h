@@ -106,9 +106,8 @@ namespace VansEngine
 		const RagdollInstance* FindInstanceLocked(const Vans::VansRagdollKey& key) const;
 
 		// ── 创建辅助 ─────────────────────────────────────────────────
-		static glm::mat4 MakeTRS(const glm::vec3& pos,
-		                         const glm::vec3& rotDeg,
-		                         const glm::vec3& scale);
+		static glm::mat4 MakeLocalFrame(const glm::vec3& pos, const glm::vec3& rotDeg);
+		static glm::mat4 MakeBoneFrame(const Vans::VansRagdollPoseView& pose, int boneIndex);
 		static int FindNearestParentEntry(
 			const RagdollInstance& inst, int childBoneIndex);
 		static void BlendModelTransforms(const std::vector<glm::mat4>& a,

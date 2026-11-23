@@ -270,7 +270,6 @@ VansSceneVehicleTireGroupConfig DecodeTireGroup(const VansSerializedValue& tireN
 		config.pivot = ReadOptionalFloat3Field(tireNode, "pivot");
 		config.visualPivot = ReadOptionalFloat3Field(tireNode, "visualPivot");
 		config.wheelCenter = ReadOptionalFloat3Field(tireNode, "wheelCenter");
-		config.suspensionPivot = ReadOptionalFloat3Field(tireNode, "suspensionPivot");
 	}
 	return config;
 }
@@ -403,52 +402,16 @@ const VansSerializedValue* FindAuthoringComponent(const VansSerializedValue& ent
 }
 }
 
-VansSceneVehicleObjectConfigs VansSceneVehicleComponentReader::ReadObjects(
-	const VansSerializedValue& objectsArray)
-{
-	VansSceneVehicleObjectConfigs configs;
-	if (objectsArray.kind != VansSerializedValue::Kind::Array)
-		return configs;
-
-	configs.reserve(objectsArray.arrayItems.size());
-	for (const VansSerializedValue& objectNode : objectsArray.arrayItems)
-		configs.push_back(ReadObject(objectNode));
-	return configs;
-}
-
-VansSceneVehicleObjectConfig VansSceneVehicleComponentReader::ReadObject(
-	const VansSerializedValue& objectNode)
-{
-	VansSceneVehicleObjectConfig config;
-	if (objectNode.kind != VansSerializedValue::Kind::Object)
-		return config;
-
-	if (const VansSerializedValue* components = ReadObjectField(objectNode, "components"))
-		config = ReadComponents(*components);
-	return config;
-}
-
-VansSceneVehicleObjectConfig VansSceneVehicleComponentReader::ReadComponents(
-	const VansSerializedValue& components)
-{
-	VansSceneVehicleObjectConfig config;
-	if (const VansSerializedValue* vehicle = ReadObjectField(components, "vehicle"))
-		config.vehicle = ReadVehicle(*vehicle);
-	return config;
-}
-
-VansSceneVehicleObjectConfig VansSceneVehicleComponentReader::ReadAuthoringComponents(
+std::optional<VansSceneVehicleComponentConfig> VansSceneVehicleComponentReader::ReadAuthoringComponent(
 	const VansSerializedValue& entity)
 {
-	VansSceneVehicleObjectConfig config;
 	const VansSerializedValue* vehicleComponent = FindAuthoringComponent(entity, "Vehicle");
 	if (!vehicleComponent)
-		return config;
+		return std::nullopt;
 
-	if (const VansSerializedValue* data = ReadObjectField(*vehicleComponent, "data"))
-		config.vehicle = ReadVehicle(*data);
-	else
-		config.vehicle = VansSceneVehicleComponentConfig{};
+	const auto* data = ReadObjectField(*vehicleComponent, "data");
+	auto config = data ? ReadVehicle(*data) : VansSceneVehicleComponentConfig{};
+	config.enabled = ReadSerializedBoolField(*vehicleComponent, "enabled", true);
 	return config;
 }
 

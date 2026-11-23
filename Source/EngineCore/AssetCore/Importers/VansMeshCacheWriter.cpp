@@ -1,0 +1,284 @@
+#include "VansMeshCacheWriter.h"
+
+#include "VansMeshCacheFormat.h"
+#include "VansMultiMeshSource.h"
+#include "VansStaticMeshSource.h"
+#include "../../IOCore/VansReadFile.h"
+#include "../../Util/VansLog.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <limits>
+#include <system_error>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace
+{
+using namespace Vans::MeshCacheFormat;
+
+template<typename T>
+bool WritePod(std::ostream& out, const T& value)
+{
+	static_assert(std::is_trivially_copyable_v<T>);
+	out.write(reinterpret_cast<const char*>(&value), sizeof(T));
+	return out.good();
+}
+
+bool WriteString(std::ostream& out, const std::string& value)
+{
+	const uint32_t size = static_cast<uint32_t>(std::min<size_t>(value.size(), UINT32_MAX));
+	if (!WritePod(out, size))
+		return false;
+	if (size > 0)
+		out.write(value.data(), size);
+	return out.good();
+}
+
+template<typename T>
+bool WriteVector(std::ostream& out, const std::vector<T>& values)
+{
+	static_assert(std::is_trivially_copyable_v<T>);
+	const uint64_t count = static_cast<uint64_t>(values.size());
+	if (!WritePod(out, count))
+		return false;
+	if (!values.empty())
+		out.write(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(T));
+	return out.good();
+}
+
+bool WriteMaterialInfo(std::ostream& out, const VansGraphics::FBXSubmeshMaterialInfo& info)
+{
+	return WriteString(out, info.materialName)
+		&& WriteString(out, info.diffuseTexPath)
+		&& WriteString(out, info.normalTexPath)
+		&& WriteString(out, info.metallicTexPath)
+		&& WriteString(out, info.roughnessTexPath)
+		&& WriteString(out, info.aoTexPath)
+		&& WriteString(out, info.opacityTexPath)
+		&& WritePod(out, info.diffuseColor)
+		&& WritePod(out, info.specularColor)
+		&& WritePod(out, info.emissiveColor)
+		&& WritePod(out, info.opacity)
+		&& WritePod(out, info.metallic)
+		&& WritePod(out, info.roughness)
+		&& WritePod(out, info.specularFactor)
+		&& WritePod(out, info.shininess)
+		&& WritePod(out, info.reflectionFactor);
+}
+
+
+bool Report(std::string& error, std::string message)
+{
+    error = std::move(message);
+    return false;
+}
+}
+
+Vans::VansMeshCacheWriter::~VansMeshCacheWriter()
+{
+    if (m_Output.is_open())
+        m_Output.close();
+    if (!m_Temporary.empty())
+    {
+        std::error_code ignored;
+        std::filesystem::remove(m_Temporary, ignored);
+    }
+}
+
+bool Vans::VansMeshCacheWriter::Open(const std::filesystem::path& cache, const VansFileFingerprint& source,
+    bool importTangent, bool multiMesh, float scale, std::size_t sections, std::string& error)
+{
+    if (!m_Temporary.empty() || cache.empty() || !sections || sections > UINT32_MAX ||
+        (!multiMesh && sections != 1))
+        return Report(error, "Mesh cache requires a path and a valid section count");
+    std::error_code ioError;
+    if (!cache.parent_path().empty())
+        std::filesystem::create_directories(cache.parent_path(), ioError);
+    if (ioError)
+        return Report(error, ioError.message());
+
+    static std::atomic<std::uint64_t> next{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path temporary = cache.native() + L".m-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(stamp) + L"-" + std::to_wstring(next.fetch_add(1, std::memory_order_relaxed));
+    const HANDLE reserved = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (reserved == INVALID_HANDLE_VALUE)
+        return Report(error, "Could not reserve mesh cache output: " +
+            std::error_code(static_cast<int>(GetLastError()), std::system_category()).message());
+    CloseHandle(reserved);
+    m_Temporary = temporary;
+    m_Target = cache;
+    m_Output.open(m_Temporary, std::ios::binary | std::ios::trunc);
+    if (!m_Output)
+        return Report(error, "Could not open the reserved mesh cache output");
+
+    MeshCacheHeader header{};
+    std::memcpy(header.magic, kMeshCacheMagic.data(), kMeshCacheMagic.size());
+    header.version = kMeshCacheVersion;
+    header.flags = multiMesh ? kMeshCacheFlagMultiMesh : 0u;
+    header.submeshCount = static_cast<std::uint32_t>(sections);
+    header.importTangent = importTangent ? 1u : 0u;
+    header.scaleFactor = scale;
+    header.sourceSize = source.size;
+    header.sourceWriteTime = source.writeTime;
+    header.sourceHash = source.contentHash;
+    if (!WritePod(m_Output, header))
+        return Report(error, "Could not write the mesh cache header");
+    m_Remaining = sections;
+    m_MultiMesh = multiMesh;
+    error.clear();
+    return true;
+}
+
+bool Vans::VansMeshCacheWriter::Append(const VansMeshCacheSection& section, std::string& error)
+{
+    if (!m_Output || !m_Remaining)
+        return Report(error, "Mesh cache has no remaining section");
+    if (section.vertexCount <= 0 || section.indexCount < 3 || section.indexCount % 3 ||
+        static_cast<std::size_t>(section.indexCount) != section.indices.size())
+        return Report(error, "Mesh cache section has invalid triangle dimensions");
+    MeshCacheChunkHeader chunk{};
+    chunk.vertexCount = section.vertexCount;
+    chunk.indexCount = section.indexCount;
+    chunk.vertexDataSize = section.vertexDataSize;
+    if (section.lodSkin && !section.lodSkin->vertices.empty())
+        chunk.flags = kMeshChunkHasLodSkin;
+    if (!WritePod(m_Output, chunk)
+        || !WriteString(m_Output, section.materialName)
+        || !WriteString(m_Output, section.nodeName)
+        || !WriteString(m_Output, section.nodePath)
+        || !WritePod(m_Output, section.nodeBindTransform)
+        || !WriteVector(m_Output, section.packedVertices)
+        || !WriteVector(m_Output, section.positionsAndNormals)
+        || !WriteVector(m_Output, section.texCoords)
+        || !WriteVector(m_Output, section.indices)
+        || !WriteVector(m_Output, section.wind.bones)
+        || !WriteVector(m_Output, section.wind.vertices)
+        || !WritePod(m_Output, section.wind.maximumDisplacement))
+        return Report(error, "Could not write mesh cache geometry");
+    if (chunk.flags)
+    {
+        const auto& skin = *section.lodSkin;
+        if (!WritePod(m_Output, skin.paletteSignature) || !WritePod(m_Output, skin.boneCount) ||
+            !WritePod(m_Output, skin.sourceSection) || !WriteVector(m_Output, skin.vertices))
+            return Report(error, "Could not write mesh cache skin weights");
+    }
+    if (m_MultiMesh)
+    {
+        static const VansGraphics::FBXSubmeshMaterialInfo defaultMaterial;
+        if (!WriteMaterialInfo(m_Output, section.material ? *section.material : defaultMaterial))
+            return Report(error, "Could not write mesh cache material");
+    }
+    --m_Remaining;
+    return true;
+}
+
+bool Vans::VansMeshCacheWriter::Commit(std::string& error)
+{
+    if (!m_Output.is_open() || m_Remaining)
+        return Report(error, "Mesh cache sections were not completely written");
+    m_Output.close();
+    if (!m_Output)
+        return Report(error, "Could not flush mesh cache");
+    if (!MoveFileExW(m_Temporary.c_str(), m_Target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return Report(error, "Could not replace mesh cache: " +
+            std::error_code(static_cast<int>(GetLastError()), std::system_category()).message());
+    m_Temporary.clear();
+    VANS_LOG("[MeshCache] Wrote " << m_Target.string());
+    error.clear();
+    return true;
+}
+
+bool Vans::IsMeshCacheCurrent(
+	const std::string& cachePath,
+	const std::string& sourcePath,
+	bool import_tangent,
+	bool expectMultiMesh,
+	float scaleFactor,
+	const Vans::VansFileFingerprint* verifiedSource)
+{
+	if (cachePath.empty())
+		return false;
+
+	Vans::VansReadFileLease file;
+	if (Vans::VansOpenRead(cachePath, file))
+		return false;
+
+	Vans::VansFileFingerprint sourceStamp;
+	MeshCacheHeader header{};
+	return file.Size() > sizeof(header) &&
+        !Vans::VansReadAt(file, 0, &header, sizeof(header)) &&
+		Vans::ComputeFileFingerprint(sourcePath, sourceStamp, nullptr, verifiedSource) &&
+		MeshCacheHeaderMatches(
+			header,
+			sourceStamp,
+			import_tangent,
+			expectMultiMesh,
+			scaleFactor,
+			false);
+}
+
+
+Vans::VansMeshCacheBuildStatus Vans::BuildMeshCache(const std::string& sourcePath,
+    bool importTangent, bool multiMesh, float scaleFactor, const VansSkeletalMeshImportSettings& skeletalImport,
+    const std::string& cachePath, std::string& error, const VansFileFingerprint* verifiedSource)
+{
+    error.clear();
+    if (cachePath.empty())
+    {
+        error = "Mesh cache path is empty";
+        return VansMeshCacheBuildStatus::Failed;
+    }
+    VansFileFingerprint sourceStamp;
+    if (!ComputeFileFingerprint(sourcePath, sourceStamp, &error, verifiedSource))
+        return VansMeshCacheBuildStatus::Failed;
+    if (IsMeshCacheCurrent(cachePath, sourcePath, importTangent, multiMesh, scaleFactor, &sourceStamp))
+        return VansMeshCacheBuildStatus::Current;
+
+    VansMeshCacheWriter writer;
+    const std::uint32_t stride = (importTangent ? 12u : 8u) * sizeof(std::uint16_t);
+    if (multiMesh)
+    {
+        VansMultiMeshSource source;
+        if (!source.Open(sourcePath, importTangent, scaleFactor, skeletalImport, true, error))
+            return VansMeshCacheBuildStatus::Failed;
+        if (!source.CanWriteStaticCache() || source.Animation().hasAnimation)
+            return VansMeshCacheBuildStatus::NotEligible;
+        if (!writer.Open(cachePath, sourceStamp, importTangent, true, scaleFactor, source.SectionCount(), error))
+            return VansMeshCacheBuildStatus::Failed;
+        for (std::size_t i = 0; i < source.SectionCount(); ++i)
+        {
+            VansModelSourceSection part;
+            if (!source.ReadSection(i, part, error))
+                return VansMeshCacheBuildStatus::Failed;
+            const auto& data = part.geometry;
+            const VansMeshCacheSection view{ data.vertexCount, static_cast<int>(data.indices.size()), stride,
+                part.materialName, part.nodeName, part.nodePath, part.nodeBindTransform,
+                data.packedVertices, data.positionsAndNormals, data.texCoords, data.indices,
+                data.wind, &part.lodSkin, &part.material };
+            if (!writer.Append(view, error))
+                return VansMeshCacheBuildStatus::Failed;
+        }
+    }
+    else
+    {
+        VansStaticMeshSource data;
+        if (!ReadStaticMeshSource(sourcePath, importTangent, scaleFactor, data, error) ||
+            !writer.Open(cachePath, sourceStamp, importTangent, false, scaleFactor, 1, error))
+            return VansMeshCacheBuildStatus::Failed;
+        const std::string empty;
+        const glm::mat4 identity(1.0f);
+        const VansMeshCacheSection view{ data.vertexCount, static_cast<int>(data.indices.size()), stride,
+            empty, empty, empty, identity, data.packedVertices, data.positionsAndNormals,
+            data.texCoords, data.indices, data.wind };
+        if (!writer.Append(view, error))
+            return VansMeshCacheBuildStatus::Failed;
+    }
+    return writer.Commit(error) ? VansMeshCacheBuildStatus::Cooked : VansMeshCacheBuildStatus::Failed;
+}

@@ -13,6 +13,7 @@ namespace VansRuntime
     class VansUIViewModel;
     class VansUISystem;
     class VansUIScreen;
+    enum class VansUIDocumentUsage;
 
     // 管理多个界面的叠加、压栈与模态弹窗
     // 由 VansUISystem 持有，通过 VansUISystem::GetScreenManager() 访问
@@ -29,6 +30,7 @@ namespace VansRuntime
                         std::shared_ptr<VansUIViewModel> vm = nullptr);
         std::shared_ptr<VansUIScreen> LoadScreen(const std::string& configPath,
                                                  std::shared_ptr<VansUIViewModel> vm = nullptr);
+        std::shared_ptr<VansUIScreen> LoadScreenPreview(const std::string& configAssetGuid);
         std::shared_ptr<VansUIScreen> PushScreenConfig(const std::string& configPath,
                                                        std::shared_ptr<VansUIViewModel> vm = nullptr);
         std::shared_ptr<VansUIScreen> ReplaceScreenConfig(const std::string& configPath,
@@ -93,6 +95,10 @@ namespace VansRuntime
         std::shared_ptr<VansUIScreen> CreateScreenFromConfig(
             const std::string& configPath,
             std::shared_ptr<VansUIViewModel> vm);
+        std::shared_ptr<VansUIScreen> CreateScreenFromConfig(
+            const std::string& configPath,
+            std::shared_ptr<VansUIViewModel> vm,
+            VansUIDocumentUsage usage);
         std::shared_ptr<VansUIScreen> TakePreloadedScreen(
             const std::string& configPath,
             std::shared_ptr<VansUIViewModel> vm);

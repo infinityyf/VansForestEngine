@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../../EngineAssets/Shaders/Decal/DecalResponse.glsl"
+#include "../../../../EngineAssets/Shaders/Decal/DecalReceiverFilter.glsl"
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) buffer Results { vec4 results[]; } outputData;
+void main()
+{
+    // 使用生产 shader helper 做真实 GPU 运算，由主机检查结果。
+    for (int id = 0; id < 12; ++id)
+    {
+        vec3 color = vec3(0.2, 0.4, 0.6), normal = vec3(0.0, 1.0, 0.0);
+        float roughness = 0.8;
+        ApplyDecalModifiers(id, vec4(0.3, 0.05, 0.1, 0.5), vec4(0.0, 0.0, 0.5, 0.5),
+            vec4(0.1, 0.0, 0.0, 0.25), color, normal, roughness);
+        outputData.results[id * 2] = vec4(color, roughness);
+        outputData.results[id * 2 + 1] = vec4(normal, float(DecodeDecalReceiverMaterialID(float(id) + 0.25)));
+    }
+    outputData.results[24] = vec4(DecalSafeNormal(vec3(0.0), vec3(0,1,0)), 0);
+    outputData.results[25] = vec4(DecalSafeNormal(vec3(uintBitsToFloat(0x7fc00000u)), vec3(0,1,0)), 0);
+    outputData.results[26] = vec4(DecalSafeNormal(vec3(uintBitsToFloat(0x7f800000u)), vec3(0,1,0)), 0);
+    outputData.results[27] = vec4(DecalAttributeCoverage(vec3(0.5), vec3(0.2,0.4,0.8), 0.5, vec3(1,0,1), vec3(1)), 0);
+    vec3 color = vec3(0.2,0.4,0.6), normal = vec3(0,1,0);
+    float roughness = 0.8;
+    ApplyDecalModifiers(MATERIAL_ID_SKIN, vec4(0), vec4(0,-1,0,1), vec4(0), color, normal, roughness);
+    outputData.results[28] = vec4(normal, roughness);
+    normal = vec3(0,1,0);
+    ApplyDecalModifiers(MATERIAL_ID_SKIN, vec4(0), vec4(0,-0.5,0,0.5), vec4(0), color, normal, roughness);
+    outputData.results[29] = vec4(normal, roughness);
+    outputData.results[30] = vec4(color, roughness);
+    outputData.results[31] = vec4(DecalReceiverMatches(MATERIAL_ID_PBR,-64,64),
+        DecalReceiverMatches(MATERIAL_ID_PBR,-63,64), DecalReceiverMatches(MATERIAL_ID_SKIN,-64,64),
+        DecalReceiverMatches(MATERIAL_ID_SKIN,7,0));
+    outputData.results[32] = vec4(DecalNormalMatches(vec3(0,1,0),vec3(0,1,0),.2),
+        DecalNormalMatches(vec3(0,-1,0),vec3(0,1,0),.2), DecalNormalMatches(vec3(1,0,0),vec3(0,1,0),.2),
+        DecalNormalMatches(vec3(0,-1,0),vec3(0,1,0),-1));
+    bool exact=true;
+    for (int group=1; group<=256; ++group)
+        exact = exact && DecalReceiverMatches(MATERIAL_ID_PBR,unpackHalf2x16(packHalf2x16(vec2(-group,0))).x,float(group));
+    outputData.results[33] = vec4(exact, DecalReceiverMatches(MATERIAL_ID_PBR,-1024,1024),
+        DecalReceiverMatches(MATERIAL_ID_PBR,0,1), DecalReceiverMatches(MATERIAL_ID_PBR,1,1));
+}

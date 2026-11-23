@@ -28,7 +28,7 @@
 #include "../../RenderCore/GICore/VansGIProbeLayout.h"
 #include "../../RenderCore/GICore/VansGIWorld.h"
 #include "../../RenderCore/GICore/VansGIProbeClipmap.h"
-#include "../../ScriptCore/VansCommonUtils.h"
+#include "../../Util/VansCommonUtils.h"
 namespace VansGraphics
 {
     class VansRayTracingGeometry;
@@ -120,6 +120,8 @@ namespace VansGraphics
 		// 场景切换时清理与当前场景绑定的 RT 资源（descriptor set、buffer 等）
 		// BLAS 由 mesh 管理，不在此处释放。
 		void CleanupSceneResources(VkDevice device);
+        // 组合根显式选择 CPU 布局复用；默认关闭，场景 GPU 状态始终重新创建。
+        void SetFixedWorldLayoutReuse(bool enabled);
 
 		void UpdateGIProbe(
 			VansVKDevice* device,
@@ -211,6 +213,8 @@ namespace VansGraphics
         void QueueLayoutParameters(const std::vector<GIResolvedRegion>& resolved);
 		std::shared_ptr<const GIProbeLayoutSnapshot> m_PublishedGIProbeLayout;
 		uint64_t m_WorldLayoutEpoch = 0;
+        std::shared_ptr<VansGIFixedWorldLayoutCache> m_FixedWorldLayoutCache;
+        std::unique_ptr<VansGIFixedWorldLayoutInputs> m_PendingFixedWorldLayoutInputs;
         std::shared_ptr<VansGIFrameWorkPublication> m_WorkPublication;
         // 候选及退役对象共享设备发布器；回调不捕获已可能销毁的设备/RT 对象。
         std::shared_ptr<VansGIMemoryPublication> m_MemoryPublication;

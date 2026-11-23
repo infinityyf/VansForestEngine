@@ -1,9 +1,16 @@
 #pragma once
 
 #include "EngineDTOs.h"
+#include "../../SceneCore/VansSceneRuntimeSnapshot.h"
 
 namespace Vans::EditorAPI
 {
+	struct RuntimeSceneLoadRequest
+	{
+		VansSceneRuntimeSnapshot document;
+		RuntimeSceneLoadMode mode = RuntimeSceneLoadMode::Editor;
+	};
+
 	class IRuntimeSceneEditorAPI
 	{
 	public:

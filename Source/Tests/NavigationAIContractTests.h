@@ -5,6 +5,7 @@
 bool RunNavigationAIContractTests();
 bool RunNavigationSourceCaptureContractTests();
 bool RunCrowdContactContractTests();
+bool RunCrowdSceneMovementContract(const std::filesystem::path& scene);
 bool RunDustV3NavigationContractTests(const std::filesystem::path& root);
 
 namespace VansGraphics { class VansAnimationNode; }

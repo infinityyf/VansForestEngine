@@ -114,6 +114,31 @@ void Trace(const std::string& name, const VansSceneAssetDependencyBuildResult& r
     std::cout << "[SceneDependencyTrace] " << trace.dump() << '\n';
 }
 
+void CheckNavigationReferences()
+{
+    for (const std::string kind : {"empty", "metadata-only", "path", "malformed", "unregistered", "wrong-type"})
+    {
+        Fixture fixture;
+        Json reference = {{"guid", TargetGuid}};
+        if (kind == "empty") reference["guid"] = "";
+        else if (kind == "path") reference = {{"path", "Assets/Navigation/Review.vnavmesh"}};
+        else if (kind == "malformed") reference["guid"] = "invalid";
+        if (kind == "metadata-only" || kind == "wrong-type")
+            fixture.Add(fixture.database, TargetGuid, kind == "metadata-only" ? VansAssetType::NavigationMesh : VansAssetType::Texture,
+                fixture.root / (kind == "wrong-type" ? "Assets/Navigation/Review.png" : "Assets/Navigation/Review.vnavmesh"));
+        const auto result = fixture.Build(Scene(Json::array({{{"type", "NavigationSurface"},
+            {"data", {{"navigationMesh", reference}}}}})));
+        const bool expected = kind == "empty";
+        Trace("navigation-" + kind, result);
+        Check(result.success == expected, "Navigation optional GUID dependency disagreed with component authoring: " + kind);
+        if (kind == "empty")
+            Check(result.requiredAssets.empty(), "Empty NavigationSurface added an unresolved dependency");
+        if (kind == "metadata-only")
+            Check(result.requiredAssets.count(TargetGuid) == 1, "Bound NavigationSurface lost its asset dependency");
+    }
+    std::cout << "EDITOR_NAVIGATION_DEPENDENCY_PASS empty=allowed bound_memory=required path_malformed_missing_wrong_type=rejected\n";
+}
+
 void CheckReferences()
 {
     for (bool ui : {false, true})
@@ -254,6 +279,7 @@ bool TestSceneDependencyPlanContract()
     try
     {
         CheckReferences();
+        CheckNavigationReferences();
         CheckTextures();
         CheckMeshStorage();
         std::cout << "[SceneDependency] PASS references=10 textures=12 meshStorage=2 sourceFiles=0\n";

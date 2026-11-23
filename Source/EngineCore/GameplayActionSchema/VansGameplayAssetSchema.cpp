@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <unordered_set>
 
 namespace Vans
@@ -850,6 +851,7 @@ bool RegisterGameplayAssetSchemas(
 		effect.fields.push_back(Field("/grantedTags", "Granted Tags", "Tags",
 			VansGameplayPropertyKind::Array, VansSerializedValue::Array({})));
 		StringArrayElement(effect.fields.back());
+		effect.fields.back().arrayElementKind = VansGameplayPropertyKind::Tag;
 		effect.fields.push_back(Field("/stacking", "Stacking", "Stacking",
 			VansGameplayPropertyKind::Object, VansSerializedValue::Object({})));
 		effect.fields.push_back(Field("/stacking/policy", "Stacking Policy", "Stacking",
@@ -869,6 +871,8 @@ bool RegisterGameplayAssetSchemas(
 			VansGameplayPropertyKind::TagQuery, VansSerializedValue::Object({})));
 		effect.fields.back().children = TagQueryChildren("/immunity");
 		addTypedRecords(effect, "/extensions", "Effect Records", "Effect", true);
+		effect.fields.back().children.front().enumValues = {
+			"Gameplay.Effect.AttributeModifier", "Gameplay.Effect.CueBinding" };
 		value.Register(std::move(effect), error);
 
 		auto cue = Base(VansAssetType::GameplayCue, "GameplayCue");
@@ -880,6 +884,9 @@ bool RegisterGameplayAssetSchemas(
 			VansGameplayPropertyKind::AssetReference, VansSerializedValue::Object({})));
 		cue.fields.back().allowedAssetTypes = { VansAssetType::PayloadSchema };
 		addTypedRecords(cue, "/bindings", "Invoke Bindings", "Cue", true);
+		cue.fields.back().children.front().enumValues = { "Gameplay.Cue.Invoke" };
+		SetSerializedObjectField(cue.fields.back().arrayElementDefault, "type",
+			VansSerializedValue::String("Gameplay.Cue.Invoke"));
 		value.Register(std::move(cue), error);
 
 		auto attributes = Base(VansAssetType::AttributeSet, "AttributeSet");
@@ -956,6 +963,8 @@ bool RegisterGameplayAssetSchemas(
 		payload.fields.push_back(Field("/maximumBytes", "Maximum Bytes", "Payload",
 			VansGameplayPropertyKind::Int, VansSerializedValue::Int(4096), true));
 		payload.fields.back().minimum = 1.0; payload.fields.back().hasMinimum = true;
+		payload.fields.back().maximum = (std::numeric_limits<std::uint32_t>::max)();
+		payload.fields.back().hasMaximum = true;
 		payload.fields.push_back(Field("/allowAdditionalFields", "Allow Additional Fields", "Payload",
 			VansGameplayPropertyKind::Bool, VansSerializedValue::Bool(false)));
 		payload.fields.push_back(Field("/fields", "Fields", "Payload",
@@ -1047,13 +1056,15 @@ bool RegisterGameplayAssetSchemas(
 		value.Register(std::move(graph), error);
 
 		auto layout = Base(VansAssetType::GAFEditorLayout, "GAFEditorLayout", true);
-		layout.fields.push_back(Field("/assetGuid", "Asset Guid", "Identity",
-			VansGameplayPropertyKind::String, VansSerializedValue::String("")));
+		layout.fields.push_back(Field("/assetGuid", "Action Graph", "Identity",
+			VansGameplayPropertyKind::AssetReference, VansSerializedValue::String("")));
+		layout.fields.back().allowedAssetTypes = { VansAssetType::ActionGraph };
+		layout.fields.back().cook = false;
 		layout.fields.push_back(Field("/panels", "Panels", "Layout",
-			VansGameplayPropertyKind::Object, VansSerializedValue::Object({})));
+			VansGameplayPropertyKind::Map, VansSerializedValue::Object({})));
 		layout.fields.back().cook = false;
 		layout.fields.push_back(Field("/graphView", "Graph View", "Layout",
-			VansGameplayPropertyKind::Object, VansSerializedValue::Object({})));
+			VansGameplayPropertyKind::Map, VansSerializedValue::Object({})));
 		layout.fields.back().cook = false;
 		layout.fields.push_back(Field("/expandedPaths", "Expanded Paths", "Layout",
 			VansGameplayPropertyKind::Array, VansSerializedValue::Array({})));

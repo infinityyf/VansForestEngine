@@ -1,7 +1,7 @@
 #pragma once
 #include "../VansNode.h"
 #include "../CameraCore/VansCameraCore.h"
-#include "../ScriptCore/VansCommonUtils.h"
+#include "../Util/VansCommonUtils.h"
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include "VansGraphicsDevice.h"
 #include "VansRenderFrame.h"

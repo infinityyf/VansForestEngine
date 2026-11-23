@@ -35,6 +35,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 	if (!VansEditorWindow::IsWindowOpen(VansEditorWindowId::ReflectionProbe))
 		return;
 
+	ImGui::SetNextWindowSize(ImVec2(460.0f, 720.0f), ImGuiCond_FirstUseEver);
 	if (!ImGui::Begin("Reflection Probe Inspector", VansEditorWindow::WindowOpenState(VansEditorWindowId::ReflectionProbe)))
 	{
 		ImGui::End();
@@ -44,11 +45,17 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 	Vans::EditorAPI::ReflectionProbeSettingsSnapshot settings = probeAPI.GetReflectionProbeSettings();
 	if (!settings.available)
 	{
-		ImGui::TextDisabled("Reflection probe system is not available.");
+		m_PlacementScene.clear();
+		m_PlacementDirty = false;
+		ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("Reflection probe system is not available.");
+        ImGui::PopTextWrapPos();
 		ImGui::End();
 		return;
 	}
 
+	VansEditorWidgets::ObjectHeading("Reflection probes", "Placement / partitions / capture preview");
+	VansEditorWidgets::VansScrollableBody properties("ReflectionProbeProperties", 0.0f);
 	bool changed = false;
 
 	if (VansEditorWidgets::SectionHeader("Scene Gizmos", ImGuiTreeNodeFlags_DefaultOpen))
@@ -71,7 +78,8 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			"Indirect Specular (Material + SSR)", "Indirect Diffuse (Material + GI)", "Direct Lighting (Material)"
 		};
 		int debugIndex = std::clamp(settings.editor.debugView, 0, int(IM_ARRAYSIZE(debugViews)) - 1);
-		if (ImGui::Combo("Debug View", &debugIndex, debugViews, IM_ARRAYSIZE(debugViews)))
+		if (VansEditorWidgets::PropertyRow("Debug View", [&] {
+			return ImGui::Combo("Debug View", &debugIndex, debugViews, IM_ARRAYSIZE(debugViews)); }))
 		{
 			settings.editor.debugView = debugIndex;
 			changed = true;
@@ -91,9 +99,9 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		}
 	}
 
-	static std::string placementScene;
-	static Vans::EditorAPI::ReflectionProbePlacementSettingsSnapshot placementDraft;
-	static bool placementDirty = false;
+	auto& placementScene = m_PlacementScene;
+	auto& placementDraft = m_PlacementDraft;
+	auto& placementDirty = m_PlacementDirty;
 	if (placementScene != settings.scenePath || !placementDirty)
 	{
 		placementScene = settings.scenePath; placementDraft = settings.placement; placementDirty = false;
@@ -125,7 +133,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			if (applied) { placementDraft = settings.placement; placementDirty = false; }
 		}
 		ImGui::EndDisabled();
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Generate Layout Preview").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 		ImGui::BeginDisabled(placementDirty);
 		if (ImGui::Button("Generate Layout Preview"))
 		{
@@ -133,7 +141,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			settings = probeAPI.GetReflectionProbeSettings();
 		}
 		ImGui::EndDisabled();
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Discard Preview").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 		ImGui::BeginDisabled(!settings.hasPlacementPreview);
 		if (ImGui::Button("Discard Preview"))
 		{
@@ -153,7 +161,15 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			ImGui::Text("Area reachable by candidates: %.1f%%", settings.reachableSurfaceFraction * 100.0f);
 			ImGui::TextWrapped("Coverage requires a visible capture inside its full influence box. Hidden and inaccessible geometry remains in the total area. Influence colors alone do not prove visibility.");
 		}
-		ImGui::TextDisabled("Adopt Layout stages the partition in the scene. Save Scene writes the file before baking.");
+		ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Secondary));
+		ImGui::TextWrapped("Adopt Layout stages the partition in the scene. Save Scene writes the file before baking.");
+		ImGui::PopStyleColor();
+		if (!settings.placementError.empty())
+		{
+			ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Error));
+			ImGui::TextWrapped("%s", settings.placementError.c_str());
+			ImGui::PopStyleColor();
+		}
 	}
 
 	if (VansEditorWidgets::SectionHeader("Lighting", ImGuiTreeNodeFlags_DefaultOpen))
@@ -174,7 +190,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 		ImGui::Text("Texture Data: %.2f MiB", double(settings.residentTextureBytes) / (1024.0 * 1024.0));
 		if (ImGui::Button("Rebake Enabled Partitions"))
 			probeAPI.BakeReflectionPartitions();
-		ImGui::SameLine();
+		VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Store Runtime Config in Scene").x + ImGui::GetStyle().FramePadding.x * 2.0f);
 		if (ImGui::Button("Store Runtime Config in Scene"))
 			probeAPI.SaveReflectionProbeConfiguration();
 	}
@@ -182,17 +198,26 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 	if (VansEditorWidgets::SectionHeader("Probes", ImGuiTreeNodeFlags_DefaultOpen))
 	{
 		ImGui::Text("Probe Count: %d", static_cast<int>(settings.probes.size()));
-		if (ImGui::BeginTable("ReflectionProbeTable", 5, (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize) | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
+        const float tableWidth = std::max(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 36.0f);
+        const float tableHeight = std::min(12.0f, float(settings.probes.size() + 1)) * ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeight();
+        if (ImGui::BeginTable("ReflectionProbeTable", 5, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize |
+            ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY,
+            ImVec2(0, tableHeight), tableWidth))
 		{
 			ImGui::TableSetupColumn("Index", ImGuiTableColumnFlags_WidthFixed, 45.0f);
 			ImGui::TableSetupColumn("Name");
 			ImGui::TableSetupColumn("Partition", ImGuiTableColumnFlags_WidthFixed, 110.0f);
 			ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 140.0f);
 			ImGui::TableSetupColumn("Enabled", ImGuiTableColumnFlags_WidthFixed, 65.0f);
+			ImGui::TableSetupScrollFreeze(0, 1);
 			ImGui::TableHeadersRow();
-			for (int i = 0; i < static_cast<int>(settings.probes.size()); ++i)
+			ImGuiListClipper clipper;
+			clipper.Begin(static_cast<int>(settings.probes.size()));
+			while (clipper.Step())
+			for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
 			{
 				auto& probe = settings.probes[i];
+				ImGui::PushID(i);
 				ImGui::TableNextRow();
 				ImGui::TableNextColumn();
 				ImGui::Text("%d", i);
@@ -206,9 +231,9 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 				ImGui::TableNextColumn();
 				ImGui::Text("%s", probe.partitionName.c_str());
 				ImGui::TableNextColumn();
-				ImGui::TextWrapped("%s", probe.bakeStatus.empty() ? "No bake result" : probe.bakeStatus.c_str());
+				ImGui::TextUnformatted(probe.bakeStatus.empty() ? "No bake result" : probe.bakeStatus.c_str());
+				if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", probe.bakeStatus.c_str());
 				ImGui::TableNextColumn();
-                ImGui::PushID(i);
                 changed |= ImGui::Checkbox("##enabled", &probe.enabled);
                 ImGui::PopID();
 			}
@@ -253,7 +278,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
                 changed = false;
                 if (applied) probeAPI.BakeSelectedReflectionPartition(static_cast<std::uint32_t>(selectedIndex));
             }
-            ImGui::SameLine();
+            VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("Pin Probe").x + ImGui::GetStyle().FramePadding.x * 2.0f);
             if (!probe.pinned && ImGui::Button("Pin Probe"))
             {
                 const bool applied = !changed || probeAPI.ApplyReflectionProbeSettings(settings);
@@ -266,7 +291,8 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 				changed |= ImGui::Checkbox("Preview Cubemap", &settings.editor.previewCubemap);
 				const char* faces[] = { "+X", "-X", "+Y", "-Y", "+Z", "-Z" };
 				settings.editor.previewFace = std::clamp(settings.editor.previewFace, 0, 5);
-				if (ImGui::Combo("Face", &settings.editor.previewFace, faces, IM_ARRAYSIZE(faces)))
+				if (VansEditorWidgets::PropertyRow("Face", [&] {
+					return ImGui::Combo("Face", &settings.editor.previewFace, faces, IM_ARRAYSIZE(faces)); }))
 					changed = true;
 				changed |= VansGraphics::VansEditorWidgets::PropertyRow("Roughness", [&] { return ImGui::SliderFloat("Roughness", &settings.editor.previewRoughness, 0.0f, 1.0f, "%.2f"); });
 
@@ -275,15 +301,9 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 					const std::uint32_t mipCount = std::max(1u, probe.mipCount);
 					const std::uint32_t mip = static_cast<std::uint32_t>(
 						std::round(std::clamp(settings.editor.previewRoughness, 0.0f, 1.0f) * float(mipCount - 1)));
-					Vans::EditorAPI::RenderTextureFilter filter;
-					filter.category = "reflection_probe";
-					filter.probeIndex = static_cast<std::uint32_t>(selectedIndex);
-					filter.face = static_cast<std::uint32_t>(settings.editor.previewFace);
-					filter.roughness = settings.editor.previewRoughness;
-					std::vector<Vans::EditorAPI::RenderTexturePreview> previews =
-						renderAPI.QueryRenderTexturePreviews(filter);
-					const Vans::EditorAPI::RenderTexturePreview preview =
-						previews.empty() ? Vans::EditorAPI::RenderTexturePreview{} : previews.front();
+                    const auto preview = renderAPI.QueryReflectionProbePreview({
+                        static_cast<std::uint32_t>(selectedIndex),
+                        static_cast<std::uint32_t>(settings.editor.previewFace), settings.editor.previewRoughness});
 					if (preview.texture)
 					{
 						const float maxPreviewSize = std::min(ImGui::GetContentRegionAvail().x, 320.0f);
@@ -309,6 +329,7 @@ void VansReflectionProbeWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 	if (changed)
 		probeAPI.ApplyReflectionProbeSettings(settings);
 
+	properties.Close();
 	ImGui::End();
 }
 

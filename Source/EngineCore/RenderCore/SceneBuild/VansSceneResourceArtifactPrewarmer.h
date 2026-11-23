@@ -24,11 +24,6 @@ struct VansSceneResourceArtifactPrewarmResult
     std::uint32_t textureFailed = 0;
     std::vector<std::string> errors;
 
-    bool ChangedArtifacts() const
-    {
-        return meshCooked > 0 || textureCooked > 0;
-    }
-
     bool Succeeded() const
     {
         return errors.empty() && meshFailed == 0 && textureFailed == 0;

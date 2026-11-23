@@ -19,7 +19,8 @@
 #include "../../AICore/VansAIWorld.h"
 #include "../../SceneRuntime/VansSceneNavigationRuntime.h"
 #include "../../PhysicsCore/VansPhysicsNode.h"
-#include "../../ProjectSystem/VansProjectManager.h"
+#include "../../ProjectSystem/VansProjectSettings.h"
+#include "../../SceneCore/VansSceneProjectContext.h"
 #include "../../ScriptCore/VansScriptContext.h"
 #include "../../SceneRuntime/Transform/VansTransformStore.h"
 #include "../../Util/VansLog.h"
@@ -429,10 +430,7 @@ void QueueCameraMediaRuntimeComponents(
 		runtimeWorld.Commands().AddVideoComponent(
 			entity,
 			cameraMedia.video->m_ComponentGuid,
-			cameraMedia.video->m_VideoAssetGuid,
-			cameraMedia.video->m_VideoTex,
-			cameraMedia.video->m_VideoManager,
-			cameraMedia.video->m_BindlessFirstSlot,
+			cameraMedia.video->GetAssetGuid(),
 			cameraMedia.video->IsEnabled());
 		registrationChecks.push_back({ cameraMedia.video, Vans::VansRuntimeComponentType_Video });
 	}
@@ -855,7 +853,6 @@ VansRuntimeEntityPublishResult PublishRuntimeEntity(
 	{
 		Vans::VansRuntimeTimelineComponent timeline;
 		timeline.assetGuid = timelineConfig->timelineAssetGuid;
-		timeline.assetPath = timelineConfig->timelineAssetPath;
 		timeline.instance = timelineConfig->instance;
 		runtimeWorld.Commands().AddTimelineComponent(
 			result.entity,
@@ -958,17 +955,17 @@ VansGraphics::VansSceneObjectBuildResult VansGraphics::VansSceneAssembly::BuildO
 	VansScene& scene,
 	VkDevice& device,
 	const Vans::VansSceneObjectBuildPlan& objectBuildPlan,
-	const std::string& projectRoot)
+	const Vans::VansSceneProjectContext& project)
 {
 	return VansSceneAssembly(scene).BuildObjectsInternal(
-		device, objectBuildPlan, projectRoot);
+		device, objectBuildPlan, project);
 }
 
 VansGraphics::VansSceneObjectBuildResult
 VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 	VkDevice& device,
 	const Vans::VansSceneObjectBuildPlan& objectBuildPlan,
-	const std::string& projectRoot)
+	const Vans::VansSceneProjectContext& project)
 {
 	using namespace VansEngine;
 	const auto failure = [](
@@ -1002,7 +999,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 
 	vehicleBuildRequests.reserve(objectBuildPlan.objects.size());
 	std::string gameplayError;
-	if (!Vans::VansSceneGameplayComposition::InitializeActionRuntime(m_Scene, gameplayError))
+	if (!Vans::VansSceneGameplayComposition::InitializeActionRuntime(m_Scene, project, gameplayError))
 	{
 		VANS_LOG_ERROR("[SceneBuild] Could not initialize Gameplay Runtime: " << gameplayError);
 		return failure(
@@ -1013,8 +1010,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 	VansIESProfileManager& iesProfileManager = *m_Scene.GetIESProfileManager();
 	if (!iesProfileManager.IsGPUResourcesCreated() && m_SceneObjects.empty())
 		iesProfileManager.ClearProfiles();
-	const Vans::VansAssetObjectRepository& assetObjectRepository =
-		Vans::VansProjectManager::Get().GetAssetObjectRepository();
+	const auto& assetObjectRepository = project.repository;
 	std::vector<VansSceneLightDependencies> lightDependencies;
 	lightDependencies.reserve(objectBuildPlan.objects.size());
 	for (const Vans::VansSceneObjectBuildConfig& objectConfig : objectBuildPlan.objects)
@@ -1104,7 +1100,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 		if (objectConfig.particle)
 		{
 			reservation = VansSceneParticleComponentBuilder::Reserve(
-				m_Scene, *objectConfig.particle);
+				m_Scene, *objectConfig.particle, assetObjectRepository);
 			if (!reservation.IsValid())
 			{
 				VANS_LOG_ERROR("[SceneBuild] Could not reserve Particle for entity '"
@@ -1286,7 +1282,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 					"': " + runtimeComponentBuildResults.physics.error);
 		}
 
-		if (objectConfig.vehicleObject.vehicle)
+		if (objectConfig.vehicle)
 		{
 			const std::string vehicleGuid =
 				FindRuntimeComponentGuid(objectConfig.componentGuids, "vehicle");
@@ -1300,7 +1296,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 			}
 			vehicleBuildRequests.push_back({
 				objectConfig.entityGuid,
-				*objectConfig.vehicleObject.vehicle,
+				*objectConfig.vehicle,
 				vehicleGuid });
 		}
 
@@ -1317,9 +1313,16 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 				objectConfig.lightComponents,
 				lightDependency,
 				ensureObjectTransform);
+        if (!runtimeComponentBuildResults.lights.success)
+        {
+            m_Scene.DiscardRenderNodeBuild(renderBuild);
+            return failure(VansSceneObjectBuildFailure::ComponentBuildFailed,
+                "Light component for entity '" + objectConfig.name + "': " + runtimeComponentBuildResults.lights.error);
+        }
 
 		runtimeComponentBuildResults.cameraMedia =
 			VansSceneCameraMediaComponentBuilder::Build(
+				m_Scene,
 				*obj,
 				objectConfig.cameraMediaComponents,
 				cameraMediaDependency,
@@ -1395,7 +1398,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 			}
 		}
 
-		obj->SetActive(objectConfig.active);
+		obj->SetActive(objectConfig.active, objectConfig.active);
 		VansRuntimeEntityPublishResult runtimePublish = PublishRuntimeEntity(
 			*m_RuntimeWorld,
 			{ objectConfig.entityGuid, objectConfig.name,
@@ -1650,7 +1653,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 	// === Pass 4: Animation and Ragdoll build ===
 	const VansSceneAnimationBuildResult animationBuild =
 		VansSceneAnimationComponentBuilder::BuildAnimations(
-			m_Scene, pendingAnimComps, projectRoot);
+			m_Scene, pendingAnimComps, project);
 	if (!animationBuild.success)
 	{
 		VANS_LOG_ERROR("[SceneBuild] Could not build Animation/Ragdoll runtimes: "
@@ -1794,14 +1797,23 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
         if (config.hairPhysics && !m_RuntimeWorld->FindComponentByGuid(
             config.componentGuids.at("hair_physics"), Vans::VansRuntimeComponentType_HairPhysics).IsValid())
             return failure(VansSceneObjectBuildFailure::ComponentBuildFailed, "HairPhysics typed component publication failed");
+	if (!vehicleBuild.builtVehicles.empty())
+	{
+		auto& facade = *vehicleBuild.builtVehicles.front().component;
+		if (!m_Scene.BindVehicleActivation(facade))
+			return failure(VansSceneObjectBuildFailure::VehicleBuildFailed,
+				"Could not publish PhysX participation for Vehicle component '" + facade.m_ComponentGuid + "'");
+	}
     return VansSceneObjectBuildResult{true,VansSceneObjectBuildFailure::None,{}};
 }
 
-VansGraphics::VansSceneObjectBuildResult VansGraphics::VansSceneAssembly::InitializeDomains(VansScene& scene)
+VansGraphics::VansSceneObjectBuildResult VansGraphics::VansSceneAssembly::InitializeDomains(
+    VansScene& scene, const Vans::VansSceneProjectContext& project)
 {
-    return VansSceneAssembly(scene).InitializeDomainsInternal();
+    return VansSceneAssembly(scene).InitializeDomainsInternal(project);
 }
-VansGraphics::VansSceneObjectBuildResult VansGraphics::VansSceneAssembly::InitializeDomainsInternal()
+VansGraphics::VansSceneObjectBuildResult VansGraphics::VansSceneAssembly::InitializeDomainsInternal(
+    const Vans::VansSceneProjectContext& project)
 {
     const auto failure=[](VansSceneObjectBuildFailure reason,std::string error)
     { return VansSceneObjectBuildResult{false,reason,std::move(error)}; };
@@ -1816,7 +1828,7 @@ VansGraphics::VansSceneObjectBuildResult VansGraphics::VansSceneAssembly::Initia
 	{
 		std::string timelineError;
 		if (!Vans::VansSceneGameplayComposition::ConfigureTimelineRuntime(
-			m_Scene, timelineError))
+			m_Scene, project.repository, timelineError))
 		{
 			VANS_LOG_ERROR("[SceneBuild] Could not configure Timeline runtime: " << timelineError);
 			return failure(
@@ -1834,8 +1846,8 @@ VansGraphics::VansSceneObjectBuildResult VansGraphics::VansSceneAssembly::Initia
         auto navigation = std::make_unique<Vans::VansSceneNavigationRuntime>();
         std::string navigationError;
         if (!navigation->Initialize(*m_RuntimeWorld,
-            Vans::VansProjectManager::Get().GetAssetObjectRepository(),
-            Vans::VansProjectManager::Get().GetProjectSettings().GetNavigationSettings(), navigationError))
+            project.repository,
+            project.settings.GetNavigationSettings(), navigationError))
             return failure(VansSceneObjectBuildFailure::NavigationInitializationFailed, std::move(navigationError));
         m_NavigationRuntime = std::move(navigation);
     }
@@ -1855,7 +1867,7 @@ VansGraphics::VansSceneObjectBuildResult VansGraphics::VansSceneAssembly::Initia
         auto ai = std::make_unique<Vans::VansAIWorld>();
         std::string aiError;
         if (!ai->Initialize(*m_RuntimeWorld, m_GameplayRuntime.get(),
-            Vans::VansProjectManager::Get().GetAssetObjectRepository(),
+            project.repository,
             m_NavigationRuntime->World(), aiError,m_Scene.GetLoadMode()==VansSceneLoadMode::Editor?
                 Vans::VansAIInitializationPolicy::Authoring:Vans::VansAIInitializationPolicy::RequireReadyNavigation))
         {

@@ -32,15 +32,19 @@ int InstanceIndex(const VansSceneDocument& document, const std::string& root,
     }
     return -1;
 }
+
+bool HasOverrides(const VansSerializedValue& record)
+{
+    const auto* overrides = FindObjectField(record, "overrides");
+    return overrides && overrides->kind == VansSerializedValue::Kind::Array && !overrides->arrayItems.empty();
+}
 }
 
 VansPrefabLookup VansPrefabEditService::Lookup(EditorAPI::IAssetAuthoringEditorAPI& api)
 {
     return [&api](const std::string& guid) -> std::shared_ptr<const VansPrefabAsset>
     {
-        auto asset = std::make_shared<VansPrefabAsset>(); std::string error;
-        if (!VansPrefabCodec::Decode(api.QueryPrefabAsset(guid), *asset, error)) return {};
-        return asset;
+        return api.QueryPrefabAsset(guid);
     };
 }
 
@@ -119,14 +123,15 @@ SceneEditResult VansPrefabEditService::Place(VansSceneDocument& document, VansSc
     return edits.ReplaceRoot(std::move(resolved), std::move(hooks));
 }
 
-std::string VansPrefabEditService::SourceAsset(const VansSceneDocument& document, const std::string& root)
+VansPrefabEditService::InstanceState VansPrefabEditService::InspectInstance(
+    const VansSceneDocument& document, const std::string& root)
 {
     const auto snapshot = document.CreateSnapshot();
     const auto& authoringRoot = *snapshot.authoringRoot;
     const int index = InstanceIndex(document, root, authoringRoot);
     if (index < 0) return {};
     const auto* instances = FindObjectField(authoringRoot, "prefabInstances");
-    return ReadSerializedStringField(instances->arrayItems[static_cast<std::size_t>(index)], "asset");
+    return {true, HasOverrides(instances->arrayItems[static_cast<std::size_t>(index)])};
 }
 
 SceneEditResult VansPrefabEditService::Apply(EditorAPI::IAssetEditorAPI& assetAPI, VansSceneDocument& document,
@@ -135,13 +140,17 @@ SceneEditResult VansPrefabEditService::Apply(EditorAPI::IAssetEditorAPI& assetAP
     const auto snapshot = document.CreateSnapshot();
     const int index = InstanceIndex(document, root, *snapshot.authoringRoot);
     if (index < 0) return {false, "Select a prefab instance root"};
-    auto scene = JsonOf(document.AuthoringRootSnapshot());
-    const auto guid = scene["prefabInstances"][index]["asset"].get<std::string>();
+    const auto& record = FindObjectField(*snapshot.authoringRoot, "prefabInstances")->arrayItems[index];
+    if (!HasOverrides(record)) return {false, "Prefab instance has no overrides"};
+    const auto guid = ReadSerializedStringField(record, "asset");
     const auto asset = document.PrefabLookup()(guid);
     if (!asset) return {false, "Prefab source unavailable"};
     VansPrefabAsset updated; VansSerializedValue instance; std::string error;
-    if (!VansPrefabResolver::Apply(*asset, DecodeSerializedValueJson(scene["prefabInstances"][index]), updated, instance, error))
+    if (!VansPrefabResolver::Apply(*asset, record, updated, instance, error))
         return {false, error};
+    if (SerializedValuesEqual(updated.entities, asset->entities) && SerializedValuesEqual(instance, record))
+        return {false, "No Prefab overrides can be applied to the source"};
+    auto scene = JsonOf(*snapshot.authoringRoot);
     scene["prefabInstances"][index] = JsonOf(instance);
     for (const auto& entry : assetAPI.QueryAssets({EditorAPI::AssetType::Prefab}))
     {
@@ -171,7 +180,9 @@ SceneEditResult VansPrefabEditService::Revert(VansSceneDocument& document, VansS
     const auto snapshot = document.CreateSnapshot();
     const int index = InstanceIndex(document, root, *snapshot.authoringRoot);
     if (index < 0) return {false, "Select a prefab instance root"};
-    auto scene = JsonOf(document.AuthoringRootSnapshot());
+    const auto& record = FindObjectField(*snapshot.authoringRoot, "prefabInstances")->arrayItems[index];
+    if (!HasOverrides(record)) return {false, "Prefab instance has no overrides"};
+    auto scene = JsonOf(*snapshot.authoringRoot);
     scene["prefabInstances"][index]["overrides"] = Json::array();
     VansSerializedValue resolved; std::string error;
     if (!VansPrefabResolver::ResolveScene(DecodeSerializedValueJson(scene), document.PrefabLookup(), resolved, error))

@@ -766,6 +766,7 @@ namespace VansGraphics
 		{
 			VansVKBuffer header;
 			VansVKBuffer indices;
+			VansVKBuffer projectedLights;
 		};
 		std::array<TileLightFrameBuffers, VansCommandRecordingConfig::MaximumFramesInFlight> m_TileLightFrames;
 

@@ -1,6 +1,7 @@
 #include "VansProjectConfigJsonCodec.h"
 
 #include "../VansProjectConfig.h"
+#include "../VansProjectConfigValidator.h"
 
 #include <nlohmann/json.hpp>
 
@@ -60,11 +61,19 @@ namespace Vans
 			}
 
 			config.scriptSearchPaths.clear();
-			if (root.contains("scriptSearchPaths") && root["scriptSearchPaths"].is_array())
+			if (root.contains("scriptSearchPaths"))
 			{
-				for (const auto& value : root["scriptSearchPaths"])
+				const auto& paths = root.at("scriptSearchPaths");
+				if (!paths.is_array())
+				{
+					error = "/scriptSearchPaths must be an array";
+					return false;
+				}
+				for (const auto& value : paths)
 					config.scriptSearchPaths.push_back(value.get<std::string>());
 			}
+			if (!VansProjectConfigValidator::NormalizeScriptSearchPaths(config.scriptSearchPaths, error))
+				return false;
 		}
 		catch (const nlohmann::json::exception& exception)
 		{

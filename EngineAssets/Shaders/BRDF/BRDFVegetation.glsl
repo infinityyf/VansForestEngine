@@ -99,9 +99,9 @@ void CalculateDirectLight_Vegetation(BRDFData brdfData, VegetationParams veg,
         lightResult.directSpecular += sR * shadow * lightEnergy;
     }
 
-    for (uint k = 0u; k < tile.pointCount; ++k)
+    for (TileLightIterator k = GetTilePointLights(tile); AdvanceTileLight(k);)
     {
-        uint i = tileLightIndices[tile.pointOffset + k];
+        uint i = k.lightIndex;
         PointLightData pointLight = GetPointLight(int(i));
         vec3 lightDirection = pointLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
@@ -129,9 +129,9 @@ void CalculateDirectLight_Vegetation(BRDFData brdfData, VegetationParams veg,
         lightResult.directSpecular += sR * pShadow * attenuation * lightEnergy;
     }
 
-    for (uint k = 0u; k < tile.spotCount; ++k)
+    for (TileLightIterator k = GetTileSpotLights(tile); AdvanceTileLight(k);)
     {
-        uint i = tileLightIndices[tile.spotOffset + k];
+        uint i = k.lightIndex;
         SpotLightData spotLight = GetSpotLight(int(i));
         vec3 lightDirection = spotLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);

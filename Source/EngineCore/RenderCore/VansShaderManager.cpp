@@ -4,7 +4,6 @@
 #include "../RuntimeCore/VansThreadContract.h"
 
 #include <algorithm>
-#include "GICore/VansGIWorld.h"
 
 namespace VansGraphics
 {
@@ -35,21 +34,45 @@ void VansShaderManager::RegisterShader(VansShaderEntry entry)
     ++m_SourceRegistryRevision;
 }
 
-void VansShaderManager::RegisterGraphicsShader(const std::string& shaderName, VansShaderEntry entry)
+VansShaderEntry MakeGraphicsShaderEntry(const std::string& shaderName, VansShaderEntry entry)
 {
     entry.name = shaderName;
     entry.kind = VansManagedShaderKind::Graphics;
-    RegisterShader(std::move(entry));
+    return entry;
+}
+
+VansShaderEntry MakeComputeShaderEntry(std::string shaderName, std::string relativePath,
+    int pushConstantSize, std::string computeFile)
+{
+    VansShaderEntry entry;
+    entry.name = std::move(shaderName);
+    entry.relativePath = std::move(relativePath);
+    entry.kind = VansManagedShaderKind::Compute;
+    entry.pushConstantSize = pushConstantSize;
+    if (!computeFile.empty())
+        entry.explicitStageFiles.emplace(VK_SHADER_STAGE_COMPUTE_BIT, std::move(computeFile));
+    return entry;
+}
+
+VansShaderEntry MakeRayTracingShaderEntry(std::string shaderName, std::string relativePath,
+    int pushConstantSize)
+{
+    VansShaderEntry entry;
+    entry.name = std::move(shaderName);
+    entry.relativePath = std::move(relativePath);
+    entry.kind = VansManagedShaderKind::RayTracing;
+    entry.pushConstantSize = pushConstantSize;
+    return entry;
+}
+
+void VansShaderManager::RegisterGraphicsShader(const std::string& shaderName, VansShaderEntry entry)
+{
+    RegisterShader(MakeGraphicsShaderEntry(shaderName, std::move(entry)));
 }
 
 void VansShaderManager::RegisterComputeShader(const std::string& shaderName, const std::string& relativePath, int pushConstantSize)
 {
-    VansShaderEntry entry;
-    entry.name = shaderName;
-    entry.relativePath = relativePath;
-    entry.kind = VansManagedShaderKind::Compute;
-    entry.pushConstantSize = pushConstantSize;
-    RegisterShader(std::move(entry));
+    RegisterShader(MakeComputeShaderEntry(shaderName, relativePath, pushConstantSize));
 }
 
 void VansShaderManager::RegisterComputeShaderFile(
@@ -58,23 +81,12 @@ void VansShaderManager::RegisterComputeShaderFile(
 	const std::string& computeFile,
 	int pushConstantSize)
 {
-	VansShaderEntry entry;
-	entry.name = shaderName;
-	entry.relativePath = relativePath;
-	entry.kind = VansManagedShaderKind::Compute;
-	entry.pushConstantSize = pushConstantSize;
-	entry.explicitStageFiles[VK_SHADER_STAGE_COMPUTE_BIT] = computeFile;
-	RegisterShader(std::move(entry));
+	RegisterShader(MakeComputeShaderEntry(shaderName, relativePath, pushConstantSize, computeFile));
 }
 
 void VansShaderManager::RegisterRayTracingShader(const std::string& shaderName, const std::string& relativePath, int pushConstantSize)
 {
-    VansShaderEntry entry;
-    entry.name = shaderName;
-    entry.relativePath = relativePath;
-    entry.kind = VansManagedShaderKind::RayTracing;
-    entry.pushConstantSize = pushConstantSize;
-    RegisterShader(std::move(entry));
+    RegisterShader(MakeRayTracingShaderEntry(shaderName, relativePath, pushConstantSize));
 }
 
 const VansShaderEntry* VansShaderManager::FindShaderEntry(const std::string& shaderName) const
@@ -162,20 +174,127 @@ bool VansShaderManager::LoadAll(const std::string& pathPrefix,
     bool allLoaded = true;
     for (auto& pair : m_Shaders)
     {
-        if (!LoadShaderRecord(pair.second, pathPrefix, defaultArtifactRoot, device))
+        if (pair.second.shader)
+            continue;
+        if (LoadShaderRecord(pair.second, pathPrefix, defaultArtifactRoot, device))
+            ++m_SourceRegistryRevision;
+        else
             allLoaded = false;
     }
     return allLoaded;
 }
 
-bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::string& pathPrefix,
-	const std::filesystem::path& defaultArtifactRoot, VkDevice& device)
+bool VansShaderManager::InstallProjectShaderPrograms(const std::vector<VansShaderEntry>& programs,
+    VkDevice& device, bool loadModules, std::string& error, std::vector<std::string>* addedNames)
 {
-    // Already loaded — skip re-initialisation (may be called from both
-    // engine init and scene load paths).
-    if (record.shader)
-        return true;
+    std::vector<VansShaderRecord> pending;
+    for (const auto& entry : programs)
+    {
+        const auto existing = m_Shaders.find(entry.name);
+        if (existing != m_Shaders.end() && (existing->second.shader || !loadModules))
+            continue;
 
+        VansShaderRecord candidate;
+        candidate.entry = entry;
+        candidate.projectOwned = true;
+        if (loadModules)
+        {
+            if (!LoadShaderRecord(candidate, "", {}, device))
+            {
+                error = "Project shader '" + entry.name + "' could not load: " + candidate.lastError;
+                return false;
+            }
+        }
+        else
+            candidate.pipelineDesc = BuildPipelineDesc(candidate.entry, candidate.entry.relativePath);
+        pending.push_back(std::move(candidate));
+    }
+
+    if (!pending.empty())
+    {
+        for (auto& record : pending)
+        {
+            auto name = record.entry.name;
+            if (m_Shaders.insert_or_assign(name, std::move(record)).second && addedNames)
+                addedNames->push_back(std::move(name));
+        }
+        ++m_SourceRegistryRevision;
+    }
+    return true;
+}
+
+const VansShaderEntry* VansShaderManager::FindProjectShaderEntryByAsset(const std::string& assetGuid) const
+{
+    if (assetGuid.empty())
+        return nullptr;
+    for (const auto& [name, record] : m_Shaders)
+    {
+        if (record.projectOwned && record.entry.assetGuid == assetGuid)
+            return &record.entry;
+    }
+    return nullptr;
+}
+
+bool VansShaderManager::PrepareProjectShaderReplacements(const std::vector<VansShaderEntry>& programs,
+    VkDevice& device, std::vector<VansPreparedProjectShaderReplacement>& replacements, std::string& error)
+{
+    error.clear();
+    std::vector<VansPreparedProjectShaderReplacement> staged;
+    staged.reserve(programs.size());
+    for (const auto& entry : programs)
+    {
+        const auto* previous = FindProjectShaderEntryByAsset(entry.assetGuid);
+        if (!previous)
+        {
+            error = "Project shader '" + entry.name + "' has no registered asset to replace";
+            return false;
+        }
+        VansPreparedProjectShaderReplacement replacement;
+        replacement.previousName = previous->name;
+        replacement.candidate.entry = entry;
+        replacement.candidate.projectOwned = true;
+        if (!LoadShaderRecord(replacement.candidate, "", {}, device, &replacement.artifact))
+        {
+            error = "Project shader '" + entry.name + "' could not prepare its new configuration: " +
+                replacement.candidate.lastError;
+            return false;
+        }
+        if (entry.kind == VansManagedShaderKind::Graphics &&
+            !ValidateGraphicsAttachmentBlends(replacement.candidate.pipelineDesc.graphicsState, error))
+        {
+            error = "Project shader '" + entry.name + "': " + error;
+            return false;
+        }
+        staged.emplace_back(std::move(replacement));
+    }
+    replacements = std::move(staged);
+    return true;
+}
+
+void VansShaderManager::CommitProjectShaderReplacementsAtIdle(
+    std::vector<VansPreparedProjectShaderReplacement>& replacements)
+{
+    if (replacements.empty())
+        return;
+    for (auto& replacement : replacements)
+    {
+        auto name = replacement.candidate.entry.name;
+        if (replacement.previousName != name)
+            m_Shaders.erase(replacement.previousName);
+        m_Shaders.insert_or_assign(name, std::move(replacement.candidate));
+        if (!Vans::VansShaderArtifactCache::IsCookedOnlyMode() &&
+            !Vans::VansShaderArtifactCache::Get().CommitActive(replacement.artifact))
+            VANS_LOG_WARN("[ShaderArtifact] Failed to commit active artifact for '" << name << "'");
+        VANS_LOG("[VansShaderManager] Published project shader configuration '" << name << "'");
+    }
+    ++m_SourceRegistryRevision;
+    replacements.clear();
+}
+
+bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::string& pathPrefix,
+	const std::filesystem::path& defaultArtifactRoot, VkDevice& device,
+    Vans::VansShaderArtifactSelection* deferredArtifact)
+{
     const std::string fullPath = pathPrefix + record.entry.relativePath;
     record.pipelineDesc = BuildPipelineDesc(record.entry, fullPath);
 
@@ -203,13 +322,13 @@ bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::st
 
     bool loaded = false;
     if (record.entry.kind == VansManagedShaderKind::RayTracing)
-        loaded = shader->InitRayTracingShader(device, fullPath, record.entry.explicitStageFiles);
+        loaded = shader->InitRayTracingShader(device, fullPath, record.entry.explicitStageFiles, deferredArtifact);
     else
-        loaded = shader->InitShader(device, fullPath, record.entry.explicitStageFiles);
+        loaded = shader->InitShader(device, fullPath, record.entry.explicitStageFiles, deferredArtifact);
 
     if (!loaded)
     {
-        record.status = record.shader ? VansShaderStatus::Fallback : VansShaderStatus::Broken;
+        record.status = VansShaderStatus::Broken;
         record.lastError = "initial compile/load failed: " + fullPath;
         VANS_LOG_ERROR("[VansShaderManager] " << record.lastError);
         return false;
@@ -224,7 +343,6 @@ bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::st
         ApplyGraphicsState(*graphics, record.pipelineDesc);
 
     record.shader = std::move(shader);
-    ++m_SourceRegistryRevision;
     record.status = VansShaderStatus::Valid;
     record.lastError.clear();
     return true;
@@ -335,7 +453,9 @@ bool VansShaderManager::ApplyCompiledShaderCandidate(
     }
 
     VansShaderRecord& record = it->second;
-    if (!record.shader->ReplaceShaderModulesFromSPIRV(stageSpirv, error))
+    const bool preserveMaterialPassInterface = record.projectOwned &&
+        record.entry.kind == VansManagedShaderKind::Graphics && !record.entry.materialPasses.empty();
+    if (!record.shader->ReplaceShaderModulesFromSPIRV(stageSpirv, preserveMaterialPassInterface, error))
     {
         record.status = VansShaderStatus::Fallback;
         record.lastError = error;
@@ -374,34 +494,6 @@ std::vector<VansShader*> VansShaderManager::GetLoadedShaderAssets() const
     return result;
 }
 
-bool VansShaderManager::ExportCookedShaderArtifacts(
-	const std::string& destinationRoot,
-	std::string& error) const
-{
-	std::vector<Vans::VansShaderCookProgram> programs;
-	for (const auto& pair : m_Shaders)
-	{
-		const VansShaderRecord& record = pair.second;
-		if (!record.shader || record.status != VansShaderStatus::Valid)
-			continue;
-		Vans::VansShaderCompileRequest request;
-		request.programId = record.entry.name;
-		request.sourceFolder = record.shader->GetShaderFolder();
-		request.artifactRoot = record.shader->GetArtifactRoot();
-		programs.push_back({
-			record.entry.name,
-			request.artifactRoot
-		});
-	}
-    // Cook lazy programs without creating runtime Vulkan modules while the feature is disabled.
-    auto* gi=FindComputeShader("GIPointLight");
-    if(gi&&!VansGIWorld::CookShaders(
-		std::filesystem::path(gi->GetShaderFolder()).parent_path().string(),
-		gi->GetArtifactRoot(),programs,error))return false;
-	return Vans::VansShaderArtifactCache::Get().ExportCookedArtifacts(
-		programs, destinationRoot, error);
-}
-
 void VansShaderManager::ReleaseLoadedShaderAssets()
 {
     bool changed = false;
@@ -414,6 +506,27 @@ void VansShaderManager::ReleaseLoadedShaderAssets()
         record.lastError.clear();
     }
     if (changed) ++m_SourceRegistryRevision;
+}
+
+bool VansShaderManager::HasProjectShaderPrograms() const
+{
+    return std::any_of(m_Shaders.begin(), m_Shaders.end(),
+        [](const auto& pair) { return pair.second.projectOwned; });
+}
+
+void VansShaderManager::ReleaseProjectShaderProgramsAtIdle()
+{
+    VANS_ASSERT_MAIN_THREAD();
+    const auto countBefore = m_Shaders.size();
+    for (auto shader = m_Shaders.begin(); shader != m_Shaders.end();)
+    {
+        if (shader->second.projectOwned)
+            shader = m_Shaders.erase(shader);
+        else
+            ++shader;
+    }
+    if (m_Shaders.size() != countBefore)
+        ++m_SourceRegistryRevision;
 }
 
 void VansShaderManager::Clear()

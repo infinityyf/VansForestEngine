@@ -43,9 +43,6 @@ namespace VansGraphics
 		uint32_t maxProbeCount = 256;
 		// 已保存规则布局的解析查询提示；自动布局始终使用真实表面需求。
 		float uniformSpacing = 7.0f;
-		// Influence-box edge length relative to each uniform grid cell.
-		// This does not change probe count or capture positions.
-		float uniformBoxSizeScale = 1.0f;
 		uint32_t uniformProbeResolution = 64;
 	};
 

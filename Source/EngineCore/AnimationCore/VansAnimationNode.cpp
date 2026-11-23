@@ -254,11 +254,10 @@ bool VansAnimationNode::ConfigureRetargetSource(
 
 	const VansCompiledAnimationRig* targetRig = m_Controller ? m_Controller->GetAnimationRig() : nullptr;
 	if (!targetRig || !m_RetargetProcessor.Build(
-		m_SourceSkeleton, m_Skeleton, *targetRig, m_RetargetDesc))
+		m_SourceSkeleton, m_Skeleton, *targetRig, m_RetargetDesc, &error))
 	{
-		error = targetRig
-			? "failed to build Source -> Target map"
-			: "target controller has no compiled Animation Rig";
+		if (!targetRig) error = "target controller has no compiled Animation Rig";
+		else if (error.empty()) error = "failed to build Source -> Target map";
 		VANS_LOG_WARN("[Retarget] " << m_Name << ": " << error);
 		m_SourceController.reset();
 		return false;
@@ -931,7 +930,7 @@ void VansAnimationNode::PrepareAnimationFrame(
 		{
 			const glm::mat4 ownerWorld = Vans::VansTransformStore::Read(m_TransformID).GetModelMatrix();
 			m_Controller->SetOwnerWorldTransform(ownerWorld);
-			m_SourceController->SetOwnerWorldTransform(ownerWorld*m_RetargetProcessor.GetSourceToTargetModelTransform());
+			m_SourceController->SetOwnerWorldTransform(GetRetargetSourceWorldTransform(ownerWorld));
 		}
 
 		if (!retargetSourceFramePrepared)
@@ -1127,6 +1126,11 @@ void VansAnimationNode::Update(const VansAnimationFrameContext& context)
 	ResolveAnimationWorldQueries({});
 }
 
+glm::mat4 VansAnimationNode::GetRetargetSourceWorldTransform(const glm::mat4& ownerWorld) const
+{
+	return ownerWorld * m_RetargetProcessor.GetSourceToTargetModelTransform();
+}
+
 void VansAnimationNode::PrepareCharacterMotionFrame(
 	float deltaTime, const Vans::VansCharacterTrajectory& trajectory)
 {
@@ -1140,7 +1144,7 @@ void VansAnimationNode::PrepareCharacterMotionFrame(
 			Vans::VansTransformStore::Read(m_TransformID).GetModelMatrix();
 		m_Controller->SetOwnerWorldTransform(ownerWorld);
 		characterMotionController->SetOwnerWorldTransform(UsesRetargetSource()
-			? ownerWorld*m_RetargetProcessor.GetSourceToTargetModelTransform() : ownerWorld);
+			? GetRetargetSourceWorldTransform(ownerWorld) : ownerWorld);
 	}
 	if (UsesRetargetSource())
 	{

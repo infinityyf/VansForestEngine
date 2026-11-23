@@ -1,7 +1,6 @@
 #pragma once
 #include "../RenderCore/VansCamera.h"
 #include "../RenderCore/VansGraphicsDevice.h"
-#include "../../Application/VansBasicWindow.h"
 #include "VansEditorWindowCatalog.h"
 #include "VansEditorWindowRegistry.h"
 #include "VansEditorPackageSession.h"
@@ -14,6 +13,7 @@
 #include <cstdint>
 #include <string>
 #include <memory>
+#include <optional>
 #include <vector>
 
 struct ImVec2;
@@ -21,6 +21,7 @@ struct ImVec2;
 namespace Vans
 {
     class IVansEditorAPIHost;
+    class VansRuntimeWindow;
     class VansSceneDocument;
     class VansSceneEditService;
 }
@@ -28,6 +29,7 @@ namespace Vans
 namespace Vans::EditorAPI
 {
 	class IEngineEditorAPI;
+	struct RenderTextureSourceInfo;
 	enum class RuntimeSceneLoadMode;
 }
 
@@ -39,6 +41,8 @@ namespace Vans::EditorAPI
 
 namespace VansGraphics
 {
+	enum class VansEditorAuthoringCommand;
+	class VansEditorWorkspaces;
 	class VansAnimGraphEditorWindow;
 	class VansSceneAnimationPreviewWindow;
 	class VansBoneMaskEditorWindow;
@@ -79,25 +83,24 @@ namespace VansGraphics
 	class VansEditorWindow
 	{
 	public:
-		static bool CreateVansEditorWindow(int width, int height, GRAPHICS_API api);
-		static VansBasicWindow& NativeWindow();
+		static bool InitializeEditorShell(Vans::VansRuntimeWindow& window);
+		static void ShutdownEditorShell();
 		static void EnableSkeletonDebugForAutomation();
 		static void AttachEditorAPIHost(Vans::IVansEditorAPIHost& host);
 		static void DetachEditorAPIHost(Vans::IVansEditorAPIHost& host);
 
 		static void StartEditorLoop(
+			Vans::VansRuntimeWindow& window,
 			VansGraphics::VansCamera& camera,
 			VansGraphics::VansRenderSystem& renderSystem);
-
-		static std::unique_ptr<IVansRenderFrameOverlay> DrawEditorWindows(VansGraphicsDevice& device);
-
-		static void DestroyVansEditorWindow();
 
 		static Vans::VansSceneDocument* GetSceneDocument();
 		static Vans::VansSceneEditService* GetSceneEditService();
 		static Vans::EditorAPI::IEngineEditorAPI* GetEditorAPI();
 		static bool IsWindowOpen(VansEditorWindowId id);
 		static bool* WindowOpenState(VansEditorWindowId id);
+		static void OpenAndFocusWindow(VansEditorWindowId id);
+		static void OpenRenderTexturePreview(const Vans::EditorAPI::RenderTextureSourceInfo& source);
 		static bool DrawSceneAnimationPreviewViewportHandle(
 			Vans::EditorAPI::IEngineEditorAPI& editorAPI,
 			VansCamera* camera,
@@ -129,6 +132,8 @@ namespace VansGraphics
 	private:
 
 		static void CreateWindowComponents();
+		static std::unique_ptr<IVansRenderFrameOverlay> DrawEditorWindows(
+			VansGraphicsDevice& device, Vans::VansRuntimeWindow& window);
 
 		/// 处理延迟场景加载（从主循环中提取）
 		static void ProcessPendingSceneLoad();
@@ -145,6 +150,7 @@ namespace VansGraphics
 
 		/// 查询当前是否处于编辑模式（非 Playing / Paused）
 		static bool IsEditing();
+		static bool IsSceneDocumentDirty();
 
 		template <typename T>
 		static T* Window()
@@ -160,21 +166,33 @@ namespace VansGraphics
 		// Inspector windows. Dispatch is by current canonical extension.
 		static void OpenAnimationAsset(const std::string& sourcePath);
 		static void OpenAssetForAuthoring(const std::string& sourcePath);
+		static void SetGAFDebuggerAuthoringSource(const std::string& sourcePath);
+		static void OpenUIAssetPreview(const std::filesystem::path& sourcePath);
+		static void OpenConsoleWithFilter(std::string query);
 		static void OpenTimelineInstance(const std::string& sourcePath, const std::string& ownerEntityGuid);
 
 	private:
 
 		static Vans::IVansEditorAPIHost* m_EditorAPIHost;
 		static VansEditorWindowCatalog m_WindowCatalog;
+		static VansEditorWorkspaces m_Workspaces;
 		static VansEditorWindowRegistry m_WindowRegistry;
 		static VansEditorPackageSession m_PackageSession;
 		static VansEditorPrefabSession m_PrefabSession;
 		static VansEditorProjectSession m_ProjectSession;
 		static VansEditorSceneDocumentSession m_SceneDocumentSession;
+		struct PendingInspectorSave
+		{
+			VansEditorAuthoringCommand command;
+			const Vans::VansSceneDocument* document;
+			std::string documentToken;
+			std::uint64_t originState;
+		};
+		static std::optional<PendingInspectorSave> m_PendingInspectorSave;
 		static VansEditorSceneLoadSession m_SceneLoadSession;
 		static VansEditorDebugViewState m_DebugViewState;
 		static std::unique_ptr<VansEditorConfiguration> m_EditorConfiguration;
-		static VansBasicWindow m_VansEditorWindow;
+		static std::string m_WindowTitle;
 		static std::uint64_t m_RuntimeMultiMeshExpansionScannedStateId;
 
 	};

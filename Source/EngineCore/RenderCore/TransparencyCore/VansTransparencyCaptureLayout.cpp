@@ -348,8 +348,9 @@ namespace VansGraphics
         const auto counts=stats+VANS_TRANSPARENCY_METADATA_STATS_WORDS,query=counts+pixels;
         const auto identity=query+tiles,indirect=identity+4u;
         const auto admission=indirect+3u;
+        const auto activeTileMaskWords=(tiles+31u)/32u;
         const auto metadataWords=admission+VANS_TRANSPARENCY_ADMISSION_WORDS+tiles+
-            VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS*VANS_TRANSPARENCY_BUDGET_BAND_WORDS+1u;
+            VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS*VANS_TRANSPARENCY_BUDGET_BAND_WORDS+1u+activeTileMaskWords;
         const auto metadata=metadataWords*4u;
         const auto readback=(VANS_TRANSPARENCY_METADATA_HEADER_WORDS+4u+VANS_TRANSPARENCY_METADATA_STATS_WORDS+pixels+2u*tiles)*4u;
         if(metadataWords>UINT32_MAX || metadata>maximumStorageBufferRange || metadata>budgetBytes)

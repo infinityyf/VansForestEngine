@@ -239,12 +239,16 @@ namespace Vans
 		VansShaderArtifactPrepareResult prepared =
 			VansShaderArtifactCache::Get().Prepare(program.request, false);
 		VansShaderCompileResult& compileResult = prepared.compileResult;
-		if (!compileResult.success)
+		const auto keepRetryDependencies = [&]()
 		{
 			AppendUniquePaths(program.resolvedDependencies, compileResult.dependencies.resolvedDependencies);
 			AppendUniquePaths(program.unresolvedDependencies, compileResult.dependencies.unresolvedDependencies);
 			RebuildDependencyIndex();
 			AddDependencyWatches(program);
+		};
+		if (!compileResult.success)
+		{
+			keepRetryDependencies();
 			for (const std::string& diagnostic : compileResult.diagnostics)
 				VANS_LOG_ERROR("[ShaderHotReload] " << programId << ": " << diagnostic);
 			return;
@@ -266,6 +270,7 @@ namespace Vans
 			engineAPI.ApplyShaderCandidateAtRenderSafePoint(package);
 		if (!applyResult.applied)
 		{
+			keepRetryDependencies();
 			VANS_LOG_ERROR("[ShaderHotReload] Failed to apply '" << programId
 				<< "' revision " << program.sourceRevision << ": " << applyResult.error);
 			return;

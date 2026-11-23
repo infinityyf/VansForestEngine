@@ -1,9 +1,8 @@
 #pragma once
 
-#include "../AssetCore/VansAssetDatabase.h"
+#include "VansSceneProjectContext.h"
 
 #include <array>
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -17,14 +16,13 @@ namespace Vans
 		bool yawOnly);
 
 	struct VansSerializedValue;
+	class VansValidatedSceneSnapshot;
 	struct VansSceneContentBuildPlan;
 	struct VansSceneMaterialConfig;
 	struct VansMaterialAuthoringAsset;
 	struct VansSceneAuthoringEntityProjection;
 	struct VansSceneRenderNodeConfig;
 	struct VansSceneLocalVolumetricFogComponentConfig;
-	using VansSceneAssetRecordResolver =
-		std::function<std::optional<VansAssetRecord>(VansAssetGuid)>;
 
 	class VansSceneRuntimeProjection
 	{
@@ -35,7 +33,7 @@ namespace Vans
 			VansSceneLocalVolumetricFogComponentConfig& outConfig);
 
 		static VansSceneMaterialConfig ProjectMaterial(VansAssetGuid guid,
-			const VansMaterialAuthoringAsset& asset);
+			const VansMaterialAuthoringAsset& asset, const VansAssetObjectRepository& repository);
 
 		static bool ProjectModelRenderer(const VansSerializedValue& sceneRoot,
 			const std::string& entityGuid, VansSceneRenderNodeConfig& outRender);
@@ -52,14 +50,13 @@ namespace Vans
 		// synthesizing a complete Scene document. Used by editor/runtime entity creation.
 		static bool BuildRuntimeSceneEntityPlan(
 			const VansSerializedValue& entities,
-			const std::string& projectRoot,
 			const VansSceneAssetRecordResolver& resolveAssetRecord,
 			VansSceneContentBuildPlan& outPlan,
 			std::string& outError);
 
 		static bool BuildRuntimeSceneContentPlan(
-			const VansSerializedValue& sceneRoot,
-			const std::string& projectRoot,
+			const VansValidatedSceneSnapshot& document,
+			const VansSceneProjectContext& project,
 			VansSceneContentBuildPlan& outPlan,
 			std::string& outError,
 			const std::vector<std::string>& materialGuids = {});

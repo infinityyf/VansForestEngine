@@ -2,6 +2,7 @@
 #include "MeshGeometryGpuContractTests.h"
 #define VK_NO_PROTOTYPES
 #include "../Graphics/Vulkan/VansVKFunctions.h"
+#include "../EngineCore/AssetCore/Importers/VansStaticMeshSource.h"
 #include "../EngineCore/RenderCore/GeometryCore/VansMeshGeometryReadback.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
@@ -129,9 +130,7 @@ bool TestMeshGeometryGpuContract(bool deviceOnly,
 {
     try
     {
-#ifndef _DEBUG
-        Check(false, "This native Vulkan validation contract requires a Debug build");
-#endif
+        // Release 同样暴露 debug-utils；下面仍强制验证层和真实 messenger，不能仅按配置拒绝。
         errors = 0;
         std::cout << "[MeshGeometryGPU] PID=" << GetCurrentProcessId() << " deviceOnly=" << deviceOnly << std::endl;
         _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
@@ -188,6 +187,18 @@ bool TestMeshGeometryGpuContract(bool deviceOnly,
             Check(VansMeshGeometryReadback::Read(*device, {&procedural, &imported}, output, error), error);
             std::cerr << "[MeshGeometryGPU] Batched readback finished" << std::endl;
             Check(output.size() == 2, "Batch readback lost a mesh");
+            Vans::VansTriangleMeshData cpuMesh;
+            Check(Vans::ReadStaticMeshTriangles(input.path, false, 1.0f, cpuMesh, error), error);
+            Check(cpuMesh.indices == output[1].indices && cpuMesh.VertexCount() == output[1].positions.size(),
+                "CPU-only import and Vulkan upload disagreed on vertex or index ordering");
+            for (std::size_t vertex = 0; vertex < cpuMesh.VertexCount(); ++vertex)
+            {
+                const auto offset = vertex * 3u;
+                const glm::vec3 position(cpuMesh.positions[offset],
+                    cpuMesh.positions[offset + 1], cpuMesh.positions[offset + 2]);
+                Check(position == output[1].positions[vertex],
+                    "CPU-only import and Vulkan upload disagreed on vertex position");
+            }
             for (const auto& mesh : output)
             {
                 Check(mesh.positions.size() == 3 && mesh.normals.size() == 3 && mesh.indices.size() == 3, "Readback geometry sizes");

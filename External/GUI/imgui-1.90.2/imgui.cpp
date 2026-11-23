@@ -3714,6 +3714,32 @@ void ImGui::RenderFrame(ImVec2 p_min, ImVec2 p_max, ImU32 fill_col, bool borders
 {
     ImGuiContext& g = *GImGui;
     ImGuiWindow* window = g.CurrentWindow;
+    // ForestEditor: the square, opaque-shadow theme opts into classic bevels.
+    // Behaviour/IDs are unchanged. Default upstream styles keep their renderer.
+    if (borders && rounding == 0.0f && g.Style.FrameBorderSize > 0.0f && g.Style.Colors[ImGuiCol_BorderShadow].w > 0.0f)
+    {
+        const bool inset = fill_col == GetColorU32(ImGuiCol_FrameBg) ||
+            fill_col == GetColorU32(ImGuiCol_FrameBgHovered) || fill_col == GetColorU32(ImGuiCol_FrameBgActive) ||
+            fill_col == GetColorU32(ImGuiCol_ButtonActive);
+        const ImVec4 fill = ColorConvertU32ToFloat4(fill_col);
+        ImVec4 upper = inset ? fill : ImLerp(fill, g.Style.Colors[ImGuiCol_Border], 0.16f);
+        ImVec4 lower = inset ? fill : ImLerp(fill, g.Style.Colors[ImGuiCol_BorderShadow], 0.18f);
+        upper.w = lower.w = fill.w;
+        window->DrawList->AddRectFilledMultiColor(p_min, p_max,
+            ColorConvertFloat4ToU32(upper), ColorConvertFloat4ToU32(upper),
+            ColorConvertFloat4ToU32(lower), ColorConvertFloat4ToU32(lower));
+        const float edge = g.Style.FrameBorderSize;
+        const ImU32 light = GetColorU32(ImGuiCol_Border);
+        const ImU32 dark = GetColorU32(ImGuiCol_BorderShadow);
+        window->DrawList->AddRect(p_min, p_max, dark, 0.0f, 0, edge);
+        const ImVec2 a = p_min + ImVec2(edge, edge);
+        const ImVec2 b = p_max - ImVec2(edge, edge);
+        window->DrawList->AddLine(a, ImVec2(b.x, a.y), inset ? dark : light, edge);
+        window->DrawList->AddLine(a, ImVec2(a.x, b.y), inset ? dark : light, edge);
+        window->DrawList->AddLine(ImVec2(a.x, b.y), b, inset ? light : dark, edge);
+        window->DrawList->AddLine(ImVec2(b.x, a.y), b, inset ? light : dark, edge);
+        return;
+    }
     window->DrawList->AddRectFilled(p_min, p_max, fill_col, rounding);
     const float border_size = g.Style.FrameBorderSize;
     if (borders && border_size > 0.0f)
@@ -6864,8 +6890,18 @@ void ImGui::RenderWindowDecorations(ImGuiWindow* window, const ImRect& title_bar
 
 // When inside a dock node, this is handled in DockNodeCalcTabBarLayout() instead.
 // Render title text, collapse button, close button
+const char* ImGui::GetWindowDisplayName(const ImGuiWindow* window, const char* submitted_name)
+{
+    const char* name = submitted_name ? submitted_name : window->Name;
+    if (GImGui->WindowDisplayNameFn)
+        if (const char* caption = GImGui->WindowDisplayNameFn(name))
+            return caption;
+    return name;
+}
+
 void ImGui::RenderWindowTitleBarContents(ImGuiWindow* window, const ImRect& title_bar_rect, const char* name, bool* p_open)
 {
+    name = GetWindowDisplayName(window, name);
     ImGuiContext& g = *GImGui;
     ImGuiStyle& style = g.Style;
     ImGuiWindowFlags flags = window->Flags;
@@ -18015,7 +18051,7 @@ static void ImGui::DockNodeUpdateTabBar(ImGuiDockNode* node, ImGuiWindow* host_w
 
             // Note that TabItemEx() calls TabBarCalcTabID() so our tab item ID will ignore the current ID stack (rightly so)
             bool tab_open = true;
-            TabItemEx(tab_bar, window->Name, window->HasCloseButton ? &tab_open : NULL, tab_item_flags, window);
+            TabItemEx(tab_bar, GetWindowDisplayName(window), window->HasCloseButton ? &tab_open : NULL, tab_item_flags, window);
             if (!tab_open)
                 node->WantCloseTabId = window->TabId;
             if (tab_bar->VisibleTabId == window->TabId)
@@ -18471,7 +18507,7 @@ static void ImGui::DockNodePreviewDockRender(ImGuiWindow* host_window, ImGuiDock
                 if (!tab_bar_rect.Contains(tab_bb))
                     overlay_draw_lists[overlay_n]->PushClipRect(tab_bar_rect.Min, tab_bar_rect.Max);
                 TabItemBackground(overlay_draw_lists[overlay_n], tab_bb, tab_flags, overlay_col_tabs);
-                TabItemLabelAndCloseButton(overlay_draw_lists[overlay_n], tab_bb, tab_flags, g.Style.FramePadding, payload_window->Name, 0, 0, false, NULL, NULL);
+                TabItemLabelAndCloseButton(overlay_draw_lists[overlay_n], tab_bb, tab_flags, g.Style.FramePadding, GetWindowDisplayName(payload_window), 0, 0, false, NULL, NULL);
                 if (!tab_bar_rect.Contains(tab_bb))
                     overlay_draw_lists[overlay_n]->PopClipRect();
             }

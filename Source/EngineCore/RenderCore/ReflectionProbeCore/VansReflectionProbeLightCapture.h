@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../ShadowCore/VansWorldShadowCache.h"
+#include "../BRDFData/VansLightFrameTypes.h"
 #include "../GeometryCore/VansRenderBoundsIndex.h"
 #include "../ShadowCore/VansPunctualShadowTypes.h"
 #include "../VulkanCore/VansRenderPass.h"
@@ -65,6 +66,14 @@ namespace VansGraphics
             uint32_t viewCount;
         };
 
+        struct RectLight
+        {
+            VansPunctualShadowLightInput shadow;
+            VansRectLightGPU values;
+            uint32_t cookieSlot;
+            uint32_t viewCount;
+        };
+
         bool RecordCasters(VansScene& scene, VansVKCommandBuffer& command, const glm::mat4& matrix,
             VkRect2D area, uint32_t view, uint32_t cullingMask, uint32_t shadowMask,
             const std::vector<VansReflectionTreeBatch>& treeBatches);
@@ -74,6 +83,7 @@ namespace VansGraphics
         VansRenderBoundsIndex m_CasterBounds;
         std::map<uint32_t, VansWorldShadowInput> m_CasterExtents;
         std::vector<PunctualLight> m_PunctualLights;
+        std::vector<RectLight> m_RectLights;
         uint32_t m_ViewCapacity = 0;
         uint32_t m_TileSize = 0;
         uint32_t m_TilesPerRow = 0;

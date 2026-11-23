@@ -186,13 +186,13 @@ public:
             metadata["worldShadow"]={{"valid",data.state.x},{"layer",data.state.y},{"resolution",data.state.z},
                 {"worldTexel",data.sampling.x},{"depthScale",data.sampling.y}};
             unsigned checkedBounds=0;
-            for(const auto& input:device.GetCurrentRenderSceneSnapshot().mainCameraCullInputs)
-                if(input.hasBounds)
+            for(const auto& input:device.GetCurrentRenderSceneSnapshot().mainCameraCull.Inputs())
+                if(const auto detail=device.ResolveCurrentMainCameraCullData(input);detail.bounds && detail.bounds->IsValid())
                 {
                     const auto* caster=device.FindCurrentShadowCaster(input.proxy);
                     if(caster && caster->hasBounds)
                     {
-                        Check(!RenderBoundsChanged(input.bounds,caster->bounds,1.e-6f),"Main and shadow consumers disagree on current frame bounds");
+                        Check(!RenderBoundsChanged(*detail.bounds,caster->bounds,1.e-6f),"Main and shadow consumers disagree on current frame bounds");
                         ++checkedBounds;
                     }
                 }
@@ -207,7 +207,8 @@ public:
             return true;
         }
         auto& receiver = manager->m_GIReceiverVisibility;
-        Buffer(device, "receiver", receiver.current, receiver.current.GetBufferSize());
+        const auto& published = receiver.PublishedBuffer();
+        Buffer(device, "receiver", published, published.GetBufferSize());
         Buffer(device, "receiverCounters", receiver.work, 16);
         Buffer(device, "receiverBias", receiver.bias, receiver.bias.GetBufferSize());
         const auto* probeStates = device.GetRayTracingContext().GetGIRegionProbeStateBuffer(0);

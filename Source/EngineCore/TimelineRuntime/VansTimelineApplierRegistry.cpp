@@ -134,7 +134,7 @@ void VansTimelineApplierRegistry::Apply(
 		writerIdentity.completion = output.completion;
 		output.writer = writers.Acquire(writerIdentity);
 		VansTimelineApplyContext context{ timeline, *track, section, output.session, output.root,
-			output.sessionKind, output.writer, output.order, output.blendMode, output.completion };
+			output.editorPreview, output.writer, output.order, output.blendMode, output.completion };
 		context.scope = scope ? &scope : nullptr;
 		context.bindings = &bindings;
 		context.diagnostics = &diagnostics;

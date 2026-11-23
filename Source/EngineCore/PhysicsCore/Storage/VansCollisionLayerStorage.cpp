@@ -4,7 +4,10 @@
 #include "../VansCollisionLayerConfig.h"
 #include "../../AssetCore/Storage/VansJsonFileStorage.h"
 
-#include <filesystem>
+#include "../../AssetCore/Storage/VansFileStorage.h"
+#include "../../IOCore/VansReadFile.h"
+#include "../../Util/VansFileFingerprint.h"
+
 #include <nlohmann/json.hpp>
 
 namespace VansEngine
@@ -12,13 +15,24 @@ namespace VansEngine
 	VansCollisionLayerLoadStatus VansCollisionLayerStorage::Load(
 		const std::string& path,
 		VansCollisionLayerConfig& config,
-		std::string& error)
+		std::string& error,
+		Vans::VansFileReadSnapshot* snapshot)
 	{
-		if (!std::filesystem::exists(path))
+		if (snapshot)
+			*snapshot = {};
+		Vans::VansReadFileLease file;
+		if (const auto open = Vans::VansOpenRead(path, file))
+		{
+			Vans::VansIOAudit::Record(Vans::VansIOAudit::CurrentContext(), Vans::VansIOOperation::Read, path, false);
+			error = open.Message();
+			if (open.code != Vans::VansIOErrorCode::NotFound)
+				return VansCollisionLayerLoadStatus::ReadFailed;
+			if (snapshot)
+				snapshot->state = Vans::VansFileReadSnapshot::State::Missing;
 			return VansCollisionLayerLoadStatus::Missing;
-
+		}
 		nlohmann::json root;
-		if (!Vans::VansJsonFileStorage::Read(path, root, error))
+		if (!Vans::VansJsonFileStorage::Read(file, path, root, error, snapshot))
 			return VansCollisionLayerLoadStatus::ReadFailed;
 
 		if (!VansCollisionLayerJsonCodec::Decode(root, config, error))

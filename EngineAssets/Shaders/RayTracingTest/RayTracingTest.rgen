@@ -36,14 +36,14 @@ void main()
     if ((work.w & (GI_WORK_REUSE_GEOMETRY|GI_WORK_DEFERRED)) != 0u) return;
     uint directionCount=GI_WorkRayCount(activeProbeLinear);
     if(localRay>=directionCount)return;
-    ivec3 probeIndex = GI_WorkProbeCoordinate(GI_ProbeStateAddress(giProbeWork.header.z,work.x), probeCounts);
+    uint stateAddress=GI_ProbeStateAddress(giProbeWork.header.z,work.x);
+    ivec3 probeIndex = GI_WorkProbeCoordinate(stateAddress, probeCounts);
 
     vec3 volumeMin = giDispatch.regionParams.xyz - vec3(probeCounts) * giDispatch.gridParams.xyz * 0.5;
-    uint probeLinear = work.x;
-    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,probeLinear,
-        probeStates.states[GI_ProbeStateAddress(giProbeWork.header.z,probeLinear)].relocationAndConfidence.xyz))return;
+    vec3 traceOffset=probeStates.states[stateAddress].relocationAndConfidence.xyz;
+    if((work.w&GI_WORK_SUPPORT_VALIDATED)==0u && !GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,traceOffset))return;
     vec3 probeWorld = GI_LayoutProbePosition(giProbeWork.header.z, work.x, probeCounts, volumeMin, giDispatch.gridParams.xyz) +
-        probeStates.states[GI_ProbeStateAddress(giProbeWork.header.z,probeLinear)].relocationAndConfidence.xyz;
+        traceOffset;
     vec3 rayDirection = GI_ProbeRayDirection(localRay, directionCount);
     // Alpha-tested surfaces use the program's any-hit stage.  Fully transparent
     // materials are excluded from the GI TLAS during scene construction.

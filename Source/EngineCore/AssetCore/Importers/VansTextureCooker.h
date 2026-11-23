@@ -11,6 +11,7 @@
 namespace Vans
 {
 class VansReadFileLease;
+struct VansFileFingerprint;
 
 struct VansCookedTextureData
 {
@@ -39,11 +40,15 @@ struct VansTextureCookResult
 class VansTextureCooker
 {
 public:
+    static std::uint64_t InputKey(const std::filesystem::path& sourcePath,
+        const VansAssetMeta& meta, std::uint64_t sourceHash);
+    static bool IsArtifactCurrent(const std::filesystem::path& artifactPath, std::uint64_t inputKey);
+
     static VansTextureCookResult CookIfNeeded(
         const std::filesystem::path& sourcePath,
-        const std::filesystem::path& metaPath,
         const VansAssetMeta& meta,
-        const std::filesystem::path& artifactRoot);
+        const std::filesystem::path& artifactRoot,
+        const VansFileFingerprint& source);
 
     static bool LoadArtifact(
         const std::filesystem::path& artifactPath,
@@ -58,7 +63,5 @@ public:
         std::string& error,
         std::uint32_t maxResidentDimension = 0);
 
-private:
-    static bool IsEligible(const std::filesystem::path& sourcePath, const VansAssetMeta& meta);
 };
 }

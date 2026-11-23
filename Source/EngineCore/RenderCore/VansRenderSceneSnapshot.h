@@ -9,6 +9,7 @@
 #include "../ParticleCore/VansParticleFrameData.h"
 #include "../RuntimeCore/VansGenerationPool.h"
 #include "SkyLightingCore/VansSkyLightingTypes.h"
+#include "AtmosphereCore/VansAtmosphereTypes.h"
 
 #include "VansRenderBounds.h"
 #include "TextureStreaming/VansTextureStreamDemand.h"
@@ -27,10 +28,14 @@
 #include "../PcgCore/VansPcgBatchPlan.h"
 #include "../PcgCore/VansPcgSplineField.h"
 
+#include <cstddef>
+#include <memory>
 #include <cstdint>
+#include <string_view>
 #include <glm/glm.hpp>
 #include "WeatherCore/VansSurfaceWeather.h"
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace VansEngine {struct VansClothPreparedMesh;}
@@ -63,14 +68,74 @@ namespace VansGraphics
 		float maxScreenCoverageForCull = 0.65f;
 	};
 
-	// Main 提取 camera-independent candidate value；frustum/HiZ/history 仍由 RT 决定。
+	// 静态项的 OBB 与诊断名称由 RT 代理持有，其余候选随帧传递完整值。
 	struct VansRenderMainCameraCullInput final
 	{
+		static constexpr std::uint32_t Retained = UINT32_MAX;
 		VansRenderProxyHandle proxy;
+		std::uint32_t detailIndex = Retained;
+		VansMainCameraCullClass cullClass = VansMainCameraCullClass::Opaque;
+	};
+
+	struct VansRenderMainCameraCullDetail final
+	{
 		std::string nodeName;
 		VansRenderBounds bounds;
-		VansMainCameraCullClass cullClass = VansMainCameraCullClass::Opaque;
-		bool hasBounds = false;
+	};
+
+	class VansRenderMainCameraCullList final
+	{
+	public:
+		VansRenderMainCameraCullList() = default;
+		VansRenderMainCameraCullList(const VansRenderMainCameraCullList&) = default;
+		VansRenderMainCameraCullList(VansRenderMainCameraCullList&&) noexcept = default;
+		VansRenderMainCameraCullList& operator=(VansRenderMainCameraCullList other) noexcept
+		{
+			m_Inputs.swap(other.m_Inputs);
+			m_Details.swap(other.m_Details);
+			return *this;
+		}
+
+		void Reserve(std::size_t inputs, std::size_t details)
+		{
+			m_Inputs.reserve(inputs);
+			m_Details.reserve(details);
+		}
+
+		bool AppendRetained(VansRenderProxyHandle proxy, VansMainCameraCullClass cullClass)
+		{
+			if (!proxy.IsValid())
+				return false;
+			m_Inputs.push_back({proxy, VansRenderMainCameraCullInput::Retained, cullClass});
+			return true;
+		}
+
+		bool AppendDetailed(VansRenderProxyHandle proxy, VansMainCameraCullClass cullClass,
+			VansRenderMainCameraCullDetail detail)
+		{
+			if (!proxy.IsValid() || m_Details.size() >= VansRenderMainCameraCullInput::Retained)
+				return false;
+			detail.bounds.valid = detail.bounds.IsValid();
+			const auto index = static_cast<std::uint32_t>(m_Details.size());
+			m_Inputs.push_back({proxy, index, cullClass});
+			try
+			{
+				m_Details.push_back(std::move(detail));
+			}
+			catch (...)
+			{
+				m_Inputs.pop_back();
+				throw;
+			}
+			return true;
+		}
+
+		const std::vector<VansRenderMainCameraCullInput>& Inputs() const { return m_Inputs; }
+		const std::vector<VansRenderMainCameraCullDetail>& Details() const { return m_Details; }
+
+	private:
+		std::vector<VansRenderMainCameraCullInput> m_Inputs;
+		std::vector<VansRenderMainCameraCullDetail> m_Details;
 	};
 
 	struct VansRenderFeatureFrameFlags final
@@ -100,7 +165,6 @@ namespace VansGraphics
 		VansRenderProxyHandle proxy;
 		VansRenderBounds bounds;
 		uint32_t shadowCasterMask = 0xffffffffu;
-		std::uint8_t directionalCascadeMask = AllDirectionalCascades; // Derived when the frame packet is built.
 		bool dynamic = false;
 		bool hasBounds = false;
 	};
@@ -121,14 +185,17 @@ namespace VansGraphics
 
 	// Main-owned, structured light values. Backend resolves punctual-shadow meta
 	// indices and packs the exact shader ABI only after its shadow state is ready.
+	namespace WorldLightIndex { struct Index; }
+
 	struct VansRenderLightFrameData final
 	{
         VansSkyLightingFrame skyLighting;
         VansLightCookieFrame cookies;
-		std::vector<VansDirectionalLight> directionalLights;
+		std::vector<VansDirectionalLightGPU> directionalLights;
 		std::vector<VansPointLight> pointLights;
 		std::vector<VansSpotLight> spotLights;
-		std::vector<VansRectLight> rectLights;
+		std::vector<VansRectLightGPU> rectLights;
+		std::shared_ptr<const WorldLightIndex::Index> worldLightIndex;
 		uint32_t punctualShadowMapWidth = 0;
 		float frameSequence = 0.0f;
 		bool prepared = false;
@@ -265,6 +332,7 @@ namespace VansGraphics
 		bool sceneReady = false;
 		bool reflectionProbeIsolatedDebugOutput = false;
 		VansRenderLightFrameData light;
+		VansAtmosphereLightingFrame atmosphereLighting{};
 		std::vector<VansRenderTransformFrameData> transforms;
 		std::vector<VansRenderAnimationFrameData> animations;
 		struct DrawLod
@@ -291,12 +359,24 @@ namespace VansGraphics
 		std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> splineFieldUpdate;
 		std::vector<std::shared_ptr<const Vans::VansPcgBatchUpdate>> vegetationUpdates;
 		VansMainCameraHiZCullSettings mainCameraHiZCullSettings;
-		std::vector<VansRenderMainCameraCullInput> mainCameraCullInputs;
+		VansRenderMainCameraCullList mainCameraCull;
 		std::vector<VansTextureStreamDemand> textureDemand;
 		std::vector<VansRenderShadowCasterInput> shadowCasters;
 		VansRenderPunctualShadowFrameInput punctualShadow;
 		// RenderThread 接管快照所有权后可在录制前填充 jobs；Main 发布时必须为空。
 		std::vector<VansPunctualShadowRenderJob> punctualShadowJobs;
 		VansRenderFeatureFrameFlags features;
+
+		VansRenderMainCameraCullDataView ResolveMainCameraCullData(
+			const VansRenderMainCameraCullInput& input, const VansRenderWorld& world) const
+		{
+			if (input.detailIndex == VansRenderMainCameraCullInput::Retained)
+				return world.ResolveMainCameraCullData(input.proxy);
+			const auto& details = mainCameraCull.Details();
+			if (input.detailIndex >= details.size())
+				return {};
+			const auto& detail = details[input.detailIndex];
+			return {detail.nodeName, detail.bounds.valid ? &detail.bounds : nullptr};
+		}
 	};
 }

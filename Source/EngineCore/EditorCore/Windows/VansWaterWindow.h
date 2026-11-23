@@ -18,6 +18,11 @@ namespace VansGraphics
     class VansWaterWindow : public VansBaseWindowComponent
     {
     private:
+        int m_WaterLayer = 0;
+        int m_DetailMip = 0;
+        int m_BackgroundMip = 0;
+        int m_FftLod = 0;
+        int m_FftField = 0;
         void ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI) override;
         void ApplyPreset(Vans::EditorAPI::WaterSettingsSnapshot& settings, const WaterPreset& preset);
     };

@@ -4,6 +4,7 @@
 #include "../../SceneCore/VansSceneRenderSettingsConfig.h"
 
 #include <cstdint>
+#include <cstddef>
 #include <glm/glm.hpp>
 
 namespace VansGraphics
@@ -42,6 +43,14 @@ namespace VansGraphics
 		glm::vec4 diskParameters;
 	};
 
+	// 与发布帧共用同一值类型，天空/云不读取可变光源或场景有效直射强度。
+	struct alignas(16) VansAtmosphereLightingFrame
+	{
+		glm::vec4 preparedMainLightDirectionAndValidity{0.0f, 1.0f, 0.0f, 0.0f};
+		glm::vec4 preparedMainLightColorAndIntensity{0.0f};
+		VansCelestialBodyGPU celestialBodies[VansMaxCelestialBodies]{};
+	};
+
 	struct alignas(16) VansAtmosphereFrameParamsGPU
 	{
 		glm::vec4 planetCenterRelativeToCameraMeters;
@@ -50,10 +59,12 @@ namespace VansGraphics
 		glm::uvec4 viewParameters;
 		// x: 当前帧是否存在水面。其余分量保留给大气前表面分类。
 		glm::uvec4 surfaceCompositionFlags;
-		glm::vec4 preparedMainLightDirectionAndValidity;
-		glm::vec4 preparedMainLightColorAndIntensity;
-		VansCelestialBodyGPU celestialBodies[VansMaxCelestialBodies];
+		VansAtmosphereLightingFrame lighting;
 	};
+	static_assert(offsetof(VansAtmosphereFrameParamsGPU, lighting) == 80);
+	static_assert(offsetof(VansAtmosphereLightingFrame, preparedMainLightColorAndIntensity) == 16);
+	static_assert(offsetof(VansAtmosphereLightingFrame, celestialBodies) == 32);
+	static_assert(sizeof(VansAtmosphereFrameParamsGPU) == 80 + 32 + 48 * VansMaxCelestialBodies);
 
 	struct VansAtmosphereMediumSample
 	{

@@ -11,7 +11,6 @@ struct VansSceneTimelineComponentConfig
 	bool valid = false;
 	bool enabled = true;
 	std::string timelineAssetGuid;
-	std::string timelineAssetPath;
 	VansTimelineInstanceConfig instance;
 };
 }

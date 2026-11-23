@@ -5,6 +5,8 @@
 
 #include <string>
 
+namespace Vans { struct VansSerializedValue; }
+
 namespace Vans::EditorAPI
 {
 	class IAnimationEditorAPI
@@ -33,6 +35,12 @@ namespace Vans::EditorAPI
 			const std::string& canonicalJson) const = 0;
 		virtual AnimationRigDocumentEncodeResult EncodeAnimationRigDocument(
 			const AnimationRigDocumentDTO& document) const = 0;
+		virtual AnimationRigCompileResult CompileAnimationRigDocument(
+			const std::string& canonicalJson) const = 0;
+		virtual RetargetProfileCompileResult CompileRetargetProfileDocument(
+			const std::string& sourcePath, const std::string& canonicalJson,
+			const VansSerializedValue* resolvedSceneDraft = nullptr,
+			const std::string& sceneDraftPath = {}) const = 0;
 		virtual BoneMaskCompileResult CompileBoneMaskDocument(
 			const VansBoneMaskDocumentDTO& document,
 			const AssetSkeletonSnapshot& skeleton) const = 0;

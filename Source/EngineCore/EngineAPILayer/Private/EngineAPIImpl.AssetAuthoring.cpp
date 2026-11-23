@@ -1,5 +1,6 @@
 #include "EngineAPIImpl.h"
 #include "AnimationAuthoringBridge.h"
+#include "../../AnimationCore/Procedural/VansAnimationRig.h"
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/VansAssetGuid.h"
 #include "../../AssetCore/VansAssetMeta.h"
@@ -9,14 +10,11 @@
 #include "../../AssetCore/VansSkinProfile.h"
 #include "../../AssetCore/Serialization/VansAssetMetaJsonCodec.h"
 #include "../../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
-#include "../../AssetCore/Storage/VansSkinProfileStorage.h"
-#include "../../AudioCore/Storage/VansAudioBusSnapshotAssetStorage.h"
-#include "../../AudioCore/Storage/VansAudioDuckingRulesAssetStorage.h"
-#include "../../AudioCore/Storage/VansAudioReverbPresetAssetStorage.h"
+#include "../../AssetCore/Serialization/VansSkinProfileJsonCodec.h"
 #include "../../AudioCore/VansAudioBusSnapshotAsset.h"
 #include "../../AudioCore/VansAudioDuckingRulesAsset.h"
 #include "../../AudioCore/VansAudioReverbPresetAsset.h"
-#include "../../AudioCore/VansAudioReverbPreset.h"
+#include "../../AudioCore/VansAudioReverbPresetAsset.h"
 #include "../../AuthoringCore/VansAuthoringAssetCreationService.h"
 #include "../../GameplayActionSchema/VansGAFProjectConfiguration.h"
 #include "../../GameplayActionSchema/VansGameplayAssetSchema.h"
@@ -28,6 +26,7 @@
 #include "../../RenderCore/VulkanCore/VansTexture.h"
 #include "../../RenderCore/VulkanCore/VansVKDevice.h"
 #include "../../SceneCore/Prefab/VansPrefabAsset.h"
+#include "../../SceneCore/VansSceneProjectContext.h"
 #include "../../SceneCore/VansAssetObjectBootstrapper.h"
 #include "../../SceneCore/VansSceneAssetDependencyBuilder.h"
 #include "../../SceneCore/VansSceneLocalVolumetricFogComponentConfig.h"
@@ -37,12 +36,12 @@
 #include "../../Util/VansFileFingerprint.h"
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -80,6 +79,8 @@ namespace Vans::EditorAPI
 				assetType = Vans::VansAssetType::CameraRigProfile; baseName = "New Camera Rig"; return true;
 			case ProjectAssetCreationKind::CameraShakeProfile:
 				assetType = Vans::VansAssetType::CameraShakeProfile; baseName = "New Camera Shake"; return true;
+			case ProjectAssetCreationKind::GAFEditorLayout:
+				assetType = Vans::VansAssetType::GAFEditorLayout; baseName = "New GAF Layout"; return true;
 			default:
 				return false;
 			}
@@ -199,330 +200,248 @@ namespace Vans::EditorAPI
 	ProjectAssetCreateResult EngineAPIImpl::CreateProjectAsset(
 		const ProjectAssetCreateRequest& request)
 	{
-		ProjectAssetCreateResult result;
-		auto& projectManager = Vans::VansProjectManager::Get();
-		if (!projectManager.IsProjectLoaded())
-		{
-			result.message = "Open a project before creating an asset";
-			return result;
-		}
+		auto& project = VansProjectManager::Get();
+		auto* database = project.GetAssetDatabase();
+		if (!project.IsProjectLoaded() || !database)
+			return {false, "Open a project before creating an asset", {}, {}};
 
-		if (request.directoryPath.empty())
+		const auto create = [&](VansAssetType type, std::string name,
+			const VansAuthoringAssetCreationService::EncodeSource& encode, bool numberConflicts = true)
 		{
-			result.message = "Choose a valid project folder before creating an asset";
-			return result;
-		}
+			VansNamedAuthoringAsset input;
+			input.directory = std::filesystem::u8path(request.directoryPath);
+			input.allowedRoot = type == VansAssetType::Material
+				? database->AssetsRoot()
+				: std::filesystem::path(project.GetProjectRootPath());
+			input.name = std::move(name);
+			input.type = type;
+			input.numberConflicts = numberConflicts;
+			const auto created = VansAuthoringAssetCreationService::CreateNamed(
+				*database, project.GetAssetObjectRepository(), input, encode);
+			if (!created)
+				return ProjectAssetCreateResult{false, created.message, {}, {}};
 
-		std::error_code directoryError;
-		std::error_code rootError;
-		const std::filesystem::path directory =
-			std::filesystem::weakly_canonical(request.directoryPath, directoryError);
-		const std::filesystem::path projectRoot = std::filesystem::weakly_canonical(
-			projectManager.GetProjectRootPath(), rootError);
-		if (directoryError || rootError || !std::filesystem::is_directory(directory))
-		{
-			result.message = "Choose a valid project folder before creating an asset";
-			return result;
-		}
-
-		const std::filesystem::path relative = directory.lexically_relative(projectRoot);
-		bool insideProject = directory == projectRoot || (!relative.empty() && !relative.is_absolute());
-		for (const std::filesystem::path& part : relative)
-			if (part == "..")
-				insideProject = false;
-		if (!insideProject)
-		{
-			result.message = "Asset creation folder is outside the current project";
-			return result;
-		}
-
-		if (request.kind == ProjectAssetCreationKind::AnimatorController ||
-			request.kind == ProjectAssetCreationKind::BoneMask)
-		{
-			AnimationAuthoringAssetCreateRequest animationRequest;
-			animationRequest.directoryPath = directory.string();
-			animationRequest.kind = request.kind == ProjectAssetCreationKind::AnimatorController
-				? AnimationAuthoringAssetKind::Animator
-				: AnimationAuthoringAssetKind::BoneMask;
-			const AnimationAuthoringAssetCreateResult animationResult =
-				AnimationAuthoringBridge::CreateAsset(animationRequest);
-			result.success = animationResult.success;
-			result.message = animationResult.message;
-			result.assetPath = animationResult.assetPath;
-			return result;
-		}
-
-		auto makeUniquePath = [&](const std::string& baseName, const std::string& extension)
-		{
-			std::filesystem::path candidate = directory / (baseName + extension);
-			if (!std::filesystem::exists(candidate))
-				return candidate;
-			for (int index = 1; index < 1000; ++index)
-			{
-				candidate = directory / (baseName + " " + std::to_string(index) + extension);
-				if (!std::filesystem::exists(candidate))
-					return candidate;
-			}
-			return std::filesystem::path{};
+			const auto& record = created.records.front();
+			return ProjectAssetCreateResult{true, "Project asset created", record.sourcePath.string(),
+				record.guid.ToString()};
 		};
 
-		std::string error;
-		std::filesystem::path createdPath;
-		Vans::VansAssetType gafAssetType = Vans::VansAssetType::Unknown;
+		VansAssetType gafType = VansAssetType::Unknown;
 		const char* gafBaseName = nullptr;
-		if (ResolveGAFCreation(request.kind, gafAssetType, gafBaseName))
+		if (ResolveGAFCreation(request.kind, gafType, gafBaseName))
 		{
-			const Vans::VansAssetTypeDescriptor* assetType =
-				Vans::VansAssetDatabase::Describe(gafAssetType);
-			createdPath = assetType && !assetType->canonicalExtension.empty()
-				? makeUniquePath(request.name.empty() ? gafBaseName : request.name,
-					std::string(assetType->canonicalExtension))
-				: std::filesystem::path{};
-			const auto* schema = Vans::VansGameplayAssetSchemaRegistry::BuiltIns().Resolve(gafAssetType);
-			const Vans::VansGAFProjectConfiguration* configuration =
-				projectManager.GetGAFProjectConfiguration();
-			if (!schema || createdPath.empty() || !configuration)
-			{
-				result.message = error.empty() ? "GAF project configuration is unavailable" : error;
-				return result;
-			}
-			const auto templateFound = configuration->templates.find(schema->assetKind);
-			if (templateFound == configuration->templates.end())
-			{
-				result.message = "GAF template is missing for " + schema->assetKind;
-				return result;
-			}
-			result.success = Vans::VansGameplayAssetStorage::SaveSourceAtomic(
-				createdPath, templateFound->second, error);
-			result.assetPath = result.success ? createdPath.string() : std::string{};
-			result.message = result.success ? "Project GAF asset created" : error;
-			return result;
+			const auto* schema = VansGameplayAssetSchemaRegistry::BuiltIns().Resolve(gafType);
+			const auto* configuration = project.GetGAFProjectConfiguration();
+			if (!schema || !configuration)
+				return {false, "GAF project configuration is unavailable", {}, {}};
+			const auto definition = configuration->templates.find(schema->assetKind);
+			if (definition == configuration->templates.end())
+				return {false, "GAF template is missing for " + schema->assetKind, {}, {}};
+
+			return create(gafType, request.name.empty() ? gafBaseName : request.name,
+				[&](const auto&, auto, auto& source, auto& error) {
+					source = definition->second;
+					return VansGameplayAssetStorage::ValidateSource(gafType, source, error);
+				});
 		}
+
 		switch (request.kind)
 		{
-		case ProjectAssetCreationKind::ClothMaterial:
+		case ProjectAssetCreationKind::AnimatorController:
 		{
-			auto* database = projectManager.GetAssetDatabase();
-			const auto* descriptor = Vans::VansAssetDatabase::Describe(Vans::VansAssetType::Material);
-			if (!database || !descriptor || descriptor->canonicalExtension.empty())
-			{
-				result.message = "Material asset creation is unavailable";
-				return result;
-			}
-			createdPath = makeUniquePath("Cloth Material", std::string(descriptor->canonicalExtension));
-			if (createdPath.empty())
-			{
-				result.message = "No free Cloth material filename is available";
-				return result;
-			}
-			Vans::VansAuthoringAssetCreateItem item;
-			item.sourcePath = createdPath;
-			item.guid = Vans::VansAssetGuid::New();
-			item.type = Vans::VansAssetType::Material;
-			Vans::VansMaterialAuthoringAsset asset;
-			asset.guid = item.guid.ToString();
-			asset.materialType = "cloth";
-			asset.parameters = Vans::WriteClothMaterialParameters({});
-			asset.textures = Vans::VansSerializedValue::Object({});
-			item.serializedRoot = Vans::WriteMaterialAuthoringAssetRoot(asset);
-			const auto created = Vans::VansAuthoringAssetCreationService::CreateBundle(
-				*database, projectManager.GetAssetObjectRepository(), directory,
-				{std::move(item)}, "Material.CreateCloth", {}, false);
-			result.success = created.success;
-			result.assetPath = created.success ? createdPath.string() : std::string{};
-			result.message = created.message;
-			return result;
-		}
-		case ProjectAssetCreationKind::Timeline:
-		{
-			const std::filesystem::path namePath(request.name);
-			if (request.name.empty() || namePath.is_absolute() || namePath.has_parent_path() ||
-				namePath.filename() != namePath || request.name == "." || request.name == "..")
-			{
-				result.message = "Timeline name must be a non-empty file name";
-				return result;
-			}
-			const Vans::VansAssetTypeDescriptor* assetType =
-				Vans::VansAssetDatabase::Describe(Vans::VansAssetType::Timeline);
-			if (!assetType || assetType->canonicalExtension.empty())
-			{
-				result.message = "Timeline asset type has no canonical extension";
-				return result;
-			}
-			createdPath = directory /
-				(request.name + std::string(assetType->canonicalExtension));
-			if (std::filesystem::exists(createdPath))
-			{
-				result.message = "Timeline already exists";
-				return result;
-			}
-			Vans::VansTimelineAsset asset;
-			asset.metadata.displayName = request.name;
-			result.success = Vans::VansTimelineSerialization::SaveAtomic(createdPath, asset, error);
-			break;
-		}
-		case ProjectAssetCreationKind::SkinProfile:
-		{
-			createdPath = makeUniquePath("Neutral Skin", ".skinprofile");
-			Vans::VansSkinProfile profile;
-			profile.name = "Neutral Skin";
-			profile.description = "Neutral skin material profile";
-			profile.basePreset = "neutral";
-			result.success = !createdPath.empty() &&
-				Vans::VansSkinProfileStorage::SaveAtomic(createdPath, profile, error);
-			break;
-		}
-		case ProjectAssetCreationKind::AudioReverbPreset:
-		{
-			createdPath = makeUniquePath("Room Reverb", ".vreverb");
-			Vans::VansAudioReverbPresetAsset asset;
-			asset.displayName = "Room Reverb";
-			asset.parameters = VansEngine::GetAudioReverbPresetParameters(
-				VansEngine::AudioReverbPreset::Room);
-			result.success = !createdPath.empty() &&
-				Vans::VansAudioReverbPresetAssetStorage::SaveAtomic(createdPath, asset, error);
-			break;
-		}
-		case ProjectAssetCreationKind::AudioBusSnapshot:
-		{
-			createdPath = makeUniquePath("Gameplay Mix", ".vaudiosnapshot");
-			Vans::VansAudioBusSnapshotAsset asset;
-			asset.displayName = "Gameplay Mix";
-			asset.snapshot.fadeSeconds = 0.25f;
-			asset.snapshot.buses = {
-				VansEngine::AudioBusSnapshotEntry{ "Music", 0.8f },
-				VansEngine::AudioBusSnapshotEntry{ "SFX", 1.0f },
-				VansEngine::AudioBusSnapshotEntry{ "Voice", 1.0f }
-			};
-			result.success = !createdPath.empty() &&
-				Vans::VansAudioBusSnapshotAssetStorage::SaveAtomic(createdPath, asset, error);
-			break;
-		}
-		case ProjectAssetCreationKind::AudioDuckingRules:
-		{
-			createdPath = makeUniquePath("Voice Ducking", ".vducking");
-			Vans::VansAudioDuckingRulesAsset asset;
-			asset.displayName = "Voice Ducking";
-			asset.rules = { VansEngine::AudioDuckingRule{} };
-			result.success = !createdPath.empty() &&
-				Vans::VansAudioDuckingRulesAssetStorage::SaveAtomic(createdPath, asset, error);
-			break;
-		}
-		default:
-			result.message = "Unsupported project asset creation kind";
-			return result;
-		}
+			VansAssetGuid guid;
+			if (!VansAssetGuid::TryParse(request.animationRigGuid, guid))
+				return {false, "Choose an Animation Rig for the new Animator", {}, {}};
+			const auto rig = database->Find(guid);
+			if (!rig || rig->type != VansAssetType::AnimationRig || rig->state == VansAssetState::Missing ||
+				!project.GetAssetObjectRepository().ResolveLatest<VansGraphics::VansAnimationRigAsset>(guid))
+				return {false, "The selected Animation Rig is unavailable in this project", {}, {}};
 
-		result.assetPath = result.success ? createdPath.string() : std::string{};
-		result.message = result.success
-			? "Project asset created"
-			: (error.empty() ? "Project asset creation failed" : error);
-		return result;
+			return create(VansAssetType::AnimatorController, "New Animator",
+				[&](const auto& path, auto, auto& source, auto& error) {
+					return AnimationAuthoringBridge::EncodeNewAnimator(path.stem().u8string(),
+						request.animationRigGuid, source, error);
+				});
+		}
+		case ProjectAssetCreationKind::BoneMask:
+			return create(VansAssetType::BoneMask, "New Bone Mask",
+				[](const auto& path, auto, auto& source, auto& error) {
+					return AnimationAuthoringBridge::EncodeNewBoneMask(path.stem().u8string(), source, error);
+				});
+		case ProjectAssetCreationKind::ClothMaterial:
+			return create(VansAssetType::Material, "Cloth Material",
+				[](const auto&, VansAssetGuid guid, auto& source, auto&) {
+					VansMaterialAuthoringAsset asset;
+					asset.guid = guid.ToString();
+					asset.materialType = "cloth";
+					asset.parameters = WriteClothMaterialParameters({});
+					asset.textures = VansSerializedValue::Object({});
+					source = WriteMaterialAuthoringAssetRoot(asset);
+					return true;
+				});
+		case ProjectAssetCreationKind::Timeline:
+			return create(VansAssetType::Timeline, request.name,
+				[&](const auto&, auto, auto& source, auto&) {
+					VansTimelineAsset asset;
+					asset.metadata.displayName = request.name;
+					source = VansTimelineSerialization::EncodeSerialized(asset);
+					return true;
+				}, false);
+		case ProjectAssetCreationKind::SkinProfile:
+			return create(VansAssetType::SkinProfile, "Neutral Skin",
+				[](const auto&, auto, auto& source, auto&) {
+					VansSkinProfile profile;
+					profile.name = "Neutral Skin";
+					profile.description = "Neutral skin material profile";
+					profile.basePreset = "neutral";
+					source = DecodeSerializedValueJson(VansSkinProfileJsonCodec::Encode(profile));
+					return true;
+				});
+		case ProjectAssetCreationKind::AudioReverbPreset:
+			return create(VansAssetType::AudioReverbPreset, "Room Reverb",
+				[](const auto&, auto, auto& source, auto&) {
+					VansAudioReverbPresetAsset asset;
+					asset.displayName = "Room Reverb";
+					asset.parameters = VansEngine::GetAudioReverbPresetParameters(VansEngine::AudioReverbPreset::Room);
+					source = WriteAudioReverbPresetAssetRoot(asset);
+					return true;
+				});
+		case ProjectAssetCreationKind::AudioBusSnapshot:
+			return create(VansAssetType::AudioBusSnapshot, "Gameplay Mix",
+				[](const auto&, auto, auto& source, auto&) {
+					VansAudioBusSnapshotAsset asset;
+					asset.displayName = "Gameplay Mix";
+					asset.snapshot.fadeSeconds = 0.25f;
+					asset.snapshot.buses = {{"Music", 0.8f}, {"SFX", 1.0f}, {"Voice", 1.0f}};
+					source = WriteAudioBusSnapshotAssetRoot(asset);
+					return true;
+				});
+		case ProjectAssetCreationKind::AudioDuckingRules:
+			return create(VansAssetType::AudioDuckingRules, "Voice Ducking",
+				[](const auto&, auto, auto& source, auto&) {
+					VansAudioDuckingRulesAsset asset;
+					asset.displayName = "Voice Ducking";
+					asset.rules.emplace_back();
+					source = WriteAudioDuckingRulesAssetRoot(asset);
+					return true;
+				});
+		default:
+			return {false, "Unsupported project asset creation kind", {}, {}};
+		}
 	}
 
-	Vans::VansSerializedValue EngineAPIImpl::QueryPrefabAsset(const std::string& text) const
+	std::shared_ptr<const Vans::VansPrefabAsset> EngineAPIImpl::QueryPrefabAsset(const std::string& text) const
 	{
 		VansAssetGuid guid;
 		if (!VansAssetGuid::TryParse(text, guid)) return {};
-		const auto asset = VansProjectManager::Get().GetAssetObjectRepository().ResolveLatest<VansPrefabAsset>(guid);
-		return asset ? VansPrefabCodec::Encode(*asset) : Vans::VansSerializedValue{};
+		return VansProjectManager::Get().GetAssetObjectRepository().ResolveLatest<VansPrefabAsset>(guid);
 	}
 
-	AssetRefreshResult EngineAPIImpl::RefreshProjectAsset(const std::string& assetPath, bool importIfMissing)
+	VansSceneProjectIdentity EngineAPIImpl::GetSceneProjectIdentity() const
+	{
+		return VansProjectManager::Get().GetSceneProjectIdentity();
+	}
+
+	AssetRefreshResult EngineAPIImpl::RefreshProjectAssets(
+		const std::vector<std::filesystem::path>& assetPaths, bool importIfMissing)
 	{
 		AssetRefreshResult result;
-		Vans::VansAssetDatabase* database = Vans::VansProjectManager::Get().GetAssetDatabase();
+		auto& project = VansProjectManager::Get();
+		auto* database = project.GetAssetDatabase();
 		if (!database)
 		{
 			result.message = "Asset database is not available";
 			return result;
 		}
 
-		std::string refreshError;
-		result.success = database->RegisterOrRefresh(
-			std::filesystem::path(assetPath),
-			importIfMissing
-				? VansAssetOperationPolicy::Authoring()
-				: VansAssetOperationPolicy::ReadOnly(),
-			refreshError);
-		result.message = refreshError;
-		if (result.success)
+		std::vector<VansAssetRecord> records;
+		std::unordered_set<VansAssetGuid> refreshedGuids;
+		records.reserve(assetPaths.size());
+		refreshedGuids.reserve(assetPaths.size());
+		const auto policy = importIfMissing ? VansAssetOperationPolicy::Authoring() : VansAssetOperationPolicy::ReadOnly();
+		bool needsImageResources = false;
+		bool reloadAnimation = false;
+		for (const auto& path : assetPaths)
 		{
-			const std::optional<Vans::VansAssetRecord> refreshedRecord =
-				database->Find(std::filesystem::path(assetPath));
-			if (!refreshedRecord)
+			VansAssetRecord record;
+			if (!database->PrepareRefresh(path, policy, record, result.message))
+				return result;
+			if (!refreshedGuids.insert(record.guid).second)
 			{
-				result.success = false;
-				result.message = "Refreshed asset is missing from the asset database";
+				result.message = "Duplicate asset identity during refresh: " + path.string();
 				return result;
 			}
-			if (refreshedRecord->type == Vans::VansAssetType::Terrain)
+			needsImageResources |= record.type == VansAssetType::Terrain || record.type == VansAssetType::PcgMask;
+			reloadAnimation |= record.type == VansAssetType::AnimatorController ||
+				record.type == VansAssetType::AnimationClip || record.type == VansAssetType::BoneMask ||
+				record.type == VansAssetType::AnimationRig;
+			records.push_back(std::move(record));
+		}
+
+		auto& repository = project.GetAssetObjectRepository();
+		VansAssetObjectRepository candidates;
+		auto generations = repository.SeedRefresh(records, candidates);
+		const auto navigation = project.GetProjectSettings().GetNavigationSettings();
+		const auto resources = needsImageResources ? database->All() : std::vector<VansAssetRecord>{};
+		const auto decoded = VansAssetObjectBootstrapper::Publish(records, candidates, resources,
+			navigation, &repository);
+		if (!decoded)
+		{
+			result.message = decoded.errors.front();
+			return result;
+		}
+
+		std::vector<VansAssetRecord> images;
+		const auto prepareImage = [&](VansAssetGuid guid)
+		{
+			if (!refreshedGuids.insert(guid).second)
+				return true;
+			const auto indexed = database->Find(guid);
+			VansAssetRecord image;
+			if (!indexed || indexed->type != VansAssetType::Texture ||
+				!database->PrepareRefresh(indexed->sourcePath, VansAssetOperationPolicy::ReadOnly(), image, result.message) ||
+				image.guid != guid)
 			{
-				const auto terrain = Vans::VansProjectManager::Get().GetAssetObjectRepository()
-					.ResolveLatest<Vans::VansTerrainAsset>(refreshedRecord->guid);
-				if (terrain)
-				{
-					const std::array<Vans::VansAssetGuid, 3> images{
-						terrain->heightmap, terrain->splatmaps[0], terrain->splatmaps[1] };
-					for (const Vans::VansAssetGuid image : images)
-					{
-						const auto imageRecord = database->Find(image);
-						if (!imageRecord || !database->RegisterOrRefresh(
-							imageRecord->sourcePath,
-							VansAssetOperationPolicy::ReadOnly(), refreshError))
-						{
-							result.success = false;
-							result.message = "Terrain image refresh failed: " + refreshError;
-							return result;
-						}
-					}
-				}
+				if (result.message.empty())
+					result.message = "Asset image identity is missing or changed: " + guid.ToString();
+				return false;
 			}
-			std::vector<Vans::VansAssetRecord> bootstrapRecords = refreshedRecord->type == Vans::VansAssetType::Terrain
-				? database->All() : std::vector<Vans::VansAssetRecord>{ *refreshedRecord };
-			std::vector<Vans::VansAssetRecord> resourceRecords;
-			if (refreshedRecord->type == Vans::VansAssetType::PcgMask)
+			images.push_back(std::move(image));
+			return true;
+		};
+		if (needsImageResources)
+		{
+			for (const auto& record : records)
 			{
-				const auto mask = Vans::VansProjectManager::Get().GetAssetObjectRepository()
-					.ResolveLatest<Vans::VansPcgMaskAsset>(refreshedRecord->guid);
-				if (mask)
+				if (record.type == VansAssetType::Terrain)
 				{
-					const auto pixels = database->Find(mask->pixelAsset);
-					if (!pixels || !database->RegisterOrRefresh(pixels->sourcePath, VansAssetOperationPolicy::ReadOnly(), refreshError))
-					{
-						result.success = false;
-						result.message = "PCG Mask pixel refresh failed: " + refreshError;
+					const auto terrain = candidates.ResolveLatest<VansTerrainAsset>(record.guid);
+					if (!prepareImage(terrain->heightmap) || !prepareImage(terrain->splatmaps[0]) ||
+						!prepareImage(terrain->splatmaps[1]))
 						return result;
-					}
-					const auto refreshedPixels = database->Find(mask->pixelAsset);
-					if (refreshedPixels) bootstrapRecords.push_back(*refreshedPixels);
 				}
-				resourceRecords = database->All();
+				if (record.type == VansAssetType::PcgMask &&
+					!prepareImage(candidates.ResolveLatest<VansPcgMaskAsset>(record.guid)->pixelAsset))
+					return result;
 			}
-			const Vans::VansAssetObjectBootstrapResult bootstrap =
-				Vans::VansAssetObjectBootstrapper::Publish(bootstrapRecords,
-					Vans::VansProjectManager::Get().GetAssetObjectRepository(), resourceRecords,
-					Vans::VansProjectManager::Get().GetProjectSettings().GetNavigationSettings());
-			if (!bootstrap)
+			if (!images.empty())
 			{
-				result.success = false;
-				result.message = "Asset memory snapshot refresh failed: " + bootstrap.errors.front();
-				return result;
-			}
-			std::string extension = std::filesystem::path(assetPath).extension().string();
-			std::transform(extension.begin(), extension.end(), extension.begin(),
-				[](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-			if (extension == ".vanimator" || extension == ".vclip"
-				|| extension == ".vbonemask" || extension == ".vanimrig")
-			{
-				std::string reloadError;
-				if (!ReloadSceneAnimationDefinitions(reloadError))
+				const auto imageGenerations = repository.SeedRefresh(images, candidates);
+				const auto decodedImages = VansAssetObjectBootstrapper::Publish(images, candidates);
+				if (!decodedImages)
 				{
-					result.success = false;
-					result.message = reloadError;
+					result.message = decodedImages.errors.front();
+					return result;
 				}
+				generations.insert(generations.end(), imageGenerations.begin(), imageGenerations.end());
+				for (auto& image : images) records.push_back(std::move(image));
 			}
 		}
+
+		result.success = database->PublishRefreshes(std::move(records), repository, candidates,
+			generations, result.message);
+		if (result.success && reloadAnimation)
+			ReloadSceneAnimationDefinitions(result.previewError);
 		return result;
 	}
 
@@ -547,7 +466,7 @@ namespace Vans::EditorAPI
 			return result;
 		}
 
-		result = RefreshProjectAsset(assetPath, false);
+		result = RefreshProjectAssets({assetPath}, false);
 		if (!result.success)
 			return result;
 		result.success = false;

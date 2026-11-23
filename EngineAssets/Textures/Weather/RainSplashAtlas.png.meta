@@ -1,0 +1,15 @@
+{
+  "guid": "24ccbb4e-637d-4850-8c25-dbf67c8297f0",
+  "importer": "TextureImporter",
+  "version": 1,
+  "settings": {
+    "colorSpace": "linear",
+    "normalMap": false,
+    "useCompress": true,
+    "needMip": false,
+    "importChannel": 4,
+    "precision": "low8",
+    "addressMode": "clamp"
+  },
+  "subAssets": {}
+}

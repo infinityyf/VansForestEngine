@@ -572,6 +572,10 @@ bool TestParticleAuthoring()
     json["emitters"].push_back(defaults.at("emitter"));
     for (const auto& module : defaults.at("modules"))
         json["emitters"][0][module.at("phase").get<std::string>()].push_back(module.at("definition"));
+    json["emitters"][0]["renderer"]["spriteCard"]["sequences"].push_back(defaults.at("arrayElements").at("sequences"));
+    for (auto& module : json["emitters"][0]["initialize"])
+        if (module.at("module") == "InitColor")
+            module["alphaScales"].push_back(defaults.at("arrayElements").at("alphaScales"));
     VansParticleAsset asset; std::string error;
     if (!check(DecodeParticleAsset(json,{},asset,error),error)) return false;
     const auto roundTrip = EncodeParticleAsset(asset);

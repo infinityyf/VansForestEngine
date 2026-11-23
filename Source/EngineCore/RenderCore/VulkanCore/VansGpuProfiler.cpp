@@ -200,6 +200,7 @@ void Vans::VansGpuProfiler::Calibrate()
 {
     const auto now = VansCpuProfiler::NowNs();
     if (!m_GetCalibratedTimestamps || now - m_LastCalibrationAttemptNs < 250000000ll) return;
+    VANS_PROFILE_SCOPE("Profiler::GpuCalibrate", ProfileCategory::Other);
     m_LastCalibrationAttemptNs = now;
     VkCalibratedTimestampInfoKHR infos[2]{};
     for (auto& info : infos) info.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
@@ -238,6 +239,34 @@ void Vans::VansGpuProfiler::MarkSubmittedFrameRetired(uint64_t frameIndex)
             frame.submissionRetired = true;
             return;
         }
+    }
+}
+
+uint64_t Vans::VansGpuProfiler::TrackGraphicsPostSubmitWork(void* fence)
+{
+    if (m_ActiveFrameSlot >= FRAME_SLOT_COUNT)
+        return VansCpuProfiler::INVALID_FRAME_INDEX;
+    auto& frame = m_FrameSlots[m_ActiveFrameSlot];
+    // The last fence on the graphics queue covers the earlier window transfers.
+    frame.graphicsPostSubmitFence = fence;
+    return frame.frameIndex;
+}
+
+void Vans::VansGpuProfiler::RetireGraphicsPostSubmitWork(uint64_t frameIndex, void* fence, bool completed)
+{
+    if (frameIndex == VansCpuProfiler::INVALID_FRAME_INDEX)
+        return;
+    for (auto& frame : m_FrameSlots)
+    {
+        if (frame.frameIndex != frameIndex || frame.graphicsPostSubmitFence != fence)
+            continue;
+        frame.graphicsPostSubmitFence = nullptr;
+        if (!completed && frame.state == FrameSlotState::Pending)
+        {
+            SubmitDroppedFrame(frameIndex, frame.droppedEvents, VansProfileGpuStatus::Failed);
+            frame.state = FrameSlotState::Retired;
+        }
+        return;
     }
 }
 
@@ -347,6 +376,9 @@ bool Vans::VansGpuProfiler::TryResolveFrame(
 {
     FrameSlot& frame = m_FrameSlots[frameSlotIndex];
     if (frame.state != FrameSlotState::Pending || !frame.submissionRetired)
+        return false;
+    if (frame.graphicsPostSubmitFence && VansGraphics::vkGetFenceStatus(
+        static_cast<VkDevice>(m_Device), static_cast<VkFence>(frame.graphicsPostSubmitFence)) != VK_SUCCESS)
         return false;
 
     // 查询池只属于 Init 时保存的设备；帧末不再接收外部类型擦除的句柄或句柄地址。
@@ -535,6 +567,7 @@ void Vans::VansGpuProfiler::PollPendingFrames()
         if (m_FrameSlots[frameSlot].state != FrameSlotState::Pending)
             continue;
 
+        VANS_PROFILE_SCOPE("Profiler::GpuResolve", ProfileCategory::Other);
         VansGpuResolvedFrame result{};
         if (!TryResolveFrame(frameSlot, result))
             continue;
@@ -619,6 +652,8 @@ void VansGpuProfiler::Destroy() {}
 void VansGpuProfiler::BeginFrame(uint64_t) {}
 uint64_t VansGpuProfiler::GetRecordingFrameIndex() const { return VansCpuProfiler::INVALID_FRAME_INDEX; }
 void VansGpuProfiler::MarkSubmittedFrameRetired(uint64_t) {}
+uint64_t VansGpuProfiler::TrackGraphicsPostSubmitWork(void*) { return VansCpuProfiler::INVALID_FRAME_INDEX; }
+void VansGpuProfiler::RetireGraphicsPostSubmitWork(uint64_t, void*, bool) {}
 void VansGpuProfiler::ReclaimDiscardedFramesAtDeviceIdle() {}
 void VansGpuProfiler::BeginQueue(void*, VansGpuQueueLane) {}
 bool VansGpuProfiler::Push(void*, const char*, VansGpuQueueLane) { return false; }

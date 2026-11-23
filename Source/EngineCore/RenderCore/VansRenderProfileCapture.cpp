@@ -67,6 +67,8 @@ VansRenderProfileCaptureOptions VansRenderProfileCaptureOptions::FromEnvironment
 #if VANS_PROFILER_ENABLED
 	if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_DUMP_DIR"))
 		options.outputDirectory = value;
+	if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_FIXED_WINDOW"))
+		options.captureFixedWindow = std::string(value) == "1";
 	if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_WARMUP_FRAMES"))
 	{
 		char* end = nullptr;
@@ -149,10 +151,12 @@ bool VansRenderProfileCapture::PrepareFrame(bool sceneReady, std::chrono::steady
 		auto settings=Vans::VansProfileCapture::Settings{};
 		if(m_Options.measurementFrames)settings.measurementFrames=*m_Options.measurementFrames;
         settings.minimumMeasurementSeconds=m_Options.minimumMeasurementSeconds;
-        settings.requireStableMeasurement=m_Options.requireStableMeasurement;
+		settings.requireStableMeasurement = m_Options.requireStableMeasurement && !m_Options.captureFixedWindow;
+		if (m_Options.captureFixedWindow) settings.stableWindows = 0;
 		profiler.StartStableCapture(settings);
 		VANS_LOG("[Profiler] Warmup finished after " << readySeconds << " seconds / "
-			<< m_ReadyFrames << " frames; checking CPU/GPU timing stability");
+			<< m_ReadyFrames << " frames; " << (m_Options.captureFixedWindow
+				? "recording a fixed window including timing spikes" : "checking CPU/GPU timing stability"));
 	}
 	return true;
 #else

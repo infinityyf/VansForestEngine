@@ -37,9 +37,13 @@ struct VansTimelineSourceSchema
 	bool allowAdditionalChannels = false;
 };
 
+const std::vector<std::string>& VansTimelineEventFirePolicies();
 const VansSerializedValue* VansTimelineFindSourceField(
 	const VansSerializedValue& object,
 	const std::string& name);
+VansSerializedValue VansMergeTimelineExtensionData(
+	const VansSerializedValue& base,
+	const VansSerializedValue& overrides);
 bool VansTimelineDecodeSourceValue(
 	const VansSerializedValue& source,
 	VansTimelineValueType type,

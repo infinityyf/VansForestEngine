@@ -32,10 +32,16 @@ float SampleWorldShadow(vec3 positionWS, vec3 normalWS)
 
     float depth = ndc.z - texelWorld * 0.25 * worldShadow.sampling.y;
     float visibility = 0.0;
+#ifdef VANS_GLASS_FIXED_LIGHTING_MIP
+#define VANS_WORLD_SHADOW_COMPARE(p) textureGrad(worldShadowDepth, p, vec2(0.0), vec2(0.0))
+#else
+#define VANS_WORLD_SHADOW_COMPARE(p) texture(worldShadowDepth, p)
+#endif
     for (int y = 0; y < 2; ++y)
         for (int x = 0; x < 2; ++x)
-            visibility += texture(worldShadowDepth, vec4(uv + (vec2(x, y) - 0.5) * 1.5 * texel,
+            visibility += VANS_WORLD_SHADOW_COMPARE(vec4(uv + (vec2(x, y) - 0.5) * 1.5 * texel,
                 float(worldShadow.state.y), depth));
+#undef VANS_WORLD_SHADOW_COMPARE
     return visibility * 0.25;
 }
 

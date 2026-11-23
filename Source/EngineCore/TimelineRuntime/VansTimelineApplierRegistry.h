@@ -51,7 +51,7 @@ struct VansTimelineApplyContext
 	const VansCompiledTimelineSection* section = nullptr;
 	VansTimelineSessionHandle session;
 	VansTimelineSessionHandle root;
-	VansTimelineSessionKind sessionKind = VansTimelineSessionKind::External;
+	bool editorPreview = false;
 	VansTimelineWriterHandle writer;
 	VansTimelineStableOrder order;
 	VansTimelineBlendMode blendMode = VansTimelineBlendMode::Override;
@@ -85,6 +85,7 @@ public:
 	// 恢复自有状态后返回 true；无可恢复状态的 Applier 同样返回 true。
 	// false 只表示无效自有 token 等真实恢复失败。
 	virtual bool Restore(VansTimelineRestoreToken token) = 0;
+	virtual void Discard(VansTimelineRestoreToken token) { ReleaseWriter(token.writer); }
 	// Called as soon as a restoring writer becomes inactive, even when its restore
 	// token must wait below a higher-priority writer on the same resource.
 	virtual void DeactivateWriter(VansTimelineWriterHandle writer) { (void)writer; }

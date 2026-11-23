@@ -3,7 +3,7 @@
 #include "../../AssetCore/Importers/VansVegetationWindReader.h"
 #include "../../AssetCore/Storage/VansFileStorage.h"
 #include "../../AssetCore/VansAssetMeta.h"
-#include "../../RenderCore/VulkanCore/VansMesh.h"
+#include "../../AssetCore/Importers/VansMultiMeshSource.h"
 #include <glm/gtc/packing.hpp>
 #include <nlohmann/json.hpp>
 #include <assimp/postprocess.h>
@@ -18,31 +18,33 @@ bool ReadSkinnedGeometry(const std::filesystem::path& path, float scale, int sec
     const VansAssetMeta& meta, Part& part, std::string& error)
 {
     using namespace VansGraphics;
-    VkDevice device=VK_NULL_HANDLE;
-    VkQueue queue=VK_NULL_HANDLE;
-    const bool tangents=meta.ReadBoolSetting("generateTangents",true);
-    VansMesh model;
-    model.LoadMultiMesh(device,queue,nullptr,path.string(),tangents,false,true,scale,
-        ReadSkeletalMeshImportSettings(meta),{},false,false);
-    const auto& skeleton=model.m_AnimImportResult.skeleton;
-    if (skeleton.bones.empty() || model.m_SubMeshes.empty() ||
-        model.m_SubMeshBoneData.size()!=model.m_SubMeshes.size() ||
-        (section>=0 && size_t(section)>=model.m_SubMeshes.size()))
+    const bool tangents = meta.ReadBoolSetting("generateTangents", true);
+    VansMultiMeshSource source;
+    if (!source.Open(path, tangents, scale, ReadSkeletalMeshImportSettings(meta), false, error))
+        return false;
+    const auto& skeleton = source.Animation().skeleton;
+    const auto sections = source.SectionCount();
+    if (skeleton.bones.empty() || sections == 0 ||
+        (section >= 0 && static_cast<std::size_t>(section) >= sections))
     {
-        error="Cannot read canonical skeletal model sections.";
+        error = "Cannot read canonical skeletal model sections.";
         return false;
     }
-    part.skin={VansMeshLodSkin::PaletteSignature(skeleton),uint32_t(skeleton.bones.size()),tangents};
-    for (uint32_t i=0;i<model.m_SubMeshes.size();++i)
+
+    part.skin = { VansMeshLodSkin::PaletteSignature(skeleton), uint32_t(skeleton.bones.size()), tangents };
+    for (std::uint32_t i = 0; i < sections; ++i)
     {
-        if (section>=0 && i!=uint32_t(section)) continue;
-        const auto& mesh=*model.m_SubMeshes[i];
-        const auto& positions=mesh.GetMeshRawPositionData();
-        const auto& uv=mesh.GetMeshRawTexCoordData();
-        const auto& packed=mesh.GetPackedImportVertices();
-        const auto& weights=model.m_SubMeshBoneData[i];
-        const auto& indices=mesh.GetMeshTriangleIndex();
-        const auto count=mesh.GetMeshVertexCount();
+        if (section >= 0 && i != static_cast<std::uint32_t>(section))
+            continue;
+        VansModelSourceSection mesh;
+        if (!source.ReadSection(i, mesh, error))
+            return false;
+        const auto& positions = mesh.geometry.positionsAndNormals;
+        const auto& uv = mesh.geometry.texCoords;
+        const auto& packed = mesh.geometry.packedVertices;
+        const auto& weights = mesh.boneWeights;
+        const auto& indices = mesh.geometry.indices;
+        const auto count = static_cast<std::uint32_t>(mesh.geometry.vertexCount);
         if (positions.size()!=8ull*count || uv.size()!=2ull*count || weights.size()!=count ||
             indices.empty() || (tangents && packed.size()!=12ull*count))
         {

@@ -50,6 +50,7 @@ struct VansTimelineExtensionEvaluationContext
 		output.session = session;
 		output.root = root;
 		output.phase = track.phase;
+		output.seekPolicy = traversal.seekPolicy;
 		output.trackIndex = trackIndex;
 		output.sectionIndex = sectionIndex;
 		output.sourceTrackId = track.id;
@@ -83,6 +84,8 @@ public:
 		const VansCompiledTimelineSection& section,
 		const VansTimelineTraversalSegment& segment);
 	static double SectionEnvelope(const VansCompiledTimelineSection& section, VansTimelineTick tick);
+	static VansTimelineValue InterpolateValue(
+		const VansTimelineValue& left, const VansTimelineValue& right, double alpha);
 	static std::optional<VansTimelineValue> SampleChannel(
 		const VansTimelineChannel& channel,
 		VansTimelineTick tick);

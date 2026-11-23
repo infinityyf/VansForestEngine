@@ -2157,7 +2157,7 @@ bool TestSSGIGpuContract()
 
             // 使用正式光源分类器产生连续变化权重，而非测试直接指定 Shader 参数。
             VansRenderLightFrameData lightFrame;
-            VansDirectionalLight sun{}; sun.m_Color=glm::vec3(1); sun.m_Intensity=1; sun.m_Direction=glm::vec3(0,1,0);
+            VansDirectionalLightGPU sun{}; sun.m_Color=glm::vec3(1); sun.m_Intensity=1; sun.m_Direction=glm::vec3(0,1,0);
             lightFrame.directionalLights.push_back(sun);
             VansGILightingChangeTracker lightTracker; lightTracker.Update(lightFrame);
             auto continuousChange=[&]()

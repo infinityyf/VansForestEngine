@@ -140,14 +140,21 @@ void VansUISystem::Update(float deltaTime)
 // Document management
 // ─────────────────────────────────────────────────────────────────────────────
 
-std::shared_ptr<VansUIDocument> VansUISystem::LoadDocument(const std::string& xamlAssetGuid)
+std::shared_ptr<VansUIDocument> VansUISystem::LoadDocument(
+    const std::string& xamlAssetGuid, VansUIDocumentUsage usage)
 {
     if (!m_Impl || !m_Impl->m_NoesisSystem) return nullptr;
     std::string uri;
     std::string error;
     if (!VansUIAssetResolver::ResolveXamlUri(xamlAssetGuid, uri, error))
         return nullptr;
-    return m_Impl->m_NoesisSystem->LoadDocument(uri);
+    return m_Impl->m_NoesisSystem->LoadDocument(uri, usage);
+}
+
+std::shared_ptr<VansUIScreen> VansUISystem::LoadScreenPreview(const std::string& screenAssetGuid)
+{
+    if (!m_Impl || !m_Impl->m_ScreenManager) return nullptr;
+    return m_Impl->m_ScreenManager->LoadScreenPreview(screenAssetGuid);
 }
 
 std::shared_ptr<VansUIScreen> VansUISystem::LoadScreen(const std::string& configPath)
@@ -293,6 +300,12 @@ void VansUISystem::RenderDocuments(void* nativeRenderPass, uint32_t sampleCount)
     if (!m_Impl || !m_Impl->m_NoesisSystem) return;
     m_Impl->m_NoesisSystem->RenderDocumentsPass(
         static_cast<VkRenderPass>(nativeRenderPass), sampleCount);
+}
+
+void VansUISystem::ShutdownDocumentPreviewRenderer(const std::shared_ptr<VansUIDocument>& document)
+{
+    if (m_Impl && m_Impl->m_NoesisSystem)
+        m_Impl->m_NoesisSystem->ShutdownDocumentPreviewRenderer(document);
 }
 
 bool VansUISystem::PrepareDocumentPreview(

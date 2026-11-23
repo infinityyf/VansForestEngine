@@ -1,4 +1,6 @@
 #include "VansParticleDebugWindow.h"
+#include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IParticleEditorAPI.h"
@@ -65,43 +67,72 @@ void VansParticleDebugWindow::ShowWindow(IEngineEditorAPI& api)
         m_Snapshot = {}; m_SelectedEmitter.clear(); m_Frozen = false; m_Frame = -1;
         return;
     }
-    ImGui::SetNextWindowSize(ImVec2(530, 470), ImGuiCond_FirstUseEver);
+    VansEditorWidgets::PrepareCompanionWindow("Inspector");
     if (!ImGui::Begin("Particle Debug", VansEditorWindow::WindowOpenState(VansEditorWindowId::ParticleDebug)))
     { ImGui::End(); return; }
     Refresh(api);
-    ImGui::Checkbox("Scene Overlay (X-ray)", &m_Overlay);
-    ImGui::SameLine(); ImGui::Checkbox("Node Indices", &m_Indices);
+    ImGui::Checkbox(u8"场景叠加（透视遮挡）", &m_Overlay);
+    VansEditorWidgets::SameLineIfFits(ImGui::GetFrameHeight() + ImGui::CalcTextSize(u8"节点序号").x);
+    ImGui::Checkbox(u8"节点序号", &m_Indices);
     ImGui::BeginDisabled(m_Snapshot.emitters.empty());
-    ImGui::Checkbox("Freeze Display", &m_Frozen);
+    ImGui::Checkbox(u8"冻结显示", &m_Frozen);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+        ImGui::SetTooltip(u8"冻结当前诊断快照，粒子继续模拟。");
     ImGui::EndDisabled();
-    ImGui::SameLine(); ImGui::TextDisabled("Display only; simulation continues.");
-    ImGui::TextColored(ImVec4(1, .63f, .27f, 1), "Orange: source root");
-    ImGui::SameLine(); ImGui::TextColored(ImVec4(.39f, .86f, .96f, 1), "Cyan: simulated node");
     if (!m_Snapshot.available || m_Snapshot.emitters.empty())
     {
-        ImGui::TextDisabled(m_Snapshot.available ? "No live Ribbon nodes. Play a Ribbon effect to inspect it."
-            : "No runtime scene.");
-        ImGui::TextDisabled("Only Ribbon visualization is supported in this window.");
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", m_Snapshot.available ? u8"没有活动的 Ribbon 节点。播放 Ribbon 特效后可查看。"
+            : u8"当前没有运行时场景。");
+        ImGui::PopTextWrapPos();
         ImGui::End(); return;
     }
-    std::string selectedLabel = "All Ribbon emitters";
+    VansEditorWidgets::TaskSpacing();
+    std::string selectedLabel = u8"全部 Ribbon 发射器";
     for (const auto& emitter : m_Snapshot.emitters)
         if (Key(emitter) == m_SelectedEmitter) selectedLabel = Label(emitter);
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::BeginCombo("##Emitter", selectedLabel.c_str()))
+    if (ImGui::BeginCombo("##Emitter", selectedLabel.c_str(), ImGuiComboFlags_HeightLarge))
     {
-        if (ImGui::Selectable("All Ribbon emitters", m_SelectedEmitter.empty())) m_SelectedEmitter.clear();
+        static ImGuiTextFilter filter;
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::InputTextWithHint("##RibbonEmitterSearch", u8"搜索特效或发射器…",
+            filter.InputBuf, sizeof(filter.InputBuf), ImGuiInputTextFlags_EscapeClearsAll))
+            filter.Build();
+        if (ImGui::Selectable(u8"全部 Ribbon 发射器", m_SelectedEmitter.empty()))
+            m_SelectedEmitter.clear();
+        bool hasMatch = false;
         for (const auto& emitter : m_Snapshot.emitters)
-            if (ImGui::Selectable(Label(emitter).c_str(), Key(emitter) == m_SelectedEmitter)) m_SelectedEmitter = Key(emitter);
+        {
+            const std::string label = Label(emitter);
+            if (!filter.PassFilter(label.c_str()))
+                continue;
+            hasMatch = true;
+            const auto key = Key(emitter);
+            ImGui::PushID(key.c_str());
+            if (ImGui::Selectable(label.c_str(), key == m_SelectedEmitter))
+                m_SelectedEmitter = key;
+            ImGui::PopID();
+        }
+        if (!hasMatch)
+            ImGui::TextDisabled(u8"没有匹配的发射器。");
         ImGui::EndCombo();
     }
-    ImGui::Text("%llu emitters | %llu / %llu nodes%s",
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::Text(u8"发射器 %llu   节点 %llu / %llu%s",
         static_cast<unsigned long long>(m_Snapshot.totalEmitters),
         static_cast<unsigned long long>(m_Snapshot.capturedPoints),
-        static_cast<unsigned long long>(m_Snapshot.totalPoints), m_Frozen ? " | FROZEN" : "");
-    if (m_Snapshot.truncated) ImGui::TextDisabled("Display capped at 4096 nodes / 256 emitters; simulation is unaffected.");
-    const char* planes[] = {"Front (XY)", "Side (ZY)", "Top (XZ)"};
-    ImGui::SetNextItemWidth(145); ImGui::Combo("Preview", &m_Plane, planes, 3);
+        static_cast<unsigned long long>(m_Snapshot.totalPoints), m_Frozen ? u8"   已冻结" : "");
+    if (m_Snapshot.truncated)
+        ImGui::TextDisabled(u8"显示上限为 4096 个节点和 256 个发射器。");
+    ImGui::PopTextWrapPos();
+    const char* planes[] = {u8"正视（XY）", u8"侧视（ZY）", u8"俯视（XZ）"};
+    VansEditorWidgets::CompactPropertyRow(u8"预览平面", [&] {
+        return ImGui::Combo("##RibbonPlane", &m_Plane, planes, IM_ARRAYSIZE(planes));
+    });
+    ImGui::TextColored(VansEditorTheme::FromSRGB(0xFFA046), u8"发射源");
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"模拟节点").x);
+    ImGui::TextColored(VansEditorTheme::FromSRGB(0x64DCF5), u8"模拟节点");
     // 使用轻量正交节点预览，无需新增渲染目标、深度采样或预览模拟器。
     const auto planar = [&](const Vec3& point) {
         return m_Plane == 0 ? ImVec2(point.x, point.y) : m_Plane == 1 ? ImVec2(point.z, point.y) : ImVec2(point.x, point.z);
@@ -115,20 +146,28 @@ void VansParticleDebugWindow::ShowWindow(IEngineEditorAPI& api)
             lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y);
             hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y);
         }
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 size(std::max(100.0f, ImGui::GetContentRegionAvail().x), std::max(140.0f, ImGui::GetContentRegionAvail().y));
-    ImGui::InvisibleButton("##RibbonNodes", size);
     if (lo.x > hi.x || lo.y > hi.y)
-    { ImGui::End(); return; }
+    {
+        ImGui::TextDisabled(u8"所选发射器没有有效节点。");
+        ImGui::End();
+        return;
+    }
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const auto available = ImGui::GetContentRegionAvail();
+    const float font = ImGui::GetFontSize();
+    const ImVec2 size(std::max(1.0f, available.x), std::max(font * 8.0f, available.y));
+    ImGui::InvisibleButton("##RibbonNodes", size);
     const bool hovered = ImGui::IsItemHovered();
-    const float scale = std::min((size.x - 40) / std::max(.02f, hi.x - lo.x), (size.y - 40) / std::max(.02f, hi.y - lo.y));
+    const float padding = std::min(font * 2.0f, std::min(size.x, size.y) * 0.4f);
+    const float scale = std::min((size.x - padding) / std::max(.02f, hi.x - lo.x),
+        (size.y - padding) / std::max(.02f, hi.y - lo.y));
     const auto project = [&](const Vec3& point) {
         const auto p = planar(point);
         return ImVec2(origin.x + size.x * .5f + (p.x - (lo.x + hi.x) * .5f) * scale,
             origin.y + size.y * .5f - (p.y - (lo.y + hi.y) * .5f) * scale);
     };
     auto* draw = ImGui::GetWindowDrawList();
-    draw->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), IM_COL32(25, 28, 32, 255));
+    draw->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), VansEditorTheme::ColorU32(VansEditorColor::Surface0));
     draw->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
     const ParticleRibbonPointSnapshot* hoveredNode = nullptr;
     for (const auto& emitter : m_Snapshot.emitters) if (Includes(emitter))
@@ -146,7 +185,7 @@ void VansParticleDebugWindow::ShowWindow(IEngineEditorAPI& api)
             }
     draw->PopClipRect();
     if (hoveredNode)
-        ImGui::SetTooltip("Sequence: %llu\nWorld: %.3f, %.3f, %.3f\nWidth: %.3f m | Alpha: %.3f",
+        ImGui::SetTooltip(u8"序号  %llu\n世界坐标  %.3f, %.3f, %.3f\n宽度  %.3f m    Alpha  %.3f",
             static_cast<unsigned long long>(hoveredNode->sequence), hoveredNode->position.x, hoveredNode->position.y,
             hoveredNode->position.z, hoveredNode->width, hoveredNode->alpha);
     ImGui::End();

@@ -1,16 +1,17 @@
 #pragma once
 
 #include "../VansMainCameraVisibility.h"
+#include "../VansRenderProxyLookup.h"
 #include "VansVKBuffer.h"
 
 #include <array>
 #include <atomic>
 #include <mutex>
-#include <unordered_map>
 
 namespace VansGraphics
 {
 	class VansVKDevice;
+	class VansRenderWorld;
     class VansVKCommandBuffer;
     struct VansFrameSubmitNode;
 	struct VansRenderViewSnapshot;
@@ -25,10 +26,11 @@ namespace VansGraphics
 		void PrepareFrame(
 			const VansRenderViewSnapshot& view,
 			const VansRenderSceneFrameSnapshot& sceneSnapshot,
+			VansRenderWorld& renderWorld,
 			uint32_t frameSlotIndex,
 			uint64_t frameSerial);
 		bool UploadActiveCandidates(VansVKDevice& device);
-		void MarkDispatched();
+		void MarkDispatched(const glm::mat4& depthSourceView);
 		void ResolveRecordedFrameSubmission(bool submitted);
 
 		bool HasActiveCandidates() const;
@@ -51,20 +53,31 @@ namespace VansGraphics
         void AppendGpuDrawSnapshotProducerResources(VansFrameSubmitNode& node,VkCommandBuffer producer) const;
         void AppendGpuDrawSnapshotReadResources(VansFrameSubmitNode& node) const;
 
-		VansMainCameraVisibilityDebugSnapshot GetDebugSnapshot() const;
+		VansMainCameraVisibilityDebugSnapshot GetDebugSnapshot(bool includeCulledNodes = true) const;
 		void Reset();
 		void ReleaseGpuResources(VkDevice device);
 
 	private:
+		friend struct VansMainCameraVisibilityTestAccess;
+
+		struct HiZSourcePose final
+		{
+			glm::vec3 position{0.0f};
+			glm::vec3 forward{0.0f, 0.0f, -1.0f};
+		};
+
 		struct FrameSlot final
 		{
-			std::vector<VansMainCameraCullCandidate> candidates;
+			std::vector<VansMainCameraHiZCulledNodeDebug> debugCandidates;
 			std::vector<VansMainCameraCullObjectGPU> gpuObjects;
 			std::vector<uint64_t> dispatchedNodeIds;
 			VansVKBuffer cullObjectBuffer;
 			VansVKBuffer visibilityBuffer;
 			uint32_t bufferCapacity = 0;
 			uint64_t dispatchedFrameSerial = 0;
+			HiZSourcePose dispatchedSourcePose;
+			bool periodicRefresh = false;
+			bool captureDebugCandidates = false;
 			bool pendingVisibilityReadback = false;
 			bool recordedFramePendingSubmission = false;
             VansVKBuffer drawSnapshotStorage;
@@ -82,16 +95,21 @@ namespace VansGraphics
 		const FrameSlot& ActiveSlot() const;
 		bool EnsureActiveGpuResources(VansVKDevice& device, uint32_t candidateCount);
 		void ReleaseSlotGpuResources(FrameSlot& slot, VkDevice device);
-		bool ConsumeActiveReadback();
+		bool ConsumeActiveReadback(const VansRenderViewSnapshot& view);
         void ClearGpuDrawSource();
         void ResolveGpuDrawSnapshot(bool submitted);
 
-		void UpdateHistory(const VansRenderViewSnapshot& view);
+		bool IsCameraMotionCompatible(const VansRenderViewSnapshot& view, const HiZSourcePose& source) const;
+		bool UpdateHistory(const VansRenderViewSnapshot& view, bool occlusionPolicyChanged);
+		void ClearRetiredResult();
+		void InvalidateHiZResults();
 		bool ShouldCullClassRunHiZ(VansMainCameraCullClass cullClass) const;
 		void AppendCandidate(
 			FrameSlot& slot,
 			const VansRenderMainCameraCullInput& input,
-			const VansRenderClipFrustum& frustum);
+			const VansRenderClipFrustum& frustum,
+			const VansRenderSceneFrameSnapshot& sceneSnapshot,
+			const VansRenderWorld& renderWorld);
 		void PublishDebugSnapshot(bool publishCulledNodes);
 
 		std::array<FrameSlot, kFrameSlotCount> m_FrameSlots;
@@ -99,14 +117,23 @@ namespace VansGraphics
 		VansMainCameraHiZHistoryState m_History;
 		VansMainCameraVisibilityStats m_Stats;
 		std::vector<VansMainCameraHiZCulledNodeDebug> m_PendingCulledDebugNodes;
+		struct DrawVisibilityRecord
+		{
+			bool visible = true;
+			uint32_t resultIndex = UINT32_MAX;
+		};
 		struct CurrentCullRecord
 		{
+			std::uint32_t generation = 0;
 			bool frustumVisible = true;
 			bool hasHiZCandidate = false;
+			DrawVisibilityRecord hiZ;
 		};
-		std::unordered_map<uint64_t, CurrentCullRecord> m_CurrentCullByNodeId;
-        struct DrawVisibilityRecord { bool visible=true;uint32_t resultIndex=UINT32_MAX; };
-        std::unordered_map<uint64_t,DrawVisibilityRecord> m_DrawVisibilityByNodeId;
+		const CurrentCullRecord* FindCurrentCull(VansRenderProxyHandle proxy) const;
+		std::vector<CurrentCullRecord> m_CurrentCullBySlot;
+		std::vector<VansRenderProxyHandle> m_StaticVisibilityQuery;
+        VansRenderProxyLookup<DrawVisibilityRecord> m_DrawVisibilityByProxy;
+		HiZSourcePose m_RetiredSourcePose;
         bool m_GpuDrawEnabled=false;
         VkBuffer m_GpuReadbackSource=VK_NULL_HANDLE,m_GpuCommittedSnapshot=VK_NULL_HANDLE;
         VansVKResourceLifetime::Lease m_GpuReadbackLease,m_GpuCommittedLease;
@@ -115,10 +142,13 @@ namespace VansGraphics
 
 		struct CullHistory
 		{
-			VansRenderBounds bounds;
+			VansRenderOBB bounds;
 			uint32_t forcedFrames = 0;
+			uint32_t lastCandidateFrame = 0;
+			uint64_t firstCompatibleSerial = 0;
+			uint64_t boundsRevision = 0;
 		};
-		std::unordered_map<uint64_t, CullHistory> m_CullHistoryByNodeId;
+		VansRenderProxyLookup<CullHistory> m_CullHistoryByProxy;
 		std::atomic<uint64_t> m_DrawCallStatsPacked{ 0 };
 		std::atomic<uint64_t> m_DrawCallStatsFrameSerial{ 0 };
 		uint64_t m_LastConsumedFrameSerial = 0;
@@ -127,6 +157,8 @@ namespace VansGraphics
 		uint32_t m_ActiveFrameSlotIndex = 0;
 
 		mutable std::mutex m_DebugMutex;
+		mutable std::atomic<bool> m_DebugCaptureRequested{ false };
+		uint32_t m_DebugCaptureFrames = 0;
 		VansMainCameraVisibilityDebugSnapshot m_PublishedDebugSnapshot;
 		uint64_t m_PublishedDebugFrameSerial = 0;
 	};

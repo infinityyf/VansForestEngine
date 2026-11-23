@@ -51,7 +51,8 @@ namespace VansGraphics
 	public:
 		static VansSceneParticleReservation Reserve(
 			VansScene& scene,
-			const Vans::VansSceneParticleComponentConfig& particleConfig);
+			const Vans::VansSceneParticleComponentConfig& particleConfig,
+			const Vans::VansAssetObjectRepository& repository);
 
 		static VansSceneParticleBuildResult Build(
 			VansScriptObject& object,

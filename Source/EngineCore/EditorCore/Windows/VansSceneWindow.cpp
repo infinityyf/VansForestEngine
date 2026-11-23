@@ -1,14 +1,16 @@
+#define IMGUI_DEFINE_MATH_OPERATORS
 #include "../VansEditorConfiguration.h"
 #include "VansSceneWindow.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 
-#define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
 #include "../VansEditorWidgets.h"
 #include "backends/imgui_impl_glfw.h"
 #include "ImGuizmo.h"
 #include <cmath>
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <GLFW/glfw3.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -19,12 +21,11 @@
 #include "../../AuthoringCore/VansEditorObjectReference.h"
 #include "../VansSceneAssetPlacementService.h"
 #include "../VansEditorWindow.h"
+#include "../VansEditorSelectionService.h"
 #include "../VansEditorDebugViewState.h"
 #include "../VansSceneEditService.h"
-#include "../../RuntimeUI/Public/VansUISystem.h"
 #include "../../VansTimer.h"
 #include "../../Util/VansLog.h"
-#include "VansMotionMatchingDebugWindow.h"
 #include "../../EngineAPILayer/Public/IGAFEditorAPI.h"
 #include "../../EngineAPILayer/Public/IMotionMatchingEditorAPI.h"
 #include "../../EngineAPILayer/Public/IPcgEditorAPI.h"
@@ -38,6 +39,75 @@
 #include "VansGAFDebuggerWindow.h"
 #include "VansSceneAnimationPreviewWindow.h"
 
+namespace
+{
+void DrawSceneViewOverlay(const ImVec2& origin, const ImVec2& size, VansGraphics::VansCamera& camera,
+    const Vans::EditorAPI::RenderTexturePreview& preview)
+{
+    using namespace VansGraphics;
+    auto* draw = ImGui::GetWindowDrawList();
+    const float scale = VansEditorTheme::ContentScale();
+    const ImVec2 end = origin + size;
+    const auto textColor = VansEditorTheme::ColorU32(VansEditorColor::Text);
+    const auto shadow = VansEditorTheme::ColorU32(VansEditorColor::Surface0, 0.78f);
+
+    draw->PushClipRect(origin, end, true);
+    if (size.x >= 86.0f * scale && size.y >= 86.0f * scale)
+    {
+        struct Axis
+        {
+            glm::vec3 direction;
+            const char* name;
+            unsigned color;
+        };
+        const glm::mat3 view(camera.GetViewMatrix());
+        std::array<Axis, 3> axes{{
+            {view[0], "X", 0xEE5C52},
+            {view[1], "Y", 0x8DD260},
+            {view[2], "Z", 0x559FEE}
+        }};
+        std::sort(axes.begin(), axes.end(),
+            [](const Axis& a, const Axis& b) { return a.direction.z < b.direction.z; });
+        const ImVec2 center(end.x - 36.0f * scale, origin.y + 34.0f * scale);
+        for (const auto& axis : axes)
+        {
+            const auto color = ImGui::GetColorU32(VansEditorTheme::FromSRGB(axis.color));
+            const ImVec2 plane(axis.direction.x, -axis.direction.y);
+            const ImVec2 tip = center + plane * (20.0f * scale);
+            const float length = std::sqrt(plane.x * plane.x + plane.y * plane.y);
+            if (length < 0.12f)
+            {
+                draw->AddCircleFilled(center, 3.5f * scale, color);
+                continue;
+            }
+            const ImVec2 direction = plane * (1.0f / length);
+            const ImVec2 normal(-direction.y, direction.x);
+            const ImVec2 base = tip - direction * (6.0f * scale);
+            draw->AddLine(center, base, shadow, 4.0f * scale);
+            draw->AddLine(center, base, color, 2.0f * scale);
+            draw->AddTriangleFilled(tip, base + normal * (3.5f * scale), base - normal * (3.5f * scale), color);
+            const ImVec2 label = tip + direction * (9.0f * scale) - ImGui::CalcTextSize(axis.name) * 0.5f;
+            draw->AddText(label + ImVec2(scale, scale), shadow, axis.name);
+            draw->AddText(label, textColor, axis.name);
+        }
+    }
+
+    char label[96];
+    std::snprintf(label, sizeof(label), "FOV %.1f deg  |  %u x %u", camera.GetFov(), preview.width, preview.height);
+    VansEditorFontScope caption(VansEditorFont::Caption);
+    const ImVec2 padding(6.0f * scale, 3.0f * scale);
+    const ImVec2 labelSize = ImGui::CalcTextSize(label);
+    if (size.x > labelSize.x + 4.0f * padding.x && size.y > labelSize.y + 4.0f * padding.y)
+    {
+        const ImVec2 bottom = end - padding;
+        const ImVec2 top = bottom - labelSize - padding * 2.0f;
+        draw->AddRectFilled(top, bottom, shadow);
+        draw->AddText(top + padding, textColor, label);
+    }
+    draw->PopClipRect();
+}
+}
+
 void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 {
 	Vans::EditorAPI::IPcgEditorAPI& pcgAPI = editorAPI;
@@ -49,7 +119,26 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 	Vans::EditorAPI::IVehicleEditorAPI& vehicleAPI = editorAPI;
 	Vans::EditorAPI::INavigationEditorAPI& navigationAPI = editorAPI;
 	Vans::EditorAPI::IGAFEditorAPI& gafAPI = editorAPI;
-    m_GameCursorViewportInteractive = false;
+    m_InputRegion = {};
+    const bool editing = playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit;
+	using TerrainPhase = Vans::EditorAPI::TerrainBrushInputPhase;
+	const auto finishTerrainStroke = [&](TerrainPhase phase)
+	{
+		if (!m_TerrainBrushDragging)
+			return;
+		Vans::EditorAPI::TerrainBrushInput input;
+		input.phase = phase;
+		const auto result = terrainAPI.ApplyTerrainBrushInput(input);
+		if (!result.success)
+			VANS_LOG_ERROR("[TerrainEditor] " << result.message);
+		m_TerrainBrushDragging = false;
+		m_TerrainBrushHit = false;
+	};
+	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::GetIO().AppFocusLost || !editing)
+		finishTerrainStroke(TerrainPhase::Cancel);
+	else if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
+		finishTerrainStroke(TerrainPhase::End);
+
 	const auto pcgBrush = pcgAPI.GetPcgBrushSnapshot();
 	const auto splineEditor = pcgAPI.GetPcgSplineStatus();
 	const bool splineToolActive=splineEditor.editable && splineEditor.toolEnabled;
@@ -72,106 +161,78 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
         if (!ImGui::Begin("Scene"))
         {
-            // 笔画收尾与相机取景计时仍执行，隐藏视口不准备绘制和拾取数据。
-            if (m_TerrainBrushDragging && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
-            {
-                Vans::EditorAPI::TerrainBrushInput finish;
-                finish.phase = Vans::EditorAPI::TerrainBrushInputPhase::End;
-                terrainAPI.ApplyTerrainBrushInput(finish);
-                m_TerrainBrushDragging = false;
-            }
+            finishTerrainStroke(TerrainPhase::Cancel);
             VansEditorCameraInputState cameraInput;
             cameraInput.editMode = playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit;
-            cameraInput.deltaTime = static_cast<float>(VansTimer::GetEditorDeltaTime());
+            cameraInput.deltaTime = static_cast<float>(VansTimer::GetRealDeltaTime());
             m_CameraController.Update(m_Camera, cameraInput);
             m_ObjectPickPressed = false;
             ImGui::End();
             ImGui::PopStyleVar();
             return;
         }
-		Vans::EditorAPI::UpscalerSettingsSnapshot upscalerSettings =
-			renderAPI.GetUpscalerSettings();
-
-        // ── Gizmo mode toolbar ────────────────────────────────────────────────
+        bool frameSelectionRequested = false;
         {
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
+            const float scale = VansEditorTheme::ContentScale();
+            const float padding = 4.0f * scale;
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(padding, 2.0f * scale));
             ImGui::Spacing();
-            ImGui::Indent(4.0f);
+            ImGui::Indent(padding);
             const float toolbarPadding = std::max(ImGui::GetStyle().FramePadding.y,
                 (VansEditorTheme::Metrics().toolbarHeight - ImGui::GetFontSize() - ImGui::GetStyle().ItemSpacing.y) * 0.5f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, toolbarPadding));
 
-            if (VansEditorWidgets::ModeButton("T (Translate)##gizmo",
+            if (editing)
+            {
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled(u8"透视");
+                VansEditorWidgets::SameLineIfFits(VansEditorTheme::Metrics().toolbarHeight);
+            }
+            if (VansEditorWidgets::IconButton("T (Translate)##gizmo", u8"平移 (T)", VansEditorIcon::Move,
                 m_Gizmos.m_Mode == GizmoMode::Translate))
                 m_Gizmos.m_Mode = GizmoMode::Translate;
-            VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("R (Rotate)").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+            VansEditorWidgets::SameLineIfFits(VansEditorTheme::Metrics().toolbarHeight);
 
-            if (VansEditorWidgets::ModeButton("R (Rotate)##gizmo",
+            if (VansEditorWidgets::IconButton("R (Rotate)##gizmo", u8"旋转 (R)", VansEditorIcon::Rotate,
                 m_Gizmos.m_Mode == GizmoMode::Rotate))
                 m_Gizmos.m_Mode = GizmoMode::Rotate;
-            VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("S (Scale)").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+            VansEditorWidgets::SameLineIfFits(VansEditorTheme::Metrics().toolbarHeight);
 
-            if (VansEditorWidgets::ModeButton("S (Scale)##gizmo",
+            if (VansEditorWidgets::IconButton("S (Scale)##gizmo", u8"缩放 (S)", VansEditorIcon::Scale,
                 m_Gizmos.m_Mode == GizmoMode::Scale))
                 m_Gizmos.m_Mode = GizmoMode::Scale;
-            VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize("World").x + ImGui::GetFrameHeight() + 16.0f);
-
-            bool isWorld = (m_Gizmos.m_Space == GizmoSpace::World);
-            if (ImGui::Checkbox("World##gizmo", &isWorld))
-                m_Gizmos.m_Space = isWorld ? GizmoSpace::World : GizmoSpace::Local;
-
-			VansEditorWidgets::SameLineIfFits(250.0f);
-			const char* backendNames[] = { "Off", "FSR", "DLSS" };
-			const char* qualityNames[] = {
-				"Native AA", "Quality", "Balanced", "Performance", "Ultra Performance" };
-			int backend = static_cast<int>(upscalerSettings.desiredBackend);
-			ImGui::SetNextItemWidth(125.0f);
-			if (ImGui::Combo("##upscalerBackend", &backend, backendNames, IM_ARRAYSIZE(backendNames)))
-			{
-				upscalerSettings.desiredBackend =
-					static_cast<Vans::EditorAPI::UpscalerBackend>(backend);
-				if (upscalerSettings.desiredBackend == Vans::EditorAPI::UpscalerBackend::Off)
-					upscalerSettings.desiredQuality =
-						Vans::EditorAPI::UpscaleQualityMode::NativeAA;
-				renderAPI.ApplyUpscalerSettings(upscalerSettings);
-			}
-
-			VansEditorWidgets::SameLineIfFits(120.0f);
-			int quality = static_cast<int>(upscalerSettings.desiredQuality);
-			ImGui::SetNextItemWidth(120.0f);
-			ImGui::BeginDisabled(
-				upscalerSettings.desiredBackend == Vans::EditorAPI::UpscalerBackend::Off);
-			if (ImGui::Combo("##upscalerQuality", &quality, qualityNames, IM_ARRAYSIZE(qualityNames)))
-			{
-				upscalerSettings.desiredQuality =
-					static_cast<Vans::EditorAPI::UpscaleQualityMode>(quality);
-				renderAPI.ApplyUpscalerSettings(upscalerSettings);
-			}
-			ImGui::EndDisabled();
-
-			ImGui::TextDisabled("%ux%u -> %ux%u  bias %.2f",
-				upscalerSettings.renderWidth,
-				upscalerSettings.renderHeight,
-				upscalerSettings.outputWidth,
-				upscalerSettings.outputHeight,
-				upscalerSettings.mipBias);
-			if (upscalerSettings.desiredBackend != upscalerSettings.effectiveBackend)
-			{
-				ImGui::SameLine();
-				ImGui::TextDisabled(
-					"%s -> %s",
-					backendNames[static_cast<int>(upscalerSettings.desiredBackend)],
-					backendNames[static_cast<int>(upscalerSettings.effectiveBackend)]);
-			}
+            const float spaceWidth = 72.0f * scale;
+            VansEditorWidgets::SameLineIfFits(spaceWidth);
+            ImGui::SetNextItemWidth(spaceWidth);
+            const bool world = m_Gizmos.m_Space == GizmoSpace::World;
+            if (ImGui::BeginCombo("##GizmoSpace", world ? u8"世界" : u8"局部"))
+            {
+                if (ImGui::Selectable(u8"世界坐标", world))
+                    m_Gizmos.m_Space = GizmoSpace::World;
+                if (ImGui::Selectable(u8"局部坐标", !world))
+                    m_Gizmos.m_Space = GizmoSpace::Local;
+                ImGui::EndCombo();
+            }
+            VansEditorWidgets::SameLineIfFits(VansEditorTheme::Metrics().toolbarHeight);
+            const auto& selection = Vans::VansEditorSelectionService::Get().Snapshot().objects;
+            const bool hasSelection = std::any_of(selection.begin(), selection.end(), [](const auto& object)
+            {
+                return object.domain == Vans::EditorObjectDomain::SceneEntity ||
+                    (object.domain == Vans::EditorObjectDomain::SceneSubObject &&
+                        (object.subObjectKind == Vans::SceneSubObjectKind::Bone ||
+                            object.subObjectKind == Vans::SceneSubObjectKind::Socket));
+            });
+            ImGui::BeginDisabled(!editing || !hasSelection);
+            frameSelectionRequested = VansEditorWidgets::IconButton("##FrameSceneSelection",
+                u8"聚焦选择 (F)", VansEditorIcon::FrameSelection);
+            ImGui::EndDisabled();
+            DrawNavigationPreviewToolbar(navigationAPI);
 
             ImGui::PopStyleVar();
-            ImGui::Unindent(4.0f);
+            ImGui::Unindent(padding);
             ImGui::Spacing();
             ImGui::PopStyleVar();
         }
-
-        ImGui::Checkbox("Navigation Preview",&m_DebugViewState.navigationPreviewGizmos);
-        DrawNavigationPreviewToolbar(navigationAPI);
 
         // 获取当前窗口可用区域大小
         ImVec2 viewportSize = ImGui::GetContentRegionAvail();
@@ -227,13 +288,8 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
             ImVec2 offset = ImVec2((avail.x - drawSize.x) * 0.5f, (avail.y - drawSize.y) * 0.5f);
             ImGui::SetCursorPos(ImVec2(cursor.x + offset.x, cursor.y + offset.y));
 
-            ImGui::Image(sceneTexture, drawSize);
+            m_InputRegion.interaction = VansEditorWidgets::ViewportImage(sceneTexture, drawSize);
             const bool sceneImageHovered = ImGui::IsItemHovered();
-            // 只允许主原生窗口的游戏图像区域接管显隐，排除遮挡、弹窗和工具栏。
-            m_GameCursorViewportInteractive = ImGui::IsItemHovered() &&
-                ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
-                ImGui::GetWindowViewport() == ImGui::GetMainViewport() &&
-                !ImGui::GetIO().AppFocusLost;
 
             // ── Gizmo overlay (drawn on top of the scene image) ───────────────
             // Use the exact screen-space rect of the rendered texture, not the
@@ -310,42 +366,15 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
                 ImGui::EndDragDropTarget();
             }
 
-            const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
-            const ImVec2 mainViewportPos = mainViewport ? mainViewport->Pos : ImVec2(0.0f, 0.0f);
-            const ImVec2 sceneInputPos(
-                imageScreenPos.x - mainViewportPos.x,
-                imageScreenPos.y - mainViewportPos.y);
+            const auto* inputViewport = ImGui::GetWindowViewport();
+            m_InputRegion.viewportId = inputViewport->ID;
+            m_InputRegion.origin = {imageScreenPos.x-inputViewport->Pos.x, imageScreenPos.y-inputViewport->Pos.y};
+            m_InputRegion.size = drawSize;
 			const Vans::EditorAPI::TerrainEditorSnapshot terrainEditor =
 				terrainAPI.GetTerrainEditorSnapshot();
 			const bool terrainBrushActive = !splineToolActive && terrainEditor.available &&
 				terrainEditor.editable && terrainEditor.brushEnabled;
 			const bool pcgBrushActive = !splineToolActive && pcgBrush.available && pcgBrush.enabled && !pcgBrush.canvasStrokeActive;
-
-            // VansInputManager reports GLFW client-area coordinates. ImGui item
-            // rects are absolute when multi-viewport is enabled, so normalize the
-            // scene image rect back to the main GLFW window before routing to UI.
-            VansRuntime::VansUISystem::Get().SetSceneViewport(
-                sceneInputPos.x, sceneInputPos.y, drawSize.x, drawSize.y);
-
-            // ── Coordinate diagnostic (one-time log per session) ──────────────
-            {
-                static bool s_LoggedOnce = false;
-                if (!s_LoggedOnce)
-                {
-                    s_LoggedOnce = true;
-                    // ImGui mouse position (same coordinate system as GetItemRectMin)
-                    ImVec2 imguiMouse = ImGui::GetMousePos();
-                    // GLFW cursor via ImGui's GLFW backend
-                    ImGuiIO& io = ImGui::GetIO();
-                    VANS_LOG("[SceneWindow] imageScreenPos=(" << (int)imageScreenPos.x << "," << (int)imageScreenPos.y
-                        << ") sceneInputPos=(" << (int)sceneInputPos.x << "," << (int)sceneInputPos.y
-                        << ") mainViewportPos=(" << (int)mainViewportPos.x << "," << (int)mainViewportPos.y
-                        << ") drawSize=(" << (int)drawSize.x << "x" << (int)drawSize.y << ")"
-                        << " imguiMouse=(" << (int)imguiMouse.x << "," << (int)imguiMouse.y << ")"
-                        << " DisplaySize=(" << (int)io.DisplaySize.x << "x" << (int)io.DisplaySize.y << ")"
-                        << " DisplayFramebufferScale=(" << io.DisplayFramebufferScale.x << "x" << io.DisplayFramebufferScale.y << ")");
-                }
-            }
 
 			const bool previewHandleActive =
 				VansEditorWindow::DrawSceneAnimationPreviewViewportHandle(
@@ -360,13 +389,13 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
                 sceneImageHovered && !previewHandleActive && !terrainBrushActive && !pcgBrushActive && !splineToolActive && !navigationPicking);
 			if (!previewHandleActive && !terrainBrushActive && !pcgBrushActive && !splineToolActive && !navigationPicking && !clothPicking)
 			{
-				m_Gizmos.HandleHotkeys();
+				if (editing)
+					m_Gizmos.HandleHotkeys();
 				m_Gizmos.Draw(editorAPI, m_SceneEdits, m_Camera, imageScreenPos, drawSize,
 					m_DebugViewState);
 			}
 
             // ── Vehicle physics debug visualization ───────────────────────
-            ImGui::Checkbox("Vehicle Debug", &m_DebugViewState.vehicleDebugGizmos);
             Vans::EditorAPI::VehicleDebugSnapshot vehicleDebug;
             if (m_DebugViewState.vehicleDebugGizmos)
                 vehicleDebug = vehicleAPI.GetVehicleDebugSnapshot();
@@ -482,14 +511,14 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
                 }
             }
 
-            // Motion Matching 的所有开关都由 Window > Animation > Motion Matching Debug
-            // 统一拥有；Scene 只消费稳定 DTO 并负责绘制。
-			if (VansMotionMatchingDebugWindow::SceneOverlayEnabled() && m_Camera)
+			const auto& motionMatchingOverlay = m_DebugViewState.motionMatchingOverlay;
+			if (motionMatchingOverlay.enabled && m_Camera)
 			{
 				Vans::EditorAPI::IMotionMatchingEditorAPI& motionMatchingAPI = editorAPI;
 				const glm::mat4 viewProj = m_Camera->GetProjectiveMatrix() * m_Camera->GetViewMatrix();
 				ImDrawList* drawList = ImGui::GetWindowDrawList();
 				const auto motionMatchingDebug = motionMatchingAPI.GetMotionMatchingDebugSnapshot();
+				drawList->PushClipRect(imageScreenPos, imageScreenPos + drawSize, true);
 				auto toGlm = [](const Vans::EditorAPI::Vec3& value)
 				{
 					return glm::vec3(value.x, value.y, value.z);
@@ -529,7 +558,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 				{
 					const glm::vec3 root = toGlm(visual.rootPosition);
 					drawPoint(root, IM_COL32(255, 255, 255, 245), 4.5f);
-					if (VansMotionMatchingDebugWindow::ShowHistory())
+					if (motionMatchingOverlay.history)
 					{
 						glm::vec3 previous = root;
 						for (auto it = visual.historyPositions.rbegin(); it != visual.historyPositions.rend(); ++it)
@@ -540,7 +569,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 							previous = point;
 						}
 					}
-					if (VansMotionMatchingDebugWindow::ShowFutureTrajectory())
+					if (motionMatchingOverlay.futureTrajectory)
 					{
 						glm::vec3 previous = root;
 						for (const auto& future : visual.futurePositions)
@@ -551,7 +580,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 							previous = point;
 						}
 					}
-					if (VansMotionMatchingDebugWindow::ShowFutureVelocities())
+					if (motionMatchingOverlay.futureVelocities)
 					{
 						const std::size_t sampleCount = (std::min)(
 							visual.futurePositions.size(), visual.futureVelocities.size());
@@ -563,26 +592,26 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 								IM_COL32(255, 210, 80, 220), 1.5f);
 						}
 					}
-					if (VansMotionMatchingDebugWindow::ShowActualVelocity())
+					if (motionMatchingOverlay.actualVelocity)
 						drawVelocity(root, visual.actualVelocity, IM_COL32(0, 220, 255, 245));
-					if (VansMotionMatchingDebugWindow::ShowPlannedVelocity())
+					if (motionMatchingOverlay.plannedVelocity)
 						drawVelocity(root, visual.plannedVelocity, IM_COL32(120, 180, 255, 220));
-					if (VansMotionMatchingDebugWindow::ShowDesiredVelocity())
+					if (motionMatchingOverlay.desiredVelocity)
 						drawVelocity(root, visual.desiredVelocity, IM_COL32(80, 255, 100, 245));
-					if (VansMotionMatchingDebugWindow::ShowActiveClipVelocity())
+					if (motionMatchingOverlay.activeClipVelocity)
 						drawVelocity(root, visual.activeClipVelocity, IM_COL32(255, 80, 220, 245));
-					if (VansMotionMatchingDebugWindow::ShowSelectedCandidateVelocity())
+					if (motionMatchingOverlay.selectedCandidateVelocity)
 						drawVelocity(root, visual.selectedCandidateVelocity, IM_COL32(255, 184, 52, 235));
-					if (VansMotionMatchingDebugWindow::ShowAppliedRootMotionVelocity())
+					if (motionMatchingOverlay.appliedRootMotionVelocity)
 						drawVelocity(root, visual.appliedRootMotionVelocity, IM_COL32(196, 110, 255, 245));
-					if (VansMotionMatchingDebugWindow::ShowPivot() && visual.hasPredictedPivot)
+					if (motionMatchingOverlay.pivot && visual.hasPredictedPivot)
 					{
 						const glm::vec3 pivot = toGlm(visual.predictedPivotPosition);
 						drawPoint(pivot,
 							visual.pivotDatabaseAvailable ? IM_COL32(255, 80, 40, 255) : IM_COL32(255, 210, 40, 255),
 							6.0f);
 					}
-					if (VansMotionMatchingDebugWindow::ShowLabels())
+					if (motionMatchingOverlay.labels)
 					{
 						ImVec2 screen;
 						if (projectWorld(root, screen))
@@ -602,6 +631,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 						}
 					}
 				}
+				drawList->PopClipRect();
 			}
 
 			// 打击窗口的调试开关由 GAF Debugger 统一管理；Scene 只读取 DTO 绘制，
@@ -743,7 +773,9 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
                     !ImGuizmo::IsUsing() && !previewHandleActive && !terrainBrushActive && !pcgBrushActive &&
                     !splineToolActive && !ImGui::IsMouseDown(ImGuiMouseButton_Right) &&
                     playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit;
-                if (canFrame && (sceneImageHovered || ImGui::IsWindowFocused()) && ImGui::IsKeyPressed(ImGuiKey_F, false))
+                if (canFrame && (frameSelectionRequested ||
+                    (VansEditorWidgets::CanReceiveViewportCommands(m_InputRegion.interaction) &&
+                        ImGui::IsKeyPressed(ImGuiKey_F, false))))
                     Vans::VansSceneViewCommands::RequestFrameSelection();
                 Vans::EditorAPI::EditorSceneBounds frameBounds;
                 if (Vans::VansSceneViewCommands::ConsumeFrameSelection(editorAPI, frameBounds))
@@ -768,7 +800,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
                 cameraInput.upAxis =
                     (ImGui::IsKeyDown(ImGuiKey_E) ? 1.0f : 0.0f) -
                     (ImGui::IsKeyDown(ImGuiKey_Q) ? 1.0f : 0.0f);
-                cameraInput.deltaTime = static_cast<float>(VansTimer::GetEditorDeltaTime());
+                cameraInput.deltaTime = static_cast<float>(VansTimer::GetRealDeltaTime());
                 m_CameraController.Update(m_Camera, cameraInput);
             }
 
@@ -805,36 +837,32 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 				input.invert = ImGui::IsKeyDown(ImGuiKey_LeftShift) ||
 					ImGui::IsKeyDown(ImGuiKey_RightShift);
 				input.deltaTimeSeconds = std::max(
-					static_cast<float>(VansTimer::GetEditorDeltaTime()), 1.0f / 240.0f);
+					static_cast<float>(VansTimer::GetRealDeltaTime()), 1.0f / 240.0f);
 				bool submitBrushInput = false;
-				if (m_TerrainBrushDragging && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
-				{
-					input.phase = Vans::EditorAPI::TerrainBrushInputPhase::End;
-					m_TerrainBrushDragging = false;
-					submitBrushInput = true;
-				}
-				else if (mouseInsideSceneImage &&
+				if (mouseInsideSceneImage &&
 					ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGuizmo::IsOver())
 				{
-					input.phase = Vans::EditorAPI::TerrainBrushInputPhase::Begin;
+					input.phase = TerrainPhase::Begin;
 					m_TerrainBrushDragging = true;
 					submitBrushInput = true;
 				}
 				else if (m_TerrainBrushDragging && mouseInsideSceneImage &&
 					ImGui::IsMouseDown(ImGuiMouseButton_Left))
 				{
-					input.phase = Vans::EditorAPI::TerrainBrushInputPhase::Update;
+					input.phase = TerrainPhase::Update;
 					submitBrushInput = true;
 				}
 				else if (mouseInsideSceneImage)
 				{
-					input.phase = Vans::EditorAPI::TerrainBrushInputPhase::Hover;
+					input.phase = TerrainPhase::Hover;
 					submitBrushInput = true;
 				}
 
 				if (submitBrushInput)
 				{
 					const auto brushResult = terrainAPI.ApplyTerrainBrushInput(input);
+					if (!brushResult.success && input.phase != TerrainPhase::Hover)
+						VANS_LOG_ERROR("[TerrainEditor] " << brushResult.message);
 					m_TerrainBrushHit = brushResult.hit;
 					if (brushResult.hit)
 						m_TerrainBrushWorldPosition = brushResult.worldPosition;
@@ -880,7 +908,7 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
 			}
 			else
 			{
-				m_TerrainBrushDragging = false;
+				finishTerrainStroke(TerrainPhase::Cancel);
 				m_TerrainBrushHit = false;
 			}
 
@@ -968,6 +996,8 @@ void VansGraphics::VansSceneWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI
                 }
                 m_ObjectPickPressed = false;
             }
+            if (editing && m_Camera)
+                DrawSceneViewOverlay(imageScreenPos, drawSize, *m_Camera, scenePreview);
         }
 
         ImGui::End();

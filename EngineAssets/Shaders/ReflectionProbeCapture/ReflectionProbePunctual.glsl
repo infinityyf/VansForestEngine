@@ -1,5 +1,6 @@
 #include "../Lights/LightCookie.glsl"
 #include "../Lights/PunctualShadowFace.glsl"
+#include "../Lights/RectLightEmission.glsl"
 
 #define IES_PROFILE_SET REFLECTION_CAPTURE_SET
 #define IES_PROFILE_BINDING 10
@@ -20,11 +21,20 @@ struct CapturePunctualView
     vec4 tileAndScale; // pixel origin, texel size per metre of depth, source radius
 };
 
+struct CaptureRectLight
+{
+    RectLightData values;
+    ivec4 indices; // Cookie槽、首视图、单/双面视图数。
+    vec4 bias;
+};
+
+layout(set = REFLECTION_CAPTURE_SET, binding = 11) uniform sampler2DArray captureRectEmission;
 layout(set = REFLECTION_CAPTURE_SET, binding = 8) uniform sampler2DShadow capturePunctualDepth;
 layout(std430, set = REFLECTION_CAPTURE_SET, binding = 9) readonly buffer CapturePunctual
 {
-    ivec4 info; // number of lights, tile side, atlas side
+    ivec4 info; // 点/聚光数量、tile边长、atlas边长、矩形灯数量
     CapturePunctualLight lights[LIGHT_MAX_POINT_COUNT + LIGHT_MAX_SPOT_COUNT];
+    CaptureRectLight rectLights[LIGHT_MAX_RECT_COUNT];
     CapturePunctualView views[];
 } capturePunctual;
 
@@ -87,4 +97,40 @@ vec3 CapturePunctualRadiance(int index, vec3 position, vec3 normal, vec3 geometr
     attenuation *= SampleLightCookie(light.indices.x, position, footprint);
     attenuation *= SampleCapturePunctualShadow(light, position, geometricNormal, L);
     return light.colorIntensity.rgb * (light.colorIntensity.w * attenuation);
+}
+
+float SampleCaptureRectShadow(CaptureRectLight source, vec3 position, vec3 geometricNormal, vec3 L)
+{
+    if (source.indices.z == 0) return 1.0;
+    CapturePunctualLight shadow;
+    shadow.positionRadius = source.values.position_halfW;
+    shadow.outerCosIesScaleBias = vec4(0.0, 0.0, source.bias.xy);
+    int face = source.indices.z == 2 && dot(position - source.values.position_halfW.xyz,
+        source.values.normal_halfH.xyz) < 0.0 ? 1 : 0;
+    shadow.indices = ivec4(0, -1, source.indices.y + face, 1);
+    return SampleCapturePunctualShadow(shadow, position, geometricNormal, L);
+}
+
+vec3 CaptureRectDiffuseRadiance(int index, vec3 position, vec3 normal, vec3 geometricNormal, float footprint)
+{
+    CaptureRectLight source = capturePunctual.rectLights[index];
+    RectLightData light = source.values;
+    vec3 delta = light.position_halfW.xyz - position;
+    float distanceSquared = dot(delta, delta);
+    if (distanceSquared >= light.right_range.w * light.right_range.w || distanceSquared <= 1e-12) return vec3(0.0);
+    float geometry = RectLightDiffuseGeometry(light, normal, position);
+    if (geometry <= 0.0) return vec3(0.0);
+    vec3 tint = vec3(1.0);
+    if (light.textureSlot >= 0.0)
+    {
+        float solidAngle;
+        vec2 uv = ComputeRectLightIrradianceUV(light, position, solidAngle);
+        float lod = clamp(RectLightEmissionBaseLod(solidAngle) + light.texLodBias,
+            0.0, float(textureQueryLevels(captureRectEmission) - 1));
+        tint = textureLod(captureRectEmission, vec3(uv, light.textureSlot), lod).rgb;
+    }
+    float visibility = SampleCaptureRectShadow(source, position, geometricNormal, delta * inversesqrt(distanceSquared)) *
+        SampleLightCookie(source.indices.x, position, footprint);
+    return tint * light.color_twoSided.rgb * light.up_intensity.w * geometry *
+        RectLightRangeWindow(distanceSquared, light.right_range.w) * visibility;
 }

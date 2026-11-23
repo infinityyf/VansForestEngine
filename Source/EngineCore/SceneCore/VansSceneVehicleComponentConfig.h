@@ -20,7 +20,6 @@ struct VansSceneVehicleTireGroupConfig
 	std::optional<std::array<float, 3>> pivot;
 	std::optional<std::array<float, 3>> visualPivot;
 	std::optional<std::array<float, 3>> wheelCenter;
-	std::optional<std::array<float, 3>> suspensionPivot;
 };
 
 struct VansSceneVehicleTuningConfig
@@ -118,6 +117,7 @@ struct VansSceneVehicleTuningConfig
 
 struct VansSceneVehicleComponentConfig
 {
+	bool enabled = true;
 	std::optional<std::string> bodyObject;
 	std::vector<VansSceneVehicleTireGroupConfig> tireObjects;
 	std::optional<std::array<float, 3>> position;
@@ -125,10 +125,4 @@ struct VansSceneVehicleComponentConfig
 	VansSceneVehicleTuningConfig tuning;
 };
 
-struct VansSceneVehicleObjectConfig
-{
-	std::optional<VansSceneVehicleComponentConfig> vehicle;
-};
-
-using VansSceneVehicleObjectConfigs = std::vector<VansSceneVehicleObjectConfig>;
 }

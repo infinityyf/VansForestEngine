@@ -2,6 +2,8 @@
 
 #include "../AssetCore/Serialization/VansSerializedValue.h"
 #include "VansSceneDiagnostics.h"
+#include "VansSceneProjectContext.h"
+#include "VansSceneRuntimeSnapshot.h"
 #include "Prefab/VansPrefabAsset.h"
 
 #include <cstdint>
@@ -79,18 +81,20 @@ public:
     VansSceneDocument& operator=(const VansSceneDocument&) = delete;
 
     VansSerializedValue SerializedRootSnapshot() const;
-    static std::unique_ptr<VansSceneDocument> CreateInMemory(VansSerializedValue root, VansPrefabLookup lookup, std::string& error);
+    static std::unique_ptr<VansSceneDocument> CreateInMemory(VansSerializedValue root,
+        VansPrefabLookup lookup, std::string& error, VansSceneProjectIdentity project = {});
     VansSerializedValue AuthoringRootSnapshot() const { return *m_Root; }
     bool SetPrefabLookup(VansPrefabLookup lookup, std::string& error);
     bool RefreshPrefabView(std::string& error);
     const VansPrefabLookup& PrefabLookup() const { return m_PrefabLookup; }
     const std::filesystem::path& SourcePath() const { return m_SourcePath; }
-    const SceneDiagnostics& Diagnostics() const { return m_Diagnostics; }
+    const SceneDiagnostics& Diagnostics() const;
     SceneStateId CurrentStateId() const { return m_CurrentStateId; }
     SceneStateId SavedStateId() const { return m_SavedStateId; }
     bool IsDirty() const { return m_CurrentStateId != m_SavedStateId; }
     bool IsHealthy() const;
     SceneDocumentSnapshot CreateSnapshot() const;
+    VansSceneRuntimeSnapshot CreateRuntimeSnapshot() const;
     bool StageSave(SceneDocumentSaveStage& stage, std::string& error) const;
     bool AdoptStagedSave(const SceneDocumentSaveStage& stage, std::string& error);
     bool ObservePublishedSave(const SceneDocumentSaveStage& stage, std::string& error);
@@ -98,6 +102,7 @@ public:
 
 private:
     friend class VansSceneDocumentLoader;
+    friend class VansSceneRuntimeSnapshot;
     friend class VansSceneEditService;
     friend class VansSetScenePropertyCommand;
     friend class VansRemoveScenePropertyCommand;
@@ -107,10 +112,11 @@ private:
     friend class VansReplaceSceneRootCommand;
     friend class VansApplyPrefabCommand;
 
+    static bool NeedsPrefabResolution(const VansSerializedValue& root);
     std::unique_ptr<VansSceneDocument> ForkForEdit() const;
     void AdoptEditedState(VansSceneDocument& candidate) noexcept;
     void RestoreAuthoringRoot(VansSerializedValue root, SceneStateId state);
-    bool RebuildResolvedViewFromAuthoring(VansSerializedValue authoringRoot, std::string& error,
+    bool RebuildResolvedViewFromAuthoring(std::shared_ptr<const VansSerializedValue> authoringRoot, std::string& error,
         std::shared_ptr<const VansSerializedValue> propertyView = {});
     bool CapturePropertyEdit(const VansSerializedValue& edited, VansSerializedValue& authoring) const;
     void PublishEditedRoot(VansSerializedValue root);
@@ -127,7 +133,8 @@ private:
     std::filesystem::path m_SourcePath;
     SceneFileFingerprint m_LoadedFingerprint;
     SceneFileFingerprint m_ObservedFingerprint;
-    SceneDiagnostics m_Diagnostics;
+    std::shared_ptr<const SceneDiagnostics> m_Diagnostics;
+    VansSceneProjectIdentity m_ProjectIdentity;
     SceneStateId m_CurrentStateId = 1;
     SceneStateId m_SavedStateId = 1;
     SceneStateId m_NextStateId = 2;

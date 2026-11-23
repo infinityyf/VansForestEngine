@@ -569,6 +569,7 @@ namespace Vans::EditorAPI
 		bool valid = false, allZero = true, allOne = false;
 		float rootWeight = 0.0f;
 		std::vector<float> weights;
+		std::vector<std::array<float, 3>> channelWeights;
 		std::vector<std::uint32_t> activeBones;
 		std::vector<BoneMaskDiagnosticDTO> diagnostics;
 		std::string message;

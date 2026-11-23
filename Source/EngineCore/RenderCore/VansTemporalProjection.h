@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../ScriptCore/VansCommonUtils.h"
+#include "../Util/VansCommonUtils.h"
 #include <../../GLM/vec2.hpp>
 
 #include <cmath>

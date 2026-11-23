@@ -11,6 +11,7 @@ EditorAPI::AssetType AssetPicker(std::string_view kind)
 	if (kind == "AnimationClip") return EditorAPI::AssetType::AnimationClip;
 	if (kind == "Timeline") return EditorAPI::AssetType::Timeline;
 	if (kind == "PostProcessProfile") return EditorAPI::AssetType::PostProcessProfile;
+	if (kind == "Material") return EditorAPI::AssetType::Material;
 	return EditorAPI::AssetType::Unknown;
 }
 }
@@ -26,10 +27,11 @@ std::vector<VansTimelineTrackDescriptor> VansTimelineTrackDescriptorRegistry::Bu
 		descriptor.stableName = extension.stableName;
 		descriptor.displayName = extension.displayName;
 		descriptor.category = extension.category;
-		descriptor.bindingRequired = extension.binding == VansTimelineBindingRequirement::Required;
+		descriptor.binding = extension.binding;
 		descriptor.supportsSections = VansHasTimelineFlag(extension.flags, VansTimelineTrackFlags::SupportsSections);
 		descriptor.supportsChannels = VansHasTimelineFlag(extension.flags, VansTimelineTrackFlags::SupportsChannels);
-		descriptor.supportsRanges = VansHasTimelineFlag(extension.flags, VansTimelineTrackFlags::RangeEdge);
+		descriptor.pointOnly = VansHasTimelineFlag(extension.flags, VansTimelineTrackFlags::PointEdge) &&
+			!VansHasTimelineFlag(extension.flags, VansTimelineTrackFlags::Continuous | VansTimelineTrackFlags::RangeEdge);
 		descriptor.sectionAssetType = AssetPicker(extension.sectionAssetKind);
 		descriptor.schema = &extension.sourceSchema;
 		descriptors.push_back(std::move(descriptor));

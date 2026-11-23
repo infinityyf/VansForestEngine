@@ -3,8 +3,8 @@
 #include <thread>
 #include <fstream>
 #include "../EngineCore/AssetCore/Importers/VansTextureCooker.h"
-#include "../EngineCore/AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 #include "../EngineCore/AssetCore/Storage/VansAssetMetaStorage.h"
+#include "../EngineCore/Util/VansFileFingerprint.h"
 #include "../EngineCore/SceneCore/VansSceneResourcePlan.h"
 #define VK_NO_PROTOTYPES
 #include "../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
@@ -16,6 +16,7 @@
 #include "../EngineCore/RenderCore/BRDFData/VansIESProfile.h"
 #include "../EngineCore/RenderCore/BRDFData/VansLight.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
+#include "../EngineCore/RenderCore/VansShaderPrograms.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansTexture.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
@@ -39,6 +40,8 @@
 #include "../EngineCore/TerrainCore/VansTerrainAsset.h"
 #include "../EngineCore/Util/VansJobSystem.h"
 #include "../EngineCore/Util/VansProfiler.h"
+#include "../EngineCore/Util/VansLogEvents.h"
+#include "../EngineCore/EventCore/VansEventBus.h"
 #include "../EngineCore/RenderCore/GICore/VansGIFrameCost.h"
 #include "../EngineCore/EngineAPILayer/Private/EngineAPIImpl.h"
 #include "../EngineCore/EditorCore/VansEditorRuntimePreviewProjector.h"
@@ -737,7 +740,10 @@ namespace
                 {"importChannel",Vans::VansSerializedValue::Int(4)}}));
             const auto metaPath=Vans::VansAssetMeta::MetaPathFor(sourcePath);std::string error;
             Check(Vans::VansAssetMetaStorage::SaveAtomic(metaPath,meta,error),"Color fixture metadata save failed");
-            const auto cooked=Vans::VansTextureCooker::CookIfNeeded(sourcePath,metaPath,meta,fixture.path/"Artifacts");
+            Vans::VansFileFingerprint sourceFingerprint;
+            Check(Vans::ComputeFileFingerprint(sourcePath, sourceFingerprint, &error), error);
+            const auto cooked = Vans::VansTextureCooker::CookIfNeeded(
+                sourcePath, meta, fixture.path / "Artifacts", sourceFingerprint);
             Check(cooked.status==Vans::VansTextureCookStatus::Cooked,"Color fixture cook failed: "+cooked.error);
             for(int path=0;path<3;++path)
             {
@@ -802,7 +808,7 @@ namespace
         request.loop=false;request.autoplay=true;request.srgb=true;
         videos.Load({request},&device);
         auto* video=videos.Get("gi-content");Check(video && video->IsReady(),"Real video fixture decode failed");
-        const auto runtimeIndex=videos.FindRuntimeIndex(video);
+        const auto runtimeIndex=videos.FindRuntimeIndex(request.assetGuid);
         VansTexture target;target.InitTextureArray(command,16,16,3,VK_FORMAT_R8G8B8A8_SRGB,true);
         std::vector<uint8_t> untouched(16*16*4,128);
         for(size_t i=3;i<untouched.size();i+=4)untouched[i]=255;
@@ -1088,6 +1094,89 @@ namespace
         const bool preserved = values[0] == 0x3400 && values[1] == 0x3800 && values[2] == 0x3a00 && values[3] == 0x3c00;
         readback.DestroyVulkanBuffer(device.GetLogicDevice());
         Check(preserved, "Previous GI irradiance contents were lost");
+    }
+    void VerifyFixedWorldLayoutCachePublication(VansVKDevice& device)
+    {
+        auto& gi = device.GetRayTracingContext();
+        auto& command = device.GetImmediateGraphicsCommandBuffer();
+        Check(device.DrainDeferredDeletesAfterDeviceIdle(), "Layout cache initial retirement drain failed");
+        auto scene = std::make_unique<VansScene>();
+        struct Cleanup
+        {
+            VansVKDevice& device;
+            ~Cleanup()
+            {
+                device.DrainDeferredDeletesAfterDeviceIdle();
+                device.GetRayTracingContext().CleanupSceneResources(device.GetLogicDevice());
+                device.GetRayTracingContext().SetFixedWorldLayoutReuse(false);
+            }
+        } cleanup{device};
+        // 与既有资源合同相同：占位硬件几何只允许构建真实 GPU 资源，不提交几何追踪。
+        for (uint32_t slot = 0; slot < VansCommandRecordingConfig::MaximumFramesInFlight; ++slot)
+            scene->GetBLASVertexBuffers(slot).resize(1);
+        scene->GetTLASInstanceData() = {0};
+        scene->GetTLASInstanceMaterials() = {{0, 0.0f}};
+        scene->GetTLASInstanceGIEmission() = {glm::vec4(0)};
+        VansGISettings settings;
+        settings.mode = VansGIMode::FixedWorldDDGI;
+        NormalizeGISettings(settings);
+        gi.SetFixedWorldLayoutReuse(false);
+        gi.SetFixedWorldLayoutReuse(true);
+        auto& bus = Vans::VansEventBus::Get();
+        bus.Flush(Vans::VansEventLane::Diagnostics);
+        std::vector<std::string> cacheMessages;
+        auto connection = bus.Subscribe<Vans::VansLogEvent>([&](const auto& event)
+        {
+            if (event.message.find("[GILayoutCache]") == 0) cacheMessages.push_back(event.message);
+        }, Vans::VansEventLane::Diagnostics);
+        const auto hasDecision = [&](const char* decision)
+        {
+            const auto token = std::string("cache=") + decision + " ";
+            return std::any_of(cacheMessages.begin(), cacheMessages.end(),
+                [&](const auto& message) { return message.find(token) != std::string::npos; });
+        };
+        const auto create = [&](const VansGISettings& requested)
+        {
+            cacheMessages.clear();
+            const bool success = gi.CreateRayTracingResource(&device, &command, scene.get(), scene->GetRayTracingGeometry(),
+                requested, scene->GetMaterialManager()->GetGIVoxelMaterialInputs());
+            bus.Flush(Vans::VansEventLane::Diagnostics);
+            return success;
+        };
+        const bool created = create(settings);
+        Check(created, "Fixed-world resource fixture creation failed: " + gi.GetResourceError());
+        Check(hasDecision("miss") && hasDecision("stored"),
+            "Successful fixed-world GPU transaction did not publish its CPU layout cache");
+        auto* atlas = gi.GetGIRegionIrradianceAtlas(0);
+        Check(gi.IsReady() && atlas && gi.GetGIProbeLayoutSnapshot(), "Fixed-world cache resource fixture is not ready");
+        const auto image = atlas->GetImage().GetImage();
+        const auto layout = gi.GetGIProbeLayoutBuffer().GetNativeBuffer();
+        const auto state = gi.GetGIRegionProbeStateBuffer(0)->GetNativeBuffer();
+        const auto snapshot = gi.GetGIProbeLayoutSnapshot();
+        const auto allocation = device.GetGIMemorySnapshot().probes.ActiveAllocationBytes();
+        Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT), "Layout cache marker begin failed");
+        VkClearColorValue color{};
+        color.float32[0] = .25f; color.float32[1] = .5f; color.float32[2] = .75f; color.float32[3] = 1;
+        command.ClearColorImage(atlas->GetImage(), VK_IMAGE_LAYOUT_GENERAL, color, VK_REMAINING_ARRAY_LAYERS);
+        Submit(device, command);
+        auto changed = settings;
+        changed.fixedWorld.normalBias += .125f;
+        {
+            LateAllocationFailure failure(1u);
+            Check(!create(changed) && hasDecision("miss") && !hasDecision("stored") &&
+                injectedFailures == 1 && layoutCalls == 1 && createdViews >= 4 && candidateViews.empty(),
+                "Fixed-world failure did not reach post-layout descriptor allocation or leaked candidate views");
+        }
+        Check(gi.IsReady() && gi.GetGIRegionIrradianceAtlas(0) == atlas &&
+            gi.GetGIProbeLayoutBuffer().GetNativeBuffer() == layout && gi.GetGIRegionProbeStateBuffer(0)->GetNativeBuffer() == state &&
+            gi.GetGIProbeLayoutSnapshot() == snapshot && device.GetGIMemorySnapshot().probes.ActiveAllocationBytes() == allocation,
+            "Failed fixed-world GPU transaction changed published resources, layout snapshot or memory");
+        VerifyAtlas(device, command, image);
+        Check(create(settings) && hasDecision("hit") && hasDecision("stored") &&
+            gi.GetGIRegionIrradianceAtlas(0) != atlas && gi.GetGIProbeLayoutSnapshot() != snapshot,
+            "Failed candidate poisoned the prior cache entry or same-input retry failed to publish a new GPU owner");
+        std::cout << "[GIFixedWorldLayoutCacheGPU] PASS successPublication=1 changedInputLateFailure=1 retainedResources=1"
+            " retainedAtlasReadback=1 sameInputRetryHit=1 newGpuOwner=1 geometry=empty validationErrors=" << errors << '\n';
     }
     void VerifySelectedPreview(VansVKDevice& device, VansScene& scene, const glm::vec3& irradiance)
     {
@@ -2955,10 +3044,22 @@ namespace
         lights.spotLights.resize(VANS_MAX_SPOT_LIGHTS);auto& spot=lights.spotLights.back();spot={};
         spot.m_Position={0,0,2};spot.m_Direction={0,0,1};spot.m_Color={1,1,1};spot.m_Radius=10;
         spot.m_InnerCutOff=.2f;spot.m_OuterCutOff=.4f;spot.m_ShadowMetaIndex=~0u;
-        lights.rectLights.resize(1);auto& rect=lights.rectLights[0];rect={};
-        rect.m_Position={0,0,2};rect.m_Normal={0,0,-1};rect.m_Right={1,0,0};rect.m_Up={0,1,0};
-        rect.m_HalfWidth=rect.m_HalfHeight=.5f;rect.m_Range=10;rect.m_Color={1,1,1};
-        rect.m_ShadowMetaIndex=~0u;rect.m_TextureSlot=-1;
+        lights.rectLights.resize(1);
+        auto& rect = lights.rectLights[0];
+        VansRectLight rectSource;
+        rectSource.m_Position = {0, 0, 2};
+        rectSource.m_Normal = {0, 0, -1};
+        rectSource.m_Up = {0, -1, 0};
+        Check(VansLightManager::BuildPreparedRectLight(rectSource, rect), "Rect light fixture preparation failed");
+
+        // Independent projected solid angle of the centered square seen from the origin.
+        // At unit emitter radiance it is the cosine-weighted area integral, divided by pi.
+        const double extentToDistance = rectSource.m_HalfWidth / rectSource.m_Position.z;
+        const double normalizedExtent = extentToDistance / std::sqrt(1.0 + extentToDistance * extentToDistance);
+        const double projectedSolidAngleOverPi = 4.0 * normalizedExtent * std::atan(normalizedExtent) / std::acos(-1.0);
+        const double distanceRatio = rectSource.m_Position.z / rectSource.m_Range;
+        const double rangeWindow = 1.0 - std::pow(distanceRatio, 4.0);
+        const float expectedRect = float(material.r * projectedSolidAngleOverPi * rangeWindow * rangeWindow);
         uint32_t cases=0;
         for(bool useWorld:{false,true})for(uint32_t kind=0;kind<4;++kind)for(uint32_t test=0;test<(kind==3?11u:8u);++test)
         {
@@ -2979,8 +3080,8 @@ namespace
             if(test==9){uploadEmission({0,0,255,255});tint={0,0,1};}
             if(test==10){uploadEmission({128,128,128,255});tint=glm::vec3(.2158605f);}
             const float cookieFactor=test==1||test==4||test==6?0.0f:test==5?.75f:1.0f;
-            const float base=kind==0?.5f:kind==3?.08f:.32f;
-            const glm::vec3 expected=tint*(base*.31830988618f*cookieFactor);
+            const float untintedRadiance = kind == 3 ? expectedRect : (kind == 0 ? .5f : .32f) * .31830988618f;
+            const glm::vec3 expected = tint * (untintedRadiance * cookieFactor);
             radiance.fill(half({0,0,0,1}));
             Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData),"Probe light payload update failed");
             for(size_t i:{size_t(0),size_t(3),size_t(4),size_t(9),size_t(10),size_t(18)})
@@ -3213,8 +3314,19 @@ namespace
                 const float transmission=i==6?std::exp(-5.f):((i>=3&&i<=5)?std::exp(-distance):1.f);
                 Check(std::abs(hit.x-distance)<3e-5f && std::abs(hit.y-transmission)<3e-5f && hit.w==0,
                     "Nearest-hit distance, bounded transmission or completed failure mask is wrong");
-                if(i!=4 && i!=5)Check(results[i*5+4]==((i==0||i==3||i==7)?plantColor:terrainColor),
-                    "Nearest-hit material does not belong to the winning surface");
+                if (i != 4 && i != 5)
+                {
+                    const auto& material = results[i * 5 + 4];
+                    const auto& expected = (i == 0 || i == 3 || i == 7) ? plantColor : terrainColor;
+                    if (material != expected)
+                    {
+                        std::cout << "[GINearestHitGPU] material mismatch scenario=" << scenario
+                            << " ray=" << i << " actual=" << material.x << "," << material.y << ","
+                            << material.z << "," << material.w << " expected=" << expected.x << ","
+                            << expected.y << "," << expected.z << "," << expected.w << std::endl;
+                        Check(false, "Nearest-hit material does not belong to the winning surface");
+                    }
+                }
                 const float event=results[i*5+3].w;
                 if(i==3||i==5||i==6)Check(std::abs(event-.5f)<1e-5f && event<hit.x,"Scattering event crossed its nearest surface");
                 else Check(event<0,"A scattering event was created beyond the clipped segment");
@@ -3884,12 +3996,12 @@ bool TestGIDirectionalResourcesGpuContract()
     {std::cerr<<"GI_DIRECTIONAL_RESOURCES_GPU_FAIL: "<<error.what()<<std::endl;return false;}
 }
 
-bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly)
+static bool RunGIProbeResourcesGpuContract(bool sourceOverlayOnly, bool fixedWorldCacheOnly)
 {
     try
     {
 #ifndef _DEBUG
-        Check(false, "This native Vulkan validation contract requires a Debug build");
+        Check(fixedWorldCacheOnly, "The full native Vulkan resource validation contract requires a Debug build");
 #endif
         _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
         _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
@@ -3899,6 +4011,11 @@ bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly)
         const char* layers = std::getenv("VK_INSTANCE_LAYERS");
         Check(layers && std::string(layers).find("VK_LAYER_KHRONOS_validation") != std::string::npos,
             "VK_LAYER_KHRONOS_validation must be explicitly enabled");
+        if (fixedWorldCacheOnly)
+        {
+            const char* disabled = std::getenv("VK_LOADER_LAYERS_DISABLE");
+            Check(!disabled || !*disabled, "Layout cache validation rejects disabled loader layers");
+        }
         Window window;
         Check(glfwInit() == GLFW_TRUE, "GLFW initialization failed");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API); glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
@@ -3946,6 +4063,16 @@ bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly)
             shaders.RegisterComputeShaderFile(name, "EngineAssets/Shaders/GIProbeQueue", std::string(name) + ".comp");
         shaders.RegisterComputeShaderFile("GIProbeQueueRetire","EngineAssets/Shaders/GIProbeQueue",
             "GIProbeQueueRetire.comp",sizeof(uint32_t));
+        if (fixedWorldCacheOnly)
+        {
+            // 固定世界资源采用现行引擎目录中的需求/分配程序；规则布局夹具不需要这些程序。
+            for (const char* name : {"GIWorldProbeDemand", "GIWorldProbeDemandCollect", "GIWorldProbeDemandIndirect", "GIWorldProbeDemandSparse"})
+                shaders.RegisterComputeShaderFile(name, "EngineAssets/Shaders/GIProbeQueue", std::string(name) + ".comp", sizeof(glm::vec4));
+            for (const char* name : {"GIWorldProbeAllocate", "GIWorldProbeAllocatePrepare", "GIWorldProbeAllocatePrepared"})
+                shaders.RegisterComputeShaderFile(name, "EngineAssets/Shaders/GIProbeQueue", std::string(name) + ".comp");
+            shaders.RegisterComputeShaderFile("SSGIUniformProbeSurface", "EngineAssets/Shaders/SSGIProbeCache",
+                "SSGIUniformProbeSurface.comp", sizeof(float));
+        }
         shaders.RegisterComputeShader("GIRTPreview", "EngineAssets/Shaders/GIRTPreview", sizeof(GIRTPreviewPushConstant));
         shaders.RegisterComputeShaderFile("GIWorldPreview", "EngineAssets/Shaders/GIWorld", "GIWorldPreview.comp", sizeof(GIRTPreviewPushConstant));
         shaders.RegisterComputeShader("AmbientSkyTransmittance", "EngineAssets/Shaders/AmbientSkyTransmittance", sizeof(VansAmbientSkyCachePushConstants));
@@ -3958,6 +4085,15 @@ bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly)
         shaders.RegisterComputeShader("GIReceiverVisibilityInvalidate", "EngineAssets/Shaders/GIReceiverVisibilityInvalidate", 96);
         Check(shaders.LoadAll(std::filesystem::current_path().generic_string() + "/",
             std::filesystem::current_path()/"Library/Artifacts/Shaders", device->GetLogicDevice()), "GI shader load failed");
+        if (fixedWorldCacheOnly)
+        {
+            VerifyFixedWorldLayoutCachePublication(*device);
+            Check(errors == 0, "Vulkan validation errors during fixed-world layout cache transactions");
+            destroyMessenger(device->GetInstance(), messenger, nullptr); messenger = VK_NULL_HANDLE;
+            device.reset(); m_GraphicsDevice = nullptr;
+            std::cout << "[GIFixedWorldLayoutCacheGPU] PASS: device teardown completed\n";
+            return true;
+        }
         VerifyEmptyGIConsumerResources(*device);
         VerifyRuntimeTextureDimensions(*device);
         VerifyTreeShadowGpu(*device);
@@ -4131,12 +4267,15 @@ bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly)
                 VansGIWorld world;
                 world.Initialize(*device,*scene,worldSettings.world,false,worldSettings.placement.maxRaysPerFrame,scene->GetMaterialManager()->GetGIVoxelMaterialInputs());
                 Check(world.CoarseReady(),"Known empty world was incorrectly blocked from prewarm");
-                std::vector<Vans::VansShaderCookProgram> cooked;std::string cookError;
-                Check(VansGIWorld::CookShaders((std::filesystem::current_path()/"EngineAssets/Shaders").string(),
-                    std::filesystem::current_path()/"Library/Artifacts/Shaders",cooked,cookError),cookError);
-                Check(cooked.size()==8 && std::any_of(cooked.begin(),cooked.end(),[](const auto& program)
-                    {return program.programId=="GIWorld/GIWorldGeometry";}),
-                    "GI cook omitted the geometry-cache producer required by runtime initialization");
+                std::set<std::string> cooked;
+                VisitBuiltInShaderPrograms(VansWindowsShaderTarget, VansBuiltInShaderSet::Package,
+                    [&](VansShaderEntry&& entry)
+                    {
+                        if (entry.name.compare(0, 8, "GIWorld/") == 0)
+                            cooked.insert(std::move(entry.name));
+                    });
+                Check(cooked.size() == 8 && cooked.count("GIWorld/GIWorldGeometry"),
+                    "GI cook catalog omitted the geometry-cache producer required by runtime initialization");
                 std::cout<<"[GIWorldCook] PASS: all eight runtime programs include the geometry-cache producer\n";
 
                 for(auto* shader:{&world.Trace(),&world.Lighting(),&world.Atlas(),&world.State()})
@@ -4264,4 +4403,14 @@ bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly)
     }
     catch (const std::exception& error)
     { std::cerr << "[GIResourcesGPU] FAIL: " << error.what() << std::endl; return false; }
+}
+
+bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly)
+{
+    return RunGIProbeResourcesGpuContract(sourceOverlayOnly, false);
+}
+
+bool TestGIFixedWorldLayoutCacheGpuContract()
+{
+    return RunGIProbeResourcesGpuContract(false, true);
 }

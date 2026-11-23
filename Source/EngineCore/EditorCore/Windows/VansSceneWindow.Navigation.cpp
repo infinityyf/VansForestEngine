@@ -74,8 +74,9 @@ void VansSceneWindow::DrawNavigationPreviewToolbar(INavigationEditorAPI& api)
         state.request.profileId=profiles.empty()?std::string{}:profiles.front();
     if(std::find(preview.filters.begin(),preview.filters.end(),state.request.filterId)==preview.filters.end())
         state.request.filterId=preview.filters.empty()?std::string{}:preview.filters.front();
-    ImGui::SameLine();
-    if(ImGui::Button("Navigation Tools")) ImGui::OpenPopup("NavigationTools");
+    VansEditorWidgets::SameLineIfFits(ImGui::GetFrameHeight());
+    if (VansEditorWidgets::IconButton("Navigation Tools", u8"导航取点与查询", VansEditorIcon::Node))
+        ImGui::OpenPopup("NavigationTools");
     if(!ImGui::BeginPopup("NavigationTools")) return;
     ImGui::Text("%s: %s",preview.mapId.c_str(),preview.state.c_str());
     if(!preview.ready) ImGui::TextWrapped("Build a current candidate in Project Settings > Navigation.");

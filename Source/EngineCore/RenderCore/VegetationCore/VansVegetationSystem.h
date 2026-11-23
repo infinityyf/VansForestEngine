@@ -30,7 +30,7 @@
 namespace VansGraphics
 {
 	class VansVKDevice;
-	struct VansDirectionalLight;
+	struct VansDirectionalLightGPU;
 	// ========================================================================
 	// GPU-driven vegetation rendering system.
 	//
@@ -445,7 +445,7 @@ namespace VansGraphics
 		void ResolveGrassStateTransfer(bool submitted);
 		void RetireGrassStateTransfer(VansVKDevice& device);
 		bool PrepareTreeCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
-		void DispatchTreeCull(VansVKCommandBuffer& computeCmd, const VansDirectionalLight* light, uint32_t frameSlot,float renderDeltaSeconds);
+		void DispatchTreeCull(VansVKCommandBuffer& computeCmd, const VansDirectionalLightGPU* light, uint32_t frameSlot,float renderDeltaSeconds);
 		void CopyTreeCullCounts(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
 
 		// ── Draw: issues one indirect indexed draw per render config ───

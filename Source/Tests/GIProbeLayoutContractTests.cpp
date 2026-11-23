@@ -55,6 +55,39 @@ namespace
         Check(hierarchy.Stats().acceptedSplits==0 && hierarchy.Stats().finestSpacing==4.0f,
             "Fixed-world flat geometry was forced to the 0.5 m lower bound");
         {
+            auto rebound = hierarchy;
+            const auto keys = hierarchy.WorldKeys();
+            const auto packet = BuildGIProbeLayoutGPUData({domain}, &hierarchy);
+            Check(rebound.RebindFixedWorldEpoch(12, error), error.c_str());
+            Check(rebound.Positions().data() == hierarchy.Positions().data() &&
+                rebound.Nodes().data() == hierarchy.Nodes().data() &&
+                rebound.Leaves().data() == hierarchy.Leaves().data() &&
+                rebound.Roots().data() == hierarchy.Roots().data() &&
+                rebound.ParentCells().data() == hierarchy.ParentCells().data() &&
+                rebound.Stencils().data() == hierarchy.Stencils().data(),
+                "Rebinding fixed-world identity copied the immutable spatial tables");
+            Check(hierarchy.WorldKeys() == keys && rebound.WorldKeys().size() == keys.size(),
+                "Rebinding a layout changed another scene's fixed-world identities");
+            for (size_t index = 0; index < keys.size(); ++index)
+                Check(rebound.WorldKeys()[index].sceneEpoch == 12 && keys[index].sceneEpoch == 11 &&
+                    rebound.WorldKeys()[index].cell == keys[index].cell &&
+                    rebound.WorldKeys()[index].level == keys[index].level,
+                    "Fixed-world reuse retained an old epoch or changed a spatial key");
+            Check(BuildGIProbeLayoutGPUData({domain}, &rebound) == packet,
+                "Rebinding a fixed-world epoch changed shader-visible sampling topology");
+            const auto reboundKeys = rebound.WorldKeys();
+            Check(!rebound.RebindFixedWorldEpoch(0, error) && !error.empty() && rebound.WorldKeys() == reboundKeys,
+                "Invalid fixed-world epoch partially replaced a reusable layout");
+            VansGIProbeLayout ordinary;
+            GIProbePlacementSettings spatial;
+            spatial.minProbeSpacing = settings.minProbeSpacing;
+            spatial.maxProbeSpacing = spatial.parentProbeMaxSize = settings.MaximumProbeSpacing();
+            Check(ordinary.Build({domain}, spatial, geometry, nullptr, error), error.c_str());
+            Check(!ordinary.RebindFixedWorldEpoch(12, error) && !error.empty() && ordinary.WorldKeys().empty(),
+                "A non-fixed layout accepted fixed-world identity rebinding");
+            std::cout << "[GIProbeLayout] reuse: shared spatial tables, unchanged GPU packet, new isolated epoch and atomic rejection PASS\n";
+        }
+        {
             auto terrainAndCanopy = domain;
             terrainAndCanopy.volumeSize.y = 24.0f;
             VansRenderBoundsIndex receivers;
@@ -119,6 +152,137 @@ namespace
         settings.levelCount = 0;
         Check(!hierarchy.BuildFixedWorld(domain,settings,geometry,nullptr,13,error) && hierarchy.WorldKeys() == sparseRetained,
             "Invalid fixed-world hierarchy partially replaced published positions");
+    }
+    void ValidateFixedWorldLayoutCache()
+    {
+        VansGIFixedWorldLayoutInputs inputs;
+        inputs.domain.mode = GIProbeRegionMode::Adaptive;
+        inputs.domain.volumeMin = glm::vec3(-4);
+        inputs.domain.volumeSize = glm::vec3(8);
+        inputs.settings.levelCount = 3;
+        std::string error;
+        Check(inputs.geometry.opaque.Build({{{-3,0,-3},{3,0,-3},{-3,0,3},{0,1,0},0,true},
+            {{3,0,-3},{3,0,3},{-3,0,3},{0,1,0},0,true}}, error), error.c_str());
+        {
+            auto query = inputs.geometry.opaque;
+            const auto expected = query.GetTriangles();
+            auto triangles = std::move(query).TakeTriangles();
+            Check(triangles.size() == expected.size() && std::equal(triangles.begin(), triangles.end(), expected.begin(),
+                [](const auto& a, const auto& b)
+                { return a.a == b.a && a.b == b.b && a.c == b.c && a.normal == b.normal &&
+                    a.owner == b.owner && a.twoSided == b.twoSided; }),
+                "Consuming geometry query changed retained raw triangle values");
+            VansGeometryHit hit;
+            const auto measure = query.MeasureSurface(glm::vec3(-4), glm::vec3(4));
+            Check(query.Empty() && !query.NearestSurface({0,1,0}, 4, hit) &&
+                !query.Raycast({0,1,0}, {0,-1,0}, 4, hit) &&
+                !query.IntersectsBox(glm::vec3(-4), glm::vec3(4)) && measure.area == 0.0 &&
+                measure.areaNormal == glm::dvec3(0), "Consumed geometry query retained unsafe spatial query state");
+            Check(query.Build(std::move(triangles), error) && query.NearestSurface({0,1,0}, 4, hit),
+                "Consumed geometry query could not be rebuilt from its preserved triangle values");
+        }
+        inputs.geometry.staticInstanceCount = 1;
+        inputs.geometry.dynamicReceivers.push_back({{-1,0,-1},{1,1,1}});
+        inputs.receivers.push_back({{-1,0,-1},{1,1,1}});
+        inputs.constraints.emplace();
+        auto& height = inputs.constraints->height;
+        height.width = height.height = 2;
+        height.parameters = {8,1,0,2};
+        height.heights = {0,0,0,0};
+        height.ranges = {{0,0}};
+        height.levels = {{0,1,1,0}};
+        auto model = std::make_shared<GIWorldTemplate>();
+        model->minimum = {-1,0,-1}; model->maximum = {1,1,1};
+        model->cells.emplace(GIWorldCell{0,0,0,0}, GIWorldVoxel{0x10000u, 7u});
+        inputs.constraints->instances.push_back(MakeGIWorldInstance(model, glm::mat4(1)));
+        inputs.constraints->instances.push_back(inputs.constraints->instances.front());
+        VansRenderBoundsIndex receivers;
+        receivers.Build({{0u, MakeRenderBoundsFromLocalAABB(inputs.receivers.front().min,
+            inputs.receivers.front().max, glm::mat4(1)), true}});
+        VansGIProbeLayout built;
+        Check(built.BuildFixedWorld(inputs.domain, inputs.settings, inputs.geometry, nullptr, 21, error, &receivers), error.c_str());
+        VansGIFixedWorldLayoutCache cache;
+        auto output = built;
+        Check(!cache.TryReuse(inputs, 22, output, error) && error.empty() && output.WorldKeys() == built.WorldKeys(),
+            "An empty fixed-world cache replaced the candidate output");
+        auto publishedInputs = inputs;
+        Check(cache.Publish(std::move(publishedInputs), built) && cache.RetainedBytes() > 0 &&
+            cache.RetainedBytes() <= VansGIFixedWorldLayoutCache::MaximumRetainedBytes,
+            "A complete fixed-world layout was not retained within the cache budget");
+        auto equivalent = inputs;
+        equivalent.constraints->instances[0].model = std::make_shared<const GIWorldTemplate>(*model);
+        equivalent.constraints->instances[1].model = equivalent.constraints->instances[0].model;
+        Check(cache.TryReuse(equivalent, 22, output, error) && error.empty() &&
+            output.Positions().data() == built.Positions().data() && output.WorldKeys().front().sceneEpoch == 22 &&
+            built.WorldKeys().front().sceneEpoch == 21,
+            "Equivalent memory assets at different addresses missed the layout cache or retained the previous epoch");
+        const auto retainedKeys = output.WorldKeys();
+        const auto* retainedPositions = output.Positions().data();
+        const auto retainedBytes = cache.RetainedBytes();
+        unsigned invalidated = 0;
+        const auto miss = [&](const char* label, const auto& mutate)
+        {
+            auto changed = inputs;
+            mutate(changed);
+            Check(!cache.TryReuse(changed, 23, output, error) && error.empty(), label);
+            Check(output.WorldKeys() == retainedKeys && output.Positions().data() == retainedPositions &&
+                cache.RetainedBytes() == retainedBytes, "A cache miss changed a published layout or cache entry");
+            ++invalidated;
+        };
+        miss("Scene transform geometry changes reused the old layout", [&](auto& value)
+        { auto triangles = value.geometry.opaque.GetTriangles(); triangles[0].a.x -= .25f;
+          Check(value.geometry.opaque.Build(std::move(triangles), error), error.c_str()); });
+        miss("Material sidedness changes reused the old layout", [&](auto& value)
+        { auto triangles = value.geometry.opaque.GetTriangles(); triangles[0].twoSided = !triangles[0].twoSided;
+          Check(value.geometry.opaque.Build(std::move(triangles), error), error.c_str()); });
+        miss("Imported geometry normal changes reused the old layout", [&](auto& value)
+        { auto triangles = value.geometry.opaque.GetTriangles(); triangles[0].normal = {0,-1,0};
+          Check(value.geometry.opaque.Build(std::move(triangles), error), error.c_str()); });
+        miss("Transmission receiver changes reused the old layout", [](auto& value)
+        { value.geometry.transmissionReceivers.push_back(value.geometry.opaque.GetTriangles().front()); });
+        miss("Dynamic receiver changes reused the old layout", [](auto& value)
+        { value.geometry.dynamicReceivers[0].maximum.y += 1; });
+        miss("Tree canopy receiver changes reused the old layout", [](auto& value) { value.receivers[0].max.y += 1; });
+        miss("World region bounds changes reused the old layout", [](auto& value) { value.domain.volumeSize.x += 1; });
+        miss("World-only policy changes reused the old layout", [](auto& value) { value.domain.worldOnly = true; });
+        miss("Probe bias changes reused the old layout", [](auto& value) { value.domain.normalBias += .01f; });
+        miss("Fixed-world hierarchy changes reused the old layout", [](auto& value) { ++value.settings.levelCount; });
+        miss("Fixed-world spacing changes reused the old layout", [](auto& value) { value.settings.minProbeSpacing *= 2; });
+        miss("Fixed-world trace changes reused the old layout", [](auto& value) { value.settings.trace.maxDistance += 1; });
+        miss("World constraint availability changes reused the old layout", [](auto& value) { value.constraints.reset(); });
+        miss("Terrain mapping changes reused the old layout", [](auto& value) { value.constraints->height.parameters.x += 1; });
+        miss("Terrain pixel changes reused the old layout", [](auto& value) { value.constraints->height.heights[0] += 1; });
+        miss("Terrain range changes reused the old layout", [](auto& value) { value.constraints->height.ranges[0].y += 1; });
+        miss("Terrain mip addressing changes reused the old layout", [](auto& value) { ++value.constraints->height.levels[0].x; });
+        miss("Voxel instance transform changes reused the old layout", [](auto& value)
+        { value.constraints->instances[0].transform[3].x += 1; });
+        miss("Voxel inverse transform changes reused the old layout", [](auto& value)
+        { value.constraints->instances[0].inverse[3].x -= 1; });
+        miss("Voxel instance bounds changes reused the old layout", [](auto& value)
+        { value.constraints->instances[0].maximum.y += 1; });
+        miss("Voxel template content changes reused the old layout", [](auto& value)
+        { auto changedModel = std::make_shared<GIWorldTemplate>(*value.constraints->instances[1].model);
+          changedModel->cells.begin()->second.optical ^= 0x10000u; value.constraints->instances[1].model = changedModel; });
+        miss("Voxel template precision changes reused the old layout", [](auto& value)
+        { auto changedModel = std::make_shared<GIWorldTemplate>(*value.constraints->instances[1].model);
+          changedModel->voxelSize *= 2; value.constraints->instances[1].model = changedModel; });
+        Check(!cache.TryReuse(inputs, 0, output, error) && !error.empty() && output.WorldKeys() == retainedKeys,
+            "Invalid cache epoch replaced a live candidate");
+        auto invalidInputs = inputs;
+        invalidInputs.settings.levelCount = 0;
+        Check(!cache.Publish(std::move(invalidInputs), built), "Invalid settings replaced the successful cached layout");
+        invalidInputs = inputs;
+        Check(!cache.Publish(std::move(invalidInputs), VansGIProbeLayout{}),
+            "A failed or non-fixed candidate replaced the successful cached layout");
+        Check(cache.TryReuse(inputs, 24, output, error) && output.WorldKeys().front().sceneEpoch == 24 &&
+            output.Positions().data() == built.Positions().data(),
+            "Rejected publication discarded the previous successful cache entry");
+        cache.Clear();
+        const auto clearedKeys = output.WorldKeys();
+        Check(cache.RetainedBytes() == 0 && !cache.TryReuse(inputs, 25, output, error) && error.empty() &&
+            output.WorldKeys() == clearedKeys, "Project cache clear retained an entry or changed a live layout lease");
+        std::cout << "[GIProbeLayout] cache: equal-content hit, isolated epochs, invalidations=" << invalidated
+            << " rejected publication preserves previous entry, clear releases cache PASS\n";
     }
     void ValidateFixedPool()
     {
@@ -902,6 +1066,6 @@ namespace
 
 bool TestGIProbeLayoutContract()
 {
-    try { ValidateFixedPool(); ValidateWorldHierarchy(); ValidateStrictFrustum(); ValidateSupportFrustum(); ValidateClipmap(); ValidateAtlasResidency(); ValidateScrollingGrid(); Scenarios(); ValidateResourceInvalidation(); std::cout << "[GIProbeLayout] PASS: clipmap addressing, adaptive spacing, bounded lookup, balance, demand, shared corners, GPU packing, resource invalidation and atomic failure\n"; return true; }
+    try { ValidateFixedPool(); ValidateWorldHierarchy(); ValidateFixedWorldLayoutCache(); ValidateStrictFrustum(); ValidateSupportFrustum(); ValidateClipmap(); ValidateAtlasResidency(); ValidateScrollingGrid(); Scenarios(); ValidateResourceInvalidation(); std::cout << "[GIProbeLayout] PASS: clipmap addressing, adaptive spacing, bounded lookup, balance, demand, shared corners, GPU packing, resource invalidation and atomic failure\n"; return true; }
     catch (const std::exception& error) { std::cerr << "[GIProbeLayout] FAIL: " << error.what() << '\n'; return false; }
 }

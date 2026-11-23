@@ -3,8 +3,10 @@
 #include "../../SceneCore/VansSceneDocument.h"
 #include "../../AuthoringCore/VansEditorObjectReference.h"
 #include "../../EngineAPILayer/Public/AnimationDTOs.h"
+#include "../VansEditorIcon.h"
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -21,15 +23,24 @@ namespace Vans
             std::string key, parent, name;
             EditorObjectHandle handle;
             Kind kind = Kind::Entity;
+            VansGraphics::VansEditorIcon icon = VansGraphics::VansEditorIcon::Cube;
             std::size_t entityIndex = 0;
             bool animated = false;
             std::vector<std::size_t> children;
             bool HasChildren() const { return animated || !children.empty(); }
         };
-        struct Row { std::size_t node = 0; unsigned depth = 0; };
+        struct Row
+        {
+            std::size_t node = 0;
+            unsigned depth = 0;
+            bool hasFilteredChildren = false;
+        };
 
-        void SetDocument(SceneDocumentSnapshot snapshot);
+        bool SetDocument(SceneDocumentSnapshot snapshot);
+        bool ContainsEntity(const std::string& guid) const;
         void SetSkeletons(EditorAPI::SceneSkeletonHierarchySnapshot skeletons);
+        void SetFilter(std::string_view text);
+        bool IsFiltering() const { return !m_Filter.empty(); }
         void SetExpanded(const std::string& key, bool expanded);
         bool IsExpanded(const std::string& key) const { return m_Expanded.count(key) != 0; }
         void Reveal(const std::string& key);
@@ -51,6 +62,7 @@ namespace Vans
         std::vector<Row> m_Rows;
         std::unordered_map<std::string, std::size_t> m_NodeIndex, m_RowIndex;
         std::unordered_set<std::string> m_Expanded;
+        std::string m_Filter;
         bool m_RowsDirty = true;
     };
 }

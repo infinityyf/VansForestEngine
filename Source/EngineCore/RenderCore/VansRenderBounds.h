@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../ScriptCore/VansCommonUtils.h"
+#include "../Util/VansCommonUtils.h"
 
 #include <array>
 #include <cstdint>
@@ -54,7 +54,11 @@ namespace VansGraphics
 	public:
 		explicit VansRenderClipFrustum(const glm::mat4& worldToClip);
 		bool Intersects(const VansRenderBounds& bounds) const;
+		// 调用方已验证包围盒。
+		bool IntersectsOBB(const VansRenderOBB& obb) const;
 		bool IntersectsAABB(const glm::vec3& boundsMin, const glm::vec3& boundsMax) const;
+		enum class BoxRelation { Outside, Intersecting, Inside };
+		BoxRelation ClassifyAABB(const VansRenderAABB& bounds) const;
 
 	private:
 		std::array<glm::vec4, 6> m_Planes;
@@ -75,6 +79,8 @@ namespace VansGraphics
 		const VansRenderBounds& a,
 		const VansRenderBounds& b,
 		float epsilon = 1.0e-4f);
+	bool RenderOBBChanged(const VansRenderOBB& a, const VansRenderOBB& b, float epsilon);
+	bool SameRenderQueryBounds(const VansRenderBounds& a, const VansRenderBounds& b);
 
 	bool RenderBoundsIntersectsClipFrustum(
 		const VansRenderBounds& bounds,

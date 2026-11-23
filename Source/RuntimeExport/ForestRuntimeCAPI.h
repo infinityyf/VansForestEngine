@@ -12,13 +12,16 @@
 
 struct ForestRuntimeHandle;
 
+inline constexpr int ForestRuntimeAbiVersion = 2;
+
 FOREST_RUNTIME_API int ForestRuntime_GetAbiVersion();
 FOREST_RUNTIME_API ForestRuntimeHandle* ForestRuntime_Create();
 FOREST_RUNTIME_API void ForestRuntime_Destroy(ForestRuntimeHandle* runtime);
 FOREST_RUNTIME_API int ForestRuntime_LoadPackage(ForestRuntimeHandle* runtime, const char* manifestPath);
 FOREST_RUNTIME_API int ForestRuntime_CreateWindow(ForestRuntimeHandle* runtime, int width, int height, const char* title);
 FOREST_RUNTIME_API int ForestRuntime_LoadCurrentScene(ForestRuntimeHandle* runtime);
-FOREST_RUNTIME_API int ForestRuntime_Tick(ForestRuntimeHandle* runtime, float deltaTimeSeconds);
+// Advance simulation using the runtime's frame clock.
+FOREST_RUNTIME_API int ForestRuntime_Tick(ForestRuntimeHandle* runtime);
 FOREST_RUNTIME_API int ForestRuntime_RenderFrame(ForestRuntimeHandle* runtime);
 FOREST_RUNTIME_API int ForestRuntime_ShouldClose(ForestRuntimeHandle* runtime);
 FOREST_RUNTIME_API void ForestRuntime_Shutdown(ForestRuntimeHandle* runtime);

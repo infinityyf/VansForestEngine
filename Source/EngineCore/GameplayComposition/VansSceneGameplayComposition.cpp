@@ -6,7 +6,7 @@
 #include "../GameplayActionSchema/VansGAFProjectConfiguration.h"
 #include "../PhysicsCore/VansCollisionLayerManager.h"
 #include "../PhysicsCore/VansPhysicsQuery.h"
-#include "../ProjectSystem/VansProjectManager.h"
+#include "../SceneCore/VansSceneProjectContext.h"
 #include "../RenderCore/Timeline/VansVirtualCameraParameterStore.h"
 #include "../RenderCore/VansCameraControlArbiter.h"
 #include "../RenderCore/VansScene.h"
@@ -42,6 +42,7 @@ std::string TimelineDiagnosticsText(const Vans::VansTimelineDiagnostics& diagnos
 
 bool Vans::VansSceneGameplayComposition::InitializeActionRuntime(
 	VansGraphics::VansScene& scene,
+	const VansSceneProjectContext& project,
 	std::string& error)
 {
 	error.clear();
@@ -132,10 +133,8 @@ bool Vans::VansSceneGameplayComposition::InitializeActionRuntime(
 		scene.m_GameplayRuntime = std::make_unique<VansGameplayRuntime>();
 	if (scene.m_GameplayRuntime->IsInitialized()) return true;
 
-	VansProjectManager& projectManager = VansProjectManager::Get();
-	const VansGAFProjectConfiguration* configuration =
-		projectManager.GetGAFProjectConfiguration();
-	if (!configuration)
+	const VansGAFProjectConfiguration* configuration = project.gameplayConfiguration;
+	if (!configuration || !project.enumerateAssetRecords)
 	{
 		error = "GAF project configuration is unavailable in memory";
 		return false;
@@ -173,7 +172,7 @@ bool Vans::VansSceneGameplayComposition::InitializeActionRuntime(
 		scene.m_CameraControlArbiter->Runtime(),
 		*scene.m_TimelineRuntime,
 		std::move(resolvePosition),
-		scene.MakeProjectileSceneBackend(),
+		scene.MakeProjectileSceneBackend(project.repository),
 		&scene.m_AudioManager,
 		scene.MakeDecalSceneBackend(),
 		scene.MakeCombatSceneBackend(),
@@ -183,8 +182,8 @@ bool Vans::VansSceneGameplayComposition::InitializeActionRuntime(
 		*configuration, contributorContext, dependencies, error))
 		return false;
 	return scene.m_GameplayRuntime->Initialize(
-		projectManager.EnumerateAssetRecords(),
-		projectManager.GetAssetObjectRepository(),
+		project.enumerateAssetRecords(),
+		project.repository,
 		configuration->settings,
 		dependencies,
 		error);
@@ -192,6 +191,7 @@ bool Vans::VansSceneGameplayComposition::InitializeActionRuntime(
 
 bool Vans::VansSceneGameplayComposition::ConfigureTimelineRuntime(
 	VansGraphics::VansScene& scene,
+	const VansAssetObjectRepository& repository,
 	std::string& error)
 {
 	error.clear();
@@ -259,7 +259,7 @@ bool Vans::VansSceneGameplayComposition::ConfigureTimelineRuntime(
 
 	using CacheEntry = std::pair<std::uint64_t, std::weak_ptr<const VansCompiledTimeline>>;
 	auto cache = std::make_shared<std::unordered_map<std::string, CacheEntry>>();
-	auto resolveTimeline = [](const std::string& guidText, std::uint64_t* generation,
+	auto resolveTimeline = [&repository](const std::string& guidText, std::uint64_t* generation,
 		std::string& resolveError) -> std::shared_ptr<const VansTimelineAsset>
 	{
 		VansAssetGuid guid;
@@ -269,7 +269,6 @@ bool Vans::VansSceneGameplayComposition::ConfigureTimelineRuntime(
 			return {};
 		}
 		VansAssetObjectSnapshotInfo info;
-		const auto& repository = VansProjectManager::Get().GetAssetObjectRepository();
 		if (!repository.FindInfo(guid, info) || info.assetType != VansAssetType::Timeline)
 		{
 			resolveError = "Timeline asset is not loaded in the object repository: " + guidText;

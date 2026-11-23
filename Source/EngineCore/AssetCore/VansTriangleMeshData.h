@@ -37,4 +37,10 @@ struct VansTriangleMeshData
 		error.clear(); return true;
 	}
 };
+
+// Append a decoded section to a triangle-list consumer using its retained CPU
+// position layout. Invalid sections leave the previous output intact.
+bool AppendRawMeshTriangles(int vertexCount, const std::vector<float>& rawPositions,
+    const std::vector<int>& rawIndices, const std::string& source,
+    VansTriangleMeshData& output, std::string& error);
 }

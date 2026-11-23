@@ -1,14 +1,24 @@
 #include "VansVKDevice.h"
 #include "../VansScene.h"
 #include "../VansRenderNode.h"
+#include "../VansMaterial.h"
+#include "../PcgCore/VansPcgSplineFieldResources.h"
+#include "../WaterCore/VansWaterFFT.h"
+#include "../WaterCore/VansWaterSystem.h"
+#include "VansFramePassSelection.h"
+#include "VansRenderPass.h"
+#include "VansVKSSGI.h"
+#include <iterator>
 #include "../TerrainCore/VansTerrain.h"
 #include "../../RuntimeCore/VansThreadContract.h"
 
 namespace VansGraphics
 {
-void VansVKDevice::RefreshRuntimeRenderTextureCatalog()
+void VansVKDevice::RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadata)
 {
     VANS_ASSERT_RENDER_THREAD();
+    const auto diagnosticGroups = publishBrowserMetadata
+        ? m_RenderTextureCatalogRequested.exchange(0, std::memory_order_acq_rel) & ~RenderTextureCatalogRequested : 0;
     using Source = VansRuntimeRenderTextureCatalog::Source;
     using Slots = VansRenderTextureSlotBinding;
     std::vector<Source> sources;
@@ -46,7 +56,153 @@ void VansVKDevice::RefreshRuntimeRenderTextureCatalog()
             sources.push_back({"terrain.rvt.feedback", "Terrain RVT Screen Mip and Tile ID", "terrain",
                 "Terrain RVT", std::move(feedback), Slots::FrameContext});
     }
-    m_RenderTextureCatalog.Publish(std::move(sources),m_CurrentRenderSceneSnapshot.sceneEpoch);
-    m_RenderTextureCatalogRequested.store(false,std::memory_order_release);
+    using Group = VansRenderTextureDiagnosticGroup;
+    if (diagnosticGroups)
+    {
+        const auto requested = [diagnosticGroups](Group group)
+        {
+            return (diagnosticGroups & static_cast<std::uint32_t>(group)) != 0;
+        };
+        auto add = [&](Group group, const char* category, const char* owner, const std::string& key,
+                       const char* name, std::vector<VansVKImage*> images, Slots slots,
+                       bool opaque = false, std::uint32_t layer = 0)
+        {
+            Source source{key, name, category, owner, std::move(images), slots};
+            source.diagnosticGroup = group;
+            source.displayOpaque = opaque;
+            source.displayLayer = layer;
+            source.displayOrder = static_cast<std::uint32_t>(sources.size());
+            sources.push_back(std::move(source));
+        };
+        auto* passes = VansRenderPassManager::GetInstance();
+        auto gbuffer = [&](Group group, const char* category, const char* key, const char* name,
+                           auto getter, bool opaque = false)
+        {
+            if (!passes || !passes->GetGBufferFrameTargetCount())
+                return;
+            std::vector<VansVKImage*> images;
+            images.reserve(passes->GetGBufferFrameTargetCount());
+            for (std::uint32_t i = 0; i < passes->GetGBufferFrameTargetCount(); ++i)
+                images.push_back(&(passes->*getter)(i));
+            add(group, category, "GBuffer", key, name, std::move(images), Slots::GBuffer, opaque);
+        };
+        if (requested(Group::GBuffer))
+        {
+            gbuffer(Group::GBuffer, "gbuffer", "gbuffer.albedoRoughness", "GBuffer 0 (Albedo + Roughness)", &VansRenderPassManager::GetGbuffer0);
+            gbuffer(Group::GBuffer, "gbuffer", "gbuffer.material", "GBuffer 1 (Metallic + AO + MatID)", &VansRenderPassManager::GetGbuffer1);
+            gbuffer(Group::GBuffer, "gbuffer", "gbuffer.worldPositionDepth", "GBuffer 2 (WorldPos + LinearDepth)", &VansRenderPassManager::GetGbuffer2);
+            gbuffer(Group::GBuffer, "gbuffer", "gbuffer.normal", "Normal", &VansRenderPassManager::GetNormal, true);
+        }
+        if (requested(Group::WaterGBuffer) && passes)
+        {
+            add(Group::WaterGBuffer, "water_gbuffer", "Water GBuffer", "water.gbuffer.normal",
+                "WaterGBuf Normal", {&passes->GetWaterGBufNormal()}, Slots::Single);
+            add(Group::WaterGBuffer, "water_gbuffer", "Water GBuffer", "water.gbuffer.worldPositionDepth",
+                "WaterGBuf WorldPos+Depth (RGBA16F)", {&passes->GetWaterGBufLinearDepth()}, Slots::Single);
+        }
+        if (requested(Group::Water) && m_Scene && m_Scene->GetWaterSystem())
+        {
+            auto& water = *m_Scene->GetWaterSystem();
+            auto addWater = [&](const char* key, const char* name, VansVKImage& image)
+            {
+                add(Group::Water, "water", "Water", key, name, {&image}, Slots::Single);
+            };
+            addWater("water.displacement", "Water Displacement", water.GetDisplacementImage());
+            addWater("water.derivative", "Water Derivative / FFT Normal Source", water.GetDerivativeImage());
+            addWater("water.flow_map", "Water Flow Map", water.GetFlowMapImage());
+            addWater("water.reflection", "Reflection", water.GetReflectionImage());
+            addWater("water.refraction", "Refraction", water.GetRefractionImage());
+            addWater("water.thickness", "Thickness", water.GetThicknessImage());
+            if (passes)
+                addWater("water.background_pyramid", "Water Background Pyramid", passes->GetWaterBackgroundPyramid());
+            if (auto* detail = water.GetDetailNormalTexture())
+                addWater("water.detail_normal", "Water Detail Wave Normal", detail->GetImage());
+            if (auto* fft = water.GetFFT())
+            {
+                addWater("water.fft_h0", "FFT H0 Spectrum", fft->GetH0SpectrumImage());
+                addWater("water.fft_ping0", "FFT Ping-Pong 0", fft->GetPingPongImage(0));
+                addWater("water.fft_ping1", "FFT Ping-Pong 1", fft->GetPingPongImage(1));
+            }
+        }
+        if (requested(Group::Spline) && m_Scene && m_Scene->GetSplineFieldResources())
+        {
+            const auto& fields = *m_Scene->GetSplineFieldResources();
+            static constexpr const char* keys[] = {"spline.height", "spline.velocity", "spline.coverage",
+                "spline.riverCoordinates", "spline.riverJacobians", "spline.vegetationExclusion"};
+            static constexpr const char* names[] = {"Height (road / river)", "Velocity (world X / Z)",
+                "Coverage (R road / G river / B wetness / A terrain)", "River coordinates and weights",
+                "River coordinate Jacobians", "Spline vegetation exclusion"};
+            for (std::size_t i = 0; i < std::size(keys); ++i)
+                if (auto* texture = fields.Texture(i))
+                    add(Group::Spline, "pcg_splines", "PCG Spline", keys[i], names[i],
+                        {&texture->GetImage()}, Slots::Single, true);
+        }
+        if (requested(Group::DirectionalShadow) && passes && m_Scene && m_Scene->IsSceneReady() &&
+            Detail::IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::CascadeShadow))
+        {
+            auto& depth = passes->GetShadowMap();
+            if (depth.GetImage() != VK_NULL_HANDLE)
+                add(Group::DirectionalShadow, "shadow", "Directional Shadow", "shadow.csm", "CSM Depth",
+                    {&depth}, Slots::Single, true);
+        }
+        if (requested(Group::RenderDebug))
+        {
+            gbuffer(Group::RenderDebug, "render_debug", "render.motion", "Motion Vector", &VansRenderPassManager::GetMotionVector);
+            const auto upscaler = GetUpscalerDiagnostics();
+            if (upscaler.contextReady && upscaler.effective.backend == VansUpscalerBackend::FSR)
+            {
+                add(Group::RenderDebug, "render_debug", "FSR", "render.fsrReactive", "FSR Reactive Mask",
+                    {&GetFSRReactiveMaskImage()}, Slots::Single);
+                add(Group::RenderDebug, "render_debug", "FSR", "render.fsrTransparency", "FSR Transparency + Composition",
+                    {&GetFSRTransparencyAndCompositionImage()}, Slots::Single);
+            }
+            if (auto* material = m_Scene ? m_Scene->GetMaterialManager() : nullptr)
+            {
+                auto addMaterial = [&](const auto& textureKey, const char* key, const char* name, bool opaque = false)
+                {
+                    if (auto* texture = material->GetRuntimeRenderTexture(textureKey))
+                        add(Group::RenderDebug, "render_debug", "Scene Render", key, name,
+                            {&texture->GetImage()}, Slots::Single, opaque);
+                };
+                using Material = VansMaterialManager;
+                addMaterial(Material::RT_GTAO_RAW, "render.gtaoRaw", "GTAO Raw (Render Resolution)");
+                addMaterial(Material::RT_GTAO_RESULT, "render.gtaoDenoised", "GTAO Denoised (Deferred Input)");
+                addMaterial(Material::RT_SSRAA_RESULT, "render.ssr", "SSR Filtered (Deferred Input)");
+                addMaterial(VansVKSSGI::TextureResult, "render.ssgiRaw", "SSGI Reconstruct (Raw)", true);
+                addMaterial(VansVKSSGI::TextureFilterResult, "render.ssgiFiltered", "SSGI Filtered (Deferred)", true);
+                addMaterial(Material::RT_SCREEN_SPACE_SHADOW_RESULT, "render.screenShadow", "Screen Space Shadow");
+                addMaterial(Material::RT_EXPOSURE_LUMINANCE, "render.luminance", "Exposure Luminance");
+                addMaterial(Material::RT_EXPOSURE_CURRENT, "render.currentExposure", "Exposure Current EV");
+                addMaterial(Material::RT_UPSCALER_EXPOSURE, "render.fsrExposure", "FSR Exposure Multiplier");
+                addMaterial(Material::RT_BLOOM_PREFILTER, "render.bloomPrefilter", "Bloom Prefilter");
+                addMaterial(Material::RT_BLOOM_MIP0, "render.bloomMip0", "Bloom Mip 0");
+                addMaterial(Material::RT_BLOOM_MIP1, "render.bloomMip1", "Bloom Mip 1");
+                addMaterial(Material::RT_BLOOM_MIP2, "render.bloomMip2", "Bloom Mip 2");
+                addMaterial(Material::RT_BLOOM_MIP3, "render.bloomMip3", "Bloom Mip 3");
+                addMaterial(Material::RT_BLOOM_UP_MIP2, "render.bloomUpMip2", "Bloom Upsample Mip 2");
+                addMaterial(Material::RT_BLOOM_UP_MIP1, "render.bloomUpMip1", "Bloom Upsample Mip 1");
+                addMaterial(Material::RT_BLOOM_UP_MIP0, "render.bloomUpMip0", "Bloom Upsample Mip 0");
+                addMaterial(Material::RT_BLOOM_BASE, "render.bloomBase", "Bloom Base");
+                addMaterial(Material::RT_BLOOM_RESULT, "render.bloomResult", "Bloom Result");
+                addMaterial(Material::RT_DOF_RESULT, "render.dof", "Depth of Field Result");
+            }
+        }
+        if (requested(Group::Hair) && m_CurrentRenderSceneSnapshot.features.hasHair)
+        {
+            if (auto* image = GetHairDebugPreview())
+            {
+                static constexpr const char* keys[] = {"hair.coverage", "hair.opticalDepth", "hair.nearestDepth",
+                    "hair.secondDepth", "hair.thirdDepth", "hair.nearWeight", "hair.radiance", "hair.color"};
+                static constexpr const char* names[] = {"Coverage (all fragments)", "Optical depth / 16",
+                    "Nearest depth (log distance)", "Second depth (log distance)", "Third depth (log distance)",
+                    "Near-layer weight / (1 + weight)", "Normalized radiance (display mapped)",
+                    "Premultiplied color (display mapped)"};
+                for (std::uint32_t i = 0; i < std::size(keys); ++i)
+                    add(Group::Hair, "hair_debug", "Hair", keys[i], names[i], {image}, Slots::Single, false, i);
+            }
+        }
+    }
+    m_RenderTextureCatalog.Publish(std::move(sources), m_CurrentRenderSceneSnapshot.sceneEpoch,
+        publishBrowserMetadata);
 }
 }

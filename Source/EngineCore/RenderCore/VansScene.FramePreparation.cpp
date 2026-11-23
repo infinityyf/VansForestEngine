@@ -25,6 +25,7 @@
 #include "../GameplayActionAdapters/Character/VansAnimationEventActionService.h"
 #include "../ParticleCore/VansParticleRuntime.h"
 #include "../PhysicsCore/VansPhysics.h"
+#include "../PhysicsCore/VansPhysicsNode.h"
 #include "../RuntimeCore/VansFramePhase.h"
 #include "../RuntimeCore/VansThreadContract.h"
 #include "../SceneRuntime/VansRuntimeComponentTypes.h"
@@ -47,40 +48,145 @@
 #include <utility>
 #include <vector>
 
-VansGraphics::VansScene::MainRenderProxyBinding*
-VansGraphics::VansScene::CaptureMainRenderProxyBinding(
-	VansRenderNode* node,
+bool VansGraphics::VansScene::RefreshMainRenderProxySources(const RuntimeRenderStorage* renderStorage)
+{
+	const auto* entities = m_RuntimeWorld ? &m_RuntimeWorld->Entities() : nullptr;
+	const auto entityRevision = entities ? entities->GetLookupRevision() : 0;
+	const auto componentRevision = renderStorage ? renderStorage->GetStructureRevision() : 0;
+	if (!m_MainRenderProxySourcesDirty && m_MainRenderProxyEntityRevision == entityRevision &&
+		m_MainRenderProxyComponentRevision == componentRevision)
+		return false;
+
+	for (auto& entry : m_MainRenderProxyBindings)
+		entry.second.presentInSources = false;
+	m_MainRenderProxySources.clear();
+	m_MainRenderProxySources.reserve(m_OpaqueRenderNodes.size() + m_HairRenderNodes.size() +
+		m_ForwardOpaquePreAtmosphereRenderNodes.size() + m_TransParentRenderNodes.size() + m_DecalRenderNodes.size());
+
+	// 场景装配先建节点、后发布组件。等结构事务完成后再解析作者 GUID，
+	// 并保持五类分桶中的原始顺序及重复节点语义。
+	const auto append = [&](const auto& nodes, VansMainCameraCullClass cullClass) {
+		for (auto* node : nodes)
+		{
+			if (!node)
+				continue;
+			auto& binding = m_MainRenderProxyBindings.try_emplace(node).first->second;
+			const bool first = !binding.presentInSources;
+			if (first)
+			{
+				binding.presentInSources = true;
+				binding.ownerEntity = entities
+					? entities->FindByGuid(node->m_EntityGuid.empty() ? node->m_ParentEntityGuid : node->m_EntityGuid)
+					: Vans::VansEntityHandle{};
+				binding.renderComponent = {};
+				if (renderStorage && binding.ownerEntity.IsValid())
+				{
+					const auto primary = renderStorage->FindFirstOwnedBy(binding.ownerEntity);
+					const auto* render = renderStorage->Get(primary);
+					if (render && (render->renderNode == node ||
+						std::find(render->renderNodes.begin(), render->renderNodes.end(), node) != render->renderNodes.end()))
+						binding.renderComponent = primary;
+				}
+			}
+			// unordered_map 扩容不使现有元素引用失效。
+			m_MainRenderProxySources.push_back({node, &binding, cullClass, first});
+		}
+	};
+	append(m_OpaqueRenderNodes, VansMainCameraCullClass::Opaque);
+	append(m_HairRenderNodes, VansMainCameraCullClass::Hair);
+	append(m_ForwardOpaquePreAtmosphereRenderNodes, VansMainCameraCullClass::ForwardOpaquePreAtmosphere);
+	append(m_TransParentRenderNodes, VansMainCameraCullClass::Transparent);
+	append(m_DecalRenderNodes, VansMainCameraCullClass::Decal);
+	m_MainRenderProxyEntityRevision = entityRevision;
+	m_MainRenderProxyComponentRevision = componentRevision;
+	m_MainRenderProxySourcesDirty = false;
+	return true;
+}
+
+void VansGraphics::VansScene::ReleaseStaleMainRenderProxyBindings(VansRenderMutationBatch& mutations)
+{
+	for (auto it = m_MainRenderProxyBindings.begin(); it != m_MainRenderProxyBindings.end();)
+	{
+		if (it->second.presentInSources)
+		{
+			++it;
+			continue;
+		}
+		mutations.AddDestroy(it->second.handle);
+		if (!m_RenderProxyHandleAllocator.Release(it->second.handle))
+			VANS_LOG_ERROR("[VansScene] Failed to release stale render proxy handle.");
+		it = m_MainRenderProxyBindings.erase(it);
+	}
+}
+
+void VansGraphics::VansScene::CaptureMainRenderProxyBinding(
+	const MainRenderProxySource& source,
+	const std::vector<std::uint32_t>& drivenEntities,
+	const RuntimeRenderStorage* renderStorage,
 	VansRenderMutationBatch& mutations)
 {
 	VANS_ASSERT_MAIN_THREAD();
-	if (node == nullptr)
-		return nullptr;
+	auto* node = source.node;
+	auto& binding = *source.binding;
+	const auto cullClass = source.cullClass;
 
-	auto bindingIt = m_MainRenderProxyBindings.find(node);
-	if (bindingIt != m_MainRenderProxyBindings.end() && bindingIt->second.capturedThisExtraction)
-		return nullptr;
-
-	const VansRenderProxyStaticData staticData{
-		node->m_TransfromIndex >= 0
-			? static_cast<std::uint32_t>(node->m_TransfromIndex)
-			: VANS_INVALID_RENDER_TRANSFORM_SLOT,
-		node->IsEnabled()
+	// 节点自身开关与 RuntimeWorld 的实体层级/组件开关共同决定本帧代理；
+	// 只发布派生值，不向节点回写，避免覆盖作者可见性或另建启用状态 owner。
+	bool enabled = node->IsEnabled();
+	const auto owner = binding.ownerEntity;
+	if (enabled && owner.IsValid())
+	{
+		enabled = m_RuntimeWorld->Entities().IsHierarchyActive(owner);
+		if (enabled && binding.renderComponent.IsValid())
+			enabled = renderStorage->GetHeader(binding.renderComponent)->effectiveEnabled;
+	}
+	const auto transformSlot = node->m_TransfromIndex >= 0
+		? static_cast<std::uint32_t>(node->m_TransfromIndex)
+		: VANS_INVALID_RENDER_TRANSFORM_SLOT;
+	if (enabled)
+		node->UpdateWorldBoundsFromTransform();
+	std::uint32_t spatialViews = 0;
+	const auto isAnimatedMesh = [](const VansMesh* mesh) {
+		return mesh && (mesh->m_HasAnimation || mesh->m_HasNodeTransformAnimation);
 	};
-	if (bindingIt == m_MainRenderProxyBindings.end())
+	const bool driven = owner.index < drivenEntities.size() &&
+		drivenEntities[owner.index] == owner.generation;
+	if (enabled && binding.renderComponent.IsValid() && node->m_Mesh &&
+		cullClass != VansMainCameraCullClass::Hair && cullClass != VansMainCameraCullClass::Decal &&
+		!driven && !node->m_HasSkeletonBone && !node->m_AnimationEnabled && !node->BuildVertexFeatureMask() &&
+		!isAnimatedMesh(node->m_Mesh) && !isAnimatedMesh(node->m_SourceMesh))
 	{
-		MainRenderProxyBinding binding;
+		spatialViews = VansRenderSpatialCamera;
+		if (cullClass == VansMainCameraCullClass::Opaque &&
+			static_cast<const VansCommonRenderNode*>(node)->m_SupportShadow)
+			spatialViews |= VansRenderSpatialCascade;
+	}
+	const auto boundedViews = spatialViews != 0 && node->HasWorldBounds() ? spatialViews : 0u;
+	const auto boundsRevision = boundedViews != 0 ? node->GetTransformBoundsRevision() : 0u;
+	if (binding.handle.IsValid() && binding.transformSlot == transformSlot && binding.enabled == enabled &&
+		binding.spatialViews == spatialViews && binding.spatialBoundsRevision == boundsRevision &&
+		(spatialViews == 0 || binding.spatialDebugName == node->m_NodeName))
+		return;
+
+	VansRenderProxyStaticData staticData{transformSlot, enabled};
+	staticData.spatial.views = spatialViews;
+	staticData.spatial.boundedViews = boundedViews;
+	if (boundedViews != 0)
+		staticData.spatial.bounds = node->GetWorldBounds();
+	if (spatialViews != 0)
+		staticData.spatialDebugName = node->m_NodeName;
+	binding.spatialDebugName = staticData.spatialDebugName;
+	if (!binding.handle.IsValid())
+	{
 		binding.handle = m_RenderProxyHandleAllocator.Allocate();
-		binding.staticData = staticData;
-		bindingIt = m_MainRenderProxyBindings.emplace(node, binding).first;
-		mutations.AddCreate(binding.handle, staticData);
+		mutations.AddCreate(binding.handle, std::move(staticData));
 	}
-	else if (bindingIt->second.staticData != staticData)
-	{
-		bindingIt->second.staticData = staticData;
-		mutations.AddUpdate(bindingIt->second.handle, staticData);
-	}
-	bindingIt->second.capturedThisExtraction = true;
-	return &bindingIt->second;
+	else
+		mutations.AddUpdate(binding.handle, std::move(staticData));
+	binding.transformSlot = transformSlot;
+	binding.enabled = enabled;
+	binding.spatialViews = spatialViews;
+	binding.spatialBoundsRevision = boundsRevision;
 }
 
 VansGraphics::VansRenderProxyHandle
@@ -104,6 +210,7 @@ void VansGraphics::VansScene::ReleaseMainRenderProxyBinding(
 	if (!m_RenderProxyHandleAllocator.Release(bindingIt->second.handle))
 		VANS_LOG_ERROR("[VansScene] Failed to release render proxy handle.");
 	m_MainRenderProxyBindings.erase(bindingIt);
+	m_MainRenderProxySourcesDirty = true;
 }
 
 std::optional<VansGraphics::VansRenderFrameSourceOutput>
@@ -201,7 +308,8 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 		snapshot.postProcess.prepared = true;
 		profile.m_IsDirty = false;
 	}
-	std::vector<VansRenderNode*> activeProxyNodes;
+	// Extraction owns these bindings for the rest of RenderPrep. unordered_map
+	// rehash preserves value references; the stale sweep only erases uncaptured nodes.
 	std::unordered_map<const VansRenderNode*,std::uint32_t> drawLods;
 	const auto selectedMesh=[&](const VansRenderNode& node)
 	{
@@ -223,8 +331,8 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
                 m_TransformGraph.Resolve();
             }
             SyncAnimatedHurtBodies();
-            UpdateHairPhysics(deltaTime, weatherDeltaTime, snapshot.wind);
             clothStarted=BeginClothSimulation(context.timing.deltaSeconds,context.timing.renderDeltaSeconds,snapshot.wind);
+            UpdateHairPhysics(deltaTime, weatherDeltaTime, snapshot.wind);
             VANS_PROFILE_SCOPE("Animation::CapturePoseSnapshot", Vans::ProfileCategory::Animation);
             snapshot.animations.reserve(m_AnimationNodes.size());
             for (std::uint32_t animationIndex = 0;
@@ -258,6 +366,8 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             VANS_PROFILE_SCOPE("Light::SyncTransforms", Vans::ProfileCategory::RenderPrepare);
             SyncLightTransforms();
         }
+        auto directionalLighting = m_LightManager.PrepareDirectionalLighting();
+        snapshot.atmosphereLighting = BuildAtmosphereLightingFrame(directionalLighting);
         {
             VANS_PROFILE_SCOPE("Light::ComputeShadowMatrices", Vans::ProfileCategory::RenderPrepare);
             VansCascadeCameraData shadowCamera = {};
@@ -270,13 +380,13 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             shadowCamera.farPlane = view.farClip;
             shadowCamera.viewportWidth = view.viewportWidth;
             shadowCamera.viewportHeight = view.viewportHeight;
-            m_LightManager.UpdateLightShadowMatrixData(shadowCamera);
+            m_LightManager.UpdateLightShadowMatrixData(shadowCamera, directionalLighting);
             snapshot.punctualShadow =
                 m_LightManager.BuildPunctualShadowFrameInput(shadowCamera);
         }
         {
             VANS_PROFILE_SCOPE("Light::BuildFrameData", Vans::ProfileCategory::RenderPrepare);
-            snapshot.light = m_LightManager.BuildRenderLightFrameData();
+            snapshot.light = m_LightManager.BuildRenderLightFrameData(std::move(directionalLighting));
             snapshot.light.skyLighting = BuildSkyLightingFrame(m_EnvironmentSettings.skyLighting.intensity,
                 m_EnvironmentSettings.skyLighting.enabled);
         }
@@ -388,83 +498,101 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 	}
 	{
 		VANS_PROFILE_SCOPE("RenderWorld::ExtractProxyAndVisibility", Vans::ProfileCategory::RenderPrepare);
-		for (auto& item : m_MainRenderProxyBindings)
-			item.second.capturedThisExtraction = false;
-		activeProxyNodes.reserve(m_OpaqueRenderNodes.size() + m_HairRenderNodes.size() +
-			m_ForwardOpaquePreAtmosphereRenderNodes.size() + m_TransParentRenderNodes.size() + m_DecalRenderNodes.size());
-		snapshot.mainCameraCullInputs.reserve(
-			m_OpaqueRenderNodes.size() +
-			m_HairRenderNodes.size() +
-			m_ForwardOpaquePreAtmosphereRenderNodes.size() +
-			m_TransParentRenderNodes.size() +
-			m_DecalRenderNodes.size());
-        snapshot.shadowCasters.reserve(m_OpaqueRenderNodes.size()+m_HairRenderNodes.size());
-		VansSceneTextureUsageCollector textureUsage(*this, view, snapshot.textureDemand);
-		const auto appendCullInput = [&](VansRenderNode* node, VansRenderProxyHandle proxy, VansMainCameraCullClass cullClass)
+		// Storage and component structure remain stable throughout main-thread extraction.
+		const auto* renderStorage = m_RuntimeWorld
+			? m_RuntimeWorld->FindStorage<Vans::VansRuntimeRenderComponent>(Vans::VansRuntimeComponentType_Render)
+			: nullptr;
+		const bool sourcesChanged = RefreshMainRenderProxySources(renderStorage);
+		// 使用现有运行时组件归属排除角色、车辆和物理驱动物体及其模型子节点。
+		std::vector<std::uint32_t> drivenEntities;
+		if (m_RuntimeWorld)
 		{
-			if (!node->IsEnabled())
+			std::vector<Vans::VansEntityHandle> drivenClosure;
+			const auto markDriven = [&](Vans::VansEntityHandle owner) {
+				if (!owner.IsValid())
+					return;
+				if (owner.index >= drivenEntities.size())
+					drivenEntities.resize(std::size_t(owner.index) + 1, 0);
+				auto& generation = drivenEntities[owner.index];
+				if (generation != owner.generation)
+				{
+					generation = owner.generation;
+					drivenClosure.push_back(owner);
+				}
+			};
+			const auto markOwners = [&](const auto* storage) {
+				if (storage)
+					for (const auto& header : storage->Headers())
+						markDriven(header.owner);
+			};
+			markOwners(m_RuntimeWorld->FindStorage<Vans::VansRuntimeAnimationComponent>(
+				Vans::VansRuntimeComponentType_Animation));
+			markOwners(m_RuntimeWorld->FindStorage<Vans::VansRuntimeCharacterControllerComponent>(
+				Vans::VansRuntimeComponentType_CharacterController));
+			markOwners(m_RuntimeWorld->FindStorage<Vans::VansRuntimeVehicleComponent>(
+				Vans::VansRuntimeComponentType_Vehicle));
+			const auto* physics = m_RuntimeWorld->FindStorage<Vans::VansRuntimePhysicsComponent>(
+				Vans::VansRuntimeComponentType_Physics);
+			if (physics)
+				for (std::size_t i = 0; i < physics->DenseData().size(); ++i)
+				{
+					const auto* body = physics->DenseData()[i].physicsNode;
+					if (body && body->GetProperties().bodyType != VansEngine::PhysicsBodyType::Static)
+						markDriven(physics->Headers()[i].owner);
+				}
+			for (std::size_t i = 0; i < drivenClosure.size(); ++i)
+			{
+				const auto* entity = m_RuntimeWorld->Entities().Get(drivenClosure[i]);
+				if (entity)
+					for (const auto child : entity->children)
+						markDriven(child);
+			}
+		}
+		snapshot.mainCameraCull.Reserve(m_MainRenderProxySources.size(), m_HairRenderNodes.size() + m_DecalRenderNodes.size());
+        snapshot.shadowCasters.reserve(m_OpaqueRenderNodes.size()+m_HairRenderNodes.size());
+		std::optional<VansSceneTextureUsageCollector> textureUsage;
+		if (HasProjectTextureStreams()) textureUsage.emplace(*this, view, snapshot.textureDemand);
+		const VansRenderBounds absentBounds;
+		const auto appendCullInput = [&](VansRenderNode* node, const MainRenderProxyBinding& binding, VansMainCameraCullClass cullClass)
+		{
+			if (!binding.enabled)
 				return;
-			if (!proxy.IsValid())
+			const auto proxy = binding.handle;
+			const auto* textureBounds = binding.spatialBoundsRevision != 0 ? &node->GetWorldBounds() : &absentBounds;
+			if ((binding.spatialViews & VansRenderSpatialCamera) == 0)
+			{
+				VansRenderMainCameraCullDetail detail{node->m_NodeName, {}};
+				TryGetStaticNodeWorldBounds(node, detail.bounds);
+				if (!snapshot.mainCameraCull.AppendDetailed(proxy, cullClass, std::move(detail)))
+					return;
+				textureBounds = &snapshot.mainCameraCull.Details().back().bounds;
+			}
+			else if (!snapshot.mainCameraCull.AppendRetained(proxy, cullClass))
 				return;
-
-			VansRenderMainCameraCullInput input;
-			input.proxy = proxy;
-			input.nodeName = node->m_NodeName;
-			input.cullClass = cullClass;
-            // Both consumers observe the same completed animation/cloth/transform state.
-            // Do not publish last frame's bounds to the main view before refreshing shadows.
-            node->UpdateWorldBoundsFromTransform();
-			input.hasBounds = TryGetStaticNodeWorldBounds(node, input.bounds);
-			textureUsage.Observe(*node, selectedMesh(*node), input);
-			snapshot.mainCameraCullInputs.emplace_back(std::move(input));
+			// Avoid resolving LOD/material inputs for a collector that would return immediately.
+			if (textureUsage) textureUsage->Observe(*node, selectedMesh(*node), cullClass, *textureBounds);
             if (cullClass==VansMainCameraCullClass::Opaque || cullClass==VansMainCameraCullClass::Hair)
             {
                 const auto* common=static_cast<const VansCommonRenderNode*>(node);
                 if (common->m_SupportShadow)
                 {
-                    VansRenderShadowCasterInput caster;
+					auto& caster = snapshot.shadowCasters.emplace_back();
                     caster.proxy=proxy;caster.shadowCasterMask=common->m_ShadowCasterMask;
                     caster.dynamic=node->m_ClothRenderBinding || node->m_AnimationEnabled || node->m_HasSkeletonBone;
                     caster.hasBounds=node->HasWorldBounds();
                     if (caster.hasBounds) caster.bounds=node->GetWorldBounds();
-                    snapshot.shadowCasters.emplace_back(std::move(caster));
                 }
             }
 		};
-		const auto extract = [&](VansRenderNode* node, VansMainCameraCullClass cullClass)
+		for (const auto& source : m_MainRenderProxySources)
 		{
-			if (!node)
-				return;
-			const auto* binding = CaptureMainRenderProxyBinding(node, output.mutationsBeforeFrame);
-			if (binding)
-				activeProxyNodes.push_back(node);
-			// Duplicates still emit a visibility input for every original class.
-			const auto proxy = binding ? binding->handle : FindMainRenderProxyHandle(node);
-			appendCullInput(node, proxy, cullClass);
-		};
-		for (VansRenderNode* node : m_OpaqueRenderNodes)
-			extract(node, VansMainCameraCullClass::Opaque);
-		for (VansRenderNode* node : m_HairRenderNodes)
-			extract(node, VansMainCameraCullClass::Hair);
-		for (VansRenderNode* node : m_ForwardOpaquePreAtmosphereRenderNodes)
-			extract(node, VansMainCameraCullClass::ForwardOpaquePreAtmosphere);
-		for (VansRenderNode* node : m_TransParentRenderNodes)
-			extract(node, VansMainCameraCullClass::Transparent);
-		for (VansRenderNode* node : m_DecalRenderNodes)
-			extract(node, VansMainCameraCullClass::Decal);
-		for (auto bindingIt = m_MainRenderProxyBindings.begin();
-			bindingIt != m_MainRenderProxyBindings.end();)
-		{
-			if (bindingIt->second.capturedThisExtraction)
-			{
-				++bindingIt;
-				continue;
-			}
-			output.mutationsBeforeFrame.AddDestroy(bindingIt->second.handle);
-			if (!m_RenderProxyHandleAllocator.Release(bindingIt->second.handle))
-				VANS_LOG_ERROR("[VansScene] Failed to release stale render proxy handle.");
-			bindingIt = m_MainRenderProxyBindings.erase(bindingIt);
+			if (source.firstForNode)
+				CaptureMainRenderProxyBinding(source, drivenEntities, renderStorage, output.mutationsBeforeFrame);
+			// 重复节点只更新一次绑定，各分桶仍有自己的可见性输入。
+			appendCullInput(source.node, *source.binding, source.cullClass);
 		}
+		if (sourcesChanged)
+			ReleaseStaleMainRenderProxyBindings(output.mutationsBeforeFrame);
 	}
 	ExtractProjectRenderPassFrame(snapshot, view.position);
 	snapshot.terrainInteraction = m_TerrainInteraction;
@@ -473,56 +601,40 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 		snapshot.terrainInteraction.window.worldRect, interactionOrigin))
 		snapshot.terrainInteraction.enabled = false;
 
+    if (!m_VideoManager.IsEmpty())
     {
         VANS_PROFILE_SCOPE("Video::TickAll", Vans::ProfileCategory::Video);
         m_VideoManager.TickAll(context.timing.deltaSeconds);
-		if (m_RuntimeWorld)
-		{
-			auto* rectLightStorage = m_RuntimeWorld->FindStorage<
-				Vans::VansRuntimeLightComponent>(Vans::VansRuntimeComponentType_RectLight);
-			auto* videoStorage = m_RuntimeWorld->FindStorage<
-				Vans::VansRuntimeVideoComponent>(Vans::VansRuntimeComponentType_Video);
-			if (rectLightStorage && videoStorage)
-			{
-				for (Vans::VansEntityHandle entity :
-					m_RuntimeWorld->Entities().CollectAliveEntities())
-				{
-					Vans::VansRuntimeLightComponent* rectLight = nullptr;
-					Vans::VansRuntimeVideoComponent* video = nullptr;
-					for (Vans::VansComponentHandle component :
-						m_RuntimeWorld->CollectComponentsOwnedBy(entity))
-					{
-						if (component.typeId == Vans::VansRuntimeComponentType_RectLight)
-							rectLight = rectLightStorage->Get(component);
-						else if (component.typeId == Vans::VansRuntimeComponentType_Video)
-							video = videoStorage->Get(component);
-					}
-					if (!rectLight || !video || !video->videoTexture ||
-						rectLight->lightIndex < 0)
-					{
-						continue;
-					}
-					const std::uint32_t videoIndex =
-						m_VideoManager.FindRuntimeIndex(video->videoTexture);
-					if (videoIndex == VansVideoManager::InvalidRuntimeIndex)
-						continue;
-
-					const auto& rectLights = m_LightManager.GetRectLights();
-					const int lightIndex = rectLight->lightIndex;
-					if (lightIndex >= static_cast<int>(rectLights.size()))
-						continue;
-					const int textureSlot = static_cast<int>(rectLights[lightIndex].m_TextureSlot);
-					if (textureSlot < 0 || textureSlot >= static_cast<int>(VANS_MAX_RECT_LIGHTS))
-						continue;
-					snapshot.rectLightVideos.push_back({
-						videoIndex,
-						static_cast<std::int32_t>(textureSlot) });
-				}
-			}
-		}
+        if (m_RuntimeWorld)
+        {
+            const auto* rectLights = m_RuntimeWorld->FindStorage<Vans::VansRuntimeLightComponent>(
+                Vans::VansRuntimeComponentType_RectLight);
+            const auto* videos = m_RuntimeWorld->FindStorage<Vans::VansRuntimeVideoComponent>(
+                Vans::VansRuntimeComponentType_Video);
+            if (rectLights && videos)
+            {
+                const auto& lights = m_LightManager.GetRectLights();
+                const auto& videoHeaders = videos->Headers();
+                const auto& videoData = videos->DenseData();
+                for (std::size_t i = 0; i < videoData.size(); ++i)
+                {
+                    const auto* light = rectLights->Get(rectLights->FindFirstOwnedBy(videoHeaders[i].owner));
+                    if (!light || light->lightIndex < 0 || light->lightIndex >= static_cast<int>(lights.size()))
+                        continue;
+                    const int layer = static_cast<int>(lights[light->lightIndex].m_TextureSlot);
+                    if (layer < 0 || layer >= static_cast<int>(LIGHT_MAX_RECT_EMISSION_TEXTURE_COUNT))
+                        continue;
+                    const auto videoIndex = m_VideoManager.FindRuntimeIndex(videoData[i].assetGuid);
+                    if (videoIndex != VansVideoManager::InvalidRuntimeIndex)
+                        snapshot.rectLightVideos.push_back({ videoIndex, layer });
+                }
+            }
+        }
     }
     {
         VANS_PROFILE_SCOPE("Audio::UpdateComponents", Vans::ProfileCategory::Audio);
+        if (!m_AudioManager.IsMixFrameActive())
+            m_AudioManager.BeginMixFrame();
         UpdateAudioComponents(deltaTime);
     }
     {
@@ -587,11 +699,11 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 	{
 		VANS_PROFILE_SCOPE("Material::CaptureFrameData", Vans::ProfileCategory::RenderPrepare);
 		std::vector<VansMaterial*> activeMaterials;
-		activeMaterials.reserve(activeProxyNodes.size());
-		for (VansRenderNode* node : activeProxyNodes)
+		activeMaterials.reserve(m_MainRenderProxySources.size());
+		for (const auto& source : m_MainRenderProxySources)
 		{
-			if (node && node->m_Material)
-				activeMaterials.push_back(node->m_Material);
+			if (source.firstForNode && source.node->m_Material)
+				activeMaterials.push_back(source.node->m_Material);
 		}
 		snapshot.materials =
 			m_MaterialManager.CaptureRenderMaterialFrameData(activeMaterials);
@@ -599,7 +711,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 
 	{
 		VANS_PROFILE_SCOPE("Transform::CaptureFrameData", Vans::ProfileCategory::RenderPrepare);
-		snapshot.transforms.reserve(activeProxyNodes.size());
+		snapshot.transforms.reserve(m_MainRenderProxySources.size());
         std::vector<std::pair<const VansShader*, bool>> shadowPositionContracts;
         const auto usesBuiltinShadowPosition = [&shadowPositionContracts](const VansShader* shader)
         {
@@ -612,6 +724,26 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
                   "Shadow", "ShadowAlphaTest", "HairShadow" });
             shadowPositionContracts.emplace_back(shader, matches);
             return matches;
+        };
+        // 本阶段快照不变；仅复用相邻子网格的源查询，实际形变包围盒仍逐网格计算。
+        const VansAnimationNode* lastAnimationSource=nullptr;
+        const BoneMatricesSSBO* lastAnimationPose=nullptr;
+        const auto resolveAnimationPose=[&](const VansAnimationNode* source)->const BoneMatricesSSBO*
+        {
+            if(source!=lastAnimationSource)
+            {
+                lastAnimationSource=source;lastAnimationPose=nullptr;
+                const auto animation=std::find(m_AnimationNodes.begin(),m_AnimationNodes.end(),source);
+                if(animation!=m_AnimationNodes.end())
+                {
+                    const auto index=static_cast<std::uint32_t>(animation-m_AnimationNodes.begin());
+                    const auto pose=std::lower_bound(snapshot.animations.begin(),snapshot.animations.end(),index,
+                        [](const auto& frame,std::uint32_t value){return frame.animationNodeIndex<value;});
+                    if(pose!=snapshot.animations.end() && pose->animationNodeIndex==index)
+                        lastAnimationPose=&pose->boneMatrices;
+                }
+            }
+            return lastAnimationPose;
         };
         const auto buildSkinnedShadowBounds = [&](const VansRenderNode& node,
             const glm::mat4& model) -> std::optional<VansRenderBounds>
@@ -634,15 +766,11 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
                 (position->format != VK_FORMAT_R32G32B32_SFLOAT && position->format != VK_FORMAT_R16G16B16_SFLOAT))
                 return std::nullopt;
 
-            const auto animation = std::find(m_AnimationNodes.begin(), m_AnimationNodes.end(), deformation.poseSource);
-            if (animation == m_AnimationNodes.end()) return std::nullopt;
-            const auto animationIndex = static_cast<std::uint32_t>(animation - m_AnimationNodes.begin());
-            const auto pose = std::lower_bound(snapshot.animations.begin(), snapshot.animations.end(), animationIndex,
-                [](const auto& frame, std::uint32_t index) { return frame.animationNodeIndex < index; });
-            if (pose == snapshot.animations.end() || pose->animationNodeIndex != animationIndex) return std::nullopt;
+            const auto* pose=resolveAnimationPose(deformation.poseSource);
+            if(!pose)return std::nullopt;
 
             const auto skinning = deformation.gpuBinding->BuildRasterSkinningBounds(
-                pose->boneMatrices, node.GetDrawSkinStream(mesh), mesh->GetMeshVertexCount());
+                *pose, node.GetDrawSkinStream(mesh), mesh->GetMeshVertexCount());
             if (!skinning) return std::nullopt;
             const auto& local = mesh->GetLocalOBB();
             const glm::vec3 localExtent = glm::abs(local.axes[0]) * local.halfExtent.x +
@@ -666,37 +794,41 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
                 world.aabb.min - padding, world.aabb.max + padding, glm::mat4(1.0f));
             return padded.IsValid() ? std::optional<VansRenderBounds>(padded) : std::nullopt;
         };
-		for (VansRenderNode* node : activeProxyNodes)
+        // Caster 与 firstForNode 变换来自上面同一源序；只在命中首项后推进，缺失项不影响后续查找。
+        auto nextShadowCaster=snapshot.shadowCasters.begin();
+		for (const auto& source : m_MainRenderProxySources)
 		{
-			auto bindingIt = m_MainRenderProxyBindings.find(node);
-			if (bindingIt == m_MainRenderProxyBindings.end() ||
-				!bindingIt->second.staticData.enabled ||
-				bindingIt->second.staticData.transformSlot == VANS_INVALID_RENDER_TRANSFORM_SLOT)
+			auto* node = source.node;
+			const auto& binding = *source.binding;
+			if (!source.firstForNode || !binding.enabled || binding.transformSlot == VANS_INVALID_RENDER_TRANSFORM_SLOT)
 				continue;
 
 			node->PrepareModelDataForRenderFrame();
 			const ModelDataStruct& model = node->GetPreparedModelData();
             if (node->HasValidSkeletalSkinningResources())
             {
-                const auto caster = std::find_if(snapshot.shadowCasters.begin(), snapshot.shadowCasters.end(),
-                    [&](const auto& input) { return input.proxy == bindingIt->second.handle; });
-                if (caster != snapshot.shadowCasters.end() && !caster->hasBounds)
+                const auto caster = std::find_if(nextShadowCaster,snapshot.shadowCasters.end(),
+                    [&](const auto& input){return input.proxy==binding.handle;});
+                if (caster != snapshot.shadowCasters.end())
                 {
-                    if (const auto bounds = buildSkinnedShadowBounds(*node, model.ModelMatrix))
+                    nextShadowCaster=caster+1;
+                    if (!caster->hasBounds)
                     {
-                        caster->hasBounds = true;
-                        caster->bounds = *bounds;
+                        if (const auto bounds = buildSkinnedShadowBounds(*node, model.ModelMatrix))
+                        {
+                            caster->hasBounds = true;
+                            caster->bounds = *bounds;
+                        }
                     }
                 }
             }
-			VansRenderTransformFrameData transform;
-			transform.proxy = bindingIt->second.handle;
+			auto& transform = snapshot.transforms.emplace_back();
+			transform.proxy = binding.handle;
 			transform.modelMatrix = model.ModelMatrix;
 			transform.normalMatrix = model.NormalMatrix;
 			transform.position = model.Postion;
 			transform.scale = model.Scale;
 			transform.previousModelMatrix = model.PrevModelMatrix;
-			snapshot.transforms.emplace_back(std::move(transform));
 		}
 	}
 	snapshot.features.hasWater = HasWaterNodes();
@@ -1000,7 +1132,7 @@ void VansGraphics::VansScene::RecordFrameUploads(
         // 只有 RT 实际绑定的动态材质才影响全局 GI；不扫描探针或读取 GPU 像素。
         if (static_cast<VansVKDevice*>(m_GraphicsDevice)->GetRayTracingContext().SamplesImage(*this, image))
             lightingChanges.AddSurface(upload.result.radianceChange);
-        for (uint32_t layer = 0; layer < VANS_MAX_RECT_LIGHTS; ++layer)
+        for (uint32_t layer = 0; layer < VANS_MAX_RECT_EMISSION_TEXTURES; ++layer)
             if (upload.result.arrayLayers & (1u << layer))
                 lightingChanges.AddRectLayer(layer, upload.result.radianceChange);
     }

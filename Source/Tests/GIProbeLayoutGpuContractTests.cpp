@@ -18,7 +18,9 @@
 #include <glm/gtc/packing.hpp>
 #include "../EngineCore/RenderCore/GICore/VansGIProbeWork.h"
 #include "../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
+#include "../../EngineAssets/Shaders/Common/TileLightLayout.h"
 #include "../EngineCore/RenderCore/BRDFData/VansLight.h"
+#include "../EngineCore/RenderCore/AtmosphereCore/VansAtmosphereTypes.h"
 #include <stdexcept>
 
 namespace
@@ -60,8 +62,8 @@ namespace
         VkCommandPool commands = VK_NULL_HANDLE;
         VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
         PFN_vkDestroyDebugUtilsMessengerEXT destroyMessenger = nullptr;
-        std::array<VkBuffer, 10> buffers{};
-        std::array<VkDeviceMemory, 10> memories{};
+        std::array<VkBuffer, 11> buffers{};
+        std::array<VkDeviceMemory, 11> memories{};
         std::array<VkImage, 3> images{};
         std::array<VkDeviceMemory, 3> imageMemories{};
         std::array<VkImageView, 3> imageViews{};
@@ -133,7 +135,7 @@ namespace
     std::filesystem::path ShaderPath()
     {
         auto root = std::filesystem::current_path();
-        const auto relative = std::filesystem::path("EngineAssets/Validation/GIProbe/GIProbeLayoutContractcomp.spv");
+        const auto relative = std::filesystem::path("Source/Tests/Fixtures/GIProbe/GIProbeLayoutContractcomp.spv");
         for (;;)
         {
             if (std::filesystem::exists(root / relative)) return root / relative;
@@ -142,6 +144,11 @@ namespace
             root = root.parent_path();
         }
         throw std::runtime_error("GI layout contract shader not found");
+    }
+    std::filesystem::path EngineShaderPath(const std::filesystem::path& relative)
+    {
+        const auto fixtureDirectory = ShaderPath().parent_path();
+        return (fixtureDirectory / "../../../../EngineAssets/Shaders" / relative).lexically_normal();
     }
     void InitializeGPU(GPU& gpu)
     {
@@ -198,7 +205,8 @@ namespace
     void CreateCompute(GPU& gpu, VkDescriptorSet& set, const std::vector<VkDeviceSize>& sizes,
         const std::filesystem::path& shaderPath, uint32_t pushBytes,
         const std::vector<VkDescriptorImageInfo>& textures = {},
-        const std::vector<uint32_t>& storageImages = {}, bool skyUniform = false)
+        const std::vector<uint32_t>& storageImages = {},
+        uint32_t uniformBinding = ~0u, VkDeviceSize uniformBytes = sizeof(glm::vec4))
     {
         std::vector<VkDescriptorSetLayoutBinding> layoutBindings(sizes.size() + textures.size());
         for (size_t i = 0; i < sizes.size(); ++i)
@@ -207,7 +215,7 @@ namespace
             layoutBindings[binding].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         for (size_t i = 0; i < textures.size(); ++i)
             layoutBindings[sizes.size() + i] = {uint32_t(sizes.size() + i), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        if (skyUniform) layoutBindings.push_back({37u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        if (uniformBinding != ~0u) layoutBindings.push_back({uniformBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         VkDescriptorSetLayoutCreateInfo setLayout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         setLayout.bindingCount = uint32_t(layoutBindings.size()); setLayout.pBindings = layoutBindings.data();
         Require(vkCreateDescriptorSetLayout(gpu.device, &setLayout, nullptr, &gpu.setLayout), "create descriptor layout");
@@ -216,7 +224,7 @@ namespace
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(1u,uint32_t(storageImages.size()))},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u}};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pool.maxSets = 1; pool.poolSizeCount = skyUniform ? 4u : (storageImages.empty() ? (textures.empty() ? 1u : 2u) : 3u); pool.pPoolSizes = poolSizes;
+        pool.maxSets = 1; pool.poolSizeCount = uniformBinding != ~0u ? 4u : (storageImages.empty() ? (textures.empty() ? 1u : 2u) : 3u); pool.pPoolSizes = poolSizes;
         Require(vkCreateDescriptorPool(gpu.device, &pool, nullptr, &gpu.pool), "create descriptor pool");
         VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocation.descriptorPool = gpu.pool; allocation.descriptorSetCount = 1; allocation.pSetLayouts = &gpu.setLayout;
@@ -249,17 +257,17 @@ namespace
             write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.pImageInfo = &textures[i];
             writes.push_back(write);
         }
-        VkDescriptorBufferInfo skyInfo{gpu.buffers[8], 0, sizeof(glm::vec4)};
-        if (skyUniform)
+        VkDescriptorBufferInfo uniformInfo{gpu.buffers[8], 0, uniformBytes};
+        if (uniformBinding != ~0u)
         {
             VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            write.dstSet = set; write.dstBinding = 37; write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; write.pBufferInfo = &skyInfo;
+            write.dstSet = set; write.dstBinding = uniformBinding; write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; write.pBufferInfo = &uniformInfo;
             writes.push_back(write);
         }
         vkUpdateDescriptorSets(gpu.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
         std::ifstream file(shaderPath, std::ios::binary | std::ios::ate);
-        if (!file) throw std::runtime_error("Cannot read contract SPIR-V");
+        if (!file) throw std::runtime_error("Cannot read contract SPIR-V: " + shaderPath.string());
         const size_t byteCount = size_t(file.tellg());
         if (!byteCount || byteCount % 4) throw std::runtime_error("Invalid contract SPIR-V length");
         std::vector<uint32_t> code(byteCount / 4);
@@ -1172,6 +1180,10 @@ namespace
             {{.75f,-12,-4},{.75f,-4,-4},{.75f,-4,4},{1,0,0}}});
         VansGIFixedWorldSettings settings;VansGIProbeLayout layout;std::string error;
         if(!layout.BuildFixedWorld(domain,settings,geometry,nullptr,19,error))throw std::runtime_error(error);
+        const auto originalLayout = layout;
+        if (!layout.RebindFixedWorldEpoch(20, error) || originalLayout.WorldKeys().front().sceneEpoch != 19 ||
+            layout.WorldKeys().front().sceneEpoch != 20 || layout.Leaves().data() != originalLayout.Leaves().data())
+            throw std::runtime_error("Fixed-world GPU fixture could not reuse immutable layout with isolated epoch");
         const auto leaf=std::find_if(layout.Leaves().begin(),layout.Leaves().end(),[](const auto& cell)
             {return cell.minimumAndSpacing.w==.5f;});
         if(leaf==layout.Leaves().end())throw std::runtime_error("Distance-layer fixture has no minimum-spacing cell");
@@ -1237,7 +1249,7 @@ namespace
             registered[dependencies+1u+limited/4u][limited%4u]!=GIInvalidAddress)
             throw std::runtime_error("Transport request overflow was not bounded or accounted");
         std::cout<<"[GITransportRequestsGPU] PASS concurrentDedup=1 actualKeys=1 boundedOverflow=1\n";
-        std::cout<<"[GIFixedDistanceLayersGPU] PASS levels=12 adjacentBlend=1 immutablePositions=1 coldFineFallback=1 validationErrors="
+        std::cout<<"[GIFixedDistanceLayersGPU] PASS levels=12 adjacentBlend=1 immutablePositions=1 coldFineFallback=1 reusedLayoutNewEpoch=1 validationErrors="
             <<validationErrors<<'\n';
     }
 }
@@ -1346,7 +1358,7 @@ namespace
         gpu.Buffer(0,sizes[0],hitT.data()); gpu.Buffer(1,sizes[1],normals.data()); gpu.Buffer(2,sizes[2],states.data());
         gpu.Buffer(3,sizes[3],packedWork.data()); gpu.Buffer(4,sizes[4],layout.data()); gpu.Buffer(5,sizes[5],nullptr);
         VkDescriptorSet set;
-        CreateCompute(gpu,set,sizes,ShaderPath().parent_path().parent_path().parent_path()/"Shaders/GIProbeState/GIProbeStatecomp.spv",112u);
+        CreateCompute(gpu,set,sizes,EngineShaderPath("GIProbeState/GIProbeStatecomp.spv"),112u);
         VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pool.queueFamilyIndex=gpu.queueFamily; pool.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         Require(vkCreateCommandPool(gpu.device,&pool,nullptr,&gpu.commands),"publication command pool");
@@ -1482,8 +1494,8 @@ bool TestGIProbeFeedbackGpuContract()
             gpu.Buffer(2,sizes[2],states.data()); gpu.Buffer(3,sizes[3],packedWork.data()); gpu.Buffer(4,sizes[4],layout.data());
             gpu.Buffer(5,sizes[5],nullptr); gpu.Buffer(6,sizes[6],radiance.data());gpu.Buffer(7,sizes[5],nullptr);
             VkDescriptorSet set;
-            const auto shaderPath=ShaderPath().parent_path().parent_path().parent_path()/
-                (world?"Shaders/GIWorld/GIWorldStatecomp.spv":"Shaders/GIProbeState/GIProbeStatecomp.spv");
+            const auto shaderPath=EngineShaderPath(
+                world ? "GIWorld/GIWorldStatecomp.spv" : "GIProbeState/GIProbeStatecomp.spv");
             CreateCompute(gpu,set,sizes,shaderPath,112u);
             VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
             pool.queueFamilyIndex=gpu.queueFamily; pool.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1622,12 +1634,321 @@ bool TestGIProbeFeedbackGpuContract()
     catch (const std::exception& error) { std::cerr<<"[GIProbeFeedbackGPU] FAIL: "<<error.what()<<'\n'; return false; }
 }
 
+namespace
+{
+    struct alignas(16) RectGeometryQuery
+    {
+        VansRectLightGPU light;
+        glm::vec4 position;
+        glm::vec4 normal;
+    };
+    struct alignas(16) RectGeometryResult
+    {
+        glm::vec4 geometry;
+        glm::uvec4 rectTile;
+        glm::uvec4 spotTile;
+        glm::uvec4 pointTile;
+        glm::vec4 ltcComparison;
+    };
+    static_assert(sizeof(RectGeometryQuery)==128 && sizeof(RectGeometryResult)==80);
+
+    // 独立面积求积：不使用球面边积分、半球裁剪或生产方向映射。
+    double RectAreaReference(const RectGeometryQuery& query, uint32_t resolution)
+    {
+        const auto& light=query.light;
+        const glm::dvec3 center(light.m_Position),right(light.m_Right),up(light.m_Up);
+        const glm::dvec3 emitterNormal(light.m_Normal),position(query.position),normal(query.normal);
+        const double stepX=2.0*light.m_HalfWidth/resolution,stepY=2.0*light.m_HalfHeight/resolution;
+        double sum=0.0;
+        for (uint32_t y=0;y<resolution;++y) for (uint32_t x=0;x<resolution;++x)
+        {
+            const auto source=center+right*(-double(light.m_HalfWidth)+(double(x)+.5)*stepX)+
+                up*(-double(light.m_HalfHeight)+(double(y)+.5)*stepY);
+            const auto delta=source-position;
+            const double squared=glm::dot(delta,delta);
+            const auto direction=delta/std::sqrt(squared);
+            const double receiver=std::max(glm::dot(normal,direction),0.0);
+            const double emitting=glm::dot(emitterNormal,-direction);
+            const double sourceCosine=light.m_TwoSided>.5f?std::abs(emitting):std::max(emitting,0.0);
+            sum+=receiver*sourceCosine/squared;
+        }
+        return sum*stepX*stepY/std::acos(-1.0);
+    }
+
+    void RunRectLightGeometryGPURegression()
+    {
+        std::vector<RectGeometryQuery> queries;
+        std::vector<std::string> names;
+        auto append=[&](const char* name,const VansRectLight& author,glm::vec3 position,glm::vec3 normal)
+        {
+            VansRectLightGPU light{};
+            if (!VansLightManager::BuildPreparedRectLight(author,light))
+                throw std::runtime_error(std::string("Rect test author rejected: ")+name);
+            queries.push_back({light,glm::vec4(position,0),glm::vec4(glm::normalize(normal),0)});
+            names.emplace_back(name);
+        };
+        VansRectLight base{}; base.m_LuminousFluxLumens=1000; base.m_Range=1000000;
+        base.m_HalfWidth=base.m_HalfHeight=1;
+        append("front",base,{0,0,2},{0,0,-1});
+        append("receiver-back",base,{0,0,2},{0,0,1});
+        append("emitter-back",base,{0,0,-2},{0,0,1});
+        append("horizon-cross",base,{.25f,0,2},{1,0,-.08f});
+        append("grazing",base,{0,0,2},{1,0,-.0001f});
+        auto two=base; two.m_TwoSided=1;
+        const size_t twoFront=queries.size(); append("two-sided-front",two,{0,0,2},{0,0,-1});
+        const size_t twoBack=queries.size(); append("two-sided-back",two,{0,0,-2},{0,0,1});
+        auto nearbyPanel=base; nearbyPanel.m_HalfWidth=nearbyPanel.m_HalfHeight=5;
+        append("large-near",nearbyPanel,{0,0,.1f},{0,0,-1});
+        auto rotated=base; rotated.m_Right={.8f,.6f,0}; rotated.m_Up={-.6f,.8f,0};
+        append("rotated",rotated,{.2f,-.3f,2.5f},{-.1f,.15f,-1});
+        auto distantPanel=base; distantPanel.m_HalfWidth=distantPanel.m_HalfHeight=.1f;
+        const size_t farFirst=queries.size(); append("far-distance-a",distantPanel,{0,0,5},{0,0,-1});
+        const size_t farSecond=queries.size(); append("far-distance-b",distantPanel,{0,0,10},{0,0,-1});
+        auto area=distantPanel; area.m_HalfWidth=area.m_HalfHeight=.2f;
+        const size_t areaLarger=queries.size(); append("same-flux-larger",area,{0,0,10},{0,0,-1});
+        auto scale=distantPanel; scale.m_WorldScale={2,2};
+        const size_t scaled=queries.size(); append("same-flux-scaled",scale,{0,0,10},{0,0,-1});
+        auto limited=base; limited.m_Range=4;
+        append("range-window",limited,{0,0,2},{0,0,-1});
+        append("range-boundary",limited,{0,0,4},{0,0,-1});
+        append("outside-range",limited,{0,0,5},{0,0,-1});
+
+        // Empty, sparse (crossing 32-bit word boundaries), and completely full tiles.
+        // The same test exercises the last uploaded Point/Spot/Rect index without overflow.
+        std::array<uint32_t,4*TILE_LIGHT_HEADER_WORD_COUNT> headers{};
+        std::array<uint32_t,4*TILE_LIGHT_WORDS_PER_TILE> indices{};
+        std::array<std::array<glm::uvec4,3>,4> expected{};
+        const uint32_t capacities[]={LIGHT_MAX_POINT_COUNT,LIGHT_MAX_SPOT_COUNT,LIGHT_MAX_RECT_COUNT};
+        const uint32_t wordOffsets[]={0,TILE_LIGHT_POINT_WORDS,TILE_LIGHT_POINT_WORDS+TILE_LIGHT_SPOT_WORDS};
+        for (uint32_t tile=0;tile<4;++tile)
+            for (uint32_t type=0;type<3;++type)
+            {
+                const uint32_t offset=tile*TILE_LIGHT_WORDS_PER_TILE+wordOffsets[type];
+                headers[tile*TILE_LIGHT_HEADER_WORD_COUNT+2*type]=offset;
+                auto& summary=expected[tile][type]; summary={0,UINT32_MAX,0,0};
+                for (uint32_t light=0;light<capacities[type];++light)
+                {
+                    const bool sparse=light==0||light==31||light==32||light==63||light==64||light==93||light==127||
+                        light==255||light==256||light==470||light==471||light==511;
+                    // 第四格对应 DemoHall2 的 471 盏面光；另保留满 512 位及跨 word 稀疏覆盖。
+                    if (tile==0 || (tile==1 && !sparse) || (tile==3 && light>=471)) continue;
+                    indices[offset+light/32] |= 1u<<(light%32);
+                    ++summary.x; summary.y=light; summary.z+=light;
+                }
+                headers[tile*TILE_LIGHT_HEADER_WORD_COUNT+2*type+1]=summary.x;
+            }
+        GPU gpu; InitializeGPU(gpu);
+        std::vector<VkDeviceSize> sizes(11,sizeof(glm::uvec4));
+        sizes[0]=queries.size()*sizeof(RectGeometryQuery);
+        sizes[1]=queries.size()*sizeof(RectGeometryResult);
+        sizes[9]=sizeof(headers); sizes[10]=sizeof(indices);
+        for (size_t slot=0;slot<sizes.size();++slot)
+        {
+            const void* input=slot==0?static_cast<const void*>(queries.data()):
+                slot==9?static_cast<const void*>(headers.data()):slot==10?static_cast<const void*>(indices.data()):nullptr;
+            gpu.Buffer(slot,sizes[slot],input);
+        }
+        VkDescriptorSet set;
+        const auto shader=ShaderPath().parent_path().parent_path()/"RectLighting/RectLightGeometryContractcomp.spv";
+        CreateCompute(gpu,set,sizes,shader,sizeof(uint32_t));
+        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pool.queueFamilyIndex=gpu.queueFamily;
+        Require(vkCreateCommandPool(gpu.device,&pool,nullptr,&gpu.commands),"Rect command pool");
+        VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocation.commandPool=gpu.commands; allocation.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; allocation.commandBufferCount=1;
+        VkCommandBuffer command;Require(vkAllocateCommandBuffers(gpu.device,&allocation,&command),"Rect command buffer");
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};Require(vkBeginCommandBuffer(command,&begin),"Rect begin");
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,gpu.pipeline);
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,gpu.pipelineLayout,0,1,&set,0,nullptr);
+        const uint32_t count=uint32_t(queries.size());
+        vkCmdPushConstants(command,gpu.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(count),&count);
+        vkCmdDispatch(command,(count+63)/64,1,1);
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+        Require(vkEndCommandBuffer(command),"Rect end");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
+        Require(vkQueueSubmit(gpu.queue,1,&submit,VK_NULL_HANDLE),"Rect submit");Require(vkQueueWaitIdle(gpu.queue),"Rect wait");
+        void* mapped;Require(vkMapMemory(gpu.device,gpu.memories[1],0,sizes[1],0,&mapped),"Rect readback");
+        std::vector<RectGeometryResult> results(count);std::memcpy(results.data(),mapped,size_t(sizes[1]));vkUnmapMemory(gpu.device,gpu.memories[1]);
+        double maximumRelativeError=0.0;
+        for (uint32_t i=0;i<count;++i)
+        {
+            if (results[i].ltcComparison.x>3e-6f || results[i].ltcComparison.y!=16.0f)
+                throw std::runtime_error("Optimized LTC differs from exact clipped polygon oracle: "+names[i]);
+            const double reference=RectAreaReference(queries[i],1024);
+            const double coarse=RectAreaReference(queries[i],512);
+            if (std::abs(reference-coarse)>std::max(3e-7,reference*.001))
+                throw std::runtime_error("Rect independent area reference has not converged: "+names[i]);
+            const auto value=results[i].geometry;
+            const double error=std::abs(double(value.x)-reference);
+            maximumRelativeError=std::max(maximumRelativeError,error/std::max(reference,1e-6));
+            if (!std::isfinite(value.x) || error>std::max(2e-6,reference*.003))
+                throw std::runtime_error("Rect shared geometry disagrees with area integral: "+names[i]+" GPU="+std::to_string(value.x)+" area="+std::to_string(reference));
+            const glm::dvec3 delta=glm::dvec3(queries[i].light.m_Position)-glm::dvec3(queries[i].position);
+            const double distance=glm::length(delta),range=queries[i].light.m_Range;
+            const double window=std::pow(std::max(1.0-std::pow(distance/range,4.0),0.0),2.0);
+            if (std::abs(value.y-window)>2e-6 || std::abs(double(value.z)-double(queries[i].light.m_Intensity)*reference*window)>
+                std::max(2e-6,double(queries[i].light.m_Intensity)*reference*window*.003) || std::abs(value.w-value.x)>3e-6)
+                throw std::runtime_error("Rect LTC identity, radiance or range response failed: "+names[i]);
+            if (results[i].rectTile!=expected[i%4][2] || results[i].spotTile!=expected[i%4][1] ||
+                results[i].pointTile!=expected[i%4][0])
+                throw std::runtime_error("Tile masks omitted, duplicated or reordered an intersecting light");
+        }
+        if (std::abs(results[farSecond].geometry.z/results[farFirst].geometry.z-.25f)>.0015f ||
+            std::abs(results[areaLarger].geometry.z/results[farSecond].geometry.z-1.0f)>.003f ||
+            std::abs(results[scaled].geometry.z-results[areaLarger].geometry.z)>1e-6f ||
+            std::abs(results[twoFront].geometry.z+results[twoBack].geometry.z-results[0].geometry.z)>1e-6f)
+            throw std::runtime_error("Rect distance, total-flux, transform scale or two-sided conservation failed");
+        std::cout<<"[RectLightGeometryGPU] PASS cases="<<count<<" areaReference=1024x1024 maxRelativeError="<<maximumRelativeError
+            <<" distanceSquared=1 fixedFluxArea=1 worldScale=1 twoSidedPower=1 horizonClip=1 tileRect512=1 tileRect471=1 tileSpot128=1 validationErrors="<<validationErrors<<'\n';
+    }
+
+    void RunTileLightCullingGPURegression()
+    {
+        struct alignas(16) Query { glm::mat4 projection; glm::vec4 sphere,clipRange,tile; };
+        struct alignas(16) Result { glm::vec4 bounds; glm::uvec4 flags; };
+        static_assert(sizeof(Query)==112 && sizeof(Result)==32);
+        std::vector<Query> queries;
+        std::vector<glm::vec2> projectedReceivers;
+        std::mt19937 random(20261120);
+        std::uniform_real_distribution<float> unit(0.0f,1.0f);
+        uint32_t nearCrossings=0,orthographic=0,behindCenters=0;
+        // Independent witnesses: choose real points inside spheres and project those
+        // points directly. Their screen tile must retain the corresponding light.
+        for (uint32_t attempt=0;queries.size()<4096 && attempt<1000000;++attempt)
+        {
+            Query q{};
+            const float n=attempt%2 ? .1f : 1.0f, f=300.0f;
+            q.projection=glm::mat4(0.0f);
+            const bool ortho=attempt%4==0;
+            if (ortho)
+            {
+                q.projection[0][0]=.05f; q.projection[1][1]=-.08f;
+                q.projection[2][2]=-1.0f/(f-n); q.projection[3][2]=-n/(f-n);
+                q.projection[3][3]=1;
+                q.projection[3][0]=(unit(random)-.5f)*.4f;
+                q.projection[3][1]=(unit(random)-.5f)*.4f;
+            }
+            else
+            {
+                q.projection[0][0]=.8f; q.projection[1][1]=-1.4f;
+                q.projection[2][2]=-f/(f-n); q.projection[2][3]=-1;
+                q.projection[3][2]=-f*n/(f-n);
+                q.projection[2][0]=(unit(random)-.5f)*.4f;
+                q.projection[2][1]=(unit(random)-.5f)*.4f;
+            }
+            const float radius=.05f+unit(random)*60.0f;
+            q.sphere={ (unit(random)-.5f)*120.0f,(unit(random)-.5f)*100.0f,
+                (unit(random)-.7f)*150.0f,radius };
+            glm::vec3 sample{unit(random)*2-1,unit(random)*2-1,unit(random)*2-1};
+            if (glm::dot(sample,sample)>1.0f) continue;
+            const glm::vec3 receiver=glm::vec3(q.sphere)+sample*radius;
+            if (-receiver.z<n || -receiver.z>f) continue;
+            const glm::vec4 clip=q.projection*glm::vec4(receiver,1.0f);
+            const glm::vec2 ndc=glm::vec2(clip)/clip.w;
+            if (std::abs(ndc.x)>1 || std::abs(ndc.y)>1) continue;
+            // Use the actual negative-height Vulkan viewport convention, including
+            // partial edge tiles in a non-multiple-of-eight render resolution.
+            const glm::vec2 screen(1707,961);
+            const glm::vec2 pixel=(glm::vec2(ndc.x,-ndc.y)*.5f+.5f)*screen;
+            const glm::vec2 tile=glm::floor(pixel/8.0f);
+            q.tile={-1+tile.x*16/screen.x,-1+(tile.x+1)*16/screen.x,
+                1-(tile.y+1)*16/screen.y,1-tile.y*16/screen.y};
+            q.clipRange={n,f,0,0};
+            queries.push_back(q); projectedReceivers.push_back(ndc);
+            nearCrossings+=(-q.sphere.z-radius<n); orthographic+=ortho;
+            behindCenters+=(q.sphere.z>=0);
+        }
+        if (queries.size()!=4096 || !nearCrossings || !orthographic || !behindCenters)
+            throw std::runtime_error("Tile light geometric witnesses did not cover the requested cases");
+        const auto perspectiveQuery=*std::find_if(queries.begin(),queries.end(),
+            [](const Query& q){return q.projection[3][3]==0.0f;});
+        // 发片片元可能处于任意屏幕位置和可见深度；列表不接收 opaque depth，
+        // 不能把近处不透明接收面对应的深度范围用于剔除透明/体积的灯。
+        const auto appendScreenReceiver=[&](const glm::vec2& pixel,float depth,const glm::vec3& centerOffset,float radius)
+        {
+            auto q=perspectiveQuery;
+            q.projection[2][2]=-300.0f/299.9f;q.projection[3][2]=-30.0f/299.9f;
+            const glm::vec2 screen(1707,961);
+            const glm::vec2 ndc{2.0f*pixel.x/screen.x-1.0f,1.0f-2.0f*pixel.y/screen.y};
+            const glm::vec3 receiver{(ndc.x+q.projection[2][0])*depth/q.projection[0][0],
+                (ndc.y+q.projection[2][1])*depth/q.projection[1][1],-depth};
+            q.sphere=glm::vec4(receiver+centerOffset,radius);q.clipRange={.1f,300,0,0};
+            const glm::vec2 tile=glm::floor(pixel/8.0f);
+            q.tile={-1+tile.x*16/screen.x,-1+(tile.x+1)*16/screen.x,
+                1-(tile.y+1)*16/screen.y,1-tile.y*16/screen.y};
+            if (glm::length(centerOffset)>=radius)
+                throw std::runtime_error("Hair tile witness must lie inside its light support sphere");
+            queries.push_back(q);projectedReceivers.push_back(ndc);
+        };
+        const std::size_t randomWitnesses=queries.size();
+        for (const glm::vec2 pixel : {glm::vec2(.5f,.5f),glm::vec2(1706.5f,.5f),
+            glm::vec2(.5f,960.5f),glm::vec2(1706.5f,960.5f),glm::vec2(7.5f,7.5f),glm::vec2(8.5f,8.5f)})
+        {
+            appendScreenReceiver(pixel,15.0f,{1.95f,0,0},2.0f);
+            appendScreenReceiver(pixel,150.0f,{0,0,0},.25f);
+        }
+        appendScreenReceiver({853.5f,480.5f},.1002f,{0,0,.06f},.1f);
+        appendScreenReceiver({853.5f,480.5f},299.9f,{0,0,-.2f},.5f);
+        const auto deterministicWitnesses=queries.size()-randomWitnesses;
+        // A near-plane crossing is not automatically full screen. The first two
+        // spheres lie wholly beside the view; the other two lie outside its depth.
+        for (const glm::vec4 sphere : {glm::vec4(5,0,.2f,.5f),glm::vec4(-5,0,.2f,.5f),
+            glm::vec4(0,0,5,1),glm::vec4(0,0,-305,1)})
+        {
+            auto q=perspectiveQuery; q.sphere=sphere;
+            q.clipRange={.1f,300,0,0};q.tile={-1,1,-1,1};queries.push_back(q);
+        }
+        GPU gpu; InitializeGPU(gpu);
+        const std::vector<VkDeviceSize> sizes={queries.size()*sizeof(Query),queries.size()*sizeof(Result)};
+        gpu.Buffer(0,sizes[0],queries.data()); gpu.Buffer(1,sizes[1],nullptr);
+        VkDescriptorSet set;
+        CreateCompute(gpu,set,sizes,ShaderPath().parent_path().parent_path()/"RectLighting/TileLightCullingContractcomp.spv",sizeof(uint32_t));
+        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pool.queueFamilyIndex=gpu.queueFamily;
+        Require(vkCreateCommandPool(gpu.device,&pool,nullptr,&gpu.commands),"tile command pool");
+        VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocation.commandPool=gpu.commands; allocation.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; allocation.commandBufferCount=1;
+        VkCommandBuffer command;Require(vkAllocateCommandBuffers(gpu.device,&allocation,&command),"tile command buffer");
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};Require(vkBeginCommandBuffer(command,&begin),"tile begin");
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,gpu.pipeline);
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,gpu.pipelineLayout,0,1,&set,0,nullptr);
+        const uint32_t count=uint32_t(queries.size());
+        vkCmdPushConstants(command,gpu.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(count),&count);
+        vkCmdDispatch(command,(count+63)/64,1,1);
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+        Require(vkEndCommandBuffer(command),"tile end");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
+        Require(vkQueueSubmit(gpu.queue,1,&submit,VK_NULL_HANDLE),"tile submit");Require(vkQueueWaitIdle(gpu.queue),"tile wait");
+        void* mapped;Require(vkMapMemory(gpu.device,gpu.memories[1],0,sizes[1],0,&mapped),"tile readback");
+        std::vector<Result> results(count);std::memcpy(results.data(),mapped,size_t(sizes[1]));vkUnmapMemory(gpu.device,gpu.memories[1]);
+        for (uint32_t i=0;i<count;++i)
+        {
+            if (i>=projectedReceivers.size())
+            {
+                const uint32_t expectedValid=(i-projectedReceivers.size())<2 ? 1u : 0u;
+                if (results[i].flags.x!=expectedValid || results[i].flags.y!=0)
+                    throw std::runtime_error("Tile culling retained a wholly offscreen/depth-culled sphere");
+                continue;
+            }
+            const auto b=results[i].bounds; const auto p=projectedReceivers[i];
+            if (results[i].flags.x!=1 || results[i].flags.y!=1 || !std::isfinite(b.x) ||
+                p.x<b.x-2e-5f || p.x>b.y+2e-5f || p.y<b.z-2e-5f || p.y>b.w+2e-5f)
+                throw std::runtime_error("Tile culling excluded an actual illuminated receiver at case "+std::to_string(i));
+        }
+        std::cout<<"[TileLightCullingGPU] PASS witnesses="<<projectedReceivers.size()<<" rejectionCases=4 nearCrossings="<<nearCrossings
+            <<" orthographic="<<orthographic<<" behindCameraCenters="<<behindCenters
+            <<" hairViewportEdgeDepthWitnesses="<<deterministicWitnesses<<" validationErrors="<<validationErrors<<'\n';
+    }
+}
+
 // Production E/L/normalized-moment integration, including borders and atomic failure retention.
 bool TestGIProbeIntegrationGpuContract()
 {
     try
     {
         validationErrors = 0;
+        RunRectLightGeometryGPURegression();
+        RunTileLightCullingGPURegression();
         for (bool world : {false, true})
         for (bool sparse : {false, true})
         for (float spacing : {0.5f, 1000.0f})
@@ -1691,7 +2012,9 @@ bool TestGIProbeIntegrationGpuContract()
             constexpr VkDeviceSize readBytes=(12u*12u+7u*7u+12u*12u)*3u*8u;
             gpu.Buffer(9,readBytes,nullptr);
             VkDescriptorSet set;
-            CreateCompute(gpu,set,sizes,ShaderPath().parent_path().parent_path().parent_path()/(world?"Shaders/GIWorld/GIWorldAtlascomp.spv":"Shaders/GIVisibilityUpdate/GIVisibilityUpdatecomp.spv"),112u,{}, {1u,3u,7u});
+            const auto shaderPath = EngineShaderPath(
+                world ? "GIWorld/GIWorldAtlascomp.spv" : "GIVisibilityUpdate/GIVisibilityUpdatecomp.spv");
+            CreateCompute(gpu, set, sizes, shaderPath, 112u, {}, {1u, 3u, 7u});
             VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pool.queueFamilyIndex=gpu.queueFamily;
             pool.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
             Require(vkCreateCommandPool(gpu.device,&pool,nullptr,&gpu.commands),"integration command pool");
@@ -1831,6 +2154,104 @@ bool TestGIProbeIntegrationGpuContract()
     catch(const std::exception& error){std::cerr<<"[GIProbeIntegrationGPU] FAIL: "<<error.what()<<'\n';return false;}
 }
 
+namespace
+{
+// 真实 GPU 消费场景有效光与未缩放大气光，覆盖派生月光／未绑定天体的补光回退。
+void RunSceneAtmosphereLightingGPURegression()
+{
+    constexpr float inverseFourPi = 0.07957747154594767f;
+    constexpr VkDeviceSize resultBytes = sizeof(glm::vec4) * 4;
+    for (uint32_t bindingCase = 0; bindingCase < 4; ++bindingCase)
+    for (const float scale : {1.0f, 0.5f, 0.0f})
+    {
+        VansDirectionalLight source{};
+        source.m_Direction = glm::normalize(glm::vec3(0.3f,
+            bindingCase == 1 ? -0.9f : 0.9f, 0.1f));
+        source.m_Color = glm::vec3(0.8f, 0.7f, 0.6f);
+        source.m_Intensity = 4.0f;
+        source.m_SceneDirectScale = scale;
+        VansLightManager lights;
+        if (!lights.AddDirectionalLight(source))
+            throw std::runtime_error("Scene/atmosphere directional light preparation rejected");
+        const auto prepared = lights.PrepareDirectionalLighting();
+        if (prepared.sceneLights.size() != 1)
+            throw std::runtime_error("Zero direct contribution must preserve the source light identity");
+        const auto& scene = prepared.sceneLights.front();
+        const auto& celestial = prepared.mainCelestial;
+        const std::array<glm::vec4, 2> sceneInput = {{
+            glm::vec4(scene.m_Direction, 0.0f),
+            glm::vec4(scene.m_Color, scene.m_Intensity)
+        }};
+        VansAtmosphereFrameParamsGPU atmosphere{};
+        atmosphere.lighting.preparedMainLightDirectionAndValidity =
+            glm::vec4(celestial.direction, bindingCase == 3 ? 0.0f : 1.0f);
+        atmosphere.lighting.preparedMainLightColorAndIntensity =
+            glm::vec4(celestial.color, celestial.intensity);
+        if (bindingCase < 2)
+        {
+            auto& body = atmosphere.lighting.celestialBodies[0];
+            body.directionAndValidity = glm::vec4(source.m_Direction, 1.0f);
+            body.topOfAtmosphereIrradiance = glm::vec4(source.m_Color * source.m_Intensity, 0.0f);
+        }
+
+        GPU gpu; InitializeGPU(gpu);
+        gpu.Buffer(0, resultBytes, nullptr);
+        gpu.Buffer(1, sizeof(sceneInput), sceneInput.data());
+        gpu.Buffer(8, sizeof(atmosphere), &atmosphere);
+        VkDescriptorSet set;
+        CreateCompute(gpu, set, {resultBytes, sizeof(sceneInput)},
+            ShaderPath().parent_path().parent_path() / "SkyLighting/SceneAtmosphereLightingContractcomp.spv",
+            0u, {}, {}, 21u, sizeof(atmosphere));
+        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool.queueFamilyIndex = gpu.queueFamily;
+        Require(vkCreateCommandPool(gpu.device, &pool, nullptr, &gpu.commands), "create atmosphere light commands");
+        VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocation.commandPool = gpu.commands; allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; allocation.commandBufferCount = 1;
+        VkCommandBuffer command;
+        Require(vkAllocateCommandBuffers(gpu.device, &allocation, &command), "allocate atmosphere light commands");
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        Require(vkBeginCommandBuffer(command, &begin), "begin atmosphere light commands");
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipelineLayout, 0, 1, &set, 0, nullptr);
+        vkCmdDispatch(command, 1, 1, 1);
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+            0, 1, &barrier, 0, nullptr, 0, nullptr);
+        Require(vkEndCommandBuffer(command), "end atmosphere light commands");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1; submit.pCommandBuffers = &command;
+        Require(vkQueueSubmit(gpu.queue, 1, &submit, VK_NULL_HANDLE), "submit atmosphere light contract");
+        Require(vkQueueWaitIdle(gpu.queue), "wait atmosphere light contract");
+        std::array<glm::vec4, 4> result;
+        void* mapped = nullptr;
+        Require(vkMapMemory(gpu.device, gpu.memories[0], 0, resultBytes, 0, &mapped), "read atmosphere light contract");
+        std::memcpy(result.data(), mapped, sizeof(result));
+        vkUnmapMemory(gpu.device, gpu.memories[0]);
+
+        const glm::vec3 celestialEnergy = celestial.color * celestial.intensity;
+        const std::array<glm::vec4, 4> expected = {{
+            glm::vec4(celestialEnergy * scale, 1.0f),
+            glm::vec4(bindingCase == 3 ? glm::vec3(0.0f) : celestialEnergy * inverseFourPi,
+                bindingCase == 3 ? 0.0f : 1.0f),
+            bindingCase == 0 ? glm::vec4(source.m_Color * source.m_Intensity, 1.0f) : glm::vec4(0.0f),
+            glm::vec4(celestial.color, celestial.intensity)
+        }};
+        for (size_t row = 0; row < result.size(); ++row)
+        for (uint32_t channel = 0; channel < 4; ++channel)
+        {
+            const float tolerance = 0.00001f * std::max(1.0f, std::abs(expected[row][channel]));
+            if (!std::isfinite(result[row][channel]) ||
+                std::abs(result[row][channel] - expected[row][channel]) > tolerance)
+                throw std::runtime_error("Scene/atmosphere GPU separation mismatch: binding=" +
+                    std::to_string(bindingCase) + " scale=" + std::to_string(scale) +
+                    " row=" + std::to_string(row) + " channel=" + std::to_string(channel));
+        }
+    }
+    std::cout << "[SceneAtmosphereLightingGPU] PASS: direct 1/0.5/0, bound sun, derived moon mismatch, unbound and invalid main\n";
+}
+}
+
 // 真实 GPU 运行公共天空采样接口；oracle 由恒定球面 L 的解析积分 E=pi*L 给出。
 bool TestSkyLightingGpuContract()
 {
@@ -1871,7 +2292,7 @@ bool TestSkyLightingGpuContract()
             }
             VkDescriptorSet set;
             CreateCompute(gpu, set, {sizeof(glm::vec4) * 4}, ShaderPath().parent_path().parent_path() /
-                "SkyLighting/SkyLightingContractcomp.spv", 0u, textures, {}, true);
+                "SkyLighting/SkyLightingContractcomp.spv", 0u, textures, {}, 37u);
             VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pool.queueFamilyIndex = gpu.queueFamily;
             Require(vkCreateCommandPool(gpu.device, &pool, nullptr, &gpu.commands), "create sky commands");
             VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1920,6 +2341,7 @@ bool TestSkyLightingGpuContract()
                             " expected=" + std::to_string(expected) + " actual=" + std::to_string(result[source][channel]));
                 }
         }
+        RunSceneAtmosphereLightingGPURegression();
         if (validationErrors) throw std::runtime_error("Sky sampling validation errors");
         std::cout << "[SkyLightingGPU] PASS: 4 source interfaces, " << cases.size()
             << " intensity/enable cases, LDR/HDR, validationErrors=0\n";

@@ -19,8 +19,6 @@ namespace VansGraphics
 		VansCamera* camera = nullptr;
 		VansEngine::VansAudioManager* audioManager = nullptr;
 		VansEngine::VansAudioNode* audioNode = nullptr;
-		VansVideoManager* videoManager = nullptr;
-		VansVideoTexture* videoTexture = nullptr;
 	};
 
 	struct VansSceneCameraMediaBuildResult
@@ -38,6 +36,7 @@ namespace VansGraphics
 			const Vans::VansSceneCameraMediaComponentConfig& components);
 
 		static VansSceneCameraMediaBuildResult Build(
+			VansScene& scene,
 			VansScriptObject& object,
 			const Vans::VansSceneCameraMediaComponentConfig& components,
 			const VansSceneCameraMediaDependencies& dependencies,

@@ -5,6 +5,8 @@
 
 #include "../GameplayActionSchema/VansGameplayAssetSchema.h"
 #include "../GameplayActionSchema/VansGameplayAssetStorage.h"
+#include "../GameplayActionSchema/VansGameplayAssetCompiler.h"
+#include "../GameplayActionCore/VansGAFExtensionRegistry.h"
 #include "../GameplayActionSchema/VansGAFProjectConfiguration.h"
 #include "../ProjectSystem/VansProjectManager.h"
 #include "../TimelineCore/VansTimelineSerialization.h"
@@ -75,6 +77,25 @@ std::vector<VansAssetDocumentDiagnostic> ToDocumentErrors(
 	for (const std::string& message : messages)
 		result.push_back({ VansAssetDocumentDiagnosticSeverity::Error, {}, message });
 	return result;
+}
+
+void ValidateUIAssetReference(const std::string& guidText, VansAssetType expectedType,
+	std::string path, bool validateProject, std::vector<VansAssetDocumentDiagnostic>& diagnostics)
+{
+	VansAssetGuid guid;
+	std::string error;
+	if (!VansAssetGuid::TryParse(guidText, guid))
+		error = "Expected a valid asset GUID.";
+	else if (validateProject)
+	{
+		const auto record = VansProjectManager::Get().FindAssetRecord(guid);
+		if (!record)
+			error = "Referenced asset is missing from the project index.";
+		else if (record->type != expectedType)
+			error = "Referenced asset has the wrong type.";
+	}
+	if (!error.empty())
+		diagnostics.push_back({VansAssetDocumentDiagnosticSeverity::Error, std::move(path), std::move(error)});
 }
 }
 
@@ -257,13 +278,27 @@ VansAssetDocumentTypeRegistry::VansAssetDocumentTypeRegistry()
 
 	VansAssetDocumentTypeDescriptor uiScreen;
 	uiScreen.validateBeforeSave = [](
-		const std::filesystem::path&, const VansSerializedValue& root)
+		const std::filesystem::path& path, const VansSerializedValue& root)
 	{
 		VansRuntime::VansUIScreenConfig config;
 		std::vector<std::string> diagnostics;
-		if (VansRuntime::VansUIScreenConfigReader::Read(root, config, diagnostics))
-			VansRuntime::VansUIDocumentValidator::ValidateScreenConfig(config, diagnostics);
-		return ToDocumentErrors(diagnostics);
+		if (!VansRuntime::VansUIScreenConfigReader::Read(root, config, diagnostics) ||
+			!VansRuntime::VansUIDocumentValidator::ValidateScreenConfig(config, diagnostics))
+			return ToDocumentErrors(diagnostics);
+
+		std::vector<VansAssetDocumentDiagnostic> result;
+		const bool validateProject = !path.empty() && VansProjectManager::Get().IsProjectLoaded();
+		ValidateUIAssetReference(config.xamlAssetGuid, VansAssetType::UIXaml, "/xaml/guid", validateProject, result);
+		const auto validateList = [&](const std::vector<std::string>& refs, VansAssetType type, const char* field)
+		{
+			for (std::size_t i = 0; i < refs.size(); ++i)
+				ValidateUIAssetReference(refs[i], type, std::string(field) + "/" +
+					std::to_string(i) + "/guid", validateProject, result);
+		};
+		validateList(config.themeAssetGuids, VansAssetType::UIXaml, "/themes");
+		validateList(config.tokenAssetGuids, VansAssetType::UIThemeTokens, "/tokens");
+		validateList(config.localizationAssetGuids, VansAssetType::UILocalization, "/localization");
+		return result;
 	};
 	uiScreen.collectDependencies = [](
 		const std::filesystem::path&, const VansSerializedValue& root)
@@ -291,13 +326,18 @@ VansAssetDocumentTypeRegistry::VansAssetDocumentTypeRegistry()
 
 	VansAssetDocumentTypeDescriptor uiComponent;
 	uiComponent.validateBeforeSave = [](
-		const std::filesystem::path&, const VansSerializedValue& root)
+		const std::filesystem::path& path, const VansSerializedValue& root)
 	{
 		VansRuntime::VansUIComponentConfig config;
 		std::vector<std::string> diagnostics;
-		if (VansRuntime::VansUIComponentConfigReader::Read(root, config, diagnostics))
-			VansRuntime::VansUIDocumentValidator::ValidateComponentConfig(config, diagnostics);
-		return ToDocumentErrors(diagnostics);
+		if (!VansRuntime::VansUIComponentConfigReader::Read(root, config, diagnostics) ||
+			!VansRuntime::VansUIDocumentValidator::ValidateComponentConfig(config, diagnostics))
+			return ToDocumentErrors(diagnostics);
+
+		std::vector<VansAssetDocumentDiagnostic> result;
+		ValidateUIAssetReference(config.xamlAssetGuid, VansAssetType::UIXaml, "/xaml/guid",
+			!path.empty() && VansProjectManager::Get().IsProjectLoaded(), result);
+		return result;
 	};
 	uiComponent.collectDependencies = [](
 		const std::filesystem::path&, const VansSerializedValue& root)
@@ -476,12 +516,21 @@ VansAssetDocumentTypeRegistry::VansAssetDocumentTypeRegistry()
 					configuration = *active;
 					hasConfiguration = true;
 				}
-				if (hasConfiguration)
-				{
-					VansGameplayAssetStorage::AppendProjectDiagnostics(
-						assetType, root, configuration, diagnostics);
-					configuration.ApplyValidationPolicy(diagnostics);
-				}
+			}
+			VansGAFTypeRegistry extensionTypes;
+			VansGAFSchemaRegistry extensionSchemas;
+			std::string error;
+			if (!VansGameplayAssetStorage::BuildExtensionRegistries(
+				hasConfiguration ? &configuration : nullptr, extensionTypes, extensionSchemas, error))
+				return std::vector<VansAssetDocumentDiagnostic>{ { VansAssetDocumentDiagnosticSeverity::Error,
+					{}, "GAF extension registry construction failed: " + error } };
+			VansGameplayAssetStorage::AppendExtensionDiagnostics(
+				assetType, root, extensionSchemas, diagnostics);
+			VansGameplayAssetCompiler::AppendAuthoringDiagnostics(assetType, root, diagnostics);
+			if (hasConfiguration)
+			{
+				VansGameplayAssetStorage::AppendProjectDiagnostics(assetType, root, configuration, diagnostics);
+				configuration.ApplyValidationPolicy(diagnostics);
 			}
 			for (const VansGameplayDiagnostic& diagnostic : diagnostics)
 			{

@@ -467,11 +467,10 @@ bool ReadEffectCuePhase(std::string_view value, VansEffectCuePhase& output)
 }
 
 bool CompileEffect(
-	const VansGameplayCookedAsset& cooked,
+	const VansSerializedValue& root,
 	VansCompiledGameplayAssetData& output,
 	VansGameplayDiagnostics& diagnostics)
 {
-	const VansSerializedValue& root = cooked.runtimeDocument;
 	VansCompiledEffectAsset compiled;
 	auto effect = std::make_shared<VansEffectDefinition>();
 	effect->name = StringAt(root, "/effectId");
@@ -725,6 +724,13 @@ bool CompileCueCommand(
 					std::string(path) + "/bindings/" + field);
 				return false;
 			}
+			if (FindObjectField(command.values, field))
+			{
+				AddDiagnostic(diagnostics, VansGameplayDiagnosticSeverity::Error,
+					"GAF-CUE-FIELD-CONFLICT", "Gameplay Cue field has both a constant and a source: " + field,
+					std::string(path) + "/bindings");
+				return false;
+			}
 			command.fields.push_back({ field, cueSource });
 		}
 		std::sort(command.fields.begin(), command.fields.end(),
@@ -734,11 +740,10 @@ bool CompileCueCommand(
 }
 
 bool CompileCue(
-	const VansGameplayCookedAsset& cooked,
+	const VansSerializedValue& root,
 	VansCompiledGameplayAssetData& output,
 	VansGameplayDiagnostics& diagnostics)
 {
-	const VansSerializedValue& root = cooked.runtimeDocument;
 	VansCompiledGameplayCueDefinition cue;
 	cue.name = StringAt(root, "/cueId");
 	cue.id = StableId<VansCueIdTag>(cue.name);
@@ -901,11 +906,10 @@ bool CompileTargeting(
 }
 
 bool CompileTagTree(
-	const VansGameplayCookedAsset& cooked,
+	const VansSerializedValue& root,
 	VansCompiledGameplayAssetData& output,
 	VansGameplayDiagnostics& diagnostics)
 {
-	const VansSerializedValue& root = cooked.runtimeDocument;
 	VansCompiledGameplayTagTreeDefinition tree;
 	tree.name = StringAt(root, "/tagTreeId");
 	tree.id = StableId<VansGameplayTagTreeIdTag>(tree.name);
@@ -962,16 +966,21 @@ bool ReadPayloadFieldType(std::string_view value, VansTimelineValueType& output)
 }
 
 bool CompilePayload(
-	const VansGameplayCookedAsset& cooked,
+	const VansSerializedValue& root,
 	VansCompiledGameplayAssetData& output,
 	VansGameplayDiagnostics& diagnostics)
 {
-	const VansSerializedValue& root = cooked.runtimeDocument;
 	VansTimelinePayloadSchema schema;
 	schema.stableName = StringAt(root, "/payloadTypeId");
 	schema.typeId = StableId<VansTimelinePayloadTypeTag>(schema.stableName);
-	schema.maximumBytes = static_cast<std::uint32_t>(std::max<std::int64_t>(1,
-		IntAt(root, "/maximumBytes", 4096)));
+	const auto maximumBytes = IntAt(root, "/maximumBytes", 4096);
+	if (maximumBytes < 1 || maximumBytes > (std::numeric_limits<std::uint32_t>::max)())
+	{
+		AddDiagnostic(diagnostics, VansGameplayDiagnosticSeverity::Error,
+			"GAF-PAYLOAD-BYTE-LIMIT", "Payload byte limit is out of range", "/maximumBytes");
+		return false;
+	}
+	schema.maximumBytes = static_cast<std::uint32_t>(maximumBytes);
 	schema.allowAdditionalFields = BoolAt(root, "/allowAdditionalFields", false);
 	if (const VansSerializedValue* fields = At(root, "/fields");
 		fields && fields->kind == VansSerializedValue::Kind::Array)
@@ -995,8 +1004,17 @@ bool CompilePayload(
 			schema.fields.push_back(std::move(field));
 		}
 	}
+	if (HasErrors(diagnostics)) return false;
+	VansTimelinePayloadSchemaRegistry validator;
+	std::string error;
+	if (!validator.Register(schema, error))
+	{
+		AddDiagnostic(diagnostics, VansGameplayDiagnosticSeverity::Error,
+			"GAF-PAYLOAD-SCHEMA", error, "/fields");
+		return false;
+	}
 	output = std::move(schema);
-	return !HasErrors(diagnostics);
+	return true;
 }
 
 bool ReadGraphNodeKind(std::string_view value, VansActionGraphNodeKind& output)
@@ -1137,7 +1155,7 @@ bool VansRegisterCoreGameplayAssetCompilers(
 			{ return CompileActionSet(cooked, output); }, error) &&
 		registry.Register(VansAssetType::PayloadSchema, "Core.Asset.PayloadSchema",
 			[](const auto& cooked, auto& output, auto& diagnostics)
-			{ return CompilePayload(cooked, output, diagnostics); }, error) &&
+			{ return CompilePayload(cooked.runtimeDocument, output, diagnostics); }, error) &&
 		registry.Register(VansAssetType::ActionGraph, "Core.Asset.ActionGraph",
 			[](const auto& cooked, auto& output, auto& diagnostics)
 			{ return CompileGraph(cooked, output, diagnostics); }, error);
@@ -1151,10 +1169,10 @@ bool VansRegisterGameplayPrimitiveAssetCompilers(
 	if (!VansBuildBuiltInTargetingHandlerRegistry(*targetingHandlers, error)) return false;
 	return registry.Register(VansAssetType::GameplayEffect, "Gameplay.Asset.Effect",
 		[](const auto& cooked, auto& output, auto& diagnostics)
-		{ return CompileEffect(cooked, output, diagnostics); }, error) &&
+		{ return CompileEffect(cooked.runtimeDocument, output, diagnostics); }, error) &&
 		registry.Register(VansAssetType::GameplayCue, "Gameplay.Asset.Cue",
 			[](const auto& cooked, auto& output, auto& diagnostics)
-			{ return CompileCue(cooked, output, diagnostics); }, error) &&
+			{ return CompileCue(cooked.runtimeDocument, output, diagnostics); }, error) &&
 		registry.Register(VansAssetType::AttributeSet, "Gameplay.Asset.AttributeSet",
 			[](const auto& cooked, auto& output, auto& diagnostics)
 			{ return CompileAttributeSet(cooked, output, diagnostics); }, error) &&
@@ -1163,7 +1181,22 @@ bool VansRegisterGameplayPrimitiveAssetCompilers(
 			{ return CompileTargeting(cooked, *targetingHandlers, output, diagnostics); }, error) &&
 		registry.Register(VansAssetType::GameplayTagTree, "Gameplay.Asset.TagTree",
 			[](const auto& cooked, auto& output, auto& diagnostics)
-			{ return CompileTagTree(cooked, output, diagnostics); }, error);
+			{ return CompileTagTree(cooked.runtimeDocument, output, diagnostics); }, error);
+}
+
+void VansGameplayAssetCompiler::AppendAuthoringDiagnostics(
+	VansAssetType type, const VansSerializedValue& root, VansGameplayDiagnostics& diagnostics)
+{
+	if (HasErrors(diagnostics)) return;
+	VansCompiledGameplayAssetData unused;
+	switch (type)
+	{
+	case VansAssetType::GameplayCue: CompileCue(root, unused, diagnostics); break;
+	case VansAssetType::GameplayEffect: CompileEffect(root, unused, diagnostics); break;
+	case VansAssetType::GameplayTagTree: CompileTagTree(root, unused, diagnostics); break;
+	case VansAssetType::PayloadSchema: CompilePayload(root, unused, diagnostics); break;
+	default: break;
+	}
 }
 
 VansGameplayCompileResult VansGameplayAssetCompiler::Compile(

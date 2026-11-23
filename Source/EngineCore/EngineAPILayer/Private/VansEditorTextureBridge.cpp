@@ -1,9 +1,13 @@
 #include "VansEditorTextureBridge.h"
+#include "../../../EditorBackend/VansGUIBackEnd.h"
 #include "../../RenderCore/VansGraphicsDevice.h"
+#include "../../RenderCore/VulkanCore/VansVKImage.h"
+#include "../../RuntimeCore/VansThreadContract.h"
 
 #include "backends/imgui_impl_vulkan.h"
 
 #include <mutex>
+#include <algorithm>
 
 namespace
 {
@@ -13,10 +17,14 @@ namespace
 namespace Vans::Editor
 {
 	EditorAPI::EditorTextureHandle VansEditorTextureBridge::RegisterTexture(
-		void* sampler, void* imageView, int imageLayout, void* image)
+		VansGraphics::VansVKImage& image, void* sampler, void* imageView,
+		int imageLayout, std::uint32_t mipLevel)
 	{
-		if (!sampler || !imageView || !image || m_GUIBackEnd == nullptr)
+		if (!sampler || !imageView || !image.GetImage() || m_GUIBackEnd == nullptr ||
+			mipLevel >= image.GetImageCreateInfo().mipLevels || mipLevel >= 32)
 			return nullptr;
+		// 注册与原生资源保活统一在 RenderThread，避免与源分配退役并发。
+		VANS_ASSERT_RENDER_THREAD();
 		std::lock_guard<std::mutex> lock(g_EditorTextureRegistrationMutex);
 
 		VkDescriptorSet descriptor = ImGui_ImplVulkan_AddTexture(
@@ -28,23 +36,18 @@ namespace Vans::Editor
 			return nullptr;
 		EditorAPI::EditorTextureHandle texture =
 			reinterpret_cast<EditorAPI::EditorTextureHandle>(descriptor);
-		m_GUIBackEnd->RegisterTextureResource(texture, image, imageLayout);
+		const auto extent = image.GetImageDimension();
+		VansGraphics::VansGUITextureInput input;
+		input.image = reinterpret_cast<void*>(image.GetImage());
+		input.imageView = imageView;
+		input.sampler = sampler;
+		input.layout = imageLayout;
+		input.width = std::max(1u, extent.width >> mipLevel);
+		input.height = std::max(1u, extent.height >> mipLevel);
+		input.allocationRevision = image.GetAllocationRevision();
+		input.nativeLifetime = image.RetainNativeResources();
+		m_GUIBackEnd->RegisterTextureResource(texture, input);
 		return texture;
-	}
-
-	bool VansEditorTextureBridge::RegisterFrameTextureVariant(
-		EditorAPI::EditorTextureHandle primary,
-		EditorAPI::EditorTextureHandle alternate)
-	{
-		return m_GUIBackEnd != nullptr &&
-			m_GUIBackEnd->RegisterFrameTextureVariant(primary, alternate);
-	}
-
-	void VansEditorTextureBridge::UnregisterFrameTextureVariant(
-		EditorAPI::EditorTextureHandle primary)
-	{
-		if (m_GUIBackEnd != nullptr && primary != nullptr)
-			m_GUIBackEnd->UnregisterFrameTextureVariant(primary);
 	}
 
 	void VansEditorTextureBridge::RemoveTexture(EditorAPI::EditorTextureHandle texture)
@@ -52,7 +55,6 @@ namespace Vans::Editor
 		if (!texture)
 			return;
 		std::lock_guard<std::mutex> lock(g_EditorTextureRegistrationMutex);
-		UnregisterFrameTextureVariant(texture);
 		if (m_GUIBackEnd != nullptr)
 			m_GUIBackEnd->UnregisterTextureResource(texture);
 

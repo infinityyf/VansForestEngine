@@ -162,7 +162,7 @@ bool VansGraphics::VansRenderSystem::BeginFrame(VansCamera& camera)
         view.historyReset = view.historyReset | VansRenderViewHistoryReset::CameraCut;
 	VansRenderFrameTimingSnapshot timing;
 	timing.elapsedSeconds = VansTimer::GetFrameTime();
-	timing.deltaSeconds = VansTimer::GetLastFrameDelta();
+	timing.deltaSeconds = VansTimer::GetDeltaTime();
 	timing.renderDeltaSeconds = VansTimer::GetRealDeltaTime();
 	VansRenderFramePreparationContext preparationContext;
 	preparationContext.frameId = m_CurrentFrameId;
@@ -332,6 +332,41 @@ bool VansGraphics::VansRenderSystem::QueueFrameRetirement(std::function<void()> 
 		return false;
 	m_PendingFrameRetirements.emplace_back(std::move(destroy));
 	return true;
+}
+
+void VansGraphics::VansRenderSystem::RetireAfterFrame(std::function<void()> destroy)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if (!destroy || QueueFrameRetirement(destroy))
+        return;
+    if (WaitForIdle())
+    {
+        destroy();
+        return;
+    }
+
+    // A rejected wait cannot release the captured GPU owner on Main.
+    class RetirementTransaction final : public IVansRenderThreadTransaction
+    {
+    public:
+        explicit RetirementTransaction(std::function<void()> release) : m_Release(std::move(release)) {}
+        bool CanExecuteAfterFatal() const override { return true; }
+        bool Execute(VansGraphicsDevice& backend) override
+        {
+            if (!backend.WaitForIdle() && !backend.HasDeviceLost())
+                return false;
+            m_Release();
+            return true;
+        }
+
+    private:
+        std::function<void()> m_Release;
+    };
+
+    if (ExecuteRenderThreadTransaction(std::make_unique<RetirementTransaction>(destroy)))
+        return;
+    VANS_LOG_ERROR("[RenderSystem] Resource retirement could not establish a GPU completion boundary.");
+    std::terminate();
 }
 
 bool VansGraphics::VansRenderSystem::RequestSurfaceResize(
@@ -636,7 +671,24 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 				};
 				VANS_LOG_ERROR("[RenderSystem] Frame execution failed with an unknown exception.");
 			}
-			Vans::VansProfiler::Get().EndRenderFrame(item.profilerFrameIndex, frameSubmitted);
+            // 帧拥有型消费者自行管理后续提交与同步；核心不认识窗口、UI 或 WSI owner。
+            try
+            {
+                if (auto* overlay = item.frame->Overlay())
+                    overlaySucceeded = overlay->AfterSubmit(m_Backend, frameSubmitted) && overlaySucceeded;
+            }
+            catch (const std::exception& failure)
+            {
+                prepareResult = {VansRenderSubmissionPrepareStatus::FatalProtocolViolation, failure.what()};
+                overlaySucceeded = false;
+                VANS_LOG_ERROR("[RenderSystem] Frame consumer failed: " << failure.what());
+            }
+            catch (...)
+            {
+                prepareResult = {VansRenderSubmissionPrepareStatus::FatalProtocolViolation, "Frame consumer threw an unknown exception"};
+                overlaySucceeded = false;
+            }
+			Vans::VansProfiler::Get().EndRenderFrame(item.profilerFrameIndex, frameSubmitted && overlaySucceeded);
 
 			if (prepareResult && overlaySucceeded && m_Backend.CanRecordCurrentFrame() &&
 				!m_Backend.HasDeviceLost())
@@ -644,7 +696,8 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 				for (auto& destroy : item.retirements)
 					m_Backend.RetireAfterCurrentFrame(std::move(destroy));
 				item.retirements.clear();
-				outcome.status = VansRenderFrameStatus::PresentQueued;
+				outcome.status = m_Backend.HasWindowPresentation()
+					? VansRenderFrameStatus::PresentQueued : VansRenderFrameStatus::SubmittedWithoutPresent;
 			}
 			else if (prepareResult.status ==
 				VansRenderSubmissionPrepareStatus::FatalProtocolViolation)
@@ -681,7 +734,8 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 				outcome.error = "Render device was lost";
 				VANS_LOG_ERROR("[RenderSystem] Device lost; frame execution is terminal.");
 			}
-			if (outcome.status == VansRenderFrameStatus::PresentQueued)
+			if (outcome.status == VansRenderFrameStatus::PresentQueued ||
+				outcome.status == VansRenderFrameStatus::SubmittedWithoutPresent)
 				lastFrameFailure.clear();
 			else if (!outcome.error.empty() && outcome.error != lastFrameFailure)
 			{
@@ -752,10 +806,13 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 			{
 				succeeded = false;
 			}
+			PublishRenderExtentFromBackend();
 			CompleteControl(item.completion, succeeded);
 			break;
 		}
 		case RenderWorkType::Stop:
+			// 呈现记录由渲染线程写入，在后端退出前提交最后一批。
+			Vans::VansProfiler::Get().FlushPresentIntervals();
 			if (!item.retirements.empty() &&
 				(m_Backend.WaitForIdle() || m_Backend.HasDeviceLost()))
 				releaseRetirements();
@@ -772,7 +829,7 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 				"Unhandled exception escaped render-thread control execution");
 			running = false;
 		}
-		if (item.type != RenderWorkType::Stop)
+		if (item.type != RenderWorkType::Stop && item.type != RenderWorkType::Transaction)
 			PublishRenderExtentFromBackend();
 	}
 

@@ -22,7 +22,9 @@ VansTimelineTick ApplyRounding(long double value, VansTimelineRoundingMode round
 	}
 	const long double minimum = static_cast<long double>(std::numeric_limits<VansTimelineTick>::min());
 	const long double maximum = static_cast<long double>(std::numeric_limits<VansTimelineTick>::max());
-	return static_cast<VansTimelineTick>(std::clamp(rounded, minimum, maximum));
+	if (rounded <= minimum) return std::numeric_limits<VansTimelineTick>::min();
+	if (rounded >= maximum) return std::numeric_limits<VansTimelineTick>::max();
+	return static_cast<VansTimelineTick>(rounded);
 }
 }
 
@@ -158,6 +160,15 @@ std::string VansTimelineTime::FormatTimecode(
 	return stream.str();
 }
 
+long double VansTimelineSectionTimeMapper::SnapTickBoundary(long double value, long double calculationMagnitude)
+{
+	// 源时钟乘加及其逆投影共用数值边界，抵消小数倍速分组和相消的舍入噪声。
+	const auto nearest = std::round(value);
+	const auto tolerance = std::min(0.125L, 8 * std::numeric_limits<double>::epsilon() *
+		std::max(1.0L, std::abs(calculationMagnitude)));
+	return std::abs(value - nearest) <= tolerance ? (nearest == 0 ? 0.0L : nearest) : value;
+}
+
 VansTimelineSectionTimeMap VansTimelineSectionTimeMapper::Map(
 	VansTimelineTick timelineTick,
 	VansTimelineTick startTick,
@@ -167,11 +178,13 @@ VansTimelineSectionTimeMap VansTimelineSectionTimeMapper::Map(
 	double playRate,
 	bool reverse,
 	VansTimelineLoopMode loopMode,
-	std::int32_t loopCount)
+	std::int32_t loopCount,
+	double sourceOffsetTicks)
 {
 	VansTimelineSectionTimeMap result;
-	if (durationTicks <= 0 || playRate <= 0.0 || !std::isfinite(playRate) ||
-		timelineTick < startTick || timelineTick >= startTick + durationTicks)
+	if (startTick < 0 || durationTicks <= 0 || playRate <= 0.0 || !std::isfinite(playRate) ||
+		sourceInTick < 0 || sourceOffsetTicks < 0.0 || !std::isfinite(sourceOffsetTicks) ||
+		timelineTick < startTick || timelineTick - startTick >= durationTicks)
 	{
 		return result;
 	}
@@ -180,17 +193,20 @@ VansTimelineSectionTimeMap VansTimelineSectionTimeMapper::Map(
 		: durationTicks;
 	if (sourceDuration <= 0)
 		return result;
-	const long double scaled = static_cast<long double>(timelineTick - startTick) * playRate;
-	VansTimelineTick sourceOffset = ApplyRounding(scaled, VansTimelineRoundingMode::Floor);
+	long double scaled = static_cast<long double>(timelineTick - startTick) * playRate + sourceOffsetTicks;
+	scaled = SnapTickBoundary(scaled, scaled);
+	if (scaled >= static_cast<long double>(std::numeric_limits<VansTimelineTick>::max())) return result;
+	const VansTimelineTick sourceOffset = ApplyRounding(scaled, VansTimelineRoundingMode::Floor);
 	const std::int32_t availableLoops = loopMode == VansTimelineLoopMode::None ? 1 : std::max(1, loopCount);
-	result.loopIndex = static_cast<std::int32_t>(sourceOffset / sourceDuration);
-	if (result.loopIndex >= availableLoops)
-		return result;
+	const auto loopIndex = sourceOffset / sourceDuration;
+	if (loopIndex >= availableLoops) return result;
+	result.loopIndex = static_cast<std::int32_t>(loopIndex);
 	VansTimelineTick inLoop = sourceOffset % sourceDuration;
 	const bool pingPongReverse = loopMode == VansTimelineLoopMode::PingPong && (result.loopIndex % 2) != 0;
 	result.reversed = reverse != pingPongReverse;
 	if (result.reversed)
 		inLoop = std::max<VansTimelineTick>(0, sourceDuration - 1 - inLoop);
+	if (inLoop > std::numeric_limits<VansTimelineTick>::max() - sourceInTick) return {};
 	result.localTick = sourceInTick + inLoop;
 	result.active = true;
 	return result;

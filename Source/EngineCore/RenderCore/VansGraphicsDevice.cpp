@@ -6,5 +6,4 @@ float VansGraphics::VansGraphicsDevice::GetAspectRatio()
 }
 
 VansGraphics::VansGraphicsDevice* m_GraphicsDevice = nullptr;
-VansGraphics::VansGUIBackEnd* m_GUIBackEnd = nullptr;
 

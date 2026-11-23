@@ -2,8 +2,14 @@
 
 #include "../Util/VansLog.h"
 
+#include "GLFW/glfw3.h"
+
 namespace Vans
 {
+	namespace
+	{
+		VansRuntimeWindow* g_WindowOwner = nullptr;
+	}
 	VansRuntimeWindow::~VansRuntimeWindow()
 	{
 		Destroy();
@@ -15,13 +21,24 @@ namespace Vans
 		if (m_Window)
 			return true;
 
+		if (g_WindowOwner)
+		{
+			error = "A native window is already owned by this process";
+			return false;
+		}
+		if (width <= 0 || height <= 0)
+		{
+			error = "Native window dimensions must be positive";
+			return false;
+		}
 		glfwSetErrorCallback(ErrorCallback);
 		if (!glfwInit())
 		{
+			glfwSetErrorCallback(nullptr);
 			error = "glfwInit failed";
 			return false;
 		}
-		m_InitializedGLFW = true;
+		g_WindowOwner = this;
 
 		glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
 		m_Window = glfwCreateWindow(width, height, title ? title : "ForestGame", nullptr, nullptr);
@@ -34,6 +51,7 @@ namespace Vans
 
 		glfwSetWindowUserPointer(m_Window, this);
 		glfwSetFramebufferSizeCallback(m_Window, FramebufferResizeCallback);
+		glfwSetWindowIconifyCallback(m_Window, WindowIconifyCallback);
 		return true;
 	}
 
@@ -44,10 +62,12 @@ namespace Vans
 			glfwDestroyWindow(m_Window);
 			m_Window = nullptr;
 		}
-		if (m_InitializedGLFW)
+		m_ResizeRequested = false;
+		if (g_WindowOwner == this)
 		{
 			glfwTerminate();
-			m_InitializedGLFW = false;
+			glfwSetErrorCallback(nullptr);
+			g_WindowOwner = nullptr;
 		}
 	}
 
@@ -55,6 +75,12 @@ namespace Vans
 	{
 		if (m_Window)
 			glfwPollEvents();
+	}
+
+	void VansRuntimeWindow::WaitEventsTimeout(double seconds)
+	{
+		if (m_Window)
+			glfwWaitEventsTimeout(seconds);
 	}
 
 	bool VansRuntimeWindow::ShouldClose() const
@@ -68,11 +94,12 @@ namespace Vans
 			glfwSetWindowShouldClose(m_Window, true);
 	}
 
-	bool VansRuntimeWindow::ConsumeFramebufferResize()
+	VansRuntimeWindow::FramebufferSize VansRuntimeWindow::GetFramebufferSize() const
 	{
-		const bool value = m_ResizeRequested;
-		m_ResizeRequested = false;
-		return value;
+		FramebufferSize size;
+		if (m_Window && !glfwGetWindowAttrib(m_Window, GLFW_ICONIFIED))
+			glfwGetFramebufferSize(m_Window, &size.width, &size.height);
+		return size;
 	}
 
 	void VansRuntimeWindow::ErrorCallback(int error, const char* description)
@@ -83,6 +110,12 @@ namespace Vans
 	void VansRuntimeWindow::FramebufferResizeCallback(GLFWwindow* window, int, int)
 	{
 		if (auto* runtimeWindow = static_cast<VansRuntimeWindow*>(glfwGetWindowUserPointer(window)))
-			runtimeWindow->m_ResizeRequested = true;
+			runtimeWindow->RequestFramebufferResize();
+	}
+
+	void VansRuntimeWindow::WindowIconifyCallback(GLFWwindow* window, int)
+	{
+		if (auto* runtimeWindow = static_cast<VansRuntimeWindow*>(glfwGetWindowUserPointer(window)))
+			runtimeWindow->RequestFramebufferResize();
 	}
 }

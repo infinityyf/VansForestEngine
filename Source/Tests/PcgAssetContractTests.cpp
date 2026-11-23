@@ -662,7 +662,14 @@ bool TestRecipeAndExecution()
 	plant.category = VansPlantCategory::Grass;
 	plant.grass.boneCount = 3;
 	plant.grass.bladeHeight = 1;
-    for (auto& variant : plant.variants) {variant.footprintRadius=0;variant.billboard.reset();}
+	for (auto& variant : plant.variants)
+	{
+		variant.footprintRadius = 0;
+		variant.lodSettings = DefaultPlantModelLodSettings(plant.category);
+		const auto referenceLevel = variant.lod.levels.front();
+		variant.lod.levels.resize(variant.lodSettings.ratios.size(), referenceLevel);
+		variant.billboard.reset();
+	}
 	const auto plantGuid = Guid("recipe-plant");
 	if (!Check(repository.Publish<VansPlantTypeAsset>(plantGuid, VansAssetType::PlantType, generation++,
 		std::make_shared<const VansPlantTypeAsset>(plant), plant.Dependencies(), error).IsValid(), error)) return false;
@@ -772,21 +779,30 @@ bool TestRecipeAndExecution()
 	shared.regions[0].layers[1].densityMask = shared.regions[0].layers[0].densityMask;
 	if (!Check(!ValidatePcgRecipe(shared, false).empty(), "Different layers shared a writable Mask reference")) return false;
 
-	// 固定草保留原有语义；本次 Mask 过滤仅针对固定树木。
+	// A fixed grass layer keeps its authored transforms and clips roots to its mask bounds.
 	recipe.regions[0].layers.resize(1);
 	auto& fixed = recipe.regions[0].layers[0];
 	fixed.source = VansPcgSourceMode::Fixed;
 	fixed.targetCount = 0;
-	fixed.fixedInstances = { { "author-tree-01", "tree-a", { 19, 3, -5 }, { 0, 0, 0, 1 }, { 2, 3, 4 } } };
+	fixed.fixedInstances = {
+		{ "author-grass-01", "tree-a", { 4, 3, -2 }, { 0, 0, 0, 1 }, { 2, 3, 4 } },
+		{ "outside-mask", "tree-b", { 19, 3, -5 } }
+	};
 	recipe.regions[0].surface.kind = VansPcgSurfaceKind::Unassigned;
+	const auto fixedOnBlack = VansPcgExecutor::Generate(recipe, repository, {});
+	if (!Check(fixedOnBlack && fixedOnBlack.layers.size() == 1 && fixedOnBlack.layers.front().points.empty(),
+		"Fixed grass survived a fully erased density mask")) return false;
+	std::fill(maskA.mask.pixels.begin(), maskA.mask.pixels.end(), 65535);
+	if (!publishMask(maskA)) return false;
 	const auto fixedResult = VansPcgExecutor::Generate(recipe, repository, {});
 	if (!Check(fixedResult && fixedResult.layers[0].points.size() == 1 && fixedResult.layers[0].points[0].position == fixed.fixedInstances[0].position &&
 		fixedResult.layers[0].points[0].scale == fixed.fixedInstances[0].scale,
 		"Fixed source silently switched to procedural generation or changed authored transforms")) return false;
 	const auto fixedId = VansPcgPointGenerator::PointIdText(fixedResult.layers[0].points[0].id);
-	fixed.overrides = { { fixedId, VansPcgOverrideKind::Transform, { 8, 9, 10 } }, { "ffffffffffffffff", VansPcgOverrideKind::Remove } };
+	fixed.overrides = { { fixedId, VansPcgOverrideKind::Transform, { 6, 9, 2 } }, { "ffffffffffffffff", VansPcgOverrideKind::Remove } };
 	const auto edited = VansPcgExecutor::Generate(recipe, repository, {});
-	if (!Check(edited && edited.layers[0].points[0].position == std::array<float, 3>{ 8, 9, 10 } &&
+	if (!Check(edited && edited.layers[0].points.size() == 1 &&
+		edited.layers[0].points[0].position == std::array<float, 3>{ 6, 9, 2 } &&
 		edited.layers[0].orphanOverrides.size() == 1, "Transform overrides or orphan diagnostics failed")) return false;
 	fixed.overrides[0].kind = VansPcgOverrideKind::Remove;
 	const auto removed = VansPcgExecutor::Generate(recipe, repository, {});

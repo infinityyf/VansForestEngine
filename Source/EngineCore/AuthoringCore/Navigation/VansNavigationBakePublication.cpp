@@ -43,8 +43,10 @@ struct VansNavigationBakePublication::State
     ~State()
     {
         if(committed) return;
-        transaction.Cleanup();
-        if(registrationAttempted)
+        std::string rollbackError;
+        const bool restored = transaction.Rollback(rollbackError);
+        if (!restored) VANS_LOG_ERROR("[NavigationBake] " << rollbackError);
+        if(restored && registrationAttempted)
         {
             if(previous)
             {

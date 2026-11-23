@@ -1,6 +1,8 @@
 #pragma once
 
 #include "VansBaseWindowComponent.h"
+#include <imgui.h>
+#include <string>
 
 namespace VansGraphics
 {
@@ -18,5 +20,8 @@ namespace VansGraphics
 
 	private:
 		VansEditorDebugViewState& m_DebugViewState;
+		ImGuiTextFilter m_Filter;
+		ImGuiID m_InspectedRig = 0;
+		std::string m_InspectedBone;
 	};
 }

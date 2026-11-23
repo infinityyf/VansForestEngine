@@ -6,6 +6,8 @@ set(_spline_inputs
     Source/EngineCore/PcgCore/VansPcgSplineEvaluator.cpp
     Source/EngineCore/PcgCore/VansPcgSplineField.h
     Source/EngineCore/PcgCore/VansPcgSplineField.cpp
+    Source/EngineCore/PcgCore/VansPcgRoadJunction.cpp
+    Source/EngineCore/PcgCore/VansPcgRoadJunction.h
     Source/EngineCore/PcgCore/Storage/VansPcgSplineFieldStorage.cpp
     Source/EngineCore/RenderCore/PcgCore/VansPcgSplineFieldResources.cpp
     EngineAssets/Shaders/Common/PcgSplineFields.glsl

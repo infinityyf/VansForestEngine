@@ -12,6 +12,7 @@
 #include "../RuntimeUI/Public/VansUISystem.h"
 #include "../RuntimeUI/Public/VansUIViewModel.h"
 #include "../Util/VansLog.h"
+#include "../Util/VansProfiler.h"
 
 #include <memory>
 #include <new>
@@ -838,8 +839,15 @@ namespace VansRuntime
 		int ScreenClose(lua_State* L)
 		{
 			auto* screen = CheckScreen(L, 1);
-			ReleaseScreenLuaSubscriptions(L, screen->screenId);
-			VansUISystem::Get().CloseScreen(screen->screenId);
+			VANS_PROFILE_SCOPE("UI::ScreenClose", Vans::ProfileCategory::Script);
+			{
+				VANS_PROFILE_SCOPE("UI::ScreenClose.ReleaseSubscriptions", Vans::ProfileCategory::Script);
+				ReleaseScreenLuaSubscriptions(L, screen->screenId);
+			}
+			{
+				VANS_PROFILE_SCOPE("UI::ScreenClose.CloseScreen", Vans::ProfileCategory::Script);
+				VansUISystem::Get().CloseScreen(screen->screenId);
+			}
 			screen->screenId = kInvalidUIHandle;
 			return 0;
 		}

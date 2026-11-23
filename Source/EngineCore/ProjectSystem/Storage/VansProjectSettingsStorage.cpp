@@ -11,10 +11,11 @@ bool VansProjectSettingsStorage::LoadRenderSettings(
 	const std::string& filePath,
 	VansProjectRenderSettingsData& settings,
 	std::vector<std::string>& warnings,
-	std::string& error)
+	std::string& error,
+	VansFileReadSnapshot* snapshot)
 {
 	nlohmann::json root;
-	if (!VansJsonFileStorage::Read(filePath, root, error))
+	if (!VansJsonFileStorage::Read(filePath, root, error, snapshot))
 		return false;
 	return VansProjectSettingsJsonCodec::DecodeRenderSettings(root, settings, warnings, error);
 }
@@ -31,10 +32,11 @@ bool VansProjectSettingsStorage::SaveRenderSettings(
 bool VansProjectSettingsStorage::LoadPhysicsSettings(
 	const std::string& filePath,
 	VansProjectPhysicsSettingsData& settings,
-	std::string& error)
+	std::string& error,
+	VansFileReadSnapshot* snapshot)
 {
 	nlohmann::json root;
-	if (!VansJsonFileStorage::Read(filePath, root, error))
+	if (!VansJsonFileStorage::Read(filePath, root, error, snapshot))
 		return false;
 	return VansProjectSettingsJsonCodec::DecodePhysicsSettings(root, settings, error);
 }

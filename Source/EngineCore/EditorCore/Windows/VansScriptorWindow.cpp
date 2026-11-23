@@ -5,57 +5,81 @@
 #include "../VansEditorWindow.h"
 #include "../../EngineAPILayer/Public/IProjectEditorAPI.h"
 #include "../../AssetCore/Storage/VansFileStorage.h"
-#include "../../Util/VansInputManager.h"
+#include "../../IOCore/VansReadFile.h"
 #include "VansConsole.h"
 #include "imgui.h"
 
+#include "misc/cpp/imgui_stdlib.h"
+
 #include <algorithm>
-
-std::filesystem::path VansGraphics::VansScriptorWindow::m_SelectedScript = "";
-
-VansGraphics::VansScriptorWindow::VansScriptorWindow()
-{
-    RefreshFileList();
-}
+#include <cctype>
+#include <unordered_set>
 
 void VansGraphics::VansScriptorWindow::RefreshFileList()
 {
+    namespace fs = std::filesystem;
     m_LuaFiles.clear();
-
-    if (m_ProjectRootPath.empty())
-        return;
-
-    // ?Scripts/ 
-    std::string scriptsDir = m_ProjectRootPath + "Scripts";
-
-    if (!std::filesystem::exists(scriptsDir))
-        return;
-
-    for (auto& entry : std::filesystem::recursive_directory_iterator(scriptsDir))
-    {
-        if (entry.is_regular_file() && entry.path().extension() == ".lua")
-        {
-            m_LuaFiles.push_back(std::filesystem::canonical(entry.path()));
-        }
-    }
-
-    // Sort alphabetically by filename
-    std::sort(m_LuaFiles.begin(), m_LuaFiles.end(),
-        [](const std::filesystem::path& a, const std::filesystem::path& b) {
-            return a.filename().string() < b.filename().string();
-        });
-
     m_NeedsRefresh = false;
+    Vans::VansDirectoryMount project;
+    if (m_ProjectRootPath.empty() || Vans::VansMountDirectory(fs::u8path(m_ProjectRootPath), project))
+        return;
+
+    const auto projectRoot = project.Root();
+    std::unordered_set<fs::path> seen;
+    for (const auto& root : m_ScriptRoots)
+    {
+        fs::path directory;
+        if (project.ResolvePath(fs::u8path(root), directory))
+            continue;
+        std::vector<fs::path> files;
+        std::error_code error;
+        for (fs::recursive_directory_iterator it(directory, fs::directory_options::skip_permission_denied, error), end;
+            !error && it != end; it.increment(error))
+        {
+            std::error_code entryError;
+            if (!it->is_regular_file(entryError))
+                continue;
+            const auto& source = it->path();
+            auto extension = source.extension().u8string();
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+            fs::path path;
+            if (extension == ".lua" && !project.ResolvePath(source.lexically_relative(projectRoot), path) &&
+                seen.insert(path).second)
+                files.push_back(std::move(path));
+        }
+        std::sort(files.begin(), files.end());
+        m_LuaFiles.insert(m_LuaFiles.end(), files.begin(), files.end());
+    }
+    if (!m_Dirty && !seen.count(m_LoadedPath))
+    {
+        m_LoadedPath.clear();
+        m_EditBuffer.clear();
+    }
 }
 
 void VansGraphics::VansScriptorWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 {
-	Vans::EditorAPI::IProjectEditorAPI& projectAPI = editorAPI;
-	Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI = editorAPI;
+    if (!VansEditorWindow::IsWindowOpen(VansEditorWindowId::Scriptor))
+        return;
+
+    Vans::EditorAPI::IProjectEditorAPI& projectAPI = editorAPI;
+    Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI = editorAPI;
     const std::string projectRootPath = projectAPI.GetProjectRootPath();
     if (m_ProjectRootPath != projectRootPath)
     {
         m_ProjectRootPath = projectRootPath;
+        m_LoadedPath.clear();
+        m_EditBuffer.clear();
+        m_Dirty = false;
+        m_PendingScript.clear();
+        m_StatusMessage.clear();
+        m_NeedsRefresh = true;
+    }
+    const auto& scriptRoots = projectAPI.GetProjectScriptSearchPaths();
+    if (m_ScriptRoots != scriptRoots)
+    {
+        m_ScriptRoots = scriptRoots;
         m_NeedsRefresh = true;
     }
 
@@ -63,212 +87,179 @@ void VansGraphics::VansScriptorWindow::ShowWindow(Vans::EditorAPI::IEngineEditor
 }
 
 void VansGraphics::VansScriptorWindow::DrawScriptorContents(
-	Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI)
+    Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI)
 {
-    if (!VansEditorWindow::IsWindowOpen(VansEditorWindowId::Scriptor))
-        return;
-
-    if (!ImGui::Begin("Scripts"))
+    using namespace VansEditorWidgets;
+    PrepareDocumentWindow();
+    if (!ImGui::Begin("Scripts", VansEditorWindow::WindowOpenState(VansEditorWindowId::Scriptor)))
     {
         ImGui::End();
         return;
     }
 
-    // Toolbar
-    if (ImGui::Button("Refresh"))
-        m_NeedsRefresh = true;
-
+    if (IconButton("Refresh", u8"刷新脚本列表", VansEditorIcon::Refresh)) m_NeedsRefresh = true;
     ImGui::SameLine();
-    if (ImGui::Button("Reload Lua"))
+    if (IconButton("Reload Lua", u8"重载运行时 Lua 脚本", VansEditorIcon::Script))
     {
         scriptLifecycleAPI.ReloadRuntimeScripts();
         m_NeedsRefresh = true;
     }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Force-reload all tracked Lua scripts");
-
-    //  Font scale controls 
-    ImGui::SameLine();
-    ImGui::Text("|");
-    ImGui::SameLine();
-    if (ImGui::Button(" - "))
+    SameLineIfFits(ImGui::GetFontSize() * 12.0f);
+    ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(u8"代码字号"); ImGui::SameLine();
+    const float buttonSide = ImGui::GetFrameHeight();
+    if (ToolbarButton(" - ", ImVec2(buttonSide, buttonSide)))
         m_EditorFontScale = std::max(FONT_SCALE_MIN, m_EditorFontScale - FONT_SCALE_STEP);
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(80.0f);
-    ImGui::SliderFloat("##fontscale", &m_EditorFontScale, FONT_SCALE_MIN, FONT_SCALE_MAX, "%.0f%%");
-    // Display as percentage: remap the raw 0.5?.0 value to 50?00 for display
-    // SliderFloat already shows the raw value; override with a centered label
-    m_EditorFontScale = std::clamp(m_EditorFontScale, FONT_SCALE_MIN, FONT_SCALE_MAX);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6.0f);
+    float percent = m_EditorFontScale * 100.0f;
+    if (ImGui::SliderFloat("##fontscale", &percent, FONT_SCALE_MIN * 100.0f, FONT_SCALE_MAX * 100.0f, "%.0f%%"))
+        m_EditorFontScale = std::clamp(percent / 100.0f, FONT_SCALE_MIN, FONT_SCALE_MAX);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(u8"代码字号；Ctrl+滚轮也可调整。");
     ImGui::SameLine();
-    if (ImGui::Button(" + "))
+    if (ToolbarButton(" + ", ImVec2(buttonSide, buttonSide)))
         m_EditorFontScale = std::min(FONT_SCALE_MAX, m_EditorFontScale + FONT_SCALE_STEP);
-    ImGui::SameLine();
-    ImGui::Text("%.0f%%", m_EditorFontScale * 100.0f);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Editor text scale (Ctrl+Scroll to adjust)");
 
-    if (m_NeedsRefresh)
-        RefreshFileList();
-
-    VansGraphics::VansEditorWidgets::TaskSpacing();
-
-    // ---- Left: file list  ---- Right: preview ----
-    const float listWidth = std::min(220.0f * VansEditorTheme::ContentScale(),
-        ImGui::GetContentRegionAvail().x * 0.35f);
-
-    // File list panel
-    ImGui::BeginChild("ScriptList", ImVec2(listWidth, 0), false);
+    if (m_NeedsRefresh) RefreshFileList();
+    TaskSpacing();
+    const auto available = ImGui::GetContentRegionAvail();
+    const float scale = VansEditorTheme::ContentScale();
+    const bool stacked = available.x < 420.0f * scale;
+    const float listWidth = std::min(220.0f * scale, available.x * 0.35f);
+    const float listHeight = stacked ? std::min(160.0f * scale, std::max(72.0f * scale, available.y * .25f)) : 0.0f;
+    bool requestSwitch = false;
+    ImGui::BeginChild("ScriptList", ImVec2(stacked ? 0.0f : listWidth, listHeight), true);
+    PanelHeader(u8"脚本文件 / Lua", VansEditorIcon::Script);
+    ImGui::TextDisabled(u8"%zu 个文件", m_LuaFiles.size());
+    if (m_LuaFiles.empty()) ImGui::TextWrapped(m_ProjectRootPath.empty() ? u8"尚未打开项目。" : u8"配置的脚本目录中没有 Lua 文件。");
     for (size_t i = 0; i < m_LuaFiles.size(); ++i)
     {
         const auto& path = m_LuaFiles[i];
-        std::string label = path.filename().string();
-
-        // Mark dirty files with an asterisk
-        if (m_Dirty && m_LoadedPath == path)
-            label += " *";
-
-        bool isSelected = (m_SelectedScript == path);
-        if (ImGui::Selectable(label.c_str(), isSelected))
+        const bool selected = m_LoadedPath == path;
+        std::string id = path.filename().u8string();
+        std::string caption = path.lexically_relative(std::filesystem::u8path(m_ProjectRootPath)).generic_u8string();
+        if (m_Dirty && selected) { id += " *"; caption += " *"; }
+        ImGui::PushID(static_cast<int>(i));
+        if (IconSelectable(id.c_str(), caption.c_str(), VansEditorIcon::Script, selected) && !selected)
         {
-            if (m_SelectedScript != path)
-            {
-                m_SelectedScript = path;
-                LoadSelectedFile();
-            }
+            if (m_Dirty) { m_PendingScript = path; requestSwitch = true; }
+            else LoadFile(path);
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path.u8string().c_str());
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    if (!stacked) ImGui::SameLine();
 
-        // Tooltip with full path
-        if (ImGui::IsItemHovered())
+    ImGui::BeginChild("ScriptEditor", ImVec2(0, 0), true);
+    std::string header = m_LoadedPath.empty() ? u8"代码 / Lua" : m_LoadedPath.filename().u8string();
+    if (m_Dirty) header += " *";
+    PanelHeader(header.c_str(), VansEditorIcon::Script);
+    if (!m_LoadedPath.empty())
+    {
+        const auto relative = m_LoadedPath.lexically_relative(std::filesystem::u8path(m_ProjectRootPath)).generic_u8string();
+        ImGui::TextWrapped("%s", relative.c_str());
+        if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S) && m_Dirty) SaveCurrentFile(scriptLifecycleAPI);
+
+        const auto& io = ImGui::GetIO();
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && io.KeyCtrl && io.MouseWheel != 0.0f)
+            m_EditorFontScale = std::clamp(m_EditorFontScale + io.MouseWheel * FONT_SCALE_STEP, FONT_SCALE_MIN, FONT_SCALE_MAX);
+        const float statusHeight = m_StatusMessage.empty() ? 0.0f :
+            ImGui::CalcTextSize(m_StatusMessage.c_str(), nullptr, false, ImGui::GetContentRegionAvail().x).y + ImGui::GetStyle().ItemSpacing.y;
+        ImVec2 editorSize = ImGui::GetContentRegionAvail();
+        editorSize.y = std::max(ImGui::GetFrameHeight() * 2.0f,
+            editorSize.y - ImGui::GetFrameHeightWithSpacing() - statusHeight - ImGui::GetStyle().ItemSpacing.y);
+        // 只缩放代码字体；标题、按钮及状态行继续使用统一的 UI 尺度。
+        ImGui::PushFont(VansEditorTheme::Font(VansEditorFont::Monospace));
+        ImGui::SetWindowFontScale(m_EditorFontScale);
+        if (ImGui::InputTextMultiline("##source", &m_EditBuffer, editorSize, ImGuiInputTextFlags_AllowTabInput))
         {
-            ImGui::SetTooltip("%s", path.string().c_str());
+            m_Dirty = true;
+            m_StatusMessage.clear();
         }
+        ImGui::SetWindowFontScale(1.0f);
+        ImGui::PopFont();
+        ImGui::BeginDisabled(!m_Dirty);
+        if (HistoryButton("Save", u8"保存")) SaveCurrentFile(scriptLifecycleAPI);
+        ImGui::SameLine();
+        if (HistoryButton("Revert", u8"还原")) LoadFile(m_LoadedPath);
+        ImGui::EndDisabled();
+        SameLineIfFits(ImGui::CalcTextSize(u8"有未保存修改").x);
+        ImGui::TextColored(VansEditorTheme::Color(m_Dirty ? VansEditorColor::Warning : VansEditorColor::Secondary),
+            "%s", m_Dirty ? u8"有未保存修改" : u8"已保存");
+    }
+    else ImGui::TextWrapped(u8"选择脚本后在这里编辑。运行时 Lua 诊断可在控制台的 Script 分类查看。");
+    if (!m_StatusMessage.empty())
+    {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(VansEditorTheme::Color(m_StatusIsError ? VansEditorColor::Error : VansEditorColor::Secondary),
+            "%s", m_StatusMessage.c_str());
+        ImGui::PopTextWrapPos();
     }
     ImGui::EndChild();
 
-    ImGui::SameLine();
-
-    // Editor panel ?editable text view of the selected file
-    ImGui::PushFont(VansEditorTheme::Font(VansEditorFont::Monospace));
-    ImGui::BeginChild("ScriptEditor", ImVec2(0, 0), false);
-
-    // Ctrl+Scroll wheel to adjust font scale while hovering the editor
-    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows))
+    if (requestSwitch) ImGui::OpenPopup(u8"保存脚本修改###Unsaved Script");
+    PrepareCompactPopup(true);
+    if (ImGui::BeginPopupModal(u8"保存脚本修改###Unsaved Script", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     {
-        auto& input = Vans::VansInputManager::Get();
-        if (input.IsKeyDown(GLFW_KEY_LEFT_CONTROL) || input.IsKeyDown(GLFW_KEY_RIGHT_CONTROL))
+        PanelHeader(u8"保存脚本修改", VansEditorIcon::Save);
+        ImGui::TextWrapped(u8"%s 有未保存的修改。", m_LoadedPath.filename().u8string().c_str());
+        if (HistoryButton("Save and Open", u8"保存并打开"))
         {
-            double scrollX, scrollY;
-            input.GetScrollDelta(scrollX, scrollY);
-            if (scrollY != 0.0)
-            {
-                m_EditorFontScale += static_cast<float>(scrollY) * FONT_SCALE_STEP;
-                m_EditorFontScale = std::clamp(m_EditorFontScale, FONT_SCALE_MIN, FONT_SCALE_MAX);
-            }
+            if (SaveCurrentFile(scriptLifecycleAPI))
+            { LoadFile(m_PendingScript); m_PendingScript.clear(); ImGui::CloseCurrentPopup(); }
         }
+        SameLineIfFits(ImGui::CalcTextSize(u8"不保存").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+        if (HistoryButton("Discard and Open", u8"不保存"))
+        { LoadFile(m_PendingScript); m_PendingScript.clear(); ImGui::CloseCurrentPopup(); }
+        SameLineIfFits(ImGui::CalcTextSize(u8"取消").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+        if (HistoryButton("Cancel", u8"取消")) { m_PendingScript.clear(); ImGui::CloseCurrentPopup(); }
+        if (m_StatusIsError && !m_StatusMessage.empty()) ImGui::TextWrapped("%s", m_StatusMessage.c_str());
+        ImGui::EndPopup();
     }
-
-    ImGui::SetWindowFontScale(m_EditorFontScale);
-
-    if (!m_SelectedScript.empty() && std::filesystem::exists(m_SelectedScript))
-    {
-        // Load the file into the buffer if we haven't yet
-        if (m_LoadedPath != m_SelectedScript)
-            LoadSelectedFile();
-
-        // Filename header (show * if dirty)
-        std::string header = m_SelectedScript.filename().string();
-        if (m_Dirty) header += " *";
-        ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Info), "%s", header.c_str());
-
-        // Ctrl+S shortcut
-        if (m_Dirty && ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S))
-            SaveCurrentFile(scriptLifecycleAPI);
-
-        VansGraphics::VansEditorWidgets::TaskSpacing();
-
-        // Reserve space at the bottom for the Save/Revert bar
-        float bottomBarHeight = ImGui::GetFrameHeightWithSpacing() + 4.0f;
-        ImVec2 avail = ImGui::GetContentRegionAvail();
-        avail.y -= bottomBarHeight;
-
-        // Editable text area
-        ImGui::InputTextMultiline("##source", &m_EditBuffer[0], EDIT_BUF_SIZE,
-            avail, ImGuiInputTextFlags_AllowTabInput | ImGuiInputTextFlags_CallbackEdit,
-            [](ImGuiInputTextCallbackData* data) -> int {
-                auto* self = static_cast<VansScriptorWindow*>(data->UserData);
-                self->m_Dirty = true;
-                return 0;
-            }, this);
-
-        // Bottom bar: Save / Revert
-        ImGui::Spacing();
-        if (m_Dirty)
-        {
-            if (ImGui::Button("Save"))
-                SaveCurrentFile(scriptLifecycleAPI);
-            ImGui::SameLine();
-            if (ImGui::Button("Revert"))
-                LoadSelectedFile();
-        }
-        else
-        {
-            ImGui::TextDisabled("No unsaved changes");
-        }
-    }
-    else
-    {
-        ImGui::TextDisabled("Select a script to edit.");
-    }
-
-    // Reset font scale before ending the child so it doesn't leak
-    ImGui::SetWindowFontScale(1.0f);
-    ImGui::EndChild();
-    ImGui::PopFont();
-
     ImGui::End();
 }
 
-void VansGraphics::VansScriptorWindow::LoadSelectedFile()
+bool VansGraphics::VansScriptorWindow::LoadFile(const std::filesystem::path& path)
 {
-    m_EditBuffer.clear();
+    std::string contents, error;
+    const bool read = Vans::VansFileStorage::ReadAllBytes(path, contents, error);
+    if (!read || contents.find('\0') != std::string::npos)
+    {
+        m_StatusMessage = u8"读取失败：" + (read ? std::string(u8"脚本包含 NUL 字节，不能作为文本编辑。") : error);
+        m_StatusIsError = true;
+        VansConsole::Get().OnLog(VansLogChannel::Script, VansLogLevel::Error,
+            "[Script] Failed to load " + path.u8string() + " (" + m_StatusMessage + ")");
+        return false;
+    }
+    m_LoadedPath = path;
+    m_EditBuffer = std::move(contents);
     m_Dirty = false;
-    m_LoadedPath = m_SelectedScript;
-
-    std::string contents;
-    std::string error;
-    if (Vans::VansFileStorage::ReadAllBytes(m_SelectedScript, contents, error))
-    {
-        m_EditBuffer = std::move(contents);
-    }
-    else
-    {
-        VansConsole::Get().LogScript("[Script] Failed to load " + m_SelectedScript.string() + " (" + error + ")");
-    }
-
-    // Resize to fit EDIT_BUF_SIZE so ImGui has room for edits
-    m_EditBuffer.resize(EDIT_BUF_SIZE, '\0');
+    m_StatusMessage.clear();
+    m_StatusIsError = false;
+    return true;
 }
 
-void VansGraphics::VansScriptorWindow::SaveCurrentFile(
-	Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI)
+bool VansGraphics::VansScriptorWindow::SavePendingChanges(Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI)
 {
-    if (m_LoadedPath.empty()) return;
+    return !m_Dirty || SaveCurrentFile(scriptLifecycleAPI);
+}
 
-    // Find the actual string length (buffer is zero-padded)
-    size_t len = strlen(m_EditBuffer.c_str());
-
+bool VansGraphics::VansScriptorWindow::SaveCurrentFile(Vans::EditorAPI::IScriptLifecycleEditorAPI& scriptLifecycleAPI)
+{
+    if (m_LoadedPath.empty()) return false;
     std::string error;
-    const std::string contents(m_EditBuffer.c_str(), len);
-    if (Vans::VansFileStorage::WriteAtomicBytes(m_LoadedPath, contents, error))
+    if (!Vans::VansFileStorage::WriteAtomicBytes(m_LoadedPath, m_EditBuffer, error))
     {
-        m_Dirty = false;
-        VansConsole::Get().LogScript("[Script] Saved " + m_LoadedPath.filename().string());
-
-        // Auto-reload the saved script in the Lua runtime
-        scriptLifecycleAPI.ReloadRuntimeScripts();
+        m_StatusMessage = u8"保存失败：" + error;
+        m_StatusIsError = true;
+        VansConsole::Get().OnLog(VansLogChannel::Script, VansLogLevel::Error,
+            "[Script] Failed to save " + m_LoadedPath.u8string() + " (" + error + ")");
+        return false;
     }
-    else
-    {
-        VansConsole::Get().LogScript("[Script] Failed to save " + m_LoadedPath.string() + " (" + error + ")");
-    }
+    m_Dirty = false;
+    m_StatusMessage = u8"文件已保存；已请求重载 Lua。";
+    m_StatusIsError = false;
+    VansConsole::Get().LogScript("[Script] Saved " + m_LoadedPath.filename().u8string());
+    scriptLifecycleAPI.ReloadRuntimeScripts();
+    return true;
 }

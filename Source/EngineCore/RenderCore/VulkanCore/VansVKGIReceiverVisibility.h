@@ -1,6 +1,7 @@
 #pragma once
 #include "VansVKBuffer.h"
 #include "../GICore/VansGIReceiverVisibility.h"
+#include <array>
 #include <vector>
 #include <memory>
 
@@ -19,7 +20,9 @@ struct VansVKGIReceiverVisibility
 
     VansGIReceiverVisibility state;
     // 每个 4x4 锚点的当前帧偏移占 32 字节，不进入遮挡历史。
-    VansVKBuffer bias, current, history, work, anchors;
+    VansVKBuffer bias, work, anchors;
+    const VansVKBuffer& WriteBuffer() const { return m_Visibility[state.WriteIndex()]; }
+    const VansVKBuffer& PublishedBuffer() const { return m_Visibility[state.WriteIndex() ^ 1u]; }
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets;
     VansComputeShader* prepareShader = nullptr;
@@ -32,12 +35,13 @@ struct VansVKGIReceiverVisibility
     void ForEachMutableBuffer(Visitor&& visit) const
     {
         visit("GIReceiverVisibilityBias", bias.GetNativeBuffer());
-        visit("GIReceiverVisibilityCurrent", current.GetNativeBuffer());
-        visit("GIReceiverVisibilityHistory", history.GetNativeBuffer());
+        visit("GIReceiverVisibilityCurrent", WriteBuffer().GetNativeBuffer());
+        visit("GIReceiverVisibilityHistory", PublishedBuffer().GetNativeBuffer());
         visit("GIReceiverVisibilityWork", work.GetNativeBuffer());
         visit("GIReceiverVisibilityAnchors", anchors.GetNativeBuffer());
     }
 private:
+    std::array<VansVKBuffer, 2> m_Visibility;
     void RefreshMemory() const;
     std::shared_ptr<VansGIMemoryPublication> m_MemoryPublication;
 };

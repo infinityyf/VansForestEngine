@@ -119,6 +119,11 @@ void CheckPrefabPropertyEditScope()
     std::string error;
     auto document = VansSceneDocument::CreateInMemory(DecodeSerializedValueJson(root), lookup, error);
     Check(document != nullptr, error);
+    Check(lookups == 1, "Opening a scene resolved the same Prefab GUID more than once");
+    const auto initialRoot = &document->CreateSnapshot().Root();
+    Check(document->RefreshPrefabView(error) && lookups == 2 &&
+        &document->CreateSnapshot().Root() == initialRoot,
+        "Unchanged Prefab references caused another expansion");
     VansSceneEditService edits(*document);
     auto path = [](const char* value) { return MakeDocumentPropertyPath(DocumentPropertySpace::Scene, value); };
     std::size_t sceneReloads = 0;
@@ -144,7 +149,9 @@ void CheckPrefabPropertyEditScope()
         "Full capture repeated template queries or differs from incremental capture");
     Check(edits.Undo().success && edits.Redo().success && sceneReloads == 0,
         "Property undo unnecessarily reloaded the runtime scene");
-    SetSerializedObjectField(asset->entities.arrayItems[0], "name", VansSerializedValue::String("Updated template"));
+    auto replacement = std::make_shared<VansPrefabAsset>(*asset);
+    SetSerializedObjectField(replacement->entities.arrayItems[0], "name", VansSerializedValue::String("Updated template"));
+    asset = std::move(replacement);
     Check(document->RefreshPrefabView(error), error);
     const auto refreshed = JsonOf(document->SerializedRootSnapshot());
     Check(refreshed["entities"][1]["name"] == "Updated template" && refreshed["entities"][37]["name"] == "Instance edit",
@@ -262,7 +269,7 @@ void RunPrefabContractTests()
     Check(VansPrefabResolver::Extract(DecodeSerializedValueJson(scene), rootId, assetId, extracted, error), error);
     Check(VansPrefabCodec::Validate(extracted.asset, error), error);
     auto asset = std::make_shared<VansPrefabAsset>(extracted.asset);
-    VansPrefabLookup lookup = [asset, assetId](const std::string& guid)
+    VansPrefabLookup lookup = [&asset, assetId](const std::string& guid)
         -> std::shared_ptr<const VansPrefabAsset> { return guid == assetId.ToString() ? asset : nullptr; };
     VansSerializedValue authoring, resolved;
     Check(VansPrefabResolver::CaptureScene(extracted.scene, lookup, authoring, error), error);
@@ -317,8 +324,13 @@ void RunPrefabContractTests()
     VansSceneData previewScene; previewScene.sceneGuid = VansAssetGuid::New();
     previewScene.settings = VansSceneSchema::MakeDefaultSettings();
     VansSceneContentBuildPlan previewPlan;
-    const bool previewValid = VansSceneRuntimeProjection::BuildRuntimeSceneContentPlan(
-        DecodeSerializedValueJson(VansSceneSchema::SerializeSceneJson(previewScene)), {}, previewPlan, error);
+    const auto projectContext = VansProjectManager::Get().CaptureSceneProjectContext();
+    SceneDiagnostics previewDiagnostics;
+    const auto previewSnapshot = VansSceneRuntimeSnapshot::FromResolved(
+        DecodeSerializedValueJson(VansSceneSchema::SerializeSceneJson(previewScene)), "PrefabPreview.scene")
+        .ValidateForProject(projectContext, previewDiagnostics);
+    const bool previewValid = previewSnapshot && VansSceneRuntimeProjection::BuildRuntimeSceneContentPlan(
+        *previewSnapshot, projectContext, previewPlan, error);
     Check(previewValid, "Default empty scene is not runtime-loadable: " + error);
     auto healthScene = VansSceneSchema::SerializeSceneJson(previewScene);
     healthScene["entities"].push_back(JsonOf(
@@ -395,12 +407,13 @@ void RunPrefabContractTests()
     auto added = JsonOf(VansSceneEntityFactory::BuildEmptyEntity({}, VansAssetGuid::New().ToString()));
     added["parent"] = JsonOf(WriteEntityParentReference(asset->rootEntity));
     rebasedAsset.insert(rebasedAsset.begin() + 1, added);
-    const auto oldEntities = asset->entities;
+    const auto previousAsset = asset;
+    asset = std::make_shared<VansPrefabAsset>(*asset);
     asset->entities = DecodeSerializedValueJson(rebasedAsset);
     Check(doc->RefreshPrefabView(error), error);
     Check(edits.Undo().success, "Prefab undo failed after template insertion");
     Check(edits.Redo().success, "Prefab redo failed after template insertion");
-    asset->entities = oldEntities;
+    asset = previousAsset;
     Check(doc->RefreshPrefabView(error), error);
 
     struct TestDirectory
@@ -474,12 +487,59 @@ void RunPrefabContractTests()
     const auto bootstrap = VansAssetObjectBootstrapper::Publish(database.All(), repository);
     Check(static_cast<bool>(bootstrap), "Prefab asset bootstrap failed");
     Check(repository.ResolveLatest<VansPrefabAsset>(assetId) != nullptr, "Prefab asset was not published as typed memory object");
-    Check(static_cast<bool>(VansSceneDocumentLoader::Load(scenePath, VansPrefabResolver::FromRepository(repository))), "Repository-backed scene load failed");
+    {
+        VansAssetObjectRepository proofRepository;
+        const auto initialAsset = repository.ResolveLatest<VansPrefabAsset>(assetId);
+        Check(proofRepository.Publish<VansPrefabAsset>(assetId, VansAssetType::Prefab, 1,
+            initialAsset, {}, error).IsValid(), error);
+        VansProjectSettings proofSettings;
+        std::uint64_t generation = 1;
+        const VansSceneProjectContext project{
+            temporary.path.string(), generation, proofRepository, proofSettings, nullptr,
+            [](VansAssetGuid) { return std::optional<VansAssetRecord>{}; }, {}, &generation
+        };
+        auto resolvedDocument = VansSceneDocumentLoader::Load(
+            scenePath, VansPrefabResolver::FromRepository(proofRepository), project.Identity());
+        Check(bool(resolvedDocument), "Repository-backed scene load failed");
+        const auto sourceView = resolvedDocument.document->CreateSnapshot();
+        const auto snapshot = resolvedDocument.document->CreateRuntimeSnapshot();
+        SceneDiagnostics diagnostics;
+        const auto first = snapshot.ValidateForProject(project, diagnostics);
+        Check(first && &first->Root() == &sourceView.Root(), "Runtime validation rebuilt the current immutable root");
+
+        auto replacement = std::make_shared<VansPrefabAsset>(*initialAsset);
+        auto inserted = VansSceneEntityFactory::BuildEmptyEntity({}, VansAssetGuid::New().ToString());
+        SetSerializedObjectField(inserted, "parent", WriteEntityParentReference(initialAsset->rootEntity));
+        replacement->entities.arrayItems.push_back(std::move(inserted));
+        Check(proofRepository.Publish<VansPrefabAsset>(assetId, VansAssetType::Prefab, 2,
+            replacement, {}, error).IsValid(), error);
+        Check(!first->IsCurrentFor(project), "A published Prefab replacement retained permission to use the old expansion");
+        const auto rebuilt = snapshot.ValidateForProject(project, diagnostics);
+        Check(rebuilt && &rebuilt->Root() != &first->Root() &&
+            JsonOf(rebuilt->Root()).at("entities").size() > JsonOf(first->Root()).at("entities").size(),
+            "Stale runtime snapshot did not resolve the new Prefab hierarchy from authoring");
+
+        auto derived = rebuilt->Root();
+        SetSerializedObjectField(derived, "schemaVersion", VansSerializedValue::Int(0));
+        Check(!VansSceneRuntimeSnapshot::FromResolved(std::move(derived), scenePath)
+            .ValidateForProject(project, diagnostics) && !diagnostics.empty(),
+            "Modified preview input inherited the original root's validation");
+        ++generation;
+        Check(!snapshot.ValidateForProject(project, diagnostics) && !rebuilt->IsCurrentFor(project),
+            "Retired project session accepted a previously validated snapshot");
+        std::cout << "RUNTIME_SCENE_SNAPSHOT_PASS currentRootReused=1 prefabReplaced=1 derivedRejected=1 staleProjectRejected=1\n";
+    }
     // 复合 Apply 同时恢复源资产和实例，不能在两个互不协调的撤销栈中拆开。
     auto sourceDocument = VansAssetDocumentRegistry::Get().GetOrOpen(prefabPath);
     Check(sourceDocument && sourceDocument->sourceDocument.IsLoaded(), "Prefab document registry open failed");
-    VansAssetDocumentRegistry::Get().SetWorkingCopyPublisher([asset](const VansOpenAssetDocument& source, std::string& why)
-    { return VansPrefabCodec::Decode(source.sourceDocument.SerializedRootSnapshot(), *asset, why); });
+    VansAssetDocumentRegistry::Get().SetWorkingCopyPublisher([&asset](const VansOpenAssetDocument& source, std::string& why)
+    {
+        auto replacement = std::make_shared<VansPrefabAsset>();
+        if (!VansPrefabCodec::Decode(source.sourceDocument.SerializedRootSnapshot(), *replacement, why))
+            return false;
+        asset = std::move(replacement);
+        return true;
+    });
     auto appliedScene = JsonOf(doc->AuthoringRootSnapshot());
     appliedScene["prefabInstances"][0] = JsonOf(appliedInstance);
     auto applyResult = edits.ApplyPrefab(sourceDocument, VansPrefabCodec::Encode(applied), DecodeSerializedValueJson(appliedScene));
@@ -606,6 +666,23 @@ void RunPrefabContractTests()
         "Compound save/open lost the applied source value");
     Check(!editorDocument->IsDirty() && !VansAssetDocumentRegistry::Get().HasDirtyDocuments(), "Compound save did not adopt all saved states");
 
+    const auto instanceState = VansPrefabEditService::InspectInstance(*editorDocument, editorRoot);
+    Check(instanceState.isInstanceRoot && !instanceState.hasOverrides,
+        "An applied instance still advertises overrides");
+    const auto cleanState = editorDocument->CurrentStateId();
+    const auto historyRevision = VansAuthoringHistory::CurrentRevision();
+    int previewRefreshes = 0;
+    editorEdits.SetPrefabPreviewRefresh([&] { ++previewRefreshes; return true; });
+    SceneEditLifecycleHooks emptyRevertHooks;
+    emptyRevertHooks.afterExecute = [&](const VansSceneDocument&) { ++previewRefreshes; return true; };
+    Check(!VansPrefabEditService::Apply(api, *editorDocument, editorEdits, editorRoot) &&
+        !VansPrefabEditService::Revert(*editorDocument, editorEdits, editorRoot, std::move(emptyRevertHooks)) &&
+        editorDocument->CurrentStateId() == cleanState && previewRefreshes == 0 &&
+        VansAuthoringHistory::CurrentRevision() == historyRevision &&
+        !editorDocument->IsDirty() && !VansAssetDocumentRegistry::Get().HasDirtyDocuments(),
+        "Empty Prefab Apply or Revert dirtied a document, added history or rebuilt preview");
+    std::cout << "PREFAB_EMPTY_OVERRIDE_ACTIONS_PASS clean_scene clean_asset stable_history no_preview_reload\n";
+
     const std::filesystem::path engineRoot =
         std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
     std::ifstream prefabSourceFile(
@@ -615,7 +692,7 @@ void RunPrefabContractTests()
         std::istreambuf_iterator<char>(prefabSourceFile),
         std::istreambuf_iterator<char>() };
     const std::size_t instantiateBegin = prefabSource.find(
-        "bool VansPrefabResolver::Instantiate(");
+        "VansSerializedValue InstantiateValidatedPrefab(");
     const std::size_t resolveBegin = prefabSource.find(
         "bool VansPrefabResolver::ResolveScene(", instantiateBegin);
     const std::size_t captureBegin = prefabSource.find(

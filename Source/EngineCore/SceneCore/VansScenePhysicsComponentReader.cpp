@@ -96,20 +96,6 @@ const VansSerializedValue* FindAuthoringComponent(const VansSerializedValue& ent
 }
 }
 
-VansScenePhysicsComponentsConfig VansScenePhysicsComponentReader::ReadComponents(
-	const VansSerializedValue& components)
-{
-	VansScenePhysicsComponentsConfig config;
-	if (components.kind != VansSerializedValue::Kind::Object)
-		return config;
-
-	if (const VansSerializedValue* physicsNode = ReadObjectField(components, "physics"))
-		config.physics = ReadPhysicsNode(*physicsNode);
-	if (const VansSerializedValue* characterController = ReadObjectField(components, "charController"))
-		config.characterController = ReadCharacterController(*characterController);
-	return config;
-}
-
 VansScenePhysicsComponentsConfig VansScenePhysicsComponentReader::ReadAuthoringComponents(
 	const VansSerializedValue& entity)
 {

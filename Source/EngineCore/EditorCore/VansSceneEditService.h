@@ -70,7 +70,8 @@ public:
     SceneEditResult SetAndAssignObjectReference(
         const DocumentPropertyPath& path,
         VansSerializedValue value,
-        const ObjectReferenceAssignment& assignment);
+        const ObjectReferenceAssignment& assignment,
+        VansSceneEditPreparer prepare = {});
     SceneEditResult AssignObjectReference(const ObjectReferenceAssignment& assignment);
     SceneEditResult ReparentEntity(
         const std::string& childEntityGuid,

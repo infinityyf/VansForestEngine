@@ -16,6 +16,7 @@ public:
 private:
     struct View;
     std::unique_ptr<View> m_View;
+    std::unique_ptr<View> m_SuspendedSceneView;
     std::uint64_t m_SelectionRevision = 0;
 };
 }

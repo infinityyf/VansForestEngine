@@ -96,9 +96,9 @@ vec3 RainEvaluateDirectLighting(vec3 positionWS, vec3 normalWS, vec3 viewWS)
         directionalVisibility);
 
     TileLightHeader tileHeader = GetFragTileLightHeader();
-    for (uint tileIndex = 0u; tileIndex < tileHeader.pointCount; ++tileIndex)
+    for (TileLightIterator tileIndex = GetTilePointLights(tileHeader); AdvanceTileLight(tileIndex);)
     {
-        uint lightIndex = tileLightIndices[tileHeader.pointOffset + tileIndex];
+        uint lightIndex = tileIndex.lightIndex;
         PointLightData light = GetPointLight(int(lightIndex));
         vec3 toLight = light.position.xyz - positionWS;
         float distanceToLight = length(toLight);
@@ -117,9 +117,9 @@ vec3 RainEvaluateDirectLighting(vec3 positionWS, vec3 normalWS, vec3 viewWS)
             positionWS, normalWS, viewWS, L, radiance, visibility);
     }
 
-    for (uint tileIndex = 0u; tileIndex < tileHeader.spotCount; ++tileIndex)
+    for (TileLightIterator tileIndex = GetTileSpotLights(tileHeader); AdvanceTileLight(tileIndex);)
     {
-        uint lightIndex = tileLightIndices[tileHeader.spotOffset + tileIndex];
+        uint lightIndex = tileIndex.lightIndex;
         SpotLightData light = GetSpotLight(int(lightIndex));
         vec3 toLight = light.position.xyz - positionWS;
         float distanceToLight = length(toLight);

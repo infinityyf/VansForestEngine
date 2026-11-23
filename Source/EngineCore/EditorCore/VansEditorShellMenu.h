@@ -1,6 +1,6 @@
 #pragma once
 
-#include "VansEditorWindowCatalog.h"
+#include "VansEditorWorkspaces.h"
 #include "../EngineAPILayer/Public/AssetAuthoringDTOs.h"
 
 #include <array>
@@ -50,6 +50,7 @@ namespace VansGraphics
 
 	struct VansEditorShellMenuState
 	{
+		VansEditorWorkspace workspace = VansEditorWorkspace::Scene;
 		bool canSaveScene = false;
 		bool canSaveAsset = false;
 		bool canSaveProjectDocuments = false;
@@ -72,9 +73,9 @@ namespace VansGraphics
 		using CommandHandler = std::function<void(const VansEditorShellCommand&)>;
 		using EmbeddedDraw = std::function<void()>;
 
-		static const std::array<VansEditorAssetMenuEntry, 19>& AssetCreationEntries();
+		static const std::array<VansEditorAssetMenuEntry, 20>& AssetCreationEntries();
 
-		static void Draw(
+		static VansEditorWorkspaceRequest Draw(
 			const VansEditorShellMenuState& state,
 			VansEditorWindowCatalog& windowCatalog,
 			const CommandHandler& execute,

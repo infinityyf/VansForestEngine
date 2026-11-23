@@ -1,0 +1,44 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define GI_LAYOUT_SET 0
+#define GI_LAYOUT_BINDING 0
+#include "../../../../EngineAssets/Shaders/GI/GIProbeLayoutData.glsl"
+struct Query { vec4 positionAndWeight; vec4 normalAndBias; };
+layout(set = 0, binding = 1, std430) readonly buffer Queries { Query queries[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Results { vec4 results[]; };
+#include "../../../../EngineAssets/Shaders/GI/GIProbeStateData.glsl"
+layout(set = 0, binding = 3, std430) readonly buffer States { GIProbeState states[]; };
+layout(set = 0, binding = 4) uniform sampler2DArray irradiance;
+layout(set = 0, binding = 5) uniform sampler2DArray visibility;
+#define GI_LOAD_PROBE_STATE_AT_ADDRESS(region, probe) states[probe]
+#include "../../../../EngineAssets/Shaders/GI/GIProbeCommon.glsl"
+layout(push_constant) uniform Parameters { int mode; };
+layout(local_size_x = 64) in;
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= queries.length()) return;
+    Query query = queries[index];
+    if (mode == 1)
+    {
+        float value = GI_EvaluateProbeVisibilityMoments(query.positionAndWeight.xy,
+            query.positionAndWeight.z);
+        results[index] = vec4(value);
+        return;
+    }
+    if (mode == 2)
+    {
+        vec3 sum=vec3(0),previousSum=vec3(0);
+        float weight=0,previousWeight=0;
+        GI_AccumulateProbeIrradiance(0u,0u,irradiance,visibility,GI_LayoutPosition(0u,0u).xyz,
+            query.positionAndWeight.xyz,query.positionAndWeight.xyz+query.normalAndBias.xyz*query.normalAndBias.w,
+            GIReceiverNormals(query.normalAndBias.xyz,query.normalAndBias.xyz),1.0,100.0,
+            textureSize(irradiance,0).xy/GI_IRRADIANCE_OCTA_RES,false,sum,weight,previousSum,previousWeight);
+        results[index]=vec4(sum,weight);
+        return;
+    }
+    GIProbeLighting lighting = GI_SampleProbeIrradianceAtlas(0u, ivec3(1), irradiance, visibility, query.positionAndWeight.xyz,
+        GIReceiverNormals(query.normalAndBias.xyz, query.normalAndBias.xyz), vec3(0.0), vec3(1.0), query.normalAndBias.w,
+        query.positionAndWeight.w);
+    results[index] = vec4(lighting.irradiance, lighting.support);
+}

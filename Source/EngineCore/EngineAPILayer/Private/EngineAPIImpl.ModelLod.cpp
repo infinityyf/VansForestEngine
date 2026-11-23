@@ -3,6 +3,7 @@
 #include "../../AuthoringCore/Pcg/VansPlantLodOrchestrator.h"
 #include "../../AuthoringCore/VansAssetDocumentRegistry.h"
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
+#include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../PcgCore/Serialization/VansPlantTypeAssetCodec.h"
 #include "../../RenderCore/VansScene.h"
@@ -65,15 +66,26 @@ PcgEditorOperationResult EngineAPIImpl::BuildPcgPlantLods(const std::string& tex
     if(!record||record->type!=VansAssetType::PlantType)return {false,"Select a plant asset."};
     auto document=VansAssetDocumentRegistry::Get().GetOrOpen(record->sourcePath);
     if(!document||!document->sourceDocument.IsLoaded())return {false,"Cannot open plant document."};
-    const auto state=document->sourceDocument.CurrentStateId();VansPlantTypeAsset plant;std::string error;
-    if(!VansPlantTypeAssetCodec::Decode(document->sourceDocument.SerializedRootSnapshot(),plant,error))return {false,error};
+    auto& sourceDocument = document->sourceDocument;
+    const auto state = sourceDocument.CurrentStateId();
+    const auto originalRoot = sourceDocument.SerializedRootSnapshot();
+    VansPlantTypeAsset plant;
+    std::string error;
+    if (!VansPlantTypeAssetCodec::Decode(originalRoot, plant, error))
+        return {false, error};
     VansPlantTypeAsset builtPlant;
     std::vector<VansPlantLodVariantSummary> summaries;
     if(!VansPlantLodOrchestrator::Build(*database,plant,VansModelLodBuildMode::Publish,
         builtPlant,summaries,error))return {false,error};
-    if(document->sourceDocument.CurrentStateId()!=state)return {false,"Plant changed during LOD construction; apply again."};
-    VansSerializedValue root;if(!VansPlantTypeAssetCodec::Encode(builtPlant,root,error))return {false,error};
-    const auto edited=VansAssetDocumentEditService::ReplaceRoot(document->sourceDocument,std::move(root));
+    VansSerializedValue root;
+    if (!VansPlantTypeAssetCodec::Encode(builtPlant, root, error))
+        return {false, error};
+    if (sourceDocument.CurrentStateId() != state)
+        return {false, "Plant changed during LOD construction; apply again."};
+    if (SerializedValuesEqual(originalRoot, root))
+        return {true, "Model LOD references are already up to date."};
+
+    const auto edited = VansAssetDocumentEditService::ReplaceRoot(sourceDocument, std::move(root));
     if(!edited)return {false,edited.message};
     const auto preview=RefreshPcgRecipePreview();
     return {true,preview.success?"Model LODs are ready. Save plant to persist its references.":preview.message};

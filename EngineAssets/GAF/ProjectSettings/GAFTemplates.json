@@ -1,0 +1,362 @@
+{
+  "templates": {
+    "ActionDefinition": {
+      "assetKind": "ActionDefinition",
+      "actionId": "Gameplay.NewAction",
+      "metadata": {
+        "displayName": "New Action",
+        "category": "Gameplay",
+        "labels": [],
+        "priority": 0
+      },
+      "context": {
+        "schema": [
+          {
+            "name": "Core.Owner",
+            "type": "Core.Value.Entity",
+            "required": true
+          },
+          {
+            "name": "Core.Instigator",
+            "type": "Core.Value.Entity",
+            "required": false
+          },
+          {
+            "name": "Core.Source",
+            "type": "Core.Value.Entity",
+            "required": false
+          },
+          {
+            "name": "Core.PrimaryTarget",
+            "type": "Core.Value.Entity",
+            "required": false
+          },
+          {
+            "name": "Core.TargetData",
+            "type": "Core.Value.TargetData",
+            "required": false
+          },
+          {
+            "name": "Core.Payload",
+            "type": "Core.Value.Object",
+            "required": false
+          }
+        ],
+        "defaults": {}
+      },
+      "policies": [
+        {
+          "type": "Core.Policy.Concurrency",
+          "inputs": {
+            "group": "",
+            "mode": "Allow",
+            "limit": 1,
+            "queueTimeout": 0
+          }
+        },
+        {
+          "type": "Core.Policy.Cancellation",
+          "inputs": {
+            "cancellable": true
+          }
+        },
+        {
+          "type": "Core.Policy.Interruption",
+          "inputs": {
+            "interruptible": true,
+            "blockedActions": [],
+            "cancelActions": []
+          }
+        },
+        {
+          "type": "Core.Policy.Completion",
+          "inputs": {
+            "mode": "ExecutorResult"
+          }
+        },
+        {
+          "type": "Core.Policy.Clock",
+          "inputs": {
+            "domain": "Game"
+          }
+        },
+        {
+          "type": "Core.Policy.InputBuffer",
+          "inputs": {
+            "enabled": false,
+            "duration": 0.2,
+            "maximumEntries": 1
+          }
+        }
+      ],
+      "phases": {
+        "activate": {
+          "guards": [],
+          "operations": []
+        },
+        "commit": {
+          "guards": [],
+          "operations": []
+        },
+        "execute": {
+          "drivers": [
+            {
+              "type": "Core.Driver.Immediate",
+              "inputs": {}
+            }
+          ],
+          "operations": []
+        },
+        "finish": {
+          "operations": []
+        },
+        "cancel": {
+          "operations": []
+        }
+      },
+      "variables": [],
+      "transitions": [],
+      "dependencies": {
+        "capabilities": [],
+        "modules": [
+          "Core"
+        ]
+      },
+      "extensions": []
+    },
+    "ActionSet": {
+      "assetKind": "ActionSet",
+      "actionSetId": "ActionSet.NewSet",
+      "displayName": "New Action Set",
+      "authoringGuid": "",
+      "grants": [],
+      "initializers": [],
+      "policies": [
+        {
+          "type": "Core.Grant.Revoke",
+          "inputs": {
+            "mode": "CancelRunning"
+          }
+        }
+      ]
+    },
+    "GameplayEffect": {
+      "assetKind": "GameplayEffect",
+      "effectId": "Effect.NewEffect",
+      "displayName": "New Effect",
+      "authoringGuid": "",
+      "duration": {
+        "policy": "Instant",
+        "seconds": 0,
+        "period": 0,
+        "executePeriodicOnApply": false
+      },
+      "requirements": {
+        "all": [],
+        "any": [],
+        "none": [],
+        "exact": false
+      },
+      "grantedTags": [],
+      "extensions": [],
+      "stacking": {
+        "policy": "None",
+        "overflow": "Reject",
+        "maximumStacks": 1,
+        "refreshDuration": false,
+        "resetPeriod": false
+      },
+      "immunity": {
+        "all": [],
+        "any": [],
+        "none": [],
+        "exact": false
+      }
+    },
+    "GameplayCue": {
+      "assetKind": "GameplayCue",
+      "cueId": "Cue.NewCue",
+      "displayName": "New Cue",
+      "authoringGuid": "",
+      "scope": "Target",
+      "payloadSchema": {},
+      "bindings": []
+    },
+    "AttributeSet": {
+      "assetKind": "AttributeSet",
+      "attributeSetId": "Attributes.NewSet",
+      "displayName": "New Attribute Set",
+      "authoringGuid": "",
+      "attributes": [
+        {
+          "name": "Attribute.NewValue",
+          "fieldId": "Attribute.NewValue",
+          "default": 0,
+          "minimum": 0
+        }
+      ]
+    },
+    "TargetingPolicy": {
+      "assetKind": "TargetingPolicy",
+      "targetingId": "Targeting.NewPolicy",
+      "displayName": "New Targeting Policy",
+      "authoringGuid": "",
+      "steps": [
+        {
+          "type": "Targeting.Acquire.Owner",
+          "inputs": {}
+        }
+      ]
+    },
+    "GameplayTagTree": {
+      "assetKind": "GameplayTagTree",
+      "tagTreeId": "GameplayTags.Project",
+      "displayName": "Project Gameplay Tags",
+      "authoringGuid": "",
+      "tags": [
+        {
+          "name": "Action",
+          "description": "Actions"
+        },
+        {
+          "name": "Effect",
+          "description": "Effects"
+        },
+        {
+          "name": "Cue",
+          "description": "Presentation cues"
+        },
+        {
+          "name": "State",
+          "description": "Runtime states"
+        },
+        {
+          "name": "Cooldown",
+          "description": "Cooldown states"
+        },
+        {
+          "name": "Target",
+          "description": "Target classification"
+        }
+      ]
+    },
+    "PayloadSchema": {
+      "assetKind": "PayloadSchema",
+      "payloadTypeId": "Payload.NewEvent",
+      "displayName": "New Payload Schema",
+      "authoringGuid": "",
+      "maximumBytes": 4096,
+      "allowAdditionalFields": false,
+      "fields": [
+        {
+          "name": "Source",
+          "type": "ObjectReference",
+          "required": false
+        }
+      ]
+    },
+    "ActionGraph": {
+      "assetKind": "ActionGraph",
+      "graphId": "Graph.NewGraph",
+      "displayName": "New Graph",
+      "authoringGuid": "",
+      "entryNode": "complete",
+      "nodes": [
+        {
+          "guid": "complete",
+          "type": "Action.Graph.Complete",
+          "properties": {},
+          "editor": {
+            "x": 0,
+            "y": 0
+          }
+        }
+      ],
+      "edges": [],
+      "variables": []
+    },
+    "CameraRigProfile": {
+      "assetKind": "CameraRigProfile",
+      "cameraRigId": "Camera.Rig.New",
+      "displayName": "New Camera Rig",
+      "authoringGuid": "",
+      "follow": {
+        "mode": "SpringArm",
+        "targetBinding": "Avatar",
+        "offset": {
+          "x": 0,
+          "y": 1.6,
+          "z": -3
+        },
+        "damping": 0.15
+      },
+      "lookAt": {
+        "enabled": true,
+        "targetBinding": "Avatar",
+        "offset": {
+          "x": 0,
+          "y": 1.4,
+          "z": 0
+        },
+        "damping": 0.1
+      },
+      "collision": {
+        "enabled": true,
+        "probeRadius": 0.2,
+        "minimumDistance": 0.1,
+        "padding": 0.05,
+        "recoverySeconds": 0.2,
+        "layers": []
+      },
+      "lens": {
+        "fieldOfView": 60,
+        "nearPlane": 0.1,
+        "farPlane": 1000,
+        "focusDistance": 10
+      },
+      "composition": {
+        "screenX": 0.5,
+        "screenY": 0.5,
+        "deadZoneX": 0.1,
+        "deadZoneY": 0.1
+      }
+    },
+    "CameraShakeProfile": {
+      "assetKind": "CameraShakeProfile",
+      "cameraShakeId": "Camera.Shake.New",
+      "displayName": "New Camera Shake",
+      "authoringGuid": "",
+      "noise": {
+        "translationAmplitude": {
+          "x": 0.05,
+          "y": 0.05,
+          "z": 0.05
+        },
+        "rotationAmplitude": {
+          "x": 0.5,
+          "y": 0.5,
+          "z": 0.5
+        },
+        "frequency": 12
+      },
+      "envelope": {
+        "attack": 0.05,
+        "sustain": 0.1,
+        "release": 0.15
+      },
+      "falloff": {
+        "minimumDistance": 0,
+        "maximumDistance": 25,
+        "exponent": 1
+      },
+      "seed": 0
+    },
+    "GAFEditorLayout": {
+      "assetKind": "GAFEditorLayout",
+      "assetGuid": "",
+      "panels": {},
+      "graphView": {},
+      "expandedPaths": []
+    }
+  }
+}

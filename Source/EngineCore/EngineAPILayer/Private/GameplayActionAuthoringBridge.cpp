@@ -6,13 +6,18 @@
 #include "../../AuthoringCore/GameplayAction/VansGameplayAssetEditorModel.h"
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
 #include "../../GameplayActionExecution/VansActionExecutionGraph.h"
+#include "../../GameplayActionCore/VansGAFExtensionRegistry.h"
+#include "../../GameplayActionSchema/VansGameplayAssetCompiler.h"
+#include "../../GameplayCues/VansGameplayCues.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <numeric>
+#include <optional>
 
 namespace Vans::EditorAPI
 {
@@ -257,14 +262,107 @@ GAFEditorFieldSnapshot BuildStructuredField(
 	std::string path,
 	std::string group,
 	const VansGameplayDiagnostics& diagnostics,
+	const VansGAFSchemaRegistry* extensions = nullptr,
 	bool isArrayElement = false,
 	std::size_t arrayIndex = 0);
+
+struct GAFExtensionCatalog
+{
+	VansGAFTypeRegistry types;
+	VansGAFSchemaRegistry schemas;
+	std::string error;
+
+	explicit GAFExtensionCatalog(const VansGAFProjectConfiguration* configuration)
+	{
+		VansGameplayAssetStorage::BuildExtensionRegistries(configuration, types, schemas, error);
+	}
+};
+
+VansGameplayPropertyKind InputPropertyKind(const VansGAFInputFieldDescriptor& input)
+{
+	using Kind = VansGameplayPropertyKind;
+	if (!input.enumValues.empty()) return Kind::Enum;
+	if (input.valueType == "Core.Value.Bool") return Kind::Bool;
+	if (input.valueType == "Core.Value.Int") return Kind::Int;
+	if (input.valueType == "Core.Value.Float") return Kind::Float;
+	if (input.valueType == "Core.Value.String") return Kind::String;
+	return Kind::Payload;
+}
+
+VansGameplayPropertySchema RegisteredInputProperty(
+	const VansGAFInputSchemaDescriptor& descriptor, const VansGAFInputFieldDescriptor& input)
+{
+	using Kind = VansGameplayPropertyKind;
+	using Value = VansSerializedValue;
+	VansGameplayPropertySchema property;
+	property.path = input.name;
+	property.displayName = input.name;
+	property.kind = InputPropertyKind(input);
+	property.required = input.required;
+	property.defaultValue = input.defaultValue;
+	property.enumValues = input.enumValues;
+	if (descriptor.typeId == "Gameplay.Cue.Invoke" &&
+		(input.name == "invoke" || input.name == "update" || input.name == "release"))
+	{
+		property.kind = Kind::Object;
+		if (property.defaultValue.IsNull()) property.defaultValue = Value::Object({});
+		const auto child = [](const char* name, const char* caption, Kind kind, Value fallback)
+		{
+			VansGameplayPropertySchema result;
+			result.path = name;
+			result.displayName = caption;
+			result.kind = kind;
+			result.defaultValue = std::move(fallback);
+			return result;
+		};
+		property.children = {
+			child("command", "Command", Kind::String, Value::String({})),
+			child("values", "Constant Values", Kind::Map, Value::Object({})),
+			child("bindings", "Field Bindings", Kind::Map, Value::Object({}))
+		};
+		using Source = VansGameplayCueSource;
+		auto& sources = property.children.back().enumValues;
+		for (unsigned index = static_cast<unsigned>(Source::Asset);
+			index <= static_cast<unsigned>(Source::Payload); ++index)
+			sources.emplace_back(VansGameplayCueSourceName(static_cast<Source>(index)));
+	}
+	else if (descriptor.typeId == "Gameplay.Effect.CueBinding" && input.name == "assets")
+	{
+		property.kind = Kind::Array;
+		property.defaultValue = Value::Array({});
+		property.hasArrayElement = true;
+		property.arrayElementKind = Kind::AssetReference;
+		property.arrayElementDefault = Value::Object({});
+		property.allowedAssetTypes = { VansAssetType::GameplayCue };
+	}
+	return property;
+}
+
+void AppendRegisteredInputs(
+	GAFEditorFieldSnapshot& field,
+	const VansGAFInputSchemaDescriptor& descriptor,
+	const VansSerializedValue& inputs,
+	const VansGameplayDiagnostics& diagnostics)
+{
+	field.registeredInputs = true;
+	field.children.reserve(descriptor.fields.size());
+	for (const auto& input : descriptor.fields)
+	{
+		const auto property = RegisteredInputProperty(descriptor, input);
+		const auto* value = FindObjectField(inputs, input.name);
+		auto child = BuildStructuredField(property, value ? *value : property.defaultValue, value != nullptr,
+			field.path + "/" + EscapePointerToken(input.name), field.group, diagnostics);
+		child.canReset = !input.required || !input.defaultValue.IsNull();
+		field.children.push_back(std::move(child));
+	}
+}
 
 void AppendStructuredChildren(
 	GAFEditorFieldSnapshot& result,
 	const VansGameplayPropertySchema& schema,
 	const VansSerializedValue& value,
-	const VansGameplayDiagnostics& diagnostics)
+	const VansGameplayDiagnostics& diagnostics,
+	const VansGAFSchemaRegistry* extensions)
 {
 	if (value.kind == VansSerializedValue::Kind::Array && schema.hasArrayElement)
 	{
@@ -282,21 +380,75 @@ void AppendStructuredChildren(
 			element.readOnly = schema.readOnly;
 			element.allowedAssetTypes = schema.allowedAssetTypes;
 			element.children = schema.children;
-			result.children.push_back(BuildStructuredField(element, value.arrayItems[index], true,
-				result.path + "/" + std::to_string(index), result.group, diagnostics, true, index));
+			const auto& stored = value.arrayItems[index];
+			const auto elementPath = result.path + "/" + std::to_string(index);
+			if (result.path == "/tags" && element.kind == VansGameplayPropertyKind::Payload &&
+				stored.kind == VansSerializedValue::Kind::String)
+			{
+				const auto projected = VansSerializedValue::Object({ { "name", stored } });
+				auto row = BuildStructuredField(element, projected, true, elementPath,
+					result.group, diagnostics, extensions, true, index);
+				row.value = ToEditorValue(stored);
+				for (auto& child : row.children) child.canReset = false;
+				result.children.push_back(std::move(row));
+			}
+			else
+				result.children.push_back(BuildStructuredField(element, stored, true, elementPath,
+					result.group, diagnostics, extensions, true, index));
 		}
 		return;
 	}
 	if (value.kind != VansSerializedValue::Kind::Object) return;
+	if (schema.kind == VansGameplayPropertyKind::Map)
+	{
+		using Kind = VansGameplayPropertyKind;
+		using ValueKind = VansSerializedValue::Kind;
+		result.children.reserve(value.objectFields.size());
+		for (const auto& [name, stored] : value.objectFields)
+		{
+			VansGameplayPropertySchema entry;
+			entry.displayName = name;
+			entry.kind = Kind::Payload;
+			entry.readOnly = schema.readOnly;
+			entry.deprecated = schema.deprecated;
+			if (!schema.enumValues.empty())
+			{
+				entry.kind = Kind::Enum;
+				entry.enumValues = schema.enumValues;
+			}
+			else
+			{
+				switch (stored.kind)
+				{
+				case ValueKind::Bool: entry.kind = Kind::Bool; break;
+				case ValueKind::Int: entry.kind = Kind::Int; break;
+				case ValueKind::Float: entry.kind = Kind::Float; break;
+				case ValueKind::String: entry.kind = Kind::String; break;
+				default: break;
+				}
+			}
+			auto snapshot = BuildStructuredField(entry, stored, true,
+				result.path + "/" + EscapePointerToken(name), result.group, diagnostics);
+			snapshot.canReset = false;
+			result.children.push_back(std::move(snapshot));
+		}
+		return;
+	}
 	result.children.reserve(result.children.size() + schema.children.size());
 	for (const VansGameplayPropertySchema& child : schema.children)
 	{
 		const VansSerializedValue* childValue = FindObjectField(value, child.path);
-		result.children.push_back(BuildStructuredField(child,
-			childValue ? *childValue : child.defaultValue,
-			childValue != nullptr,
-			result.path + "/" + EscapePointerToken(child.path),
-			result.group, diagnostics));
+		const auto& displayValue = childValue ? *childValue : child.defaultValue;
+		auto childSnapshot = BuildStructuredField(child, displayValue, childValue != nullptr,
+			result.path + "/" + EscapePointerToken(child.path), result.group, diagnostics, extensions);
+		if (extensions && child.path == "inputs" && child.kind == VansGameplayPropertyKind::Payload &&
+			childSnapshot.children.empty())
+		{
+			const std::string type = ReadSerializedStringField(value, "type");
+			if (const auto* descriptor = extensions->Resolve(type))
+				AppendRegisteredInputs(childSnapshot, *descriptor, displayValue, diagnostics);
+		}
+		result.children.push_back(std::move(childSnapshot));
 	}
 }
 
@@ -307,6 +459,7 @@ GAFEditorFieldSnapshot BuildStructuredField(
 	std::string path,
 	std::string group,
 	const VansGameplayDiagnostics& diagnostics,
+	const VansGAFSchemaRegistry* extensions,
 	bool isArrayElement,
 	std::size_t arrayIndex)
 {
@@ -353,7 +506,7 @@ GAFEditorFieldSnapshot BuildStructuredField(
 	for (const VansAssetType type : schema.allowedAssetTypes)
 		field.allowedAssetTypes.push_back(ToEditorAssetType(type));
 	AppendDiagnostics(diagnostics, field.path, field.diagnostics);
-	AppendStructuredChildren(field, schema, value, diagnostics);
+	AppendStructuredChildren(field, schema, value, diagnostics, extensions);
 	return field;
 }
 
@@ -410,11 +563,9 @@ GAFEditorDocumentSnapshot BuildSnapshot(VansGameplayAssetEditorModel& model)
 	result.success = true;
 	result.sourcePath = model.SourcePath().string();
 	result.assetType = ToEditorAssetType(model.AssetType());
-	if (const VansGameplayAssetSchemaDescriptor* schema =
-		VansGameplayAssetSchemaRegistry::BuiltIns().Resolve(model.AssetType()))
-	{
-		result.assetKind = schema->assetKind;
-	}
+	const auto& assetSchemas = VansGameplayAssetSchemaRegistry::BuiltIns();
+	const auto* schema = assetSchemas.Resolve(model.AssetType());
+	if (schema) result.assetKind = schema->assetKind;
 	result.dirty = model.Document()->sourceDocument.IsDirty();
 	result.canUndo = VansAssetDocumentEditService::CanUndo(model.Document()->sourceDocument);
 	result.canRedo = VansAssetDocumentEditService::CanRedo(model.Document()->sourceDocument);
@@ -422,14 +573,50 @@ GAFEditorDocumentSnapshot BuildSnapshot(VansGameplayAssetEditorModel& model)
 	result.canonicalJson = EncodeSerializedValueJson<nlohmann::ordered_json>(root).dump();
 	if (model.AssetType() == VansAssetType::ActionGraph)
 		result.graph = BuildGraphSnapshot(root);
-	VansGameplayDiagnostics diagnostics = model.Validate();
 	VansGAFProjectConfiguration configuration;
-	const bool hasConfiguration = LoadActiveGAFConfiguration(configuration);
-	if (hasConfiguration)
+	const auto* activeConfiguration = LoadActiveGAFConfiguration(configuration) ? &configuration : nullptr;
+	const GAFExtensionCatalog extensions(activeConfiguration);
+	VansGameplayDiagnostics diagnostics;
+	if (schema && !schema->editorOnly && extensions.schemas.IsSealed())
 	{
-		VansGameplayAssetStorage::AppendProjectDiagnostics(
-			model.AssetType(), root, configuration, diagnostics);
-		configuration.ApplyValidationPolicy(diagnostics);
+		auto cook = VansGameplayAssetStorage::Cook(
+			model.AssetType(), root, assetSchemas, activeConfiguration, &extensions.schemas);
+		diagnostics = std::move(cook.diagnostics);
+		if (cook)
+		{
+			VansGameplayDiagnostics authoringDiagnostics;
+			VansGameplayAssetCompiler::AppendAuthoringDiagnostics(model.AssetType(), root, authoringDiagnostics);
+			if (activeConfiguration)
+				configuration.ApplyValidationPolicy(authoringDiagnostics);
+			result.cookable = std::none_of(authoringDiagnostics.begin(), authoringDiagnostics.end(),
+				[activeConfiguration](const auto& issue)
+				{
+					return activeConfiguration
+						? activeConfiguration->IsBlockingDiagnostic(issue, VansGAFValidationStage::Cook)
+						: issue.severity == VansGameplayDiagnosticSeverity::Error ||
+							issue.severity == VansGameplayDiagnosticSeverity::Fatal;
+				});
+			diagnostics.insert(diagnostics.end(), std::make_move_iterator(authoringDiagnostics.begin()),
+				std::make_move_iterator(authoringDiagnostics.end()));
+			if (result.cookable)
+			{
+				result.contentHash = cook.asset.contentHash;
+				result.dependencies = std::move(cook.asset.dependencies);
+			}
+		}
+	}
+	else
+	{
+		diagnostics = model.Validate();
+		if (activeConfiguration)
+		{
+			VansGameplayAssetStorage::AppendProjectDiagnostics(
+				model.AssetType(), root, configuration, diagnostics);
+			configuration.ApplyValidationPolicy(diagnostics);
+		}
+		if (!extensions.schemas.IsSealed())
+			diagnostics.push_back({ VansGameplayDiagnosticSeverity::Error, "GAF-EXTENSION-REGISTRY",
+				"GAF extension registry construction failed: " + extensions.error, {}, {} });
 	}
 	for (const VansGameplayDiagnostic& diagnostic : diagnostics)
 		result.diagnostics.push_back(ToEditorDiagnostic(diagnostic));
@@ -439,7 +626,7 @@ GAFEditorDocumentSnapshot BuildSnapshot(VansGameplayAssetEditorModel& model)
 	for (const VansGameplayEditorFieldView& source : sourceFields)
 	{
 		GAFEditorFieldSnapshot field = BuildStructuredField(source.schema, source.value,
-			source.exists, source.schema.path, source.schema.group, diagnostics);
+			source.exists, source.schema.path, source.schema.group, diagnostics, &extensions.schemas);
 		field.visible = source.visible;
 		field.enabled = source.enabled;
 		snapshots.push_back(std::move(field));
@@ -480,16 +667,113 @@ GAFEditorDocumentSnapshot BuildSnapshot(VansGameplayAssetEditorModel& model)
 	};
 	for (std::size_t index = 0; index < snapshots.size(); ++index)
 		if (parents[index] < 0) result.fields.push_back(appendTree(appendTree, index));
-	const VansGameplayCookResult cook = VansGameplayAssetStorage::Cook(
-		model.AssetType(), root, VansGameplayAssetSchemaRegistry::BuiltIns(),
-		hasConfiguration ? &configuration : nullptr);
-	if (cook)
-	{
-		result.cookable = true;
-		result.contentHash = cook.asset.contentHash;
-		result.dependencies = cook.asset.dependencies;
-	}
 	return result;
+}
+
+std::optional<AssetDocumentEditResult> SetLegacyTagTreeField(
+	VansGameplayAssetEditorModel& model, const std::string& path, const VansSerializedValue& value)
+{
+	if (model.AssetType() != VansAssetType::GameplayTagTree) return std::nullopt;
+	const auto tokens = SplitSerializedPointer(path);
+	if (tokens.size() != 3 || tokens[0] != "tags") return std::nullopt;
+	const std::string recordPath = "/tags/" + EscapePointerToken(tokens[1]);
+	const auto root = model.Snapshot();
+	const auto* tag = FindSerializedPointer(root, recordPath);
+	if (!tag || tag->kind != VansSerializedValue::Kind::String) return std::nullopt;
+	const auto& field = tokens[2];
+	if (field == "name") return model.SetValue(recordPath, value);
+	if (field != "description" && field != "deprecated" && field != "replacement")
+		return std::nullopt;
+	auto replacement = VansSerializedValue::Object({ { "name", *tag }, { field, value } });
+	return model.SetValue(recordPath, std::move(replacement));
+}
+
+std::optional<AssetDocumentEditResult> SetRegisteredRecordType(
+	VansGameplayAssetEditorModel& model,
+	const std::string& path,
+	const VansSerializedValue& value)
+{
+	constexpr std::string_view typeSuffix = "/type";
+	if (value.kind != VansSerializedValue::Kind::String || path.size() <= typeSuffix.size() ||
+		path.compare(path.size() - typeSuffix.size(), typeSuffix.size(), typeSuffix) != 0)
+		return std::nullopt;
+	const std::string recordPath = path.substr(0, path.size() - typeSuffix.size());
+	const auto root = model.Snapshot();
+	const auto* record = FindSerializedPointer(root, recordPath);
+	const auto* inputs = record ? FindObjectField(*record, "inputs") : nullptr;
+	if (!inputs || inputs->kind != VansSerializedValue::Kind::Object)
+		return std::nullopt;
+	const std::string oldType = ReadSerializedStringField(*record, "type");
+	if (oldType == value.stringValue) return std::nullopt;
+
+	VansGAFProjectConfiguration configuration;
+	const GAFExtensionCatalog catalog(LoadActiveGAFConfiguration(configuration) ? &configuration : nullptr);
+	const auto* previous = catalog.schemas.Resolve(oldType);
+	const auto* next = catalog.schemas.Resolve(value.stringValue);
+	if (!previous || !next) return std::nullopt;
+
+	auto replacement = *record;
+	auto nextInputs = VansSerializedValue::Object({});
+	for (const auto& field : next->fields)
+	{
+		const auto* existing = FindObjectField(*inputs, field.name);
+		const auto compatible = std::find_if(previous->fields.begin(), previous->fields.end(),
+			[&field](const auto& prior) { return prior.name == field.name && prior.valueType == field.valueType; });
+		if (existing && compatible != previous->fields.end() &&
+			(field.enumValues.empty() || (existing->kind == VansSerializedValue::Kind::String &&
+				std::find(field.enumValues.begin(), field.enumValues.end(), existing->stringValue) != field.enumValues.end())))
+			SetSerializedObjectField(nextInputs, field.name, *existing);
+		else if (field.required && !field.defaultValue.IsNull())
+			SetSerializedObjectField(nextInputs, field.name, field.defaultValue);
+	}
+	SetSerializedObjectField(replacement, "type", value);
+	SetSerializedObjectField(replacement, "inputs", std::move(nextInputs));
+	return model.SetValue(recordPath, std::move(replacement));
+}
+
+std::optional<AssetDocumentEditResult> ResetRegisteredInput(
+	VansGameplayAssetEditorModel& model,
+	const std::string& path)
+{
+	constexpr std::string_view inputSegment = "/inputs/";
+	const auto position = path.rfind(inputSegment);
+	if (position == std::string::npos) return std::nullopt;
+	const auto tokens = SplitSerializedPointer(path.substr(position + inputSegment.size() - 1));
+	if (tokens.empty() || tokens.size() > 2) return std::nullopt;
+	const std::string recordPath = path.substr(0, position);
+	const auto root = model.Snapshot();
+	const auto* record = FindSerializedPointer(root, recordPath);
+	const auto* inputs = record ? FindObjectField(*record, "inputs") : nullptr;
+	if (!inputs || inputs->kind != VansSerializedValue::Kind::Object)
+		return std::nullopt;
+
+	VansGAFProjectConfiguration configuration;
+	const GAFExtensionCatalog catalog(LoadActiveGAFConfiguration(configuration) ? &configuration : nullptr);
+	const auto* schema = catalog.schemas.Resolve(ReadSerializedStringField(*record, "type"));
+	if (!schema) return std::nullopt;
+	const auto field = std::find_if(schema->fields.begin(), schema->fields.end(),
+		[&tokens](const auto& input) { return input.name == tokens.front(); });
+	if (field == schema->fields.end()) return std::nullopt;
+	if (tokens.size() == 2)
+	{
+		const auto property = RegisteredInputProperty(*schema, *field);
+		const auto child = std::find_if(property.children.begin(), property.children.end(),
+			[&tokens](const auto& member) { return member.path == tokens[1]; });
+		if (child == property.children.end()) return std::nullopt;
+		const auto* input = FindObjectField(*inputs, field->name);
+		if (!input || !FindObjectField(*input, child->path))
+			return AssetDocumentEditResult{ true, {} };
+		return model.SetValue(path, child->defaultValue);
+	}
+	if (field->required)
+	{
+		if (field->defaultValue.IsNull()) return std::nullopt;
+		return model.SetValue(path, field->defaultValue);
+	}
+	auto replacement = *inputs;
+	if (!EraseSerializedObjectField(replacement, field->name))
+		return AssetDocumentEditResult{ true, {} };
+	return model.SetValue(recordPath + "/inputs", std::move(replacement));
 }
 
 GAFEditorOperationResult OperationResult(
@@ -619,6 +903,10 @@ GAFEditorOperationResult GameplayActionAuthoringBridge::SetField(
 	VansSerializedValue value;
 	if (!FromEditorValue(request.value, value, error))
 		return { false, std::move(error), BuildSnapshot(model) };
+	if (const auto result = SetLegacyTagTreeField(model, request.fieldPath, value))
+		return OperationResult(model, *result);
+	if (const auto result = SetRegisteredRecordType(model, request.fieldPath, value))
+		return OperationResult(model, *result);
 	return OperationResult(model, model.SetValue(request.fieldPath, std::move(value)));
 }
 
@@ -629,6 +917,8 @@ GAFEditorOperationResult GameplayActionAuthoringBridge::ResetField(
 	VansGameplayAssetEditorModel model;
 	std::string error;
 	if (!OpenModel(sourcePath, model, error)) return { false, std::move(error), {} };
+	if (const auto result = ResetRegisteredInput(model, fieldPath))
+		return OperationResult(model, *result);
 	return OperationResult(model, model.ResetField(fieldPath));
 }
 
@@ -647,6 +937,24 @@ GAFEditorOperationResult GameplayActionAuthoringBridge::EditArray(
 		VansSerializedValue value;
 		if (!FromEditorValue(request.value, value, error))
 			return { false, std::move(error), BuildSnapshot(model) };
+		if (request.operation == GAFEditorArrayOperation::Append &&
+			!FindSerializedPointer(model.Snapshot(), request.fieldPath))
+		{
+			const auto snapshot = BuildSnapshot(model);
+			const auto isDeclaredArray = [&](const auto& self, const auto& fields) -> bool
+			{
+				return std::any_of(fields.begin(), fields.end(), [&](const auto& field)
+				{
+					return (field.path == request.fieldPath && field.kind == GAFEditorPropertyKind::Array) ||
+						self(self, field.children);
+				});
+			};
+			if (isDeclaredArray(isDeclaredArray, snapshot.fields))
+			{
+				operation = model.SetValue(request.fieldPath, VansSerializedValue::Array({ std::move(value) }));
+				break;
+			}
+		}
 		operation = request.operation == GAFEditorArrayOperation::Append
 			? model.AppendArrayItem(request.fieldPath, std::move(value))
 			: model.InsertArrayItem(request.fieldPath, request.index, std::move(value));

@@ -9,11 +9,31 @@
 
 namespace Vans
 {
+const std::vector<std::string>& VansTimelineEventFirePolicies()
+{
+	static const std::vector<std::string> policies{
+		"ForwardOnly", "BackwardOnly", "Both", "ExactSeek",
+		"OncePerPlayback", "OncePerLoop", "EveryCrossing"
+	};
+	return policies;
+}
+
 const VansSerializedValue* VansTimelineFindSourceField(
 	const VansSerializedValue& object,
 	const std::string& name)
 {
 	return FindObjectField(object, name);
+}
+
+VansSerializedValue VansMergeTimelineExtensionData(
+	const VansSerializedValue& base, const VansSerializedValue& overrides)
+{
+	if (base.kind != VansSerializedValue::Kind::Object ||
+		overrides.kind != VansSerializedValue::Kind::Object) return overrides;
+	VansSerializedValue result = base;
+	for (const auto& [name, value] : overrides.objectFields)
+		SetSerializedObjectField(result, name, value);
+	return result;
 }
 
 bool VansTimelineDecodeSourceValue(

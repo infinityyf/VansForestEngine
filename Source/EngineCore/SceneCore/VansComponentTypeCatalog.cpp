@@ -2,6 +2,7 @@
 #include "VansComponentTypeCatalog.h"
 #include "VansSceneHairPhysicsConfig.h"
 #include "VansSceneClothConfig.h"
+#include "VansSceneLightComponentConfig.h"
 
 #include "../AssetCore/Serialization/VansSerializedValue.h"
 #include "../GameplayActionSchema/VansGameplayActionHostAuthoring.h"
@@ -172,7 +173,8 @@ Value DefaultDirectionalLight()
 	return Value::Object({
 		{ "cookie", LightCookie() },
 		{ "color", Vec3(1.0, 1.0, 1.0) },
-		{ "intensity", Value::Float(1.0) }
+		{ "intensity", Value::Float(1.0) },
+		{ "sceneDirectScale", Value::Float(VansDefaultSceneDirectScale) }
 	});
 }
 
@@ -209,7 +211,7 @@ Value DefaultRectLight()
 	std::vector<std::pair<std::string, Value>> fields{
 		{ "cookie", LightCookie() },
 		{ "color", Vec3(1.0, 1.0, 1.0) },
-		{ "intensity", Value::Float(1.0) },
+		{ "luminousFluxLumens", Value::Float(1000.0) },
 		{ "width", Value::Float(1.0) },
 		{ "height", Value::Float(1.0) },
 		{ "range", Value::Float(10.0) },

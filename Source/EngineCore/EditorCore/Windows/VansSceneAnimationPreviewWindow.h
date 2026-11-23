@@ -12,6 +12,7 @@
 #include <vector>
 
 struct ImVec2;
+namespace Vans { struct VansOpenAssetDocument; }
 namespace Vans::EditorAPI { class IAnimationPreviewEditorAPI; }
 
 namespace VansGraphics
@@ -49,12 +50,16 @@ namespace VansGraphics
 		void StartPreview(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
 		void StopPreview();
 		bool LoadAnimatorDocument(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
-		void ResetParameterValues();
+		const std::string& GetIKAnimatorGuid() const;
+		Vans::EditorAPI::AnimatorDocumentDTO* GetIKAnimatorDocument();
+		void ChangeAnimatorHistory(Vans::EditorAPI::IEngineEditorAPI& api, bool redo);
+		void RefreshParameterControls(bool keepValues);
 		void DrawSessionControls(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		void DrawParameters(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		void DrawGraphSetsAndSlots(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		void DrawTransformIKEditor(Vans::EditorAPI::IEngineEditorAPI& editorAPI);
-		void DrawGoalFields(int id, Vans::EditorAPI::AnimationGoalDefinitionDTO& goal);
+		void DrawGoalFields(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI,
+			int id, Vans::EditorAPI::AnimationGoalDefinitionDTO& goal);
 		void DrawIKGraphEditor(Vans::EditorAPI::IEngineEditorAPI& api);
 		void DrawPreviewHistory(Vans::EditorAPI::IEngineEditorAPI& api);
 		std::size_t m_SelectedBinding = 0;
@@ -74,6 +79,8 @@ namespace VansGraphics
 		bool DrawAttachmentPoseEditor(Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI);
 		void DrawAttachmentTransform(Vans::EditorAPI::IEngineEditorAPI& editorAPI, bool showPose);
 		void DrawSceneHandleControls();
+		std::shared_ptr<Vans::VansOpenAssetDocument> StageRigDocument(
+			const Vans::EditorAPI::AnimationPreviewSavePreparation& preparation);
 		bool SaveRigChanges(
 			Vans::EditorAPI::IEngineEditorAPI& editorAPI,
 			const char* successMessage);
@@ -94,16 +101,21 @@ namespace VansGraphics
 		std::vector<std::string> m_AppliedTargetTransforms;
 		bool m_AnimatorDraftDirty = false;
 		std::uint64_t m_AnimatorDocumentStateId = 0;
+		std::uint64_t m_TargetAnimatorDocumentStateId = 0;
 		std::uint64_t m_RigDocumentStateId = 0;
 		bool m_IsOpen = false;
 		Vans::EditorAPI::IAnimationPreviewEditorAPI* m_ActivePreviewAPI = nullptr;
 		Vans::EditorAPI::AnimationPreviewSessionId m_SessionId = 0;
 		std::string m_SelectedAnimatorGuid;
-		std::string m_SelectedAnimatorLabel = "Choose Animator...";
+		std::string m_SelectedAnimatorLabel = u8"选择 Animator…";
 		std::string m_SelectedEntityGuid;
 		std::string m_SelectedAnimationComponentGuid;
-		std::string m_SelectedRigLabel = "Choose Scene Skeleton...";
+		std::string m_SelectedRigLabel = u8"选择场景骨架…";
 		std::unique_ptr<Vans::EditorAPI::AnimatorDocumentDTO> m_AnimatorDocument;
+		std::vector<Vans::EditorAPI::AnimatorParameterDTO> m_PreviewParameters;
+		std::unique_ptr<Vans::EditorAPI::AnimatorDocumentDTO> m_TargetAnimatorDocument;
+		std::string m_TargetAnimatorGuid;
+		std::string m_TargetAnimatorLabel;
 		Vans::EditorAPI::AnimationPreviewSnapshot m_Snapshot;
 		Vans::EditorAPI::AnimationPreviewRigSnapshot m_RigSnapshot;
 		std::vector<Vans::EditorAPI::AnimationPreviewSceneEntitySnapshot>
@@ -119,12 +131,12 @@ namespace VansGraphics
 		Vans::EditorAPI::RuntimeParentKind m_SelectedBindParentKind =
 			Vans::EditorAPI::RuntimeParentKind::None;
 		std::string m_SelectedAttachmentGuid;
-		std::string m_SelectedGraphSetId;
 		std::string m_SelectedSlotId;
 		std::string m_SelectedClipName;
 		std::string m_Message;
 		bool m_Playing = true;
 		float m_Speed = 1.0f;
+		float m_FooterHeight = 0.0f;
 		Vans::EditorAPI::RuntimeReparentTransformPolicy m_BindPolicy =
 			Vans::EditorAPI::RuntimeReparentTransformPolicy::Snap;
 		Vans::EditorAPI::RuntimeTransformSpace m_SocketEditSpace =

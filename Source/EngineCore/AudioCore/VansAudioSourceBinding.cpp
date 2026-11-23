@@ -51,6 +51,14 @@ bool VansAudioSourceBinding::Bind(
     VansAudioNode* resource,
     std::string sourceName)
 {
+    if (sourceName.empty() && !resource && manager)
+    {
+        // An unassigned component can acquire its first source later.
+        Clear();
+        m_Manager = manager;
+        return true;
+    }
+
     std::unique_ptr<VansAudioVoice> voice = CreateVoice(resource);
     if (!voice)
         return false;

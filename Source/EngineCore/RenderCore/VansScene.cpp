@@ -769,12 +769,15 @@ void VansGraphics::VansScene::RegistRenderNode(VansRenderNode* renderNode, Rende
         break;
 	case OPAQUE_NODE:
 		m_OpaqueRenderNodes.push_back(renderNode);
+		m_MainRenderProxySourcesDirty = true;
 		break;
 	case HAIR_NODE:
 		m_HairRenderNodes.push_back(renderNode);
+		m_MainRenderProxySourcesDirty = true;
 		break;
 	case FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE:
 		m_ForwardOpaquePreAtmosphereRenderNodes.push_back(renderNode);
+		m_MainRenderProxySourcesDirty = true;
 		break;
     case TERRAIN_NODE:
         m_TerrainRenderNode = renderNode;
@@ -784,6 +787,7 @@ void VansGraphics::VansScene::RegistRenderNode(VansRenderNode* renderNode, Rende
         break;
     case TRANSPARENT_NODE:
 		m_TransParentRenderNodes.push_back(renderNode);
+		m_MainRenderProxySourcesDirty = true;
 		break;
     case POSTPROCESS_NODE:
 		m_PostProcessRenderNodes.push_back(renderNode);
@@ -793,6 +797,7 @@ void VansGraphics::VansScene::RegistRenderNode(VansRenderNode* renderNode, Rende
         break;
     case DECAL_NODE:
         m_DecalRenderNodes.push_back(renderNode);
+        m_MainRenderProxySourcesDirty = true;
         break;
 	default:
 		break;
@@ -862,6 +867,8 @@ void VansGraphics::VansScene::CreateGlobalDescriptorSet(VkDevice device)
         throw std::runtime_error("Failed to allocate both frame global descriptor sets");
     m_GlobalDescriptorSets = std::move(sets);
     m_GlobalDescriptorSet = m_GlobalDescriptorSets[0];
+    if (auto* backend = static_cast<VansVKDevice*>(m_GraphicsDevice))
+        backend->ProjectRenderPassRuntime().ResetOutputBindings();
 
 	VansSurfaceWeatherFrameGPU neutralWeather;
 	for (VansVKBuffer& buffer : m_SurfaceWeatherFrameBuffers)
@@ -1191,19 +1198,21 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
     descManager->CommitDescriptorUpdates();
     if (!m_MaterialManager.ApplyGlobalBindlessBindings(vkDevice->GetLogicDevice(), globalSet, slot))
         throw std::runtime_error("Global bindless texture initialization failed.");
-    if (!BindProjectRenderPassOutputs(globalSet))
+    if (!BindProjectRenderPassOutputs(slot))
         throw std::runtime_error("Project RenderTexture descriptor initialization failed.");
 }
 
-bool VansGraphics::VansScene::BindProjectRenderPassOutputs(VkDescriptorSet globalSet)
+bool VansGraphics::VansScene::BindProjectRenderPassOutputs(std::uint32_t slot)
 {
     VANS_ASSERT_RENDER_THREAD();
     auto* device=static_cast<VansVKDevice*>(m_GraphicsDevice);
     auto* texture=static_cast<VansTexture*>(GetTextureAsset("defaultMetal"));
-    if (!device || !texture) return false;
-    auto& neutral=texture->GetImage();
-    return device->ProjectRenderPassRuntime().BindOutputDescriptors(device->GetLogicDevice(),globalSet,
-        {neutral.GetSampler(),neutral.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    if (!device || !texture || slot >= m_GlobalDescriptorSets.size()) return false;
+    auto& neutral = texture->GetImage();
+    const auto result = device->ProjectRenderPassRuntime().BindOutputDescriptors(
+        device->GetLogicDevice(), slot, m_GlobalDescriptorSets[slot],
+        {neutral.GetSampler(), neutral.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    return result != VansProjectRenderPassRuntime::OutputBindingResult::Invalid;
 }
 
 // TileLight bindings are written after resolution-dependent buffers are allocated.
@@ -1264,16 +1273,61 @@ void VansGraphics::VansScene::WriteSkyLightingDescriptors(VkDescriptorSet global
         {{sky.SH().GetNativeBuffer(), 0, sky.SH().GetBufferSize()}});
 }
 
+VansGraphics::VansAtmosphereLightingFrame VansGraphics::VansScene::BuildAtmosphereLightingFrame(
+    const VansPreparedDirectionalLighting& prepared) const
+{
+    VansAtmosphereLightingFrame frame{};
+	const auto& lights = m_LightManager.GetDirectionLights();
+	const bool hasPreparedMainLight = prepared.valid && !prepared.sceneLights.empty();
+	const VansCelestialLightingState& preparedMainLight =
+		prepared.mainCelestial;
+	frame.preparedMainLightDirectionAndValidity = glm::vec4(
+		glm::normalize(preparedMainLight.direction), hasPreparedMainLight ? 1.0f : 0.0f);
+	frame.preparedMainLightColorAndIntensity = glm::vec4(
+		glm::max(preparedMainLight.color, glm::vec3(0.0f)),
+		(glm::max)(preparedMainLight.intensity, 0.0f));
+
+	for (std::size_t bodyIndex = 0;
+		bodyIndex < m_EnvironmentSettings.physicalAtmosphere.celestialBodies.size() &&
+		bodyIndex < VansMaxCelestialBodies;
+		++bodyIndex)
+	{
+		const auto& body = m_EnvironmentSettings.physicalAtmosphere.celestialBodies[bodyIndex];
+		const VansScriptObject* object = FindObjectByGuid(body.lightEntityId);
+		const auto* component = object
+			? object->GetComponent<VansScriptDirectionalLightComponent>() : nullptr;
+		if (!component || component->m_LightIndex < 0 ||
+			static_cast<std::size_t>(component->m_LightIndex) >= lights.size())
+		{
+			continue;
+		}
+		const VansDirectionalLight& light = lights[component->m_LightIndex];
+		const glm::vec3 direction = glm::normalize(light.m_Direction);
+		const glm::vec3 irradiance = glm::max(light.m_Color * light.m_Intensity, glm::vec3(0.0f));
+		auto& gpuBody = frame.celestialBodies[bodyIndex];
+		gpuBody.directionAndValidity = glm::vec4(direction, 1.0f);
+		gpuBody.topOfAtmosphereIrradiance = glm::vec4(irradiance, 0.0f);
+		gpuBody.diskParameters = glm::vec4(
+			body.disk.enabled ? body.disk.angularRadiusRadians : 0.0f,
+			body.disk.featherRadians,
+			body.disk.radianceScale,
+			body.disk.occlusionStrength);
+	}
+    return frame;
+}
+
 bool VansGraphics::VansScene::PrepareSkyLighting(VansVKDevice& device)
 {
     if (!m_AtmosphereSystem || !m_VolumetricCloudSystem) return false;
     auto& command = device.GetImmediateGraphicsCommandBuffer();
+    SyncLightTransforms();
+    const auto prepared = m_LightManager.PrepareDirectionalLighting();
+    if (!prepared.valid) return false;
+    const auto lighting = BuildAtmosphereLightingFrame(prepared);
     if (m_EnvironmentSettings.skyLighting.enabled)
     {
-        SyncLightTransforms();
-        m_LightManager.RefreshDerivedLightingState();
         if (!command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)) return false;
-        const bool wroteLuts = m_AtmosphereSystem->RecordStaticLutUpdates(command, 0);
+        const bool wroteLuts = m_AtmosphereSystem->RecordStaticLutUpdates(command, 0, lighting);
         const bool submitted = command.EndCommandBufferRecord() && (!wroteLuts ||
             VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), device.GetLogicDevice(),
                 {command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence));
@@ -1286,7 +1340,7 @@ bool VansGraphics::VansScene::PrepareSkyLighting(VansVKDevice& device)
     }
     auto& sky = m_MaterialManager.m_SkyLighting;
     if (!sky.Initialize(device, command, *m_AtmosphereSystem, *m_VolumetricCloudSystem,
-            m_EnvironmentSettings.skyLighting)) return false;
+            m_EnvironmentSettings.skyLighting, lighting)) return false;
     PublishSkyLightingDescriptors();
     return true;
 }
@@ -1362,11 +1416,6 @@ bool VansGraphics::VansScene::BindFrameDescriptorSetsForSlot(
 		});
 	}
 	return true;
-}
-
-void VansGraphics::VansScene::PlayAllSceneVideos()
-{
-    m_VideoManager.PlayAll();
 }
 
 void VansGraphics::VansScene::SetWaterRuntimeConfig(const VansWaterConfig& config, VansWaterMaterial* material)
@@ -1568,7 +1617,9 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 		if (!m_RenderProxyHandleAllocator.Release(binding.handle))
 			VANS_LOG_ERROR("[VansScene] Failed to release render proxy handle during scene unload.");
 	}
+	m_MainRenderProxySources.clear();
 	m_MainRenderProxyBindings.clear();
+	m_MainRenderProxySourcesDirty = true;
 	if (m_AIWorld)
 		m_AIWorld->Shutdown();
 	if (m_NavigationRuntime)
@@ -1941,6 +1992,8 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	// ── 19. 停止所有音频播放（音频为项目级资源，不释放已解码数据）────────
     VANS_UNLOAD_STEP(19, "Stop project audio");
 	m_AudioManager.StopAll();
+    m_SceneProjectGeneration = 0;
+    m_SceneProjectRepository = nullptr;
     m_SceneState = VansSceneState::Empty;
 
 	VANS_LOG("[VansScene] Scene unloaded");
@@ -1949,6 +2002,8 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 void VansGraphics::VansScene::UnloadProjectResources(VansVKDevice* device)
 {
     VANS_ASSERT_MAIN_THREAD();
+    // 项目关闭释放 CPU 缓存持有的几何/地形/模板租约，普通场景重载不清理。
+    if (device) device->GetRayTracingContext().SetFixedWorldLayoutReuse(false);
     m_ProjectRenderPasses.Clear();
 	// GPU/RenderThread barrier 由上层场景切换或关闭编排统一建立。Scene 只负责
 	// 项目资源所有权释放，不能绕过 VansRenderSystem 再制造 device-wide stall。
@@ -1959,9 +2014,8 @@ void VansGraphics::VansScene::UnloadProjectResources(VansVKDevice* device)
     m_VideoManager.Clear();
     m_AudioManager.Clear();
 
-    // Shaders are owned by VansShaderManager. The scene shader list is only the legacy
-    // scene lookup view used by GetShaderAsset(), so do not delete entries here.
     m_AssetRegistry.ClearShaders();
+    VansShaderManager::Get().ReleaseProjectShaderProgramsAtIdle();
 
     for (auto* texture : m_AssetRegistry.GetTextures())
     {
@@ -2037,7 +2091,7 @@ void VansGraphics::VansScene::DiscardPendingVegetationUpdates()
 
 // ============================================================
 // SyncLightTransforms — 将 ScriptObject 的 Transform 同步到灯光数据
-// 每帧在 UpdateLightShadowMatrixData 前调用。
+// 每帧在方向光值准备前调用。
 // 约定：Transform 旋转 ZYX 顺序。方向光保持原有约定；SpotLight 的 GPU
 //        m_Direction 存储“受光点指向灯”的方向，实际光线沿对象本地 -Z 传播。
 // ============================================================
@@ -2051,7 +2105,8 @@ std::vector<uint32_t> VansGraphics::VansScene::CollectReflectionBakeLightSlots()
         return world.IsComponentEffectivelyEnabled(world.FindComponentOwnedBy(entity, type));
     };
     for (const auto entity : world.CollectComponentOwners<Vans::VansRuntimeLightComponent>(
-        {Vans::VansRuntimeComponentType_PointLight, Vans::VansRuntimeComponentType_SpotLight}))
+        {Vans::VansRuntimeComponentType_PointLight, Vans::VansRuntimeComponentType_SpotLight,
+         Vans::VansRuntimeComponentType_RectLight}))
     {
         bool moves = false;
         for (auto ancestor = entity; const auto* record = world.Entities().Get(ancestor); ancestor = record->parent)
@@ -2074,14 +2129,15 @@ std::vector<uint32_t> VansGraphics::VansScene::CollectReflectionBakeLightSlots()
         for (auto component : world.CollectComponentsOwnedBy(entity))
         {
             const bool point = component.typeId == Vans::VansRuntimeComponentType_PointLight;
-            if ((!point && component.typeId != Vans::VansRuntimeComponentType_SpotLight) ||
+            const bool rect = component.typeId == Vans::VansRuntimeComponentType_RectLight;
+            if ((!point && !rect && component.typeId != Vans::VansRuntimeComponentType_SpotLight) ||
                 !world.IsComponentEffectivelyEnabled(component)) continue;
             const auto* light = GetRuntimeComponentPayload<Vans::VansRuntimeLightComponent>(
                 world, component, component.typeId);
             if (!light || light->lightManager != &m_LightManager || light->lightIndex < 0 ||
-                uint32_t(light->lightIndex) >= (point ? VANS_MAX_POINT_LIGHTS : VANS_MAX_SPOT_LIGHTS))
+                uint32_t(light->lightIndex) >= (point ? VANS_MAX_POINT_LIGHTS : rect ? VANS_MAX_RECT_LIGHTS : VANS_MAX_SPOT_LIGHTS))
                 continue;
-            slots.push_back((point ? LIGHT_COOKIE_POINT_OFFSET : LIGHT_COOKIE_SPOT_OFFSET) + light->lightIndex);
+            slots.push_back((point ? LIGHT_COOKIE_POINT_OFFSET : rect ? LIGHT_COOKIE_RECT_OFFSET : LIGHT_COOKIE_SPOT_OFFSET) + light->lightIndex);
         }
     }
     std::sort(slots.begin(), slots.end());
@@ -2094,29 +2150,26 @@ void VansGraphics::VansScene::SyncLightTransforms()
     if (!m_RuntimeWorld)
         return;
 
-    for (Vans::VansEntityHandle entity : m_RuntimeWorld->CollectComponentOwners<Vans::VansRuntimeLightComponent>(
-        { Vans::VansRuntimeComponentType_DirectionalLight, Vans::VansRuntimeComponentType_PointLight,
-            Vans::VansRuntimeComponentType_SpotLight, Vans::VansRuntimeComponentType_RectLight }))
+    // 灯光 payload 与 owner 已在各 typed storage 中逐项对齐；禁用组件仍按原行为同步。
+    for (const auto type : { Vans::VansRuntimeComponentType_DirectionalLight, Vans::VansRuntimeComponentType_PointLight,
+        Vans::VansRuntimeComponentType_SpotLight, Vans::VansRuntimeComponentType_RectLight })
     {
-        const std::uint32_t transformId = ResolveRuntimeEntityTransformId(*m_RuntimeWorld, entity);
-        if (!Vans::VansTransformStore::IsAllocated(transformId))
+        const auto* storage = m_RuntimeWorld->FindStorage<Vans::VansRuntimeLightComponent>(type);
+        if (!storage)
             continue;
-
-        const auto& t = Vans::VansTransformStore::Read(transformId);
-        const std::vector<Vans::VansComponentHandle> components =
-            m_RuntimeWorld->CollectComponentsOwnedBy(entity);
-        for (Vans::VansComponentHandle component : components)
+        const auto& headers = storage->Headers();
+        const auto& runtimeLights = storage->DenseData();
+        for (std::size_t index = 0; index < runtimeLights.size(); ++index)
         {
-            if (component.typeId != Vans::VansRuntimeComponentType_DirectionalLight &&
-                component.typeId != Vans::VansRuntimeComponentType_PointLight &&
-                component.typeId != Vans::VansRuntimeComponentType_SpotLight &&
-                component.typeId != Vans::VansRuntimeComponentType_RectLight)
+            const auto entity = headers[index].owner;
+            if (!m_RuntimeWorld->IsAlive(entity))
                 continue;
-            const auto* runtimeLight = GetRuntimeComponentPayload<Vans::VansRuntimeLightComponent>(
-                *m_RuntimeWorld,
-                component,
-                component.typeId);
-            if (!runtimeLight || !runtimeLight->lightManager || runtimeLight->lightIndex < 0)
+            const std::uint32_t transformId = ResolveRuntimeEntityTransformId(*m_RuntimeWorld, entity);
+            if (!Vans::VansTransformStore::IsAllocated(transformId))
+                continue;
+            const auto& t = Vans::VansTransformStore::Read(transformId);
+            const auto* runtimeLight = &runtimeLights[index];
+            if (!runtimeLight->lightManager || runtimeLight->lightIndex < 0)
                 continue;
 
             glm::mat4 cookieWorld = glm::translate(glm::mat4(1.0f), t.m_Position);
@@ -2127,7 +2180,7 @@ void VansGraphics::VansScene::SyncLightTransforms()
             if (VansLightCookieOffset(cookieKind) + runtimeLight->lightIndex < VANS_LIGHT_COOKIE_COUNT)
                 runtimeLight->lightManager->SetCookieTransform(cookieKind, runtimeLight->lightIndex, cookieWorld);
 
-            if (component.typeId == Vans::VansRuntimeComponentType_DirectionalLight)
+            if (type == Vans::VansRuntimeComponentType_DirectionalLight)
             {
                 auto& lights = runtimeLight->lightManager->GetDirectionLights();
                 if (runtimeLight->lightIndex >= (int)lights.size())
@@ -2142,7 +2195,7 @@ void VansGraphics::VansScene::SyncLightTransforms()
                 continue;
             }
 
-            if (component.typeId == Vans::VansRuntimeComponentType_PointLight)
+            if (type == Vans::VansRuntimeComponentType_PointLight)
             {
                 auto& lights = runtimeLight->lightManager->GetPointLights();
                 if (runtimeLight->lightIndex < (int)lights.size())
@@ -2150,7 +2203,7 @@ void VansGraphics::VansScene::SyncLightTransforms()
                 continue;
             }
 
-            if (component.typeId == Vans::VansRuntimeComponentType_SpotLight)
+            if (type == Vans::VansRuntimeComponentType_SpotLight)
             {
                 auto& lights = runtimeLight->lightManager->GetSpotLight();
                 if (runtimeLight->lightIndex >= (int)lights.size())
@@ -2169,7 +2222,7 @@ void VansGraphics::VansScene::SyncLightTransforms()
                 continue;
             }
 
-            if (component.typeId == Vans::VansRuntimeComponentType_RectLight)
+            if (type == Vans::VansRuntimeComponentType_RectLight)
             {
                 auto& lights = runtimeLight->lightManager->GetRectLights();
                 if (runtimeLight->lightIndex >= (int)lights.size())
@@ -2185,6 +2238,7 @@ void VansGraphics::VansScene::SyncLightTransforms()
                 lights[runtimeLight->lightIndex].m_Right    = right;
                 lights[runtimeLight->lightIndex].m_Up       = up;
                 lights[runtimeLight->lightIndex].m_Normal   = forward;
+                lights[runtimeLight->lightIndex].m_WorldScale = glm::abs(glm::vec2(t.m_Scale));
             }
         }
     }
@@ -2277,15 +2331,13 @@ void VansGraphics::VansScene::UpdateAudioComponents(float deltaTime)
         candidate.maxDistance = source->GetMaxDistance();
         candidate.effectiveGain =
             source->GetVolume() *
-            m_AudioManager.GetEffectiveBusGain(source->GetBusName());
+            m_AudioManager.GetFrameBusGain(*source);
 
         voiceCandidates.push_back(candidate);
     }
 
     const VansEngine::AudioVoiceSelection voiceSelection =
         VansEngine::SelectAudioVoices(voiceCandidates, m_AudioVoiceBudgetSettings);
-    std::vector<std::string> activeAudioBuses;
-    m_AudioManager.BeginVoiceLeaseFrame();
     for (std::size_t i = 0; i < audioEntries.size(); ++i)
     {
         auto* source = audioEntries[i].audio->sourceBinding->GetVoice();
@@ -2301,9 +2353,8 @@ void VansGraphics::VansScene::UpdateAudioComponents(float deltaTime)
             hardwareActiveBefore,
             source->IsHardwareVoiceActive());
         if (candidate.playing && candidate.objectActive && candidate.componentEnabled && activeVoice)
-            activeAudioBuses.push_back(source->GetBusName());
+            m_AudioManager.SubmitSelectedDuckingVoice(*source);
     }
-    m_AudioManager.UpdateDucking(activeAudioBuses);
 
     for (RuntimeAudioEntry& entry : audioEntries)
     {
@@ -2312,11 +2363,7 @@ void VansGraphics::VansScene::UpdateAudioComponents(float deltaTime)
         if (!source || !source->IsBound())
             continue;
 
-        source->SetBusGain(
-            m_AudioManager.GetEffectiveBusGain(source->GetBusName()));
-        source->SetBusLowpassHighFrequencyGain(
-            m_AudioManager.GetEffectiveBusLowpassHighFrequencyGain(
-                source->GetBusName()));
+        m_AudioManager.ApplyVoiceMix(*source);
         source->Tick();
         if (!source->GetSpatial())
         {
@@ -2506,6 +2553,44 @@ void VansGraphics::VansScene::ReleaseAudioSourceBindings()
     }
 }
 
+VansEngine::AudioReverbZoneState VansGraphics::VansScene::MakeAudioReverbZoneState(
+    const Vans::VansRuntimeAudioReverbZoneComponent& zone,
+    const Vans::VansTransform& transform)
+{
+    VansEngine::AudioReverbZoneState zoneState;
+    zoneState.shape = VansEngine::AudioReverbZoneShapeFromString(zone.shape);
+    zoneState.centerX = transform.m_Position.x;
+    zoneState.centerY = transform.m_Position.y;
+    zoneState.centerZ = transform.m_Position.z;
+    glm::mat4 zoneRotation = glm::mat4(1.0f);
+    zoneRotation = glm::rotate(zoneRotation, glm::radians(transform.m_Rotation.z), glm::vec3(0.0f, 0.0f, 1.0f));
+    zoneRotation = glm::rotate(zoneRotation, glm::radians(transform.m_Rotation.y), glm::vec3(0.0f, 1.0f, 0.0f));
+    zoneRotation = glm::rotate(zoneRotation, glm::radians(transform.m_Rotation.x), glm::vec3(1.0f, 0.0f, 0.0f));
+    const glm::vec3 zoneRight = glm::normalize(glm::vec3(zoneRotation[0]));
+    const glm::vec3 zoneUp = glm::normalize(glm::vec3(zoneRotation[1]));
+    const glm::vec3 zoneForward = glm::normalize(glm::vec3(zoneRotation[2]));
+    zoneState.rightX = zoneRight.x;
+    zoneState.rightY = zoneRight.y;
+    zoneState.rightZ = zoneRight.z;
+    zoneState.upX = zoneUp.x;
+    zoneState.upY = zoneUp.y;
+    zoneState.upZ = zoneUp.z;
+    zoneState.forwardX = zoneForward.x;
+    zoneState.forwardY = zoneForward.y;
+    zoneState.forwardZ = zoneForward.z;
+    zoneState.radius = zone.radius;
+    zoneState.halfExtentX = zone.halfExtentX;
+    zoneState.halfExtentY = zone.halfExtentY;
+    zoneState.halfExtentZ = zone.halfExtentZ;
+    zoneState.fadeDistance = zone.fadeDistance;
+    zoneState.wetGain = zone.wetGain;
+    zoneState.priority = zone.priority;
+    zoneState.preset = VansEngine::AudioReverbPresetFromString(zone.preset);
+    zoneState.presetParameters = zone.presetParameters;
+    zoneState.overridePresetParameters = zone.overridePresetParameters;
+    return zoneState;
+}
+
 void VansGraphics::VansScene::UpdateAudioReverbEnvironment(float deltaTime)
 {
     auto& audioSystem = VansEngine::VansAudioSystem::GetInstance();
@@ -2544,38 +2629,7 @@ void VansGraphics::VansScene::UpdateAudioReverbEnvironment(float deltaTime)
                 continue;
 
             hasZone = true;
-            VansEngine::AudioReverbZoneState zoneState;
-            zoneState.shape = VansEngine::AudioReverbZoneShapeFromString(zone->shape);
-            zoneState.centerX = transform.m_Position.x;
-            zoneState.centerY = transform.m_Position.y;
-            zoneState.centerZ = transform.m_Position.z;
-            glm::mat4 zoneRotation = glm::mat4(1.0f);
-            zoneRotation = glm::rotate(zoneRotation, glm::radians(transform.m_Rotation.z), glm::vec3(0.0f, 0.0f, 1.0f));
-            zoneRotation = glm::rotate(zoneRotation, glm::radians(transform.m_Rotation.y), glm::vec3(0.0f, 1.0f, 0.0f));
-            zoneRotation = glm::rotate(zoneRotation, glm::radians(transform.m_Rotation.x), glm::vec3(1.0f, 0.0f, 0.0f));
-            const glm::vec3 zoneRight = glm::normalize(glm::vec3(zoneRotation[0]));
-            const glm::vec3 zoneUp = glm::normalize(glm::vec3(zoneRotation[1]));
-            const glm::vec3 zoneForward = glm::normalize(glm::vec3(zoneRotation[2]));
-            zoneState.rightX = zoneRight.x;
-            zoneState.rightY = zoneRight.y;
-            zoneState.rightZ = zoneRight.z;
-            zoneState.upX = zoneUp.x;
-            zoneState.upY = zoneUp.y;
-            zoneState.upZ = zoneUp.z;
-            zoneState.forwardX = zoneForward.x;
-            zoneState.forwardY = zoneForward.y;
-            zoneState.forwardZ = zoneForward.z;
-            zoneState.radius = zone->radius;
-            zoneState.halfExtentX = zone->halfExtentX;
-            zoneState.halfExtentY = zone->halfExtentY;
-            zoneState.halfExtentZ = zone->halfExtentZ;
-            zoneState.fadeDistance = zone->fadeDistance;
-            zoneState.wetGain = zone->wetGain;
-            zoneState.priority = zone->priority;
-            zoneState.preset = VansEngine::AudioReverbPresetFromString(zone->preset);
-            zoneState.presetParameters = zone->presetParameters;
-            zoneState.overridePresetParameters = zone->overridePresetParameters;
-
+            const auto zoneState = MakeAudioReverbZoneState(*zone, transform);
             const VansEngine::AudioReverbZoneEvaluation evaluation =
                 VansEngine::EvaluateReverbZone(listener.x, listener.y, listener.z, zoneState);
             evaluations.push_back(evaluation);
@@ -3384,7 +3438,12 @@ void VansGraphics::VansScene::RemoveRenderNodeFromVector(VansRenderNode* node)
 	default: return;
     }
     auto it = std::find(vec->begin(), vec->end(), node);
-    if (it != vec->end()) { std::swap(*it, vec->back()); vec->pop_back(); }
+    if (it != vec->end())
+    {
+        std::swap(*it, vec->back());
+        vec->pop_back();
+        m_MainRenderProxySourcesDirty = true;
+    }
 }
 
 void VansGraphics::VansScene::DestroyRegisteredRenderNode(VansRenderNode* node)
@@ -3562,7 +3621,7 @@ bool VansGraphics::VansScene::RemoveLightByIndex(int index, VansLightType type)
 		UpdateLightComponentIndex(lastIndex, index, type);
 
 	if (releasedTextureSlot >= 0 &&
-		releasedTextureSlot < static_cast<int>(VANS_MAX_RECT_LIGHTS))
+		releasedTextureSlot < static_cast<int>(LIGHT_MAX_RECT_EMISSION_TEXTURE_COUNT))
 	{
 		VansTexture* emissiveArray = m_MaterialManager.GetRuntimeRenderTexture(
 			VansMaterialManager::RT_RECT_LIGHT_EMISSIVE);
@@ -3596,8 +3655,23 @@ bool VansGraphics::VansScene::ApplyRuntimeComponentEnabled(
 	case Vans::VansRuntimeComponentType_NavigationAgent:
 		// 这些纯配置组件的 enabled 权威已由 RuntimeWorld 提交；导航同步消费有效状态。
 		return m_RuntimeWorld->GetComponentHeader(component)!=nullptr;
-	case Vans::VansRuntimeComponentType_Transform:
 	case Vans::VansRuntimeComponentType_Vehicle:
+	{
+		const auto* storage = m_RuntimeWorld->FindStorage<Vans::VansRuntimeVehicleComponent>(component.typeId);
+		const auto* vehicle = storage ? storage->Get(component) : nullptr;
+		if (!vehicle || !vehicle->vehicle)
+			return false;
+		const bool actual = vehicle->vehicle->IsSimulationEnabled();
+		if (actual == effectiveEnabled)
+			return true;
+		const auto* header = m_RuntimeWorld->GetComponentHeader(component);
+		const auto* owner = header ? m_RuntimeWorld->Entities().Get(header->owner) : nullptr;
+		auto* object = owner ? FindObjectByGuid(owner->stableGuid) : nullptr;
+		if (auto* facade = object ? object->GetComponent<VansScriptVehicleComponent>() : nullptr)
+			facade->MirrorRuntimeEnabledState(header->selfEnabled, actual);
+		return false;
+	}
+	case Vans::VansRuntimeComponentType_Transform:
 	case Vans::VansRuntimeComponentType_AudioReverbZone:
 	case Vans::VansRuntimeComponentType_AudioVolume:
 	case Vans::VansRuntimeComponentType_Video:
@@ -3819,25 +3893,64 @@ bool VansGraphics::VansScene::SyncRuntimeAudioComponentFromFacade(VansScriptAudi
 	return true;
 }
 
-bool VansGraphics::VansScene::SyncRuntimeVideoComponentFromFacade(VansScriptVideoComponent& component)
+bool VansGraphics::VansScene::SwitchRuntimeVideoSource(const std::string& componentGuid,
+	const std::string& oldAssetGuid, const std::string& newAssetGuid)
 {
-	if (!m_RuntimeWorld || component.m_ComponentGuid.empty())
+	if (!m_RuntimeWorld || componentGuid.empty())
 		return false;
-
-	const Vans::VansComponentHandle runtimeComponentHandle = m_RuntimeWorld->FindComponentByGuid(
-		component.m_ComponentGuid,
-		Vans::VansRuntimeComponentType_Video);
 	auto* storage = m_RuntimeWorld->FindStorage<Vans::VansRuntimeVideoComponent>(
 		Vans::VansRuntimeComponentType_Video);
-	auto* runtimeComponent = storage ? storage->Get(runtimeComponentHandle) : nullptr;
-	if (!runtimeComponent)
+	auto* component = storage ? storage->Get(m_RuntimeWorld->FindComponentByGuid(
+		componentGuid, Vans::VansRuntimeComponentType_Video)) : nullptr;
+	if (!component || component->assetGuid != oldAssetGuid ||
+		!m_VideoManager.GetByAssetGuid(newAssetGuid))
 		return false;
+	if (oldAssetGuid == newAssetGuid)
+		return true;
 
-	runtimeComponent->assetGuid = component.m_VideoAssetGuid;
-	runtimeComponent->videoTexture = component.m_VideoTex;
-	runtimeComponent->videoManager = component.m_VideoManager;
-	runtimeComponent->bindlessFirstSlot = component.m_BindlessFirstSlot;
+	component->assetGuid = newAssetGuid;
+	if (auto* previous = m_VideoManager.GetByAssetGuid(oldAssetGuid))
+		previous->Pause();
 	return true;
+}
+
+bool VansScriptVideoComponent::SwitchSource(const std::string& assetGuid)
+{
+	std::string source = assetGuid;
+	if (!m_Scene.SwitchRuntimeVideoSource(m_ComponentGuid, m_AssetGuid, source))
+		return false;
+	m_AssetGuid.swap(source);
+	return true;
+}
+
+void VansScriptVideoComponent::Play()
+{
+	if (auto* video = m_Scene.GetVideoManager()->GetByAssetGuid(m_AssetGuid))
+		video->Play();
+}
+
+void VansScriptVideoComponent::Pause()
+{
+	if (auto* video = m_Scene.GetVideoManager()->GetByAssetGuid(m_AssetGuid))
+		video->Pause();
+}
+
+void VansScriptVideoComponent::Stop()
+{
+	if (auto* video = m_Scene.GetVideoManager()->GetByAssetGuid(m_AssetGuid))
+		video->Stop();
+}
+
+bool VansScriptVideoComponent::IsPlaying() const
+{
+	const auto* video = m_Scene.GetVideoManager()->GetByAssetGuid(m_AssetGuid);
+	return video && video->IsPlaying();
+}
+
+bool VansScriptVideoComponent::IsPaused() const
+{
+	const auto* video = m_Scene.GetVideoManager()->GetByAssetGuid(m_AssetGuid);
+	return video && video->IsReady() && !video->IsPlaying();
 }
 
 bool VansGraphics::VansScene::SyncRuntimeParticleComponentFromFacade(VansScriptParticleComponent& component)
@@ -3882,10 +3995,12 @@ bool VansGraphics::VansScene::QueueDestroyEntity(VansScriptObject* obj)
     return true;
 }
 
-Vans::VansProjectileSceneBackend VansGraphics::VansScene::MakeProjectileSceneBackend()
+Vans::VansProjectileSceneBackend VansGraphics::VansScene::MakeProjectileSceneBackend(
+	const Vans::VansAssetObjectRepository& repository)
 {
 	return {
-		[this](const Vans::VansProjectileSpawnRequest& request, std::string& error) { return SpawnPhysicsInstance(request, error); },
+		[this, &repository](const Vans::VansProjectileSpawnRequest& request, std::string& error)
+		{ return SpawnPhysicsInstance(request, repository, error); },
 		[this](Vans::VansEntityHandle entity)
 		{
 			const auto* record = m_RuntimeWorld ? m_RuntimeWorld->Entities().Get(entity) : nullptr;
@@ -3908,7 +4023,8 @@ Vans::VansProjectileSceneBackend VansGraphics::VansScene::MakeProjectileSceneBac
 }
 
 Vans::VansEntityHandle VansGraphics::VansScene::SpawnPhysicsInstance(
-	const Vans::VansProjectileSpawnRequest& request, std::string& error)
+	const Vans::VansProjectileSpawnRequest& request,
+	const Vans::VansAssetObjectRepository& repository, std::string& error)
 {
 	VANS_ASSERT_MAIN_THREAD();
 	VansScriptObject* sourceObject = FindObjectByGuid(request.source);
@@ -3980,7 +4096,7 @@ Vans::VansEntityHandle VansGraphics::VansScene::SpawnPhysicsInstance(
 		auto config = *request.particle;
 		config.playOnAwake = false;
 		VansSceneParticleReservation particleReservation =
-			VansSceneParticleComponentBuilder::Reserve(*this, config);
+			VansSceneParticleComponentBuilder::Reserve(*this, config, repository);
 		VansSceneParticleBuildResult particleBuild;
 		if (particleReservation.IsValid())
 		{
@@ -4148,8 +4264,15 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
     VansGraphics::VansAnimationNode*         animNode     = destroyRefs.animationNode;
     VansEngine::VansPhysicsNode*             physicsNode  = destroyRefs.physicsNode;
     VansEngine::VansCharacterControllerNode* cctNode      = destroyRefs.characterControllerNode;
-    VansEngine::VansPhysicsVehicle*          vehicleNode  =
-        (destroyRefs.vehicle && m_Vehicle == destroyRefs.vehicle) ? m_Vehicle : nullptr;
+    // The facade can already own the vehicle while typed publication is still pending.
+    const auto* vehicleFacade = obj->GetComponent<VansScriptVehicleComponent>();
+    const auto* ownedVehicle = vehicleFacade ? vehicleFacade->m_Vehicle : destroyRefs.vehicle;
+    auto* vehicleNode = ownedVehicle == m_Vehicle ? m_Vehicle : nullptr;
+    if (vehicleNode)
+    {
+        m_RuntimeWorld->SetPostCommitObserver({});
+        vehicleNode->SetSimulationEnabled(false);
+    }
     bool                                     hasRagdoll   = destroyRefs.hasRagdoll;
     int dlightIdx = destroyRefs.directionalLightIndex;
     int plightIdx = destroyRefs.pointLightIndex;

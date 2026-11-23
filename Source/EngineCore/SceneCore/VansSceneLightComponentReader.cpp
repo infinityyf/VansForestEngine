@@ -3,6 +3,7 @@
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 
 #include <cstddef>
+#include <cmath>
 
 namespace Vans
 {
@@ -130,14 +131,22 @@ VansSceneLightCookieConfig DecodeCookieConfig(const VansSerializedValue& lightNo
     return c;
 }
 
-VansSceneDirectionalLightComponentConfig VansSceneLightComponentReader::ReadDirectionalLight(
-	const VansSerializedValue& lightNode)
+bool VansSceneLightComponentReader::ReadDirectionalLight(
+	const VansSerializedValue& lightNode, VansSceneDirectionalLightComponentConfig& outConfig,
+	std::string& outError)
 {
+	if (lightNode.kind != VansSerializedValue::Kind::Object)
+	{ outError = "DirectionalLight.data must be an object"; return false; }
 	VansSceneDirectionalLightComponentConfig config;
+	const auto* scale = FindObjectField(lightNode, "sceneDirectScale");
+	if (!scale || (scale->kind != VansSerializedValue::Kind::Float && scale->kind != VansSerializedValue::Kind::Int) ||
+		!TryNormalizeSceneDirectScale(ReadSerializedNumber(*scale), config.sceneDirectScale))
+	{ outError = "DirectionalLight.sceneDirectScale is required and must be finite within [0, 1]"; return false; }
 	config.cookie = DecodeCookieConfig(lightNode);
 	config.color = ReadOptionalColorField(lightNode);
 	config.intensity = ReadOptionalFloatField(lightNode, "intensity");
-	return config;
+	outConfig = std::move(config);
+	return true;
 }
 
 VansScenePointLightComponentConfig VansSceneLightComponentReader::ReadPointLight(
@@ -169,39 +178,42 @@ VansSceneSpotLightComponentConfig VansSceneLightComponentReader::ReadSpotLight(
 	return config;
 }
 
-VansSceneRectLightComponentConfig VansSceneLightComponentReader::ReadRectLight(
-	const VansSerializedValue& lightNode)
+bool VansSceneLightComponentReader::ReadRectLight(
+    const VansSerializedValue& lightNode,
+    VansSceneRectLightComponentConfig& outConfig, std::string& outError)
 {
-	VansSceneRectLightComponentConfig config;
-	config.cookie = DecodeCookieConfig(lightNode);
-	config.color = ReadOptionalColorField(lightNode);
-	config.intensity = ReadOptionalFloatField(lightNode, "intensity");
-	config.width = ReadOptionalFloatField(lightNode, "width");
-	config.height = ReadOptionalFloatField(lightNode, "height");
-	config.range = ReadOptionalFloatField(lightNode, "range");
-	config.twoSided = ReadOptionalBoolField(lightNode, "two_sided");
-	config.attenuationExp = ReadOptionalFloatField(lightNode, "attenuation_exp");
-	config.textureLodBias = ReadOptionalFloatField(lightNode, "texture_lod_bias");
-	config.emissiveTextureGuid = ReadOptionalStringField(lightNode, "emissive_texture_guid");
-	config.shadow = DecodeShadowConfig(lightNode);
-	return config;
+    if (lightNode.kind != VansSerializedValue::Kind::Object)
+    { outError = "RectLight.data must be an object"; return false; }
+    for (const char* removed : {"intensity", "attenuation_exp"})
+        if (FindObjectField(lightNode, removed))
+        { outError = std::string("RectLight.") + removed + " is removed; use luminousFluxLumens and the shared range window"; return false; }
+    VansSceneRectLightComponentConfig config;
+    config.cookie = DecodeCookieConfig(lightNode);
+    config.color = ReadOptionalColorField(lightNode);
+    if (FindObjectField(lightNode,"color") && !config.color)
+    { outError="RectLight.color must contain three finite nonnegative numbers"; return false; }
+    if (config.color) for (float channel : *config.color)
+        if (!std::isfinite(channel) || channel < 0.0f)
+        { outError="RectLight.color must contain finite nonnegative numbers"; return false; }
+    for (const char* field : {"luminousFluxLumens", "width", "height", "range", "texture_lod_bias"})
+    {
+        const auto number=ReadOptionalFloatField(lightNode,field);
+        if (FindObjectField(lightNode,field) && (!number || !std::isfinite(*number)))
+        { outError=std::string("RectLight.")+field+" must be finite"; return false; }
+        if (number && ((std::string(field)=="luminousFluxLumens" && *number<0.0f) ||
+            ((std::string(field)=="width" || std::string(field)=="height" || std::string(field)=="range") && *number<=0.0f)))
+        { outError=std::string("RectLight.")+field+" is outside the physical range"; return false; }
+    }
+    config.luminousFluxLumens = ReadOptionalFloatField(lightNode, "luminousFluxLumens");
+    config.width = ReadOptionalFloatField(lightNode, "width");
+    config.height = ReadOptionalFloatField(lightNode, "height");
+    config.range = ReadOptionalFloatField(lightNode, "range");
+    config.twoSided = ReadOptionalBoolField(lightNode, "two_sided");
+    config.textureLodBias = ReadOptionalFloatField(lightNode, "texture_lod_bias");
+    config.emissiveTextureGuid = ReadOptionalStringField(lightNode, "emissive_texture_guid");
+    config.shadow = DecodeShadowConfig(lightNode);
+    outConfig=std::move(config);
+    return true;
 }
 
-VansSceneLightComponentConfig VansSceneLightComponentReader::ReadComponents(
-	const VansSerializedValue& components)
-{
-	VansSceneLightComponentConfig config;
-	if (components.kind != VansSerializedValue::Kind::Object)
-		return config;
-
-	if (const VansSerializedValue* lightNode = ReadObjectField(components, "directional_light"))
-		config.directionalLight = ReadDirectionalLight(*lightNode);
-	if (const VansSerializedValue* lightNode = ReadObjectField(components, "point_light"))
-		config.pointLight = ReadPointLight(*lightNode);
-	if (const VansSerializedValue* lightNode = ReadObjectField(components, "spot_light"))
-		config.spotLight = ReadSpotLight(*lightNode);
-	if (const VansSerializedValue* lightNode = ReadObjectField(components, "rect_light"))
-		config.rectLight = ReadRectLight(*lightNode);
-	return config;
-}
 }

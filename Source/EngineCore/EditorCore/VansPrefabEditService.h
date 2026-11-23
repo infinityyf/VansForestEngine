@@ -14,6 +14,12 @@ class IEngineEditorAPI;
 class VansPrefabEditService
 {
 public:
+    struct InstanceState
+    {
+        bool isInstanceRoot = false;
+        bool hasOverrides = false;
+    };
+
     static VansPrefabLookup Lookup(EditorAPI::IAssetAuthoringEditorAPI& api);
     static SceneEditResult Create(EditorAPI::IEngineEditorAPI& api, VansSceneDocument& document,
         VansSceneEditService& edits, const std::string& root, const std::filesystem::path& directory,
@@ -26,6 +32,6 @@ public:
         const std::string& root);
     static SceneEditResult Revert(VansSceneDocument& document, VansSceneEditService& edits,
         const std::string& root, SceneEditLifecycleHooks hooks);
-    static std::string SourceAsset(const VansSceneDocument& document, const std::string& root);
+    static InstanceState InspectInstance(const VansSceneDocument& document, const std::string& root);
 };
 }

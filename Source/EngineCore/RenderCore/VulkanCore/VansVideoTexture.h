@@ -9,6 +9,7 @@
 #include <thread>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace VansEngine
 {
@@ -29,6 +30,7 @@ namespace VansGraphics
         bool recorded=false;
         float radianceChange=0.0f;
         uint32_t arrayLayers=0;
+        double presentationTime=0.0;
     };
 
     // ===========================================================================
@@ -66,23 +68,26 @@ namespace VansGraphics
         void Close();
 
         // ── 每帧驱动 ─────────────────────────────────────────────────────────
-        // deltaTime : 本帧耗时（秒），与 VansTimer::GetLastFrameDelta() 一致
+        // deltaTime : 本帧耗时（秒），与 VansTimer::GetDeltaTime() 一致
         // 返回 true 表示本帧选中了新像素，等待后续 RecordPendingUploads() 上传到 GPU
         bool Tick(double deltaTime);
 
         // ── 播放控制 ─────────────────────────────────────────────────────────
-        void Play()  { m_Playing.store(true);  m_ProducerCv.notify_all(); }
-        void Pause() { m_Playing.store(false); m_ProducerCv.notify_all(); }
+        void Play();
+        void Pause();
         // Stop — 停止播放并将解码位置重置到视频起点
         // 下次调用 Play() 时将从第 0 帧开始播放
         void Stop();
 		bool Seek(double seconds);
+        bool RequestSampleAt(double seconds);
 		void SetPlaybackRate(double rate) { m_PlaybackRate = rate > 0.0 ? rate : 0.0; }
 		double GetPlaybackRate() const { return m_PlaybackRate; }
-		double GetPlayTime() const { return m_PlayTime; }
 		double GetDuration() const { return m_VideoDuration; }
-        bool IsPlaying() const { return m_Playing.load(); }
+        bool IsPlaying() const { return m_Transport.load() == Transport::Playing; }
+        bool IsFinished() const { return m_Finished; }
         bool IsReady()   const { return m_IsReady.load();  }
+        std::uint64_t GetResourceId() const { return m_ResourceId; }
+        double GetSourcePosition() const;
 
         // ── GPU 资源访问 ──────────────────────────────────────────────────────
         // VkImageView / VkSampler 在 Open → Close 整个生命周期内保持不变，
@@ -102,7 +107,13 @@ namespace VansGraphics
         void ResolveRecordedUploads(bool submitted);
 
     private:
+        friend class VansVideoManager;
+        std::uint64_t m_ResourceId = 0;
+        enum class Transport { Paused, Playing, Sampling };
         void DecodeThreadFunc();
+        // Call with both pixel handoff and queue locks held, in that order.
+        void QueueSeekLocked(double seconds);
+        double ClampPosition(double seconds) const;
 
         // ── 将像素数据上传到 GPU（仅渲染命令录制阶段调用）────────────────────
         bool RecordFrameUpload(VansVKCommandBuffer& cmd, uint32_t frameSlot, const uint8_t* pixels, int dataSize);
@@ -122,10 +133,12 @@ namespace VansGraphics
         int  m_Width  = 0;
         int  m_Height = 0;
         bool m_Loop   = true;
+        bool m_AutoPlay = false;
         bool m_IsSrgb = true;
 
         // ── 播放状态 ────────────────────────────────────────────────────────
-        std::atomic<bool> m_Playing  = { false };
+        std::atomic<Transport> m_Transport{ Transport::Paused };
+        bool m_Finished = false;
         std::atomic<bool> m_IsReady  = { false };
         double            m_PlayTime = 0.0; // 当前播放时间（秒），仅主线程写
 		double            m_PlaybackRate = 1.0;
@@ -138,6 +151,15 @@ namespace VansGraphics
         static constexpr int     MAX_QUEUE_SIZE = 4;
         static constexpr int     MAX_FREE_FRAME_BUFFERS = MAX_QUEUE_SIZE + 2;
         std::queue<VideoFrameData> m_FrameQueue;
+        VideoFrameData m_SampleFrame;
+        std::optional<double> m_SamplePresentedTime;
+        std::optional<double> m_SeekRequest;
+        double m_SampleTarget = 0.0;
+        bool m_DecodeEnded = false;
+        bool m_DecodeFailed = false;
+        // Changed under both locks. The worker reads it under the queue lock.
+        // Recording and submit resolution read it under the handoff lock.
+        uint64_t m_TransportEpoch = 0;
         std::vector<std::vector<uint8_t>> m_FreeFrameBuffers;
         VansVKBuffer               m_FrameUploadBuffer;
         bool                       m_FrameUploadBufferReady = false;
@@ -150,14 +172,13 @@ namespace VansGraphics
         std::vector<uint8_t> m_LastFramePixels;
         bool                 m_HasPendingUpload = false;
         bool                 m_UploadRecorded = false;
+        uint64_t             m_RecordedEpoch = 0;
+        double               m_PendingPresentationTime = 0.0;
         float                m_PendingRadianceChange = 0.0f, m_RecordedRadianceChange = 0.0f;
 
         // ── 后台线程 ─────────────────────────────────────────────────────────
         std::thread       m_DecodeThread;
         std::atomic<bool> m_ShouldStop   = { false };
-        // 由 Stop() 设置，通知解码线程执行 seek 回起点并重置 ptsOffset
-        std::atomic<bool> m_NeedRestart  = { false };
-		std::atomic<double> m_SeekRequestSeconds{ -1.0 };
     };
 
 } // namespace VansGraphics

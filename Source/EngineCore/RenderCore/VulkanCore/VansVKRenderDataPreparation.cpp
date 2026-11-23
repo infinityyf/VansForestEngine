@@ -1,5 +1,7 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKDevice.h"
+#include "../../../../EngineAssets/Shaders/Common/SSRResolution.h"
+#include "../../../../EngineAssets/Shaders/TileLight/TileLightBuildShared.h"
 #include "VansVKDescriptorManager.h"
 #include "VansDescriptorSetLayouts.h"
 #include "VansRenderPass.h"
@@ -605,7 +607,7 @@ namespace VansGraphics
 
 			manager->m_RectLightEmissiveArray = new VansTexture();
 			manager->m_RectLightEmissiveArray->InitTextureArray(m_MaintenanceGraphicsCommandBuffer,
-				256, 256, VANS_MAX_RECT_LIGHTS, VK_FORMAT_R8G8B8A8_SRGB, /*generateMip=*/true,
+				256, 256, VANS_MAX_RECT_EMISSION_TEXTURES, VK_FORMAT_R8G8B8A8_SRGB, /*generateMip=*/true,
                 VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
 			manager->RegisterRuntimeRenderTexture(
 				VansMaterialManager::RT_RECT_LIGHT_EMISSIVE, manager->m_RectLightEmissiveArray);
@@ -628,7 +630,7 @@ namespace VansGraphics
             UploadSSGIParams(m_Scene->GetGISettings());
         }
 		const uint32_t tileSize = VansSSGIParameters::ProbeCacheTileSize;
-        if(!manager->m_GIReceiverVisibility.current.GetNativeBuffer())manager->m_GIReceiverVisibility.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
+        if(!manager->m_GIReceiverVisibility.WriteBuffer().GetNativeBuffer())manager->m_GIReceiverVisibility.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
 			(m_RenderWidth + tileSize - 1u) / tileSize, (m_RenderHeight + tileSize - 1u) / tileSize);
 	}
 
@@ -774,12 +776,14 @@ namespace VansGraphics
 	void VansVKDevice::PrepareSSRRenderData()
 	{
 		VansMaterialManager* manager = m_Scene->GetMaterialManager();
+		const auto traceWidth = VansSSRTraceExtent(m_RenderWidth);
+		const auto traceHeight = VansSSRTraceExtent(m_RenderHeight);
 
 		for (const auto& entry : {std::make_pair(VansMaterialManager::RT_SSR_RESULT, VK_FORMAT_R32G32B32A32_SFLOAT),
 		                         std::make_pair(VansMaterialManager::RT_SSR_HIT_DISTANCE, VK_FORMAT_R32_SFLOAT)})
 		{
 			auto* texture = new VansTexture();
-			if (!texture->InitTextureWithoutData(m_MaintenanceGraphicsCommandBuffer, m_RenderWidth, m_RenderHeight, 1,
+			if (!texture->InitTextureWithoutData(m_MaintenanceGraphicsCommandBuffer, traceWidth, traceHeight, 1,
 				entry.second, VK_IMAGE_VIEW_TYPE_2D, false, true))
 			{
 				delete texture;
@@ -850,9 +854,9 @@ namespace VansGraphics
 		// masks. The trace shader skips classified-out lanes before GBuffer reads.
 		constexpr VkDeviceSize ssrTileSize = 8;
 		const VkDeviceSize tileGridWidth =
-			(VkDeviceSize(m_RenderWidth) + ssrTileSize - 1) / ssrTileSize;
+			(VkDeviceSize(traceWidth) + ssrTileSize - 1) / ssrTileSize;
 		const VkDeviceSize tileGridHeight =
-			(VkDeviceSize(m_RenderHeight) + ssrTileSize - 1) / ssrTileSize;
+			(VkDeviceSize(traceHeight) + ssrTileSize - 1) / ssrTileSize;
 		const VkDeviceSize tileCapacity = (std::max)(
 			VkDeviceSize(1), tileGridWidth * tileGridHeight);
 		constexpr VkDeviceSize ssrTileRecordWords = 3u;
@@ -873,7 +877,8 @@ namespace VansGraphics
 			VANS_LOG_ERROR("[VansVKDevice] Failed to create SSR ray-list resources.");
 		}
 
-		VANS_LOG("[SSR] Full-rate trace and temporal=" << m_RenderWidth << "x" << m_RenderHeight);
+		VANS_LOG("[SSR] Trace=" << traceWidth << "x" << traceHeight
+			<< " temporal=" << m_RenderWidth << "x" << m_RenderHeight);
 
 		manager->m_SSRClassifyShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSRClassify");
 		manager->m_SSRPrepareIndirectShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSRPrepareIndirect");
@@ -1249,7 +1254,7 @@ namespace VansGraphics
 	{
 		VansMaterialManager* manager = m_Scene->GetMaterialManager();
 
-		const uint32_t TILE_SIZE = 8;
+		const uint32_t TILE_SIZE = TILE_LIGHT_TILE_SIZE;
 		uint32_t gridX     = (m_RenderWidth  + TILE_SIZE - 1) / TILE_SIZE;
 		uint32_t gridY     = (m_RenderHeight + TILE_SIZE - 1) / TILE_SIZE;
 		uint32_t totalTiles = gridX * gridY;
@@ -1259,7 +1264,7 @@ namespace VansGraphics
 
 		// Offsets/counts plus Point Top-2, Spot Top-1 and Rect Top-1
 		// atlasless screen-space fallback selections.
-		const uint32_t kHeaderStride = 10 * sizeof(uint32_t);
+		const uint32_t kHeaderStride = TILE_LIGHT_HEADER_WORD_COUNT * sizeof(uint32_t);
 		for (auto& frame : manager->m_TileLightFrames)
 			frame.header.CreatVulkanBuffer(
 				m_VansVKLogicDevice,
@@ -1268,17 +1273,23 @@ namespace VansGraphics
 				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-		// --- TileLight Index SSBO: fixed-stride point + spot + rect index slots ---
-		// Point slot for tile T = T * 64; Spot slot = totalTiles*64 + T*64;
-		// Rect  slot           = totalTiles*64 + totalTiles*64 + T*16
-		const uint32_t MAX_PT_PER_TILE   = 64; // matches TILE_LIGHT_MAX_PT_PER_TILE in shader
-		const uint32_t MAX_SP_PER_TILE   = 64; // matches TILE_LIGHT_MAX_SP_PER_TILE in shader
-		const uint32_t MAX_RECT_PER_TILE = 16; // matches TILE_LIGHT_MAX_RECT_PER_TILE in shader
-		const uint32_t indexBufSize      = totalTiles * (MAX_PT_PER_TILE + MAX_SP_PER_TILE + MAX_RECT_PER_TILE) * sizeof(uint32_t);
+		// Complete light membership: one bit per uploaded light, no overflow fallback.
+		const uint32_t indexBufSize = totalTiles * TILE_LIGHT_WORDS_PER_TILE * sizeof(uint32_t);
 		for (auto& frame : manager->m_TileLightFrames)
 			frame.indices.CreatVulkanBuffer(
 				m_VansVKLogicDevice,
 				indexBufSize,
+				VK_FORMAT_R32_SFLOAT,
+				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+		// Per-frame projection data shared by all tiles in the build dispatch.
+		constexpr uint32_t projectedBytes = (LIGHT_MAX_POINT_COUNT + LIGHT_MAX_SPOT_COUNT + LIGHT_MAX_RECT_COUNT)
+			* TILE_LIGHT_PROJECTED_WORD_COUNT * sizeof(uint32_t);
+		for (auto& frame : manager->m_TileLightFrames)
+			frame.projectedLights.CreatVulkanBuffer(
+				m_VansVKLogicDevice,
+				projectedBytes,
 				VK_FORMAT_R32_SFLOAT,
 				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);

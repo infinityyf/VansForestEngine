@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../../EngineAssets/Shaders/BRDF/ReflectionProbeDebug.glsl"
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 37, std430) readonly buffer Queries { vec4 positions[]; };
+layout(set = 0, binding = 38, std430) writeonly buffer Results { vec4 values[]; };
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= positions.length()) return;
+    vec4 query = positions[index];
+    // Projection cases use +Z as the incident direction and encode the expected face.
+    bool projectAcrossBoundary = query.w < 0.0;
+    uint encoded = uint(abs(query.w));
+    uint face = (encoded % 64u) % 6u;
+    float roughness = float((encoded % 64u) / 6u) / float(max(1u, encoded / 64u));
+    const vec3 directions[6] = vec3[](vec3(1,0,0), vec3(-1,0,0), vec3(0,1,0), vec3(0,-1,0), vec3(0,0,1), vec3(0,0,-1));
+    if (ReflectionProbeIsIsolatedDebugView()) roughness = reflectionProbeLightingParams.z;
+    vec3 direction = projectAcrossBoundary ? directions[4] : directions[face];
+    ReflectionProbeSample sampleValue = SampleReflectionProbes(query.xyz, vec3(0,1,0), direction, roughness);
+    vec3 result = ReflectionProbeIsIsolatedDebugView()
+        ? ReflectionProbeDebugRadiance(sampleValue, vec3(0.25, 0.5, 1.0), reflectionProbeDebugView, reflectionProbeLightingParams.w)
+        : sampleValue.specular;
+    values[index] = vec4(result, sampleValue.coverage);
+}

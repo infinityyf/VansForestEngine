@@ -324,7 +324,6 @@ bool VansRagdollSystem::CreateRagdoll(
 	inst.parentIndices = binding.parentIndices;
 	inst.topologicalOrder = binding.topologicalOrder;
 
-	const glm::mat4& rootWorld = pose.rootWorld;
 	PxU32 ragdollCollisionGroup = MakeRagdollCollisionGroup();
 
 	for (size_t bodyIndex = 0; bodyIndex < profile.bodies.size(); ++bodyIndex)
@@ -338,8 +337,9 @@ bool VansRagdollSystem::CreateRagdoll(
 		}
 
 		int boneIndex = boneIt->second;
-		glm::mat4 shapeOffset = MakeTRS(bodyConfig.offsetPosition, bodyConfig.offsetRotation, glm::vec3(1.0f));
-		glm::mat4 bodyWorld = rootWorld * pose.modelTransforms[boneIndex] * shapeOffset;
+		const glm::mat4 boneFrame = MakeBoneFrame(pose, boneIndex);
+		const glm::mat4 shapeOffset = MakeLocalFrame(bodyConfig.offsetPosition, bodyConfig.offsetRotation);
+		const glm::mat4 bodyWorld = boneFrame * shapeOffset;
 		if (!IsFiniteMatrix(bodyWorld))
 		{
 			VANS_LOG_WARN("[Ragdoll] 跳过非法初始矩阵 bone=" << bodyConfig.boneName);
@@ -412,8 +412,8 @@ bool VansRagdollSystem::CreateRagdoll(
 			if (!geometry) return false;
 			PxShape* shape = physics->createShape(*geometry, *material);
 			if (!shape) return false;
-			const glm::mat4 shapeWorld = rootWorld * pose.modelTransforms[boneIndex] * MakeTRS(
-				shapeConfig.offsetPosition, shapeConfig.offsetRotation, glm::vec3(1.0f));
+			const glm::mat4 shapeWorld = boneFrame * MakeLocalFrame(
+				shapeConfig.offsetPosition, shapeConfig.offsetRotation);
 			shape->setLocalPose(pxPose.transformInv(GlmToPx(shapeWorld)));
 			// Animation 模式只屏蔽碰撞掩码，不移除 shape，避免 PhysX broadphase 重插入。
 			shape->setSimulationFilterData(filterData);
@@ -454,8 +454,7 @@ bool VansRagdollSystem::CreateRagdoll(
 		entry.material = material;
 		entry.convexMeshes = std::move(convexMeshes);
 		entry.shapeOffset = shapeOffset;
-		entry.shapeOffsetInverse = PxToGlm(pxPose.transformInv(
-			GlmToPx(rootWorld * pose.modelTransforms[boneIndex])));
+		entry.shapeOffsetInverse = PxToGlm(pxPose.transformInv(GlmToPx(boneFrame)));
 		entry.stationaryAngularVelocity = bodyConfig.stationaryAngularVelocity;
 		entry.stationaryImpulse = bodyConfig.stationaryImpulse;
 		entry.simulateInPhysicsMode = bodyConfig.simulateInPhysicsMode;
@@ -507,15 +506,16 @@ bool VansRagdollSystem::CreateRagdoll(
 		PxTransform parentPose = parentEntry.body->getGlobalPose();
 		PxTransform childPose = childEntry.body->getGlobalPose();
 		// 使用完整世界矩阵求局部关节帧，使角色对象缩放同时作用于关节平移。
-		PxTransform jointWorld = GlmToPx(rootWorld * pose.modelTransforms[childEntry.boneIndex]);
+		const glm::mat4 childBoneFrame = MakeBoneFrame(pose, childEntry.boneIndex);
+		const PxTransform jointWorld = GlmToPx(childBoneFrame);
 		PxTransform parentFrame = parentPose.transformInv(jointWorld);
 		PxTransform childFrame = childPose.transformInv(jointWorld);
 		if (jointConfig.hasLocalFrames)
 		{
-			const glm::mat4 parentJointWorld = rootWorld * pose.modelTransforms[parentEntry.boneIndex] *
-				MakeTRS(jointConfig.parentFramePosition, jointConfig.parentFrameRotation, glm::vec3(1));
-			const glm::mat4 childJointWorld = rootWorld * pose.modelTransforms[childEntry.boneIndex] *
-				MakeTRS(jointConfig.childFramePosition, jointConfig.childFrameRotation, glm::vec3(1));
+			const glm::mat4 parentJointWorld = MakeBoneFrame(pose, parentEntry.boneIndex) *
+				MakeLocalFrame(jointConfig.parentFramePosition, jointConfig.parentFrameRotation);
+			const glm::mat4 childJointWorld = childBoneFrame *
+				MakeLocalFrame(jointConfig.childFramePosition, jointConfig.childFrameRotation);
 			parentFrame = parentPose.transformInv(GlmToPx(parentJointWorld));
 			childFrame = childPose.transformInv(GlmToPx(childJointWorld));
 		}
@@ -995,8 +995,7 @@ void VansRagdollSystem::SyncBodiesToAnimationPose(
 			entry.boneIndex >= static_cast<int>(animationPose.modelTransformCount))
 			continue;
 
-		const glm::mat4 bodyWorld = animationPose.rootWorld *
-			animationPose.modelTransforms[entry.boneIndex] * entry.shapeOffset;
+		const glm::mat4 bodyWorld = MakeBoneFrame(animationPose, entry.boneIndex) * entry.shapeOffset;
 		entry.body->setKinematicTarget(GlmToPx(bodyWorld));
 	}
 }
@@ -1009,8 +1008,7 @@ void VansRagdollSystem::SyncKinematicBodiesToAnimationPose(
 		if (entry.simulateInPhysicsMode || entry.body == nullptr || entry.boneIndex < 0 ||
 			entry.boneIndex >= static_cast<int>(animationPose.modelTransformCount))
 			continue;
-		const glm::mat4 bodyWorld = animationPose.rootWorld *
-			animationPose.modelTransforms[entry.boneIndex] * entry.shapeOffset;
+		const glm::mat4 bodyWorld = MakeBoneFrame(animationPose, entry.boneIndex) * entry.shapeOffset;
 		entry.body->setKinematicTarget(GlmToPx(bodyWorld));
 	}
 }
@@ -1082,8 +1080,7 @@ bool VansRagdollSystem::WarmStartBodies(
 			entry.boneIndex >= static_cast<int>(animationPose.modelTransformCount))
 			continue;
 
-		const glm::mat4 bodyWorld = animationPose.rootWorld *
-			animationPose.modelTransforms[entry.boneIndex] * entry.shapeOffset;
+		const glm::mat4 bodyWorld = MakeBoneFrame(animationPose, entry.boneIndex) * entry.shapeOffset;
 		entry.body->setGlobalPose(GlmToPx(bodyWorld), true);
 		SetActorRagdollContactsEnabled(entry.body, entry.collisionEnabled);
 		if (!entry.simulateInPhysicsMode)
@@ -1185,17 +1182,20 @@ const RagdollInstance* VansRagdollSystem::FindInstanceLocked(
 	return nullptr;
 }
 
-glm::mat4 VansRagdollSystem::MakeTRS(const glm::vec3& pos,
-                                      const glm::vec3& rotDeg,
-                                      const glm::vec3& scale)
+glm::mat4 VansRagdollSystem::MakeLocalFrame(const glm::vec3& pos, const glm::vec3& rotDeg)
 {
 	glm::mat4 result(1.0f);
 	result = glm::translate(result, pos);
 	result = glm::rotate(result, glm::radians(rotDeg.z), glm::vec3(0.0f, 0.0f, 1.0f));
 	result = glm::rotate(result, glm::radians(rotDeg.y), glm::vec3(0.0f, 1.0f, 0.0f));
 	result = glm::rotate(result, glm::radians(rotDeg.x), glm::vec3(1.0f, 0.0f, 0.0f));
-	result = glm::scale(result, scale);
 	return result;
+}
+
+glm::mat4 VansRagdollSystem::MakeBoneFrame(const Vans::VansRagdollPoseView& pose, int boneIndex)
+{
+	// Profile 平移使用模型长度单位。骨骼姿态提供原点和旋转，对象变换负责单位缩放。
+	return pose.rootWorld * PxToGlm(GlmToPx(pose.modelTransforms[boneIndex]));
 }
 
 int VansRagdollSystem::FindNearestParentEntry(

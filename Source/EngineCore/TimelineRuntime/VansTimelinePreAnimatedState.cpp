@@ -54,7 +54,7 @@ bool VansTimelinePreAnimatedState::ReleaseWriter(
 			if (restore && m_Appliers)
 				if (IVansTimelineOutputApplier* applier = m_Appliers->At(found->token.applier)) applier->Restore(found->token);
 			if (!restore && m_Appliers)
-				if (IVansTimelineOutputApplier* applier = m_Appliers->At(found->token.applier)) applier->ReleaseWriter(found->token.writer);
+				if (IVansTimelineOutputApplier* applier = m_Appliers->At(found->token.applier)) applier->Discard(found->token);
 			m_Tokens.erase(found);
 			continue;
 		}
@@ -76,7 +76,7 @@ bool VansTimelinePreAnimatedState::ReleaseWriter(
 			if (token->restore && !suppressLowerRestores && m_Appliers)
 				if (IVansTimelineOutputApplier* applier = m_Appliers->At(token->token.applier)) applier->Restore(token->token);
 			if ((!token->restore || suppressLowerRestores) && m_Appliers)
-				if (IVansTimelineOutputApplier* applier = m_Appliers->At(token->token.applier)) applier->ReleaseWriter(token->token.writer);
+				if (IVansTimelineOutputApplier* applier = m_Appliers->At(token->token.applier)) applier->Discard(token->token);
 			if (!token->restore) suppressLowerRestores = true;
 			m_Tokens.erase(token);
 			stack->second.pop_back();

@@ -1,5 +1,6 @@
 #pragma once
-#include "../ScriptCore/VansCommonUtils.h"
+#include "../Util/VansCommonUtils.h"
+
 #include "VansRenderFrame.h"
 #include "VansRenderThreadTransaction.h"
 
@@ -9,10 +10,12 @@
 #include <string>
 #include <vector>
 
-struct ImDrawData;
 
 namespace VansGraphics
 {
+	// Chosen by the application host. Scene passes do not depend on a window or UI.
+	enum class VansPresentationMode { Window, Offscreen };
+
 	struct VansGpuMemorySnapshot
 	{
 		bool available = false;
@@ -59,10 +62,10 @@ namespace VansGraphics
 		}
 
 		virtual void Rendering() = 0;
-		// True only while the current frame owns a valid presentation image and
-		// accepts GPU command recording. CPU-side UI construction may continue
-		// when false, but no commands may be appended to the frame.
+		// True only while the current frame accepts GPU command recording.
+		// Window presentation additionally requires an acquired swapchain image.
 		virtual bool CanRecordCurrentFrame() const { return true; }
+		virtual bool HasWindowPresentation() const { return true; }
 		// 当前帧因表面过期而无法呈现时，由帧终态请求宿主走现有 resize 事务。
 		virtual bool CurrentFrameRequiresSurfaceResize() const = 0;
 		// Device loss is terminal for the current backend; the render outcome
@@ -125,32 +128,8 @@ namespace VansGraphics
 		virtual void* Resolve(VansGraphicsDevice& backend) = 0;
 		virtual void Finish(VansGraphicsDevice& backend) {}
 	};
-	class VansGUIBackEnd
-	{
-	public:
-		virtual ~VansGUIBackEnd() = default;
-		// Main owns the window-system frontend; native renderer resources are
-		// created and destroyed by the transactions below on RenderThread.
-		virtual void InitBackEnd(VansGraphicsDevice& device, GLFWwindow* window) = 0;
-		virtual std::unique_ptr<IVansRenderThreadTransaction>
-			CreateRenderThreadInitialization() = 0;
-		virtual std::unique_ptr<IVansRenderThreadTransaction>
-			CreateRenderThreadShutdown() = 0;
-		virtual void BeginFrame() = 0;
-		virtual std::unique_ptr<IVansRenderFrameOverlay> CaptureDrawData(ImDrawData* drawData) = 0;
-		// The preview owner supplies the image behind an ImGui descriptor. The
-		// captured overlay uses this identity to declare its actual GPU reads.
-		virtual void RegisterTextureResource(void* texture, void* image, int layout) = 0;
-		virtual void UnregisterTextureResource(void* texture) = 0;
-		virtual bool RegisterFrameTextureBinding(void* texture, std::shared_ptr<IVansRenderFrameTextureBinding> binding) = 0;
-		virtual void UnregisterFrameTextureBinding(void* texture) = 0;
-		// The dedicated preview's second physical target is selected by its frame overlay.
-		virtual bool RegisterFrameTextureVariant(void* primary, void* alternate) = 0;
-		virtual void UnregisterFrameTextureVariant(void* primary) = 0;
-		virtual void ShutdownBackEnd() = 0;
-	};
+
 
 }
 
 extern VansGraphics::VansGraphicsDevice* m_GraphicsDevice;
-extern VansGraphics::VansGUIBackEnd* m_GUIBackEnd;

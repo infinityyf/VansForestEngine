@@ -6,10 +6,12 @@
 #include "VansVKSampler.h"
 #include "../../Util/VansLog.h"
 #include <iostream>
+#include <atomic>
 #include <cstdlib>
 
 namespace VansGraphics
 {
+    namespace { std::atomic<std::uint64_t> nextImageAllocationRevision{1}; }
 	VkDeviceSize VansVKImage::GetAllocationSize() const
 	{
 		return VansVKMemoryAllocator::Get().GetAllocationSize(m_VansVKImageAllocation);
@@ -179,6 +181,7 @@ namespace VansGraphics
                 VANS_LOG_ERROR("Could not create image / allocate memory (VMA).");
             return false;
         }
+        m_AllocationRevision = nextImageAllocationRevision.fetch_add(1, std::memory_order_relaxed);
         static const bool profileResourceIdentities = []
         {
             const char* value = std::getenv("FORESTENGINE_RENDER_RESOURCE_PROFILE");
@@ -324,6 +327,7 @@ namespace VansGraphics
     {
         m_BorrowedImage = source.RetainNativeResources();
         m_VansVKImage = source.m_VansVKImage;
+        m_AllocationRevision = source.m_AllocationRevision;
         m_VansVKImageView = source.m_VansVKImageView;
         m_ImageCreateInfo = source.m_ImageCreateInfo;
         m_ImageDimention = source.m_ImageDimention;
@@ -353,6 +357,7 @@ namespace VansGraphics
         };
         VansVKResourceLifetime::Retire(m_ResourceLifetime,std::move(release));
         m_VansVKImage=VK_NULL_HANDLE;m_VansVKImageAllocation=nullptr;
+        m_AllocationRevision=0;
         m_VansVKImageView=m_DepthStencilView=VK_NULL_HANDLE;m_Sampler=VK_NULL_HANDLE;
         m_VansVKImageMipViews.clear();
     }

@@ -100,15 +100,18 @@ namespace VansRuntime
 				diagnostics.push_back("UI component actionParam must refer to a public property: " + event.actionParam);
 		}
 		std::unordered_set<std::string> stateNames;
-		bool hasDefaultState = false;
+		std::size_t defaultStateCount = 0;
 		for (const VansUIComponentStateConfig& state : config.states)
 		{
-			if (!state.name.empty() && !stateNames.insert(state.name).second)
+			if (state.name.empty())
+				diagnostics.push_back("UI component state name must not be empty.");
+			else if (!stateNames.insert(state.name).second)
 				diagnostics.push_back("UI component state name is duplicated: " + state.name);
-			hasDefaultState = hasDefaultState || state.isDefault;
+			if (state.isDefault)
+				++defaultStateCount;
 		}
-		if (!config.states.empty() && !hasDefaultState)
-			diagnostics.push_back("UI component states require one default state.");
+		if (!config.states.empty() && defaultStateCount != 1)
+			diagnostics.push_back("UI component states require exactly one default state.");
 		return diagnostics.empty();
 	}
 }

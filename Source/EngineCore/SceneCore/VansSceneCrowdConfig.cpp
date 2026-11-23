@@ -32,8 +32,7 @@ bool ReadVector(const VansSerializedValue& value, std::array<float, N>& output)
             return false;
     return true;
 }
-bool ReadRepresentation(const VansSerializedValue& data, VansSceneCrowdConfig::Representation& candidate,
-    bool legacySingleRepresentation = false)
+bool ReadRepresentation(const VansSerializedValue& data, VansSceneCrowdConfig::Representation& candidate)
 {
     const std::pair<const char*, VansAssetGuid*> assets[] = {
         {"model", &candidate.model},
@@ -97,11 +96,6 @@ bool ReadRepresentation(const VansSerializedValue& data, VansSceneCrowdConfig::R
         if (!ReadFloat(cycle, candidate.walkCycleMeters) || candidate.walkCycleMeters <= 0.f)
             return false;
     const auto* sets = FindObjectField(data, "materialSets");
-    if (!sets && legacySingleRepresentation)
-    {
-        const auto* material = FindObjectField(data, "material");
-        return material && TryReadAssetGuidReference(*material, candidate.materialSets.emplace_back().emplace_back());
-    }
     if (!sets || sets->kind != VansSerializedValue::Kind::Array ||
         sets->arrayItems.empty() || sets->arrayItems.size() > 32)
         return false;
@@ -145,29 +139,24 @@ bool ReadSceneCrowdConfig(const VansSerializedValue& settings,
             candidate.maxActiveDistanceMeters <= 0.0f ||
             !std::isfinite(candidate.maxActiveDistanceMeters * candidate.maxActiveDistanceMeters))
             return fail("maxActiveDistanceMeters");
+    for (const char* field : {"model", "material", "idleClip", "walkClip", "scale", "modelOrientation",
+        "lods", "weight", "walkCycleMeters", "materialSets"})
+        if (FindObjectField(*data, field))
+            return fail(field);
+
     const auto* types = FindObjectField(*data, "representations");
-    if (!types)
+    if (!types || types->kind != VansSerializedValue::Kind::Array ||
+        types->arrayItems.empty() || types->arrayItems.size() > 32)
+        return fail("representations");
+    std::unordered_set<std::string> ids;
+    for (const auto& value : types->arrayItems)
     {
         auto& representation = candidate.representations.emplace_back();
-        representation.id = "default";
-        if (!ReadRepresentation(*data, representation, true))
-            return fail("model/material");
-    }
-    else
-    {
-        if (types->kind != VansSerializedValue::Kind::Array ||
-            types->arrayItems.empty() || types->arrayItems.size() > 32)
-            return fail("representations");
-        std::unordered_set<std::string> ids;
-        for (const auto& value : types->arrayItems)
-        {
-            auto& representation = candidate.representations.emplace_back();
-            representation.id = ReadSerializedStringField(value, "id");
-            if (representation.id.empty() || !ids.insert(representation.id).second)
-                return fail("representations.id");
-            if (!ReadRepresentation(value, representation))
-                return fail("representations." + representation.id);
-        }
+        representation.id = ReadSerializedStringField(value, "id");
+        if (representation.id.empty() || !ids.insert(representation.id).second)
+            return fail("representations.id");
+        if (!ReadRepresentation(value, representation))
+            return fail("representations." + representation.id);
     }
     const auto* routes = FindObjectField(*data, "routes");
     if (!routes || routes->kind != VansSerializedValue::Kind::Array || routes->arrayItems.empty())
@@ -178,10 +167,17 @@ bool ReadSceneCrowdConfig(const VansSerializedValue& settings,
         const auto* count = FindObjectField(value, "count");
         const auto* points = FindObjectField(value, "points");
         if (!count || count->kind != VansSerializedValue::Kind::Int ||
-            count->intValue <= 0 || count->intValue > std::numeric_limits<std::uint32_t>::max() ||
+            count->intValue < 0 || count->intValue > std::numeric_limits<std::uint32_t>::max() ||
             !points || points->kind != VansSerializedValue::Kind::Array || points->arrayItems.size() < 3)
             return fail("routes");
         route.count = static_cast<std::uint32_t>(count->intValue);
+        if (const auto* weight = FindObjectField(value, "junctionWeight"))
+        {
+            if (weight->kind != VansSerializedValue::Kind::Int || weight->intValue < 1 ||
+                weight->intValue > std::numeric_limits<std::uint16_t>::max())
+                return fail("routes.junctionWeight");
+            route.junctionWeight = static_cast<std::uint16_t>(weight->intValue);
+        }
         if (const auto* width = FindObjectField(value, "halfWidth"))
             if (!ReadFloat(width, route.halfWidth) || route.halfWidth <= 0.0f)
                 return fail("routes.halfWidth");
@@ -191,6 +187,18 @@ bool ReadSceneCrowdConfig(const VansSerializedValue& settings,
             if (!ReadVector(point, xyz))
                 return fail("routes.points");
             route.points.emplace_back(xyz[0], xyz[1], xyz[2]);
+        }
+        if (const auto* junctions = FindObjectField(value, "junctionPoints"))
+        {
+            if (junctions->kind != VansSerializedValue::Kind::Array)
+                return fail("routes.junctionPoints");
+            for (const auto& point : junctions->arrayItems)
+            {
+                if (point.kind != VansSerializedValue::Kind::Int || point.intValue < 0 ||
+                    static_cast<std::uint64_t>(point.intValue) >= route.points.size())
+                    return fail("routes.junctionPoints");
+                route.junctionPoints.push_back(static_cast<std::uint32_t>(point.intValue));
+            }
         }
         candidate.routes.push_back(std::move(route));
     }

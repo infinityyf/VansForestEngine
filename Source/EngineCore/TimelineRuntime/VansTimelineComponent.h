@@ -9,7 +9,6 @@ namespace Vans
 struct VansRuntimeTimelineComponent
 {
 	std::string assetGuid;
-	std::string assetPath;
 	VansTimelineInstanceConfig instance;
 };
 }

@@ -174,7 +174,7 @@ namespace VansGraphics
         void Update(float deltaTime, const glm::vec3& cameraPos,
                 const glm::mat4& viewMatrix, const glm::mat4& vpMatrix,
                 const glm::vec3& mainLightDir = glm::vec3(0.35f, 1.0f, 0.25f),
-                const glm::vec3& mainLightColor = glm::vec3(1.0f));
+                const glm::vec3& mainLightColor = glm::vec3(0.0f));
 
         // ── 波形模拟 ──────────────────────────────────────────────
         void UpdateWaveSimulation(VansVKCommandBuffer& cmd, float deltaTime);

@@ -173,12 +173,28 @@ namespace VansGraphics
         std::vector<VkDescriptorSet> m_DescriptorSets;
 
     private:
+        struct InteractionImageBinding
+        {
+            VkDescriptorImageInfo descriptor{};
+            VkImage image = VK_NULL_HANDLE;
+            std::uint64_t generation = 0;
+
+            bool operator==(const InteractionImageBinding& other) const
+            {
+                return image == other.image && generation == other.generation &&
+                    descriptor.imageView == other.descriptor.imageView &&
+                    descriptor.sampler == other.descriptor.sampler &&
+                    descriptor.imageLayout == other.descriptor.imageLayout;
+            }
+        };
+
         struct TerrainFrameResources
         {
             VansVKBuffer instances;
             VansVKBuffer tessellationParams;
             VansVKBuffer materialParams;
             VansVKBuffer interactionParams;
+            std::array<InteractionImageBinding, 3> interactionImages;
             uint32_t instanceCapacity = 0;
             uint32_t farCount = 0;
             uint32_t nearCount = 0;

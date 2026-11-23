@@ -1,0 +1,9 @@
+#ifndef VANS_TILE_LIGHT_BUILD_SHARED_H
+#define VANS_TILE_LIGHT_BUILD_SHARED_H
+
+#include "../Common/TileLightLayout.h"
+
+#define TILE_LIGHT_PROJECTION_GROUP_SIZE 64
+#define TILE_LIGHT_PROJECTED_WORD_COUNT 8
+
+#endif

@@ -10,6 +10,7 @@
 #include "../../../Graphics/Vulkan/VansStreamlineRuntime.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
+#include "../../RuntimeCore/VansRuntimePhaseGuard.h"
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -666,68 +667,59 @@ namespace VansGraphics
 
 	bool VansVKDevice::EnsureUpscalerOutputImage(const VkExtent2D& outputExtent)
 	{
-		if (outputExtent.width == 0 || outputExtent.height == 0)
-			return false;
 		if (m_UpscalerOutputImage.GetImage() != VK_NULL_HANDLE &&
 			m_UpscalerOutputExtent.width == outputExtent.width &&
 			m_UpscalerOutputExtent.height == outputExtent.height)
-		{
 			return true;
-		}
+
+		VansVKImage replacement{};
+		if (!CreateUpscalerOutputImage(replacement, outputExtent))
+			return false;
 		CleanupUpscalerOutputImage();
-		if (!m_UpscalerOutputImage.CreateVulkanImage(
+		m_UpscalerOutputImage = std::move(replacement);
+		m_UpscalerOutputExtent = outputExtent;
+		return true;
+	}
+
+	bool VansVKDevice::CreateUpscalerOutputImage(VansVKImage& image, const VkExtent2D& outputExtent)
+	{
+		if (outputExtent.width == 0 || outputExtent.height == 0)
+			return false;
+		if (!image.CreateVulkanImage(
 			m_VansVKLogicDevice,
-			{ outputExtent.width, outputExtent.height, 1 },
+			{outputExtent.width, outputExtent.height, 1},
 			VK_FORMAT_R16G16B16A16_SFLOAT,
-			1,
-			1,
-			VK_IMAGE_TYPE_2D,
+			1, 1, VK_IMAGE_TYPE_2D,
 			VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
 				VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
 				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-			VK_SAMPLE_COUNT_1_BIT,
-			false,
-			false,
-			true,
-			VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
+			VK_SAMPLE_COUNT_1_BIT, false, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
 		{
+			if (image.HasResources()) image.DestroyVulkanImage(m_VansVKLogicDevice);
 			VANS_LOG_ERROR("[Upscaler] Failed to create stable output image "
 				<< outputExtent.width << "x" << outputExtent.height);
 			return false;
 		}
-		// The DLSS/FSR descriptors publish this image as GENERAL before the
-		// first frame transition. Establish that state on the GPU once, so a
-		// freshly-created output cannot be observed as UNDEFINED by validation.
+
+		// Establish GENERAL before the first descriptor publication.
+		VansVKCommandBuffer& command = GetImmediateGraphicsCommandBuffer();
+		if (command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
 		{
-			VansVKCommandBuffer& initCommand = GetImmediateGraphicsCommandBuffer();
-			bool initialized = initCommand.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
-			if (initialized)
-			{
-				m_UpscalerOutputImage.SetImageMemoryBarrier(
-					initCommand,
-					VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-					{ m_UpscalerOutputImage.GetImage(), VK_ACCESS_NONE,
-					  VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-					  m_UpscalerOutputImage.GetImageLayout(), VK_IMAGE_LAYOUT_GENERAL,
-					  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-					  VK_IMAGE_ASPECT_COLOR_BIT });
-				initialized = initCommand.EndCommandBufferRecord()
-					&& VansVKCommandBuffer::SubmitCommands(
-						GetGraphicsQueue(), m_VansVKLogicDevice,
-						{ initCommand.GetVKCommandBuffer() }, {}, {},
-						initCommand.m_CommandBufferFinishSubmitFence, true)
-					&& initCommand.ResetCommandBuffer(false);
-			}
-			if (!initialized)
-			{
-				VANS_LOG_ERROR("[Upscaler] Failed to establish GENERAL layout for output image");
-				CleanupUpscalerOutputImage();
-				return false;
-			}
+			image.SetImageMemoryBarrier(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				{image.GetImage(), VK_ACCESS_NONE,
+				 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+				 image.GetImageLayout(), VK_IMAGE_LAYOUT_GENERAL,
+				 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_IMAGE_ASPECT_COLOR_BIT});
+			if (command.EndCommandBufferRecord() &&
+				VansVKCommandBuffer::SubmitCommands(GetGraphicsQueue(), m_VansVKLogicDevice,
+					{command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence, true) &&
+				command.ResetCommandBuffer(false))
+				return true;
 		}
-		m_UpscalerOutputExtent = outputExtent;
-		return true;
+		image.DestroyVulkanImage(m_VansVKLogicDevice);
+		VANS_LOG_ERROR("[Upscaler] Failed to establish GENERAL layout for output image");
+		return false;
 	}
 
 	void VansVKDevice::CleanupUpscalerOutputImage()
@@ -904,41 +896,35 @@ namespace VansGraphics
 	}
 
 	VansUpscalerSelectionChange VansVKDevice::RequestUpscalerConfig(
-		const VansUpscalerConfig& requestedConfig,
-		uint32_t outputWidth,
-		uint32_t outputHeight)
+		const VansUpscalerConfig& requestedConfig, const VansRenderOutputConfig& output, bool allowFsrFallback)
 	{
-		// Project settings can be applied before the presentation surface has
-		// established its output extent. Preserve the current renderer fallback
-		// instead of turning the unknown extent into a literal 1x1 target.
-		if (outputWidth == 0 || outputHeight == 0)
-		{
-			const VkExtent2D fallbackExtent = CalculateUpscalerOutputExtent();
-			if (fallbackExtent.width > 0 && fallbackExtent.height > 0)
-			{
-				VANS_LOG("[Upscaler] Output extent is not available; preserving "
-					<< fallbackExtent.width << "x" << fallbackExtent.height
-					<< " while applying configuration");
-				outputWidth = fallbackExtent.width;
-				outputHeight = fallbackExtent.height;
-			}
-		}
-		outputWidth = std::max(outputWidth, 1u);
-		outputHeight = std::max(outputHeight, 1u);
 		VansUpscalerSelectionChange rejected;
 		if (!VansUpscaleResolutionPolicy::ValidateOutputExtent(
-			{ outputWidth, outputHeight },
-			false,
-			m_DeviceProperties.limits.maxImageDimension2D,
-			rejected.error))
-		{
-			VANS_LOG_ERROR("[Upscaler] Rejected output extent: " << rejected.error);
+			{output.width, output.height}, true, m_DeviceProperties.limits.maxImageDimension2D, rejected.error))
 			return rejected;
-		}
+
+		// A window-sized request must derive from the host, even when the previous
+		// project published an explicit extent.
+		const VkExtent2D requestedExtent{output.width, output.height};
+		const VkExtent2D surfaceExtent = m_VansVKSurface.m_VansVKSwapChainImageExtent;
+		const VkExtent2D actualExtent = output.HasExplicitExtent() ? requestedExtent :
+			(surfaceExtent.width && surfaceExtent.height ? surfaceExtent : VkExtent2D{m_RenderWidth, m_RenderHeight});
+		if (!VansUpscaleResolutionPolicy::ValidateOutputExtent(
+			{actualExtent.width, actualExtent.height}, false,
+			m_DeviceProperties.limits.maxImageDimension2D, rejected.error))
+			return rejected;
+
 		VansUpscalerCapabilitySet capabilities;
 		capabilities.off = GetUpscalerCapabilities(VansUpscalerBackend::Off);
 		capabilities.fsr = GetUpscalerCapabilities(VansUpscalerBackend::FSR);
 		capabilities.dlss = GetUpscalerCapabilities(VansUpscalerBackend::DLSS);
+		if (!allowFsrFallback && requestedConfig.backend == VansUpscalerBackend::FSR &&
+			(!capabilities.fsr.deviceSupported || !capabilities.fsr.Supports(requestedConfig.quality)))
+		{
+			rejected.error = capabilities.fsr.unavailableReason.empty()
+				? "Selected FSR configuration is unavailable" : capabilities.fsr.unavailableReason;
+			return rejected;
+		}
 		const VansUpscalerSelectionChange change =
 			m_UpscalerManager.RequestConfig(requestedConfig, capabilities);
 		if (!change.accepted)
@@ -947,14 +933,13 @@ namespace VansGraphics
 			return change;
 		}
 
-		const bool extentChanged =
-			m_RequestedUpscalerOutputExtent.width != outputWidth ||
-			m_RequestedUpscalerOutputExtent.height != outputHeight;
+		const VkExtent2D previousExtent = CalculateUpscalerOutputExtent();
+		const bool extentChanged = previousExtent.width != actualExtent.width || previousExtent.height != actualExtent.height;
 		const VansUpscalerConfig& effective = m_UpscalerManager.GetEffectiveConfig();
 		const bool sharpnessChanged =
 			std::abs(m_FSRController.GetSharpness() - effective.fsrSharpness) > 0.0001f;
 
-		m_RequestedUpscalerOutputExtent = { outputWidth, outputHeight };
+		m_RequestedUpscalerOutputExtent = actualExtent;
 		m_FSRController.SetSharpness(effective.fsrSharpness);
 		m_FSRController.SetDebugViewEnabled(effective.fsrDebugView);
 		m_UpscalerConfigDirty =
@@ -965,104 +950,252 @@ namespace VansGraphics
 		return change;
 	}
 
-	VansUpscalerSelectionChange VansVKDevice::ApplyRenderRuntimeConfig(
-		const VansRenderRuntimeConfig& config,
-		uint32_t outputWidth,
-		uint32_t outputHeight)
+	VansVKDevice::UpscalerRequestState VansVKDevice::CaptureUpscalerRequestState() const
 	{
-		// 项目可声明独立于宿主窗口的最终输出分辨率；旧项目的 0x0 配置仍跟随窗口。
-		std::string transparencyError;
-		if (!ValidateTransparencyConfig(config.transparency, transparencyError))
-		{
-			VansUpscalerSelectionChange rejected;
-			rejected.accepted = false; rejected.error = transparencyError;
-			return rejected;
-		}
-		const uint32_t requestedOutputWidth = config.output.HasExplicitExtent()
-			? config.output.width
-			: outputWidth;
-		const uint32_t requestedOutputHeight = config.output.HasExplicitExtent()
-			? config.output.height
-			: outputHeight;
-		const VansUpscalerManager previousUpscalerManager = m_UpscalerManager;
-		const VkExtent2D previousOutputExtent = m_RequestedUpscalerOutputExtent;
-		const bool previousUpscalerConfigDirty = m_UpscalerConfigDirty;
-		const float previousFsrSharpness = m_FSRController.GetSharpness();
-		const bool previousFsrDebugView = m_FSRController.IsDebugViewEnabled();
-		VansUpscalerSelectionChange selection = RequestUpscalerConfig(
-			config.upscaler,
-			requestedOutputWidth,
-			requestedOutputHeight);
+		return {m_UpscalerManager, m_RequestedUpscalerOutputExtent, m_UpscalerConfigDirty,
+			m_FSRController.GetSharpness(), m_FSRController.IsDebugViewEnabled()};
+	}
+
+	void VansVKDevice::RestoreUpscalerRequestState(UpscalerRequestState state)
+	{
+		m_UpscalerManager = std::move(state.manager);
+		m_RequestedUpscalerOutputExtent = state.extent;
+		m_UpscalerConfigDirty = state.dirty;
+		m_FSRController.SetSharpness(state.sharpness);
+		m_FSRController.SetDebugViewEnabled(state.debugView);
+	}
+
+	bool VansVKDevice::StageRenderRuntimeConfig(const VansRenderRuntimeConfig& config,
+		VansVKImage* preparedOutput, std::string& error)
+	{
+		if (!ValidateTransparencyConfig(config.transparency, error))
+			return false;
+		const auto selection = RequestUpscalerConfig(config.upscaler, config.output);
 		if (!selection.accepted)
-			return selection;
-        const auto restoreRequestedUpscaler=[&]()
-        {
-            m_UpscalerManager=previousUpscalerManager;
-            m_RequestedUpscalerOutputExtent=previousOutputExtent;
-            m_UpscalerConfigDirty=previousUpscalerConfigDirty;
-            m_FSRController.SetSharpness(previousFsrSharpness);
-            m_FSRController.SetDebugViewEnabled(previousFsrDebugView);
-        };
-        const auto candidateExtent=CalculateUpscalerRenderExtent();
-        if (!ValidateTransparencySceneBudget(config.transparency,candidateExtent.width,candidateExtent.height,
-            config.commandRecording.framesInFlight,transparencyError))
-        {
-            restoreRequestedUpscaler();
-            selection.accepted=false;selection.error=transparencyError;
-            return selection;
-        }
-        if ((config.transparency.enabled!=m_TransparencyConfig.enabled ||
-            config.transparency.captureBudgetMiB!=m_TransparencyConfig.captureBudgetMiB) &&
-            m_TransparencyCapture.GetLayout() && m_TransparencyCapture.GetLayout()->workspaceBytes &&
-            !RetireSubmittedFrame())
-        {
-            restoreRequestedUpscaler();
-            selection.accepted=false;selection.error="Cannot retire transparency resources before render configuration changes";
-            return selection;
-        }
-		if (!ApplyCommandRecordingSettings(
-			config.commandRecording.parallelEnabled,
-			config.commandRecording.framesInFlight,
-			config.commandRecording.asyncComputeEnabled))
 		{
-            restoreRequestedUpscaler();
-			// Preserve the old requested settings, but do not restore a selected
-			// FSR backend whose SDK context failed during the frame-ring change.
-			DeactivateFailedFSRContext();
-			selection.accepted = false;
-			selection.error = "Command-recording frame resources could not be applied";
-			return selection;
+			error = selection.error;
+			return false;
+		}
+		const VkExtent2D renderExtent = CalculateUpscalerRenderExtent();
+		if (!ValidateTransparencySceneBudget(config.transparency, renderExtent.width, renderExtent.height,
+			config.commandRecording.framesInFlight, error))
+			return false;
+		if (preparedOutput && !PreparePendingUpscalerConfig(*preparedOutput, error))
+			return false;
+		if ((config.transparency.enabled != m_TransparencyConfig.enabled ||
+			config.transparency.captureBudgetMiB != m_TransparencyConfig.captureBudgetMiB) &&
+			m_TransparencyCapture.GetLayout() && m_TransparencyCapture.GetLayout()->workspaceBytes &&
+			!RetireSubmittedFrame())
+		{
+			error = "Cannot retire transparency resources before applying render settings";
+			return false;
+		}
+		const auto& frames = config.commandRecording;
+		if (!ApplyCommandRecordingSettings(frames.parallelEnabled, frames.framesInFlight, frames.asyncComputeEnabled))
+		{
+			error = "Command-recording frame resources could not be applied";
+			return false;
 		}
 		m_AtmosphereQualityConfig = config.atmosphere;
 		m_NearMediaQualityConfig = config.nearMedia;
 		m_CloudShadowQualityConfig = config.cloudShadow;
 		if (!config.transparency.enabled) DestroyTransparencyResources();
 		m_TransparencyConfig = config.transparency;
-		return selection;
+		return true;
 	}
 
-	void VansVKDevice::ProcessPendingUpscalerConfig()
+	bool VansVKDevice::ConfigureRenderSettingsForStartup(const VansRenderRuntimeConfig& config, std::string& error)
+	{
+		if (m_UpscalerOutputExtent.width != 0)
+		{
+			error = "A running renderer must apply settings at a maintenance safe point";
+			return false;
+		}
+		auto previous = CaptureUpscalerRequestState();
+		if (StageRenderRuntimeConfig(config, nullptr, error))
+			return true;
+		RestoreUpscalerRequestState(std::move(previous));
+		return false;
+	}
+
+	bool VansVKDevice::RecoverFailedFSRAtSafePoint(std::string& error)
+	{
+		if (!m_FSRController.HasContextDestructionFailure() ||
+			m_UpscalerManager.GetEffectiveConfig().backend != VansUpscalerBackend::FSR)
+			return true;
+		DeactivateFailedFSRContext();
+		return ProcessPendingUpscalerConfig(error);
+	}
+
+	VansRenderSettingsResult VansVKDevice::ApplyRenderSettingsAtSafePoint(const VansRenderSettingsChange& change)
+	{
+		const auto result = [&](bool accepted, std::string error = {}) {
+			return VansRenderSettingsResult{accepted, m_UpscalerManager.GetEffectiveConfig(),
+				m_UpscalerManager.GetFallbackReason(), m_UpscalerManager.GetFallbackMessage(),
+				{m_RenderWidth, m_RenderHeight},
+				{m_UpscalerOutputExtent.width, m_UpscalerOutputExtent.height}, std::move(error)};
+		};
+		if (HasDeviceLost())
+			return result(false, "The render device was lost");
+		if (std::holds_alternative<VansRefreshPipelineCachePath>(change))
+		{
+			m_PipelineCacheService.RefreshPersistencePath();
+			return result(true);
+		}
+		std::string error;
+		if (const auto* transparency = std::get_if<VansTransparencyConfig>(&change))
+		{
+			const bool applied = ApplyTransparencyConfigAtSafePoint(*transparency, error);
+			return result(applied, std::move(error));
+		}
+		if (const auto* frames = std::get_if<VansCommandRecordingConfig>(&change))
+		{
+			const bool applied = ApplyCommandRecordingSettings(
+				frames->parallelEnabled, frames->framesInFlight, frames->asyncComputeEnabled);
+			if (applied)
+				return result(true);
+			error = "Command-recording frame resources could not be applied";
+			std::string recoveryError;
+			if (!RecoverFailedFSRAtSafePoint(recoveryError))
+				error += ". " + recoveryError;
+			return result(false, std::move(error));
+		}
+
+		if (m_UpscalerOutputExtent.width == 0)
+			return result(false, "Render output has not been initialized");
+
+		const auto* project = std::get_if<VansRenderRuntimeConfig>(&change);
+		if (project)
+			m_PipelineCacheService.RefreshPersistencePath();
+		auto previousRequest = CaptureUpscalerRequestState();
+		const VansCommandRecordingConfig previousFrames{
+			m_EnableParallelCommandRecording, m_ConfiguredFramesInFlight, m_AsyncComputeRequested};
+		const auto previousAtmosphere = m_AtmosphereQualityConfig;
+		const auto previousNearMedia = m_NearMediaQualityConfig;
+		const auto previousCloudShadow = m_CloudShadowQualityConfig;
+		const auto previousTransparency = m_TransparencyConfig;
+		VansVKImage preparedOutput{};
+		Vans::VansRuntimePhaseGuard releasePrepared([&] {
+			if (preparedOutput.HasResources()) preparedOutput.DestroyVulkanImage(m_VansVKLogicDevice);
+		});
+		bool staged = false;
+		try
+		{
+			if (project)
+				staged = StageRenderRuntimeConfig(*project, &preparedOutput, error);
+			else
+			{
+				const auto& settings = std::get<VansUpscalerSettingsChange>(change);
+				const auto selection = RequestUpscalerConfig(settings.config, settings.output, false);
+				error = selection.error;
+				staged = selection.accepted && PreparePendingUpscalerConfig(preparedOutput, error);
+			}
+		}
+		catch (const std::exception& failure)
+		{
+			error = failure.what();
+		}
+		if (!staged)
+		{
+			RestoreUpscalerRequestState(std::move(previousRequest));
+			std::string recoveryError;
+			if (!RecoverFailedFSRAtSafePoint(recoveryError))
+				error += ". " + recoveryError;
+			return result(false, std::move(error));
+		}
+
+		try
+		{
+			CommitPendingUpscalerConfig(preparedOutput);
+		}
+		catch (const std::exception& failure)
+		{
+			error = failure.what();
+			RestoreUpscalerRequestState(std::move(previousRequest));
+			if (project)
+			{
+				m_AtmosphereQualityConfig = previousAtmosphere;
+				m_NearMediaQualityConfig = previousNearMedia;
+				m_CloudShadowQualityConfig = previousCloudShadow;
+				m_TransparencyConfig = previousTransparency;
+				if (!HasDeviceLost() && !ApplyCommandRecordingSettings(previousFrames.parallelEnabled,
+					previousFrames.framesInFlight, previousFrames.asyncComputeEnabled))
+					error += ". Previous command-recording resources could not be restored";
+			}
+			// The display passes may have been torn down before the exception.
+			if (preparedOutput.HasResources()) preparedOutput.DestroyVulkanImage(m_VansVKLogicDevice);
+			m_UpscalerConfigDirty = true;
+			std::string recoveryError;
+			if (!HasDeviceLost() && !ProcessPendingUpscalerConfig(recoveryError))
+				error += ". Previous render output could not be restored: " + recoveryError;
+			return result(false, std::move(error));
+		}
+		return result(true);
+	}
+
+	bool VansVKDevice::PreparePendingUpscalerConfig(VansVKImage& output, std::string& error)
+	{
+		if (!m_UpscalerConfigDirty)
+			return true;
+		if (!WaitForDevice())
+		{
+			error = "Unable to retire the device before applying render settings";
+			return false;
+		}
+		const VkExtent2D extent = CalculateUpscalerOutputExtent();
+		if (m_UpscalerOutputImage.GetImage() != VK_NULL_HANDLE &&
+			m_UpscalerOutputExtent.width == extent.width && m_UpscalerOutputExtent.height == extent.height)
+			return true;
+		if (CreateUpscalerOutputImage(output, extent))
+			return true;
+		error = "Unable to allocate the requested render output";
+		return false;
+	}
+
+	bool VansVKDevice::ProcessPendingUpscalerConfig(std::string& error)
+	{
+		VansVKImage output{};
+		Vans::VansRuntimePhaseGuard releaseOutput([&] {
+			if (output.HasResources()) output.DestroyVulkanImage(m_VansVKLogicDevice);
+		});
+		if (!PreparePendingUpscalerConfig(output, error))
+			return false;
+		try
+		{
+			CommitPendingUpscalerConfig(output);
+			return true;
+		}
+		catch (const std::exception& failure)
+		{
+			error = failure.what();
+			return false;
+		}
+	}
+
+	void VansVKDevice::CommitPendingUpscalerConfig(VansVKImage& output)
 	{
 		if (!m_UpscalerConfigDirty)
 			return;
 
-		VkExtent2D requestedExtent = CalculateUpscalerOutputExtent();
+		const VkExtent2D requestedExtent = CalculateUpscalerOutputExtent();
 		const VkExtent2D requestedRenderExtent = CalculateUpscalerRenderExtent();
 		const VkExtent2D currentExtent = m_FSREnabled
 			? m_FSRController.GetDisplayExtent()
 			: VkExtent2D{ 0, 0 };
-		m_UpscalerConfigDirty = false;
+		auto* renderPassManager = VansRenderPassManager::GetInstance();
+		const bool replaceOutput = output.GetImage() != VK_NULL_HANDLE;
+		const bool rebuildDisplay = replaceOutput || !renderPassManager->HasDisplayRenderPasses();
 		const VansUpscalerConfig& effective = m_UpscalerManager.GetEffectiveConfig();
         if (requestedExtent.width == currentExtent.width &&
             requestedExtent.height == currentExtent.height &&
             requestedRenderExtent.width == m_RenderWidth &&
             requestedRenderExtent.height == m_RenderHeight &&
-            effective.backend == VansUpscalerBackend::FSR)
+            effective.backend == VansUpscalerBackend::FSR && !rebuildDisplay)
         {
             if ((m_UpscalerManager.GetHistory().GetPendingReasons() & VansUpscalerResetReason::DispatchFault) !=
                 VansUpscalerResetReason::None)
             {
-                if (!WaitForDevice() || !InitializeFSR())
+                if (!InitializeFSR())
                     throw std::runtime_error("FSR private context recovery failed");
                 // The rejected commands did not establish these recorded layouts.
                 // New contexts overwrite these targets; UNDEFINED legally discards their old contents.
@@ -1071,82 +1204,69 @@ namespace VansGraphics
                 m_UpscalerOutputImage.SetTrackedImageLayout(VK_IMAGE_LAYOUT_UNDEFINED);
                 VANS_LOG("[FSR] Unsubmitted dispatch recovered; public render targets preserved");
             }
+            m_UpscalerConfigDirty = false;
             return;
         }
 
-		WaitForDevice();
-		auto* renderPassManager = VansRenderPassManager::GetInstance();
-		renderPassManager->DestroySceneUIRenderPass();
-		renderPassManager->DestroyDisplayPostProcessPass();
+		if (rebuildDisplay)
+		{
+			renderPassManager->DestroySceneUIRenderPass();
+			renderPassManager->DestroyDisplayPostProcessPass();
+		}
 		CleanupFSR();
 		CleanupDLSS();
+		if (replaceOutput)
+		{
+			std::swap(m_UpscalerOutputImage, output);
+			m_UpscalerOutputExtent = requestedExtent;
+		}
 		RecreateSceneResolutionResources(requestedRenderExtent);
-		if (!EnsureUpscalerOutputImage(requestedExtent))
-		{
-			m_UpscalerManager.ActivateRuntimeFallback(
-				VansUpscalerBackend::Off,
-				VansUpscaleQualityMode::NativeAA,
-				VansUpscalerFallbackReason::RuntimeUnavailable,
-				"Unified upscaler output allocation failed");
-			return;
-		}
-		if (effective.backend == VansUpscalerBackend::DLSS)
-		{
-			if (!InitializeDLSS())
-			{
-				m_UpscalerManager.ActivateRuntimeFallback(
-					VansUpscalerBackend::FSR,
-					effective.quality,
-					VansUpscalerFallbackReason::ContextCreationFailed,
-					"DLSS context creation failed; using FSR");
-				RecreateSceneResolutionResources(CalculateUpscalerRenderExtent());
-				if (!InitializeFSR())
-				{
-					m_UpscalerManager.ActivateRuntimeFallback(
-						VansUpscalerBackend::Off,
-						VansUpscaleQualityMode::NativeAA,
-						VansUpscalerFallbackReason::ContextCreationFailed,
-						"DLSS and FSR context creation failed; using native output");
-					RecreateSceneResolutionResources(CalculateUpscalerRenderExtent());
-				}
-			}
-		}
-		else if (effective.backend == VansUpscalerBackend::FSR)
-		{
-			if (!InitializeFSR())
-			{
-				m_UpscalerManager.ActivateRuntimeFallback(
-					VansUpscalerBackend::Off,
-					VansUpscaleQualityMode::NativeAA,
-					VansUpscalerFallbackReason::ContextCreationFailed,
-					"FSR context creation failed; using native output");
-				requestedExtent = CalculateUpscalerOutputExtent();
-				RecreateSceneResolutionResources(CalculateUpscalerRenderExtent());
-			}
-		}
-		else
-		{
-			m_UpscalerManager.GetHistory().ClearForOffBackend();
-		}
+		InitializeEffectiveUpscaler();
 		const VansUpscalerConfig& active = m_UpscalerManager.GetEffectiveConfig();
-		renderPassManager->SetupVansDisplayPostProcessPass(
-			m_VansVKLogicDevice,
-			m_UpscalerOutputImage,
-			requestedExtent);
-		renderPassManager->SetupVansSceneUIRenderPass(
-			m_VansVKLogicDevice,
-			m_VansVKPhysicalDevice,
-			renderPassManager->GetFinalDisplayColor().GetImageView(),
-			requestedExtent);
+		if (rebuildDisplay)
+		{
+			renderPassManager->SetupVansDisplayPostProcessPass(
+				m_VansVKLogicDevice, m_UpscalerOutputImage, requestedExtent);
+			renderPassManager->SetupVansSceneUIRenderPass(
+				m_VansVKLogicDevice, m_VansVKPhysicalDevice,
+				renderPassManager->GetFinalDisplayColor().GetImageView(), requestedExtent);
+		}
 		if (m_Scene != nullptr)
 			m_Scene->MarkRenderNodeDescriptorSetsDirty();
 
+		m_UpscalerConfigDirty = false;
 		VANS_LOG("[Upscaler] desired=" << ToString(m_UpscalerManager.GetDesiredConfig().backend)
 			<< " effective=" << ToString(active.backend)
 			<< " quality=" << ToString(active.quality)
 			<< " output=" << requestedExtent.width << "x" << requestedExtent.height
 			<< " render=" << m_RenderWidth << "x" << m_RenderHeight
 			<< " mipBias=" << GetTemporalUpscaleMipBias());
+	}
+
+	void VansVKDevice::InitializeEffectiveUpscaler()
+	{
+		const auto effective = m_UpscalerManager.GetEffectiveConfig();
+		if (effective.backend == VansUpscalerBackend::DLSS)
+		{
+			if (InitializeDLSS())
+				return;
+			m_UpscalerManager.ActivateRuntimeFallback(
+				VansUpscalerBackend::FSR, effective.quality,
+				VansUpscalerFallbackReason::ContextCreationFailed,
+				"DLSS context creation failed; using FSR");
+			RecreateSceneResolutionResources(CalculateUpscalerRenderExtent());
+		}
+		if (m_UpscalerManager.GetEffectiveConfig().backend == VansUpscalerBackend::FSR)
+		{
+			if (InitializeFSR())
+				return;
+			m_UpscalerManager.ActivateRuntimeFallback(
+				VansUpscalerBackend::Off, VansUpscaleQualityMode::NativeAA,
+				VansUpscalerFallbackReason::ContextCreationFailed,
+				"FSR context creation failed; using native output");
+			RecreateSceneResolutionResources(CalculateUpscalerRenderExtent());
+		}
+		m_UpscalerManager.GetHistory().ClearForOffBackend();
 	}
 
 	void VansVKDevice::DeactivateFailedFSRContext()

@@ -214,41 +214,16 @@ VansOpenAssetDocument::~VansOpenAssetDocument() = default;
 class VansAssetDocumentEditAccess
 {
 public:
-	static VansOpenAssetDocument* FindOwner(VansAssetDocument& document)
+	static VansOpenAssetDocument* FindOwner(const VansAssetDocument& document)
 	{
-		auto& registry = VansAssetDocumentRegistry::Get();
-		for (auto& [path, candidate] : registry.m_Documents)
-		{
-			(void)path;
-			if (candidate &&
-				(&candidate->sourceDocument == &document || &candidate->metaDocument == &document))
-				return candidate.get();
-		}
-		return nullptr;
+		return VansAssetDocumentRegistry::Get().FindOwner(document);
 	}
 
-	static const VansOpenAssetDocument* FindOwner(const VansAssetDocument& document)
+	static VansAssetDocumentEditHistory* FindHistory(
+		VansOpenAssetDocument& owner, const VansAssetDocument& document, bool create)
 	{
-		const auto& registry = VansAssetDocumentRegistry::Get();
-		for (const auto& [path, candidate] : registry.m_Documents)
-		{
-			(void)path;
-			if (candidate &&
-				(&candidate->sourceDocument == &document || &candidate->metaDocument == &document))
-				return candidate.get();
-		}
-		return nullptr;
-	}
-
-	static VansAssetDocumentEditHistory* FindHistory(VansAssetDocument& document, bool create)
-	{
-		VansOpenAssetDocument* owner = FindOwner(document);
-		if (!owner)
-			return nullptr;
-		std::unique_ptr<VansAssetDocumentEditHistory>& history =
-			&owner->sourceDocument == &document
-			? owner->m_SourceEditHistory
-			: owner->m_MetaEditHistory;
+		auto& history = &owner.sourceDocument == &document
+			? owner.m_SourceEditHistory : owner.m_MetaEditHistory;
 		if (!history && create)
 			history = std::make_unique<VansAssetDocumentEditHistory>();
 		return history.get();
@@ -312,26 +287,32 @@ std::optional<AssetDocumentEditResult> PrepareEdit(VansAssetDocument& document,
 
 AssetDocumentEditResult ExecuteCommand(
     VansAssetDocument& document,
-    std::unique_ptr<AssetDocumentEditCommand> command)
+    std::unique_ptr<AssetDocumentEditCommand> command,
+    std::optional<VansAssetDocumentStateId> expectedState = {})
 {
+    auto* owner = VansAssetDocumentEditAccess::FindOwner(document);
+    if (expectedState && !owner)
+        return { false, "Asset document is not open in the authoring registry", false, true };
+    if (expectedState && document.CurrentStateId() != *expectedState)
+        return { false, "Asset document changed since this draft was loaded", false, true };
     if (!command)
         return { false, "Asset edit command is null" };
     AssetDocumentEditResult result = command->Execute(document);
     if (!result)
         return result;
+    if (!owner)
+    {
+        const auto rollback = command->Undo(document);
+        return rollback
+            ? AssetDocumentEditResult{ false, "Asset document is not open in the authoring registry" }
+            : AssetDocumentEditResult{ false, "Asset document is not open in the authoring registry and edit rollback failed" };
+    }
 
-	VansAssetDocumentEditHistory* history = VansAssetDocumentEditAccess::FindHistory(document, true);
-	if (!history)
-	{
-		const AssetDocumentEditResult rollback = command->Undo(document);
-		return rollback
-			? AssetDocumentEditResult{ false, "Asset document is not open in the authoring registry" }
-			: AssetDocumentEditResult{ false, "Asset document is not open in the authoring registry and edit rollback failed" };
-	}
+	VansAssetDocumentEditHistory* history = VansAssetDocumentEditAccess::FindHistory(*owner, document, true);
 	history->undo.push_back({ std::move(command), VansAuthoringHistory::IssueEditSequence() });
     history->redo.clear();
 	history->redoRevision = 0;
-	VansAssetDocumentRegistry::Get().PublishWorkingCopy(document);
+	result.previewError = VansAssetDocumentRegistry::Get().PublishWorkingCopy(document);
     return result;
 }
 }
@@ -357,10 +338,11 @@ AssetDocumentEditResult VansAssetDocumentEditService::Set(
 
 AssetDocumentEditResult VansAssetDocumentEditService::ReplaceRoot(
 	VansAssetDocument& document,
-	VansSerializedValue value)
+	VansSerializedValue value,
+	std::optional<VansAssetDocumentStateId> expectedState)
 {
 	return ExecuteCommand(document, std::make_unique<EditorInternal::SetAssetPropertyCommand>(
-		std::string{}, std::move(value)));
+		std::string{}, std::move(value)), expectedState);
 }
 
 AssetDocumentEditResult VansAssetDocumentEditService::RecordExternalEdit(
@@ -467,7 +449,8 @@ VansAuthoringHistorySnapshot VansAssetDocumentEditService::HistorySnapshot(
 AssetDocumentEditResult VansAssetDocumentEditService::Undo(
     VansAssetDocument& document, const VansPrepareAssetDocumentEdit& prepare)
 {
-    VansAssetDocumentEditHistory* history = VansAssetDocumentEditAccess::FindHistory(document, false);
+    auto* owner = VansAssetDocumentEditAccess::FindOwner(document);
+    auto* history = owner ? VansAssetDocumentEditAccess::FindHistory(*owner, document, false) : nullptr;
     if (!history || history->undo.empty())
         return { false, "No asset edit to undo" };
 	history->DiscardStaleRedo();
@@ -493,7 +476,7 @@ AssetDocumentEditResult VansAssetDocumentEditService::Undo(
 		if (history->redo.empty())
 			history->redoRevision = VansAuthoringHistory::CurrentRevision();
 		history->redo.push_back(std::move(entry));
-		VansAssetDocumentRegistry::Get().PublishWorkingCopy(document);
+		result.previewError = VansAssetDocumentRegistry::Get().PublishWorkingCopy(document);
 	}
     else
 		history->undo.push_back(std::move(entry));
@@ -503,7 +486,8 @@ AssetDocumentEditResult VansAssetDocumentEditService::Undo(
 AssetDocumentEditResult VansAssetDocumentEditService::Redo(
     VansAssetDocument& document, const VansPrepareAssetDocumentEdit& prepare)
 {
-    VansAssetDocumentEditHistory* history = VansAssetDocumentEditAccess::FindHistory(document, false);
+    auto* owner = VansAssetDocumentEditAccess::FindOwner(document);
+    auto* history = owner ? VansAssetDocumentEditAccess::FindHistory(*owner, document, false) : nullptr;
     if (!history)
 		return { false, "No asset edit to redo" };
 	history->DiscardStaleRedo();
@@ -531,7 +515,7 @@ AssetDocumentEditResult VansAssetDocumentEditService::Redo(
 		history->undo.push_back(std::move(entry));
 		if (history->redo.empty())
 			history->redoRevision = 0;
-		VansAssetDocumentRegistry::Get().PublishWorkingCopy(document);
+		result.previewError = VansAssetDocumentRegistry::Get().PublishWorkingCopy(document);
 	}
     else
 		history->redo.push_back(std::move(entry));
@@ -541,24 +525,24 @@ AssetDocumentEditResult VansAssetDocumentEditService::Redo(
 AssetDocumentEditResult VansAssetDocumentEditService::RevertToSaved(VansAssetDocument& document)
 {
     std::size_t guard = 0;
+    AssetDocumentEditResult result{ true, {} };
     while (document.IsDirty())
     {
         if (!CanUndo(document))
             return { false, "Cannot discard asset edits because the saved document state is not in history" };
-        AssetDocumentEditResult result = Undo(document);
+        result = Undo(document);
         if (!result)
             return result;
         if (++guard > 100000)
             return { false, "Asset discard exceeded the edit-history safety limit" };
     }
     ClearHistory(document);
-    return { true, {} };
+    return result;
 }
 
 void VansAssetDocumentEditService::ClearHistory(const VansAssetDocument& document)
 {
-    VansOpenAssetDocument* owner = VansAssetDocumentEditAccess::FindOwner(
-		const_cast<VansAssetDocument&>(document));
+    VansOpenAssetDocument* owner = VansAssetDocumentEditAccess::FindOwner(document);
 	if (!owner)
 		return;
 	(&owner->sourceDocument == &document

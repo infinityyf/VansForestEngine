@@ -43,11 +43,7 @@ namespace VansRuntime
         , m_Document(std::move(document))
     {
         for (const VansUIComponentPropertyConfig& property : m_Config.publicProperties)
-        {
-            m_Properties[property.name] = property.defaultValue;
-            if (!property.name.empty())
-                SetProperty(property.name, property.defaultValue);
-        }
+            SetProperty(property.name, property.defaultValue);
 
         for (const VansUIComponentStateConfig& state : m_Config.states)
         {
@@ -58,7 +54,8 @@ namespace VansRuntime
             }
         }
 
-        BindConfiguredEvents();
+        if (m_Handle != kInvalidUIHandle)
+            BindConfiguredEvents();
     }
 
     void VansUIComponentInstance::Close()

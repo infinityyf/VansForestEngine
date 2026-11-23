@@ -336,7 +336,6 @@ void main()
     barrier();
     if(lane==31u)
     {
-        imageStore(outputPartition,ivec3(cache,31),vec4(0));
         imageStore(outputLeaves,ivec3(cache,31),uvec4(SSGI_PARTITION_INVALID));
     }
     uint leaf=partitionLeaves[min(lane,30u)];
@@ -408,7 +407,13 @@ void main()
     imageStore(outputRadiance,ivec3(cache,int(lane)),value);
 #endif
     laneCounts[lane]=uvec4(1u,screen?1u:0u,screen?0u:1u,!screen && known<0.999?1u:0u);
-    laneColorReject[lane]=rejected?1u:0u;
+    laneColorReject[lane] = rejected ? 1u : 0u;
+#ifdef SSGI_PARTITIONED
+    // A negative packed signal has a nonzero quantized response. Check the
+    // RGB range before the half-float store can overflow a finite input.
+    if (signal < 0.0 || any(greaterThan(abs(radiance), vec3(65504.0))))
+        laneColorReject[lane] |= 2u;
+#endif
     }
 #ifdef SSGI_PARTITIONED
     // Reduce the stored half-float leaves. Packing a second copy can round differently.
@@ -420,14 +425,35 @@ void main()
 #endif
     if(lane==0u)
     {
+#ifdef SSGI_PARTITIONED
+        uvec4 counts = uvec4(0);
+        uint rejects = 0u, flags = 0u;
+#else
         uvec4 counts=uvec4(0);uint rejects=0u;
+#endif
         for(uint i=0u;i<
 #ifdef SSGI_PARTITIONED
             31u
 #else
             SSGI_DIRECTIONAL_COUNT
 #endif
-            ;++i){counts+=laneCounts[i];rejects+=laneColorReject[i];}
+            ; ++i)
+        {
+            counts += laneCounts[i];
+#ifdef SSGI_PARTITIONED
+            uint laneFlags = laneColorReject[i];
+            rejects += laneFlags & 1u;
+            flags |= laneFlags;
+#else
+            rejects += laneColorReject[i];
+#endif
+        }
+#ifdef SSGI_PARTITIONED
+        // Layer 31 has no directional leaf. Publish whether all real leaves
+        // have unit availability and zero response alongside their payload.
+        bool uniformSignal = counts.w == 0u && (flags & 2u) == 0u;
+        imageStore(outputPartition, ivec3(cache, 31), vec4(uniformSignal ? 1.0 : 0.0, 0.0, 0.0, 0.0));
+#endif
         atomicAdd(directionalStatistics.directions.x,counts.x);atomicAdd(directionalStatistics.directions.y,counts.y);
         atomicAdd(directionalStatistics.directions.z,counts.z);atomicAdd(directionalStatistics.directions.w,counts.w);
         atomicAdd(directionalStatistics.anchors.y,rejects);

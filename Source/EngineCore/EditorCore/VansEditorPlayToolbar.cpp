@@ -2,7 +2,10 @@
 
 #include "VansEditorConfiguration.h"
 #include "VansEditorTheme.h"
+#include "VansEditorIconPainter.h"
+#include "VansEditorWidgets.h"
 #include "imgui.h"
+#include <algorithm>
 
 VansGraphics::VansEditorPlayToolbarState
 VansGraphics::VansEditorPlayToolbar::Resolve(
@@ -32,31 +35,27 @@ void VansGraphics::VansEditorPlayToolbar::Draw(
 	const float buttonHeight = configuration.buttonHeight * VansEditorTheme::ContentScale();
 	const float buttonSpacing = configuration.buttonSpacing * VansEditorTheme::ContentScale();
 	const float totalWidth = buttonWidth * 3.0f + buttonSpacing * 2.0f;
-	// 使用矢量图形，避免字体缺少播放/暂停 Unicode 符号。
+	// 彩色物件图与全部 Editor 工具共用；保留旧按钮稳定 ID。
 	const auto drawIcon = [buttonHeight](VansEditorPlayCommand command)
 	{
 		const ImVec2 origin = ImGui::GetItemRectMin();
-		const float side = buttonHeight * 0.3f;
-		const float x = origin.x + buttonHeight * 0.22f;
-		const float y = origin.y + (buttonHeight - side) * 0.5f;
-		auto* draw = ImGui::GetWindowDrawList();
-		const ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
-		if (command == VansEditorPlayCommand::Play || command == VansEditorPlayCommand::Resume)
-			draw->AddTriangleFilled(ImVec2(x,y), ImVec2(x+side,y+side*0.5f), ImVec2(x,y+side), color);
-		else if (command == VansEditorPlayCommand::Pause)
-		{
-			draw->AddRectFilled(ImVec2(x,y), ImVec2(x+side*0.35f,y+side), color);
-			draw->AddRectFilled(ImVec2(x+side*0.65f,y), ImVec2(x+side,y+side), color);
-		}
-		else draw->AddRectFilled(ImVec2(x,y), ImVec2(x+side,y+side), color);
+		const float side = buttonHeight * 0.72f;
+		const auto maximum=ImGui::GetItemRectMax();
+		DrawEditorIcon(command==VansEditorPlayCommand::Pause ? VansEditorIcon::Pause :
+			command==VansEditorPlayCommand::Stop ? VansEditorIcon::Stop : VansEditorIcon::Play,
+			ImVec2((origin.x+maximum.x-side)*0.5f,(origin.y+maximum.y-side)*0.5f),side);
+		if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+			ImGui::SetTooltip("%s",command==VansEditorPlayCommand::Pause ? u8"暂停 (Pause)" :
+				command==VansEditorPlayCommand::Stop ? u8"停止 (Stop)" :
+				command==VansEditorPlayCommand::Resume ? u8"继续 (Resume)" : u8"运行 (Play)");
 	};
 
-	ImGui::SetCursorPosX((ImGui::GetWindowWidth() - totalWidth) * 0.5f);
+	ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),(ImGui::GetWindowWidth() - totalWidth) * 0.5f));
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(buttonSpacing, 0.0f));
 
 	if (!state.playEnabled) ImGui::BeginDisabled();
 	VansEditorTheme::PushToolbarActionColors(VansEditorToolbarAction::Play);
-	if (ImGui::Button(u8"Play###\u25b6 Play", ImVec2(buttonWidth, buttonHeight)) && execute)
+	if (VansEditorWidgets::ToolbarButton(u8"###\u25b6 Play", ImVec2(buttonWidth, buttonHeight)) && execute)
 		execute(VansEditorPlayCommand::Play);
 	drawIcon(VansEditorPlayCommand::Play);
 	VansEditorTheme::PopToolbarActionColors();
@@ -65,8 +64,8 @@ void VansGraphics::VansEditorPlayToolbar::Draw(
 	ImGui::SameLine();
 	if (!state.pauseResumeEnabled) ImGui::BeginDisabled();
 	VansEditorTheme::PushToolbarActionColors(VansEditorToolbarAction::Pause);
-	const char* pauseLabel = state.showResume ? u8"Resume###\u25b6 Resume" : u8"Pause###\u23f8 Pause";
-	if (ImGui::Button(pauseLabel, ImVec2(buttonWidth, buttonHeight)) && execute)
+	const char* pauseLabel = state.showResume ? u8"###\u25b6 Resume" : u8"###\u23f8 Pause";
+	if (VansEditorWidgets::ToolbarButton(pauseLabel, ImVec2(buttonWidth, buttonHeight)) && execute)
 		execute(state.pauseResumeCommand);
 	drawIcon(state.pauseResumeCommand);
 	VansEditorTheme::PopToolbarActionColors();
@@ -75,7 +74,7 @@ void VansGraphics::VansEditorPlayToolbar::Draw(
 	ImGui::SameLine();
 	if (!state.stopEnabled) ImGui::BeginDisabled();
 	VansEditorTheme::PushToolbarActionColors(VansEditorToolbarAction::Stop);
-	if (ImGui::Button(u8"Stop###\u23f9 Stop", ImVec2(buttonWidth, buttonHeight)) && execute)
+	if (VansEditorWidgets::ToolbarButton(u8"###\u23f9 Stop", ImVec2(buttonWidth, buttonHeight)) && execute)
 		execute(VansEditorPlayCommand::Stop);
 	drawIcon(VansEditorPlayCommand::Stop);
 	VansEditorTheme::PopToolbarActionColors();

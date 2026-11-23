@@ -987,7 +987,7 @@ bool VansVegetationSystem::FarTreeShadowIntersects(const VansRenderClipFrustum& 
 }
 
 void VansVegetationSystem::DispatchTreeCull(VansVKCommandBuffer& computeCmd,
-	const VansDirectionalLight* light, uint32_t frameSlot,float renderDeltaSeconds)
+	const VansDirectionalLightGPU* light, uint32_t frameSlot,float renderDeltaSeconds)
 {
 	TreeCullPushConstants pc = {};
 	pc.shadowDistance=m_CullDistance;

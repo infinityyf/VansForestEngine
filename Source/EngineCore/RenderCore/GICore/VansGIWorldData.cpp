@@ -14,6 +14,60 @@
 
 namespace VansGraphics
 {
+    bool GIWorldLayoutSnapshot::Equals(const GIWorldLayoutSnapshot& other) const
+    {
+        if (height.parameters != other.height.parameters || height.width != other.height.width ||
+            height.height != other.height.height || height.heights != other.height.heights ||
+            height.ranges != other.height.ranges || height.levels != other.height.levels ||
+            instances.size() != other.instances.size()) return false;
+        std::vector<std::pair<const GIWorldTemplate*, const GIWorldTemplate*>> compared;
+        for (size_t index = 0; index < instances.size(); ++index)
+        {
+            const auto& a = instances[index]; const auto& b = other.instances[index];
+            if (a.transform != b.transform || a.inverse != b.inverse || a.minimum != b.minimum ||
+                a.maximum != b.maximum || bool(a.model) != bool(b.model)) return false;
+            if (!a.model || a.model == b.model) continue;
+            const auto pair = std::make_pair(a.model.get(), b.model.get());
+            if (std::find(compared.begin(), compared.end(), pair) != compared.end()) continue;
+            if (a.model->voxelSize != b.model->voxelSize || a.model->minimum != b.model->minimum ||
+                a.model->maximum != b.model->maximum || a.model->cells.size() != b.model->cells.size()) return false;
+            if (!std::equal(a.model->cells.begin(), a.model->cells.end(), b.model->cells.begin(),
+                [](const auto& left, const auto& right)
+                { return left.first == right.first && left.second.optical == right.second.optical &&
+                    left.second.surface == right.second.surface; })) return false;
+            compared.push_back(pair);
+        }
+        return true;
+    }
+
+    uint64_t GIWorldLayoutSnapshot::RetainedBytes() const
+    {
+        uint64_t bytes = sizeof(*this) + uint64_t(height.heights.capacity()) * sizeof(float) +
+            uint64_t(height.ranges.capacity()) * sizeof(glm::vec2) +
+            uint64_t(height.levels.capacity()) * sizeof(glm::uvec4) +
+            uint64_t(instances.capacity()) * sizeof(GIWorldInstance);
+        std::vector<const GIWorldTemplate*> counted;
+        for (const auto& instance : instances)
+        {
+            const auto* model = instance.model.get();
+            if (!model || std::find(counted.begin(), counted.end(), model) != counted.end()) continue;
+            counted.push_back(model);
+            bytes += sizeof(*model) + uint64_t(model->coarseLevels.capacity()) * sizeof(GIWorldTemplateLevel);
+            const auto include = [&](const GIWorldTemplateLevel& level)
+            {
+                // 红黑树节点采用保守的指针/配色对齐余量，计入共享模板全部被保留的 mip。
+                bytes += uint64_t(level.cells.size()) * (sizeof(decltype(level.cells)::value_type) + 4u * sizeof(void*));
+                bytes += uint64_t(level.spatialBricks.size()) *
+                    (sizeof(decltype(level.spatialBricks)::value_type) + 4u * sizeof(void*));
+                for (const auto& brick : level.spatialBricks)
+                    bytes += uint64_t(brick.second.capacity()) * sizeof(GIWorldCell);
+            };
+            include(*model);
+            for (const auto& level : model->coarseLevels) include(level);
+        }
+        return bytes;
+    }
+
     bool GIWorldCell::operator<(const GIWorldCell& b) const
     { return std::tie(level, x, y, z) < std::tie(b.level, b.x, b.y, b.z); }
     bool GIWorldCell::operator==(const GIWorldCell& b) const

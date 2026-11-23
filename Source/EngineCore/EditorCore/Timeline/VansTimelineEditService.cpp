@@ -1,11 +1,13 @@
 #include "VansTimelineEditService.h"
 
 #include "../../AssetCore/VansAssetGuid.h"
+#include "../../SceneCore/VansComponentTypeCatalog.h"
 #include "../../SceneRuntime/VansRuntimeComponentTypes.h"
 #include "../../TimelineCore/VansTimelineSerialization.h"
 #include "../../TimelineCore/VansTimelineTrackExtensionRegistry.h"
 #include "../../TimelineCore/VansTimelineValidator.h"
 #include "../../Timeline/VansEngineTimelineRegistry.h"
+#include "../../TimelineRuntime/VansTimelinePropertyAccessRegistry.h"
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
 #include "../../AuthoringCore/VansAssetDocumentRegistry.h"
 #include "../VansEditorAssetSaveService.h"
@@ -20,9 +22,87 @@ namespace Vans
 {
 namespace
 {
-TimelineEditResult Failure(std::string message)
+TimelineEditResult Failure(std::string message, bool conflict = false)
 {
-	return { false, std::move(message), {} };
+	return { false, std::move(message), {}, conflict };
+}
+
+bool IsLockedObject(const VansTimelineAsset& asset, const VansTimelineId& id)
+{
+	for (const auto& track : asset.tracks)
+	{
+		if (track.id == id) return track.locked;
+		for (const auto& section : track.sections)
+		{
+			const bool locked = track.locked || section.locked;
+			if (section.id == id) return locked;
+			for (const auto& channel : section.channels)
+			{
+				if (channel.id == id) return locked;
+				for (const auto& key : channel.keys) if (key.id == id) return locked;
+			}
+		}
+	}
+	return false;
+}
+
+std::string ShiftFollowingSections(VansTimelineTrack& track, const VansTimelineId& editedId,
+	VansTimelineTick fromTick, VansTimelineTick delta, VansTimelineTick timelineDuration)
+{
+	if (delta == 0) return {};
+	for (const auto& section : track.sections)
+	{
+		if (section.id == editedId || section.startTick < fromTick) continue;
+		if (section.locked) return "Ripple edit would move a locked section";
+		if (delta < -section.startTick || delta > timelineDuration - section.durationTicks - section.startTick)
+			return "Ripple edit would place a section outside the Timeline duration";
+	}
+	for (auto& section : track.sections)
+		if (section.id != editedId && section.startTick >= fromTick) section.startTick += delta;
+	return {};
+}
+
+std::optional<double> ShiftedSourceOffset(const VansTimelineSection& section, VansTimelineTick delta)
+{
+	const auto advance = static_cast<long double>(delta) * section.playRate;
+	const auto offset = VansTimelineSectionTimeMapper::SnapTickBoundary(
+		static_cast<long double>(section.sourceOffsetTicks) + advance,
+		std::abs(static_cast<long double>(section.sourceOffsetTicks)) + std::abs(advance));
+	if (!std::isfinite(offset) || offset < 0 ||
+		offset >= static_cast<long double>(std::numeric_limits<VansTimelineTick>::max())) return std::nullopt;
+	return static_cast<double>(offset);
+}
+
+std::optional<VansTimelineTick> RetimeSourceEnd(const VansTimelineSection& section)
+{
+	if (section.durationTicks <= 0 || section.sourceInTick < 0 ||
+		section.playRate <= 0.0 || !std::isfinite(section.playRate) ||
+		!std::isfinite(section.sourceOffsetTicks) || section.sourceOffsetTicks < 0.0) return std::nullopt;
+	if (section.sourceOutTick > section.sourceInTick) return section.sourceOutTick;
+	if (section.durationTicks > std::numeric_limits<VansTimelineTick>::max() - section.sourceInTick)
+		return std::nullopt;
+	return section.sourceInTick + section.durationTicks;
+}
+
+bool MatchesPropertyBinding(const VansTimelineBinding& binding, std::uint16_t componentType)
+{
+	if (binding.kind == VansTimelineBindingKind::SceneEntity) return true;
+	return (binding.kind == VansTimelineBindingKind::SceneComponent ||
+		binding.kind == VansTimelineBindingKind::UIComponent) &&
+		VansComponentTypeCatalog::RuntimeTypeId(binding.componentType) == componentType;
+}
+
+std::optional<VansSerializedValue> PropertyTrackData(const VansTimelinePropertyAccessDescriptor& accessor)
+{
+	const auto& components = VansComponentTypeCatalog::All();
+	const auto component = std::find_if(components.begin(), components.end(),
+		[&](const auto& entry) { return entry.runtimeTypeId == accessor.componentTypeId; });
+	if (component == components.end()) return std::nullopt;
+	return VansSerializedValue::Object({
+		{ "descriptorId", VansSerializedValue::String(accessor.stableName) },
+		{ "componentType", VansSerializedValue::String(std::string(component->runtimeKey)) },
+		{ "valueType", VansSerializedValue::String(VansTimelineSerialization::ValueTypeName(accessor.valueType)) }
+	});
 }
 
 void RegenerateSectionIds(VansTimelineSection& section)
@@ -34,6 +114,8 @@ void RegenerateSectionIds(VansTimelineSection& section)
 		for (VansTimelineKey& key : channel.keys)
 			key.id = VansTimelineEditService::NewStableId();
 	}
+	for (VansTimelineRange& range : section.ranges)
+		range.id = VansTimelineEditService::NewStableId();
 }
 
 }
@@ -60,6 +142,7 @@ TimelineEditResult VansTimelineEditService::Open(const std::filesystem::path& so
 	const VansEngineTimelineCatalog catalog = VansGetEngineTimelineCatalog();
 	if (!catalog) return Failure(std::string(catalog.error));
 	m_TrackExtensions = catalog.trackExtensions;
+	m_PropertyAccess = catalog.propertyAccess;
 	m_SourcePath = sourcePath;
 	m_Document = VansAssetDocumentRegistry::Get().GetOrOpen(sourcePath);
 	if (!m_Document || !m_Document->sourceDocument.IsLoaded())
@@ -69,14 +152,33 @@ TimelineEditResult VansTimelineEditService::Open(const std::filesystem::path& so
 
 TimelineEditResult VansTimelineEditService::Reload()
 {
-	if (!m_Document || !m_Document->sourceDocument.IsLoaded())
+	const auto current = VansAssetDocumentRegistry::Get().Find(m_SourcePath);
+	if (!current || !current->sourceDocument.IsLoaded())
 		return Failure("Timeline document is not open");
 	std::string error;
+	VansTimelineAsset decoded;
+	const auto state = current->sourceDocument.CurrentStateId();
+	m_LastAttemptedStateId = state;
 	if (!VansTimelineSerialization::DecodeSerialized(
-		m_Document->sourceDocument.SerializedRootSnapshot(), m_Asset, error))
+		current->sourceDocument.SerializedRootSnapshot(), decoded, error))
 		return Failure(std::move(error));
+	m_Document = current;
+	m_Asset = std::move(decoded);
+	m_DocumentStateId = state;
 	m_InteractionSnapshot.reset();
+	m_DraftConflict = false;
 	return ValidateWorkingCopy();
+}
+
+bool VansTimelineEditService::NeedsReload() const
+{
+	return m_Document && m_LastAttemptedStateId != m_Document->sourceDocument.CurrentStateId();
+}
+
+bool VansTimelineEditService::HasConflict() const
+{
+	return m_DraftConflict || (IsInteracting() && m_Document &&
+		m_DocumentStateId != m_Document->sourceDocument.CurrentStateId());
 }
 
 TimelineEditResult VansTimelineEditService::ValidateWorkingCopy()
@@ -99,14 +201,18 @@ TimelineEditResult VansTimelineEditService::ValidateWorkingCopy()
 TimelineEditResult VansTimelineEditService::CommitWorkingCopy()
 {
 	if (!m_Document) return Failure("Timeline document is not open");
+	if (HasConflict() || m_DocumentStateId != m_Document->sourceDocument.CurrentStateId())
+		return Failure("Timeline document changed since this draft was loaded", true);
 	VansTimelineSerialization::Normalize(m_Asset);
 	if (TimelineEditResult validation = ValidateWorkingCopy(); !validation)
 		return validation;
 	const AssetDocumentEditResult result = VansAssetDocumentEditService::ReplaceRoot(
-		m_Document->sourceDocument, VansTimelineSerialization::EncodeSerialized(m_Asset));
+		m_Document->sourceDocument, VansTimelineSerialization::EncodeSerialized(m_Asset), m_DocumentStateId);
 	if (!result && result.message != "Asset property is unchanged")
-		return Failure(result.message);
-	return { true, {}, {} };
+		return Failure(result.message, result.conflict);
+	m_DocumentStateId = m_Document->sourceDocument.CurrentStateId();
+	m_LastAttemptedStateId = m_DocumentStateId;
+	return { true, {}, {}, false, result.previewError };
 }
 
 TimelineEditResult VansTimelineEditService::FinishMutation(VansTimelineId objectId)
@@ -119,12 +225,10 @@ TimelineEditResult VansTimelineEditService::FinishMutation(VansTimelineId object
 	}
 	TimelineEditResult result = CommitWorkingCopy();
 	result.objectId = std::move(objectId);
-	if (!result)
-	{
-		const std::string message = result.message;
+	if (result.conflict)
+		m_DraftConflict = true;
+	else if (!result)
 		Reload();
-		result.message = message;
-	}
 	return result;
 }
 
@@ -142,6 +246,7 @@ TimelineEditResult VansTimelineEditService::RenameObject(
 	const VansTimelineId& objectId,
 	std::string name)
 {
+	if (IsLockedObject(m_Asset, objectId)) return Failure("Timeline object is locked");
 	if (name.empty()) return Failure("Timeline names cannot be empty");
 	if (objectId.empty())
 	{
@@ -169,46 +274,61 @@ TimelineEditResult VansTimelineEditService::RenameObject(
 
 TimelineEditResult VansTimelineEditService::Save(EditorAPI::IEngineEditorAPI& editorAPI)
 {
+	if (HasConflict()) return Failure("Reload the latest Timeline before saving", true);
+	TimelineEditResult edit{ true, {}, {} };
 	if (IsInteracting())
 	{
-		TimelineEditResult committed = CommitInteraction();
-		if (!committed) return committed;
+		edit = CommitInteraction();
+		if (!edit) return edit;
 	}
 	if (!m_Document) return Failure("Timeline document is not open");
 	const VansAssetSaveResult result = VansEditorAssetSaveService::Get().SaveAsset(editorAPI, m_Document);
-	return result ? TimelineEditResult{ true, {}, {} }
-		: Failure(result.message.empty() ? "Timeline save failed" : result.message);
+	if (!result) return Failure(result.message.empty() ? "Timeline save failed" : result.message);
+	if (!result.previewError.empty()) edit.previewError = result.previewError;
+	return edit;
 }
 
 TimelineEditResult VansTimelineEditService::RevertToSaved()
 {
 	if (!m_Document) return Failure("Timeline document is not open");
+	if (HasConflict()) return Failure("Reload the latest Timeline before changing its history", true);
 	if (IsInteracting()) CancelInteraction();
 	const AssetDocumentEditResult result = VansAssetDocumentEditService::RevertToSaved(m_Document->sourceDocument);
 	if (!result) return Failure(result.message);
-	return Reload();
+	auto reloaded = Reload();
+	reloaded.previewError = result.previewError;
+	return reloaded;
 }
 
 TimelineEditResult VansTimelineEditService::Undo()
 {
 	if (!m_Document) return Failure("Timeline document is not open");
+	if (HasConflict()) return Failure("Reload the latest Timeline before changing its history", true);
 	if (IsInteracting()) CancelInteraction();
 	const AssetDocumentEditResult result = VansAssetDocumentEditService::Undo(m_Document->sourceDocument);
 	if (!result) return Failure(result.message);
-	return Reload();
+	auto reloaded = Reload();
+	reloaded.previewError = result.previewError;
+	return reloaded;
 }
 
 TimelineEditResult VansTimelineEditService::Redo()
 {
 	if (!m_Document) return Failure("Timeline document is not open");
+	if (HasConflict()) return Failure("Reload the latest Timeline before changing its history", true);
 	if (IsInteracting()) CancelInteraction();
 	const AssetDocumentEditResult result = VansAssetDocumentEditService::Redo(m_Document->sourceDocument);
 	if (!result) return Failure(result.message);
-	return Reload();
+	auto reloaded = Reload();
+	reloaded.previewError = result.previewError;
+	return reloaded;
 }
 
 TimelineEditResult VansTimelineEditService::BeginInteraction()
 {
+	if (!m_Document) return Failure("Timeline document is not open");
+	if (HasConflict() || m_DocumentStateId != m_Document->sourceDocument.CurrentStateId())
+		return Failure("Reload the latest Timeline before editing", true);
 	if (IsInteracting()) return Failure("A Timeline interaction is already active");
 	m_InteractionSnapshot = m_Asset;
 	return { true, {}, {} };
@@ -219,12 +339,14 @@ TimelineEditResult VansTimelineEditService::CommitInteraction()
 	if (!IsInteracting()) return Failure("No Timeline interaction is active");
 	TimelineEditResult result = CommitWorkingCopy();
 	if (result) m_InteractionSnapshot.reset();
+	else if (result.conflict) m_DraftConflict = true;
 	return result;
 }
 
 TimelineEditResult VansTimelineEditService::CancelInteraction()
 {
 	if (!IsInteracting()) return Failure("No Timeline interaction is active");
+	if (HasConflict()) return Reload();
 	m_Asset = std::move(*m_InteractionSnapshot);
 	m_InteractionSnapshot.reset();
 	return ValidateWorkingCopy();
@@ -291,6 +413,95 @@ TimelineEditResult VansTimelineEditService::AddTrack(
 	return FinishMutation(id);
 }
 
+std::vector<std::string_view> VansTimelineEditService::PropertyAccessorsForBinding(
+	const VansTimelineBinding& binding) const
+{
+	std::vector<std::string_view> result;
+	if (m_PropertyAccess)
+		for (const auto& accessor : m_PropertyAccess->Descriptors())
+			if (MatchesPropertyBinding(binding, accessor.componentTypeId)) result.push_back(accessor.stableName);
+	return result;
+}
+
+TimelineEditResult VansTimelineEditService::AddPropertyTrack(VansTimelineId bindingId, std::string_view accessorName)
+{
+	const auto* accessor = m_PropertyAccess ? m_PropertyAccess->Resolve(accessorName) : nullptr;
+	const auto binding = std::find_if(m_Asset.bindings.begin(), m_Asset.bindings.end(),
+		[&](const auto& item) { return item.id == bindingId; });
+	if (!accessor || binding == m_Asset.bindings.end() || !MatchesPropertyBinding(*binding, accessor->componentTypeId))
+		return Failure("Timeline property requires a compatible scene or component binding");
+	auto data = PropertyTrackData(*accessor);
+	if (!data) return Failure("Timeline property component is not registered");
+	return AddTrack(VansMakeStableId<VansTimelineTrackTypeTag>(TimelineNames::Property),
+		std::move(bindingId), {}, std::move(*data));
+}
+
+TimelineEditResult VansTimelineEditService::SetPropertyTrackAccessor(
+	const VansTimelineId& trackId, std::string_view accessorName)
+{
+	auto* track = FindTrack(trackId);
+	const auto* accessor = m_PropertyAccess ? m_PropertyAccess->Resolve(accessorName) : nullptr;
+	if (!track || track->type.stableName != TimelineNames::Property || track->locked || !accessor)
+		return Failure("Timeline property requires an unlocked property track and a registered accessor");
+	const auto binding = std::find_if(m_Asset.bindings.begin(), m_Asset.bindings.end(),
+		[&](const auto& item) { return item.id == track->bindingId; });
+	if (binding == m_Asset.bindings.end() || !MatchesPropertyBinding(*binding, accessor->componentTypeId))
+		return Failure("Timeline property requires a compatible scene or component binding");
+	auto data = PropertyTrackData(*accessor);
+	if (!data) return Failure("Timeline property component is not registered");
+	return SetExtensionData(trackId, {}, std::move(*data));
+}
+
+TimelineEditResult VansTimelineEditService::SetExtensionData(
+	const VansTimelineId& trackId, const VansTimelineId& sectionId, VansSerializedValue data)
+{
+	auto* track = FindTrack(trackId);
+	if (!track || track->locked) return Failure("Timeline track is missing or locked");
+	const auto* descriptor = m_TrackExtensions ? m_TrackExtensions->Resolve(track->type.typeId) : nullptr;
+	if (!descriptor || data.kind != VansSerializedValue::Kind::Object)
+		return Failure("Timeline track requires registered extension fields");
+
+	auto next = *track;
+	if (sectionId.empty())
+		next.extensionData = std::move(data);
+	else
+	{
+		auto* section = FindSection(next, sectionId);
+		if (!section || section->locked) return Failure("Timeline section is missing or locked");
+		if (track->type.stableName == TimelineNames::Property)
+			return Failure("Timeline property fields belong to the track");
+		if (data.objectFields.empty()) section->extensionData.reset();
+		else section->extensionData = std::move(data);
+	}
+	for (auto& section : next.sections)
+	{
+		if (!sectionId.empty() && section.id != sectionId) continue;
+		const auto effective = section.extensionData
+			? VansMergeTimelineExtensionData(next.extensionData, *section.extensionData) : next.extensionData;
+		for (const auto& schema : descriptor->sourceSchema.channels)
+		{
+			if (schema.typeField.empty()) continue;
+			const auto channel = std::find_if(section.channels.begin(), section.channels.end(),
+				[&](const auto& entry) { return entry.name == schema.name; });
+			if (channel == section.channels.end()) continue;
+			const auto type = VansTimelineResolveChannelType(schema, effective);
+			if (channel->type == type) continue;
+			if (section.locked || !channel->keys.empty())
+				return Failure("Timeline cannot change the value type of a locked section or keyed channel");
+			channel->type = type;
+		}
+	}
+
+	std::swap(*track, next);
+	auto result = FinishMutation(sectionId.empty() ? trackId : sectionId);
+	if (!result && IsInteracting())
+	{
+		std::swap(*track, next);
+		ValidateWorkingCopy();
+	}
+	return result;
+}
+
 VansTimelineTrack* VansTimelineEditService::FindTrack(const VansTimelineId& id)
 {
 	const auto found = std::find_if(m_Asset.tracks.begin(), m_Asset.tracks.end(),
@@ -309,6 +520,7 @@ TimelineEditResult VansTimelineEditService::AddSection(VansTimelineId trackId, V
 {
 	VansTimelineTrack* track = FindTrack(trackId);
 	if (!track) return Failure("Timeline track does not exist");
+	if (track->locked) return Failure("Timeline track is locked");
 	if (section.id.empty()) section.id = NewStableId();
 	if (section.name.empty()) section.name = track->name;
 	if (section.durationTicks <= 0) section.durationTicks = std::max<VansTimelineTick>(1, m_Asset.durationTicks / 10);
@@ -317,13 +529,14 @@ TimelineEditResult VansTimelineEditService::AddSection(VansTimelineId trackId, V
 		const VansTimelineTrackExtensionDescriptor* descriptor =
 			m_TrackExtensions ? m_TrackExtensions->Resolve(track->type.typeId) : nullptr;
 		if (!descriptor) return Failure("Timeline track extension is not registered");
+		const auto effective = section.extensionData
+			? VansMergeTimelineExtensionData(track->extensionData, *section.extensionData) : track->extensionData;
 		for (const VansTimelineChannelSchema& expected : descriptor->sourceSchema.channels)
 		{
 			VansTimelineChannel channel;
 			channel.id = NewStableId();
 			channel.name = expected.name;
-			channel.type = VansTimelineResolveChannelType(expected,
-				section.extensionData ? *section.extensionData : track->extensionData);
+			channel.type = VansTimelineResolveChannelType(expected, effective);
 			section.channels.push_back(std::move(channel));
 		}
 	}
@@ -341,6 +554,7 @@ TimelineEditResult VansTimelineEditService::AddKey(
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section || channelIndex >= section->channels.size()) return Failure("Timeline channel does not exist");
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
 	if (key.id.empty()) key.id = NewStableId();
 	const VansTimelineId id = key.id;
 	section->channels[channelIndex].keys.push_back(std::move(key));
@@ -357,10 +571,11 @@ TimelineEditResult VansTimelineEditService::MoveKey(
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section || channelIndex >= section->channels.size()) return Failure("Timeline channel does not exist");
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
 	auto& keys = section->channels[channelIndex].keys;
 	const auto key = std::find_if(keys.begin(), keys.end(), [&](const auto& item) { return item.id == keyId; });
 	if (key == keys.end()) return Failure("Timeline key does not exist");
-	key->tick = std::clamp(tick, VansTimelineTick{ 0 }, std::max<VansTimelineTick>(0, section->durationTicks - 1));
+	key->tick = std::clamp(tick, VansTimelineTick{ 0 }, std::max<VansTimelineTick>(0, section->KeyEndTick() - 1));
 	return FinishMutation(std::move(keyId));
 }
 
@@ -374,15 +589,19 @@ TimelineEditResult VansTimelineEditService::MoveKeysBy(
 	bool found = false;
 	for (const auto& track : m_Asset.tracks)
 		for (const auto& section : track.sections)
+		{
+			const auto keyEnd = section.KeyEndTick();
 			for (const auto& channel : section.channels)
 				for (const auto& key : channel.keys)
 					if (keyIds.find(key.id) != keyIds.end())
 					{
+						if (track.locked || section.locked) return Failure("Timeline selected keys include a locked section");
 						minimumDelta = std::max(minimumDelta, -key.tick);
 						maximumDelta = std::min(maximumDelta,
-							std::max<VansTimelineTick>(0, section.durationTicks - 1) - key.tick);
+							std::max<VansTimelineTick>(0, keyEnd - 1) - key.tick);
 						found = true;
 					}
+		}
 	if (!found) return Failure("Timeline key selection no longer exists");
 	deltaTicks = std::clamp(deltaTicks, minimumDelta, maximumDelta);
 	for (auto& track : m_Asset.tracks)
@@ -403,20 +622,27 @@ TimelineEditResult VansTimelineEditService::DuplicateKeys(
 	bool found = false;
 	for (auto& track : m_Asset.tracks)
 		for (auto& section : track.sections)
+		{
+			const auto keyEnd = section.KeyEndTick();
 			for (auto& channel : section.channels)
 			{
 				std::vector<VansTimelineKey> copies;
 				for (const auto& key : channel.keys)
 				{
 					if (keyIds.find(key.id) == keyIds.end()) continue;
+					if (track.locked || section.locked)
+					{
+						m_Asset = original;
+						return Failure("Timeline selected keys include a locked section");
+					}
 					VansTimelineKey copy = key;
 					copy.id = NewStableId();
-					copy.tick += offsetTicks;
-					if (copy.tick < 0 || copy.tick >= section.durationTicks)
+					if (offsetTicks < -key.tick || offsetTicks >= keyEnd - key.tick)
 					{
 						m_Asset = original;
 						return Failure("Duplicated Timeline keys would leave their section range");
 					}
+					copy.tick += offsetTicks;
 					const bool collision = std::any_of(channel.keys.begin(), channel.keys.end(), [&](const auto& item)
 					{
 						return item.tick == copy.tick;
@@ -440,6 +666,7 @@ TimelineEditResult VansTimelineEditService::DuplicateKeys(
 					return left.tick < right.tick;
 				});
 			}
+		}
 	if (!found) return Failure("Timeline key selection no longer exists");
 	return FinishMutation(lastId);
 }
@@ -454,6 +681,7 @@ TimelineEditResult VansTimelineEditService::SetKeyValue(
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section || channelIndex >= section->channels.size()) return Failure("Timeline channel does not exist");
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
 	auto& keys = section->channels[channelIndex].keys;
 	const auto key = std::find_if(keys.begin(), keys.end(), [&](const auto& item) { return item.id == keyId; });
 	if (key == keys.end()) return Failure("Timeline key does not exist");
@@ -471,6 +699,7 @@ TimelineEditResult VansTimelineEditService::ReplaceChannelKeys(
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section || channelIndex >= section->channels.size())
 		return Failure("Timeline channel does not exist");
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
 	section->channels[channelIndex].keys = std::move(keys);
 	return FinishMutation(section->channels[channelIndex].id);
 }
@@ -483,6 +712,7 @@ TimelineEditResult VansTimelineEditService::MoveSection(
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section) return Failure("Timeline section does not exist");
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
 	section->startTick = std::clamp(startTick, VansTimelineTick{ 0 }, m_Asset.durationTicks - section->durationTicks);
 	return FinishMutation(sectionId);
 }
@@ -495,11 +725,15 @@ TimelineEditResult VansTimelineEditService::MoveSectionsBy(
 	std::vector<VansTimelineSection*> sections;
 	for (VansTimelineTrack& track : m_Asset.tracks)
 		for (VansTimelineSection& section : track.sections)
-			if (sectionIds.find(section.id) != sectionIds.end()) sections.push_back(&section);
+			if (sectionIds.find(section.id) != sectionIds.end())
+			{
+				if (track.locked || section.locked) return Failure("Timeline selected sections include a locked object");
+				sections.push_back(&section);
+			}
 	if (sections.empty()) return Failure("Timeline multi-section selection does not exist");
 	for (const VansTimelineSection* section : sections)
-		if (section->startTick + deltaTicks < 0 ||
-			section->startTick + section->durationTicks + deltaTicks > m_Asset.durationTicks)
+		if (deltaTicks < -section->startTick ||
+			deltaTicks > m_Asset.durationTicks - section->durationTicks - section->startTick)
 			return Failure("Multi-section move would leave the Timeline duration");
 	for (VansTimelineSection* section : sections) section->startTick += deltaTicks;
 	return FinishMutation();
@@ -513,9 +747,18 @@ TimelineEditResult VansTimelineEditService::SlipSection(
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section) return Failure("Timeline section does not exist");
-	const VansTimelineTick nextSourceIn = std::max<VansTimelineTick>(0, section->sourceInTick + sourceDeltaTicks);
-	const VansTimelineTick appliedDelta = nextSourceIn - section->sourceInTick;
-	section->sourceInTick = nextSourceIn;
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
+	if (section->sourceInTick < 0) return Failure("Timeline source in-point is invalid");
+	const auto appliedDelta = std::max(sourceDeltaTicks, -section->sourceInTick);
+	const auto lastTick = std::numeric_limits<VansTimelineTick>::max();
+	if (appliedDelta > lastTick - section->sourceInTick ||
+		(section->sourceOutTick >= 0 &&
+			(appliedDelta < -section->sourceOutTick || appliedDelta > lastTick - section->sourceOutTick)))
+		return Failure("Timeline source interval is outside the tick range");
+	const auto sourceStart = section->sourceInTick + appliedDelta;
+	if (section->sourceOutTick <= section->sourceInTick && section->durationTicks - 1 > lastTick - sourceStart)
+		return Failure("Timeline source interval is outside the tick range");
+	section->sourceInTick = sourceStart;
 	if (section->sourceOutTick >= 0)
 		section->sourceOutTick += appliedDelta;
 	return FinishMutation(sectionId);
@@ -529,20 +772,15 @@ TimelineEditResult VansTimelineEditService::RippleMoveSection(
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section) return Failure("Timeline section does not exist");
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
 	const VansTimelineTick oldStart = section->startTick;
 	const VansTimelineTick oldEnd = oldStart + section->durationTicks;
 	const VansTimelineTick nextStart = std::clamp(startTick, VansTimelineTick{ 0 },
 		m_Asset.durationTicks - section->durationTicks);
 	const VansTimelineTick delta = nextStart - oldStart;
-	for (const VansTimelineSection& candidate : track->sections)
-	{
-		if (candidate.id == sectionId || candidate.startTick < oldEnd) continue;
-		if (candidate.startTick + delta < 0 || candidate.startTick + candidate.durationTicks + delta > m_Asset.durationTicks)
-			return Failure("Ripple move would place a section outside the Timeline duration");
-	}
-	for (VansTimelineSection& candidate : track->sections)
-		if (candidate.id == sectionId || candidate.startTick >= oldEnd)
-			candidate.startTick += delta;
+	if (auto error = ShiftFollowingSections(*track, sectionId, oldEnd, delta, m_Asset.durationTicks); !error.empty())
+		return Failure(std::move(error));
+	section->startTick = nextStart;
 	return FinishMutation(sectionId);
 }
 
@@ -555,11 +793,16 @@ TimelineEditResult VansTimelineEditService::TrimSection(
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section || durationTicks <= 0) return Failure("Timeline section trim is invalid");
-	const VansTimelineTick oldStart = section->startTick;
-	section->startTick = std::clamp(startTick, VansTimelineTick{ 0 }, m_Asset.durationTicks - 1);
-	section->durationTicks = std::min(durationTicks, m_Asset.durationTicks - section->startTick);
-	section->sourceInTick = std::max<VansTimelineTick>(0,
-		section->sourceInTick + section->startTick - oldStart);
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
+	const auto nextStart = std::clamp(startTick, VansTimelineTick{0}, m_Asset.durationTicks - 1);
+	const auto nextDuration = std::min(durationTicks, m_Asset.durationTicks - nextStart);
+	const auto sourceOffset = ShiftedSourceOffset(*section, nextStart - section->startTick);
+	const auto sourceEnd = RetimeSourceEnd(*section);
+	if (!sourceOffset || !sourceEnd) return Failure("Timeline source interval is outside the tick range");
+	section->startTick = nextStart;
+	section->durationTicks = nextDuration;
+	section->sourceOffsetTicks = *sourceOffset;
+	section->sourceOutTick = *sourceEnd;
 	return FinishMutation(sectionId);
 }
 
@@ -572,91 +815,126 @@ TimelineEditResult VansTimelineEditService::RippleTrimSection(
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
 	if (!section || durationTicks <= 0) return Failure("Timeline ripple trim is invalid");
+	if (track->locked || section->locked) return Failure("Timeline section is locked");
 	const VansTimelineTick oldEnd = section->startTick + section->durationTicks;
 	const VansTimelineTick oldStart = section->startTick;
 	const VansTimelineTick nextStart = std::clamp(startTick, VansTimelineTick{ 0 }, m_Asset.durationTicks - 1);
 	const VansTimelineTick nextDuration = std::min(durationTicks, m_Asset.durationTicks - nextStart);
 	const VansTimelineTick nextEnd = nextStart + nextDuration;
 	const VansTimelineTick rippleDelta = nextEnd - oldEnd;
-	for (const VansTimelineSection& candidate : track->sections)
-	{
-		if (candidate.id == sectionId || candidate.startTick < oldEnd) continue;
-		if (candidate.startTick + rippleDelta < 0 ||
-			candidate.startTick + candidate.durationTicks + rippleDelta > m_Asset.durationTicks)
-			return Failure("Ripple trim would place a section outside the Timeline duration");
-	}
+	const auto sourceOffset = ShiftedSourceOffset(*section, nextStart - oldStart);
+	const auto sourceEnd = RetimeSourceEnd(*section);
+	if (!sourceOffset || !sourceEnd) return Failure("Timeline source interval is outside the tick range");
+	if (auto error = ShiftFollowingSections(*track, sectionId, oldEnd, rippleDelta, m_Asset.durationTicks); !error.empty())
+		return Failure(std::move(error));
 	section->startTick = nextStart;
 	section->durationTicks = nextDuration;
-	section->sourceInTick = std::max<VansTimelineTick>(0,
-		section->sourceInTick + nextStart - oldStart);
-	for (VansTimelineSection& candidate : track->sections)
-		if (candidate.id != sectionId && candidate.startTick >= oldEnd)
-			candidate.startTick += rippleDelta;
+	section->sourceOffsetTicks = *sourceOffset;
+	section->sourceOutTick = *sourceEnd;
 	return FinishMutation(sectionId);
 }
 
-TimelineEditResult VansTimelineEditService::ScaleSection(
-	VansTimelineId trackId,
-	VansTimelineId sectionId,
-	VansTimelineTick durationTicks)
+const VansTimelineSection& VansTimelineEditService::SectionAtInteractionStart(
+	const VansTimelineId& trackId, const VansTimelineSection& section) const
 {
-	VansTimelineTrack* track = FindTrack(trackId);
-	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
-	if (!section) return Failure("Timeline section does not exist");
-	if (m_InteractionSnapshot)
+	if (!m_InteractionSnapshot) return section;
+	const auto track = std::find_if(m_InteractionSnapshot->tracks.begin(), m_InteractionSnapshot->tracks.end(),
+		[&](const auto& item) { return item.id == trackId; });
+	if (track == m_InteractionSnapshot->tracks.end()) return section;
+	const auto original = std::find_if(track->sections.begin(), track->sections.end(),
+		[&](const auto& item) { return item.id == section.id; });
+	return original == track->sections.end() ? section : *original;
+}
+
+bool VansTimelineEditService::CanRetimeSection(
+	const VansTimelineTrack& track, const VansTimelineSection& section) const
+{
+	const auto* extension = m_TrackExtensions ? m_TrackExtensions->Resolve(track.type.typeId) : nullptr;
+	return extension && VansHasTimelineFlag(extension->flags, VansTimelineTrackFlags::Continuous) &&
+		!VansHasTimelineFlag(extension->flags, VansTimelineTrackFlags::PointEdge) &&
+		!track.locked && !section.locked && RetimeSourceEnd(section).has_value();
+}
+
+TimelineEditResult VansTimelineEditService::ScaleSection(
+	VansTimelineId trackId, VansTimelineId sectionId, VansTimelineTick durationTicks)
+{
+	auto* track = FindTrack(trackId);
+	auto* section = track ? FindSection(*track, sectionId) : nullptr;
+	if (!section || !CanRetimeSection(*track, *section))
+		return Failure("Timeline scale requires an unlocked continuous section with a valid source interval");
+	auto next = SectionAtInteractionStart(trackId, *section);
+	const auto sourceEnd = RetimeSourceEnd(next);
+	if (!sourceEnd || durationTicks <= 0 || durationTicks > m_Asset.durationTicks - next.startTick)
+		return Failure("Timeline scaled duration is outside the asset");
+	if (durationTicks != next.durationTicks)
 	{
-		const auto baselineTrack = std::find_if(m_InteractionSnapshot->tracks.begin(), m_InteractionSnapshot->tracks.end(),
-			[&](const auto& item) { return item.id == trackId; });
-		if (baselineTrack != m_InteractionSnapshot->tracks.end())
+		const long double scale = static_cast<long double>(durationTicks) / next.durationTicks;
+		const auto rate = static_cast<double>(next.playRate / scale);
+		if (!std::isfinite(rate) || rate <= 0.0)
+			return Failure("Timeline scaled play rate is outside the supported range");
+		const auto scaleTick = [&](VansTimelineTick tick)
 		{
-			const auto baselineSection = std::find_if(baselineTrack->sections.begin(), baselineTrack->sections.end(),
-				[&](const auto& item) { return item.id == sectionId; });
-			if (baselineSection != baselineTrack->sections.end()) *section = *baselineSection;
+			const auto rounded = std::round(static_cast<long double>(tick) * scale);
+			if (rounded <= 0) return VansTimelineTick{0};
+			if (rounded >= static_cast<long double>(durationTicks)) return durationTicks;
+			return static_cast<VansTimelineTick>(rounded);
+		};
+		next.sourceOutTick = *sourceEnd;
+		next.playRate = rate;
+		next.durationTicks = durationTicks;
+		next.easeInTicks = scaleTick(next.easeInTicks);
+		next.easeOutTicks = scaleTick(next.easeOutTicks);
+		for (auto& range : next.ranges)
+		{
+			range.startTick = std::min(scaleTick(range.startTick), durationTicks - 1);
+			range.endTick = std::max(range.startTick + 1, scaleTick(range.endTick));
 		}
 	}
-	const VansTimelineTick oldDuration = std::max<VansTimelineTick>(1, section->durationTicks);
-	const VansTimelineTick nextDuration = std::clamp(durationTicks, VansTimelineTick{ 1 },
-		m_Asset.durationTicks - section->startTick);
-	const double scale = static_cast<double>(nextDuration) / static_cast<double>(oldDuration);
-	for (VansTimelineChannel& channel : section->channels)
-		for (VansTimelineKey& key : channel.keys)
-			key.tick = std::clamp<VansTimelineTick>(
-				static_cast<VansTimelineTick>(std::llround(key.tick * scale)), 0, nextDuration - 1);
-	section->easeInTicks = std::clamp<VansTimelineTick>(
-		static_cast<VansTimelineTick>(std::llround(section->easeInTicks * scale)), 0, nextDuration);
-	section->easeOutTicks = std::clamp<VansTimelineTick>(
-		static_cast<VansTimelineTick>(std::llround(section->easeOutTicks * scale)), 0, nextDuration);
-	section->playRate *= static_cast<double>(oldDuration) / static_cast<double>(nextDuration);
-	section->durationTicks = nextDuration;
+	*section = std::move(next);
 	return FinishMutation(sectionId);
 }
 
 TimelineEditResult VansTimelineEditService::LoopExtendSection(
-	VansTimelineId trackId,
-	VansTimelineId sectionId,
-	VansTimelineTick durationTicks)
+	VansTimelineId trackId, VansTimelineId sectionId, VansTimelineTick durationTicks)
 {
-	VansTimelineTrack* track = FindTrack(trackId);
-	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
-	if (!section) return Failure("Timeline section does not exist");
-	if (m_InteractionSnapshot)
+	auto* track = FindTrack(trackId);
+	auto* section = track ? FindSection(*track, sectionId) : nullptr;
+	if (!section || !CanRetimeSection(*track, *section))
+		return Failure("Timeline loop extension requires an unlocked continuous section with a valid source interval");
+	auto next = SectionAtInteractionStart(trackId, *section);
+	const auto sourceEnd = RetimeSourceEnd(next);
+	if (!sourceEnd || durationTicks < next.durationTicks || durationTicks > m_Asset.durationTicks - next.startTick)
+		return Failure("Timeline loop extension must end inside the asset and at or after the current section end");
+	if (durationTicks != next.durationTicks)
 	{
-		const auto baselineTrack = std::find_if(m_InteractionSnapshot->tracks.begin(), m_InteractionSnapshot->tracks.end(),
-			[&](const auto& item) { return item.id == trackId; });
-		if (baselineTrack != m_InteractionSnapshot->tracks.end())
+		next.sourceOutTick = *sourceEnd;
+		next.durationTicks = durationTicks;
+		if (next.loopMode == VansTimelineLoopMode::None)
 		{
-			const auto baselineSection = std::find_if(baselineTrack->sections.begin(), baselineTrack->sections.end(),
-				[&](const auto& item) { return item.id == sectionId; });
-			if (baselineSection != baselineTrack->sections.end()) *section = *baselineSection;
+			next.loopMode = VansTimelineLoopMode::Loop;
+			next.loopCount = 1;
 		}
+		const auto last = VansTimelineSectionTimeMapper::Map(next.startTick + durationTicks - 1, next.startTick,
+			durationTicks, next.sourceInTick, next.sourceOutTick, next.playRate, next.reverse,
+			next.loopMode, std::numeric_limits<std::int32_t>::max(), next.sourceOffsetTicks);
+		if (!last.active) return Failure("Timeline loop extension exceeds the supported source tick range or loop count");
+		next.loopCount = std::max(next.loopCount, last.loopIndex + 1);
 	}
-	const VansTimelineTick oldDuration = std::max<VansTimelineTick>(1, section->durationTicks);
-	section->durationTicks = std::clamp(durationTicks, VansTimelineTick{ 1 },
-		m_Asset.durationTicks - section->startTick);
-	section->loopMode = VansTimelineLoopMode::Loop;
-	section->loopCount = std::max<std::int32_t>(1, static_cast<std::int32_t>(
-		(section->durationTicks + oldDuration - 1) / oldDuration));
+	*section = std::move(next);
 	return FinishMutation(sectionId);
+}
+
+bool VansTimelineEditService::CanSplitSection(const VansTimelineTrack& track,
+	const VansTimelineSection& section, VansTimelineTick splitTick) const
+{
+	if (!CanRetimeSection(track, section) || splitTick <= section.startTick) return false;
+	const auto left = splitTick - section.startTick;
+	if (left >= section.durationTicks || left < section.easeInTicks ||
+		section.durationTicks - left < section.easeOutTicks || !ShiftedSourceOffset(section, left)) return false;
+	const auto mapped = VansTimelineSectionTimeMapper::Map(splitTick, section.startTick, section.durationTicks,
+		section.sourceInTick, section.sourceOutTick, section.playRate, section.reverse, section.loopMode,
+		section.loopCount, section.sourceOffsetTicks);
+	return mapped.active;
 }
 
 TimelineEditResult VansTimelineEditService::SplitSection(
@@ -666,30 +944,35 @@ TimelineEditResult VansTimelineEditService::SplitSection(
 {
 	VansTimelineTrack* track = FindTrack(trackId);
 	VansTimelineSection* section = track ? FindSection(*track, sectionId) : nullptr;
-	if (!section || splitTick <= section->startTick || splitTick >= section->startTick + section->durationTicks)
-		return Failure("Timeline split tick must be inside the section");
+	if (!section || !CanSplitSection(*track, *section, splitTick))
+		return Failure("Timeline split requires an unlocked continuous section and a tick inside its active source and fade boundaries");
+	const auto leftLength = splitTick - section->startTick;
+	const auto sourceEnd = section->sourceOutTick > section->sourceInTick
+		? section->sourceOutTick : section->sourceInTick + section->durationTicks;
+	// 两段沿用原曲线。切点之外的关键帧也可能参与插值。
 	VansTimelineSection right = *section;
-	right.id = NewStableId();
+	RegenerateSectionIds(right);
 	right.name += " Split";
-	right.durationTicks = section->startTick + section->durationTicks - splitTick;
-	right.sourceInTick += splitTick - section->startTick;
+	right.durationTicks -= leftLength;
+	right.sourceOffsetTicks = *ShiftedSourceOffset(*section, leftLength);
+	right.sourceOutTick = sourceEnd;
 	right.startTick = splitTick;
-	section->durationTicks = splitTick - section->startTick;
-	const VansTimelineTick splitLocalTick = splitTick - section->startTick;
-	for (VansTimelineChannel& channel : section->channels)
-		channel.keys.erase(std::remove_if(channel.keys.begin(), channel.keys.end(),
-			[&](const VansTimelineKey& key) { return key.tick >= splitLocalTick; }), channel.keys.end());
-	for (VansTimelineChannel& channel : right.channels)
+	right.easeInTicks = 0;
+	right.preRollTicks = 0;
+	section->durationTicks = leftLength;
+	section->sourceOutTick = sourceEnd;
+	section->easeOutTicks = 0;
+	section->postRollTicks = 0;
+	for (auto& range : section->ranges) range.endTick = std::min(range.endTick, leftLength);
+	section->ranges.erase(std::remove_if(section->ranges.begin(), section->ranges.end(),
+		[](const auto& range) { return range.startTick >= range.endTick; }), section->ranges.end());
+	for (auto& range : right.ranges)
 	{
-		channel.id = NewStableId();
-		channel.keys.erase(std::remove_if(channel.keys.begin(), channel.keys.end(),
-			[&](const VansTimelineKey& key) { return key.tick < splitLocalTick; }), channel.keys.end());
-		for (VansTimelineKey& key : channel.keys)
-		{
-			key.id = NewStableId();
-			key.tick -= splitLocalTick;
-		}
+		range.startTick = std::max<VansTimelineTick>(0, range.startTick - leftLength);
+		range.endTick -= leftLength;
 	}
+	right.ranges.erase(std::remove_if(right.ranges.begin(), right.ranges.end(),
+		[](const auto& range) { return range.startTick >= range.endTick; }), right.ranges.end());
 	const VansTimelineId id = right.id;
 	track->sections.push_back(std::move(right));
 	return FinishMutation(id);
@@ -713,6 +996,7 @@ TimelineEditResult VansTimelineEditService::PasteSection(
 {
 	VansTimelineTrack* track = FindTrack(trackId);
 	if (!track) return Failure("Timeline track does not exist");
+	if (track->locked) return Failure("Timeline track is locked");
 	if (section.durationTicks <= 0 || section.durationTicks > m_Asset.durationTicks)
 		return Failure("Timeline pasted section duration is invalid");
 	RegenerateSectionIds(section);
@@ -723,11 +1007,22 @@ TimelineEditResult VansTimelineEditService::PasteSection(
 	return FinishMutation(id);
 }
 
+TimelineEditResult VansTimelineEditService::PasteTrack(VansTimelineTrack track)
+{
+	track.id = NewStableId();
+	track.order = static_cast<std::int32_t>(m_Asset.tracks.size());
+	for (auto& section : track.sections) RegenerateSectionIds(section);
+	const auto id = track.id;
+	m_Asset.tracks.push_back(std::move(track));
+	return FinishMutation(id);
+}
+
 TimelineEditResult VansTimelineEditService::MoveTrack(
 	VansTimelineId trackId,
 	VansTimelineId groupId,
 	VansTimelineId beforeTrackId)
 {
+	if (IsLockedObject(m_Asset, trackId)) return Failure("Timeline track is locked");
 	if (!groupId.empty() && std::none_of(m_Asset.groups.begin(), m_Asset.groups.end(),
 		[&](const auto& group) { return group.id == groupId; }))
 		return Failure("Timeline target group does not exist");
@@ -763,6 +1058,7 @@ TimelineEditResult VansTimelineEditService::SetTrackLocked(VansTimelineId trackI
 
 TimelineEditResult VansTimelineEditService::RemoveObject(const VansTimelineId& objectId)
 {
+	if (IsLockedObject(m_Asset, objectId)) return Failure("Timeline object is locked");
 	for (VansTimelineTrack& track : m_Asset.tracks)
 	{
 		for (VansTimelineSection& section : track.sections)
@@ -804,7 +1100,7 @@ TimelineEditResult VansTimelineEditService::ReplaceAsset(VansTimelineAsset asset
 
 bool VansTimelineEditService::IsDirty() const
 {
-	return m_Document && (m_Document->IsDirty() || IsInteracting());
+	return m_Document && (m_Document->IsDirty() || IsInteracting() || m_DraftConflict);
 }
 
 bool VansTimelineEditService::CanUndo() const

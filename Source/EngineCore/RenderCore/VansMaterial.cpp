@@ -809,6 +809,7 @@ void VansGraphics::VansMaterialManager::ClearResolutionDependentRenderData(VkDev
 	{
 		frame.header.DestroyVulkanBuffer(device);
 		frame.indices.DestroyVulkanBuffer(device);
+		frame.projectedLights.DestroyVulkanBuffer(device);
 	}
 	m_TileLightBuildParamsCBBuffer.DestroyVulkanBuffer(device);
 	m_SSRRayListBuffer.DestroyVulkanBuffer(device);
@@ -1358,7 +1359,8 @@ void VansGraphics::VansMaterialManager::UnregisterGIVoxelMaterial(const VansPBRM
 bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& material)
 {
     // 仅跟踪场景注册资产；临时 renderer instance 不进入体素材质表。
-    if(auto* pbr=dynamic_cast<VansPBRMaterial*>(&material))
+    auto* pbr=dynamic_cast<VansPBRMaterial*>(&material);
+    if(pbr)
         if(m_GIVoxelMaterials && m_GIVoxelMaterials->count(pbr))RegisterGIVoxelMaterial(*pbr);
 	const int index = material.GetGlobalMaterialIndex();
 	if (index < 0)
@@ -1379,7 +1381,7 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 		return true;
 	};
 
-	if (auto* pbr = dynamic_cast<VansPBRMaterial*>(&material))
+	if (pbr)
 	{
 		if (index < static_cast<int>(m_GlobalTreeLeafParamData.size()))
 			m_GlobalTreeLeafParamData[index] = pbr->m_TreeLeafParams;

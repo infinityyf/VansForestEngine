@@ -6,6 +6,7 @@ function(forest_collect_engine_sources)
     set(manifest_sources
         ${FOREST_IO_CORE_SOURCES}
         ${FOREST_RUNTIME_CORE_SOURCES}
+        ${FOREST_ASSET_AUTHORING_SOURCES}
         ${FOREST_EDITOR_CORE_SOURCES}
         ${FOREST_PACKAGING_CORE_SOURCES}
         ${FOREST_CONTRACT_TEST_SOURCES}
@@ -20,6 +21,7 @@ function(forest_collect_engine_sources)
 
     file(GLOB_RECURSE discovered_engine_sources CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/*.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Source/EditorBackend/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/Source/Graphics/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/*.cpp"
     )
@@ -40,11 +42,19 @@ function(forest_collect_engine_sources)
         list(FIND discovered_engine_sources "${source_file}" source_index)
         if(source_index EQUAL -1)
             file(RELATIVE_PATH relative_source "${CMAKE_CURRENT_SOURCE_DIR}" "${source_file}")
-            message(FATAL_ERROR "Manifest compile unit is outside the owned EngineCore/Graphics/Tests roots: ${relative_source}.")
+            message(FATAL_ERROR "Manifest compile unit is outside the owned EngineCore/EditorBackend/Graphics/Tests roots: ${relative_source}.")
+        endif()
+        # Native Editor presentation must never leak into the packaged runtime.
+        if(source_file MATCHES "/Source/EditorBackend/")
+            list(FIND FOREST_EDITOR_CORE_SOURCES "${source_file}" editor_source_index)
+            if(editor_source_index EQUAL -1)
+                message(FATAL_ERROR "EditorBackend compile unit must belong to ForestEditorCore: ${source_file}.")
+            endif()
         endif()
     endforeach()
 
     set(FOREST_RUNTIME_CORE_SOURCES ${FOREST_RUNTIME_CORE_SOURCES} PARENT_SCOPE)
+    set(FOREST_ASSET_AUTHORING_SOURCES ${FOREST_ASSET_AUTHORING_SOURCES} PARENT_SCOPE)
     set(FOREST_EDITOR_CORE_SOURCES ${FOREST_EDITOR_CORE_SOURCES} PARENT_SCOPE)
     set(FOREST_PACKAGING_CORE_SOURCES ${FOREST_PACKAGING_CORE_SOURCES} PARENT_SCOPE)
     set(FOREST_RUNTIME_EXPORT_SOURCES ${FOREST_RUNTIME_EXPORT_SOURCES} PARENT_SCOPE)

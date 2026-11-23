@@ -3,11 +3,14 @@
 #include "VansAssetMeta.h"
 #include "../Util/VansFileFingerprint.h"
 
+#include <atomic>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Vans
@@ -102,6 +105,12 @@ struct VansTextureAssetImportSettings
 	std::uint32_t maxResidentDimension = 0;
 };
 
+struct VansAssetMetaReadSnapshot
+{
+    VansAssetMeta meta;
+    VansFileFingerprint fingerprint;
+};
+
 struct VansAssetRecord
 {
     VansAssetGuid guid;
@@ -120,6 +129,8 @@ struct VansAssetRecord
 	VansTextureAssetImportSettings textureImport;
     std::string error;
     std::optional<VansFileFingerprint> sourceFingerprint;
+    std::uint64_t textureInputKey = 0;
+    std::shared_ptr<const VansAssetMetaReadSnapshot> metaSnapshot;
 };
 
 struct VansAssetScanResult
@@ -176,6 +187,8 @@ struct VansAssetOperationPolicy
     static VansAssetOperationPolicy Cooking();
 };
 
+class VansAssetObjectRepository;
+
 class VansAssetDatabase
 {
 public:
@@ -189,9 +202,17 @@ public:
         const VansAssetOperationPolicy& policy,
         std::string& error,
         bool* artifactCooked = nullptr);
+    bool PrepareRefresh(const std::filesystem::path& sourcePath, const VansAssetOperationPolicy& policy,
+        VansAssetRecord& record, std::string& error) const;
+    bool PublishRefreshes(std::vector<VansAssetRecord> records, VansAssetObjectRepository& repository,
+        VansAssetObjectRepository& candidates,
+        const std::vector<std::pair<VansAssetGuid, std::uint64_t>>& objectGenerations, std::string& error);
+    bool RegisterNew(const std::filesystem::path& sourcePath, VansAssetGuid expectedGuid,
+        VansAssetRecord& registered, std::string& error);
+    bool UndoNewRegistration(const VansAssetRecord& registered);
 	bool RegisterMemoryAsset(VansAssetRecord record, std::string& error);
     VansTextureArtifactEnsureResult EnsureTextureArtifact(VansAssetGuid guid);
-    bool UpdateImportedArtifact(
+    bool UpdateMeshArtifact(
         VansAssetGuid guid,
         const std::filesystem::path& artifactPath,
         std::string error = {});
@@ -199,10 +220,13 @@ public:
     std::optional<VansAssetRecord> Find(VansAssetGuid guid) const;
     std::optional<VansAssetRecord> Find(const std::filesystem::path& sourcePath) const;
     std::vector<VansAssetRecord> All() const;
+    std::uint64_t CatalogRevision() const { return m_CatalogRevision.load(std::memory_order_acquire); }
     const std::filesystem::path& AssetsRoot() const { return m_AssetsRoot; }
     const std::filesystem::path& ArtifactRoot() const { return m_ArtifactRoot; }
 	static bool ReadTextureImportSettings(const VansAssetMeta& meta,
 		VansTextureAssetImportSettings& settings, std::string& error);
+    static bool ReadMetadata(const VansAssetRecord& record,
+        std::shared_ptr<const VansAssetMetaReadSnapshot>& snapshot, std::string& error);
 
     static VansAssetType Classify(const std::filesystem::path& sourcePath);
     static const VansAssetTypeDescriptor* Describe(VansAssetType type) noexcept;
@@ -214,13 +238,19 @@ private:
     struct ScanFingerprints;
     bool RegisterOrRefresh(const std::filesystem::path& sourcePath,
         const VansAssetOperationPolicy& policy, std::string& error, bool* artifactCooked,
-        ScanFingerprints* fingerprints);
+        ScanFingerprints* fingerprints, const VansAssetGuid* expectedNewGuid = nullptr,
+        VansAssetRecord* registered = nullptr);
+    bool ReadRecord(const std::filesystem::path& sourcePath, const VansAssetOperationPolicy& policy,
+        VansAssetRecord& record, std::string& error, bool* artifactCooked, ScanFingerprints* fingerprints) const;
+    bool ValidateRegistration(const VansAssetRecord& record, const std::wstring& key,
+        std::string& error) const;
     std::filesystem::path Normalize(const std::filesystem::path& path) const;
     static std::wstring PathKey(const std::filesystem::path& path);
 
     std::filesystem::path m_AssetsRoot;
     std::filesystem::path m_ArtifactRoot;
     mutable std::shared_mutex m_Mutex;
+    std::atomic<std::uint64_t> m_CatalogRevision{0};
     std::unordered_map<VansAssetGuid, VansAssetRecord> m_ByGuid;
     std::unordered_map<std::wstring, VansAssetGuid> m_ByPath;
 };

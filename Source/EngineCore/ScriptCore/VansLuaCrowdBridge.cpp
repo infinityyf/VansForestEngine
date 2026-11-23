@@ -3,6 +3,7 @@
 #include "VansScriptContext.h"
 #include "../RenderCore/VansScene.h"
 #include "../SceneRuntime/Crowd/VansCrowdWorld.h"
+#include "../Util/VansProfiler.h"
 
 #include <cmath>
 #include <limits>
@@ -139,6 +140,7 @@ int GetRepresentation(lua_State* state)
 
 int EndInteraction(lua_State* state)
 {
+    VANS_PROFILE_SCOPE("Crowd::EndInteraction", Vans::ProfileCategory::Script);
     auto* scene = GetScene();
     const auto id = ReadResidentId(state, 1);
     const auto token = lua_isinteger(state, 2) ? lua_tointeger(state, 2) : 0;

@@ -82,6 +82,7 @@ namespace VansGraphics
 				|| std::strcmp(passName, VansRenderPassNames::HZB) == 0
 				|| std::strcmp(passName, VansRenderPassNames::GITrace) == 0
 				|| std::strcmp(passName, VansRenderPassNames::GIProbeUpdate) == 0
+				|| std::strcmp(passName, VansRenderPassNames::AmbientSkyCache) == 0
 				|| std::strcmp(passName, VansRenderPassNames::GIData) == 0
 				|| std::strcmp(passName, VansRenderPassNames::GTAODepth) == 0
 				|| std::strcmp(passName, VansRenderPassNames::GTAOMain) == 0
@@ -299,8 +300,15 @@ namespace VansGraphics
 				{ VansRenderPassNames::GITrace, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
 					{ { "TLAS", VansRenderResourceUsage::AccelerationStructureBuildRead },
                       { "VideoTextures", VansRenderResourceUsage::SampledRead } },
-					{ { "GITraceHits", VansRenderResourceUsage::StorageWrite } },
+					{ { "GITraceHits", VansRenderResourceUsage::StorageWrite },
+					  { "GIWorldGeometry", VansRenderResourceUsage::StorageWrite } },
 					{ "BLAS/TLAS", "Ray tracing dispatch" } },
+				{ VansRenderPassNames::AmbientSkyCache, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
+					{ { "GIWorldGeometry", VansRenderResourceUsage::StorageRead } },
+					{ { "AmbientSkyCacheX", VansRenderResourceUsage::StorageWrite },
+					  { "AmbientSkyCacheY", VansRenderResourceUsage::StorageWrite },
+					  { "AmbientSkyCacheZ", VansRenderResourceUsage::StorageWrite } },
+					{ "Sky transmittance from current world geometry" } },
                 { VansRenderPassNames::GIProbeUpdate, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
                     { { "GITraceHits", VansRenderResourceUsage::StorageRead },
                       { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
@@ -373,6 +381,9 @@ namespace VansGraphics
 					  { "GTAO", VansRenderResourceUsage::StorageRead },
 					  { "ScreenSpaceShadow", VansRenderResourceUsage::SampledRead },
 					  { "GIData", VansRenderResourceUsage::SampledRead },
+					  { "AmbientSkyCacheX", VansRenderResourceUsage::SampledRead },
+					  { "AmbientSkyCacheY", VansRenderResourceUsage::SampledRead },
+					  { "AmbientSkyCacheZ", VansRenderResourceUsage::SampledRead },
 					  { "SSR", VansRenderResourceUsage::SampledRead },
 					  { "TileLightLists", VansRenderResourceUsage::StorageRead },
 					  { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
@@ -684,6 +695,7 @@ namespace VansGraphics
 			VansRenderPassNames::GTAOMain,
 			VansRenderPassNames::GTAODenoise,
 			VansRenderPassNames::GITrace,
+			VansRenderPassNames::AmbientSkyCache,
 			VansRenderPassNames::GIProbeUpdate,
 			VansRenderPassNames::GIData })
 		{
@@ -808,6 +820,13 @@ namespace VansGraphics
 		requireAccess(VansRenderPassNames::GIData, "HZB", false);
 		requireAccess(VansRenderPassNames::GIData, "GIData", true);
 		requireAccess(VansRenderPassNames::RawOpaqueLighting, "GIData", false);
+		requireAccess(VansRenderPassNames::GITrace, "GIWorldGeometry", true);
+		requireAccess(VansRenderPassNames::AmbientSkyCache, "GIWorldGeometry", false);
+		for (const char* cache : { "AmbientSkyCacheX", "AmbientSkyCacheY", "AmbientSkyCacheZ" })
+		{
+			requireAccess(VansRenderPassNames::AmbientSkyCache, cache, true);
+			requireAccess(VansRenderPassNames::RawOpaqueLighting, cache, false);
+		}
 		requireAccess(VansRenderPassNames::TemporalUpscale, "SceneColor", false);
 		requireAccess(VansRenderPassNames::TemporalUpscale, "Depth", false);
 		requireAccess(VansRenderPassNames::TemporalUpscale, "MotionVector", false);

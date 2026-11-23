@@ -3,11 +3,48 @@
 #include "VansConsoleWindow.h"
 #include "../VansEditorWindow.h"
 #include "imgui.h"
+#include "misc/cpp/imgui_stdlib.h"
 #include <algorithm>
+#include <cctype>
+#include <utility>
+
+namespace
+{
+const char* LogTag(VansConsoleLogType type)
+{
+    return type == VansConsoleLogType::Engine ? "[Engine]" : "[Script]";
+}
+
+const char* SeverityTag(VansConsoleSeverity severity)
+{
+    switch (severity)
+    {
+    case VansConsoleSeverity::Warning: return "[Warning]";
+    case VansConsoleSeverity::Error: return "[Error]";
+    default: return "[Info]";
+    }
+}
+
+bool MatchesQuery(const std::string& message, const std::string& query)
+{
+    return query.empty() || std::search(message.begin(), message.end(), query.begin(), query.end(),
+        [](unsigned char left, unsigned char right) { return std::tolower(left) == std::tolower(right); })
+        != message.end();
+}
+}
 
 void VansGraphics::VansConsoleWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI&)
 {
     DrawConsoleContents();
+}
+
+void VansGraphics::VansConsoleWindow::OpenWithFilter(std::string query)
+{
+    m_FilterMode = 0;
+    m_FilterSeverity = 0;
+    m_Query = std::move(query);
+    m_FocusRequested = true;
+    *VansEditorWindow::WindowOpenState(VansEditorWindowId::Console) = true;
 }
 
 void VansGraphics::VansConsoleWindow::DrawConsoleContents()
@@ -15,30 +52,41 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
     if (!VansEditorWindow::IsWindowOpen(VansEditorWindowId::Console))
         return;
 
-    if (!ImGui::Begin("Console"))
+    const bool focusRequested = std::exchange(m_FocusRequested, false);
+    if (focusRequested)
+    {
+        ImGui::SetNextWindowCollapsed(false);
+        ImGui::SetNextWindowFocus();
+    }
+    if (!ImGui::Begin("Console", VansEditorWindow::WindowOpenState(VansEditorWindowId::Console)))
     {
         ImGui::End();
         return;
     }
 
-    // ---- Toolbar row ----
-    {
-        // Filter combo
-        const char* filterLabels[] = { "All", "Engine", "Script" };
-        ImGui::SetNextItemWidth(120.0f);
-        ImGui::Combo("##ConsoleFilter", &m_FilterMode, filterLabels, IM_ARRAYSIZE(filterLabels));
-        ImGui::SameLine();
-
-        // Auto-scroll toggle
-        ImGui::Checkbox("Auto-scroll", &m_AutoScroll);
-        ImGui::SameLine();
-
-        // Clear button
-        if (ImGui::Button("Clear"))
-        {
-            VansConsole::Get().Clear();
-        }
-    }
+    VansConsole& console = VansConsole::Get();
+    const auto& style = ImGui::GetStyle();
+    const float framePadding = style.FramePadding.x * 2.0f;
+    const float filterWidth = ImGui::CalcTextSize(u8"全部来源").x + framePadding + ImGui::GetFrameHeight();
+    const char* sourceLabels[] = {u8"全部来源", u8"引擎", u8"脚本"};
+    const char* severityLabels[] = {u8"全部级别", u8"信息", u8"警告", u8"错误"};
+    ImGui::SetNextItemWidth(std::min(filterWidth, ImGui::GetContentRegionAvail().x));
+    ImGui::Combo("##ConsoleSource", &m_FilterMode, sourceLabels, IM_ARRAYSIZE(sourceLabels));
+    VansEditorWidgets::SameLineIfFits(filterWidth);
+    ImGui::SetNextItemWidth(std::min(filterWidth, ImGui::GetContentRegionAvail().x));
+    ImGui::Combo("##ConsoleSeverity", &m_FilterSeverity, severityLabels, IM_ARRAYSIZE(severityLabels));
+    VansEditorWidgets::SameLineIfFits(ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +
+        ImGui::CalcTextSize(u8"跟随").x);
+    const bool followChanged = ImGui::Checkbox(u8"跟随", &m_AutoScroll);
+    const char* copyLabel = u8"复制筛选结果";
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(copyLabel).x + framePadding);
+    const bool copyRequested = ImGui::Button(copyLabel);
+    const char* clearLabel = u8"清空";
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(clearLabel).x + framePadding);
+    if (ImGui::Button(clearLabel))
+        console.Clear();
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##ConsoleSearch", u8"搜索日志…", &m_Query, ImGuiInputTextFlags_EscapeClearsAll);
 
     VansGraphics::VansEditorWidgets::TaskSpacing();
 
@@ -47,15 +95,17 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
     ImGui::BeginChild("ConsoleScrollRegion", ImVec2(0, 0), false,
         ImGuiWindowFlags_HorizontalScrollbar);
 
-    VansConsole& console = VansConsole::Get();
     const auto& entries = console.GetEntries();
-    const auto& style = ImGui::GetStyle();
-    if (m_LayoutFilter != m_FilterMode || m_LayoutRevision != console.Revision() ||
+    const bool filterChanged = m_LayoutFilter != m_FilterMode ||
+        m_LayoutSeverity != m_FilterSeverity || m_LayoutQuery != m_Query;
+    if (filterChanged || m_LayoutRevision != console.Revision() ||
         m_LayoutFont != ImGui::GetFont() || m_LayoutFontSize != ImGui::GetFontSize() ||
         m_LayoutSpacingX != style.ItemSpacing.x || m_LayoutSpacingY != style.ItemSpacing.y)
     {
         m_LayoutRevision = console.Revision();
         m_LayoutFilter = m_FilterMode;
+        m_LayoutSeverity = m_FilterSeverity;
+        m_LayoutQuery = m_Query;
         m_LayoutFont = ImGui::GetFont();
         m_LayoutFontSize = ImGui::GetFontSize();
         m_LayoutSpacingX = style.ItemSpacing.x;
@@ -67,17 +117,31 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
         {
             const auto& entry = entries[index];
             if ((m_FilterMode == 1 && entry.type != VansConsoleLogType::Engine) ||
-                (m_FilterMode == 2 && entry.type != VansConsoleLogType::Script))
+                (m_FilterMode == 2 && entry.type != VansConsoleLogType::Script) ||
+                (m_FilterSeverity != 0 && m_FilterSeverity != static_cast<int>(entry.severity) + 1) ||
+                !MatchesQuery(entry.message, m_Query))
                 continue;
             const auto messageSize = ImGui::CalcTextSize(entry.message.c_str());
             const std::string timestamp = "[" + entry.timestamp + "]";
-            const char* tag = entry.type == VansConsoleLogType::Engine ? "[Engine]" : "[Script]";
+            const char* tag = LogTag(entry.type);
             m_FilteredEntries.push_back(index);
             m_RowOffsets.push_back(m_RowOffsets.back() +
                 std::max(ImGui::GetFontSize(), messageSize.y) + style.ItemSpacing.y);
             m_ContentWidth = std::max(m_ContentWidth, ImGui::CalcTextSize(timestamp.c_str()).x +
                 ImGui::CalcTextSize(tag).x + messageSize.x + 2 * style.ItemSpacing.x);
         }
+    }
+
+    if (copyRequested && !m_FilteredEntries.empty())
+    {
+        std::string copied;
+        for (const auto index : m_FilteredEntries)
+        {
+            const auto& entry = entries[index];
+            copied += "[" + entry.timestamp + "] " + LogTag(entry.type) + " " +
+                SeverityTag(entry.severity) + " " + entry.message + "\n";
+        }
+        ImGui::SetClipboardText(copied.c_str());
     }
 
     // 多行日志使用真实行高的前缀和，保留完整滚动范围及不可见行的水平宽度。
@@ -101,20 +165,17 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
 
         // Tag color  (source: Engine / Script)
         ImVec4 tagColor;
-        const char* tag;
+        const char* tag = LogTag(entry.type);
         switch (entry.type)
         {
         case VansConsoleLogType::Engine:
             tagColor = VansEditorTheme::Color(VansEditorColor::Success);   // green
-            tag = "[Engine]";
             break;
         case VansConsoleLogType::Script:
             tagColor = VansEditorTheme::Color(VansEditorColor::Info);    // blue
-            tag = "[Script]";
             break;
         default:
             tagColor = VansEditorTheme::Color(VansEditorColor::Muted);
-            tag = "[???]";
             break;
         }
 
@@ -152,11 +213,19 @@ void VansGraphics::VansConsoleWindow::DrawConsoleContents()
         ImGui::Dummy(ImVec2(0, 0));
     }
 
-    // Auto-scroll to bottom when new entries arrive
-    if (m_AutoScroll && console.ScrollToBottom)
-    {
+    const auto lastMatchingSequence = m_FilteredEntries.empty()
+        ? 0 : entries[m_FilteredEntries.back()].sequence;
+    if (m_AutoScroll && lastMatchingSequence != 0 &&
+        (lastMatchingSequence != m_LastMatchingSequence || filterChanged || followChanged || focusRequested))
         ImGui::SetScrollHereY(1.0f);
-        console.ScrollToBottom = false;
+    else if (filterChanged)
+        ImGui::SetScrollY(0.0f);
+    m_LastMatchingSequence = lastMatchingSequence;
+
+    if (m_FilteredEntries.empty() && (!entries.empty() || m_FilterMode != 0 ||
+        m_FilterSeverity != 0 || !m_Query.empty()))
+    {
+        ImGui::TextDisabled(u8"没有匹配的日志");
     }
 
     ImGui::EndChild();

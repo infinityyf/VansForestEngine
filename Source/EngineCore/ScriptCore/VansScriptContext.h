@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 extern "C"
@@ -37,10 +38,6 @@ extern "C"
 class VansScriptObject;
 class VansLuaScriptComponent;
 
-void VansInstallLuaProjectSearchPath(
-	lua_State* luaState,
-	const std::filesystem::path& projectRoot);
-
 namespace VansGraphics
 {
 class VansAnimationNode;
@@ -51,8 +48,6 @@ class VansMaterialManager;
 class VansRenderNode;
 class VansMesh;
 class VansScene;
-class VansVideoManager;
-class VansVideoTexture;
 }
 
 namespace VansEngine
@@ -137,7 +132,7 @@ public:
 	bool m_OwnsTransform = false;
 	bool m_Active = true;
 
-	void SetActive(bool active);
+	void SetActive(bool active, bool hierarchyActive);
 	bool IsActive() const { return m_Active; }
 	void AddComponent(VansScriptComponent* comp);
     bool RemoveComponent(VansScriptComponent* comp);
@@ -297,7 +292,6 @@ public:
 		int newIndex) override;
 };
 
-class VansScriptVideoComponent;
 
 class VansScriptRectLightComponent : public VansScriptComponent
 {
@@ -305,7 +299,6 @@ public:
 	VansScriptRectLightComponent() { m_ComponentName = "RectLight"; }
 	VansGraphics::VansLightManager* m_LightManager = nullptr;
 	int m_LightIndex = -1;
-	VansScriptVideoComponent* m_VideoComponent = nullptr;
 	void RebindSceneLightIndex(
 		VansScriptLightIndexKind kind,
 		int oldIndex,
@@ -376,13 +369,18 @@ public:
 class VansScriptVideoComponent : public VansScriptComponent
 {
 public:
-	VansScriptVideoComponent() { m_ComponentName = "Video"; }
-	std::string m_VideoAssetGuid;
-	VansGraphics::VansVideoTexture* m_VideoTex = nullptr;
-	VansGraphics::VansVideoManager* m_VideoManager = nullptr;
-	int m_BindlessFirstSlot = -1;
-	VansGraphics::VansMaterialManager* m_MaterialManagerRef = nullptr;
+	VansScriptVideoComponent(VansGraphics::VansScene& scene, std::string assetGuid)
+		: m_Scene(scene), m_AssetGuid(std::move(assetGuid)) { m_ComponentName = "Video"; }
+	const std::string& GetAssetGuid() const { return m_AssetGuid; }
+	void Play();
+	void Pause();
+	void Stop();
+	bool IsPlaying() const;
+	bool IsPaused() const;
 	bool SwitchSource(const std::string& assetGuid);
+private:
+	VansGraphics::VansScene& m_Scene;
+	std::string m_AssetGuid;
 };
 
 class VansScriptParticleComponent : public VansScriptComponent
@@ -573,7 +571,7 @@ private:
 	void AssertLuaThread() const;
 	void RegisterLuaBindings();
 	void RegisterLuaAudioBindings();
-	void InstallLuaSearchPath();
+	void InstallLuaSearchPath(bool reloadModules = false);
 	void RefreshActiveProjectRoot();
 
 	static VansScriptContext* s_Instance;

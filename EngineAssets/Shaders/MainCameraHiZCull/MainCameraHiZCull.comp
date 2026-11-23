@@ -82,12 +82,13 @@ bool projectOBB(
             + ((corner & 2u) != 0u ? axisY : -axisY)
             + ((corner & 4u) != 0u ? axisZ : -axisZ);
 
-        vec4 viewCorner = ViewMatrix * vec4(worldCorner, 1.0);
+        // 遮挡金字塔由上一成功帧的 GBuffer 生成，投影与线性深度使用同一帧的相机。
+        vec4 viewCorner = LastViewMatrix * vec4(worldCorner, 1.0);
         float linearDepth = -viewCorner.z;
         if (linearDepth <= max(NearPlane, 0.001))
             return false;
 
-        vec4 clipCorner = ProjectionMatrix * viewCorner;
+        vec4 clipCorner = LastProjectionMatrix * viewCorner;
         if (clipCorner.w <= 0.0001)
             return false;
 
@@ -98,12 +99,8 @@ bool projectOBB(
         objectNearestDepth = min(objectNearestDepth, linearDepth);
     }
 
-    if (uvMax.x < 0.0 || uvMin.x > 1.0 || uvMax.y < 0.0 || uvMin.y > 1.0)
-        return false;
-
-    uvMin = clamp(uvMin, vec2(0.0), vec2(1.0));
-    uvMax = clamp(uvMax, vec2(0.0), vec2(1.0));
-    return uvMax.x >= uvMin.x && uvMax.y >= uvMin.y;
+    // 历史视口之外没有遮挡证据，不能用裁过的矩形剔除整个包围盒。
+    return all(greaterThanEqual(uvMin, vec2(0.0))) && all(lessThanEqual(uvMax, vec2(1.0)));
 }
 
 bool conservativeHiZOccluded(MainCameraCullObject objectData)

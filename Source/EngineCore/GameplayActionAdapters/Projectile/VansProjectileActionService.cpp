@@ -5,7 +5,7 @@
 #include "../../SceneRuntime/VansRuntimeWorld.h"
 #include "../../SceneRuntime/VansRuntimeComponentTypes.h"
 #include "../../SceneRuntime/Transform/VansTransformStore.h"
-#include "../../ScriptCore/VansCommonUtils.h"
+#include "../../Util/VansCommonUtils.h"
 #include "../../RuntimeCore/VansCharacterMotion.h"
 #include "../../SceneCore/VansSceneParticleComponentReader.h"
 #include "../../GameplayActionSchema/VansGameplayAssetLibrary.h"

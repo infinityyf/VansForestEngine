@@ -10,8 +10,5 @@ namespace VansGraphics
 	{
 	public:
 		static bool PrepareAfterSceneContentLoaded(VansScene& scene, VansVKDevice& device);
-
-	private:
-		static void BindVideoComponentsToPreparedMaterials(VansScene& scene);
 	};
 }

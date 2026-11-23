@@ -5,7 +5,6 @@
 #include "../../Util/VansLog.h"
 #include "../VansCamera.h"
 #include "../VansVideoManager.h"
-#include "../VulkanCore/VansVideoTexture.h"
 
 namespace VansGraphics
 {
@@ -29,9 +28,9 @@ VansSceneCameraMediaDependencies VansSceneCameraMediaComponentBuilder::ResolveDe
 	{
 		const std::string& assetGuid = components.audio->assetGuid;
 		dependencies.audioManager = scene.GetAudioManager();
-		dependencies.audioNode = dependencies.audioManager
+		dependencies.audioNode = dependencies.audioManager && !assetGuid.empty()
 			? dependencies.audioManager->Get(assetGuid) : nullptr;
-		if (assetGuid.empty() || !dependencies.audioNode)
+		if (!assetGuid.empty() && !dependencies.audioNode)
 		{
 			dependencies.success = false;
 			dependencies.error = "Audio asset is unavailable: '" + assetGuid + "'";
@@ -42,10 +41,7 @@ VansSceneCameraMediaDependencies VansSceneCameraMediaComponentBuilder::ResolveDe
 	if (components.video)
 	{
 		const std::string& assetGuid = components.video->assetGuid;
-		dependencies.videoManager = scene.GetVideoManager();
-		dependencies.videoTexture = dependencies.videoManager
-			? dependencies.videoManager->GetByAssetGuid(assetGuid) : nullptr;
-		if (assetGuid.empty() || !dependencies.videoTexture)
+		if (!assetGuid.empty() && !scene.GetVideoManager()->GetByAssetGuid(assetGuid))
 		{
 			dependencies.success = false;
 			dependencies.error = "Video asset is unavailable: '" + assetGuid + "'";
@@ -56,6 +52,7 @@ VansSceneCameraMediaDependencies VansSceneCameraMediaComponentBuilder::ResolveDe
 }
 
 VansSceneCameraMediaBuildResult VansSceneCameraMediaComponentBuilder::Build(
+	VansScene& scene,
 	VansScriptObject& object,
 	const Vans::VansSceneCameraMediaComponentConfig& components,
 	const VansSceneCameraMediaDependencies& dependencies,
@@ -87,7 +84,7 @@ VansSceneCameraMediaBuildResult VansSceneCameraMediaComponentBuilder::Build(
 		const std::string& assetGuid = components.audio->assetGuid;
 		ensureObjectTransform();
 		auto* audioComp = new VansScriptAudioComponent();
-		const bool bound = audioComp->m_Source.Bind(
+		const bool sourceInitialized = audioComp->m_Source.Bind(
 			dependencies.audioManager, dependencies.audioNode, assetGuid);
 		auto* voice = audioComp->m_Source.GetVoice();
 		if (voice)
@@ -118,21 +115,18 @@ VansSceneCameraMediaBuildResult VansSceneCameraMediaComponentBuilder::Build(
 			voice->Play();
 		object.AddComponent(audioComp);
 		result.audio = audioComp;
-		if (bound)
-			VANS_LOG("[LoadSceneObjects] Audio component '" << assetGuid
-				<< "' attached to object: " << object.m_ObjectName);
-		else
+		if (!sourceInitialized)
 			VANS_LOG_ERROR("[LoadSceneObjects] Audio component '" << assetGuid
 				<< "' could not create an independent voice for object: " << object.m_ObjectName);
+		else if (!assetGuid.empty())
+			VANS_LOG("[LoadSceneObjects] Audio component '" << assetGuid
+				<< "' attached to object: " << object.m_ObjectName);
 	}
 
 	if (components.video)
 	{
 		const std::string& assetGuid = components.video->assetGuid;
-		auto* videoComp = new VansScriptVideoComponent();
-		videoComp->m_VideoAssetGuid = assetGuid;
-		videoComp->m_VideoTex = dependencies.videoTexture;
-		videoComp->m_VideoManager = dependencies.videoManager;
+		auto* videoComp = new VansScriptVideoComponent(scene, assetGuid);
 		object.AddComponent(videoComp);
 		result.video = videoComp;
 		VANS_LOG("[LoadSceneObjects] Video component '" << assetGuid

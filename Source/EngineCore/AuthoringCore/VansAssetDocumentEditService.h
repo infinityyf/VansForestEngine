@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../AssetCore/Serialization/VansSerializedValue.h"
+#include "../AssetCore/VansAssetDocument.h"
 #include "VansAuthoringHistory.h"
 #include "VansEditorObjectReference.h"
 
@@ -11,13 +11,14 @@
 
 namespace Vans
 {
-class VansAssetDocument;
-
 struct AssetDocumentEditResult
 {
     bool success = false;
     std::string message;
     bool preparing = false;
+    bool conflict = false;
+    // A committed document edit can succeed while its runtime publication is rejected.
+    std::string previewError;
 
     explicit operator bool() const { return success; }
 };
@@ -31,10 +32,11 @@ class VansAssetDocumentEditService
 {
 public:
 	// Replaces one complete authoring document as a single undoable command.
-	// Structured editors use this after validating their typed working copy.
+	// Typed editors pass the state used to decode their draft. Validation and history stay separate.
 	static AssetDocumentEditResult ReplaceRoot(
 		VansAssetDocument& document,
-		VansSerializedValue value);
+		VansSerializedValue value,
+		std::optional<VansAssetDocumentStateId> expectedState = {});
 	// Records a sidecar/binary edit that has already been applied. Undo and redo
 	// callbacks restore the external payload while the document state id keeps
 	// save/discard semantics unified with ordinary JSON property edits.

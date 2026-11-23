@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "guid": "8c11511e-1728-41e2-b497-1f5cb8a30002",
+  "materialType": "skin",
+  "parameters": {
+    "skinProfile": {
+      "guid": "8c11511e-1728-41e2-b497-1f5cb8a30001"
+    },
+    "scatterColor": [1.0, 0.47, 0.34],
+    "scatterAmount": 0.66,
+    "roughness": 0.56,
+    "normalStrength": 0.32,
+    "specularScale": 1.0,
+    "transmissionScale": 0.72,
+    "primaryRoughnessScale": 0.72,
+    "secondaryRoughnessScale": 1.68,
+    "skinIor": 1.4,
+    "specularLobeMix": 0.72,
+    "diffusionRadiusScale": 1.0,
+    "thinnessScale": 0.82,
+    "transmissionDepthScale": 1.0,
+    "ambientScatterScale": 0.34,
+    "profileScatterRadius": [1.0, 0.82, 0.62],
+    "boundaryColorBleed": 1.0,
+    "skinProfileLutLayer": 0,
+    "skinDebugView": 0
+  }
+}

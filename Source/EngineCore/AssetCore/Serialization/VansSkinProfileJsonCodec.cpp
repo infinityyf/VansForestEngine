@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
 namespace Vans
@@ -42,6 +43,22 @@ std::string ReadString(const SkinProfileJson& object, const char* key, const std
 	return object.contains(key) && object[key].is_string()
 		? object[key].get<std::string>()
 		: fallback;
+}
+
+void ValidateFields(const SkinProfileJson& object, const SkinProfileJson& shape, const std::string& prefix)
+{
+	if (!object.is_object())
+		throw std::invalid_argument(prefix.empty() ? "Expected a profile object" : "Expected an object at " + prefix);
+
+	for (auto member = object.begin(); member != object.end(); ++member)
+	{
+		const auto expected = shape.find(member.key());
+		if (expected == shape.end())
+			throw std::invalid_argument("Unknown skin profile field '" +
+				(prefix.empty() ? member.key() : prefix + "." + member.key()) + "'");
+		if (expected->is_object())
+			ValidateFields(member.value(), *expected, prefix.empty() ? member.key() : prefix + "." + member.key());
+	}
 }
 
 const SkinProfileJson& SectionOrEmpty(const SkinProfileJson& root, const char* key)
@@ -89,6 +106,9 @@ bool VansSkinProfileJsonCodec::Decode(
 {
 	try
 	{
+		static const auto shape = Encode(VansSkinProfile{});
+		ValidateFields(root, shape, {});
+
 		VansSkinProfile decoded;
 		decoded.name = ReadString(root, "name", decoded.name);
 		decoded.description = ReadString(root, "description", decoded.description);
@@ -98,88 +118,27 @@ bool VansSkinProfileJsonCodec::Decode(
 		const SkinProfileJson& surface = SectionOrEmpty(root, "surface");
 		const SkinProfileJson& transmission = SectionOrEmpty(root, "transmission");
 
-		glm::vec3 legacyScatterColor = ReadVec3(
-			scattering,
-			"subsurfaceColor",
-			ReadVec3(scattering, "sssColor",
-				ReadVec3(root, "subsurfaceColor",
-					ReadVec3(root, "sssColor", decoded.scatterColor))));
-		decoded.scatterColor = ReadVec3(
-			scattering,
-			"scatterColor",
-			ReadVec3(root, "scatterColor", legacyScatterColor));
-		float legacyScatterAmount = ReadFloat(
-			scattering,
-			"subsurfaceAmount",
-			ReadFloat(scattering, "sssAmount",
-				ReadFloat(root, "subsurfaceAmount",
-					ReadFloat(root, "sssAmount", decoded.scatterAmount))));
-		decoded.scatterAmount = ReadFloat(
-			scattering,
-			"scatterAmount",
-			ReadFloat(root, "scatterAmount", legacyScatterAmount));
-		decoded.diffusionRadiusScale = ReadFloat(
-			scattering,
-			"diffusionRadiusScale",
-			ReadFloat(root, "diffusionRadiusScale", decoded.diffusionRadiusScale));
-		decoded.ambientScatterScale = ReadFloat(
-			scattering,
-			"ambientScatterScale",
-			ReadFloat(root, "ambientScatterScale", decoded.ambientScatterScale));
-		glm::vec3 scatterRadiusScale = ReadVec3(root, "scatterRadiusScale", decoded.scatterRadiusScale);
-		scatterRadiusScale = ReadVec3(root, "scatterRadiusRGB", scatterRadiusScale);
-		scatterRadiusScale = ReadVec3(root, "profileScatterRadius", scatterRadiusScale);
-		scatterRadiusScale = ReadVec3(scattering, "scatterRadiusScale", scatterRadiusScale);
-		scatterRadiusScale = ReadVec3(scattering, "scatterRadiusRGB", scatterRadiusScale);
-		decoded.scatterRadiusScale = ReadVec3(scattering, "profileScatterRadius", scatterRadiusScale);
+		decoded.scatterColor = ReadVec3(scattering, "scatterColor", decoded.scatterColor);
+		decoded.scatterAmount = ReadFloat(scattering, "scatterAmount", decoded.scatterAmount);
+		decoded.diffusionRadiusScale = ReadFloat(scattering, "diffusionRadiusScale", decoded.diffusionRadiusScale);
+		decoded.ambientScatterScale = ReadFloat(scattering, "ambientScatterScale", decoded.ambientScatterScale);
+		decoded.scatterRadiusScale = ReadVec3(scattering, "scatterRadiusScale", decoded.scatterRadiusScale);
+		decoded.boundaryColorBleed = ReadFloat(scattering, "boundaryColorBleed", decoded.boundaryColorBleed);
+		decoded.profileLutLayer = std::clamp(ReadInt(scattering, "profileLutLayer", decoded.profileLutLayer), -1, 15);
 
-		float boundaryColorBleed = ReadFloat(root, "boundaryColorBleed", decoded.boundaryColorBleed);
-		boundaryColorBleed = ReadFloat(root, "skinBoundaryBleed", boundaryColorBleed);
-		boundaryColorBleed = ReadFloat(scattering, "boundaryColorBleed", boundaryColorBleed);
-		decoded.boundaryColorBleed = ReadFloat(scattering, "skinBoundaryBleed", boundaryColorBleed);
+		decoded.roughness = ReadFloat(surface, "roughness", decoded.roughness);
+		decoded.normalStrength = ReadFloat(surface, "normalStrength", decoded.normalStrength);
+		decoded.specularScale = ReadFloat(surface, "specularScale", decoded.specularScale);
+		decoded.primaryRoughnessScale = ReadFloat(surface, "primaryRoughnessScale", decoded.primaryRoughnessScale);
+		decoded.secondaryRoughnessScale =
+			ReadFloat(surface, "secondaryRoughnessScale", decoded.secondaryRoughnessScale);
+		decoded.skinIor = ReadFloat(surface, "skinIor", decoded.skinIor);
+		decoded.specularLobeMix = ReadFloat(surface, "specularLobeMix", decoded.specularLobeMix);
 
-		int32_t profileLutLayer = ReadInt(root, "profileLutLayer", decoded.profileLutLayer);
-		profileLutLayer = ReadInt(root, "skinProfileLutLayer", profileLutLayer);
-		profileLutLayer = ReadInt(root, "skinLutLayer", profileLutLayer);
-		profileLutLayer = ReadInt(scattering, "profileLutLayer", profileLutLayer);
-		profileLutLayer = ReadInt(scattering, "skinProfileLutLayer", profileLutLayer);
-		decoded.profileLutLayer = std::clamp(ReadInt(scattering, "skinLutLayer", profileLutLayer), -1, 15);
-
-		decoded.roughness = ReadFloat(surface, "roughness", ReadFloat(root, "roughness", decoded.roughness));
-		decoded.normalStrength = ReadFloat(
-			surface,
-			"normalStrength",
-			ReadFloat(root, "normalStrength", decoded.normalStrength));
-		decoded.specularScale = ReadFloat(
-			surface,
-			"specularScale",
-			ReadFloat(root, "specularScale", decoded.specularScale));
-		decoded.primaryRoughnessScale = ReadFloat(
-			surface,
-			"primaryRoughnessScale",
-			ReadFloat(root, "primaryRoughnessScale", decoded.primaryRoughnessScale));
-		decoded.secondaryRoughnessScale = ReadFloat(
-			surface,
-			"secondaryRoughnessScale",
-			ReadFloat(root, "secondaryRoughnessScale", decoded.secondaryRoughnessScale));
-		decoded.skinIor = ReadFloat(surface, "skinIor", ReadFloat(root, "skinIor", decoded.skinIor));
-		decoded.specularLobeMix = ReadFloat(
-			surface,
-			"specularLobeMix",
-			ReadFloat(root, "specularLobeMix", decoded.specularLobeMix));
-
-		decoded.transmissionScale = ReadFloat(
-			transmission,
-			"transmissionScale",
-			ReadFloat(root, "transmissionScale", decoded.transmissionScale));
-		decoded.thinnessScale = ReadFloat(
-			transmission,
-			"thinnessScale",
-			ReadFloat(root, "thinnessScale", decoded.thinnessScale));
-		decoded.transmissionDepthScale = ReadFloat(
-			transmission,
-			"transmissionDepthScale",
-			ReadFloat(root, "transmissionDepthScale", decoded.transmissionDepthScale));
+		decoded.transmissionScale = ReadFloat(transmission, "transmissionScale", decoded.transmissionScale);
+		decoded.thinnessScale = ReadFloat(transmission, "thinnessScale", decoded.thinnessScale);
+		decoded.transmissionDepthScale =
+			ReadFloat(transmission, "transmissionDepthScale", decoded.transmissionDepthScale);
 
 		profile = std::move(decoded);
 		return true;

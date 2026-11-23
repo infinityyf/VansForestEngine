@@ -75,12 +75,13 @@ public:
     std::size_t DirtyDocumentCount() const;
 	void SetWorkingCopyPublisher(WorkingCopyPublisher publisher);
 	void ClearWorkingCopyPublisher();
-	bool PublishWorkingCopy(const VansAssetDocument& changedDocument);
+	std::string PublishWorkingCopy(const VansAssetDocument& changedDocument);
     void Clear();
 
 private:
 	friend class VansAssetDocumentEditAccess;
 	friend class VansAssetDocumentEditService;
+    VansOpenAssetDocument* FindOwner(const VansAssetDocument& document) const;
     static std::filesystem::path Normalize(const std::filesystem::path& path);
     static std::wstring PathKey(const std::filesystem::path& path);
 

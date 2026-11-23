@@ -7,7 +7,9 @@
 #define PUNCTUAL_SHADOW_CONSUMER_FOG 1
 #define VANS_WORLD_SHADOW_RECEIVER
 #include "../Lights/LightsData.glsl"
+#include "../Lighting/RectLightGeometry.glsl"
 #include "AtmosphereCommon.glsl"
+#include "NearMediaLightingEnvironment.glsl"
 #include "AtmosphereViewCommon.glsl"
 #include "NearMediaDepthCommon.glsl"
 #include "NearMediaTemporalCommon.glsl"
@@ -101,9 +103,9 @@ vec3 EvaluatePunctualLighting(vec3 worldPosition, vec3 outgoingDirection,
     TileLightHeader tileHeader, float anisotropy)
 {
     vec3 lighting = vec3(0.0);
-    for (uint item = 0u; item < tileHeader.pointCount; ++item)
+    for (TileLightIterator item = GetTilePointLights(tileHeader); AdvanceTileLight(item);)
     {
-        uint lightIndex = tileLightIndices[tileHeader.pointOffset + item];
+        uint lightIndex = item.lightIndex;
         PointLightData light = GetPointLight(int(lightIndex));
         vec3 toLight = light.position.xyz - worldPosition;
         float distanceToLight = length(toLight);
@@ -119,9 +121,9 @@ vec3 EvaluatePunctualLighting(vec3 worldPosition, vec3 outgoingDirection,
         lighting += light.color.rgb * light.intensity * attenuation *
             NearMediaPhase(dot(outgoingDirection, lightDirection), anisotropy);
     }
-    for (uint item = 0u; item < tileHeader.spotCount; ++item)
+    for (TileLightIterator item = GetTileSpotLights(tileHeader); AdvanceTileLight(item);)
     {
-        uint lightIndex = tileLightIndices[tileHeader.spotOffset + item];
+        uint lightIndex = item.lightIndex;
         SpotLightData light = GetSpotLight(int(lightIndex));
         vec3 toLight = light.position.xyz - worldPosition;
         float distanceToLight = length(toLight);
@@ -144,9 +146,9 @@ vec3 EvaluatePunctualLighting(vec3 worldPosition, vec3 outgoingDirection,
         lighting += light.color.rgb * light.intensity * attenuation *
             NearMediaPhase(dot(outgoingDirection, lightDirection), anisotropy);
     }
-    for (uint item = 0u; item < tileHeader.rectCount; ++item)
+    for (TileLightIterator item = GetTileRectLights(tileHeader); AdvanceTileLight(item);)
     {
-        uint lightIndex = tileLightIndices[tileHeader.rectOffset + item];
+        uint lightIndex = item.lightIndex;
         RectLightData light = GetRectLight(int(lightIndex));
         vec3 toLight = light.position_halfW.xyz - worldPosition;
         float distanceToLight = length(toLight);
@@ -158,9 +160,8 @@ vec3 EvaluatePunctualLighting(vec3 worldPosition, vec3 outgoingDirection,
         if (facing <= 0.0)
             continue;
         float area = 4.0 * light.position_halfW.w * light.normal_halfH.w;
-        float attenuation = 1.0 - distanceToLight / light.right_range.w;
-        attenuation = attenuation * attenuation * area * facing /
-            max(distanceToLight * distanceToLight, 1.0e-3);
+        float attenuation = RectLightRangeWindow(distanceToLight * distanceToLight,
+            light.right_range.w) * area * facing / max(distanceToLight * distanceToLight, 1.0e-3);
         attenuation *= SampleRectShadowMap(worldPosition,
             localMediaPunctualShadow, int(lightIndex));
         attenuation *= NearMediaLightTransmittance(
@@ -262,7 +263,7 @@ void main()
         ? celestialIrradiance * SampleAtmosphereMultipleScattering(
             worldPosition - cameraPosition.xyz, lightDirection) *
             ambientCloudVisibility
-        : directionalIrradiance * (1.0 / (4.0 * PI));
+        : NearMediaSkyFallbackIrradiance();
 
     vec3 sourceRadiance = (directional + punctual) * directLightingScale +
         skyEnvironment * skyLightingScale;

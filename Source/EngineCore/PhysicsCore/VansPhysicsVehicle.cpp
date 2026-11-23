@@ -378,11 +378,9 @@ namespace VansEngine
         PxVehicleConstraintsCreate(m_Params.axleDescription, *physics,
             *m_State.physxActor.rigidBody, m_State.physxConstraints);
 
-        // Apply the start pose and add to the scene
+        // Scene activates the actor after the typed component and its hierarchy are published.
         m_State.physxActor.rigidBody->setGlobalPose(startPose);
         m_State.physxActor.rigidBody->setName("VansVehicle");
-        VansPhysicsNativeAccess::Scene(*m_PhysicsSystem)->addActor(
-            *m_State.physxActor.rigidBody);
 
         // -- Set initial gear state (from snippet initVehicles) --
         // Set the vehicle in 1st gear (neutralGear + 1)
@@ -464,18 +462,56 @@ namespace VansEngine
         m_ComponentSequence = PxVehicleComponentSequence{};
         m_DrivetrainSubstepGroup = PxVehicleComponentSequence::eINVALID_SUBSTEP_GROUP;
         m_PhysicsSystem = nullptr;
+        m_SimulationEnabled = false;
+    }
+
+    bool VansPhysicsVehicle::SetSimulationEnabled(bool enabled)
+    {
+        VANS_ASSERT_MAIN_THREAD();
+        auto* body = m_State.physxActor.rigidBody;
+        if (!body)
+            return false;
+        if (m_SimulationEnabled == enabled)
+            return true;
+
+        std::lock_guard<std::mutex> lock(m_PhysicsSystem->GetSimulationMutex());
+        auto* scene = VansPhysicsNativeAccess::Scene(*m_PhysicsSystem);
+        if (!scene)
+            return false;
+        PxSceneWriteLock sceneLock(*scene);
+        if (enabled)
+        {
+            if (!scene->addActor(*body))
+                return false;
+        }
+        else
+        {
+            auto& dynamicBody = static_cast<PxRigidDynamic&>(*body);
+            dynamicBody.setLinearVelocity(PxVec3(0.0f));
+            dynamicBody.setAngularVelocity(PxVec3(0.0f));
+            scene->removeActor(*body);
+            m_CommandState.throttle = 0.0f;
+            m_CommandState.brakes[0] = 0.0f;
+            m_CommandState.brakes[1] = 0.0f;
+            m_CommandState.steer = 0.0f;
+            for (uint32_t wheel = 0; wheel < GetNumWheels(); ++wheel)
+                m_State.roadGeomStates[wheel].hitState = false;
+        }
+        m_SimulationEnabled = enabled;
+        return true;
     }
 
     void VansPhysicsVehicle::Step(float dt)
     {
 		VANS_ASSERT_PHYSICS_THREAD();
-        m_ComponentSequence.update(dt, m_SimulationContext);
+        if (m_SimulationEnabled)
+            m_ComponentSequence.update(dt, m_SimulationContext);
     }
 
     void VansPhysicsVehicle::SetInputs(float throttle, float brake, float steer, float handbrake)
     {
         VANS_ASSERT_MAIN_THREAD();
-        if (!m_PhysicsSystem)
+        if (!m_SimulationEnabled)
             return;
 
         std::lock_guard<std::mutex> lock(m_PhysicsSystem->GetSimulationMutex());
@@ -496,7 +532,7 @@ namespace VansEngine
     bool VansPhysicsVehicle::SetGear(uint32_t gearIndex)
     {
         VANS_ASSERT_MAIN_THREAD();
-        if (!m_PhysicsSystem)
+        if (!m_SimulationEnabled)
             return false;
 
         std::lock_guard<std::mutex> lock(m_PhysicsSystem->GetSimulationMutex());
@@ -510,7 +546,7 @@ namespace VansEngine
     bool VansPhysicsVehicle::SetAutomaticGear(bool enabled)
     {
         VANS_ASSERT_MAIN_THREAD();
-        if (!m_PhysicsSystem)
+        if (!m_SimulationEnabled)
             return false;
 
         std::lock_guard<std::mutex> lock(m_PhysicsSystem->GetSimulationMutex());
@@ -537,7 +573,7 @@ namespace VansEngine
     bool VansPhysicsVehicle::GetWheelContact(uint32_t wheelIndex, VansVehicleWheelContact& contact) const
     {
         VANS_ASSERT_MAIN_THREAD();
-        if (!m_PhysicsSystem) return false;
+        if (!m_SimulationEnabled) return false;
         std::lock_guard<std::mutex> lock(m_PhysicsSystem->GetSimulationMutex());
         if (wheelIndex >= GetNumWheels() || !m_State.physxActor.rigidBody) return false;
         const auto& road = m_State.roadGeomStates[wheelIndex];
@@ -566,7 +602,7 @@ namespace VansEngine
     float VansPhysicsVehicle::GetForwardSpeed() const
     {
         VANS_ASSERT_MAIN_THREAD();
-        if (!m_PhysicsSystem) return 0.0f;
+        if (!m_SimulationEnabled) return 0.0f;
         std::lock_guard<std::mutex> lock(m_PhysicsSystem->GetSimulationMutex());
         const auto* body = m_State.physxActor.rigidBody;
         if (!body) return 0.0f;

@@ -235,7 +235,8 @@ VansSceneAuthoringResult EngineAPIImpl::PrepareSceneRenderResourceEdit(const Sce
         VansSceneRenderNodeConfig before, after;
         const auto active = document->CreateSnapshot();
         if (VansSceneRuntimeProjection::ProjectModelRenderer(active.Root(), materialOverrideEntity, before) &&
-            VansSceneRuntimeProjection::ProjectModelRenderer(candidate.Root(), materialOverrideEntity, after))
+            VansSceneRuntimeProjection::ProjectModelRenderer(candidate.Root(), materialOverrideEntity, after) &&
+            before.mesh == after.mesh && before.submesh == after.submesh && before.type == after.type)
         {
             if (before.type == "opaque" && after.type == "opaque")
                 pending.bindingCommit = VansGraphics::VansSceneMaterialBuilder::PrepareRendererMaterialBindings(
@@ -320,8 +321,8 @@ std::optional<AssetDocumentEditResult> EngineAPIImpl::PrepareMaterialAssetEdit(
         for (const auto& [pass, reference] : candidate.shaderPasses.objectFields)
             addShader(reference);
         publication.applyRuntimeStructure = [scene, guid = record->guid.ToString(),
-            source = VansSceneRuntimeProjection::ProjectMaterial(record->guid, *current),
-            target = VansSceneRuntimeProjection::ProjectMaterial(record->guid, candidate)](std::string& reason)
+            source = VansSceneRuntimeProjection::ProjectMaterial(record->guid, *current, repository),
+            target = VansSceneRuntimeProjection::ProjectMaterial(record->guid, candidate, repository)](std::string& reason)
         {
             return VansGraphics::VansSceneMaterialBuilder::ApplyShaderBindings(*scene, guid, source, target, reason);
         };
@@ -329,8 +330,8 @@ std::optional<AssetDocumentEditResult> EngineAPIImpl::PrepareMaterialAssetEdit(
     else if (standardPbr(*current) && standardPbr(candidate))
     {
         pending.bindingCommit = VansGraphics::VansSceneMaterialBuilder::PreparePbrTextureBindings(
-            *scene, record->guid.ToString(), VansSceneRuntimeProjection::ProjectMaterial(record->guid, *current),
-            VansSceneRuntimeProjection::ProjectMaterial(record->guid, candidate), pending.bindingTextureGuids);
+            *scene, record->guid.ToString(), VansSceneRuntimeProjection::ProjectMaterial(record->guid, *current, repository),
+            VansSceneRuntimeProjection::ProjectMaterial(record->guid, candidate, repository), pending.bindingTextureGuids);
     }
     else
     {
@@ -391,7 +392,7 @@ bool EngineAPIImpl::PrepareRenderResourceUpdate(RenderResourceApply& pending, co
             pending.roots, pending.mode, material, vegetationResources);
         std::string error;
         if (plan.success && !VansGraphics::VansSceneProjectResourceBuilder::IncludeImportedModelTextures(
-                *scene, snapshot.Root(), plan.resourcePlan.textures, error))
+                *scene, project, snapshot.Root(), plan.resourcePlan.textures, error))
         {
             plan.success = false;
             plan.errors.push_back(std::move(error));
@@ -409,6 +410,8 @@ bool EngineAPIImpl::PrepareRenderResourceUpdate(RenderResourceApply& pending, co
     using Projector = VansGraphics::VansSceneRenderResourceProjector;
     Projector::ConsumerCommit consumers;
     consumers.applyStructure = std::move(pending.authoring.applyRuntimeStructure);
+    if (consumers.applyStructure)
+        consumers.requiredMeshGuids = Projector::InspectConsumerMeshes(*scene, dependencies.resourcePlan.meshes);
     consumers.requiredShaderGuids = std::move(pending.bindingShaderGuids);
     consumers.publishFixedConsumers = std::move(pending.fixedBindingCommit);
     if (pending.vegetationPlan)
@@ -436,12 +439,14 @@ bool EngineAPIImpl::PrepareRenderResourceUpdate(RenderResourceApply& pending, co
         for (const auto& resource : pending.vegetationPlan->resources)
             if (resource.type == VansAssetType::Model)
                 vegetationMeshes.insert(resource.guid.ToString());
-    if (configurePasses || !pending.bindingTextureGuids.empty() || !vegetationMeshes.empty())
+    if (configurePasses || !pending.bindingTextureGuids.empty() || !vegetationMeshes.empty() ||
+        !consumers.requiredMeshGuids.empty())
     {
         VansSceneResourceBuildPlan artifacts;
         artifacts.includeDefaultTextureSet = false;
         artifacts.loadRegisteredShaders = false;
         auto meshGuids = vegetationMeshes;
+        meshGuids.insert(consumers.requiredMeshGuids.begin(), consumers.requiredMeshGuids.end());
         std::unordered_set<std::string> shaderGuids;
         auto textureGuids = pending.bindingTextureGuids;
         if (configurePasses)

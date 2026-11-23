@@ -2682,6 +2682,28 @@ bool RunLeonSourceGraphComparison()
 		for(auto i=overlayRange.begin;i<overlayRange.end;++i)if(node.GetSampledEvents()[i].name=="TargetOverlayPulse")++targetPulses;
 		const auto overlayAgain=node.ClaimSampledEventPublicationRange();
 		if(!Check(targetPulses==1&&overlayAgain.begin==overlayAgain.end&&node.UsesRetargetSource(),"Target overlay events did not reach the source-owned event stream exactly once"))return false;
+		// 使用正式 Leon→Survival 资产检查两侧恢复；真实 CCT/对话再由原生场景配对采样验证。
+		auto* nativeSource=node.GetRetargetSourceController();auto* nativeTarget=node.GetController();
+		const float sourceTime=nativeSource->GetCurrentPlayTime(),targetTime=nativeTarget->GetCurrentPlayTime();
+		const auto sourceReset=nativeSource->GetAnimationExternalInput().resetToken,targetReset=nativeTarget->GetAnimationExternalInput().resetToken;
+		node.Pause();const auto pausedPose=nativeTarget->GetCachedGlobalTransforms();
+		const auto ownerId=Vans::VansTransformStore::Allocate();
+		struct NativeResumeTransformLease{std::uint32_t id;~NativeResumeTransformLease(){Vans::VansTransformStore::Release(id);}} ownerLease{ownerId};
+		auto owner=Vans::VansTransformStore::Read(ownerId);owner.m_Position={500,64,360};owner.m_Rotation={-90,135,0};
+		Vans::VansTransformStore::Write(ownerId,owner);node.SetTransformID(ownerId);node.Resume();
+		if(!Check(nativeSource->GetPlaybackState()==AnimationState::Playing && nativeTarget->GetPlaybackState()==AnimationState::Playing &&
+			nativeSource->GetCurrentPlayTime()==sourceTime && nativeTarget->GetCurrentPlayTime()==targetTime &&
+			nativeTarget->GetCachedGlobalTransforms()==pausedPose && nativeSource->GetAnimationExternalInput().resetToken==sourceReset &&
+			nativeTarget->GetAnimationExternalInput().resetToken==targetReset,"Actual Survival resume reset source/target time, pose or history"))return false;
+		node.PrepareCharacterMotionFrame(1.0f/60.0f,trajectory);node.Update({VansAnimationEvaluationPurpose::EditorPreview,1.0f/60.0f});
+		const auto resumedRoot=node.GetRootMotionDelta();
+		if(!Check(std::isfinite(resumedRoot.x)&&std::isfinite(resumedRoot.y)&&std::isfinite(resumedRoot.z)&&
+			glm::length(resumedRoot)<1.0f && Vans::VansTransformStore::Read(ownerId).m_Position==owner.m_Position,
+			"Actual Survival resume after relocation produced an invalid/teleport Root Motion delta"))return false;
+		for(const auto& matrix:nativeTarget->GetCachedGlobalTransforms())for(int column=0;column<4;++column)for(int row=0;row<4;++row)
+			if(!Check(std::isfinite(matrix[column][row]),"Actual Survival resumed target pose is not finite"))return false;
+		std::cout<<"NATIVE_SURVIVAL_PAUSE_RESUME_PASS controllers=2 time_pose_history=preserved relocated_owner=preserved root_enabled="
+			<<nativeSource->IsRootMotionEnabled()<<" root_delta="<<glm::length(resumedRoot)<<'\n';
 		std::cout<<"TARGET_OVERLAY_EVENTS_PASS source owner, target restart, suffix once\n";
 		std::cout<<"NATIVE_LATE_EVENTS_PASS prefix, suffix, noDuplicates, independentRoot, postCCT, retarget\n";
 	}
@@ -2957,7 +2979,10 @@ bool RunRetargetControllerRoutingContract()
 	auto target=makeController(true),source=makeController(false);if(!Check(target && source,error.c_str()))return false;
 	target->AddClip("preservedOnly",*target->GetClip("pose"));source->AddClip("sourceOnly",*source->GetClip("pose"));
 	const auto* targetView=target.get();const auto* sourceView=source.get();
+	const auto routingTransform=Vans::VansTransformStore::Allocate();
+	struct RoutingTransformLease { std::uint32_t id;~RoutingTransformLease(){Vans::VansTransformStore::Release(id);} } routingTransformLease{routingTransform};
 	VansAnimationNode node("Routing Fixture");node.SetSkeleton(skeleton);
+	node.SetTransformID(routingTransform);
 	VansRetargetRuntimeDesc desc;desc.translationScaleMode=VansRetargetTranslationScaleMode::Explicit;desc.translationScale=2;desc.outputModelRotation=glm::angleAxis(glm::radians(90.f),glm::vec3(1,0,0));
 	if(!node.SetController(std::move(target))||!node.ConfigureRetargetSource(skeleton,std::move(source),desc,error))return Check(false,error.c_str());
 	if(!Check(node.FindClipByAlias("preservedOnly")&&node.FindClipByAlias("sourceOnly")&&!node.FindClipByAlias("missing")&&node.UsesRetargetSource(),
@@ -2968,6 +2993,27 @@ bool RunRetargetControllerRoutingContract()
 	Vans::VansCharacterTrajectory trajectory;node.PrepareCharacterMotionFrame(.25f,trajectory);node.Update({VansAnimationEvaluationPurpose::EditorPreview,.25f});
 	if(!Check(std::abs(targetView->GetCachedGlobalTransforms()[0][3].x-1.f)<1.e-4f,
 		"CCT-prepared source pose was stale or its clock advanced twice before retarget"))return false;
+	const float pausedSourceTime=sourceView->GetCurrentPlayTime(),pausedTargetTime=targetView->GetCurrentPlayTime();
+	const auto sourceReset=sourceView->GetAnimationExternalInput().resetToken,targetReset=targetView->GetAnimationExternalInput().resetToken;
+	node.Pause();node.Update({VansAnimationEvaluationPurpose::EditorPreview,.2f});
+	const auto pausedTargetPose=targetView->GetCachedGlobalTransforms();
+	if(!Check(sourceView->GetPlaybackState()==AnimationState::Paused && targetView->GetPlaybackState()==AnimationState::Paused &&
+		sourceView->GetCurrentPlayTime()==pausedSourceTime && targetView->GetCurrentPlayTime()==pausedTargetTime,
+		"Retarget Pause did not preserve both controller clocks"))return false;
+	// 对话暂停时会重新定位 CCT owner；恢复沿用既有图历史，不能把世界位移当成 Root Motion。
+	auto relocated=Vans::VansTransformStore::Read(routingTransform);
+	relocated.m_Position={20,0,30};relocated.m_Rotation={0,135,0};Vans::VansTransformStore::Write(routingTransform,relocated);
+	node.Resume();
+	if(!Check(sourceView->GetPlaybackState()==AnimationState::Playing && targetView->GetPlaybackState()==AnimationState::Playing &&
+		sourceView->GetCurrentPlayTime()==pausedSourceTime && targetView->GetCurrentPlayTime()==pausedTargetTime &&
+		targetView->GetCachedGlobalTransforms()==pausedTargetPose && sourceView->GetAnimationExternalInput().resetToken==sourceReset &&
+		targetView->GetAnimationExternalInput().resetToken==targetReset,"Retarget Resume restarted a source/target graph or pose"))return false;
+	node.PrepareCharacterMotionFrame(.1f,trajectory);node.Update({VansAnimationEvaluationPurpose::EditorPreview,.1f});
+	if(!Check(std::abs(node.GetCurrentPlayTime()-(pausedSourceTime+.1f))<1.e-5f &&
+		std::abs(glm::length(node.GetRootMotionDelta())-.2f)<1.e-4f &&
+		Vans::VansTransformStore::Read(routingTransform).m_Position==relocated.m_Position,
+		"Retarget resume after owner relocation jumped or replayed paused Root Motion"))return false;
+	std::cout<<"RETARGET_PAUSE_RESUME_PASS source_target=preserved owner_relocation=preserved root_interval=.1s scaled_delta=.2\n";
 	if(!Check(node.SwitchGraphSet("preserved")==VansGraphSetSwitchResult::Completed && !node.UsesRetargetSource()
 		&& node.GetCharacterMotionController()==targetView && node.GetActiveGraphSetId()=="preserved","Target-only preserved graph was not routed to target owner"))return false;
 	node.Update({VansAnimationEvaluationPurpose::EditorPreview,.25f});

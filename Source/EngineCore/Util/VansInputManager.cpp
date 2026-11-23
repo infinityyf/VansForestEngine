@@ -5,7 +5,10 @@
 #include "../RuntimeCore/VansThreadContract.h"
 #include "GLFW/glfw3.h"
 
+#include <algorithm>
+#include <cctype>
 #include <iostream>
+#include <utility>
 
 namespace Vans
 {
@@ -35,6 +38,7 @@ namespace Vans
         }
 
         m_Window = window;
+        m_CallbackWindow = window;
         m_Initialized = true;
         m_FirstMouseUpdate = true;
 
@@ -59,13 +63,13 @@ namespace Vans
         SetCursorMode(VansCursorMode::Visible);
 
         // Remove callbacks
-        if (m_Window)
+        if (m_CallbackWindow)
         {
-            glfwSetKeyCallback(m_Window, nullptr);
-            glfwSetCursorPosCallback(m_Window, nullptr);
-            glfwSetMouseButtonCallback(m_Window, nullptr);
-            glfwSetScrollCallback(m_Window, nullptr);
-            glfwSetWindowFocusCallback(m_Window, nullptr);
+            glfwSetKeyCallback(m_CallbackWindow, nullptr);
+            glfwSetCursorPosCallback(m_CallbackWindow, nullptr);
+            glfwSetMouseButtonCallback(m_CallbackWindow, nullptr);
+            glfwSetScrollCallback(m_CallbackWindow, nullptr);
+            glfwSetWindowFocusCallback(m_CallbackWindow, nullptr);
         }
 
         m_KeyStates.clear();
@@ -74,6 +78,7 @@ namespace Vans
         m_ActionBindings.clear();
         m_AxisBindings.clear();
         m_Window = nullptr;
+        m_CallbackWindow = nullptr;
         m_Initialized = false;
         m_CursorContext = VansCursorContext::Inactive;
         m_RequestedCursorMode = VansCursorMode::Visible;
@@ -81,6 +86,44 @@ namespace Vans
         m_WindowFocused = false;
 
         VANS_LOG("[VansInputManager] Shutdown.");
+    }
+
+    void VansInputManager::SetInputWindow(GLFWwindow* window)
+    {
+        VANS_ASSERT_MAIN_THREAD();
+        if (!m_Initialized || m_Window == window) return;
+        // 上一来源上的按住状态必须结束，事件消费者也应收到释放。
+        for (auto& [key, state] : m_KeyStates)
+            if (state.isDown)
+            {
+                state.isDown = false;
+                VansEventBus::Get().PublishNow(VansKeyEvent{key, 0, GLFW_RELEASE, 0});
+            }
+        for (auto& [button, state] : m_MouseButtonStates)
+            if (state.isDown)
+            {
+                state.isDown = false;
+                VansEventBus::Get().PublishNow(VansMouseButtonEvent{button, GLFW_RELEASE, 0});
+            }
+        if (m_Window)
+        {
+            if (m_EffectiveCursorMode == VansCursorMode::Captured && glfwRawMouseMotionSupported())
+                glfwSetInputMode(m_Window, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
+            glfwSetInputMode(m_Window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        }
+        m_Window = window;
+        m_WindowFocused = window && glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE;
+        m_EffectiveCursorMode = VansCursorMode::Visible;
+        m_MouseX = m_MouseY = m_LastMouseX = m_LastMouseY = m_MouseDeltaX = m_MouseDeltaY = 0.0;
+        m_ScrollDeltaX = m_ScrollDeltaY = m_ScrollAccumX = m_ScrollAccumY = 0.0;
+        m_FirstMouseUpdate = true;
+        for (auto& gamepad : m_Gamepads)
+        {
+            for (auto& button : gamepad.buttons) button.isDown = false;
+            gamepad.axes.fill(0.0f);
+        }
+        ApplyCursorMode();
+        ResetMouseDelta();
     }
 
     void VansInputManager::SetCursorContext(VansCursorContext context)
@@ -151,10 +194,10 @@ namespace Vans
     // -------------------------------------------------------------------------
     void VansInputManager::Update()
     {
-        if (!m_Initialized || !m_Window)
+        if (!m_Initialized)
             return;
 
-        // Carry forward: for keys NOT updated this frame, copy isDown -> wasDown
+        // 开始输入帧：保存上一帧按住状态，随后 PollEvents/RefreshPolledState 写入当前状态。
         for (auto& [key, state] : m_KeyStates)
         {
             state.wasDown = state.isDown;
@@ -167,8 +210,6 @@ namespace Vans
             for (auto& button : gamepad.buttons)
                 button.wasDown = button.isDown;
 
-        m_KeysUpdatedThisFrame.clear();
-        m_MouseButtonsUpdatedThisFrame.clear();
 
 		// Update 只开启新输入帧；窗口事件由调用方随后 PollEvents，再统一调用
 		// RefreshPolledState。若在 PollEvents 前先读取一次光标位置，普通可见光标
@@ -179,7 +220,7 @@ namespace Vans
 		m_ScrollDeltaY = 0.0;
     }
 
-    void VansInputManager::RefreshPolledState()
+    void VansInputManager::RefreshPolledState(bool pollWindowState)
     {
         if (!m_Initialized || !m_Window)
             return;
@@ -188,12 +229,14 @@ namespace Vans
 
         // GLFW callbacks are still the event source for listeners, but polling keeps
         // gameplay input robust if a held key starts before a callback is observed.
+        if (pollWindowState)
         for (int key = GLFW_KEY_SPACE; key <= GLFW_KEY_LAST; ++key)
         {
             const int state = glfwGetKey(m_Window, key);
             if (state == GLFW_PRESS || state == GLFW_RELEASE)
                 m_KeyStates[key].isDown = (state == GLFW_PRESS);
         }
+        if (pollWindowState)
         for (int button = GLFW_MOUSE_BUTTON_1; button <= GLFW_MOUSE_BUTTON_LAST; ++button)
         {
             const int state = glfwGetMouseButton(m_Window, button);
@@ -218,7 +261,7 @@ namespace Vans
         }
 
         // Mouse delta
-        glfwGetCursorPos(m_Window, &m_MouseX, &m_MouseY);
+        if (pollWindowState) glfwGetCursorPos(m_Window, &m_MouseX, &m_MouseY);
         if (m_FirstMouseUpdate)
         {
             m_LastMouseX = m_MouseX;
@@ -245,6 +288,46 @@ namespace Vans
     // -------------------------------------------------------------------------
     // Raw Key Queries
     // -------------------------------------------------------------------------
+    VansWindowLogicalSize VansInputManager::GetWindowLogicalSize() const
+    {
+        VANS_ASSERT_MAIN_THREAD();
+        VansWindowLogicalSize size;
+        if (m_Window)
+            glfwGetWindowSize(m_Window, &size.width, &size.height);
+        return size;
+    }
+
+    int VansInputManager::ResolveKeyName(std::string_view name)
+    {
+        std::string key(name);
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char character) {
+            return static_cast<char>(std::toupper(character));
+        });
+        if (key.size() == 1)
+        {
+            const char character = key.front();
+            if (character >= 'A' && character <= 'Z')
+                return GLFW_KEY_A + (character - 'A');
+            if (character >= '0' && character <= '9')
+                return GLFW_KEY_0 + (character - '0');
+        }
+
+        static constexpr std::pair<std::string_view, int> names[] = {
+            {"UP", GLFW_KEY_UP}, {"DOWN", GLFW_KEY_DOWN}, {"LEFT", GLFW_KEY_LEFT},
+            {"RIGHT", GLFW_KEY_RIGHT}, {"ESC", GLFW_KEY_ESCAPE}, {"ESCAPE", GLFW_KEY_ESCAPE},
+            {"ENTER", GLFW_KEY_ENTER}, {"RETURN", GLFW_KEY_ENTER}, {"TAB", GLFW_KEY_TAB},
+            {"BACKSPACE", GLFW_KEY_BACKSPACE}, {"SPACE", GLFW_KEY_SPACE},
+            {"SHIFT", GLFW_KEY_LEFT_SHIFT}, {"LEFT_SHIFT", GLFW_KEY_LEFT_SHIFT},
+            {"RIGHT_SHIFT", GLFW_KEY_RIGHT_SHIFT}, {"LEFT_ALT", GLFW_KEY_LEFT_ALT},
+            {"CTRL", GLFW_KEY_LEFT_CONTROL}, {"CONTROL", GLFW_KEY_LEFT_CONTROL},
+            {"LEFT_CONTROL", GLFW_KEY_LEFT_CONTROL}, {"RIGHT_CONTROL", GLFW_KEY_RIGHT_CONTROL}
+        };
+        for (const auto& [label, code] : names)
+            if (key == label)
+                return code;
+        return GLFW_KEY_UNKNOWN;
+    }
+
     bool VansInputManager::IsKeyDown(int glfwKey) const
     {
         auto it = m_KeyStates.find(glfwKey);
@@ -431,7 +514,6 @@ namespace Vans
         }
         // GLFW_REPEAT — isDown stays true, no state change needed
 
-        self->m_KeysUpdatedThisFrame.insert(key);
 
         VansEventBus::Get().PublishNow(VansKeyEvent{ key, scancode, action, mods });
     }
@@ -462,7 +544,6 @@ namespace Vans
         auto& state = self->m_MouseButtonStates[button];
         state.isDown = (action == GLFW_PRESS);
 
-        self->m_MouseButtonsUpdatedThisFrame.insert(button);
 
         VansEventBus::Get().PublishNow(VansMouseButtonEvent{ button, action, mods });
     }

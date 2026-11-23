@@ -3,8 +3,10 @@
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
 #include "../Common/SSRRay.glsl"
+#include "../Common/SSRResolution.h"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant) uniform SSRReprojectionParameters { vec2 historyJitterDeltaUV; };
 layout(set = 1, binding = 0) uniform sampler2D inputColor;
 layout(set = 1, binding = 1) uniform sampler2D inputPosition;
 layout(set = 1, binding = 2, rgba32f) uniform image2D aaResultA;
@@ -50,70 +52,100 @@ bool MatchHistory(uint surface, float depth, vec3 normal, float roughness)
     return dot(normal, normalize(previousNormal)) >= 0.94;
 }
 
+bool MatchTraceReceiver(ivec2 samplePixel, vec4 position, vec3 normal, float roughness,
+    float footprint, out float similarity, out float roughnessDelta)
+{
+    vec4 surface = texelFetch(inputPosition, samplePixel, 0);
+    vec3 sampleNormal = texelFetch(inputNormal, samplePixel, 0).xyz;
+    float sampleRoughness = texelFetch(inputRoughness, samplePixel, 0).a;
+    roughnessDelta = abs(sampleRoughness - roughness);
+    similarity = dot(normal, sampleNormal);
+    float planeDistance = abs(dot(surface.xyz - position.xyz, normal));
+    float depthDistance = abs(surface.w - position.w);
+    return surface.w > 0.0 && similarity > 0.96 &&
+        planeDistance <= max(footprint * 1.5, 0.02) &&
+        depthDistance <= max(position.w * 0.055, footprint * 3.0) &&
+        (sampleRoughness < SSR_MIRROR_ROUGHNESS) == (roughness < SSR_MIRROR_ROUGHNESS) &&
+        roughnessDelta < 0.065;
+}
+
 vec4 CurrentReflection(ivec2 pixel, ivec2 size, vec4 position, vec3 normal, float roughness,
     out vec3 mean, out vec3 deviation)
 {
-    vec4 center = texelFetch(inputColor, pixel, 0);
+    uint frame = uint(FrameIndex);
+    ivec2 traceSize = textureSize(inputColor, 0);
+    ivec2 traceCenter = pixel / 2;
+    ivec2 centerPixel = VansSSRSourcePixel(traceCenter, size, frame);
+    float footprint = max(position.w * 2.0 / (ProjectionMatrix[1][1] * ScreenParams.y), 1e-3);
+    float similarity, roughnessDelta;
+    bool hasCenter = all(equal(centerPixel, pixel)) ||
+        MatchTraceReceiver(centerPixel, position, normal, roughness, footprint, similarity, roughnessDelta);
+    vec4 center = hasCenter ? texelFetch(inputColor, traceCenter, 0) : vec4(0.0);
     mean = center.rgb;
     deviation = vec3(0.0);
-    if (roughness < SSR_MIRROR_ROUGHNESS)
+    bool mirror = roughness < SSR_MIRROR_ROUGHNESS;
+    if (mirror && hasCenter)
         return center;
 
-    float centerDistance = texelFetch(inputHitDistance, pixel, 0).r;
+    float centerDistance = hasCenter ? texelFetch(inputHitDistance, traceCenter, 0).r : 0.0;
     vec4 sum = vec4(0.0);
     vec3 firstMoment = vec3(0.0);
     vec3 secondMoment = vec3(0.0);
     float weights = 0.0;
-    float footprint = max(position.w * 2.0 / (ProjectionMatrix[1][1] * ScreenParams.y), 1e-3);
     float filterWidth = smoothstep(SSR_MIRROR_ROUGHNESS, 0.5, roughness);
     int radius = roughness >= 0.35 ? 4 : 2;
+    int traceRadius = radius / 2;
+    float nearest = 1e4;
 
-    // 同一表面的全分辨率信号用于空间去噪与历史方差裁剪。
-    // 亮度积和覆盖率采用同一个核，避免单个亮命中在重建时扩大能量。
-    for (int y = -radius; y <= radius; ++y)
-    for (int x = -radius; x <= radius; ++x)
+    // Use each tap's actual full-size receiver, including the odd edge.
+    // Radiance and coverage share the same weights.
+    for (int y = -traceRadius; y <= traceRadius; ++y)
+    for (int x = -traceRadius; x <= traceRadius; ++x)
     {
-        ivec2 samplePixel = pixel + ivec2(x,y);
-        if (any(lessThan(samplePixel, ivec2(0))) || any(greaterThanEqual(samplePixel, size)))
+        ivec2 tracePixel = traceCenter + ivec2(x, y);
+        if (any(lessThan(tracePixel, ivec2(0))) || any(greaterThanEqual(tracePixel, traceSize)))
             continue;
-        vec4 surface = texelFetch(inputPosition, samplePixel, 0);
-        vec3 sampleNormal = texelFetch(inputNormal, samplePixel, 0).xyz;
-        float sampleRoughness = texelFetch(inputRoughness, samplePixel, 0).a;
-        float roughnessDelta = abs(sampleRoughness - roughness);
-        float similarity = dot(normal, sampleNormal);
-        float planeDistance = abs(dot(surface.xyz - position.xyz, normal));
-        float depthDistance = abs(surface.w - position.w);
-        if (!(surface.w > 0.0 && similarity > 0.96 &&
-              planeDistance <= max(footprint * 1.5, 0.02) &&
-              depthDistance <= max(position.w * 0.055, footprint * 3.0) &&
-              sampleRoughness >= SSR_MIRROR_ROUGHNESS && roughnessDelta < 0.065))
+        ivec2 samplePixel = VansSSRSourcePixel(tracePixel, size, frame);
+        ivec2 delta = samplePixel - pixel;
+        float spatialDistance = float(delta.x * delta.x + delta.y * delta.y);
+        if (any(greaterThan(abs(delta), ivec2(radius))) || (mirror && spatialDistance >= nearest) ||
+            !MatchTraceReceiver(samplePixel, position, normal, roughness, footprint, similarity, roughnessDelta))
             continue;
 
+        vec4 value = texelFetch(inputColor, tracePixel, 0);
+        if (mirror)
+        {
+            nearest = spatialDistance;
+            center = value;
+            continue;
+        }
         float spatialFalloff = mix(0.85, 0.11, filterWidth);
-        float weight = exp(-spatialFalloff * float(x*x + y*y)) *
+        float weight = exp(-spatialFalloff * spatialDistance) *
             pow(min(similarity, 1.0), 16.0) * (1.0 - roughnessDelta / 0.065);
-        float distance = texelFetch(inputHitDistance, samplePixel, 0).r;
+        float distance = texelFetch(inputHitDistance, tracePixel, 0).r;
         if (centerDistance > 0.0 && distance > 0.0)
         {
             // 遮挡物和背景反射层不应在有可靠命中时相互模糊。
             float difference = abs(centerDistance - distance) / max(min(centerDistance, distance), 0.5);
             weight *= 1.0 - smoothstep(0.1, mix(0.28, 0.65, roughness), difference);
         }
-        vec4 value = texelFetch(inputColor, samplePixel, 0);
         sum += weight * value;
         firstMoment += weight * value.rgb;
         secondMoment += weight * value.rgb * value.rgb;
         weights += weight;
     }
 
-    if (!(weights > 0.0))
+    if (mirror || !(weights > 0.0))
+    {
+        mean = center.rgb;
         return center;
+    }
     mean = firstMoment / weights;
     deviation = sqrt(max(secondMoment / weights - mean * mean, vec3(0.0)));
     vec4 filtered = sum / weights;
     float noise = Luminance(deviation);
     float filterWeight = mix(mix(0.45, 0.88, filterWidth), 0.98, smoothstep(0.015, 0.16, noise));
-    return mix(center, filtered, filterWeight);
+    return hasCenter ? mix(center, filtered, filterWeight) : filtered;
 }
 
 vec4 ReprojectHistory(ivec2 fullSize, bool evenFrame, vec2 uv, float depth, vec3 normal, float roughness)
@@ -188,7 +220,7 @@ void main()
     {
         vec4 world = vec4(position.xyz, 1.0);
         vec2 velocity = texelFetch(inputMotionVector, pixel, 0).xy;
-        vec2 prevUV = SSRPreviousUV((vec2(pixel) + 0.5) * ScreenParams.zw, world, velocity);
+        vec2 prevUV = SSRPreviousUV((vec2(pixel) + 0.5) * ScreenParams.zw, velocity, historyJitterDeltaUV);
         float prevDepth = -(LastViewMatrix * world).z;
         if (prevDepth > 0.0 && all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0))))
         {

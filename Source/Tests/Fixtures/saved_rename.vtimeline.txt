@@ -1,0 +1,715 @@
+{
+    "assetKind": "Timeline",
+    "timebase": {
+        "ticksPerSecond": 60000,
+        "displayRateNumerator": 60,
+        "displayRateDenominator": 1
+    },
+    "durationTicks": 420000,
+    "playbackRange": {
+        "startTick": 0,
+        "endTick": 420000
+    },
+    "workRange": {
+        "startTick": 0,
+        "endTick": 420000
+    },
+    "defaultCompletionMode": "RestoreState",
+    "defaultEvaluationMode": "WithSubTimelines",
+    "parameters": [],
+    "bindings": [
+        {
+            "id": "cube",
+            "displayName": "DomainCube",
+            "kind": "SceneEntity",
+            "targetGuid": "871648c5-b7a3-4f1a-9606-74b16e418fcd",
+            "componentGuid": "",
+            "componentType": "",
+            "assetGuid": "",
+            "assetPath": "",
+            "scenePathHint": "DomainCube",
+            "required": true
+        },
+        {
+            "id": "sun",
+            "displayName": "DomainSun",
+            "kind": "SceneEntity",
+            "targetGuid": "3bb77148-c5d9-5514-b4dd-5450fbb91add",
+            "componentGuid": "",
+            "componentType": "",
+            "assetGuid": "",
+            "assetPath": "",
+            "scenePathHint": "DomainSun",
+            "required": true
+        }
+    ],
+    "groups": [],
+    "tracks": [
+        {
+            "id": "Transform-track",
+            "type": "Timeline.Transform",
+            "name": "DomainTransformAccepted",
+            "bindingId": "cube",
+            "groupId": "",
+            "enabled": true,
+            "locked": false,
+            "order": 0,
+            "priority": 0,
+            "blendMode": "Override",
+            "completionMode": "RestoreState",
+            "condition": {
+                "parameterId": 0,
+                "expectedValue": null,
+                "negate": false
+            },
+            "extensionData": {
+                "space": "Local",
+                "channels": 1023,
+                "rotationMode": "QuaternionSlerp",
+                "physicsPolicy": "RejectDynamicBody",
+                "writeScale": true
+            },
+            "display": {
+                "color": [
+                    0.23999999463558197,
+                    0.550000011920929,
+                    0.9200000166893005,
+                    1.0
+                ],
+                "rowHeight": "Normal",
+                "note": ""
+            },
+            "sections": [
+                {
+                    "id": "Transform-section",
+                    "name": "Transform",
+                    "startTick": 0,
+                    "durationTicks": 60000,
+                    "sourceInTick": 0,
+                    "sourceOutTick": 60000,
+                    "sourceOffsetTicks": 0.0,
+                    "playRate": 1.0,
+                    "reverse": false,
+                    "loopMode": "None",
+                    "loopCount": 1,
+                    "preRollTicks": 0,
+                    "postRollTicks": 0,
+                    "easeInTicks": 0,
+                    "easeOutTicks": 0,
+                    "blendIn": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "blendOut": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "preExtrapolation": "None",
+                    "postExtrapolation": "None",
+                    "completionMode": "RestoreState",
+                    "active": true,
+                    "locked": false,
+                    "assetGuid": "",
+                    "assetPath": "",
+                    "channels": [
+                        {
+                            "id": "position",
+                            "name": "position",
+                            "type": "Vec3",
+                            "preExtrapolation": "Hold",
+                            "postExtrapolation": "Hold",
+                            "keys": [
+                                {
+                                    "id": "position-key",
+                                    "tick": 0,
+                                    "value": [
+                                        1.5,
+                                        1.0,
+                                        0.0
+                                    ],
+                                    "interpolation": "Constant",
+                                    "tangentMode": "Unified",
+                                    "arriveTangent": 0.0,
+                                    "leaveTangent": 0.0,
+                                    "arriveWeight": 0.0,
+                                    "leaveWeight": 0.0
+                                }
+                            ]
+                        }
+                    ],
+                    "ranges": [],
+                    "extensionData": {
+                        "space": "Local",
+                        "channels": 1023,
+                        "rotationMode": "QuaternionSlerp",
+                        "physicsPolicy": "RejectDynamicBody",
+                        "writeScale": true
+                    }
+                }
+            ]
+        },
+        {
+            "id": "Property-track",
+            "type": "Timeline.Property",
+            "name": "Property",
+            "bindingId": "cube",
+            "groupId": "",
+            "enabled": true,
+            "locked": false,
+            "order": 1,
+            "priority": 0,
+            "blendMode": "Override",
+            "completionMode": "RestoreState",
+            "condition": {
+                "parameterId": 0,
+                "expectedValue": null,
+                "negate": false
+            },
+            "extensionData": {
+                "descriptorId": "Transform.Scale",
+                "componentType": "transform",
+                "valueType": "Vec3"
+            },
+            "display": {
+                "color": [
+                    0.23999999463558197,
+                    0.550000011920929,
+                    0.9200000166893005,
+                    1.0
+                ],
+                "rowHeight": "Normal",
+                "note": ""
+            },
+            "sections": [
+                {
+                    "id": "Property-section",
+                    "name": "Property",
+                    "startTick": 60000,
+                    "durationTicks": 60000,
+                    "sourceInTick": 0,
+                    "sourceOutTick": 60000,
+                    "sourceOffsetTicks": 0.0,
+                    "playRate": 1.0,
+                    "reverse": false,
+                    "loopMode": "None",
+                    "loopCount": 1,
+                    "preRollTicks": 0,
+                    "postRollTicks": 0,
+                    "easeInTicks": 0,
+                    "easeOutTicks": 0,
+                    "blendIn": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "blendOut": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "preExtrapolation": "None",
+                    "postExtrapolation": "None",
+                    "completionMode": "RestoreState",
+                    "active": true,
+                    "locked": false,
+                    "assetGuid": "",
+                    "assetPath": "",
+                    "channels": [
+                        {
+                            "id": "scale",
+                            "name": "value",
+                            "type": "Vec3",
+                            "preExtrapolation": "Hold",
+                            "postExtrapolation": "Hold",
+                            "keys": [
+                                {
+                                    "id": "scale-key",
+                                    "tick": 0,
+                                    "value": [
+                                        1.25,
+                                        1.5,
+                                        1.75
+                                    ],
+                                    "interpolation": "Constant",
+                                    "tangentMode": "Unified",
+                                    "arriveTangent": 0.0,
+                                    "leaveTangent": 0.0,
+                                    "arriveWeight": 0.0,
+                                    "leaveWeight": 0.0
+                                }
+                            ]
+                        }
+                    ],
+                    "ranges": [],
+                    "extensionData": {
+                        "descriptorId": "Transform.Scale",
+                        "componentType": "transform",
+                        "valueType": "Vec3"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "Light-track",
+            "type": "Timeline.Light",
+            "name": "Light",
+            "bindingId": "sun",
+            "groupId": "",
+            "enabled": true,
+            "locked": false,
+            "order": 2,
+            "priority": 0,
+            "blendMode": "Override",
+            "completionMode": "RestoreState",
+            "condition": {
+                "parameterId": 0,
+                "expectedValue": null,
+                "negate": false
+            },
+            "extensionData": {},
+            "display": {
+                "color": [
+                    0.23999999463558197,
+                    0.550000011920929,
+                    0.9200000166893005,
+                    1.0
+                ],
+                "rowHeight": "Normal",
+                "note": ""
+            },
+            "sections": [
+                {
+                    "id": "Light-section",
+                    "name": "Light",
+                    "startTick": 120000,
+                    "durationTicks": 60000,
+                    "sourceInTick": 0,
+                    "sourceOutTick": 60000,
+                    "sourceOffsetTicks": 0.0,
+                    "playRate": 1.0,
+                    "reverse": false,
+                    "loopMode": "None",
+                    "loopCount": 1,
+                    "preRollTicks": 0,
+                    "postRollTicks": 0,
+                    "easeInTicks": 0,
+                    "easeOutTicks": 0,
+                    "blendIn": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "blendOut": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "preExtrapolation": "None",
+                    "postExtrapolation": "None",
+                    "completionMode": "RestoreState",
+                    "active": true,
+                    "locked": false,
+                    "assetGuid": "",
+                    "assetPath": "",
+                    "channels": [
+                        {
+                            "id": "intensity",
+                            "name": "intensity",
+                            "type": "Float",
+                            "preExtrapolation": "Hold",
+                            "postExtrapolation": "Hold",
+                            "keys": [
+                                {
+                                    "id": "intensity-key",
+                                    "tick": 0,
+                                    "value": 7.0,
+                                    "interpolation": "Constant",
+                                    "tangentMode": "Unified",
+                                    "arriveTangent": 0.0,
+                                    "leaveTangent": 0.0,
+                                    "arriveWeight": 0.0,
+                                    "leaveWeight": 0.0
+                                }
+                            ]
+                        },
+                        {
+                            "id": "color",
+                            "name": "color",
+                            "type": "ColorLinear",
+                            "preExtrapolation": "Hold",
+                            "postExtrapolation": "Hold",
+                            "keys": [
+                                {
+                                    "id": "color-key",
+                                    "tick": 0,
+                                    "value": [
+                                        0.1,
+                                        0.7,
+                                        1.0,
+                                        1.0
+                                    ],
+                                    "interpolation": "Constant",
+                                    "tangentMode": "Unified",
+                                    "arriveTangent": 0.0,
+                                    "leaveTangent": 0.0,
+                                    "arriveWeight": 0.0,
+                                    "leaveWeight": 0.0
+                                }
+                            ]
+                        }
+                    ],
+                    "ranges": [],
+                    "extensionData": {}
+                }
+            ]
+        },
+        {
+            "id": "MaterialParameter-track",
+            "type": "Timeline.MaterialParameter",
+            "name": "MaterialParameter",
+            "bindingId": "cube",
+            "groupId": "",
+            "enabled": true,
+            "locked": false,
+            "order": 3,
+            "priority": 0,
+            "blendMode": "Override",
+            "completionMode": "RestoreState",
+            "condition": {
+                "parameterId": 0,
+                "expectedValue": null,
+                "negate": false
+            },
+            "extensionData": {
+                "materialSlotId": "default",
+                "parameterName": "roughness",
+                "parameterType": "Float",
+                "instancePolicy": "PerEntityRuntimeInstance"
+            },
+            "display": {
+                "color": [
+                    0.23999999463558197,
+                    0.550000011920929,
+                    0.9200000166893005,
+                    1.0
+                ],
+                "rowHeight": "Normal",
+                "note": ""
+            },
+            "sections": [
+                {
+                    "id": "MaterialParameter-section",
+                    "name": "MaterialParameter",
+                    "startTick": 180000,
+                    "durationTicks": 60000,
+                    "sourceInTick": 0,
+                    "sourceOutTick": 60000,
+                    "sourceOffsetTicks": 0.0,
+                    "playRate": 1.0,
+                    "reverse": false,
+                    "loopMode": "None",
+                    "loopCount": 1,
+                    "preRollTicks": 0,
+                    "postRollTicks": 0,
+                    "easeInTicks": 0,
+                    "easeOutTicks": 0,
+                    "blendIn": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "blendOut": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "preExtrapolation": "None",
+                    "postExtrapolation": "None",
+                    "completionMode": "RestoreState",
+                    "active": true,
+                    "locked": false,
+                    "assetGuid": "",
+                    "assetPath": "",
+                    "channels": [
+                        {
+                            "id": "roughness",
+                            "name": "value",
+                            "type": "Float",
+                            "preExtrapolation": "Hold",
+                            "postExtrapolation": "Hold",
+                            "keys": [
+                                {
+                                    "id": "roughness-key",
+                                    "tick": 0,
+                                    "value": 0.15000000596046448,
+                                    "interpolation": "Constant",
+                                    "tangentMode": "Unified",
+                                    "arriveTangent": 0.0,
+                                    "leaveTangent": 0.0,
+                                    "arriveWeight": 0.0,
+                                    "leaveWeight": 0.0
+                                }
+                            ]
+                        }
+                    ],
+                    "ranges": [],
+                    "extensionData": {
+                        "materialSlotId": "default",
+                        "parameterName": "roughness",
+                        "parameterType": "Float",
+                        "instancePolicy": "PerEntityRuntimeInstance"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "MaterialSwitch-track",
+            "type": "Timeline.MaterialSwitch",
+            "name": "MaterialSwitch",
+            "bindingId": "cube",
+            "groupId": "",
+            "enabled": true,
+            "locked": false,
+            "order": 4,
+            "priority": 0,
+            "blendMode": "Override",
+            "completionMode": "RestoreState",
+            "condition": {
+                "parameterId": 0,
+                "expectedValue": null,
+                "negate": false
+            },
+            "extensionData": {
+                "materialSlotId": "default"
+            },
+            "display": {
+                "color": [
+                    0.23999999463558197,
+                    0.550000011920929,
+                    0.9200000166893005,
+                    1.0
+                ],
+                "rowHeight": "Normal",
+                "note": ""
+            },
+            "sections": [
+                {
+                    "id": "MaterialSwitch-section",
+                    "name": "MaterialSwitch",
+                    "startTick": 240000,
+                    "durationTicks": 60000,
+                    "sourceInTick": 0,
+                    "sourceOutTick": 60000,
+                    "sourceOffsetTicks": 0.0,
+                    "playRate": 1.0,
+                    "reverse": false,
+                    "loopMode": "None",
+                    "loopCount": 1,
+                    "preRollTicks": 0,
+                    "postRollTicks": 0,
+                    "easeInTicks": 0,
+                    "easeOutTicks": 0,
+                    "blendIn": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "blendOut": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "preExtrapolation": "None",
+                    "postExtrapolation": "None",
+                    "completionMode": "RestoreState",
+                    "active": true,
+                    "locked": false,
+                    "assetGuid": "c5ef823b-7b58-47ae-a1e8-407ee15264d2",
+                    "assetPath": "",
+                    "channels": [],
+                    "ranges": [],
+                    "extensionData": {
+                        "materialSlotId": "default"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "FadePostProcess-track",
+            "type": "Timeline.FadePostProcess",
+            "name": "FadePostProcess",
+            "bindingId": "",
+            "groupId": "",
+            "enabled": true,
+            "locked": false,
+            "order": 5,
+            "priority": 0,
+            "blendMode": "Override",
+            "completionMode": "RestoreState",
+            "condition": {
+                "parameterId": 0,
+                "expectedValue": null,
+                "negate": false
+            },
+            "extensionData": {
+                "mode": "Fade",
+                "color": [
+                    0.1,
+                    0.2,
+                    0.3,
+                    1
+                ]
+            },
+            "display": {
+                "color": [
+                    0.23999999463558197,
+                    0.550000011920929,
+                    0.9200000166893005,
+                    1.0
+                ],
+                "rowHeight": "Normal",
+                "note": ""
+            },
+            "sections": [
+                {
+                    "id": "FadePostProcess-section",
+                    "name": "FadePostProcess",
+                    "startTick": 300000,
+                    "durationTicks": 60000,
+                    "sourceInTick": 0,
+                    "sourceOutTick": 60000,
+                    "sourceOffsetTicks": 0.0,
+                    "playRate": 1.0,
+                    "reverse": false,
+                    "loopMode": "None",
+                    "loopCount": 1,
+                    "preRollTicks": 0,
+                    "postRollTicks": 0,
+                    "easeInTicks": 0,
+                    "easeOutTicks": 0,
+                    "blendIn": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "blendOut": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "preExtrapolation": "None",
+                    "postExtrapolation": "None",
+                    "completionMode": "RestoreState",
+                    "active": true,
+                    "locked": false,
+                    "assetGuid": "",
+                    "assetPath": "",
+                    "channels": [
+                        {
+                            "id": "fade",
+                            "name": "weight",
+                            "type": "Float",
+                            "preExtrapolation": "Hold",
+                            "postExtrapolation": "Hold",
+                            "keys": [
+                                {
+                                    "id": "fade-key",
+                                    "tick": 0,
+                                    "value": 0.699999988079071,
+                                    "interpolation": "Constant",
+                                    "tangentMode": "Unified",
+                                    "arriveTangent": 0.0,
+                                    "leaveTangent": 0.0,
+                                    "arriveWeight": 0.0,
+                                    "leaveWeight": 0.0
+                                }
+                            ]
+                        }
+                    ],
+                    "ranges": [],
+                    "extensionData": {
+                        "mode": "Fade",
+                        "color": [
+                            0.1,
+                            0.2,
+                            0.3,
+                            1
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "id": "Activation-track",
+            "type": "Timeline.Activation",
+            "name": "Activation",
+            "bindingId": "cube",
+            "groupId": "",
+            "enabled": true,
+            "locked": false,
+            "order": 6,
+            "priority": 0,
+            "blendMode": "Override",
+            "completionMode": "RestoreState",
+            "condition": {
+                "parameterId": 0,
+                "expectedValue": null,
+                "negate": false
+            },
+            "extensionData": {
+                "scope": "EntityActive",
+                "stateWhenInside": false,
+                "stateBefore": "Restore",
+                "stateAfter": "Restore"
+            },
+            "display": {
+                "color": [
+                    0.23999999463558197,
+                    0.550000011920929,
+                    0.9200000166893005,
+                    1.0
+                ],
+                "rowHeight": "Normal",
+                "note": ""
+            },
+            "sections": [
+                {
+                    "id": "Activation-section",
+                    "name": "Activation",
+                    "startTick": 360000,
+                    "durationTicks": 60000,
+                    "sourceInTick": 0,
+                    "sourceOutTick": 60000,
+                    "sourceOffsetTicks": 0.0,
+                    "playRate": 1.0,
+                    "reverse": false,
+                    "loopMode": "None",
+                    "loopCount": 1,
+                    "preRollTicks": 0,
+                    "postRollTicks": 0,
+                    "easeInTicks": 0,
+                    "easeOutTicks": 0,
+                    "blendIn": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "blendOut": {
+                        "shape": "Linear",
+                        "exponent": 1.0
+                    },
+                    "preExtrapolation": "None",
+                    "postExtrapolation": "None",
+                    "completionMode": "RestoreState",
+                    "active": true,
+                    "locked": false,
+                    "assetGuid": "",
+                    "assetPath": "",
+                    "channels": [],
+                    "ranges": [],
+                    "extensionData": {
+                        "scope": "EntityActive",
+                        "stateWhenInside": false,
+                        "stateBefore": "Restore",
+                        "stateAfter": "Restore"
+                    }
+                }
+            ]
+        }
+    ],
+    "markers": [],
+    "metadata": {
+        "displayName": "Timeline Domain Acceptance",
+        "description": "Owned real Editor scene domain and restore acceptance",
+        "tags": []
+    }
+}

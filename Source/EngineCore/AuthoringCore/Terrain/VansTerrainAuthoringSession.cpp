@@ -1,6 +1,7 @@
 #include "VansTerrainAuthoringSession.h"
 
 #include "../VansAssetDocumentEditService.h"
+#include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/VansAssetObjectRepository.h"
 #include "../../AssetCore/Storage/VansFileStorage.h"
@@ -104,6 +105,25 @@ bool SamePixelData(
 {
 	return working.heights == heights && working.splatPixels == splats;
 }
+
+// 只把地形工具本次修改的字段写入共享文档，保留 Inspector 中的其他编辑。
+void MergeDefinitionChanges(VansSerializedValue& document,
+	const VansSerializedValue& before, const VansSerializedValue& after)
+{
+	for (const auto& [key, updated] : after.objectFields)
+	{
+		const auto* previous = FindObjectField(before, key);
+		if (previous && SerializedValuesEqual(*previous, updated))
+			continue;
+		auto* current = FindObjectField(document, key);
+		if (current && previous && current->kind == VansSerializedValue::Kind::Object &&
+			previous->kind == VansSerializedValue::Kind::Object &&
+			updated.kind == VansSerializedValue::Kind::Object)
+			MergeDefinitionChanges(*current, *previous, updated);
+		else
+			SetSerializedObjectField(document, key, updated);
+	}
+}
 }
 
 std::shared_ptr<VansTerrainAuthoringSession> VansTerrainAuthoringSession::Open(
@@ -127,18 +147,36 @@ std::shared_ptr<VansTerrainAuthoringSession> VansTerrainAuthoringSession::Open(
 		[&](const auto& session)
 		{
 			return session.m_Record.guid == record.guid &&
-				session.m_PixelPaths == pixelPaths &&
 				session.m_Repository == &repository;
 		},
 		"Terrain document already belongs to a different editing target",
 		existing, error)) return {};
-	if (existing) return existing;
-	auto session = std::shared_ptr<VansTerrainAuthoringSession>(new VansTerrainAuthoringSession());
+	if (existing)
+	{
+		const auto& working = existing->m_Working;
+		const bool sameImages = working.heightmap == asset->heightmap &&
+			working.splatmaps == asset->splatmaps;
+		if (sameImages && existing->m_PixelPaths != pixelPaths)
+		{
+			error = "Terrain document already belongs to a different editing target";
+			return {};
+		}
+		if (existing->m_PixelDirty || existing->m_StrokeActive)
+		{
+			if (sameImages && working.width == asset->width && working.height == asset->height)
+				return existing;
+			error = "Save or discard the terrain brush edits before changing its image sources";
+			return {};
+		}
+	}
+	auto session = existing ? std::move(existing) :
+		std::shared_ptr<VansTerrainAuthoringSession>(new VansTerrainAuthoringSession());
 	if (!session->InitializePixelSession(record, repository, document, pixelPaths, false,
 		"Terrain image sidecar is missing", true, error)) return {};
 	session->m_Working = *asset;
 	session->m_SavedHeights = asset->heights;
 	session->m_SavedSplats = asset->splatPixels;
+	session->m_PendingPixelChange.reset();
 	session->AttachCompanion(session);
 	return session;
 }
@@ -151,6 +189,11 @@ bool VansTerrainAuthoringSession::BeginStroke(
 	if (m_StrokeActive)
 	{
 		error = "A terrain brush stroke is already active";
+		return false;
+	}
+	if (HasPendingImageRebind())
+	{
+		error = "Save or undo the terrain image reference changes before painting";
 		return false;
 	}
 	m_StrokeActive = true;
@@ -206,11 +249,17 @@ VansTerrainBrushResult VansTerrainAuthoringSession::ApplyDab(const VansTerrainBr
 		}
 	}
 	m_StrokeDirty = combined;
+	MarkPixelChange(result.dirtyRect, m_StrokeHeight);
+	return result;
+}
+
+void VansTerrainAuthoringSession::MarkPixelChange(const VansTerrainDirtyRect& rect, bool height)
+{
 	VansTerrainPixelChange change;
-	change.rect = result.dirtyRect;
-	change.height = m_StrokeHeight;
-	change.splat0 = !m_StrokeHeight;
-	change.splat1 = !m_StrokeHeight;
+	change.rect = rect;
+	change.height = height;
+	change.splat0 = !height;
+	change.splat1 = !height;
 	if (m_PendingPixelChange)
 	{
 		m_PendingPixelChange->rect.Include(change.rect);
@@ -221,7 +270,6 @@ VansTerrainBrushResult VansTerrainAuthoringSession::ApplyDab(const VansTerrainBr
 	else
 		m_PendingPixelChange = change;
 	RefreshPixelDirty();
-	return result;
 }
 
 bool VansTerrainAuthoringSession::EndStroke(std::string& error)
@@ -232,12 +280,16 @@ bool VansTerrainAuthoringSession::EndStroke(std::string& error)
 	m_StrokeActive = false;
 	if (!m_StrokeDirty.valid)
 	{
-		CancelStroke();
+		ClearStroke();
 		return true;
 	}
 
 	auto patch = std::make_shared<PixelPatch>();
 	patch->rect = m_StrokeDirty;
+	patch->heightmap = m_Working.heightmap;
+	patch->splatmaps = m_Working.splatmaps;
+	patch->width = m_Working.width;
+	patch->heightInPixels = m_Working.height;
 	patch->height = m_StrokeHeight;
 	if (patch->height)
 	{
@@ -266,17 +318,33 @@ bool VansTerrainAuthoringSession::EndStroke(std::string& error)
 			const auto session = weak.lock();
 			return session && session->ApplyPatch(*patch, true);
 		});
-	CancelStroke();
 	if (!recorded)
 	{
+		CancelStroke();
 		error = recorded.message;
 		return false;
 	}
+	ClearStroke();
 	const bool published = PublishWorkingSnapshot(error);
 	return published;
 }
 
 void VansTerrainAuthoringSession::CancelStroke()
+{
+	if (m_StrokeDirty.valid)
+	{
+		if (m_StrokeHeight)
+			WriteRect(m_Working.heights, m_Working.width, m_StrokeDirty, 1, m_StrokeHeightBefore);
+		else
+			for (std::size_t index = 0; index < m_StrokeSplatBefore.size(); ++index)
+				WriteRect(m_Working.splatPixels[index], m_Working.width, m_StrokeDirty, 4,
+					m_StrokeSplatBefore[index]);
+		MarkPixelChange(m_StrokeDirty, m_StrokeHeight);
+	}
+	ClearStroke();
+}
+
+void VansTerrainAuthoringSession::ClearStroke()
 {
 	m_StrokeActive = false;
 	m_StrokeHeight = false;
@@ -289,13 +357,26 @@ bool VansTerrainAuthoringSession::ApplyDefinition(
 	const VansTerrainAssetSettings& settings,
 	std::string& error)
 {
-	VansTerrainAsset candidate = m_Working;
+	VansTerrainAsset candidate;
+	candidate.heightmap = m_Working.heightmap;
+	candidate.splatmaps = m_Working.splatmaps;
+	candidate.layers = m_Working.layers;
+	candidate.settings = m_Working.settings;
+	VansSerializedValue baseline;
+	if (!VansTerrainAssetCodec::EncodeDefinition(candidate, baseline, error))
+		return false;
 	candidate.settings = settings;
 	VansSerializedValue root;
 	if (!VansTerrainAssetCodec::EncodeDefinition(candidate, root, error))
 		return false;
+	auto& document = m_Document->sourceDocument;
+	VansSerializedValue edited = document.SerializedRootSnapshot();
+	MergeDefinitionChanges(edited, baseline, root);
+	VansTerrainAsset authored;
+	if (!VansTerrainAssetCodec::DecodeDefinition(edited, authored, error))
+		return false;
 	const AssetDocumentEditResult edit =
-		VansAssetDocumentEditService::ReplaceRoot(m_Document->sourceDocument, root);
+		VansAssetDocumentEditService::ReplaceRoot(document, std::move(edited));
 	if (!edit)
 	{
 		error = edit.message;
@@ -312,13 +393,23 @@ bool VansTerrainAuthoringSession::SyncDefinitionFromDocument(std::string& error)
 	if (!VansTerrainAssetCodec::DecodeDefinition(
 		m_Document->sourceDocument.SerializedRootSnapshot(), definition, error))
 		return false;
-	definition.sourcePath = m_Working.sourcePath;
-	definition.width = m_Working.width;
-	definition.height = m_Working.height;
-	definition.heights = m_Working.heights;
-	definition.splatPixels = m_Working.splatPixels;
-	m_Working = std::move(definition);
+	// 图像、图层与几何范围由已加载的 Scene 持有，保存重载后才切换。
+	definition.settings.terrainSize = m_Working.settings.terrainSize;
+	definition.settings.maxHeight = m_Working.settings.maxHeight;
+	definition.settings.heightOffset = m_Working.settings.heightOffset;
+	m_Working.settings = definition.settings;
+	if (!VansTerrainAssetCodec::EncodeDefinition(m_Working, m_Working.sourceRoot, error))
+		return false;
 	return PublishWorkingSnapshot(error);
+}
+
+bool VansTerrainAuthoringSession::HasPendingImageRebind() const
+{
+	VansTerrainAsset definition;
+	std::string error;
+	return VansTerrainAssetCodec::DecodeDefinition(
+		m_Document->sourceDocument.SerializedRootSnapshot(), definition, error) &&
+		(definition.heightmap != m_Working.heightmap || definition.splatmaps != m_Working.splatmaps);
 }
 
 bool VansTerrainAuthoringSession::PublishWorkingSnapshot(std::string& error)
@@ -344,7 +435,9 @@ bool VansTerrainAuthoringSession::PublishWorkingSnapshot(std::string& error)
 
 bool VansTerrainAuthoringSession::ApplyPatch(const PixelPatch& patch, bool useAfter)
 {
-	if (!patch.rect.valid)
+	if (!patch.rect.valid || patch.heightmap != m_Working.heightmap ||
+		patch.splatmaps != m_Working.splatmaps || patch.width != m_Working.width ||
+		patch.heightInPixels != m_Working.height)
 		return false;
 	if (patch.height)
 		WriteRect(m_Working.heights, m_Working.width, patch.rect, 1,
@@ -353,13 +446,7 @@ bool VansTerrainAuthoringSession::ApplyPatch(const PixelPatch& patch, bool useAf
 		for (std::size_t index = 0; index < 2; ++index)
 			WriteRect(m_Working.splatPixels[index], m_Working.width, patch.rect, 4,
 				useAfter ? patch.splatAfter[index] : patch.splatBefore[index]);
-	VansTerrainPixelChange change;
-	change.rect = patch.rect;
-	change.height = patch.height;
-	change.splat0 = !patch.height;
-	change.splat1 = !patch.height;
-	m_PendingPixelChange = change;
-	RefreshPixelDirty();
+	MarkPixelChange(patch.rect, patch.height);
 	std::string ignored;
 	return PublishWorkingSnapshot(ignored);
 }
@@ -406,6 +493,16 @@ bool VansTerrainAuthoringSession::StageSave(
 	files.clear();
 	if (!m_PixelDirty)
 		return true;
+	if (m_StrokeActive)
+	{
+		error = "Finish or cancel the active terrain brush stroke before saving";
+		return false;
+	}
+	if (HasPendingImageRebind())
+	{
+		error = "Undo the terrain image reference changes before saving unsaved brush edits";
+		return false;
+	}
 	if (!ValidatePixelSourcesUnchanged("Terrain image changed on disk", error)) return false;
 
 	std::array<std::string, 3> encoded;
@@ -422,15 +519,7 @@ bool VansTerrainAuthoringSession::StageSave(
 	{
 		VansStagedFile stage;
 		if (!VansFileStorage::StageWriteBytes(m_PixelPaths[index], encoded[index], stage, error))
-		{
-			for (const VansStagedFile& created : files)
-			{
-				std::error_code ignored;
-				std::filesystem::remove(created.temporaryPath, ignored);
-			}
-			files.clear();
 			return false;
-		}
 		files.push_back(std::move(stage));
 	}
 	return true;

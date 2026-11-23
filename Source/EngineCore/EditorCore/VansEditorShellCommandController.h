@@ -4,6 +4,7 @@
 #include "VansEditorShellMenu.h"
 
 #include <functional>
+#include <imgui.h>
 
 namespace VansGraphics
 {
@@ -37,9 +38,17 @@ namespace VansGraphics
 		std::function<void()> openSelectedAnimationGraph;
 	};
 
+	struct VansEditorAuthoringShortcuts final
+	{
+		bool save = false;
+		bool undo = false;
+		bool redo = false;
+	};
+
 	class VansEditorShellCommandController final
 	{
 	public:
+		static VansEditorAuthoringShortcuts PollAuthoringShortcuts(ImGuiInputFlags route);
 		static VansEditorShellShortcutResolution ResolveShortcut(
 			const VansEditorShellShortcutState& state);
 		static bool Execute(

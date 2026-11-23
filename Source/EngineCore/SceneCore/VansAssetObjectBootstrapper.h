@@ -28,7 +28,8 @@ namespace Vans
 			const std::vector<VansAssetRecord>& records,
 			VansAssetObjectRepository& repository,
 			const std::vector<VansAssetRecord>& resourceRecords = {},
-			VansNavigationSettings navigationSettings = {});
+			VansNavigationSettings navigationSettings = {},
+			const VansAssetObjectRepository* resourceObjects = nullptr);
 		static bool PublishSerialized(
 			const VansAssetRecord& record,
 			const VansSerializedValue& sourceRoot,

@@ -42,6 +42,7 @@ public:
 	void CancelStroke();
 	bool ApplyDefinition(const VansTerrainAssetSettings& settings, std::string& error);
 	bool SyncDefinitionFromDocument(std::string& error);
+	bool HasPendingImageRebind() const;
 	bool PublishWorkingSnapshot(std::string& error);
 	std::optional<VansTerrainPixelChange> TakePendingPixelChange();
 	bool Raycast(
@@ -60,6 +61,10 @@ private:
 	struct PixelPatch
 	{
 		VansTerrainDirtyRect rect;
+		VansAssetGuid heightmap;
+		std::array<VansAssetGuid, 2> splatmaps;
+		std::uint32_t width = 0;
+		std::uint32_t heightInPixels = 0;
 		bool height = false;
 		std::vector<std::uint16_t> heightBefore;
 		std::vector<std::uint16_t> heightAfter;
@@ -68,6 +73,8 @@ private:
 	};
 
 	bool ApplyPatch(const PixelPatch& patch, bool useAfter);
+	void ClearStroke();
+	void MarkPixelChange(const VansTerrainDirtyRect& rect, bool height);
 	void RefreshPixelDirty();
 	VansTerrainAsset m_Working;
 	std::vector<std::uint16_t> m_SavedHeights;

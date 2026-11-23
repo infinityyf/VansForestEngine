@@ -84,14 +84,22 @@ vec2 LTC_Coords(float NoV, float roughness)
 // Sample the inverse LTC matrix coefficients (m11, m13, m22, m31).
 vec4 LTC_SampleMatrix(float NoV, float roughness)
 {
+#ifdef VANS_GLASS_FIXED_LIGHTING_MIP
+    return textureLod(LTC1, LTC_Coords(NoV, roughness), 0.0);
+#else
     return texture(LTC1, LTC_Coords(NoV, roughness));
+#endif
 }
 
 // Sample the LTC amplitude / Fresnel / sphere-clip terms.
 //   .r = amplitude, .g = GGX Fresnel, .b = sphere-clip threshold
 vec4 LTC_SampleAmp(float NoV, float roughness)
 {
+#ifdef VANS_GLASS_FIXED_LIGHTING_MIP
+    return textureLod(LTC2, LTC_Coords(NoV, roughness), 0.0);
+#else
     return texture(LTC2, LTC_Coords(NoV, roughness));
+#endif
 }
 
 struct BRDFData

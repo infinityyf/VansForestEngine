@@ -53,17 +53,21 @@ struct VansGIReceiverVisibility
         return result;
     }
 
+    uint32_t WriteIndex() const { return m_WriteIndex; }
+
     void ResolveRecordedFrame(bool submitted)
     {
         if (submitted)
         {
             m_SubmittedGeometry = m_RecordedGeometry;
             ++frame;
+            m_WriteIndex ^= 1u;
         }
         else frame = 0; // 部分提交可能已经改写历史，下一帧必须重新建立。
     }
 
 private:
+    uint32_t m_WriteIndex = 0u;
     struct GeometryState { uint64_t scene = 0, worldGeneration = 0, worldSequence = 0; };
     GeometryState m_SubmittedGeometry, m_RecordedGeometry;
 };

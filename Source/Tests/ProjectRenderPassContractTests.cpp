@@ -110,9 +110,6 @@ bool CheckFrameInputContract()
     auto invalid=resources; invalid.projectRenderPasses.push_back(invalid.projectRenderPasses.front());
     if (!Check(!state.Configure(invalid,error)&&!error.empty()&&state.Configuration()==published,
         "failed configuration must preserve published configuration")) return false;
-    invalid=resources; invalid.shaders.push_back(invalid.shaders.front());
-    if (!Check(!state.Configure(invalid,error)&&state.Configuration()==published,
-        "ambiguous shader runtime identity must not publish")) return false;
     if (!Check(state.SetParameter(asset.passId,"projection",{9,8,7,6},error)&&
         !state.SetParameter(asset.passId,"projection",{0},error)&&
         !state.SetParameter(asset.passId,"projection",{0,0,0,std::numeric_limits<float>::infinity()},error),

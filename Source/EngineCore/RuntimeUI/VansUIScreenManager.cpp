@@ -31,6 +31,19 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::CreateScreenFromConfig(
     const std::string& configAssetGuid,
     std::shared_ptr<VansUIViewModel> vm)
 {
+    return CreateScreenFromConfig(configAssetGuid, std::move(vm), VansUIDocumentUsage::Scene);
+}
+
+std::shared_ptr<VansUIScreen> VansUIScreenManager::LoadScreenPreview(const std::string& configAssetGuid)
+{
+    return CreateScreenFromConfig(configAssetGuid, nullptr, VansUIDocumentUsage::Offscreen);
+}
+
+std::shared_ptr<VansUIScreen> VansUIScreenManager::CreateScreenFromConfig(
+    const std::string& configAssetGuid,
+    std::shared_ptr<VansUIViewModel> vm,
+    VansUIDocumentUsage usage)
+{
     std::shared_ptr<const VansUIAssetDocument> document;
     std::string error;
     if (!VansUIAssetResolver::ResolveDocument(
@@ -73,7 +86,7 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::CreateScreenFromConfig(
         }
     }
 
-    auto uiDocument = m_UISystem.LoadDocument(config.xamlAssetGuid);
+    auto uiDocument = m_UISystem.LoadDocument(config.xamlAssetGuid, usage);
     if (!uiDocument)
     {
         VANS_LOG_ERROR("[RuntimeUI] Failed to resolve UI screen XAML '" << config.xamlAssetGuid
@@ -84,12 +97,15 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::CreateScreenFromConfig(
     uiDocument->Show();
 
     auto screen = std::make_shared<VansUIScreen>(
-        AllocateUIHandle(),
+        usage == VansUIDocumentUsage::Scene ? AllocateUIHandle() : kInvalidUIHandle,
         std::move(config),
         std::move(uiDocument),
         std::move(vm));
-    BindConfiguredEvents(screen);
-    RegisterScreen(screen);
+    if (usage == VansUIDocumentUsage::Scene)
+    {
+        BindConfiguredEvents(screen);
+        RegisterScreen(screen);
+    }
     return screen;
 }
 

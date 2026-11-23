@@ -86,7 +86,8 @@ private:
         {
             source.RestoreEditedSerializedRoot(forward ? m_SourceAfter : m_SourceBefore,
                 forward ? m_SourceAfterState : m_SourceBeforeState);
-            if (!VansAssetDocumentRegistry::Get().PublishWorkingCopy(source)) throw std::runtime_error("Prefab publication failed");
+            if (const auto error = VansAssetDocumentRegistry::Get().PublishWorkingCopy(source); !error.empty())
+                throw std::runtime_error(error);
             document.RestoreAuthoringRoot(forward ? m_SceneAfter : m_SceneBefore,
                 forward ? m_SceneAfterState : m_SceneBeforeState);
             if (m_Refresh && !m_Refresh()) throw std::runtime_error("Prefab preview failed");
@@ -1203,7 +1204,8 @@ SceneEditResult VansSceneEditService::Set(const DocumentPropertyPath& path, Vans
 SceneEditResult VansSceneEditService::SetAndAssignObjectReference(
     const DocumentPropertyPath& path,
     VansSerializedValue value,
-    const ObjectReferenceAssignment& assignment)
+    const ObjectReferenceAssignment& assignment,
+    VansSceneEditPreparer prepare)
 {
     if (path.space != DocumentPropertySpace::Scene ||
         assignment.targetPath.space != DocumentPropertySpace::Scene)
@@ -1240,8 +1242,7 @@ SceneEditResult VansSceneEditService::SetAndAssignObjectReference(
         return { false, pathError };
     }
 
-    return Execute(std::make_unique<VansSetScenePropertyCommand>(
-        ToDocumentPropertyPointer(path), std::move(value)));
+    return Set(path, std::move(value), std::move(prepare));
 }
 
 SceneEditResult VansSceneEditService::AssignObjectReference(const ObjectReferenceAssignment& assignment)

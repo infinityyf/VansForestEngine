@@ -49,6 +49,9 @@ struct VansPcgConfigurationFieldDescriptor
 	std::uint32_t editorOrder = 0;
 	VansPcgConfigurationFieldPersistence persistence = VansPcgConfigurationFieldPersistence::Always;
 	VansPcgConfigurationFieldVisibility visibility = VansPcgConfigurationFieldVisibility::Always;
+	// Display-only text travels with the existing field metadata. label remains the stable editor ID.
+	const char* caption = "";
+	const char* treeCaption = "";
 };
 
 template <typename Owner>

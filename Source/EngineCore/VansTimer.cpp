@@ -3,9 +3,7 @@
 
 std::chrono::time_point<VansGraphics::VansTimer::Clock> VansGraphics::VansTimer::m_LastFrameTime = VansGraphics::VansTimer::Clock::now();
 
-// 编辑器专用时间戳，始终推进（不受 m_IsPaused 影响）
-std::chrono::time_point<VansGraphics::VansTimer::Clock> VansGraphics::VansTimer::m_EditorLastFrameTime = VansGraphics::VansTimer::Clock::now();
-double VansGraphics::VansTimer::m_EditorDeltaTime = 0.0;
+double VansGraphics::VansTimer::m_RealDeltaTime = 0.0;
 
 double VansGraphics::VansTimer::m_FrameTime = 0.0;
 
@@ -22,40 +20,33 @@ void VansGraphics::VansTimer::Update()
 {
     const auto currentTime = Clock::now();
 
-    // 编辑器 delta 始终推进，不受暂停状态影响（用于编辑器相机等工具逻辑）
-    {
-        const std::chrono::duration<double> editorDelta = currentTime - m_EditorLastFrameTime;
-        m_EditorDeltaTime    = editorDelta.count();
-        m_EditorLastFrameTime = currentTime;
-    }
+    const std::chrono::duration<double> realDelta = currentTime - m_LastFrameTime;
+    m_RealDeltaTime = realDelta.count();
+    m_LastFrameTime = currentTime;
 
     // 时间被冻结时（编辑/暂停状态），delta 归零并刷新基准时间点
     // 刷新基准点是为了防止恢复后出现一个巨大的跳帧 delta
     if (m_IsPaused)
     {
         m_LastFrameDelta = 0.0;
-        m_LastFrameTime  = currentTime;
         return;
     }
 
     if (!m_IsInitialized)
     {
-        m_LastFrameTime = currentTime;
         m_LastFrameDelta = 0.0;
         m_FrameTime = 0.0;
         m_IsInitialized = true;
         return;
     }
 
-    const std::chrono::duration<double> deltaTime = currentTime - m_LastFrameTime;
-    m_LastFrameDelta = deltaTime.count();
+    m_LastFrameDelta = m_RealDeltaTime;
     m_FrameTime += m_LastFrameDelta;
-    m_LastFrameTime = currentTime;
 }
 
 void VansGraphics::VansTimer::Reset()
 {
-    m_LastFrameTime = Clock::now();
+    // Reset game time while keeping the wall-clock interval continuous.
     m_FrameTime = 0.0;
     m_LastFrameDelta = 0.0;
     m_IsInitialized = false;
@@ -68,17 +59,7 @@ double VansGraphics::VansTimer::GetDeltaTime()
 
 double VansGraphics::VansTimer::GetRealDeltaTime()
 {
-    return m_EditorDeltaTime;
-}
-
-double VansGraphics::VansTimer::GetLastFrameDelta()
-{
-    return m_LastFrameDelta;
-}
-
-double VansGraphics::VansTimer::GetEditorDeltaTime()
-{
-    return m_EditorDeltaTime;
+    return m_RealDeltaTime;
 }
 
 double VansGraphics::VansTimer::GetFrameTime()

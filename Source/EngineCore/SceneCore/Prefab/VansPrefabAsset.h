@@ -3,6 +3,7 @@
 #include "../../AssetCore/Serialization/VansSerializedValue.h"
 #include "../../AssetCore/VansAssetGuid.h"
 #include "../VansSceneObjectGraph.h"
+#include "../VansSceneDiagnostics.h"
 
 #include <functional>
 #include <memory>
@@ -24,6 +25,7 @@ using VansPrefabLookup = std::function<std::shared_ptr<const VansPrefabAsset>(co
 struct VansPrefabSceneIndex
 {
     std::unordered_map<std::string, std::size_t> instanceByEntity;
+    std::unordered_map<std::string, std::shared_ptr<const VansPrefabAsset>> assets;
 };
 
 struct VansPrefabExtraction
@@ -47,7 +49,8 @@ class VansPrefabResolver
 public:
     static VansPrefabLookup FromRepository(const VansAssetObjectRepository& repository);
     static bool ResolveScene(const VansSerializedValue& authoring, const VansPrefabLookup& lookup,
-        VansSerializedValue& resolved, std::string& error, VansPrefabSceneIndex* index = nullptr);
+        VansSerializedValue& resolved, std::string& error, VansPrefabSceneIndex* index = nullptr,
+        SceneDiagnostics* documentDiagnostics = nullptr);
     static bool CaptureScene(const VansSerializedValue& resolved, const VansPrefabLookup& lookup,
         VansSerializedValue& authoring, std::string& error);
     static bool CaptureInstance(const VansPrefabAsset& asset, const VansSerializedValue& instance,

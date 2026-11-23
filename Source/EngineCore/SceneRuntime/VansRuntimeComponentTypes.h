@@ -28,8 +28,6 @@ class VansCamera;
 class VansLightManager;
 class VansParticleRuntime;
 class VansRenderNode;
-class VansVideoManager;
-class VansVideoTexture;
 }
 
 namespace VansEngine
@@ -193,9 +191,6 @@ struct VansRuntimeScriptComponent
 struct VansRuntimeVideoComponent
 {
 	std::string assetGuid;
-	VansGraphics::VansVideoTexture* videoTexture = nullptr;
-	VansGraphics::VansVideoManager* videoManager = nullptr;
-	int bindlessFirstSlot = -1;
 };
 
 struct VansRuntimeParticleComponent

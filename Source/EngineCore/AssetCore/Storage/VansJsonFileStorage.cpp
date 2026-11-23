@@ -12,16 +12,17 @@ namespace Vans
 namespace
 {
 template<typename JsonT>
-bool ReadJsonFile(const std::filesystem::path& path, JsonT& root, std::string& error)
+bool ReadJsonFile(const std::filesystem::path& path, JsonT& root, std::string& error,
+    VansFileReadSnapshot* snapshot, const VansReadFileLease* file = nullptr)
 {
     root = JsonT();
     error.clear();
 
     std::string bytes;
-    if (!VansFileStorage::ReadAllBytes(path, bytes, error))
-        return false;
-
-    return VansJsonDocumentCodec::Parse(bytes, root, error);
+    const bool read = file
+        ? VansFileStorage::ReadAllBytes(*file, path, bytes, error, UINT64_MAX, snapshot)
+        : VansFileStorage::ReadAllBytes(path, bytes, error, UINT64_MAX, snapshot);
+    return read && VansJsonDocumentCodec::Parse(bytes, root, error);
 }
 
 template<typename JsonT>
@@ -51,14 +52,28 @@ bool StageWriteJsonFile(
 }
 }
 
-bool VansJsonFileStorage::Read(const std::filesystem::path& path, OrderedJson& root, std::string& error)
+bool VansJsonFileStorage::Read(const std::filesystem::path& path, OrderedJson& root, std::string& error,
+    VansFileReadSnapshot* snapshot)
 {
-    return ReadJsonFile(path, root, error);
+    return ReadJsonFile(path, root, error, snapshot);
 }
 
-bool VansJsonFileStorage::Read(const std::filesystem::path& path, BasicJson& root, std::string& error)
+bool VansJsonFileStorage::Read(const std::filesystem::path& path, BasicJson& root, std::string& error,
+    VansFileReadSnapshot* snapshot)
 {
-    return ReadJsonFile(path, root, error);
+    return ReadJsonFile(path, root, error, snapshot);
+}
+
+bool VansJsonFileStorage::Read(const VansReadFileLease& file, const std::filesystem::path& path,
+    OrderedJson& root, std::string& error, VansFileReadSnapshot* snapshot)
+{
+    return ReadJsonFile(path, root, error, snapshot, &file);
+}
+
+bool VansJsonFileStorage::Read(const VansReadFileLease& file, const std::filesystem::path& path,
+    BasicJson& root, std::string& error, VansFileReadSnapshot* snapshot)
+{
+    return ReadJsonFile(path, root, error, snapshot, &file);
 }
 
 bool VansJsonFileStorage::StageWrite(

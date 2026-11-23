@@ -1053,13 +1053,20 @@ std::optional<VansSceneGISettingsConfig> DecodeGISettings(const VansSerializedVa
 		config.ambientSkyCache.gridSpacing = ReadOptionalFloatField(*ambientSkyCache, "gridSpacing");
 		config.ambientSkyCache.cellUpdatesPerFrame = static_cast<uint32_t>(cellUpdates->intValue);
 	}
-	if (const VansSerializedValue* regions = ReadArrayField(*gi, "regions"))
+	if (const VansSerializedValue* regions = FindObjectField(*gi, "regions"))
 	{
+		if (regions->kind != VansSerializedValue::Kind::Array)
+		{
+			error = "GI regions must be an array";
+			return std::nullopt;
+		}
+		auto& decodedRegions = config.regions.emplace();
+		decodedRegions.reserve(regions->arrayItems.size());
 		for (const VansSerializedValue& regionNode : regions->arrayItems)
 		{
 			if (std::optional<VansSceneGIRegionSettingsConfig> region = DecodeGIRegionSettings(regionNode, error))
 			{
-				config.regions.push_back(*region);
+				decodedRegions.push_back(std::move(*region));
 			}
 			else
 			{

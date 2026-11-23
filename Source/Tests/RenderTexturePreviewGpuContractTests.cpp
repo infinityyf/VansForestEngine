@@ -1,5 +1,6 @@
 #define VK_NO_PROTOTYPES
 #include "RenderTexturePreviewGpuContractTests.h"
+#include "../EditorBackend/VansGUIBackEnd.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VansRenderSystem.h"
@@ -14,6 +15,7 @@
 #include "imgui.h"
 #include "backends/imgui_impl_vulkan.h"
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -46,18 +48,18 @@ struct EmptyFrameSource final:IVansRenderFrameSource
 struct GuiPort final:VansGUIBackEnd
 {
     std::unordered_map<void*,std::shared_ptr<IVansRenderFrameTextureBinding>> bindings;
-    std::unordered_map<void*,void*> resources;
-    void InitBackEnd(VansGraphicsDevice&,GLFWwindow*)override{}
+    std::unordered_map<void*,VansGUITextureInput> resources;
+    void InitBackEnd(VansGraphicsDevice&,GLFWwindow*,IVansRenderThreadTransactionExecutor&)override{}
+    void DestroyPlatformWindows()override{}
+    void SetInputViewport(std::uint32_t,VansGUIViewportInputMode)override{}
     std::unique_ptr<IVansRenderThreadTransaction> CreateRenderThreadInitialization()override{return {};}
     std::unique_ptr<IVansRenderThreadTransaction> CreateRenderThreadShutdown()override{return {};}
     void BeginFrame()override{}
     std::unique_ptr<IVansRenderFrameOverlay> CaptureDrawData(ImDrawData*)override{return {};}
-    void RegisterTextureResource(void* texture,void* image,int)override{resources[texture]=image;}
+    void RegisterTextureResource(void* texture,const VansGUITextureInput& input)override{resources[texture]=input;}
     void UnregisterTextureResource(void* texture)override{resources.erase(texture);}
     bool RegisterFrameTextureBinding(void* token,std::shared_ptr<IVansRenderFrameTextureBinding> value)override{bindings[token]=std::move(value);return true;}
     void UnregisterFrameTextureBinding(void* token)override{bindings.erase(token);}
-    bool RegisterFrameTextureVariant(void*,void*)override{return true;}
-    void UnregisterFrameTextureVariant(void*)override{}
     void ShutdownBackEnd()override{}
 };
 void Barrier(VansVKDevice& device,VansVKImage& image,VkImageLayout from,VkImageLayout to,VkAccessFlags src,VkAccessFlags dst)
@@ -145,42 +147,122 @@ struct Fixture
         return {bytes[offset],bytes[offset+1],bytes[offset+2],bytes[offset+3]};
     }
 };
+// 无 FrameBinding/设备帧租约参与：单独证明 Editor 输入保活覆盖原生 owner 退役。
+void VerifyInputLease(Fixture& fixture, GuiPort& gui, const std::shared_ptr<VansEditorPreviewRegistry>& registry)
+{
+    auto& device = fixture.device;
+    auto logic = device.GetLogicDevice();
+    VansVKImage source;
+    VansEditorPreviewRegistry::RegistrationId registration = 0;
+    struct Cleanup
+    {
+        VansVKDevice& device; VansVKImage& source;
+        std::shared_ptr<VansEditorPreviewRegistry> registry;
+        VansEditorPreviewRegistry::RegistrationId& registration;
+        ~Cleanup()
+        {
+            device.WaitForIdle();
+            registry->ReleaseTextureNow(registration);
+            if (source.HasResources()) source.DestroyVulkanImage(device.GetLogicDevice());
+        }
+    } cleanup{ device, source, registry, registration };
+    Check(source.CreateVulkanImage(logic, {32,16,1}, VK_FORMAT_R8G8B8A8_UNORM, 1, 1,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_SAMPLE_COUNT_1_BIT, false, false, true), "Input lease source allocation");
+    fixture.Begin();
+    Barrier(device, source, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+    VkClearColorValue color{}; color.float32[0]=color.float32[1]=color.float32[2]=.25f; color.float32[3]=1.f;
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+    vkCmdClearColorImage(device.GetCommandBuffer().GetVKCommandBuffer(), source.GetImage(),
+        VK_IMAGE_LAYOUT_GENERAL, &color, 1, &range);
+    Barrier(device, source, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    source.SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL); fixture.Submit();
+    void* texture = nullptr;
+    Check(registry->RegisterTexture("invalid-mip", source, source.GetSampler(), source.GetImageView(),
+        VK_IMAGE_LAYOUT_GENERAL, texture, 1) == 0 && !texture && gui.resources.empty(), "Invalid input mip admitted");
+    registration = registry->RegisterTexture("input-lease", source, source.GetSampler(), source.GetImageView(),
+        VK_IMAGE_LAYOUT_GENERAL, texture);
+    Check(registration && texture, "Input registration failed");
+    const auto& input = gui.resources.at(texture);
+    Check(input.image == source.GetImage() && input.imageView == source.GetImageView() &&
+        input.sampler == source.GetSampler() && input.width == 32 && input.height == 16 &&
+        input.layout == VK_IMAGE_LAYOUT_GENERAL && input.allocationRevision == source.GetAllocationRevision() &&
+        input.nativeLifetime, "Input identity, extent or native lease missing");
+    std::weak_ptr<const void> nativeAllocation = input.nativeLifetime;
+    source.DestroyVulkanImage(logic);
+    Check(!source.HasResources() && !nativeAllocation.expired(), "Editor input did not retain retired allocation");
+    fixture.Begin(); const auto pixels = fixture.DrawAndRead(texture);
+    for (int i=0;i<3;++i) Check(std::abs(pixels[i]-64)<=2, "Retired input produced incorrect pixels");
+    Check(pixels[3]==255, "Retired input alpha changed");
+    registry->ReleaseTextureNow(registration);
+    Check(gui.resources.empty() && nativeAllocation.expired(), "Completed Editor input retained native allocation");
+    std::cout << "EDITOR_TEXTURE_INPUT_LEASE_PASS metadata=exact owner_retired=1 pixels=preserved final_release=1\n";
+}
+
 void Verify(Fixture& fixture,GuiPort& gui,VansRenderTexturePreviewSession& session,const std::shared_ptr<VansEditorPreviewRegistry>& registry,
     VkFormat format,VkSampleCountFlagBits samples,bool sampled,RenderTexturePreviewViewSpec view,VkClearColorValue clear,int expected,std::uint64_t ownerGeneration)
 {
     auto& device=fixture.device;auto logic=device.GetLogicDevice();
-    const bool depth=format==VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const bool readOnlyDepth = format == VK_FORMAT_D32_SFLOAT;
+    const bool depth = readOnlyDepth || format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const auto sourceLayout = readOnlyDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     VansVKImage source, replacementSource;
     struct Cleanup{VansVKDevice& device;VansVKImage& source;VansVKImage& replacement;~Cleanup(){device.UnregisterRuntimeRenderTextureSource("external:contract");device.DrainDeferredDeletesAfterDeviceIdle();source.DestroyVulkanImage(device.GetLogicDevice());replacement.DestroyVulkanImage(device.GetLogicDevice());}} cleanup{device,source,replacementSource};
-    const auto layers=samples==VK_SAMPLE_COUNT_1_BIT&&!depth?2u:1u;
-    const auto mips=layers==2?2u:1u;
+    const auto layers = samples == VK_SAMPLE_COUNT_1_BIT && (!depth || readOnlyDepth) ? 2u : 1u;
+    const auto mips = layers == 2 && !depth ? 2u : 1u;
     Check(source.CreateVulkanImage(logic,{32,32,1},format,mips,layers,VK_IMAGE_TYPE_2D,
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|(depth?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)|(sampled?VK_IMAGE_USAGE_SAMPLED_BIT:0),samples),"source allocation");
     fixture.Begin();Barrier(device,source,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,0,VK_ACCESS_TRANSFER_WRITE_BIT);
     VkImageSubresourceRange range{source.GetImageAspect(),0,mips,0,layers};const auto cb=device.GetCommandBuffer().GetVKCommandBuffer();
-    if(depth){VkClearDepthStencilValue value{.25f,7};vkCmdClearDepthStencilImage(cb,source.GetImage(),VK_IMAGE_LAYOUT_GENERAL,&value,1,&range);}
+    if (depth)
+    {
+        for (std::uint32_t layer = 0; layer < layers; ++layer)
+        {
+            const VkClearDepthStencilValue value{layer == view.layer ? .25f : .75f, 7};
+            const VkImageSubresourceRange layerRange{source.GetImageAspect(), 0, 1, layer, 1};
+            vkCmdClearDepthStencilImage(cb, source.GetImage(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &layerRange);
+        }
+    }
     else for(std::uint32_t layer=0;layer<layers;++layer)for(std::uint32_t mip=0;mip<mips;++mip)
     {
         const VkClearColorValue empty{};range={VK_IMAGE_ASPECT_COLOR_BIT,mip,1,layer,1};
         const auto& selected=layer==view.layer&&mip==view.mipLevel?clear:empty;
         vkCmdClearColorImage(cb,source.GetImage(),VK_IMAGE_LAYOUT_GENERAL,&selected,1,&range);
     }
-    Barrier(device,source,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_MEMORY_READ_BIT);source.SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);fixture.Submit();
+    Barrier(device, source, VK_IMAGE_LAYOUT_GENERAL, sourceLayout, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT);
+    source.SetTrackedImageLayout(sourceLayout);
+    fixture.Submit();
     VansRuntimeRenderTextureCatalog::Source publish;publish.key="external:contract";publish.name="Native preview fixture";publish.category="Contract";publish.owner="Fixture";
     publish.ownerGeneration=ownerGeneration;publish.images={&source};std::string error;
     Check(device.RegisterRuntimeRenderTextureSource(publish,error),error);Check(!device.RegisterRuntimeRenderTextureSource(publish,error),"duplicate registration accepted");
     device.RefreshRuntimeRenderTextureCatalog();
-    VANS_INIT_MAIN_THREAD();const auto sources=session.Sources({"Contract",{}});Check(sources.size()==1&&sources[0].previewable,"source not discovered");
+    VANS_INIT_MAIN_THREAD();const auto sources=session.Sources({"Contract"});Check(sources.size()==1&&sources[0].previewable,"source not discovered");
     const auto registration=session.Register(publish.key,view);Check(registration.accepted,registration.error);
     const auto shared=session.Register(publish.key,view);Check(shared.accepted,shared.error);
     const auto previews=session.Previews();Check(previews.size()==2&&previews[0].texture&&previews[1].texture,"preview binding missing");
     auto captured=gui.bindings.at(previews[0].texture);
     fixture.Begin();auto* texture=captured->Resolve(device);Check(texture!=nullptr,"preview resolve failed: "+session.Previews()[0].status);
     Check(gui.bindings.at(previews[1].texture)->Resolve(device)==texture,"identical subscriptions did not share a GPU view");
+    const auto& input = gui.resources.at(texture);
+    Check(input.width == std::max(1u,32u>>view.mipLevel) && input.height == input.width && input.nativeLifetime,
+        "Mip preview input dimensions or native lease missing");
     const auto pixels=fixture.DrawAndRead(texture);
     for(int i=0;i<3;++i)Check(std::abs(pixels[i]-expected)<=2,"conversion/ImGui pixel differs: channel="+std::to_string(i)+" actual="+std::to_string(pixels[i])+" expected="+std::to_string(expected));
     Check(pixels[3]==255,"opaque display alpha differs");
-    Check(source.GetImageLayout()==VK_IMAGE_LAYOUT_GENERAL,"preview changed source layout");
+    Check(source.GetImageLayout() == sourceLayout, "preview changed source layout");
+    if (format == VK_FORMAT_R8G8B8A8_UNORM && view.channel == RenderTexturePreviewChannel::RGBA)
+    {
+        fixture.Begin();
+        Barrier(device, source, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        source.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        auto* rebound = captured->Resolve(device);
+        Check(rebound && rebound != texture, "Same-image layout change reused a stale descriptor");
+        Check(fixture.DrawAndRead(rebound) == pixels, "Layout rebind changed displayed pixels");
+        Check(source.GetImageLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            "Direct preview changed the new source layout");
+    }
     // 保持订阅，换成内容不同的真实 Image；代际标签和显示像素必须一起切换。
     Check(replacementSource.CreateVulkanImage(logic,{32,32,1},format,mips,layers,VK_IMAGE_TYPE_2D,
         source.GetImageCreateInfo().usage,samples),"replacement source allocation");
@@ -198,8 +280,9 @@ void Verify(Fixture& fixture,GuiPort& gui,VansRenderTexturePreviewSession& sessi
         }
         vkCmdClearColorImage(replacementCommand,replacementSource.GetImage(),VK_IMAGE_LAYOUT_GENERAL,&changed,1,&range);
     }
-    Barrier(device,replacementSource,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_MEMORY_READ_BIT);
-    replacementSource.SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);fixture.Submit();
+    Barrier(device, replacementSource, VK_IMAGE_LAYOUT_GENERAL, sourceLayout, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT);
+    replacementSource.SetTrackedImageLayout(sourceLayout);
+    fixture.Submit();
     device.UnregisterRuntimeRenderTextureSource(publish.key);publish.ownerGeneration+=1000;publish.images={&replacementSource};
     Check(device.RegisterRuntimeRenderTextureSource(publish,error),error);device.RefreshRuntimeRenderTextureCatalog();
     VANS_INIT_MAIN_THREAD();const auto reloaded=session.Previews();Check(reloaded.size()==2&&reloaded[0].generation!=previews[0].generation,"owner generation did not reach pinned previews");
@@ -237,7 +320,18 @@ bool RunRenderTexturePreviewGpuContractTests()
         struct Messenger{VkInstance instance;VkDebugUtilsMessengerEXT messenger;PFN_vkDestroyDebugUtilsMessengerEXT destroy;~Messenger(){destroy(instance,messenger,nullptr);}} messageCleanup{device->GetInstance(),messenger,destroy};
         Fixture fixture(*device);EmptyFrameSource source;VansRenderSystem system(*device,source);
         auto registry=std::make_shared<VansEditorPreviewRegistry>();registry->BindRenderSystem(&system);
-        VansRenderTexturePreviewSession session(*device,system,registry,std::filesystem::current_path()/"EngineAssets/Editor/Shaders/RenderTexturePreview",std::filesystem::current_path()/"Library/Artifacts/Shaders");
+        VerifyInputLease(fixture, gui, registry);
+        namespace fs = std::filesystem;
+        const auto shaderArtifacts = fs::temp_directory_path() / ("ForestRenderTexturePreview_" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        Check(fs::create_directory(shaderArtifacts), "Could not create preview shader scratch directory");
+        struct ShaderArtifactsCleanup
+        {
+            fs::path directory;
+            ~ShaderArtifactsCleanup() { std::error_code error; fs::remove_all(directory, error); }
+        } shaderCleanup{ shaderArtifacts };
+        VansRenderTexturePreviewSession session(*device, system, registry,
+            fs::current_path()/"EngineAssets/Editor/Shaders/RenderTexturePreview", shaderArtifacts);
         RenderTexturePreviewViewSpec view;view.layer=view.mipLevel=1;view.channel=RenderTexturePreviewChannel::R;
         VkClearColorValue clear{};for(auto& value:clear.float32)value=.25f;
         Verify(fixture,gui,session,registry,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,true,view,clear,64,1);
@@ -258,6 +352,9 @@ bool RunRenderTexturePreviewGpuContractTests()
         Verify(fixture,gui,session,registry,VK_FORMAT_R8G8B8A8_UNORM,VK_SAMPLE_COUNT_1_BIT,true,view,clear,64,7);
         view.channel=RenderTexturePreviewChannel::R;view.exposure=1;view.gamma=2;
         Verify(fixture,gui,session,registry,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,true,view,clear,180,8);
+        view = {};
+        view.layer = 1;
+        Verify(fixture, gui, session, registry, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, true, view, clear, 64, 11);
         Check(validationErrors==0,"Vulkan validation errors="+std::to_string(validationErrors));
         std::cout<<"[RTPreviewGPU] CHECKS PASS validationErrors=0\n";return true;
     }

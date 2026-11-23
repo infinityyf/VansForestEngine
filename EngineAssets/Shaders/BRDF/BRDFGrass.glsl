@@ -48,9 +48,9 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
     AddGrassLight(b,normalize(uDirectionLight.direction.xyz),
         uDirectionLight.color.rgb*uDirectionLight.intensity*SampleSurfaceLightCookie(0,b.positionWS),sunVisibility,transmission,energy,result);
     TileLightHeader tile=GetFragTileLightHeader();
-    for(uint k=0u;k<tile.pointCount;++k)
+    for (TileLightIterator k = GetTilePointLights(tile); AdvanceTileLight(k);)
     {
-        uint i=tileLightIndices[tile.pointOffset+k];
+        uint i = k.lightIndex;
         PointLightData light=GetPointLight(int(i));
         vec3 delta=light.position.xyz-b.positionWS;
         float distance=length(delta);
@@ -65,9 +65,9 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
         if(light.iesProfileIndex>=0.0) falloff*=SampleIESProfile(int(light.iesProfileIndex),L,vec3(0,-1,0));
         AddGrassLight(b,L,light.color.rgb*light.intensity*falloff*SampleSurfaceLightCookie(1+int(i),b.positionWS),shadow,transmission,energy,result);
     }
-    for(uint k=0u;k<tile.spotCount;++k)
+    for (TileLightIterator k = GetTileSpotLights(tile); AdvanceTileLight(k);)
     {
-        uint i=tileLightIndices[tile.spotOffset+k];
+        uint i = k.lightIndex;
         SpotLightData light=GetSpotLight(int(i));
         vec3 delta=light.position.xyz-b.positionWS;
         float distance=length(delta);
@@ -83,10 +83,11 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
         if(light.iesProfileIndex>=0.0) falloff*=SampleIESProfile(int(light.iesProfileIndex),L,light.direction.xyz)*light.iesIntensityScale;
         AddGrassLight(b,L,light.color.rgb*light.intensity*falloff*SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET +int(i),b.positionWS),shadow,transmission,energy,result);
     }
-    for(uint k=0u;k<tile.rectCount;++k)
+    for (TileLightIterator k = GetTileRectLights(tile); AdvanceTileLight(k);)
     {
-        uint i=tileLightIndices[tile.rectOffset+k];
+        uint i = k.lightIndex;
         RectLightData light=GetRectLight(int(i));
+        if (!RectLightAffectsPosition(light, b.positionWS)) continue;
         light.color_twoSided.rgb*=SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET +int(i),b.positionWS);
         vec3 d,s,back,unused;
         EvaluateRectLightLTC(light,b.normal,b.viewDirection,b.positionWS,b.roughness,

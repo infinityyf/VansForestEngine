@@ -16,6 +16,8 @@
 #include "../EngineCore/AssetCore/VansAssetObjectRepository.h"
 #include "../EngineCore/AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../EngineCore/AssetCore/Importers/VansModelImporter.h"
+#include "../EngineCore/AssetCore/Importers/VansMultiMeshSource.h"
+#include "../EngineCore/AssetCore/Importers/VansStaticMeshSource.h"
 #include "../EngineCore/AssetCore/Importers/VansAssimpFileReader.h"
 #include "../EngineCore/AssetCore/Storage/VansAssetMetaStorage.h"
 #include "../EngineCore/AssetCore/Storage/VansStagedFileTransaction.h"
@@ -42,7 +44,6 @@
 #include "../EngineCore/SceneCore/Prefab/VansPrefabAsset.h"
 #include "../EngineCore/SceneCore/VansSceneRuntimeProjection.h"
 #include "../EngineCore/ScriptCore/VansLuaScriptInspectorService.h"
-#include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
 #include "../EngineCore/Util/VansFileFingerprint.h"
 
 #include <algorithm>
@@ -647,7 +648,7 @@ namespace
 		}
 		Vans::VansSceneContentBuildPlan contentPlan;
 		if (!Vans::VansSceneRuntimeProjection::BuildRuntimeSceneEntityPlan(
-			*entities, projectRoot.generic_string(),
+			*entities,
 			[&database](Vans::VansAssetGuid guid) { return database.Find(guid); },
 			contentPlan, error))
 		{
@@ -685,7 +686,7 @@ namespace
         auto& physics=VansEngine::VansPhysicsSystem::GetInstance();
         if(!physics.Initialize()) { std::cerr<<"Could not initialize CPU collision cooking for navigation\n"; return 1; }
         Vans::VansRuntimePhaseGuard physicsCleanup([&](){physics.Shutdown();});
-		std::unordered_map<std::string, std::unique_ptr<VansGraphics::VansMesh>> meshes;
+		std::unordered_map<std::string, Vans::VansTriangleMeshData> meshes;
 		const Vans::VansNavigationMeshResolver resolveMesh =
 			[&](const std::string& guidText,
 				Vans::VansTriangleMeshData& data,
@@ -693,7 +694,11 @@ namespace
 		{
 			const auto cached = meshes.find(guidText);
 			if (cached != meshes.end())
-				return cached->second->CopyTriangleMeshData(data, resolveError);
+			{
+				data = cached->second;
+				resolveError.clear();
+				return true;
+			}
 
 			Vans::VansAssetGuid guid;
 			if (!Vans::VansAssetGuid::TryParse(guidText, guid))
@@ -716,23 +721,16 @@ namespace
 			const bool loadMultiMesh = meta.ReadBoolSetting("loadMultiMesh", isFbx);
 			const bool importTangents = meta.ReadBoolSetting("generateTangents", true);
 			const float scaleFactor = meta.ReadFloatSetting("scaleFactor", 1.0f);
-			auto mesh = std::make_unique<VansGraphics::VansMesh>(true, false);
-			mesh->m_AssetName = guidText;
-			VkDevice nullDevice = VK_NULL_HANDLE;
-			VkQueue nullQueue = VK_NULL_HANDLE;
 			if (loadMultiMesh)
 			{
-				mesh->LoadMultiMesh(nullDevice, nullQueue, nullptr,
-					record->sourcePath.string(), importTangents, false, true,
-					scaleFactor, Vans::ReadSkeletalMeshImportSettings(meta), {}, false);
+				if (!Vans::ReadMultiMeshTriangles(record->sourcePath, importTangents, scaleFactor,
+					Vans::ReadSkeletalMeshImportSettings(meta), data, resolveError))
+					return false;
 			}
-			else
-			{
-				mesh->LoadMesh(nullDevice, nullQueue, nullptr,
-					record->sourcePath.string(), importTangents, {}, false, scaleFactor);
-			}
-			if (!mesh->CopyTriangleMeshData(data, resolveError)) return false;
-			meshes.emplace(guidText, std::move(mesh));
+			else if (!Vans::ReadStaticMeshTriangles(record->sourcePath, importTangents, scaleFactor, data, resolveError))
+				return false;
+
+			meshes.emplace(guidText, data);
 			return true;
 		};
         std::vector<std::string> collisionLayers;
@@ -1614,6 +1612,22 @@ namespace
 			std::cerr << "Invalid project root: " << options.projectRoot << '\n';
 			return 2;
 		}
+		if (options.command == Command::ValidateLuaScript)
+		{
+			Vans::VansProjectConfig config;
+			if (!config.LoadFromFile((projectRoot / "ForestProject.json").string()))
+				return 1;
+			const auto result = Vans::VansLuaScriptInspectorService::BuildDefaultFieldData(
+				projectRoot, config.scriptSearchPaths, options.scriptPath.generic_string(), options.entryName);
+			if (!result)
+			{
+				std::cerr << result.message << '\n';
+				return 1;
+			}
+			std::cout << "Lua script valid: " << options.scriptPath.generic_string()
+				<< " entry=\"" << options.entryName << "\" fields=" << result.fields.size() << '\n';
+			return 0;
+		}
 		const fs::path assetsRoot = projectRoot / "Assets";
 		if (!fs::is_directory(assetsRoot))
 		{
@@ -1638,19 +1652,6 @@ namespace
 				projectRoot, fs::weakly_canonical(assetsRoot), options);
 		if (options.command == Command::InspectSkeleton)
 			return InspectSkeleton(projectRoot, fs::weakly_canonical(assetsRoot), options);
-		if (options.command == Command::ValidateLuaScript)
-		{
-			const auto result = Vans::VansLuaScriptInspectorService::BuildDefaultFieldData(
-				projectRoot, options.scriptPath.generic_string(), options.entryName);
-			if (!result)
-			{
-				std::cerr << result.message << '\n';
-				return 1;
-			}
-			std::cout << "Lua script valid: " << options.scriptPath.generic_string()
-				<< " entry=\"" << options.entryName << "\" fields=" << result.fields.size() << '\n';
-			return 0;
-		}
 		if (options.command == Command::BakeNavigation)
 		{
 			std::string engineRoot;
@@ -1681,7 +1682,6 @@ namespace
 			}
 			Vans::VansProjectOpenRequest openRequest;
 			openRequest.m_ProjectRootPath = projectRoot.generic_string();
-			openRequest.m_Options.m_UpdateLastOpenedAt = false;
 			openRequest.m_Options.m_UpdateRecentProjects = false;
 			openRequest.m_Options.m_LoadProjectSettings = true;
 			// 烘焙只要求作者设置和源资产目录；失效导航资产不能成为修复自身的前置依赖。

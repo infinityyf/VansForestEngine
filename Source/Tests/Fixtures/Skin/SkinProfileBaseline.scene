@@ -1,0 +1,407 @@
+{
+    "schemaVersion": 2,
+    "sceneGuid": "8c11511e-1728-41e2-b497-1f5cb8a30003",
+    "name": "SkinProfileBaseline",
+    "settings": {
+        "globalIllumination": {
+            "world": { "enabled": false },
+            "ambientSkyCache": { "enabled": false, "cellUpdatesPerFrame": 1 },
+            "maxIndirectRadiance": 0,
+            "regions": [{
+                "name": "Skin fixture",
+                "mode": "uniform",
+                "center": [0, 1, 0],
+                "size": [8, 8, 8],
+                "probeSpacing": 4,
+                "trace": { "maxDistance": 16, "minVoxelSize": 0, "scatterMinVoxelSize": 0 }
+            }]
+        },
+        "environment": {
+            "skyLighting": {
+                "enabled": false,
+                "intensity": 1,
+                "capture": {
+                    "referencePosition": [0, 2, 0],
+                    "resolution": 128,
+                    "mipCount": 8,
+                    "specularSamples": 64,
+                    "diffuseResolution": 32,
+                    "diffuseSamples": 64,
+                    "groundRadianceLimit": [0.035, 0.028, 0.02]
+                }
+            },
+            "planet": {
+                "centerWorldMeters": [
+                    0,
+                    -6340200,
+                    0
+                ],
+                "bottomRadiusMeters": 6340000,
+                "atmosphereHeightMeters": 80000
+            },
+            "physicalAtmosphere": {
+                "enabled": false,
+                "groundAlbedo": [
+                    0.4,
+                    0.4,
+                    0.4
+                ],
+                "rayleigh": {
+                    "scatteringPerMeterAtGround": [
+                        0.000005802,
+                        0.000013558,
+                        0.0000331
+                    ],
+                    "densityScaleHeightMeters": 8500
+                },
+                "mie": {
+                    "scatteringPerMeterAtGround": [
+                        0.000003996,
+                        0.000003996,
+                        0.000003996
+                    ],
+                    "absorptionPerMeterAtGround": [
+                        0.0000044,
+                        0.0000044,
+                        0.0000044
+                    ],
+                    "densityScaleHeightMeters": 1200,
+                    "anisotropy": 0.78
+                },
+                "ozone": {
+                    "absorptionPerMeter": [
+                        6.5e-7,
+                        0.000001881,
+                        8.5e-8
+                    ],
+                    "centerAltitudeMeters": 25000,
+                    "halfWidthMeters": 15000
+                },
+                "aerialPerspective": {
+                    "distanceScale": 1
+                },
+                "mainLightVolumetricScatteringScale": 1,
+                "celestialBodies": []
+            },
+            "heightFog": {
+                "enabled": true,
+                "groundHeightWorldMeters": 100,
+                "visibilityAtGroundMeters": 5000,
+                "densityFalloffHeightMeters": 120,
+                "startDistanceMeters": 0,
+                "nearFadeDistanceMeters": 20,
+                "maximumDistanceMeters": 1500,
+                "farFadeDistanceMeters": 300,
+                "singleScatteringAlbedo": [
+                    0.95,
+                    0.97,
+                    1
+                ],
+                "anisotropy": 0.2,
+                "emissivePerMeter": [0, 0, 0],
+                "skyLightingScale": 1,
+                "mainLightVolumetricScale": 1,
+                "receiveCloudShadows": true
+            },
+            "volumetricClouds": {
+                "enabled": true,
+                "cloudMinHeight": 1070,
+                "cloudMaxHeight": 7410,
+                "density": 0.025,
+                "coverage": 0.35,
+                "sunBrightness": 0.38,
+                "mainTileMeters": 43300,
+                "detailTileMeters": 2200,
+                "mainHeightScale": 0.26,
+                "detailHeightScale": 3.07,
+                "thresholdLowCoverage": 0.115,
+                "thresholdHighCoverage": 0.72,
+                "densityRemapLow": 0.425,
+                "densityRemapHigh": 0.915,
+                "mainErosionStrength": 1.16,
+                "detailErosionStrength": 1.34,
+                "edgeErosionStrength": 0.5,
+                "verticalShapePower": 1.42,
+                "detailErosionLow": 0.28,
+                "detailErosionHigh": 0.81,
+                "detailEdgeStrength": 0.27,
+                "sigmaTRef": 1,
+                "viewAbsorption": 1,
+                "lightAbsorption": 1,
+                "singleScatteringAlbedo": 0.999,
+                "forwardEccentricity": 0.7,
+                "backwardEccentricity": 0.25,
+                "msAttenuation": 0.5,
+                "msContribution": 0.5,
+                "msEccentricity": 0.5,
+                "scatteringTintR": 1,
+                "scatteringTintG": 1,
+                "scatteringTintB": 1,
+                "scatterSourceODScale": 0.12,
+                "scatterSourceCurvePow": 1,
+                "aoUpwardScale": 1,
+                "ambientBottomStrength": 0.1,
+                "ambientTopStrength": 0.35,
+                "ambientDuskWarmth": 0.65,
+                "boundaryConfidence": 0.75,
+                "boundaryWrap": 0.35,
+                "phiFwdIntensity": 0.8,
+                "phiFwdDepthPow": 1,
+                "phiFwdDepthBias": 0.05,
+                "phiFwdMSBuildScale": 1,
+                "phiFwdCompress": 1,
+                "phiFwdMaxDistance": 6000,
+                "phiFwdConeRatio": 1.45,
+                "phiFwdMinStep": 80,
+                "lightStepCount": 8,
+                "boundaryGradientStep": 250,
+                "boundaryGradientStrength": 0,
+                "shadingDebugMode": 0,
+                "shadow": {
+                    "enabled": true,
+                    "atmosphereStrength": 1,
+                    "ambientOcclusionStrength": 0.25
+                }
+            }
+        }
+    },
+    "entities": [
+        {
+            "id": "8c11511e-1728-41e2-b497-1f5cb8a30010",
+            "name": "baseline_head_front",
+            "parent": null,
+            "components": [
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30011",
+                    "type": "Transform",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "position": [
+                            0,
+                            1.42,
+                            3.2
+                        ],
+                        "rotation": [
+                            0,
+                            0,
+                            0,
+                            1
+                        ],
+                        "scale": [
+                            1,
+                            1,
+                            1
+                        ]
+                    }
+                },
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30012",
+                    "type": "Camera",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "fov": 42,
+                        "nearClip": 0.03,
+                        "farClip": 80
+                    }
+                }
+            ]
+        },
+        {
+            "id": "8c11511e-1728-41e2-b497-1f5cb8a30020",
+            "name": "SkinBaselineHead",
+            "parent": null,
+            "components": [
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30021",
+                    "type": "Transform",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "position": [
+                            0,
+                            1.35,
+                            0
+                        ],
+                        "rotation": [
+                            0,
+                            0,
+                            0,
+                            1
+                        ],
+                        "scale": [
+                            1,
+                            1,
+                            1
+                        ]
+                    }
+                },
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30022",
+                    "type": "ModelRenderer",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "model": {
+                            "guid": "8c11511e-1728-41e2-b497-1f5cb8a30004"
+                        },
+                        "castShadows": true,
+                        "receiveShadows": true,
+                        "rayTracingMode": "auto",
+                        "visibilityMask": 4294967295,
+                        "shadowCasterMask": 4294967295,
+                        "renderType": "opaque",
+                        "materialOverrides": {
+                            "default": {
+                                "guid": "8c11511e-1728-41e2-b497-1f5cb8a30002"
+                            }
+                        },
+                        "orphanOverrides": {}
+                    }
+                }
+            ]
+        },
+        {
+            "id": "8c11511e-1728-41e2-b497-1f5cb8a30030",
+            "name": "SkinKeyDirectional",
+            "parent": null,
+            "components": [
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30031",
+                    "type": "Transform",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "position": [
+                            0,
+                            3,
+                            2
+                        ],
+                        "rotation": [
+                            0.2801665,
+                            -0.3647052,
+                            0.1159169,
+                            0.8804762
+                        ],
+                        "scale": [
+                            1,
+                            1,
+                            1
+                        ]
+                    }
+                },
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30032",
+                    "type": "DirectionalLight",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "color": [
+                            1,
+                            0.96,
+                            0.9
+                        ],
+                        "intensity": 2.4
+                    }
+                }
+            ]
+        },
+        {
+            "id": "8c11511e-1728-41e2-b497-1f5cb8a30040",
+            "name": "SkinFillPoint",
+            "parent": null,
+            "components": [
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30041",
+                    "type": "Transform",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "position": [
+                            -1.6,
+                            1.7,
+                            1.8
+                        ],
+                        "rotation": [
+                            0,
+                            0,
+                            0,
+                            1
+                        ],
+                        "scale": [
+                            1,
+                            1,
+                            1
+                        ]
+                    }
+                },
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30042",
+                    "type": "PointLight",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "color": [
+                            0.64,
+                            0.76,
+                            1
+                        ],
+                        "intensity": 0.85,
+                        "radius": 5,
+                        "castShadows": false
+                    }
+                }
+            ]
+        },
+        {
+            "id": "8c11511e-1728-41e2-b497-1f5cb8a30050",
+            "name": "SkinRimSpot",
+            "parent": null,
+            "components": [
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30051",
+                    "type": "Transform",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "position": [
+                            1.45,
+                            1.85,
+                            -1.2
+                        ],
+                        "rotation": [
+                            0,
+                            0,
+                            0,
+                            1
+                        ],
+                        "scale": [
+                            1,
+                            1,
+                            1
+                        ]
+                    }
+                },
+                {
+                    "id": "8c11511e-1728-41e2-b497-1f5cb8a30052",
+                    "type": "SpotLight",
+                    "version": 1,
+                    "enabled": true,
+                    "data": {
+                        "color": [
+                            1,
+                            0.82,
+                            0.68
+                        ],
+                        "intensity": 1.15,
+                        "radius": 4.5,
+                        "innercutoff": 20,
+                        "outerCutoff": 42,
+                        "castShadows": false
+                    }
+                }
+            ]
+        }
+    ]
+}

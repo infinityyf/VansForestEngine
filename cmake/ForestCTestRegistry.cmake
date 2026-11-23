@@ -47,6 +47,7 @@ set(FOREST_CONTRACT_TEST_REGISTRY
     "ForestCameraControlContract|--camera-control|contract,cpu,render|60"
     "ForestTransparencyContract|--transparency|contract,cpu,render|120"
     "ForestTransparencyGpuContract|--transparency-gpu|contract,gpu,render|60"
+    "ForestGIFixedWorldLayoutCacheGpuContract|--gi-fixed-world-layout-cache-gpu|contract,gpu,render,editor|120"
     "ForestCascadeShadowGpuContract|--cascade-shadow-gpu|contract,gpu,render|120"
     "ForestUpscalerContract|--upscaler|architecture,contract,cpu,render|120"
     "ForestFrameSubmitContract|--frame-submit|contract,cpu|120"
@@ -74,7 +75,7 @@ function(forest_register_contract_tests target_name)
             TIMEOUT ${timeout_seconds}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         )
-        if(selector STREQUAL "--cascade-shadow-gpu")
+        if(selector STREQUAL "--cascade-shadow-gpu" OR selector STREQUAL "--gi-fixed-world-layout-cache-gpu")
             set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation")
         endif()
     endforeach()

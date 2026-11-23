@@ -364,7 +364,6 @@ VansGraphics::VansGILightingChanges VansGraphics::VansGILightingChangeTracker::U
         signature = MixFloat(signature, light.m_HalfWidth, 1024.0);
         signature = MixFloat(signature, light.m_HalfHeight, 1024.0);
         signature = MixFloat(signature, light.m_TwoSided);
-        signature = MixFloat(signature, light.m_AttenuationExp);
         signature = MixFloat(signature, light.m_TextureSlot);
         signature = MixFloat(signature, light.m_TexLodBias);
         const float extent = std::max(light.m_Range, 0.0f) + glm::length(glm::vec2(light.m_HalfWidth, light.m_HalfHeight));
@@ -373,7 +372,7 @@ VansGraphics::VansGILightingChanges VansGraphics::VansGILightingChangeTracker::U
         sample.energy = light.m_Color*light.m_Intensity;
         sample.sourceEmission = glm::vec4(light.m_Color,light.m_Intensity);
         sample.orientation = {light.m_Normal,light.m_Right,light.m_Up};
-        sample.shape[0] = glm::vec4(light.m_Range,light.m_HalfWidth,light.m_HalfHeight,light.m_AttenuationExp);
+        sample.shape[0] = glm::vec4(light.m_Range,light.m_HalfWidth,light.m_HalfHeight,0.0f);
         sample.shape[1].x = light.m_TexLodBias;
         sample.discreteSignature = MixFloat(MixFloat(0,light.m_TextureSlot),light.m_TwoSided);
         sample.sourceExtraFinite = std::isfinite(light.m_TextureSlot) && std::isfinite(light.m_TwoSided);

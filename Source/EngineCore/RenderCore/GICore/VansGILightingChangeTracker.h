@@ -34,7 +34,7 @@ namespace VansGraphics
     struct VansGILightingContentChanges
     {
         std::array<float,VANS_LIGHT_COOKIE_COUNT> cookies{};
-        std::array<float,VANS_MAX_RECT_LIGHTS> rectLayers{};
+        std::array<float,VANS_MAX_RECT_EMISSION_TEXTURES> rectLayers{};
         float surfaces=0.0f;
 
         void AddCookie(size_t slot,float amount) { Add(cookies.at(slot),amount); }

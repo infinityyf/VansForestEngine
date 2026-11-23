@@ -15,8 +15,10 @@ struct VansProjectDocumentSaveResult;
 class VansProjectDocumentStorage final
 {
   public:
-	static std::unordered_map<std::string, VansProjectDocumentFingerprint> CaptureFingerprints(
-		const std::string& projectRootPath, const VansProjectConfig& config);
+	static void RecordRead(VansProjectDocumentFingerprints& fingerprints,
+		const std::filesystem::path& path, VansProjectDocumentDomain domain, VansFileReadSnapshot snapshot, bool decoded);
+	static void RecordCreateTarget(VansProjectDocumentFingerprints& fingerprints,
+		const std::filesystem::path& path, VansProjectDocumentDomain domain);
 	static bool Save(const VansProjectDocumentSaveRequest& request, VansProjectDocumentSaveResult& result,
 		std::string& error);
 };
@@ -27,11 +29,11 @@ struct VansProjectDocumentSaveRequest
 	VansProjectConfig m_Config;
 	VansProjectDocumentSnapshot m_Documents;
 	std::uint8_t m_DirtyMask = 0;
-	std::unordered_map<std::string, VansProjectDocumentFingerprint> m_ExpectedFingerprints;
+	VansProjectDocumentFingerprints m_ExpectedFingerprints;
 };
 
 struct VansProjectDocumentSaveResult
 {
-	std::unordered_map<std::string, VansProjectDocumentFingerprint> m_Fingerprints;
+	VansProjectDocumentFingerprints m_Fingerprints;
 };
 } // namespace Vans

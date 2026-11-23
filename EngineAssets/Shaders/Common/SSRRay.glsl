@@ -12,23 +12,16 @@ bool SSRValidReceiver(vec4 position, vec3 normal, float roughness)
         roughness >= 0.0 && roughness <= 1.0;
 }
 
-vec2 SSRProjectUV(mat4 matrix, vec4 world)
+// 运动矢量不含 jitter，偏移差由相机帧数据提供。
+vec2 SSRPreviousUV(vec2 uv, vec2 velocity, vec2 historyJitterDeltaUV)
 {
-    vec4 clip = matrix * world;
-    return clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
-}
-
-// 运动矢量不含 jitter。当前和历史使用各自的投影偏移。
-vec2 SSRPreviousUV(vec2 uv, vec4 world, vec2 velocity)
-{
-    vec2 jitter = SSRProjectUV(VPMatrix, world) - SSRProjectUV(UnjitteredVPMatrix, world);
-    vec2 previousJitter = SSRProjectUV(LastVPMatrix, world) - SSRProjectUV(LastUnjitteredVPMatrix, world);
-    return uv - velocity + previousJitter - jitter;
+    return uv - velocity + historyJitterDeltaUV;
 }
 
 vec2 SSRHammersley(ivec2 pixel, uint index)
 {
-    uint frame = uint(FrameIndex) & 7u;
+    // Each full-resolution pixel is traced once per four grid phases.
+    uint frame = (uint(FrameIndex) >> 2u) & 7u;
     ivec2 phase = ivec2(113u * frame, 71u * frame);
     uint seed = PixelSeedHash(pixel + phase);
     uint scramble = PixelSeedHash(pixel + ivec2(37u * frame + 31u, 89u * frame + 173u));

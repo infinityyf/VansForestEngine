@@ -19,6 +19,14 @@ struct VansFileFingerprint
 	VansReadFileMetadata metadata;
 };
 
+struct VansFileReadSnapshot
+{
+	enum class State { Unavailable, Missing, Present };
+
+	State state = State::Unavailable;
+	VansFileFingerprint fingerprint;
+};
+
 bool ComputeFileFingerprint(
 	const std::filesystem::path& path,
 	VansFileFingerprint& outFingerprint,

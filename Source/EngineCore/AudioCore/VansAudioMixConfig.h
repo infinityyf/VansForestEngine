@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace Vans { struct VansFileReadSnapshot; }
+
 namespace VansEngine
 {
     struct VansAudioMixBusConfig
@@ -35,7 +37,8 @@ namespace VansEngine
         static bool Load(
             const std::filesystem::path& path,
             VansAudioMixConfig& config,
-            std::string& error);
+            std::string& error,
+            Vans::VansFileReadSnapshot* snapshot = nullptr);
 		static bool SaveAtomic(
 			const std::filesystem::path& path,
 			const VansAudioMixConfig& config,

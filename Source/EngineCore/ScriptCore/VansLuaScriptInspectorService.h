@@ -51,6 +51,7 @@ class VansLuaScriptInspectorService
 public:
     static LuaScriptFieldDefaultsResult BuildDefaultFieldData(
         const std::filesystem::path& projectRoot,
+        const std::vector<std::string>& scriptRoots,
         const std::string& scriptPath,
         const std::string& entryName);
 };

@@ -18,6 +18,8 @@ namespace VansGraphics
 		bool m_RequestPreviewNextFrame = true;
 		double m_LastSnapshotTime = -1.0;
 		int m_SelectedLight = -1;
+		int m_DirectionalCascade = 1;
+		int m_DirectionalCascadeCount = 0;
 		bool m_ShowAtlasLabels = true;
 	};
 }

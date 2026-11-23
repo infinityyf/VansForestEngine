@@ -20,6 +20,8 @@
 #include <mutex>
 using namespace VansGraphics;
 
+namespace Vans { struct VansShaderArtifactSelection; }
+
 namespace VansGraphics
 {
 	enum ShaderType
@@ -65,14 +67,19 @@ namespace VansGraphics
 	public:
 		//每个shader一个路径，路径里都是对应的所有shader
 		bool InitShader(VkDevice& logic_device, const std::string& shader_folder);
-		bool InitShader(VkDevice& logic_device, const std::string& shader_folder, const std::map<VkShaderStageFlagBits, std::string>& stageFiles);
+		bool InitShader(VkDevice& logic_device, const std::string& shader_folder,
+			const std::map<VkShaderStageFlagBits, std::string>& stageFiles,
+			Vans::VansShaderArtifactSelection* deferredArtifact = nullptr);
 
 		bool ReplaceShaderModulesFromSPIRV(
 			const std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>>& stageSpirv,
+			bool preserveMaterialPassInterface,
 			std::string& error);
 
 		bool InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder);
-		bool InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder, const std::map<VkShaderStageFlagBits, std::string>& stageFiles);
+		bool InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder,
+			const std::map<VkShaderStageFlagBits, std::string>& stageFiles,
+			Vans::VansShaderArtifactSelection* deferredArtifact = nullptr);
 
 		void SetPushConstant(int size) { m_PushConstantSize = size; m_PipelineProgramDesc.pushConstantSize = size; }
 

@@ -8,6 +8,7 @@
 
 #include "vulkan/vulkan.h"
 #include "VansVKResourceLifetime.h"
+#include <cstdint>
 #include <vector>
 
 // Forward declare VMA opaque allocation handle.
@@ -48,6 +49,7 @@ namespace VansGraphics
 		friend class VansVKTextureStreaming;
 	private:
 		VkImage m_VansVKImage = VK_NULL_HANDLE;
+        std::uint64_t m_AllocationRevision = 0;
 
 		// VMA-managed allocation backing the image (replaces raw VkDeviceMemory).
 		VmaAllocation m_VansVKImageAllocation = nullptr;
@@ -122,6 +124,7 @@ namespace VansGraphics
 		VkSampler GetSampler();
 
 		VkImage GetImage();
+        std::uint64_t GetAllocationRevision() const { return m_AllocationRevision; }
 
 		VkImageAspectFlags GetImageAspect();
 

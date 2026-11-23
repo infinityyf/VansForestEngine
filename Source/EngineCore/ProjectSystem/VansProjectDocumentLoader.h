@@ -11,6 +11,7 @@ struct VansProjectConfig;
 struct VansProjectDocumentLoadResult
 {
 	VansProjectDocumentSnapshot m_Documents;
+	VansProjectDocumentFingerprints m_Fingerprints;
 	bool m_RenderSettingsLoaded = false;
 	std::string m_RenderSettingsError;
 	bool m_NavigationSettingsLoaded = false;

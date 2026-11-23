@@ -152,7 +152,7 @@ VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveMesh(
 VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveTexture(
 	const VansSceneTextureResourceRequest& request) const
 {
-	return ResolveIndexedPath(request.assetGuid, request.path, request.artifactPath, VansAssetType::Texture);
+	return ResolveIndexedPath(request.assetGuid, request.path, {}, VansAssetType::Texture);
 }
 
 std::optional<VansLocatedCookedTexture> VansSceneResourceLoadContext::LocateCookedTexture(const std::string& assetGuid) const

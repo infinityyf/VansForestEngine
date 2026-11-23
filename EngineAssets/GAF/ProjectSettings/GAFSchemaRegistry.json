@@ -1,0 +1,115 @@
+{
+  "modules": [
+    "Core",
+    "Core.Graph",
+    "Gameplay.Animation",
+    "Gameplay.Camera",
+    "Gameplay.Combat",
+    "Gameplay.Navigation",
+    "Gameplay.Primitives",
+    "Project.Script",
+    "Timeline"
+  ],
+  "allowlist": {
+    "nodeTypes": [
+      "Action.Graph.Sequence",
+      "Action.Graph.Parallel",
+      "Action.Graph.Race",
+      "Action.Graph.Branch",
+      "Action.Graph.Switch",
+      "Action.Graph.Loop",
+      "Action.Graph.Repeat",
+      "Action.Graph.Channel",
+      "Action.Graph.Gate",
+      "Action.Graph.Wait",
+      "Action.Graph.Timeout",
+      "Core.Graph.Invoke",
+      "Core.Graph.ReadBinding",
+      "Core.Graph.WaitSignal",
+      "Core.Graph.AwaitTask",
+      "Core.Graph.ReleaseResource",
+      "Core.Graph.TransferResource",
+      "Core.Graph.EmitSignal",
+      "Action.Graph.Complete",
+      "Action.Graph.Fail",
+      "Action.Graph.SubAction",
+      "Action.Graph.Transition",
+      "Action.Graph.Try"
+    ],
+    "capabilities": [
+      "Service.Animation",
+      "Service.Combat",
+      "Service.Camera",
+      "Service.Navigation",
+      "Service.Action"
+    ],
+    "policies": [
+      "Core.Policy.Concurrency",
+      "Core.Policy.Cancellation",
+      "Core.Policy.Interruption",
+      "Core.Policy.Completion",
+      "Core.Policy.Clock",
+      "Core.Policy.Budget",
+      "Core.Policy.Failure",
+      "Core.Policy.InputBuffer",
+      "Core.Policy.Trigger"
+    ],
+    "guards": [
+      "Gameplay.Tags.Require",
+      "Gameplay.Tags.Block",
+      "Gameplay.Attributes.Compare",
+      "Core.Target.MinimumCount",
+      "Core.Target.PrimaryRequired",
+      "Core.Capability.Available"
+    ],
+    "operations": [
+      "Gameplay.Targeting.Resolve",
+      "Gameplay.Attributes.Consume",
+      "Core.ExternalCost.Commit",
+      "Gameplay.Cooldown.Apply",
+      "Gameplay.Tags.Grant",
+      "Gameplay.Effects.Apply",
+      "Gameplay.Cue.Emit",
+      "Targeting.Acquire.Owner",
+      "Targeting.Acquire.PrimaryTarget",
+      "Targeting.Filter.ValidEntity",
+      "Targeting.Limit.Count",
+      "Targeting.Lock.Entity"
+    ],
+    "drivers": [
+      "Core.Driver.Graph",
+      "Core.Driver.Immediate",
+      "Timeline.Driver.Session"
+    ],
+    "extensions": [
+      "Core.Level",
+      "Core.Grant.Lifetime",
+      "Core.Grant.Revoke",
+      "Gameplay.Input.Binding",
+      "Gameplay.Tags.Dynamic",
+      "Gameplay.Charges",
+      "Gameplay.Effects.Initialize",
+      "Gameplay.Attributes.Initialize",
+      "Gameplay.Effect.AttributeModifier",
+      "Gameplay.Effect.CueBinding",
+      "Gameplay.Cue.Invoke"
+    ],
+    "transitions": [
+      "Core.Transition.Rule",
+      "Core.Transition.Combo"
+    ],
+    "signals": [],
+    "valueTypes": [
+      "Core.Value.Any",
+      "Core.Value.Bool",
+      "Core.Value.Int",
+      "Core.Value.Float",
+      "Core.Value.String",
+      "Core.Value.Object",
+      "Core.Value.Array",
+      "Core.Value.Entity",
+      "Core.Value.TargetData",
+      "Core.Value.Resource"
+    ]
+  }
+}

@@ -18,6 +18,7 @@ void VansRuntimeFrameScheduler::RunGameplay(
 	if (!policy.m_IsSceneReady)
 		return;
 
+	runtimePort.BeginAudioMixFrame();
 	if (policy.m_IsCameraControlActive)
 		runtimePort.BeginCameraControlFrame(context);
 
@@ -37,15 +38,16 @@ void VansRuntimeFrameScheduler::RunGameplay(
 	if (policy.m_IsCameraControlActive)
 		runtimePort.AdvanceCameraRuntime(context);
 	if (policy.m_IsGameplayActive)
-	{
 		runtimePort.UpdateActionsEarly(context);
-		runtimePort.PrepareNavigation(context);
+	runtimePort.PrepareNavigation(context);
+	if (previewPort)
+		previewPort->AfterPrepareNavigation();
+	if (policy.m_IsGameplayActive)
+	{
 		runtimePort.UpdateAI(context);
 		runtimePort.UpdateNavigation(context);
 		runtimePort.PrepareCharacterLocomotion(context);
 	}
-
-	if (!policy.m_IsGameplayActive) runtimePort.PrepareNavigation(context);
 
 	if (policy.m_IsSimulationRunning)
 		runtimePort.FlushCharacterControllerTransforms(context);

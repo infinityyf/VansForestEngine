@@ -52,6 +52,17 @@ bool VansGraphics::VansVKDevice::InitializeLightFrameResources()
 {
 	if (m_LightFrameResourcesReady)
 		return true;
+	const auto& limits = GetDeviceProperties().limits;
+	const auto lightBytes = VansLightManager::GetLightBufferPayloadSize();
+	const auto cookieBytes = sizeof(VansLightCookieGPU) * VANS_LIGHT_COOKIE_COUNT;
+	if (lightBytes > limits.maxStorageBufferRange || cookieBytes > limits.maxStorageBufferRange ||
+		VANS_MAX_RECT_EMISSION_TEXTURES > limits.maxImageArrayLayers)
+	{
+		VANS_LOG_ERROR("[LightAdmission] Vulkan light capacity unsupported: lightBytes=" << lightBytes
+			<< " cookieBytes=" << cookieBytes << " storageLimit=" << limits.maxStorageBufferRange
+			<< " emissionLayers=" << VANS_MAX_RECT_EMISSION_TEXTURES << " layerLimit=" << limits.maxImageArrayLayers);
+		return false;
+	}
 
 	for (VansFrameContextRingSlot& slot : m_FrameContextRingSlots)
 	{
@@ -123,6 +134,15 @@ bool VansGraphics::VansVKDevice::UploadRenderLightFrameData(
             frameData.skyLighting, GetFrameResourceSlot());
 }
 
+std::uint8_t VansGraphics::VansVKDevice::GetCurrentCascadeCasterMask(
+	const VansRenderShadowCasterInput& caster) const
+{
+	if (!caster.hasBounds || m_CurrentRenderSceneSnapshot.light.directionalLights.empty())
+		return VansRenderShadowCasterInput::AllDirectionalCascades;
+	return caster.proxy.index < m_CurrentCascadeMasks.size()
+		? m_CurrentCascadeMasks[caster.proxy.index] : std::uint8_t{0};
+}
+
 VansGraphics::VansRenderSubmissionPrepareResult
 VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	VansRenderFrameSubmission& submission)
@@ -164,8 +184,6 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	{
 		const VansRenderProxyHandle proxy =
 			m_CurrentRenderSceneSnapshot.transforms[index].proxy;
-		if (!proxy.IsValid())
-			continue;
 		if (proxy.index >= m_CurrentTransformKeys.size())
 		{
 			m_CurrentTransformKeys.resize(
@@ -179,19 +197,45 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	m_HasCurrentRenderView = true;
 	if (!m_CurrentRenderSceneSnapshot.sceneReady)
 		m_MainCameraVisibilityState.Reset();
-	if (!m_PunctualShadowFrameState.PrepareFrame(
-		m_CurrentRenderSceneSnapshot,
-		frame.FrameId().Value() + 1u))
-	{
-		m_HasCurrentRenderView = false;
-		return {
-			VansRenderSubmissionPrepareStatus::FatalProtocolViolation,
-			"Punctual-shadow frame input violated the backend ownership contract"
-		};
-	}
+	m_PunctualShadowFrameState.PreparePublishedFrame(m_CurrentRenderSceneSnapshot, frame.FrameId().Value() + 1u);
 	m_CurrentPunctualShadowDrawPlan.clear();
+	m_CurrentCascadeMasks.clear();
 	if (m_Scene != nullptr && m_CurrentRenderSceneSnapshot.sceneReady)
 	{
+		const auto& lights = m_CurrentRenderSceneSnapshot.light.directionalLights;
+		if (!lights.empty())
+		{
+			VANS_PROFILE_SCOPE("Shadow::PrepareCascadeVisibility", Vans::ProfileCategory::RenderPrepare);
+			const auto& matrices = lights.front().m_ShadowMatrix;
+			const std::array<VansRenderClipFrustum, kVansRenderBootstrapSettings.cascadeCount> frusta{
+				VansRenderClipFrustum(matrices[0]), VansRenderClipFrustum(matrices[1]),
+				VansRenderClipFrustum(matrices[2])};
+			const auto addMask = [&](VansRenderProxyHandle proxy, std::uint8_t mask) {
+				if (proxy.index >= m_CurrentCascadeMasks.size())
+					m_CurrentCascadeMasks.resize(std::size_t(proxy.index) + 1, 0);
+				m_CurrentCascadeMasks[proxy.index] |= mask;
+			};
+			for (std::size_t cascade = 0; cascade < frusta.size(); ++cascade)
+			{
+				m_RenderWorld.QueryStaticBounds(frusta[cascade], VansRenderSpatialCascade, m_StaticCasterQuery);
+				for (const auto proxy : m_StaticCasterQuery)
+					addMask(proxy, static_cast<std::uint8_t>(1u << cascade));
+			}
+			for (const auto& caster : m_CurrentRenderSceneSnapshot.shadowCasters)
+			{
+				if (!caster.hasBounds)
+					continue;
+				const auto* proxy = m_RenderWorld.Resolve(caster.proxy);
+				if (proxy && proxy->enabled && (proxy->spatial.views & VansRenderSpatialCascade))
+					continue;
+				std::uint8_t mask = 0;
+				for (std::size_t cascade = 0; cascade < frusta.size(); ++cascade)
+					if (frusta[cascade].Intersects(caster.bounds))
+						mask |= static_cast<std::uint8_t>(1u << cascade);
+				if (mask != 0)
+					addMask(caster.proxy, mask);
+			}
+		}
 		m_Scene->BuildCascadeShadowDrawPlan(m_CurrentCascadeShadowDrawPlan);
 		m_CurrentPunctualShadowDrawPlan = m_Scene->BuildPunctualShadowDrawPlan(
 			m_CurrentRenderSceneSnapshot.punctualShadowJobs);
@@ -365,6 +409,9 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	m_CameraData.projectionMatrix = jitteredProjection;
 	m_CameraData.viewProjectionMatrix = viewProjection;
 	m_CameraData.unjitteredViewProjectionMatrix = unjitteredViewProjection;
+	m_TemporalReprojectionJitterUV =
+		ExtractTemporalJitterUV(m_CameraData.lastViewProjectionMatrix, m_CameraData.lastUnjitteredViewProjectionMatrix) -
+		ExtractTemporalJitterUV(viewProjection, unjitteredViewProjection);
 	m_UnjitteredCameraProjection = view.projection;
 	m_CameraData.inverseViewMatrix = inverseView;
 	m_CameraData.inverseProjectionMatrix = glm::inverse(jitteredProjection);

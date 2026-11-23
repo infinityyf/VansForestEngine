@@ -29,6 +29,8 @@ namespace VansGraphics
 
 	struct VansSceneLightBuildResult
 	{
+        bool success = false;
+        std::string error;
 		VansScriptDirectionalLightComponent* directionalLight = nullptr;
 		VansScriptPointLightComponent* pointLight = nullptr;
 		VansScriptSpotLightComponent* spotLight = nullptr;

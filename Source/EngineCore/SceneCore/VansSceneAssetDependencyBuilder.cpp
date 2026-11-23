@@ -1313,7 +1313,7 @@ namespace
 				if (!data) continue;
 				if (type == "NavigationSurface")
 				{
-					CollectStrictAssetReference(FindObjectField(*data, "navigationMesh"),
+					CollectGuidObjectAssetReference(FindObjectField(*data, "navigationMesh"),
 						VansAssetType::NavigationMesh,
 						"scene entity '" + entityName + "' NavigationSurface.navigationMesh",
 						dependencies, result);

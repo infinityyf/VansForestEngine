@@ -77,18 +77,15 @@ vec3 BuildNormal(vec3 N, vec3 T, vec3 B, int normalIndex, float normalScale)
     return normalize(mat3(t, b, n) * sampleN);
 }
 
-vec3 EvaluateEnvironmentReflection(vec3 P, vec3 N, vec3 V, vec3 F0, float roughness)
+vec3 EvaluateEnvironmentReflection(vec3 P, vec3 N, vec3 V, vec3 reflectance, float roughness)
 {
-    float NoV = clamp(dot(N, V), 0.0, 1.0);
-    vec3 F = fresnelSchlickRoughness(NoV, F0, roughness);
     vec3 R = reflect(-V, N);
     float lod = GetMipLevelFromRoughness(roughness);
 
     ReflectionProbeSample probe = SampleReflectionProbes(P, N, R, roughness);
     vec3 sky = SampleSkySpecularCube(PreConvSpecularEnvironment, R, lod);
     vec3 prefiltered = mix(sky, probe.specular, probe.coverage);
-    vec2 envBRDF = texture(BRDFLUT, vec2(NoV, 1.0 - roughness)).rg;
-    return prefiltered * (F * envBRDF.x + envBRDF.y);
+    return prefiltered * reflectance;
 }
 
 vec3 EvaluateDirectionalReflectance(vec3 N, vec3 V, vec3 F0, float roughness)
@@ -96,7 +93,7 @@ vec3 EvaluateDirectionalReflectance(vec3 N, vec3 V, vec3 F0, float roughness)
     float NoV = clamp(dot(N, V), 0.0, 1.0);
     vec3 F = fresnelSchlickRoughness(NoV, F0, roughness);
     vec2 envBRDF = texture(BRDFLUT, vec2(NoV, 1.0 - roughness)).rg;
-    return clamp(F * envBRDF.x + envBRDF.y, vec3(0.0), vec3(1.0));
+    return F * envBRDF.x + envBRDF.y;
 }
 
 vec3 SampleTransmissionFallback(vec3 P, vec3 N, vec3 V, float ior, float roughness, out vec3 rayDirection)
@@ -316,9 +313,9 @@ void EvaluateDirectLighting(BRDFData brdf, float transmission, out vec3 diffuse,
         directionShadow, transmission, diffuse, specular);
 
     TileLightHeader tileHeader = GetFragTileLightHeader();
-    for (uint tileIndex = 0u; tileIndex < tileHeader.pointCount; ++tileIndex)
+    for (TileLightIterator tileIndex = GetTilePointLights(tileHeader); AdvanceTileLight(tileIndex);)
     {
-        uint lightIndex = tileLightIndices[tileHeader.pointOffset + tileIndex];
+        uint lightIndex = tileIndex.lightIndex;
         PointLightData light = GetPointLight(int(lightIndex));
         light.color.rgb *= SampleSurfaceLightCookie(1 + int(lightIndex), brdf.positionWS);
         vec3 L = light.position.xyz - brdf.positionWS;
@@ -335,9 +332,9 @@ void EvaluateDirectLighting(BRDFData brdf, float transmission, out vec3 diffuse,
             visibility, transmission, diffuse, specular);
     }
 
-    for (uint tileIndex = 0u; tileIndex < tileHeader.spotCount; ++tileIndex)
+    for (TileLightIterator tileIndex = GetTileSpotLights(tileHeader); AdvanceTileLight(tileIndex);)
     {
-        uint lightIndex = tileLightIndices[tileHeader.spotOffset + tileIndex];
+        uint lightIndex = tileIndex.lightIndex;
         SpotLightData light = GetSpotLight(int(lightIndex));
         light.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(lightIndex), brdf.positionWS);
         vec3 L = light.position.xyz - brdf.positionWS;
@@ -360,10 +357,12 @@ void EvaluateDirectLighting(BRDFData brdf, float transmission, out vec3 diffuse,
             visibility, transmission, diffuse, specular);
     }
 
-    for (uint tileIndex = 0u; tileIndex < tileHeader.rectCount; ++tileIndex)
+    for (TileLightIterator tileIndex = GetTileRectLights(tileHeader); AdvanceTileLight(tileIndex);)
     {
-        uint lightIndex = tileLightIndices[tileHeader.rectOffset + tileIndex];
+        uint lightIndex = tileIndex.lightIndex;
         RectLightData light = GetRectLight(int(lightIndex));
+        if (!RectLightAffectsPosition(light, brdf.positionWS) ||
+            !RectLightMayReachReceiverSide(light, brdf.positionWS, brdf.normal)) continue;
         light.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(lightIndex), brdf.positionWS);
         vec3 rectDiffuse = vec3(0.0);
         vec3 rectSpecular = vec3(0.0);
@@ -383,9 +382,8 @@ void EvaluateDirectLighting(BRDFData brdf, float transmission, out vec3 diffuse,
     }
 }
 
-GlassSurfaceEvaluation EvaluateGlassSurface()
+void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surface)
 {
-    GlassSurfaceEvaluation surface;
     VansDrawData drawData = VansGetDrawData();
     CustomMaterialPayload payload = customMaterialDataBuffer.materials[drawData.materialIndex];
 
@@ -421,29 +419,12 @@ GlassSurfaceEvaluation EvaluateGlassSurface()
     vec3 localReflectionStrength = reflectionStrength * reflectionMask;
 
     vec3 F0 = vec3(DielectricF0FromIor(ior));
-    vec3 reflectedFraction = EvaluateDirectionalReflectance(N, V, F0, roughness) * localReflectionStrength;
-    vec3 transmittedFraction = (vec3(1.0) - reflectedFraction) * transmission;
-    vec3 diffuseFraction = (vec3(1.0) - reflectedFraction) * (1.0 - transmission);
+    vec3 reflectance = EvaluateDirectionalReflectance(N, V, F0, roughness);
 
-    vec3 reflection = EvaluateEnvironmentReflection(positionWS, N, V, F0, roughness);
-    reflection = ApplyScreenSpaceReflection(reflection, N, V, roughness);
-    reflection *= localReflectionStrength;
-
-    vec3 refractedDirection;
-    GlassScreenQuery query;
-    SampleScreenTransmission(
-        positionWS, N, V, ior, roughness, thickness,
-        refractionStrength, refractionMode, refractedDirection, query);
-
-    float NoT = max(abs(dot(N, refractedDirection)), 0.1);
-    float opticalPath = thickness / NoT;
-    vec3 mediumTransmittance;
-    vec3 inScattering;
-    EvaluateMedium(attenuationColor, attenuationDistance, scatteringColor,
-        scatteringStrength, opticalPath, refractedDirection,
-        mediumTransmittance, inScattering);
-
-    vec3 environmentDiffuse = SampleSkyDiffuseCube(PreConvDiffuseEnvironment, N) * baseColor * diffuseFraction;
+#ifdef VANS_GLASS_FIXED_LIGHTING_MIP
+    // Capture uses explicit lighting lookups after these material derivatives.
+    if (!evaluateOptics) return;
+#endif
 
     BRDFData brdf;
     brdf.albedo = baseColor;
@@ -462,12 +443,38 @@ GlassSurfaceEvaluation EvaluateGlassSurface()
     EvaluateDirectLighting(brdf, transmission, directDiffuse, directSpecular);
     directSpecular *= localReflectionStrength;
 
+#ifndef VANS_GLASS_FIXED_LIGHTING_MIP
+    if (!evaluateOptics) return;
+#endif
+
+    vec3 reflectedFraction = clamp(reflectance, vec3(0.0), vec3(1.0)) * localReflectionStrength;
+    vec3 transmittedFraction = (vec3(1.0) - reflectedFraction) * transmission;
+    vec3 diffuseFraction = (vec3(1.0) - reflectedFraction) * (1.0 - transmission);
+
+    vec3 reflection = EvaluateEnvironmentReflection(positionWS, N, V, reflectance, roughness);
+    reflection = ApplyScreenSpaceReflection(reflection, N, V, roughness);
+    reflection *= localReflectionStrength;
+
+    vec3 refractedDirection;
+    GlassScreenQuery query;
+    SampleScreenTransmission(
+        positionWS, N, V, ior, roughness, thickness,
+        refractionStrength, refractionMode, refractedDirection, query);
+
+    float NoT = max(abs(dot(N, refractedDirection)), 0.1);
+    float opticalPath = thickness / NoT;
+    vec3 mediumTransmittance;
+    vec3 inScattering;
+    EvaluateMedium(attenuationColor, attenuationDistance, scatteringColor,
+        scatteringStrength, opticalPath, refractedDirection,
+        mediumTransmittance, inScattering);
+
+    vec3 environmentDiffuse = SampleSkyDiffuseCube(PreConvDiffuseEnvironment, N) * baseColor * diffuseFraction;
     surface.sourceRadiance = environmentDiffuse + reflection + inScattering * transmittedFraction + directDiffuse + directSpecular;
     surface.transmission = baseColor * mediumTransmittance * transmittedFraction;
     surface.coverage = alphaCoverage;
     surface.roughness = roughness;
     surface.query = query;
-    return surface;
 }
 
 #endif

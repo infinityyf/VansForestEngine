@@ -1,5 +1,7 @@
 #include "../VansEditorAssetIconCatalog.h"
+#include "../VansEditorIconPainter.h"
 #include "../VansEditorTheme.h"
+#include "../VansEditorWidgets.h"
 #include "../VansEditorConfiguration.h"
 #include "VansProjectWindow.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
@@ -18,33 +20,6 @@
 #include <functional>
 #include <string>
 
-namespace
-{
-bool IsDirectoryInsideRoot(const std::filesystem::path& directory,
-                           const std::filesystem::path& root)
-{
-    std::error_code directoryError;
-    std::error_code rootError;
-    const std::filesystem::path canonicalDirectory =
-        std::filesystem::weakly_canonical(directory, directoryError);
-    const std::filesystem::path canonicalRoot =
-        std::filesystem::weakly_canonical(root, rootError);
-    if (directoryError || rootError || !std::filesystem::is_directory(canonicalDirectory))
-        return false;
-    if (canonicalDirectory == canonicalRoot)
-        return true;
-
-    const std::filesystem::path relative = canonicalDirectory.lexically_relative(canonicalRoot);
-    if (relative.empty() || relative.is_absolute())
-        return false;
-    for (const std::filesystem::path& part : relative)
-        if (part == "..")
-            return false;
-    return true;
-}
-
-}
-
 void VansGraphics::VansProjectWindow::RequestAssetCreation(
     Vans::EditorAPI::ProjectAssetCreationKind kind)
 {
@@ -59,18 +34,31 @@ void VansGraphics::VansProjectWindow::ShowWindow(Vans::EditorAPI::IEngineEditorA
     DrawProjectContents(assetAuthoringAPI, assetAPI);
 }
 
+const VansGraphics::VansProjectWindow::DirectoryView& VansGraphics::VansProjectWindow::ReadDirectoryView(
+    Vans::EditorAPI::IAssetEditorAPI& assetAPI, const std::filesystem::path& path)
+{
+    auto snapshot = assetAPI.GetProjectDirectorySnapshot(path);
+    auto& view = m_DirectoryViews[path];
+    if (view.snapshot != snapshot)
+    {
+        DirectoryView replacement;
+        replacement.snapshot = std::move(snapshot);
+        replacement.files.reserve(replacement.snapshot->entries.size());
+        for (std::size_t index = 0; index < replacement.snapshot->entries.size(); ++index)
+            (replacement.snapshot->entries[index].directory ? replacement.folders : replacement.files).push_back(index);
+        view = std::move(replacement);
+    }
+    view.lastUsedFrame = m_DirectoryViewFrame;
+    return view;
+}
+
 std::filesystem::path VansGraphics::VansProjectWindow::ResolveAssetCreationDirectory(
     const Vans::EditorAPI::ProjectBrowserRootSnapshot& root) const
 {
     if (!root.projectLoaded || root.rootPath.empty())
         return {};
 
-    const std::filesystem::path projectRoot(root.rootPath);
-    if (IsDirectoryInsideRoot(m_CurrentDirectory, projectRoot))
-        return m_CurrentDirectory;
-    if (IsDirectoryInsideRoot(projectRoot, projectRoot))
-        return projectRoot;
-    return {};
+    return m_CurrentDirectory.empty() ? std::filesystem::path(root.rootPath) : m_CurrentDirectory;
 }
 
 void VansGraphics::VansProjectWindow::ProcessAssetCreation(
@@ -89,11 +77,13 @@ void VansGraphics::VansProjectWindow::ProcessAssetCreation(
         return;
     }
 
-    if (request == Vans::EditorAPI::ProjectAssetCreationKind::Timeline)
+    if (request == Vans::EditorAPI::ProjectAssetCreationKind::Timeline ||
+        request == Vans::EditorAPI::ProjectAssetCreationKind::AnimatorController)
     {
-        m_TimelineCreationDirectory = targetDirectory;
-        m_TimelineAssetCreateStatus.clear();
-        m_OpenTimelineCreationPopup = true;
+        m_DialogAssetKind = request;
+        m_CreationDirectory = targetDirectory;
+        m_CreationStatus.clear();
+        m_OpenCreationPopup = true;
         return;
     }
 
@@ -110,18 +100,8 @@ void VansGraphics::VansProjectWindow::ProcessAssetCreation(
     }
 
     const std::filesystem::path createdPath(creation.assetPath);
-    const Vans::EditorAPI::AssetRefreshResult refresh =
-        assetAuthoringAPI.RefreshProjectAsset(createdPath.string(), true);
-    if (!refresh.success)
-    {
-        VANS_LOG_ERROR("[Asset] Created " << createdPath.string()
-            << ", but project refresh failed: " << refresh.message);
-        return;
-    }
-
     Vans::VansEditorSelectionService::Get().SelectAsset(createdPath, "ProjectWindow");
-    if (request == Vans::EditorAPI::ProjectAssetCreationKind::AnimatorController ||
-        request == Vans::EditorAPI::ProjectAssetCreationKind::BoneMask)
+    if (request == Vans::EditorAPI::ProjectAssetCreationKind::BoneMask)
         VansEditorWindow::OpenAnimationAsset(createdPath.string());
 	else if (Vans::VansGameplayAssetSchemaRegistry::IsGameplayAssetType(
 		Vans::VansAssetDatabase::Classify(createdPath)))
@@ -129,59 +109,93 @@ void VansGraphics::VansProjectWindow::ProcessAssetCreation(
     VANS_LOG("[Asset] Created " << createdPath.string());
 }
 
-void VansGraphics::VansProjectWindow::DrawTimelineCreationPopup(
-    Vans::EditorAPI::IAssetAuthoringEditorAPI& assetAuthoringAPI)
+void VansGraphics::VansProjectWindow::DrawCreationPopup(
+    Vans::EditorAPI::IAssetAuthoringEditorAPI& assetAuthoringAPI,
+    Vans::EditorAPI::IAssetEditorAPI& assetAPI)
 {
-    if (m_OpenTimelineCreationPopup)
+    using namespace Vans::EditorAPI;
+    const bool animator = m_DialogAssetKind == ProjectAssetCreationKind::AnimatorController;
+    const char* title = animator ? "Create Animator" : "Create Timeline";
+    if (m_OpenCreationPopup)
     {
-        ImGui::OpenPopup("Create Timeline");
-        m_OpenTimelineCreationPopup = false;
+        ImGui::OpenPopup(title);
+        m_OpenCreationPopup = false;
+        m_AnimationRigs.clear();
+        m_SelectedRigGuid.clear();
+        if (animator)
+        {
+            m_AnimationRigs = assetAPI.QueryAssets({AssetType::AnimationRig});
+            if (m_AnimationRigs.size() == 1)
+                m_SelectedRigGuid = m_AnimationRigs.front().guid;
+        }
     }
 
-    if (!ImGui::BeginPopupModal("Create Timeline", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    VansEditorWidgets::PrepareCompactPopup(true);
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
         return;
 
-    ImGui::InputText("Name", m_TimelineName, sizeof(m_TimelineName));
-    if (!m_TimelineAssetCreateStatus.empty())
-        ImGui::TextUnformatted(m_TimelineAssetCreateStatus.c_str());
-
-    if (ImGui::Button("Create"))
+    VansEditorWidgets::PanelHeader(animator ? u8"创建动画控制器" : u8"创建 Timeline",
+        animator ? VansEditorIcon::Node : VansEditorIcon::Timeline);
+    if (animator)
     {
-        const std::string timelineName(m_TimelineName);
-        if (timelineName.empty())
+        const auto selected = std::find_if(m_AnimationRigs.begin(), m_AnimationRigs.end(),
+            [&](const auto& rig) { return rig.guid == m_SelectedRigGuid; });
+        const char* label = selected == m_AnimationRigs.end() ? "Select a rig" : selected->name.c_str();
+        if (VansEditorWidgets::VansPropertyCombo combo("Animation Rig", label, 0, u8"动画骨架"); combo)
         {
-            m_TimelineAssetCreateStatus = "Timeline name is required";
-        }
-        else
-        {
-            Vans::EditorAPI::ProjectAssetCreateRequest createRequest;
-            createRequest.directoryPath = m_TimelineCreationDirectory.string();
-            createRequest.kind = Vans::EditorAPI::ProjectAssetCreationKind::Timeline;
-            createRequest.name = timelineName;
-            const Vans::EditorAPI::ProjectAssetCreateResult creation =
-                assetAuthoringAPI.CreateProjectAsset(createRequest);
-            if (!creation.success)
-                m_TimelineAssetCreateStatus = creation.message.empty()
-                    ? "Timeline creation failed" : creation.message;
-            else
+            for (const auto& rig : m_AnimationRigs)
             {
-                const std::filesystem::path createdPath(creation.assetPath);
-                const Vans::EditorAPI::AssetRefreshResult refresh =
-                    assetAuthoringAPI.RefreshProjectAsset(createdPath.string(), true);
-                if (!refresh.success)
-                    m_TimelineAssetCreateStatus = refresh.message;
-                else
+                ImGui::PushID(rig.guid.c_str());
+                if (ImGui::Selectable(rig.relativePath.c_str(), rig.guid == m_SelectedRigGuid))
                 {
-                    Vans::VansEditorSelectionService::Get().SelectAsset(createdPath, "ProjectWindow");
-                    VansEditorWindow::OpenAssetForAuthoring(createdPath.string());
-                    VANS_LOG("[Asset] Created " << createdPath.string());
-                    ImGui::CloseCurrentPopup();
+                    m_SelectedRigGuid = rig.guid;
+                    m_CreationStatus.clear();
                 }
+                ImGui::PopID();
             }
         }
+        if (m_AnimationRigs.empty())
+            ImGui::TextWrapped(u8"项目中没有可用的动画骨架。");
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Cancel"))
+    else
+    {
+        if (VansEditorWidgets::PropertyRow(u8"名称", [&] {
+            return ImGui::InputText("Name", m_TimelineName, sizeof(m_TimelineName)); }))
+            m_CreationStatus.clear();
+    }
+
+    if (!m_CreationStatus.empty())
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, VansEditorTheme::Color(VansEditorColor::Error));
+        ImGui::TextWrapped("%s", m_CreationStatus.c_str());
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::BeginDisabled(animator && m_SelectedRigGuid.empty());
+    if (VansEditorWidgets::HistoryButton("Create", u8"创建"))
+    {
+        ProjectAssetCreateRequest request;
+        request.directoryPath = m_CreationDirectory.string();
+        request.kind = m_DialogAssetKind;
+        if (animator)
+            request.animationRigGuid = m_SelectedRigGuid;
+        else
+            request.name = m_TimelineName;
+
+        const auto creation = assetAuthoringAPI.CreateProjectAsset(request);
+        if (!creation.success)
+            m_CreationStatus = creation.message;
+        else
+        {
+            Vans::VansEditorSelectionService::Get().SelectAsset(creation.assetPath, "ProjectWindow");
+            VansEditorWindow::OpenAssetForAuthoring(creation.assetPath);
+            VANS_LOG("[Asset] Created " << creation.assetPath);
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndDisabled();
+    VansEditorWidgets::SameLineIfFits(ImGui::CalcTextSize(u8"取消").x + ImGui::GetStyle().FramePadding.x * 2);
+    if (VansEditorWidgets::HistoryButton("Cancel", u8"取消"))
         ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
@@ -194,7 +208,6 @@ void VansGraphics::VansProjectWindow::DrawProjectContents(
     // Project 窗口 (资源浏览器)
     // -------------------------------------------------------------------------
     {
-        const bool contentVisible = ImGui::Begin("Project");
 
         // Determine the browsing root: project directory when loaded,
         // otherwise fall back to the engine's EngineAssets directory.
@@ -207,18 +220,14 @@ void VansGraphics::VansProjectWindow::DrawProjectContents(
         {
             m_CachedRootPath = rootPath;
             m_CurrentDirectory = root.projectLoaded ? root.assetsRootPath : rootPath;
+            m_DirectoryViews.clear();
+            m_AssetDrag.reset();
         }
-
-        if (!contentVisible)
-        {
-            // 保持创建对话框原有 RightPanel ID 上下文，隐藏时仍消费菜单命令。
-            ImGui::BeginChild("RightPanel", ImVec2(0, 0), false);
-            ProcessAssetCreation(assetAuthoringAPI, root);
-            DrawTimelineCreationPopup(assetAuthoringAPI);
-            ImGui::EndChild();
-            ImGui::End();
-            return;
-        }
+        ++m_DirectoryViewFrame;
+        // 只保留最近实际访问的目录视图；失效判断仍由原 API 的不可变快照负责。
+        for (auto entry = m_DirectoryViews.begin(); entry != m_DirectoryViews.end();)
+            if (entry->second.lastUsedFrame + 1 < m_DirectoryViewFrame) entry = m_DirectoryViews.erase(entry);
+            else ++entry;
 
         auto acceptPrefabCreation = [&](const std::filesystem::path& directory)
         {
@@ -233,126 +242,172 @@ void VansGraphics::VansProjectWindow::DrawProjectContents(
             ImGui::EndDragDropTarget();
         };
 
-        ImGui::TextDisabled("%s", m_CurrentDirectory.string().c_str());
-
-        // 目录与网格只重排，原创建、选择、拖放和双击命令保持。
-        ImGui::BeginChild("LeftPanel", ImVec2(std::min(VansEditorTheme::Metrics().browserTreeWidth,
-            ImGui::GetContentRegionAvail().x * 0.3f), 0), false);
+        const bool foldersVisible = ImGui::Begin("Asset Folders");
+        if (foldersVisible)
+        {
+        ImGui::BeginChild("LeftPanel", ImVec2(0, 0), false);
 
         std::function<void(const std::filesystem::path&)> renderTree = [&](const std::filesystem::path& path) {
-            if (!std::filesystem::exists(path)) return;
-            for (const auto& entry : std::filesystem::directory_iterator(path)) {
-                if (entry.is_directory()) {
-                    bool open = ImGui::TreeNode(entry.path().filename().string().c_str());
-                    acceptPrefabCreation(entry.path());
-                    if (ImGui::IsItemClicked()) {
-                        m_CurrentDirectory = entry.path();
-                    }
-                    if (open) {
-                        renderTree(entry.path());
-                        ImGui::TreePop();
-                    }
+            const auto& view = ReadDirectoryView(assetAPI, path);
+            const auto& page = view.snapshot;
+            if (!page->error.empty()) {
+                ImGui::TextDisabled("%s", page->error.c_str());
+                return;
+            }
+            for (const auto index : view.folders) {
+                const auto& entry = page->entries[index];
+                ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanAvailWidth;
+                if (entry.path == m_CurrentDirectory) flags |= ImGuiTreeNodeFlags_Selected;
+                if (entry.path == std::filesystem::path(root.assetsRootPath)) flags |= ImGuiTreeNodeFlags_DefaultOpen;
+                const bool selected = (flags & ImGuiTreeNodeFlags_Selected) != 0;
+                if (selected) ImGui::PushStyleColor(ImGuiCol_HeaderHovered,VansEditorTheme::Color(VansEditorColor::AccentSoft));
+                const bool open = ImGui::TreeNodeEx(entry.name.c_str(), flags, "      %s", entry.name.c_str());
+                if (selected) ImGui::PopStyleColor();
+                const auto folderOrigin=ImGui::GetItemRectMin();
+                DrawEditorIcon(VansEditorIcon::Folder,
+                    ImVec2(folderOrigin.x+ImGui::GetTreeNodeToLabelSpacing(),folderOrigin.y),ImGui::GetTextLineHeight());
+                acceptPrefabCreation(entry.path);
+                if (ImGui::IsItemClicked())
+                    m_CurrentDirectory = entry.path;
+                if (open) {
+                    renderTree(entry.path);
+                    ImGui::TreePop();
                 }
             }
         };
 
-        if (std::filesystem::exists(rootPath)) {
-            if (ImGui::TreeNode(rootLabel.c_str())) {
-                if (ImGui::IsItemClicked()) {
-                    m_CurrentDirectory = rootPath;
-                }
+        if (!rootPath.empty()) {
+            const bool open = ImGui::TreeNodeEx(rootLabel.c_str(),
+                ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth,
+                "      %s", rootLabel.c_str());
+            const auto folderOrigin=ImGui::GetItemRectMin();
+            DrawEditorIcon(VansEditorIcon::Folder,
+                ImVec2(folderOrigin.x+ImGui::GetTreeNodeToLabelSpacing(),folderOrigin.y),ImGui::GetTextLineHeight());
+            if (ImGui::IsItemClicked())
+                m_CurrentDirectory = rootPath;
+            if (open) {
                 renderTree(rootPath);
                 ImGui::TreePop();
             }
         }
         ImGui::EndChild();
+        }
+        ImGui::End();
 
-        ImGui::SameLine();
+        const bool contentVisible = ImGui::Begin("Project");
+        if (!contentVisible)
+        {
+            // 保持创建对话框原有 RightPanel ID 上下文，隐藏时仍消费菜单命令。
+            ImGui::BeginChild("RightPanel", ImVec2(0, 0), false);
+            ProcessAssetCreation(assetAuthoringAPI, root);
+            DrawCreationPopup(assetAuthoringAPI, assetAPI);
+            ImGui::EndChild();
+            ImGui::End();
+            return;
+        }
+
+        ImGui::TextDisabled("%s", m_CurrentDirectory.string().c_str());
 
         // Right Panel: File List
         ImGui::BeginChild("RightPanel", ImVec2(0, 0), false);
 
         ProcessAssetCreation(assetAuthoringAPI, root);
-        DrawTimelineCreationPopup(assetAuthoringAPI);
+        DrawCreationPopup(assetAuthoringAPI, assetAPI);
 
         const float cellSize = VansEditorTheme::Metrics().assetTileWidth + ImGui::GetStyle().ItemSpacing.x;
         const float panelWidth = ImGui::GetContentRegionAvail().x;
         const int columnCount = std::max(1, static_cast<int>(panelWidth / cellSize));
 
+        const auto& view = ReadDirectoryView(assetAPI, m_CurrentDirectory);
+        const auto& page = view.snapshot;
+        if (!page->error.empty())
+            ImGui::TextWrapped("%s", page->error.c_str());
+
         if (ImGui::BeginTable("ProjectAssets", columnCount))
         {
-            if (std::filesystem::exists(m_CurrentDirectory)) {
-                for (const auto& entry : std::filesystem::directory_iterator(m_CurrentDirectory)) {
-                    if (!entry.is_directory()) {
-                        if (entry.path().extension() == ".meta")
-                            continue;
-                        ImGui::TableNextColumn();
-                        ImGui::PushID(entry.path().string().c_str());
-
-                        std::string filename = entry.path().filename().string();
-                        const auto displayType = VansEditorAssetIconCatalog::TypeForDisplayName(
-                            Vans::VansAssetDatabase::SerializedTypeName(Vans::VansAssetDatabase::Classify(entry.path())));
-                        if (VansEditorAssetIconCatalog::Tile(filename.c_str(), entry.path().stem().string().c_str(),
-                            entry.path().extension().string().c_str(), displayType,
-                            Vans::VansEditorSelectionService::Get().AssetPath() == entry.path())) {
-                            Vans::VansEditorSelectionService::Get().SelectAsset(entry.path(), "ProjectWindow");
-                        }
-
-                        if (root.projectLoaded && ImGui::BeginDragDropSource())
-                        {
-                            const Vans::EditorAPI::AssetDragPayload payload =
-                                assetAPI.CreateAssetDragPayload(entry.path().string());
-                            if (payload.available)
-                            {
-                                Vans::EditorObjectHandle handle;
-                                handle.domain = Vans::EditorObjectDomain::ProjectAsset;
-                                handle.guid = payload.guid;
-                                handle.path = payload.sourcePath.empty()
-                                    ? entry.path().string()
-                                    : payload.sourcePath;
-                                handle.displayName = payload.displayName.empty()
-                                    ? filename
-                                    : payload.displayName;
-                                handle.assetType = payload.assetType;
-                                const std::string objectRefPayload = Vans::SerializeEditorObjectHandle(handle);
-                                ImGui::SetDragDropPayload(Vans::VansObjectReferenceDragPayloadType,
-                                    objectRefPayload.c_str(),
-                                    objectRefPayload.size() + 1);
-                                ImGui::TextUnformatted(filename.c_str());
-                            }
-                            else if (!payload.error.empty())
-                                ImGui::TextUnformatted(payload.error.c_str());
-                            ImGui::EndDragDropSource();
-                        }
-
-                        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
-                        {
-							const Vans::VansAssetType assetType =
-								Vans::VansAssetDatabase::Classify(entry.path());
-							const bool gameplayAsset = Vans::VansGameplayAssetSchemaRegistry::IsGameplayAssetType(
-								assetType);
-							if (assetType == Vans::VansAssetType::AnimatorController ||
-								assetType == Vans::VansAssetType::BoneMask ||
-								assetType == Vans::VansAssetType::Timeline ||
-								assetType == Vans::VansAssetType::Prefab || gameplayAsset)
-							{
-								VansEditorWindow::OpenAssetForAuthoring(entry.path().string());
-							}
-							else
-							{
-							std::string readError;
-							if (Vans::VansSceneDocumentLoader::IsSceneDocumentFile(entry.path(), &readError))
-							{
-								std::string scenePath = entry.path().string();
-								VANS_LOG("[Project] Deferring Scene load: " << scenePath);
-								VansEditorWindow::RequestSceneLoad(scenePath);
-							}
-							}
-                        }
-
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", filename.c_str());
-                        ImGui::PopID();
+            ImGuiListClipper clipper;
+            const int rowCount = static_cast<int>((view.files.size() + columnCount - 1) / columnCount);
+            clipper.Begin(rowCount, VansEditorTheme::Metrics().assetTileHeight + ImGui::GetStyle().CellPadding.y * 2);
+            if (m_AssetDrag)
+            {
+                const auto* payload = ImGui::GetDragDropPayload();
+                if (!payload || payload->SourceId != m_AssetDrag->itemId) m_AssetDrag.reset();
+                else
+                {
+                    if (m_AssetDrag->page.lock() != page)
+                    {
+                        const auto found = std::find_if(view.files.begin(), view.files.end(), [&](std::size_t index) {
+                            return page->entries[index].path == m_AssetDrag->path;
+                        });
+                        if (found == view.files.end()) m_AssetDrag.reset();
+                        else { m_AssetDrag->index = static_cast<std::size_t>(found - view.files.begin()); m_AssetDrag->page = page; }
                     }
+                    // 拖拽源离开可见区仍需保活原 item；目录发布后按同一路径重新定位。
+                    if (m_AssetDrag) clipper.IncludeItemByIndex(static_cast<int>(m_AssetDrag->index / columnCount));
+                }
+            }
+            while (clipper.Step())
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+            {
+                ImGui::TableNextRow();
+                for (int column = 0; column < columnCount; ++column)
+                {
+                const std::size_t index = static_cast<std::size_t>(row) * columnCount + column;
+                if (index >= view.files.size()) break;
+                const auto& entry = page->entries[view.files[index]];
+
+                ImGui::TableSetColumnIndex(column);
+                ImGui::PushID(entry.name.c_str());
+                if (VansEditorAssetIconCatalog::Tile(entry.name.c_str(), entry.stem.c_str(),
+                    entry.extension.c_str(), entry.type,
+                    Vans::VansEditorSelectionService::Get().AssetPath() == entry.path))
+                {
+                    Vans::VansEditorSelectionService::Get().SelectAsset(entry.path, "ProjectWindow");
+                }
+
+                const auto itemId = ImGui::GetItemID();
+                if (root.projectLoaded && !entry.assetGuid.empty() && ImGui::BeginDragDropSource())
+                {
+                    m_AssetDrag = AssetDrag{page, entry.path, index, itemId};
+                    Vans::EditorObjectHandle handle;
+                    handle.domain = Vans::EditorObjectDomain::ProjectAsset;
+                    handle.guid = entry.assetGuid;
+                    handle.path = entry.path.string();
+                    handle.displayName = entry.name;
+                    handle.assetType = entry.type;
+                    const std::string payload = Vans::SerializeEditorObjectHandle(handle);
+                    ImGui::SetDragDropPayload(Vans::VansObjectReferenceDragPayloadType,
+                        payload.c_str(), payload.size() + 1);
+                    ImGui::TextUnformatted(entry.name.c_str());
+                    ImGui::EndDragDropSource();
+                }
+                if (ImGui::IsItemHovered())
+                {
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                    {
+                        if (entry.type == Vans::EditorAPI::AssetType::UIScreen ||
+                            entry.type == Vans::EditorAPI::AssetType::UIComponent ||
+                            entry.type == Vans::EditorAPI::AssetType::UIXaml)
+                            VansEditorWindow::OpenUIAssetPreview(entry.path);
+                        else if (entry.opensAuthoring)
+                            VansEditorWindow::OpenAssetForAuthoring(entry.path.string());
+                        else if (Vans::VansSceneDocumentLoader::IsSceneDocumentFile(entry.path))
+                            VansEditorWindow::RequestSceneLoad(entry.path.string());
+                    }
+                    ImGui::SetTooltip("%s", entry.name.c_str());
+                }
+                if (root.projectLoaded && entry.assetGuid.empty() && entry.type != Vans::EditorAPI::AssetType::Unknown &&
+                    ImGui::BeginPopupContextItem("AssetActions"))
+                {
+                    if (ImGui::MenuItem("Import"))
+                    {
+                        const auto result = assetAuthoringAPI.RefreshProjectAssets({entry.path}, true);
+                        if (!result.success)
+                            VANS_LOG_ERROR("[Project] " << result.message);
+                    }
+                    ImGui::EndPopup();
+                }
+                ImGui::PopID();
                 }
             }
             ImGui::EndTable();

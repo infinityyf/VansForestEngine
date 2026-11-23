@@ -27,6 +27,8 @@ namespace VansGraphics
         };
         std::unique_ptr<Vans::ProfileFrame> m_Logical;
         std::unique_ptr<Vans::ProfileFrame> m_Window;
+        uint64_t m_LogicalRevision = UINT64_MAX, m_WindowRevision = UINT64_MAX;
+        double m_WindowBeginUs = 0, m_WindowEndUs = 0;
         uint64_t m_SelectedFrame = UINT64_MAX, m_SelectedEventId = 0;
         uint32_t m_SelectedTrack = 0, m_FilterMask = 0xffffffffu;
         int m_ContextFrames = 3;
@@ -44,15 +46,18 @@ namespace VansGraphics
         unsigned m_VerifySamples[3] = {};
         void AdvanceVerification();
         void DrawProfilerContents();
-        void DrawToolbar();
-        void DrawFrameHistory();
+        void DrawToolbar(bool compact, bool shortPane);
+        void DrawFrameHistory(bool shortPane);
+        void DrawTimelineView(bool shortPane);
         void PrepareWindow();
-        void DrawTimeline();
+        void RefreshWindowSnapshot();
+        void DrawTimeRangeControls();
+        void DrawTimeline(bool shortPane);
         void DrawTrackLane(const Vans::ProfileFrame& frame, const Vans::ProfileTrack& track,
             double beginUs, double endUs, const ImVec2& origin, float width, float& cursorY);
-        void DrawHierarchy();
+        void DrawHierarchy(bool compact = false);
         void DrawRawEvents();
-        void DrawInspector();
+        void DrawInspector(bool compact);
         bool IsVisible(const Vans::ProfileEvent& event) const;
         bool IsCategoryVisible(Vans::ProfileCategory category) const;
         bool PassSearch(const Vans::ProfileEvent& event) const;

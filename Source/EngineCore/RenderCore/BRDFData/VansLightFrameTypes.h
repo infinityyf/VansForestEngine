@@ -4,6 +4,8 @@
 #include "../../../../EngineAssets/Shaders/Lights/LightCapacity.h"
 
 #include <cstdint>
+#include <cstddef>
+#include <vector>
 #include <glm/glm.hpp>
 
 namespace VansGraphics
@@ -12,6 +14,7 @@ namespace VansGraphics
 	inline constexpr uint32_t VANS_MAX_POINT_LIGHTS = LIGHT_MAX_POINT_COUNT;
 	inline constexpr uint32_t VANS_MAX_SPOT_LIGHTS = LIGHT_MAX_SPOT_COUNT;
 	inline constexpr uint32_t VANS_MAX_RECT_LIGHTS = LIGHT_MAX_RECT_COUNT;
+	inline constexpr uint32_t VANS_MAX_RECT_EMISSION_TEXTURES = LIGHT_MAX_RECT_EMISSION_TEXTURE_COUNT;
 
 	enum class VansLightType
 	{
@@ -21,8 +24,16 @@ namespace VansGraphics
 		RECT = 3
 	};
 
-	// CPU/GPU 共享的灯光 ABI；只包含逐帧值，不拥有任何 backend 资源。
-	struct alignas(16) VansDirectionalLight
+	// 光源参数只在灯光准备边界转换，不把场景贡献系数传给 GPU 消费者。
+	struct VansDirectionalLight
+	{
+		glm::vec3 m_Direction{0.0f, 1.0f, 0.0f};
+		glm::vec3 m_Color{1.0f};
+		float m_Intensity = 1.0f;
+		float m_SceneDirectScale = 1.0f;
+	};
+
+	struct alignas(16) VansDirectionalLightGPU
 	{
 		glm::vec3 m_Direction;
 		alignas(16) glm::vec3 m_Color;
@@ -51,14 +62,22 @@ namespace VansGraphics
 
 	struct VansCelestialLightingState
 	{
-		glm::vec3 sunDirection = glm::vec3(0.0f, 1.0f, 0.0f);
-		glm::vec3 moonDirection = glm::vec3(0.0f, -1.0f, 0.0f);
 		glm::vec3 direction = glm::vec3(0.0f, 1.0f, 0.0f);
 		glm::vec3 color = glm::vec3(1.0f);
-		float intensity = 1.0f;
-		float skyDiffuseScale = 1.0f;
-		float moonBlend = 0.0f;
+		float intensity = 0.0f;
 	};
+
+	struct VansPreparedDirectionalLighting
+	{
+		VansCelestialLightingState mainCelestial;
+		std::vector<VansDirectionalLightGPU> sceneLights;
+		bool valid = false;
+	};
+
+	static_assert(offsetof(VansDirectionalLightGPU, m_Color) == 16);
+	static_assert(offsetof(VansDirectionalLightGPU, m_Intensity) == 32);
+	static_assert(offsetof(VansDirectionalLightGPU, m_ShadowMatrix) == 48);
+	static_assert(sizeof(VansDirectionalLightGPU) == 48 + LIGHT_CASCADE_COUNT * 64 + 5 * 16);
 
 	struct alignas(16) VansPointLight
 	{
@@ -85,7 +104,25 @@ namespace VansGraphics
 		float m_pad0;
 	};
 
-	struct alignas(16) VansRectLight
+	// 作者流明只在 LightManager 构建 prepared frame 时换算，不能把 GPU 辐亮度回写作者值。
+	struct VansRectLight
+	{
+		glm::vec3 m_Position{0.0f};
+		float m_HalfWidth = 0.5f;
+		glm::vec3 m_Normal{0.0f, 0.0f, 1.0f};
+		float m_HalfHeight = 0.5f;
+		glm::vec3 m_Right{1.0f, 0.0f, 0.0f};
+		float m_Range = 10.0f;
+		glm::vec3 m_Up{0.0f, 1.0f, 0.0f};
+		float m_LuminousFluxLumens = 0.0f;
+		glm::vec3 m_Color{1.0f};
+		float m_TwoSided = 0.0f;
+		float m_TextureSlot = -1.0f;
+		float m_TexLodBias = 0.0f;
+		glm::vec2 m_WorldScale{1.0f};
+	};
+
+	struct alignas(16) VansRectLightGPU
 	{
 		glm::vec3 m_Position;
 		float m_HalfWidth;
@@ -98,14 +135,14 @@ namespace VansGraphics
 		glm::vec3 m_Color;
 		float m_TwoSided;
 		uint32_t m_ShadowMetaIndex;
-		float m_AttenuationExp;
+		float m_pad0;
 		float m_TextureSlot;
 		float m_TexLodBias;
 	};
 
 	static_assert(sizeof(VansPointLight) == 48, "VansPointLight must match GLSL std430 layout");
 	static_assert(sizeof(VansSpotLight) == 80, "VansSpotLight must match GLSL std430 layout");
-	static_assert(sizeof(VansRectLight) == 96, "VansRectLight must match GLSL std430 layout");
+	static_assert(sizeof(VansRectLightGPU) == 96, "VansRectLightGPU must match GLSL std430 layout");
 
 	struct VansPunctualShadowRegistration
 	{

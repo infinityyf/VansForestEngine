@@ -17,12 +17,13 @@ namespace VansGraphics
 {
     struct VansVKCascadeShadowCasterKey
     {
-        std::uint64_t identity=0,geometryRevision=0,shaderHash=0,pipelineHash=0;
+        VansRenderProxyHandle proxy;
+        std::uint64_t geometryRevision=0,shaderHash=0,pipelineHash=0;
         VansGeometryKey geometry;
         glm::mat4 model{1.0f};
         bool operator==(const VansVKCascadeShadowCasterKey& other) const
         {
-            return identity==other.identity && geometryRevision==other.geometryRevision && shaderHash==other.shaderHash &&
+            return proxy==other.proxy && geometryRevision==other.geometryRevision && shaderHash==other.shaderHash &&
                 pipelineHash==other.pipelineHash && geometry==other.geometry && std::memcmp(&model,&other.model,sizeof(model))==0;
         }
     };
@@ -52,8 +53,10 @@ namespace VansGraphics
             m_ViewMembers.assign(sources/64+(sources%64!=0),0);
         }
         template<class BuildKey>
-        bool Observe(std::size_t source,const void* identity,const VansDrawPacket& packet,BuildKey&& build)
+        bool Observe(std::size_t source,const void* identity,const VansDrawPacket& packet,BuildKey&& build,
+            const VansVKCascadeShadowCasterKey** current=nullptr)
         {
+            if (current) *current=nullptr;
             if (source>=m_Entries.size()) return false;
             auto& members=m_ViewMembers[source/64];
             const auto bit=std::uint64_t(1)<<(source%64);
@@ -69,6 +72,7 @@ namespace VansGraphics
             entry.key.pipelineHash=packet.pipelineHash;
             entry.key.geometry=packet.geometry;
             members|=bit;
+            if (current) *current=&entry.key;
             return true;
         }
         void AppendCurrentView(std::vector<VansVKCascadeShadowCasterKey>& output)
@@ -107,23 +111,22 @@ namespace VansGraphics
     {
         VansVKCascadeShadowKey key;
         VansVKCascadeShadowFrameKeys sourceKeys;
-        std::vector<std::uint8_t> isStatic;
+        VansPreparedShadowDraw prepared;
         std::vector<VansDrawBatch> staticBatches,dynamicBatches;
-        std::uint64_t staticIndices=0;
         // 严格分割原实例区间，沿用既有 GPU 上传基址，不重排或重复上传实例。
-        bool Partition(const std::vector<VansDrawBatch>& batches)
+        bool Partition(const VansDrawSubmissionList& submission)
         {
             staticBatches.clear();dynamicBatches.clear();
-            for (const auto& batch:batches)
+            for (const auto& batch:submission.batches)
             {
-                if (batch.packetIndex>isStatic.size() || batch.instanceCount>isStatic.size()-batch.packetIndex ||
+                if (batch.packetIndex>submission.packets.size() || batch.instanceCount>submission.packets.size()-batch.packetIndex ||
                     batch.instanceCount>std::numeric_limits<std::uint32_t>::max()-batch.firstInstance)
                     return false;
                 std::uint32_t offset=0;
                 while (offset<batch.instanceCount)
                 {
-                    const auto start=offset;const bool selected=isStatic[batch.packetIndex+offset]!=0;
-                    while (++offset<batch.instanceCount && (isStatic[batch.packetIndex+offset]!=0)==selected) {}
+                    const auto start=offset;const bool selected=submission.packets[batch.packetIndex+offset].isStaticShadowCaster;
+                    while (++offset<batch.instanceCount && submission.packets[batch.packetIndex+offset].isStaticShadowCaster==selected) {}
                     (selected?staticBatches:dynamicBatches).push_back({batch.packetIndex+start,batch.firstInstance+start,offset-start});
                 }
             }

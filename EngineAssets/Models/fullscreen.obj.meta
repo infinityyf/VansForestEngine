@@ -1,0 +1,20 @@
+{
+    "guid": "2c86c128-f3f0-4dbd-9e4e-0f0f0a61c9d1",
+    "importer": "ModelImporter",
+    "version": 1,
+    "settings": {
+        "scaleFactor": 1,
+        "sourceUpAxis": "auto",
+        "sourceUnit": "auto",
+        "generateNormals": "ifMissing",
+        "generateTangents": false,
+        "flipUV": true,
+        "importMaterials": false,
+        "importAnimations": false,
+        "keepCpuMeshData": false,
+        "buildRayTracingData": false,
+        "collision": "none",
+        "loadMultiMesh": false
+    },
+    "subAssets": {}
+}

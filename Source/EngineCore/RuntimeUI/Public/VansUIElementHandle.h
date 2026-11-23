@@ -35,7 +35,8 @@ namespace VansRuntime
         // 字符串属性入口：Text/Visible/Opacity、Canvas.Left/Top、Width/Height、
         // TranslateX/Y 和 Rotation（度）。旋转会复用 XAML 的 RotateTransform，
         // 保留其旋转中心；没有该变换时按 RenderTransformOrigin 旋转。
-        void SetProperty(const std::string& property, const std::string& value);
+        // 未知/不适用属性或非法值返回 false，不修改控件；Width/Height、Canvas.Left/Top 的 auto 保留自动布局。
+        bool SetProperty(const std::string& property, const std::string& value);
 		bool TryGetProperty(const std::string& property, std::string& value) const;
 
     private:

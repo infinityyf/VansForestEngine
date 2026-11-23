@@ -3,6 +3,7 @@
 #include "VansTimelineTypes.h"
 
 #include <optional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -104,6 +105,8 @@ struct VansTimelineSection
 	VansTimelineTick durationTicks = 1;
 	VansTimelineTick sourceInTick = 0;
 	VansTimelineTick sourceOutTick = -1;
+	// 源时钟的已播放偏移；分割/修剪保留循环相位，缩放不改变该偏移。
+	double sourceOffsetTicks = 0.0;
 	double playRate = 1.0;
 	bool reverse = false;
 	VansTimelineLoopMode loopMode = VansTimelineLoopMode::None;
@@ -124,6 +127,16 @@ struct VansTimelineSection
 	std::optional<VansSerializedValue> extensionData;
 	std::vector<VansTimelineChannel> channels;
 	std::vector<VansTimelineRange> ranges;
+
+	VansTimelineTick KeyEndTick() const
+	{
+		// 完整源曲线可包含播放窗口外的插值邻点；修剪不能使这些键失效。
+		auto end = sourceOutTick > durationTicks ? sourceOutTick : durationTicks;
+		for (const auto& channel : channels)
+			for (const auto& key : channel.keys)
+				if (key.tick >= end && key.tick < std::numeric_limits<VansTimelineTick>::max()) end = key.tick + 1;
+		return end;
+	}
 };
 
 struct VansTimelineTrack

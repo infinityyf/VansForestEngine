@@ -30,5 +30,6 @@ namespace Vans::EditorAPI
 			const VansEngine::VansPhysicsTiming& timing) = 0;
 		virtual bool SetCurrentProjectScenePath(const std::string& scenePath) = 0;
 		virtual std::string GetProjectRootPath() const = 0;
+		virtual const std::vector<std::string>& GetProjectScriptSearchPaths() const = 0;
 	};
 }

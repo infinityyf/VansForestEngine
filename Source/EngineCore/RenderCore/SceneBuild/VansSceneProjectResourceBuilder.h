@@ -16,7 +16,7 @@ namespace VansGraphics
         VansSceneTextureUsageCollector(const VansScene& scene, const VansRenderViewSnapshot& view,
             std::vector<VansTextureStreamDemand>& output);
         void Observe(const VansRenderNode& node, const VansMesh* mesh,
-            const VansRenderMainCameraCullInput& visibility) const;
+            VansMainCameraCullClass cullClass, const VansRenderBounds& bounds) const;
 
     private:
         const VansRenderViewSnapshot& m_View;
@@ -69,7 +69,8 @@ namespace VansGraphics
             FixedTextureAccess access);
         static bool ResolveImportedTextureForBinding(VansScene& scene, const std::string& path, bool srgb,
             VansTexture*& texture, std::string& error);
-        static bool IncludeImportedModelTextures(VansScene& scene, const Vans::VansSerializedValue& document,
+        static bool IncludeImportedModelTextures(VansScene& scene, const Vans::VansProjectManager& project,
+            const Vans::VansSerializedValue& document,
             std::vector<Vans::VansSceneTextureResourceRequest>& textures, std::string& error);
 
 		static bool LoadMeshes(
@@ -83,13 +84,6 @@ namespace VansGraphics
 			VansScene& scene,
 			const std::string& pathPrefix,
 			VkDevice& device);
-
-		static bool RegisterShaders(
-			VansScene& scene,
-			const std::vector<Vans::VansSceneShaderResourceRequest>& shaders,
-			const Vans::VansSceneResourceLoadContext& loadContext,
-			VkDevice& device,
-			bool loadRegisteredShaders = true);
 
 		static bool LoadTextures(
 			VansScene& scene,

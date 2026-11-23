@@ -493,6 +493,26 @@ std::string VansPrefabResolver::InstanceObjectGuid(const VansSerializedValue& in
         (component ? "component/" : "entity/") + localId).ToString();
 }
 
+namespace
+{
+VansSerializedValue InstantiateValidatedPrefab(
+    const VansPrefabAsset& asset, const VansSerializedValue& instance)
+{
+    VansSerializedValue candidate = LocalSerializedEntities(asset, instance);
+    const auto identities = CompleteSerializedIdentityMap(asset, candidate, instance);
+    std::string error;
+    Require(RemapSceneObjectGraph(candidate, identities, error), error);
+    auto* root = FindSerializedId(candidate, identities.entities.at(asset.rootEntity));
+    Require(root != nullptr, "Instantiated prefab root is unavailable");
+    const auto* placement = FindObjectField(instance, "placement");
+    SetSerializedObjectField(*root, "parent", *FindObjectField(*placement, "parent"));
+    auto& transform = SerializedTransform(*root);
+    SetSerializedObjectField(transform, "position", *FindObjectField(*placement, "position"));
+    SetSerializedObjectField(transform, "rotation", *FindObjectField(*placement, "rotation"));
+    return candidate;
+}
+}
+
 bool VansPrefabResolver::Instantiate(const VansPrefabAsset& asset, const VansSerializedValue& instance,
     VansSerializedValue& entities, std::string& error)
 {
@@ -501,25 +521,13 @@ bool VansPrefabResolver::Instantiate(const VansPrefabAsset& asset, const VansSer
         std::string validation;
         Require(VansPrefabCodec::Validate(asset, validation), validation);
         ValidateSerializedInstance(instance);
-        VansSerializedValue candidate = LocalSerializedEntities(asset, instance);
-        const auto identities = CompleteSerializedIdentityMap(asset, candidate, instance);
-        Require(RemapSceneObjectGraph(candidate, identities, validation), validation);
-        VansSerializedValue* root = FindSerializedId(
-            candidate, identities.entities.at(asset.rootEntity));
-        Require(root != nullptr, "Instantiated prefab root is unavailable");
-        const VansSerializedValue* placement = FindObjectField(instance, "placement");
-        SetSerializedObjectField(*root, "parent", *FindObjectField(*placement, "parent"));
-        VansSerializedValue& transform = SerializedTransform(*root);
-        SetSerializedObjectField(
-            transform, "position", *FindObjectField(*placement, "position"));
-        SetSerializedObjectField(
-            transform, "rotation", *FindObjectField(*placement, "rotation"));
-        entities = std::move(candidate);
+        entities = InstantiateValidatedPrefab(asset, instance);
     }, error);
 }
 
 bool VansPrefabResolver::ResolveScene(const VansSerializedValue& authoring, const VansPrefabLookup& lookup,
-    VansSerializedValue& resolved, std::string& error, VansPrefabSceneIndex* index)
+    VansSerializedValue& resolved, std::string& error, VansPrefabSceneIndex* index,
+    SceneDiagnostics* documentDiagnostics)
 {
     return Try([&]
     {
@@ -542,10 +550,16 @@ bool VansPrefabResolver::ResolveScene(const VansSerializedValue& authoring, cons
                 Require(instanceIds.insert(instanceId).second,
                     "Duplicate prefab instance identity");
                 Require(static_cast<bool>(lookup), "Prefab asset lookup unavailable");
-                const auto asset = lookup(assetGuid);
-                Require(asset != nullptr, "Prefab asset unavailable: " + assetGuid);
-                VansSerializedValue objects; std::string reason;
-                Require(Instantiate(*asset, record, objects, reason), reason);
+                auto entry = nextIndex.assets.find(assetGuid);
+                if (entry == nextIndex.assets.end())
+                {
+                    auto asset = lookup(assetGuid);
+                    Require(asset != nullptr, "Prefab asset unavailable: " + assetGuid);
+                    std::string validation;
+                    Require(VansPrefabCodec::Validate(*asset, validation), validation);
+                    entry = nextIndex.assets.emplace(assetGuid, std::move(asset)).first;
+                }
+                auto objects = InstantiateValidatedPrefab(*entry->second, record);
                 Require(objects.kind == VansSerializedValue::Kind::Array,
                     "Instantiated prefab objects must be an array");
                 if (index)
@@ -561,8 +575,12 @@ bool VansPrefabResolver::ResolveScene(const VansSerializedValue& authoring, cons
                 ++instanceIndex;
             }
         }
-        const auto diagnostics = VansSceneSchema::ValidateEntityGraph(ToJson(*sceneEntities));
+        const auto validationRoot = documentDiagnostics ? ToJson(scene) : ToJson(*sceneEntities);
+        const auto& entities = documentDiagnostics ? validationRoot.at("entities") : validationRoot;
+        const auto diagnostics = VansSceneSchema::ValidateEntityGraph(entities);
         Require(diagnostics.empty(), diagnostics.empty() ? "" : diagnostics.front().message);
+        if (documentDiagnostics)
+            *documentDiagnostics = VansSceneSchema::ValidateSceneHeader(validationRoot);
         resolved = std::move(scene);
         if (index) *index = std::move(nextIndex);
     }, error);

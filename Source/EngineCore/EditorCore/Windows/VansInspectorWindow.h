@@ -11,11 +11,13 @@ class IAudioEditorAPI;
 
 namespace VansGraphics
 {
+class VansEditorSceneDocumentSession;
 class VansInspectorWindow final : public VansBaseWindowComponent
 {
 public:
-    explicit VansInspectorWindow(Vans::EditorAPI::IAudioEditorAPI& audioAPI);
+    VansInspectorWindow(Vans::EditorAPI::IAudioEditorAPI& audioAPI, VansEditorSceneDocumentSession& sceneDocuments);
     ~VansInspectorWindow() override;
+    bool HasPendingEntityDraft() const;
 
 private:
     void ShowWindow(Vans::EditorAPI::IEngineEditorAPI&) override;

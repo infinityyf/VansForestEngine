@@ -70,6 +70,18 @@ namespace VansEngine
         glm::vec3 m_PositionOffset  = { 0.0f, 0.0f, 0.0f };
     };
 
+    struct VansCharacterCapsuleState
+    {
+        glm::vec3 center;
+        glm::vec3 axis;
+        float radius;
+        float halfHeight;
+        float walkableFloorCosine;
+        std::string collisionLayer;
+        uint32_t transformId;
+        bool crouched;
+    };
+
     // ── 角色控制器节点 ────────────────────────────────────────────────────
     // 封装原生 capsule controller，并负责在每帧将物理位置
     // 同步回 Vans::VansTransformStore。
@@ -124,7 +136,7 @@ namespace VansEngine
         VansCharacterMotionFlushResult FlushMoveAndSync();
 
         // ── 瞬移 ─────────────────────────────────────────────────────────
-        // pos 为胶囊中心坐标（忽略 positionOffset）；调用方持有 SimulationMutex。
+        // pos 为胶囊中心坐标（忽略 positionOffset）。控制器负责同步到物理模拟。
         void SetPosition(const glm::vec3& pos);
 		bool SeedMotionVelocity(const glm::vec3& velocityWorld);
 		// Seed the next locomotion preparation after an externally controlled move.
@@ -134,16 +146,20 @@ namespace VansEngine
 		bool InitializeContactState(bool preferGrounded);
 
         // Resize the capsule cylinder while keeping its foot and Transform origin fixed.
-        // Caller holds SimulationMutex; growing fails if the target shape is obstructed.
+        // Growing fails if the target shape is obstructed.
         bool ResizeCapsule(float cylinderHeight, std::optional<bool> crouched = std::nullopt);
         // 只查询目标高度的空间；不修改胶囊、脚底、接触状态或 crouched 标志。
         bool CanResizeCapsule(float cylinderHeight) const;
 
         // ── 状态查询 ──────────────────────────────────────────────────────
-        glm::vec3 GetPosition() const;          // 返回胶囊中心坐标
+        // Main 阶段与已持锁的物理批处理直接读取 CCT 中心。
+        glm::vec3 GetPosition() const;
+        // 独立调用点通过这些快照与物理模拟同步。
+        glm::vec3 CaptureCapsuleCenter() const;
+        VansCharacterCapsuleState CaptureCapsuleState() const;
         bool IsGrounded() const;                // COLLISION_DOWN 标志
         bool IsCrouched() const;
-        // 可在脚本状态切换时关闭/恢复胶囊与场景的碰撞；调用方持有 SimulationMutex。
+        // 关闭/恢复胶囊与场景的碰撞。
         void SetCollisionEnabled(bool enabled);
         bool IsCollisionEnabled() const { return m_CollisionEnabled; }
         // [迁移到 VansNode] IsEnabled 由基类提供
@@ -151,7 +167,7 @@ namespace VansEngine
         const CharControllerProperties& GetProperties() const { return m_Properties; }
 
         // ── Transform 同步（编辑器瞬移用）────────────────────────────────
-        // 将 Vans::VansTransformStore 当前位置推送到 PhysX；调用方持有 SimulationMutex。
+        // 将 Vans::VansTransformStore 当前位置推送到 PhysX。
         void SyncControllerFromTransform();
 
         // ── Ragdoll 接管接口 ────────────────────────────────────────
@@ -175,6 +191,8 @@ namespace VansEngine
 
     private:
         struct NativeState;
+        void SetPositionLocked(const glm::vec3& pos);
+        bool CanResizeCapsuleLocked(float cylinderHeight) const;
 
         // ── 将 PhysX 当前胶囊位置写回 Vans::VansTransformStore ─────────────────
         // （胶囊中心 - positionOffset = Transform 原点）

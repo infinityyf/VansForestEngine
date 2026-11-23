@@ -38,6 +38,7 @@ struct VansPcgSpline
     std::string name;
     VansPcgSplineKind kind = VansPcgSplineKind::Road;
     VansPcgRoadRenderMode roadRenderMode = VansPcgRoadRenderMode::Mesh;
+    bool junctionFusionEnabled = false;
     bool enabled = true;
     bool locked = false;
     int priority = 0;

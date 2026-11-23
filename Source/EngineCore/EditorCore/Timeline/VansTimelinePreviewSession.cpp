@@ -67,7 +67,6 @@ bool VansTimelinePreviewSession::Start(const VansTimelineAsset& asset, std::stri
 		m_State = VansTimelinePreviewState::Faulted;
 		return false;
 	}
-	m_Asset = asset;
 	EditorAPI::TimelinePreviewStartRequest request;
 	request.previewId = m_SessionId;
 	request.canonicalJson = VansTimelineSerialization::Encode(asset).dump();
@@ -78,36 +77,38 @@ bool VansTimelinePreviewSession::Start(const VansTimelineAsset& asset, std::stri
 	const EditorAPI::TimelinePreviewResult result = m_EditorAPI->StartTimelinePreview(request);
 	if (!result.success)
 	{
-		m_LastError = error = result.message.empty() ? "Timeline preview could not start" : result.message;
+		error = result.message.empty() ? "Timeline preview could not start" : result.message;
 		m_State = VansTimelinePreviewState::Faulted;
 		return false;
 	}
 	m_CurrentTick = result.currentTick;
-	m_ResolvedOwnerEntityGuid = result.ownerEntityGuid;
-	m_State = VansTimelinePreviewState::Ready;
-	m_LastError.clear();
-	return ConfigurePlayback(m_PlaybackDirection, m_LoopPlaybackRange, error);
+	m_State = ConvertState(result.state);
+	return ConfigurePlayback(error);
 }
 
-bool VansTimelinePreviewSession::ConfigurePlayback(
-	int direction,
-	bool loopPlaybackRange,
-	std::string& error)
+bool VansTimelinePreviewSession::SetOptions(bool safeEvents, bool includeSubTimelines, std::string& error)
+{
+	m_SafeEvents = safeEvents;
+	m_IncludeSubTimelines = includeSubTimelines;
+	return ConfigurePlayback(error);
+}
+
+bool VansTimelinePreviewSession::ConfigurePlayback(std::string& error)
 {
 	error.clear();
-	m_PlaybackDirection = direction < 0 ? -1 : 1;
-	m_LoopPlaybackRange = loopPlaybackRange;
 	if (!m_EditorAPI || m_SessionId.empty())
 		return true;
 	EditorAPI::TimelinePreviewPlaybackRequest request;
 	request.previewId = m_SessionId;
 	request.direction = m_PlaybackDirection;
 	request.loopPlaybackRange = m_LoopPlaybackRange;
+	request.safeEvents = m_SafeEvents;
+	request.includeSubTimelines = m_IncludeSubTimelines;
 	const EditorAPI::TimelinePreviewResult result =
 		m_EditorAPI->ConfigureTimelinePreviewPlayback(request);
 	if (!result.success)
 	{
-		m_LastError = error = result.message.empty()
+		error = result.message.empty()
 			? "Timeline preview playback settings were rejected" : result.message;
 		m_State = VansTimelinePreviewState::Faulted;
 		return false;
@@ -123,18 +124,17 @@ bool VansTimelinePreviewSession::Refresh(const VansTimelineAsset& asset, std::st
 	const bool wasPlaying = m_State == VansTimelinePreviewState::Playing;
 	if (m_EditorAPI && !m_SessionId.empty()) m_EditorAPI->StopTimelinePreview(m_SessionId);
 	if (!Start(asset, error)) return false;
-	if (!Seek(tick, error)) return false;
-	return !wasPlaying || Play(error);
+	if (!Seek(tick, error, false)) return false;
+	return !wasPlaying || Play(m_CurrentTick, error);
 }
 
-bool VansTimelinePreviewSession::Play(std::string& error)
+bool VansTimelinePreviewSession::Play(VansTimelineTick tick, std::string& error)
 {
 	error.clear();
 	if (!m_EditorAPI) { error = "Timeline preview is detached"; return false; }
-	if (m_State == VansTimelinePreviewState::Detached || m_State == VansTimelinePreviewState::Faulted)
-		if (!Start(m_Asset, error)) return false;
+	if (tick != m_CurrentTick && !Seek(tick, error, false)) return false;
 	const auto result = m_EditorAPI->PlayTimelinePreview(m_SessionId);
-	if (!result.success) { m_LastError = error = result.message; m_State = VansTimelinePreviewState::Faulted; return false; }
+	if (!result.success) { error = result.message; m_State = VansTimelinePreviewState::Faulted; return false; }
 	m_State = ConvertState(result.state);
 	m_CurrentTick = result.currentTick;
 	return true;
@@ -145,22 +145,21 @@ bool VansTimelinePreviewSession::Pause(std::string& error)
 	error.clear();
 	if (!m_EditorAPI) { error = "Timeline preview is detached"; return false; }
 	const auto result = m_EditorAPI->PauseTimelinePreview(m_SessionId);
-	if (!result.success) { m_LastError = error = result.message; return false; }
+	if (!result.success) { error = result.message; return false; }
 	m_State = ConvertState(result.state);
 	m_CurrentTick = result.currentTick;
 	return true;
 }
 
-bool VansTimelinePreviewSession::Seek(VansTimelineTick tick, std::string& error)
+bool VansTimelinePreviewSession::Seek(VansTimelineTick tick, std::string& error, bool allowSafeEdges)
 {
 	error.clear();
 	if (!m_EditorAPI) { error = "Timeline preview is detached"; return false; }
 	m_State = VansTimelinePreviewState::Scrubbing;
-	const auto result = m_EditorAPI->SeekTimelinePreview(m_SessionId, tick, m_SafeEvents);
-	if (!result.success) { m_LastError = error = result.message; m_State = VansTimelinePreviewState::Faulted; return false; }
+	const auto result = m_EditorAPI->SeekTimelinePreview(m_SessionId, tick, m_SafeEvents && allowSafeEdges);
+	if (!result.success) { error = result.message; m_State = VansTimelinePreviewState::Faulted; return false; }
 	m_CurrentTick = result.currentTick;
-	m_State = result.state == EditorAPI::TimelinePreviewState::Playing
-		? VansTimelinePreviewState::Playing : VansTimelinePreviewState::Paused;
+	m_State = ConvertState(result.state);
 	return true;
 }
 
@@ -175,17 +174,18 @@ void VansTimelinePreviewSession::RestoreAndDetach()
 	m_SessionId.clear();
 	m_SourceAssetPath.clear();
 	m_OwnerEntityGuid.clear();
-	m_ResolvedOwnerEntityGuid.clear();
 	m_State = VansTimelinePreviewState::Detached;
 	m_CurrentTick = 0;
 }
 
-void VansTimelinePreviewSession::Poll()
+bool VansTimelinePreviewSession::Poll()
 {
-	if (!m_EditorAPI || m_SessionId.empty()) return;
+	if (!m_EditorAPI || m_SessionId.empty()) return false;
 	const auto result = m_EditorAPI->GetTimelinePreview(m_SessionId);
-	if (!result.success) return;
+	if (!result.success) return false;
 	m_State = ConvertState(result.state);
 	m_CurrentTick = result.currentTick;
+	return result.state != EditorAPI::TimelinePreviewState::Detached &&
+		result.state != EditorAPI::TimelinePreviewState::Error;
 }
 }

@@ -41,18 +41,13 @@ void VansVideoManager::Load(const std::vector<Vans::VansSceneVideoResourceReques
             continue;
         }
 
-        if (m_Videos.count(name) > 0)
+        auto named = m_Videos.find(name);
+        auto* previous = named == m_Videos.end() ? nullptr : named->second.get();
+        const auto oldAssetIndex = FindRuntimeIndex(entry.assetGuid);
+        if (oldAssetIndex != InvalidRuntimeIndex && GetByRuntimeIndex(oldAssetIndex) != previous)
         {
-            VANS_LOG_WARN("[VansVideoManager] Duplicate video name, replacing: " << name);
-            VansVideoTexture* replaced = m_Videos[name].get();
-			auto runtimeIt = std::find(
-				m_RuntimeVideos.begin(), m_RuntimeVideos.end(), replaced);
-            for (auto it = m_VideosByAssetGuid.begin(); it != m_VideosByAssetGuid.end();)
-                it = it->second == replaced ? m_VideosByAssetGuid.erase(it) : std::next(it);
-            m_Videos[name]->Close();
-            m_Videos.erase(name);
-			if (runtimeIt != m_RuntimeVideos.end())
-				*runtimeIt = nullptr;
+            VANS_LOG_ERROR("[VansVideoManager] Video asset GUID has multiple names: " << entry.assetGuid);
+            continue;
         }
 
         auto videoTex = std::make_unique<VansVideoTexture>();
@@ -62,17 +57,26 @@ void VansVideoManager::Load(const std::vector<Vans::VansSceneVideoResourceReques
             continue;
         }
 
-        VANS_LOG("[VansVideoManager] Loaded video texture: name=" << name << " path=" << absPath);
-        VansVideoTexture* loaded = videoTex.get();
-        m_Videos.emplace(name, std::move(videoTex));
-		auto emptyRuntimeIt = std::find(
-			m_RuntimeVideos.begin(), m_RuntimeVideos.end(), nullptr);
-		if (emptyRuntimeIt == m_RuntimeVideos.end())
-			m_RuntimeVideos.push_back(loaded);
-		else
-			*emptyRuntimeIt = loaded;
+        auto* loaded = videoTex.get();
+        loaded->m_ResourceId = m_NextResourceId++;
+        uint32_t index = static_cast<uint32_t>(m_RuntimeVideos.size());
+        if (previous)
+        {
+            const auto slot = std::find(m_RuntimeVideos.begin(), m_RuntimeVideos.end(), previous);
+            index = static_cast<uint32_t>(std::distance(m_RuntimeVideos.begin(), slot));
+            *slot = loaded;
+            for (auto it = m_VideosByAssetGuid.begin(); it != m_VideosByAssetGuid.end();)
+                it = it->second == index ? m_VideosByAssetGuid.erase(it) : std::next(it);
+            named->second = std::move(videoTex);
+        }
+        else
+        {
+            m_Videos.emplace(name, std::move(videoTex));
+            m_RuntimeVideos.push_back(loaded);
+        }
         if (!entry.assetGuid.empty())
-            m_VideosByAssetGuid[entry.assetGuid] = loaded;
+            m_VideosByAssetGuid.emplace(entry.assetGuid, index);
+        VANS_LOG("[VansVideoManager] Loaded video texture: name=" << name << " path=" << absPath);
     }
 }
 
@@ -89,16 +93,13 @@ VansVideoTexture* VansVideoManager::Get(const std::string& name) const
 
 VansVideoTexture* VansVideoManager::GetByAssetGuid(const std::string& assetGuid) const
 {
-    const auto it = m_VideosByAssetGuid.find(assetGuid);
-    return it == m_VideosByAssetGuid.end() ? nullptr : it->second;
+    return GetByRuntimeIndex(FindRuntimeIndex(assetGuid));
 }
 
-std::uint32_t VansVideoManager::FindRuntimeIndex(const VansVideoTexture* video) const
+std::uint32_t VansVideoManager::FindRuntimeIndex(const std::string& assetGuid) const
 {
-	const auto it = std::find(m_RuntimeVideos.begin(), m_RuntimeVideos.end(), video);
-	return it == m_RuntimeVideos.end()
-		? InvalidRuntimeIndex
-		: static_cast<std::uint32_t>(std::distance(m_RuntimeVideos.begin(), it));
+    const auto it = m_VideosByAssetGuid.find(assetGuid);
+    return it == m_VideosByAssetGuid.end() ? InvalidRuntimeIndex : it->second;
 }
 
 VansVideoTexture* VansVideoManager::GetByRuntimeIndex(std::uint32_t index) const
@@ -132,7 +133,7 @@ const std::vector<VansVideoFrameUpload>& VansVideoManager::RecordPendingUploads(
     for (const auto& binding : bindings)
     {
         if (!GetByRuntimeIndex(binding.videoRuntimeIndex) || binding.rectLightLayer < 0 ||
-            binding.rectLightLayer >= VANS_MAX_RECT_LIGHTS)
+            binding.rectLightLayer >= VANS_MAX_RECT_EMISSION_TEXTURES)
             throw std::invalid_argument("Invalid rect-light video binding");
         const uint32_t bit = 1u << binding.rectLightLayer;
         if (assignedLayers & bit)
@@ -204,16 +205,13 @@ void VansVideoManager::PauseAll()
 }
 
 // ===========================================================================
-// PlayAll — 恢复所有视频播放（场景加载完成后调用）
+// 场景装配成功后应用项目视频的自动播放设置。
 // ===========================================================================
-void VansVideoManager::PlayAll()
+void VansVideoManager::ResumeAutoplay()
 {
-    for (auto& [name, videoTex] : m_Videos)
-    {
-        if (videoTex)
-            videoTex->Play();
-    }
-    VANS_LOG("[VansVideoManager] 所有视频已恢复播放");
+    for (auto* video : m_RuntimeVideos)
+        if (video->m_AutoPlay)
+            video->Play();
 }
 
 // ===========================================================================

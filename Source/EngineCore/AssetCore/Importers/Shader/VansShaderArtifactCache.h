@@ -12,6 +12,14 @@ namespace Vans
 {
 	class VansDirectoryMount;
 
+	struct VansShaderArtifactSelection
+	{
+		std::string programId;
+		std::filesystem::path artifactRoot;
+		std::string artifactKey;
+		std::uint64_t binaryHash = 0;
+	};
+
 	struct VansShaderArtifactPrepareResult
 	{
 		VansShaderCompileResult compileResult;
@@ -22,6 +30,11 @@ namespace Vans
 		bool cacheHit = false;
 		bool compiled = false;
 		bool fallbackActive = false;
+
+		VansShaderArtifactSelection Selection() const
+		{
+			return {compileResult.programId, artifactRoot, artifactKey, binaryHash};
+		}
 	};
 
 	struct VansShaderArtifactCacheStats
@@ -32,11 +45,6 @@ namespace Vans
 		std::uint64_t compileFailures = 0;
 	};
 
-	struct VansShaderCookProgram
-	{
-		std::string programId;
-		std::filesystem::path artifactRoot;
-	};
 
 	// Portable source-to-SPIR-V artifact cache. Artifacts are immutable and
 	// content addressed. The active pointer is only committed after the caller
@@ -50,9 +58,13 @@ namespace Vans
 			const VansShaderCompileRequest& request,
 			bool allowFallbackToActive = true);
 
+		VansShaderArtifactPrepareResult LoadCooked(const VansShaderCompileRequest& request);
+		bool PrepareForCook(const VansShaderCompileRequest& request,
+			VansShaderArtifactSelection& selection, std::string& error);
 		bool CommitActive(const VansShaderArtifactPrepareResult& prepared);
+		bool CommitActive(const VansShaderArtifactSelection& selection);
 		bool ExportCookedArtifacts(
-			const std::vector<VansShaderCookProgram>& programs,
+			const std::vector<VansShaderArtifactSelection>& programs,
 			const std::filesystem::path& destinationRoot,
 			std::string& error) const;
 
@@ -60,7 +72,6 @@ namespace Vans
 		static void ConfigureCookedRuntime(const std::filesystem::path& artifactRoot);
 		static void ResetRuntimeConfiguration();
 		static bool IsCookedOnlyMode();
-		static std::filesystem::path ResolveArtifactRoot(const VansShaderCompileRequest& request);
 
 	private:
 		VansShaderArtifactCache() = default;
@@ -80,7 +91,9 @@ namespace Vans
 			const VansShaderCompileRequest& request,
 			const std::filesystem::path& root,
 			const std::string& artifactKey,
-			const VansShaderCompileResult& compileResult) const;
+			const std::string& compilerFingerprint,
+			const VansShaderCompileResult& compileResult,
+			std::string& error) const;
 
 		VansShaderCompiler m_Compiler;
 		std::atomic<std::uint64_t> m_Hits{ 0 };

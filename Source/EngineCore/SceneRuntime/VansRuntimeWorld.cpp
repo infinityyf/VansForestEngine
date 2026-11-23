@@ -232,6 +232,8 @@ VansRuntimeCommandCommitResult VansRuntimeWorld::CommitCommands(
 		m_ComponentEffectiveEnabledDirty = false;
 		RecomputeComponentEffectiveEnabled();
 	}
+	if (result.consumedCommandCount != 0 && m_PostCommitObserver)
+		m_PostCommitObserver(*this);
 	return result;
 }
 
@@ -260,6 +262,7 @@ void VansRuntimeWorld::RequestComponentEffectiveEnabledRecompute()
 void VansRuntimeWorld::Clear()
 {
 	m_Commands.Clear();
+	m_PostCommitObserver = {};
 	m_CommandCommitInProgress = false;
 	m_ComponentEffectiveEnabledDirty = false;
 	for (auto& entry : m_ComponentStorages)

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +51,46 @@ namespace Vans
 		std::vector<std::string> diagnostics;
 	};
 
+	struct VansShaderCompilerExecutable;
+
+	class VansShaderSourceSnapshot
+	{
+	public:
+		const std::string& Fingerprint() const { return m_Fingerprint; }
+		const std::string& CompilerFingerprint() const { return m_CompilerFingerprint; }
+		const VansShaderDependencyScanResult& Dependencies() const { return m_Dependencies; }
+
+	private:
+		friend class VansShaderCompiler;
+		struct Include
+		{
+			std::size_t begin = 0;
+			std::size_t length = 0;
+			std::size_t fileIndex = 0;
+		};
+		struct File
+		{
+			std::filesystem::path path;
+			std::string bytes;
+			std::vector<Include> includes;
+		};
+		struct Stage
+		{
+			std::string name;
+			std::string entryPoint;
+			std::size_t fileIndex = 0;
+		};
+		std::string m_ProgramId;
+		std::uint64_t m_SourceRevision = 0;
+		std::filesystem::path m_ArtifactRoot;
+		std::vector<File> m_Files;
+		std::vector<Stage> m_Stages;
+		VansShaderDependencyScanResult m_Dependencies;
+		std::shared_ptr<const VansShaderCompilerExecutable> m_Executable;
+		std::string m_CompilerFingerprint;
+		std::string m_Fingerprint;
+	};
+
 	// Source-to-SPIR-V tooling service. It owns no Vulkan objects and never
 	// watches the filesystem; Editor code decides when it is invoked.
 	class VansShaderCompiler
@@ -59,11 +101,14 @@ namespace Vans
 		static constexpr std::wstring_view TargetArguments = L"--target-env vulkan1.2 -Os";
 
 		VansShaderDependencyScanResult ScanDependencies(const VansShaderCompileRequest& request) const;
-		VansShaderCompileResult Compile(const VansShaderCompileRequest& request) const;
+		VansShaderSourceSnapshot CaptureInputs(const VansShaderCompileRequest& request) const;
+		VansShaderCompileResult Compile(const VansShaderSourceSnapshot& snapshot) const;
 
 		static bool ResolveProgramStages(const std::filesystem::path& folder,
 			const std::vector<std::filesystem::path>& explicitFiles,
 			std::vector<VansShaderStageCompileSource>& stages, std::string& error);
 		static bool IsShaderSourceExtension(const std::filesystem::path& path);
+	private:
+		VansShaderSourceSnapshot CaptureSources(const VansShaderCompileRequest& request) const;
 	};
 }

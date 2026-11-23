@@ -51,9 +51,8 @@ bool VansProjectRenderPassState::Configure(const Vans::VansSceneResourceBuildPla
             const auto found = std::find_if(resources.shaders.begin(), resources.shaders.end(), [&](const auto& s) { return s.assetGuid == shader.ToString(); });
             if (found == resources.shaders.end() || found->kind != "graphics" || found->pushConstantSize != 0)
                 return Error(error, "Project Pass requires a resolved graphics Shader without push constants");
-            if (found->name.empty() || std::count_if(resources.shaders.begin(), resources.shaders.end(),
-                [&](const auto& candidate) { return candidate.name == found->name; }) != 1)
-                return Error(error, "Project Shader runtime name must resolve uniquely");
+            if (found->name.empty())
+                return Error(error, "Project Shader requires a runtime program name");
             pass.shaderNames.push_back(found->name);
         }
         for (const auto& texture : pass.definition.textures)

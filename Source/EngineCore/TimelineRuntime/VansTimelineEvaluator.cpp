@@ -51,34 +51,42 @@ VansTimelineQuaternion SlerpQuaternion(
 	return { value };
 }
 
+VansTimelineValue InterpolateValues(
+	const VansTimelineValue& left,
+	const VansTimelineValue& right,
+	double alpha)
+{
+	if (left.index() != right.index()) return left;
+	if (const auto* value = std::get_if<float>(&left))
+		return static_cast<float>(*value + (std::get<float>(right) - *value) * alpha);
+	if (const auto* value = std::get_if<double>(&left))
+		return *value + (std::get<double>(right) - *value) * alpha;
+	if (const auto* value = std::get_if<VansTimelineVec2>(&left))
+		return VansTimelineVec2{ LerpArray(value->value, std::get<VansTimelineVec2>(right).value, alpha) };
+	if (const auto* value = std::get_if<VansTimelineVec3>(&left))
+		return VansTimelineVec3{ LerpArray(value->value, std::get<VansTimelineVec3>(right).value, alpha) };
+	if (const auto* value = std::get_if<VansTimelineVec4>(&left))
+		return VansTimelineVec4{ LerpArray(value->value, std::get<VansTimelineVec4>(right).value, alpha) };
+	if (const auto* value = std::get_if<VansTimelineQuaternion>(&left))
+		return SlerpQuaternion(*value, std::get<VansTimelineQuaternion>(right), alpha);
+	if (const auto* value = std::get_if<VansTimelineColorLinear>(&left))
+		return VansTimelineColorLinear{ LerpArray(value->value, std::get<VansTimelineColorLinear>(right).value, alpha) };
+	if (const auto* value = std::get_if<VansTimelineColorSrgb>(&left))
+		return VansTimelineColorSrgb{ LerpArray(value->value, std::get<VansTimelineColorSrgb>(right).value, alpha) };
+	return alpha < 1.0 ? left : right;
+}
+
 VansTimelineValue Interpolate(
 	const VansTimelineKey& left,
 	const VansTimelineKey& right,
 	double alpha)
 {
-	if (left.interpolation == VansTimelineInterpolation::Constant || left.value.index() != right.value.index())
-		return left.value;
+	if (left.interpolation == VansTimelineInterpolation::Constant) return left.value;
 	alpha = ClampUnit(alpha);
 	if (left.interpolation == VansTimelineInterpolation::Auto ||
 		left.interpolation == VansTimelineInterpolation::ClampedAuto)
 		alpha = alpha * alpha * (3.0 - 2.0 * alpha);
-	if (const auto* value = std::get_if<float>(&left.value))
-		return static_cast<float>(*value + (std::get<float>(right.value) - *value) * alpha);
-	if (const auto* value = std::get_if<double>(&left.value))
-		return *value + (std::get<double>(right.value) - *value) * alpha;
-	if (const auto* value = std::get_if<VansTimelineVec2>(&left.value))
-		return VansTimelineVec2{ LerpArray(value->value, std::get<VansTimelineVec2>(right.value).value, alpha) };
-	if (const auto* value = std::get_if<VansTimelineVec3>(&left.value))
-		return VansTimelineVec3{ LerpArray(value->value, std::get<VansTimelineVec3>(right.value).value, alpha) };
-	if (const auto* value = std::get_if<VansTimelineVec4>(&left.value))
-		return VansTimelineVec4{ LerpArray(value->value, std::get<VansTimelineVec4>(right.value).value, alpha) };
-	if (const auto* value = std::get_if<VansTimelineQuaternion>(&left.value))
-		return SlerpQuaternion(*value, std::get<VansTimelineQuaternion>(right.value), alpha);
-	if (const auto* value = std::get_if<VansTimelineColorLinear>(&left.value))
-		return VansTimelineColorLinear{ LerpArray(value->value, std::get<VansTimelineColorLinear>(right.value).value, alpha) };
-	if (const auto* value = std::get_if<VansTimelineColorSrgb>(&left.value))
-		return VansTimelineColorSrgb{ LerpArray(value->value, std::get<VansTimelineColorSrgb>(right.value).value, alpha) };
-	return left.value;
+	return InterpolateValues(left.value, right.value, alpha);
 }
 
 bool OutputOrder(const VansTimelineEvaluationOutput& left, const VansTimelineEvaluationOutput& right)
@@ -91,6 +99,14 @@ bool OutputOrder(const VansTimelineEvaluationOutput& left, const VansTimelineEva
 	if (left.sourceElementId != right.sourceElementId) return left.sourceElementId < right.sourceElementId;
 	return left.order.sequence < right.order.sequence;
 }
+}
+
+VansTimelineValue VansTimelineEvaluator::InterpolateValue(
+	const VansTimelineValue& left,
+	const VansTimelineValue& right,
+	double alpha)
+{
+	return InterpolateValues(left, right, ClampUnit(alpha));
 }
 
 bool VansTimelineEvaluator::ConditionPasses(

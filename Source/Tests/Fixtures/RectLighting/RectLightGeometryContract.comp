@@ -1,0 +1,91 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../../EngineAssets/Shaders/Lighting/RectLightGeometry.glsl"
+#include "../../../../EngineAssets/Shaders/Common/TileLightData.glsl"
+#include "../../../../EngineAssets/Shaders/Common/TileLightCulling.glsl"
+
+struct Query
+{
+    RectLightData light;
+    vec4 position;
+    vec4 normal;
+};
+struct Result
+{
+    vec4 geometry;
+    uvec4 tile;
+    uvec4 spotTile;
+    uvec4 pointTile;
+    vec4 ltcComparison;
+};
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Queries { Query queries[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Results { Result results[]; };
+layout(push_constant) uniform Parameters { uint count; } parameters;
+
+uvec4 SummarizeTileLights(TileLightIterator iterator)
+{
+    uvec4 result = uvec4(0u, 0xffffffffu, 0u, 0u);
+    while (AdvanceTileLight(iterator))
+    {
+        if (result.x > 0u && iterator.lightIndex <= result.y) result.w++;
+        result.x++;
+        result.y = iterator.lightIndex;
+        result.z += iterator.lightIndex;
+    }
+    return result;
+}
+
+// Exact general polygon oracle, deliberately bypassing the optimized quad path.
+float ClippedLTCReference(mat3 transform, vec3 N, vec3 V, vec3 a, vec3 b, vec3 c, vec3 d)
+{
+    mat3 frame = RectLightSurfaceFrame(N,V);
+    vec3 vertices[8], clipped[8];
+    vertices[0]=frame*a;vertices[1]=frame*b;vertices[2]=frame*c;vertices[3]=frame*d;
+    int count=RectLightClipPolygon(vertices,4,clipped);
+    for(int i=0;i<count;++i)vertices[i]=transform*clipped[i];
+    count=RectLightClipPolygon(vertices,count,clipped);
+    return RectLightIntegrateClippedPolygon(clipped,count);
+}
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= parameters.count) return;
+    Query query = queries[index];
+    vec3 center = query.light.position_halfW.xyz;
+    vec3 right = query.light.right_range.xyz * query.light.position_halfW.w;
+    vec3 up = query.light.up_intensity.xyz * query.light.normal_halfH.w;
+    float facing = dot(query.light.normal_halfH.xyz, query.position.xyz - center);
+    bool reverseWinding = query.light.color_twoSided.w > 0.5 && facing < 0.0;
+    float J = RectLightDiffuseGeometry(query.light, query.normal.xyz, query.position.xyz);
+    vec3 delta = center - query.position.xyz;
+    float window = RectLightRangeWindow(dot(delta, delta), query.light.right_range.w);
+    float identity = LTC_EvaluateRect(mat3(1.0), query.normal.xyz, query.normal.xyz, query.position.xyz,
+        center - right - up, center + right - up, center + right + up, center - right + up, reverseWinding);
+    results[index].geometry = vec4(J, window, query.light.up_intensity.w * J * window, identity);
+    bool rejectsReceiverSide = !RectLightMayReachReceiverSide(query.light, query.position.xyz, query.normal.xyz);
+    float maximumLTCError = rejectsReceiverSide ? max(abs(J), abs(identity)) : 0.0;
+    vec3 a=center-right-up-query.position.xyz;
+    vec3 b=center+right-up-query.position.xyz;
+    vec3 c=center+right+up-query.position.xyz;
+    vec3 d=center-right+up-query.position.xyz;
+    if(reverseWinding){vec3 swap=b;b=d;d=swap;}
+    vec3 N=query.normal.xyz;
+    vec3 V=normalize(N+vec3(.33,.17,.11));
+    for(int k=0;k<16;++k)
+    {
+        float scale=.25+float(k)*.12, shear=float(k-7)*.15;
+        mat3 transform=mat3(vec3(scale,0,shear),vec3(0,1,0),vec3(-.2*shear,0,1.0/scale));
+        float reference=ClippedLTCReference(transform,N,V,a,b,c,d);
+        float actual=LTC_EvaluateRect(transform,N,V,vec3(0),a,b,c,d,false);
+        if(any(isnan(vec2(reference,actual)))||any(isinf(vec2(reference,actual))))maximumLTCError=1e30;
+        maximumLTCError=max(maximumLTCError,abs(reference-actual));
+        if (rejectsReceiverSide) maximumLTCError = max(maximumLTCError, abs(actual));
+    }
+    results[index].ltcComparison=vec4(maximumLTCError,16,0,0);
+    TileLightHeader tile = tileLightHeaders[index % 4u];
+    results[index].tile = SummarizeTileLights(GetTileRectLights(tile));
+    results[index].spotTile = SummarizeTileLights(GetTileSpotLights(tile));
+    results[index].pointTile = SummarizeTileLights(GetTilePointLights(tile));
+}

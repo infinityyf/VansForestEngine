@@ -195,6 +195,7 @@ namespace VansGraphics
 		void AddParameter(const std::string& name, AnimatorParamType type);
 		void RemoveParameter(const std::string& name);
 		void ReplaceParameterDefinitions(const VansAnimationController& definitions, bool preserveValues);
+		void ReplaceParameters(std::unordered_map<std::string, AnimatorParameter> parameters);
 		bool HasParameter(const std::string& name) const;
 
 		void SetFloat(const std::string& name, float value);
@@ -352,6 +353,18 @@ namespace VansGraphics
 		                     VansGroundQueryProfileResolver queryProfileResolver,
 		                     std::string& error);
 		bool ReplaceAnimationRig(VansCompiledAnimationRig rig, std::string& error);
+		struct PreparedRigReplacement
+		{
+			std::unique_ptr<VansCompiledAnimationRig> rig;
+			std::unique_ptr<VansProceduralGraphRuntime> runtime;
+			VansGroundQueryProfileResolver queryProfileResolver;
+		};
+		std::optional<PreparedRigReplacement> PrepareAnimationRigReplacement(
+			VansCompiledAnimationRig rig, VansGroundQueryProfileResolver queryProfileResolver,
+			std::string& error) const;
+		std::optional<PreparedRigReplacement> PrepareAnimationRigReplacement(
+			VansCompiledAnimationRig rig, std::string& error) const;
+		void CommitAnimationRigReplacement(PreparedRigReplacement prepared);
 		bool BindAnimationRigSkeleton(const Skeleton& skeleton, std::string& error);
 		void SetRuntimeSkeleton(std::unique_ptr<Skeleton> skeleton)
 		{

@@ -96,6 +96,8 @@ namespace Vans::EditorAPI
 		GAFEditorPropertyKind arrayElementKind = GAFEditorPropertyKind::Object;
 		GAFEditorValue arrayElementDefault;
 		bool isArrayElement = false;
+		bool canReset = true;
+		bool registeredInputs = false;
 		std::size_t arrayIndex = 0;
 		std::vector<GAFEditorFieldSnapshot> children;
 		std::vector<GAFEditorDiagnostic> diagnostics;

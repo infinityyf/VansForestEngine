@@ -23,7 +23,7 @@ namespace VansGraphics
 		bool asyncComputeEnabled = false;
 	};
 
-	// 最终渲染输出分辨率。0x0 表示继续跟随宿主窗口，兼容未声明该字段的旧项目。
+	// 最终渲染输出分辨率。0x0 在应用项目设置时取当前宿主窗口尺寸。
 	struct VansRenderOutputConfig
 	{
 		std::uint32_t width = 0;

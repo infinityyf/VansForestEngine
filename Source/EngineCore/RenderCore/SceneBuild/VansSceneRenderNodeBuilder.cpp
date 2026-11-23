@@ -430,7 +430,7 @@ bool VansSceneRenderNodeBuilder::ApplyMaterialOverride(VansScene& scene,
     return true;
 }
 
-bool VansSceneRenderNodeBuilder::BuildDeferredNode(
+bool VansSceneRenderNodeBuilder::BuildScreenPassNodes(
     VansScene& scene,
     VkDevice& device,
     std::string& error)
@@ -461,11 +461,31 @@ bool VansSceneRenderNodeBuilder::BuildDeferredNode(
     renderNode->m_Mesh = mesh;
     renderNode->m_Material = material;
 
-    //renderNode->CreateDescriptorSets(m_Camera, m_LightManager, m_MaterialManager);
-
     renderNode->SetName("DeferredNode");
 
     scene.RegistRenderNode(renderNode, type);
+
+    // Scenes without an authored post-process node still need the standard display conversion.
+    if (scene.GetPostProcessRenderNodes().empty())
+    {
+        std::unique_ptr<VansMaterial> displayMaterial = std::make_unique<VansPostProcessMaterial>();
+        displayMaterial->m_MaterialType = VAN_POST_PROCESS;
+        VansSceneMaterialBuilder::PopulateMaterialPassShaders(scene, displayMaterial.get(), VAN_POST_PROCESS);
+        if (!displayMaterial->HasPass(VansPass::POST_PROCESS))
+        {
+            error = "Required display post-process shader is missing";
+            return false;
+        }
+        displayMaterial->SetName(MakeUniqueMaterialName(scene, "DefaultDisplayPostProcess"));
+
+        auto displayNode = std::make_unique<VansPostProcessRenderNode>(device, POSTPROCESS_NODE);
+        displayNode->SetName("DefaultDisplayPostProcess");
+        displayNode->m_Mesh = mesh;
+        displayNode->m_Material = displayMaterial.get();
+        if (!scene.AdoptNodeMaterial(*displayNode, displayMaterial, error))
+            return false;
+        scene.RegistRenderNode(displayNode.release(), POSTPROCESS_NODE);
+    }
 	return true;
 }
 

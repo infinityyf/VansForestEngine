@@ -4,6 +4,8 @@
 #include "../../PhysicsCore/VansCollisionLayerManager.h"
 #include "../../PhysicsCore/VansPhysics.h"
 #include "../../PhysicsCore/VansPhysicsVehicle.h"
+#include "../../SceneCore/VansSceneObjectBuildPlan.h"
+#include "../../SceneRuntime/VansRuntimeWorld.h"
 
 #include "../../ScriptCore/VansScriptContext.h"
 #include "../../Util/VansLog.h"
@@ -421,6 +423,50 @@ bool ParseConfiguredWheelOrder(
 }
 }
 
+bool VansSceneVehicleComponentBuilder::ValidateCapacity(
+	const Vans::VansSceneObjectBuildPlan& plan, const VansScene* currentScene, std::string& error)
+{
+	const Vans::VansSceneObjectBuildConfig* previous = nullptr;
+	for (const auto& object : plan.objects)
+	{
+		if (!object.vehicle)
+			continue;
+
+		const auto component = object.componentGuids.find("vehicle");
+		if (component == object.componentGuids.end() || component->second.empty())
+		{
+			error = "Vehicle entity '" + object.entityGuid + "' is missing a stable component GUID";
+			return false;
+		}
+
+		if (previous || (currentScene && currentScene->GetVehicle()))
+		{
+			std::string occupied = "current Scene";
+			if (previous)
+			{
+				occupied = "entity '" + previous->entityGuid + "', component '" +
+					previous->componentGuids.at("vehicle") + "'";
+			}
+			else if (const auto* world = currentScene->GetRuntimeWorld())
+			{
+				const auto* storage = world->FindStorage<Vans::VansRuntimeVehicleComponent>(
+					Vans::VansRuntimeComponentType_Vehicle);
+				if (storage && !storage->Headers().empty())
+				{
+					const auto& header = storage->Headers().front();
+					if (const auto* owner = world->Entities().Get(header.owner))
+						occupied = "entity '" + owner->stableGuid + "', component '" + header.stableGuid + "'";
+				}
+			}
+			error = "Scene vehicle capacity is one: " + occupied +
+				" conflicts with entity '" + object.entityGuid + "', component '" + component->second + "'";
+			return false;
+		}
+		previous = &object;
+	}
+	return true;
+}
+
 VansSceneVehicleBuildResult VansSceneVehicleComponentBuilder::BuildVehicles(
 	VansScene& scene,
 	const std::vector<VansSceneVehicleBuildRequest>& requests)
@@ -491,8 +537,6 @@ VansSceneVehicleBuildResult VansSceneVehicleComponentBuilder::BuildVehicles(
 				}
 			}
 
-			std::vector<std::string> tireNodeNames;
-			std::vector<uint32_t> tireTransformIDs;
 			std::vector<std::vector<VansEngine::VansVehicleVisualBinding>> wheelVisualBindings;
 			std::vector<PxVec3> wheelGroupPivots;
 			std::vector<PxVec3> wheelGroupBoundsMin;
@@ -506,12 +550,7 @@ VansSceneVehicleBuildResult VansSceneVehicleComponentBuilder::BuildVehicles(
 					if (groupObjectNames.empty())
 						continue;
 
-					struct PendingWheelVisual
-					{
-						uint32_t transformID = UINT32_MAX;
-						VansRenderNode* renderNode = nullptr;
-					};
-					std::vector<PendingWheelVisual> pendingVisuals;
+					std::vector<uint32_t> visualTransformIds;
 					std::vector<VansRenderNode*> renderNodesForPivot;
 
 					for (const std::string& tireObjName : groupObjectNames)
@@ -523,24 +562,23 @@ VansSceneVehicleBuildResult VansSceneVehicleComponentBuilder::BuildVehicles(
 							return result;
 						}
 
-						PendingWheelVisual visual;
-						visual.transformID = GetObjectTransformID(tireObj);
-						if (visual.transformID != UINT32_MAX)
-							result.drivenTransformIds.insert(visual.transformID);
+						const uint32_t transformId = GetObjectTransformID(tireObj);
+						if (transformId != UINT32_MAX)
+						{
+							result.drivenTransformIds.insert(transformId);
+							visualTransformIds.push_back(transformId);
+						}
 
 						auto* rc = tireObj->GetComponent<VansScriptRenderComponent>();
 						if (rc && rc->m_RenderNode)
 						{
-							visual.renderNode = rc->m_RenderNode;
 							renderNodesForPivot.push_back(rc->m_RenderNode);
 							tireRenderNodesForBodyExclusion.insert(rc->m_RenderNode);
 						}
 
-						if (visual.transformID != UINT32_MAX)
-							pendingVisuals.push_back(visual);
 					}
 
-					if (pendingVisuals.empty())
+					if (visualTransformIds.empty())
 						continue;
 
 					PxVec3 groupBoundsMin, groupBoundsMax;
@@ -552,28 +590,17 @@ VansSceneVehicleBuildResult VansSceneVehicleComponentBuilder::BuildVehicles(
 					ApplyPxVec3(tireConfig.visualPivot, visualPivot);
 
 					PxVec3 wheelCenter = groupPivot;
-					if (tireConfig.wheelCenter)
-						wheelCenter = ToPxVec3(*tireConfig.wheelCenter);
-					else if (tireConfig.suspensionPivot)
-						wheelCenter = ToPxVec3(*tireConfig.suspensionPivot);
+					ApplyPxVec3(tireConfig.wheelCenter, wheelCenter);
 
 					wheelGroupPivots.push_back(wheelCenter);
 					wheelGroupBoundsMin.push_back(hasGroupBounds ? groupBoundsMin : groupPivot);
 					wheelGroupBoundsMax.push_back(hasGroupBounds ? groupBoundsMax : groupPivot);
 
 					std::vector<VansEngine::VansVehicleVisualBinding> groupBindings;
-					groupBindings.reserve(pendingVisuals.size());
-					for (const PendingWheelVisual& visual : pendingVisuals)
-					{
-						VansEngine::VansVehicleVisualBinding binding;
-						binding.transformID = visual.transformID;
-						binding.pivotLocal = visualPivot;
-						groupBindings.push_back(binding);
-					}
+					groupBindings.reserve(visualTransformIds.size());
+					for (uint32_t transformId : visualTransformIds)
+						groupBindings.push_back({transformId, visualPivot});
 					wheelVisualBindings.push_back(std::move(groupBindings));
-
-					tireTransformIDs.push_back(pendingVisuals.front().transformID);
-					tireNodeNames.push_back(pendingVisuals.front().renderNode ? pendingVisuals.front().renderNode->m_NodeName : std::string());
 				}
 			}
 
@@ -626,8 +653,6 @@ VansSceneVehicleBuildResult VansSceneVehicleComponentBuilder::BuildVehicles(
 				applyWheelOrder(wheelGroupBoundsMin);
 				applyWheelOrder(wheelGroupBoundsMax);
 				applyWheelOrder(wheelVisualBindings);
-				applyWheelOrder(tireTransformIDs);
-				applyWheelOrder(tireNodeNames);
 			}
 
 			const bool autoWheelGeometry = vehicleConfig.tuning.autoWheelGeometry.value_or(false);
@@ -725,9 +750,8 @@ VansSceneVehicleBuildResult VansSceneVehicleComponentBuilder::BuildVehicles(
 
 			std::string runtimeError;
 			VansEngine::VansPhysicsVehicle* vehicle = scene.BuildVehicleRuntime(
-				&VansEngine::VansPhysicsSystem::GetInstance(), spawnPos,
-				bodyNodeName, tireNodeNames, bodyTransformID, tireTransformIDs,
-				tuning, wheelVisualBindings, runtimeError);
+				spawnPos,
+				bodyNodeName, bodyTransformID, tuning, std::move(wheelVisualBindings), runtimeError);
 			if (!vehicle)
 			{
 				result.error = "Vehicle runtime could not be created for object '" +
@@ -738,6 +762,7 @@ VansSceneVehicleBuildResult VansSceneVehicleComponentBuilder::BuildVehicles(
 		component->m_ComponentName = "vehicle";
 		component->m_ComponentGuid = request.componentGuid;
 		component->m_Vehicle = vehicle;
+		component->SetEnabled(vehicleConfig.enabled);
 		obj->AddComponent(component);
 		result.builtVehicles.push_back({ request.ownerEntityGuid, component });
 	}

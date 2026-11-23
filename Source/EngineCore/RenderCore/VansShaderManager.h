@@ -7,6 +7,7 @@
 #include "VulkanCore/VansShader.h"
 #include "VulkanCore/VansPipelineDescriptor.h"
 #include "VansMaterial.h"
+#include "../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 
 #include <functional>
 #include <atomic>
@@ -64,6 +65,12 @@ namespace VansGraphics
         std::vector<std::string> colorAttachmentBlends;
     };
 
+    VansShaderEntry MakeGraphicsShaderEntry(const std::string& shaderName, VansShaderEntry entry);
+    VansShaderEntry MakeComputeShaderEntry(std::string shaderName, std::string relativePath,
+        int pushConstantSize = 0, std::string computeFile = {});
+    VansShaderEntry MakeRayTracingShaderEntry(std::string shaderName, std::string relativePath,
+        int pushConstantSize = 0);
+
     struct VansShaderRecord
     {
         VansShaderEntry entry;
@@ -71,6 +78,14 @@ namespace VansGraphics
         std::string lastError;
         VansPipelineProgramDesc pipelineDesc;
         std::unique_ptr<VansShader> shader;
+        bool projectOwned = false;
+    };
+
+    struct VansPreparedProjectShaderReplacement
+    {
+        std::string previousName;
+        VansShaderRecord candidate;
+        Vans::VansShaderArtifactSelection artifact;
     };
 
     class VansShaderManager
@@ -89,6 +104,7 @@ namespace VansGraphics
         void RegisterRayTracingShader(const std::string& shaderName, const std::string& relativePath, int pushConstantSize = 0);
 
         const VansShaderEntry* FindShaderEntry(const std::string& shaderName) const;
+        const VansShaderEntry* FindProjectShaderEntryByAsset(const std::string& assetGuid) const;
         const VansPipelineProgramDesc* FindPipelineDesc(const std::string& shaderName) const;
         VansShader* FindShader(const std::string& shaderName) const;
         VansGraphicsShader* FindGraphicsShader(const std::string& shaderName) const;
@@ -102,6 +118,12 @@ namespace VansGraphics
 
 		bool LoadAll(const std::string& pathPrefix,
 			const std::filesystem::path& defaultArtifactRoot, VkDevice& device);
+		// Programs have passed scene identity admission. Load the requested modules before publishing registry changes.
+        bool InstallProjectShaderPrograms(const std::vector<VansShaderEntry>& programs, VkDevice& device,
+            bool loadModules, std::string& error, std::vector<std::string>* addedNames = nullptr);
+        bool PrepareProjectShaderReplacements(const std::vector<VansShaderEntry>& programs, VkDevice& device,
+            std::vector<VansPreparedProjectShaderReplacement>& replacements, std::string& error);
+        void CommitProjectShaderReplacementsAtIdle(std::vector<VansPreparedProjectShaderReplacement>& replacements);
 		bool ApplyCompiledShaderCandidate(
 			const std::string& shaderName,
 			const std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>>& stageSpirv,
@@ -111,11 +133,13 @@ namespace VansGraphics
         // 注册/源元数据的变更事实；纯 SPIR-V 替换不会改变源依赖关系。
         std::uint64_t GetSourceRegistryRevision() const { return m_SourceRegistryRevision.load(std::memory_order_acquire); }
         std::vector<VansShader*> GetLoadedShaderAssets() const;
-		bool ExportCookedShaderArtifacts(const std::string& destinationRoot, std::string& error) const;
         bool ConfigureGraphicsShader(VansGraphicsShader& shader, const std::string& shaderName, const std::string& fullPath) const;
         bool ConfigureGraphicsShader(VansGraphicsShader& shader, const VansShaderEntry& entry, const std::string& fullPath) const;
 
         void ReleaseLoadedShaderAssets();
+        bool HasProjectShaderPrograms() const;
+        // Project close runs behind the scene and render idle barriers.
+        void ReleaseProjectShaderProgramsAtIdle();
         // 调用方保证 GPU 空闲且没有已发布消费者；用于候选资源加载的失败回滚。
         void RemoveUnpublishedShaderAtIdle(const std::string& shaderName);
         void Clear();
@@ -124,7 +148,8 @@ namespace VansGraphics
         VansShaderManager() = default;
 
         bool LoadShaderRecord(VansShaderRecord& record, const std::string& pathPrefix,
-			const std::filesystem::path& defaultArtifactRoot, VkDevice& device);
+            const std::filesystem::path& defaultArtifactRoot, VkDevice& device,
+            Vans::VansShaderArtifactSelection* deferredArtifact = nullptr);
         VansPipelineProgramDesc BuildPipelineDesc(const VansShaderEntry& entry, const std::string& fullPath) const;
         void ApplyGraphicsState(VansGraphicsShader& shader, const VansPipelineProgramDesc& desc) const;
 

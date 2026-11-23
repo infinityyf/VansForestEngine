@@ -9,10 +9,16 @@
 #include "../EngineCore/PcgCore/Serialization/VansPlantTypeAssetCodec.h"
 #include "../EngineCore/PcgCore/Serialization/VansPcgSplineAssetCodec.h"
 #include "../EngineCore/PcgCore/VansPcgMaskAsset.h"
+#include "../EngineCore/PcgCore/Storage/VansPcgMaskAssetStorage.h"
 #include "../EngineCore/TerrainCore/VansTerrainAsset.h"
 #include "../EngineCore/SceneCore/VansSceneDocumentLoader.h"
 #include "../EngineCore/EditorCore/VansSceneEditService.h"
 #include "../EngineCore/EditorCore/VansEditorAssetSaveService.h"
+#include "../EngineCore/EditorCore/VansEditorWindow.h"
+#include "../EngineCore/EditorCore/VansEditorConfiguration.h"
+#include "../EngineCore/EditorCore/VansEditorTheme.h"
+#include "../EngineCore/EditorCore/Windows/VansPcgWindow.h"
+#include "imgui_internal.h"
 #include "../EngineCore/SceneCore/Serialization/VansVegetationConfigCodec.h"
 #include "../EngineCore/AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../EngineCore/AssetCore/Storage/VansJsonFileStorage.h"
@@ -21,6 +27,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -28,6 +35,288 @@
 
 namespace
 {
+bool CheckPcgWorkbenchPresentation(Vans::EditorAPI::EngineAPIImpl& api,float scale,const Vans::EditorAPI::PcgBrushTarget& maskTarget,const std::string& variantFixtureGuid)
+{
+    using namespace VansGraphics;
+    using namespace Vans::EditorAPI;
+    const auto original=api.GetPcgSplineSnapshot();
+    const auto brushBefore=api.GetPcgBrushSnapshot();
+    const auto previous=ImGui::GetCurrentContext();
+    const bool openBefore=VansEditorWindow::IsWindowOpen(VansEditorWindowId::Pcg);
+    const auto cleanup=[&](ImGuiContext* context) {
+        *VansEditorWindow::WindowOpenState(VansEditorWindowId::Pcg)=openBefore;
+        api.SelectPcgSpline(original->selectedSpline,original->selectedPoint,original->toolEnabled);
+        api.SelectPcgBrushTarget(brushBefore.target,brushBefore.enabled);
+        ImGui::DestroyContext(context);ImGui::SetCurrentContext(previous);
+    };
+    std::unique_ptr<ImGuiContext,decltype(cleanup)> context(ImGui::CreateContext(),cleanup);
+    auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.DisplaySize=ImVec2(2560,1440);io.DeltaTime=1.f/60.f;
+    io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard|ImGuiConfigFlags_DockingEnable;
+    VansEditorConfiguration configuration;std::string error;
+    if (!VansEditorConfiguration::Load(VansEditorConfiguration::ResolveBuiltInPath(),configuration,error)) return false;
+    VansEditorTheme::Apply(configuration,scale);
+    VansPcgWindow pcg;VansBaseWindowComponent& window=pcg;
+    *VansEditorWindow::WindowOpenState(VansEditorWindowId::Pcg)=false;
+    const auto frame=[&](ImGuiID activate=0) {
+        ImGui::NewFrame();
+        const auto dock=ImHashStr("PCGExistingLayoutContract");
+        if(!ImGui::DockBuilderGetNode(dock)) {
+            ImGui::DockBuilderAddNode(dock,ImGuiDockNodeFlags_DockSpace);
+            ImGui::DockBuilderSetNodeSize(dock,io.DisplaySize);
+            ImGuiID center=dock;
+            const auto right=ImGui::DockBuilderSplitNode(center,ImGuiDir_Right,.25f,nullptr,&center);
+            const auto left=ImGui::DockBuilderSplitNode(center,ImGuiDir_Left,.2f,nullptr,&center);
+            const auto bottom=ImGui::DockBuilderSplitNode(center,ImGuiDir_Down,.25f,nullptr,&center);
+            ImGui::DockBuilderDockWindow("Inspector",right);ImGui::DockBuilderDockWindow("PCG",left);
+            ImGui::DockBuilderDockWindow("Project",bottom);ImGui::DockBuilderDockWindow("Scene",center);
+            ImGui::DockBuilderFinish(dock);
+        }
+        ImGui::DockSpaceOverViewport(dock);
+        for(const char* anchor:{"Project","Inspector","Scene"}) {ImGui::Begin(anchor);ImGui::End();}
+        if(activate) {
+            GImGui->NavActivateId=GImGui->NavActivateDownId=GImGui->NavActivatePressedId=activate;
+            GImGui->NavActivateFlags=ImGuiActivateFlags_PreferInput;
+        }
+        window.ShowWindow(api);
+        ImGui::Render();
+    };
+    frame();frame();
+    *VansEditorWindow::WindowOpenState(VansEditorWindowId::Pcg)=true;
+    frame();frame();frame();
+    auto* properties=ImGui::FindWindowByName("PCG Properties");
+    auto* workbench=ImGui::FindWindowByName("PCG Workbench");
+    if(!properties || !workbench || !properties->DockTabIsVisible || !workbench->DockTabIsVisible ||
+        properties->DockId!=ImGui::FindWindowByName("Inspector")->DockId ||
+        workbench->DockId!=ImGui::FindWindowByName("Project")->DockId) {
+        std::cerr<<"[PcgPresentation] First open did not reveal both companion dock tabs\n";return false;
+    }
+    auto* navigation=ImGui::FindWindowByName("PCG");
+    auto* tabs=GImGui->TabBars.GetByKey(navigation->GetID("PlantCategories"));
+    if(!tabs) return false;
+    ImGuiID roadTab=0;
+    for(auto& tab:tabs->Tabs) if(std::string(ImGui::TabBarGetTabName(tabs,&tab))=="Roads") roadTab=tab.ID;
+    if(!roadTab) return false;
+    tabs->NextSelectedTabId=roadTab;
+    frame();
+    const auto& spline=original->splines.front();
+    if(!api.SelectPcgSpline(spline.id,spline.points.front().id,false).success) return false;
+    frame();frame();
+    const ImGuiID seed=ImHashStr("SplineEditor",0,roadTab);
+    auto* table=GImGui->Tables.GetByKey(ImHashStr("##pcg-control-points",0,seed));
+    if(!properties || !properties->Active || !workbench || !workbench->Active || !table || table->ColumnsCount!=7) return false;
+    if(table->CurrentRow!=static_cast<int>(spline.points.size())) return false; // one header row
+    const ImVec2 pointHit(table->Columns[0].MinX+40,(table->RowPosY1+table->RowPosY2)*.5f);
+    io.AddMousePosEvent(pointHit.x,pointHit.y);frame();
+    io.AddMouseButtonEvent(0,true);frame();io.AddMouseButtonEvent(0,false);frame();frame();
+    const auto selected=api.GetPcgSplineSnapshot();
+    if(selected->selectedPoint!=spline.points.back().id || selected->dirty || selected->documentState!=original->documentState) return false;
+    // The field is submitted using its old tab/table identity, even though its window changed.
+    const ImGuiID nameId=ImHashStr("Name",0,seed);
+    frame(nameId);
+    const auto* text=ImGui::GetInputTextState(nameId);
+    if(!text || std::string(text->TextA.Data)!=spline.name) return false;
+    io.AddKeyEvent(ImGuiKey_Escape,true);frame();io.AddKeyEvent(ImGuiKey_Escape,false);frame();
+    const auto check=[&](bool condition,const char* message) {
+        if(!condition) std::cerr<<"[PcgPresentation] "<<message<<'\n';
+        return condition;
+    };
+    const auto& point=spline.points.back();
+    const ImGuiID pointSeed=ImHashStr(point.id.c_str(),0,seed);
+    const ImGuiID positionSeed=ImHashStr("Position (m)",0,pointSeed);
+    const int axis=0;
+    const ImGuiID axisId=ImHashData(&axis,sizeof(axis),positionSeed);
+    const ImGuiID widthId=ImHashStr("Total width (m)",0,pointSeed);
+    const auto enter=[&](ImGuiID id,const char* value,bool cancel=false) {
+        frame(id);
+        if(!check(ImGui::GetInputTextState(id)!=nullptr,"Moved scalar lost its original ID")) return false;
+        io.AddInputCharactersUTF8(value);frame();
+        io.AddKeyEvent(cancel?ImGuiKey_Escape:ImGuiKey_Enter,true);frame();
+        io.AddKeyEvent(cancel?ImGuiKey_Escape:ImGuiKey_Enter,false);frame();frame();
+        return true;
+    };
+    const auto undo=[&] {
+        PcgSplineCommandRequest request;request.command=PcgSplineCommand::Undo;
+        api.ExecutePcgSplineCommand(request);frame();frame();
+        const auto state=api.GetPcgSplineSnapshot();
+        return check(!state->dirty && !state->canUndo && state->documentState==original->documentState,
+            "One inline edit did not undo to the original document");
+    };
+    // Edit a different point directly from a cell, using the former DragFloat3 axis ID.
+    api.SelectPcgSpline(spline.id,spline.points.front().id,false);frame();
+    if(!enter(axisId,"13.5")) return false;
+    auto edited=api.GetPcgSplineSnapshot();
+    if(!check(edited->selectedPoint==point.id && edited->splines.front().points.back().position[0]==13.5f &&
+        edited->dirty && edited->canUndo,"Inline coordinate did not select and commit the existing transaction")) return false;
+    if(!undo()) return false;
+    if(!enter(axisId,"27.5",true)) return false;
+    if(!check(!api.GetPcgSplineStatus().dirty && api.GetPcgSplineSnapshot()->splines.front().points.back().position==point.position,
+        "Escape did not cancel the inline coordinate draft")) return false;
+    if(!enter(widthId,"12")) return false;
+    edited=api.GetPcgSplineSnapshot();
+    const auto& wide=edited->splines.front().points.back();
+    if(!check(std::abs(wide.leftWidth+wide.rightWidth-12.f)<.001f &&
+        std::abs(wide.leftWidth/wide.rightWidth-point.leftWidth/point.rightWidth)<.001f,
+        "Inline total width changed the original left/right ratio")) return false;
+    if(!undo()) return false;
+    const auto choose=[&](const char* label,int index) {
+        frame(ImHashStr(label,0,pointSeed));frame();
+        auto* popup=ImGui::FindWindowByName("##Combo_00");
+        if(!check(popup && popup->Active,"Moved combo lost its original ID")) return false;
+        const ImVec2 hit(popup->Pos.x+popup->WindowPadding.x+20,
+            popup->Pos.y+popup->WindowPadding.y+(index+.5f)*ImGui::GetTextLineHeightWithSpacing());
+        io.AddMousePosEvent(hit.x,hit.y);frame();
+        io.AddMouseButtonEvent(0,true);frame();io.AddMouseButtonEvent(0,false);frame();frame();
+        return check(GImGui->OpenPopupStack.empty(),"Inline combo did not accept a mouse choice");
+    };
+    if(!choose("Tangents",1) || !check(api.GetPcgSplineSnapshot()->splines.front().points.back().tangentMode==PcgSplineTangentMode::Aligned,
+        "Inline tangent choice did not reach the existing document") || !undo()) return false;
+    if(!choose("Next segment",1) || !check(api.GetPcgSplineSnapshot()->splines.front().points.back().outgoing==PcgSplineSegmentMode::Line,
+        "Inline segment choice did not reach the existing document") || !undo()) return false;
+    PcgSplineEditRequest lock;lock.phase=PcgSplineEditPhase::Apply;
+    lock.documentState=api.GetPcgSplineSnapshot()->documentState;lock.spline=api.GetPcgSplineSnapshot()->splines.front();lock.spline.locked=true;
+    api.ApplyPcgSplineEdit(lock);frame();frame();
+    const auto locked=api.GetPcgSplineSnapshot();
+    if(!check(locked->splines.front().locked,"Locked fixture was not applied")) return false;
+    const ImVec2 disabledHit((table->Columns[1].MinX+table->Columns[1].MaxX)*.5f,(table->RowPosY1+table->RowPosY2)*.5f);
+    io.AddMousePosEvent(disabledHit.x,disabledHit.y);io.AddKeyEvent(ImGuiMod_Ctrl,true);frame();
+    io.AddMouseButtonEvent(0,true);frame();io.AddMouseButtonEvent(0,false);frame();
+    io.AddKeyEvent(ImGuiMod_Ctrl,false);io.AddInputCharactersUTF8("99");frame();
+    if(!check(GImGui->ActiveId!=axisId && api.GetPcgSplineSnapshot()->documentState==locked->documentState &&
+        api.GetPcgSplineSnapshot()->splines.front().points.back().position==point.position,
+        "Locked inline cell accepted mouse/text editing")) return false;
+    if(!undo()) return false;
+    // Exercise the moved Mask and instance pages through the real window and existing commands.
+    ImGuiID grassTab=0;
+    for(auto& tab:tabs->Tabs) if(std::string(ImGui::TabBarGetTabName(tabs,&tab))=="Grass") grassTab=tab.ID;
+    if(!check(grassTab!=0,"Grass tab is missing")) return false;
+    tabs->NextSelectedTabId=grassTab;frame();frame();
+    if(!check(api.SelectPcgBrushTarget(maskTarget,false).success,"Cannot select the owned Mask fixture")) return false;
+    frame();frame();
+    const ImGuiID plantSeed=ImHashStr("PlantLayers",0,grassTab);
+    auto* maskTable=GImGui->Tables.GetByKey(ImHashStr("##pcg-mask-layout",0,plantSeed));
+    auto* pages=GImGui->TabBars.GetByKey(ImHashStr("##pcg-workbench-pages",0,plantSeed));
+    if(!check(maskTable && maskTable->ColumnsCount==2 && pages,"Wide Mask workbench did not expose canvas and mapping")) return false;
+    auto* storage=&navigation->StateStorage;
+    const ImGuiID mappingHeader=ImHashStr("Mask data and mapping",0,plantSeed);
+    frame(mappingHeader);frame();
+    if(!check(storage->GetInt(mappingHeader,-1)==0,"Translated foldout cannot close using its original ID")) return false;
+    frame(mappingHeader);frame();
+    if(!check(storage->GetInt(mappingHeader,-1)==1,"Translated foldout cannot reopen using its original ID")) return false;
+    const auto originalPixels=api.GetPcgMaskPreview(maskTarget.maskGuid).pixels;
+    frame(ImHashStr("Fill white",0,plantSeed));frame();
+    const auto filled=api.GetPcgMaskPreview(maskTarget.maskGuid).pixels;
+    if(!check(!filled.empty() && filled!=originalPixels && std::all_of(filled.begin(),filled.end(),[](auto p){return p==255;}),
+        "Moved Fill command did not reach the owned Mask")) return false;
+    frame(ImHashStr("Undo",0,plantSeed));frame();
+    if(!check(api.GetPcgMaskPreview(maskTarget.maskGuid).pixels==originalPixels && !api.GetPcgBrushSnapshot().dirty,
+        "Mask Undo did not restore the original pixels")) return false;
+    // Save through the moved control, then reopen the actual definition/pixel pair from disk.
+    const auto saveMask=[&]() {
+        ImGuiWindow* body=nullptr;
+        for(auto* candidate:GImGui->Windows)
+            if(candidate->Active && std::string(candidate->Name).find("/##pcg-properties_")!=std::string::npos) body=candidate;
+        if(!check(body!=nullptr,"PCG properties scroll body is missing")) return false;
+        ImGui::SetScrollY(body,body->ScrollMax.y);frame();frame();
+        frame(ImHashStr("Save Mask",0,plantSeed));frame();
+        ImGui::SetScrollY(body,0);frame();frame();
+        return check(!api.GetPcgBrushSnapshot().dirty,"Moved Save Mask control did not save its owned document");
+    };
+    const auto reopenMask=[&](std::uint16_t expected) {
+        auto& manager=Vans::VansProjectManager::Get();
+        Vans::VansAssetGuid id;Vans::VansAssetGuid::TryParse(maskTarget.maskGuid,id);
+        const auto record=manager.GetAssetDatabase()->Find(id);
+        Vans::VansPcgMaskAsset loaded;
+        const bool loadedOk=record && Vans::VansPcgMaskAssetStorage::Load(record->sourcePath,[&](Vans::VansAssetGuid pixel) -> std::optional<std::filesystem::path> {
+            const auto pixelRecord=manager.GetAssetDatabase()->Find(pixel);
+            return pixelRecord?std::optional<std::filesystem::path>(pixelRecord->sourcePath):std::nullopt;
+        },loaded,error);
+        return check(loadedOk && !loaded.mask.pixels.empty() &&
+            std::all_of(loaded.mask.pixels.begin(),loaded.mask.pixels.end(),[&](auto value){return value==expected;}),
+            "Reopened Mask definition/pixel pair differs from the explicit UI save");
+    };
+    frame(ImHashStr("Fill white",0,plantSeed));frame();
+    if(!saveMask() || !reopenMask(65535)) return false;
+    frame(ImHashStr("Undo",0,plantSeed));frame();
+    if(!check(api.GetPcgMaskPreview(maskTarget.maskGuid).pixels==originalPixels && api.GetPcgBrushSnapshot().dirty,
+        "Undo across a Mask save lost pixels or the dirty state") || !saveMask() || !reopenMask(0)) return false;
+    const ImVec2 canvasHit(maskTable->Columns[0].WorkMinX+ImGui::GetFontSize()*4,
+        maskTable->RowPosY1+ImGui::GetTextLineHeightWithSpacing()+ImGui::GetFrameHeightWithSpacing()+ImGui::GetFontSize()*3);
+    io.AddMousePosEvent(canvasHit.x,canvasHit.y);frame();
+    if(!check(GImGui->HoveredId==ImHashStr("MaskCanvas",0,plantSeed),"Canvas pointer no longer hits its original ID")) return false;
+    io.AddMouseButtonEvent(0,true);frame();
+    if(!check(api.GetPcgBrushSnapshot().canvasStrokeActive,"Canvas click did not begin its existing stroke")) return false;
+    io.AddKeyEvent(ImGuiKey_Escape,true);frame();io.AddKeyEvent(ImGuiKey_Escape,false);frame();
+    io.AddMouseButtonEvent(0,false);frame();
+    if(!check(!api.GetPcgBrushSnapshot().strokeActive && api.GetPcgMaskPreview(maskTarget.maskGuid).pixels==originalPixels,
+        "Escape did not cancel the moved canvas stroke")) return false;
+    ImGuiID instancesTab=0;
+    for(auto& tab:pages->Tabs) if(std::string(ImGui::TabBarGetTabName(pages,&tab))==u8"实例 / Instances") instancesTab=tab.ID;
+    if(!check(instancesTab!=0,"Instance tab is missing")) return false;
+    pages->NextSelectedTabId=instancesTab;frame();frame();
+    auto* instanceTable=GImGui->Tables.GetByKey(ImHashStr("##pcg-instance-layout",0,plantSeed));
+    if(!check(instanceTable && instanceTable->ColumnsCount==2,"Wide instance workbench did not expose list and properties")) return false;
+    const ImGuiID instancePosition=ImHashStr("Instance position",0,plantSeed);
+    const ImGuiID instanceX=ImHashData(&axis,sizeof(axis),instancePosition);
+    if(!enter(instanceX,"9.25")) return false;
+    frame(ImHashStr("Add instance",0,plantSeed));frame();
+    if(!check(api.GetPcgInstances(maskTarget,0).total==0,
+        "Blank plant accepted an instance without an existing variant")) return false;
+    // Seed a valid authored instance, then drive selection, transform and history through the real controls.
+    auto fixturePlant=api.GetPcgPlantConfiguration(api.GetPcgLayerConfiguration(maskTarget).plantGuid);
+    const auto sourcePlant=api.GetPcgPlantConfiguration(variantFixtureGuid);
+    fixturePlant.variants={sourcePlant.variants.front()};
+    fixturePlant.variants.front().lodRatios=fixturePlant.defaultLodRatios;
+    const auto fixturePlantResult=api.ApplyPcgPlantConfiguration(fixturePlant);
+    if(!check(fixturePlantResult.success,fixturePlantResult.message.c_str())) return false;
+    PcgInstanceEditRequest add;add.target=maskTarget;add.action=PcgInstanceAction::Add;
+    add.documentState=api.GetPcgInstances(maskTarget,0).documentState;
+    add.instance.variant=fixturePlant.variants.front().id;add.instance.position={2,3,4};
+    if(!check(api.EditPcgInstance(add).success,"Cannot seed instance UI fixture")) return false;
+    frame(ImHashStr("Refresh instances",0,plantSeed));frame();
+    ImGuiWindow* instanceList=nullptr;ImGuiWindow* instanceProperties=nullptr;
+    for(auto* candidate:GImGui->Windows) {
+        if(!candidate->Active) continue;
+        const std::string name=candidate->Name;
+        if(name.find("/InstanceList_")!=std::string::npos) instanceList=candidate;
+        if(name.find("/##pcg-instance-properties_")!=std::string::npos) instanceProperties=candidate;
+    }
+    if(!check(instanceList && instanceProperties,"Instance list or property child is missing")) return false;
+    io.AddMousePosEvent(instanceList->Pos.x+instanceList->WindowPadding.x+30,
+        instanceList->Pos.y+instanceList->WindowPadding.y+VansEditorTheme::Metrics().rowHeight*.5f);frame();
+    io.AddMouseButtonEvent(0,true);frame();io.AddMouseButtonEvent(0,false);frame();frame();
+    ImGui::SetScrollY(instanceProperties,0);frame();frame();
+    if(!enter(instanceX,"9.25")) return false;
+    if(!check(api.GetPcgInstances(maskTarget,0).items.front().position==add.instance.position,
+        "Instance draft changed the document before Apply")) return false;
+    ImGui::SetScrollY(instanceProperties,instanceProperties->ScrollMax.y);frame();frame();
+    frame(ImHashStr("Apply transform",0,plantSeed));frame();
+    if(!check(api.GetPcgInstances(maskTarget,0).items.front().position[0]==9.25f,
+        "Selected instance transform did not reach its document")) return false;
+    ImGui::SetScrollY(instanceProperties,instanceProperties->ScrollMax.y);frame();frame();
+    frame(ImHashStr("Undo instance / recipe",0,plantSeed));frame();
+    if(!check(api.GetPcgInstances(maskTarget,0).items.front().position==add.instance.position,
+        "Instance UI Undo failed to restore the authored transform")) return false;
+    if(!check(api.EditPcgConfiguration(maskTarget.recipeGuid,PcgConfigurationAction::Undo).success &&
+        api.GetPcgInstances(maskTarget,0).total==0 &&
+        api.EditPcgConfiguration(fixturePlant.guid,PcgConfigurationAction::Undo).success &&
+        api.GetPcgPlantConfiguration(fixturePlant.guid).variants.empty(),"Instance UI fixture cleanup failed")) return false;
+    // Resize the same dock layout: the two workbench pages must remain reachable in one column.
+    io.DisplaySize=ImVec2(1024,900);frame();frame();frame();
+    if(!check(instanceTable->ColumnsCount==1,"Narrow instance layout did not stack")) return false;
+    ImGuiID maskTab=0;
+    for(auto& tab:pages->Tabs) if(std::string(ImGui::TabBarGetTabName(pages,&tab))==u8"遮罩 / Mask") maskTab=tab.ID;
+    pages->NextSelectedTabId=maskTab;frame();frame();
+    maskTable=GImGui->Tables.GetByKey(ImHashStr("##pcg-mask-layout",0,plantSeed));
+    if(!check(maskTable && maskTable->ColumnsCount==1 && api.GetPcgMaskPreview(maskTarget.maskGuid).pixels==originalPixels,
+        "Narrow Mask layout lost canvas/mapping or changed pixels")) return false;
+    std::cout<<"PCG_PLANT_PRESENTATION_PASS scale="<<scale<<" mask_fill_undo=1 mask_ui_save_disk_reopen=1 save_undo_restore=1 canvas_mouse_escape=1 original_ids=1 instance_draft=1 invalid_add=1 instance_mouse_select_transform_undo=1 fixture_restored=1 wide_narrow_pages=2\n";
+    *VansEditorWindow::WindowOpenState(VansEditorWindowId::Pcg)=false;
+    frame();
+    if(properties->Active || workbench->Active || api.GetPcgSplineStatus().dirty) return false;
+    std::cout<<"PCG_WORKBENCH_PRESENTATION_PASS scale="<<scale<<" panels=3 first_open_dock_tabs=2 columns=7 point_mouse_selection=1 native_name_id=1 inline_position_width=1 mouse_combos=2 locked_cell=1 escape_cancel=1 single_step_undo=5 source_clean=1 close_group=1\n";
+    return true;
+}
+
 class ContractAuthoringSaveHost final : public Vans::IVansAuthoringSaveHost
 {
 public:
@@ -181,7 +470,6 @@ bool RunPcgEditorConfigurationContractTests()
 		"Runtime-ready trees regained the cullingRadius fallback instead of requiring baked LOD bounds"))return false;
 	if(!check(plantAssetSource.find("MinimumModelLodLevelCount")!=std::string::npos &&
 		plantAssetSource.find("MaximumModelLodLevelCount")!=std::string::npos &&
-		pcgConfigurationWindow.find("Simplified LOD levels")!=std::string::npos &&
 		pcgConfigurationWindow.find("DragFloat2(\"Triangle ratios\"")==std::string::npos &&
 		pcgConfigurationWindow.find("DragFloat2(\"Tree LOD distances")==std::string::npos,
 		"Tree LOD configuration returned to a fixed two-element editor path"))return false;
@@ -321,9 +609,8 @@ bool RunPcgEditorConfigurationContractTests()
 		const bool sourceRemoved=!fs::exists(rollbackPath);
 		const bool metaRemoved=!fs::exists(VansAssetMeta::MetaPathFor(rollbackPath));
 		const bool directoryRemoved=!fs::exists(rollbackDirectory);
-		const auto tombstone=manager.GetAssetDatabase()->Find(rollbackGuid);
 		const bool indexDetached=!manager.GetAssetDatabase()->Find(rollbackPath)
-			&& tombstone && tombstone->state==VansAssetState::Missing;
+			&& !manager.GetAssetDatabase()->Find(rollbackGuid);
 		const bool memoryRemoved=!manager.GetAssetObjectRepository().ResolveLatest<VansPlantTypeAsset>(rollbackGuid);
 		if (!check(!rolledBack && sourceRemoved && metaRemoved && directoryRemoved
 			&& indexDetached && memoryRemoved,
@@ -354,7 +641,10 @@ bool RunPcgEditorConfigurationContractTests()
         draft.renderFields.size()==VansPlantRenderConfigurationFields.size() &&
         distribution.placementFields.size()==VansPcgPlacementConfigurationFields.size() &&
         lodDistances && lodDistances->values==std::vector<float>({60.f,180.f}) &&
-        shadowDistance && shadowDistance->label=="Shadow distance",
+        shadowDistance && shadowDistance->label=="Shadow distance" && shadowDistance->caption==u8"阴影距离" &&
+        std::all_of(draft.grassFields.begin(),draft.grassFields.end(),[](const auto& f){return !f.caption.empty();}) &&
+        std::all_of(draft.renderFields.begin(),draft.renderFields.end(),[](const auto& f){return !f.caption.empty();}) &&
+        std::all_of(distribution.placementFields.begin(),distribution.placementFields.end(),[](const auto& f){return !f.caption.empty();}),
         "Engine configuration descriptors did not produce the complete typed editor field snapshot")) return false;
     auto malformedDistribution=distribution;malformedDistribution.placementFields.erase(malformedDistribution.placementFields.begin());
     if (!check(!api.ApplyPcgLayerConfiguration(target,malformedDistribution).success,
@@ -363,8 +653,11 @@ bool RunPcgEditorConfigurationContractTests()
     draft.name="Edited tree";draft.variants[0].weight=2;draft.variants[0].scale={1.1f,1.2f,1.3f};
     draft.variants[0].collision=PcgPlantCollisionPrototype{plant.variants[0].parts[0].mesh.ToString(),"Environment"};
     VansIOAudit::Reset();
+    draft.renderFields.front().caption="presentation-only-marker";
     const auto applied=api.ApplyPcgPlantConfiguration(draft);
     if (!check(applied.success,applied.message)) return false;
+    if (!check(EncodeSerializedValueJson<nlohmann::ordered_json>(registry.Find(plantPath)->sourceDocument.SerializedRootSnapshot()).dump().find("presentation-only-marker")==std::string::npos,
+        "UI caption escaped into the persisted plant document")) return false;
     const auto published=manager.GetAssetObjectRepository().ResolveLatest<VansPlantTypeAsset>(plantGuid);
     if (!check(published && published->name==draft.name && published->variants[0].weight==2 &&
         published->variants[0].parts[0].material==plant.variants[0].parts[0].material &&
@@ -454,6 +747,8 @@ bool RunPcgEditorConfigurationContractTests()
         if(!check(original->available && original->splines.size()==1 &&
             original==api.GetPcgSplineSnapshot() && !api.GetPcgSplineStatus().toolEnabled,
             "Idle spline queries rebuilt the immutable snapshot or lost their status"))return false;
+        for(float scale:{1.f,1.5f,2.f})
+            if(!check(CheckPcgWorkbenchPresentation(api,scale,created.target,plantGuid.ToString()),"PCG workspace presentation, selection or identity failed"))return false;
         if(!check(api.SelectPcgSpline(splineRoad.id,firstPoint.id,true).success,
             "Cannot select the cache fixture spline"))return false;
         const auto selected=api.GetPcgSplineSnapshot();

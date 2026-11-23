@@ -26,6 +26,8 @@ namespace VansGraphics
 		std::vector<VansRetargetControlBoneDesc> controlBones;
 		std::vector<VansRetargetBoneMappingDesc> boneMappings;
 		glm::quat outputModelRotation{1.0f, 0.0f, 0.0f, 0.0f};
+
+		void ApplyProfile(const VansRetargetProfileAsset& profile);
 	};
 
 	struct VansRetargetBuildStats
@@ -44,7 +46,8 @@ namespace VansGraphics
 		bool Build(const Skeleton& sourceSkeleton,
 		           const Skeleton& targetSkeleton,
 		           const VansCompiledAnimationRig& targetRig,
-		           const VansRetargetRuntimeDesc& desc = {});
+		           const VansRetargetRuntimeDesc& desc = {},
+		           std::string* diagnostic = nullptr);
 		bool IsValid() const { return m_Valid; }
 		const VansRetargetBuildStats& GetStats() const { return m_Stats; }
 		// 源程序化目标和根运动共用已编译的单位／模型轴变换；不包含肢体形变。

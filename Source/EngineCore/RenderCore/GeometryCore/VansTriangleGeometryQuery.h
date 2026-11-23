@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace VansGraphics
@@ -56,6 +57,18 @@ namespace VansGraphics
         bool Build(std::vector<VansGeometryTriangle> triangles, std::string& error);
         bool Empty() const { return m_Triangles.empty(); }
         const std::vector<VansGeometryTriangle>& GetTriangles() const { return m_Triangles; }
+        // 消费完整查询并转移原始三角值；来源变成可安全查询的空对象。
+        std::vector<VansGeometryTriangle> TakeTriangles() && noexcept
+        {
+            auto triangles = std::move(m_Triangles);
+            *this = {};
+            return triangles;
+        }
+        uint64_t RetainedBytes() const
+        {
+            return sizeof(*this) + uint64_t(m_Triangles.capacity()) * sizeof(VansGeometryTriangle) +
+                uint64_t(m_Order.capacity()) * sizeof(uint32_t) + uint64_t(m_Nodes.capacity()) * sizeof(Node);
+        }
         bool NearestSurface(const glm::vec3& position, float maxDistance, VansGeometryHit& hit) const;
         bool Raycast(const glm::vec3& origin, const glm::vec3& direction, float maxDistance,
             VansGeometryHit& hit, float minDistance = 0.0001f,

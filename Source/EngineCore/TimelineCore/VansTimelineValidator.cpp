@@ -1,6 +1,8 @@
 #include "VansTimelineValidator.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -116,7 +118,12 @@ VansTimelineDiagnostics VansTimelineValidator::Validate(
 		for (const auto& section : track.sections)
 		{
 			uniqueId(section.id, "section");
-			if (section.durationTicks <= 0 || section.startTick < 0 || section.startTick + section.durationTicks > asset.durationTicks)
+			if (!std::isfinite(section.sourceOffsetTicks) || section.sourceOffsetTicks < 0.0 ||
+				section.sourceOffsetTicks >= static_cast<double>(std::numeric_limits<VansTimelineTick>::max()))
+				Add(diagnostics, VansTimelineDiagnosticSeverity::Error, "Timeline.SourceOffsetInvalid", section.id,
+					"sourceOffsetTicks", "Timeline source clock offset is invalid");
+			if (section.durationTicks <= 0 || section.startTick < 0 || section.startTick >= asset.durationTicks ||
+				section.durationTicks > asset.durationTicks - section.startTick)
 				Add(diagnostics, VansTimelineDiagnosticSeverity::Error, "Timeline.SectionRangeInvalid", section.id, "durationTicks", "Timeline section is outside the asset duration");
 			if (!VansHasTimelineFlag(descriptor->flags, VansTimelineTrackFlags::SupportsSections))
 				Add(diagnostics, VansTimelineDiagnosticSeverity::Error, "Timeline.SectionsUnsupported", section.id, {}, "Timeline extension does not support sections");
@@ -132,8 +139,8 @@ VansTimelineDiagnostics VansTimelineValidator::Validate(
 				for (const auto& key : channel.keys)
 				{
 					uniqueId(key.id, "key");
-					if (key.tick < 0 || key.tick >= section.durationTicks || key.tick == previous)
-						Add(diagnostics, VansTimelineDiagnosticSeverity::Error, "Timeline.KeyTickInvalid", key.id, "tick", "Timeline key tick is outside the section or duplicated");
+					if (key.tick < 0 || key.tick == std::numeric_limits<VansTimelineTick>::max() || key.tick == previous)
+						Add(diagnostics, VansTimelineDiagnosticSeverity::Error, "Timeline.KeyTickInvalid", key.id, "tick", "Timeline key tick is outside the source key range or duplicated");
 					if (VansTimelineTypeOf(key.value) != channel.type &&
 						!(channel.type == VansTimelineValueType::Enum && VansTimelineTypeOf(key.value) == VansTimelineValueType::String))
 						Add(diagnostics, VansTimelineDiagnosticSeverity::Error, "Timeline.KeyTypeMismatch", key.id, "value", "Timeline key value does not match the channel type");

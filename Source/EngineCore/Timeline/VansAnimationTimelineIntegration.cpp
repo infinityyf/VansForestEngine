@@ -168,7 +168,13 @@ struct VansAnimationRestoreState
 	VansTimelineWriterHandle writer;
 	VansComponentHandle component;
 	VansSlotPlaybackHandle playback;
+	bool sourceController = false;
 };
+
+VansAnimationController* PlaybackController(VansAnimationNode* node, const VansAnimationRestoreState& state)
+{
+	return node ? (state.sourceController ? node->GetRetargetSourceController() : node->GetController()) : nullptr;
+}
 
 class VansAnimationTimelineApplier final : public IVansTimelineOutputApplier
 {
@@ -188,18 +194,24 @@ public:
 		if (!sample || !context.section) return { VansTimelineApplyStatus::Failed, {}, "Animation output is invalid" };
 		VansComponentHandle component;
 		auto* runtime = ResolveAnimation(m_World, target, &component);
-		auto* controller = runtime && runtime->animationNode ? runtime->animationNode->GetController() : nullptr;
-		if (!controller) return { VansTimelineApplyStatus::Failed, {}, "Animation binding has no controller" };
+		auto* node = runtime ? runtime->animationNode : nullptr;
+		if (!node) return { VansTimelineApplyStatus::Failed, {}, "Animation binding has no controller" };
 		if (!sample->active)
 		{
 			if (VansAnimationRestoreState* state = m_State.ResolveWriter(context.writer))
-				controller->StopSlot(state->playback, 0.0f, true);
+				if (auto* controller = PlaybackController(node, *state))
+					controller->StopSlot(state->playback, 0.0f, true);
 			return { VansTimelineApplyStatus::Ignored };
 		}
 		const VansTimelineCompiledDataReader reader(context.timeline.CompiledBytes(), context.timeline.CompiledValues());
 		const std::string slot = String(reader, context.section->extensionData, 0);
 		const std::string layer = String(reader, context.section->extensionData, 1);
 		if (slot.empty()) return { VansTimelineApplyStatus::Failed, {}, "Animation slot is missing" };
+		// 首次播放沿 AnimationNode 的唯一槽路由；后续驱动/恢复使用同一个控制器。
+		const auto* existing = m_State.ResolveWriter(context.writer);
+		auto* controller = existing ? PlaybackController(node, *existing) : node->ResolveSlotPlaybackController(slot);
+		if (!controller) return { VansTimelineApplyStatus::Failed, {}, "Animation slot is unavailable" };
+		const bool sourceController = controller == node->GetRetargetSourceController();
 		const VansAnimationSlotDefinition* slotDefinition = controller->FindSlotDefinition(slot);
 		if (!slotDefinition || (!layer.empty() && layer != slotDefinition->layerId))
 			return { VansTimelineApplyStatus::Failed, {}, "Animation slot or layer is unavailable" };
@@ -252,13 +264,14 @@ public:
 					return VansAnimationRestoreState{ context.writer, component, {} };
 				const auto mask = m_Repository.ResolveLatest<VansBoneMaskAsset>(guid);
 				if (!mask) return VansAnimationRestoreState{ context.writer, component, {} };
-				VansCompiledBoneMask compiled = VansBoneMaskCompiler::Compile(*mask, runtime->animationNode->GetSkeleton());
+				VansCompiledBoneMask compiled = VansBoneMaskCompiler::Compile(*mask,
+					sourceController ? node->GetRetargetSourceSkeleton() : node->GetSkeleton());
 				if (!compiled.valid) return VansAnimationRestoreState{ context.writer, component, {} };
 				request.boneMaskWeights = std::move(compiled.weights);
 			}
 			request.tag = context.track.id + ":" + context.section->id;
 			return VansAnimationRestoreState{ context.writer, component,
-				controller->PlaySlot(slot, request) };
+				controller->PlaySlot(slot, request), sourceController };
 		});
 		if (!state || !state->playback)
 			return { VansTimelineApplyStatus::Failed, {}, "Animation controller rejected the Timeline slot" };
@@ -282,7 +295,7 @@ public:
 		VansAnimationRestoreState* state = m_State.Resolve(token.handle);
 		if (!state) return false;
 		if (auto* runtime = ResolveAnimation(m_World, state->component))
-			if (auto* controller = runtime->animationNode ? runtime->animationNode->GetController() : nullptr)
+			if (auto* controller = PlaybackController(runtime->animationNode, *state))
 				controller->StopSlot(state->playback, 0.0f, true);
 		return m_State.Release(token.handle);
 	}
@@ -376,6 +389,7 @@ struct VansBoneRestoreState
 	VansComponentHandle component;
 	std::string bone;
 	glm::mat4 previous{ 1.0f };
+	glm::mat4 input{ 1.0f };
 	bool hadPrevious = false;
 };
 
@@ -403,10 +417,14 @@ public:
 		auto [restore, state] = m_State.Acquire(context.writer, [&]
 		{
 			VansBoneRestoreState result; result.writer = context.writer; result.component = component; result.bone = bone;
+			result.input = current;
 			result.hadPrevious = node->TryGetBoneLocalTransform(bone, result.previous); return result;
 		});
-		(void)state;
+		if (!state) return { VansTimelineApplyStatus::Failed, {}, "Bone Override input state is unavailable" };
 		glm::vec3 position, scale; glm::quat rotation; Decompose(current, position, rotation, scale);
+		// 被写通道从本 writer 捕获的输入混合，不能把上一帧自己的 override 再次累加。
+		glm::vec3 inputPosition, inputScale; glm::quat inputRotation;
+		Decompose(state->input, inputPosition, inputRotation, inputScale);
 		glm::vec3 desiredPosition = position; glm::quat desiredRotation = rotation; glm::vec3 desiredScale = scale;
 		for (const VansTimelineChannel& channel : context.section->channels)
 			if (const auto value = VansTimelineEvaluator::SampleChannel(channel, sample->localTick))
@@ -471,13 +489,13 @@ public:
 			[](const VansTimelineChannel& channel) { return channel.name == "rotation"; });
 		const bool hasScale = std::any_of(context.section->channels.begin(), context.section->channels.end(),
 			[](const VansTimelineChannel& channel) { return channel.name == "scale"; });
-		if (hasPosition) finalPosition = additive ? position + desiredPosition * positionWeight
-			: glm::mix(position, desiredPosition, positionWeight);
+		if (hasPosition) finalPosition = additive ? inputPosition + desiredPosition * positionWeight
+			: glm::mix(inputPosition, desiredPosition, positionWeight);
 		if (hasRotation) finalRotation = additive
-			? glm::normalize(rotation * glm::slerp(glm::quat(1, 0, 0, 0), desiredRotation, rotationWeight))
-			: glm::normalize(glm::slerp(rotation, desiredRotation, rotationWeight));
-		if (hasScale) finalScale = additive ? scale * glm::mix(glm::vec3(1), desiredScale, weight)
-			: glm::mix(scale, desiredScale, weight);
+			? glm::normalize(inputRotation * glm::slerp(glm::quat(1, 0, 0, 0), desiredRotation, rotationWeight))
+			: glm::normalize(glm::slerp(inputRotation, desiredRotation, rotationWeight));
+		if (hasScale) finalScale = additive ? inputScale * glm::mix(glm::vec3(1), desiredScale, weight)
+			: glm::mix(inputScale, desiredScale, weight);
 		node->SetBoneLocalTransform(bone, glm::translate(glm::mat4(1), finalPosition) *
 			glm::mat4_cast(finalRotation) * glm::scale(glm::mat4(1), finalScale));
 		return { VansTimelineApplyStatus::Applied,

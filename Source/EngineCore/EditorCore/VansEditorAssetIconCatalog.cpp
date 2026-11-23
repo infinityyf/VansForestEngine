@@ -1,5 +1,6 @@
-// 由 D:/WorkSpace/ForestEngine/EngineDoc/07_Evidence/Editor/ui_redesign/tools/generate_asset_icons.py 离线生成；字形沿用已审核 SVG。
+// 类型目录保留既有身份；主要对象使用 FrostEd 彩色物件图，专用类型线稿作为彩色文档徽记。
 #include "VansEditorAssetIconCatalog.h"
+#include "VansEditorIconPainter.h"
 #include "VansEditorTheme.h"
 #include "VansEditorConfiguration.h"
 #include "imgui_internal.h"
@@ -1702,14 +1703,35 @@ Vans::EditorAPI::AssetType VansEditorAssetIconCatalog::TypeForDisplayName(std::s
 }
 void VansEditorAssetIconCatalog::Draw(Vans::EditorAPI::AssetType type,const ImVec2& origin,float size)
 {
+    using Type=Vans::EditorAPI::AssetType;
+    switch(type)
+    {
+    case Type::Model: DrawEditorIcon(VansEditorIcon::Cube,origin,size); return;
+    case Type::Material: DrawEditorIcon(VansEditorIcon::Sphere,origin,size); return;
+    case Type::Texture: DrawEditorIcon(VansEditorIcon::Texture,origin,size); return;
+    case Type::Scene: case Type::Prefab: DrawEditorIcon(VansEditorIcon::Scene,origin,size); return;
+    case Type::Terrain: DrawEditorIcon(VansEditorIcon::Terrain,origin,size); return;
+    case Type::PlantType: case Type::VegetationConfig: DrawEditorIcon(VansEditorIcon::Plant,origin,size); return;
+    case Type::PcgSpline: DrawEditorIcon(VansEditorIcon::Spline,origin,size); return;
+    case Type::Timeline: DrawEditorIcon(VansEditorIcon::Timeline,origin,size); return;
+    case Type::ActionGraph: case Type::AnimatorController: DrawEditorIcon(VansEditorIcon::Node,origin,size); return;
+    case Type::UIScreen: case Type::UIComponent: case Type::UIXaml: DrawEditorIcon(VansEditorIcon::Screen,origin,size); return;
+    case Type::Shader: DrawEditorIcon(VansEditorIcon::Script,origin,size); return;
+    case Type::IESProfile: DrawEditorIcon(VansEditorIcon::Light,origin,size); return;
+    case Type::Audio: DrawEditorIcon(VansEditorIcon::Audio,origin,size); return;
+    case Type::Particle: DrawEditorIcon(VansEditorIcon::Particle,origin,size); return;
+    default: break;
+    }
     const auto& icon=Find(type);
+    DrawEditorIcon(VansEditorIcon::Document,origin,size);
     const ImU32 color=ImGui::GetColorU32(VansEditorTheme::FromSRGB(icon.rgb));
     auto* draw=ImGui::GetWindowDrawList();
-    const float scale=size/24.0f;
+    const float scale=size/36.0f;
+    const ImVec2 badge(origin.x+size/6.0f,origin.y+size/4.0f);
     for(std::size_t i=0;i<icon.count;++i)
     {
         const auto& s=icon.strokes[i];
-        draw->AddLine(ImVec2(origin.x+s.x1*scale,origin.y+s.y1*scale),ImVec2(origin.x+s.x2*scale,origin.y+s.y2*scale),color,std::max(1.0f,scale));
+        draw->AddLine(ImVec2(badge.x+s.x1*scale,badge.y+s.y1*scale),ImVec2(badge.x+s.x2*scale,badge.y+s.y2*scale),color,std::max(1.0f,scale));
     }
 }
 bool VansEditorAssetIconCatalog::Tile(const char* id,const char* name,const char* extension,Vans::EditorAPI::AssetType type,bool selected)
@@ -1718,6 +1740,7 @@ bool VansEditorAssetIconCatalog::Tile(const char* id,const char* name,const char
     const ImVec2 origin=ImGui::GetCursorScreenPos();
     const ImVec2 size(metrics.assetTileWidth,metrics.assetTileHeight);
     const bool pressed=ImGui::InvisibleButton(id,size);
+    if (!ImGui::IsItemVisible()) return pressed;
     auto* draw=ImGui::GetWindowDrawList();
     const ImVec2 end(origin.x+size.x,origin.y+size.y);
     if(selected || ImGui::IsItemHovered())

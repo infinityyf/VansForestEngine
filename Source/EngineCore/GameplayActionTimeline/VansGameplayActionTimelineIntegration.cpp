@@ -307,7 +307,7 @@ public:
 		const VansResolvedTimelineTarget& target, VansTimelineOutputPayloadView payload) override
 	{
 		const auto* sample = payload.As<VansTimelineSampleOutput>();
-		if (!sample || !sample->entered || context.sessionKind == VansTimelineSessionKind::Preview)
+		if (!sample || !sample->entered || context.editorPreview)
 			return { VansTimelineApplyStatus::Ignored };
 		auto host = ResolveHost(m_Gameplay, target);
 		if (!host) return Failed("Timeline Action.Event requires a live ActionHost binding");
@@ -346,7 +346,7 @@ public:
 		const VansResolvedTimelineTarget& target, VansTimelineOutputPayloadView payload) override
 	{
 		const auto* sample = payload.As<VansTimelineSampleOutput>();
-		if (!sample || context.sessionKind == VansTimelineSessionKind::Preview)
+		if (!sample || context.editorPreview)
 			return { VansTimelineApplyStatus::Ignored };
 		auto host = ResolveHost(m_Gameplay, target);
 		if (!host) return Failed("Timeline Action.Window requires a live ActionHost binding");
@@ -438,7 +438,7 @@ public:
 		const VansResolvedTimelineTarget& target, VansTimelineOutputPayloadView payload) override
 	{
 		const auto* sample = payload.As<VansTimelineSampleOutput>();
-		if (!sample || context.sessionKind == VansTimelineSessionKind::Preview)
+		if (!sample || context.editorPreview)
 			return { VansTimelineApplyStatus::Ignored };
 		auto host = ResolveHost(m_Gameplay, target);
 		if (!host) return Failed("Timeline Action.Cue requires a live ActionHost binding");
@@ -550,7 +550,7 @@ public:
 	{
 		const auto* sample = payload.As<VansTimelineSampleOutput>();
 		if (!sample || !sample->active || !context.section || context.section->channels.empty() ||
-			context.sessionKind == VansTimelineSessionKind::Preview)
+			context.editorPreview)
 			return { VansTimelineApplyStatus::Ignored };
 		auto host = ResolveHost(m_Gameplay, target);
 		if (!host) return Failed("Timeline Action.Parameter requires a live ActionHost binding");
@@ -630,7 +630,7 @@ public:
 		const VansResolvedTimelineTarget& target, VansTimelineOutputPayloadView payload) override
 	{
 		const auto* sample = payload.As<VansTimelineSampleOutput>();
-		if (!sample || !sample->entered || context.sessionKind == VansTimelineSessionKind::Preview)
+		if (!sample || !sample->entered || context.editorPreview)
 			return { VansTimelineApplyStatus::Ignored };
 		auto host = ResolveHost(m_Gameplay, target);
 		if (!host) return Failed("Timeline Action.SubAction requires a live ActionHost binding");
@@ -665,7 +665,7 @@ public:
 		const VansResolvedTimelineTarget& target, VansTimelineOutputPayloadView payload) override
 	{
 		const auto* sample = payload.As<VansTimelineSampleOutput>();
-		if (!sample || !sample->entered || context.sessionKind == VansTimelineSessionKind::Preview)
+		if (!sample || !sample->entered || context.editorPreview)
 			return { VansTimelineApplyStatus::Ignored };
 		auto host = ResolveHost(m_Gameplay, target);
 		if (!host) return Failed("Timeline Action.Marker requires a live ActionHost binding");

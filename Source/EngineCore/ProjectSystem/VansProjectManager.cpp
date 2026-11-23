@@ -14,7 +14,9 @@
 #include "../PhysicsCore/VansCollisionLayerConfig.h"
 #include "../PhysicsCore/VansCollisionLayerManager.h"
 #include "../SceneCore/VansAssetObjectBootstrapper.h"
+#include "../SceneCore/VansSceneProjectContext.h"
 #include "../Util/VansLog.h"
+#include "Storage/VansProjectConfigStorage.h"
 #include "Storage/VansProjectDocumentStorage.h"
 #include "Storage/VansProjectScaffoldStorage.h"
 #include "Storage/VansProjectSettingsStorage.h"
@@ -171,11 +173,14 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 	// Load config
 	std::string configPath = root + "ForestProject.json";
 	VansProjectConfig projectConfig;
-	if (!projectConfig.LoadFromFile(configPath))
+	VansFileReadSnapshot configSnapshot;
+	std::string configError;
+	if (!VansProjectConfigStorage::LoadProjectConfig(configPath, projectConfig, configError, &configSnapshot))
 	{
-		VANS_LOG_ERROR("[ProjectManager] Failed to load ForestProject.json");
-		return fail(VansProjectOpenFailure::ConfigRead, "Failed to load ForestProject.json");
+		VANS_LOG_ERROR("[ProjectManager] Failed to load ForestProject.json: " << configError);
+		return fail(VansProjectOpenFailure::ConfigRead, "Failed to load ForestProject.json: " + configError);
 	}
+	VANS_LOG("[ProjectConfig] Loaded: " << configPath);
 
 	const VansProjectConfigDiagnostics diagnostics = VansProjectConfigValidator::Validate(projectConfig);
 	for (const VansProjectConfigDiagnostic& diagnostic : diagnostics)
@@ -209,6 +214,8 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 	{
 		documentLoad.m_Documents.m_Settings.SetDefaults();
 	}
+	VansProjectDocumentStorage::RecordRead(documentLoad.m_Fingerprints, configPath,
+		VansProjectDocumentDomain::ProjectConfig, configSnapshot, true);
 
 	VansSceneManager sceneManager;
 	sceneManager.SetDefaultScene(projectConfig.defaultScene);
@@ -285,14 +292,12 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 		m_PackagedAssetRecordsByPath.clear();
 	}
 	m_Loaded = true;
+	++m_ProjectGeneration;
 	ApplyProjectDocuments(std::move(documentLoad.m_Documents));
 	m_ProjectDocumentDirtyMask = 0;
 	m_ProjectDocumentStateId = 0;
 	m_ProjectDocumentSavedStateId = 0;
-	m_ProjectDocumentFingerprints = VansProjectDocumentStorage::CaptureFingerprints(m_ProjectRootPath, m_Config);
-
-	if (request.m_Options.m_UpdateLastOpenedAt)
-		VANS_LOG("[ProjectManager] lastOpenedAt is stored in RecentProjects, not ForestProject.json");
+	m_ProjectDocumentFingerprints = std::move(documentLoad.m_Fingerprints);
 
 	if (request.m_Options.m_UpdateRecentProjects)
 	{
@@ -330,6 +335,7 @@ void VansProjectManager::CloseProject()
 	m_PathResolver.SetProjectRoot({});
 	VansEngine::VansCollisionLayerManager::Get().ResetToDefaults();
 	m_Loaded = false;
+	++m_ProjectGeneration;
 	m_PackagedAssetRecords.clear();
 	m_PackagedAssetRecordsByGuid.clear();
 	m_PackagedAssetRecordsByPath.clear();
@@ -341,6 +347,7 @@ void VansProjectManager::CloseProject()
 
 void VansProjectManager::SetPackagedAssetRecords(std::vector<VansAssetRecord> records)
 {
+	++m_ProjectGeneration;
 	m_PackagedAssetRecords = std::move(records);
 	m_PackagedAssetRecordsByGuid.clear();
 	m_PackagedAssetRecordsByPath.clear();
@@ -354,6 +361,20 @@ void VansProjectManager::SetPackagedAssetRecords(std::vector<VansAssetRecord> re
 			m_PackagedAssetRecordsByPath[NormalizeAssetLookupPath(record.artifactPath)] = i;
 	}
 	VANS_LOG("[ProjectManager] Packaged asset index loaded: " << m_PackagedAssetRecords.size() << " records");
+}
+
+VansSceneProjectIdentity VansProjectManager::GetSceneProjectIdentity() const
+{
+	return { &m_AssetObjectRepository, m_ProjectGeneration };
+}
+
+VansSceneProjectContext VansProjectManager::CaptureSceneProjectContext() const
+{
+	return { m_PathResolver.GetProjectRoot(), m_ProjectGeneration, m_AssetObjectRepository,
+		m_ProjectSettings, GetGAFProjectConfiguration(),
+		[this](VansAssetGuid guid) { return FindAssetRecord(guid); },
+		[this] { return EnumerateAssetRecords(); },
+		&m_ProjectGeneration };
 }
 
 std::optional<VansAssetRecord> VansProjectManager::FindAssetRecord(VansAssetGuid guid) const
@@ -591,6 +612,11 @@ bool VansProjectManager::SetProjectPathField(VansProjectConfigPathField field, c
 		return false;
 	}
 	std::uint8_t dirtyMask = ProjectDocumentMask(VansProjectDocumentDomain::ProjectConfig);
+	const auto recordCreate = [&](VansProjectDocumentDomain domain)
+	{
+		VansProjectDocumentStorage::RecordCreateTarget(m_ProjectDocumentFingerprints,
+			fs::path(m_ProjectRootPath) / normalized, domain);
+	};
 
 	switch (field)
 	{
@@ -613,18 +639,21 @@ bool VansProjectManager::SetProjectPathField(VansProjectConfigPathField field, c
 	case VansProjectConfigPathField::RenderSettings:
 		if (m_Config.renderSettings == normalized)
 			return true;
+		recordCreate(VansProjectDocumentDomain::RenderSettings);
 		m_Config.renderSettings = normalized;
 		dirtyMask |= ProjectDocumentMask(VansProjectDocumentDomain::RenderSettings);
 		break;
 	case VansProjectConfigPathField::PhysicsSettings:
 		if (m_Config.physicsSettings == normalized)
 			return true;
+		recordCreate(VansProjectDocumentDomain::PhysicsSettings);
 		m_Config.physicsSettings = normalized;
 		dirtyMask |= ProjectDocumentMask(VansProjectDocumentDomain::PhysicsSettings);
 		break;
 	case VansProjectConfigPathField::CollisionLayerSettings:
 		if (m_Config.collisionLayerSettings == normalized)
 			return true;
+		recordCreate(VansProjectDocumentDomain::CollisionLayers);
 		m_Config.collisionLayerSettings = normalized;
 		break;
 	default:
@@ -644,15 +673,8 @@ bool VansProjectManager::SetProjectScriptSearchPaths(std::vector<std::string> pa
 		return false;
 	}
 
-	for (std::string& path : paths)
-	{
-		path = VansProjectConfigValidator::NormalizeProjectRelativePath(path);
-		if (!VansProjectConfigValidator::IsSafeProjectRelativePath(path))
-		{
-			error = "Invalid script search path: " + path;
-			return false;
-		}
-	}
+	if (!VansProjectConfigValidator::NormalizeScriptSearchPaths(paths, error))
+		return false;
 
 	if (m_Config.scriptSearchPaths == paths)
 		return true;
@@ -812,11 +834,6 @@ bool VansProjectManager::ValidateAssetPath(const std::string& relativePath) cons
 std::vector<RecentProjectEntry> VansProjectManager::GetRecentProjects() const
 {
 	return RecentProjects::Load();
-}
-
-void VansProjectManager::AddToRecentProjects(const std::string& path)
-{
-	RecentProjects::AddOrUpdate(m_Config.projectName, path, m_Config.engineVersion);
 }
 
 // -----------------------------------------------------------------------

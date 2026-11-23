@@ -47,7 +47,7 @@ void main()
     uint offset = GI_WorkRayOffset(activeLinear);
     uint stateAddress=GI_ProbeStateAddress(giProbeWork.header.z,work.x);
     GIProbeState state = probeStates.states[stateAddress];
-    if(!GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,state.relocationAndConfidence.xyz))
+    if((work.w&GI_WORK_SUPPORT_VALIDATED)==0u && !GI_ProbeUpdateEligible(giProbeWork.header.z,work.x,state.relocationAndConfidence.xyz))
     {
         if(lane==0u)feedback.records[activeLinear]=uvec4(work.x,GI_FEEDBACK_DEFERRED,GI_WorkRayCount(activeLinear),work.z);
         return;

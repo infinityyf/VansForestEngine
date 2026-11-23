@@ -96,13 +96,15 @@ bool TestCascadeShadowFrozenSourceKeys()
     int first=0,replacement=0,calls=0;
     const auto build=[&](VansVKCascadeShadowCasterKey& key)
     {
-        ++calls;key={};key.identity=100;key.shaderHash=200;key.geometryRevision=3;key.model[3][0]=7;
+        ++calls;key={};key.proxy={100,1};key.shaderHash=200;key.geometryRevision=3;key.model[3][0]=7;
         return true;
     };
     keys.Begin(5,10,3);
-    if (!keys.Observe(1,&first,packet,build) || !keys.Observe(1,&first,packet,build)) return false;
+    const VansVKCascadeShadowCasterKey* current=nullptr;
+    if (!keys.Observe(1,&first,packet,build,&current) || !current || current->proxy!=VansRenderProxyHandle{100,1} ||
+        !keys.Observe(1,&first,packet,build,&current) || !current) return false;
     keys.AppendCurrentView(output);
-    if (output.size()!=1 || output[0].identity!=100 || calls!=1) return false;
+    if (output.size()!=1 || output[0].proxy.index!=100 || calls!=1) return false;
     keys.Begin(5,10,3);packet.pipelineHash=22;packet.geometry.indexCount=17;
     if (!keys.Observe(1,&first,packet,build)) return false;
     keys.AppendCurrentView(output);
@@ -117,10 +119,10 @@ bool TestCascadeShadowFrozenSourceKeys()
     keys.AppendCurrentView(output);
     if (!output.empty()) return false;
     keys.Begin(6,12,3);
-    if (!keys.Observe(2,&first,packet,[](auto& key){key={};key.identity=1;return true;}) ||
-        !keys.Observe(0,&first,packet,[](auto& key){key={};key.identity=999;return true;})) return false;
+    if (!keys.Observe(2,&first,packet,[](auto& key){key={};key.proxy={1,1};return true;}) ||
+        !keys.Observe(0,&first,packet,[](auto& key){key={};key.proxy={999,1};return true;})) return false;
     keys.AppendCurrentView(output);
-    if (output.size()!=2 || output[0].identity!=999 || output[1].identity!=1) return false;
+    if (output.size()!=2 || output[0].proxy.index!=999 || output[1].proxy.index!=1) return false;
     keys.Begin(6,12,3);keys.AppendCurrentView(output);
     if (!output.empty()) return false;
     keys.Begin(6,12,1);
@@ -131,22 +133,22 @@ bool TestCascadeShadowFrozenSourceKeys()
     // Word boundaries, highest bits, a partial tail word and canonical order.
     keys.Begin(8,20,193);
     for (const std::size_t source : {192u,65u,64u,63u,1u,0u})
-        if (!keys.Observe(source,&first,packet,[&](auto& key){key={};key.identity=source+1;return true;})) return false;
+        if (!keys.Observe(source,&first,packet,[&](auto& key){key={};key.proxy={static_cast<std::uint32_t>(source+1),1};return true;})) return false;
     keys.AppendCurrentView(output);
     const std::array<std::uint64_t,6> expected{1,2,64,65,66,193};
     if (output.size()!=expected.size()) return false;
-    for (std::size_t i=0;i<expected.size();++i) if (output[i].identity!=expected[i]) return false;
+    for (std::size_t i=0;i<expected.size();++i) if (output[i].proxy.index!=expected[i]) return false;
     if (keys.Observe(64,&replacement,packet,reject)) return false;
     keys.AppendCurrentView(output);
-    if (output.size()!=5 || std::any_of(output.begin(),output.end(),[](const auto& key){return key.identity==65;})) return false;
+    if (output.size()!=5 || std::any_of(output.begin(),output.end(),[](const auto& key){return key.proxy.index==65;})) return false;
     keys.Begin(8,20,193);keys.AppendCurrentView(output);
     if (!output.empty()) return false;
     // Every bit position is exercised, including bit 63's unsigned shift.
     for (std::size_t source=64;source<128;++source)
-        if (!keys.Observe(source,&replacement,packet,[&](auto& key){key={};key.identity=source+1;return true;})) return false;
+        if (!keys.Observe(source,&replacement,packet,[&](auto& key){key={};key.proxy={static_cast<std::uint32_t>(source+1),1};return true;})) return false;
     keys.AppendCurrentView(output);
     if (output.size()!=64) return false;
-    for (std::size_t i=0;i<64;++i) if (output[i].identity!=i+65) return false;
+    for (std::size_t i=0;i<64;++i) if (output[i].proxy.index!=i+65) return false;
     keys.Begin(8,21,1);
     if (keys.Observe(192,&first,packet,build)) return false;
     keys.AppendCurrentView(output);
@@ -164,6 +166,23 @@ bool TestFrameSubmitRetirementContract()
     }
 	using namespace VansGraphics;
     {
+        VansShadowCasterStability stability;stability.ResetForScene(17);
+        const VansRenderProxyHandle proxy{4,2};
+        const glm::mat4 original(1.0f);auto moved=original;moved[3][0]=5;
+        // Preview 对尚未确认的多个姿态都不得初始化或污染历史。
+        if (!stability.Preview(proxy,original) || !stability.Preview(proxy,moved) ||
+            !stability.Observe(proxy,original) || stability.Preview(proxy,moved) ||
+            !stability.Preview(proxy,original)) return false;
+        if (stability.Preview(proxy,moved) || !stability.Preview(proxy,original)) return false;
+        if (stability.Observe(proxy,moved) || stability.Preview(proxy,original) ||
+            stability.Observe(proxy,moved)) return false;
+        const VansRenderProxyHandle next{4,3};
+        if (!stability.Preview(next,original) || !stability.Preview(next,moved) ||
+            !stability.Observe(next,moved) || !stability.Observe(next,moved) ||
+            !stability.Preview(next,moved)) return false;
+        std::cout<<"CSM_STABILITY_PREVIEW_PASS preview=readonly observe=confirmed repeat=idempotent\n";
+    }
+    {
         VansShadowCasterStability stability;
         stability.ResetForScene(1);
         const VansRenderProxyHandle first{3,1},other{4,1};
@@ -174,7 +193,7 @@ bool TestFrameSubmitRetirementContract()
             !stability.Observe(other,original)) return false;
         // 运动当帧必须让静态集合的完整键改变，避免保留旧位置的遮挡。
         VansVKCascadeShadowReuse cache;VansVKCascadeShadowKey key;
-        key.casters.resize(2);key.casters[0].identity=1;key.casters[1].identity=2;
+        key.casters.resize(2);key.casters[0].proxy={1,1};key.casters[1].proxy={2,1};
         if (!cache.Stage(0,key,1)) return false;cache.Commit(1);
         key.casters.erase(key.casters.begin());
         if (!cache.Stage(0,key,2)) return false;cache.Commit(2);
@@ -200,8 +219,11 @@ bool TestFrameSubmitRetirementContract()
     }
     {
         VansVKCascadeShadowInput partition;
-        partition.isStatic={1,1,0,1,0,0};
-        if (!partition.Partition({{0,100,6}}) || partition.staticBatches.size()!=2 || partition.dynamicBatches.size()!=2) return false;
+        VansDrawSubmissionList submission;submission.packets.resize(6);
+        const bool selected[]={true,true,false,true,false,false};
+        for (std::size_t i=0;i<6;++i) submission.packets[i].isStaticShadowCaster=selected[i];
+        submission.batches={{0,100,6}};
+        if (!partition.Partition(submission) || partition.staticBatches.size()!=2 || partition.dynamicBatches.size()!=2) return false;
         std::array<int,6> seen{};
         for (const auto* batches:{&partition.staticBatches,&partition.dynamicBatches})
             for (const auto& batch:*batches)
@@ -211,9 +233,10 @@ bool TestFrameSubmitRetirementContract()
                     if (source>=seen.size() || batch.firstInstance+i!=100+source) return false;
                     ++seen[source];
                 }
-        if (!std::all_of(seen.begin(),seen.end(),[](int n){return n==1;}) || partition.Partition({{4,0,3}})) return false;
+        submission.batches={{4,0,3}};
+        if (!std::all_of(seen.begin(),seen.end(),[](int n){return n==1;}) || partition.Partition(submission)) return false;
         VansVKCascadeShadowReuse cache;VansVKCascadeShadowKey key;
-        key.casters.push_back({});key.casters[0].identity=7;key.casters[0].geometryRevision=1;
+        key.casters.push_back({});key.casters[0].proxy={7,1};key.casters[0].geometryRevision=1;
         if (!cache.Stage(0,key,10)) return false;
         cache.Commit(9);
         if (!cache.Stage(0,key,10)) return false;
@@ -234,6 +257,16 @@ bool TestFrameSubmitRetirementContract()
         cache.Commit(16);if (!cache.Stage(1,key,17)) return false;
         cache.Commit(17);cache.InvalidateView(0);
         if (cache.Stage(1,key,18) || !cache.Stage(0,changed,18)) return false;
+        VansVKCascadeShadowReuse completeKey;
+        if (!completeKey.Stage(0,key,1)) return false;completeKey.Commit(1);
+        auto generation=key;++generation.casters[0].proxy.generation;
+        if (!completeKey.Stage(0,generation,2)) return false;completeKey.Commit(2);
+        auto pipeline=generation;++pipeline.casters[0].pipelineHash;
+        if (!completeKey.Stage(0,pipeline,3)) return false;completeKey.Commit(3);
+        auto geometry=pipeline;++geometry.casters[0].geometry.vertexOffset;
+        if (!completeKey.Stage(0,geometry,4)) return false;
+        completeKey.InvalidateView(0);completeKey.Commit(4);
+        if (!completeKey.Stage(0,geometry,5)) return false;
     }
 
 	struct Calls

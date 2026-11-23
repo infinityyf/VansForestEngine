@@ -571,14 +571,19 @@ bool VansScene::BeginClothSimulation(double gameplayDelta,double previewDelta,co
         auto& r=*entry.second;auto& input=r.input;
         const auto* component=storage?storage->Get(r.component):nullptr;
         const auto* header=m_RuntimeWorld->GetComponentHeader(r.component);
+        const auto rootWorld=r.renderNode->GetTransformMatrix();
+        // 静态固定点沿用已有输入值；根矩阵、绑定或依赖变化后仍按原公式重算。
+        const bool reuseStaticPins=component && !r.animationSource.IsValid() && input.instance==r.instance &&
+            input.dependenciesAvailable && input.rootWorld==rootWorld &&
+            input.pinnedWorld.size()==r.mesh->pinnedLocalPositions.size();
         input.instance=r.instance;input.enabled=header && header->effectiveEnabled &&
             (m_LoadMode==VansSceneLoadMode::Runtime || r.status.preview);
         input.reset=r.reset;input.dependenciesAvailable=component!=nullptr;
-        input.rootWorld=r.renderNode->GetTransformMatrix();
+        input.rootWorld=rootWorld;
         input.gravityWorld=VansEngine::VansPhysicsSystem::GetInstance().GetGravity();
         input.wind=wind;
         std::string error;
-        if (!CollectPins(*m_RuntimeWorld,r,input,error)) input.dependenciesAvailable=false;
+        if (!reuseStaticPins && !CollectPins(*m_RuntimeWorld,r,input,error)) input.dependenciesAvailable=false;
         if(component && !CollectCollisionShapes(*m_RuntimeWorld,r,component->config,input,error))input.dependenciesAvailable=false;
         r.status.diagnostic=error;
         previewing|=input.enabled;

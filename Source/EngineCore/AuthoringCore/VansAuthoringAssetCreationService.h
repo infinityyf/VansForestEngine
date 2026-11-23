@@ -39,10 +39,25 @@ struct VansAuthoringAssetCreationResult
 	explicit operator bool() const { return success; }
 };
 
+struct VansNamedAuthoringAsset
+{
+	std::filesystem::path directory;
+	std::filesystem::path allowedRoot;
+	std::string name;
+	VansAssetType type = VansAssetType::Unknown;
+	bool numberConflicts = true;
+};
+
 class VansAuthoringAssetCreationService final
 {
 public:
 	using FinalizeCallback = std::function<bool(std::string&)>;
+	using EncodeSource = std::function<bool(const std::filesystem::path&, VansAssetGuid,
+		VansSerializedValue&, std::string&)>;
+
+	static VansAuthoringAssetCreationResult CreateNamed(
+		VansAssetDatabase& database, VansAssetObjectRepository& repository,
+		const VansNamedAuthoringAsset& request, const EncodeSource& encode);
 
 	static VansAuthoringAssetCreationResult CreateBundle(
 		VansAssetDatabase& database,

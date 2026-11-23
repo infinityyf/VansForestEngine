@@ -18,6 +18,7 @@ namespace VansGraphics
         uint32_t stableId = 0, physicalProbes = 0;
         // Physical probe storage, independent of the authored volume grid.
         glm::uvec3 storageDimensions{0u};
+        uint32_t raysPerProbe = 0;
         uint64_t rayCapacity = 0;
         VansGIMemoryUsage storage;
     };

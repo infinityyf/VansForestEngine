@@ -1,0 +1,20 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform samplerCubeArray page;
+layout(set = 0, binding = 1, std430) writeonly buffer Samples { vec4 values[]; };
+layout(push_constant) uniform Shape { uint mips; uint cubes; } shape;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= shape.mips * shape.cubes * 12u) return;
+    uint mip = (index / 2u) % shape.mips;
+    uint face = (index / (2u * shape.mips)) % 6u;
+    uint cube = index / (12u * shape.mips);
+    // 1×1 mip 使用面中心。离开中心时 Vulkan 无缝过滤会混入相邻面。
+    float t = mip + 1u == shape.mips ? 0.0 : ((index & 1u) == 0u ? -0.5 : 0.5);
+    vec3 directions[6] = vec3[](vec3(1, -t, 0), vec3(-1, -t, 0),
+        vec3(0, 1, t), vec3(0, -1, -t), vec3(0, -t, 1), vec3(0, -t, -1));
+    values[index] = textureLod(page, vec4(directions[face], float(cube)), float(mip));
+}

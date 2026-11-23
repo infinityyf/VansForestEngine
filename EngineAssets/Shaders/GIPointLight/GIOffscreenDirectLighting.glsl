@@ -21,5 +21,9 @@ vec3 OffscreenDirectDiffuse(vec3 position, vec3 normal, float footprint, vec3 al
         vec3 radiance = CapturePunctualRadiance(lightIndex, position, normal, normal, footprint, false, lightDirection);
         diffuse += radiance * max(dot(normal, lightDirection), 0.0);
     }
-    return diffuse * clamp(albedo, vec3(0.0), vec3(1.0)) * INV_PI;
+    diffuse *= INV_PI;
+    // 矩形灯共享 J=E/pi，不能再随点光路径除一次pi。
+    for (int lightIndex = 0; lightIndex < capturePunctual.info.w; ++lightIndex)
+        diffuse += CaptureRectDiffuseRadiance(lightIndex, position, normal, normal, footprint);
+    return diffuse * clamp(albedo, vec3(0.0), vec3(1.0));
 }
