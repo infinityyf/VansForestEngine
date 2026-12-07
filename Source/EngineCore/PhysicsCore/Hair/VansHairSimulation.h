@@ -15,13 +15,14 @@ inline constexpr std::size_t VansHairMaximumAttachmentRegions = 128;
 // All distances are metres and times seconds. Optical hair width is unrelated.
 struct VansHairSimulationSettings
 {
-    // 常态固定步长；慢帧在 maximumSteps 预算内放宽到最多 1/60 秒。
-    float fixedStep = 1.0f / 240.0f;
-    std::uint32_t maximumSteps = 16;
-    std::uint32_t iterations = 6;
+    // 头发使用低频次级运动；默认最多四次追赶，单步不超过 1/30 秒。
+    float fixedStep = 1.0f / 60.0f;
+    std::uint32_t maximumSteps = 4;
+    std::uint32_t iterations = 2;
     float stretchCompliance = 0.0000001f;
     float bendCompliance = 0.0001f;
-    float shapeCompliance = 0.003f;
+    // Coarse ticks need sufficient style recovery when the body stops abruptly.
+    float shapeCompliance = 0.001f;
     // 根部切线段完全固定，其后的归一化长度内平滑释放到零。
     float rootAttachmentFalloff = 0.25f;
     float damping = 3.0f;
@@ -92,7 +93,7 @@ public:
     const VansHairSimulationDiagnostics& Diagnostics() const { return m_Diagnostics; }
 
 private:
-    struct GuideRange { std::uint32_t first, count; };
+    struct GuideRange { std::uint32_t first, count, lastPinned; };
     struct DistanceConstraint { std::uint32_t a, b; float length, compliance, lambda; float stepCompliance = 0; };
     struct RestSegment { std::uint32_t point, guide; glm::vec3 direction; float length; glm::mat3 projector; };
     struct StepCapsule { glm::vec3 a, b; };
@@ -101,7 +102,7 @@ private:
     VansHairSimulationSettings m_Settings;
     VansHairSimulationDiagnostics m_Diagnostics;
     std::vector<GuideRange> m_Guides;
-    std::vector<glm::vec3> m_Rest, m_Positions, m_PresentationPositions, m_Velocities, m_BeforeStep;
+    std::vector<glm::vec3> m_Rest, m_Positions, m_PreviousStepPositions, m_PresentationPositions, m_Velocities, m_BeforeStep;
     std::vector<glm::vec3> m_Targets, m_PreviousTargets, m_ShapeLambda;
     std::vector<float> m_InvMass;
     std::vector<float> m_ShapeCompliance, m_StepShapeCompliance;
@@ -114,5 +115,6 @@ private:
     std::vector<glm::mat4> m_SegmentTransforms;
     double m_Accumulator = 0.0;
     bool m_InitializedPose = false;
+    bool m_LastStepHadContacts = false;
 };
 }

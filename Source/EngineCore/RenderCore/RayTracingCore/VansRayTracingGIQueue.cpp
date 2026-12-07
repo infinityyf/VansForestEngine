@@ -6,7 +6,6 @@
 #include "../VulkanCore/VansRenderPass.h"
 #include "../VulkanCore/VansFramePassSelection.h"
 #include "../VansShaderManager.h"
-#include "../VansMaterial.h"
 #include "../VansRenderFrame.h"
 #include "../GICore/VansGIFrameCost.h"
 #include "../GICore/VansGIProbeGeometryCache.h"
@@ -53,6 +52,7 @@ namespace VansGraphics
             const uint64_t upper=(branches+31u)/32u,roots=(upper+31u)/32u;
             if(roots>1u)throw std::logic_error("GI allocation hierarchy exceeds its bounded pool domain");
             make(m_State->m_QueueAvailability,(leaves+branches+upper+roots)*sizeof(uint32_t));
+            make(m_State->m_DemandNodeLevels,uint64_t(m_State->m_ProbeLayout.Nodes().size())*sizeof(uint32_t));
         }
         m_State->m_QueueReadbacks.resize(VansCommandRecordingConfig::MaximumFramesInFlight);
         for(auto& readback:m_State->m_QueueReadbacks)
@@ -62,13 +62,14 @@ namespace VansGraphics
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for(uint32_t binding=0;binding<9;++binding)
             bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                binding==4?GI_PROBE_LAYOUT_BUFFER_COUNT:
                 binding==1||binding==2||binding==5||binding==6||binding==8?kGIMaximumRegionCount:1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         bindings.push_back({18u,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         if(fixedWorld)for(uint32_t binding:{9u,10u,11u,14u})
             bindings.push_back({binding,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         if (fixedWorld)
         {
-            for(uint32_t binding:{12u,13u,17u})
+            for(uint32_t binding:{12u,13u,17u,19u})
                 bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
             bindings.push_back({15u,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
             bindings.push_back({16u,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
@@ -80,9 +81,15 @@ namespace VansGraphics
         const auto bind=[&](uint32_t binding,const VansVKBuffer& buffer)
         {for (VkDescriptorSet set : m_State->m_QueueSets)
             descriptors->WriteBufferDescriptor(set,binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{buffer.GetNativeBuffer(),0,buffer.GetBufferSize()}});};
-        bind(0,m_State->m_QueueInput);bind(3,m_State->m_QueueStorage);bind(4,m_State->m_ProbeLayoutBuffer);bind(7,m_State->m_QueueStats);
+        bind(0,m_State->m_QueueInput);bind(3,m_State->m_QueueStorage);bind(7,m_State->m_QueueStats);
+        for(VkDescriptorSet set:m_State->m_QueueSets)
+            descriptors->WriteBufferDescriptor(set,4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,ProbeLayoutDescriptors(m_State->m_ProbeLayoutBuffer));
         bind(18u,m_State->m_QueueLightingFeedback);
-        if(fixedWorld)bind(13,m_State->m_QueueAvailability);
+        if(fixedWorld)
+        {
+            bind(13,m_State->m_QueueAvailability);
+            bind(19,m_State->m_DemandNodeLevels);
+        }
         for(uint32_t binding:{1u,2u,5u,6u,8u})
         {
             std::vector<VkDescriptorBufferInfo> buffers;
@@ -135,7 +142,7 @@ namespace VansGraphics
         auto* descriptors=VansVKDescriptorManager::GetInstance();
         descriptors->DestroyDescriptorSet(m_State->m_QueueSets);descriptors->ReleaseDescriptorSetLayout(m_State->m_QueueLayout);
         for(auto* buffer:{&m_State->m_QueueInput,&m_State->m_QueueStorage,&m_State->m_QueueStats,&m_State->m_QueueLightingFeedback,
-            &m_State->m_QueueAvailability})buffer->DestroyVulkanBuffer(device);
+            &m_State->m_QueueAvailability,&m_State->m_DemandNodeLevels})buffer->DestroyVulkanBuffer(device);
         for(auto& slot:m_State->m_QueueReadbacks)slot.buffer.DestroyVulkanBuffer(device);
         m_State->m_QueueReadbacks.clear();m_State->m_QueueShaders.fill(nullptr);m_State->m_QueueRetireShader=nullptr;
         m_State->m_AcceptedProbeLightingSlot=0u;
@@ -204,16 +211,18 @@ namespace VansGraphics
         readback.fence=completionFence;readback.serial=frame.frame.x;
     }
 
-    void VansRayTracing::RecordProbeQueue(VansVKCommandBuffer& command, VansMaterialManager& materials)
+    void VansRayTracing::RecordProbeQueue(VansVKCommandBuffer& command)
     {
+        VANS_CPU_SCOPE(GIProfileScope(GICostStage::QueueRecord));
         InvalidateRecordedGIQueueInput();
         const auto& data=m_State->m_QueueInputData;
         if(data.size()<sizeof(GIProbeQueueFrame))throw std::logic_error("GI queue frame was not prepared");
         GIProbeQueueFrame input;std::memcpy(&input,data.data(),sizeof(input));
         const bool fixedWorld=m_State->m_AtlasResidency.IsGpuManaged();
+        const auto& receiver = m_State->queueDevice->GetGIReceiverVisibility();
         const std::vector<VkDescriptorSet> queueSets{m_State->m_QueueSets.at(m_State->m_QueueSlot)};
         VkExtent3D demandExtent{};
-        VansTexture* probeSurface=nullptr;
+        VansVKImage* probeSurface=nullptr;
         VkBuffer demandList=VK_NULL_HANDLE;
         glm::vec4 visibleDemandPush{};bool visibleDemandRecorded=false;
         if(fixedWorld)
@@ -222,18 +231,19 @@ namespace VansGraphics
             const uint32_t target=m_State->queueDevice->GetCurrentGBufferTargetSlot();
             auto& position=passes->GetGbuffer2(target);
             demandExtent=position.GetImageCreateInfo().extent;
-            const auto& list=materials.m_SSGI.worldDemandLists.at(m_State->m_QueueSlot);
+            const auto& ssgi=m_State->queueDevice->GetSSGI();
+            const auto& list=ssgi.worldDemandLists.at(m_State->m_QueueSlot);
             const VkDeviceSize listBytes=VansVKSSGI::WorldDemandHeaderBytes+
                 uint64_t(demandExtent.width)*demandExtent.height*sizeof(uint32_t);
             if(list.GetBufferSize()>=listBytes && !m_State->settings.probeOnlyDeferredOutput &&
                 !Detail::IsIsolatedDeferredDebugOutput(m_State->queueDevice->GetCurrentRenderSceneSnapshot()))
                 demandList=list.GetNativeBuffer();
-            VansTexture* weights=nullptr;
+            VansVKImage* weights=nullptr;
             if(demandList)
             {
-                probeSurface=materials.GetRuntimeRenderTexture(VansVKSSGI::TextureProbeCacheSurface);
+                probeSurface=ssgi.GetImage(VansVKSSGI::Image::ProbeCacheSurface);
                 // Temporal writes this slot after reconstruction has consumed the weights.
-                weights=materials.GetRuntimeRenderTexture(VansVKSSGI::SurfaceHistoryTexture(materials.m_SSGI.history.WriteIndex()));
+                weights=ssgi.GetImage(VansVKSSGI::SurfaceHistoryImage(ssgi.history.WriteIndex()));
                 if(!probeSurface || !weights)throw std::logic_error("Fixed-world GI probe surface/history is unavailable");
             }
             auto* descriptors=VansVKDescriptorManager::GetInstance();descriptors->BeginDescriptorUpdate();
@@ -245,7 +255,7 @@ namespace VansGraphics
             auto& material=passes->GetGbuffer1(target);
             descriptors->WriteImageDescriptor(queueSets[0],11,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{material.GetSampler(),material.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},0);
-            const auto& receiverBias=materials.m_GIReceiverVisibility.bias;
+            const auto& receiverBias=receiver.bias;
             descriptors->WriteBufferDescriptor(queueSets[0],12,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 {{receiverBias.GetNativeBuffer(),0,receiverBias.GetBufferSize()}});
             if(demandList)
@@ -256,28 +266,43 @@ namespace VansGraphics
                 descriptors->WriteBufferDescriptor(queueSets[0],17,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     {{demandList,0,listBytes}});
                 descriptors->WriteImageDescriptor(queueSets[0],15,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                    {{VK_NULL_HANDLE,probeSurface->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}},0);
+                    {{VK_NULL_HANDLE,probeSurface->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}},0);
                 descriptors->WriteImageDescriptor(queueSets[0],16,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                    {{VK_NULL_HANDLE,weights->GetImage().GetImageView(),VK_IMAGE_LAYOUT_GENERAL}},0);
+                    {{VK_NULL_HANDLE,weights->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}},0);
             }
             descriptors->CommitDescriptorUpdates();
         }
-        // vkCmdUpdateBuffer 单次不超过64KiB；输入包含22528个槽位时必须分块。
-        for(size_t offset=0;offset<data.size();offset+=65536u)
-            command.UpdateBuffer(m_State->m_QueueInput.GetNativeBuffer(),offset,
-                std::min(size_t(65536),data.size()-offset),data.data()+offset);
-        VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        ready.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-        command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{ready});
+        {
+            VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),GIProfileScope(GICostStage::QueueUpload),
+                m_State->queueDevice->IsAsyncComputeEnabled()?Vans::VansGpuQueueLane::Compute:Vans::VansGpuQueueLane::Graphics);
+            // The resource ledger orders the prior dispatch before this queue-owned scratch reset.
+            // Reuse the input upload's transfer-to-compute barrier; no additional pass.
+            if(fixedWorld)command.FillBuffer(m_State->m_DemandNodeLevels.GetNativeBuffer(),0,
+                m_State->m_DemandNodeLevels.GetBufferSize(),0u);
+            // vkCmdUpdateBuffer 单次不超过64KiB；输入包含22528个槽位时必须分块。
+            for(size_t offset=0;offset<data.size();offset+=65536u)
+                command.UpdateBuffer(m_State->m_QueueInput.GetNativeBuffer(),offset,
+                    std::min(size_t(65536),data.size()-offset),data.data()+offset);
+            VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            ready.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{ready});
+        }
         const uint32_t groups=(input.frame.w+127u)/128u;
         if(groups>m_State->m_MaxComputeGroupsX)throw std::runtime_error("GI queue exceeds the device dispatch range");
         const bool firstSupport=(input.regions[0].shape.y & GIQueueFirstSupport)!=0u;
         const uint32_t initGroups=std::max(firstSupport?groups:1u,(input.events.y+127u)/128u);
         const std::array<uint32_t,5> dispatches{initGroups,groups,1u,groups,1u};
+        const auto lane=m_State->queueDevice->IsAsyncComputeEnabled()?
+            Vans::VansGpuQueueLane::Compute:Vans::VansGpuQueueLane::Graphics;
+        constexpr std::array<GICostStage,5> queueStages{GICostStage::QueueInit,GICostStage::QueueClassify,
+            GICostStage::QueuePrefix,GICostStage::QueueScatter,GICostStage::QueueSelect};
         for(size_t phase=0;phase<m_State->m_QueueShaders.size();++phase)
         {
-            auto& shader=*m_State->m_QueueShaders[phase];command.EnsureComputeShader(shader,{m_State->m_QueueLayout});
-            command.DispatchCompute(shader,dispatches[phase],1,1,queueSets);
+            {
+                VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),GIProfileScope(queueStages[phase]),lane);
+                auto& shader=*m_State->m_QueueShaders[phase];command.EnsureComputeShader(shader,{m_State->m_QueueLayout});
+                command.DispatchCompute(shader,dispatches[phase],1,1,queueSets);
+            }
             VkMemoryBarrier complete{VK_STRUCTURE_TYPE_MEMORY_BARRIER};complete.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
             complete.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
             command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -287,11 +312,9 @@ namespace VansGraphics
                 VkMemoryBarrier residentReady=complete;
                 residentReady.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
                 {
-                    const auto lane=m_State->queueDevice->IsAsyncComputeEnabled()?
-                        Vans::VansGpuQueueLane::Compute:Vans::VansGpuQueueLane::Graphics;
                     VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),GIProfileScope(GICostStage::ProbeDemand),lane);
                     const float farPlane=m_State->queueDevice->GetCurrentRenderViewSnapshot().farClip;
-                    const glm::vec4 parameters(farPlane,materials.m_GIReceiverVisibility.enabled?1.f:0.f,demandList?1.f:0.f,0.f);
+                    const glm::vec4 parameters(farPlane,receiver.enabled?1.f:0.f,demandList?1.f:0.f,0.f);
                     const uint32_t groupsX=(demandExtent.width+7u)/8u,groupsY=(demandExtent.height+7u)/8u;
                     if(demandList)
                     {
@@ -300,15 +323,18 @@ namespace VansGraphics
                         reset.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
                         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{reset});
 
-                        auto& prepare=*m_State->m_UniformProbeSurfaceShader;
-                        command.EnsureComputeShader(prepare,{m_State->m_QueueLayout});
-                        command.DispatchCompute(prepare,(probeSurface->GetWidth()+7u)/8u,
-                            (probeSurface->GetHeight()+7u)/8u,1,queueSets,&farPlane,sizeof(farPlane));
+                        {
+                            VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),GIProfileScope(GICostStage::DemandSurface),lane);
+                            auto& prepare=*m_State->m_UniformProbeSurfaceShader;
+                            command.EnsureComputeShader(prepare,{m_State->m_QueueLayout});
+                            command.DispatchCompute(prepare,(probeSurface->GetImageDimension().width+7u)/8u,
+                                (probeSurface->GetImageDimension().height+7u)/8u,1,queueSets,&farPlane,sizeof(farPlane));
+                        }
                         command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{residentReady});
 
                         {
-                            VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),"DDGI.DemandCollect",lane);
+                            VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),GIProfileScope(GICostStage::DemandCollect),lane);
                             auto& collect=*m_State->m_WorldDemandCollectShader;
                             command.EnsureComputeShader(collect,{m_State->m_QueueLayout});
                             command.DispatchCompute(collect,groupsX,groupsY,1,queueSets,&parameters,sizeof(parameters));
@@ -316,13 +342,16 @@ namespace VansGraphics
                         command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{residentReady});
 
-                        auto& indirect=*m_State->m_WorldDemandIndirectShader;
-                        command.EnsureComputeShader(indirect,{m_State->m_QueueLayout});
-                        command.DispatchCompute(indirect,1,1,1,queueSets,&parameters,sizeof(parameters));
+                        {
+                            VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),GIProfileScope(GICostStage::DemandIndirect),lane);
+                            auto& indirect=*m_State->m_WorldDemandIndirectShader;
+                            command.EnsureComputeShader(indirect,{m_State->m_QueueLayout});
+                            command.DispatchCompute(indirect,1,1,1,queueSets,&parameters,sizeof(parameters));
+                        }
                         command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,{complete});
 
-                        VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),"DDGI.DemandResolve",lane);
+                        VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),GIProfileScope(GICostStage::DemandResolve),lane);
                         auto& sparse=*m_State->m_WorldDemandSparseShader;
                         command.EnsureComputeShader(sparse,{m_State->m_QueueLayout});
                         command.DispatchComputeIndirect(sparse,demandList,VansVKSSGI::WorldDemandIndirectOffset,

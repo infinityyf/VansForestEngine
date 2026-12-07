@@ -1,0 +1,27 @@
+{
+  "output": "D:/WorkSpace/ForestEngine/EngineDoc/07_Evidence/GI/ClipmapDenoiseImplementation_20261204/native-smoke-demohall",
+  "engineRoot": "D:/WorkSpace/ForestEngine/ForestEngine/ForestEngine",
+  "width": 960,
+  "height": 540,
+  "projectRendering": false,
+  "play": false,
+  "fixedPreviewDeltaSeconds": 0.016666666666666666,
+  "giOverride": { "mode": "clipmapDDGI" },
+  "position": [-86, 44, -77],
+  "rotation": [-8, -90, 0],
+  "warmupFrames": 256,
+  "serializeFrames": false,
+  "requireClipmapWork": true,
+  "captureProbeAtlases": false,
+  "captureWorldShadows": false,
+  "keys": [
+    { "frame": 0, "offset": [0, 0, 0], "rotation": [0, 0, 0] },
+    { "frame": 32, "offset": [0, 0, 0], "rotation": [0, 0, 0] },
+    { "frame": 64, "offset": [0, 0, -1.5], "rotation": [0, 0, 0] },
+    { "frame": 96, "offset": [0, 0, -1.5], "rotation": [0, 0, 0] },
+    { "frame": 128, "offset": [0, 0, 0], "rotation": [0, 0, 0] },
+    { "frame": 160, "offset": [0, 0, 0], "rotation": [0, 20, 0] },
+    { "frame": 192, "offset": [0, 0, 0], "rotation": [0, 20, 0] }
+  ],
+  "captureFrames": [256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 288, 289, 320, 352, 384, 416, 448]
+}

@@ -26,6 +26,6 @@ void main()
     float ao = max(surface.ao, terrainMaterialParams.ambientOcclusionFloor);
     ApplyCaptureTerrainDecals(terrainUV, worldPosition, dx, dy, geometric, surface.albedo, normal, surface.roughness, ao);
     vec3 radiance = ShadeCapturePbr(worldPosition, geometric, normal, max(surface.albedo, vec3(0.0)),
-        clamp(surface.roughness, 0.045, 1.0), 0.0, ao, footprint);
+        clamp(surface.roughness, 0.045, 1.0), 0.0, ao, footprint, vec3(0.04));
     outColor = vec4(max(radiance, vec3(0.0)), 1.0);
 }

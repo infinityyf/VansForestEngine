@@ -13,12 +13,10 @@ layout(set = 1, binding = 3, rgba16f) readonly uniform image2D inputCurrentGI;
 layout(set = 1, binding = 4, rgba16f) writeonly uniform image2D outputAccumulatedGI;
 #define SSGI_HISTORY_BINDING 5
 #include "../SSGI/SSGIHistory.glsl"
-layout(set = 1, binding = 6) uniform sampler2D inputHistoryMoments;
-layout(set = 1, binding = 7, rg16f) writeonly uniform image2D outputMoments;
-layout(set = 1, binding = 8) uniform sampler2D inputHistorySurface;
-layout(set = 1, binding = 9) uniform sampler2D inputNormal;
-layout(set = 1, binding = 10) uniform sampler2D inputMaterial;
-layout(set = 1, binding = 11, rgba32f) writeonly uniform image2D outputSurface;
+layout(set = 1, binding = 6) uniform sampler2D inputHistorySurface;
+layout(set = 1, binding = 7) uniform sampler2D inputNormal;
+layout(set = 1, binding = 8) uniform sampler2D inputMaterial;
+layout(set = 1, binding = 9, rgba32f) writeonly uniform image2D outputSurface;
 
 const int TILE_SIZE = 10;
 shared vec4 tileGI[100];
@@ -68,7 +66,6 @@ void main()
         !(normalLengthSquared > 1e-12) || isinf(normalLengthSquared))
     {
         imageStore(outputAccumulatedGI, id, vec4(0.0));
-        imageStore(outputMoments, id, vec4(0.0));
         imageStore(outputSurface, id, vec4(0.0));
         return;
     }
@@ -114,7 +111,6 @@ void main()
     ivec2 base = ivec2(floor(historyPixel));
     vec2 fraction = fract(historyPixel);
     vec3 historyColor = vec3(0.0);
-    vec2 historyMoments = vec2(0.0);
     float historyLength = 0.0, historyWeight = 0.0, holdAge = 0.0;
     if (historyFrameParams.x >= 0.5 && previousClip.w > 0.0 &&
         all(greaterThanEqual(previousUV, vec2(0.0))) && all(lessThan(previousUV, vec2(1.0))))
@@ -130,14 +126,12 @@ void main()
             vec2 bilinear = mix(1.0 - fraction, fraction, vec2(x, y));
             float weight = bilinear.x * bilinear.y;
             vec4 history = texelFetch(inputHistoryGI, coord, 0);
-            vec2 moments = texelFetch(inputHistoryMoments, coord, 0).xy;
-            if (weight <= 0.0 || !SSGI_IsFinite(history) || !SSGI_IsFinite(vec4(moments, 0, 0))) continue;
+            if (weight <= 0.0 || !SSGI_IsFinite(history)) continue;
             vec2 historyStatus = SSGI_DecodeHistory(history.a);
             if (historyStatus.x < 1.0) continue;
             historyColor += history.rgb * weight;
             historyLength += historyStatus.x * weight;
             holdAge = max(holdAge, historyStatus.y);
-            historyMoments += moments * weight;
             historyWeight += weight;
         }
     }
@@ -146,7 +140,6 @@ void main()
     {
         historyColor /= historyWeight;
         historyLength /= historyWeight;
-        historyMoments /= historyWeight;
     }
     bool lightChanged = SSGI_LightingResponseAt(position.xyz);
     // 几何历史也供屏幕命中重投影使用，光照缺测不能撤销已确认的接收面。
@@ -158,13 +151,11 @@ void main()
         if (valid && !lightChanged && lightingSignal.y == 0.0 && holdAge < SSGI_HISTORY_HOLD_FRAMES)
         {
             imageStore(outputAccumulatedGI, id, vec4(historyColor, SSGI_EncodeHeldHistory(historyLength, holdAge + 1.0)));
-            imageStore(outputMoments, id, vec4(historyMoments, 0.0, 0.0));
         }
         else
         {
             imageStore(outputAccumulatedGI, id,
                 sampleWeight > 1e-5 ? vec4(mean, SSGI_PROVISIONAL_LIGHTING) : vec4(0.0));
-            imageStore(outputMoments, id, vec4(0.0));
         }
         return;
     }
@@ -177,16 +168,11 @@ void main()
         blend = max(blend, lightingMinimum.w);
     // 补测只加速真实贡献变化；不改变表面历史有效性，也不清零积累年龄。
     if (valid) blend = max(blend, lightingSignal.y);
-    // Moments 来自尚未时域积累的输入，避免对降噪输出再估计一次方差。
-    vec3 momentSample = tileGI[center].a >= 0.5 ? tileGI[center].rgb : mean;
-    float luminance = min(Luminance(max(momentSample, vec3(0.0))), 255.0);
-    vec2 moments = vec2(luminance, luminance * luminance);
-    if (valid) moments = mix(historyMoments, moments, blend);
+    if (valid) blend = max(blend, temporalPolicy.x);
     // Raw 来自低采样缓存，同一亮块的邻域不是独立样本。按当前邻域裁剪
     // 历史会把偶发高亮写入整块历史，产生偏亮的马赛克。表面验证通过后
     // 静止光照使用原有权重；显露/材质变化由表面验证拒绝，改灯只调整受影响区域的响应。
     vec3 accumulated = valid ? mix(historyColor, mean, blend) : mean;
     float newLength = valid ? min(historyLength + 1.0, 255.0) : 1.0;
     imageStore(outputAccumulatedGI, id, vec4(accumulated, newLength / 255.0));
-    imageStore(outputMoments, id, vec4(moments.x, max(moments.y, moments.x * moments.x), 0.0, 0.0));
 }

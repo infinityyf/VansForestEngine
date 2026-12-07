@@ -5,6 +5,8 @@
 #include <array>
 #include <vector>
 #include "../../../../EngineAssets/Shaders/GI/GILightingWorkLayout.glsl"
+#include "../../../../EngineAssets/Shaders/GI/GIProbeLayoutBindings.h"
+#include "../../../../EngineAssets/Shaders/SSGI/SSGIClipmapLayout.h"
 
 namespace VansGraphics
 {
@@ -256,7 +258,9 @@ namespace VansGraphics
 	// ====================================================================
 	// 内置 PBR 仍使用 materialIndex * 5 的固定槽位约定。大型场景还会在同一
 	// heap 中追加自定义材质贴图，因此容量必须覆盖静态材质和运行时预留。
-	static constexpr uint32_t MAX_BINDLESS_TEXTURES = 4096;
+	// Complete imported towns retain independent ordered material channels.
+	// Device layout validation still checks both sampled-image and sampler limits.
+	static constexpr uint32_t MAX_BINDLESS_TEXTURES = 65536;
 	constexpr bool IsBindlessTextureCountSupported(std::uint64_t count) noexcept
 	{
 		return count <= MAX_BINDLESS_TEXTURES;
@@ -343,7 +347,9 @@ namespace VansGraphics
 		POSTPROCESS_BINDING_COLOR_INPUT  = 0,   // COMBINED_IMAGE_SAMPLER: display-resolution HDR upscaler output
 		POSTPROCESS_BINDING_BLOOM_RESULT = 1,   // COMBINED_IMAGE_SAMPLER：Bloom 合成结果
 		POSTPROCESS_BINDING_EXPOSURE_VAL = 2,   // COMBINED_IMAGE_SAMPLER：1x1 当前曝光值
-		POSTPROCESS_BINDING_PP_PARAMS    = 3,   // UNIFORM_BUFFER：VansPostProcessParamsGPU UBO
+		POSTPROCESS_BINDING_MOTION_INPUT = 4,
+        POSTPROCESS_BINDING_DEPTH_INPUT = 5,
+        POSTPROCESS_BINDING_PP_PARAMS    = 3,   // UNIFORM_BUFFER：VansPostProcessParamsGPU UBO
 	};
 
 	enum ExposureLuminancePassBinding : uint32_t
@@ -389,6 +395,7 @@ namespace VansGraphics
 		BLOOM_SHAPE_BINDING_SRC = 0,
 		BLOOM_SHAPE_BINDING_DST = 1,
 		BLOOM_SHAPE_BINDING_PARAMS = 2,
+		BLOOM_SHAPE_BINDING_STREAK = 3,
 	};
 
 	enum DepthOfFieldPassBinding : uint32_t
@@ -472,6 +479,8 @@ namespace VansGraphics
 		SSGI_PROBE_CACHE_BINDING_HISTORY_SURFACE = 21,
 		SSGI_PROBE_CACHE_BINDING_MOTION_VECTOR = 22,
 		SSGI_PROBE_CACHE_BINDING_HISTORY_INFO = 23,
+        SSGI_PROBE_CACHE_BINDING_DIRECTIONS_OUTPUT = SSGI_CLIPMAP_STATE_OUTPUT_BINDING,
+        SSGI_PROBE_CACHE_BINDING_DIRECTIONS_HISTORY = SSGI_CLIPMAP_STATE_HISTORY_BINDING,
 	};
 
 	// --- Screen Space Shadow Compute Pass ---
@@ -506,12 +515,10 @@ namespace VansGraphics
 		SSGI_TEMPORAL_BINDING_CURRENT_GI     = 3,
 		SSGI_TEMPORAL_BINDING_ACCUMULATED_GI = 4,
 		SSGI_TEMPORAL_BINDING_INFO_UBO       = 5,
-		SSGI_TEMPORAL_BINDING_HISTORY_MOMENTS = 6,
-		SSGI_TEMPORAL_BINDING_OUTPUT_MOMENTS  = 7,
-		SSGI_TEMPORAL_BINDING_HISTORY_SURFACE = 8,
-		SSGI_TEMPORAL_BINDING_CURRENT_NORMAL  = 9,
-		SSGI_TEMPORAL_BINDING_CURRENT_MATERIAL = 10,
-		SSGI_TEMPORAL_BINDING_OUTPUT_SURFACE  = 11,
+		SSGI_TEMPORAL_BINDING_HISTORY_SURFACE = 6,
+		SSGI_TEMPORAL_BINDING_CURRENT_NORMAL  = 7,
+		SSGI_TEMPORAL_BINDING_CURRENT_MATERIAL = 8,
+		SSGI_TEMPORAL_BINDING_OUTPUT_SURFACE  = 9,
 	};
 
 	// --- SSR Trace Compute Pass ---
@@ -677,6 +684,8 @@ namespace VansGraphics
 		WATER_WAVE_BINDING_DISPLACEMENT  = 1,   // RGBA16F Storage ImageArray，输出 xyz 位移 + w 坡度（W-01）
 		WATER_WAVE_BINDING_WAVE_SSBO     = 2,   // GerstnerWaveGPU SSBO 输入（W-04）
 		WATER_WAVE_BINDING_DERIVATIVE    = 3,   // dPdx/dPdz Texture2DArray output
+        WATER_WAVE_BINDING_WP_SPLAT = 4,
+        WATER_WAVE_BINDING_WP_TEMP_X = 5,
 	};
 
 	enum WaterFlowMapComputeBinding : uint32_t
@@ -941,6 +950,8 @@ namespace VansGraphics
             std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
 		static void CreateAndAllocate_SSGI(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1, bool directional = false, bool partitioned = false, bool splitReconstruction = false);
 		static void CreateAndAllocate_SSGIProbeCache(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 2, bool directional = false, bool partitioned = false);
+        static void CreateAndAllocate_SSGIClipmapFilter(VkDescriptorSetLayout& outLayout,
+            std::vector<VkDescriptorSet>& outSets,uint32_t setCount);
 		static void CreateAndAllocate_ScreenSpaceShadow(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_CascadeShadowMinMax(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
 		static void CreateAndAllocate_SSGITemporal(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 2);
@@ -951,7 +962,7 @@ namespace VansGraphics
         static bool CreateAndAllocate_SceneMediaResolve(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
 		static void CreateAndAllocate_SSR_Trace(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_SSR_TemporalAA(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
-		static void CreateAndAllocate_HIZ(std::vector<VkDescriptorSetLayout>& outLayouts, std::vector<VkDescriptorSet>& outSets, uint32_t mipCount);
+		static void CreateAndAllocate_HIZ(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t mipCount);
 		static void CreateAndAllocate_HIZSeed(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_MainCameraHiZCull(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static bool CreateAndAllocate_GIRTPreview(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);

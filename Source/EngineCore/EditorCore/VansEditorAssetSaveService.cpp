@@ -211,6 +211,16 @@ VansAssetSaveResult VansEditorAssetSaveService::SaveDocuments(const VansEditorAs
         std::vector<VansStagedFile> companionStages;
         const std::shared_ptr<IVansAssetDocumentCompanion> companion =
             document->companion.lock();
+        if (companion && companion->IsDirty())
+        {
+            const bool companionReady = companion->StageSave(companionStages, document->lastError);
+            for (auto& file : companionStages)
+                transaction.Add(std::move(file));
+            if (!companionReady)
+                return failSave(document->sourcePath, document->lastError);
+        }
+
+        if (companion && companion->IsDirty()) companions.push_back({companion, document->sourcePath});
         if (sourceDirty)
         {
             const auto root = document->sourceDocument.SerializedRootSnapshot();
@@ -257,16 +267,6 @@ VansAssetSaveResult VansEditorAssetSaveService::SaveDocuments(const VansEditorAs
             staged.push_back(std::move(item));
         }
 
-        if (companion && companion->IsDirty())
-        {
-            const bool companionReady = companion->StageSave(companionStages, document->lastError);
-            for (auto& file : companionStages)
-                transaction.Add(std::move(file));
-            if (!companionReady)
-                return failSave(document->sourcePath, document->lastError);
-        }
-
-        if (!companionStages.empty()) companions.push_back({companion, document->sourcePath});
         if (sourceDirty || metaDirty || !companionStages.empty()) changed.push_back(document->sourcePath);
     }
     if (transaction.Empty())

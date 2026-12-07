@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/SSGI/SSGIClipmapDirections.glsl"
+#include "../../../EngineAssets/Shaders/SSGI/SSGIProbeImportanceSampling.glsl"
+layout(local_size_x=64) in;
+struct Result { vec4 lighting;uvec4 flags; };
+layout(set=1,binding=0,std430) writeonly buffer Results { Result values[]; } results;
+void main()
+{
+    uint test=gl_GlobalInvocationID.x;if(test>=20u)return;
+    if(test>=16u)
+    {
+        vec3 normal=vec3(0,0,1),geometry=normal;
+        vec3 shading=test==16u?normalize(vec3(.05,.04,1)):normal;
+        if(test==17u)geometry=vec3(0);
+        if(test==18u)geometry=-normal;
+        vec3 frameNormal=SSGI_ClipmapFrameNormal(geometry,shading);
+        float discontinuity=0.0;
+        if(test==19u)for(int boundary=0;boundary<2;++boundary)
+        {
+            float cosine=boundary==0?.5:.82;
+            vec2 c=vec2(cosine-1e-4,cosine+1e-4);
+            vec3 left=vec3(sqrt(1.0-c.x*c.x),0,c.x),right=vec3(sqrt(1.0-c.y*c.y),0,c.y);
+            discontinuity=max(discontinuity,length(SSGI_ClipmapFrameNormal(normal,left)-
+                SSGI_ClipmapFrameNormal(normal,right)));
+        }
+        results.values[test].lighting=vec4(frameNormal,discontinuity);
+        results.values[test].flags=uvec4(0);
+        return;
+    }
+    SSGIClipmapDirection state=SSGIClipmapDirection(vec3(0),0.0,1.0,0.0);
+    if(test==0u)state=SSGI_EmptyClipmapDirection();
+    if(test==2u){state.coverage=1.0;}
+    if(test==3u){state.screen=vec3(1,2,3);state.coverage=.5;}
+    if(test==4u)state.age=17.0;
+    if(test==5u)state.screen.x=uintBitsToFloat(0x7fc00000u);
+    if(test==6u)state.observations=uintBitsToFloat(0x7fc00000u);
+    if(test==7u)state.coverage=1.1;
+    if(test==8u)state.observations=-1.0;
+    if(test==9u)state.observations=uintBitsToFloat(0x7f800000u);
+    if(test==10u)state.age=-1.0;
+    if(test==11u)state.screen.z=uintBitsToFloat(0x7f800000u);
+    if(test==12u)state.coverage=uintBitsToFloat(0x7fc00000u);
+    if(test==14u)state.observations=4.0;
+    if(test==15u)state.observations=5.0;
+    mat3 frame=mat3(1);
+    if(test==13u)frame=mat3(vec3(0,1,0),vec3(-1,0,0),vec3(0,0,1));
+    float centerError=0.0;
+    for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+        centerError=max(centerError,length(SSGI_ProbeCosineGuideCenterDirection(bin)-
+            SSGI_ProbeCosineDirection((vec2(bin%4u,bin/4u)+.5)/4.0)));
+    results.values[test].lighting=vec4(SSGI_ClipmapConditionalLighting(vec3(2,3,4),state),centerError);
+    float inverseP=float(test%8u+1u),p=1.0/inverseP;
+    float update=SSGI_ClipmapObservationWeight(4.0,inverseP,0.0);
+    float expectation=p*mix(.4,.8,update)+(1.0-p)*.4;
+    results.values[test].flags=uvec4(uint(SSGI_ClipmapDirectionKnown(state)),
+        floatBitsToUint(SSGI_ClipmapGuideValue(state,vec3(2,3,4))),uint(SSGI_ClipmapFramesAligned(mat3(1),frame)),
+        floatBitsToUint(expectation));
+}

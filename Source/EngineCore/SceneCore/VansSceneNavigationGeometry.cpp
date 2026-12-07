@@ -9,6 +9,7 @@
 #include "../SceneRuntime/VansPcgPhysicsInstances.h"
 #include "../PhysicsCore/VansPhysicsCollisionGeometry.h"
 #include "../TerrainCore/VansTerrainHeightEncoding.h"
+#include "../TerrainCore/VansTerrainSurfaceQuery.h"
 #include "../SceneRuntime/Transform/VansTransform.h"
 #include "../SceneRuntime/Transform/VansTransformGraph.h"
 #include "../SceneRuntime/VansEntityRegistry.h"
@@ -202,9 +203,11 @@ bool AppendTerrain(const VansSceneTerrainNodeConfig& terrain,const VansNavigatio
     heightfield->heightScale=VansTerrainHeightEncoding::PhysicsHeightScale(asset.settings.maxHeight);
     heightfield->samples.reserve(asset.heights.size());
     std::int16_t minimumSample=32767,maximumSample=-32768;
-    for(const auto pixel:asset.heights)
+    for(std::uint32_t z=0;z<asset.height;++z) for(std::uint32_t x=0;x<asset.width;++x)
     {
-        const auto sample=VansTerrainHeightEncoding::EncodePhysics(pixel);
+        std::int16_t sample;
+        if(!VansTerrainSurfaceQuery::SamplePhysicsGrid(asset,x,z,sample))
+        { error="Navigation Terrain physical grid sampling failed"; return false; }
         heightfield->samples.push_back(sample);
         minimumSample=(std::min)(minimumSample,sample); maximumSample=(std::max)(maximumSample,sample);
     }
@@ -343,7 +346,11 @@ try
             if(found==owners.end()) { error="Navigation source hierarchy parent is unavailable: "+id; return false; }
             parent=found->second;
         }
-        if(!selected(record) || !record.enabled || record.isTrigger || !record.isStatic || (record.hasExplicitSource && record.sourceEnabled && record.source.mode==VansNavigationSourceMode::Exclude))
+        // Authored dynamic colliders still need their collision bounds so a
+        // disjoint baked Surface can reject them before runtime-strategy checks.
+        if(!selected(record) || !record.enabled || record.isTrigger ||
+            (!record.isStatic && !(record.hasExplicitSource && record.sourceEnabled)) ||
+            (record.hasExplicitSource && record.sourceEnabled && record.source.mode==VansNavigationSourceMode::Exclude))
         { snapshot.sources.push_back(std::move(record)); continue; }
         if(!transforms.Prepare(index,error)) return false;
         preparedSources.emplace_back(index,snapshot.sources.size());

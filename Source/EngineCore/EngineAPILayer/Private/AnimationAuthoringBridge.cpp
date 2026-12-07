@@ -11,6 +11,14 @@
 
 namespace Vans::EditorAPI
 {
+	AnimationSplineIKSettingsDTO::AnimationSplineIKSettingsDTO()
+	{
+		const VansGraphics::VansSplineIKSettings defaults;
+		weight = defaults.weight; rollDegrees = defaults.rollDegrees;
+		startTwistDegrees = defaults.startTwistDegrees; endTwistDegrees = defaults.endTwistDegrees;
+		positionTolerance = defaults.positionTolerance;
+	}
+
 	namespace
 	{
 		template<typename To, typename From>
@@ -445,6 +453,22 @@ namespace Vans::EditorAPI
 				result->m_LimbSettings.linearPoseBlend = n.m_Settings.linearPoseBlend;
 				break;
 			}
+			case VansGraphics::VansAnimGraphNodeType::SplineIK:
+			{
+				const auto& n = static_cast<const VansGraphics::AnimGraphSplineIKNode&>(source);
+				result->m_SplineChainId = n.m_SplineChainId;
+				for (const auto& point : n.m_ControlPoints) result->m_ControlPoints.push_back(ToDTO(point));
+				result->m_SplineSettings.weight = n.m_Settings.weight;
+				result->m_SplineSettings.rollDegrees = n.m_Settings.rollDegrees;
+				result->m_SplineSettings.startTwistDegrees = n.m_Settings.startTwistDegrees;
+				result->m_SplineSettings.endTwistDegrees = n.m_Settings.endTwistDegrees;
+				result->m_SplineSettings.positionTolerance = n.m_Settings.positionTolerance;
+				result->m_SplineWeightParameter = n.m_WeightParameter;
+				result->m_RollParameter = n.m_RollParameter;
+				result->m_StartTwistParameter = n.m_StartTwistParameter;
+				result->m_EndTwistParameter = n.m_EndTwistParameter;
+				break;
+			}
 			case VansGraphics::VansAnimGraphNodeType::RotationDistribution:
 				result->m_RotationProfileId = static_cast<const VansGraphics::AnimGraphRotationDistributionNode&>(source).m_RotationProfileId;
 				break;
@@ -709,6 +733,22 @@ namespace Vans::EditorAPI
 				n.m_Settings.weight = source.m_LimbSettings.weight;
 				n.m_Settings.commitClampedPose = source.m_LimbSettings.commitClampedPose;
 				n.m_Settings.linearPoseBlend = source.m_LimbSettings.linearPoseBlend;
+				break;
+			}
+			case VansGraphics::VansAnimGraphNodeType::SplineIK:
+			{
+				auto& n = static_cast<VansGraphics::AnimGraphSplineIKNode&>(*result);
+				n.m_SplineChainId = source.m_SplineChainId;
+				for (const auto& point : source.m_ControlPoints) n.m_ControlPoints.push_back(ToNative(point));
+				n.m_Settings.weight = source.m_SplineSettings.weight;
+				n.m_Settings.rollDegrees = source.m_SplineSettings.rollDegrees;
+				n.m_Settings.startTwistDegrees = source.m_SplineSettings.startTwistDegrees;
+				n.m_Settings.endTwistDegrees = source.m_SplineSettings.endTwistDegrees;
+				n.m_Settings.positionTolerance = source.m_SplineSettings.positionTolerance;
+				n.m_WeightParameter = source.m_SplineWeightParameter;
+				n.m_RollParameter = source.m_RollParameter;
+				n.m_StartTwistParameter = source.m_StartTwistParameter;
+				n.m_EndTwistParameter = source.m_EndTwistParameter;
 				break;
 			}
 			case VansGraphics::VansAnimGraphNodeType::RotationDistribution:
@@ -1147,6 +1187,9 @@ namespace Vans::EditorAPI
 				item.swingLimitDegrees = { limit.swingLimitDegrees.x, limit.swingLimitDegrees.y };
 				result.jointLimits.push_back(std::move(item));
 			}
+			for (const auto& chain : source.splineChains)
+				result.splineChains.push_back({chain.id, chain.bones,
+					{chain.rootUpAxisLocal.x, chain.rootUpAxisLocal.y, chain.rootUpAxisLocal.z}});
 			for (const auto& profile : source.rotationDistributions)
 			{
 				AnimationRigRotationDistributionDTO item;
@@ -1249,6 +1292,9 @@ namespace Vans::EditorAPI
 				item.swingLimitDegrees = { limit.swingLimitDegrees.x, limit.swingLimitDegrees.y };
 				result.jointLimits.push_back(std::move(item));
 			}
+			for (const auto& chain : source.splineChains)
+				result.splineChains.push_back({chain.id, chain.bones,
+					{chain.rootUpAxisLocal.x, chain.rootUpAxisLocal.y, chain.rootUpAxisLocal.z}});
 			for (const auto& profile : source.rotationDistributions)
 			{
 				VansGraphics::VansRigRotationDistributionDefinition item;

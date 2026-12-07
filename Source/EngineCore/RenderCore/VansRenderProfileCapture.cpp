@@ -23,14 +23,18 @@ namespace
 class VansGpuMemoryReadTransaction final : public IVansRenderThreadTransaction
 {
 public:
-	explicit VansGpuMemoryReadTransaction(VansGpuMemorySnapshot& output) : m_Output(output) {}
+    VansGpuMemoryReadTransaction(VansGpuMemorySnapshot& output,std::string& allocationMap,std::string& mapError)
+        :m_Output(output),m_AllocationMap(allocationMap),m_MapError(mapError){}
 	bool Execute(VansGraphicsDevice& device) override
 	{
 		m_Output = device.QueryGpuMemorySnapshot();
+        if(m_Output.available && !device.CaptureGpuMemoryAllocationMap(m_AllocationMap,m_MapError))m_AllocationMap.clear();
 		return true;
 	}
 private:
 	VansGpuMemorySnapshot& m_Output;
+    std::string& m_AllocationMap;
+    std::string& m_MapError;
 };
 class VansDisplayReadTransaction final : public IVansRenderThreadTransaction
 {
@@ -186,7 +190,8 @@ bool VansRenderProfileCapture::FinishFrame(bool capturedThisFrame, IVansRenderTh
 		profiler.DumpFrameJson(m_Options.outputDirectory.c_str(), capture.GetSamples().back().frameIndex);
 		profiler.DumpTraceJson(m_Options.outputDirectory.c_str());
 		VansGpuMemorySnapshot memorySnapshot{};
-		if (transactions.ExecuteRenderThreadTransaction(std::make_unique<VansGpuMemoryReadTransaction>(memorySnapshot))
+        std::string allocationMap,allocationMapError;
+		if (transactions.ExecuteRenderThreadTransaction(std::make_unique<VansGpuMemoryReadTransaction>(memorySnapshot,allocationMap,allocationMapError))
 			&& memorySnapshot.available)
 		{
 			const nlohmann::ordered_json memoryReport = {
@@ -199,6 +204,13 @@ bool VansRenderProfileCapture::FinishFrame(bool capturedThisFrame, IVansRenderTh
 			std::ofstream memoryFile(std::filesystem::path(m_Options.outputDirectory) / "gpu_memory_snapshot.json", std::ios::binary);
 			if (memoryFile) { memoryFile << memoryReport.dump(2) << '\n'; memoryFile.flush(); }
 			if (!memoryFile) VANS_LOG_ERROR("[Profiler] VMA memory snapshot could not be saved");
+            if(!allocationMap.empty())
+            {
+                std::ofstream mapFile(std::filesystem::path(m_Options.outputDirectory)/"gpu_allocation_map.json",std::ios::binary);
+                if(mapFile){mapFile<<allocationMap<<'\n';mapFile.flush();}
+                if(!mapFile)VANS_LOG_ERROR("[Profiler] VMA allocation map could not be saved");
+            }
+            else if(!allocationMapError.empty())VANS_LOG_WARN("[Profiler] "<<allocationMapError);
 		}
 		else VANS_LOG_ERROR("[Profiler] VMA memory snapshot is unavailable");
         DumpDiagnosticViews(transactions);

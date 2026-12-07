@@ -5,6 +5,7 @@
 #include "../EngineCore/RenderCore/VansCamera.h"
 #include "../EngineCore/RenderCore/VansRenderSystem.h"
 #include "../EngineCore/RenderCore/VansRenderNode.h"
+#include "../EngineCore/RenderCore/ReflectionProbeCore/VansReflectionProbeSystem.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneProjectResourceBuilder.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
@@ -76,13 +77,17 @@ struct ScenePreviewFixture
         api.BindRenderSystem(nullptr);
         VansShaderManager::Get().Clear();
         project.CloseProject();
+        device.ClearTextureStreamingAtIdle();
+        device.SetTextureStreamingIO({});
+        scene.GetReflectionProbeSystem()->SetContentIO({});
         services.Shutdown();
         ::m_Scene = previousScene;
         ::m_GraphicsDevice = previousDevice;
     }
 
     nlohmann::json Load(const std::string& projectRoot, const std::string& scenePath = {}, bool applyProjectRendering = false,
-        RuntimeSceneLoadMode mode = RuntimeSceneLoadMode::Editor, const nlohmann::json& giOverride = nullptr)
+        RuntimeSceneLoadMode mode = RuntimeSceneLoadMode::Editor, const nlohmann::json& giOverride = nullptr,
+        bool registerScreenProbeRayQuery = false)
     {
         Vans::VansProjectOpenRequest open;
         open.m_ProjectRootPath = projectRoot;
@@ -93,14 +98,20 @@ struct ScenePreviewFixture
         VansEngine::VansAudioMixConfig audio;
         Check(project.GetAudioMixConfig(audio, error), error);
         Check(services.Start(audio.device, error), error);
+        device.SetTextureStreamingIO(services.ContentIO());
+        scene.GetReflectionProbeSystem()->SetContentIO(services.ContentIO());
         scripts.VansScriptSetup();
-        scripts.SetActiveProjectRoot(projectRoot);
+        scripts.SetActiveProjectRoot(project.GetProjectRootPath());
         scripts.AttachSceneWithoutRebuild(&scene);
         scene.InjectCamera(&camera);
-        RegisterEngineShaders();
+        RegisterEngineShaders(registerScreenProbeRayQuery);
         auto nativeDevice = device.GetLogicDevice();
         Check(VansSceneProjectResourceBuilder::LoadShadersFromRegistry(
             scene, project.GetPathResolver().GetEngineRoot(), nativeDevice), "Engine shader load failed");
+        Check(&scene.GetWorldShadowShader()==VansShaderManager::Get().FindGraphicsShader("WorldShadow") &&
+            &scene.GetTreeWorldShadowShader()==VansShaderManager::Get().FindGraphicsShader("TreeWorldShadow") &&
+            &scene.GetTerrainWorldShadowShader()==VansShaderManager::Get().FindGraphicsShader("TerrainWorldShadow"),
+            "World shadow resources were not published by successful shader preparation");
         Check(renderer.InitializeFrameExecution(), "Real render-thread initialization failed");
         if (applyProjectRendering)
         {

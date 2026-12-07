@@ -696,23 +696,25 @@ namespace VansGraphics
 			}
 			if (hasSubmeshBoneData && submeshIndex < gpuBindingView->GetSubmeshCount())
 			{
-				childNode->m_HasSkeletonBone = true;
-				childNode->m_AnimationEnabled = true;
-				childNode->m_VertexDeformationState.poseSource = animNode;
-				childNode->m_VertexDeformationState.gpuBinding = gpuBindingView;
-				childNode->m_VertexDeformationState.submeshIndex = submeshIndex;
-				childNode->m_VertexDeformationState.boneIDBuffer =
+				childNode->SetSkeletonBoneEnabled(true);
+				childNode->SetAnimationEnabled(true);
+				VansVertexDeformationState deformation;
+				deformation.poseSource = animNode;
+				deformation.gpuBinding = gpuBindingView;
+				deformation.submeshIndex = submeshIndex;
+				deformation.boneIDBuffer =
 					&gpuBindingView->GetBoneIdBuffer(submeshIndex);
-				childNode->m_VertexDeformationState.boneWeightBuffer =
+				deformation.boneWeightBuffer =
 					&gpuBindingView->GetBoneWeightBuffer(submeshIndex);
-				childNode->m_VertexDeformationState.featureMask = VANS_VERTEX_FEATURE_SKELETAL_SKINNING;
+				deformation.featureMask = VANS_VERTEX_FEATURE_SKELETAL_SKINNING;
+				childNode->SetVertexDeformationState(deformation);
 				childNode->MarkAnimationDescriptorDirty();
 			}
 			else
 			{
-				childNode->m_HasSkeletonBone = false;
-				childNode->m_AnimationEnabled = false;
-				childNode->m_VertexDeformationState = VansVertexDeformationState{};
+				childNode->SetSkeletonBoneEnabled(false);
+				childNode->SetAnimationEnabled(false);
+				childNode->SetVertexDeformationState(VansVertexDeformationState{});
 				if (hasSkeleton && submeshIndex >= gpuBindingView->GetSubmeshCount())
 				{
 					VANS_LOG_WARN("[LoadAnimComp] submesh index " << submeshIndex
@@ -728,9 +730,9 @@ namespace VansGraphics
 			{
 				if (!childNode)
 					continue;
-				childNode->m_HasSkeletonBone = false;
-				childNode->m_AnimationEnabled = false;
-				childNode->m_VertexDeformationState = VansVertexDeformationState{};
+				childNode->SetSkeletonBoneEnabled(false);
+				childNode->SetAnimationEnabled(false);
+				childNode->SetVertexDeformationState(VansVertexDeformationState{});
 				childNode->MarkAnimationDescriptorDirty();
 			}
 			delete animNode;

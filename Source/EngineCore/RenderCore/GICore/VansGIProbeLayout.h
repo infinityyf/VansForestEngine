@@ -4,6 +4,7 @@
 #include "VansGIWorldProbeKey.h"
 #include "VansGIWorldData.h"
 #include "VansLayoutConstraints.h"
+#include "../../../../EngineAssets/Shaders/GI/GIProbeLayoutBindings.h"
 #include "../GeometryCore/VansSceneGeometrySnapshot.h"
 #include "../VansRenderBounds.h"
 #include <array>
@@ -164,7 +165,14 @@ namespace VansGraphics
         uint64_t m_RetainedBytes = 0;
     };
 
-    // 单一只读 GPU 寻址数据；规则布局只携带区域记录，不复制规则网格的位置。
-    std::vector<glm::uvec4> BuildGIProbeLayoutGPUData(
+    // 区域/滚动/驻留状态与只读拓扑使用独立地址域；不为采样快照复制几何拓扑。
+    struct VansGIProbeLayoutGPUData
+    {
+        std::vector<glm::uvec4> state;
+        // 规则网格同样提供合法的只读空绑定。
+        std::vector<glm::uvec4> topology{glm::uvec4(0)};
+    };
+
+    VansGIProbeLayoutGPUData BuildGIProbeLayoutGPUData(
         const std::vector<GIResolvedRegion>& regions, const VansGIProbeLayout* layout);
 }

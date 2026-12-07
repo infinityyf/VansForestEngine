@@ -57,7 +57,7 @@ public:
         if (m_Phase == Phase::Cancel)
         {
             candidate.residency.Cancel(*device);
-            DiscardShaders(*candidate.scene, candidate.stagedShaders);
+            DiscardShaders(candidate.stagedShaders);
             for (auto& mesh : candidate.stagedMeshes)
                 candidate.scene->m_AssetRegistry.RemoveMesh(mesh.get());
             candidate.stagedMeshes.clear();
@@ -163,14 +163,12 @@ private:
         return true;
     }
 
-    static void DiscardShaders(VansScene& scene, std::vector<std::string>& shaders)
+    static void DiscardShaders(std::vector<std::string>& shaders)
     {
-        if (shaders.empty())
-            return;
+        auto& registry = VansShaderManager::Get();
         for (const auto& name : shaders)
-            VansShaderManager::Get().RemoveUnpublishedShaderAtIdle(name);
+            registry.RemoveUnpublishedShaderAtIdle(name);
         shaders.clear();
-        scene.SyncShaderAssetsFromShaderManager();
     }
 
     static bool PrepareShaders(Request& candidate)
@@ -211,15 +209,10 @@ private:
         if (candidate.preparedShaders.empty())
             return true;
         auto& registry = VansShaderManager::Get();
-        const auto revision = registry.GetSourceRegistryRevision();
         auto native = device.GetLogicDevice();
-        if (!ValidateRegisteredSceneShaderPrograms(candidate.preparedShaders, registry, candidate.error) ||
-            !registry.InstallProjectShaderPrograms(candidate.preparedShaders, native, true,
-                candidate.error, &candidate.stagedShaders))
-            return false;
-        if (registry.GetSourceRegistryRevision() != revision)
-            candidate.scene->SyncShaderAssetsFromShaderManager();
-        return true;
+        return ValidateRegisteredSceneShaderPrograms(candidate.preparedShaders, registry, candidate.error) &&
+            registry.InstallProjectShaderPrograms(candidate.preparedShaders, native, true,
+                candidate.error, &candidate.stagedShaders);
     }
 
     static void RestoreStreams(Request& candidate, VansVKDevice& device)

@@ -81,12 +81,18 @@ vec4 SSGI_EncodeSurface(vec3 position, vec3 normal, float material)
     return vec4(position, float(oct.x | (oct.y << 8u) | (type << 16u)));
 }
 
+vec3 SSGI_DecodeSurfaceNormal(vec4 history)
+{
+    uint packed = uint(history.w);
+    return SSGI_DecodeNormal(vec2(packed & 255u, (packed >> 8u) & 255u) / 255.0);
+}
+
 bool SSGI_HistorySurfaceMatches(vec4 history, vec4 position, vec3 geometricNormal,
     vec3 shadingNormal, float material, float footprint)
 {
     if (!(history.w >= 65536.0 && history.w <= 16777215.0)) return false;
     uint packed = uint(history.w);
-    vec3 normal = SSGI_DecodeNormal(vec2(packed & 255u, (packed >> 8u) & 255u) / 255.0);
+    vec3 normal = SSGI_DecodeSurfaceNormal(history);
     if (abs(float((packed >> 16u) - 1u) - round(material)) > 0.25 ||
         dot(normal, shadingNormal) < 0.82) return false;
     vec3 delta = history.xyz - position.xyz;

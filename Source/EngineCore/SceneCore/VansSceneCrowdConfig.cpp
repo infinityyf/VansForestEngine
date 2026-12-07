@@ -3,10 +3,12 @@
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../AssetCore/VansAssetReference.h"
 #include "../AssetCore/VansModelLod.h"
+#include "../AnimationCore/VansCrowdLocomotion.h"
 
 #include <array>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Vans
@@ -34,15 +36,71 @@ bool ReadVector(const VansSerializedValue& value, std::array<float, N>& output)
 }
 bool ReadRepresentation(const VansSerializedValue& data, VansSceneCrowdConfig::Representation& candidate)
 {
-    const std::pair<const char*, VansAssetGuid*> assets[] = {
-        {"model", &candidate.model},
-        {"idleClip", &candidate.idleClip}, {"walkClip", &candidate.walkClip}};
-    for (const auto& [name, guid] : assets)
+    const auto* model = FindObjectField(data, "model");
+    if (!model || !TryReadAssetGuidReference(*model, candidate.model) ||
+        FindObjectField(data, "idleClip") || FindObjectField(data, "walkClip") ||
+        FindObjectField(data, "walkCycleMeters"))
+        return false;
+    const auto* animations = FindObjectField(data, "animations");
+    if (!animations || animations->kind != VansSerializedValue::Kind::Array ||
+        animations->arrayItems.empty() ||
+        animations->arrayItems.size() > VansGraphics::MaximumCrowdAnimationCount)
+        return false;
+    std::unordered_set<std::string> animationIds;
+    for (const auto& value : animations->arrayItems)
     {
-        const auto* value = FindObjectField(data, name);
-        if (!value || !TryReadAssetGuidReference(*value, *guid))
+        auto& animation = candidate.animations.emplace_back();
+        animation.id = ReadSerializedStringField(value, "id");
+        const auto* clip = FindObjectField(value, "clip");
+        const auto* loop = FindObjectField(value, "loop");
+        if (animation.id.empty() || animation.id.size() > 64 || !animationIds.insert(animation.id).second ||
+            !clip || !TryReadAssetGuidReference(*clip, animation.clip) ||
+            !loop || loop->kind != VansSerializedValue::Kind::Bool)
+            return false;
+        animation.loop = loop->boolValue;
+        if (const auto* cycle = FindObjectField(value, "cycleMeters"))
+            if (!ReadFloat(cycle, animation.cycleMeters) || animation.cycleMeters <= 0.0f || !animation.loop)
+                return false;
+        if (const auto* motion = FindObjectField(value, "motionBound"))
+        {
+            if (motion->kind != VansSerializedValue::Kind::Bool)
+                return false;
+            animation.motionBound = motion->boolValue;
+        }
+    }
+    const auto* locomotion = FindObjectField(data, "locomotion");
+    if (!locomotion || locomotion->kind != VansSerializedValue::Kind::Object)
+        return false;
+    candidate.idleAnimation = ReadSerializedStringField(*locomotion, "idle");
+    candidate.walkAnimation = ReadSerializedStringField(*locomotion, "walk");
+    if (const auto* run = FindObjectField(*locomotion, "run"))
+    {
+        if (run->kind != VansSerializedValue::Kind::String || run->stringValue.empty())
+            return false;
+        candidate.runAnimation = run->stringValue;
+    }
+    const auto findAnimation = [&](const std::string& id) -> const VansSceneCrowdConfig::Animation*
+    {
+        for (const auto& animation : candidate.animations)
+            if (animation.id == id)
+                return &animation;
+        return nullptr;
+    };
+    const auto* idle = findAnimation(candidate.idleAnimation);
+    const auto* walk = findAnimation(candidate.walkAnimation);
+    if (!idle || !walk || idle == walk || !idle->loop || idle->cycleMeters > 0.0f ||
+        !walk->loop || walk->cycleMeters <= 0.0f)
+        return false;
+    if (!candidate.runAnimation.empty())
+    {
+        const auto* run = findAnimation(candidate.runAnimation);
+        if (!run || run == idle || run == walk || !run->loop || run->cycleMeters <= 0.0f)
             return false;
     }
+    if (const auto* threshold = FindObjectField(*locomotion, "runThresholdMetersPerSecond"))
+        if (candidate.runAnimation.empty() || !ReadFloat(threshold, candidate.runThresholdMetersPerSecond) ||
+            candidate.runThresholdMetersPerSecond <= 0.05f)
+            return false;
     if (const auto* scale = FindObjectField(data, "scale"))
         if (!ReadFloat(scale, candidate.scale) || candidate.scale <= 0.0f)
             return false;
@@ -91,9 +149,6 @@ bool ReadRepresentation(const VansSerializedValue& data, VansSceneCrowdConfig::R
     }
     if (const auto* weight = FindObjectField(data, "weight"))
         if (!ReadFloat(weight, candidate.weight) || candidate.weight <= 0.f)
-            return false;
-    if (const auto* cycle = FindObjectField(data, "walkCycleMeters"))
-        if (!ReadFloat(cycle, candidate.walkCycleMeters) || candidate.walkCycleMeters <= 0.f)
             return false;
     const auto* sets = FindObjectField(data, "materialSets");
     if (!sets || sets->kind != VansSerializedValue::Kind::Array ||
@@ -161,16 +216,50 @@ bool ReadSceneCrowdConfig(const VansSerializedValue& settings,
     const auto* routes = FindObjectField(*data, "routes");
     if (!routes || routes->kind != VansSerializedValue::Kind::Array || routes->arrayItems.empty())
         return fail("routes");
+    const auto* spawns = FindObjectField(*data, "spawns");
+    if (spawns && (spawns->kind != VansSerializedValue::Kind::Array ||
+        spawns->arrayItems.empty() || spawns->arrayItems.size() > MaximumCrowdResidents))
+        return fail("spawns");
+    if (const auto* mode = FindObjectField(*data, "initialMotion"))
+    {
+        if (mode->kind != VansSerializedValue::Kind::String ||
+            (mode->stringValue != "hold" && mode->stringValue != "roam"))
+            return fail("initialMotion");
+        candidate.initialMotion = mode->stringValue == "hold"
+            ? VansCrowdInitialMotion::Hold : VansCrowdInitialMotion::Roam;
+    }
+    std::unordered_map<std::string, std::uint32_t> routeIds;
     for (const auto& value : routes->arrayItems)
     {
         VansCrowdRoute route;
         const auto* count = FindObjectField(value, "count");
         const auto* points = FindObjectField(value, "points");
-        if (!count || count->kind != VansSerializedValue::Kind::Int ||
-            count->intValue < 0 || count->intValue > std::numeric_limits<std::uint32_t>::max() ||
-            !points || points->kind != VansSerializedValue::Kind::Array || points->arrayItems.size() < 3)
+        if (const auto* closed = FindObjectField(value, "closed"))
+        {
+            if (closed->kind != VansSerializedValue::Kind::Bool) return fail("routes.closed");
+            route.closed = closed->boolValue;
+        }
+        if (const auto* direction = FindObjectField(value, "directionMode"))
+        {
+            if (direction->kind != VansSerializedValue::Kind::String ||
+                (direction->stringValue != "forward" && direction->stringValue != "both"))
+                return fail("routes.directionMode");
+            route.bidirectional = direction->stringValue == "both";
+        }
+        if ((!count && !spawns) || (count && (count->kind != VansSerializedValue::Kind::Int ||
+            count->intValue < 0 || count->intValue > std::numeric_limits<std::uint32_t>::max())) ||
+            !points || points->kind != VansSerializedValue::Kind::Array ||
+            points->arrayItems.size() < (route.closed ? 3u : 2u))
             return fail("routes");
-        route.count = static_cast<std::uint32_t>(count->intValue);
+        if (count) route.count = static_cast<std::uint32_t>(count->intValue);
+        if (spawns)
+        {
+            const auto* name = FindObjectField(value, "name");
+            if (!name || name->kind != VansSerializedValue::Kind::String || name->stringValue.empty() ||
+                !routeIds.emplace(name->stringValue, static_cast<std::uint32_t>(candidate.routes.size())).second)
+                return fail("routes.name");
+            if (route.count != 0) return fail("spawns.uniformConflict");
+        }
         if (const auto* weight = FindObjectField(value, "junctionWeight"))
         {
             if (weight->kind != VansSerializedValue::Kind::Int || weight->intValue < 1 ||
@@ -202,6 +291,21 @@ bool ReadSceneCrowdConfig(const VansSerializedValue& settings,
         }
         candidate.routes.push_back(std::move(route));
     }
+    if (spawns)
+        for (const auto& value : spawns->arrayItems)
+        {
+            const auto* name = FindObjectField(value, "route");
+            VansCrowdSpawn spawn;
+            if (!name || name->kind != VansSerializedValue::Kind::String ||
+                !ReadFloat(FindObjectField(value, "progressMeters"), spawn.progressMeters) ||
+                spawn.progressMeters < 0.f ||
+                !ReadFloat(FindObjectField(value, "headingRadians"), spawn.headingRadians))
+                return fail("spawns.pose");
+            const auto route = routeIds.find(name->stringValue);
+            if (route == routeIds.end()) return fail("spawns.route");
+            spawn.route = route->second;
+            candidate.spawns.push_back(spawn);
+        }
     output = std::move(candidate);
     return true;
 }

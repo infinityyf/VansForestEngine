@@ -5,11 +5,11 @@
 #include "../VulkanCore/VansRenderGraphVulkanSync.h"
 #include "../VulkanCore/VansVKCommandBuffer.h"
 #include "../VulkanCore/VansVKDescriptorManager.h"
-#include "../VulkanCore/VansVKDevice.h"
 #include "../../Util/VansProfiler.h"
 #include "../../../../EngineAssets/Shaders/Terrain/PcgRvtDecalLayout.h"
 #include "../../../../EngineAssets/Shaders/Terrain/TerrainRvtFeedbackLayout.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -77,9 +77,11 @@ namespace VansGraphics
         }
     }
 
-    VansTerrainRvtFeedback::VansTerrainRvtFeedback(VansVKDevice& device)
-        : m_Device(device), m_Frames(device.GetConfiguredFramesInFlight())
+    VansTerrainRvtFeedback::VansTerrainRvtFeedback(VkDevice device, uint32_t frameSlots)
+        : m_Device(device), m_Shader(VansShaderManager::Get().FindComputeShader("TerrainRvtFeedback")),
+          m_FrameSlots(frameSlots)
     {
+        m_Sets.reserve(m_Frames.size());
     }
 
     VansTerrainRvtFeedback::~VansTerrainRvtFeedback()
@@ -88,14 +90,58 @@ namespace VansGraphics
         descriptors->DestroyDescriptorSet(m_Sets);
         if (m_Layout != VK_NULL_HANDLE)
             descriptors->ReleaseDescriptorSetLayout(m_Layout);
-        auto& device = m_Device.GetLogicDevice();
         for (auto& frame : m_Frames)
+            DestroyFrameResources(frame);
+    }
+
+    void VansTerrainRvtFeedback::DestroyFrameResources(Frame& frame)
+    {
+        frame.output.DestroyVulkanBuffer(m_Device);
+        frame.readback.DestroyVulkanBuffer(m_Device);
+        frame.coverage.DestroyVulkanBuffer(m_Device);
+        frame.preview.DestroyVulkanImage(m_Device);
+        frame = {};
+    }
+
+    bool VansTerrainRvtFeedback::AllocateFrameSets(uint32_t frameSlots)
+    {
+        std::vector<VkDescriptorSet> sets;
+        auto* descriptors = VansVKDescriptorManager::GetInstance();
+        if (!descriptors->AllocateDescriptorSet(std::vector<VkDescriptorSetLayout>(frameSlots - m_Sets.size(), m_Layout),
+            sets, VansDescriptorLifetimeRole::ScenePersistent))
+            return false;
+        m_Sets.insert(m_Sets.end(), sets.begin(), sets.end());
+        return true;
+    }
+
+    bool VansTerrainRvtFeedback::GrowFrameSlotsAtIdle(uint32_t frameSlots)
+    {
+        if (frameSlots <= m_FrameSlots)
+            return true;
+        if (m_Layout && !AllocateFrameSets(frameSlots))
+            return false;
+        m_FrameSlots = frameSlots;
+        return true;
+    }
+
+    void VansTerrainRvtFeedback::ShrinkFrameSlotsAtIdle(uint32_t frameSlots, uint64_t sceneEpoch)
+    {
+        if (frameSlots >= m_FrameSlots)
+            return;
+        if (frameSlots < m_Sets.size())
         {
-            frame.output.DestroyVulkanBuffer(device);
-            frame.readback.DestroyVulkanBuffer(device);
-            frame.coverage.DestroyVulkanBuffer(device);
-            frame.preview.DestroyVulkanImage(device);
+            std::vector<VkDescriptorSet> retired(m_Sets.begin() + frameSlots, m_Sets.end());
+            VansVKDescriptorManager::GetInstance()->DestroyDescriptorSet(retired);
+            m_Sets.resize(frameSlots);
         }
+        for (uint32_t slot = frameSlots; slot < m_FrameSlots; ++slot)
+        {
+            ConsumeRetired(slot, sceneEpoch);
+            DestroyFrameResources(m_Frames[slot]);
+        }
+        m_FrameSlots = frameSlots;
+        m_HasPreview = m_HasPreview && std::any_of(m_Frames.begin(), m_Frames.begin() + frameSlots,
+            [](const auto& frame) { return frame.previewReady; });
     }
 
     void VansTerrainRvtFeedback::ConsumeRetired(uint32_t slot, uint64_t sceneEpoch)
@@ -119,11 +165,11 @@ namespace VansGraphics
         m_LatestSerial = frame.serial;
     }
 
-    bool VansTerrainRvtFeedback::Prepare(VansVKCommandBuffer& command, uint32_t slot,
+    bool VansTerrainRvtFeedback::Prepare(VansVKCommandBuffer& command, uint32_t slot, uint64_t frameSerial,
         VansVKImage& receiver, VansVKImage& position, VkDeviceSize coverageBytes)
     {
         VANS_PROFILE_SCOPE("Terrain RVT::FeedbackPrepare", Vans::ProfileCategory::RenderPrepare);
-        if (slot >= m_Frames.size())
+        if (slot >= m_FrameSlots)
             return false;
         auto& frame = m_Frames.at(slot);
         frame.preparedSerial = 0;
@@ -137,8 +183,7 @@ namespace VansGraphics
             receiverSize.height != source.height)
             return false;
 
-        auto* shader = VansShaderManager::Get().FindComputeShader("TerrainRvtFeedback");
-        if (!shader)
+        if (!m_Shader)
             return false;
         auto* descriptors = VansVKDescriptorManager::GetInstance();
         if (m_Layout == VK_NULL_HANDLE)
@@ -153,28 +198,26 @@ namespace VansGraphics
             };
             if (!descriptors->CreateDesciptorSetLayout(bindings, m_Layout))
                 return false;
-            if (!descriptors->AllocateDescriptorSet(std::vector<VkDescriptorSetLayout>(m_Frames.size(), m_Layout),
-                m_Sets, VansDescriptorLifetimeRole::ScenePersistent))
+            if (!AllocateFrameSets(m_FrameSlots))
             {
                 descriptors->ReleaseDescriptorSetLayout(m_Layout);
                 m_Layout = VK_NULL_HANDLE;
                 return false;
             }
         }
-        command.EnsureComputeShader(*shader, {m_Layout});
-        if (!shader->GetComputePipeline())
+        command.EnsureComputeShader(*m_Shader, {m_Layout});
+        if (!m_Shader->GetComputePipeline())
             return false;
 
-        auto& device = m_Device.GetLogicDevice();
         constexpr auto outputUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (coverageBytes < sizeof(uint32_t))
             coverageBytes = sizeof(uint32_t);
         const auto previousCoverage = frame.coverage.GetNativeBuffer();
-        if (!EnsureBuffer(device, frame.output, FeedbackBytes, outputUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
-            !EnsureBuffer(device, frame.readback, FeedbackBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        if (!EnsureBuffer(m_Device, frame.output, FeedbackBytes, outputUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+            !EnsureBuffer(m_Device, frame.readback, FeedbackBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true) ||
-            !EnsureBuffer(device, frame.coverage, coverageBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            !EnsureBuffer(m_Device, frame.coverage, coverageBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true))
             return false;
         if (previousCoverage != frame.coverage.GetNativeBuffer())
@@ -186,14 +229,14 @@ namespace VansGraphics
             frame.preview.GetImageDimension().height != previewExtent.height)
         {
             VansVKImage replacement;
-            if (!replacement.CreateVulkanImage(device, previewExtent, VK_FORMAT_R8G8B8A8_UNORM, 1, 1,
+            if (!replacement.CreateVulkanImage(m_Device, previewExtent, VK_FORMAT_R8G8B8A8_UNORM, 1, 1,
                 VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_SAMPLE_COUNT_1_BIT,
                 false, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
             {
-                replacement.DestroyVulkanImage(device);
+                replacement.DestroyVulkanImage(m_Device);
                 return false;
             }
-            frame.preview.DestroyVulkanImage(device);
+            frame.preview.DestroyVulkanImage(m_Device);
             frame.preview = std::move(replacement);
             frame.previewReady = false;
         }
@@ -211,23 +254,18 @@ namespace VansGraphics
         descriptors->WriteImageDescriptor(set, 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
             {{VK_NULL_HANDLE, frame.preview.GetImageView(), VK_IMAGE_LAYOUT_GENERAL}});
         descriptors->CommitDescriptorUpdates();
-        m_Shader = shader;
         frame.sourceExtent = source;
-        frame.preparedSerial = m_Device.GetFrameRecordingSerial();
+        frame.preparedSerial = frameSerial;
         return true;
     }
 
-    void VansTerrainRvtFeedback::Record(VansVKCommandBuffer& command, uint32_t slot, VansVKImage& receiver,
-        VansVKImage& position, float worldSize, float inverseFocal, float baseMipBias,
+    void VansTerrainRvtFeedback::Record(VansVKCommandBuffer& command, uint32_t slot, uint64_t frameSerial,
+        float worldSize, float projectionY, float baseMipBias,
         uint32_t baseAxis, uint32_t pcgAxis, const std::vector<uint32_t>& pcgCoverage,
         uint64_t coverageGeneration, uint64_t sceneEpoch)
     {
         auto& frame = m_Frames.at(slot);
-        const auto source = position.GetImageDimension();
-        const auto receiverSize = receiver.GetImageDimension();
-        if (!m_Shader || frame.preparedSerial != m_Device.GetFrameRecordingSerial() ||
-            source.width != frame.sourceExtent.width || source.height != frame.sourceExtent.height ||
-            receiverSize.width != source.width || receiverSize.height != source.height)
+        if (frame.preparedSerial != frameSerial)
             throw std::logic_error("Terrain RVT feedback must be prepared before terrain and decal draws.");
         const uint32_t coverageBits = pcgAxis != 0 && pcgAxis <= PCG_RVT_DECAL_MAX_AXIS
             ? (4 * pcgAxis * pcgAxis - 1) / 3 : 0;
@@ -268,7 +306,9 @@ namespace VansGraphics
             fresh ? 0u : VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             previewLayout, VK_IMAGE_LAYOUT_GENERAL);
 
-        const FeedbackParameters params{worldSize, inverseFocal, baseMipBias, 0.0f,
+        const auto source = frame.sourceExtent;
+        const float focal = std::max(1.0f, std::abs(projectionY) * source.height * 0.5f);
+        const FeedbackParameters params{worldSize, 1.0f / focal, baseMipBias, 0.0f,
             baseAxis, pcgAxis, source.width, source.height};
         command.DispatchCompute(*m_Shader, (previewExtent.width + FeedbackGroupSize - 1) / FeedbackGroupSize,
             (previewExtent.height + FeedbackGroupSize - 1) / FeedbackGroupSize, 1, {set}, &params, sizeof(params));
@@ -283,7 +323,7 @@ namespace VansGraphics
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
 
-        frame.serial = m_Device.GetFrameRecordingSerial();
+        frame.serial = frameSerial;
         frame.sceneEpoch = sceneEpoch;
         frame.coverageGeneration = coverageGeneration;
         frame.baseAxis = baseAxis;
@@ -326,9 +366,9 @@ namespace VansGraphics
         std::vector<VansVKImage*> images;
         if (m_HasPreview)
         {
-            images.reserve(m_Frames.size());
-            for (auto& frame : m_Frames)
-                images.push_back(&frame.preview);
+            images.reserve(m_FrameSlots);
+            for (uint32_t slot = 0; slot < m_FrameSlots; ++slot)
+                images.push_back(&m_Frames[slot].preview);
         }
         return images;
     }

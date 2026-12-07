@@ -26,11 +26,11 @@ public:
     {
         VansClothGpuDeformer* deformer;
         std::uint32_t slot;
-        bool generate,resetHistory;
+        bool generate,copyHistory,resetHistory;
     };
     static void RecordBatch(VansVKCommandBuffer& command,const std::vector<Dispatch>& jobs);
     void AppendFrameResources(VansFrameSubmitNode& node, std::uint32_t slot,
-        bool generate, bool resetHistory) const;
+        bool generate, bool copyHistory, bool resetHistory) const;
     void ResolveFrame(bool accepted,std::uint32_t slot);
     bool HasAcceptedFrame() const {return m_AcceptedWorld!=UINT32_MAX;}
 

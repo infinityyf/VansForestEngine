@@ -89,6 +89,12 @@ struct VansCameraPose
 	glm::vec3 rotationDegrees{ 0.0f };
 };
 
+// Camera rotations use pitch/yaw about the viewing direction, not object Euler axes.
+glm::vec3 VansCameraForward(const glm::vec3& rotationDegrees);
+glm::vec3 VansCameraUp(const glm::vec3& rotationDegrees);
+glm::vec3 VansCameraLookRotation(const glm::vec3& direction, const glm::vec3& up,
+	const glm::vec3& fallback = glm::vec3(0.0f));
+
 struct VansCameraLens
 {
 	float fieldOfView = 45.0f;
@@ -350,7 +356,8 @@ public:
 	void ClearContributions();
 	void Clear();
 
-	VansResolvedCameraView ResolveView(VansCameraViewId view);
+	VansResolvedCameraView ResolveView(VansCameraViewId view,
+		VansCameraContributionDomainId excludedDomain = {});
 	VansResolvedCameraView ResolveAndConsumeView(VansCameraViewId view);
 	bool IsUserLookSuppressed(VansCameraViewId view = {}) const;
 	std::size_t ContributionCount() const { return m_Contributions.ActiveCount(); }
@@ -394,7 +401,8 @@ private:
 
 	bool ClampView(VansCameraViewSnapshot& view, std::string_view source, std::string& error) const;
 	bool ValidateContribution(VansCameraContributionRequest& request, std::string& error) const;
-	std::vector<ContributionSnapshot> SnapshotContributions(VansCameraViewId view) const;
+	std::vector<ContributionSnapshot> SnapshotContributions(VansCameraViewId view,
+		VansCameraContributionDomainId excludedDomain = {}) const;
 	void ReportResolvedClamp(VansCameraViewId view, const std::string& diagnostic);
 	VansCameraViewSnapshot SolveRig(
 		const VansCameraRigDefinition& definition,

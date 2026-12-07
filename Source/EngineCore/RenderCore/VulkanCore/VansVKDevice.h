@@ -1,4 +1,5 @@
 #pragma once
+#include "../ShadowCore/VansWorldShadowCache.h"
 #include "../VansRenderSettings.h"
 #include <unordered_set>
 #include <unordered_map>
@@ -22,6 +23,24 @@
 #include "VansMainCameraVisibilityState.h"
 #include "VansVKMainOpaqueDraw.h"
 #include "VansVKImage.h"
+#include "VansVKDepthOfField.h"
+#include "VansVKGTAO.h"
+#include "VansVKHZB.h"
+#include "VansVKPunctualShadowPreview.h"
+#include "VansVKTileLightLists.h"
+#include "VansVKScreenSpaceShadow.h"
+#include "VansVKSSR.h"
+#include "VansVKTemporalSurface.h"
+#include "VansVKBloom.h"
+#include "VansVKSSGI.h"
+#include "VansVKGIReceiverVisibility.h"
+#include "VansVKAmbientSkyCache.h"
+#include "VansVKExposure.h"
+#include "VansVKHair.h"
+#include "VansVKSceneColorSnapshots.h"
+#include "VansVKTransmissionGlass.h"
+#include "VansVKOpaqueTemporalHints.h"
+#include "VansVKFSRCompositionMasks.h"
 #include "VansVKCommandBuffer.h"
 #include "VansVKSecondaryCommandContext.h"
 #include "VansRenderGraph.h"
@@ -43,13 +62,15 @@
 #include <functional>
 #include <memory>
 #include <string>
-namespace Vans { class VansAsyncIO; struct VansReadFileMetadata; }
+namespace Vans { class VansAsyncIO; struct VansCompiledShaderStage; struct VansReadFileMetadata; }
 namespace VansGraphics
 {
 	class VansReflectionProbePageUpload;
+	class IVansRenderThreadTransactionExecutor;
 	class VansVKTextureStreaming;
 	class VansTexture;
 	class VansTextureResidencyTicket;
+	class IVansTextureViewChangeSink;
 	enum class VansTextureResidencyTarget;
 	struct VansTextureStreamSource;
     class VansClothRenderBinding;
@@ -132,7 +153,6 @@ namespace VansGraphics
         bool m_GIReceiverBiasFrameRecorded = false;
         bool m_GIReceiverBiasMeasured = false;
         uint64_t m_GIReceiverBiasRecordingSerial = 0;
-		bool m_AmbientSkyCacheFrameRecorded = false;
 		bool m_NearMediaFrameRecorded = false;
 		bool m_CloudFrameRecorded = false;
 		bool m_AtmosphereFrameRecorded = false;
@@ -147,7 +167,21 @@ namespace VansGraphics
 
 		VansVKDrawInstanceArena m_DrawInstanceArena;
 		VansProjectRenderPassRuntime m_ProjectRenderPassRuntime;
+        std::atomic_bool m_SceneRenderResourcesPrepared{false};
 		VansRuntimeRenderTextureCatalog m_RenderTextureCatalog;
+		VansVKExposure m_Exposure;
+		VansVKDepthOfField m_DepthOfField;
+		VansVKGTAO m_GTAO;
+		VansVKHZB m_HZB;
+		VansVKPunctualShadowPreview m_PunctualShadowPreview;
+		VansVKTileLightLists m_TileLightLists;
+		VansVKScreenSpaceShadow m_ScreenSpaceShadow;
+		VansVKSSR m_SSR;
+		VansVKBloom m_Bloom;
+		VansVKSSGI m_SSGI;
+		VansVKGIReceiverVisibility m_GIReceiverVisibility;
+		VansVKAmbientSkyCache m_AmbientSkyCache;
+		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_PostProcessParams;
         static constexpr std::uint32_t RenderTextureCatalogRequested = 1u << 31;
         std::atomic<std::uint32_t> m_RenderTextureCatalogRequested{0};
 		std::uint32_t m_CameraRenderFrameIndex = 0;
@@ -164,24 +198,25 @@ namespace VansGraphics
         bool m_WorldShadowWritten=false,m_WorldShadowNeedsDiscard=true;
         void RecordWorldShadowCache(VansRenderPassManager* passes,VansVKCommandBuffer& command);
         VansVKCascadeShadowReuse m_CascadeShadowReuse;
-        VansVKCascadeShadowInput m_CascadeShadowReuseInput;
-        VansDrawSubmissionList m_CascadeShadowReuseSubmission;
+        VansVKCascadeShadowKey m_CascadeShadowContent;
+        VansShadowDrawSubmissionList m_CascadeShadowReuseSubmission;
         bool m_CascadeShadowReuseRead=false,m_CascadeShadowReuseWritten=false,m_CascadeShadowReuseNeedsDiscard=true;
         void RecordCascadeShadowLayer(VansRenderPassManager* passes,VansVKCommandBuffer& command,int cascade);
 		VansPunctualShadowDrawPlan m_CurrentPunctualShadowDrawPlan;
 		VansRenderFrameTimingSnapshot m_CurrentRenderTiming{};
 		VansRenderWorld m_RenderWorld;
 		std::vector<VansRenderProxyHandle> m_StaticCasterQuery;
-		std::vector<std::uint8_t> m_CurrentCascadeMasks;
 		std::vector<std::uint64_t> m_CurrentTransformKeys;
 		std::vector<std::uint32_t> m_CurrentTransformIndices;
+		VansRenderPublishedArray<VansRenderTransformFrameData> m_IndexedTransformSource;
+		std::uint64_t m_IndexedTransformSceneEpoch=0;
+        VansShadowCasterStore m_ShadowCasterStore;
 		VansPunctualShadowFrameState m_PunctualShadowFrameState;
 		VansMainCameraVisibilityState m_MainCameraVisibilityState;
         VansVKMainOpaqueDraw m_MainOpaqueGpuDraw;
         bool m_MainOpaqueGpuPrepared=false;
         uint64_t m_MainOpaqueGpuPreparedSerial=0,m_MainOpaqueGpuAnnouncedEpoch=0;
         VkCommandBuffer m_MainOpaqueGpuPreparedCommand=VK_NULL_HANDLE;
-        std::vector<glm::uvec2> m_MainOpaqueGpuDecisions;
         bool IsMainOpaqueGpuDrivenEnabled() const;
         bool PrepareMainOpaqueGpuDraw(VansRenderPassManager* passes,VansVKCommandBuffer& command,int framebufferIndex);
 		bool m_HasCurrentRenderView = false;
@@ -214,8 +249,9 @@ namespace VansGraphics
 		void SetTextureStreamingIO(std::shared_ptr<Vans::VansAsyncIO> io);
 		static std::uint64_t GetTextureStreamHandle(const VansTexture& texture);
 		static bool MatchesTextureStreamSampler(const VansTexture& texture, VkSamplerAddressMode addressMode);
-		bool RegisterTextureStream(VansTexture& texture, VansTexture* fallback, VansTextureStreamSource source,
-			bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode);
+		bool RegisterTextureStream(VansTexture& texture, VansTextureStreamSource source,
+			bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode,
+			IVansTextureViewChangeSink& viewChanges);
 		void UnregisterTextureStream(VansTexture& texture);
 		bool ReplaceTextureStreamSource(std::uint64_t texture, VansTextureStreamSource source, Vans::VansReadFileMetadata file,
 			bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode);
@@ -343,6 +379,7 @@ namespace VansGraphics
 		bool CurrentFrameRequiresSurfaceResize() const override { return CurrentFrameContext().surfaceResizeRequired; }
 		bool HasDeviceLost() const override { return m_DeviceLost; }
 		VansGpuMemorySnapshot QueryGpuMemorySnapshot() const override;
+        bool CaptureGpuMemoryAllocationMap(std::string& json,std::string& error) override;
         bool CaptureFinalDisplay(VansDisplayCapture& capture,std::string& error) override;
         bool CaptureGIViews(const std::string& directory,std::string& error) override;
         bool CaptureSkyLighting(const std::string& directory, std::string& error) override;
@@ -358,6 +395,7 @@ namespace VansGraphics
 
 		/// Return the final display-processed image for editor sampling.
 		VansVKImage& GetFinalDisplayImage();
+        const VansVKTemporalSurface& GetTemporalSurface() const { return m_TemporalSurface; }
 		VansVKImage& GetFSRReactiveMaskImage() { return m_FSRController.GetReactiveMaskImage(); }
 		VansVKImage& GetFSRTransparencyAndCompositionImage()
 		{
@@ -424,6 +462,8 @@ namespace VansGraphics
 		const VansVKDrawInstanceArena& GetDrawInstanceArena() const { return m_DrawInstanceArena; }
 		VansProjectRenderPassRuntime& ProjectRenderPassRuntime() { return m_ProjectRenderPassRuntime; }
 		const VansProjectRenderPassRuntime& ProjectRenderPassRuntime() const { return m_ProjectRenderPassRuntime; }
+		static bool SubmitShaderCandidate(IVansRenderThreadTransactionExecutor& executor,
+			std::string programId, std::vector<Vans::VansCompiledShaderStage> stages, std::string& error);
 		bool ShouldDrawProjectPassProxy(VansRenderProxyHandle proxy) { return m_MainCameraVisibilityState.ShouldDraw(proxy); }
         VansRuntimeRenderTextureCatalog::BrowserSnapshot QueryRuntimeRenderTextures(std::uint32_t diagnosticGroups = 0)
         {
@@ -437,8 +477,33 @@ namespace VansGraphics
 		bool RegisterRuntimeRenderTextureSource(VansRuntimeRenderTextureCatalog::Source source, std::string& error)
 		{ return m_RenderTextureCatalog.RegisterSource(std::move(source),error); }
 		void UnregisterRuntimeRenderTextureSource(const std::string& key) { m_RenderTextureCatalog.UnregisterSource(key); }
-		// 仅清空诊断目录；调用者已保证 GPU 空闲及渲染线程停止消费源资源。
-		void ClearRuntimeRenderTextureCatalogAtIdle() { m_RenderTextureCatalog.Clear(); }
+		// The caller has quiesced scene recording and GPU consumers.
+		void ReleaseSceneRenderResourcesAtIdle();
+		VansVKExposureImages GetExposureImages() const { return m_Exposure.Images(); }
+		VansVKImage* GetDepthOfFieldResult() const { return m_DepthOfField.Result(); }
+		VansVKGTAO::Images GetGTAOImages() const { return m_GTAO.GetImages(); }
+		VansVKImage* GetPunctualShadowDebugImage() const { return m_PunctualShadowPreview.Output(); }
+		VansVKImage* GetSceneDepthPyramid() const { return m_HZB.SceneDepth(); }
+		VansVKImage* GetOcclusionDepthPyramid() const { return m_HZB.OcclusionDepth(); }
+		std::uint32_t GetDepthPyramidMipCount() const { return m_HZB.MipCount(); }
+		VansVKImage* GetScreenSpaceShadowResult() const { return m_ScreenSpaceShadow.Result(); }
+		VansVKImage* GetCascadeShadowMinMax() const { return m_ScreenSpaceShadow.CascadeMinMax(); }
+		VkDescriptorBufferInfo GetScreenSpaceShadowParamsBinding() const { return m_ScreenSpaceShadow.ParamsBinding(); }
+		void UploadScreenSpaceShadowSettingsAtIdle(const VansScreenSpacePunctualShadowSettings& settings)
+		{ m_ScreenSpaceShadow.UploadSettingsAtIdle(settings); }
+		VansVKImage* GetSSRResult() const { return m_SSR.Image(VansVKSSR::Target::Result); }
+		std::array<VansVKSSR::NamedImage, VansVKSSR::TargetCount> GetSSRImages() const { return m_SSR.Images(); }
+		VansVKSSGI& GetSSGI() { return m_SSGI; }
+		const VansVKSSGI& GetSSGI() const { return m_SSGI; }
+		const VansVKGIReceiverVisibility& GetGIReceiverVisibility() const { return m_GIReceiverVisibility; }
+		const VansVKAmbientSkyCache& GetAmbientSkyCache() const { return m_AmbientSkyCache; }
+		VansVKImage* GetBloomResult() const { return m_Bloom.Image(VansVKBloom::Target::Result); }
+		std::array<VansVKBloom::NamedImage, VansVKBloom::TargetCount> GetBloomImages() const { return m_Bloom.Images(); }
+		VkDescriptorBufferInfo GetPostProcessParamsBinding(std::uint32_t slot) const
+		{
+			const auto& buffer = m_PostProcessParams[slot];
+			return {buffer.GetNativeBuffer(), 0, buffer.GetBufferSize()};
+		}
 		VansVKImage* ResolveRuntimeRenderTexture(const std::string& key, std::uint64_t generation, bool previousFrame = false)
 		{ return m_RenderTextureCatalog.Resolve(key,generation,GetFrameResourceSlot(),GetCurrentGBufferTargetSlot(),previousFrame); }
 		std::uint64_t GetFrameRecordingSerial() const { return CurrentFrameContext().frameNumber; }
@@ -459,9 +524,9 @@ namespace VansGraphics
 			VansRenderProxyHandle proxy) const;
 		const VansRenderShadowCasterInput* FindCurrentShadowCaster(VansRenderProxyHandle proxy) const
 		{
-			return m_PunctualShadowFrameState.FindCaster(proxy);
+			return m_ShadowCasterStore.FindCaster(proxy);
 		}
-		std::uint8_t GetCurrentCascadeCasterMask(const VansRenderShadowCasterInput& caster) const;
+        const VansShadowCasterStore& GetShadowCasterStore() const { return m_ShadowCasterStore; }
 		VansRenderMainCameraCullDataView ResolveCurrentMainCameraCullData(
 			const VansRenderMainCameraCullInput& input) const
 		{
@@ -502,13 +567,9 @@ namespace VansGraphics
 		{
 			m_PunctualShadowFrameState.RequestDebugPreview();
 		}
-		VansPunctualShadowDebugSnapshot CapturePunctualShadowDebugSnapshot() const
+        std::shared_ptr<const VansPunctualShadowDebugSnapshot> RequestPunctualShadowDebugSnapshot() const
 		{
-			return m_PunctualShadowFrameState.CaptureDebugSnapshot();
-		}
-		std::uint32_t GetPunctualShadowTotalAtlasPages() const
-		{
-			return m_PunctualShadowFrameState.GetTotalAtlasPages();
+            return m_PunctualShadowFrameState.RequestDebugSnapshot();
 		}
 		void EnqueueDeferredDelete(std::function<void()> destroy);
 		void RetireAfterCurrentFrame(std::function<void()> destroy) override;
@@ -562,6 +623,7 @@ namespace VansGraphics
 		VansVKCommandBuffer& GetCommandBuffer() { return *m_pActiveCommandBuffer; }
 
 		VansVKCommandBuffer& GetImmediateGraphicsCommandBuffer() { return m_ImmediateGraphicsCommandBuffer; }
+		VansVKCommandBuffer& GetMaintenanceGraphicsCommandBuffer() { return m_MaintenanceGraphicsCommandBuffer; }
 
 
 		GlobalStateData& GetGlobalRenderStateData() { return m_globalRenderStateData; }
@@ -573,8 +635,10 @@ namespace VansGraphics
 
 		const std::vector<uint32_t>& GetSharingQueueFamilyIndices() const { return m_SharingQueueFamilyIndices; }
 
+        bool SceneRenderResourcesPrepared() const { return m_SceneRenderResourcesPrepared.load(std::memory_order_acquire); }
 		void PrepareRenderingData();
-		void PrepareResolutionDependentRenderingData();
+		void PrepareResolutionDependentRenderingData(VansRenderPassManager& passes);
+		void PublishGlobalTileLightDescriptors(VansScene& scene);
 
 		// IES profile 纹理数组：在场景加载完成后调用，创建 GPU 资源并上传所有已解析的 IES profile
 		void PrepareIESProfileData();
@@ -586,8 +650,8 @@ namespace VansGraphics
 
 		void DrawPunctualShadowMap(uint32_t atlasIndex);
 
-		void DrawSceneGBuffer(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-		bool RecordSceneGBufferParallel(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, int framebufferIndex = 0);
+		void RecordPreparedSceneGBuffer(VansVKCommandBuffer& commandBuffer,GlobalStateData state,const VansDrawSubmissionList& submission);
+		bool RecordSceneGBufferParallel(VansRenderPassManager* renderPassManager,VansVKCommandBuffer& commandBuffer,int framebufferIndex,const VansDrawSubmissionList& submission);
 		bool RecordDecalPassParallel(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, int framebufferIndex);
 
 		// 拆分后的渲染 pass：
@@ -596,47 +660,10 @@ namespace VansGraphics
 		// 大气合成随后写 SceneColor，透明、水面和头发只消费合成后的颜色。
 		void DrawSceneRawOpaqueLighting(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
 		void DrawSceneTransparentPost(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-        void DrawHairFullscreen(VansVKCommandBuffer& commandBuffer, const char* program,
-            const VansTransparencyResolveParamsGPU* region = nullptr);
-		void DrawHairLighting(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer,bool mediaPrefix=false);
-        void RecordHairMediaPrefix(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer,
-            const VansTransparencyResolveParamsGPU& region, bool packed);
-        void RecordHairLighting(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer,
-            const VansTransparencyResolveParamsGPU* packedRegion);
-        void PrepareCloudPrefixQueryInputs(VansRenderPassManager* renderPassManager,VansVKCommandBuffer& commandBuffer);
-        void UpdateHairDebugPreview(VansRenderPassManager* passes, VansVKCommandBuffer& commandBuffer);
-        void RequestHairDebugPreview() { m_HairDebugRequested.store(true, std::memory_order_release); }
-        VansVKImage* GetHairDebugPreview() {
-            return m_HairDebugReady.load(std::memory_order_acquire) ? &m_HairDebugImage : nullptr;
-        }
-		void DrawHairComposite(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-		void ClearHairVisibilityResources(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-		void PrepareHairVisibilityForLighting(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-        enum class SceneColorSnapshotStage : std::uint32_t { BeforeIndependentSurface, RawSurfaceRadiance, ViewBackground, Count };
-        void AppendViewBackgroundSnapshot(VansFrameSubmitNode& node);
-        void PublishSceneColorSnapshot(SceneColorSnapshotStage stage,VansVKImage& source,VansVKImage& target,
-            VansVKCommandBuffer& command,VkPipelineStageFlags consumers);
-        void BuildSceneColorPyramid(
-			VansVKImage& source,
-			VansVKImage& target,
-			VansVKCommandBuffer& commandBuffer,
-			VkPipelineStageFlags consumerStages);
-		void PrepareRawSurfaceRadianceSnapshot(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-		void PrepareWaterBackgroundPyramid(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-		void ResolveDepthOfFieldIntoSceneColor(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-		void PrepareSceneColorForTransparentPass(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
-		VkDescriptorSetLayout GetHairPassLayout() const { return m_HairLightingPassLayout; }
-		VkDescriptorSet GetHairPassDescriptorSet() const
-		{
-			const std::uint32_t slot = GetFrameResourceSlot();
-			return slot < m_HairLightingPassSets.size() ? m_HairLightingPassSets[slot] : VK_NULL_HANDLE;
-		}
-		VkDescriptorSetLayout GetTransmissionGlassPassLayout() const { return m_TransmissionGlassPassLayout; }
-		VkDescriptorSet GetTransmissionGlassPassDescriptorSet(std::uint32_t slot) const
-		{
-			return slot < m_TransmissionGlassPassSets.size()
-				? m_TransmissionGlassPassSets[slot] : VK_NULL_HANDLE;
-		}
+        void PrepareCloudPrefixQueryInputs(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
+        void RequestHairDebugPreview() { m_Hair.RequestDebugPreview(); }
+		VansTransmissionGlassBinding GetTransmissionGlassBinding(std::uint32_t slot) const
+		{ return m_TransmissionGlass.Binding(slot); }
 
 		VkDeviceAddress GetAccelerationAddress(VkAccelerationStructureDeviceAddressInfoKHR* addressInfo);
 
@@ -684,15 +711,7 @@ namespace VansGraphics
         void UpdateGIReceiverBias(VansVKCommandBuffer& command, bool measure = true);
 		void UpdateAmbientSkyCache(VansVKCommandBuffer& computeCmd);
 
-		void UpdateHZB(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
-
-		void UpdateMainCameraHiZCull(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
-
-		void UpdateSSR(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
-
-		void UpdateScreenSpaceShadow(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
-
-		void UpdatePunctualShadowDebugPreview(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
+		void UpdatePunctualShadowDebugPreview(VansRenderPassManager& passes, VansVKCommandBuffer& commands);
 
 		void UpdateAtmosphereStaticLuts(VansVKCommandBuffer& commandBuffer);
 		void UpdateCloudShadow(VansVKCommandBuffer& commandBuffer);
@@ -702,14 +721,7 @@ namespace VansGraphics
 		void UpdateVolumetricCloud(VansVKCommandBuffer& commandBuffer);
 
 		// TileLight Build pass: culls lights per tile each frame
-		void BuildTileLightLists(VansVKCommandBuffer& cmd);
 
-		// 后处理 Compute Pass：自动曝光与 Bloom
-		void UpdateExposure(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
-		void UpdateDepthOfField(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
-		void UpdateBloom(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
-		// 上传逐帧曝光参数，并在配置变化时更新 Bloom / DOF 参数。
-		void UploadPostProcessProfileIfDirty();
 		void ProcessPendingGISettings();
 		// 调用方保证位于渲染安全点；结构修改须先等待在途 GPU 工作完成。
 		bool ApplyGISettingsAtSafePoint(const VansGISettings& settings,
@@ -718,8 +730,10 @@ namespace VansGraphics
             const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
 
 	private:
-        struct SceneColorSnapshotPublication { VkImage source=VK_NULL_HANDLE,target=VK_NULL_HANDLE; VkPipelineStageFlags consumers=0u; };
-        std::array<SceneColorSnapshotPublication,static_cast<std::size_t>(SceneColorSnapshotStage::Count)> m_SceneColorSnapshotPublications{};
+		bool ApplyShaderCandidateAtIdle(const std::string& programId,
+			std::vector<Vans::VansCompiledShaderStage>& stages, std::string& error);
+
+        VansVKSceneColorSnapshots m_SceneColorSnapshots;
 
 
 		uint64_t m_FeatureDescriptorGeneration = 1;
@@ -729,50 +743,15 @@ namespace VansGraphics
         std::array<uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIReceiverDescSetGeneration{};
         std::array<uint32_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIReceiverGBufferTargetSlot{};
         std::array<VkBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_GIReceiverWriteBuffer{};
-		uint64_t m_GTAODescSetGeneration = 0;
-		uint64_t m_HZBDescSetGeneration = 0;
-		uint64_t m_HIZSeedDescSetGeneration = 0;
-		uint64_t m_OcclusionHZBDescSetGeneration = 0;
-		uint64_t m_OcclusionHIZSeedDescSetGeneration = 0;
-		std::array<uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_SSRDescSetGeneration{};
-		uint64_t m_TileLightBuildDescSetGeneration = 0;
-		std::array<uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_PPExposureDescSetGeneration{};
-		std::array<uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_PPDepthOfFieldDescSetGeneration{};
-		std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> m_DepthOfFieldGBufferViews{};
-		uint64_t m_PPBloomDescSetGeneration = 0;
-		uint64_t m_PPBloomShapeDescSetGeneration = 0;
-		uint64_t m_ScreenSpaceShadowDescSetGeneration = 0;
 
-		VkDescriptorSetLayout m_HairCompositePassLayout = VK_NULL_HANDLE;
-		std::vector<VkDescriptorSet> m_HairCompositePassSets;
-		bool m_HairCompositeDescriptorsReady = false;
-		VkDescriptorSetLayout m_HairLightingPassLayout = VK_NULL_HANDLE;
-		std::vector<VkDescriptorSet> m_HairLightingPassSets;
-		bool m_HairLightingDescriptorsReady = false;
-		std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> m_HairOpaqueDepthViews{};
-		std::array<std::uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_HairOpaqueDepthGenerations{};
-        std::atomic<bool> m_HairDebugRequested{false};
-        std::atomic<bool> m_HairDebugReady{false};
-        VansVKImage m_HairDebugImage;
-        VkDescriptorSetLayout m_HairDebugLayout = VK_NULL_HANDLE;
-        std::vector<VkDescriptorSet> m_HairDebugSets;
-		VkDescriptorSetLayout m_TransmissionGlassPassLayout = VK_NULL_HANDLE;
-		std::vector<VkDescriptorSet> m_TransmissionGlassPassSets;
-		bool m_TransmissionGlassDescriptorsReady = false;
-		std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> m_TransmissionOpaqueDepthViews{};
-		std::array<std::uint64_t, VansCommandRecordingConfig::MaximumFramesInFlight> m_TransmissionOpaqueDepthGenerations{};
+		VansGraphicsShader* m_SkyMotionVectorShader = nullptr;
+		VansVKHair m_Hair;
+		VansVKTransmissionGlass m_TransmissionGlass;
 
-		void SetupHairLightingDescriptors(VansRenderPassManager* renderPassManager);
-        void UpdateHairGILightingDescriptors(VansRenderPassManager* renderPassManager);
-		void UpdateHairFrameTargetDescriptors(VansRenderPassManager* renderPassManager);
-		void DestroyHairLightingDescriptors();
-		void SetupHairCompositeDescriptors(VansRenderPassManager* renderPassManager);
-		void DestroyHairCompositeDescriptors();
-		void SetupTransmissionGlassDescriptors(VansRenderPassManager* renderPassManager);
-		void UpdateTransmissionGlassDescriptors(VansRenderPassManager* renderPassManager);
+		void ConfigureHairLightingAtIdle(VansRenderPassManager& passes);
+		void ConfigureTransmissionGlassAtIdle(VansRenderPassManager& passes);
 		bool BindFrameOpaqueDepthReaders(VansRenderPassManager* renderPassManager,
 			std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
-		void DestroyTransmissionGlassDescriptors();
 		bool PrepareTransparencyFrameResources(VansRenderPassManager* renderPassManager, std::string& error);
         bool ConfigureBoundedTransparencyResources(VansRenderPassManager* passes,const VansTransparencyCaptureWorkload& workload,std::string& error);
         void BindTransparencyWorkspace();
@@ -787,21 +766,12 @@ namespace VansGraphics
         bool ValidateTransparencySceneBudget(const VansTransparencyConfig& config,
             std::uint32_t width, std::uint32_t height, std::uint32_t slots,
             std::string& error);
-		bool EnsureTransparencyResolveDescriptors(std::string& error);
         bool UsesTemporalSurfaceOutputs() const;
-        void ClearOpaqueTemporalHints(VansRenderPassManager& passes,VansVKCommandBuffer& command);
-        void ResolveOpaqueTemporalHints(VansRenderPassManager& passes,VansVKCommandBuffer& command);
-        void MergeOpaqueFSRReactiveMask(VansVKCommandBuffer& command);
         void AppendOpaqueTemporalResources(VansFrameSubmitNode& node,bool gbuffer,bool resolve);
-        void CleanupOpaqueTemporalDescriptors();
-        bool EnsureTemporalSurfaceOutputDescriptors(std::string& error);
-        void RecordTemporalSurfaceOutputs(VansRenderPassManager* passes,VansVKCommandBuffer& command,
-            const VansTransparencyResolveParamsGPU& region,bool initialize);
-        void CompleteTemporalSurfaceOutputs(VansRenderPassManager* passes,VansVKCommandBuffer& command);
-        void MergeTemporalUpscalerMasks(VansVKCommandBuffer& command);
 
-		void DestroyTransparencyResolveDescriptors();
         void RecordPostDepthTransparency(VansRenderPassManager* passes, VansVKCommandBuffer& command);
+        void RecordHairMediaPrefix(VansRenderPassManager* passes, VansVKCommandBuffer& command,
+            const VansTransparencyCaptureWindow& window, const VansTransparencyResolveParamsGPU& region, bool packed);
 		void RecordTransparencyRawCapture(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& command);
 		void RecordTransparencyScene(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& command);
         void RecordTransparencyRainSource(VansRenderPassManager* renderPassManager,VansVKCommandBuffer& command);
@@ -810,7 +780,6 @@ namespace VansGraphics
 		void DestroyTransparencyResources();
         void ReleaseTransparencyCaptureResources();
 		void AppendTransparencyFrameResources(VansFrameSubmitNode& node);
-		void AppendTransparencyTemporalResources(VansFrameSubmitNode& node, bool write);
 		void CompleteFrameSubmission(bool submitted);
 
 		bool IsFeatureDescriptorCurrent(uint64_t generation) const
@@ -825,6 +794,7 @@ namespace VansGraphics
 
 		void UpdateSSGI(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
 		void UpdateSSGIProbeCache(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd);
+        void FilterClipmapSSGIDirections(VansVKCommandBuffer& computeCmd);
         void UpdateGIReceiverVisibility(VansVKCommandBuffer& command, const glm::vec2& jitterDelta);
 
 
@@ -839,27 +809,7 @@ namespace VansGraphics
         void UpdateGIReceiverDescriptorSet();
 		void UploadSSGIParams(const VansGISettings& settings);
 
-		void UpdateHIZSeedDescriptorSet(VansRenderPassManager* renderPassManager);
-
-		void UpdateHZBDescriptorSets(VansRenderPassManager* renderPassManager);
-
-		void UpdateOcclusionHIZSeedDescriptorSet(VansRenderPassManager* renderPassManager);
-
-		void UpdateOcclusionHZBDescriptorSets(VansRenderPassManager* renderPassManager);
-
-		void UpdateMainCameraHiZCullDescriptorSets(VansRenderPassManager* renderPassManager);
-
-		bool UpdateSSRDescriptorSets(VansRenderPassManager* renderPassManager);
-
-		void UpdateScreenSpaceShadowSets(VansRenderPassManager* renderPassManager);
-
-		void UpdateTileLightBuildSets();
-
 		// 后处理 Compute Pass descriptor set 写入（一次性）
-		void UpdateExposureDescriptorSets(VansRenderPassManager* renderPassManager);
-		bool UpdateDepthOfFieldDescriptorSets(VansRenderPassManager* renderPassManager);
-		void UpdateBloomDescriptorSets(VansRenderPassManager* renderPassManager);
-		void UpdateBloomShapeDescriptorSets();
 
 	private:
 
@@ -870,7 +820,6 @@ namespace VansGraphics
 
 		// ── GPU 资源准备方法（场景加载时由 VansScene 调用） ───────────
 
-		void PreparePBRMaterialData();
 
 		void PrepareInstanceTransformData();
 
@@ -883,30 +832,15 @@ namespace VansGraphics
 		//记录全局的渲染参数，需要和相机绑定
 		GlobalStateData m_globalRenderStateData;
 
-		void PrepareSkyRenderData();
-
-		void PrepareGTAORenderData();
-        void UpdateGTAODescriptorSets(VansRenderPassManager* renderPassManager);
-        void UpdateGTAODepth(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, bool asyncCompute);
-        void UpdateGTAOMain(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, bool asyncCompute);
-        void DenoiseGTAO(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, bool asyncCompute);
 
 		void PrepareSSGIRenderData();
 
-		void PrepareHZBRenderData();
-
-		void PrepareScreenSpaceShadowRenderData();
-
-		void PreparePunctualShadowDebugRenderData();
-
-		void PrepareSSRRenderData();
-
-		void PrepareTileLightData();
 
 
 
 		// 后处理 Compute Pass RT 与 Shader 准备
 		void PreparePostProcessRenderData();
+		void ReleasePostProcessRenderDataAtIdle();
 		void PrepareAmbientSkyCacheRenderData();
 
 	private:
@@ -999,8 +933,7 @@ namespace VansGraphics
 		bool ResetSubmittedAsyncFrameCommands(VansAsyncFrameCommands& commands);
 
 		// 读取现有领域 owner，向当前提交节点追加资源访问；不持有资源或帧状态。
-		void AppendSSGIFrameResources(VansFrameSubmitNode& node,
-			VansMaterialManager* materials, VkPipelineStageFlags stages);
+		void AppendSSGIFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages);
 		void AppendVideoResources(VansFrameSubmitNode& node,
 			VkPipelineStageFlags stages, bool uploads, bool rectLights = true);
 
@@ -1024,13 +957,11 @@ namespace VansGraphics
 		void AppendWaterResources(VansFrameSubmitNode& node);
 		void AppendOverlaySampledImages(VansFrameSubmitNode& node);
 		void AppendPostProcessWrites(VansFrameSubmitNode& node, bool scene, bool display);
-		void AppendHairDebugWrite(VansFrameSubmitNode& node);
 		void AppendFSRMaskWrites(VansFrameSubmitNode& node);
 
 		void DestroyFrameContextRingResources();
 		bool BeginFrameContextRingFrame();
 		bool SubmitProjectRenderPrelude();
-        bool RecordWaterPreCompute(VansVKCommandBuffer& command);
 		bool WaitForFrameContextRingSlot(VansFrameContextRingSlot& slot);
         void RetireGIConsumerWork(VansFrameContextRingSlot& slot);
 		void RecordSubmittedFrameDepth();
@@ -1053,31 +984,44 @@ namespace VansGraphics
 		VansCloudShadowQualityConfig m_CloudShadowQualityConfig;
 		VansTransparencyConfig m_TransparencyConfig;
 		VansTransparencyCaptureResources m_TransparencyCapture;
-		VkDescriptorSetLayout m_TransparencyResolveLayout = VK_NULL_HANDLE;
-        VkDescriptorSetLayout m_TemporalSurfaceOutputLayout=VK_NULL_HANDLE;
-        std::vector<VkDescriptorSet> m_TemporalSurfaceOutputSets;
-        VkDescriptorSetLayout m_TemporalMaskMergeLayout=VK_NULL_HANDLE;
-        std::vector<VkDescriptorSet> m_TemporalMaskMergeSets;
-        bool m_TemporalSurfaceOutputsRecorded=false;
-        VkDescriptorSetLayout m_OpaqueTemporalLayout=VK_NULL_HANDLE,m_OpaqueFsrMergeLayout=VK_NULL_HANDLE;
-        std::vector<VkDescriptorSet> m_OpaqueTemporalSets,m_OpaqueFsrMergeSets;
-        uint64_t m_OpaqueTemporalClearedFrame=~uint64_t{0},m_OpaqueTemporalResolvedFrame=~uint64_t{0};
+        struct TransparencyResolveResources
+        {
+            bool Ensure(std::string& error);
+            void Destroy();
 
-		std::vector<VkDescriptorSet> m_TransparencyResolveSets;
-        std::vector<VkDescriptorSet> m_SceneMediaBackgroundSets;
-        std::array<VkImage, 6> m_SceneMediaBackgroundResources{};
-        bool m_SceneMediaBackgroundRecorded = false;
+            VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+            std::vector<VkDescriptorSet> sets;
+            std::vector<VkDescriptorSet> backgroundSets;
+            std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> views{};
+            std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> hairViews{};
+            std::array<VkImage, 6> backgroundImages{};
+            bool backgroundRecorded = false;
+            VansComputeShader* sceneMediaBackground = nullptr;
+            VansComputeShader* surface = nullptr;
+            VansComputeShader* cloudSurfacePrefix = nullptr;
+            VansComputeShader* cloudHairLightingPrefix = nullptr;
+            VansComputeShader* cloudHairPackedLightingPrefix = nullptr;
+            VansComputeShader* rainSourceInit = nullptr;
+            VansComputeShader* rainBackground = nullptr;
+            VansComputeShader* rainBackgroundClear = nullptr;
+            VansComputeShader* rainInverseClear = nullptr;
+            VansComputeShader* rainPrefix = nullptr;
+            VansGraphicsShader* composite = nullptr;
+            VansGraphicsShader* compositeAlpha = nullptr;
+        };
+        TransparencyResolveResources m_TransparencyResolve;
+        VansVKTemporalSurface m_TemporalSurface;
+        VansVKOpaqueTemporalHints m_OpaqueTemporalHints;
+        VansVKFSRCompositionMasks m_FSRCompositionMasks;
+
 		std::array<VkDescriptorSet, VansCommandRecordingConfig::MaximumFramesInFlight> m_TransparencyBoundGlobalSets{};
 		std::array<VkBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_TransparencyBoundMetadata{};
         std::array<VkBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_TransparencyBoundMeasurement{};
-		std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> m_TransparencyResolveViews{};
-        std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> m_TransparencyHairResolveViews{};
 		std::optional<VansTransparencyCaptureWindow> m_TransparencyCaptureRegion;
 		std::vector<VansTransparencyCaptureWindow> m_TransparencyRainBackgroundWindows;
 		VansTransparencyCaptureWorkload m_TransparencyCaptureWorkload;
         std::shared_ptr<const VansTransparencyFrozenFrame> m_TransparencyFrozenFrame;
 		VkBuffer m_TransparencyParticleUpload = VK_NULL_HANDLE;
-        VkImage m_TransparencyOpaqueInput = VK_NULL_HANDLE;
         VkImage m_TransparencyHairInput = VK_NULL_HANDLE;
         bool m_TransparencyCloudInputsReady = false;
 		bool m_TransparencyFrameActive = false;
@@ -1109,11 +1053,12 @@ namespace VansGraphics
 		std::atomic<Vans::VansSkyLightingRebuildState> m_SkyRebuildState{Vans::VansSkyLightingRebuildState::Ready};
 		std::unique_ptr<VansReflectionProbePageUpload> m_ReflectionProbeUpload;
 		friend class VansVKTextureStreaming;
+		friend struct VansTextureReaderRetirementGpuContract;
 		VansVKTextureStreaming* GetOrCreateTextureStreaming();
 		std::shared_ptr<Vans::VansAsyncIO> m_TextureStreamingIO;
 		std::unique_ptr<VansVKTextureStreaming> m_TextureStreaming;
 		bool CanPublishStreamedTexture() const;
-		void PublishStreamedTexture(VansTexture& texture, VansVKImage& candidate, bool contentChanged);
+		void ExchangeStreamedTexture(VansTexture& texture, VansVKImage& candidate);
 		VansCrossFrameResourceLedger m_CrossFrameResourceLedger;
 		std::atomic<uint32_t> m_ObservedSubmittedFramePeak{ 0 };
 		std::vector<VkFence> m_SwapchainImageInFlightFences;

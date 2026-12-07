@@ -9,7 +9,6 @@
 
 namespace VansGraphics
 {
-class VansScene;
 class VansVKCommandBuffer;
 struct VansParticleDrawItem;
 // 仅有 GPU 材质资源，无场景 Transform、脚本组件或模拟实例的所有权。
@@ -20,8 +19,8 @@ public:
     ~VansParticleSurfaceRenderer();
     VansParticleSurfaceRenderer(const VansParticleSurfaceRenderer&) = delete;
     VansParticleSurfaceRenderer& operator=(const VansParticleSurfaceRenderer&) = delete;
-    bool Initialize(VansScene& scene, const VansParticleRendererConfig& config,
-        const VansParticleTextureBindings& textures);
+    bool Initialize(VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet,
+        const VansParticleRendererConfig& config, const VansParticleTextureBindings& textures);
 	bool SelectFrameDescriptorSets(VkDescriptorSet globalSet,
 		std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
     void Draw(VansVKCommandBuffer& cmd, GlobalStateData& state,

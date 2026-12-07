@@ -1,10 +1,12 @@
 #pragma once
 
 #include "VansRuntimeHandle.h"
+#include "VansRuntimeSourceChange.h"
 
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Vans
@@ -53,12 +55,15 @@ public:
 	bool IsHierarchyActive(VansEntityHandle entity) const;
 
 	const VansEntityRecord* Get(VansEntityHandle entity) const;
-	VansEntityRecord* Edit(VansEntityHandle entity);
+	void SetSourceChangeObserver(VansRuntimeSourceChangeObserver observer) { m_SourceChangeObserver = std::move(observer); }
 	std::size_t AliveCount() const { return m_AliveCount; }
 	std::vector<VansEntityHandle> CollectAliveEntities() const;
 	void Clear();
 
 private:
+	VansEntityRecord* Edit(VansEntityHandle entity);
+	void PublishSourceChange(VansRuntimeSourceChangeKind kind, VansEntityHandle entity = {});
+	VansRuntimeSourceChangeObserver m_SourceChangeObserver;
 	struct Slot
 	{
 		VansEntityRecord record;

@@ -54,7 +54,7 @@ void GI_SetReceiverVisibility(ivec2 pixel, vec4 position, vec3 normal, float mat
     ivec2 size = ivec2(receiverHeader.yz);
     ivec2 base = ivec2(floor((vec2(pixel) - 2.0) * 0.25));
     int nearest = GI_FindReceiverRecord(base, size, position, normal, material, footprint, false);
-    if (nearest < 0 && receiverHeader.w != 0u && material == float(MATERIAL_ID_TREE))
+    if (nearest < 0 && receiverHeader.w != 0u && VansIsThinFoliageMaterial(material))
     {
         nearest = GI_FindReceiverRecord(base, size, position, normal, material, footprint, true);
         receiverRecordAlternate = nearest >= 0;

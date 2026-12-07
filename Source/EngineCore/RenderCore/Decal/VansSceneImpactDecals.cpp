@@ -88,11 +88,11 @@ bool VansScene::PrepareImpactDecalPools()
         {
             // 场景加载阶段创建，模型/材质共享；开枪只改实例状态，不分配 GPU 描述符。
             auto instance = std::make_unique<VansDecalRenderNode>(source->m_Device);
-            instance->m_Mesh = source->m_Mesh;
+            instance->SetMesh(source->m_Mesh);
             instance->m_SourceMesh = source->m_SourceMesh;
             instance->m_SubmeshIndex = source->m_SubmeshIndex;
-            instance->m_Material = source->m_Material;
-            instance->m_RayTracingEnabled = false;
+            instance->SetMaterial(source->m_Material);
+            instance->SetRayTracingEnabled(false);
             instance->SetName(source->m_NodeName + "_Runtime_" + std::to_string(i));
             instance->SetTransformData(glm::vec3(0), glm::vec3(0), glm::vec3(config.diameter/2,config.depth/2,config.diameter/2));
             instance->SetEnabled(false);

@@ -4,9 +4,11 @@
 #include "../VulkanCore/VansVKCommandBuffer.h"
 #include "../VulkanCore/VansVKDevice.h"
 #include "../VansRenderRuntimeConfig.h"
-#include "../VansPostProcessProfile.h"
+#include "../../PostProcessCore/VansPostProcessProfile.h"
+#include "../VansShaderManager.h"
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 
 namespace VansGraphics
@@ -16,6 +18,8 @@ namespace VansGraphics
         VkDevice device = VK_NULL_HANDLE;
         VansTransparencyCaptureRequest request;
         VansTransparencyCaptureLayout layout;
+        VansComputeShader* prepareMeasuredWindow = nullptr;
+        VansComputeShader* sort = nullptr;
         // Graphics 队列内的临时数据只保存一份；逐槽状态回读保持独立。
         std::array<VansVKBuffer, BufferCount> workspace;
         std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> frameStatusReadbacks;
@@ -98,6 +102,7 @@ namespace VansGraphics
         candidate->layout = *layout;
         const std::array<std::uint64_t, BufferCount> sizes{layout->metadataBytes, layout->keyBytes, layout->recordBytes};
         for (std::size_t role = 0; role < sizes.size(); ++role)
+        {
             if (sizes[role] && !candidate->workspace[role].CreatVulkanBuffer(candidate->device,
                 sizes[role], VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))
@@ -105,6 +110,11 @@ namespace VansGraphics
                 error = "Transparency capture buffer allocation failed; previous resources remain active";
                 return false;
             }
+            candidate->workspace[role].SetAllocationDiagnosticName(("Transparency/Workspace/" + std::to_string(role)).c_str());
+        }
+        auto& shaders = VansShaderManager::Get();
+        candidate->prepareMeasuredWindow = shaders.FindComputeShader("TransparencyPrepareMeasuredWindow");
+        candidate->sort = shaders.FindComputeShader("TransparencySort");
         // Publish the complete GPU workspace only after all allocations succeed.
         m_State = std::move(candidate);
         return true;
@@ -311,6 +321,62 @@ namespace VansGraphics
             packMeasuredRecords ? frame->frontKeyCapacity + frame->protectedRecordCapacity : 0u,
             packMeasuredRecords ? static_cast<std::uint32_t>(m_State->layout.rainParametersOffsetWords) : 0u,
             frame->mediaPrefixOffsetWords != 0u ? 1u : 0u, frame->suffixEntryCount != 0u ? 1u : 0u};
+    }
+
+    void VansTransparencyCaptureResources::RecordStorageDependency(VansVKCommandBuffer& command)
+    {
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {barrier}, {}, {});
+    }
+
+    void VansTransparencyCaptureResources::RecordMeasuredWindowSetup(VansVKCommandBuffer& command,
+        VansTransparencyMeasuredWindowParamsGPU window, VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet) const
+    {
+        auto* shader = m_State->prepareMeasuredWindow;
+        if (!shader) throw std::runtime_error("Missing transparency compute program: TransparencyPrepareMeasuredWindow");
+
+        constexpr auto tileSize = VANS_TRANSPARENCY_TILE_SIZE;
+        const auto columns = (window.x + window.width - 1u) / tileSize - window.x / tileSize + 1u;
+        const auto rows = (window.y + window.height - 1u) / tileSize - window.y / tileSize + 1u;
+        const auto dispatch = [&](std::uint32_t operation, std::uint32_t groups)
+        {
+            window.operation = operation;
+            const auto x = std::min(groups, window.maxGroupsX);
+            const auto y = (groups + x - 1u) / x;
+            if (y > window.maxGroupsY) throw std::runtime_error("Transparency dispatch exceeds device limits");
+            command.EnsureComputeShader(*shader, {globalLayout});
+            command.DispatchCompute(*shader, x, y, 1u, {globalSet}, &window, sizeof(window));
+            RecordStorageDependency(command);
+        };
+        dispatch(VANS_TRANSPARENCY_WINDOW_BUDGET_TILES, columns * rows);
+        dispatch(VANS_TRANSPARENCY_WINDOW_CHOOSE_TILES, 1u);
+        dispatch(VANS_TRANSPARENCY_WINDOW_PREPARE, columns * rows);
+
+        VkMemoryBarrier indirectAccess{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        indirectAccess.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        indirectAccess.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {indirectAccess});
+        dispatch(VANS_TRANSPARENCY_WINDOW_DISPATCH, 1u);
+        indirectAccess.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        indirectAccess.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, {indirectAccess});
+    }
+
+    void VansTransparencyCaptureResources::RecordMeasuredWindowSort(VansVKCommandBuffer& command,
+        const VansTransparencyMeasuredWindowParamsGPU& window, VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet) const
+    {
+        auto* shader = m_State->sort;
+        if (!shader) throw std::runtime_error("Missing transparency sort program");
+        auto frame = *GetParameters(VANS_TRANSPARENCY_MODE_CAPTURE);
+        frame.rank = VANS_TRANSPARENCY_PACKED_RESOLVE_BIT;
+        const auto indirectOffset = VkDeviceSize(window.indirectOffset) * sizeof(std::uint32_t);
+        command.EnsureComputeShader(*shader, {globalLayout});
+        command.DispatchComputeIndirect(*shader, m_Measurement->metadata.GetNativeBuffer(), indirectOffset,
+            {globalSet}, &frame, sizeof(frame));
+        RecordStorageDependency(command);
     }
 
     std::uint32_t VansTransparencyCaptureResources::GetFrameSlotCount() const

@@ -73,7 +73,8 @@ namespace
                     rebound.WorldKeys()[index].cell == keys[index].cell &&
                     rebound.WorldKeys()[index].level == keys[index].level,
                     "Fixed-world reuse retained an old epoch or changed a spatial key");
-            Check(BuildGIProbeLayoutGPUData({domain}, &rebound) == packet,
+            const auto reboundPacket=BuildGIProbeLayoutGPUData({domain}, &rebound);
+            Check(reboundPacket.state == packet.state && reboundPacket.topology == packet.topology,
                 "Rebinding a fixed-world epoch changed shader-visible sampling topology");
             const auto reboundKeys = rebound.WorldKeys();
             Check(!rebound.RebindFixedWorldEpoch(0, error) && !error.empty() && rebound.WorldKeys() == reboundKeys,
@@ -147,7 +148,7 @@ namespace
         Check(hierarchy.Stats().acceptedSplits==0 && hierarchy.Stats().finestSpacing==2.0f,
             "Three-level flat geometry ignored the configured 2 m maximum");
         const auto packet=BuildGIProbeLayoutGPUData({domain},&hierarchy);
-        Check(packet[4].z!=0 && packet[4].w>=15,"Fixed-world GPU root directory was not published");
+        Check(packet.state[4].z!=0 && packet.state[4].w>=15,"Fixed-world GPU root directory was not published");
         const auto sparseRetained=hierarchy.WorldKeys();
         settings.levelCount = 0;
         Check(!hierarchy.BuildFixedWorld(domain,settings,geometry,nullptr,13,error) && hierarchy.WorldKeys() == sparseRetained,
@@ -538,8 +539,8 @@ namespace
         region.volumeMin = grid.Minimum(); region.volumeSize = glm::vec3(grid.Dimensions())*grid.Spacing();
         region.gridDimensions = grid.Dimensions(); region.probeSpacing = grid.Spacing(); region.probeCount = grid.ProbeCount();
         const auto packet = BuildGIProbeLayoutGPUData({region}, nullptr);
-        Check(packet.size() == 12 && packet[3].w == 10 && packet[10] == glm::uvec4(grid.RingOffset(),1u) &&
-            glm::uintBitsToFloat(packet[11]) == glm::vec4(grid.Center(),0), "GPU scrolling metadata lost ring identity or continuous center");
+        Check(packet.state.size() == 12 && packet.state[3].w == 10 && packet.state[10] == glm::uvec4(grid.RingOffset(),1u) &&
+            glm::uintBitsToFloat(packet.state[11]) == glm::vec4(grid.Center(),0), "GPU scrolling metadata lost ring identity or continuous center");
         std::cout << "[GIProbeLayout] scrolling: checked=" << checked << " negative coordinates, non-power dimensions, history overlap, teleport, continuous fade, atomic rejection PASS\n";
     }
     void ValidateAtlasResidency()
@@ -637,13 +638,15 @@ namespace
     }
     void ValidatePackedLayout(const VansGIProbeLayout& layout, const std::vector<GIResolvedRegion>& regions)
     {
-        const auto data = BuildGIProbeLayoutGPUData(regions, &layout);
+        const auto packed = BuildGIProbeLayoutGPUData(regions, &layout);
+        const auto& data=packed.state;
+        const auto& topology=packed.topology;
         Check(data[0].x == (1u << regions.size()) - 1u && data[0].y == regions.size() && data[0].z == 5, "GPU layout header differs from current protocol");
         const uint32_t roots = data[0].w, nodes = data[1].x, leaves = data[1].y;
         const uint32_t positions = data[1].z, stencils = data[1].w;
-        Check(roots == 5u + regions.size() * 5u && nodes >= roots && leaves >= nodes && positions >= leaves &&
+        Check(data.size()==5u+regions.size()*5u && roots == 1u && nodes >= roots && leaves >= nodes && positions >= leaves &&
             stencils >= positions && data[3].y == stencils + layout.Stencils().size() * 16u &&
-            data[3].z == layout.ParentCells().size() && data.size() == data[3].y + layout.ParentCells().size() * 4u,
+            data[3].z == layout.ParentCells().size() && topology.size() == data[3].y + layout.ParentCells().size() * 4u,
             "GPU section offsets overlap or exceed allocation");
         uint32_t accumulated = 0;
         for (uint32_t region = 0; region < regions.size(); ++region)
@@ -655,7 +658,7 @@ namespace
             for (uint32_t local = 0; local < metadata.w; ++local)
             {
                 glm::vec4 position;
-                std::memcpy(&position, &data[positions + 2u * (metadata.z + local)], sizeof(position));
+                std::memcpy(&position, &topology[positions + 2u * (metadata.z + local)], sizeof(position));
                 Check(position == layout.Positions()[metadata.z + local].positionAndSpacing &&
                     layout.Positions()[metadata.z + local].metadata.x == region, "GPU local physical index maps to another region");
             }
@@ -667,7 +670,7 @@ namespace
             const auto range = data[5u + source.metadata.x * 5u + 3u];
             for (uint32_t corner = 0; corner < 8; ++corner)
             {
-                const uint32_t global = data[leaves + leaf * 4u + 1u + corner / 4u][corner % 4u];
+                const uint32_t global = topology[leaves + leaf * 4u + 1u + corner / 4u][corner % 4u];
                 Check(global == source.probes[corner], "GPU corner address changed during packing");
                 if (global == GIInvalidAddress) continue;
                 Check(global >= range.z && global - range.z < range.w, "GPU leaf addresses another region atlas");
@@ -675,7 +678,9 @@ namespace
         }
         auto changed = regions;
         if (!changed.empty()) { changed[0].normalBias = 0.137f; changed[0].volumeFadeDistance = 2.375f; changed[0].priority = 4.5f; }
-        const auto regular = BuildGIProbeLayoutGPUData(changed, nullptr);
+        const auto regularPacket = BuildGIProbeLayoutGPUData(changed, nullptr);
+        const auto& regular=regularPacket.state;
+        Check(regularPacket.topology.size()==1u,"Regular grid allocated sparse topology");
         Check(regular[0].x == 0 && regular.size() == 5u + regions.size() * 5u, "regular layout allocated sparse position data");
         if (!changed.empty())
         {

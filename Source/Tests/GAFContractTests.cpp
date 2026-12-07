@@ -7458,8 +7458,8 @@ static bool TestDemoHallCombatHitRuntime(bool hitscan, bool damageTest = false)
 		for (std::uint32_t id : transformIds) Vans::VansTransformStore::Release(id);
 		return false;
 	}
-	if (hitscan)
 	{
+		// 近战与射线都构建同一生产角色碰撞体，必须先加载该项目的真实层配置。
 		VansEngine::VansCollisionLayerConfig layers;
 		if (!ExpectGAF(VansEngine::VansCollisionLayerStorage::Load(
 			(projectRoot / "ProjectSettings/PhysicsLayers.json").string(), layers, error)

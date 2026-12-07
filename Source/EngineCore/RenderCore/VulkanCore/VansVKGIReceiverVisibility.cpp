@@ -56,7 +56,8 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     bindings.push_back({4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, stages, nullptr});
     bindings.push_back({16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, stages, nullptr});
     for (uint32_t i : {6u, 7u, 8u, 9u, 10u, 11u, 12u, 15u})
-        bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (i == 7u || i == 8u) ? kGIMaximumRegionCount : 1u, stages, nullptr});
+        bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, i==6u?GI_PROBE_LAYOUT_BUFFER_COUNT:
+            (i == 7u || i == 8u) ? kGIMaximumRegionCount : 1u, stages, nullptr});
 	if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(
 		bindings, receiver.layout, receiver.sets, VansCommandRecordingConfig::MaximumFramesInFlight))
         throw std::runtime_error("Failed to create GI receiver visibility descriptors");
@@ -81,7 +82,10 @@ void VansGraphics::VansVKGIReceiverVisibility::Destroy(VkDevice device)
     for (auto* buffer : {&bias, &m_Visibility[0], &m_Visibility[1], &work, &anchors})
         buffer->DestroyVulkanBuffer(device);
     state = {};
+    prepareShader = nullptr;
     alternateShader = nullptr;
+    reprojectShader = nullptr;
+    invalidateShader = nullptr;
     RefreshMemory();
     m_MemoryPublication.reset();
 }
@@ -90,8 +94,10 @@ void VansGraphics::VansVKGIReceiverVisibility::RefreshMemory() const
 {
     if (!m_MemoryPublication) return;
     VansGIMemoryUsage usage;
+    std::size_t diagnosticIndex = 0;
     for (const auto* buffer : {&bias, &m_Visibility[0], &m_Visibility[1], &work, &anchors})
     {
+        buffer->SetAllocationDiagnosticName(("GI/Receiver/Buffer/" + std::to_string(diagnosticIndex++)).c_str(), false);
         usage.bufferCapacityBytes += buffer->GetBufferSize();
         usage.bufferAllocationBytes += buffer->GetAllocationSize();
     }

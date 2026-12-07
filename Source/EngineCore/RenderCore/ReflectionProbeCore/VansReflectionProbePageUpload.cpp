@@ -16,7 +16,7 @@ namespace VansGraphics
         VkSampler handle = VK_NULL_HANDLE;
         ~VansReflectionProbePageSampler()
         {
-            if (handle) vkDestroySampler(device, handle, nullptr);
+            VansVKSampler::DestroySampler(device, handle);
         }
     };
 

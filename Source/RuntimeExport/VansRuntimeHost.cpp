@@ -225,6 +225,12 @@ void VansRuntimeHost::ShutdownGraphics()
 		m_RenderSystem->ShutdownFrameExecution();
 		m_FrameExecutionStarted = false;
 	}
+#if VANS_PROFILER_ENABLED
+	// Profile capture owns Vulkan query pools. The render thread is joined and
+	// the device is idle here; release them before the device is destroyed.
+	if (m_Device)
+		Vans::VansGpuProfiler::Get().Destroy();
+#endif
 	// With all IRenderer instances stopped, release Views and UI callbacks while
 	// the Lua VM is still alive. Destroying Noesis documents after lua_close can
 	// run dependency-object callbacks against an invalid scripting state.

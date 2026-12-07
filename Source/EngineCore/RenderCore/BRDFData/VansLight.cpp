@@ -874,7 +874,8 @@ void VansGraphics::VansLightManager::ClearLights()
 
 void VansGraphics::VansLightManager::BuildCookieFrame(VansRenderLightFrameData& frame) const
 {
-    frame.cookies = {};
+    for (auto& cookie : frame.cookies.data) cookie = VansLightCookieGPU{};
+    for (auto& texture : frame.cookies.textures) texture.clear();
     const unsigned counts[] = {static_cast<unsigned>(frame.directionalLights.size()),
         static_cast<unsigned>(frame.pointLights.size()), static_cast<unsigned>(frame.spotLights.size()),
         static_cast<unsigned>(frame.rectLights.size())};

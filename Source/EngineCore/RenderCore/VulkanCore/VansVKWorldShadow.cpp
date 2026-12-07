@@ -1,7 +1,7 @@
 #include "VansVKDevice.h"
 #include "VansRenderPass.h"
 #include "../VansScene.h"
-#include "../VansShaderManager.h"
+#include "VansShader.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
 
@@ -14,15 +14,14 @@ namespace VansGraphics
         if (m_WorldShadowNeedsDiscard)
         { m_WorldShadowCache.Reset();passes->DiscardWorldShadowImage();m_WorldShadowNeedsDiscard=false; }
         m_WorldShadowWritten=passes->PrepareWorldShadowImage(command);
-        auto input=m_CurrentCascadeShadowDrawPlan.worldInput;
+        auto input=m_Scene->GetPreparedWorldShadowInput();
         if (!m_CurrentRenderSceneSnapshot.terrainUploads.empty()) ++m_WorldShadowTerrainRevision;
         input.Observe(&m_WorldShadowTerrainRevision,sizeof(m_WorldShadowTerrainRevision));
         const float extent[]{input.bounds.min.x,input.bounds.min.y,input.bounds.min.z,input.bounds.max.x,input.bounds.max.y,input.bounds.max.z};
         input.Observe(extent,sizeof(extent));
-        for (const auto* name:{"WorldShadow","TreeWorldShadow","TerrainWorldShadow"})
+        for(const auto* shader:{&m_Scene->GetWorldShadowShader(),&m_Scene->GetTreeWorldShadowShader(),&m_Scene->GetTerrainWorldShadowShader()})
         {
-            auto* shader=VansShaderManager::Get().FindGraphicsShader(name);
-            const uint64_t hash=shader?shader->GetShaderBinaryHash():0;
+            const uint64_t hash=shader->GetShaderBinaryHash();
             input.Observe(&hash,sizeof(hash));
         }
         const auto& lights=m_CurrentRenderSceneSnapshot.light.directionalLights;
@@ -37,7 +36,7 @@ namespace VansGraphics
             <<" direction="<<direction.x<<","<<direction.y<<","<<direction.z<<" texel="<<build.sampling.x);
         auto state=m_globalRenderStateData;
         passes->BeginWorldShadowTile(command,state,build.state.y,tile);
-        m_Scene->DrawWorldShadow(command,state,m_WorldShadowCache.TileViewProjection(),m_CurrentCascadeShadowDrawPlan);
+        m_Scene->DrawWorldShadow(command,state,m_WorldShadowCache.TileViewProjection());
         passes->EndRenderPass(command,state);m_WorldShadowWritten=true;
         if (tile+1==VansWorldShadowCache::TileCount)
             VANS_LOG("[WorldShadow] coherent cache staged tiles="<<VansWorldShadowCache::TileCount<<" serial="<<GetFrameRecordingSerial());

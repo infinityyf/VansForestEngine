@@ -2,6 +2,7 @@
 #define COMMON_BRDF_INCLUDED
 
 #include "../Common/Common.glsl"
+#include "PBRSpecular.glsl"
 
 //brdf data set
 #if !defined(PBRDataSetBind)

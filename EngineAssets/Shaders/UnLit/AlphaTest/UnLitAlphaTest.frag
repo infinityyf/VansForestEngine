@@ -41,8 +41,9 @@ void main()
     vec3 albedo = materialData.albedo.rgb * baseColorSample.rgb;
     vec3 normalSample = texture(
         globalPBRTextures[materialIndex * 5 + 1], frag_uv, MaterialMipBias).rgb;
-    float metallic = materialData.metallic * texture(
-        globalPBRTextures[materialIndex * 5 + 2], frag_uv, MaterialMipBias).r;
+    vec4 metallicTexel = texture(globalPBRTextures[materialIndex * 5 + 2], frag_uv, MaterialMipBias);
+    float metallic = materialData.metallic * metallicTexel.r;
+    float specular = VansResolvePbrSpecular(materialData.albedo.w, metallicTexel.g);
     float roughness = materialData.roughness * texture(
         globalPBRTextures[materialIndex * 5 + 3], frag_uv, MaterialMipBias).r;
     float ao = materialData.ao * texture(
@@ -55,8 +56,13 @@ void main()
 
     outNormal = vec4(normal, -1.0);
     outGBuffer0 = vec4(albedo, roughness);
-    outGBuffer1 = vec4(metallic, ao, float(MATERIAL_ID_PBR),
+    outGBuffer1 = vec4(metallic, ao, VansEncodePbrSpecularId(specular),
         -decalReceiverGroup);
+    if (VansHasSubsurfaceTexture(materialData.albedo.w))
+    {
+        outNormal.w = 1.0;
+        outGBuffer1 = vec4(frag_uv, VansEncodeStaticLeafId(materialIndex), float(materialIndex % 2048));
+    }
 
     float linearDepth = (ViewMatrix * vec4(position_world, 1.0)).z;
     outGBuffer2 = vec4(position_world, -linearDepth);

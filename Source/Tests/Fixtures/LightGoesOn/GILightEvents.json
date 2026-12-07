@@ -1,0 +1,73 @@
+{
+  "mode": "preview",
+  "giMode": "fixedWorldDDGI",
+  "endAfterAcceptedFrames": 2600,
+  "captureGeometryParticipation": true,
+  "events": [
+    {
+      "afterAcceptedFrames": 900,
+      "entityGuid": "52d2880a-4642-5c25-9017-57652c83c567",
+      "kind": "spot",
+      "intensity": 0.0
+    },
+    {
+      "afterAcceptedFrames": 901,
+      "entityGuid": "4434d790-c114-5d2e-ad15-5975db3013b5",
+      "kind": "spot",
+      "intensity": 0.0
+    },
+    {
+      "afterAcceptedFrames": 902,
+      "entityGuid": "a1a8a8f2-c775-5d7e-b5ee-006dfdc969ba",
+      "kind": "spot",
+      "intensity": 0.0
+    },
+    {
+      "afterAcceptedFrames": 903,
+      "entityGuid": "e536e0ee-50f2-5278-8ee2-f00159e5a52d",
+      "kind": "point",
+      "intensity": 0.0
+    },
+    {
+      "afterAcceptedFrames": 1800,
+      "entityGuid": "52d2880a-4642-5c25-9017-57652c83c567",
+      "kind": "spot",
+      "restore": true
+    },
+    {
+      "afterAcceptedFrames": 1801,
+      "entityGuid": "4434d790-c114-5d2e-ad15-5975db3013b5",
+      "kind": "spot",
+      "restore": true
+    },
+    {
+      "afterAcceptedFrames": 1802,
+      "entityGuid": "a1a8a8f2-c775-5d7e-b5ee-006dfdc969ba",
+      "kind": "spot",
+      "restore": true
+    },
+    {
+      "afterAcceptedFrames": 1803,
+      "entityGuid": "e536e0ee-50f2-5278-8ee2-f00159e5a52d",
+      "kind": "point",
+      "restore": true
+    }
+  ],
+  "captures": [
+    {
+      "afterAcceptedFrames": 899,
+      "display": true,
+      "giViews": true
+    },
+    {
+      "afterAcceptedFrames": 1699,
+      "display": true,
+      "giViews": true
+    },
+    {
+      "afterAcceptedFrames": 2590,
+      "display": true,
+      "giViews": true
+    }
+  ]
+}

@@ -98,19 +98,24 @@ VansSceneLodGroupBuildResult VansSceneLodGroupComponentBuilder::Build(
 
 	component->m_LevelErrors.push_back(0.0f);
 	component->m_LevelScreenHeights.push_back(0.0f);
+	std::vector<std::vector<VansMesh*>> drawLods(component->m_RenderNodes.size());
+	for (size_t i=0;i<component->m_RenderNodes.size();++i)
+		if (const auto* node=component->m_RenderNodes[i]) drawLods[i]=node->m_DrawLodMeshes;
 
 	for (std::size_t levelIndex = 0; levelIndex < config.levels.size(); ++levelIndex)
 	{
 		const auto& meshes=dependencies.levelMeshes[levelIndex];
 		for (size_t i=0;i<component->m_RenderNodes.size();++i)
-			if (auto* node=component->m_RenderNodes[i])
-				node->m_DrawLodMeshes.push_back(i<meshes.size()?meshes[i]:nullptr);
+			if (component->m_RenderNodes[i])
+				drawLods[i].push_back(i<meshes.size()?meshes[i]:nullptr);
 		const Vans::VansSceneLodGroupLevelConfig& level = config.levels[levelIndex];
 		const float levelError = level.errors.empty()
 			? 0.0f : *std::max_element(level.errors.begin(), level.errors.end());
 		component->m_LevelErrors.push_back(levelError);
 		component->m_LevelScreenHeights.push_back(level.screenHeight);
 	}
+	for (size_t i=0;i<component->m_RenderNodes.size();++i)
+		if (auto* node=component->m_RenderNodes[i]) node->SetDrawLodMeshes(std::move(drawLods[i]));
 
 	result.component = component.release();
 	object.AddComponent(result.component);

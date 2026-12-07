@@ -8,6 +8,7 @@
 #include "../VansRenderSceneSnapshot.h"
 #include "../VansShaderManager.h"
 #include "../TerrainCore/VansTerrainRvtFeedback.h"
+#include "../VulkanCore/VansRenderPass.h"
 #include "../VulkanCore/VansVKCommandBuffer.h"
 #include "../VulkanCore/VansVKDescriptorManager.h"
 #include "../VulkanCore/VansVKDevice.h"
@@ -20,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace VansGraphics
@@ -117,9 +119,18 @@ namespace VansGraphics
         return std::isfinite(value) ? static_cast<int>(std::round(std::clamp(value,-32768.0f,32767.0f))) : 0;
     }
 
-    VansTerrainRvtDecals::VansTerrainRvtDecals(VansVKDevice& device)
-        : m_Device(device), m_Frames(device.GetConfiguredFramesInFlight())
+    VansProjectedSplineDecalPrograms VansProjectedSplineDecalPrograms::ResolveBuiltIns()
     {
+        const auto& shaders = VansShaderManager::Get();
+        return {shaders.FindGraphicsShader("RoadDecal"), shaders.FindGraphicsShader("SplineDecal")};
+    }
+
+    VansTerrainRvtDecals::VansTerrainRvtDecals(VansVKDevice& device)
+        : m_Device(device), m_ProjectedPrograms(VansProjectedSplineDecalPrograms::ResolveBuiltIns()),
+          m_Resolve(VansShaderManager::Get().FindGraphicsShader("TerrainRvtDecalResolve")),
+          m_FrameSlots(device.GetConfiguredFramesInFlight())
+    {
+        m_BakeSets.reserve(m_Frames.size());
     }
 
     VansTerrainRvtDecals::~VansTerrainRvtDecals()
@@ -128,13 +139,46 @@ namespace VansGraphics
         descriptors->DestroyDescriptorSet(m_BakeSets);
         if (m_BakeLayout != VK_NULL_HANDLE)
             descriptors->ReleaseDescriptorSetLayout(m_BakeLayout);
-        VkDevice device = m_Device.GetLogicDevice();
         for (auto& frame : m_Frames)
+            DestroyFrameResources(frame);
+        m_Atlas.DestroyVulkanImage(m_Device.GetLogicDevice());
+    }
+
+    void VansTerrainRvtDecals::DestroyFrameResources(Frame& frame)
+    {
+        auto& device = m_Device.GetLogicDevice();
+        frame.route.DestroyVulkanBuffer(device);
+        frame.work.DestroyVulkanBuffer(device);
+        frame = {};
+    }
+
+    bool VansTerrainRvtDecals::GrowFrameSlotsAtIdle(uint32_t frameSlots)
+    {
+        if (frameSlots <= m_FrameSlots)
+            return true;
+        if (m_Bake)
         {
-            frame.route.DestroyVulkanBuffer(device);
-            frame.work.DestroyVulkanBuffer(device);
+            if (!AllocateBakeSets(frameSlots))
+                return false;
+            WriteBakeAtlasDescriptors(m_FrameSlots);
         }
-        m_Atlas.DestroyVulkanImage(device);
+        m_FrameSlots = frameSlots;
+        return true;
+    }
+
+    void VansTerrainRvtDecals::ShrinkFrameSlotsAtIdle(uint32_t frameSlots)
+    {
+        if (frameSlots >= m_FrameSlots)
+            return;
+        if (frameSlots < m_BakeSets.size())
+        {
+            std::vector<VkDescriptorSet> retired(m_BakeSets.begin() + frameSlots, m_BakeSets.end());
+            VansVKDescriptorManager::GetInstance()->DestroyDescriptorSet(retired);
+            m_BakeSets.resize(frameSlots);
+        }
+        for (uint32_t slot = frameSlots; slot < m_FrameSlots; ++slot)
+            DestroyFrameResources(m_Frames[slot]);
+        m_FrameSlots = frameSlots;
     }
 
     bool VansTerrainRvtDecals::EnsureBuffer(VansVKBuffer& buffer, VkDeviceSize bytes)
@@ -194,20 +238,36 @@ namespace VansGraphics
             {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}
         };
         if (!descriptors->CreateDesciptorSetLayout(bindings,m_BakeLayout) ||
-            !descriptors->AllocateDescriptorSet(std::vector<VkDescriptorSetLayout>(m_Frames.size(),m_BakeLayout),
-                m_BakeSets,VansDescriptorLifetimeRole::ScenePersistent))
+            !AllocateBakeSets(m_FrameSlots))
             return false;
         auto* shader = VansShaderManager::Get().FindComputeShader("TerrainRvtDecalBake");
         if (!shader || !shader->GetComputePipeline(device,{globalLayout,terrainLayout,m_BakeLayout}))
             return false;
-        descriptors->BeginDescriptorUpdate();
-        for (auto set : m_BakeSets)
-            descriptors->WriteImageDescriptor(set,0,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                {{VK_NULL_HANDLE,m_Atlas.GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
-        descriptors->CommitDescriptorUpdates();
+        WriteBakeAtlasDescriptors(0u);
         m_Bake = shader;
         m_AllocationFailed = false;
         return true;
+    }
+
+    bool VansTerrainRvtDecals::AllocateBakeSets(uint32_t frameSlots)
+    {
+        std::vector<VkDescriptorSet> sets;
+        auto* descriptors = VansVKDescriptorManager::GetInstance();
+        if (!descriptors->AllocateDescriptorSet(std::vector<VkDescriptorSetLayout>(frameSlots - m_BakeSets.size(), m_BakeLayout),
+            sets, VansDescriptorLifetimeRole::ScenePersistent))
+            return false;
+        m_BakeSets.insert(m_BakeSets.end(), sets.begin(), sets.end());
+        return true;
+    }
+
+    void VansTerrainRvtDecals::WriteBakeAtlasDescriptors(uint32_t firstSlot)
+    {
+        auto* descriptors = VansVKDescriptorManager::GetInstance();
+        descriptors->BeginDescriptorUpdate();
+        for (std::size_t slot = firstSlot; slot < m_BakeSets.size(); ++slot)
+            descriptors->WriteImageDescriptor(m_BakeSets[slot], 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                {{VK_NULL_HANDLE, m_Atlas.GetImageView(), VK_IMAGE_LAYOUT_GENERAL}});
+        descriptors->CommitDescriptorUpdates();
     }
 
     const VansTerrainRvtDecals::Geometry& VansTerrainRvtDecals::GetGeometry(
@@ -568,7 +628,7 @@ namespace VansGraphics
         const glm::mat4& viewProjection,bool invalidateHeights,
         const std::vector<VansTerrainRvtRequest>& feedback)
     {
-        if (slot >= m_Frames.size())
+        if (slot >= m_FrameSlots)
             return RecordResult::Unavailable;
         auto& frame = m_Frames[slot];
         m_RecordedPages.clear();
@@ -704,7 +764,7 @@ namespace VansGraphics
             uint32_t physical = PCG_RVT_DECAL_CAPACITY;
             for (uint32_t i = 0; i < m_Pages.size(); ++i)
             {
-                const bool pinned = std::any_of(m_Frames.begin(), m_Frames.end(),
+                const bool pinned = std::any_of(m_Frames.begin(), m_Frames.begin() + m_FrameSlots,
                     [&](const auto& usedFrame) { return usedFrame.used[i]; });
                 const bool recording = std::find(m_RecordedPages.begin(), m_RecordedPages.end(), i) != m_RecordedPages.end();
                 if (pinned || recording)
@@ -840,7 +900,47 @@ namespace VansGraphics
 
     bool VansTerrainRvtDecals::HasRoutes(uint32_t slot) const
     {
-        return slot < m_Frames.size() && !m_Frames[slot].pages.empty();
+        return slot < m_FrameSlots && !m_Frames[slot].pages.empty();
+    }
+
+    VansVKGraphicsPipeline* VansTerrainRvtDecals::EnsureResolvePipeline(VansVKCommandBuffer& command,
+        GlobalStateData& state, VkDescriptorSetLayout globalLayout, VkDescriptorSetLayout decalLayout) const
+    {
+        if (!m_Resolve)
+            return nullptr;
+        state.vertexInputAttributeDescriptions = nullptr;
+        state.vertexInputBindingDescriptions = nullptr;
+        return command.EnsureGraphicsShader(*m_Resolve, state, {globalLayout, decalLayout});
+    }
+
+    bool VansTerrainRvtDecals::PrepareResolve(VansVKCommandBuffer& command, GlobalStateData state,
+        const VansRenderPassRuntimeInfo& pass, VkDescriptorSetLayout globalLayout, VkDescriptorSetLayout decalLayout) const
+    {
+        state.currentRenderPass = pass.renderPass;
+        state.currentSubpass = pass.subpass;
+        state.viewport = pass.viewport;
+        state.scissor = pass.scissor;
+        return EnsureResolvePipeline(command, state, globalLayout, decalLayout) != nullptr;
+    }
+
+    void VansTerrainRvtDecals::DrawResolve(VansVKCommandBuffer& command, uint32_t slot, GlobalStateData state,
+        VkDescriptorSetLayout globalLayout, VkDescriptorSetLayout decalLayout,
+        VkDescriptorSet globalSet, VkDescriptorSet decalSet) const
+    {
+        VANS_GPU_SCOPE(command.GetVKCommandBuffer(),"Terrain RVT PCG Resolve");
+        auto* pipeline = EnsureResolvePipeline(command, state, globalLayout, decalLayout);
+        if (!pipeline)
+            throw std::runtime_error("Terrain RVT decal resolve pipeline is unavailable.");
+        command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_Resolve, 0, {globalSet, decalSet}, {});
+        command.BindGraphicsPipeline(*pipeline);
+        const auto resolve = ResolveScissor(slot, state.viewport, state.scissor);
+        const bool narrower = resolve.offset.x != state.scissor.offset.x || resolve.offset.y != state.scissor.offset.y ||
+            resolve.extent.width != state.scissor.extent.width || resolve.extent.height != state.scissor.extent.height;
+        if (narrower)
+            command.SetScissor(0, {resolve});
+        command.Draw(3, 1, 0, 0);
+        if (narrower)
+            command.SetScissor(0, {state.scissor});
     }
 
     VkRect2D VansTerrainRvtDecals::ResolveScissor(uint32_t slot, const VkViewport& viewport,
@@ -869,9 +969,12 @@ namespace VansGraphics
     void VansTerrainRvtDecals::AppendDiagnostics(TerrainRvtDiagnostics& diagnostics,uint32_t slot) const
     {
         diagnostics.allocatedBytes += m_Atlas.GetAllocationSize();
-        for (const auto& frame : m_Frames)
+        for (uint32_t frameSlot = 0; frameSlot < m_FrameSlots; ++frameSlot)
+        {
+            const auto& frame = m_Frames[frameSlot];
             diagnostics.allocatedBytes += frame.route.GetAllocationSize() + frame.work.GetAllocationSize();
-        if (slot >= m_Frames.size())
+        }
+        if (slot >= m_FrameSlots)
             return;
         const auto& frame = m_Frames[slot];
         if (!frame.baseAxis)

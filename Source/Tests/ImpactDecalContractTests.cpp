@@ -27,7 +27,7 @@ bool TestImpactDecalRuntimeContract()
     VansRuntimeWorld world;
     VansPBRMaterial material; material.m_MaterialType = VAN_PBR;
     VansCommonRenderNode target(device, OPAQUE_NODE), neighbor(device, OPAQUE_NODE);
-    target.m_Material = neighbor.m_Material = &material;
+    target.SetMaterial(&material);neighbor.SetMaterial(&material);
     target.SetTransformData({3,2,1},{15,40,25},{2,3,0.5f});
     const auto targetEntity = world.CreateEntity({"decal-target", "Decal Target"});
     const auto neighborEntity = world.CreateEntity({"decal-neighbor", "Neighbor"});

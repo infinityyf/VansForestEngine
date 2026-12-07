@@ -106,7 +106,7 @@ GIReceiverVisibilityRecord GI_PrepareReceiverVisibility(uvec2 coord,uint index)
     record.anchor=vec4(footprint,materialData.w==-1024.0?1.0:0.0,0.0,0.0);
     GI_SetReceiverBias(pixel,position,N,material,footprint);
     uint count=0u;
-    bool twoSided=(int(material)==MATERIAL_ID_GRASS || int(material)==MATERIAL_ID_TREE) && shading.w>0.001;
+    bool twoSided=(int(material)==MATERIAL_ID_GRASS || VansIsThinFoliageMaterial(material)) && shading.w>0.001;
     float remaining=1.0;
     // 与光照查询使用相同顺序和发布覆盖率；普通表面在交界处使用现有16槽容纳两层。
     // 两层共享射线预算和固定记录容量，双面候选仍优先保留完整的前后半球。

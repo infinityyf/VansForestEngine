@@ -25,9 +25,14 @@ namespace VansGraphics
 			return false;
 		const std::uint32_t gbufferTargetSlot = GetCurrentGBufferTargetSlot();
         const bool temporal=UsesTemporalSurfaceOutputs();
-        if(temporal && !m_TemporalSurfaceOutputsRecorded)
+        if(temporal && !m_TemporalSurface.Published())
             throw std::runtime_error("Temporal surface inputs were not published by this frame");
-        ResolveOpaqueTemporalHints(*renderPassManager,commandBuffer);
+        const auto frameSlot = GetFrameResourceSlot();
+        m_OpaqueTemporalHints.Resolve(commandBuffer,
+            {renderPassManager->GetOpaqueTemporalHints(gbufferTargetSlot),
+                renderPassManager->GetOpaqueTemporalReactive(gbufferTargetSlot),
+                temporal ? &m_TemporalSurface.Images(frameSlot).reactive : nullptr},
+            {m_RenderWidth, m_RenderHeight}, frameSlot, GetFrameRecordingSerial());
 
 
 		// These are the final layouts declared by the scene-color, GBuffer and
@@ -82,32 +87,24 @@ namespace VansGraphics
 
         if(temporal)
         {
-            const auto slot=GetFrameResourceSlot();
-            for(auto* image:{&renderPassManager->GetTemporalSurfaceDepth(slot),&renderPassManager->GetTemporalSurfaceMotion(slot),
-                &renderPassManager->GetTemporalSurfaceCoverage(slot),&renderPassManager->GetTemporalSurfaceReactive(slot)})
+            for (auto* image : m_TemporalSurface.Images(frameSlot).All())
                 if(!synchronizeReadOnlyInput(*image,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) return false;
         }
 
-		if (m_Scene != nullptr && m_Scene->GetMaterialManager() != nullptr)
+		if (auto* exposureImage = m_Exposure.Images().multiplier)
 		{
-			VansTexture* exposure = m_Scene->GetMaterialManager()->GetRuntimeRenderTexture(
-				VansMaterialManager::RT_UPSCALER_EXPOSURE);
-			if (exposure != nullptr)
-			{
-				VansVKImage& exposureImage = exposure->GetImage();
-				if (exposureImage.GetImage() == VK_NULL_HANDLE)
-					return false;
-				VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
-					commandBuffer,
-					exposureImage,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-					VK_ACCESS_SHADER_WRITE_BIT,
-					VK_ACCESS_SHADER_READ_BIT,
-					VK_IMAGE_LAYOUT_GENERAL,
-					VK_IMAGE_LAYOUT_GENERAL);
-			}
+			if (exposureImage->GetImage() == VK_NULL_HANDLE)
+				return false;
+			VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
+				commandBuffer,
+				*exposureImage,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_ACCESS_SHADER_WRITE_BIT,
+				VK_ACCESS_SHADER_READ_BIT,
+				VK_IMAGE_LAYOUT_GENERAL,
+				VK_IMAGE_LAYOUT_GENERAL);
 		}
 		return true;
 	}
@@ -121,9 +118,9 @@ namespace VansGraphics
 		const std::uint32_t gbufferTargetSlot = GetCurrentGBufferTargetSlot();
 		VansVKImage& color = renderPassManager->GetColor();
         const bool temporal=UsesTemporalSurfaceOutputs();
-        const auto slot=GetFrameResourceSlot();
-        VansVKImage& depth=temporal ? renderPassManager->GetTemporalSurfaceDepth(slot) : renderPassManager->GetDepth(gbufferTargetSlot);
-        VansVKImage& motion=temporal ? renderPassManager->GetTemporalSurfaceMotion(slot) : renderPassManager->GetMotionVector(gbufferTargetSlot);
+        auto* surface = temporal ? &m_TemporalSurface.Images(GetFrameResourceSlot()) : nullptr;
+        VansVKImage& depth = surface ? surface->depth : renderPassManager->GetDepth(gbufferTargetSlot);
+        VansVKImage& motion = surface ? surface->motion : renderPassManager->GetMotionVector(gbufferTargetSlot);
 		const VkExtent2D outputExtent = CalculateUpscalerOutputExtent();
 		const VansTemporalCameraSnapshot cameraSnapshot =
 			CaptureTemporalCameraSnapshot();
@@ -135,11 +132,9 @@ namespace VansGraphics
 			depth.GetImageCreateInfo(), depth.GetImageLayout() };
 		output.motionVectors = { motion.GetImage(), motion.GetImageView(),
 			motion.GetImageCreateInfo(), motion.GetImageLayout() };
-        if(m_OpaqueTemporalResolvedFrame==GetFrameRecordingSerial())
-        {
-            auto& reactive=renderPassManager->GetOpaqueTemporalReactive(gbufferTargetSlot);
-            output.biasCurrentColorHint={reactive.GetImage(),reactive.GetImageView(),reactive.GetImageCreateInfo(),reactive.GetImageLayout()};
-        }
+		auto& reactive = renderPassManager->GetOpaqueTemporalReactive(gbufferTargetSlot);
+		output.biasCurrentColorHint = { reactive.GetImage(), reactive.GetImageView(),
+			reactive.GetImageCreateInfo(), reactive.GetImageLayout() };
 
 		output.output = { m_UpscalerOutputImage.GetImage(),
 			m_UpscalerOutputImage.GetImageView(),
@@ -163,16 +158,10 @@ namespace VansGraphics
 		output.cameraFar = cameraSnapshot.farClip;
 		output.cameraFovRadians = cameraSnapshot.fovRadians;
 
-		if (m_Scene->GetMaterialManager() != nullptr)
+		if (auto* image = m_Exposure.Images().multiplier)
 		{
-			VansTexture* exposure = m_Scene->GetMaterialManager()->GetRuntimeRenderTexture(
-				VansMaterialManager::RT_UPSCALER_EXPOSURE);
-			if (exposure != nullptr)
-			{
-				VansVKImage& image = exposure->GetImage();
-				output.exposure = { image.GetImage(), image.GetImageView(),
-					image.GetImageCreateInfo(), image.GetImageLayout() };
-			}
+			output.exposure = { image->GetImage(), image->GetImageView(),
+				image->GetImageCreateInfo(), image->GetImageLayout() };
 		}
 
 		auto& history = m_UpscalerManager.GetHistory();
@@ -196,10 +185,9 @@ namespace VansGraphics
 		}
 
 		const std::uint32_t gbufferTargetSlot = GetCurrentGBufferTargetSlot();
-        const bool temporal=UsesTemporalSurfaceOutputs();
-        const auto slot=GetFrameResourceSlot();
-        auto& depth=temporal ? renderPassManager->GetTemporalSurfaceDepth(slot) : renderPassManager->GetDepth(gbufferTargetSlot);
-        auto& motionVector=temporal ? renderPassManager->GetTemporalSurfaceMotion(slot) : renderPassManager->GetMotionVector(gbufferTargetSlot);
+        auto* surface = m_TemporalSurface.Published() ? &m_TemporalSurface.Images(GetFrameResourceSlot()) : nullptr;
+        auto& depth = surface ? surface->depth : renderPassManager->GetDepth(gbufferTargetSlot);
+        auto& motionVector = surface ? surface->motion : renderPassManager->GetMotionVector(gbufferTargetSlot);
 		auto& sceneColorHDR = renderPassManager->GetColor();
 		const VkExtent2D displayExtent = m_FSRController.GetDisplayExtent();
 		const VansTemporalCameraSnapshot cameraSnapshot =
@@ -232,16 +220,10 @@ namespace VansGraphics
 		output.frameTimeDeltaMs = static_cast<float>(
 			std::clamp(m_CurrentRenderTiming.renderDeltaSeconds * 1000.0, 0.01, 1000.0));
 		output.preExposure = 1.0f;
-		if (m_Scene != nullptr && m_Scene->GetMaterialManager() != nullptr)
+		if (auto* image = m_Exposure.Images().multiplier)
 		{
-			VansMaterialManager* materialManager = m_Scene->GetMaterialManager();
-			VansTexture* exposure = materialManager->GetRuntimeRenderTexture(
-				VansMaterialManager::RT_UPSCALER_EXPOSURE);
-			if (exposure != nullptr)
-			{
-				output.exposure = exposure->GetImage().GetImage();
-				output.exposureCreateInfo = exposure->GetImage().GetImageCreateInfo();
-			}
+			output.exposure = image->GetImage();
+			output.exposureCreateInfo = image->GetImageCreateInfo();
 		}
 
 		auto& history = m_UpscalerManager.GetHistory();
@@ -345,7 +327,9 @@ namespace VansGraphics
 		if (renderPassManager == nullptr)
 			return;
 
-		VansVKImage& opaqueOnly = renderPassManager->GetRawSurfaceRadianceSnapshot(GetFrameResourceSlot());
+        const auto slot = GetFrameResourceSlot();
+        auto& opaqueReactive = renderPassManager->GetOpaqueTemporalReactive(GetCurrentGBufferTargetSlot());
+		VansVKImage& opaqueOnly = renderPassManager->GetRawSurfaceRadianceSnapshot(slot);
 		VansVKImage& sceneColor = renderPassManager->GetColor();
 		VansVKImage& reactive = m_FSRController.GetReactiveMaskImage();
 		VansVKImage& transparency = m_FSRController.GetTransparencyAndCompositionImage();
@@ -372,10 +356,11 @@ namespace VansGraphics
 		CurrentFrameContext().fsrReactiveMaskWritten = reactiveGenerated;
 
 		const VkImageLayout transparencyLayout = transparency.GetImageLayout();
-        if(reactiveGenerated && UsesTemporalSurfaceOutputs())
+        if (reactiveGenerated && m_TemporalSurface.Published())
         {
-            MergeTemporalUpscalerMasks(commandBuffer);
-            CurrentFrameContext().fsrTransparencyMaskWritten=true;
+            m_FSRCompositionMasks.RecordTransparent(commandBuffer, slot, {m_RenderWidth, m_RenderHeight},
+                {reactive, transparency, m_TemporalSurface.Images(slot).coverage, opaqueReactive});
+            CurrentFrameContext().fsrCompositionWrite = VansFSRCompositionWrite::Compute;
             input.reactive=reactive.GetImage();input.reactiveCreateInfo=reactive.GetImageCreateInfo();
             input.transparencyAndComposition=transparency.GetImage();
             input.transparencyAndCompositionCreateInfo=transparency.GetImageCreateInfo();
@@ -419,7 +404,7 @@ namespace VansGraphics
 				transparency,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				{ maskCopy });
-			CurrentFrameContext().fsrTransparencyMaskWritten = true;
+			CurrentFrameContext().fsrCompositionWrite = VansFSRCompositionWrite::Transfer;
 
 			VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
 				commandBuffer,
@@ -440,7 +425,8 @@ namespace VansGraphics
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 				VK_IMAGE_LAYOUT_GENERAL);
 
-            MergeOpaqueFSRReactiveMask(commandBuffer);
+            m_FSRCompositionMasks.RecordOpaqueReactive(commandBuffer, slot,
+                {m_RenderWidth, m_RenderHeight}, reactive, opaqueReactive);
 			input.reactive = reactive.GetImage();
 			input.reactiveCreateInfo = reactive.GetImageCreateInfo();
 			input.transparencyAndComposition = transparency.GetImage();
@@ -462,7 +448,7 @@ namespace VansGraphics
 			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 		VkClearColorValue zeroMask{};
 		commandBuffer.ClearColorImage(transparency, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, zeroMask);
-		CurrentFrameContext().fsrTransparencyMaskWritten = true;
+		CurrentFrameContext().fsrCompositionWrite = VansFSRCompositionWrite::Transfer;
 		VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
 			commandBuffer,
 			transparency,
@@ -474,14 +460,13 @@ namespace VansGraphics
 			VK_IMAGE_LAYOUT_GENERAL);
 		input.transparencyAndComposition = transparency.GetImage();
 		input.transparencyAndCompositionCreateInfo = transparency.GetImageCreateInfo();
-        auto& opaqueReactive=renderPassManager->GetOpaqueTemporalReactive(GetCurrentGBufferTargetSlot());
         input.reactive=opaqueReactive.GetImage();input.reactiveCreateInfo=opaqueReactive.GetImageCreateInfo();
 	}
 
 	void VansVKDevice::RestoreFSRDepthLayout(VansVKCommandBuffer& commandBuffer)
 	{
         // The public R32 color image has no depth/stencil aspect to restore.
-        if(UsesTemporalSurfaceOutputs()) return;
+        if (m_TemporalSurface.Published()) return;
 		auto* passes = VansRenderPassManager::GetInstance();
 		if (passes == nullptr)
 			return;
@@ -595,6 +580,10 @@ namespace VansGraphics
 		if (renderPassManager == nullptr || m_Scene == nullptr)
 			return;
 
+		const auto& postProcess = m_CurrentRenderSceneSnapshot.postProcess;
+		if (postProcess.prepared)
+			m_PostProcessParams[GetFrameResourceSlot()].SetBufferData(&postProcess.params, 0, sizeof(postProcess.params));
+
 		VansVKImage& upscalerOutput = m_UpscalerOutputImage;
 		const VkImageLayout outputLayout = upscalerOutput.GetImageLayout();
 		if (outputLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
@@ -610,7 +599,22 @@ namespace VansGraphics
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 		}
 
-		renderPassManager->BeginRenderPass(
+		        auto* surface=m_TemporalSurface.Published()?&m_TemporalSurface.Images(GetFrameResourceSlot()):nullptr;
+        auto& depth=surface?surface->depth:renderPassManager->GetDepth(GetCurrentGBufferTargetSlot());
+        auto& motion=surface?surface->motion:renderPassManager->GetMotionVector(GetCurrentGBufferTargetSlot());
+        const auto synchronize=[&](VansVKImage& image,VkImageLayout layout)
+        {
+            VansRenderGraphVulkanSyncRecorder::RecordImageTransition(commandBuffer,image,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT,image.GetImageLayout(),layout);
+        };
+        synchronize(depth,surface?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        synchronize(motion,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        renderPassManager->BeginRenderPass(
 			renderPassManager->m_VansDisplayPostProcessPass,
 			commandBuffer,
 			m_globalRenderStateData,
@@ -640,10 +644,10 @@ namespace VansGraphics
 			outputExtent.height,
 			m_UpscalerOutputImage,
 			m_ConfiguredFramesInFlight);
-		if (!m_FSREnabled)
-		{
-			VANS_LOG_ERROR("[FSR] Failed to initialize upscaling context; using native HDR display fallback");
-		}
+        if (m_FSREnabled)
+            m_FSRCompositionMasks.BindPrograms();
+        else
+            VANS_LOG_ERROR("[FSR] Failed to initialize upscaling context; using native HDR display fallback");
 		m_UpscalerManager.GetHistory().RequestReset(VansUpscalerResetReason::ContextRecreated);
 		return m_FSREnabled;
 	}
@@ -746,7 +750,8 @@ namespace VansGraphics
 
 	void VansVKDevice::CleanupUpscalerResources()
 	{
-        CleanupOpaqueTemporalDescriptors();
+        m_OpaqueTemporalHints.ReleaseAtIdle();
+        m_FSRCompositionMasks.ReleaseAtIdle();
 		// This method is intentionally idempotent: AfterRendering owns the normal
 		// render-thread teardown, while VulkanDestroy retains a partial-startup
 		// fallback before the device is destroyed.
@@ -835,13 +840,18 @@ namespace VansGraphics
 		}
 
 		DestroyParallelCommandRecording();
-		DestroyHairLightingDescriptors();
-		DestroyHairCompositeDescriptors();
-		DestroyTransmissionGlassDescriptors();
+		m_Hair.ReleaseTargetsAtIdle();
+		m_TransmissionGlass.ReleaseAtIdle();
+		m_GTAO.ReleaseAtIdle();
+		m_GIReceiverVisibility.Destroy(m_VansVKLogicDevice);
+		m_SSGI.Destroy(m_VansVKLogicDevice);
+		m_SSR.ReleaseAtIdle(m_VansVKLogicDevice);
+		m_ScreenSpaceShadow.ReleaseAtIdle(m_VansVKLogicDevice);
+		m_HZB.ReleaseAtIdle();
+		m_TileLightLists.ReleaseAtIdle(m_VansVKLogicDevice);
+		ReleasePostProcessRenderDataAtIdle();
+        m_TemporalSurface.ReleaseTargetsAtIdle(m_VansVKLogicDevice);
 		renderPassManager->DestroySceneResolutionRenderPasses();
-		m_Scene->GetMaterialManager()->ClearResolutionDependentRenderData(
-			m_VansVKLogicDevice);
-
 		m_RenderWidth = renderExtent.width;
 		m_RenderHeight = renderExtent.height;
 		renderPassManager->SetupVansDeferredRenderPass(
@@ -856,7 +866,7 @@ namespace VansGraphics
 		renderPassManager->SetupVansDecalRenderPass(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer, m_VansVKGraphicsQueue, renderExtent, m_ConfiguredFramesInFlight);
 		renderPassManager->SetupVansWaterGBufferPass(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer,
             m_VansVKGraphicsQueue, renderExtent);
-		PrepareResolutionDependentRenderingData();
+		PrepareResolutionDependentRenderingData(*renderPassManager);
 		if (!m_Scene->ReinitializeEnvironmentRendering(
 			m_AtmosphereQualityConfig,
 			renderExtent.width,
@@ -866,21 +876,17 @@ namespace VansGraphics
 		}
 		if (auto* waterSystem = m_Scene->GetWaterSystem())
 		{
-			auto* materialManager = m_Scene->GetMaterialManager();
-			auto* hzbTexture = materialManager
-				? materialManager->GetRuntimeRenderTexture(VansMaterialManager::RT_HZB_RESULT)
-				: nullptr;
 			waterSystem->ReinitializeResolutionResources(
 				renderExtent.width,
 				renderExtent.height,
 				renderPassManager,
 				m_Scene->GetGlobalDescriptorSetLayout(),
 				m_Scene->GetGlobalDescriptorSet(),
-				hzbTexture ? &hzbTexture->GetImage() : nullptr);
+				GetSceneDepthPyramid());
 		}
-		SetupHairLightingDescriptors(renderPassManager);
-		SetupHairCompositeDescriptors(renderPassManager);
-		SetupTransmissionGlassDescriptors(renderPassManager);
+		ConfigureHairLightingAtIdle(*renderPassManager);
+		m_Hair.PrepareCompositeAtIdle(*renderPassManager);
+		ConfigureTransmissionGlassAtIdle(*renderPassManager);
 		ResetFeatureDescriptorSets();
 		m_Scene->MarkRenderNodeDescriptorSetsDirty();
 		m_UpscalerManager.GetHistory().RequestReset(
@@ -999,7 +1005,11 @@ namespace VansGraphics
 		m_AtmosphereQualityConfig = config.atmosphere;
 		m_NearMediaQualityConfig = config.nearMedia;
 		m_CloudShadowQualityConfig = config.cloudShadow;
-		if (!config.transparency.enabled) DestroyTransparencyResources();
+		if (!config.transparency.enabled)
+		{
+			DestroyTransparencyResources();
+			m_FSRCompositionMasks.ReleaseTransparentDescriptorsAtIdle();
+		}
 		m_TransparencyConfig = config.transparency;
 		return true;
 	}

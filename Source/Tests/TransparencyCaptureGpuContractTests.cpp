@@ -8,6 +8,7 @@
 #include "../EngineCore/RenderCore/VulkanCore/VansVKCommandBuffer.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKMemoryAllocator.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKSceneColorSnapshots.h"
 
 #include <cstring>
 #include <cmath>
@@ -94,17 +95,30 @@ void TestSharedSceneColorSnapshots(VansVKDevice& device)
         vkCmdClearColorImage(native,source.GetImage(),VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&value,1u,&ready.subresourceRange);
         source.SetTrackedImageLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     };
-    const auto consumers=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VansVKSceneColorSnapshots snapshots;
+    snapshots.BeginFrame();
     fill({{3.0f,2.0f,0.5f,1.0f}});
-    device.PublishSceneColorSnapshot(VansVKDevice::SceneColorSnapshotStage::ViewBackground,source,images.values[1],command.value,consumers);
+    snapshots.Record(VansSceneColorSnapshotStage::ViewBackground,source,images.values[1],command.value);
     fill({{7.0f,0.25f,4.0f,1.0f}});
-    device.PublishSceneColorSnapshot(VansVKDevice::SceneColorSnapshotStage::ViewBackground,source,images.values[1],command.value,consumers);
-    device.PublishSceneColorSnapshot(VansVKDevice::SceneColorSnapshotStage::RawSurfaceRadiance,source,images.values[2],command.value,consumers);
-    device.PublishSceneColorSnapshot(VansVKDevice::SceneColorSnapshotStage::BeforeIndependentSurface,source,images.values[3],command.value,consumers);
+    snapshots.Record(VansSceneColorSnapshotStage::ViewBackground,source,images.values[1],command.value);
+    snapshots.Record(VansSceneColorSnapshotStage::RawSurfaceRadiance,source,images.values[2],command.value);
+    snapshots.Record(VansSceneColorSnapshotStage::BeforeIndependentSurface,source,images.values[3],command.value);
     bool rejected=false;
-    try {device.PublishSceneColorSnapshot(VansVKDevice::SceneColorSnapshotStage::ViewBackground,source,images.values[2],command.value,consumers);}
+    try {snapshots.Record(VansSceneColorSnapshotStage::ViewBackground,source,images.values[2],command.value);}
     catch(const std::logic_error&){rejected=true;}
     Check(rejected,"A published color stage accepted a different target");
+    VansFrameSubmitNode access;
+    snapshots.AppendRawSurfaceUse(access);
+    snapshots.AppendViewBackgroundUse(access);
+    Check(access.resources.size() == 2 &&
+        access.resources[0].physical.image == images.values[2].GetImage() &&
+        access.resources[1].physical.image == images.values[1].GetImage(),
+        "The frame graph did not receive the published snapshot identities");
+    snapshots.BeginFrame();
+    access.resources.clear();
+    snapshots.AppendRawSurfaceUse(access);
+    snapshots.AppendViewBackgroundUse(access);
+    Check(access.resources.empty(), "A new frame reused the previous snapshot publication");
     for(unsigned target=1u;target<4u;++target)
     {
         auto& image=images.values[target];VkImageMemoryBarrier copy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -137,7 +151,7 @@ void TestSharedSceneColorSnapshots(VansVKDevice& device)
     }
     const auto* bytes=static_cast<const unsigned char*>(readback.value.GetMappedPtr());
     for(auto i=bytesPerTarget*3u;i<bytesPerTarget*3u+64u;++i)Check(bytes[i]==0xa5,"Snapshot readback overrun");
-    std::cout<<"SCENE_COLOR_SNAPSHOT_NATIVE_PASS stages=3 repeatedConsumers=2 mips=3 changedTargetRejected=1 oddExtent=5x3\n";
+    std::cout<<"SCENE_COLOR_SNAPSHOT_NATIVE_PASS stages=3 repeatedConsumers=2 mips=3 changedTargetRejected=1 oddExtent=5x3 frameGraph=actual reset=pass\n";
 }
 
 struct alignas(16) RasterPush

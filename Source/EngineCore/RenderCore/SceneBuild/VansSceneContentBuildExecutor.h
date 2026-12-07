@@ -49,8 +49,8 @@ namespace VansGraphics
 
 	private:
 		static void ApplyPostProcessSettings(
-			VansMaterialManager& materialManager,
-			const std::optional<Vans::VansScenePostProcessSettingsConfig>& config);
+			VansPostProcessProfile& profile,
+			const std::optional<VansPostProcessProfile>& config);
 		static void ApplyMainCameraHiZCullSettings(
 			VansScene& scene,
 			const std::optional<Vans::VansSceneMainCameraHiZCullSettingsConfig>& config);

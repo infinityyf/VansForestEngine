@@ -1,0 +1,12 @@
+{
+  "readonly": [
+    "inputHIZ"
+  ],
+  "outputs": {
+    "traceRadiance": "f",
+    "traceDistance": "f"
+  },
+  "requireNonzero": [
+    "traceRadiance"
+  ]
+}

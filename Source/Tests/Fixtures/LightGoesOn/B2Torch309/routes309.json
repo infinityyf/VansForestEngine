@@ -1,0 +1,255 @@
+{
+  "date": "2026-12-04",
+  "status": "CPU_PREPARED_NATIVE_NOT_RUN",
+  "routes": [
+    {
+      "player": [
+        3.1,
+        0.055,
+        1.25
+      ],
+      "controlYaw": 5.1569592676468,
+      "controlPitch": 10.06773644180328,
+      "predictedC": [
+        4.2386364658230455,
+        1.9745495664179677,
+        3.519886596289889
+      ],
+      "predictedF": [
+        -0.0885003828572532,
+        -0.17481231934081998,
+        -0.9806163037808431
+      ],
+      "predictedT": [
+        -4.611401819902275,
+        -15.506682367664029,
+        -94.54174378179441
+      ],
+      "lensEstimate": [
+        3.2098436748600285,
+        1.4449999999999998,
+        0.7982983649650532
+      ],
+      "axisToActualTarget": [
+        -0.08050633631504427,
+        -0.17448855718835113,
+        -0.9813625595178658
+      ],
+      "target": [
+        3.0058311716716664,
+        1.0028255208333332,
+        -1.6885895182333333
+      ],
+      "rangeMeters": 2.5341173443789944,
+      "cameraToTargetParallaxDegrees": 8.033869109024822,
+      "id": "outside",
+      "observer": [
+        5.25,
+        1.6,
+        1.7
+      ],
+      "observerTarget": [
+        3.0058311716716664,
+        1.0028255208333332,
+        -1.6885895182333333
+      ],
+      "observerSurface": {
+        "target": [
+          3.0058311716716664,
+          1.0028255208333332,
+          -1.6885895182333333
+        ],
+        "expectedEntityTags": [
+          "Jacket"
+        ],
+        "intendedTarget": [
+          3.02,
+          1.0,
+          -1.69
+        ],
+        "surfaceSelectedFrom": "K19B2_Jacket_Pile",
+        "surfaceOffsetMeters": 0.014516498303361233,
+        "firstOpaque": {
+          "entity": "K19B2_Jacket_Pile",
+          "guid": "d3b8d894-fb0a-5f4f-a804-a896e801867c",
+          "distanceMeters": 4.107973954602116,
+          "fraction": 0.9990009990009987,
+          "point": [
+            3.005831171671667,
+            1.0028255208333334,
+            -1.6885895182333324
+          ],
+          "material": "pbr"
+        },
+        "visibleTargetGroup": true,
+        "firstOpaqueFloat32": {
+          "entity": "K19B2_Jacket_Pile",
+          "guid": "d3b8d894-fb0a-5f4f-a804-a896e801867c",
+          "distanceMeters": 4.107973954602116,
+          "fraction": 0.9990009990009987,
+          "point": [
+            3.005831171671667,
+            1.0028255208333334,
+            -1.6885895182333324
+          ],
+          "material": "pbr"
+        },
+        "nearbyBlockedAttempts": []
+      },
+      "lensEstimateFirstOpaque": {
+        "entity": "K19B2_Jacket_Pile",
+        "guid": "d3b8d894-fb0a-5f4f-a804-a896e801867c",
+        "distanceMeters": 2.5341173443789895,
+        "fraction": 0.9990009990009971,
+        "point": [
+          3.005831171671667,
+          1.0028255208333339,
+          -1.6885895182333286
+        ],
+        "material": "pbr"
+      },
+      "lensEstimateGlassCrossings": [
+        {
+          "entity": "Mat_Dusty_Glass",
+          "guid": "8ed1545a-24b4-500e-a3b6-1dd32de52be1",
+          "distanceMeters": 0.9102633438592993,
+          "fraction": 0.3592033123005859,
+          "point": [
+            3.136561707964035,
+            1.2861694624685467,
+            -0.09499999999999986
+          ],
+          "material": "pbr_transmission"
+        }
+      ],
+      "observerNearOpaque": {
+        "distanceMeters": 1.6,
+        "entity": "Mat_Wet_Sidewalk"
+      },
+      "observerRotation": [
+        -8.358681761665876,
+        -123.51540380412918,
+        0
+      ],
+      "observerPose": "5.25 1.6 1.7 -8.35868176167 -123.515403804 0"
+    },
+    {
+      "player": [
+        4.8,
+        0.04,
+        -4.0
+      ],
+      "controlYaw": -178.93973664803713,
+      "controlPitch": 26.778968979534092,
+      "predictedC": [
+        3.830512438042238,
+        2.6213197054702055,
+        -6.125027426122078
+      ],
+      "predictedF": [
+        0.016519496328289075,
+        -0.4505498772792522,
+        0.8925984059613318
+      ],
+      "predictedT": [
+        5.482462070871145,
+        -42.43366802245502,
+        83.1348131700111
+      ],
+      "lensEstimate": [
+        4.658167455468787,
+        1.43,
+        -3.557299729713431
+      ],
+      "axisToActualTarget": [
+        0.0084838177396486,
+        -0.4514543197801843,
+        0.8922538999569415
+      ],
+      "target": [
+        4.678999900817871,
+        0.32143098861312414,
+        -1.36632496118544
+      ],
+      "rangeMeters": 2.455550789560823,
+      "cameraToTargetParallaxDegrees": 8.232672723021851,
+      "id": "receipt",
+      "observer": [
+        4.7,
+        0.58,
+        -2
+      ],
+      "observerTarget": [
+        4.678999900817871,
+        0.32143098861312414,
+        -1.36632496118544
+      ],
+      "observerSurface": {
+        "target": [
+          4.678999900817871,
+          0.32143098861312414,
+          -1.36632496118544
+        ],
+        "expectedEntityTags": [
+          "Evidence_Receipt"
+        ],
+        "intendedTarget": [
+          4.679,
+          0.3,
+          -1.366
+        ],
+        "surfaceSelectedFrom": "K19B2_Evidence_Receipt",
+        "surfaceOffsetMeters": 0.021433452188523817,
+        "firstOpaque": {
+          "entity": "K19B2_Evidence_Receipt",
+          "guid": "601a6da1-28e3-5508-8f9a-a46b8a100dfa",
+          "distanceMeters": 0.684721105729829,
+          "fraction": 0.999000999000999,
+          "point": [
+            4.678999900817871,
+            0.32143098861312414,
+            -1.36632496118544
+          ],
+          "material": "pbr"
+        },
+        "visibleTargetGroup": true,
+        "firstOpaqueFloat32": {
+          "entity": "K19B2_Evidence_Receipt",
+          "guid": "601a6da1-28e3-5508-8f9a-a46b8a100dfa",
+          "distanceMeters": 0.684721105729829,
+          "fraction": 0.999000999000999,
+          "point": [
+            4.678999900817871,
+            0.32143098861312414,
+            -1.36632496118544
+          ],
+          "material": "pbr"
+        },
+        "nearbyBlockedAttempts": []
+      },
+      "lensEstimateFirstOpaque": {
+        "entity": "K19B2_Evidence_Receipt",
+        "guid": "601a6da1-28e3-5508-8f9a-a46b8a100dfa",
+        "distanceMeters": 2.455550789560823,
+        "fraction": 0.999000999000999,
+        "point": [
+          4.678999900817871,
+          0.3214309886131239,
+          -1.3663249611854398
+        ],
+        "material": "pbr"
+      },
+      "lensEstimateGlassCrossings": [],
+      "observerNearOpaque": {
+        "distanceMeters": 0.47196606536689706,
+        "entity": "K19B2_Bench_Oak"
+      },
+      "observerRotation": [
+        -22.186755857776717,
+        91.89809726239442,
+        0
+      ],
+      "observerPose": "4.7 0.58 -2 -22.1867558578 91.8980972624 0"
+    }
+  ]
+}

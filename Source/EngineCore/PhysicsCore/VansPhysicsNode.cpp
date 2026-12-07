@@ -152,9 +152,12 @@ namespace VansEngine
         std::shared_ptr<const Vans::VansTriangleMeshData> collisionMesh,
         PxTriangleMesh* cookedPrototype)
     {
+        const auto previousBodyType = m_Properties.bodyType;
         ShutdownLocked();
         m_Properties = properties;
         m_TransformID = transformID;
+        if (previousBodyType != m_Properties.bodyType && m_BodyTypeChangeObserver)
+            m_BodyTypeChangeObserver();
         m_UncookedGeometry = std::move(collisionMesh);
         if (cookedPrototype)
         {

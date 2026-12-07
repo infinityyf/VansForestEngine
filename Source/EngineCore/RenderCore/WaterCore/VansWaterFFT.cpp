@@ -1,6 +1,5 @@
 #include "VansWaterFFT.h"
 #include "../../Util/VansLog.h"
-#include "../VulkanCore/VansVKDevice.h"
 #include "../VulkanCore/VansVKCommandBuffer.h"
 #include "../VulkanCore/VansShader.h"
 #include "../VulkanCore/VansVKDescriptorManager.h"
@@ -39,12 +38,11 @@ namespace
 
 }
 
-bool VansWaterFFT::Initialize(VansVKDevice* device, const std::string& shaderRoot,
+bool VansWaterFFT::Initialize(VkDevice logicDev,
                               VansVKImage* displacementImage,
                               VansVKImage* derivativeImage,
                               OutputMode outputMode)
 {
-    m_Device = device;
     m_DisplacementImage = displacementImage;
     m_DerivativeImage = derivativeImage;
     m_OutputMode = outputMode;
@@ -53,10 +51,8 @@ bool VansWaterFFT::Initialize(VansVKDevice* device, const std::string& shaderRoo
         (m_OutputMode == OutputMode::Displacement && m_DerivativeImage == nullptr))
         return false;
 
-    VkDevice logicDev = device->GetLogicDevice();
     const uint32_t N = FFT_RESOLUTION;
 
-    (void)shaderRoot;
     auto& shaderManager = VansShaderManager::Get();
     m_InitSpectrumShader = shaderManager.FindComputeShader("WaterFFTInit");
     m_TimeEvolveShader = shaderManager.FindComputeShader("WaterFFTEvolve");
@@ -261,7 +257,6 @@ void VansWaterFFT::Shutdown(VkDevice logicDevice)
 
     m_DisplacementImage = nullptr;
     m_DerivativeImage = nullptr;
-    m_Device = nullptr;
     m_Initialized = false;
     m_DescriptorsReady = false;
 }
@@ -308,11 +303,8 @@ void VansWaterFFT::SetParams(const Params& params)
         m_NeedsReinit = true;
 }
 
-void VansWaterFFT::UpdateParamsBuffer(float time)
+void VansWaterFFT::UpdateParamsBuffer(FrameParamsResources& frame, float time)
 {
-    if (m_Device == nullptr)
-        return;
-    FrameParamsResources& frame = m_FrameParams[m_Device->GetFrameResourceSlot()];
     if (!frame.paramsBufferCreated)
         return;
 
@@ -359,14 +351,14 @@ void VansWaterFFT::BarrierImage(VansVKCommandBuffer& cmd, VansVKImage& image,
     image.SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);
 }
 
-void VansWaterFFT::UpdateFFT(VansVKCommandBuffer& cmd, float time)
+void VansWaterFFT::UpdateFFT(VansVKCommandBuffer& cmd, uint32_t frameSlot, float time)
 {
     if (!IsReady() || m_DisplacementImage == nullptr ||
         (m_OutputMode == OutputMode::Displacement && m_DerivativeImage == nullptr))
         return;
 
-    UpdateParamsBuffer(time);
-    const FrameParamsResources& frame = m_FrameParams[m_Device->GetFrameResourceSlot()];
+    auto& frame = m_FrameParams[frameSlot];
+    UpdateParamsBuffer(frame, time);
 
     const uint32_t N = FFT_RESOLUTION;
     const uint32_t groups = (N + 7u) / 8u;

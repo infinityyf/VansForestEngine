@@ -70,7 +70,7 @@ shared uint laneColorReject[64];
 bool TraceReliableScreen(vec3 start,vec3 direction,ivec2 fullSize,out vec3 radiance,out bool rejected)
 {
     rejected=false;radiance=vec3(0);
-    float maximum=clamp(regionInfo.y,1.0,min(FarPlane,32.0));
+    float maximum=min(regionInfo.y,FarPlane);
     HiZTraceResult trace=TraceHiZ_UV_BoundedHierarchy(hizDepth,ViewMatrix,ProjectionMatrix,start,direction,
         maximum,0.0,0.02,128,max(0.0001,2.3841858e-7*float(max(fullSize.x,fullSize.y))),10);
     if(!trace.hit)return false;
@@ -150,7 +150,7 @@ vec4 GatherReceiverLobe(uint sampleIndex,ivec2 anchor,ivec2 fullSize)
     vec3 normal=normalize(shading.xyz);
     float relativeDepth=dot(anchorPosition.xyz-position.xyz,normal)/anchorPosition.w;
     if(!center && exp2(-10000.0*relativeDepth*relativeDepth)<=0.01)return vec4(0);
-    bool spherical=round(texelFetch(inputMaterial,pixel,0).z)==float(MATERIAL_ID_TREE) && shading.w>0.0;
+    bool spherical=VansIsThinFoliageMaterial(texelFetch(inputMaterial,pixel,0).z) && shading.w>0.0;
     return vec4(normal,spherical?2.0:1.0);
 }
 

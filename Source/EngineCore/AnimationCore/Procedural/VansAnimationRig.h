@@ -59,6 +59,13 @@ namespace VansGraphics
 		glm::vec2 swingLimitDegrees{ 180.0f, 180.0f };
 	};
 
+	struct VansRigSplineChainDefinition
+	{
+		std::string id;
+		std::vector<std::string> bones;
+		glm::vec3 rootUpAxisLocal{ 0.0f, 1.0f, 0.0f };
+	};
+
 	// 独立旋转节点的配置。比例表示相对基骨输入朝向的总扭转份额，
 	// 不是蒙皮权重，也不要求各骨骼的比例之和为 1。
 	struct VansRigRotationRecipient
@@ -131,6 +138,7 @@ namespace VansGraphics
 		std::vector<VansRigAttachmentProfileDefinition> attachmentProfiles;
 		std::vector<VansRigGoalDefinition> goals;
 		std::vector<VansRigChainDefinition> chains;
+		std::vector<VansRigSplineChainDefinition> splineChains;
 		std::vector<VansRigJointLimitDefinition> jointLimits;
 		std::vector<VansRigRotationDistributionDefinition> rotationDistributions;
 		std::vector<VansRigContactDefinition> contacts;
@@ -172,6 +180,14 @@ namespace VansGraphics
 		float minDegrees = -180.0f;
 		float maxDegrees = 180.0f;
 		glm::vec2 swingLimitDegrees{ 180.0f, 180.0f };
+	};
+
+	struct VansCompiledSplineChain
+	{
+		std::string id;
+		std::vector<int> boneIndices;
+		glm::vec3 rootUpAxisParentLocal{ 0.0f, 1.0f, 0.0f };
+		std::vector<glm::vec3> referenceUpLocal;
 	};
 
 	struct VansCompiledRotationRecipient
@@ -238,6 +254,7 @@ namespace VansGraphics
 		std::vector<VansCompiledRigAttachmentProfile> attachmentProfiles;
 		std::vector<VansCompiledRigGoal> goals;
 		std::vector<VansCompiledRigChain> chains;
+		std::vector<VansCompiledSplineChain> splineChains;
 		std::vector<VansCompiledRigJointLimit> jointLimits;
 		std::vector<VansCompiledRotationDistribution> rotationDistributions;
 		std::vector<VansCompiledRigContact> contacts;
@@ -257,6 +274,7 @@ namespace VansGraphics
 			const std::string& anchorGuid) const;
 		int FindChain(const std::string& id) const;
 		int FindRotationDistribution(const std::string& id) const;
+		int FindSplineChain(const std::string& id) const;
 		int FindContact(const std::string& id) const;
 		const VansCompiledRigJointLimit* FindJointLimit(int boneIndex) const;
 		bool BindSkeleton(const Skeleton& targetSkeleton, std::string& error);

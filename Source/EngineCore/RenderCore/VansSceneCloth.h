@@ -22,6 +22,7 @@ struct VansClothStatus
     bool configured = false;
     bool preview = false;
     VansEngine::VansClothDiagnostics simulation;
+    std::optional<float> maximumStretchRatio;
     std::string diagnostic;
 };
 
@@ -51,6 +52,7 @@ struct VansSceneClothRuntime
     VansRenderNode* renderNode = nullptr;
     std::shared_ptr<const VansEngine::VansClothPreparedMesh> mesh;
     std::unique_ptr<VansClothRenderBinding> renderBinding;
+    std::shared_ptr<const VansRenderClothGeometry> publishedGeometry;
     Vans::VansComponentHandle animationSource;
     std::uint64_t skeletonSignature = 0;
     glm::dmat4 attachmentReference{1};

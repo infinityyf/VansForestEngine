@@ -24,6 +24,15 @@ namespace VansEngine
 		static const physx::PxCookingParams* CookingParams(
 			const VansPhysicsSystem& system);
 
+		// Non-node actors (for example vehicles) retain their scene-query identity.
+		// Callers hold SimulationMutex; unbind before releasing the actor.
+		static bool BindActorTransformLocked(VansPhysicsSystem& system,
+			const physx::PxRigidActor* actor, std::uint32_t transformId);
+		static void UnbindActorTransformLocked(VansPhysicsSystem& system,
+			const physx::PxRigidActor* actor);
+		static bool TryGetActorTransformLocked(const VansPhysicsSystem& system,
+			const physx::PxRigidActor* actor, std::uint32_t& transformId);
+
 		static physx::PxConvexMesh* CookConvexMesh(
 			VansPhysicsSystem& system,
 			const physx::PxConvexMeshDesc& desc);

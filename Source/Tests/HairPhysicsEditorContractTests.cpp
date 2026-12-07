@@ -16,11 +16,257 @@
 #include "../EngineCore/PhysicsCore/VansCharacterControllerNode.h"
 #include "../EngineCore/PhysicsCore/VansSecondaryMotionCollisions.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsNativeAccess.h"
+#include "../EngineCore/AnimationCore/VansPoseMath.h"
+#include "../EngineCore/VansTimer.h"
+#include "../EngineCore/Util/VansProfiler.h"
 #include <cstring>
+#include <unordered_map>
 #include <glm/gtc/packing.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 namespace
 {
+// FrameSourceOutput 含大型逐帧灯光值。禁止将多个返回值临时内联到长期存活的
+// GPU 合同栈帧；这里的单个短期返回值不与随后 BeginFrame 的准备链同时存活。
+__declspec(noinline) std::unique_ptr<VansGraphics::VansRenderFrameSourceOutput> PrepareHairFrame(
+    VansGraphics::VansScene& scene,const VansGraphics::VansRenderFramePreparationContext& context)
+{
+    auto prepared=scene.PrepareMainThreadRenderFrame(context);
+    VansTests::Check(bool(prepared),"Hair contract production frame preparation was rejected");
+    return std::make_unique<VansGraphics::VansRenderFrameSourceOutput>(std::move(*prepared));
+}
+
+// 当前 Leon 用真实源图的 Clip Switch 参数选姿态；case 索引来自已加载资产，
+// 不复制旧 graph-set 名称，也不为测试改造 Animator 定义。
+std::unordered_map<std::string,int> CurrentLeonBaseCases(VansTests::ScenePreviewFixture& fixture,
+    const nlohmann::json& root,const std::string& actorGuid)
+{
+    const auto actor=std::find_if(root.at("entities").begin(),root.at("entities").end(),
+        [&](const auto& value){return value.at("id")==actorGuid;});
+    VansTests::Check(actor!=root.at("entities").end(),"Leon contract actor is absent from authoring data");
+    const auto animation=std::find_if(actor->at("components").begin(),actor->at("components").end(),
+        [](const auto& value){return value.at("type")=="Animation";});
+    VansTests::Check(animation!=actor->at("components").end(),"Leon contract requires its actual Animation component");
+    const std::string sourceGuid=animation->at("data").at("retarget").at("source_animator").at("guid");
+    Vans::VansAssetGuid guid;
+    VansTests::Check(Vans::VansAssetGuid::TryParse(sourceGuid,guid),"Leon source Animator identity is invalid");
+    const auto asset=fixture.project.GetAssetObjectRepository().ResolveLatest<VansGraphics::AnimatorAssetData>(guid);
+    VansTests::Check(bool(asset),"Current Leon source Animator is absent from its resource owner");
+    nlohmann::json definition;std::string error;
+    VansTests::Check(VansGraphics::VansAnimatorIO::SerializeToJsonObject(*asset,definition,error),error);
+    std::unordered_map<std::string,int> cases;
+    for(const auto& graph:definition.at("graphs"))
+    {
+        const auto& nodes=graph.at("graph").at("nodes");
+        for(const auto& selector:nodes)
+        {
+            if(selector.at("type")!="Switch" || selector.at("properties").value("paramName","")!="LeonBaseA")continue;
+            for(const auto& link:graph.at("graph").at("links"))
+            {
+                if(link.at("toNode")!=selector.at("id"))continue;
+                const auto clip=std::find_if(nodes.begin(),nodes.end(),[&](const auto& node){return node.at("id")==link.at("fromNode");});
+                if(clip!=nodes.end() && clip->at("type")=="Clip")
+                    cases.emplace(clip->at("properties").at("clipName").get<std::string>(),link.at("toPin").get<int>());
+            }
+        }
+    }
+    for(const char* name:{"Base_Idle","Base_WalkF","Base_Jog","Base_CrouchStart","Base_CrouchEnd"})
+        VansTests::Check(cases.count(name)==1,std::string("Current Leon graph has no production base case: ")+name);
+    std::cout<<"[HairLeonGraph] animator="<<sourceGuid<<" cases="<<cases.size()
+        <<" idle="<<cases.at("Base_Idle")<<" walk="<<cases.at("Base_WalkF")<<" jog="<<cases.at("Base_Jog")
+        <<" crouch="<<cases.at("Base_CrouchStart")<<" stand="<<cases.at("Base_CrouchEnd")<<std::endl;
+    return cases;
+}
+
+void ApplyCurrentLeonBase(VansGraphics::VansAnimationNode& animation,
+    const std::unordered_map<std::string,int>& cases,const char* clip,float time,int epoch,bool loop,float fade)
+{
+    auto* controller=animation.GetController();
+    VansTests::Check(controller && animation.GetCharacterMotionController()->GetClip(clip),
+        std::string("Production Leon clip is unavailable: ")+clip);
+    for(const char* name:{"LeonBaseA","LeonBaseB","LeonBaseTimeA","LeonBaseTimeB","LeonBaseLoop",
+        "LeonBaseEpoch","LeonDirectionBlend","LeonBaseFade","LeonNativeBaseFade"})
+        VansTests::Check(controller->HasParameter(name),std::string("Production Leon parameter is absent: ")+name);
+    controller->SetInt("LeonBaseA",cases.at(clip));controller->SetInt("LeonBaseB",cases.at(clip));
+    controller->SetFloat("LeonBaseTimeA",time);controller->SetFloat("LeonBaseTimeB",time);
+    controller->SetBool("LeonBaseLoop",loop);controller->SetInt("LeonBaseEpoch",epoch);
+    controller->SetFloat("LeonDirectionBlend",0);controller->SetFloat("LeonBaseFade",fade);
+    controller->SetFloat("LeonNativeBaseFade",fade);
+}
+
+void ActivateCurrentLeonGraph(VansGraphics::VansAnimationNode& animation)
+{
+    const auto result=animation.SwitchGraphSet("graph-set-default");
+    using Result=VansGraphics::VansGraphSetSwitchResult;
+    VansTests::Check((result==Result::Started || result==Result::Completed || result==Result::AlreadyActive ||
+        result==Result::Queued) && animation.UsesRetargetSource(),"Current Leon source graph could not own the contract pose");
+}
+
+void ObserveFollowRetargetLocalPose(const VansGraphics::VansAnimationNode& animation)
+{
+    using namespace VansGraphics;
+    const auto* target=animation.GetController();const auto* source=animation.GetRetargetSourceController();
+    const auto& sourceSkeleton=animation.GetRetargetSourceSkeleton();const auto& targetSkeleton=animation.GetSkeleton();
+    const auto* rig=target?target->GetAnimationRig():nullptr;
+    if(!source || !target || !rig){std::cout<<"[HairFollowRetargetPure] missingSourceTargetRig=1\n";return;}
+    auto processor=std::make_unique<VansRetargetProcessor>();
+    std::string error;std::vector<glm::mat4> models,locals;
+    const bool built=processor->Build(sourceSkeleton,targetSkeleton,*rig,animation.GetRetargetRuntimeDesc(),&error);
+    const bool processed=built && processor->Process(source->GetCachedGlobalTransforms(),sourceSkeleton,targetSkeleton,models);
+    const bool local=processed && VansPoseMath::BuildLocalTransforms(models,targetSkeleton,locals,&error);
+    std::size_t failed=0;
+    for(std::size_t index=0;local && index<locals.size();++index)
+    {
+        VansBoneTransform atom;if(VansPoseMath::TryDecompose(locals[index],atom))continue;
+        ++failed;const auto& bone=targetSkeleton.bones[index];const int parent=bone.parentIndex;
+        std::cout<<"[HairFollowRetargetReject] index="<<index<<" name="<<bone.name<<" parent="<<parent
+            <<" parentName="<<(parent>=0?targetSkeleton.bones[parent].name:std::string("none"))<<" local=";
+        for(int c=0;c<4;++c)for(int r=0;r<4;++r)std::cout<<locals[index][c][r]<<',';
+        std::cout<<" referenceLocal=";
+        for(int c=0;c<4;++c)for(int r=0;r<4;++r)std::cout<<bone.localTransform[c][r]<<',';
+        std::cout<<'\n';
+    }
+    std::cout<<"[HairFollowRetargetPure] sourceRevision="<<source->GetFinalPoseView(sourceSkeleton).revision
+        <<" targetRevision="<<target->GetFinalPoseView(targetSkeleton).revision
+        <<" sourceModels="<<source->GetCachedGlobalTransforms().size()<<" targetModels="<<models.size()
+        <<" built="<<built<<" processed="<<processed<<" local="<<local<<" rejects="<<failed<<" error="<<error<<std::endl;
+}
+
+// 只记录公开的真实结果和 PhysX 值快照；四个独立 CPU solver 不回写 Scene。
+// GPU 合同仍完整跑完原 1608 帧，并保留最后全部质量断言。
+class HairMovementReplay
+{
+    using Json=nlohmann::json;
+    VansGraphics::VansRenderNode& node;
+    Vans::VansSceneHairPhysicsConfig config;
+    std::filesystem::path folder;
+    std::ofstream stream,comparisons;
+    float meshScale=1;
+    bool first=true;
+    std::size_t sequence=0;
+    std::vector<glm::vec3> previousNative;
+    VansEngine::VansSecondaryMotionCollisionHistory history;
+    std::array<Vans::VansHairSimulation,4> solvers;
+    std::array<float,4> maxima{1,1,1,1};
+    std::array<std::string,4> errors;
+    float maximumReplayError=0;
+    static Json Vec(const glm::vec3& p){return Json::array({p.x,p.y,p.z});}
+    static Json Matrix(const glm::mat4& m){Json out=Json::array();for(int c=0;c<4;++c)for(int r=0;r<4;++r)out.push_back(m[c][r]);return out;}
+    std::vector<glm::mat4> Attachments(const glm::mat4& world) const
+    {
+        const auto rotation=glm::mat3_cast(glm::normalize(glm::quat_cast(glm::mat3(world)/meshScale)));
+        std::vector<glm::mat4> values;
+        for(const auto& guide:config.guides)
+        {
+            glm::mat4 value(rotation);const auto rest=guide.points.front();
+            value[3]=glm::vec4(glm::vec3(world*glm::vec4(rest,1))-rotation*(rest*meshScale),1);
+            values.push_back(value);
+        }
+        return values;
+    }
+    std::vector<glm::vec3> NativePoints(const glm::mat4& world) const
+    {
+        std::vector<glm::vec3> points;std::size_t segment=0;
+        const auto* pose=node.m_VertexDeformationState.poseSource;
+        for(const auto& guide:config.guides)
+        {
+            for(std::size_t p=0;p<guide.points.size();++p)
+            {
+                const auto matrix=pose?pose->GetBoneSSBO().boneMatrices[segment+std::min(p,guide.points.size()-2)]:glm::mat4(1);
+                points.push_back(glm::vec3(world*matrix*glm::vec4(guide.points[p],1)));
+            }
+            segment+=guide.points.size()-1;
+        }
+        return points;
+    }
+public:
+    HairMovementReplay(VansGraphics::VansRenderNode& target,const Vans::VansSceneHairPhysicsConfig& author,
+        const Json& authorData,const std::filesystem::path& artifacts):node(target),config(author),folder(artifacts),
+        stream(artifacts/"collision_inputs.jsonl"),comparisons(artifacts/"collision_cpu_replay.csv")
+    {
+        using VansTests::Check;
+        meshScale=glm::length(glm::vec3(node.GetTransformMatrix()[0]));
+        auto guides=config.guides;for(auto& guide:guides)for(auto& p:guide.points)p*=meshScale;
+        auto regions=config.attachments;for(auto& region:regions)
+        {region.center*=meshScale;region.cardAnchor*=meshScale;region.radius*=meshScale;region.falloff*=meshScale;}
+        for(unsigned i=0;i<solvers.size();++i)
+        {
+            auto settings=config.simulation;
+            if(i>=2){settings.fixedStep=1.f/240;settings.maximumSteps=16;settings.iterations=6;}
+            Check(solvers[i].Initialize(guides,settings,errors[i],regions),errors[i]);
+        }
+        Json header{{"kind","header"},{"mesh_scale",meshScale},{"author_data",authorData},
+            {"source_mesh_has_animation",node.m_Mesh->m_HasAnimation},
+            {"source_has_skin_before_first_render",node.m_VertexDeformationState.HasValidSkeletalSkinningResources()},
+            {"variant_order",{"production_contacts","production_no_contacts","reference240x6_contacts","reference240x6_no_contacts"}}};
+        stream<<header.dump()<<'\n';
+        Json initial{{"kind","before_first_advance"},{"world",Matrix(node.GetTransformMatrix())},{"rest_world_points",Json::array()},
+            {"capsules",Json::array()}};
+        for(const auto& guide:config.guides)for(const auto& p:guide.points)
+            initial["rest_world_points"].push_back(Vec(glm::vec3(node.GetTransformMatrix()*glm::vec4(p,1))));
+        const auto center=glm::vec3(node.GetTransformMatrix()*glm::vec4(config.guides.front().points.front(),1));
+        const auto colliders=VansEngine::VansSecondaryMotionCollisions::Capture(center,1);
+        for(const auto& c:colliders.capsules)initial["capsules"].push_back({{"id",c.colliderIdentity},{"a",Vec(c.a)},{"b",Vec(c.b)},{"radius",c.radius}});
+        stream<<initial.dump()<<'\n';stream.flush();
+        comparisons<<"sequence,stage,dt,native_stretch,production_contacts,production_no_contacts,reference_contacts,reference_no_contacts,replay_max_error_m\n";
+    }
+    void Record(const std::string& stage,float dt,const Vans::VansWindSample& wind,const VansGraphics::VansHairPhysicsStatus& status)
+    {
+        const auto world=node.GetTransformMatrix();const auto attachments=Attachments(world);const auto native=NativePoints(world);
+        const auto center=glm::vec3(attachments.front()*glm::vec4(config.guides.front().points.front()*meshScale,1));
+        float radius=.1f;
+        for(std::size_t g=0;g<config.guides.size();++g)for(const auto& p:config.guides[g].points)
+            radius=std::max(radius,glm::length(glm::vec3(attachments[g]*glm::vec4(p*meshScale,1))-center));
+        if(!first)for(const auto& p:previousNative)radius=std::max(radius,glm::length(p-center));
+        auto captured=VansEngine::VansSecondaryMotionCollisions::Capture(center,radius+.25f);
+        history.Resolve(captured,dt,first);
+        Json entry{{"kind","input"},{"sequence",sequence},{"stage",stage},{"dt",dt},{"reset",first},
+            {"world",Matrix(world)},{"attachments",Json::array()},{"actual_world_points",Json::array()},{"capsules",Json::array()},
+            {"query_center",Vec(center)},{"query_radius",radius+.25f},{"native_stretch",status.simulation.maximumStretchRatio},
+            {"native_contacts",status.simulation.contacts},{"native_reset",status.simulation.reset},
+            {"query_count_matches_native",captured.capsules.size()==status.colliders},
+            {"wind",{{"direction",wind.direction},{"speed",wind.speedMetersPerSecond},{"time",wind.timeSeconds},
+                {"turbulence",wind.turbulenceIntensity},{"length",wind.turbulenceLengthMeters},{"advection",wind.advectionMeters}}}};
+        for(const auto& value:attachments)entry["attachments"].push_back(Matrix(value));
+        for(const auto& point:native)entry["actual_world_points"].push_back(Vec(point));
+        std::vector<Vans::VansHairCollisionCapsule> colliders;
+        for(const auto& c:captured.capsules)
+        {
+            colliders.push_back({c.a,c.b,c.previousA,c.previousB,c.radius});
+            entry["capsules"].push_back({{"id",c.colliderIdentity},{"a",Vec(c.a)},{"b",Vec(c.b)},
+                {"previous_a",Vec(c.previousA)},{"previous_b",Vec(c.previousB)},{"radius",c.radius}});
+        }
+        for(unsigned i=0;i<solvers.size();++i)
+        {
+            if(errors[i].empty() && !solvers[i].Advance(dt,attachments,i%2?std::vector<Vans::VansHairCollisionCapsule>{}:colliders,wind,first,errors[i]))
+                entry["replay_errors"][std::to_string(i)]=errors[i];
+            maxima[i]=std::max(maxima[i],solvers[i].Diagnostics().maximumStretchRatio);
+        }
+        float replayError=0;
+        for(std::size_t p=0;p<native.size();++p)replayError=std::max(replayError,glm::length(native[p]-solvers[0].Positions()[p]));
+        maximumReplayError=std::max(maximumReplayError,replayError);
+        entry["production_replay_max_error_m"]=replayError;
+        stream<<entry.dump()<<'\n';
+        comparisons<<sequence<<','<<stage<<','<<dt<<','<<status.simulation.maximumStretchRatio;
+        for(const auto& solver:solvers)comparisons<<','<<solver.Diagnostics().maximumStretchRatio;
+        comparisons<<','<<replayError<<'\n';
+        if(stage=="fixed60:0" || stage=="fixed60:539")
+        {
+            std::ofstream(folder/(stage=="fixed60:0"?"collision_first0.json":"collision_worst539.json"))<<entry.dump(2)<<'\n';
+            std::cout<<"[HairCollisionReplay] stage="<<stage<<" native="<<status.simulation.maximumStretchRatio
+                <<" production="<<solvers[0].Diagnostics().maximumStretchRatio<<" noContacts="<<solvers[1].Diagnostics().maximumStretchRatio
+                <<" reference="<<solvers[2].Diagnostics().maximumStretchRatio<<" replayError="<<replayError<<std::endl;
+        }
+        first=false;previousNative=native;++sequence;
+    }
+    void Finish()
+    {
+        stream.flush();comparisons.flush();
+        std::ofstream(folder/"collision_replay_summary.json")<<Json({{"records",sequence},{"variant_max_stretch",maxima},
+            {"production_replay_max_error_m",maximumReplayError},{"errors",errors}}).dump(2)<<'\n';
+    }
+};
+
 // The Editor owns the swapchain UI pass. A headless Editor frame still needs
 // that pass to finish the presentation layout, even without ImGui draw lists.
 class EmptyEditorOverlay final : public VansGraphics::IVansRenderFrameOverlay
@@ -71,7 +317,8 @@ void TestHairPhysicsEditorGpu(VansGraphics::VansVKDevice& device, const std::str
     using VansTests::Check;
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
-    VansTests::ScenePreviewFixture fixture(device);
+    auto fixtureOwner=std::make_unique<VansTests::ScenePreviewFixture>(device);
+    auto& fixture=*fixtureOwner;
     const auto root = fixture.Load(projectRoot, scenePath);
     {
         struct TransformLease
@@ -272,7 +519,7 @@ void TestHairPhysicsEditorGpu(VansGraphics::VansVKDevice& device, const std::str
     Check(fixture.camera.ProjectWorldToViewport(target, projectedTarget), "Hair capture target is outside the camera");
     std::cout << "[HairEditorCamera] target=" << target.x << ',' << target.y << ',' << target.z
         << " radius=" << radius << " camera=" << cameraView.pose.position.x << ','
-        << cameraView.pose.position.y << ',' << cameraView.pose.position.z << '\n';
+        << cameraView.pose.position.y << ',' << cameraView.pose.position.z << std::endl;
     const auto renderFrame = [&]()
     {
         VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
@@ -308,7 +555,7 @@ void TestHairPhysicsEditorGpu(VansGraphics::VansVKDevice& device, const std::str
         }
         VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
         context.frameId = VansRenderFrameId(frame + 1);
-        const auto prepared = fixture.scene.PrepareMainThreadRenderFrame(context);
+        const auto prepared = PrepareHairFrame(fixture.scene,context);
         Check(prepared && prepared->scene.sceneReady, "Editor hair frame preparation failed");
         Check(prepared->scene.wind.speedMetersPerSecond == 3 &&
             prepared->scene.wind.direction[0] == (frame < 45 ? 1.f : -1.f),
@@ -339,7 +586,7 @@ void TestHairPhysicsEditorGpu(VansGraphics::VansVKDevice& device, const std::str
     world.Commands().SetComponentEnabled(component, false);
     world.CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
     VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
-    fixture.scene.PrepareMainThreadRenderFrame(context);
+    PrepareHairFrame(fixture.scene,context);
     Check(!fixture.api.GetHairPhysicsStatus(entityGuid).simulating && node->m_VertexDeformationState.poseSource == sourceDeformation.poseSource,
         "Disabling HairPhysics did not restore the source binding");
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
@@ -347,7 +594,7 @@ void TestHairPhysicsEditorGpu(VansGraphics::VansVKDevice& device, const std::str
     world.CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
     Check(fixture.api.SetHairPhysicsPreview(entityGuid, false, false, error), error);
     VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
-    fixture.scene.PrepareMainThreadRenderFrame(context);
+    PrepareHairFrame(fixture.scene,context);
     Check(node->m_VertexDeformationState.poseSource == sourceDeformation.poseSource &&
         node->m_VertexDeformationState.gpuBinding == sourceDeformation.gpuBinding, "Stopping hair preview did not restore source skinning");
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
@@ -357,7 +604,7 @@ void TestHairPhysicsEditorGpu(VansGraphics::VansVKDevice& device, const std::str
     Check(fixture.api.GetHairPhysicsStatus(entityGuid).configured, "Invalid guide edit destroyed the previous binding");
     Check(fixture.api.SetHairPhysicsPreview(entityGuid, true, true, error), error);
     VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
-    const auto resetFrame = fixture.scene.PrepareMainThreadRenderFrame(context);
+    const auto resetFrame = PrepareHairFrame(fixture.scene,context);
     bool resetHistory = false;
     for (const auto& animation : resetFrame->scene.animations) resetHistory |= animation.resetHistory;
     Check(resetHistory, "Hair reset did not invalidate deformation history in the immutable frame");
@@ -388,7 +635,8 @@ void TestHairPhysicsFollowGpu(VansGraphics::VansVKDevice& device, const std::str
     using VansTests::Check;
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
-    VansTests::ScenePreviewFixture fixture(device);
+    auto fixtureOwner=std::make_unique<VansTests::ScenePreviewFixture>(device);
+    auto& fixture=*fixtureOwner;
     const auto root = fixture.Load(projectRoot, scenePath);
     const auto entity = [&](const char* name) -> const nlohmann::json& {
         for (const auto& value : root.at("entities")) if (value.at("name") == name) return value;
@@ -425,6 +673,11 @@ void TestHairPhysicsFollowGpu(VansGraphics::VansVKDevice& device, const std::str
     AnimationPreviewPlaybackRequest playback;
     playback.sessionId = preview.id;
     Check(fixture.api.SetAnimationPreviewPlayback(playback), "Animation preview playback failed");
+    Check(fixture.api.SwitchAnimationPreviewGraphSet({preview.id,"graph-set-default"}),
+        "Current Leon default graph preview could not be selected");
+    Check(animationNode->UsesRetargetSource(),"Follow preview selected the target graph instead of its Leon source");
+    const auto leonCases=CurrentLeonBaseCases(fixture,root,characterGuid);
+    ApplyCurrentLeonBase(*animationNode,leonCases,"Base_Idle",0,1,true,1);
     Check(fixture.api.SetHairPhysicsPreview(hairGuid, true, true, error), error);
     fixture.camera.DetachTransformPreservingPose();
     auto view = fixture.camera.CaptureView();
@@ -475,9 +728,9 @@ void TestHairPhysicsFollowGpu(VansGraphics::VansVKDevice& device, const std::str
         if (phase == 2 || phase == 3)
         {
             parameter("Speed", 0);
-            Check(fixture.api.SwitchAnimationPreviewGraphSet({preview.id,
-                phase == 2 ? "graph-set-crouch-enter" : "graph-set-crouch-exit"}), "Stance graph switch rejected");
         }
+        if(phase>0 && phase<4)
+            Check(animationNode->SavePoseSnapshot("LeonBasePrevious","layer-base"),"Leon production transition snapshot failed");
         // 暂停动画，隔离风力参数对形变的影响。
         if (phase == 4) { playback.playing = false; Check(fixture.api.SetAnimationPreviewPlayback(playback), "Preview pause failed"); }
         for (int frame = 0; frame < 180; ++frame)
@@ -492,13 +745,33 @@ void TestHairPhysicsFollowGpu(VansGraphics::VansVKDevice& device, const std::str
             }
             if (phase == 6) transform.position.x += 2.0f;
             Check(fixture.scene.SetEntityLocalTransformByGuid(characterGuid, transform), "Character motion edit failed");
+            if(phase<4)
+            {
+                const char* clip=phase==1?"Base_WalkF":phase==2?"Base_CrouchStart":phase==3?"Base_CrouchEnd":"Base_Idle";
+                ApplyCurrentLeonBase(*animationNode,leonCases,clip,float(frame+1)/60,phase+1,phase<2,
+                    phase==0?1.f:std::min(1.f,float(frame+1)/15));
+            }
             fixture.api.TickAnimationPreview(preview.id, 1.0f / 60);
+            if(phase==0 && frame==0)ObserveFollowRetargetLocalPose(*animationNode);
+            if(frame==0 || frame==179)
+            {
+                const auto* targetController=animationNode->GetController();
+                const auto* sourceController=animationNode->GetRetargetSourceController();
+                std::cout<<"[HairFollowPoseOwner] phase="<<name<<" frame="<<frame
+                    <<" source="<<animationNode->UsesRetargetSource()<<" graph="<<animationNode->GetActiveGraphSetId()
+                    <<" target_case="<<targetController->GetInt("LeonBaseA")
+                    <<" source_case="<<sourceController->GetInt("LeonBaseA")
+                    <<" target_time="<<targetController->GetFloat("LeonBaseTimeA")
+                    <<" source_time="<<sourceController->GetFloat("LeonBaseTimeA")
+                    <<" playback="<<int(sourceController->GetPlaybackState())
+                    <<" pose_revision="<<animationNode->GetFinalPoseView().revision<<std::endl;
+            }
             VansRenderFramePreparationContext context;
             context.frameId = VansRenderFrameId(++frameId);
             context.view.viewportWidth = context.view.viewportHeight = 512;
             context.timing.renderDeltaSeconds = 1.0 / 60;
             VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
-            Check(bool(fixture.scene.PrepareMainThreadRenderFrame(context)), "Acceptance simulation preparation failed");
+            Check(bool(PrepareHairFrame(fixture.scene,context)), "Acceptance simulation preparation failed");
             const auto status = fixture.api.GetHairPhysicsStatus(hairGuid);
             Check(status.simulating && status.diagnostic.empty() && status.droppedSeconds == 0 && !status.colliderBudgetExceeded,
                 "Acceptance simulation failed: " + status.diagnostic);
@@ -576,14 +849,20 @@ void TestHairPhysicsAerodynamicsGpu(VansGraphics::VansVKDevice& device, const st
 {
     using namespace VansGraphics;using namespace Vans::EditorAPI;using VansTests::Check;
     VANS_INIT_MAIN_THREAD();VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
-    VansTests::ScenePreviewFixture fixture(device);const auto root=fixture.Load(projectRoot,scenePath,false);
-    std::string hairGuid,error;Vans::VansSceneHairPhysicsConfig config;
+    auto fixtureOwner=std::make_unique<VansTests::ScenePreviewFixture>(device);
+    auto& fixture=*fixtureOwner;const auto root=fixture.Load(projectRoot,scenePath,false);
+    std::string hairGuid,actorGuid,error;Vans::VansSceneHairPhysicsConfig config;
+    for(const auto& e:root.at("entities"))if(e.at("name")=="SurvivalCharacter")actorGuid=e.at("id");
     for(const auto& e:root.at("entities"))if(e.at("name")=="HairCardObject_TestV2")
     {
         hairGuid=e.at("id");for(const auto& c:e.at("components"))if(c.at("type")=="HairPhysics")
             Check(Vans::VansReadHairPhysicsData(Vans::DecodeSerializedValueJson(c.at("data")),config,error),error);
     }
     Check(config.guides.size()==24,"Aerodynamics fixture requires the actual 24 Survival guides");
+    auto* animation=fixture.scene.FindObjectByGuid(actorGuid)->GetComponent<VansScriptAnimationComponent>()->m_AnimNode;
+    ActivateCurrentLeonGraph(*animation);
+    const auto leonCases=CurrentLeonBaseCases(fixture,root,actorGuid);
+    ApplyCurrentLeonBase(*animation,leonCases,"Base_Idle",0,1,true,1);
     auto* node=fixture.scene.FindObjectByGuid(hairGuid)->GetComponent<VansScriptRenderComponent>()->m_RenderNode;
     Check(node,"Missing actual hair render node");fixture.camera.DetachTransformPreservingPose();
     const auto artifacts=std::filesystem::path(artifactDirectory);Check(!std::filesystem::exists(artifacts),"Use a fresh aerodynamic evidence folder");
@@ -623,7 +902,7 @@ void TestHairPhysicsAerodynamicsGpu(VansGraphics::VansVKDevice& device, const st
             context.frameId=VansRenderFrameId(++frameId);context.view.viewportWidth=context.view.viewportHeight=512;
             context.timing.deltaSeconds=0;context.timing.renderDeltaSeconds=1./60;
             VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
-            Check(bool(fixture.scene.PrepareMainThreadRenderFrame(context)),"Aerodynamic preview preparation failed");
+            Check(bool(PrepareHairFrame(fixture.scene,context)),"Aerodynamic preview preparation failed");
             const auto status=fixture.scene.GetHairPhysicsStatus(hairGuid);
             Check(status.simulating&&status.diagnostic.empty()&&status.simulation.droppedSeconds==0&&
                 (frame==0||!status.simulation.reset),"Aerodynamic preview reset or failed");
@@ -672,9 +951,11 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
     using VansTests::Check;
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
-    VansTests::ScenePreviewFixture fixture(device);
+    auto fixtureOwner=std::make_unique<VansTests::ScenePreviewFixture>(device);
+    auto& fixture=*fixtureOwner;
     const auto root = fixture.Load(projectRoot, scenePath, false, RuntimeSceneLoadMode::Runtime);
     std::string actorGuid, hairGuid;
+    nlohmann::json hairAuthorData;
     Vans::VansSceneHairPhysicsConfig config;
     std::string error;
     for (const auto& e : root.at("entities"))
@@ -684,7 +965,10 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
         {
             hairGuid = e.at("id");
             for (const auto& c : e.at("components")) if (c.at("type") == "HairPhysics")
-                Check(Vans::VansReadHairPhysicsData(Vans::DecodeSerializedValueJson(c.at("data")), config, error), error);
+            {
+                hairAuthorData=c.at("data");
+                Check(Vans::VansReadHairPhysicsData(Vans::DecodeSerializedValueJson(hairAuthorData), config, error), error);
+            }
         }
     }
     auto* actor = fixture.scene.FindObjectByGuid(actorGuid);
@@ -692,9 +976,13 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
     auto* animation = actor->GetComponent<VansScriptAnimationComponent>()->m_AnimNode;
     auto* node = fixture.scene.FindObjectByGuid(hairGuid)->GetComponent<VansScriptRenderComponent>()->m_RenderNode;
     Check(controller && animation && node, "Movement fixture needs actual Survival CCT, animation and hair");
+    ActivateCurrentLeonGraph(*animation);
+    const auto leonCases=CurrentLeonBaseCases(fixture,root,actorGuid);
+    std::string activeLeonClip;float leonClipTime=0,leonFadeTime=0;int leonEpoch=0;
     fixture.camera.DetachTransformPreservingPose();
     const auto artifacts = std::filesystem::path(artifactDirectory);
     std::filesystem::create_directories(artifacts);
+    auto replay=std::make_unique<HairMovementReplay>(*node,config,hairAuthorData,artifacts);
     std::ofstream csv(artifacts / "movement.csv");
     csv << "scenario,frame,time,dt,actor_x,actor_y,actor_z,stretch,relative_tip_step_m,contacts,reset\n";
     float time = 0, maximumStretch = 1, maximumStep = 0, maximumRootError = 0, travel = 0, maximumNormalizedStep = 0, settledNormalizedStep = 0;
@@ -702,7 +990,7 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
     auto previousPosition = Vans::VansTransformStore::Read(controller->GetTransformID()).m_Position;
     double physicsTime = 0;
     std::vector<glm::vec3> previousTips;
-    const auto render = [&]() {
+    const auto render = [&](const char* stage) {
         VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
         const auto position = glm::vec3(node->GetTransformMatrix() * glm::vec4(config.guides.front().points.front(),1));
         auto view = fixture.camera.CaptureView();
@@ -713,8 +1001,10 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
         Check(fixture.renderer.BeginFrame(fixture.camera), "Movement render begin failed");
         const auto ticket = fixture.renderer.SubmitFrame(std::make_unique<EmptyEditorOverlay>(*node));
         Check(bool(ticket) && fixture.renderer.WaitForIdle(), "Movement render failed");
+        replay->Record(stage,static_cast<float>(VansTimer::GetDeltaTime()),device.GetCurrentRenderSceneSnapshot().wind,
+            fixture.scene.GetHairPhysicsStatus(hairGuid));
     };
-    render();
+    render("render_initial");
     for (int scenario = 0; scenario < 4; ++scenario)
     {
         time = 0; physicsTime = 0; previousTips.clear();
@@ -739,6 +1029,16 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
             graph->SetFloat("Speed", intent.desiredSpeed / 7.0f);
             graph->SetFloat("Direction", time < 6 ? 0 : -1.5707963f);
             graph->SetInt("MoveState", intent.desiredSpeed == 0 ? 0 : (intent.desiredSpeed > 3 ? 2 : 1));
+            const char* clip=intent.desiredSpeed==0?"Base_Idle":intent.desiredSpeed>3?"Base_Jog":"Base_WalkF";
+            if(activeLeonClip!=clip)
+            {
+                if(!activeLeonClip.empty())Check(animation->SavePoseSnapshot("LeonBasePrevious","layer-base"),
+                    "Movement production transition snapshot failed");
+                activeLeonClip=clip;leonClipTime=leonFadeTime=0;++leonEpoch;
+            }
+            leonClipTime+=dt;leonFadeTime+=dt;
+            ApplyCurrentLeonBase(*animation,leonCases,clip,leonClipTime,leonEpoch,true,
+                leonEpoch==1?1.f:std::min(1.f,leonFadeTime/.25f));
             fixture.scene.PrepareCharacterLocomotion(dt);
             fixture.scene.UpdateCharControllerTransforms();
             physicsTime += dt;
@@ -755,8 +1055,10 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
             context.view.viewportWidth = context.view.viewportHeight = 512;
             context.timing.deltaSeconds = context.timing.renderDeltaSeconds = dt;
             VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
-            Check(bool(fixture.scene.PrepareMainThreadRenderFrame(context)), "Movement preparation failed");
+            const auto prepared=PrepareHairFrame(fixture.scene,context);
+            Check(bool(prepared), "Movement preparation failed");
             const auto status = fixture.scene.GetHairPhysicsStatus(hairGuid);
+            replay->Record(scenarioName+":"+std::to_string(frame),dt,prepared->scene.wind,status);
             Check(status.simulating && status.diagnostic.empty(), "Movement solver failed: " + status.diagnostic);
             Check(status.simulation.droppedSeconds == 0 && !status.colliderBudgetExceeded && status.colliders >= 3,
                 "Movement skipped simulation time or lost authored collision proxies");
@@ -791,12 +1093,13 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
                 << status.simulation.maximumStretchRatio << ',' << step << ',' << status.simulation.contacts << ',' << status.simulation.reset << '\n';
             if (frame % 12 == 0 || (scenario == 1 && frame >= 240 && frame <= 420))
             {
-                render();
+                render("render_capture");
                 Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(
                     artifacts / (scenarioName + "_" + std::to_string(frame) + ".ppm"))), "Movement capture failed");
             }
         }
     }
+    replay->Finish();
     std::ofstream(artifacts / "summary.json") << nlohmann::json({{"maximumStretchRatio", maximumStretch},
         {"maximumRelativeTipStepMetres",maximumStep},{"secondsPerScenario",time},{"frames",totalFrames},
         {"maximumTipStepAt60HzMetres",maximumNormalizedStep},{"settledTipStepAt60HzMetres",settledNormalizedStep},
@@ -809,4 +1112,209 @@ void TestHairPhysicsMovementGpu(VansGraphics::VansVKDevice& device, const std::s
     Check(maximumNormalizedStep < .1f, "Play movement exceeded 10 cm relative tip travel per 60 Hz interval");
     Check(settledNormalizedStep < .03f, "Hair failed to settle after stopping");
     std::cout << "HAIR_PHYSICS_MOVEMENT_PASS stretch=" << maximumStretch << " tip_step=" << maximumStep << '\n';
+}
+
+void TestHairRenderOwnerGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot,
+    const std::string& scenePath, const std::string& artifactDirectory)
+{
+    using namespace VansGraphics;
+    using VansTests::Check;
+    VANS_INIT_MAIN_THREAD();
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+
+    const auto output = std::filesystem::path(artifactDirectory);
+    Check(std::filesystem::create_directories(output), "Use a fresh Hair render evidence directory");
+    auto& profiler = Vans::VansProfiler::Get();
+    struct Restore
+    {
+        VansVKDevice& device;
+        Vans::VansProfiler& profiler;
+        bool timerPaused = VansTimer::IsTimePaused();
+        bool capture = profiler.IsCaptureEnabled();
+        bool profilerPaused = profiler.IsPaused();
+        ~Restore()
+        {
+            profiler.SetCaptureEnabled(false);
+            device.WaitForDevice();
+            Vans::VansGpuProfiler::Get().Destroy();
+            profiler.SetCaptureEnabled(capture);
+            profiler.SetPaused(profilerPaused);
+            VansTimer::SetTimePaused(timerPaused);
+        }
+    } restore{device, profiler};
+    auto fixtureOwner = std::make_unique<VansTests::ScenePreviewFixture>(device);
+    auto& fixture = *fixtureOwner;
+    const auto root = fixture.Load(projectRoot, scenePath, false);
+    const auto& entities = root.at("entities");
+    const auto hair = std::find_if(entities.begin(), entities.end(), [](const auto& entity) {
+        return entity.at("name") == "HairCardObject_TestV2";
+    });
+    Check(hair != entities.end(), "The canonical Hair fixture is required");
+    const auto& components = hair->at("components");
+    const auto component = std::find_if(components.begin(), components.end(), [](const auto& entry) {
+        return entry.at("type") == "HairPhysics" && entry.value("enabled", false);
+    });
+    Check(component != components.end(), "The canonical HairPhysics component is disabled or absent");
+    Vans::VansSceneHairPhysicsConfig physics;
+    std::string error;
+    Check(Vans::VansReadHairPhysicsData(Vans::DecodeSerializedValueJson(component->at("data")), physics, error), error);
+    const auto hairGuid = hair->at("id").get<std::string>();
+    auto* object = fixture.scene.FindObjectByGuid(hairGuid);
+    auto* render = object ? object->GetComponent<VansScriptRenderComponent>() : nullptr;
+    auto* node = render ? render->m_RenderNode : nullptr;
+    const auto& hairNodes = fixture.scene.GetHairRenderNodes();
+    Check(node && std::find(hairNodes.begin(), hairNodes.end(), node) != hairNodes.end(),
+        "The authored Hair material did not publish a native Hair draw");
+
+    constexpr unsigned Extent = 512;
+    VansRenderRuntimeConfig config;
+    config.output = {Extent, Extent};
+    config.upscaler.backend = VansUpscalerBackend::Off;
+    config.upscaler.quality = VansUpscaleQualityMode::NativeAA;
+    config.transparency.enabled = true;
+    auto applied = ApplyRenderSettings(device, &fixture.renderer, config);
+    Check(applied.accepted && applied.effective.backend == config.upscaler.backend &&
+        applied.effective.quality == config.upscaler.quality &&
+        applied.renderExtent == VansExtent2D{Extent, Extent}, "Could not configure offscreen NativeAA Hair proof");
+
+    VansTimer::Reset();
+    VansTimer::SetTimePaused(true);
+    const auto submit = [&] {
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+        VansTimer::Update();
+        Check(fixture.renderer.BeginFrame(fixture.camera), "Could not prepare the Hair render frame");
+        const auto ticket = fixture.renderer.SubmitFrame();
+        Check(bool(ticket) && fixture.renderer.WaitForIdle(), "Could not retire the Hair render frame");
+        const auto outcome = fixture.renderer.GetFrameOutcome(ticket.frameId);
+        Check(outcome && outcome->status == VansRenderFrameStatus::SubmittedWithoutPresent,
+            "The offscreen Hair render frame did not submit");
+    };
+
+    // Publish the bone attachment before computing the fixed camera from the original guide positions.
+    submit();
+    glm::vec3 center(0.0f);
+    size_t pointCount = 0;
+    for (const auto& guide : physics.guides)
+        for (const auto& point : guide.points)
+        {
+            center += point;
+            ++pointCount;
+        }
+    Check(pointCount != 0, "Hair fixture has no authored guide positions");
+    center /= static_cast<float>(pointCount);
+    const auto world = node->GetTransformMatrix();
+    const auto target = glm::vec3(world * glm::vec4(center, 1.0f));
+    float radius = 0.1f;
+    for (const auto& guide : physics.guides)
+        for (const auto& point : guide.points)
+            radius = (std::max)(radius, glm::length(glm::vec3(world * glm::vec4(point, 1.0f)) - target));
+    fixture.camera.DetachTransformPreservingPose();
+    auto view = fixture.camera.CaptureView();
+    view.pose.position = target + glm::vec3(0, 0, radius * 3.5f);
+    view.pose.rotationDegrees = {0, -90, 0};
+    view.lens.fieldOfView = 45;
+    view.lens.nearClip = 0.1f;
+    fixture.camera.ApplyView(view);
+    glm::vec3 projected;
+    Check(fixture.camera.ProjectWorldToViewport(target, projected), "The fixed camera misses the authored Hair");
+
+    constexpr std::array<const char*, 3> ScopeNames{
+        "Hair Visibility Pass", "Hair Depth Resolve Pass", "Hair Lighting Pass"};
+    constexpr std::array<const char*, 4> PreviewKeys{
+        "hair.coverage", "hair.opticalDepth", "hair.nearestDepth", "hair.radiance"};
+    std::cout << "HAIR_RENDER_CAMERA target=" << target.x << ',' << target.y << ',' << target.z
+        << " position=" << view.pose.position.x << ',' << view.pose.position.y << ',' << view.pose.position.z
+        << " fov=" << view.lens.fieldOfView << " entity=" << hairGuid << '\n';
+    fixture.renderer.InitializeGpuProfiler();
+    profiler.SetCaptureEnabled(true);
+    profiler.SetPaused(false);
+    const auto profileSubmit = [&] {
+        profiler.BeginFrame();
+        struct EndFrame
+        {
+            Vans::VansProfiler& profiler;
+            ~EndFrame() { profiler.EndFrame(); }
+        } end{profiler};
+        const auto index = profiler.GetActiveFrameIndex();
+        Check(index != Vans::VansProfiler::INVALID_FRAME_INDEX, "The Hair profiler did not begin a native frame");
+        submit();
+        return index;
+    };
+    struct SlotSample
+    {
+        std::uint64_t profileFrame = 0;
+        std::uint64_t serial = 0;
+    };
+    auto timing = std::make_unique<Vans::ProfileFrame>();
+    constexpr std::array<unsigned, 3> SlotSequence{1, 2, 1};
+    for (size_t phase = 0; phase < SlotSequence.size(); ++phase)
+    {
+        const auto slots = SlotSequence[phase];
+        config.commandRecording.framesInFlight = slots;
+        applied = ApplyRenderSettings(device, &fixture.renderer, config.commandRecording);
+        Check(applied.accepted && device.GetConfiguredFramesInFlight() == slots,
+            "The Hair frame slot configuration was not applied");
+
+        const auto previewGroup = static_cast<std::uint32_t>(VansRenderTextureDiagnosticGroup::Hair);
+        std::array<SlotSample, VansCommandRecordingConfig::MaximumFramesInFlight> samples{};
+        unsigned capturedSlots = 0;
+        for (unsigned attempt = 0; attempt < 2 * slots && capturedSlots < slots; ++attempt)
+        {
+            device.RequestHairDebugPreview();
+            device.QueryRuntimeRenderTextures(previewGroup);
+            const auto profileFrame = profileSubmit();
+
+            const auto serial = device.GetFrameRecordingSerial();
+            const auto slot = device.GetFrameResourceSlot();
+            Check(device.GetEffectiveFramesInFlight() == slots && slot < slots && serial,
+                "The retired Hair render used an unexpected slot");
+            if (samples[slot].serial)
+                continue;
+
+            const auto previews = device.PeekRuntimeRenderTextures();
+            for (const auto* key : PreviewKeys)
+            {
+                const auto entry = std::find_if(previews->begin(), previews->end(), [key](const auto& item) {
+                    return item.key == key;
+                });
+                Check(entry != previews->end() && entry->initialized && entry->width == Extent && entry->height == Extent,
+                    std::string("Hair debug preview did not publish: ") + key);
+            }
+            Check(device.GetCurrentRenderSceneSnapshot().features.hasHair, "Hair did not reach the retired render snapshot");
+            const auto stem = "phase" + std::to_string(phase) + "-slot" + std::to_string(slot);
+            Check(fixture.renderer.ExecuteRenderThreadTransaction(
+                std::make_unique<VansTests::CaptureEditorFrame>(output / (stem + ".ppm"))),
+                "Could not capture the retired Hair frame");
+            samples[slot] = {profileFrame, serial};
+            ++capturedSlots;
+        }
+        Check(capturedSlots == slots, "The Hair render proof missed an active Vulkan frame slot");
+
+        // The following submission polls the retired queries on the render thread.
+        // The next main-thread profiler tick ingests those results into the saved frame IDs.
+        profileSubmit();
+        profiler.BeginFrame();
+        profiler.EndFrame();
+        for (unsigned slot = 0; slot < slots; ++slot)
+        {
+            const auto& sample = samples[slot];
+            profiler.BuildFrameSnapshot(sample.profileFrame, *timing);
+            Check(timing->gpuStatus == Vans::VansProfileGpuStatus::Complete,
+                "No complete GPU timestamps for retired Hair frame " + std::to_string(sample.serial));
+            const auto eventEnd = timing->events.begin() + timing->eventCount;
+            std::array<double, ScopeNames.size()> elapsed{};
+            for (size_t i = 0; i < ScopeNames.size(); ++i)
+            {
+                const auto event = std::find_if(timing->events.begin(), eventEnd, [&](const auto& item) {
+                    return (item.flags & Vans::ProfileEventFlagGpu) && std::string_view(item.name) == ScopeNames[i];
+                });
+                Check(event != eventEnd, std::string("Missing retired GPU scope: ") + ScopeNames[i]);
+                elapsed[i] = event->endUs - event->startUs;
+            }
+            std::cout << "HAIR_RENDER_SLOT phase=" << phase << " slots=" << slots << " slot=" << slot
+                << " serial=" << sample.serial << " visibility_us=" << elapsed[0] << " depth_us=" << elapsed[1]
+                << " lighting_us=" << elapsed[2] << " previews=" << PreviewKeys.size() << std::endl;
+        }
+    }
+    std::cout << "HAIR_RENDER_OWNER_GPU_PASS backend=Off quality=NativeAA slot_sequence=1,2,1" << std::endl;
 }

@@ -260,6 +260,8 @@ namespace VansEngine
 
         // Control
         void SetInputs(float throttle, float brake, float steer, float handbrake);
+        // Explicit restart/initialization; normal driving remains simulation-owned.
+        bool ResetPose(const PxTransform& pose, float forwardSpeed = 0.0f);
         bool SetGear(uint32_t gearIndex);
         bool SetAutomaticGear(bool enabled);
         void SetTuning(const VansVehicleTuning& tuning) { m_Tuning = tuning; }
@@ -542,6 +544,7 @@ namespace VansEngine
         VansPhysicsSystem* m_PhysicsSystem = nullptr;
         // The main thread publishes participation under SimulationMutex.
         bool m_SimulationEnabled = false;
+        float m_ParkingHoldSeconds = 0.0f;
 
         // Render node name for the car body mesh
         std::string m_BodyRenderNodeName;

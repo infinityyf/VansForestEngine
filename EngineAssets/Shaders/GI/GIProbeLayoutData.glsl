@@ -1,26 +1,32 @@
 #ifndef GI_PROBE_LAYOUT_DATA_GLSL
 #define GI_PROBE_LAYOUT_DATA_GLSL
 #include "GIProbeFrustum.h"
+#include "GIProbeLayoutBindings.h"
 #ifndef GI_LAYOUT_ACCESS
 #define GI_LAYOUT_ACCESS readonly
 #endif
 layout(set = GI_LAYOUT_SET, binding = GI_LAYOUT_BINDING, std430) GI_LAYOUT_ACCESS buffer GIProbeLayoutBuffer
 {
     uvec4 words[];
-} giLayout;
+} giLayout[GI_PROBE_LAYOUT_BUFFER_COUNT];
 const uint GI_INVALID_ADDRESS = 0xffffffffu;
 const uint GI_PARENT_CELL_BIT = 0x80000000u;
-bool GI_LayoutIsFixedWorld() { return giLayout.words[4].y == 0x46574447u; }
+#ifdef GI_LAYOUT_LOCAL_QUERY_CACHE
+// Private to one invocation and one immutable topology binding. No cross-frame cache.
+uint giLookupCachedRegion=GI_INVALID_ADDRESS,giLookupCachedNode=GI_INVALID_ADDRESS;
+vec3 giLookupCachedMinimum=vec3(0.0),giLookupCachedMaximum=vec3(0.0);
+#endif
+bool GI_LayoutIsFixedWorld() { return giLayout[GI_PROBE_LAYOUT_STATE].words[4].y == 0x46574447u; }
 // 页表只改变图集/历史地址，接收点可见性与状态仍使用稳定的逻辑 ID。
 uint GI_AtlasPhysicalProbe(uint region,uint probe)
 {
-    uint directory=giLayout.words[4].x;
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x;
     if(directory==0u)return probe; // 完整驻留布局使用恒等映射。
-    uvec4 entry=giLayout.words[directory+region];uint page=probe/256u;
+    uvec4 entry=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+region];uint page=probe/256u;
     if (entry.w == 0x4657534cu)
-        return probe < entry.z ? giLayout.words[directory+entry.x+probe/4u][probe%4u] : GI_INVALID_ADDRESS;
+        return probe < entry.z ? giLayout[GI_PROBE_LAYOUT_STATE].words[directory+entry.x+probe/4u][probe%4u] : GI_INVALID_ADDRESS;
     if(page>=entry.z)return 0xffffffffu;
-    uint layer=giLayout.words[directory+entry.x+page/4u][page%4u];
+    uint layer=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+entry.x+page/4u][page%4u];
     return layer==0xffffffffu?layer:layer*256u+probe%256u;
 }
 uint GI_ProbeStateAddress(uint region,uint probe)
@@ -32,9 +38,9 @@ uint GI_ProbeSlotGenerationAtPhysical(uint slot)
 {
     if (!GI_LayoutIsFixedWorld()) return 0u;
     if(slot==GI_INVALID_ADDRESS)return 0u;
-    uint directory=giLayout.words[4].x;
-    uint offset=giLayout.words[directory+1u].x;
-    return giLayout.words[directory+offset+slot].y;
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x;
+    uint offset=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+1u].x;
+    return giLayout[GI_PROBE_LAYOUT_STATE].words[directory+offset+slot].y;
 }
 uint GI_ProbeSlotGeneration(uint region,uint probe)
 {
@@ -44,23 +50,23 @@ uint GI_ProbeSlotGeneration(uint region,uint probe)
 uint GI_ProbeLogicalAtSlot(uint slot)
 {
     if(!GI_LayoutIsFixedWorld())return slot;
-    uint directory=giLayout.words[4].x;
-    uvec4 slots=giLayout.words[directory+1u];
-    return slot<slots.y?giLayout.words[directory+slots.x+slot].x:GI_INVALID_ADDRESS;
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x;
+    uvec4 slots=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+1u];
+    return slot<slots.y?giLayout[GI_PROBE_LAYOUT_STATE].words[directory+slots.x+slot].x:GI_INVALID_ADDRESS;
 }
-uint GI_LayoutRegionCount() { return giLayout.words[0].y; }
+uint GI_LayoutRegionCount() { return giLayout[GI_PROBE_LAYOUT_STATE].words[0].y; }
 uvec4 GI_LayoutRegionWord(uint region, uint slot)
-{ return giLayout.words[giLayout.words[0].z + region * 5u + slot]; }
+{ return giLayout[GI_PROBE_LAYOUT_STATE].words[giLayout[GI_PROBE_LAYOUT_STATE].words[0].z + region * 5u + slot]; }
 vec4 GI_LayoutRegionMin(uint region) { return uintBitsToFloat(GI_LayoutRegionWord(region, 0u)); }
 vec4 GI_LayoutRegionSize(uint region) { return uintBitsToFloat(GI_LayoutRegionWord(region, 1u)); }
 vec4 GI_LayoutRegionTrace(uint region) { return uintBitsToFloat(GI_LayoutRegionWord(region, 4u)); }
 bool GI_LayoutRegionUsesWorld(uint region) { return GI_LayoutRegionTrace(region).w>0.5; }
 uint GI_LayoutProbeCount(uint region) { return GI_LayoutRegionWord(region, 3u).w; }
 bool GI_LayoutRegionScrolls(uint region)
-{ return region < GI_LayoutRegionCount() && giLayout.words[3].w != 0u && giLayout.words[giLayout.words[3].w + region * 2u].w != 0u; }
+{ return region < GI_LayoutRegionCount() && giLayout[GI_PROBE_LAYOUT_STATE].words[3].w != 0u && giLayout[GI_PROBE_LAYOUT_STATE].words[giLayout[GI_PROBE_LAYOUT_STATE].words[3].w + region * 2u].w != 0u; }
 bool GI_LayoutRegionIsSparse(uint region)
-{ return region < GI_LayoutRegionCount() && (giLayout.words[0].x & (1u << region)) != 0u; }
-uvec3 GI_LayoutRingOffset(uint region) { return giLayout.words[giLayout.words[3].w + region * 2u].xyz; }
+{ return region < GI_LayoutRegionCount() && (giLayout[GI_PROBE_LAYOUT_STATE].words[0].x & (1u << region)) != 0u; }
+uvec3 GI_LayoutRingOffset(uint region) { return giLayout[GI_PROBE_LAYOUT_STATE].words[giLayout[GI_PROBE_LAYOUT_STATE].words[3].w + region * 2u].xyz; }
 // 参数 UBO 的固定作者边界不能覆盖运行时滚动后的查询范围。
 void GI_LayoutQueryBounds(uint region, inout ivec3 counts, inout vec3 minimum, inout vec3 size)
 {
@@ -75,7 +81,7 @@ void GI_LayoutBlendBounds(uint region, inout vec3 minimum, inout vec3 size)
     if (!GI_LayoutRegionScrolls(region)) return;
     vec4 gridMinimum = GI_LayoutRegionMin(region);
     size = GI_LayoutRegionSize(region).xyz - vec3(4.0 * gridMinimum.w);
-    vec3 center = uintBitsToFloat(giLayout.words[giLayout.words[3].w + region * 2u + 1u]).xyz;
+    vec3 center = uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_STATE].words[giLayout[GI_PROBE_LAYOUT_STATE].words[3].w + region * 2u + 1u]).xyz;
     minimum = center - size * 0.5;
 }
 uint GI_LayoutRegularAddress(uint region, ivec3 logical, ivec3 counts)
@@ -94,13 +100,13 @@ vec4 GI_LayoutPosition(uint region, uint localProbe)
         return vec4(minimum.xyz + (vec3(logical) + 0.5) * minimum.w, minimum.w);
     }
     uint globalProbe = GI_LayoutRegionWord(region, 3u).z + localProbe;
-    return uintBitsToFloat(giLayout.words[giLayout.words[1].z + globalProbe * 2u]);
+    return uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[giLayout[GI_PROBE_LAYOUT_STATE].words[1].z + globalProbe * 2u]);
 }
 // 同一帧所有世界查询共用无 jitter 主相机与基础间距；不改变任何固定世界位置。
 vec4 GI_FixedWorldView()
 {
-    uint directory=giLayout.words[4].x;
-    return uintBitsToFloat(giLayout.words[directory+giLayout.words[directory+2u].z+4u]);
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x;
+    return uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_STATE].words[directory+giLayout[GI_PROBE_LAYOUT_STATE].words[directory+2u].z+4u]);
 }
 float GI_FixedWorldQueryLevel(vec3 receivingPosition)
 {
@@ -124,13 +130,13 @@ float GI_LayoutVisibilityRange(uint region, uint localProbe)
         return length(vec3(spacing)) + 0.45 * spacing;
     }
     uint globalProbe = GI_LayoutRegionWord(region, 3u).z + localProbe;
-    return uintBitsToFloat(giLayout.words[giLayout.words[1].z + globalProbe * 2u + 1u].y);
+    return uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[giLayout[GI_PROBE_LAYOUT_STATE].words[1].z + globalProbe * 2u + 1u].y);
 }
 mat4 GI_FixedWorldViewProjection()
 {
-    uint directory=giLayout.words[4].x,frustum=directory+giLayout.words[directory+2u].z;
-    return mat4(uintBitsToFloat(giLayout.words[frustum]),uintBitsToFloat(giLayout.words[frustum+1u]),
-        uintBitsToFloat(giLayout.words[frustum+2u]),uintBitsToFloat(giLayout.words[frustum+3u]));
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x,frustum=directory+giLayout[GI_PROBE_LAYOUT_STATE].words[directory+2u].z;
+    return mat4(uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_STATE].words[frustum]),uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_STATE].words[frustum+1u]),
+        uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_STATE].words[frustum+2u]),uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_STATE].words[frustum+3u]));
 }
 bool GI_ProbeWithinStrictFrustum(uint region,uint probe,vec3 traceOffset)
 {
@@ -145,12 +151,12 @@ bool GI_ProbeWithinSupportEnvelope(uint region,uint probe,vec3 traceOffset)
 {
     if(!GI_LayoutIsFixedWorld())return true;
     if(region>=GI_LayoutRegionCount() || probe>=GI_LayoutProbeCount(region))return false;
-    uint directory=giLayout.words[4].x,frustum=directory+giLayout.words[directory+2u].z;
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x,frustum=directory+giLayout[GI_PROBE_LAYOUT_STATE].words[directory+2u].z;
     float reach=GI_LayoutVisibilityRange(region,probe),bias=GI_LayoutRegionSize(region).w;
     if(isnan(reach) || isinf(reach) || reach<0.0 || isnan(bias) || isinf(bias))return false;
     // reach 已由最终 leaf/parent stencil 加过 0.45*source spacing，不重复扩大 relocation。
     float radius=reach+max(bias,0.0);
-    vec2 guard=uintBitsToFloat(giLayout.words[frustum+5u]).xy;
+    vec2 guard=uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_STATE].words[frustum+5u]).xy;
     vec3 base=GI_LayoutPosition(region,probe).xyz;
     mat4 viewProjection=GI_FixedWorldViewProjection();
     return GI_ProbeCenterInSupportView(viewProjection,base,radius,guard) &&
@@ -160,11 +166,11 @@ bool GI_ProbeHasCurrentRequest(uint region,uint probe)
 {
     if(!GI_LayoutIsFixedWorld())return true;
     if(region>=GI_LayoutRegionCount() || probe>=GI_LayoutProbeCount(region))return false;
-    uint directory=giLayout.words[4].x,physical=GI_AtlasPhysicalProbe(region,probe);
-    uvec4 pool=giLayout.words[directory+1u];
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x,physical=GI_AtlasPhysicalProbe(region,probe);
+    uvec4 pool=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+1u];
     if(physical==GI_INVALID_ADDRESS || physical>=pool.y)return false;
-    uint frame=giLayout.words[directory+pool.z].z;
-    uvec4 slot=giLayout.words[directory+pool.x+physical];
+    uint frame=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+pool.z].z;
+    uvec4 slot=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+pool.x+physical];
     return frame!=0u && slot.x==probe && slot.z==frame;
 }
 bool GI_ProbeUpdateEligible(uint region,uint probe,vec3 traceOffset)
@@ -174,6 +180,10 @@ bool GI_ProbeUpdateEligible(uint region,uint probe,vec3 traceOffset)
 }
 uint GI_LayoutLocateRoot(uint region, vec3 worldPos)
 {
+#ifdef GI_LAYOUT_LOCAL_QUERY_CACHE
+    // A direct root lookup invalidates any leaf proof before replacing its bounds.
+    giLookupCachedNode=GI_INVALID_ADDRESS;
+#endif
     if (region >= GI_LayoutRegionCount() || any(isnan(worldPos)) || any(isinf(worldPos))) return GI_INVALID_ADDRESS;
     vec4 minimum = GI_LayoutRegionMin(region);
     vec3 size = GI_LayoutRegionSize(region).xyz;
@@ -187,15 +197,19 @@ uint GI_LayoutLocateRoot(uint region, vec3 worldPos)
     root -= uvec3(lessThan(worldPos, rootMinimum)) * uvec3(greaterThan(root, uvec3(0)));
     vec3 nextMinimum = fma(vec3(root + 1u), vec3(minimum.w), minimum.xyz);
     root += uvec3(greaterThanEqual(worldPos, nextMinimum)) * uvec3(lessThan(root + 1u, roots.xyz));
+#ifdef GI_LAYOUT_LOCAL_QUERY_CACHE
+    giLookupCachedMinimum=max(fma(vec3(root),vec3(minimum.w),minimum.xyz),minimum.xyz);
+    giLookupCachedMaximum=min(fma(vec3(root+1u),vec3(minimum.w),minimum.xyz),minimum.xyz+size);
+#endif
     uint node=GI_INVALID_ADDRESS;
     if(GI_LayoutIsFixedWorld())
     {
         uint hash=root.x*73856093u^root.y*19349663u^root.z*83492791u;
         hash^=hash>>16u;hash*=0x7feb352du;hash^=hash>>15u;hash*=0x846ca68bu;hash^=hash>>16u;
-        uint mask=giLayout.words[4].w,slot=hash&mask;
+        uint mask=giLayout[GI_PROBE_LAYOUT_STATE].words[4].w,slot=hash&mask;
         for(uint hop=0u;hop<=mask;++hop)
         {
-            uvec4 entry=giLayout.words[giLayout.words[4].z+slot];
+            uvec4 entry=giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[giLayout[GI_PROBE_LAYOUT_STATE].words[4].z+slot];
             if(entry.w==GI_INVALID_ADDRESS)break;
             if(all(equal(entry.xyz,root))){node=entry.w;break;}
             slot=(slot+1u)&mask;
@@ -204,50 +218,69 @@ uint GI_LayoutLocateRoot(uint region, vec3 worldPos)
     else
     {
         uint address = roots.w + (root.z * roots.y + root.y) * roots.x + root.x;
-        node = giLayout.words[giLayout.words[0].w + address / 4u][address % 4u];
+        node = giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[giLayout[GI_PROBE_LAYOUT_STATE].words[0].w + address / 4u][address % 4u];
     }
     return node;
 }
 uint GI_LayoutLocateNode(uint region, vec3 worldPos)
 {
+#ifdef GI_LAYOUT_LOCAL_QUERY_CACHE
+    // The exact half-open domain follows the same root and octant comparisons below.
+    if(giLookupCachedNode!=GI_INVALID_ADDRESS && region==giLookupCachedRegion &&
+        all(greaterThanEqual(worldPos,giLookupCachedMinimum)) && all(lessThan(worldPos,giLookupCachedMaximum)))
+        return giLookupCachedNode;
+#endif
     uint node = GI_LayoutLocateRoot(region, worldPos);
     if (node == GI_INVALID_ADDRESS) return GI_INVALID_ADDRESS;
     uint maxDepth = min(GI_LayoutRegionWord(region, 3u).x, 24u);
     for (uint depth = 0u; node != GI_INVALID_ADDRESS && depth <= maxDepth; ++depth)
     {
-        uvec4 entry = giLayout.words[giLayout.words[1].x + node * 2u];
+        uvec4 entry = giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[giLayout[GI_PROBE_LAYOUT_STATE].words[1].x + node * 2u];
+#ifdef GI_LAYOUT_LOCAL_QUERY_CACHE
+        giLookupCachedRegion=region;
+        giLookupCachedNode=node;
+#endif
         if ((entry.x & 0x80000000u) != 0u)
             return node;
         uvec3 upper = uvec3(greaterThanEqual(worldPos, uintBitsToFloat(entry.yzw)));
+#ifdef GI_LAYOUT_LOCAL_QUERY_CACHE
+        vec3 split=uintBitsToFloat(entry.yzw);
+        bvec3 high=greaterThanEqual(worldPos,split);
+        giLookupCachedMinimum=mix(giLookupCachedMinimum,max(giLookupCachedMinimum,split),high);
+        giLookupCachedMaximum=mix(min(giLookupCachedMaximum,split),giLookupCachedMaximum,high);
+#endif
         node = entry.x + upper.x + 2u * upper.y + 4u * upper.z;
     }
+#ifdef GI_LAYOUT_LOCAL_QUERY_CACHE
+    giLookupCachedNode=GI_INVALID_ADDRESS;
+#endif
     return GI_INVALID_ADDRESS;
 }
 uint GI_LayoutNodeLeaf(uint node)
 {
     if (node == GI_INVALID_ADDRESS) return GI_INVALID_ADDRESS;
-    uint entry = giLayout.words[giLayout.words[1].x + node * 2u].x;
+    uint entry = giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[giLayout[GI_PROBE_LAYOUT_STATE].words[1].x + node * 2u].x;
     return entry == GI_INVALID_ADDRESS || (entry & GI_PARENT_CELL_BIT) == 0u ? GI_INVALID_ADDRESS : entry & 0x7fffffffu;
 }
 uvec2 GI_LayoutNodeLighting(uint node)
-{ return giLayout.words[giLayout.words[1].x + node * 2u + 1u].xy; }
+{ return giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[giLayout[GI_PROBE_LAYOUT_STATE].words[1].x + node * 2u + 1u].xy; }
 uint GI_LayoutNodeNeighborCell(uint node)
 {
-    uint encoded=giLayout.words[giLayout.words[1].x + node * 2u + 1u].z;
+    uint encoded=giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[giLayout[GI_PROBE_LAYOUT_STATE].words[1].x + node * 2u + 1u].z;
     return encoded==0u?GI_INVALID_ADDRESS:GI_PARENT_CELL_BIT|(encoded-1u);
 }
 uint GI_LayoutLocateLeaf(uint region, vec3 worldPos)
 { return GI_LayoutNodeLeaf(GI_LayoutLocateNode(region, worldPos)); }
 uint GI_LayoutCellAddress(uint cell)
 {
-    uint base = (cell & GI_PARENT_CELL_BIT) != 0u ? giLayout.words[3].y : giLayout.words[1].y;
+    uint base = (cell & GI_PARENT_CELL_BIT) != 0u ? giLayout[GI_PROBE_LAYOUT_STATE].words[3].y : giLayout[GI_PROBE_LAYOUT_STATE].words[1].y;
     return base + (cell & 0x7fffffffu) * 4u;
 }
 vec4 GI_LayoutCellMinimum(uint cell)
-{ return uintBitsToFloat(giLayout.words[GI_LayoutCellAddress(cell)]); }
+{ return uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[GI_LayoutCellAddress(cell)]); }
 uint GI_LayoutCellProbe(uint region, uint leaf, uint corner)
 {
-    uint globalProbe = giLayout.words[GI_LayoutCellAddress(leaf) + 1u + corner / 4u][corner % 4u];
+    uint globalProbe = giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[GI_LayoutCellAddress(leaf) + 1u + corner / 4u][corner % 4u];
     return globalProbe == GI_INVALID_ADDRESS ? GI_INVALID_ADDRESS : globalProbe - GI_LayoutRegionWord(region, 3u).z;
 }
 // Read the two immutable probe words once when consuming all eight corners.
@@ -255,8 +288,8 @@ void GI_LayoutCellProbes(uint region, uint cell, out uvec4 lower, out uvec4 uppe
 {
     uint address = GI_LayoutCellAddress(cell);
     uint base = GI_LayoutRegionWord(region, 3u).z;
-    uvec4 globalLower = giLayout.words[address + 1u];
-    uvec4 globalUpper = giLayout.words[address + 2u];
+    uvec4 globalLower = giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[address + 1u];
+    uvec4 globalUpper = giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[address + 2u];
     lower = mix(globalLower - base, globalLower, equal(globalLower, uvec4(GI_INVALID_ADDRESS)));
     upper = mix(globalUpper - base, globalUpper, equal(globalUpper, uvec4(GI_INVALID_ADDRESS)));
 }
@@ -271,14 +304,14 @@ void GI_LayoutCellWeights(uint leaf, vec3 fraction, out vec4 lower, out vec4 upp
         if (corner < 4u) lower[corner] = blend.x * blend.y * blend.z;
         else upper[corner - 4u] = blend.x * blend.y * blend.z;
     }
-    uint stencil = giLayout.words[GI_LayoutCellAddress(leaf) + 3u].w;
+    uint stencil = giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[GI_LayoutCellAddress(leaf) + 3u].w;
     if (stencil == GI_INVALID_ADDRESS) return;
     vec4 cornerLower = lower, cornerUpper = upper;
-    uint address = giLayout.words[1].w + stencil * 16u;
+    uint address = giLayout[GI_PROBE_LAYOUT_STATE].words[1].w + stencil * 16u;
     for (uint slot = 0u; slot < 8u; ++slot)
     {
-        float weight = dot(uintBitsToFloat(giLayout.words[address + slot * 2u]), cornerLower)
-            + dot(uintBitsToFloat(giLayout.words[address + slot * 2u + 1u]), cornerUpper);
+        float weight = dot(uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[address + slot * 2u]), cornerLower)
+            + dot(uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[address + slot * 2u + 1u]), cornerUpper);
         if (slot < 4u) lower[slot] = weight;
         else upper[slot - 4u] = weight;
     }

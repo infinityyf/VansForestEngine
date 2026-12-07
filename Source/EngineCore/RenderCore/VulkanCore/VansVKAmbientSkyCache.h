@@ -12,21 +12,40 @@ namespace VansGraphics
     class VansComputeShader;
     class VansGIMemoryPublication;
     class VansVKDevice;
-    class VansRuntimeRenderTextureManager;
+    class VansGIWorld;
+    class VansTexture;
+    class VansVKImage;
+    struct VansAmbientSkyFrameWork;
     struct GIAmbientSkyCacheSettings;
 
-    // 缓存生命周期只在既有设备维护安全点执行；纹理分配仍归运行时注册表所有。
+    // 图片和采样参数由缓存拥有，生命周期沿用设备维护安全点。
     struct VansVKAmbientSkyCache
     {
-        static constexpr const char* TextureX = "Runtime.AmbientSkyCache.X";
-        static constexpr const char* TextureY = "Runtime.AmbientSkyCache.Y";
-        static constexpr const char* TextureZ = "Runtime.AmbientSkyCache.Z";
+        VansVKAmbientSkyCache();
+        ~VansVKAmbientSkyCache();
+
+        struct FrameInput
+        {
+            const GIAmbientSkyCacheSettings& settings;
+            const VansGIWorld* world;
+            VkDescriptorSetLayout globalLayout;
+            VkDescriptorSet globalSet;
+            glm::vec3 cameraPosition;
+            uint32_t slot;
+            uint32_t debugMode;
+            bool asyncCompute;
+            bool logUpdate;
+        };
 
         void Initialize(VansVKDevice& device, VansVKCommandBuffer& command,
-            VansRuntimeRenderTextureManager& textures, const GIAmbientSkyCacheSettings& settings,
-            const glm::vec3& cameraPosition, bool hasWorld);
-        void Destroy(VkDevice device, VansRuntimeRenderTextureManager& textures);
-        void RefreshMemory(const VansRuntimeRenderTextureManager& textures) const;
+            const GIAmbientSkyCacheSettings& settings, const glm::vec3& cameraPosition, bool hasWorld);
+        void Destroy(VkDevice device);
+        void RecordUpdate(VansVKCommandBuffer& command, const FrameInput& input, VansAmbientSkyFrameWork& work);
+        void ResolveRecordedFrame(bool submitted);
+        void Invalidate();
+        bool HasRecordedFrame() const { return m_FrameRecorded; }
+        std::array<VansVKImage*, 3> GetImages() const;
+        const VansVKBuffer& InfoBuffer(uint32_t slot) const { return info[slot]; }
 
         VansComputeShader* shader = nullptr;
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
@@ -38,6 +57,9 @@ namespace VansGraphics
         bool initialized = false;
         uint32_t frameOffset = 0u;
     private:
+        void RefreshMemory() const;
+        std::array<std::unique_ptr<VansTexture>, 3> m_Images;
+        bool m_FrameRecorded = false;
         std::shared_ptr<VansGIMemoryPublication> m_MemoryPublication;
     };
 }

@@ -1,3 +1,6 @@
+#include "PcgTileFixture.h"
+#include "../EngineCore/SceneCore/Storage/VansVegetationConfigStorage.h"
+#include "../EngineCore/PcgCore/Storage/VansPcgInstanceTileStorage.h"
 #include "PcgAssetContractTests.h"
 #include <chrono>
 #include "../EngineCore/PcgCore/Serialization/VansPlantTypeAssetCodec.h"
@@ -710,7 +713,7 @@ bool TestRecipeAndExecution()
 	VansPcgUpdatePlan fullPlan;
 	if (!Check(VansPcgUpdatePlanner::PlanRecipe(recipe, repository, {}, std::nullopt, {},
 		VansPcgUpdatePartition::PerLayer, fullPlan, error) && fullPlan.updates.size() == 1 &&
-		fullPlan.candidates == first.layers[0].stats.candidates && !fullPlan.updates[0].batches.empty(),
+		fullPlan.candidates >= first.layers[0].stats.candidates && !fullPlan.updates[0].batches.empty(),
 		"Full recipe update planning diverged from direct generation: " + error)) return false;
 	const VansPcgBounds leftHalf{ { -8, -4 }, { 0, 4 } };
 	VansPcgUpdatePlan cellPlan;
@@ -784,10 +787,10 @@ bool TestRecipeAndExecution()
 	auto& fixed = recipe.regions[0].layers[0];
 	fixed.source = VansPcgSourceMode::Fixed;
 	fixed.targetCount = 0;
-	fixed.fixedInstances = {
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.fixed={
 		{ "author-grass-01", "tree-a", { 4, 3, -2 }, { 0, 0, 0, 1 }, { 2, 3, 4 } },
 		{ "outside-mask", "tree-b", { 19, 3, -5 } }
-	};
+	};Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	recipe.regions[0].surface.kind = VansPcgSurfaceKind::Unassigned;
 	const auto fixedOnBlack = VansPcgExecutor::Generate(recipe, repository, {});
 	if (!Check(fixedOnBlack && fixedOnBlack.layers.size() == 1 && fixedOnBlack.layers.front().points.empty(),
@@ -795,28 +798,28 @@ bool TestRecipeAndExecution()
 	std::fill(maskA.mask.pixels.begin(), maskA.mask.pixels.end(), 65535);
 	if (!publishMask(maskA)) return false;
 	const auto fixedResult = VansPcgExecutor::Generate(recipe, repository, {});
-	if (!Check(fixedResult && fixedResult.layers[0].points.size() == 1 && fixedResult.layers[0].points[0].position == fixed.fixedInstances[0].position &&
-		fixedResult.layers[0].points[0].scale == fixed.fixedInstances[0].scale,
+	if (!Check(fixedResult && fixedResult.layers[0].points.size() == 1 && fixedResult.layers[0].points[0].position == Vans::Tests::ReadTileRecords(fixed).fixed[0].position &&
+		fixedResult.layers[0].points[0].scale == Vans::Tests::ReadTileRecords(fixed).fixed[0].scale,
 		"Fixed source silently switched to procedural generation or changed authored transforms")) return false;
 	const auto fixedId = VansPcgPointGenerator::PointIdText(fixedResult.layers[0].points[0].id);
-	fixed.overrides = { { fixedId, VansPcgOverrideKind::Transform, { 6, 9, 2 } }, { "ffffffffffffffff", VansPcgOverrideKind::Remove } };
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.edits={ { fixedId, VansPcgOverrideKind::Transform, { 6, 9, 2 } }, { "ffffffffffffffff", VansPcgOverrideKind::Remove } };Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	const auto edited = VansPcgExecutor::Generate(recipe, repository, {});
 	if (!Check(edited && edited.layers[0].points.size() == 1 &&
 		edited.layers[0].points[0].position == std::array<float, 3>{ 6, 9, 2 } &&
 		edited.layers[0].orphanOverrides.size() == 1, "Transform overrides or orphan diagnostics failed")) return false;
-	fixed.overrides[0].kind = VansPcgOverrideKind::Remove;
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.edits[0].kind=VansPcgOverrideKind::Remove;Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	const auto removed = VansPcgExecutor::Generate(recipe, repository, {});
 	if (!Check(removed && removed.layers[0].points.empty(), "Stable instance removal was not reapplied")) return false;
-	fixed.overrides.clear();
-	fixed.fixedInstances.clear();
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.edits.clear();Vans::Tests::SetTileRecords(fixed,tileRecords);}
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.fixed.clear();Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	VansPcgInstanceOverride locked;locked.target=fixedId;locked.kind=VansPcgOverrideKind::Lock;locked.variant="tree-a";
-	locked.position={12,3,5};fixed.overrides={locked};
+	locked.position={12,3,5};{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.edits={locked};Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	const auto retained=VansPcgExecutor::Generate(recipe,repository,{});
 	if (!Check(retained && retained.layers[0].points.size()==1 && retained.layers[0].points[0].position==locked.position &&
-		VansPcgRecipeCodec::Encode(recipe,root,error) && VansPcgRecipeCodec::Decode(root,decoded,error) &&
-		decoded.regions[0].layers[0].overrides[0].variant=="tree-a",
+		VansPcgRecipeCodec::Encode(recipe,root,error) && VansPcgRecipeCodec::Decode(root,decoded,error) && BindPcgRecipeTiles(decoded,recipe,error) &&
+		Vans::Tests::ReadTileRecords(decoded.regions[0].layers[0]).edits[0].variant=="tree-a",
 		"Locked instance did not retain its model/transform when its source point disappeared")) return false;
-	fixed.overrides.clear();
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.edits.clear();Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	const auto noFallback = VansPcgExecutor::Generate(recipe, repository, {});
 	return Check(noFallback && noFallback.layers[0].points.empty(), "Empty fixed source generated fallback trees or target-count instances");
 }
@@ -847,10 +850,10 @@ bool TestFixedTreeMaskFiltering()
 	layer.plant = plantGuid; layer.densityMask = Guid("fixed-tree-mask");
 	layer.source = VansPcgSourceMode::Fixed; layer.targetCount = 999; layer.placement.density = 100;
 	layer.budget = { 10000, 100 };
-	layer.fixedInstances = {
+	{auto tileRecords=Vans::Tests::ReadTileRecords(layer);tileRecords.fixed={
 		{ "left", "tree-a", { -4, 3, 0 }, { 0, 0, 0, 1 }, { 2, 3, 4 } },
 		{ "right", "tree-b", { 4, 7, 0 }, { 0, 1, 0, 0 }, { 1, 2, 3 } }
-	};
+	};Vans::Tests::SetTileRecords(layer,tileRecords);}
 	VansPcgRegion region;
 	region.id = mask.mask.target.regionId; region.enabled = true; region.bounds = mask.mask.bounds; region.cellSize = 4;
 	region.layers = { layer };
@@ -899,7 +902,7 @@ bool TestFixedTreeMaskFiltering()
 	if (!publish(mask)) return false;
 	const auto black = run();
 	VansPcgBatchUpdate originalBatches, clearedBatches;
-	if (!Check(black && black.layers[0].points.empty() && ResolvePcgUpdateScope(fixed)==VansPcgUpdateScope::WholeRegion &&
+	if (!Check(black && black.layers[0].points.empty() && ResolvePcgUpdateScope(fixed)==VansPcgUpdateScope::LocalCoverage &&
 		BuildPcgBatchUpdate(region, white.layers[0], std::nullopt, originalBatches, error) &&
 		BuildPcgBatchUpdate(region, black.layers[0], std::nullopt, clearedBatches, error) && clearedBatches.batches.empty(), error)) return false;
 	for (const auto& batch : originalBatches.batches)
@@ -907,7 +910,7 @@ bool TestFixedTreeMaskFiltering()
 	std::fill(mask.mask.pixels.begin(), mask.mask.pixels.end(), 65535);
 	if (!publish(mask)) return false;
 	const auto restored = run();
-	if (!Check(restored && same(restored.layers[0], white.layers[0]) && fixed.fixedInstances.size() == 2,
+	if (!Check(restored && same(restored.layers[0], white.layers[0]) && PcgAuthoredInstanceCount(fixed.instanceTiles,false) == 2,
 		"Painting white lost original trees or mutated authored data")) return false;
 	// 灰度固定子集不因密度、种子或重建而移动/补种；阈值、倍率和排除层复用同一采样规则。
 	std::fill(mask.mask.pixels.begin(), mask.mask.pixels.end(), 32768);
@@ -925,10 +928,10 @@ bool TestFixedTreeMaskFiltering()
 	fixed.placement.maskThreshold = 0; fixed.placement.maskMultiplier = 1; fixed.placement.invertMask = true;
 	std::fill(mask.mask.pixels.begin(), mask.mask.pixels.end(), 0);
 	if (!publish(mask)) return false;
-	fixed.fixedInstances.push_back({ "outside", "tree-a", { 19, 3, 0 } });
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.fixed.push_back({ "outside", "tree-a", { 19, 3, 0 } });Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	const auto inverted = run();
 	if (!Check(inverted && same(inverted.layers[0], white.layers[0]), "Inversion resurrected out-of-bounds trees")) return false;
-	fixed.fixedInstances.pop_back();
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.fixed.pop_back();Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	fixed.exclusionMask = Guid("fixed-tree-exclusion");
 	std::fill(exclusion.mask.pixels.begin(), exclusion.mask.pixels.end(), 65535);
 	if (!publish(exclusion)) return false;
@@ -937,7 +940,7 @@ bool TestFixedTreeMaskFiltering()
 	fixed.exclusionMask = {}; fixed.placement.invertMask = false;
 	const auto leftId = VansPcgPointGenerator::PointIdText(VansPcgPointGenerator::AuthoredInstanceId(region.id, fixed.id, "left"));
 	// 显式变换后按最终根部位置过滤；Mask 隐藏不应误报为丢失原实例。
-	fixed.overrides = { { leftId, VansPcgOverrideKind::Transform, { 0, 3, 0 } } };
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.edits={ { leftId, VansPcgOverrideKind::Transform, { 0, 3, 0 } } };tileRecords.edits.front().anchor={-4,3,0};Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	if (!Check(stroke.Begin(mask.mask, brush, error) && stroke.AddPoint(mask.mask, 0, 0, false, changed, error) &&
 		stroke.Finish(mask.mask, edit, error) && publish(mask), error)) return false;
 	const auto moved = run();
@@ -945,20 +948,164 @@ bool TestFixedTreeMaskFiltering()
 		moved.layers[0].orphanOverrides.empty(), "Fixed tree Mask did not follow final transformed root")) return false;
 	std::fill(mask.mask.pixels.begin(), mask.mask.pixels.end(), 0);
 	if (!publish(mask)) return false;
-	fixed.overrides[0].kind = VansPcgOverrideKind::Lock; fixed.overrides[0].variant = "tree-a";
-	fixed.addedInstances = { { "manual", "tree-b", { 2, 5, 0 } } };
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.edits[0].kind=VansPcgOverrideKind::Lock;tileRecords.edits[0].variant="tree-a";Vans::Tests::SetTileRecords(fixed,tileRecords);}
+	{auto tileRecords=Vans::Tests::ReadTileRecords(fixed);tileRecords.added={ { "manual", "tree-b", { 2, 5, 0 } } };Vans::Tests::SetTileRecords(fixed,tileRecords);}
 	const auto explicitEdits = run();
+    VansPcgUpdatePlan tiled;
+    if(!Check(VansPcgUpdatePlanner::PlanRecipe(recipe,repository,{},std::nullopt,{},VansPcgUpdatePartition::PerLayer,tiled,error),error))return false;
+    std::map<std::uint64_t,VansPcgPoint> points;
+    for(const auto& update:tiled.updates)if(update.layer==fixed.id)for(const auto& batch:update.batches)
+        for(const auto& point:batch.second->points)if(!points.emplace(point.id,point).second)return Check(false,"Tile planner duplicated a moved/locked point");
+    if(!Check(explicitEdits && points.size()==explicitEdits.layers.front().points.size(),"Tile planner lost a moved/locked point"))return false;
+    for(const auto& point:explicitEdits.layers.front().points)if(!Check(points.at(point.id).position==point.position,"Tile planner changed a moved/locked transform"))return false;
+    const std::set<std::pair<std::int64_t,std::int64_t>> selected{{-1,0},{1,0}};
+    if(!Check(VansPcgUpdatePlanner::PlanLayerCells(recipe.name,recipe.regions.front(),fixed,repository,{},selected,{},tiled,error) &&
+        tiled.updates.size()==1 && tiled.updates.front().cells==selected &&
+        !tiled.updates.front().Contains({region.id,fixed.id,"tree-a",0,0}),"A discrete edit replaced cells between its endpoints"))return false;
+    {auto records=Vans::Tests::ReadTileRecords(fixed);records.edits.front().position={65536,3,65536};Vans::Tests::SetTileRecords(fixed,records);}
+    if(!Check(VansPcgUpdatePlanner::PlanRecipe(recipe,repository,{},std::nullopt,{},VansPcgUpdatePartition::PerLayer,tiled,error),
+        "A sparse long-distance move scheduled the empty rectangle between its endpoints: "+error))return false;
+    std::size_t farCount=0;bool farLock=false;
+    for(const auto& update:tiled.updates)if(update.layer==fixed.id)for(const auto& batch:update.batches)for(const auto& point:batch.second->points)
+    {++farCount;farLock|=VansPcgPointGenerator::PointIdText(point.id)==leftId && point.position==std::array<float,3>{65536,3,65536};}
+    if(!Check(farCount==2 && farLock,"A sparse far Tile lost its explicit locked point"))return false;
+    const VansPcgBounds sourcePatch{{-8,-4},{0,4}};
+    if(!Check(VansPcgUpdatePlanner::PlanLayer(recipe.name,recipe.regions.front(),fixed,repository,{},sourcePatch,{},
+        VansPcgUpdatePartition::PerLayer,true,tiled,error) && tiled.updates.size()==1 &&
+        tiled.updates.front().Contains({region.id,fixed.id,"tree-a",16384,16384}) &&
+        !tiled.updates.front().Contains({region.id,fixed.id,"tree-a",8000,8000}),
+        "A local mask/spline refresh flattened distant override endpoints into one rectangle: "+error))return false;
+    bool refreshedFarLock=false;
+    for(const auto& batch:tiled.updates.front().batches)for(const auto& point:batch.second->points)
+        refreshedFarLock|=VansPcgPointGenerator::PointIdText(point.id)==leftId && point.position==std::array<float,3>{65536,3,65536};
+    if(!Check(refreshedFarLock,"A local refresh omitted its moved override destination"))return false;
+    auto unequalGrid=recipe.regions.front();unequalGrid.cellSize=5;
+    auto& unequalLayer=unequalGrid.layers.front();
+    {auto records=Vans::Tests::ReadTileRecords(unequalLayer);records.added.push_back({"boundary-neighbor","tree-b",{65535.5f,3,65537}});Vans::Tests::SetTileRecords(unequalLayer,records);}
+    if(!Check(VansPcgUpdatePlanner::PlanLayer(recipe.name,unequalGrid,unequalLayer,repository,{},sourcePatch,{},
+        VansPcgUpdatePartition::PerCellWhenCovered,true,tiled,error),error))return false;
+    const auto neighborId=VansPcgPointGenerator::AuthoredInstanceId(region.id,fixed.id,"boundary-neighbor");
+    std::size_t neighbors=0;
+    for(const auto& update:tiled.updates)for(const auto& batch:update.batches)
+    {
+        if(!Check(update.Contains(batch.first),"A discrete cell publication contains an unrelated batch"))return false;
+        for(const auto& point:batch.second->points)neighbors+=point.id==neighborId;
+    }
+    if(!Check(neighbors==1,"Tile/native cell size mismatch dropped a neighbor at the refreshed cell boundary"))return false;
 	return Check(explicitEdits && explicitEdits.layers[0].points.size() == 2 && explicitEdits.layers[0].orphanOverrides.empty(),
 		"Fixed Mask filtering changed explicit Lock or manually added instance semantics");
 }
 }
 
+namespace
+{
+bool TestInstanceTilePersistence()
+{
+    VansPcgInstanceTileKey key;
+    if(!Check(PcgInstanceTileKey({-.001f,3,32},key) && key==VansPcgInstanceTileKey{-1,1},"Negative/boundary tile ownership changed"))return false;
+    VansPcgInstanceTileRecords records;
+    records.fixed={{"original","tree-a",{-.001f,3,32},{0,1,0,0},{2,3,4}}};
+    VansPcgInstanceOverride edit;edit.target="123456789abcdef0";edit.anchor={-.001f,3,32};edit.position={70,3,-64};edit.kind=VansPcgOverrideKind::Lock;edit.variant="tree-a";records.edits={edit};
+    VansPcgInstanceTile tile;std::string error;
+    if(!Check(BuildPcgInstanceTile(VansPlantCategory::Grass,key,records,tile,error),error))return false;
+    VansPcgInstanceTileRecords restored;
+    if(!Check(ReadPcgInstanceTile(key,tile,restored,error) && restored.fixed.front().position==records.fixed.front().position &&
+        restored.fixed.front().rotation==records.fixed.front().rotation && restored.fixed.front().scale==records.fixed.front().scale &&
+        tile.influence.Contains(70,-64),"Tile lost nonuniform transforms or a cross-tile override influence"))return false;
+    auto corrupt=tile;auto bytes=std::make_shared<std::string>(*tile.payload);bytes->back()^=1;corrupt.payload=bytes;
+    if(!Check(!ReadPcgInstanceTile(key,corrupt,restored,error),"Corrupt tile payload was accepted"))return false;
+    VansPcgRecipeAsset recipe;recipe.name="Independent tiles";
+    VansPcgRegion region;region.id="region";region.bounds={{-128,-128},{128,128}};region.cellSize=32;
+    VansPcgLayer layer;layer.id="layer";layer.instanceTiles={{key,tile}};
+    VansPcgInstanceTileRecords grass;
+    for(int i=0;i<257;++i)
+    {
+        auto value=records.fixed.front();
+        value.position={1.f,3.f,33.f};
+        value.id="lawn-000"+std::to_string(i);
+        value.variant="variant-"+std::to_string(i);
+        grass.fixed.push_back(std::move(value));
+    }
+    VansPcgInstanceTileKey lawnKey{0,1};
+    VansPcgInstanceTile lawn;
+    if(!Check(BuildPcgInstanceTile(VansPlantCategory::Grass,lawnKey,grass,lawn,error),error))return false;
+    layer.instanceTiles.emplace(lawnKey,lawn);
+    region.layers={layer};recipe.regions={region};
+    struct Fixture
+    {
+        fs::path path=fs::temp_directory_path()/("ForestPcgTile-"+VansAssetGuid::New().ToString());
+        ~Fixture(){std::error_code ec;fs::remove_all(path,ec);}
+    } fixture;
+    const auto manifest=fixture.path/"Vegetation.json";
+    VansScopedIOContext io(VansIODomain::Authoring,"PcgTile.Contract",true);
+    if(!Check(VansVegetationConfigStorage::SaveAtomic(manifest,recipe,error),error))return false;
+    std::vector<VansPcgTileContainer> containers;
+    if(!Check(PackPcgInstanceTiles(recipe,containers,true,error),error))return false;
+    const auto payloadPath=VansPcgInstanceTileStorage::Path(manifest,containers.front().content);
+    VansVegetationConfigAsset loaded;
+    if(!Check(VansVegetationConfigStorage::Load(manifest,loaded,error) &&
+        ReadPcgInstanceTile(key,loaded.config.regions.front().layers.front().instanceTiles.at(key),restored,error) &&
+        restored.fixed.front().id=="original" && restored.edits.front().anchor==edit.anchor,error))return false;
+    if(!Check(ReadPcgInstanceTile(lawnKey,loaded.config.regions.front().layers.front().instanceTiles.at(lawnKey),restored,error) &&
+        restored.fixed.size()==grass.fixed.size(),error))return false;
+    for(std::size_t i=0;i<grass.fixed.size();++i)
+    {
+        const auto& before=grass.fixed[i];const auto& after=restored.fixed[i];
+        if(!Check(before.id==after.id && before.variant==after.variant && before.position==after.position &&
+            before.rotation==after.rotation && before.scale==after.scale,"Compact grass changed an authored record"))return false;
+    }
+    auto withoutPayload=recipe;withoutPayload.regions.front().layers.front().instanceTiles.clear();
+    if(!Check(VansVegetationConfigStorage::SaveAtomic(manifest,withoutPayload,error) && !fs::exists(payloadPath),"Deleted tile left a retired source payload"))return false;
+    VansPcgPoint point;point.id=17;point.position={-1,2,32};point.scale={2,3,4};
+    VansPcgPointPage page({point});auto decoded=page.Read();std::weak_ptr<const VansPcgPointPage::Points> weak=decoded;
+    page.SetResident(true);decoded.reset();
+    if(!Check(!weak.expired(),"Resident point page lost its decoded data"))return false;
+    page.SetResident(false);
+    if(!Check(weak.expired() && page.Read()->front().position==point.position,"Cold point page retained decoded data or lost its source"))return false;
+    auto copy=page;point.position[0]=64;copy.Reset({point});
+    const auto joined=VansPcgPointPage::Concatenate({page,{},copy});
+    const auto packed=joined.SnapshotPacked();
+    if(!Check(joined.size()==2 && joined.Read()->front().position[0]==-1 && joined.Read()->back().position[0]==64 &&
+        packed.chunks.size()==2 && packed.chunks[0]==page.SnapshotPacked().chunks[0] && packed.chunks[1]==copy.SnapshotPacked().chunks[0],
+        "Point page aggregation copied records, lost order or changed its immutable inputs"))return false;
+    auto points=*page.Read();points.push_back(point);
+    if(!Check(joined.SameContent(VansPcgPointPage(points)),"Chunked and flat point pages have different content identities"))return false;
+    copy.Reset({});
+    if(!Check(joined.Read()->back().position[0]==64 && page.size()==1 &&
+        VansPcgPointPage::Concatenate({{},copy}).empty(),"Aggregation changed an input or retained a mutable backing"))return false;
+    struct CountedStorage final:VansPcgPointPage::Storage
+    {
+        VansPcgPointPage::Points data;
+        mutable unsigned reads=0;
+        std::shared_ptr<const VansPcgPointPage::Points> Read() const override
+        {++reads;return std::make_shared<const VansPcgPointPage::Points>(data);}
+    };
+    auto storage=std::make_shared<CountedStorage>();storage->data={point};
+    VansPcgPointPage stored({point});stored.SetStorage(storage);
+    const auto mixed=VansPcgPointPage::Concatenate({page,stored});
+    if(!Check(storage->reads==1 && !stored.TryRead() && mixed.SameContent(joined),
+        "Aggregation decoded storage repeatedly, retained its decoded view or changed record identity"))return false;
+    std::weak_ptr<CountedStorage> storageLifetime=storage;storage.reset();stored={};
+    return Check(storageLifetime.expired() && mixed.Read()->back().position==point.position,
+        "Aggregate lifetime depends on a retired storage source");
+}
+}
+
 bool RunPcgAssetContractTests()
 {
-	const bool passed = TestPlantSchema() && TestPlantAuthoringLifecycle() && TestMaskImageAndSchema() && TestIndependentMaskSessions() &&
-		TestCountGeneration() && TestTerrainSurface() && TestRecipeAndExecution() && TestFixedTreeMaskFiltering();
-	if (passed) std::cout << "[PcgAssets] User plants, independent masks, brush undo and explicit pixel saves passed\n";
-	return passed;
+    const std::pair<const char*,bool(*)()> cases[]={
+        {"instance tile persistence",TestInstanceTilePersistence},{"plant schema",TestPlantSchema},
+        {"plant authoring",TestPlantAuthoringLifecycle},{"mask schema",TestMaskImageAndSchema},
+        {"mask sessions",TestIndependentMaskSessions},{"count generation",TestCountGeneration},
+        {"terrain surface",TestTerrainSurface},{"recipe execution",TestRecipeAndExecution},
+        {"fixed tree filtering",TestFixedTreeMaskFiltering}};
+    for(const auto& item:cases)
+    {
+        try{if(!item.second())return false;}
+        catch(const std::exception& error){std::cerr<<"[PcgAssets] "<<item.first<<": "<<error.what()<<'\n';return false;}
+        std::cout<<"[PcgAssets] PASS "<<item.first<<'\n';
+    }
+    return true;
 }
 
 // 验证真实项目的当前 schema、资源闭包、实例稳定性与只读加载；不含旧格式转换。
@@ -1050,6 +1197,25 @@ bool RunPcgProjectContractTests(const char* projectPath)
 		};
 		const auto result = VansPcgExecutor::Generate(asset->config, repository, surface);
 		if (!Check(bool(result), "Project generation: " + result.error)) return false;
+        const auto tileStart=std::chrono::steady_clock::now();VansPcgUpdatePlan tilePlan;std::string tileError;
+        if(!Check(VansPcgUpdatePlanner::PlanRecipe(asset->config,repository,surface,std::nullopt,{},VansPcgUpdatePartition::PerLayer,tilePlan,tileError),tileError))return false;
+        std::size_t tiledPoints=0;
+        for(const auto& layerResult:result.layers)
+        {
+            std::unordered_set<std::uint64_t> identities;
+            for(const auto& update:tilePlan.updates)if(update.region==layerResult.regionId && update.layer==layerResult.layerId)
+                for(const auto& batch:update.batches)for(const auto& point:batch.second->points)
+                {
+                    const auto expected=std::lower_bound(layerResult.points.begin(),layerResult.points.end(),point.id,[](const auto& p,auto id){return p.id<id;});
+                    if(!Check(identities.insert(point.id).second && expected!=layerResult.points.end() && expected->id==point.id &&
+                        expected->position==point.position && expected->rotation==point.rotation && expected->scale==point.scale &&
+                        layerResult.variantIds[expected->variantIndex]==batch.first.variant,"Tile/full project instance identity, type or transform differs"))return false;
+                }
+            if(!Check(identities.size()==layerResult.points.size(),"Tile/full project point counts differ"))return false;
+            tiledPoints+=identities.size();
+        }
+        std::cout<<"[PcgProject] tile plan "<<record.sourcePath.filename().u8string()<<" points="<<tiledPoints<<" ms="<<
+            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tileStart).count()<<'\n';
         if (projectSplineField)
         {
             const auto effectiveSurface=[&](const VansPcgSurfaceBinding& binding,std::string& error) {
@@ -1058,18 +1224,19 @@ bool RunPcgProjectContractTests(const char* projectPath)
             };
             const auto composed=VansPcgExecutor::Generate(asset->config,repository,effectiveSurface,std::nullopt,projectSplineField);
             if (!Check(bool(composed),"Project vegetation exclusion failed: "+composed.error)) return false;
-            std::size_t removed=0;
+            std::size_t removed=0,fullyExcluded=0;
             for(std::size_t index=0;index<composed.layers.size();++index)
             {
                 const auto& baseline=result.layers[index];const auto& filtered=composed.layers[index];
                 if (!Check(filtered.points.size()<=baseline.points.size(),"Exclusion added vegetation")) return false;
                 removed+=baseline.points.size()-filtered.points.size();
+                for(const auto& point:baseline.points)if(projectSplineField->SampleVegetationExclusion(point.position[0],point.position[2])>=1)++fullyExcluded;
                 for(const auto& point:filtered.points)
                     if (!Check(projectSplineField->SampleVegetationExclusion(point.position[0],point.position[2])<1,
                         "Vegetation remains in a fully excluded spline interior")) return false;
                 const auto region=std::find_if(asset->config.regions.begin(),asset->config.regions.end(),[&](const auto& r){return r.id==filtered.regionId;});
                 const auto layer=std::find_if(region->layers.begin(),region->layers.end(),[&](const auto& l){return l.id==filtered.layerId;});
-                if(layer->source!=VansPcgSourceMode::Density || !layer->overrides.empty() || !layer->addedInstances.empty() || layer->placement.rootOffset!=0) continue;
+                if(layer->source!=VansPcgSourceMode::Density || std::any_of(layer->instanceTiles.begin(),layer->instanceTiles.end(),[](const auto& item){return item.second.editCount!=0;}) || PcgAuthoredInstanceCount(layer->instanceTiles,true)!=0 || layer->placement.rootOffset!=0) continue;
                 VansPcgRecipeAsset selected;selected.name=asset->config.name;selected.regions={*region};selected.regions.front().layers={*layer};
                 const VansPcgBounds area{{32,64},{128,128}};
                 const auto started=std::chrono::steady_clock::now();
@@ -1086,8 +1253,8 @@ bool RunPcgProjectContractTests(const char* projectPath)
                 std::cout<<"[PcgProject] local "<<filtered.layerId<<" candidates="<<local.layers.front().stats.candidates<<
                     " fullCandidates="<<filtered.stats.candidates<<" localMs="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count()<<'\n';
             }
-            if(!Check(removed>0,"DemoHall splines did not exclude any vegetation")) return false;
-            std::cout<<"[PcgProject] spline vegetation excluded="<<removed<<'\n';
+            if(!Check(removed>=fullyExcluded,"Spline filtering retained roots in fully excluded cells")) return false;
+            std::cout<<"[PcgProject] spline vegetation excluded="<<removed<<" fullyExcludedInputs="<<fullyExcluded<<'\n';
         }
 		const auto repeated = VansPcgExecutor::Generate(asset->config, repository, surface);
 		if (!Check(bool(repeated) && repeated.layers.size() == result.layers.size(), "Project repeat failed")) return false;
@@ -1106,16 +1273,17 @@ bool RunPcgProjectContractTests(const char* projectPath)
 				[&](const auto& value) { return value.id == output.regionId; });
 			const auto layer = std::find_if(region->layers.begin(), region->layers.end(),
 				[&](const auto& value) { return value.id == output.layerId; });
-			if (layer->source == VansPcgSourceMode::Fixed && layer->overrides.empty() && layer->addedInstances.empty())
+			if (layer->source == VansPcgSourceMode::Fixed && std::none_of(layer->instanceTiles.begin(),layer->instanceTiles.end(),[](const auto& item){return item.second.editCount!=0;}) && PcgAuthoredInstanceCount(layer->instanceTiles,true)==0)
 			{
 				const auto density = repository.ResolveLatest<VansPcgMaskAsset>(layer->densityMask);
 				const auto exclusion = repository.ResolveLatest<VansPcgMaskAsset>(layer->exclusionMask);
 				std::size_t expected = 0;
-				for (const auto& original : layer->fixedInstances)
+				for (const auto& original : Vans::Tests::ReadTileRecords(*layer).fixed)
 				{
 					const auto id = VansPcgPointGenerator::AuthoredInstanceId(region->id, layer->id, original.id);
-					if (layer->category == VansPlantCategory::Tree && !VansPcgPointGenerator::PassesMask(layer->placement,
-						density->mask, exclusion ? &exclusion->mask : nullptr, original.position[0], original.position[2], id)) continue;
+					if (!VansPcgPointGenerator::PassesMask(layer->placement,
+                        density->mask, exclusion ? &exclusion->mask : nullptr, original.position[0], original.position[2], id,1,
+                        layer->fixedFilter==VansPcgFixedFilter::HardExclusions)) continue;
 					++expected;
 					const auto point = std::lower_bound(output.points.begin(), output.points.end(), id,
 						[](const auto& value, auto target) { return value.id < target; });

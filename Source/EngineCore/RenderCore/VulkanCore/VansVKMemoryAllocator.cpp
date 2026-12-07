@@ -49,6 +49,8 @@ namespace VansGraphics
 		info.device           = device.GetLogicDevice();
 		info.instance         = device.GetInstance();
 		info.pVulkanFunctions = &vkFns;
+		// Bound unused tails in large-heap blocks under texture-heavy scene residency.
+		info.preferredLargeHeapBlockSize = 64ull * 1024 * 1024;
 		info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT
 		           | VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT;
 		if (memoryBudgetEnabled)
@@ -427,6 +429,28 @@ namespace VansGraphics
 		vmaGetAllocationMemoryProperties(m_Allocator,allocation,&properties);
 		return true;
 	}
+
+    std::string VansVKMemoryAllocator::BuildDetailedAllocationMap() const
+    {
+        if(!m_Allocator)return {};
+        char* data=nullptr;
+        vmaBuildStatsString(m_Allocator,&data,VK_TRUE);
+        const std::string result=data?data:"";
+        if(data)vmaFreeStatsString(m_Allocator,data);
+        return result;
+    }
+
+    void VansVKMemoryAllocator::SetAllocationDiagnosticName(VmaAllocation allocation,const char* name,bool overwrite)
+    {
+        if(!m_Allocator || !allocation)return;
+        if(!overwrite)
+        {
+            VmaAllocationInfo info{};
+            vmaGetAllocationInfo(m_Allocator,allocation,&info);
+            if(info.pName && *info.pName)return;
+        }
+        vmaSetAllocationName(m_Allocator,allocation,name);
+    }
 
 	VansGpuMemorySnapshot VansVKMemoryAllocator::QueryMemorySnapshot() const
 	{

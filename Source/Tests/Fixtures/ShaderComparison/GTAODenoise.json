@@ -1,0 +1,15 @@
+{
+  "readonly": [
+    "rawInput",
+    "edgeInput",
+    "normalInput",
+    "materialInput",
+    "positionInput"
+  ],
+  "outputs": {
+    "result": "e"
+  },
+  "requireNonzero": [
+    "result"
+  ]
+}

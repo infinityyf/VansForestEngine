@@ -16,6 +16,7 @@ namespace VansGraphics
 	public:
 		VkSampler m_Sampler;
 
+        // 相同完整状态共用引用；成功创建后必须由 DestroySampler 在退役时配对释放。
 		static bool CreateSampler(
 			VkDevice&				logical_device,
 			VkSampler&				sampler,
@@ -37,6 +38,7 @@ namespace VansGraphics
 		);
 
 		static void DestroySampler(VkDevice& logical_device, VkSampler& sampler);
+        // 同配置图像共享采样器；每次成功创建均须在图像退役后调用 DestroySampler。
 		static bool CreateImageSampler(VkDevice& device, VkSampler& sampler,
 			VkSamplerAddressMode addressMode, std::uint32_t mipLevels,
 			bool comparison = false, VkCompareOp compareOp = VK_COMPARE_OP_NEVER);

@@ -277,12 +277,12 @@ void TestBindingAndEvaluation()
     unmatchedMesh.m_SourceNodePath = "/Other";
     VansBindingContractRenderNode owner(device), exact(device), wrongPath(device),
         nameOnly(device), pathOnly(device), unmatched(device), noMesh(device), invalid(device);
-    exact.m_Mesh = &exactMesh;
-    wrongPath.m_Mesh = &wrongPathMesh;
-    nameOnly.m_Mesh = &nameMesh;
-    pathOnly.m_Mesh = &pathMesh;
-    unmatched.m_Mesh = &unmatchedMesh;
-    invalid.m_Mesh = &exactMesh;
+    exact.SetMesh(&exactMesh);
+    wrongPath.SetMesh(&wrongPathMesh);
+    nameOnly.SetMesh(&nameMesh);
+    pathOnly.SetMesh(&pathMesh);
+    unmatched.SetMesh(&unmatchedMesh);
+    invalid.SetMesh(&exactMesh);
     invalid.ShareTransform(UINT32_MAX);
     struct OwnedScene
     {
@@ -304,10 +304,10 @@ void TestBindingAndEvaluation()
         &exact, &wrongPath, &nameOnly, &pathOnly, &unmatched, &noMesh, &invalid};
     for (auto* node : observed)
     {
-        node->m_HasSkeletonBone = true;
-        node->m_AnimationEnabled = true;
-        node->m_VertexDeformationState = {VANS_VERTEX_FEATURE_SKELETAL_SKINNING,
-            &animation, &gpuBinding, 7, &idBuffer, &weightBuffer};
+        node->SetSkeletonBoneEnabled(true);
+        node->SetAnimationEnabled(true);
+        node->SetVertexDeformationState({VANS_VERTEX_FEATURE_SKELETAL_SKINNING,
+            &animation, &gpuBinding, 7, &idBuffer, &weightBuffer});
         node->ResetObservation();
     }
     const std::vector<VansRenderNode*> nodes{nullptr, &exact, &wrongPath, &nameOnly,
@@ -482,6 +482,37 @@ struct DescriptorObservation
     ~DescriptorObservation() { VansGraphics::vkUpdateDescriptorSets = originalDescriptorUpdate; }
 };
 
+struct ClothCommandObservation
+{
+    inline static ClothCommandObservation* active=nullptr;
+    PFN_vkCmdCopyBuffer copy=VansGraphics::vkCmdCopyBuffer;
+    PFN_vkCmdDispatch dispatch=VansGraphics::vkCmdDispatch;
+    bool sampling=false;
+    std::uint32_t copies=0,dispatches=0;
+    static VKAPI_ATTR void VKAPI_CALL Copy(VkCommandBuffer command,VkBuffer source,VkBuffer destination,
+        std::uint32_t count,const VkBufferCopy* regions)
+    {
+        if(active->sampling)++active->copies;
+        active->copy(command,source,destination,count,regions);
+    }
+    static VKAPI_ATTR void VKAPI_CALL Dispatch(VkCommandBuffer command,std::uint32_t x,std::uint32_t y,std::uint32_t z)
+    {
+        if(active->sampling)++active->dispatches;
+        active->dispatch(command,x,y,z);
+    }
+    ClothCommandObservation()
+    {
+        active=this;VansGraphics::vkCmdCopyBuffer=Copy;VansGraphics::vkCmdDispatch=Dispatch;
+    }
+    ~ClothCommandObservation()
+    {
+        VansGraphics::vkCmdCopyBuffer=copy;VansGraphics::vkCmdDispatch=dispatch;active=nullptr;
+    }
+    void Begin(){copies=dispatches=0;sampling=true;}
+    void End(){sampling=false;}
+};
+
+
 }
 
 void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot)
@@ -638,20 +669,27 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
         VansClothFrameInput input;input.instance=translation.Create(tiny,freeSettings,error);input.rootWorld=tinySource.model;
         Require(input.instance.IsValid(),error.c_str());
         VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);
+        Require(!translation.MeasureStretchRatio(input.instance),"Uninitialized Cloth fabricated a stretch sample");
         unsigned maximumSamples=0;
         for(unsigned tick=0;tick<180;++tick)
         {
-            Require(AdvanceClothFrame(translation,1.0/120,1.0/120,8,{input},error),error.c_str());
+            Require(translation.BeginAdvance(1.0/120,1.0/120,8,{input},error),error.c_str());
+            Require(!translation.MeasureStretchRatio(input.instance),"Pending Cloth exposed worker-owned diagnostic data");
+            Require(translation.CompleteAdvance(error),error.c_str());
             const auto& status=*translation.Diagnostics(input.instance);
             Require(status.state==VansClothInstanceState::Active && status.diagnostic.empty(),
                 ("Uniform free fall failed at tick "+std::to_string(tick)+": "+status.diagnostic).c_str());
-            Require(status.maximumStretchRatio<1.02f,"Uniform free fall deformed the tiny Cloth surface");
+            const auto stretch=translation.MeasureStretchRatio(input.instance);
+            Require(stretch && *stretch<1.02f,"Uniform free fall deformed the tiny Cloth surface");
+            Require(translation.MeasureStretchRatio(input.instance)==stretch,"Diagnostic read changed the completed Cloth sample");
             maximumSamples=std::max(maximumSamples,status.substeps);
         }
         std::cout<<"[ClothTranslation] maximumSamples="<<maximumSamples<<" finalY="
             <<translation.PresentationPositions(input.instance)->front().y<<" minimumEdge="<<tiny->minimumEdgeLength<<std::endl;
         Require(translation.PresentationPositions(input.instance)->front().y<-5,
             "Fine Cloth did not complete the free-fall motion");
+        Require(translation.Destroy(input.instance),"Completed Cloth could not retire its instance");
+        Require(!translation.MeasureStretchRatio(input.instance),"Retired Cloth exposed a stretch sample");
         std::cout<<"CLOTH_TRANSLATION_INVARIANT_PASS edgeMeters=.001 ticks=180 maximumSamples="<<maximumSamples<<'\n';
         VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
     }
@@ -791,6 +829,23 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
         VansRenderClothFrameData cached;
         Require(binding.BuildGpuFrame(*result,glm::mat4(1),settings.thickness,cached,error) && cached.geometry==frame.geometry,
             "Unchanged Cloth geometry was rebuilt instead of sharing immutable output");
+        if(frameIndex==0)
+        {
+            // GPU 缓存直接比较不可变 pose；改一项必须发布新几何，模式切换也不能误命中。
+            auto changed=*result;changed.front().x+=.01f;
+            VansRenderClothFrameData edited,cpuMode,cpuCached,gpuMode,gpuCached;
+            Require(binding.BuildGpuFrame(changed,glm::mat4(1),settings.thickness,edited,error) &&
+                edited.geometry!=frame.geometry && glm::vec3(edited.geometry->simulationParticles.front())==changed.front(),
+                "Cloth GPU pose cache ignored a changed particle");
+            Require(binding.BuildFrame(*result,glm::mat4(1),settings.thickness,cpuMode,error) &&
+                cpuMode.geometry->simulationParticles.empty() &&
+                binding.BuildFrame(*result,glm::mat4(1),settings.thickness,cpuCached,error) && cpuCached.geometry==cpuMode.geometry,
+                "Cloth CPU source cache was lost during a GPU-to-CPU transition");
+            Require(binding.BuildGpuFrame(*result,glm::mat4(1),settings.thickness,gpuMode,error) &&
+                !gpuMode.geometry->simulationParticles.empty() &&
+                binding.BuildGpuFrame(*result,glm::mat4(1),settings.thickness,gpuCached,error) && gpuCached.geometry==gpuMode.geometry,
+                "Cloth immutable GPU pose cache was lost during a CPU-to-GPU transition");
+        }
         frame.historyResetFrame=VansRenderFrameId(frameIndex==0?1:2);
         // A discontinuity first appears in an extracted frame which never
         // reaches RenderThread, followed by a recorded but rejected frame.
@@ -803,7 +858,7 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
             Require(binding.ApplyGeometry(packet),"Cloth geometry did not reach the common draw packet");
             if (slotBuffers[slot]) Require(slotBuffers[slot]==packet.geometry.vertexBuffer,"Cloth slot buffer was reallocated");
             slotBuffers[slot]=packet.geometry.vertexBuffer;
-            Require(packet.geometry.vertexBuffer!=mesh.GetVertexBufferParameter().Buffer,"Cloth overwrote the shared asset geometry");
+            Require(packet.geometry.vertexBuffer!=mesh.GetDrawGeometry().vertexBuffer,"Cloth overwrote the shared asset geometry");
             const auto history=writtenDescriptorBuffers.at({packet.descriptorSets[3],VERTEX_DEFORMATION_BINDING_PREVIOUS_WORLD_SSBO});
             auto& command=device.GetImmediateGraphicsCommandBuffer();
             Require(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Cloth command begin failed");
@@ -851,6 +906,7 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
         Require(low->hasSurfaceSkinning && low->cookParticles.size()==3,"GPU proxy fixture lost its simulated surface mapping");
         VansClothRenderBinding gpu(low),cpu(low);
         Require(gpu.Initialize(nativeDevice,descriptors.layout,descriptors.sets.front(),error),error.c_str());
+        VansRenderClothFrameData frozenFrame,frozenReference;
         std::vector<glm::vec4> lastAccepted;VansRenderFrameId lastReset;
         for(unsigned tick=0;tick<8;++tick)
         {
@@ -866,6 +922,7 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
             Require(gpu.BuildGpuFrame(positions,model,settings.thickness,frame,error),error.c_str());
             Require(cpu.BuildFrame(positions,model,settings.thickness,reference,error),error.c_str());
             frame.historyResetFrame=VansRenderFrameId(tick<4?1:2);
+            if(tick==7){frozenFrame=frame;frozenReference=reference;}
             RenderScope renderScope;const auto slot=tick%VansCommandRecordingConfig::MaximumFramesInFlight;
             Require(gpu.PrepareSlot(slot,frame,error),error.c_str());
             VansDrawPacket packet;packet.descriptorSets.resize(4);Require(gpu.ApplyGeometry(packet),"GPU proxy draw missing");
@@ -890,6 +947,41 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
             VansTests::CheckClothGpuHistory(static_cast<const std::uint8_t*>(readback.buffer.GetMappedPtr())+vertexBytes,previous);
             const bool accept=tick!=2 && tick!=5;gpu.ResolveRecordedFrame(accept);
             if(accept){lastAccepted=std::move(current);lastReset=frame.historyResetFrame;}
+        }
+        {
+            ClothCommandObservation commands;
+            // 两个槽先追平同一接受姿态，随后冻结帧和 history reset 都不应重发相同数据。
+            for(unsigned tick=8;tick<14;++tick)
+            {
+                if(tick==12)frozenFrame.historyResetFrame=VansRenderFrameId(3);
+                RenderScope renderScope;const auto slot=tick%VansCommandRecordingConfig::MaximumFramesInFlight;
+                Require(gpu.PrepareSlot(slot,frozenFrame,error),error.c_str());
+                VansFrameSubmitNode producer,consumer;
+                gpu.AppendUploadResources(producer);
+                gpu.AppendDrawResources(consumer);
+                if(tick>=10)Require(producer.resources.empty() && !consumer.resources.empty(),
+                    "Frozen Cloth published phantom writes or dropped live draw resources");
+                VansDrawPacket packet;packet.descriptorSets.resize(4);Require(gpu.ApplyGeometry(packet),"Frozen Cloth draw missing");
+                const auto history=writtenDescriptorBuffers.at({packet.descriptorSets[3],VERTEX_DEFORMATION_BINDING_PREVIOUS_WORLD_SSBO});
+                auto& command=device.GetImmediateGraphicsCommandBuffer();
+                Require(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Frozen Cloth record failed");
+                commands.Begin();VansClothRenderBinding::RecordUploads(command,{&gpu});commands.End();
+                if(tick>=10)Require(commands.copies==0 && commands.dispatches==0,"Frozen Cloth copied history or repeated deformation");
+                VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+                ready.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+                command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{ready});
+                const auto vertexBytes=source.vertexCount*24;
+                command.CopyBuffer(packet.geometry.vertexBuffer,readback.buffer.GetNativeBuffer(),0,0,vertexBytes);
+                command.CopyBuffer(history,readback.buffer.GetNativeBuffer(),0,vertexBytes,source.vertexCount*sizeof(glm::vec4));
+                Require(command.EndCommandBufferRecord() && VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(),nativeDevice,
+                    {command.GetVKCommandBuffer()},{},{},command.m_CommandBufferFinishSubmitFence),"Frozen Cloth readback failed");
+                Require(command.ResetCommandBuffer(false),"Frozen Cloth reset failed");
+                readback.buffer.InvalidateMappedRange(0,readback.buffer.GetBufferSize());
+                const auto current=VansTests::CheckClothGpuVertices(static_cast<const std::uint16_t*>(readback.buffer.GetMappedPtr()),frozenReference);
+                VansTests::CheckClothGpuHistory(static_cast<const std::uint8_t*>(readback.buffer.GetMappedPtr())+vertexBytes,current);
+                gpu.ResolveRecordedFrame(true);
+            }
+            std::cout<<"CLOTH_FROZEN_PUBLICATION_PASS slots=2 unchangedCopies=0 unchangedDispatches=0 phantomWrites=0 historyReset=preserved\n";
         }
         std::cout<<"CLOTH_GPU_SKIN_CACHE_PASS proxyParticles=3 renderVertices=4 stride=24 rotatingScaledRoot=1 rejectedFrames=2 bounds=conservative\n";
     }
@@ -1111,14 +1203,15 @@ void TestAnimationRenderBindingGpu(VansGraphics::VansVKDevice& device)
         VansAnimationNode animation("GpuDescriptorContract");
         VansMesh mesh;
         mesh.m_SourceNodeName = "Door";
-        renderNode.m_Mesh = &mesh;
+        renderNode.SetMesh(&mesh);
         animation.SetSkeleton(MakeSkeleton("gpu-contract"));
         Require(animation.SetController(MakeController(true)), "GPU fixture Controller rejected");
         binding.SetRenderNodes({&renderNode}, animation);
         // SceneBuild publishes skin resources after the initial node-track rebuild.
-        renderNode.m_HasSkeletonBone = renderNode.m_AnimationEnabled = true;
-        renderNode.m_VertexDeformationState = {VANS_VERTEX_FEATURE_SKELETAL_SKINNING,
-            &animation, &binding, 0, &binding.GetBoneIdBuffer(0), &binding.GetBoneWeightBuffer(0)};
+        renderNode.SetSkeletonBoneEnabled(true);
+        renderNode.SetAnimationEnabled(true);
+        renderNode.SetVertexDeformationState({VANS_VERTEX_FEATURE_SKELETAL_SKINNING,
+            &animation, &binding, 0, &binding.GetBoneIdBuffer(0), &binding.GetBoneWeightBuffer(0)});
         renderNode.CreateGpuDescriptors();
         DescriptorObservation observation;
         for (std::uint32_t slot = 0; slot < VansCommandRecordingConfig::MaximumFramesInFlight; ++slot)

@@ -1,8 +1,10 @@
 #pragma once
 #include "VansPcgExecutor.h"
+#include "VansPcgPointPage.h"
 #include <map>
 #include <optional>
 #include <tuple>
+#include <set>
 namespace Vans
 {
 struct VansPcgBatchKey
@@ -18,7 +20,7 @@ struct VansPcgBatchSource
     VansPcgBatchKey key;
     std::shared_ptr<const VansPlantTypeAsset> plant;
     float cellSize = 0;
-    std::vector<VansPcgPoint> points;
+    VansPcgPointPage points;
 };
 struct VansPcgBatchUpdate
 {
@@ -28,6 +30,8 @@ struct VansPcgBatchUpdate
     // 无范围表示替换整层，包括本次生成为空的所有旧批次。
     std::optional<VansPcgBounds> coverage;
     std::map<VansPcgBatchKey,std::shared_ptr<const VansPcgBatchSource>> batches;
+    // 离散编辑只替换这些完整渲染 cell，跨块移动不扩成中间的整片地图。
+    std::set<std::pair<std::int64_t,std::int64_t>> cells;
     bool Contains(const VansPcgBatchKey& key) const;
 };
 enum class VansPcgUpdateScope

@@ -3,7 +3,6 @@
 #include "../TerrainCore/VansTerrain.h"
 #include "../TerrainCore/VansTerrainRvtFeedback.h"
 #include "../PcgCore/VansPcgSplineFieldResources.h"
-#include "../VansShaderManager.h"
 #include "../VulkanCore/VansVKDevice.h"
 #include "../VulkanCore/VansRenderPass.h"
 #include "../../Util/VansProfiler.h"
@@ -15,15 +14,13 @@
 
 namespace VansGraphics
 {
-    std::vector<VansProjectedSplineDecalSource> VansScene::CollectProjectedSplineDecals(const VansVKDevice& device) const
+    std::vector<VansProjectedSplineDecalSource> VansScene::CollectProjectedSplineDecals(const VansVKDevice& device,
+        const VansProjectedSplineDecalPrograms& programs) const
     {
         const auto* field = m_SplineFieldResources ? m_SplineFieldResources->Snapshot() : nullptr;
         if (!field) return {};
         std::unordered_map<const VansRenderNode*, std::shared_ptr<const Vans::VansPcgSplineSurface>> splines;
         splines.reserve(m_SplineSurfaces.size());
-        auto& shaderManager = VansShaderManager::Get();
-        const auto* roadShader = shaderManager.FindGraphicsShader("RoadDecal");
-        const auto* splineShader = shaderManager.FindGraphicsShader("SplineDecal");
         for (const auto& [id, runtime] : m_SplineSurfaces)
         {
             const auto found = field->surfaces.find(id);
@@ -33,7 +30,7 @@ namespace VansGraphics
             const bool road = found->second->mode == Vans::VansPcgSplineSurfaceMode::RoadDecal;
             const auto* shader = runtime.node->m_Material->GetPassShader(
                 road ? VansPass::ROAD_DECAL_MODIFIER : VansPass::SPLINE_DECAL_MODIFIER);
-            if (shader && shader == (road ? roadShader : splineShader))
+            if (shader && shader == (road ? programs.road : programs.spline))
                 splines.emplace(runtime.node, found->second);
         }
         const auto& materials = device.GetCurrentRenderSceneSnapshot().materials;
@@ -85,16 +82,8 @@ namespace VansGraphics
         {
             // Capability readiness is independent of page residency. A cold
             // cache still owns every projected spline once its pipelines work.
-            auto* resolver = VansShaderManager::Get().FindGraphicsShader("TerrainRvtDecalResolve");
-            auto state = device->GetGlobalRenderStateData();
-            state.currentRenderPass = runtime.renderPass;
-            state.currentSubpass = runtime.subpass;
-            state.viewport = runtime.viewport;
-            state.scissor = runtime.scissor;
-            state.vertexInputAttributeDescriptions = nullptr;
-            state.vertexInputBindingDescriptions = nullptr;
-            available = resolver && command.EnsureGraphicsShader(
-                *resolver,state,{GetGlobalDescriptorSetLayout(),GetDecalPassLayout()});
+            available = m_TerrainRvtDecals->PrepareResolve(command, device->GetGlobalRenderStateData(), runtime,
+                GetGlobalDescriptorSetLayout(), GetDecalPassLayout());
             if (!available)
                 baseAxis = 0;
         }
@@ -103,7 +92,7 @@ namespace VansGraphics
         if (baseAxis)
         {
             VANS_PROFILE_SCOPE("Terrain RVT::PCG Contributors",Vans::ProfileCategory::CommandRecord);
-            sources = CollectProjectedSplineDecals(*device);
+            sources = CollectProjectedSplineDecals(*device, m_TerrainRvtDecals->ProjectedPrograms());
         }
         if (requestedOwnership && hasProjectedSplines && sources.empty())
         {
@@ -129,12 +118,13 @@ namespace VansGraphics
     {
         auto& device = *static_cast<VansVKDevice*>(m_GraphicsDevice);
         if (!m_TerrainRvtFeedback)
-            m_TerrainRvtFeedback = std::make_unique<VansTerrainRvtFeedback>(device);
+            m_TerrainRvtFeedback = std::make_unique<VansTerrainRvtFeedback>(
+                device.GetLogicDevice(), device.GetConfiguredFramesInFlight());
         auto* passes = VansRenderPassManager::GetInstance();
         const auto target = device.GetCurrentGBufferTargetSlot();
         const VkDeviceSize coverageBytes = m_TerrainRvtDecals
             ? m_TerrainRvtDecals->GetFeedbackCoverage().size() * sizeof(uint32_t) : sizeof(uint32_t);
-        if (!m_TerrainRvtFeedback->Prepare(command, slot, passes->GetGbuffer1(target),
+        if (!m_TerrainRvtFeedback->Prepare(command, slot, device.GetFrameRecordingSerial(), passes->GetGbuffer1(target),
             passes->GetGbuffer2(target), coverageBytes))
         {
             m_TerrainRvtOwnsProjectedSplines = false;
@@ -143,8 +133,7 @@ namespace VansGraphics
         return true;
     }
 
-    void VansScene::RecordTerrainRvtFeedback(VansVKCommandBuffer& command, uint32_t slot,
-        VansVKImage& receiver, VansVKImage& position)
+    void VansScene::RecordTerrainRvtFeedback(VansVKCommandBuffer& command, uint32_t slot)
     {
         auto* node = IsRenderNodeEnabledForCurrentFrame(m_TerrainRenderNode)
             ? static_cast<VansTerrainRenderNode*>(m_TerrainRenderNode) : nullptr;
@@ -156,12 +145,10 @@ namespace VansGraphics
         if (!m_TerrainRvtFeedback)
             throw std::logic_error("Terrain RVT feedback was not prepared before terrain draws.");
         const auto& view = device.GetCurrentRenderViewSnapshot();
-        const float focal = std::max(1.0f,
-            std::abs(view.projection[1][1]) * position.GetImageDimension().height * 0.5f);
         const auto* pcg = m_TerrainRvtDecals.get();
         static const std::vector<uint32_t> noCoverage;
-        m_TerrainRvtFeedback->Record(command, slot, receiver, position, rvt->worldSize,
-            1.0f / focal, device.GetTemporalUpscaleMipBias(), rvt->basePagesPerAxis,
+        m_TerrainRvtFeedback->Record(command, slot, device.GetFrameRecordingSerial(), rvt->worldSize,
+            view.projection[1][1], device.GetTemporalUpscaleMipBias(), rvt->basePagesPerAxis,
             pcg ? pcg->GetFeedbackBaseAxis() : 0,
             pcg ? pcg->GetFeedbackCoverage() : noCoverage,
             pcg ? pcg->GetFeedbackCoverageGeneration() : 0,
@@ -195,26 +182,8 @@ namespace VansGraphics
         const auto slot = device->GetFrameResourceSlot();
         if (!HasTerrainRvtDecalRoutes(slot))
             return;
-        VANS_GPU_SCOPE(command.GetVKCommandBuffer(),"Terrain RVT PCG Resolve");
-        auto* shader = VansShaderManager::Get().FindGraphicsShader("TerrainRvtDecalResolve");
-        if (!shader)
-            throw std::runtime_error("Terrain RVT decal resolve shader is unavailable.");
-        state.vertexInputAttributeDescriptions = nullptr;
-        state.vertexInputBindingDescriptions = nullptr;
-        const std::vector<VkDescriptorSetLayout> layouts{GetGlobalDescriptorSetLayout(),GetDecalPassLayout()};
-        if (!command.EnsureGraphicsShader(*shader,state,layouts))
-            throw std::runtime_error("Terrain RVT decal resolve pipeline is unavailable.");
-        command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,*shader,0,
-            {GetGlobalDescriptorSet(),GetDecalPassDescriptorSet(slot)},{});
-        command.BindGraphicsPipeline(*shader->GetGraphicsPipeline());
-        const auto resolve = m_TerrainRvtDecals->ResolveScissor(slot,state.viewport,state.scissor);
-        const bool narrower = resolve.offset.x != state.scissor.offset.x || resolve.offset.y != state.scissor.offset.y ||
-            resolve.extent.width != state.scissor.extent.width || resolve.extent.height != state.scissor.extent.height;
-        if (narrower)
-            command.SetScissor(0,{resolve});
-        command.Draw(3,1,0,0);
-        if (narrower)
-            command.SetScissor(0,{state.scissor});
+        m_TerrainRvtDecals->DrawResolve(command, slot, state, GetGlobalDescriptorSetLayout(), GetDecalPassLayout(),
+            GetGlobalDescriptorSet(), GetDecalPassDescriptorSet(slot));
     }
 
     void VansScene::FinishTerrainRvtDecals(bool accepted)
@@ -234,6 +203,20 @@ namespace VansGraphics
         if (m_TerrainRvtDecals)
             m_TerrainRvtDecals->AppendDiagnostics(diagnostics,
                 static_cast<VansVKDevice*>(m_GraphicsDevice)->GetFrameResourceSlot());
+    }
+
+    bool VansScene::GrowTerrainRvtFrameSlotsAtIdle(uint32_t framesInFlight)
+    {
+        return (!m_TerrainRvtFeedback || m_TerrainRvtFeedback->GrowFrameSlotsAtIdle(framesInFlight)) &&
+            (!m_TerrainRvtDecals || m_TerrainRvtDecals->GrowFrameSlotsAtIdle(framesInFlight));
+    }
+
+    void VansScene::ShrinkTerrainRvtFrameSlotsAtIdle(uint32_t framesInFlight, uint64_t sceneEpoch)
+    {
+        if (m_TerrainRvtFeedback)
+            m_TerrainRvtFeedback->ShrinkFrameSlotsAtIdle(framesInFlight, sceneEpoch);
+        if (m_TerrainRvtDecals)
+            m_TerrainRvtDecals->ShrinkFrameSlotsAtIdle(framesInFlight);
     }
 
     void VansScene::ResetTerrainRvtDecals()

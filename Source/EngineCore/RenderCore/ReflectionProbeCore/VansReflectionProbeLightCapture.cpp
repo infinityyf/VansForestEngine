@@ -328,13 +328,12 @@ namespace VansGraphics
                 command.DrawMesh(*node.m_Mesh, *m_MeshShader, 1);
             }
             if (auto* terrain = scene.GetReflectionBakeTerrain(); terrain && (cullingMask & TERRAIN_NODE))
-                terrain->DrawWorldShadow(command, state, matrix, matrix, layouts, sets);
+                terrain->DrawWorldShadow(command, state, scene.GetTerrainWorldShadowShader(), matrix, matrix, layouts, sets);
             if ((cullingMask & VEGETATION_NODE) && !treeBatches.empty())
             {
-                auto* shader = VansShaderManager::Get().FindGraphicsShader("TreeWorldShadow");
-                if (!shader) return false;
+                auto& shader = scene.GetTreeWorldShadowShader();
                 for (const auto& batch : treeBatches)
-                    if (!batch.system->RecordReflectionTrees(command, state, layouts, sets, *shader, *shader,
+                    if (!batch.system->RecordReflectionTrees(command, state, layouts, sets, shader, shader,
                         batch.bounds, matrix, nullptr, m_Device.GetFrameResourceSlot())) return false;
             }
         }

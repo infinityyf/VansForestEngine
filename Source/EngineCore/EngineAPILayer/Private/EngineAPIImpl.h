@@ -47,6 +47,7 @@ namespace Vans
 	class VansGameplayReplaySession;
 	class VansTerrainAuthoringSession;
 	class VansPcgMaskAuthoringSession;
+    class VansPcgRecipeAuthoringSession;
 	class VansPcgSplineAuthoringSession;
 	class VansNavigationAuthoringSession;
 	class VansSceneDocument;
@@ -381,7 +382,9 @@ namespace Vans::EditorAPI
 		bool CommitRainWeatherSettings() override;
 		PostProcessSettingsSnapshot GetPostProcessSettings() const override;
 		void ApplyPostProcessSettings(const PostProcessSettingsSnapshot& settings) override;
+		void ResetPostProcessSettings() override;
 		void CommitPostProcessSettings() override;
+        bool RefreshPostProcessPreviewFromDocument() override;
 		Vans::VansSceneEnvironmentSettingsConfig GetEnvironmentSettings() const override;
 		void ApplyEnvironmentSettings(const Vans::VansSceneEnvironmentSettingsConfig& settings) override;
 		void CommitEnvironmentSettings() override;
@@ -435,6 +438,7 @@ namespace Vans::EditorAPI
 			std::string propertyPointer,
 			Vans::VansSerializedValue value) const;
 		void SubmitCommand(std::unique_ptr<IVansEditorRuntimeCommand> command);
+        void PreviewPostProcessProfile(VansGraphics::VansPostProcessProfile profile);
 		void StepRuntimeVehicle(float deltaTimeSeconds);
 		std::shared_ptr<VansEditorSceneQuery> m_EditorSceneQueryCache;
 		std::shared_ptr<VansEditorPreviewRegistry> m_EditorPreviewRegistry;
@@ -465,6 +469,7 @@ namespace Vans::EditorAPI
 		PcgEditorOperationResult RequestPcgSplinePreview();
 		PcgEditorOperationResult FinishPcgSplineEdit();
 		void EnsurePcgAuthoringContext() const;
+        std::shared_ptr<Vans::VansPcgRecipeAuthoringSession> OpenPcgRecipeAuthoring(const std::string& guid,std::string& error);
 		PcgEditorOperationResult FinishPcgStroke(bool cancel);
 		PcgEditorOperationResult RefreshPcgMaskVegetation(bool force);
 		PcgEditorOperationResult RefreshPcgRecipePreview();

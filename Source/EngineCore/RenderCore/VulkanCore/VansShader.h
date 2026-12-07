@@ -11,9 +11,11 @@
 #include "VansPipelineRegistry.h"
 #include "VansVKBuffer.h"
 #include "../VansAsset.h"
+#include "../VansMaterialPassBinding.h"
 #include <memory>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <map>
 #include <unordered_map>
@@ -43,30 +45,12 @@ namespace VansGraphics
 		std::vector<unsigned char> m_ShaderSPIRVCode;
 	};
 
-	const std::map<std::string, VkShaderStageFlagBits> m_ShaderTypeMap =
-	{
-		{"vert", VK_SHADER_STAGE_VERTEX_BIT},
-		{"tesc", VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT},
-		{"tese", VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT},
-		{"geom", VK_SHADER_STAGE_GEOMETRY_BIT},
-		{"frag", VK_SHADER_STAGE_FRAGMENT_BIT},
-		{"comp", VK_SHADER_STAGE_COMPUTE_BIT},
-	};
-
-	const std::unordered_map<std::string, VkShaderStageFlagBits> m_RayTracingShaderTypeMap =
-	{
-		{"rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR},
-		{"rmiss", VK_SHADER_STAGE_MISS_BIT_KHR},
-		{"rahit", VK_SHADER_STAGE_ANY_HIT_BIT_KHR},
-		{"rchit", VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR},
-		{"rint", VK_SHADER_STAGE_INTERSECTION_BIT_KHR},
-	};
+	VkShaderStageFlagBits ResolveVulkanShaderStage(std::string_view name);
 
 	class VansShader : public VansAsset
 	{
 	public:
 		//每个shader一个路径，路径里都是对应的所有shader
-		bool InitShader(VkDevice& logic_device, const std::string& shader_folder);
 		bool InitShader(VkDevice& logic_device, const std::string& shader_folder,
 			const std::map<VkShaderStageFlagBits, std::string>& stageFiles,
 			Vans::VansShaderArtifactSelection* deferredArtifact = nullptr);
@@ -76,7 +60,6 @@ namespace VansGraphics
 			bool preserveMaterialPassInterface,
 			std::string& error);
 
-		bool InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder);
 		bool InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder,
 			const std::map<VkShaderStageFlagBits, std::string>& stageFiles,
 			Vans::VansShaderArtifactSelection* deferredArtifact = nullptr);
@@ -173,6 +156,30 @@ namespace VansGraphics
 
 
 
+    class VansMesh;
+    class VansMaterial;
+    // 资源 owner 发布不可变 vertex/layout 来源；不同 pass context 的 native 状态独立持有。
+    struct VansGraphicsDrawBinding final
+    {
+        const VansMaterialPassBinding* passBinding=nullptr;
+        std::vector<VkDescriptorSetLayout> layouts;
+        std::vector<VkVertexInputBindingDescription> vertexBindings;
+        std::vector<VkVertexInputAttributeDescription> vertexAttributes;
+    private:
+        friend class VansGraphicsShader;
+        VansGraphicsDrawBinding()=default;
+        VansGraphicsDrawBinding(const VansGraphicsDrawBinding&)=delete;
+        VansGraphicsDrawBinding& operator=(const VansGraphicsDrawBinding&)=delete;
+        std::size_t bindingIndex=0;
+        std::size_t activeNodeReferences=0;
+    };
+    struct VansPreparedGraphicsDrawBinding final
+    {
+        VkPipeline pipeline=VK_NULL_HANDLE;
+        VkPipelineLayout pipelineLayout=VK_NULL_HANDLE;
+        std::uint64_t pipelineHash=0;
+    };
+
 	class VansGraphicsShader : public VansShader
 	{
 	public :
@@ -180,6 +187,21 @@ namespace VansGraphics
 
 		VansVKGraphicsPipeline* GetGraphicsPipeline() const { return m_GraphicsPipeline.get(); };
 		bool CanReplaceMaterialPass(const VansGraphicsShader& current, std::string& error) const;
+        // Resource/material write boundary only; readers consume the published pointer.
+        const VansMaterialPassBinding& PublishMaterialPassBinding();
+        void RefreshMaterialPassBinding();
+        void NotifyMaterialContentsChanged();
+        void RegisterMaterialDependent(VansMaterial& material);
+        void UnregisterMaterialDependent(VansMaterial& material);
+        const VansGraphicsDrawBinding& PublishDrawBinding(VansMesh& mesh,
+            const std::vector<VkDescriptorSetLayout>& layouts);
+        const VansPreparedGraphicsDrawBinding& PublishNativeDrawBinding(
+            const VansGraphicsDrawBinding& binding,const GlobalStateData& state);
+        const VansPreparedGraphicsDrawBinding& PrepareNativeDrawBinding(VkDevice& device,
+            const VansGraphicsDrawBinding& binding,GlobalStateData state);
+        bool PrepareDrawBindings(VkDevice& device,GlobalStateData state);
+        void RetainDrawBinding(const VansGraphicsDrawBinding& binding);
+        void ReleaseDrawBinding(const VansGraphicsDrawBinding& binding);
 
 		void SetDrawStateData(VkBool32 depthTestEnable, VkBool32 depthWriteEnable, VkCompareOp depthCompareOp, VkCullModeFlags cullmode);
 		void ApplyGraphicsStateDesc(const VansGraphicsPipelineStateDesc& graphicsState);
@@ -212,13 +234,28 @@ namespace VansGraphics
 
 		}
 
-		~VansGraphicsShader() = default;
+		~VansGraphicsShader();
 	private:
+        std::unique_ptr<const VansMaterialPassBinding> m_MaterialPassBinding;
+        std::vector<std::unique_ptr<const VansMaterialPassBinding>> m_RetiredMaterialPassBindings;
+        std::vector<VansMaterial*> m_MaterialDependents;
+        struct DrawBindingContext final
+        {
+            VansGraphicsDrawContextKey key;
+            std::uint64_t preparedGeneration=0;
+            std::vector<std::unique_ptr<VansPreparedGraphicsDrawBinding>> bindings;
+            std::vector<std::uint64_t> bindingGenerations;
+        };
+        DrawBindingContext& PublishDrawBindingContext(const GlobalStateData& state);
+        std::vector<std::unique_ptr<VansGraphicsDrawBinding>> m_DrawBindings;
+        std::vector<std::unique_ptr<DrawBindingContext>> m_DrawBindingContexts;
+        std::uint64_t m_DrawPipelineGeneration=1;
 		//记录当前pipeline的渲染状态,initshader时就可以被设置
 		DrawStateData m_DrawStateData;
 
 		// 显式颜色附件数量（-1 = 自动推断），用于非主 GBuffer 的 MRT pass
 		int m_ColorAttachmentCount = -1;
+		VkColorComponentFlags m_ColorWriteMask = 0xf;
 		std::vector<std::string> m_ColorAttachmentBlends;
 
 	private:

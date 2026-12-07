@@ -185,6 +185,8 @@ namespace VansGraphics
 		
 		void BindGraphicsPipeline(VansVKGraphicsPipeline& graphicsPipeline);
 		void BindGraphicsPipeline(VkPipeline graphicsPipeline, VkPipelineLayout pipelineLayout);
+        void BindPreparedGraphicsPipeline(VkPipeline graphicsPipeline,VkPipelineLayout pipelineLayout);
+        void BindPreparedGraphicsDescriptorSets(VkPipelineLayout layout,const std::vector<VkDescriptorSet>& sets);
 
 		void BindComputePipeline(VansVKComputePipeline& computePipeline);
 
@@ -286,6 +288,9 @@ namespace VansGraphics
 		VkPipeline m_BoundRayTracingPipeline = VK_NULL_HANDLE;
 
 		void ResetBindingState();
+        template<bool Validate> void BindGraphicsPipelineImpl(VkPipeline pipeline,VkPipelineLayout layout);
+        template<bool Validate> void BindDescriptorSetsImpl(VkPipelineBindPoint bindPoint,VkPipelineLayout layout,
+            int firstSet,const std::vector<VkDescriptorSet>& sets,const std::vector<std::uint32_t>& offsets);
 
 
 	};

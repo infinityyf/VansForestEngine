@@ -698,6 +698,9 @@ bool TestReflectionProbeCacheContract()
         CheckPartitionManifest();
         CheckLocalSunProjection();
         CheckPartitionStorage(output.path);
+        const auto deep=output.path/std::string(90,'a')/std::string(90,'b');
+        std::filesystem::create_directories(deep);
+        CheckPartitionStorage(deep);
         output.Clear();
         std::cout << "Reflection cache CPU PASS resolutions=5 payloadBytes=" << totalBytes << " malformed=" << malformed << " atomicFailurePreservesTarget=1\n";
         return true;

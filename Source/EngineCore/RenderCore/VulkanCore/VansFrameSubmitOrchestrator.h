@@ -11,6 +11,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace VansGraphics
@@ -142,9 +144,14 @@ namespace VansGraphics
 		void AddExternalPrerequisite(VansQueueTimelinePoint completion);
         // 图构建完成后，为指定队列节点声明共享的采样输入。
         void AddQueueReadResources(VansQueueRole queue, const std::vector<VansSubmitResourceAccess>& resources);
-		void SetQueueTimelines(VansQueueTimelines* timelines) { m_QueueTimelines = timelines; }
+		void SetQueueTimelines(VansQueueTimelines* timelines)
+		{
+			if (m_QueueTimelines != timelines) ResetValidation();
+			m_QueueTimelines = timelines;
+		}
 		void SetCrossFrameResourceLedger(VansCrossFrameResourceLedger* ledger)
 		{
+			if (m_CrossFrameResourceLedger != ledger) ResetValidation();
 			m_CrossFrameResourceLedger = ledger;
 		}
 
@@ -178,6 +185,7 @@ namespace VansGraphics
 			std::string_view nodeName) const;
 
 	private:
+		void ResetValidation() const;
 		bool ValidateRecordedNodes(bool final, std::string* error) const;
 		bool ExecuteRecordedNodes(bool final);
 		VkQueue ResolveQueue(VansQueueRole role) const;
@@ -203,6 +211,11 @@ namespace VansGraphics
 		VansCrossFrameResourceLedger* m_CrossFrameResourceLedger = nullptr;
 		std::vector<std::pair<std::string, VansQueueTimelinePoint>> m_SubmittedTimelinePoints;
 		mutable VansResourceStateTracker m_ResourceStateTracker;
+		mutable std::size_t m_ValidatedNodeCount = 0;
+		mutable std::unordered_set<std::string> m_ValidatedNodeNames;
+		mutable std::unordered_map<VansSyncPoint, std::size_t> m_ValidatedProducers;
+		mutable std::unordered_map<VkQueue, std::size_t> m_ValidationQueueTail;
+		mutable std::vector<std::vector<std::size_t>> m_ValidationDependencyEdges;
 		std::string m_LastError;
 		bool m_DeviceLost = false;
 	};

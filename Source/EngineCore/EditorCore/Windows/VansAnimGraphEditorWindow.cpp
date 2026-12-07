@@ -1,4 +1,4 @@
-﻿#include "../VansEditorShellCommandController.h"
+#include "../VansEditorShellCommandController.h"
 #include "../VansEditorTheme.h"
 #include "../VansEditorWidgets.h"
 #include "../VansEditorConfiguration.h"
@@ -1911,6 +1911,7 @@ void VansAnimGraphEditorWindow::DrawGraphEditorCanvas()
 			{"Grounding", u8"地面适配 / Grounding", VansAnimGraphNodeType::Grounding, NodeCategory::IK, NodeContext::PostProcess},
 			{"Limb IK", u8"肢体 IK", VansAnimGraphNodeType::LimbIK, NodeCategory::IK, NodeContext::PostProcess},
 			{"Chain IK", u8"链式 IK", VansAnimGraphNodeType::ChainIK, NodeCategory::IK, NodeContext::PostProcess},
+			{"Spline IK", u8"曲线骨链 / Spline IK", VansAnimGraphNodeType::SplineIK, NodeCategory::IK, NodeContext::PostProcess},
 			{"Pose Checkpoint", u8"姿态检查点 / Pose Checkpoint", VansAnimGraphNodeType::PoseCheckpoint, NodeCategory::IK, NodeContext::PostProcess},
 			{"Rotation Distribution", u8"旋转分配 / Rotation Distribution", VansAnimGraphNodeType::RotationDistribution, NodeCategory::IK, NodeContext::PostProcess},
 		};
@@ -2167,11 +2168,11 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		}
 		return changed;
 	};
-	auto editGoal = [&](const char* label, AnimationGoalDefinition& goal)
+	auto editGoal = [&](const char* label, AnimationGoalDefinition& goal, bool positionOnly = false)
 	{
 		bool changed = false;
 		VansEditorWidgets::GroupHeader(label);
-		changed |= EditStringProperty("Goal ID", goal.goalId);
+		if (!positionOnly) changed |= EditStringProperty("Goal ID", goal.goalId);
 		int source = static_cast<int>(goal.source);
 		if (VansEditorWidgets::PropertyRow("Source", [&] { return ImGui::Combo("Source", &source, "Binding\0Parameters\0Fixed Model Space\0Pose Bone\0"); }))
 		{
@@ -2184,7 +2185,7 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 		{
 			changed |= editParameterBinding("Position Parameter", goal.positionParameter,
 				AnimatorParamType::Vector3, false);
-			changed |= editParameterBinding("Rotation Parameter", goal.rotationParameter,
+			if (!positionOnly) changed |= editParameterBinding("Rotation Parameter", goal.rotationParameter,
 				AnimatorParamType::Quaternion);
 
 		}
@@ -2193,19 +2194,19 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 			changed |= EditStringProperty("Bone", goal.boneName);
 			changed |= editParameterBinding("Position Offset", goal.positionParameter,
 				AnimatorParamType::Vector3);
-			changed |= editParameterBinding("Rotation Offset", goal.rotationParameter,
+			if (!positionOnly) changed |= editParameterBinding("Rotation Offset", goal.rotationParameter,
 				AnimatorParamType::Quaternion);
 		}
 		else
 		{
 			changed |= VansEditorWidgets::PropertyRow("Position", [&] { return ImGui::DragFloat3("Position", &goal.fixedPositionModel.x, 0.01f); });
-			changed |= VansEditorWidgets::PropertyRow("Rotation (xyzw)", [&] { return ImGui::DragFloat4("Rotation (xyzw)", &goal.fixedRotationModel.x, 0.01f); });
+			if (!positionOnly) changed |= VansEditorWidgets::PropertyRow("Rotation (xyzw)", [&] { return ImGui::DragFloat4("Rotation (xyzw)", &goal.fixedRotationModel.x, 0.01f); });
 
 		}
-		changed |= EditStringProperty("Pole Bone", goal.poleBoneName);
-		changed |= VansEditorWidgets::PropertyRow("Pole Offset (Local)", [&] { return ImGui::DragFloat3("Pole Offset (Local)", &goal.poleOffsetLocal.x, 0.1f); });
+		if (!positionOnly) changed |= EditStringProperty("Pole Bone", goal.poleBoneName);
+		if (!positionOnly) changed |= VansEditorWidgets::PropertyRow("Pole Offset (Local)", [&] { return ImGui::DragFloat3("Pole Offset (Local)", &goal.poleOffsetLocal.x, 0.1f); });
 		changed |= VansEditorWidgets::PropertyRow("Position Weight", [&] { return ImGui::SliderFloat("Position Weight", &goal.fixedPositionWeight, 0.0f, 1.0f); });
-		changed |= VansEditorWidgets::PropertyRow("Rotation Weight", [&] { return ImGui::SliderFloat("Rotation Weight", &goal.fixedRotationWeight, 0.0f, 1.0f); });
+		if (!positionOnly) changed |= VansEditorWidgets::PropertyRow("Rotation Weight", [&] { return ImGui::SliderFloat("Rotation Weight", &goal.fixedRotationWeight, 0.0f, 1.0f); });
 		changed |= editParameterBinding("Weight Parameter", goal.weightParameter, AnimatorParamType::Float);
 		changed |= EditStringProperty("Weight Curve", goal.weightCurve);
 		if (goal.source == AnimationGoalSource::PoseBone)
@@ -3055,6 +3056,39 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	case VansAnimGraphNodeType::PoseCheckpoint:
 		if (EditStringProperty("Checkpoint", node->m_CheckpointId) | editStringList("Captured Bones", node->m_CheckpointBones)) m_EditState->isDirty = true;
 		break;
+	case VansAnimGraphNodeType::SplineIK:
+	{
+		if (EditStringProperty("Spline Rig Chain", node->m_SplineChainId)) m_EditState->isDirty = true;
+		auto& settings = node->m_SplineSettings;
+		bool changed = ImGui::SliderFloat("Weight", &settings.weight, 0, 1);
+		changed |= editParameterBinding("Weight Parameter", node->m_SplineWeightParameter, AnimatorParamType::Float);
+		changed |= ImGui::DragFloat("Roll (degrees)", &settings.rollDegrees, 1);
+		changed |= editParameterBinding("Roll Parameter", node->m_RollParameter, AnimatorParamType::Float);
+		changed |= ImGui::DragFloat("Start Twist (degrees)", &settings.startTwistDegrees, 1);
+		changed |= editParameterBinding("Start Twist Parameter", node->m_StartTwistParameter, AnimatorParamType::Float);
+		changed |= ImGui::DragFloat("End Twist (degrees)", &settings.endTwistDegrees, 1);
+		changed |= editParameterBinding("End Twist Parameter", node->m_EndTwistParameter, AnimatorParamType::Float);
+		changed |= ImGui::DragFloat("Position Tolerance", &settings.positionTolerance, .0001f);
+		ImGui::TextWrapped(u8"根位置自动取输入骨链；最后一点是路径延续点，不保证尖端到达。点权重的最小值影响整条约束。多圈扭转请在满权重下执行，再解扭退出。");
+		for (std::size_t i = 0; i < node->m_ControlPoints.size(); ++i)
+		{
+			ImGui::PushID(static_cast<int>(i) + 87000);
+			const auto label = "Point " + std::to_string(i + 1);
+			changed |= editGoal(label.c_str(), node->m_ControlPoints[i], true);
+			if (i && ImGui::SmallButton("Move Up"))
+			{ std::swap(node->m_ControlPoints[i], node->m_ControlPoints[i - 1]); changed = true; }
+			if (i + 1 < node->m_ControlPoints.size() && ImGui::SmallButton("Move Down"))
+			{ std::swap(node->m_ControlPoints[i], node->m_ControlPoints[i + 1]); changed = true; }
+			if (ImGui::SmallButton("Remove Point"))
+			{ node->m_ControlPoints.erase(node->m_ControlPoints.begin() + i); changed = true; ImGui::PopID(); break; }
+			ImGui::PopID();
+		}
+		ImGui::BeginDisabled(node->m_ControlPoints.size() >= 15);
+		if (ImGui::Button("Add Control Point")) { node->m_ControlPoints.emplace_back(); changed = true; }
+		ImGui::EndDisabled();
+		m_EditState->isDirty |= changed;
+		break;
+	}
 	case VansAnimGraphNodeType::RotationDistribution:
 		if (EditStringProperty("Rig Rotation Profile", node->m_RotationProfileId)) m_EditState->isDirty = true;
 		ImGui::TextWrapped("Connect after position IK. Rig defines the segment, recipients and limits; Goal supplies rotation and activation.");

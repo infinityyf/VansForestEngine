@@ -172,7 +172,7 @@ namespace VansGraphics
 		{
 			if (!RequireObjectFields(root,
 				{ "assetKind", "name", "skeletonGuid", "modelAxes", "semanticBones", "virtualBones",
-				  "sockets", "attachmentProfiles", "goals", "chains", "jointLimits", "contacts", "rotationDistributions" },
+				  "sockets", "attachmentProfiles", "goals", "chains", "jointLimits", "contacts", "rotationDistributions", "splineChains" },
 				{ "assetKind", "name", "skeletonGuid", "modelAxes", "semanticBones",
 				  "sockets", "attachmentProfiles", "goals", "chains", "jointLimits", "contacts" },
 				"Animation Rig", error))
@@ -484,6 +484,28 @@ namespace VansGraphics
 				}
 				asset.jointLimits.push_back(limit);
 			}
+			if (root.contains("splineChains"))
+			{
+				if (!root["splineChains"].is_array())
+				{ error = "splineChains must be an array"; return false; }
+				for (const auto& value : root["splineChains"])
+				{
+					if (!RequireObjectFields(value, {"id", "bones", "rootUpAxisLocal"},
+						{"id", "bones", "rootUpAxisLocal"}, "Spline chain", error)
+						|| !value["id"].is_string() || !value["bones"].is_array())
+					{ if (error.empty()) error = "Invalid Spline chain field type"; return false; }
+					VansRigSplineChainDefinition chain;
+					chain.id = value["id"].get<std::string>();
+					for (const auto& bone : value["bones"])
+					{
+						if (!bone.is_string()) { error = "Spline bones must be strings"; return false; }
+						chain.bones.push_back(bone.get<std::string>());
+					}
+					if (!ReadVec3(value["rootUpAxisLocal"], chain.rootUpAxisLocal))
+					{ error = "Spline rootUpAxisLocal must be a finite Vector3"; return false; }
+					asset.splineChains.push_back(std::move(chain));
+				}
+			}
 			if (root.contains("rotationDistributions"))
 			{
 				if (!root["rotationDistributions"].is_array())
@@ -683,6 +705,10 @@ namespace VansGraphics
 			}
 			root["jointLimits"].push_back(std::move(value));
 		}
+		if (!asset.splineChains.empty()) root["splineChains"] = json::array();
+		for (const auto& chain : asset.splineChains)
+			root["splineChains"].push_back({{"id", chain.id}, {"bones", chain.bones},
+				{"rootUpAxisLocal", WriteVec3(chain.rootUpAxisLocal)}});
 		for (const auto& profile : asset.rotationDistributions)
 		{
 			json recipients = json::array();

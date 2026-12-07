@@ -1,7 +1,9 @@
 #define GI_LAYOUT_ACCESS
+#define GI_LAYOUT_LOCAL_QUERY_CACHE
 #include "../GI/GIProbeQueueRoot.glsl"
 #include "GIProbeFirstSupport.glsl"
 #include "GIWorldProbeDemandReceivers.glsl"
+#include "GIProbeDemandNodes.glsl"
 #define GI_RECEIVER_BIAS_SET 0
 #define GI_RECEIVER_BIAS_BINDING 12
 #include "../GIReceiverBias/GIReceiverBiasCommon.glsl"
@@ -17,10 +19,9 @@ layout(local_size_x=8,local_size_y=8) in;
 const uint GI_DEMAND_HASH_SIZE=256u;
 const uint GI_DEMAND_HASH_MASK=GI_DEMAND_HASH_SIZE-1u;
 const uint GI_DEMAND_HASH_PROBES=32u;
-const uint GI_DEMAND_TARGET=1u,GI_DEMAND_READ_PIN=2u,GI_DEMAND_TRANSPORT=4u;
 shared uint demandNodeKeys[GI_DEMAND_HASH_SIZE];
-shared uint demandNodeDesired[GI_DEMAND_HASH_SIZE];
-shared uint demandNodeMaximum[GI_DEMAND_HASH_SIZE];
+shared uint demandNodeLevels[GI_DEMAND_HASH_SIZE];
+shared float demandMinimumSpacing;
 shared uint demandCellKeys[GI_DEMAND_HASH_SIZE];
 shared uint demandCellRoles[GI_DEMAND_HASH_SIZE];
 
@@ -33,43 +34,43 @@ uint DemandHash(uint value)
 void RecordProbeDemand(uint probe,uint roles)
 {
     if(probe==GI_INVALID_ADDRESS)return;
-    uint directory=giLayout.words[4].x,frame=queueInput.value.frame.x;
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x,frame=queueInput.value.frame.x;
     bool request=(roles&(GI_DEMAND_TARGET|GI_DEMAND_TRANSPORT))!=0u;
     bool pin=(roles&GI_DEMAND_READ_PIN)!=0u;
     if((roles&GI_DEMAND_TARGET)!=0u)
     {
-        uint stamps=directory+giLayout.words[directory+3u].x;
+        uint stamps=directory+giLayout[GI_PROBE_LAYOUT_STATE].words[directory+3u].x;
         // All primary requests also pin. The first primary owns both operations
         // against the immutable mapping; transport and pin-only uses stay independent.
-        if (atomicMax(giLayout.words[stamps+probe/4u][probe%4u],frame)==frame) return;
+        if (atomicMax(giLayout[GI_PROBE_LAYOUT_STATE].words[stamps+probe/4u][probe%4u],frame)==frame) return;
     }
     if(!request && !pin)return;
 
     uint physical=GI_AtlasPhysicalProbe(0u,probe);
-    uvec4 pool=giLayout.words[directory+1u];
+    uvec4 pool=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+1u];
     if(physical!=GI_INVALID_ADDRESS)
     {
         uint address=directory+pool.x+physical;
-        if(request)atomicMax(giLayout.words[address].z,frame);
+        if(request)atomicMax(giLayout[GI_PROBE_LAYOUT_STATE].words[address].z,frame);
         if(pin && physical<pool.y)
         {
             // The same immutable mapping serves both roles. Read only x/y
             // while other lanes atomically stamp z/w.
-            uint logical=giLayout.words[address].x,generation=giLayout.words[address].y;
+            uint logical=giLayout[GI_PROBE_LAYOUT_STATE].words[address].x,generation=giLayout[GI_PROBE_LAYOUT_STATE].words[address].y;
             uvec2 publication=queueStates[0].values[physical].metadata.xw;
             if(logical==probe && publication==uvec2(1u,generation))
-                atomicMax(giLayout.words[address].w,frame);
+                atomicMax(giLayout[GI_PROBE_LAYOUT_STATE].words[address].w,frame);
         }
         return;
     }
     if(!request)return;
-    uvec4 auxiliary=giLayout.words[directory+2u];
-    uint old=atomicExchange(giLayout.words[directory+auxiliary.x+probe/4u][probe%4u],frame);
+    uvec4 auxiliary=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+2u];
+    uint old=atomicExchange(giLayout[GI_PROBE_LAYOUT_STATE].words[directory+auxiliary.x+probe/4u][probe%4u],frame);
     if(old==frame)return;
     uint header=directory+pool.z;
-    uint index=atomicAdd(giLayout.words[header].x,1u);
-    if(index<pool.w)giLayout.words[directory+auxiliary.y+index/4u][index%4u]=probe;
-    else atomicAdd(giLayout.words[header].w,1u);
+    uint index=atomicAdd(giLayout[GI_PROBE_LAYOUT_STATE].words[header].x,1u);
+    if(index<pool.w)giLayout[GI_PROBE_LAYOUT_STATE].words[directory+auxiliary.y+index/4u][index%4u]=probe;
+    else atomicAdd(giLayout[GI_PROBE_LAYOUT_STATE].words[header].w,1u);
 }
 
 void FlushCell(uint cell,uint roles)
@@ -80,7 +81,7 @@ void FlushCell(uint cell,uint roles)
         RecordProbeDemand(corner<4u?lowerProbes[corner]:upperProbes[corner-4u],roles);
 }
 
-void RegisterCell(uint cell,uint roles)
+void GI_RegisterDemandCell(uint cell,uint roles)
 {
     if(cell==GI_INVALID_ADDRESS)return;
     uint slot=DemandHash(cell)&GI_DEMAND_HASH_MASK;
@@ -97,77 +98,42 @@ void RegisterCell(uint cell,uint roles)
     FlushCell(cell,roles);
 }
 
-void RegisterNodeCells(uint locatedNode,float minimumDesired,float maximumDesired)
-{
-    uint node=locatedNode,leaf=GI_LayoutNodeLeaf(node),cell=leaf;
-    uint maximumDepth=min(GI_LayoutRegionWord(0u,3u).x,24u);
-    bool maximumHasTarget=false;
-    // Match the consumer's complete leaf/lighting-parent traversal, including
-    // the final lighting cell supplied by the root. Do not freeze early ready
-    // choices: publication/dirty handling still happens after this dispatch.
-    for(uint depth=0u;depth<=maximumDepth+1u;++depth)
-    {
-        if(cell!=GI_INVALID_ADDRESS)
-        {
-            uint roles=GI_DEMAND_READ_PIN;
-            if(GI_LayoutCellMinimum(cell).w+1e-6>=minimumDesired)
-            {
-                roles|=GI_DEMAND_TARGET;
-            }
-            if(GI_LayoutCellMinimum(cell).w+1e-6>=maximumDesired)maximumHasTarget=true;
-            RegisterCell(cell,roles);
-        }
-        if(node==GI_INVALID_ADDRESS)break;
-        uvec2 lighting=GI_LayoutNodeLighting(node);
-        if(lighting.y==GI_INVALID_ADDRESS)
-            RegisterCell(GI_LayoutNodeNeighborCell(node),GI_DEMAND_TARGET|GI_DEMAND_READ_PIN);
-        cell=lighting.x==GI_INVALID_ADDRESS?GI_INVALID_ADDRESS:GI_PARENT_CELL_BIT|lighting.x;
-        node=lighting.y;
-    }
-    // Preserve the existing last-resort leaf target when no path cell reaches
-    // desired spacing; missing finer fallback cells otherwise stay unallocated.
-    // minDesired alone would miss that fallback if one pixel has a target
-    // while another sharing this node has a desired larger than every cell.
-    // The traversal already pins this leaf. Retain that role if its fallback
-    // executes directly after a workgroup hash collision.
-    if(!maximumHasTarget && leaf!=GI_INVALID_ADDRESS)RegisterCell(leaf,GI_DEMAND_TARGET|GI_DEMAND_READ_PIN);
-}
-
-void RegisterNode(uint node,float desired)
+void RegisterNode(uint node,GIProbeDemandPrecision queryPrecision)
 {
     if(node==GI_INVALID_ADDRESS)return;
+    if(queryPrecision.levels==0u)
+    {
+        GI_RegisterDemandNodeCells(node,queryPrecision.spacing,queryPrecision.spacing);
+        return;
+    }
     uint slot=DemandHash(node)&GI_DEMAND_HASH_MASK;
-    // desired is strictly positive under the fixed-world layout contract, so
-    // uint ordering of these float bits is the same as numeric ordering.
-    uint desiredBits=floatBitsToUint(desired);
     for(uint hop=0u;hop<GI_DEMAND_HASH_PROBES;++hop)
     {
         uint old=atomicCompSwap(demandNodeKeys[slot],GI_INVALID_ADDRESS,node);
         if(old==GI_INVALID_ADDRESS || old==node)
         {
-            atomicMin(demandNodeDesired[slot],desiredBits);
-            atomicMax(demandNodeMaximum[slot],desiredBits);
+            atomicOr(demandNodeLevels[slot],queryPrecision.levels);
             return;
         }
         slot=(slot+1u)&GI_DEMAND_HASH_MASK;
     }
-    RegisterNodeCells(node,desired,desired);
+    GI_RegisterMergedDemandNode(node,queryPrecision.levels,demandMinimumSpacing);
 }
 
-void RegisterLocatedQuery(uint node,float desired,inout uint nodes[9],inout uint count)
+void RegisterLocatedQuery(uint node,GIProbeDemandPrecision queryPrecision,inout uint nodes[9],inout uint count)
 {
     if(node==GI_INVALID_ADDRESS)return;
     for(uint previous=0u;previous<count;++previous)if(nodes[previous]==node)return;
     nodes[count++]=node;
-    RegisterNode(node,desired);
+    RegisterNode(node,queryPrecision);
 }
 
-void RegisterQuery(vec3 position,vec3 normal,float bias,float desired,
+void RegisterQuery(vec3 position,vec3 normal,float bias,GIProbeDemandPrecision queryPrecision,
     inout uint nodes[9],inout uint count)
 {
     vec3 samplePosition;
     uint node=GI_LayoutLocateSampleNode(0u,position,normal,bias,samplePosition);
-    RegisterLocatedQuery(node,desired,nodes,count);
+    RegisterLocatedQuery(node,queryPrecision,nodes,count);
 }
 
 // 仅在这份真实接收点的普通查询链没有驻留来源时，从最粗的目标 stencil 选一个正权重探针。
@@ -185,7 +151,7 @@ void MarkFirstReceiverSupport(uint node, vec3 samplePosition, float desired)
         {
             vec4 bounds = GI_LayoutCellMinimum(cell);
             vec3 fraction = clamp((samplePosition - bounds.xyz) / bounds.w, vec3(0.0), vec3(1.0));
-            if (giLayout.words[GI_LayoutCellAddress(cell) + 3u].w == GI_INVALID_ADDRESS)
+            if (giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[GI_LayoutCellAddress(cell) + 3u].w == GI_INVALID_ADDRESS)
             {
                 // 每轴取较大的因子，直连角点的乘积至少为 1/8，已驻留即可确认正权重。
                 uvec3 side = uvec3(greaterThanEqual(fraction, vec3(0.5)));
@@ -228,13 +194,13 @@ void MarkFirstReceiverSupport(uint node, vec3 samplePosition, float desired)
 
 // A valid first node proves the original world/bias/domain guards. Only the
 // independently computed second normal still needs a finite check for reuse.
-void RegisterQueryPair(vec3 position,vec3 firstNormal,vec3 secondNormal,float bias,float desired,
+void RegisterQueryPair(vec3 position,vec3 firstNormal,vec3 secondNormal,float bias,GIProbeDemandPrecision queryPrecision,
     bool firstSupport,inout uint nodes[9],inout uint count)
 {
     vec3 firstPosition;
     uint firstNode=GI_LayoutLocateSampleNode(0u,position,firstNormal,bias,firstPosition);
-    RegisterLocatedQuery(firstNode,desired,nodes,count);
-    if(firstSupport && firstNode!=GI_INVALID_ADDRESS)MarkFirstReceiverSupport(firstNode,firstPosition,desired);
+    RegisterLocatedQuery(firstNode,queryPrecision,nodes,count);
+    if(firstSupport && firstNode!=GI_INVALID_ADDRESS)MarkFirstReceiverSupport(firstNode,firstPosition,queryPrecision.spacing);
     if(firstNode!=GI_INVALID_ADDRESS && !any(isnan(secondNormal)) && !any(isinf(secondNormal)))
     {
         vec3 minimum=GI_LayoutRegionMin(0u).xyz;
@@ -244,17 +210,17 @@ void RegisterQueryPair(vec3 position,vec3 firstNormal,vec3 secondNormal,float bi
     }
     // Invalid first lookup and bit-different positions keep the original second
     // validated query, including any topology failure and valid-zero position.
-    RegisterQuery(position,secondNormal,bias,desired,nodes,count);
+    RegisterQuery(position,secondNormal,bias,queryPrecision,nodes,count);
 }
 
-void RegisterOriginalPosition(vec3 position,float desired,inout uint nodes[9],inout uint count)
+void RegisterOriginalPosition(vec3 position,GIProbeDemandPrecision queryPrecision,inout uint nodes[9],inout uint count)
 {
     // Preserve the original centre pass's authored queries and arithmetic,
     // including p-N*B subtraction. Resolved normal-mode bias is not a reason
     // to remove this existing demand support used by other/debug consumers.
     position=clamp(position,GI_LayoutRegionMin(0u).xyz,
         GI_LayoutRegionMin(0u).xyz+GI_LayoutRegionSize(0u).xyz);
-    RegisterLocatedQuery(GI_LayoutLocateNode(0u,position),desired,nodes,count);
+    RegisterLocatedQuery(GI_LayoutLocateNode(0u,position),queryPrecision,nodes,count);
 }
 
 void RegisterPixel(ivec2 pixel,ivec2 size)
@@ -277,9 +243,8 @@ void RegisterPixel(ivec2 pixel,ivec2 size)
     float footprint;
     vec3 geometry=SSGI_DirectionalGeometricNormal(currentPosition,currentNormal,pixel,size,surface,shading,footprint);
     float material=round(texelFetch(currentMaterial,pixel,0).z);
-    vec4 view=GI_FixedWorldView();
-    float minimum=view.w>0.0?view.w:GI_LayoutRegionMin(0u).w/exp2(float(GI_LayoutRegionWord(0u,3u).x));
-    float desired=minimum*exp2(floor(GI_FixedWorldQueryLevel(surface.xyz)));
+    GIProbeDemandPrecision queryPrecision=GI_MakeDemandPrecision(demandMinimumSpacing,
+        floor(GI_FixedWorldQueryLevel(surface.xyz)));
     float authorBias=GI_LayoutRegionSize(0u).w;
     // Four normal-mode queries, optional zero/Prepare-back queries and the
     // original centre's three authored positions have at most nine unique nodes.
@@ -295,30 +260,30 @@ void RegisterPixel(ivec2 pixel,ivec2 size)
     if(lightingValid)
     {
         bool firstSupport=originalCentre && (queueInput.value.regions[0].shape.y & GI_QUEUE_FIRST_SUPPORT)!=0u;
-        RegisterQueryPair(surface.xyz,geometry,normalize(geometry),frontBias,desired,firstSupport,nodes,count);
+        RegisterQueryPair(surface.xyz,geometry,normalize(geometry),frontBias,queryPrecision,firstSupport,nodes,count);
         GI_SetReceiverBias(pixel,surface,-geometry,material,footprint);
         float backBias=GI_ReceiverNormalBias(0u,authorBias);
-        RegisterQueryPair(surface.xyz,-geometry,normalize(-geometry),backBias,desired,false,nodes,count);
+        RegisterQueryPair(surface.xyz,-geometry,normalize(-geometry),backBias,queryPrecision,false,nodes,count);
         // All cloth pixels conservatively retain the zero-bias transmission
         // position: this pass does not bind the per-material transmittance table.
         if(material==float(MATERIAL_ID_CLOTH) || material==float(MATERIAL_ID_GRASS))
-            RegisterQuery(surface.xyz,vec3(0.0),0.0,desired,nodes,count);
+            RegisterQuery(surface.xyz,vec3(0.0),0.0,queryPrecision,nodes,count);
     }
     if(prepareAnchor)
     {
-        // The lighting front already used these same explicit arguments/desired.
-        if(!lightingValid)RegisterQuery(surface.xyz,geometry,frontBias,desired,nodes,count);
+        // The lighting front already used these same explicit arguments/queryPrecision.
+        if(!lightingValid)RegisterQuery(surface.xyz,geometry,frontBias,queryPrecision,nodes,count);
         // Prepare sets front bias once before its two-sided loop. Preserve that
         // existing -N/frontBias query; SSGI instead rematches the back surface.
-        bool twoSided=(int(material)==MATERIAL_ID_GRASS || int(material)==MATERIAL_ID_TREE) && normalData.w>0.001;
-        if(twoSided)RegisterQuery(surface.xyz,-geometry,frontBias,desired,nodes,count);
+        bool twoSided=(int(material)==MATERIAL_ID_GRASS || VansIsThinFoliageMaterial(material)) && normalData.w>0.001;
+        if(twoSided)RegisterQuery(surface.xyz,-geometry,frontBias,queryPrecision,nodes,count);
     }
     if(originalCentre)
     {
         float bias=max(authorBias,0.0);
-        RegisterOriginalPosition(surface.xyz,desired,nodes,count);
-        RegisterOriginalPosition(surface.xyz+geometry*bias,desired,nodes,count);
-        RegisterOriginalPosition(surface.xyz-geometry*bias,desired,nodes,count);
+        RegisterOriginalPosition(surface.xyz,queryPrecision,nodes,count);
+        RegisterOriginalPosition(surface.xyz+geometry*bias,queryPrecision,nodes,count);
+        RegisterOriginalPosition(surface.xyz-geometry*bias,queryPrecision,nodes,count);
     }
     // New full-pixel coverage is for normal GBuffer lighting only. The authored
     // centre queries above retain the old debug demand support; they do not
@@ -328,18 +293,22 @@ void RegisterPixel(ivec2 pixel,ivec2 size)
 void main()
 {
     uint lane=gl_LocalInvocationIndex;
+    if(lane==0u)
+    {
+        vec4 view=GI_FixedWorldView();
+        demandMinimumSpacing=view.w>0.0?view.w:GI_LayoutRegionMin(0u).w/exp2(float(GI_LayoutRegionWord(0u,3u).x));
+    }
     for(uint index=lane;index<GI_DEMAND_HASH_SIZE;index+=64u)
     {
         demandNodeKeys[index]=GI_INVALID_ADDRESS;
-        demandNodeDesired[index]=0x7f800000u;
-        demandNodeMaximum[index]=0u;
+        demandNodeLevels[index]=0u;
         demandCellKeys[index]=GI_INVALID_ADDRESS;
         demandCellRoles[index]=0u;
     }
     barrier();
 
-    uint directory=giLayout.words[4].x,dependencies=directory+giLayout.words[directory+2u].w;
-    uvec4 registered=giLayout.words[dependencies];
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x,dependencies=directory+giLayout[GI_PROBE_LAYOUT_STATE].words[directory+2u].w;
+    uvec4 registered=giLayout[GI_PROBE_LAYOUT_STATE].words[dependencies];
 #ifdef GI_SPARSE_DEMAND
     uint linear=(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x)*64u+lane;
 #else
@@ -353,7 +322,7 @@ void main()
     }
     for(uint index=linear;index<min(registered.x,registered.y);index+=stride)
     {
-        uint probe=giLayout.words[dependencies+1u+index/4u][index%4u];
+        uint probe=giLayout[GI_PROBE_LAYOUT_STATE].words[dependencies+1u+index/4u][index%4u];
         if(probe>=GI_LayoutProbeCount(0u))continue;
         uint slot=GI_AtlasPhysicalProbe(0u,probe);
         vec3 offset=slot==GI_INVALID_ADDRESS?vec3(0):queueStates[0].values[slot].relocationAndConfidence.xyz;
@@ -371,8 +340,7 @@ void main()
     barrier();
     for(uint index=lane;index<GI_DEMAND_HASH_SIZE;index+=64u)
         if(demandNodeKeys[index]!=GI_INVALID_ADDRESS)
-            RegisterNodeCells(demandNodeKeys[index],uintBitsToFloat(demandNodeDesired[index]),
-                uintBitsToFloat(demandNodeMaximum[index]));
+            GI_RegisterMergedDemandNode(demandNodeKeys[index],demandNodeLevels[index],demandMinimumSpacing);
     barrier();
     for(uint index=lane;index<GI_DEMAND_HASH_SIZE;index+=64u)
         if(demandCellKeys[index]!=GI_INVALID_ADDRESS)

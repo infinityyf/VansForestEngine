@@ -1,4 +1,7 @@
 #include "EngineAPIImpl.h"
+#include "../../AuthoringCore/Pcg/VansPcgRecipeAuthoringSession.h"
+#include "../../PcgCore/Storage/VansPcgInstanceTileStorage.h"
+#include <unordered_set>
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
 #include "../../AuthoringCore/VansAssetDocumentRegistry.h"
@@ -132,6 +135,10 @@ PcgLayerCreateResult EngineAPIImpl::CreatePcgLayer(const PcgLayerCreateRequest& 
             !VansVegetationConfigCodec::Decode(recipeDocument->sourceDocument.SerializedRootSnapshot(),recipeAsset,error))
             return fail(error);
     }
+    if(!newRecipe) {
+        const auto published=manager.GetAssetObjectRepository().ResolveLatest<VansVegetationConfigAsset>(recipeGuid);
+        if(!published || !BindPcgRecipeTiles(recipeAsset.config,published->config,error))return fail(error);
+    }
     auto& recipe=recipeAsset.config;
     auto region=RegionIn(recipe,request.regionId);
     if (request.regionId.empty()) {
@@ -155,7 +162,7 @@ PcgLayerCreateResult EngineAPIImpl::CreatePcgLayer(const PcgLayerCreateRequest& 
         if (sourceRegion==copy.regions.end()) return fail("The source region is unavailable.");
         auto sourceLayer=LayerIn(*sourceRegion,request.copyFrom.layerId);
         if (sourceLayer==sourceRegion->layers.end()) return fail("The source layer is unavailable.");
-        if (!sourceLayer->overrides.empty())
+        if (std::any_of(sourceLayer->instanceTiles.begin(),sourceLayer->instanceTiles.end(),[](const auto& item){return item.second.editCount!=0;}))
             return fail("Remove instance overrides before copying this layer; they refer to its original point identities.");
         const auto sourcePlant=repository.ResolveLatest<VansPlantTypeAsset>(sourceLayer->plant);
         if (!sourcePlant || sourcePlant->category!=plant.category) return fail("The source plant category is invalid.");
@@ -185,6 +192,10 @@ PcgLayerCreateResult EngineAPIImpl::CreatePcgLayer(const PcgLayerCreateRequest& 
         mask.mask.target={region->id,layer.id,id.ToString()};
     }
     region->layers.push_back(layer);
+    if(newRecipe) {
+        std::vector<VansPcgTileContainer> containers;
+        if(!PackPcgInstanceTiles(recipe,containers,true,error))return fail(error);
+    }
     VansSerializedValue recipeRoot,plantRoot;
     if (!VansVegetationConfigCodec::Encode(recipe,recipeRoot,error) ||
         !VansPlantTypeAssetCodec::Encode(plant,plantRoot,error)) return fail(error);
@@ -210,9 +221,14 @@ PcgLayerCreateResult EngineAPIImpl::CreatePcgLayer(const PcgLayerCreateRequest& 
 			i==0?layer.densityMask:layer.exclusionMask,
 			VansAssetType::PcgMask,std::move(maskRoots[i])));
     }
-	if (newRecipe)
-		items.push_back(JsonAsset(
-			directory/"Recipe.json",recipeGuid,VansAssetType::VegetationConfig,recipeRoot));
+    if(newRecipe) {
+        auto item=JsonAsset(directory/"Recipe.json",recipeGuid,VansAssetType::VegetationConfig,recipeRoot);
+        auto packed=recipe;std::vector<VansPcgTileContainer> containers;
+        if(!PackPcgInstanceTiles(packed,containers,true,error))return fail(error);
+        for(const auto& container:containers)item.sidecars.emplace_back(
+            VansPcgInstanceTileStorage::Path(item.sourcePath,container.content),*container.payload);
+        items.push_back(std::move(item));
+    }
 	const auto created = VansAuthoringAssetCreationService::CreateBundle(
 		*database,
 		manager.GetAssetObjectRepository(),
@@ -223,12 +239,8 @@ PcgLayerCreateResult EngineAPIImpl::CreatePcgLayer(const PcgLayerCreateRequest& 
 		{
 			if (!recipeDocument)
 				return true;
-			const auto edit=VansAssetDocumentEditService::ReplaceRoot(
-				recipeDocument->sourceDocument,std::move(recipeRoot));
-			if (edit)
-				return true;
-			finalizeError=edit.message;
-			return false;
+            const auto session=OpenPcgRecipeAuthoring(recipeGuid.ToString(),finalizeError);
+            return session && session->Replace(recipe,finalizeError);
 		});
 	if (!created) return fail(created.message);
     result.success=true;
@@ -255,11 +267,13 @@ PcgEditorOperationResult EngineAPIImpl::RemovePcgLayer(const PcgBrushTarget& tar
     auto layer=LayerIn(*region,target.layerId);
     if (layer==region->layers.end() || layer->locked) return {false,"Select an unlocked layer."};
     const auto finished=FinishPcgStroke(false);if (!finished.success) return finished;
+    const auto published=VansProjectManager::Get().GetAssetObjectRepository().ResolveLatest<VansVegetationConfigAsset>(guid);
+    if(!published || !BindPcgRecipeTiles(asset.config,published->config,error))return {false,error};
+    const auto session=OpenPcgRecipeAuthoring(target.recipeGuid,error);if(!session)return {false,error};
     region->layers.erase(layer);
     VansSerializedValue root;
     if (!VansVegetationConfigCodec::Encode(asset.config,root,error)) return {false,error};
-    const auto edited=VansAssetDocumentEditService::ReplaceRoot(document->sourceDocument,std::move(root));
-    if (!edited) return {false,edited.message};
+    if(!session->Replace(asset.config,error))return {false,error};
     SelectPcgBrushTarget({},false);
     const auto refreshed=RefreshPcgRecipePreview();
     return {true,refreshed.success?"Layer removed. Its assets remain in the Project browser; Undo restores the layer.":refreshed.message};

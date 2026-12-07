@@ -130,18 +130,11 @@ bool VansGraphics::VansVKDevice::UploadRenderLightFrameData(
 	}
 
     return UploadLightCookies(frameData.cookies) && lightBuffer.SetBufferData(payload.data(), 0, expectedSize) &&
-        m_Scene && m_Scene->GetMaterialManager()->m_SkyLighting.UploadFrame(
+        m_Scene && m_Scene->GetSkyLighting().UploadFrame(
             frameData.skyLighting, GetFrameResourceSlot());
 }
 
-std::uint8_t VansGraphics::VansVKDevice::GetCurrentCascadeCasterMask(
-	const VansRenderShadowCasterInput& caster) const
-{
-	if (!caster.hasBounds || m_CurrentRenderSceneSnapshot.light.directionalLights.empty())
-		return VansRenderShadowCasterInput::AllDirectionalCascades;
-	return caster.proxy.index < m_CurrentCascadeMasks.size()
-		? m_CurrentCascadeMasks[caster.proxy.index] : std::uint8_t{0};
-}
+
 
 VansGraphics::VansRenderSubmissionPrepareResult
 VansGraphics::VansVKDevice::PrepareRenderSubmission(
@@ -176,88 +169,90 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 		};
 	}
 	m_CurrentRenderTiming = frame.Timing();
-	m_CurrentTransformKeys.clear();
-	m_CurrentTransformIndices.clear();
-	for (std::uint32_t index = 0;
-		index < static_cast<std::uint32_t>(m_CurrentRenderSceneSnapshot.transforms.size());
-		++index)
-	{
-		const VansRenderProxyHandle proxy =
-			m_CurrentRenderSceneSnapshot.transforms[index].proxy;
-		if (proxy.index >= m_CurrentTransformKeys.size())
-		{
-			m_CurrentTransformKeys.resize(
-				static_cast<std::size_t>(proxy.index) + 1u, 0u);
-			m_CurrentTransformIndices.resize(
-				static_cast<std::size_t>(proxy.index) + 1u, UINT32_MAX);
-		}
-		m_CurrentTransformKeys[proxy.index] = MakeRenderProxyStableId(proxy);
-		m_CurrentTransformIndices[proxy.index] = index;
-	}
+	const auto& transforms=m_CurrentRenderSceneSnapshot.transforms;
+    if(m_IndexedTransformSceneEpoch!=m_CurrentRenderSceneSnapshot.sceneEpoch || m_IndexedTransformSource.size()!=transforms.size())
+    {
+        m_CurrentTransformKeys.clear(); m_CurrentTransformIndices.clear(); m_IndexedTransformSource.clear();
+        m_IndexedTransformSceneEpoch=m_CurrentRenderSceneSnapshot.sceneEpoch;
+    }
+    transforms.ForEachChangedPage(m_IndexedTransformSource,[&](std::size_t first,const auto* values,std::size_t count) {
+        for(std::size_t offset=0;offset<count;++offset)
+        {
+            const auto index=first+offset;
+            if(index<m_IndexedTransformSource.size())
+            {
+                const auto old=m_IndexedTransformSource[index].proxy;
+                if(old.index<m_CurrentTransformKeys.size() && m_CurrentTransformKeys[old.index]==MakeRenderProxyStableId(old) &&
+                    m_CurrentTransformIndices[old.index]==index)
+                {m_CurrentTransformKeys[old.index]=0;m_CurrentTransformIndices[old.index]=UINT32_MAX;}
+            }
+        }
+        for(std::size_t offset=0;offset<count;++offset)
+        {
+            const auto proxy=values[offset].proxy;
+            if(proxy.index>=m_CurrentTransformKeys.size())
+            {
+                m_CurrentTransformKeys.resize(std::size_t(proxy.index)+1,0);
+                m_CurrentTransformIndices.resize(std::size_t(proxy.index)+1,UINT32_MAX);
+            }
+            m_CurrentTransformKeys[proxy.index]=MakeRenderProxyStableId(proxy);
+            m_CurrentTransformIndices[proxy.index]=static_cast<std::uint32_t>(first+offset);
+        }
+    });
+    m_IndexedTransformSource=transforms;
 	m_HasCurrentRenderView = true;
 	if (!m_CurrentRenderSceneSnapshot.sceneReady)
 		m_MainCameraVisibilityState.Reset();
-	m_PunctualShadowFrameState.PreparePublishedFrame(m_CurrentRenderSceneSnapshot, frame.FrameId().Value() + 1u);
+	if (m_TextureStreaming && m_CurrentRenderSceneSnapshot.sceneReady)
+	{
+		const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		m_TextureStreaming->PrepareFrame(m_CurrentRenderSceneSnapshot.textureDemand, now);
+	}
+    // Resource pixels publish before shadow jobs are selected; descriptor writes
+    // still happen only after the owning native frame slot has retired.
+    const auto changedMaterials=m_Scene && m_CurrentRenderSceneSnapshot.sceneReady
+        ? m_Scene->GetMaterialManager()->ConsumeChangedMaterialContents() : std::vector<std::uint64_t>{};
+    m_ShadowCasterStore.Publish(m_CurrentRenderSceneSnapshot);
+    m_PunctualShadowFrameState.PreparePublishedFrame(m_CurrentRenderSceneSnapshot,frame.FrameId().Value()+1u,m_ShadowCasterStore,changedMaterials);
 	m_CurrentPunctualShadowDrawPlan.clear();
-	m_CurrentCascadeMasks.clear();
-	if (m_Scene != nullptr && m_CurrentRenderSceneSnapshot.sceneReady)
-	{
-		const auto& lights = m_CurrentRenderSceneSnapshot.light.directionalLights;
-		if (!lights.empty())
-		{
-			VANS_PROFILE_SCOPE("Shadow::PrepareCascadeVisibility", Vans::ProfileCategory::RenderPrepare);
-			const auto& matrices = lights.front().m_ShadowMatrix;
-			const std::array<VansRenderClipFrustum, kVansRenderBootstrapSettings.cascadeCount> frusta{
-				VansRenderClipFrustum(matrices[0]), VansRenderClipFrustum(matrices[1]),
-				VansRenderClipFrustum(matrices[2])};
-			const auto addMask = [&](VansRenderProxyHandle proxy, std::uint8_t mask) {
-				if (proxy.index >= m_CurrentCascadeMasks.size())
-					m_CurrentCascadeMasks.resize(std::size_t(proxy.index) + 1, 0);
-				m_CurrentCascadeMasks[proxy.index] |= mask;
-			};
-			for (std::size_t cascade = 0; cascade < frusta.size(); ++cascade)
-			{
-				m_RenderWorld.QueryStaticBounds(frusta[cascade], VansRenderSpatialCascade, m_StaticCasterQuery);
-				for (const auto proxy : m_StaticCasterQuery)
-					addMask(proxy, static_cast<std::uint8_t>(1u << cascade));
-			}
-			for (const auto& caster : m_CurrentRenderSceneSnapshot.shadowCasters)
-			{
-				if (!caster.hasBounds)
-					continue;
-				const auto* proxy = m_RenderWorld.Resolve(caster.proxy);
-				if (proxy && proxy->enabled && (proxy->spatial.views & VansRenderSpatialCascade))
-					continue;
-				std::uint8_t mask = 0;
-				for (std::size_t cascade = 0; cascade < frusta.size(); ++cascade)
-					if (frusta[cascade].Intersects(caster.bounds))
-						mask |= static_cast<std::uint8_t>(1u << cascade);
-				if (mask != 0)
-					addMask(caster.proxy, mask);
-			}
-		}
-		m_Scene->BuildCascadeShadowDrawPlan(m_CurrentCascadeShadowDrawPlan);
-		m_CurrentPunctualShadowDrawPlan = m_Scene->BuildPunctualShadowDrawPlan(
-			m_CurrentRenderSceneSnapshot.punctualShadowJobs);
-	}
-	else
-	{
-		m_CurrentCascadeShadowDrawPlan.Clear();
-	}
-
-	// Bloom/DOF 参数仍由共享 UBO 持有。设置事务改写这些 UBO 前，
-	// 必须退役所有可能正在读取它们的帧，而不只是当前 frame slot。
-	if (m_ConfiguredFramesInFlight > 1 &&
-		m_CurrentRenderSceneSnapshot.postProcess.prepared &&
-		m_CurrentRenderSceneSnapshot.postProcess.staticParametersDirty &&
-		!WaitForDevice())
-	{
-		m_HasCurrentRenderView = false;
-		return {
-			VansRenderSubmissionPrepareStatus::FatalProtocolViolation,
-			"Failed to retire submitted GPU frames before shared post-process parameter update"
-		};
-	}
+    m_CurrentCascadeShadowDrawPlan.Clear();
+    if(m_Scene && m_CurrentRenderSceneSnapshot.sceneReady)
+    {
+        m_Scene->PrepareWorldShadowInput(m_CurrentRenderSceneSnapshot,m_ShadowCasterStore);
+        const auto& lights=m_CurrentRenderSceneSnapshot.light.directionalLights;
+        if(!lights.empty())
+        {
+            {
+                VANS_PROFILE_SCOPE("Shadow::PrepareCascadeVisibility",Vans::ProfileCategory::RenderPrepare);
+                const auto& matrices=lights.front().m_ShadowMatrix;
+                const std::array<VansRenderClipFrustum,kVansRenderBootstrapSettings.cascadeCount> frusta{
+                    VansRenderClipFrustum(matrices[0]),VansRenderClipFrustum(matrices[1]),VansRenderClipFrustum(matrices[2])};
+                const auto append=[&](std::size_t cascade,VansRenderProxyHandle proxy)
+                {
+                    const auto& sources=m_ShadowCasterStore.CascadeSources(proxy);
+                    auto& output=m_CurrentCascadeShadowDrawPlan.cascades[cascade];
+                    output.insert(output.end(),sources.begin(),sources.end());
+                };
+                for(std::size_t cascade=0;cascade<frusta.size();++cascade)
+                {
+                    m_RenderWorld.QueryStaticBounds(frusta[cascade],VansRenderSpatialCascade,m_StaticCasterQuery);
+                    for(const auto proxy:m_StaticCasterQuery)append(cascade,proxy);
+                }
+                for(const auto proxy:m_ShadowCasterStore.CascadeFallbacks())
+                {
+                    if(m_ShadowCasterStore.CascadeSources(proxy).empty())continue;
+                    const auto& caster=*m_ShadowCasterStore.FindCaster(proxy);
+                    for(std::size_t cascade=0;cascade<frusta.size();++cascade)
+                        if(!caster.hasBounds || frusta[cascade].Intersects(caster.bounds))append(cascade,proxy);
+                }
+            }
+            {
+                VANS_PROFILE_SCOPE("Shadow::SelectCascadeCandidates",Vans::ProfileCategory::RenderPrepare);
+                for(auto& sources:m_CurrentCascadeShadowDrawPlan.cascades)std::sort(sources.begin(),sources.end());
+            }
+        }
+        m_CurrentPunctualShadowDrawPlan=m_Scene->BuildPunctualShadowDrawPlan(m_CurrentRenderSceneSnapshot.punctualShadowJobs);
+    }
 
 	// Frame-local uploads precede swapchain acquire. Retire the owning slot
 	// before writing; one configured slot therefore retires the previous frame.
@@ -280,7 +275,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	if (m_Scene && m_CurrentRenderSceneSnapshot.sceneReady)
 	{
 		auto& skyFrame = m_CurrentRenderSceneSnapshot.light.skyLighting;
-		skyFrame = m_Scene->GetMaterialManager()->m_SkyLighting.ResolveFrame(skyFrame.intensity);
+		skyFrame = m_Scene->GetSkyLighting().ResolveFrame(skyFrame.intensity);
 	}
 	// The frame context is the source of truth for the GBuffer writer and readers.
 	CurrentFrameContext().gbufferTargetSlot = GetFrameResourceSlot();
@@ -309,11 +304,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 			return {VansRenderSubmissionPrepareStatus::RecoverableFailure, "Reflection frame-slot publication failed"};
 		}
 	}
-	if (m_TextureStreaming && m_CurrentRenderSceneSnapshot.sceneReady)
-	{
-		const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-		m_TextureStreaming->PrepareFrame(m_CurrentRenderSceneSnapshot.textureDemand, now);
-	}
+
 	if (m_Scene != nullptr && m_CurrentRenderSceneSnapshot.sceneReady &&
 		!m_Scene->BindFrameDescriptorSetsForSlot(
 			frameResources.frameSlot, frameResources.gbufferTargetSlot))
@@ -380,10 +371,10 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	m_CameraData.cameraDirection = glm::vec4(view.forward, 0.0f);
 	if (resetHistory)
 	{
-        if (m_Scene && m_Scene->GetMaterialManager())
+        if (m_Scene)
         {
-            m_Scene->GetMaterialManager()->m_GIReceiverVisibility.state.frame = 0;
-            m_Scene->GetMaterialManager()->m_SSGI.history.Invalidate();
+            m_GIReceiverVisibility.state.frame = 0;
+            m_SSGI.history.Invalidate();
         }
 		m_CameraData.lastPreviousViewMatrix = view.view;
 		m_CameraData.lastPreviousProjectionMatrix = jitteredProjection;

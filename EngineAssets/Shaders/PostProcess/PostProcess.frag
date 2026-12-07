@@ -10,7 +10,7 @@ layout(set = 1, binding = 3) uniform PostProcessParams
 {
     // Exposure
     float  m_ExposureCompensation;
-    float  _pad0;
+    int    m_EnablePostProcess;
     float  _pad1;
     float  _pad2;
 
@@ -32,8 +32,8 @@ layout(set = 1, binding = 3) uniform PostProcessParams
     float  m_Saturation;
     float  m_HueShift;
 
-    float  m_Temperature;
-    float  m_Tint;
+    float  _padTemperature;
+    float  _padTint;
     float  _pad7;
     float  m_DebugPassthrough;
 
@@ -46,7 +46,25 @@ layout(set = 1, binding = 3) uniform PostProcessParams
     int    m_EnableAutoExposure;
     float  _pad9;
     float  _pad10;
+    vec4 m_WhiteBalanceR;
+    vec4 m_WhiteBalanceG;
+    vec4 m_WhiteBalanceB;
+    float m_ColorGainR,m_ColorGainG,m_ColorGainB,_padGain;
+    int m_EnableMotionBlur;
+    float m_ShutterFraction;
+    int m_MotionBlurSamples;
+    float m_MotionBlurMaxRadius;
+    int m_EnableChromaticAberration;
+    float m_ChromaticAberrationPixels;
+    int m_EnableVignette;
+    float m_VignetteIntensity;
+    float m_VignetteSmoothness;
+    int m_EnableFilmGrain;
+    float m_FilmGrainIntensity,m_FilmGrainSeed;
+    vec4 m_DepthUnproject;
 } uPP;
+layout(set=1,binding=4) uniform sampler2D motionInput;
+layout(set=1,binding=5) uniform sampler2D depthInput;
 
 layout(location = 0) in vec2 fragTexCoord;
 layout(location = 0) out vec4 outColor;
@@ -89,12 +107,73 @@ vec3 HSVtoRGB(vec3 c)
     return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
 }
 
-vec3 WhiteBalance(vec3 rgb, float temperature, float tint)
+vec2 ColorUV(vec2 uv)
 {
-    rgb.r += temperature * 0.1;
-    rgb.b -= temperature * 0.1;
-    rgb.g += tint * 0.05;
-    return max(rgb, vec3(0.0));
+    vec2 texel=1.0/vec2(textureSize(colorInput,0));
+    return clamp(uv,texel*0.5,vec2(1.0)-texel*0.5);
+}
+vec3 LensSample(vec2 uv)
+{
+    if(uPP.m_EnableChromaticAberration==0)return texture(colorInput,ColorUV(uv)).rgb;
+    vec2 radial=uv-0.5;
+    float radius=length(radial)*2.0;
+    vec2 offset=radial*radius*uPP.m_ChromaticAberrationPixels/vec2(textureSize(colorInput,0));
+    return vec3(texture(colorInput,ColorUV(uv+offset)).r,
+        texture(colorInput,ColorUV(uv)).g,texture(colorInput,ColorUV(uv-offset)).b);
+}
+float LinearDepth(float z)
+{
+    float denominator=z*uPP.m_DepthUnproject.z-uPP.m_DepthUnproject.w;
+    return abs(denominator)>1e-8 ? abs((uPP.m_DepthUnproject.x-z*uPP.m_DepthUnproject.y)/denominator) : 1e8;
+}
+void MotionSurface(vec2 uv,out float depth,out vec2 velocity)
+{
+    ivec2 size=textureSize(depthInput,0);
+    ivec2 origin=ivec2(floor(uv*vec2(size)-0.5));
+    depth=1e30;velocity=vec2(0.0);
+    for(int y=0;y<2;++y)for(int x=0;x<2;++x)
+    {
+        ivec2 coord=clamp(origin+ivec2(x,y),ivec2(0),size-1);
+        float candidate=LinearDepth(texelFetch(depthInput,coord,0).r);
+        if(candidate<depth)
+        {depth=candidate;velocity=texelFetch(motionInput,coord,0).rg;}
+    }
+}
+vec3 SceneLensColor(vec2 uv)
+{
+    vec3 center=LensSample(uv);
+    if(uPP.m_EnableMotionBlur==0 || uPP.m_ShutterFraction<=0.0 || uPP.m_MotionBlurMaxRadius<=0.0)return center;
+    float centerDepth;vec2 velocity;
+    MotionSurface(uv,centerDepth,velocity);
+    if(any(isnan(velocity))||any(isinf(velocity)))return center;
+    vec2 outputSize=vec2(textureSize(colorInput,0));
+    vec2 radius=velocity*(0.5*uPP.m_ShutterFraction);
+    float pixels=length(radius*outputSize);
+    if(pixels<0.25)return center;
+    radius*=min(1.0,uPP.m_MotionBlurMaxRadius/max(pixels,0.001));
+    int samples=min(uPP.m_MotionBlurSamples,max(4,int(ceil(min(pixels,uPP.m_MotionBlurMaxRadius)*2.0))));
+    vec3 sum=center;float weights=1.0;
+    for(int i=0;i<24;++i)
+    {
+        if(i>=samples)break;
+        float t=((float(i)+0.5)/float(samples))*2.0-1.0;
+        vec2 sampleUV=ColorUV(uv+radius*t);
+        float sampleDepth;vec2 sampleVelocity;
+        MotionSurface(sampleUV,sampleDepth,sampleVelocity);
+        // 深度分层抑制前后景互相拖色；单层速度不伪装成透明多层重建。
+        float difference=abs(sampleDepth-centerDepth)/max(centerDepth,0.01);
+        float weight=(1.0-abs(t)*0.5)*exp2(-difference*64.0);
+        sum+=LensSample(sampleUV)*weight;weights+=weight;
+    }
+    return sum/weights;
+}
+float Grain(vec2 pixel)
+{
+    vec3 seed=fract(vec3(pixel.xyx)*0.1031+uPP.m_FilmGrainSeed*vec3(0.013,0.017,0.019));
+    seed+=dot(seed,seed.yzx+33.33);
+    float a=fract((seed.x+seed.y)*seed.z);
+    seed=fract(seed*vec3(13.37,19.19,23.23)+0.37);
+    return (a+fract((seed.x+seed.y)*seed.z)-1.0)*2.449489743;
 }
 
 void main()
@@ -116,9 +195,10 @@ void main()
         outColor = vec4(clamp(debugColor, 0.0, 1.0), 1.0);
         return;
     }
+    hdr = SceneLensColor(colorUV);
     vec2 bloomTexel = 1.0 / vec2(textureSize(bloomResult, 0));
     vec2 bloomUV = clamp(uv, bloomTexel * 0.5, vec2(1.0) - bloomTexel * 0.5);
-    vec3 bloom = texture(bloomResult, bloomUV).rgb;
+    vec3 bloom = uPP.m_BloomIntensity>0.0 ? texture(bloomResult, bloomUV).rgb : vec3(0.0);
     hdr += bloom * uPP.m_BloomIntensity;
 
 	float currentEV = uPP.m_EnableAutoExposure != 0
@@ -126,13 +206,14 @@ void main()
         : 0.0;
 	if (isnan(currentEV) || isinf(currentEV))
 		currentEV = 0.0;
-	hdr *= exp2(currentEV + uPP.m_ExposureCompensation);
+	hdr *= uPP.m_EnablePostProcess!=0 ? exp2(currentEV + uPP.m_ExposureCompensation) : 1.0;
 
     if (uPP.m_EnableColorGrading != 0)
-        hdr = WhiteBalance(hdr, uPP.m_Temperature, uPP.m_Tint);
+        hdr = max(vec3(dot(uPP.m_WhiteBalanceR.xyz,hdr),dot(uPP.m_WhiteBalanceG.xyz,hdr),
+            dot(uPP.m_WhiteBalanceB.xyz,hdr)),vec3(0.0))*vec3(uPP.m_ColorGainR,uPP.m_ColorGainG,uPP.m_ColorGainB);
 
     vec3 ldr;
-    if (uPP.m_ToneMapperType == 0)
+    if (uPP.m_EnablePostProcess==0 || uPP.m_ToneMapperType == 0)
         ldr = clamp(hdr, 0.0, 1.0);
     else if (uPP.m_ToneMapperType == 1)
         ldr = ACESFilm(hdr);
@@ -153,6 +234,18 @@ void main()
         }
     }
 
+    if(uPP.m_EnableVignette!=0)
+    {
+        vec2 edge=(uv-0.5)*2.0;
+        float attenuation=smoothstep(1.0-uPP.m_VignetteSmoothness,1.41421356,length(edge));
+        ldr*=1.0-attenuation*uPP.m_VignetteIntensity;
+    }
+    if(uPP.m_EnableFilmGrain!=0)
+    {
+        float lum=clamp(Luminance(ldr),0.0,1.0);
+        float response=smoothstep(0.0,0.1,lum)*(1.0-smoothstep(0.8,1.0,lum));
+        ldr+=Grain(gl_FragCoord.xy)*uPP.m_FilmGrainIntensity*response;
+    }
 	vec3 fadeColor = vec3(
 		uPP.m_TimelineFadeColorR,
 		uPP.m_TimelineFadeColorG,

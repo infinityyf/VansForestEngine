@@ -9,6 +9,7 @@
 #include <chrono>
 
 #include "../../AuthoringCore/Pcg/VansPcgMaskAuthoringSession.h"
+#include "../../AuthoringCore/Pcg/VansPcgRecipeAuthoringSession.h"
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
 #include "../../PcgCore/VansPcgTerrainSurface.h"
 #include "../../TerrainCore/VansTerrainAsset.h"
@@ -39,6 +40,7 @@ struct EngineAPIImpl::PcgAuthoringState
  std::string projectRoot;
  std::uint64_t sceneRevision=0;
  std::unordered_map<std::string,std::shared_ptr<VansPcgMaskAuthoringSession>> sessions;
+ std::unordered_map<std::string,std::shared_ptr<VansPcgRecipeAuthoringSession>> recipes;
  std::unordered_map<std::string,VansPcgPixelRect> pendingPixels;
  std::chrono::steady_clock::time_point lastRefresh;
  PcgBrushTarget target;
@@ -67,6 +69,16 @@ void EngineAPIImpl::EnsurePcgAuthoringContext() const
   state.enabled=false;
   state.sceneRevision=m_SceneContentRevision;
  }
+}
+std::shared_ptr<VansPcgRecipeAuthoringSession> EngineAPIImpl::OpenPcgRecipeAuthoring(const std::string& text,std::string& error)
+{
+ EnsurePcgAuthoringContext();auto& sessions=m_PcgAuthoring->recipes;
+ const auto old=sessions.find(text);if(old!=sessions.end())return old->second;
+ VansAssetGuid guid;const auto* database=VansProjectManager::Get().GetAssetDatabase();
+ if(!database || !VansAssetGuid::TryParse(text,guid)){error="Invalid vegetation recipe";return {};}
+ const auto record=database->Find(guid);if(!record){error="Vegetation recipe is unavailable";return {};}
+ auto session=VansPcgRecipeAuthoringSession::Open(*record,VansProjectManager::Get().GetAssetObjectRepository(),error);
+ if(session)sessions.emplace(text,session);return session;
 }
 PcgEditorOperationResult EngineAPIImpl::RefreshPcgRecipePreview()
 {
@@ -176,7 +188,7 @@ PcgEditorSnapshot EngineAPIImpl::GetPcgEditorSnapshot() const
    item.exclusionMaskGuid=layer.exclusionMask.IsValid()?layer.exclusionMask.ToString():"";
    item.source=layer.source==VansPcgSourceMode::Density?"density":layer.source==VansPcgSourceMode::Count?"count":"fixed";
    item.density=layer.placement.density; item.treeTargetCount=layer.targetCount;
-   item.fixedCount=layer.fixedInstances.size(); item.addedCount=layer.addedInstances.size();
+   item.fixedCount=PcgAuthoredInstanceCount(layer.instanceTiles,false); item.addedCount=PcgAuthoredInstanceCount(layer.instanceTiles,true);
    item.boundsMin=region.bounds.min; item.boundsMax=region.bounds.max;
    if (const auto plant=repository.ResolveLatest<VansPlantTypeAsset>(layer.plant)) {
     item.plantName=plant->name; item.variantCount=plant->variants.size();

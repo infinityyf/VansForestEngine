@@ -14,8 +14,10 @@
 #include "VansMesh.h"
 #include "VansShader.h"
 #include "../VansShaderManager.h"
+#include "../VansRenderThreadTransaction.h"
 #include "../VansScene.h"
 #include "../VansRenderBootstrapSettings.h"
+#include "../../AssetCore/Importers/Shader/VansShaderCompiler.h"
 #include "../../Interfaces/INativeWindowProvider.h"
 #include "../../RuntimeCore/VansThreadContract.h"
 #include "../../VansTimer.h"
@@ -23,6 +25,7 @@
 #include "../../Util/VansProfiler.h"
 #include <iostream>
 #include <cstring>
+#include <map>
 
 #ifdef _WIN32
 #define GLFW_INCLUDE_NONE
@@ -56,13 +59,76 @@ namespace VansGraphics
 		m_TextureStreamingIO = std::move(io);
 	}
 
+	bool VansVKDevice::SubmitShaderCandidate(IVansRenderThreadTransactionExecutor& executor,
+		std::string programId, std::vector<Vans::VansCompiledShaderStage> stages, std::string& error)
+	{
+		if (programId.empty() || stages.empty())
+		{
+			error = "shader candidate is missing program id or stages";
+			return false;
+		}
+
+		struct ShaderApplyTransaction final : IVansRenderThreadTransaction
+		{
+			ShaderApplyTransaction(std::string id, std::vector<Vans::VansCompiledShaderStage> compiledStages,
+				std::string& applyError)
+				: programId(std::move(id)), stages(std::move(compiledStages)), error(applyError) {}
+
+			bool Execute(VansGraphicsDevice& backend) override
+			{
+				auto* device = dynamic_cast<VansVKDevice*>(&backend);
+				if (device == nullptr)
+				{
+					error = "shader apply requires a Vulkan render backend";
+					return false;
+				}
+				return device->ApplyShaderCandidateAtIdle(programId, stages, error);
+			}
+
+			std::string programId;
+			std::vector<Vans::VansCompiledShaderStage> stages;
+			std::string& error;
+		};
+
+		error.clear();
+		const bool applied = executor.ExecuteRenderThreadTransaction(
+			std::make_unique<ShaderApplyTransaction>(std::move(programId), std::move(stages), error));
+		if (!applied && error.empty())
+			error = "render-thread shader apply transaction failed";
+		return applied;
+	}
+
+	bool VansVKDevice::ApplyShaderCandidateAtIdle(const std::string& programId,
+		std::vector<Vans::VansCompiledShaderStage>& stages, std::string& error)
+	{
+		VANS_ASSERT_RENDER_THREAD();
+		std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>> stageSpirv;
+		for (auto& compiledStage : stages)
+		{
+			const auto stage = ResolveVulkanShaderStage(compiledStage.stage);
+			if (stage == 0)
+			{
+				error = "shader candidate contains an invalid stage: " + compiledStage.stage;
+				return false;
+			}
+			if (!stageSpirv.try_emplace(stage, std::move(compiledStage.spirv)).second)
+			{
+				error = "shader candidate contains duplicate stage: " + compiledStage.stage;
+				return false;
+			}
+		}
+
+		return m_ProjectRenderPassRuntime.ValidateShaderCandidate(programId, stageSpirv, error) &&
+			VansShaderManager::Get().ApplyCompiledShaderCandidate(programId, stageSpirv, error);
+	}
+
 	VansVKTextureStreaming* VansVKDevice::GetOrCreateTextureStreaming()
 	{
 		if (!m_TextureStreamingIO)
 			return nullptr;
 		if (!m_TextureStreaming)
 			m_TextureStreaming = std::make_unique<VansVKTextureStreaming>(*this,
-				*m_TextureStreamingIO, 256ull * 1024 * 1024);
+				*m_TextureStreamingIO);
 		return m_TextureStreaming.get();
 	}
 
@@ -76,12 +142,13 @@ namespace VansGraphics
 		return texture.m_StreamingHandle && texture.m_StreamingAddressMode == addressMode;
 	}
 
-	bool VansVKDevice::RegisterTextureStream(VansTexture& texture, VansTexture* fallback, VansTextureStreamSource source,
-		bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode)
+	bool VansVKDevice::RegisterTextureStream(VansTexture& texture, VansTextureStreamSource source,
+		bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode,
+		IVansTextureViewChangeSink& viewChanges)
 	{
 		auto* streaming = source.locator ? GetOrCreateTextureStreaming() : nullptr;
-		return streaming && streaming->Register(texture, fallback, std::move(source),
-			srgb, useCompress, importChannels, addressMode) != 0;
+		return streaming && streaming->Register(texture, std::move(source),
+			srgb, useCompress, importChannels, addressMode, viewChanges) != 0;
 	}
 
 	void VansVKDevice::UnregisterTextureStream(VansTexture& texture)
@@ -153,6 +220,7 @@ namespace VansGraphics
 		texture.ExchangeStreamedImage(replacement);
 		texture.m_RetainedRgba8Image = std::move(candidate.m_RetainedRgba8Image);
 		texture.m_CookedImageFile = std::move(candidate.m_CookedImageFile);
+        texture.NotifySampledContentChanged();
 		UnregisterTextureStream(texture);
 		VANS_LOG("[TextureStreaming] Fixed resident texture=" << handle
 			<< " extent=" << extent.width << 'x' << extent.height);
@@ -172,10 +240,10 @@ namespace VansGraphics
 
 	bool VansVKDevice::CanPublishStreamedTexture() const
 	{
-		return m_ActiveFrameContextSlot && m_Scene && m_CurrentRenderSceneSnapshot.sceneReady && !m_DeviceLost;
+		return m_Scene && m_CurrentRenderSceneSnapshot.sceneReady && !m_DeviceLost;
 	}
 
-	void VansVKDevice::PublishStreamedTexture(VansTexture& texture, VansVKImage& candidate, bool contentChanged)
+	void VansVKDevice::ExchangeStreamedTexture(VansTexture& texture, VansVKImage& candidate)
 	{
 		VANS_ASSERT_RENDER_THREAD();
 		auto& previous = texture.GetImage();
@@ -185,7 +253,6 @@ namespace VansGraphics
 					slot.textureReaderLeases.push_back(previous.RetainNativeResources());
 
 		texture.ExchangeStreamedImage(candidate);
-		m_Scene->GetMaterialManager()->MarkBindlessImageChanged(texture, contentChanged);
 	}
 
 	std::vector<const char*> RayTracingDeviceExtensions =
@@ -642,6 +709,22 @@ namespace VansGraphics
 		return VansVKMemoryAllocator::Get().QueryMemorySnapshot();
 	}
 
+    bool VansVKDevice::CaptureGpuMemoryAllocationMap(std::string& json,std::string& error)
+    {
+        // 仅诊断采样时枚举现有借用目录并命名，不创建、复制或接管任何 GPU 资源。
+        using Group = VansRenderTextureDiagnosticGroup;
+        std::uint32_t groups = 0;
+        for (const auto group : {Group::GBuffer, Group::WaterGBuffer, Group::Water, Group::Spline,
+            Group::RenderDebug, Group::Hair, Group::DirectionalShadow})
+            groups |= static_cast<std::uint32_t>(group);
+        m_RenderTextureCatalogRequested.fetch_or(RenderTextureCatalogRequested | groups, std::memory_order_release);
+        RefreshRuntimeRenderTextureCatalog(true);
+        m_RenderTextureCatalog.AnnotateAllocationDiagnostics();
+        json=VansVKMemoryAllocator::Get().BuildDetailedAllocationMap();
+        error=json.empty()?"VMA allocation-map capture is unavailable.":"";
+        return !json.empty();
+    }
+
 	void* VansVKDevice::GetNativeGraphicsDevice()
 	{
 		return &m_VansVKLogicDevice;
@@ -1085,14 +1168,35 @@ namespace VansGraphics
 		VansVKDescriptorManager::GetInstance()->BindDevice(m_VansVKPhysicalDevice, m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer.GetVKCommandBuffer());
 		VansVKDescriptorManager::GetInstance()->CreateDescriptorPool(true);
 
-		if (!m_StageBuffer.CreatVulkanBuffer(m_VansVKLogicDevice, 1024 * 1024 * 512, VK_FORMAT_R32_SFLOAT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
+        // 这里只做 CPU 写入和 transfer source，不创建未使用的 shader texel view；让 VMA 按真实访问选择上传内存。
+		if (!m_StageBuffer.CreatVulkanBuffer(m_VansVKLogicDevice, 1024 * 1024 * 512, VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
 			!m_StageBuffer.PersistentMap())
 		{
 			VANS_LOG_ERROR("create persistently mapped frame stage buffer failed");
 			return false;
 		}
 
+        m_StageBuffer.SetAllocationDiagnosticName("Upload/DeviceStage/Main");
+
 		return true;
+	}
+
+	void VansVKDevice::ReleaseSceneRenderResourcesAtIdle()
+	{
+		m_SceneRenderResourcesPrepared.store(false, std::memory_order_release);
+		m_ProjectRenderPassRuntime.ShutdownAtIdle();
+		m_RenderTextureCatalog.Clear();
+		m_PunctualShadowPreview.ReleaseAtIdle();
+		m_Hair.ReleaseLightingAtIdle();
+		m_GTAO.ReleaseAtIdle();
+		m_GIReceiverVisibility.Destroy(m_VansVKLogicDevice);
+		m_SSGI.Destroy(m_VansVKLogicDevice);
+		m_AmbientSkyCache.Destroy(m_VansVKLogicDevice);
+		m_SSR.ReleaseAtIdle(m_VansVKLogicDevice);
+		m_ScreenSpaceShadow.ReleaseAtIdle(m_VansVKLogicDevice);
+		m_HZB.ReleaseAtIdle();
+		m_TileLightLists.ReleaseAtIdle(m_VansVKLogicDevice);
+		ReleasePostProcessRenderDataAtIdle();
 	}
 
 	bool VansVKDevice::DestroyVulkanLogicDevice()
@@ -1107,8 +1211,8 @@ namespace VansGraphics
 				slot.submitGraph.Shutdown();
 				slot.projectPreludeSubmit.Shutdown();
 			}
-			m_ProjectRenderPassRuntime.ShutdownAtIdle();
-			m_RenderTextureCatalog.Clear();
+			m_MainCameraVisibilityState.ReleaseHiZCullPassAtIdle();
+			ReleaseSceneRenderResourcesAtIdle();
 			m_ReflectionProbeUpload.reset();
 			ClearTextureStreamingAtIdle();
 			m_FrameQueueTimelines.Shutdown();
@@ -1121,6 +1225,8 @@ namespace VansGraphics
         // 退役代际必须先释放其 Shader 管线变体，不能延后到 VulkanDestroy。
         if (!DrainDeferredDeletesAfterDeviceIdle())
             std::terminate();
+		m_SkyMotionVectorShader = nullptr;
+		m_Hair.ShutdownAtIdle();
         VansShaderManager::Get().ReleaseLoadedShaderAssets();
 		VANS_LOG("[VansVKDevice] Shutdown stage: loaded shader assets released");
 		VansPipelineRegistry::Get().Clear();
@@ -1360,7 +1466,9 @@ namespace VansGraphics
 	bool VansVKDevice::VulkanDestroy()
 	{
 		DrainDeferredDeletesAfterDeviceIdle();
-        if (m_TransparencyCapture.GetLayout() || m_TransparencyCapture.GetMeasurementLayout() || m_TransparencyResolveLayout) DestroyTransparencyResources();
+        if (m_TransparencyCapture.GetLayout() || m_TransparencyCapture.GetMeasurementLayout() ||
+            m_TransparencyResolve.layout || m_TemporalSurface.HasResources())
+            DestroyTransparencyResources();
 		// Normal shutdown already released these on the render thread. Keep this
 		// idempotent fallback for construction failures before RenderThread startup.
 		CleanupUpscalerResources();

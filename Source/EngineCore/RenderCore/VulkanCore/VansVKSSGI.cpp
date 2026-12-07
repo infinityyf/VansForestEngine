@@ -4,7 +4,7 @@
 #include "VansVKDescriptorManager.h"
 #include "VansDescriptorSetLayouts.h"
 #include "VansVKSampler.h"
-#include "../VansRuntimeRenderTextureManager.h"
+#include "VansTexture.h"
 #include "../VansShaderManager.h"
 #include <cstring>
 #include <algorithm>
@@ -59,28 +59,74 @@ namespace
     }
     struct TextureDescription
     {
-        const char* name;
+        VansVKSSGI::Image image;
         VkFormat format;
         uint32_t divisor;
     };
     // 创建和释放共用一份清单；顺序与原创建路径一致。
     constexpr TextureDescription kTextures[] =
     {
-        {VansVKSSGI::TextureResult, VK_FORMAT_R16G16B16A16_SFLOAT, 2u},
-        {VansVKSSGI::TextureProbeCacheRadiance, VK_FORMAT_R16G16B16A16_SFLOAT, VansSSGIParameters::ProbeCacheTileSize},
-        {VansVKSSGI::TextureProbeCacheSurface, VK_FORMAT_R16G16B16A16_SFLOAT, VansSSGIParameters::ProbeCacheTileSize},
-        {VansVKSSGI::TextureFilterResult, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
-        {VansVKSSGI::TextureTemporalA, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
-        {VansVKSSGI::TextureTemporalB, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
-        {VansVKSSGI::TextureMomentsA, VK_FORMAT_R16G16_SFLOAT, 1u},
-        {VansVKSSGI::TextureMomentsB, VK_FORMAT_R16G16_SFLOAT, 1u},
-        {VansVKSSGI::TextureSurfaceHistoryA, VK_FORMAT_R32G32B32A32_SFLOAT, 1u},
-        {VansVKSSGI::TextureSurfaceHistoryB, VK_FORMAT_R32G32B32A32_SFLOAT, 1u},
-        {VansVKSSGI::TextureAtrousA, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
+        {VansVKSSGI::Image::Result, VK_FORMAT_R16G16B16A16_SFLOAT, 2u},
+        {VansVKSSGI::Image::ProbeCacheRadiance, VK_FORMAT_R16G16B16A16_SFLOAT, VansSSGIParameters::ProbeCacheTileSize},
+        {VansVKSSGI::Image::ClipmapBaseline, VK_FORMAT_R16G16B16A16_SFLOAT, VansSSGIParameters::ProbeCacheTileSize},
+        {VansVKSSGI::Image::ProbeCacheSurface, VK_FORMAT_R16G16B16A16_SFLOAT, VansSSGIParameters::ProbeCacheTileSize},
+        {VansVKSSGI::Image::FilterResult, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
+        {VansVKSSGI::Image::TemporalA, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
+        {VansVKSSGI::Image::TemporalB, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
+        {VansVKSSGI::Image::SurfaceHistoryA, VK_FORMAT_R32G32B32A32_SFLOAT, 1u},
+        {VansVKSSGI::Image::SurfaceHistoryB, VK_FORMAT_R32G32B32A32_SFLOAT, 1u},
+        {VansVKSSGI::Image::AtrousA, VK_FORMAT_R16G16B16A16_SFLOAT, 1u},
     };
-    constexpr const char* kDirectionalTextures[]={VansVKSSGI::TextureDirectionalRadianceB,
-        VansVKSSGI::TextureDirectionalIdentityA,VansVKSSGI::TextureDirectionalIdentityB,
-        VansVKSSGI::TexturePartitionRadiance,VansVKSSGI::TexturePartitionLeaves};
+    constexpr VansVKSSGI::Image kDirectionalTextures[]={VansVKSSGI::Image::DirectionalRadianceB,
+        VansVKSSGI::Image::DirectionalIdentityA,VansVKSSGI::Image::DirectionalIdentityB,
+        VansVKSSGI::Image::PartitionRadiance,VansVKSSGI::Image::PartitionLeaves};
+}
+
+VansGraphics::VansVKSSGI::VansVKSSGI() = default;
+VansGraphics::VansVKSSGI::~VansVKSSGI() = default;
+VansGraphics::VansVKSSGI& VansGraphics::VansVKSSGI::operator=(VansVKSSGI&&) = default;
+
+VansGraphics::VansVKImage* VansGraphics::VansVKSSGI::GetImage(Image image) const
+{
+    const auto& texture = m_Images[static_cast<std::size_t>(image)];
+    return texture ? &texture->GetImage() : nullptr;
+}
+
+VansGraphics::VansVKImage* VansGraphics::VansVKSSGI::RecordedLightingImage() const
+{
+    return GetImage(directional?Image::FilterResult:history.WriteIndex()?Image::TemporalB:Image::TemporalA);
+}
+
+VansGraphics::VansVKImage* VansGraphics::VansVKSSGI::PublishedLightingImage() const
+{
+    if(!directional && !history.HasHistory())return nullptr;
+    return GetImage(directional?Image::FilterResult:history.WriteIndex()?Image::TemporalA:Image::TemporalB);
+}
+
+const char* VansGraphics::VansVKSSGI::ImageName(Image image)
+{
+    static constexpr std::array<const char*, static_cast<std::size_t>(Image::Count)> Names{
+        "Runtime.SSGI.Result",
+        "Runtime.SSGI.SplitReferenceRaw",
+        "Runtime.SSGI.ProbeCacheRadiance",
+        "Runtime.SSGI.DirectionalRadianceB",
+        "Runtime.SSGI.DirectionalIdentityA",
+        "Runtime.SSGI.DirectionalIdentityB",
+        "Runtime.SSGI.PartitionRadiance",
+        "Runtime.SSGI.PartitionLeaves",
+        "Runtime.SSGI.ProbeCacheSurface",
+        "Runtime.SSGI.FilterResult",
+        "Runtime.SSGI.TemporalA",
+        "Runtime.SSGI.TemporalB",
+        "Runtime.SSGI.SurfaceHistoryA",
+        "Runtime.SSGI.SurfaceHistoryB",
+        "Runtime.SSGI.AtrousA",
+        "Runtime.SSGI.ClipmapDirectionA",
+        "Runtime.SSGI.ClipmapDirectionB",
+        "Runtime.SSGI.ClipmapFilteredDirections",
+        "Runtime.SSGI.ClipmapBaseline"
+    };
+    return Names[static_cast<std::size_t>(image)];
 }
 
 glm::uvec2 VansGraphics::VansVKSSGI::SplitReconstructGroups(uint32_t width,uint32_t height)
@@ -100,10 +146,39 @@ VkDeviceSize VansGraphics::VansVKSSGI::SplitReconstructMaskBytes(uint32_t width,
     return count*SSGI_SPLIT_RECONSTRUCT_MASK_BYTES;
 }
 
-void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuffer& command,
-    VansRuntimeRenderTextureManager& textures, const VansGISettings& gi, uint32_t width, uint32_t height,bool publishMemory)
+VansGraphics::VansVKSSGI::ProgramSelection VansGraphics::VansVKSSGI::PrepareProgramSelection(
+    const VansGISettings& settings) const
 {
-    m_MemoryPublication = device.GetGIMemoryPublication();
+    ProgramSelection selection;
+    selection.irradianceWorldFallback=directional && !settings.fullAngularWorldFallbackReference;
+    const char* partitionProgram=selection.irradianceWorldFallback?
+        "SSGIPartitionIrradianceReconstruct":"SSGIPartitionReconstruct";
+    auto& shaders=VansShaderManager::Get();
+    selection.shader=shaders.FindComputeShader(splitReconstruction?"SSGIPartitionScreenReconstruct":
+        partitioned?partitionProgram:directional?"SSGIDirectionalReconstruct":"SSGI");
+    if(splitValidationEnabled)
+        selection.referenceReconstructShader=shaders.FindComputeShader(partitionProgram);
+    if(!selection.shader || (splitValidationEnabled && !selection.referenceReconstructShader))
+        throw std::runtime_error("Selected SSGI reconstruction programs are unavailable");
+    return selection;
+}
+
+void VansGraphics::VansVKSSGI::CommitProgramSelection(const ProgramSelection& selection) noexcept
+{
+    if(shader!=selection.shader || referenceReconstructShader!=selection.referenceReconstructShader ||
+        irradianceWorldFallback!=selection.irradianceWorldFallback)
+    {
+        // 程序切换不重建图像；旧 raw 仍不能冒称新程序的已录制结果。
+        reconstructionRecordedFrame=0;reconstructionRecordedSlot=UINT32_MAX;
+    }
+    shader=selection.shader;referenceReconstructShader=selection.referenceReconstructShader;
+    irradianceWorldFallback=selection.irradianceWorldFallback;
+}
+
+void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuffer& command,
+    const VansGISettings& gi, uint32_t width, uint32_t height, bool publishMemory)
+try
+{
     m_ComparisonTotals={};m_ComparisonTotals.resourceCommitGeneration=1u;
     m_ComparisonExtent={width,height};m_ComparisonConsumedSerial.fill(0u);m_ComparisonHasConsumed.fill(false);
     directional=gi.mode==VansGIMode::FixedWorldDDGI;
@@ -149,20 +224,44 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
     }
     for (const auto& description : kTextures)
     {
-        const bool cache=description.name==TextureProbeCacheRadiance || description.name==TextureProbeCacheSurface;
+        if(!directional && (description.image==Image::FilterResult || description.image==Image::AtrousA))continue;
+        if((description.image==Image::ProbeCacheRadiance && !directional) ||
+            (description.image==Image::ClipmapBaseline && directional))continue;
+        const bool cache=description.image==Image::ProbeCacheRadiance || description.image==Image::ProbeCacheSurface;
         const uint32_t divisor=directional && cache?DirectionalTileSize:
-            (directional && description.name==TextureResult?1u:description.divisor);
+            (directional && description.image==Image::Result?1u:description.divisor);
         const uint32_t textureWidth = (width + divisor - 1u) / divisor;
         const uint32_t textureHeight = (height + divisor - 1u) / divisor;
-        const bool angular=directional && description.name==TextureProbeCacheRadiance;
+        const bool angular=directional && description.image==Image::ProbeCacheRadiance;
         const bool guide=angular && partitioned;
         const uint32_t layers=guide?GuideRootCount:angular?DirectionalCount:1u;
-        auto* texture = new VansTexture();
+        auto texture = std::make_unique<VansTexture>();
         if(!texture->InitTextureWithoutData(command, textureWidth, textureHeight, layers,
             guide?VK_FORMAT_R32_SFLOAT:description.format, angular?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D, false, true,
             description.divisor > 1u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT))
-        { delete texture; throw std::runtime_error("Failed to allocate SSGI texture"); }
-        textures.Add(description.name, texture);
+        { throw std::runtime_error("Failed to allocate SSGI texture"); }
+        m_Images[static_cast<std::size_t>(description.image)] = std::move(texture);
+    }
+    if(!directional)
+    {
+        const auto createDirections=[&](Image kind,uint32_t layers)
+        {
+            auto texture=std::make_unique<VansTexture>();
+            const uint32_t tile=VansSSGIParameters::ProbeCacheTileSize;
+            if(!texture->InitTextureWithoutData(command,(width+tile-1u)/tile,(height+tile-1u)/tile,
+                layers,VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                false,true,VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
+                throw std::runtime_error("Failed to allocate Clipmap SSGI direction state");
+            m_Images[static_cast<std::size_t>(kind)]=std::move(texture);
+        };
+        for(uint32_t index=0;index<2u;++index)createDirections(ClipmapDirectionImage(index),SSGI_CLIPMAP_STATE_LAYERS);
+        createDirections(Image::ClipmapFilteredDirections,SSGI_CLIPMAP_DIRECTION_COUNT);
+        const std::array<uint32_t,ClipmapStatisticsWordCount> zero{};
+        for(auto& buffer:clipmapStats)
+            if(!buffer.CreatVulkanBuffer(logicalDevice,sizeof(zero),VK_FORMAT_UNDEFINED,
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+                !buffer.PersistentMap() || !buffer.SetBufferData(zero.data(),0,sizeof(zero)))
+                throw std::runtime_error("Failed to allocate Clipmap SSGI sampling counters");
     }
     if(directional)
     {
@@ -170,27 +269,28 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
             VK_SAMPLER_MIPMAP_MODE_NEAREST))throw std::runtime_error("Failed to allocate directional SSGI identity sampler");
         for(uint32_t i=0;i<3u;++i)
         {
-            auto* texture=new VansTexture();
+            auto texture=std::make_unique<VansTexture>();
             const bool angular=i==0u;
             const uint32_t layers=angular?(partitioned?GuideRootCount:DirectionalCount):1u;
             const VkFormat format=angular?(partitioned?VK_FORMAT_R32_SFLOAT:VK_FORMAT_R16G16B16A16_SFLOAT):VK_FORMAT_R32_UINT;
             if(!texture->InitTextureWithoutData(command,(width+DirectionalTileSize-1u)/DirectionalTileSize,
                 (height+DirectionalTileSize-1u)/DirectionalTileSize,layers,format,
                 angular?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D,false,true,VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-            {delete texture;throw std::runtime_error("Failed to allocate directional SSGI history");}
-            textures.Add(kDirectionalTextures[i],texture);
+            {throw std::runtime_error("Failed to allocate directional SSGI history");}
+            m_Images[static_cast<std::size_t>(kDirectionalTextures[i])] = std::move(texture);
         }
         std::array<uint32_t,DirectionalStatisticsWordCount+FilteredCoverageWordCount> zero{};
         const size_t statsBytes=(DirectionalStatisticsWordCount+(filteredCoverageShader?FilteredCoverageWordCount:0u))*sizeof(uint32_t);
         if(partitioned)for(uint32_t i=0;i<2;++i)
         {
-            auto* texture=new VansTexture();
+            auto texture=std::make_unique<VansTexture>();
             if(!texture->InitTextureWithoutData(command,(width+DirectionalTileSize-1u)/DirectionalTileSize,
                 (height+DirectionalTileSize-1u)/DirectionalTileSize,32u,
                 i==0?VK_FORMAT_R16G16B16A16_SFLOAT:VK_FORMAT_R32_UINT,VK_IMAGE_VIEW_TYPE_2D_ARRAY,
                 false,true,VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-            {delete texture;throw std::runtime_error("Failed to allocate SSGI partition");}
-            textures.Add(i==0?TexturePartitionRadiance:TexturePartitionLeaves,texture);
+            {throw std::runtime_error("Failed to allocate SSGI partition");}
+            const auto image = i == 0 ? Image::PartitionRadiance : Image::PartitionLeaves;
+            m_Images[static_cast<std::size_t>(image)] = std::move(texture);
         }
         for(auto& buffer:directionalStats)
             if(!buffer.CreatVulkanBuffer(logicalDevice,statsBytes,VK_FORMAT_UNDEFINED,
@@ -205,11 +305,11 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
                 throw std::runtime_error("Failed to allocate split SSGI group masks");
     if(splitValidationEnabled)
     {
-        auto* reference=new VansTexture();
+        auto reference=std::make_unique<VansTexture>();
         if(!reference->InitTextureWithoutData(command,width,height,1u,VK_FORMAT_R16G16B16A16_SFLOAT,
             VK_IMAGE_VIEW_TYPE_2D,false,true,VK_SAMPLER_ADDRESS_MODE_REPEAT))
-        {delete reference;throw std::runtime_error("Failed to allocate split SSGI reference raw");}
-        textures.Add(TextureSplitReferenceRaw,reference);
+        {throw std::runtime_error("Failed to allocate split SSGI reference raw");}
+        m_Images[static_cast<std::size_t>(Image::SplitReferenceRaw)] = std::move(reference);
         for(auto& buffer:splitReferenceStats)
             if(!buffer.CreatVulkanBuffer(logicalDevice,sizeof(uint32_t)*DirectionalStatisticsWordCount,VK_FORMAT_UNDEFINED,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT) || !buffer.PersistentMap())
@@ -220,11 +320,10 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
                 throw std::runtime_error("Failed to allocate split SSGI comparison counters");
     }
     history.Reset();
-    ssgi.shader = VansGraphics::VansShaderManager::Get().FindComputeShader(splitReconstruction?"SSGIPartitionScreenReconstruct":partitioned?"SSGIPartitionReconstruct":directional?"SSGIDirectionalReconstruct":"SSGI");
+    CommitProgramSelection(PrepareProgramSelection(gi));
     if(splitReconstruction)worldFallbackShader=VansShaderManager::Get().FindComputeShader("SSGIPartitionWorldFallbackReconstruct");
     if(splitValidationEnabled)
     {
-        referenceReconstructShader=VansShaderManager::Get().FindComputeShader("SSGIPartitionReconstruct");
         reconstructCompareShader=VansShaderManager::Get().FindComputeShader("SSGIReconstructCompare");
     }
     ssgi.probeCacheShader =
@@ -234,8 +333,10 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
         ? VansShaderManager::Get().FindComputeShader("SSGIPartitionNearTrace") : nullptr;
 
     ssgi.temporalShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSGITemporal");
-    ssgi.atrousShader = VansGraphics::VansShaderManager::Get().FindComputeShader("SSGIAtrous");
-    if(!ssgi.shader || !ssgi.probeCacheShader || !ssgi.temporalShader || !ssgi.atrousShader ||
+    ssgi.atrousShader = directional?VansShaderManager::Get().FindComputeShader("SSGIAtrous"):nullptr;
+    clipmapFilterShader = directional?nullptr:VansShaderManager::Get().FindComputeShader("SSGIClipmapFilter");
+    if(!ssgi.shader || !ssgi.probeCacheShader || !ssgi.temporalShader ||
+        (directional?!ssgi.atrousShader:!clipmapFilterShader) ||
         (splitReconstruction&&!worldFallbackShader) || (splitValidationEnabled&&(!referenceReconstructShader || !reconstructCompareShader)))
         throw std::runtime_error("Selected SSGI shaders are unavailable");
 
@@ -292,10 +393,20 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
         ssgi.temporalSets, 2u * VansCommandRecordingConfig::MaximumFramesInFlight);
     if(!ssgi.temporalLayout || ssgi.temporalSets.size()!=2u*VansCommandRecordingConfig::MaximumFramesInFlight)
         throw std::runtime_error("Failed to allocate SSGI temporal descriptors");
-    VansDescriptorSetLayoutFactory::CreateAndAllocate_SSGIAtrous(ssgi.atrousLayout,
-        ssgi.atrousSets, 2u * VansCommandRecordingConfig::MaximumFramesInFlight,filteredCoverageShader!=nullptr);
-    if(!ssgi.atrousLayout || ssgi.atrousSets.size()!=2u*VansCommandRecordingConfig::MaximumFramesInFlight)
-        throw std::runtime_error("Failed to allocate SSGI filter descriptors");
+    if(directional)
+    {
+        VansDescriptorSetLayoutFactory::CreateAndAllocate_SSGIAtrous(ssgi.atrousLayout,
+            ssgi.atrousSets,2u*VansCommandRecordingConfig::MaximumFramesInFlight,filteredCoverageShader!=nullptr);
+        if(!ssgi.atrousLayout || ssgi.atrousSets.size()!=2u*VansCommandRecordingConfig::MaximumFramesInFlight)
+            throw std::runtime_error("Failed to allocate SSGI filter descriptors");
+    }
+    else
+    {
+        VansDescriptorSetLayoutFactory::CreateAndAllocate_SSGIClipmapFilter(clipmapFilterLayout,
+            clipmapFilterSets,2u*VansCommandRecordingConfig::MaximumFramesInFlight);
+        if(!clipmapFilterLayout || clipmapFilterSets.size()!=2u*VansCommandRecordingConfig::MaximumFramesInFlight)
+            throw std::runtime_error("Failed to allocate Clipmap SSGI filter descriptors");
+    }
     if(splitReconstruction)
     {
         auto* descriptors=VansVKDescriptorManager::GetInstance();
@@ -319,8 +430,8 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
         if(!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(bindings,reconstructCompareLayout,reconstructCompareSets,
             VansCommandRecordingConfig::MaximumFramesInFlight))throw std::runtime_error("Failed to allocate split SSGI comparison descriptors");
         auto* descriptors=VansVKDescriptorManager::GetInstance();
-        auto& actual=textures.Get(TextureResult)->GetImage();
-        auto& reference=textures.Get(TextureSplitReferenceRaw)->GetImage();
+        auto& actual=*GetImage(Image::Result);
+        auto& reference=*GetImage(Image::SplitReferenceRaw);
         descriptors->BeginDescriptorUpdate();
         for(uint32_t slot=0;slot<reconstructCompareSets.size();++slot)
         {
@@ -337,37 +448,49 @@ void VansGraphics::VansVKSSGI::Initialize(VansVKDevice& device, VansVKCommandBuf
         descriptors->CommitDescriptorUpdates();
     }
     VANS_LOG("[SSGI] Reconstruction policy="<<(splitReconstruction?"split-screen-world":partitioned?"direct31":directional?"direct64":"legacy")
+        <<" primaryProgram="<<shader->m_AssetName
+        <<" referenceProgram="<<(referenceReconstructShader?referenceReconstructShader->m_AssetName:"")
+        <<" irradianceWorldFallback="<<irradianceWorldFallback
         <<" validation="<<splitValidationEnabled<<" groups="<<splitReconstructGroups.x<<"x"<<splitReconstructGroups.y
         <<" maskBytesPerSlot="<<splitFallbackMasks.size());
-    if(publishMemory)RefreshMemory(textures);
+    if (publishMemory)
+    {
+        m_MemoryPublication = device.GetGIMemoryPublication();
+        RefreshMemory();
+    }
+}
+catch (...)
+{
+    Destroy(device.GetLogicDevice());
+    throw;
 }
 
-void VansGraphics::VansVKSSGI::CommitReplacement(VkDevice device,VansVKSSGI& candidate,
-    VansRuntimeRenderTextureManager& candidateTextures,VansRuntimeRenderTextureManager& textures)
+void VansGraphics::VansVKSSGI::CommitReplacement(VansVKDevice& device, VansVKSSGI& candidate)
 {
-    const uint64_t nextGeneration=m_ComparisonTotals.resourceCommitGeneration+1u;
-    if(!nextGeneration)throw std::overflow_error("SSGI resource comparison generation exhausted");
-    Destroy(device,textures);std::swap(*this,candidate);
-    m_ComparisonTotals.resourceCommitGeneration=nextGeneration;
-    for(const auto& description:kTextures)
-        textures.Add(description.name,candidateTextures.Release(description.name));
-    for(const char* name:kDirectionalTextures)
-        if(auto* texture=candidateTextures.Release(name))textures.Add(name,texture);
-    if(auto* reference=candidateTextures.Release(TextureSplitReferenceRaw))textures.Add(TextureSplitReferenceRaw,reference);
-    RefreshMemory(textures);
+    const uint64_t nextGeneration = m_ComparisonTotals.resourceCommitGeneration + 1u;
+    if (!nextGeneration)
+        throw std::overflow_error("SSGI resource comparison generation exhausted");
+
+    // Only the successfully installed owner publishes to the shared memory ledger.
+    m_MemoryPublication.reset();
+    Destroy(device.GetLogicDevice());
+    *this = std::move(candidate);
+    candidate = VansVKSSGI{};
+    m_MemoryPublication = device.GetGIMemoryPublication();
+    m_ComparisonTotals.resourceCommitGeneration = nextGeneration;
+    RefreshMemory();
 }
 
-void VansGraphics::VansVKSSGI::Destroy(VkDevice device, VansRuntimeRenderTextureManager& textures)
+void VansGraphics::VansVKSSGI::Destroy(VkDevice device)
 {
-    for (const auto& description : kTextures)
-        textures.Remove(description.name);
-    for(const char* name:kDirectionalTextures)textures.Remove(name);
-    textures.Remove(TextureSplitReferenceRaw);
+    for (auto& image : m_Images)
+        image.reset();
     for(auto& buffer:worldDemandLists)buffer.DestroyVulkanBuffer(device);
     for(auto& buffer:splitFallbackMasks)buffer.DestroyVulkanBuffer(device);
     for(auto& buffer:splitReferenceStats)buffer.DestroyVulkanBuffer(device);
     for(auto& buffer:splitComparisonStats)buffer.DestroyVulkanBuffer(device);
     for(auto& buffer:directionalStats)buffer.DestroyVulkanBuffer(device);
+    for(auto& buffer:clipmapStats)buffer.DestroyVulkanBuffer(device);
     VansVKSampler::DestroySampler(device,directionalIdentitySampler);
     for (auto& buffer : temporalParams)
         buffer.DestroyVulkanBuffer(device);
@@ -391,52 +514,62 @@ void VansGraphics::VansVKSSGI::Destroy(VkDevice device, VansRuntimeRenderTexture
     descriptors->ReleaseDescriptorSetLayout(temporalLayout);
     descriptors->DestroyDescriptorSet(atrousSets);
     descriptors->ReleaseDescriptorSetLayout(atrousLayout);
+    descriptors->DestroyDescriptorSet(clipmapFilterSets);
+    descriptors->ReleaseDescriptorSetLayout(clipmapFilterLayout);
     shader = probeCacheShader = temporalShader = atrousShader = nullptr;
+    clipmapFilterShader=nullptr;
     nearTraceShader = nullptr;
     filteredCoverageShader=nullptr;
     worldFallbackShader=referenceReconstructShader=reconstructCompareShader=nullptr;
     m_ComparisonTotals={};m_ComparisonExtent={};m_ComparisonConsumedSerial.fill(0u);m_ComparisonHasConsumed.fill(false);
-    directional=false;partitioned=false;splitReconstruction=false;splitValidationEnabled=false;
+    directional=false;partitioned=false;irradianceWorldFallback=false;splitReconstruction=false;splitValidationEnabled=false;
     splitReconstructGroups={};splitReconstructMaskBytes=0;
     reconstructionRecordedFrame=0;reconstructionRecordedSlot=UINT32_MAX;
     history.Reset();
-    RefreshMemory(textures);
+    RefreshMemory();
     m_MemoryPublication.reset();
 }
 
-void VansGraphics::VansVKSSGI::RefreshMemory(const VansRuntimeRenderTextureManager& textures) const
+void VansGraphics::VansVKSSGI::RefreshMemory() const
 {
     if (!m_MemoryPublication) return;
     VansGIMemoryUsage usage;
-    for (const auto& description : kTextures)
-        if (auto* texture = textures.Get(description.name))
+    for (std::size_t i = 0; i < m_Images.size(); ++i)
+        if (const auto& texture = m_Images[i])
+        {
+            texture->GetImage().SetAllocationDiagnosticName(("GI/SSGI/Image/" + std::to_string(i)).c_str(), false);
             usage.imageAllocationBytes += texture->GetImage().GetAllocationSize();
-    for(const char* name:kDirectionalTextures)
-        if(auto* texture=textures.Get(name))usage.imageAllocationBytes+=texture->GetImage().GetAllocationSize();
-    if(auto* texture=textures.Get(TextureSplitReferenceRaw))usage.imageAllocationBytes+=texture->GetImage().GetAllocationSize();
+        }
+    std::size_t diagnosticIndex = 0;
+    params.SetAllocationDiagnosticName("GI/SSGI/Parameters", false);
     usage.bufferCapacityBytes = params.GetBufferSize();
     usage.bufferAllocationBytes = params.GetAllocationSize();
     for (const auto& buffer : temporalParams)
     {
+        buffer.SetAllocationDiagnosticName(("GI/SSGI/Buffer/" + std::to_string(diagnosticIndex++)).c_str(), false);
         usage.bufferCapacityBytes += buffer.GetBufferSize();
         usage.bufferAllocationBytes += buffer.GetAllocationSize();
     }
     for (const auto& buffer : lightingInputs)
     {
+        buffer.SetAllocationDiagnosticName(("GI/SSGI/Buffer/" + std::to_string(diagnosticIndex++)).c_str(), false);
         usage.bufferCapacityBytes += buffer.GetBufferSize();
         usage.bufferAllocationBytes += buffer.GetAllocationSize();
     }
     for (const auto& buffer : lightingResponses)
     {
+        buffer.SetAllocationDiagnosticName(("GI/SSGI/Buffer/" + std::to_string(diagnosticIndex++)).c_str(), false);
         usage.bufferCapacityBytes += buffer.GetBufferSize();
         usage.bufferAllocationBytes += buffer.GetAllocationSize();
     }
     for(const auto& buffer:directionalStats)
     {
+        buffer.SetAllocationDiagnosticName(("GI/SSGI/Buffer/" + std::to_string(diagnosticIndex++)).c_str(), false);
         usage.bufferCapacityBytes+=buffer.GetBufferSize();usage.bufferAllocationBytes+=buffer.GetAllocationSize();
     }
-    for(const auto* buffers:{&splitFallbackMasks,&splitReferenceStats,&splitComparisonStats,&worldDemandLists})for(const auto& buffer:*buffers)
+    for(const auto* buffers:{&splitFallbackMasks,&splitReferenceStats,&splitComparisonStats,&worldDemandLists,&clipmapStats})for(const auto& buffer:*buffers)
     {
+        buffer.SetAllocationDiagnosticName(("GI/SSGI/Buffer/" + std::to_string(diagnosticIndex++)).c_str(), false);
         usage.bufferCapacityBytes+=buffer.GetBufferSize();usage.bufferAllocationBytes+=buffer.GetAllocationSize();
     }
     m_MemoryPublication->PublishConsumer(&VansGIMemorySnapshot::ssgi, usage);
@@ -462,7 +595,9 @@ void VansGraphics::VansVKSSGI::RecordLightingHistory(VansVKCommandBuffer& comman
     bind(4u,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,temporalParams.at(slot));
     descriptors->CommitDescriptorUpdates();
 
-    command.UpdateBuffer(source.GetNativeBuffer(),0,sizeof(input),&input);
+    auto prepared=input;
+    prepared.frame.temporalPolicy.x=directional?0.0f:SSGI_CLIPMAP_TEMPORAL_MIN_WEIGHT;
+    command.UpdateBuffer(source.GetNativeBuffer(),0,sizeof(prepared),&prepared);
     VkMemoryBarrier dependency{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     dependency.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
     dependency.dstAccessMask=VK_ACCESS_UNIFORM_READ_BIT;
@@ -475,8 +610,16 @@ void VansGraphics::VansVKSSGI::RecordLightingHistory(VansVKCommandBuffer& comman
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,{dependency});
 }
 
-void VansGraphics::VansVKSSGI::BeginDirectionalStats(uint32_t slot,uint64_t serial)
+void VansGraphics::VansVKSSGI::BeginSamplingStats(uint32_t slot,uint64_t serial)
 {
+    if(!directional)
+    {
+        if(slot>=clipmapStats.size())return;
+        const std::array<uint32_t,ClipmapStatisticsWordCount> data{{uint32_t(serial),uint32_t(serial>>32u),
+            SSGI_CLIPMAP_RAY_COUNT,SSGI_CLIPMAP_DIRECTION_COUNT}};
+        clipmapStats[slot].SetBufferData(data.data(),0,sizeof(data));
+        return;
+    }
     if(!directional || slot>=directionalStats.size())return;
     const std::array<uint32_t,DirectionalStatisticsWordCount+FilteredCoverageWordCount> data{{
         uint32_t(serial),uint32_t(serial>>32u),partitioned?31u:DirectionalCount,0u}};
@@ -491,9 +634,25 @@ void VansGraphics::VansVKSSGI::BeginDirectionalStats(uint32_t slot,uint64_t seri
     }
 }
 
-void VansGraphics::VansVKSSGI::ReadDirectionalStats(uint32_t slot,uint64_t serial,VansSSGIFrameWork& work)
+void VansGraphics::VansVKSSGI::ReadSamplingStats(uint32_t slot,uint64_t serial,VansSSGIFrameWork& work)
 {
     RetireReconstructionComparison(slot,serial,work);
+    if(!directional)
+    {
+        if(slot>=clipmapStats.size() || !clipmapStats[slot].GetMappedPtr())return;
+        auto& buffer=clipmapStats[slot];buffer.InvalidateMappedRange(0,buffer.GetBufferSize());
+        std::array<uint32_t,ClipmapStatisticsWordCount> data{};
+        std::memcpy(data.data(),buffer.GetMappedPtr(),sizeof(data));
+        if(data[0]!=uint32_t(serial) || data[1]!=uint32_t(serial>>32u) ||
+            data[2]!=SSGI_CLIPMAP_RAY_COUNT || data[3]!=SSGI_CLIPMAP_DIRECTION_COUNT)return;
+        auto& result=work.clipmap;result.available=true;
+        result.tracedRays=data[4];result.refreshedAnchors=data[5];result.retainedAnchors=data[6];result.backgroundAnchors=data[7];
+        result.reliableScreenHits=data[8];result.screenMisses=data[9];result.historyRejects=data[10];
+        result.knownHistoryDirections=data[11];result.knownOutputDirections=data[12];result.rejectedDirectionBins=data[15];
+        std::memcpy(&result.maxSourceRadiance,&data[13],sizeof(float));
+        std::memcpy(&result.maxWeightedScreenContribution,&data[14],sizeof(float));
+        return;
+    }
     if(!directional || slot>=directionalStats.size() || !directionalStats[slot].GetMappedPtr())return;
     auto& buffer=directionalStats[slot];buffer.InvalidateMappedRange(0,buffer.GetBufferSize());
     std::array<uint32_t,DirectionalStatisticsWordCount+FilteredCoverageWordCount> data{};

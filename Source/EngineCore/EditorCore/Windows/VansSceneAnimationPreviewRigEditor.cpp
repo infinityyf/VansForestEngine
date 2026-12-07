@@ -115,6 +115,56 @@ void VansSceneAnimationPreviewWindow::DrawRigConstraintEditor(IEngineEditorAPI& 
 		ImGui::TextWrapped("%s", working.message.c_str());
 		return;
 	}
+	if (VansEditorWidgets::SectionHeader("Spline Chains", u8"Spline 骨链"))
+	{
+		ImGui::PushID("Spline Chains");
+		if (ImGui::BeginCombo("Spline Chain", m_SplineOriginalId.empty() ? "New chain" : m_SplineOriginalId.c_str()))
+		{
+			for (const auto& chain : working.document.splineChains)
+				if (ImGui::Selectable(chain.id.c_str(), chain.id == m_SplineOriginalId))
+				{ m_SplineDraft = chain; m_SplineOriginalId = chain.id; m_SplineDraftDirty = false; }
+			ImGui::EndCombo();
+		}
+		if (ImGui::Button("New Spline Chain")) { m_SplineDraft = {}; m_SplineOriginalId.clear(); m_SplineDraftDirty = false; }
+		m_SplineDraftDirty |= EditRigText("Chain ID", m_SplineDraft.id);
+		m_SplineDraftDirty |= ImGui::DragFloat3("Root Up (bind-local)", &m_SplineDraft.rootUpAxisLocal.x, .01f);
+		for (std::size_t i = 0; i < m_SplineDraft.bones.size(); ++i)
+		{
+			ImGui::PushID(static_cast<int>(i));
+			m_SplineDraftDirty |= DrawBoneNameCombo("Bone", m_SplineDraft.bones[i]);
+			if (i && ImGui::SmallButton("Move Up"))
+			{ std::swap(m_SplineDraft.bones[i], m_SplineDraft.bones[i - 1]); m_SplineDraftDirty = true; }
+			if (ImGui::SmallButton("Remove Bone"))
+			{ m_SplineDraft.bones.erase(m_SplineDraft.bones.begin() + i); m_SplineDraftDirty = true; ImGui::PopID(); break; }
+			ImGui::PopID();
+		}
+		if (ImGui::Button("Add Spline Bone")) { m_SplineDraft.bones.emplace_back(); m_SplineDraftDirty = true; }
+		ImGui::Text("%zu joints / %zu segments", m_SplineDraft.bones.size(), m_SplineDraft.bones.empty() ? 0 : m_SplineDraft.bones.size() - 1);
+		ImGui::TextWrapped(u8"按根到末端严格父子排列，包含实际导入的末端关节。固定根位置不固定根旋转；不支持关节限制或骨骼缩放。");
+		if (ImGui::Button("Apply Spline Chain"))
+		{
+			auto& chains = working.document.splineChains;
+			chains.erase(std::remove_if(chains.begin(), chains.end(), [&](const auto& chain) { return chain.id == m_SplineOriginalId; }), chains.end());
+			chains.push_back(m_SplineDraft);
+			if (ApplyRigWorkingCopy(api, working.document)) { m_SplineOriginalId = m_SplineDraft.id; m_SplineDraftDirty = false; }
+		}
+		if (ImGui::Button("Discard Spline Draft"))
+		{
+			const auto found = std::find_if(working.document.splineChains.begin(), working.document.splineChains.end(), [&](const auto& chain) { return chain.id == m_SplineOriginalId; });
+			m_SplineDraft = found == working.document.splineChains.end() ? AnimationRigSplineChainDTO{} : *found;
+			m_SplineDraftDirty = false;
+		}
+		ImGui::BeginDisabled(m_SplineOriginalId.empty());
+		if (ImGui::Button("Remove Spline Chain"))
+		{
+			auto& chains = working.document.splineChains;
+			chains.erase(std::remove_if(chains.begin(), chains.end(), [&](const auto& chain) { return chain.id == m_SplineOriginalId; }), chains.end());
+			if (ApplyRigWorkingCopy(api, working.document)) { m_SplineDraft = {}; m_SplineOriginalId.clear(); m_SplineDraftDirty = false; }
+		}
+		ImGui::EndDisabled();
+		if (m_SplineDraftDirty) ImGui::TextDisabled("Spline draft has unapplied edits");
+		ImGui::PopID();
+	}
 	if (VansEditorWidgets::SectionHeader("Joint Limits", u8"关节限制"))
 	{
 		ImGui::PushID("Joint Limits");

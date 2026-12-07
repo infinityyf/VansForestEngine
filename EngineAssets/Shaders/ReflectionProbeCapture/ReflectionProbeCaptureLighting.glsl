@@ -129,11 +129,11 @@ vec3 CaptureFoliageBacklight(CaptureFoliage foliage, vec3 N, vec3 V, vec3 L)
 }
 
 vec3 ShadeCaptureSurface(vec3 worldPosition, vec3 geometricNormal, vec3 N, vec3 baseColor,
-    float roughness, float metallic, float ao, float footprint, CaptureFoliage foliage, float sunVisibility)
+    float roughness, float metallic, float ao, float footprint, CaptureFoliage foliage, float sunVisibility, vec3 dielectricF0)
 {
     vec3 V = normalize(captureCamera.position.xyz - worldPosition);
     vec3 frontNormal = foliage.enabled && dot(N, V) < 0.0 ? -N : N;
-    vec3 F0 = mix(vec3(0.04), baseColor, metallic);
+    vec3 F0 = mix(dielectricF0, baseColor, metallic);
     vec3 Fambient = FresnelSchlickRoughness(max(dot(frontNormal, V), 0.0), F0, roughness);
     vec3 indirectKd = (vec3(1.0) - Fambient) * (1.0 - metallic);
     vec3 indirect = indirectKd * baseColor * SampleIndirectDiffuseRadiance(worldPosition, frontNormal);
@@ -177,10 +177,10 @@ vec3 ShadeCaptureSurface(vec3 worldPosition, vec3 geometricNormal, vec3 N, vec3 
 }
 
 vec3 ShadeCapturePbr(vec3 worldPosition, vec3 geometricNormal, vec3 N, vec3 baseColor,
-    float roughness, float metallic, float ao, float footprint)
+    float roughness, float metallic, float ao, float footprint, vec3 dielectricF0)
 {
     return ShadeCaptureSurface(worldPosition, geometricNormal, N, baseColor, roughness, metallic, ao, footprint,
-        CaptureFoliage(vec3(0.0), 0.0, 1.0, 1.0, false), 1.0);
+        CaptureFoliage(vec3(0.0), 0.0, 1.0, 1.0, false), 1.0, dielectricF0);
 }
 
 #endif

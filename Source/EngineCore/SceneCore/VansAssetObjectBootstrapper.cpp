@@ -36,8 +36,8 @@
 #include "../ParticleCore/Storage/VansParticleAssetStorage.h"
 #include "../PhysicsCore/Serialization/VansRagdollProfileJsonCodec.h"
 #include "../PhysicsCore/Storage/VansRagdollProfileStorage.h"
-#include "../RenderCore/Serialization/VansPostProcessProfileJsonCodec.h"
-#include "../RenderCore/Storage/VansPostProcessProfileStorage.h"
+#include "../PostProcessCore/Serialization/VansPostProcessProfileJsonCodec.h"
+#include "../PostProcessCore/Storage/VansPostProcessProfileStorage.h"
 #include "../RuntimeUI/Serialization/VansUIDocumentLoader.h"
 #include "../RuntimeUI/VansUIAssetResolver.h"
 #include "../ScriptCore/VansScriptComponentReader.h"
@@ -480,6 +480,10 @@ bool VansAssetObjectBootstrapper::PublishSerialized(
 	{
 		auto asset = std::make_shared<VansVegetationConfigAsset>();
 		if (!VansVegetationConfigCodec::Decode(sourceRoot, *asset, error)) return false;
+        const auto previous=repository.ResolveLatest<VansVegetationConfigAsset>(record.guid);
+        if(previous && !BindPcgRecipeTiles(asset->config,previous->config,error))return false;
+        if(!previous)for(const auto& region:asset->config.regions)for(const auto& layer:region.layers)
+            if(!layer.instanceTiles.empty()){error="Vegetation tile payload requires asset bootstrap";return false;}
 		dependencies = asset->config.Dependencies();
 		return PublishDecoded(record, contentHash, std::move(asset), std::move(dependencies), repository, error);
 	}

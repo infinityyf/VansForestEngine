@@ -159,11 +159,12 @@ std::vector<VansMesh*> VansSceneTriangleRaycastCache::FindStale(
     {
         if (!mesh || !visited.insert(mesh).second) continue;
         const auto found = m_State->meshes.find(mesh);
+        const auto binding = mesh->GetDrawGeometry();
         if (found != m_State->meshes.end() &&
-            found->second.vertices == mesh->GetVertexBufferParameter().Buffer &&
-            found->second.indices == mesh->GetIndexBufferParameter().Buffer &&
+            found->second.vertices == binding.vertexBuffer &&
+            found->second.indices == binding.indexBuffer &&
             found->second.vertexCount == mesh->GetMeshVertexCount() &&
-            found->second.indexCount == mesh->GetIndexCount())
+            found->second.indexCount == binding.indexCount)
             continue;
         stale.push_back(mesh);
     }
@@ -191,10 +192,11 @@ bool VansSceneTriangleRaycastCache::Store(const std::vector<VansMesh*>& meshes,
             return false;
         }
         State::Mesh cached;
-        cached.vertices = mesh->GetVertexBufferParameter().Buffer;
-        cached.indices = mesh->GetIndexBufferParameter().Buffer;
+        const auto binding = mesh->GetDrawGeometry();
+        cached.vertices = binding.vertexBuffer;
+        cached.indices = binding.indexBuffer;
         cached.vertexCount = mesh->GetMeshVertexCount();
-        cached.indexCount = mesh->GetIndexCount();
+        cached.indexCount = binding.indexCount;
         if (!BuildMeshQuery(geometry[index], geometry[index].positions, cached.query, error)) return false;
         if (!cached.query.Empty())
         {

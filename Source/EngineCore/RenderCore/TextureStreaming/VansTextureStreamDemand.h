@@ -10,14 +10,14 @@ struct VansTextureStreamDemand
 {
     VansTextureStreamHandle texture;
     std::uint32_t dimension;
+    float importance = 1.0f;
 };
 
 struct VansRenderBounds;
 struct VansRenderViewSnapshot;
 class VansRenderClipFrustum;
 
-// Screen coverage is measured against the current internal render viewport.
-// Missing or near-plane clipped bounds use a conservative full-screen estimate.
-std::uint32_t EstimateTextureStreamDimension(const VansRenderBounds& bounds,
-    const VansRenderViewSnapshot& view, const VansRenderClipFrustum& frustum, float uvSpan);
+// 屏幕占用只用于请求排序，不据此降低可见纹理的完整细节目标。
+float TextureStreamImportanceForBounds(const VansRenderBounds& bounds,
+    const VansRenderViewSnapshot& view, const VansRenderClipFrustum& frustum);
 }

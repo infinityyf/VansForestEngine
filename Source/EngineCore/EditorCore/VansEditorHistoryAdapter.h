@@ -18,6 +18,7 @@ namespace Vans::EditorAPI
 	class IRenderEditorAPI;
 	class IRuntimeCommandHistoryEditorAPI;
 	class ISceneInteractionEditorAPI;
+    class ISceneSettingsEditorAPI;
 	class ITerrainEditorAPI;
 }
 
@@ -31,6 +32,7 @@ namespace VansGraphics
 			Vans::EditorAPI::IPcgEditorAPI& pcgAPI,
 			Vans::EditorAPI::IRenderEditorAPI& renderAPI,
 			Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI,
+            Vans::EditorAPI::ISceneSettingsEditorAPI& sceneSettingsAPI,
 			Vans::EditorAPI::ITerrainEditorAPI& terrainAPI,
 			Vans::VansSceneDocument* sceneDocument,
 			Vans::VansSceneEditService* sceneEdits,

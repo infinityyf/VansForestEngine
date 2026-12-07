@@ -12,17 +12,19 @@
 #include "AtmosphereCore/VansAtmosphereTypes.h"
 
 #include "VansRenderBounds.h"
+#include "VansDrawSubmission.h"
 #include "TextureStreaming/VansTextureStreamDemand.h"
 #include "VansRenderBootstrapSettings.h"
 #include "VansRenderSerial.h"
 #include "VansRenderWorld.h"
+#include "VansRenderPublishedArray.h"
 #include "VansProjectRenderPassState.h"
 #include "BRDFData/VansLightFrameTypes.h"
 #include "BRDFData/VansPBR.h"
 #include "ShadowCore/VansPunctualShadowTypes.h"
 #include "GICore/VansGISettings.h"
 #include "GICore/VansGIVoxelMaterial.h"
-#include "VansPostProcessProfile.h"
+#include "../PostProcessCore/VansPostProcessProfile.h"
 #include "../AnimationCore/VansAnimationTypes.h"
 #include "../ParticleCore/VansParticleInstanceData.h"
 #include "../PcgCore/VansPcgBatchPlan.h"
@@ -130,12 +132,14 @@ namespace VansGraphics
 			return true;
 		}
 
-		const std::vector<VansRenderMainCameraCullInput>& Inputs() const { return m_Inputs; }
-		const std::vector<VansRenderMainCameraCullDetail>& Details() const { return m_Details; }
+		const VansRenderPublishedArray<VansRenderMainCameraCullInput>& Inputs() const { return m_Inputs; }
+		const VansRenderPublishedArray<VansRenderMainCameraCullDetail>& Details() const { return m_Details; }
+		template<class Edit> void EditDetail(std::size_t index, Edit&& edit) { m_Details.Edit(index, std::forward<Edit>(edit)); }
+		void Clear() { m_Inputs.clear(); m_Details.clear(); }
 
 	private:
-		std::vector<VansRenderMainCameraCullInput> m_Inputs;
-		std::vector<VansRenderMainCameraCullDetail> m_Details;
+		VansRenderPublishedArray<VansRenderMainCameraCullInput> m_Inputs;
+		VansRenderPublishedArray<VansRenderMainCameraCullDetail> m_Details;
 	};
 
 	struct VansRenderFeatureFrameFlags final
@@ -157,6 +161,25 @@ namespace VansGraphics
 		}
 	};
 
+	class VansMesh;
+	struct VansMaterialPassBinding;
+	struct VansGraphicsDrawBinding;
+
+	// Resource owners publish the immutable graphics binding. The render thread
+	// consumes this input without resolving Scene nodes, materials or shader names.
+	struct VansRenderOpaqueDrawInput final
+	{
+		VansRenderProxyHandle proxy;
+		std::uint64_t stableOrder = 0;
+		std::uint32_t transformIndex = UINT32_MAX;
+		VansMesh* mesh = nullptr;
+		const VansGraphicsDrawBinding* resourceBinding = nullptr;
+		VansGeometryKey geometry;
+		std::uint64_t geometryRevision = 0;
+		VansDrawInstanceDataGPU instanceData;
+		bool requiresGlobalMaterialIndex = false;
+	};
+
 	struct VansRenderShadowCasterInput final
 	{
 		static_assert(kVansRenderBootstrapSettings.cascadeCount <= 8u);
@@ -164,10 +187,35 @@ namespace VansGraphics
 			static_cast<std::uint8_t>((1u << kVansRenderBootstrapSettings.cascadeCount) - 1u);
 		VansRenderProxyHandle proxy;
 		VansRenderBounds bounds;
+		std::uint64_t contentRevision = 0;
+		std::uint64_t updateRevision = 0;
+		std::uint64_t materialIdentity = 0;
 		uint32_t shadowCasterMask = 0xffffffffu;
 		bool dynamic = false;
 		bool hasBounds = false;
+        bool cascadeSpatialIndexed=false;
 	};
+
+    // Main 已解析的阴影绘制输入。资源仅借用到本 scene epoch 的有序帧结束；
+    // Shader/mesh 更换及销毁沿既有 RenderThread 结构事务退役所有读者。
+    // 不携带 Main source/binding/node 指针；RT 只补当前已退役 slot 的描述符与 pipeline。
+    struct VansRenderShadowDrawInput final
+    {
+        VansRenderProxyHandle proxy;
+        std::uint64_t stableOrder=0;
+        std::uint32_t casterIndex=UINT32_MAX,transformIndex=UINT32_MAX;
+        VansMesh* mesh=nullptr;
+        const VansMaterialPassBinding* passBinding=nullptr;
+        const VansMaterialPassBinding* punctualPassBinding=nullptr;
+        const VansGraphicsDrawBinding* resourceBinding=nullptr;
+        const VansGraphicsDrawBinding* punctualResourceBinding=nullptr;
+        VansGeometryKey geometry;
+        std::uint64_t geometryRevision=0;
+        VansDrawInstanceDataGPU instanceData;
+        bool worldStaticEligible=false;
+        bool cascadeStaticEligible=false;
+        bool requiresGlobalMaterialIndex=false;
+    };
 
 	// Main 只发布灯光与相机的值输入。Atlas 分配、驻留、dirty 状态、
 	// job 生成和提交确认全部由 backend-owned shadow state 处理。
@@ -208,6 +256,8 @@ namespace VansGraphics
 	struct VansRenderTransformFrameData final
 	{
 		VansRenderProxyHandle proxy;
+		// Main 已分配的逻辑模型槽；与 RT 当前退役的 GPU 帧资源槽无关。
+		std::uint32_t transformSlot = VANS_INVALID_RENDER_TRANSFORM_SLOT;
 		glm::mat4 modelMatrix{ 1.0f };
 		glm::mat4 normalMatrix{ 1.0f };
 		glm::vec4 position{ 0.0f };
@@ -301,7 +351,6 @@ namespace VansGraphics
 		bool enableDepthOfField = false;
 		bool enableBloom = false;
 		bool blurTransmissionBackground = true;
-		bool staticParametersDirty = false;
 		bool prepared = false;
 	};
 
@@ -324,8 +373,9 @@ namespace VansGraphics
 		bool retainFixedProbeLayout = false;
 	};
 
-	// Owned by VansRenderFramePacket after publication. No Scene/RenderNode/Vk
-	// pointers or borrowed spans are permitted here.
+	// Frame-owned values and immutable resource publications. CPU Scene/Node
+	// pointers are never sent to the render consumer. Resource-owner publications
+	// retain the existing scene-epoch retirement contract.
 	struct VansRenderSceneFrameSnapshot final
 	{
 		std::uint64_t sceneEpoch = 0;
@@ -333,7 +383,7 @@ namespace VansGraphics
 		bool reflectionProbeIsolatedDebugOutput = false;
 		VansRenderLightFrameData light;
 		VansAtmosphereLightingFrame atmosphereLighting{};
-		std::vector<VansRenderTransformFrameData> transforms;
+		VansRenderPublishedArray<VansRenderTransformFrameData> transforms;
 		std::vector<VansRenderAnimationFrameData> animations;
 		struct DrawLod
 		{
@@ -361,7 +411,10 @@ namespace VansGraphics
 		VansMainCameraHiZCullSettings mainCameraHiZCullSettings;
 		VansRenderMainCameraCullList mainCameraCull;
 		std::vector<VansTextureStreamDemand> textureDemand;
-		std::vector<VansRenderShadowCasterInput> shadowCasters;
+		VansRenderPublishedArray<VansRenderShadowCasterInput> shadowCasters;
+        std::uint32_t shadowOpaqueNodeCount=0,shadowHairNodeCount=0;
+        VansRenderPublishedArray<VansRenderShadowDrawInput> shadowDraws;
+		VansRenderPublishedArray<VansRenderOpaqueDrawInput> opaqueDraws;
 		VansRenderPunctualShadowFrameInput punctualShadow;
 		// RenderThread 接管快照所有权后可在录制前填充 jobs；Main 发布时必须为空。
 		std::vector<VansPunctualShadowRenderJob> punctualShadowJobs;

@@ -7,6 +7,9 @@
 #include "../Common/CameraData.glsl"
 #include "../SSGI/SSGISurface.glsl"
 #include "SSGILightingConfidence.glsl"
+#include "SSGIClipmapLayout.h"
+#include "SSGIClipmapDirections.glsl"
+#include "SSGIProbeImportanceSampling.glsl"
 #include "../Lights/LightsData.glsl"
 #include "../BRDF/ReflectionProbeData.glsl"
 
@@ -14,9 +17,9 @@
 // Screen-space trace misses fall back to DDGI atlases and dynamic sky diffuse.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const int SSGI_PROBE_CACHE_TILE_SIZE = 4;
-const int SSGI_PROBE_CACHE_TILE_SHIFT = 2;
-const int SSGI_PROBE_CACHE_SHARED_DIM = 6;
+const int SSGI_PROBE_CACHE_TILE_SIZE = SSGI_CLIPMAP_TILE_SIZE;
+// 8线程组、至多半分辨率步长2，加两侧halo。
+const int SSGI_PROBE_CACHE_SHARED_DIM = 16 / SSGI_PROBE_CACHE_TILE_SIZE + 2;
 ivec2 reconstructionStep = ivec2(1);
 const int SSGI_PROBE_CACHE_SHARED_TEXELS =
     SSGI_PROBE_CACHE_SHARED_DIM * SSGI_PROBE_CACHE_SHARED_DIM;
@@ -25,10 +28,10 @@ shared vec4 sharedProbeCacheRadiance[SSGI_PROBE_CACHE_SHARED_TEXELS];
 shared vec4 sharedProbeCacheSurface[SSGI_PROBE_CACHE_SHARED_TEXELS];
 shared vec4 sharedProbeCachePosition[SSGI_PROBE_CACHE_SHARED_TEXELS];
 shared vec4 sharedProbeCacheShading[SSGI_PROBE_CACHE_SHARED_TEXELS];
+shared vec4 sharedScreenDirections[SSGI_PROBE_CACHE_SHARED_TEXELS * int(SSGI_CLIPMAP_DIRECTION_COUNT)];
 
 layout(set = 1, binding = 0) uniform sampler2D inputNormal;
-layout(set = 1, binding = 1) uniform sampler2D inputDepth;
-layout(set = 1, binding = 2) uniform sampler2D inputColor;
+layout(set = 1, binding = 2) uniform sampler2DArray filteredScreenDirections;
 layout(set = 1, binding = 3) uniform sampler2D inputPosition;
 layout(set = 1, binding = 4) uniform samplerCube inputSkydiffuse;
 
@@ -43,7 +46,6 @@ layout(set = 1, binding = 6) uniform ssgiInfo
     GI_CONSUMER_PARAMETER_FIELDS
 };
 
-layout(set = 1, binding = 10) uniform sampler2D hizDepth;
 layout(set = 1, binding = 11) uniform sampler2D inputMaterial;
 layout(set = 1, binding = 20) uniform sampler2DArray irradianceAtlas[GI_MAX_REGION_COUNT];
 layout(set = 1, binding = 21) uniform sampler2DArray visibilityAtlas[GI_MAX_REGION_COUNT];
@@ -54,7 +56,7 @@ layout(set = 1, binding = 22, std430) readonly buffer ProbeStateBuffer
     GIProbeState states[];
 } probeStateBuffers[GI_MAX_REGION_COUNT];
 
-layout(set = 1, binding = 23) uniform sampler2D probeCacheRadiance;
+layout(set = 1, binding = 23) uniform sampler2D probeCacheBaseline;
 layout(set = 1, binding = 24) uniform sampler2D probeCacheSurface;
 #define SSGI_HISTORY_BINDING 28
 #include "SSGIHistory.glsl"
@@ -80,7 +82,7 @@ GIProbeState LoadFullResolutionProbeState(
 float GetVegetationTranslucency(ivec2 pixelCoord, float normalAlpha)
 {
     int materialId = int(round(texelFetch(inputMaterial, pixelCoord, 0).z));
-    return materialId == MATERIAL_ID_TREE ? clamp(normalAlpha, 0.0, 1.0) : 0.0;
+    return VansIsThinFoliageMaterial(float(materialId)) ? clamp(normalAlpha, 0.0, 1.0) : 0.0;
 }
 
 vec4 LoadProbeCacheShading(ivec2 anchor)
@@ -106,15 +108,22 @@ void PrefetchSSGISharedInputs(ivec2 cacheSize, ivec2 imageSize)
             GetSharedProbeCacheOrigin() + localCoord,
             ivec2(0), cacheSize - 1);
         sharedProbeCacheRadiance[localIndex] =
-            texelFetch(probeCacheRadiance, cacheCoord, 0);
+            texelFetch(probeCacheBaseline, cacheCoord, 0);
         sharedProbeCacheSurface[localIndex] =
             texelFetch(probeCacheSurface, cacheCoord, 0);
-        ivec2 anchor = min(cacheCoord * SSGI_PROBE_CACHE_TILE_SIZE + ivec2(SSGI_PROBE_CACHE_TILE_SIZE / 2), imageSize - 1);
+        ivec2 anchor = min(cacheCoord * SSGI_PROBE_CACHE_TILE_SIZE + ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET), imageSize - 1);
         sharedProbeCachePosition[localIndex] = texelFetch(inputPosition, anchor, 0);
         // Cooperatively reuse full-resolution anchor geometry for cache reconstruction.
         sharedProbeCacheShading[localIndex] = LoadProbeCacheShading(anchor);
     }
 
+    for(uint index=localIndex;index<uint(SSGI_PROBE_CACHE_SHARED_TEXELS)*SSGI_CLIPMAP_DIRECTION_COUNT;index+=64u)
+    {
+        uint source=index/SSGI_CLIPMAP_DIRECTION_COUNT,bin=index%SSGI_CLIPMAP_DIRECTION_COUNT;
+        ivec2 local=ivec2(int(source)%SSGI_PROBE_CACHE_SHARED_DIM,int(source)/SSGI_PROBE_CACHE_SHARED_DIM);
+        ivec2 cache=clamp(GetSharedProbeCacheOrigin()+local,ivec2(0),cacheSize-1);
+        sharedScreenDirections[index]=texelFetch(filteredScreenDirections,ivec3(cache,int(bin)),0);
+    }
     barrier();
 }
 
@@ -134,12 +143,12 @@ int GetSharedProbeCacheIndex(ivec2 cacheCoord)
     return localCoord.y * SSGI_PROBE_CACHE_SHARED_DIM + localCoord.x;
 }
 
-vec4 LoadProbeCacheRadiance(ivec2 cacheCoord)
+vec4 LoadProbeCacheBaseline(ivec2 cacheCoord)
 {
     int sharedIndex = GetSharedProbeCacheIndex(cacheCoord);
     return sharedIndex >= 0
         ? sharedProbeCacheRadiance[sharedIndex]
-        : texelFetch(probeCacheRadiance, cacheCoord, 0);
+        : texelFetch(probeCacheBaseline, cacheCoord, 0);
 }
 
 vec4 LoadProbeCacheSurface(ivec2 cacheCoord)
@@ -200,7 +209,7 @@ float ProbeCacheSurfaceWeight(ivec2 cacheCoord, vec4 position, GIReceiverNormals
 {
     vec4 surface = LoadProbeCacheSurface(cacheCoord);
     int sharedIndex = GetSharedProbeCacheIndex(cacheCoord);
-    ivec2 anchor = min(cacheCoord * SSGI_PROBE_CACHE_TILE_SIZE + ivec2(SSGI_PROBE_CACHE_TILE_SIZE / 2), ivec2(screenSize.xy) - 1);
+    ivec2 anchor = min(cacheCoord * SSGI_PROBE_CACHE_TILE_SIZE + ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET), ivec2(screenSize.xy) - 1);
     vec4 cachePosition = sharedIndex >= 0 ? sharedProbeCachePosition[sharedIndex] : texelFetch(inputPosition, anchor, 0);
     if (cachePosition.w <= 0.0) return 0.0;
     vec4 shading = sharedIndex >= 0 ? sharedProbeCacheShading[sharedIndex] : LoadProbeCacheShading(anchor);
@@ -213,11 +222,36 @@ float ProbeCacheSurfaceWeight(ivec2 cacheCoord, vec4 position, GIReceiverNormals
         min(SSGI_PlaneWeight(delta, normals.geometric, tolerance), SSGI_PlaneWeight(delta, surface.xyz, tolerance));
 }
 
+vec4 IntegrateClipmapDirections(ivec2 cache,vec3 receiverNormal,vec3 baseline)
+{
+    int sharedIndex=GetSharedProbeCacheIndex(cache);
+    ivec2 anchor=min(cache*SSGI_CLIPMAP_TILE_SIZE+ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET),ivec2(screenSize.xy)-1);
+    vec3 shading=sharedIndex>=0?sharedProbeCacheShading[sharedIndex].xyz:LoadProbeCacheShading(anchor).xyz;
+    vec3 sourceNormal=SSGI_ClipmapFrameNormal(LoadProbeCacheSurface(cache).xyz,shading);
+    vec3 tangent,bitangent;
+    BuildTBN(sourceNormal,tangent,bitangent);
+    vec3 target=vec3(dot(receiverNormal,tangent),dot(receiverNormal,bitangent),dot(receiverNormal,sourceNormal));
+    vec4 integral=vec4(0);float measure=0.0;
+    for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+    {
+        float weight=SSGI_ProbeCosineMeasureRatio(target,bin)/float(SSGI_CLIPMAP_DIRECTION_COUNT);
+        vec4 contribution=sharedIndex>=0?
+            sharedScreenDirections[uint(sharedIndex)*SSGI_CLIPMAP_DIRECTION_COUNT+bin]:
+            texelFetch(filteredScreenDirections,ivec3(cache,int(bin)),0);
+        integral+=contribution*weight;measure+=weight;
+    }
+    // 目标余弦测度落在源半球的精确质量。仅对确定性角域求积校准，
+    // 源半球外继续采用世界基线；不把E/pi作为真实方向L。
+    float overlap=clamp(.5*(1.0+target.z),0.0,1.0);
+    float scale=measure>1e-5?overlap/measure:0.0;
+    return measure>1e-5?vec4(baseline*(1.0-overlap)+integral.rgb*scale,integral.a*scale):vec4(baseline,0);
+}
+
 bool TrySampleProbeCache(ivec2 pixelCoord, ivec2 cacheSize, vec4 position, GIReceiverNormals normals, float vegetationTranslucency,
     out vec3 cachedIrradiance, out float cachedScreenHitConfidence, out float cachedLightingResponse)
 {
-    // anchor 位于像素索引 4*c+2，重建必须使用同一中心，不能偏移半个像素。
-    vec2 cachePosition = (vec2(pixelCoord) - float(SSGI_PROBE_CACHE_TILE_SIZE / 2)) / float(SSGI_PROBE_CACHE_TILE_SIZE);
+    // 锚点和重建使用同一共享tile/offset中心，不能偏移半个像素。
+    vec2 cachePosition = (vec2(pixelCoord) - float(SSGI_CLIPMAP_ANCHOR_OFFSET)) / float(SSGI_PROBE_CACHE_TILE_SIZE);
     ivec2 base = ivec2(floor(cachePosition));
     vec2 fraction = fract(cachePosition);
     cachedIrradiance = vec3(0.0);
@@ -237,16 +271,18 @@ bool TrySampleProbeCache(ivec2 pixelCoord, ivec2 cacheSize, vec4 position, GIRec
         for (int x = 0; x < width; ++x)
         {
             ivec2 coord = clamp(origin + ivec2(x, y), ivec2(0), cacheSize - 1);
-            vec4 sampleValue = LoadProbeCacheRadiance(coord);
+            vec4 sampleValue = LoadProbeCacheBaseline(coord);
             float match = abs(sampleValue.a) >= 0.5 ? ProbeCacheSurfaceWeight(coord, position, normals, vegetationTranslucency) : 0.0;
             vec2 bilinear = mix(1.0 - fraction, fraction, vec2(x, y));
             vec2 delta = vec2(coord) - cachePosition;
             float spatial = search == 0 ? bilinear.x * bilinear.y : 1.0 / (1.0 + dot(delta, delta));
             float weight = match * spatial;
+            if(!(weight>0.0))continue;
             totalWeight += weight;
-            sum += sampleValue.rgb * weight;
+            vec4 lighting=IntegrateClipmapDirections(coord,normals.shading,sampleValue.rgb);
+            sum += lighting.rgb * weight;
             vec2 signal = SSGI_DecodeLightingSignal(sampleValue.a, true);
-            confidence += signal.x * weight;
+            confidence += lighting.a * weight;
             lightingResponse += signal.y * weight;
         }
         if (totalWeight <= 0.2) continue;
@@ -267,7 +303,7 @@ void main()
     uint phase = lightingMaximum.w >= 4.0 ? uint(lightingMaximum.w) - 4u : 0u;
     ivec2 offset = (reconstructionStep - 1) * ivec2(int(phase & 1u), int((phase >> 1u) & 1u));
     ivec2 pixelCoord = min(outputCoord * reconstructionStep + offset, imgSize - 1);
-    ivec2 probeCacheSize = (imgSize + ivec2(3)) / 4;
+    ivec2 probeCacheSize = (imgSize + ivec2(SSGI_PROBE_CACHE_TILE_SIZE - 1)) / SSGI_PROBE_CACHE_TILE_SIZE;
     PrefetchSSGISharedInputs(probeCacheSize, imgSize);
     if (any(greaterThanEqual(outputCoord, rawSize))) return;
 

@@ -13,7 +13,10 @@ enum class VansCookedTextureFormat : std::uint32_t
     BC3 = 1,
     RGBA8 = 2,
     R8 = 3,
-    RG8 = 4
+    RG8 = 4,
+    BC1 = 5,
+    BC4 = 6,
+    BC5 = 7
 };
 
 struct VansCookedTextureMip

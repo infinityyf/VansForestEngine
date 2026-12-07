@@ -1,6 +1,7 @@
 #define VK_NO_PROTOTYPES
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "TerrainInteractionContractTests.h"
+#include "../EngineCore/AssetCore/Importers/Shader/VansShaderCompiler.h"
 #include "../EngineCore/AssetCore/Storage/VansRenderPassAssetStorage.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
@@ -72,6 +73,18 @@ struct Submission
     std::array<VansFrameSubmitOrchestrator,2> prelude,consumer;
     ~Submission(){for(auto& graph:consumer)graph.Shutdown();for(auto& graph:prelude)graph.Shutdown();timelines.Shutdown();}
 };
+struct Executor final : IVansRenderThreadTransactionExecutor
+{
+    VansVKDevice& device;
+    explicit Executor(VansVKDevice& value) : device(value) {}
+    bool ExecuteRenderThreadTransaction(std::unique_ptr<IVansRenderThreadTransaction> transaction) override
+    {
+        VANS_INIT_RENDER_THREAD();
+        const bool accepted = (!transaction->RequiresIdle() || device.WaitForDevice()) && transaction->Execute(device);
+        VANS_INIT_MAIN_THREAD();
+        return accepted;
+    }
+};
 Vans::VansSceneResourceBuildPlan Resources()
 {
     using namespace Vans;
@@ -137,6 +150,7 @@ void Verify(VansVKDevice& device,VkQueue computeQueue,std::uint32_t slots,bool a
     auto* shader=VansShaderManager::Get().FindGraphicsShader("ProjectPassGPU");
     Check(shader!=nullptr,"reload fixture shader missing");
     const auto originalStages=CaptureStageSpirv(*shader),reloadedStages=SwizzledOutput(originalStages);
+    Executor executor(device);
     const auto originalHash=shader->GetShaderBinaryHash();
     std::uint64_t reloadedHash=0;
     VansProjectRenderPassState state;std::string error;
@@ -204,8 +218,20 @@ void Verify(VansVKDevice& device,VkQueue computeQueue,std::uint32_t slots,bool a
         if(frame==4||frame==5)
         {
             for(std::uint32_t pending=0;pending<slots;++pending)retire(pending);
-            Check(device.WaitForDevice(),"idle before Shader maintenance");
-            Check(VansShaderManager::Get().ApplyCompiledShaderCandidate("ProjectPassGPU",frame==4?reloadedStages:originalStages,error),error);
+            VANS_INIT_MAIN_THREAD();
+            const auto& stages = frame == 4 ? reloadedStages : originalStages;
+            if (frame == 4)
+            {
+                Check(!VansVKDevice::SubmitShaderCandidate(executor, "ProjectPassGPU",
+                    {{"vert", "main", stages.at(VK_SHADER_STAGE_VERTEX_BIT)}}, error) &&
+                    error.find("Color attachments require fragment SPIR-V") != std::string::npos &&
+                    shader->GetShaderBinaryHash() == originalHash,
+                    "A candidate rejected by the project Pass changed its active Shader");
+            }
+            const bool applied = VansVKDevice::SubmitShaderCandidate(executor, "ProjectPassGPU",
+                {{"vert", "main", stages.at(VK_SHADER_STAGE_VERTEX_BIT)},
+                 {"frag", "main", stages.at(VK_SHADER_STAGE_FRAGMENT_BIT)}}, error);
+            Check(applied, error);
             if(frame==4){reloadedHash=shader->GetShaderBinaryHash();Check(reloadedHash!=originalHash,"Shader hot reload retained its binary identity");}
             else Check(shader->GetShaderBinaryHash()!=reloadedHash&&CaptureStageSpirv(*shader)==originalStages,"Shader restore did not restore its modules");
         }
@@ -741,17 +767,7 @@ void VerifyUnifiedSurfaceProducer(VansVKDevice& device,const std::string& projec
 }
 void VerifyConfigurationApply(VansVKDevice& device)
 {
-    struct Executor final:IVansRenderThreadTransactionExecutor
-    {
-        VansVKDevice& device;
-        explicit Executor(VansVKDevice& value):device(value) {}
-        bool ExecuteRenderThreadTransaction(std::unique_ptr<IVansRenderThreadTransaction> transaction)override
-        {
-            VANS_INIT_RENDER_THREAD();
-            const bool accepted=(!transaction->RequiresIdle()||device.WaitForDevice())&&transaction->Execute(device);
-            VANS_INIT_MAIN_THREAD();return accepted;
-        }
-    } executor(device);
+    Executor executor(device);
     VANS_INIT_MAIN_THREAD();
     auto resources=Resources();std::string error;
     const auto root = std::filesystem::current_path();

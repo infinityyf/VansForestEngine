@@ -4,6 +4,7 @@
 #include "VansCollisionFilter.h"
 #include "../TerrainCore/VansTerrainBrush.h"
 #include "../TerrainCore/VansTerrainHeightEncoding.h"
+#include "../TerrainCore/VansTerrainSurfaceQuery.h"
 #include "../Util/VansLog.h"
 
 #include <algorithm>
@@ -184,11 +185,10 @@ namespace VansEngine
         {
             for (PxU32 column = 0; column < columnCount; ++column)
             {
-                const auto pixel = surface.heights[
-                    static_cast<size_t>(firstColumn + column) * surface.width + firstRow + row];
                 auto& sample = samples[
                     static_cast<size_t>(row) * columnCount + column];
-                sample.height = Vans::VansTerrainHeightEncoding::EncodePhysics(pixel);
+                if (!Vans::VansTerrainSurfaceQuery::SamplePhysicsGrid(
+                    surface, firstRow + row, firstColumn + column, sample.height)) return false;
                 sample.materialIndex0 = 0;
                 sample.materialIndex1 = 0;
                 sample.clearTessFlag();
@@ -287,11 +287,17 @@ namespace VansEngine
             previous->settings.heightOffset != surface->settings.heightOffset)
             return false;
 
+        // 端点重采样会读取相邻像素；扩一格涵盖所有受影响的物理顶点。
+        auto physicalRegion = region;
+        physicalRegion.minX = region.minX > 0 ? region.minX - 1 : 0;
+        physicalRegion.minY = region.minY > 0 ? region.minY - 1 : 0;
+        physicalRegion.maxX = (std::min)(region.maxX + 1, surface->width - 1);
+        physicalRegion.maxY = (std::min)(region.maxY + 1, surface->height - 1);
         // 构造转置后的 PhysX 子区样本，模拟锁内只应用已准备的数据。
         std::vector<PxHeightFieldSample> samples;
         PxU32 rows = 0;
         PxU32 columns = 0;
-        if (!BuildHeightSamples(*surface, samples, rows, columns, &region)) return false;
+        if (!BuildHeightSamples(*surface, samples, rows, columns, &physicalRegion)) return false;
 
         auto& physicsSystem = VansPhysicsSystem::GetInstance();
         std::lock_guard<std::mutex> guard(physicsSystem.GetSimulationMutex());
@@ -308,7 +314,7 @@ namespace VansEngine
         desc.samples.stride = sizeof(PxHeightFieldSample);
         PxSceneWriteLock lock(*scene);
         // 保守包围盒允许增大，避免每次更新扫描完整高度场。
-        if (!m_HeightField->modifySamples(region.minY, region.minX, desc, false)) return false;
+        if (!m_HeightField->modifySamples(physicalRegion.minY, physicalRegion.minX, desc, false)) return false;
         m_Shape->setGeometry(BuildHeightFieldGeometry(
             m_HeightField, surface->width, surface->height, surface->settings));
         m_Properties.surface = std::move(surface);

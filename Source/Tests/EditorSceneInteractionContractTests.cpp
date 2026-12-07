@@ -3,7 +3,9 @@
 #include "../EngineCore/SceneCore/VansComponentTypeCatalog.h"
 #include "../EngineCore/SceneCore/VansSceneLightComponentReader.h"
 #include "../EngineCore/GameplayComposition/VansSceneGameplayComposition.h"
-#include "../EngineCore/RenderCore/Serialization/VansPostProcessProfileJsonCodec.h"
+#include "../EngineCore/PostProcessCore/Serialization/VansPostProcessProfileJsonCodec.h"
+#include "../EngineCore/SceneCore/Storage/VansSceneFileStorage.h"
+#include "../EngineCore/SceneCore/VansSceneDocumentLoader.h"
 #include "../EngineCore/AssetCore/Serialization/VansSerializedValueAccess.h"
 #include <cstring>
 #include "../EngineCore/SceneCore/VansSceneEnvironmentAuthoring.h"
@@ -608,149 +610,89 @@ struct SceneSettingsAuthoringHost final : IVansSceneAuthoringHost
 
 static void TestPostProcessSerializationContract()
 {
-    using Json = nlohmann::ordered_json;
-    const auto capture = [](const VansSerializedValue& root) {
-        Json rows = Json::array();
-        std::function<void(const VansSerializedValue&, const std::string&)> visit;
-        visit = [&](const VansSerializedValue& value, const std::string& path) {
-            switch (value.kind)
-            {
-            case VansSerializedValue::Kind::Object:
-                rows.push_back(Json::array({path, "object", value.objectFields.size()}));
-                for (const auto& field : value.objectFields) visit(field.second, path + "/" + field.first);
-                break;
-            case VansSerializedValue::Kind::Float:
-            {
-                std::uint64_t bits = 0; static_assert(sizeof(bits) == sizeof(value.floatValue));
-                std::memcpy(&bits, &value.floatValue, sizeof(bits));
-                rows.push_back(Json::array({path, "float", bits})); break;
-            }
-            case VansSerializedValue::Kind::Int: rows.push_back(Json::array({path, "int", value.intValue})); break;
-            case VansSerializedValue::Kind::Bool: rows.push_back(Json::array({path, "bool", value.boolValue})); break;
-            default: Check(false, "Post-process encoding introduced an unexpected value kind");
-            }
-        };
-        visit(root, ""); return rows;
-    };
-    const auto keys = [](const VansSerializedValue& value) {
-        std::vector<std::string> result;
-        for (const auto& field : value.objectFields) result.push_back(field.first);
-        return result;
-    };
-    const std::vector<std::string> profileGroups{ "general", "exposure", "bloom", "toneMapping",
-        "colorGrading", "dof", "motionBlur", "chromaticAberration", "aa" };
-    const std::vector<std::string> sceneGroups{ "exposure", "bloom", "dof", "toneMapping", "colorGrading" };
-    VansSceneData data; data.sceneGuid = VansAssetGuid::New(); data.settings = VansSceneSchema::MakeDefaultSettings();
+    using namespace Vans;
+    using namespace VansGraphics;
+    using namespace Vans::EditorAPI;
+    using Value=VansSerializedValue;
+    using Json=nlohmann::ordered_json;
+    const auto capture=[](const Value& value){return EncodeSerializedValueJson<Json>(value);};
+    VansSceneData data;data.sceneGuid=VansAssetGuid::New();data.settings=VansSceneSchema::MakeDefaultSettings();
     std::string error;
-    auto document = VansSceneDocument::CreateInMemory(DecodeSerializedValueJson(VansSceneSchema::SerializeSceneJson(data)), {}, error);
-    Check(document != nullptr, error.c_str());
-    SceneSettingsAuthoringHost host{ *document };
-    VansScene scene;
-    EngineAPIImpl api;
-    struct Detach
+    auto document=VansSceneDocument::CreateInMemory(DecodeSerializedValueJson(VansSceneSchema::SerializeSceneJson(data)),{},error);
+    Check(document!=nullptr,error.c_str());
+    SceneSettingsAuthoringHost host{*document};VansScene scene;EngineAPIImpl api;
+    struct Detach{EngineAPIImpl& api;~Detach(){api.BindSceneAuthoring(nullptr);api.BindRuntime(nullptr,nullptr);}} detach{api};
+    api.BindSceneAuthoring(&host);api.BindRuntime(&scene,nullptr);
+    auto& profile=scene.GetPostProcessProfile();
+    const auto persisted=[&]()
     {
-        EngineAPIImpl& api;
-        ~Detach() { api.BindSceneAuthoring(nullptr); api.BindRuntime(nullptr, nullptr); }
-    } detach{ api };
-    api.BindSceneAuthoring(&host);
-    auto& profile = scene.GetMaterialManager()->m_PostProcessProfile;
-    const auto readScene = [&]() {
-        const auto root = document->AuthoringRootSnapshot();
-        const auto* settings = FindObjectField(root, "settings");
-        const auto* value = settings ? FindObjectField(*settings, "postProcess") : nullptr;
-        Check(value != nullptr, "Post-process commit did not reach the scene document");
-        return *value;
+        const auto root=document->AuthoringRootSnapshot();
+        const auto* settings=FindObjectField(root,"settings");
+        const auto* value=settings?FindObjectField(*settings,"postProcess"):nullptr;
+        Check(value!=nullptr,"Post-process Commit omitted its Scene settings");return capture(*value);
     };
-    std::size_t cases = 0;
-    const auto record = [&](const std::string& name, const VansSerializedValue& full, const Json& sceneValue) {
-        ++cases;
-        std::cout << "EDITOR_POSTPROCESS " << Json{{"case", name}, {"profile", capture(full)},
-            {"scene", sceneValue}}.dump() << '\n';
-    };
-    const auto noSceneState = document->CurrentStateId();
     api.CommitPostProcessSettings();
-    Check(!api.GetPostProcessSettings().available && document->CurrentStateId() == noSceneState,
-        "Detached post-process Commit changed authoring state");
-    record("unbound", VansPostProcessProfileJsonCodec::Encode(profile), nullptr);
-    api.BindRuntime(&scene, nullptr);
-    const auto commit = [&](const std::string& name) {
-        const bool dirty = profile.m_IsDirty;
-        const auto full = VansPostProcessProfileJsonCodec::Encode(profile);
-        Check(keys(full) == profileGroups && capture(full).size() == 57, "Full profile schema or value count changed");
-        std::vector<std::pair<std::string, VansSerializedValue>> selected;
-        for (const auto& key : sceneGroups)
-        {
-            const auto* section = FindObjectField(full, key);
-            Check(section != nullptr, "Profile omitted a scene settings section"); selected.emplace_back(key, *section);
-        }
-        const auto expected = VansSerializedValue::Object(std::move(selected));
-        api.CommitPostProcessSettings();
-        const auto saved = readScene();
-        Check(keys(saved) == sceneGroups && capture(saved).size() == 44 && capture(saved) == capture(expected),
-            "Scene post-process Commit changed field values, kinds, ordering or scope");
-        Check(capture(VansPostProcessProfileJsonCodec::Encode(profile)) == capture(full) && profile.m_IsDirty == dirty,
-            "Post-process serialization mutated its runtime profile");
-        record(name, full, capture(saved));
-    };
-    commit("defaults");
-    auto authored = VansPostProcessProfileJsonCodec::Encode(profile);
-    for (auto& group : authored.objectFields) for (auto& field : group.second.objectFields)
+    Check(persisted()==capture(VansPostProcessProfileJsonCodec::Encode(profile)),"Scene and Profile schemas differ");
+    auto settings=api.GetPostProcessSettings();
+    Check(settings.fields.size()==VansPostProcessFields().size(),"Editor omitted a post-process field");
+    for(auto& field:settings.fields)
     {
-        auto& value = field.second;
-        if (value.kind == VansSerializedValue::Kind::Bool) value.boolValue = !value.boolValue;
-        else if (value.kind == VansSerializedValue::Kind::Int) value.intValue = value.intValue == 0 ? 1 : value.intValue - 1;
-        else if (value.kind == VansSerializedValue::Kind::Float) value.floatValue = value.floatValue == 0.0 ? 0.125 : value.floatValue * 0.75;
+        if(auto* value=std::get_if<float>(&field.value))
+            *value=std::clamp(*value==0.0f?0.125f:*value*0.75f,field.minimum,field.maximum);
+        else if(auto* value=std::get_if<int32_t>(&field.value))*value=static_cast<int32_t>(field.minimum);
+        else if(auto* value=std::get_if<bool>(&field.value))*value=!*value;
     }
-    Check(VansPostProcessProfileJsonCodec::Decode(authored, "MemoryProfile.vpostprocess", profile, error), error.c_str());
-    profile.m_TimelineFadeColorR = 0.2f; profile.m_TimelineFadeColorG = 0.4f;
-    profile.m_TimelineFadeColorB = 0.6f; profile.m_TimelineFadeOpacity = 0.8f; profile.m_IsDirty = false;
-    commit("all-fields");
-    const auto before = capture(VansPostProcessProfileJsonCodec::Encode(profile));
-    auto edit = api.GetPostProcessSettings(); edit.available = false; edit.bloomIntensity = 100.0f;
-    const auto unavailableState = document->CurrentStateId(); api.ApplyPostProcessSettings(edit);
-    Check(capture(VansPostProcessProfileJsonCodec::Encode(profile)) == before, "Unavailable preview changed runtime profile");
-    commit("unavailable"); Check(document->CurrentStateId() == unavailableState, "Unchanged Commit created a document edit");
-    edit = api.GetPostProcessSettings(); edit.exposureCompensation = 40.0f;
-    edit.minEV100 = 30.0f; edit.maxEV100 = -30.0f; edit.bloomIntensity = 100.0f; edit.fStop = 0.0f;
-    api.BreakCommandMergeGroup(); api.ApplyPostProcessSettings(edit);
-    Check(profile.m_ExposureCompensation == 16.0f && profile.m_MinEV100 == 24.0f && profile.m_MaxEV100 == 24.0f &&
-        profile.m_BloomIntensity == 10.0f && profile.m_FStop == 0.7f &&
-        document->CurrentStateId() == unavailableState, "Post-process preview clamp or memory-only boundary changed");
-    const auto documentBefore = capture(readScene());
-    commit("applied"); const auto applied = capture(VansPostProcessProfileJsonCodec::Encode(profile));
-    api.Undo(); Check(capture(VansPostProcessProfileJsonCodec::Encode(profile)) == before, "Post-process runtime Undo lost state");
-    record("runtime-undo", VansPostProcessProfileJsonCodec::Encode(profile), capture(readScene()));
-    api.Redo(); Check(capture(VansPostProcessProfileJsonCodec::Encode(profile)) == applied, "Post-process runtime Redo lost state");
-    commit("runtime-redo"); const auto documentAfter = capture(readScene());
-    Check(host.edits.Undo().success && capture(readScene()) == documentBefore, "Post-process document Undo lost state");
-    record("document-undo", VansPostProcessProfileJsonCodec::Encode(profile), capture(readScene()));
-    Check(host.edits.Redo().success && capture(readScene()) == documentAfter, "Post-process document Redo lost state");
-    record("document-redo", VansPostProcessProfileJsonCodec::Encode(profile), capture(readScene()));
-    Check(profile.m_TimelineFadeColorR == 0.2f && profile.m_TimelineFadeColorG == 0.4f &&
-        profile.m_TimelineFadeColorB == 0.6f && profile.m_TimelineFadeOpacity == 0.8f,
-        "Post-process editing or serialization touched Timeline-only fields");
-    const std::array<float, 6> special{ -0.0f, std::numeric_limits<float>::denorm_min(),
-        std::numeric_limits<float>::max(), std::numeric_limits<float>::infinity(),
-        -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN() };
-    for (std::size_t index = 0; index < special.size(); ++index)
+    profile.m_TimelineFadeColorR=0.2f;profile.m_TimelineFadeOpacity=0.8f;
+    const auto before=capture(VansPostProcessProfileJsonCodec::Encode(profile));
+    api.BreakCommandMergeGroup();api.ApplyPostProcessSettings(settings);
+    const auto after=capture(VansPostProcessProfileJsonCodec::Encode(profile));
+    Check(after!=before,"Editor fields did not reach the native Profile");
+    const auto state=document->CurrentStateId();
+    api.CommitPostProcessSettings();
+    Check(document->CurrentStateId()!=state && persisted()==after,"Editor Commit lost post-process fields");
+    const auto committed=document->CurrentStateId();api.CommitPostProcessSettings();
+    Check(document->CurrentStateId()==committed,"Unchanged post-process Commit created another edit");
+    unsigned reloads=0;
+    const auto history=[&]{return VansEditorHistoryAdapter::Compose(api,api,api,api,api,api,document.get(),&host.edits,{},[&]{++reloads;});};
+    Check(api.GetRuntimeCommandHistory().undoSequence==0,"Edit preview created duplicate runtime history");
+    for(int repeat=0;repeat<2;++repeat)
     {
-        auto values = authored;
-        for (auto& group : values.objectFields) for (auto& field : group.second.objectFields)
-            if (field.second.kind == VansSerializedValue::Kind::Float) field.second.floatValue = special[index];
-        VansPostProcessProfile specialProfile, decoded;
-        Check(VansPostProcessProfileJsonCodec::Decode(values, "MemoryProfile.vpostprocess", specialProfile, error), error.c_str());
-        const auto encoded = VansPostProcessProfileJsonCodec::Encode(specialProfile);
-        Check(VansPostProcessProfileJsonCodec::Decode(encoded, "MemoryProfile.vpostprocess", decoded, error) &&
-            capture(VansPostProcessProfileJsonCodec::Encode(decoded)) == capture(encoded), "Special float profile round-trip changed bits");
-        record("float-" + std::to_string(index), encoded, nullptr);
+        Check(history().Undo().success && persisted()==before && capture(VansPostProcessProfileJsonCodec::Encode(profile))==before,
+            "Unified post-process Undo lost authoring/runtime state");
+        Check(history().Redo().success && persisted()==after && capture(VansPostProcessProfileJsonCodec::Encode(profile))==after,
+            "Unified post-process Redo lost authoring/runtime state");
     }
-    api.BindRuntime(nullptr, nullptr); const auto detachedState = document->CurrentStateId();
-    api.CommitPostProcessSettings(); Check(document->CurrentStateId() == detachedState, "Detached Commit edited the document");
-    record("detached", VansPostProcessProfileJsonCodec::Encode(profile), capture(readScene()));
-    Check(cases == 16, "Post-process case coverage changed");
-    std::cout << "EDITOR_POSTPROCESS_PASS cases=" << cases << '\n';
+    Check(reloads==0,"Post-process Undo/Redo reloaded the scene");
+    auto play=settings;std::get<float>(FindPostProcessField(play,"exposure.exposureCompensation")->value)=1.5f;
+    api.SetPlayState(EnginePlayState::Play);api.ApplyPostProcessSettings(play);
+    api.Undo();Check(capture(VansPostProcessProfileJsonCodec::Encode(profile))==after,"Runtime post-process Undo lost state");
+    api.Redo();Check(profile.m_ExposureCompensation==1.5f && persisted()==after,"Runtime post-process Redo changed authoring");
+    api.Undo();api.SetPlayState(EnginePlayState::Edit);
+    const auto savedPath=std::filesystem::temp_directory_path()/("ForestPostProcess-"+VansAssetGuid::New().ToString()+".json");
+    struct RemoveFile { std::filesystem::path path; ~RemoveFile(){std::error_code error;std::filesystem::remove(path,error);} } remove{savedPath};
+    Check(VansSceneFileStorage::WriteSceneDocument(savedPath,capture(document->AuthoringRootSnapshot()),error),error.c_str());
+    const auto reopened=VansSceneDocumentLoader::Load(savedPath);
+    Check(bool(reopened),"Saved post-process Scene could not reopen");
+    const auto reopenedRoot=reopened.document->AuthoringRootSnapshot();
+    const auto* reopenedSettings=FindObjectField(reopenedRoot,"settings");
+    const auto* reopenedProfile=reopenedSettings?FindObjectField(*reopenedSettings,"postProcess"):nullptr;
+    Check(reopenedProfile && capture(*reopenedProfile)==after,"Scene save/reopen changed post-process fields");
+    Check(profile.m_TimelineFadeColorR==0.2f && profile.m_TimelineFadeOpacity==0.8f,"Author edit overwrote Timeline Fade");
+    for(const auto* key:{"unknown","minEV100"})
+    {
+        auto invalid=VansPostProcessProfileJsonCodec::Encode(profile);
+        SetSerializedObjectField(*FindObjectField(invalid,"exposure"),key,Value::Float(1.0));
+        auto target=profile;
+        Check(!VansPostProcessProfileJsonCodec::Decode(invalid,"InvalidProfile",target,error) &&
+            capture(VansPostProcessProfileJsonCodec::Encode(target))==after,"Invalid/retired field mutated the accepted Profile");
+    }
+    auto invalid=VansPostProcessProfileJsonCodec::Encode(profile);
+    SetSerializedObjectField(*FindObjectField(invalid,"exposure"),"exposureCompensation",Value::Float(std::numeric_limits<double>::quiet_NaN()));
+    auto target=profile;
+    Check(!VansPostProcessProfileJsonCodec::Decode(invalid,"InvalidProfile",target,error),"Post-process accepted NaN");
+    api.ResetPostProcessSettings();api.CommitPostProcessSettings();
+    Check(persisted()==capture(VansPostProcessProfileJsonCodec::Encode(VansPostProcessProfile{})),"Reset did not use domain defaults");
 }
-
 
 static void TestEnvironmentWindowAndPlayBoundaryContract()
 {
@@ -770,7 +712,7 @@ static void TestEnvironmentWindowAndPlayBoundaryContract()
     } } detach{api};
     const auto saved = [&]() { return EncodeSerializedValueJson<nlohmann::ordered_json>(document->AuthoringRootSnapshot()); };
     auto environment = api.GetEnvironmentSettings(); environment.skyLighting.intensity = 0.75f;
-    auto post = api.GetPostProcessSettings(); post.exposureCompensation = 1.5f;
+    auto post = api.GetPostProcessSettings(); std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value) = 1.5f;
     api.ApplyEnvironmentSettings(environment); api.CommitEnvironmentSettings();
     api.ApplyPostProcessSettings(post); api.CommitPostProcessSettings();
     const auto baseline = saved(); const auto state = document->CurrentStateId();
@@ -779,9 +721,9 @@ static void TestEnvironmentWindowAndPlayBoundaryContract()
         api.SetPlayState(play);
         Check(api.GetPlayState() == play, "CPU Scene did not enter the requested Play state");
         environment.skyLighting.intensity = 2.25f; api.ApplyEnvironmentSettings(environment);
-        post.exposureCompensation = 3.25f; api.ApplyPostProcessSettings(post);
+        std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value) = 3.25f; api.ApplyPostProcessSettings(post);
         Check(api.GetEnvironmentSettings().skyLighting.intensity == 2.25f &&
-            api.GetPostProcessSettings().exposureCompensation == 3.25f, "Play environment preview stopped applying runtime edits");
+            std::get<float>(Vans::EditorAPI::FindPostProcessField(api.GetPostProcessSettings(),"exposure.exposureCompensation")->value) == 3.25f, "Play environment preview stopped applying runtime edits");
         api.CommitEnvironmentSettings(); api.CommitPostProcessSettings();
         Check(!api.CommitWindWeatherSettings() && !api.CommitRainWeatherSettings(), "Play weather authoring commit was accepted");
         Check(saved() == baseline && document->CurrentStateId() == state,
@@ -9718,7 +9660,7 @@ void TestEditorScenePickingGpu(VansGraphics::VansVKDevice& device, VansGraphics:
     const auto nearEntity=world.CreateEntity({"near","Near",parent});
     const auto farEntity=world.CreateEntity({"far","Far"});
     GeometryNode nearNode(device.GetLogicDevice()),farNode(device.GetLogicDevice());
-    nearNode.m_Mesh=farNode.m_Mesh=&imported;
+    nearNode.SetMesh(&imported);farNode.SetMesh(&imported);
     nearNode.m_EntityGuid="near"; farNode.m_EntityGuid="far";
     farNode.SetTransformData({0,-4,0},{0,0,0},{1,1,1});
     const auto nearComponent=world.AddComponent(nearEntity,VansRuntimeComponentType_Render,VansRuntimeRenderComponent{&nearNode,{}});

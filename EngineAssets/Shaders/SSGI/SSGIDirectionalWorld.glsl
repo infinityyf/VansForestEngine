@@ -23,8 +23,11 @@ SSGIDirectionalWorldStencil SSGI_BuildDirectionalWorldStencil(vec3 receivingPosi
     for(uint tap=0u;tap<16u;++tap)stencil.atlasAndWeight[tap]=vec4(0);
     if(GI_LayoutRegionCount()==0u || !GI_IsInsideVolume(receivingPosition,GI_LayoutRegionMin(0u).xyz,GI_LayoutRegionSize(0u).xyz))
     {stencil.sky=true;stencil.known=1.0;return stencil;}
-    GIProbeCandidateLayers layers=GI_GatherProbeCandidateLayers(0u,ivec3(GI_LayoutRegionWord(0u,2u).xyz),
-        receivingPosition,geometricNormal,GI_LayoutRegionMin(0u).xyz,GI_LayoutRegionSize(0u).xyz,GI_LayoutRegionSize(0u).w);
+    ivec3 candidateCounts=ivec3(GI_LayoutRegionWord(0u,2u).xyz);
+    vec3 candidateMinimum=GI_LayoutRegionMin(0u).xyz,candidateSize=GI_LayoutRegionSize(0u).xyz;
+    GIProbeCandidateLayers layers=GI_GatherProbeCandidateLayers(0u,candidateCounts,
+        receivingPosition,geometricNormal,candidateMinimum,candidateSize,GI_LayoutRegionSize(0u).w);
+    GI_LayoutQueryBounds(0u,candidateCounts,candidateMinimum,candidateSize);
     ivec2 tileGrid=textureSize(giRadianceAtlas[0],0).xy/GI_RADIANCE_OCTA_RES;
     uint pageCapacity=uint(tileGrid.x*tileGrid.y);
     for(uint layerIndex=0u;layerIndex<(layers.coarseWeight>0.0?2u:1u);++layerIndex)
@@ -50,15 +53,17 @@ SSGIDirectionalWorldStencil SSGI_BuildDirectionalWorldStencil(vec3 receivingPosi
         if(state.metadata.x!=1u || state.metadata.w!=generation){total+=weight;continue;}
         if(!candidates.neighbor)known+=weight;
         if(!GI_ProbeContributes(state)){if(candidates.neighbor)total+=weight;continue;}
-        vec3 delta=candidates.samplePosition-(candidates.positions[tap]+state.traceOffsetAndBackface.xyz);
+        vec4 geometry=GI_CandidatePositionAndRange(0u,probe,candidates.sourceCell,
+            candidateCounts,candidateMinimum,candidateSize);
+        vec3 delta=candidates.samplePosition-(geometry.xyz+state.traceOffsetAndBackface.xyz);
         float distance=length(delta);
         vec3 direction=distance>1e-6?delta/distance:geometricNormal;
         ivec2 tile=GI_AtlasTileIndex(physical%pageCapacity,tileGrid.x);int layer=int(physical/pageCapacity);
-        float range=max(length(vec3(GI_LayoutPosition(0u,probe).w)),1e-6);
+        float range=max(geometry.w,1e-6);
         if(candidates.neighbor && distance>range){total+=weight;continue;}
         float moments=GI_EvaluateProbeVisibilityTile(giVisibilityAtlas[0],tile,layer,direction,distance/range,
             1.0/vec2(tileGrid*GI_VISIBILITY_OCTA_RES));
-        vec3 surfaceToProbe=candidates.positions[tap]+state.traceOffsetAndBackface.xyz-receivingPosition;
+        vec3 surfaceToProbe=geometry.xyz+state.traceOffsetAndBackface.xyz-receivingPosition;
         float facing=dot(surfaceToProbe,surfaceToProbe)>0.0?
             clamp(dot(normalize(surfaceToProbe),geometricNormal)*0.5+0.5,0.0,1.0):1.0;
         vec2 visible;

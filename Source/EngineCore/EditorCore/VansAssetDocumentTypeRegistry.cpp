@@ -26,7 +26,7 @@
 #include "../AudioCore/VansAudioReverbPresetAsset.h"
 #include "../ParticleCore/Serialization/VansParticleAssetJsonCodec.h"
 #include "../PhysicsCore/Serialization/VansRagdollProfileJsonCodec.h"
-#include "../RenderCore/Serialization/VansPostProcessProfileJsonCodec.h"
+#include "../PostProcessCore/Serialization/VansPostProcessProfileJsonCodec.h"
 #include "../SceneCore/Serialization/VansVegetationConfigCodec.h"
 #include "../PcgCore/Serialization/VansPlantTypeAssetCodec.h"
 #include "../PcgCore/Serialization/VansPcgMaskAssetCodec.h"

@@ -1,0 +1,7 @@
+#ifndef GI_PROBE_LAYOUT_BINDINGS_H
+#define GI_PROBE_LAYOUT_BINDINGS_H
+// 同一个 GI 布局绑定：状态按发布阶段独立，静态拓扑由全部阶段只读共享。
+#define GI_PROBE_LAYOUT_STATE 0
+#define GI_PROBE_LAYOUT_TOPOLOGY 1
+#define GI_PROBE_LAYOUT_BUFFER_COUNT 2
+#endif

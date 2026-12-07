@@ -381,6 +381,13 @@ namespace VansEngine
         // Scene activates the actor after the typed component and its hierarchy are published.
         m_State.physxActor.rigidBody->setGlobalPose(startPose);
         m_State.physxActor.rigidBody->setName("VansVehicle");
+        if (m_BodyTransformID != UINT32_MAX && !VansPhysicsNativeAccess::BindActorTransformLocked(
+            *m_PhysicsSystem, m_State.physxActor.rigidBody, m_BodyTransformID))
+        {
+            error = "Vehicle scene-query transform binding failed";
+            Shutdown();
+            return false;
+        }
 
         // -- Set initial gear state (from snippet initVehicles) --
         // Set the vehicle in 1st gear (neutralGear + 1)
@@ -441,6 +448,8 @@ namespace VansEngine
     {
         if (m_State.physxActor.rigidBody)
         {
+            if (m_PhysicsSystem)
+                VansPhysicsNativeAccess::UnbindActorTransformLocked(*m_PhysicsSystem, m_State.physxActor.rigidBody);
             // Destroy constraints first
             PxVehicleConstraintsDestroy(m_State.physxConstraints);
 
@@ -463,6 +472,7 @@ namespace VansEngine
         m_DrivetrainSubstepGroup = PxVehicleComponentSequence::eINVALID_SUBSTEP_GROUP;
         m_PhysicsSystem = nullptr;
         m_SimulationEnabled = false;
+        m_ParkingHoldSeconds = 0.0f;
     }
 
     bool VansPhysicsVehicle::SetSimulationEnabled(bool enabled)
@@ -505,7 +515,22 @@ namespace VansEngine
     {
 		VANS_ASSERT_PHYSICS_THREAD();
         if (m_SimulationEnabled)
+        {
+            auto* body = m_State.physxActor.rigidBody->is<PxRigidDynamic>();
+            bool supported = true;
+            for (PxU32 i = 0; i < GetNumWheels(); ++i)
+                supported = supported && m_State.roadGeomStates[i].hitState;
+            const bool parking = body && supported && m_CommandState.throttle == 0.0f &&
+                m_CommandState.brakes[0] >= .99f && m_CommandState.brakes[1] >= .99f &&
+                std::abs(m_CommandState.steer) < .001f &&
+                body->getLinearVelocity().magnitudeSquared() < .04f &&
+                body->getAngularVelocity().magnitudeSquared() < .04f;
+            m_ParkingHoldSeconds = parking ? std::min(.3f, m_ParkingHoldSeconds + dt) : 0.0f;
+            // The low-speed tire solver otherwise leaves a small slope creep. Sleep is
+            // physical rest, only after sustained full brakes and all wheels supported.
+            if (parking && m_ParkingHoldSeconds >= .3f && !body->isSleeping()) body->putToSleep();
             m_ComponentSequence.update(dt, m_SimulationContext);
+        }
     }
 
     void VansPhysicsVehicle::SetInputs(float throttle, float brake, float steer, float handbrake)
@@ -515,18 +540,68 @@ namespace VansEngine
             return;
 
         std::lock_guard<std::mutex> lock(m_PhysicsSystem->GetSimulationMutex());
+        const bool changed = m_CommandState.brakes[0] != std::clamp(brake, 0.0f, 1.0f) ||
+            m_CommandState.brakes[1] != std::clamp(handbrake, 0.0f, 1.0f) ||
+            m_CommandState.steer != std::clamp(steer, -1.0f, 1.0f);
         m_CommandState.throttle = std::clamp(throttle, 0.0f, 1.0f);
         m_CommandState.brakes[0] = std::clamp(brake, 0.0f, 1.0f);     // Standard brake
         m_CommandState.brakes[1] = std::clamp(handbrake, 0.0f, 1.0f); // Handbrake
         m_CommandState.steer = std::clamp(steer, -1.0f, 1.0f);
 
         if (m_State.physxActor.rigidBody &&
-            (m_CommandState.throttle > 0.0f || m_CommandState.brakes[0] > 0.0f ||
-             m_CommandState.brakes[1] > 0.0f || std::abs(m_CommandState.steer) > 0.0f))
+            (m_CommandState.throttle > 0.0f || changed))
         {
             if (PxRigidDynamic* dynamicBody = m_State.physxActor.rigidBody->is<PxRigidDynamic>())
                 dynamicBody->wakeUp();
         }
+    }
+
+    bool VansPhysicsVehicle::ResetPose(const PxTransform& pose, float forwardSpeed)
+    {
+        VANS_ASSERT_MAIN_THREAD();
+        if (!m_PhysicsSystem || !m_SimulationEnabled || !pose.isValid() ||
+            !std::isfinite(forwardSpeed)) return false;
+        std::lock_guard<std::mutex> lock(m_PhysicsSystem->GetSimulationMutex());
+        auto* actorBody = m_State.physxActor.rigidBody;
+        auto* body = actorBody ? actorBody->is<PxRigidDynamic>() : nullptr;
+        auto* scene = body ? body->getScene() : nullptr;
+        if (!scene) return false;
+        PxSceneWriteLock sceneLock(*scene);
+        const auto actor = m_State.physxActor;
+        const auto constraints = m_State.physxConstraints;
+        m_State.Reset();
+        m_State.physxActor = actor;
+        m_State.physxConstraints = constraints;
+        m_ParkingHoldSeconds = 0.0f;
+        m_CommandState.setToDefault();
+        m_CommandState.nbBrakes = 2;
+        m_TransmissionCommandState.setToDefault();
+        const PxU32 gear = m_Params.gearboxParams.neutralGear + 1;
+        m_State.gearboxState.currentGear = gear;
+        m_State.gearboxState.targetGear = gear;
+        m_TransmissionCommandState.targetGear = gear;
+        const glm::vec3 gravity = m_PhysicsSystem->GetGravity();
+        const PxVec3 up = m_Params.frame.getVrtAxis();
+        const float downwardGravity = std::max(0.0f, -PxVec3(gravity.x, gravity.y, gravity.z).dot(up));
+        for (PxU32 i = 0; i < GetNumWheels(); ++i)
+        {
+            m_State.suspensionStates[i].setToDefault(m_Tuning.EstimateStaticJounce(i, downwardGravity));
+            m_State.wheelRigidBody1dStates[i].rotationSpeed = forwardSpeed / m_Params.wheelParams[i].radius;
+            m_State.wheelLocalPoses[i].localPose = PxVehicleComputeWheelLocalPose(
+                m_Params.frame, m_Params.suspensionParams[i], m_State.suspensionStates[i],
+                m_State.suspensionComplianceStates[i], 0.0f, m_State.wheelRigidBody1dStates[i]);
+            m_RoadGeometryQueryStates[i].setToDefault();
+        }
+        m_State.engineState.rotationSpeed = std::min(m_Params.engineParams.maxOmega,
+            std::abs(forwardSpeed) / m_Params.wheelParams[0].radius *
+            std::abs(m_Params.gearboxParams.ratios[gear] * m_Params.gearboxParams.finalRatio));
+        body->setGlobalPose(pose);
+        body->setLinearVelocity(pose.q.rotate(m_Params.frame.getLngAxis()) * forwardSpeed);
+        body->setAngularVelocity(PxVec3(0.0f));
+        body->clearForce();
+        body->clearTorque();
+        body->wakeUp();
+        return true;
     }
 
     bool VansPhysicsVehicle::SetGear(uint32_t gearIndex)

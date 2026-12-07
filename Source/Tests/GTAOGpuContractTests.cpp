@@ -1,10 +1,12 @@
-#define VK_NO_PROTOTYPES
+﻿#define VK_NO_PROTOTYPES
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VansCameraFrameData.h"
 #include "../EngineCore/RenderCore/AmbientOcclusionCore/VansGTAO.h"
+#include "../../EngineAssets/Shaders/GTAO/GTAODenoiseWorkLayout.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include "../EngineCore/RenderCore/VulkanCore/VansDescriptorSetLayouts.h"
 #include <glm/gtc/packing.hpp>
+#include <nlohmann/json.hpp>
 #include <array>
 #include <algorithm>
 #include <atomic>
@@ -71,7 +73,8 @@ namespace
         std::array<VkDescriptorSet, 5> depthSets{}; VkDescriptorSet mainSet{}, denoiseSet{};
         std::array<Image, ImageCount> images{};
         std::array<Buffer, 3> buffers{}; // camera, upload, readback
-        std::array<Pipeline, 3> pipelines{};
+        std::array<Pipeline, 4> pipelines{};
+        std::array<bool, 3> halfSurfaceInputs{};
         VkDeviceSize uploadOffset = 0;
         VansCameraDataGPU camera{};
         std::vector<glm::vec4> position, normal, material, raw;
@@ -168,28 +171,55 @@ namespace
                 if (image.half) reinterpret_cast<uint16_t*>(destination)[i * image.components + c] = glm::packHalf1x16(data[i][c]);
                 else reinterpret_cast<float*>(destination)[i * image.components + c] = data[i][c];
             }
+            CopyUpload(slot, bytes);
+        }
+        void CopyUpload(ImageSlot slot, VkDeviceSize bytes, uint32_t mip = 0)
+        {
+            const auto size = ImageSize(slot);
             VkBufferImageCopy copy{}; copy.bufferOffset = uploadOffset;
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {size.x, size.y, 1};
-            vkCmdCopyBufferToImage(command, buffers[1].buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1};
+            copy.imageExtent = {std::max(1u, size.x >> mip), std::max(1u, size.y >> mip), 1};
+            vkCmdCopyBufferToImage(command, buffers[1].buffer, images[slot].image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
             uploadOffset = (uploadOffset + bytes + 15u) & ~VkDeviceSize(15u);
+        }
+        void UploadBytes(ImageSlot slot, const std::vector<uint8_t>& data, uint32_t mip = 0)
+        {
+            const auto size = ImageSize(slot);
+            const auto& image = images[slot];
+            const VkDeviceSize bytes = VkDeviceSize(std::max(1u, size.x >> mip)) *
+                std::max(1u, size.y >> mip) * image.components * (image.half ? 2u : 4u);
+            Expect(data.size() == bytes && uploadOffset + bytes <= buffers[1].size, "Captured input upload size mismatch");
+            std::memcpy(static_cast<uint8_t*>(buffers[1].mapped) + uploadOffset, data.data(), data.size());
+            CopyUpload(slot, bytes, mip);
+        }
+        std::vector<uint8_t> Download(ImageSlot slot, uint32_t mip = 0)
+        {
+            const auto size = ImageSize(slot);
+            const uint32_t width = std::max(1u, size.x >> mip), height = std::max(1u, size.y >> mip);
+            const auto& image = images[slot];
+            Begin();
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1}; copy.imageExtent = {width, height, 1};
+            vkCmdCopyImageToBuffer(command, image.image, VK_IMAGE_LAYOUT_GENERAL, buffers[2].buffer, 1, &copy);
+            VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+            Submit();
+            const size_t bytes = size_t(width) * height * image.components * (image.half ? 2u : 4u);
+            const auto* data = static_cast<const uint8_t*>(buffers[2].mapped);
+            return {data, data + bytes};
         }
         std::vector<glm::vec4> Read(ImageSlot slot, uint32_t mip = 0)
         {
             const auto size = ImageSize(slot);
             const uint32_t width = std::max(1u, size.x >> mip), height = std::max(1u, size.y >> mip);
             const uint32_t count = width * height;
-            Begin();
-            VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1}; copy.imageExtent = {width, height, 1};
-            vkCmdCopyImageToBuffer(command, images[slot].image, VK_IMAGE_LAYOUT_GENERAL, buffers[2].buffer, 1, &copy);
-            VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
-            Submit();
+            const auto data = Download(slot, mip);
             std::vector<glm::vec4> result(count, glm::vec4(0));
             const auto& image = images[slot];
             for (uint32_t i = 0; i < count; ++i) for (uint32_t c = 0; c < image.components; ++c)
-                result[i][c] = image.half ? glm::unpackHalf1x16(static_cast<uint16_t*>(buffers[2].mapped)[i * image.components + c]) :
-                    static_cast<float*>(buffers[2].mapped)[i * image.components + c];
+                result[i][c] = image.half ? glm::unpackHalf1x16(reinterpret_cast<const uint16_t*>(data.data())[i * image.components + c]) :
+                    reinterpret_cast<const float*>(data.data())[i * image.components + c];
             return result;
         }
         VkDescriptorSet Allocate(VkDescriptorSetLayout layout)
@@ -229,7 +259,13 @@ namespace
             pipelineLayout.setLayoutCount = 2; pipelineLayout.pSetLayouts = layouts;
             pipelineLayout.pushConstantRangeCount = pushBytes ? 1u : 0u; pipelineLayout.pPushConstantRanges = pushBytes ? &push : nullptr;
             Require(vkCreatePipelineLayout(device, &pipelineLayout, nullptr, &p.layout), "pipeline layout");
+            LoadPipelineShader(index, file);
+        }
+        void LoadPipelineShader(uint32_t index, const char* file)
+        {
+            auto& p = pipelines[index];
             std::ifstream stream(ShaderPath(file), std::ios::binary | std::ios::ate);
+            Expect(stream.is_open(), "Cannot open shader artifact");
             const size_t size = size_t(stream.tellg()); std::vector<uint32_t> code(size / 4); stream.seekg(0);
             stream.read(reinterpret_cast<char*>(code.data()), size);
             Expect(stream.good() && size % 4 == 0, "Invalid shader artifact");
@@ -239,6 +275,14 @@ namespace
             pipeline.layout = p.layout; pipeline.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pipeline.stage.module = p.shader; pipeline.stage.pName = "main";
             Require(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &p.pipeline), "compute pipeline");
+        }
+        // Only called by the opt-in offline benchmark, after its baseline submission retired.
+        void ReplaceMainShader(const char* file)
+        {
+            auto& p = pipelines[1];
+            vkDestroyPipeline(device, p.pipeline, nullptr); p.pipeline = VK_NULL_HANDLE;
+            vkDestroyShaderModule(device, p.shader, nullptr); p.shader = VK_NULL_HANDLE;
+            LoadPipelineShader(1, file);
         }
         void Initialize();
         glm::uvec2 ImageSize(ImageSlot slot) const
@@ -264,7 +308,10 @@ namespace
             vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,p.layout,0,2,sets,0,nullptr);
             if (pipeline != 2) vkCmdPushConstants(command,p.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(parameters),&parameters);
             const auto size = ImageSize(pipeline == 0 ? Depth : Raw);
-            vkCmdDispatch(command,(std::max(1u,size.x >> mip)+7)/8,(std::max(1u,size.y >> mip)+7)/8,1);
+            const uint32_t groupX = pipeline == 2 ? GTAO_DENOISE_GROUP_SIZE_X : 8u;
+            const uint32_t groupY = pipeline == 2 ? GTAO_DENOISE_GROUP_SIZE_Y : 8u;
+            vkCmdDispatch(command,(std::max(1u,size.x >> mip)+groupX-1)/groupX,
+                (std::max(1u,size.y >> mip)+groupY-1)/groupY,1);
             Barrier();
         }
         void Frame()
@@ -336,10 +383,12 @@ namespace
         {
             auto& image = images[slot];
             image.components = slot == Depth || slot == Edges ? 1u : (slot == Raw || slot == Result ? 2u : 4u);
-            image.half = slot == Raw || slot == Result;
+            image.half = slot == Raw || slot == Result || (slot <= Material && halfSurfaceInputs[slot]);
             image.levels = slot == Depth ? std::min(VansGTAOParameters::MaximumDepthMipLevels,
                 1u + uint32_t(std::floor(std::log2(float(std::max(Width, Height)))))) : 1u;
-            image.format = image.half ? VK_FORMAT_R16G16_SFLOAT : (image.components == 1 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT);
+            image.format = image.half
+                ? (image.components == 2 ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT)
+                : (image.components == 1 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT);
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; info.imageType = VK_IMAGE_TYPE_2D; info.format = image.format;
             const auto size = ImageSize(static_cast<ImageSlot>(slot));
             info.extent = {size.x, size.y, 1}; info.mipLevels = image.levels; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -676,9 +725,181 @@ namespace
         Expect(passed, "Distant contact was lost during half-resolution GTAO");
     }
 
+    void TestGrassOcclusionProjection()
+    {
+        Fixture gpu; gpu.Initialize();
+        const uint32_t Width=gpu.Width,Height=gpu.Height,Count=gpu.Count;
+        constexpr auto texture=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        gpu.CreatePipeline(3,"../../Source/Tests/Shaders/GTAOGrassOcclusionContractcomp.spv",
+            {texture,texture,texture,texture,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},4);
+        auto set=gpu.Allocate(gpu.pipelines[3].setLayout);
+        gpu.BindImage(set,0,Position);gpu.BindImage(set,1,Material);gpu.BindImage(set,2,Normal);
+        gpu.BindImage(set,3,Depth);gpu.BindImage(set,4,Raw,true);
+        gpu.camera.viewMatrix=glm::mat4(1);
+        gpu.camera.projectionMatrix=glm::perspectiveRH_ZO(glm::radians(60.0f),float(Width)/Height,0.1f,100.0f);
+        gpu.camera.inverseProjectionMatrix=glm::inverse(gpu.camera.projectionMatrix);
+        gpu.position.assign(Count,glm::vec4(0));gpu.material.assign(Count,glm::vec4(0,0,8,0));
+        gpu.normal.assign(Count,glm::vec4(0,0,1,0));
+        const uint32_t center=(Height/2)*Width+Width/2;
+        auto dispatch=[&](uint32_t mode) {
+            // Generate the real GTAO R32 depth input; the dedicated fixture only tests AO.
+            gpu.Frame(); gpu.Begin();
+            const VkDescriptorSet sets[]={gpu.cameraSet,set};const auto& pipeline=gpu.pipelines[3];
+            vkCmdBindPipeline(gpu.command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.pipeline);
+            vkCmdBindDescriptorSets(gpu.command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline.layout,0,2,sets,0,nullptr);
+            vkCmdPushConstants(gpu.command,pipeline.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,4,&mode);
+            vkCmdDispatch(gpu.command,(Width+7)/8,(Height+7)/8,1);gpu.Barrier();gpu.Submit();return gpu.Read(Raw);
+        };
+        auto open=dispatch(0);Expect(open[center].x==1 && open[center].y==1,"Empty screen must leave both hemispheres open");
+        for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x) {
+            const float depth=0.8f;
+            const float nx=(float(x)+0.5f)/Width*2-1,ny=1-(float(y)+0.5f)/Height*2;
+            gpu.position[y*Width+x]=glm::vec4(nx*depth/gpu.camera.projectionMatrix[0][0],ny*depth/gpu.camera.projectionMatrix[1][1],-depth,depth);
+            gpu.material[y*Width+x].z=1;
+        }
+        auto blocked=dispatch(0);
+        Expect(blocked[center].x<0.98f,"Screen occluder must reduce front hemisphere visibility");
+        Expect(blocked[center].y>blocked[center].x,"Front and back occlusion must stay independent");
+        std::cout<<"Grass AO open="<<open[center].x<<","<<open[center].y<<" blocked="<<blocked[center].x<<","<<blocked[center].y<<'\n';
+        for(auto& m:gpu.material) m.z=8;
+        auto thin=dispatch(0);Expect(thin[center].x>=blocked[center].x,"Thin grass must not occlude more than opaque geometry");
+        for(float depth:{0.61f,0.73f,0.87f,1.0f,1.19f,1.37f,2.1f})
+        {
+            for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x)
+            {
+                float nx=(float(x)+0.5f)/Width*2-1,ny=1-(float(y)+0.5f)/Height*2;
+                gpu.position[y*Width+x]=glm::vec4(nx*depth/gpu.camera.projectionMatrix[0][0],ny*depth/gpu.camera.projectionMatrix[1][1],-depth,depth);
+            }
+            auto ray=dispatch(11)[center];
+            if(depth==1.0f || depth>2.0f) Expect(ray.x==0 && ray.y==0,"Grass AO self surface / out-of-range surface falsely blocks");
+            else if(depth<1.0f) Expect(ray.x>0.2f && ray.y==0,"Thin foreground missed / blocks reverse hemisphere");
+            else Expect(ray.y>0.2f && ray.x==0,"Thin background missed / blocks reverse hemisphere");
+        }
+        std::cout<<"Grass AO segment crossings, finite thickness, receiver rejection, range: PASS\n";
+    }
+
+    std::vector<uint8_t> ReadCapturedBlob(const std::filesystem::path& directory, const nlohmann::json& entry)
+    {
+        const auto filename = std::filesystem::path(entry.at("file").get<std::string>());
+        Expect(filename == filename.filename(), "Captured blob must be local to its bundle");
+        std::ifstream input(directory / filename, std::ios::binary | std::ios::ate);
+        Expect(input.is_open(), "Cannot open captured input blob");
+        const size_t bytes = size_t(input.tellg());
+        Expect(bytes == entry.at("bytes").get<size_t>(), "Captured input blob size differs from manifest");
+        std::vector<uint8_t> data(bytes); input.seekg(0);
+        input.read(reinterpret_cast<char*>(data.data()), std::streamsize(bytes));
+        Expect(input.good(), "Cannot read captured input blob");
+        return data;
+    }
+
+    void BenchmarkCapturedInput(const std::filesystem::path& directory)
+    {
+        using nlohmann::json;
+        std::ifstream input(directory / "benchmark.json");
+        Expect(input.is_open(), "Cannot open captured benchmark manifest");
+        json bundle; input >> bundle;
+        const auto& inputs = bundle.at("inputs");
+        const auto& position = inputs.at("positionInput");
+        Fixture gpu(position.at("width").get<uint32_t>(), position.at("height").get<uint32_t>(), true);
+        const std::array<const char*, 3> surfaceNames{"positionInput", "normalInput", "materialInput"};
+        for (size_t slot = 0; slot < surfaceNames.size(); ++slot)
+        {
+            const auto& surface = inputs.at(surfaceNames[slot]);
+            const auto bytes = surface.at("componentBytes").get<uint32_t>();
+            Expect(surface.at("width") == gpu.Width && surface.at("height") == gpu.Height &&
+                surface.at("components") == 4 && (bytes == 2 || bytes == 4) && surface.at("mips").size() == 1,
+                "Unsupported captured surface format or extent");
+            gpu.halfSurfaceInputs[slot] = bytes == 2;
+        }
+        const auto& p = bundle.at("parameters");
+        gpu.parameters.radiusMeters = p.at("radiusMeters").get<float>();
+        gpu.parameters.falloffFraction = p.at("falloffFraction").get<float>();
+        gpu.parameters.sampleDistributionPower = p.at("sampleDistributionPower").get<float>();
+        gpu.parameters.depthMipSamplingOffset = p.at("depthMipSamplingOffset").get<float>();
+        gpu.parameters.sliceCount = p.at("sliceCount").get<int32_t>();
+        gpu.parameters.stepsPerSide = p.at("stepsPerSide").get<int32_t>();
+        gpu.parameters.sourceMip = p.at("sourceMip").get<int32_t>();
+        gpu.Initialize();
+        const auto camera = ReadCapturedBlob(directory, bundle.at("camera"));
+        Expect(camera.size() == sizeof(gpu.camera), "Captured camera ABI differs from the current renderer");
+        std::memcpy(&gpu.camera, camera.data(), camera.size());
+        Expect(gpu.camera.screenParams.x == float(gpu.Width) && gpu.camera.screenParams.y == float(gpu.Height),
+            "Captured camera and texture extents differ");
+        std::memcpy(gpu.buffers[0].mapped, camera.data(), camera.size());
+        gpu.Begin();
+        for (size_t slot = 0; slot < surfaceNames.size(); ++slot)
+            gpu.UploadBytes(static_cast<ImageSlot>(slot), ReadCapturedBlob(directory, inputs.at(surfaceNames[slot]).at("mips").at(0)));
+        gpu.Barrier(); gpu.Submit();
+        const auto& depth = inputs.at("depthInput");
+        Expect(depth.at("width") == gpu.Width && depth.at("height") == gpu.Height &&
+            depth.at("components") == 1 && depth.at("componentBytes") == 4 &&
+            depth.at("mips").size() == gpu.images[Depth].levels && p.at("mipCount") == gpu.parameters.mipCount,
+            "Captured depth pyramid differs from current GTAO input layout");
+        gpu.Begin();
+        for (uint32_t mip = 0; mip < gpu.images[Depth].levels; ++mip)
+            gpu.UploadBytes(Depth, ReadCapturedBlob(directory, depth.at("mips").at(mip)), mip);
+        gpu.Barrier(); gpu.Submit();
+        gpu.Begin(); gpu.Dispatch(1, gpu.mainSet); gpu.Submit();
+        const auto& references = bundle.at("references");
+        const auto raw = ReadCapturedBlob(directory, references.at("rawOutput").at("mips").at(0));
+        const auto edges = ReadCapturedBlob(directory, references.at("edgeOutput").at("mips").at(0));
+        Expect(std::any_of(raw.begin(), raw.end(), [](uint8_t byte) { return byte != 0; }), "Captured Raw reference is blank");
+        Expect(gpu.Download(Raw) == raw, "Standalone GTAO Raw differs from captured dispatch");
+        Expect(gpu.Download(Edges) == edges, "Standalone GTAO Edge differs from captured dispatch");
+        std::cout << "[GTAOCapturedInput] Exact Raw=" << raw.size() << " Edge=" << edges.size()
+            << " sourceFormats=" << position.at("format") << ',' << inputs.at("normalInput").at("format")
+            << ',' << inputs.at("materialInput").at("format") << '\n';
+        const char* replacement = std::getenv("FORESTENGINE_GTAO_BENCHMARK_MAIN_SHADER");
+        if (replacement && *replacement) gpu.ReplaceMainShader(replacement);
+
+        constexpr uint32_t runs = 64;
+        VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        query.queryType = VK_QUERY_TYPE_TIMESTAMP; query.queryCount = 2 * runs + 1;
+        Require(vkCreateQueryPool(gpu.device, &query, nullptr, &gpu.timestamps), "create captured benchmark timestamp pool");
+        VkPhysicalDeviceProperties properties{}; vkGetPhysicalDeviceProperties(gpu.physical, &properties);
+        Expect(properties.limits.timestampComputeAndGraphics, "Compute timestamps unavailable");
+        gpu.Begin(); vkCmdResetQueryPool(gpu.command, gpu.timestamps, 0, query.queryCount);
+        vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 0);
+        for (uint32_t run = 0; run < runs; ++run)
+        {
+            gpu.Dispatch(1, gpu.mainSet);
+            vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 2 * run + 1);
+            gpu.Dispatch(2, gpu.denoiseSet);
+            vkCmdWriteTimestamp(gpu.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu.timestamps, 2 * run + 2);
+        }
+        gpu.Submit();
+        std::array<uint64_t, 2 * runs + 1> times{};
+        Require(vkGetQueryPoolResults(gpu.device, gpu.timestamps, 0, query.queryCount, sizeof(times),
+            times.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "read captured benchmark timestamps");
+        std::vector<double> main, denoise;
+        for (uint32_t run = 16; run < runs; ++run)
+        {
+            main.push_back((times[2 * run + 1] - times[2 * run]) * properties.limits.timestampPeriod / 1e6);
+            denoise.push_back((times[2 * run + 2] - times[2 * run + 1]) * properties.limits.timestampPeriod / 1e6);
+        }
+        std::sort(main.begin(), main.end()); std::sort(denoise.begin(), denoise.end());
+        json report{{"capturedEvent", bundle.at("event")}, {"width", gpu.Width}, {"height", gpu.Height},
+            {"inputReferenceExact", true}, {"rawBytes", raw.size()}, {"edgeBytes", edges.size()},
+            {"warmSamples", main.size()}, {"mainMedianMs", main[main.size() / 2]},
+            {"denoiseMedianMs", denoise[denoise.size() / 2]}, {"parameters", p},
+            {"mainShaderOverride", replacement ? replacement : ""},
+            {"scope", "Fixed real captured inputs, original texture formats, one queue, warm dispatch plus test ordering; not native frame timing"}};
+        std::cout << "[GTAOCapturedBenchmark] " << report.dump() << '\n';
+        if (const char* filename = std::getenv("FORESTENGINE_GTAO_BENCHMARK_OUTPUT"))
+        {
+            std::ofstream output(filename); output << report.dump(2) << '\n';
+            Expect(output.good(), "Cannot write captured benchmark report");
+        }
+    }
+
     void BenchmarkPasses()
     {
         if (!std::getenv("FORESTENGINE_GTAO_BENCHMARK")) return;
+        if (const char* directory = std::getenv("FORESTENGINE_GTAO_BENCHMARK_INPUT"))
+        {
+            BenchmarkCapturedInput(directory);
+            return;
+        }
         Fixture gpu(1920, 1080, true); gpu.Initialize(); gpu.Plane();
         for (uint32_t y = 0; y < gpu.Height; ++y)
             for (uint32_t x = gpu.Width / 2; x < gpu.Width; ++x) gpu.position[y * gpu.Width + x] *= 0.9f;
@@ -781,6 +1002,7 @@ bool TestGTAOGpuContract()
             std::cout << "depth/normal/material edges and independent front/back channels: PASS\n";
         }
         BenchmarkPasses();
+        TestGrassOcclusionProjection();
         TestSpatialQuality();
         TestTiltedPlanes();
         TestAnalyticContact();

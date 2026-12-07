@@ -1,0 +1,44 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define WATER_SURFACE_SET 0
+#include "../WaterGBuffer/water_surface_params.glsl"
+
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2DArray outDisplacement;
+layout(set = 0, binding = 5, rg16f) readonly uniform image2DArray tempX;
+
+const float PI = 3.14159265358979323846;
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int cascade = int(gl_WorkGroupID.z);
+    ivec2 res = imageSize(outDisplacement).xy;
+    if (any(greaterThanEqual(px, res)) || cascade >= params.geometryParams.z) return;
+
+    int radius = clamp(int(floor(params.waveParticleParams1.z * (12.0 - float(cascade)) / 1.5 + 0.5)), 6, 24);
+    float invR = 1.0 / float(radius);
+
+    float sumDz = 0.0, sumDx = 0.0, sumDy = 0.0;
+    for (int j = -radius; j <= radius; ++j)
+    {
+        float v = float(j) * invR;
+        float kh = 0.5 * (cos(PI * v) + 1.0);
+        float kd = 0.5 * sin(PI * v);
+        int sy = (px.y + j + res.y) % res.y;
+        vec2 s = imageLoad(tempX, ivec3(px.x, sy, cascade)).rg;
+        sumDz += s.r * kh;
+        sumDx += s.g * kh;
+        sumDy += s.r * kd;
+    }
+
+    float normGain = 10.0 / float(radius);
+    float chop = params.windAndChop.w;
+    // 引擎位移约定: x=水平X, y=垂直高度, z=水平Z
+    vec3 disp = vec3(sumDx * chop, sumDz, sumDy * chop) * normGain;
+    float coverage = params.spectrumScale.x * pow(params.spectrumScale.y, float(cascade));
+    float limit = coverage * 0.035;
+    disp.xz = limit * tanh(disp.xz / limit);
+    imageStore(outDisplacement, ivec3(px, cascade), vec4(disp, 0.0));
+}

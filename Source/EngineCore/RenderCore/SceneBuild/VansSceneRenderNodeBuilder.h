@@ -52,6 +52,7 @@ namespace VansGraphics
 			const glm::vec3& scale,
 			bool supportShadow,
 			uint32_t shadowCasterMask,
+			bool rayTracingEnabled,
 			const Vans::VansSceneModelMaterialBindings& materials);
 	};
 }

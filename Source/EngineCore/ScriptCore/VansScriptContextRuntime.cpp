@@ -17,6 +17,8 @@
 
 #include "VansLuaUIBridge.h"
 #include "VansLuaGameplayActionBridge.h"
+#include "../PostProcessCore/Serialization/VansPostProcessProfileJsonCodec.h"
+#include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "VansLuaProjectRenderPassBridge.h"
 #include "VansLuaTerrainBridge.h"
 #include "VansLuaCrowdBridge.h"
@@ -1329,6 +1331,19 @@ int LuaComponentVehicleGetWheelContact(lua_State* L)
 	return 1;
 }
 
+int LuaComponentVehicleResetPose(lua_State* L)
+{
+	auto* vehicle = dynamic_cast<VansScriptVehicleComponent*>(CheckComponent(L, 1)->component);
+	const glm::vec3 position = ReadVec3(L, 2);
+	const glm::vec3 rotation = ReadVec3(L, 3);
+	const glm::quat q(glm::radians(rotation));
+	const float speed = static_cast<float>(luaL_optnumber(L, 4, 0.0));
+	lua_pushboolean(L, vehicle && vehicle->m_Vehicle && vehicle->m_Vehicle->ResetPose(
+		physx::PxTransform(physx::PxVec3(position.x, position.y, position.z),
+			physx::PxQuat(q.x, q.y, q.z, q.w)), speed));
+	return 1;
+}
+
 int LuaComponentVehicleSetGear(lua_State* L)
 {
 	auto* component = CheckComponent(L, 1)->component;
@@ -2498,6 +2513,50 @@ int LuaComponentGetResolvedViewPosition(lua_State* L)
 	return 2;
 }
 
+void PushWarehouseCameraView(lua_State* L, const Vans::VansCameraViewSnapshot& view,
+    std::uint64_t frame)
+{
+    lua_createtable(L, 0, 7);
+    PushVec3(L, view.pose.position); lua_setfield(L, -2, "position");
+    PushVec3(L, Vans::VansCameraForward(view.pose.rotationDegrees)); lua_setfield(L, -2, "forward");
+    PushVec3(L, Vans::VansCameraUp(view.pose.rotationDegrees)); lua_setfield(L, -2, "up");
+    lua_pushnumber(L, view.lens.fieldOfView); lua_setfield(L, -2, "fov");
+    lua_pushnumber(L, view.lens.nearClip); lua_setfield(L, -2, "nearClip");
+    lua_pushnumber(L, view.lens.farClip); lua_setfield(L, -2, "farClip");
+    lua_pushinteger(L, static_cast<lua_Integer>(frame)); lua_setfield(L, -2, "frame");
+}
+int LuaComponentNotifyCameraCut(lua_State* L)
+{
+    auto* camera = dynamic_cast<VansScriptCameraComponent*>(CheckComponent(L, 1)->component);
+    auto* scene = Scene();
+    const bool valid = camera && camera->m_Camera && scene && scene->GetCamera() == camera->m_Camera;
+    if (valid) camera->m_Camera->NotifyCameraCut();
+    lua_pushboolean(L, valid); return 1;
+}
+int LuaComponentGetCameraControlSnapshot(lua_State* L)
+{
+    auto* camera = dynamic_cast<VansScriptCameraComponent*>(CheckComponent(L, 1)->component);
+    auto* scene = Scene();
+    if (!camera || !camera->m_Camera || !scene || scene->GetCamera() != camera->m_Camera)
+    { lua_pushnil(L); return 1; }
+    const auto& arbiter = scene->CameraControlArbiter();
+    Vans::VansCameraViewSnapshot base, gameplay, resolved;
+    std::uint64_t frame = 0;
+    const bool completed = arbiter.GetCompletedViews(base, gameplay, resolved, frame);
+    lua_createtable(L, 0, 6);
+    lua_pushinteger(L, static_cast<lua_Integer>(arbiter.WorkingFrameSerial())); lua_setfield(L, -2, "workingFrame");
+    lua_pushboolean(L, completed); lua_setfield(L, -2, "completed");
+    if (completed)
+    {
+        lua_pushinteger(L, static_cast<lua_Integer>(frame)); lua_setfield(L, -2, "frame");
+        PushWarehouseCameraView(L, base, frame); lua_setfield(L, -2, "base");
+        PushWarehouseCameraView(L, gameplay, frame); lua_setfield(L, -2, "gameplay");
+        PushWarehouseCameraView(L, resolved, frame); lua_setfield(L, -2, "resolved");
+    }
+    return 1;
+}
+
+
 int LuaComponentWorldToViewport(lua_State* L)
 {
 	auto* component = CheckComponent(L, 1)->component;
@@ -3424,6 +3483,51 @@ Vans::VansEntityHandle ReadRuntimeEntityArgument(lua_State* L, int index)
 	}
 	return {};
 }
+
+int WarehousePostProcessFail(lua_State* L, const std::string& error)
+{
+    lua_pushnil(L); lua_pushlstring(L, error.data(), error.size()); return 2;
+}
+int LuaPostProcessBegin(lua_State* L)
+{
+    auto* scene = Scene(); const auto owner = ReadCurrentLuaScriptSourceGuid(L);
+    if (!scene || owner.empty()) return WarehousePostProcessFail(L, "Live scene script owner required");
+    std::uint64_t token = 0; std::string error;
+    VansGraphics::VansPostProcessProfile base;
+    if (!scene->BeginPostProcessOverride(owner, token, base, error)) return WarehousePostProcessFail(L, error);
+    lua_pushinteger(L, static_cast<lua_Integer>(token));
+    VansRuntime::VansPushLuaSerializedValue(L, VansGraphics::VansPostProcessProfileJsonCodec::Encode(base));
+    return 2;
+}
+int LuaPostProcessUpdate(lua_State* L)
+{
+    auto* scene = Scene(); const auto owner = ReadCurrentLuaScriptSourceGuid(L);
+    const auto raw = luaL_checkinteger(L, 1);
+    if (!scene || owner.empty() || raw <= 0) return WarehousePostProcessFail(L, "Live owner/token required");
+    Vans::VansSerializedValue value; std::string error;
+    if (!VansRuntime::VansReadLuaSerializedValue(L, 2, value, error)) return WarehousePostProcessFail(L, error);
+    // A whole effective snapshot is mandatory; never fill omitted fields with engine defaults.
+    for (const auto& field : VansGraphics::VansPostProcessFields())
+    {
+        const auto* group = Vans::FindObjectField(value, field.section);
+        if (!group || !Vans::FindObjectField(*group, field.key))
+            return WarehousePostProcessFail(L, "Post-process update requires a complete profile");
+    }
+    VansGraphics::VansPostProcessProfile decoded;
+    if (!VansGraphics::VansPostProcessProfileJsonCodec::Decode(value, "Lua post-process override", decoded, error) ||
+        !scene->UpdatePostProcessOverride(owner, static_cast<std::uint64_t>(raw), decoded, error))
+        return WarehousePostProcessFail(L, error);
+    lua_pushboolean(L, true); return 1;
+}
+int LuaPostProcessRelease(lua_State* L)
+{
+    auto* scene = Scene(); const auto owner = ReadCurrentLuaScriptSourceGuid(L);
+    const auto raw = luaL_checkinteger(L, 1); std::string error;
+    if (!scene || owner.empty() || raw <= 0) return WarehousePostProcessFail(L, "Live owner/token required");
+    if (!scene->ReleasePostProcessOverride(owner, static_cast<std::uint64_t>(raw), error)) return WarehousePostProcessFail(L, error);
+    lua_pushboolean(L, true); return 1;
+}
+
 
 int LuaAIRequestActivation(lua_State* L)
 {
@@ -5122,6 +5226,7 @@ void VansScriptContext::RegisterLuaBindings()
 		{ "set_motion_dynamics", LuaComponentSetMotionDynamics },
 		{ "set_facing_yaw", LuaComponentSetFacingYaw },
 		{ "set_inputs", LuaComponentVehicleSetInputs },
+		{ "reset_pose", LuaComponentVehicleResetPose },
 		{ "set_gear", LuaComponentVehicleSetGear },
 		{ "set_automatic_gear", LuaComponentVehicleSetAutomaticGear },
 		{ "get_wheel_contact", LuaComponentVehicleGetWheelContact },
@@ -5216,6 +5321,8 @@ void VansScriptContext::RegisterLuaBindings()
 		{ "get_resolved_forward", LuaComponentGetResolvedForward },
 		{ "get_resolved_view_forward", LuaComponentGetResolvedViewForward },
 		{ "get_resolved_view_position", LuaComponentGetResolvedViewPosition },
+		{ "notify_camera_cut", LuaComponentNotifyCameraCut },
+		{ "get_camera_control_snapshot", LuaComponentGetCameraControlSnapshot },
 		{ "world_to_viewport", LuaComponentWorldToViewport },
 		{ "load_asset", LuaComponentLoadParticle },
 		{ "set_asset_guid", LuaComponentSetAssetGuid },
@@ -5296,6 +5403,13 @@ void VansScriptContext::RegisterLuaBindings()
 	luaL_setfuncs(L, rootBindings, 0);
 	RegisterSubtable(L, "ai", aiBindings);
 	VansRuntime::VansLuaNavigationBridge::Register(L,{ReadRuntimeEntityArgument,ReadCurrentLuaScriptSourceGuid});
+    const luaL_Reg postProcessBindings[] = {
+        { "begin_override", LuaPostProcessBegin },
+        { "update_override", LuaPostProcessUpdate },
+        { "release_override", LuaPostProcessRelease },
+        { nullptr, nullptr }
+    };
+    RegisterSubtable(L, "postprocess", postProcessBindings);
 	RegisterSubtable(L, "timeline", timelineBindings);
 	RegisterLuaAudioBindings();
 	RegisterSubtable(L, "physics_query", physicsQueryBindings);

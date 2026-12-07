@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../../Common/CameraData.glsl"
 #include "../../Common/Common.glsl"
-#include "../../Grass/GrassScreenAO.glsl"
+#include "../GrassOcclusion.glsl"
 #include "../GTAOCommon.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -145,9 +145,10 @@ void main()
     ivec2 aoSize = imageSize(rawOutput);
     ivec2 stride = (inputSize + aoSize - 1) / aoSize;
     ivec2 pixel = min(aoPixel * stride, inputSize - 1);
-    vec4 position = texelFetch(positionInput, pixel, 0);
+    // 普通积分与边缘只需要已生成的 R32 深度；草分支再读取实际世界位置。
+    float depth = texelFetch(depthInput, pixel, 0).r;
     vec3 normal = texelFetch(normalInput, pixel, 0).xyz;
-    if (position.w <= 0.0 || dot(normal, normal) < 0.25)
+    if (depth <= 0.0 || dot(normal, normal) < 0.25)
     {
         imageStore(rawOutput, aoPixel, vec4(1.0));
         imageStore(edgeOutput, aoPixel, vec4(0.0));
@@ -157,11 +158,12 @@ void main()
     vec2 visibility;
     if (int(round(texelFetch(materialInput, pixel, 0).z)) == MATERIAL_ID_GRASS)
     {
-        visibility = vec2(GrassHemisphereAO(positionInput, materialInput, position.xyz, normal),
-                          GrassHemisphereAO(positionInput, materialInput, position.xyz, -normal));
+        vec3 worldPosition = texelFetch(positionInput, pixel, 0).xyz;
+        visibility = vec2(GTAOGrassHemisphereAO(positionInput, materialInput, depthInput, worldPosition, normal),
+                          GTAOGrassHemisphereAO(positionInput, materialInput, depthInput, worldPosition, -normal));
     }
     else
-        visibility = vec2(IntegrateGTAO(pixel, position.w, normal));
+        visibility = vec2(IntegrateGTAO(pixel, depth, normal));
     imageStore(rawOutput, aoPixel, vec4(visibility, 1.0, 1.0));
-    imageStore(edgeOutput, aoPixel, vec4(float(GTAOPackEdges(CalculateEdges(pixel, position.w, stride)))));
+    imageStore(edgeOutput, aoPixel, vec4(float(GTAOPackEdges(CalculateEdges(pixel, depth, stride)))));
 }

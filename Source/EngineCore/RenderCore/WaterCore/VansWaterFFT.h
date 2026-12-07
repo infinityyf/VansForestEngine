@@ -5,13 +5,11 @@
 #include "../VulkanCore/VansVKImage.h"
 #include "../VulkanCore/VansVKBuffer.h"
 #include "../VansRenderRuntimeConfig.h"
-#include <string>
 #include <cstdint>
 #include <array>
 
 namespace VansGraphics
 {
-    class VansVKDevice;
     class VansVKCommandBuffer;
     class VansComputeShader;
 
@@ -65,7 +63,7 @@ namespace VansGraphics
         VansWaterFFT() = default;
         ~VansWaterFFT() = default;
 
-        bool Initialize(VansVKDevice* device, const std::string& shaderRoot,
+        bool Initialize(VkDevice logicDevice,
                         VansVKImage* displacementImage,
                         VansVKImage* derivativeImage,
                         OutputMode outputMode = OutputMode::Displacement);
@@ -74,7 +72,7 @@ namespace VansGraphics
         void SetParams(const Params& params);
         const Params& GetParams() const { return m_Params; }
 
-        void UpdateFFT(VansVKCommandBuffer& cmd, float time);
+        void UpdateFFT(VansVKCommandBuffer& cmd, uint32_t frameSlot, float time);
 
         bool IsReady() const { return m_Initialized && m_DescriptorsReady; }
         bool NeedsReinit() const { return m_NeedsReinit; }
@@ -85,13 +83,11 @@ namespace VansGraphics
 
     private:
         bool CreateDescriptors();
-        void UpdateParamsBuffer(float time);
         void BarrierImage(VansVKCommandBuffer& cmd, VansVKImage& image,
                           VkAccessFlags srcAccess, VkAccessFlags dstAccess,
                           VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage,
                           uint32_t baseLayer, uint32_t layerCount);
 
-        VansVKDevice* m_Device = nullptr;
         VansVKImage*  m_DisplacementImage = nullptr;
         VansVKImage*  m_DerivativeImage = nullptr;
         OutputMode m_OutputMode = OutputMode::Displacement;
@@ -112,6 +108,7 @@ namespace VansGraphics
             VkDescriptorSet evolveSet = VK_NULL_HANDLE;
             std::array<VkDescriptorSet, 2> extractSets{};
         };
+        void UpdateParamsBuffer(FrameParamsResources& frame, float time);
         std::array<FrameParamsResources,
             VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameParams;
 

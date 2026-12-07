@@ -198,7 +198,7 @@ void VansClothGpuDeformer::RecordBatch(VansVKCommandBuffer& command,const std::v
     {
         generate=generate||job.generate;
         frames=frames||(job.generate&&job.deformer->m_SurfaceSkinning);
-        history=history||!job.resetHistory||!job.generate;
+        history=history||(job.copyHistory && (!job.resetHistory || !job.generate));
     }
     const auto barrier=[&](VkPipelineStageFlags source,VkPipelineStageFlags destination,
         VkAccessFlags written,VkAccessFlags access)
@@ -222,7 +222,7 @@ void VansClothGpuDeformer::RecordBatch(VansVKCommandBuffer& command,const std::v
                 command.CopyBuffer(owner.m_StaticUpload.GetNativeBuffer(),owner.m_Static.GetNativeBuffer(),0,0,owner.m_Static.GetBufferSize());
                 owner.m_TopologyCopyRecorded=true;owner.m_TopologyUploadSlot=job.slot;
             }
-            if(!job.resetHistory||!job.generate)
+            if(job.copyHistory && (!job.resetHistory || !job.generate))
                 command.CopyBuffer(owner.m_World[job.resetHistory?target.world:owner.m_AcceptedWorld].GetNativeBuffer(),
                     owner.m_History[job.slot],0,0,owner.m_World[target.world].GetBufferSize());
         }
@@ -272,7 +272,7 @@ void VansClothGpuDeformer::RecordBatch(VansVKCommandBuffer& command,const std::v
         VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT|VK_ACCESS_SHADER_READ_BIT);
 }
 
-void VansClothGpuDeformer::AppendFrameResources(VansFrameSubmitNode& node,std::uint32_t slot,bool generate,bool resetHistory) const
+void VansClothGpuDeformer::AppendFrameResources(VansFrameSubmitNode& node,std::uint32_t slot,bool generate,bool copyHistory,bool resetHistory) const
 {
     const auto append=[&](const char* name,const VansVKBuffer& buffer,VkPipelineStageFlags stages,VkAccessFlags access,bool write)
     {
@@ -290,7 +290,7 @@ void VansClothGpuDeformer::AppendFrameResources(VansFrameSubmitNode& node,std::u
         append("ClothLocalPositions",target.localPositions,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,true);
         append("ClothCurrentWorld",m_World[target.world],VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT,true);
     }
-    if(!resetHistory || !generate)
+    if(copyHistory && (!resetHistory || !generate))
         append("ClothHistorySource",m_World[resetHistory?target.world:m_AcceptedWorld],VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT,false);
 }
 

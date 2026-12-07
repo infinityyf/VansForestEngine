@@ -168,6 +168,10 @@ namespace
         add(GICostStage::WorldUpload, 2, 1100, 1100); // 实测零与未采集不同。
         add(GICostStage::ProbePrepare, 1, 0, 200);
         add(GICostStage::WorldPublish, 1, 50, 100);
+        // Detailed children cannot inflate the existing queue interval union.
+        add(GICostStage::ReceiverPrepare, 2, 200, 500);
+        add(GICostStage::ReceiverCandidates, 2, 250, 450);
+        add(GICostStage::DemandCollect, 2, 100, 200);
         auto result = BuildGIFrameCostSnapshot(frame, true);
         const auto close = [](double a, double b) { return std::abs(a-b) < 1e-10; };
         Check(result.hasFrame && result.capturing && result.cpuValid && result.gpuValid && result.frameIndex == 37,
@@ -178,6 +182,10 @@ namespace
             result.stages[size_t(GICostStage::ProbeRadiance)].samples == 2 &&
             result.stages[size_t(GICostStage::WorldUpload)].samples == 1 &&
             result.stages[size_t(GICostStage::ScreenTrace)].samples == 0, "GI stage union or absent sample semantics differ");
+        Check(close(result.stages[size_t(GICostStage::ReceiverCandidates)].milliseconds, .2) &&
+            result.stages[size_t(GICostStage::ReceiverCandidates)].samples == 1 &&
+            close(result.stages[size_t(GICostStage::DemandCollect)].milliseconds, .1),
+            "Detailed GI children were absent or double-counted");
         frame.gpuStatus = Vans::VansProfileGpuStatus::Pending; result = BuildGIFrameCostSnapshot(frame, true);
         Check(!result.gpuValid && result.cpuValid && result.gpuScopedMilliseconds == 0 &&
             result.stages[size_t(GICostStage::ProbeUpdate)].samples == 0, "Unretired GPU frame published cost");
@@ -264,9 +272,9 @@ namespace
             "Rejected submission consumed input or advanced phase");
         history.ResolveRecordedFrame(true);
         history.SetProbeLightingInput(false);
-        const std::array<float,8> expectedPhases{6,7,4,5,6,7,4,5};
-        for(float expected:expectedPhases)
+        for(uint32_t accepted=0;accepted<2u*SSGI_CLIPMAP_SAMPLING_PERIOD;++accepted)
         {
+            const float expected=float(4u+(2u+accepted)%SSGI_CLIPMAP_SAMPLING_PERIOD);
             history.Invalidate();
             const auto input=history.PrepareFrame(17,13,{},1u);
             Check(input.frame.frameParams==glm::vec4(0) && input.frame.lightingMaximum.w==expected &&

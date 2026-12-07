@@ -131,8 +131,10 @@ void VansGraphics::VansCamera::DetachTransformPreservingPose()
     m_TransformID = UINT32_MAX;
 }
 
-// 从绑定的 Transform 同步 position 和 rotation(pitch/yaw) 到相机成员。
-// roll(z) 不影响相机（GetViewMatrix 固定使用世界上方 (0,1,0)）。
+// The base camera Transform retains its established pitch/yaw convention. Raw
+// object-quaternion Euler Z is ambiguous (for example a 180-degree Y rotation).
+// Cinematic roll is applied by ApplyView and retained here until the arbiter
+// restores its base view at the start of the next frame.
 void VansGraphics::VansCamera::SyncFromTransform()
 {
     if (m_TransformID == UINT32_MAX)
@@ -143,9 +145,8 @@ void VansGraphics::VansCamera::SyncFromTransform()
 
     // position 完全同步
     m_Position   = t.m_Position;
-    // 只同步 pitch(x) 和 yaw(y)；roll(z) 不同步
-    m_Rotation.x = t.m_Rotation.x; // pitch
-    m_Rotation.y = t.m_Rotation.y; // yaw
+    m_Rotation.x = t.m_Rotation.x;
+    m_Rotation.y = t.m_Rotation.y;
 }
 void VansGraphics::VansCamera::HandleMouseMovement(float deltaX, float deltaY)
 {
@@ -261,13 +262,8 @@ glm::vec4 VansGraphics::VansCamera::GetUp()
 
 glm::mat4 VansGraphics::VansCamera::GetViewMatrix()
 {
-    glm::vec3 front;
-    front.x = cos(glm::radians(m_Rotation.y)) * cos(glm::radians(m_Rotation.x));
-    front.y = sin(glm::radians(m_Rotation.x));
-    front.z = sin(glm::radians(m_Rotation.y)) * cos(glm::radians(m_Rotation.x));
-    front = glm::normalize(front);
-
-    return glm::lookAt(m_Position, m_Position + front, glm::vec3(0.0f, 1.0f, 0.0f));
+    return glm::lookAt(m_Position, m_Position + Vans::VansCameraForward(m_Rotation),
+        Vans::VansCameraUp(m_Rotation));
 }
 
 glm::mat4 VansGraphics::VansCamera::GetProjectiveMatrix()

@@ -23,6 +23,7 @@ void VansCameraControlArbiter::BeginFrame(VansCamera& camera)
 	for (Vans::VansCameraContributionOwner owner : m_TransientOwners)
 		m_Runtime.ReleaseOwner(owner);
 	m_TransientOwners.clear();
+	++m_WorkingFrameSerial;
 	m_FrameStage = FrameStage::AwaitingBaseCapture;
 }
 
@@ -88,12 +89,28 @@ bool VansCameraControlArbiter::GetLastResolvedView(
 	return true;
 }
 
+bool VansCameraControlArbiter::GetCompletedViews(
+    Vans::VansCameraViewSnapshot& base, Vans::VansCameraViewSnapshot& gameplay,
+    Vans::VansCameraViewSnapshot& resolved, std::uint64_t& frame) const
+{
+    if (!m_HasLastResolvedView) return false;
+    base = m_CompletedBaseView; gameplay = m_CompletedGameplayView;
+    resolved = m_LastResolvedView; frame = m_CompletedFrameSerial;
+    return true;
+}
+
 void VansCameraControlArbiter::Resolve(VansCamera& camera)
 {
 	assert(m_FrameStage == FrameStage::BaseCaptured);
 	m_UserLookSuppressed = m_Runtime.IsUserLookSuppressed();
 	const bool hadContributions = m_Runtime.ContributionCount() != 0;
+    // Read the same current runtime/lens layers without Timeline before consume.
+    // No runtime clone, base-author Transform guess, or second camera algorithm.
+    m_CompletedBaseView = m_BaseView;
+    m_CompletedGameplayView = hadContributions ? m_Runtime.ResolveView(
+        Vans::VansCameraRuntime::MainView(), TimelineDomain()).snapshot : m_BaseView;
     const auto resolved = m_Runtime.ResolveAndConsumeView(Vans::VansCameraRuntime::MainView());
+    m_CompletedFrameSerial = m_WorkingFrameSerial;
     if (resolved.exclusiveShotOwner != m_LastExclusiveShotOwner)
         camera.NotifyCameraCut();
     m_LastExclusiveShotOwner = resolved.exclusiveShotOwner;

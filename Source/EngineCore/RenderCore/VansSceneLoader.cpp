@@ -92,7 +92,7 @@ namespace
 		{
 			VANS_ASSERT_RENDER_THREAD();
 			auto* device = dynamic_cast<VansVKDevice*>(&backend);
-			if (device != &m_ExpectedDevice || !backend.WaitForIdle())
+			if (device != &m_ExpectedDevice)
 				return false;
 			if (m_Operation == SceneGpuMaintenanceOperation::RebuildRenderer)
 				device->PrepareRenderingData();
@@ -525,8 +525,6 @@ VansGraphics::VansSceneLoadResult VansGraphics::VansScene::LoadSceneForRendering
 	device->GetRayTracingContext().SetFixedWorldLayoutReuse(reuseFixedWorldLayout);
 	device->RequestUpscalerHistoryReset(VansUpscalerResetReason::SceneChange);
 
-    // UnloadScene 同时释放共享渲染输入；Empty 重试也必须按实际资源恢复。
-    bool rebuildRenderingDataAfterUnload = m_MaterialManager.m_BRDFIntegralLUT == nullptr;
     if (m_SceneState == VansSceneState::Ready)
     {
         SceneLoadPhaseProfile unloadProfile{"scene.unload"};
@@ -543,20 +541,23 @@ VansGraphics::VansSceneLoadResult VansGraphics::VansScene::LoadSceneForRendering
 		}
         UnloadScene(device);
         VANS_LOG("[VansScene] Previous scene unloaded");
-        rebuildRenderingDataAfterUnload = true;
     }
 
     if (shaderReplacements && !shaderReplacements->empty())
-    {
         VansShaderManager::Get().CommitProjectShaderReplacementsAtIdle(*shaderReplacements);
-        SyncShaderAssetsFromShaderManager();
+
+    std::string worldShadowError;
+    if(!PrepareWorldShadowShaders(worldShadowError))
+    {
+        m_SceneState=VansSceneState::Empty;
+        return failure(VansSceneLoadFailure::RenderPreparationFailed,std::move(worldShadowError));
     }
 
 	m_SceneState = VansSceneState::Loading;
 	m_LoadMode = mode;
 	VANS_LOG("[VansScene] Loading scene: " << sceneSourcePath.string());
 
-    if (rebuildRenderingDataAfterUnload)
+    if (!device->SceneRenderResourcesPrepared())
     {
         SceneLoadPhaseProfile rendererProfile{"scene.rendererRebuild"};
         VANS_LOG("[VansScene] Rebuilding renderer data after scene unload");

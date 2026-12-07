@@ -137,7 +137,7 @@ Vans::VansSceneEntityBatchResult VansGraphics::VansSceneAssembly::CreateEntityBa
                 const auto slot = m_Scene.AllocateTransformSlot();
                 if (slot == TransformSlotAllocator::INVALID_SLOT)
                     throw std::runtime_error("Runtime entity transform capacity exhausted");
-                node->m_TransfromIndex = static_cast<int>(slot);
+                node->SetTransformSlot(static_cast<int>(slot));
                 node->BeforeDrawCall();
                 if (!m_Scene.SetInstanceTransformData(node->GetPreparedModelData(), slot))
                     throw std::runtime_error("Runtime entity transform initialization failed");

@@ -66,7 +66,7 @@ bool TestDescriptorLayoutSharingContract()
     creates = destroys = 0;
     try
     {
-		Check(MAX_BINDLESS_TEXTURES == 4096,
+		Check(MAX_BINDLESS_TEXTURES == 65536,
 			"Global bindless capacity no longer covers large material scenes");
 		Check(IsBindlessTextureCountSupported(MAX_BINDLESS_TEXTURES)
 			&& !IsBindlessTextureCountSupported(
@@ -164,7 +164,8 @@ bool TestDescriptorLayoutSharingContract()
                 binding == 22 || binding == 33 || binding == 34 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
                 binding == 18 || binding == 19 || binding == 38 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER :
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            const uint32_t count = binding == 9 ? 2u : binding >= 20 && binding <= 22 ? 16u : 1u;
+            const uint32_t count = binding == 33 ? GI_PROBE_LAYOUT_BUFFER_COUNT :
+                binding == 9 ? 2u : binding >= 20 && binding <= 22 ? 16u : 1u;
             Check(value.binding == binding && value.descriptorType == type && value.descriptorCount == count &&
                 value.stageFlags == VK_SHADER_STAGE_FRAGMENT_BIT && !value.pImmutableSamplers,
                 "Deferred binding/type/count/stage/sampler differs from the supported Shader ABI");

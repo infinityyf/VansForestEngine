@@ -38,6 +38,21 @@ float ScreenConfidence(vec2 uv)
 shared vec4 rayRadiance[64 * SSR_GLOSSY_RAYS];
 shared float rayDistances[64 * SSR_GLOSSY_RAYS];
 
+struct SSRPixelSource
+{
+    vec3 normal;
+    vec3 position;
+    vec3 view;
+    vec3 origin;
+    mat3 basis;
+    vec3 tangentView;
+    SSRRaySequence sequence;
+    SSRGlossyLobe lobe;
+    uint rayCount;
+};
+shared SSRPixelSource pixelSources[64];
+
+
 bool SampleRay(vec3 origin, vec3 normal, vec3 position, vec3 direction, ivec2 size,
     out vec4 radiance, out float distance)
 {
@@ -84,29 +99,55 @@ void main()
     uint tile = tileList[index * 3u];
     ivec2 tracePixel = ivec2(tile % gridWidth, tile / gridWidth) * 8 + ivec2(gl_LocalInvocationID.yz);
 
+    // A contiguous group of 64 lanes prepares the 64 pixels once, before all
+    // 256 lanes trace their rays. Geometry, sequence and GGX lobe stay in SSR.
+    uint prepareLane = gl_LocalInvocationIndex;
+    if (prepareLane < 64u)
+    {
+        uint prepareMask = tileList[index * 3u + 1u + (prepareLane >> 5u)];
+        if ((prepareMask & (1u << (prepareLane & 31u))) != 0u)
+        {
+            ivec2 prepareTracePixel = ivec2(tile % gridWidth, tile / gridWidth) * 8 +
+                ivec2(prepareLane & 7u, prepareLane >> 3u);
+            ivec2 pixel = VansSSRSourcePixel(prepareTracePixel, ivec2(ScreenParams.xy), uint(FrameIndex));
+            float roughness = texelFetch(inputRoughness, pixel, 0).a;
+            bool mirror = roughness < SSR_MIRROR_ROUGHNESS;
+            SSRPixelSource source;
+            source.rayCount = mirror ? 1u : SSR_GLOSSY_RAYS;
+            source.normal = normalize(texelFetch(inputNormal, pixel, 0).xyz);
+            source.position = texelFetch(inputPosition, pixel, 0).xyz;
+            source.view = normalize(cameraPosition.xyz - source.position);
+            source.origin = source.position + source.normal * SSR_START_BIAS;
+            source.basis = mat3(0.0);
+            source.tangentView = vec3(0.0);
+            source.sequence = SSRRaySequence(0.0, 0u);
+            source.lobe = SSRGlossyLobe(vec3(0.0), 0.0, 0.0);
+            if (!mirror)
+            {
+                source.basis = GetTangentBasis(source.normal);
+                source.tangentView = transpose(source.basis) * source.view;
+                source.sequence = SSRPrepareRaySequence(pixel);
+                source.lobe = SSRPrepareGlossyLobe(source.tangentView, roughness);
+            }
+            pixelSources[prepareLane] = source;
+        }
+    }
+    barrier();
+
     vec4 radiance = vec4(0.0);
     float distance = FarPlane;
     uint rayCount = 1u;
     if (activePixel)
     {
-        ivec2 size = ivec2(ScreenParams.xy);
-        ivec2 pixel = VansSSRSourcePixel(tracePixel, size, uint(FrameIndex));
-        float roughness = texelFetch(inputRoughness, pixel, 0).a;
-        bool mirror = roughness < SSR_MIRROR_ROUGHNESS;
-        rayCount = mirror ? 1u : SSR_GLOSSY_RAYS;
+        SSRPixelSource source = pixelSources[pixelLane];
+        rayCount = source.rayCount;
         if (ray < rayCount)
         {
-            vec3 normal = normalize(texelFetch(inputNormal, pixel, 0).xyz);
-            vec3 position = texelFetch(inputPosition, pixel, 0).xyz;
-            vec3 view = normalize(cameraPosition.xyz - position);
-            mat3 basis = GetTangentBasis(normal);
-            vec3 tangentView = transpose(basis) * view;
-            vec3 origin = position + normal * SSR_START_BIAS;
-            vec3 direction = mirror ? reflect(-view, normal) :
-                SSRGlossyDirection(basis, tangentView, roughness, SSRHammersley(pixel, ray));
+            vec3 direction = rayCount == 1u ? reflect(-source.view, source.normal) :
+                SSRGlossyDirection(source.basis, source.tangentView, source.lobe, SSRHammersley(source.sequence, ray));
             vec4 hitRadiance;
             float hitDistance;
-            if (SampleRay(origin, normal, position, direction, size, hitRadiance, hitDistance))
+            if (SampleRay(source.origin, source.normal, source.position, direction, ivec2(ScreenParams.xy), hitRadiance, hitDistance))
             {
                 radiance = hitRadiance;
                 distance = hitDistance;

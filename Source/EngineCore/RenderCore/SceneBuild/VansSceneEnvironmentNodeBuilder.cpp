@@ -348,8 +348,8 @@ bool VansSceneEnvironmentNodeBuilder::BuildWaterNode(
         {
             VkDevice& nativeDevice = device.GetLogicDevice();
             VansWaterRenderNode* waterNode = new VansWaterRenderNode(nativeDevice, WATER_NODE);
-            waterNode->m_Mesh     = planeMesh;
-            waterNode->m_Material = mat;
+            waterNode->SetMesh(planeMesh);
+            waterNode->SetMaterial(mat);
 
             // 有地形时覆盖范围只来自同次 SceneBuild 的有效 Terrain；无地形水场保留既有兼容平面默认。
             const float terrainHalfSize = effectiveTerrain

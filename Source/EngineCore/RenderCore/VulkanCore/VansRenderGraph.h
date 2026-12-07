@@ -800,6 +800,13 @@ namespace VansGraphics
 		std::vector<std::function<void()>> m_Deletes;
 	};
 
+    enum class VansFSRCompositionWrite
+    {
+        None,
+        Compute,
+        Transfer
+    };
+
 	struct VansFrameContext
 	{
 		uint64_t frameNumber = 0;
@@ -839,7 +846,7 @@ namespace VansGraphics
 		bool punctualShadowDebugPreviewWritten = false;
 		bool hairDebugPreviewWritten = false;
 		bool fsrReactiveMaskWritten = false;
-		bool fsrTransparencyMaskWritten = false;
+		VansFSRCompositionWrite fsrCompositionWrite = VansFSRCompositionWrite::None;
 		bool asyncHZBRecorded = false;
 		bool giTraceRecorded = false;
 		bool giProbeUpdateRecorded = false;

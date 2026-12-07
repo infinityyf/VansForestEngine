@@ -836,8 +836,9 @@ namespace
             {
                 const auto key = "settings.crowd.representations." + representation.id;
                 dependencies.push_back({representation.model.ToString(), VansAssetType::Model, key + ".model"});
-                dependencies.push_back({representation.idleClip.ToString(), VansAssetType::AnimationClip, key + ".idleClip"});
-                dependencies.push_back({representation.walkClip.ToString(), VansAssetType::AnimationClip, key + ".walkClip"});
+                for (const auto& animation : representation.animations)
+                    dependencies.push_back({animation.clip.ToString(), VansAssetType::AnimationClip,
+                        key + ".animations." + animation.id + ".clip"});
                 for (const auto& set : representation.materialSets)
                     for (const auto& material : set)
                         dependencies.push_back({material.ToString(), VansAssetType::Material, key + ".materialSets"});

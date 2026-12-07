@@ -6,7 +6,6 @@
 #include "../../Util/VansLog.h"
 #include "../BRDFData/VansLight.h"
 #include "../VansGraphicsDevice.h"
-#include "../VansMaterial.h"
 #include "../VulkanCore/VansTexture.h"
 #include "../VulkanCore/VansVKDevice.h"
 
@@ -143,10 +142,8 @@ void ApplyCookieConfig(
 	target.useAlpha = source.useAlpha;
 }
 
-void WriteWhiteRectLightEmissiveFallback(VansMaterialManager& materialManager, int layer)
+void WriteWhiteRectLightEmissiveFallback(VansTexture* emissiveArray, int layer)
 {
-	VansTexture* emissiveArray = materialManager.GetRuntimeRenderTexture(
-		VansMaterialManager::RT_RECT_LIGHT_EMISSIVE);
 	if (emissiveArray == nullptr)
 		return;
 
@@ -163,7 +160,7 @@ void WriteWhiteRectLightEmissiveFallback(VansMaterialManager& materialManager, i
 }
 
 bool UploadRectLightEmissive(
-	VansMaterialManager& materialManager,
+	VansTexture* emissiveArray,
 	VansLightManager& lightManager,
 	const std::string& objectName,
 	const VansTexture& sourceTexture,
@@ -177,11 +174,9 @@ bool UploadRectLightEmissive(
 		return false;
 	}
 
-	VansTexture* emissiveArray = materialManager.GetRuntimeRenderTexture(
-		VansMaterialManager::RT_RECT_LIGHT_EMISSIVE);
 	if (emissiveArray == nullptr)
 	{
-		VANS_LOG_WARN("[LoadSceneObjects] RT_RECT_LIGHT_EMISSIVE 未就绪，跳过发光贴图加载");
+		VANS_LOG_WARN("[LoadSceneObjects] 面光源发光纹理数组未就绪，跳过发光贴图加载");
 		return false;
 	}
 
@@ -273,7 +268,6 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 {
 	VansSceneLightBuildResult result;
 	VansLightManager& lightManager = *scene.GetLightManager();
-	VansMaterialManager& materialManager = *scene.GetMaterialManager();
 
 	if (config.directionalLight.has_value())
 	{
@@ -394,7 +388,7 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 		if (dependencies.rectEmissiveTexture != nullptr)
 		{
 			if (!UploadRectLightEmissive(
-				materialManager,
+				scene.GetRectLightRenderResources().EmissiveArray(),
 				lightManager,
 				object.m_ObjectName,
 				*dependencies.rectEmissiveTexture,
@@ -436,8 +430,7 @@ void VansSceneLightComponentBuilder::BindVideo(
 	if (textureSlot < 0)
 		return;
 
-	VansMaterialManager& materialManager = *scene.GetMaterialManager();
-	WriteWhiteRectLightEmissiveFallback(materialManager, textureSlot);
+	WriteWhiteRectLightEmissiveFallback(scene.GetRectLightRenderResources().EmissiveArray(), textureSlot);
 
 	VANS_LOG("[LoadSceneObjects] 面光源 '" << object.m_ObjectName
 		<< "' 自动绑定 VideoComponent '" << videoComp->GetAssetGuid()

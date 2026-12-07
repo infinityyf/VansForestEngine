@@ -143,3 +143,5 @@ selector,classification,reason
 --weapon-ray,focused-manual,Focused synthetic chain and aim solver alignment contract; no authored weapon project is required
 --hair-physics-movement,gpu-required,Real Play-mode Survival CCT locomotion with fixed PhysX steps and variable presentation times
 --hair-physics-aerodynamics,gpu-required,Actual Survival static-head GPU pose and image readback with calm laminar turbulent and strong wind; requires explicit project scene and fresh artifact paths
+--spline-ik-scene-gpu,gpu-required,Requires Vulkan validation an explicit Blender-generated SplineIKTestProject and an output directory; renders actual preview skinning growth sway and twist frames
+--game-fiber-scene-gpu,gpu-required,Requires explicit Blender-generated U01 fiber effect scene and Vulkan validation; executes project Lua phases and captures actual skinning cut parts wrap and collapse

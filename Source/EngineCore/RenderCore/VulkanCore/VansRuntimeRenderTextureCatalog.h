@@ -58,6 +58,7 @@ public:
     using BrowserSnapshot = std::shared_ptr<const BrowserEntries>;
     void Publish(std::vector<Source> sources, std::uint64_t sceneEpoch, bool publishBrowserMetadata);
     BrowserSnapshot CaptureSnapshot() const;
+    void AnnotateAllocationDiagnostics() const;
     VansVKImage* Resolve(const std::string& key, std::uint64_t generation, std::uint32_t frameSlot, std::uint32_t gbufferSlot, bool previousFrame = false);
     VansResolvedRenderTexture ResolveSampled(const std::string& key, std::uint32_t frameSlot, std::uint32_t gbufferSlot);
     void Clear();

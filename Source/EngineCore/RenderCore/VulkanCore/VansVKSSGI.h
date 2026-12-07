@@ -5,7 +5,9 @@
 #include "../GICore/VansSSGIParameters.h"
 #include "../GICore/VansGIFrameWork.h"
 #include "../VansRenderRuntimeConfig.h"
+#include "../../../../EngineAssets/Shaders/SSGI/SSGIClipmapLayout.h"
 #include <array>
+#include <cstddef>
 #include <vector>
 #include <memory>
 
@@ -14,55 +16,63 @@ namespace VansGraphics
     class VansComputeShader;
     class VansGIMemoryPublication;
     class VansVKDevice;
-    class VansRuntimeRenderTextureManager;
+    class VansTexture;
+    class VansVKImage;
 
-    // SSGI 的分辨率相关资源和历史；纹理分配仍归既有运行时注册表所有。
+    // SSGI owns its resolution-dependent images, buffers, and history.
     struct VansVKSSGI
     {
-        static constexpr const char* TextureResult = "Runtime.SSGI.Result";
-        static constexpr const char* TextureSplitReferenceRaw = "Runtime.SSGI.SplitReferenceRaw";
-        static constexpr const char* TextureProbeCacheRadiance = "Runtime.SSGI.ProbeCacheRadiance";
-        static constexpr const char* TextureDirectionalRadianceB = "Runtime.SSGI.DirectionalRadianceB";
-        static constexpr const char* TextureDirectionalIdentityA = "Runtime.SSGI.DirectionalIdentityA";
-        static constexpr const char* TextureDirectionalIdentityB = "Runtime.SSGI.DirectionalIdentityB";
-        static constexpr const char* TexturePartitionRadiance = "Runtime.SSGI.PartitionRadiance";
-        static constexpr const char* TexturePartitionLeaves = "Runtime.SSGI.PartitionLeaves";
-        static constexpr const char* TextureProbeCacheSurface = "Runtime.SSGI.ProbeCacheSurface";
-        static constexpr const char* TextureFilterResult = "Runtime.SSGI.FilterResult";
-        static constexpr const char* TextureTemporalA = "Runtime.SSGI.TemporalA";
-        static constexpr const char* TextureTemporalB = "Runtime.SSGI.TemporalB";
-        static constexpr const char* TextureMomentsA = "Runtime.SSGI.MomentsA";
-        static constexpr const char* TextureMomentsB = "Runtime.SSGI.MomentsB";
-        static constexpr const char* TextureSurfaceHistoryA = "Runtime.SSGI.SurfaceHistoryA";
-        static constexpr const char* TextureSurfaceHistoryB = "Runtime.SSGI.SurfaceHistoryB";
-        static constexpr const char* TextureAtrousA = "Runtime.SSGI.AtrousA";
+        enum class Image : std::size_t
+        {
+            Result, SplitReferenceRaw, ProbeCacheRadiance, DirectionalRadianceB, DirectionalIdentityA, DirectionalIdentityB,
+            PartitionRadiance, PartitionLeaves, ProbeCacheSurface, FilterResult, TemporalA,
+            TemporalB, SurfaceHistoryA, SurfaceHistoryB, AtrousA,
+            ClipmapDirectionA, ClipmapDirectionB, ClipmapFilteredDirections, ClipmapBaseline, Count
+        };
+
+        VansVKSSGI();
+        ~VansVKSSGI();
+        VansVKImage* GetImage(Image image) const;
+        VansVKImage* RecordedLightingImage() const;
+        VansVKImage* PublishedLightingImage() const;
+        static const char* ImageName(Image image);
+
+        struct ProgramSelection
+        {
+            VansComputeShader* shader=nullptr;
+            VansComputeShader* referenceReconstructShader=nullptr;
+            bool irradianceWorldFallback=false;
+        };
+        ProgramSelection PrepareProgramSelection(const VansGISettings& settings) const;
+        void CommitProgramSelection(const ProgramSelection& selection) noexcept;
 
         void Initialize(VansVKDevice& device, VansVKCommandBuffer& command,
-            VansRuntimeRenderTextureManager& textures, const VansGISettings& gi, uint32_t width, uint32_t height,
-            bool publishMemory=true);
-        void CommitReplacement(VkDevice device,VansVKSSGI& candidate,
-            VansRuntimeRenderTextureManager& candidateTextures,VansRuntimeRenderTextureManager& textures);
-        void Destroy(VkDevice device, VansRuntimeRenderTextureManager& textures);
-        void RefreshMemory(const VansRuntimeRenderTextureManager& textures) const;
+            const VansGISettings& gi, uint32_t width, uint32_t height, bool publishMemory = true);
+        void CommitReplacement(VansVKDevice& device, VansVKSSGI& candidate);
+        void Destroy(VkDevice device);
         static glm::uvec2 SplitReconstructGroups(uint32_t width,uint32_t height);
         static VkDeviceSize SplitReconstructMaskBytes(uint32_t width,uint32_t height);
-        void BeginDirectionalStats(uint32_t slot, uint64_t serial);
-        void ReadDirectionalStats(uint32_t slot, uint64_t serial, VansSSGIFrameWork& work);
+        void BeginSamplingStats(uint32_t slot, uint64_t serial);
+        void ReadSamplingStats(uint32_t slot, uint64_t serial, VansSSGIFrameWork& work);
         void RecordLightingHistory(VansVKCommandBuffer& command, uint32_t slot,
             const VansSSGIHistoryFrameInput& input, const VansVKBuffer& probeLighting);
-        // These slots hold either full directional radiance or partition guide luminance.
-        const char* ProbeHistoryTexture(uint32_t index) const
-        { return directional && index ? TextureDirectionalRadianceB : TextureProbeCacheRadiance; }
-        static const char* IdentityTexture(uint32_t index)
-        { return index ? TextureDirectionalIdentityB : TextureDirectionalIdentityA; }
-        static const char* SurfaceHistoryTexture(uint32_t index)
-        { return index ? TextureSurfaceHistoryB : TextureSurfaceHistoryA; }
+        // FixedWorld stores directional history here; Clipmap stores its DDGI baseline.
+        // Clipmap angular observations are owned by ClipmapDirectionImage.
+        Image ProbeHistoryImage(uint32_t index) const
+        { return !directional?Image::ClipmapBaseline:index?Image::DirectionalRadianceB:Image::ProbeCacheRadiance; }
+        static Image IdentityImage(uint32_t index)
+        { return index ? Image::DirectionalIdentityB : Image::DirectionalIdentityA; }
+        static Image SurfaceHistoryImage(uint32_t index)
+        { return index ? Image::SurfaceHistoryB : Image::SurfaceHistoryA; }
+        static Image ClipmapDirectionImage(uint32_t index)
+        { return index ? Image::ClipmapDirectionB : Image::ClipmapDirectionA; }
 
         static constexpr uint32_t DirectionalTileSize=16u, DirectionalCount=64u;
         static constexpr VkDeviceSize WorldDemandHeaderBytes=4u*sizeof(uint32_t);
         static constexpr VkDeviceSize WorldDemandIndirectOffset=sizeof(uint32_t);
         static constexpr uint32_t GuideRootCount=16u;
         static constexpr uint32_t DirectionalStatisticsWordCount=16u;
+        static constexpr uint32_t ClipmapStatisticsWordCount=SSGI_CLIPMAP_STATISTICS_WORDS;
         static constexpr uint32_t ComparisonWordCount=16u;
         struct ReconstructionComparisonTotals
         {
@@ -75,6 +85,7 @@ namespace VansGraphics
         const ReconstructionComparisonTotals& GetReconstructionComparisonTotals() const { return m_ComparisonTotals; }
         bool directional=false;
         bool partitioned=false;
+        bool irradianceWorldFallback=false;
         bool splitReconstruction=false,splitValidationEnabled=false;
         glm::uvec2 splitReconstructGroups{};
         VkDeviceSize splitReconstructMaskBytes=0;
@@ -85,6 +96,7 @@ namespace VansGraphics
         uint32_t reconstructionRecordedSlot=UINT32_MAX;
         VkSampler directionalIdentitySampler=VK_NULL_HANDLE;
         std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> directionalStats;
+        std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> clipmapStats;
 
         VansSSGIHistory history;
         VansVKBuffer params;
@@ -101,18 +113,25 @@ namespace VansGraphics
         VansComputeShader* nearTraceShader = nullptr;
         VansComputeShader* temporalShader = nullptr;
         VansComputeShader* atrousShader = nullptr;
+        VansComputeShader* clipmapFilterShader = nullptr;
         VansComputeShader* filteredCoverageShader = nullptr;
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         VkDescriptorSetLayout probeCacheLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout temporalLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout atrousLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout clipmapFilterLayout = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> sets;
         std::vector<VkDescriptorSet> splitReferenceSets;
         // Cache/Temporal/Atrous 都按 frame slot * 2 + 写入目标索引。
         std::vector<VkDescriptorSet> probeCacheSets;
         std::vector<VkDescriptorSet> temporalSets;
         std::vector<VkDescriptorSet> atrousSets;
+        std::vector<VkDescriptorSet> clipmapFilterSets;
     private:
+        VansVKSSGI& operator=(VansVKSSGI&&);
+
+        std::array<std::unique_ptr<VansTexture>, static_cast<std::size_t>(Image::Count)> m_Images;
+        void RefreshMemory() const;
         VansComputeShader* m_LightingHistoryShader = nullptr;
         VkDescriptorSetLayout m_LightingHistoryLayout = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> m_LightingHistorySets;

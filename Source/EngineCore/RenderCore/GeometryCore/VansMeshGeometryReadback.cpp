@@ -45,11 +45,11 @@ namespace VansGraphics
         };
         struct MeshCopy
         {
-            VkDeviceSize vertexOffset = 0, vertexBytes = 0, indexOffset = 0, indexBytes = 0;
+            VkDeviceSize vertexOffset = 0, indexOffset = 0;
             uint32_t stride = 0, vertexCount = 0, indexCount = 0;
             VkIndexType indexType = VK_INDEX_TYPE_UINT32;
             VkVertexInputAttributeDescription position{}, normal{}, uv{};
-            VkBuffer vertices=VK_NULL_HANDLE,indices=VK_NULL_HANDLE;
+            VkDescriptorBufferInfo vertices{}, indices{};
             VansVKResourceLifetime::Lease vertexLease,indexLease;
         };
         bool Finite(const glm::vec3& v)
@@ -80,8 +80,10 @@ namespace VansGraphics
             auto* mesh = meshes[i];
             if (!mesh) return fail("Geometry readback received a null mesh");
             auto& copy = copies[i];
+            const auto geometry = mesh->GetDrawGeometry();
+            const auto buffers = mesh->GetGpuBuffers();
             copy.stride = mesh->GetMeshVertexStride(); copy.vertexCount = mesh->GetMeshVertexCount();
-            copy.indexCount = mesh->GetIndexCount(); copy.indexType = mesh->GetIndexBufferParameter().IndexType;
+            copy.indexCount = geometry.indexCount; copy.indexType = geometry.indexType;
             for (const auto& attribute : mesh->m_VertexInputAttributeDescriptions)
             {
                 if (attribute.location == 0) copy.position = attribute;
@@ -98,23 +100,23 @@ namespace VansGraphics
                 return fail("Geometry readback found an unsupported index format");
             if ((copy.indexCount ? copy.indexCount : copy.vertexCount) % 3u != 0)
                 return fail("Geometry readback requires triangle-list topology");
-            copy.vertexBytes = VkDeviceSize(copy.stride) * copy.vertexCount;
+            const VkDeviceSize vertexBytes = VkDeviceSize(copy.stride) * copy.vertexCount;
             if (includeTexcoords && (copy.uv.binding != 0 ||
                 (copy.uv.format != VK_FORMAT_R16G16_SFLOAT && copy.uv.format != VK_FORMAT_R32G32_SFLOAT) ||
                 copy.uv.offset + (copy.uv.format == VK_FORMAT_R16G16_SFLOAT ? 4u : 8u) > copy.stride))
                 return fail("GI voxelization requires a valid UV attribute");
-            copy.indexBytes = VkDeviceSize(copy.indexCount) * (copy.indexType == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
-            if (!mesh->GetBLASVertexBuffer().GetNativeBuffer() || copy.vertexBytes > mesh->GetBLASVertexBuffer().GetBufferSize()
-                || (copy.indexBytes && (!mesh->GetIndexBuffer().GetNativeBuffer() || copy.indexBytes > mesh->GetIndexBuffer().GetBufferSize())))
+            const VkDeviceSize indexBytes = VkDeviceSize(copy.indexCount) * (copy.indexType == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
+            if (!geometry.vertexBuffer || vertexBytes > buffers.vertices.GetBufferSize()
+                || (indexBytes && (!geometry.indexBuffer || indexBytes > buffers.indices.GetBufferSize())))
                 return fail("Geometry readback found missing or undersized GPU buffers");
-            copy.vertexOffset = bytes; bytes = (bytes + copy.vertexBytes + 3u) & ~VkDeviceSize(3u);
-            copy.indexOffset = bytes; bytes = (bytes + copy.indexBytes + 3u) & ~VkDeviceSize(3u);
+            copy.vertexOffset = bytes; bytes = (bytes + vertexBytes + 3u) & ~VkDeviceSize(3u);
+            copy.indexOffset = bytes; bytes = (bytes + indexBytes + 3u) & ~VkDeviceSize(3u);
             // 显式失败并保留调用方旧布局，不截断几何并把遗漏物体当成空地。
             if (bytes > (VkDeviceSize(2) << 30)) return fail("Geometry readback exceeds the 2 GiB staging budget");
-            copy.vertices=mesh->GetBLASVertexBuffer().GetNativeBuffer();
-            copy.indices=mesh->GetIndexBuffer().GetNativeBuffer();
-            copy.vertexLease=mesh->GetBLASVertexBuffer().RetainNativeResources();
-            if(copy.indexBytes)copy.indexLease=mesh->GetIndexBuffer().RetainNativeResources();
+            copy.vertices = {geometry.vertexBuffer, geometry.vertexOffset, vertexBytes};
+            copy.indices = {geometry.indexBuffer, geometry.indexOffset, indexBytes};
+            copy.vertexLease = buffers.vertices.RetainNativeResources();
+            if (indexBytes) copy.indexLease = buffers.indices.RetainNativeResources();
         }
 
         return true;
@@ -125,10 +127,10 @@ namespace VansGraphics
         for (size_t i = 0; i < copies.size(); ++i)
         {
             const auto& copy = copies[i];
-            command.CopyBuffer(copy.vertices, destination.GetNativeBuffer(),
-                0, copy.vertexOffset, copy.vertexBytes);
-            if (copy.indexBytes) command.CopyBuffer(copy.indices, destination.GetNativeBuffer(),
-                0, copy.indexOffset, copy.indexBytes);
+            command.CopyBuffer(copy.vertices.buffer, destination.GetNativeBuffer(),
+                copy.vertices.offset, copy.vertexOffset, copy.vertices.range);
+            if (copy.indices.range) command.CopyBuffer(copy.indices.buffer, destination.GetNativeBuffer(),
+                copy.indices.offset, copy.indexOffset, copy.indices.range);
         }
     }
     void VansMeshGeometryReadback::ReleaseSourcesAfterGpuCompletion()

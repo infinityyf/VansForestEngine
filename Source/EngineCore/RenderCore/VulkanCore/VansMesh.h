@@ -14,12 +14,14 @@
 #include "VansVKBuffer.h"
 #include "../../AnimationCore/VansAnimationTypes.h"
 #include "../../AssetCore/Importers/VansMeshMaterialInfo.h"
+#include "../GeometryCore/VansGeometryKey.h"
 #include "../GeometryCore/VansMeshLodSkin.h"
 #include <array>
 #include <GLM/glm.hpp>
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <functional>
 #include <memory>
 using namespace VansGraphics;
 
@@ -48,17 +50,10 @@ namespace VansGraphics
 		}
 	};
 
-	struct IndexBufferParameters
+	struct VansMeshGpuBuffers
 	{
-		VkBuffer Buffer;
-		VkDeviceSize MemoryOffset;
-		VkIndexType IndexType;
-	};
-
-	struct VertexBufferParameters 
-	{
-		VkBuffer Buffer;
-		VkDeviceSize MemoryOffset;
+		const VansVKBuffer& vertices;
+		const VansVKBuffer& indices;
 	};
 
 	class VansMesh : public VansAsset
@@ -72,8 +67,6 @@ namespace VansGraphics
 		Vans::VansVegetationWindData m_VegetationWind;
 		VansMeshLodSkin m_LodSkin;
 		std::shared_ptr<const VansVKBuffer> m_VegetationWindVertexBuffer;
-
-		//VansVKBuffer m_VertexPositionBuffer;
 
 		VansVKBuffer m_IndexBuffer;
 		mutable std::uint64_t m_CpuTriangleSnapshotHash = 0;
@@ -101,9 +94,12 @@ namespace VansGraphics
 			const std::vector<VkVertexInputAttributeDescription>& attribs,
 			const std::vector<float>& rawPositionData = {});
 
-		VertexBufferParameters GetVertexBufferParameter();
-
-		IndexBufferParameters GetIndexBufferParameter();
+		VansGeometryKey GetDrawGeometry() const
+		{
+			return {m_VertexBuffer.GetNativeBuffer(), 0, m_IndexBuffer.GetNativeBuffer(), 0,
+				m_IndexType, GetIndexCount(), 0, 0};
+		}
+		VansMeshGpuBuffers GetGpuBuffers() const { return {m_VertexBuffer, m_IndexBuffer}; }
 
 		const Vans::VansVegetationWindData& GetVegetationWindData() const { return m_VegetationWind; }
 		const VansMeshLodSkin& GetLodSkin() const { return m_LodSkin; }
@@ -111,19 +107,22 @@ namespace VansGraphics
 		// 仅由 GPU 资源创建线程调用；批次持有不可变快照，网格重载不改写旧描述符的数据。
 		std::shared_ptr<const VansVKBuffer> CaptureVegetationWindVertexBuffer(VkDevice device);
 
-		uint32_t GetMeshVertexStride() { return m_VertexDataSize; }
+		uint32_t GetMeshVertexStride() const { return m_VertexDataSize; }
 
 		uint32_t GetMeshVertexCount() const { return m_VertexCount; }
 		std::uint64_t GetGeometryContentRevision() const { return m_GeometryContentRevision; }
 		void NotifyGeometryContentChanged();
+        enum class SourceChange { Bounds, Content, GpuGeometry, Destroyed };
+        using SourceChangeObserver=std::function<void(SourceChange)>;
+        std::uint64_t AddSourceChangeObserver(SourceChangeObserver observer);
+        void RemoveSourceChangeObserver(std::uint64_t token);
 
-		uint32_t GetIndexCount() { return m_IndexCount; }
+		uint32_t GetIndexCount() const { return m_IndexCount; }
 
 		// Physics mesh data access
 		const std::vector<float>& GetMeshRawPositionData() const { return m_MeshRawPositionData; }
 		const std::vector<int>& GetMeshTriangleIndex() const { return m_MeshTriangleIndex; }
 		const std::vector<float>& GetMeshRawTexCoordData() const { return m_MeshRawTexCoordData; }
-		float GetPrimaryUvSpan() const { return m_PrimaryUvSpan; }
 		bool CopyTriangleMeshData(Vans::VansTriangleMeshData& data, std::string& error) const;
 		// CPU 几何消费者共享不可变快照；实际源数据变化后才重新分配。
 		bool CaptureTriangleMeshData(std::uint64_t maximumBytes,
@@ -139,21 +138,15 @@ namespace VansGraphics
 			return m_MeshRawPositionDataEnableCPURead && m_MeshRawPositionData.size() >= 24;
 		}
 
-		VansVKBuffer& GetBLASVertexBuffer() { return m_VertexBuffer; }
-
-		VansVKBuffer& GetIndexBuffer() { return m_IndexBuffer; }
-
-
-
 		~VansMesh()
 		{
+            NotifySourceChanged(SourceChange::Destroyed);
 			for (auto* subMesh : m_SubMeshes)
 			{
 				delete subMesh;
 			}
 			m_SubMeshes.clear();
 			m_VertexBuffer.DestroyVulkanBuffer(m_LogicalDevice);
-			//m_VertexPositionBuffer.DestroyVulkanBuffer(m_LogicalDevice);
 			m_IndexBuffer.DestroyVulkanBuffer(m_LogicalDevice);
 		}
 
@@ -166,6 +159,9 @@ namespace VansGraphics
 		std::vector <VkVertexInputBindingDescription> m_VertexInputBindingDescriptions;
 
 	private:
+        std::unordered_map<std::uint64_t,SourceChangeObserver> m_SourceChangeObservers;
+        std::uint64_t m_NextSourceChangeObserver=1;
+        void NotifySourceChanged(SourceChange change);
 
 		//mesh data
 		std::vector<uint16_t> m_MeshRawData;
@@ -174,7 +170,6 @@ namespace VansGraphics
 
 		// Per-vertex UV coordinates (2 floats per vertex: u, v). Kept on CPU when needCPUData=true.
 		std::vector<float> m_MeshRawTexCoordData;
-		float m_PrimaryUvSpan = 1.0f;
 
 		std::vector<int> m_MeshTriangleIndex;
 

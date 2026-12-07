@@ -52,7 +52,7 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
     std::string windError;
     if (!scene.ApplyWindSettings(renderSettings.wind, windError))
         return failure(VansSceneContentBuildFailure::DomainInitializationFailed, windError);
-	ApplyPostProcessSettings(*scene.GetMaterialManager(), renderSettings.postProcess);
+	ApplyPostProcessSettings(scene.GetPostProcessProfile(), renderSettings.postProcess);
 	ApplyMainCameraHiZCullSettings(scene, renderSettings.mainCameraHiZCulling);
 	if (!project.root.empty())
 	{
@@ -194,89 +194,9 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 }
 
 void VansSceneContentBuildExecutor::ApplyPostProcessSettings(
-	VansMaterialManager& materialManager,
-	const std::optional<Vans::VansScenePostProcessSettingsConfig>& config)
+    VansPostProcessProfile& profile,const std::optional<VansPostProcessProfile>& config)
 {
-	VansPostProcessProfile& profile = materialManager.m_PostProcessProfile;
-	profile.ResetToDefaults();
-	if (!config.has_value())
-	{
-		return;
-	}
-
-	ApplyOptionalValue(config->enableAutoExposure, profile.m_EnableAutoExposure);
-	ApplyOptionalValue(config->exposureCompensation, profile.m_ExposureCompensation);
-	ApplyOptionalValue(config->minEV100, profile.m_MinEV100);
-	ApplyOptionalValue(config->maxEV100, profile.m_MaxEV100);
-	ApplyOptionalValue(config->adaptationSpeedUp, profile.m_AdaptationSpeedUp);
-	ApplyOptionalValue(config->adaptationSpeedDown, profile.m_AdaptationSpeedDown);
-	ApplyOptionalValue(config->enableBloom, profile.m_EnableBloom);
-	ApplyOptionalValue(config->bloomThreshold, profile.m_BloomThreshold);
-	ApplyOptionalValue(config->bloomKnee, profile.m_BloomKnee);
-	ApplyOptionalValue(config->bloomIntensity, profile.m_BloomIntensity);
-	ApplyOptionalValue(config->bloomScatter, profile.m_BloomScatter);
-	ApplyOptionalValue(config->bloomClamp, profile.m_BloomClamp);
-	ApplyOptionalValue(config->bloomTintR, profile.m_BloomTintR);
-	ApplyOptionalValue(config->bloomTintG, profile.m_BloomTintG);
-	ApplyOptionalValue(config->bloomTintB, profile.m_BloomTintB);
-	ApplyOptionalValue(config->bloomShapeMode, profile.m_BloomShapeMode);
-	ApplyOptionalValue(config->bloomShapeIntensity, profile.m_BloomShapeIntensity);
-	ApplyOptionalValue(config->bloomShapeBlend, profile.m_BloomShapeBlend);
-	ApplyOptionalValue(config->bloomShapeAngleDeg, profile.m_BloomShapeAngleDeg);
-	ApplyOptionalValue(config->bloomAnamorphicStretch, profile.m_BloomAnamorphicStretch);
-	ApplyOptionalValue(config->bloomStreakCount, profile.m_BloomStreakCount);
-	ApplyOptionalValue(config->bloomStreakLength, profile.m_BloomStreakLength);
-	ApplyOptionalValue(config->bloomStreakAttenuation, profile.m_BloomStreakAttenuation);
-	ApplyOptionalValue(config->enableDOF, profile.m_EnableDOF);
-	ApplyOptionalValue(config->focusDistance, profile.m_FocusDistance);
-	ApplyOptionalValue(config->focalLengthMm, profile.m_FocalLengthMm);
-	ApplyOptionalValue(config->fStop, profile.m_FStop);
-	ApplyOptionalValue(config->sensorHeightMm, profile.m_SensorHeightMm);
-	ApplyOptionalValue(config->maxCoC, profile.m_MaxCoC);
-	ApplyOptionalValue(config->dofBlurTransmissionBackground, profile.m_DOFBlurTransmissionBackground);
-	ApplyOptionalValue(config->toneMapperType, profile.m_ToneMapperType);
-	ApplyOptionalValue(config->whitePoint, profile.m_WhitePoint);
-	ApplyOptionalValue(config->enableColorGrading, profile.m_EnableColorGrading);
-	ApplyOptionalValue(config->contrast, profile.m_Contrast);
-	ApplyOptionalValue(config->saturation, profile.m_Saturation);
-	ApplyOptionalValue(config->hueShift, profile.m_HueShift);
-	ApplyOptionalValue(config->temperature, profile.m_Temperature);
-	ApplyOptionalValue(config->tint, profile.m_Tint);
-
-	profile.m_ExposureCompensation = std::clamp(profile.m_ExposureCompensation, -16.0f, 16.0f);
-	profile.m_MinEV100 = std::clamp(profile.m_MinEV100, -24.0f, 24.0f);
-	profile.m_MaxEV100 = std::clamp(profile.m_MaxEV100, profile.m_MinEV100, 24.0f);
-	profile.m_AdaptationSpeedUp = std::clamp(profile.m_AdaptationSpeedUp, 0.0f, 20.0f);
-	profile.m_AdaptationSpeedDown = std::clamp(profile.m_AdaptationSpeedDown, 0.0f, 20.0f);
-	profile.m_BloomThreshold = std::clamp(profile.m_BloomThreshold, 0.0f, 64.0f);
-	profile.m_BloomKnee = std::clamp(profile.m_BloomKnee, 0.0f, 1.0f);
-	profile.m_BloomIntensity = std::clamp(profile.m_BloomIntensity, 0.0f, 10.0f);
-	profile.m_BloomScatter = std::clamp(profile.m_BloomScatter, 0.0f, 1.0f);
-	profile.m_BloomClamp = std::clamp(profile.m_BloomClamp, 0.0f, 1024.0f);
-	profile.m_BloomTintR = std::clamp(profile.m_BloomTintR, 0.0f, 8.0f);
-	profile.m_BloomTintG = std::clamp(profile.m_BloomTintG, 0.0f, 8.0f);
-	profile.m_BloomTintB = std::clamp(profile.m_BloomTintB, 0.0f, 8.0f);
-	profile.m_BloomShapeMode = std::clamp(profile.m_BloomShapeMode, 0, 2);
-	profile.m_BloomShapeIntensity = std::clamp(profile.m_BloomShapeIntensity, 0.0f, 4.0f);
-	profile.m_BloomShapeBlend = std::clamp(profile.m_BloomShapeBlend, 0.0f, 1.0f);
-	profile.m_BloomShapeAngleDeg = std::clamp(profile.m_BloomShapeAngleDeg, -360.0f, 360.0f);
-	profile.m_BloomAnamorphicStretch = std::clamp(profile.m_BloomAnamorphicStretch, 0.0f, 16.0f);
-	profile.m_BloomStreakCount = std::clamp(profile.m_BloomStreakCount, 2, 8);
-	profile.m_BloomStreakLength = std::clamp(profile.m_BloomStreakLength, 0.0f, 128.0f);
-	profile.m_BloomStreakAttenuation = std::clamp(profile.m_BloomStreakAttenuation, 0.0f, 0.98f);
-	profile.m_FocusDistance = std::clamp(profile.m_FocusDistance, 0.01f, 100000.0f);
-	profile.m_FocalLengthMm = std::clamp(profile.m_FocalLengthMm, 8.0f, 300.0f);
-	profile.m_FStop = std::clamp(profile.m_FStop, 0.7f, 32.0f);
-	profile.m_SensorHeightMm = std::clamp(profile.m_SensorHeightMm, 1.0f, 80.0f);
-	profile.m_MaxCoC = std::clamp(profile.m_MaxCoC, 0.0f, 64.0f);
-	profile.m_ToneMapperType = std::clamp(profile.m_ToneMapperType, 0, 2);
-	profile.m_WhitePoint = std::clamp(profile.m_WhitePoint, 0.1f, 64.0f);
-	profile.m_Contrast = std::clamp(profile.m_Contrast, 0.0f, 4.0f);
-	profile.m_Saturation = std::clamp(profile.m_Saturation, 0.0f, 4.0f);
-	profile.m_HueShift = std::clamp(profile.m_HueShift, -1.0f, 1.0f);
-	profile.m_Temperature = std::clamp(profile.m_Temperature, -1.0f, 1.0f);
-	profile.m_Tint = std::clamp(profile.m_Tint, -1.0f, 1.0f);
-	profile.m_IsDirty = true;
+    profile=config.value_or(VansPostProcessProfile{});
 }
 
 void VansSceneContentBuildExecutor::ApplyGISettings(

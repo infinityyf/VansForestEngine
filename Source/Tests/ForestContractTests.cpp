@@ -1,8 +1,13 @@
+#include "../EngineCore/RenderCore/VegetationCore/VansTreeWindNeighborhood.h"
 #include "../../EngineAssets/Shaders/Lights/PunctualShadowOwner.h"
 #include "../EngineCore/RenderCore/VansGBufferLayout.h"
 #include "../EngineCore/SceneCore/VansSceneLightComponentReader.h"
 #include "CascadeShadowGpuContractTests.h"
 #include "FrameSubmitContractTests.h"
+int RunRuntimeSourceChangeContractTests();
+bool RunPublishedGBufferContractTests();
+bool RunOwnerDrivenRenderPrepGpuContractTests(const char* projectPath);
+bool RunMainCameraPublishedSourcesContractTests();
 #include "TransparencyContractTests.h"
 #include "../EngineCore/NavigationCore/Storage/VansNavigationSettingsStorage.h"
 #include "../EngineCore/EngineAPILayer/Private/EngineAPIImpl.h"
@@ -11,6 +16,8 @@
 #include "../EngineCore/AssetCore/VansAssetDatabase.h"
 #include "../EngineCore/AssetCore/VansAssetObjectRepository.h"
 #include "NavigationAIContractTests.h"
+#include "CrowdMotionContractTests.h"
+#include "CrowdPlaybackContractTests.h"
 #include "JobGroupContractTests.h"
 #include "../EngineCore/Util/VansJobSystem.h"
 #include "../EngineCore/RenderCore/VansRenderProxyLookup.h"
@@ -83,10 +90,11 @@
 #include "../EngineCore/PhysicsCore/VansCharacterSweepSolver.h"
 #include "../EngineCore/PhysicsCore/Cloth/VansClothPreparedMesh.h"
 #include "../EngineCore/CameraCore/VansCameraCore.h"
-#include "../EngineCore/RenderCore/VansPostProcessProfile.h"
-#include "../EngineCore/RenderCore/Serialization/VansPostProcessProfileJsonCodec.h"
-#include "../EngineCore/RenderCore/Storage/VansPostProcessProfileStorage.h"
+#include "../EngineCore/PostProcessCore/VansPostProcessProfile.h"
+#include "../EngineCore/PostProcessCore/Serialization/VansPostProcessProfileJsonCodec.h"
+#include "../EngineCore/PostProcessCore/Storage/VansPostProcessProfileStorage.h"
 #include "../EngineCore/RenderCore/VansMaterial.h"
+#include "../EngineCore/RenderCore/SceneBuild/VansSceneMaterialBuilder.h"
 #include "../EngineCore/RenderCore/VansDrawSubmission.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKCascadeShadowReuse.h"
 #include "../EngineCore/RenderCore/VansCameraControlArbiter.h"
@@ -330,6 +338,7 @@ namespace VansTests
 	{
 		static bool PublishAndPrepare(
 			VansGraphics::VansPunctualShadowFrameState& state,
+            VansGraphics::VansShadowCasterStore& casters,
 			VansGraphics::VansRenderSceneFrameSnapshot& scene,
 			std::uint64_t frameIndex)
 		{
@@ -357,7 +366,7 @@ namespace VansTests
 			VansRenderFrameSubmission submission(VansRenderWorkSerial(frameIndex), {}, std::move(*packet));
 			if (!submission.ConsumeSceneForRendering(scene))
 				return false;
-			state.PreparePublishedFrame(scene, frameIndex);
+			casters.Publish(scene);state.PreparePublishedFrame(scene, frameIndex,casters);
 			return true;
 		}
 	};
@@ -1659,6 +1668,7 @@ bool TestRenderFramePacketContract()
 	scene.light.pointLights.emplace_back(pointLight);
 	VansRenderTransformFrameData transform;
 	transform.proxy = { 7u, 3u };
+	transform.transformSlot = 41u;
 	transform.position = glm::vec4(1.0f, 2.0f, 3.0f, 1.0f);
 	scene.transforms.emplace_back(transform);
 	if (scene.mainCameraCull.AppendDetailed({}, VansMainCameraCullClass::Opaque, {"InvalidCullInput", {}}) ||
@@ -1706,6 +1716,7 @@ bool TestRenderFramePacketContract()
 		packet->Scene().light.pointLights.front().m_ShadowMetaIndex == VANS_INVALID_SHADOW_INDEX &&
 		packet->Scene().transforms.size() == 1 &&
 		packet->Scene().transforms.front().proxy == VansRenderProxyHandle{ 7u, 3u } &&
+		packet->Scene().transforms.front().transformSlot == 41u &&
 		packet->Scene().transforms.front().position == glm::vec4(1.0f, 2.0f, 3.0f, 1.0f) &&
 		packet->Scene().mainCameraCull.Inputs().size() == 1 &&
 		packet->Scene().mainCameraCull.Inputs().front().proxy == VansRenderProxyHandle{ 7u, 3u } &&
@@ -1735,7 +1746,7 @@ bool TestRenderFramePacketContract()
 		return false;
 
 	const VansRenderTransformFrameData* originalTransformStorage =
-		packet->Scene().transforms.data();
+		&packet->Scene().transforms.front();
 	auto submissionOwner = std::make_unique<VansRenderFrameSubmission>(
 		VansRenderWorkSerial(5),
 		VansRenderMutationBatch{},
@@ -1746,7 +1757,7 @@ bool TestRenderFramePacketContract()
 	return submission.ConsumeSceneForRendering(consumedScene) &&
 		!submission.ConsumeSceneForRendering(consumedScene) &&
 		consumedScene.transforms.size() == 1 &&
-		consumedScene.transforms.data() == originalTransformStorage;
+		&consumedScene.transforms.front() == originalTransformStorage;
 }
 
 bool TestMainCameraVisibilityBackendOwnershipContract()
@@ -1826,6 +1837,13 @@ bool TestMainCameraVisibilityBackendOwnershipContract()
 	static_assert(!std::is_copy_constructible_v<VansMainCameraVisibilityState>);
 
 	VansMainCameraVisibilityState backendState;
+	VansDrawSubmissionList gpuVisibilityInput;gpuVisibilityInput.packets.resize(1);
+	const auto gpuVisibilityDecision = [&](VansRenderProxyHandle proxy) {
+		gpuVisibilityInput.packets[0].mainCameraProxy=proxy;
+		const auto decision=backendState.PrepareGpuDrawDecisions(gpuVisibilityInput)[0];
+		backendState.ResolveGpuDrawPreparation(false);
+		return decision;
+	};
 	VansRenderViewSnapshot view;
 	view.view = glm::mat4(1.0f);
 	view.projection = glm::mat4(1.0f);
@@ -1887,7 +1905,7 @@ bool TestMainCameraVisibilityBackendOwnershipContract()
 	if (slotZeroObjectBuffer == slotOneObjectBuffer ||
 		backendState.GetActiveFrameSlotIndex() != 1 ||
 		backendState.HasActiveCandidates() || backendState.ShouldDraw(input.proxy) ||
-		backendState.GetGpuDrawDecision(input.proxy).y != 0u)
+		gpuVisibilityDecision(input.proxy).y != 0u)
 	{
 		VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
 		return false;
@@ -1904,7 +1922,7 @@ bool TestMainCameraVisibilityBackendOwnershipContract()
 		const auto prepare = [&](uint64_t serial) { backendState.PrepareFrame(view, scene, world,
 			static_cast<uint32_t>(serial % 2), serial); };
 		const auto draws = [&](bool expected) {
-			const auto decision = backendState.GetGpuDrawDecision(input.proxy);
+			const auto decision = gpuVisibilityDecision(input.proxy);
 			return backendState.ShouldDraw(input.proxy) == expected &&
 				decision == glm::uvec2(expected ? UINT32_MAX : 0u, 1u);
 		};
@@ -1914,8 +1932,27 @@ bool TestMainCameraVisibilityBackendOwnershipContract()
 			prepare(serial);
 		Access::PublishRetiredOcclusion(backendState, input.proxy, 13);
 		prepare(15);
-		if (!draws(false) || !moveTo(0.2f)) return false;
+		if (!draws(false)) return false;
+		// 一次决策保留重复 draw；失败回退不提交统计，成功只累计一次。
+		VansDrawSubmissionList repeated;repeated.packets.resize(4);
+		repeated.packets[0].mainCameraProxy=repeated.packets[1].mainCameraProxy=input.proxy;
+		repeated.packets[2].mainCameraProxy={999u,1u};
+		const auto beforeGpu=backendState.GetDebugSnapshot(false).stats;
+		const auto& pending=backendState.PrepareGpuDrawDecisions(repeated);
+		if(pending.size()!=4 || pending[0]!=glm::uvec2(0u,1u) || pending[1]!=pending[0] ||
+			pending[2]!=glm::uvec2(UINT32_MAX,1u) || pending[3]!=pending[2])return false;
+		backendState.ResolveGpuDrawPreparation(false);
+		if(backendState.GetDebugSnapshot(false).stats.preCullDrawCallCount!=beforeGpu.preCullDrawCallCount)return false;
+		backendState.PrepareGpuDrawDecisions(repeated);
+		backendState.ResolveGpuDrawPreparation(true);backendState.ResolveGpuDrawPreparation(true);
+		const auto afterGpu=backendState.GetDebugSnapshot(false).stats;
+		if(afterGpu.preCullDrawCallCount!=beforeGpu.preCullDrawCallCount+2u ||
+			afterGpu.culledDrawCallCount!=beforeGpu.culledDrawCallCount+2u)return false;
+		backendState.PrepareGpuDrawDecisions(repeated);
+		if (!moveTo(0.2f)) return false;
 		prepare(16);
+		backendState.ResolveGpuDrawPreparation(true);
+		if(backendState.GetDebugSnapshot(false).stats.preCullDrawCallCount!=0u)return false;
 		if (!draws(true)) return false;
 		Access::PublishRetiredOcclusion(backendState, input.proxy, 15);
 		prepare(17);
@@ -2014,7 +2051,7 @@ bool TestMainCameraVisibilityBackendOwnershipContract()
 		prepare(40);
 		const auto disabled = backendState.GetDebugSnapshot(false).stats;
 		if (backendState.ShouldDraw(input.proxy) ||
-			backendState.GetGpuDrawDecision(input.proxy) != glm::uvec2(UINT32_MAX, 0u) ||
+			gpuVisibilityDecision(input.proxy) != glm::uvec2(UINT32_MAX, 0u) ||
 			backendState.HasActiveCandidates() || !Access::NoPendingReadbacks(backendState) ||
 			disabled.enabled || disabled.historyValid) return false;
 
@@ -2119,7 +2156,11 @@ bool TestRenderBoundsIndexContract()
 bool TestPunctualShadowBackendOwnershipContract()
 {
 	using namespace VansGraphics;
-	const auto prepareFrame = &VansTests::VansPunctualShadowFrameAccess::PublishAndPrepare;
+	const auto prepareFrame = [](auto& state,auto& casters,auto& scene,std::uint64_t frame)
+    {
+        state.RequestDebugSnapshot();
+        return VansTests::VansPunctualShadowFrameAccess::PublishAndPrepare(state,casters,scene,frame);
+    };
 	if (!TestRenderBoundsIndexContract()) return false;
 	// Compare retained/refitted topology with both fresh builds and brute force.
 	// Exercise exact tiny motion, mask changes, invalid bounds and source reuse.
@@ -2164,7 +2205,7 @@ bool TestPunctualShadowBackendOwnershipContract()
 		retained.QueryClipFrustum(glm::mat4(1), 15, empty);
 		if (!empty.empty()) return false;
 	}
-	VansPunctualShadowFrameState backendState;
+	VansPunctualShadowFrameState backendState; VansShadowCasterStore backendStateCasters;
 
 	auto makeFrame = []()
 	{
@@ -2198,6 +2239,103 @@ bool TestPunctualShadowBackendOwnershipContract()
 		scene.shadowCasters.emplace_back(caster);
 		return storage;
 	};
+
+    // 真实异步读取协议：关窗无完整发布，借用不可变，CPU 列表与 Atlas 预览互不续订。
+    {
+        VansPunctualShadowFrameState state;VansShadowCasterStore casters;
+        auto frame=makeFrame();
+        frame->punctualShadow.lights.front().settings.updateMode=VansShadowUpdateMode::OnChange;
+        const auto publish=[&](std::uint64_t index)
+        {
+            return VansTests::VansPunctualShadowFrameAccess::PublishAndPrepare(state,casters,*frame,index);
+        };
+        for(std::uint64_t index=1;index<=4;++index)if(!publish(index))return false;
+        if(state.RequestDebugSnapshot() || state.ConsumeDebugPreviewRefreshRequest())return false;
+        if(!publish(5))return false;
+        const auto first=state.RequestDebugSnapshot();
+        if(!first || first->frameIndex!=5 || first->lights.size()!=1 || first->totalPages==0 ||
+            first->statistics.usedAtlasPages>first->totalPages)return false;
+        state.NotifyRenderJobsSubmitted();
+        if(state.RequestDebugSnapshot()!=first)return false;
+        if(!publish(6))return false;
+        for(std::uint64_t index=7;index<=10;++index)if(!publish(index))return false;
+        const auto afterClosed=state.RequestDebugSnapshot();
+        if(!afterClosed || afterClosed==first || afterClosed->frameIndex!=6 || first->frameIndex!=5 ||
+            afterClosed->statistics.residentLights!=1)return false;
+        for(unsigned repeat=0;repeat<16;++repeat)
+            if(state.RequestDebugSnapshot()!=afterClosed)return false;
+        if(!publish(11))return false;
+        const auto refreshed=state.RequestDebugSnapshot();
+        if(!refreshed || refreshed->frameIndex!=11 || !publish(12))return false;
+        state.RequestDebugPreview();
+        bool previewRefreshed=false;
+        for(std::uint64_t index=13;index<=16;++index)
+        {
+            if(!publish(index))return false;
+            previewRefreshed=state.ConsumeDebugPreviewRefreshRequest() || previewRefreshed;
+        }
+        const auto afterPreview=state.RequestDebugSnapshot();
+        if(!previewRefreshed || !afterPreview || afterPreview->frameIndex!=12)return false;
+        auto unloaded=std::make_unique<VansRenderSceneFrameSnapshot>();unloaded->sceneEpoch=10;
+        if(!VansTests::VansPunctualShadowFrameAccess::PublishAndPrepare(state,casters,*unloaded,17) ||
+            state.RequestDebugSnapshot() || first->frameIndex!=5)return false;
+        frame=makeFrame();frame->sceneEpoch=11;
+        if(!publish(18))return false;
+        const auto reloaded=state.RequestDebugSnapshot();
+        if(!reloaded || reloaded->frameIndex!=18 || reloaded->lights.size()!=1 ||
+            reloaded==first || state.ConsumeDebugPreviewRefreshRequest())return false;
+        std::cout<<"PUNCTUAL_DEBUG_PUBLICATION_PASS closed=no_list request=coalesced snapshot=immutable "
+            "submit=no_republish cpu_atlas=independent reload=cleared\n";
+    }
+	// 通过真正的后台分配路径耗尽 GPU view 表：未获资源的任务不得发布，
+	// 提交成功也不能误确认它；释放一个 view 后，同一 pending 任务必须重试。
+	{
+		constexpr std::uint32_t lightCount=VANS_MAX_PUNCTUAL_SHADOW_VIEWS+1;
+		static_assert(lightCount<=LIGHT_MAX_RECT_COUNT);
+		VansPunctualShadowFrameState capacityState; VansShadowCasterStore capacityStateCasters;
+		auto capacity=makeFrame();
+		auto light=capacity->punctualShadow.lights.front();
+		light.type=VansPunctualShadowLightType::Rect;
+		light.settings.updateMode=VansShadowUpdateMode::OnChange;
+		capacity->light.spotLights.clear();
+		capacity->light.rectLights.resize(lightCount);
+		capacity->punctualShadow.lights.clear();
+		capacity->shadowCasters.clear();
+		for(std::uint32_t index=0;index<lightCount;++index)
+		{
+			light.stableLightId=1000+index;light.gpuLightIndex=index;
+			capacity->punctualShadow.lights.push_back(light);
+		}
+		const auto allJobsHaveViews=[&](const auto& frame)
+		{
+			return std::all_of(frame.punctualShadowJobs.begin(),frame.punctualShadowJobs.end(),
+				[&](const auto& job){return job.shadowViewIndex<capacityState.GetGPUShadowViews().size();});
+		};
+		if(!prepareFrame(capacityState,capacityStateCasters,*capacity,1) ||
+			capacityState.GetGPUShadowViews().size()!=VANS_MAX_PUNCTUAL_SHADOW_VIEWS ||
+			capacity->punctualShadowJobs.size()!=VANS_MAX_PUNCTUAL_SHADOW_VIEWS ||
+			!allJobsHaveViews(*capacity) || !capacity->features.hasPunctualShadowJobs)
+		{
+			std::cerr<<"Punctual backend published a job without an allocated GPU view\n";
+			return false;
+		}
+		capacityState.NotifyRenderJobsSubmitted();
+		if(!prepareFrame(capacityState,capacityStateCasters,*capacity,2) || !capacity->punctualShadowJobs.empty() ||
+			capacity->features.hasPunctualShadowJobs ||
+			capacityState.RequestDebugSnapshot()->statistics.residentLights!=VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
+		{
+			std::cerr<<"View exhaustion published work or acknowledged an unallocated pending light\n";
+			return false;
+		}
+		capacity->punctualShadow.lights.erase(capacity->punctualShadow.lights.begin());
+		if(!prepareFrame(capacityState,capacityStateCasters,*capacity,3) || capacity->punctualShadowJobs.size()!=1 ||
+			!allJobsHaveViews(*capacity) || !capacity->features.hasPunctualShadowJobs ||
+			capacity->punctualShadowJobs.front().stableLightId!=1000+VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
+		{
+			std::cerr<<"A deferred punctual job did not retry after a GPU view became available\n";
+			return false;
+		}
+	}
 
 	// 多视图只读查询并行后，逐视图与独立线性遍历比较结果及源顺序。
 	{
@@ -2233,8 +2371,8 @@ bool TestPunctualShadowBackendOwnershipContract()
 				glm::translate(glm::mat4(1), glm::vec3(float(i % 11) - 3.0f, float(i % 7) - 3.0f, -float(i % 17) - 3.0f)));
 			multi->shadowCasters.push_back(caster);
 		}
-		VansPunctualShadowFrameState state;
-		if (!prepareFrame(state, *multi, 1) || multi->punctualShadowJobs.size() < 8) return false;
+		VansPunctualShadowFrameState state; VansShadowCasterStore stateCasters;
+		if (!prepareFrame(state,stateCasters, *multi, 1) || multi->punctualShadowJobs.size() < 8) return false;
 		for (const auto& job : multi->punctualShadowJobs)
 		{
 			std::vector<VansRenderProxyHandle> expected;
@@ -2250,7 +2388,7 @@ bool TestPunctualShadowBackendOwnershipContract()
 		}
 	}
 	auto first = makeFrame();
-	if (!prepareFrame(backendState, *first, 1) ||
+	if (!prepareFrame(backendState,backendStateCasters, *first, 1) ||
 		first->punctualShadowJobs.empty() ||
 		!first->features.hasPunctualShadowJobs ||
 		first->light.spotLights.front().m_ShadowMetaIndex == VANS_INVALID_SHADOW_INDEX ||
@@ -2259,9 +2397,9 @@ bool TestPunctualShadowBackendOwnershipContract()
 	{
 		return false;
 	}
-	if (backendState.FindCaster({3u, 2u}) == nullptr ||
-		backendState.FindCaster({3u, 2u})->hasBounds ||
-		backendState.FindCaster({3u, 1u}) != nullptr)
+	if (backendStateCasters.FindCaster({3u, 2u}) == nullptr ||
+		backendStateCasters.FindCaster({3u, 2u})->hasBounds ||
+		backendStateCasters.FindCaster({3u, 1u}) != nullptr)
 		return false;
 	std::vector<std::uint8_t> packedLightBuffer;
 	if (!VansLightManager::BuildRenderLightBufferPayload(
@@ -2287,36 +2425,34 @@ bool TestPunctualShadowBackendOwnershipContract()
 	{
 		return false;
 	}
-	if (backendState.CaptureDebugSnapshot().statistics.residentLights != 0)
+	if (backendState.RequestDebugSnapshot()->statistics.residentLights != 0)
 		return false;
 
 	backendState.NotifyRenderJobsSubmitted();
 	auto second = makeFrame();
-	if (!prepareFrame(backendState, *second, 2) ||
-		backendState.CaptureDebugSnapshot().statistics.residentLights != 1)
+	if (!prepareFrame(backendState,backendStateCasters, *second, 2) ||
+		backendState.RequestDebugSnapshot()->statistics.residentLights != 1)
 	{
 		return false;
 	}
 
 	auto unloaded = std::make_unique<VansRenderSceneFrameSnapshot>();
 	auto reused = makeFrame();
-	reused->shadowCasters.front().proxy = {3u, 3u};
-	if (!prepareFrame(backendState, *reused, 3) || backendState.FindCaster({3u, 2u}) != nullptr ||
-		backendState.FindCaster({3u, 3u}) == nullptr)
+	reused->shadowCasters.Edit(0,[](auto& caster){caster.proxy={3u,3u};});
+	if (!prepareFrame(backendState,backendStateCasters, *reused, 3) || backendStateCasters.FindCaster({3u, 2u}) != nullptr ||
+		backendStateCasters.FindCaster({3u, 3u}) == nullptr)
 		return false;
 	reused->shadowCasters.clear();
-	if (!prepareFrame(backendState, *reused, 4) || backendState.FindCaster({3u, 3u}) != nullptr)
+	if (!prepareFrame(backendState,backendStateCasters, *reused, 4) || backendStateCasters.FindCaster({3u, 3u}) != nullptr)
 		return false;
 	unloaded->sceneEpoch = 10;
-	if (!prepareFrame(backendState, *unloaded, 5) || backendState.FindCaster({3u, 2u}) != nullptr)
+	if (!prepareFrame(backendState,backendStateCasters, *unloaded, 5) || backendStateCasters.FindCaster({3u, 2u}) != nullptr)
 		return false;
-	const VansPunctualShadowDebugSnapshot resetSnapshot =
-		backendState.CaptureDebugSnapshot();
-	if (!resetSnapshot.lights.empty() ||
-		resetSnapshot.statistics.residentLights != 0)
+	const auto resetSnapshot = backendState.RequestDebugSnapshot();
+	if (resetSnapshot)
 		return false;
 
-	VansPunctualShadowFrameState orderedState;
+	VansPunctualShadowFrameState orderedState; VansShadowCasterStore orderedStateCasters;
 	auto orderedFrame = makeFrame();
 	VansRenderShadowCasterInput earlierCaster = orderedFrame->shadowCasters.front();
 	earlierCaster.proxy = { 4u, 1u };
@@ -2325,7 +2461,7 @@ bool TestPunctualShadowBackendOwnershipContract()
 	VansRenderShadowCasterInput laterCaster = earlierCaster;
 	laterCaster.proxy = { 5u, 1u };
 	orderedFrame->shadowCasters.push_back(laterCaster);
-	if (!prepareFrame(orderedState, *orderedFrame, 1) ||
+	if (!prepareFrame(orderedState,orderedStateCasters, *orderedFrame, 1) ||
 		orderedFrame->punctualShadowJobs.empty())
 		return false;
 	const std::vector<VansRenderProxyHandle> expectedOrder = {
@@ -2340,14 +2476,14 @@ bool TestPunctualShadowBackendOwnershipContract()
 	// Invalid inputs cannot replace the accepted caster history. Full generation
 	// identity matters even when two input handles have the same source index.
 	auto rejected = makeFrame();
-	rejected->shadowCasters.front().dynamic = true;
+	rejected->shadowCasters.Edit(0,[](auto& caster){caster.dynamic=true;});
 	rejected->shadowCasters.push_back(rejected->shadowCasters.front());
-	if (prepareFrame(orderedState, *rejected, 2) ||
-		!orderedState.FindCaster({3u, 2u}) || orderedState.FindCaster({3u, 2u})->dynamic ||
-		!orderedState.FindCaster({4u, 1u}) || !orderedState.FindCaster({5u, 1u})) return false;
+	if (prepareFrame(orderedState,orderedStateCasters, *rejected, 2) ||
+		!orderedStateCasters.FindCaster({3u, 2u}) || orderedStateCasters.FindCaster({3u, 2u})->dynamic ||
+		!orderedStateCasters.FindCaster({4u, 1u}) || !orderedStateCasters.FindCaster({5u, 1u})) return false;
 	rejected = makeFrame();
 	rejected->punctualShadow.lights.push_back(rejected->punctualShadow.lights.front());
-	if (prepareFrame(orderedState, *rejected, 2) || !orderedState.FindCaster({4u, 1u})) return false;
+	if (prepareFrame(orderedState,orderedStateCasters, *rejected, 2) || !orderedStateCasters.FindCaster({4u, 1u})) return false;
 	auto generations = makeFrame();
 	auto changed = generations->shadowCasters.front();
 	changed.proxy.generation = 3u;
@@ -2356,20 +2492,21 @@ bool TestPunctualShadowBackendOwnershipContract()
 	changed.bounds = MakeRenderBoundsFromLocalAABB(glm::vec3(-0.5f), glm::vec3(0.5f), glm::mat4(1));
 	changed.shadowCasterMask = 4u;
 	generations->shadowCasters.insert(generations->shadowCasters.begin(), changed);
-	if (!prepareFrame(orderedState, *generations, 3) || orderedState.FindCaster({4u, 1u}) ||
-		orderedState.FindCaster({5u, 1u}) || !orderedState.FindCaster({3u, 2u}) ||
-		!orderedState.FindCaster({3u, 3u}) || !orderedState.FindCaster({3u, 3u})->dynamic ||
-		!orderedState.FindCaster({3u, 3u})->hasBounds ||
-		orderedState.FindCaster({3u, 3u})->shadowCasterMask != 4u) return false;
-	std::reverse(generations->shadowCasters.begin(), generations->shadowCasters.end());
-	generations->shadowCasters.back().dynamic = false;
-	generations->shadowCasters.back().shadowCasterMask = 8u;
-	if (!prepareFrame(orderedState, *generations, 4) || !orderedState.FindCaster({3u, 3u}) ||
-		orderedState.FindCaster({3u, 3u})->dynamic ||
-		orderedState.FindCaster({3u, 3u})->shadowCasterMask != 8u) return false;
+	if (!prepareFrame(orderedState,orderedStateCasters, *generations, 3) || orderedStateCasters.FindCaster({4u, 1u}) ||
+		orderedStateCasters.FindCaster({5u, 1u}) || !orderedStateCasters.FindCaster({3u, 2u}) ||
+		!orderedStateCasters.FindCaster({3u, 3u}) || !orderedStateCasters.FindCaster({3u, 3u})->dynamic ||
+		!orderedStateCasters.FindCaster({3u, 3u})->hasBounds ||
+		orderedStateCasters.FindCaster({3u, 3u})->shadowCasterMask != 4u) return false;
+	const auto firstCaster=generations->shadowCasters.front();
+	generations->shadowCasters.Set(0,generations->shadowCasters.back());
+	generations->shadowCasters.Set(generations->shadowCasters.size()-1,firstCaster);
+	generations->shadowCasters.Edit(generations->shadowCasters.size()-1,[](auto& caster){caster.dynamic=false;caster.shadowCasterMask=8u;});
+	if (!prepareFrame(orderedState,orderedStateCasters, *generations, 4) || !orderedStateCasters.FindCaster({3u, 3u}) ||
+		orderedStateCasters.FindCaster({3u, 3u})->dynamic ||
+		orderedStateCasters.FindCaster({3u, 3u})->shadowCasterMask != 8u) return false;
 	generations->shadowCasters.erase(generations->shadowCasters.begin());
-	if (!prepareFrame(orderedState, *generations, 5) || orderedState.FindCaster({3u, 2u}) ||
-		!orderedState.FindCaster({3u, 3u})) return false;
+	if (!prepareFrame(orderedState,orderedStateCasters, *generations, 5) || orderedStateCasters.FindCaster({3u, 2u}) ||
+		!orderedStateCasters.FindCaster({3u, 3u})) return false;
 	return true;
 }
 
@@ -3593,12 +3730,12 @@ bool TestAssetPolicies()
     // 固定字节合同独立于读写 codec，防止两端一起改变磁盘布局而测试仍通过。
     const std::uint8_t expectedPrefix[] = {
         'V', 'A', 'N', 'S', 'T', 'E', 'X', 0,
-        2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
+        2, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
     };
     std::uint8_t prefix[sizeof(expectedPrefix)]{};
     if (!Expect(!Vans::VansReadAt(firstFile, 0, prefix, sizeof(prefix)) &&
         std::memcmp(prefix, expectedPrefix, sizeof(prefix)) == 0 &&
-        firstFile.Size() == 64 + 24 + 16, "Cooked BC3 texture changed its on-disk layout"))
+        firstFile.Size() == 64 + 24 + 8, "Opaque BC1 texture changed its on-disk layout"))
         return false;
 
     Vans::VansContentLocator cookedLocator;
@@ -3676,16 +3813,16 @@ bool TestAssetPolicies()
         "Staged .vtex replacement did not preserve old reader identity and publish new bytes"))
         return false;
 
-    Vans::VansTextureMipSlice slice;
+    std::vector<Vans::VansTextureMipReadSlice> slices;
     const auto payloadSize = previousCooked.data.size();
-    if (!Expect(!source.RequestMipSlice(0, 1, payloadSize, slice) &&
-        !source.RequestMipSlice(0, 0, payloadSize - 1, slice) &&
-        source.RequestMipSlice(0, 0, payloadSize, slice) &&
+    if (!Expect(!source.RequestMipSlices(0, 1, payloadSize, slices) &&
+        !source.RequestMipSlices(0, 0, payloadSize - 1, slices) &&
+        source.RequestMipSlices(0, 0, payloadSize, slices) &&
         waitForMipState(MipState::PayloadReady, MipState::ReadingPayload),
         "Async texture source did not validate and read the old mip range"))
         return false;
     const auto payload = source.TakePayload();
-    if (!Expect(payload && payload.Size() == payloadSize && slice.width == 1 && slice.height == 1 &&
+    if (!Expect(payload && payload.Size() == payloadSize && slices.size() == 1 && slices[0].slice.width == 1 && slices[0].slice.height == 1 &&
         std::memcmp(payload.Data(), previousCooked.data.data(), payloadSize) == 0,
         "Async texture source mixed the published artifact with an already open snapshot"))
         return false;
@@ -3703,6 +3840,59 @@ bool TestAssetPolicies()
         checkSlice(32, 32, 8, 0, 1, 4, 16) && checkSlice(48, 64, 0, 4, 9, 1, 48),
         "BC3 slice planning must handle a row wider than the budget and preserve edge extents"))
         return false;
+
+    // 经过真实 cook/codec，覆盖 NPOT 末块和独立 R/G 数据编码；Vulkan 上传由原生场景验收。
+    const auto verifyBlockFormat=[&](int channels,unsigned char alpha,Vans::VansCookedTextureFormat expected,std::size_t bytes)
+    {
+        const auto path=temporary.path/"BlockChannels.tga";
+        {
+            const std::uint8_t header[]={0,0,2,0,0,0,0,0,0,0,0,0,5,0,3,0,32,0x28};
+            const std::uint8_t pixel[]={64,0,255,alpha};
+            std::ofstream file(path,std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(header),sizeof(header));
+            for(int i=0;i<15;++i)file.write(reinterpret_cast<const char*>(pixel),sizeof(pixel));
+        }
+        Vans::VansAssetMeta meta;meta.guid=layoutGuid;meta.importer="TextureImporter";
+        meta.SetSerializedSettings(Vans::VansSerializedValue::Object({
+            {"colorSpace",Vans::VansSerializedValue::String("linear")},{"precision",Vans::VansSerializedValue::String("low8")},
+            {"useCompress",Vans::VansSerializedValue::Bool(true)},{"importChannel",Vans::VansSerializedValue::Int(channels)}}));
+        Vans::VansFileFingerprint fingerprint;std::string error;
+        if(!Vans::ComputeFileFingerprint(path,fingerprint,&error))return false;
+        const auto cooked=Vans::VansTextureCooker::CookIfNeeded(path,meta,artifactRoot,fingerprint);
+        Vans::VansCookedTextureData data;
+        if(cooked.status!=Vans::VansTextureCookStatus::Cooked||
+            !Vans::VansTextureCooker::LoadArtifact(cooked.artifactPath,data,error)||data.format!=expected||
+            data.width!=5||data.height!=3||data.mips.size()!=3||data.data.size()!=bytes)return false;
+        if(expected==Vans::VansCookedTextureFormat::BC4 && (data.data[0]!=255||data.data[1]!=255))return false;
+        if(expected==Vans::VansCookedTextureFormat::BC5 && (data.data[0]!=255||data.data[1]!=255||data.data[8]!=0||data.data[9]!=0))return false;
+        return Vans::VansTextureCooker::CookIfNeeded(path,meta,artifactRoot,fingerprint).status==Vans::VansTextureCookStatus::UpToDate;
+    };
+    if(!Expect(verifyBlockFormat(1,255,Vans::VansCookedTextureFormat::BC4,32)&&
+        verifyBlockFormat(2,255,Vans::VansCookedTextureFormat::BC5,64)&&
+        verifyBlockFormat(3,128,Vans::VansCookedTextureFormat::BC1,32)&&
+        verifyBlockFormat(4,255,Vans::VansCookedTextureFormat::BC1,32)&&
+        verifyBlockFormat(4,128,Vans::VansCookedTextureFormat::BC3,64),
+        "Channel-specific block formats lost independent data, alpha, NPOT edges or cache reuse"))return false;
+    const auto gammaPath=temporary.path/"GammaMips.tga";
+    {
+        const std::uint8_t header[]={0,0,2,0,0,0,0,0,0,0,0,0,2,0,2,0,32,0x28};
+        std::ofstream file(gammaPath,std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(header),sizeof(header));
+        for(int i=0;i<4;++i){const std::uint8_t value=i<2?0:255;const std::uint8_t pixel[]={value,value,value,255};file.write(reinterpret_cast<const char*>(pixel),sizeof(pixel));}
+    }
+    Vans::VansAssetMeta gammaMeta;gammaMeta.guid=layoutGuid;gammaMeta.importer="TextureImporter";
+    gammaMeta.SetSerializedSettings(Vans::VansSerializedValue::Object({
+        {"colorSpace",Vans::VansSerializedValue::String("sRGB")},{"useCompress",Vans::VansSerializedValue::Bool(false)},
+        {"importChannel",Vans::VansSerializedValue::Int(4)}}));
+    Vans::VansFileFingerprint gammaFingerprint;std::string gammaError;Vans::VansCookedTextureData srgbMip,linearMip;
+    if(!Vans::ComputeFileFingerprint(gammaPath,gammaFingerprint,&gammaError))return false;
+    const auto gammaCook=Vans::VansTextureCooker::CookIfNeeded(gammaPath,gammaMeta,artifactRoot,gammaFingerprint);
+    if(!Vans::VansTextureCooker::LoadArtifact(gammaCook.artifactPath,srgbMip,gammaError))return false;
+    gammaMeta.SetStringSetting("colorSpace","linear");
+    const auto linearCook=Vans::VansTextureCooker::CookIfNeeded(gammaPath,gammaMeta,artifactRoot,gammaFingerprint);
+    if(!Expect(linearCook.status==Vans::VansTextureCookStatus::Cooked&&
+        Vans::VansTextureCooker::LoadArtifact(linearCook.artifactPath,linearMip,gammaError)&&
+        srgbMip.data[srgbMip.mips[1].offset]>=187&&srgbMip.data[srgbMip.mips[1].offset]<=189&&
+        linearMip.data[linearMip.mips[1].offset]>=127&&linearMip.data[linearMip.mips[1].offset]<=128,
+        "Color-space change did not invalidate cooked mips or average colors in linear space"))return false;
 
     using StreamResult = VansGraphics::VansTextureStreamResult;
     const fs::path streamArtifact = artifactRoot / "MipStreamingContract.vtex";
@@ -3757,6 +3947,9 @@ bool TestAssetPolicies()
         std::uint64_t sizes[4];
     };
     const NpotLayout layouts[] = {
+        {CookedFormat::BC1,   {0, 48, 56, 64},   {48, 8, 8, 8}},
+        {CookedFormat::BC4,   {0, 48, 56, 64},   {48, 8, 8, 8}},
+        {CookedFormat::BC5,   {0, 96, 112, 128}, {96, 16, 16, 16}},
         {CookedFormat::BC3,   {0, 96, 112, 128}, {96, 16, 16, 16}},
         {CookedFormat::R8,    {0, 48, 56, 60},   {45, 8, 2, 1}},
         {CookedFormat::RG8,   {0, 92, 108, 112}, {90, 16, 4, 2}},
@@ -3824,7 +4017,7 @@ bool TestAssetPolicies()
             VansGraphics::VansTextureStreamImageDesc desc;
         };
 
-        StreamResult Allocate(VansGraphics::VansTextureStreamHandle,
+        StreamResult Allocate(VansGraphics::VansTextureStreamHandle texture,
             const VansGraphics::VansTextureStreamImageDesc& desc,
             VansGraphics::VansTextureStreamAllocation,
             std::unique_ptr<VansGraphics::VansTextureStreamImage>& image) override
@@ -3833,12 +4026,18 @@ bool TestAssetPolicies()
                 desc.width != (8u >> (4 - desc.mipLevels)) || desc.height != desc.width)
                 return StreamResult::Failed;
             image = std::make_unique<Image>(released, desc);
+            allocationOrder.push_back(texture);
             return StreamResult::Accepted;
         }
 
         StreamResult Record(VansGraphics::VansTextureStreamImage& image,
             const VansGraphics::VansTextureStreamCopy& copy) override
         {
+            if (retryAtRecord && recorded == *retryAtRecord)
+            {
+                retryAtRecord.reset();
+                return StreamResult::Retry;
+            }
             const auto& desc = static_cast<Image&>(image).desc;
             if (copy.physicalMip >= desc.mipLevels || !copy.bytes)
                 return StreamResult::Failed;
@@ -3848,103 +4047,99 @@ bool TestAssetPolicies()
             if (slice.x + slice.width > size || slice.y + slice.height > size ||
                 copy.firstInMip != (slice.x == 0 && slice.y == 0) ||
                 copy.lastInMip != (slice.x + slice.width == size && slice.y + slice.height == size) ||
-                slice.bytes != slice.width * slice.height || slice.bytes > 16 ||
+                slice.bytes != slice.width * slice.height || slice.bytes > sliceBytesLimit ||
                 !std::all_of(copy.bytes, copy.bytes + slice.bytes, [color](char pixel) { return pixel == color; }))
                 return StreamResult::Failed;
             ++recorded;
             return StreamResult::Accepted;
         }
 
-        StreamResult Publish(VansGraphics::VansTextureStreamHandle, std::uint32_t logicalTopMip,
+        StreamResult Publish(VansGraphics::VansTextureStreamHandle texture, std::uint32_t logicalTopMip,
             std::unique_ptr<VansGraphics::VansTextureStreamImage>& image, bool) override
         {
             if (logicalTopMip != 4 - static_cast<Image&>(*image).desc.mipLevels)
                 return StreamResult::Failed;
             ++published;
+            publishedHandle = texture;
             resident = std::move(image);
             return StreamResult::Accepted;
         }
 
-        StreamResult PublishFallback(VansGraphics::VansTextureStreamHandle) override
-        {
-            resident.reset();
-            return StreamResult::Accepted;
-        }
-
         int released = 0, recorded = 0, published = 0;
+        std::size_t sliceBytesLimit = 16;
+        std::optional<int> retryAtRecord;
+        VansGraphics::VansTextureStreamHandle publishedHandle = 0;
+        std::vector<VansGraphics::VansTextureStreamHandle> allocationOrder;
         std::unique_ptr<VansGraphics::VansTextureStreamImage> resident;
     } streamGpu;
     const auto textureQuota = reader.CreateQuota({2, 2, 1024});
     VansGraphics::VansTextureStreaming streamer(reader, textureQuota, streamGpu, {1, 16, 2});
     std::vector<VansGraphics::VansTextureStreamDemand> streamDemand;
-    const auto waitForRecordedCopy = [&](int expectedCount)
+    double streamSeconds = 0.0;
+    const auto recordBatch = [&]
+    {
+        const auto previous = streamGpu.recorded;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (streamGpu.recorded == previous && std::chrono::steady_clock::now() < deadline)
+        {
+            streamer.PrepareFrame(streamDemand, streamSeconds);
+            streamer.RecordUploads(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return streamGpu.recorded > previous;
+    };
+    const auto waitForPublishedMip = [&](VansGraphics::VansTextureStreamHandle id, std::uint32_t mip)
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (streamGpu.recorded < expectedCount && std::chrono::steady_clock::now() < deadline)
+        while (streamer.PublishedMip(id) != mip && std::chrono::steady_clock::now() < deadline)
         {
-            streamer.PrepareFrame(streamDemand);
+            streamer.PrepareFrame(streamDemand, streamSeconds);
             streamer.RecordUploads(1);
-            if (streamGpu.recorded < expectedCount)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            streamer.ResolveUploads(1, true);
+            streamer.RetireFrameSlot(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        return streamGpu.recorded == expectedCount;
+        return streamer.PublishedMip(id) == mip;
     };
-    const auto streamed = streamer.Register({ streamLocation->locator, streamLocation->artifactPath });
-    if (!Expect(streamed && waitForRecordedCopy(1) && !streamer.PublishedMip(streamed),
-        "A recorded texture copy must not publish before the upload node is submitted"))
-        return false;
+    // 在同一批的第二个 mip 暂拒，随后取消首个已录制 copy，必须完整重试。
+    streamGpu.retryAtRecord = 1;
+    const auto streamed = streamer.Register({streamLocation->locator, streamLocation->artifactPath});
+    if (!Expect(streamed && recordBatch() && streamGpu.recorded == 1 && !streamer.PublishedMip(streamed),
+        "A partially recorded mip batch must remain private")) return false;
     streamer.ResolveUploads(1, false);
     streamer.RetireFrameSlot(1);
-    streamer.PrepareFrame();
-    streamer.RecordUploads(1);
-    if (!Expect(streamGpu.recorded == 2 && !streamer.PublishedMip(streamed),
-        "A rejected upload must retry the same bytes without publishing"))
-        return false;
+    if (!Expect(recordBatch() && streamGpu.recorded == 3 && !streamer.PublishedMip(streamed),
+        "Discarding a partial batch must retry all unsubmitted bytes")) return false;
     streamer.ResolveUploads(1, true);
     streamer.RetireFrameSlot(0);
     streamer.PrepareFrame();
     if (!Expect(!streamer.PublishedMip(streamed) && streamGpu.published == 0,
-        "Retiring a different slot must not publish an in-flight image"))
-        return false;
+        "Retiring another slot must not publish a submitted mip batch")) return false;
     streamer.RetireFrameSlot(1);
-    if (!Expect(waitForRecordedCopy(3) && !streamer.PublishedMip(streamed),
-        "Retiring only the first mip must not publish an incomplete tail"))
-        return false;
+    if (!Expect(waitForPublishedMip(streamed, 2) && streamGpu.published == 1,
+        "A completed tail batch must publish after its own slot retires")) return false;
+
+    const auto* oldTail = streamGpu.resident.get();
+    streamDemand.push_back({streamed, 8});
+    if (!Expect(recordBatch() && streamer.PublishedMip(streamed) == 2 && streamGpu.resident.get() == oldTail,
+        "An upgrade must preserve the tail while its replacement is incomplete")) return false;
     streamer.ResolveUploads(1, true);
     streamer.RetireFrameSlot(1);
-    streamer.PrepareFrame();
-    if (!Expect(streamer.PublishedMip(streamed) == 2 && streamGpu.published == 1,
-        "Completed texture upload did not publish at the frame safe point"))
-        return false;
+    if (!Expect(waitForPublishedMip(streamed, 0) && streamGpu.published == 2 && streamGpu.released == 1,
+        "All full-resolution mip slices must finish before replacement publication")) return false;
 
-    streamDemand.push_back({streamed, 8});
-    for (int copy = 4; copy <= 10; ++copy)
-    {
-        if (!Expect(waitForRecordedCopy(copy) && streamer.PublishedMip(streamed) == 2,
-            "An upgrade must preserve the published tail until the entire replacement completes"))
-            return false;
-        streamer.ResolveUploads(1, true);
-        streamer.RetireFrameSlot(1);
-        streamer.PrepareFrame(streamDemand);
-    }
-    if (!Expect(streamer.PublishedMip(streamed) == 0 && streamGpu.published == 2 && streamGpu.released == 1,
-        "The full texture did not publish after all budgeted copies completed"))
-        return false;
-
-    const auto removed = streamer.Register({ streamLocation->locator, streamLocation->artifactPath });
-    if (!Expect(removed && waitForRecordedCopy(11), "Texture cancellation fixture did not record a copy"))
-        return false;
+    const auto removed = streamer.Register({streamLocation->locator, streamLocation->artifactPath});
+    streamGpu.retryAtRecord = streamGpu.recorded + 1;
+    if (!Expect(removed && recordBatch(), "Cancellation fixture did not record a partial batch")) return false;
     streamer.ResolveUploads(1, true);
     streamer.Unregister(removed);
-    streamer.PrepareFrame();
+    streamer.PrepareFrame(streamDemand);
     if (!Expect(streamGpu.released == 1 && streamGpu.published == 2,
-        "Unregister must retain a submitted candidate through retirement"))
-        return false;
+        "Unregister must preserve a submitted partial batch until retirement")) return false;
     streamer.RetireFrameSlot(1);
-    streamer.PrepareFrame();
+    streamer.PrepareFrame(streamDemand);
     if (!Expect(streamGpu.released == 2 && streamGpu.published == 2,
-        "Cancelled texture candidate must retire without publication"))
-        return false;
+        "A removed partial batch must retire without publication")) return false;
 
     const auto replaceStreamArtifact = [&](const std::string& bytes)
     {
@@ -3955,41 +4150,99 @@ bool TestAssetPolicies()
     };
     auto malformedStream = streamBytes;
     malformedStream.front() = '\0';
-    const auto oldImage = streamGpu.resident.get();
-    if (!Expect(replaceStreamArtifact(malformedStream), "Could not install the malformed stream fixture"))
-        return false;
-
-    bool drained = false;
+    const auto* oldImage = streamGpu.resident.get();
+    if (!Expect(replaceStreamArtifact(malformedStream), "Could not install malformed stream data")) return false;
     const auto repairDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool drained = false;
     while (std::chrono::steady_clock::now() < repairDeadline)
     {
         streamer.PrepareFrame(streamDemand);
         const auto stats = reader.Stats();
         drained = !stats.queued && !stats.inFlight && !stats.completed;
-        if (drained)
-            break;
+        if (drained) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     streamer.PrepareFrame(streamDemand);
     if (!Expect(drained && streamGpu.resident.get() == oldImage && streamer.PublishedMip(streamed) == 0 &&
-        streamGpu.published == 2, "Malformed stream replacement must retain the published image"))
-        return false;
-
+        streamGpu.published == 2, "Malformed replacement must preserve the old image")) return false;
     streamDemand.front().dimension = 4;
-    if (!Expect(replaceStreamArtifact(streamBytes), "Could not repair the stream fixture"))
-        return false;
-    for (int copy = 12; copy <= 14; ++copy)
+    if (!Expect(replaceStreamArtifact(streamBytes) && waitForPublishedMip(streamed, 1) && streamGpu.published == 3,
+        "Repaired replacement must use current visibility demand")) return false;
+
+    streamDemand.clear();
+    streamSeconds = 30.0; streamer.PrepareFrame({}, streamSeconds);
+    streamSeconds = 31.0;
+    if (!Expect(waitForPublishedMip(streamed, 2) && streamGpu.resident,
+        "Invisible referenced textures must reduce to their complete semantic tail")) return false;
+    const auto* retainedTail = streamGpu.resident.get();
+    streamer.PrepareFrame({}, 120.0);
+    if (!Expect(streamer.PublishedMip(streamed) == 2 && streamGpu.resident.get() == retainedTail,
+        "Idle referenced textures must retain their semantic tail for GI/reflections")) return false;
+
+    // 足够预算下四个 mip 共用一次范围读取/提交；像素 oracle 检查各 mip 与文件对齐。
+    TestStreamGpu batchedGpu;
+    batchedGpu.sliceBytesLimit = 256;
+    VansGraphics::VansTextureStreaming batched(reader, textureQuota, batchedGpu, {1, 256, 8});
+    const auto lowerPriority = batched.Register({streamLocation->locator, streamLocation->artifactPath});
+    const auto batchedId = batched.Register({streamLocation->locator, streamLocation->artifactPath});
+    const std::vector<VansGraphics::VansTextureStreamDemand> priorityDemand{{lowerPriority, 8, 1.0f}, {batchedId, 8, 100.0f}};
+    const auto batchDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!batchedGpu.recorded && std::chrono::steady_clock::now() < batchDeadline)
     {
-        if (!Expect(waitForRecordedCopy(copy) && streamGpu.published == 2,
-            "Repair must keep the old image while uploading the new chain"))
-            return false;
-        streamer.ResolveUploads(1, true);
-        streamer.RetireFrameSlot(1);
-        streamer.PrepareFrame(streamDemand);
+        batched.PrepareFrame(priorityDemand); batched.RecordUploads(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if (!Expect(streamer.PublishedMip(streamed) == 1 && streamGpu.published == 3,
-        "Repair must use current visibility demand instead of the demand before failure"))
-        return false;
+    if (!Expect(batchedId && batchedGpu.recorded == 4 && !batched.PublishedMip(batchedId) &&
+        batchedGpu.allocationOrder.size() == 1 && batchedGpu.allocationOrder.front() == batchedId,
+        "Higher screen importance must load first with correct four-mip pixels and no early publication")) return false;
+    batched.ResolveUploads(1, true); batched.RetireFrameSlot(0); batched.PrepareFrame();
+    if (!Expect(!batched.PublishedMip(batchedId), "Wrong-slot retirement must preserve the private batch")) return false;
+    batched.RetireFrameSlot(1); batched.PrepareFrame();
+    if (!Expect(batched.PublishedMip(batchedId) == 0 && batchedGpu.published == 1 && batchedGpu.publishedHandle == batchedId,
+        "The complete four-mip batch must publish once after GPU retirement")) return false;
+    batched.Unregister(lowerPriority);
+
+    {
+        // 未打开的现有尾链无需 IO，但其实际占用仍须挤占升级预算。
+        Vans::VansReadFileLease residentFile;
+        if (!Expect(!cookedMount.OpenRead(streamArtifact.lexically_relative(artifactRoot), residentFile),
+            "Open the existing tail's immutable file identity")) return false;
+        Vans::VansAsyncIO deferredIO;
+        TestStreamGpu deferredGpu;
+        auto existingTail = std::make_unique<TestStreamGpu::Image>(deferredGpu.released,
+            VansGraphics::VansTextureStreamImageDesc{CookedFormat::R8, 2, 2, 2});
+        VansGraphics::VansTextureStreaming deferred(deferredIO,
+            deferredIO.CreateQuota({2, 2, 1024}), deferredGpu, {1, 16, 2});
+        const auto residentId = deferred.Register({streamLocation->locator, streamLocation->artifactPath},
+            VansGraphics::VansTextureStreamResident{2, 2, 2, residentFile.Metadata(), 16});
+        deferred.PrepareFrame({}, 0.0, 32);
+        const auto idleIO = deferredIO.Stats();
+        if (!Expect(residentId && idleIO.requestedBytes == 0 && !idleIO.queued && !idleIO.inFlight && !idleIO.completed,
+            "A ready invisible tail must not open or read its source")) return false;
+        const auto otherId = deferred.Register({streamLocation->locator, streamLocation->artifactPath});
+        std::vector<VansGraphics::VansTextureStreamDemand> budgetDemand;
+        double budgetSeconds = 0.0;
+        const auto budgetFrame = [&]
+        {
+            budgetSeconds += 0.5;
+            deferred.PrepareFrame(budgetDemand, budgetSeconds, 32);
+            deferred.RecordUploads(1); deferred.ResolveUploads(1, true); deferred.RetireFrameSlot(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        const auto tailBudgetDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (deferred.PublishedMip(otherId) != 2 && std::chrono::steady_clock::now() < tailBudgetDeadline) budgetFrame();
+        if (!Expect(deferred.PublishedMip(otherId) == 2, "Prepare the second budgeted tail")) return false;
+        budgetDemand.push_back({otherId, 8});
+        for (int frame = 0; frame < 40; ++frame) budgetFrame();
+        if (!Expect(deferred.PublishedMip(otherId) == 2 && deferredGpu.allocationOrder.size() == 1,
+            "The unopened 16-byte tail must prevent an upgrade beyond the remaining 16-byte budget")) return false;
+        deferred.Unregister(residentId);
+        existingTail.reset();
+        const auto upgradeBudgetDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (deferred.PublishedMip(otherId) != 1 && std::chrono::steady_clock::now() < upgradeBudgetDeadline) budgetFrame();
+        if (!Expect(deferred.PublishedMip(otherId) == 1,
+            "Releasing the dormant tail must restore budget for the other texture's upgrade")) return false;
+    }
 
     Vans::VansAssetDatabase reopenedDatabase(assetsRoot, artifactRoot);
     const Vans::VansAssetScanResult reopened =
@@ -12162,7 +12415,8 @@ bool TestAnimationNodeIdentityContract()
 		{ "Inertialization", "Inertialization" },
 		{ "ModifyCurve", "ModifyCurve" },
 		{ "ComponentBoneScale", "ComponentBoneScale" },
-		{ "ComponentBoneTransform", "ComponentBoneTransform" }
+		{ "ComponentBoneTransform", "ComponentBoneTransform" },
+		{ "SplineIK", "Spline IK" }
 	};
 	for (size_t ordinal = 0; ordinal < std::size(expected); ++ordinal)
 	{
@@ -12187,7 +12441,7 @@ bool TestAnimationNodeIdentityContract()
 				"Named node factory changed pin identity or order")) return false;
 		}
 	}
-	for (const int ordinal : { -1, 32, std::numeric_limits<int>::max() })
+	for (const int ordinal : { -1, static_cast<int>(std::size(expected)), std::numeric_limits<int>::max() })
 	{
 		const auto type = static_cast<VansAnimGraphNodeType>(ordinal);
 		if (!Expect(std::string(VansAnimGraphNode::TypeToString(type)) == "Unknown"
@@ -25085,7 +25339,7 @@ bool TestAudioReverbZoneRuntimeProjection()
 
 bool TestExposureParameterContract()
 {
-	if (!Expect(sizeof(VansGraphics::VansPostProcessParamsGPU) == 112,
+	if (!Expect(sizeof(VansGraphics::VansPostProcessParamsGPU) == 240,
 		"Post-process UBO size changed unexpectedly"))
 		return false;
 	if (!Expect(offsetof(VansGraphics::VansPostProcessParamsGPU, m_BloomIntensity) == 16,
@@ -25101,6 +25355,10 @@ bool TestExposureParameterContract()
 		"Bloom shape UBO size changed unexpectedly"))
 		return false;
 
+	if (!Expect(offsetof(VansGraphics::VansPostProcessParamsGPU, m_WhiteBalanceR) == 112 &&
+		offsetof(VansGraphics::VansPostProcessParamsGPU, m_EnableMotionBlur) == 176 &&
+		offsetof(VansGraphics::VansPostProcessParamsGPU, m_DepthUnproject) == 224,
+		"Post-process lens params do not match the shader UBO")) return false;
 	const VansGraphics::VansPostProcessProfile defaultProfile;
 	if (!Expect(defaultProfile.ToExposureAdaptParams(0.016f).m_EnableAutoExposure == 0,
 		"Auto exposure should default to disabled"))
@@ -25114,32 +25372,19 @@ bool TestExposureParameterContract()
 		return false;
 
 	VansGraphics::VansPostProcessProfile profile;
-	profile.m_MinEV100 = 8.0f;
-	profile.m_MaxEV100 = -4.0f;
-	profile.m_AdaptationSpeedUp = -1.0f;
-	profile.m_AdaptationSpeedDown = 2.0f;
-	profile.m_EnableAutoExposure = true;
-
-	const VansGraphics::VansExposureAdaptParamsGPU params =
-		profile.ToExposureAdaptParams(10.0f);
-	if (!Expect(params.m_MinEV100 == -4.0f && params.m_MaxEV100 == 8.0f,
-		"Exposure EV bounds were not normalized"))
-		return false;
-	if (!Expect(params.m_AdaptationSpeedUp == 0.0f && params.m_AdaptationSpeedDown == 2.0f,
-		"Exposure adaptation speeds were not sanitized"))
-		return false;
-	if (!Expect(params.m_DeltaTime == 0.25f,
-		"Exposure delta time was not bounded after a long frame"))
-		return false;
-	if (!Expect(params.m_ExposureCompensation == profile.m_ExposureCompensation,
-		"FSR exposure compensation was not uploaded"))
-		return false;
-	if (!Expect(params.m_EnableAutoExposure == 1,
-		"Exposure enable state was not uploaded"))
-		return false;
-	if (!Expect(profile.ToGPUParams().m_EnableAutoExposure == 1,
-		"Auto exposure enable state was not uploaded to final post-process params"))
-		return false;
+	profile.m_MinExposureStops = 8.0f;
+    profile.m_MaxExposureStops = -4.0f;
+    std::string invalidExposure;
+    if(!Expect(!VansGraphics::VansValidatePostProcessProfile(profile,invalidExposure),
+        "Exposure accepted reversed bounds"))return false;
+    profile.m_MinExposureStops=-4.0f;profile.m_MaxExposureStops=8.0f;
+    profile.m_AdaptationSpeedUp=3.0f;profile.m_AdaptationSpeedDown=2.0f;
+    profile.m_EnableAutoExposure=true;
+    const auto params=profile.ToExposureAdaptParams(10.0f);
+    if(!Expect(params.m_MinExposureStops==-4.0f && params.m_MaxExposureStops==8.0f &&
+        params.m_AdaptationSpeedUp==3.0f && params.m_DeltaTime==0.25f &&
+        params.m_EnableAutoExposure==1 && profile.ToGPUParams().m_EnableAutoExposure==1,
+        "Validated exposure values or bounded render delta were not projected"))return false;
 
 	profile.m_EnableBloom = true;
 	profile.m_BloomThreshold = 2.0f;
@@ -25419,8 +25664,8 @@ bool TestPostProcessSceneSettingsProjection()
 			{ "exposure", Value::Object({
 				{ "enableAutoExposure", Value::Bool(false) },
 				{ "exposureCompensation", Value::Float(1.25) },
-				{ "minEV100", Value::Float(-4.0) },
-				{ "maxEV100", Value::Float(12.0) }
+				{ "minOffsetStops", Value::Float(-4.0) },
+				{ "maxOffsetStops", Value::Float(12.0) }
 			}) },
 			{ "bloom", Value::Object({
 				{ "enable", Value::Bool(true) },
@@ -25468,36 +25713,36 @@ bool TestPostProcessSceneSettingsProjection()
 		return false;
 	if (!Expect(config.postProcess.has_value(), "Post-process scene settings were not projected"))
 		return false;
-	const Vans::VansScenePostProcessSettingsConfig& postProcess = *config.postProcess;
-	if (!Expect(postProcess.enableAutoExposure == false &&
-		postProcess.exposureCompensation == 1.25f &&
-		postProcess.minEV100 == -4.0f && postProcess.maxEV100 == 12.0f,
+	const VansGraphics::VansPostProcessProfile& postProcess = *config.postProcess;
+	if (!Expect(postProcess.m_EnableAutoExposure == false &&
+		postProcess.m_ExposureCompensation == 1.25f &&
+		postProcess.m_MinExposureStops == -4.0f && postProcess.m_MaxExposureStops == 12.0f,
 		"Exposure scene settings were not projected"))
 		return false;
-	if (!Expect(postProcess.enableBloom == true && postProcess.bloomIntensity == 0.75f &&
-		postProcess.bloomClamp == 48.0f &&
-		postProcess.bloomTintR == 1.1f && postProcess.bloomTintG == 0.9f &&
-		postProcess.bloomTintB == 0.7f &&
-		postProcess.bloomShapeMode == 2 &&
-		postProcess.bloomShapeIntensity == 0.6f &&
-		postProcess.bloomShapeBlend == 0.8f &&
-		postProcess.bloomShapeAngleDeg == 30.0f &&
-		postProcess.bloomAnamorphicStretch == 5.0f &&
-		postProcess.bloomStreakCount == 6 &&
-		postProcess.bloomStreakLength == 36.0f &&
-		postProcess.bloomStreakAttenuation == 0.75f,
+	if (!Expect(postProcess.m_EnableBloom == true && postProcess.m_BloomIntensity == 0.75f &&
+		postProcess.m_BloomClamp == 48.0f &&
+		postProcess.m_BloomTintR == 1.1f && postProcess.m_BloomTintG == 0.9f &&
+		postProcess.m_BloomTintB == 0.7f &&
+		postProcess.m_BloomShapeMode == 2 &&
+		postProcess.m_BloomShapeIntensity == 0.6f &&
+		postProcess.m_BloomShapeBlend == 0.8f &&
+		postProcess.m_BloomShapeAngleDeg == 30.0f &&
+		postProcess.m_BloomAnamorphicStretch == 5.0f &&
+		postProcess.m_BloomStreakCount == 6 &&
+		postProcess.m_BloomStreakLength == 36.0f &&
+		postProcess.m_BloomStreakAttenuation == 0.75f,
 		"Bloom scene settings were not projected"))
 		return false;
-	if (!Expect(postProcess.enableDOF == true &&
-		postProcess.focusDistance == 6.0f && postProcess.focalLengthMm == 70.0f &&
-		postProcess.fStop == 2.0f && postProcess.sensorHeightMm == 24.0f &&
-		postProcess.maxCoC == 16.0f && postProcess.dofBlurTransmissionBackground == false,
+	if (!Expect(postProcess.m_EnableDOF == true &&
+		postProcess.m_FocusDistance == 6.0f && postProcess.m_FocalLengthMm == 70.0f &&
+		postProcess.m_FStop == 2.0f && postProcess.m_SensorHeightMm == 24.0f &&
+		postProcess.m_MaxCoC == 16.0f && postProcess.m_DOFBlurTransmissionBackground == false,
 		"DOF scene settings were not projected"))
 		return false;
-	if (!Expect(postProcess.toneMapperType == 2 && postProcess.whitePoint == 8.0f,
+	if (!Expect(postProcess.m_ToneMapperType == 2 && postProcess.m_WhitePoint == 8.0f,
 		"Tone-mapping scene settings were not projected"))
 		return false;
-	return Expect(postProcess.enableColorGrading == true && postProcess.saturation == 1.4f,
+	return Expect(postProcess.m_EnableColorGrading == true && postProcess.m_Saturation == 1.4f,
 		"Color-grading scene settings were not projected");
 }
 
@@ -25937,6 +26182,14 @@ bool TestGIProbeUpdateScheduleContract()
 		"SSGI parameter construction did not preserve first-load scene GI settings"))
 	{
 		return false;
+	}
+	for (float distance : {0.125f, 1.0f, 19.0f, 32.0f, 128.0f, 4096.0f})
+	{
+		sceneSettings.regions[0].trace.maxDistance = distance;
+		const auto parameters = BuildSSGIParameters(sceneSettings, 17u, 13u);
+		if (!Expect(parameters.regionInfo.y == std::clamp(distance, 1.0f, 32.0f) &&
+			parameters.regions[0].traceParams.x == distance,
+			"SSGI screen reach changed world transport distance or lost the screen limit")) return false;
 	}
 
 	return true;
@@ -26504,7 +26757,7 @@ bool TestSkyFSRPipelineContract()
 	const VansShaderEntry* skyMotion = shaderManager.FindShaderEntry("SkyMotionVector");
 	const VansShaderEntry* gbuffer = shaderManager.FindShaderEntry("Unlit");
 	const VansShaderEntry* terrain = shaderManager.FindShaderEntry("Terrain");
-	const auto& pbrPasses = shaderManager.GetMaterialPassMap(VAN_PBR);
+	const auto& pbrPasses = VansSceneMaterialBuilder::GetDefaultMaterialPasses(VAN_PBR);
 	const bool valid =
 		sky == nullptr &&
 		skyMotion != nullptr && skyMotion->depthTest == VK_TRUE &&
@@ -26686,7 +26939,7 @@ bool TestRenderNodeBoundsReuseContract()
 	local.halfExtent = {1.5f, 2.25f, 0.75f};
 	local.valid = true;
 	VansTests::VansRenderNodeBoundsAccess::Publish(mesh, local);
-	node.m_Mesh = &mesh;
+	node.SetMesh(&mesh);
 	Vans::VansTransform input;
 	input.m_Position = {13.0f, -7.0f, 29.0f};
 	input.m_Rotation = {37.0f, -113.0f, 9.0f};
@@ -26756,7 +27009,7 @@ bool TestRenderNodeBoundsReuseContract()
 	VansTests::VansRenderNodeBoundsAccess::Publish(replacement, local);
 	for (auto* current : {&replacement, static_cast<VansMesh*>(nullptr), &mesh})
 	{
-		node.m_Mesh = current;
+		node.SetMesh(current);
 		if (!exercise()) return false;
 	}
 	local.valid = false;
@@ -26771,7 +27024,7 @@ bool TestRenderNodeBoundsReuseContract()
 	VansTests::VansRenderNodeBoundsAccess::Publish(mesh, local);
 	for (bool state : {true, false})
 	{
-		node.m_HasSkeletonBone = state;
+		node.SetSkeletonBoneEnabled(state);
 		node.SetEnabled(!state);
 		if (!exercise()) return false;
 	}
@@ -26787,10 +27040,15 @@ bool TestRenderNodeBoundsReuseContract()
 	input.m_Position.z -= 31.0f;
 	Vans::VansTransformStore::Write(shared.m_TransformID, input);
 	if (!exercise()) return false;
-	// Model 路径读取完整矩阵，不能只凭 Transform 或上一模型矩阵 revision 复用。
-	for (unsigned component = 0; component < 16; ++component)
+	// Prepared matrices are read-only. Exercise the public transform owner and
+	// verify both bounds consumers after each actual model change.
+	static_assert(!std::is_assignable_v<decltype((node.m_ModelData)),ModelDataStruct>);
+	for (unsigned component = 0; component < 9; ++component)
 	{
-		node.m_ModelData.ModelMatrix[component / 4][component % 4] += 0.0625f;
+		glm::vec3* values[]={&input.m_Position,&input.m_Rotation,&input.m_Scale};
+		(*values[component/3])[component%3]+=0.0625f;
+		Vans::VansTransformStore::Write(node.m_TransformID,input);
+		node.PrepareModelDataForRenderFrame();
 		if (!check(false) || !check(true) || !check(false)) return false;
 	}
 	return true;
@@ -26815,6 +27073,10 @@ bool TestRenderNodeTransformReuseContract()
 	{
 		return std::memcmp(&a, &b, sizeof(a)) == 0;
 	};
+	const auto sameVector = [](const glm::vec4& a, const glm::vec4& b)
+	{
+		return std::memcmp(&a, &b, sizeof(a)) == 0;
+	};
 	const auto write = [&](const Vans::VansTransform& value)
 	{
 		Vans::VansTransformStore::Write(node.m_TransformID, value);
@@ -26828,24 +27090,50 @@ bool TestRenderNodeTransformReuseContract()
 		const auto& actual = node.GetPreparedModelData();
 		return Expect(sameMatrix(actual.ModelMatrix, model) && sameMatrix(actual.NormalMatrix, normal) &&
 			sameMatrix(actual.PrevModelMatrix, previous) &&
-			actual.Postion == glm::vec4(input.m_Position, float(node.m_DecalReceiverId)) &&
-			actual.Scale == glm::vec4(input.m_Scale, node.m_DecalMinimumNormalDot),
+			sameVector(actual.Postion, glm::vec4(input.m_Position, float(node.m_DecalReceiverId))) &&
+			sameVector(actual.Scale, glm::vec4(input.m_Scale, node.m_DecalMinimumNormalDot)),
 			"Render-node matrix reuse changed model, normal, motion history or decal payload");
 	};
+	// 构造即准备默认 TRS；首次公开 Prepare 不能依赖 BeforeDrawCall 或未初始化矩阵。
+	const glm::mat4 initialModel = referenceModel(Vans::VansTransformStore::Read(node.m_TransformID));
+	if (!check(initialModel)) return false;
+	node.PrepareModelDataForRenderFrame();
+	if (!check(initialModel)) return false;
 	Vans::VansTransform input;
 	input.m_Position = {13.0f, -7.0f, 29.0f};
 	input.m_Rotation = {37.0f, -113.0f, 9.0f};
 	input.m_Scale = {2.0f, 0.25f, -3.0f};
 	write(input);
+	node.PrepareModelDataForRenderFrame();
+	if (!check(initialModel)) return false;
 	node.BeforeDrawCall();
 	glm::mat4 previous = node.GetPreparedModelData().ModelMatrix;
 	if (!check(previous)) return false;
 	for (unsigned frame = 0; frame < 8; ++frame)
 	{
-		node.m_DecalReceiverId = frame + 1;
-		node.m_DecalMinimumNormalDot = float(frame) * 0.1f;
+		node.SetDecalReceiverId(frame+1);
+		node.SetDecalMinimumNormalDot(float(frame)*0.1f);
 		node.PrepareModelDataForRenderFrame();
 		if (!check(previous)) return false;
+	}
+	// W 独立变化不推进 TRS，也不得触及已发布的局部 bounds revision；比较保留负零与 NaN 位。
+	node.UpdateWorldBoundsFromTransform();
+	const auto metadataBoundsRevision = node.GetTransformBoundsRevision();
+	const auto metadataValueRevision = Vans::VansTransformStore::GetValueRevision(node.m_TransformID);
+	node.SetDecalReceiverId(16777217u);
+	for (float threshold : {-0.0f, 0.0f, (std::numeric_limits<float>::quiet_NaN)(),
+		(std::numeric_limits<float>::infinity)(), -0.75f})
+	{
+		node.SetDecalMinimumNormalDot(threshold);
+		for (unsigned repeat = 0; repeat < 2; ++repeat)
+		{
+			node.PrepareModelDataForRenderFrame();
+			node.UpdateWorldBoundsFromTransform();
+			if (!check(previous) || !Expect(
+				Vans::VansTransformStore::GetValueRevision(node.m_TransformID) == metadataValueRevision &&
+				node.GetTransformBoundsRevision() == metadataBoundsRevision,
+				"Independent instance metadata changed TRS or bounds revision")) return false;
+		}
 	}
 	// 不清 dirty：同帧二次写入仍必须推进派生矩阵，上一帧值也不能提前覆盖。
 	for (unsigned update = 0; update < 2; ++update)
@@ -26861,6 +27149,13 @@ bool TestRenderNodeTransformReuseContract()
 	Vans::VansTransformStore::ClearDirty();
 	node.PrepareModelDataForRenderFrame();
 	if (!check(previous)) return false;
+	// 首个静止调用收敛 Prev；再 Prepare 或仅 MarkDirty 都必须保留同一实际模型。
+	for (unsigned repeat = 0; repeat < 3; ++repeat)
+	{
+		Vans::VansTransformStore::MarkDirty(node.m_TransformID);
+		node.PrepareModelDataForRenderFrame();
+		if (!check(previous)) return false;
+	}
 	// 现有 Lua/物理写入允许只 Write，不推进 dirty revision；矩阵仍须跟随真实输入。
 	const auto rawWriteRevision = Vans::VansTransformStore::GetTransformRevision(node.m_TransformID);
 	for (unsigned component = 0; component < 3; ++component)
@@ -26875,17 +27170,73 @@ bool TestRenderNodeTransformReuseContract()
 		if (!check(previous)) return false;
 		previous = node.GetPreparedModelData().ModelMatrix;
 	}
+	// 零尺度和非法输入只验证原有浮点传播，不在本模型 owner 新增准入或数值修复。
+	const auto finiteInput = input;
+	for (unsigned variant = 0; variant < 4; ++variant)
+	{
+		input = finiteInput;
+		if (variant == 0) input.m_Scale.z = 0.0f;
+		if (variant == 1) input.m_Scale.z = -0.0f;
+		if (variant == 2) input.m_Position.x = (std::numeric_limits<float>::quiet_NaN)();
+		if (variant == 3) input.m_Rotation.y = (std::numeric_limits<float>::infinity)();
+		Vans::VansTransformStore::Write(node.m_TransformID, input);
+		node.PrepareModelDataForRenderFrame();
+		if (!check(previous)) return false;
+		previous = node.GetPreparedModelData().ModelMatrix;
+		node.PrepareModelDataForRenderFrame();
+		if (!check(previous)) return false;
+	}
+	input = finiteInput;
+	write(input);
+	node.PrepareModelDataForRenderFrame();
+	if (!check(previous)) return false;
+	previous = node.GetPreparedModelData().ModelMatrix;
+	node.BeforeDrawCall();
+	if (!check(previous)) return false;
+	// 材质结构替换会复制旧节点的整份 ModelData，但新节点缓存 id 仍属于自己的初始 Transform。
+	{
+		VansGraphics::VansRenderNode replacement(device, VansGraphics::OPAQUE_NODE);
+		replacement.ShareTransform(node);
+		input.m_Position.z += 1.75f;
+		write(input);
+		replacement.PrepareModelDataForRenderFrame();
+		const auto& copied = replacement.GetPreparedModelData();
+		if (!Expect(sameMatrix(copied.ModelMatrix, referenceModel(input)) &&
+			sameMatrix(copied.NormalMatrix, glm::transpose(glm::inverse(referenceModel(input)))) &&
+			sameMatrix(copied.PrevModelMatrix, previous) &&
+			sameVector(copied.Postion, glm::vec4(input.m_Position, float(replacement.m_DecalReceiverId))) &&
+			sameVector(copied.Scale, glm::vec4(input.m_Scale, replacement.m_DecalMinimumNormalDot)),
+			"Copied replacement model lost old current history or kept another Transform allocation's cache")) return false;
+		node.PrepareModelDataForRenderFrame();
+		if (!check(previous)) return false;
+		previous = node.GetPreparedModelData().ModelMatrix;
+		replacement.PrepareModelDataForRenderFrame();
+		if (!Expect(sameMatrix(replacement.GetPreparedModelData().PrevModelMatrix, previous),
+			"Copied replacement model did not settle on the next unchanged Prepare")) return false;
+	}
 	VansGraphics::VansRenderNode other(device, VansGraphics::OPAQUE_NODE);
 	input.m_Scale = {-1.25f, 2.5f, 0.75f};
 	Vans::VansTransformStore::Write(other.m_TransformID, input);
 	Vans::VansTransformStore::MarkDirty(other.m_TransformID);
+	const auto otherInitialModel = other.GetPreparedModelData().ModelMatrix;
+	other.PrepareModelDataForRenderFrame();
+	if (!Expect(sameMatrix(other.GetPreparedModelData().ModelMatrix, referenceModel(input)) &&
+		sameMatrix(other.GetPreparedModelData().PrevModelMatrix, otherInitialModel),
+		"A separately initialized shared Transform owner lost its own history")) return false;
 	node.ShareTransform(other.m_TransformID);
 	node.PrepareModelDataForRenderFrame();
 	if (!check(previous)) return false;
 	previous = node.GetPreparedModelData().ModelMatrix;
+	input.m_Position.x += 2.0f;
+	write(input);
+	node.PrepareModelDataForRenderFrame();
+	other.PrepareModelDataForRenderFrame();
+	if (!check(previous) || !Expect(sameMatrix(other.GetPreparedModelData().ModelMatrix, referenceModel(input)) &&
+		sameMatrix(other.GetPreparedModelData().PrevModelMatrix, previous),
+		"Nodes sharing a Transform produced different current or previous models")) return false;
+	previous = node.GetPreparedModelData().ModelMatrix;
 	// 归还后取回同一数值槽位，不能因 index 相同复用前一 allocation 的结果。
 	const auto recycledId = other.m_TransformID;
-	other.m_OwnsTransform = false;
 	Vans::VansTransformStore::Release(recycledId);
 	struct Leases
 	{
@@ -26895,6 +27246,13 @@ bool TestRenderNodeTransformReuseContract()
 	do { leases.ids.push_back(Vans::VansTransformStore::Allocate()); }
 	while (leases.ids.back() != recycledId);
 	input.m_Position = {-8.0f, 19.0f, 0.5f};
+	const auto oldModel=node.GetPreparedModelData().ModelMatrix;
+	Vans::VansTransformStore::Write(recycledId,input);
+	node.PrepareModelDataForRenderFrame();
+	if(!Expect(sameMatrix(node.GetPreparedModelData().ModelMatrix,oldModel) &&
+		node.GetTransformBindingGeneration()!=Vans::VansTransformStore::GetGeneration(recycledId),
+		"A recycled slot silently rebound the previous transform owner"))return false;
+	node.ShareTransform(recycledId);
 	write(input);
 	node.PrepareModelDataForRenderFrame();
 	return check(previous);
@@ -26909,8 +27267,7 @@ bool TestDrawPacketStorageContract()
 			a.descriptorSets == b.descriptorSets && a.geometry == b.geometry &&
 			std::memcmp(&a.instanceData, &b.instanceData, sizeof(a.instanceData)) == 0 &&
 			a.pipelineHash == b.pipelineHash && a.descriptorHash == b.descriptorHash &&
-			a.orderGroup == b.orderGroup && a.stableOrder == b.stableOrder && a.cameraDepth == b.cameraDepth &&
-			a.isStaticShadowCaster == b.isStaticShadowCaster;
+			a.orderGroup == b.orderGroup && a.stableOrder == b.stableOrder && a.cameraDepth == b.cameraDepth;
 	};
 	{
 #ifdef _DEBUG
@@ -26925,9 +27282,9 @@ bool TestDrawPacketStorageContract()
 		VansMesh mesh;
 		VansPBRMaterial material;
 		VansRenderNode node(device, OPAQUE_NODE);
-		node.m_Mesh = &mesh;
-		node.m_Material = &material;
-		node.m_TransfromIndex = 3;
+		node.SetMesh(&mesh);
+		node.SetMaterial(&material);
+		node.SetTransformSlot(3);
 		VansGraphicsShader shader;
 		const auto layout = reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t{1});
 		const auto set = reinterpret_cast<VkDescriptorSet>(std::uintptr_t{2});
@@ -26965,169 +27322,6 @@ bool TestDrawPacketStorageContract()
 				"Shadow node descriptor rejection lost its diagnostic or changed the packet")) return false;
 		}
 	}
-	{
-		VansDrawPacketFrameReuse reuse;
-		VansDrawPacketFrameReuse::Context context;
-		context.sceneEpoch = 5; context.recordingSerial = 17;
-		int calls = 0, identity = 0, replacement = 0;
-		VansDrawPacket output;
-		const auto build = [&](VansDrawPacket& packet)
-		{
-			++calls; packet.Reset();
-			packet.descriptorSets = {reinterpret_cast<VkDescriptorSet>(static_cast<std::uintptr_t>(calls))};
-			packet.instanceData = {calls, 8, 0, 99};
-			packet.geometry.indexCount = 63; packet.stableOrder = 1;
-			return true;
-		};
-		reuse.Begin(context, 3);
-        if (!Expect(!reuse.FindReusable(1,&identity),
-            "Unvisited source was admitted without validation")) return false;
-		if (!Expect(reuse.Build(1, &identity, 0, build, output), "First frame reuse build rejected")) return false;
-        if (!Expect(reuse.FindReusable(1,&identity) && !reuse.FindReusable(1,&replacement) && !reuse.FindReusable(3,&identity),
-            "Positive admission lost its source identity/bounds")) return false;
-        VansDrawPacket admitted;
-        if (!Expect(reuse.Build(1,&identity,7,build,admitted) && calls==1 && admitted.instanceData.passUser0==7 &&
-            admitted.descriptorSets==output.descriptorSets && admitted.geometry==output.geometry &&
-            admitted.instanceData.transformIndex==output.instanceData.transformIndex,
-            "Positive admission changed frozen packet state")) return false;
-		auto first = output;
-		first.instanceData.passUser0 = 3;
-		output.descriptorSets.clear(); output.instanceData.materialIndex = 123;
-		reuse.Begin(context, 3);
-		if (!Expect(reuse.Build(1, &identity, 3, build, output) && calls == 1 &&
-			samePacket(output, first),
-			"Same-frame reuse lost view payload or retained output aliases")) return false;
-		const auto rebuild = [&]
-		{
-			const int previous = calls;
-			reuse.Begin(context, 3);
-            if (reuse.FindReusable(1,&identity)) return false;
-			return reuse.Build(1, &identity, 2, build, output) && calls == previous + 1;
-		};
-		++context.recordingSerial;
-		if (!Expect(rebuild(), "Packet reused across recording frames")) return false;
-		++context.sceneEpoch;
-		if (!Expect(rebuild(), "Packet reused across scene epochs")) return false;
-		context.renderPass = reinterpret_cast<VkRenderPass>(std::uintptr_t{7});
-		if (!Expect(rebuild(), "Packet reused across render passes")) return false;
-		++context.subpass;
-		if (!Expect(rebuild(), "Packet reused across subpasses")) return false;
-		context.samples = VK_SAMPLE_COUNT_4_BIT;
-		if (!Expect(rebuild(), "Packet reused across sample counts")) return false;
-		context.sampleShading = VK_TRUE;
-		if (!Expect(rebuild(), "Packet reused across sample shading")) return false;
-		context.minSampleShading = 0.5f;
-		if (!Expect(rebuild(), "Packet reused across minimum sample shading")) return false;
-		VkSampleMask sampleMask = 7;
-		context.sampleMask = &sampleMask;
-		if (!Expect(rebuild(), "Packet reused across sample mask bindings")) return false;
-		const int previous = calls;
-		if (!Expect(reuse.Build(1, &replacement, 2, build, output) && calls == previous + 1,
-			"Packet reused for a replaced source node")) return false;
-		int failures = 0;
-		const auto reject = [&](VansDrawPacket&) { ++failures; return false; };
-		if (!Expect(!reuse.Build(2, &identity, 0, reject, output) &&
-			!reuse.Build(2, &identity, 1, reject, output) && failures == 2,
-			"Rejected source lost per-view diagnostics")) return false;
-        if (!Expect(!reuse.FindReusable(2,&identity),
-            "Failed source was admitted or retained stale draw state")) return false;
-		context.recordingSerial = 0;
-		if (!Expect(rebuild() && rebuild(), "Invalid frame serial permitted reuse")) return false;
-		reuse.Begin(context, 1);
-		if (!Expect(reuse.Build(9, &identity, 0, build, output), "Out-of-range source did not use ordinary construction")) return false;
-	}
-
-	{
-		VansDrawPacketFrameReuse reuse;
-		VansDrawPacketFrameReuse::Context context;context.sceneEpoch=9;context.recordingSerial=43;
-		reuse.Begin(context,5);
-		std::array<int,5> identities{};
-		std::array<VansDrawPacket,5> expected;
-		const bool staticSources[]={true,false,true,false,true};
-		VansPreparedShadowDraw prepared;prepared.sceneEpoch=9;prepared.recordingSerial=43;
-		VansDrawPacket scratch;int builds=0;
-		const auto fill=[&](std::size_t i,VansDrawPacket& packet)
-		{
-			packet.Reset();packet.pipeline=reinterpret_cast<VkPipeline>(std::uintptr_t{1});
-			packet.pipelineLayout=reinterpret_cast<VkPipelineLayout>(std::uintptr_t{2});
-			packet.descriptorSets={reinterpret_cast<VkDescriptorSet>(std::uintptr_t{3})};
-			packet.geometry.vertexBuffer=reinterpret_cast<VkBuffer>(std::uintptr_t{4});
-			packet.geometry.indexBuffer=reinterpret_cast<VkBuffer>(std::uintptr_t{5});
-			packet.geometry.indexCount=63;packet.pipelineHash=7;packet.descriptorHash=11;
-			packet.instanceData={static_cast<int>(100+i),static_cast<int>(10+i),0,1};packet.stableOrder=i;
-		};
-		for (std::size_t i=0;i<5;++i)
-		{
-			fill(i,expected[i]);
-			if (i==1)
-			{
-				prepared.ownedPackets.push_back(expected[i]);
-				prepared.sources.push_back({nullptr,0,staticSources[i]});
-				continue;
-			}
-			const auto ready=reuse.Prepare(i,&identities[i],[&](auto& packet){++builds;fill(i,packet);return true;},scratch);
-			if (!Expect(ready.packet && ready.packet!=&scratch && ready.outputPrepared,
-				"Prepared frozen source did not remain in its existing owner")) return false;
-			prepared.sources.push_back({ready.packet,0,staticSources[i]});
-		}
-		prepared.ready=true;
-		scratch.stableOrder=999;scratch.descriptorSets.clear();
-		const auto ready=reuse.Prepare(0,&identities[0],[&](auto&){++builds;return false;},scratch);
-		if (!Expect(ready.packet && !ready.outputPrepared && builds==4 && scratch.stableOrder==999 && scratch.descriptorSets.empty(),
-			"Preparing an admitted source copied a packet or reran admission")) return false;
-		VansDrawSubmissionList materialized;
-		VansDrawSortCache allOrder,dynamicOrder;
-		if (!Expect(VansDrawSubmission::MaterializeShadowPackets(prepared,VansShadowPacketMaterialization::All,5,materialized) &&
-			materialized.packets.size()==5,"All materialization lost an accepted source")) return false;
-		for (std::size_t i=0;i<5;++i)
-		{
-			auto reference=expected[i];reference.instanceData.passUser0=5;reference.isStaticShadowCaster=staticSources[i];
-			if (!Expect(samePacket(materialized.packets[i],reference),"All materialization changed original source order or payload")) return false;
-		}
-		VansDrawSubmission::SortPackets(VansDrawSortPolicy::State,materialized,&allOrder);
-		VansDrawSubmission::BuildBatches(materialized);
-		VansVKCascadeShadowInput partition;
-		if (!Expect(materialized.batches.size()==1 && partition.Partition(materialized) &&
-			partition.staticBatches.size()==3 && partition.dynamicBatches.size()==2,
-			"Sorted mixed-instance batch lost its per-packet static classification")) return false;
-		if (!Expect(VansDrawSubmission::MaterializeShadowPackets(prepared,VansShadowPacketMaterialization::DynamicOnly,9,materialized) &&
-			materialized.packets.size()==2,"Cache hit materialized unused static packets")) return false;
-		for (std::size_t i=0;i<2;++i)
-		{
-			auto reference=expected[1+i*2];reference.instanceData.passUser0=9;
-			if (!Expect(samePacket(materialized.packets[i],reference),"Dynamic-only materialization changed an accepted instance")) return false;
-		}
-		VansDrawSubmission::SortPackets(VansDrawSortPolicy::State,materialized,&dynamicOrder);
-		VansDrawSubmission::BuildBatches(materialized);
-		if (!Expect(partition.Partition(materialized) && partition.staticBatches.empty() &&
-			partition.dynamicBatches.size()==1 && materialized.instanceData.size()==2,
-			"Cache hit retained static instance upload or lost dynamic batching")) return false;
-		materialized.packets.front().descriptorSets.clear();
-		if (!Expect(VansDrawSubmission::MaterializeShadowPackets(prepared,VansShadowPacketMaterialization::All,11,materialized) &&
-			materialized.packets.size()==5 && !materialized.packets[1].descriptorSets.empty() &&
-			!reuse.FindReusable(0,&identities[0])->isStaticShadowCaster,
-			"Materialized output aliased frozen state or wrote per-view flags into the source")) return false;
-		prepared.sources.push_back({nullptr,17,false});
-		if (!Expect(!VansDrawSubmission::MaterializeShadowPackets(prepared,VansShadowPacketMaterialization::All,0,materialized) &&
-			materialized.packets.empty() && materialized.batches.empty() && materialized.instanceData.empty(),
-			"Invalid prepared reference left a partially recordable submission")) return false;
-		prepared.stabilityObservations.push_back({VansRenderProxyHandle{4,2},glm::mat4(1.0f)});
-		prepared.ReleaseReferences();++context.recordingSerial;reuse.Begin(context,5);
-		if (!Expect(prepared.stabilityObservations.empty(),
-			"Released preparation retained observations from the previous recording context")) return false;
-		if (!Expect(!VansDrawSubmission::MaterializeShadowPackets(prepared,VansShadowPacketMaterialization::All,0,materialized),
-			"Released prepared references survived their recording context")) return false;
-		int rejected=0;
-		const auto reject=[&](auto&){++rejected;return false;};
-		if (!Expect(!reuse.Prepare(0,&identities[0],reject,scratch).packet &&
-			!reuse.Prepare(0,&identities[0],reject,scratch).packet && rejected==2,
-			"Preparing a failed source suppressed its next-view diagnostic")) return false;
-		context.recordingSerial=0;reuse.Begin(context,1);
-		const auto uncached=reuse.Prepare(0,&identities[0],[&](auto& packet){fill(0,packet);return true;},scratch);
-		if (!Expect(uncached.packet==&scratch && uncached.outputPrepared && !reuse.FindReusable(0,&identities[0]),
-			"Invalid serial produced a borrowed frozen reference")) return false;
-		std::cout<<"LAZY_SHADOW_MATERIALIZATION_PASS admission=preserved static_hit=not_materialized mixed_batches=preserved refs=view_only\n";
-	}
 	VansDrawPacket reset;
 	reset.descriptorSets.resize(16, reinterpret_cast<VkDescriptorSet>(std::uintptr_t{42}));
 	const auto* storage = reset.descriptorSets.data();
@@ -27139,6 +27333,36 @@ bool TestDrawPacketStorageContract()
 
 	VansDrawSubmissionList retained;
 	VansDrawSortCache sortCache;
+	{
+		VansDrawSortCache changingMembership;
+		for (unsigned frame=0; frame<40; ++frame)
+		{
+			VansDrawSubmissionList current,reference;
+			for (unsigned id=0; id<1024; ++id)
+			{
+				if ((id+frame)%17==0 || frame==15 || (frame==16 && id!=1)) continue;
+				VansDrawPacket packet;
+				packet.pipelineHash=id%3;packet.descriptorHash=(id+frame/8)%5;
+				packet.geometry.indexCount=id+3;packet.stableOrder=id;
+				packet.instanceData={int(id),int(frame),0,3};
+				current.packets.push_back(packet);
+			}
+			if (frame==12 && !current.packets.empty())
+			{
+				current.packets.push_back(current.packets.front());
+				current.packets.back().instanceData.materialIndex=987;
+			}
+			if (!current.packets.empty()) std::rotate(current.packets.begin(),
+				current.packets.begin()+frame%current.packets.size(),current.packets.end());
+			reference.packets=current.packets;
+			VansDrawSubmission::SortPackets(VansDrawSortPolicy::State,reference);
+			VansDrawSubmission::SortPackets(VansDrawSortPolicy::State,current,&changingMembership);
+			if (!Expect(current.packets.size()==reference.packets.size(),"Changing sort membership lost a packet")) return false;
+			for (std::size_t i=0; i<current.packets.size(); ++i)
+				if (!Expect(samePacket(current.packets[i],reference.packets[i]),
+					"Retargeted order changed keys, payload or equal-key ordering")) return false;
+		}
+	}
 	for (int frame = 0; frame < 48; ++frame)
 	{
 		const std::size_t sizes[] = {0, 1, 37, 91, 16, 128};
@@ -29209,7 +29433,12 @@ static bool TestCurrentCrowdRepresentationContract()
     const auto ref = Value::Object({{"guid", Value::String(id)}});
     const auto representation = Value::Object({
         {"id", Value::String("Town")},
-        {"model", ref}, {"idleClip", ref}, {"walkClip", ref},
+        {"model", ref},
+        {"animations", Value::Array({
+            Value::Object({{"id", Value::String("Idle")}, {"clip", ref}, {"loop", Value::Bool(true)}}),
+            Value::Object({{"id", Value::String("Walk")}, {"clip", ref}, {"loop", Value::Bool(true)},
+                {"cycleMeters", Value::Float(1.0)}})})},
+        {"locomotion", Value::Object({{"idle", Value::String("Idle")}, {"walk", Value::String("Walk")}})},
         {"materialSets", Value::Array({Value::Array({ref})})}
     });
     const auto xyz = [](int x, int z)
@@ -29227,6 +29456,44 @@ static bool TestCurrentCrowdRepresentationContract()
     if (!Expect(Vans::ReadSceneCrowdConfig(settings, crowd, error) && crowd &&
         crowd->representations.front().id == "Town" && crowd->routes.size() == 1,
         "Explicit Crowd representations failed to resolve")) return false;
+    auto explicitSettings = Value::Object({{"crowd", Value::Object({
+        {"representations", Value::Array({representation})},
+        {"initialMotion", Value::String("hold")},
+        {"routes", Value::Array({Value::Object({{"name", Value::String("walk")},
+            {"closed", Value::Bool(false)}, {"directionMode", Value::String("both")},
+            {"points", Value::Array({xyz(0,0), xyz(10,0)})}})})},
+        {"spawns", Value::Array({Value::Object({{"route", Value::String("walk")},
+            {"progressMeters", Value::Float(3.)}, {"headingRadians", Value::Float(1.)}})})}
+    })}});
+    if (!Expect(Vans::ReadSceneCrowdConfig(explicitSettings, crowd, error) && crowd &&
+        crowd->spawns.size() == 1 && crowd->spawns[0].route == 0 &&
+        !crowd->routes[0].closed && crowd->routes[0].bidirectional &&
+        crowd->initialMotion == Vans::VansCrowdInitialMotion::Hold,
+        "Open bidirectional explicit Crowd configuration was not decoded")) return false;
+    const auto rejects = [&](const char* field, const Value& value)
+    {
+        auto invalid = explicitSettings;
+        auto* definition = Vans::FindObjectField(invalid, "crowd");
+        Vans::SetSerializedObjectField(*definition, field, value);
+        return !Vans::ReadSceneCrowdConfig(invalid, crowd, error) && !crowd;
+    };
+    if (!Expect(rejects("initialMotion", Value::String("pause")) &&
+        rejects("spawns", Value::Array({})) && rejects("spawns", Value::Array({Value::Object({
+            {"route", Value::String("missing")}, {"progressMeters", Value::Float(0.)},
+            {"headingRadians", Value::Float(0.)}})})),
+        "Invalid Crowd mode or explicit spawn reference was accepted")) return false;
+    auto mixed = explicitSettings;
+    auto* mixedCrowd = Vans::FindObjectField(mixed, "crowd");
+    auto* mixedRoutes = Vans::FindObjectField(*mixedCrowd, "routes");
+    Vans::SetSerializedObjectField(mixedRoutes->arrayItems.front(), "count", Value::Int(1));
+    if (!Expect(!Vans::ReadSceneCrowdConfig(mixed, crowd, error) && !crowd,
+        "Mixed explicit and uniform Crowd spawning was accepted")) return false;
+    auto retiredSettings = settings;
+    auto* retiredCrowd = Vans::FindObjectField(retiredSettings, "crowd");
+    auto* retiredRepresentations = Vans::FindObjectField(*retiredCrowd, "representations");
+    Vans::SetSerializedObjectField(retiredRepresentations->arrayItems.front(), "idleClip", ref);
+    if (!Expect(!Vans::ReadSceneCrowdConfig(retiredSettings, crowd, error) && !crowd,
+        "Retired per-representation Crowd animation keys were accepted with the new schema")) return false;
     auto* definition = Vans::FindObjectField(settings, "crowd");
     Vans::SetSerializedObjectField(*definition, "model", ref);
     return Expect(!Vans::ReadSceneCrowdConfig(settings, crowd, error) && !crowd &&
@@ -29837,7 +30104,9 @@ bool TestSingleErrorSaveValidationContract()
     struct RegistryGuard { ~RegistryGuard() { VansAssetDocumentRegistry::Get().Clear(); } } guard;
     std::string error;
     const auto scenePath = temporary.path / "SaveValidation.json";
-    if (!Expect(VansSceneFileStorage::CreateEmptySceneDocument(scenePath, error), error.c_str())) return false;
+    const bool fixtureSceneCreated = VansSceneFileStorage::CreateEmptySceneDocument(scenePath, error);
+    const std::string fixtureSceneDiagnostic = "SaveValidation CreateEmptySceneDocument: " + error;
+    if (!Expect(fixtureSceneCreated, fixtureSceneDiagnostic.c_str())) return false;
     auto scene = VansSceneDocumentLoader::Load(scenePath);
     if (!Expect(bool(scene), "Save validation Scene fixture failed")) return false;
     const auto sceneFingerprint = VansSceneDocumentLoader::Fingerprint(scenePath);
@@ -29948,7 +30217,7 @@ bool TestAudioImportMetadataSaveContract()
     EditorAPI::EngineAPIImpl api;
     const auto history = [&]() {
         return VansGraphics::VansEditorHistoryAdapter::Compose(
-            api, api, api, api, api, nullptr, nullptr, document, {});
+            api, api, api, api, api, api, nullptr, nullptr, document, {});
     };
     const auto volume = MakeDocumentPropertyPath(DocumentPropertySpace::AssetMeta, "/settings/volume");
     if (!Expect(VansAssetDocumentEditService::Set(
@@ -31728,7 +31997,7 @@ bool TestAssetWorkingCopyMemoryPublicationContract()
 	Vans::EditorAPI::EngineAPIImpl api;
 	const auto history = [&]() {
 		return VansGraphics::VansEditorHistoryAdapter::Compose(
-			api, api, api, api, api, nullptr, nullptr, documents, {});
+			api, api, api, api, api, api, nullptr, nullptr, documents, {});
 	};
 	const auto sourceGain = Vans::MakeDocumentPropertyPath(
 		Vans::DocumentPropertySpace::AssetSource, "/buses/0/gain");
@@ -31765,7 +32034,7 @@ bool TestGeneratedMaterialMemoryBoundaryContract()
 	material.m_BasePBRParam.m_metallic = 0.1f;
 	material.m_BasePBRParam.m_roughness = 0.7f;
 	material.m_BasePBRParam.m_ao = 1.0f;
-	node.m_Material = &material;
+	node.SetMaterial(&material);
 	node.m_SubmeshIndex = 3u;
 
 	auto& documentRegistry = Vans::VansAssetDocumentRegistry::Get();
@@ -33776,6 +34045,7 @@ bool TestGIProbeSamplingGpuContract();
 bool TestGIReceiverVisibilityGpuContract();
 bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const std::string& configPath);
 bool TestDirectionalSceneLightingVisualContract(const std::string& projectRoot, const std::string& configPath);
+bool RunGlassExposureConsumersGpuContractTests(const char* project, const char* evidence, std::string_view mode);
 bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::string& configPath,
     const std::string& outputDirectory);
 bool TestClothLightingGpuContract(const char* referenceDirectory,const char* reportPath);
@@ -33860,6 +34130,7 @@ bool TestLightCookieContract()
 
 bool RunModelLodContractTests();
 bool RunVegetationWindAssetContractTests(const std::string& directory);
+bool RunVegetationTileStreamingContractTests();
 bool RunTreeWindGpuContractTests(const std::string& source,const std::string& artifacts);
 bool RunTreeLodGpuContractTests();
 bool RunGrassPoolGpuContractTests();
@@ -34023,8 +34294,57 @@ bool TestVehicleRoadSupport()
 
 bool RunIOCoreContractTests();
 
+bool RunTreeWindNeighborhoodContractTests()
+{
+    using namespace VansGraphics;
+    try
+    {
+        for(const float radius:{.001f,72.f,256.f})
+        {
+            std::vector<glm::vec3> roots;
+            // 稀疏大场景、同格聚集、负格与球面／格面两侧的浮点边界。
+            uint32_t state=17;
+            for(uint32_t i=0;i<16384;++i)
+            {
+                const auto random=[&]() {state=state*1664525u+1013904223u;return float(int32_t(state>>8)%8192-4096)/32.f;};
+                const float x=random(),y=random(),z=random();roots.emplace_back(x*radius,y*radius,z*radius);
+            }
+            for(const float x:{-radius,0.f,radius})for(const float z:{-radius,0.f,radius})
+            {
+                roots.emplace_back(x,0,z);
+                roots.emplace_back(std::nextafter(x,-INFINITY),0,z);
+                roots.emplace_back(std::nextafter(x,INFINITY),0,z);
+            }
+            VansTreeWindNeighborhood index;
+            const auto capacity=index.Build(roots,radius);
+            std::vector<glm::vec3> views{{0,0,0},{radius,0,0},{-radius,0,-radius},{1.e30f,0,1.e30f}};
+            for(size_t i=0;i<roots.size();i+=173)views.push_back(roots[i]);
+            views.push_back(views.front());
+            for(const auto& view:views)for(const float queryRadius:{0.f,radius*.5f,radius})
+            {
+                const double squared=double(queryRadius)*queryRadius;
+                const auto inside=[&](uint32_t i) {const glm::dvec3 d=glm::dvec3(roots[i])-glm::dvec3(view);return glm::dot(d,d)<=squared;};
+                std::vector<uint32_t> expected,actual,candidates;
+                for(uint32_t i=0;i<roots.size();++i)if(inside(i))expected.push_back(i);
+                index.Query(view,queryRadius,candidates);
+                if(!Expect(std::is_sorted(candidates.begin(),candidates.end()) &&
+                    std::adjacent_find(candidates.begin(),candidates.end())==candidates.end(),"Wind neighbourhood changed original instance order"))return false;
+                for(const auto i:candidates)if(inside(i))actual.push_back(i);
+                if(!Expect(actual==expected && actual.size()<=capacity,"Wind neighbourhood differs from exhaustive sphere membership/capacity"))return false;
+            }
+            if(!Expect(index.Build({},radius)==1,"Empty wind neighbourhood capacity differs"))return false;
+            std::vector<uint32_t> empty{42};index.Query({},radius,empty);
+            if(!Expect(empty.empty(),"Rebuilt wind neighbourhood retained retired instances"))return false;
+        }
+        std::cout<<"[TreeWindNeighborhood] PASS: exhaustive sphere membership, sorted identities, float boundaries, far camera, rebuild and capacity\n";
+        return true;
+    }
+    catch(const std::exception& exception){std::cerr<<"[TreeWindNeighborhood] "<<exception.what()<<'\n';return false;}
+}
+
 int main(int argc, char** argv)
 {
+    if(argc==2 && std::string(argv[1])=="--tree-wind-neighborhood")return RunTreeWindNeighborhoodContractTests()?0:1;
     if (argc == 2 && std::string(argv[1]) == "--io-core")
         return RunIOCoreContractTests() ? 0 : 1;
 	if (argc == 2 && std::string(argv[1]) == "--shadow-sort-benchmark")
@@ -34054,6 +34374,8 @@ int main(int argc, char** argv)
 		return TestEditorFrameConsumerContract() && RunEditorPresentationGpuContractTests() ? 0 : 1;
 	if (argc == 3 && std::string(argv[1]) == "--render-proxy-lifecycle-gpu")
 		return RunRenderProxyLifecycleGpuContractTests(argv[2]) ? 0 : 139;
+	if (argc == 3 && std::string(argv[1]) == "--owner-driven-render-prep-gpu")
+		return RunOwnerDrivenRenderPrepGpuContractTests(argv[2]) ? 0 : 229;
 	if (argc == 3 && std::string(argv[1]) == "--surface-ripple-gpu")
 		return RunSurfaceRippleGpuContractTests(argv[2]) ? 0 : 220;
 	if (argc == 4 && std::string(argv[1]) == "--main-camera-culling-gpu")
@@ -34112,6 +34434,7 @@ int main(int argc, char** argv)
     if (argc == 2 && std::string(argv[1]) == "--editor-input-window") return RunInputWindowContractTests(true) ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "--editor-input-routing") return RunEditorInputRoutingContractTests() ? 0 : 1;
     if((argc==3||argc==4) && std::string(argv[1])=="--tree-wind-gpu")return RunTreeWindGpuContractTests(argv[2],argc==4?argv[3]:"")?0:215;
+    if(argc==2 && std::string(argv[1])=="--vegetation-tile-streaming")return RunVegetationTileStreamingContractTests()?0:214;
     if(argc==3 && std::string(argv[1])=="--vegetation-wind-assets")return RunVegetationWindAssetContractTests(argv[2])?0:214;
     if(argc==2 && std::string(argv[1])=="--model-lod")return RunModelLodContractTests()?0:207;
     if(argc==2 && std::string(argv[1])=="--tree-lod-gpu")return RunTreeLodGpuContractTests()?0:208;
@@ -34191,20 +34514,35 @@ int main(int argc, char** argv)
 		return TestMeshGeometryGpuContract(false, {}) ? 0 : 185;
 	if (argc == 2 && std::string(argv[1]) == "--mesh-geometry-gpu-device")
 		return TestMeshGeometryGpuContract(true, {}) ? 0 : 185;
+	if (argc == 2 && std::string(argv[1]) == "--texture-reader-retirement-gpu")
+		return TestMeshGeometryGpuContract(true, TestTextureReaderRetirementGpu, 64, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 3 && std::string(argv[1]) == "--water-mesh-residency-gpu")
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestWaterMeshResidencyGpu(device, std::stoi(argv[2])); }) ? 0 : 185;
 	if (argc == 3 && std::string(argv[1]) == "--animation-cloth-gpu")
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestAnimationClothBindingGpu(device, argv[2]); }) ? 0 : 185;
 	if (argc == 3 && std::string(argv[1]) == "--animation-dependency-plan-gpu")
-		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestAnimationDependencyPlanGpu(device, argv[2]); }) ? 0 : 185;
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestAnimationDependencyPlanGpu(device, argv[2]); }, 512, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
+	if (argc == 4 && std::string(argv[1]) == "--spline-ik-scene-gpu")
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestSplineIKSceneGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
+	if (argc == 4 && std::string(argv[1]) == "--game-fiber-scene-gpu")
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestGameFiberSceneGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
+	if (argc == 4 && std::string(argv[1]) == "--light-goes-on-lighting-gpu")
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestLightGoesOnLightingGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 186;
+	if (argc == 4 && std::string(argv[1]) == "--light-goes-on-slice-gpu")
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestLightGoesOnSliceGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 3 && std::string(argv[1]) == "--animation-scene-preview-gpu")
-		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestAnimationScenePreviewGpu(device, argv[2]); }) ? 0 : 185;
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestAnimationScenePreviewGpu(device, argv[2]); }, 512, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
     if (argc == 2 && std::string(argv[1]) == "--cascade-shadow-gpu")
         return TestMeshGeometryGpuContract(true, [&](auto& device) { VerifyCascadeShadowReceiverGpu(device); }) ? 0 : 185;
     if (argc == 4 && std::string(argv[1]) == "--gi-receiver-motion-editor")
         return TestGIReceiverMotionEditorContract(argv[2], argv[3]) ? 0 : 194;
 	if (argc == 4 && std::string(argv[1]) == "--directional-scene-lighting-visual")
 		return TestDirectionalSceneLightingVisualContract(argv[2], argv[3]) ? 0 : 194;
+	if ((argc == 4 || (argc == 5 &&
+		(std::string_view(argv[4]) == "--fsr-temporal" || std::string_view(argv[4]) == "--direct-transmission" ||
+		 std::string_view(argv[4]) == "--post-process-effects" || std::string_view(argv[4]) == "--post-process-4k"))) &&
+        std::string(argv[1]) == "--glass-exposure-consumers-gpu")
+		return RunGlassExposureConsumersGpuContractTests(argv[2], argv[3], argc == 5 ? argv[4] : "") ? 0 : 194;
     if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--terrain-rvt-editor")
         return TestTerrainRvtEditorContract(argv[2], argv[3], argc == 5 ? argv[4] : "") ? 0 : 1;
     if (argc == 5 && (std::string(argv[1]) == "--cloth-editor" || std::string(argv[1]) == "--cloth-play"))
@@ -34233,6 +34571,10 @@ int main(int argc, char** argv)
     if (argc == 5 && std::string(argv[1]) == "--hair-physics-aerodynamics")
         return TestMeshGeometryGpuContract(true, [&](auto& device) {
             TestHairPhysicsAerodynamicsGpu(device, argv[2], argv[3], argv[4]); }, 512) ? 0 : 185;
+    if (argc == 5 && std::string(argv[1]) == "--hair-render-owner-gpu")
+        return TestMeshGeometryGpuContract(true, [&](auto& device) {
+            TestHairRenderOwnerGpu(device, argv[2], argv[3], argv[4]); }, 512,
+            VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 2 && std::string(argv[1]) == "--geometry-query")
 		return TestTriangleGeometryQueryContract() ? 0 : 184;
 	if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--reflection-probe-gpu")
@@ -34296,9 +34638,14 @@ int main(int argc, char** argv)
 			TestRuntimeWorldClearInvalidatesHandlesContract() &&
 			TestRuntimeComponentKeyCanonicalizationContract() &&
 			TestScriptObjectActiveDoesNotOverwriteComponentEnabledContract() &&
-			TestRuntimeWorldCommandBufferContract() ? 0 : 161;
+			TestRuntimeWorldCommandBufferContract() && RunRuntimeSourceChangeContractTests() == 0 ? 0 : 161;
+	if (argc == 2 && std::string(argv[1]) == "--published-gbuffer")
+		return RunPublishedGBufferContractTests() ? 0 : 229;
 	if (argc == 2 && std::string(argv[1]) == "--atmosphere")
 		return TestAtmosphereMathAndDataContract() ? 0 : 144;
+    if(argc==4 && std::string(argv[1])=="--water-simulation-gpu")
+        return RunWaterSimulationGpuContractTests(argv[2],argv[3])?0:195;
+
 	if (argc == 2 && std::string(argv[1]) == "--water-rendering")
 		return TestWaterRenderingRefactorContract() ? 0 : 141;
 	if (argc == 2 && std::string(argv[1]) == "--skin-rendering")
@@ -34344,7 +34691,7 @@ int main(int argc, char** argv)
 	if (argc == 2 && std::string(argv[1]) == "--frame-submit")
 		return TestAsyncComputeSubmitGraphContract() && TestFrameSubmitRetirementContract() ? 0 : 139;
 	if (argc == 2 && std::string(argv[1]) == "--main-camera-visibility")
-		return TestMainCameraVisibilityBackendOwnershipContract() ? 0 : 139;
+		return TestMainCameraVisibilityBackendOwnershipContract() && RunMainCameraPublishedSourcesContractTests() ? 0 : 139;
 	if (argc == 2 && std::string(argv[1]) == "--punctual-shadow-backend")
 		return TestPunctualShadowBackendOwnershipContract() ? 0 : 139;
 	if (argc == 2 && std::string(argv[1]) == "--render-node-transform")
@@ -34376,6 +34723,8 @@ int main(int argc, char** argv)
 		return RunAnimationRenderBindingContractTests() ? 0 : 1;
 	if (argc >= 2 && argc <= 5 && std::string(argv[1]) == "--hair-physics")
 		return RunHairPhysicsContractTests(argc >= 3 ? argv[2] : "", argc >= 4 ? argv[3] : "", argc == 5 ? argv[4] : "") ? 0 : 1;
+	if (argc == 4 && std::string(argv[1]) == "--hair-physics-replay")
+		return RunHairPhysicsReplayContractTests(argv[2], argv[3]);
 	if (argc == 2 && std::string(argv[1]) == "--asset-policies")
 		return TestAssetPolicies() && TestSceneResourceArtifactPrewarmContract() ? 0 : 2;
 	if (argc == 2 && std::string(argv[1]) == "--asset-type-serialization")
@@ -34402,6 +34751,10 @@ int main(int argc, char** argv)
 		return RunNavigationSourceCaptureContractTests() ? 0 : 148;
 	if (argc == 2 && std::string(argv[1]) == "--crowd-contact")
 		return RunCrowdContactContractTests() ? 0 : 148;
+	if (argc == 2 && std::string(argv[1]) == "--crowd-motion")
+		return RunCrowdMotionContractTests() ? 0 : 148;
+	if (argc == 2 && std::string(argv[1]) == "--crowd-playback")
+		return RunCrowdPlaybackContracts() ? 0 : 148;
 	if (argc == 3 && std::string(argv[1]) == "--crowd-contact")
 		return RunCrowdSceneMovementContract(argv[2]) ? 0 : 148;
 	if (argc == 2 && std::string(argv[1]) == "--animation-project-assets")
@@ -34535,6 +34888,8 @@ int main(int argc, char** argv)
 		return TestAnimatorRuntimeCompilerContract() ? 0 : 143;
 	if (argc == 2 && std::string(argv[1]) == "--animation-socket-attachment-authoring")
 		return TestAnimationSocketAttachmentAuthoringContract() ? 0 : 154;
+	if (argc == 2 && std::string(argv[1]) == "--spline-ik")
+		return RunSplineIKContractTests() ? 0 : 129;
 	if (argc == 2 && std::string(argv[1]) == "--procedural-animation")
 		return RunProceduralAnimationContractTests() ? 0 : 129;
 	if (argc == 2 && std::string(argv[1]) == "--retarget-bake")
@@ -34640,6 +34995,13 @@ int main(int argc, char** argv)
 	if (argc == 2 && std::string(argv[1]) == "--point-shadow-atlas-policy")
 		return TestPunctualShadowPayloadCapacity() && TestDualPunctualShadowAtlasOwnership() &&
 			TestPunctualShadowResolutionAndPendingLifecycle() && TestPointShadowAtlasUpdatePolicy() ? 0 : 128;
+	if (argc == 2 && std::string_view(argv[1]) == "--post-process")
+		return TestExposureParameterContract() && TestPostProcessSceneSettingsProjection() ? 0 : 221;
+	if (argc != 1)
+	{
+		std::cerr << "[ForestContractTests] Unknown command or argument count: " << argv[1] << std::endl;
+		return 2;
+	}
 	if (!TestProjectSettingsExplicitSaveContract())
 		return 155;
 	if (!TestSceneMemoryDependencyPlanContract())
@@ -34663,6 +35025,10 @@ int main(int argc, char** argv)
 	if (!TestPointShadowAtlasUpdatePolicy())
 		return 128;
 	if (!RunNavigationAIContractTests())
+		return 148;
+	if (!RunCrowdMotionContractTests())
+		return 148;
+	if (!RunCrowdPlaybackContracts())
 		return 148;
 	if (!RunPcgCoreContractTests())
 		return 203;

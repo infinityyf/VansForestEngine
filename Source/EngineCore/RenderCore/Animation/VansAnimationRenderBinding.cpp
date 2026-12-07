@@ -344,9 +344,9 @@ namespace VansGraphics
 			binding.transformID = renderNode->m_TransformID;
 			bindings.push_back(binding);
 
-			renderNode->m_HasSkeletonBone = false;
-			renderNode->m_AnimationEnabled = false;
-			renderNode->m_VertexDeformationState = VansVertexDeformationState{};
+			renderNode->SetSkeletonBoneEnabled(false);
+			renderNode->SetAnimationEnabled(false);
+			renderNode->SetVertexDeformationState(VansVertexDeformationState{});
 			renderNode->MarkAnimationDescriptorDirty();
 		}
 

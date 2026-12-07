@@ -91,6 +91,8 @@ namespace VansGraphics
 		virtual void InitializeGpuProfiler() {}
 		// 低频诊断：由 RenderThread 在有序事务中读取 backend 管理的内存。
 		virtual VansGpuMemorySnapshot QueryGpuMemorySnapshot() const { return {}; }
+        virtual bool CaptureGpuMemoryAllocationMap(std::string& json,std::string& error)
+        {json.clear();error="GPU allocation-map capture is unavailable on this graphics backend.";return false;}
         virtual bool CaptureFinalDisplay(VansDisplayCapture&,std::string& error)
         {error="Display capture is unavailable on this graphics backend.";return false;}
         virtual bool CaptureGIViews(const std::string&,std::string& error)

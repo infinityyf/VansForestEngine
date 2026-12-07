@@ -42,6 +42,6 @@ void main()
         discard;
     CaptureFoliage foliage = CaptureFoliage(color.rgb * transmission, 0.35, max(roughness, 0.4), 1.0, true);
     vec3 radiance = ShadeCaptureSurface(worldPosition, frame[2], normal, color.rgb, roughness, 0.0,
-        ao * clamp(grassDraw.lighting.y, 0.0, 2.0), max(length(dx), length(dy)), foliage, 1.0);
+        ao * clamp(grassDraw.lighting.y, 0.0, 2.0), max(length(dx), length(dy)), foliage, 1.0, vec3(0.04));
     outColor = vec4(max(radiance, vec3(0.0)), 1.0);
 }

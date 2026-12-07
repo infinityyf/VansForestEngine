@@ -412,13 +412,32 @@ void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surfac
     vec3 V = normalize(cameraPosition.xyz - positionWS);
     if (dot(N, V) < 0.0) N = -N;
 
-    vec3 baseColor = baseColorFactor * SampleTextureOrWhite(baseColorIndex, fragUV);
+    vec4 baseColorSample = baseColorIndex < 0 ? vec4(1.0) :
+        texture(globalPBRTextures[nonuniformEXT(baseColorIndex)], fragUV, MaterialMipBias);
+    vec3 baseColor = baseColorFactor * baseColorSample.rgb;
+    if (payload.values[7].x > 0.5)
+    {
+        if (!evaluateOptics) return;
+        surface.sourceRadiance = baseColor;
+        surface.transmission = vec3(0.0);
+        surface.coverage = alphaCoverage * baseColorSample.a;
+        surface.roughness = 1.0;
+        surface.query.positionAndMinimumDistance = vec4(positionWS, 0.0);
+        surface.query.directionAndMaximumDistance = vec4(-V, 0.0);
+        surface.query.policy = vec4(0.0, 0.0, float(GLASS_REFRACTION_ENVIRONMENT), 0.0);
+        surface.query.environmentRadiance = vec3(0.0);
+        return;
+    }
     float roughness = clamp(roughnessFactor * SampleTextureOrOne(roughnessIndex, fragUV), 0.045, 1.0);
     float thickness = thicknessFactor * SampleTextureOrOne(thicknessIndex, fragUV);
     vec3 reflectionMask = clamp(SampleTextureOrWhite(reflectionIndex, fragUV), vec3(0.0), vec3(1.0));
-    vec3 localReflectionStrength = reflectionStrength * reflectionMask;
-
     vec3 F0 = vec3(DielectricF0FromIor(ior));
+    if (payload.values[5].z > 0.5)
+    {
+        F0 = VansPbrDielectricF0(VansResolvePbrSpecular(payload.values[5].y, reflectionMask.g));
+        if (payload.values[5].y < 0.0) reflectionMask = vec3(reflectionMask.r);
+    }
+    vec3 localReflectionStrength = reflectionStrength * reflectionMask;
     vec3 reflectance = EvaluateDirectionalReflectance(N, V, F0, roughness);
 
 #ifdef VANS_GLASS_FIXED_LIGHTING_MIP
@@ -470,9 +489,12 @@ void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surfac
         mediumTransmittance, inScattering);
 
     vec3 environmentDiffuse = SampleSkyDiffuseCube(PreConvDiffuseEnvironment, N) * baseColor * diffuseFraction;
-    surface.sourceRadiance = environmentDiffuse + reflection + inScattering * transmittedFraction + directDiffuse + directSpecular;
+    int emissiveIndex = int(round(payload.values[5].w));
+    vec3 emissive = max(payload.values[6].rgb, vec3(0.0)) * max(payload.values[6].a, 0.0) *
+        SampleTextureOrWhite(emissiveIndex, fragUV);
+    surface.sourceRadiance = environmentDiffuse + reflection + inScattering * transmittedFraction + directDiffuse + directSpecular + emissive;
     surface.transmission = baseColor * mediumTransmittance * transmittedFraction;
-    surface.coverage = alphaCoverage;
+    surface.coverage = alphaCoverage * baseColorSample.a;
     surface.roughness = roughness;
     surface.query = query;
 }

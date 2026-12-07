@@ -52,12 +52,10 @@ namespace VansGraphics
 
     struct alignas(16) WaveParticleGPU
     {
-        // xy=周期域归一化初始位置，z=归一化包络半径，w=单位 RMS 振幅权重。
-        glm::vec4 positionRadius;
-        // xy=传播方向，z=归一化载波波长，w=初始相位。
-        glm::vec4 directionWave;
-        // x=紧支撑波包的解析零均值补偿系数；其余分量为 std430 对齐填充。
-        glm::vec4 meanCompensation;
+        // xy=周期域位置，z=归一化群速度，w=RMS 权重。
+        glm::vec4 positionSpeed;
+        // xy=级联局部传播方向，z=正负脉冲间距，w=保留对齐。
+        glm::vec4 directionLag;
     };
 
     // WaterGBufferParams GPU struct. Matches water_prepass.vert set=1 binding=0.
@@ -81,12 +79,12 @@ namespace VansGraphics
         glm::vec4 scatteringCoeff;   // rgb=sigma_s
         glm::vec4 absorptionCoeff;   // rgb=sigma_a
         glm::ivec4 detailNormalFlags; // x=enabled, y=active layer count, z=decode mode, w=flip green
-        glm::vec4 detailNormalGlobal; // x=time, y=global strength, z=max slope, w=mip bias
+        glm::vec4 detailNormalGlobal; // x=河流周期内时间，y=global strength，z=max slope，w=mip bias
         glm::vec4 detailLayerUvMotion[VansWaterDetailNormalConfig::MAX_LAYER_COUNT];
         glm::vec4 detailLayerStrengthFade[VansWaterDetailNormalConfig::MAX_LAYER_COUNT];
         glm::ivec4 detailLayerEnabled;
         glm::vec4 effectiveRoughnessParams; // x=mode, y=distance start, z=distance end, w=strength
-        glm::vec4 riverRendering; // x=flow grid metres, y=river wave bound, z=fine wave detail strength
+        glm::vec4 riverRendering; // x=平流周期，y=河流浪高上界，z=细节强度，w=河流波长
     };
 
     // PBRWaterParams GPU struct. Matches PBRWater surface/refraction/volume/composite shaders.
@@ -171,32 +169,22 @@ namespace VansGraphics
         void ReinitializeConfiguredResources();
 
         // ── 每帧更新 ─────────────────────────────────────────────
-        void Update(float deltaTime, const glm::vec3& cameraPos,
+        void Update(std::uint32_t frameSlot, float deltaTime, const glm::vec3& cameraPos,
                 const glm::mat4& viewMatrix, const glm::mat4& vpMatrix,
                 const glm::vec3& mainLightDir = glm::vec3(0.35f, 1.0f, 0.25f),
                 const glm::vec3& mainLightColor = glm::vec3(0.0f));
 
         // ── 波形模拟 ──────────────────────────────────────────────
-        void UpdateWaveSimulation(VansVKCommandBuffer& cmd, float deltaTime);
+        void UpdateWaveSimulation(VansVKCommandBuffer& cmd, std::uint32_t frameSlot);
 
         // ── Water GBuffer Pass（Pass 7）──────────────────────────
-        void RenderWaterGBuffer(VansVKCommandBuffer& cmd, GlobalStateData& globalState);
+        void RenderWaterGBuffer(VansVKCommandBuffer& cmd, GlobalStateData globalState, std::uint32_t frameSlot);
 
         // ── Pre-Water Compute（Pass 8）───────────────────────────
-        void DispatchWaterThicknessCS(VansVKCommandBuffer& cmd);   // W-16: thickness/cross distance
-        void DispatchWaterVolumeCS(VansVKCommandBuffer& cmd);
-        void DispatchWaterVolumeFilterCS(VansVKCommandBuffer& cmd);
-
-        void DispatchWaterSSR(VansVKCommandBuffer& cmd);
-        void DispatchRefractionCS(VansVKCommandBuffer& cmd);
-
-        // ── N-01: Detail Normal compute ───────────────────────────
-
-        // W-12: SSR HZB 延迟绑定（在 HZB 创建后调用）
-        void EnsureSSRDescriptorSet(VansVKImage* hzbImage);
+        void RecordPreCompute(VansVKCommandBuffer& cmd, std::uint32_t frameSlot, VansVKImage* sceneHZB);
 
         // ── Water Composite（Pass 9）─────────────────────────────
-        void RenderWaterComposite(VansVKCommandBuffer& cmd, GlobalStateData& globalState);
+        void RenderWaterComposite(VansVKCommandBuffer& cmd, GlobalStateData globalState, std::uint32_t frameSlot);
 
         // ── 参数 ─────────────────────────────────────────────────
         float GetWaterLevel() const { return m_WaterLevel; }
@@ -262,7 +250,8 @@ namespace VansGraphics
         float m_DetailNormalAnisotropy = 1.0f;
 
         float m_WaterLevel       = 0.0f;
-        float m_Time             = 0.0f;
+        double m_Time            = 0.0;
+        bool m_FlowMapDirty = true;
         bool  m_Initialized      = false;
         bool  m_RiverGeometryBudgetError = false;
         bool  m_DescriptorsReady = false;
@@ -283,7 +272,7 @@ namespace VansGraphics
         VansComputeShader*  m_WaterThicknessShader  = nullptr;  // water_thickness.comp (W-16)
         VansComputeShader*  m_WaterVolumeShader     = nullptr;  // water_volume.comp
         VansComputeShader*  m_WaterVolumeFilterShader = nullptr;
-        VansComputeShader*  m_WaveParticleShader    = nullptr;  // water_wave_particle.comp
+        std::array<VansComputeShader*, 4> m_WaveParticleShaders{};
         VansComputeShader*  m_FlowMapShader         = nullptr;  // water_flowmap.comp
 
         // ── Descriptor Sets：Water GBuffer Pass（Set 1）──────────
@@ -337,14 +326,30 @@ namespace VansGraphics
             VkDescriptorSet compPassSet = VK_NULL_HANDLE;
             std::uint32_t boundGBufferTargetSlot = 0;
             std::uint64_t boundGBufferTargetGeneration = 0;
+            VansVKImage* scenePosition = nullptr;
         };
+        void EnsureSSRDescriptorSet(VansVKImage& hzbImage, const FrameResources& recordingFrame);
+        void DispatchWaterThicknessCS(VansVKCommandBuffer& cmd, const FrameResources& frame);
+        void DispatchRefractionCS(VansVKCommandBuffer& cmd, const FrameResources& frame);
+        void DispatchWaterVolumeCS(VansVKCommandBuffer& cmd, const FrameResources& frame);
+        void DispatchWaterVolumeFilterCS(VansVKCommandBuffer& cmd, const FrameResources& frame);
+        void DispatchWaterSSR(VansVKCommandBuffer& cmd, const FrameResources& frame);
+
         std::array<FrameResources, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameResources;
+        struct ScreenInputs
+        {
+            VkDescriptorImageInfo normal{};
+            VkDescriptorImageInfo depth{};
+            VkDescriptorImageInfo background{};
+        } m_ScreenInputs;
         WaterGBufferParamsGPU m_GBufParamsCache = {};
         uint32_t m_VolumeWidth = 1;
         uint32_t m_VolumeHeight = 1;
 
         // ── 波形贴图：Compute 写入，WaterGBuffer 顶点采样 ─────────
         // Macro displacement cascades: Texture2DArray 256² × MAX_SPECTRUM_CASCADES.
+        VansVKImage m_WaveSplatImage;
+        VansVKImage m_WaveFilterTempImage;
         VansVKImage m_WaveDisplacementImage;
         bool        m_WaveDisplacementReady = false;
         VansVKImage m_WaveDerivativeImage;

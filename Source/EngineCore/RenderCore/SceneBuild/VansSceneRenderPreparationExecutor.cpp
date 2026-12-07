@@ -10,7 +10,7 @@ bool VansSceneRenderPreparationExecutor::PrepareAfterSceneContentLoaded(VansScen
 {
 	if (!scene.PrepareImpactDecalPools()) return false;
 	if (!scene.PrepareCombatSurfaces(device)) return false;
-	device.PreparePBRMaterialData();
+	scene.PrepareMaterialResources(device.GetLogicDevice(), device.GetMaintenanceGraphicsCommandBuffer());
 
 	device.PrepareInstanceTransformData();
 	scene.CreateGlobalDescriptorSet(device.GetLogicDevice());
@@ -29,7 +29,7 @@ bool VansSceneRenderPreparationExecutor::PrepareAfterSceneContentLoaded(VansScen
 	if (!scene.PrepareReflectionProbeRuntime(device))
 		return false;
 	scene.BindWaterSystemGlobalDescriptors();
-	scene.UpdateGlobalTileLightDescriptors();
+	device.PublishGlobalTileLightDescriptors(scene);
 
 	device.PrepareIESProfileData();
 

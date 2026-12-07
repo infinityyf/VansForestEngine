@@ -45,6 +45,9 @@ TexelBlock GetTexelBlock(VansCookedTextureFormat format)
     switch (format)
     {
     case VansCookedTextureFormat::BC3: return {4, 16};
+    case VansCookedTextureFormat::BC1: return {4, 8};
+    case VansCookedTextureFormat::BC4: return {4, 8};
+    case VansCookedTextureFormat::BC5: return {4, 16};
     case VansCookedTextureFormat::RGBA8: return {1, 4};
     case VansCookedTextureFormat::R8: return {1, 1};
     case VansCookedTextureFormat::RG8: return {1, 2};

@@ -1,0 +1,90 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../GI/GIRegionCapacity.h"
+#include "../Common/Common.glsl"
+#include "SSGISurface.glsl"
+#include "SSGILightingConfidence.glsl"
+#include "SSGIClipmapDirections.glsl"
+#include "../GI/GIConsumerParameters.glsl"
+
+// 一组负责一个锚点；几何只预取一次，16个方向共用。
+layout(local_size_x=16,local_size_y=1,local_size_z=1) in;
+layout(set=1,binding=0) uniform sampler2DArray currentDirections;
+layout(set=1,binding=1) uniform sampler2D cacheBaseline;
+layout(set=1,binding=2) uniform sampler2D cacheSurface;
+layout(set=1,binding=3) uniform sampler2D inputPosition;
+layout(set=1,binding=4) uniform sampler2D inputNormal;
+layout(set=1,binding=5) uniform sampler2D inputMaterial;
+layout(set=1,binding=6,rgba16f) writeonly uniform image2DArray filteredDirections;
+layout(set=1,binding=7) uniform ClipmapFilterInfo { GI_CONSUMER_PARAMETER_FIELDS };
+
+const int FilterWidth=5,FilterRadius=FilterWidth/2,FilterTaps=FilterWidth*FilterWidth,FilterCenter=FilterTaps/2;
+const float FilterKernel[5]=float[5](1,4,6,4,1);
+shared vec4 positions[FilterTaps],surfaces[FilterTaps],baselines[FilterTaps];
+shared vec3 angularNormals[FilterTaps];
+shared float translucencies[FilterTaps],materials[FilterTaps],weights[FilterTaps];
+
+void main()
+{
+    ivec2 cache=ivec2(gl_WorkGroupID.xy),cacheSize=textureSize(cacheBaseline,0);
+    if(any(greaterThanEqual(cache,cacheSize)))return;
+    uint lane=gl_LocalInvocationIndex;
+    ivec2 fullSize=max(ivec2(screenSize.xy),ivec2(1));
+    for(uint tap=lane;tap<uint(FilterTaps);tap+=gl_WorkGroupSize.x)
+    {
+        ivec2 offset=ivec2(int(tap)%FilterWidth,int(tap)/FilterWidth)-FilterRadius;
+        ivec2 source=clamp(cache+offset,ivec2(0),cacheSize-1);
+        ivec2 anchor=min(source*SSGI_CLIPMAP_TILE_SIZE+ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET),fullSize-1);
+        positions[tap]=texelFetch(inputPosition,anchor,0);
+        vec4 shading=texelFetch(inputNormal,anchor,0);
+        translucencies[tap]=shading.w;
+        materials[tap]=texelFetch(inputMaterial,anchor,0).z;
+        surfaces[tap]=texelFetch(cacheSurface,source,0);
+        angularNormals[tap]=SSGI_ClipmapFrameNormal(surfaces[tap].xyz,normalize(shading.xyz));
+        baselines[tap]=texelFetch(cacheBaseline,source,0);
+    }
+    barrier();
+    if(abs(baselines[FilterCenter].a)<.5)
+    {imageStore(filteredDirections,ivec3(cache,int(lane)),vec4(0));return;}
+    for(uint tap=lane;tap<uint(FilterTaps);tap+=gl_WorkGroupSize.x)
+    {
+        float weight=0.0;
+        if(abs(baselines[tap].a)>=.5 && abs(materials[tap]-materials[FilterCenter])<.25 &&
+            abs(translucencies[tap]-translucencies[FilterCenter])<.1 &&
+            dot(surfaces[tap].xyz,surfaces[FilterCenter].xyz)>.98)
+        {
+            vec3 centerNormal=angularNormals[FilterCenter],sourceNormal=angularNormals[tap];
+            vec3 tangent,bitangent,sourceTangent,sourceBitangent;
+            BuildTBN(centerNormal,tangent,bitangent);BuildTBN(sourceNormal,sourceTangent,sourceBitangent);
+            // 相同分层测度才混合；不按角域中心插值伪造面积变换。
+            if(SSGI_ClipmapFramesAligned(mat3(tangent,bitangent,centerNormal),mat3(sourceTangent,sourceBitangent,sourceNormal)))
+            {
+                vec3 delta=positions[tap].xyz-positions[FilterCenter].xyz;
+                float tolerance=SSGI_PlaneTolerance(positions[FilterCenter]);
+                float plane=min(SSGI_PlaneWeight(delta,surfaces[FilterCenter].xyz,tolerance),
+                    SSGI_PlaneWeight(delta,surfaces[tap].xyz,tolerance));
+                ivec2 offset=ivec2(int(tap)%FilterWidth,int(tap)/FilterWidth)-FilterRadius;
+                weight=plane*FilterKernel[offset.x+FilterRadius]*FilterKernel[offset.y+FilterRadius];
+            }
+        }
+        weights[tap]=weight;
+    }
+    barrier();
+    vec3 lighting=vec3(0);float coverage=0.0,total=0.0;
+    for(int tap=0;tap<FilterTaps;++tap)
+    {
+        float weight=weights[tap];if(weight<=0.0)continue;
+        ivec2 source=clamp(cache+ivec2(tap%FilterWidth,tap/FilterWidth)-FilterRadius,ivec2(0),cacheSize-1);
+        SSGIClipmapDirection state=SSGI_ReadClipmapDirection(currentDirections,source,lane);
+        // 缺测不等于已确认的零替换；只将真实观测用于空间估计。
+        if(!SSGI_ClipmapDirectionKnown(state))continue;
+        // 同一角域内的随机射线本就会命中不同距离；按这个随机距离拒绝
+        // 邻居会把高亮小光源隔离出来，且把采样结果反过来变成过滤权重。
+        // 接收面边界由前面的双向平面、法线和材质验证统一负责。
+        // 保留每个来源的乘积，不能分别平均B和C后相乘。
+        lighting+=weight*SSGI_ClipmapConditionalLighting(baselines[tap].rgb,state);
+        coverage+=weight*state.coverage;total+=weight;
+    }
+    vec4 result=total>1e-5?vec4(lighting/total,coverage/total):vec4(baselines[FilterCenter].rgb,0);
+    imageStore(filteredDirections,ivec3(cache,int(lane)),result);
+}

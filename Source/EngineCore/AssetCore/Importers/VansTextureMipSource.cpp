@@ -129,15 +129,31 @@ bool VansTextureMipSource::Accept(VansIOCompletion& completion)
     return true;
 }
 
-bool VansTextureMipSource::RequestMipSlice(std::size_t mip, std::uint64_t mipOffset,
-    std::size_t budget, VansTextureMipSlice& slice)
+bool VansTextureMipSource::RequestMipSlices(std::size_t mip, std::uint64_t mipOffset,
+    std::size_t budget, std::vector<VansTextureMipReadSlice>& slices)
 {
+    VansTextureMipSlice slice;
     if (m_State != State::Ready || mip >= m_Mips.size() ||
         !VansTextureArtifact::PlanMipSlice(m_Header.format, m_Mips[mip], mipOffset, budget, slice))
         return false;
 
-    m_Offset = m_Header.dataOffset + m_Mips[mip].offset + mipOffset;
-    m_Size = slice.bytes;
+    const auto start = m_Mips[mip].offset + mipOffset;
+    slices.clear();
+    slices.push_back({static_cast<std::uint32_t>(mip), mipOffset, 0, slice});
+    std::uint64_t end = start + slice.bytes;
+    if (mipOffset + slice.bytes == m_Mips[mip].size)
+        for (auto next = mip + 1; next < m_Mips.size(); ++next)
+        {
+            const auto& entry = m_Mips[next];
+            const auto nextEnd = entry.offset + entry.size;
+            if (nextEnd - start > budget) break;
+            slices.push_back({static_cast<std::uint32_t>(next), 0,
+                static_cast<std::size_t>(entry.offset - start),
+                {0, 0, entry.width, entry.height, static_cast<std::size_t>(entry.size)}});
+            end = nextEnd;
+        }
+    m_Offset = m_Header.dataOffset + start;
+    m_Size = static_cast<std::size_t>(end - start);
     m_State = State::ReadingPayload;
     return true;
 }

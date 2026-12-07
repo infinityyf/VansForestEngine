@@ -8,47 +8,41 @@ namespace
 using Value = VansSerializedValue;
 using Fields = std::vector<std::pair<std::string, Value>>;
 
-template <typename Instance> void ReadTransform(PcgValue::Reader& reader, Instance& instance)
+bool IsDigest(const std::string& text)
 {
-	reader.Vector("position", instance.position);
-	reader.Vector("rotation", instance.rotation);
-	reader.Vector("scale", instance.scale);
+    std::uint64_t digest=0;
+    return VansPcgPointGenerator::ReadPointIdText(text,digest) && VansPcgPointGenerator::PointIdText(digest)==text;
 }
 
-template <typename Instance> void WriteTransform(Fields& fields, const Instance& instance)
+bool IsFixedGrass(const VansPcgLayer& layer,const VansPcgInstanceTile& tile)
 {
-	fields.emplace_back("position", PcgValue::Vector(instance.position));
-	fields.emplace_back("rotation", PcgValue::Vector(instance.rotation));
-	fields.emplace_back("scale", PcgValue::Vector(instance.scale));
+    return layer.category==VansPlantCategory::Grass && tile.fixedCount && !tile.addedCount && !tile.editCount;
 }
 
-void ReadInstances(PcgValue::Reader& reader, const char* field, const std::string& path,
-	std::vector<VansPcgAuthoredInstance>& instances, std::string& error)
+// One container digest per group, then [x,z,block,fixedCount] for each fixed grass tile.
+bool DecodeFixedGrassGroup(const Value& value,VansPcgLayer& layer,std::string& error)
 {
-	const auto* values = reader.Array(field);
-	if (!values) return;
-	for (std::size_t i = 0; i < values->size(); ++i)
-	{
-		VansPcgAuthoredInstance instance;
-		PcgValue::Reader item(&(*values)[i], path + "." + field + "[" + std::to_string(i) + "]", error);
-		item.String("id", instance.id);
-		item.String("variant", instance.variant);
-		ReadTransform(item, instance);
-		item.Finish();
-		instances.push_back(std::move(instance));
-	}
-}
-
-Value WriteInstances(const std::vector<VansPcgAuthoredInstance>& instances)
-{
-	std::vector<Value> result;
-	for (const auto& instance : instances)
-	{
-		Fields fields{ { "id", Value::String(instance.id) }, { "variant", Value::String(instance.variant) } };
-		WriteTransform(fields, instance);
-		result.push_back(Value::Object(std::move(fields)));
-	}
-	return Value::Array(std::move(result));
+    const auto& group=value.arrayItems;
+    if(layer.category!=VansPlantCategory::Grass || group.size()!=2 || group[0].kind!=Value::Kind::String ||
+        !IsDigest(group[0].stringValue) || group[1].kind!=Value::Kind::Array || group[1].arrayItems.empty())
+    {error="Invalid fixed grass tile group in "+layer.id;return false;}
+    for(const auto& item:group[1].arrayItems)
+    {
+        const auto& row=item.arrayItems;
+        if(item.kind!=Value::Kind::Array || row.size()!=4 || row[0].kind!=Value::Kind::Int || row[1].kind!=Value::Kind::Int ||
+            row[2].kind!=Value::Kind::String || row[3].kind!=Value::Kind::Int || row[3].intValue<=0 ||
+            row[3].intValue>std::numeric_limits<std::uint32_t>::max())
+        {error="Invalid fixed grass tile row in "+layer.id;return false;}
+        VansPcgInstanceTileKey key{row[0].intValue,row[1].intValue};
+        VansPcgInstanceTile tile;
+        tile.content=row[2].stringValue;
+        tile.container=group[0].stringValue;
+        tile.fixedCount=static_cast<std::uint32_t>(row[3].intValue);
+        tile.influence=PcgInstanceTileBounds(key);
+        if(!layer.instanceTiles.emplace(key,std::move(tile)).second)
+        {error="Duplicate fixed grass tile in "+layer.id;return false;}
+    }
+    return true;
 }
 }
 
@@ -105,20 +99,25 @@ bool VansPcgRecipeCodec::Decode(const Value& root, VansPcgRecipeAsset& recipe, s
 			auto placement = layerReader.Object("placement");
 			ReadPcgConfigurationFields(placement, layer.placement, VansPcgPlacementConfigurationFields, false);
 			placement.Finish();
-			ReadInstances(layerReader, "fixedInstances", layerPath, layer.fixedInstances, error);
-			ReadInstances(layerReader, "addedInstances", layerPath, layer.addedInstances, error);
-			const auto* overrides = layerReader.Array("overrides");
-			if (overrides) for (std::size_t o = 0; o < overrides->size(); ++o)
-			{
-				VansPcgInstanceOverride edit;
-				PcgValue::Reader editReader(&(*overrides)[o], layerPath + ".overrides[" + std::to_string(o) + "]", error);
-				editReader.String("target", edit.target);
-				editReader.EnumField("kind", edit.kind, { { "remove", VansPcgOverrideKind::Remove }, { "transform", VansPcgOverrideKind::Transform }, { "lock", VansPcgOverrideKind::Lock } });
-				if (edit.kind==VansPcgOverrideKind::Lock) editReader.String("variant",edit.variant);
-				ReadTransform(editReader, edit);
-				editReader.Finish();
-				layer.overrides.push_back(std::move(edit));
-			}
+            const auto* tiles=layerReader.Array("tiles");
+            if(tiles) for(const auto& value:*tiles)
+            {
+                if(value.kind==Value::Kind::Array)
+                {
+                    if(!DecodeFixedGrassGroup(value,layer,error))return false;
+                    continue;
+                }
+                VansPcgInstanceTileKey key;VansPcgInstanceTile tile;
+                PcgValue::Reader entry(&value,layerPath+".tiles",error);
+                entry.IntegerField("x",key.x);entry.IntegerField("z",key.z);
+                entry.String("content",tile.content);entry.String("container",tile.container);
+                if(!IsDigest(tile.container)){error="Invalid PCG tile container digest";return false;}
+                entry.IntegerField("fixedCount",tile.fixedCount);entry.IntegerField("addedCount",tile.addedCount);entry.IntegerField("editCount",tile.editCount);
+                auto influence=entry.Object("influence");influence.Vector("min",tile.influence.min);influence.Vector("max",tile.influence.max);influence.Finish();
+                if(!entry.Finish())return false;
+                if(IsFixedGrass(layer,tile)){error=layerPath+" fixed grass requires a grouped tile directory";return false;}
+                if(!layer.instanceTiles.emplace(key,std::move(tile)).second){error=layerPath+" has duplicate instance tiles";return false;}
+            }
 			layerReader.Finish();
 			region.layers.push_back(std::move(layer));
 		}
@@ -132,9 +131,11 @@ bool VansPcgRecipeCodec::Decode(const Value& root, VansPcgRecipeAsset& recipe, s
 	return true;
 }
 
-bool VansPcgRecipeCodec::Encode(const VansPcgRecipeAsset& recipe, Value& root, std::string& error)
+bool VansPcgRecipeCodec::Encode(const VansPcgRecipeAsset& source, Value& root, std::string& error)
 {
 	error.clear();
+    auto recipe=source;std::vector<VansPcgTileContainer> containers;
+    if(!PackPcgInstanceTiles(recipe,containers,false,error))return false;
 	const auto diagnostics = ValidatePcgRecipe(recipe, false);
 	if (!diagnostics.empty()) { error = diagnostics.front(); return false; }
 	std::vector<Value> regions;
@@ -145,15 +146,29 @@ bool VansPcgRecipeCodec::Encode(const VansPcgRecipeAsset& recipe, Value& root, s
 		{
 			Fields placement;
 			WritePcgConfigurationFields(placement, layer.placement, VansPcgPlacementConfigurationFields, false);
-			std::vector<Value> overrides;
-			for (const auto& edit : layer.overrides)
-			{
-				Fields fields{ { "target", Value::String(edit.target) },
-					{ "kind", Value::String(edit.kind == VansPcgOverrideKind::Remove ? "remove" : edit.kind == VansPcgOverrideKind::Lock ? "lock" : "transform") } };
-				if (edit.kind==VansPcgOverrideKind::Lock) fields.emplace_back("variant",Value::String(edit.variant));
-				WriteTransform(fields, edit);
-				overrides.push_back(Value::Object(std::move(fields)));
-			}
+            std::vector<Value> tiles;
+            std::map<std::string,std::vector<Value>> grassGroups;
+            for(const auto& [key,tile]:layer.instanceTiles)
+            {
+                if(IsFixedGrass(layer,tile))
+                {
+                    if(!(tile.influence==PcgInstanceTileBounds(key))){error="Invalid fixed grass tile influence";return false;}
+                    grassGroups[tile.container].push_back(Value::Array({Value::Int(key.x),Value::Int(key.z),
+                        Value::String(tile.content),Value::Int(tile.fixedCount)}));
+                    continue;
+                }
+                tiles.push_back(Value::Object({{"x",Value::Int(key.x)},{"z",Value::Int(key.z)},
+                    {"content",Value::String(tile.content)},{"container",Value::String(tile.container)},{"fixedCount",Value::Int(tile.fixedCount)},
+                    {"addedCount",Value::Int(tile.addedCount)},{"editCount",Value::Int(tile.editCount)},
+                    {"influence",Value::Object({{"min",PcgValue::Vector(tile.influence.min)},{"max",PcgValue::Vector(tile.influence.max)}})}}));
+            }
+            for(auto& group:grassGroups)
+            {
+                std::vector<Value> fields;
+                fields.push_back(Value::String(group.first));
+                fields.push_back(Value::Array(std::move(group.second)));
+                tiles.push_back(Value::Array(std::move(fields)));
+            }
 			Fields layerFields{
 				{ "id", Value::String(layer.id) }, { "name", Value::String(layer.name) },
 				{ "category", Value::String(layer.category == VansPlantCategory::Grass ? "grass" : "tree") },
@@ -164,8 +179,7 @@ bool VansPcgRecipeCodec::Encode(const VansPcgRecipeAsset& recipe, Value& root, s
                 {"fixedFilter",Value::String(layer.fixedFilter==VansPcgFixedFilter::Coverage?"coverage":"hardExclusions")},
 				{ "placement", Value::Object(std::move(placement)) },
 				{ "budget", Value::Object({ { "maxCandidates", Value::Int(layer.budget.maxCandidates) }, { "maxInstances", Value::Int(layer.budget.maxInstances) } }) },
-				{ "fixedInstances", WriteInstances(layer.fixedInstances) }, { "addedInstances", WriteInstances(layer.addedInstances) },
-				{ "overrides", Value::Array(std::move(overrides)) }
+				{ "tiles", Value::Array(std::move(tiles)) }
 			};
 			if (layer.category == VansPlantCategory::Tree) layerFields.emplace_back("targetCount", Value::Int(layer.targetCount));
 			layers.push_back(Value::Object(std::move(layerFields)));

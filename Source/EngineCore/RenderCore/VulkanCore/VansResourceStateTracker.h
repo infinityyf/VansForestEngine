@@ -13,6 +13,9 @@
 namespace VansGraphics
 {
 	struct VansFrameSubmitNode;
+	class VansFrameSubmitOrchestrator;
+	enum class VansQueueRole : uint8_t;
+	enum class VansSyncPoint : uint8_t;
 
 	struct VansPhysicalResourceIdentity
 	{
@@ -96,8 +99,21 @@ namespace VansGraphics
 		std::string BuildDebugSummary() const;
 
 	private:
-		// 验证仍逐次重算；只复用容器节点和边数组，不保留输入视图或可达结果。
+		friend class VansFrameSubmitOrchestrator;
+		void ResetValidation();
+		bool ValidateAndAppend(const std::vector<VansFrameSubmitNode>& nodes, std::string* error);
+		struct ResourceAccessState
+		{
+			size_t nodeIndex = 0;
+			size_t resourceIndex = 0;
+			size_t stateIndex = 0;
+		};
+		// 只有提交图 owner 可追加不可变前缀；不保存可能被 vector 扩容失效的输入指针或视图。
 		std::pmr::unsynchronized_pool_resource m_ScratchAllocator;
+		std::pmr::unordered_map<std::string, ResourceAccessState> m_LastAccesses{ &m_ScratchAllocator };
+		std::pmr::unordered_map<VansSyncPoint, size_t> m_SyncProducers{ &m_ScratchAllocator };
+		std::pmr::unordered_map<VansQueueRole, size_t> m_PreviousQueueNode{ &m_ScratchAllocator };
+		size_t m_ValidatedNodeCount = 0;
 		std::vector<std::vector<size_t>> m_DependencyEdges;
 		std::vector<VansTrackedResourceState> m_States;
 	};

@@ -7,6 +7,7 @@
 #include "../Common/CameraData.glsl"
 #include "../SSGI/SSGISurface.glsl"
 #include "../SSGI/SSGILightingConfidence.glsl"
+#include "../SSGI/SSGIClipmapLayout.h"
 #include "../GI/GIReceiverOrigin.glsl"
 #include "../BRDF/ReflectionProbeData.glsl"
 
@@ -17,7 +18,7 @@ layout(set = 1, binding = 1) uniform sampler2D inputDepth;
 layout(set = 1, binding = 2) uniform sampler2D inputPosition;
 layout(set = 1, binding = 3) uniform sampler2D inputMaterial;
 layout(set = 1, binding = 4) uniform samplerCube inputSkyDiffuse;
-layout(set = 1, binding = 5, rgba16f) uniform image2D outputRadiance;
+layout(set = 1, binding = 5, rgba16f) uniform image2D outputBaseline;
 layout(set = 1, binding = 6, rgba16f) writeonly uniform image2D outputSurface;
 
 #include "../GI/GIConsumerParameters.glsl"
@@ -61,50 +62,12 @@ GIProbeState LoadScreenCacheProbeState(uint regionIndex, uint address)
 #include "../GI/GIReceiverVisibilityRead.glsl"
 #include "../GI/GIProbeCommon.glsl"
 
-const int SSGI_PROBE_CACHE_TILE_SIZE = 4;
-const int SSGI_PROBE_CACHE_TILE_SHIFT = 2;
-const float SSGI_TRACE_MAX_DISTANCE = 32.0;
 // 世界原点已经偏移；不再按整像素切掉近场辐亮度。
 const float SSGI_TRACE_BASE_PIXEL_STEP = 0.0;
 const int SSGI_TRACE_ITERATION_BUDGET = 128;
-const float SSGI_STABLE_WORLD_SEED_SCALE = 16.0;
-// 四分之一分辨率缓存每个 texel 使用2条渐进R2射线，即0.125ray/pixel。
-// 保留原有历史重投影与时域滤波，降低每帧屏幕追踪量。
-const uint SSGI_PROBE_RAY_COUNT = 2u;
-// 每帧按实际射线数推进，在完整512点序列上积累。
-
-vec3 CosineWeightedDirection(vec2 u, mat3 TBN)
-{
-    float phi = TWO_PI * u.x;
-    float r = sqrt(u.y);
-    float x = r * cos(phi);
-    float y = r * sin(phi);
-    // TBN 的列依次为切线、副切线、法线，余弦半球必须朝向局部 +Z。
-    float z = sqrt(max(0.0, 1.0 - x * x - y * y));
-    return TBN * vec3(x, y, z);
-}
-
-uint StableScreenProbeSeed(vec3 worldPosition, vec3 normal)
-{
-    // Screen Probe 不能像高 spp 路径一样每帧完全随机换方向，否则一个
-    // 高亮命中会被放大成随镜头移动闪烁的 4x4 亮块。按世界空间量化位置
-    // 和几何法线生成固定基准种子，时域在完整低差异序列中前进。
-    ivec3 positionCell = ivec3(floor(
-        worldPosition * SSGI_STABLE_WORLD_SEED_SCALE));
-    ivec3 normalCell = ivec3(round(clamp(normal, vec3(-1.0), vec3(1.0)) * 31.0));
-    uvec3 p = uvec3(positionCell);
-    uvec3 n = uvec3(normalCell + ivec3(32));
-    uint seed = p.x * 0x8da6b343u;
-    seed ^= p.y * 0xd8163841u;
-    seed ^= p.z * 0xcb1ab31fu;
-    seed ^= n.x * 0x165667b1u;
-    seed ^= n.y * 0xa24baed5u;
-    seed ^= n.z * 0x9fb21c65u;
-    seed ^= seed >> 16u;
-    seed *= 0x7feb352du;
-    seed ^= seed >> 15u;
-    return seed;
-}
+// 按上一接受帧的方向照明划分互不重叠的完整余弦域。
+// Advance a progressive fixed-point sequence by the actual ray count.
+#include "SSGIClipmapHistory.glsl"
 
 vec3 ComputeCacheGeometricNormal(
     ivec2 pixelCoord,
@@ -147,165 +110,221 @@ vec4 SampleRegionDDGI(uint regionIndex, vec3 worldPosition, GIReceiverNormals no
 
 #include "../SSGI/SSGIFallback.glsl"
 
-void main()
-{
-    ivec2 cacheCoord = ivec2(gl_GlobalInvocationID.xy);
-    // The CPU allocates the cache from this same immutable render extent.
-    // Reconstructing both extents removes imageSize/textureSize from every
-    // cache invocation while preserving the exact ceil(fullSize / 4) rule.
-    ivec2 fullSize = max(ivec2(screenSize.xy), ivec2(1));
-    ivec2 cacheSize =
-        (fullSize + ivec2(SSGI_PROBE_CACHE_TILE_SIZE - 1)) >>
-        ivec2(SSGI_PROBE_CACHE_TILE_SHIFT);
-    if (any(greaterThanEqual(cacheCoord, cacheSize)))
-        return;
 
-    ivec2 anchorCoord = min(
-        cacheCoord * SSGI_PROBE_CACHE_TILE_SIZE +
-            ivec2(SSGI_PROBE_CACHE_TILE_SIZE / 2),
-        fullSize - 1);
-    float rawDepth = texelFetch(inputDepth, anchorCoord, 0).r;
-    if (rawDepth >= 0.9999)
+layout(set=1,binding=SSGI_CLIPMAP_STATISTICS_BINDING,std430) buffer ClipmapSamplingStatistics
+{
+    uvec4 identity;
+    uint counters[12];
+} samplingStatistics;
+shared uint localStatistics[12];
+
+void SSGI_UpdateClipmapAnchor()
+{
+    ivec2 cache=ivec2(gl_GlobalInvocationID.xy), fullSize=max(ivec2(screenSize.xy),ivec2(1));
+    ivec2 cacheSize=(fullSize+ivec2(SSGI_CLIPMAP_TILE_SIZE-1))/SSGI_CLIPMAP_TILE_SIZE;
+    if(any(greaterThanEqual(cache,cacheSize)))return;
+    ivec2 anchor=min(cache*SSGI_CLIPMAP_TILE_SIZE+ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET),fullSize-1);
+    SSGIClipmapDirection states[SSGI_CLIPMAP_DIRECTION_COUNT];
+    if(texelFetch(inputDepth,anchor,0).r>=.9999)
     {
-        imageStore(outputRadiance, cacheCoord, vec4(0.0));
-        imageStore(outputSurface, cacheCoord, vec4(0.0, 1.0, 0.0, FarPlane));
+        atomicAdd(localStatistics[3],1u);
+        for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)states[bin]=SSGI_EmptyClipmapDirection();
+        SSGI_StoreClipmapDirections(cache,states);
+        imageStore(outputBaseline,cache,vec4(0));
+        imageStore(outputSurface,cache,vec4(0,1,0,FarPlane));
         return;
     }
-
-    vec4 normalData = texelFetch(inputNormal, anchorCoord, 0);
-    vec3 shadingNormal = normalize(normalData.xyz);
-    vec4 positionData = texelFetch(inputPosition, anchorCoord, 0);
-    vec3 worldPosition = positionData.xyz;
-    float anchorFootprint;
-    vec3 geometricNormal = ComputeCacheGeometricNormal(
-        anchorCoord, fullSize, worldPosition, normalData.xyz, anchorFootprint);
-    int materialId = int(round(texelFetch(inputMaterial, anchorCoord, 0).z));
-    bool vegetationMaterial = materialId == MATERIAL_ID_TREE;
-    float vegetationTranslucency = vegetationMaterial
-        ? clamp(normalData.w, 0.0, 1.0)
-        : 0.0;
-    GI_SetReceiverVisibility(anchorCoord, positionData, geometricNormal, float(materialId), anchorFootprint);
-    // 缓存只保留一个成功帧：相位由既有 SSGI 历史 owner 推进，拒绝帧后强制完整刷新。
-    // 同屏锚点的世界位置、法线、材质和遮挡证据一致时才保留；移动/显隐及强光变化立即更新。
-    uint schedule=uint(lightingMaximum.w);
-    uint parity=uint(cacheCoord.x+cacheCoord.y)&1u;
-    bool strongLighting=lightingMinimum.w>=.5 && SSGI_LightingResponseAt(worldPosition);
-    if(schedule>=4u && historyFrameParams.x>=.5 && !strongLighting && parity!=(schedule&1u))
+    vec4 normalData=texelFetch(inputNormal,anchor,0),position=texelFetch(inputPosition,anchor,0);
+    vec3 shading=normalize(normalData.xyz);float footprint;
+    vec3 geometry=ComputeCacheGeometricNormal(anchor,fullSize,position.xyz,shading,footprint);
+    float material=round(texelFetch(inputMaterial,anchor,0).z);
+    float translucency=VansIsThinFoliageMaterial(material)?clamp(normalData.w,0.0,1.0):0.0;
+    GI_SetReceiverVisibility(anchor,position,geometry,material,footprint);
+    // 缓存方向属于稳定的几何表面；材质法线只参与BRDF测度。
+    vec3 frameNormal=SSGI_ClipmapFrameNormal(geometry,shading),tangent,bitangent;
+    BuildTBN(frameNormal,tangent,bitangent);mat3 basis=mat3(tangent,bitangent,frameNormal);
+    SSGI_LoadClipmapDirections(anchor,fullSize,position,geometry,shading,material,footprint,basis,states);
+    uint knownHistory=0u;
+    for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+        if(SSGI_ClipmapDirectionKnown(states[bin]))++knownHistory;
+    atomicAdd(localStatistics[7],knownHistory);
+    bool lightingChanged=SSGI_LightingResponseAt(position.xyz);
+    bool hardLighting=lightingChanged && lightingMinimum.w>=.5;
+    uint schedule=uint(lightingMaximum.w),parity=uint(cache.x+cache.y)&1u;
+    if(schedule>=4u && historyFrameParams.x>=.5 && !hardLighting && parity!=(schedule&1u))
     {
-        vec4 previous=texelFetch(inputHistorySurface,anchorCoord,0);
-        float coordinate=max(max(abs(worldPosition.x),abs(worldPosition.y)),abs(worldPosition.z));
-        float tolerance=max(anchorFootprint*1.5,max(.00001,coordinate*2.3841858e-7));
-        bool stable=SSGI_HistorySurfaceMatches(previous,positionData,geometricNormal,shadingNormal,float(materialId),anchorFootprint) &&
-            dot(SSGI_DecodeNormal(vec2(uint(previous.w)&255u,(uint(previous.w)>>8u)&255u)/255.0),shadingNormal)>=.995 &&
-            length(previous.xyz-worldPosition)<=tolerance;
+        vec4 previous=texelFetch(inputHistorySurface,anchor,0);
+        float coordinate=max(max(abs(position.x),abs(position.y)),abs(position.z));
+        float tolerance=max(footprint*1.5,max(.00001,coordinate*2.3841858e-7));
+        bool stable=SSGI_HistorySurfaceMatches(previous,position,geometry,shading,material,footprint) &&
+            dot(SSGI_DecodeSurfaceNormal(previous),shading)>=.995 && length(previous.xyz-position.xyz)<=tolerance;
         if(receiverRecordValid)
         {
             uint before=floatBitsToUint(receiverRecord.anchor.w);
             stable=stable && all(equal(receiverRecord.metadata.zw,uvec2(before&65535u,before>>16u)));
         }
-        if(stable)
+        vec4 baseline=imageLoad(outputBaseline,cache);
+        if(stable && abs(baseline.a)>=.5 && !any(isnan(baseline)) && !any(isinf(baseline)))
         {
-            vec4 retained=imageLoad(outputRadiance,cacheCoord);
-            if(abs(retained.a)>=.5 && !any(isnan(retained)) && !any(isinf(retained)))
-            {
-                // 纠正是事件而不是辐照度本身，保留旧 RGB 时不能再次传播上一帧的纠正脉冲。
-                retained.a=SSGI_EncodeLightingSignal(SSGI_DecodeLightingSignal(retained.a,true).x,0.0,true);
-                imageStore(outputRadiance,cacheCoord,retained);
-                imageStore(outputSurface,cacheCoord,vec4(geometricNormal,positionData.w));
-                return;
-            }
+            baseline.a=SSGI_EncodeLightingSignal(0.0,0.0,true);
+            imageStore(outputBaseline,cache,baseline);
+            imageStore(outputSurface,cache,vec4(geometry,position.w));
+            atomicAdd(localStatistics[2],1u);
+            atomicAdd(localStatistics[8],knownHistory);
+            SSGI_StoreClipmapDirections(cache,states);
+            return;
         }
     }
-    vec3 fallbackIrradiance = SSGI_EvaluateFallback(
-        worldPosition, GIReceiverNormals(geometricNormal, shadingNormal), vegetationTranslucency);
-    vec3 accumulatedIrradiance = vec3(0.0);
-    float screenHitConfidence = 0.0;
-
-    // Lumen 风格的屏幕查询缓存：昂贵的 Hi-Z trace 只在每个 4x4 screen
-    // probe 的代表像素执行一次；全分辨率阶段仅做法线/深度引导重建。
-    vec3 startPosition = worldPosition + shadingNormal * GI_ReceiverScreenBias();
-    vec3 tangent;
-    vec3 bitangent;
-    BuildTBN(shadingNormal, tangent, bitangent);
-    mat3 TBN = mat3(tangent, bitangent, shadingNormal);
-    uint rseed = StableScreenProbeSeed(worldPosition, geometricNormal);
-    uint sequenceBase = (uint(FrameIndex) * SSGI_PROBE_RAY_COUNT) & 511u;
-    float maxTraceDistance = clamp(
-        regionInfo.y, 1.0, min(FarPlane, SSGI_TRACE_MAX_DISTANCE));
-    float fadeStartRatio = clamp(regionInfo.z, 0.05, 0.99);
-    for (uint rayIndex = 0u; rayIndex < SSGI_PROBE_RAY_COUNT; ++rayIndex)
+    atomicAdd(localStatistics[1],1u);
+    atomicAdd(localStatistics[0],SSGI_CLIPMAP_RAY_COUNT);
+    // 一次锚点查询，所有方向共用；保留薄叶正背面与完整DDGI回退。
+    vec3 baseline=SSGI_EvaluateFallback(position.xyz,GIReceiverNormals(geometry,shading),translucency);
+    float guide[SSGI_CLIPMAP_DIRECTION_COUNT],probabilities[SSGI_CLIPMAP_DIRECTION_COUNT];
+    vec3 measured[SSGI_CLIPMAP_DIRECTION_COUNT];
+    float coverage[SSGI_CLIPMAP_DIRECTION_COUNT],count[SSGI_CLIPMAP_DIRECTION_COUNT];
+    float inverseProbability[SSGI_CLIPMAP_DIRECTION_COUNT],sourceResponse[SSGI_CLIPMAP_DIRECTION_COUNT];
+    bool rejected[SSGI_CLIPMAP_DIRECTION_COUNT];
+    for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
     {
-        // 连续 R2 序列点在余弦加权半球上分布良好；种子依然是表面稳定的，
-        // 所以增加采样数不会重新引入镜头移动时的随机闪烁。
-        vec2 noise = R2Sequence(int(
-            (rseed + sequenceBase + rayIndex) & 511u));
-        vec3 direction = CosineWeightedDirection(noise, TBN);
-        vec3 rayIrradiance = fallbackIrradiance;
-        float rayScreenConfidence = 0.0;
-        HiZTraceResult traceResult = TraceHiZ_UV_Bounded(
-            hizDepth,
-            ViewMatrix,
-            ProjectionMatrix,
-            startPosition,
-            direction,
-            maxTraceDistance,
-            SSGI_TRACE_BASE_PIXEL_STEP,
-            0.02,
-            SSGI_TRACE_ITERATION_BUDGET,
-            max(0.0001, 2.3841858e-7 * float(max(fullSize.x, fullSize.y))));
-
-        if (traceResult.hit && historyFrameParams.x >= 0.5)
+        measured[bin]=vec3(0);
+        coverage[bin]=0.0;count[bin]=0.0;rejected[bin]=false;
+        inverseProbability[bin]=0.0;sourceResponse[bin]=0.0;
+    }
+    // 每锚点两接受帧刷新一次；每8次刷新中的两次依次覆盖16个方向。
+    // 最坏16接受帧必有真实观测，避免随机缺测到期造成与PDF相关的历史删失偏差。
+    // 直接复用本次8-ray预算，补测帧不再计算重要性分层。
+    uint sweepPhase=(schedule>>1u)%(SSGI_CLIPMAP_SAMPLING_PERIOD/2u);
+    bool sweep=hardLighting || sweepPhase<SSGI_CLIPMAP_DIRECTION_COUNT/SSGI_CLIPMAP_RAY_COUNT;
+    if(hardLighting)sweepPhase=schedule&1u;
+    uint strata[SSGI_CLIPMAP_RAY_COUNT];
+    if(!sweep)
+    {
+        vec3 localShading=transpose(basis)*shading;
+        for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
         {
-            vec2 hitUV = traceResult.uv;
-            ivec2 hitCoord = clamp(ivec2(hitUV * vec2(fullSize)), ivec2(0), fullSize - 1);
-            vec3 hitNormal = normalize(texelFetch(inputNormal, hitCoord, 0).xyz);
-            if (dot(hitNormal, -direction) > 0.0)
+            float value=SSGI_ClipmapGuideValue(states[bin],baseline);
+            guide[bin]=value>=0.0?value*SSGI_ProbeCosineMeasureRatio(localShading,bin):value;
+        }
+        SSGI_ProbeGuideProbabilities(guide,probabilities);
+        SSGI_ProbeGuideStrata(probabilities,strata);
+    }
+    // 每个屏幕锚点独立打散；世界位置粗量化会让相邻探针重复同一组射线，
+    // 形成空间滤波无法平均掉的相关亮团。表面历史仍按世界位置验证。
+    uint seed=uint(cache.x)+uint(cache.y)*uint(imageSize(outputBaseline).x);
+    uvec2 scramble=SSGI_ProbeFrameScramble(seed,uint(FrameIndex));
+    vec3 start=position.xyz+shading*GI_ReceiverScreenBias();
+    float maximum=min(regionInfo.y,FarPlane);
+    for(uint ray=0u;ray<SSGI_CLIPMAP_RAY_COUNT;++ray)
+    {
+        // 硬照明变化两接受帧覆盖全部16个bin，保持既有8-ray预算。
+        uint stratum=sweep?1u<<(ray+SSGI_CLIPMAP_RAY_COUNT*sweepPhase):strata[ray];
+        vec2 uv=SSGI_ProbeStratumUV(SSGI_ProbeSampleUV(scramble,ray),stratum);
+        uint bin=SSGI_ProbeGuideBin(uv);vec3 direction=basis*SSGI_ProbeCosineDirection(uv);
+        HiZTraceResult trace=TraceHiZ_UV_Bounded(hizDepth,ViewMatrix,ProjectionMatrix,start,direction,
+            maximum,SSGI_TRACE_BASE_PIXEL_STEP,.02,SSGI_TRACE_ITERATION_BUDGET,
+            max(.0001,2.3841858e-7*float(max(fullSize.x,fullSize.y))));
+        bool observed=!trace.hit;
+        vec3 screen=vec3(0);float replacement=0.0;
+        if(trace.hit && historyFrameParams.x>=.5)
+        {
+            ivec2 hit=clamp(ivec2(trace.uv*vec2(fullSize)),ivec2(0),fullSize-1);
+            vec3 hitNormal=normalize(texelFetch(inputNormal,hit,0).xyz);
+            if(dot(hitNormal,-direction)>0.0)
             {
-                vec4 hitPosition = texelFetch(inputPosition, hitCoord, 0);
-                vec3 hitWorldPosition = hitPosition.xyz;
-                float hitFootprint;
-                vec3 hitGeometry = ComputeCacheGeometricNormal(hitCoord, fullSize, hitWorldPosition, hitNormal, hitFootprint);
-                float hitMaterial = texelFetch(inputMaterial, hitCoord, 0).z;
-                vec2 hitMotion = texelFetch(inputMotionVector, hitCoord, 0).xy;
-                vec2 lastColorUV = (vec2(hitCoord) + 0.5) / vec2(fullSize) - hitMotion + historyFrameParams.yz;
-                ivec2 historyCoord = ivec2(floor(lastColorUV * vec2(fullSize)));
-                vec4 lastClip = LastVPMatrix * vec4(hitWorldPosition, 1.0);
-                bool colorValid = lastClip.w > 0.0 && hitPosition.w > 0.0 &&
-                    all(greaterThanEqual(lastColorUV, vec2(0.0))) && all(lessThan(lastColorUV, vec2(1.0)));
-                if (colorValid)
-                    colorValid = SSGI_HistorySurfaceMatches(texelFetch(inputHistorySurface, historyCoord, 0),
-                        hitPosition, hitGeometry, hitNormal, hitMaterial, hitFootprint);
-                if (colorValid)
+                vec4 hitPosition=texelFetch(inputPosition,hit,0);float hitFootprint;
+                vec3 hitGeometry=ComputeCacheGeometricNormal(hit,fullSize,hitPosition.xyz,hitNormal,hitFootprint);
+                float hitMaterial=texelFetch(inputMaterial,hit,0).z;
+                vec2 historyUV=(vec2(hit)+.5)/vec2(fullSize)-texelFetch(inputMotionVector,hit,0).xy+historyFrameParams.yz;
+                bool valid=(LastVPMatrix*vec4(hitPosition.xyz,1)).w>0.0 && hitPosition.w>0.0 &&
+                    all(greaterThanEqual(historyUV,vec2(0))) && all(lessThan(historyUV,vec2(1)));
+                ivec2 previous=ivec2(floor(historyUV*vec2(fullSize)));
+                if(valid)
                 {
-                    // 已通过表面、运动和历史验证；有效命中的能量不能由 DDGI 亮度重新裁定。
-                    vec3 screenIrradiance = max(texelFetch(inputColor, historyCoord, 0).rgb, vec3(0.0));
-                    float hitDistance = length(hitWorldPosition - startPosition);
-                    float screenTraceWeight = 1.0 - smoothstep(
-                        maxTraceDistance * fadeStartRatio,
-                        maxTraceDistance,
-                        hitDistance);
-                    rayIrradiance = mix(
-                        fallbackIrradiance, screenIrradiance, screenTraceWeight);
-                    rayScreenConfidence = screenTraceWeight;
+                    vec4 previousSurface=texelFetch(inputHistorySurface,previous,0);
+                    valid=SSGI_HistorySurfaceMatches(previousSurface,hitPosition,hitGeometry,hitNormal,hitMaterial,hitFootprint);
+                    // 同一重投影表面的像素中心会随jitter移动。不能把已经通过
+                    // 几何验证的切向偏移再次解释成源运动并清空成熟方向历史。
+                    // 源失配才立即撤销旧贡献，照明变化仍走独立的光照响应。
+                    if(!valid && previousSurface.w>=65536.0 && previousSurface.w<=16777215.0 &&
+                        !any(isnan(previousSurface.xyz)) && !any(isinf(previousSurface.xyz)))sourceResponse[bin]=1.0;
+                }
+                if(valid)
+                {
+                    screen=texelFetch(inputColor,previous,0).rgb;
+                    observed=!any(isnan(screen)) && !any(isinf(screen));
+                    if(observed)
+                    {
+                        screen=max(screen,vec3(0));
+                        replacement=1.0-smoothstep(maximum*regionInfo.z,maximum,length(hitPosition.xyz-start));
+                    }
                 }
             }
         }
-
-        accumulatedIrradiance += rayIrradiance;
-        screenHitConfidence += rayScreenConfidence;
+        if(!trace.hit)atomicAdd(localStatistics[5],1u);
+        if(!observed)
+        {
+            atomicAdd(localStatistics[6],1u);rejected[bin]=true;
+            // 已追踪但没有可靠屏幕替换时v=0；这不同于从未观测的方向。
+            screen=vec3(0);replacement=0.0;
+        }
+        if(trace.hit && replacement>0.0)atomicAdd(localStatistics[4],1u);
+        float maximumSource=max(max(screen.r,screen.g),screen.b);
+        if(maximumSource>0.0)
+        {
+            atomicMax(localStatistics[9],floatBitsToUint(maximumSource));
+            if(replacement>0.0)atomicMax(localStatistics[10],floatBitsToUint(maximumSource*replacement/float(SSGI_CLIPMAP_DIRECTION_COUNT)));
+        }
+        measured[bin]+=screen*replacement;coverage[bin]+=replacement;
+        count[bin]+=1.0;
+        inverseProbability[bin]+=float(bitCount(stratum));
     }
+    float response=lightingChanged?lightingMinimum.w:0.0;
+    vec3 integrated=vec3(0),motionCorrection=vec3(0);float integratedCoverage=0.0;uint knownOutput=0u;
+    for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+    {
+        vec3 previousLighting=SSGI_ClipmapConditionalLighting(baseline,states[bin]);
+        if(rejected[bin])atomicAdd(localStatistics[11],1u);
+        if(count[bin]>0.0)
+        {
+            vec3 nextScreen=measured[bin]/count[bin];float nextCoverage=coverage[bin]/count[bin];
+            float oldCount=SSGI_ClipmapDirectionKnown(states[bin])?states[bin].observations:0.0;
+            float alpha=SSGI_ClipmapObservationWeight(oldCount,inverseProbability[bin],
+                max(response,sourceResponse[bin]));
+            states[bin].screen=mix(states[bin].screen,nextScreen,alpha);
+            states[bin].coverage=mix(states[bin].coverage,nextCoverage,alpha);
+            states[bin].observations=min(oldCount+count[bin],SSGI_CLIPMAP_MAX_OBSERVATIONS);states[bin].age=0.0;
+        }
+        if(SSGI_ClipmapDirectionKnown(states[bin]))++knownOutput;
+        vec3 lighting=SSGI_ClipmapConditionalLighting(baseline,states[bin]);
+        integrated+=lighting/float(SSGI_CLIPMAP_DIRECTION_COUNT);
+        motionCorrection+=(lighting-previousLighting)*sourceResponse[bin]/float(SSGI_CLIPMAP_DIRECTION_COUNT);
+        integratedCoverage+=states[bin].coverage/float(SSGI_CLIPMAP_DIRECTION_COUNT);
+    }
+    atomicAdd(localStatistics[8],knownOutput);
+    float correction=SSGI_ContributionResponse(integrated,
+        receiverLightingCorrection*(1.0-integratedCoverage)+motionCorrection);
+    // RGB只保存本锚点世界基线，屏幕观测由方向状态独立保存。
+    imageStore(outputBaseline,cache,vec4(baseline,SSGI_EncodeLightingSignal(0.0,correction,true)));
+    imageStore(outputSurface,cache,vec4(geometry,max(position.w,NearPlane)));
+    SSGI_StoreClipmapDirections(cache,states);
+}
 
-    vec3 irradiance = accumulatedIrradiance / float(SSGI_PROBE_RAY_COUNT);
-    screenHitConfidence /= float(SSGI_PROBE_RAY_COUNT);
-
-    // Keep the cache surface depth identical to the full-resolution consumer:
-    // all deferred GBuffer writers already publish positive linear depth in w.
-    float linearDepth = max(positionData.w, NearPlane);
-    // 只传递实际参与最终积分的 DDGI 贡献纠正，可靠屏幕命中不受无关缺项影响。
-    float lightingResponse = SSGI_ContributionResponse(irradiance,
-        receiverLightingCorrection * (1.0 - screenHitConfidence));
-    imageStore(outputRadiance, cacheCoord,
-        vec4(max(irradiance, vec3(0.0)), SSGI_EncodeLightingSignal(screenHitConfidence, lightingResponse, true)));
-    imageStore(outputSurface, cacheCoord,
-        vec4(geometricNormal, linearDepth));
+void main()
+{
+    uint lane=gl_LocalInvocationIndex;
+    if(lane==0u && all(equal(gl_WorkGroupID,uvec3(0))))
+    {
+        samplingStatistics.identity.z=SSGI_CLIPMAP_RAY_COUNT;
+        samplingStatistics.identity.w=SSGI_CLIPMAP_DIRECTION_COUNT;
+    }
+    if(lane<12u)localStatistics[lane]=0u;
+    barrier();
+    SSGI_UpdateClipmapAnchor();
+    barrier();
+    // 按线程组归并，普通渲染只在原有帧槽退休后读取64字节。
+    if(lane<12u)
+    {
+        if(lane==9u || lane==10u)atomicMax(samplingStatistics.counters[lane],localStatistics[lane]);
+        else atomicAdd(samplingStatistics.counters[lane],localStatistics[lane]);
+    }
 }

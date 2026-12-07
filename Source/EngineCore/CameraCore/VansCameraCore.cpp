@@ -49,6 +49,42 @@ glm::vec3 LookRotationDegrees(const glm::vec3& from, const glm::vec3& to,
 
 }
 
+glm::vec3 VansCameraForward(const glm::vec3& rotationDegrees)
+{
+	const glm::vec3 angles = glm::radians(rotationDegrees);
+	return { std::cos(angles.y) * std::cos(angles.x), std::sin(angles.x),
+		std::sin(angles.y) * std::cos(angles.x) };
+}
+
+glm::vec3 VansCameraUp(const glm::vec3& rotationDegrees)
+{
+	const glm::vec3 forward = VansCameraForward(rotationDegrees);
+	// The horizontal right vector remains defined even at a vertical pitch.
+	const float yaw = glm::radians(rotationDegrees.y);
+	const glm::vec3 right(-std::sin(yaw), 0.0f, std::cos(yaw));
+	const glm::vec3 up = glm::normalize(glm::cross(right, forward));
+	return glm::angleAxis(glm::radians(rotationDegrees.z), forward) * up;
+}
+
+glm::vec3 VansCameraLookRotation(const glm::vec3& direction, const glm::vec3& up,
+	const glm::vec3& fallback)
+{
+	if (!Finite(direction) || !Finite(up) || glm::dot(direction, direction) < 1e-10f)
+		return fallback;
+	const glm::vec3 forward = glm::normalize(direction);
+	glm::vec3 result(glm::degrees(std::asin(std::clamp(forward.y, -1.0f, 1.0f))),
+		glm::degrees(std::atan2(forward.z, forward.x)), 0.0f);
+	const glm::vec3 projectedUp = up - forward * glm::dot(up, forward);
+	if (glm::dot(projectedUp, projectedUp) > 1e-10f)
+	{
+		const glm::vec3 baseUp = VansCameraUp(result);
+		const glm::vec3 wantedUp = glm::normalize(projectedUp);
+		result.z = glm::degrees(std::atan2(glm::dot(glm::cross(baseUp, wantedUp), forward),
+			glm::dot(baseUp, wantedUp)));
+	}
+	return result;
+}
+
 bool VansValidateCameraLensLimits(
 	const VansCameraLensLimits& limits,
 	std::string& error)
@@ -713,13 +749,14 @@ void VansCameraRuntime::ReportResolvedClamp(
 	VANS_LOG_WARN("[CameraCore] resolved view: " << diagnostic);
 }
 
-VansResolvedCameraView VansCameraRuntime::ResolveView(VansCameraViewId view)
+VansResolvedCameraView VansCameraRuntime::ResolveView(VansCameraViewId view,
+    VansCameraContributionDomainId excludedDomain)
 {
 	if (!view) view = MainView();
 	VansResolvedCameraView result;
 	result.view = view;
 	result.snapshot = BaseFor(view);
-	std::vector<ContributionSnapshot> contributions = SnapshotContributions(view);
+	std::vector<ContributionSnapshot> contributions = SnapshotContributions(view, excludedDomain);
 	std::stable_sort(contributions.begin(), contributions.end(),
 		[](const ContributionSnapshot& left, const ContributionSnapshot& right)
 		{
@@ -801,13 +838,14 @@ VansResolvedCameraView VansCameraRuntime::ResolveAndConsumeView(VansCameraViewId
 }
 
 std::vector<VansCameraRuntime::ContributionSnapshot> VansCameraRuntime::SnapshotContributions(
-	VansCameraViewId view) const
+	VansCameraViewId view, VansCameraContributionDomainId excludedDomain) const
 {
 	std::vector<ContributionSnapshot> result;
 	m_Contributions.ForEach([&](VansGenerationHandle handle,
 		const ContributionState& state)
 	{
-		if (!view || state.request.view == view)
+		if ((!view || state.request.view == view) &&
+            (!excludedDomain || state.request.owner.domain != excludedDomain))
 			result.push_back({ { handle }, state.value, state.request.blendMode,
 				state.request.space, state.request.order, state.request.weight,
 				state.request.channels, state.request.enabled });

@@ -744,6 +744,16 @@ int TargetSet(lua_State* state)
 }
 }
 
+bool VansReadLuaSerializedValue(lua_State* state, int index,
+    Vans::VansSerializedValue& value, std::string& error)
+{
+    return LuaToSerialized(state, index, value, 0, error);
+}
+void VansPushLuaSerializedValue(lua_State* state, const Vans::VansSerializedValue& value)
+{
+    PushSerialized(state, value);
+}
+
 bool VansDecodeLuaTargetData(lua_State* state, int index,
 	const VansLuaTargetEntityResolver& resolveEntity,
 	Vans::VansTargetData& targetData,

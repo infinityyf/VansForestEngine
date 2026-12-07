@@ -6,6 +6,7 @@
 
 #endif
 #include "vulkan/vulkan.h"
+#include <string>
 
 // Forward-declare VMA opaque handles so this header does NOT pull in
 // vk_mem_alloc.h (which is large and only needed in cpp files).
@@ -105,6 +106,8 @@ namespace VansGraphics
 		bool GetAllocationMemoryProperties(VmaAllocation allocation,
 			uint32_t& memoryTypeIndex, VkMemoryPropertyFlags& properties) const;
 		VansGpuMemorySnapshot QueryMemorySnapshot() const;
+        std::string BuildDetailedAllocationMap() const;
+        void SetAllocationDiagnosticName(VmaAllocation allocation,const char* name,bool overwrite = true);
 		void LogMemoryStats() const;
 
 		VmaAllocator GetNative() const { return m_Allocator; }

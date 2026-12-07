@@ -9,6 +9,7 @@ struct HistoryParameters
     vec4 frameParams;
     vec4 lightingMinimum;
     vec4 lightingMaximum;
+    vec4 temporalPolicy;
 };
 
 struct LightingResponse

@@ -266,6 +266,13 @@ namespace Vans::EditorAPI
 		std::string targetBone;
 	};
 
+	struct AnimationRigSplineChainDTO
+	{
+		std::string id;
+		std::vector<std::string> bones;
+		Vec3 rootUpAxisLocal{0, 1, 0};
+	};
+
 	struct AnimationRigDocumentDTO
 	{
 		std::string name;
@@ -277,6 +284,7 @@ namespace Vans::EditorAPI
 		std::vector<AnimationRigAttachmentProfileDTO> attachmentProfiles;
 		std::vector<AnimationRigGoalDTO> goals;
 		std::vector<AnimationRigChainDTO> chains;
+		std::vector<AnimationRigSplineChainDTO> splineChains;
 		std::vector<AnimationRigJointLimitDTO> jointLimits;
 		std::vector<AnimationRigRotationDistributionDTO> rotationDistributions;
 		std::vector<AnimationRigContactDTO> contacts;

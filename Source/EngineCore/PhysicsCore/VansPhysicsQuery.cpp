@@ -92,7 +92,9 @@ namespace VansEngine
 				}
 				else if (!candidate.isController)
 				{
-					VansRagdollSystem::GetInstance().TryGetActorTransformIdLocked(actor, candidate.transformId);
+					if (!VansPhysicsNativeAccess::TryGetActorTransformLocked(
+						VansPhysicsSystem::GetInstance(), actor, candidate.transformId))
+						VansRagdollSystem::GetInstance().TryGetActorTransformIdLocked(actor, candidate.transformId);
 				}
 			}
 			return candidate;

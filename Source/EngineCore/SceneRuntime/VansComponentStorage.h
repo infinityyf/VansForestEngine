@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansRuntimeHandle.h"
+#include "VansRuntimeSourceChange.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -26,6 +27,7 @@ class IVansComponentStorage
 public:
 	virtual ~IVansComponentStorage() = default;
 	virtual std::uint16_t GetTypeId() const = 0;
+	virtual void SetSourceChangeObserver(VansRuntimeSourceChangeObserver observer) = 0;
 	virtual bool Contains(VansComponentHandle handle) const = 0;
 	virtual VansComponentHandle FindByStableGuid(const std::string& stableGuid) const = 0;
 	virtual const VansComponentHeader* GetHeaderUntyped(VansComponentHandle handle) const = 0;
@@ -54,6 +56,15 @@ public:
 	std::uint16_t GetTypeId() const override { return m_TypeId; }
 	std::size_t Size() const override { return m_Data.size(); }
 	std::uint64_t GetStructureRevision() const { return m_StructureRevision; }
+    void SetSourceChangeObserver(VansRuntimeSourceChangeObserver observer) override
+    { m_SourceChangeObserver = std::move(observer); }
+    bool NotifyValueChanged(VansComponentHandle handle)
+    {
+        const auto* header = GetHeader(handle);
+        if (!header) return false;
+        PublishSourceChange(VansRuntimeSourceChangeKind::ComponentValue, header->owner, handle);
+        return true;
+    }
 
 	VansComponentHandle Add(
 		VansEntityHandle owner,
@@ -91,6 +102,7 @@ public:
 		if (!m_Headers.back().stableGuid.empty())
 			m_GuidIndex[m_Headers.back().stableGuid] = handle;
 		++m_StructureRevision;
+		PublishSourceChange(VansRuntimeSourceChangeKind::ComponentAdded, owner, handle);
 		return handle;
 	}
 
@@ -157,8 +169,11 @@ public:
 		VansComponentHeader* header = MutableHeader(handle);
 		if (!header)
 			return false;
-		header->selfEnabled = enabled;
-		header->effectiveEnabled = enabled && ownerActive;
+        const bool effective = enabled && ownerActive;
+        const bool changed = header->selfEnabled != enabled || header->effectiveEnabled != effective;
+        header->selfEnabled = enabled;
+        header->effectiveEnabled = effective;
+        if (changed) PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header->owner, handle);
 		return true;
 	}
 
@@ -170,8 +185,11 @@ public:
 		VansComponentHeader* header = MutableHeader(handle);
 		if (!header)
 			return false;
-		header->selfEnabled = enabled;
-		header->effectiveEnabled = enabled && activeQuery(header->owner);
+        const bool effective = enabled && activeQuery(header->owner);
+        const bool changed = header->selfEnabled != enabled || header->effectiveEnabled != effective;
+        header->selfEnabled = enabled;
+        header->effectiveEnabled = effective;
+        if (changed) PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header->owner, handle);
 		return true;
 	}
 
@@ -181,6 +199,7 @@ public:
 		if (dense == VansInvalidRuntimeIndex)
 			return false;
 
+		const auto removedOwner = m_Headers[dense].owner;
 		if (!m_Headers[dense].stableGuid.empty())
 			m_GuidIndex.erase(m_Headers[dense].stableGuid);
 		RemoveOwnerDenseIndex(m_Headers[dense].owner, dense);
@@ -205,6 +224,7 @@ public:
 			m_SlotGenerations[handle.index]);
 		m_FreeSlots.push_back(handle.index);
 		++m_StructureRevision;
+		PublishSourceChange(VansRuntimeSourceChangeKind::ComponentRemoved, removedOwner, handle);
 		return true;
 	}
 
@@ -226,6 +246,7 @@ public:
 		m_FreeSlots.reserve(m_SlotGenerations.size());
 		for (std::size_t slot = m_SlotGenerations.size(); slot > 0; --slot)
 			m_FreeSlots.push_back(static_cast<std::uint32_t>(slot - 1));
+		PublishSourceChange(VansRuntimeSourceChangeKind::ComponentsCleared, {}, VansComponentHandle{m_TypeId});
 	}
 
 	void RemoveOwnedBy(VansEntityHandle owner) override
@@ -256,8 +277,13 @@ public:
 
 	void RecomputeEffectiveEnabled(const std::function<bool(VansEntityHandle)>& activeQuery) override
 	{
-		for (VansComponentHeader& header : m_Headers)
-			header.effectiveEnabled = header.selfEnabled && activeQuery(header.owner);
+        for (VansComponentHeader& header : m_Headers)
+        {
+            const bool effective = header.selfEnabled && activeQuery(header.owner);
+            if (header.effectiveEnabled == effective) continue;
+            header.effectiveEnabled = effective;
+            PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header.owner, header.self);
+        }
 	}
 
 	const std::vector<T>& DenseData() const { return m_Data; }
@@ -265,6 +291,9 @@ public:
 	const std::vector<VansComponentHeader>& Headers() const { return m_Headers; }
 
 private:
+    void PublishSourceChange(VansRuntimeSourceChangeKind kind, VansEntityHandle entity, VansComponentHandle component)
+    { if (m_SourceChangeObserver) m_SourceChangeObserver({kind, entity, component}); }
+    VansRuntimeSourceChangeObserver m_SourceChangeObserver;
 	static std::uint64_t OwnerKey(VansEntityHandle owner)
 	{
 		return (static_cast<std::uint64_t>(owner.generation) << 32) | owner.index;

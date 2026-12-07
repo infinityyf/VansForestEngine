@@ -182,6 +182,11 @@ GIProbeLighting GI_SampleCandidateIrradianceAtlas(uint region, ivec3 counts,
     sampler2DArray irradiance, sampler2DArray visibility, vec3 worldPos, GIReceiverNormals normals,
     vec3 volumeMin, vec3 volumeSize, float volumeWeight,GIProbeCandidates candidates)
 {
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    // Gather resolved these same regular-grid bounds before forming its IDs.
+    // Cell candidates need no regular-grid context or repeated region inference.
+    if(candidates.sourceCell==0xffffffffu)GI_LayoutQueryBounds(region,counts,volumeMin,volumeSize);
+#endif
     // 图集页的行列由物理纹理决定，不能从逻辑探针总数推导数组层地址。
     ivec2 tileGrid = textureSize(irradiance, 0).xy / GI_IRRADIANCE_OCTA_RES;
     vec3 sum = vec3(0.0);
@@ -193,13 +198,10 @@ GIProbeLighting GI_SampleCandidateIrradianceAtlas(uint region, ivec3 counts,
     {
         if (candidates.probes[i] == 0xffffffffu) continue;
         spatialSum += candidates.weights[i];
+        vec4 geometry=GI_CandidatePositionAndRange(region,candidates.probes[i],candidates.sourceCell,
+            counts,volumeMin,volumeSize);
         bool published = GI_AccumulateProbeIrradiance(region, candidates.probes[i], irradiance, visibility,
-            candidates.positions[i], worldPos, candidates.samplePosition, normals, candidates.weights[i],
-#ifdef GI_PROBE_LAYOUT_DATA_GLSL
-            length(vec3(GI_LayoutPosition(region,candidates.probes[i]).w)),
-#else
-            length(volumeSize/vec3(counts)),
-#endif
+            geometry.xyz, worldPos, candidates.samplePosition, normals, candidates.weights[i],geometry.w,
             tileGrid, candidates.neighbor, sum, weightSum, previousSum, previousWeightSum);
         if (published) publishedSum += candidates.weights[i];
     }

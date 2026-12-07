@@ -11,6 +11,8 @@ def main():
     ap.add_argument('--timeout',type=int,default=900)
     ap.add_argument('--editor',type=Path,default=Path('D:/WorkSpace/ForestEngine/ForestEngine/.build/cmake-win/ForestEngine/Release/ForestEditorTownProfileBaseline.exe'))
     ap.add_argument('--capture-display',action='store_true',help='Read the final display only after measurement completes')
+    ap.add_argument('--basic-capture',action='store_true',help='Omit extra draw-packet/raw-run diagnostics for scene timing')
+    ap.add_argument('--skip-arrival',action='store_true',help='Skip the arrival cinematic in this gameplay fixture only')
     args=ap.parse_args()
     engine=Path('D:/WorkSpace/ForestEngine/ForestEngine/ForestEngine')
     project=Path('D:/WorkSpace/ForestEngine/DemoHall2Project')
@@ -47,11 +49,14 @@ def main():
                 FORESTENGINE_GPU_PROFILE_FIXED_WINDOW='1',FORESTENGINE_GPU_PROFILE_MEASUREMENT_FRAMES=str(measurement_frames),
                 FORESTENGINE_TOWN_PROFILE_DRIVER=str(fixture),FORESTENGINE_TOWN_PROFILE_SCENARIO=scenario,
                 FORESTENGINE_TOWN_PROFILE_TRIGGER=str(trigger),FORESTENGINE_TOWN_PROFILE_TELEMETRY=str(dest/'fixture_telemetry.csv'),VK_LOADER_LAYERS_DISABLE='VK_LAYER_KHRONOS_validation')
-            if scenario in ('walk_stable','multi_phase','exit_diagnostic','resume_paired_diagnostic'):
+            extra_diagnostics=not args.basic_capture and scenario in ('walk_stable','multi_phase','exit_diagnostic','resume_paired_diagnostic')
+            if extra_diagnostics:
                 env.update(FORESTENGINE_DRAW_PACKET_PROFILE='1',FORESTENGINE_PROFILE_RAW_CAPTURE_RUNS='1')
             if args.capture_display:
                 env['FORESTENGINE_GPU_PROFILE_CAPTURE_DISPLAY']='1'
-            row={'scenario':scenario,'phase':'starting','measurement_frames':measurement_frames,'fixture_telemetry_hz':'in-memory every update; one CSV write during disable','extra_diagnostics':scenario in ('walk_stable','multi_phase','exit_diagnostic','resume_paired_diagnostic'),'post_measurement_display_readback':args.capture_display}
+            if args.skip_arrival:
+                env['FORESTENGINE_TOWN_PROFILE_SKIP_ARRIVAL']='1'
+            row={'scenario':scenario,'phase':'starting','measurement_frames':measurement_frames,'fixture_telemetry_hz':'in-memory every update; one CSV write during disable','extra_diagnostics':extra_diagnostics,'post_measurement_display_readback':args.capture_display,'skip_arrival':args.skip_arrival}
             report['scenarios'].append(row);save()
             start=time.monotonic();wall_started=time.time();begun=False
             with (dest/'stdout.log').open('wb') as stdout,(dest/'stderr.log').open('wb') as stderr:
@@ -72,7 +77,7 @@ def main():
             row['fixture_events']=[line for line in log.splitlines() if '[TownProfile]' in line]
             row['trace_exists']=(dest/'profiler_trace.json').exists()
             row['capture_exists']=(dest/'profile_capture.json').exists()
-            row['normal_shutdown']='ShutdownVulkan finished' in log
+            row['normal_shutdown']='[ForestEngine] Engine shutdown complete!' in log
             row['driver_ready']=any(' READY resident=' in line for line in row['fixture_events'])
             row['measure_entry_success']=any('MEASURE_ENTRY success=true' in line for line in row['fixture_events'])
             row['prewarm_entry_success']=any('PREWARM_ENTRY success=true' in line for line in row['fixture_events'])
@@ -83,6 +88,8 @@ def main():
             print(json.dumps({k:row[k] for k in ['scenario','exit_code','elapsed_seconds','trace_exists','driver_ready','measure_entry_success','prewarm_entry_success']}),flush=True)
             assert row['exit_code']==0 and row['trace_exists'] and row['driver_ready'], \
                 f"{scenario}: exit={row['exit_code']} trace={row['trace_exists']} driver_ready={row['driver_ready']}; see run_report.json"
+            if scenario=='multi_phase':
+                assert row['measure_entry_success'], 'Town gameplay capture did not enter dialogue; see fixture_events'
     except Exception:
         report['failure']=traceback.format_exc();save();raise
     finally:

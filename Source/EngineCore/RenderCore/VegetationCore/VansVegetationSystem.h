@@ -11,6 +11,7 @@
 #include "../VansRenderRuntimeConfig.h"
 #include "VansGrassWorkset.h"
 #include "VansTreeWind.h"
+#include "VansTreeWindNeighborhood.h"
 #include "../../WeatherCore/VansWind.h"
 #include "../../AssetCore/VansModelLod.h"
 #include <glm/glm.hpp>
@@ -361,6 +362,8 @@ namespace VansGraphics
         std::array<uint64_t,VansCommandRecordingConfig::MaximumFramesInFlight> temporalHintGenerations{};
 	};
 
+	enum class VansVegetationBufferUse : uint8_t { ComputeOnly, Draw, ReadOnlyDraw, TransferRead, TransferWrite };
+
 	class VansVegetationSystem
 	{
 	public:
@@ -406,14 +409,15 @@ namespace VansGraphics
 		}
 		bool CastsShadows() const { return m_CastShadows; }
 
-		// ── Per-frame update: dispatches bone sim compute pass ─────────
-		void Update(VansVKCommandBuffer& computeCmd, float deltaTime, float time, const Vans::VansWindSample& wind,
+		// 草骨骼与树木风场分别录制，不能让树的成本和调度隐藏在草的入口内。
+		void UpdateGrassSimulation(VansVKCommandBuffer& computeCmd, float deltaTime, float time, const Vans::VansWindSample& wind,
 		            bool useCullVisibilityMask = false,
 		            bool sameQueueGraphicsConsumer = true, uint32_t frameSlot = 0u);
+        void UpdateTreeWind(VansVKCommandBuffer& command,float deltaTime,bool sameQueue,uint32_t frameSlot);
 
 		// 植被批次按清零、剔除、间接命令生成三个阶段提交；阶段间同步由调用方统一执行。
 		bool PrepareGrassCull(VansVKCommandBuffer& computeCmd);
-		void DispatchGrassCull(VansVKCommandBuffer& computeCmd, float cullDistance, uint32_t frameSlot);
+		void DispatchGrassCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
 		void CopyGrassCullCounts(VansVKCommandBuffer& computeCmd);
 		// 调用方须在该帧槽 fence 退役后上传；实例和绘制输出仍由物理资源依赖保护。
 		void SetGrassWorkRanges(uint32_t frameSlot, const std::vector<GrassInstanceRange>& ranges);
@@ -454,6 +458,9 @@ namespace VansGraphics
 		          const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
 		          const std::vector<VkDescriptorSet>& baseDescSets,
 		          int pushConstantTransformIndex);
+		void DrawGrassDepth(VansVKCommandBuffer& graphicsCmd, GlobalStateData& globalState,
+			const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
+			const std::vector<VkDescriptorSet>& baseDescSets, int pushConstantTransformIndex);
 		void DrawGrassCascadeShadow(VansVKCommandBuffer& graphicsCmd, GlobalStateData& globalState,
 			const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
 			const std::vector<VkDescriptorSet>& baseDescSets, int cascadeIndex);
@@ -528,47 +535,52 @@ namespace VansGraphics
 		VansVKBuffer& GetVisibilityBuffer()       { return m_VisibilityBuffer; }
 		VansVKBuffer& GetVisibleCountBuffer()     { return m_VisibleCountBuffer; }
 		VansVKBuffer& GetVisibleIndexBuffer() { return m_VisibleIndexBuffer; }
+
+	private:
+		friend class VansVegetationCollection;
+		void DrawGrassPass(VansVKCommandBuffer& graphicsCmd, GlobalStateData& globalState,
+			const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
+			const std::vector<VkDescriptorSet>& baseDescSets, int pushConstantTransformIndex, bool depthOnly);
 		// 提交图按实际 VkBuffer 跟踪跨帧读写，不转移资源所有权。
 		// 计数器只在 Compute 内作为间接命令拷贝源，不由绘制节点读取。
-		enum class FrameBufferConsumer : uint8_t { ComputeOnly, Draw, ReadOnlyDraw, TransferRead, TransferWrite };
 		template <typename Visit>
-		void ForEachMutableFrameBuffer(uint32_t frameSlot, Visit&& visit) const
+		void ForEachFrameBuffer(uint32_t frameSlot, Visit&& visit) const
 		{
-			const auto emit = [&visit](const VansVKBuffer& buffer, FrameBufferConsumer consumer)
+			const auto emit = [&visit](const VansVKBuffer& buffer, VansVegetationBufferUse consumer)
 			{
 				const VkBuffer handle = buffer.GetNativeBuffer();
 				if (handle != VK_NULL_HANDLE)
 					visit(handle, consumer);
 			};
-			emit(m_InstanceBuffer, FrameBufferConsumer::ReadOnlyDraw);
-			emit(m_BoneBuffer, FrameBufferConsumer::ComputeOnly);
-			emit(m_BoneMatrixBuffer, FrameBufferConsumer::Draw);
-			emit(m_LodFactorsBuffer, FrameBufferConsumer::Draw);
-			emit(m_VisibilityBuffer, FrameBufferConsumer::ComputeOnly);
-			emit(m_VisibleCountBuffer, FrameBufferConsumer::ComputeOnly);
-			emit(m_VisibleIndexBuffer, FrameBufferConsumer::Draw);
-			emit(m_TreeLodStateBuffer, FrameBufferConsumer::Draw);
+			emit(m_InstanceBuffer, VansVegetationBufferUse::ReadOnlyDraw);
+			emit(m_BoneBuffer, VansVegetationBufferUse::ComputeOnly);
+			emit(m_BoneMatrixBuffer, VansVegetationBufferUse::Draw);
+			emit(m_LodFactorsBuffer, VansVegetationBufferUse::Draw);
+			emit(m_VisibilityBuffer, VansVegetationBufferUse::ComputeOnly);
+			emit(m_VisibleCountBuffer, VansVegetationBufferUse::ComputeOnly);
+			emit(m_VisibleIndexBuffer, VansVegetationBufferUse::Draw);
+			emit(m_TreeLodStateBuffer, VansVegetationBufferUse::Draw);
             if(m_TreeWindBoneCount) {
-                emit(m_TreeWindStateBuffer,FrameBufferConsumer::ComputeOnly);
-                emit(m_TreeWindPoseBuffer,FrameBufferConsumer::Draw);
-                emit(m_TreeWindOwnerBuffer,FrameBufferConsumer::Draw);
-                emit(m_TreeWindFrames.at(frameSlot).entries,FrameBufferConsumer::ReadOnlyDraw);
-                emit(m_TreeWindFrames.at(frameSlot).slotMap,FrameBufferConsumer::ReadOnlyDraw);
+                emit(m_TreeWindStateBuffer,VansVegetationBufferUse::ComputeOnly);
+                emit(m_TreeWindPoseBuffer,VansVegetationBufferUse::Draw);
+                emit(m_TreeWindOwnerBuffer,VansVegetationBufferUse::Draw);
+                emit(m_TreeWindFrames.at(frameSlot).entries,VansVegetationBufferUse::ReadOnlyDraw);
+                emit(m_TreeWindFrames.at(frameSlot).slotMap,VansVegetationBufferUse::ReadOnlyDraw);
             }
-			emit(m_TreeFrames.at(frameSlot).visibleCounts, FrameBufferConsumer::ComputeOnly);
-			emit(m_TreeFrames.at(frameSlot).visibleIndices, FrameBufferConsumer::Draw);
+			emit(m_TreeFrames.at(frameSlot).visibleCounts, VansVegetationBufferUse::ComputeOnly);
+			emit(m_TreeFrames.at(frameSlot).visibleIndices, VansVegetationBufferUse::Draw);
 			for (const GrassRenderConfigGPU& config : m_RenderConfigsGPU)
 			{
-				emit(config.indirectDrawBuffer, FrameBufferConsumer::Draw);
-				emit(config.shadowIndirectDrawBuffer, FrameBufferConsumer::Draw);
+				emit(config.indirectDrawBuffer, VansVegetationBufferUse::Draw);
+				emit(config.shadowIndirectDrawBuffer, VansVegetationBufferUse::Draw);
 			}
-			emit(m_TreeFrames.at(frameSlot).indirectDrawCommands, FrameBufferConsumer::Draw);
+			emit(m_TreeFrames.at(frameSlot).indirectDrawCommands, VansVegetationBufferUse::Draw);
 			ForEachGrassTransferBuffer(visit);
 		}
 
+	public:
 		// ── Cull distance (set before or after Init) ─────────────────────
 		void  SetCullDistance(float d) { m_CullDistance = d; }
-		float GetCullDistance() const  { return m_CullDistance; }
 
 		// ── P1: 子叶片距离 LOD 控制 ──────────────────────────────────
 		void SetSubBladeLodDistances(float midDist, float farDist) { m_SubBladeLodMidDist = midDist; m_SubBladeLodFarDist = farDist; }
@@ -579,7 +591,7 @@ namespace VansGraphics
 		const std::vector<GrassRenderConfigGPU>& GetRenderConfigsGPU() const { return m_RenderConfigsGPU; }
 		const std::vector<TreeDrawConfigGPU>& GetTreeDrawConfigsGPU() const { return m_TreeDrawConfigsGPU; }
         const VansRenderAABB& WorldShadowBounds() const { return m_WorldShadowBounds; }
-        void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,
+        void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,VansGraphicsShader& shader,
             std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets,uint32_t frameSlot);
         VansRenderBoundsIndex BuildReflectionTreeIndex() const;
         void AppendTreeReceiverBounds(std::vector<VansRenderBoundsIndex::Entry>& entries) const;
@@ -613,9 +625,9 @@ namespace VansGraphics
 			for (const auto& upload : m_GrassPageUploads)
 			{
 				if (upload->accepted) continue;
-				visit(upload->staging.GetNativeBuffer(), FrameBufferConsumer::TransferRead);
+				visit(upload->staging.GetNativeBuffer(), VansVegetationBufferUse::TransferRead);
 				for (const auto* buffer : {&m_InstanceBuffer, &m_BoneBuffer, &m_BoneMatrixBuffer, &m_LodFactorsBuffer})
-					visit(buffer->GetNativeBuffer(), FrameBufferConsumer::TransferWrite);
+					visit(buffer->GetNativeBuffer(), VansVegetationBufferUse::TransferWrite);
 			}
 			if (m_GrassStateTransferAccepted) return;
 			for (const auto& group : m_GrassStateSources)
@@ -624,9 +636,9 @@ namespace VansGraphics
 				for (const auto* buffer : { &source.m_BoneBuffer, &source.m_BoneMatrixBuffer,
 					&source.m_LodFactorsBuffer })
 				{
-					visit(buffer->GetNativeBuffer(), FrameBufferConsumer::TransferRead);
+					visit(buffer->GetNativeBuffer(), VansVegetationBufferUse::TransferRead);
 					if (source.HasGrassStateTransfer() && !source.m_GrassStateTransferAccepted)
-						visit(buffer->GetNativeBuffer(), FrameBufferConsumer::TransferWrite);
+						visit(buffer->GetNativeBuffer(), VansVegetationBufferUse::TransferWrite);
 				}
 				source.ForEachGrassTransferBuffer(visit);
 			}
@@ -635,7 +647,7 @@ namespace VansGraphics
 		void CreateScatterOffsetUBO(VkDevice device);
 		void CreateCullBuffers(VkDevice device);
 		void CreateDescriptorSets();
-		void LoadComputeShaders(VkDevice device);
+		void BindGrassPrograms();
 		void WriteBoneSimDescriptors();
 		void WriteCullDescriptors();
 
@@ -646,10 +658,9 @@ namespace VansGraphics
 		void WriteTreeCullDescriptors();
 		void WriteTreeDrawDescriptors(TreeDrawConfigGPU& cfg, uint32_t frameSlot);
         bool FarTreeShadowIntersects(const VansRenderClipFrustum& frustum) const;
-		void LoadTreeShaders(VkDevice device);
+		void BindTreePrograms();
         void InitializeTreeWind();
         void InitializeTreeWindVertices(TreeDrawConfigGPU& config);
-        void UpdateTreeWind(VansVKCommandBuffer& command,float deltaTime,bool sameQueue,uint32_t frameSlot);
         void CleanupTreeWind(VkDevice device);
 
 		// ── Configuration ───────────────────────────────────────────────
@@ -721,6 +732,7 @@ namespace VansGraphics
         };
         std::array<TreeWindFrameBuffers,VansCommandRecordingConfig::MaximumFramesInFlight> m_TreeWindFrames;
         std::vector<uint32_t> m_TreeWindSlots,m_TreeWindFreeSlots;
+        VansTreeWindNeighborhood m_TreeWindNeighborhood;
         std::optional<glm::vec3> m_TreeWindViewPosition;
         double m_TreeWindViewRadius=0;
         std::vector<glm::uvec2> m_TreeWindEntries;
@@ -744,6 +756,9 @@ namespace VansGraphics
 		VkDescriptorSetLayout m_TreeCullLayout = VK_NULL_HANDLE;
 		std::vector<VkDescriptorSet> m_TreeCullDescSets;
 		VansGraphicsShader* m_GrassShadowShader = nullptr;
+		VansGraphicsShader* m_GrassGBufferShader = nullptr;
+		VansGraphicsShader* m_GrassDepthShader = nullptr;
+		VansGraphicsShader* m_GrassVisibleShader = nullptr;
         float m_TreeMaximumRenderDistance=0;
         float m_TreeBillboardRadiusRatio=1;
 		VansGraphicsShader* m_TreeGBufferShader = nullptr;

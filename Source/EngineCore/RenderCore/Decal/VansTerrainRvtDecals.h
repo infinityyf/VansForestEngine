@@ -2,6 +2,7 @@
 
 #include "VansSplineDecalGeometry.h"
 #include "../TerrainCore/VansTerrainRvtDiagnostics.h"
+#include "../VansRenderRuntimeConfig.h"
 #include "../VulkanCore/VansVKBuffer.h"
 #include "../VulkanCore/VansVKImage.h"
 #include "../../../../EngineAssets/Shaders/Terrain/PcgRvtDecalLayout.h"
@@ -15,9 +16,13 @@
 namespace VansGraphics
 {
     class VansComputeShader;
+    class VansGraphicsShader;
     class VansRenderNode;
     class VansVKCommandBuffer;
     class VansVKDevice;
+    class VansVKGraphicsPipeline;
+    struct GlobalStateData;
+    struct VansRenderPassRuntimeInfo;
     struct VansRenderMaterialFrameData;
     struct VansRenderViewSnapshot;
     struct VansTerrainRvtRequest;
@@ -36,6 +41,8 @@ namespace VansGraphics
         VansTerrainRvtDecals(const VansTerrainRvtDecals&) = delete;
         VansTerrainRvtDecals& operator=(const VansTerrainRvtDecals&) = delete;
 
+        bool GrowFrameSlotsAtIdle(uint32_t frameSlots);
+        void ShrinkFrameSlotsAtIdle(uint32_t frameSlots);
         RecordResult Record(VansVKCommandBuffer& command, uint32_t slot, float terrainSize, uint32_t baseAxis,
             VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet,
             VkDescriptorSetLayout terrainLayout, VkDescriptorSet terrainSet, VkDescriptorSet decalSet,
@@ -45,12 +52,17 @@ namespace VansGraphics
             const std::vector<VansTerrainRvtRequest>& feedback);
         void FinishFrame(bool accepted);
 
+        const VansProjectedSplineDecalPrograms& ProjectedPrograms() const { return m_ProjectedPrograms; }
+        bool PrepareResolve(VansVKCommandBuffer& command, GlobalStateData state, const VansRenderPassRuntimeInfo& pass,
+            VkDescriptorSetLayout globalLayout, VkDescriptorSetLayout decalLayout) const;
+        void DrawResolve(VansVKCommandBuffer& command, uint32_t slot, GlobalStateData state,
+            VkDescriptorSetLayout globalLayout, VkDescriptorSetLayout decalLayout,
+            VkDescriptorSet globalSet, VkDescriptorSet decalSet) const;
         bool HasRoutes(uint32_t slot) const;
         VansVKImage* GetPhysicalAtlas() { return m_AtlasReady ? &m_Atlas : nullptr; }
         const std::vector<uint32_t>& GetFeedbackCoverage() const { return m_FeedbackCoverage; }
         uint64_t GetFeedbackCoverageGeneration() const { return m_FeedbackCoverageGeneration; }
         uint32_t GetFeedbackBaseAxis() const { return m_FeedbackBaseAxis; }
-        VkRect2D ResolveScissor(uint32_t slot, const VkViewport& viewport, const VkRect2D& passScissor) const;
         void AppendDiagnostics(TerrainRvtDiagnostics& diagnostics, uint32_t slot) const;
 
     private:
@@ -139,6 +151,9 @@ namespace VansGraphics
         };
 
         bool AllocatePool(VkDescriptorSetLayout globalLayout, VkDescriptorSetLayout terrainLayout);
+        bool AllocateBakeSets(uint32_t frameSlots);
+        void WriteBakeAtlasDescriptors(uint32_t firstSlot);
+        void DestroyFrameResources(Frame& frame);
         bool EnsureBuffer(VansVKBuffer& buffer, VkDeviceSize bytes);
         void WriteDescriptorBindings(Frame& frame, VkDescriptorSet set);
         const Geometry& GetGeometry(const std::shared_ptr<const Vans::VansPcgSplineSurface>& surface);
@@ -151,13 +166,19 @@ namespace VansGraphics
         void SelectFeedbackPages(Frame& frame, float terrainSize,
             const std::vector<VansTerrainRvtRequest>& feedback,
             const std::vector<VansProjectedSplineDecalSource>& sources, const VansRenderMaterialFrameData& materials);
+        VansVKGraphicsPipeline* EnsureResolvePipeline(VansVKCommandBuffer& command, GlobalStateData& state,
+            VkDescriptorSetLayout globalLayout, VkDescriptorSetLayout decalLayout) const;
+        VkRect2D ResolveScissor(uint32_t slot, const VkViewport& viewport, const VkRect2D& passScissor) const;
 
         VansVKDevice& m_Device;
+        const VansProjectedSplineDecalPrograms m_ProjectedPrograms;
+        VansGraphicsShader* const m_Resolve;
         VansVKImage m_Atlas;
         VansComputeShader* m_Bake = nullptr;
         VkDescriptorSetLayout m_BakeLayout = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> m_BakeSets;
-        std::vector<Frame> m_Frames;
+        std::array<Frame, VansCommandRecordingConfig::MaximumFramesInFlight> m_Frames;
+        uint32_t m_FrameSlots;
         std::array<PhysicalPage, PCG_RVT_DECAL_CAPACITY> m_Pages{};
         std::unordered_map<const Vans::VansPcgSplineSurface*, Geometry> m_Geometry;
         std::unordered_map<uint32_t, PagePlan> m_Plans;

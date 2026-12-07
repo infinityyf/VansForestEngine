@@ -326,9 +326,11 @@ SceneEditResult RuntimePreviewEditResult(
 }
 
 SceneEditResult RuntimePropertyPreviewResult(const VansSceneDocument& document,
-    const VansSerializedValue& candidate, const std::string& entityGuid)
+    const VansSerializedValue& candidate, const std::string& entityGuid, const std::string& propertyPointer)
 {
     auto result = RuntimePreviewEditResult(entityGuid);
+    if(propertyPointer=="/settings/postProcess" || propertyPointer.rfind("/settings/postProcess/",0)==0)
+    {result.runtimePostProcessPreviewSupported=true;return result;}
     const auto snapshot = document.CreateSnapshot();
     const auto find = [&](const VansSerializedValue& root) -> const VansSerializedValue*
     {
@@ -595,7 +597,7 @@ SceneEditResult VansSetScenePropertyCommand::Execute(VansSceneDocument& document
     if (auto result = WriteAt(candidate, m_PropertyPointer, m_NewValue); !result)
         return result;
     const std::string changedEntityGuid = TryReadEntityGuidForPointer(candidate, m_PropertyPointer);
-    auto preview = RuntimePropertyPreviewResult(document, candidate, changedEntityGuid);
+    auto preview = RuntimePropertyPreviewResult(document, candidate, changedEntityGuid, m_PropertyPointer);
     m_AfterState = document.ApplyEditedSerializedRoot(std::move(candidate));
     return preview;
 }
@@ -609,7 +611,7 @@ SceneEditResult VansSetScenePropertyCommand::Undo(VansSceneDocument& document)
     if (result)
     {
         const std::string changedEntityGuid = TryReadEntityGuidForPointer(candidate, m_PropertyPointer);
-        auto preview = RuntimePropertyPreviewResult(document, candidate, changedEntityGuid);
+        auto preview = RuntimePropertyPreviewResult(document, candidate, changedEntityGuid, m_PropertyPointer);
         document.RestoreEditedSerializedRoot(std::move(candidate), m_BeforeState);
         return preview;
     }
@@ -623,7 +625,7 @@ SceneEditResult VansSetScenePropertyCommand::Redo(VansSceneDocument& document)
     if (result)
     {
         const std::string changedEntityGuid = TryReadEntityGuidForPointer(candidate, m_PropertyPointer);
-        auto preview = RuntimePropertyPreviewResult(document, candidate, changedEntityGuid);
+        auto preview = RuntimePropertyPreviewResult(document, candidate, changedEntityGuid, m_PropertyPointer);
         document.RestoreEditedSerializedRoot(std::move(candidate), m_AfterState);
         return preview;
     }
@@ -664,7 +666,7 @@ SceneEditResult VansRemoveScenePropertyCommand::Execute(VansSceneDocument& docum
     m_BeforeState = document.m_CurrentStateId;
     if (auto result = RemoveAt(candidate, m_PropertyPointer); !result)
         return result;
-    auto preview = RuntimePropertyPreviewResult(document, candidate, m_ChangedEntityGuid);
+    auto preview = RuntimePropertyPreviewResult(document, candidate, m_ChangedEntityGuid, m_PropertyPointer);
     const auto before = document.CreateSnapshot();
     m_AfterState = document.ApplyEditedSerializedRoot(std::move(candidate));
     if (m_Hooks.afterExecute)
@@ -699,7 +701,7 @@ SceneEditResult VansRemoveScenePropertyCommand::Undo(VansSceneDocument& document
         result = WriteAt(candidate, m_PropertyPointer, m_OldValue);
     if (result)
     {
-        auto preview = RuntimePropertyPreviewResult(document, candidate, m_ChangedEntityGuid);
+        auto preview = RuntimePropertyPreviewResult(document, candidate, m_ChangedEntityGuid, m_PropertyPointer);
         const auto before = document.CreateSnapshot();
         document.RestoreEditedSerializedRoot(std::move(candidate), m_BeforeState);
         if (m_Hooks.afterUndo)
@@ -723,7 +725,7 @@ SceneEditResult VansRemoveScenePropertyCommand::Redo(VansSceneDocument& document
     SceneEditResult result = RemoveAt(candidate, m_PropertyPointer);
     if (result)
     {
-        auto preview = RuntimePropertyPreviewResult(document, candidate, m_ChangedEntityGuid);
+        auto preview = RuntimePropertyPreviewResult(document, candidate, m_ChangedEntityGuid, m_PropertyPointer);
         const auto before = document.CreateSnapshot();
         document.RestoreEditedSerializedRoot(std::move(candidate), m_AfterState);
         if (m_Hooks.afterRedo)

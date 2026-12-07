@@ -30,7 +30,7 @@ namespace
 			float maxValue,
 			const char* format)
 		{
-			const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragFloat(label, value, speed, minValue, maxValue, format); });
+			const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragFloat(label, value, speed, minValue, maxValue, format, ImGuiSliderFlags_AlwaysClamp); });
 			TrackCommandMergeBoundary();
 			return changed;
 		}
@@ -50,7 +50,7 @@ namespace
 			int maxValue,
 			const char* format)
 		{
-			const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragInt(label, value, speed, minValue, maxValue, format); });
+			const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::DragInt(label, value, speed, minValue, maxValue, format, ImGuiSliderFlags_AlwaysClamp); });
 			TrackCommandMergeBoundary();
 			return changed;
 		}
@@ -59,16 +59,6 @@ namespace
 		{
 			const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] {
 				return ImGui::Combo(label, value, items, itemCount); });
-			TrackCommandMergeBoundary();
-			return changed;
-		}
-
-		bool ColorEdit3Tracked(const char* label, float* value)
-		{
-			const bool changed = VansGraphics::VansEditorWidgets::PropertyRow(label, [&] { return ImGui::ColorEdit3(
-				label,
-				value,
-				ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR); });
 			TrackCommandMergeBoundary();
 			return changed;
 		}
@@ -86,6 +76,21 @@ namespace
 		}
 
 	};
+
+    const char* SectionTitle(const std::string& section)
+    {
+        if(section=="general")return "General";
+        if(section=="exposure")return "Exposure";
+        if(section=="bloom")return "Bloom";
+        if(section=="dof")return "Depth of Field";
+        if(section=="toneMapping")return "Tone Mapping";
+        if(section=="colorGrading")return "Color Grading";
+        if(section=="motionBlur")return "Motion Blur";
+        if(section=="chromaticAberration")return "Chromatic Aberration";
+        if(section=="vignette")return "Vignette";
+        if(section=="filmGrain")return "Film Grain";
+        return section.c_str();
+    }
 
 	void FlushPendingSceneCommit(
 		Vans::EditorAPI::IRuntimeCommandHistoryEditorAPI& runtimeHistoryAPI,
@@ -150,88 +155,39 @@ void VansGraphics::VansPostProcessWindow::ShowWindow(
 
 	bool changed = false;
 
-	if (VansEditorWidgets::SectionHeader("Exposure", ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		changed |= controls.CheckboxTracked("Auto Exposure", &settings.enableAutoExposure);
-		changed |= controls.DragFloatTracked("Compensation (EV)", &settings.exposureCompensation, 0.05f, -16.0f, 16.0f, "%+.2f EV");
-		controls.BeginOptionalSection(settings.enableAutoExposure);
-		changed |= controls.DragFloatTracked("Minimum EV100", &settings.minEV100, 0.1f, -24.0f, 24.0f, "%.1f");
-		changed |= controls.DragFloatTracked("Maximum EV100", &settings.maxEV100, 0.1f, settings.minEV100, 24.0f, "%.1f");
-		changed |= controls.DragFloatTracked("Adapt Speed Up", &settings.adaptationSpeedUp, 0.05f, 0.0f, 20.0f, "%.2f");
-		changed |= controls.DragFloatTracked("Adapt Speed Down", &settings.adaptationSpeedDown, 0.05f, 0.0f, 20.0f, "%.2f");
-		controls.EndOptionalSection(settings.enableAutoExposure);
-	}
-
-	if (VansEditorWidgets::SectionHeader("Bloom", ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		changed |= controls.CheckboxTracked("Enable Bloom", &settings.enableBloom);
-		controls.BeginOptionalSection(settings.enableBloom);
-		changed |= controls.DragFloatTracked("Threshold", &settings.bloomThreshold, 0.02f, 0.0f, 64.0f, "%.2f");
-		changed |= controls.DragFloatTracked("Soft Knee", &settings.bloomKnee, 0.01f, 0.0f, 1.0f, "%.2f");
-		changed |= controls.DragFloatTracked("Intensity", &settings.bloomIntensity, 0.01f, 0.0f, 10.0f, "%.3f");
-		changed |= controls.DragFloatTracked("Scatter", &settings.bloomScatter, 0.01f, 0.0f, 1.0f, "%.2f");
-		changed |= controls.DragFloatTracked("Clamp", &settings.bloomClamp, 0.1f, 0.0f, 1024.0f, "%.1f");
-		float bloomTint[3] = { settings.bloomTintR, settings.bloomTintG, settings.bloomTintB };
-		if (controls.ColorEdit3Tracked("Tint", bloomTint))
-		{
-			settings.bloomTintR = bloomTint[0];
-			settings.bloomTintG = bloomTint[1];
-			settings.bloomTintB = bloomTint[2];
-			changed = true;
-		}
-		const char* bloomShapeNames[] = { "Standard", "Anamorphic", "Star" };
-		changed |= controls.ComboTracked("Shape", &settings.bloomShapeMode, bloomShapeNames, 3);
-		const bool shapeEnabled = settings.enableBloom && settings.bloomShapeMode != 0;
-		controls.BeginOptionalSection(shapeEnabled);
-		changed |= controls.DragFloatTracked("Shape Intensity", &settings.bloomShapeIntensity, 0.01f, 0.0f, 4.0f, "%.2f");
-		changed |= controls.DragFloatTracked("Shape Blend", &settings.bloomShapeBlend, 0.01f, 0.0f, 1.0f, "%.2f");
-		changed |= controls.DragFloatTracked("Shape Angle", &settings.bloomShapeAngleDeg, 0.25f, -360.0f, 360.0f, "%.1f deg");
-		changed |= controls.DragFloatTracked("Streak Length", &settings.bloomStreakLength, 0.25f, 0.0f, 128.0f, "%.1f px");
-		changed |= controls.DragFloatTracked("Streak Attenuation", &settings.bloomStreakAttenuation, 0.005f, 0.0f, 0.98f, "%.3f");
-		if (settings.bloomShapeMode == 1)
-		{
-			changed |= controls.DragFloatTracked("Anamorphic Stretch", &settings.bloomAnamorphicStretch, 0.05f, 0.0f, 16.0f, "%.2f");
-		}
-		else if (settings.bloomShapeMode == 2)
-		{
-			changed |= controls.DragIntTracked("Star Arms", &settings.bloomStreakCount, 0.05f, 2, 8, "%d");
-		}
-		controls.EndOptionalSection(shapeEnabled);
-		controls.EndOptionalSection(settings.enableBloom);
-	}
-
-	if (VansEditorWidgets::SectionHeader("Depth of Field", ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		changed |= controls.CheckboxTracked("Enable DOF", &settings.enableDOF);
-		controls.BeginOptionalSection(settings.enableDOF);
-		changed |= controls.DragFloatTracked("Focus Distance", &settings.focusDistance, 0.05f, 0.01f, 100000.0f, "%.2f m");
-		changed |= controls.DragFloatTracked("Focal Length", &settings.focalLengthMm, 0.25f, 8.0f, 300.0f, "%.1f mm");
-		changed |= controls.DragFloatTracked("F-Stop", &settings.fStop, 0.05f, 0.7f, 32.0f, "f/%.1f");
-		changed |= controls.DragFloatTracked("Sensor Height", &settings.sensorHeightMm, 0.1f, 1.0f, 80.0f, "%.1f mm");
-		changed |= controls.DragFloatTracked("Max CoC", &settings.maxCoC, 0.25f, 0.0f, 64.0f, "%.1f px");
-		changed |= controls.CheckboxTracked("Blur Transmission Background", &settings.dofBlurTransmissionBackground);
-		controls.EndOptionalSection(settings.enableDOF);
-	}
-
-	if (VansEditorWidgets::SectionHeader("Tone Mapping", ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		const char* toneMapperNames[] = { "Linear", "ACES", "Reinhard" };
-		changed |= controls.ComboTracked("Operator", &settings.toneMapperType, toneMapperNames, 3);
-		if (settings.toneMapperType == 2)
-			changed |= controls.DragFloatTracked("White Point", &settings.whitePoint, 0.1f, 0.1f, 64.0f, "%.2f");
-	}
-
-	if (VansEditorWidgets::SectionHeader("Color Grading", ImGuiTreeNodeFlags_DefaultOpen))
-	{
-		changed |= controls.CheckboxTracked("Enable Color Grading", &settings.enableColorGrading);
-		controls.BeginOptionalSection(settings.enableColorGrading);
-		changed |= controls.DragFloatTracked("Contrast", &settings.contrast, 0.01f, 0.0f, 4.0f, "%.2f");
-		changed |= controls.DragFloatTracked("Saturation", &settings.saturation, 0.01f, 0.0f, 4.0f, "%.2f");
-		changed |= controls.DragFloatTracked("Hue Shift", &settings.hueShift, 0.005f, -1.0f, 1.0f, "%+.3f");
-		changed |= controls.DragFloatTracked("Temperature", &settings.temperature, 0.005f, -1.0f, 1.0f, "%+.3f");
-		changed |= controls.DragFloatTracked("Tint", &settings.tint, 0.005f, -1.0f, 1.0f, "%+.3f");
-		controls.EndOptionalSection(settings.enableColorGrading);
-	}
+    std::string currentSection;
+    bool sectionOpen=false;
+    for(auto& field:settings.fields)
+    {
+        if(field.section!=currentSection)
+        {
+            currentSection=field.section;
+            sectionOpen=VansEditorWidgets::SectionHeader(SectionTitle(currentSection),ImGuiTreeNodeFlags_DefaultOpen);
+        }
+        if(!sectionOpen)continue;
+        bool enabled=true;
+        if(!field.enableField.empty())
+            if(const auto* gate=Vans::EditorAPI::FindPostProcessField(settings,field.enableField))
+                if(const auto* value=std::get_if<bool>(&gate->value))enabled=*value;
+        ImGui::PushID(field.id.c_str());
+        controls.BeginOptionalSection(enabled);
+        if(auto* value=std::get_if<bool>(&field.value))changed|=controls.CheckboxTracked(field.label.c_str(),value);
+        else if(auto* value=std::get_if<float>(&field.value))
+            changed|=controls.DragFloatTracked(field.label.c_str(),value,field.step,field.minimum,field.maximum,"%.4g");
+        else if(auto* value=std::get_if<int32_t>(&field.value))
+        {
+            if(field.choices.empty())
+                changed|=controls.DragIntTracked(field.label.c_str(),value,field.step,static_cast<int>(field.minimum),static_cast<int>(field.maximum),"%d");
+            else
+            {
+                std::vector<const char*> labels;
+                for(const auto& choice:field.choices)labels.push_back(choice.c_str());
+                changed|=controls.ComboTracked(field.label.c_str(),value,labels.data(),static_cast<int>(labels.size()));
+            }
+        }
+        controls.EndOptionalSection(enabled);
+        ImGui::PopID();
+    }
 
 	if (changed)
 	{
@@ -247,10 +203,8 @@ void VansGraphics::VansPostProcessWindow::ShowWindow(
 	properties.Close();
 	if (VansEditorWidgets::HistoryButton("Reset to Defaults", "Reset to Defaults"))
 	{
-		Vans::EditorAPI::PostProcessSettingsSnapshot defaults;
-		defaults.available = true;
 		runtimeHistoryAPI.BreakCommandMergeGroup();
-		sceneSettingsAPI.ApplyPostProcessSettings(defaults);
+		sceneSettingsAPI.ResetPostProcessSettings();
 		m_PendingSceneCommit = false;
 		if (canPersist)
 			sceneSettingsAPI.CommitPostProcessSettings();

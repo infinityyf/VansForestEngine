@@ -11,6 +11,8 @@ extern "C"
 #include <lua.h>
 }
 
+namespace Vans { struct VansSerializedValue; }
+
 namespace VansRuntime
 {
 using VansLuaTargetEntityResolver =
@@ -20,6 +22,9 @@ bool VansDecodeLuaTargetData(lua_State* state, int index,
 	const VansLuaTargetEntityResolver& resolveEntity,
 	Vans::VansTargetData& targetData,
 	std::string& error);
+
+bool VansReadLuaSerializedValue(lua_State* state, int index, Vans::VansSerializedValue& value, std::string& error);
+void VansPushLuaSerializedValue(lua_State* state, const Vans::VansSerializedValue& value);
 
 class VansLuaGameplayActionBridge
 {

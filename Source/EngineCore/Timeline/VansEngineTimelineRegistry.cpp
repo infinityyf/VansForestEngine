@@ -120,7 +120,7 @@ bool RegisterPostProcessAppliers(
 	std::string& error)
 {
 	return VansGraphics::VansRegisterPostProcessTimelineIntegration(
-		context.engine.scene.GetMaterialManager()->m_PostProcessProfile,
+		context.engine.scene.GetPostProcessProfile(),
 		VansProjectManager::Get().GetAssetObjectRepository(), registry, error);
 }
 

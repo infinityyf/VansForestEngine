@@ -13,3 +13,5 @@ bool RunLeonUEPoseComparison();
 bool RunLeonUESourcePoseComparison();
 bool RunProceduralLimbIKContractTests();
 bool RunComponentBoneTransformContractTest();
+
+bool RunSplineIKContractTests();

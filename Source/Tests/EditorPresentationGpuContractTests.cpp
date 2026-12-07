@@ -1,5 +1,6 @@
 #define VK_NO_PROTOTYPES
 #include "EditorPresentationGpuContractTests.h"
+#include <limits>
 #include "EditorScenePreviewFixture.h"
 #include "AnimationScenePreviewContractTests.h"
 #include "../EditorBackend/Vulkan/VansGUIVulkanBackEnd.h"
@@ -9,6 +10,11 @@
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
+#include "../EngineCore/RenderCore/CloudCore/VansVolumetricCloudSystem.h"
+#include "../EngineCore/RenderCore/AtmosphereCore/VansNearMediaSystem.h"
+#include "../EngineCore/RenderCore/AtmosphereCore/VansAtmosphereSystem.h"
+#include "../EngineCore/RenderCore/WaterCore/VansWaterSystem.h"
+#include "../EngineCore/PcgCore/VansPcgSplineField.h"
 #include "../EngineCore/VansTimer.h"
 #include "../EngineCore/Util/VansProfiler.h"
 #include "../EngineCore/SceneRuntime/VansRuntimeComponentTypes.h"
@@ -842,7 +848,7 @@ bool RunEditorTimelineDomainsGpuContractTests()
             const auto originalTransform = VansTransformStore::Read(transform->transformStoreId);
             auto& light = fixture.scene.GetLightManager()->GetDirectionLights().front();
             const auto originalLight = light;
-            const auto originalProfile = fixture.scene.GetMaterialManager()->m_PostProcessProfile;
+            const auto originalProfile = fixture.scene.GetPostProcessProfile();
             const auto materialRoughness = originalMaterial->m_BasePBRParam.m_roughness;
             const auto sourcePath = std::filesystem::path(project) / "Assets/DomainAcceptance.vtimeline";
             VansFileFingerprint before, after;
@@ -964,7 +970,7 @@ bool RunEditorTimelineDomainsGpuContractTests()
                 }
                 if (type == TimelineNames::MaterialSwitch) Check(node->m_Material != originalMaterial &&
                     node->m_Material == fixture.scene.FindMaterialAsset(value.tracks.front().sections.front().assetGuid), "Material Switch did not reach actual render node");
-                if (type == TimelineNames::FadePostProcess) Check(same(fixture.scene.GetMaterialManager()->m_PostProcessProfile.m_TimelineFadeOpacity, .7f), "Fade output did not reach actual post-process profile");
+                if (type == TimelineNames::FadePostProcess) Check(same(fixture.scene.GetPostProcessProfile().m_TimelineFadeOpacity, .7f), "Fade output did not reach actual post-process profile");
                 if (type == TimelineNames::Activation) Check(!world.Entities().Get(cube)->selfActive, "Activation output did not reach actual Scene entity");
                 VansDisplayCapture appliedCapture;
                 frame(id, type == TimelineNames::Activation ? &appliedCapture : nullptr);
@@ -977,7 +983,7 @@ bool RunEditorTimelineDomainsGpuContractTests()
                     "Domain Stop failed to restore actual Light");
                 Check(node->m_Material == originalMaterial && same(originalMaterial->m_BasePBRParam.m_roughness, materialRoughness),
                     "Domain Stop failed to restore actual Material");
-                Check(same(fixture.scene.GetMaterialManager()->m_PostProcessProfile.m_TimelineFadeOpacity, originalProfile.m_TimelineFadeOpacity) &&
+                Check(same(fixture.scene.GetPostProcessProfile().m_TimelineFadeOpacity, originalProfile.m_TimelineFadeOpacity) &&
                     world.Entities().Get(cube)->selfActive, "Domain Stop failed to restore Fade/Activation");
                 VansDisplayCapture restoredCapture;
                 frame("restored-" + id, type == TimelineNames::Activation ? &restoredCapture : nullptr);
@@ -1392,6 +1398,168 @@ bool RunSurfaceRippleGpuContractTests(const char* projectPath)
 }
 
 
+namespace
+{
+void PrintPublishedFixtureImageMap(VansScene& scene,VansVKDevice& device,const char* phase)
+{
+    // 仅在资源事务/提交均已完成的测试边界枚举现有 owner，不改变任何布局或就绪状态。
+    const auto print=[&](const char* owner,const char* name,VkImage image,std::uint32_t slot=UINT32_MAX)
+    {
+        if(!image)return;
+        std::cout<<"[PublishedResourceMap] phase="<<phase<<" frameSlot="<<device.GetFrameResourceSlot()
+            <<" owner="<<owner<<" name="<<name<<" resourceSlot="<<slot<<" image=0x"
+            <<std::hex<<reinterpret_cast<std::uint64_t>(image)<<std::dec<<'\n';
+    };
+    if (auto* preview = device.GetPunctualShadowDebugImage())
+        print("PunctualShadowPreview", "Runtime.PunctualShadow.DebugPreview", preview->GetImage());
+    if (auto* emissive = scene.GetRectLightRenderResources().EmissiveArray())
+        print("RectLight", "Runtime.RectLight.EmissiveArray", emissive->GetImage().GetImage());
+    if (auto* shadow = device.GetScreenSpaceShadowResult())
+        print("ScreenSpaceShadow", "Runtime.ScreenSpaceShadow.Result", shadow->GetImage());
+    if (auto* minMax = device.GetCascadeShadowMinMax())
+        print("ScreenSpaceShadow", "Runtime.CascadeShadow.MinMax", minMax->GetImage());
+    for (std::size_t i = 0; i < static_cast<std::size_t>(VansVKSSGI::Image::Count); ++i)
+    {
+        const auto target = static_cast<VansVKSSGI::Image>(i);
+        if (auto* image = device.GetSSGI().GetImage(target))
+            print("SSGI", VansVKSSGI::ImageName(target), image->GetImage());
+    }
+    if (auto* hzb = device.GetSceneDepthPyramid())
+        print("HZB", "Runtime.HZB.Result", hzb->GetImage());
+    if (auto* hzb = device.GetOcclusionDepthPyramid())
+        print("HZB", "Runtime.HZB.OcclusionResult", hzb->GetImage());
+    const auto gtao = device.GetGTAOImages();
+    for (const auto& [name, image] : {
+        std::pair{ "Runtime.GTAO.Raw", gtao.raw }, std::pair{ "Runtime.GTAO.Depth", gtao.depth },
+        std::pair{ "Runtime.GTAO.Edges", gtao.edges }, std::pair{ "Runtime.GTAO.Result", gtao.result } })
+    {
+        if (image)
+            print("GTAO", name, image->GetImage());
+    }
+    auto& passes=*VansRenderPassManager::GetInstance();
+    for (const auto& [name, image] : device.GetSSRImages())
+        if (image)
+            print("SSR", name, image->GetImage());
+    const auto exposure = device.GetExposureImages();
+    if (exposure.luminance)
+        print("Exposure", "Runtime.PostProcess.Exposure.Luminance", exposure.luminance->GetImage());
+    if (exposure.currentEV)
+        print("Exposure", "Runtime.PostProcess.Exposure.Current", exposure.currentEV->GetImage());
+    if (exposure.multiplier)
+        print("Exposure", "Runtime.Upscaler.ExposureMultiplier", exposure.multiplier->GetImage());
+    if (auto* dof = device.GetDepthOfFieldResult())
+        print("DepthOfField", VansVKDepthOfField::ResultName, dof->GetImage());
+    for (const auto& [name, image] : device.GetBloomImages())
+        if (image)
+            print("Bloom", name, image->GetImage());
+    print("RenderPass","sceneColor",passes.GetColor().GetImage());
+    print("RenderPass","diffuseExitantHistory",passes.GetDiffuseExitantRadianceHistory().GetImage());
+    print("RenderPass","waterBackgroundPyramid",passes.GetWaterBackgroundPyramid().GetImage());
+    print("RenderPass","waterNormal",passes.GetWaterGBufNormal().GetImage());
+    print("RenderPass","waterScatter",passes.GetWaterGBufScatter().GetImage());
+    print("RenderPass","waterAbsorption",passes.GetWaterGBufAbsorption().GetImage());
+    print("RenderPass","waterLinearDepth",passes.GetWaterGBufLinearDepth().GetImage());
+    print("RenderPass","finalDisplay",passes.GetFinalDisplayColor().GetImage());
+    print("RenderPass","emptyDecal",passes.GetEmptyDecal().GetImage());
+    if(auto* image=passes.GetDisplayPostProcessInput())print("RenderPass","displayInput",image->GetImage());
+    for(std::uint32_t slot=0;slot<passes.GetGBufferFrameTargetCount();++slot)
+    {
+        print("GBuffer","depth",passes.GetDepth(slot).GetImage(),slot);
+        print("GBuffer","motion",passes.GetMotionVector(slot).GetImage(),slot);
+        print("GBuffer","normal",passes.GetNormal(slot).GetImage(),slot);
+        print("GBuffer","gbuffer0",passes.GetGbuffer0(slot).GetImage(),slot);
+        print("GBuffer","gbuffer1",passes.GetGbuffer1(slot).GetImage(),slot);
+        print("GBuffer","gbuffer2",passes.GetGbuffer2(slot).GetImage(),slot);
+        print("GBuffer","treeVisibility",passes.GetTreeLocalVisibility(slot).GetImage(),slot);
+        print("GBuffer","terrainShadowHeight",passes.GetTerrainShadowHeightOffset(slot).GetImage(),slot);
+        print("GBuffer","temporalHints",passes.GetOpaqueTemporalHints(slot).GetImage(),slot);
+        print("GBuffer","temporalReactive",passes.GetOpaqueTemporalReactive(slot).GetImage(),slot);
+    }
+    for(std::uint32_t slot=0;slot<passes.GetRawOpaqueSceneColorTargetCount();++slot)
+        print("RenderPass","rawOpaqueSceneColor",passes.GetRawOpaqueSceneColor(slot).GetImage(),slot);
+    for(std::uint32_t slot=0;slot<passes.GetSceneColorSnapshotTargetCount();++slot)
+    {
+        print("RenderPass","rawSurfaceSnapshot",passes.GetRawSurfaceRadianceSnapshot(slot).GetImage(),slot);
+        print("RenderPass","viewBackground",passes.GetViewBackground(slot).GetImage(),slot);
+    }
+    const auto& temporalSurface = device.GetTemporalSurface();
+    for(std::uint32_t slot=0;slot<temporalSurface.SlotCount();++slot)
+    {
+        auto& images = temporalSurface.Images(slot);
+        print("TemporalSurface","depth",images.depth.GetImage(),slot);
+        print("TemporalSurface","motion",images.motion.GetImage(),slot);
+        print("TemporalSurface","coverage",images.coverage.GetImage(),slot);
+        print("TemporalSurface","reactive",images.reactive.GetImage(),slot);
+    }
+    for(std::uint32_t slot=0;slot<passes.GetHairFrameTargetCount();++slot)
+    {
+        print("Hair","color",passes.GetHairColor(slot).GetImage(),slot);
+        print("Hair","opticalDepth",passes.GetHairOpticalDepth(slot).GetImage(),slot);
+    }
+    if(auto* cloud=scene.GetVolumetricCloudSystem())
+    {
+        const auto images=cloud->GetViewResourceImages();
+        print("Cloud","radiance",images.radiance);print("Cloud","depth",images.depth);print("Cloud","opticalDepth",images.opticalDepth);
+    }
+    if(auto* media=scene.GetNearMediaSystem())
+    {
+        const auto images=media->GetResourceImages();
+        print("NearMedia","rawInjection",images.rawInjection);
+        print("NearMedia","materialScatteringExtinction",images.materialScatteringExtinction);
+        print("NearMedia","materialLightingPhaseCloud",images.materialLightingPhaseCloud);
+        print("NearMedia","materialEmissiveWeight",images.materialEmissiveWeight);
+        print("NearMedia","volumetricParticleActivity0",images.volumetricParticleActivity[0]);
+        print("NearMedia","volumetricParticleActivity1",images.volumetricParticleActivity[1]);
+        print("NearMedia","injection0",images.injection[0]);print("NearMedia","injection1",images.injection[1]);
+        print("NearMedia","scattering",images.scattering);print("NearMedia","opticalDepth",images.opticalDepth);
+    }
+    if(auto* atmosphere=scene.GetAtmosphereSystem())
+    {
+        const auto images=atmosphere->GetResourceImages();
+        print("Atmosphere","transmittance",images.transmittance);print("Atmosphere","multiScattering",images.multiScattering);
+        print("Atmosphere","skyView",images.skyView);print("Atmosphere","aerialScattering",images.aerialScattering);
+        print("Atmosphere","aerialClearScattering",images.aerialClearScattering);print("Atmosphere","aerialOpticalDepth",images.aerialOpticalDepth);
+    }
+    if(auto* water=scene.GetWaterSystem())
+    {
+        const auto images=water->GetResourceImages();
+        print("Water","waveDisplacement",images.waveDisplacement);
+        print("Water","waveDerivative",images.waveDerivative);
+        print("Water","flowMap",images.flowMap);
+        print("Water","fftSpectrum",images.fftSpectrum);
+        print("Water","fftPing",images.fftPing);
+        print("Water","fftPong",images.fftPong);
+        print("Water","reflection",images.reflection);
+        print("Water","refraction",images.refraction);
+        print("Water","thickness",images.thickness);
+        print("Water","volumeRawColor",images.volumeRawColor);
+        print("Water","volumeRawTransmittance",images.volumeRawTransmittance);
+        print("Water","volumeRawDepth",images.volumeRawDepth);
+        print("Water","volumeColor",images.volumeColor);
+        print("Water","volumeTransmittance",images.volumeTransmittance);
+        print("Water","volumeDepth",images.volumeDepth);
+    }
+}
+class ObservePublishedProxySource final : public IVansRenderFrameSource
+{
+public:
+    VansScene* scene=nullptr;
+    VansRenderWorld* world=nullptr;
+    std::optional<VansRenderFrameSourceOutput> PrepareMainThreadRenderFrame(const VansRenderFramePreparationContext& context) override
+    {
+        auto output=scene->PrepareMainThreadRenderFrame(context);
+        Check(output && world->Apply(output->mutationsBeforeFrame),"Native publication observer rejected proxy mutations");
+        return output;
+    }
+};
+__declspec(noinline) void SubmitPublishedGBufferFixtureFrame(VansTests::ScenePreviewFixture& fixture)
+{
+    VansTimer::Update();
+    Check(fixture.renderer.BeginFrame(fixture.camera),"Published GBuffer native frame preparation failed");
+    Check(bool(fixture.renderer.SubmitFrame()) && fixture.renderer.WaitForIdle(),"Published GBuffer native frame failed");
+}
+}
+
 bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
 {
     using namespace Vans;
@@ -1406,27 +1574,41 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
         Check(window.handle != nullptr, "Native host window creation failed");
         auto device = std::make_unique<VansVKDevice>(VkExtent2D{1280, 720}, &window, VansPresentationMode::Offscreen, true);
         Check(device->IsInitialized(), "Offscreen device initialization failed");
-        VansTests::ScenePreviewFixture fixture(*device);
+        Validation validation(*device);
+        VansRenderWorld renderWorld;
+        ObservePublishedProxySource observedSource;observedSource.world=&renderWorld;
+        auto fixtureOwner=std::make_unique<VansTests::ScenePreviewFixture>(*device,&observedSource);
+        auto& fixture=*fixtureOwner;
+        observedSource.scene=&fixture.scene;
         fixture.Load(projectPath);
         auto& scene = fixture.scene;
         auto& runtime = *scene.GetRuntimeWorld();
         const auto& nodes = scene.GetOpaqueRenderNodes();
         const auto templateNode = std::find_if(nodes.begin(), nodes.end(), [](const auto* node) {
-            return node && node->m_Mesh && node->m_Mesh->HasLocalOBB() &&
-                !node->m_Mesh->m_HasAnimation && !node->m_Mesh->m_HasNodeTransformAnimation;
+            if(!node || !node->m_Material || !node->m_Mesh || !node->m_Mesh->HasLocalOBB())return false;
+            const auto& binding=node->m_Material->GetShadowPassBinding();
+            const auto& punctual=node->m_Material->GetPunctualShadowPassBinding();
+            return binding && binding->shader && punctual && punctual->shader && !node->m_Mesh->m_HasAnimation &&
+                !node->m_Mesh->m_HasNodeTransformAnimation;
         });
-        Check(templateNode != nodes.end(), "Contract scene requires an opaque mesh with local bounds");
+        Check(templateNode != nodes.end(), "Contract scene requires an opaque bounded mesh with loaded Shadow and Punctual bindings");
 
         const std::string guid = "render-proxy-lifecycle-fixture";
         const auto parent = runtime.CreateEntity({"render-proxy-lifecycle-parent", "Proxy parent"});
         const auto owner = runtime.CreateEntity({guid, "Proxy owner", parent});
         auto nativeDevice = device->GetLogicDevice();
         auto* node = new VansCommonRenderNode(nativeDevice, OPAQUE_NODE);
-        node->m_Mesh = (*templateNode)->m_Mesh;
+        node->SetMesh((*templateNode)->m_Mesh);
+        // 本合同使用真正已发布的资源绑定和独立实例槽，不以缺材质的假绘制源绕过发布边界。
+        node->SetMaterial((*templateNode)->m_Material);
+        const auto fixtureTransformSlot=scene.AllocateTransformSlot();
+        Check(fixtureTransformSlot!=UINT32_MAX, "Could not allocate the lifecycle fixture transform slot");
+        node->SetTransformSlot(static_cast<int>(fixtureTransformSlot));
         node->m_ParentEntityGuid = guid;
-        node->m_SupportShadow = true;
+        node->SetSupportShadow(true);
         node->SetName(guid);
         node->SetEnabled(true);
+        node->CreateDescriptorSets(scene.GetCamera(),*scene.GetLightManager(),*scene.GetMaterialManager());
         scene.RegistRenderNode(node, OPAQUE_NODE);
 
         const auto unrelated = runtime.AddComponent(parent, VansRuntimeComponentType_Render, VansRuntimeRenderComponent{});
@@ -1435,8 +1617,105 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
             VansRuntimeRenderComponent{nullptr, {node}}, {}, false);
         Check(unrelated.IsValid() && first.IsValid() && member.IsValid(), "Could not publish Render components");
 
-        VansRenderWorld renderWorld;
-        std::uint64_t serial = 0;
+        const auto transmissionNodes=scene.GetTransparentRenderNodes();
+        const auto transmissionCount=std::count_if(transmissionNodes.begin(),transmissionNodes.end(),[](const auto* value)
+        {return value && value->m_Material && value->m_Material->m_MaterialType==VansMaterialType::VAN_PBR_TRANSMISSION;});
+        Check(transmissionCount>0,"Descriptor rebuild contract requires a loaded Transmission material node");
+        auto recording=fixture.project.GetProjectSettings().GetRenderRuntimeConfig();
+        recording.commandRecording.framesInFlight=2;
+        const auto applied=ApplyRenderSettings(*device,&fixture.renderer,recording);
+        Check(applied.accepted,"GBuffer slot contract could not prepare two frame slots: "+applied.error);
+        PrintPublishedFixtureImageMap(scene,*device,"afterSettings");
+        // 完整项目设置会重建分辨率相关 pass；在第一帧选择同一 slot 前就必须完成借用关系重发。
+        for(const auto* value:transmissionNodes)
+            if(value && value->m_Material && value->m_Material->m_MaterialType==VansMaterialType::VAN_PBR_TRANSMISSION)
+            {
+                std::vector<VkDescriptorSetLayout> layouts;std::vector<VkDescriptorSet> sets;
+                const auto binding = device->GetTransmissionGlassBinding(device->GetFrameResourceSlot());
+                Check(value->CopyProjectDrawBindings(layouts,sets) &&
+                    layouts[1]==binding.layout && sets[1]==binding.set,
+                    "Transmission resource rebuild did not republish its descriptor borrower before recording");
+            }
+        const auto alternate=std::find_if(nodes.begin(),nodes.end(),[&](const auto* candidate)
+        {return candidate && candidate->m_Mesh && candidate->m_Mesh!=node->m_Mesh && candidate->m_Mesh->HasGpuGeometry() &&
+            candidate->m_Mesh->GetLodSkin().vertices.empty() && !candidate->m_Mesh->m_HasAnimation;});
+        Check(alternate!=nodes.end(),"GBuffer LOD contract requires a second loaded static visual mesh");
+        auto* alternateMesh=(*alternate)->m_Mesh;
+        node->SetDrawLodMeshes({alternateMesh});
+        const auto lodOwner=std::find_if(scene.GetSceneObjects().begin(),scene.GetSceneObjects().end(),
+            [](const auto* object){return object && object->IsActive();});
+        Check(lodOwner!=scene.GetSceneObjects().end(),"GBuffer LOD contract requires an active Scene object");
+        auto* lod=new VansScriptLodGroupComponent();lod->m_ComponentName="LODGroup";
+        lod->m_ComponentGuid="render-proxy-lifecycle-lod";lod->m_RenderNodes={node};
+        lod->m_SelectionMode="screenRelativeHeight";lod->m_Hysteresis=0;
+        lod->m_LevelErrors={0,0};lod->m_LevelScreenHeights={0,1};
+        (*lodOwner)->AddComponent(lod);
+        struct RestoreLod
+        {
+            VansScriptObject& owner;VansScriptLodGroupComponent* lod;VansCommonRenderNode& node;
+            ~RestoreLod(){owner.RemoveComponent(lod);node.SetDrawLodMeshes({});}
+        } restoreLod{**lodOwner,lod,*node};
+        lod->SetEnabled(false);
+        SubmitPublishedGBufferFixtureFrame(fixture);
+        PrintPublishedFixtureImageMap(scene,*device,"afterBootstrap");
+        const auto& nativeView=device->GetCurrentRenderViewSnapshot();
+        const auto& local=node->m_Mesh->GetLocalOBB();
+        const float halfExtent=std::max({local.halfExtent.x,local.halfExtent.y,local.halfExtent.z});
+        Check(halfExtent>0,"GBuffer LOD fixture mesh has no positive visual extent");
+        const float visualScale=0.5f/halfExtent;
+        const auto forward=-glm::vec3(nativeView.view[0][2],nativeView.view[1][2],nativeView.view[2][2]);
+        node->SetTransformData(nativeView.position+20.0f*forward-local.center*visualScale,glm::vec3(0),glm::vec3(visualScale));
+        std::array<bool,2> gbufferSlots{},emittedGBufferLods{};
+        std::array<std::unique_ptr<VansRenderSceneFrameSnapshot>,4> frozenGBufferFrames;
+        const auto* originalGBufferSource=node->GetPublishedDrawBinding(node->m_Mesh,VansPass::GBUFFER);
+        Check(originalGBufferSource,"Opaque resource owner did not publish its GBuffer source");
+        for(unsigned frame=0;frame<4;++frame)
+        {
+            lod->SetEnabled((frame&1u)!=0);
+            SubmitPublishedGBufferFixtureFrame(fixture);
+            const auto slot=device->GetFrameResourceSlot();Check(slot<gbufferSlots.size(),"Unexpected GBuffer resource slot");gbufferSlots[slot]=true;
+            const auto& sets=node->BorrowPrimaryDescriptorSets();
+            Check(sets[0]==scene.GetGlobalDescriptorSets()[slot] && sets[2]==scene.GetObjectDescriptorSet(),
+                "Published GBuffer descriptors did not select the retired slot");
+            auto* expectedMesh=(frame&1u)?alternateMesh:node->m_Mesh;
+            const auto* expectedSource=node->GetPublishedDrawBinding(expectedMesh,VansPass::GBUFFER);
+            const auto& packets=scene.GetOpaqueDrawSubmissionScratch().packets;
+            const auto packet=std::find_if(packets.begin(),packets.end(),
+                [&](const auto& value){return value.stableOrder==nodes.size()-1;});
+            Check(expectedSource && node->GetDrawMesh()==expectedMesh,
+                "Selected LOD resource publication or node draw selection is inconsistent");
+            if(packet!=packets.end())
+            {
+                Check(packet->pipeline && packet->pipelineLayout && packet->geometry==expectedMesh->GetDrawGeometry(),
+                    "Emitted GBuffer packet did not use the prepared pipeline and selected LOD geometry");
+                emittedGBufferLods[frame&1u]=true;
+            }
+            frozenGBufferFrames[frame]=std::make_unique<VansRenderSceneFrameSnapshot>(device->GetCurrentRenderSceneSnapshot());
+            const auto& inputs=frozenGBufferFrames[frame]->opaqueDraws;
+            const auto current=std::find_if(inputs.begin(),inputs.end(),[&](const auto& draw){return draw.stableOrder==nodes.size()-1;});
+            const auto drawGeometry=expectedMesh->GetDrawGeometry();
+            Check(current!=inputs.end() && current->mesh==expectedMesh && current->resourceBinding==expectedSource &&
+                current->geometry==drawGeometry && current->geometryRevision==expectedMesh->GetGeometryContentRevision(),
+                "The current selected LOD did not reach the frozen GBuffer input in the same frame");
+            const auto& shadowInputs=frozenGBufferFrames[frame]->shadowDraws;
+            const auto shadowInput=std::find_if(shadowInputs.begin(),shadowInputs.end(),
+                [&](const auto& draw){return draw.stableOrder==nodes.size()-1;});
+            Check(shadowInput!=shadowInputs.end() && shadowInput->mesh==expectedMesh &&
+                shadowInput->resourceBinding==node->GetPublishedDrawBinding(expectedMesh,VansPass::SHADOW) &&
+                shadowInput->punctualResourceBinding==node->GetPublishedDrawBinding(expectedMesh,VansPass::PUNCTUAL_SHADOW),
+                "Selected LOD did not publish its cascade and punctual resource bindings in the same frame");
+        }
+        Check(gbufferSlots[0] && gbufferSlots[1],"Published GBuffer native test did not exercise both slots");
+        Check(emittedGBufferLods[0] && emittedGBufferLods[1],
+            "Published GBuffer native test did not observe emitted packets for both LOD selections");
+        const auto frozenMesh=[&](unsigned frame)
+        {const auto& inputs=frozenGBufferFrames[frame]->opaqueDraws;const auto found=std::find_if(inputs.begin(),inputs.end(),
+            [&](const auto& draw){return draw.stableOrder==nodes.size()-1;});Check(found!=inputs.end(),"Frozen GBuffer source disappeared");return found->mesh;};
+        Check(frozenMesh(0)==node->m_Mesh && frozenMesh(1)==alternateMesh && frozenMesh(2)==node->m_Mesh && frozenMesh(3)==alternateMesh,
+            "LOD0-to-LOD1-to-LOD0 publication overwrote older frozen GBuffer pages");
+        lod->SetEnabled(false);
+
+        std::uint64_t serial = device->GetFrameRecordingSerial();
         const auto extract = [&] {
             VansRenderFramePreparationContext context;
             context.frameId = VansRenderFrameId{++serial};
@@ -1457,6 +1736,65 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
         Check(input != initial->scene.mainCameraCull.Inputs().end() &&
             input->detailIndex != VansRenderMainCameraCullInput::Retained, "Non-primary member changed legacy fallback");
         const auto proxy = input->proxy;
+        const auto findShadowDraw=[&](const auto& frame)
+        {
+            return std::find_if(frame.scene.shadowDraws.begin(),frame.scene.shadowDraws.end(),
+                [&](const auto& draw){return draw.proxy==proxy;});
+        };
+        const auto initialShadow=findShadowDraw(*initial);
+        const auto findOpaqueDraw=[&](const auto& frame)
+        { return std::find_if(frame.scene.opaqueDraws.begin(),frame.scene.opaqueDraws.end(),[&](const auto& draw){return draw.proxy==proxy;}); };
+        const auto initialOpaque=findOpaqueDraw(*initial);
+        Check(initialOpaque!=initial->scene.opaqueDraws.end() && initialOpaque->resourceBinding==originalGBufferSource &&
+            initialOpaque->mesh==node->m_Mesh && initialOpaque->stableOrder==nodes.size()-1 &&
+            initial->scene.transforms[initialOpaque->transformIndex].proxy==proxy,
+            "Opaque frame publication did not freeze the resolved GBuffer identity and transform index");
+        Check(initialShadow!=initial->scene.shadowDraws.end() && initialShadow->mesh==node->m_Mesh &&
+            initialShadow->passBinding==node->m_Material->GetShadowPassBinding() &&
+            initialShadow->instanceData.transformIndex==node->m_TransfromIndex &&
+            initialShadow->requiresGlobalMaterialIndex==node->m_Material->RequiresGlobalMaterialIndex() &&
+            initialShadow->casterIndex<initial->scene.shadowCasters.size() &&
+            initial->scene.shadowCasters[initialShadow->casterIndex].proxy==proxy &&
+            initialShadow->transformIndex<initial->scene.transforms.size() &&
+            initial->scene.transforms[initialShadow->transformIndex].proxy==proxy,
+            "Prepared Shadow input did not contain the resolved resource/caster/transform binding");
+        const auto initialShadowModel=initial->scene.transforms[initialShadow->transformIndex].modelMatrix;
+        const auto initialShadowGeometry=initialShadow->geometry;
+        const auto initialShadowBinding=initialShadow->passBinding;
+        const auto initialPunctualBinding=initialShadow->punctualPassBinding;
+        const auto initialSourceCount=initial->scene.shadowOpaqueNodeCount;
+        Check(initialSourceCount==scene.GetOpaqueRenderNodes().size() &&
+            initialShadow->stableOrder==initialSourceCount-1,
+            "Prepared Shadow input lost its original opaque source order");
+        {
+            // 资源准备端改变 pass 资格；后续帧消费新绑定，旧帧继续持有原 canonical record。
+            auto alternateMaterial=std::make_unique<VansMaterial>();
+            alternateMaterial->m_MaterialType=node->m_Material->m_MaterialType;
+            alternateMaterial->SetGlobalMaterialIndex(node->m_Material->GetGlobalMaterialIndex());
+            struct RestoreMaterial
+            {
+                VansCommonRenderNode& node;
+                VansMaterial* original;
+                ~RestoreMaterial(){node.SetMaterial(original);node.PublishMaterialDrawBindings();}
+            } restore{*node,node->m_Material};
+            node->SetMaterial(alternateMaterial.get());node->PublishMaterialDrawBindings();
+            const auto noPass=extract();
+            Check(findShadowDraw(*noPass)==noPass->scene.shadowDraws.end(),
+                "A material with no Shadow pass still published a Shadow draw");
+            Check(findOpaqueDraw(*noPass)==noPass->scene.opaqueDraws.end() &&
+                initialOpaque->resourceBinding==originalGBufferSource && originalGBufferSource->passBinding->shader,
+                "Removing a GBuffer material relation changed a frozen frame or retained an invalid next-frame draw");
+            alternateMaterial->SetPassShader(VansPass::PUNCTUAL_SHADOW,initialPunctualBinding->shader);
+            const auto punctualOnly=extract();
+            const auto punctualDraw=findShadowDraw(*punctualOnly);
+            Check(punctualDraw!=punctualOnly->scene.shadowDraws.end() && !punctualDraw->passBinding &&
+                punctualDraw->punctualPassBinding==alternateMaterial->GetPunctualShadowPassBinding() &&
+                punctualDraw->punctualPassBinding==initialPunctualBinding &&
+                !punctualDraw->worldStaticEligible && !punctualDraw->cascadeStaticEligible &&
+                initialShadow->passBinding==initialShadowBinding &&
+                initialShadow->punctualPassBinding==initialPunctualBinding,
+                "Material pass qualification did not publish a new immutable Punctual-only input");
+        }
         const auto proxyData = [&]() -> const VansRenderProxyStaticData& {
             const auto* data = renderWorld.Resolve(proxy);
             Check(data != nullptr, "Live node lost its proxy");
@@ -1470,12 +1808,19 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
         const auto disabled = extract();
         Check(!proxyData().enabled && findNode(*disabled) == disabled->scene.mainCameraCull.Inputs().end(),
             "Dense compaction did not rebind the existing proxy to its disabled primary");
+        Check(findShadowDraw(*disabled)==disabled->scene.shadowDraws.end() &&
+            findShadowDraw(*initial)!=initial->scene.shadowDraws.end(),
+            "Disabled owner changed an older Shadow frame or leaked into the next one");
+        Check(findOpaqueDraw(*disabled)==disabled->scene.opaqueDraws.end() && findOpaqueDraw(*initial)!=initial->scene.opaqueDraws.end(),
+            "Disabled owner changed an older GBuffer frame or leaked into the next one");
         Check(runtime.SetComponentEnabled(member, true), "Could not enable primary Render component");
         const auto enabled = extract();
         const auto retained = findNode(*enabled);
         Check(retained != enabled->scene.mainCameraCull.Inputs().end() && retained->proxy == proxy &&
             retained->detailIndex == VansRenderMainCameraCullInput::Retained,
             "Enabled expanded submesh did not retain its static proxy");
+        Check(findShadowDraw(*enabled)!=enabled->scene.shadowDraws.end(),
+            "Re-enabled owner did not publish a prepared Shadow input");
         Check(runtime.SetEntityActive(parent, false), "Could not disable parent");
         extract();
         Check(!proxyData().enabled, "Hierarchy change did not disable the proxy");
@@ -1486,20 +1831,29 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
         const auto before = proxyData().spatial.bounds;
         node->SetTransformData(glm::vec3(9.0f, 0.0f, 0.0f), glm::vec3(0.0f), glm::vec3(2.0f));
         node->SetName("Renamed proxy fixture");
-        node->m_ShadowCasterMask = 1u;
+        node->SetShadowCasterMask(1u);
         const auto moved = extract();
         const auto caster = std::find_if(moved->scene.shadowCasters.begin(), moved->scene.shadowCasters.end(),
             [&](const auto& entry) { return entry.proxy == proxy; });
+        const auto movedShadow=findShadowDraw(*moved);
         const auto& movedData = proxyData();
         Check(movedData.spatialDebugName == node->m_NodeName && movedData.spatial.bounds.aabb.min != before.aabb.min &&
             caster != moved->scene.shadowCasters.end() && caster->shadowCasterMask == 1u && caster->hasBounds,
             "Transform, name or shadow changes were not published");
+        Check(movedShadow!=moved->scene.shadowDraws.end() &&
+            moved->scene.transforms[movedShadow->transformIndex].modelMatrix!=initialShadowModel &&
+            moved->scene.shadowCasters[movedShadow->casterIndex].shadowCasterMask==1u &&
+            initial->scene.transforms[initialShadow->transformIndex].modelMatrix==initialShadowModel &&
+            initialShadow->geometry==initialShadowGeometry && initialShadow->passBinding==initialShadowBinding,
+            "Current Shadow transform/mask publication mutated an older frozen frame");
 
         Check(runtime.DestroyEntity(owner), "Could not destroy bound entity");
         const auto replacement = runtime.CreateEntity({guid, "Replacement owner", {}, false});
         Check(replacement.index == owner.index && replacement.generation != owner.generation, "Entity slot was not recycled");
         extract();
         Check(!proxyData().enabled, "Reused entity generation did not take ownership");
+        Check(initialShadow->proxy==proxy && initialShadow->passBinding==initialShadowBinding,
+            "Entity generation reuse mutated the previously frozen Shadow identity");
         scene.RemoveRenderNodeFromVector(node);
         std::unique_ptr<VansCommonRenderNode> removed(node);
         extract();
@@ -1511,7 +1865,8 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
                 const auto* create = std::get_if<VansCreateRenderProxy>(&command);
                 return create && create->handle.index == proxy.index && create->handle.generation != proxy.generation;
             }), "Re-registration did not allocate a new proxy generation");
-        std::cout << "RENDER_PROXY_LIFECYCLE_PASS canonical=1 hierarchy=1 transform=1 shadow=1 entity_reuse=1 proxy_reuse=1\n";
+        Check(validation.errors.load()==0,"Vulkan validation rejected prepared GBuffer native frames");
+        std::cout << "RENDER_PROXY_LIFECYCLE_PASS canonical=1 hierarchy=1 transform=1 shadow=1 entity_reuse=1 proxy_reuse=1 frozen_shadow=1 prepared_binding=1 pass_qualification=1 gbuffer=1 gbuffer_slots=2 gbuffer_lod_010=1 validationErrors=0\n";
         return true;
     }
     catch (const std::exception& error)
@@ -1654,4 +2009,163 @@ bool RunEditorPresentationGpuContractTests()
         std::cerr << "EDITOR_PRESENTATION_GPU_FAIL " << error.what() << '\n';
         return false;
     }
+}
+
+
+namespace
+{
+class ReadWaterField final : public IVansRenderThreadTransaction
+{
+public:
+    ReadWaterField(VansVKImage& image,int layers,std::vector<glm::vec4>& data)
+        :image(image),layers(layers),data(data){}
+    bool Execute(VansGraphicsDevice& backend) override
+    {
+        auto& device=static_cast<VansVKDevice&>(backend);auto logic=device.GetLogicDevice();
+        VansVKBuffer buffer;VansVKCommandBuffer command;VkFence fence=VK_NULL_HANDLE;
+        struct Cleanup {VkDevice& d;VansVKBuffer& b;VansVKCommandBuffer& c;VkFence& f;
+            ~Cleanup(){vkDeviceWaitIdle(d);if(f)vkDestroyFence(d,f,nullptr);c.DestroyVulkanCommandBuffer(d);b.DestroyVulkanBuffer(d);}}
+            cleanup{logic,buffer,command,fence};
+        const VkDeviceSize bytes=VkDeviceSize(256)*256*layers*8;
+        Check(buffer.CreatVulkanBuffer(logic,bytes,VK_FORMAT_UNDEFINED,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)&&buffer.PersistentMap(),"Water readback buffer");
+        CommandBufferCreateParams create{VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+        Check(command.CreateVulkanCommandBuffer(device,device.GetGraphicsQueueFamilyIndex(),create)&&
+            command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Water readback command");
+        const auto layout=image.GetImageLayout();
+        image.SetImageMemoryBarrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+            {image.GetImage(),VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,
+            layout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,VK_IMAGE_ASPECT_COLOR_BIT});
+        VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,uint32_t(layers)};copy.imageExtent={256,256,1};
+        vkCmdCopyImageToBuffer(command.GetVKCommandBuffer(),image.GetImage(),VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer.GetNativeBuffer(),1,&copy);
+        image.SetImageMemoryBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            {image.GetImage(),VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,layout,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,VK_IMAGE_ASPECT_COLOR_BIT});
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{host});
+        VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        Check(vkCreateFence(logic,&info,nullptr,&fence)==VK_SUCCESS&&command.EndCommandBufferRecord()&&
+            VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(),logic,{command.GetVKCommandBuffer()},{},{},fence,true),"Water readback submit");
+        buffer.InvalidateMappedRange(0,bytes);const auto* raw=static_cast<const glm::uint16*>(buffer.GetMappedPtr());
+        data.resize(256*256*layers);
+        for(size_t i=0;i<data.size();++i)for(int c=0;c<4;++c)data[i][c]=glm::unpackHalf1x16(raw[i*4+c]);
+        return true;
+    }
+private:
+    VansVKImage& image;int layers;std::vector<glm::vec4>& data;
+};
+}
+
+bool RunWaterSimulationGpuContractTests(const char* projectPath,const char* outputPath)
+{
+    using namespace Vans;
+    try
+    {
+        VANS_INIT_MAIN_THREAD();
+        const char* layers=std::getenv("VK_INSTANCE_LAYERS");
+        Check(layers&&std::string(layers).find("VK_LAYER_KHRONOS_validation")!=std::string::npos,"Validation is required");
+        NativeWindow window;Check(glfwInit()==GLFW_TRUE,"GLFW");glfwWindowHint(GLFW_CLIENT_API,GLFW_NO_API);
+        glfwWindowHint(GLFW_VISIBLE,GLFW_FALSE);window.handle=glfwCreateWindow(640,360,"Water Release contract",nullptr,nullptr);
+        auto device=std::make_unique<VansVKDevice>(VkExtent2D{1280,720},&window,VansPresentationMode::Offscreen,true);
+        Check(device->IsInitialized(),"Device");Validation validation(*device);
+        struct ProfilerLifetime {VansVKDevice& device;~ProfilerLifetime(){VansProfiler::Get().SetCaptureEnabled(false);
+            device.WaitForDevice();VansGpuProfiler::Get().Destroy();}} profilerLifetime{*device};
+        {
+            VansTests::ScenePreviewFixture fixture(*device);fixture.Load(projectPath);
+            auto view=fixture.camera.CaptureView();view.pose.position={0,3.0f,8};view.pose.rotationDegrees={-12,0,0};
+            fixture.camera.ApplyView(view);fixture.camera.NotifyCameraCut();
+            fixture.renderer.InitializeGpuProfiler();auto& profiler=VansProfiler::Get();profiler.SetCaptureEnabled(true);
+            std::vector<std::pair<int,uint64_t>> frameIds;int caseLabel=-1;
+            const auto frame=[&](){VansTimer::Update();profiler.BeginFrame();
+                frameIds.emplace_back(caseLabel,profiler.GetActiveFrameIndex());
+                Check(fixture.renderer.BeginFrame(fixture.camera)&&bool(fixture.renderer.SubmitFrame())&&
+                    fixture.renderer.WaitForIdle(),"Water frame");profiler.EndFrame();};
+            auto settings=fixture.api.GetWaterSettings();Check(settings.available,"Water missing");
+            settings.spectrum.cascadeCount=4;
+            settings.flowMap.enabled=false;
+            const auto mode=settings.spectrum.mode;
+            // 数量零、奇数、上限以及两种旧模式切换，均通过正式设置事务和渲染帧。
+            for(int item=0;item<7;++item)
+            {
+                caseLabel=item;
+                settings.spectrum.mode=decltype(mode)(item==1?1:(item==2?0:2));
+                settings.waveParticle.particlesPerCascade=item==4?0:(item==5?1:(item==6?2048:1024));
+                settings.flowMap.enabled=item==3;settings.flowMap.strength=item==3?1.f:0.f;
+                fixture.api.ApplyWaterSettings(settings);for(int i=0;i<4;++i)frame();
+                std::vector<glm::vec4> d,derivative;auto* water=fixture.scene.GetWaterSystem();
+                Check(water&&fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ReadWaterField>(water->GetDisplacementImage(),4,d)),"Displacement readback");
+                Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ReadWaterField>(water->GetDerivativeImage(),8,derivative)),"Derivative readback");
+                for(const auto& p:d)for(int c=0;c<4;++c)Check(std::isfinite(p[c]),"Non-finite displacement");
+                for(const auto& p:derivative)for(int c=0;c<4;++c)Check(std::isfinite(p[c]),"Non-finite derivative");
+                for(int c=0;c<4;++c)
+                {
+                    double mean=0,energy=0;float maximum=0,error=0,minimumJacobian=std::numeric_limits<float>::max();
+                    for(int y=0;y<256;++y)for(int x=0;x<256;++x)
+                    {
+                        auto at=[&](int px,int py){return d[c*65536+((py+256)%256)*256+(px+256)%256];};
+                        minimumJacobian=std::min(minimumJacobian,derivative[(c*2+1)*65536+y*256+x].w);
+                        const auto p=at(x,y);mean+=p.y;energy+=double(p.y)*p.y;maximum=std::max(maximum,std::abs(p.y));
+                        if(item==0||item>=3)
+                        {
+                            const float ds=2*settings.spectrum.baseCoverage*std::pow(settings.spectrum.cascadeScale,float(c))/256;
+                            const auto dx=glm::vec3(1,0,0)+glm::vec3(at(x+1,y)-at(x-1,y))/ds;
+                            const auto dz=glm::vec3(0,0,1)+glm::vec3(at(x,y+1)-at(x,y-1))/ds;
+                            error=std::max(error,glm::length(dx-glm::vec3(derivative[c*2*65536+y*256+x])));
+                            error=std::max(error,glm::length(dz-glm::vec3(derivative[(c*2+1)*65536+y*256+x])));
+                        }
+                    }
+                    const double rms=std::sqrt(energy/65536);mean/=65536;
+                    std::cout<<"WATER_FIELD case="<<item<<" cascade="<<c<<" rms="<<rms<<" mean="<<mean<<" max="<<maximum<<" derivativeError="<<error<<" minimumJacobian="<<minimumJacobian<<'\n';
+                    if(item==0||item>=3){Check(std::abs(mean)<.0001,"Wave field changed mean water level");Check(error<.02,"Derivative differs from displaced field");}
+                    if(item==4)Check(maximum==0,"Zero particles retained previous field");
+                    if(item==0||item==6)Check(minimumJacobian>.1f,"Wave displacement folded");
+                    if(item==0||item==6)Check(rms>settings.waveParticle.rmsAmplitude*.2*std::pow(settings.waveParticle.cascadeAmplitudeFalloff,c)&&rms<1,"Wave energy not bounded");
+                }
+                if(item==0||item==3)Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(
+                    std::filesystem::path(outputPath)/(item==0?"ocean.png":"ocean_flow.png"))),"Water display capture");
+            }
+            auto field=std::make_shared<Vans::VansPcgSplineFieldSnapshot>();
+            field->worldSize=64;field->resolution=64;field->texelSize=1;
+            field->sourceFingerprint=field->terrainFingerprint=1;
+            field->effectiveTerrain=std::make_shared<Vans::VansTerrainAsset>();
+            auto tile=std::make_shared<Vans::VansPcgSplineFieldTile>();tile->hasRiver=true;
+            tile->minimumRiverWidth=12;tile->minimumWaterHeight=tile->maximumWaterHeight=.5f;
+            const size_t count=Vans::VANS_SPLINE_TILE_EXTENT*Vans::VANS_SPLINE_TILE_EXTENT;
+            tile->coverage.resize(count);tile->heights.resize(count);tile->velocities.resize(count);
+            tile->riverProperties.resize(count);tile->waterBlend.resize(count);tile->vegetationExclusion.resize(count);
+            for(int z=0;z<int(Vans::VANS_SPLINE_TILE_EXTENT);++z)for(int x=0;x<int(Vans::VANS_SPLINE_TILE_EXTENT);++x)
+            {
+                const auto i=z*Vans::VANS_SPLINE_TILE_EXTENT+x;
+                const float mask=1-glm::smoothstep(6.f,10.f,std::abs(float(x)-32.5f));
+                tile->coverage[i]=glm::vec4(0,mask>0?1.f:0.f,0,0);
+                tile->heights[i]=glm::vec2(0,.5f);tile->velocities[i]=glm::vec2(0,-2);
+                tile->riverProperties[i]=glm::vec4(mask,1,2,1);tile->waterBlend[i]=mask;
+            }
+            field->tiles.emplace(Vans::VansPcgSplineFieldSnapshot::TileKey(0,0),tile);
+            std::string error;Check(fixture.scene.PublishSplineField(field,error),error);
+            settings.spectrum.mode=2;settings.waveParticle.particlesPerCascade=1024;
+            settings.river.maxHeight=.14f;settings.river.wavelength=2.2f;fixture.api.ApplyWaterSettings(settings);
+            caseLabel=7;for(int i=0;i<24;++i)frame();
+            Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(
+                std::filesystem::path(outputPath)/"river.ppm")),"River display capture");
+
+            caseLabel=-1;for(int i=0;i<3;++i)frame();
+            std::array<double,8> gpuTime{};std::array<int,8> gpuCount{};
+            for(const auto& [label,id]:frameIds)
+            {
+                if(label<0)continue;ProfileFrame snapshot;profiler.BuildFrameSnapshot(id,snapshot);
+                if(snapshot.gpuStatus!=VansProfileGpuStatus::Complete)continue;
+                for(uint32_t e=0;e<snapshot.eventCount;++e)
+                    if((snapshot.events[e].flags&ProfileEventFlagGpu)&&std::string_view(snapshot.events[e].name)=="Water Wave Compute")
+                    {gpuTime[label]+=snapshot.events[e].endUs-snapshot.events[e].startUs;++gpuCount[label];}
+            }
+            for(int label=0;label<8;++label)if(gpuCount[label])
+                std::cout<<"WATER_GPU_TIMING case="<<label<<" samples="<<gpuCount[label]<<" meanMs="<<gpuTime[label]/gpuCount[label]/1000<<'\n';
+            profiler.SetCaptureEnabled(false);
+
+        }
+        Check(validation.errors.load()==0,"Water Vulkan validation errors");
+        std::cout<<"WATER_SIMULATION_GPU_PASS modes=3 zero=1 odd=1 max=2048 validation=0\n";return true;
+    }
+    catch(const std::exception& error){std::cerr<<"WATER_SIMULATION_GPU_FAIL "<<error.what()<<'\n';return false;}
 }

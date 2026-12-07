@@ -173,6 +173,23 @@ void VansRuntimeRenderTextureCatalog::Publish(
     m_BrowserMetadataDirty = false;
 }
 
+void VansRuntimeRenderTextureCatalog::AnnotateAllocationDiagnostics() const
+{
+    VANS_ASSERT_RENDER_THREAD();
+    std::vector<const Source*> sources;
+    for (const auto& [key, entry] : m_Entries) sources.push_back(&entry.source);
+    std::sort(sources.begin(), sources.end(), [](const auto* a,const auto* b) {return a->key < b->key;});
+    for (const auto* source : sources)
+        for (std::size_t slot = 0; slot < source->images.size(); ++slot)
+            if (auto* image = source->images[slot])
+            {
+                const auto name = "RenderTarget/" + source->category + "/" + source->owner + "/" +
+                    source->key + "/" + std::to_string(slot);
+                // 借用视图可能指向已命名的纹理或同一物理图像，保留原始资源归属。
+                image->SetAllocationDiagnosticName(name.c_str(), false);
+            }
+}
+
 VansRuntimeRenderTextureCatalog::BrowserSnapshot VansRuntimeRenderTextureCatalog::CaptureSnapshot() const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);

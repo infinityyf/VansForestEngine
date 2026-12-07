@@ -54,8 +54,9 @@ void main()
     }
     else
     {
-        float metallic = materialData.metallic * texture(
-            globalPBRTextures[materialIndex * 5 + 2], frag_uv, MaterialMipBias).r;
+        vec4 metallicTexel = texture(globalPBRTextures[materialIndex * 5 + 2], frag_uv, MaterialMipBias);
+        float metallic = materialData.metallic * metallicTexel.r;
+        float specular = VansResolvePbrSpecular(materialData.albedo.w, metallicTexel.g);
         float roughness = materialData.roughness * texture(
             globalPBRTextures[materialIndex * 5 + 3], frag_uv, MaterialMipBias).r;
         vec3 emission = texture(
@@ -73,7 +74,7 @@ void main()
             outGBuffer0 = vec4(baseColor, clamp(roughness, 0.045, 1.0));
             outGBuffer1 = vec4(clamp(metallic, 0.0, 1.0),
                               clamp(materialData.ao, 0.0, 1.0),
-                              float(MATERIAL_ID_PBR), 1.0);
+                              VansEncodePbrSpecularId(specular), 1.0);
         }
     }
     outGBuffer2 = vec4(position_world, -linearDepth);

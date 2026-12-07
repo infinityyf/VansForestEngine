@@ -54,8 +54,8 @@ void VansScene::CollectProjectRenderPassDraws(VansProjectRenderPassFrameInput& i
             if (!node->IsEnabled() || !node->m_Material) { ++frame.filter.inactive; continue; }
             std::size_t selected = shaders.size();
             for (std::size_t si = 0; si < shaders.size(); ++si)
-                if (shaders[si] && std::any_of(node->m_Material->m_PassShaders.begin(),node->m_Material->m_PassShaders.end(),
-                    [&](const auto& binding) { return binding.second == shaders[si]; })) { selected = si; break; }
+                if (shaders[si] && std::any_of(node->m_Material->PassShaderBindings().begin(),node->m_Material->PassShaderBindings().end(),
+                    [&](const auto& binding) { return binding.second->shader == shaders[si]; })) { selected = si; break; }
             if (selected == shaders.size()) { ++frame.filter.unmatchedShader; continue; }
             if (!pass.definition.layers.empty() && std::find(pass.definition.layers.begin(),pass.definition.layers.end(),node->m_RenderLayer) == pass.definition.layers.end())
             { ++frame.filter.excludedLayer; continue; }

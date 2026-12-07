@@ -14,12 +14,14 @@ namespace VansGraphics
         static constexpr const char* UpdateName = "GIProbeUpdate";
 
         static void AppendProbeLayoutAccess(VansFrameSubmitNode& node, VansGIFrameAccess mode,
-            VkPipelineStageFlags stages, VkDescriptorBufferInfo working, VkDescriptorBufferInfo sampling,bool transportRequests=false)
+            VkPipelineStageFlags stages, VkDescriptorBufferInfo working, VkDescriptorBufferInfo sampling,
+            VkDescriptorBufferInfo topology,bool transportRequests=false)
         {
             const bool trace = mode == VansGIFrameAccess::Trace || mode == VansGIFrameAccess::Combined;
             const bool update = mode == VansGIFrameAccess::ProbeUpdate || mode == VansGIFrameAccess::Combined;
             const bool receiver = mode == VansGIFrameAccess::Receiver || mode == VansGIFrameAccess::Combined;
             const bool sample = mode == VansGIFrameAccess::Sample || receiver;
+            AppendBuffer(node,"GIProbeTopology",topology,stages,VK_ACCESS_SHADER_READ_BIT,false);
             if (trace || update)
                 AppendBuffer(node, "GIProbeLayoutWorking", working, stages,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |

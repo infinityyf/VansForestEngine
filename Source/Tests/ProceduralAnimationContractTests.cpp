@@ -1,5 +1,6 @@
 #include "../EngineCore/SceneRuntime/Transform/VansTransformStore.h"
 #include "ProceduralAnimationContractTests.h"
+#include "../EngineCore/EngineAPILayer/Private/AnimationAuthoringBridge.h"
 #include "../EngineCore/AnimationCore/VansAnimGraph.h"
 #include "../EngineCore/AnimationCore/Storage/VansBoneMaskStorage.h"
 #include "../EngineCore/AnimationCore/VansAnimationLayer.h"
@@ -2522,11 +2523,154 @@ namespace
 			&& ValidateProjectScene(
 				workspace / "DemoHallProject" / "Scenes" / "DemoHall.json", demoHallRigs);
 	}
+	bool TestSplineIK()
+	{
+		Skeleton skeleton;
+		skeleton.sourceSkeletonGuid = "00000000-0000-4000-8000-00000000a001";
+		VansAnimationRigAsset asset; asset.name = "Spline"; asset.skeletonGuid = skeleton.sourceSkeletonGuid;
+		VansRigSplineChainDefinition chain; chain.id = "fiber";
+		for (int i = 0; i < 25; ++i)
+		{
+			const auto name = "fiber_" + std::to_string(i);
+			AddBone(skeleton, name.c_str(), i - 1, i ? glm::vec3(0, 0, .1f) : glm::vec3(0));
+			chain.bones.push_back(name);
+		}
+		skeleton.BuildTopologicalOrder();
+		skeleton.RebuildIdentityMapsAndSignature(); asset.splineChains.push_back(chain);
+		VansCompiledAnimationRig rig; std::string error;
+		const auto verify = [&](bool value) { return Check(value, error.c_str()); };
+		if (!verify(VansAnimationRigCompiler::Compile(asset, skeleton, rig, error))) return false;
+		const auto input = BuildLocalPose(skeleton);
+		VansPoseWorkspace pose; VansSplineIKScratch scratch; scratch.Reserve(skeleton.bones.size());
+		VansSplineIKSettings settings;
+		const std::vector<std::vector<glm::vec3>> paths = {
+			{{0,0,0}, {0,0,3}},
+			{{0,0,0}, {.3f,0,.7f}, {-.3f,0,1.4f}, {0,0,2.8f}},
+			{{0,0,0}, {.25f,.1f,.5f}, {.1f,.5f,1}, {-.3f,.2f,1.5f}, {0,-.2f,2.1f}, {.3f,0,3}}};
+		for (const auto& points : paths)
+		{
+			pose.Initialize(skeleton, input);
+			const auto result = VansSplineIKSolver::Solve(pose, rig.splineChains[0], points, settings, scratch, error);
+			if (!verify(result.status == VansProceduralSolverStatus::Solved)) return false;
+			for (int i = 1; i < 25; ++i)
+				if (!Check(std::abs(glm::distance(pose.GetComponentPosition(i), pose.GetComponentPosition(i - 1)) - .1f) < .00001f
+					&& pose.GetLocal(i).translation == input[i].translation && pose.GetLocal(i).scale == input[i].scale,
+					"Spline altered input length/scale")) return false;
+		}
+		pose.Initialize(skeleton, input); settings.endTwistDegrees = 720;
+		if (!verify(VansSplineIKSolver::Solve(pose, rig.splineChains[0], paths[0], settings, scratch, error).status
+			== VansProceduralSolverStatus::Solved)) return false;
+		for (int i = 0; i < 24; ++i)
+		{
+			const auto expected = glm::angleAxis(glm::radians(720.f * i / 23), glm::vec3(0,0,1)) * glm::vec3(0,1,0);
+			if (!Check(glm::dot(pose.GetComponentRotation(i) * rig.splineChains[0].referenceUpLocal[i], expected) > .9999f,
+				"Spline lost multiple twist turns")) return false;
+		}
+		settings = {}; pose.Initialize(skeleton, input);
+		const auto unreachable = VansSplineIKSolver::Solve(pose, rig.splineChains[0], {{0,0,0},{0,0,.2f}}, settings, scratch, error);
+		if (!Check(unreachable.status == VansProceduralSolverStatus::Unreachable && pose.GetLocal(0).rotation == input[0].rotation,
+			"Spline path shortage committed a partial chain")) return false;
+		settings.weight = 0;
+		if (!Check(VansSplineIKSolver::Solve(pose, rig.splineChains[0], {}, settings, scratch, error).status
+			== VansProceduralSolverStatus::NoEffect, "Zero Spline weight should bypass geometry")) return false;
+		settings.weight = .5f;
+		if (!verify(VansSplineIKSolver::Solve(pose, rig.splineChains[0], paths[1], settings, scratch, error).status
+			== VansProceduralSolverStatus::Solved)) return false;
+		pose.Initialize(skeleton, input); settings.weight = 1;
+		if (!Check(VansSplineIKSolver::Solve(pose, rig.splineChains[0], {{0,0,0},{0,1,0},{0,2,0},{0,3,0}}, settings, scratch, error).status
+			== VansProceduralSolverStatus::InvalidInput, "Spline accepted a parallel root Up")) return false;
+		VansAnimGraph graph;
+		const int start = graph.AddNode(std::make_unique<AnimGraphTargetPoseInputNode>());
+		auto node = std::make_unique<AnimGraphSplineIKNode>(); node->m_SplineChainId = "fiber";
+		for (std::size_t i = 1; i < paths[1].size(); ++i)
+		{ VansGraphGoalDefinition point; point.source = VansGraphGoalSource::Fixed; point.fixedPositionModel = paths[1][i]; node->m_ControlPoints.push_back(point); }
+		node->m_Settings.endTwistDegrees = 450;
+		const int spline = graph.AddNode(std::move(node));
+		const int end = graph.AddNode(std::make_unique<AnimGraphOutputNode>());
+		graph.AddLink(start,0,spline,0); graph.AddLink(spline,0,end,0);
+		VansProceduralGraphRuntime runtime;
+		if (!verify(runtime.Configure(graph,rig,{},error))) return false;
+		std::vector<VansWorldQueryRequest> queries; std::vector<VansBoneTransform> output; bool needsResolve = false;
+		if (!verify(runtime.Prepare(0,input,{spline},{},{},queries,output,needsResolve,error) && !needsResolve && queries.empty())) return false;
+		auto clone = graph.Clone();
+		static_cast<AnimGraphSplineIKNode*>(clone->GetNode(spline))->m_ControlPoints[0].fixedPositionModel.x += 1;
+		if (!Check(static_cast<AnimGraphSplineIKNode*>(graph.GetNode(spline))->m_ControlPoints[0].fixedPositionModel.x == .3f,
+			"Spline clone shares mutable point storage")) return false;
+		// 相同 Rig 的独立节点使用不同点；重置/重求值不得污染另一个实例。
+		static_cast<AnimGraphSplineIKNode*>(clone->GetNode(spline))->m_ControlPoints[0].fixedPositionModel.x = -.1f;
+		VansProceduralGraphRuntime other;
+		if (!verify(other.Configure(*clone,rig,{},error))) return false;
+		std::vector<VansBoneTransform> otherOutput, repeated;
+		if (!verify(other.Prepare(0,input,{spline},{},{},queries,otherOutput,needsResolve,error))) return false;
+		runtime.Reset(42);
+		if (!verify(runtime.Prepare(0,input,{spline},{},{},queries,repeated,needsResolve,error))) return false;
+		for (std::size_t i=0;i<input.size();++i)
+			if (!Check(glm::abs(glm::dot(output[i].rotation,repeated[i].rotation)) > .99999f,
+				"Spline state/reset leaked between instances")) return false;
+		if (!Check(glm::abs(glm::dot(otherOutput[0].rotation,output[0].rotation)) < .999f,
+			"Independent Spline points did not affect their instance")) return false;
+		// 世界 Binding 经过 owner 逆变换，同一条曲线应得到相同局部姿态。
+		auto boundGraph = graph.Clone();
+		auto* bound = static_cast<AnimGraphSplineIKNode*>(boundGraph->GetNode(spline));
+		VansAnimationExternalInputSnapshot external;
+		external.ownerWorld = glm::translate(glm::mat4(1),glm::vec3(4,5,6))
+			* glm::rotate(glm::mat4(1),.4f,glm::vec3(0,1,0))*glm::scale(glm::mat4(1),glm::vec3(2));
+		for(std::size_t i=0;i<bound->m_ControlPoints.size();++i)
+		{
+			auto& point=bound->m_ControlPoints[i];point.source=VansGraphGoalSource::Binding;point.binding="point"+std::to_string(i);
+			VansResolvedAnimationTarget target;target.id=point.binding;target.valid=true;
+			target.positionWorld=glm::vec3(external.ownerWorld*glm::vec4(point.fixedPositionModel,1));
+			external.targets.push_back(target);
+		}
+		VansProceduralGraphRuntime boundRuntime;
+		if (!verify(boundRuntime.Configure(*boundGraph,rig,{},error))) return false;
+		if (!verify(boundRuntime.Prepare(0,input,{spline},{},external,queries,repeated,needsResolve,error))) return false;
+		for(std::size_t i=0;i<input.size();++i)
+			if(!Check(std::abs(glm::dot(output[i].rotation,repeated[i].rotation))>.99999f,"World Spline Binding used the wrong space"))return false;
+		external.targets[1].valid=false;
+		if (!verify(boundRuntime.Prepare(0,input,{spline},{},external,queries,repeated,needsResolve,error))) return false;
+		for(std::size_t i=0;i<input.size();++i)
+			if(!Check(std::abs(glm::dot(input[i].rotation,repeated[i].rotation))>.99999f,"Unavailable Spline point reused stale output"))return false;
+		external.targets[1].valid=true;external.ownerWorld[0]*=2;
+		if(!Check(!boundRuntime.Prepare(0,input,{spline},{},external,queries,repeated,needsResolve,error),"Spline accepted nonuniform owner scale"))return false;
+		// DTO 测试使用非默认标量、参数名和点顺序，不能靠默认值补齐蒙混往返。
+		auto* definition=static_cast<AnimGraphSplineIKNode*>(graph.GetNode(spline));
+		definition->m_Settings.weight=.63f;definition->m_Settings.rollDegrees=21;
+		definition->m_Settings.startTwistDegrees=-83;definition->m_Settings.positionTolerance=.002f;
+		definition->m_WeightParameter="SplineWeight";definition->m_RollParameter="SplineRoll";
+		definition->m_StartTwistParameter="SplineStart";definition->m_EndTwistParameter="SplineEnd";
+		nlohmann::json graphJson, rigJson; graph.SerializeToJsonObject(graphJson);
+		auto decoded = VansAnimGraph::DeserializeFromJsonObject(graphJson);
+		if (!Check(decoded != nullptr,"Spline graph codec failed")) return false;
+		nlohmann::json graphAgain; decoded->SerializeToJsonObject(graphAgain);
+		if (!Check(graphJson == graphAgain,"Spline graph round trip lost fields")) return false;
+		if (!verify(VansAnimationRigStorage::SerializeToJsonObject(asset, rigJson, error))) return false;
+		auto publicRig = Vans::EditorAPI::AnimationAuthoringBridge::DecodeAnimationRig(rigJson.dump());
+		if (!Check(publicRig.success && publicRig.document.splineChains.size()==1,"Spline Rig DTO missing")) return false;
+		auto publicRoundTrip = Vans::EditorAPI::AnimationAuthoringBridge::EncodeAnimationRig(publicRig.document);
+		if (!Check(publicRoundTrip.success && nlohmann::json::parse(publicRoundTrip.canonicalJson)==rigJson,"Spline Rig DTO round trip failed")) return false;
+		Vans::VansSerializedValue newAnimator;
+		if(!verify(Vans::EditorAPI::AnimationAuthoringBridge::EncodeNewAnimator("Spline DTO", "00000000-0000-4000-8000-00000000a002", newAnimator,error)))return false;
+		auto animatorJson=Vans::EncodeSerializedValueJson<nlohmann::json>(newAnimator);
+		animatorJson["graphs"].push_back({{"id","spline-post"},{"name","Spline"},{"role","targetPostProcess"},{"graph",graphJson}});
+		for(const char* parameter:{"SplineWeight","SplineRoll","SplineStart","SplineEnd"})
+			animatorJson["parameters"].push_back({{"name",parameter},{"type","float"},{"default",0}});
+		auto publicAnimator=Vans::EditorAPI::AnimationAuthoringBridge::DecodeAnimator(animatorJson.dump());
+		if(!Check(publicAnimator.success,publicAnimator.message.c_str()))return false;
+		auto encodedAnimator=Vans::EditorAPI::AnimationAuthoringBridge::EncodeAnimator(*publicAnimator.document);
+		if(!Check(encodedAnimator.success,encodedAnimator.message.c_str()))return false;
+		const auto roundTripAnimator=nlohmann::json::parse(encodedAnimator.canonicalJson);
+		if(!Check(roundTripAnimator["graphs"].back()["graph"]==graphJson,"Spline Native-DTO-Native graph lost settings or points"))return false;
+		std::cout << "SPLINE_IK_PASS paths=3 twist=720 preserve_length=1 failure_atomic=1 runtime=1 clone=1 rig_dto=1 graph_dto=1 bindings=1 reset_instances=1\n";
+		return true;
+	}
+
 }
 
 bool RunProceduralAnimationContractTests()
 {
-	return TestTrsPoseMathContract()
+	return TestSplineIK()
+		&& TestTrsPoseMathContract()
 		&& TestSkeletonIdentityAndHierarchyContract()
 		&& TestGroundingRigEditContinuity()
 		&& TestBlendSpace2DGraph()
@@ -3440,3 +3584,5 @@ bool RunProceduralLimbIKContractTests()
 {
 	return TestRigValidationAndLimbSolver() && TestTransformTargetCheckpoint();
 }
+
+bool RunSplineIKContractTests() { return TestSplineIK(); }

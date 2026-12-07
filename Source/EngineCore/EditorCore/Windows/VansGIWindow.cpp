@@ -76,6 +76,7 @@ void VansGIWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
 				else ImGui::TextDisabled("CPU cost unavailable: no usable GI samples in this frame.");
 				ImGui::TextDisabled("Union within each queue/thread, summed across queues/threads.");
 				ImGui::TextDisabled("Nested rows are included. These intervals are not frame critical-path time.");
+                ImGui::TextDisabled("GPU ranges can include dependency waits; a dispatch range is not isolated kernel time.");
 				if (ImGui::BeginTable("GICostStages", 3, ImGuiTableFlags_RowBg | (ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoBordersInBodyUntilResize)))
 				{
 					ImGui::TableSetupColumn("Stage"); ImGui::TableSetupColumn("CPU / GPU"); ImGui::TableSetupColumn("ms / samples");

@@ -2,33 +2,29 @@
 
 #include "VansPunctualShadowManager.h"
 #include "../VansRenderSceneSnapshot.h"
-#include "../GeometryCore/VansRenderBoundsIndex.h"
-#include "../VansRenderProxyLookup.h"
+#include "VansShadowCasterStore.h"
 
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <memory>
+#include <unordered_map>
 
-namespace VansTests { struct VansPunctualShadowFrameAccess; }
+namespace VansTests { struct VansPunctualShadowFrameAccess; struct VansPunctualShadowDeltaAccess; }
 
 namespace VansGraphics
 {
 	// Render-backend-owned punctual-shadow runtime. Main publishes only immutable
-	// inputs; this object owns residency, atlas allocation, caster history, jobs,
+	// inputs; this object owns residency, atlas allocation, jobs,
 	// submission acknowledgement and the thread-safe diagnostics snapshot.
 	class VansPunctualShadowFrameState final
 	{
 	public:
-		VansPunctualShadowFrameState();
+		VansPunctualShadowFrameState() = default;
 
 		VansPunctualShadowFrameState(const VansPunctualShadowFrameState&) = delete;
 		VansPunctualShadowFrameState& operator=(const VansPunctualShadowFrameState&) = delete;
 
-		const VansRenderShadowCasterInput* FindCaster(VansRenderProxyHandle proxy) const
-		{
-			const auto* found = m_Casters.Find(proxy);
-			return found ? &found->input : nullptr;
-		}
 		void NotifyRenderJobsSubmitted();
 
 		const std::vector<VansPunctualShadowGPU>& GetGPUShadowData() const
@@ -42,34 +38,46 @@ namespace VansGraphics
 
 		void RequestDebugPreview();
 		bool ConsumeDebugPreviewRefreshRequest();
-		VansPunctualShadowDebugSnapshot CaptureDebugSnapshot() const;
-		std::uint32_t GetTotalAtlasPages() const;
+        // 请求下一次准备边界发布，借用上次不可变结果；首次发布前为空。
+        std::shared_ptr<const VansPunctualShadowDebugSnapshot> RequestDebugSnapshot() const;
 
 	private:
 		friend class VansVKDevice;
 		friend struct VansTests::VansPunctualShadowFrameAccess;
+		friend struct VansTests::VansPunctualShadowDeltaAccess;
 		// 只消费 VansRenderFrameBuilder 已校验、由 submission 接管的快照。
-		void PreparePublishedFrame(VansRenderSceneFrameSnapshot& snapshot, std::uint64_t frameIndex);
-		void UpdateCasterState(const std::vector<VansRenderShadowCasterInput>& casters);
+		void PreparePublishedFrame(VansRenderSceneFrameSnapshot& snapshot, std::uint64_t frameIndex,
+            const VansShadowCasterStore& casters,
+            const std::vector<std::uint64_t>& changedMaterialIdentities = {});
+		void ApplyCasterChanges(const VansShadowCasterStore& casters);
+        void InvalidateMaterialContents(const std::vector<std::uint64_t>& identities,const VansShadowCasterStore& casters);
 		void BuildCasterLists(
-			const std::vector<VansRenderShadowCasterInput>& casters,
+			const VansShadowCasterStore& casters,
 			std::vector<VansPunctualShadowRenderJob>& jobs);
 		void ResolveLightMetaIndices(
 			const std::vector<VansPunctualShadowLightInput>& inputs,
 			VansRenderLightFrameData& lightFrame) const;
-		void PublishDebugSnapshot();
+        void PublishRequestedDebugSnapshot();
 
 		VansPunctualShadowManager m_Manager;
-		VansRenderBoundsIndex m_CasterBoundsIndex;
-		std::vector<VansRenderBoundsIndex::Entry> m_CasterBoundsEntries;
 		std::vector<std::uint32_t> m_CasterCandidates;
-		struct CasterHistory
-		{
-			VansRenderShadowCasterInput input;
-			std::uint64_t seenGeneration = 0;
-		};
-		VansRenderProxyLookup<CasterHistory> m_Casters;
-		std::uint64_t m_CasterGeneration = 0;
+        void InvalidateResidentMaterialContents(std::uint64_t materialIdentity);
+        void CommitSubmittedMaterialDependencies();
+        struct PendingLightMaterials
+        {
+            std::vector<std::uint64_t> identities;
+            std::uint32_t atomicGroupId = 0;
+            std::uint8_t faceMask = 0;
+            std::uint8_t requiredFaceMask = 0;
+            bool sameAtomicGroup = true;
+            bool rendersPendingAllocation = false;
+        };
+        // Per-job scratch is written by distinct candidate-selection tasks. Only accepted
+        // submissions change the cache reverse edges; preparation/rejected frames do not.
+        std::vector<std::vector<std::uint64_t>> m_JobMaterialIdentities;
+        std::unordered_map<std::uint32_t,PendingLightMaterials> m_PendingLightMaterials;
+        std::unordered_map<std::uint32_t,std::vector<std::uint64_t>> m_ResidentLightMaterials;
+        std::unordered_map<std::uint64_t,std::vector<std::uint32_t>> m_MaterialResidentLights;
 		std::uint64_t m_SceneEpoch = 0;
 		bool m_HasSceneEpoch = false;
 
@@ -77,7 +85,7 @@ namespace VansGraphics
 		std::uint32_t m_DebugPreviewHeartbeat = 0;
 		bool m_DebugPreviewForceRefresh = true;
 		mutable std::mutex m_DebugSnapshotMutex;
-		VansPunctualShadowDebugSnapshot m_PublishedDebugSnapshot;
-		std::uint32_t m_PublishedTotalAtlasPages = 0;
+        mutable std::atomic_bool m_DebugSnapshotRequested{false};
+        std::shared_ptr<const VansPunctualShadowDebugSnapshot> m_PublishedDebugSnapshot;
 	};
 }

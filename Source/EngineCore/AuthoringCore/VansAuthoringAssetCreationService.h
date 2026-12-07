@@ -28,6 +28,8 @@ struct VansAuthoringAssetCreateItem
 	VansSerializedValue serializedRoot;
 	std::string bytes;
 	std::optional<VansSerializedValue> metaSettings;
+    // 属于此资产的私有内容文件，与主文档使用同一个创建事务，不单独登记 GUID。
+    std::vector<std::pair<std::filesystem::path,std::string>> sidecars;
 };
 
 struct VansAuthoringAssetCreationResult

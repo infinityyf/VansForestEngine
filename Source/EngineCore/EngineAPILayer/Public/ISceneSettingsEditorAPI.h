@@ -20,7 +20,9 @@ namespace Vans::EditorAPI
 		virtual bool CommitRainWeatherSettings() = 0;
 		virtual PostProcessSettingsSnapshot GetPostProcessSettings() const = 0;
 		virtual void ApplyPostProcessSettings(const PostProcessSettingsSnapshot& settings) = 0;
+		virtual void ResetPostProcessSettings() = 0;
 		virtual void CommitPostProcessSettings() = 0;
+        virtual bool RefreshPostProcessPreviewFromDocument() = 0;
 		virtual Vans::VansSceneEnvironmentSettingsConfig GetEnvironmentSettings() const = 0;
 		virtual void ApplyEnvironmentSettings(const Vans::VansSceneEnvironmentSettingsConfig& settings) = 0;
 		virtual void CommitEnvironmentSettings() = 0;

@@ -283,7 +283,7 @@ namespace
             {
                 auto batch=std::make_shared<Vans::VansPcgBatchSource>();batch->plant=definition;
                 batch->key={update.region,update.layer,variants.at(trees[i].first),int64_t(std::floor(trees[i].second/16)),0};
-                Vans::VansPcgPoint point;point.id=i+1;point.position={trees[i].second,0,0};point.scale={1,1,1};point.rotation={0,0,0,1};batch->points.push_back(point);
+                Vans::VansPcgPoint point;point.id=i+1;point.position={trees[i].second,0,0};point.scale={1,1,1};point.rotation={0,0,0,1};batch->points.Reset({point});
                 update.batches.emplace(batch->key,batch);
             }
             const auto start=Clock::now();Check(scene.GetVegetationCollection()->Apply(scene,device,update,error),error);return Milliseconds(start);
@@ -389,8 +389,8 @@ namespace
             const auto before=world.CpuWorkStats();const auto templateCount=world.SourceTemplateCount();
             std::set<VkBuffer> indexBuffers;
             for(const auto& item:meshes)
-                if(item.second->m_IsMultiMesh)for(auto* part:item.second->m_SubMeshes)indexBuffers.insert(part->GetIndexBuffer().GetNativeBuffer());
-                else indexBuffers.insert(item.second->GetIndexBuffer().GetNativeBuffer());
+                if(item.second->m_IsMultiMesh)for(auto* part:item.second->m_SubMeshes)indexBuffers.insert(part->GetDrawGeometry().indexBuffer);
+                else indexBuffers.insert(item.second->GetDrawGeometry().indexBuffer);
             world.ApplyMaterials(changedBindings(1));
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Decode failure recording failed");
             {

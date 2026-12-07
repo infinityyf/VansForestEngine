@@ -2,35 +2,13 @@
 
 #include "VansPcgPointGenerator.h"
 #include "VansPlantTypeAsset.h"
+#include "VansPcgInstanceTile.h"
 
 namespace Vans
 {
 enum class VansPcgSourceMode { Density, Count, Fixed };
 enum class VansPcgFixedFilter { Coverage, HardExclusions };
 enum class VansPcgSurfaceKind { Unassigned, Plane, Terrain };
-enum class VansPcgOverrideKind { Remove, Transform, Lock };
-
-struct VansPcgAuthoredInstance
-{
-	std::string id;
-	std::string variant;
-	std::array<float, 3> position{};
-	std::array<float, 4> rotation{ 0, 0, 0, 1 };
-	std::array<float, 3> scale{ 1, 1, 1 };
-};
-
-struct VansPcgInstanceOverride
-{
-	// 生成点的稳定 64 位身份以 16 个十六进制字符保存，避免 JSON 数字精度损失。
-	std::string target;
-	VansPcgOverrideKind kind = VansPcgOverrideKind::Remove;
-	std::array<float, 3> position{};
-	std::array<float, 4> rotation{ 0, 0, 0, 1 };
-	std::array<float, 3> scale{ 1, 1, 1 };
-	// Lock 保存显式变体及变换，即使候选点被 Mask/密度移除也保留此株。
-	std::string variant;
-};
-
 struct VansPcgLayer
 {
 	std::string id;
@@ -47,9 +25,7 @@ struct VansPcgLayer
 	VansPcgPlacementSettings placement;
 	std::uint32_t targetCount = 0;
 	VansPcgGenerationBudget budget;
-	std::vector<VansPcgAuthoredInstance> fixedInstances;
-	std::vector<VansPcgAuthoredInstance> addedInstances;
-	std::vector<VansPcgInstanceOverride> overrides;
+	VansPcgInstanceTiles instanceTiles;
 };
 
 struct VansPcgSurfaceBinding
@@ -80,4 +56,5 @@ struct VansPcgRecipeAsset
 };
 
 std::vector<std::string> ValidatePcgRecipe(const VansPcgRecipeAsset& recipe, bool requireReady);
+bool BindPcgRecipeTiles(VansPcgRecipeAsset& recipe,const VansPcgRecipeAsset& published,std::string& error);
 }

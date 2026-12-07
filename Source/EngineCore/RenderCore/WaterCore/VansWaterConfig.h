@@ -53,13 +53,13 @@ namespace VansGraphics
     {
         VansWaveMode m_Mode = VansWaveMode::WaveParticle;
         int m_CascadeCount = 4;
-        float m_BaseCoverage = 64.0f;
-        float m_CascadeScale = 4.0f;
+        float m_BaseCoverage = 48.0f;
+        float m_CascadeScale = 2.63f;
 
         glm::vec2 m_WindDirection = { 0.7071f, 0.7071f };
         float m_WindSpeed = 16.0f;
         float m_SwellAmplitude = 0.35f;
-        float m_Choppiness = 1.65f;
+        float m_Choppiness = 0.70f;
         int m_GerstnerWaveCount = 32;
 
         float m_SpectrumAmplitude = 0.001f;
@@ -75,8 +75,8 @@ namespace VansGraphics
 
     struct VansRiverWaterConfig
     {
-        float m_MaxHeight=.08f;
-        float m_Wavelength=1.8f;
+        float m_MaxHeight=.14f;
+        float m_Wavelength=2.2f;
         float m_Lifetime=8.f;
         float m_FlowGridSize=2.f;
         float m_FineDetailStrength=1.f;
@@ -86,15 +86,15 @@ namespace VansGraphics
     {
         // 每个频谱 cascade 使用独立的波包集合。固定上限使 SSBO 可以按
         // cascade 直接寻址，也避免运行时维护第二套索引表。
-        int m_ParticlesPerCascade = 128;
+        int m_ParticlesPerCascade = 1024;
         // 每个 cascade 的目标高度 RMS；后续 cascade 按能量衰减系数递减。
-        float m_RmsAmplitude = 0.32f;
-        // 紧支撑包络半径相对载波波长的倍数。半径始终额外限制在周期域的一半内。
-        float m_PacketWidth = 1.5f;
-        // 同时缩放物理相速度和群速度；1 为标准重力波色散，0 为暂停。
+        float m_RmsAmplitude = 0.18f;
+        // 控制可分离脉冲核宽度，1.5 对应首级 12 texel 半径。
+        float m_PacketWidth = 1.75f;
+        // 缩放重力波群速度；0 为暂停。
         float m_DispersionScale = 1.0f;
-        float m_DirectionSpread = 0.7f;
-        float m_CascadeAmplitudeFalloff = 0.62f;
+        float m_DirectionSpread = 0.85f;
+        float m_CascadeAmplitudeFalloff = 0.82f;
         float m_FoamThreshold = 0.28f;
         float m_FoamSoftness = 0.25f;
         std::uint32_t m_RandomSeed = 20260724u;
@@ -139,15 +139,15 @@ namespace VansGraphics
         bool m_Enabled = true;
         VansWaterNormalDecodeMode m_DecodeMode = VansWaterNormalDecodeMode::RGReconstructZ;
         bool m_FlipGreen = false;
-        float m_GlobalStrength = 1.0f;
-        float m_MaxSlope = 1.5f;
+        float m_GlobalStrength = 0.35f;
+        float m_MaxSlope = 0.20f;
         float m_MipBias = 0.0f;
         float m_Anisotropy = 8.0f;
         std::array<VansWaterDetailNormalLayerConfig, MAX_LAYER_COUNT> m_Layers = {{
-            { true, 1.50f, { 1.0f, 0.0f }, 0.05f, 0.00f, 0.30f, 0.0f, 90.0f },
-            { true, 0.65f, { 0.70710678f, 0.70710678f }, 0.08f, 0.37f, 0.20f, 5.0f, 60.0f },
-            { false, 0.30f, { -0.6f, 0.8f }, 0.12f, 0.73f, 0.12f, 5.0f, 35.0f },
-            { false, 0.15f, { 0.8f, -0.6f }, 0.18f, 0.19f, 0.08f, 2.0f, 20.0f },
+            { true, 2.30f, { .96f, .28f }, .65f, .00f, .16f, 0.f, 95.f },
+            { true, .97f, { .62f, -.78f }, .82f, .37f, .10f, 0.f, 55.f },
+            { true, .41f, { -.45f, .89f }, .55f, .71f, .05f, 0.f, 24.f },
+            { false, .19f, { .80f, -.60f }, .45f, .19f, .025f, 0.f, 12.f },
         }};
     };
 
@@ -222,7 +222,7 @@ namespace VansGraphics
         static constexpr int MAX_GEOMETRY_LODS = 10;
         static constexpr int MAX_SPECTRUM_CASCADES = 4;
         static constexpr int FLOW_MAP_TEXTURE_SIZE = 256;
-        static constexpr int MAX_WAVE_PARTICLES_PER_CASCADE = 256;
+        static constexpr int MAX_WAVE_PARTICLES_PER_CASCADE = 2048;
         static constexpr int MAX_WAVE_PARTICLE_COUNT =
             MAX_SPECTRUM_CASCADES * MAX_WAVE_PARTICLES_PER_CASCADE;
         static constexpr float GEOMETRY_LOD_RATIO = 2.0f;
@@ -318,9 +318,9 @@ namespace VansGraphics
 
             m_DetailNormal.m_DecodeMode = VansWaterNormalDecodeMode::RGReconstructZ;
             m_DetailNormal.m_GlobalStrength = std::clamp(
-                finiteOr(m_DetailNormal.m_GlobalStrength, 1.0f), 0.0f, 2.0f);
+                finiteOr(m_DetailNormal.m_GlobalStrength, 0.35f), 0.0f, 2.0f);
             m_DetailNormal.m_MaxSlope = std::clamp(
-                finiteOr(m_DetailNormal.m_MaxSlope, 1.5f), 0.1f, 4.0f);
+                finiteOr(m_DetailNormal.m_MaxSlope, 0.20f), 0.1f, 4.0f);
             m_DetailNormal.m_MipBias = std::clamp(
                 finiteOr(m_DetailNormal.m_MipBias, 0.0f), -2.0f, 2.0f);
             m_DetailNormal.m_Anisotropy = std::clamp(

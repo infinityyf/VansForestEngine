@@ -2,6 +2,7 @@
 #include "../../PcgCore/VansPcgBatchPlan.h"
 #include "../GeometryCore/VansRenderBoundsIndex.h"
 #include "VansGrassWorkset.h"
+#include <cstdint>
 #include <functional>
 #include <glm/mat4x4.hpp>
 #include <map>
@@ -9,13 +10,19 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 #include <vulkan/vulkan_core.h>
-namespace Vans { struct VansPcgResourcePlan; }
+namespace Vans { struct VansPcgResourcePlan; struct VansWindSample; }
 namespace VansGraphics
 {
 class VansScene;
+class VansVKCommandBuffer;
 class VansVKDevice;
 class VansVegetationSystem;
+class VansVegetationTileStreaming;
+enum class VansVegetationBufferUse : uint8_t;
+struct VansDirectionalLightGPU;
+struct VansFrameSubmitNode;
 struct GrassInstance;
 struct GrassRenderConfig;
 struct VansWorldShadowInput;
@@ -30,8 +37,8 @@ struct VansReflectionTreeBatch
 class VansVegetationCollection
 {
 public:
-    explicit VansVegetationCollection(std::shared_ptr<const Vans::VansPcgResourcePlan> resources = {})
-        : m_RecipeResources(std::move(resources)) {}
+    explicit VansVegetationCollection(std::shared_ptr<const Vans::VansPcgResourcePlan> resources = {});
+    ~VansVegetationCollection();
     const std::shared_ptr<const Vans::VansPcgResourcePlan>& RecipeResources() const { return m_RecipeResources; }
     bool Apply(VansScene& scene,VansVKDevice& resourceDevice,const Vans::VansPcgBatchUpdate& update,
         std::string& error, std::shared_ptr<const Vans::VansPcgResourcePlan> recipeResources = {});
@@ -46,6 +53,26 @@ public:
     void ForEach(const std::function<void(VansVegetationSystem&)>& visit) const;
     // 草按物种/变体派发和绘制；工作表只含相关 cell，待复制池也需录制。
     void ForEachViewRelevant(const std::function<void(VansVegetationSystem&)>& visit) const;
+    void PrepareTreeTemporalTarget(VkImageView hints, uint64_t targetGeneration, uint32_t frameSlot) const;
+    void RecordSimulation(VansVKCommandBuffer& command, uint32_t frameSlot, bool sameQueue,
+        float deltaTime, const Vans::VansWindSample& wind, const VansDirectionalLightGPU* shadowLight) const;
+    void ResolveRecordedTransfers(bool submitted) const;
+    enum class FrameAccess { SimulationAndDraw, Simulation, Draw };
+    class FrameResources
+    {
+    public:
+        void AppendTo(VansFrameSubmitNode& node, FrameAccess access) const;
+
+    private:
+        friend class VansVegetationCollection;
+        struct Buffer
+        {
+            VkBuffer handle;
+            VansVegetationBufferUse use;
+        };
+        std::vector<Buffer> m_Buffers;
+    };
+    FrameResources CollectFrameResources(uint32_t frameSlot) const;
     std::vector<VansReflectionTreeBatch> BuildReflectionTreeBatches() const;
     VansRenderBoundsIndex BuildTreeReceiverIndex() const;
     VansRenderBoundsIndex BuildReflectionGrassIndex() const;
@@ -67,6 +94,11 @@ private:
     std::shared_ptr<const Vans::VansPcgResourcePlan> m_RecipeResources;
     mutable std::mutex m_StatusMutex;
     std::string m_LastUpdateError;
+    std::unique_ptr<VansVegetationTileStreaming> m_TileStreaming;
+    bool m_StreamPrefetchDirty=true;
+    glm::vec2 m_StreamPrefetchCenter{};
+    float m_MaximumGrassCellSize=0;
+    std::uint64_t m_LateGrassTiles=0;
     struct Batch
     {
         std::shared_ptr<const Vans::VansPcgBatchSource> source;
@@ -78,14 +110,22 @@ private:
         Vans::VansPcgBounds roots;
         VansRenderAABB worldBounds;
         float exitDistance = 0;
+        std::uint32_t viewTile = 0;
         bool resident = false;
         bool viewRelevant = false;
     };
     struct GrassPool
     {
+        struct ViewPage
+        {
+            const GrassCell* cell;
+            GrassInstanceRange range;
+        };
         std::shared_ptr<VansVegetationSystem> system;
         CellSources cells;
         GrassPoolLayout<std::pair<Vans::VansPcgBatchKey,uint32_t>> layout;
+        // 与本次 cell/map 发布一起重绑，逐帧不再用完整 PCG key 反查作者批次。
+        std::vector<ViewPage> viewPages;
         bool viewRelevant = false;
     };
     using GrassCells = std::map<Vans::VansPcgBatchKey, GrassCell>;
@@ -100,6 +140,16 @@ private:
     VansRenderBoundsIndex m_GrassBoundsIndex;
     std::vector<GrassCell*> m_IndexedGrassCells;
     std::vector<std::uint32_t> m_ResidentGrassCells;
+    struct GrassViewTile
+    {
+        VansRenderAABB bounds;
+        bool unbounded = false;
+        std::uint64_t visibleSerial = 0;
+    };
+    // 渲染粗格独立于作者存储；多个物种共享一次保守视锥判断。
+    std::vector<GrassViewTile> m_GrassViewTiles;
+    VansRenderBoundsIndex m_GrassViewTileIndex;
+    std::uint64_t m_GrassViewSerial = 0;
     float m_MaximumGrassCullDistance = 0;
     GrassPools m_GrassPools;
     CellSources m_TreeCells;

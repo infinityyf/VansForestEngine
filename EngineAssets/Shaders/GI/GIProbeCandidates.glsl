@@ -6,7 +6,7 @@ struct GIProbeCandidates
     vec3 samplePosition;
     bool neighbor;
     uint probes[8];
-    vec3 positions[8];
+    uint sourceCell; // Invalid for regular grids; otherwise the selected leaf/parent cell.
     float weights[8];
 };
 struct GIProbeCandidateLayers
@@ -14,13 +14,40 @@ struct GIProbeCandidateLayers
     GIProbeCandidates fine,coarse;
     float coarseWeight;
 };
+// Position storage belongs to the query source, not to each returned corner.
+// Cell candidates read one immutable xyz/spacing record when consumed. Regular
+// candidates reconstruct the same clamped logical coordinate from effective bounds.
+vec4 GI_CandidatePositionAndRange(uint region,uint probe,uint sourceCell,
+    ivec3 counts,vec3 minimum,vec3 size)
+{
+    if(probe==0xffffffffu)return vec4(0.0);
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    vec4 stored=GI_LayoutPosition(region,probe);
+    float range=length(vec3(stored.w));
+    if(sourceCell!=0xffffffffu)return vec4(stored.xyz,range);
+#endif
+    ivec3 logical=ivec3(int(probe)%counts.x,(int(probe)/counts.x)%counts.y,int(probe)/(counts.x*counts.y));
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    if(GI_LayoutRegionScrolls(region))
+        logical=ivec3((uvec3(logical)+uvec3(counts)-GI_LayoutRingOffset(region))%uvec3(counts));
+#endif
+    vec3 spacing=size/vec3(counts);
+    vec3 position=minimum+(vec3(logical)+0.5)*spacing;
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    return vec4(position,range);
+#else
+    return vec4(position,length(spacing));
+#endif
+}
+
 GIProbeCandidates GI_EmptyProbeCandidates(vec3 samplePosition)
 {
     GIProbeCandidates result;
     result.samplePosition = samplePosition;
     result.neighbor = false;
+    result.sourceCell = 0xffffffffu;
     for (uint i = 0u; i < 8u; ++i)
-    { result.probes[i] = 0xffffffffu; result.positions[i] = vec3(0.0); result.weights[i] = 0.0; }
+    { result.probes[i] = 0xffffffffu; result.weights[i] = 0.0; }
     return result;
 }
 #ifdef GI_PROBE_LAYOUT_DATA_GLSL
@@ -32,6 +59,7 @@ void GI_CellCandidateWeights(uint address,vec4 bounds,vec3 samplePos,out vec4 lo
 GIProbeCandidates GI_GatherCellCandidates(uint region, uint cellAddress, vec3 samplePos)
 {
     GIProbeCandidates result = GI_EmptyProbeCandidates(samplePos);
+    result.sourceCell = cellAddress;
     vec4 cell = GI_LayoutCellMinimum(cellAddress);
     vec4 lower, upper;
     GI_CellCandidateWeights(cellAddress,cell,samplePos,lower,upper);
@@ -46,7 +74,6 @@ GIProbeCandidates GI_GatherCellCandidates(uint region, uint cellAddress, vec3 sa
         if(weight>0.0 && !GI_LayoutIsFixedWorld() && GI_AtlasPhysicalProbe(region,probe)==GI_INVALID_ADDRESS)
             return GI_EmptyProbeCandidates(samplePos);
         result.probes[i] = probe;
-        result.positions[i] = GI_LayoutPosition(region, probe).xyz;
         result.weights[i] = weight;
     }
     return result;
@@ -58,7 +85,7 @@ bool GI_HasCandidateAddresses(GIProbeCandidates candidates)
     return false;
 }
 // Hierarchy selection only needs the address, weight and published identity.
-// Materialize positions and the full stencil after the level has been chosen.
+// Only the chosen stencil is returned; consumers load positions when needed.
 float GI_FixedWorldCellReadyFraction(uint region,uint address,vec4 cell,vec3 samplePos)
 {
     vec4 lower,upper;
@@ -112,13 +139,19 @@ GIProbeCandidateLayers GI_GatherFixedWorldCandidateLayers(uint region,vec3 world
             if(ready>=1.0-1e-6)
             {
                 if(spacing+1e-6<desired)belowCell=cell;
-                else if(fineSpacing<=0.0){fineCell=cell;fineSpacing=spacing;}
+                else if(fineSpacing<=0.0)
+                {
+                    fineCell=cell;fineSpacing=spacing;
+                    // 当前完整层已使原混合权重为零；所有消费者均不读取粗层。
+                    // 停止祖先就绪查询，避免再构造一个不会消费的 stencil。
+                    coarseWeight=smoothstep(0.0,1.0,clamp(level-log2(fineSpacing/minimum),0.0,1.0));
+                    if(coarseWeight<=0.0)break;
+                }
                 else if(spacing>fineSpacing*1.001)
                 {
                     if(spacing<=fineSpacing*2.001)
                     {
                         coarseCell=cell;
-                        coarseWeight=smoothstep(0.0,1.0,clamp(level-log2(fineSpacing/minimum),0.0,1.0));
                     }
                     break;
                 }
@@ -133,6 +166,7 @@ GIProbeCandidateLayers GI_GatherFixedWorldCandidateLayers(uint region,vec3 world
         node=lighting.y;
     }
     if(fineSpacing<=0.0)fineCell=belowCell!=GI_INVALID_ADDRESS?belowCell:partialCell;
+    if(coarseCell==GI_INVALID_ADDRESS)coarseWeight=0.0;
     bool neighbor=false;
 #if defined(GI_RECEIVER_VISIBILITY) || defined(GI_RECEIVER_VISIBILITY_PREPARE)
     if(bestReady<0.0 && neighborCell!=GI_INVALID_ADDRESS)
@@ -202,7 +236,6 @@ GIProbeCandidates GI_GatherProbeCandidates(uint region, ivec3 counts,
 #ifdef GI_PROBE_LAYOUT_DATA_GLSL
         result.probes[i] = GI_LayoutRegularAddress(region, tap, counts);
 #endif
-        result.positions[i] = volumeMin + (vec3(tap) + 0.5) * spacing;
         result.weights[i] = blend.x * blend.y * blend.z;
     }
     return result;

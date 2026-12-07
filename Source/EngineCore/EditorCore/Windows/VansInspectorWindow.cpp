@@ -2809,7 +2809,9 @@ bool VansInspectorWindow::Impl::DrawClothData(Vans::EditorAPI::IClothEditorAPI& 
     ImGui::EndDisabled();
     ImGui::TextWrapped("Fixed ticks %u | Integration samples %u",status.steps,status.substeps);
     ImGui::TextWrapped("Native iterations %u | Dropped catch-up time %.4f s",status.nativeIterations,status.droppedSeconds);
-    ImGui::TextWrapped("Contacts %u | Stretch %.4f",status.contacts,status.maximumStretchRatio);
+    if(status.maximumStretchRatio)
+        ImGui::TextWrapped("Contacts %u | Stretch %.4f",status.contacts,*status.maximumStretchRatio);
+    else ImGui::TextWrapped("Contacts %u | Stretch unavailable",status.contacts);
     ImGui::TextWrapped("Presentation corrections %u | Maximum %.6f m",status.presentationCorrections,status.maximumPresentationCorrection);
     VansEditorWidgets::PropertyRow("Simulation detail", [&] { return ImGui::SliderFloat("##detail",&draft.simulationBake.triangleRatio,.05f,1.f,"%.2f"); });
     VansEditorWidgets::PropertyRow("Maximum surface error (m)", [&] { return ImGui::InputFloat("##error",&draft.simulationBake.maximumErrorMeters,.001f,.005f,"%.4f"); });

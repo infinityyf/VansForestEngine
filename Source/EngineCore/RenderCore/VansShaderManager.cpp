@@ -7,8 +7,6 @@
 
 namespace VansGraphics
 {
-const std::unordered_map<std::string, std::string> VansShaderManager::s_EmptyPassMap;
-
 VansShaderManager& VansShaderManager::Get()
 {
     static VansShaderManager instance;
@@ -29,7 +27,6 @@ void VansShaderManager::RegisterShader(VansShaderEntry entry)
         VANS_LOG_WARN("[VansShaderManager] Shader '" << entry.name << "' already registered. Ignoring duplicate.");
         return;
     }
-    it->second.pipelineDesc = BuildPipelineDesc(entry, entry.relativePath);
     it->second.entry = std::move(entry);
     ++m_SourceRegistryRevision;
 }
@@ -95,16 +92,10 @@ const VansShaderEntry* VansShaderManager::FindShaderEntry(const std::string& sha
     return it == m_Shaders.end() ? nullptr : &it->second.entry;
 }
 
-const VansPipelineProgramDesc* VansShaderManager::FindPipelineDesc(const std::string& shaderName) const
-{
-    auto it = m_Shaders.find(shaderName);
-    return it == m_Shaders.end() ? nullptr : &it->second.pipelineDesc;
-}
-
 VansShader* VansShaderManager::FindShader(const std::string& shaderName) const
 {
     auto it = m_Shaders.find(shaderName);
-    return it == m_Shaders.end() || !it->second.shader ? nullptr : it->second.shader.get();
+    return it == m_Shaders.end() ? nullptr : it->second.shader.get();
 }
 
 VansGraphicsShader* VansShaderManager::FindGraphicsShader(const std::string& shaderName) const
@@ -142,32 +133,6 @@ VansRayTracingShader* VansShaderManager::FindRayTracingShader(const std::string&
     return dynamic_cast<VansRayTracingShader*>(FindShader(shaderName));
 }
 
-void VansShaderManager::RegisterMaterialPasses(VansMaterialType type, std::unordered_map<std::string, std::string> passMap)
-{
-    for (const auto& [passName, shaderName] : passMap)
-    {
-        auto shaderIt = m_Shaders.find(shaderName);
-        if (shaderIt == m_Shaders.end())
-            continue;
-
-        auto& passes = shaderIt->second.entry.materialPasses;
-        if (std::find(passes.begin(), passes.end(), passName) == passes.end())
-            passes.emplace_back(passName);
-
-        auto& descPasses = shaderIt->second.pipelineDesc.materialPasses;
-        if (std::find(descPasses.begin(), descPasses.end(), passName) == descPasses.end())
-            descPasses.emplace_back(passName);
-    }
-
-    m_MaterialPasses[static_cast<int>(type)] = std::move(passMap);
-}
-
-const std::unordered_map<std::string, std::string>& VansShaderManager::GetMaterialPassMap(VansMaterialType type) const
-{
-    auto it = m_MaterialPasses.find(static_cast<int>(type));
-    return it == m_MaterialPasses.end() ? s_EmptyPassMap : it->second;
-}
-
 bool VansShaderManager::LoadAll(const std::string& pathPrefix,
 	const std::filesystem::path& defaultArtifactRoot, VkDevice& device)
 {
@@ -180,6 +145,12 @@ bool VansShaderManager::LoadAll(const std::string& pathPrefix,
             ++m_SourceRegistryRevision;
         else
             allLoaded = false;
+    }
+    if (allLoaded)
+    {
+        m_BuiltInSourcePrefix = pathPrefix;
+        m_BuiltInArtifactRoot = defaultArtifactRoot;
+        RefreshGraphicsMaterialPassBindings();
     }
     return allLoaded;
 }
@@ -205,8 +176,6 @@ bool VansShaderManager::InstallProjectShaderPrograms(const std::vector<VansShade
                 return false;
             }
         }
-        else
-            candidate.pipelineDesc = BuildPipelineDesc(candidate.entry, candidate.entry.relativePath);
         pending.push_back(std::move(candidate));
     }
 
@@ -220,6 +189,7 @@ bool VansShaderManager::InstallProjectShaderPrograms(const std::vector<VansShade
         }
         ++m_SourceRegistryRevision;
     }
+    if(loadModules)RefreshGraphicsMaterialPassBindings();
     return true;
 }
 
@@ -260,7 +230,7 @@ bool VansShaderManager::PrepareProjectShaderReplacements(const std::vector<VansS
             return false;
         }
         if (entry.kind == VansManagedShaderKind::Graphics &&
-            !ValidateGraphicsAttachmentBlends(replacement.candidate.pipelineDesc.graphicsState, error))
+            !ValidateGraphicsAttachmentBlends(replacement.candidate.shader->GetPipelineProgramDesc().graphicsState, error))
         {
             error = "Project shader '" + entry.name + "': " + error;
             return false;
@@ -289,6 +259,25 @@ void VansShaderManager::CommitProjectShaderReplacementsAtIdle(
     }
     ++m_SourceRegistryRevision;
     replacements.clear();
+    RefreshGraphicsMaterialPassBindings();
+}
+
+std::unique_ptr<VansComputeShader> VansShaderManager::LoadBuiltInComputeInstance(VansShaderEntry entry, VkDevice& device)
+{
+    return LoadComputeInstance(std::move(entry), m_BuiltInSourcePrefix, m_BuiltInArtifactRoot, device);
+}
+
+std::unique_ptr<VansComputeShader> VansShaderManager::LoadComputeInstance(VansShaderEntry entry,
+    const std::string& sourcePrefix, const std::filesystem::path& artifactRoot, VkDevice& device)
+{
+    if (entry.kind != VansManagedShaderKind::Compute || artifactRoot.empty())
+        return {};
+
+    VansShaderRecord record;
+    record.entry = std::move(entry);
+    if (!LoadShaderRecord(record, sourcePrefix, artifactRoot, device))
+        return {};
+    return std::unique_ptr<VansComputeShader>(static_cast<VansComputeShader*>(record.shader.release()));
 }
 
 bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::string& pathPrefix,
@@ -296,7 +285,7 @@ bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::st
     Vans::VansShaderArtifactSelection* deferredArtifact)
 {
     const std::string fullPath = pathPrefix + record.entry.relativePath;
-    record.pipelineDesc = BuildPipelineDesc(record.entry, fullPath);
+    const auto desc = BuildPipelineDesc(record.entry, fullPath);
 
     std::unique_ptr<VansShader> shader;
     switch (record.entry.kind)
@@ -316,7 +305,7 @@ bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::st
 	// shaders still fall back to their folder identity, while managed shaders and
 	// Editor hot reload now address the same artifact namespace.
 	shader->SetName(record.entry.name);
-	shader->SetPipelineProgramDesc(record.pipelineDesc);
+	shader->SetPipelineProgramDesc(desc);
 	shader->SetArtifactRoot(record.entry.artifactRoot.empty()
 		? defaultArtifactRoot : record.entry.artifactRoot);
 
@@ -334,13 +323,13 @@ bool VansShaderManager::LoadShaderRecord(VansShaderRecord& record, const std::st
         return false;
     }
 
-    shader->SetName(record.entry.name);
-    shader->SetPipelineProgramDesc(record.pipelineDesc);
-	record.pipelineDesc.shaderBinaryHash = shader->GetShaderBinaryHash();
+    shader->SetPipelineProgramDesc(desc);
     if (record.entry.pushConstantSize > 0)
         shader->SetPushConstant(record.entry.pushConstantSize);
     if (auto* graphics = dynamic_cast<VansGraphicsShader*>(shader.get()))
-        ApplyGraphicsState(*graphics, record.pipelineDesc);
+    {
+        graphics->ApplyGraphicsStateDesc(desc.graphicsState);
+    }
 
     record.shader = std::move(shader);
     record.status = VansShaderStatus::Valid;
@@ -377,6 +366,7 @@ VansPipelineProgramDesc VansShaderManager::BuildPipelineDesc(
     desc.graphicsState.cullMode = entry.cullMode;
     desc.graphicsState.colorAttachmentCount = entry.colorAttachmentCount;
     desc.graphicsState.colorAttachmentBlends = entry.colorAttachmentBlends;
+    desc.graphicsState.colorWriteMask = entry.colorWriteMask;
     desc.graphicsState.polygonMode = entry.polygonMode;
     desc.graphicsState.frontFace = entry.frontFace;
     desc.graphicsState.primitiveTopology = entry.primitiveTopology;
@@ -392,26 +382,6 @@ VansPipelineProgramDesc VansShaderManager::BuildPipelineDesc(
         entry.explicitStageFiles);
 
     return desc;
-}
-
-void VansShaderManager::ApplyGraphicsState(VansGraphicsShader& shader, const VansPipelineProgramDesc& desc) const
-{
-    shader.ApplyGraphicsStateDesc(desc.graphicsState);
-}
-
-bool VansShaderManager::ConfigureGraphicsShader(
-    VansGraphicsShader& shader,
-    const std::string& shaderName,
-    const std::string& fullPath) const
-{
-    const VansShaderEntry* entry = FindShaderEntry(shaderName);
-    if (entry == nullptr || entry->kind != VansManagedShaderKind::Graphics)
-    {
-        VANS_LOG_ERROR("[VansShaderManager] Missing graphics shader registration for '" << shaderName << "'");
-        return false;
-    }
-
-    return ConfigureGraphicsShader(shader, *entry, fullPath);
 }
 
 bool VansShaderManager::ConfigureGraphicsShader(
@@ -436,7 +406,7 @@ bool VansShaderManager::ConfigureGraphicsShader(
     shader.SetPipelineProgramDesc(desc);
     if (entry.pushConstantSize > 0)
         shader.SetPushConstant(entry.pushConstantSize);
-    ApplyGraphicsState(shader, desc);
+    shader.ApplyGraphicsStateDesc(desc.graphicsState);
     return true;
 }
 
@@ -453,18 +423,20 @@ bool VansShaderManager::ApplyCompiledShaderCandidate(
     }
 
     VansShaderRecord& record = it->second;
-    const bool preserveMaterialPassInterface = record.projectOwned &&
-        record.entry.kind == VansManagedShaderKind::Graphics && !record.entry.materialPasses.empty();
+    // 原址 graphics 热更新保持已有 ABI；显式材质绑定不要求声明 materialPasses。
+    // 接口变化必须通过完整配置资源替换并重绑，不能使已发布 binding 失效。
+    const bool preserveMaterialPassInterface = record.entry.kind == VansManagedShaderKind::Graphics;
     if (!record.shader->ReplaceShaderModulesFromSPIRV(stageSpirv, preserveMaterialPassInterface, error))
     {
         record.status = VansShaderStatus::Fallback;
         record.lastError = error;
         return false;
     }
-	record.pipelineDesc.shaderBinaryHash = record.shader->GetShaderBinaryHash();
-
     if (auto* graphics = dynamic_cast<VansGraphicsShader*>(record.shader.get()))
+    {
         graphics->TriggerReCreateGraphicsPipeline();
+        graphics->NotifyMaterialContentsChanged();
+    }
     else if (auto* compute = dynamic_cast<VansComputeShader*>(record.shader.get()))
         compute->TriggerReCreateComputePipeline();
     else if (auto* rayTracing = dynamic_cast<VansRayTracingShader*>(record.shader.get()))
@@ -473,7 +445,17 @@ bool VansShaderManager::ApplyCompiledShaderCandidate(
     record.status = VansShaderStatus::Valid;
     record.lastError.clear();
     error.clear();
+    if (preserveMaterialPassInterface)
+        RefreshGraphicsMaterialPassBindings();
     return true;
+}
+
+void VansShaderManager::RefreshGraphicsMaterialPassBindings()
+{
+    // 资源事务已完成全部引用程序的发布；builtin 顶点程序变化也可能改变 alias 的位置证明。
+    for(auto& entry:m_Shaders)
+        if(entry.second.entry.kind==VansManagedShaderKind::Graphics && entry.second.shader)
+            static_cast<VansGraphicsShader*>(entry.second.shader.get())->RefreshMaterialPassBinding();
 }
 
 void VansShaderManager::ForEachShader(const std::function<void(const VansShaderRecord&)>& fn) const
@@ -482,20 +464,10 @@ void VansShaderManager::ForEachShader(const std::function<void(const VansShaderR
         fn(pair.second);
 }
 
-std::vector<VansShader*> VansShaderManager::GetLoadedShaderAssets() const
-{
-    std::vector<VansShader*> result;
-    result.reserve(m_Shaders.size());
-    for (const auto& pair : m_Shaders)
-    {
-        if (pair.second.shader)
-            result.push_back(pair.second.shader.get());
-    }
-    return result;
-}
-
 void VansShaderManager::ReleaseLoadedShaderAssets()
 {
+    m_BuiltInSourcePrefix.clear();
+    m_BuiltInArtifactRoot.clear();
     bool changed = false;
     for (auto& pair : m_Shaders)
     {
@@ -538,7 +510,8 @@ void VansShaderManager::Clear()
 		<< " failures=" << stats.compileFailures);
     const bool changed = !m_Shaders.empty();
     m_Shaders.clear();
-    m_MaterialPasses.clear();
+    m_BuiltInSourcePrefix.clear();
+    m_BuiltInArtifactRoot.clear();
     if (changed) ++m_SourceRegistryRevision;
 }
 

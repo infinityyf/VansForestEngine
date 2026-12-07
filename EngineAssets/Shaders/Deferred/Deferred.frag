@@ -42,6 +42,7 @@ layout(set = 1, binding = 30) uniform sampler2D decalColorInput;
 layout(set = 1, binding = 31) uniform sampler2D decalNormalInput;
 layout(set = 1, binding = 32) uniform sampler2D decalRoughnessInput;
 layout(set = 1, binding = 39) uniform sampler2D treeLocalVisibilityInput;
+layout(set = 0, binding = 50) uniform sampler2D globalPBRTextures[];
 
 void ApplySurfaceDecals(vec2 uv, int materialID, inout vec3 albedo, inout vec3 normal,
     inout float roughness, inout float ao)
@@ -296,6 +297,14 @@ void main()
     float ao = gbufferData1.y;
     float materialID = gbufferData1.z;
     int matID = DecodeDecalReceiverMaterialID(materialID);
+    int staticLeafIndex = matID == MATERIAL_ID_STATIC_LEAF ? VansDecodeStaticLeafIndex(materialID, gbufferData1.w) : -1;
+    vec4 staticLeafSubsurface = vec4(0.0);
+    if (staticLeafIndex >= 0)
+    {
+        staticLeafSubsurface = texture(globalPBRTextures[nonuniformEXT(staticLeafIndex * 5 + 4)], gbufferData1.xy);
+        metallic = 0.0;
+        ao = staticLeafSubsurface.a;
+    }
     ApplySurfaceDecals(fragTexCoord, matID, color, normal, roughness, ao);
     vec3 position_world = gbufferData2.xyz;
     float depth = depthData.x;
@@ -317,8 +326,16 @@ void main()
     // 直接使用合并后的 AO 可见度，避免平方额外压暗间接光。
     brdfData.ao = min(ao, gtaoValue);
     brdfData.fresnel0 = vec3(0.04);
+	if (matID == MATERIAL_ID_PBR)
+		brdfData.fresnel0 = VansPbrDielectricF0(VansDecodePbrSpecular(materialID));
+    if (staticLeafIndex >= 0)
+    {
+        MaterialPayload leafMaterial = materialDataBuffer.materials[staticLeafIndex];
+        float green = texture(globalPBRTextures[nonuniformEXT(staticLeafIndex * 5 + 2)], gbufferData1.xy).g;
+        brdfData.fresnel0 = VansPbrDielectricF0(VansResolvePbrSpecular(leafMaterial.albedo.w, green));
+    }
 	if (matID == MATERIAL_ID_PBR && normalData.w >= 0.0)
-		brdfData.fresnel0 = mix(vec3(0.04), vec3(0.02), clamp(normalData.w, 0.0, 1.0));
+		brdfData.fresnel0 = mix(brdfData.fresnel0, vec3(0.02), clamp(normalData.w, 0.0, 1.0));
     brdfData.viewDirection = viewDirection;
     brdfData.positionWS = position_world;
     
@@ -446,12 +463,12 @@ void main()
         AmbientBRDF_Grass(brdfData,backIrradiance,transmission,backAO,grassEnergy,
             clamp(gbufferData1.w,0.0,2.0),lightResult);
     }
-    else if (matID == MATERIAL_ID_TREE)
+    else if (matID == MATERIAL_ID_TREE || matID == MATERIAL_ID_STATIC_LEAF)
     {
         // 本树离线可见度与当前场景阴影取较小值，避免重复乘入本树的代理自阴影。
         float treeSunShadow=min(sssShadow,texelFetch(treeLocalVisibilityInput,ivec2(gl_FragCoord.xy),0).r);
         float leafTranslucency = clamp(normalData.w, 0.0, 1.0);
-        int treeMaterialIndex = int(round(gbufferData1.w));
+        int treeMaterialIndex = staticLeafIndex >= 0 ? staticLeafIndex : int(round(gbufferData1.w));
         if (leafTranslucency > 0.0)
         {
             // Thin leaf pixels use UE-style two-sided foliage transmission.
@@ -463,6 +480,8 @@ void main()
 
             VegetationParams veg;
             veg.subsurfaceColor = brdfData.albedo * leafSubsurface.rgb * leafTranslucency;
+            if (staticLeafIndex >= 0)
+                veg.subsurfaceColor = staticLeafSubsurface.rgb * leafSubsurface.rgb * leafTranslucency;
             veg.opacity = 1.0;
             veg.wrap = clamp(leafScattering.x, 0.0, 0.9);
             veg.scatterRoughness = max(leafScattering.y, 0.05);

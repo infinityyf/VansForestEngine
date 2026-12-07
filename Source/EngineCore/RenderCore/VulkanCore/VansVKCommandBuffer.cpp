@@ -333,11 +333,9 @@ void VansGraphics::VansVKCommandBuffer::ExecuteSecondaryCommandBuffer(std::vecto
 
 void VansGraphics::VansVKCommandBuffer::BindMesh(VansMesh& mesh, uint32_t fist_bind, GlobalStateData& global_state_data)
 {
-	VertexBufferParameters vparam = mesh.GetVertexBufferParameter();
-	BindVertexBuffers(fist_bind, 1, &vparam.Buffer, &vparam.MemoryOffset);
-
-	IndexBufferParameters iparam = mesh.GetIndexBufferParameter();
-	BindIndexBuffer(iparam.Buffer, iparam.MemoryOffset, iparam.IndexType);
+	const auto geometry = mesh.GetDrawGeometry();
+	BindVertexBuffers(fist_bind, 1, &geometry.vertexBuffer, &geometry.vertexOffset);
+	BindIndexBuffer(geometry.indexBuffer, geometry.indexOffset, geometry.indexType);
 
 	// ?? mesh ? vertex input data
 	global_state_data.vertexInputAttributeDescriptions = &mesh.m_VertexInputAttributeDescriptions;
@@ -621,6 +619,22 @@ void VansGraphics::VansVKCommandBuffer::BindDescriptorSets(
 	const std::vector<VkDescriptorSet>& descriptor_sets,
 	const std::vector<uint32_t>& dynamic_offsets)
 {
+    BindDescriptorSetsImpl<true>(pipeline_type,pipelineLayout,index_for_first_set,descriptor_sets,dynamic_offsets);
+}
+
+void VansGraphics::VansVKCommandBuffer::BindPreparedGraphicsDescriptorSets(VkPipelineLayout layout,
+    const std::vector<VkDescriptorSet>& sets)
+{
+    BindDescriptorSetsImpl<false>(VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,sets,{});
+}
+
+template<bool Validate>
+void VansGraphics::VansVKCommandBuffer::BindDescriptorSetsImpl(VkPipelineBindPoint pipeline_type,
+    VkPipelineLayout pipelineLayout,int index_for_first_set,const std::vector<VkDescriptorSet>& descriptor_sets,
+    const std::vector<std::uint32_t>& dynamic_offsets)
+{
+	if constexpr(Validate)
+    {
 	if (pipelineLayout == VK_NULL_HANDLE)
 	{
 		VANS_LOG_ERROR("descriptor bind skipped because graphics pipeline layout is null");
@@ -630,6 +644,7 @@ void VansGraphics::VansVKCommandBuffer::BindDescriptorSets(
 	{
 		return;
 	}
+    }
 	const bool cacheableGraphicsBind =
 		pipeline_type == VK_PIPELINE_BIND_POINT_GRAPHICS && index_for_first_set == 0;
 	if (cacheableGraphicsBind
@@ -670,7 +685,19 @@ void VansGraphics::VansVKCommandBuffer::BindGraphicsPipeline(
 	VkPipeline graphicsPipeline,
 	VkPipelineLayout pipelineLayout)
 {
-	if (graphicsPipeline == VK_NULL_HANDLE || pipelineLayout == VK_NULL_HANDLE)
+    BindGraphicsPipelineImpl<true>(graphicsPipeline,pipelineLayout);
+}
+
+void VansGraphics::VansVKCommandBuffer::BindPreparedGraphicsPipeline(VkPipeline pipeline,VkPipelineLayout layout)
+{
+    BindGraphicsPipelineImpl<false>(pipeline,layout);
+}
+
+template<bool Validate>
+void VansGraphics::VansVKCommandBuffer::BindGraphicsPipelineImpl(VkPipeline graphicsPipeline,VkPipelineLayout pipelineLayout)
+{
+	if constexpr(Validate)
+    if (graphicsPipeline == VK_NULL_HANDLE || pipelineLayout == VK_NULL_HANDLE)
 	{
 		VANS_LOG_ERROR("graphics pipeline bind skipped because prepared handles are null");
 		return;

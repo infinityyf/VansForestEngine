@@ -5,6 +5,7 @@
 #include "../../SceneCore/VansSceneMaterialConfig.h"
 
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Vans { struct VansSceneModelMaterialBindings; }
@@ -17,8 +18,8 @@ namespace VansGraphics
 	public:
 		static VansMaterialType ParseMaterialType(const std::string& typeValue, const std::string& materialName);
 		static VansMaterial* CreateMaterialForType(VansMaterialType materialType);
-		static void PopulateMaterialPassShaders(VansScene& scene, VansMaterial* material, VansMaterialType materialType);
-		static void ApplyMaterialShaderOverrides(VansScene& scene, VansMaterial* material);
+		static const std::unordered_map<std::string, std::string>& GetDefaultMaterialPasses(VansMaterialType materialType);
+		static void PopulateMaterialPassShaders(VansMaterial* material, VansMaterialType materialType);
 		static std::unique_ptr<IVansRenderThreadTransaction> PrepareRendererMaterialBindings(
 			VansScene& scene, std::string entityGuid,
 			Vans::VansSceneModelMaterialBindings before, Vans::VansSceneModelMaterialBindings after);

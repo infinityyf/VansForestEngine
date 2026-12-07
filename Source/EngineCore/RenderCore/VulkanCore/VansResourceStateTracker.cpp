@@ -3,20 +3,7 @@
 #include "VansFrameSubmitOrchestrator.h"
 
 #include <sstream>
-#include <string_view>
 #include <unordered_map>
-
-namespace
-{
-	struct ResourceAccessState
-	{
-		size_t nodeIndex = 0;
-		VansGraphics::VansQueueRole queue = VansGraphics::VansQueueRole::Graphics;
-		const VansGraphics::VansSubmitResourceAccess* access = nullptr;
-		size_t stateIndex = 0;
-	};
-
-}
 
 void VansGraphics::VansCrossFrameResourceLedger::CollectWaits(
 	const VansPhysicalResourceIdentity& identity,
@@ -80,7 +67,24 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 	const std::vector<VansFrameSubmitNode>& nodes,
 	std::string* error)
 {
-	size_t stateCount = 0;
+	ResetValidation();
+	return ValidateAndAppend(nodes, error);
+}
+
+void VansGraphics::VansResourceStateTracker::ResetValidation()
+{
+	m_ValidatedNodeCount = 0;
+	m_LastAccesses.clear();
+	m_SyncProducers.clear();
+	m_PreviousQueueNode.clear();
+	for (auto& edges : m_DependencyEdges) edges.clear();
+}
+
+bool VansGraphics::VansResourceStateTracker::ValidateAndAppend(
+	const std::vector<VansFrameSubmitNode>& nodes,
+	std::string* error)
+{
+	size_t stateCount = m_LastAccesses.size();
 	auto fail = [&](const std::string& message)
 	{
 		m_States.resize(stateCount);
@@ -89,35 +93,31 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 		return false;
 	};
 
-	std::pmr::unordered_map<VansSyncPoint, size_t> syncProducers{ &m_ScratchAllocator };
-	syncProducers.reserve(nodes.size());
-	for (size_t nodeIndex = 0; nodeIndex < nodes.size(); ++nodeIndex)
+	m_SyncProducers.reserve(nodes.size());
+	for (size_t nodeIndex = m_ValidatedNodeCount; nodeIndex < nodes.size(); ++nodeIndex)
 	{
 		for (VansSyncPoint point : nodes[nodeIndex].signals)
-			syncProducers.emplace(point, nodeIndex);
+			m_SyncProducers.emplace(point, nodeIndex);
 	}
 
 	m_DependencyEdges.resize(nodes.size());
-	for (auto& edges : m_DependencyEdges) edges.clear();
-	std::pmr::unordered_map<VansQueueRole, size_t> previousQueueNode{ &m_ScratchAllocator };
-	for (size_t nodeIndex = 0; nodeIndex < nodes.size(); ++nodeIndex)
+	for (size_t nodeIndex = m_ValidatedNodeCount; nodeIndex < nodes.size(); ++nodeIndex)
 	{
-		const auto previous = previousQueueNode.find(nodes[nodeIndex].queue);
-		if (previous != previousQueueNode.end())
+		m_DependencyEdges[nodeIndex].clear();
+		const auto previous = m_PreviousQueueNode.find(nodes[nodeIndex].queue);
+		if (previous != m_PreviousQueueNode.end())
 			m_DependencyEdges[previous->second].push_back(nodeIndex);
-		previousQueueNode[nodes[nodeIndex].queue] = nodeIndex;
+		m_PreviousQueueNode[nodes[nodeIndex].queue] = nodeIndex;
 		for (const VansSubmitSyncWait& wait : nodes[nodeIndex].waits)
 		{
-			const auto producer = syncProducers.find(wait.point);
-			if (producer != syncProducers.end())
+			const auto producer = m_SyncProducers.find(wait.point);
+			if (producer != m_SyncProducers.end())
 				m_DependencyEdges[producer->second].push_back(nodeIndex);
 		}
 	}
 
-	// 本次校验只读节点与资源名；视图和访问指针仅在调用内有效，
-	// 对外诊断状态仍独占字符串。
-	std::pmr::unordered_map<std::string_view, ResourceAccessState> lastAccesses{ &m_ScratchAllocator };
-	lastAccesses.reserve(m_States.capacity());
+	// 资源名独占存储，历史访问通过节点／资源下标定位已冻结的声明。
+	m_LastAccesses.reserve(m_States.capacity());
 	std::pmr::vector<std::pmr::unordered_map<size_t, bool>> dependencyPaths{ &m_ScratchAllocator };
 	dependencyPaths.resize(nodes.size());
 	const auto hasDependencyPath = [&](size_t producer, size_t consumer)
@@ -129,11 +129,12 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 		targets.emplace(consumer, reachable);
 		return reachable;
 	};
-	for (size_t nodeIndex = 0; nodeIndex < nodes.size(); ++nodeIndex)
+	for (size_t nodeIndex = m_ValidatedNodeCount; nodeIndex < nodes.size(); ++nodeIndex)
 	{
 		const VansFrameSubmitNode& node = nodes[nodeIndex];
-		for (const VansSubmitResourceAccess& access : node.resources)
+		for (size_t resourceIndex = 0; resourceIndex < node.resources.size(); ++resourceIndex)
 		{
+			const VansSubmitResourceAccess& access = node.resources[resourceIndex];
 			if (access.name.empty() || access.stages == 0 || access.access == 0)
 				return fail("invalid resource contract in submit node: " + node.name);
 			if (access.image && access.layout == VK_IMAGE_LAYOUT_UNDEFINED)
@@ -145,29 +146,30 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 			if (access.write && access.hostReadable && node.fence == VK_NULL_HANDLE)
 				return fail("host-readable resource writer has no completion fence: " + access.name);
 
-			auto previous = lastAccesses.find(access.name);
-			if (previous != lastAccesses.end())
+			auto previous = m_LastAccesses.find(access.name);
+			if (previous != m_LastAccesses.end())
 			{
 				const ResourceAccessState& prior = previous->second;
-				const VansSubmitResourceAccess& priorAccess = *prior.access;
+				const auto& priorNode = nodes[prior.nodeIndex];
+				const VansSubmitResourceAccess& priorAccess = priorNode.resources[prior.resourceIndex];
 				if ((priorAccess.physical.IsValid() || access.physical.IsValid()) &&
 					!(priorAccess.physical == access.physical))
 					return fail("submit graph uses inconsistent physical resource identity: " + access.name);
 				const bool hazard = priorAccess.write || access.write;
-				if (hazard && prior.queue != node.queue
+				if (hazard && priorNode.queue != node.queue
 					&& !hasDependencyPath(prior.nodeIndex, nodeIndex))
 				{
 					return fail("cross-queue resource hazard has no sync path: " + access.name
 						+ " (" + nodes[prior.nodeIndex].name + " -> " + node.name + ")");
 				}
-				if (hazard && prior.queue != node.queue)
+				if (hazard && priorNode.queue != node.queue)
 				{
 					bool directWait = false;
 					bool stageCovered = false;
 					for (const VansSubmitSyncWait& wait : node.waits)
 					{
-						const auto producer = syncProducers.find(wait.point);
-						if (producer != syncProducers.end() && producer->second == prior.nodeIndex)
+						const auto producer = m_SyncProducers.find(wait.point);
+						if (producer != m_SyncProducers.end() && producer->second == prior.nodeIndex)
 						{
 							directWait = true;
 							stageCovered = stageCovered || ((wait.stages & access.stages) != 0);
@@ -178,16 +180,16 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 				}
 				if (access.image && priorAccess.image
 					&& priorAccess.layout != access.layout
-					&& prior.queue != node.queue)
+					&& priorNode.queue != node.queue)
 				{
 					return fail("cross-queue image layout contract mismatch: " + access.name);
 				}
 			}
 
-			if (previous == lastAccesses.end())
+			if (previous == m_LastAccesses.end())
 			{
-				previous = lastAccesses.emplace(access.name,
-					ResourceAccessState{ nodeIndex, node.queue, &access, stateCount }).first;
+				previous = m_LastAccesses.emplace(access.name,
+					ResourceAccessState{ nodeIndex, resourceIndex, stateCount }).first;
 				if (stateCount == m_States.size()) m_States.emplace_back();
 				auto& state = m_States[stateCount++];
 				state.name = access.name;
@@ -197,8 +199,7 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 			else
 			{
 				previous->second.nodeIndex = nodeIndex;
-				previous->second.queue = node.queue;
-				previous->second.access = &access;
+				previous->second.resourceIndex = resourceIndex;
 			}
 			VansTrackedResourceState& state = m_States[previous->second.stateIndex];
 			state.lastStages = access.stages;
@@ -212,6 +213,7 @@ bool VansGraphics::VansResourceStateTracker::ValidateAndBuild(
 	}
 
 	m_States.resize(stateCount);
+	m_ValidatedNodeCount = nodes.size();
 	return true;
 }
 

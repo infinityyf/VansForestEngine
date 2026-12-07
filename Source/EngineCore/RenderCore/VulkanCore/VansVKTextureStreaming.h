@@ -11,15 +11,17 @@ class VansTexture;
 class VansVKCommandBuffer;
 class VansVKDevice;
 class VansVKImage;
+class IVansTextureViewChangeSink;
 
 // Vulkan 只负责物理分配、已录制 copy 的提交证据及已完成图像发布。
 class VansVKTextureStreaming final : private IVansTextureStreamingGpu
 {
 public:
-    VansVKTextureStreaming(VansVKDevice& device, Vans::VansAsyncIO& io, VkDeviceSize budgetBytes);
+    VansVKTextureStreaming(VansVKDevice& device, Vans::VansAsyncIO& io, VkDeviceSize budgetBytes = 0);
 
-    VansTextureStreamHandle Register(VansTexture& texture, VansTexture* fallback, VansTextureStreamSource source,
-        bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode);
+    VansTextureStreamHandle Register(VansTexture& texture, VansTextureStreamSource source,
+        bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode,
+        IVansTextureViewChangeSink& viewChanges);
     bool ReplaceSource(VansTextureStreamHandle texture, VansTextureStreamSource source, Vans::VansReadFileMetadata file,
         bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode);
     bool CanKeepResident(const VansTexture& texture, const Vans::VansReadFileMetadata& file,
@@ -47,7 +49,8 @@ private:
     struct Binding
     {
         VansTexture* texture;
-        VansTexture* fallback;
+        // Project unload unregisters the stream before this sink is destroyed.
+        IVansTextureViewChangeSink* viewChanges;
         bool srgb;
         bool useCompress;
         int importChannels;
@@ -63,7 +66,6 @@ private:
     VansTextureStreamResult Record(VansTextureStreamImage& image, const VansTextureStreamCopy& copy) override;
     VansTextureStreamResult Publish(VansTextureStreamHandle texture, std::uint32_t logicalTopMip,
         std::unique_ptr<VansTextureStreamImage>& image, bool contentChanged) override;
-    VansTextureStreamResult PublishFallback(VansTextureStreamHandle texture) override;
     void PublishImage(Binding& binding, VansVKImage& image, VkDeviceSize bytes, bool contentChanged);
     void PublishUploadPoint(const Candidate& candidate);
 

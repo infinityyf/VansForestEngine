@@ -5,10 +5,12 @@
 #include "../EngineCore/RenderCore/VansScene.h"
 #include "../EngineCore/RenderCore/VansCameraFrameData.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansFrameSubmitOrchestrator.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#include <glm/gtc/matrix_transform.hpp>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -105,7 +107,7 @@ void VerifySimulation(VansVKDevice& device, VansVegetationSystem& system, const 
         command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {ready});
         SimPushCapture capture;
         const Vans::VansWindSample wind{{-.6f,0.f,.8f},2.75f};
-        system.Update(command, 1.f / 60.f, float(tick) + 3.25f, wind, useMask, sameQueue, slot);
+        system.UpdateGrassSimulation(command, 1.f / 60.f, float(tick) + 3.25f, wind, useMask, sameQueue, slot);
         const auto& grass = plant.grass;
         const GrassSimPushConstants expected{1.f / 60.f, float(tick) + 3.25f,
             wind.speedMetersPerSecond, wind.direction[0], wind.direction[2], grass.stiffness, grass.damping, grass.softness,
@@ -174,7 +176,7 @@ bool RunGrassPoolGpuContractTests()
             VansScene scene;
             material.m_MaterialType = VansMaterialType::VAN_GRASS;
             material.SetName("789f5988-d5f0-4a02-b9d6-215a60d92b31");
-            material.m_PassShaders[VansPass::GBUFFER] = shaders.FindGraphicsShader("GrassPoolContractDraw");
+            material.SetPassShader(VansPass::GBUFFER, shaders.FindGraphicsShader("GrassPoolContractDraw"));
             scene.AddMaterialAsset(&material);
             auto plant = std::make_shared<Vans::VansPlantTypeAsset>();
             plant->category = Vans::VansPlantCategory::Grass;
@@ -205,7 +207,7 @@ bool RunGrassPoolGpuContractTests()
                     point.id = uint64_t(cell)*1000u+index;
                     point.position = {float(cell)*16.f+float(index)*.001f,0,-5};
                     point.rotation = {0,0,0,1}; point.scale = {1,1,1};
-                    result->points.push_back(point);
+                    auto points=*result->points.Read();points.push_back(point);result->points.Reset(points);
                 }
                 return result;
             };
@@ -235,16 +237,23 @@ bool RunGrassPoolGpuContractTests()
             const auto* mapped = static_cast<const uint8_t*>(original->GetInstanceBuffer().GetMappedPtr());
             const std::vector<uint8_t> before(mapped,mapped+byteCount);
             auto edited=std::make_shared<Vans::VansPcgBatchSource>(*first);
-            edited->points[0].position[1]=2; update.batches[first->key]=edited;
+            {auto points=*edited->points.Read();points[0].position[1]=2;edited->points.Reset(points);} update.batches[first->key]=edited;
             Require(collection.Apply(scene,*device,update,error),error);
             Require(onlyPool()==original && original->GetInstanceBuffer().GetNativeBuffer()==handle &&
                 original->GetRenderConfigsGPU()[0].drawDescSet==drawSet, "Local edit recreated pool resources");
             Require(std::memcmp(mapped,before.data(),before.size())==0, "Preparation wrote an in-flight buffer");
-            bool trackedRead=false,trackedWrite=false;
-            original->ForEachMutableFrameBuffer(0,[&](VkBuffer buffer,VansVegetationSystem::FrameBufferConsumer consumer) {
-                if(buffer==handle) { trackedRead|=consumer==VansVegetationSystem::FrameBufferConsumer::ReadOnlyDraw;
-                    trackedWrite|=consumer==VansVegetationSystem::FrameBufferConsumer::TransferWrite; }
-            });
+            VansFrameSubmitNode vegetation;
+            collection.CollectFrameResources(0).AppendTo(vegetation, VansVegetationCollection::FrameAccess::SimulationAndDraw);
+            bool trackedRead = false;
+            bool trackedWrite = false;
+            for (const auto& resource : vegetation.resources)
+            {
+                if (resource.physical.buffer != handle)
+                    continue;
+                trackedRead |= !resource.write && resource.access == VK_ACCESS_SHADER_READ_BIT;
+                trackedWrite |= resource.write && resource.stages == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+                    resource.access == VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
             Require(trackedRead && trackedWrite, "Instance upload missing its physical read/write dependencies");
             auto& command = device->GetImmediateGraphicsCommandBuffer();
             Require(command.ResetCommandBuffer(false) && command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
@@ -254,7 +263,7 @@ bool RunGrassPoolGpuContractTests()
             original->ResolveGrassStateTransfer(false);
             Require(original->HasGrassStateTransfer(), "Cancelled recording discarded its upload");
             edited=std::make_shared<Vans::VansPcgBatchSource>(*edited);
-            edited->points[0].position[1]=3; update.batches[first->key]=edited;
+            {auto points=*edited->points.Read();points[0].position[1]=3;edited->points.Reset(points);} update.batches[first->key]=edited;
             Require(collection.Apply(scene,*device,update,error),error);
             const auto submitTransfers = [&] {
                 Require(command.ResetCommandBuffer(false) && command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
@@ -280,7 +289,7 @@ bool RunGrassPoolGpuContractTests()
             VerifySimulation(*device, *original, *plant);
             auto failed=update;
             auto pending=std::make_shared<Vans::VansPcgBatchSource>(*edited);
-            pending->points[0].position[1]=4; failed.batches[first->key]=pending;
+            {auto points=*pending->points.Read();points[0].position[1]=4;pending->points.Reset(points);} failed.batches[first->key]=pending;
             auto invalid=source(2,1); invalid->key.variant="zz-invalid-material";
             failed.batches[invalid->key]=invalid;
             Require(!collection.Apply(scene,*device,failed,error) && !error.empty(), "Late PCG failure was accepted");
@@ -300,9 +309,27 @@ bool RunGrassPoolGpuContractTests()
             Require(collection.BatchCount()==0, "Distant cells retained an active GPU pool");
             residency(0);
             Require(collection.BatchCount()==1, "Residency reentry lost the grass pool");
+            // 转镜头只改变粗格工作集，保留距离驻留和 GPU owner；叶片外缘仍可入列。
+            auto* viewOwner=onlyPool();
+            const auto viewCount=[&] {
+                std::size_t count=0;
+                collection.ForEachViewRelevant([&](VansVegetationSystem&){++count;});
+                return count;
+            };
+            const auto view=[&](const glm::mat4& clip,uint32_t slot) {
+                Require(collection.UpdateResidency(scene,*device,glm::vec3(0,0,-5),clip,slot,error),error);
+                Require(onlyPool()==viewOwner,"Coarse view culling recreated the resident grass arena");
+            };
+            const auto visible=glm::ortho(-30.f,30.f,-30.f,30.f,.1f,20.f);
+            view(visible,0);Require(viewCount()==1,"Visible grass tile was culled");
+            view(glm::ortho(200.f,220.f,-30.f,30.f,.1f,20.f),1);
+            Require(viewCount()==0,"Offscreen grass tile entered simulation or drawing");
+            view(glm::ortho(16.5f,17.5f,-2.f,4.f,.1f,20.f),0);
+            Require(viewCount()==1,"Coarse tile culling omitted foliage beyond its root cell");
+            view(visible,1);Require(viewCount()==1,"Camera turn failed to restore grass in the second frame slot");
             Require(validationErrors==0, "Grass pool Vulkan validation errors");
             std::cout << "GRASS_POOL_GPU_CONTRACT_PASS localReuse=1 deferredUpload=1 orderedEdits=1 cancelledRecording=1"
-                " lateFailureAtomic=1 removeReentry=1 growth=1 residencyReentry=1 simulationPushConstants=3 validationMessenger="
+                " lateFailureAtomic=1 removeReentry=1 growth=1 residencyReentry=1 coarseTileView=1 simulationPushConstants=3 validationMessenger="
                 << (messenger.handle != VK_NULL_HANDLE) << " validationErrors=" << validationErrors << std::endl;
         }
         shaders.Clear();

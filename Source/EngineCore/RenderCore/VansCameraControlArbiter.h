@@ -20,6 +20,10 @@ public:
 	void Release(Vans::VansCameraContributionOwner owner);
 	void ReleaseDomain(Vans::VansCameraContributionDomainId domain);
 	bool GetLastResolvedView(Vans::VansCameraViewSnapshot& outView) const;
+	bool GetCompletedViews(Vans::VansCameraViewSnapshot& base,
+        Vans::VansCameraViewSnapshot& gameplay, Vans::VansCameraViewSnapshot& resolved,
+        std::uint64_t& frame) const;
+    std::uint64_t WorkingFrameSerial() const { return m_WorkingFrameSerial; }
 	void Resolve(VansCamera& camera);
 	void Clear(VansCamera* camera = nullptr);
 	bool IsBaseCameraWriteWindowOpen() const;
@@ -36,6 +40,10 @@ private:
 
 	Vans::VansCameraViewSnapshot m_BaseView;
 	Vans::VansCameraViewSnapshot m_LastResolvedView;
+    Vans::VansCameraViewSnapshot m_CompletedBaseView;
+    Vans::VansCameraViewSnapshot m_CompletedGameplayView;
+    std::uint64_t m_WorkingFrameSerial = 0;
+    std::uint64_t m_CompletedFrameSerial = 0;
 	Vans::VansCameraRuntime m_Runtime;
     Vans::VansCameraContributionOwner m_LastExclusiveShotOwner;
 	std::vector<Vans::VansCameraContributionOwner> m_TransientOwners;

@@ -8,6 +8,7 @@
 #include "../EditorBackend/Vulkan/VansGUIVulkanBackEnd.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
 #include "../EngineCore/RenderCore/Decal/VansTerrainRvtPairSelection.h"
+#include "../EngineCore/Util/VansProfiler.h"
 #include "../EngineCore/VansTimer.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <unordered_set>
 
 namespace
@@ -35,6 +37,35 @@ struct TerrainPreviewWindow final : INativeWindowProvider
         if (handle) glfwDestroyWindow(handle);
         glfwTerminate();
     }
+};
+
+struct OnlineRvtFrame
+{
+    uint64_t profileFrame = 0;
+    uint64_t serial = 0;
+    uint64_t feedbackSerial = 0;
+    uint32_t slot = 0;
+    uint32_t pcgRequests = 0;
+    uint32_t pcgPages = 0;
+    bool feedbackUsable = false;
+};
+
+struct RvtGpuCapture
+{
+    explicit RvtGpuCapture(VansVKDevice& backend) : device(backend) {}
+    ~RvtGpuCapture()
+    {
+        auto& profiler = Vans::VansProfiler::Get();
+        profiler.SetCaptureEnabled(false);
+        device.WaitForDevice();
+        Vans::VansGpuProfiler::Get().Destroy();
+        profiler.SetCaptureEnabled(previousCapture);
+        profiler.SetPaused(previousPause);
+    }
+
+    VansVKDevice& device;
+    bool previousCapture = Vans::VansProfiler::Get().IsCaptureEnabled();
+    bool previousPause = Vans::VansProfiler::Get().IsPaused();
 };
 
 class CaptureTerrainAttachments final : public IVansRenderThreadTransaction
@@ -259,6 +290,7 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
         const auto requireAdjacentPcgProbeMip = config.value("requireAdjacentPcgProbeMip", false);
         const auto verifyScreenFeedback = config.value("verifyScreenFeedback", false);
         const auto verifyBasePhysicalTiles = config.value("verifyBasePhysicalTiles", false);
+        const auto verifyOnlineSlots = config.value("verifyOnlineSlots", false);
         const auto levelCapture = outputPath("levelCapture");
         const auto levelCaptureDisabled = outputPath("levelCaptureDisabled");
         const auto closeCapture = outputPath("closeCapture");
@@ -287,8 +319,22 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
             VkExtent2D{width, height}, &window, VansPresentationMode::Offscreen, true);
         Check(device->IsInitialized() && !device->HasWindowPresentation(),
             "Terrain RVT Editor offscreen device creation failed");
+        VansRenderRuntimeConfig onlineSettings;
+        std::optional<RvtGpuCapture> onlineGpuCapture;
+        if (verifyOnlineSlots)
+        {
+            Check(minPcgRoutes > 0, "Online RVT slots require a projected PCG route");
+            onlineSettings.upscaler.backend = VansUpscalerBackend::Off;
+            onlineSettings.upscaler.quality = VansUpscaleQualityMode::NativeAA;
+            onlineSettings.output = {width, height};
+            onlineSettings.commandRecording.framesInFlight = 1;
+            const bool configured = device->ConfigureRenderSettingsForStartup(onlineSettings, error);
+            Check(configured, "Could not start the online RVT scenario in NativeAA with one slot: " + error);
+            onlineGpuCapture.emplace(*device);
+        }
         VansTests::ScenePreviewFixture fixture(*device);
-        fixture.Load(projectRoot, config.value("scene", std::string{}), config.value("projectRendering", true));
+        fixture.Load(projectRoot, config.value("scene", std::string{}),
+            !verifyOnlineSlots && config.value("projectRendering", true));
         const auto terrain = fixture.api.GetTerrainEditorSnapshot();
         Check(terrain.available && terrain.editable, "Terrain authoring is not ready in Edit mode: " + terrain.message);
         const auto initialSettings = fixture.api.GetTerrainSettings();
@@ -421,8 +467,17 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
             Check(bool(cacheTrace), "Terrain RVT cache trace could not be opened");
             cacheTrace << "frame,feedbackFrame,baseRequests,pcgRequests,baseBuilt,baseEvicted,pcgEvicted,pcgMapped,baseDropped,pcgDropped\n";
         }
+        std::vector<OnlineRvtFrame>* onlineFrames = nullptr;
         const auto submitFrame = [&](std::unique_ptr<IVansRenderFrameOverlay> overlay = {})
         {
+            auto* profiler = onlineFrames ? &Vans::VansProfiler::Get() : nullptr;
+            struct EndFrame
+            {
+                Vans::VansProfiler* profiler;
+                ~EndFrame() { if (profiler) profiler->EndFrame(); }
+            } endFrame{profiler};
+            if (profiler)
+                profiler->BeginFrame();
             VansTimer::Update();
             Check(fixture.renderer.BeginFrame(fixture.camera), "Terrain RVT Editor frame preparation failed");
             const auto submitted = fixture.renderer.SubmitFrame(std::move(overlay));
@@ -431,6 +486,22 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
             Check(outcome && outcome->status == VansRenderFrameStatus::SubmittedWithoutPresent,
                 "Terrain RVT Editor offscreen frame was not submitted");
             const auto snapshot = fixture.api.GetTerrainRvtDiagnostics();
+            if (onlineFrames)
+            {
+                OnlineRvtFrame observed;
+                observed.profileFrame = profiler->GetActiveFrameIndex();
+                // WaitForIdle above leaves this frame's backend state stable until the next submission.
+                observed.serial = device->GetFrameRecordingSerial();
+                observed.slot = device->GetFrameResourceSlot();
+                Check(observed.serial != 0, "The retired RVT frame has no backend serial");
+                observed.feedbackSerial = snapshot.feedbackFrame;
+                observed.pcgRequests = snapshot.feedbackPcgRequests;
+                observed.pcgPages = snapshot.decalRoutedPages;
+                observed.feedbackUsable = snapshot.effective && snapshot.baseResidentPages &&
+                    snapshot.routedSplineDecals >= minSplineSources && snapshot.decalRoutedPages >= minPcgRoutes &&
+                    snapshot.feedbackPcgRequests && !snapshot.feedbackBaseDropped && !snapshot.feedbackPcgDropped;
+                onlineFrames->push_back(observed);
+            }
             if (cacheTrace)
                 cacheTrace << snapshot.frameIndex << ',' << snapshot.feedbackFrame << ','
                     << snapshot.feedbackBaseRequests << ',' << snapshot.feedbackPcgRequests << ','
@@ -582,7 +653,8 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
                 return value.registration == image.registration;
             });
             Check(recorded != resolved.end() && recorded->status == "valid (direct)" &&
-                recorded->frameSerial > image.frameSerial,
+                recorded->frameSerial > image.frameSerial &&
+                (!onlineFrames || recorded->frameSerial == onlineFrames->back().serial),
                 std::string("Terrain RVT GUI overlay did not bind the current GPU image ") + key +
                 (recorded == resolved.end() ? " (retired)" : " (" + recorded->status + ")"));
             return image;
@@ -635,6 +707,123 @@ bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::str
             }
             std::cout << "TERRAIN_RVT_SCREEN_FEEDBACK texture=" << feedback.width << 'x' << feedback.height << std::endl;
             draw("Screen mip and tile feedback");
+        }
+        if (verifyOnlineSlots)
+        {
+            fixture.renderer.InitializeGpuProfiler();
+            Vans::VansProfiler::Get().SetCaptureEnabled(true);
+            Vans::VansProfiler::Get().SetPaused(false);
+            constexpr std::array<unsigned, 4> slotSequence{1, 2, 1, 2};
+            for (std::size_t phase = 0; phase < slotSequence.size(); ++phase)
+            {
+                const unsigned slotCount = slotSequence[phase];
+                if (phase != 0)
+                {
+                    onlineSettings.commandRecording.framesInFlight = slotCount;
+                    const auto applied = ApplyRenderSettings(*device, &fixture.renderer, onlineSettings.commandRecording);
+                    Check(applied.accepted, "Could not apply online RVT frame slot count: " + applied.error);
+                }
+                const auto backend = device->GetUpscalerDiagnostics();
+                Check(device->GetConfiguredFramesInFlight() == slotCount &&
+                    backend.effective.backend == VansUpscalerBackend::Off &&
+                    backend.effective.quality == VansUpscaleQualityMode::NativeAA &&
+                    backend.renderExtent == VansExtent2D{width, height},
+                    "Online RVT frame slot change did not retain NativeAA and the fixture extent");
+
+                std::vector<OnlineRvtFrame> frames;
+                onlineFrames = &frames;
+                const unsigned expectedSlots = (1u << slotCount) - 1u;
+                const auto feedbackBySlot = [&]
+                {
+                    std::array<const OnlineRvtFrame*, 2> feedback{};
+                    for (const auto& consumer : frames)
+                    {
+                        if (!consumer.feedbackUsable)
+                            continue;
+                        const auto producer = std::find_if(frames.begin(), frames.end(), [&](const auto& frame) {
+                            return frame.serial == consumer.feedbackSerial;
+                        });
+                        if (producer != frames.end() && producer->slot < slotCount)
+                            feedback[producer->slot] = &consumer;
+                    }
+                    return feedback;
+                };
+                for (unsigned frame = 0; frame < maxFrames; ++frame)
+                {
+                    submitFrame();
+                    const auto feedback = feedbackBySlot();
+                    if (std::all_of(feedback.begin(), feedback.begin() + slotCount,
+                        [](const auto* reading) { return reading != nullptr; }))
+                        break;
+                }
+
+                // Publish the browser snapshot after the warm-up frames allocate the slot images.
+                fixture.api.QueryAvailableRenderTextures({});
+                submitFrame();
+                const auto sources = fixture.api.QueryAvailableRenderTextures({});
+                const auto feedbackPreview = std::find_if(sources.begin(), sources.end(), [](const auto& source) {
+                    return source.resourceKey == "terrain.rvt.feedback";
+                });
+                Check(feedbackPreview != sources.end() && feedbackPreview->frameSlots == slotCount,
+                    "RVT feedback preview did not publish the active frame slot count");
+                const auto checkPreviews = [&](const char* resource, const char* control)
+                {
+                    unsigned previewSlots = 0;
+                    for (unsigned attempt = 0; attempt < 2 * slotCount && previewSlots != expectedSlots; ++attempt)
+                    {
+                        drawPreview(resource, attempt == 0 ? control : nullptr);
+                        const auto& frame = frames.back();
+                        Check(frame.slot < slotCount, "RVT preview recorded on an inactive frame slot");
+                        previewSlots |= 1u << frame.slot;
+                        std::cout << "TERRAIN_RVT_ONLINE_PREVIEW phase=" << phase << " slot=" << frame.slot
+                            << " serial=" << frame.serial << " key=" << resource << std::endl;
+                    }
+                    Check(previewSlots == expectedSlots, std::string("RVT preview did not bind on every active slot: ") + resource);
+                    draw(control);
+                };
+                checkPreviews("terrain.rvt.feedback", "Screen mip and tile feedback");
+                checkPreviews("terrain.rvt.pcgAtlas", "Inspect PCG decal cache");
+                for (unsigned frame = 0; frame < 3; ++frame)
+                    submitFrame();
+                onlineFrames = nullptr;
+
+                Check(device->GetEffectiveFramesInFlight() == slotCount, "RVT work recorded with a different effective slot count");
+                const auto feedback = feedbackBySlot();
+                unsigned crowdSlots = 0;
+                auto timings = std::make_unique<Vans::ProfileFrame>();
+                for (const auto& frame : frames)
+                {
+                    Check(frame.slot < slotCount, "RVT submitted an inactive slot");
+                    if (crowdSlots & (1u << frame.slot))
+                        continue;
+                    Vans::VansProfiler::Get().BuildFrameSnapshot(frame.profileFrame, *timings);
+                    if (timings->gpuStatus != Vans::VansProfileGpuStatus::Complete)
+                        continue;
+                    const auto hasScope = [&](const char* name) {
+                        return std::any_of(timings->events.begin(), timings->events.begin() + timings->eventCount,
+                            [name](const auto& event) {
+                                return (event.flags & Vans::ProfileEventFlagGpu) && std::string_view(event.name) == name;
+                            });
+                    };
+                    if (hasScope("Terrain RVT Feedback") && hasScope("Crowd Cull and Pose") && hasScope("Crowd GBuffer"))
+                    {
+                        crowdSlots |= 1u << frame.slot;
+                        std::cout << "TERRAIN_RVT_ONLINE_GPU_SCOPES phase=" << phase << " slot=" << frame.slot
+                            << " serial=" << frame.serial << " rvtFeedback=1 crowdPrepare=1 crowdGBuffer=1" << std::endl;
+                    }
+                }
+                for (unsigned slot = 0; slot < slotCount; ++slot)
+                {
+                    Check(feedback[slot], "RVT never consumed live feedback from slot " + std::to_string(slot) +
+                        " in phase " + std::to_string(phase));
+                    std::cout << "TERRAIN_RVT_ONLINE_FEEDBACK phase=" << phase << " slot=" << slot
+                        << " sourceSerial=" << feedback[slot]->feedbackSerial << " observedSerial=" << feedback[slot]->serial
+                        << " pcgRequests=" << feedback[slot]->pcgRequests << " pcgMapped=" << feedback[slot]->pcgPages << std::endl;
+                }
+                Check(crowdSlots == expectedSlots, "Retired RVT and Crowd GPU scopes are missing on an active slot");
+            }
+            diagnostics = fixture.api.GetTerrainRvtDiagnostics();
+            std::cout << "TERRAIN_RVT_ONLINE_SLOTS_PASS slots=1,2,1,2" << std::endl;
         }
         Vans::EditorAPI::RenderTexturePreview pcgImage;
         if (diagnostics.decalResidentPages)

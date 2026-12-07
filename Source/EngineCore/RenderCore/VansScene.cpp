@@ -315,6 +315,7 @@ VansGraphics::VansScene::VansScene()
 
 VansGraphics::VansScene::~VansScene()
 {
+    ResetRenderSourcePublication();
     if (m_SceneState != VansSceneState::Empty || !m_SceneObjects.empty())
     {
         VANS_LOG_WARN("[VansScene] Scene is still loaded during destruction; call UnloadScene() before delete");
@@ -565,11 +566,6 @@ VansAsset* VansGraphics::VansScene::GetMeshAsset(const std::string& name)
 	return m_AssetRegistry.FindMesh(name);
 }
 
-VansAsset* VansGraphics::VansScene::GetShaderAsset(const std::string& name)
-{
-	return m_AssetRegistry.FindShader(name);
-}
-
 VansAsset* VansGraphics::VansScene::GetTextureAsset(const std::string& name)
 {
 	return m_AssetRegistry.FindTexture(name);
@@ -601,11 +597,6 @@ void VansGraphics::VansScene::RegisterSceneSubMeshAsset(VansAsset* asset)
 	m_AssetRegistry.RegisterSceneSubMesh(asset);
 }
 
-void VansGraphics::VansScene::RegisterShaderAsset(VansAsset* asset)
-{
-	m_AssetRegistry.RegisterShader(asset);
-}
-
 void VansGraphics::VansScene::RegisterTextureAsset(VansAsset* asset)
 {
 	m_AssetRegistry.RegisterTexture(asset);
@@ -626,11 +617,6 @@ void VansGraphics::VansScene::AddSceneSubMeshAsset(VansAsset* asset)
 	m_AssetRegistry.AddSceneSubMesh(asset);
 }
 
-void VansGraphics::VansScene::AddShaderAsset(VansAsset* asset)
-{
-	m_AssetRegistry.AddShader(asset);
-}
-
 void VansGraphics::VansScene::AddTextureAsset(VansAsset* asset, const std::string& guid)
 {
 	m_AssetRegistry.AddTexture(asset,guid);
@@ -644,7 +630,7 @@ bool VansGraphics::VansScene::HasProjectTextureStreams() const
 void VansGraphics::VansScene::CommitResidentTextureAtIdle(VansTexture& texture, VansTexture& candidate)
 {
 	m_RuntimeResourceDevice->CommitResidentTextureAtIdle(texture, candidate);
-	m_MaterialManager.MarkBindlessImageChanged(texture);
+	m_MaterialManager.OnTextureViewChanged(texture, false);
 }
 
 void VansGraphics::VansScene::AddMaterialAsset(VansAsset* asset)
@@ -702,24 +688,39 @@ void VansGraphics::VansScene::LoadProjectVideoResources(
 	m_VideoManager.Load(videos, m_RuntimeResourceDevice);
 }
 
-void VansGraphics::VansScene::SyncShaderAssetsFromShaderManager()
+bool VansGraphics::VansScene::PrepareWorldShadowShaders(std::string& error)
 {
-	m_AssetRegistry.ClearShaders();
-	for (VansShader* shader : VansGraphics::VansShaderManager::Get().GetLoadedShaderAssets())
-	{
-		AddShaderAsset(shader);
-	}
+    auto& manager=VansShaderManager::Get();
+    const auto resolve=[&](const char* name)
+    {
+        auto* shader=manager.FindGraphicsShader(name);
+        if(!shader || !shader->GetShaderBinaryHash())
+        {
+            error=std::string("World shadow graphics program is not loaded: ")+name;
+            return static_cast<VansGraphicsShader*>(nullptr);
+        }
+        return shader;
+    };
+    auto* mesh=resolve("WorldShadow");if(!mesh)return false;
+    if(mesh->GetPushConstantSize()!=0)
+    {
+        error="WorldShadow requires descriptor-backed instance data and zero push constants";
+        return false;
+    }
+    auto* tree=resolve("TreeWorldShadow");if(!tree)return false;
+    auto* terrain=resolve("TerrainWorldShadow");if(!terrain)return false;
+    m_WorldShadowShader=mesh;m_TreeWorldShadowShader=tree;m_TerrainWorldShadowShader=terrain;
+    error.clear();
+    return true;
 }
 
 void VansGraphics::VansScene::FinalizeProjectResourceBatch()
 {
-	SyncShaderAssetsFromShaderManager();
 	RebuildAssetLookup();
 
 	VANS_LOG("[VansScene] Resources loaded: "
 		<< GetMeshAssets().size() << " meshes, "
 		<< GetTextureAssets().size() << " textures, "
-		<< GetShaderAssets().size() << " shaders, "
 		<< m_VideoManager.Count() << " videos, "
 		<< m_AudioManager.Count() << " audios");
 }
@@ -737,11 +738,6 @@ void VansGraphics::VansScene::SetProjectMeshAlias(const std::string& name, VansA
 VansAsset* VansGraphics::VansScene::FindMeshAsset(const std::string& name)
 {
 	return GetMeshAsset(name);
-}
-
-VansAsset* VansGraphics::VansScene::FindShaderAsset(const std::string& name)
-{
-	return GetShaderAsset(name);
 }
 
 VansTexture* VansGraphics::VansScene::FindOrLoadTexture(const std::string& absPath, bool isSRGB)
@@ -791,6 +787,7 @@ void VansGraphics::VansScene::RegistRenderNode(VansRenderNode* renderNode, Rende
 		break;
     case POSTPROCESS_NODE:
 		m_PostProcessRenderNodes.push_back(renderNode);
+		m_MainRenderProxySourcesDirty = true;
 		break;
     case VEGETATION_NODE:
         m_VegetationRenderNode = renderNode;
@@ -981,6 +978,12 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSet()
         UpdateGlobalDescriptorSetFor(m_GlobalDescriptorSets[slot], slot);
 }
 
+void VansGraphics::VansScene::PrepareMaterialResources(VkDevice device, VansVKCommandBuffer& maintenance)
+{
+    m_MaterialManager.PrepareSceneMaterials(m_AssetRegistry, CollectSSBOManagedRenderNodes().size(),
+        device, maintenance);
+}
+
 void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globalSet, std::uint32_t slot)
 {
 	auto* vkDevice = static_cast<VansVKDevice*>(m_GraphicsDevice);
@@ -990,7 +993,6 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
 		return;
 	}
 	const VansVKBuffer& drawInstanceBuffer = vkDevice->GetDrawInstanceArena().GetBuffer();
-	const auto& materialBuffers = m_MaterialManager.m_FrameMaterialBuffers.at(slot);
     auto descManager = VansVKDescriptorManager::GetInstance();
     descManager->BeginDescriptorUpdate();
 
@@ -1025,27 +1027,8 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, {{passes->GetWorldShadowSampleBuffer(slot).GetNativeBuffer(),
             0, sizeof(VansWorldShadowData)}});
 
-    // Binding 2: Material SSBO
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_MATERIAL_SSBO,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{
-            materialBuffers.pbr.GetNativeBuffer(),
-            0,
-            materialBuffers.pbr.GetBufferSize()
-        }});
+    m_MaterialManager.WriteGlobalDescriptorBindings(*descManager, globalSet, slot);
 
-    // Binding 15: Custom material payload SSBO
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_CUSTOM_MATERIAL_SSBO,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{
-            materialBuffers.custom.GetNativeBuffer(),
-            0,
-            materialBuffers.custom.GetBufferSize()
-        }});
     descManager->WriteBufferDescriptor(
         m_ObjectDescriptorSets.at(slot),
         OBJECT_BINDING_DRAW_INSTANCE_SSBO,
@@ -1054,50 +1037,6 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
             drawInstanceBuffer.GetNativeBuffer(),
             0,
             drawInstanceBuffer.GetBufferSize()
-        }});
-
-    // Binding 16: Cloth extension payloads; indices match Binding 2 exactly.
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_CLOTH_MATERIAL_SSBO,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{
-            materialBuffers.cloth.GetNativeBuffer(),
-            0,
-            materialBuffers.cloth.GetBufferSize()
-        }});
-
-    // Binding 17: Tree leaf extension payloads; indices match Binding 2 exactly.
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_TREE_LEAF_MATERIAL_SSBO,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{
-            materialBuffers.treeLeaf.GetNativeBuffer(),
-            0,
-            materialBuffers.treeLeaf.GetBufferSize()
-        }});
-
-    // Binding 18: Skin extension payloads; indices match Binding 2 exactly.
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_SKIN_MATERIAL_SSBO,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{
-            materialBuffers.skin.GetNativeBuffer(),
-            0,
-            materialBuffers.skin.GetBufferSize()
-        }});
-
-    // Binding 3: BRDF LUT
-    descManager->WriteImageDescriptor(
-        globalSet,
-        GLOBAL_BINDING_BRDF_LUT,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        {{
-            m_MaterialManager.m_BRDFIntegralLUT->GetImage().GetSampler(),
-            m_MaterialManager.m_BRDFIntegralLUT->GetImage().GetImageView(),
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         }});
 
     WriteSkyLightingDescriptors(globalSet, slot);
@@ -1126,62 +1065,18 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
 		{{ rippleImage.GetSampler(), rippleImage.GetImageView(), surfaceRipple != nullptr
 			? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
 
-    // Binding 7: Skin pre-integrated BSDF LUT
-    descManager->WriteImageDescriptor(
-        globalSet,
-        GLOBAL_BINDING_SKIN_BSDF_LUT,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        {{
-            m_MaterialManager.m_SkinBSDFLUT->GetImage().GetSampler(),
-            m_MaterialManager.m_SkinBSDFLUT->GetImage().GetImageView(),
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        }});
-
-    // Binding 19: Skin profile pre-integrated LUT array.
-    descManager->WriteImageDescriptor(
-        globalSet,
-        GLOBAL_BINDING_SKIN_PROFILE_LUT_ARRAY,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        {{
-            m_MaterialManager.m_SkinProfileLUTArray->GetImage().GetSampler(),
-            m_MaterialManager.m_SkinProfileLUTArray->GetImage().GetImageView(),
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        }});
-
-    // Binding 8: Cloth pre-integrated BRDF LUT
-    descManager->WriteImageDescriptor(
-        globalSet,
-        GLOBAL_BINDING_CLOTH_BRDF_LUT,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        {{
-            m_MaterialManager.m_ClothBRDFLUT->GetImage().GetSampler(),
-            m_MaterialManager.m_ClothBRDFLUT->GetImage().GetImageView(),
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        }});
-
-    descManager->WriteImageDescriptor(globalSet, GLOBAL_BINDING_CLOTH_LIGHTING_LUT,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {{
-            m_MaterialManager.m_ClothLightingLUT->GetImage().GetSampler(),
-            m_MaterialManager.m_ClothLightingLUT->GetImage().GetImageView(),
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
-
-    // 草专用积分表，与共享 BRDF LUT 的数据和采样方式独立。
-    descManager->WriteImageDescriptor(globalSet, GLOBAL_BINDING_GRASS_ENERGY_LUT,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {{
-            m_MaterialManager.m_GrassEnergyLUT->GetImage().GetSampler(),
-            m_MaterialManager.m_GrassEnergyLUT->GetImage().GetImageView(),
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
-
     // Binding 11/12: LTC LUTs (area-light BRDF, runtime-uploaded RGBA16F 64x64)
-    if (m_MaterialManager.m_LTC1 && m_MaterialManager.m_LTC2)
+    auto* ltcMatrix = m_RectLightRenderResources.LtcMatrix();
+    auto* ltcAmplitude = m_RectLightRenderResources.LtcAmplitude();
+    if (ltcMatrix && ltcAmplitude)
     {
         descManager->WriteImageDescriptor(
             globalSet,
             GLOBAL_BINDING_LTC1_LUT,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             {{
-                m_MaterialManager.m_LTC1->GetImage().GetSampler(),
-                m_MaterialManager.m_LTC1->GetImage().GetImageView(),
+                ltcMatrix->GetImage().GetSampler(),
+                ltcMatrix->GetImage().GetImageView(),
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             }});
         descManager->WriteImageDescriptor(
@@ -1189,8 +1084,8 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
             GLOBAL_BINDING_LTC2_LUT,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             {{
-                m_MaterialManager.m_LTC2->GetImage().GetSampler(),
-                m_MaterialManager.m_LTC2->GetImage().GetImageView(),
+                ltcAmplitude->GetImage().GetSampler(),
+                ltcAmplitude->GetImage().GetImageView(),
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
             }});
     }
@@ -1215,48 +1110,36 @@ bool VansGraphics::VansScene::BindProjectRenderPassOutputs(std::uint32_t slot)
     return result != VansProjectRenderPassRuntime::OutputBindingResult::Invalid;
 }
 
-// TileLight bindings are written after resolution-dependent buffers are allocated.
-
-void VansGraphics::VansScene::UpdateGlobalTileLightDescriptors()
+void VansGraphics::VansScene::ApplyScreenSpacePunctualShadowSettingsAtIdle(
+	const VansScreenSpacePunctualShadowSettings& settings, VansVKDevice* device)
 {
-	for (std::uint32_t slot = 0; slot < m_GlobalDescriptorSets.size(); ++slot)
-		UpdateGlobalTileLightDescriptorsFor(m_GlobalDescriptorSets[slot], slot);
+	m_ScreenSpacePunctualShadowSettings = {
+		glm::clamp(settings.maxTraceDistance, 0.25f, 50.0f),
+		glm::clamp(settings.thickness, 0.005f, 1.0f),
+		glm::clamp(settings.normalBias, 0.001f, 0.25f),
+		glm::clamp(settings.maxSteps, 8u, 128u),
+		glm::clamp(settings.strength, 0.0f, 1.0f)
+	};
+	if (device)
+		device->UploadScreenSpaceShadowSettingsAtIdle(m_ScreenSpacePunctualShadowSettings);
 }
 
-void VansGraphics::VansScene::UpdateGlobalTileLightDescriptorsFor(VkDescriptorSet globalSet, std::uint32_t slot)
+void VansGraphics::VansScene::WriteGlobalTileLightDescriptors(std::uint32_t slot,
+	const VkDescriptorBufferInfo& header, const VkDescriptorBufferInfo& indices)
 {
-	const auto& frame = m_MaterialManager.m_TileLightFrames.at(slot);
-    auto descManager = VansVKDescriptorManager::GetInstance();
-    descManager->BeginDescriptorUpdate();
-
-    // Binding 9: TileLight Header SSBO
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_TILE_LIGHT_GRID,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{
-            frame.header.GetNativeBuffer(),
-            0,
-            frame.header.GetBufferSize()
-        }});
-
-    // Binding 10: TileLight Index SSBO
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_TILE_LIGHT_INDICES,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{
-            frame.indices.GetNativeBuffer(),
-            0,
-            frame.indices.GetBufferSize()
-        }});
-
-    descManager->CommitDescriptorUpdates();
+	auto* descriptors = VansVKDescriptorManager::GetInstance();
+	const auto set = m_GlobalDescriptorSets[slot];
+	descriptors->BeginDescriptorUpdate();
+	descriptors->WriteBufferDescriptor(set, GLOBAL_BINDING_TILE_LIGHT_GRID, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		{header});
+	descriptors->WriteBufferDescriptor(set, GLOBAL_BINDING_TILE_LIGHT_INDICES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		{indices});
+	descriptors->CommitDescriptorUpdates();
 }
 
 void VansGraphics::VansScene::WriteSkyLightingDescriptors(VkDescriptorSet globalSet, uint32_t slot)
 {
-    auto& sky = m_MaterialManager.m_SkyLighting;
+    auto& sky = m_SkyLighting;
     if (!sky.Radiance()) return;
     auto* descriptors = VansVKDescriptorManager::GetInstance();
     const auto writeCube = [&](uint32_t binding, VansTexture& texture)
@@ -1338,7 +1221,7 @@ bool VansGraphics::VansScene::PrepareSkyLighting(VansVKDevice& device)
         }
         if (wroteLuts) m_AtmosphereSystem->CommitStaticLutUpdate();
     }
-    auto& sky = m_MaterialManager.m_SkyLighting;
+    auto& sky = m_SkyLighting;
     if (!sky.Initialize(device, command, *m_AtmosphereSystem, *m_VolumetricCloudSystem,
             m_EnvironmentSettings.skyLighting, lighting)) return false;
     PublishSkyLightingDescriptors();
@@ -1603,6 +1486,8 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
     m_ParticleManager.WaitForUpdateAndSwap();
     VANS_ASSERT_MAIN_THREAD();
 	m_SceneState = VansSceneState::Unloading;
+    ClearPostProcessOverride();
+    ResetRenderSourcePublication();
 	m_GIVoxelSourceManager.Clear();
 	++m_RenderSceneEpoch;
 	m_ProjectRenderPasses.ResetForScene();
@@ -1651,10 +1536,10 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 		device->WaitForDevice();
 	if (device)
 	{
-		device->ProjectRenderPassRuntime().ShutdownAtIdle();
-		device->ClearRuntimeRenderTextureCatalogAtIdle();
+		device->ReleaseSceneRenderResourcesAtIdle();
+		m_RectLightRenderResources.ReleaseAtIdle();
 	}
-	m_CrowdDraws.clear();
+	m_CrowdDrawBatch.reset();
 	m_CrowdRuntime.reset();
 	ShutdownEnvironmentRendering();
 	m_AudioEnvironmentReverbWetGain = 1.0f;
@@ -1666,17 +1551,15 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
     VANS_UNLOAD_STEP(0, "Clear editor selection state");
 	VANS_LOG("[VansScene] Step 0: editor selection cleared");
 
-	// ── 1. 清理场景级运行时纹理，保留屏幕空间纹理 ──
-	//  SSGI / GTAO / HZB / SSR 等屏幕空间纹理在 PrepareRenderingData()
-	//  时创建，不依赖场景内容，无需在场景切换时销毁。
-	VANS_UNLOAD_STEP(1, "娓呯悊鍦烘櫙绾ц繍琛屾椂绾圭悊");
-	m_MaterialManager.m_SSGI.history.Reset();
+	// ── 1. 重置屏幕空间历史和帧资源绑定 ──
+	// GTAO、HZB、SSR 和后处理资源已由 Vulkan 设备在 GPU 空闲后释放。
+	VANS_UNLOAD_STEP(1, "Reset screen-space history and descriptor bindings");
 	// DDGI region 资源重建后，标记渲染 Feature 的 descriptor set 需要重新写入
 	if (device)
 	{
 		device->ResetFeatureDescriptorSets();
 	}
-	VANS_LOG("[VansScene] Step 1: scene runtime textures cleared; screen-space textures retained");
+	VANS_LOG("[VansScene] Step 1: screen-space history and descriptor bindings reset");
 
 	// ── 2. 清理脚本对象（组件 Destroy 负责自身生命周期收尾）─────────────────
 	VANS_UNLOAD_STEP(2, "Clear script objects and script modules");
@@ -1883,6 +1766,7 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 
 	// ── 12. 清理全局 PBR 数据和 descriptor ──────────────────────────────
     VANS_UNLOAD_STEP(12, "娓呯悊鍏ㄥ眬 PBR 鏁版嵁鍜?descriptor");
+	m_SkyLighting.Destroy(nativeDevice);
 	m_MaterialManager.ClearScenePBRData(nativeDevice);
 
 	// ── 13. 清理 Main-owned 灯光输入；backend 通过 scene epoch 重置阴影状态 ──
@@ -1995,6 +1879,7 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
     m_SceneProjectGeneration = 0;
     m_SceneProjectRepository = nullptr;
     m_SceneState = VansSceneState::Empty;
+    m_WorldShadowShader=nullptr;m_TreeWorldShadowShader=nullptr;m_TerrainWorldShadowShader=nullptr;
 
 	VANS_LOG("[VansScene] Scene unloaded");
 }
@@ -2014,7 +1899,7 @@ void VansGraphics::VansScene::UnloadProjectResources(VansVKDevice* device)
     m_VideoManager.Clear();
     m_AudioManager.Clear();
 
-    m_AssetRegistry.ClearShaders();
+    m_WorldShadowShader=nullptr;m_TreeWorldShadowShader=nullptr;m_TerrainWorldShadowShader=nullptr;
     VansShaderManager::Get().ReleaseProjectShaderProgramsAtIdle();
 
     for (auto* texture : m_AssetRegistry.GetTextures())
@@ -2729,10 +2614,23 @@ void VansGraphics::VansScene::UploadAnimationRenderData(
 	}
 }
 
+bool VansGraphics::VansScene::GrowRenderFrameSlotsAtIdle(uint32_t framesInFlight)
+{
+    return GrowTerrainRvtFrameSlotsAtIdle(framesInFlight) &&
+        (!m_CrowdDrawBatch || m_CrowdDrawBatch->GrowFramesAtIdle(framesInFlight));
+}
+
+void VansGraphics::VansScene::ShrinkRenderFrameSlotsAtIdle(uint32_t framesInFlight)
+{
+    ShrinkTerrainRvtFrameSlotsAtIdle(framesInFlight, GetRenderSceneEpoch());
+    if (m_CrowdDrawBatch)
+        m_CrowdDrawBatch->TrimFramesAtIdle(framesInFlight);
+}
+
 void VansGraphics::VansScene::ResolveAnimationRenderFrame(bool accepted)
 {
-    for (const auto& draw : m_CrowdDraws)
-        if (draw) draw->ResolveFrame(accepted);
+    if (m_CrowdDrawBatch)
+        m_CrowdDrawBatch->ResolveFrame(accepted);
     for (auto& binding : m_AnimationRenderBindings)
         binding.second->ResolveRecordedFrame(accepted);
 }
@@ -2755,6 +2653,8 @@ void VansGraphics::VansScene::UpdateRenderNodesDataBeforeRecord(
         }
     };
 
+    {
+    VANS_PROFILE_SCOPE("RenderData::UpdateSpecialNodes",Vans::ProfileCategory::RenderPrepare);
     updateNode(m_DeferredNode);
 	if (IsRenderNodeEnabledForCurrentFrame(m_TerrainRenderNode))
 	{
@@ -2776,17 +2676,31 @@ void VansGraphics::VansScene::UpdateRenderNodesDataBeforeRecord(
 	}
     updateNode(m_WaterRenderNode);
     updateNode(m_VegetationRenderNode);
+    }
 
-    for (auto* node : m_OpaqueRenderNodes)
-        updateNode(node);
-	for (auto* node : m_HairRenderNodes)
-		updateNode(node);
-	for (auto* node : m_ForwardOpaquePreAtmosphereRenderNodes)
-		updateNode(node);
+    {
+    VANS_PROFILE_SCOPE("RenderData::UpdateSkinDescriptors",Vans::ProfileCategory::RenderPrepare);
+    // Common nodes only prepare skeletal descriptors here; static and non-skinned
+    // Cloth nodes have no descriptor writes in their per-frame updater. The real
+    // animation owner already maintains the exact borrowed nodes across resource
+    // binding, replacement and teardown, so do not scan every scene draw bucket.
+    for(const auto& entry:m_AnimationRenderBindings)
+        for(auto* node:entry.second->GetRenderNodes())
+        {
+            if(!node || node->m_VertexDeformationState.gpuBinding!=entry.second.get() ||
+                !node->HasValidSkeletalSkinningResources())continue;
+            const auto role=node->GetNodeType();
+            if(role==OPAQUE_NODE || role==HAIR_NODE || role==FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE)
+                updateNode(node);
+        }
+    }
+    {
+    VANS_PROFILE_SCOPE("RenderData::UpdateSurfaceNodes",Vans::ProfileCategory::RenderPrepare);
     for (auto* node : m_TransParentRenderNodes)
         updateNode(node);
     for (auto* node : m_PostProcessRenderNodes)
         updateNode(node);
+    }
 }
 
 void VansGraphics::VansScene::MarkRenderNodeDescriptorSetsDirty()
@@ -2826,11 +2740,11 @@ bool VansGraphics::VansScene::StageRenderNodeDeformation(const std::string& enti
         return false;
     }
     // 候选只借用现有资源。各变形 owner 在事务成功前继续引用原节点。
-    next.m_VertexDeformationState = previous.m_VertexDeformationState;
-    next.m_HasSkeletonBone = previous.m_HasSkeletonBone;
-    next.m_AnimationEnabled = previous.m_AnimationEnabled;
-    next.m_ClothRenderBinding = previous.m_ClothRenderBinding;
-    next.m_ClothWorldBounds = previous.m_ClothWorldBounds;
+    next.SetVertexDeformationState(previous.m_VertexDeformationState);
+    next.SetSkeletonBoneEnabled(previous.m_HasSkeletonBone);
+    next.SetAnimationEnabled(previous.m_AnimationEnabled);
+    next.SetClothRenderBinding(previous.m_ClothRenderBinding);
+    next.SetClothWorldBounds(previous.m_ClothWorldBounds);
     return true;
 }
 
@@ -2916,10 +2830,11 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 	{
 		if(mesh->GetBLAS()==VK_NULL_HANDLE) mesh->BuildBLAS(*vans_device,*vans_commandBuffer);
 
-		int blasIndex = int(candidate->vertices[0].size());
+		int blasIndex = int(candidate->vertexBindings.size());
 		staticMeshIndices.emplace(mesh,std::uint32_t(blasIndex));
-		for(auto& buffers:candidate->vertices) buffers.push_back(mesh->GetBLASVertexBuffer());
-		candidate->indices.push_back(mesh->GetIndexBuffer());
+		const auto buffers = mesh->GetGpuBuffers();
+		candidate->vertexBindings.push_back({buffers.vertices.GetNativeBuffer(), 0, buffers.vertices.GetBufferSize()});
+		candidate->indexBindings.push_back({buffers.indices.GetNativeBuffer(), 0, buffers.indices.GetBufferSize()});
 	}
 
 	VANS_LOG("[BuildRayTracingAS] BLAS build complete, collecting TLAS instances (opaqueNodes="
@@ -3226,6 +3141,7 @@ bool VansGraphics::VansScene::CreateInstanceTransformBuffer(
     VkBufferUsageFlags usage,
     VkMemoryPropertyFlags memoryProperties)
 {
+    for(auto& published:m_UploadedTransformPages)published.clear();
     const auto slots = size / sizeof(ModelDataStruct);
     if (slots == 0 || slots > UINT32_MAX || size % sizeof(ModelDataStruct) != 0)
         return false;
@@ -3411,6 +3327,7 @@ bool VansGraphics::VansScene::GrowTransformBuffer(VkDevice& device, uint32_t new
         return false;
     }
     m_InstanceTransformDataBuffers.swap(newBuffers);
+    for(auto& published:m_UploadedTransformPages)published.clear();
     releaseNewBuffers();
 
     m_TransformSlotAllocator.SetMaxCapacity(newCapacity);
@@ -3498,7 +3415,7 @@ void VansGraphics::VansScene::DiscardRenderNodeBuild(VansRenderNodeBuildResult& 
 		if (node->m_TransfromIndex >= 0)
 		{
 			m_TransformSlotAllocator.FreeSlot(static_cast<uint32_t>(node->m_TransfromIndex));
-			node->m_TransfromIndex = -1;
+			node->SetTransformSlot(-1);
 		}
 		DestroyRegisteredRenderNode(node);
 	}
@@ -3623,8 +3540,7 @@ bool VansGraphics::VansScene::RemoveLightByIndex(int index, VansLightType type)
 	if (releasedTextureSlot >= 0 &&
 		releasedTextureSlot < static_cast<int>(LIGHT_MAX_RECT_EMISSION_TEXTURE_COUNT))
 	{
-		VansTexture* emissiveArray = m_MaterialManager.GetRuntimeRenderTexture(
-			VansMaterialManager::RT_RECT_LIGHT_EMISSIVE);
+		VansTexture* emissiveArray = m_RectLightRenderResources.EmissiveArray();
 		VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
 		if (emissiveArray && vkDevice)
 		{
@@ -4055,18 +3971,18 @@ Vans::VansEntityHandle VansGraphics::VansScene::SpawnPhysicsInstance(
 	{
 		auto common = std::make_unique<VansCommonRenderNode>(source->m_Device, source->GetNodeType());
 		if (const auto* original = dynamic_cast<VansCommonRenderNode*>(source))
-		{ common->m_SupportShadow = original->m_SupportShadow; common->m_ShadowCasterMask = original->m_ShadowCasterMask; }
+		{ common->SetSupportShadow(original->m_SupportShadow); common->SetShadowCasterMask(original->m_ShadowCasterMask); }
 		render = std::move(common);
 	}
 	const std::string guid = Vans::VansAssetGuid::New().ToString();
 	render->m_EntityGuid = guid;
 	render->SetName(sourceObject->m_ObjectName + "_Projectile_" + guid.substr(0, 8));
-	render->m_Mesh = source->m_Mesh;
+	render->SetMesh(source->m_Mesh);
 	render->m_SourceMesh = source->m_SourceMesh;
 	render->m_SubmeshIndex = source->m_SubmeshIndex;
-	render->m_Material = source->m_Material;
-	render->m_RayTracingEnabled = source->m_RayTracingEnabled;
-	render->m_TransfromIndex = static_cast<int>(slot);
+	render->SetMaterial(source->m_Material);
+	render->SetRayTracingEnabled(source->m_RayTracingEnabled);
+	render->SetTransformSlot(static_cast<int>(slot));
 	render->SetTransformData(pose.m_Position, pose.m_Rotation, pose.m_Scale);
 	auto body = std::make_unique<VansEngine::VansPhysicsNode>();
 	const auto properties = Vans::VansBuildProjectilePhysicsProperties(request, boundsMin, boundsMax, pose.m_Scale);
@@ -4369,7 +4285,7 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
                     {
                         m_TransformSlotAllocator.FreeSlot(
                             static_cast<uint32_t>(childNode->m_TransfromIndex));
-                        childNode->m_TransfromIndex = -1;
+                        childNode->SetTransformSlot(-1);
                     }
                     DestroyRegisteredRenderNode(childNode);
                 }
@@ -4402,7 +4318,7 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
         {
             m_TransformSlotAllocator.FreeSlot(
                 static_cast<uint32_t>(renderNode->m_TransfromIndex));
-            renderNode->m_TransfromIndex = -1;
+            renderNode->SetTransformSlot(-1);
         }
 
         DestroyRegisteredRenderNode(renderNode);
@@ -4426,8 +4342,9 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
 			RemoveHairPhysics(hairGuid);
 			if (hairNode)
 			{
-				hairNode->m_VertexDeformationState = {};
-				hairNode->m_HasSkeletonBone = hairNode->m_AnimationEnabled = false;
+				hairNode->SetVertexDeformationState({});
+				hairNode->SetSkeletonBoneEnabled(false);
+				hairNode->SetAnimationEnabled(false);
 				hairNode->RecreateDescriptorSets(m_Camera, m_LightManager, m_MaterialManager);
 			}
 		}
@@ -4467,3 +4384,77 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
     VANS_LOG("[Scene] DestroyEntity: '" << name
         << "' active=" << m_TransformSlotAllocator.GetActiveCount());
 }
+
+namespace
+{
+bool SameScopedPostProcess(const VansGraphics::VansPostProcessProfile& a,
+    const VansGraphics::VansPostProcessProfile& b)
+{
+    for (const auto& field : VansGraphics::VansPostProcessFields())
+        if (field.Read(a) != field.Read(b)) return false;
+    return true;
+}
+}
+bool VansGraphics::VansScene::BeginPostProcessOverride(const std::string& owner,
+    std::uint64_t& token, VansPostProcessProfile& base, std::string& error)
+{
+    error.clear();
+    if (owner.empty() || m_PostProcessOverride.active)
+    { error = "Post-process owner unavailable or already active"; return false; }
+    m_PostProcessOverride.active = true;
+    m_PostProcessOverride.owner = owner;
+    m_PostProcessOverride.token = ++m_PostProcessOverrideSerial;
+    m_PostProcessOverride.base = m_PostProcessProfile;
+    m_PostProcessOverride.last = m_PostProcessProfile;
+    token = m_PostProcessOverride.token; base = m_PostProcessProfile;
+    return true;
+}
+bool VansGraphics::VansScene::CheckPostProcessOverride(const std::string& owner,
+    std::uint64_t token, std::string& error)
+{
+    if (!m_PostProcessOverride.active || owner != m_PostProcessOverride.owner ||
+        token != m_PostProcessOverride.token)
+    { error = "Stale or foreign post-process token"; return false; }
+    if (!SameScopedPostProcess(m_PostProcessProfile, m_PostProcessOverride.last))
+    {
+        // Preserve externally changed author fields, remove only our untouched transient fields.
+        auto rebased = m_PostProcessProfile;
+        for (const auto& field : VansPostProcessFields())
+            if (field.Read(m_PostProcessProfile) == field.Read(m_PostProcessOverride.last))
+                field.Write(rebased, field.Read(m_PostProcessOverride.base));
+        m_PostProcessProfile = rebased;
+        m_PostProcessOverride = {};
+        error = "Post-process owner invalidated by external profile change";
+        return false;
+    }
+    return true;
+}
+bool VansGraphics::VansScene::UpdatePostProcessOverride(const std::string& owner,
+    std::uint64_t token, const VansPostProcessProfile& value, std::string& error)
+{
+    if (!CheckPostProcessOverride(owner, token, error) || !VansValidatePostProcessProfile(value, error)) return false;
+    auto output = m_PostProcessProfile;
+    for (const auto& field : VansPostProcessFields())
+        field.Write(output, field.Read(value));
+    m_PostProcessProfile = output; m_PostProcessOverride.last = output;
+    return true;
+}
+bool VansGraphics::VansScene::ReleasePostProcessOverride(const std::string& owner,
+    std::uint64_t token, std::string& error)
+{
+    if (!CheckPostProcessOverride(owner, token, error)) return false;
+    for (const auto& field : VansPostProcessFields())
+        field.Write(m_PostProcessProfile, field.Read(m_PostProcessOverride.base));
+    m_PostProcessOverride = {};
+    return true;
+}
+void VansGraphics::VansScene::ClearPostProcessOverride()
+{
+    if (m_PostProcessOverride.active)
+    {
+        std::string error;
+        ReleasePostProcessOverride(m_PostProcessOverride.owner, m_PostProcessOverride.token, error);
+    }
+    m_PostProcessOverride = {};
+}
+

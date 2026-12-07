@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#define WATER_SURFACE_SET 0
+#include "../WaterGBuffer/water_surface_params.glsl"
+
+struct WaveParticle { vec4 positionSpeed; vec4 directionLag; };
+layout(set = 0, binding = 2, std430) readonly buffer ParticleBuffer { WaveParticle particles[]; } particleSSBO;
+layout(set = 0, binding = 4, r32i) uniform iimage2DArray splatFixed;
+
+const float FIXED_SCALE = 65536.0;
+
+void main()
+{
+    int idx = int(gl_GlobalInvocationID.x);
+    int cascade = int(gl_WorkGroupID.z);
+    int count = clamp(params.simulationParams.y, 0, params.simulationParams.z);
+    if (idx >= count || cascade >= params.geometryParams.z) return;
+
+    int stride = max(params.simulationParams.z, 1);
+    WaveParticle p = particleSSBO.particles[cascade * stride + idx];
+
+    float time = params.spectrumScale.z * max(params.waveParticleParams0.y, 0.0);
+    float targetAmp = params.waveParticleParams0.x
+        * pow(clamp(params.waveParticleParams0.z, 0.0, 1.0), float(cascade));
+
+    vec2 uv = fract(p.positionSpeed.xy + p.directionLag.xy * (p.positionSpeed.z * time));
+    float amp = p.positionSpeed.w * targetAmp;
+    // 一个调用同时写入正负脉冲，速度完全相同，任意时刻均保持零水位偏移。
+    ivec2 res = imageSize(splatFixed).xy;
+    int total = int(round(amp * FIXED_SCALE));
+    for (int side = 0; side < 2; ++side)
+    {
+        vec2 pos = fract(uv - float(side) * p.directionLag.xy * p.directionLag.z);
+        vec2 pix = pos * vec2(res) - 0.5;
+        ivec2 i0 = ivec2(floor(pix));
+        vec2 f = fract(pix);
+        int remaining = total;
+        for (int tap = 0; tap < 4; ++tap)
+        {
+            ivec2 offset = ivec2(tap & 1, tap >> 1);
+            float w = (offset.x == 0 ? 1.0-f.x : f.x) * (offset.y == 0 ? 1.0-f.y : f.y);
+            int value = tap == 3 ? remaining : int(round(float(total) * w));
+            remaining -= value;
+            ivec2 coord = (i0 + offset + res) % res;
+            imageAtomicAdd(splatFixed, ivec3(coord, cascade), side == 0 ? value : -value);
+        }
+    }
+}

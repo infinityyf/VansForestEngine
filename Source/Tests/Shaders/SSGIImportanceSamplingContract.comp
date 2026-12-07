@@ -1,0 +1,60 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/SSGI/SSGIProbeImportanceSampling.glsl"
+#include "SSGIImportanceSamplingContract.h"
+layout(local_size_x=64) in;
+struct Result { vec4 estimates; uvec4 metadata; };
+layout(set=1,binding=0,std430) writeonly buffer Results { Result values[]; } results;
+
+float Field(uint scenario, vec2 uv)
+{
+    if(scenario==0u || scenario==6u)return 3.25;
+    if(scenario==3u)return 1.0+2.0*uv.x+uv.y;
+    if(scenario==7u)return sqrt(1.0-uv.y);
+    return 1.0+(SSGI_ProbeGuideBin(uv)==7u?100.0:0.0);
+}
+// 独立的角域反变换仅供合同使用，生产路径已不再旋转/反投影旧guide。
+vec2 TestCosineUV(vec3 direction)
+{
+    float radial=dot(direction.xy,direction.xy);
+    if(radial<=1e-12)return vec2(0);
+    float azimuth=atan(direction.y,direction.x)/6.283185307179586;
+    if(radial>.5)radial=1.0-direction.z*direction.z;
+    return vec2(fract(azimuth+1.0),clamp(radial,0.0,uintBitsToFloat(0x3f7fffffu)));
+}
+void main()
+{
+    uint frame=gl_GlobalInvocationID.x,scenario=gl_GlobalInvocationID.y;
+    if(frame>=SSGI_IMPORTANCE_CONTRACT_FRAMES || scenario>=SSGI_IMPORTANCE_CONTRACT_SCENARIOS)return;
+    float guide[SSGI_CLIPMAP_DIRECTION_COUNT],probabilities[SSGI_CLIPMAP_DIRECTION_COUNT];
+    for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+        guide[bin]=scenario==0u || scenario==4u?-1.0:scenario==3u?0.0:1.0;
+    if(scenario==1u || scenario==4u || scenario==6u || scenario==7u)guide[7]=101.0;
+    if(scenario==2u)guide[3]=101.0;
+    if(scenario==5u){guide[0]=uintBitsToFloat(0x7fc00000u);guide[1]=uintBitsToFloat(0x7f800000u);}
+    SSGI_ProbeGuideProbabilities(guide,probabilities);
+    uint strata[SSGI_CLIPMAP_RAY_COUNT];
+    SSGI_ProbeGuideStrata(probabilities,strata);
+    uint covered=0u,overlap=0u,minimumBins=16u,maximumBins=0u;
+    float estimate=0.0,baseline=0.0,measure=0.0,roundTrip=0.0;
+    uvec2 scramble=SSGI_ProbeFrameScramble(0x1234u,frame);
+    for(uint ray=0u;ray<SSGI_CLIPMAP_RAY_COUNT;++ray)
+    {
+        vec2 randomUV=SSGI_ProbeSampleUV(scramble,ray);
+        uint stratum=strata[ray];
+        overlap|=covered&stratum;covered|=stratum;
+        minimumBins=min(minimumBins,uint(bitCount(stratum)));
+        maximumBins=max(maximumBins,uint(bitCount(stratum)));
+        vec2 uv=SSGI_ProbeStratumUV(randomUV,stratum);
+        float weight=float(bitCount(stratum))/float(SSGI_CLIPMAP_DIRECTION_COUNT);
+        estimate+=Field(scenario,uv)*weight;
+        baseline+=Field(scenario,randomUV)/float(SSGI_CLIPMAP_RAY_COUNT);
+        measure+=weight;
+        vec3 direction=SSGI_ProbeCosineDirection(uv);
+        vec2 restored=TestCosineUV(direction);
+        roundTrip=max(roundTrip,length(SSGI_ProbeCosineDirection(restored)-direction));
+    }
+    uint index=scenario*SSGI_IMPORTANCE_CONTRACT_FRAMES+frame;
+    results.values[index].estimates=vec4(estimate,baseline,measure,roundTrip);
+    results.values[index].metadata=uvec4(covered,overlap,minimumBins,maximumBins);
+}

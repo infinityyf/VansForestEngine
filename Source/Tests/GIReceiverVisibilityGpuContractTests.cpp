@@ -368,7 +368,7 @@ void Fixture::Initialize()
     for(uint32_t i=0;i<4;++i) bindings.push_back({i,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,stages,nullptr});
     bindings.push_back({4,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,stages,nullptr});
     bindings.push_back({16,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2,stages,nullptr});
-    for(uint32_t i:{6u,7u,8u,9u,10u,11u,12u,15u}) bindings.push_back({i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,(i==7||i==8)?kGIMaximumRegionCount:1u,stages,nullptr});
+    for(uint32_t i:{6u,7u,8u,9u,10u,11u,12u,15u}) bindings.push_back({i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,i==6?GI_PROBE_LAYOUT_BUFFER_COUNT:(i==7||i==8)?kGIMaximumRegionCount:1u,stages,nullptr});
     Check(VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(bindings,passLayout,passSets),"pass descriptors");
     auto* descriptors=VansVKDescriptorManager::GetInstance();descriptors->BeginDescriptorUpdate();
     VkWriteDescriptorSetAccelerationStructureKHR asInfo{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};asInfo.accelerationStructureCount=1;asInfo.pAccelerationStructures=&tlas;
@@ -379,7 +379,7 @@ void Fixture::Initialize()
         {{transparent->GetImage().GetSampler(),transparent->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
          {halfCoverage->GetImage().GetSampler(),halfCoverage->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
          {clothCoverage->GetImage().GetSampler(),clothCoverage->GetImage().GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
-    BindBuffer(passSets[0],4,info,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);BindBuffer(passSets[0],6,layout);BindBuffer(passSets[0],7,states,kGIMaximumRegionCount);
+    BindBuffer(passSets[0],4,info,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);BindBuffer(passSets[0],6,layout,GI_PROBE_LAYOUT_BUFFER_COUNT);BindBuffer(passSets[0],7,states,kGIMaximumRegionCount);
     BindBuffer(passSets[0],8,previous,kGIMaximumRegionCount);BindBuffer(passSets[0],9,history);BindBuffer(passSets[0],10,current);BindBuffer(passSets[0],11,work);
     glm::uvec4 biasMeshLayout[2]={glm::uvec4(28,0,6,10),glm::uvec4(0)};
     BindBuffer(rootSets[0],14,Buffer(sizeof(biasMeshLayout),biasMeshLayout));
@@ -615,7 +615,8 @@ void Fixture::TestScrollingReuse()
         region.scrolling=true;region.gridDimensions=grid.Dimensions();region.probeCount=grid.ProbeCount();
         region.probeSpacing=grid.Spacing();region.volumeMin=grid.Minimum();region.volumeSize=glm::vec3(grid.Dimensions())*grid.Spacing();
         region.scrollOffset=grid.RingOffset();region.blendCenter=grid.Center();region.normalBias=0;
-        const auto packet=BuildGIProbeLayoutGPUData({region},nullptr);
+        const auto packed=BuildGIProbeLayoutGPUData({region},nullptr);
+        const auto& packet=packed.state;
         Check(packet.size()*sizeof(glm::uvec4)<=layout->GetBufferSize(),"Scrolling fixture layout overflow");
         std::memcpy(layout->GetMappedPtr(),packet.data(),packet.size()*sizeof(glm::uvec4));
         params.regionInfo.x=1;

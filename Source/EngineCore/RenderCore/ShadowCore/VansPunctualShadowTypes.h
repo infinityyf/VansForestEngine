@@ -78,7 +78,9 @@ namespace VansGraphics
 		VansShadowDirty_CasterGeometry = 1u << 4,
 		VansShadowDirty_CasterMaterial = 1u << 5,
 		VansShadowDirty_DynamicCaster = 1u << 6,
-		VansShadowDirty_Resolution = 1u << 7
+		VansShadowDirty_Resolution = 1u << 7,
+        // 真实已发布素材内容变化；区别于普通 movement/distance 更新策略。
+        VansShadowDirty_ResourceContents = 1u << 8
 	};
 
 	enum VansPunctualShadowGPUFlags : uint32_t
@@ -292,6 +294,7 @@ namespace VansGraphics
 		uint32_t basePageSize = 0;
 		uint32_t gutter = 0;
 		VansPunctualShadowBudget budget;
+        uint32_t totalPages = 0;
 		VansPunctualShadowStatistics statistics;
 		std::vector<VansPunctualShadowRuntimeDebug> lights;
 	};

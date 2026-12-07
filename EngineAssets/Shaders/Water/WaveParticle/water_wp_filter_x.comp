@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define WATER_SURFACE_SET 0
+#include "../WaterGBuffer/water_surface_params.glsl"
+
+layout(set = 0, binding = 4, r32i) readonly uniform iimage2DArray splatFixed;
+layout(set = 0, binding = 5, rg16f) writeonly uniform image2DArray tempX;
+
+const float PI = 3.14159265358979323846;
+const float INV_FIXED = 1.0 / 65536.0;
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int cascade = int(gl_WorkGroupID.z);
+    ivec2 res = imageSize(tempX).xy;
+    if (any(greaterThanEqual(px, res)) || cascade >= params.geometryParams.z) return;
+
+    int radius = clamp(int(floor(params.waveParticleParams1.z * (12.0 - float(cascade)) / 1.5 + 0.5)), 6, 24);
+    float invR = 1.0 / float(radius);
+
+    float sumH = 0.0, sumDx = 0.0;
+    for (int i = -radius; i <= radius; ++i)
+    {
+        float u = float(i) * invR;
+        float kh = 0.5 * (cos(PI * u) + 1.0);
+        // 采样 x+i 对应 (x-xp)/R = -u，+0.5*sin(PI*u) 将波峰两侧向中心挤尖
+        float kd = 0.5 * sin(PI * u);
+        int sx = (px.x + i + res.x) % res.x;
+        float h0 = float(imageLoad(splatFixed, ivec3(sx, px.y, cascade)).r) * INV_FIXED;
+        sumH  += h0 * kh;
+        sumDx += h0 * kd;
+    }
+    imageStore(tempX, ivec3(px, cascade), vec4(sumH, sumDx, 0.0, 0.0));
+}

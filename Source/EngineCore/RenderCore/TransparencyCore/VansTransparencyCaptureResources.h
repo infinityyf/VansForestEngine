@@ -5,6 +5,7 @@
 
 #include <array>
 #include <memory>
+#include <vulkan/vulkan_core.h>
 
 namespace VansGraphics
 {
@@ -64,6 +65,11 @@ namespace VansGraphics
         std::optional<VansTransparencyMeasuredWindowParamsGPU> GetMeasuredWindowParameters(
             const VansTransparencyCaptureWindow& region, std::uint32_t maxGroupsX, std::uint32_t maxGroupsY,
             bool checkFullWindowBudget = false, bool packMeasuredRecords = false) const;
+        void RecordMeasuredWindowSetup(VansVKCommandBuffer& command, VansTransparencyMeasuredWindowParamsGPU window,
+            VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet) const;
+        void RecordMeasuredWindowSort(VansVKCommandBuffer& command, const VansTransparencyMeasuredWindowParamsGPU& window,
+            VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet) const;
+        static void RecordStorageDependency(VansVKCommandBuffer& command);
         void ReleaseMeasurementAtIdle();
         void ShutdownAtIdle();
         std::optional<VansTransparencyCaptureRequest> GetRequest() const;

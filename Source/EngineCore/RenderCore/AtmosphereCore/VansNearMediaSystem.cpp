@@ -1,3 +1,4 @@
+#include <iterator>
 #include "VansNearMediaSystem.h"
 
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
@@ -615,10 +616,19 @@ bool VansNearMediaSystem::CreateResources()
 		NearMediaUsage, VK_SAMPLE_COUNT_1_BIT, false, false, true,
 		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
 		return false;
-	return m_OpticalDepth.CreateVulkanImage(device, extent,
+	const bool created = m_OpticalDepth.CreateVulkanImage(device, extent,
 		VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, VK_IMAGE_TYPE_3D,
 		NearMediaUsage, VK_SAMPLE_COUNT_1_BIT, false, false, true,
 		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    m_RawInjection.SetAllocationDiagnosticName("Atmosphere/NearMedia/RawInjection");
+    m_MaterialScatteringExtinction.SetAllocationDiagnosticName("Atmosphere/NearMedia/MaterialScatteringExtinction");
+    m_MaterialLightingPhaseCloud.SetAllocationDiagnosticName("Atmosphere/NearMedia/MaterialLightingPhaseCloud");
+    m_MaterialEmissiveWeight.SetAllocationDiagnosticName("Atmosphere/NearMedia/MaterialEmissiveWeight");
+    for (std::size_t i = 0; i < std::size(m_Injection); ++i)
+        m_Injection[i].SetAllocationDiagnosticName(("Atmosphere/NearMedia/Injection/" + std::to_string(i)).c_str());
+    m_Scattering.SetAllocationDiagnosticName("Atmosphere/NearMedia/Scattering");
+    m_OpticalDepth.SetAllocationDiagnosticName("Atmosphere/NearMedia/OpticalDepth");
+    return created;
 }
 
 bool VansNearMediaSystem::CreateVolumetricParticleResources()

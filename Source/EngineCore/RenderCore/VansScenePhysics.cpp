@@ -325,6 +325,7 @@ void VansGraphics::VansScene::UpdatePhysicsTransforms()
     // Get physics system
     VansPhysicsSystem& physics = VansPhysicsSystem::GetInstance();
     
+    {
     // 1. Acquire the simulation lock FIRST
     // This blocks if the simulation thread is currently inside its update loop (simulate -> fetchResults)
     // Once we have this lock, we know the simulation thread is waiting or sleeping, and NOT writing to the scene.
@@ -438,6 +439,14 @@ void VansGraphics::VansScene::UpdatePhysicsTransforms()
             for (const auto& binding : wheelVisualBindings[wheel])
                 writeTransform(binding.transformID, pose, binding.pivotLocal);
         }
+    }
+    } // Release the PhysX scene and simulation locks before hierarchy work.
+    // Publish the same physics sample to attached actors and target anchors
+    // before scripts/animation read them. Resolving only after animation mixed
+    // the new chassis pose with last frame's driver pose and overshot IK targets.
+    {
+        VANS_PROFILE_SCOPE("Transform::ResolveAfterPhysics", Vans::ProfileCategory::Physics);
+        m_TransformGraph.Resolve();
     }
 }
 
@@ -554,12 +563,17 @@ void VansGraphics::VansScene::SyncAnimatedHurtBodies()
     PxScene* scene = VansEngine::VansPhysicsNativeAccess::Scene(physics);
     if (!scene) return;
     PxSceneWriteLock sceneLock(*scene);
-    // 动画最终姿态与 Transform Graph 已完成，同步骨骼受击体和次级运动代理的查询姿态。
+    // CCT 根和动画最终姿态均已完成；同根受击体也要同步，不能只处理 Socket 后代。
+    // 区域触发体已启用 kinematic-target queries，后续查询消费当前提交的姿态。
     for (auto* node : m_PhysicsNodes)
-        if (node && node->IsEnabled() &&
-            (!node->GetProperties().hitRegion.empty() || node->GetProperties().secondaryMotionProxy) &&
-            m_TransformGraph.HasParent(node->GetTransformID()))
+    {
+        if (!node || !node->IsEnabled()) continue;
+        const auto& properties = node->GetProperties();
+        if ((!properties.hitRegion.empty() || properties.secondaryMotionProxy) &&
+            (m_TransformGraph.HasParent(node->GetTransformID()) ||
+                properties.bodyType == VansEngine::PhysicsBodyType::Kinematic || properties.isTrigger))
             node->SyncActorFromTransformLocked();
+    }
 }
 
 void VansGraphics::VansScene::UpdateCharControllerTransforms()

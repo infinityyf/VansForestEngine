@@ -10,6 +10,7 @@
 
 namespace VansGraphics
 {
+class VansScene;
 class VansVKDevice;
 struct VansRenderViewSnapshot;
 struct VansRenderSceneFrameSnapshot;

@@ -1,4 +1,5 @@
 #include "VansSceneRenderSettingsConfigReader.h"
+#include "../PostProcessCore/Serialization/VansPostProcessProfileJsonCodec.h"
 
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../RenderCore/GICore/VansGIProbeTraceSettings.h"
@@ -861,72 +862,15 @@ bool DecodeRain(
 	}
 	return true;
 }
-std::optional<VansScenePostProcessSettingsConfig> DecodePostProcess(
-	const VansSerializedValue& sceneSettings)
+bool DecodePostProcess(const VansSerializedValue& settings,
+    std::optional<VansGraphics::VansPostProcessProfile>& profile,std::string& error)
 {
-	const VansSerializedValue* postProcess = ReadObjectField(sceneSettings, "postProcess");
-	if (!postProcess)
-	{
-		return std::nullopt;
-	}
-
-	VansScenePostProcessSettingsConfig config;
-	if (const VansSerializedValue* exposure = ReadObjectField(*postProcess, "exposure"))
-	{
-		config.enableAutoExposure = ReadOptionalBoolField(*exposure, "enableAutoExposure");
-		config.exposureCompensation = ReadOptionalFloatField(*exposure, "exposureCompensation");
-		config.minEV100 = ReadOptionalFloatField(*exposure, "minEV100");
-		config.maxEV100 = ReadOptionalFloatField(*exposure, "maxEV100");
-		config.adaptationSpeedUp = ReadOptionalFloatField(*exposure, "adaptationSpeedUp");
-		config.adaptationSpeedDown = ReadOptionalFloatField(*exposure, "adaptationSpeedDown");
-	}
-	if (const VansSerializedValue* bloom = ReadObjectField(*postProcess, "bloom"))
-	{
-		config.enableBloom = ReadOptionalBoolField(*bloom, "enable");
-		config.bloomThreshold = ReadOptionalFloatField(*bloom, "threshold");
-		config.bloomKnee = ReadOptionalFloatField(*bloom, "knee");
-		config.bloomIntensity = ReadOptionalFloatField(*bloom, "intensity");
-		config.bloomScatter = ReadOptionalFloatField(*bloom, "scatter");
-		config.bloomClamp = ReadOptionalFloatField(*bloom, "clamp");
-		config.bloomTintR = ReadOptionalFloatField(*bloom, "tintR");
-		config.bloomTintG = ReadOptionalFloatField(*bloom, "tintG");
-		config.bloomTintB = ReadOptionalFloatField(*bloom, "tintB");
-		config.bloomShapeMode = ReadOptionalIntField(*bloom, "shapeMode");
-		config.bloomShapeIntensity = ReadOptionalFloatField(*bloom, "shapeIntensity");
-		config.bloomShapeBlend = ReadOptionalFloatField(*bloom, "shapeBlend");
-		config.bloomShapeAngleDeg = ReadOptionalFloatField(*bloom, "shapeAngleDeg");
-		config.bloomAnamorphicStretch = ReadOptionalFloatField(*bloom, "anamorphicStretch");
-		config.bloomStreakCount = ReadOptionalIntField(*bloom, "streakCount");
-		config.bloomStreakLength = ReadOptionalFloatField(*bloom, "streakLength");
-		config.bloomStreakAttenuation = ReadOptionalFloatField(*bloom, "streakAttenuation");
-	}
-	if (const VansSerializedValue* dof = ReadObjectField(*postProcess, "dof"))
-	{
-		config.enableDOF = ReadOptionalBoolField(*dof, "enable");
-		config.focusDistance = ReadOptionalFloatField(*dof, "focusDistance");
-		config.focalLengthMm = ReadOptionalFloatField(*dof, "focalLengthMm");
-		config.fStop = ReadOptionalFloatField(*dof, "fStop");
-		if (!config.fStop.has_value())
-			config.fStop = ReadOptionalFloatField(*dof, "aperture");
-		config.sensorHeightMm = ReadOptionalFloatField(*dof, "sensorHeightMm");
-		config.maxCoC = ReadOptionalFloatField(*dof, "maxCoC");
-		config.dofBlurTransmissionBackground = ReadOptionalBoolField(*dof, "blurTransmissionBackground");
-	}
-	if (const VansSerializedValue* toneMapping = ReadObjectField(*postProcess, "toneMapping"))
-	{
-		config.toneMapperType = ReadOptionalIntField(*toneMapping, "type");
-		config.whitePoint = ReadOptionalFloatField(*toneMapping, "whitePoint");
-	}
-	if (const VansSerializedValue* colorGrading = ReadObjectField(*postProcess, "colorGrading"))
-	{
-		config.enableColorGrading = ReadOptionalBoolField(*colorGrading, "enable");
-		config.contrast = ReadOptionalFloatField(*colorGrading, "contrast");
-		config.saturation = ReadOptionalFloatField(*colorGrading, "saturation");
-		config.hueShift = ReadOptionalFloatField(*colorGrading, "hueShift");
-		config.temperature = ReadOptionalFloatField(*colorGrading, "temperature");
-		config.tint = ReadOptionalFloatField(*colorGrading, "tint");
-	}
-	return config;
+    const auto* node=FindObjectField(settings,"postProcess");
+    if(!node)return true;
+    VansGraphics::VansPostProcessProfile decoded;
+    if(!VansGraphics::VansPostProcessProfileJsonCodec::Decode(*node,"SceneSettings",decoded,error))return false;
+    profile=std::move(decoded);
+    return true;
 }
 
 std::optional<VansSceneGISettingsConfig> DecodeGISettings(const VansSerializedValue& sceneSettings, std::string& error)
@@ -1144,7 +1088,7 @@ bool VansSceneRenderSettingsConfigReader::Read(
 	{
 		return false;
 	}
-	config.postProcess = DecodePostProcess(sceneSettings);
+	if(!DecodePostProcess(sceneSettings,config.postProcess,error))return false;
 	config.globalIllumination = DecodeGISettings(sceneSettings, error);
 	if (!error.empty()) return false;
 	config.mainCameraHiZCulling = DecodeMainCameraHiZCulling(sceneSettings);

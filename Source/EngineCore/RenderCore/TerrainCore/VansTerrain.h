@@ -109,7 +109,7 @@ namespace VansGraphics
             std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets);
         void DrawShadow(VansVKCommandBuffer& cmd, GlobalStateData& globalState,
             std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets);
-        void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,const glm::mat4& viewProjection,const glm::mat4& tileViewProjection,
+        void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,VansGraphicsShader& shader,const glm::mat4& viewProjection,const glm::mat4& tileViewProjection,
             std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets);
         bool RecordWorldGrid(VansVKCommandBuffer& cmd, GlobalStateData state, VansGraphicsShader& shader,
             const glm::mat4& viewProjection, const glm::mat4& cullViewProjection,

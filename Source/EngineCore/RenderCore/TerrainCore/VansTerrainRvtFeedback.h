@@ -1,15 +1,16 @@
 #pragma once
 
+#include "../VansRenderRuntimeConfig.h"
 #include "../VulkanCore/VansVKBuffer.h"
 #include "../VulkanCore/VansVKImage.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
 namespace VansGraphics
 {
     class VansVKCommandBuffer;
-    class VansVKDevice;
     class VansComputeShader;
     struct TerrainRvtDiagnostics;
 
@@ -34,16 +35,18 @@ namespace VansGraphics
     class VansTerrainRvtFeedback final
     {
     public:
-        explicit VansTerrainRvtFeedback(VansVKDevice& device);
+        VansTerrainRvtFeedback(VkDevice device, uint32_t frameSlots);
         ~VansTerrainRvtFeedback();
         VansTerrainRvtFeedback(const VansTerrainRvtFeedback&) = delete;
         VansTerrainRvtFeedback& operator=(const VansTerrainRvtFeedback&) = delete;
 
+        bool GrowFrameSlotsAtIdle(uint32_t frameSlots);
+        void ShrinkFrameSlotsAtIdle(uint32_t frameSlots, uint64_t sceneEpoch);
         void ConsumeRetired(uint32_t slot, uint64_t sceneEpoch);
-        bool Prepare(VansVKCommandBuffer& command, uint32_t slot, VansVKImage& receiver,
+        bool Prepare(VansVKCommandBuffer& command, uint32_t slot, uint64_t frameSerial, VansVKImage& receiver,
             VansVKImage& position, VkDeviceSize coverageBytes);
-        void Record(VansVKCommandBuffer& command, uint32_t slot, VansVKImage& receiver,
-            VansVKImage& position, float worldSize, float inverseFocal, float baseMipBias,
+        void Record(VansVKCommandBuffer& command, uint32_t slot, uint64_t frameSerial,
+            float worldSize, float projectionY, float baseMipBias,
             uint32_t baseAxis, uint32_t pcgAxis, const std::vector<uint32_t>& pcgCoverage,
             uint64_t coverageGeneration, uint64_t sceneEpoch);
         void FinishFrame(uint32_t slot, bool accepted);
@@ -77,11 +80,16 @@ namespace VansGraphics
             bool previewReady = false;
         };
 
-        VansVKDevice& m_Device;
+        bool AllocateFrameSets(uint32_t frameSlots);
+        void DestroyFrameResources(Frame& frame);
+
+        VkDevice m_Device;
         VkDescriptorSetLayout m_Layout = VK_NULL_HANDLE;
-        VansComputeShader* m_Shader = nullptr;
+        VansComputeShader* const m_Shader;
         std::vector<VkDescriptorSet> m_Sets;
-        std::vector<Frame> m_Frames;
+        // The texture catalog borrows preview objects, so their addresses stay stable.
+        std::array<Frame, VansCommandRecordingConfig::MaximumFramesInFlight> m_Frames;
+        uint32_t m_FrameSlots;
         std::vector<VansTerrainRvtRequest> m_Base;
         std::vector<VansTerrainRvtRequest> m_Pcg;
         uint64_t m_LatestSerial = 0;

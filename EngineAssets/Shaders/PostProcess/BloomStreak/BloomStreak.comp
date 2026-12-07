@@ -1,0 +1,38 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 1, binding = 0) uniform sampler2D srcStreak;
+layout(set = 1, binding = 1, rgba16f) uniform image2D dstStreak;
+layout(push_constant) uniform StreakStep
+{
+    vec2 offsetUV;
+    float sideWeight;
+    float outerWeight;
+} uStep;
+
+vec3 SampleSource(vec2 uv)
+{
+    vec2 size = vec2(textureSize(srcStreak, 0));
+    // 边界按黑色延拓；不重新归一化丢失的权重，也不复制边缘灯点。
+    vec2 coverage = clamp(uv * size + 0.5, 0.0, 1.0)
+                  * clamp((1.0 - uv) * size + 0.5, 0.0, 1.0);
+    if (coverage.x * coverage.y == 0.0)
+        return vec3(0.0);
+    vec3 value = texture(srcStreak, uv).rgb;
+    if (any(isnan(value)) || any(isinf(value)))
+        return vec3(0.0);
+    return max(value, vec3(0.0)) * coverage.x * coverage.y;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dstStreak);
+    if (any(greaterThanEqual(pixel, size)))
+        return;
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    vec3 sum = SampleSource(uv) * 6.0;
+    sum += (SampleSource(uv - uStep.offsetUV) + SampleSource(uv + uStep.offsetUV)) * uStep.sideWeight;
+    sum += (SampleSource(uv - 2.0 * uStep.offsetUV) + SampleSource(uv + 2.0 * uStep.offsetUV)) * uStep.outerWeight;
+    imageStore(dstStreak, pixel, vec4(sum / (6.0 + 2.0 * (uStep.sideWeight + uStep.outerWeight)), 1.0));
+}

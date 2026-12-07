@@ -1,10 +1,11 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "../../Common/Common.glsl"
+#include "../GTAODenoiseWorkLayout.h"
 
 // 边缘重建参考 Intel XeGTAO（MIT，见 ../LICENSE.XeGTAO.txt）。
 // 半网格三次 3x3 后融合原尺寸双边上采样；保留 Raw，不增加纹理或 dispatch。
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = GTAO_DENOISE_GROUP_SIZE_X, local_size_y = GTAO_DENOISE_GROUP_SIZE_Y) in;
 layout(set = 1, binding = 0) uniform sampler2D rawInput;
 layout(set = 1, binding = 1) uniform sampler2D edgeInput;
 layout(set = 1, binding = 2) uniform sampler2D normalInput;
@@ -12,18 +13,26 @@ layout(set = 1, binding = 3) uniform sampler2D materialInput;
 layout(set = 1, binding = 4) uniform sampler2D positionInput;
 layout(set = 1, binding = 5, rg16f) uniform writeonly image2D result;
 
-// 8x8 半网格输出，左/上三层滤波 halo，右/下再加一层供上采样。
-const int tileSize = 15;
-shared vec2 rawTile[225];
-shared vec2 firstTile[169];
-shared vec2 secondTile[121];
-shared vec2 finalTile[81];
-shared vec4 edgeTile[225];
-shared vec3 normalTile[225];
-shared float depthTile[225];
-shared uint surfaceTile[225];
+// The three filter halos and upsample neighbour are shared across a 16x8 output block.
+const int tileWidth = GTAO_DENOISE_GROUP_SIZE_X + 7;
+const int tileHeight = GTAO_DENOISE_GROUP_SIZE_Y + 7;
+const int firstWidth = GTAO_DENOISE_GROUP_SIZE_X + 5;
+const int firstHeight = GTAO_DENOISE_GROUP_SIZE_Y + 5;
+const int secondWidth = GTAO_DENOISE_GROUP_SIZE_X + 3;
+const int secondHeight = GTAO_DENOISE_GROUP_SIZE_Y + 3;
+const int finalWidth = GTAO_DENOISE_GROUP_SIZE_X + 1;
+const int finalHeight = GTAO_DENOISE_GROUP_SIZE_Y + 1;
+const int laneCount = GTAO_DENOISE_GROUP_SIZE_X * GTAO_DENOISE_GROUP_SIZE_Y;
+shared vec2 rawTile[tileWidth * tileHeight];
+shared vec2 firstTile[firstWidth * firstHeight];
+shared vec2 secondTile[secondWidth * secondHeight];
+shared vec2 finalTile[finalWidth * finalHeight];
+shared vec4 edgeTile[tileWidth * tileHeight];
+shared vec3 normalTile[tileWidth * tileHeight];
+shared float depthTile[tileWidth * tileHeight];
+shared uint surfaceTile[tileWidth * tileHeight];
 
-int Index(ivec2 p) { return p.y * tileSize + p.x; }
+int Index(ivec2 p) { return p.y * tileWidth + p.x; }
 vec4 UnpackEdges(uint value)
 {
     return vec4((value >> 6) & 3u, (value >> 4) & 3u, (value >> 2) & 3u, value & 3u) / 3.0;
@@ -39,17 +48,17 @@ float Compatible(int a, int b)
 vec4 SurfaceConnections(ivec2 p)
 {
     int c = Index(p);
-    return vec4(Compatible(c, Index(clamp(p + ivec2(-1, 0), ivec2(0), ivec2(14)))),
-                Compatible(c, Index(clamp(p + ivec2(1, 0), ivec2(0), ivec2(14)))),
-                Compatible(c, Index(clamp(p + ivec2(0, -1), ivec2(0), ivec2(14)))),
-                Compatible(c, Index(clamp(p + ivec2(0, 1), ivec2(0), ivec2(14)))));
+    return vec4(Compatible(c, Index(clamp(p + ivec2(-1, 0), ivec2(0), ivec2(tileWidth - 1, tileHeight - 1)))),
+                Compatible(c, Index(clamp(p + ivec2(1, 0), ivec2(0), ivec2(tileWidth - 1, tileHeight - 1)))),
+                Compatible(c, Index(clamp(p + ivec2(0, -1), ivec2(0), ivec2(tileWidth - 1, tileHeight - 1)))),
+                Compatible(c, Index(clamp(p + ivec2(0, 1), ivec2(0), ivec2(tileWidth - 1, tileHeight - 1)))));
 }
 
 vec2 Value(ivec2 p, int passIndex)
 {
     if (passIndex == 0) return rawTile[Index(p)];
-    if (passIndex == 1) return firstTile[(p.y - 1) * 13 + p.x - 1];
-    return secondTile[(p.y - 2) * 11 + p.x - 2];
+    if (passIndex == 1) return firstTile[(p.y - 1) * firstWidth + p.x - 1];
+    return secondTile[(p.y - 2) * secondWidth + p.x - 2];
 }
 
 vec2 Filter(ivec2 p, int passIndex)
@@ -97,7 +106,7 @@ vec2 Upsample(ivec2 pixel, ivec2 low, vec2 fraction, ivec2 base, ivec2 origin, i
         weight *= smoothstep(0.0, 0.25, dot(normal, normalTile[guide]));
         weight *= exp(-abs(depthTile[guide] - position.w) / depthSigma);
         ivec2 local = samplePixel - base;
-        sum += finalTile[local.y * 9 + local.x] * weight;
+        sum += finalTile[local.y * finalWidth + local.x] * weight;
         weightSum += weight;
     }
     return weightSum > 1e-6 ? sum / weightSum : vec2(1.0);
@@ -108,12 +117,13 @@ void main()
     ivec2 size = textureSize(rawInput, 0);
     ivec2 fullSize = imageSize(result);
     ivec2 stride = (fullSize + size - 1) / size;
-    ivec2 base = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(GTAO_DENOISE_GROUP_SIZE_X, GTAO_DENOISE_GROUP_SIZE_Y);
+    if (any(greaterThanEqual(base, size))) return; // Uniform before every barrier.
     ivec2 origin = base - 3;
     int thread = int(gl_LocalInvocationIndex);
-    for (int i = thread; i < 225; i += 64)
+    for (int i = thread; i < tileWidth * tileHeight; i += laneCount)
     {
-        ivec2 p = clamp(origin + ivec2(i % 15, i / 15), ivec2(0), size - 1);
+        ivec2 p = clamp(origin + ivec2(i % tileWidth, i / tileWidth), ivec2(0), size - 1);
         ivec2 fullPixel = min(p * stride, fullSize - 1);
         vec3 n = texelFetch(normalInput, fullPixel, 0).xyz;
         float n2 = dot(n, n);
@@ -126,30 +136,30 @@ void main()
         rawTile[i] = valid ? texelFetch(rawInput, p, 0).rg : vec2(1.0);
     }
     barrier();
-    for (int i = thread; i < 225; i += 64)
+    for (int i = thread; i < tileWidth * tileHeight; i += laneCount)
     {
-        ivec2 local = ivec2(i % 15, i / 15);
+        ivec2 local = ivec2(i % tileWidth, i / tileWidth);
         ivec2 p = clamp(origin + local, ivec2(0), size - 1);
         edgeTile[i] = UnpackEdges(uint(round(texelFetch(edgeInput, p, 0).r))) * SurfaceConnections(local);
     }
     barrier();
-    for (int i = thread; i < 169; i += 64)
+    for (int i = thread; i < firstWidth * firstHeight; i += laneCount)
     {
-        ivec2 p = ivec2(i % 13, i / 13) + 1;
+        ivec2 p = ivec2(i % firstWidth, i / firstWidth) + 1;
         p = clamp(origin + p, ivec2(0), size - 1) - origin;
         firstTile[i] = surfaceTile[Index(p)] == 0u ? vec2(1.0) : Filter(p, 0);
     }
     barrier();
-    for (int i = thread; i < 121; i += 64)
+    for (int i = thread; i < secondWidth * secondHeight; i += laneCount)
     {
-        ivec2 p = ivec2(i % 11, i / 11) + 2;
+        ivec2 p = ivec2(i % secondWidth, i / secondWidth) + 2;
         p = clamp(origin + p, ivec2(0), size - 1) - origin;
         secondTile[i] = surfaceTile[Index(p)] == 0u ? vec2(1.0) : Filter(p, 1);
     }
     barrier();
-    for (int i = thread; i < 81; i += 64)
+    for (int i = thread; i < finalWidth * finalHeight; i += laneCount)
     {
-        ivec2 p = ivec2(i % 9, i / 9) + 3;
+        ivec2 p = ivec2(i % finalWidth, i / finalWidth) + 3;
         p = clamp(origin + p, ivec2(0), size - 1) - origin;
         finalTile[i] = surfaceTile[Index(p)] == 0u ? vec2(1.0) : Filter(p, 2);
     }
@@ -162,7 +172,7 @@ void main()
     vec3 guideNormal = normalTile[guide];
     bool valid = surfaceTile[guide] != 0u && !isinf(depthTile[guide]) &&
         dot(guideNormal, guideNormal) >= 0.25;
-    vec2 center = valid ? finalTile[local.y * 9 + local.x] : vec2(1.0);
+    vec2 center = valid ? finalTile[local.y * finalWidth + local.x] : vec2(1.0);
     ivec2 firstFullPixel = pixel * stride;
     if (all(lessThan(firstFullPixel, fullSize)))
         imageStore(result, firstFullPixel, vec4(clamp(center, 0.0, 1.0), 1.0, 1.0));

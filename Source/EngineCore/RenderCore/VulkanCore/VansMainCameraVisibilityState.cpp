@@ -1,7 +1,11 @@
-﻿#include "VansMainCameraVisibilityState.h"
+#include "VansMainCameraVisibilityState.h"
 
 #include "../VansRenderFrame.h"
+#include "../VansDrawSubmission.h"
+#include "../VansShaderManager.h"
+#include "VansDescriptorSetLayouts.h"
 #include "VansVKDevice.h"
+#include "VansVKDescriptorManager.h"
 #include "VansFrameSubmitOrchestrator.h"
 #include "../../RuntimeCore/VansFramePhase.h"
 #include "../../Util/VansLog.h"
@@ -317,8 +321,12 @@ void VansGraphics::VansMainCameraVisibilityState::AppendCandidate(
 	if (proxy.index >= m_CurrentCullBySlot.size())
 		m_CurrentCullBySlot.resize(std::size_t(proxy.index) + 1);
 	auto& current = m_CurrentCullBySlot[proxy.index];
-	const bool staticVisible = current.generation == proxy.generation && current.frustumVisible;
+	const bool staticVisible = current.generation == proxy.generation &&
+		current.visibilityGeneration==m_CurrentCullGeneration && current.frustumVisible;
+	if(current.generation!=proxy.generation || current.visibilityGeneration!=m_CurrentCullGeneration)
+		current=CurrentCullRecord{};
 	current.generation = proxy.generation;
+	current.visibilityGeneration=m_CurrentCullGeneration;
 	const bool retained = input.detailIndex == VansRenderMainCameraCullInput::Retained;
 	if (retained && !staticVisible)
 	{
@@ -404,6 +412,50 @@ void VansGraphics::VansMainCameraVisibilityState::AppendCandidate(
 	slot.dispatchedNodeIds.push_back(nodeId);
 }
 
+void VansGraphics::VansMainCameraVisibilityState::RefreshPublishedSources(const VansRenderSceneFrameSnapshot& snapshot)
+{
+    const auto& inputs=snapshot.mainCameraCull.Inputs();
+    if(m_SourceSceneEpoch!=snapshot.sceneEpoch || m_PreviousCullInputs.size()!=inputs.size())
+    {
+        m_RetainedSourceLocations.Clear(); m_DetailedSourceIndices.clear(); m_PreviousCullInputs.clear();
+        m_SourceSceneEpoch=snapshot.sceneEpoch;
+    }
+    inputs.ForEachChangedPage(m_PreviousCullInputs,[&](std::size_t first,const auto* values,std::size_t count) {
+        for(std::size_t offset=0;offset<count;++offset)
+        {
+            const auto index=first+offset;
+            if(index>=m_PreviousCullInputs.size())continue;
+            const auto& old=m_PreviousCullInputs[index];
+            if(old.detailIndex==VansRenderMainCameraCullInput::Retained)
+            {
+                if(auto* found=m_RetainedSourceLocations.Find(old.proxy))
+                {
+                    auto& locations=found->inputs;
+                    locations.erase(std::remove(locations.begin(),locations.end(),index),locations.end());
+                    if(locations.empty())m_RetainedSourceLocations.Erase(old.proxy);
+                }
+            }
+            else
+            {
+                const auto found=std::lower_bound(m_DetailedSourceIndices.begin(),m_DetailedSourceIndices.end(),index);
+                if(found!=m_DetailedSourceIndices.end() && *found==index)m_DetailedSourceIndices.erase(found);
+            }
+        }
+        for(std::size_t offset=0;offset<count;++offset)
+        {
+            const auto index=first+offset;
+            const auto& input=values[offset];
+            if(input.detailIndex==VansRenderMainCameraCullInput::Retained)
+            {
+                auto& locations=m_RetainedSourceLocations.TryEmplace(input.proxy).first->inputs;
+                locations.insert(std::lower_bound(locations.begin(),locations.end(),index),index);
+            }
+            else m_DetailedSourceIndices.insert(std::lower_bound(m_DetailedSourceIndices.begin(),m_DetailedSourceIndices.end(),index),index);
+        }
+    });
+    m_PreviousCullInputs=inputs;
+}
+
 void VansGraphics::VansMainCameraVisibilityState::PrepareFrame(
 	const VansRenderViewSnapshot& view,
 	const VansRenderSceneFrameSnapshot& sceneSnapshot,
@@ -414,6 +466,9 @@ void VansGraphics::VansMainCameraVisibilityState::PrepareFrame(
 	VANS_ASSERT_FRAME_PHASE(VansFramePhase::RenderThreadConsume);
 	m_ActiveFrameSlotIndex = frameSlotIndex % kFrameSlotCount;
 	m_CurrentFrameSerial = frameSerial;
+	m_PreparedGpuDrawStatistics = 0;
+	m_PreparedGpuDrawSerial = 0;
+	++m_CurrentCullGeneration;
 	FrameSlot& slot = ActiveSlot();
     // The existing slot fence has retired before PrepareFrame. Other slots keep
     // their own read leases; a carry-over cache must not be overwritten in place.
@@ -447,6 +502,7 @@ void VansGraphics::VansMainCameraVisibilityState::PrepareFrame(
 		return;
 	}
 
+    RefreshPublishedSources(sceneSnapshot);
 	bool publishCulledNodes = false;
 	if (m_Stats.enabled)
 	{
@@ -484,7 +540,6 @@ void VansGraphics::VansMainCameraVisibilityState::PrepareFrame(
 		VANS_PROFILE_SCOPE("Visibility::MainCamera.ResetCandidates", Vans::ProfileCategory::RenderPrepare);
 		slot.gpuObjects.clear();
 		slot.dispatchedNodeIds.clear();
-		m_CurrentCullBySlot.clear();
 	}
 	const uint32_t refreshEvery = std::max(m_Settings.refreshCulledEveryNFrames, 1u);
 	slot.periodicRefresh = m_Stats.enabled && refreshEvery > 1u && (m_FrameIndex % refreshEvery) == 0;
@@ -493,16 +548,23 @@ void VansGraphics::VansMainCameraVisibilityState::PrepareFrame(
 	const glm::mat4 viewProjection = view.projection * view.view;
 	const VansRenderClipFrustum frustum(viewProjection);
 	renderWorld.QueryStaticBounds(frustum, VansRenderSpatialCamera, m_StaticVisibilityQuery);
+    m_ActiveSourceIndices=m_DetailedSourceIndices;
 	for (const auto proxy : m_StaticVisibilityQuery)
 	{
 		if (proxy.index >= m_CurrentCullBySlot.size())
 			m_CurrentCullBySlot.resize(std::size_t(proxy.index) + 1);
-		m_CurrentCullBySlot[proxy.index].generation = proxy.generation;
+		auto& current=m_CurrentCullBySlot[proxy.index];
+		if(current.generation!=proxy.generation || current.visibilityGeneration!=m_CurrentCullGeneration)
+			current=CurrentCullRecord{};
+		current.generation=proxy.generation;current.visibilityGeneration=m_CurrentCullGeneration;
+        if(const auto* sources=m_RetainedSourceLocations.Find(proxy))
+            m_ActiveSourceIndices.insert(m_ActiveSourceIndices.end(),sources->inputs.begin(),sources->inputs.end());
 	}
+    std::sort(m_ActiveSourceIndices.begin(),m_ActiveSourceIndices.end());
 	{
 		VANS_PROFILE_SCOPE("Visibility::MainCamera.CandidateLoop", Vans::ProfileCategory::RenderPrepare);
-		for (const VansRenderMainCameraCullInput& input : sceneSnapshot.mainCameraCull.Inputs())
-			AppendCandidate(slot, input, frustum, sceneSnapshot, renderWorld);
+        for(const auto index:m_ActiveSourceIndices)
+            AppendCandidate(slot,sceneSnapshot.mainCameraCull.Inputs()[index],frustum,sceneSnapshot,renderWorld);
 	}
 
 	if (slot.captureDebugCandidates)
@@ -567,28 +629,83 @@ VansGraphics::VansMainCameraVisibilityState::FindCurrentCull(VansRenderProxyHand
 	if (proxy.index >= m_CurrentCullBySlot.size())
 		return nullptr;
 	const auto& record = m_CurrentCullBySlot[proxy.index];
-	return record.generation == proxy.generation ? &record : nullptr;
+	return record.generation == proxy.generation && record.visibilityGeneration==m_CurrentCullGeneration ? &record : nullptr;
 }
 
 bool VansGraphics::VansMainCameraVisibilityState::ShouldDraw(VansRenderProxyHandle proxy)
 {
-	if (!proxy.IsValid())
-		return true;
-	const auto* current = FindCurrentCull(proxy);
-	if (!current)
-		return true;
-	if (!current->frustumVisible)
-		return false;
-	if (!current->hasHiZCandidate)
-		return true;
-	const bool visible = current->hiZ.visible;
+	const auto decision = EvaluateDraw(proxy);
+	if (decision.statistics != 0)
+		m_DrawCallStatsPacked.fetch_add(decision.statistics, std::memory_order_relaxed);
+	return decision.visible;
+}
 
-	const uint64_t preCullIncrement = 1u;
-	const uint64_t culledIncrement = visible ? 0u : (uint64_t{ 1 } << 32u);
-	m_DrawCallStatsPacked.fetch_add(
-		preCullIncrement | culledIncrement,
-		std::memory_order_relaxed);
-	return visible;
+void VansGraphics::VansMainCameraVisibilityState::InitializeHiZCullPass()
+{
+	if (m_HiZCullShader)
+		return;
+	m_HiZCullShader = VansShaderManager::Get().FindComputeShader("MainCameraHiZCull");
+	if (!m_HiZCullShader)
+		return;
+	VansDescriptorSetLayoutFactory::CreateAndAllocate_MainCameraHiZCull(m_HiZCullLayout, m_HiZCullSets, kFrameSlotCount);
+	if (m_HiZCullSets.size() != kFrameSlotCount)
+		ReleaseHiZCullPassAtIdle();
+}
+
+void VansGraphics::VansMainCameraVisibilityState::ReleaseHiZCullPassAtIdle()
+{
+	auto* descriptors = VansVKDescriptorManager::GetInstance();
+	descriptors->DestroyDescriptorSet(m_HiZCullSets);
+	descriptors->ReleaseDescriptorSetLayout(m_HiZCullLayout);
+	m_HiZCullShader = nullptr;
+}
+
+void VansGraphics::VansMainCameraVisibilityState::RecordHiZCull(VansVKDevice& device, VansVKCommandBuffer& commands,
+	VansVKImage* hzb, uint32_t mipCount, VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet,
+	uint32_t frameIndex, const glm::mat4& depthSourceView)
+{
+	// Freeze the retired result before Upload can resize it and before the new GPU clear.
+	RecordGpuDrawSnapshot(device, commands);
+	if (!m_HiZCullShader || !hzb || !HasActiveCandidates() || !UploadActiveCandidates(device))
+		return;
+
+	const auto set = m_HiZCullSets[m_ActiveFrameSlotIndex];
+	const auto& slot = ActiveSlot();
+	auto* descriptors = VansVKDescriptorManager::GetInstance();
+	descriptors->BeginDescriptorUpdate();
+	descriptors->WriteBufferDescriptor(set, MAIN_CAMERA_HIZ_CULL_BINDING_OBJECTS,
+		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		{{ slot.cullObjectBuffer.GetNativeBuffer(), 0, slot.cullObjectBuffer.GetBufferSize() }});
+	descriptors->WriteBufferDescriptor(set, MAIN_CAMERA_HIZ_CULL_BINDING_VISIBILITY,
+		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		{{ slot.visibilityBuffer.GetNativeBuffer(), 0, slot.visibilityBuffer.GetBufferSize() }});
+	descriptors->WriteImageDescriptor(set, MAIN_CAMERA_HIZ_CULL_BINDING_HIZ,
+		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		{{ hzb->GetSampler(), hzb->GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
+	descriptors->CommitDescriptorUpdates();
+	InitializeActiveVisibilityGpu(commands);
+
+	VkMemoryBarrier hostToCompute{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	hostToCompute.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+	hostToCompute.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	commands.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { hostToCompute });
+
+	VansMainCameraHiZCullPushConstants pc{};
+	pc.objectCount = GetActiveCandidateCount();
+	pc.hizMipCount = mipCount;
+	pc.hizEnabled = 1;
+	pc.frameIndex = frameIndex;
+	pc.depthBiasMeters = m_Settings.depthBiasMeters;
+	pc.maxScreenCoverageForCull = m_Settings.maxScreenCoverageForCull;
+	const uint32_t groups = (pc.objectCount + 63u) / 64u;
+	commands.EnsureComputeShader(*m_HiZCullShader, { globalLayout, m_HiZCullLayout });
+	commands.DispatchCompute(*m_HiZCullShader, groups, 1, 1, { globalSet, set }, &pc, sizeof(pc));
+
+	VkMemoryBarrier computeToHost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	computeToHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	computeToHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	commands.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, { computeToHost });
+	MarkDispatched(depthSourceView);
 }
 
 void VansGraphics::VansMainCameraVisibilityState::MarkDispatched(const glm::mat4& depthSourceView)
@@ -686,9 +803,15 @@ void VansGraphics::VansMainCameraVisibilityState::Reset()
 	m_DrawCallStatsPacked.store(0, std::memory_order_relaxed);
 	m_LastConsumedFrameSerial = 0;
 	m_CurrentFrameSerial = 0;
+	m_GpuDrawDecisions.clear();
+	m_PreparedGpuDrawStatistics = 0;
+	m_PreparedGpuDrawSerial = 0;
 	m_FrameIndex = 0;
 	m_ActiveFrameSlotIndex = 0;
 	PublishDebugSnapshot(true);
+    m_RetainedSourceLocations.Clear(); m_PreviousCullInputs.clear();
+    m_DetailedSourceIndices.clear(); m_ActiveSourceIndices.clear(); m_SourceSceneEpoch=0;m_CurrentCullGeneration=0;
+
 }
 
 void VansGraphics::VansMainCameraVisibilityState::ReleaseGpuResources(VkDevice device)
@@ -801,12 +924,46 @@ void VansGraphics::VansMainCameraVisibilityState::InitializeActiveVisibilityGpu(
     command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{before});
 }
 
-glm::uvec2 VansGraphics::VansMainCameraVisibilityState::GetGpuDrawDecision(VansRenderProxyHandle proxy) const
+VansGraphics::VansMainCameraVisibilityState::DrawDecision
+VansGraphics::VansMainCameraVisibilityState::EvaluateDraw(VansRenderProxyHandle proxy) const
 {
-    if(!proxy.IsValid())return {UINT32_MAX,1u};
-    const auto* current = FindCurrentCull(proxy);
-    if (!current) return {UINT32_MAX, 1u};
-    return {current->hiZ.resultIndex, current->frustumVisible ? 1u : 0u};
+	if (!proxy.IsValid()) return {};
+	const auto* current = FindCurrentCull(proxy);
+	if (!current)
+	{
+		const bool visible = m_RetainedSourceLocations.Find(proxy) == nullptr;
+		return { {UINT32_MAX, visible ? 1u : 0u}, visible, 0u };
+	}
+	const bool counted = current->frustumVisible && current->hasHiZCandidate;
+	const bool visible = current->frustumVisible && (!current->hasHiZCandidate || current->hiZ.visible);
+	const uint64_t statistics = counted ? 1u + (current->hiZ.visible ? 0u : (uint64_t{1} << 32u)) : 0u;
+	return { {current->hiZ.resultIndex, current->frustumVisible ? 1u : 0u}, visible, statistics };
+}
+
+const std::vector<glm::uvec2>& VansGraphics::VansMainCameraVisibilityState::PrepareGpuDrawDecisions(
+	const VansDrawSubmissionList& submission)
+{
+	m_GpuDrawDecisions.clear();
+	m_GpuDrawDecisions.reserve(submission.packets.size());
+	m_PreparedGpuDrawStatistics = 0;
+	m_PreparedGpuDrawSerial = m_CurrentFrameSerial;
+	for (const auto& packet : submission.packets)
+	{
+		const auto decision = EvaluateDraw(packet.mainCameraProxy);
+		m_GpuDrawDecisions.push_back(decision.gpu);
+		m_PreparedGpuDrawStatistics += decision.statistics;
+	}
+	return m_GpuDrawDecisions;
+}
+
+void VansGraphics::VansMainCameraVisibilityState::ResolveGpuDrawPreparation(bool prepared)
+{
+	// 只提交成功准备所对应的统计；失败回退仍由普通 ShouldDraw 计数，禁止重复累计。
+	if (prepared && m_PreparedGpuDrawSerial != 0 && m_PreparedGpuDrawSerial == m_CurrentFrameSerial &&
+		m_PreparedGpuDrawStatistics != 0)
+		m_DrawCallStatsPacked.fetch_add(m_PreparedGpuDrawStatistics, std::memory_order_relaxed);
+	m_PreparedGpuDrawStatistics = 0;
+	m_PreparedGpuDrawSerial = 0;
 }
 
 VkBuffer VansGraphics::VansMainCameraVisibilityState::GetGpuDrawSnapshotBuffer() const

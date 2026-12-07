@@ -573,6 +573,19 @@ namespace VansGraphics
 				{ "linearPoseBlend", n->m_Settings.linearPoseBlend } };
 			break;
 		}
+		case VansAnimGraphNodeType::SplineIK:
+		{
+			const auto& n = *static_cast<const AnimGraphSplineIKNode*>(node);
+			nlohmann::json points = nlohmann::json::array();
+			for (const auto& point : n.m_ControlPoints) points.push_back(SerializeGoal(point));
+			props = {{"profile", n.m_SplineChainId}, {"controlPoints", std::move(points)},
+				{"weight", n.m_Settings.weight}, {"rollDegrees", n.m_Settings.rollDegrees},
+				{"startTwistDegrees", n.m_Settings.startTwistDegrees}, {"endTwistDegrees", n.m_Settings.endTwistDegrees},
+				{"positionTolerance", n.m_Settings.positionTolerance}, {"weightParameter", n.m_WeightParameter},
+				{"rollParameter", n.m_RollParameter}, {"startTwistParameter", n.m_StartTwistParameter},
+				{"endTwistParameter", n.m_EndTwistParameter}};
+			break;
+		}
 		case VansAnimGraphNodeType::RotationDistribution:
 			props = {{"profile", static_cast<const AnimGraphRotationDistributionNode*>(node)->m_RotationProfileId}};
 			break;
@@ -1150,6 +1163,28 @@ namespace VansGraphics
 			n->m_Settings.weight = props.at("weight").get<float>();
 			n->m_Settings.commitClampedPose = props.at("commitClampedPose").get<bool>();
 			n->m_Settings.linearPoseBlend = props.value("linearPoseBlend", false);
+			break;
+		}
+		case VansAnimGraphNodeType::SplineIK:
+		{
+			RequireOnlyFields(props, {"profile", "controlPoints", "weight", "rollDegrees", "startTwistDegrees",
+				"endTwistDegrees", "positionTolerance", "weightParameter", "rollParameter", "startTwistParameter", "endTwistParameter"});
+			auto& n = *static_cast<AnimGraphSplineIKNode*>(node);
+			n.m_SplineChainId = props.at("profile").get<std::string>();
+			const auto& points = props.at("controlPoints");
+			if (!points.is_array()) throw std::invalid_argument("Spline controlPoints must be an array");
+			n.m_ControlPoints.clear();
+			for (const auto& value : points)
+			{ VansGraphGoalDefinition point; DeserializeGoal(value, point); n.m_ControlPoints.push_back(std::move(point)); }
+			n.m_Settings.weight = props.at("weight").get<float>();
+			n.m_Settings.rollDegrees = props.at("rollDegrees").get<float>();
+			n.m_Settings.startTwistDegrees = props.at("startTwistDegrees").get<float>();
+			n.m_Settings.endTwistDegrees = props.at("endTwistDegrees").get<float>();
+			n.m_Settings.positionTolerance = props.at("positionTolerance").get<float>();
+			n.m_WeightParameter = props.at("weightParameter").get<std::string>();
+			n.m_RollParameter = props.at("rollParameter").get<std::string>();
+			n.m_StartTwistParameter = props.at("startTwistParameter").get<std::string>();
+			n.m_EndTwistParameter = props.at("endTwistParameter").get<std::string>();
 			break;
 		}
 		case VansAnimGraphNodeType::RotationDistribution:

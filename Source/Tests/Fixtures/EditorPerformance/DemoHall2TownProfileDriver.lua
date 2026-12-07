@@ -143,7 +143,7 @@ return function(behaviors)
     end
     local function tick(self,dt)
         if runtime.is_game_started() then
-            if not active then setup(self) end
+            if not active and runtime.is_gameplay_mode() then setup(self) end
             if active then
                 elapsed=elapsed+math.max(0,dt)
                 if scenario=='exit_diagnostic' and not priorEntry then
@@ -243,6 +243,14 @@ return function(behaviors)
         end
     end
     local function wrap(module)
+        if os.getenv('FORESTENGINE_TOWN_PROFILE_SKIP_ARRIVAL')=='1' then
+            local originalBegin=module.RuntimeStartGame.begin_game
+            module.RuntimeStartGame.begin_game=function(self,action)
+                self.playTownArrival=false
+                report('ARRIVAL_SKIPPED for explicit gameplay profile')
+                return originalBegin(self,action)
+            end
+        end
         local originalUpdate=module.DemoHallInteractionController.on_update
         module.DemoHallInteractionController.on_update=function(self,dt)
             tick(self,dt)

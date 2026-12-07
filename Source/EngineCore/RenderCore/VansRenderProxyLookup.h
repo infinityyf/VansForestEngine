@@ -48,6 +48,27 @@ namespace VansGraphics
             auto* value = Emplace(handle, Value{});
             return {value, value != nullptr};
         }
+        // 只断开目标键并修复末项的链；不扫描所有记录或重建整个 heads 表。
+        bool Erase(VansRenderProxyHandle handle)
+        {
+            if (!handle.IsValid() || handle.index >= m_Heads.size()) return false;
+            auto* link = &m_Heads[handle.index];
+            while (*link != UINT32_MAX && m_Records[*link].handle != handle) link = &m_Records[*link].next;
+            if (*link == UINT32_MAX) return false;
+            const auto removed = *link;
+            *link = m_Records[removed].next;
+            const auto last = static_cast<std::uint32_t>(m_Records.size() - 1);
+            if (removed != last)
+            {
+                auto moved = std::move(m_Records.back());
+                auto* movedLink = &m_Heads[moved.handle.index];
+                while (*movedLink != last) movedLink = &m_Records[*movedLink].next;
+                *movedLink = removed;
+                m_Records[removed] = std::move(moved);
+            }
+            m_Records.pop_back();
+            return true;
+        }
         template<class Visitor>
         void ForEach(VansRenderProxyHandle handle, Visitor&& visit) const
         {

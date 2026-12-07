@@ -2,6 +2,7 @@
 #include "VansVKDevice.h"
 #include "VansRenderPass.h"
 #include "VansVKSSGI.h"
+#include "VansShader.h"
 #include "../VansScene.h"
 #include "../VansMaterial.h"
 #include <glm/gtc/packing.hpp>
@@ -122,9 +123,8 @@ bool VansVKDevice::CaptureSkyLighting(const std::string& directory, std::string&
     error.clear();
     try
     {
-        auto* material = m_Scene ? m_Scene->GetMaterialManager() : nullptr;
-        if (!material) throw std::runtime_error("Sky lighting capture requires a loaded scene");
-        auto& sky = material->m_SkyLighting;
+        if (!m_Scene) throw std::runtime_error("Sky lighting capture requires a loaded scene");
+        auto& sky = m_Scene->GetSkyLighting();
         if (!sky.Radiance() || !sky.SpecularRadiance() || !sky.DiffuseIrradiance() || !WaitForIdle())
             throw std::runtime_error("Sky lighting resources are unavailable for diagnostic readback");
 
@@ -186,22 +186,22 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
     try
     {
         if(!WaitForIdle())throw std::runtime_error("GI capture could not retire submitted frames");
-        auto* manager=m_Scene?m_Scene->GetMaterialManager():nullptr;
-        if(!manager)throw std::runtime_error("GI capture requires a loaded scene");
+        if(!m_Scene)throw std::runtime_error("GI capture requires a loaded scene");
         const auto output=std::filesystem::u8path(directory);std::filesystem::create_directories(output);
         nlohmann::json metadata{{"scope","Native Editor GI views; diagnostic GPU waits, not FPS acceptance"},
             {"renderFrame",GetFrameRecordingSerial()},{"images",nlohmann::json::object()},
             {"buffers",nlohmann::json::object()},{"regions",nlohmann::json::array()}};
         const auto completedWork=GetGIFrameWork();
         const auto completedProbes=completedWork.probes;
-        auto& ssgi=manager->m_SSGI;
+        auto& ssgi=m_SSGI;
+        const auto& receiver=m_GIReceiverVisibility;
         const auto retiredConsumerFrame=completedWork.consumers.renderFrameNumber;
         const auto retiredConsumerSlot=completedWork.consumers.ssgi.reconstructionFrameSlot;
         const auto finalComparison=ssgi.GetReconstructionComparisonTotals();
         const auto& accepted=m_AcceptedGICaptureIdentity;
         auto* passes=VansRenderPassManager::GetInstance();
         if(!passes)throw std::runtime_error("GI capture requires GBuffer resources");
-        const auto& bias=manager->m_GIReceiverVisibility.bias;
+        const auto& bias=receiver.bias;
         const bool retiredMatches=accepted.valid && completedWork.consumers.available &&
             retiredConsumerFrame==accepted.renderFrameSerial && retiredConsumerSlot==accepted.frameSlot;
         const bool sceneMatches=accepted.valid && accepted.sceneEpoch!=0u &&
@@ -327,7 +327,11 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
             {"frameSerial",sourceFrame},{"frameSlot",sourceSlot},{"source",sourceIdentity},
             {"nearPlane",acceptedSelection?accepted.reconstructionClipPlanes.x:completedWork.consumers.ssgi.reconstructionClipPlanes.x},
             {"farPlane",acceptedSelection?accepted.reconstructionClipPlanes.y:completedWork.consumers.ssgi.reconstructionClipPlanes.y},
-            {"referenceProgram",ssgi.splitValidationEnabled?"SSGIPartitionReconstruct":""},
+            {"programIdentityAvailable",acceptedSelection},
+            {"program",acceptedSelection?ssgi.shader->m_AssetName:""},
+            {"irradianceWorldFallback",ssgi.irradianceWorldFallback},
+            {"referenceProgram",acceptedSelection && ssgi.splitValidationEnabled?
+                ssgi.referenceReconstructShader->m_AssetName:""},
             {"rawInitializedWithNonfiniteSentinel",ssgi.splitValidationEnabled},
             {"resourceCommitGeneration",finalComparison.resourceCommitGeneration}};
         if(ssgi.splitValidationEnabled)
@@ -412,15 +416,18 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
             metadata["images"][name]={{"width",info.extent.width},{"height",info.extent.height},{"layers",info.arrayLayers},
                 {"components",components},{"dtype",dtype},{"bytes",bytes}};
         };
-        const auto texture=[&](const char* name,const char* key)
+        const auto texture=[&](const char* name, VansVKSSGI::Image target)
         {
-            auto* value=manager->GetRuntimeRenderTexture(key);
-            if(!value)throw std::runtime_error(std::string("GI capture texture is unavailable: ")+key);
-            image(name,value->GetImage());
+            auto* value=ssgi.GetImage(target);
+            if(!value)throw std::runtime_error(std::string("GI capture texture is unavailable: ")+VansVKSSGI::ImageName(target));
+            image(name,*value);
         };
         // 成功提交后 owner 已翻转下一写入目标；异或得到最后完成帧。
         const auto current=captureHistoryIndex;metadata["ssgiHistoryReadIndex"]=current;
-        texture("raw",VansVKSSGI::TextureResult);texture("filtered",VansVKSSGI::TextureFilterResult);
+        texture("raw",VansVKSSGI::Image::Result);
+        auto* lighting=ssgi.PublishedLightingImage();
+        if(!lighting)throw std::runtime_error("GI capture has no accepted SSGI output");
+        image("filtered",*lighting);
         metadata["images"]["raw"]["source"]=sourceIdentity;
         if(acceptedQueueInputProven && accepted.queueInput.visibleDemandRecorded && accepted.queueInput.visibleDemandPush.z>0.5f)
         {
@@ -448,16 +455,28 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
         }
         if(ssgi.splitValidationEnabled)
         {
-            texture("splitReferenceRaw",VansVKSSGI::TextureSplitReferenceRaw);
+            texture("splitReferenceRaw",VansVKSSGI::Image::SplitReferenceRaw);
             metadata["images"]["splitReferenceRaw"]["source"]=sourceIdentity;
         }
-        texture("temporal",current?VansVKSSGI::TextureTemporalB:VansVKSSGI::TextureTemporalA);
-        texture(ssgi.partitioned?"guideLuminance":"cacheRadiance",ssgi.ProbeHistoryTexture(current));
-        texture("cacheSurface",VansVKSSGI::TextureProbeCacheSurface);
-        texture("gtao",VansMaterialManager::RT_GTAO_RESULT);
-        texture("exposureEV",VansMaterialManager::RT_EXPOSURE_CURRENT);
-        if(manager->m_SSGI.partitioned)
-        {texture("partitionRadiance",VansVKSSGI::TexturePartitionRadiance);texture("partitionLeaves",VansVKSSGI::TexturePartitionLeaves);}
+        texture("temporal",current?VansVKSSGI::Image::TemporalB:VansVKSSGI::Image::TemporalA);
+        texture(ssgi.partitioned?"guideLuminance":ssgi.directional?"cacheRadiance":"cacheBaseline",ssgi.ProbeHistoryImage(current));
+        texture("cacheSurface",VansVKSSGI::Image::ProbeCacheSurface);
+        if(!ssgi.directional)
+        {
+            texture("clipmapDirections",VansVKSSGI::ClipmapDirectionImage(current));
+            texture("previousClipmapDirections",VansVKSSGI::ClipmapDirectionImage(current^1u));
+            texture("clipmapFilteredDirections",VansVKSSGI::Image::ClipmapFilteredDirections);
+        }
+        auto* gtao = m_GTAO.GetImages().result;
+        if (!gtao)
+            throw std::runtime_error("GI capture texture is unavailable: Runtime.GTAO.Result");
+        image("gtao", *gtao);
+        auto* exposureEV = m_Exposure.Images().currentEV;
+        if (!exposureEV)
+            throw std::runtime_error("GI capture exposure EV is unavailable");
+        image("exposureEV", *exposureEV);
+        if(ssgi.partitioned)
+        {texture("partitionRadiance",VansVKSSGI::Image::PartitionRadiance);texture("partitionLeaves",VansVKSSGI::Image::PartitionLeaves);}
         const auto slot=captureGBufferSlot;
         image("position",passes->GetGbuffer2(slot));image("normal",passes->GetNormal(slot));image("material",passes->GetGbuffer1(slot));
         image("albedo",passes->GetGbuffer0(slot));
@@ -468,17 +487,22 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
         image("diffuseExitant",passes->GetDiffuseExitantRadianceHistory());
         if(acceptedSelection && sourceSlot<passes->GetRawOpaqueSceneColorTargetCount())
             image("rawOpaqueHDR",passes->GetRawOpaqueSceneColor(sourceSlot));
-        const auto optionalTexture=[&](const char* name,const char* key)
+        const auto optionalSSRImage = [&](const char* name, VansVKSSR::Target target)
         {
-            auto* value=manager->GetRuntimeRenderTexture(key);
-            if(value && (value->GetImage().GetImageCreateInfo().usage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)!=0u)
-                image(name,value->GetImage());
+            if (auto* value = m_SSR.Image(target))
+                image(name, *value);
         };
-        optionalTexture("ssrTraceRadiance",VansMaterialManager::RT_SSR_RESULT);
-        optionalTexture("ssrTraceDistance",VansMaterialManager::RT_SSR_HIT_DISTANCE);
-        optionalTexture("ssrDeferred",VansMaterialManager::RT_SSRAA_RESULT);
+        optionalSSRImage("ssrTraceRadiance", VansVKSSR::Target::Radiance);
+        optionalSSRImage("ssrTraceDistance", VansVKSSR::Target::HitDistance);
+        optionalSSRImage("ssrDeferred", VansVKSSR::Target::Result);
         image("finalDisplayLinear",GetFinalDisplayImage());
         metadata["finalDisplayPNGEncoding"]="sRGB transfer from linear LDR, matching Editor swapchain";
+        {
+            const auto bytes=ReadDiagnosticBuffer(*this,rayTracingContext.GetGIProbeTopologyBuffer());
+            write("probeTopology",bytes);
+            metadata["buffers"]["probeTopology"]={{"bytes",bytes.size()},{"stride",16},
+                {"scope","Single immutable topology; samplingLayout offsets address this buffer for spatial records"}};
+        }
         const auto& layout=rayTracingContext.GetGIProbeLayoutBuffer();
         uint32_t samplingQueueSerial32=0u;
         uint64_t samplingDirectoryWord=0u;
@@ -622,7 +646,7 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
             metadata["buffers"]["receiverBias"]={{"available",false},
                 {"reason","Receiver bias resource is unavailable"}};
 
-        const auto& visibility = manager->m_GIReceiverVisibility.PublishedBuffer();
+        const auto& visibility = receiver.PublishedBuffer();
         if (retiredMatches && completedWork.consumers.receiver.preparedAnchors != 0u &&
             visibility.GetNativeBuffer() != VK_NULL_HANDLE && visibility.GetBufferSize() >= 16u)
         {
@@ -642,7 +666,7 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
                 {"header", {{"enabled", header[0]}, {"width", header[1]}, {"height", header[2]},
                     {"alternateRecords", alternateRecords}, {"alternateRequests", header[3]}}},
                 {"scope", "Current receiver records read after retiring the matching accepted consumer frame"}};
-            const auto& receiverWork = manager->m_GIReceiverVisibility.work;
+            const auto& receiverWork = receiver.work;
             if (receiverWork.GetNativeBuffer() != VK_NULL_HANDLE && receiverWork.GetBufferSize() >= 16u)
             {
                 const auto workBytes = ReadDiagnosticBufferRange(*this, receiverWork, 0u, 16u);

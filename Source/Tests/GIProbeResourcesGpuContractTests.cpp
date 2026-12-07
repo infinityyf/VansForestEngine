@@ -35,7 +35,6 @@
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDescriptorManager.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKMemoryAllocator.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKSSGI.h"
-#include "../EngineCore/RenderCore/VansRuntimeRenderTextureManager.h"
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
 #include "../EngineCore/TerrainCore/VansTerrainAsset.h"
 #include "../EngineCore/Util/VansJobSystem.h"
@@ -274,14 +273,11 @@ namespace
         struct Resources
         {
             VkDevice device;
-            VansRuntimeRenderTextureManager textures;
             VansVKAmbientSkyCache cache;
             VansVKBuffer readback;
-            ~Resources() { cache.Destroy(device, textures); readback.DestroyVulkanBuffer(device); }
+            ~Resources() { cache.Destroy(device); readback.DestroyVulkanBuffer(device); }
         } resources{device.GetLogicDevice()};
         auto& cache = resources.cache;
-        const std::array<const char*, 3> names{
-            VansVKAmbientSkyCache::TextureX, VansVKAmbientSkyCache::TextureY, VansVKAmbientSkyCache::TextureZ};
         // 覆盖启停、世界不可用、再次启用；每次都调用真实生产创建和释放入口。
         for (uint32_t pass = 0; pass < 4; ++pass)
         {
@@ -292,7 +288,8 @@ namespace
             const bool hasWorld = pass != 2;
             const bool enabled = settings.enabled && hasWorld;
             const glm::vec3 cameraPosition(13.25f, -7.5f, 29.0f);
-            cache.Initialize(device, command, resources.textures, settings, cameraPosition, hasWorld);
+            cache.Initialize(device, command, settings, cameraPosition, hasWorld);
+            const auto images = cache.GetImages();
             const auto publishedMemory = device.GetGIMemorySnapshot();
             Check(publishedMemory.ambientSky.bufferCapacityBytes == (enabled ? 192u : 96u) &&
                 publishedMemory.ambientSky.AllocationBytes() == device.QueryGpuMemorySnapshot().allocationBytes - before.allocationBytes,
@@ -325,18 +322,17 @@ namespace
                 else Check(!cache.params[slot].GetNativeBuffer(), "Disabled sky cache allocated update parameters");
             }
             const VkDeviceSize imageBytes = VkDeviceSize(grid.x) * grid.y * grid.z * 8;
-            Check(resources.readback.CreatVulkanBuffer(resources.device, imageBytes * names.size(), VK_FORMAT_R32_UINT,
+            Check(resources.readback.CreatVulkanBuffer(resources.device, imageBytes * images.size(), VK_FORMAT_R32_UINT,
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                 && resources.readback.PersistentMap(), "Sky cache readback allocation failed");
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT), "Sky cache readback begin failed");
             VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; ready.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {ready});
-            for (uint32_t axis = 0; axis < names.size(); ++axis)
+            for (uint32_t axis = 0; axis < images.size(); ++axis)
             {
-                auto* texture = resources.textures.Get(names[axis]);
-                Check(texture != nullptr, "Sky cache texture not registered");
-                auto& image = texture->GetImage();
+                Check(images[axis] != nullptr, "Sky cache output image missing");
+                auto& image = *images[axis];
                 const auto& info = image.GetImageCreateInfo();
                 Check(info.imageType == VK_IMAGE_TYPE_3D && info.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
                     info.extent.width == grid.x && info.extent.height == grid.y && info.extent.depth == grid.z &&
@@ -358,17 +354,12 @@ namespace
             Check(std::all_of(bytes, bytes + resources.readback.GetBufferSize(), [](uint8_t value) { return value == 0; }),
                 "Sky cache did not initialize all texels to unknown");
             resources.readback.DestroyVulkanBuffer(resources.device);
-            if (pass == 2)
-            {
-                resources.textures.Clear();
-                cache.RefreshMemory(resources.textures);
-                const auto memory = device.GetGIMemorySnapshot();
-                Check(memory.ambientSky.imageAllocationBytes == 0 && memory.ambientSky.bufferCapacityBytes == 96,
-                    "Runtime texture clearing left stale sky image memory or cleared live buffers");
-            }
-            cache.Destroy(resources.device, resources.textures);
-            cache.Destroy(resources.device, resources.textures);
-            for (const char* name : names) Check(!resources.textures.Has(name), "Sky cache texture retained after release");
+            cache.Destroy(resources.device);
+            cache.Destroy(resources.device);
+            for (auto* image : cache.GetImages())
+                Check(!image, "Sky cache output image retained after release");
+            Check(device.GetGIMemorySnapshot().ambientSky.AllocationBytes() == 0,
+                "Sky cache memory publication retained released resources");
             for (uint32_t slot = 0; slot < VansCommandRecordingConfig::MaximumFramesInFlight; ++slot)
                 Check(!cache.params[slot].GetNativeBuffer() && !cache.info[slot].GetNativeBuffer(), "Sky cache buffer retained after release");
             Check(!cache.shader && !cache.layout && cache.sets.empty() && !cache.initialized &&
@@ -415,16 +406,16 @@ namespace
         struct Resources
         {
             VkDevice device;
-            VansRuntimeRenderTextureManager textures;
             VansVKSSGI ssgi;
-            ~Resources() { ssgi.Destroy(device, textures); }
+            ~Resources() { ssgi.Destroy(device); }
         } resources{device.GetLogicDevice()};
         auto& ssgi = resources.ssgi;
-        const std::array<const char*, 11> names{VansVKSSGI::TextureResult,
-            VansVKSSGI::TextureProbeCacheRadiance, VansVKSSGI::TextureProbeCacheSurface,
-            VansVKSSGI::TextureFilterResult, VansVKSSGI::TextureTemporalA, VansVKSSGI::TextureTemporalB,
-            VansVKSSGI::TextureMomentsA, VansVKSSGI::TextureMomentsB,
-            VansVKSSGI::TextureSurfaceHistoryA, VansVKSSGI::TextureSurfaceHistoryB, VansVKSSGI::TextureAtrousA};
+        const std::array<VansVKSSGI::Image, 10> images{VansVKSSGI::Image::Result,
+            VansVKSSGI::Image::ClipmapBaseline,VansVKSSGI::Image::ProbeCacheSurface,
+            VansVKSSGI::Image::TemporalA,VansVKSSGI::Image::TemporalB,
+            VansVKSSGI::Image::SurfaceHistoryA,VansVKSSGI::Image::SurfaceHistoryB,
+            VansVKSSGI::Image::ClipmapDirectionA,VansVKSSGI::Image::ClipmapDirectionB,
+            VansVKSSGI::Image::ClipmapFilteredDirections};
         VansGISettings settings;
         settings.regions.resize(2);
         for (uint32_t index = 0; index < 2; ++index)
@@ -439,48 +430,59 @@ namespace
         settings.probeOnlyDeferredExposure = 2.5f;
         for (glm::uvec2 extent : {glm::uvec2(1,1), glm::uvec2(17, 13), glm::uvec2(31, 9), glm::uvec2(1005,563)})
         {
-            ssgi.Initialize(device, device.GetImmediateGraphicsCommandBuffer(), resources.textures,
+            ssgi.Initialize(device, device.GetImmediateGraphicsCommandBuffer(),
                 settings, extent.x, extent.y);
             Check(!ssgi.history.HasHistory() && ssgi.history.WriteIndex() == 0, "SSGI resources inherited stale history");
-            for (uint32_t index = 0; index < names.size(); ++index)
+            for (uint32_t index = 0; index < images.size(); ++index)
             {
-                auto* texture = resources.textures.Get(names[index]);
-                Check(texture != nullptr, "SSGI texture missing from runtime registry");
-                const auto& image = texture->GetImage().GetImageCreateInfo();
-                const glm::uvec2 expected = index == 0 ? (extent + glm::uvec2(1)) / 2u :
-                    index == 1 || index == 2 ? (extent + glm::uvec2(3)) / 4u : extent;
-                const VkFormat format = index == 6 || index == 7 ? VK_FORMAT_R16G16_SFLOAT :
-                    index == 8 || index == 9 ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+                auto* texture = ssgi.GetImage(images[index]);
+                Check(texture != nullptr, "SSGI owner did not allocate a required image");
+                const auto& image = texture->GetImageCreateInfo();
+                const auto imageKind = images[index];
+                const bool directionState = imageKind == VansVKSSGI::Image::ClipmapDirectionA ||
+                    imageKind == VansVKSSGI::Image::ClipmapDirectionB;
+                const bool filteredDirections=imageKind==VansVKSSGI::Image::ClipmapFilteredDirections;
+                const bool cache = imageKind == VansVKSSGI::Image::ClipmapBaseline ||
+                    imageKind == VansVKSSGI::Image::ProbeCacheSurface || directionState || filteredDirections;
+                const bool surfaceHistory = imageKind == VansVKSSGI::Image::SurfaceHistoryA ||
+                    imageKind == VansVKSSGI::Image::SurfaceHistoryB;
+                const glm::uvec2 expected = imageKind == VansVKSSGI::Image::Result ?
+                    (extent + glm::uvec2(1)) / 2u : cache ?
+                    (extent + glm::uvec2(VansSSGIParameters::ProbeCacheTileSize-1u)) /
+                        VansSSGIParameters::ProbeCacheTileSize : extent;
+                const VkFormat format = surfaceHistory ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
                 Check(image.imageType == VK_IMAGE_TYPE_2D && image.format == format && image.mipLevels == 1 &&
-                    image.arrayLayers == 1 && image.extent.width == expected.x && image.extent.height == expected.y &&
-                    image.extent.depth == 1 && texture->GetImage().GetImageLayout() == VK_IMAGE_LAYOUT_GENERAL,
+                    image.arrayLayers == (directionState?SSGI_CLIPMAP_STATE_LAYERS:filteredDirections?SSGI_CLIPMAP_DIRECTION_COUNT:1u) && image.extent.width == expected.x && image.extent.height == expected.y &&
+                    image.extent.depth == 1 && texture->GetImageLayout() == VK_IMAGE_LAYOUT_GENERAL,
                     "SSGI texture extent/format/layout changed");
             }
             Check(ssgi.shader == VansShaderManager::Get().FindComputeShader("SSGI") && ssgi.shader &&
                 ssgi.probeCacheShader == VansShaderManager::Get().FindComputeShader("SSGIProbeCache") && ssgi.probeCacheShader &&
                 ssgi.temporalShader == VansShaderManager::Get().FindComputeShader("SSGITemporal") && ssgi.temporalShader &&
-                ssgi.atrousShader == VansShaderManager::Get().FindComputeShader("SSGIAtrous") && ssgi.atrousShader,
+                !ssgi.atrousShader && ssgi.clipmapFilterShader==VansShaderManager::Get().FindComputeShader("SSGIClipmapFilter") &&
+                ssgi.clipmapFilterShader && !ssgi.GetImage(VansVKSSGI::Image::AtrousA) &&
+                !ssgi.GetImage(VansVKSSGI::Image::FilterResult) && !ssgi.GetImage(VansVKSSGI::Image::ProbeCacheRadiance),
                 "SSGI production shaders not associated with owner");
             std::set<VkDescriptorSet> uniqueSets;
-            for (const auto* sets : {&ssgi.sets, &ssgi.probeCacheSets, &ssgi.temporalSets, &ssgi.atrousSets})
+            for (const auto* sets : {&ssgi.sets, &ssgi.probeCacheSets, &ssgi.temporalSets, &ssgi.clipmapFilterSets})
             {
                 Check(sets->size() == (sets == &ssgi.sets ? 2u : 4u), "SSGI descriptor frame/history slot count changed");
                 for (auto set : *sets) Check(set && uniqueSets.insert(set).second, "SSGI descriptor missing or reused across slots");
             }
-            Check(ssgi.layout && ssgi.probeCacheLayout && ssgi.temporalLayout && ssgi.atrousLayout,
+            Check(ssgi.layout && ssgi.probeCacheLayout && ssgi.temporalLayout && ssgi.clipmapFilterLayout && !ssgi.atrousLayout,
                 "SSGI descriptor layout missing");
             Check(ssgi.params.GetBufferSize() == sizeof(VansSSGIParameters) && ssgi.params.PersistentMap(), "SSGI parameter ABI changed");
             ssgi.params.InvalidateMappedRange(0, ssgi.params.GetBufferSize());
             VansSSGIParameters params{};
             std::memcpy(&params, ssgi.params.GetMappedPtr(), sizeof(params));
             const glm::vec4 screen(float(extent.x), float(extent.y), 1.0f / extent.x, 1.0f / extent.y);
-            Check(params.screenSize == screen && params.regionInfo == glm::vec4(2, 128, .75f, 0) &&
+            Check(params.screenSize == screen && params.regionInfo == glm::vec4(2, 32, .75f, 0) &&
                 params.deferredProbeDebug == glm::vec4(1, 2.5f, 0, 0) && params.regions[0].volumeMin.w == 0 &&
                 params.regions[0].traceParams.w == 0 && params.regions[1].volumeMin.w == 0 &&
                 params.regions[1].traceParams.w == 0, "SSGI initial settings/alignment parameters not uploaded");
             for (auto& buffer : ssgi.temporalParams)
             {
-                Check(buffer.GetBufferSize() == 64 && buffer.PersistentMap(), "SSGI temporal parameter ABI changed");
+                Check(buffer.GetBufferSize() == sizeof(VansSSGIHistoryParameters) && buffer.PersistentMap(), "SSGI temporal parameter ABI changed");
                 buffer.InvalidateMappedRange(0, buffer.GetBufferSize());
                 VansSSGIHistoryParameters params{};
                 std::memcpy(&params, buffer.GetMappedPtr(), sizeof(params));
@@ -492,19 +494,20 @@ namespace
             ssgi.history.PrepareFrame(extent.x, extent.y, glm::vec2(0));
             ssgi.history.ResolveRecordedFrame(true);
             Check(ssgi.history.HasHistory(), "SSGI fixture did not prime submission history");
-            ssgi.Destroy(resources.device, resources.textures);
-            ssgi.Destroy(resources.device, resources.textures);
-            for (const char* name : names) Check(!resources.textures.Has(name), "SSGI texture retained after release");
+            ssgi.Destroy(resources.device);
+            ssgi.Destroy(resources.device);
+            for (const auto image : images) Check(!ssgi.GetImage(image), "SSGI texture retained after release");
             for (auto& buffer : ssgi.temporalParams) Check(!buffer.GetNativeBuffer(), "SSGI temporal buffer retained");
             Check(!ssgi.params.GetNativeBuffer() && !ssgi.layout && !ssgi.probeCacheLayout && !ssgi.temporalLayout &&
                 !ssgi.atrousLayout && ssgi.sets.empty() && ssgi.probeCacheSets.empty() && ssgi.temporalSets.empty() &&
-                ssgi.atrousSets.empty() && !ssgi.shader && !ssgi.probeCacheShader && !ssgi.temporalShader && !ssgi.atrousShader &&
+                ssgi.atrousSets.empty() && ssgi.clipmapFilterSets.empty() && !ssgi.clipmapFilterLayout &&
+                !ssgi.clipmapFilterShader && !ssgi.shader && !ssgi.probeCacheShader && !ssgi.temporalShader && !ssgi.atrousShader &&
                 !ssgi.history.HasHistory() && ssgi.history.WriteIndex() == 0, "SSGI resource/state retained after release");
             const auto after = device.QueryGpuMemorySnapshot();
             Check(after.allocationCount == before.allocationCount && after.allocationBytes == before.allocationBytes,
                 "SSGI owner retained native allocations after resize/release");
         }
-        std::cout << "[SSGIOwnerGPU] PASS: 11 textures, odd extents/resize, 14 descriptor sets, initial settings, cold history, repeated release and zero retained allocation\n";
+        std::cout << "[SSGIOwnerGPU] PASS: 10 Clipmap textures, retired RGB/Atrous resources absent, odd extents/resize, 14 descriptor sets, initial settings, cold history, repeated release and zero retained allocation\n";
     }
     void VerifyArrayLayerUpload(VansVKDevice& device)
     {
@@ -739,7 +742,8 @@ namespace
                 {"needMip",Vans::VansSerializedValue::Bool(true)},
                 {"importChannel",Vans::VansSerializedValue::Int(4)}}));
             const auto metaPath=Vans::VansAssetMeta::MetaPathFor(sourcePath);std::string error;
-            Check(Vans::VansAssetMetaStorage::SaveAtomic(metaPath,meta,error),"Color fixture metadata save failed");
+            const bool saved=Vans::VansAssetMetaStorage::SaveAtomic(metaPath,meta,error);
+            Check(saved,"Color fixture metadata save failed: "+error);
             Vans::VansFileFingerprint sourceFingerprint;
             Check(Vans::ComputeFileFingerprint(sourcePath, sourceFingerprint, &error), error);
             const auto cooked = Vans::VansTextureCooker::CookIfNeeded(
@@ -963,6 +967,18 @@ namespace
         }
     };
 
+    void PublishProbeLayoutFixtureGeometry(VansScene& scene)
+    {
+        // Size the real GI layout without submitting a trace against placeholder geometry.
+        auto geometry = std::make_unique<VansRayTracingGeometry>();
+        geometry->vertexBindings.resize(1);
+        geometry->indexBindings.resize(1);
+        geometry->instanceGeometry = {0};
+        geometry->materials = {{0, 0.0f}};
+        geometry->emission = {glm::vec4(0)};
+        scene.PublishRayTracingGeometry(std::move(geometry));
+    }
+
     void VerifyEmptyGIConsumerResources(VansVKDevice& device)
     {
         auto& gi = device.GetRayTracingContext();
@@ -1000,8 +1016,11 @@ namespace
                     descriptors->probeState[slot].buffer == descriptors->probeState[0].buffer &&
                     descriptors->previousProbeState[slot].buffer == descriptors->probeState[0].buffer,
                     "Zero GI descriptor padding does not use immutable empty resources");
-            Check(descriptors->layout.range == 80 && descriptors->probeState[0].range == 48, "Zero GI buffer layout changed");
-            Check(device.GetGIMemorySnapshot().probes.shared.bufferCapacityBytes == 208 &&
+            Check(descriptors->layout.size() == GI_PROBE_LAYOUT_BUFFER_COUNT &&
+                descriptors->layout[GI_PROBE_LAYOUT_STATE].range == 80 &&
+                descriptors->layout[GI_PROBE_LAYOUT_TOPOLOGY].range == 16 &&
+                descriptors->probeState[0].range == 48, "Zero GI buffer layout changed");
+            Check(device.GetGIMemorySnapshot().probes.shared.bufferCapacityBytes == 224 &&
                 device.GetGIMemorySnapshot().probes.shared.imageAllocationBytes > 0, "Empty GI memory was omitted from publication");
             struct Readback { VkDevice device; VansVKBuffer buffer; ~Readback() { buffer.DestroyVulkanBuffer(device); } } readback{device.GetLogicDevice()};
             Check(readback.buffer.CreatVulkanBuffer(device.GetLogicDevice(), 144, VK_FORMAT_R32_UINT,
@@ -1011,7 +1030,7 @@ namespace
             VkMemoryBarrier readable{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             readable.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; readable.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {readable});
-            command.CopyBuffer(descriptors->layout.buffer, readback.buffer.GetNativeBuffer(), 0, 0, 80);
+            command.CopyBuffer(descriptors->layout[GI_PROBE_LAYOUT_STATE].buffer, readback.buffer.GetNativeBuffer(), 0, 0, 80);
             command.CopyBuffer(descriptors->probeState[0].buffer, readback.buffer.GetNativeBuffer(), 0, 80, 48);
             const VkImage images[] = {observer.Image(descriptors->irradiance[0].imageView), observer.Image(descriptors->visibility[0].imageView)};
             for (uint32_t i = 0; i < 2; ++i)
@@ -1031,9 +1050,7 @@ namespace
         };
         create(); verifyEmpty();
         Check(device.DrainDeferredDeletesAfterDeviceIdle(), "Empty GI first drain failed");
-        // 与既有资源测试一致：这里只创建布局资源，不提交假的硬件几何追踪。
-        for(uint32_t slot=0;slot<VansCommandRecordingConfig::MaximumFramesInFlight;++slot) scene.GetBLASVertexBuffers(slot).resize(1); scene.GetTLASInstanceData() = {0};
-        scene.GetTLASInstanceMaterials() = {{0, 0.0f}}; scene.GetTLASInstanceGIEmission() = {glm::vec4(0)};
+        PublishProbeLayoutFixtureGeometry(scene);
         settings.regions.push_back(settings.regions[0]); settings.regions[1].stableId = 2;
         create();
         const auto active = gi.BuildGIConsumerDescriptors();
@@ -1057,7 +1074,8 @@ namespace
         Check(!gi.CreateRayTracingResource(&device, &command, &scene, scene.GetRayTracingGeometry(), settings,
             scene.GetMaterialManager()->GetGIVoxelMaterialInputs()), "Empty GI image-view failure was ignored");
         Check(gi.BuildGIConsumerDescriptors()->irradiance[0].imageView == retained->irradiance[0].imageView &&
-            gi.BuildGIConsumerDescriptors()->layout.buffer == retained->layout.buffer && observer.views.size() == views &&
+            gi.BuildGIConsumerDescriptors()->layout[GI_PROBE_LAYOUT_STATE].buffer == retained->layout[GI_PROBE_LAYOUT_STATE].buffer &&
+            gi.BuildGIConsumerDescriptors()->layout[GI_PROBE_LAYOUT_TOPOLOGY].buffer == retained->layout[GI_PROBE_LAYOUT_TOPOLOGY].buffer && observer.views.size() == views &&
             device.GetGIMemorySnapshot().probes.ActiveAllocationBytes() == memory, "Failed empty GI candidate changed published resources or leaked views");
         verifyEmpty();
         gi.CleanupSceneResources(device.GetLogicDevice());
@@ -1111,12 +1129,7 @@ namespace
                 device.GetRayTracingContext().SetFixedWorldLayoutReuse(false);
             }
         } cleanup{device};
-        // 与既有资源合同相同：占位硬件几何只允许构建真实 GPU 资源，不提交几何追踪。
-        for (uint32_t slot = 0; slot < VansCommandRecordingConfig::MaximumFramesInFlight; ++slot)
-            scene->GetBLASVertexBuffers(slot).resize(1);
-        scene->GetTLASInstanceData() = {0};
-        scene->GetTLASInstanceMaterials() = {{0, 0.0f}};
-        scene->GetTLASInstanceGIEmission() = {glm::vec4(0)};
+        PublishProbeLayoutFixtureGeometry(*scene);
         VansGISettings settings;
         settings.mode = VansGIMode::FixedWorldDDGI;
         NormalizeGISettings(settings);
@@ -1248,7 +1261,7 @@ namespace
         {
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Work publication begin failed");
             GICostCapture capture(device,command);
-            gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},scene.GetMaterialManager()->m_SSGI.history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
+            gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},device.GetSSGI().history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
             {
                 BufferUpdateObserver observer(command.GetVKCommandBuffer());
                 gi.DispatchRayTracing(&device,&command,&scene);
@@ -1285,7 +1298,7 @@ namespace
         {
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Cancelled work begin failed");
             GICostCapture capture(device,command);
-            gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},scene.GetMaterialManager()->m_SSGI.history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
+            gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},device.GetSSGI().history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
             gi.DispatchRayTracing(&device,&command,&scene);gi.UpdateGIProbe(&device,&command,scene.GetMaterialManager());
             Check(command.EndCommandBufferRecord() && command.ResetCommandBuffer(false),"Cancelled work reset failed");
             gi.DiscardGIProbeUpdate(device.GetFrameRecordingSerial());gi.CompleteGIProbeUpdate(command.m_CommandBufferFinishSubmitFence);
@@ -1295,7 +1308,7 @@ namespace
         Check(gi.CreateRayTracingResource(&device,&command, &scene, scene.GetRayTracingGeometry(), settings, scene.GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());
         Check(!api.GetGIFrameWork().probes.available,"Replacement resource owner inherited stale completed work");
         Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Unrecorded batch begin failed");
-        gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},scene.GetMaterialManager()->m_SSGI.history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
+        gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},device.GetSSGI().history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
         Submit(device,command);gi.CompleteGIProbeUpdate(command.m_CommandBufferFinishSubmitFence);
         Check(!api.GetGIFrameWork().probes.available,"Prepared but unrecorded batch published work");
         gi.CleanupSceneResources(device.GetLogicDevice());
@@ -1307,7 +1320,6 @@ namespace
     struct ConsumerMemoryFixture
     {
         VansVKDevice& device;
-        VansRuntimeRenderTextureManager textures;
         VansVKSSGI ssgi;
         VansVKAmbientSkyCache sky;
         VansVKGIReceiverVisibility receiver;
@@ -1322,19 +1334,20 @@ namespace
             try
             {
                 auto before = device.QueryGpuMemorySnapshot().allocationBytes;
-                ssgi.Initialize(device, command, textures, VansGISettings{}, 17, 13);
+                ssgi.Initialize(device, command, VansGISettings{}, 17, 13);
                 auto after = device.QueryGpuMemorySnapshot().allocationBytes;
                 ssgiBytes = after - before;
                 auto memory = device.GetGIMemorySnapshot();
                 Check(memory.ssgi.AllocationBytes() == ssgiBytes && memory.ssgi.bufferCapacityBytes ==
                     sizeof(VansSSGIParameters) + sizeof(VansSSGIHistoryParameters) * ssgi.temporalParams.size() +
                         sizeof(VansSSGIHistoryFrameInput) * ssgi.lightingInputs.size() +
-                        3u * sizeof(glm::vec4) * ssgi.lightingResponses.size() &&
+                        3u * sizeof(glm::vec4) * ssgi.lightingResponses.size() +
+                        sizeof(uint32_t)*VansVKSSGI::ClipmapStatisticsWordCount*ssgi.clipmapStats.size() &&
                     memory.ssgi.imageAllocationBytes > 0, "SSGI snapshot differs from actual VMA allocation growth");
                 before = after;
                 GIAmbientSkyCacheSettings settings;
                 settings.enabled = true;
-                sky.Initialize(device, command, textures, settings, glm::vec3(0), true);
+                sky.Initialize(device, command, settings, glm::vec3(0), true);
                 after = device.QueryGpuMemorySnapshot().allocationBytes;
                 skyBytes = after - before;
                 memory = device.GetGIMemorySnapshot();
@@ -1369,8 +1382,8 @@ namespace
         void Release()
         {
             receiver.Destroy(device.GetLogicDevice());
-            sky.Destroy(device.GetLogicDevice(), textures);
-            ssgi.Destroy(device.GetLogicDevice(), textures);
+            sky.Destroy(device.GetLogicDevice());
+            ssgi.Destroy(device.GetLogicDevice());
         }
     };
 
@@ -1699,7 +1712,7 @@ namespace
             for(const auto x:positions)
             {
                 auto batch=std::make_shared<Vans::VansPcgBatchSource>();batch->key={"test","trees","tree",int64_t(std::floor(x/16)),0};batch->plant=plant;
-                Vans::VansPcgPoint point;point.id=x<16?1:2;point.position={x,0,0};point.scale={1,1,1};point.rotation={0,0,0,1};batch->points.push_back(point);
+                Vans::VansPcgPoint point;point.id=x<16?1:2;point.position={x,0,0};point.scale={1,1,1};point.rotation={0,0,0,1};batch->points.Reset({point});
                 update.batches.emplace(batch->key,batch);
             }
             std::string error;Check(scene.GetVegetationCollection()->Apply(scene,device,update,error),error);
@@ -2006,7 +2019,8 @@ namespace
             auto capturedMaterial=std::make_unique<VansPBRMaterial>();
             capturedMaterial->m_BaseColorTexture=capturedTexture.get();capturedMaterial->m_BasePBRParam.m_albedo=glm::vec3(1);
             capturedMaterial->m_BasePBRParam.m_metallic=0;capturedMaterial->m_BasePBRParam.m_roughness=.75f;
-            const auto sourceBytes=capturedMesh->GetBLASVertexBuffer().GetAllocationSize()+capturedMesh->GetIndexBuffer().GetAllocationSize()+
+            const auto capturedBuffers = capturedMesh->GetGpuBuffers();
+            const auto sourceBytes=capturedBuffers.vertices.GetAllocationSize()+capturedBuffers.indices.GetAllocationSize()+
                 capturedTexture->GetImage().GetAllocationSize();
             const GIVoxelSourcePart part{capturedMesh.get(),capturedMaterial.get(),-1,false};
             auto captureShader=std::make_shared<VansComputeShader>();
@@ -2444,7 +2458,7 @@ namespace
         {
             VansVKDevice& device;
             VansVKDescriptorManager* manager;
-            std::array<VansVKBuffer,16> buffers;
+            std::array<VansVKBuffer,17> buffers;
             std::vector<VkDescriptorSetLayout> layouts;
             std::vector<VkDescriptorSet> sets;
             ~Resources()
@@ -2478,12 +2492,13 @@ namespace
         std::array<Half4,rayCount> half{};
         std::array<glm::uvec4,3> state{};auto work=MakeProbeWorkData();
         work[0] = {1,rayCount,0,0};
-        std::array<glm::uvec4,12> layout{};
-        layout[0] = {0,1,5,0}; layout[1].z = 10; layout[7] = {1,1,1,0}; layout[8].w = 1;
+        std::array<glm::uvec4,10> layout{};
+        std::array<glm::uvec4,2> topology{};
+        layout[0] = {0,1,5,0}; layout[7] = {1,1,1,0}; layout[8].w = 1;
         const void* input[] = {&world,&zero,&zero,pages.data(),voxels.data(),&blue,&blue,scatter.data(),
-            distances.data(),half.data(),half.data(),half.data(),half.data(),state.data(),work.data(),layout.data()};
+            distances.data(),half.data(),half.data(),half.data(),half.data(),state.data(),work.data(),layout.data(),topology.data()};
         const size_t sizes[] = {sizeof(world),16,16,sizeof(pages),sizeof(voxels),16,16,sizeof(scatter),
-            sizeof(distances),sizeof(half),sizeof(half),sizeof(half),sizeof(half),sizeof(state),sizeof(work),sizeof(layout)};
+            sizeof(distances),sizeof(half),sizeof(half),sizeof(half),sizeof(half),sizeof(state),sizeof(work),sizeof(layout),sizeof(topology)};
         for (size_t i = 0; i < buffers.size(); ++i)
             Check(buffers[i].CreatVulkanBuffer(device.GetLogicDevice(),sizes[i],VK_FORMAT_UNDEFINED,
                 (i == 0 ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
@@ -2493,7 +2508,8 @@ namespace
         Check(manager->CreateDesciptorSetLayout({},resources.layouts[0]),"Empty trace set failed");
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for (uint32_t binding : {0u,1u,2u,3u,10u,13u,14u,15u})
-            bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,binding == 13 ? kGIMaximumRegionCount : 1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
+            bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,binding==15?GI_PROBE_LAYOUT_BUFFER_COUNT:
+                binding == 13 ? kGIMaximumRegionCount : 1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         Check(manager->CreateDesciptorSetLayout(bindings,resources.layouts[1]),"Trace output set failed");
         bindings.clear();
         for (uint32_t binding = 0; binding < 8; ++binding)
@@ -2505,8 +2521,9 @@ namespace
         for (size_t i = 0; i < outputBindings.size(); ++i)
         {
             const VkDescriptorBufferInfo info{buffers[i+8].GetNativeBuffer(),0,sizes[i+8]};
-            manager->WriteBufferDescriptor(resources.sets[1],outputBindings[i],VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                std::vector<VkDescriptorBufferInfo>(outputBindings[i] == 13 ? kGIMaximumRegionCount : 1,info));
+            auto infos=std::vector<VkDescriptorBufferInfo>(outputBindings[i] == 13 ? kGIMaximumRegionCount : 1,info);
+            if(outputBindings[i]==15)infos.push_back({buffers[16].GetNativeBuffer(),0,sizes[16]});
+            manager->WriteBufferDescriptor(resources.sets[1],outputBindings[i],VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,infos);
         }
         for (uint32_t i = 0; i < 8; ++i)
             manager->WriteBufferDescriptor(resources.sets[2],i,i == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -2525,13 +2542,14 @@ namespace
         {
             world.table.w = hardware ? 1u : 0u;
             layout[0].x = sparse ? 1u : 0u;
-            layout[10] = glm::floatBitsToUint(glm::vec4(.5f,.5f,.5f,spacing));
+            topology[0] = glm::floatBitsToUint(glm::vec4(.5f,.5f,.5f,spacing));
             work[0].w = sparse ? 1u : 0u;
             distances.fill(hardware ? 4.0f : -1.0f);
             half.fill(Half4{0,0x3c00,0,0x3c00});
             Check(buffers[0].SetBufferData(&world,0,sizeof(world)) && buffers[8].SetBufferData(distances.data(),0,sizeof(distances)) &&
                 buffers[11].SetBufferData(half.data(),0,sizeof(half)) && buffers[12].SetBufferData(half.data(),0,sizeof(half)) &&
-                buffers[14].SetBufferData(work.data(),0,sizeof(work)) && buffers[15].SetBufferData(layout.data(),0,sizeof(layout)),
+                buffers[14].SetBufferData(work.data(),0,sizeof(work)) && buffers[15].SetBufferData(layout.data(),0,sizeof(layout)) &&
+                buffers[16].SetBufferData(topology.data(),0,sizeof(topology)),
                 "Trace policy fixture update failed");
             VansGIProbeDispatchParameters parameters{};
             parameters.gridParams = glm::vec4(glm::vec3(spacing),0);
@@ -2577,7 +2595,7 @@ namespace
         struct Resources
         {
             VansVKDevice& device;VansVKDescriptorManager* manager;
-            std::array<VansVKBuffer,14> buffers;
+            std::array<VansVKBuffer,15> buffers;
             std::vector<VkDescriptorSetLayout> layouts;
             std::vector<VkDescriptorSet> sets;
             ~Resources()
@@ -2589,9 +2607,9 @@ namespace
         } resources{device,manager};
         auto& buffers=resources.buffers;
         auto& command=device.GetImmediateGraphicsCommandBuffer();
-        const std::array<size_t,14> sizes{capacity*4,capacity*8,capacity*8,capacity*8,capacity*8,
+        const std::array<size_t,15> sizes{capacity*4,capacity*8,capacity*8,capacity*8,capacity*8,
             slots*48,sizeof(GIProbeWorkHeader)+sizeof(GIProbeWorkEntry),12*16,slots*sizeof(GIProbeGeometryIdentity),slots*capacity*16,
-            slots*capacity*16,slots*capacity*16,capacity*16,32};
+            slots*capacity*16,slots*capacity*16,capacity*16,32,16};
         for(size_t i=0;i<buffers.size();++i)
             Check(buffers[i].CreatVulkanBuffer(device.GetLogicDevice(),sizes[i],VK_FORMAT_UNDEFINED,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)&&
@@ -2610,15 +2628,20 @@ namespace
         const std::array<uint32_t,12> bindingNumbers{0,1,2,3,10,13,14,15,19,20,21,22};
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for(auto binding:bindingNumbers)
-            bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,binding==13?kGIMaximumRegionCount:1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
+            bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,binding==15?GI_PROBE_LAYOUT_BUFFER_COUNT:
+                binding==13?kGIMaximumRegionCount:1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         bindings.push_back({23,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         Check(manager->CreateDesciptorSetLayout(bindings,resources.layouts[1])&&
             manager->CreateDesciptorSetLayout({{7,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}},resources.layouts[2])&&
             manager->AllocateDescriptorSet(resources.layouts,resources.sets),"Geometry cache descriptors failed");
         manager->BeginDescriptorUpdate();
         for(size_t i=0;i<bindingNumbers.size();++i)
-            manager->WriteBufferDescriptor(resources.sets[1],bindingNumbers[i],VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                std::vector<VkDescriptorBufferInfo>(bindingNumbers[i]==13?kGIMaximumRegionCount:1u,{buffers[i].GetNativeBuffer(),0,sizes[i]}));
+        {
+            auto infos=std::vector<VkDescriptorBufferInfo>(bindingNumbers[i]==13?kGIMaximumRegionCount:1u,
+                {buffers[i].GetNativeBuffer(),0,sizes[i]});
+            if(bindingNumbers[i]==15)infos.push_back({buffers[14].GetNativeBuffer(),0,sizes[14]});
+            manager->WriteBufferDescriptor(resources.sets[1],bindingNumbers[i],VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,infos);
+        }
         manager->WriteBufferDescriptor(resources.sets[2],7,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{buffers[12].GetNativeBuffer(),0,sizes[12]}});
         manager->WriteBufferDescriptor(resources.sets[1],23,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{buffers[13].GetNativeBuffer(),0,sizes[13]}});
         manager->UpdateDescriptorSets();
@@ -2813,7 +2836,7 @@ namespace
         struct Resources
         {
             VansVKDevice& device; VansVKDescriptorManager* manager;
-            std::array<VansVKBuffer,21> buffers;
+            std::array<VansVKBuffer,22> buffers;
             VansVKImage depth;
             std::vector<VkDescriptorSetLayout> layouts;
             std::vector<VkDescriptorSet> sets;
@@ -2839,8 +2862,9 @@ namespace
         std::array<glm::uvec2,rays> normals{},radiance{},emission{},albedo{};
         std::array<glm::uvec4,6> state{};auto work=MakeProbeWorkData();
         work[0]={1,rays,0,0};
-        std::array<glm::uvec4,14> layout{};
-        layout[0]={0,1,5,0};layout[1].z=10;layout[7]={1,1,1,0};layout[8].w=1;
+        std::array<glm::uvec4,10> layout{};
+        std::array<glm::uvec4,4> topology{};
+        layout[0]={0,1,5,0};layout[7]={1,1,1,0};layout[8].w=1;
         VansRenderLightFrameData lights;lights.prepared=true;lights.punctualShadowMapWidth=32;
         lights.directionalLights.resize(1);
         auto& sun=lights.directionalLights[0];sun={};sun.m_Direction={1,0,0};sun.m_Color={2,3,4};sun.m_Intensity=1;
@@ -2851,9 +2875,9 @@ namespace
         std::array<uint32_t,rays*2> lightingOrder{};
         for(uint32_t i=0;i<rays;++i)lightingOrder[rays+i]=i;
         const void* initial[]={&world,&zero,&zero,pages.data(),voxels.data(),&material,&material,scatter.data(),
-            distances.data(),normals.data(),radiance.data(),emission.data(),albedo.data(),state.data(),work.data(),layout.data(),lightData.data(),&zero,cookies.data(),lightingMeta.data(),lightingOrder.data()};
+            distances.data(),normals.data(),radiance.data(),emission.data(),albedo.data(),state.data(),work.data(),layout.data(),lightData.data(),&zero,cookies.data(),lightingMeta.data(),lightingOrder.data(),topology.data()};
         const size_t sizes[]={sizeof(world),16,16,sizeof(pages),sizeof(voxels),16,16,sizeof(scatter),sizeof(distances),
-            sizeof(normals),sizeof(radiance),sizeof(emission),sizeof(albedo),sizeof(state),sizeof(work),sizeof(layout),lightData.size(),16,sizeof(cookies),sizeof(lightingMeta),sizeof(lightingOrder)};
+            sizeof(normals),sizeof(radiance),sizeof(emission),sizeof(albedo),sizeof(state),sizeof(work),sizeof(layout),lightData.size(),16,sizeof(cookies),sizeof(lightingMeta),sizeof(lightingOrder),sizeof(topology)};
         for(size_t i=0;i<buffers.size();++i)
             Check(buffers[i].CreatVulkanBuffer(device.GetLogicDevice(),sizes[i],VK_FORMAT_UNDEFINED,
                 i==0||i==17?VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT:VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -2892,7 +2916,8 @@ namespace
             {39,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}},resources.layouts[0]),"Sun global layout failed");
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for(uint32_t binding:{0u,1u,2u,3u,10u,13u,14u,15u,17u,18u,19u})
-            bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,binding==13?kGIMaximumRegionCount:1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
+            bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,binding==15?GI_PROBE_LAYOUT_BUFFER_COUNT:
+                binding==13?kGIMaximumRegionCount:1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         for(uint32_t binding:{4u,8u,9u,11u,12u,16u,24u})
             bindings.push_back({binding,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,binding==9?2u:(binding==11||binding==12||binding==24)?kGIMaximumRegionCount:1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         Check(manager->CreateDesciptorSetLayout(bindings,resources.layouts[1]),"Sun shading layout failed");
@@ -2909,8 +2934,12 @@ namespace
             std::vector<VkDescriptorImageInfo>(VANS_LIGHT_COOKIE_COUNT,{initialCookie.GetSampler(),initialCookie.GetImageView(),initialCookie.GetImageLayout()}));
         const std::array<uint32_t,8> shadingBindings{0,1,2,3,10,13,14,15};
         for(size_t i=0;i<shadingBindings.size();++i)
-            manager->WriteBufferDescriptor(resources.sets[1],shadingBindings[i],VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                std::vector<VkDescriptorBufferInfo>(i==5?kGIMaximumRegionCount:1,{buffers[8+i].GetNativeBuffer(),0,sizes[8+i]}));
+        {
+            auto infos=std::vector<VkDescriptorBufferInfo>(i==5?kGIMaximumRegionCount:1,
+                {buffers[8+i].GetNativeBuffer(),0,sizes[8+i]});
+            if(shadingBindings[i]==15)infos.push_back({buffers[21].GetNativeBuffer(),0,sizes[21]});
+            manager->WriteBufferDescriptor(resources.sets[1],shadingBindings[i],VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,infos);
+        }
         for(uint32_t i=0;i<2;++i)manager->WriteBufferDescriptor(resources.sets[1],17+i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             {{buffers[19+i].GetNativeBuffer(),0,sizes[19+i]}});
         manager->WriteBufferDescriptor(resources.sets[1],19,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -3158,7 +3187,7 @@ namespace
         manager->UpdateDescriptorSets();
         layout[5]=glm::floatBitsToUint(glm::vec4(-1,-1,-1,2));
         layout[6]=glm::floatBitsToUint(glm::vec4(2,2,2,0));
-        layout[10]=glm::floatBitsToUint(glm::vec4(0,0,0,2));
+        topology[0]=glm::floatBitsToUint(glm::vec4(0,0,0,2));
         const glm::vec4 skyScale(1,0,0,0);
         Check(buffers[17].SetBufferData(&skyScale,0,sizeof(skyScale)),"Transport sky intensity upload failed");
         for(bool useWorld:{false,true})for(uint32_t test=0;test<9;++test)
@@ -3170,10 +3199,10 @@ namespace
             if(test==6)state[3]=glm::floatBitsToUint(glm::vec4(0,0,0,1));
             if(test==7 || test==8)state[0]=glm::floatBitsToUint(glm::vec4(0));
             layout[7].x=test>=5?2u:1u;layout[8].w=test>=5?2u:1u;
-            layout[10]=glm::floatBitsToUint(glm::vec4(test>=5?-.5f:0.0f,0,0,2));
-            layout[12]=glm::floatBitsToUint(glm::vec4(.5f,0,0,2));
+            topology[0]=glm::floatBitsToUint(glm::vec4(test>=5?-.5f:0.0f,0,0,2));
+            topology[2]=glm::floatBitsToUint(glm::vec4(.5f,0,0,2));
             distances.fill(-1);radiance.fill(half({0,0,0,1}));
-            for(size_t i:{size_t(7),size_t(8),size_t(10),size_t(13),size_t(15)})
+            for(size_t i:{size_t(7),size_t(8),size_t(10),size_t(13),size_t(15),size_t(21)})
                 Check(buffers[i].SetBufferData(initial[i],0,sizes[i]),"Finite transport input upload failed");
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Finite transport begin failed");
             const auto clear=[&](VansVKImage& image,glm::vec4 value,VkImageLayout finalLayout)
@@ -3702,21 +3731,23 @@ bool TestGIDirectionalResourcesGpuContract()
             shaders.RegisterComputeShader(name,std::string("EngineAssets/Shaders/")+name);
         shaders.RegisterComputeShaderFile("SSGIAdvanceLighting","EngineAssets/Shaders/SSGI","SSGIAdvanceLighting.comp");
         shaders.RegisterComputeShader("SSGIAtrous","EngineAssets/Shaders/SSGIAtrous",sizeof(VansSSGIAtrousPushConstants));
+        shaders.RegisterComputeShaderFile("SSGIClipmapFilter","EngineAssets/Shaders/SSGI","SSGIClipmapFilter.comp");
         shaders.RegisterComputeShaderFile("SSGIDirectionalProbeCache","EngineAssets/Shaders/SSGIProbeCache","SSGIDirectionalProbeCache.comp");
         shaders.RegisterComputeShaderFile("SSGIDirectionalReconstruct","EngineAssets/Shaders/SSGI","SSGIDirectionalReconstruct.comp");
         shaders.RegisterComputeShaderFile("SSGIPartitionProbeCache","EngineAssets/Shaders/SSGIProbeCache","SSGIPartitionProbeCache.comp",sizeof(uint32_t));
         shaders.RegisterComputeShaderFile("SSGIPartitionReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionReconstruct.comp",sizeof(uint32_t));
+        shaders.RegisterComputeShaderFile("SSGIPartitionIrradianceReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionIrradianceReconstruct.comp",sizeof(uint32_t));
         shaders.RegisterComputeShaderFile("SSGIPartitionScreenReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionScreenReconstruct.comp");
         shaders.RegisterComputeShaderFile("SSGIPartitionWorldFallbackReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionWorldFallbackReconstruct.comp");
         shaders.RegisterComputeShaderFile("SSGIReconstructCompare","EngineAssets/Shaders/SSGI","SSGIReconstructCompare.comp");
         Check(shaders.LoadAll(std::filesystem::current_path().generic_string()+"/",
             std::filesystem::current_path()/"Library/Artifacts/Shaders",device.GetLogicDevice()),"Directional resource shaders unavailable");
-        VansRuntimeRenderTextureManager textures;VansVKSSGI active;
+        VansVKSSGI active;
         struct OwnerLifetime
         {
-            VansVKDevice& device;VansVKSSGI& owner;VansRuntimeRenderTextureManager& textures;VansShaderManager& shaders;
-            ~OwnerLifetime(){device.WaitForDevice();owner.Destroy(device.GetLogicDevice(),textures);shaders.Clear();}
-        } ownerLifetime{device,active,textures,shaders};
+            VansVKDevice& device;VansVKSSGI& owner;VansShaderManager& shaders;
+            ~OwnerLifetime(){device.WaitForDevice();owner.Destroy(device.GetLogicDevice());shaders.Clear();}
+        } ownerLifetime{device,active,shaders};
         auto& command=device.GetImmediateGraphicsCommandBuffer();
         const auto before=device.QueryGpuMemorySnapshot().allocationBytes;
         struct ScopedEnvironment
@@ -3754,71 +3785,135 @@ bool TestGIDirectionalResourcesGpuContract()
                 Check(!buffer.GetNativeBuffer() && buffer.GetBufferSize()==0,"Unselected split path allocated a mask");
         };
         VansGISettings settings;NormalizeGISettings(settings);
-        active.Initialize(device,command,textures,settings,64,64);
+        active.Initialize(device,command,settings,64,64);
         checkNoSplit(active);
         checkDemandList(active,0);
-        auto* oldCache=textures.Get(VansVKSSGI::TextureProbeCacheRadiance);
-        Check(oldCache && oldCache->GetImage().GetImageCreateInfo().arrayLayers==1 && !active.directional &&
-            !textures.Has(VansVKSSGI::TextureDirectionalRadianceB),"Unselected directional resources were initialized");
+        auto* oldCache=active.GetImage(VansVKSSGI::Image::ClipmapBaseline);
+        Check(oldCache && oldCache->GetImageCreateInfo().arrayLayers==1 && !active.directional &&
+            !active.GetImage(VansVKSSGI::Image::DirectionalRadianceB),"Unselected directional resources were initialized");
         const auto originalBytes=device.QueryGpuMemorySnapshot().allocationBytes;
         auto fixed=settings;fixed.mode=VansGIMode::FixedWorldDDGI;
         for(const char* mode:{"","0"})
         {
             splitMode.Set(mode);
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
-            candidate.Initialize(device,command,pending,fixed,65,37,false);
-            active.CommitReplacement(device.GetLogicDevice(),candidate,pending,textures);
+            VansVKSSGI candidate;
+            candidate.Initialize(device,command,fixed,65,37,false);
+            active.CommitReplacement(device,candidate);
             checkNoSplit(active);
+            Check(active.irradianceWorldFallback && active.shader==shaders.FindComputeShader("SSGIPartitionIrradianceReconstruct"),
+                "Default/explicit-off split mode did not publish the normal irradiance program");
             checkDemandList(active,VansVKSSGI::WorldDemandHeaderBytes+65u*37u*sizeof(uint32_t));
         }
         {
             auto probeOnly=fixed;
             probeOnly.probeOnlyDeferredOutput=true;
             compactDemand.Set("1");
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
-            candidate.Initialize(device,command,pending,probeOnly,65,37,false);
-            active.CommitReplacement(device.GetLogicDevice(),candidate,pending,textures);
+            VansVKSSGI candidate;
+            candidate.Initialize(device,command,probeOnly,65,37,false);
+            active.CommitReplacement(device,candidate);
             checkDemandList(active,VansVKSSGI::WorldDemandHeaderBytes+65u*37u*sizeof(uint32_t));
 
             compactDemand.Set("0");
-            candidate.Initialize(device,command,pending,fixed,65,37,false);
-            active.CommitReplacement(device.GetLogicDevice(),candidate,pending,textures);
+            candidate.Initialize(device,command,fixed,65,37,false);
+            active.CommitReplacement(device,candidate);
             checkDemandList(active,0);
         }
-        Check(active.shader==shaders.FindComputeShader("SSGIPartitionReconstruct"),"Default partition path did not retain direct reconstruction");
-        const auto directImage=textures.Get(VansVKSSGI::TextureProbeCacheRadiance)->GetImage().GetImage();
+        Check(active.irradianceWorldFallback && active.shader==shaders.FindComputeShader("SSGIPartitionIrradianceReconstruct"),
+            "Default partition path did not select normal irradiance reconstruction");
+        const auto directImage=active.GetImage(VansVKSSGI::Image::ProbeCacheRadiance)->GetImage();
+        const auto directRawImage=active.GetImage(VansVKSSGI::Image::Result)->GetImage();
         const auto directBytes=device.QueryGpuMemorySnapshot().allocationBytes;
+        const auto directSets=active.sets;
+        const auto directLayout=active.layout;
+        const auto checkProgramOnlyResources=[&]()
+        {
+            Check(active.GetImage(VansVKSSGI::Image::ProbeCacheRadiance)->GetImage()==directImage &&
+                active.GetImage(VansVKSSGI::Image::Result)->GetImage()==directRawImage &&
+                active.sets==directSets && active.layout==directLayout &&
+                device.QueryGpuMemorySnapshot().allocationBytes==directBytes,
+                "Program selection rebuilt textures, descriptors, or GPU allocations");
+        };
+        for(bool reference:{true,false})
+        {
+            auto selected=fixed;selected.fullAngularWorldFallbackReference=reference;
+            auto* oldProgram=active.shader;const bool oldMode=active.irradianceWorldFallback;
+            active.reconstructionRecordedFrame=91u;active.reconstructionRecordedSlot=1u;
+            const auto prepared=active.PrepareProgramSelection(selected);
+            Check(active.shader==oldProgram && active.irradianceWorldFallback==oldMode &&
+                active.reconstructionRecordedFrame==91u && active.reconstructionRecordedSlot==1u,
+                "Preparing a program selection mutated the live owner or recorded raw identity");
+            checkProgramOnlyResources();
+            active.CommitProgramSelection(prepared);
+            Check(active.irradianceWorldFallback==!reference && active.shader==shaders.FindComputeShader(
+                    reference?"SSGIPartitionReconstruct":"SSGIPartitionIrradianceReconstruct") &&
+                active.reconstructionRecordedFrame==0u && active.reconstructionRecordedSlot==UINT32_MAX,
+                "Program-only mode switch selected the wrong shader or retained stale raw identity");
+            checkProgramOnlyResources();
+        }
+        {
+            active.reconstructionRecordedFrame=92u;active.reconstructionRecordedSlot=0u;
+            active.CommitProgramSelection(active.PrepareProgramSelection(fixed));
+            Check(active.reconstructionRecordedFrame==92u && active.reconstructionRecordedSlot==0u,
+                "Unchanged program selection invalidated an otherwise valid raw identity");
+            auto reference=fixed;reference.fullAngularWorldFallbackReference=true;
+            const auto cancelled=active.PrepareProgramSelection(reference);
+            Check(cancelled.shader==shaders.FindComputeShader("SSGIPartitionReconstruct") &&
+                active.irradianceWorldFallback && active.shader==shaders.FindComputeShader("SSGIPartitionIrradianceReconstruct"),
+                "Discarding a prepared selection changed the live normal program");
+            checkProgramOnlyResources();
+            active.CommitProgramSelection(cancelled);
+            device.WaitForDevice();
+            // The unselected normal program has no published consumer in this fixture.
+            shaders.RemoveUnpublishedShaderAtIdle("SSGIPartitionIrradianceReconstruct");
+            bool rejected=false;
+            try{(void)active.PrepareProgramSelection(fixed);}catch(const std::exception&){rejected=true;}
+            Check(rejected && !active.irradianceWorldFallback &&
+                active.shader==shaders.FindComputeShader("SSGIPartitionReconstruct"),
+                "A missing normal program was not rejected before changing the live owner");
+            checkProgramOnlyResources();
+            shaders.RegisterComputeShaderFile("SSGIPartitionIrradianceReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionIrradianceReconstruct.comp",sizeof(uint32_t));
+            Check(shaders.LoadAll(std::filesystem::current_path().generic_string()+"/",
+                std::filesystem::current_path()/"Library/Artifacts/Shaders",device.GetLogicDevice()),
+                "Normal program restore after rejected preparation failed");
+            active.CommitProgramSelection(active.PrepareProgramSelection(fixed));
+            Check(active.irradianceWorldFallback && active.shader==shaders.FindComputeShader("SSGIPartitionIrradianceReconstruct"),
+                "Normal program could not be prepared after restoring its resource");
+            checkProgramOnlyResources();
+        }
         splitMode.Set("1");
         for(uint32_t failurePoint=1;failurePoint<=4;++failurePoint)
         {
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
+            VansVKSSGI candidate;
             LateAllocationFailure failure(failurePoint);bool rejected=false;
-            try{candidate.Initialize(device,command,pending,fixed,65,37,false);}
+            try{candidate.Initialize(device,command,fixed,65,37,false);}
             catch(const std::exception&){rejected=true;}
-            candidate.Destroy(device.GetLogicDevice(),pending);active.RefreshMemory(textures);
+            candidate.Destroy(device.GetLogicDevice());
+            Check(!candidate.irradianceWorldFallback,"Failed candidate release retained its prepared world fallback mode");
             checkNoSplit(candidate);checkNoSplit(active);
             Check(rejected && injectedFailures==1 && layoutCalls==failurePoint && createdViews>0 && candidateViews.empty(),
                 "SSGI descriptor allocation failure leaked or was not rejected");
-            Check(active.partitioned && textures.Get(VansVKSSGI::TextureProbeCacheRadiance)->GetImage().GetImage()==directImage &&
+            Check(active.partitioned && active.irradianceWorldFallback &&
+                active.shader==shaders.FindComputeShader("SSGIPartitionIrradianceReconstruct") &&
+                active.GetImage(VansVKSSGI::Image::ProbeCacheRadiance)->GetImage()==directImage &&
                 device.QueryGpuMemorySnapshot().allocationBytes==directBytes,
                 "Failed directional candidate replaced old resources or retained allocations");
         }
         {
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
-            candidate.Initialize(device,command,pending,fixed,65,37,false);
-            active.CommitReplacement(device.GetLogicDevice(),candidate,pending,textures);
+            VansVKSSGI candidate;
+            candidate.Initialize(device,command,fixed,65,37,false);
+            active.CommitReplacement(device,candidate);
         }
-        auto* cache=textures.Get(VansVKSSGI::TextureProbeCacheRadiance);auto* raw=textures.Get(VansVKSSGI::TextureResult);
-        auto* historyB=textures.Get(VansVKSSGI::TextureDirectionalRadianceB);
-        Check(active.directional && active.directionalIdentitySampler && cache && raw && cache->GetWidth()==5 && cache->GetHeight()==3 &&
-            raw->GetWidth()==65 && raw->GetHeight()==37 && historyB,"Directional candidate did not publish selected resources");
+        auto* cache=active.GetImage(VansVKSSGI::Image::ProbeCacheRadiance);auto* raw=active.GetImage(VansVKSSGI::Image::Result);
+        auto* historyB=active.GetImage(VansVKSSGI::Image::DirectionalRadianceB);
+        Check(active.directional && active.directionalIdentitySampler && cache && raw && cache->GetImageDimension().width==5 && cache->GetImageDimension().height==3 &&
+            raw->GetImageDimension().width==65 && raw->GetImageDimension().height==37 && historyB,"Directional candidate did not publish selected resources");
         for(auto* history:{cache,historyB})
-            Check(history->GetImage().GetImageCreateInfo().arrayLayers==VansVKSSGI::GuideRootCount &&
-                history->GetImage().GetImageCreateInfo().format==VK_FORMAT_R32_SFLOAT,
+            Check(history->GetImageCreateInfo().arrayLayers==VansVKSSGI::GuideRootCount &&
+                history->GetImageCreateInfo().format==VK_FORMAT_R32_SFLOAT,
                 "Partition history must allocate one R32F guide per root in both slots");
-        Check(active.partitioned && textures.Has(VansVKSSGI::TexturePartitionRadiance) && textures.Has(VansVKSSGI::TexturePartitionLeaves) &&
-            textures.Get(VansVKSSGI::TexturePartitionRadiance)->GetImage().GetImageCreateInfo().arrayLayers==32 &&
-            textures.Get(VansVKSSGI::TexturePartitionLeaves)->GetImage().GetImageCreateInfo().format==VK_FORMAT_R32_UINT,
+        Check(active.partitioned && active.GetImage(VansVKSSGI::Image::PartitionRadiance) && active.GetImage(VansVKSSGI::Image::PartitionLeaves) &&
+            active.GetImage(VansVKSSGI::Image::PartitionRadiance)->GetImageCreateInfo().arrayLayers==32 &&
+            active.GetImage(VansVKSSGI::Image::PartitionLeaves)->GetImageCreateInfo().format==VK_FORMAT_R32_UINT,
             "Partition candidate did not own its compact direction resources");
         Check(active.splitReconstruction && active.shader==shaders.FindComputeShader("SSGIPartitionScreenReconstruct") &&
             active.worldFallbackShader==shaders.FindComputeShader("SSGIPartitionWorldFallbackReconstruct") &&
@@ -3831,44 +3926,79 @@ bool TestGIDirectionalResourcesGpuContract()
         Check(device.QueryGpuMemorySnapshot().allocationBytes==directBytes+maskAllocations,
             "Split path changed allocations beyond its owned frame-slot masks");
         checkNoValidation(active);
-        Check(!textures.Has(VansVKSSGI::TextureSplitReferenceRaw),"Performance split path allocated diagnostic reference raw");
+        Check(!active.GetImage(VansVKSSGI::Image::SplitReferenceRaw),"Performance split path allocated diagnostic reference raw");
         for(const auto& buffer:active.directionalStats)
             Check(buffer.GetBufferSize()==sizeof(std::array<uint32_t,VansVKSSGI::DirectionalStatisticsWordCount>),
                 "Split reconstruction changed the directional statistics ABI");
         Check(device.GetGIMemorySnapshot().ssgi.AllocationBytes()==device.QueryGpuMemorySnapshot().allocationBytes-before,
             "Directional resource accounting differs from actual allocations");
         const auto splitBytes=device.QueryGpuMemorySnapshot().allocationBytes;
-        const auto splitImage=raw->GetImage().GetImage();
+        const auto splitImage=raw->GetImage();
         splitValidation.Set("1");
         for(uint32_t failurePoint=1;failurePoint<=6;++failurePoint)
         {
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
+            VansVKSSGI candidate;
             LateAllocationFailure failure(failurePoint);bool rejected=false;
-            try{candidate.Initialize(device,command,pending,fixed,65,37,false);}
+            try{candidate.Initialize(device,command,fixed,65,37,false);}
             catch(const std::exception&){rejected=true;}
-            candidate.Destroy(device.GetLogicDevice(),pending);active.RefreshMemory(textures);
+            candidate.Destroy(device.GetLogicDevice());
             checkNoSplit(candidate);checkNoValidation(active);
             Check(rejected && injectedFailures==1 && layoutCalls==failurePoint && createdViews>0 && candidateViews.empty(),
                 "Split validation descriptor failure leaked candidate views or was not rejected");
-            Check(!pending.Has(VansVKSSGI::TextureSplitReferenceRaw) && !textures.Has(VansVKSSGI::TextureSplitReferenceRaw) &&
-                textures.Get(VansVKSSGI::TextureResult)->GetImage().GetImage()==splitImage &&
+            Check(!candidate.GetImage(VansVKSSGI::Image::SplitReferenceRaw) && !active.GetImage(VansVKSSGI::Image::SplitReferenceRaw) &&
+                active.GetImage(VansVKSSGI::Image::Result)->GetImage()==splitImage &&
                 device.QueryGpuMemorySnapshot().allocationBytes==splitBytes,
                 "Failed diagnostic candidate replaced the performance owner or retained allocations");
         }
         {
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
-            candidate.Initialize(device,command,pending,fixed,65,37,false);
-            const auto referenceImage=pending.Get(VansVKSSGI::TextureSplitReferenceRaw)->GetImage().GetImage();
-            active.CommitReplacement(device.GetLogicDevice(),candidate,pending,textures);
-            Check(textures.Has(VansVKSSGI::TextureSplitReferenceRaw) && !pending.Has(VansVKSSGI::TextureSplitReferenceRaw) &&
-                textures.Get(VansVKSSGI::TextureSplitReferenceRaw)->GetImage().GetImage()==referenceImage,
+            VansVKSSGI candidate;
+            candidate.Initialize(device,command,fixed,65,37,false);
+            const auto referenceImage=candidate.GetImage(VansVKSSGI::Image::SplitReferenceRaw)->GetImage();
+            active.CommitReplacement(device,candidate);
+            Check(active.GetImage(VansVKSSGI::Image::SplitReferenceRaw) && !candidate.GetImage(VansVKSSGI::Image::SplitReferenceRaw) &&
+                active.GetImage(VansVKSSGI::Image::SplitReferenceRaw)->GetImage()==referenceImage,
                 "Diagnostic commit did not transfer its independently owned reference image");
         }
-        Check(active.splitValidationEnabled && active.referenceReconstructShader==shaders.FindComputeShader("SSGIPartitionReconstruct") &&
-            active.splitReferenceSets.size()==active.sets.size(),"Diagnostic direct reference shader/descriptor ownership differs");
+        Check(active.splitValidationEnabled && active.irradianceWorldFallback &&
+            active.referenceReconstructShader==shaders.FindComputeShader("SSGIPartitionIrradianceReconstruct") &&
+            active.splitReferenceSets.size()==active.sets.size(),"Diagnostic normal-mode reference shader/descriptor ownership differs");
+        {
+            const auto splitRaw=active.GetImage(VansVKSSGI::Image::Result)->GetImage();
+            const auto splitDescriptors=active.splitReferenceSets;
+            const auto allocated=device.QueryGpuMemorySnapshot().allocationBytes;
+            for(bool reference:{true,false})
+            {
+                auto selected=fixed;selected.fullAngularWorldFallbackReference=reference;
+                const auto prepared=active.PrepareProgramSelection(selected);
+                active.CommitProgramSelection(prepared);
+                Check(active.shader==shaders.FindComputeShader("SSGIPartitionScreenReconstruct") &&
+                    active.referenceReconstructShader==shaders.FindComputeShader(reference?
+                        "SSGIPartitionReconstruct":"SSGIPartitionIrradianceReconstruct") &&
+                    active.irradianceWorldFallback==!reference,
+                    "Split validation did not select the reference program for the published world fallback mode");
+                Check(active.GetImage(VansVKSSGI::Image::Result)->GetImage()==splitRaw &&
+                    active.splitReferenceSets==splitDescriptors && device.QueryGpuMemorySnapshot().allocationBytes==allocated,
+                    "Split reference mode switch recreated resources");
+            }
+            device.WaitForDevice();
+            shaders.RemoveUnpublishedShaderAtIdle("SSGIPartitionReconstruct");
+            auto reference=fixed;reference.fullAngularWorldFallbackReference=true;
+            bool rejected=false;
+            try{(void)active.PrepareProgramSelection(reference);}catch(const std::exception&){rejected=true;}
+            Check(rejected && active.irradianceWorldFallback &&
+                active.shader==shaders.FindComputeShader("SSGIPartitionScreenReconstruct") &&
+                active.referenceReconstructShader==shaders.FindComputeShader("SSGIPartitionIrradianceReconstruct") &&
+                active.GetImage(VansVKSSGI::Image::Result)->GetImage()==splitRaw &&
+                active.splitReferenceSets==splitDescriptors && device.QueryGpuMemorySnapshot().allocationBytes==allocated,
+                "Missing split reference program changed the live selection/resources");
+            shaders.RegisterComputeShaderFile("SSGIPartitionReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionReconstruct.comp",sizeof(uint32_t));
+            Check(shaders.LoadAll(std::filesystem::current_path().generic_string()+"/",
+                std::filesystem::current_path()/"Library/Artifacts/Shaders",device.GetLogicDevice()),
+                "Generic split-reference program restore failed");
+        }
         Check(active.reconstructCompareShader==shaders.FindComputeShader("SSGIReconstructCompare") && active.reconstructCompareLayout &&
             active.reconstructCompareSets.size()==active.sets.size(),"Diagnostic comparison shader/descriptors are missing");
-        VkDeviceSize diagnosticAllocations=textures.Get(VansVKSSGI::TextureSplitReferenceRaw)->GetImage().GetAllocationSize();
+        VkDeviceSize diagnosticAllocations=active.GetImage(VansVKSSGI::Image::SplitReferenceRaw)->GetAllocationSize();
         for(uint32_t slot=0;slot<active.splitReferenceStats.size();++slot)
         {
             const auto& buffer=active.splitReferenceStats[slot];
@@ -3890,7 +4020,7 @@ bool TestGIDirectionalResourcesGpuContract()
             device.GetGIMemorySnapshot().ssgi.AllocationBytes()==device.QueryGpuMemorySnapshot().allocationBytes-before,
             "Diagnostic resource allocation accounting differs from its reference image and per-slot64B counters");
         constexpr uint64_t referenceSerial=0x12345678abcdef01ull;
-        active.BeginDirectionalStats(0u,referenceSerial);
+        active.BeginSamplingStats(0u,referenceSerial);
         std::array<uint32_t,VansVKSSGI::DirectionalStatisticsWordCount> expectedStats{};
         expectedStats[0]=uint32_t(referenceSerial);expectedStats[1]=uint32_t(referenceSerial>>32u);expectedStats[2]=31u;
         for(const auto* buffer:{&active.directionalStats[0],&active.splitReferenceStats[0]})
@@ -3906,7 +4036,7 @@ bool TestGIDirectionalResourcesGpuContract()
             "Comparison owner did not start a fresh resource-commit generation");
         const auto retireComparison=[&](uint32_t slot,uint64_t serial,bool badIdentity,bool incomplete,bool mismatch)
         {
-            active.BeginDirectionalStats(slot,serial);
+            active.BeginSamplingStats(slot,serial);
             std::array<uint32_t,VansVKSSGI::ComparisonWordCount> data{};
             data[0]=uint32_t(serial)+(badIdentity?1u:0u);data[1]=uint32_t(serial>>32u);
             data[2]=65u;data[3]=37u;data[4]=65u*37u-(incomplete?1u:0u);
@@ -3914,7 +4044,7 @@ bool TestGIDirectionalResourcesGpuContract()
             Check(active.splitComparisonStats[slot].SetBufferData(data.data(),0,sizeof(data)),"Host comparison-result fixture upload failed");
             VansSSGIFrameWork work;work.splitValidationEnabled=true;work.splitReconstruction=true;
             work.reconstructionFrameSlot=slot;work.reconstructedPixels=65u*37u;
-            active.ReadDirectionalStats(slot,serial,work);
+            active.ReadSamplingStats(slot,serial,work);
         };
         retireComparison(0u,referenceSerial,false,false,false);
         {
@@ -3944,9 +4074,9 @@ bool TestGIDirectionalResourcesGpuContract()
         retireComparison(0u,referenceSerial,false,false,false);
         Check(active.GetReconstructionComparisonTotals().retiredFrames==4,"Older duplicate serial was accepted after a newer slot retirement");
         {
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
-            candidate.Initialize(device,command,pending,fixed,65,37,false);
-            active.CommitReplacement(device.GetLogicDevice(),candidate,pending,textures);
+            VansVKSSGI candidate;
+            candidate.Initialize(device,command,fixed,65,37,false);
+            active.CommitReplacement(device,candidate);
             const auto& totals=active.GetReconstructionComparisonTotals();
             Check(totals.resourceCommitGeneration!=0 && totals.resourceCommitGeneration!=comparisonGeneration &&
                 totals.frames==0 && totals.retiredFrames==0 && totals.incompleteFrames==0 &&
@@ -3958,38 +4088,40 @@ bool TestGIDirectionalResourcesGpuContract()
         splitValidation.Set("0");
         {
             auto reference=fixed;reference.fullAngularScreenReference=true;
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
-            candidate.Initialize(device,command,pending,reference,64,64,false);
-            active.CommitReplacement(device.GetLogicDevice(),candidate,pending,textures);
+            VansVKSSGI candidate;
+            candidate.Initialize(device,command,reference,64,64,false);
+            active.CommitReplacement(device,candidate);
         }
         checkNoSplit(active);
-        Check(active.directional && !active.partitioned && !textures.Has(VansVKSSGI::TexturePartitionRadiance) &&
-            !textures.Has(VansVKSSGI::TexturePartitionLeaves) && textures.Has(VansVKSSGI::TextureDirectionalRadianceB),
+        Check(active.directional && !active.partitioned && active.irradianceWorldFallback &&
+            active.shader==shaders.FindComputeShader("SSGIDirectionalReconstruct") && !active.GetImage(VansVKSSGI::Image::PartitionRadiance) &&
+            !active.GetImage(VansVKSSGI::Image::PartitionLeaves) && active.GetImage(VansVKSSGI::Image::DirectionalRadianceB),
             "Full angular reference retained partition-only resources");
         for(uint32_t i=0;i<2u;++i)
         {
-            const auto info=textures.Get(active.ProbeHistoryTexture(i))->GetImage().GetImageCreateInfo();
+            const auto info=active.GetImage(active.ProbeHistoryImage(i))->GetImageCreateInfo();
             Check(info.arrayLayers==VansVKSSGI::DirectionalCount && info.format==VK_FORMAT_R16G16B16A16_SFLOAT,
                 "Full angular reference must retain the complete radiance history");
         }
         Check(device.GetGIMemorySnapshot().ssgi.AllocationBytes()==device.QueryGpuMemorySnapshot().allocationBytes-before,
             "Full angular reference accounting differs from actual allocations");
         {
-            VansVKSSGI candidate;VansRuntimeRenderTextureManager pending;
-            candidate.Initialize(device,command,pending,settings,64,64,false);
-            active.CommitReplacement(device.GetLogicDevice(),candidate,pending,textures);
+            VansVKSSGI candidate;
+            candidate.Initialize(device,command,settings,64,64,false);
+            active.CommitReplacement(device,candidate);
         }
         checkNoSplit(active);
-        Check(!active.directional && !active.directionalIdentitySampler && !textures.Has(VansVKSSGI::TextureDirectionalRadianceB) &&
-            !textures.Has(VansVKSSGI::TextureDirectionalIdentityA) && !textures.Has(VansVKSSGI::TextureDirectionalIdentityB) &&
-            !textures.Has(VansVKSSGI::TexturePartitionRadiance) && !textures.Has(VansVKSSGI::TexturePartitionLeaves) &&
+        Check(!active.directional && !active.irradianceWorldFallback && !active.directionalIdentitySampler && !active.GetImage(VansVKSSGI::Image::DirectionalRadianceB) &&
+            !active.GetImage(VansVKSSGI::Image::DirectionalIdentityA) && !active.GetImage(VansVKSSGI::Image::DirectionalIdentityB) &&
+            !active.GetImage(VansVKSSGI::Image::PartitionRadiance) && !active.GetImage(VansVKSSGI::Image::PartitionLeaves) &&
             device.QueryGpuMemorySnapshot().allocationBytes==originalBytes,"Switching back retained new-mode resources");
-        active.Destroy(device.GetLogicDevice(),textures);
+        active.Destroy(device.GetLogicDevice());
         checkNoSplit(active);
+        Check(!active.irradianceWorldFallback,"Destroyed SSGI owner retained the prepared world fallback mode");
         Check(device.QueryGpuMemorySnapshot().allocationBytes==before && device.GetGIMemorySnapshot().ssgi.AllocationBytes()==0,
             "Directional resource owner release retained allocations");
         Check(errors==0,"Directional resource validation errors");
-        std::cout<<"GI_DIRECTIONAL_RESOURCES_GPU_PASS fourAllocationFailures=1 validationSixAllocationFailures=1 retainedOld=1 defaultDirectNoMask=1 splitOddMasks=1 independentReferenceCommit=1 comparison64B=1 stickyRetirementTotals=1 modeSwitch=1 partitionToReference=1 exactAllocationAccounting=1 release=1 validationErrors=0\n";
+        std::cout<<"GI_DIRECTIONAL_RESOURCES_GPU_PASS fourAllocationFailures=1 validationSixAllocationFailures=1 retainedOld=1 normalProgram=1 programOnlySwitchNoRebuild=1 cancelledSelection=1 missingProgramRejected=1 defaultDirectNoMask=1 splitOddMasks=1 independentReferenceCommit=1 comparison64B=1 stickyRetirementTotals=1 modeSwitch=1 partitionToReference=1 exactAllocationAccounting=1 release=1 validationErrors=0\n";
         return true;
     }
     catch(const std::exception& error)
@@ -4080,6 +4212,7 @@ static bool RunGIProbeResourcesGpuContract(bool sourceOverlayOnly, bool fixedWor
             shaders.RegisterComputeShader(name, std::string("EngineAssets/Shaders/") + name);
         shaders.RegisterComputeShaderFile("SSGIAdvanceLighting","EngineAssets/Shaders/SSGI","SSGIAdvanceLighting.comp");
         shaders.RegisterComputeShader("SSGIAtrous", "EngineAssets/Shaders/SSGIAtrous", sizeof(VansSSGIAtrousPushConstants));
+        shaders.RegisterComputeShaderFile("SSGIClipmapFilter","EngineAssets/Shaders/SSGI","SSGIClipmapFilter.comp");
         shaders.RegisterComputeShader("GIReceiverVisibilityPrepare", "EngineAssets/Shaders/GIReceiverVisibilityPrepare", 32);
         shaders.RegisterComputeShader("GIReceiverVisibilityReproject", "EngineAssets/Shaders/GIReceiverVisibilityReproject", 80);
         shaders.RegisterComputeShader("GIReceiverVisibilityInvalidate", "EngineAssets/Shaders/GIReceiverVisibilityInvalidate", 96);
@@ -4114,11 +4247,7 @@ static bool RunGIProbeResourcesGpuContract(bool sourceOverlayOnly, bool fixedWor
         VerifyPcgInstancePublication(*device);
         {
             auto scene = std::make_unique<VansScene>();
-            // 此测试只创建资源，不绑定或追踪几何；占位条目用于真实的布局容量。
-            for(uint32_t slot=0;slot<VansCommandRecordingConfig::MaximumFramesInFlight;++slot) scene->GetBLASVertexBuffers(slot).resize(1);
-            scene->GetTLASInstanceData() = {0};
-            scene->GetTLASInstanceMaterials() = {{0, 0.0f}};
-            scene->GetTLASInstanceGIEmission() = {glm::vec4(0)};
+            PublishProbeLayoutFixtureGeometry(*scene);
             VansGISettings settings;
 
             settings.regions = {GIProbeRegionDesc{}};
@@ -4256,7 +4385,7 @@ static bool RunGIProbeResourcesGpuContract(bool sourceOverlayOnly, bool fixedWor
             Check(!device->GetGIMemorySnapshot().Available() && device->GetGIMemorySnapshot().ActiveAllocationBytes() == 0,
                 "Consumer cleanup retained memory diagnostics");
             Check(device->GetGIMemorySnapshot().probes.world.bufferCapacityBytes==0,"Disabled field allocated world resources");
-            for(uint32_t slot=0;slot<VansCommandRecordingConfig::MaximumFramesInFlight;++slot) scene->GetBLASVertexBuffers(slot).clear();scene->GetTLASInstanceData().clear();scene->GetTLASInstanceMaterials().clear();scene->GetTLASInstanceGIEmission().clear();
+            scene->ReleaseRayTracingAS();
             auto worldSettings=settings;worldSettings.world.enabled=true;worldSettings.world.maxBricks=64;
             {
                 struct WorkerScope
@@ -4375,7 +4504,7 @@ static bool RunGIProbeResourcesGpuContract(bool sourceOverlayOnly, bool fixedWor
                     Check(vkCreateFence(feedback.device,&fenceInfo,nullptr,&feedback.fence)==VK_SUCCESS,"Cancelled GI fence creation failed");
                     gi.DiscardGIProbeUpdate(device->GetFrameRecordingSerial());
                     Check(!gi.NeedsResourceRebuild(),"Discard without a prepared frame dirtied valid world resources");
-                    gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},scene->GetMaterialManager()->m_SSGI.history,feedback.fence,{},device->GetFrameRecordingSerial());
+                    gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},device->GetSSGI().history,feedback.fence,{},device->GetFrameRecordingSerial());
                     gi.DiscardGIProbeUpdate(device->GetFrameRecordingSerial());
                     Check(gi.NeedsResourceRebuild(),"Cancelled publication retained trusted CPU page readiness");
                     Check(gi.CreateRayTracingResource(device.get(),&command, scene.get(), scene->GetRayTracingGeometry(), worldSettings, scene->GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());

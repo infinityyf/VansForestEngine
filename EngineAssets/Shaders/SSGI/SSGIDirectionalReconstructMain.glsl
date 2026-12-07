@@ -9,6 +9,9 @@
 #include "SSGIDirectionalCoverage.glsl"
 #include "SSGILightingConfidence.glsl"
 #include "SSGIDirectionalStats.glsl"
+#if defined(SSGI_IRRADIANCE_WORLD_FALLBACK_ONLY) && (!defined(SSGI_PARTITIONED) || defined(SSGI_SPLIT_SCREEN) || defined(SSGI_SPLIT_WORLD))
+#error Irradiance specialization requires direct partitioned reconstruction
+#endif
 #if defined(SSGI_SPLIT_SCREEN) && defined(SSGI_SPLIT_WORLD)
 #error Split reconstruction stages are mutually exclusive
 #endif
@@ -85,7 +88,11 @@ GIProbeState LoadDirectionalProbeState(uint region,uint address)
 #define GI_RECEIVER_BIAS_BINDING 27
 #include "../GIReceiverBias/GIReceiverBiasCommon.glsl"
 #include "../GI/GIReceiverVisibilityRead.glsl"
+#ifdef SSGI_IRRADIANCE_WORLD_FALLBACK_ONLY
+#include "../GI/GIProbeCommon.glsl"
+#else
 #include "SSGIDirectionalWorld.glsl"
+#endif
 #include "SSGIIrradianceFallback.glsl"
 #endif
 #ifndef SSGI_PARTITIONED
@@ -106,7 +113,11 @@ shared uvec4 pixelCounts[SSGI_RECONSTRUCT_GROUP_SIZE_X*SSGI_RECONSTRUCT_GROUP_SI
 
 bool SSGI_CanUseWorldIrradiance(vec3 position)
 {
+#ifdef SSGI_IRRADIANCE_WORLD_FALLBACK_ONLY
+    if(GI_LayoutRegionCount()==0u)return false;
+#else
     if(!(directionalReconstruction.x>0.5) || GI_LayoutRegionCount()==0u)return false;
+#endif
     vec3 minimum=GI_LayoutRegionMin(0u).xyz;
     return all(greaterThanEqual(position,minimum)) &&
         all(lessThanEqual(position,minimum+GI_LayoutRegionSize(0u).xyz));
@@ -224,7 +235,7 @@ void main()
         float footprint=0.0;
         vec3 geometry=normal;
         float material=round(texelFetch(inputMaterial,pixel,0).z);
-        float translucency=material==float(MATERIAL_ID_TREE)?clamp(normalData.w,0.0,1.0)*0.7:0.0;
+        float translucency=VansIsThinFoliageMaterial(material)?clamp(normalData.w,0.0,1.0)*0.7:0.0;
 #if defined(SSGI_PARTITIONED) && !defined(SSGI_SPLIT_RECONSTRUCT)
         vec4 prepared=vec4(-1.0);
         if(preparedWeightSlot==1u)prepared=texelFetch(preparedWeights[0],pixel,0);
@@ -267,6 +278,7 @@ void main()
         bool irradianceFallback=fallback && SSGI_CanUseWorldIrradiance(position.xyz);
         if(!irradianceFallback)
         {
+#ifndef SSGI_IRRADIANCE_WORLD_FALLBACK_ONLY
         SSGIDirectionalWorldStencil stencil,backStencil;
         stencil.known=1.0;
         bool needsBack=translucency>0.0 || dot(normal,geometry)<0.9999;
@@ -282,6 +294,10 @@ void main()
         }
 #ifndef SSGI_SPLIT_WORLD
         else for(uint tap=0u;tap<4u;++tap)weights[tap]/=support;
+#endif
+#else
+        // 当前模式的内部回退已走 E/pi；其余回退没有世界 stencil，只读取天空 L。
+        if(!fallback)for(uint tap=0u;tap<4u;++tap)weights[tap]/=support;
 #endif
 #endif
         vec3 front=vec3(0),back=vec3(0);float frontMass=0.0,backMass=0.0,confidence=0.0,response=0.0;
@@ -376,8 +392,12 @@ void main()
             vec3 radiance=vec3(0);vec2 signal=vec2(0);float known=1.0;
             if(fallback)
             {
+#ifdef SSGI_IRRADIANCE_WORLD_FALLBACK_ONLY
+                vec4 world=vec4(SampleSkyRadiance(inputSkyRadiance,omega),1.0);
+#else
                 vec4 world=needsBack && dot(omega,geometry)<0.0?
                     SSGI_SampleDirectionalWorld(backStencil,omega):SSGI_SampleDirectionalWorld(stencil,omega);
+#endif
                 if(!SSGI_IsFinite(world))world=vec4(0);
                 radiance=world.rgb;known=world.a;
             }
@@ -408,7 +428,11 @@ void main()
         vec3 value=mix(front,max(front,back),translucency);
         confidence/=max(frontMass,1e-6);response/=max(frontMass,1e-6);
 #ifndef SSGI_SPLIT_SCREEN
+#ifdef SSGI_IRRADIANCE_WORLD_FALLBACK_ONLY
+        if(fallback)response=0.0;
+#else
         if(fallback)response=max(stencil.visibilityResponse,needsBack?backStencil.visibilityResponse:0.0);
+#endif
 #endif
         float frontCoverage=availableFront/max(frontMass,1e-6);
         float backCoverage=availableBack/max(backMass,1e-6);

@@ -1,5 +1,6 @@
 #include "VansTransformStore.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 
@@ -20,6 +21,31 @@ std::vector<std::uint8_t> Vans::VansTransformStore::m_Dirty;
 std::vector<std::uint32_t> Vans::VansTransformStore::m_DirtyIds;
 std::queue<std::uint32_t> Vans::VansTransformStore::m_FreeIds;
 std::uint64_t Vans::VansTransformStore::m_Revision = 1u;
+std::mutex Vans::VansTransformStore::m_ObserverMutex;
+std::vector<std::pair<std::uint64_t, Vans::VansTransformStore::ValueChangeObserver>> Vans::VansTransformStore::m_ValueChangeObservers;
+std::uint64_t Vans::VansTransformStore::m_NextObserverToken = 1u;
+
+std::uint64_t Vans::VansTransformStore::AddValueChangeObserver(ValueChangeObserver observer)
+{
+    if (!observer) return 0u;
+    std::lock_guard<std::mutex> lock(m_ObserverMutex);
+    const auto token = m_NextObserverToken++;
+    m_ValueChangeObservers.emplace_back(token, std::move(observer));
+    return token;
+}
+
+void Vans::VansTransformStore::RemoveValueChangeObserver(std::uint64_t token)
+{
+    std::lock_guard<std::mutex> lock(m_ObserverMutex);
+    m_ValueChangeObservers.erase(std::remove_if(m_ValueChangeObservers.begin(), m_ValueChangeObservers.end(),
+        [token](const auto& entry) { return entry.first == token; }), m_ValueChangeObservers.end());
+}
+
+void Vans::VansTransformStore::PublishValueChange(std::uint32_t id, std::uint32_t generation)
+{
+    std::lock_guard<std::mutex> lock(m_ObserverMutex);
+    for (const auto& entry : m_ValueChangeObservers) entry.second(id, generation);
+}
 #ifdef _DEBUG
 std::unordered_set<std::uint32_t> Vans::VansTransformStore::m_AllocatedIds;
 #endif
@@ -50,6 +76,7 @@ std::uint32_t Vans::VansTransformStore::Allocate()
 #ifdef _DEBUG
 	m_AllocatedIds.insert(id);
 #endif
+	PublishValueChange(id, m_Generations[id]);
 	return id;
 }
 
@@ -61,6 +88,7 @@ void Vans::VansTransformStore::Release(std::uint32_t id)
 	const auto erasedCount = m_AllocatedIds.erase(id);
 	assert(erasedCount == 1 && "VansTransformStore::Release received an invalid id");
 #endif
+	const auto releasedGeneration = m_Generations[id];
 	std::uint32_t& generation = m_Generations[id];
 	++generation;
 	if (generation == 0)
@@ -70,6 +98,7 @@ void Vans::VansTransformStore::Release(std::uint32_t id)
 	// Preserve the frame-scoped dirty bit so same-frame slot reuse keeps the
 	// established physics synchronization behavior.
 	m_FreeIds.push(id);
+	PublishValueChange(id, releasedGeneration);
 }
 
 const Vans::VansTransform& Vans::VansTransformStore::Read(std::uint32_t id)
@@ -88,6 +117,7 @@ void Vans::VansTransformStore::Write(std::uint32_t id, const VansTransform& tran
 		return;
 	current = transform;
 	++m_ValueRevisions[id];
+	PublishValueChange(id, m_Generations[id]);
 }
 
 void Vans::VansTransformStore::MarkDirty(std::uint32_t id)

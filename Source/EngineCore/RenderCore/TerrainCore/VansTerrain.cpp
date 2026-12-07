@@ -708,14 +708,14 @@ namespace VansGraphics
     {
         const auto& frame = m_FrameResources.at(m_PreparedFrameSlot);
         sets.at(1)=m_DescriptorSets.at(m_PreparedFrameSlot);
+        const auto geometry = m_BasePatchMesh->GetDrawGeometry();
         auto bindGeometry = [&]()
         {
-            VkBuffer vertexBuffers[] = { m_BasePatchMesh->GetVertexBufferParameter().Buffer };
-            VkBuffer instanceBuffers[] = { frame.instances.GetNativeBuffer() };
-            VkDeviceSize offsets[] = { 0 };
-            cmd.BindVertexBuffers(0, 1, vertexBuffers, offsets);
-            cmd.BindVertexBuffers(1, 1, instanceBuffers, offsets);
-            cmd.BindIndexBuffer(m_BasePatchMesh->GetIndexBufferParameter().Buffer, 0, VK_INDEX_TYPE_UINT32);
+            const auto instances = frame.instances.GetNativeBuffer();
+            const VkDeviceSize instanceOffset = 0;
+            cmd.BindVertexBuffers(0, 1, &geometry.vertexBuffer, &geometry.vertexOffset);
+            cmd.BindVertexBuffers(1, 1, &instances, &instanceOffset);
+            cmd.BindIndexBuffer(geometry.indexBuffer, geometry.indexOffset, geometry.indexType);
             globalState.vertexInputAttributeDescriptions = &m_BasePatchMesh->m_VertexInputAttributeDescriptions;
             globalState.vertexInputBindingDescriptions = &m_BasePatchMesh->m_VertexInputBindingDescriptions;
         };
@@ -727,7 +727,7 @@ namespace VansGraphics
             cmd.EnsureGraphicsShader(*m_TerrainShader, globalState, layouts);
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_TerrainShader, 0, sets, {});
             cmd.BindGraphicsPipeline(*m_TerrainShader->GetGraphicsPipeline());
-            cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), frame.farCount, 0, 0, 0);
+            cmd.DrawIndexed(geometry.indexCount, frame.farCount, geometry.firstIndex, geometry.vertexBase, 0);
         }
 
         if (frame.nearCount > 0)
@@ -739,7 +739,7 @@ namespace VansGraphics
             globalState.vertexInputAttributeDescriptions = &m_BasePatchMesh->m_VertexInputAttributeDescriptions;
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_TerrainTessShader, 0, sets, {});
             cmd.BindGraphicsPipeline(*m_TerrainTessShader->GetGraphicsPipeline());
-            cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), frame.nearCount, 0, 0, frame.farCount);
+            cmd.DrawIndexed(geometry.indexCount, frame.nearCount, geometry.firstIndex, geometry.vertexBase, frame.farCount);
         }
     }
 
@@ -751,12 +751,12 @@ namespace VansGraphics
         if (frame.shadowCount == 0)
             return;
 
-        VkBuffer vertexBuffers[] = { m_BasePatchMesh->GetVertexBufferParameter().Buffer };
-        VkBuffer instanceBuffers[] = { frame.instances.GetNativeBuffer() };
-        VkDeviceSize offsets[] = { 0 };
-        cmd.BindVertexBuffers(0, 1, vertexBuffers, offsets);
-        cmd.BindVertexBuffers(1, 1, instanceBuffers, offsets);
-        cmd.BindIndexBuffer(m_BasePatchMesh->GetIndexBufferParameter().Buffer, 0, VK_INDEX_TYPE_UINT32);
+        const auto geometry = m_BasePatchMesh->GetDrawGeometry();
+        const auto instances = frame.instances.GetNativeBuffer();
+        const VkDeviceSize instanceOffset = 0;
+        cmd.BindVertexBuffers(0, 1, &geometry.vertexBuffer, &geometry.vertexOffset);
+        cmd.BindVertexBuffers(1, 1, &instances, &instanceOffset);
+        cmd.BindIndexBuffer(geometry.indexBuffer, geometry.indexOffset, geometry.indexType);
         globalState.vertexInputAttributeDescriptions = &m_BasePatchMesh->m_VertexInputAttributeDescriptions;
         globalState.vertexInputBindingDescriptions = &m_BasePatchMesh->m_VertexInputBindingDescriptions;
 
@@ -769,8 +769,8 @@ namespace VansGraphics
             cmd.UpdatePushConstants(*m_TerrainShadowShader->GetGraphicsPipeline(),
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(cascadeIndex), &cascadeIndex);
         }
-        cmd.DrawIndexed(m_BasePatchMesh->GetIndexCount(), frame.shadowCount,
-            0, 0, frame.shadowOffset);
+        cmd.DrawIndexed(geometry.indexCount, frame.shadowCount,
+            geometry.firstIndex, geometry.vertexBase, frame.shadowOffset);
     }
 
     void VansTerrain::UpdateFrameParameters(TerrainFrameResources& frame)
@@ -860,12 +860,11 @@ namespace VansGraphics
     }
 }
 
-void VansGraphics::VansTerrain::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,
+void VansGraphics::VansTerrain::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,VansGraphicsShader& shader,
     const glm::mat4& viewProjection,const glm::mat4& tileViewProjection,
     std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets)
 {
-    auto* shader=VansShaderManager::Get().FindGraphicsShader("TerrainWorldShadow");
-    if (!shader || !RecordWorldGrid(cmd, state, *shader, viewProjection, tileViewProjection, std::move(layouts), std::move(sets)))
+    if (!RecordWorldGrid(cmd, state, shader, viewProjection, tileViewProjection, std::move(layouts), std::move(sets)))
         throw std::runtime_error("Terrain world shadow grid unavailable");
 }
 

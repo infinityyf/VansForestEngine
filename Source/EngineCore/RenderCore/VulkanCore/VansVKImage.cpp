@@ -17,6 +17,11 @@ namespace VansGraphics
 		return VansVKMemoryAllocator::Get().GetAllocationSize(m_VansVKImageAllocation);
 	}
 
+    void VansVKImage::SetAllocationDiagnosticName(const char* name,bool overwrite) const
+    {
+        VansVKMemoryAllocator::Get().SetAllocationDiagnosticName(m_VansVKImageAllocation,name,overwrite);
+    }
+
 	VkImageView VansVKImage::CreateLayerMipView(VkDevice device, uint32_t arrayLayer, uint32_t mipLevel, VkComponentMapping components, VkImageAspectFlags aspect)
 	{
 		if (arrayLayer >= m_ImageCreateInfo.arrayLayers || mipLevel >= m_ImageCreateInfo.mipLevels)
@@ -323,34 +328,17 @@ namespace VansGraphics
         return false;
     }
 
-    void VansVKImage::BorrowSampledImage(VansVKImage& source, std::shared_ptr<const VkSampler> sampler)
-    {
-        m_BorrowedImage = source.RetainNativeResources();
-        m_VansVKImage = source.m_VansVKImage;
-        m_AllocationRevision = source.m_AllocationRevision;
-        m_VansVKImageView = source.m_VansVKImageView;
-        m_ImageCreateInfo = source.m_ImageCreateInfo;
-        m_ImageDimention = source.m_ImageDimention;
-        m_ImageLayout = source.m_ImageLayout;
-        m_ImageAspect = source.m_ImageAspect;
-        m_Sampler = *sampler;
-        m_SharedSampler = std::move(sampler);
-    }
-
     void VansVKImage::DestroyVulkanImage(VkDevice& logical_device)
     {
         auto release=[device=logical_device,image=m_VansVKImage,allocation=m_VansVKImageAllocation,
             view=m_VansVKImageView,depthView=m_DepthStencilView,mips=std::move(m_VansVKImageMipViews),
             sampler=m_Sampler,sharedSampler=std::move(m_SharedSampler),
-            allocationLease=std::move(m_AllocationLease),borrowed=std::move(m_BorrowedImage)]() mutable
+            allocationLease=std::move(m_AllocationLease)]() mutable
         {
-            if (!borrowed)
-            {
-                if(depthView)VansGraphics::vkDestroyImageView(device,depthView,nullptr);
-                if(view)VansGraphics::vkDestroyImageView(device,view,nullptr);
-                for(auto mip:mips)if(mip)VansGraphics::vkDestroyImageView(device,mip,nullptr);
-                VansVKMemoryAllocator::Get().DestroyImage(image,allocation);
-            }
+            if(depthView)VansGraphics::vkDestroyImageView(device,depthView,nullptr);
+            if(view)VansGraphics::vkDestroyImageView(device,view,nullptr);
+            for(auto mip:mips)if(mip)VansGraphics::vkDestroyImageView(device,mip,nullptr);
+            VansVKMemoryAllocator::Get().DestroyImage(image,allocation);
             if(sampler && !sharedSampler)VansVKSampler::DestroySampler(device,sampler);
             sharedSampler.reset();
             allocationLease.reset();

@@ -46,7 +46,7 @@ void main()
     if(position.w<=0.0) return;
     vec4 materialData=texelFetch(inputMaterial,pixel,0);
     float material=round(materialData.z);
-    if(int(material)==MATERIAL_ID_GRASS || int(material)==MATERIAL_ID_TREE) return;
+    if(int(material)==MATERIAL_ID_GRASS || VansIsThinFoliageMaterial(material)) return;
     vec3 shading=normalize(texelFetch(inputNormal,pixel,0).xyz);
     vec3 dx=SSGI_SurfaceDerivative(position,
         texelFetch(inputPosition,max(pixel-ivec2(1,0),ivec2(0)),0),

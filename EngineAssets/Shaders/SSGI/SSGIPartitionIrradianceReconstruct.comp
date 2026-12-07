@@ -1,0 +1,7 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define SSGI_PARTITIONED 1
+#define SSGI_HEMISPHERE_MOMENTS 1
+// 仅由 FixedWorld 的 E/pi 回退策略选择；完整角度参考保留通用程序。
+#define SSGI_IRRADIANCE_WORLD_FALLBACK_ONLY 1
+#include "SSGIDirectionalReconstructMain.glsl"

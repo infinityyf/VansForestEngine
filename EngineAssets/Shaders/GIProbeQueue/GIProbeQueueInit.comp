@@ -13,24 +13,24 @@ void main()
     if(index==0u)queueStats.frame=uvec4(frame,queueInput.value.frame.z,queueInput.value.frame.w,0u);
     if(index==0u && GI_LayoutIsFixedWorld())
     {
-        uint directory=giLayout.words[4].x;
-        uint requestHeader=directory+giLayout.words[directory+1u].z;
-        giLayout.words[requestHeader].x=0u;
-        giLayout.words[requestHeader].z=frame;
-        giLayout.words[requestHeader].w=0u;
-        uint frustum=directory+giLayout.words[directory+2u].z;
+        uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x;
+        uint requestHeader=directory+giLayout[GI_PROBE_LAYOUT_STATE].words[directory+1u].z;
+        giLayout[GI_PROBE_LAYOUT_STATE].words[requestHeader].x=0u;
+        giLayout[GI_PROBE_LAYOUT_STATE].words[requestHeader].z=frame;
+        giLayout[GI_PROBE_LAYOUT_STATE].words[requestHeader].w=0u;
+        uint frustum=directory+giLayout[GI_PROBE_LAYOUT_STATE].words[directory+2u].z;
         for(uint column=0u;column<4u;++column)
-            giLayout.words[frustum+column]=floatBitsToUint(queueInput.value.viewProjection[column]);
-        giLayout.words[frustum+4u]=floatBitsToUint(queueInput.value.viewPosition);
-        giLayout.words[frustum+5u]=floatBitsToUint(queueInput.value.supportViewGuard);
+            giLayout[GI_PROBE_LAYOUT_STATE].words[frustum+column]=floatBitsToUint(queueInput.value.viewProjection[column]);
+        giLayout[GI_PROBE_LAYOUT_STATE].words[frustum+4u]=floatBitsToUint(queueInput.value.viewPosition);
+        giLayout[GI_PROBE_LAYOUT_STATE].words[frustum+5u]=floatBitsToUint(queueInput.value.supportViewGuard);
     }
     if ((queueInput.value.regions[0].shape.y & GI_QUEUE_FIRST_SUPPORT) != 0u)
     {
-        uint directory = giLayout.words[4].x;
+        uint directory = giLayout[GI_PROBE_LAYOUT_STATE].words[4].x;
         uint header = GI_FirstSupportHeader(directory);
-        uint words = (giLayout.words[directory].z + 127u) / 128u;
+        uint words = (giLayout[GI_PROBE_LAYOUT_STATE].words[directory].z + 127u) / 128u;
         for (uint word = index; word <= words; word += gl_NumWorkGroups.x * 128u)
-            giLayout.words[header + word] = uvec4(0u, 0u, word == 0u ? frame : 0u, 0u);
+            giLayout[GI_PROBE_LAYOUT_STATE].words[header + word] = uvec4(0u, 0u, word == 0u ? frame : 0u, 0u);
     }
     if(index<GI_MAX_REGION_COUNT)
     {

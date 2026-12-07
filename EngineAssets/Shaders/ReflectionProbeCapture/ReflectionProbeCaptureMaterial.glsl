@@ -1,5 +1,6 @@
 #ifndef VANS_REFLECTION_PROBE_CAPTURE_MATERIAL_GLSL
 #define VANS_REFLECTION_PROBE_CAPTURE_MATERIAL_GLSL
+#include "../BRDF/PBRSpecular.glsl"
 
 struct MaterialPayload
 {

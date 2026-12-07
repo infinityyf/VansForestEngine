@@ -1825,6 +1825,7 @@ namespace VansGraphics
 			case VansAnimGraphNodeType::ChainIK: return CloneNodeAs<AnimGraphChainIKNode>(source);
 			case VansAnimGraphNodeType::PoseCheckpoint: return CloneNodeAs<AnimGraphPoseCheckpointNode>(source);
 			case VansAnimGraphNodeType::RotationDistribution: return CloneNodeAs<AnimGraphRotationDistributionNode>(source);
+			case VansAnimGraphNodeType::SplineIK: return CloneNodeAs<AnimGraphSplineIKNode>(source);
 			case VansAnimGraphNodeType::SaveCachedPose: return CloneNodeAs<AnimGraphSaveCachedPoseNode>(source);
 			case VansAnimGraphNodeType::UseCachedPose: return CloneNodeAs<AnimGraphUseCachedPoseNode>(source);
 			case VansAnimGraphNodeType::PoseSnapshot: return CloneNodeAs<AnimGraphPoseSnapshotNode>(source);
@@ -2319,6 +2320,7 @@ namespace VansGraphics
 		case VansAnimGraphNodeType::LimbIK:        return std::make_unique<AnimGraphLimbIKNode>();
 		case VansAnimGraphNodeType::ChainIK:       return std::make_unique<AnimGraphChainIKNode>();
 		case VansAnimGraphNodeType::RotationDistribution: return std::make_unique<AnimGraphRotationDistributionNode>();
+		case VansAnimGraphNodeType::SplineIK: return std::make_unique<AnimGraphSplineIKNode>();
 		case VansAnimGraphNodeType::PoseCheckpoint: return std::make_unique<AnimGraphPoseCheckpointNode>();
 		case VansAnimGraphNodeType::SaveCachedPose: return std::make_unique<AnimGraphSaveCachedPoseNode>();
 		case VansAnimGraphNodeType::UseCachedPose: return std::make_unique<AnimGraphUseCachedPoseNode>();
@@ -2869,5 +2871,14 @@ namespace VansGraphics
 	{
 		return AppendProceduralPose(instance, m_NodeId, ctx);
 	}
+
+	AnimGraphSplineIKNode::AnimGraphSplineIKNode()
+	{
+		m_Type = VansAnimGraphNodeType::SplineIK;
+		m_Name = "Spline IK";
+	}
+	std::vector<AnimGraphPin> AnimGraphSplineIKNode::GetPins() const { return ProceduralPosePins(); }
+	AnimGraphPose AnimGraphSplineIKNode::Evaluate(const AnimGraphContext& ctx, VansAnimGraphInstance& instance) const
+	{ return AppendProceduralPose(instance, m_NodeId, ctx); }
 
 }  // namespace VansGraphics

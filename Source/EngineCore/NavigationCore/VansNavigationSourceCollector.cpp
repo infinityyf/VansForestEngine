@@ -157,6 +157,14 @@ Polygon Clip(const Polygon& input,const Volume& volume,int plane,bool inside)
 }
 Polygon Intersect(Polygon polygon,const Volume& volume)
 {
+	// Native mesh cooking may rotate a triangle's first vertex. Normalize before
+	// clipping so the same clipped polygon also uses the same triangulation fan.
+	if(!polygon.empty())
+	{
+		const auto first=std::min_element(polygon.begin(),polygon.end(),[](const auto& a,const auto& b)
+		{ return std::array<float,3>{a.x,a.y,a.z}<std::array<float,3>{b.x,b.y,b.z}; });
+		std::rotate(polygon.begin(),first,polygon.end());
+	}
 	for(int plane=0;plane<6 && !polygon.empty();++plane) polygon=Clip(polygon,volume,plane,true);
 	return polygon;
 }
@@ -565,6 +573,23 @@ try
 	}
 	if(surfaces.empty()) { error="Navigation Map has no authored Surface: "+mapId; return false; }
 	std::sort(surfaces.begin(),surfaces.end(),[](const auto* a,const auto* b){return a->id<b->id;});
+    // Derive authoritative bounds once from immutable geometry. This keeps
+    // disjoint sources out of each Surface without trusting advisory bounds or
+    // repeatedly scanning every triangle for each authored walking corridor.
+    std::map<const VansNavigationSourceRecord*,std::pair<glm::vec3,glm::vec3>> worldBounds;
+    for(const auto* source:sources)
+    {
+        if(!source->geometry || !source->geometryError.empty() || source->geometry->Empty() ||
+            source->geometry->positions.size()%3 || !ValidTransform(source->worldTransform)) continue;
+        glm::vec3 minimum((std::numeric_limits<float>::max)()),maximum=-minimum;bool finite=true;
+        const auto& positions=source->geometry->positions;
+        for(std::size_t vertex=0;vertex<source->geometry->VertexCount();++vertex)
+        {
+            const auto p=glm::vec3(source->worldTransform*glm::vec4(positions[vertex*3],positions[vertex*3+1],positions[vertex*3+2],1));
+            finite=finite&&Finite(p);minimum=glm::min(minimum,p);maximum=glm::max(maximum,p);
+        }
+        if(finite)worldBounds.emplace(source,std::make_pair(minimum,maximum));
+    }
 	VansNavigationBuildInput candidate; candidate.mapId=mapId;
 	for(const auto& profileId:map->profiles)
 	{
@@ -582,6 +607,13 @@ try
 			profile.contributions.push_back({"surface/"+record->id,SurfaceHash(*record)});
 			if(!record->enabled) continue;
 			const Volume volume{glm::inverse(record->worldTransform),s.boundsCenterMeters-s.boundsHalfExtentsMeters,s.boundsCenterMeters+s.boundsHalfExtentsMeters};
+			glm::vec3 surfaceMinimum((std::numeric_limits<float>::max)()),surfaceMaximum=-surfaceMinimum;
+			for(int corner=0;corner<8;++corner)
+			{
+				const auto local=s.boundsCenterMeters+s.boundsHalfExtentsMeters*glm::vec3(corner&1?1.f:-1.f,corner&2?1.f:-1.f,corner&4?1.f:-1.f);
+				const auto world=glm::vec3(record->worldTransform*glm::vec4(local,1));
+				surfaceMinimum=glm::min(surfaceMinimum,world);surfaceMaximum=glm::max(surfaceMaximum,world);
+			}
 			for(const auto* sourcePointer:sources)
 			{
                 const auto& source=*sourcePointer;
@@ -591,6 +623,9 @@ try
 					(s.collection==VansNavigationCollection::Hierarchy && source.ownerId!=record->ownerId && !Has(source.ancestors,record->ownerId)) ||
 					(s.collection==VansNavigationCollection::ExplicitSources && !ReferencesNavigationSource(s,source.ownerId,source.id))) continue;
 				if(s.collection==VansNavigationCollection::ExplicitSources && !source.sourceEnabled) continue;
+                const auto bounds=worldBounds.find(sourcePointer);
+                if(bounds!=worldBounds.end() && (glm::any(glm::lessThan(bounds->second.second,surfaceMinimum)) ||
+                    glm::any(glm::greaterThan(bounds->second.first,surfaceMaximum)))) continue;
 				if(!source.isStatic)
 				{
 					if(source.hasExplicitSource && source.sourceEnabled && map->updateMode!=VansNavigationMapUpdateMode::Runtime)

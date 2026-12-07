@@ -32,7 +32,7 @@ namespace VansGraphics
         VansVKDevice& m_Device;
         std::unique_ptr<VansRayTracingGeometry> m_Geometry;
         VansRayTracing m_Probes;
-        VansComputeShader m_Lighting;
+        std::unique_ptr<VansComputeShader> m_Lighting;
         VkDescriptorSetLayout m_LightLayout = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> m_LightSets;
     };

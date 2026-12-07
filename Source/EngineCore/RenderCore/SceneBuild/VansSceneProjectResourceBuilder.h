@@ -15,7 +15,7 @@ namespace VansGraphics
     public:
         VansSceneTextureUsageCollector(const VansScene& scene, const VansRenderViewSnapshot& view,
             std::vector<VansTextureStreamDemand>& output);
-        void Observe(const VansRenderNode& node, const VansMesh* mesh,
+        void Observe(const VansRenderNode& node,
             VansMainCameraCullClass cullClass, const VansRenderBounds& bounds) const;
 
     private:

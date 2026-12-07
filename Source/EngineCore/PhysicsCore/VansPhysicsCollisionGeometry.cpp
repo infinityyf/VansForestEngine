@@ -168,7 +168,7 @@ std::uint64_t ShapeSignature(const physx::PxGeometryHolder& native,const physx::
 	return hash?hash:1;
 }
 bool ResolveShapeInput(const PhysicsNodeProperties& properties,const Vans::VansTransform& world,const glm::vec3& creationScale,
-    physx::PxTransform& shapePose,VansPhysicsShapeDimensions& dimensions,std::string& error)
+    physx::PxTransform& shapePose,VansPhysicsShapeDimensions& dimensions,glm::vec3& appliedMeshScale,std::string& error)
 {
     const auto finite=[](const glm::vec3& value){return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);};
     if(!finite(world.m_Position) || !finite(world.m_Rotation) || !finite(world.m_Scale) || !finite(creationScale) ||
@@ -182,6 +182,10 @@ bool ResolveShapeInput(const PhysicsNodeProperties& properties,const Vans::VansT
     const auto delta=glm::abs(world.m_Scale-creationScale);
     const auto phase=delta.x<=1.e-5f && delta.y<=1.e-5f && delta.z<=1.e-5f?
         VansPhysicsShapeScalePhase::Creation:VansPhysicsShapeScalePhase::Update;
+    // The live node retains its initial mesh scale below the update threshold.
+    // Hierarchy decomposition can change a scale by a few ULPs without changing
+    // the native shape. Offline collision must export that same retained scale.
+    appliedMeshScale=phase==VansPhysicsShapeScalePhase::Creation?creationScale:world.m_Scale;
     dimensions=ResolvePhysicsShapeDimensions(properties,world.m_Scale,phase);
     return true;
 }
@@ -199,8 +203,8 @@ bool VansPhysicsCollisionGeometry::BuildBoxShape(const PhysicsNodeProperties& pr
     const glm::vec3& creationScale,VansPhysicsBoxShapeSnapshot& output,std::string& error)
 {
     if(properties.colliderType!=PhysicsColliderType::Box) { error="Physics collision is not a Box shape"; return false; }
-    physx::PxTransform pose; VansPhysicsShapeDimensions dimensions;
-    if(!ResolveShapeInput(properties,world,creationScale,pose,dimensions,error)) return false;
+    physx::PxTransform pose; VansPhysicsShapeDimensions dimensions; glm::vec3 appliedMeshScale;
+    if(!ResolveShapeInput(properties,world,creationScale,pose,dimensions,appliedMeshScale,error)) return false;
     return ExportBoxShape(physx::PxBoxGeometry(dimensions.boxExtents.x,dimensions.boxExtents.y,dimensions.boxExtents.z),pose,output,error);
 }
 bool VansPhysicsCollisionGeometry::CaptureBoxShape(const VansPhysicsNode& node,VansPhysicsBoxShapeSnapshot& output,std::string& error)
@@ -216,8 +220,8 @@ bool VansPhysicsCollisionGeometry::Build(const PhysicsNodeProperties& properties
 try
 {
     if(!Positive(tolerance)) { error="Collision geometry requires positive finite tolerance"; return false; }
-    physx::PxTransform shapePose; VansPhysicsShapeDimensions dimensions;
-    if(!ResolveShapeInput(properties,world,creationScale,shapePose,dimensions,error)) return false;
+    physx::PxTransform shapePose; VansPhysicsShapeDimensions dimensions; glm::vec3 appliedMeshScale;
+    if(!ResolveShapeInput(properties,world,creationScale,shapePose,dimensions,appliedMeshScale,error)) return false;
     physx::PxGeometryHolder native;
     auto& physics=VansPhysicsSystem::GetInstance();
     std::unique_lock<std::mutex> cookingLease(physics.GetSimulationMutex(),std::defer_lock);
@@ -240,7 +244,7 @@ try
         if(!source->Validate(maximumBytes/4,error)) return false;
         cookingLease.lock();
         if(!VansPhysicsNativeAccess::CookingParams(physics)) { error="Physics cooking service is not initialized"; return false; }
-        const physx::PxMeshScale scale(physx::PxVec3(world.m_Scale.x,world.m_Scale.y,world.m_Scale.z));
+        const physx::PxMeshScale scale(physx::PxVec3(appliedMeshScale.x,appliedMeshScale.y,appliedMeshScale.z));
         if(properties.colliderType==PhysicsColliderType::ConvexMesh)
         {
             physx::PxConvexMeshDesc desc; desc.points.count=static_cast<physx::PxU32>(source->VertexCount());

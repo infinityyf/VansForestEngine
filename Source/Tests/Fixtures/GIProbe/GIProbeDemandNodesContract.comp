@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define GI_LAYOUT_SET 0
+#define GI_LAYOUT_BINDING 0
+#include "../../../../EngineAssets/Shaders/GI/GIProbeLayoutData.glsl"
+#define GI_DEMAND_NODE_BINDING 2
+#include "../../../../EngineAssets/Shaders/GIProbeQueue/GIProbeDemandNodes.glsl"
+layout(local_size_x=64) in;
+layout(set=0,binding=1,std430) readonly buffer Requests { uvec4 values[]; } requests;
+layout(set=0,binding=3,std430) buffer Roles { uint values[]; } probeRoles;
+layout(push_constant) uniform DemandParameters { float minimumSpacing; } parameters;
+void GI_RegisterDemandCell(uint cell,uint roles)
+{
+    if(cell==GI_INVALID_ADDRESS)return;
+    uvec4 lower,upper;GI_LayoutCellProbes(0u,cell,lower,upper);
+    for(uint corner=0u;corner<8u;++corner)
+    {
+        uint probe=corner<4u?lower[corner]:upper[corner-4u];
+        if(probe!=GI_INVALID_ADDRESS)atomicOr(probeRoles.values[probe],roles);
+    }
+}
+void main()
+{
+    uint index=gl_GlobalInvocationID.x;
+    if(index>=requests.values.length())return;
+    uvec4 request=requests.values[index];
+    if(request.y!=0u)GI_RegisterMergedDemandNode(request.x,request.y,parameters.minimumSpacing);
+    else GI_RegisterDemandNodeCells(request.x,uintBitsToFloat(request.z),uintBitsToFloat(request.z));
+}

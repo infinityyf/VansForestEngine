@@ -122,6 +122,10 @@ void VansGraphics::VansRayTracingGeometry::RecordTopLevelBuild(VansVKCommandBuff
         create.type=VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;create.size=sizes.accelerationStructureSize;create.buffer=slot.storage.GetNativeBuffer();
         device.CreateAccelerationStructure(&create,&slot.top);
         if(!slot.top) throw std::runtime_error("Scene frame-slot TLAS creation failed");
+        const auto suffix=std::to_string(index);
+        slot.storage.SetAllocationDiagnosticName(("AS/TLAS/Storage/"+suffix).c_str());
+        slot.scratch.SetAllocationDiagnosticName(("AS/TLAS/Scratch/"+suffix).c_str());
+        slot.instances.SetAllocationDiagnosticName(("AS/TLAS/Instances/"+suffix).c_str());
     }
     build.mode=update?VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR:VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     build.srcAccelerationStructure=update?slot.top:VK_NULL_HANDLE;build.dstAccelerationStructure=slot.top;

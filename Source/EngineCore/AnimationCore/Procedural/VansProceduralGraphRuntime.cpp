@@ -5,6 +5,7 @@
 #include "Solvers/VansChainIKSolver.h"
 #include "Solvers/VansLimbIKSolver.h"
 #include "Solvers/VansRotationDistributionSolver.h"
+#include "Solvers/VansSplineIKSolver.h"
 #include "VansPoseWorkspace.h"
 #include "../VansAnimGraph.h"
 #include "../VansPoseMath.h"
@@ -21,7 +22,7 @@ namespace VansGraphics
 		constexpr float kEpsilon = 1.0e-6f;
 		constexpr float kLn2 = 0.69314718055994530942f;
 
-		enum class RuntimeNodeKind { Goal, Aim, Grounding, Limb, Chain, Checkpoint, RotationDistribution, BoneTransform };
+		enum class RuntimeNodeKind { Goal, Aim, Grounding, Limb, Chain, Checkpoint, RotationDistribution, Spline, BoneTransform };
 
 		int GroundingPhase(RuntimeNodeKind kind)
 		{
@@ -33,6 +34,7 @@ namespace VansGraphics
 			case RuntimeNodeKind::Grounding: return 2;
 			case RuntimeNodeKind::Limb:
 			case RuntimeNodeKind::RotationDistribution:
+			case RuntimeNodeKind::Spline:
 			case RuntimeNodeKind::Chain:
 			case RuntimeNodeKind::Checkpoint: return 3;
 			}
@@ -50,6 +52,7 @@ namespace VansGraphics
 			case RuntimeNodeKind::Chain: return VansProceduralDebugKind::ChainIK;
 			case RuntimeNodeKind::Checkpoint: return VansProceduralDebugKind::PoseCheckpoint;
 			case RuntimeNodeKind::RotationDistribution: return VansProceduralDebugKind::RotationDistribution;
+			case RuntimeNodeKind::Spline: return VansProceduralDebugKind::SplineIK;
 			case RuntimeNodeKind::BoneTransform: return VansProceduralDebugKind::BoneTransform;
 			}
 			return VansProceduralDebugKind::Goal;
@@ -81,6 +84,14 @@ namespace VansGraphics
 				&& accessor.readFloat(accessor.context, name, value);
 		}
 
+		struct CompiledSplineNode
+		{
+			AnimGraphSplineIKNode definition;
+			int chainIndex = -1;
+			std::vector<int> pointBones;
+			VansSplineIKScratch scratch;
+		};
+
 		struct CompiledRuntimeNode
 		{
 			int nodeId = -1;
@@ -90,6 +101,7 @@ namespace VansGraphics
 			int goalPoleBoneIndex = -1;
 			std::vector<int> chainIndices;
 			std::vector<int> writeBones;
+			std::unique_ptr<CompiledSplineNode> spline;
 			int rotationProfileIndex = -1;
 			VansRotationDistributionState rotationState;
 			VansGraphGoalDefinition goal;
@@ -341,22 +353,26 @@ namespace VansGraphics
 			return outGoal.valid;
 		}
 
-		bool TargetWouldFeedBack(const VansGraphGoalDefinition& definition, std::size_t activeIndex) const
+		bool BoneWouldFeedBack(int sourceBone, std::size_t activeIndex) const
 		{
-			if (definition.source != VansGraphGoalSource::Binding) return false;
-			const auto target = targetsById.find(definition.binding);
-			if (target == targetsById.end() || target->second->space != VansAnimationTargetSpace::Pose ||
-				!target->second->poseCheckpoint.empty()) return false;
-			// 当前或后续消费者若修改目标祖先，最终目标就不再是求解时的目标。
 			for (std::size_t index = activeIndex; index < activeNodeIds.size(); ++index)
 			{
 				const auto found = nodeIndexById.find(activeNodeIds[index]);
 				if (found == nodeIndexById.end()) continue;
 				for (int writeBone : nodes[found->second].writeBones)
-						for (int bone = target->second->sourceBoneIndex; bone >= 0; bone = rig->skeleton->bones[bone].parentIndex)
-							if (bone == writeBone) return true;
+					for (int bone = sourceBone; bone >= 0; bone = rig->skeleton->bones[bone].parentIndex)
+						if (bone == writeBone) return true;
 			}
 			return false;
+		}
+
+		bool TargetWouldFeedBack(const VansGraphGoalDefinition& definition, std::size_t activeIndex) const
+		{
+			if (definition.source != VansGraphGoalSource::Binding) return false;
+			const auto target = targetsById.find(definition.binding);
+			if (target == targetsById.end() || target->second->space != VansAnimationTargetSpace::Pose
+				|| !target->second->poseCheckpoint.empty()) return false;
+			return BoneWouldFeedBack(target->second->sourceBoneIndex, activeIndex);
 		}
 
 		bool ResolveAimTarget(const CompiledRuntimeNode& node, VansAimConstraintTarget& target)
@@ -550,6 +566,67 @@ namespace VansGraphics
 				}
 				if (node.kind == RuntimeNodeKind::Grounding)
 					continue;
+				if (node.kind == RuntimeNodeKind::Spline)
+				{
+					auto& debug = debugRecords[node.debugRecordOffset];
+					auto& spline = *node.spline;
+					const auto& definition = spline.definition;
+					auto settings = definition.m_Settings;
+					const auto parameter = [&](const std::string& name, float& value)
+					{ return name.empty() || ReadFloat(parameters, name, value); };
+					bool valid = parameter(definition.m_WeightParameter, settings.weight)
+						&& parameter(definition.m_RollParameter, settings.rollDegrees)
+						&& parameter(definition.m_StartTwistParameter, settings.startTwistDegrees)
+						&& parameter(definition.m_EndTwistParameter, settings.endTwistDegrees);
+					if (!valid) debug.diagnostic = "Spline Float parameter is unavailable";
+					if (valid && (!std::isfinite(settings.weight) || settings.weight < 0 || settings.weight > 1))
+					{ debug.diagnostic = "Spline Weight parameter must be finite and in [0,1]"; error = debug.diagnostic; return false; }
+					if (valid && settings.weight == 0)
+					{ debug.result.status = VansProceduralSolverStatus::NoEffect; continue; }
+					VansBoneTransform owner;
+					float ownerReconstructionError = 0;
+					const bool ownerValid = valid && VansPoseMath::TryDecompose(input.ownerWorld, owner);
+					if (ownerValid)
+					{
+						const glm::mat4 reconstructed = VansPoseMath::Compose(owner);
+						for (int column = 0; column < 4; ++column)
+							for (int row = 0; row < 4; ++row)
+								ownerReconstructionError = std::max(ownerReconstructionError,
+									std::abs(reconstructed[column][row] - input.ownerWorld[column][row]));
+					}
+					if (valid && (!ownerValid
+						|| owner.scale.x <= 0 || std::abs(owner.scale.x - owner.scale.y) > 1.e-5f
+						|| std::abs(owner.scale.x - owner.scale.z) > 1.e-5f || ownerReconstructionError > 1.e-5f))
+					{ debug.diagnostic = "Spline owner requires uniform positive world scale without shear"; error = debug.diagnostic; return false; }
+					auto& points = spline.scratch.points;
+					points.clear();
+					points.push_back(workspace.GetComponentPosition(rig->splineChains[spline.chainIndex].boneIndices.front()));
+					for (std::size_t i = 0; valid && i < definition.m_ControlPoints.size(); ++i)
+					{
+						const auto& point = definition.m_ControlPoints[i];
+						if (TargetWouldFeedBack(point, activeIndex)
+							|| (point.source == VansGraphGoalSource::PoseBone && BoneWouldFeedBack(spline.pointBones[i], activeIndex)))
+						{ debug.diagnostic = "Control point " + std::to_string(i + 1) + " feeds back; use an upstream Pose Checkpoint"; valid = false; break; }
+						VansProceduralGoal goal;
+						if (!ResolveGoal(point, goal, &debug.diagnostic) || !goal.valid)
+						{ debug.diagnostic = "Control point " + std::to_string(i + 1) + ": " + debug.diagnostic; valid = false; break; }
+						points.push_back(goal.positionModel);
+						// 用独立最小值避免把多个点权重连乘。
+						debug.goal.positionWeight = i ? std::min(debug.goal.positionWeight, goal.positionWeight) : goal.positionWeight;
+					}
+					if (!valid) debug.result.status = VansProceduralSolverStatus::NoEffect;
+					else
+					{
+						settings.weight *= debug.goal.positionWeight;
+						debug.result = VansSplineIKSolver::Solve(workspace, rig->splineChains[spline.chainIndex], points,
+							settings, spline.scratch, debug.diagnostic);
+					}
+					if (!debug.diagnostic.empty()) debug.diagnostic = "Spline node " + std::to_string(node.nodeId)
+						+ " / " + definition.m_SplineChainId + ": " + debug.diagnostic;
+					if (debug.result.status == VansProceduralSolverStatus::InvalidInput)
+					{ error = debug.diagnostic; return false; }
+					continue;
+				}
 				if (node.kind == RuntimeNodeKind::RotationDistribution)
 				{
 					auto& debug = debugRecords[node.debugRecordOffset];
@@ -795,6 +872,27 @@ namespace VansGraphics
 					}
 					node.chainIndices.push_back(chain);
 				}
+				break;
+			}
+			case VansAnimGraphNodeType::SplineIK:
+			{
+				node.kind = RuntimeNodeKind::Spline;
+				node.spline = std::make_unique<CompiledSplineNode>();
+				auto& spline = *node.spline;
+				spline.definition = *static_cast<const AnimGraphSplineIKNode*>(source);
+				spline.chainIndex = rig.FindSplineChain(spline.definition.m_SplineChainId);
+				if (spline.chainIndex < 0)
+				{ error = "Spline IK references missing Rig chain: " + spline.definition.m_SplineChainId; break; }
+				const auto& chain = rig.splineChains[spline.chainIndex];
+				node.writeBones.assign(chain.boneIndices.begin(), chain.boneIndices.end() - 1);
+				for (const auto& point : spline.definition.m_ControlPoints)
+				{
+					const int bone = point.source == VansGraphGoalSource::PoseBone ? rig.skeleton->FindBoneIndex(point.boneName) : -1;
+					if (point.source == VansGraphGoalSource::PoseBone && bone < 0)
+					{ error = "Spline pose control point bone is missing: " + point.boneName; break; }
+					spline.pointBones.push_back(bone);
+				}
+				spline.scratch.Reserve(rig.skeleton->bones.size());
 				break;
 			}
 			case VansAnimGraphNodeType::RotationDistribution:

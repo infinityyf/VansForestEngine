@@ -1,5 +1,6 @@
 #include "ReflectionProbeCaptureMaterial.glsl"
 #include "ReflectionProbeCaptureLighting.glsl"
+#include "../BRDF/TreeLeafData.glsl"
 
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in vec3 worldNormal;
@@ -79,6 +80,7 @@ void main()
     vec3 baseColor = max(drawData.albedo.rgb, vec3(0.0));
     float roughness = clamp(drawData.params.y, 0.045, 1.0);
     float metallic = clamp(drawData.params.z, 0.0, 1.0);
+    vec3 dielectricF0 = vec3(0.04);
     vec3 N = normalize(worldNormal);
 
     if (materialIndex >= 0)
@@ -88,8 +90,9 @@ void main()
         vec4 baseColorTexel = texture(globalPBRTextures[nonuniformEXT(mi * 5)], fragUV);
         if (baseColorTexel.a < material.alphaCutoff) discard;
         baseColor = max(material.albedo.rgb * baseColorTexel.rgb, vec3(0.0));
-        metallic = clamp(material.metallic *
-            texture(globalPBRTextures[nonuniformEXT(mi * 5 + 2)], fragUV).r, 0.0, 1.0);
+        vec4 metallicTexel = texture(globalPBRTextures[nonuniformEXT(mi * 5 + 2)], fragUV);
+        metallic = clamp(material.metallic * metallicTexel.r, 0.0, 1.0);
+        dielectricF0 = VansPbrDielectricF0(VansResolvePbrSpecular(material.albedo.w, metallicTexel.g));
         roughness = clamp(material.roughness *
             texture(globalPBRTextures[nonuniformEXT(mi * 5 + 3)], fragUV).r, 0.045, 1.0);
 
@@ -103,7 +106,17 @@ void main()
                 B * inversesqrt(bitangentLength2), N) * tangentNormal);
     }
 
-    vec3 radiance = ShadeCapturePbr(worldPosition, geometricNormal, N, baseColor, roughness, metallic, 1.0, footprint);
+    if (materialIndex >= 0 && VansHasSubsurfaceTexture(materialDataBuffer.materials[materialIndex].albedo.w))
+    {
+        vec4 subsurface = texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 4)], fragUV);
+        TreeLeafMaterialPayload leaf = GetTreeLeafMaterialPayload(materialIndex);
+        CaptureFoliage foliage = CaptureFoliage(subsurface.rgb * leaf.subsurfaceColorAndStrength.rgb * leaf.subsurfaceColorAndStrength.a,
+            leaf.scattering.x, leaf.scattering.y, leaf.scattering.z, true);
+        outColor = vec4(max(ShadeCaptureSurface(worldPosition, geometricNormal, N, baseColor, roughness, 0.0,
+            subsurface.a, footprint, foliage, 1.0, dielectricF0), vec3(0.0)), 1.0);
+        return;
+    }
+    vec3 radiance = ShadeCapturePbr(worldPosition, geometricNormal, N, baseColor, roughness, metallic, 1.0, footprint, dielectricF0);
     outColor = vec4(max(radiance + drawData.emissive.rgb, vec3(0.0)), 1.0);
 #endif
 }

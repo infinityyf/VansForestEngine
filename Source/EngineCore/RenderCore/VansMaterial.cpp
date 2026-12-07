@@ -1,17 +1,101 @@
 #include "VansMaterial.h"
 #include "VansRenderSceneSnapshot.h"
 #include "VansShaderManager.h"
+#include "VansRenderNode.h"
 #include "../RuntimeCore/VansThreadContract.h"
 #include "../Util/VansLog.h"
+#include "../Util/VansProfiler.h"
 #include <algorithm>
+#include <utility>
 #include <cctype>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <unordered_set>
 #include <type_traits>
+#include <atomic>
 using namespace VansGraphics;
+
+namespace VansGraphics
+{
+struct VansMaterialContentPublication final
+{
+    std::uint64_t identity=0,nextObserver=1;
+    bool alive=true;
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t,std::function<void(std::uint64_t)>> observers;
+    void Publish()
+    {
+        std::vector<std::function<void(std::uint64_t)>> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(mutex);if(!alive)return;
+            callbacks.reserve(observers.size());
+            for(const auto& entry:observers)callbacks.push_back(entry.second);
+        }
+        for(const auto& callback:callbacks)callback(identity);
+    }
+};
+struct VansMaterialContentEvents final
+{
+    std::mutex mutex;
+    std::unordered_set<std::uint64_t> changed;
+};
+}
+
+VansGraphics::VansMaterial::VansMaterial() : m_MaterialType(VAN_PBR),m_ContentPublication(std::make_shared<VansMaterialContentPublication>())
+{
+    static std::atomic<std::uint64_t> next{1};
+    m_ContentPublication->identity=next.fetch_add(1,std::memory_order_relaxed);
+}
+
+VansGraphics::VansMaterial::VansMaterial(const VansMaterial& other) : VansMaterial()
+{
+    // 材质实例复制值和资源关系；每个新 owner 独立身份、独立订阅，绝不复制 Scene/Node 借用。
+    m_AssetName=other.m_AssetName;m_MaterialType=other.m_MaterialType;
+    m_PassShaders=other.m_PassShaders;m_ShadowPassBinding=other.m_ShadowPassBinding;
+    m_PunctualShadowPassBinding=other.m_PunctualShadowPassBinding;m_GBufferPassBinding=other.m_GBufferPassBinding;
+    m_PassShaderOverrides=other.m_PassShaderOverrides;m_CustomShaderDepthWrite=other.m_CustomShaderDepthWrite;
+    m_MaterialIndex=other.m_MaterialIndex;m_CustomMaterialPayload=other.m_CustomMaterialPayload;
+    m_CustomParameterSlots=other.m_CustomParameterSlots;m_CustomTextureSlots=other.m_CustomTextureSlots;
+    m_CustomTextures=other.m_CustomTextures;RefreshShaderSubscriptions();
+    m_SampledTextureSources=other.m_SampledTextureSources;RefreshSampledTextureSubscriptions();
+}
+
+std::uint64_t VansGraphics::VansMaterial::GetRenderResourceId() const
+{ return m_ContentPublication->identity; }
+void VansGraphics::VansMaterial::NotifyMaterialContentChanged() const
+{ m_ContentPublication->Publish(); }
+
+void VansGraphics::VansMaterial::SetSampledTextureDependencies(VansMaterialTextureDomain domain,std::vector<VansTexture*> textures) const
+{
+    textures.erase(std::remove(textures.begin(),textures.end(),nullptr),textures.end());
+    auto& previous=m_SampledTextureSources[static_cast<std::size_t>(domain)];
+    if(previous==textures)return;
+    previous=std::move(textures);RefreshSampledTextureSubscriptions();
+    NotifyRenderNodeResourcesChanged();
+}
+
+void VansGraphics::VansMaterial::AddSampledTextureDependency(VansMaterialTextureDomain domain,VansTexture* texture) const
+{
+    if(!texture)return;auto next=m_SampledTextureSources[static_cast<std::size_t>(domain)];
+    if(std::find(next.begin(),next.end(),texture)!=next.end())return;
+    next.push_back(texture);SetSampledTextureDependencies(domain,std::move(next));
+}
+
+void VansGraphics::VansMaterial::RefreshSampledTextureSubscriptions() const
+{
+    std::vector<VansTexture*> textures;
+    for(const auto& domain:m_SampledTextureSources)for(auto* texture:domain)
+        if(std::find(textures.begin(),textures.end(),texture)==textures.end())textures.push_back(texture);
+    for(auto it=m_TextureContentSubscriptions.begin();it!=m_TextureContentSubscriptions.end();)
+        if(std::find(textures.begin(),textures.end(),it->first)==textures.end())it=m_TextureContentSubscriptions.erase(it);else ++it;
+    const std::weak_ptr<VansMaterialContentPublication> publication=m_ContentPublication;
+    for(auto* texture:textures)
+        if(std::none_of(m_TextureContentSubscriptions.begin(),m_TextureContentSubscriptions.end(),
+            [texture](const auto& source){return source.first==texture;}))
+            m_TextureContentSubscriptions.emplace_back(texture,texture->ObserveSampledContent([publication]
+                {if(const auto state=publication.lock())state->Publish();}));
+}
 
 namespace
 {
@@ -406,10 +490,158 @@ bool VansGraphics::GenerateBuiltInSkinProfileLUTLayer(
 	return GenerateSkinProfileLUTPixels(params, width, height, outPixels);
 }
 
+bool VansGraphics::VansMaterial::RequiresGlobalMaterialIndex() const
+{
+	using namespace VansGraphics;
+	switch (m_MaterialType)
+	{
+	case VAN_HAIR:
+	case VAN_PBR:
+	case VAN_COAT:
+	case VAN_SKIN:
+	case VAN_CLOTH:
+	case VAN_SUBSURFACE:
+	case VAN_EMISSIVE:
+	case VAN_PBR_EMISSIVE:
+	case VAN_DECAL:
+	case VAN_CUSTOM_SHADER:
+	case VAN_PBR_TRANSMISSION:
+		return true;
+	default:
+		return false;
+	}
+}
+
+void VansGraphics::VansMaterial::SetPassShader(const std::string& passName,VansGraphicsShader* shader)
+{
+    if(!shader)
+    {
+        m_PassShaders.erase(passName);
+        if(passName==VansPass::SHADOW)m_ShadowPassBinding=nullptr;
+        if(passName==VansPass::PUNCTUAL_SHADOW)m_PunctualShadowPassBinding=nullptr;
+        if(passName==VansPass::GBUFFER)m_GBufferPassBinding=nullptr;
+        RefreshShaderSubscriptions();
+        NotifyRenderNodeResourcesChanged();
+        return;
+    }
+    // 阴影 producer 只发布 descriptor-backed instanced ABI；非法新资源不改变旧关系。
+    if((passName==VansPass::SHADOW || passName==VansPass::PUNCTUAL_SHADOW) && shader->GetPushConstantSize()!=0)
+        throw std::invalid_argument("Shadow pass binding requires descriptor-backed instance data and zero push constants");
+    const auto* binding=&shader->PublishMaterialPassBinding();
+    if(passName==VansPass::GBUFFER && !binding->instancedDrawEligible &&
+        std::any_of(m_RenderNodeDependents.begin(),m_RenderNodeDependents.end(),
+            [](const auto* node){return node->GetNodeType()==OPAQUE_NODE;}))
+        throw std::invalid_argument("Opaque GBuffer material binding requires descriptor-backed zero-push instance ABI");
+    const auto found=m_PassShaders.find(passName);
+    if(found!=m_PassShaders.end() && found->second==binding)return;
+    m_PassShaders.insert_or_assign(passName,binding);
+    if(passName==VansPass::SHADOW)m_ShadowPassBinding=binding;
+    if(passName==VansPass::PUNCTUAL_SHADOW)m_PunctualShadowPassBinding=binding;
+    if(passName==VansPass::GBUFFER)m_GBufferPassBinding=binding;
+    RefreshShaderSubscriptions();
+    NotifyRenderNodeResourcesChanged();
+}
+
+void VansGraphics::VansMaterial::SwapPassShaders(VansMaterial& other)
+{
+    const auto validate=[](const auto& dependents,const auto* binding)
+    {
+        if(binding && !binding->instancedDrawEligible && std::any_of(dependents.begin(),dependents.end(),
+            [](const auto* node){return node->GetNodeType()==OPAQUE_NODE;}))
+            throw std::invalid_argument("Opaque GBuffer material swap requires descriptor-backed zero-push instance ABI");
+    };
+    validate(m_RenderNodeDependents,other.m_GBufferPassBinding);
+    validate(other.m_RenderNodeDependents,m_GBufferPassBinding);
+    m_PassShaders.swap(other.m_PassShaders);
+    std::swap(m_ShadowPassBinding,other.m_ShadowPassBinding);
+    std::swap(m_PunctualShadowPassBinding,other.m_PunctualShadowPassBinding);
+    std::swap(m_GBufferPassBinding,other.m_GBufferPassBinding);
+    RefreshShaderSubscriptions();other.RefreshShaderSubscriptions();
+    NotifyRenderNodeResourcesChanged();
+    other.NotifyRenderNodeResourcesChanged();
+}
+
+void VansGraphics::VansMaterial::RegisterRenderNodeDependent(VansRenderNode& node)
+{
+    if(std::find(m_RenderNodeDependents.begin(),m_RenderNodeDependents.end(),&node)==m_RenderNodeDependents.end())
+        m_RenderNodeDependents.push_back(&node);
+}
+
+void VansGraphics::VansMaterial::UnregisterRenderNodeDependent(VansRenderNode& node)
+{
+    m_RenderNodeDependents.erase(std::remove(m_RenderNodeDependents.begin(),m_RenderNodeDependents.end(),&node),m_RenderNodeDependents.end());
+}
+
+void VansGraphics::VansMaterial::NotifyRenderNodeResourcesChanged() const
+{
+    for(auto* node:m_RenderNodeDependents)
+    {
+        node->PublishMaterialDrawBindings();
+        node->NotifySourceChanged(VansRenderNodeChange::Resources);
+    }
+    NotifyMaterialContentChanged();
+}
+
+void VansGraphics::VansMaterial::NotifyRenderNodeDrawStateChanged() const
+{
+    for(auto* node:m_RenderNodeDependents)node->NotifySourceChanged(VansRenderNodeChange::DrawState);
+}
+
+void VansGraphics::VansMaterial::NotifyRenderNodeMaterialParametersChanged() const
+{
+    for(auto* node:m_RenderNodeDependents)node->NotifySourceChanged(VansRenderNodeChange::MaterialParameters);
+}
+
+void VansGraphics::VansMaterial::RefreshShaderSubscriptions()
+{
+    std::vector<VansGraphicsShader*> shaders;
+    for(const auto& pass:m_PassShaders)
+        if(std::find(shaders.begin(),shaders.end(),pass.second->shader)==shaders.end())shaders.push_back(pass.second->shader);
+    for(auto* shader:m_ShaderSubscriptions)
+        if(std::find(shaders.begin(),shaders.end(),shader)==shaders.end())shader->UnregisterMaterialDependent(*this);
+    for(auto* shader:shaders)
+        if(std::find(m_ShaderSubscriptions.begin(),m_ShaderSubscriptions.end(),shader)==m_ShaderSubscriptions.end())
+            shader->RegisterMaterialDependent(*this);
+    m_ShaderSubscriptions.swap(shaders);
+}
+
+void VansGraphics::VansMaterial::OnShaderBindingPublished(VansGraphicsShader& shader,const VansMaterialPassBinding& binding)
+{
+    for(auto& pass:m_PassShaders)if(pass.second->shader==&shader)pass.second=&binding;
+    if(m_ShadowPassBinding && m_ShadowPassBinding->shader==&shader)m_ShadowPassBinding=&binding;
+    if(m_PunctualShadowPassBinding && m_PunctualShadowPassBinding->shader==&shader)m_PunctualShadowPassBinding=&binding;
+    if(m_GBufferPassBinding && m_GBufferPassBinding->shader==&shader)m_GBufferPassBinding=&binding;
+    NotifyRenderNodeResourcesChanged();
+}
+
+void VansGraphics::VansMaterial::OnShaderRetiring(VansGraphicsShader& shader)
+{
+    for(auto it=m_PassShaders.begin();it!=m_PassShaders.end();)
+        if(it->second->shader==&shader)it=m_PassShaders.erase(it);else ++it;
+    if(m_ShadowPassBinding && m_ShadowPassBinding->shader==&shader)m_ShadowPassBinding=nullptr;
+    if(m_PunctualShadowPassBinding && m_PunctualShadowPassBinding->shader==&shader)m_PunctualShadowPassBinding=nullptr;
+    if(m_GBufferPassBinding && m_GBufferPassBinding->shader==&shader)m_GBufferPassBinding=nullptr;
+    shader.UnregisterMaterialDependent(*this);
+    m_ShaderSubscriptions.erase(std::remove(m_ShaderSubscriptions.begin(),m_ShaderSubscriptions.end(),&shader),m_ShaderSubscriptions.end());
+    NotifyRenderNodeResourcesChanged();
+}
+
+VansGraphics::VansMaterial::~VansMaterial()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_ContentPublication->mutex);
+        m_ContentPublication->alive=false;m_ContentPublication->observers.clear();
+    }
+    m_TextureContentSubscriptions.clear();
+    for(auto* shader:m_ShaderSubscriptions)shader->UnregisterMaterialDependent(*this);
+    const auto nodes=m_RenderNodeDependents;
+    for(auto* node:nodes)node->SetMaterial(nullptr);
+}
+
 VansGraphicsShader* VansGraphics::VansMaterial::GetPassShader(const std::string& passName) const
 {
-	auto it = m_PassShaders.find(passName);
-	return (it != m_PassShaders.end()) ? it->second : nullptr;
+    const auto it=m_PassShaders.find(passName);
+    return it!=m_PassShaders.end() ? it->second->shader : nullptr;
 }
 
 bool VansGraphics::VansMaterial::HasPass(const std::string& passName) const
@@ -513,7 +745,7 @@ VansGraphics::VansClothGPUParam VansGraphics::VansClothMaterial::BuildGPUParam()
 VansGraphics::VansBasePBRParam VansGraphics::VansClothMaterial::BuildBasePBRParam() const
 {
     return {glm::vec3(m_Params.albedo[0], m_Params.albedo[1], m_Params.albedo[2]),
-        m_Params.roughness, 0.0f, m_Params.ao, 0.0f};
+        0.5f, m_Params.roughness, 0.0f, m_Params.ao, 0.0f};
 }
 
 VansGraphics::VansHairMaterial::~VansHairMaterial()
@@ -539,12 +771,47 @@ VansGraphics::VansGrassMaterial::~VansGrassMaterial()
 
 VansGraphics::VansMaterialManager::VansMaterialManager()
 {
+    m_MaterialContentEvents=std::make_shared<VansMaterialContentEvents>();
 }
 
 VansGraphics::VansMaterialManager::~VansMaterialManager()
 {
+    ResetMaterialContentObservers();
 	ClearRuntimeMaterialInstances();
-	ClearRuntimeRenderTextures();
+}
+
+void VansGraphics::VansMaterialManager::RegisterMaterialContentObserver(VansMaterial& material)
+{
+    const auto identity=material.GetRenderResourceId();
+    if(m_MaterialContentObservers.count(identity))return;
+    const auto state=material.m_ContentPublication;
+    const std::weak_ptr<VansMaterialContentEvents> events=m_MaterialContentEvents;
+    std::lock_guard<std::mutex> lock(state->mutex);if(!state->alive)return;
+    const auto token=state->nextObserver++;
+    state->observers.emplace(token,[events](std::uint64_t changed)
+    {if(const auto queue=events.lock()){std::lock_guard<std::mutex> lock(queue->mutex);queue->changed.insert(changed);}});
+    m_MaterialContentObservers.emplace(identity,std::make_pair(state,token));
+}
+
+void VansGraphics::VansMaterialManager::UnregisterMaterialContentObserver(std::uint64_t identity)
+{
+    const auto found=m_MaterialContentObservers.find(identity);if(found==m_MaterialContentObservers.end())return;
+    const auto state=found->second.first;
+    {std::lock_guard<std::mutex> lock(state->mutex);state->observers.erase(found->second.second);}
+    m_MaterialContentObservers.erase(found);
+}
+
+void VansGraphics::VansMaterialManager::ResetMaterialContentObservers()
+{
+    while(!m_MaterialContentObservers.empty())UnregisterMaterialContentObserver(m_MaterialContentObservers.begin()->first);
+    if(m_MaterialContentEvents){std::lock_guard<std::mutex> lock(m_MaterialContentEvents->mutex);m_MaterialContentEvents->changed.clear();}
+}
+
+std::vector<std::uint64_t> VansGraphics::VansMaterialManager::ConsumeChangedMaterialContents()
+{
+    std::lock_guard<std::mutex> lock(m_MaterialContentEvents->mutex);
+    std::vector<std::uint64_t> changed(m_MaterialContentEvents->changed.begin(),m_MaterialContentEvents->changed.end());
+    m_MaterialContentEvents->changed.clear();std::sort(changed.begin(),changed.end());return changed;
 }
 
 namespace
@@ -716,6 +983,7 @@ bool VansGraphics::VansMaterialManager::AcquirePbrMaterialSlot(VansPBRMaterial& 
 	m_GlobalSkinParamData[index] = {};
 	m_FreeRuntimePBRIndices.pop_back();
 	material.SetGlobalMaterialIndex(index);
+    material.SetSampledTextureDependencies(VansMaterialTextureDomain::Bindless,{bindings.begin(),bindings.end()});
 	return true;
 }
 
@@ -746,133 +1014,6 @@ void VansGraphics::VansMaterialManager::ClearRuntimeMaterialInstances()
 			ReleaseSkinProfileLUTLayerForMaterial(instance.poolIndex);
 	}
 	m_RuntimeMaterialInstances.clear();
-}
-
-bool VansGraphics::VansMaterialManager::RegisterRuntimeRenderTexture(const std::string& name, VansTexture* texture, bool replaceExisting)
-{
-	const bool registered = m_RuntimeRenderTextureManager.Add(name, texture, replaceExisting);
-	static const bool profileResourceIdentities = []
-	{
-		const char* value = std::getenv("FORESTENGINE_RENDER_RESOURCE_PROFILE");
-		return value && value[0] == '1' && value[1] == '\0';
-	}();
-	// 仅在注册时输出真实资源身份，关联外部验证器的 VkImage 告警；默认关闭。
-	if (registered && profileResourceIdentities && texture && texture->GetImage().GetImage() != VK_NULL_HANDLE)
-	{
-		auto& image = texture->GetImage();
-		VANS_LOG("[RenderResourceIdentity] name='" << name << "' image=" << image.GetImage()
-			<< " view=" << image.GetImageView() << " trackedLayout=" << image.GetImageLayout());
-	}
-	return registered;
-}
-
-VansTexture* VansGraphics::VansMaterialManager::GetRuntimeRenderTexture(const std::string& name) const
-{
-	return m_RuntimeRenderTextureManager.Get(name);
-}
-
-bool VansGraphics::VansMaterialManager::RemoveRuntimeRenderTexture(const std::string& name)
-{
-	return m_RuntimeRenderTextureManager.Remove(name);
-}
-
-void VansGraphics::VansMaterialManager::ClearRuntimeRenderTextures()
-{
-	m_RuntimeRenderTextureManager.Clear();
-    m_SSGI.RefreshMemory(m_RuntimeRenderTextureManager);
-    m_AmbientSkyCache.RefreshMemory(m_RuntimeRenderTextureManager);
-	m_SSGI.history.Reset();
-}
-
-void VansGraphics::VansMaterialManager::ClearResolutionDependentRenderData(VkDevice device)
-{
-	m_SSGI.Destroy(device, m_RuntimeRenderTextureManager);
-	const char* transientTextures[] =
-	{
-		RT_GTAO_RAW, RT_GTAO_RESULT, RT_GTAO_DEPTH, RT_GTAO_EDGES,
-		RT_HZB_RESULT, RT_HZB_OCCLUSION_RESULT,
-		RT_SCREEN_SPACE_SHADOW_RESULT, RT_CASCADE_SHADOW_MIN_MAX,
-		RT_SSR_HIT_DISTANCE, RT_SSR_RESULT,
-		RT_SSRAA_RESULT_A, RT_SSRAA_RESULT_B, RT_SSRAA_RESULT,
-		RT_SSR_SURFACE_A, RT_SSR_SURFACE_B,
-		RT_EXPOSURE_LUMINANCE, RT_EXPOSURE_CURRENT, RT_UPSCALER_EXPOSURE,
-		RT_DOF_RESULT, RT_BLOOM_PREFILTER,
-		RT_BLOOM_MIP0, RT_BLOOM_MIP1, RT_BLOOM_MIP2, RT_BLOOM_MIP3,
-		RT_BLOOM_UP_MIP2, RT_BLOOM_UP_MIP1, RT_BLOOM_UP_MIP0,
-		RT_BLOOM_BASE, RT_BLOOM_RESULT,
-	};
-	for (const char* name : transientTextures)
-		RemoveRuntimeRenderTexture(name);
-
-	m_ScreenSpaceShadowParamsCBBuffer.DestroyVulkanBuffer(device);
-	for (TileLightFrameBuffers& frame : m_TileLightFrames)
-	{
-		frame.header.DestroyVulkanBuffer(device);
-		frame.indices.DestroyVulkanBuffer(device);
-		frame.projectedLights.DestroyVulkanBuffer(device);
-	}
-	m_TileLightBuildParamsCBBuffer.DestroyVulkanBuffer(device);
-	m_SSRRayListBuffer.DestroyVulkanBuffer(device);
-	m_SSRTraceControlBuffer.DestroyVulkanBuffer(device);
-	for (VansVKBuffer& buffer : m_PostProcessParamsCBBuffer)
-		buffer.DestroyVulkanBuffer(device);
-	for (VansVKBuffer& buffer : m_ExposureAdaptParamsCBBuffer)
-		buffer.DestroyVulkanBuffer(device);
-	m_BloomParamsCBBuffer.DestroyVulkanBuffer(device);
-	m_BloomShapeParamsCBBuffer.DestroyVulkanBuffer(device);
-	for (VansVKBuffer& buffer : m_DepthOfFieldParamsCBBuffer)
-		buffer.DestroyVulkanBuffer(device);
-
-	auto* descMgr = VansVKDescriptorManager::GetInstance();
-    m_GIReceiverVisibility.Destroy(device);
-
-	for (VkDescriptorSetLayout& layout : m_HZBTexSetLayouts)
-		descMgr->ReleaseDescriptorSetLayout(layout);
-	m_HZBTexSetLayouts.clear();
-	descMgr->DestroyDescriptorSet(m_HZBDescriptorSets);
-	for (VkDescriptorSetLayout& layout : m_OcclusionHZBTexSetLayouts)
-		descMgr->ReleaseDescriptorSetLayout(layout);
-	m_OcclusionHZBTexSetLayouts.clear();
-	descMgr->DestroyDescriptorSet(m_OcclusionHZBDescriptorSets);
-	descMgr->DestroyDescriptorSet(m_SSRTraceDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_SSRTraceSetLayout);
-	descMgr->DestroyDescriptorSet(m_ScreenSpaceShadowDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_ScreenSpaceShadowSetLayout);
-	descMgr->DestroyDescriptorSet(m_CascadeShadowMinMaxDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_CascadeShadowMinMaxSetLayout);
-	m_CascadeShadowMinMaxMipCount = 0;
-	descMgr->DestroyDescriptorSet(m_MainCameraHiZCullDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_MainCameraHiZCullSetLayout);
-	descMgr->DestroyDescriptorSet(m_SSRAADescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_SSRAASetLayout);
-	descMgr->DestroyDescriptorSet(m_GTAODepthDescriptorSets);
-    descMgr->ReleaseDescriptorSetLayout(m_GTAODepthSetLayout);
-    descMgr->DestroyDescriptorSet(m_GTAOMainDescriptorSets);
-    descMgr->ReleaseDescriptorSetLayout(m_GTAOMainSetLayout);
-    descMgr->DestroyDescriptorSet(m_GTAODenoiseDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_GTAODenoiseSetLayout);
-	descMgr->DestroyDescriptorSet(m_HIZSeedDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_HIZSeedSetLayout);
-	descMgr->DestroyDescriptorSet(m_OcclusionHIZSeedDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_OcclusionHIZSeedSetLayout);
-	descMgr->DestroyDescriptorSet(m_TileLightBuildDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_TileLightBuildSetLayout);
-	descMgr->DestroyDescriptorSet(m_ExposureLuminanceDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_ExposureLuminanceSetLayout);
-	descMgr->DestroyDescriptorSet(m_ExposureAdaptDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_ExposureAdaptSetLayout);
-	descMgr->DestroyDescriptorSet(m_BloomPrefilterDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_BloomPrefilterSetLayout);
-	descMgr->DestroyDescriptorSet(m_BloomDownsampleDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_BloomDownsampleSetLayout);
-	descMgr->DestroyDescriptorSet(m_BloomUpsampleDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_BloomUpsampleSetLayout);
-	descMgr->DestroyDescriptorSet(m_BloomShapeDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_BloomShapeSetLayout);
-	descMgr->DestroyDescriptorSet(m_DepthOfFieldDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_DepthOfFieldSetLayout);
-
-	m_HIZMipCount = 0;
 }
 
 void VansGraphics::VansMaterialManager::ReleaseSkinProfileLUTLayerForMaterial(int materialIndex)
@@ -1137,14 +1278,18 @@ void VansGraphics::VansMaterialManager::SetGlobalBindlessTextureLocked(std::size
 	m_MaterialTextureBindingsChanged = true;
 }
 
-void VansGraphics::VansMaterialManager::MarkBindlessImageChanged(VansTexture& texture, bool contentChanged)
+void VansGraphics::VansMaterialManager::OnTextureViewChanged(VansTexture& texture, bool contentChanged)
 {
-	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
-	m_GlobalBindlessTable.MarkImageChanged(texture);
-	m_MaterialTextureBindingsChanged |= contentChanged;
-	for (const auto& weak : m_OtherBindlessTables)
-		if (const auto table = weak.lock())
-			table->MarkImageChanged(texture);
+    {
+        std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
+        m_GlobalBindlessTable.MarkImageChanged(texture);
+        m_MaterialTextureBindingsChanged |= contentChanged;
+        for (const auto& weak : m_OtherBindlessTables)
+            if (const auto table = weak.lock())
+                table->MarkImageChanged(texture);
+    }
+    if (contentChanged)
+        texture.NotifySampledContentChanged();
 }
 
 std::shared_ptr<VansGraphics::VansVKBindlessTextureTable>
@@ -1229,6 +1374,19 @@ bool VansGraphics::VansMaterialManager::ReplaceGlobalBindlessTexture(std::size_t
 	return true;
 }
 
+std::optional<std::size_t> VansGraphics::VansMaterialManager::GetPreparedClothTextureBase(
+    const VansClothMaterial& cloth) const
+{
+    const int index = cloth.GetGlobalMaterialIndex();
+    if (index < 0 || static_cast<std::size_t>(index) >= m_GlobalClothParamData.size() ||
+        static_cast<std::size_t>(index) >= m_GlobalPBRParamData.size())
+        return std::nullopt;
+    const auto first = static_cast<std::size_t>(index) * 5;
+    if (!HasGlobalBindlessSlot(first + 4))
+        return std::nullopt;
+    return first;
+}
+
 bool VansGraphics::VansMaterialManager::ReplacePbrTextureBindings(const VansPBRMaterial& material,
 	const std::array<VansTexture*, 5>& before, const std::array<VansTexture*, 5>& after)
 {
@@ -1244,6 +1402,7 @@ bool VansGraphics::VansMaterialManager::ReplacePbrTextureBindings(const VansPBRM
 			return false;
 	for (std::size_t i = 0; i < after.size(); ++i)
 		SetGlobalBindlessTextureLocked(first + i, after[i]);
+    material.SetSampledTextureDependencies(VansMaterialTextureDomain::Bindless,{after.begin(),after.end()});
 	return true;
 }
 
@@ -1280,11 +1439,6 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 	ResetSkinProfileLUTCache();
 	m_FreeRuntimePBRIndices.clear();
 	m_FreeRuntimeCustomIndices.clear();
-	auto deleteTexture = [](VansTexture*& texture)
-	{
-		delete texture;
-		texture = nullptr;
-	};
 
 	// Clear CPU PBR arrays. Material objects are owned by VansScene.
     m_GIVoxelMaterials.reset();
@@ -1299,18 +1453,12 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 	m_GlobalBindlessTable = {};
 	m_GlobalBindlessReplicas = {};
 	m_OtherBindlessTables.clear();
-	m_AmbientSkyCache.Destroy(device, m_RuntimeRenderTextureManager);
-	ClearResolutionDependentRenderData(device);
-	ClearRuntimeRenderTextures();
-	m_RectLightEmissiveArray = nullptr;
-	deleteTexture(m_BRDFIntegralLUT);
-	deleteTexture(m_SkinBSDFLUT);
-	deleteTexture(m_SkinProfileLUTArray);
-	deleteTexture(m_ClothBRDFLUT);
-	deleteTexture(m_ClothLightingLUT);
-    deleteTexture(m_GrassEnergyLUT);
-	deleteTexture(m_LTC1);
-	deleteTexture(m_LTC2);
+	m_BRDFIntegralLUT.reset();
+	m_SkinBSDFLUT.reset();
+	m_SkinProfileLUTArray.reset();
+	m_ClothBRDFLUT.reset();
+	m_ClothLightingLUT.reset();
+    m_GrassEnergyLUT.reset();
 
 	// Destroy GPU buffers.
 	for (FrameMaterialBuffers& frame : m_FrameMaterialBuffers)
@@ -1322,12 +1470,9 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 		frame.skin.DestroyVulkanBuffer(device);
 		frame.custom.DestroyVulkanBuffer(device);
 	}
-	m_SkyLighting.Destroy(device);
 
 	// Release descriptor sets and layouts.
 	auto descMgr = VansVKDescriptorManager::GetInstance();
-	descMgr->DestroyDescriptorSet(m_PunctualShadowDebugDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_PunctualShadowDebugSetLayout);
 }
 
 void VansGraphics::VansMaterialManager::RegisterGIVoxelMaterial(const VansPBRMaterial& material)
@@ -1358,6 +1503,11 @@ void VansGraphics::VansMaterialManager::UnregisterGIVoxelMaterial(const VansPBRM
 
 bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& material)
 {
+    const auto stageValue=[&](auto& destination,const auto& value)
+    {
+        if(std::memcmp(&destination,&value,sizeof(value))!=0)
+        { destination=value;material.NotifyRenderNodeMaterialParametersChanged();material.NotifyMaterialContentChanged(); }
+    };
     // 仅跟踪场景注册资产；临时 renderer instance 不进入体素材质表。
     auto* pbr=dynamic_cast<VansPBRMaterial*>(&material);
     if(pbr)
@@ -1369,7 +1519,7 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
     if (auto* hair = dynamic_cast<VansHairMaterial*>(&material))
     {
         if (index >= static_cast<int>(m_GlobalHairParamData.size())) return false;
-        m_GlobalHairParamData[index] = hair->BuildGPUParams();
+        stageValue(m_GlobalHairParamData[index],hair->BuildGPUParams());
         return true;
     }
 
@@ -1377,14 +1527,14 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 	{
 		if (index >= static_cast<int>(m_GlobalPBRParamData.size()))
 			return false;
-		m_GlobalPBRParamData[index] = payload;
+		stageValue(m_GlobalPBRParamData[index],payload);
 		return true;
 	};
 
 	if (pbr)
 	{
 		if (index < static_cast<int>(m_GlobalTreeLeafParamData.size()))
-			m_GlobalTreeLeafParamData[index] = pbr->m_TreeLeafParams;
+			stageValue(m_GlobalTreeLeafParamData[index],pbr->m_TreeLeafParams);
 		return stagePbrPayload(pbr->m_BasePBRParam);
 	}
 	if (auto* emissive = dynamic_cast<VansEmissiveMaterial*>(&material))
@@ -1399,7 +1549,7 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 		ResolveSkinProfileLUTForMaterial(*skin, skinPayload, nullptr);
 		if (index >= static_cast<int>(m_GlobalSkinParamData.size()))
 			return false;
-		m_GlobalSkinParamData[index] = skinPayload;
+		stageValue(m_GlobalSkinParamData[index],skinPayload);
 		return pbrUpdated;
 	}
 	if (auto* cloth = dynamic_cast<VansClothMaterial*>(&material))
@@ -1415,39 +1565,56 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 			previousPbr.m_ao != pbrPayload.m_ao)
 			++m_ClothLightingRevision;
 		stagePbrPayload(pbrPayload);
-		m_GlobalClothParamData[index] = clothPayload;
+		stageValue(m_GlobalClothParamData[index],clothPayload);
 		return true;
 	}
 
 	if (index >= static_cast<int>(m_GlobalCustomMaterialParamData.size()))
 		return false;
 	auto& payload = m_GlobalCustomMaterialParamData[index];
-	const bool keepsFifthTexture = std::any_of(material.m_CustomTextureSlots.begin(),
-		material.m_CustomTextureSlots.end(), [&](const auto& entry)
-		{
-			const auto texture = material.m_CustomTextures.find(entry.first);
-			return entry.second == 4 && texture != material.m_CustomTextures.end() && texture->second;
-		});
-	const float fifthTexture = payload.values[5].x;
+    auto stagedPayload=payload;
 	for (int valueIndex = 0; valueIndex < VANS_CUSTOM_MATERIAL_VEC4_COUNT; ++valueIndex)
-		payload.values[valueIndex] = material.m_CustomMaterialPayload.values[valueIndex];
-	if (keepsFifthTexture)
-		payload.values[5].x = fifthTexture;
+		stagedPayload.values[valueIndex] = material.m_CustomMaterialPayload.values[valueIndex];
+    for (const auto& [name, slot] : material.m_CustomTextureSlots)
+    {
+        const auto texture = material.m_CustomTextures.find(name);
+        if (slot >= 4 && slot < VANS_CUSTOM_MATERIAL_TEXTURE_COUNT &&
+            texture != material.m_CustomTextures.end() && texture->second)
+            stagedPayload.values[5][slot - 4] = payload.values[5][slot - 4];
+    }
+    for (const auto& [name, slot] : material.m_CustomTextureSlots)
+    {
+        const auto texture = material.m_CustomTextures.find(name);
+        if (slot >= 4 && slot < 8 && texture != material.m_CustomTextures.end() && texture->second)
+            stagedPayload.values[5][slot - 4] = payload.values[5][slot - 4];
+    }
+    stageValue(payload,stagedPayload);
 	return true;
 }
 
 VansGraphics::VansRenderMaterialFrameData
 VansGraphics::VansMaterialManager::CaptureRenderMaterialFrameData(
-	const std::vector<VansMaterial*>& activeMaterials)
+    const std::vector<VansMaterial*>& activeMaterials)
 {
-	VANS_ASSERT_MAIN_THREAD();
-	std::unordered_set<VansMaterial*> uniqueMaterials;
-	uniqueMaterials.reserve(activeMaterials.size());
-	for (VansMaterial* material : activeMaterials)
-	{
-		if (material && uniqueMaterials.insert(material).second)
-			FlushMaterialPayload(*material);
-	}
+    VANS_ASSERT_MAIN_THREAD();
+    std::unordered_set<VansMaterial*> seen;
+    seen.reserve(activeMaterials.size());
+    std::vector<VansMaterial*> uniqueMaterials;
+    uniqueMaterials.reserve(activeMaterials.size());
+    for (auto* material : activeMaterials)
+        if (material && seen.insert(material).second) uniqueMaterials.push_back(material);
+    return CaptureUniqueOwnerRenderMaterialFrameData(uniqueMaterials);
+}
+
+VansGraphics::VansRenderMaterialFrameData
+VansGraphics::VansMaterialManager::CaptureUniqueOwnerRenderMaterialFrameData(
+    const std::vector<VansMaterial*>& activeMaterials)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    {
+        VANS_PROFILE_SCOPE("Material::FlushActivePayloads", Vans::ProfileCategory::RenderPrepare);
+        for (auto* material : activeMaterials) FlushMaterialPayload(*material);
+    }
 
 	const auto copyBytes = [](const auto& source, VansRenderMaterialBufferSnapshot& target)
 	{
@@ -1459,12 +1626,15 @@ VansGraphics::VansMaterialManager::CaptureRenderMaterialFrameData(
 	};
 
 	VansRenderMaterialFrameData frameData;
-	copyBytes(m_GlobalPBRParamData, frameData.pbr);
-	copyBytes(m_GlobalClothParamData, frameData.cloth);
-    copyBytes(m_GlobalHairParamData, frameData.hair);
-	copyBytes(m_GlobalTreeLeafParamData, frameData.treeLeaf);
-	copyBytes(m_GlobalSkinParamData, frameData.skin);
-	copyBytes(m_GlobalCustomMaterialParamData, frameData.custom);
+    {
+        VANS_PROFILE_SCOPE("Material::CopyFrameBuffers", Vans::ProfileCategory::RenderPrepare);
+        copyBytes(m_GlobalPBRParamData, frameData.pbr);
+        copyBytes(m_GlobalClothParamData, frameData.cloth);
+        copyBytes(m_GlobalHairParamData, frameData.hair);
+        copyBytes(m_GlobalTreeLeafParamData, frameData.treeLeaf);
+        copyBytes(m_GlobalSkinParamData, frameData.skin);
+        copyBytes(m_GlobalCustomMaterialParamData, frameData.custom);
+    }
 	{
 		std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
 		frameData.materialTextureBindingsChanged = m_MaterialTextureBindingsChanged;
@@ -1718,7 +1888,7 @@ bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(
 						continue;
 					material.m_PassShaderOverrides[binding.passName] =
 						alphaTestEnabled ? binding.enabledShaderName : binding.disabledShaderName;
-					material.m_PassShaders[binding.passName] = binding.shader;
+					material.SetPassShader(binding.passName,binding.shader);
 				}
 				FlushMaterialPayload(material);
 				return true;
@@ -2080,56 +2250,6 @@ bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(
 	return false;
 }
 
-VansGraphics::VansScreenSpacePunctualShadowSettings
-VansGraphics::VansMaterialManager::GetScreenSpacePunctualShadowSettings() const
-{
-	VansScreenSpacePunctualShadowSettings settings;
-	settings.maxTraceDistance = m_ScreenSpaceShadowParams.punctualRayParams.x;
-	settings.thickness = m_ScreenSpaceShadowParams.punctualRayParams.y;
-	settings.normalBias = m_ScreenSpaceShadowParams.punctualRayParams.z;
-	settings.maxSteps = static_cast<uint32_t>((std::max)(m_ScreenSpaceShadowParams.punctualRayParams.w, 1.0f));
-	settings.strength = m_ScreenSpaceShadowParams.fadeParams.w;
-	return settings;
-}
-
-void VansGraphics::VansMaterialManager::ApplyScreenSpacePunctualShadowSettings(
-	const VansScreenSpacePunctualShadowSettings& settings)
-{
-	m_ScreenSpaceShadowParams.punctualRayParams = glm::vec4(
-		glm::clamp(settings.maxTraceDistance, 0.25f, 50.0f),
-		glm::clamp(settings.thickness, 0.005f, 1.0f),
-		glm::clamp(settings.normalBias, 0.001f, 0.25f),
-		static_cast<float>(glm::clamp(settings.maxSteps, 8u, 128u)));
-	m_ScreenSpaceShadowParams.fadeParams.w = glm::clamp(settings.strength, 0.0f, 1.0f);
-
-	if (m_ScreenSpaceShadowParamsCBBuffer.GetNativeBuffer() != VK_NULL_HANDLE)
-	{
-		m_ScreenSpaceShadowParamsCBBuffer.SetBufferData(
-			&m_ScreenSpaceShadowParams,
-			0,
-			sizeof(m_ScreenSpaceShadowParams));
-	}
-}
-
-void VansGraphics::VansMaterialManager::SetScreenSpaceShadowExtent(uint32_t width, uint32_t height)
-{
-	width = (std::max)(width, 1u);
-	height = (std::max)(height, 1u);
-	m_ScreenSpaceShadowParams.screenSize = glm::vec4(
-		static_cast<float>(width),
-		static_cast<float>(height),
-		1.0f / static_cast<float>(width),
-		1.0f / static_cast<float>(height));
-
-	if (m_ScreenSpaceShadowParamsCBBuffer.GetNativeBuffer() != VK_NULL_HANDLE)
-	{
-		m_ScreenSpaceShadowParamsCBBuffer.SetBufferData(
-			&m_ScreenSpaceShadowParams,
-			0,
-			sizeof(m_ScreenSpaceShadowParams));
-	}
-}
-
 void VansGraphics::VansClothMaterial::BuildClothTextureDescriptors()
 {
     static_assert(CLOTH_TEXTURE_BINDING_COUNT == Vans::VansClothTextureSlots.size());
@@ -2158,6 +2278,7 @@ bool VansGraphics::VansClothMaterial::RefreshClothTextureDescriptors()
             {{image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
     }
     manager->CommitDescriptorUpdates();
+    SetSampledTextureDependencies(VansMaterialTextureDomain::Owned,{textures.begin(),textures.end()});
     return true;
 }
 
@@ -2183,7 +2304,7 @@ void QueueMaterialImage(VansGraphics::VansVKDescriptorManager& manager, VkDescri
         {{image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
 }
 
-void WriteMaterialImages(const std::vector<VkDescriptorSet>& sets,
+void WriteMaterialImages(const VansGraphics::VansMaterial& material,const std::vector<VkDescriptorSet>& sets,
     std::initializer_list<MaterialImageBinding> bindings)
 {
     if (sets.empty())
@@ -2194,6 +2315,8 @@ void WriteMaterialImages(const std::vector<VkDescriptorSet>& sets,
         for (const auto& [binding, texture] : bindings)
             QueueMaterialImage(manager, set, binding, texture);
     manager.CommitDescriptorUpdates();
+    std::vector<VansGraphics::VansTexture*> textures;for(const auto& binding:bindings)textures.push_back(binding.second);
+    material.SetSampledTextureDependencies(VansGraphics::VansMaterialTextureDomain::Owned,std::move(textures));
 }
 
 void WriteTransparentTextures(const VansGraphics::VansTransparentMaterial& material)
@@ -2205,12 +2328,13 @@ void WriteTransparentTextures(const VansGraphics::VansTransparentMaterial& mater
     for (uint32_t i = 0; i < material.m_TransparentTextures.size(); ++i)
         QueueMaterialImage(manager, material.m_TransparentOwnedDescSets.front(), i, material.m_TransparentTextures[i]);
     manager.CommitDescriptorUpdates();
+    material.SetSampledTextureDependencies(VansGraphics::VansMaterialTextureDomain::Owned,material.m_TransparentTextures);
 }
 
 void WriteSkinTextures(const VansGraphics::VansSkinMaterial& material)
 {
     using namespace VansGraphics;
-    WriteMaterialImages(material.m_SkinOwnedDescSets, {
+    WriteMaterialImages(material,material.m_SkinOwnedDescSets, {
         {SKIN_TEXTURE_BINDING_ALBEDO, material.m_BaseColorTexture},
         {SKIN_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
         {SKIN_TEXTURE_BINDING_ROUGHNESS, material.m_RoughnessTexture},
@@ -2223,7 +2347,7 @@ void WriteHairTextures(const VansGraphics::VansHairMaterial& material)
 {
     using namespace VansGraphics;
     // 没有 flow 时复用已绑定法线图，提供有效的采样描述符。
-    WriteMaterialImages(material.m_HairOwnedDescSets, {
+    WriteMaterialImages(material,material.m_HairOwnedDescSets, {
         {HAIR_TEXTURE_BINDING_ALBEDO, material.m_AlbedoTexture},
         {HAIR_TEXTURE_BINDING_ALPHA, material.m_AlphaTexture},
         {HAIR_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
@@ -2235,7 +2359,7 @@ void WriteHairTextures(const VansGraphics::VansHairMaterial& material)
 void WriteSubsurfaceTextures(const VansGraphics::VansSubsurfaceMaterial& material)
 {
     using namespace VansGraphics;
-    WriteMaterialImages(material.m_SubsurfaceOwnedDescSets, {
+    WriteMaterialImages(material,material.m_SubsurfaceOwnedDescSets, {
         {SUBSURFACE_TEXTURE_BINDING_ALBEDO, material.m_BaseColorTexture},
         {SUBSURFACE_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
         {SUBSURFACE_TEXTURE_BINDING_THICKNESS, material.m_ThicknessTexture},
@@ -2297,9 +2421,8 @@ void VansGraphics::VansHairMaterial::BuildHairDescriptors(VansMaterialManager& m
     manager.BeginDescriptorUpdate();
     for (std::size_t slot = 0; slot < m_HairOwnedDescSets.size(); ++slot)
     {
-        const auto& buffer = materialManager.m_FrameMaterialBuffers.at(slot).hair;
         manager.WriteBufferDescriptor(m_HairOwnedDescSets[slot], HAIR_TEXTURE_BINDING_PARAMS,
-            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{buffer.GetNativeBuffer(), 0, buffer.GetBufferSize()}});
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {materialManager.HairMaterialBinding(static_cast<std::uint32_t>(slot))});
     }
     manager.CommitDescriptorUpdates();
 }
@@ -2387,4 +2510,5 @@ void VansGraphics::VansGrassMaterial::WriteGrassTextureDescriptors(VkDescriptorS
 	}
 
 	descManager->CommitDescriptorUpdates();
+    SetSampledTextureDependencies(VansMaterialTextureDomain::Owned,{m_AlbedoTexture,m_NormalTexture,m_RoughnessTexture,m_TranslucencyTexture,m_AOTexture});
 }

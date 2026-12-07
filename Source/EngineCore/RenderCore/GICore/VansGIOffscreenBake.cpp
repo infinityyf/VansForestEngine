@@ -5,6 +5,7 @@
 #include "../VulkanCore/VansDescriptorSetLayouts.h"
 #include "../VansScene.h"
 #include "../VansShaderManager.h"
+#include "../VansShaderPrograms.h"
 #include "../VulkanCore/VansMesh.h"
 #include "../VulkanCore/VansVKDescriptorManager.h"
 #include "../VulkanCore/VansVKDevice.h"
@@ -205,21 +206,10 @@ namespace VansGraphics
             descriptors->WriteImageDescriptor(set, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {lights.rectEmission});
             descriptors->CommitDescriptorUpdates();
 
-            auto* base = VansShaderManager::Get().FindComputeShader("GIPointLight");
-            Require(base != nullptr, "GI point-light shader is unavailable");
-            const std::string name = settings.world.enabled ? "GIOffscreenWorldLighting" : "GIOffscreenLighting";
-            VansPipelineProgramDesc program{};
-            program.name = name;
-            program.shaderPath = base->GetShaderFolder();
-            program.kind = VansPipelineProgramKind::Compute;
-            program.pushConstantSize = sizeof(VansGIProbeDispatchParameters);
-            m_Lighting.SetName(name);
-            m_Lighting.SetArtifactRoot(base->GetArtifactRoot());
-            Require(m_Lighting.InitShader(m_Device.GetLogicDevice(), program.shaderPath,
-                {{VK_SHADER_STAGE_COMPUTE_BIT, name + ".comp"}}), "Could not load offscreen GI lighting shader");
-            m_Lighting.SetPipelineProgramDesc(program);
-            m_Lighting.SetPushConstant(program.pushConstantSize);
-            m_Probes.m_OffscreenLighting = &m_Lighting;
+            m_Lighting = VansShaderManager::Get().LoadBuiltInComputeInstance(
+                MakeGIOffscreenLightingShaderEntry(settings.world.enabled), m_Device.GetLogicDevice());
+            Require(m_Lighting != nullptr, "Could not load offscreen GI lighting shader");
+            m_Probes.m_OffscreenLighting = m_Lighting.get();
             m_Probes.m_OffscreenLightLayout = m_LightLayout;
             m_Probes.m_OffscreenLightSet = set;
             m_Probes.SetWorldViewCenter(center);

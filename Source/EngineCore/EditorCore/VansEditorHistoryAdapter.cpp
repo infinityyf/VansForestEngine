@@ -9,6 +9,7 @@
 #include "../EngineAPILayer/Public/IPcgEditorAPI.h"
 #include "../EngineAPILayer/Public/IRuntimeCommandHistoryEditorAPI.h"
 #include "../EngineAPILayer/Public/ISceneInteractionEditorAPI.h"
+#include "../EngineAPILayer/Public/ISceneSettingsEditorAPI.h"
 #include "../EngineAPILayer/Public/ITerrainEditorAPI.h"
 #include "../SceneCore/VansSceneDocument.h"
 #include "../Util/VansLog.h"
@@ -23,6 +24,7 @@ namespace VansGraphics
 		Vans::EditorAPI::IPcgEditorAPI& pcgAPI,
 		Vans::EditorAPI::IRenderEditorAPI& renderAPI,
 		Vans::EditorAPI::ISceneInteractionEditorAPI& sceneInteractionAPI,
+        Vans::EditorAPI::ISceneSettingsEditorAPI& sceneSettingsAPI,
 		Vans::EditorAPI::ITerrainEditorAPI& terrainAPI,
 		Vans::VansSceneDocument* sceneDocument,
 		Vans::VansSceneEditService* sceneEdits,
@@ -86,11 +88,12 @@ namespace VansGraphics
 			}
 			return true;
 		};
-		auto applySceneRuntimePatchOrReload = [sceneDocument, api = &sceneInteractionAPI,
+		auto applySceneRuntimePatchOrReload = [sceneDocument, api = &sceneInteractionAPI, settings = &sceneSettingsAPI,
 			reload = std::move(reloadCurrentSceneForEditing)](const Vans::SceneEditResult& result)
 		{
 			if (!result || result.preparing || result.runtimeChangeApplied)
 				return;
+            if(result.runtimePostProcessPreviewSupported && settings->RefreshPostProcessPreviewFromDocument())return;
 			if (result.runtimeParentPreviewSupported)
 			{
 				Vans::EditorAPI::RuntimeEntityPreviewChange previewChange = sceneDocument

@@ -64,6 +64,26 @@ bool VansTerrainSurfaceQuery::Sample(const VansTerrainAsset& terrain,
 	return true;
 }
 
+bool VansTerrainSurfaceQuery::SamplePhysicsGrid(const VansTerrainAsset& terrain,
+    std::uint32_t x, std::uint32_t y, std::int16_t& sample)
+{
+    if (terrain.width < 2 || terrain.height < 2 || x >= terrain.width || y >= terrain.height ||
+        terrain.heights.size() != static_cast<std::size_t>(terrain.width) * terrain.height ||
+        !std::isfinite(terrain.settings.terrainSize) || terrain.settings.terrainSize <= 0.0f ||
+        !std::isfinite(terrain.settings.heightOffset) ||
+        !std::isfinite(terrain.settings.maxHeight) || terrain.settings.maxHeight <= 0.0f)
+        return false;
+    const float size = terrain.settings.terrainSize;
+    const float half = size * 0.5f;
+    const float worldX = std::clamp(-half + static_cast<float>(x) * (size / (terrain.width - 1)), -half, half);
+    const float worldZ = std::clamp(-half + static_cast<float>(y) * (size / (terrain.height - 1)), -half, half);
+    VansTerrainSurfaceSample surface;
+    if (!Sample(terrain, worldX, worldZ, surface)) return false;
+    sample = VansTerrainHeightEncoding::EncodePhysicsNormalized(
+        (surface.height - terrain.settings.heightOffset) / terrain.settings.maxHeight);
+    return true;
+}
+
 bool VansTerrainSurfaceQuery::Raycast(const VansTerrainAsset& terrain,
 	const std::array<float, 3>& origin,
 	const std::array<float, 3>& direction,

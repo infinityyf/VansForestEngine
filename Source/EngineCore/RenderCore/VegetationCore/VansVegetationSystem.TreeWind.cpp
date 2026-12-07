@@ -2,14 +2,12 @@
 #include "../VulkanCore/VansMesh.h"
 #include "../VansShaderManager.h"
 #include "../../AssetCore/VansVegetationWindData.h"
-#include "../../PcgCore/VansPcgRuntimePolicy.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
 #include <glm/gtc/type_ptr.hpp>
+#include <algorithm>
 #include <cstring>
 #include <limits>
-#include <map>
-#include <set>
 
 namespace VansGraphics
 {
@@ -35,45 +33,12 @@ void UploadWindBuffer(VkDevice device,VansVKBuffer& buffer,const void* data,size
         !buffer.SetBufferData(data,0,int(bytes))) throw std::runtime_error("Vegetation wind buffer upload failed");
 }
 
-// A radius-R neighbourhood intersects at most the 3x3 cells of a grid of width R.
-// Count every possible centre cell (including empty cells adjacent to occupied ones).
-// This is a conservative capacity bound for every camera position, not a LOD selector.
-uint32_t WindNeighbourhoodCapacity(const std::vector<TreeInstanceGPU>& instances,float radius)
-{
-    using Key=std::pair<int64_t,int64_t>;
-    std::map<Key,uint32_t> counts;
-    std::set<Key> centres;
-    const auto coordinate=[&](float value) {
-        const double cell=std::floor(double(value)/radius);
-        if(!std::isfinite(cell) || std::abs(cell)>Vans::MaximumExactPcgCellCoordinate)
-            throw std::invalid_argument("Tree wind neighbourhood coordinate exceeds exact capacity");
-        return int64_t(cell);
-    };
-    for(const auto& instance:instances)
-    {
-        Key key{coordinate(instance.modelMatrix[3].x),coordinate(instance.modelMatrix[3].z)};
-        ++counts[key];
-        for(int x=-1;x<=1;++x)for(int z=-1;z<=1;++z)
-            centres.emplace(key.first+x,key.second+z);
-    }
-    uint32_t maximum=1;
-    for(const auto& key:centres)
-    {
-        uint32_t sum=0;
-        for(int x=-1;x<=1;++x)for(int z=-1;z<=1;++z)
-        {
-            const auto found=counts.find({key.first+x,key.second+z});
-            if(found!=counts.end())sum+=found->second;
-        }
-        maximum=std::max(maximum,sum);
-    }
-    return maximum;
-}
+
 }
 
 void VansVegetationSystem::InitializeTreeWind()
 {
-    m_TreeWindViewPosition.reset();m_TreeWindViewRadius=0;m_TreeWindEntries.clear();
+    m_TreeWindViewPosition.reset();m_TreeWindViewRadius=0;m_TreeWindEntries.clear();m_TreeWindNeighborhood.Clear();
     for (auto& frame:m_TreeWindFrames) {frame.prepared=false;frame.count=0;}
 
     const Vans::VansVegetationWindData* source=nullptr;
@@ -104,7 +69,9 @@ void VansVegetationSystem::InitializeTreeWind()
     m_TreeWindBoneCount=uint32_t(source->bones.size());
     const auto& lod=m_TreeLodSettings.value();
     const float radius=WindReservationRadius(lod.midDistance,lod.hysteresis);
-    m_TreeWindCapacity=WindNeighbourhoodCapacity(m_TreeInstancesCPU,radius);
+    std::vector<glm::vec3> roots;roots.reserve(m_TreeInstancesCPU.size());
+    for(const auto& instance:m_TreeInstancesCPU)roots.emplace_back(instance.modelMatrix[3]);
+    m_TreeWindCapacity=m_TreeWindNeighborhood.Build(roots,radius);
     const uint64_t elements=uint64_t(m_TreeWindCapacity)*m_TreeWindBoneCount;
     if(elements>uint64_t(std::numeric_limits<int>::max())/sizeof(TreeWindPoseGPU))
         throw std::runtime_error("LOD0 tree wind capacity exceeded");
@@ -150,6 +117,7 @@ void VansVegetationSystem::InitializeTreeWind()
 void VansVegetationSystem::PrepareTreeWindView(const glm::vec3& cameraPosition,uint32_t frameSlot)
 {
     if(!m_TreeWindBoneCount)return;
+    VANS_PROFILE_SCOPE("Vegetation::TreeWindView",Vans::ProfileCategory::RenderPrepare);
     if(!std::isfinite(cameraPosition.x)||!std::isfinite(cameraPosition.y)||!std::isfinite(cameraPosition.z))
         throw std::invalid_argument("Tree wind view position must be finite");
     auto& frame=m_TreeWindFrames.at(frameSlot);
@@ -166,11 +134,20 @@ void VansVegetationSystem::PrepareTreeWindView(const glm::vec3& cameraPosition,u
         };
         // Reservations are shared across slots. Any view change invalidates BOTH uploads,
         // including A->B->A; a slot's previous camera cannot identify this mapping.
-        for(size_t i=0;i<m_TreeWindSlots.size();++i)
-            if(m_TreeWindSlots[i]!=NoWindSlot && !candidate(i))
-            {m_TreeWindFreeSlots.push_back(m_TreeWindSlots[i]);m_TreeWindSlots[i]=NoWindSlot;}
-        m_TreeWindEntries.clear();m_TreeWindEntries.reserve(m_TreeWindCapacity);
-        for(uint32_t i=0;i<m_TreeWindSlots.size();++i) if(candidate(i))
+        // 所有可能分配内存的 CPU 准备先完成，失败时原槽映射和成员仍可重试。
+        std::vector<uint32_t> nearby;
+        m_TreeWindNeighborhood.Query(cameraPosition,float(radius),nearby);
+        nearby.erase(std::remove_if(nearby.begin(),nearby.end(),
+            [&](uint32_t i){return !candidate(i);}),nearby.end());
+        if(nearby.size()>m_TreeWindCapacity)
+            throw std::runtime_error("Tree wind neighbourhood capacity invariant failed");
+        m_TreeWindEntries.reserve(m_TreeWindCapacity);
+        // 仅先前预留的实例可能离开；按原实例顺序回收，保留槽身份。
+        for(const auto& entry:m_TreeWindEntries)
+            if(m_TreeWindSlots[entry.x]!=NoWindSlot && !candidate(entry.x))
+            {m_TreeWindFreeSlots.push_back(m_TreeWindSlots[entry.x]);m_TreeWindSlots[entry.x]=NoWindSlot;}
+        m_TreeWindEntries.clear();
+        for(const uint32_t i:nearby)
         {
             if(m_TreeWindSlots[i]==NoWindSlot)
             {
@@ -248,7 +225,7 @@ void VansVegetationSystem::CleanupTreeWind(VkDevice device)
         buffer->DestroyVulkanBuffer(device);
     for(auto& frame:m_TreeWindFrames)
     {frame.entries.DestroyVulkanBuffer(device);frame.slotMap.DestroyVulkanBuffer(device);frame.count=0;frame.prepared=false;}
-    m_TreeStaticWindVertexBuffer.reset();m_TreeWindSlots.clear();m_TreeWindFreeSlots.clear();
+    m_TreeStaticWindVertexBuffer.reset();m_TreeWindSlots.clear();m_TreeWindFreeSlots.clear();m_TreeWindNeighborhood.Clear();
     m_TreeWindViewPosition.reset();m_TreeWindViewRadius=0;std::vector<glm::uvec2>().swap(m_TreeWindEntries);
     m_TreeWindCapacity=0;m_TreeWindFrameSerial=0;
     m_TreeWindBoneCount=0;m_TreeWindCurrent={};m_TreeWindPrevious={};m_TreeWindShader=nullptr;

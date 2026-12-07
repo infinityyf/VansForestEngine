@@ -91,8 +91,10 @@ void VansRiverWaveSimulation::Step(float dt,const Vans::VansPcgSplineFieldSnapsh
             // 细频带仍由每个波包内部的三个载波提供。
             p.scale=index%4==0?0:(index%4==3?2:1);
             const float scale=p.scale==0?2.f:(p.scale==2?.55f:1.f);
-            p.amplitude=p.scale==0?.75f:(p.scale==2?.55f:1.f);
-            p.headingOffset=(Random()*2-1)*.32f;
+            const float flowMagnitude=glm::length(velocity);
+            p.amplitude=(p.scale==0?.85f:(p.scale==2?.55f:1.f))*
+                std::clamp(.45f+.55f*flowMagnitude,.45f,1.85f);
+            p.headingOffset=Random()<.4f ? Pi+(Random()*2-1)*.85f : (Random()*2-1)*.72f;
             p.position=at;p.direction=Rotate(glm::normalize(velocity),p.headingOffset);
             p.age=0;p.lifetime=lifetime*(.8f+.4f*Random());
             const float length=wavelength*scale*(.8f+.4f*Random());
@@ -103,8 +105,29 @@ void VansRiverWaveSimulation::Step(float dt,const Vans::VansPcgSplineFieldSnapsh
             p.carriers[2]={k*(4.2f+1.2f*Random()),Random()*2*Pi,-side*(.2f+.2f*Random())};
         }
         float height;glm::vec2 velocity;glm::vec4 properties;
-        if(!field.SampleRiver(p.position,height,velocity,properties))
-        {p.age=std::max(p.age,p.lifetime-.5f);velocity=glm::vec2(0);properties=glm::vec4(0,0,1,0);}
+        const bool inside=field.SampleRiver(p.position,height,velocity,properties) && properties.x>.12f;
+        if(!inside)
+        {
+            const float eps=(std::max)(field.texelSize,.5f);
+            auto mask=[&](glm::vec2 at)
+            {
+                float h;glm::vec2 v;glm::vec4 pr;
+                return field.SampleRiver(at,h,v,pr)?pr.x:0.f;
+            };
+            glm::vec2 normal(mask(p.position+glm::vec2(eps,0))-mask(p.position-glm::vec2(eps,0)),
+                mask(p.position+glm::vec2(0,eps))-mask(p.position-glm::vec2(0,eps)));
+            if(glm::dot(normal,normal)<1e-6f){p.age=p.lifetime;continue;}
+            normal=glm::normalize(normal);
+            const float incident=glm::dot(p.direction,normal);
+            if(incident<0)p.direction-=2.f*incident*normal;
+            p.position+=normal*eps*.5f;
+            p.amplitude*=.68f;
+            if(!field.SampleRiver(p.position,height,velocity,properties) || properties.x<=.12f)
+            {p.age=p.lifetime;continue;}
+            // 后续转向延续反射方向，不能在下一步又拉回原来的入射角。
+            p.headingOffset=std::atan2(velocity.x*p.direction.y-velocity.y*p.direction.x,
+                glm::dot(velocity,p.direction));
+        }
         const float speed=glm::length(velocity);
         if(speed>.015f)
         {

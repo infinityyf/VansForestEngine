@@ -1,5 +1,6 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKTextureStreaming.h"
+#include "../TextureStreaming/VansTextureViewChangeSink.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
 #include "VansTexture.h"
@@ -20,6 +21,14 @@ constexpr std::size_t CopyBytesPerFrame = 4 * 1024 * 1024;
 constexpr VkDeviceSize DeviceHeapReserve = VansVKMemoryAllocator::StreamingHeapReserveBytes;
 constexpr VkDeviceSize BudgetRecoveryMargin = 4 * 1024 * 1024;
 constexpr VkDeviceSize ImageAllocationPadding = 64 * 1024;
+
+VkDeviceSize ResolvePoolBudget(VkDeviceSize requested)
+{
+    if(requested)return requested;
+    const auto heap=VansVKMemoryAllocator::Get().QueryLargestDeviceLocalHeap();
+    // 默认上限只来自实际堆预算；每帧仍扣除其它资源/驱动占用并保留过渡及堆余量。
+    return heap.budget-(std::min)(heap.budget,DeviceHeapReserve);
+}
 
 struct ImageCharge
 {
@@ -52,15 +61,17 @@ struct VansVKTextureStreaming::Candidate final : VansTextureStreamImage
 
 VansVKTextureStreaming::VansVKTextureStreaming(VansVKDevice& device, Vans::VansAsyncIO& io, VkDeviceSize budgetBytes)
     : m_Device(device)
-    , m_BudgetBytes(budgetBytes)
-    , m_TransitionReserve(budgetBytes / 8)
-    , m_ResidentBudgetBytes(budgetBytes - m_TransitionReserve)
+    , m_BudgetBytes(ResolvePoolBudget(budgetBytes))
+    , m_TransitionReserve(m_BudgetBytes / 8)
+    , m_ResidentBudgetBytes(m_BudgetBytes - m_TransitionReserve)
     , m_AllocatedBytes(std::make_shared<std::atomic<VkDeviceSize>>(0))
     , m_AdoptedBytes(std::make_shared<std::atomic<VkDeviceSize>>(0))
     , m_Transactions(io, io.CreateQuota({ TransactionLimit * 2, TransactionLimit, CopyBytesPerFrame }),
-        *this, { TransactionLimit, CopyBytesPerFrame, 128, ImageAllocationPadding })
+        *this, { TransactionLimit, CopyBytesPerFrame, VansTextureStreamingLimits{}.tailDimension, ImageAllocationPadding })
 {
     m_Recorded.reserve(TransactionLimit);
+    VANS_LOG("[TextureStreaming] poolBudget=" << m_BudgetBytes << " residentCeiling=" << m_ResidentBudgetBytes
+        << " transitionReserve=" << m_TransitionReserve << " source=" << (budgetBytes?"explicit":"deviceHeapBudget"));
 }
 
 std::shared_ptr<const VkSampler> VansVKTextureStreaming::GetSampler(VkSamplerAddressMode addressMode)
@@ -92,51 +103,30 @@ std::shared_ptr<const VkSampler> VansVKTextureStreaming::ShareSampler(VkSampler 
         });
 }
 
-VansTextureStreamHandle VansVKTextureStreaming::Register(VansTexture& texture, VansTexture* fallback, VansTextureStreamSource source,
-    bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode)
+VansTextureStreamHandle VansVKTextureStreaming::Register(VansTexture& texture, VansTextureStreamSource source,
+    bool srgb, bool useCompress, int importChannels, VkSamplerAddressMode addressMode,
+    IVansTextureViewChangeSink& viewChanges)
 {
-    if (texture.m_StreamingHandle || !fallback || fallback == &texture)
-        return 0;
     auto& current = texture.GetImage();
-    auto& defaultImage = fallback->GetImage();
-    const bool resident = current.HasResources();
-    if (!defaultImage.GetImageView() || defaultImage.GetImageLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-        (resident && (!current.GetImageView() || current.GetImageLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-            !current.m_Sampler || !current.m_VansVKImageAllocation)))
+    if (texture.m_StreamingHandle || !current.GetImageView() ||
+        current.GetImageLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+        !current.m_Sampler || !current.m_VansVKImageAllocation)
         return 0;
 
-    std::optional<VansTextureStreamResident> initial;
-    std::shared_ptr<const VkSampler> sampler;
-    const auto residentBytes = resident ? current.GetAllocationSize() : 0;
-    if (resident)
-    {
-        const auto extent = current.GetImageDimension();
-        initial = VansTextureStreamResident{extent.width, extent.height,
-            current.GetImageCreateInfo().mipLevels, texture.m_CookedImageFile};
-    }
-    else if (!(sampler = GetSampler(addressMode)))
-        return 0;
-
+    // 当前尾链保留自己的采样器；后续更完整的候选链不能沿用它的 maxLod。
+    auto sampler = GetSampler(addressMode);
+    if (!sampler) return 0;
+    const auto extent = current.GetImageDimension();
+    const auto residentBytes = current.GetAllocationSize();
+    const VansTextureStreamResident initial{extent.width, extent.height,
+        current.GetImageCreateInfo().mipLevels, texture.m_CookedImageFile, residentBytes};
     const auto id = m_Transactions.Register(std::move(source), initial);
-    if (!id)
-        return 0;
-
-    if (resident)
-    {
-        if (!current.m_SharedSampler)
-            current.m_SharedSampler = ShareSampler(current.m_Sampler);
-        sampler = current.m_SharedSampler;
-        current.m_AllocationLease = std::make_shared<ImageCharge>(m_AdoptedBytes, residentBytes);
-        VANS_LOG("[TextureStreaming] Admitted resident texture=" << id
-            << " extent=" << initial->width << 'x' << initial->height);
-    }
-    else
-    {
-        VansVKImage borrowed{};
-        borrowed.BorrowSampledImage(defaultImage, sampler);
-        texture.ExchangeStreamedImage(borrowed);
-    }
-    m_Bindings.emplace(id, Binding{ &texture, fallback, srgb, useCompress, importChannels, std::move(sampler), residentBytes });
+    if (!id) return 0;
+    current.m_AllocationLease = std::make_shared<ImageCharge>(m_AdoptedBytes, residentBytes);
+    VANS_LOG("[TextureStreaming] Admitted resident texture=" << id
+        << " extent=" << initial.width << 'x' << initial.height);
+    m_Bindings.emplace(id, Binding{ &texture, &viewChanges, srgb, useCompress, importChannels,
+        std::move(sampler), residentBytes });
     texture.m_StreamingAddressMode = addressMode;
     texture.m_StreamingHandle = id;
     return id;
@@ -192,7 +182,7 @@ std::shared_ptr<const VansTextureResidencyTicket> VansVKTextureStreaming::Prepar
     auto ticket = m_Transactions.PrepareResident(std::move(source), file, target);
     if (ticket)
     {
-        m_Bindings.emplace(ticket->Handle(), Binding{nullptr, nullptr, srgb, useCompress, importChannels, sampler, 0});
+        m_Bindings.emplace(ticket->Handle(), Binding{ nullptr, nullptr, srgb, useCompress, importChannels, sampler, 0 });
         VANS_LOG("[TextureStreaming] Queued resident candidate=" << ticket->Handle()
             << " for texture=" << (texture ? texture->m_StreamingHandle : 0));
     }
@@ -215,7 +205,11 @@ void VansVKTextureStreaming::CommitPreparedResidentAtIdle(VansTexture& texture,
     candidate.image.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const auto extent = candidate.image.GetImageDimension();
     if (handle)
-        m_Device.PublishStreamedTexture(texture, candidate.image, false);
+    {
+        const auto& binding = m_Bindings.at(handle);
+        m_Device.ExchangeStreamedTexture(texture, candidate.image);
+        binding.viewChanges->OnTextureViewChanged(texture, false);
+    }
     else
         texture.ExchangeStreamedImage(candidate.image);
     texture.m_CookedImageFile = file;
@@ -341,6 +335,7 @@ VansTextureStreamResult VansVKTextureStreaming::Allocate(VansTextureStreamHandle
         format, desc.mipLevels, 1, VK_IMAGE_TYPE_2D, usage, VK_SAMPLE_COUNT_1_BIT,
         false, false, false, VK_SAMPLER_ADDRESS_MODE_REPEAT, false, VK_COMPARE_OP_NEVER, VK_IMAGE_VIEW_TYPE_2D, options))
         return budgetDenied ? VansTextureStreamResult::Budget : VansTextureStreamResult::Retry;
+    candidate->image.SetAllocationDiagnosticName(("Texture/Streaming/"+std::to_string(texture)).c_str());
 
     if (!fixed)
         candidate->image.m_AllocationLease =
@@ -426,32 +421,10 @@ void VansVKTextureStreaming::PublishUploadPoint(const Candidate& candidate)
         m_PublishedPoint = candidate.uploadPoint;
 }
 
-VansTextureStreamResult VansVKTextureStreaming::PublishFallback(VansTextureStreamHandle texture)
-{
-    const auto it = m_Bindings.find(texture);
-    if (it == m_Bindings.end())
-        return VansTextureStreamResult::Failed;
-    if (!m_Device.CanPublishStreamedTexture())
-        return VansTextureStreamResult::Retry;
-
-    auto& binding = it->second;
-    auto& fallback = binding.fallback->GetImage();
-    if (!fallback.GetImageView() || fallback.GetImageLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        return VansTextureStreamResult::Failed;
-
-    const auto previousBytes = binding.publishedBytes;
-    const auto extent = fallback.GetImageDimension();
-    Candidate replacement(m_Device.GetLogicDevice());
-    replacement.image.BorrowSampledImage(fallback, binding.sampler);
-    PublishImage(binding, replacement.image, 0, false);
-    VANS_LOG("[TextureStreaming] Published fallback texture=" << texture << " extent="
-        << extent.width << 'x' << extent.height << " retiringBytes=" << previousBytes);
-    return VansTextureStreamResult::Accepted;
-}
-
 void VansVKTextureStreaming::PublishImage(Binding& binding, VansVKImage& image, VkDeviceSize bytes, bool contentChanged)
 {
-    m_Device.PublishStreamedTexture(*binding.texture, image, contentChanged);
+    m_Device.ExchangeStreamedTexture(*binding.texture, image);
+    binding.viewChanges->OnTextureViewChanged(*binding.texture, contentChanged);
     binding.publishedBytes = bytes;
     binding.texture->m_CookedImageFile.reset();
     binding.texture->m_RetainedRgba8Image = {};

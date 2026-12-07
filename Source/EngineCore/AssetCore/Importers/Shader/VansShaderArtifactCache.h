@@ -60,7 +60,8 @@ namespace Vans
 
 		VansShaderArtifactPrepareResult LoadCooked(const VansShaderCompileRequest& request);
 		bool PrepareForCook(const VansShaderCompileRequest& request,
-			VansShaderArtifactSelection& selection, std::string& error);
+			VansShaderArtifactSelection& selection, std::string& error,
+			std::vector<std::filesystem::path>* sourceInputs = nullptr);
 		bool CommitActive(const VansShaderArtifactPrepareResult& prepared);
 		bool CommitActive(const VansShaderArtifactSelection& selection);
 		bool ExportCookedArtifacts(

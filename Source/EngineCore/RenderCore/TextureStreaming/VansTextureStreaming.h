@@ -31,6 +31,7 @@ struct VansTextureStreamResident
 {
     std::uint32_t width, height, mipLevels;
     std::optional<Vans::VansReadFileMetadata> file;
+    std::uint64_t allocationBytes = 0;
 };
 
 struct VansTextureStreamCopy
@@ -79,8 +80,6 @@ public:
     // 当前槽安全且整链已完成。只有成功发布才能接管候选。
     virtual VansTextureStreamResult Publish(VansTextureStreamHandle texture,
         std::uint32_t logicalTopMip, std::unique_ptr<VansTextureStreamImage>& image, bool contentChanged) = 0;
-    // 在同一发布安全点改绑已就绪的语义默认图，无需创建物理图像。
-    virtual VansTextureStreamResult PublishFallback(VansTextureStreamHandle texture) = 0;
 };
 
 struct VansTextureStreamingLimits
@@ -132,11 +131,11 @@ private:
         std::shared_ptr<VansTextureResidencyTicket> preparation;
         VansTextureResidencyTarget preparationTarget = VansTextureResidencyTarget::Fixed;
         std::unique_ptr<VansTextureStreamImage> preparedImage;
-        std::optional<double> lastVisible;
         std::vector<std::uint64_t> mipBytes;
         std::uint32_t budgetMip = 0;
         std::uint32_t demand = 0, width = 0, height = 0, levels = 0;
         std::uint32_t observedDimension = 0;
+        float observedImportance = 0.0f;
         std::uint64_t retryAt = 0;
         std::uint64_t observedFrame = 0;
         double reduceAfter = 0.0;
@@ -147,8 +146,6 @@ private:
     std::uint32_t TargetMip(const Texture& texture) const;
     std::uint32_t MipForDimension(const Texture& texture, std::uint32_t dimension) const;
     void UpdateDemand(const std::vector<VansTextureStreamDemand>& observations);
-    bool Evict(VansTextureStreamHandle id, Texture& texture);
-    void ReclaimInactive();
     void SolveBudget(std::uint64_t bytes);
     void Queue(VansTextureStreamHandle id, Texture& texture);
     bool Advance(VansTextureStreamHandle id, Texture& texture);
@@ -166,8 +163,8 @@ private:
     VansTextureStreamHandle m_NextHandle = 1;
     std::uint64_t m_Frame = 0;
     double m_RenderSeconds = 0.0;
-    double m_TailBlockedUntil = 0.0;
     double m_NextBudgetSolve = 0.0;
     std::size_t m_BudgetLimitedCount = 0;
+    std::optional<bool> m_VisibleDemandReady;
 };
 }

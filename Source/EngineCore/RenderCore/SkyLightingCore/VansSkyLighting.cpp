@@ -237,6 +237,10 @@ namespace VansGraphics
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
             !next->sh.SetBufferData(zeroSH.data(), 0, sizeof(zeroSH))) return false;
 
+        next->radiance->GetImage().SetAllocationDiagnosticName("Environment/Sky/Radiance");
+        next->diffuse->GetImage().SetAllocationDiagnosticName("Environment/Sky/Diffuse");
+        next->specular->GetImage().SetAllocationDiagnosticName("Environment/Sky/Specular");
+        next->sh.SetAllocationDiagnosticName("Environment/Sky/SH");
         const auto& ground = config.groundRadianceLimit;
         next->captureInfo.enabled = settings.enabled;
         next->captureInfo.groundRadianceLimit = ground;

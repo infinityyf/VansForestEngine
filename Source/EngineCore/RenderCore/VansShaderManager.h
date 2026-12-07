@@ -6,7 +6,6 @@
 #include "vulkan/vulkan.h"
 #include "VulkanCore/VansShader.h"
 #include "VulkanCore/VansPipelineDescriptor.h"
-#include "VansMaterial.h"
 #include "../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 
 #include <functional>
@@ -63,6 +62,7 @@ namespace VansGraphics
         // 项目资产身份；内建程序注册可以为空，不能借同名记录替代项目 GUID。
         std::string assetGuid;
         std::vector<std::string> colorAttachmentBlends;
+        VkColorComponentFlags colorWriteMask = 0xf;
     };
 
     VansShaderEntry MakeGraphicsShaderEntry(const std::string& shaderName, VansShaderEntry entry);
@@ -76,7 +76,6 @@ namespace VansGraphics
         VansShaderEntry entry;
         VansShaderStatus status = VansShaderStatus::Unloaded;
         std::string lastError;
-        VansPipelineProgramDesc pipelineDesc;
         std::unique_ptr<VansShader> shader;
         bool projectOwned = false;
     };
@@ -105,16 +104,16 @@ namespace VansGraphics
 
         const VansShaderEntry* FindShaderEntry(const std::string& shaderName) const;
         const VansShaderEntry* FindProjectShaderEntryByAsset(const std::string& assetGuid) const;
-        const VansPipelineProgramDesc* FindPipelineDesc(const std::string& shaderName) const;
         VansShader* FindShader(const std::string& shaderName) const;
         VansGraphicsShader* FindGraphicsShader(const std::string& shaderName) const;
         bool MatchesRegisteredVertexProgram(const VansShader& shader,
             std::initializer_list<const char*> referenceNames) const;
         VansComputeShader* FindComputeShader(const std::string& shaderName) const;
         VansRayTracingShader* FindRayTracingShader(const std::string& shaderName) const;
-
-        void RegisterMaterialPasses(VansMaterialType type, std::unordered_map<std::string, std::string> passMap);
-        const std::unordered_map<std::string, std::string>& GetMaterialPassMap(VansMaterialType type) const;
+        // Private instances are owned by their caller and never publish a registry record.
+        std::unique_ptr<VansComputeShader> LoadBuiltInComputeInstance(VansShaderEntry entry, VkDevice& device);
+        std::unique_ptr<VansComputeShader> LoadComputeInstance(VansShaderEntry entry, const std::string& sourcePrefix,
+            const std::filesystem::path& artifactRoot, VkDevice& device);
 
 		bool LoadAll(const std::string& pathPrefix,
 			const std::filesystem::path& defaultArtifactRoot, VkDevice& device);
@@ -132,8 +131,6 @@ namespace VansGraphics
         void ForEachShader(const std::function<void(const VansShaderRecord&)>& fn) const;
         // 注册/源元数据的变更事实；纯 SPIR-V 替换不会改变源依赖关系。
         std::uint64_t GetSourceRegistryRevision() const { return m_SourceRegistryRevision.load(std::memory_order_acquire); }
-        std::vector<VansShader*> GetLoadedShaderAssets() const;
-        bool ConfigureGraphicsShader(VansGraphicsShader& shader, const std::string& shaderName, const std::string& fullPath) const;
         bool ConfigureGraphicsShader(VansGraphicsShader& shader, const VansShaderEntry& entry, const std::string& fullPath) const;
 
         void ReleaseLoadedShaderAssets();
@@ -151,13 +148,12 @@ namespace VansGraphics
             const std::filesystem::path& defaultArtifactRoot, VkDevice& device,
             Vans::VansShaderArtifactSelection* deferredArtifact = nullptr);
         VansPipelineProgramDesc BuildPipelineDesc(const VansShaderEntry& entry, const std::string& fullPath) const;
-        void ApplyGraphicsState(VansGraphicsShader& shader, const VansPipelineProgramDesc& desc) const;
+        void RefreshGraphicsMaterialPassBindings();
 
+        std::string m_BuiltInSourcePrefix;
+        std::filesystem::path m_BuiltInArtifactRoot;
         std::unordered_map<std::string, VansShaderRecord> m_Shaders;
         std::atomic<std::uint64_t> m_SourceRegistryRevision{1};
-        std::unordered_map<int, std::unordered_map<std::string, std::string>> m_MaterialPasses;
-
-        static const std::unordered_map<std::string, std::string> s_EmptyPassMap;
     };
 }
 

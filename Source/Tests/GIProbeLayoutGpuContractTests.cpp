@@ -62,8 +62,10 @@ namespace
         VkCommandPool commands = VK_NULL_HANDLE;
         VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
         PFN_vkDestroyDebugUtilsMessengerEXT destroyMessenger = nullptr;
-        std::array<VkBuffer, 11> buffers{};
-        std::array<VkDeviceMemory, 11> memories{};
+        std::array<VkBuffer, 12> buffers{};
+        VkDeviceSize topologyBytes=0;
+        uint32_t layoutBinding=0;
+        std::array<VkDeviceMemory, 12> memories{};
         std::array<VkImage, 3> images{};
         std::array<VkDeviceMemory, 3> imageMemories{};
         std::array<VkImageView, 3> imageViews{};
@@ -98,6 +100,7 @@ namespace
         }
         void Buffer(size_t slot, VkDeviceSize size, const void* data)
         {
+            if(slot==11u)topologyBytes=size;
             VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             info.size = size; info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             Require(vkCreateBuffer(device, &info, nullptr, &buffers[slot]), "create buffer");
@@ -211,6 +214,7 @@ namespace
         std::vector<VkDescriptorSetLayoutBinding> layoutBindings(sizes.size() + textures.size());
         for (size_t i = 0; i < sizes.size(); ++i)
             layoutBindings[i] = {uint32_t(i), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        if(gpu.topologyBytes)layoutBindings[gpu.layoutBinding].descriptorCount=GI_PROBE_LAYOUT_BUFFER_COUNT;
         for (uint32_t binding : storageImages)
             layoutBindings[binding].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         for (size_t i = 0; i < textures.size(); ++i)
@@ -219,7 +223,7 @@ namespace
         VkDescriptorSetLayoutCreateInfo setLayout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         setLayout.bindingCount = uint32_t(layoutBindings.size()); setLayout.pBindings = layoutBindings.data();
         Require(vkCreateDescriptorSetLayout(gpu.device, &setLayout, nullptr, &gpu.setLayout), "create descriptor layout");
-        const VkDescriptorPoolSize poolSizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, uint32_t(sizes.size())},
+        const VkDescriptorPoolSize poolSizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, uint32_t(sizes.size())+(gpu.topologyBytes?1u:0u)},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, std::max(1u,uint32_t(textures.size()))},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(1u,uint32_t(storageImages.size()))},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u}};
@@ -249,6 +253,13 @@ namespace
             writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[i].dstSet = set; writes[i].dstBinding = uint32_t(i); writes[i].descriptorCount = 1;
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[i].pBufferInfo = &bufferInfo[i];
+        }
+        const VkDescriptorBufferInfo layoutInfos[]={{gpu.buffers[gpu.layoutBinding],0,sizes[gpu.layoutBinding]},
+            {gpu.buffers[11],0,gpu.topologyBytes}};
+        if(gpu.topologyBytes)
+        {
+            writes[gpu.layoutBinding].descriptorCount=GI_PROBE_LAYOUT_BUFFER_COUNT;
+            writes[gpu.layoutBinding].pBufferInfo=layoutInfos;
         }
         for (size_t i = 0; i < textures.size(); ++i)
         {
@@ -286,11 +297,13 @@ namespace
         pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pipeline.stage.module = gpu.shader; pipeline.stage.pName = "main";
         Require(vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &gpu.pipeline), "create compute pipeline");
     }
-    std::vector<QueryResult> Dispatch(const std::vector<glm::uvec4>& packet, const std::vector<glm::vec4>& queries,
+    std::vector<QueryResult> Dispatch(const VansGIProbeLayoutGPUData& packed, const std::vector<glm::vec4>& queries,
         std::vector<glm::uvec4>* writtenLayout=nullptr)
     {
         GPU gpu;
         InitializeGPU(gpu);
+        const auto& packet=packed.state;
+        gpu.Buffer(11,packed.topology.size()*16u,packed.topology.data());
         const std::array<VkDeviceSize, 3> sizes = {packet.size() * sizeof(glm::uvec4),
             queries.size() * sizeof(glm::vec4), queries.size() * sizeof(QueryResult)};
         gpu.Buffer(0, sizes[0], packet.data()); gpu.Buffer(1, sizes[1], queries.data()); gpu.Buffer(2, sizes[2], nullptr);
@@ -499,7 +512,9 @@ namespace
         const std::vector<SamplingQuery>& queries, const std::vector<SamplingState>& states, const SamplingAtlas& irradiance, const SamplingAtlas& visibility, int mode = 0)
     {
         GPU gpu; InitializeGPU(gpu);
-        const auto packet = BuildGIProbeLayoutGPUData({region}, &layout);
+        const auto packed = BuildGIProbeLayoutGPUData({region}, &layout);
+        const auto& packet=packed.state;
+        gpu.Buffer(11,packed.topology.size()*16u,packed.topology.data());
         const std::vector<VkDeviceSize> sizes = {packet.size() * 16u, queries.size() * sizeof(SamplingQuery),
             queries.size() * sizeof(glm::vec4), states.size() * sizeof(SamplingState)};
         gpu.Buffer(0, sizes[0], packet.data()); gpu.Buffer(1, sizes[1], queries.data());
@@ -894,6 +909,111 @@ namespace
             << " maxBoundaryError=" << maximumBoundaryError << " mismatches=" << mismatches << " validationErrors=" << validationErrors << '\n';
         return mismatches == 0 && validationErrors == 0;
     }
+    void VerifyDemandNodeUnionGPU(const VansGIProbeLayout& layout,
+        const VansGIProbeLayoutGPUData& packed,float minimumSpacing)
+    {
+        // Independent reference: expand every original request from CPU topology,
+        // without node aggregation or min/max range reduction.
+        std::vector<uint32_t> leafNodes;
+        for(uint32_t node=0;node<layout.Nodes().size();++node)
+            if(layout.Nodes()[node].LeafAddress()!=GIInvalidAddress)leafNodes.push_back(node);
+        if(leafNodes.size()<2)throw std::runtime_error("Demand union fixture needs multiple leaves");
+        constexpr uint32_t requestCount=4096;
+        std::vector<glm::uvec4> requests(requestCount);
+        GPU gpu;InitializeGPU(gpu);
+        const auto& packet=packed.state;
+        gpu.Buffer(11,packed.topology.size()*16u,packed.topology.data());
+        const std::vector<VkDeviceSize> sizes{packet.size()*sizeof(glm::uvec4),requests.size()*sizeof(glm::uvec4),
+            layout.Nodes().size()*sizeof(uint32_t),layout.Positions().size()*sizeof(uint32_t)};
+        gpu.Buffer(0,sizes[0],packet.data());gpu.Buffer(1,sizes[1],requests.data());
+        gpu.Buffer(2,sizes[2],nullptr);gpu.Buffer(3,sizes[3],nullptr);
+        VkDescriptorSet set;
+        CreateCompute(gpu,set,sizes,ShaderPath().parent_path()/"GIProbeDemandNodesContractcomp.spv",sizeof(float));
+        VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool.queueFamilyIndex=gpu.queueFamily;pool.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        Require(vkCreateCommandPool(gpu.device,&pool,nullptr,&gpu.commands),"create demand commands");
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool=gpu.commands;allocate.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;allocate.commandBufferCount=1;
+        VkCommandBuffer command;Require(vkAllocateCommandBuffers(gpu.device,&allocate,&command),"allocate demand command");
+        for(uint32_t round=0;round<2;++round)
+        {
+            std::vector<uint32_t> expected(layout.Positions().size(),0),expectedLevels(layout.Nodes().size(),0);
+            const auto addCell=[&](uint32_t cell,uint32_t roles)
+            {
+                if(cell==GIInvalidAddress)return;
+                const auto& record=(cell&GILeafAddressBit)?layout.ParentCells().at(cell&~GILeafAddressBit):layout.Leaves().at(cell);
+                for(uint32_t probe:record.probes)if(probe!=GIInvalidAddress)expected.at(probe)|=roles;
+            };
+            const auto originalRequest=[&](uint32_t first,float desired)
+            {
+                uint32_t node=first,leaf=layout.Nodes()[first].LeafAddress(),cell=leaf;bool target=false;
+                for(uint32_t depth=0;depth<=layout.Regions()[0].metadata.x+1u;++depth)
+                {
+                    if(cell!=GIInvalidAddress)
+                    {
+                        const auto& record=(cell&GILeafAddressBit)?layout.ParentCells().at(cell&~GILeafAddressBit):layout.Leaves().at(cell);
+                        const bool reaches=record.minimumAndSpacing.w+1e-6f>=desired;
+                        addCell(cell,2u|(reaches?1u:0u));target|=reaches;
+                    }
+                    if(node==GIInvalidAddress)break;
+                    const auto lighting=layout.Nodes()[node].lighting;
+                    if(lighting.y==GIInvalidAddress && lighting.z!=0u)addCell(GILeafAddressBit|(lighting.z-1u),3u);
+                    cell=lighting.x==GIInvalidAddress?GIInvalidAddress:GILeafAddressBit|lighting.x;node=lighting.y;
+                }
+                if(!target)addCell(leaf,3u);
+            };
+            const size_t half=leafNodes.size()/2u;
+            for(uint32_t i=0;i<requestCount;++i)
+            {
+                const uint32_t node=leafNodes[(i*37u)%half+round*half];
+                uint32_t levels=0u;
+                switch(node%6u)
+                {
+                case 0:levels=1u;break;
+                case 1:levels=2u;break;
+                case 2:levels=1u<<5u;break;
+                case 3:levels=1u<<31u;break;
+                case 4:levels=(i&1u)?5u:2u;break;
+                default:break;
+                }
+                const float direct=std::ldexp(minimumSpacing,33);
+                requests[i]={node,levels,glm::floatBitsToUint(direct),0u};expectedLevels[node]|=levels;
+                if(levels==0u)originalRequest(node,direct);
+                else for(uint32_t level=0;level<32;++level)if(levels&(1u<<level))
+                    originalRequest(node,std::ldexp(minimumSpacing,int(level)));
+            }
+            void* mapped=nullptr;
+            Require(vkMapMemory(gpu.device,gpu.memories[1],0,sizes[1],0,&mapped),"map demand requests");
+            std::memcpy(mapped,requests.data(),size_t(sizes[1]));vkUnmapMemory(gpu.device,gpu.memories[1]);
+            if(round)Require(vkResetCommandBuffer(command,0),"reset demand command");
+            VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            Require(vkBeginCommandBuffer(command,&begin),"begin demand command");
+            vkCmdFillBuffer(command,gpu.buffers[2],0,sizes[2],0u);vkCmdFillBuffer(command,gpu.buffers[3],0,sizes[3],0u);
+            VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};ready.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,gpu.pipeline);
+            vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,gpu.pipelineLayout,0,1,&set,0,nullptr);
+            vkCmdPushConstants(command,gpu.pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(float),&minimumSpacing);
+            vkCmdDispatch(command,requestCount/64u,1,1);
+            ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&ready,0,nullptr,0,nullptr);
+            Require(vkEndCommandBuffer(command),"end demand command");
+            VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command;
+            Require(vkQueueSubmit(gpu.queue,1,&submit,VK_NULL_HANDLE),"submit demand command");
+            Require(vkQueueWaitIdle(gpu.queue),"wait demand union");
+            for(size_t binding:{2u,3u})
+            {
+                const auto& reference=binding==2u?expectedLevels:expected;
+                Require(vkMapMemory(gpu.device,gpu.memories[binding],0,sizes[binding],0,&mapped),"map demand union");
+                const auto* actual=static_cast<const uint32_t*>(mapped);
+                const bool equal=std::equal(reference.begin(),reference.end(),actual);vkUnmapMemory(gpu.device,gpu.memories[binding]);
+                if(!equal)throw std::runtime_error("Global demand union/reset differs from original requests at binding "+std::to_string(binding));
+            }
+        }
+        if(validationErrors)throw std::runtime_error("Global demand union Vulkan validation error");
+        std::cout<<"[GIDemandNodeUnionGPU] PASS requests=4096 groups=64 frames=2 exactTargetPinUnion=1 reset=1 directFallback=1 validationErrors=0\n";
+    }
     bool RunCase(const char* label, float spacing, glm::vec3 offset, bool sparse, bool mixed = false, bool uniformFirst = false,uint32_t fixedLevels=0)
     {
         // 不要求设备保留 subnormal；零点附近使用正常浮点数，其余边界严格使用相邻 ULP。
@@ -926,6 +1046,7 @@ namespace
         }
         else if (sparse && !layout.Build(regions, settings, geometry, nullptr, error)) throw std::runtime_error(error);
         const auto packet = BuildGIProbeLayoutGPUData(regions, sparse ? &layout : nullptr);
+        if(fixedLevels)VerifyDemandNodeUnionGPU(layout,packet,spacing);
         std::mt19937 random(20260908); std::uniform_real_distribution<float> unit(-0.05f, 1.05f);
         std::vector<glm::vec4> queries;
         for (uint32_t r = 0; r < regions.size(); ++r)
@@ -1193,7 +1314,8 @@ namespace
         VansGIProbeAtlasResidency pool;
         if(!pool.Configure(sources,256u*1024u*1024u,256,error,true))throw std::runtime_error(error);
         if(pool.Placed(0).size()!=sources[0].size())throw std::runtime_error("Distance-layer fixture is not completely resident");
-        auto packet=BuildGIProbeLayoutGPUData({domain},&layout);
+        auto packed=BuildGIProbeLayoutGPUData({domain},&layout);
+        auto& packet=packed.state;
         const uint32_t directory=uint32_t(packet.size());packet[4].x=directory;
         const auto residency=pool.GPUData();packet.insert(packet.end(),residency.begin(),residency.end());
         const auto positions=layout.Positions();
@@ -1203,7 +1325,7 @@ namespace
         {
             const float distance=8.f*std::exp2(level);
             packet[viewWord]=glm::floatBitsToUint(glm::vec4(point+glm::vec3(distance,0,0),.5f));
-            const auto result=Dispatch(packet,{glm::vec4(point,-4.f)}).front();
+            const auto result=Dispatch(packed,{glm::vec4(point,-4.f)}).front();
             const float actualLevel=std::clamp(std::log2(distance/8.f),0.f,3.f);
             const float fine=.5f*std::exp2(std::floor(actualLevel));
             const float fraction=actualLevel-std::floor(actualLevel),weight=fraction*fraction*(3.f-2.f*fraction);
@@ -1222,14 +1344,14 @@ namespace
         const uint32_t missing=transition.corners[0];
         if(missing==GIInvalidAddress)throw std::runtime_error("Distance-layer fixture has no weighted corner");
         packet[directory+residency[0].x+missing/4u][missing%4u]=GIInvalidAddress;
-        const auto fallback=Dispatch(packet,{glm::vec4(point,-4.f)}).front();
+        const auto fallback=Dispatch(packed,{glm::vec4(point,-4.f)}).front();
         if(fallback.minimumAndSpacing.x<1.f || fallback.minimumAndSpacing.z!=0.f)
             throw std::runtime_error("Incomplete fine stencil did not select a complete coarse fallback");
         packet[directory+residency[0].x+missing/4u][missing%4u]=pool.Slot(0,missing);
         packet[viewWord]=glm::floatBitsToUint(glm::vec4(point+glm::vec3(8,0,0),.5f));
         const uint32_t dependencies=directory+residency[2].w;
         std::vector<glm::uvec4> registered;
-        const auto dependencyResult=Dispatch(packet,{glm::vec4(point,-5.f),glm::vec4(point,-5.f)},&registered);
+        const auto dependencyResult=Dispatch(packed,{glm::vec4(point,-5.f),glm::vec4(point,-5.f)},&registered);
         std::set<uint32_t> expected,actual;
         for(uint32_t i=0;i<8;++i)
         {
@@ -1244,7 +1366,7 @@ namespace
         if(actual!=expected)throw std::runtime_error("Transport support request keys differ from sampled neighbors");
         const uint32_t limited=uint32_t(expected.size()/2u);
         packet[dependencies].y=limited;
-        Dispatch(packet,{glm::vec4(point,-5.f),glm::vec4(point,-5.f)},&registered);
+        Dispatch(packed,{glm::vec4(point,-5.f),glm::vec4(point,-5.f)},&registered);
         if(registered[dependencies].x!=expected.size() || registered[dependencies].w!=expected.size()-limited ||
             registered[dependencies+1u+limited/4u][limited%4u]!=GIInvalidAddress)
             throw std::runtime_error("Transport request overflow was not bounded or accounted");
@@ -1267,7 +1389,9 @@ bool TestGIProbeLayoutGpuContract()
                 {0,11.1f,50,-1}, {0,-10.5f,50,-1}, {0,-11.1f,50,-1},
                 {0,0,-0.5f,-1}, {0,0,-2,-1}, {0,0,100.5f,-1}, {0,0,102,-1}};
             const std::array<bool,13> visible{true,true,false,true,false,true,false,true,false,true,false,true,false};
-            const auto results=Dispatch(std::vector<glm::uvec4>(5,glm::uvec4(0)),probes);
+            VansGIProbeLayoutGPUData empty;
+            empty.state.resize(5,glm::uvec4(0));
+            const auto results=Dispatch(empty,probes);
             for(size_t i=0;i<results.size();++i)
             {
                 const auto expectedCategory=visible[i]?0u:6u;
@@ -1279,7 +1403,7 @@ bool TestGIProbeLayoutGpuContract()
             for(float mode:{-2.0f,-3.0f})for(const auto normal:{glm::vec3(1,0,0),glm::vec3(-1,0,0),
                 glm::vec3(0,1,0),glm::vec3(0,-1,0),glm::vec3(0,0,1),glm::vec3(0,0,-1)})
                 surfaces.emplace_back(normal,mode);
-            const auto tangents=Dispatch(std::vector<glm::uvec4>(5,glm::uvec4(0)),surfaces);
+            const auto tangents=Dispatch(empty,surfaces);
             for(size_t i=0;i<tangents.size();++i)
             {
                 const auto geometric=glm::vec3(surfaces[i]);
@@ -1350,9 +1474,11 @@ namespace
         work[0] = {workCount,rays,0,1};
         std::vector<glm::vec4> workLighting(workCount,glm::vec4(0));
         auto packedWork=PackGIWork(work,workLighting);
-        std::vector<glm::uvec4> layout(10u+stateCount*2u,glm::uvec4(0));
-        layout[0] = {1,1,5,0}; layout[1].z=10; layout[8]={0,1,0,stateCount};
-        for(uint32_t i=0;i<stateCount;++i) layout[10u+i*2u]=glm::floatBitsToUint(glm::vec4(0,0,0,.5f));
+        std::vector<glm::uvec4> layout(10u,glm::uvec4(0)), topology(stateCount*2u,glm::uvec4(0));
+        layout[0] = {1,1,5,0}; layout[8]={0,1,0,stateCount};
+        for(uint32_t i=0;i<stateCount;++i) topology[i*2u]=glm::floatBitsToUint(glm::vec4(0,0,0,.5f));
+        gpu.layoutBinding=4;
+        gpu.Buffer(11,topology.size()*sizeof(glm::uvec4),topology.data());
         const std::vector<VkDeviceSize> sizes={hitT.size()*4u,normals.size()*8u,states.size()*sizeof(SamplingState),
             packedWork.size(),layout.size()*16u,workCount*sizeof(GIProbeFeedback)};
         gpu.Buffer(0,sizes[0],hitT.data()); gpu.Buffer(1,sizes[1],normals.data()); gpu.Buffer(2,sizes[2],states.data());
@@ -1485,9 +1611,11 @@ bool TestGIProbeFeedbackGpuContract()
                 {0,glm::floatBitsToUint(1.0f),3,0}, {1,0,7,0}, {2,0,8,0}};
             std::vector<glm::vec4> workLighting(3,glm::vec4(0));
             auto packedWork=PackGIWork(work,workLighting);
-            std::vector<glm::uvec4> layout(18,glm::uvec4(0));
-            layout[0]={1,1,5,0}; layout[1].z=10; layout[8]={0,1,0,4};
-            for (uint32_t probe=0; probe<4; ++probe) layout[10+probe*2]=glm::floatBitsToUint(glm::vec4(0,0,0,1));
+            std::vector<glm::uvec4> layout(10,glm::uvec4(0)), topology(8,glm::uvec4(0));
+            layout[0]={1,1,5,0}; layout[8]={0,1,0,4};
+            for (uint32_t probe=0; probe<4; ++probe) topology[probe*2]=glm::floatBitsToUint(glm::vec4(0,0,0,1));
+            gpu.layoutBinding=4;
+            gpu.Buffer(11,topology.size()*sizeof(glm::uvec4),topology.data());
             const std::vector<VkDeviceSize> sizes={positions.size()*4u,normals.size()*8u,sizeof(states),
                 packedWork.size(),layout.size()*16u,3u*sizeof(GIProbeFeedback),radiance.size()*8u};
             gpu.Buffer(0,sizes[0],positions.data()); gpu.Buffer(1,sizes[1],normals.data());
@@ -1966,14 +2094,17 @@ bool TestGIProbeIntegrationGpuContract()
                 {0,glm::floatBitsToUint(.1f),0,0},{2,glm::floatBitsToUint(.1f),5,0}};
             std::vector<glm::vec4> workLighting(2,glm::vec4(1,1,.1f,.1f));
             auto packedWork=PackGIWork(work,workLighting,{scratchPrefix,0,0,0});
-            std::array<glm::uvec4,16> layout{};
-            layout[0] = {sparse ? 1u : 0u, 1, 5, 0}; layout[1].z = 10; layout[8] = {0, 1, 0, 3};
+            std::array<glm::uvec4,10> layout{};
+            std::array<glm::uvec4,6> topology{};
+            layout[0] = {sparse ? 1u : 0u, 1, 5, 0}; layout[8] = {0, 1, 0, 3};
             for (uint32_t i = 0; i < 3; ++i)
             {
-                layout[10 + i * 2] = glm::floatBitsToUint(glm::vec4(0, 0, 0, spacing));
+                topology[i * 2] = glm::floatBitsToUint(glm::vec4(0, 0, 0, spacing));
                 // 模拟比规则网格更大的跨层支持区，验证 GPU 确实读取 CPU 范围。
-                layout[11 + i * 2].y = glm::floatBitsToUint(spacing * 3.0f);
+                topology[1 + i * 2].y = glm::floatBitsToUint(spacing * 3.0f);
             }
+            gpu.layoutBinding=6;
+            gpu.Buffer(11,sizeof(topology),topology.data());
             std::vector<VkDeviceSize> sizes={hitT.size()*4u,0,radiance.size()*8u,0,sizeof(states),packedWork.size(),sizeof(layout)};
             gpu.Buffer(0,sizes[0],hitT.data()); gpu.Buffer(2,sizes[2],radiance.data());
             gpu.Buffer(4,sizes[4],states.data()); gpu.Buffer(5,sizes[5],packedWork.data()); gpu.Buffer(6,sizes[6],layout.data());

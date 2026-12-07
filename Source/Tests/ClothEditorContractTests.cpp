@@ -32,6 +32,11 @@
 
 namespace
 {
+float MeasuredStretch(const std::optional<float>& sample)
+{
+    VansTests::Check(sample.has_value(),"Cloth stretch diagnostic has no completed simulation sample");
+    return *sample;
+}
 bool AdvanceClothFrame(VansEngine::VansClothWorld& world,double delta,double fixedStep,std::uint32_t maximumSteps,
     const std::vector<VansEngine::VansClothFrameInput>& inputs,std::string& error)
 {return world.BeginAdvance(delta,fixedStep,maximumSteps,inputs,error) && world.CompleteAdvance(error);}
@@ -244,7 +249,7 @@ public:
             auto& binding=*m_Bindings.at(frame.entityGuid);
             VansDrawPacket packet;packet.descriptorSets.resize(4);
             Check(binding.ApplyGeometry(packet),"Common Cloth draw packet has no geometry");
-            VansFrameSubmitNode uses;binding.AppendFrameResources(uses,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,false);
+            VansFrameSubmitNode uses;binding.AppendDrawResources(uses);
             VkBuffer history=VK_NULL_HANDLE;
             for(const auto& use:uses.resources) if(use.name.find("ClothPreviousWorld:")==0) history=use.physical.buffer;
             Check(history!=VK_NULL_HANDLE,"Cloth submit contract lost its actual history buffer");
@@ -505,8 +510,9 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
             for(auto& s:surfaces)
             {
                 const auto& status=*world.Diagnostics(s.input.instance);const auto& positions=*world.PresentationPositions(s.input.instance);
+                const float stretch=MeasuredStretch(world.MeasureStretchRatio(s.input.instance));
                 const bool invalid=!status.diagnostic.empty()||status.state!=VansClothInstanceState::Active;
-                s.diagnosticFrames+=invalid?1u:0u;diagnosticFrames+=invalid?1u:0u;s.stretch=std::max(s.stretch,status.maximumStretchRatio);
+                s.diagnosticFrames+=invalid?1u:0u;diagnosticFrames+=invalid?1u:0u;s.stretch=std::max(s.stretch,stretch);
                 VansClothSurfacePositions(*s.mesh,positions,s.input.rootWorld,s.surfaceScratch,s.rendered);
                 const auto& rendered=s.rendered;
                 for(const auto& p:rendered)
@@ -541,7 +547,7 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
                 result["samples"].push_back({{"frame",frame},{"name",s.name},{"steps",status.steps},{"substeps",status.substeps},
                     {"nativeIterations",status.nativeIterations},{"droppedSeconds",status.droppedSeconds},
                     {"renderStretch",renderStretch},
-                    {"stretch",status.maximumStretchRatio},{"meanZ",mean},{"diagnostic",status.diagnostic}});
+                    {"stretch",stretch},{"meanZ",mean},{"diagnostic",status.diagnostic}});
             }
             if(frame%30==0)std::cout<<"[ClothSource] frame="<<frame<<" advanceMs="<<milliseconds<<" diagnosticFrames="<<diagnosticFrames<<std::endl;
         }
@@ -624,7 +630,7 @@ void TestHangingClothSceneGpu(VansGraphics::VansVKDevice& device,const std::stri
     if(options.contains("previewExposureCompensation"))
     {
         auto post=fixture.api.GetPostProcessSettings();Check(post.available,"Hanging Cloth post process unavailable");
-        post.enableAutoExposure=false;post.exposureCompensation=options.at("previewExposureCompensation").get<float>();
+        std::get<bool>(Vans::EditorAPI::FindPostProcessField(post,"exposure.enableAutoExposure")->value)=false;std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value)=options.at("previewExposureCompensation").get<float>();
         fixture.api.ApplyPostProcessSettings(post);
     }
     auto& world=*fixture.scene.GetRuntimeWorld();
@@ -732,7 +738,8 @@ void TestHangingClothSceneGpu(VansGraphics::VansVKDevice& device,const std::stri
             auto found=std::find_if(surfaces.begin(),surfaces.end(),[&](const auto& s){return s.node->m_EntityGuid==frame.entityGuid;});
             Check(found!=surfaces.end(),"Unowned hanging Cloth simulation frame");auto& s=*found;
             const auto status=fixture.api.GetClothStatus(frame.entityGuid);steps+=status.steps;
-            s.maximumSolverStretch=std::max(s.maximumSolverStretch,status.maximumStretchRatio);
+            const float stretch=MeasuredStretch(status.maximumStretchRatio);
+            s.maximumSolverStretch=std::max(s.maximumSolverStretch,stretch);
             if(!status.configured || !status.simulating || !status.diagnostic.empty())++s.diagnosticFrames;
             const auto& raw=s.node->m_Mesh->GetMeshRawPositionData();
             const auto& positions=frame.geometry->currentWorldPositions;
@@ -775,7 +782,7 @@ void TestHangingClothSceneGpu(VansGraphics::VansVKDevice& device,const std::stri
             if(index>=Reverse-Average && index<Reverse)s.negativeMean+=mean/freeCount/Average;
             if(index>=Frames-Average)s.positiveMean+=mean/freeCount/Average;
             samples.push_back({{"frame",index},{"entity",s.node->m_NodeName},{"steps",status.steps},
-                {"substeps",status.substeps},{"stretch",status.maximumStretchRatio},{"diagnostic",status.diagnostic}});
+                {"substeps",status.substeps},{"stretch",stretch},{"diagnostic",status.diagnostic}});
         }
         if(index%30==29)for(const auto& s:surfaces)
             std::cout<<"[HangingClothSample] frame="<<index<<" entity="<<s.node->m_NodeName
@@ -1111,6 +1118,7 @@ void TestClothEditorPlayGpu(VansGraphics::VansVKDevice& device,const std::string
         for(auto* node:nodes)
         {
             const auto status=fixture.api.GetClothStatus(node->m_EntityGuid);
+            const float stretch=MeasuredStretch(status.maximumStretchRatio);
             Check(status.configured && status.simulating,"Cloth failed at frame "+std::to_string(frame)+" ("+node->m_NodeName+"): "+status.diagnostic);
             if(!status.diagnostic.empty())
             {
@@ -1118,16 +1126,16 @@ void TestClothEditorPlayGpu(VansGraphics::VansVKDevice& device,const std::string
                     std::cout<<"[ClothIntegrationBudget] frame="<<frame<<" entity="<<node->m_NodeName<<" "<<status.diagnostic<<'\n';
             }
             totalSteps+=status.steps;
-            maximumStretch=std::max(maximumStretch,status.maximumStretchRatio);
+            maximumStretch=std::max(maximumStretch,stretch);
             maximumCorrection=std::max(maximumCorrection,status.maximumPresentationCorrection);
             if(play && frame>0) Check(fixture.scene.GetClothStatus(node->m_EntityGuid).simulation.resetReason==VansEngine::VansClothResetReason::None,
                 "Cloth reset during continuous character movement");
             samples.push_back({{"frame",frame},{"entity",node->m_NodeName},{"steps",status.steps},{"substeps",status.substeps},
-                {"stretch",status.maximumStretchRatio},{"correction",status.maximumPresentationCorrection},{"diagnostic",status.diagnostic},
+                {"stretch",stretch},{"correction",status.maximumPresentationCorrection},{"diagnostic",status.diagnostic},
                 {"presentation",presentationQuality.at(node->m_EntityGuid)},
                 {"rootWorld",matrixJson(node->GetTransformMatrix())}});
-            if(frame==0)maximumInitialStretch=std::max(maximumInitialStretch,status.maximumStretchRatio);
-            if(status.maximumStretchRatio>=1.25f && firstOverstretch==std::numeric_limits<unsigned>::max())firstOverstretch=frame;
+            if(frame==0)maximumInitialStretch=std::max(maximumInitialStretch,stretch);
+            if(stretch>=1.25f && firstOverstretch==std::numeric_limits<unsigned>::max())firstOverstretch=frame;
         }
         if(frame==firstOverstretch)
             Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(

@@ -45,7 +45,8 @@ namespace VansGraphics
 		Inertialization,
 		ModifyCurve,
 		ComponentBoneScale,
-		ComponentBoneTransform
+		ComponentBoneTransform,
+		SplineIK
 	};
 
 	inline constexpr std::pair<VansAnimGraphNodeType, const char*> VansAnimGraphNodeTypeNames[] = {
@@ -80,7 +81,8 @@ namespace VansGraphics
 		{ VansAnimGraphNodeType::Inertialization, "Inertialization" },
 		{ VansAnimGraphNodeType::ModifyCurve, "ModifyCurve" },
 		{ VansAnimGraphNodeType::ComponentBoneScale, "ComponentBoneScale" },
-		{ VansAnimGraphNodeType::ComponentBoneTransform, "ComponentBoneTransform" }
+		{ VansAnimGraphNodeType::ComponentBoneTransform, "ComponentBoneTransform" },
+		{ VansAnimGraphNodeType::SplineIK, "SplineIK" }
 	};
 
 	constexpr const char* VansAnimGraphNodeTypeName(VansAnimGraphNodeType type)

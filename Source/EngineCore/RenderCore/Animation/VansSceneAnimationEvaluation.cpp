@@ -180,7 +180,13 @@ bool VansScene::EvaluateAnimationBatch(const std::vector<VansAnimationNode*>& no
     const auto prepareSerial = [&](VansAnimationNode& node)
     {
         ResolveAnimationTargetBindings(node);
+        const auto transform = node.GetTransformID();
+        const auto before = Vans::VansTransformStore::GetValueRevision(transform);
         node.PrepareAnimationFrame(CreateAnimationFrameContext(node, purpose, deltaTime));
+        // Animation owns root motion; import that authored world delta before
+        // resolving the parent link, otherwise Resolve restores the old local root.
+        if (Vans::VansTransformStore::GetValueRevision(transform) != before)
+            m_TransformGraph.MarkWorldDirty(transform);
         gatherQueries(node);
     };
     struct PoseWork

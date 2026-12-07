@@ -11,6 +11,11 @@ VkDeviceSize VansGraphics::VansVKBuffer::GetAllocationSize() const
 	return VansVKMemoryAllocator::Get().GetAllocationSize(m_VansVKBufferAllocation);
 }
 
+void VansGraphics::VansVKBuffer::SetAllocationDiagnosticName(const char* name,bool overwrite) const
+{
+    VansVKMemoryAllocator::Get().SetAllocationDiagnosticName(m_VansVKBufferAllocation,name,overwrite);
+}
+
 bool VansGraphics::VansVKBuffer::GetAllocationMemoryProperties(
     uint32_t& memoryTypeIndex, VkMemoryPropertyFlags& properties) const
 {

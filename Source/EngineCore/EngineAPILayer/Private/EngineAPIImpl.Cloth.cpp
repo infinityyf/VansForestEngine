@@ -106,7 +106,7 @@ ClothEditorStatus EngineAPIImpl::GetClothStatus(const std::string& entityGuid) c
     result.steps=status.simulation.steps;result.substeps=status.simulation.substeps;result.contacts=status.simulation.contacts;
     result.nativeIterations=status.simulation.nativeIterations;result.droppedSeconds=status.simulation.droppedSeconds;
     result.presentationCorrections=status.simulation.presentationCorrections;
-    result.maximumStretchRatio=status.simulation.maximumStretchRatio;
+    result.maximumStretchRatio=status.maximumStretchRatio;
     result.maximumPresentationCorrection=status.simulation.maximumPresentationCorrection;
     result.diagnostic=status.diagnostic;return result;
 }

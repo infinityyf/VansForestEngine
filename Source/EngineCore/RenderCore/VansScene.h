@@ -5,10 +5,12 @@
 #include <optional>
 #include <array>
 #include <memory>
+#include <mutex>
 #include "../ParticleCore/VansParticleManager.h"
 #include "Particles/VansParticleRenderSystem.h"
 
 #include "VansRenderNode.h"
+#include "VulkanCore/VansPipeline.h"
 #include "../ScriptCore/VansScriptComponentView.h"
 #include "GICore/VansGIInstanceMaterial.h"
 #include "RayTracingCore/VansRayTracingGeometry.h"
@@ -17,16 +19,20 @@
 #include "VansRenderProxyLookup.h"
 #include "VansRenderBootstrapSettings.h"
 #include "ShadowCore/VansPunctualShadowTypes.h"
+#include "ShadowCore/VansScreenSpaceShadowSettings.h"
 #include "ShadowCore/VansShadowCasterStability.h"
+#include "ShadowCore/VansWorldShadowContent.h"
+#include "ShadowCore/VansShadowDrawSubmission.h"
 #include "TransparencyCore/VansTransparencyCaptureLayout.h"
 #include <unordered_map>
 #include "VansRenderFrame.h"
 #include "VansRenderFrameSource.h"
 #include "VansRenderThreadTransaction.h"
 #include "VansRenderRuntimeConfig.h"
+#include "../PostProcessCore/VansPostProcessProfile.h"
+#include "SkyLightingCore/VansSkyLighting.h"
+#include "BRDFData/VansRectLightRenderResources.h"
 #include "VansProjectRenderPassState.h"
-
-#include "VansShaderManager.h"
 
 #include "VansSceneAssetRegistry.h"
 
@@ -48,13 +54,14 @@ namespace Vans { struct VansCombatSceneBackend; }
 namespace Vans { struct VansVFXSceneBackend; }
 namespace Vans { struct VansSceneTextureResourceRequest; }
 namespace Vans { struct VansTerrainDirtyRect; }
-namespace VansGraphics { struct VansVKCascadeShadowInput; }
+namespace VansGraphics { struct VansVKCascadeShadowKey; }
 namespace VansGraphics { class VansSceneSurfaceQuery; struct VansGILightingContentChanges; }
 namespace VansGraphics
 {
 	class VansImpactDecalSystem;
 	class VansTerrainRvtDecals;
 	class VansTerrainRvtFeedback;
+	struct VansProjectedSplineDecalPrograms;
 	struct VansProjectedSplineDecalSource;
 	struct TerrainRvtDiagnostics;
 }
@@ -89,8 +96,10 @@ namespace Vans { struct VansSceneAudioResourceRequest; struct VansSceneVideoReso
 namespace Vans { struct VansSceneEntityBatchResult; struct VansSceneObjectBuildPlan; }
 namespace Vans { struct VansPackagedResourcePlan; }
 namespace Vans { struct VansSerializedValue; struct VansSceneContentBuildPlan; struct VansSceneProjectContext; class VansAssetObjectRepository; class VansProjectManager; }
-namespace Vans { struct VansSceneCrowdConfig; struct VansCrowdControlLease; struct VansCrowdProximity; struct VansCrowdMotionState; }
-namespace VansGraphics { class VansSceneCrowdRuntime; class VansVKCrowdDraw; }
+namespace Vans { struct VansSceneCrowdConfig; struct VansCrowdControlLease; struct VansCrowdProximity; struct VansCrowdMotionState;
+    struct VansCrowdMotionCommand; struct VansCrowdMotionReceipt; struct VansCrowdMotionStatus; }
+namespace VansGraphics { class VansSceneCrowdRuntime; class VansVKCrowdDrawBatch;
+    struct VansCrowdPlaybackCommand; struct VansCrowdPlaybackStatus; struct VansCrowdRuntimeStatistics; }
 namespace Vans { class VansTimelineRuntimeSystem; }
 namespace Vans { class VansGameplayRuntime; }
 namespace Vans { class VansAIWorld; class VansSceneNavigationRuntime; class VansNavigationWorld; class VansRuntimeNavigationSources; }
@@ -245,6 +254,11 @@ namespace VansGraphics
 		VansSceneLoadFailure m_Failure = VansSceneLoadFailure::None;
 		std::string m_Error;
 	};
+	struct VansRenderSourcePreparationStats
+	{
+		std::size_t totalSources=0, preparedSources=0, dirtyNodes=0;
+		std::uint64_t membershipRebuilds=0;
+	};
 
 	enum class VansSceneObjectBuildFailure
 	{
@@ -322,7 +336,6 @@ namespace VansGraphics
 			VansDrawSortPolicy sortPolicy,
 			VansDrawSubmissionList& submission,
 			VansDrawSortCache* sortCache = nullptr);
-		void PrepareShadowSortCaches(std::uint64_t sceneEpoch);
 		bool SetEntityParentReferenceInternal(
 			const std::string& childEntityGuid,
 			const Vans::VansSceneParentReference* parent,
@@ -363,6 +376,7 @@ namespace VansGraphics
 
 
 	VansLightManager m_LightManager;
+	VansRectLightRenderResources m_RectLightRenderResources;
 
 		VansMaterialManager m_MaterialManager;
 		uint64_t m_LastClothLightingRevision = 0;
@@ -383,7 +397,6 @@ namespace VansGraphics
 
 
 
-		VansAsset* GetShaderAsset(const std::string& name);
 
 
 
@@ -399,7 +412,6 @@ namespace VansGraphics
 
 		void RegisterSceneSubMeshAsset(VansAsset* asset);
 
-		void RegisterShaderAsset(VansAsset* asset);
 
 		void RegisterTextureAsset(VansAsset* asset);
 
@@ -426,7 +438,6 @@ namespace VansGraphics
 
 		void AddSceneSubMeshAsset(VansAsset* asset);
 
-		void AddShaderAsset(VansAsset* asset);
 
 		void AddTextureAsset(VansAsset* asset, const std::string& guid = {});
 
@@ -438,7 +449,11 @@ namespace VansGraphics
 
 		void LoadProjectVideoResources(const std::vector<Vans::VansSceneVideoResourceRequest>& videos);
 
-		void SyncShaderAssetsFromShaderManager();
+        bool PrepareWorldShadowShaders(std::string& error);
+        VansGraphicsShader& GetWorldShadowShader() const { return *m_WorldShadowShader; }
+        VansGraphicsShader& GetTreeWorldShadowShader() const { return *m_TreeWorldShadowShader; }
+        VansGraphicsShader& GetTerrainWorldShadowShader() const { return *m_TerrainWorldShadowShader; }
+
 
 		void FinalizeProjectResourceBatch();
 
@@ -448,7 +463,6 @@ namespace VansGraphics
 
 		VansAsset* FindMeshAsset(const std::string& name);
 
-		VansAsset* FindShaderAsset(const std::string& name);
 
 		VansAsset* FindMaterialAsset(const std::string& name) { return GetMaterialAsset(name); }
 
@@ -460,7 +474,6 @@ namespace VansGraphics
 
 		const std::vector<VansAsset*>& GetSceneSubMeshAssets() const { return m_AssetRegistry.GetSceneSubMeshes(); }
 
-		const std::vector<VansAsset*>& GetShaderAssets() const { return m_AssetRegistry.GetShaders(); }
 
 		const std::vector<VansAsset*>& GetTextureAssets() const { return m_AssetRegistry.GetTextures(); }
 
@@ -481,19 +494,17 @@ namespace VansGraphics
 		std::vector<VansRenderNode*> m_OpaqueRenderNodes;
 		// GBuffer 提交列表跨帧复用容量，避免大量模型场景每帧重复分配 packet/batch/instance 数组。
 		VansDrawSubmissionList m_OpaqueDrawSubmissionScratch;
-		// Shadow views record serially; reuse packet, batch and instance capacity across views.
-		VansDrawSubmissionList m_ShadowDrawSubmissionScratch;
-		VansPreparedShadowDraw m_CascadeShadowPreparationScratch;
-		VansDrawPacket m_ShadowPacketPreparationScratch;
-		VansDrawPacketFrameReuse m_CascadePacketFrameReuse, m_PunctualPacketFrameReuse;
-		VansShadowCasterStability m_DirectionalShadowCasterStability;
-		// RT-owned permutations per view; packet/batch/upload storage stays shared.
-		// All/DynamicOnly 的源集合不同，分别保留排列，避免命中与重建切换时重排全场。
-		std::array<std::array<std::array<VansDrawSortCache, 2>, kVansRenderBootstrapSettings.cascadeCount>,
-			VansCommandRecordingConfig::MaximumFramesInFlight> m_CascadeShadowSortCaches;
-		std::array<std::array<VansDrawSortCache, VANS_MAX_PUNCTUAL_SHADOW_VIEWS>,
-			VansCommandRecordingConfig::MaximumFramesInFlight> m_PunctualShadowSortCaches;
-		std::uint64_t m_ShadowSortCacheEpoch = 0;
+		// 串行阴影视图只借用资源准备阶段发布的状态组，逐视图存储 16B 实例。
+        VansShadowDrawSubmissionList m_ShadowDrawSubmissionScratch;
+        VansShadowDrawStateStore m_CascadeShadowStates,m_PunctualShadowStates;
+        std::array<VansRenderPublishedArray<VansRenderShadowDrawInput>,VansCommandRecordingConfig::MaximumFramesInFlight> m_PreparedShadowStateSources;
+        std::array<VansShadowDrawStateStore,VansCommandRecordingConfig::MaximumFramesInFlight> m_WorldShadowStates;
+        std::array<VansRenderPublishedArray<VansRenderShadowDrawInput>,VansCommandRecordingConfig::MaximumFramesInFlight> m_PreparedWorldShadowSources;
+        std::array<std::uint64_t,VansCommandRecordingConfig::MaximumFramesInFlight> m_PreparedWorldShadowEpochs{};
+        std::vector<std::uint32_t> m_ShadowChangedSources,m_WorldShadowSelectedSources;
+        VansShadowCasterStability m_DirectionalShadowCasterStability;
+        VansWorldShadowContent m_WorldShadowContent;
+        VansWorldShadowInput m_PreparedWorldShadowInput;
 		std::vector<VansRenderNode*> m_HairRenderNodes;
 		// RT 拥有，每个当前捕获节点只保留上一组精确投影结果；节点移除/场景卸载即退役。
 		VansRenderNode* m_TerrainRenderNode = nullptr;
@@ -506,6 +517,7 @@ namespace VansGraphics
 		bool m_HasWater = false;
 		VansWaterSystem* m_WaterSystem = nullptr;
 		std::unique_ptr<VansAtmosphereSystem> m_AtmosphereSystem;
+		VansSkyLighting m_SkyLighting;
 		std::unique_ptr<VansNearMediaSystem> m_NearMediaSystem;
 		std::unique_ptr<VansVolumetricCloudSystem> m_VolumetricCloudSystem;
 		std::unique_ptr<VansRainRenderSystem> m_RainRenderSystem;
@@ -539,11 +551,23 @@ namespace VansGraphics
 			Vans::VansEntityHandle ownerEntity;
 			Vans::VansComponentHandle renderComponent;
 			std::uint64_t spatialBoundsRevision = 0;
+			std::uint64_t contentRevision = 1;
+			std::uint64_t updateRevision = 1;
+            std::uint32_t capturedTransformIndex=UINT32_MAX;
+            std::uint32_t capturedCasterIndex=UINT32_MAX;
 			std::uint32_t transformSlot = VANS_INVALID_RENDER_TRANSFORM_SLOT;
 			std::uint32_t spatialViews = 0;
 			std::string spatialDebugName;
 			bool enabled = true;
 			bool presentInSources = false;
+			bool preparationDirty = false;
+			bool sourceValueDirty = false;
+			bool drawInputsDirty = false;
+			std::uint32_t transformGeneration = 0;
+			std::uint32_t observedTransformId = UINT32_MAX;
+			VansMaterial* cachedMaterial = nullptr;
+			std::uint64_t cachedMaterialIdentity = 0;
+			std::vector<std::size_t> sourceIndices;
 		};
 		struct MainRenderProxySource final
 		{
@@ -551,7 +575,52 @@ namespace VansGraphics
 			MainRenderProxyBinding* binding;
 			VansMainCameraCullClass cullClass;
 			bool firstForNode;
+            std::uint64_t stableOrder;
+            std::uint32_t shadowCasterIndex=UINT32_MAX;
+			std::uint32_t cullDetailIndex=UINT32_MAX;
+			std::uint32_t shadowDrawIndex=UINT32_MAX;
+			std::uint32_t opaqueDrawIndex=UINT32_MAX;
+			std::uint32_t selectedLod=0;
+			VansRenderBoundsIndex::EntryIndex textureBoundsEntry=VansRenderBoundsIndex::InvalidIndex;
 		};
+        struct PreparedShadowSlotBinding
+        {
+            VansGraphicsShader* shader=nullptr;
+            VansGraphicsShader* punctualShader=nullptr;
+            const VansPreparedGraphicsDrawBinding* native=nullptr;
+            const VansPreparedGraphicsDrawBinding* punctualNative=nullptr;
+            const VansGraphicsDrawBinding* worldResource=nullptr;
+            const VansPreparedGraphicsDrawBinding* worldNative=nullptr;
+            const std::vector<VkDescriptorSet>* sets=nullptr;
+            std::vector<VkDescriptorSet> clothSets;
+            VansGeometryKey geometry;
+        };
+        std::vector<PreparedShadowSlotBinding> m_PreparedShadowSlotBindings;
+        std::unordered_map<VansGraphicsShader*,std::size_t> m_PreparedShadowShaderUsers;
+        VansGraphicsDrawContextKey m_PreparedShadowContext,m_PreparedPunctualShadowContext,m_PreparedWorldShadowContext;
+        std::unordered_map<const VansGraphicsDrawBinding*,std::size_t> m_PreparedWorldBindingUsers;
+		VansRenderPublishedArray<VansRenderShadowDrawInput> m_PreparedShadowDrawSource;
+		std::uint64_t m_PreparedShadowSceneEpoch=0;
+		std::vector<std::uint32_t> m_PreparedShadowClothSlots;
+        void PreparePublishedShadowFrame(const VansRenderSceneFrameSnapshot& snapshot,
+            const GlobalStateData& state,const GlobalStateData& punctualState,const GlobalStateData& worldState);
+		struct PreparedOpaqueSlotBinding
+		{
+			VansGraphicsShader* shader = nullptr;
+            const VansPreparedGraphicsDrawBinding* native=nullptr;
+			const std::vector<VkDescriptorSet>* sets = nullptr;
+			std::vector<VkDescriptorSet> clothSets;
+			VansGeometryKey geometry;
+		};
+		std::vector<PreparedOpaqueSlotBinding> m_PreparedOpaqueSlotBindings;
+		std::unordered_map<VansGraphicsShader*, std::size_t> m_PreparedOpaqueShaderUsers;
+		VansRenderPublishedArray<VansRenderOpaqueDrawInput> m_PreparedOpaqueDrawSource;
+		std::uint64_t m_PreparedOpaqueSceneEpoch=0;
+        VansGraphicsDrawContextKey m_PreparedOpaqueContext;
+		std::vector<std::size_t> m_PreparedOpaqueClothIndices;
+		void PreparePublishedOpaqueFrame(const VansRenderSceneFrameSnapshot& snapshot,const GlobalStateData& state);
+		std::array<VansRenderPublishedArray<VansRenderTransformFrameData>,VansCommandRecordingConfig::MaximumFramesInFlight> m_UploadedTransformPages;
+		std::array<std::uint64_t,VansCommandRecordingConfig::MaximumFramesInFlight> m_UploadedTransformEpochs{};
 		using RuntimeRenderStorage = Vans::VansComponentStorage<Vans::VansRuntimeRenderComponent>;
 		static std::uint32_t ResolveRuntimeEntityTransformId(
 			const Vans::VansRuntimeWorld& runtimeWorld, Vans::VansEntityHandle entity);
@@ -573,6 +642,51 @@ namespace VansGraphics
 		std::uint64_t m_MainRenderProxyEntityRevision = 0;
 		std::uint64_t m_MainRenderProxyComponentRevision = 0;
 		bool m_MainRenderProxySourcesDirty = true;
+		// Source owners enqueue changes; steady frames never search for changes.
+		void AttachRenderSourceObservers();
+		void ResetRenderSourcePublication();
+		void CollectRenderSourceChanges();
+		void MarkRenderSourceDirty(const VansRenderNode* node, bool sourceChanged=true, bool drawInputsChanged=false);
+		void NotifyRenderNodeChanged(VansRenderNode& node, VansRenderNodeChange change);
+		void RebuildRenderDrivenMembership();
+		struct ActiveRenderMaterialReference {std::size_t references=0,publishedIndex=0;VansMaterial* material=nullptr;};
+		std::unordered_map<std::uint64_t,ActiveRenderMaterialReference> m_RenderActiveMaterialReferences;
+		void ProcessRenderResourceChange(const VansRenderNode* node);
+		void ReleaseRenderSourceResources(const VansRenderNode* node);
+		void UpdateObservedRenderTransformGeneration(std::uint32_t id);
+		void AddRenderMaterialReference(VansMaterial* material);
+		void RemoveRenderMaterialReference(std::uint64_t identity);
+		void BeginRenderMaterialReferenceRebuild();
+		void EndRenderMaterialReferenceRebuild();
+		void ResetRenderMaterialReferences();
+		Vans::VansRuntimeWorld* m_ObservedRenderWorld = nullptr;
+		std::uint64_t m_RenderTransformObserver = 0;
+		std::mutex m_RenderSourceChangeMutex;
+		std::vector<Vans::VansRuntimeSourceChange> m_RenderSourceChanges;
+		std::vector<std::pair<std::uint32_t,std::uint32_t>> m_RenderTransformChanges;
+		std::vector<std::uint32_t> m_ObservedRenderTransformGenerations;
+		std::vector<std::pair<const VansRenderNode*,VansRenderNodeChange>> m_RenderNodeChanges;
+		std::unordered_map<std::uint32_t,std::vector<const VansRenderNode*>> m_RenderSourcesByTransform;
+		std::unordered_map<std::uint64_t,std::vector<const VansRenderNode*>> m_RenderSourcesByEntity;
+		std::vector<const VansRenderNode*> m_DirtyRenderSources;
+		std::vector<const VansRenderNode*> m_RenderTransformSettle;
+		std::vector<std::size_t> m_RenderPreparationSources;
+		std::vector<std::uint32_t> m_RenderDrivenEntities;
+		bool m_RenderDrivenMembershipDirty = true;
+		bool m_RenderSourceLayoutDirty = true;
+		bool m_RenderSourcePublicationReady = false;
+		VansRenderSourcePreparationStats m_RenderSourcePreparationStats;
+		VansRenderMainCameraCullList m_PublishedMainCameraCull;
+		VansRenderPublishedArray<VansRenderShadowCasterInput> m_PublishedShadowCasters;
+		VansRenderPublishedArray<VansRenderTransformFrameData> m_PublishedTransforms;
+		VansRenderPublishedArray<VansRenderShadowDrawInput> m_PublishedShadowDraws;
+		VansRenderPublishedArray<VansRenderOpaqueDrawInput> m_PublishedOpaqueDraws;
+		std::vector<VansMaterial*> m_PublishedActiveMaterials;
+		std::vector<std::uint64_t> m_PublishedActiveMaterialIdentities;
+		std::unordered_map<const VansRenderNode*,std::vector<VansRenderSceneFrameSnapshot::DrawLod>> m_RenderDrawLocations;
+		VansRenderBoundsIndex m_TextureUsageBounds;
+		std::vector<std::uint32_t> m_TextureUsageCandidates;
+		bool m_RenderPublicationHasTextureStreams = false;
 		VansRenderMutationBatch m_PendingRenderMutations;
 		std::vector<VansRenderTerrainRegionUpload> m_PendingTerrainUploads;
 		Vans::VansAssetGuid m_SplineAssetGuid;
@@ -590,7 +704,7 @@ namespace VansGraphics
 		std::vector<std::shared_ptr<const Vans::VansPcgBatchUpdate>> m_PendingVegetationUpdates;
 		std::vector<VansAnimationNode*> m_AnimationNodes;
 		std::unique_ptr<VansSceneCrowdRuntime> m_CrowdRuntime;
-		std::vector<std::unique_ptr<VansVKCrowdDraw>> m_CrowdDraws;
+		std::unique_ptr<VansVKCrowdDrawBatch> m_CrowdDrawBatch;
 		std::unordered_map<VansAnimationNode*, std::unique_ptr<VansAnimationRenderBinding>>
 			m_AnimationRenderBindings;
 		std::unordered_set<VansAnimationNode*> m_ExternallyDrivenAnimationNodes;
@@ -764,6 +878,7 @@ namespace VansGraphics
         VansParticleDebugSnapshot CaptureParticleDebugSnapshot() const { return m_ParticleManager.CaptureDebugSnapshot(); }
 		VansParticleManager& GetParticleManager() { return m_ParticleManager; }
 		Vans::VansRuntimeWorld* GetRuntimeWorld() { return m_RuntimeWorld.get(); }
+		const VansRenderSourcePreparationStats& GetRenderSourcePreparationStats() const { return m_RenderSourcePreparationStats; }
 		const Vans::VansRuntimeWorld* GetRuntimeWorld() const { return m_RuntimeWorld.get(); }
 		Vans::VansGameplayRuntime* GetGameplayRuntime() { return m_GameplayRuntime.get(); }
 		const Vans::VansGameplayRuntime* GetGameplayRuntime() const { return m_GameplayRuntime.get(); }
@@ -955,7 +1070,8 @@ namespace VansGraphics
 			return slot < m_DecalPassDescriptorSets.size() ? m_DecalPassDescriptorSets[slot] : VK_NULL_HANDLE;
 		}
 		bool UpdateDecalPassDescriptorSet(std::uint32_t slot, std::uint32_t gbufferTargetSlot);
-		std::vector<VansProjectedSplineDecalSource> CollectProjectedSplineDecals(const VansVKDevice& device) const;
+		std::vector<VansProjectedSplineDecalSource> CollectProjectedSplineDecals(const VansVKDevice& device,
+			const VansProjectedSplineDecalPrograms& programs) const;
 		bool RecordTerrainRvtDecals(VansVKCommandBuffer& command, uint32_t slot, float terrainSize,
 			uint32_t baseAxis, VkDescriptorSetLayout terrainLayout, VkDescriptorSet terrainSet);
 		void DrawTerrainRvtDecalResolve(VansVKCommandBuffer& command, GlobalStateData state);
@@ -963,14 +1079,15 @@ namespace VansGraphics
 		VansVKImage* GetTerrainRvtDecalPhysicalImage() const;
 		std::vector<VansVKImage*> GetTerrainRvtFeedbackImages() const;
 		bool PrepareTerrainRvtFeedback(VansVKCommandBuffer& command, uint32_t slot);
-		void RecordTerrainRvtFeedback(VansVKCommandBuffer& command, uint32_t slot,
-			VansVKImage& receiver, VansVKImage& position);
+		void RecordTerrainRvtFeedback(VansVKCommandBuffer& command, uint32_t slot);
 		void FinishTerrainRvtFrame(bool accepted);
 		void FinishTerrainRvtDecals(bool accepted);
 		bool HasTerrainRvtDecalRoutes(uint32_t slot) const;
 		void PopulateTerrainRvtDecalDiagnostics(TerrainRvtDiagnostics& diagnostics) const;
 		void ResetTerrainRvtDecals();
 	private:
+		bool GrowTerrainRvtFrameSlotsAtIdle(uint32_t framesInFlight);
+		void ShrinkTerrainRvtFrameSlotsAtIdle(uint32_t framesInFlight, uint64_t sceneEpoch);
 		std::unique_ptr<VansTerrainRvtDecals> m_TerrainRvtDecals;
 		std::unique_ptr<VansTerrainRvtFeedback> m_TerrainRvtFeedback;
 		bool m_TerrainRvtOwnsProjectedSplines = false;
@@ -984,6 +1101,7 @@ namespace VansGraphics
 
 		// Creates the global Set 0 descriptor set and writes all global resources into it
 
+		void PrepareMaterialResources(VkDevice device, VansVKCommandBuffer& maintenance);
 		void CreateGlobalDescriptorSet(VkDevice device);
 
 		bool InitializeEnvironmentRendering(VansVKDevice& device);
@@ -1013,10 +1131,11 @@ namespace VansGraphics
 		void UpdateGlobalDescriptorSet();
 		void UpdateGlobalDescriptorSetFor(VkDescriptorSet set, std::uint32_t slot);
 
-		// Called after PrepareTileLightData() creates the TileLight SSBO buffers.
+		void WriteGlobalTileLightDescriptors(std::uint32_t slot,
+			const VkDescriptorBufferInfo& header, const VkDescriptorBufferInfo& indices);
 
-		void UpdateGlobalTileLightDescriptors();
-		void UpdateGlobalTileLightDescriptorsFor(VkDescriptorSet set, std::uint32_t slot);
+		VansSkyLighting& GetSkyLighting() { return m_SkyLighting; }
+		const VansSkyLighting& GetSkyLighting() const { return m_SkyLighting; }
 
 		bool PrepareReflectionProbeRuntime(VansVKDevice& device);
 		VansAtmosphereLightingFrame BuildAtmosphereLightingFrame(
@@ -1241,13 +1360,12 @@ namespace VansGraphics
 		std::optional<VansRenderFrameSourceOutput> PrepareMainThreadRenderFrame(
 			const VansRenderFramePreparationContext& context) override;
 
-		// Synchronous migration boundary for backend-owned buffer preparation.
-		// This remains on Main until RenderWorld owns the copied dynamic data.
-		void PrepareRenderObjectFrameData(const VansRenderSceneFrameSnapshot& snapshot, const VansRenderWorld& renderWorld);
+		// RT 只把已发布值写入当前退役帧资源，不再从代理反查逻辑模型槽。
+		void PrepareRenderObjectFrameData(const VansRenderSceneFrameSnapshot& snapshot);
 		void PrepareRenderBackendData(
 			const VansRenderViewSnapshot& view,
 			const VansRenderSceneFrameSnapshot& sceneSnapshot,
-			const VansRenderWorld& renderWorld);
+            const GlobalStateData& opaqueState,const GlobalStateData& shadowState,const GlobalStateData& punctualState,const GlobalStateData& worldState);
 
 
 
@@ -1284,12 +1402,21 @@ namespace VansGraphics
         std::uint32_t FindCrowdResident(const glm::vec3& origin, float rangeMeters,
             Vans::VansCrowdProximity* proximity = nullptr) const;
         Vans::VansCrowdMotionState GetCrowdMotionState() const;
+        std::uint32_t GetCrowdCount() const;
+        VansCrowdRuntimeStatistics GetCrowdStatistics() const;
+        bool SubmitCrowdMotionCommands(const std::vector<Vans::VansCrowdMotionCommand>& commands,
+            std::vector<Vans::VansCrowdMotionReceipt>& receipts, std::string& error);
+        bool ReadCrowdMotionStatuses(const std::vector<std::uint32_t>& ids,
+            std::vector<Vans::VansCrowdMotionStatus>& statuses, std::string& error) const;
+        bool SubmitCrowdPlaybackCommands(const std::vector<VansCrowdPlaybackCommand>& commands, std::string& error);
+        bool ReadCrowdPlaybackStatuses(const std::vector<std::uint32_t>& ids,
+            std::vector<VansCrowdPlaybackStatus>& statuses, std::string& error) const;
         void FindNearbyCrowdResidents(const glm::vec3& origin, float rangeMeters, std::size_t limit,
             std::vector<std::uint32_t>& output) const;
         bool BeginCrowdInteraction(std::uint32_t id, Vans::VansCrowdControlLease& lease, std::string& error);
         bool EndCrowdInteraction(std::uint32_t id, std::uint64_t token, const glm::vec3& position,
             float heading, std::string& error);
-        const auto& GetCrowdDraws() const { return m_CrowdDraws; }
+        VansVKCrowdDrawBatch* GetCrowdDrawBatch() const { return m_CrowdDrawBatch.get(); }
         std::string_view GetCrowdRepresentation(std::uint32_t id, std::uint32_t& materialSet) const;
 		void AdvanceCameraRuntime(double deltaSeconds);
 		void UpdateActionsEarly(double deltaSeconds);
@@ -1454,19 +1581,8 @@ namespace VansGraphics
 
 
 
-		// Vegetation: dispatch bone-sim + skinning compute passes on the given command buffer.
-
-		// Must be called after PrepareRenderBackendData() and before the deferred render pass begins.
-
-		void RecordVegetationCompute(VansVKCommandBuffer& cmd);
-
-
-
-	private:
-
-
-
-	public:
+		bool GrowRenderFrameSlotsAtIdle(uint32_t framesInFlight);
+		void ShrinkRenderFrameSlotsAtIdle(uint32_t framesInFlight);
 
 
 
@@ -1517,18 +1633,14 @@ namespace VansGraphics
 
 
 
-		void BuildCascadeShadowDrawPlan(VansCascadeShadowDrawPlan& plan);
-        void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,const glm::mat4& tileViewProjection,const VansCascadeShadowDrawPlan& plan);
-		bool BuildCascadeShadowReuseInput(int cascade,VansVKCascadeShadowInput& input);
-		bool PrepareShadowDrawSubmission(GlobalStateData globalStateData,
-			const VansCascadeShadowDrawPlan& plan,VansPreparedShadowDraw& prepared);
-		bool MaterializeShadowDrawSubmission(GlobalStateData globalStateData,VansPreparedShadowDraw& prepared,
-			VansShadowPacketMaterialization mode,VansDrawSubmissionList& submission);
-		void DrawShadowNodes(const VansCascadeShadowDrawPlan& plan);
-		void DrawShadowNodes(VansVKCommandBuffer& cmd, GlobalStateData globalStateData,
-			const VansCascadeShadowDrawPlan& plan);
-		bool BuildShadowDrawSubmission(GlobalStateData globalStateData,
-			VansDrawSubmissionList& submission, const VansCascadeShadowDrawPlan& plan);
+		void PrepareWorldShadowInput(const VansRenderSceneFrameSnapshot& snapshot,const VansShadowCasterStore& casters);
+        const VansWorldShadowInput& GetPreparedWorldShadowInput() const { return m_PreparedWorldShadowInput; }
+        void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,const glm::mat4& tileViewProjection);
+		bool PrepareCascadeShadowContent(int cascade,const std::vector<std::uint32_t>& selected,VansVKCascadeShadowKey& key);
+		void BuildCascadeShadowSubmission(int cascade,const VansCascadeShadowDrawPlan& plan,bool dynamicOnly,
+            VansShadowDrawSubmissionList& submission);
+        void DrawShadowNodes(const VansCascadeShadowDrawPlan& plan);
+        void DrawShadowNodes(VansVKCommandBuffer& cmd,GlobalStateData globalStateData,const VansCascadeShadowDrawPlan& plan);
 		void DrawVegetationShadowNode(VansVKCommandBuffer& cmd, GlobalStateData globalStateData);
 
 
@@ -1536,25 +1648,27 @@ namespace VansGraphics
 
 
 
-		using PunctualShadowNodeLookup = VansRenderProxyLookup<VansShadowDrawCandidate>;
-		PunctualShadowNodeLookup BuildPunctualShadowNodeLookup() const;
 		VansPunctualShadowDrawPlan BuildPunctualShadowDrawPlan(
 			const std::vector<VansPunctualShadowRenderJob>& jobs) const;
 		void DrawPunctualShadowJob(
 			const VansPunctualShadowRenderJob& job,
-			const std::vector<VansShadowDrawCandidate>& selectedNodes);
+			const std::vector<std::uint32_t>& selectedNodes);
 
 
 
 
 
 
-		void DrawOpaqueNodes();
-		void DrawOpaqueNodes(VansVKCommandBuffer& cmd, GlobalStateData globalStateData);
+		template<class Visitor>
+		void ForEachPublishedOpaqueShader(Visitor&& visit) const
+		{
+			for (const auto& entry : m_PreparedOpaqueShaderUsers)
+				visit(*entry.first);
+		}
 		bool BuildOpaqueDrawSubmission(GlobalStateData globalStateData, VansDrawSubmissionList& submission, bool gpuVisibility = false);
-        void ObserveOpaqueDrawVisibility();
 
-		void DrawHairNodes(const char* passName);
+		void DrawHairNodes(VkDevice& device, VansVKCommandBuffer& command, GlobalStateData state,
+			const char* passName, const struct VansHairLightingBinding& lighting);
 
 
 
@@ -1566,21 +1680,9 @@ namespace VansGraphics
 
 
 
-		void DrawWaterGBufferNode();
 
 
 
-
-
-		void DrawWaterCompositeNode();
-
-
-
-		void DrawWaterNode();
-
-
-
-		void DrawVegetationNode();
 		void DrawVegetationNode(VansVKCommandBuffer& cmd, GlobalStateData globalStateData);
 
 
@@ -1608,7 +1710,7 @@ namespace VansGraphics
 		};
         static bool IsRawCaptureDrawProfilingEnabled();
 		bool BuildTransparencyCaptureSubmission(GlobalStateData globalState, const VansTransparencyCaptureWorkload& preflight,
-			VansTransparencyCaptureSubmission& submission, std::string& error);
+			const struct VansHairLightingBinding& hair, VansTransparencyCaptureSubmission& submission, std::string& error);
 		bool RecordTransparencyCaptureSubmission(VansVKCommandBuffer& command, GlobalStateData& globalState,
 			const VansTransparencyCaptureSubmission& submission, const VansTransparencyCaptureWindow& region,
 			bool requiresLocalRadiance, std::string& error, bool profileRawDraws = false);
@@ -1659,6 +1761,19 @@ namespace VansGraphics
 
 		const VansReflectionProbeSystem* GetReflectionProbeSystem() const { return &m_ReflectionProbeSystem; }
 
+		VansPostProcessProfile& GetPostProcessProfile() { return m_PostProcessProfile; }
+		const VansPostProcessProfile& GetPostProcessProfile() const { return m_PostProcessProfile; }
+        bool BeginPostProcessOverride(const std::string& owner, std::uint64_t& token,
+            VansPostProcessProfile& base, std::string& error);
+        bool UpdatePostProcessOverride(const std::string& owner, std::uint64_t token,
+            const VansPostProcessProfile& value, std::string& error);
+        bool ReleasePostProcessOverride(const std::string& owner, std::uint64_t token, std::string& error);
+        void ClearPostProcessOverride();
+		const VansScreenSpacePunctualShadowSettings& GetScreenSpacePunctualShadowSettings() const
+		{ return m_ScreenSpacePunctualShadowSettings; }
+		void ApplyScreenSpacePunctualShadowSettingsAtIdle(const VansScreenSpacePunctualShadowSettings& settings,
+			VansVKDevice* device);
+
 		const VansGISettings& GetGISettings() const { return m_GISettings; }
 
 		void SetGISettings(const VansGISettings& settings)
@@ -1691,6 +1806,8 @@ namespace VansGraphics
 
 
 
+		VansRectLightRenderResources& GetRectLightRenderResources() { return m_RectLightRenderResources; }
+		const VansRectLightRenderResources& GetRectLightRenderResources() const { return m_RectLightRenderResources; }
 		VansLightManager* GetLightManager() { return &m_LightManager; }
 		const VansLightManager* GetLightManager() const { return &m_LightManager; }
 
@@ -1731,35 +1848,9 @@ namespace VansGraphics
 
 		VkAccelerationStructureKHR GetTopAS(std::uint32_t slot) const { return m_RayTracingGeometry->slots.at(slot).top; }
         void ReleaseRayTracingAS();
-        void AppendClothFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages, bool upload) const;
+        void AppendClothUploadResources(VansFrameSubmitNode& node) const;
+        void AppendClothDrawResources(VansFrameSubmitNode& node) const;
         uint64_t GetRayTracingGeometryRevision() const { return m_RayTracingGeometryRevision; }
-
-
-
-		const std::vector<VansVKBuffer>& GetBLASVertexBuffers(std::uint32_t slot) const { return m_RayTracingGeometry->vertices.at(slot); }
-        std::vector<VansVKBuffer>& GetBLASVertexBuffers(std::uint32_t slot) { return m_RayTracingGeometry->vertices.at(slot); }
-
-
-
-		std::vector<VansVKBuffer>& GetBLASIndexBuffers() { return m_RayTracingGeometry->indices; }
-
-
-
-		std::vector<uint32_t>& GetTLASInstanceData() { return m_RayTracingGeometry->instanceGeometry; }
-
-
-
-		std::vector<VansMaterialTextureBinding>& GetTLASInstanceTextureBindings()
-		{ return m_RayTracingGeometry->textureBindings; }
-
-
-
-		std::vector<GIInstanceMaterialGPU>& GetTLASInstanceMaterials() { return m_RayTracingGeometry->materials; }
-
-		// Per-TLAS-instance multiplier for radiance emitted by opaque GI hit
-		// shading.  It stays instance-local because one mesh can be reused by
-		// materials with different emissive colors/intensities.
-		std::vector<glm::vec4>& GetTLASInstanceGIEmission() { return m_RayTracingGeometry->emission; }
 
 
 
@@ -1802,6 +1893,10 @@ namespace VansGraphics
 
 		bool m_UsingPackagedProjectAssets = false;
 
+        // Loaded shader resources borrowed through scene/project structural transactions.
+        VansGraphicsShader* m_WorldShadowShader=nullptr;
+        VansGraphicsShader* m_TreeWorldShadowShader=nullptr;
+        VansGraphicsShader* m_TerrainWorldShadowShader=nullptr;
 		VansVKDevice* m_RuntimeResourceDevice = nullptr;
 		VansProjectRenderPassState m_ProjectRenderPasses;
 		Vans::VansTerrainInteraction m_TerrainInteraction;
@@ -1848,6 +1943,17 @@ namespace VansGraphics
 		VansGISettings m_GISettings;
 		bool m_GIProbeResourcesDirty = false;
 		bool m_GIParametersDirty = false;
+		VansPostProcessProfile m_PostProcessProfile;
+		VansScreenSpacePunctualShadowSettings m_ScreenSpacePunctualShadowSettings;
+        bool CheckPostProcessOverride(const std::string& owner, std::uint64_t token, std::string& error);
+        struct PostProcessOverride
+        {
+            bool active = false;
+            std::string owner;
+            std::uint64_t token = 0;
+            VansPostProcessProfile base, last;
+        } m_PostProcessOverride;
+        std::uint64_t m_PostProcessOverrideSerial = 0;
 
 	};
 

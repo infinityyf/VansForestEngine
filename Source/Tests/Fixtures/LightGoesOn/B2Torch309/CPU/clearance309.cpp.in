@@ -1,0 +1,25 @@
+// 只读Scene的冻结PhysX网格；SDK CPU净空检查，不作为原生CCT/画面验收。
+#include <PxPhysicsAPI.h>
+#include <fstream>
+#include <iostream>
+#include <iomanip>
+#include <vector>
+#include <string>
+#include <stdexcept>
+using namespace physx;
+struct Filter:PxQueryFilterCallback{const PxRigidActor*self=nullptr;PxQueryHitType::Enum preFilter(const PxFilterData&,const PxShape*,const PxRigidActor*a,PxHitFlags&)override{return a==self?PxQueryHitType::eNONE:PxQueryHitType::eBLOCK;}PxQueryHitType::Enum postFilter(const PxFilterData&,const PxQueryHit&,const PxShape*,const PxRigidActor*)override{return PxQueryHitType::eBLOCK;}};
+int main(int argc,char**argv){try{
+ if(argc!=3)throw std::runtime_error("physics.bin candidates.txt");PxDefaultAllocator allocator;PxDefaultErrorCallback errors;auto*f=PxCreateFoundation(PX_PHYSICS_VERSION,allocator,errors);auto*p=PxCreatePhysics(PX_PHYSICS_VERSION,*f,PxTolerancesScale());auto*m=p->createMaterial(.8f,.65f,0);auto*dispatcher=PxDefaultCpuDispatcherCreate(1);PxSceneDesc desc(p->getTolerancesScale());desc.gravity=PxVec3(0,-9.81f,0);desc.cpuDispatcher=dispatcher;desc.filterShader=PxDefaultSimulationFilterShader;auto*scene=p->createScene(desc);PxCookingParams params(p->getTolerancesScale());params.meshWeldTolerance=.001f;params.meshPreprocessParams=PxMeshPreprocessingFlag::eWELD_VERTICES;
+ std::ifstream raw(argv[1],std::ios::binary),cases(argv[2]);unsigned count=0,n;raw.read((char*)&count,4);
+ for(unsigned i=0;i<count;++i){raw.read((char*)&n,4);std::vector<PxVec3>vs(n*3);raw.read((char*)vs.data(),n*36);if(!raw)throw std::runtime_error("invalid physics.bin");PxTriangleMeshDesc d;d.points.count=PxU32(vs.size());d.points.stride=12;d.points.data=vs.data();auto*mesh=PxCreateTriangleMesh(params,d,p->getPhysicsInsertionCallback());if(!mesh)throw std::runtime_error("cook failed");auto*a=PxCreateStatic(*p,PxTransform(PxIdentity),PxTriangleMeshGeometry(mesh),*m);a->userData=(void*)(uintptr_t)(i+1);scene->addActor(*a);mesh->release();}
+ auto*manager=PxCreateControllerManager(*scene);std::cout<<std::setprecision(9);std::string id;float x,y,z,yaw,pitch;
+ while(cases>>id>>x>>y>>z>>yaw>>pitch){PxVec3 start(x,y,z);PxCapsuleControllerDesc cd;cd.radius=.35f;cd.height=1.1f;cd.slopeLimit=.707f;cd.stepOffset=.25f;cd.contactOffset=.08f;cd.upDirection=PxVec3(0,1,0);cd.climbingMode=PxCapsuleClimbingMode::eCONSTRAINED;cd.material=m;cd.position=PxExtendedVec3(x,y+.9f,z);auto*c=manager->createController(cd);Filter filter;filter.self=c->getActor();PxQueryFilterData qf(PxQueryFlag::eSTATIC|PxQueryFlag::ePREFILTER);PxOverlapBuffer hit;bool initial=scene->overlap(PxCapsuleGeometry(.35f,.55f),PxTransform(start+PxVec3(0,.9f,0),PxQuat(PxHalfPi,PxVec3(0,0,1))),hit,qf,&filter);
+ float lateral=0;for(int i=0;i<90;++i){c->move(PxVec3(0,-.02f,0),.0001f,1.f/60,PxControllerFilters());auto a=c->getPosition();lateral=PxMax(lateral,PxVec3(float(a.x)-x,0,float(a.z)-z).magnitude());}
+ auto a=c->getPosition();PxVec3 foot(float(a.x),float(a.y)-.9f,float(a.z));PxRaycastBuffer floor;bool support=scene->raycast(foot+PxVec3(0,.25f,0),PxVec3(0,-1,0),.55f,floor,PxHitFlag::eDEFAULT,qf,&filter);
+ float yy=yaw*PxPi/180,pp=pitch*PxPi/180;PxVec3 right(std::cos(yy),0,-std::sin(yy)),back(std::cos(pp)*std::sin(yy),std::sin(pp),std::cos(pp)*std::cos(yy)),anchor=foot+PxVec3(0,1.5f,0),cam=anchor+right*.93f+back*2.4f;
+ auto sweep=[&](PxVec3 a,PxVec3 b){PxSweepBuffer h;PxVec3 d=b-a;float len=d.magnitude();if(len<.0001f){d=PxVec3(0,1,0);len=.0001f;}else d/=len;return scene->sweep(PxSphereGeometry(.15f),PxTransform(a),d,len,h,PxHitFlag::eDEFAULT,qf,&filter);};
+ bool pivot=sweep(anchor,anchor),shoulder=sweep(anchor,anchor+right*.93f),boom=sweep(anchor,cam);PxOverlapBuffer paddedHit;bool padded=scene->overlap(PxCapsuleGeometry(.43f,.55f),PxTransform(foot+PxVec3(0,.98f,0),PxQuat(PxHalfPi,PxVec3(0,0,1))),paddedHit,qf,&filter);
+ std::cout<<"{\"id\":\""<<id<<"\",\"initialSolidOverlap\":"<<initial<<",\"paddedSolidOverlap\":"<<padded<<",\"sdkFoot\":["<<foot.x<<','<<foot.y<<','<<foot.z<<"],\"lateralDrift\":"<<lateral<<",\"support\":"<<support<<",\"supportY\":"<<(support?floor.block.position.y:-999)<<",\"supportNormalY\":"<<(support?floor.block.normal.y:-999)<<",\"pivotBlocked\":"<<pivot<<",\"shoulderBlocked\":"<<shoulder<<",\"boomBlocked\":"<<boom<<",\"nominalCamera\":["<<cam.x<<','<<cam.y<<','<<cam.z<<"]}\n";c->release();
+ }
+ manager->release();scene->release();dispatcher->release();m->release();p->release();f->release();return 0;
+}catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 2;}}

@@ -3,7 +3,9 @@
 #define GI_LAYOUT_SET 0
 #define GI_LAYOUT_BINDING 0
 #define GI_LAYOUT_ACCESS
+#define GI_LAYOUT_LOCAL_QUERY_CACHE
 #include "../../../../EngineAssets/Shaders/GI/GIProbeLayoutData.glsl"
+#include "../../../../EngineAssets/Shaders/GIProbeQueue/GIProbeDemandPrecision.glsl"
 #define GI_DEPENDENCY_FRAME 42u
 #include "../../../../EngineAssets/Shaders/GI/GIProbeDependencyRequest.glsl"
 #include "../../../../EngineAssets/Shaders/GI/GIProbeCommon.glsl"
@@ -25,6 +27,65 @@ struct Result
     vec4 weights[2];
 };
 layout(set = 0, binding = 2, std430) writeonly buffer Results { Result results[]; };
+// The reference range uses the original float comparisons, independently of bit decoding.
+uint CheckPrecisionAggregation(float minimum)
+{
+    uint levels=0u;
+    float low=uintBitsToFloat(0x7f800000u),high=0.0;
+    for(uint i=0u;i<32u;++i)
+    {
+        float level=float((i*13u)&31u);
+        GIProbeDemandPrecision p=GI_MakeDemandPrecision(minimum,level);
+        levels|=p.levels;
+        float reference=minimum*exp2(level);
+        low=min(low,reference);high=max(high,reference);
+        vec2 range=GI_DemandPrecisionRange(levels,minimum);
+        if(any(notEqual(floatBitsToUint(range),floatBitsToUint(vec2(low,high)))))return 0x40000000u;
+    }
+    for(uint i=32u;i<48u;++i)
+    {
+        GIProbeDemandPrecision p=GI_MakeDemandPrecision(minimum,float(i));
+        if(p.levels!=0u || floatBitsToUint(p.spacing)!=floatBitsToUint(minimum*exp2(float(i))))return 0x40000000u;
+    }
+    return 0u;
+}
+// Compare sequential warm lookups with the same public traversal forced cold by
+// a root query. The existing CPU oracle separately verifies the cold leaf result.
+uint CheckLookupSequence(uint region,vec3 point)
+{
+    if(!GI_LayoutRegionIsSparse(region))return 0u;
+    uint error=0u;
+    vec3 minimum=GI_LayoutRegionMin(region).xyz;
+    vec3 maximum=minimum+GI_LayoutRegionSize(region).xyz;
+    float step=GI_LayoutRegionMin(region).w*0.51;
+    for(uint i=0u;i<8u;++i)
+    {
+        vec3 p=point;
+        if(i==2u)p+=vec3(step,0,0);
+        if(i==3u)p-=vec3(0,step,0);
+        if(i==4u)p=minimum;
+        if(i==5u)p=maximum;
+        if(i==6u)p.x=uintBitsToFloat(0x7fc00000u);
+        uint warm=GI_LayoutLocateNode(region,p);
+        GI_LayoutLocateRoot(region,p);
+        uint cold=GI_LayoutLocateNode(region,p);
+        if(warm!=cold)error=0x80000000u;
+    }
+    uint invalid=GI_LayoutRegionCount();
+    if(GI_LayoutLocateNode(invalid,point)!=GI_INVALID_ADDRESS)error=0x80000000u;
+    if(invalid>1u)
+    {
+        uint other=(region+1u)%invalid;
+        if(GI_LayoutRegionIsSparse(other))
+        {
+            vec3 p=GI_LayoutRegionMin(other).xyz+0.5*GI_LayoutRegionSize(other).xyz;
+            uint warm=GI_LayoutLocateNode(other,p);
+            GI_LayoutLocateRoot(other,p);
+            if(warm!=GI_LayoutLocateNode(other,p))error=0x80000000u;
+        }
+    }
+    return error;
+}
 void main()
 {
     uint index = gl_GlobalInvocationID.x;
@@ -41,7 +102,8 @@ void main()
             if(queries[index].w==-5.0 && layers.fine.weights[i]>0.0)
             {GI_RequestTransportProbe(0u,layers.fine.probes[i]);GI_RequestTransportProbe(0u,layers.fine.probes[i]);}
             value.corners[i/4u][i%4u]=layers.fine.probes[i];value.weights[i/4u][i%4u]=layers.fine.weights[i];
-            value.positions[i]=vec4(layers.fine.positions[i],0);
+            value.positions[i]=vec4(GI_CandidatePositionAndRange(0u,layers.fine.probes[i],layers.fine.sourceCell,
+                ivec3(1),vec3(0),vec3(1)).xyz,0);
             if(layers.fine.probes[i]!=GI_INVALID_ADDRESS && layers.fine.weights[i]>0.0)
                 value.minimumAndSpacing.x=max(value.minimumAndSpacing.x,GI_LayoutPosition(0u,layers.fine.probes[i]).w);
             if(layers.coarse.probes[i]!=GI_INVALID_ADDRESS && layers.coarse.weights[i]>0.0)
@@ -102,6 +164,8 @@ void main()
         value.metadata = uvec4(GI_INVALID_ADDRESS, GI_LayoutSelectRegion(point), 8u, 2u);
         value.minimumAndSpacing = vec4(minimum, GI_LayoutRegionMin(region).w);
         value.samplePositionAndLeaf = vec4(candidates.samplePosition, GI_VolumeFade(point, minimum, size, GI_LayoutRegionTrace(region).y));
+        ivec3 candidateCounts=ivec3(1);vec3 candidateMinimum=vec3(-999),candidateSize=vec3(1);
+        GI_LayoutQueryBounds(region,candidateCounts,candidateMinimum,candidateSize);
         for (uint i = 0u; i < 8u; ++i)
         {
             uint id = candidates.probes[i];
@@ -110,13 +174,17 @@ void main()
             vec3 origin = GI_LayoutProbePosition(region, id, ivec3(1), vec3(-999), vec3(1));
             float spacing = GI_LayoutRegionMin(region).w;
             float rangeError = abs(GI_LayoutVisibilityRange(region,id) - (length(vec3(spacing)) + 0.45 * spacing));
-            value.positions[i] = vec4(candidates.positions[i], distance(origin,candidates.positions[i]) + rangeError);
+            vec3 position=GI_CandidatePositionAndRange(region,id,candidates.sourceCell,
+                candidateCounts,candidateMinimum,candidateSize).xyz;
+            value.positions[i] = vec4(position, distance(origin,position) + rangeError);
         }
         results[index] = value; return;
     }
+    uint lookupErrors=CheckLookupSequence(region,point);
+    if(GI_LayoutRegionIsSparse(region))lookupErrors|=CheckPrecisionAggregation(GI_LayoutRegionMin(region).w);
     uint leaf = GI_LayoutRegionIsSparse(region) ? GI_LayoutLocateLeaf(region, point) : GI_INVALID_ADDRESS;
     Result value;
-    value.metadata = uvec4(leaf, GI_LayoutSelectRegion(point), 0u, uint(GI_LayoutRegionIsSparse(region)));
+    value.metadata = uvec4(leaf, GI_LayoutSelectRegion(point), lookupErrors, uint(GI_LayoutRegionIsSparse(region)));
     value.minimumAndSpacing = vec4(0);
     value.weights[0] = value.weights[1] = vec4(0);
     value.corners[0] = value.corners[1] = uvec4(GI_INVALID_ADDRESS);

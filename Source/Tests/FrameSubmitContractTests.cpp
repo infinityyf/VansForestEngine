@@ -1,6 +1,10 @@
 #include "FrameSubmitContractTests.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKCascadeShadowReuse.h"
 #include "../EngineCore/RenderCore/ShadowCore/VansShadowCasterStability.h"
+#include "../EngineCore/RenderCore/VansRenderFrame.h"
+#include "../EngineCore/RenderCore/VansMaterial.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansShader.h"
 #include "../EngineCore/RenderCore/GICore/VansSSGIHistory.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansFrameSubmitOrchestrator.h"
@@ -17,9 +21,466 @@
 #include <vector>
 #include <iostream>
 #include <stdexcept>
+#include <functional>
+#include <memory>
+#include <limits>
+#include <type_traits>
 
 namespace
 {
+// MSVC Debug reserves a distinct caller-frame slot for every by-value snapshot
+// argument/packet result, even when their source owners live on the heap. Keep
+// each real publication call in a small non-inlined frame instead of accumulating
+// megabytes of anonymous temporaries in one fixture's function prologue.
+__declspec(noinline) bool SetFixtureScene(VansGraphics::VansRenderFrameBuilder& builder,
+    const VansGraphics::VansRenderSceneFrameSnapshot& scene)
+{
+    return builder.SetScene(scene);
+}
+
+__declspec(noinline) bool SetFixtureScene(VansGraphics::VansRenderFrameBuilder& builder,
+    VansGraphics::VansRenderSceneFrameSnapshot&& scene)
+{
+    return builder.SetScene(std::move(scene));
+}
+
+__declspec(noinline) std::unique_ptr<VansGraphics::VansRenderFramePacket> FinalizeFixtureFrame(
+    VansGraphics::VansRenderFrameBuilder& builder)
+{
+    auto frame=std::move(builder).Finalize();
+    return frame ? std::make_unique<VansGraphics::VansRenderFramePacket>(std::move(*frame)) : nullptr;
+}
+
+bool TestPublishedTransformSlotFrameBoundary()
+{
+    using namespace VansGraphics;
+    const auto check=[](bool accepted,const char* reason)
+    {
+        if(!accepted)std::cerr<<"TRANSFORM_FRAME_BOUNDARY_FAIL "<<reason<<'\n';
+        return accepted;
+    };
+    const auto makeScene=[]
+    {
+        auto scene=std::make_unique<VansRenderSceneFrameSnapshot>();
+        scene->sceneReady=true;scene->sceneEpoch=71;
+        scene->light.prepared=true;scene->light.punctualShadowMapWidth=64;
+        scene->punctualShadow.prepared=true;
+        scene->gi.prepared=true;scene->postProcess.prepared=true;scene->materials.prepared=true;
+        scene->materials.pbr.elementStride=sizeof(VansBasePBRParam);
+        scene->materials.cloth.elementStride=sizeof(VansClothGPUParam);
+        scene->materials.treeLeaf.elementStride=sizeof(VansTreeLeafParamsGPU);
+        scene->materials.skin.elementStride=sizeof(VansSkinGPUParam);
+        scene->materials.custom.elementStride=sizeof(VansCustomMaterialPayload);
+        // 逻辑模型槽不等于代理索引或快照下标，也无需连续或升序。
+        const std::uint32_t slots[]{41u,0u,100003u};
+        for(std::uint32_t index=0;index<3;++index)
+        {
+            VansRenderTransformFrameData transform;
+            transform.proxy={7u+index,3u};transform.transformSlot=slots[index];
+            transform.modelMatrix[3][0]=float(index+1);
+            scene->transforms.push_back(transform);
+        }
+        return scene;
+    };
+    const auto makeBuilder=[]
+    {
+        auto builder=std::make_unique<VansRenderFrameBuilder>(VansRenderFrameId{9},VansLogicFrameId{12},VansSurfaceEpoch{2});
+        VansRenderViewSnapshot view;view.viewportWidth=64;view.viewportHeight=64;
+        if(!builder->SetView(view)||!builder->SetTiming({}))throw std::runtime_error("Transform frame fixture initialization failed");
+        return builder;
+    };
+    auto source=makeScene();auto builder=makeBuilder();
+    if(!check(SetFixtureScene(*builder,*source),"Sparse unordered logical model slots were rejected"))return false;
+    auto frozen=FinalizeFixtureFrame(*builder);
+    source->transforms.Edit(0,[&](auto& row){row.transformSlot=99u;});source->transforms.Edit(0,[&](auto& row){row.modelMatrix[3][0]=99.0f;});
+    if(!check(frozen && frozen->Scene().transforms[0].transformSlot==41u &&
+        frozen->Scene().transforms[1].transformSlot==0u && frozen->Scene().transforms[2].transformSlot==100003u &&
+        frozen->Scene().transforms[0].modelMatrix[3][0]==1.0f,
+        "Main mutation changed the published logical slot or model"))return false;
+    using Mutation=std::function<void(VansRenderSceneFrameSnapshot&)>;
+    const std::vector<std::pair<const char*,Mutation>> invalid{
+        {"invalid proxy",[](auto& s){s.transforms.Edit(0,[&](auto& row){row.proxy={};});}},
+        {"invalid logical slot",[](auto& s){s.transforms.Edit(0,[&](auto& row){row.transformSlot=VANS_INVALID_RENDER_TRANSFORM_SLOT;});}},
+        {"slot exceeds draw ABI",[](auto& s){s.transforms.Edit(0,[&](auto& row){row.transformSlot=static_cast<std::uint32_t>((std::numeric_limits<std::int32_t>::max)())+1u;});}},
+        {"distinct proxies overwrite one slot",[](auto& s){s.transforms.Edit(1,[&](auto& row){row.transformSlot=s.transforms[0].transformSlot;});}},
+        {"same proxy repeats one slot",[](auto& s){s.transforms.Set(1,s.transforms[0]);}},
+        {"NaN model",[](auto& s){s.transforms.Edit(0,[&](auto& row){row.modelMatrix[1][2]=(std::numeric_limits<float>::quiet_NaN)();});}},
+        {"positive infinity model",[](auto& s){s.transforms.Edit(0,[&](auto& row){row.modelMatrix[2][1]=(std::numeric_limits<float>::infinity)();});}},
+        {"negative infinity model",[](auto& s){s.transforms.Edit(0,[&](auto& row){row.modelMatrix[3][0]=-(std::numeric_limits<float>::infinity)();});}}
+    };
+    for(const auto& entry:invalid)
+    {
+        auto malformed=makeScene();auto warm=makeBuilder();
+        if(!check(SetFixtureScene(*warm,*malformed),"Warm transform publication failed"))return false;
+        entry.second(*malformed);auto admission=makeBuilder();
+        if(!check(!SetFixtureScene(*admission,std::move(*malformed)),entry.first))return false;
+        // 失败不得提交部分值，同一 builder 随后仍可发布完整合法帧。
+        auto valid=makeScene();
+        if(!check(SetFixtureScene(*admission,std::move(*valid)) && bool(FinalizeFixtureFrame(*admission)),
+            "Rejected transform input partially committed publication"))return false;
+    }
+    // 修改页不会触及其余页；lambda 失败也不发布半个局部值。
+    VansRenderPublishedArray<VansRenderTransformFrameData> pages;
+    static_assert(std::is_same_v<decltype(pages[0]),const VansRenderTransformFrameData&>);
+    static_assert(std::is_void_v<decltype(pages.emplace_back())>);
+    for(std::uint32_t index=0;index<130;++index)
+    {
+        VansRenderTransformFrameData row;row.proxy={index+1u,7u};row.transformSlot=index;
+        pages.push_back(row);
+    }
+    auto previous=pages;
+    pages.Edit(65,[](auto& row){row.modelMatrix[3][0]=9.0f;});
+    std::size_t changed=0;
+    pages.ForEachChangedPage(previous,[&](std::size_t first,const auto* rows,std::size_t count){
+        if(first==64 && count==64 && rows[1].modelMatrix[3][0]==9.0f)++changed;
+    });
+    if(!check(changed==1 && pages.PageIdentity(0)==previous.PageIdentity(0) &&
+        pages.PageIdentity(65)!=previous.PageIdentity(65) && previous[65].modelMatrix[3][0]==0.0f,
+        "COW edit did not preserve the frozen unmodified pages"))return false;
+    const auto pageBeforeThrow=pages.PageIdentity(65);
+    try{pages.Edit(65,[](auto& row){row.modelMatrix[0][0]=99.0f;throw std::runtime_error("cancel local edit");});}
+    catch(const std::runtime_error&){}
+    if(!check(pages.PageIdentity(65)==pageBeforeThrow && pages[65].modelMatrix[0][0]==1.0f,
+        "Failed local edit partially modified a published page"))return false;
+    auto large=makeScene();large->transforms=pages;auto warmLarge=makeBuilder();
+    if(!check(SetFixtureScene(*warmLarge,*large),"Large cross-page input failed warm admission"))return false;
+    large->transforms.Edit(129,[&](auto& row){row.transformSlot=large->transforms[0].transformSlot;});
+    auto duplicateLarge=makeBuilder();
+    if(!check(!SetFixtureScene(*duplicateLarge,*large),"Cached topology accepted a cross-page duplicate slot"))return false;
+    large->transforms.Edit(129,[](auto& row){row.transformSlot=129;});
+    large->transforms.Edit(65,[](auto& row){row.modelMatrix[0][0]=(std::numeric_limits<float>::quiet_NaN)();});
+    auto nonfiniteLarge=makeBuilder();
+    if(!check(!SetFixtureScene(*nonfiniteLarge,*large),"Cached dirty page accepted a nonfinite model"))return false;
+    large->transforms.Edit(65,[](auto& row){row.modelMatrix[0][0]=1.0f;});
+    auto recoveredLarge=makeBuilder();
+    if(!check(SetFixtureScene(*recoveredLarge,*large),"Rejected dirty pages did not recover"))return false;
+    std::cout<<"TRANSFORM_FRAME_BOUNDARY_PASS sparse_unordered_slots=1 slot_zero=1 frozen_values=1 finite_model=1 rejection_cases="
+        <<invalid.size()<<" reject_then_publish=1 sealed_pages=1 cross_page_cached_rejection=1\n";
+    return true;
+}
+
+bool TestPublishedShadowFrameBoundary()
+{
+    using namespace VansGraphics;
+    const auto check=[](bool accepted,const char* reason)
+    {
+        if(!accepted)std::cerr<<"SHADOW_FRAME_BOUNDARY_FAIL "<<reason<<'\n';
+        return accepted;
+    };
+    // 使用真实但未分配 GPU 资源的对象；本合同只调用发布 API，不录制或提交 Vulkan 命令。
+    static_assert(std::is_trivially_copyable_v<VansRenderShadowDrawInput>,
+        "Frozen Shadow inputs must borrow owner bindings without reference-counted copies");
+    VansGraphicsShader builtin,custom,pushShader;
+    builtin.SetName("Shadow");custom.SetName("ShadowBoundaryCustom");
+    pushShader.SetName("ShadowBoundaryPushConstants");pushShader.SetPushConstant(4);
+    VansMesh mesh;
+    VansMaterial material,other;
+    const std::pair<VansMaterialType,bool> globalIndexRules[]{
+        {VAN_PBR,true},{VAN_HAIR,true},{VAN_CUSTOM_SHADER,true},{VAN_COAT,true},
+        {VAN_SKIN,true},{VAN_CLOTH,true},{VAN_SUBSURFACE,true},{VAN_EMISSIVE,true},
+        {VAN_PBR_EMISSIVE,true},{VAN_DECAL,true},{VAN_PBR_TRANSMISSION,true},
+        {VAN_GRASS,false},{VAN_POST_PROCESS,false},{VAN_DEFERRED,false},
+        {VAN_TRANSPARENT,false},{VAN_WATER,false}
+    };
+    for(const auto& rule:globalIndexRules)
+    {
+        material.m_MaterialType=rule.first;
+        if(!check(material.RequiresGlobalMaterialIndex()==rule.second,
+            "Material owner changed the global material-index type contract"))return false;
+    }
+    material.m_MaterialType=VAN_PBR;
+    material.SetPassShader(VansPass::SHADOW,&builtin);
+    const auto originalBinding=material.GetShadowPassBinding();
+    if(!check(originalBinding && originalBinding->shader==&builtin && originalBinding->builtinStaticShadow &&
+        material.PassShaderBindings().at(VansPass::SHADOW)==originalBinding,
+        "Shadow binding did not share the canonical shader resource record"))return false;
+    material.SetPassShader(VansPass::GBUFFER,&custom);
+    material.SetPassShader(VansPass::PUNCTUAL_SHADOW,&custom);
+    const auto originalPunctual=material.GetPunctualShadowPassBinding();
+    if(!check(material.PassShaderBindings().at(VansPass::GBUFFER)==originalPunctual,
+        "One shader published different records for separate material passes"))return false;
+    if(!check(material.GetShadowPassBinding()==originalBinding,
+        "Unrelated material pass changed the published Shadow binding"))return false;
+    other.SetPassShader(VansPass::SHADOW,&custom);
+    other.SetPassShader(VansPass::PUNCTUAL_SHADOW,&builtin);
+    const auto customBinding=other.GetShadowPassBinding();
+    const auto otherPunctual=other.GetPunctualShadowPassBinding();
+    if(!check(customBinding==originalPunctual && otherPunctual==originalBinding,
+        "Multiple materials did not borrow one canonical record from each shader"))return false;
+    {
+        VansMaterial transient;
+        transient.SetPassShader(VansPass::SHADOW,&builtin);
+        if(!check(transient.GetShadowPassBinding()==originalBinding,
+            "Transient material allocated its own shader binding record"))return false;
+        transient.SetPassShader(VansPass::SHADOW,nullptr);
+    }
+    if(!check(originalBinding->shader==&builtin && originalBinding->instancedDrawEligible,
+        "Releasing a material invalidated the shader-owned immutable record"))return false;
+    material.SwapPassShaders(other);
+    if(!check(material.GetShadowPassBinding()==customBinding && other.GetShadowPassBinding()==originalBinding &&
+        material.GetPassShader(VansPass::SHADOW)==&custom && !customBinding->builtinStaticShadow &&
+        material.GetPunctualShadowPassBinding()==otherPunctual &&
+        other.GetPunctualShadowPassBinding()==originalPunctual,
+        "Material pass transaction did not swap its typed Shadow binding"))return false;
+    material.SetPassShader(VansPass::SHADOW,nullptr);
+    if(!check(!material.HasPass(VansPass::SHADOW) && !material.GetShadowPassBinding() &&
+        originalBinding->shader==&builtin &&
+        customBinding->shader==&custom,
+        "Removing a material pass retained a live relation or mutated an older immutable binding"))return false;
+    material.SetPassShader(VansPass::SHADOW,&builtin);
+    for(const char* pass:{VansPass::SHADOW,VansPass::PUNCTUAL_SHADOW})
+    {
+        const auto previous=material.PassShaderBindings().at(pass);
+        bool rejected=false;
+        try{material.SetPassShader(pass,&pushShader);}
+        catch(const std::invalid_argument&){rejected=true;}
+        if(!check(rejected && material.PassShaderBindings().at(pass)==previous &&
+            material.GetPassShader(pass)==previous->shader,
+            "Invalid Shadow ABI changed the previously published material pass relation"))return false;
+    }
+
+    const auto makeScene=[&]
+    {
+        auto scene=std::make_unique<VansRenderSceneFrameSnapshot>();
+        scene->sceneReady=true;scene->sceneEpoch=71;
+        scene->light.prepared=true;scene->light.punctualShadowMapWidth=64;
+        scene->punctualShadow.prepared=true;
+        scene->punctualShadow.camera.viewportWidth=64;scene->punctualShadow.camera.viewportHeight=64;
+        scene->gi.prepared=true;scene->postProcess.prepared=true;scene->materials.prepared=true;
+        scene->materials.pbr.elementStride=sizeof(VansBasePBRParam);
+        scene->materials.pbr.bytes.resize(sizeof(VansBasePBRParam));
+        scene->materials.cloth.elementStride=sizeof(VansClothGPUParam);
+        scene->materials.treeLeaf.elementStride=sizeof(VansTreeLeafParamsGPU);
+        scene->materials.skin.elementStride=sizeof(VansSkinGPUParam);
+        scene->materials.custom.elementStride=sizeof(VansCustomMaterialPayload);
+        // 留出未参与阴影的源槽，证明源序号并非压紧后的 shadowDraws 下标。
+        scene->shadowOpaqueNodeCount=3;scene->shadowHairNodeCount=1;
+        for(std::uint32_t index=0;index<2;++index)
+        {
+            const VansRenderProxyHandle proxy{7u+index,3u+index};
+            VansRenderTransformFrameData transform;transform.proxy=proxy;transform.transformSlot=index;
+            transform.modelMatrix[3][0]=float(index+1);
+            scene->transforms.push_back(transform);
+            VansRenderShadowCasterInput caster;caster.proxy=proxy;
+            caster.hasBounds=true;
+            caster.bounds=MakeRenderBoundsFromLocalAABB(glm::vec3(-1),glm::vec3(1),transform.modelMatrix);
+            scene->shadowCasters.push_back(caster);
+            VansRenderShadowDrawInput draw;
+            draw.proxy=proxy;draw.stableOrder=index==0?0u:3u;draw.casterIndex=index;
+            draw.transformIndex=index;
+            draw.mesh=&mesh;draw.passBinding=material.GetShadowPassBinding();
+            draw.resourceBinding=&draw.passBinding->shader->PublishDrawBinding(mesh,
+                {reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t(701))});
+            draw.geometry.vertexBuffer=reinterpret_cast<VkBuffer>(std::uintptr_t(101));
+            draw.geometry.indexBuffer=reinterpret_cast<VkBuffer>(std::uintptr_t(102));
+            draw.geometry.indexCount=6;draw.geometryRevision=mesh.GetGeometryContentRevision();
+            draw.instanceData.transformIndex=static_cast<std::int32_t>(index);
+            draw.instanceData.materialIndex=0;
+            draw.requiresGlobalMaterialIndex=material.RequiresGlobalMaterialIndex();
+            draw.worldStaticEligible=true;draw.cascadeStaticEligible=true;
+            scene->shadowDraws.push_back(draw);
+        }
+        return scene;
+    };
+    const auto makeBuilder=[]
+    {
+        auto builder=std::make_unique<VansRenderFrameBuilder>(VansRenderFrameId{9},VansLogicFrameId{12},VansSurfaceEpoch{2});
+        VansRenderViewSnapshot view;view.viewportWidth=64;view.viewportHeight=64;
+        if(!builder->SetView(view)||!builder->SetTiming({}))throw std::runtime_error("Shadow frame fixture initialization failed");
+        return builder;
+    };
+    auto source=makeScene();auto builder=makeBuilder();
+    const auto frozenBinding=source->shadowDraws.front().passBinding;
+    if(!check(SetFixtureScene(*builder,*source),"Complete Shadow frame was rejected"))return false;
+    auto frozen=FinalizeFixtureFrame(*builder);
+    if(!check(bool(frozen),"Complete Shadow frame did not finalize"))return false;
+    // Main 后续更改源容器和材质绑定，不得改写已发布帧的当前模型、几何和资格。
+    source->shadowDraws.Edit(0,[&](auto& row){row.geometry.vertexOffset=256;});
+    source->transforms.Edit(source->shadowDraws.front().transformIndex,[&](auto& row){row.modelMatrix[3][0]=99;});
+    source->shadowDraws.Edit(0,[&](auto& row){row.worldStaticEligible=false;});
+    source->shadowDraws.Edit(0,[&](auto& row){row.requiresGlobalMaterialIndex=false;});
+    source->shadowDraws.clear();source->shadowCasters.clear();source->transforms.clear();
+    material.SetPassShader(VansPass::SHADOW,&custom);
+    if(!check(frozen->Scene().shadowDraws.size()==2 &&
+        frozen->Scene().shadowDraws.front().geometry.vertexOffset==0 &&
+        frozen->Scene().transforms[frozen->Scene().shadowDraws.front().transformIndex].modelMatrix[3][0]==1 &&
+        frozen->Scene().shadowDraws.front().worldStaticEligible &&
+        frozen->Scene().shadowDraws.front().requiresGlobalMaterialIndex &&
+        frozen->Scene().shadowDraws.front().passBinding==frozenBinding &&
+        frozenBinding->shader==&builtin && material.GetShadowPassBinding()->shader==&custom,
+        "Main mutation changed an already published Shadow frame"))return false;
+    material.SetPassShader(VansPass::SHADOW,&builtin);
+    const VansMaterialPassBinding unsupportedPush{&pushShader,false,false};
+    const VansMaterialPassBinding missingShader;
+    using Mutation=std::function<void(VansRenderSceneFrameSnapshot&)>;
+    const std::vector<std::pair<const char*,Mutation>> invalid{
+        {"missing binding",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.passBinding=nullptr;});}},
+        {"null shader",[&](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.passBinding=&missingShader;});}},
+        {"missing published resource",[](auto& s){s.shadowDraws.Edit(0,[](auto& row){row.resourceBinding=nullptr;});}},
+        {"missing mesh",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.mesh=nullptr;});}},
+        {"missing vertex buffer",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.geometry.vertexBuffer=VK_NULL_HANDLE;});}},
+        {"missing index buffer",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.geometry.indexBuffer=VK_NULL_HANDLE;});}},
+        {"empty geometry",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.geometry.indexCount=0;});}},
+        {"invalid transform slot",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.instanceData.transformIndex=-1;});}},
+        {"transform slot association",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.instanceData.transformIndex=1;});}},
+        {"invalid material slot",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.requiresGlobalMaterialIndex=true;});s.shadowDraws.Edit(0,[&](auto& row){row.instanceData.materialIndex=-1;});}},
+        {"caster range",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.casterIndex=2;});}},
+        {"caster association",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.casterIndex=1;});}},
+        {"stale proxy generation",[](auto& s){s.shadowDraws.Edit(0,[](auto& row){++row.proxy.generation;});}},
+        {"missing current transform",[](auto& s){s.transforms.erase(s.transforms.begin());}},
+        {"transform range",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.transformIndex=2;});}},
+        {"transform association",[](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.transformIndex=1;});}},
+        {"source range",[](auto& s){s.shadowDraws.Edit(1,[&](auto& row){row.stableOrder=4;});}},
+        {"duplicate source",[](auto& s){s.shadowDraws.Edit(1,[&](auto& row){row.stableOrder=s.shadowDraws[0].stableOrder;});}},
+        {"unordered sources",[](auto& s){auto a=s.shadowDraws[0];s.shadowDraws.Set(0,s.shadowDraws[1]);s.shadowDraws.Set(1,a);}},
+        {"push constant interface",[&](auto& s){s.shadowDraws.Edit(0,[&](auto& row){row.passBinding=&unsupportedPush;});}}
+    };
+    for(const auto& entry:invalid)
+    {
+        auto malformed=makeScene();auto warm=makeBuilder();
+        if(!check(SetFixtureScene(*warm,*malformed),"Warm Shadow publication failed"))return false;
+        entry.second(*malformed);
+        auto admission=makeBuilder();
+        if(!check(!SetFixtureScene(*admission,std::move(*malformed)),entry.first))return false;
+        // 拒绝不得占有帧槽或污染 builder，下一合法输入仍可完整发布。
+        auto valid=makeScene();
+        if(!check(SetFixtureScene(*admission,std::move(*valid)) && bool(FinalizeFixtureFrame(*admission)),
+            "Rejected Shadow input partially committed publication"))return false;
+    }
+    const std::pair<VansRenderProxyHandle,VansRenderProxyHandle> distinctCasterIdentities[]{
+        {{7u,4u},{7u,3u}},
+        {{7u,65539u},{7u,3u}},
+        {{65543u,3u},{7u,3u}},
+        {{7u,UINT32_MAX},{7u,1u}}
+    };
+    for(const auto& identities:distinctCasterIdentities)
+    {
+        auto scene=makeScene();
+        const VansRenderProxyHandle handles[]{identities.first,identities.second};
+        for(std::size_t index=0;index<2;++index)
+        {
+            scene->shadowCasters.Edit(index,[&](auto& row){row.proxy=handles[index];});
+            scene->shadowDraws.Edit(index,[&](auto& row){row.proxy=handles[index];});
+            scene->transforms.Edit(index,[&](auto& row){row.proxy=handles[index];});
+        }
+        auto admission=makeBuilder();
+        if(!check(SetFixtureScene(*admission,std::move(*scene)),
+            "Distinct complete caster identities collided during admission"))return false;
+        auto accepted=FinalizeFixtureFrame(*admission);
+        if(!check(accepted && accepted->Scene().shadowCasters[0].proxy==identities.first &&
+            accepted->Scene().shadowCasters[1].proxy==identities.second,
+            "Caster identity validation changed published source order"))return false;
+    }
+    for(bool duplicate:{false,true})
+    {
+        auto malformed=makeScene();
+        // 未被 draw 使用的表项也必须校验；重复 key 与原项隔着另一合法 caster。
+        auto extra=malformed->shadowCasters.front();
+        if(!duplicate)extra.proxy={};
+        malformed->shadowCasters.push_back(extra);
+        auto admission=makeBuilder();
+        if(!check(!SetFixtureScene(*admission,std::move(*malformed)),
+            duplicate ? "A duplicate complete caster identity was accepted" : "An invalid caster identity was accepted"))return false;
+        auto valid=makeScene();
+        if(!check(SetFixtureScene(*admission,std::move(*valid)) && bool(FinalizeFixtureFrame(*admission)),
+            "Rejected caster identities partially committed publication"))return false;
+    }
+    auto plainShadow=makeScene();
+    material.m_MaterialType=VAN_GRASS;
+    for(std::size_t index=0;index<plainShadow->shadowDraws.size();++index)
+    {
+        auto draw=plainShadow->shadowDraws[index];
+        draw.requiresGlobalMaterialIndex=material.RequiresGlobalMaterialIndex();
+        draw.instanceData.materialIndex=-1;
+        plainShadow->shadowDraws.Set(index,draw);
+    }
+    auto plainAdmission=makeBuilder();
+    if(!check(SetFixtureScene(*plainAdmission,std::move(*plainShadow)) &&
+        bool(FinalizeFixtureFrame(*plainAdmission)),
+        "A plain Shadow pass with no global material-index requirement rejected slot -1"))return false;
+    material.m_MaterialType=VAN_PBR;
+    auto punctualOnly=makeScene();
+    material.m_MaterialType=VAN_POST_PROCESS;
+    for(std::size_t index=0;index<punctualOnly->shadowDraws.size();++index)
+    {
+        auto draw=punctualOnly->shadowDraws[index];
+        draw.passBinding=nullptr;draw.resourceBinding=nullptr;draw.punctualPassBinding=material.GetPunctualShadowPassBinding();
+        draw.punctualResourceBinding=&draw.punctualPassBinding->shader->PublishDrawBinding(mesh,
+            {reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t(701))});
+        draw.worldStaticEligible=false;draw.cascadeStaticEligible=false;
+        draw.requiresGlobalMaterialIndex=material.RequiresGlobalMaterialIndex();
+        draw.instanceData.materialIndex=-1;
+        punctualOnly->shadowDraws.Set(index,draw);
+    }
+    auto punctualAdmission=makeBuilder();
+    if(!check(SetFixtureScene(*punctualAdmission,std::move(*punctualOnly)) &&
+        bool(FinalizeFixtureFrame(*punctualAdmission)),
+        "A valid Punctual-only source without a global material index was rejected"))return false;
+    // draw 页未修改时，引用拓扑变化仍须使跨表证明失效。
+    const std::vector<std::pair<const char*,Mutation>> dependencyChanges{
+        {"cached transform association",[](auto& s){s.transforms.Edit(0,[](auto& row){row.proxy.generation+=1;});}},
+        {"cached transform slot",[](auto& s){s.transforms.Edit(0,[](auto& row){row.transformSlot=99;});}},
+        {"cached caster association",[](auto& s){s.shadowCasters.Edit(0,[](auto& row){row.proxy.generation+=1;});}},
+        {"cached dynamic caster",[](auto& s){s.shadowCasters.Edit(0,[](auto& row){row.dynamic=true;});}},
+        {"cached missing bounds",[](auto& s){s.shadowCasters.Edit(0,[](auto& row){row.hasBounds=false;});}},
+        {"cached source capacity",[](auto& s){s.shadowOpaqueNodeCount=1;s.shadowHairNodeCount=0;}}
+    };
+    material.m_MaterialType=VAN_PBR;
+    for(const auto& change:dependencyChanges)
+    {
+        auto scene=makeScene();auto warm=makeBuilder();
+        if(!check(SetFixtureScene(*warm,*scene),"Dependency warm admission failed"))return false;
+        const auto drawPage=scene->shadowDraws.PageIdentity(0);
+        change.second(*scene);auto changedAdmission=makeBuilder();
+        if(!check(scene->shadowDraws.PageIdentity(0)==drawPage && !SetFixtureScene(*changedAdmission,*scene),change.first))return false;
+    }
+    auto valuesOnly=makeScene();auto valueWarm=makeBuilder();
+    if(!check(SetFixtureScene(*valueWarm,*valuesOnly),"Value warm admission failed"))return false;
+    auto valueFrozen=FinalizeFixtureFrame(*valueWarm);
+    const auto unchangedDrawPage=valuesOnly->shadowDraws.PageIdentity(0);
+    valuesOnly->transforms.Edit(0,[](auto& row){row.modelMatrix[3][0]=8.0f;});
+    valuesOnly->shadowCasters.Edit(0,[](auto& row){row.bounds.aabb.min.x-=1.0f;});
+    auto changedValueAdmission=makeBuilder();
+    if(!check(SetFixtureScene(*changedValueAdmission,*valuesOnly) && valuesOnly->shadowDraws.PageIdentity(0)==unchangedDrawPage &&
+        valueFrozen->Scene().transforms[0].modelMatrix[3][0]==1.0f,
+        "Pure model/bounds updates changed the frozen draw page or old model"))return false;
+
+    const auto& opaqueBinding=builtin.PublishDrawBinding(mesh,
+        {reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t(701))});
+    const auto makeOpaqueScene=[&]
+    {
+        auto scene=makeScene();
+        const auto& shadow=scene->shadowDraws[0];
+        VansRenderOpaqueDrawInput draw;
+        draw.proxy=shadow.proxy;draw.stableOrder=0;draw.transformIndex=shadow.transformIndex;
+        draw.mesh=shadow.mesh;draw.resourceBinding=&opaqueBinding;draw.geometry=shadow.geometry;
+        draw.geometryRevision=shadow.geometryRevision;draw.instanceData=shadow.instanceData;draw.requiresGlobalMaterialIndex=true;
+        scene->opaqueDraws.push_back(draw);return scene;
+    };
+    const std::vector<std::pair<const char*,Mutation>> opaqueInvalid{
+        {"opaque missing resource",[](auto& s){s.opaqueDraws.Edit(0,[](auto& row){row.resourceBinding=nullptr;});}},
+        {"opaque missing mesh",[](auto& s){s.opaqueDraws.Edit(0,[](auto& row){row.mesh=nullptr;});}},
+        {"opaque invalid geometry",[](auto& s){s.opaqueDraws.Edit(0,[](auto& row){row.geometry.indexCount=0;});}},
+        {"opaque transform index",[](auto& s){s.opaqueDraws.Edit(0,[](auto& row){row.transformIndex=2;});}},
+        {"opaque transform association",[](auto& s){s.opaqueDraws.Edit(0,[](auto& row){row.transformIndex=1;});}},
+        {"opaque transform slot",[](auto& s){s.opaqueDraws.Edit(0,[](auto& row){row.instanceData.transformIndex=99;});}},
+        {"opaque material slot",[](auto& s){s.opaqueDraws.Edit(0,[](auto& row){row.instanceData.materialIndex=-1;});}},
+        {"opaque source range",[](auto& s){s.opaqueDraws.Edit(0,[](auto& row){row.stableOrder=3;});}},
+        {"opaque duplicate source",[](auto& s){s.opaqueDraws.push_back(s.opaqueDraws[0]);}},
+        {"opaque old source capacity",[](auto& s){s.shadowDraws.clear();s.shadowOpaqueNodeCount=0;}}
+    };
+    for(const auto& change:opaqueInvalid)
+    {
+        auto scene=makeOpaqueScene();auto warm=makeBuilder();
+        if(!check(SetFixtureScene(*warm,*scene),"Opaque warm admission failed"))return false;
+        change.second(*scene);auto reject=makeBuilder();
+        if(!check(!SetFixtureScene(*reject,*scene),change.first))return false;
+    }
+    std::cout<<"SHADOW_FRAME_BOUNDARY_PASS frozen_values=1 immutable_binding=1 canonical_swap=1 rejection_cases="
+        <<invalid.size()<<" cached_dependency_cases="<<dependencyChanges.size()<<" opaque_rejection_cases="<<opaqueInvalid.size()<<" reject_then_publish=1 material_index_contract=1 shader_owned_binding=1 caster_identity_cases=4 caster_duplicate_rejected=1 caster_invalid_rejected=1 draw_bytes="<<sizeof(VansRenderShadowDrawInput)<<"\n";
+    return true;
+}
+
 bool TestResourceValidationCallLocalCachesAndOwnedDiagnostics()
 {
     using namespace VansGraphics;
@@ -87,81 +548,91 @@ bool TestResourceValidationCallLocalCachesAndOwnedDiagnostics()
     if (tracker.ValidateAndBuild(nodes, &error) || !tracker.GetStates().empty()) return false;
     return true;
 }
-bool TestCascadeShadowFrozenSourceKeys()
+bool TestShadowStatePublication()
 {
     using namespace VansGraphics;
-    VansVKCascadeShadowFrameKeys keys;
-    VansDrawPacket packet;packet.pipelineHash=11;packet.geometry.indexCount=9;
-    std::vector<VansVKCascadeShadowCasterKey> output;
-    int first=0,replacement=0,calls=0;
-    const auto build=[&](VansVKCascadeShadowCasterKey& key)
+    VansShadowDrawStateStore store;
+    VansPreparedGraphicsDrawBinding native;
+    native.pipeline=reinterpret_cast<VkPipeline>(std::uintptr_t{1});
+    native.pipelineLayout=reinterpret_cast<VkPipelineLayout>(std::uintptr_t{2});native.pipelineHash=7;
+    const std::vector<VkDescriptorSet> sets{reinterpret_cast<VkDescriptorSet>(std::uintptr_t{3})};
+    VansGeometryKey geometry;geometry.indexCount=9;
+    geometry.vertexBuffer=reinterpret_cast<VkBuffer>(std::uintptr_t{4});
+    geometry.indexBuffer=reinterpret_cast<VkBuffer>(std::uintptr_t{5});
+    std::array<VansRenderShadowDrawInput,6> inputs;
+    store.BeginPublish(inputs.size(),true);
+    for(std::uint32_t i=0;i<inputs.size();++i)
     {
-        ++calls;key={};key.proxy={100,1};key.shaderHash=200;key.geometryRevision=3;key.model[3][0]=7;
-        return true;
-    };
-    keys.Begin(5,10,3);
-    const VansVKCascadeShadowCasterKey* current=nullptr;
-    if (!keys.Observe(1,&first,packet,build,&current) || !current || current->proxy!=VansRenderProxyHandle{100,1} ||
-        !keys.Observe(1,&first,packet,build,&current) || !current) return false;
-    keys.AppendCurrentView(output);
-    if (output.size()!=1 || output[0].proxy.index!=100 || calls!=1) return false;
-    keys.Begin(5,10,3);packet.pipelineHash=22;packet.geometry.indexCount=17;
-    if (!keys.Observe(1,&first,packet,build)) return false;
-    keys.AppendCurrentView(output);
-    if (calls!=1 || output.size()!=1 || output[0].pipelineHash!=22 || output[0].geometry.indexCount!=17 || output[0].model[3][0]!=7) return false;
-    keys.Begin(5,11,3);
-    if (!keys.Observe(1,&first,packet,build) || calls!=2) return false;
-    keys.Begin(6,11,3);
-    if (!keys.Observe(1,&first,packet,build) || calls!=3) return false;
-    if (!keys.Observe(1,&replacement,packet,build) || calls!=4) return false;
-    const auto reject=[&](VansVKCascadeShadowCasterKey&) {++calls;return false;};
-    if (keys.Observe(1,&first,packet,reject) || keys.Observe(1,&first,packet,reject) || calls!=6) return false;
-    keys.AppendCurrentView(output);
-    if (!output.empty()) return false;
-    keys.Begin(6,12,3);
-    if (!keys.Observe(2,&first,packet,[](auto& key){key={};key.proxy={1,1};return true;}) ||
-        !keys.Observe(0,&first,packet,[](auto& key){key={};key.proxy={999,1};return true;})) return false;
-    keys.AppendCurrentView(output);
-    if (output.size()!=2 || output[0].proxy.index!=999 || output[1].proxy.index!=1) return false;
-    keys.Begin(6,12,3);keys.AppendCurrentView(output);
-    if (!output.empty()) return false;
-    keys.Begin(6,12,1);
-    if (keys.Observe(2,&first,packet,build)) return false;
-    keys.Begin(6,0,3);const int previous=calls;
-    if (!keys.Observe(1,&first,packet,build) || !keys.Observe(1,&first,packet,build) || calls!=previous+2) return false;
+        auto& input=inputs[i];input.proxy={i+1,1};input.stableOrder=10-i;
+        input.geometryRevision=1;input.instanceData={static_cast<int>(100+i),static_cast<int>(20+i),i,0};
+        auto mesh=geometry;if(i>=4)mesh.firstIndex=3;
+        store.Publish(i,input,native,sets,mesh,100);store.SetStatic(i,i%2==0);
+    }
+    store.EndPublish();
+    if(store.GroupCount()!=2)return false;
+    const auto original=store.Content(0);
+    VansShadowDrawSubmissionList submission;
+    const std::vector<std::uint32_t> selected{0,1,2,3,4,5};
+    store.Build(selected,false,8,submission);
+    if(submission.batches.size()!=2 || submission.staticBatches.size()!=3 || submission.dynamicBatches.size()!=3)return false;
+    // 以旧公共排序语义独立构造参考：完整 state 顺序及组内 stableOrder 均须相同。
+    VansDrawSubmissionList reference;
+    for(const auto index:selected)
+    {
+        const auto& input=inputs[index];VansDrawPacket packet;
+        packet.pipeline=native.pipeline;packet.pipelineLayout=native.pipelineLayout;packet.pipelineHash=native.pipelineHash;
+        packet.SetDescriptorSets(sets);packet.geometry=geometry;if(index>=4)packet.geometry.firstIndex=3;
+        packet.instanceData=input.instanceData;packet.instanceData.passUser0=8;packet.stableOrder=input.stableOrder;
+        reference.packets.push_back(packet);
+    }
+    VansDrawSubmission::SortPackets(VansDrawSortPolicy::State,reference);VansDrawSubmission::BuildBatches(reference);
+    if(reference.instanceData.size()!=submission.instanceData.size())return false;
+    for(std::size_t i=0;i<reference.instanceData.size();++i)
+        if(std::memcmp(&reference.instanceData[i],&submission.instanceData[i],sizeof(VansDrawInstanceDataGPU)))return false;
+    for(std::size_t i=0;i<reference.batches.size();++i)
+        if(submission.batches[i].instanceCount!=reference.batches[i].instanceCount ||
+            !(submission.batches[i].state->geometry==reference.packets[reference.batches[i].packetIndex].geometry))return false;
+    const auto* shared=submission.batches[0].state;
+    store.Build({3,2,1,0},true,9,submission);
+    if(submission.batches.size()!=1 || submission.batches[0].state!=shared || !submission.staticBatches.empty() ||
+        submission.instanceData.size()!=2 || submission.instanceData[0].transformIndex!=103 ||
+        submission.instanceData[1].transformIndex!=101 || submission.instanceData[0].passUser0!=9)return false;
+    // unchanged 页、实例更新、native 重建、generation 复用都在 owner 边界更新内容版本。
+    store.BeginPublish(inputs.size(),false);store.Publish(0,inputs[0],native,sets,geometry,100);store.EndPublish();
+    if(!(store.Content(0)==original))return false;
+    inputs[0].instanceData.materialIndex=99;
+    store.BeginPublish(inputs.size(),false);store.Publish(0,inputs[0],native,sets,geometry,100);store.EndPublish();
+    const auto material=store.Content(0);if(material==original)return false;
+    const std::vector<VkDescriptorSet> otherSlot{reinterpret_cast<VkDescriptorSet>(std::uintptr_t{30})};
+    store.BeginPublish(inputs.size(),false);store.Publish(0,inputs[0],native,otherSlot,geometry,100,1);store.EndPublish();
+    if(!(store.Content(0)==material))return false;
+    store.Build({0},false,2,submission,1);
+    if(submission.batches.size()!=1 || submission.batches[0].state->descriptorSets!=otherSlot)return false;
+    store.Build({0},false,3,submission,0);
+    if(submission.batches[0].state->descriptorSets!=sets)return false;
 
-    // Word boundaries, highest bits, a partial tail word and canonical order.
-    keys.Begin(8,20,193);
-    for (const std::size_t source : {192u,65u,64u,63u,1u,0u})
-        if (!keys.Observe(source,&first,packet,[&](auto& key){key={};key.proxy={static_cast<std::uint32_t>(source+1),1};return true;})) return false;
-    keys.AppendCurrentView(output);
-    const std::array<std::uint64_t,6> expected{1,2,64,65,66,193};
-    if (output.size()!=expected.size()) return false;
-    for (std::size_t i=0;i<expected.size();++i) if (output[i].proxy.index!=expected[i]) return false;
-    if (keys.Observe(64,&replacement,packet,reject)) return false;
-    keys.AppendCurrentView(output);
-    if (output.size()!=5 || std::any_of(output.begin(),output.end(),[](const auto& key){return key.proxy.index==65;})) return false;
-    keys.Begin(8,20,193);keys.AppendCurrentView(output);
-    if (!output.empty()) return false;
-    // Every bit position is exercised, including bit 63's unsigned shift.
-    for (std::size_t source=64;source<128;++source)
-        if (!keys.Observe(source,&replacement,packet,[&](auto& key){key={};key.proxy={static_cast<std::uint32_t>(source+1),1};return true;})) return false;
-    keys.AppendCurrentView(output);
-    if (output.size()!=64) return false;
-    for (std::size_t i=0;i<64;++i) if (output[i].proxy.index!=i+65) return false;
-    keys.Begin(8,21,1);
-    if (keys.Observe(192,&first,packet,build)) return false;
-    keys.AppendCurrentView(output);
-    return output.empty();
+    native.pipeline=reinterpret_cast<VkPipeline>(std::uintptr_t{6});
+    store.BeginPublish(inputs.size(),false);store.Publish(0,inputs[0],native,sets,geometry,100);store.EndPublish();
+    const auto pipeline=store.Content(0);if(pipeline==material || store.GroupCount()!=4)return false;
+    ++inputs[0].proxy.generation;
+    store.BeginPublish(inputs.size(),false);store.Publish(0,inputs[0],native,sets,geometry,100);store.SetStatic(0,false);store.EndPublish();
+    if(store.Content(0)==pipeline || store.IsStatic(0))return false;
+    store.BeginPublish(inputs.size(),false);store.Remove(0);store.EndPublish();
+    if(store.GroupCount()!=2)return false;
+    store.BeginPublish(inputs.size(),true);store.Publish(0,inputs[0],native,sets,geometry,100);store.EndPublish();
+    if(store.Content(0)==pipeline || store.GroupCount()!=1)return false;
+    std::cout<<"SHADOW_STATE_PUBLICATION_PASS shared_groups=1 stable_order=1 dynamic_only=1 content_revisions=1 retirement=1\n";
+    return true;
 }
 
 }
 
 bool TestFrameSubmitRetirementContract()
 {
-    if (!TestResourceValidationCallLocalCachesAndOwnedDiagnostics() || !TestCascadeShadowFrozenSourceKeys())
+    if (!TestPublishedTransformSlotFrameBoundary() || !TestPublishedShadowFrameBoundary() ||
+        !TestResourceValidationCallLocalCachesAndOwnedDiagnostics() || !TestShadowStatePublication())
     {
-        std::cerr << "Resource validation or frozen CSM key contract failed" << std::endl;
+        std::cerr << "Published frame, resource validation or shared shadow state contract failed" << std::endl;
         return false;
     }
 	using namespace VansGraphics;
@@ -193,7 +664,7 @@ bool TestFrameSubmitRetirementContract()
             !stability.Observe(other,original)) return false;
         // 运动当帧必须让静态集合的完整键改变，避免保留旧位置的遮挡。
         VansVKCascadeShadowReuse cache;VansVKCascadeShadowKey key;
-        key.casters.resize(2);key.casters[0].proxy={1,1};key.casters[1].proxy={2,1};
+        key.casters={{1,1},{2,1}};
         if (!cache.Stage(0,key,1)) return false;cache.Commit(1);
         key.casters.erase(key.casters.begin());
         if (!cache.Stage(0,key,2)) return false;cache.Commit(2);
@@ -218,52 +689,35 @@ bool TestFrameSubmitRetirementContract()
         if (stability.ObserveSettled(first,moved)!=movedPose) return false;
     }
     {
-        VansVKCascadeShadowInput partition;
-        VansDrawSubmissionList submission;submission.packets.resize(6);
-        const bool selected[]={true,true,false,true,false,false};
-        for (std::size_t i=0;i<6;++i) submission.packets[i].isStaticShadowCaster=selected[i];
-        submission.batches={{0,100,6}};
-        if (!partition.Partition(submission) || partition.staticBatches.size()!=2 || partition.dynamicBatches.size()!=2) return false;
-        std::array<int,6> seen{};
-        for (const auto* batches:{&partition.staticBatches,&partition.dynamicBatches})
-            for (const auto& batch:*batches)
-                for (std::uint32_t i=0;i<batch.instanceCount;++i)
-                {
-                    const auto source=batch.packetIndex+i;
-                    if (source>=seen.size() || batch.firstInstance+i!=100+source) return false;
-                    ++seen[source];
-                }
-        submission.batches={{4,0,3}};
-        if (!std::all_of(seen.begin(),seen.end(),[](int n){return n==1;}) || partition.Partition(submission)) return false;
         VansVKCascadeShadowReuse cache;VansVKCascadeShadowKey key;
-        key.casters.push_back({});key.casters[0].proxy={7,1};key.casters[0].geometryRevision=1;
+        key.casters={{7,1}};
         if (!cache.Stage(0,key,10)) return false;
         cache.Commit(9);
         if (!cache.Stage(0,key,10)) return false;
         cache.Commit(10);
         if (cache.Stage(0,key,11)) return false;
-        auto changed=key;changed.casters[0].model[3][0]=1.0f;
+        auto changed=key;++changed.casters[0].revision;
         if (!cache.Stage(0,changed,11)) return false;
         cache.Invalidate();cache.Commit(11);
         if (!cache.Stage(0,key,12)) return false;
-        cache.Commit(12);changed=key;++changed.casters[0].geometryRevision;
+        cache.Commit(12);changed=key;++changed.casters[0].revision;
         if (!cache.Stage(0,changed,13)) return false;
         cache.Commit(13);++changed.imageGeneration;
         if (!cache.Stage(0,changed,14)) return false;
         cache.Commit(14);changed.viewProjection[2][2]=0.5f;
         if (!cache.Stage(0,changed,15)) return false;
-        cache.Commit(15);++changed.casters[0].shaderHash;
+        cache.Commit(15);++changed.casters[0].revision;
         if (!cache.Stage(0,changed,16)) return false;
         cache.Commit(16);if (!cache.Stage(1,key,17)) return false;
         cache.Commit(17);cache.InvalidateView(0);
         if (cache.Stage(1,key,18) || !cache.Stage(0,changed,18)) return false;
         VansVKCascadeShadowReuse completeKey;
         if (!completeKey.Stage(0,key,1)) return false;completeKey.Commit(1);
-        auto generation=key;++generation.casters[0].proxy.generation;
+        auto generation=key;++generation.casters[0].revision;
         if (!completeKey.Stage(0,generation,2)) return false;completeKey.Commit(2);
-        auto pipeline=generation;++pipeline.casters[0].pipelineHash;
+        auto pipeline=generation;++pipeline.casters[0].revision;
         if (!completeKey.Stage(0,pipeline,3)) return false;completeKey.Commit(3);
-        auto geometry=pipeline;++geometry.casters[0].geometry.vertexOffset;
+        auto geometry=pipeline;++geometry.casters[0].stableOrder;
         if (!completeKey.Stage(0,geometry,4)) return false;
         completeKey.InvalidateView(0);completeKey.Commit(4);
         if (!completeKey.Stage(0,geometry,5)) return false;
@@ -815,7 +1269,80 @@ bool TestFrameSubmitRetirementContract()
         calls.invalidFenceReuse == 0 && calls.invalidFenceReset == 0 &&
         failingPrefix.GetSubmittedTimelinePoint(first.name) && !failingPrefix.GetSubmittedTimelinePoint(second.name) &&
         pipelineTimelines.NextSignal(fakeQueue).value == graphicsCounter;
-    failingPrefix.Shutdown(); pipelineTimelines.Shutdown();
+    failingPrefix.Shutdown();
+    // 已验证前缀必须继续约束新后缀；拒绝不能重放旧提交或丢掉旧 fence。
+    const auto rejectsSuffix = [&](const std::function<void(VansFrameSubmitNode&)>& change,
+        const char* expectedError) {
+        calls = {};
+        VansFrameSubmitOrchestrator graph;
+        graph.Bind(fakeDevice, fakeQueue, otherQueue);graph.SetQueueTimelines(&pipelineTimelines);
+        graph.AddNode(first);
+        if(!graph.ExecuteRecordedPrefix())return false;
+        auto consumer=second;change(consumer);graph.AddNode(std::move(consumer));
+        const bool rejected=!graph.ExecuteRecordedPrefix() && calls.submit==1 && calls.wait==0 &&
+            graph.HasPendingWork() && graph.GetLastError().find(expectedError)!=std::string::npos;
+        // 失败的验证缓存也不能让第二次检查跳过同一错误。
+        const bool repeatRejected=!graph.ExecuteRecordedPrefix() && calls.submit==1 &&
+            graph.GetLastError().find(expectedError)!=std::string::npos;
+        graph.Shutdown();
+        return rejected && repeatRejected && calls.wait==1 && calls.invalidFenceReset==0;
+    };
+    const bool suffixContracts=
+        rejectsSuffix([](auto& n){n.waits[0].stages=VK_PIPELINE_STAGE_TRANSFER_BIT;},"stage does not cover") &&
+        rejectsSuffix([](auto& n){n.resources[0].physical=VansPhysicalResourceIdentity::ForBuffer(
+            reinterpret_cast<VkBuffer>(uintptr_t(1310)));},"inconsistent physical resource identity") &&
+        rejectsSuffix([&](auto& n){n.name=first.name;},"duplicate frame submit node name") &&
+        rejectsSuffix([](auto& n){n.signals={VansSyncPoint::GITraceReady};},"multiple producers");
+    // 多次追加和 vector 扩容后仍定位原资源声明，最终 fence 必须覆盖全部前段。
+    calls = {};
+    VansFrameSubmitOrchestrator growing;
+    growing.Bind(fakeDevice,fakeQueue,otherQueue);growing.SetQueueTimelines(&pipelineTimelines);
+    growing.AddNode(first);
+    bool growingValid=growing.ExecuteRecordedPrefix();
+    for(size_t i=0;i<40 && growingValid;++i)
+    {
+        auto reader=second;reader.name="Reader"+std::to_string(i);
+        reader.commandBuffers={reinterpret_cast<VkCommandBuffer>(uintptr_t(1400+i))};
+        reader.fence=reinterpret_cast<VkFence>(uintptr_t(1500+i));
+        reader.signals=i==39?std::vector<VansSyncPoint>{VansSyncPoint::DepthReady}:std::vector<VansSyncPoint>{};
+        growing.AddNode(std::move(reader));growingValid=growing.ExecuteRecordedPrefix();
+    }
+    growing.AddNode(tail);
+    growingValid=growingValid && growing.Execute() && calls.submit==42 && calls.wait==0 &&
+        growing.BuildDebugSummary().find("lastNode=PipelineTail")!=std::string::npos;
+    growing.Shutdown();growingValid=growingValid && calls.wait==1 && calls.waitedFences.size()==42;
+    // Validate 是只读审阅入口；后续合法 API 修改未提交资源后必须重新校验。
+    calls = {};
+    VansFrameSubmitOrchestrator reviewed;
+    reviewed.Bind(fakeDevice,fakeQueue,otherQueue);reviewed.SetQueueTimelines(&pipelineTimelines);
+    reviewed.AddNode(first);reviewed.AddNode(second);
+    const bool reviewedValid=reviewed.Validate();
+    auto inconsistent=second.resources;
+    inconsistent[0].physical=VansPhysicalResourceIdentity::ForBuffer(reinterpret_cast<VkBuffer>(uintptr_t(1600)));
+    reviewed.AddQueueReadResources(VansQueueRole::Graphics,inconsistent);
+    const bool reviewedMutationRejected=reviewedValid && !reviewed.Execute() && calls.submit==0 &&
+        reviewed.GetLastError().find("inconsistent physical resource identity")!=std::string::npos;
+    reviewed.Reset();reviewed.AddNode(first);reviewed.AddNode(second);
+    const bool resetDropsOldValidation=reviewed.Validate();
+    reviewed.Bind(fakeDevice,VK_NULL_HANDLE,otherQueue);
+    const bool bindingInvalidates=resetDropsOldValidation && !reviewed.Validate() && calls.submit==0;
+    reviewed.Shutdown();
+    calls = {};
+    VansFrameSubmitOrchestrator uncoveredSuffix;
+    uncoveredSuffix.Bind(fakeDevice,fakeQueue,otherQueue);uncoveredSuffix.SetQueueTimelines(&pipelineTimelines);
+    uncoveredSuffix.AddNode(first);
+    const bool uncoveredPrefix=uncoveredSuffix.ExecuteRecordedPrefix();
+    auto disconnected=second;disconnected.waits.clear();disconnected.resources.clear();
+    uncoveredSuffix.AddNode(std::move(disconnected));
+    const bool uncoveredTailRejected=uncoveredPrefix && !uncoveredSuffix.Execute() && calls.submit==1 &&
+        uncoveredSuffix.GetLastError().find("not covered by the final completion fence")!=std::string::npos;
+    uncoveredSuffix.Shutdown();pipelineTimelines.Shutdown();
+    const bool incrementalValidation=suffixContracts && growingValid && reviewedMutationRejected &&
+        resetDropsOldValidation && bindingInvalidates && uncoveredTailRejected;
+    if(!incrementalValidation)std::cerr<<"INCREMENTAL_SUBMIT_VALIDATION_FAIL suffix="<<suffixContracts
+        <<" growth="<<growingValid<<" mutation="<<reviewedMutationRejected<<" reset="<<resetDropsOldValidation
+        <<" binding="<<bindingInvalidates<<" finalCoverage="<<uncoveredTailRejected<<'\n';
+    else std::cout<<"INCREMENTAL_SUBMIT_VALIDATION_PASS suffixHazards=4 growingNodes=42 mutableReview=checked finalCoverage=checked\n";
     const bool pipelineContract = firstPrefix && noPrefixReplay && secondPrefix && prefixOutcome && finalizedPipeline && tailOutcome &&
         pipelineSealed && allPipelineFences && pipelineRetired && missingDependencyRejected && pipelineFailureRetired;
     // 超过 256 次反馈仍完整继续；批次 fence 退役前不得复用，后缀前不得 signal 消费者。
@@ -827,7 +1354,7 @@ bool TestFrameSubmitRetirementContract()
 		sameQueueReadAfterWrite && sameQueueReadAfterRead && sameQueueWriteAfterRead &&
 		reverseGraphsRetired && resourceGraphsCleanedUp &&
 		partialDeviceLossDetected && lostGraphRejectsReuse && fenceDeviceLossDetected &&
-        feedbackWait && feedbackCannotReuse && feedbackRetired && pipelineContract && physicalWaitAudit;
+        feedbackWait && feedbackCannotReuse && feedbackRetired && pipelineContract && physicalWaitAudit && incrementalValidation;
 }
 
 bool TestAsyncComputeSubmitGraphContract()
@@ -836,19 +1363,20 @@ bool TestAsyncComputeSubmitGraphContract()
     {
         const auto workingLayout = VkDescriptorBufferInfo{reinterpret_cast<VkBuffer>(uintptr_t(901)), 0, 256};
         const auto samplingLayout = VkDescriptorBufferInfo{reinterpret_cast<VkBuffer>(uintptr_t(902)), 0, 256};
+        const auto topology = VkDescriptorBufferInfo{reinterpret_cast<VkBuffer>(uintptr_t(908)), 0, 4096};
         const auto workingState = VkDescriptorBufferInfo{reinterpret_cast<VkBuffer>(uintptr_t(903)), 0, 480};
         const auto samplingState = VkDescriptorBufferInfo{reinterpret_cast<VkBuffer>(uintptr_t(904)), 0, 480};
         const auto previousState = VkDescriptorBufferInfo{reinterpret_cast<VkBuffer>(uintptr_t(905)), 0, 480};
         const auto build = [&](VansGIFrameAccess mode, VkPipelineStageFlags stages)
         {
             VansFrameSubmitNode node;
-            VansGIFrameSubmission::AppendProbeLayoutAccess(node, mode, stages, workingLayout, samplingLayout);
+            VansGIFrameSubmission::AppendProbeLayoutAccess(node, mode, stages, workingLayout, samplingLayout,topology);
             VansGIFrameSubmission::AppendProbeStateAccess(node, mode, stages, "0", workingState, samplingState, previousState);
             return node;
         };
         const auto raster = build(VansGIFrameAccess::Sample, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-        if (raster.resources.size() != 2 || std::any_of(raster.resources.begin(), raster.resources.end(),
-            [&](const auto& r) { return r.write || (r.physical.buffer != samplingLayout.buffer && r.physical.buffer != samplingState.buffer); })) return false;
+        if (raster.resources.size() != 3 || std::any_of(raster.resources.begin(), raster.resources.end(),
+            [&](const auto& r) { return r.write || (r.physical.buffer != samplingLayout.buffer && r.physical.buffer != samplingState.buffer && r.physical.buffer != topology.buffer); })) return false;
         VansCrossFrameResourceLedger ledger;
         for (const auto& r : raster.resources)
             ledger.PublishAccess(r.physical, r.write, reinterpret_cast<VkQueue>(uintptr_t(906)),
@@ -856,13 +1384,13 @@ bool TestAsyncComputeSubmitGraphContract()
         const auto trace = build(VansGIFrameAccess::Trace, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
         std::vector<VansCrossFrameResourceWait> traceWaits, updateWaits;
         for (const auto& r : trace.resources) ledger.CollectWaits(r.physical, r.write, r.stages, traceWaits);
-        if (!traceWaits.empty() || trace.resources.size() != 3) return false;
+        if (!traceWaits.empty() || trace.resources.size() != 4) return false;
         const auto update = build(VansGIFrameAccess::ProbeUpdate, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
         for (const auto& r : update.resources) ledger.CollectWaits(r.physical, r.write, r.stages, updateWaits);
         if (updateWaits.size() != 2 || std::any_of(updateWaits.begin(), updateWaits.end(),
             [](const auto& wait) {return wait.value != 17;})) return false;
         const auto receiver = build(VansGIFrameAccess::Receiver, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
-        if (receiver.resources.size() != 3 || std::any_of(receiver.resources.begin(), receiver.resources.end(),
+        if (receiver.resources.size() != 4 || std::any_of(receiver.resources.begin(), receiver.resources.end(),
             [&](const auto& r) {return r.physical.buffer == workingLayout.buffer || r.physical.buffer == workingState.buffer;})) return false;
     }
 

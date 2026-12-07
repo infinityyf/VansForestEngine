@@ -43,31 +43,39 @@ namespace VansGraphics::WorldLightIndex
 
     static_assert(sizeof(Index)==32+3*Cells*Stride*sizeof(std::uint32_t));
 
-    inline Index Build(const Support* supports, std::size_t count)
+    namespace Detail
     {
-        Index index;
+    // 仅供下面两个 owner 入口填入刚默认构造的 Index；失败时它仍为全零。
+    // 先验证全部支持范围，再写 header，避免非法后轴留下部分发布数据。
+    inline void BuildInto(Index& index,const Support* supports,std::size_t count)
+    {
         const float infinity=std::numeric_limits<float>::infinity();
         std::array<float,3> lower{infinity,infinity,infinity}, upper{-infinity,-infinity,-infinity};
         for(std::size_t i=0;i<count;++i)
         {
             const Support& support=supports[i];
             if(support.slot>=Limit || !std::isfinite(support.radius) || support.radius<0.0f)
-                return {};
+                return;
             for(std::uint32_t axis=0;axis<3;++axis)
             {
                 const float center=support.center[axis];
-                if(!std::isfinite(center)) return {};
+                if(!std::isfinite(center)) return;
                 lower[axis]=std::min(lower[axis],std::nextafter(center-support.radius,-infinity));
                 upper[axis]=std::max(upper[axis],std::nextafter(center+support.radius,infinity));
             }
         }
-        if(count==0) return index;
+        if(count==0) return;
+        std::array<float,3> factors;
         for(std::uint32_t axis=0;axis<3;++axis)
         {
             const float extent=upper[axis]-lower[axis];
-            if(!std::isfinite(extent)) return {};
+            if(!std::isfinite(extent)) return;
+            factors[axis]=float(Cells)/std::max(extent,1.0f);
+        }
+        for(std::uint32_t axis=0;axis<3;++axis)
+        {
             index.originAndEnabled[axis]=lower[axis];
-            index.scale[axis]=float(Cells)/std::max(extent,1.0f);
+            index.scale[axis]=factors[axis];
         }
         for(std::size_t i=0;i<count;++i)
         {
@@ -88,6 +96,13 @@ namespace VansGraphics::WorldLightIndex
             }
         }
         index.originAndEnabled[3]=1.0f;
+    }
+    }
+
+    inline Index Build(const Support* supports, std::size_t count)
+    {
+        Index index;
+        Detail::BuildInto(index,supports,count);
         return index;
     }
 
@@ -125,7 +140,9 @@ namespace VansGraphics::WorldLightIndex
                     packed[used++]={{value[0],value[1],value[2]},value[3],slot};
                 }
             }
-            m_Current=std::make_shared<const Index>(Build(packed.data(),used));
+            auto next=std::make_shared<Index>();
+            Detail::BuildInto(*next,packed.data(),used);
+            m_Current=std::move(next);
             m_Dirty=false;
             return m_Current;
         }

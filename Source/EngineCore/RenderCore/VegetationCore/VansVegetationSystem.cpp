@@ -117,13 +117,13 @@ void VansVegetationSystem::Init(VkDevice device, std::vector<GrassInstance> gras
         if(m_GrassLodCount>3 || uint64_t(m_InstanceCount)*m_GrassLodCount*2>std::numeric_limits<uint32_t>::max())
             throw std::invalid_argument("Grass LOD visible-list capacity exceeded.");
 		CreateCullBuffers(device);
-		LoadComputeShaders(device);
+		BindGrassPrograms();
 		CreateDescriptorSets();
 		BuildRenderConfigs();
 	}
 	if (!m_TreeInstancesCPU.empty())
 	{
-		LoadTreeShaders(device);
+		BindTreePrograms();
 		CreateTreeDescriptorSets();
 		BuildTreeResources();
 	}
@@ -595,32 +595,38 @@ void VansVegetationSystem::CreateCullBuffers(VkDevice device)
 }
 
 // ============================================================================
-// LoadComputeShaders
+// Resolve the grass programs when a batch is initialized
 // ============================================================================
-void VansVegetationSystem::LoadComputeShaders(VkDevice device)
+void VansVegetationSystem::BindGrassPrograms()
 {
-	(void)device;
-	m_BoneSimShader = VansShaderManager::Get().FindComputeShader("GrassBoneSim");
-	m_CullShader = VansShaderManager::Get().FindComputeShader("GrassCull");
-	m_GrassShadowShader = VansShaderManager::Get().FindGraphicsShader("GrassShadow");
+	const auto& programs = VansShaderManager::Get();
+	m_BoneSimShader = programs.FindComputeShader("GrassBoneSim");
+	m_CullShader = programs.FindComputeShader("GrassCull");
+	m_GrassShadowShader = programs.FindGraphicsShader("GrassShadow");
+	m_GrassGBufferShader = programs.FindGraphicsShader("GrassGBuffer");
+	m_GrassDepthShader = programs.FindGraphicsShader("GrassDepth");
+	m_GrassVisibleShader = programs.FindGraphicsShader("GrassVisible");
+	if (m_GrassGBufferShader && (!m_GrassDepthShader || !m_GrassVisibleShader))
+		throw std::invalid_argument("Grass depth and visible programs are unavailable.");
 	if (m_CastShadows && !m_GrassShadowShader)
 		throw std::invalid_argument("Grass shadow shaders are unavailable.");
 	if (!m_BoneSimShader || !m_CullShader)
 		throw std::invalid_argument("Grass simulation or culling shader is unavailable.");
 }
 
-void VansVegetationSystem::LoadTreeShaders(VkDevice device)
+void VansVegetationSystem::BindTreePrograms()
 {
-	m_TreeGBufferShader = VansShaderManager::Get().FindGraphicsShader("TreeGBuffer");
-    m_TreeBillboardShader=VansShaderManager::Get().FindGraphicsShader("TreeBillboard");
-	m_TreeShadowShader = VansShaderManager::Get().FindGraphicsShader("TreeShadow");
+	const auto& programs = VansShaderManager::Get();
+	m_TreeGBufferShader = programs.FindGraphicsShader("TreeGBuffer");
+    m_TreeBillboardShader=programs.FindGraphicsShader("TreeBillboard");
+	m_TreeShadowShader = programs.FindGraphicsShader("TreeShadow");
     if (m_CastShadows)
     {
-        m_TreeBillboardShadowShader = VansShaderManager::Get().FindGraphicsShader("TreeBillboardShadow");
+        m_TreeBillboardShadowShader = programs.FindGraphicsShader("TreeBillboardShadow");
         if (!m_TreeBillboardShadowShader)
             throw std::runtime_error("Tree billboard shadow shader unavailable.");
     }
-	m_TreeCullShader = VansShaderManager::Get().FindComputeShader("TreeCull");
+	m_TreeCullShader = programs.FindComputeShader("TreeCull");
 	if (!m_TreeGBufferShader)
 		VANS_LOG_WARN("[VegetationSystem] TreeGBuffer shader not found.");
 	if (!m_TreeShadowShader)
@@ -920,12 +926,11 @@ bool VansVegetationSystem::PrepareGrassCull(VansVKCommandBuffer& computeCmd)
 	return true;
 }
 
-void VansVegetationSystem::DispatchGrassCull(VansVKCommandBuffer& computeCmd, float cullDistance,
-	uint32_t frameSlot)
+void VansVegetationSystem::DispatchGrassCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot)
 {
 	// ── Fill push constants ─────────────────────────────────────────
 	GrassCullPushConstants cullPC = {};
-	cullPC.cullDistance      = m_CullEnabled ? cullDistance : -1.0f;
+	cullPC.cullDistance      = m_CullEnabled ? m_CullDistance : -1.0f;
 	cullPC.grassHeight       = m_BladeHeight;
 	cullPC.instanceCount     = m_InstanceCount;
 	cullPC.scatterRadiusMax  = m_SubBladeScatterRadiusMax;
@@ -1026,11 +1031,10 @@ void VansVegetationSystem::CopyTreeCullCounts(VansVKCommandBuffer& computeCmd, u
 // ============================================================================
 // Update  - dispatches bone sim compute pass (skinning now in vertex shader)
 // ============================================================================
-void VansVegetationSystem::Update(VansVKCommandBuffer& computeCmd, float deltaTime, float time, const Vans::VansWindSample& wind,
+void VansVegetationSystem::UpdateGrassSimulation(VansVKCommandBuffer& computeCmd, float deltaTime, float time, const Vans::VansWindSample& wind,
                                  bool useCullVisibilityMask,
                                  bool sameQueueGraphicsConsumer, uint32_t frameSlot)
 {
-    UpdateTreeWind(computeCmd,deltaTime,sameQueueGraphicsConsumer,frameSlot);
 	// 树木独立批次没有草骨骼资源，不参与草的模拟。
 	if (m_InstanceCount == 0)
 		return;
@@ -1091,6 +1095,20 @@ void VansVegetationSystem::Draw(VansVKCommandBuffer& graphicsCmd,
                                  const std::vector<VkDescriptorSet>& baseDescSets,
 								  int pushConstantTransformIndex)
 {
+	DrawGrassPass(graphicsCmd, globalState, baseDescSetLayouts, baseDescSets, pushConstantTransformIndex, false);
+}
+
+void VansVegetationSystem::DrawGrassDepth(VansVKCommandBuffer& graphicsCmd, GlobalStateData& globalState,
+	const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
+	const std::vector<VkDescriptorSet>& baseDescSets, int pushConstantTransformIndex)
+{
+	DrawGrassPass(graphicsCmd, globalState, baseDescSetLayouts, baseDescSets, pushConstantTransformIndex, true);
+}
+
+void VansVegetationSystem::DrawGrassPass(VansVKCommandBuffer& graphicsCmd, GlobalStateData& globalState,
+	const std::vector<VkDescriptorSetLayout>& baseDescSetLayouts,
+	const std::vector<VkDescriptorSet>& baseDescSets, int pushConstantTransformIndex, bool depthOnly)
+{
 	if (m_RenderConfigsGPU.empty()) return;
 
 	for (auto& cfg : m_RenderConfigsGPU)
@@ -1098,6 +1116,10 @@ void VansVegetationSystem::Draw(VansVKCommandBuffer& graphicsCmd,
 		if (cfg.assignedInstanceCount == 0) continue;
 		auto* passShader = cfg.material->GetPassShader(VansPass::GBUFFER);
 		if (!passShader) continue;
+		// 自定义草程序保留自己的覆盖规则；仅内建标准程序共享确定的 alpha/depth。
+		const bool prepassed = passShader == m_GrassGBufferShader;
+		if (depthOnly && !prepassed) continue;
+		if (prepassed) passShader = depthOnly ? m_GrassDepthShader : m_GrassVisibleShader;
 		auto& shader = *passShader;
 
 		// ── Pipeline creation ───────────────────────────────────────
@@ -1449,6 +1471,9 @@ void VansVegetationSystem::Cleanup(VkDevice device)
 	m_BoneSimShader = nullptr;
 	m_CullShader = nullptr;
 	m_GrassShadowShader = nullptr;
+	m_GrassGBufferShader = nullptr;
+	m_GrassDepthShader = nullptr;
+	m_GrassVisibleShader = nullptr;
 	m_TreeGBufferShader = nullptr;
     m_TreeBillboardShader=nullptr;
 	m_TreeShadowShader = nullptr;
@@ -1681,12 +1706,10 @@ void VansVegetationSystem::SetHiZDepth(VkImageView imageView, VkSampler sampler,
 		<< " (mips=" << mipCount << ", bias=" << sampleBias << ")");
 }
 
-void VansVegetationSystem::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,
+void VansVegetationSystem::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,VansGraphicsShader& shader,
     std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets,uint32_t frameSlot)
 {
     if (!m_CastShadows || !HasTrees()) return;
-    auto* shader=VansShaderManager::Get().FindGraphicsShader("TreeWorldShadow");
-    if (!shader) throw std::runtime_error("Tree world shadow shader unavailable");
     layouts.push_back(m_TreeDrawLayout);sets.push_back(VK_NULL_HANDLE);
     for (const auto& part:m_TreeDrawConfigsGPU)
     {
@@ -1696,10 +1719,10 @@ void VansVegetationSystem::DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateD
         state.vertexInputBindingDescriptions=&part.mesh->m_VertexInputBindingDescriptions;
         state.vertexInputAttributeDescriptions=&part.mesh->m_VertexInputAttributeDescriptions;
         sets.back()=part.drawDescSets.at(frameSlot);
-        cmd.EnsureGraphicsShader(*shader,state,layouts);cmd.BindGraphicsPipeline(*shader->GetGraphicsPipeline());
-        cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,*shader,0,sets,{});
+        cmd.EnsureGraphicsShader(shader,state,layouts);cmd.BindGraphicsPipeline(*shader.GetGraphicsPipeline());
+        cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,shader,0,sets,{});
         const TreeBillboardShadowPushConstants pc{part.billboardAnchorRadius,part.billboardLayout,{material,0,0,0}};
-        cmd.UpdatePushConstants(*shader->GetGraphicsPipeline(),VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),&pc);
+        cmd.UpdatePushConstants(*shader.GetGraphicsPipeline(),VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(pc),&pc);
         cmd.BindMesh(*part.mesh,0,state);
         cmd.DrawIndexed(part.mesh->GetIndexCount(),part.instanceCapacity,0,0,0);
     }

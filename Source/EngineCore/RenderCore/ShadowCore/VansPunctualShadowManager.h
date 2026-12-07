@@ -26,6 +26,8 @@ namespace VansGraphics
 		// 会从下一帧开始发布，提交失败时 dirty/pending 状态保持并重试。
 		void NotifyRenderJobsSubmitted();
 
+		// Actual content changes invalidate the submitted cache even after its caster moved away.
+		bool InvalidateLightContents(uint32_t stableLightId);
 		void InvalidateAllCasters(uint32_t dirtyReason = VansShadowDirty_CasterTransform);
 		void InvalidateCastersInBounds(
 			const VansShadowAABB& oldBounds,
@@ -89,6 +91,7 @@ namespace VansGraphics
 			uint32_t pageCost = 0;
 		};
 
+        static void MarkCasterDirty(Runtime& runtime, std::uint32_t reason);
 		static uint8_t RequiredFaceMask(VansPunctualShadowLightType type);
 		static uint32_t ViewCount(VansPunctualShadowLightType type);
 		static uint32_t PageCost(uint32_t resolution, uint32_t viewCount, uint32_t basePageSize);

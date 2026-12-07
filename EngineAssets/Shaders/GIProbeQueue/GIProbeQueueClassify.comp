@@ -68,9 +68,9 @@ void main()
             bool support=control.requests.y!=0u && frame-control.requests.y<=2u;
             if(fixedWorld)
             {
-                uint directory=giLayout.words[4].x;
-                uint primaryStamps=directory+giLayout.words[directory+3u].x;
-                receiver=requested && inSupport && giLayout.words[primaryStamps+probe/4u][probe%4u]==frame;
+                uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x;
+                uint primaryStamps=directory+giLayout[GI_PROBE_LAYOUT_STATE].words[directory+3u].x;
+                receiver=requested && inSupport && giLayout[GI_PROBE_LAYOUT_STATE].words[primaryStamps+probe/4u][probe%4u]==frame;
                 support=requested && !receiver;
                 if(receiver && !GI_ProbeWithinStrictFrustum(region,probe,state.relocationAndConfidence.xyz))
                     atomicAdd(queueStats.regions[region].support.w,1u);

@@ -124,20 +124,21 @@ bool VansScene::UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSna
                 if (isDecal) node=std::make_unique<VansDecalRenderNode>(native);
                 else node=std::make_unique<VansCommonRenderNode>(native,OPAQUE_NODE);
                 node->SetName("PCG Spline Surface " + id);
-                node->m_RayTracingEnabled = false;
-				node->m_GroundWeatherEffects = VANS_GROUND_WEATHER_ALL;
-                node->m_Material = static_cast<VansMaterial*>(GetMaterialAsset(
-                    road->mode==Vans::VansPcgSplineSurfaceMode::RoadDecal ? road->roadDecalMaterial.ToString() : road->material.ToString()));
-                node->m_Mesh = node->m_SourceMesh = prepared.at(id).get();
+                node->SetRayTracingEnabled(false);
+				node->SetGroundWeatherEffects(VANS_GROUND_WEATHER_ALL);
+                node->SetMaterial(static_cast<VansMaterial*>(GetMaterialAsset(
+                    road->mode==Vans::VansPcgSplineSurfaceMode::RoadDecal ? road->roadDecalMaterial.ToString() : road->material.ToString())));
+                node->m_SourceMesh = prepared.at(id).get();
+                node->SetMesh(node->m_SourceMesh);
                 if (isDecal)
                 {
                     node->m_UsesRoadDecalPass = road->mode==Vans::VansPcgSplineSurfaceMode::RoadDecal;
                     node->m_UsesSplineDecalPass = road->mode==Vans::VansPcgSplineSurfaceMode::MaterialDecal;
                     node->m_DecalSortPriority = road->decalSortPriority;
-                    node->m_DecalReceiverId = node->m_UsesRoadDecalPass?PcgRoadTerrainReceiverGroup:0;
-                    node->m_DecalMinimumNormalDot=node->m_UsesRoadDecalPass?-1.0f:0.25f;
+                    node->SetDecalReceiverId(node->m_UsesRoadDecalPass?PcgRoadTerrainReceiverGroup:0);
+                    node->SetDecalMinimumNormalDot(node->m_UsesRoadDecalPass?-1.0f:0.25f);
                 }
-                else static_cast<VansCommonRenderNode*>(node.get())->m_SupportShadow=true;
+                else static_cast<VansCommonRenderNode*>(node.get())->SetSupportShadow(true);
                 node->SetTransformData();
                 if (IsSceneReady())
                 {
@@ -148,7 +149,7 @@ bool VansScene::UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSna
                         error = "Road transform capacity exhausted.";
                         return false;
                     }
-                    node->m_TransfromIndex = static_cast<int>(slot);
+                    node->SetTransformSlot(static_cast<int>(slot));
                     added.emplace(id,std::move(node));
                     added.at(id)->CreateDescriptorSets(m_Camera,m_LightManager,m_MaterialManager);
                 }
@@ -186,18 +187,19 @@ bool VansScene::UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSna
             RegistRenderNode(runtime.node, isDecal ? DECAL_NODE : OPAQUE_NODE);
         }
         else ReleaseMainRenderProxyBinding(runtime.node,m_PendingRenderMutations);
-        runtime.node->m_Mesh=runtime.node->m_SourceMesh=mesh.get();
-        runtime.node->m_Material = static_cast<VansMaterial*>(GetMaterialAsset(
+        runtime.node->m_SourceMesh=mesh.get();
+        runtime.node->SetMesh(runtime.node->m_SourceMesh);
+        runtime.node->SetMaterial(static_cast<VansMaterial*>(GetMaterialAsset(
             surface.mode==Vans::VansPcgSplineSurfaceMode::RoadDecal ? surface.roadDecalMaterial.ToString() :
-                surface.material.ToString()));
-		runtime.node->m_GroundWeatherEffects = VANS_GROUND_WEATHER_ALL;
+                surface.material.ToString())));
+		runtime.node->SetGroundWeatherEffects(VANS_GROUND_WEATHER_ALL);
         if (isDecal)
         {
             runtime.node->m_UsesRoadDecalPass = surface.mode==Vans::VansPcgSplineSurfaceMode::RoadDecal;
             runtime.node->m_UsesSplineDecalPass = surface.mode==Vans::VansPcgSplineSurfaceMode::MaterialDecal;
             runtime.node->m_DecalSortPriority = surface.decalSortPriority;
-            runtime.node->m_DecalReceiverId = runtime.node->m_UsesRoadDecalPass?PcgRoadTerrainReceiverGroup:0;
-            runtime.node->m_DecalMinimumNormalDot = runtime.node->m_UsesRoadDecalPass?-1.0f:0.25f;
+            runtime.node->SetDecalReceiverId(runtime.node->m_UsesRoadDecalPass?PcgRoadTerrainReceiverGroup:0);
+            runtime.node->SetDecalMinimumNormalDot(runtime.node->m_UsesRoadDecalPass?-1.0f:0.25f);
         }
         runtime.node->MarkDescriptorSetsDirty();
         runtime.mesh = std::move(mesh);

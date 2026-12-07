@@ -20,6 +20,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 namespace Vans
@@ -1246,6 +1247,59 @@ bool VansCombatActionService::SampleWindow(MeleeWindow& window)
 	auto* storage = FindStorage<VansRuntimePhysicsComponent>(
 		m_World, VansRuntimeComponentType_Physics);
 	std::vector<VansTargetHitResult> candidates;
+    // 只在首次真实接触时准备一次本窗口采样的 Transform→实体祖先映射；
+    // 所有候选共用，Physics 查询过滤不再扫描实体或逐层查父角色。
+    std::unordered_map<std::uint32_t, std::vector<VansEntityHandle>> obstructionAncestors;
+    bool obstructionPrepared = false;
+    bool obstructionReady = false;
+    int obstructionCollisionLayer = -1;
+    const auto prepareObstruction = [&]()
+    {
+        if (obstructionPrepared) return obstructionReady;
+        obstructionPrepared = true;
+        if (!VansEngine::VansPhysicsQuery::IsAvailable()) return false;
+        const auto* transforms = FindStorage<VansRuntimeTransformComponent>(
+            m_World, VansRuntimeComponentType_Transform);
+        if (!transforms) return false;
+        const auto& transformHeaders = transforms->Headers();
+        const auto& transformData = transforms->DenseData();
+        obstructionAncestors.reserve(transformData.size());
+        for (std::size_t t = 0; t < transformHeaders.size() && t < transformData.size(); ++t)
+        {
+            if (!m_World.IsAlive(transformHeaders[t].owner)) continue;
+            std::vector<VansEntityHandle> ancestors;
+            auto actor = transformHeaders[t].owner;
+            while (actor.IsValid())
+            {
+                if (!m_World.IsAlive(actor) || std::find(ancestors.begin(), ancestors.end(), actor) != ancestors.end())
+                    return false;
+                ancestors.push_back(actor);
+                const auto* record = m_World.Entities().Get(actor);
+                if (!record) return false;
+                actor = record->parent;
+            }
+            obstructionAncestors.emplace(transformData[t].transformStoreId, std::move(ancestors));
+        }
+
+        // 若攻击角色有物理层，沿用它的双向碰撞矩阵。纯检测 owner 没有
+        // 物理层时使用 QueryFilter 明确的 -1（全实体层），未知层绝不放行。
+        std::string sourceLayer;
+        if (const auto* controllers = FindStorage<VansRuntimeCharacterControllerComponent>(
+            m_World, VansRuntimeComponentType_CharacterController))
+            if (const auto* cct = controllers->Get(controllers->FindFirstOwnedBy(window.owner));
+                cct && cct->controllerNode)
+                sourceLayer = cct->controllerNode->GetProperties().m_LayerName;
+        if (sourceLayer.empty())
+            if (const auto* physics = FindStorage<VansRuntimePhysicsComponent>(
+                m_World, VansRuntimeComponentType_Physics))
+                if (const auto* body = physics->Get(physics->FindFirstOwnedBy(window.owner));
+                    body && body->physicsNode)
+                    sourceLayer = body->physicsNode->GetProperties().layerName;
+        if (!sourceLayer.empty() && !VansEngine::VansCollisionLayerManager::Get().TryGetLayerIndex(
+            sourceLayer, obstructionCollisionLayer)) return false;
+        obstructionReady = true;
+        return true;
+    };
 	if (storage)
 	{
 		const auto& headers = storage->Headers();
@@ -1305,6 +1359,53 @@ bool VansCombatActionService::SampleWindow(MeleeWindow& window)
 				hit.position = { position.x, position.y, position.z };
 				hit.normal = { normal.x, normal.y, normal.z };
 				hit.distance = glm::length(position - window.previousBase);
+                // 真实前臂连续接触仍是前提；这里只裁决掌根到接触点间的实体遮挡。
+                // 本场不支持绕障攻击，不能因为末端已穿墙就从墙后补发命中。
+                if (!prepareObstruction()) continue;
+                const auto segment = position - currentBase;
+                const float length = glm::length(segment);
+                if (!std::isfinite(length) || !std::isfinite(window.sweepRadius)
+                    || window.sweepRadius <= 0) continue;
+                VansEngine::VansPhysicsQueryFilter obstructionFilter;
+                obstructionFilter.collisionLayerIndex = obstructionCollisionLayer;
+                obstructionFilter.includeTriggers = false;
+                obstructionFilter.includeControllers = false;
+                obstructionFilter.accept = [&](const auto& candidate)
+                {
+                    const auto found = obstructionAncestors.find(candidate.transformId);
+                    // 查整条角色祖先链，不能让武器自身 ActionHost 遮住它的角色归属。
+                    // 未映射实体仍阻挡，只有源角色/当前目标的后代才排除。
+                    if (found == obstructionAncestors.end()) return true;
+                    const auto& ancestors = found->second;
+                    return std::find(ancestors.begin(), ancestors.end(), window.owner) == ancestors.end()
+                        && std::find(ancestors.begin(), ancestors.end(), target) == ancestors.end();
+                };
+                if (length > kGeometryEpsilon)
+                {
+                    VansEngine::VansPhysicsSphereSweepRequest obstructionQuery;
+                    obstructionQuery.origin = currentBase;
+                    obstructionQuery.direction = segment / length;
+                    obstructionQuery.distance = length;
+                    obstructionQuery.radius = window.sweepRadius;
+                    obstructionQuery.filter = obstructionFilter;
+                    VansEngine::VansPhysicsQueryHit obstruction;
+                    // PhysicsCore 使用默认 sweep flags，保留初始重叠检测；
+                    // 零距离/initialOverlap 命中同样阻挡，不设 assume-no-overlap。
+                    if (VansEngine::VansPhysicsQuery::SweepSphereClosest(obstructionQuery, obstruction))
+                        continue;
+                }
+                else
+                {
+                    VansEngine::VansPhysicsSphereOverlapRequest overlap;
+                    overlap.center = currentBase;
+                    overlap.radius = window.sweepRadius;
+                    overlap.filter = obstructionFilter;
+                    std::vector<VansEngine::VansPhysicsQueryHit> overlaps;
+                    VansEngine::VansPhysicsQuery::OverlapSphere(overlap, 1, overlaps);
+                    if (!overlaps.empty()) continue;
+                }
+                // 无可用场景与查询无命中是不同事实；不可用必须 fail closed。
+                if (!VansEngine::VansPhysicsQuery::IsAvailable()) continue;
 				candidates.push_back(std::move(hit));
 			}
 		}

@@ -3,8 +3,8 @@
 #include "VansVKPreviewTextureSink.h"
 #include "VansVKDevice.h"
 #include "VansVKDescriptorManager.h"
-#include "VansShader.h"
 #include "../VansRenderSystem.h"
+#include "../VansShaderManager.h"
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 
 #include <algorithm>
@@ -17,20 +17,41 @@ namespace VansGraphics
 {
 namespace
 {
-int NumericClass(VkFormat format)
+enum class PreviewNumericClass { Float, SignedInteger, UnsignedInteger, Unsupported };
+enum class PreviewSampleClass { Single, Multisample };
+
+struct PreviewProgramDefinition
+{
+    const char* id;
+    const char* stageFile;
+};
+
+constexpr PreviewProgramDefinition PreviewPrograms[][2] = {
+    {{"Editor/RenderTexturePreview/Float", "Float.comp"},
+     {"Editor/RenderTexturePreview/FloatMS", "FloatMS.comp"}},
+    {{"Editor/RenderTexturePreview/Int", "Int.comp"},
+     {"Editor/RenderTexturePreview/IntMS", "IntMS.comp"}},
+    {{"Editor/RenderTexturePreview/UInt", "UInt.comp"},
+     {"Editor/RenderTexturePreview/UIntMS", "UIntMS.comp"}},
+};
+
+PreviewNumericClass ClassifyPreviewFormat(VkFormat format)
 {
     switch(format)
     {
     case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
     case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
-    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT: return 1;
+    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT:
+        return PreviewNumericClass::SignedInteger;
     case VK_FORMAT_S8_UINT: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
     case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
     case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT:
-    case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2R10G10B10_UINT_PACK32: return 2;
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+        return PreviewNumericClass::UnsignedInteger;
     case VK_FORMAT_R64_SINT: case VK_FORMAT_R64_UINT: case VK_FORMAT_R64G64_SINT: case VK_FORMAT_R64G64_UINT:
-    case VK_FORMAT_R64G64B64_SINT: case VK_FORMAT_R64G64B64_UINT: case VK_FORMAT_R64G64B64A64_SINT: case VK_FORMAT_R64G64B64A64_UINT: return -1;
-    default:return 0;
+    case VK_FORMAT_R64G64B64_SINT: case VK_FORMAT_R64G64B64_UINT: case VK_FORMAT_R64G64B64A64_SINT: case VK_FORMAT_R64G64B64A64_UINT:
+        return PreviewNumericClass::Unsupported;
+    default: return PreviewNumericClass::Float;
     }
 }
 void Barrier(VansVKDevice& backend,VansVKImage& image,VkImageLayout from,VkImageLayout to,VkAccessFlags src,VkAccessFlags dst)
@@ -44,6 +65,13 @@ void Barrier(VansVKDevice& backend,VansVKImage& image,VkImageLayout from,VkImage
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&barrier);
 }
 struct PreviewBudget {std::uint64_t bytes=0;static constexpr std::uint64_t Limit=128ull*1024*1024;};
+struct PreviewParameters
+{
+    std::array<float,4> mapping;
+    std::array<std::uint32_t,4> view,extent;
+};
+static_assert(sizeof(PreviewParameters)==48,"Preview push constant ABI");
+
 bool DirectView(VansVKImage& source,const VansRenderTexturePreviewViewSpec& view)
 {
     const auto& info=source.GetImageCreateInfo();
@@ -81,7 +109,7 @@ struct PreviewGpuResources
     VkDescriptorSetLayout layout=VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets;
     VkSampler sampler=VK_NULL_HANDLE;
-    VansComputeShader shader;
+    std::unique_ptr<VansComputeShader> shader;
     std::uint32_t width=0,height=0,sourceWidth=0,sourceHeight=0;
     VkFormat format=VK_FORMAT_UNDEFINED;VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
     bool copySource=false,direct=false;
@@ -135,7 +163,8 @@ struct VansVKRenderTexturePreview::Cache
     bool Build(VansVKImage& source,const VansRenderTexturePreviewViewSpec& view,std::uint64_t generation,std::string& error)
     {
         const auto& info=source.GetImageCreateInfo();
-        if(info.imageType!=VK_IMAGE_TYPE_2D || NumericClass(info.format)<0 || view.layer>=info.arrayLayers || view.mipLevel>=info.mipLevels)
+        const auto numericClass = ClassifyPreviewFormat(info.format);
+        if(info.imageType!=VK_IMAGE_TYPE_2D || numericClass == PreviewNumericClass::Unsupported || view.layer>=info.arrayLayers || view.mipLevel>=info.mipLevels)
         {error="Unsupported image type, numeric format, layer or mip";return false;}
         const auto sw=std::max(1u,info.extent.width>>view.mipLevel),sh=std::max(1u,info.extent.height>>view.mipLevel);
         const auto scale=std::min(1.0,512.0/std::max(sw,sh));
@@ -165,12 +194,16 @@ struct VansVKRenderTexturePreview::Cache
         if(direct && (format.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) sampler.magFilter=sampler.minFilter=VK_FILTER_LINEAR;
         sampler.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;sampler.addressModeU=sampler.addressModeV=sampler.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if(VansGraphics::vkCreateSampler(candidate->device,&sampler,nullptr,&candidate->sampler)!=VK_SUCCESS) {error="Preview sampler allocation failed";return false;}
-        const char* classes[]={"Float","Int","UInt"};const auto stage=std::string(classes[NumericClass(info.format)])+(info.samples==VK_SAMPLE_COUNT_1_BIT ? "" : "MS")+".comp";
-        if(!direct) {
-        candidate->shader.SetArtifactRoot(artifactRoot);
-        if(!candidate->shader.InitShader(candidate->device,shaderRoot.string(),{{VK_SHADER_STAGE_COMPUTE_BIT,stage}})) {error="Editor visualization Shader load failed";return false;}
-        auto program=candidate->shader.GetPipelineProgramDesc(); program.kind=VansPipelineProgramKind::Compute;
-        candidate->shader.SetPipelineProgramDesc(program); candidate->shader.SetPushConstant(48);
+        if(!direct)
+        {
+            const auto sampleClass = info.samples == VK_SAMPLE_COUNT_1_BIT
+                ? PreviewSampleClass::Single : PreviewSampleClass::Multisample;
+            const auto& program = PreviewPrograms[static_cast<std::size_t>(numericClass)]
+                [static_cast<std::size_t>(sampleClass)];
+            candidate->shader = VansShaderManager::Get().LoadComputeInstance(
+                MakeComputeShaderEntry(program.id, shaderRoot.string(), sizeof(PreviewParameters), program.stageFile),
+                {}, artifactRoot, candidate->device);
+            if (!candidate->shader) {error="Editor visualization Shader load failed";return false;}
         }
         for(auto& slot:candidate->slots) {
             if(direct) continue;
@@ -303,8 +336,8 @@ public:
             return slot.texture;
         }
         auto* command=&device->GetCommandBuffer();
-        command->EnsureComputeShader(gpu->shader,{gpu->layout});
-        if(!gpu->shader.GetComputePipeline()) {cache->SetStatus("Visualization pipeline creation failed");return nullptr;}
+        command->EnsureComputeShader(*gpu->shader,{gpu->layout});
+        if(!gpu->shader->GetComputePipeline()) {cache->SetStatus("Visualization pipeline creation failed");return nullptr;}
         device->RetainOverlayTextureInput(*source);
         const auto original=source->GetImageLayout();
         // Share depth with lighting readers in its read-only layout.
@@ -356,11 +389,10 @@ public:
             slot.descriptorSourceView = slot.sourceView;
             slot.descriptorSourceLayout = sampleLayout;
         }
-        struct Parameters {std::array<float,4> mapping;std::array<std::uint32_t,4> view,extent;} parameters{
+        const PreviewParameters parameters{
             {view.minimum,view.maximum,view.exposure,view.gamma},{static_cast<std::uint32_t>(view.channel==VansRenderTexturePreviewChannel::RGBA && (source->GetImageAspect()&VK_IMAGE_ASPECT_DEPTH_BIT) ? VansRenderTexturePreviewChannel::R : view.channel),view.opaque?1u:0u,sw,sh},
             {gpu->width,gpu->height,static_cast<std::uint32_t>(create.samples),0}};
-        static_assert(sizeof(Parameters)==48,"Preview push constant ABI");
-        command->DispatchCompute(gpu->shader,(gpu->width+7)/8,(gpu->height+7)/8,1,{descriptorSet},&parameters,sizeof(parameters));
+        command->DispatchCompute(*gpu->shader,(gpu->width+7)/8,(gpu->height+7)/8,1,{descriptorSet},&parameters,sizeof(parameters));
         Barrier(*device,slot.proxy,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
         if (!gpu->copySource && sampleLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
             Barrier(*device,*source,sampleLayout,original,VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT);

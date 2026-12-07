@@ -66,6 +66,8 @@ class SplitCaptureContract(unittest.TestCase):
             splitReconstruction=dict(enabled=True, validationEnabled=True, groups=[gx, gy],
                 maskBytes=words.nbytes, frameSerial=self.frame, frameSlot=self.slot, source=identity,
                 nearPlane=.1, farPlane=1000, referenceProgram='SSGIPartitionReconstruct',
+                programIdentityAvailable=True, program='SSGIPartitionScreenReconstruct',
+                irradianceWorldFallback=False,
                 rawInitializedWithNonfiniteSentinel=True,
                 primaryStatistics=stats, referenceStatistics=copy.copy(stats)))
         for name, data in dict(raw=self.raw, splitReferenceRaw=self.reference,
@@ -138,6 +140,22 @@ class SplitCaptureContract(unittest.TestCase):
         report = self.result(support=True)
         self.assertTrue(report['passed'], report['failures'])
         self.assertEqual(report['mask']['validPositionPixels'], 220)
+
+    def test_prepared_irradiance_reference_program(self):
+        def select(metadata, _):
+            value = metadata['splitReconstruction']
+            value['irradianceWorldFallback'] = True
+            value['referenceProgram'] = 'SSGIPartitionIrradianceReconstruct'
+        report = self.result(select)
+        self.assertTrue(report['passed'], report['failures'])
+
+    def test_reference_program_must_match_prepared_policy(self):
+        self.reject('prepared world-fallback policy', lambda metadata, _:
+            metadata['splitReconstruction'].__setitem__('irradianceWorldFallback', True))
+
+    def test_unproven_program_identity_rejects_capture(self):
+        self.reject('program identity', lambda metadata, _:
+            metadata['splitReconstruction'].__setitem__('programIdentityAvailable', False))
 
     def test_one_half_ulp_hdr_is_reported_without_absolute_claim(self):
         self.reference[0, 2, 3, 0] = 1024

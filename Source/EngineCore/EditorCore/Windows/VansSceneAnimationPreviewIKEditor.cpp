@@ -251,8 +251,8 @@ bool VansSceneAnimationPreviewWindow::SaveAnimationSetup(IEngineEditorAPI& api)
 {
 	IAnimationPreviewEditorAPI& previewAPI = api;
 	IAssetEditorAPI& assetAPI = api;
-	if (m_LimitDraftDirty || m_RotationDraftDirty)
-	{ m_Message = "Apply or discard the Limit / Rotation Profile draft before saving"; return false; }
+	if (m_LimitDraftDirty || m_RotationDraftDirty || m_SplineDraftDirty)
+	{ m_Message = "Apply or discard the Limit / Rotation / Spline draft before saving"; return false; }
 	if (!ApplyAnimatorWorkingCopy(api, m_AnimatorDraftDirty) || !ApplyTargetBindingsToDocument(previewAPI)) return false;
 	auto* scene = VansEditorWindow::GetSceneDocument();
 	auto* edits = VansEditorWindow::GetSceneEditService();

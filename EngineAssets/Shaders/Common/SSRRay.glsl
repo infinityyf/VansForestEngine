@@ -18,19 +18,35 @@ vec2 SSRPreviousUV(vec2 uv, vec2 velocity, vec2 historyJitterDeltaUV)
     return uv - velocity + historyJitterDeltaUV;
 }
 
-vec2 SSRHammersley(ivec2 pixel, uint index)
+struct SSRRaySequence
 {
-    // Each full-resolution pixel is traced once per four grid phases.
+    float rotation;
+    uint scramble;
+};
+
+SSRRaySequence SSRPrepareRaySequence(ivec2 pixel)
+{
     uint frame = (uint(FrameIndex) >> 2u) & 7u;
     ivec2 phase = ivec2(113u * frame, 71u * frame);
     uint seed = PixelSeedHash(pixel + phase);
     uint scramble = PixelSeedHash(pixel + ivec2(37u * frame + 31u, 89u * frame + 173u));
-    return vec2(fract(float(index) / float(SSR_GLOSSY_RAYS) + float(seed & 65535u) / 65536.0),
-        float((bitfieldReverse(index) >> 16u) ^ (scramble & 65535u)) / 65536.0);
+    return SSRRaySequence(float(seed & 65535u) / 65536.0, scramble & 65535u);
 }
 
-// 球冠法采样 GGX 可见法线。限制球冠下界可减少指向地平线下的反射样本。
-vec3 SSRGlossyDirection(mat3 basis, vec3 tangentView, float roughness, vec2 samplePoint)
+vec2 SSRHammersley(SSRRaySequence sequence, uint index)
+{
+    return vec2(fract(float(index) / float(SSR_GLOSSY_RAYS) + sequence.rotation),
+        float((bitfieldReverse(index) >> 16u) ^ sequence.scramble) / 65536.0);
+}
+
+struct SSRGlossyLobe
+{
+    vec3 stretchedView;
+    float alpha;
+    float bound;
+};
+
+SSRGlossyLobe SSRPrepareGlossyLobe(vec3 tangentView, float roughness)
 {
     float alpha = roughness * roughness;
     vec3 stretchedView = normalize(vec3(alpha * tangentView.xy, tangentView.z));
@@ -38,11 +54,17 @@ vec3 SSRGlossyDirection(mat3 basis, vec3 tangentView, float roughness, vec2 samp
     float s2 = s * s;
     float a2 = alpha * alpha;
     float bound = s2 * (1.0 - a2) / (s2 + a2 * tangentView.z * tangentView.z);
-    float z = mix(1.0, -bound * stretchedView.z, samplePoint.y);
+    return SSRGlossyLobe(stretchedView, alpha, bound);
+}
+
+// Same spherical-cap GGX samples; only the pixel-invariant preparation is shared.
+vec3 SSRGlossyDirection(mat3 basis, vec3 tangentView, SSRGlossyLobe lobe, vec2 samplePoint)
+{
+    float z = mix(1.0, -lobe.bound * lobe.stretchedView.z, samplePoint.y);
     float radial = sqrt(max(1.0 - z*z, 0.0));
     float phi = TWO_PI * samplePoint.x;
-    vec3 halfway = vec3(radial * cos(phi), radial * sin(phi), z) + stretchedView;
-    vec3 microNormal = normalize(vec3(alpha * halfway.xy, max(halfway.z, 0.0)));
+    vec3 halfway = vec3(radial * cos(phi), radial * sin(phi), z) + lobe.stretchedView;
+    vec3 microNormal = normalize(vec3(lobe.alpha * halfway.xy, max(halfway.z, 0.0)));
     return basis * reflect(-tangentView, microNormal);
 }
 

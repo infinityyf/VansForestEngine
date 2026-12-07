@@ -8,6 +8,11 @@ function(forest_apply_common_settings target_name)
     target_compile_features(${target_name} PUBLIC cxx_std_17)
 
     if(MSVC)
+        get_target_property(forest_target_type ${target_name} TYPE)
+        if(forest_target_type STREQUAL "EXECUTABLE")
+            target_sources(${target_name} PRIVATE
+                "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../Source/Application/ForestWindowsApplication.manifest")
+        endif()
         target_compile_options(${target_name}
             PRIVATE
                 /MP

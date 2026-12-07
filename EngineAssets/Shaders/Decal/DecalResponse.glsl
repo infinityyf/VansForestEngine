@@ -22,6 +22,7 @@ vec3 DecalReceiverResponse(int materialID)
         return vec3(1.0);
     case MATERIAL_ID_GRASS:
     case MATERIAL_ID_TREE:
+    case MATERIAL_ID_STATIC_LEAF:
         return vec3(1.0, 0.0, 0.0);
     default:
         return vec3(0.0);

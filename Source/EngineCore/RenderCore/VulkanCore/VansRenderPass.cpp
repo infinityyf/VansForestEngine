@@ -246,9 +246,20 @@ bool VansGraphics::VansRenderPassManager::CreateGBufferFrameTarget(std::uint32_t
             VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_SAMPLE_COUNT_1_BIT,false,false,true);
 	if (!created)
 		DestroyGBufferFrameTarget(slot);
-	else
-		++m_GBufferFrameTargetGeneration;
-	return created;
+    else
+    {
+        ++m_GBufferFrameTargetGeneration;
+        for (const auto& [name, image] : {std::pair{"Depth", &targets.depth},
+            std::pair{"Normal", &targets.normal}, std::pair{"Motion", &targets.motionVector},
+            std::pair{"TreeVisibility", &targets.treeLocalVisibility},
+            std::pair{"TerrainShadowOffset", &targets.terrainShadowHeightOffset},
+            std::pair{"AlbedoRoughness", &targets.gbuffer0}, std::pair{"Material", &targets.gbuffer1},
+            std::pair{"WorldPositionDepth", &targets.gbuffer2},
+            std::pair{"TemporalHints", &targets.opaqueTemporalHints},
+            std::pair{"TemporalReactive", &targets.opaqueTemporalReactive}})
+            image->SetAllocationDiagnosticName((std::string("RenderTarget/GBuffer/") + name + "/" + std::to_string(slot)).c_str());
+    }
+    return created;
 }
 
 void VansGraphics::VansRenderPassManager::DestroyGBufferFrameTarget(std::uint32_t slot)
@@ -504,6 +515,9 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
 	))
 		throw std::runtime_error("Cannot allocate RawOpaqueSceneColor frame target");
+    m_ColorImage.SetAllocationDiagnosticName("RenderTarget/RenderPass/SceneColor");
+    m_DiffuseExitantRadianceHistoryImage.SetAllocationDiagnosticName("RenderTarget/RenderPass/DiffuseExitantHistory");
+    m_RawOpaqueSceneColorImages[0].SetAllocationDiagnosticName("RenderTarget/RenderPass/RawOpaque/0");
 	m_RawOpaqueSceneColorExtent = resolution;
 	m_RawOpaqueSceneColorTargetCount = 1;
 	uint32_t opaqueSceneMipCount = 1u;
@@ -1310,6 +1324,7 @@ bool VansGraphics::VansRenderPassManager::EnsureCascadeShadowReuseResources(bool
     if (!m_StaticCascadeShadowDepth.CreateVulkanImage(m_LogicDevice,{size,size,1},VK_FORMAT_D32_SFLOAT,
         1,layers,VK_IMAGE_TYPE_2D,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,VK_SAMPLE_COUNT_1_BIT))
     { DestroyCascadeShadowReuseResources();m_CascadeShadowReuseAllocationFailed=true;return false; }
+    m_StaticCascadeShadowDepth.SetAllocationDiagnosticName("RenderTarget/Shadow/StaticCascadeReuse");
     auto attachments=m_VansShadowPass.m_AttachmentDescs;
     auto dependencies=m_VansShadowPass.m_SubpassDependencies;
     VkAttachmentReference depth{0,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
@@ -1488,6 +1503,8 @@ void VansGraphics::VansRenderPassManager::SetupVansPunctualShadowRenderPass(VkDe
 			VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
 			true,
 			VK_COMPARE_OP_LESS_OR_EQUAL);
+
+        atlas.SetAllocationDiagnosticName(("RenderTarget/PunctualShadow/Atlas/" + std::to_string(atlasIndex)).c_str());
 
 #ifdef _DEBUG
 		const std::string atlasName = "PunctualShadowDepthAtlas" + std::to_string(atlasIndex);
@@ -1812,6 +1829,7 @@ void VansGraphics::VansRenderPassManager::SetupVansDisplayPostProcessPass(
 		false,
 		true))
 		throw std::runtime_error("Could not allocate the final display image");
+    m_FinalDisplayColorImage.SetAllocationDiagnosticName("RenderTarget/Presentation/FinalDisplay");
 
 	std::vector<VkAttachmentDescription> attachments =
 	{
@@ -2404,6 +2422,7 @@ void VansGraphics::VansRenderPassManager::BeginRenderPass(VansVKRenderPass& rend
 {
 	//将当前render pass 记录到globaldata中
 	global_state_data.currentRenderPass = renderPass.m_RenderPass;
+    global_state_data.renderPassOwner = &renderPass;
 	global_state_data.currentSubpass = 0;
 
 	//设置viewport和scissor创建管线的时候会使用到
@@ -2434,6 +2453,7 @@ void VansGraphics::VansRenderPassManager::BeginRenderPass(VansVKRenderPass& rend
 void VansGraphics::VansRenderPassManager::EndRenderPass(VansVKCommandBuffer& command_buffer, GlobalStateData& global_state_data)
 {
 	global_state_data.currentRenderPass = VK_NULL_HANDLE;
+    global_state_data.renderPassOwner = nullptr;
 	global_state_data.currentSubpass = 0;
 	command_buffer.EndRenderPass();
 }
@@ -2473,7 +2493,6 @@ void VansGraphics::VansRenderPassManager::DestroySceneResolutionRenderPasses()
 	m_SceneColorSnapshotExtent = {};
 	m_SceneColorSnapshotMipCount = 0;
 	m_WaterBackgroundPyramidImage.DestroyVulkanImage(m_LogicDevice);
-    DestroyTemporalSurfaceTargetsAtIdle();
 	for (std::uint32_t slot = 0; slot < m_GBufferFrameTargetCount; ++slot)
 		DestroyGBufferFrameTarget(slot);
 	m_GBufferFrameTargetCount = 0;

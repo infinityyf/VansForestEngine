@@ -142,7 +142,9 @@ void VansParticleRenderSystem::Prepare(VansVKDevice& device, VansScene& scene,
                 const auto& config = definition.m_Emitters[i]->m_RendererConfig;
                 if (config.m_Type == VansParticleRendererType::None) continue;
                 auto material = std::make_unique<VansParticleSurfaceRenderer>();
-                if (material->Initialize(scene,config,frame.asset->textures[i])) entry->materials[i] = std::move(material);
+                if (material->Initialize(scene.GetGlobalDescriptorSetLayout(), scene.GetGlobalDescriptorSet(),
+                    config, frame.asset->textures[i]))
+                    entry->materials[i] = std::move(material);
             }
             found = m_Materials.emplace(frame.asset.get(),std::move(entry)).first;
         }

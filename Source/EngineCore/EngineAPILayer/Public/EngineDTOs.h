@@ -262,6 +262,8 @@ namespace Vans::EditorAPI
 
 	struct RuntimeMultiMeshChildSnapshot
 	{
+		bool enabled = false, rayTracingRequested = false, meshSupportsRayTracing = false;
+		bool blasAvailable = false, rayTracingGeometryMember = false;
 		std::uint32_t submeshIndex = 0;
 		std::string sourceNode;
 		std::string sourceMaterial;
@@ -1273,54 +1275,28 @@ namespace Vans::EditorAPI
 		std::string message;
 	};
 
-	struct PostProcessSettingsSnapshot
-	{
-		bool available = false;
-
-		bool enableAutoExposure = false;
-		float exposureCompensation = 0.0f;
-		float minEV100 = -6.0f;
-		float maxEV100 = 16.0f;
-		float adaptationSpeedUp = 3.0f;
-		float adaptationSpeedDown = 1.0f;
-
-		bool enableBloom = true;
-		float bloomThreshold = 1.0f;
-		float bloomKnee = 0.5f;
-		float bloomIntensity = 0.12f;
-		float bloomScatter = 0.7f;
-		float bloomClamp = 64.0f;
-		float bloomTintR = 1.0f;
-		float bloomTintG = 1.0f;
-		float bloomTintB = 1.0f;
-		int bloomShapeMode = 0;
-		float bloomShapeIntensity = 0.35f;
-		float bloomShapeBlend = 1.0f;
-		float bloomShapeAngleDeg = 0.0f;
-		float bloomAnamorphicStretch = 4.0f;
-		int bloomStreakCount = 4;
-		float bloomStreakLength = 24.0f;
-		float bloomStreakAttenuation = 0.72f;
-
-		bool enableDOF = false;
-		float focusDistance = 5.0f;
-		float focalLengthMm = 50.0f;
-		float fStop = 2.8f;
-		float sensorHeightMm = 24.0f;
-		float maxCoC = 16.0f;
-		bool dofBlurTransmissionBackground = true;
-
-		int toneMapperType = 1;
-		float whitePoint = 11.2f;
-
-		bool enableColorGrading = true;
-		float contrast = 1.0f;
-		float saturation = 1.0f;
-		float hueShift = 0.0f;
-		float temperature = 0.0f;
-		float tint = 0.0f;
-
-	};
+    struct PostProcessField
+    {
+        std::string id,section,label,enableField;
+        std::variant<bool,float,int32_t> value=false;
+        float minimum=0.0f,maximum=1.0f,step=0.01f;
+        std::vector<std::string> choices;
+    };
+    struct PostProcessSettingsSnapshot
+    {
+        bool available=false;
+        std::vector<PostProcessField> fields;
+    };
+    inline PostProcessField* FindPostProcessField(PostProcessSettingsSnapshot& settings,const std::string& id)
+    {
+        for(auto& field:settings.fields)if(field.id==id)return &field;
+        return nullptr;
+    }
+    inline const PostProcessField* FindPostProcessField(const PostProcessSettingsSnapshot& settings,const std::string& id)
+    {
+        for(const auto& field:settings.fields)if(field.id==id)return &field;
+        return nullptr;
+    }
 
 	struct ScenePropertyEdit
 	{

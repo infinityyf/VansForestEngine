@@ -84,6 +84,22 @@ public:
             m_Started=true;m_Scope=scope;m_ScenePath=scenePath;m_ScopeValid=true;m_Start=Clock::now();
             VANS_LOG("[GIEvents] Scene ready; accepted-submission event observation begins");
             Write({{"kind","sceneReady"},{"acceptedCount",0},{"scope",scope}});
+            if(m_CaptureGeometry)
+            {
+                Json groups=Json::array();
+                for(const auto& group:m_API.BuildRuntimeMultiMeshExpansionSnapshot())
+                {
+                    Json children=Json::array();
+                    for(const auto& child:group.children)
+                        children.push_back({{"submeshIndex",child.submeshIndex},{"materialGuid",child.materialGuid},
+                            {"enabled",child.enabled},{"rayTracingRequested",child.rayTracingRequested},
+                            {"meshSupportsRayTracing",child.meshSupportsRayTracing},{"blasAvailable",child.blasAvailable},
+                            {"rayTracingGeometryMember",child.rayTracingGeometryMember}});
+                    groups.push_back({{"entityGuid",group.parentEntityGuid},{"name",group.parentName},{"children",std::move(children)}});
+                }
+                std::ofstream capture(m_Output/"geometry_participation.json");
+                capture<<groups.dump(2);if(!capture)throw std::runtime_error("Geometry participation capture failed");
+            }
             Observe();return;
         }
         Observe();
@@ -217,7 +233,8 @@ private:
             throw std::runtime_error("GI event plan cannot be read within the 64 KiB limit. " + error);
         const auto plan = Json::parse(bytes);
         m_Fingerprint=Vans::ComputeMemoryFnv1a64(bytes.data(),bytes.size());
-        Keys(plan,{"mode","giMode","endAfterAcceptedFrames","events","captures"});
+        Keys(plan,{"mode","giMode","endAfterAcceptedFrames","events","captures","captureGeometryParticipation"});
+        m_CaptureGeometry=plan.value("captureGeometryParticipation",false);
         if(!VansParseGIMode(plan.at("giMode").get<std::string>(),m_ExpectedGIMode))throw std::runtime_error("Unknown event GI mode");
         const auto mode=plan.at("mode").get<std::string>();if(mode!="preview" && mode!="play")throw std::runtime_error("GI event mode must be preview/play");m_Play=mode=="play";
         m_End=Count(plan.at("endAfterAcceptedFrames"));if(m_End<2u || m_End>20000u)throw std::runtime_error("GI event duration is out of bounds");
@@ -423,7 +440,7 @@ private:
     API& m_API;VansGIMode m_ExpectedGIMode=VansGIMode::ClipmapDDGI;std::filesystem::path m_Output;std::string m_Source,m_Scope,m_ScenePath,m_Error;uint64_t m_Fingerprint=0,m_End=0,m_Epoch=0;
     VansEditorAutomationGIMetrics m_DiagnosticMetrics;
     std::vector<Event> m_Events;std::vector<Capture> m_Captures;std::map<std::string,Light> m_Lights;
-    std::ofstream m_Rows;Clock::time_point m_Start{};bool m_Bound=false,m_Play=false,m_Started=false,m_ScopeValid=false,m_Failed=false,m_Complete=false,m_Written=false,m_Observed=false;
+    std::ofstream m_Rows;Clock::time_point m_Start{};bool m_Bound=false,m_Play=false,m_Started=false,m_ScopeValid=false,m_Failed=false,m_Complete=false,m_Written=false,m_Observed=false,m_CaptureGeometry=false;
     uint64_t m_Accepted=0,m_LastPacket=0,m_LastProbe=0,m_LastConsumer=0,m_ProbeSamples=0,m_ConsumerSamples=0,m_ProbeGaps=0,m_ConsumerGaps=0,m_DetailedFrames=0,m_CaptureCount=0,m_IdentityRegressions=0;
 };
 }

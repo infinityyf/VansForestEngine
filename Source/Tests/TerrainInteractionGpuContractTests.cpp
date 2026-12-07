@@ -417,7 +417,8 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
     // This headless contract submits explicitly, so give its retired context a
     // recording serial; production obtains this serial from the frame ring.
     context.frameNumber = std::max(uint64_t{1}, context.frameNumber);
-    VansTerrainRvtFeedback gpuFeedback(device);
+    const auto feedbackSerial = device.GetFrameRecordingSerial();
+    VansTerrainRvtFeedback gpuFeedback(logic, device.GetConfiguredFramesInFlight());
     auto& feedbackCommand = device.GetCommandBuffer();
     Check(feedbackCommand.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
         "Terrain feedback command begin");
@@ -440,10 +441,13 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
     const uint32_t occupancyBits = (4 * feedbackAxis * feedbackAxis - 1) / 3;
     const std::vector<uint32_t> occupancy((occupancyBits + 31) / 32, UINT32_MAX);
     constexpr uint64_t coverageGeneration = 7, sceneEpoch = 42;
-    Check(gpuFeedback.Prepare(feedbackCommand, 0, targets.images[2], targets.images[3],
+    Check(gpuFeedback.Prepare(feedbackCommand, 0, feedbackSerial, targets.images[2], targets.images[3],
         occupancy.size() * sizeof(uint32_t)), "Terrain feedback capability preparation");
-    gpuFeedback.Record(feedbackCommand, 0, targets.images[2], targets.images[3], 32.0f,
-        0.001f, 0.0f, feedbackAxis, feedbackAxis, occupancy, coverageGeneration, sceneEpoch);
+    constexpr float inverseFocal = 0.001f;
+    const auto sourceHeight = static_cast<float>(targets.images[3].GetImageDimension().height);
+    const float projectionY = (2.0f / inverseFocal) / sourceHeight;
+    gpuFeedback.Record(feedbackCommand, 0, feedbackSerial, 32.0f, projectionY,
+        0.0f, feedbackAxis, feedbackAxis, occupancy, coverageGeneration, sceneEpoch);
     Check(feedbackCommand.EndCommandBufferRecord() && VansVKCommandBuffer::SubmitCommands(
         device.GetGraphicsQueue(), logic, {feedbackCommand.GetVKCommandBuffer()}, {}, {},
         feedbackCommand.m_CommandBufferFinishSubmitFence, true), "Terrain feedback GPU submit");

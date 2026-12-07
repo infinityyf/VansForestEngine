@@ -85,7 +85,7 @@ bool VansClothRenderBinding::BuildFrame(const std::vector<glm::vec3>& particles,
     error.clear();
     if (!m_Mesh || particles.size() != m_Mesh->initialWorldParticles.size())
     { error = "Cloth presentation shape differs from its prepared mesh"; return false; }
-    if(m_CachedGeometry && m_CachedGeometry->simulationParticles.empty() && m_SourceModel==model && m_SourceThickness==thickness && m_SourceParticles==particles)
+    if(m_CachedGeometry && m_CachedGeometry->simulationParticles.empty() && m_CachedGeometry->model==model && m_SourceThickness==thickness && m_CpuSourceParticles==particles)
     {frame.geometry=m_CachedGeometry;frame.bounds=m_CachedGeometry->bounds;return true;}
     VANS_PROFILE_SCOPE("Cloth::NormalsAndPack",Vans::ProfileCategory::RenderPrepare);
     const auto count=m_Mesh->restLocalVertices.size();
@@ -166,7 +166,7 @@ bool VansClothRenderBinding::BuildFrame(const std::vector<glm::vec3>& particles,
         minimum=glm::min(minimum,glm::vec3(world));maximum=glm::max(maximum,glm::vec3(world));
     }
     geometry->bounds=MakeRenderBoundsFromLocalAABB(minimum-glm::vec3(thickness),maximum+glm::vec3(thickness),glm::mat4(1));
-    m_SourceParticles=particles;m_SourceModel=model;m_SourceThickness=thickness;
+    m_CpuSourceParticles=particles;m_SourceThickness=thickness;
     m_CachedGeometry=std::move(geometry);frame.geometry=m_CachedGeometry;frame.bounds=m_CachedGeometry->bounds;
     return true;
 }
@@ -177,8 +177,11 @@ bool VansClothRenderBinding::BuildGpuFrame(const std::vector<glm::vec3>& particl
     error.clear();
     if(!m_Mesh || particles.size()!=m_Mesh->initialWorldParticles.size())
     {error="Cloth presentation shape differs from its prepared mesh";return false;}
-    if(m_CachedGeometry && !m_CachedGeometry->simulationParticles.empty() && m_SourceModel==model &&
-        m_SourceThickness==thickness && m_SourceParticles==particles)
+    if(m_CachedGeometry && !m_CachedGeometry->simulationParticles.empty() && m_CachedGeometry->model==model &&
+        m_SourceThickness==thickness &&
+        std::equal(particles.begin(),particles.end(),m_CachedGeometry->simulationParticles.begin(),
+            m_CachedGeometry->simulationParticles.end(),
+            [](const glm::vec3& particle,const glm::vec4& cached){return particle==glm::vec3(cached);}))
     {frame.geometry=m_CachedGeometry;frame.bounds=m_CachedGeometry->bounds;return true;}
     VANS_PROFILE_SCOPE("Cloth::PublishSimulationPose",Vans::ProfileCategory::RenderPrepare);
     std::shared_ptr<VansRenderClothGeometry> geometry;
@@ -209,7 +212,8 @@ bool VansClothRenderBinding::BuildGpuFrame(const std::vector<glm::vec3>& particl
     const auto margin=glm::vec3(m_Mesh->surfaceEnvelope+thickness)+quantization;
     geometry->model=model;geometry->mesh=m_Mesh;geometry->currentWorldPositions.clear();geometry->simulatedVertices.clear();
     geometry->bounds=MakeRenderBoundsFromLocalAABB(minimum-margin,maximum+margin,glm::mat4(1));
-    m_SourceParticles=particles;m_SourceModel=model;m_SourceThickness=thickness;m_CachedGeometry=geometry;
+    // GPU 不可变 payload 已保存相同粒子；只保留 CPU 模式实际需要的比较缓存。
+    m_CpuSourceParticles.clear();m_SourceThickness=thickness;m_CachedGeometry=geometry;
     frame.geometry=geometry;frame.bounds=geometry->bounds;return true;
 }
 
@@ -239,7 +243,7 @@ bool VansClothRenderBinding::PrepareSlot(std::uint32_t slot,const VansRenderClot
         }
         if(m_UploadVertices && !m_Gpu->Prepare(slot,*frame.geometry,error))return false;
         m_ResetGpuHistory=m_ResetGpuHistory || !m_Gpu->HasAcceptedFrame();
-        m_UploadHistory=true;m_ActiveSlot=slot;m_HasPending=true;m_PendingHistoryResetFrame=frame.historyResetFrame;return true;
+        m_ActiveSlot=slot;m_HasPending=true;m_PendingHistoryResetFrame=frame.historyResetFrame;return true;
     }
     if(!target.staging.GetNativeBuffer() &&
         (!target.staging.CreatVulkanBuffer(m_Device,target.vertices.GetBufferSize()+target.previousWorld.GetBufferSize(),VK_FORMAT_UNDEFINED,
@@ -256,15 +260,26 @@ bool VansClothRenderBinding::PrepareSlot(std::uint32_t slot,const VansRenderClot
 void VansClothRenderBinding::RecordUploads(VansVKCommandBuffer& command,const std::vector<VansClothRenderBinding*>& bindings)
 {
     VANS_ASSERT_RENDER_THREAD();
-    std::vector<VansClothGpuDeformer::Dispatch> jobs;jobs.reserve(bindings.size());
+    std::vector<VansClothGpuDeformer::Dispatch> jobs;
+    std::vector<VansClothRenderBinding*> cpu;
     for(auto* binding:bindings)
     {
         if(!binding || binding->m_ActiveSlot>=binding->m_Slots.size() || !binding->m_HasPending ||
             (!binding->m_UploadVertices&&!binding->m_UploadHistory))continue;
         if(binding->m_PendingGpu)
-            jobs.push_back({binding->m_Gpu.get(),binding->m_ActiveSlot,binding->m_UploadVertices,binding->m_ResetGpuHistory});
-        else binding->RecordCpuUploads(command);
+        {
+            if(jobs.empty())jobs.reserve(bindings.size());
+            jobs.push_back({binding->m_Gpu.get(),binding->m_ActiveSlot,binding->m_UploadVertices,binding->m_UploadHistory,binding->m_ResetGpuHistory});
+        }
+        else
+        {
+            if(cpu.empty())cpu.reserve(bindings.size());
+            cpu.push_back(binding);
+        }
     }
+    if(jobs.empty() && cpu.empty())return;
+    VANS_GPU_SCOPE(command.GetVKCommandBuffer(),"Cloth Deformation");
+    for(auto* binding:cpu)binding->RecordCpuUploads(command);
     VansClothGpuDeformer::RecordBatch(command,jobs);
 }
 
@@ -321,32 +336,41 @@ void VansClothRenderBinding::ResolveRecordedFrame(bool accepted)
     m_HasPending=m_UploadVertices=m_UploadHistory=false;
 }
 
-void VansClothRenderBinding::AppendFrameResources(VansFrameSubmitNode& node,VkPipelineStageFlags stages,bool upload) const
+void VansClothRenderBinding::AppendUploadResources(VansFrameSubmitNode& node) const
+{
+    if(m_ActiveSlot>=m_Slots.size() || !m_HasPending || (!m_UploadVertices && !m_UploadHistory))return;
+    const auto& slot=m_Slots[m_ActiveSlot];
+    const auto write=[&](const char* name,const VansVKBuffer& buffer,VkPipelineStageFlags stage,VkAccessFlags access)
+    {
+        node.resources.push_back({std::string(name)+":"+std::to_string(reinterpret_cast<std::uintptr_t>(buffer.GetNativeBuffer())),
+            stage,access,VK_IMAGE_LAYOUT_UNDEFINED,false,true,true,false,VansPhysicalResourceIdentity::ForBuffer(buffer.GetNativeBuffer())});
+    };
+    if(m_PendingGpu)
+    {
+        m_Gpu->AppendFrameResources(node,m_ActiveSlot,m_UploadVertices,m_UploadHistory,m_ResetGpuHistory);
+        if(m_UploadVertices)write("ClothVertices",slot.vertices,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_WRITE_BIT);
+        const bool seed=m_ResetGpuHistory && m_UploadVertices;
+        if(seed || m_UploadHistory)write("ClothPreviousWorld",slot.previousWorld,
+            seed?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT:VK_PIPELINE_STAGE_TRANSFER_BIT,
+            seed?VK_ACCESS_SHADER_WRITE_BIT:VK_ACCESS_TRANSFER_WRITE_BIT);
+    }
+    else
+    {
+        if(m_UploadVertices)write("ClothVertices",slot.vertices,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+        if(m_UploadHistory)write("ClothPreviousWorld",slot.previousWorld,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    }
+}
+
+void VansClothRenderBinding::AppendDrawResources(VansFrameSubmitNode& node) const
 {
     if(m_ActiveSlot>=m_Slots.size())return;
     const auto& slot=m_Slots[m_ActiveSlot];
-    if(upload && m_PendingGpu)
+    const auto read=[&](const char* name,const VansVKBuffer& buffer,VkPipelineStageFlags stage,VkAccessFlags access)
     {
-        m_Gpu->AppendFrameResources(node,m_ActiveSlot,m_UploadVertices,m_ResetGpuHistory);
-        node.resources.push_back({"ClothVertices:"+std::to_string(reinterpret_cast<std::uintptr_t>(slot.vertices.GetNativeBuffer())),
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_VERTEX_INPUT_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
-            static_cast<VkAccessFlags>(VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT|(m_UploadVertices?VK_ACCESS_SHADER_WRITE_BIT:0)),VK_IMAGE_LAYOUT_UNDEFINED,
-            false,m_UploadVertices,true,false,VansPhysicalResourceIdentity::ForBuffer(slot.vertices.GetNativeBuffer())});
-        const bool seed=m_ResetGpuHistory && m_UploadVertices;
-        node.resources.push_back({"ClothPreviousWorld:"+std::to_string(reinterpret_cast<std::uintptr_t>(slot.previousWorld.GetNativeBuffer())),
-            static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|(seed?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT:VK_PIPELINE_STAGE_TRANSFER_BIT)),
-            static_cast<VkAccessFlags>(VK_ACCESS_SHADER_READ_BIT|(seed?VK_ACCESS_SHADER_WRITE_BIT:VK_ACCESS_TRANSFER_WRITE_BIT)),VK_IMAGE_LAYOUT_UNDEFINED,
-            false,true,true,false,VansPhysicalResourceIdentity::ForBuffer(slot.previousWorld.GetNativeBuffer())});
-        return;
-    }
-    const auto append=[&](const char* name,const VansVKBuffer& buffer,VkAccessFlags access,bool write)
-    {
-        if(buffer.GetNativeBuffer())node.resources.push_back({std::string(name)+":"+std::to_string(reinterpret_cast<std::uintptr_t>(buffer.GetNativeBuffer())),stages,access,VK_IMAGE_LAYOUT_UNDEFINED,false,write,true,false,
-            VansPhysicalResourceIdentity::ForBuffer(buffer.GetNativeBuffer())});
+        node.resources.push_back({std::string(name)+":"+std::to_string(reinterpret_cast<std::uintptr_t>(buffer.GetNativeBuffer())),
+            stage,access,VK_IMAGE_LAYOUT_UNDEFINED,false,false,true,false,VansPhysicalResourceIdentity::ForBuffer(buffer.GetNativeBuffer())});
     };
-    if(!upload || m_UploadVertices)append("ClothVertices",slot.vertices,
-        upload?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,upload);
-    if(!upload || m_UploadHistory)append("ClothPreviousWorld",slot.previousWorld,
-        upload?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT,upload);
+    read("ClothVertices",slot.vertices,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+    read("ClothPreviousWorld",slot.previousWorld,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
 }
 }

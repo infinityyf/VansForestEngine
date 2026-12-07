@@ -193,6 +193,7 @@ namespace VansGraphics
 		}
 		m_SessionId = 0;
 		m_FooterHeight = 0.0f;
+		m_SplineDraft = {}; m_SplineOriginalId.clear(); m_SplineDraftDirty = false;
 		m_LimitDraft = {}; m_RotationDraft = {};
 		m_LimitOriginalBone.clear(); m_RotationOriginalId.clear();
 		m_LimitDraftDirty = m_RotationDraftDirty = false;
@@ -791,6 +792,8 @@ namespace VansGraphics
 		Vans::EditorAPI::IEngineEditorAPI& editorAPI,
 		const char* successMessage)
 	{
+		if (m_SplineDraftDirty)
+		{ m_Message = "Apply or discard the Spline draft before saving"; return false; }
 		Vans::EditorAPI::IAnimationPreviewEditorAPI& previewAPI = editorAPI;
 		const auto preparation = previewAPI.PrepareAnimationPreviewSave(
 			{m_SessionId, m_RigSnapshot.rigRevision, {}});

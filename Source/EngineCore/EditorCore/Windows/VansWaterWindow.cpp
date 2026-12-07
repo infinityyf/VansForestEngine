@@ -279,7 +279,7 @@ void VansWaterWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
                 if (settings.spectrum.mode == 2)
                 {
                     VansEditorWidgets::GroupHeader("Wave Particle");
-                    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Particles / Cascade", [&] { return ImGui::SliderInt("Particles / Cascade", &settings.waveParticle.particlesPerCascade, 0, 256); });
+                    changed |= VansGraphics::VansEditorWidgets::PropertyRow("Particles / Cascade", [&] { return ImGui::SliderInt("Particles / Cascade", &settings.waveParticle.particlesPerCascade, 0, settings.maxParticlesPerCascade); });
                     changed |= VansGraphics::VansEditorWidgets::PropertyRow("Height RMS", [&] { return ImGui::DragFloat("Height RMS", &settings.waveParticle.rmsAmplitude, 0.01f, 0.0f, 4.0f, "%.3f m"); });
                     changed |= VansGraphics::VansEditorWidgets::PropertyRow("Packet Radius / Wavelength", [&] { return ImGui::DragFloat("Packet Radius / Wavelength", &settings.waveParticle.packetWidth, 0.01f, 0.5f, 4.0f, "%.3f"); });
                     changed |= VansGraphics::VansEditorWidgets::PropertyRow("Dispersion Scale", [&] { return ImGui::DragFloat("Dispersion Scale", &settings.waveParticle.dispersionScale, 0.01f, 0.0f, 4.0f, "%.3f"); });

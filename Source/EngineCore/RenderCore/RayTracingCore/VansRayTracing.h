@@ -68,7 +68,7 @@ namespace VansGraphics
         std::vector<VkDescriptorImageInfo> visibility;
         std::vector<VkDescriptorBufferInfo> probeState;
         std::vector<VkDescriptorBufferInfo> previousProbeState;
-        VkDescriptorBufferInfo layout{};
+        std::vector<VkDescriptorBufferInfo> layout;
         std::vector<VkDescriptorBufferInfo> scheduleControls;
         VkDescriptorBufferInfo queueInput{};
     };
@@ -165,6 +165,7 @@ namespace VansGraphics
 		const VansVKBuffer* GetGIRegionProbeStateBuffer(uint32_t regionIndex) const;
         const VansVKBuffer* GetGIRegionWorkingProbeStateBuffer(uint32_t regionIndex) const;
         const VansVKBuffer& GetGIWorkingProbeLayoutBuffer() const { return m_State->m_ProbeLayoutBuffer; }
+        const VansVKBuffer& GetGIProbeTopologyBuffer() const { return m_State->m_ProbeTopologyBuffer; }
         // 仅返回指定后端帧实际完成队列命令录制的 CPU 输入，不代表提交或 GPU 完成。
         bool GetRecordedGIQueueInput(uint64_t renderFrameSerial,VansGIQueueInputWork& input) const
         {
@@ -267,6 +268,8 @@ namespace VansGraphics
             VansVKBuffer m_QueueInput,m_QueueStorage,m_QueueStats,m_QueueLightingFeedback;
             // Transient slot-availability hierarchy; never copied into sampling.
             VansVKBuffer m_QueueAvailability;
+            // Per-dispatch node/precision demand union; queue-owned, not published.
+            VansVKBuffer m_DemandNodeLevels;
             std::array<VansComputeShader*,5> m_QueueShaders{};
             VansComputeShader* m_QueueRetireShader=nullptr;
             VansComputeShader* m_WorldDemandShader=nullptr;
@@ -306,6 +309,7 @@ namespace VansGraphics
             bool m_ResidencyChanged=false;
 			VansVKBuffer m_ProbeLayoutBuffer;
             VansVKBuffer m_SamplingProbeLayoutBuffer;
+            VansVKBuffer m_ProbeTopologyBuffer;
             VansVKBuffer m_ProbeAdmission;
             // One bounded frame arena. Region headers carry disjoint ray/order ranges.
             struct ProbeScratch
@@ -375,6 +379,7 @@ namespace VansGraphics
 			VansComputeShader* m_GIProbeStateShader = nullptr;
 
 			VansComputeShader* m_GIRTPreviewShader = nullptr;
+			VansComputeShader* m_GIWorldPreviewShader = nullptr;
 			std::array<GIRTPreviewPushConstant, GIRTPreviewModeCount> m_GIRTPreviewConstants{};
 			uint32_t m_GIRTPreviewRequestFrames = 0;
             bool m_GIRTPreviewRecorded = false;
@@ -398,7 +403,7 @@ namespace VansGraphics
         void InitializeEmptyGIResources(VansVKDevice& device, VansVKCommandBuffer& command);
         void InitializeProbeQueue(VansVKDevice& device,VansVKCommandBuffer& command);
         void DestroyProbeQueue(VkDevice device);
-        void RecordProbeQueue(VansVKCommandBuffer& command, VansMaterialManager& materials);
+        void RecordProbeQueue(VansVKCommandBuffer& command);
         void RecordProbeQueueRetirement(VansVKCommandBuffer& command);
         void PrepareProbeQueueInput(VkFence completionFence);
         bool ApplyProbePlacements(std::vector<GIProbePlacementUpdate> updates,std::string& error);
@@ -439,6 +444,7 @@ namespace VansGraphics
 
         void UpdateAtlasResidency(glm::vec3 center);
         void PublishGISamplingState(VansVKDevice* device, VansVKCommandBuffer& command);
+        std::vector<VkDescriptorBufferInfo> ProbeLayoutDescriptors(const VansVKBuffer& state) const;
 		void DestroyRegionRuntime(VkDevice device, GIRegionRuntime& region);
 		const GIRegionRuntime* GetPreviewRegion(const VansGISettings& settings) const;
 

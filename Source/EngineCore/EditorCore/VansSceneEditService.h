@@ -39,6 +39,7 @@ struct SceneEditResult
     bool runtimeChangeApplied = false;
     bool preparing = false;
     bool requiresStructuralProjection = false;
+    bool runtimePostProcessPreviewSupported = false;
 
     explicit operator bool() const { return success; }
 };

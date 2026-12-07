@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #if defined _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
 #elif defined __linux
@@ -14,6 +14,7 @@
 
 namespace VansGraphics
 {
+    class VansVKRenderPass;
 	struct ViewportInfo 
 	{
 		std::vector<VkViewport> Viewports;
@@ -40,12 +41,13 @@ namespace VansGraphics
 		float                                   minSampleShading;
 		VkSampleMask*						    pSampleMask;
 		VkRenderPass							currentRenderPass;
+        const VansVKRenderPass* renderPassOwner=nullptr;
 		uint32_t								currentSubpass;
 		//vb数据
 		//attribute data
-		std::vector<VkVertexInputAttributeDescription>* vertexInputAttributeDescriptions;
+		const std::vector<VkVertexInputAttributeDescription>* vertexInputAttributeDescriptions;
 		//vertex bind data
-		std::vector<VkVertexInputBindingDescription>* vertexInputBindingDescriptions;
+		const std::vector<VkVertexInputBindingDescription>* vertexInputBindingDescriptions;
 		
 		VkViewport								viewport;
 		VkRect2D								scissor;
@@ -65,6 +67,24 @@ namespace VansGraphics
 	};
 
 	//shader独立的绘制参数
+    struct VansGraphicsDrawContextKey final
+    {
+        const VansVKRenderPass* owner=nullptr;
+        VkRenderPass renderPass=VK_NULL_HANDLE;
+        std::uint32_t subpass=0;
+        VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT;
+        VkBool32 sampleShading=VK_FALSE;
+        bool Matches(const GlobalStateData& state) const
+        {
+            return owner==state.renderPassOwner && renderPass==state.currentRenderPass && subpass==state.currentSubpass &&
+                samples==state.rasterizationSamples && sampleShading==state.sampleShadingEnable;
+        }
+        void Adopt(const GlobalStateData& state)
+        {
+            owner=state.renderPassOwner;renderPass=state.currentRenderPass;subpass=state.currentSubpass;
+            samples=state.rasterizationSamples;sampleShading=state.sampleShadingEnable;
+        }
+    };
 	struct DrawStateData
 	{
 		//input_assembly

@@ -139,7 +139,7 @@ bool VansHairSimulation::Initialize(const std::vector<VansHairGuide>& guides,
         if (guide.points.size() < 3 || guide.points.size() > 64)
         { error = "Each hair guide requires 3..64 points"; return false; }
         const auto first = static_cast<std::uint32_t>(next.m_Rest.size());
-        next.m_Guides.push_back({first, static_cast<std::uint32_t>(guide.points.size())});
+        next.m_Guides.push_back({first, static_cast<std::uint32_t>(guide.points.size()), first});
         for (std::uint32_t i = 0; i < guide.points.size(); ++i)
         {
             const auto p = guide.points[i];
@@ -152,6 +152,7 @@ bool VansHairSimulation::Initialize(const std::vector<VansHairGuide>& guides,
             const float freeWeight = 1 - attachment;
             next.m_ShapeCompliance.push_back(settings.shapeCompliance * freeWeight * freeWeight);
             next.m_InvMass.push_back(attachment == 1.0f ? 0.0f : 1.0f);
+            if (attachment == 1.0f) next.m_Guides.back().lastPinned = first + i;
             if (i > 0)
             {
                 const auto delta = p - guide.points[i - 1];
@@ -173,6 +174,7 @@ bool VansHairSimulation::Initialize(const std::vector<VansHairGuide>& guides,
     }
     const auto count = next.m_Rest.size();
     next.m_Positions.resize(count);
+    next.m_PreviousStepPositions.resize(count);
     next.m_PresentationPositions.resize(count);
     next.m_Velocities.resize(count, glm::vec3(0.0f));
     next.m_BeforeStep.resize(count);
@@ -192,10 +194,11 @@ void VansHairSimulation::Reset(const std::vector<glm::mat4>& attachments)
         for (std::uint32_t i = 0; i < m_Guides[g].count; ++i)
         {
             const auto p = m_Guides[g].first + i;
-            m_Positions[p] = m_Targets[p] = m_PreviousTargets[p] = Point(attachments[g], m_Rest[p]);
+            m_Positions[p] = m_PreviousStepPositions[p] = m_Targets[p] = m_PreviousTargets[p] = Point(attachments[g], m_Rest[p]);
             m_Velocities[p] = glm::vec3(0.0f);
         }
     m_Accumulator = 0.0;
+    m_LastStepHadContacts = false;
     m_InitializedPose = true;
     m_Diagnostics.reset = true;
     BuildTransforms(attachments);
@@ -243,7 +246,7 @@ bool VansHairSimulation::Advance(float deltaSeconds, const std::vector<glm::mat4
     m_Accumulator += deltaSeconds;
     // 普通慢帧不能清空发丝惯性。预算不足时增大本帧子步，并继续按实际
     // 子步换算 XPBD 顺应度、阻力和碰撞插值；只有超出稳定子步预算才重置。
-    const double maximumStep = std::max(fixedStep, 1.0 / 60.0);
+    const double maximumStep = std::max(fixedStep, 1.0 / 30.0);
     if (m_Accumulator > maximumStep * m_Settings.maximumSteps)
     {
         // A hitch is a discontinuity, not an unbounded catch-up or a large step.
@@ -267,6 +270,8 @@ bool VansHairSimulation::Advance(float deltaSeconds, const std::vector<glm::mat4
     m_EdgeContactRadii.resize(colliders.size() * m_Positions.size());
     for (std::uint32_t s = 0; s < steps; ++s)
     {
+        m_PreviousStepPositions = m_Positions;
+        const auto contactsBeforeStep = m_Diagnostics.contacts;
         const float alpha = glm::clamp(static_cast<float>(((s + 1) * h - previousRemainder) / deltaSeconds), 0.0f, 1.0f);
         for (std::size_t p = 0; p < m_Positions.size(); ++p)
             m_StepTargets[p] = glm::mix(m_PreviousTargets[p], m_Targets[p], alpha);
@@ -319,23 +324,27 @@ bool VansHairSimulation::Advance(float deltaSeconds, const std::vector<glm::mat4
         m_BeforeStep = m_Positions;
         const double windTime=wind.timeSeconds-m_Accumulator+(s+.5)*h;
         for(const auto& guide:m_Guides)
-        for(std::uint32_t i=0;i<guide.count;++i)
         {
-            const auto p=guide.first+i;
-            if (m_InvMass[p] == 0.0f) m_Positions[p] = m_StepTargets[p];
-            else
+            // 同一短发束共享子步中点气流，避免逐粒子重复六模态湍流求值。
+            const auto& samplePosition=m_BeforeStep[guide.first+guide.count/2];
+            const auto air=wind.VelocityAt({samplePosition.x,samplePosition.y,samplePosition.z},windTime);
+            const glm::vec3 airVelocity{air[0],air[1],air[2]};
+            for(std::uint32_t i=0;i<guide.count;++i)
             {
-                const auto a=guide.first+(i?i-1:0),b=guide.first+std::min(i+1,guide.count-1);
-                auto tangent=m_BeforeStep[b]-m_BeforeStep[a];
-                if(glm::dot(tangent,tangent)<1.e-12f)tangent=m_Targets[b]-m_Targets[a];
-                tangent=glm::normalize(tangent);
-                const auto& position=m_BeforeStep[p];
-                const auto air=wind.VelocityAt({position.x,position.y,position.z},windTime);
-                m_Velocities[p]=AdvanceHairAirDrag(m_Velocities[p],{air[0],air[1],air[2]},tangent,m_Settings.airDrag,step);
-                m_Velocities[p] += m_Settings.gravity * step;
-                m_Positions[p] += m_Velocities[p] * step;
+                const auto p=guide.first+i;
+                if (m_InvMass[p] == 0.0f) m_Positions[p] = m_StepTargets[p];
+                else
+                {
+                    const auto a=guide.first+(i?i-1:0),b=guide.first+std::min(i+1,guide.count-1);
+                    auto tangent=m_BeforeStep[b]-m_BeforeStep[a];
+                    if(glm::dot(tangent,tangent)<1.e-12f)tangent=m_Targets[b]-m_Targets[a];
+                    tangent=glm::normalize(tangent);
+                    m_Velocities[p]=AdvanceHairAirDrag(m_Velocities[p],airVelocity,tangent,m_Settings.airDrag,step);
+                    m_Velocities[p] += m_Settings.gravity * step;
+                    m_Positions[p] += m_Velocities[p] * step;
+                }
+                m_ShapeLambda[p] = glm::vec3(0.0f);
             }
-            m_ShapeLambda[p] = glm::vec3(0.0f);
         }
         for (auto& c : m_Constraints) c.lambda = 0.0f;
         for (std::uint32_t iteration = 0; iteration < m_Settings.iterations; ++iteration)
@@ -362,6 +371,24 @@ bool VansHairSimulation::Advance(float deltaSeconds, const std::vector<glm::mat4
                 m_Positions[c.a] += m_InvMass[c.a] * correction;
                 m_Positions[c.b] -= m_InvMass[c.b] * correction;
                 c.lambda += delta;
+            }
+            if (iteration + 1 == m_Settings.iterations)
+            {
+                // 低迭代的大步长不能及时把头部运动传到整束末端。只在最后一次
+                // 距离求解后前向限制最后固定点之后的自由末梢；夹在固定点之间的
+                // 区段仍由双端 XPBD 求解，避免单向修正拉长另一端的固定边。
+                // 后续粒子和整边接触仍最后投影，不能为长度限制把发束拉回身体内。
+                constexpr float maximumFreeStretch = 1.08f;
+                for (const auto& segment : m_RestSegments)
+                {
+                    const auto a = segment.point, b = a + 1;
+                    if (a < m_Guides[segment.guide].lastPinned || m_InvMass[b] == 0.0f) continue;
+                    const auto difference = m_Positions[b] - m_Positions[a];
+                    const float lengthSquared = glm::dot(difference, difference);
+                    const float limit = segment.length * maximumFreeStretch;
+                    if (lengthSquared > limit * limit)
+                        m_Positions[b] = m_Positions[a] + difference * (limit / std::sqrt(lengthSquared));
+                }
             }
             for (std::size_t p = 0; p < m_Positions.size(); ++p)
             {
@@ -439,6 +466,60 @@ bool VansHairSimulation::Advance(float deltaSeconds, const std::vector<glm::mat4
                     ++m_Diagnostics.contacts;
                 }
             }
+        // Contact must not undo the coarse solver's length bound. Follow the
+        // free suffix once, rotating a shortened segment around its fixed
+        // parent onto the capsule tangent instead of applying another radial
+        // contact correction that lengthens this segment and its neighbours.
+        for (const auto& segment : m_RestSegments)
+        {
+            const auto a = segment.point, b = a + 1;
+            if (a < m_Guides[segment.guide].lastPinned || m_InvMass[b] == 0.0f) continue;
+            const float limit = segment.length * 1.08f;
+            const auto origin = m_Positions[a];
+            auto direction = m_Positions[b] - origin;
+            const float lengthSquared = glm::dot(direction, direction);
+            if (lengthSquared <= limit * limit) continue;
+            direction /= std::sqrt(lengthSquared);
+            for (unsigned pass = 0; pass < 4; ++pass)
+            {
+                bool corrected = false;
+                for (std::size_t ci = 0; ci < colliders.size(); ++ci)
+                {
+                    const auto& capsule = m_StepCapsules[ci];
+                    float u = 0, v = 0;
+                    ClosestSegments(origin, origin + direction * limit, capsule.a, capsule.b, u, v);
+                    const auto center = glm::mix(capsule.a, capsule.b, v);
+                    const auto toward = center - origin;
+                    const float distanceSquared = glm::dot(toward, toward);
+                    const float radius = m_EdgeContactRadii[ci * m_Positions.size() + a];
+                    const auto separation = origin + direction * (limit * u) - center;
+                    if (glm::dot(separation, separation) >= radius * radius ||
+                        distanceSquared <= radius * radius) continue;
+                    const float distance = std::sqrt(distanceSquared);
+                    const auto axis = toward / distance;
+                    auto tangent = direction - axis * glm::dot(direction, axis);
+                    float tangentSquared = glm::dot(tangent, tangent);
+                    if (tangentSquared < 1.e-12f)
+                    {
+                        tangent = m_StepTargets[b] - origin;
+                        tangent -= axis * glm::dot(tangent, axis);
+                        tangentSquared = glm::dot(tangent, tangent);
+                        if (tangentSquared < 1.e-12f)
+                        {
+                            tangent = glm::cross(axis, std::abs(axis.z) < .9f ? glm::vec3(0,0,1) : glm::vec3(0,1,0));
+                            tangentSquared = glm::dot(tangent, tangent);
+                        }
+                    }
+                    const float sine = std::min(1.f, radius / distance);
+                    direction = axis * std::sqrt(std::max(0.f, 1.f - sine * sine)) +
+                        tangent * (sine / std::sqrt(tangentSquared));
+                    corrected = true;
+                }
+                if (!corrected) break;
+            }
+            m_Positions[b] = origin + direction * limit;
+        }
+        m_LastStepHadContacts = m_Diagnostics.contacts != contactsBeforeStep;
         const float damping = std::exp(-m_Settings.damping * step);
         for (std::size_t p = 0; p < m_Positions.size(); ++p)
         {
@@ -459,19 +540,21 @@ bool VansHairSimulation::Advance(float deltaSeconds, const std::vector<glm::mat4
 
 void VansHairSimulation::BuildTransforms(const std::vector<glm::mat4>& attachments)
 {
-    // Transport the complete guide from its last fixed tick to the current
-    // attachment. Presentation must never overwrite the integrator's roots:
-    // moving only the pinned points creates a fractional-tick length impulse.
+    // 只插值表现，不回写积分状态。接触步保留最新投影，防止插值重新穿入碰撞体。
+    const float alpha=m_LastStepHadContacts?1.0f:
+        glm::clamp(static_cast<float>(m_Accumulator/m_Settings.fixedStep),0.0f,1.0f);
     for (const auto& guide : m_Guides)
     {
         const auto first = guide.first;
-        const auto sampled = m_Positions[first + 1] - m_Positions[first];
+        const auto sampledRoot=glm::mix(m_PreviousStepPositions[first],m_Positions[first],alpha);
+        const auto sampled = glm::mix(m_PreviousStepPositions[first+1],m_Positions[first+1],alpha)-sampledRoot;
         const auto current = m_Targets[first + 1] - m_Targets[first];
         const auto rotation = glm::dot(sampled, sampled) > 1e-12f && glm::dot(current, current) > 1e-12f
             ? glm::rotation(glm::normalize(sampled), glm::normalize(current)) : glm::quat(1,0,0,0);
         for (std::uint32_t i = 0; i < guide.count; ++i)
             m_PresentationPositions[first + i] = m_InvMass[first + i] == 0.0f ? m_Targets[first + i]
-                : m_Targets[first] + rotation * (m_Positions[first + i] - m_Positions[first]);
+                : m_Targets[first] + rotation *
+                    (glm::mix(m_PreviousStepPositions[first+i],m_Positions[first+i],alpha)-sampledRoot);
     }
     m_Diagnostics.maximumStretchRatio = 1.0f;
     for (std::size_t segment = 0; segment < m_RestSegments.size(); ++segment)

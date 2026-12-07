@@ -66,7 +66,8 @@ namespace VansGraphics
 					|| type == VansAnimGraphNodeType::LimbIK
 					|| type == VansAnimGraphNodeType::ChainIK
 					|| type == VansAnimGraphNodeType::PoseCheckpoint
-					|| type == VansAnimGraphNodeType::RotationDistribution)
+					|| type == VansAnimGraphNodeType::RotationDistribution
+				|| type == VansAnimGraphNodeType::SplineIK)
 				{
 					error = "Pose Graph '" + graphName
 						+ "' cannot contain target procedural nodes";
@@ -97,7 +98,8 @@ namespace VansGraphics
 				|| type == VansAnimGraphNodeType::LimbIK
 				|| type == VansAnimGraphNodeType::ChainIK
 				|| type == VansAnimGraphNodeType::PoseCheckpoint
-				|| type == VansAnimGraphNodeType::RotationDistribution)
+				|| type == VansAnimGraphNodeType::RotationDistribution
+				|| type == VansAnimGraphNodeType::SplineIK)
 			{
 				error = "Final Composition Graph '" + graphName
 					+ "' cannot contain procedural target nodes";
@@ -728,6 +730,27 @@ namespace VansGraphics
 					{
 						error = "Limb IK node in Graph '" + graph.name + "' has invalid chains or settings";
 						return false;
+					}
+				}
+				else if (node->GetType() == VansAnimGraphNodeType::SplineIK)
+				{
+					const auto& spline = *static_cast<const AnimGraphSplineIKNode*>(node.get());
+					const auto& settings = spline.m_Settings;
+					if (spline.m_SplineChainId.empty() || spline.m_ControlPoints.empty() || spline.m_ControlPoints.size() > 15
+						|| !finiteWeight(settings.weight) || !std::isfinite(settings.positionTolerance) || settings.positionTolerance <= 0
+						|| !std::isfinite(settings.rollDegrees) || !std::isfinite(settings.startTwistDegrees) || !std::isfinite(settings.endTwistDegrees)
+						|| !hasParameter(spline.m_WeightParameter, AnimatorParamType::Float, true)
+						|| !hasParameter(spline.m_RollParameter, AnimatorParamType::Float, true)
+						|| !hasParameter(spline.m_StartTwistParameter, AnimatorParamType::Float, true)
+						|| !hasParameter(spline.m_EndTwistParameter, AnimatorParamType::Float, true))
+					{ error = "Spline IK requires a profile, 1-15 external points, finite settings and typed Float parameters"; return false; }
+					for (const auto& point : spline.m_ControlPoints)
+					{
+						if (!validateGoal(point, false, "Spline control point")) return false;
+						if (!point.goalId.empty() || !point.rotationParameter.empty() || !point.poleBoneName.empty()
+							|| glm::length(point.poleOffsetLocal) > 0 || point.fixedRotationWeight != 0
+							|| glm::length(point.fixedRotationModel - glm::quat(1, 0, 0, 0)) > 1.e-6f)
+						{ error = "Spline points consume position only; clear goal/Pole/rotation fields"; return false; }
 					}
 				}
 				else if (node->GetType() == VansAnimGraphNodeType::ChainIK)

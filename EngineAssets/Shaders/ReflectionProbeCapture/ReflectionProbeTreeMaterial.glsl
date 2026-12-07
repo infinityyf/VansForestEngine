@@ -14,6 +14,6 @@ vec4 ShadeCaptureTree(vec3 worldPosition, vec3 geometricNormal, vec3 N, vec3 alb
         thinLeaf ? max(leaf.scattering.z, 0.0) : 1.0, thinLeaf);
     vec3 radiance = ShadeCaptureSurface(worldPosition, geometricNormal, N, baseColor,
         clamp(roughness, 0.045, 1.0), thinLeaf ? 0.0 : clamp(metallic, 0.0, 1.0),
-        clamp(ao, 0.0, 1.0), footprint, foliage, sunVisibility);
+        clamp(ao, 0.0, 1.0), footprint, foliage, sunVisibility, vec3(0.04));
     return vec4(max(radiance, vec3(0.0)), 1.0);
 }

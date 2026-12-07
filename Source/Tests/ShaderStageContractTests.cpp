@@ -2,6 +2,7 @@
 #define VK_NO_PROTOTYPES
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
+#include "../EngineCore/RenderCore/VansMaterial.h"
 #include "../EngineCore/RenderCore/VansShaderPrograms.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneShaderPrograms.h"
 #include "../EngineCore/AssetCore/Importers/Shader/VansShaderArtifactCache.h"
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 
 namespace
 {
@@ -140,7 +142,7 @@ struct EditorPort final : Vans::EditorAPI::IShaderEditorAPI
         const Vans::EditorAPI::ShaderCandidatePackage& package) override
     {
         std::map<VkShaderStageFlagBits, std::vector<uint32_t>> stages;
-        for (const auto& stage : package.stages) stages[m_ShaderTypeMap.at(stage.stage)] = stage.spirv;
+        for (const auto& stage : package.stages) stages[ResolveVulkanShaderStage(stage.stage)] = stage.spirv;
         Vans::EditorAPI::ShaderCandidateApplyResult result;
         result.programId = package.programId; result.sourceRevision = package.sourceRevision;
         result.applied = VansShaderManager::Get().ApplyCompiledShaderCandidate(package.programId, stages, result.error);
@@ -149,6 +151,97 @@ struct EditorPort final : Vans::EditorAPI::IShaderEditorAPI
         return result;
     }
 };
+
+void CheckUndeclaredShadowReloadBoundary(VkDevice device, const fs::path& directory)
+{
+    fs::create_directories(directory);
+    const auto vertex = directory / "Shadow.vert";
+    const auto fragment = directory / "Shadow.frag";
+    const auto write = [](const fs::path& path, std::string_view source)
+    {
+        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+        stream << source;
+        stream.close();
+        Check(static_cast<bool>(stream), "Cannot write undeclared Shadow reload source");
+    };
+    write(vertex, "#version 450\nvoid main(){gl_Position=vec4(0.0,0.0,0.0,1.0);}\n");
+    write(fragment, "#version 450\nvoid main(){}\n");
+    VansShaderEntry entry;
+    entry.name = "UndeclaredShadowReload";
+    entry.assetGuid = "21000000-0000-4000-8000-000000000003";
+    entry.relativePath = directory.generic_string();
+    entry.artifactRoot = directory / "Artifacts";
+    entry.colorAttachmentCount = 0;
+    entry.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT, vertex.filename().string()},
+        {VK_SHADER_STAGE_FRAGMENT_BIT, fragment.filename().string()}};
+    // 真实注册/编译的 reference 与 alias 起初使用相同顶点程序；后续逐个合法热改，
+    // 验证位置证明在资源 owner 更新，旧不可变 record 仍保留原含义。
+    auto reference=entry;reference.name="Shadow";
+    reference.assetGuid="21000000-0000-4000-8000-000000000005";
+    auto& manager = VansShaderManager::Get();
+    std::string error;
+    const bool installed = manager.InstallProjectShaderPrograms({reference,entry}, device, true, error);
+    Check(installed, error.c_str());
+    auto* shader = manager.FindGraphicsShader(entry.name);
+    Check(shader && manager.FindShaderEntry(entry.name)->materialPasses.empty(),
+        "Undeclared Shadow fixture unexpectedly exports a material pass");
+    VansMaterial material;
+    material.SetPassShader(VansPass::SHADOW, shader);
+    const auto binding = material.GetShadowPassBinding();
+    Check(binding && binding->shader == shader && binding->instancedDrawEligible && binding->builtinShadowPosition,
+        "Explicit undeclared Shadow binding was not published");
+    VansMaterial alias;
+    alias.SetPassShader(VansPass::PUNCTUAL_SHADOW,shader);
+    Check(alias.GetPunctualShadowPassBinding()==binding,
+        "Loaded shader did not own the canonical record shared by different materials and passes");
+    const auto originalHash = shader->GetShaderBinaryHash();
+    std::map<VkShaderStageFlagBits, VkShaderModule> originalModules;
+    for (const auto& [stage, module] : shader->m_ShaderModuleDataMap)
+        originalModules.emplace(stage, module.m_ShaderModule);
+    Vans::VansShaderCompiler compiler;
+    const auto compile = [&]
+    {
+        Vans::VansShaderCompileRequest request;
+        request.programId = entry.name; request.sourceFolder = directory; request.artifactRoot = entry.artifactRoot;
+        const bool resolved = Vans::VansShaderCompiler::ResolveProgramStages(directory,
+            {vertex.filename(), fragment.filename()}, request.stages, error);
+        Check(resolved, error.c_str());
+        const auto result = compiler.Compile(compiler.CaptureInputs(request));
+        Check(result.success, "Undeclared Shadow candidate did not compile");
+        std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>> stages;
+        for (const auto& stage : result.stages) stages.emplace(ResolveVulkanShaderStage(stage.stage), stage.spirv);
+        return stages;
+    };
+    write(vertex, "#version 450\nlayout(push_constant) uniform CandidatePush{float offset;} candidatePush;\n"
+        "void main(){gl_Position=vec4(candidatePush.offset,0.0,0.0,1.0);}\n");
+    const auto incompatible = compile();
+    Check(!manager.ApplyCompiledShaderCandidate(entry.name, incompatible, error) &&
+        error == "Shader interface differs from the active material pass" && shader->GetShaderBinaryHash() == originalHash,
+        "Undeclared bound Shadow accepted an in-place push-constant ABI change");
+    for (const auto& [stage, module] : shader->m_ShaderModuleDataMap)
+        Check(originalModules.at(stage) == module.m_ShaderModule, "Rejected Shadow candidate replaced an active module");
+    write(vertex, "#version 450\nvoid main(){gl_Position=vec4(0.25,0.0,0.0,1.0);}\n");
+    const auto compatible = compile();
+    Check(manager.ApplyCompiledShaderCandidate(entry.name, compatible, error) && error.empty() &&
+        shader->GetShaderBinaryHash() != originalHash && material.GetShadowPassBinding() != binding &&
+        binding->shader == shader && binding->instancedDrawEligible && binding->builtinShadowPosition &&
+        shader->GetPushConstantSize() == 0,
+        "Compatible position-changing Shadow reload failed or overwrote its previous immutable proof");
+    const auto changed=material.GetShadowPassBinding();
+    Check(changed && !changed->builtinShadowPosition && changed==alias.GetPunctualShadowPassBinding(),
+        "A legal custom position change retained builtin bounds qualification or missed an alias material");
+    Check(manager.ApplyCompiledShaderCandidate(reference.name,compatible,error) && error.empty(),
+        "Compatible registered reference reload was rejected");
+    const auto requalified=material.GetShadowPassBinding();
+    Check(requalified && requalified!=changed && requalified->builtinShadowPosition && !changed->builtinShadowPosition &&
+        binding->builtinShadowPosition && alias.GetPunctualShadowPassBinding()==requalified,
+        "Reference-program reload did not refresh dependent alias proof while preserving old records");
+    material.SetPassShader(VansPass::SHADOW,nullptr);
+    alias.SetPassShader(VansPass::PUNCTUAL_SHADOW,nullptr);
+    Check(binding->shader==shader && binding->instancedDrawEligible,
+        "Removing every material relation destroyed the shader-owned record");
+    std::cout << "UNDECLARED_SHADOW_HOT_RELOAD_ABI_PASS no_exports push_rejected compatible_applied shader_owned_record position_requalified old_records_retained\n";
+}
 
 void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directory)
 {
@@ -276,10 +369,24 @@ bool TestShaderStageSharingContract()
         for (const auto& entry : entries) manager.RegisterShader(entry);
         Check(manager.LoadAll(engine.generic_string() + "/", temporary.path / "CanonicalCache", native.device),
             "Canonical authoring load failed");
+        {
+            const auto lightingEntry = MakeGIOffscreenLightingShaderEntry(false);
+            const auto worldLightingEntry = MakeGIOffscreenLightingShaderEntry(true);
+            auto lighting = manager.LoadBuiltInComputeInstance(lightingEntry, native.device);
+            auto worldLighting = manager.LoadBuiltInComputeInstance(worldLightingEntry, native.device);
+            Check(lighting && worldLighting &&
+                lighting->GetPipelineProgramDesc().name == "GIOffscreenLighting" &&
+                worldLighting->GetPipelineProgramDesc().name == "GIOffscreenWorldLighting" &&
+                lighting->GetShaderBinaryHash() != worldLighting->GetShaderBinaryHash(),
+                "Offscreen lighting variants shared the same program or compiled artifact");
+            Check(!manager.FindShaderEntry(lightingEntry.name) && !manager.FindShaderEntry(worldLightingEntry.name),
+                "Offscreen lighting instance escaped its bake scope");
+        }
         const auto canonical = ReadPrograms();
         manager.Clear();
         std::cout << "SHADER_CANONICAL_BASELINE_PASS programs=" << ProgramNames.size() << '\n';
         Vans::VansShaderCompiler compiler;
+        std::unordered_map<std::string, std::set<fs::path>> expectedCookInputs;
         for (const auto& entry : entries)
         {
             const bool compute = entry.kind == VansManagedShaderKind::Compute;
@@ -321,6 +428,7 @@ bool TestShaderStageSharingContract()
                 const auto destination = sources / relative;
                 fs::create_directories(destination.parent_path());
                 fs::copy_file(source, destination, fs::copy_options::overwrite_existing);
+                expectedCookInputs[entry.name].insert(fs::weakly_canonical(destination));
             }
             manager.RegisterShader(entry);
         }
@@ -344,9 +452,14 @@ bool TestShaderStageSharingContract()
                 files.emplace_back(stage.second);
             std::string error;
             Vans::VansShaderArtifactSelection selection;
+            std::vector<fs::path> sourceInputs;
             const bool ready = PrepareShaderProgramForCook(entry.name, sources / entry.relativePath, files,
-                sources / "EngineAssets/Shaders", cache, selection, error);
+                sources / "EngineAssets/Shaders", cache, selection, error, &sourceInputs);
             Check(ready, error.c_str());
+            std::set<fs::path> actual;
+            for (const auto& source : sourceInputs)
+                actual.insert(fs::weakly_canonical(source));
+            Check(actual == expectedCookInputs.at(entry.name), "Cook did not return its exact stage and include inputs");
             return selection;
         };
         std::vector<Vans::VansShaderArtifactSelection> frozenCook;
@@ -380,6 +493,7 @@ bool TestShaderStageSharingContract()
         Check(port.applied == std::set<std::string>(ProgramNames.begin(), ProgramNames.end()), "Shared source edit did not reload all programs");
         Check(ReadPrograms() == original, "Comment-only reload changed shader bytes");
         CheckProjectMaterialReloadRecovery(native.device, temporary.path / "MaterialRecovery");
+        CheckUndeclaredShadowReloadBoundary(native.device, temporary.path / "UndeclaredShadow");
         std::string error;
         const auto cooked = temporary.path / "Cooked";
         for (std::size_t i = 0; i < entries.size(); ++i)

@@ -1,21 +1,17 @@
 #pragma once
-#include "AmbientOcclusionCore/VansGTAO.h"
 #include "../MaterialCore/VansHairMaterialParameters.h"
 #include "../MaterialCore/VansClothMaterialParameters.h"
 #include "../MaterialCore/VansTreeLeafMaterialParameters.h"
-#include "VulkanCore/VansVKGIReceiverVisibility.h"
-#include "VulkanCore/VansVKAmbientSkyCache.h"
-#include "VulkanCore/VansVKSSGI.h"
-#include "SkyLightingCore/VansSkyLighting.h"
 #include "GICore/VansGIVoxelMaterial.h"
 
+#include "VansMaterialPassBinding.h"
 #include "VulkanCore/VansShader.h"
 
 #include "VulkanCore/VansTexture.h"
 
 #include "VulkanCore/VansVKBuffer.h"
 
-#include "VansRuntimeRenderTextureManager.h"
+#include "TextureStreaming/VansTextureViewChangeSink.h"
 
 #include "VulkanCore/VansVKDescriptorManager.h"
 #include "VulkanCore/VansVKBindlessTextureTable.h"
@@ -28,7 +24,6 @@
 
 #include "VansAsset.h"
 
-#include "VansPostProcessProfile.h"
 #include "VansRenderRuntimeConfig.h"
 
 #include <vector>
@@ -44,6 +39,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include <variant>
 
@@ -54,90 +50,12 @@ using namespace VansGraphics;
 namespace VansGraphics
 
 {
+	class VansRenderNode;
+    struct VansMaterialContentPublication;
+    struct VansMaterialContentEvents;
+    enum class VansMaterialTextureDomain : std::size_t { Bindless=0,Owned=1 };
 
 
-
-	struct alignas(16) ScreenSpaceShadowParamsGPU
-
-	{
-
-		glm::vec4 screenSize = glm::vec4(0.0f);
-
-		glm::vec4 punctualRayParams = glm::vec4(12.0f, 0.10f, 0.020f, 64.0f); // x=max distance, y=thickness, z=normal bias, w=max steps
-
-		glm::vec4 directionalRayParams = glm::vec4(1.75f, 0.080f, 0.020f, 48.0f); // x=max distance, y=thickness, z=normal bias, w=max steps
-
-		glm::vec4 fadeParams = glm::vec4(32.0f, 70.0f, 1.0f, 0.95f); // x=edge fade pixels, y=directional depth fade, z=directional strength, w=punctual strength
-
-	};
-
-	static_assert(sizeof(ScreenSpaceShadowParamsGPU) == 64, "Screen-space shadow parameter layout must match GLSL");
-
-	struct VansScreenSpacePunctualShadowSettings
-	{
-		float maxTraceDistance = 12.0f;
-		float thickness = 0.10f;
-		float normalBias = 0.020f;
-		uint32_t maxSteps = 64;
-		float strength = 0.95f;
-	};
-
-
-
-	// ============================================================
-
-	// Well-known render-pass name constants.
-
-	// Each engine render pass queries the material for its unique pass name.
-
-	// ============================================================
-
-	namespace VansPass
-
-	{
-
-		static constexpr const char* GBUFFER          = "gbuffer";          // opaque GBuffer fill
-
-		static constexpr const char* SHADOW           = "shadow";           // 级联阴影图
-
-		static constexpr const char* PUNCTUAL_SHADOW  = "punctualShadow";   // 点光/聚光阴影
-
-		static constexpr const char* FORWARD_OPAQUE_PRE_ATMOSPHERE = "forwardOpaquePreAtmosphere";
-
-		static constexpr const char* FORWARD_TRANSPARENT = "transparent";   // forward transparent
-		static constexpr const char* TRANSPARENCY_CAPTURE = "transparencyCapture";
-        static constexpr const char* HAIR_QUERY_CAPTURE = "hairQueryCapture";
-        static constexpr const char* HAIR_QUERY_CAPTURE_SKY = "hairQueryCaptureSky";
-
-
-		static constexpr const char* DEFERRED         = "deferred";         // deferred lighting resolve
-
-		static constexpr const char* POST_PROCESS     = "postProcess";      // post-processing
-
-
-		static constexpr const char* HAIR_VISIBILITY  = "hairVisibility";
-
-
-		static constexpr const char* HAIR_LIGHTING    = "hairLighting";
-		static constexpr const char* HAIR_LIGHTING_SKY = "hairLightingSky";
-        static constexpr const char* HAIR_LIGHTING_MEDIA = "hairLightingMedia";
-        static constexpr const char* HAIR_LIGHTING_MEDIA_SKY = "hairLightingMediaSky";
-
-		static constexpr const char* HAIR_COMPOSITE   = "hairComposite";
-
-		// future
-
-		static constexpr const char* VELOCITY         = "velocity";
-
-		static constexpr const char* PRE_DEPTH        = "preDepth";
-
-
-
-		static constexpr const char* DECAL_MODIFIER    = "decalModifier";
-		static constexpr const char* ROAD_DECAL_MODIFIER = "roadDecalModifier";
-		static constexpr const char* SPLINE_DECAL_MODIFIER = "splineDecalModifier";
-
-	}
 
 	class VansPBRMaterial;
 
@@ -213,7 +131,8 @@ namespace VansGraphics
 
 	static constexpr int VANS_CUSTOM_MATERIAL_VEC4_COUNT = 8;
 
-	static constexpr int VANS_CUSTOM_MATERIAL_TEXTURE_COUNT = 5;
+	// Four ivec indices and four scalar indices in values[5]; payload ABI is unchanged.
+	static constexpr int VANS_CUSTOM_MATERIAL_TEXTURE_COUNT = 8;
 
 	using VansMaterialParameterValue = std::variant<
 		std::monostate,
@@ -305,19 +224,25 @@ namespace VansGraphics
 
 
 
-	class VansMaterialManager
+	class VansSceneAssetRegistry;
+
+	class VansMaterialManager : public IVansTextureViewChangeSink
 
 	{
 
 		friend class VansMaterial;
 
 		friend class VansRenderNode;
-		friend class VansVKDevice;
+        friend class VansScene;
 
 
 
 
 	private:
+        // Scene's stable-ID reference owner publishes a unique active roster.
+        // External arbitrary input continues through the checked public capture.
+        VansRenderMaterialFrameData CaptureUniqueOwnerRenderMaterialFrameData(
+            const std::vector<VansMaterial*>& activeMaterials);
 		struct RuntimeMaterialInstance
 		{
 			std::unique_ptr<VansMaterial> material;
@@ -366,123 +291,20 @@ namespace VansGraphics
 
 	public:
 
-		static constexpr const char* RT_GTAO_RAW = "Runtime.GTAO.Raw";
-        static constexpr const char* RT_GTAO_DEPTH = "Runtime.GTAO.Depth";
-        static constexpr const char* RT_GTAO_EDGES = "Runtime.GTAO.Edges";
-
-		// Luminance first/second moments are ping-ponged with the temporal GI
-		// history. They provide an explicit variance estimate for rejection and
-		// clamping instead of deriving it only from the current 3x3 neighborhood.
-		// RGBA32F：xyz 世界坐标；w 为 SSGISurface.glsl 定义的法线/材质整数数值。
-
-		static constexpr const char* RT_HZB_RESULT = "Runtime.HZB.Result";
-
-		static constexpr const char* RT_HZB_OCCLUSION_RESULT = "Runtime.HZB.OcclusionResult";
-
-		static constexpr const char* RT_SCREEN_SPACE_SHADOW_RESULT = "Runtime.ScreenSpaceShadow.Result";
-		static constexpr const char* RT_CASCADE_SHADOW_MIN_MAX = "Runtime.CascadeShadow.MinMax";
-
-		static constexpr const char* RT_PUNCTUAL_SHADOW_DEBUG_PREVIEW = "Runtime.PunctualShadow.DebugPreview";
-
-
-		static constexpr const char* RT_SSR_HIT_DISTANCE = "Runtime.SSR.HitDistance";
-
-		static constexpr const char* RT_SSR_RESULT = "Runtime.SSR.Result";
-
-		static constexpr const char* RT_SSRAA_RESULT_A = "Runtime.SSR.AA.ResultA";
-		static constexpr const char* RT_SSR_SURFACE_A = "Runtime.SSR.AA.SurfaceA";
-		static constexpr const char* RT_SSR_SURFACE_B = "Runtime.SSR.AA.SurfaceB";
-
-		static constexpr const char* RT_SSRAA_RESULT_B = "Runtime.SSR.AA.ResultB";
-
-		static constexpr const char* RT_SSRAA_RESULT = "Runtime.SSR.AA.Result";
-
-		static constexpr const char* RT_GTAO_RESULT = "Runtime.GTAO.Result";
-        VkDescriptorSetLayout m_GTAODepthSetLayout = VK_NULL_HANDLE;
-        std::vector<VkDescriptorSet> m_GTAODepthDescriptorSets;
-        VkDescriptorSetLayout m_GTAOMainSetLayout = VK_NULL_HANDLE;
-        std::vector<VkDescriptorSet> m_GTAOMainDescriptorSets;
-        VkDescriptorSetLayout m_GTAODenoiseSetLayout = VK_NULL_HANDLE;
-        std::vector<VkDescriptorSet> m_GTAODenoiseDescriptorSets;
-        VansComputeShader* m_GTAODepthShader = nullptr;
-        VansComputeShader* m_GTAOMainShader = nullptr;
-        VansComputeShader* m_GTAODenoiseShader = nullptr;
-        VansGTAOParameters m_GTAOParameters;
-
-
-		static constexpr const char* RT_RECT_LIGHT_EMISSIVE = "Runtime.RectLight.EmissiveArray";
-
-
-
-
-
-
-
-
-
-
-
-		static constexpr const char* RT_EXPOSURE_LUMINANCE   = "Runtime.PostProcess.Exposure.Luminance";
-		static constexpr const char* RT_EXPOSURE_CURRENT     = "Runtime.PostProcess.Exposure.Current";
-		static constexpr const char* RT_UPSCALER_EXPOSURE    = "Runtime.Upscaler.ExposureMultiplier";
-
-
-
-
-		static constexpr const char* RT_BLOOM_PREFILTER     = "Runtime.PostProcess.Bloom.Prefilter";
-
-		static constexpr const char* RT_BLOOM_MIP0          = "Runtime.PostProcess.Bloom.Mip0";         // 1/2 鍒嗚鲸鐜?
-
-		static constexpr const char* RT_BLOOM_MIP1          = "Runtime.PostProcess.Bloom.Mip1";         // 1/4 鍒嗚鲸鐜?
-
-		static constexpr const char* RT_BLOOM_MIP2          = "Runtime.PostProcess.Bloom.Mip2";         // 1/8 鍒嗚鲸鐜?
-
-		static constexpr const char* RT_BLOOM_MIP3          = "Runtime.PostProcess.Bloom.Mip3";         // 1/16 鍒嗚鲸鐜?
-
-		static constexpr const char* RT_BLOOM_UP_MIP0       = "Runtime.PostProcess.Bloom.Upsample.Mip0"; // 1/2 resolved bloom
-		static constexpr const char* RT_BLOOM_UP_MIP1       = "Runtime.PostProcess.Bloom.Upsample.Mip1"; // 1/4 resolved bloom
-		static constexpr const char* RT_BLOOM_UP_MIP2       = "Runtime.PostProcess.Bloom.Upsample.Mip2"; // 1/8 resolved bloom
-
-		static constexpr const char* RT_BLOOM_BASE          = "Runtime.PostProcess.Bloom.Base";
-		static constexpr const char* RT_BLOOM_RESULT        = "Runtime.PostProcess.Bloom.Result";
-		static constexpr const char* RT_DOF_RESULT          = "Runtime.PostProcess.DOF.Result";
-
-
-
-		bool RegisterRuntimeRenderTexture(const std::string& name, VansTexture* texture, bool replaceExisting = true);
-
-
-
-		VansTexture* GetRuntimeRenderTexture(const std::string& name) const;
-
-
-
-		bool RemoveRuntimeRenderTexture(const std::string& name);
-
-
-
-
-
-		void ClearRuntimeRenderTextures();
-
-		// Releases only render-size-dependent transient resources. Scene materials,
-		// fixed lookup textures, and global bindless state remain valid.
-		void ClearResolutionDependentRenderData(VkDevice device);
-
-		// Releases the ambient-sky cache resources without disturbing other
-		// resolution-dependent GI and post-process resources.
-
-
-
-
-
-
-
-
+        void PrepareLightingLookupTextures(VansVKCommandBuffer& maintenance);
+        void PrepareSceneMaterials(VansSceneAssetRegistry& assets, std::size_t runtimeInstanceCapacity,
+            VkDevice device, VansVKCommandBuffer& maintenance);
+        void WriteGlobalDescriptorBindings(VansVKDescriptorManager& descriptors,
+            VkDescriptorSet globalSet, std::uint32_t slot) const;
+        VkDescriptorBufferInfo HairMaterialBinding(std::uint32_t slot) const;
 		void ClearScenePBRData(VkDevice device);
 
 		// Main-only CPU staging; GPU buffers are uploaded from the published frame on RT.
 		bool FlushMaterialPayload(VansMaterial& material);
+        void RegisterMaterialContentObserver(VansMaterial& material);
+        void UnregisterMaterialContentObserver(std::uint64_t materialIdentity);
+        void ResetMaterialContentObservers();
+        std::vector<std::uint64_t> ConsumeChangedMaterialContents();
         void RegisterGIVoxelMaterial(const VansPBRMaterial& material);
         void UnregisterGIVoxelMaterial(const VansPBRMaterial& material);
         // 只在 Main 或 Main 已暂停的场景/维护事务中取作者快照；普通 RT 帧使用发布的 frame data。
@@ -522,11 +344,12 @@ namespace VansGraphics
 
 		bool ReplaceGlobalBindlessTexture(std::size_t textureIndex, VansTexture* texture);
 		bool HasGlobalBindlessSlot(std::size_t index) const;
+		std::optional<std::size_t> GetPreparedClothTextureBase(const VansClothMaterial& cloth) const;
 		int FindCustomTextureBindingIndex(const VansMaterial& material, int slot) const;
 		bool UsesBindlessTexture(const VansTexture& texture) const;
 		bool ReplacePbrTextureBindings(const VansPBRMaterial& material,
 			const std::array<VansTexture*, 5>& before, const std::array<VansTexture*, 5>& after);
-		void MarkBindlessImageChanged(VansTexture& texture, bool contentChanged = false);
+		void OnTextureViewChanged(VansTexture& texture, bool contentChanged) override;
 		void InitializeGlobalTextureBindings(std::vector<VansTexture*> textures);
 		void InvalidateGlobalBindlessReplicas();
 		bool ApplyGlobalBindlessBindings(VkDevice device, VkDescriptorSet set, std::uint32_t slot);
@@ -541,53 +364,6 @@ namespace VansGraphics
 			const std::vector<VansMaterialTextureBinding>& bindings);
 		bool BindlessTextureViewSamplesImage(const VansVKBindlessTextureTable& view, VkImageView image) const;
 
-		VansScreenSpacePunctualShadowSettings GetScreenSpacePunctualShadowSettings() const;
-
-		void ApplyScreenSpacePunctualShadowSettings(const VansScreenSpacePunctualShadowSettings& settings);
-
-		void SetScreenSpaceShadowExtent(uint32_t width, uint32_t height);
-
-
-
-
-
-
-		//HIZ
-
-		std::vector<VkDescriptorSetLayout> m_HZBTexSetLayouts;
-
-		std::vector<VkDescriptorSet> m_HZBDescriptorSets;
-
-		std::vector<VkDescriptorSetLayout> m_OcclusionHZBTexSetLayouts;
-
-		std::vector<VkDescriptorSet> m_OcclusionHZBDescriptorSets;
-
-
-
-		//SSR
-
-		VkDescriptorSetLayout m_SSRTraceSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet> m_SSRTraceDescriptorSets;
-		VansVKBuffer m_SSRRayListBuffer;
-		VansVKBuffer m_SSRTraceControlBuffer;
-
-
-
-		VkDescriptorSetLayout m_ScreenSpaceShadowSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet> m_ScreenSpaceShadowDescriptorSets;
-		VkDescriptorSetLayout m_CascadeShadowMinMaxSetLayout = VK_NULL_HANDLE;
-		std::vector<VkDescriptorSet> m_CascadeShadowMinMaxDescriptorSets;
-		uint32_t m_CascadeShadowMinMaxMipCount = 0;
-
-		VansVKBuffer m_ScreenSpaceShadowParamsCBBuffer;
-
-		ScreenSpaceShadowParamsGPU m_ScreenSpaceShadowParams;
-
-		VkDescriptorSetLayout m_MainCameraHiZCullSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet> m_MainCameraHiZCullDescriptorSets;
 
 
 
@@ -595,16 +371,12 @@ namespace VansGraphics
 
 
 
-		VkDescriptorSetLayout m_SSRAASetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet> m_SSRAADescriptorSets;
 
 
 
 
 
-
-
+	private:
 		struct FrameMaterialBuffers
 		{
 			VansVKBuffer pbr;
@@ -616,6 +388,8 @@ namespace VansGraphics
 		};
 		std::array<FrameMaterialBuffers, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameMaterialBuffers;
 
+	public:
+
 
 		std::vector<VansBasePBRParam> m_GlobalPBRParamData;
 		std::vector<VansClothGPUParam> m_GlobalClothParamData;
@@ -625,11 +399,14 @@ namespace VansGraphics
 
 		std::vector<VansCustomMaterialPayload> m_GlobalCustomMaterialParamData;
 
+	private:
 		// The texture table is scene-stable, but runtime material instances and
 		// live texture edits may replace entries while RT publishes descriptors.
 		// This narrow mutex protects that rare ownership handoff only; per-frame
 		// material payloads continue through immutable frame snapshots.
 		mutable std::mutex m_GlobalPBRTexturesMutex;
+        std::shared_ptr<VansMaterialContentEvents> m_MaterialContentEvents;
+        std::unordered_map<std::uint64_t,std::pair<std::shared_ptr<VansMaterialContentPublication>,std::uint64_t>> m_MaterialContentObservers;
 
 
 
@@ -637,234 +414,32 @@ namespace VansGraphics
 
 
 
-        VansSkyLighting m_SkyLighting;
 
 
 
 
-		VansTexture* m_BRDFIntegralLUT = nullptr;
+        std::unique_ptr<VansTexture> m_BRDFIntegralLUT;
+        std::unique_ptr<VansTexture> m_SkinBSDFLUT;
+        std::unique_ptr<VansTexture> m_SkinProfileLUTArray;
+        std::unique_ptr<VansTexture> m_ClothBRDFLUT;
+        std::unique_ptr<VansTexture> m_ClothLightingLUT;
+        std::unique_ptr<VansTexture> m_GrassEnergyLUT;
 
-
-
-		VansTexture* m_SkinBSDFLUT = nullptr;
-
-
-
-		VansTexture* m_SkinProfileLUTArray = nullptr;
-
-
-
-		VansTexture* m_ClothBRDFLUT = nullptr;
-		VansTexture* m_ClothLightingLUT = nullptr;
-        VansTexture* m_GrassEnergyLUT = nullptr;
-
-
-
-
-
-
-		// LTC LUTs (Linearly Transformed Cosines, area-light BRDF)
-
-		// 64x64, RGBA16F, runtime-uploaded from embedded float arrays (LTCData.h).
-
-		VansTexture* m_LTC1 = nullptr;
-
-
-
-		VansTexture* m_LTC2 = nullptr;
-
-
-
-
-
-
-
-		VansTexture* m_RectLightEmissiveArray = nullptr;
-
-
-
+    public:
 		VansMaterialManager();
 
 
 
-		~VansMaterialManager();
+		~VansMaterialManager() override;
 
 
 
 	public:
-		VansVKSSGI m_SSGI;
-		VansVKGIReceiverVisibility m_GIReceiverVisibility;
 
 
 
-		VansVKAmbientSkyCache m_AmbientSkyCache;
 
 
-
-
-
-		uint32_t m_HIZMipCount;
-
-
-
-		VansComputeShader* m_HZBShader;
-
-		VansComputeShader* m_OcclusionHZBShader = nullptr;
-
-
-
-
-
-		VansComputeShader* m_HIZSeedShader;
-
-		VansComputeShader* m_OcclusionHIZSeedShader = nullptr;
-
-		VkDescriptorSetLayout m_HIZSeedSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet> m_HIZSeedDescriptorSets;
-
-		VkDescriptorSetLayout m_OcclusionHIZSeedSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet> m_OcclusionHIZSeedDescriptorSets;
-
-
-
-		VansComputeShader* m_SSRClassifyShader = nullptr;
-		VansComputeShader* m_SSRPrepareIndirectShader = nullptr;
-		VansComputeShader* m_SSRTraceShader = nullptr;
-
-
-
-		VansComputeShader* m_ScreenSpaceShadowShader = nullptr;
-		VansComputeShader* m_CascadeShadowMinMaxSeedShader = nullptr;
-		VansComputeShader* m_CascadeShadowMinMaxReduceShader = nullptr;
-
-		VansComputeShader* m_MainCameraHiZCullShader = nullptr;
-
-
-
-
-
-
-		VansComputeShader* m_SSRTemporalAAShader;
-
-
-
-
-
-
-
-
-
-
-
-
-
-		// ---- TileLight Build Pass ----
-
-		struct TileLightFrameBuffers
-		{
-			VansVKBuffer header;
-			VansVKBuffer indices;
-			VansVKBuffer projectedLights;
-		};
-		std::array<TileLightFrameBuffers, VansCommandRecordingConfig::MaximumFramesInFlight> m_TileLightFrames;
-
-		VkDescriptorSetLayout          m_TileLightBuildSetLayout      = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet>   m_TileLightBuildDescriptorSets;
-
-		VansVKBuffer m_TileLightBuildParamsCBBuffer;
-
-		VansComputeShader* m_TileLightBuildShader = nullptr;
-
-		uint32_t m_TileLightGridX = 0;
-
-		uint32_t m_TileLightGridY = 0;
-
-		// ---- Punctual Shadow diagnostic resolve ----
-		VkDescriptorSetLayout m_PunctualShadowDebugSetLayout = VK_NULL_HANDLE;
-		std::vector<VkDescriptorSet> m_PunctualShadowDebugDescriptorSets;
-		VansComputeShader* m_PunctualShadowDebugShader = nullptr;
-
-		VansComputeShader* m_ExposureLuminanceShader = nullptr;
-		VkDescriptorSetLayout m_ExposureLuminanceSetLayout = VK_NULL_HANDLE;
-		std::vector<VkDescriptorSet> m_ExposureLuminanceDescriptorSets;
-
-		VansComputeShader* m_ExposureAdaptShader = nullptr;
-		VkDescriptorSetLayout m_ExposureAdaptSetLayout = VK_NULL_HANDLE;
-		std::vector<VkDescriptorSet> m_ExposureAdaptDescriptorSets;
-
-
-
-
-		VansComputeShader* m_BloomPrefilterShader   = nullptr;
-
-		VkDescriptorSetLayout          m_BloomPrefilterSetLayout         = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet>   m_BloomPrefilterDescriptorSets;
-
-
-
-		VansComputeShader* m_BloomDownsampleShader  = nullptr;
-
-
-
-		VkDescriptorSetLayout          m_BloomDownsampleSetLayout        = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet>   m_BloomDownsampleDescriptorSets;
-
-
-
-		VansComputeShader* m_BloomUpsampleShader    = nullptr;
-
-
-
-		VkDescriptorSetLayout          m_BloomUpsampleSetLayout          = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet>   m_BloomUpsampleDescriptorSets;
-
-		VansComputeShader* m_BloomShapeShader = nullptr;
-
-		VkDescriptorSetLayout          m_BloomShapeSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet>   m_BloomShapeDescriptorSets;
-
-		VansComputeShader* m_DepthOfFieldShader = nullptr;
-
-		VkDescriptorSetLayout          m_DepthOfFieldSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet>   m_DepthOfFieldDescriptorSets;
-
-
-
-		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_PostProcessParamsCBBuffer;
-		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_ExposureAdaptParamsCBBuffer;
-
-		VansVKBuffer m_BloomParamsCBBuffer;
-		VansVKBuffer m_BloomShapeParamsCBBuffer;
-		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_DepthOfFieldParamsCBBuffer;
-
-
-
-
-
-		VansPostProcessProfile m_PostProcessProfile;
-
-
-
-	public:
-
-
-
-
-		
-
-	public:
-
-
-
-		VansRuntimeRenderTextureManager m_RuntimeRenderTextureManager;
 
 
 
@@ -888,13 +463,47 @@ namespace VansGraphics
 
 
 	public:
+		VansMaterial();
+        VansMaterial(const VansMaterial& other);
+        VansMaterial& operator=(const VansMaterial&)=delete;
 
 		VansMaterialType    m_MaterialType;
 
 
 
 
-		std::unordered_map<std::string, VansGraphicsShader*> m_PassShaders;
+    private:
+        using PassBindingMap=std::unordered_map<std::string,const VansMaterialPassBinding*>;
+        PassBindingMap m_PassShaders;
+        const VansMaterialPassBinding* m_ShadowPassBinding=nullptr;
+        const VansMaterialPassBinding* m_PunctualShadowPassBinding=nullptr;
+        const VansMaterialPassBinding* m_GBufferPassBinding=nullptr;
+        std::vector<VansRenderNode*> m_RenderNodeDependents;
+        std::vector<VansGraphicsShader*> m_ShaderSubscriptions;
+        void RefreshShaderSubscriptions();
+        std::shared_ptr<VansMaterialContentPublication> m_ContentPublication;
+        mutable std::array<std::vector<VansTexture*>,2> m_SampledTextureSources;
+        mutable std::vector<std::pair<const VansTexture*,std::unique_ptr<VansTextureContentSubscription>>> m_TextureContentSubscriptions;
+        void RefreshSampledTextureSubscriptions() const;
+        friend class VansMaterialManager;
+    public:
+        void SetPassShader(const std::string& passName,VansGraphicsShader* shader);
+        void SwapPassShaders(VansMaterial& other);
+        const PassBindingMap& PassShaderBindings() const { return m_PassShaders; }
+        const VansMaterialPassBinding* GetShadowPassBinding() const { return m_ShadowPassBinding; }
+        const VansMaterialPassBinding* GetPunctualShadowPassBinding() const { return m_PunctualShadowPassBinding; }
+        const VansMaterialPassBinding* GetGBufferPassBinding() const { return m_GBufferPassBinding; }
+        void RegisterRenderNodeDependent(VansRenderNode& node);
+        void UnregisterRenderNodeDependent(VansRenderNode& node);
+        void NotifyRenderNodeResourcesChanged() const;
+        void NotifyRenderNodeDrawStateChanged() const;
+        void NotifyRenderNodeMaterialParametersChanged() const;
+        std::uint64_t GetRenderResourceId() const;
+        void NotifyMaterialContentChanged() const;
+        void SetSampledTextureDependencies(VansMaterialTextureDomain domain,std::vector<VansTexture*> textures) const;
+        void AddSampledTextureDependency(VansMaterialTextureDomain domain,VansTexture* texture) const;
+        void OnShaderBindingPublished(VansGraphicsShader& shader,const VansMaterialPassBinding& binding);
+        void OnShaderRetiring(VansGraphicsShader& shader);
 
 		std::unordered_map<std::string, std::string> m_PassShaderOverrides;
 
@@ -905,8 +514,9 @@ namespace VansGraphics
 
 		int m_MaterialIndex = -1;
 
+		bool RequiresGlobalMaterialIndex() const;
 		int GetGlobalMaterialIndex() const { return m_MaterialIndex; }
-		void SetGlobalMaterialIndex(int index) { m_MaterialIndex = index; }
+		void SetGlobalMaterialIndex(int index) { if(m_MaterialIndex!=index){m_MaterialIndex=index;NotifyRenderNodeDrawStateChanged();} }
 
 
 
@@ -930,7 +540,7 @@ namespace VansGraphics
 
 
 
-		virtual ~VansMaterial() = default;
+		virtual ~VansMaterial();
 		void RefreshOwnedTextureDescriptorsAtIdle();
 
 	};

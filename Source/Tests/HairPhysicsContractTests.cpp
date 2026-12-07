@@ -16,6 +16,10 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <memory>
 
 namespace
 {
@@ -81,6 +85,132 @@ void TestHairReinitialization()
             "Reinitialization retained geometry, compliance or substep data from the previous binding");
     }
     std::cout << "HAIR_REINITIALIZATION_PASS topology=settings=collider_count=variable_steps\n";
+}
+
+void TestRecordedHairContact()
+{
+    // A real first movement tick with the original, softer style parameter.
+    // This isolates the contact length fix from the production style retune.
+    std::ifstream stream(std::filesystem::path(__FILE__).parent_path()/"Fixtures/Hair/MovementContactFirstStep.json");
+    Require(bool(stream),"Recorded Hair contact fixture is unavailable");
+    const auto fixture=nlohmann::json::parse(stream);
+    Vans::VansSceneHairPhysicsConfig config;
+    std::string error;
+    Require(Vans::VansReadHairPhysicsData(Vans::DecodeSerializedValueJson(fixture.at("author_data")),config,error),error.c_str());
+    const float scale=fixture.at("mesh_scale");
+    for(auto& guide:config.guides)for(auto& p:guide.points)p*=scale;
+    for(auto& region:config.attachments){region.center*=scale;region.cardAnchor*=scale;region.radius*=scale;region.falloff*=scale;}
+    Vans::VansHairSimulation simulation;
+    Require(simulation.Initialize(config.guides,config.simulation,error,config.attachments),error.c_str());
+    const auto vec=[](const nlohmann::json& v){return glm::vec3(v.at(0).get<float>(),v.at(1).get<float>(),v.at(2).get<float>());};
+    for(const auto& input:fixture.at("inputs"))
+    {
+        std::vector<glm::mat4> attachments;
+        for(const auto& value:input.at("attachments"))
+        {
+            glm::mat4 matrix(1);
+            for(int c=0;c<4;++c)for(int r=0;r<4;++r)matrix[c][r]=value.at(c*4+r).get<float>();
+            attachments.push_back(matrix);
+        }
+        std::vector<Vans::VansHairCollisionCapsule> capsules;
+        for(const auto& value:input.at("capsules"))capsules.push_back({vec(value.at("a")),vec(value.at("b")),
+            vec(value.at("previous_a")),vec(value.at("previous_b")),value.at("radius").get<float>()});
+        const auto& w=input.at("wind");
+        Vans::VansWindSample wind;
+        wind.direction=w.at("direction").get<std::array<float,3>>();wind.speedMetersPerSecond=w.at("speed");
+        wind.timeSeconds=w.at("time");wind.turbulenceIntensity=w.at("turbulence");
+        wind.turbulenceLengthMeters=w.at("length");wind.advectionMeters=w.at("advection").get<std::array<double,3>>();
+        Require(simulation.Advance(input.at("dt"),attachments,capsules,wind,input.at("reset"),error),error.c_str());
+        for(unsigned p=0;p<3;++p)
+            Require(glm::length(simulation.Positions()[p]-glm::vec3(attachments.front()*glm::vec4(config.guides.front().points[p],1)))<1.e-6f,
+                "Recorded contact moved an authored fixed attachment");
+    }
+    Require(simulation.Diagnostics().maximumStretchRatio<1.15f,"Recorded body contact undid the coarse guide length bound");
+    Require(simulation.Diagnostics().contacts>0,"Recorded movement did not exercise contact");
+    const auto& final=fixture.at("inputs").back();
+    for(const auto& cap:final.at("capsules"))if(cap.at("id")==19)
+    {
+        const auto center=vec(cap.at("b"));
+        const auto a=simulation.Positions()[6],edge=simulation.Positions()[7]-a;
+        const float t=glm::clamp(glm::dot(center-a,edge)/glm::dot(edge,edge),0.f,1.f);
+        Require(glm::length(a+t*edge-center)+.00001f>=cap.at("radius").get<float>()+config.simulation.particleRadius,
+            "Recorded neck contact was traded for guide penetration");
+    }
+    std::cout<<"HAIR_RECORDED_CONTACT_PASS stretch="<<simulation.Diagnostics().maximumStretchRatio<<'\n';
+}
+
+void TestHairPrecisionBudgets()
+{
+    // 高精度参考保留原来的 2% 合同，不再把它误用到低频 production 设置。
+    Vans::VansHairSimulationSettings referenceSettings;
+    referenceSettings.fixedStep=1.f/240;
+    referenceSettings.maximumSteps=16;
+    referenceSettings.iterations=6;
+    auto reference=Make(referenceSettings);
+    for(unsigned frame=0;frame<240;++frame)Advance(reference,referenceSettings.fixedStep);
+    Require(reference.Diagnostics().maximumStretchRatio<1.02f,
+        "240 Hz / 6 iteration reference exceeded the 2 percent precision budget");
+    std::cout<<"[HairPrecisionReference] hz=240 iterations=6 stretch="
+        <<reference.Diagnostics().maximumStretchRatio<<'\n';
+
+    const Vans::VansHairSimulationSettings productionSettings;
+    Require(productionSettings.fixedStep==1.f/60 && productionSettings.iterations==2 &&
+        productionSettings.maximumSteps==4,"Production stability contract stopped exercising the low-cost default");
+    const auto rest=Guide();
+    float restLength=0;
+    for(std::size_t i=1;i<rest.points.size();++i)restLength+=glm::length(rest.points[i]-rest.points[i-1]);
+    constexpr float stretchBudget=1.10f;
+    const float reachBudget=restLength*stretchBudget+.0001f;
+    // 无风、固定根重力测试中，动能不能无界超过发束可下降高度的势能。
+    // 四倍离散误差余量检测能量爆炸，形变误差另由逐段 10% 上限约束。
+    const float energyBudget=4*glm::length(productionSettings.gravity)*reachBudget*float(rest.points.size());
+    for(const float fps:{30.f,60.f,120.f,14.f,10.f})
+    {
+        auto production=Make();
+        auto previous=production.Positions();
+        float maximumStretch=1,maximumEnergy=0;
+        const float dt=1/fps;
+        for(unsigned frame=0;frame<unsigned(3*fps);++frame)
+        {
+            Advance(production,dt);
+            const auto& diagnostic=production.Diagnostics();
+            Require(!diagnostic.reset && diagnostic.droppedSeconds==0 &&
+                diagnostic.steps<=productionSettings.maximumSteps,
+                "Production hair exceeded its bounded continuous catch-up budget");
+            Require(std::isfinite(diagnostic.maximumStretchRatio) && diagnostic.maximumStretchRatio<stretchBudget,
+                "60 Hz / 2 iteration production hair exceeded the 10 percent stability budget");
+            maximumStretch=std::max(maximumStretch,diagnostic.maximumStretchRatio);
+            const auto& positions=production.Positions();
+            float kineticEnergy=0;
+            for(std::size_t particle=0;particle<positions.size();++particle)
+            {
+                const auto& point=positions[particle];
+                Require(std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z) &&
+                    glm::length(point-rest.points.front())<=reachBudget,
+                    "Production hair produced non-finite or unbounded positions");
+                const auto velocity=(point-previous[particle])/dt;
+                kineticEnergy+=.5f*glm::dot(velocity,velocity);
+            }
+            Require(std::isfinite(kineticEnergy) && kineticEnergy<energyBudget,
+                "Production hair exceeded its bounded gravity energy envelope");
+            maximumEnergy=std::max(maximumEnergy,kineticEnergy);
+            for(const auto& transform:production.SegmentTransforms())
+                for(unsigned column=0;column<4;++column)for(unsigned row=0;row<4;++row)
+                    Require(std::isfinite(transform[column][row]),"Production hair published a non-finite skin matrix");
+            Require(glm::length(positions[0]-rest.points[0])<1.e-6f &&
+                glm::length(positions[1]-rest.points[1])<1.e-6f,
+                "Production precision budget weakened the fixed root or root tangent");
+            previous=positions;
+        }
+        const auto paused=production.Positions();
+        Advance(production,0);
+        Require(production.Positions()==paused,"Production stability sequence advanced during pause");
+        std::cout<<"[HairProductionStability] hz=60 iterations=2 fps="<<fps
+            <<" maximumStretch="<<maximumStretch<<" maximumEnergy="<<maximumEnergy
+            <<" energyBudget="<<energyBudget<<'\n';
+    }
+    std::cout<<"HAIR_PRECISION_BUDGET_PASS reference_2_percent=240Hz_6iter "
+        "production_10_percent=60Hz_2iter finite=pass energy=bounded fixed_roots=pass pause=pass\n";
 }
 
 void TestHairAerodynamics()
@@ -165,6 +295,8 @@ bool RunHairPhysicsContractTests(const std::string& scenePath, const std::string
     {
         TestHairAerodynamics();
         TestHairReinitialization();
+        TestRecordedHairContact();
+        TestHairPrecisionBudgets();
         // PhysX 的上一个固定步速度不能反推出当前动画查询姿态的上一帧端点。
         VansEngine::VansSecondaryMotionCollisionHistory history;
         VansEngine::VansSecondaryMotionCollisionSnapshot first;
@@ -227,7 +359,8 @@ bool RunHairPhysicsContractTests(const std::string& scenePath, const std::string
         Require(simulation.Positions().back().y < -0.001f, "Gravity must move the free hair tip");
         Require(glm::length(simulation.Positions()[0] - reference.points[0]) < 1e-6f &&
             glm::length(simulation.Positions()[1] - reference.points[1]) < 1e-6f, "Root and root tangent must remain attached");
-        Require(simulation.Diagnostics().maximumStretchRatio < 1.02f, "Hair length constraint exceeded 2 percent");
+        Require(simulation.Diagnostics().maximumStretchRatio < 1.10f,
+            "Production hair exceeded the 10 percent stability budget");
         const auto pausedPositions = simulation.Positions();
         Advance(simulation, 0.0f);
         Require(simulation.Positions() == pausedPositions, "Pause advanced the solver");
@@ -255,11 +388,12 @@ bool RunHairPhysicsContractTests(const std::string& scenePath, const std::string
         Require(glm::length(at30.Positions().back() - at60.Positions().back()) < 1e-5f &&
             glm::length(at30.Positions().back() - at120.Positions().back()) < 1e-5f, "Fixed-step result depends on presentation rate");
 
-        // DemoHall2 的慢帧必须保留惯性，不能因为 240 Hz 子步超出预算而每帧归零。
-        for (const float rate : {14.5f, 14.0f, 10.0f, 5.0f})
+        // 常见慢帧继续有界追赶；超过四个 1/30 秒子步的停顿显式重置。
+        for (const float rate : {14.5f, 14.0f, 10.0f})
         {
             auto calm = Make(), windy = Make(), moving = Make();
             float time = 0, windDifference = 0, movementDifference = 0;
+            float calmStretch = 1, windStretch = 1, movementStretch = 1;
             for (int frame = 0; frame < 90; ++frame)
             {
                 const float dt = 1 / rate; time += dt;
@@ -269,20 +403,50 @@ bool RunHairPhysicsContractTests(const std::string& scenePath, const std::string
                 Advance(moving, dt, head);
                 for (const auto* sample : {&calm,&windy,&moving})
                     Require(!sample->Diagnostics().reset && sample->Diagnostics().steps > 0 &&
-                        sample->Diagnostics().steps <= 16 && sample->Diagnostics().droppedSeconds == 0,
+                        sample->Diagnostics().steps <= Vans::VansHairSimulationSettings{}.maximumSteps && sample->Diagnostics().droppedSeconds == 0,
                         "Sustained slow frames reset hair or exceeded its bounded substep budget");
                 Require(glm::length(moving.Positions()[0] - glm::vec3(head*glm::vec4(reference.points[0],1))) < 1e-5f,
                     "Slow-frame hair root lagged behind the moving head");
                 windDifference = std::max(windDifference, glm::length(windy.Positions().back() - calm.Positions().back()));
                 movementDifference = std::max(movementDifference,
                     glm::length(moving.Positions().back() - glm::vec3(0,0,2*time) - calm.Positions().back()));
+                calmStretch = std::max(calmStretch, calm.Diagnostics().maximumStretchRatio);
+                windStretch = std::max(windStretch, windy.Diagnostics().maximumStretchRatio);
+                movementStretch = std::max(movementStretch, moving.Diagnostics().maximumStretchRatio);
+                if (!(windy.Diagnostics().maximumStretchRatio < 1.15f && moving.Diagnostics().maximumStretchRatio < 1.15f))
+                    std::cout << "[HairSlowFrameFailure] fps=" << rate << " frame=" << frame
+                        << " calmStretch=" << calm.Diagnostics().maximumStretchRatio
+                        << " windStretch=" << windy.Diagnostics().maximumStretchRatio
+                        << " movementStretch=" << moving.Diagnostics().maximumStretchRatio
+                        << " steps=" << moving.Diagnostics().steps << std::endl;
                 Require(windy.Diagnostics().maximumStretchRatio < 1.15f && moving.Diagnostics().maximumStretchRatio < 1.15f,
                     "Adaptive hair substeps caused excessive guide stretch");
             }
             Require(windDifference > .001f && movementDifference > .001f,
                 "Slow-frame hair lost wind response or movement inertia");
-            std::cout << "[HairSlowFrame] fps=" << rate << " wind=" << windDifference << " movement=" << movementDifference << '\n';
+            std::cout << "[HairSlowFrame] fps=" << rate << " wind=" << windDifference << " movement=" << movementDifference
+                << " calmStretch=" << calmStretch << " windStretch=" << windStretch
+                << " movementStretch=" << movementStretch << '\n';
         }
+
+        // 低频积分的两次渲染采样应平滑过渡，零时间暂停不能改变插值相位。
+        auto smooth = Make();
+        const float tick = Vans::VansHairSimulationSettings{}.fixedStep;
+        Advance(smooth,tick);
+        const auto previousTickTip=smooth.Positions().back();
+        Advance(smooth,tick*.5f);
+        const auto midpoint=smooth.Positions().back();
+        Require(smooth.Diagnostics().steps==0 && midpoint.y<previousTickTip.y,
+            "High-rate presentation held the last60Hz pose instead of interpolating");
+        Advance(smooth,0);
+        Require(smooth.Positions().back()==midpoint,"Pause advanced hair presentation interpolation");
+        Advance(smooth,tick*.5f);
+        const auto currentTickTip=smooth.Positions().back();
+        Require(glm::length(midpoint-(previousTickTip+currentTickTip)*.5f)<1.e-6f,
+            "Hair presentation interpolated integrator roots or skipped a fixed-step pose");
+        Advance(smooth,.2f);
+        Require(smooth.Diagnostics().reset && smooth.Diagnostics().steps==0 &&
+            smooth.Diagnostics().droppedSeconds>.19f,"Hair catch-up exceeded the bounded hitch budget");
 
         const auto teleported = glm::translate(glm::mat4(1), glm::vec3(10, 2, -3));
         Advance(simulation, 1.0f / 60.0f, teleported);
@@ -363,7 +527,7 @@ bool RunHairPhysicsContractTests(const std::string& scenePath, const std::string
         auto edgeContact = Make(edgeSettings);
         collider.a = collider.b = collider.previousA = collider.previousB = glm::vec3(0.1375f, 0, 0);
         collider.radius = 0.004f;
-        Advance(edgeContact, 1.0f / 240.0f, glm::mat4(1), {collider});
+        Advance(edgeContact, edgeSettings.fixedStep, glm::mat4(1), {collider});
         Require(edgeContact.Diagnostics().contacts > 0, "Small collider passed between guide particles");
         const auto edgeA = edgeContact.Positions()[5], edgeB = edgeContact.Positions()[6];
         const auto edgeDirection = edgeB - edgeA;
@@ -569,6 +733,8 @@ bool RunHairPhysicsContractTests(const std::string& scenePath, const std::string
         auto data = Vans::VansDefaultHairPhysicsData();
         Vans::VansSceneHairPhysicsConfig config;
         Require(Vans::VansReadHairPhysicsData(data, config, error), error.c_str());
+        Require(config.simulation.fixedStep==1.f/60 && config.simulation.maximumSteps==4 && config.simulation.iterations==2,
+            "Native, current-schema codec and Editor authoring defaults disagree on the production hair budget");
         *Vans::FindObjectField(data, "guides") = Vans::VansWriteHairGuides(generated);
         Require(Vans::VansReadHairPhysicsData(data, config, error) && config.guides.size() == 1,
             "Hair authoring guide round trip failed");
@@ -672,5 +838,124 @@ bool RunHairPhysicsContractTests(const std::string& scenePath, const std::string
     {
         std::cerr << "[HairPhysics] FAIL: " << exception.what() << '\n';
         return false;
+    }
+}
+
+int RunHairPhysicsReplayContractTests(const char* inputPath, const char* outputDirectory)
+{
+    using Json = nlohmann::json;
+    try
+    {
+        std::ifstream input(inputPath);
+        Require(bool(input), "Cannot open recorded Hair inputs");
+        const auto vec = [](const Json& value) { return glm::vec3(value.at(0).get<float>(),value.at(1).get<float>(),value.at(2).get<float>()); };
+        const auto matrix = [](const Json& value) {
+            glm::mat4 result(1);
+            for (int c=0;c<4;++c) for (int r=0;r<4;++r) result[c][r]=value.at(c*4+r).get<float>();
+            return result;
+        };
+        std::string line,error;
+        Require(bool(std::getline(input,line)), "Hair replay is empty");
+        const auto header=Json::parse(line);
+        Require(header.at("kind")=="header", "Hair replay is missing its author header");
+        Vans::VansSceneHairPhysicsConfig config;
+        Require(Vans::VansReadHairPhysicsData(Vans::DecodeSerializedValueJson(header.at("author_data")),config,error),error.c_str());
+        const float scale=header.at("mesh_scale").get<float>();
+        auto guides=config.guides;
+        for (auto& guide:guides) for (auto& p:guide.points) p*=scale;
+        auto regions=config.attachments;
+        for (auto& region:regions) {region.center*=scale;region.cardAnchor*=scale;region.radius*=scale;region.falloff*=scale;}
+        auto simulations=std::make_unique<std::array<Vans::VansHairSimulation,4>>();
+        for (unsigned i=0;i<simulations->size();++i)
+        {
+            auto settings=config.simulation;
+            if(i>=2){settings.fixedStep=1.f/240;settings.maximumSteps=16;settings.iterations=6;}
+            Require((*simulations)[i].Initialize(guides,settings,error,regions),error.c_str());
+        }
+        std::filesystem::create_directories(outputDirectory);
+        const auto folder=std::filesystem::path(outputDirectory);
+        std::ofstream csv(folder/"replay.csv");
+        csv<<"sequence,stage,production_contacts,production_no_contacts,reference_contacts,reference_no_contacts,root_error_m,tip_step_60hz_m\n";
+        std::array<float,4> maximumStretch{1,1,1,1};
+        std::array<double,4> advanceMilliseconds{};
+        std::vector<glm::vec3> previousTips;
+        std::size_t records=0,manualFrames=0;
+        float maximumRootError=0,maximumTipStep=0,settledTipStep=0,time=0;
+        std::uint64_t contacts=0;
+        while(std::getline(input,line))
+        {
+            const auto entry=Json::parse(line);
+            if(entry.at("kind")!="input")continue;
+            const float dt=entry.at("dt").get<float>();
+            const bool reset=entry.at("reset").get<bool>();
+            std::vector<glm::mat4> attachments;
+            for(const auto& value:entry.at("attachments")) attachments.push_back(matrix(value));
+            std::vector<Vans::VansHairCollisionCapsule> colliders;
+            for(const auto& value:entry.at("capsules")) colliders.push_back({vec(value.at("a")),vec(value.at("b")),
+                vec(value.at("previous_a")),vec(value.at("previous_b")),value.at("radius").get<float>()});
+            const auto& windValue=entry.at("wind");
+            Vans::VansWindSample wind;
+            wind.direction=windValue.at("direction").get<std::array<float,3>>();
+            wind.speedMetersPerSecond=windValue.at("speed");wind.timeSeconds=windValue.at("time");
+            wind.turbulenceIntensity=windValue.at("turbulence");wind.turbulenceLengthMeters=windValue.at("length");
+            wind.advectionMeters=windValue.at("advection").get<std::array<double,3>>();
+            for(unsigned i=0;i<simulations->size();++i)
+            {
+                const auto before=std::chrono::steady_clock::now();
+                Require((*simulations)[i].Advance(dt,attachments,i%2?std::vector<Vans::VansHairCollisionCapsule>{}:colliders,wind,reset,error),error.c_str());
+                advanceMilliseconds[i]+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-before).count();
+                maximumStretch[i]=std::max(maximumStretch[i],(*simulations)[i].Diagnostics().maximumStretchRatio);
+                Require((*simulations)[i].Diagnostics().droppedSeconds==0,"Replay dropped simulation time");
+                Require(reset || !(*simulations)[i].Diagnostics().reset,"Replay reset to hide solver instability");
+                for(const auto& m:(*simulations)[i].SegmentTransforms())for(int c=0;c<4;++c)for(int r=0;r<4;++r)
+                    Require(std::isfinite(m[c][r]),"Replay published a nonfinite skin matrix");
+            }
+            auto& production=(*simulations)[0];
+            contacts+=production.Diagnostics().contacts;
+            float rootError=0,tipStep=0;
+            std::size_t first=0;
+            const auto stage=entry.at("stage").get<std::string>();
+            const bool manual=stage.rfind("render_",0)!=0;
+            if(manual && stage.substr(stage.find(':')+1)=="0") {time=0;previousTips.clear();}
+            std::vector<glm::vec3> tips;
+            const auto inverseWorld=glm::inverse(matrix(entry.at("world")));
+            for(std::size_t g=0;g<guides.size();++g)
+            {
+                const auto target=glm::vec3(attachments[g]*glm::vec4(guides[g].points.front(),1));
+                rootError=std::max(rootError,glm::length(production.Positions()[first]-target));
+                const auto tip=glm::vec3(inverseWorld*glm::vec4(production.Positions()[first+guides[g].points.size()-1],1));
+                if(manual && !previousTips.empty())tipStep=std::max(tipStep,glm::length(tip-previousTips[g]));
+                tips.push_back(tip);first+=guides[g].points.size();
+            }
+            maximumRootError=std::max(maximumRootError,rootError);
+            if(manual)
+            {
+                ++manualFrames;time+=dt;previousTips=std::move(tips);
+                if(time>1)maximumTipStep=std::max(maximumTipStep,tipStep/(60*dt));
+                if(time>10)settledTipStep=std::max(settledTipStep,tipStep/(60*dt));
+            }
+            csv<<records<<','<<stage;
+            for(const auto& simulation:*simulations)csv<<','<<simulation.Diagnostics().maximumStretchRatio;
+            csv<<','<<rootError<<','<<(dt>0?tipStep/(60*dt):0)<<'\n';
+            ++records;
+        }
+        const Json summary{{"records",records},{"manual_frames",manualFrames},{"maximum_stretch",maximumStretch},
+            {"advance_milliseconds",advanceMilliseconds},{"maximum_root_error_m",maximumRootError},
+            {"maximum_tip_step_60hz_m",maximumTipStep},{"settled_tip_step_60hz_m",settledTipStep},{"contacts",contacts}};
+        std::ofstream(folder/"summary.json")<<summary.dump(2)<<'\n';
+        std::cout<<"[HairReplay] "<<summary.dump()<<'\n';
+        Require(records==1908 && manualFrames==1608,"Hair replay did not cover the complete captured movement stream");
+        Require(maximumRootError<.0005f,"Hair replay root drift exceeded 0.5 mm");
+        Require(maximumStretch[0]<1.15f,"Hair replay stretched more than 15 percent");
+        Require(maximumTipStep<.1f,"Hair replay exceeded 10 cm relative tip travel per 60 Hz interval");
+        Require(settledTipStep<.03f,"Hair replay failed to settle after stopping");
+        Require(contacts>0,"Hair replay never exercised body contact");
+        std::cout<<"HAIR_PHYSICS_REPLAY_PASS\n";
+        return 0;
+    }
+    catch(const std::exception& exception)
+    {
+        std::cerr<<"[HairReplay] FAIL: "<<exception.what()<<'\n';
+        return 185;
     }
 }

@@ -11,22 +11,22 @@ namespace Vans::EditorAPI
 	struct WaterMediumSettings
 	{
 		Vec3 absorptionCoeff = { 0.25f, 0.08f, 0.02f };
-		Vec3 scatteringCoeff = { 0.02f, 0.04f, 0.06f };
+        Vec3 scatteringCoeff = { 0.02f, 0.04f, 0.06f };
 		float ior = 1.33f;
 		float anisotropy = 0.85f;
-		float waterRoughness = 0.02f;
+        float waterRoughness = 0.02f;
 	};
 
 	struct WaterSpectrumSettings
 	{
 		int mode = 2;
 		int cascadeCount = 4;
-		float baseCoverage = 64.0f;
-		float cascadeScale = 4.0f;
+		float baseCoverage = 48.0f;
+		float cascadeScale = 2.63f;
 		Vec2 windDirection = { 0.7071f, 0.7071f };
 		float windSpeed = 16.0f;
 		float swellAmplitude = 0.35f;
-		float choppiness = 1.65f;
+		float choppiness = 0.70f;
 		int gerstnerWaveCount = 32;
 		float spectrumAmplitude = 0.001f;
 		float minWavelength = 1.0f;
@@ -39,8 +39,8 @@ namespace Vans::EditorAPI
 
 	struct RiverWaterSettings
 	{
-		float maxHeight=.08f;
-		float wavelength=1.8f;
+		float maxHeight=.14f;
+		float wavelength=2.2f;
 		float lifetime=8.f;
 		float flowGridSize=2.f;
         float fineDetailStrength=1.f;
@@ -48,12 +48,12 @@ namespace Vans::EditorAPI
 
 	struct WaterWaveParticleSettings
 	{
-		int particlesPerCascade = 128;
-		float rmsAmplitude = 0.32f;
-		float packetWidth = 1.5f;
+		int particlesPerCascade = 1024;
+		float rmsAmplitude = 0.18f;
+		float packetWidth = 1.75f;
 		float dispersionScale = 1.0f;
-		float directionSpread = 0.7f;
-		float cascadeAmplitudeFalloff = 0.62f;
+		float directionSpread = 0.85f;
+		float cascadeAmplitudeFalloff = 0.82f;
 		float foamThreshold = 0.28f;
 		float foamSoftness = 0.25f;
 		std::uint32_t randomSeed = 20260724u;
@@ -116,8 +116,8 @@ namespace Vans::EditorAPI
 		bool enabled = true;
 		int decodeMode = 0;
 		bool flipGreen = false;
-		float globalStrength = 1.0f;
-		float maxSlope = 1.5f;
+		float globalStrength = 0.35f;
+		float maxSlope = 0.20f;
 		float mipBias = 0.0f;
 		float anisotropy = 8.0f;
 		std::uint32_t layerCount = 4;
@@ -153,6 +153,7 @@ namespace Vans::EditorAPI
 	struct WaterSettingsSnapshot
 	{
 		bool available = false;
+        int maxParticlesPerCascade = 0;
 		float waterLevel = 3.4f;
 		float specularIntensity = 1.0f;
 		WaterMediumSettings medium;

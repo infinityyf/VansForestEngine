@@ -37,7 +37,7 @@ void main()
     uint packed=uint(surface.w);
     vec3 N=SSGI_DecodeNormal(vec2(packed&255u,(packed>>8u)&255u)/255.0);
     uint material=(packed>>16u)-1u;
-    if(material==uint(MATERIAL_ID_GRASS) || material==uint(MATERIAL_ID_TREE))
+    if(material==uint(MATERIAL_ID_GRASS) || VansIsThinFoliageMaterial(float(material)))
         N*=dot(Q-surface.xyz,N)>=0.0?1.0:-1.0;
     float scale=max(max(abs(surface.x),abs(surface.y)),abs(surface.z));
     float epsilon=max(0.0001,scale*2.3841858e-7);

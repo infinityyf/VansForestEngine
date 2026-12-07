@@ -349,6 +349,7 @@ namespace VansGraphics
 		                               std::string& error);
 		bool SetFinalCompositionGraph(std::unique_ptr<VansAnimGraph> graph,
 		                              std::string& error, bool afterProcedural = false);
+		bool IsFinalCompositionAfterProcedural() const { return m_FinalCompositionAfterProcedural; }
 		bool SetAnimationRig(VansCompiledAnimationRig rig,
 		                     VansGroundQueryProfileResolver queryProfileResolver,
 		                     std::string& error);

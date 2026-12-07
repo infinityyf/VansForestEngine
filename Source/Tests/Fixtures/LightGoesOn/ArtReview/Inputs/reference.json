@@ -1,0 +1,162 @@
+{
+  "date": "2026-12-04",
+  "status": "REFERENCE_QA_CANDIDATE_NOT_APPLIED_NOT_NATIVE_ACCEPTED",
+  "entity": "acacc446-c398-56b5-b80d-9b81c8da0ef4",
+  "entityName": "QA_HandTorch240",
+  "component": "8c71b5ac-5a98-5364-9e62-37be1c3b2e21",
+  "componentType": "Script",
+  "beforeData": {
+    "path": "Scripts/_torch175.lua",
+    "language": "lua",
+    "entry": "Driver",
+    "fields": {
+      "poseOnly": true
+    }
+  },
+  "afterData": {
+    "path": "Scripts/reference_aim302.lua",
+    "language": "lua",
+    "entry": "Driver",
+    "fields": {
+      "poseOnly": true,
+      "referenceAimEnabled": true,
+      "referenceMouseTotalX": 32.376,
+      "referenceMouseTotalY": -20.119,
+      "referenceMouseSamples": 12,
+      "referenceReadySeconds": 0.35,
+      "referenceSettleSeconds": 0.35,
+      "referenceMouseLeaseSeconds": 0.1,
+      "referenceAuditSeconds": 1
+    }
+  },
+  "oldDataCanonicalSHA256": "73b1b4f71ca3c31d806411feef9af1955e9261a1a07b0f6f8b7480b86c586408",
+  "newDataCanonicalSHA256": "9f840eb8592da48617af54a5db71bea90b0d63db46f362ed925b4cd7f3931d79",
+  "operations": [
+    {
+      "path": "/data/path",
+      "old": "Scripts/_torch175.lua",
+      "new": "Scripts/reference_aim302.lua"
+    },
+    {
+      "path": "/data/fields",
+      "old": {
+        "poseOnly": true
+      },
+      "new": {
+        "poseOnly": true,
+        "referenceAimEnabled": true,
+        "referenceMouseTotalX": 32.376,
+        "referenceMouseTotalY": -20.119,
+        "referenceMouseSamples": 12,
+        "referenceReadySeconds": 0.35,
+        "referenceSettleSeconds": 0.35,
+        "referenceMouseLeaseSeconds": 0.1,
+        "referenceAuditSeconds": 1
+      }
+    }
+  ],
+  "componentEnabledNotChanged": true,
+  "baselineComponentEnabled": false,
+  "observedComponentEnabled": false,
+  "trialSwitch": "Root Art trial on: install one newScript,replace existing175 component data and enable that same component. off: restore original data. Do not enable both/append component. Disable/remove299 full input owner in Art trial as existing trial already does.",
+  "expectedCameraFollowFields": {
+    "lookHeight": 1.5,
+    "distance": 2.4,
+    "shoulderOffset": 0.93,
+    "yaw": 270,
+    "pitch": 4,
+    "sensitivity": 0.12,
+    "captureMouse": false,
+    "target": {
+      "domain": "SceneEntity",
+      "guid": "38dbe7af-653a-4aeb-bfa7-1ca72e2b972c",
+      "entityGuid": "38dbe7af-653a-4aeb-bfa7-1ca72e2b972c"
+    }
+  },
+  "cameraFieldsNotChanged": true,
+  "referenceStageActorStart": [
+    28.7,
+    0.04,
+    -11.65
+  ],
+  "productionMainSpawnNotChanged": true,
+  "observerIsRenderOnly": true,
+  "runtimeFiles": [
+    {
+      "path": "Scripts/reference_aim302.lua",
+      "oldSHA256": null,
+      "newSHA256": "70f3c0250c51a976bb10359a8a3e2a91345773eb67f5f63d8fc103dbe50062b9"
+    }
+  ],
+  "requiresUnchangedFiles": {
+    "Scripts/_torch175.lua": "0e7d7b8eaf3e117b9e9c321101fad1773b7ba829882c1b16403bd712a3c0c6cd",
+    "Scripts/_torch160.lua": "6798982af9d7eb129a54da762c7d55466c882a3ef6bfc5121f2b116221ed49e4",
+    "Scripts/camera_follow.lua": "b691497a38e2604ed96698be6e17f5833bd7a2f7217255eb48d5691eef46a9c9",
+    "Scripts/leon_survival_controller.lua": "c36945855b85a8bbf9417f175de3dcf9d62cd36641d6591e9bb3d4412ab36e59",
+    "Scripts/leon_interactions.lua": "ff84506b9aa743712fb99a135c52037b97e2e78ac141dbfe468af96e030e5d6a"
+  },
+  "nativeAcceptance": false,
+  "qaEntity": {
+    "id": "acacc446-c398-56b5-b80d-9b81c8da0ef4",
+    "name": "QA_HandTorch240",
+    "parent": null,
+    "components": [
+      {
+        "id": "6b300ddb-4385-539b-91d3-85cdf49f5824",
+        "type": "Transform",
+        "version": 1,
+        "enabled": true,
+        "data": {
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            0,
+            0,
+            0,
+            1
+          ],
+          "scale": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      {
+        "id": "8c71b5ac-5a98-5364-9e62-37be1c3b2e21",
+        "type": "Script",
+        "version": 1,
+        "enabled": false,
+        "data": {
+          "path": "Scripts/_torch175.lua",
+          "language": "lua",
+          "entry": "Driver",
+          "fields": {
+            "poseOnly": true
+          }
+        }
+      }
+    ]
+  },
+  "actorTransform": {
+    "position": [
+      28.7,
+      0.04,
+      -11.65
+    ],
+    "rotation": [
+      -0.5,
+      0.5,
+      0.5,
+      0.5
+    ],
+    "scale": [
+      0.01,
+      0.01,
+      0.01
+    ]
+  }
+}

@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <utility>
 #include <string>
 #include <memory>
 #include <vector>
@@ -136,6 +138,9 @@ namespace VansEngine
 
         // Properties access
         const PhysicsNodeProperties& GetProperties() const { return m_Properties; }
+        // 参与静态空间索引的资格在修改 body mode 的 owner 边界失效。
+        // 观察者只投递 dirty，不在持有 simulation lock 时回读物理状态。
+        void SetBodyTypeChangeObserver(std::function<void()> observer) { m_BodyTypeChangeObserver = std::move(observer); }
         bool HasActor() const;
         bool IsInScene() const;
         const void* GetActorIdentity() const { return m_Actor; }
@@ -174,6 +179,7 @@ namespace VansEngine
         // Data
         std::string m_Name;
         PhysicsNodeProperties m_Properties;
+        std::function<void()> m_BodyTypeChangeObserver;
         uint32_t m_TransformID = 0;
         std::shared_ptr<const Vans::VansTriangleMeshData> m_UncookedGeometry;
         // PhysX objects

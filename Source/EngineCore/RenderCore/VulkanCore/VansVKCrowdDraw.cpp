@@ -6,13 +6,16 @@
 #include "VansVKCommandBuffer.h"
 #include "VansVKDescriptorManager.h"
 #include "VansVKDevice.h"
+#include "VansVKImage.h"
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "../VansMaterial.h"
 #include "../VansShaderManager.h"
 #include "../../Util/VansProfiler.h"
+#include "../../Util/VansLog.h"
 
 #include <array>
 #include <cstddef>
+#include <utility>
 
 namespace VansGraphics
 {
@@ -24,19 +27,6 @@ constexpr VkBufferUsageFlags Storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 constexpr VkMemoryPropertyFlags UploadMemory =
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-struct alignas(16) InstanceGPU
-{
-    glm::mat4 model;
-    glm::mat4 previousModel;
-    glm::vec4 sphere;
-    glm::vec4 previousSphere;
-    glm::uvec4 frames;
-    glm::uvec4 previousFrames;
-    glm::vec4 weights;
-    glm::vec4 previousWeights;
-    glm::uvec4 appearance;
-};
-static_assert(sizeof(InstanceGPU) == 240 && offsetof(InstanceGPU, weights) == 192);
 static_assert(sizeof(VertexBoneData) == 32 && offsetof(VertexBoneData, weights) == 16);
 static_assert(sizeof(VkDrawIndexedIndirectCommand) == 20);
 
@@ -85,6 +75,19 @@ void WriteStorage(VkDevice device, VkDescriptorSet set, std::uint32_t binding, c
 }
 }
 
+struct alignas(16) VansVKCrowdDraw::InstanceGPU
+{
+    glm::mat4 model;
+    glm::mat4 previousModel;
+    glm::vec4 sphere;
+    glm::vec4 previousSphere;
+    glm::uvec4 frames;
+    glm::uvec4 previousFrames;
+    glm::vec4 weights;
+    glm::vec4 previousWeights;
+    glm::uvec4 appearance;
+};
+
 struct VansVKCrowdDraw::Section
 {
     VansMesh* mesh = nullptr;
@@ -114,27 +117,13 @@ VansVKCrowdDraw::~VansVKCrowdDraw()
     if (!m_Device)
         return;
     auto& descriptors = *VansVKDescriptorManager::GetInstance();
-    const auto destroy = [&](VansVKBuffer& buffer)
-    {
-        if (buffer.GetNativeBuffer())
-            buffer.DestroyVulkanBuffer(m_Device);
-    };
-    for (auto& frame : m_Frames)
-    {
-        descriptors.DestroyDescriptorSet(frame->sets);
-        destroy(frame->draws);
-        destroy(frame->counts);
-        destroy(frame->visible);
-        destroy(frame->palettes);
-        destroy(frame->instances);
-        destroy(frame->materials);
-    }
+    TrimFramesAtIdle(0);
     for (auto& section : m_Sections)
     {
         descriptors.DestroyDescriptorSet(section->sets);
-        destroy(section->skin);
+        DestroyBuffer(section->skin);
     }
-    destroy(m_Baked);
+    DestroyBuffer(m_Baked);
     if (m_SkinLayout)
         descriptors.ReleaseDescriptorSetLayout(m_SkinLayout);
     if (m_FrameLayout)
@@ -150,6 +139,7 @@ bool VansVKCrowdDraw::Initialize(VansVKDevice& device, std::string representatio
         error = message;
         return false;
     };
+    static_assert(sizeof(InstanceGPU) == 240 && offsetof(InstanceGPU, weights) == 192);
     const auto& limits = device.GetDeviceProperties().limits;
     if (!device.GetDeviceFeatures().drawIndirectFirstInstance || !count ||
         count > limits.maxComputeWorkGroupCount[0])
@@ -181,7 +171,10 @@ bool VansVKCrowdDraw::Initialize(VansVKDevice& device, std::string representatio
     m_BoneCount = boneCount;
     m_Materials = materials;
     m_ResourcePrefix = "Crowd." + representationId;
-    const VkDeviceSize materialBytes = materials.size() * materials.front().size() * sizeof(int);
+    m_MaterialIndices.reserve(materials.size() * materials.front().size());
+    m_InstanceUpload.resize(count);
+    m_Previous.reserve(count);
+    m_Pending.reserve(count);
 
     auto& descriptors = *VansVKDescriptorManager::GetInstance();
     constexpr auto compute = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -241,7 +234,7 @@ bool VansVKCrowdDraw::Initialize(VansVKDevice& device, std::string representatio
                 !uploadSection(section, level))
                 return false;
     }
-    std::vector<VkDrawIndexedIndirectCommand> draws;
+    auto& draws = m_IndirectDrawTemplate;
     draws.reserve(ViewCount * m_Sections.size());
     m_IndirectCountCopies.reserve(ViewCount * m_Sections.size());
     for (std::uint32_t view = 0; view < ViewCount; ++view)
@@ -253,27 +246,86 @@ bool VansVKCrowdDraw::Initialize(VansVKDevice& device, std::string representatio
                 sizeof(std::uint32_t)});
             draws.push_back({section->mesh->GetIndexCount(), 0, 0, 0, bucket * count});
         }
-    const VkDeviceSize drawBytes = VkDeviceSize(draws.size()) * sizeof(draws.front());
+    if (!GrowFramesAtIdle(device.GetConfiguredFramesInFlight()))
+        return fail("Failed to allocate the crowd frame slot");
+    return true;
+}
+
+bool VansVKCrowdDraw::CreateFrame(Frame& frame)
+{
+    const auto bucketCount = ViewCount * m_LodCount;
+    const VkDeviceSize instanceBytes = VkDeviceSize(m_Count) * sizeof(InstanceGPU);
+    const VkDeviceSize materialBytes = m_Materials.size() * m_Materials.front().size() * sizeof(int);
+    const VkDeviceSize paletteBytes = VkDeviceSize(m_Count) * m_BoneCount * 2 * sizeof(glm::mat4);
+    const VkDeviceSize visibleBytes = VkDeviceSize(m_Count) * bucketCount * sizeof(std::uint32_t);
     const VkDeviceSize countBytes = bucketCount * sizeof(std::uint32_t);
-    for (std::uint32_t slot = 0; slot < device.GetConfiguredFramesInFlight(); ++slot)
+    const VkDeviceSize drawBytes = m_IndirectDrawTemplate.size() * sizeof(VkDrawIndexedIndirectCommand);
+    const auto create = [&](VansVKBuffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags usage,
+        VkMemoryPropertyFlags memory = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    {
+        return buffer.CreatVulkanBuffer(m_Device, bytes, VK_FORMAT_R32_UINT, usage, memory);
+    };
+    auto& descriptors = *VansVKDescriptorManager::GetInstance();
+    if (!create(frame.instances, instanceBytes, Storage, UploadMemory) || !frame.instances.PersistentMap() ||
+        !create(frame.materials, materialBytes, Storage, UploadMemory) || !frame.materials.PersistentMap() ||
+        !create(frame.palettes, paletteBytes, Storage) || !create(frame.visible, visibleBytes, Storage) ||
+        !create(frame.counts, countBytes, Storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
+        !create(frame.draws, drawBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            UploadMemory) || !frame.draws.SetBufferData(m_IndirectDrawTemplate.data(), 0, drawBytes) ||
+        !descriptors.AllocateDescriptorSet({m_FrameLayout}, frame.sets, VansDescriptorLifetimeRole::ScenePersistent))
+        return false;
+    const VkDescriptorSet set = frame.sets.front();
+    WriteStorage(m_Device, set, 0, frame.instances);
+    WriteStorage(m_Device, set, 1, m_Baked);
+    WriteStorage(m_Device, set, 2, frame.palettes);
+    WriteStorage(m_Device, set, 3, frame.visible);
+    WriteStorage(m_Device, set, 4, frame.counts);
+    WriteStorage(m_Device, set, 6, frame.materials);
+    return true;
+}
+
+void VansVKCrowdDraw::DestroyBuffer(VansVKBuffer& buffer)
+{
+    if (buffer.GetNativeBuffer())
+        buffer.DestroyVulkanBuffer(m_Device);
+}
+
+void VansVKCrowdDraw::DestroyFrame(Frame& frame)
+{
+    VansVKDescriptorManager::GetInstance()->DestroyDescriptorSet(frame.sets);
+    DestroyBuffer(frame.draws);
+    DestroyBuffer(frame.counts);
+    DestroyBuffer(frame.visible);
+    DestroyBuffer(frame.palettes);
+    DestroyBuffer(frame.instances);
+    DestroyBuffer(frame.materials);
+}
+
+bool VansVKCrowdDraw::GrowFramesAtIdle(std::uint32_t frameCount)
+{
+    const auto previousCount = static_cast<std::uint32_t>(m_Frames.size());
+    while (m_Frames.size() < frameCount)
     {
         auto& frame = *m_Frames.emplace_back(std::make_unique<Frame>());
-        if (!create(frame.instances, instanceBytes, Storage, UploadMemory) || !frame.instances.PersistentMap() ||
-            !create(frame.materials, materialBytes, Storage, UploadMemory) || !frame.materials.PersistentMap() ||
-            !create(frame.palettes, paletteBytes, Storage) || !create(frame.visible, visibleBytes, Storage) ||
-            !create(frame.counts, countBytes, Storage | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
-            !create(frame.draws, drawBytes, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                UploadMemory) || !frame.draws.SetBufferData(draws.data(), 0, drawBytes) ||
-            !allocate(m_FrameLayout, frame.sets))
-            return fail("Failed to allocate the crowd frame slot");
-        WriteStorage(m_Device, frame.sets.front(), 0, frame.instances);
-        WriteStorage(m_Device, frame.sets.front(), 1, m_Baked);
-        WriteStorage(m_Device, frame.sets.front(), 2, frame.palettes);
-        WriteStorage(m_Device, frame.sets.front(), 3, frame.visible);
-        WriteStorage(m_Device, frame.sets.front(), 4, frame.counts);
-        WriteStorage(m_Device, frame.sets.front(), 6, frame.materials);
+        if (!CreateFrame(frame))
+        {
+            TrimFramesAtIdle(previousCount);
+            return false;
+        }
     }
     return true;
+}
+
+void VansVKCrowdDraw::TrimFramesAtIdle(std::uint32_t frameCount)
+{
+    while (m_Frames.size() > frameCount)
+    {
+        auto& frame = *m_Frames.back();
+        if (m_Active == &frame)
+            m_Active = nullptr;
+        DestroyFrame(frame);
+        m_Frames.pop_back();
+    }
 }
 
 bool VansVKCrowdDraw::RecordPrepare(VansVKCommandBuffer& command, std::uint32_t frameSlot,
@@ -289,16 +341,15 @@ bool VansVKCrowdDraw::RecordPrepare(VansVKCommandBuffer& command, std::uint32_t 
         return false;
     VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Crowd Cull and Pose");
     auto& frame = *m_Frames[frameSlot];
-    std::vector<int> materialIndices;
-    materialIndices.reserve(m_Materials.size() * m_Materials.front().size());
+    m_MaterialIndices.clear();
     for (const auto& set : m_Materials)
         for (const auto* material : set)
         {
             const auto index = material->GetGlobalMaterialIndex();
             if (index < 0) return false;
-            materialIndices.push_back(index);
+            m_MaterialIndices.push_back(index);
         }
-    if (!frame.materials.SetBufferData(materialIndices.data(), 0, materialIndices.size() * sizeof(int)))
+    if (!frame.materials.SetBufferData(m_MaterialIndices.data(), 0, m_MaterialIndices.size() * sizeof(int)))
         return false;
     if (hizView != frame.hizView || hizSampler != frame.hizSampler)
     {
@@ -313,18 +364,16 @@ bool VansVKCrowdDraw::RecordPrepare(VansVKCommandBuffer& command, std::uint32_t 
         frame.hizView = hizView;
         frame.hizSampler = hizSampler;
     }
-    std::vector<InstanceGPU> upload;
-    upload.reserve(m_Count);
     const auto& previous = !resetHistory && m_Previous.size() == m_Count ? m_Previous : instances;
     for (std::size_t i = 0; i < instances.size(); ++i)
     {
         const auto& current = instances[i];
         const auto& prior = previous[i].weights.w>0.f ? previous[i] : current;
-        upload.push_back({current.model, prior.model, current.sphere, prior.sphere, current.frames,
+        m_InstanceUpload[i] = {current.model, prior.model, current.sphere, prior.sphere, current.frames,
             prior.frames, current.weights, prior.weights,
-            glm::uvec4(current.materialSet * static_cast<std::uint32_t>(m_Materials.front().size()), 0u, 0u, 0u)});
+            glm::uvec4(current.materialSet * static_cast<std::uint32_t>(m_Materials.front().size()), 0u, 0u, 0u)};
     }
-    if (!frame.instances.SetBufferData(upload.data(), 0, upload.size() * sizeof(InstanceGPU)))
+    if (!frame.instances.SetBufferData(m_InstanceUpload.data(), 0, m_InstanceUpload.size() * sizeof(InstanceGPU)))
         return false;
 
     command.FillBuffer(frame.counts.GetNativeBuffer(), 0, frame.counts.GetBufferSize(), 0);
@@ -374,10 +423,9 @@ void VansVKCrowdDraw::RecordDraw(VansVKCommandBuffer& command, GlobalStateData s
             {globalSet, m_Active->sets.front(), section.sets.front()}, {});
         command.UpdatePushConstants(*pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
             0, sizeof(params), &params);
-        const auto vertex = mesh.GetVertexBufferParameter();
-        const auto index = mesh.GetIndexBufferParameter();
-        command.BindVertexBuffers(0, 1, &vertex.Buffer, &vertex.MemoryOffset);
-        command.BindIndexBuffer(index.Buffer, index.MemoryOffset, index.IndexType);
+        const auto geometry = mesh.GetDrawGeometry();
+        command.BindVertexBuffers(0, 1, &geometry.vertexBuffer, &geometry.vertexOffset);
+        command.BindIndexBuffer(geometry.indexBuffer, geometry.indexOffset, geometry.indexType);
         command.DrawIndexedIndirect(m_Active->draws.GetNativeBuffer(),
             (view * m_Sections.size() + i) * sizeof(VkDrawIndexedIndirectCommand), 1,
             sizeof(VkDrawIndexedIndirectCommand));
@@ -414,5 +462,84 @@ void VansVKCrowdDraw::ResolveFrame(bool submitted)
     if (submitted && m_Active)
         m_Previous.swap(m_Pending);
     m_Active = nullptr;
+}
+
+void VansVKCrowdDrawBatch::AddRepresentation(std::unique_ptr<VansVKCrowdDraw> draw)
+{
+    m_Draws.push_back(std::move(draw));
+    m_RecordedDraws.reserve(m_Draws.capacity());
+}
+
+bool VansVKCrowdDrawBatch::GrowFramesAtIdle(std::uint32_t frameCount)
+{
+    if (frameCount <= m_FrameCount)
+        return true;
+    for (const auto& draw : m_Draws)
+    {
+        if (draw && !draw->GrowFramesAtIdle(frameCount))
+        {
+            TrimFramesAtIdle(m_FrameCount);
+            return false;
+        }
+    }
+    m_FrameCount = frameCount;
+    return true;
+}
+
+void VansVKCrowdDrawBatch::TrimFramesAtIdle(std::uint32_t frameCount)
+{
+    for (const auto& draw : m_Draws)
+        if (draw)
+            draw->TrimFramesAtIdle(frameCount);
+    if (frameCount < m_FrameCount)
+        m_FrameCount = frameCount;
+}
+
+void VansVKCrowdDrawBatch::RecordPrepare(VansVKCommandBuffer& command, std::uint32_t frameSlot,
+    VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet, VansVKImage* hiz, int hizMipCount,
+    bool resetHistory, const std::vector<std::vector<VansCrowdRenderInstance>>& instances)
+{
+    m_RecordedDraws.clear();
+    if (m_Draws.empty() || m_Draws.size() != instances.size())
+        return;
+    if (!hiz)
+    {
+        VANS_LOG_ERROR("[Crowd] Missing occlusion depth pyramid");
+        return;
+    }
+    const auto hizView = hiz->GetImageView();
+    const auto hizSampler = hiz->GetSampler();
+    for (std::size_t index = 0; index < m_Draws.size(); ++index)
+    {
+        auto* draw = m_Draws[index].get();
+        if (!draw)
+            continue;
+        if (draw->RecordPrepare(command, frameSlot, globalLayout, globalSet, hizView, hizSampler,
+                hizMipCount, resetHistory, instances[index]))
+            m_RecordedDraws.push_back(draw);
+        else
+            VANS_LOG_ERROR("[Crowd] Failed to record GPU preparation for representation " << index);
+    }
+}
+
+void VansVKCrowdDrawBatch::RecordDraw(VansVKCommandBuffer& command, const GlobalStateData& state,
+    int cascade, VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet) const
+{
+    for (const auto* draw : m_RecordedDraws)
+        draw->RecordDraw(command, state, cascade, globalLayout, globalSet);
+}
+
+bool VansVKCrowdDrawBatch::AppendFrameResources(VansFrameSubmitNode& node, bool writes) const
+{
+    for (const auto* draw : m_RecordedDraws)
+        draw->AppendFrameResources(node, writes);
+    return !m_RecordedDraws.empty();
+}
+
+void VansVKCrowdDrawBatch::ResolveFrame(bool submitted)
+{
+    for (auto* draw : m_RecordedDraws)
+        draw->ResolveFrame(submitted);
+    m_RecordedDraws.clear();
 }
 }

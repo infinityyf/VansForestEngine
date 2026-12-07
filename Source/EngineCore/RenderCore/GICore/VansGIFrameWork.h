@@ -99,11 +99,29 @@ namespace VansGraphics
         uint64_t visibilityHardwareInvocations=0, visibilityWorldInvocations=0;
         uint64_t clearBytes=0, historyCopyBytes=0;
     };
+    enum class VansSSGIProbeCacheDispatch : uint8_t
+    {
+        None,
+        Compute,
+        NearTrace,
+        ComputeFallback,
+    };
+    struct VansSSGIClipmapSamplingWork
+    {
+        bool available=false;
+        uint32_t tracedRays=0,refreshedAnchors=0,retainedAnchors=0,backgroundAnchors=0;
+        uint32_t reliableScreenHits=0,screenMisses=0,historyRejects=0;
+        uint32_t knownHistoryDirections=0,knownOutputDirections=0,rejectedDirectionBins=0;
+        // 线性HDR最大分量；第二项为新观测在等余弦bin中的贡献上界，未乘EMA权重。
+        float maxSourceRadiance=0,maxWeightedScreenContribution=0;
+    };
     struct VansSSGIFrameWork
     {
         uint64_t cacheTexels=0, reconstructedPixels=0, temporalPixels=0, filteredPixels=0;
+        VansSSGIProbeCacheDispatch cacheDispatch = VansSSGIProbeCacheDispatch::None;
         // 以下为 fence 退役后读取的实际 Shader 计数，与上面的 dispatch 规模分开。
         bool directionalAvailable=false;
+        VansSSGIClipmapSamplingWork clipmap;
         bool splitReconstruction=false,splitValidationEnabled=false;
         uint32_t reconstructionFrameSlot=UINT32_MAX;
         glm::vec2 reconstructionClipPlanes{};

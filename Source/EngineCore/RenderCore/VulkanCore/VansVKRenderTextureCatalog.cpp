@@ -156,40 +156,58 @@ void VansVKDevice::RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadat
                 add(Group::RenderDebug, "render_debug", "FSR", "render.fsrTransparency", "FSR Transparency + Composition",
                     {&GetFSRTransparencyAndCompositionImage()}, Slots::Single);
             }
-            if (auto* material = m_Scene ? m_Scene->GetMaterialManager() : nullptr)
+            const auto exposure = m_Exposure.Images();
+            if (exposure.luminance)
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.luminance", "Exposure Luminance",
+                    {exposure.luminance}, Slots::Single);
+            if (exposure.currentEV)
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.currentExposure", "Exposure Current EV",
+                    {exposure.currentEV}, Slots::Single);
+            if (exposure.multiplier)
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.fsrExposure", "FSR Exposure Multiplier",
+                    {exposure.multiplier}, Slots::Single);
+            if (auto* dof = m_DepthOfField.Result())
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.dof", "Depth of Field Result",
+                    {dof}, Slots::Single);
+            const auto gtao = m_GTAO.GetImages();
+            if (gtao.raw)
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.gtaoRaw", "GTAO Raw (Render Resolution)",
+                    {gtao.raw}, Slots::Single);
+            if (gtao.result)
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.gtaoDenoised", "GTAO Denoised (Deferred Input)",
+                    {gtao.result}, Slots::Single);
+            if (auto* ssr = GetSSRResult())
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.ssr", "SSR Filtered (Deferred Input)",
+                    {ssr}, Slots::Single);
+            if (auto* image = m_SSGI.GetImage(VansVKSSGI::Image::Result))
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.ssgiRaw", "SSGI Reconstruct (Raw)",
+                    {image}, Slots::Single, true);
+            if (auto* image = m_SSGI.PublishedLightingImage())
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.ssgiFiltered", "SSGI Filtered (Deferred)",
+                    {image}, Slots::Single, true);
+            if (auto* shadow = GetScreenSpaceShadowResult())
+                add(Group::RenderDebug, "render_debug", "Scene Render", "render.screenShadow", "Screen Space Shadow",
+                    {shadow}, Slots::Single);
+            const auto addBloom = [&](VansVKBloom::Target target, const char* key, const char* name)
             {
-                auto addMaterial = [&](const auto& textureKey, const char* key, const char* name, bool opaque = false)
-                {
-                    if (auto* texture = material->GetRuntimeRenderTexture(textureKey))
-                        add(Group::RenderDebug, "render_debug", "Scene Render", key, name,
-                            {&texture->GetImage()}, Slots::Single, opaque);
-                };
-                using Material = VansMaterialManager;
-                addMaterial(Material::RT_GTAO_RAW, "render.gtaoRaw", "GTAO Raw (Render Resolution)");
-                addMaterial(Material::RT_GTAO_RESULT, "render.gtaoDenoised", "GTAO Denoised (Deferred Input)");
-                addMaterial(Material::RT_SSRAA_RESULT, "render.ssr", "SSR Filtered (Deferred Input)");
-                addMaterial(VansVKSSGI::TextureResult, "render.ssgiRaw", "SSGI Reconstruct (Raw)", true);
-                addMaterial(VansVKSSGI::TextureFilterResult, "render.ssgiFiltered", "SSGI Filtered (Deferred)", true);
-                addMaterial(Material::RT_SCREEN_SPACE_SHADOW_RESULT, "render.screenShadow", "Screen Space Shadow");
-                addMaterial(Material::RT_EXPOSURE_LUMINANCE, "render.luminance", "Exposure Luminance");
-                addMaterial(Material::RT_EXPOSURE_CURRENT, "render.currentExposure", "Exposure Current EV");
-                addMaterial(Material::RT_UPSCALER_EXPOSURE, "render.fsrExposure", "FSR Exposure Multiplier");
-                addMaterial(Material::RT_BLOOM_PREFILTER, "render.bloomPrefilter", "Bloom Prefilter");
-                addMaterial(Material::RT_BLOOM_MIP0, "render.bloomMip0", "Bloom Mip 0");
-                addMaterial(Material::RT_BLOOM_MIP1, "render.bloomMip1", "Bloom Mip 1");
-                addMaterial(Material::RT_BLOOM_MIP2, "render.bloomMip2", "Bloom Mip 2");
-                addMaterial(Material::RT_BLOOM_MIP3, "render.bloomMip3", "Bloom Mip 3");
-                addMaterial(Material::RT_BLOOM_UP_MIP2, "render.bloomUpMip2", "Bloom Upsample Mip 2");
-                addMaterial(Material::RT_BLOOM_UP_MIP1, "render.bloomUpMip1", "Bloom Upsample Mip 1");
-                addMaterial(Material::RT_BLOOM_UP_MIP0, "render.bloomUpMip0", "Bloom Upsample Mip 0");
-                addMaterial(Material::RT_BLOOM_BASE, "render.bloomBase", "Bloom Base");
-                addMaterial(Material::RT_BLOOM_RESULT, "render.bloomResult", "Bloom Result");
-                addMaterial(Material::RT_DOF_RESULT, "render.dof", "Depth of Field Result");
-            }
+                if (auto* image = m_Bloom.Images()[static_cast<std::size_t>(target)].image)
+                    add(Group::RenderDebug, "render_debug", "Scene Render", key, name, {image}, Slots::Single);
+            };
+            using Bloom = VansVKBloom::Target;
+            addBloom(Bloom::Prefilter, "render.bloomPrefilter", "Bloom Prefilter");
+            addBloom(Bloom::Mip0, "render.bloomMip0", "Bloom Mip 0");
+            addBloom(Bloom::Mip1, "render.bloomMip1", "Bloom Mip 1");
+            addBloom(Bloom::Mip2, "render.bloomMip2", "Bloom Mip 2");
+            addBloom(Bloom::Mip3, "render.bloomMip3", "Bloom Mip 3");
+            addBloom(Bloom::UpsampleMip2, "render.bloomUpMip2", "Bloom Upsample Mip 2");
+            addBloom(Bloom::UpsampleMip1, "render.bloomUpMip1", "Bloom Upsample Mip 1");
+            addBloom(Bloom::UpsampleMip0, "render.bloomUpMip0", "Bloom Upsample Mip 0");
+            addBloom(Bloom::Base, "render.bloomBase", "Bloom Base");
+            addBloom(Bloom::Result, "render.bloomResult", "Bloom Result");
         }
         if (requested(Group::Hair) && m_CurrentRenderSceneSnapshot.features.hasHair)
         {
-            if (auto* image = GetHairDebugPreview())
+            if (auto* image = m_Hair.DebugPreview())
             {
                 static constexpr const char* keys[] = {"hair.coverage", "hair.opticalDepth", "hair.nearestDepth",
                     "hair.secondDepth", "hair.thirdDepth", "hair.nearWeight", "hair.radiance", "hair.color"};

@@ -2,7 +2,6 @@
 #include "VansRenderNode.h"
 #include "Animation/VansAnimationRenderBinding.h"
 #include "PcgCore/VansPcgSplineFieldResources.h"
-#include "VansPostProcessProfile.h"
 #include "VansDrawSubmission.h"
 #include "VansCamera.h"
 #include "VansScene.h"
@@ -33,8 +32,12 @@ VansGraphics::VansRenderNode::VansRenderNode(VkDevice& device, RenderNodeType ty
 	m_NodeType = typee;
 
 	// Allocate ECS Data
-    m_TransformID = Vans::VansTransformStore::Allocate();
+    m_TransformIDValue = Vans::VansTransformStore::Allocate();
+    m_TransformBindingGeneration=Vans::VansTransformStore::GetGeneration(m_TransformIDValue);
 	SetTransformData();
+	// 公开 Prepare 可先于 BeforeDrawCall；构造时即建立完整模型与零运动历史。
+	ComputeModelDataFromTransform();
+	m_ModelDataValue.PrevModelMatrix = m_ModelDataValue.ModelMatrix;
 	m_DescriptorsetsDirty = true;
 
 	m_DescriptorsetsSetDone = false;
@@ -42,24 +45,205 @@ VansGraphics::VansRenderNode::VansRenderNode(VkDevice& device, RenderNodeType ty
 
 VansGraphics::VansRenderNode::~VansRenderNode()
 {
+	for(const auto& source:m_MeshSourceObservers)source.first->RemoveSourceChangeObserver(source.second);
+	if(m_DependencyMaterial)m_DependencyMaterial->UnregisterRenderNodeDependent(*this);
 	DestroyDescriptorSets();
 
-	if (m_OwnsTransform)
-		Vans::VansTransformStore::Release(m_TransformID);
+	if (m_OwnsTransformValue && m_TransformBindingGeneration!=0 &&
+        Vans::VansTransformStore::GetGeneration(m_TransformIDValue)==m_TransformBindingGeneration)
+		Vans::VansTransformStore::Release(m_TransformIDValue);
 	//m_RenderNodeDataBuffer.DestroyVulkanBuffer();
+}
+
+void VansGraphics::VansRenderNode::NotifySourceChanged(VansRenderNodeChange change)
+{
+    if(m_SourceChangeObserver)m_SourceChangeObserver(*this,change);
+}
+
+void VansGraphics::VansRenderNode::SetMaterial(VansMaterial* material)
+{
+    if(m_MaterialValue==material && m_DependencyMaterial==material)return;
+    if(m_DependencyMaterial)m_DependencyMaterial->UnregisterRenderNodeDependent(*this);
+    m_MaterialValue=material;m_DependencyMaterial=material;
+    if(material)material->RegisterRenderNodeDependent(*this);
+    ReleaseMaterialDrawBindings();
+    NotifySourceChanged(VansRenderNodeChange::Resources);
+}
+
+void VansGraphics::VansRenderNode::SetMesh(VansMesh* mesh)
+{
+    if(m_MeshValue==mesh)return;
+    m_MeshValue=mesh;
+    RefreshMeshSourceObservers();
+    if(m_PrimaryDescriptorsPublished)PublishMaterialDrawBindings();
+    NotifySourceChanged(VansRenderNodeChange::Geometry);
+}
+
+void VansGraphics::VansRenderNode::SetDrawLodMeshes(std::vector<VansMesh*> meshes)
+{
+    if(m_DrawLodMeshesValue==meshes)return;
+    m_DrawLodMeshesValue=std::move(meshes);
+    RefreshMeshSourceObservers();
+    if(m_PrimaryDescriptorsPublished)PublishMaterialDrawBindings();
+    NotifySourceChanged(VansRenderNodeChange::Geometry);
+}
+
+void VansGraphics::VansRenderNode::SetGroundWeatherEffects(std::uint32_t effects)
+{ if(m_GroundWeatherEffectsValue!=effects){m_GroundWeatherEffectsValue=effects;NotifySourceChanged(VansRenderNodeChange::DrawState);} }
+void VansGraphics::VansRenderNode::SetRayTracingEnabled(bool enabled)
+{ if(m_RayTracingEnabledValue!=enabled){m_RayTracingEnabledValue=enabled;NotifySourceChanged(VansRenderNodeChange::DrawState);} }
+void VansGraphics::VansRenderNode::SetSkeletonBoneEnabled(bool enabled)
+{ if(m_HasSkeletonBoneValue!=enabled){m_HasSkeletonBoneValue=enabled;NotifySourceChanged(VansRenderNodeChange::Resources);} }
+void VansGraphics::VansRenderNode::SetAnimationEnabled(bool enabled)
+{ if(m_AnimationEnabledValue!=enabled){m_AnimationEnabledValue=enabled;NotifySourceChanged(VansRenderNodeChange::DrawState);} }
+void VansGraphics::VansRenderNode::SetTransformSlot(std::int32_t slot)
+{ if(m_TransfromIndexValue!=slot){m_TransfromIndexValue=slot;NotifySourceChanged(VansRenderNodeChange::Resources);} }
+
+void VansGraphics::VansRenderNode::ShareTransform(const VansRenderNode& source)
+{
+    if(source.m_TransformBindingGeneration==0 || !Vans::VansTransformStore::IsAllocated(source.m_TransformIDValue) ||
+        Vans::VansTransformStore::GetGeneration(source.m_TransformIDValue)!=source.m_TransformBindingGeneration)
+        throw std::invalid_argument("Replacement source no longer owns its registered transform generation");
+    ShareTransform(source.m_TransformIDValue);
+    m_ModelDataValue=source.m_ModelDataValue;m_ModelDataInitialized=source.m_ModelDataInitialized;
+    m_ModelTransformId=source.m_ModelTransformId;m_ModelTransformRevision=source.m_ModelTransformRevision;
+}
+
+void VansGraphics::VansRenderNode::TakeTransformOwnershipFrom(VansRenderNode& previous)
+{
+    if(m_TransformIDValue!=previous.m_TransformIDValue || m_TransformBindingGeneration==0 ||
+        m_TransformBindingGeneration!=previous.m_TransformBindingGeneration ||
+        !Vans::VansTransformStore::IsAllocated(m_TransformIDValue) ||
+        Vans::VansTransformStore::GetGeneration(m_TransformIDValue)!=m_TransformBindingGeneration)
+        throw std::invalid_argument("Transform ownership commit requires the same live prepared binding");
+    if(this==&previous || !previous.m_OwnsTransformValue)return;
+    if(m_OwnsTransformValue)throw std::logic_error("Transform ownership commit target must be a borrower");
+    m_OwnsTransformValue=true;previous.m_OwnsTransformValue=false;
+}
+void VansGraphics::VansRenderNode::SetClothWorldBounds(std::optional<VansRenderBounds> bounds)
+{ m_ClothWorldBoundsValue=std::move(bounds);NotifySourceChanged(VansRenderNodeChange::Geometry); }
+void VansGraphics::VansRenderNode::SetClothRenderBinding(VansClothRenderBinding* binding)
+{ if(m_ClothRenderBindingValue!=binding){m_ClothRenderBindingValue=binding;NotifySourceChanged(VansRenderNodeChange::Resources);} }
+void VansGraphics::VansRenderNode::SetDecalReceiverId(std::uint32_t receiver)
+{ if(m_DecalReceiverIdValue!=receiver){m_DecalReceiverIdValue=receiver;NotifySourceChanged(VansRenderNodeChange::DrawState);} }
+void VansGraphics::VansRenderNode::SetDecalMinimumNormalDot(float value)
+{ if(m_DecalMinimumNormalDotValue!=value){m_DecalMinimumNormalDotValue=value;NotifySourceChanged(VansRenderNodeChange::DrawState);} }
+void VansGraphics::VansRenderNode::SetVertexDeformationState(VansVertexDeformationState state)
+{
+    const auto& old=m_VertexDeformationStateValue;
+    if(old.featureMask==state.featureMask && old.poseSource==state.poseSource && old.gpuBinding==state.gpuBinding &&
+       old.submeshIndex==state.submeshIndex && old.boneIDBuffer==state.boneIDBuffer && old.boneWeightBuffer==state.boneWeightBuffer)return;
+    m_VertexDeformationStateValue=state;NotifySourceChanged(VansRenderNodeChange::Resources);
+}
+
+void VansGraphics::VansRenderNode::PublishMaterialDrawBindings()
+{
+    RefreshMeshSourceObservers();
+    if(m_DependencyMaterial!=m_MaterialValue)
+    {
+        if(m_DependencyMaterial)m_DependencyMaterial->UnregisterRenderNodeDependent(*this);
+        m_DependencyMaterial=m_MaterialValue;
+        if(m_DependencyMaterial)m_DependencyMaterial->RegisterRenderNodeDependent(*this);
+    }
+    if(m_NodeType!=OPAQUE_NODE && m_NodeType!=HAIR_NODE)return;
+    MaterialDrawBindings prepared;
+    CollectMaterialDrawBindings(prepared);
+    for(const auto& entry:prepared)entry.binding->passBinding->shader->RetainDrawBinding(*entry.binding);
+    ReleaseMaterialDrawBindings();m_MaterialDrawBindings.swap(prepared);m_PrimaryDescriptorsPublished=true;
+}
+
+void VansGraphics::VansRenderNode::ReleaseMaterialDrawBindings()
+{
+    for(const auto& entry:m_MaterialDrawBindings)entry.binding->passBinding->shader->ReleaseDrawBinding(*entry.binding);
+    m_MaterialDrawBindings.clear();
+}
+
+void VansGraphics::VansRenderNode::AppendMaterialDrawBinding(MaterialDrawBindings& prepared,
+    VansMesh* mesh,std::string_view passName,const VansMaterialPassBinding* pass,
+    const std::vector<VkDescriptorSetLayout>& layouts)
+{
+    if(!mesh || !pass || layouts.empty() || std::any_of(prepared.begin(),prepared.end(),
+        [&](const auto& entry){return entry.mesh==mesh && entry.pass==passName;}))return;
+    const auto geometry=mesh->GetDrawGeometry();
+    if(!geometry.vertexBuffer || !geometry.indexBuffer)throw std::runtime_error("Material draw mesh buffers are not published");
+    prepared.push_back({mesh,passName,&pass->shader->PublishDrawBinding(*mesh,layouts)});
+}
+
+void VansGraphics::VansRenderNode::CollectMaterialDrawBindings(MaterialDrawBindings& prepared)
+{
+    const auto* gbuffer=m_MaterialValue?m_MaterialValue->GetGBufferPassBinding():nullptr;
+    if(m_NodeType!=OPAQUE_NODE || !gbuffer || m_UsedDescSets.empty())return;
+    if(!gbuffer->instancedDrawEligible)
+        throw std::invalid_argument("Opaque GBuffer resource requires descriptor-backed zero-push instance ABI");
+    if(!ValidateDescriptorBindings(VansPass::GBUFFER,m_UsedDescSetLayouts,m_UsedDescSets))
+        throw std::runtime_error("GBuffer descriptor resource publication failed");
+    AppendMaterialDrawBinding(prepared,m_MeshValue,VansPass::GBUFFER,gbuffer,m_UsedDescSetLayouts);
+    for(auto* mesh:m_DrawLodMeshesValue)AppendMaterialDrawBinding(prepared,mesh,VansPass::GBUFFER,gbuffer,m_UsedDescSetLayouts);
+}
+
+void VansGraphics::VansCommonRenderNode::CollectMaterialDrawBindings(MaterialDrawBindings& prepared)
+{
+    VansRenderNode::CollectMaterialDrawBindings(prepared);
+    if(!m_Material)return;
+    AppendMaterialDrawBinding(prepared,m_Mesh,VansPass::SHADOW,m_Material->GetShadowPassBinding(),m_ShadowDescSetLayouts);
+    AppendMaterialDrawBinding(prepared,m_Mesh,VansPass::PUNCTUAL_SHADOW,m_Material->GetPunctualShadowPassBinding(),m_ShadowDescSetLayouts);
+    for(auto* mesh:m_DrawLodMeshes)
+    {
+        AppendMaterialDrawBinding(prepared,mesh,VansPass::SHADOW,m_Material->GetShadowPassBinding(),m_ShadowDescSetLayouts);
+        AppendMaterialDrawBinding(prepared,mesh,VansPass::PUNCTUAL_SHADOW,m_Material->GetPunctualShadowPassBinding(),m_ShadowDescSetLayouts);
+    }
+}
+
+void VansGraphics::VansRenderNode::RefreshMeshSourceObservers()
+{
+    std::vector<VansMesh*> meshes;
+    if(m_MeshValue)meshes.push_back(m_MeshValue);
+    for(auto* mesh:m_DrawLodMeshesValue)
+        if(mesh && std::find(meshes.begin(),meshes.end(),mesh)==meshes.end())meshes.push_back(mesh);
+    for(auto it=m_MeshSourceObservers.begin();it!=m_MeshSourceObservers.end();)
+    {
+        if(std::find(meshes.begin(),meshes.end(),it->first)!=meshes.end()){++it;continue;}
+        it->first->RemoveSourceChangeObserver(it->second);it=m_MeshSourceObservers.erase(it);
+    }
+    for(auto* mesh:meshes)
+    {
+        if(std::any_of(m_MeshSourceObservers.begin(),m_MeshSourceObservers.end(),
+            [mesh](const auto& entry){return entry.first==mesh;}))continue;
+        const auto token=mesh->AddSourceChangeObserver([this,mesh](VansMesh::SourceChange change)
+        {
+            if(change==VansMesh::SourceChange::Destroyed)
+            {
+                m_MeshSourceObservers.erase(std::remove_if(m_MeshSourceObservers.begin(),m_MeshSourceObservers.end(),
+                    [mesh](const auto& entry){return entry.first==mesh;}),m_MeshSourceObservers.end());
+                if(m_MeshValue==mesh)m_MeshValue=nullptr;if(m_DrawMeshValue==mesh)m_DrawMeshValue=nullptr;
+                for(auto& lod:m_DrawLodMeshesValue)if(lod==mesh)lod=nullptr;
+                ReleaseMaterialDrawBindings();NotifySourceChanged(VansRenderNodeChange::Resources);return;
+            }
+            if(change==VansMesh::SourceChange::GpuGeometry && m_PrimaryDescriptorsPublished)PublishMaterialDrawBindings();
+            NotifySourceChanged(VansRenderNodeChange::Geometry);
+        });
+        m_MeshSourceObservers.push_back({mesh,token});
+    }
+}
+
+const VansGraphics::VansGraphicsDrawBinding* VansGraphics::VansRenderNode::GetPublishedDrawBinding(const VansMesh* mesh,std::string_view pass) const
+{
+    const auto found=std::find_if(m_MaterialDrawBindings.begin(),m_MaterialDrawBindings.end(),
+        [mesh,pass](const auto& entry){return entry.mesh==mesh && entry.pass==pass;});
+    return found!=m_MaterialDrawBindings.end()?found->binding:nullptr;
 }
 
 bool VansGraphics::VansRenderNode::CheckRenderNodeState()
 {
-	if (!m_Mesh)
+	if (!m_MeshValue)
 	{
-		VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeName << "': missing mesh.");
+		VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeNameValue << "': missing mesh.");
 		return false;
 	}
 
-	if (!m_Material)
+	if (!m_MaterialValue)
 	{
-		VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeName << "': missing material.");
+		VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeNameValue << "': missing material.");
 		return false;
 	}
 
@@ -74,7 +258,7 @@ bool VansGraphics::VansRenderNode::ValidateDescriptorBindings(
 	if (layouts.size() != sets.size())
 	{
 		g_RenderNodeDescriptorValidationFailures.fetch_add(1, std::memory_order_relaxed);
-		VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeName
+		VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeNameValue
 			<< "' pass '" << (passName ? passName : "Unknown")
 			<< "': descriptor layout/set count mismatch. layouts=" << layouts.size()
 			<< ", sets=" << sets.size());
@@ -86,7 +270,7 @@ bool VansGraphics::VansRenderNode::ValidateDescriptorBindings(
 		if (layouts[i] == VK_NULL_HANDLE || sets[i] == VK_NULL_HANDLE)
 		{
 			g_RenderNodeDescriptorValidationFailures.fetch_add(1, std::memory_order_relaxed);
-			VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeName
+			VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeNameValue
 				<< "' pass '" << (passName ? passName : "Unknown")
 				<< "': null descriptor binding at set " << i);
 			return false;
@@ -108,6 +292,7 @@ void VansGraphics::VansRenderNode::ResetDescriptorValidationFailureCount()
 
 void VansGraphics::VansRenderNode::DestroyDescriptorSets()
 {
+    m_PrimaryDescriptorsPublished=false;ReleaseMaterialDrawBindings();
 	VansVKDescriptorManager::GetInstance()->ReleaseDescriptorSetLayout(modelBufferLayout);
 	VansVKDescriptorManager::GetInstance()->DestroyDescriptorSet(modelBufferDescriptorSets);
 
@@ -150,30 +335,30 @@ bool VansGraphics::VansRenderNode::EnsureAnimationDescriptorSets()
 
 VansMesh* VansGraphics::VansRenderNode::ResolveDrawLod(std::uint32_t level) const
 {
-	if (level==0 || level>m_DrawLodMeshes.size()) return m_Mesh;
-	auto* mesh=m_DrawLodMeshes[level-1];
-	if (!mesh || mesh==m_Mesh || m_ClothRenderBinding) return m_Mesh;
-	const auto& deformation=m_VertexDeformationState;
+	if (level==0 || level>m_DrawLodMeshesValue.size()) return m_MeshValue;
+	auto* mesh=m_DrawLodMeshesValue[level-1];
+	if (!mesh || mesh==m_MeshValue || m_ClothRenderBindingValue) return m_MeshValue;
+	const auto& deformation=m_VertexDeformationStateValue;
 	if (deformation.HasValidSkeletalSkinningResources())
 	{
 		if (BuildVertexFeatureMask()!=VANS_VERTEX_FEATURE_SKELETAL_SKINNING ||
-			deformation.gpuBinding->FindLodSkinStream(mesh)==UINT32_MAX) return m_Mesh;
+			deformation.gpuBinding->FindLodSkinStream(mesh)==UINT32_MAX) return m_MeshValue;
 	}
-	else if (!mesh->GetLodSkin().vertices.empty()) return m_Mesh;
+	else if (!mesh->GetLodSkin().vertices.empty()) return m_MeshValue;
 	return mesh;
 }
 
 std::uint32_t VansGraphics::VansRenderNode::GetDrawSkinStream(const VansMesh* mesh) const
 {
-	const auto& deformation=m_VertexDeformationState;
-	return mesh!=m_Mesh && deformation.gpuBinding ? deformation.gpuBinding->FindLodSkinStream(mesh)
+	const auto& deformation=m_VertexDeformationStateValue;
+	return mesh!=m_MeshValue && deformation.gpuBinding ? deformation.gpuBinding->FindLodSkinStream(mesh)
 		: deformation.submeshIndex;
 }
 
 void VansGraphics::VansRenderNode::SetDrawMesh(VansMesh* mesh)
 {
 	if (GetDrawMesh()==mesh) return;
-	m_DrawMesh=mesh==m_Mesh?nullptr:mesh;
+	m_DrawMeshValue=mesh==m_MeshValue?nullptr:mesh;
 	if (HasValidSkeletalSkinningResources()) MarkAnimationDescriptorDirty();
 }
 
@@ -184,12 +369,12 @@ void VansGraphics::VansRenderNode::UpdateAnimationDescriptorSetForSlot(std::uint
 	auto* descriptors = VansVKDescriptorManager::GetInstance();
 	const VkDescriptorSet set = modelBufferDescriptorSets[slot];
 	const auto stream=GetDrawSkinStream(GetDrawMesh());
-	const auto* ids=m_VertexDeformationState.boneIDBuffer;
-	const auto* weights=m_VertexDeformationState.boneWeightBuffer;
-	if (stream!=UINT32_MAX && stream!=m_VertexDeformationState.submeshIndex)
+	const auto* ids=m_VertexDeformationStateValue.boneIDBuffer;
+	const auto* weights=m_VertexDeformationStateValue.boneWeightBuffer;
+	if (stream!=UINT32_MAX && stream!=m_VertexDeformationStateValue.submeshIndex)
 	{
-		ids=&m_VertexDeformationState.gpuBinding->GetBoneIdBuffer(stream);
-		weights=&m_VertexDeformationState.gpuBinding->GetBoneWeightBuffer(stream);
+		ids=&m_VertexDeformationStateValue.gpuBinding->GetBoneIdBuffer(stream);
+		weights=&m_VertexDeformationStateValue.gpuBinding->GetBoneWeightBuffer(stream);
 	}
 	descriptors->BeginDescriptorUpdate();
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_BONEID_SSBO,
@@ -197,16 +382,16 @@ void VansGraphics::VansRenderNode::UpdateAnimationDescriptorSetForSlot(std::uint
 		{{ ids->GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_BONE_SSBO,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		{{ m_VertexDeformationState.gpuBinding->GetCurrentPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
+		{{ m_VertexDeformationStateValue.gpuBinding->GetCurrentPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_BONEWEIGHT_SSBO,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		{{ weights->GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
 	descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_PREVIOUS_BONE_SSBO,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		{{ m_VertexDeformationState.gpuBinding->GetPreviousPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
+		{{ m_VertexDeformationStateValue.gpuBinding->GetPreviousPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
     descriptors->WriteBufferDescriptor(set, VERTEX_DEFORMATION_BINDING_PREVIOUS_WORLD_SSBO,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{ m_VertexDeformationState.gpuBinding->GetCurrentPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
+        {{ m_VertexDeformationStateValue.gpuBinding->GetCurrentPoseBuffer(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE }});
 	descriptors->CommitDescriptorUpdates();
 	m_AnimationDescriptorDirtySlots[slot] = false;
 }
@@ -221,14 +406,17 @@ void VansGraphics::VansRenderNode::RecreateDescriptorSets(
 	m_DescriptorsetsDirty = true;
 }
 
-void VansGraphics::VansRenderNode::ComputeModelDataFromTransform()
+bool VansGraphics::VansRenderNode::ComputeModelDataFromTransform()
 {
-	const Vans::VansTransform& transform = Vans::VansTransformStore::Read(m_TransformID);
-	const auto revision = Vans::VansTransformStore::GetValueRevision(m_TransformID);
-	if (m_ModelTransformId != m_TransformID || m_ModelTransformRevision != revision)
+    if(m_TransformBindingGeneration==0 || Vans::VansTransformStore::GetGeneration(m_TransformIDValue)!=m_TransformBindingGeneration)return false;
+	const auto revision = Vans::VansTransformStore::GetValueRevision(m_TransformIDValue);
+	if (m_ModelTransformId != m_TransformIDValue || m_ModelTransformRevision != revision)
 	{
+        const bool initialized=m_ModelDataInitialized;
+        ModelDataStruct previous;if(initialized)previous=m_ModelDataValue;
+		const Vans::VansTransform& transform = Vans::VansTransformStore::Read(m_TransformIDValue);
 		// Build model matrix
-		m_ModelData.ModelMatrix = glm::translate(glm::mat4x4(1.0f), transform.m_Position);
+		m_ModelDataValue.ModelMatrix = glm::translate(glm::mat4x4(1.0f), transform.m_Position);
 	
 		glm::vec3 radians = glm::radians(transform.m_Rotation);
 		glm::mat4 rotX = glm::rotate(glm::mat4(1.0f), radians.x, glm::vec3(1, 0, 0));
@@ -237,33 +425,42 @@ void VansGraphics::VansRenderNode::ComputeModelDataFromTransform()
 	
 		// XYZ order: first X, then Y, then Z
 		glm::mat4 rotationMatrix = rotZ * rotY * rotX;
-		m_ModelData.ModelMatrix = m_ModelData.ModelMatrix * rotationMatrix;
+		m_ModelDataValue.ModelMatrix = m_ModelDataValue.ModelMatrix * rotationMatrix;
 	
-		m_ModelData.ModelMatrix = glm::scale(m_ModelData.ModelMatrix, transform.m_Scale);
-		m_ModelData.NormalMatrix = glm::transpose(glm::inverse(m_ModelData.ModelMatrix));
-		m_ModelTransformId = m_TransformID;
+		m_ModelDataValue.ModelMatrix = glm::scale(m_ModelDataValue.ModelMatrix, transform.m_Scale);
+		m_ModelDataValue.NormalMatrix = glm::transpose(glm::inverse(m_ModelDataValue.ModelMatrix));
+		m_ModelTransformId = m_TransformIDValue;
 		m_ModelTransformRevision = revision;
+		m_ModelDataValue.Postion = glm::vec4(transform.m_Position, static_cast<float>(m_DecalReceiverIdValue));
+		m_ModelDataValue.Scale = glm::vec4(transform.m_Scale, m_DecalMinimumNormalDotValue);
+		m_ModelDataInitialized=true;
+        return !initialized || std::memcmp(&previous,&m_ModelDataValue,sizeof(m_ModelDataValue))!=0;
 	}
-	// 贴花接收组与阈值独立于矩阵输入，必须每次刷新。
-	m_ModelData.Postion = glm::vec4(transform.m_Position, static_cast<float>(m_DecalReceiverId));
-	m_ModelData.Scale = glm::vec4(transform.m_Scale, m_DecalMinimumNormalDot);
+	// TRS 值版本命中时 XYZ 已准备；独立实例分量仍逐帧读取，只有位变化才回写。
+	const float receiver = static_cast<float>(m_DecalReceiverIdValue);
+    bool changed=false;
+	if (std::memcmp(&m_ModelDataValue.Postion.w, &receiver, sizeof(receiver)) != 0)
+		{m_ModelDataValue.Postion.w = receiver;changed=true;}
+	if (std::memcmp(&m_ModelDataValue.Scale.w, &m_DecalMinimumNormalDotValue, sizeof(m_DecalMinimumNormalDotValue)) != 0)
+		{m_ModelDataValue.Scale.w = m_DecalMinimumNormalDotValue;changed=true;}
+    return changed;
 }
 
 void VansGraphics::VansRenderNode::UpdateWorldBoundsFromModelData()
 {
-	if (m_ClothWorldBounds)
+	if (m_ClothWorldBoundsValue)
 	{
-		PublishWorldBounds(*m_ClothWorldBounds);
+		PublishWorldBounds(*m_ClothWorldBoundsValue);
 		return;
 	}
-	if (m_Mesh == nullptr || !m_Mesh->HasLocalOBB() || m_HasSkeletonBone)
+	if (m_MeshValue == nullptr || !m_MeshValue->HasLocalOBB() || m_HasSkeletonBoneValue)
 	{
 		PublishWorldBounds({});
 		return;
 	}
-	const auto& local = m_Mesh->GetLocalOBB();
+	const auto& local = m_MeshValue->GetLocalOBB();
 	PublishWorldBounds(MakeRenderBoundsFromLocalOBB(
-		local.center, local.axes, local.halfExtent, m_ModelData.ModelMatrix));
+		local.center, local.axes, local.halfExtent, m_ModelDataValue.ModelMatrix));
 }
 
 void VansGraphics::VansRenderNode::PublishWorldBounds(const VansRenderBounds& bounds)
@@ -275,29 +472,32 @@ void VansGraphics::VansRenderNode::PublishWorldBounds(const VansRenderBounds& bo
 
 void VansGraphics::VansRenderNode::UpdateWorldBoundsFromTransform()
 {
-	if (m_ClothWorldBounds)
+    if(m_TransformBindingGeneration==0 || !Vans::VansTransformStore::IsAllocated(m_TransformIDValue) ||
+        Vans::VansTransformStore::GetGeneration(m_TransformIDValue)!=m_TransformBindingGeneration)
+    {PublishWorldBounds({});return;}
+	if (m_ClothWorldBoundsValue)
 	{
-		PublishWorldBounds(*m_ClothWorldBounds);
+		PublishWorldBounds(*m_ClothWorldBoundsValue);
 		return;
 	}
-	const std::uint64_t localOBBRevision = m_Mesh && !m_HasSkeletonBone && m_Mesh->HasLocalOBB()
-		? m_Mesh->GetLocalOBBRevision() : 0;
+	const std::uint64_t localOBBRevision = m_MeshValue && !m_HasSkeletonBoneValue && m_MeshValue->HasLocalOBB()
+		? m_MeshValue->GetLocalOBBRevision() : 0;
 	const std::uint64_t transformRevision = localOBBRevision != 0
-		? Vans::VansTransformStore::GetValueRevision(m_TransformID) : 0;
+		? Vans::VansTransformStore::GetValueRevision(m_TransformIDValue) : 0;
 	if (m_TransformBoundsPublished && m_BoundsLocalOBBRevision == localOBBRevision &&
-		m_BoundsTransformId == m_TransformID && m_BoundsTransformValueRevision == transformRevision)
+		m_BoundsTransformId == m_TransformIDValue && m_BoundsTransformValueRevision == transformRevision)
 		return;
 
 	VansRenderBounds bounds;
 	if (localOBBRevision != 0)
 	{
-		const auto& local = m_Mesh->GetLocalOBB();
-		const auto& transform = Vans::VansTransformStore::Read(m_TransformID);
+		const auto& local = m_MeshValue->GetLocalOBB();
+		const auto& transform = Vans::VansTransformStore::Read(m_TransformIDValue);
 		bounds = MakeRenderBoundsFromLocalOBB(local.center, local.axes, local.halfExtent, transform.GetModelMatrix());
 	}
 	PublishWorldBounds(bounds);
 	m_BoundsLocalOBBRevision = localOBBRevision;
-	m_BoundsTransformId = m_TransformID;
+	m_BoundsTransformId = m_TransformIDValue;
 	m_BoundsTransformValueRevision = transformRevision;
 	++m_TransformBoundsRevision;
 	m_TransformBoundsPublished = true;
@@ -308,30 +508,34 @@ void VansGraphics::VansRenderNode::BeforeDrawCall()
 	ComputeModelDataFromTransform();
 	UpdateWorldBoundsFromModelData();
 	// Initialize PrevModelMatrix to current so first frame has zero motion
-	m_ModelData.PrevModelMatrix = m_ModelData.ModelMatrix;
+	m_ModelDataValue.PrevModelMatrix = m_ModelDataValue.ModelMatrix;
 }
 
 bool VansGraphics::VansRenderNode::HasValidSkeletalSkinningResources() const
 {
-	return m_VertexDeformationState.HasValidSkeletalSkinningResources();
+	return m_VertexDeformationStateValue.HasValidSkeletalSkinningResources();
 }
 
 std::uint32_t VansGraphics::VansRenderNode::BuildVertexFeatureMask() const
 {
-	std::uint32_t mask = m_VertexDeformationState.BuildFeatureMask();
-    if (m_ClothRenderBinding) return VANS_VERTEX_FEATURE_CLOTH;
+	std::uint32_t mask = m_VertexDeformationStateValue.BuildFeatureMask();
+    if (m_ClothRenderBindingValue) return VANS_VERTEX_FEATURE_CLOTH;
 	if (HasValidSkeletalSkinningResources())
 		mask |= VANS_VERTEX_FEATURE_SKELETAL_SKINNING;
 	return mask;
 }
 
-void VansGraphics::VansRenderNode::PrepareModelDataForRenderFrame()
+bool VansGraphics::VansRenderNode::PrepareModelDataForRenderFrame()
 {
-	// Save current ModelMatrix as previous before computing new one
-	m_ModelData.PrevModelMatrix = m_ModelData.ModelMatrix;
+	// 变化帧保留此前模型；首个静止帧收敛到当前模型，重复准备不再写相等的 64 B。
+	// 构造和 BeforeDrawCall 已建立初始化证明，比较不会读取未初始化的前值。
+    const bool historyChanged=std::memcmp(&m_ModelDataValue.PrevModelMatrix,&m_ModelDataValue.ModelMatrix,sizeof(m_ModelDataValue.ModelMatrix))!=0;
+	if (historyChanged)
+		m_ModelDataValue.PrevModelMatrix = m_ModelDataValue.ModelMatrix;
 
 	// 可见性和阴影的 bounds 已由提取阶段读取；此处只发布 Transform 帧值。
-	ComputeModelDataFromTransform();
+	const bool modelChanged=ComputeModelDataFromTransform();
+    return historyChanged || modelChanged;
 }
 
 // Helper: map node type to its primary render-pass name.
@@ -361,12 +565,12 @@ void VansGraphics::VansRenderNode::Draw(VansVKCommandBuffer& cmd, GlobalStateDat
 		return;
 	if (UsesDrawSubmission(m_NodeType))
 	{
-		VANS_LOG_ERROR("[VansRenderNode] Submission-managed node '" << m_NodeName
+		VANS_LOG_ERROR("[VansRenderNode] Submission-managed node '" << m_NodeNameValue
 			<< "' cannot be recorded through VansRenderNode::Draw.");
 		return;
 	}
 
-	VansGraphicsShader* shader = m_Material->GetPassShader(GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass));
+	VansGraphicsShader* shader = m_MaterialValue->GetPassShader(GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass));
 	if (!shader) return;
 
 	if (!ValidateDescriptorBindings(GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass), m_UsedDescSetLayouts, m_UsedDescSets))
@@ -412,13 +616,13 @@ bool VansGraphics::VansRenderNode::BuildPrimaryDrawPacket(
 	float cameraDepth,
 	VansDrawPacket& packet)
 {
-	if (m_Material == nullptr || passName == nullptr)
+	if (m_MaterialValue == nullptr || passName == nullptr)
 		return false;
 	return BuildPassDrawPacket(
 		device,
 		globalState,
 		passName,
-		m_Material->GetPassShader(passName),
+		m_MaterialValue->GetPassShader(passName),
 		m_UsedDescSets,
 		m_UsedDescSetLayouts,
 		passUser0,
@@ -461,10 +665,10 @@ bool VansGraphics::VansRenderNode::BuildPassDrawPacket(
 
 bool VansGraphics::VansRenderNode::PreparePipelineForDraw(VkDevice& device, GlobalStateData global_state)
 {
-	if (GetDrawMesh() == nullptr || m_Material == nullptr)
+	if (GetDrawMesh() == nullptr || m_MaterialValue == nullptr)
 		return true;
 
-	VansGraphicsShader* shader = m_Material->GetPassShader(GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass));
+	VansGraphicsShader* shader = m_MaterialValue->GetPassShader(GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass));
 	return PreparePipelineForShader(device, global_state, shader, m_UsedDescSetLayouts, m_UsedDescSets);
 }
 
@@ -497,13 +701,13 @@ bool VansGraphics::VansRenderNode::PreparePipelineForShader(
 //	BeforeDrawCall();
 //
 //	//apply mesh
-//	cmd.BindMesh(*m_Mesh, 0, global_state);
+//	cmd.BindMesh(*m_MeshValue, 0, global_state);
 //
 //	cmd.EnsureGraphicsShader(*(material->m_Shader), global_state, m_UsedDescSetLayouts);
 //
 //	cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *(material->m_Shader), 0, m_UsedDescSets, {});
 //
-//	cmd.DrawMesh(*m_Mesh, *(material->m_Shader), 1);
+//	cmd.DrawMesh(*m_MeshValue, *(material->m_Shader), 1);
 //}
 
 void VansGraphics::VansCommonRenderNode::CreateDescriptorSets(VansCamera* camera, VansLightManager& lightManager, VansMaterialManager& materialManager)
@@ -635,6 +839,11 @@ void VansGraphics::VansCommonRenderNode::CreateDescriptorSets(VansCamera* camera
 			m_ShadowDescSets.push_back(hair->m_HairOwnedDescSets[0]);
 		}
 	}
+    // 描述符创建/重建是资源发布边界；后续 slot 选择只替换同形状的已分配集合。
+    if(!ValidateDescriptorBindings(VansPass::SHADOW,m_ShadowDescSetLayouts,m_ShadowDescSets))
+        throw std::runtime_error("Shadow descriptor resource publication failed");
+    PublishMaterialDrawBindings();
+    NotifySourceChanged(VansRenderNodeChange::Resources);
 }
 
 void VansGraphics::VansCommonRenderNode::RefreshAnimationDescriptorSet()
@@ -706,12 +915,11 @@ void VansGraphics::VansTransparentRenderNode::CreateDescriptorSets(VansCamera* c
 	if (m_Material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION)
 	{
 		VansVKDevice* device = camera ? static_cast<VansVKDevice*>(camera->GetGraphicsDevice()) : nullptr;
-		const VkDescriptorSetLayout passLayout = device ? device->GetTransmissionGlassPassLayout() : VK_NULL_HANDLE;
-		const VkDescriptorSet passSet = device ? device->GetTransmissionGlassPassDescriptorSet(0u) : VK_NULL_HANDLE;
-		if (passLayout != VK_NULL_HANDLE && passSet != VK_NULL_HANDLE)
+		const auto binding = device ? device->GetTransmissionGlassBinding(0u) : VansTransmissionGlassBinding{};
+		if (binding)
 		{
-			m_UsedDescSetLayouts.push_back(passLayout);
-			m_UsedDescSets.push_back(passSet);
+			m_UsedDescSetLayouts.push_back(binding.layout);
+			m_UsedDescSets.push_back(binding.set);
 		}
 		else
 		{
@@ -780,8 +988,9 @@ void VansGraphics::VansTransparentRenderNode::BindFrameDescriptorSets(
 		m_UsedDescSets.size() < 2 || m_UsedDescSetLayouts.size() < 2)
 		return;
 	VansVKDevice* device = m_Scene->GetRuntimeResourceDevice();
-	if (device != nullptr && m_UsedDescSetLayouts[1] == device->GetTransmissionGlassPassLayout())
-		m_UsedDescSets[1] = device->GetTransmissionGlassPassDescriptorSet(slot);
+	const auto binding = device ? device->GetTransmissionGlassBinding(slot) : VansTransmissionGlassBinding{};
+	if (binding && m_UsedDescSetLayouts[1] == binding.layout)
+		m_UsedDescSets[1] = binding.set;
 }
 
 void VansGraphics::VansTransparentRenderNode::UpdateDescriptorSets(VansMaterialManager& materialManager)
@@ -827,9 +1036,12 @@ void VansGraphics::VansPostProcessRenderNode::CreateDescriptorSets(VansCamera* c
 	MarkDescriptorSetsDirty();
 }
 
-void VansGraphics::VansPostProcessRenderNode::UpdateRenderData(VansVKDevice* device, VansMaterialManager& materialManager, VansLightManager& lightManager, VansCamera* camera)
+void VansGraphics::VansPostProcessRenderNode::UpdateRenderData(VansVKDevice* device, VansMaterialManager&, VansLightManager&, VansCamera*)
 {
-	UpdateDescriptorSets(materialManager);
+	if (!device || !m_DescriptorsetsDirty)
+		return;
+	const auto slot = device->GetFrameResourceSlot();
+	UpdateFrameInputBindings(slot,*device);
 }
 
 void VansGraphics::VansPostProcessRenderNode::Draw(
@@ -837,6 +1049,7 @@ void VansGraphics::VansPostProcessRenderNode::Draw(
 {
 	const VansVKDevice* device = m_Scene->GetRuntimeResourceDevice();
 	const std::uint32_t slot = device != nullptr ? device->GetFrameResourceSlot() : 0u;
+	if(device)UpdateFrameInputBindings(slot,*device);
 	m_UsedDescSets[1] = frameBufferInputDescriptorSets.at(slot);
 	VansRenderNode::Draw(cmd, globalState);
 }
@@ -847,16 +1060,20 @@ void VansGraphics::VansPostProcessRenderNode::MarkDescriptorSetsDirty()
 	m_DescriptorsetsDirty = true;
 }
 
-void VansGraphics::VansPostProcessRenderNode::UpdateDescriptorSets(VansMaterialManager& materialManager)
+void VansGraphics::VansPostProcessRenderNode::UpdateFrameInputBindings(
+	std::uint32_t slot,const VansVKDevice& device)
 {
-	if (!m_DescriptorsetsDirty)
-	{
-		return;
-	}
-	const VansVKDevice* device = m_Scene->GetRuntimeResourceDevice();
-	const std::uint32_t slot = device != nullptr ? device->GetFrameResourceSlot() : 0u;
-	if (slot >= frameBufferInputDescriptorSets.size() || !m_FrameInputSetDirty[slot])
-		return;
+    if(slot>=frameBufferInputDescriptorSets.size())return;
+    auto* passes=VansRenderPassManager::GetInstance();
+    const auto& temporal=device.GetTemporalSurface();
+    auto* surface=temporal.Published()?&temporal.Images(slot):nullptr;
+    auto& depth=surface?surface->depth:passes->GetDepth(device.GetCurrentGBufferTargetSlot());
+    auto& motion=surface?surface->motion:passes->GetMotionVector(device.GetCurrentGBufferTargetSlot());
+    const std::array<uint64_t,2> allocations{motion.GetAllocationRevision(),depth.GetAllocationRevision()};
+    if(!m_FrameInputSetDirty[slot] && m_MotionAllocations[slot]==allocations)return;
+    auto* bloomResult=device.GetBloomResult();
+    auto* exposureCurrent=device.GetExposureImages().currentEV;
+    const auto params=device.GetPostProcessParamsBinding(slot);
 	const VkDescriptorSet passSet = frameBufferInputDescriptorSets[slot];
 	auto* descMgr = VansVKDescriptorManager::GetInstance();
 	VansVKImage* colorInput = VansRenderPassManager::GetInstance()->GetDisplayPostProcessInput();
@@ -873,8 +1090,6 @@ void VansGraphics::VansPostProcessRenderNode::UpdateDescriptorSets(VansMaterialM
 			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 		} });
 
-	// 绑定 Bloom 结果贴图
-	VansTexture* bloomResult = materialManager.GetRuntimeRenderTexture(VansMaterialManager::RT_BLOOM_RESULT);
 	if (bloomResult)
 	{
 		descMgr->WriteImageDescriptor(
@@ -882,13 +1097,12 @@ void VansGraphics::VansPostProcessRenderNode::UpdateDescriptorSets(VansMaterialM
 			POSTPROCESS_BINDING_BLOOM_RESULT,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{ {
-				bloomResult->GetImage().GetSampler(),
-				bloomResult->GetImage().GetImageView(),
+				bloomResult->GetSampler(),
+				bloomResult->GetImageView(),
 				VK_IMAGE_LAYOUT_GENERAL
 			} });
 	}
 
-	VansTexture* exposureCurrent = materialManager.GetRuntimeRenderTexture(VansMaterialManager::RT_EXPOSURE_CURRENT);
 	if (exposureCurrent)
 	{
 		descMgr->WriteImageDescriptor(
@@ -896,24 +1110,28 @@ void VansGraphics::VansPostProcessRenderNode::UpdateDescriptorSets(VansMaterialM
 			POSTPROCESS_BINDING_EXPOSURE_VAL,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{ {
-				exposureCurrent->GetImage().GetSampler(),
-				exposureCurrent->GetImage().GetImageView(),
+				exposureCurrent->GetSampler(),
+				exposureCurrent->GetImageView(),
 				VK_IMAGE_LAYOUT_GENERAL
 			} });
 	}
 
 	// 绑定后处理参数 UBO
-	const VansVKBuffer& paramsBuffer = materialManager.m_PostProcessParamsCBBuffer[slot];
-	if (paramsBuffer.GetNativeBuffer() != VK_NULL_HANDLE)
+	if (params.buffer != VK_NULL_HANDLE)
 	{
 		descMgr->WriteBufferDescriptor(
 			passSet,
 			POSTPROCESS_BINDING_PP_PARAMS,
 			VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			{{ paramsBuffer.GetNativeBuffer(), 0, paramsBuffer.GetBufferSize() }});
+			{ params });
 	}
 
-	descMgr->CommitDescriptorUpdates();
+	descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_MOTION_INPUT,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{motion.GetSampler(),motion.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+    descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_DEPTH_INPUT,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{depth.GetSampler(),depth.GetImageView(),surface?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}});
+    descMgr->CommitDescriptorUpdates();
+    m_MotionAllocations[slot]=allocations;
 	m_FrameInputSetDirty[slot] = false;
 	m_DescriptorsetsDirty = std::any_of(m_FrameInputSetDirty.begin(), m_FrameInputSetDirty.end(),
 		[](bool dirty) { return dirty; });
@@ -951,30 +1169,46 @@ void VansGraphics::VansDeferredRenderNode::MarkDescriptorSetsDirty()
 
 void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialManager& materialManager)
 {
-	const VansVKDevice* frameDevice = m_Scene->GetRuntimeResourceDevice();
-	const std::uint32_t activeSlot = frameDevice != nullptr ? frameDevice->GetFrameResourceSlot() : 0u;
-	const auto& receiverVisibility = materialManager.m_GIReceiverVisibility.WriteBuffer();
-	if (!m_FrameInputSetDirty[activeSlot] &&
-		m_ReceiverVisibilityWriteBuffer[activeSlot] == receiverVisibility.GetNativeBuffer())
-		return;
+	auto* runtimeDevice = m_Scene->GetRuntimeResourceDevice();
+	const std::uint32_t activeSlot = runtimeDevice ? runtimeDevice->GetFrameResourceSlot() : 0u;
+	const auto* receiverVisibility = runtimeDevice ? &runtimeDevice->GetGIReceiverVisibility().WriteBuffer() : nullptr;
+	const VkBuffer receiverVisibilityBuffer = receiverVisibility ? receiverVisibility->GetNativeBuffer() : VK_NULL_HANDLE;
+    const auto* ssgi=runtimeDevice?&runtimeDevice->GetSSGI():nullptr;
+    auto* ssgiFilterResult=ssgi?ssgi->RecordedLightingImage():nullptr;
+    if(!ssgiFilterResult)return;
+    auto* descMgr=VansVKDescriptorManager::GetInstance();
+    const auto writeLighting=[&](size_t setIndex)
+    {
+        descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex],DEFERRED_BINDING_SSGI,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            {{ssgiFilterResult->GetSampler(),ssgiFilterResult->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+    };
+    if(!m_FrameInputSetDirty[activeSlot] && m_ReceiverVisibilityWriteBuffer[activeSlot]==receiverVisibilityBuffer)
+    {
+        // 只更新已退休帧槽的真实变化输入，保留其它GBuffer/灯光绑定。
+        if(m_SSGILightingView[activeSlot]!=ssgiFilterResult->GetImageView())
+        {
+            descMgr->BeginDescriptorUpdate();
+            for(size_t set=2u*activeSlot;set<2u*(activeSlot+1u);++set)writeLighting(set);
+            descMgr->CommitDescriptorUpdates();
+            m_SSGILightingView[activeSlot]=ssgiFilterResult->GetImageView();
+        }
+        return;
+    }
 
-	VansTexture* gtaoResult = materialManager.GetRuntimeRenderTexture(VansMaterialManager::RT_GTAO_RESULT);
-	VansTexture* ssgiFilterResult = materialManager.GetRuntimeRenderTexture(VansVKSSGI::TextureFilterResult);
-	VansTexture* ssrAaResult = materialManager.GetRuntimeRenderTexture(VansMaterialManager::RT_SSRAA_RESULT);
-	VansTexture* screenSpaceShadow = materialManager.GetRuntimeRenderTexture(VansMaterialManager::RT_SCREEN_SPACE_SHADOW_RESULT);
-	VansTexture* screenSpaceShadowHZB = materialManager.GetRuntimeRenderTexture(VansMaterialManager::RT_HZB_RESULT);
-	VansTexture* rectLightEmissive = materialManager.GetRuntimeRenderTexture(VansMaterialManager::RT_RECT_LIGHT_EMISSIVE);
-	VansTexture* ambientSkyCacheX = materialManager.GetRuntimeRenderTexture(VansVKAmbientSkyCache::TextureX);
-	VansTexture* ambientSkyCacheY = materialManager.GetRuntimeRenderTexture(VansVKAmbientSkyCache::TextureY);
-	VansTexture* ambientSkyCacheZ = materialManager.GetRuntimeRenderTexture(VansVKAmbientSkyCache::TextureZ);
-	VansVKDevice* runtimeDevice = m_Scene->GetRuntimeResourceDevice();
-
+	auto* gtaoResult = runtimeDevice ? runtimeDevice->GetGTAOImages().result : nullptr;
+	auto* ssrAaResult = runtimeDevice ? runtimeDevice->GetSSRResult() : nullptr;
+	auto* screenSpaceShadow = runtimeDevice ? runtimeDevice->GetScreenSpaceShadowResult() : nullptr;
+	auto* screenSpaceShadowHZB = runtimeDevice ? runtimeDevice->GetSceneDepthPyramid() : nullptr;
+	VansTexture* rectLightEmissive = m_Scene->GetRectLightRenderResources().EmissiveArray();
+	const auto* ambientSky = runtimeDevice ? &runtimeDevice->GetAmbientSkyCache() : nullptr;
+	const auto [ambientSkyCacheX, ambientSkyCacheY, ambientSkyCacheZ] =
+		ambientSky ? ambientSky->GetImages() : std::array<VansVKImage*, 3>{};
 	if (gtaoResult == nullptr || ssgiFilterResult == nullptr || ssrAaResult == nullptr ||
 		screenSpaceShadow == nullptr || screenSpaceShadowHZB == nullptr || rectLightEmissive == nullptr ||
 		ambientSkyCacheX == nullptr || ambientSkyCacheY == nullptr || ambientSkyCacheZ == nullptr ||
-		runtimeDevice == nullptr ||
-		materialManager.m_SSGI.params.GetNativeBuffer() == VK_NULL_HANDLE ||
-		materialManager.m_AmbientSkyCache.info[activeSlot].GetNativeBuffer() == VK_NULL_HANDLE ||
+		ssgi->params.GetNativeBuffer() == VK_NULL_HANDLE ||
+		ambientSky->InfoBuffer(activeSlot).GetNativeBuffer() == VK_NULL_HANDLE ||
 		!m_Scene->GetIESProfileManager()->IsGPUResourcesCreated())
 	{
 		// 不清除 dirty 标记，下帧重试（运行时纹理尚未就绪）
@@ -986,7 +1220,6 @@ void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialMana
     if (!giDescriptors)
         return;
 
-	auto* descMgr = VansVKDescriptorManager::GetInstance();
 	auto* rp = VansRenderPassManager::GetInstance();
 	const std::uint32_t gbufferTargetSlot = runtimeDevice->GetCurrentGBufferTargetSlot();
 	descMgr->BeginDescriptorUpdate();
@@ -1010,44 +1243,43 @@ void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialMana
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetDepth(gbufferTargetSlot).GetSampler(), rp->GetDepth(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GTAO, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-		{ { gtaoResult->GetImage().GetSampler(), gtaoResult->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SSGI, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { ssgiFilterResult->GetImage().GetSampler(), ssgiFilterResult->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+		{ { gtaoResult->GetSampler(), gtaoResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+    writeLighting(setIndex);
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SSR, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-		{ { ssrAaResult->GetImage().GetSampler(), ssrAaResult->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+		{ { ssrAaResult->GetSampler(), ssrAaResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SHADOW_MAP, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetCascadeShadowSampler(), rp->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_PUNCTUAL_SHADOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		rp->GetPunctualShadowDescriptorInfos());
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SCREEN_SPACE_SHADOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { screenSpaceShadow->GetImage().GetSampler(), screenSpaceShadow->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+		{ { screenSpaceShadow->GetSampler(), screenSpaceShadow->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_RECT_LIGHT_EMISSIVE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rectLightEmissive->GetImage().GetSampler(), rectLightEmissive->GetImage().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_IES_PROFILES, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { m_Scene->GetIESProfileManager()->GetIESProfileTexture().GetSampler(), m_Scene->GetIESProfileManager()->GetIESProfileArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SCREEN_SPACE_SHADOW_HIZ, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { screenSpaceShadowHZB->GetImage().GetSampler(), screenSpaceShadowHZB->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+		{ { screenSpaceShadowHZB->GetSampler(), screenSpaceShadowHZB->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_AMBIENT_SKY_CACHE_X, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { ambientSkyCacheX->GetImage().GetSampler(), ambientSkyCacheX->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+		{ { ambientSkyCacheX->GetSampler(), ambientSkyCacheX->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_AMBIENT_SKY_CACHE_Y, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { ambientSkyCacheY->GetImage().GetSampler(), ambientSkyCacheY->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+		{ { ambientSkyCacheY->GetSampler(), ambientSkyCacheY->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_AMBIENT_SKY_CACHE_Z, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { ambientSkyCacheZ->GetImage().GetSampler(), ambientSkyCacheZ->GetImage().GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+		{ { ambientSkyCacheZ->GetSampler(), ambientSkyCacheZ->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
 	descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_AMBIENT_SKY_CACHE_PARAMS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		{ { materialManager.m_AmbientSkyCache.info[frameSlot].GetNativeBuffer(), 0,
-			materialManager.m_AmbientSkyCache.info[frameSlot].GetBufferSize() } });
+		{ { ambientSky->InfoBuffer(frameSlot).GetNativeBuffer(), 0,
+			ambientSky->InfoBuffer(frameSlot).GetBufferSize() } });
 	descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SCREEN_SPACE_SHADOW_PARAMS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		{ { materialManager.m_ScreenSpaceShadowParamsCBBuffer.GetNativeBuffer(), 0, materialManager.m_ScreenSpaceShadowParamsCBBuffer.GetBufferSize() } });
+		{runtimeDevice->GetScreenSpaceShadowParamsBinding()});
 	descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_INFO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		{ { materialManager.m_SSGI.params.GetNativeBuffer(), 0, materialManager.m_SSGI.params.GetBufferSize() } });
+		{ { ssgi->params.GetNativeBuffer(), 0, ssgi->params.GetBufferSize() } });
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_VISIBILITY, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		giDescriptors->visibility);
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_IRRADIANCE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		giDescriptors->irradiance);
     descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_RECEIVER_VISIBILITY, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{receiverVisibility.GetNativeBuffer(), 0, receiverVisibility.GetBufferSize()}});
+        {{receiverVisibilityBuffer, 0, receiverVisibility->GetBufferSize()}});
     descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_PROBE_LAYOUT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {giDescriptors->layout});
+        giDescriptors->layout);
     descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex],
         DEFERRED_BINDING_GI_PROBE_STATE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState);
         for (uint32_t channel = 0; channel < 3; ++channel)
@@ -1062,7 +1294,8 @@ void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialMana
         }
     }
 	descMgr->CommitDescriptorUpdates();
-	m_ReceiverVisibilityWriteBuffer[activeSlot] = receiverVisibility.GetNativeBuffer();
+    m_SSGILightingView[activeSlot]=ssgiFilterResult->GetImageView();
+	m_ReceiverVisibilityWriteBuffer[activeSlot] = receiverVisibilityBuffer;
 	m_FrameInputSetDirty[activeSlot] = false;
 	m_DescriptorsetsDirty = std::any_of(m_FrameInputSetDirty.begin(), m_FrameInputSetDirty.end(),
 		[](bool dirty) { return dirty; });
@@ -1253,6 +1486,12 @@ void VansGraphics::VansVegetationRenderNode::Draw(VansVKCommandBuffer& cmd, Glob
 	const uint32_t frameSlot = frameDevice ? frameDevice->GetFrameResourceSlot() : 0u;
     {
     VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "Vegetation Grass GBuffer");
+    {
+    VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "Vegetation Grass Depth");
+    m_VegetationCollection->ForEachViewRelevant([&](VansVegetationSystem& system) {
+		system.DrawGrassDepth(cmd,global_state,m_UsedDescSetLayouts,m_UsedDescSets,m_TransfromIndex);
+    });
+    }
     m_VegetationCollection->ForEachViewRelevant([&](VansVegetationSystem& system) {
 		system.Draw(cmd,global_state,m_UsedDescSetLayouts,m_UsedDescSets,m_TransfromIndex);
     });

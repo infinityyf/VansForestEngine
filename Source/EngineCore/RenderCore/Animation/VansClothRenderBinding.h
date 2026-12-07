@@ -35,7 +35,8 @@ public:
     static void RecordUploads(VansVKCommandBuffer& command,const std::vector<VansClothRenderBinding*>& bindings);
     bool ApplyGeometry(VansDrawPacket& packet) const;
     void ResolveRecordedFrame(bool accepted);
-    void AppendFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages, bool upload) const;
+    void AppendUploadResources(VansFrameSubmitNode& node) const;
+    void AppendDrawResources(VansFrameSubmitNode& node) const;
 
 private:
     void RecordCpuUploads(VansVKCommandBuffer& command);
@@ -57,8 +58,7 @@ private:
     std::vector<glm::vec3> m_WorldSurface;
     struct TriangleUvCoefficients { glm::vec4 coefficients;float inverseDeterminant; };
     std::vector<TriangleUvCoefficients> m_TriangleUv;
-    std::vector<glm::vec3> m_SourceParticles;
-    glm::mat4 m_SourceModel{1};
+    std::vector<glm::vec3> m_CpuSourceParticles;
     float m_SourceThickness=0;
     std::shared_ptr<const VansRenderClothGeometry> m_CachedGeometry;
     std::vector<std::shared_ptr<VansRenderClothGeometry>> m_GeometryPool;

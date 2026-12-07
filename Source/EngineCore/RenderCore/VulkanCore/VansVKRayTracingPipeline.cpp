@@ -16,36 +16,32 @@ namespace VansGraphics
         const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials)
 	{
 		if (!m_Scene) return false;
-        auto* materialManager=m_Scene->GetMaterialManager();
-        VansVKSSGI candidateSSGI;
-        VansRuntimeRenderTextureManager candidateTextures;
-        bool replacingSSGI=false;
-		try
-		{
-            replacingSSGI=materialManager && (!materialManager->m_SSGI.shader ||
-                materialManager->m_SSGI.directional!=(settings.mode==VansGIMode::FixedWorldDDGI) ||
-                materialManager->m_SSGI.partitioned!=(settings.mode==VansGIMode::FixedWorldDDGI&&!settings.fullAngularScreenReference));
-            if(replacingSSGI)candidateSSGI.Initialize(*this,m_MaintenanceGraphicsCommandBuffer,candidateTextures,
-                settings,m_RenderWidth,m_RenderHeight,false);
+        VansVKSSGI candidate;
+        const bool directional = settings.mode == VansGIMode::FixedWorldDDGI;
+        const bool replacingSSGI = !m_SSGI.shader ||
+            m_SSGI.directional != directional ||
+            m_SSGI.partitioned != (directional && !settings.fullAngularScreenReference) ||
+            m_SSGI.irradianceWorldFallback != (directional && !settings.fullAngularWorldFallbackReference);
+        try
+        {
+            if (replacingSSGI)
+                candidate.Initialize(*this, m_MaintenanceGraphicsCommandBuffer, settings, m_RenderWidth, m_RenderHeight, false);
             if (!rayTracingContext.CreateRayTracingResource(this, &m_MaintenanceGraphicsCommandBuffer, m_Scene, geometry, settings, materials))
             {
-                if(replacingSSGI)candidateSSGI.Destroy(m_VansVKLogicDevice,candidateTextures);
-                if(materialManager)materialManager->m_SSGI.RefreshMemory(materialManager->m_RuntimeRenderTextureManager);
+                if (replacingSSGI)
+                    candidate.Destroy(m_VansVKLogicDevice);
                 return false;
             }
-            if(replacingSSGI)
-            {
-                materialManager->m_SSGI.CommitReplacement(m_VansVKLogicDevice,candidateSSGI,candidateTextures,
-                    materialManager->m_RuntimeRenderTextureManager);
-                replacingSSGI=false;
-            }
+            if (replacingSSGI)
+                m_SSGI.CommitReplacement(*this, candidate);
             return true;
         }
-        catch(const std::exception& error)
+        catch (const std::exception& error)
         {
-            if(replacingSSGI)candidateSSGI.Destroy(m_VansVKLogicDevice,candidateTextures);
-            if(materialManager)materialManager->m_SSGI.RefreshMemory(materialManager->m_RuntimeRenderTextureManager);
-            VANS_LOG_ERROR("[GI] Candidate preparation failed: "<<error.what());return false;
+            if (replacingSSGI)
+                candidate.Destroy(m_VansVKLogicDevice);
+            VANS_LOG_ERROR("[GI] Candidate preparation failed: " << error.what());
+            return false;
         }
     }
 
@@ -64,22 +60,29 @@ namespace VansGraphics
 			if (rebuild)
 			{
                 if(!PrepareGIResourceCandidate(settings,m_Scene->GetRayTracingGeometry(),materials))return false;
-				if (auto* materials = m_Scene->GetMaterialManager())
-				{
-					materials->m_AmbientSkyCache.Destroy(m_VansVKLogicDevice, materials->m_RuntimeRenderTextureManager);
-				}
+				m_AmbientSkyCache.Destroy(m_VansVKLogicDevice);
 				PrepareAmbientSkyCacheRenderData();
-				SetupHairLightingDescriptors(VansRenderPassManager::GetInstance());
+				ConfigureHairLightingAtIdle(*VansRenderPassManager::GetInstance());
 				// 新资源发布后才废弃消费者绑定；失败时旧光照和预览仍然有效。
 				m_Scene->GetReflectionProbeSystem()->ReleaseGILightingBindings();
-				if (auto* materials = m_Scene->GetMaterialManager()) materials->m_SSGI.history.Reset();
+				m_SSGI.history.Reset();
 				ResetFeatureDescriptorSets();
 				m_Scene->MarkRenderNodeDescriptorSetsDirty();
 			}
-			else rayTracingContext.UpdateGISettings(this, &m_MaintenanceGraphicsCommandBuffer, settings);
+            else
+            {
+                const bool desiredIrradiance=settings.mode==VansGIMode::FixedWorldDDGI &&
+                    !settings.fullAngularWorldFallbackReference;
+                const bool changePrograms=m_SSGI.irradianceWorldFallback!=desiredIrradiance;
+                VansVKSSGI::ProgramSelection selection;
+                if(changePrograms)selection=m_SSGI.PrepareProgramSelection(settings);
+                // 已有安全点保证 idle；先完成可失败的解析和 GI 设置，再发布同 ABI 的程序引用。
+                rayTracingContext.UpdateGISettings(this, &m_MaintenanceGraphicsCommandBuffer, settings);
+                if(changePrograms)m_SSGI.CommitProgramSelection(selection);
+            }
 			UploadSSGIParams(settings);
             if (screenHistoryChanged && !rebuild)
-                m_Scene->GetMaterialManager()->m_SSGI.history.Invalidate();
+                m_SSGI.history.Invalidate();
 			return true;
 		}
 		catch (const std::exception& error)
@@ -119,9 +122,8 @@ namespace VansGraphics
         const glm::vec2 temporalJitterNdc=m_CameraTemporalJitter.ndcOffset;
         rayTracingContext.SetProbeViewPrediction(m_CurrentRenderView.projection*m_CurrentRenderView.view,
             m_CurrentRenderView.position,temporalJitterNdc);
-		VansMaterialManager* materialManager = m_Scene->GetMaterialManager();
 		rayTracingContext.PrepareGIProbeUpdate(
-			m_CurrentRenderSceneSnapshot.light, materialManager->m_SSGI.history,
+			m_CurrentRenderSceneSnapshot.light, m_SSGI.history,
             m_AsyncComputeEnabled ? CurrentFrameContext().giProbeUpdateFence : CurrentFrameContext().graphicsFence,
             m_GILightingContentChanges, GetFrameRecordingSerial());
         m_GILightingContentChanges = {};

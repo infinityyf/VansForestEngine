@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <functional>
 
 namespace Vans { enum class VansCookedTextureFormat : std::uint32_t; }
 
@@ -46,6 +47,16 @@ namespace VansGraphics
 
 
 	class VansTexture;
+    struct VansTextureContentPublication;
+    class VansTextureContentSubscription final
+    {
+        friend class VansTexture;
+        std::shared_ptr<VansTextureContentPublication> m_Publication;
+        std::uint64_t m_Token;
+        VansTextureContentSubscription(std::shared_ptr<VansTextureContentPublication> publication,std::uint64_t token);
+    public:
+        ~VansTextureContentSubscription();
+    };
 
 	// Keeps logical identity across sampled-image replacements without owning an image.
 	// Resolve on the resource owner thread or within its maintenance barrier.
@@ -81,6 +92,9 @@ namespace VansGraphics
 			Vans::VansReadFileLease cookedFile;
 		};
 
+        VansTexture();
+        std::unique_ptr<VansTextureContentSubscription> ObserveSampledContent(std::function<void()> observer);
+        void NotifySampledContentChanged();
 		~VansTexture();
 
 		static std::uint64_t GetUploadFailureCount();
@@ -182,6 +196,7 @@ namespace VansGraphics
 
 	private:
 		VansVKImage m_Image{};
+        std::shared_ptr<VansTextureContentPublication> m_ContentPublication;
 		std::shared_ptr<VansTextureReference> m_SampledReference;
 		std::uint64_t m_StreamingHandle = 0;
 		VkSamplerAddressMode m_StreamingAddressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT;

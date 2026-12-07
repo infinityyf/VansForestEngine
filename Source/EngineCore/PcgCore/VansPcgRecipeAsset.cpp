@@ -7,6 +7,32 @@
 
 namespace Vans
 {
+bool BindPcgRecipeTiles(VansPcgRecipeAsset& recipe,const VansPcgRecipeAsset& published,std::string& error)
+{
+    for(auto& region:recipe.regions)for(auto& layer:region.layers)
+    {
+        if(std::all_of(layer.instanceTiles.begin(),layer.instanceTiles.end(),[](const auto& item){return bool(item.second.payload);}))continue;
+        const auto r=std::find_if(published.regions.begin(),published.regions.end(),[&](const auto& v){return v.id==region.id;});
+        if(r!=published.regions.end())
+        {
+            const auto l=std::find_if(r->layers.begin(),r->layers.end(),[&](const auto& v){return v.id==layer.id;});
+            if(l!=r->layers.end())
+            {if(!BindPcgInstanceTiles(layer.instanceTiles,l->instanceTiles,error))return false;continue;}
+        }
+        // 复制层可共享同一数据集已发布的不可变块，不复制第二份实例权威。
+        for(auto& item:layer.instanceTiles)if(!item.second.payload)
+        {
+            for(const auto& oldRegion:published.regions)for(const auto& oldLayer:oldRegion.layers)
+            {
+                const auto found=oldLayer.instanceTiles.find(item.first);
+                if(found!=oldLayer.instanceTiles.end() && found->second.content==item.second.content)
+                {VansPcgInstanceTiles one{{item.first,item.second}};if(!BindPcgInstanceTiles(one,oldLayer.instanceTiles,error))return false;item.second=one.begin()->second;}
+            }
+            if(!item.second.payload){error="PCG tile changes require the instance authoring transaction";return false;}
+        }
+    }
+    return true;
+}
 std::vector<VansAssetGuid> VansPcgRecipeAsset::Dependencies() const
 {
 	std::vector<VansAssetGuid> result;
@@ -22,26 +48,6 @@ std::vector<VansAssetGuid> VansPcgRecipeAsset::Dependencies() const
 	return result;
 }
 
-
-namespace
-{
-bool ValidTransform(const std::array<float, 3>& position, const std::array<float, 4>& rotation, const std::array<float, 3>& scale)
-{
-	double length = 0;
-	for (float value : rotation) length += static_cast<double>(value) * value;
-	if (!std::isfinite(length) || std::abs(length - 1.0) > 0.001) return false;
-	for (std::size_t axis = 0; axis < 3; ++axis)
-		if (!std::isfinite(position[axis]) || !std::isfinite(scale[axis]) || scale[axis] <= 0) return false;
-	return true;
-}
-
-bool StablePointId(const std::string& text)
-{
-	return text.size() == 16 && std::all_of(text.begin(), text.end(), [](char ch) {
-		return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
-	}) && text != "0000000000000000";
-}
-}
 
 std::vector<std::string> ValidatePcgRecipe(const VansPcgRecipeAsset& recipe, bool requireReady)
 {
@@ -88,22 +94,15 @@ std::vector<std::string> ValidatePcgRecipe(const VansPcgRecipeAsset& recipe, boo
 					(region.surface.kind == VansPcgSurfaceKind::Terrain && !region.surface.terrain.IsValid())))
 					fail(label + "a generation surface must be explicitly bound");
 			}
-			std::unordered_set<std::string> instanceIds;
-			for (const auto* instances : { &layer.fixedInstances, &layer.addedInstances })
-				for (const auto& instance : *instances)
-				{
-					if (instance.id.empty() || !instanceIds.insert(instance.id).second) fail(label + "authored instance IDs must be nonempty and unique");
-					if (instance.variant.empty() || !ValidTransform(instance.position, instance.rotation, instance.scale))
-						fail(label + "authored instances require an explicit variant and a valid transform");
-				}
-			std::unordered_set<std::string> overrideIds;
-			for (const auto& edit : layer.overrides)
-			{
-				if (!StablePointId(edit.target) || !overrideIds.insert(edit.target).second) fail(label + "override targets must be unique stable point IDs");
-				if (edit.kind != VansPcgOverrideKind::Remove && edit.kind != VansPcgOverrideKind::Transform && edit.kind != VansPcgOverrideKind::Lock) fail(label + "unknown override kind");
-				if ((edit.kind==VansPcgOverrideKind::Lock)!=!edit.variant.empty()) fail(label + "only locked instances require an explicit variant");
-				if (!ValidTransform(edit.position, edit.rotation, edit.scale)) fail(label + "override transform is invalid");
-			}
+            for(const auto& [key,tile]:layer.instanceTiles)
+            {
+                std::uint64_t digest=0;
+                if(!VansPcgPointGenerator::ReadPointIdText(tile.content,digest) || VansPcgPointGenerator::PointIdText(digest)!=tile.content || !tile.influence.IsValid() ||
+                    std::uint64_t(tile.fixedCount)+tile.addedCount+tile.editCount==0)
+                    fail(label+"invalid instance tile directory");
+                if(active && !tile.payload)fail(label+"instance tile payload is not published");
+            }
+
 		}
 	}
 	return errors;

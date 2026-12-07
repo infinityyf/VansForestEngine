@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansGILightingChangeTracker.h"
+#include "../../../../EngineAssets/Shaders/SSGI/SSGIClipmapLayout.h"
 #include <cstdint>
 #include <stdexcept>
 
@@ -13,17 +14,20 @@ namespace VansGraphics
         glm::vec4 frameParams{0.0f};
         // xyz 为局部范围；w 为本次光源变化的时域响应权重。
         glm::vec4 lightingMinimum{0.0f};
-        // w 为 4+采样相位（0..3）；低位同时调度缓存交替更新，历史有效性只由 frameParams.x 表示。
+        // w 为4+接受帧采样相位；低两位仍供Raw四相位覆盖，完整周期供方向补测。
+        // 历史有效性只由frameParams.x表示。
         glm::vec4 lightingMaximum{0.0f};
+        // x 为最终像素历史的最小更新权重；方向历史存在时避免叠加长时域。
+        glm::vec4 temporalPolicy{0.0f};
     };
-    static_assert(sizeof(VansSSGIHistoryParameters) == 64);
+    static_assert(sizeof(VansSSGIHistoryParameters) == 80);
 
     struct alignas(16) VansSSGIHistoryFrameInput
     {
         VansSSGIHistoryParameters frame;
         glm::uvec4 control{0u};
     };
-    static_assert(sizeof(VansSSGIHistoryFrameInput) == 80);
+    static_assert(sizeof(VansSSGIHistoryFrameInput) == 96);
 
     // CPU 持有接受槽和新照明事件；持续时间、作用域和历史权重在 GPU 推进。
     class VansSSGIHistory
@@ -97,7 +101,7 @@ namespace VansGraphics
             }
             m_Recorded = false;
             m_WriteIndex ^= 1u;
-            m_SamplingPhase = (m_SamplingPhase + 1u) & 3u;
+            m_SamplingPhase = (m_SamplingPhase + 1u) % SSGI_CLIPMAP_SAMPLING_PERIOD;
             m_Pending = {};
             m_Weight = 0.0f;
             m_ResponseReady = true;

@@ -9,6 +9,10 @@ vec4 GI_SampleFiniteMissCandidates(uint selected,GIProbeCandidates candidates,ve
     ivec3 size=textureSize(giRadianceAtlas[nonuniformEXT(selected)],0);
     ivec2 grid=size.xy/GI_RADIANCE_OCTA_RES;uint capacity=uint(grid.x*grid.y);
     float total=0;
+    ivec3 candidateCounts=ivec3(GI_LayoutRegionWord(selected,2u).xyz);
+    vec3 candidateMinimum=GI_LayoutRegionMin(selected).xyz,candidateSize=GI_LayoutRegionSize(selected).xyz;
+    if(candidates.sourceCell==GI_INVALID_ADDRESS)
+        GI_LayoutQueryBounds(selected,candidateCounts,candidateMinimum,candidateSize);
     for(uint i=0u;i<8u;++i)
     {
         uint probe=candidates.probes[i];float weight=candidates.weights[i];
@@ -26,11 +30,13 @@ vec4 GI_SampleFiniteMissCandidates(uint selected,GIProbeCandidates candidates,ve
         {total+=weight;continue;}
         if(!GI_ProbeContributes(state))continue;
         ivec2 tile=GI_AtlasTileIndex(physical%capacity,grid.x);int layer=int(physical/capacity);
-        vec3 delta=endpoint-(candidates.positions[i]+state.traceOffsetAndBackface.xyz);
+        vec4 geometry=GI_CandidatePositionAndRange(selected,probe,candidates.sourceCell,
+            candidateCounts,candidateMinimum,candidateSize);
+        vec3 delta=endpoint-(geometry.xyz+state.traceOffsetAndBackface.xyz);
         float distance=length(delta);
         vec3 direction=distance>1e-6?delta/distance:incomingDirection;
         float visibility=GI_EvaluateProbeVisibilityTile(giVisibilityAtlas[nonuniformEXT(selected)],tile,layer,
-            direction,distance/max(length(vec3(GI_LayoutPosition(selected,probe).w)),1e-6),1.0/vec2(grid*GI_VISIBILITY_OCTA_RES));
+            direction,distance/max(geometry.w,1e-6),1.0/vec2(grid*GI_VISIBILITY_OCTA_RES));
         weight*=visibility;total+=weight;
         vec2 texel=GI_OctahedralEncode(incomingDirection)*float(GI_RADIANCE_INTERIOR_RES)+1.0;
         value+=textureLod(giRadianceAtlas[nonuniformEXT(selected)],

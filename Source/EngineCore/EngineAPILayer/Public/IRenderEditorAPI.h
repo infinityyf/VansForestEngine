@@ -49,6 +49,7 @@ namespace Vans::EditorAPI
 		virtual std::uint32_t GetAmbientSkyCacheDebugMode() const = 0;
 		virtual void SetAmbientSkyCacheDebugMode(std::uint32_t mode) = 0;
 		virtual void RequestPunctualShadowDebugPreview() = 0;
+        // 请求下一份诊断并读取最近的不可变发布；首次准备前 available 为 false。
 		virtual PunctualShadowDebugSnapshot GetPunctualShadowDebugSnapshot() const = 0;
 		virtual void ApplyPunctualScreenSpaceShadowSettings(
 			const PunctualScreenSpaceShadowSettingsSnapshot& settings) = 0;

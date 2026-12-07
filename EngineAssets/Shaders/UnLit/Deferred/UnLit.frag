@@ -46,7 +46,9 @@ void main()
     //采样其他 PBR 纹理 (通过 Bindless 索引)
     vec3 albedo = albedoParam * texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 0)], frag_uv, MaterialMipBias).rgb;
     vec3 normal_sample = texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 1)], frag_uv, MaterialMipBias).rgb;
-    float metallic = metallicParam * texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 2)], frag_uv, MaterialMipBias).r;
+    vec4 metallicTexel = texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 2)], frag_uv, MaterialMipBias);
+    float metallic = metallicParam * metallicTexel.r;
+    float specular = VansResolvePbrSpecular(materialData.albedo.w, metallicTexel.g);
     float roughness = roughnessParam * texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 3)], frag_uv, MaterialMipBias).r;
     float ao = aoParam * texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 4)], frag_uv, MaterialMipBias).r;
 
@@ -72,7 +74,7 @@ void main()
     outNormal = vec4(normal, puddleAmount);
     outGBuffer0 = vec4(albedo, roughness);
     // PBR 的 w 未参与材质计算；负整数携带弹坑接收组，0 表示未绑定。
-    outGBuffer1 = vec4(metallic, ao, float(MATERIAL_ID_PBR),
+    outGBuffer1 = vec4(metallic, ao, VansEncodePbrSpecularId(specular),
         -decalReceiverGroup);
 
     float linearDepth = (ViewMatrix * vec4(position_world, 1.0)).z;

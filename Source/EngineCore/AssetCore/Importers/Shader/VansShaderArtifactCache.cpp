@@ -421,9 +421,10 @@ namespace Vans
 	}
 
 	bool VansShaderArtifactCache::PrepareForCook(const VansShaderCompileRequest& request,
-		VansShaderArtifactSelection& selection, std::string& error)
+		VansShaderArtifactSelection& selection, std::string& error,
+		std::vector<std::filesystem::path>* sourceInputs)
 	{
-		const auto prepared = Prepare(request, false);
+		auto prepared = Prepare(request, false);
 		if (!prepared.success)
 		{
 			error = "Failed to cook shader program '" + request.programId + "'";
@@ -432,6 +433,13 @@ namespace Vans
 			return false;
 		}
 		selection = prepared.Selection();
+		if (sourceInputs)
+		{
+			*sourceInputs = std::move(prepared.compileResult.dependencies.resolvedDependencies);
+			sourceInputs->reserve(sourceInputs->size() + request.stages.size());
+			for (const auto& stage : request.stages)
+				sourceInputs->push_back(stage.sourcePath);
+		}
 		return true;
 	}
 

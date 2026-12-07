@@ -12,6 +12,7 @@
 #include "../VulkanCore/VansVKDevice.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../Util/VansLog.h"
+#include "../../Util/VansProfiler.h"
 
 #include <vector>
 
@@ -88,11 +89,16 @@ bool VansVolumetricCloudSystem::CreateViewResources()
 		CloudImageUsage, VK_SAMPLE_COUNT_1_BIT, false, false, true,
 		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
 		return false;
-	return m_Shadow.CreateVulkanImage(device,
+	const bool created = m_Shadow.CreateVulkanImage(device,
 		{ m_Quality.resolution, m_Quality.resolution, 1 },
 		VK_FORMAT_R16G16B16A16_SFLOAT, 1, m_Quality.clipmapCount,
 		VK_IMAGE_TYPE_2D, CloudImageUsage, VK_SAMPLE_COUNT_1_BIT,
 		false, true, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    m_Result.SetAllocationDiagnosticName("Atmosphere/Cloud/Result");
+    m_Depth.SetAllocationDiagnosticName("Atmosphere/Cloud/Depth");
+    m_OpticalDepth.SetAllocationDiagnosticName("Atmosphere/Cloud/OpticalDepth");
+    m_Shadow.SetAllocationDiagnosticName("Atmosphere/Cloud/Shadow");
+    return created;
 }
 
 bool VansVolumetricCloudSystem::LoadNoiseResources()
@@ -312,6 +318,8 @@ void VansVolumetricCloudSystem::RecordShadow(VansVKCommandBuffer& commandBuffer)
 {
 	if (!m_Initialized)
 		return;
+	VANS_GPU_SCOPE_LANE(commandBuffer.GetVKCommandBuffer(), "Cloud.Shadow",
+		m_Device->IsAsyncComputeEnabled() ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics);
 	const std::uint32_t slot = m_Device->GetFrameResourceSlot();
 	UploadParameters(slot);
 	const std::vector<VkDescriptorSetLayout> layouts = {

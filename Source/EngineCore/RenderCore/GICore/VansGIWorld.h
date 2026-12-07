@@ -233,8 +233,6 @@ namespace VansGraphics
         std::array<VansVKBuffer,8> m_Buffers;
         VkDescriptorSetLayout m_Layout=VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> m_Sets;
-        std::string m_ShaderFolder;
-        std::filesystem::path m_ShaderArtifactRoot;
         std::unique_ptr<VansComputeShader> m_Trace,m_Lighting,m_Visibility,m_Bias,m_Atlas,m_State,m_Geometry;
         VansGIWorldQueryPublication m_QueryPublication;
         void PublishQueryChanges(VansGIWorldQueryChanges changes);

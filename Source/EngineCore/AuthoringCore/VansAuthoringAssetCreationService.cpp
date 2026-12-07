@@ -160,6 +160,13 @@ VansAuthoringAssetCreationResult PublishBundle(
 				!uniquePaths.insert(BundlePathKey(metaPath)).second ||
 				!uniqueGuids.insert(item.guid).second || database.Find(item.guid))
 				return fail("Asset bundle contains an invalid or occupied path or GUID: " + item.sourcePath.u8string());
+            for(auto& sidecar:item.sidecars)
+            {
+                sidecar.first=std::filesystem::weakly_canonical(sidecar.first);
+                if(!IsInside(sidecar.first,bundleDirectory) || SourcePathOccupied(sidecar.first,database) ||
+                    !uniquePaths.insert(BundlePathKey(sidecar.first)).second)
+                    return fail("Asset sidecar has an invalid or occupied path: "+sidecar.first.u8string());
+            }
 		}
 
 		VansScopedIOContext io(VansIODomain::Authoring, std::move(ioOperation), true);
@@ -168,6 +175,13 @@ VansAuthoringAssetCreationResult PublishBundle(
 			return fail(error);
 		for (auto& item : items)
 		{
+            for(const auto& sidecar:item.sidecars)
+            {
+                if(!PrepareDirectory(sidecar.first.parent_path(),false,directories,error))return fail(error);
+                VansStagedFile file;
+                if(!VansFileStorage::StageWriteBytes(sidecar.first,sidecar.second,file,error))return fail(error);
+                file.requireAbsent=true;transaction.Add(std::move(file));
+            }
 			if (!PrepareDirectory(item.sourcePath.parent_path(), false, directories, error))
 				return fail(error);
 

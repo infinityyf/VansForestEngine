@@ -72,6 +72,7 @@ namespace VansGraphics
 			HashValue(hash, state.alphaToCoverage);
 			HashValue(hash, state.alphaToOne);
 			HashValue(hash, state.colorAttachmentCount);
+			HashValue(hash, state.colorWriteMask);
 			HashValue(hash, state.colorAttachmentBlends.size());
 			for (const auto& blend : state.colorAttachmentBlends) HashValue(hash, HashFNV1a64(blend));
 			HashValue(hash, state.enableAlphaBlend);
@@ -106,6 +107,7 @@ namespace VansGraphics
 				lhs.lineWidth == rhs.lineWidth && lhs.alphaToCoverage == rhs.alphaToCoverage &&
 				lhs.alphaToOne == rhs.alphaToOne && lhs.colorAttachmentCount == rhs.colorAttachmentCount &&
 				lhs.colorAttachmentBlends == rhs.colorAttachmentBlends &&
+				lhs.colorWriteMask == rhs.colorWriteMask &&
 				lhs.enableAlphaBlend == rhs.enableAlphaBlend && lhs.enableDecalBlend == rhs.enableDecalBlend &&
 				lhs.enableAdditiveBlend == rhs.enableAdditiveBlend &&
 				lhs.additiveBlendAttachmentMask == rhs.additiveBlendAttachmentMask &&
@@ -259,6 +261,7 @@ namespace VansGraphics
 			<< "|alphaToCoverage=" << programDesc.graphicsState.alphaToCoverage
 			<< "|alphaToOne=" << programDesc.graphicsState.alphaToOne
 			<< "|colorAttachments=" << programDesc.graphicsState.colorAttachmentCount
+			<< "|colorWriteMask=" << programDesc.graphicsState.colorWriteMask
 			<< "|alphaBlend=" << programDesc.graphicsState.enableAlphaBlend
 			<< "|decalBlend=" << programDesc.graphicsState.enableDecalBlend
 			<< "|additiveBlend=" << programDesc.graphicsState.enableAdditiveBlend

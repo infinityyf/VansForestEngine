@@ -56,10 +56,14 @@ struct CookSettings
     std::string mipFilter;
     int atlasColumns;
     int atlasRows;
+    bool srgbColor;
 
     std::uint64_t InputKey(std::uint64_t sourceHash) const
     {
         auto hash = ContinueUint64LittleEndianFnv1a64(sourceHash, static_cast<std::uint64_t>(format));
+        // 通道选择参与失效键，同时使旧固定 BC3 策略产物按当前数据驱动策略重建。
+        hash = ContinueUint64LittleEndianFnv1a64(hash, static_cast<std::uint64_t>(channels));
+        hash = ContinueUint64LittleEndianFnv1a64(hash, srgbColor?1u:0u);
         hash = ContinueMemoryFnv1a64(hash, mipFilter.data(), mipFilter.size());
         hash = ContinueUint64LittleEndianFnv1a64(hash, static_cast<std::uint64_t>(atlasColumns));
         hash = ContinueUint64LittleEndianFnv1a64(hash, static_cast<std::uint64_t>(atlasRows));
@@ -78,13 +82,17 @@ std::optional<CookSettings> ReadCookSettings(const std::filesystem::path& source
 
     const int channels = meta.ReadIntSetting("importChannel", 4);
     const bool compress = meta.ReadBoolSetting("useCompress", true);
-    if (channels != 4 && (compress || (channels != 1 && channels != 2)))
+    if (channels < 1 || channels > 4 || (!compress && channels == 3))
         return std::nullopt;
-    const auto format = compress ? VansCookedTextureFormat::BC3 :
+    if (compress && channels <= 2 && meta.ReadStringSetting("colorSpace", "sRGB") != "linear")
+        return std::nullopt;
+    const auto format = compress ? (channels == 1 ? VansCookedTextureFormat::BC4 :
+        channels == 2 ? VansCookedTextureFormat::BC5 : channels == 3 ? VansCookedTextureFormat::BC1 : VansCookedTextureFormat::BC3) :
         channels == 1 ? VansCookedTextureFormat::R8 :
         channels == 2 ? VansCookedTextureFormat::RG8 : VansCookedTextureFormat::RGBA8;
     return CookSettings{format, channels, meta.ReadStringSetting("mipFilter", "box"),
-        meta.ReadIntSetting("mipAtlasColumns", 1), meta.ReadIntSetting("mipAtlasRows", 1)};
+        meta.ReadIntSetting("mipAtlasColumns", 1), meta.ReadIntSetting("mipAtlasRows", 1),
+        meta.ReadStringSetting("colorSpace", "sRGB")=="sRGB"};
 }
 
 // 原始覆盖率保持不变；每级 mip 的双线性 footprint 都有相邻表面属性，且不越过图集 tile。
@@ -199,12 +207,14 @@ void PreserveAlphaCoverage(std::vector<uint8_t>& pixels,int width,int height,int
     }
 }
 
-std::vector<std::uint8_t> CompressBC3(const std::uint8_t* source, int width, int height)
+std::vector<std::uint8_t> CompressBlocks(const std::uint8_t* source, int width, int height, VansCookedTextureFormat format)
 {
+    const bool shortBlock=format==VansCookedTextureFormat::BC1||format==VansCookedTextureFormat::BC4;
+    const std::size_t blockBytes=shortBlock?8u:16u;
     const int blocksX = (width + 3) / 4;
     const int blocksY = (height + 3) / 4;
     std::vector<std::uint8_t> result(
-        static_cast<std::size_t>(blocksX) * static_cast<std::size_t>(blocksY) * 16u);
+        static_cast<std::size_t>(blocksX) * static_cast<std::size_t>(blocksY) * blockBytes);
 
     auto sample = [&](int x, int y) -> const std::uint8_t* {
         x = std::clamp(x, 0, width - 1);
@@ -226,8 +236,18 @@ std::vector<std::uint8_t> CompressBC3(const std::uint8_t* source, int width, int
                     std::memcpy(block + (y * 4 + x) * 4, pixel, 4);
                 }
             }
-            stb_compress_dxt_block(output, block, 1, 0);
-            output += 16;
+            if(format==VansCookedTextureFormat::BC4)
+            {
+                std::uint8_t red[16];for(int i=0;i<16;++i)red[i]=block[i*4];
+                stb_compress_bc4_block(output,red);
+            }
+            else if(format==VansCookedTextureFormat::BC5)
+            {
+                std::uint8_t rg[32];for(int i=0;i<16;++i){rg[i*2]=block[i*4];rg[i*2+1]=block[i*4+1];}
+                stb_compress_bc5_block(output,rg);
+            }
+            else stb_compress_dxt_block(output,block,format==VansCookedTextureFormat::BC3?1:0,0);
+            output += blockBytes;
         }
     }
     return result;
@@ -458,13 +478,21 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     const bool colorCoverage=mipFilter=="colorCoverage",objectNormal=mipFilter=="normalCoverage",linearCoverage=mipFilter=="attributeCoverage";
     const int atlasColumns = settings->atlasColumns;
     const int atlasRows = settings->atlasRows;
-    const bool useCompress = settings->format == VansCookedTextureFormat::BC3;
+    auto outputFormat=settings->format;
+    const bool useCompress=outputFormat==VansCookedTextureFormat::BC1||outputFormat==VansCookedTextureFormat::BC3||
+        outputFormat==VansCookedTextureFormat::BC4||outputFormat==VansCookedTextureFormat::BC5;
     if((mipFilter!="box"&&!colorCoverage&&!objectNormal&&!linearCoverage)||atlasColumns<1||atlasRows<1||
         width%atlasColumns||height%atlasRows) {
         result.status=VansTextureCookStatus::Failed;result.error="Invalid texture mip filter or atlas layout: "+sourcePath.string();return result;
     }
     const auto coverage=colorCoverage?AlphaCoverage(rgba,width,height,atlasColumns,atlasRows,.5f):std::vector<float>{};
     if(objectNormal||linearCoverage)DilateCoveredAttributes(rgba,width,height,atlasColumns,atlasRows);
+    // 没有覆盖率语义且整张 A=1 时，BC1 的 RGB 与 BC3 使用同一个颜色编码器；不丢失有效 alpha。
+    if(outputFormat==VansCookedTextureFormat::BC3&&!colorCoverage&&!linearCoverage)
+    {
+        bool opaque=true;for(std::size_t i=3;i<rgba.size();i+=4)if(rgba[i]!=255){opaque=false;break;}
+        if(opaque)outputFormat=VansCookedTextureFormat::BC1;
+    }
 
     const auto mipCount = VansTextureArtifact::CountMips(width, height);
     std::vector<VansCookedTextureMip> artifactMips;
@@ -477,7 +505,7 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     for (std::uint32_t mipIndex = 0; mipIndex < mipCount; ++mipIndex)
     {
         std::vector<std::uint8_t> mipPayload = useCompress
-            ? CompressBC3(rgba.data(), mipWidth, mipHeight)
+            ? CompressBlocks(rgba.data(), mipWidth, mipHeight, outputFormat)
             : PackUncompressed(rgba.data(), mipWidth, mipHeight, settings->channels);
         const std::size_t alignedOffset = static_cast<std::size_t>(
             VansTextureArtifact::AlignMipOffset(artifactData.size()));
@@ -499,7 +527,7 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
 
         if (mipIndex + 1 < mipCount)
         {
-            rgba = DownsampleRGBA8(rgba.data(), mipWidth, mipHeight,colorCoverage,objectNormal,linearCoverage);
+            rgba = DownsampleRGBA8(rgba.data(), mipWidth, mipHeight,settings->srgbColor,objectNormal,linearCoverage);
             mipWidth = std::max(1, mipWidth / 2);
             mipHeight = std::max(1, mipHeight / 2);
             if(colorCoverage && mipWidth>=atlasColumns && mipHeight>=atlasRows)
@@ -509,7 +537,7 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     }
 
     VansTextureArtifact::Header header;
-    header.format = settings->format;
+    header.format = outputFormat;
     header.width = static_cast<std::uint32_t>(width);
     header.height = static_cast<std::uint32_t>(height);
     header.mipCount = static_cast<std::uint32_t>(artifactMips.size());

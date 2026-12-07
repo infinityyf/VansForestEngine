@@ -15,19 +15,24 @@
 
 namespace VansGraphics
 {
-    std::vector<glm::uvec4> BuildGIProbeLayoutGPUData(
+    VansGIProbeLayoutGPUData BuildGIProbeLayoutGPUData(
         const std::vector<GIResolvedRegion>& regions, const VansGIProbeLayout* layout)
     {
         if (layout && layout->Regions().size() != regions.size())
             throw std::invalid_argument("GI layout region order does not match runtime regions");
-        std::vector<glm::uvec4> data(VansGIProbeAtlasResidency::HeaderWords, glm::uvec4(0));
-        auto append = [&](const void* source, size_t bytes)
+        VansGIProbeLayoutGPUData result;
+        auto& data=result.state;
+        auto& topology=result.topology;
+        data.resize(VansGIProbeAtlasResidency::HeaderWords, glm::uvec4(0));
+        const auto appendWords = [](std::vector<glm::uvec4>& target,const void* source,size_t bytes)
         {
-            const uint32_t offset = uint32_t(data.size());
-            data.resize(data.size() + (bytes + 15u) / 16u, glm::uvec4(0));
-            if (bytes) std::memcpy(data.data() + offset, source, bytes);
+            const uint32_t offset = uint32_t(target.size());
+            target.resize(target.size() + (bytes + 15u) / 16u, glm::uvec4(0));
+            if (bytes) std::memcpy(target.data() + offset, source, bytes);
             return offset;
         };
+        const auto append=[&](const void* source,size_t bytes){return appendWords(data,source,bytes);};
+        const auto appendTopology=[&](const void* source,size_t bytes){return appendWords(topology,source,bytes);};
         uint32_t adaptiveMask = 0u;
         if (layout) for (uint32_t i = 0; i < regions.size(); ++i)
             if (IsAdaptiveGIRegion(regions[i])) adaptiveMask |= 1u << i;
@@ -52,31 +57,31 @@ namespace VansGraphics
         }
         if (layout)
         {
-            const auto roots = append(layout->Roots().data(), layout->Roots().size() * sizeof(uint32_t));
-            const auto nodes = append(layout->Nodes().data(), layout->Nodes().size() * sizeof(GIProbeLayoutNode));
-            const auto leaves = append(layout->Leaves().data(), layout->Leaves().size() * sizeof(GIProbeLayoutCell));
-            const auto positions = append(layout->Positions().data(), layout->Positions().size() * sizeof(GIProbeLayoutPosition));
-            const auto stencils = append(layout->Stencils().data(), layout->Stencils().size() * sizeof(GIProbeLayoutStencil));
+            const auto roots = appendTopology(layout->Roots().data(), layout->Roots().size() * sizeof(uint32_t));
+            const auto nodes = appendTopology(layout->Nodes().data(), layout->Nodes().size() * sizeof(GIProbeLayoutNode));
+            const auto leaves = appendTopology(layout->Leaves().data(), layout->Leaves().size() * sizeof(GIProbeLayoutCell));
+            const auto positions = appendTopology(layout->Positions().data(), layout->Positions().size() * sizeof(GIProbeLayoutPosition));
+            const auto stencils = appendTopology(layout->Stencils().data(), layout->Stencils().size() * sizeof(GIProbeLayoutStencil));
             data[0].w = roots;
             data[1] = {nodes, leaves, positions, stencils};
             data[2] = {uint32_t(layout->Roots().size()), uint32_t(layout->Nodes().size()),
                 uint32_t(layout->Leaves().size()), uint32_t(layout->Positions().size())};
             data[3].x = uint32_t(layout->Stencils().size());
-            data[3].y = append(layout->ParentCells().data(), layout->ParentCells().size() * sizeof(GIProbeLayoutCell));
+            data[3].y = appendTopology(layout->ParentCells().data(), layout->ParentCells().size() * sizeof(GIProbeLayoutCell));
             data[3].z = uint32_t(layout->ParentCells().size());
             if(layout->IsFixedWorld())
             {
                 uint32_t capacity=16;
                 while(capacity<layout->FixedRoots().size()*2u)capacity*=2u;
-                const uint32_t first=uint32_t(data.size()),mask=capacity-1;
-                data.resize(data.size()+capacity,glm::uvec4(GIInvalidAddress));
+                const uint32_t first=uint32_t(topology.size()),mask=capacity-1;
+                topology.resize(topology.size()+capacity,glm::uvec4(GIInvalidAddress));
                 for(const auto& [coordinate,node]:layout->FixedRoots())
                 {
                     uint32_t hash=coordinate[0]*73856093u^coordinate[1]*19349663u^coordinate[2]*83492791u;
                     hash^=hash>>16u;hash*=0x7feb352du;hash^=hash>>15u;hash*=0x846ca68bu;hash^=hash>>16u;
                     uint32_t slot=hash&mask;
-                    while(data[first+slot].w!=GIInvalidAddress)slot=(slot+1u)&mask;
-                    data[first+slot]={coordinate[0],coordinate[1],coordinate[2],node};
+                    while(topology[first+slot].w!=GIInvalidAddress)slot=(slot+1u)&mask;
+                    topology[first+slot]={coordinate[0],coordinate[1],coordinate[2],node};
                 }
                 data[4].z=first;data[4].w=mask;
             }
@@ -91,7 +96,7 @@ namespace VansGraphics
                 append(&address, sizeof(address)); append(&center, sizeof(center));
             }
         }
-        return data;
+        return result;
     }
 
     namespace

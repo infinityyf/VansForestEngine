@@ -19,6 +19,7 @@
 #include "Procedural/Grounding/VansGroundingTypes.h"
 #include "Procedural/Solvers/VansAimConstraintSolver.h"
 #include "Procedural/Solvers/VansChainIKSolver.h"
+#include "Procedural/Solvers/VansSplineIKSolver.h"
 #include "Procedural/Solvers/VansLimbIKSolver.h"
 #include "../RuntimeCore/VansCharacterMotion.h"
 #include <string>
@@ -756,6 +757,18 @@ namespace VansGraphics
 		std::vector<AnimGraphPin> GetPins() const override;
 		AnimGraphPose Evaluate(const AnimGraphContext& ctx, VansAnimGraphInstance& instance) const override;
 		std::string m_RotationProfileId;
+	};
+
+	class AnimGraphSplineIKNode : public VansAnimGraphNode
+	{
+	public:
+		AnimGraphSplineIKNode();
+		std::vector<AnimGraphPin> GetPins() const override;
+		AnimGraphPose Evaluate(const AnimGraphContext& ctx, VansAnimGraphInstance& instance) const override;
+		std::string m_SplineChainId;
+		std::vector<VansGraphGoalDefinition> m_ControlPoints;
+		VansSplineIKSettings m_Settings;
+		std::string m_WeightParameter, m_RollParameter, m_StartTwistParameter, m_EndTwistParameter;
 	};
 
 	class AnimGraphChainIKNode : public VansAnimGraphNode

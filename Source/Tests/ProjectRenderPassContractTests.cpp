@@ -305,6 +305,10 @@ bool RunProjectRenderPassAssetContractTests()
     std::string blendError;
     if (!Check(ValidateGraphicsAttachmentBlends(blendProgram.graphicsState,blendError),"valid MRT blend state")) return false;
     const auto maxKey=VansPipelineDescriptorBuilder::BuildPipelineKey(blendProgram,{});
+    blendProgram.graphicsState.colorWriteMask=0;
+    const auto depthOnlyKey=VansPipelineDescriptorBuilder::BuildPipelineKey(blendProgram,{});
+    if (!Check(maxKey.hash!=depthOnlyKey.hash && maxKey.text!=depthOnlyKey.text,"color write mask must identify a separate Pipeline variant")) return false;
+    blendProgram.graphicsState.colorWriteMask=0xf;
     blendProgram.graphicsState.colorAttachmentBlends.back()="min";
     if (!Check(maxKey.hash!=VansPipelineDescriptorBuilder::BuildPipelineKey(blendProgram,{}).hash,"blend operations must identify separate Pipeline variants")) return false;
     for(const auto& invalid:std::vector<std::vector<std::string>>{{"alpha"},{"alpha","alpha","unknown"}})

@@ -3,6 +3,7 @@
 #include "EditorScenePreviewFixture.h"
 #include "../EngineCore/RenderCore/VansSceneCloth.h"
 #include "../EngineCore/RenderCore/GeometryCore/VansSceneGeometrySnapshot.h"
+#include "../EngineCore/RenderCore/RayTracingCore/VansRayTracingGeometry.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
 #include "../EngineCore/Util/VansProfiler.h"
@@ -59,6 +60,26 @@ struct FixedPreviewFrameSource final : IVansRenderFrameSource
         return scene->PrepareMainThreadRenderFrame(input);
     }
 };
+class RebuildWithoutHardwareRayGeometry final : public IVansRenderThreadTransaction
+{
+public:
+    explicit RebuildWithoutHardwareRayGeometry(VansScene& scene) : m_Scene(scene) {}
+
+    bool Execute(VansGraphicsDevice& backend) override
+    {
+        auto& device = static_cast<VansVKDevice&>(backend);
+        const auto& nodes = m_Scene.GetOpaqueRenderNodes();
+        VansRayTracingGeometryEdits edits;
+        edits.removedNodes.insert(nodes.begin(), nodes.end());
+        device.RebuildRayTracingGeometry(edits);
+        const auto& slots = m_Scene.GetRayTracingGeometry().slots;
+        return std::none_of(slots.begin(), slots.end(), [](const auto& slot) { return slot.top != VK_NULL_HANDLE; }) &&
+            device.GetRayTracingContext().IsReady() && device.GetRayTracingContext().GetGIWorld() != nullptr;
+    }
+
+private:
+    VansScene& m_Scene;
+};
 struct Readback
 {
     VkDevice device;
@@ -78,8 +99,11 @@ class CaptureFrame final : public IVansRenderThreadTransaction
     Json& metadata;
     bool captureProbeAtlases;
     bool captureWorldShadows;
+    std::vector<std::string> imageNames;
+    std::optional<glm::uvec4> captureRegion;
     std::vector<uint8_t> Buffer(VansVKDevice& device, const char* name, const VansVKBuffer& source, VkDeviceSize bytes)
     {
+        if(!imageNames.empty())return {}; // 选择性图像读回不复制无消费者的整套世界缓冲。
         Readback readback{device.GetLogicDevice()};
         Check(readback.buffer.CreatVulkanBuffer(device.GetLogicDevice(), bytes, VK_FORMAT_R32_UINT,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
@@ -104,7 +128,23 @@ class CaptureFrame final : public IVansRenderThreadTransaction
     }
     void Image(VansVKDevice& device, const char* name, VansVKImage& image)
     {
+        if(!imageNames.empty() && std::find(imageNames.begin(),imageNames.end(),name)==imageNames.end())return;
         const auto info = image.GetImageCreateInfo();
+        VkOffset3D origin{};
+        VkExtent3D extent=info.extent;
+        if(captureRegion)
+        {
+            const auto r=*captureRegion;
+            const uint32_t width=device.GetRenderWidth(),height=device.GetRenderHeight();
+            Check(width && height && uint64_t(r.x)+r.z<=width && uint64_t(r.y)+r.w<=height,
+                "GI capture region exceeds the internal render extent");
+            // 使用源图像实际尺寸映射，覆盖半分辨率 Raw、稀疏 cache 和多层 guide。
+            origin.x=int32_t(uint64_t(r.x)*info.extent.width/width);
+            origin.y=int32_t(uint64_t(r.y)*info.extent.height/height);
+            const uint32_t endX=uint32_t(((uint64_t(r.x)+r.z)*info.extent.width+width-1)/width);
+            const uint32_t endY=uint32_t(((uint64_t(r.y)+r.w)*info.extent.height+height-1)/height);
+            extent.width=endX-uint32_t(origin.x);extent.height=endY-uint32_t(origin.y);
+        }
         const bool depth=info.format==VK_FORMAT_D32_SFLOAT;
         const bool integer=info.format==VK_FORMAT_R32_UINT;
         const bool scalar=info.format==VK_FORMAT_R32_SFLOAT || info.format==VK_FORMAT_R16_SFLOAT;
@@ -113,7 +153,7 @@ class CaptureFrame final : public IVansRenderThreadTransaction
         const bool half=info.format==VK_FORMAT_R16G16B16A16_SFLOAT || info.format==VK_FORMAT_R16G16_SFLOAT || info.format==VK_FORMAT_R16_SFLOAT;
         Check(integer || depth || scalar || half || info.format == VK_FORMAT_R32G32B32A32_SFLOAT || info.format == VK_FORMAT_R32G32_SFLOAT,
             "Unsupported GI capture image format");
-        const size_t pixels = size_t(info.extent.width) * info.extent.height * info.arrayLayers;
+        const size_t pixels = size_t(extent.width) * extent.height * info.arrayLayers;
         const size_t bytes = pixels * components * (half ? 2u : 4u);
         Readback readback{device.GetLogicDevice()};
         Check(readback.buffer.CreatVulkanBuffer(device.GetLogicDevice(), bytes, VK_FORMAT_R32_UINT,
@@ -132,7 +172,8 @@ class CaptureFrame final : public IVansRenderThreadTransaction
         barrier.subresourceRange = {VkImageAspectFlags(depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, info.arrayLayers};
         command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {}, {}, {barrier});
         VkBufferImageCopy copy{};
-        copy.imageSubresource = {VkImageAspectFlags(depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, info.arrayLayers}; copy.imageExtent = info.extent;
+        copy.imageSubresource = {VkImageAspectFlags(depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, info.arrayLayers};
+        copy.imageOffset=origin;copy.imageExtent=extent;
         vkCmdCopyImageToBuffer(command.GetVKCommandBuffer(), image.GetImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             readback.buffer.GetNativeBuffer(), 1, &copy);
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -146,13 +187,15 @@ class CaptureFrame final : public IVansRenderThreadTransaction
             "GI capture submission failed");
         readback.buffer.InvalidateMappedRange(0, bytes);
         WriteBytes(output / (std::string(name) + ".bin"), readback.buffer.GetMappedPtr(), bytes);
-        metadata["images"][name] = {{"width", info.extent.width}, {"height", info.extent.height}, {"layers",info.arrayLayers},
+        metadata["images"][name] = {{"width", extent.width}, {"height", extent.height}, {"layers",info.arrayLayers},
             {"dtype", integer?"uint32":half ? "float16" : "float32"}, {"components", components}, {"bytes", bytes},
             {"nativeImage", uint64_t(image.GetImage())}};
+        if(captureRegion)metadata["images"][name]["sourceRegion"]={{"width",info.extent.width},
+            {"height",info.extent.height},{"x",origin.x},{"y",origin.y}};
         if (std::string(name) == "display")
         {
             std::ofstream ppm(output / "display.ppm", std::ios::binary);
-            ppm << "P6\n" << info.extent.width << ' ' << info.extent.height << "\n255\n";
+            ppm << "P6\n" << extent.width << ' ' << extent.height << "\n255\n";
             const auto* values = static_cast<const uint16_t*>(readback.buffer.GetMappedPtr());
             for (size_t p = 0; p < pixels; ++p) for (unsigned c = 0; c < 3; ++c)
             {
@@ -168,14 +211,31 @@ class CaptureFrame final : public IVansRenderThreadTransaction
         }
     }
 public:
-    CaptureFrame(VansScene& scene, std::filesystem::path output, Json& metadata, bool captureProbeAtlases, bool captureWorldShadows)
-        : scene(scene), output(std::move(output)), metadata(metadata), captureProbeAtlases(captureProbeAtlases),captureWorldShadows(captureWorldShadows) {}
+    CaptureFrame(VansScene& scene, std::filesystem::path output, Json& metadata, bool captureProbeAtlases,
+        bool captureWorldShadows,const Json& selection)
+        : scene(scene), output(std::move(output)), metadata(metadata), captureProbeAtlases(captureProbeAtlases),captureWorldShadows(captureWorldShadows)
+    {
+        if(selection.contains("captureImages"))
+        {
+            imageNames=selection.at("captureImages").get<std::vector<std::string>>();
+            Check(!imageNames.empty() && !captureProbeAtlases && !captureWorldShadows,
+                "Selective screen capture requires image names and excludes world/atlas capture");
+            metadata["selectiveImages"]=imageNames;
+        }
+        if(selection.contains("captureRegion"))
+        {
+            const auto& r=selection.at("captureRegion");
+            Check(r.is_array() && r.size()==4 && !imageNames.empty(),"GI capture region requires selective images and x/y/width/height");
+            captureRegion=glm::uvec4(r[0].get<uint32_t>(),r[1].get<uint32_t>(),r[2].get<uint32_t>(),r[3].get<uint32_t>());
+            Check(captureRegion->z && captureRegion->w,"GI capture region must be nonempty");
+            metadata["captureRegion"]=r;
+        }
+    }
     bool Execute(VansGraphicsDevice& backend) override
     {
         auto& device = static_cast<VansVKDevice&>(backend);
         Check(device.WaitForIdle(), "GI capture device wait failed");
         std::filesystem::create_directories(output);
-        auto* manager = scene.GetMaterialManager();
         if (captureWorldShadows)
         {
             auto* passes=VansRenderPassManager::GetInstance();
@@ -201,12 +261,12 @@ public:
             Image(device,"position",passes->GetGbuffer2(device.GetCurrentGBufferTargetSlot()));
             Image(device,"normal",passes->GetNormal(device.GetCurrentGBufferTargetSlot()));
             Image(device,"material",passes->GetGbuffer1(device.GetCurrentGBufferTargetSlot()));
-            Image(device,"shadow",manager->GetRuntimeRenderTexture(VansMaterialManager::RT_SCREEN_SPACE_SHADOW_RESULT)->GetImage());
+            Image(device,"shadow",*device.GetScreenSpaceShadowResult());
             Image(device,"display",device.GetFinalDisplayImage());
             std::ofstream(output/"capture.json") << metadata.dump(2) << '\n';
             return true;
         }
-        auto& receiver = manager->m_GIReceiverVisibility;
+        const auto& receiver = device.GetGIReceiverVisibility();
         const auto& published = receiver.PublishedBuffer();
         Buffer(device, "receiver", published, published.GetBufferSize());
         Buffer(device, "receiverCounters", receiver.work, 16);
@@ -281,25 +341,34 @@ public:
         const auto publication=device.GetRayTracingContext().GetWorldQueryPublication();
         metadata["geometryRevision"] = scene.GetRayTracingGeometryRevision();
         metadata["worldPublication"] = {{"generation",publication.generation},{"sequence",publication.sequence}};
-        const auto current = manager->m_SSGI.history.WriteIndex() ^ 1u;
-        const auto capture = [&](const char* name, const char* key)
+        auto& ssgi = device.GetSSGI();
+        const auto current = ssgi.history.WriteIndex() ^ 1u;
+        const auto capture = [&](const char* name, VansVKSSGI::Image target)
         {
-            auto* texture = manager->GetRuntimeRenderTexture(key);
-            Check(texture != nullptr, std::string("Missing capture texture: ") + key);
-            Image(device, name, texture->GetImage());
+            auto* texture = ssgi.GetImage(target);
+            Check(texture != nullptr, std::string("Missing capture texture: ") + VansVKSSGI::ImageName(target));
+            Image(device, name, *texture);
         };
-        capture("temporal", current == 0 ? VansVKSSGI::TextureTemporalA : VansVKSSGI::TextureTemporalB);
-        capture("previousTemporal", current == 0 ? VansVKSSGI::TextureTemporalB : VansVKSSGI::TextureTemporalA);
-        capture("surface", current == 0 ? VansVKSSGI::TextureSurfaceHistoryA : VansVKSSGI::TextureSurfaceHistoryB);
-        capture("previousSurface", current == 0 ? VansVKSSGI::TextureSurfaceHistoryB : VansVKSSGI::TextureSurfaceHistoryA);
-        capture("raw", VansVKSSGI::TextureResult);
-        capture("filtered", VansVKSSGI::TextureFilterResult);
-        capture(manager->m_SSGI.partitioned?"guideLuminance":"cacheRadiance",manager->m_SSGI.ProbeHistoryTexture(current));
-        capture("cacheSurface", VansVKSSGI::TextureProbeCacheSurface);
-        if(manager->m_SSGI.partitioned)
+        capture("temporal", current == 0 ? VansVKSSGI::Image::TemporalA : VansVKSSGI::Image::TemporalB);
+        capture("previousTemporal", current == 0 ? VansVKSSGI::Image::TemporalB : VansVKSSGI::Image::TemporalA);
+        capture("surface", current == 0 ? VansVKSSGI::Image::SurfaceHistoryA : VansVKSSGI::Image::SurfaceHistoryB);
+        capture("previousSurface", current == 0 ? VansVKSSGI::Image::SurfaceHistoryB : VansVKSSGI::Image::SurfaceHistoryA);
+        capture("raw", VansVKSSGI::Image::Result);
+        auto* lighting=ssgi.PublishedLightingImage();
+        Check(lighting!=nullptr,"Missing accepted SSGI output");
+        Image(device,"filtered",*lighting);
+        capture(ssgi.partitioned?"guideLuminance":ssgi.directional?"cacheRadiance":"cacheBaseline",ssgi.ProbeHistoryImage(current));
+        capture("cacheSurface", VansVKSSGI::Image::ProbeCacheSurface);
+        if(!ssgi.directional)
         {
-            capture("partitionRadiance",VansVKSSGI::TexturePartitionRadiance);
-            capture("partitionLeaves",VansVKSSGI::TexturePartitionLeaves);
+            capture("clipmapDirections",VansVKSSGI::ClipmapDirectionImage(current));
+            capture("previousClipmapDirections",VansVKSSGI::ClipmapDirectionImage(current^1u));
+            capture("clipmapFilteredDirections",VansVKSSGI::Image::ClipmapFilteredDirections);
+        }
+        if(ssgi.partitioned)
+        {
+            capture("partitionRadiance",VansVKSSGI::Image::PartitionRadiance);
+            capture("partitionLeaves",VansVKSSGI::Image::PartitionLeaves);
         }
         auto* passes = VansRenderPassManager::GetInstance();
         const auto target = device.GetCurrentGBufferTargetSlot();
@@ -311,17 +380,29 @@ public:
         auto& camera = device.GetCameraDataBuffer(device.GetFrameResourceSlot());
         Check(camera.PersistentMap(), "Camera publication not readable");
         WriteBytes(output / "camera.bin", camera.GetMappedPtr(), sizeof(VansCameraDataGPU));
-        auto& parameters = manager->m_SSGI.temporalParams.at(device.GetFrameResourceSlot());
+        auto& parameters = ssgi.temporalParams.at(device.GetFrameResourceSlot());
         Check(parameters.PersistentMap(), "SSGI parameters not readable");
         parameters.InvalidateMappedRange(0,sizeof(VansSSGIHistoryParameters));
         WriteBytes(output / "historyParameters.bin", parameters.GetMappedPtr(), sizeof(VansSSGIHistoryParameters));
         metadata["temporalIndex"] = current;
+        for(const auto& name:imageNames)Check(metadata.at("images").contains(name),"Unknown selective GI capture image: "+name);
         std::ofstream(output / "capture.json") << metadata.dump(2) << '\n';
         return true;
     }
 };
 glm::vec3 Vector(const Json& value)
 { Check(value.is_array() && value.size() == 3, "Expected a three-component camera vector"); return {value[0], value[1], value[2]}; }
+
+const char* ProbeCacheDispatchName(VansSSGIProbeCacheDispatch dispatch)
+{
+    switch (dispatch)
+    {
+    case VansSSGIProbeCacheDispatch::Compute: return "compute";
+    case VansSSGIProbeCacheDispatch::NearTrace: return "near-trace";
+    case VansSSGIProbeCacheDispatch::ComputeFallback: return "compute-fallback";
+    default: return "none";
+    }
+}
 }
 
 // Explicit scene/config arguments keep this integration fixture independent of
@@ -342,11 +423,13 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
         }
         const unsigned width = config.at("width"), height = config.at("height");
         Check(width >= 64 && height >= 64 && width <= 4096 && height <= 4096, "Invalid GI fixture extent");
+        const bool validateProbeCacheDispatch = config.contains("expectedProbeCacheDispatch");
         Window window; Check(glfwInit() == GLFW_TRUE, "GLFW init failed");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API); glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
         window.handle = glfwCreateWindow(width, height, "Forest GI Editor motion acceptance", nullptr, nullptr);
         Check(window.handle != nullptr, "GI Editor window creation failed");
-        auto device = std::make_unique<VansVKDevice>(VkExtent2D{width, height}, &window);
+        auto device = std::make_unique<VansVKDevice>(VkExtent2D{width, height}, &window,
+            validateProbeCacheDispatch ? VansPresentationMode::Offscreen : VansPresentationMode::Window);
         Check(device->IsInitialized(), "GI Editor device creation failed");
         GPUProfilerLifetime profilerLifetime(*device);
         Json result = {{"config", config}, {"presentedFrames", 0}, {"captures", Json::array()}, {"timings", Json::array()}};
@@ -358,12 +441,15 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 Check(std::isfinite(delta) && delta>0 && delta<=.1,"Invalid fixed preview simulation delta");
                 frameSource.fixedDelta=delta;
             }
-            VansTests::ScenePreviewFixture fixture(*device,&frameSource);frameSource.scene=&fixture.scene;
+            auto owner = std::make_unique<VansTests::ScenePreviewFixture>(
+                *device, frameSource.fixedDelta ? &frameSource : nullptr);
+            auto& fixture = *owner;
+            frameSource.scene = &fixture.scene;
             fixture.Load(projectRoot, config.value("scene", std::string{}), config.value("projectRendering", true),
                 config.value("play",false)?Vans::EditorAPI::RuntimeSceneLoadMode::Runtime:Vans::EditorAPI::RuntimeSceneLoadMode::Editor,
-                config.value("giOverride",Json(nullptr)));
+                config.value("giOverride", Json(nullptr)), validateProbeCacheDispatch && device->SupportsRayQuery());
             if(config.value("requireDirectionalWork",false))
-                Check(fixture.scene.GetMaterialManager()->m_SSGI.directional,
+                Check(device->GetSSGI().directional,
                     "Scene initialization did not select directional SSGI resources");
             if(config.value("clothPreview",false))
             {
@@ -376,10 +462,10 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
             if(config.contains("previewExposureCompensation"))
             {
                 auto post=fixture.api.GetPostProcessSettings();Check(post.available,"Preview post-process settings unavailable");
-                post.enableAutoExposure=false;post.exposureCompensation=config.at("previewExposureCompensation").get<float>();
+                std::get<bool>(Vans::EditorAPI::FindPostProcessField(post,"exposure.enableAutoExposure")->value)=false;std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value)=config.at("previewExposureCompensation").get<float>();
                 fixture.api.ApplyPostProcessSettings(post);
-                Check(std::abs(fixture.api.GetPostProcessSettings().exposureCompensation-post.exposureCompensation)<1.e-6f,"Preview exposure was not applied");
-                result["diagnosticExposureCompensation"]=post.exposureCompensation;
+                Check(std::abs(std::get<float>(Vans::EditorAPI::FindPostProcessField(fixture.api.GetPostProcessSettings(),"exposure.exposureCompensation")->value)-std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value))<1.e-6f,"Preview exposure was not applied");
+                result["diagnosticExposureCompensation"]=std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value);
             }
             if(config.contains("probeOnlyDeferredOutput"))
             {
@@ -394,6 +480,25 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 auto gi=fixture.api.GetGISettings();gi.fullAngularWorldFallbackReference=config.value("fullAngularWorldFallbackReference",false);
                 gi.fullAngularScreenReference=config.value("fullAngularScreenReference",false);
                 Check(fixture.api.ApplyGISettings(gi),"GI full-angular reference diagnostic failed");
+            }
+            if (config.value("omitHardwareRayGeometry", false))
+            {
+                Check(fixture.api.GetGISettings().screenProbeHardwareTraceDistance > 0,
+                    "SSGI fallback requires a positive near-trace distance");
+                Check(fixture.renderer.ExecuteRenderThreadTransaction(
+                    std::make_unique<RebuildWithoutHardwareRayGeometry>(fixture.scene)),
+                    "Could not retire hardware GI geometry while keeping the fixed-world provider active");
+            }
+            if (validateProbeCacheDispatch)
+            {
+                const auto& slots = fixture.scene.GetRayTracingGeometry().slots;
+                result["probeCacheInputs"] = {
+                    {"screenProbeHardwareTraceDistance", fixture.api.GetGISettings().screenProbeHardwareTraceDistance},
+                    {"hardwareRayGeometry", std::any_of(slots.begin(), slots.end(),
+                        [](const auto& slot) { return slot.top != VK_NULL_HANDLE; })},
+                    {"worldProvider", device->GetRayTracingContext().GetGIWorld() != nullptr},
+                    {"rayQuerySupported", device->SupportsRayQuery()},
+                    {"maxBoundDescriptorSets", device->GetDeviceProperties().limits.maxBoundDescriptorSets}};
             }
             fixture.renderer.InitializeGpuProfiler();
             const auto settings = fixture.api.GetUpscalerSettings();
@@ -461,6 +566,7 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
             for (size_t i=1;i<keys.size();++i) Check(keys[i].at("frame").get<unsigned>() > keys[i-1].at("frame").get<unsigned>(), "Camera key frames must increase");
             const unsigned frames = keys.back().at("frame").get<unsigned>() + warmup + 1;
             const std::vector<unsigned> captures = config.at("captureFrames").get<std::vector<unsigned>>();
+            const auto fullCaptures=config.value("fullCaptureFrames",std::vector<unsigned>{});
             const bool serializeFrames=config.value("serializeFrames",true);
             VansEditorCameraController navigation;
             auto& profiler = Vans::VansProfiler::Get(); profiler.SetCaptureEnabled(true);
@@ -528,17 +634,19 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                     {
                         const auto status=fixture.api.GetClothStatus(instance.entityGuid);
                         Check(status.diagnostic.empty(),"Preview Cloth diagnostic: "+status.diagnostic);
-                        Check(status.maximumStretchRatio<1.25,"Preview Cloth overstretched");
+                        Check(status.maximumStretchRatio && *status.maximumStretchRatio<1.25f,"Preview Cloth stretch sample unavailable or overstretched");
                         VansClothSurfaceSnapshot surface;
                         std::string surfaceError;
                         Check(fixture.scene.CaptureClothSurface(instance.entityGuid,surface,surfaceError),surfaceError);
                         double mean=0;for(const auto& p:surface.worldPositions)mean+=p.z;
                         mean/=surface.worldPositions.size();
                         result["clothSamples"].push_back({{"frame",frame},{"entity",instance.entityGuid},
-                            {"steps",status.steps},{"substeps",status.substeps},{"stretch",status.maximumStretchRatio},{"meanZ",mean}});
+                            {"steps",status.steps},{"substeps",status.substeps},{"stretch",*status.maximumStretchRatio},{"meanZ",mean}});
                     }
                 }
-                const auto submitted=fixture.renderer.SubmitFrame(std::make_unique<EditorOverlay>());
+                const auto submitted = validateProbeCacheDispatch
+                    ? fixture.renderer.SubmitFrame()
+                    : fixture.renderer.SubmitFrame(std::make_unique<EditorOverlay>());
                 Check(bool(submitted), "GI Editor frame submission failed");
                 const bool captureFrame=std::find(captures.begin(),captures.end(),frame)!=captures.end();
                 // 连续帧沿正常 Editor 的在途提交路径运行，只在显式回读边界排空。
@@ -546,7 +654,9 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 {
                     Check(fixture.renderer.WaitForIdle(), "GI Editor frame retirement failed");
                     const auto outcome=fixture.renderer.GetFrameOutcome(submitted.frameId);
-                    Check(outcome && outcome->status==VansRenderFrameStatus::PresentQueued, "GI Editor frame not presented");
+                    const auto expectedStatus = validateProbeCacheDispatch
+                        ? VansRenderFrameStatus::SubmittedWithoutPresent : VansRenderFrameStatus::PresentQueued;
+                    Check(outcome && outcome->status == expectedStatus, "GI frame did not reach its expected submission state");
                 }
                 result[serializeFrames?"serializedFrameMs":"submissionFrameMs"].push_back(std::chrono::duration<double,std::milli>(
                     std::chrono::steady_clock::now()-frameStart).count());
@@ -576,7 +686,8 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                         Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(
                             output/(std::to_string(frame)+".ppm"))),"Display capture transaction failed");
                     else Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<CaptureFrame>(fixture.scene,
-                        output/std::to_string(frame),metadata,config.value("captureProbeAtlases",false),config.value("captureWorldShadows",false))), "GI capture transaction failed");
+                        output/std::to_string(frame),metadata,config.value("captureProbeAtlases",false),config.value("captureWorldShadows",false),
+                        std::find(fullCaptures.begin(),fullCaptures.end(),frame)!=fullCaptures.end()?Json::object():config)), "GI capture transaction failed");
                     result["captures"].push_back(metadata);
                 }
                 result["presentedFrames"]=frame+1;
@@ -623,7 +734,22 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                     }
                     const auto& work=completedWork.consumers;
                     const auto& s=work.ssgi;
+                    const auto& c=s.clipmap;
+                    result["clipmapWork"].push_back({{"renderFrame",work.renderFrameNumber},{"available",c.available},
+                        {"rays",c.tracedRays},{"refreshedAnchors",c.refreshedAnchors},{"retainedAnchors",c.retainedAnchors},
+                        {"backgroundAnchors",c.backgroundAnchors},{"screenHits",c.reliableScreenHits},{"screenMisses",c.screenMisses},
+                        {"historyRejects",c.historyRejects},{"knownHistoryDirections",c.knownHistoryDirections},
+                        {"knownOutputDirections",c.knownOutputDirections},{"rejectedDirectionBins",c.rejectedDirectionBins},
+                        {"maxSourceRadiance",c.maxSourceRadiance},{"maxWeightedBinContribution",c.maxWeightedScreenContribution}});
+                    if(frame+1==frames && config.value("requireClipmapWork",false))
+                        Check(work.available && c.available && c.refreshedAnchors>0u &&
+                            c.tracedRays==c.refreshedAnchors*SSGI_CLIPMAP_RAY_COUNT &&
+                            c.knownOutputDirections<=(c.refreshedAnchors+c.retainedAnchors)*SSGI_CLIPMAP_DIRECTION_COUNT &&
+                            std::isfinite(c.maxSourceRadiance) && std::isfinite(c.maxWeightedScreenContribution),
+                            "Clipmap sampling work is unavailable, stale or inconsistent with actual rays");
+                    const auto* cacheDispatch = ProbeCacheDispatchName(s.cacheDispatch);
                     result["directionalWork"].push_back({{"renderFrame",work.renderFrameNumber},{"available",s.directionalAvailable},
+                        {"probeCacheDispatch",cacheDispatch},{"cacheTexels",s.cacheTexels},
                         {"directions",s.directionCount},{"rays",s.tracedRays},{"screenHits",s.screenHits},{"worldFallbacks",s.worldFallbacks},
                         {"unknownDirections",s.unknownDirections},{"anchors",s.validAnchors},{"colorRejects",s.colorHistoryRejects},
                         {"sourceRejects",s.sourceHistoryRejects},{"surfaceRejects",s.surfaceHistoryRejects},
@@ -632,6 +758,13 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                     if(frame+1==frames && config.value("requireDirectionalWork",false))
                         Check(s.directionalAvailable && s.directionCount==(config.value("fullAngularScreenReference",false)?64u:31u) && s.validAnchors>0u && s.tracedRays==s.directionCount*s.validAnchors &&
                             s.screenHits+s.worldFallbacks==s.tracedRays && s.validPixels>0u,"Missing or inconsistent executed directional GI work");
+                    if (frame+1==frames && validateProbeCacheDispatch)
+                    {
+                        const auto expected = config.at("expectedProbeCacheDispatch").get<std::string>();
+                        Check(work.available && s.cacheTexels>0 && s.directionalAvailable && s.validAnchors>0 &&
+                            expected == cacheDispatch,
+                            "SSGI production probe cache expected " + expected + ", observed " + cacheDispatch);
+                    }
                     std::cout << "[GIEditorMotion] frame=" << frame << '/' << frames << " position=" << view.pose.position.x << ',' << view.pose.position.y << ',' << view.pose.position.z << " yaw=" << view.pose.rotationDegrees.y << std::endl;
                     std::ofstream(output/"run.json") << result.dump(2) << '\n';
                 }

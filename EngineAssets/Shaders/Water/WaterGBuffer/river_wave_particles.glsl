@@ -34,7 +34,7 @@ vec3 RiverWaveHeightGradient(vec2 worldXZ,float footprint,vec2 geometryFilter)
         float envelope=.5+.5*cos(3.14159265359*r/radius);
         vec2 radialGradient=r>1e-5?(carrier.xy*packetPosition.x+transverse*packetPosition.y/transverseAspect)/r:vec2(0);
         vec2 envelopeGradient=(-.5*3.14159265359/radius*sin(3.14159265359*r/radius))*radialGradient;
-        const float bandStrength[3]=float[3](.32,.20,.12);
+        const float bandStrength[3]=float[3](.48,.34,.22);
         for(int band=0;band<3;++band)
         {
             vec4 component=riverWaveData[at+1+band];
@@ -58,12 +58,13 @@ vec3 RiverWaveHeightGradient(vec2 worldXZ,float footprint,vec2 geometryFilter)
             float shapedWave=(sine+sharpness*(sine*sine-.5))/normalization;
             float shapedSlope=cosine*(1.0+2.0*sharpness*sine)/normalization;
             // 按波数衰减短波高度，保留法线细节而不让细波斜率淹没主体。
-            float amplitude=packet.w*bandStrength[band]*(carrier.z/component.z)*frequencyWeight;
+            float amplitude=packet.w*bandStrength[band]*sqrt(carrier.z/component.z)*frequencyWeight;
             wave.x+=amplitude*envelope*shapedWave;
             wave.yz+=amplitude*(envelopeGradient*shapedWave+
                 envelope*shapedSlope*component.z*component.xy);
         }
     }
+    if(dot(wave,wave)<1e-12)return vec3(0);
     // 平滑限制叠加振幅，岸沿高差和水深共同约束，不让浪峰重新穿过岸边。
     float bound=RiverWaveBound(worldXZ);
     float h=tanh(wave.x);

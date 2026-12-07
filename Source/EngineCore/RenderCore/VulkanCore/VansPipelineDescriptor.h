@@ -61,6 +61,7 @@ namespace VansGraphics
 		bool enablePremultipliedAlphaBlend = false;
 		// Explicit per-output operations; empty preserves the existing blend policy.
 		std::vector<std::string> colorAttachmentBlends;
+		VkColorComponentFlags colorWriteMask = 0xf;
 	};
 	bool ValidateGraphicsAttachmentBlends(const VansGraphicsPipelineStateDesc& state, std::string& error);
 

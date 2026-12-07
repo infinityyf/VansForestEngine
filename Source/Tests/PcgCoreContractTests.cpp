@@ -476,7 +476,7 @@ bool TestBatchReplacement()
 	const auto& source=*before.batches.begin()->second;
 	auto same=source;
 	if (!Check(EqualPcgBatchSources(source,same),"Unchanged batches would reset their simulation")) return false;
-	same.points.front().scale[0]*=2;
+	{auto points=*same.points.Read();points.front().scale[0]*=2;same.points.Reset(points);}
 	if (!Check(!EqualPcgBatchSources(source,same),"Changed transforms were incorrectly retained")) return false;
 	layer.source=VansPcgSourceMode::Count;
 	if (!Check(ResolvePcgUpdateScope(layer)==VansPcgUpdateScope::WholeRegion &&

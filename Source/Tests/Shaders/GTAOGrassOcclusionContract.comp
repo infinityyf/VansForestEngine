@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Common/CameraData.glsl"
+#include "../../../EngineAssets/Shaders/Common/Common.glsl"
+#include "../../../EngineAssets/Shaders/GTAO/GrassOcclusion.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=1,binding=0) uniform sampler2D positions;
+layout(set=1,binding=1) uniform sampler2D materials;
+layout(set=1,binding=2) uniform sampler2D normals;
+layout(set=1,binding=3) uniform sampler2D linearDepth;
+layout(set=1,binding=4,rg16f) writeonly uniform image2D result;
+layout(push_constant) uniform GTAOGrassTestParams { uint mode; } test;
+void main()
+{
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy),size=imageSize(result);
+    if(any(greaterThanEqual(pixel,size))) return;
+    if(test.mode==11u)
+    {
+        vec3 origin=vec3(0,0,-1),N=vec3(0,0,1);
+        GTAOGrassReceiver frontReceiver,backReceiver;
+        float front=0.0,back=0.0;
+        if(GTAOPrepareGrassReceiver(positions,origin,N,frontReceiver))
+            front=GTAOGrassRayOcclusion(positions,materials,linearDepth,frontReceiver,normalize(vec3(0.4,0,1)));
+        if(GTAOPrepareGrassReceiver(positions,origin,-N,backReceiver))
+            back=GTAOGrassRayOcclusion(positions,materials,linearDepth,backReceiver,normalize(vec3(0.4,0,-1)));
+        imageStore(result,pixel,vec4(front,back,0,1));return;
+    }
+    if(test.mode==0u)
+    {
+        vec3 N=normalize(texelFetch(normals,pixel,0).xyz);
+        imageStore(result,pixel,vec4(GTAOGrassHemisphereAO(positions,materials,linearDepth,vec3(0,0,-1),N),
+            GTAOGrassHemisphereAO(positions,materials,linearDepth,vec3(0,0,-1),-N),0,1));
+        return;
+    }
+    imageStore(result,pixel,vec4(0.0));
+}

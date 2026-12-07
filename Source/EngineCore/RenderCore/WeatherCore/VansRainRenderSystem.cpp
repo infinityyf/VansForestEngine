@@ -24,11 +24,12 @@ bool VansRainRenderSystem::Initialize(VansScene& scene)
 {
 	Shutdown();
 	m_Scene = &scene;
-	m_StreakShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset("RainStreak"));
-	m_SplashShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset("RainSplash"));
-	m_StreakSourceShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset("RainStreakSource"));
-	m_SplashSourceShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset("RainSplashSource"));
-	m_SurfaceRippleShader = VansShaderManager::Get().FindComputeShader("SurfaceWeatherRipple");
+	const auto& programs = VansShaderManager::Get();
+	m_StreakShader = programs.FindGraphicsShader("RainStreak");
+	m_SplashShader = programs.FindGraphicsShader("RainSplash");
+	m_StreakSourceShader = programs.FindGraphicsShader("RainStreakSource");
+	m_SplashSourceShader = programs.FindGraphicsShader("RainSplashSource");
+	m_SurfaceRippleShader = programs.FindComputeShader("SurfaceWeatherRipple");
 	if (!m_StreakShader || !m_SplashShader || !m_StreakSourceShader || !m_SplashSourceShader || !m_SurfaceRippleShader)
 	{
 		VANS_LOG_ERROR("[Rain] Precipitation shaders are unavailable");

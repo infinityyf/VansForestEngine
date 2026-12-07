@@ -1,3 +1,5 @@
+#include "PcgTileFixture.h"
+#include "../EngineCore/SceneCore/Storage/VansVegetationConfigStorage.h"
 #include "PcgAssetContractTests.h"
 #include "../EngineCore/EngineAPILayer/Private/EngineAPIImpl.h"
 #include "../EngineCore/ProjectSystem/VansProjectManager.h"
@@ -520,7 +522,7 @@ bool RunPcgEditorConfigurationContractTests()
     VansPcgRegion region;region.id="region";region.name="User region";region.bounds={{-8,-8},{8,8}};region.cellSize=4;
     VansPcgLayer layer;layer.id="first";layer.name="First";layer.category=VansPlantCategory::Tree;
     layer.plant=plantGuid;layer.densityMask=VansAssetGuid::New();layer.source=VansPcgSourceMode::Fixed;
-    VansPcgAuthoredInstance fixed;fixed.id="authored";fixed.variant="oak";fixed.position={2,3,4};layer.fixedInstances={fixed};
+    VansPcgAuthoredInstance fixed;fixed.id="authored";fixed.variant="oak";fixed.position={2,3,4};{auto tileRecords=Vans::Tests::ReadTileRecords(layer);tileRecords.fixed={fixed};Vans::Tests::SetTileRecords(layer,tileRecords);}
     region.layers={layer};layer.id="second";layer.name="Second";layer.densityMask=VansAssetGuid::New();region.layers.push_back(layer);
     recipe.regions={region};
     VansPcgSplineAsset spline;spline.name="User spline";spline.terrain=VansAssetGuid::New();
@@ -548,6 +550,7 @@ bool RunPcgEditorConfigurationContractTests()
             VansPcgSplineAssetCodec::Encode(spline,splineRoot,error) &&
             write(plantPath,plantGuid,VansAssetType::PlantType,plantRoot) &&
             write(recipePath,recipeGuid,VansAssetType::VegetationConfig,recipeRoot) &&
+            VansVegetationConfigStorage::SaveAtomic(recipePath,recipe,error) &&
             write(splinePath,splineGuid,VansAssetType::PcgSpline,splineRoot),error)) return false;
     }
     auto& manager=VansProjectManager::Get();manager.CloseProject();
@@ -681,7 +684,7 @@ bool RunPcgEditorConfigurationContractTests()
     if (!check(changed.success,changed.message)) return false;
     const auto updated=manager.GetAssetObjectRepository().ResolveLatest<VansVegetationConfigAsset>(recipeGuid);
     if (!check(updated && updated->config.regions[0].layers[0].placement.density==2.5f &&
-        updated->config.regions[0].layers[0].fixedInstances[0].position==fixed.position &&
+        Vans::Tests::ReadTileRecords(updated->config.regions[0].layers[0]).fixed[0].position==fixed.position &&
         updated->config.regions[0].layers[1].name=="Second" &&
         updated->config.regions[0].layers[1].densityMask==region.layers[1].densityMask,
         "Distribution edit changed fixed transforms or another layer's configuration/Mask")) return false;

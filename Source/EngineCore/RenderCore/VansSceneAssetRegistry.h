@@ -14,7 +14,6 @@ namespace VansGraphics
 	{
 	public:
 		VansAsset* FindMesh(const std::string& name);
-		VansAsset* FindShader(const std::string& name);
 		VansAsset* FindTexture(const std::string& name);
         VansAsset* FindTextureByGuid(const std::string& guid) const;
 		VansAsset* LookupTexture(const std::string& name);
@@ -26,13 +25,11 @@ namespace VansGraphics
 
 		void AddMesh(VansAsset* asset);
 		void AddSceneSubMesh(VansAsset* asset);
-		void AddShader(VansAsset* asset);
 		void AddTexture(VansAsset* asset, const std::string& guid = {});
 		void AddMaterial(VansAsset* asset);
 
 		void RegisterMesh(VansAsset* asset);
 		void RegisterSceneSubMesh(VansAsset* asset);
-		void RegisterShader(VansAsset* asset);
 		void RegisterTexture(VansAsset* asset);
 		void RegisterMaterial(VansAsset* asset);
 
@@ -45,7 +42,6 @@ namespace VansGraphics
 
 		void ClearMeshes();
 		void ClearSceneSubMeshes();
-		void ClearShaders();
 		void ClearTextures();
 		void ClearMaterials();
 		void RemoveSceneSubMesh(VansAsset* asset);
@@ -55,7 +51,6 @@ namespace VansGraphics
 
 		const std::vector<VansAsset*>& GetMeshes() const { return m_Meshes; }
 		const std::vector<VansAsset*>& GetSceneSubMeshes() const { return m_SceneSubMeshes; }
-		const std::vector<VansAsset*>& GetShaders() const { return m_Shaders; }
 		const std::vector<VansAsset*>& GetTextures() const { return m_Textures; }
 		const std::vector<VansAsset*>& GetMaterials() const { return m_Materials; }
 
@@ -79,9 +74,6 @@ namespace VansGraphics
 		std::vector<VansAsset*> m_Textures;
 		std::unordered_map<std::string, VansAsset*> m_TextureAssetLookup;
         std::unordered_map<Vans::VansAssetGuid, VansAsset*> m_TextureAssetsByGuid;
-
-		std::vector<VansAsset*> m_Shaders;
-		std::unordered_map<std::string, VansAsset*> m_ShaderAssetLookup;
 
 		std::vector<VansAsset*> m_Materials;
 		std::unordered_map<std::string, VansAsset*> m_MaterialAssetLookup;

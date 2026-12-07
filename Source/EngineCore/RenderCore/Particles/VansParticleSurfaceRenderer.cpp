@@ -1,6 +1,6 @@
 #include "VansParticleSurfaceRenderer.h"
 #include "VansParticleRenderSystem.h"
-#include "../VansScene.h"
+#include "../VansShaderManager.h"
 #include "../VulkanCore/VansTexture.h"
 #include "../VulkanCore/VansVKCommandBuffer.h"
 #include "../VulkanCore/VansDescriptorSetLayouts.h"
@@ -19,8 +19,8 @@ VansParticleSurfaceRenderer::~VansParticleSurfaceRenderer()
     if (!m_OwnedSets.empty()) manager->DestroyDescriptorSet(m_OwnedSets);
     if (m_OwnedLayout) manager->ReleaseDescriptorSetLayout(m_OwnedLayout);
 }
-bool VansParticleSurfaceRenderer::Initialize(VansScene& scene, const VansParticleRendererConfig& config,
-    const VansParticleTextureBindings& textures)
+bool VansParticleSurfaceRenderer::Initialize(VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet,
+    const VansParticleRendererConfig& config, const VansParticleTextureBindings& textures)
 {
     m_Config = config;
     const bool ribbon = config.m_Type == VansParticleRendererType::Ribbon;
@@ -35,8 +35,9 @@ bool VansParticleSurfaceRenderer::Initialize(VansScene& scene, const VansParticl
         (config.m_Card.output == VansParticleCardOutput::Additive ? "Additive"
         : (config.m_Card.output == VansParticleCardOutput::HalfBlendAdd
             || config.m_Card.output == VansParticleCardOutput::BlendAdd) ? "HalfBlendAdd" : "Alpha") + (softCard ? "Soft" : "");
-    m_Shader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset(program));
-    m_CaptureShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset(program+"Capture"));
+    const auto& programs = VansShaderManager::Get();
+    m_Shader = programs.FindGraphicsShader(program);
+    m_CaptureShader = programs.FindGraphicsShader(program + "Capture");
     VansTexture* color = sixWay ? textures.positiveAxes : textures.color;
     if (!m_Shader || !color || (sixWay && !textures.negativeAxes) || (card && config.m_Card.lookupBlend > 0 && !textures.lookup)
         || (card && config.m_Card.breakup != VansParticleCardBreakup::None && !textures.breakup))
@@ -81,8 +82,8 @@ bool VansParticleSurfaceRenderer::Initialize(VansScene& scene, const VansParticl
         if (card) write(3,(textures.breakup ? textures.breakup : color)->GetImage(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	}
     manager->CommitDescriptorUpdates();
-    m_Layouts = {scene.GetGlobalDescriptorSetLayout(),m_OwnedLayout};
-    m_Sets = {scene.GetGlobalDescriptorSet(),m_OwnedSets[0]};
+    m_Layouts = {globalLayout, m_OwnedLayout};
+    m_Sets = {globalSet, m_OwnedSets[0]};
     return true;
 }
 

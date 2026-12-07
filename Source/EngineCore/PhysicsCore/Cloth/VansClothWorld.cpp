@@ -156,12 +156,28 @@ void InterpolateKinematics(const glm::mat4& aRoot,const std::vector<glm::vec3>& 
     const glm::mat4& bRoot,const std::vector<glm::vec3>& bPins,const std::vector<glm::vec4>& bSpheres,
     float alpha,KinematicSample& sample)
 {
-    if(aRoot==bRoot && aPins==bPins && aSpheres==bSpheres)
+    // 端点直接使用已准入的姿态，避免分解/重组为同一 root 制造数值上的伪运动。
+    if(alpha==0)
+    {
+        sample.root=aRoot;sample.pins=aPins;sample.spheres=aSpheres;return;
+    }
+    const bool sameRoot=aRoot==bRoot;
+    if(alpha==1 || (sameRoot && aPins==bPins && aSpheres==bSpheres))
     {
         sample.root=bRoot;sample.pins=bPins;sample.spheres=bSpheres;return;
     }
-    sample.root=SampleRoot(aRoot,bRoot,alpha);
     sample.pins.resize(bPins.size());sample.spheres.resize(bSpheres.size());
+    if(sameRoot)
+    {
+        sample.root=bRoot;
+        const auto position=[&](const glm::vec3& a,const glm::vec3& b)
+        { return glm::vec3(glm::mix(glm::dvec3(a),glm::dvec3(b),double(alpha))); };
+        for(std::size_t i=0;i<sample.pins.size();++i)sample.pins[i]=position(aPins[i],bPins[i]);
+        for(std::size_t i=0;i<sample.spheres.size();++i)
+            sample.spheres[i]={position(glm::vec3(aSpheres[i]),glm::vec3(bSpheres[i])),glm::mix(aSpheres[i].w,bSpheres[i].w,alpha)};
+        return;
+    }
+    sample.root=SampleRoot(aRoot,bRoot,alpha);
     const auto inverseA=glm::inverse(glm::dmat4(aRoot)),inverseB=glm::inverse(glm::dmat4(bRoot));
     const auto root=glm::dmat4(sample.root);
     const auto position=[&](const glm::vec3& a,const glm::vec3& b)
@@ -682,21 +698,30 @@ void AdvanceInstance(Instance& instance,std::uint32_t ticks,double simulationSta
         for(std::size_t p=0;p<instance.currentTick.size();++p)if(!Finite(instance.currentTick[p]))
         {instance.backendError="Cloth particle "+std::to_string(p)+" became nonfinite";return;}
         ++instance.diagnostics.steps;
-        for(const auto& edge:instance.mesh->dynamicEdges)
-            instance.diagnostics.maximumStretchRatio=std::max(instance.diagnostics.maximumStretchRatio,
-                glm::distance(instance.currentTick[edge.a],instance.currentTick[edge.b])/edge.restLength);
     }
 }
 void BuildPresentation(Instance& instance,float alpha)
 {
-    VANS_PROFILE_SCOPE("Cloth::BuildPresentation",Vans::ProfileCategory::Physics);
     if(!instance.registered)return;
-    const auto inversePrevious=glm::inverse(instance.previousTickRoot),inverseCurrent=glm::inverse(instance.solved.root);
+    const bool sameRoot=instance.currentInput.rootWorld==instance.previousTickRoot &&
+        instance.currentInput.rootWorld==instance.solved.root;
+    VANS_PROFILE_SCOPE(sameRoot?"Cloth::PresentationStaticRoot":"Cloth::PresentationRootMotion",Vans::ProfileCategory::Physics);
     instance.presentation.resize(instance.currentTick.size());
-    for(std::size_t p=0;p<instance.presentation.size();++p)
+    if(sameRoot)
     {
-        const auto a=inversePrevious*glm::vec4(instance.previousTick[p],1),b=inverseCurrent*glm::vec4(instance.currentTick[p],1);
-        instance.presentation[p]=glm::vec3(instance.currentInput.rootWorld*glm::mix(a,b,alpha));
+        // 同一参考帧无须逐粒子往返变换；双精度插值避免大世界坐标的额外舍入损失。
+        for(std::size_t p=0;p<instance.presentation.size();++p)
+            instance.presentation[p]=glm::vec3(glm::mix(glm::dvec3(instance.previousTick[p]),
+                glm::dvec3(instance.currentTick[p]),double(alpha)));
+    }
+    else
+    {
+        const auto inversePrevious=glm::inverse(instance.previousTickRoot),inverseCurrent=glm::inverse(instance.solved.root);
+        for(std::size_t p=0;p<instance.presentation.size();++p)
+        {
+            const auto a=inversePrevious*glm::vec4(instance.previousTick[p],1),b=inverseCurrent*glm::vec4(instance.currentTick[p],1);
+            instance.presentation[p]=glm::vec3(instance.currentInput.rootWorld*glm::mix(a,b,alpha));
+        }
     }
     for(std::size_t pin=0;pin<instance.mesh->pinnedParticles.size();++pin)
         instance.presentation[instance.mesh->pinnedParticles[pin]]=instance.currentInput.pinnedWorld[pin];
@@ -1015,6 +1040,18 @@ bool VansClothWorld::HasPendingAdvance() const
 {VANS_ASSERT_MAIN_THREAD();return m_Impl->framePending;}
 const VansClothDiagnostics* VansClothWorld::Diagnostics(VansClothInstanceHandle handle) const
 {if(m_Impl->framePending)return nullptr;const auto* instance=m_Impl->Find(handle);return instance?&instance->diagnostics:nullptr;}
+std::optional<float> VansClothWorld::MeasureStretchRatio(VansClothInstanceHandle handle) const
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if(m_Impl->framePending)return std::nullopt;
+    const auto* instance=m_Impl->Find(handle);
+    if(!instance || !instance->initialized)return std::nullopt;
+    VANS_PROFILE_SCOPE("Cloth::MeasureStretch",Vans::ProfileCategory::Physics);
+    float ratio=1;
+    for(const auto& edge:instance->mesh->dynamicEdges)
+        ratio=std::max(ratio,glm::distance(instance->currentTick[edge.a],instance->currentTick[edge.b])/edge.restLength);
+    return ratio;
+}
 const VansClothWorldDiagnostics& VansClothWorld::Diagnostics() const{return m_Impl->diagnostics;}
 std::size_t VansClothWorld::InstanceCount() const
 {std::size_t count=0;m_Impl->instances.ForEach([&](auto,const auto&){++count;});return count;}

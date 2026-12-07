@@ -469,7 +469,7 @@ bool VansScene::ApplyClothComponents(const std::vector<VansClothComponentUpdate>
         if(!facade){facade=new VansScriptClothComponent();facade->m_ComponentName="cloth";object->AddComponent(facade);}
         facade->m_ComponentGuid=value.componentGuid;
         facade->MirrorRuntimeEnabledState(value.enabled,m_RuntimeWorld->IsComponentEffectivelyEnabled(runtime.component));
-        runtime.renderNode->m_ClothRenderBinding=runtime.renderBinding.get();runtime.status.configured=true;
+        runtime.renderNode->SetClothRenderBinding(runtime.renderBinding.get());runtime.status.configured=true;
         m_ClothRuntimes[value.entityGuid]=std::move(edit.candidate);
     }
     return true;
@@ -502,7 +502,7 @@ void VansScene::RetireCloth(const std::string& entityGuid)
     const auto found=m_ClothRuntimes.find(entityGuid);
     if(found==m_ClothRuntimes.end())return;
     auto& old=*found->second;
-    old.renderNode->m_ClothRenderBinding=nullptr;old.renderNode->m_ClothWorldBounds.reset();
+    old.renderNode->SetClothRenderBinding(nullptr);old.renderNode->SetClothWorldBounds(std::nullopt);
     m_ClothWorld->Destroy(old.instance);m_RuntimeWorld->RemoveComponent(old.component);
     if(auto* object=FindObjectByGuid(entityGuid))
         if(auto* facade=object->GetComponent<VansScriptClothComponent>())object->RemoveComponent(facade);
@@ -514,8 +514,8 @@ void VansScene::ClearCloth()
     // Scene teardown has already joined RenderThread and waited for the device.
     for (auto& entry:m_ClothRuntimes)
     {
-        entry.second->renderNode->m_ClothRenderBinding=nullptr;
-        entry.second->renderNode->m_ClothWorldBounds.reset();
+        entry.second->renderNode->SetClothRenderBinding(nullptr);
+        entry.second->renderNode->SetClothWorldBounds(std::nullopt);
     }
     if (m_ClothWorld) m_ClothWorld->Clear();
     m_ClothRuntimes.clear();m_ClothWorld.reset();
@@ -524,7 +524,10 @@ void VansScene::ClearCloth()
 VansClothStatus VansScene::GetClothStatus(const std::string& entityGuid) const
 {
     const auto found=m_ClothRuntimes.find(entityGuid);
-    return found==m_ClothRuntimes.end()?VansClothStatus{}:found->second->status;
+    if(found==m_ClothRuntimes.end())return {};
+    auto status=found->second->status;
+    status.maximumStretchRatio=m_ClothWorld->MeasureStretchRatio(found->second->instance);
+    return status;
 }
 
 bool VansScene::SetClothPreview(const std::string& entityGuid,bool playing,bool reset)
@@ -663,8 +666,14 @@ void VansScene::CompleteClothSimulation(VansRenderFrameId frameId,VansRenderScen
         if(!geometryErrors[frameIndex].empty())runtime.status.diagnostic=geometryErrors[frameIndex];
         const auto& frame=snapshot.cloth[frameIndex];
         if(!frame.geometry)continue;
-        runtime.reset=false;runtime.presentationMode=modes[frameIndex];runtime.renderNode->m_ClothWorldBounds=frame.bounds;
-        runtime.renderNode->UpdateWorldBoundsFromTransform();
+        runtime.reset=false;runtime.presentationMode=modes[frameIndex];
+        // 同一不可变结果只发布一次；几何改变但 bounds 相同仍须通知 deformation 消费者。
+        if(runtime.publishedGeometry!=frame.geometry)
+        {
+            runtime.publishedGeometry=frame.geometry;
+            runtime.renderNode->SetClothWorldBounds(frame.bounds);
+            runtime.renderNode->UpdateWorldBoundsFromTransform();
+        }
     }
     snapshot.cloth.erase(std::remove_if(snapshot.cloth.begin(),snapshot.cloth.end(),
         [](const auto& frame){return !frame.geometry;}),snapshot.cloth.end());
@@ -699,15 +708,19 @@ void VansScene::WriteClothResultsToStagingBuffers(const VansRenderSceneFrameSnap
     }
 }
 
-void VansScene::AppendClothFrameResources(VansFrameSubmitNode& node,VkPipelineStageFlags stages,bool upload) const
+void VansScene::AppendClothUploadResources(VansFrameSubmitNode& node) const
 {
-    for(const auto& entry:m_ClothRuntimes)entry.second->renderBinding->AppendFrameResources(node,stages,upload);
+    for(const auto& entry:m_ClothRuntimes)entry.second->renderBinding->AppendUploadResources(node);
+}
+
+void VansScene::AppendClothDrawResources(VansFrameSubmitNode& node) const
+{
+    for(const auto& entry:m_ClothRuntimes)entry.second->renderBinding->AppendDrawResources(node);
 }
 
 void VansScene::RecordClothVertexUploads(VansVKCommandBuffer& command,const VansRenderSceneFrameSnapshot& snapshot)
 {
     if(snapshot.cloth.empty())return;
-    VANS_GPU_SCOPE(command.GetVKCommandBuffer(),"Cloth Deformation");
     std::vector<VansClothRenderBinding*> bindings;bindings.reserve(snapshot.cloth.size());
     for (const auto& frame:snapshot.cloth)
     {

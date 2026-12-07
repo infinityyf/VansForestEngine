@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define WATER_SURFACE_SET 0
+#include "../WaterGBuffer/water_surface_params.glsl"
+
+layout(set = 0, binding = 1, rgba16f) readonly uniform image2DArray inDisplacement;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2DArray outDerivative;
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int cascade = int(gl_WorkGroupID.z);
+    ivec2 res = imageSize(inDisplacement).xy;
+    if (any(greaterThanEqual(px, res)) || cascade >= params.geometryParams.z) return;
+
+    float coverage = params.spectrumScale.x * pow(params.spectrumScale.y, float(cascade));
+    float twoDs = 2.0 * coverage / float(res.x);
+
+    vec3 dL = imageLoad(inDisplacement, ivec3((px.x - 1 + res.x) % res.x, px.y, cascade)).xyz;
+    vec3 dR = imageLoad(inDisplacement, ivec3((px.x + 1) % res.x,         px.y, cascade)).xyz;
+    vec3 dD = imageLoad(inDisplacement, ivec3(px.x, (px.y - 1 + res.y) % res.y, cascade)).xyz;
+    vec3 dU = imageLoad(inDisplacement, ivec3(px.x, (px.y + 1) % res.y,         cascade)).xyz;
+
+    vec3 dPdx = vec3(1.0, 0.0, 0.0) + (dR - dL) / twoDs;
+    vec3 dPdz = vec3(0.0, 0.0, 1.0) + (dU - dD) / twoDs;
+
+    // 保持与原 water_wave_particle.comp 一致的 w 通道诊断值（foldDiagnostic / jacobian）
+    float jacobian = dPdx.x * dPdz.z - dPdx.z * dPdz.x;
+    float totalSlope = length(vec2(dPdx.y, dPdz.y));
+    float foamSlope = smoothstep(
+        params.waveParticleParams1.x,
+        params.waveParticleParams1.x + params.waveParticleParams1.y,
+        totalSlope);
+    float foldDiagnostic = max(foamSlope, clamp(1.0 - jacobian, 0.0, 1.0));
+
+    imageStore(outDerivative, ivec3(px, cascade * 2),     vec4(dPdx, foldDiagnostic));
+    imageStore(outDerivative, ivec3(px, cascade * 2 + 1), vec4(dPdz, jacobian));
+}

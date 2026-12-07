@@ -5,6 +5,7 @@
 #include "../EngineCore/RenderCore/VansCamera.h"
 #include "../EngineCore/RenderCore/VansRenderSystem.h"
 #include "../EngineCore/RenderCore/VansRenderNode.h"
+#include "../EngineCore/RenderCore/Animation/VansAnimationRenderBinding.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneProjectResourceBuilder.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
@@ -18,11 +19,20 @@
 #include "../EngineCore/AudioCore/VansAudioMixConfig.h"
 #include "../EngineCore/ScriptCore/VansScriptContext.h"
 #include "../EngineCore/VansTimer.h"
+#include "../EngineCore/RenderCore/VansSceneRuntimeFramePort.h"
+#include "../EngineCore/RuntimeCore/VansRuntimeFrameScheduler.h"
+#include <chrono>
+#include <thread>
 
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 
 namespace
@@ -37,12 +47,148 @@ void Check(bool value, const std::string& error)
 
 using VansTests::ScenePreviewFixture;
 
-void SubmitPreviewFrame(ScenePreviewFixture& fixture, const char* stage)
+__declspec(noinline) void SubmitPreviewFrame(ScenePreviewFixture& fixture, const char* stage)
 {
     VansTimer::Update();
     Check(fixture.renderer.BeginFrame(fixture.camera) && bool(fixture.renderer.SubmitFrame()) &&
         fixture.renderer.WaitForIdle(), "Actual Editor preview frame submission failed");
     std::cout << "[ScenePreviewGPU] FRAME_SUBMITTED stage=" << stage << '\n';
+}
+
+struct SkinDescriptorWrite
+{
+    VkDescriptorSet set=VK_NULL_HANDLE;
+    std::uint32_t binding=0;
+    VkBuffer buffer=VK_NULL_HANDLE;
+};
+struct SkinDescriptorObservation
+{
+    PFN_vkUpdateDescriptorSets original=nullptr;
+    std::mutex mutex;
+    std::vector<SkinDescriptorWrite> writes;
+    void Reset() { std::lock_guard<std::mutex> lock(mutex);writes.clear(); }
+    std::vector<SkinDescriptorWrite> Capture()
+    { std::lock_guard<std::mutex> lock(mutex);return writes; }
+};
+std::atomic<SkinDescriptorObservation*> activeSkinDescriptorObservation{nullptr};
+
+VKAPI_ATTR void VKAPI_CALL ObserveSkinDescriptorUpdates(VkDevice device,std::uint32_t count,
+    const VkWriteDescriptorSet* writes,std::uint32_t copyCount,const VkCopyDescriptorSet* copies)
+{
+    auto& observation=*activeSkinDescriptorObservation.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lock(observation.mutex);
+        for(std::uint32_t i=0;i<count;++i)
+            if(writes[i].pBufferInfo && (writes[i].descriptorType==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                writes[i].descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER))
+                for(std::uint32_t j=0;j<writes[i].descriptorCount;++j)
+                    observation.writes.push_back({writes[i].dstSet,writes[i].dstBinding,writes[i].pBufferInfo[j].buffer});
+    }
+    observation.original(device,count,writes,copyCount,copies);
+}
+
+__declspec(noinline) void CheckSkinOwnerFrameUpdates(ScenePreviewFixture& fixture)
+{
+    VansRenderNode* target=nullptr;
+    for(auto* animation:fixture.scene.GetAnimationNodes())
+    {
+        for(auto* node:fixture.scene.GetAnimationRenderNodes(animation))
+        {
+            if(!node || node->m_VertexDeformationState.poseSource!=animation ||
+                !node->HasValidSkeletalSkinningResources() || !node->IsEnabled() || node->m_TransfromIndex<0)continue;
+            const auto& transforms=fixture.device.GetCurrentRenderSceneSnapshot().transforms;
+            if(std::none_of(transforms.begin(),transforms.end(),[&](const auto& transform)
+                {return transform.transformSlot==static_cast<std::uint32_t>(node->m_TransfromIndex);}))continue;
+            const auto role=node->GetNodeType();
+            if(role==OPAQUE_NODE || role==HAIR_NODE || role==FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE)
+            {target=node;break;}
+        }
+        if(target)break;
+    }
+    Check(target!=nullptr,"Skin owner fixture requires a loaded enabled Common node with native skin resources");
+    SkinDescriptorObservation observation;
+    observation.original=VansGraphics::vkUpdateDescriptorSets;
+    Check(activeSkinDescriptorObservation.load()==nullptr,"Another skin descriptor observer is active");
+    const bool enabled=target->IsEnabled();
+    struct Restore
+    {
+        ScenePreviewFixture& fixture;VansRenderNode& node;bool enabled;PFN_vkUpdateDescriptorSets original;
+        ~Restore()
+        {
+            fixture.renderer.WaitForIdle();
+            VansGraphics::vkUpdateDescriptorSets=original;
+            activeSkinDescriptorObservation.store(nullptr,std::memory_order_release);
+            node.SetEnabled(enabled);
+        }
+    } restore{fixture,*target,enabled,observation.original};
+    activeSkinDescriptorObservation.store(&observation,std::memory_order_release);
+    VansGraphics::vkUpdateDescriptorSets=&ObserveSkinDescriptorUpdates;
+    class DirtySkinDescriptors final : public IVansRenderThreadTransaction
+    {
+    public:
+        explicit DirtySkinDescriptors(VansRenderNode& renderNode):node(renderNode){}
+        bool Execute(VansGraphicsDevice& backend) override
+        {
+            if(!backend.WaitForIdle())return false;
+            node.MarkDescriptorSetsDirty();return true;
+        }
+    private:VansRenderNode& node;
+    };
+    const auto markDirty=[&]
+    {
+        Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<DirtySkinDescriptors>(*target)),
+            "Skin descriptor resource preparation transaction failed");
+    };
+    const auto currentSet=[&]
+    {
+        std::vector<VkDescriptorSetLayout> layouts;std::vector<VkDescriptorSet> sets;
+        Check(target->CopyProjectDrawBindings(layouts,sets) && sets.size()>3 && sets[3]!=VK_NULL_HANDLE,
+            "Common draw did not publish its current-slot native deformation descriptor");
+        return sets[3];
+    };
+    std::uint32_t nativeWrites=0;
+    const auto verifyUpdated=[&]
+    {
+        const auto slot=fixture.device.GetFrameResourceSlot();
+        const auto set=currentSet();
+        const auto writes=observation.Capture();
+        auto& owner=*target->m_VertexDeformationState.gpuBinding;
+        const auto current=owner.GetCurrentPoseBuffer(slot).GetNativeBuffer();
+        const auto previous=owner.GetPreviousPoseBuffer(slot).GetNativeBuffer();
+        const auto has=[&](std::uint32_t binding,VkBuffer buffer)
+        {return std::any_of(writes.begin(),writes.end(),[&](const auto& write)
+            {return write.set==set && write.binding==binding && write.buffer==buffer;});};
+        Check(has(VERTEX_DEFORMATION_BINDING_BONE_SSBO,current) &&
+            has(VERTEX_DEFORMATION_BINDING_PREVIOUS_BONE_SSBO,previous),
+            "Enabled animation owner did not write its current-slot native pose buffers to the public draw binding");
+        nativeWrites+=static_cast<std::uint32_t>(std::count_if(writes.begin(),writes.end(),
+            [&](const auto& write){return write.set==set;}));
+        return set;
+    };
+    markDirty();
+    const auto frames=fixture.device.GetEffectiveFramesInFlight();
+    std::vector<bool> seen(VansCommandRecordingConfig::MaximumFramesInFlight,false);
+    for(std::uint32_t i=0;i<frames;++i)
+    {
+        observation.Reset();SubmitPreviewFrame(fixture,"skin-owner-slot");verifyUpdated();
+        seen.at(fixture.device.GetFrameResourceSlot())=true;
+    }
+    Check(static_cast<std::uint32_t>(std::count(seen.begin(),seen.end(),true))==frames,
+        "Skin owner fixture did not visit every active frame slot");
+    target->SetEnabled(false);markDirty();observation.Reset();
+    SubmitPreviewFrame(fixture,"skin-owner-disabled");
+    const auto disabledSet=currentSet();const auto disabledWrites=observation.Capture();
+    Check(std::none_of(disabledWrites.begin(),disabledWrites.end(),
+        [&](const auto& write){return write.set==disabledSet;}),"Disabled animation member rewrote native descriptors");
+    target->SetEnabled(true);bool pendingSlotUpdated=false;
+    for(std::uint32_t i=0;i<frames;++i)
+    {
+        observation.Reset();SubmitPreviewFrame(fixture,"skin-owner-reenabled");
+        pendingSlotUpdated=verifyUpdated()==disabledSet || pendingSlotUpdated;
+    }
+    Check(pendingSlotUpdated,"Reenabled animation member lost the disabled slot's pending native descriptor update");
+    std::cout<<"SKIN_OWNER_FRAME_UPDATES_GPU_PASS active_slots="<<frames
+        <<" native_descriptor_writes="<<nativeWrites<<" disabled_writes=0 reenable_pending_slot=1\n";
 }
 
 struct PreviewSession
@@ -164,6 +310,14 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
         return graph;
     };
     const auto originalPostProcess = retarget ? targetPostProcess() : nlohmann::json{};
+    const auto finalComposition = [](const VansAnimationController& controller)
+    {
+        nlohmann::json graph;
+        if (const auto definition = controller.CloneFinalCompositionGraph()) definition->SerializeToJsonObject(graph);
+        return graph;
+    };
+    const auto originalFinalComposition = finalComposition(*target);
+    const bool originalFinalAfterProcedural = target->IsFinalCompositionAfterProcedural();
     const auto checkRetargetDefinition = [&]
     {
         if (!retarget) return;
@@ -188,6 +342,9 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
         Check(fixture.scene.BeginExternalAnimationEvaluation(node), "Preview retained its external owner");
         fixture.scene.EndExternalAnimationEvaluation(node);
         checkRetargetDefinition();
+        Check(finalComposition(*target) == originalFinalComposition &&
+            target->IsFinalCompositionAfterProcedural() == originalFinalAfterProcedural,
+            "Preview did not restore the target's final composition ownership/phase");
     };
     const auto created = fixture.api.CreateAnimationPreview(request);
     PreviewSession session{fixture.api, created.sessionId};
@@ -223,6 +380,11 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
     nlohmann::json definition;
     std::string error;
     Check(VansAnimatorIO::SerializeToJsonObject(*asset, definition, error), error);
+    if (retarget && asset->composeBeforeRetarget)
+        Check(finalComposition(*node->GetCharacterMotionController()).is_null() ==
+                (asset->FindFinalCompositionGraph() == nullptr) &&
+            finalComposition(*target) == originalFinalComposition,
+            "Retarget preview moved a Source-owned final composition onto the Target");
     AnimationPreviewDefinitionUpdate update;
     update.sessionId = session.id;
     update.revision = 1;
@@ -284,6 +446,41 @@ bool CheckPreviewTarget(ScenePreviewFixture& fixture, const nlohmann::json& enti
         std::cout << "[ScenePreviewGPU] MASK_PASS overlays=" << overlayMasks
             << " empty=full_body explicit_invalid=reject explicit_missing=reject recovery=actual\n";
     }
+    if (retarget)
+    {
+        // 同一真实预览依次切换 Source/Target 资源域；恒等图仍通过实际编译、交换与姿态发布。
+        auto ownershipDefinition = definition;
+        auto& graphs = ownershipDefinition["graphs"];
+        graphs.erase(std::remove_if(graphs.begin(),graphs.end(),[](const auto& graph)
+            { return graph.value("role","")=="finalComposition"; }),graphs.end());
+        graphs.push_back({{"id","preview-owner-final"},{"name","Preview owner final"},{"role","finalComposition"},
+            {"graph",{{"nodes",nlohmann::json::array({
+                {{"id",1},{"type","TargetPoseInput"},{"name","Input"},{"properties",nlohmann::json::object()}},
+                {{"id",2},{"type","Output"},{"name","Output"},{"properties",nlohmann::json::object()}}})},
+                {"links",nlohmann::json::array({{{"id",1},{"fromNode",1},{"fromPin",0},{"toNode",2},{"toPin",0}}})}}}});
+        ownershipDefinition["finalCompositionAfterProcedural"] = true;
+        std::uint64_t revision = 100;
+        for (const bool onSource : {true,false,true})
+        {
+            const auto previousPoseRevision = node->GetFinalPoseView().revision;
+            ownershipDefinition["composeBeforeRetarget"] = onSource;
+            update.revision = ++revision;
+            update.canonicalJson = ownershipDefinition.dump();
+            const auto changed = fixture.api.UpdateAnimationPreviewDefinition(update);
+            Check(changed.success,"Preview final composition owner switch failed: "+changed.message);
+            auto* source = node->GetCharacterMotionController();
+            Check(bool(source->CloneFinalCompositionGraph()) == onSource &&
+                (!onSource || source->IsFinalCompositionAfterProcedural()),
+                "Source final composition owner/phase differs from the authored policy");
+            Check(onSource ? finalComposition(*target) == originalFinalComposition :
+                bool(target->CloneFinalCompositionGraph()) && target->IsFinalCompositionAfterProcedural(),
+                "Target final composition owner/phase differs from the authored policy");
+            fixture.api.TickAnimationPreview(session.id,1.0f/60.0f);
+            Check(node->GetFinalPoseView().IsValid() && node->GetFinalPoseView().revision != previousPoseRevision,
+                "Final composition owner switch stopped publishing a target pose");
+        }
+        std::cout << "[ScenePreviewGPU] FINAL_COMPOSITION_OWNER_PASS source_target_source=1 phase=preserved\n";
+    }
     fixture.api.DestroyAnimationPreview(session.id);
     Check(!fixture.api.GetAnimationPreviewSnapshot(session.id).available, "Destroyed Preview still published a snapshot");
     session.id = 0;
@@ -323,9 +520,11 @@ void TestAnimationScenePreviewGpu(VansGraphics::VansVKDevice& device, const std:
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
     Check(!Vans::VansProjectManager::Get().IsProjectLoaded(), "Scene preview fixture requires an unopened project");
-    ScenePreviewFixture fixture(device);
+    auto fixtureOwner=std::make_unique<ScenePreviewFixture>(device);
+    auto& fixture=*fixtureOwner;
     const auto root = fixture.Load(projectRoot, {}, true);
     SubmitPreviewFrame(fixture, "baseline");
+    CheckSkinOwnerFrameUpdates(fixture);
     std::size_t direct = 0, retargeted = 0, failed = 0;
     for (const auto& entity : root.at("entities"))
     {
@@ -356,7 +555,421 @@ void TestAnimationDependencyPlanGpu(VansGraphics::VansVKDevice& device, const st
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
     Check(!Vans::VansProjectManager::Get().IsProjectLoaded(), "Dependency fixture requires an unopened project");
-    ScenePreviewFixture fixture(device);
+    auto fixtureOwner=std::make_unique<ScenePreviewFixture>(device);
+    auto& fixture=*fixtureOwner;
     const auto root = fixture.Load(projectRoot);
     CheckDependencyPlan(fixture, root);
+}
+
+
+void TestSplineIKSceneGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot)
+{
+    VANS_INIT_MAIN_THREAD();
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    auto owner = std::make_unique<VansTests::ScenePreviewFixture>(device);
+    auto& fixture = *owner;
+    nlohmann::json manifest;
+    std::ifstream(std::filesystem::path(projectRoot) / "test_manifest.json") >> manifest;
+    const auto root = fixture.Load(projectRoot, manifest.at("scene"), true);
+    auto* object = fixture.scene.FindObjectByGuid(manifest.at("fiber_entity_guid").get<std::string>());
+    auto* animation = object ? object->GetComponent<VansScriptAnimationComponent>() : nullptr;
+    Check(animation && animation->m_AnimNode, "Blender fiber was not assembled into an animation node");
+    auto* animationNode = animation->m_AnimNode;
+    Check(animationNode->GetSkeleton().FindBoneIndex("DEF_Fiber_24") >= 0, "Blender terminal joint was lost");
+    auto view = fixture.camera.CaptureView();
+    view.pose.position = glm::vec3(-3, 2.6f, -4.5f);
+    const glm::vec3 direction = glm::normalize(glm::vec3(0,1,0) - view.pose.position);
+    view.pose.rotationDegrees = {glm::degrees(std::asin(direction.y)), glm::degrees(std::atan2(direction.z, direction.x)), 0};
+    view.lens.fieldOfView = 40; view.lens.nearClip = .1f; view.lens.farClip = 100;
+    fixture.camera.ApplyView(view);
+    AnimationPreviewCreateRequest request;
+    request.targetKind = AnimationPreviewTargetKind::SceneAnimationComponent;
+    request.entityGuid = manifest.at("fiber_entity_guid");
+    request.animationComponentGuid = manifest.at("fiber_animation_component_guid");
+    request.animatorAssetGuid = manifest.at("animator_guid");
+    const auto created = fixture.api.CreateAnimationPreview(request);
+    Check(created.success, created.message);
+    const auto session = created.sessionId;
+    struct RestorePreview { EngineAPIImpl& api; AnimationPreviewSessionId id; ~RestorePreview() { api.DestroyAnimationPreview(id); } } restore{fixture.api,session};
+    Check(fixture.api.SetAnimationPreviewPlayback({session,false,1,false,0}), "Cannot pause Spline preview");
+    const std::filesystem::path output(outputRoot);
+    std::filesystem::create_directories(output / "frames");
+    nlohmann::json rows = nlohmann::json::array();
+    const glm::vec3 hidden[4] = {{0,0,.27f},{.4f,0,.30f},{1.5f,0,.27f},{4,0,.27f}};
+    const glm::vec3 extended[4] = {{0,0,.27f},{.1f,0,.85f},{-.18f,0,1.6f},{.1f,0,3.15f}};
+    const auto setFloat = [&](const char* name,float value)
+    {
+        AnimationPreviewParameterValue parameter;parameter.sessionId=session;parameter.name=name;parameter.floatValue=value;
+        Check(fixture.api.SetAnimationPreviewParameter(parameter),std::string("Cannot set ")+name);
+    };
+    float maxLengthError=0, minimumTipHeight=1000, maximumTipHeight=-1000;int solved=0;
+    for (int frame = 0; frame <= 420; ++frame)
+    {
+        const float t = float(frame) / 30;
+        float grow = t < 3 ? t/3 : (t > 11 ? (14-t)/3 : 1);
+        grow = grow*grow*(3-2*grow);
+        for (int i=0;i<4;++i)
+        {
+            glm::vec3 point=glm::mix(hidden[i],extended[i],grow);
+            if(i>0)point.x+=.06f*std::sin(t*1.5f+i+1)*grow;
+            AnimationPreviewParameterValue parameter;parameter.sessionId=session;parameter.name="FiberPoint"+std::to_string(i+1);
+            parameter.type=AnimationPreviewParameterType::Vector3;parameter.vectorValue={point.x,point.y,point.z};
+            Check(fixture.api.SetAnimationPreviewParameter(parameter),"Cannot set Spline point");
+        }
+        const float twist=t>5 && t<8 ? (t-5)/3*720 : (t>=8 && t<11 ? (11-t)/3*720 : 0);
+        setFloat("FiberTwist",twist);setFloat("FiberWeight",1);
+        fixture.api.TickAnimationPreview(session,0);
+        const auto snapshot=fixture.api.GetAnimationPreviewSnapshot(session);
+        const auto rig=fixture.api.GetAnimationPreviewRigSnapshot(session);
+        Check(snapshot.available && snapshot.compiled,snapshot.diagnostic);
+        Check(rig.constraintDiagnostics.empty(),rig.constraintDiagnostics.empty()?"":rig.constraintDiagnostics.front());
+        const auto* records=animationNode->GetController()->GetProceduralDebugRecords();
+        Check(records && !records->empty() && records->front().result.status==VansProceduralSolverStatus::Solved,
+            "Spline did not solve the growth/sway/twist sequence");
+        ++solved;
+        const auto& model=animationNode->GetController()->GetCachedGlobalTransforms();
+        const auto& skeleton=animationNode->GetSkeleton();
+        const auto tip = glm::vec3(model[skeleton.FindBoneIndex("DEF_Fiber_24")][3]);
+        minimumTipHeight=std::min(minimumTipHeight,tip.z);
+        maximumTipHeight=std::max(maximumTipHeight,tip.z);
+        if(frame==0 || frame==420)Check(tip.z < .4f,"Fiber did not retract into its reserve");
+        if(frame==90)Check(tip.z > 1.4f,"Paused preview parameter edits did not grow the actual pose");
+        for(int i=1;i<25;++i)
+        {
+            const int a=skeleton.FindBoneIndex("DEF_Fiber_"+(i<10?std::string("0"):std::string{})+std::to_string(i));
+            const int b=skeleton.bones[a].parentIndex;
+            maxLengthError=std::max(maxLengthError,std::abs(glm::distance(glm::vec3(model[a][3]),glm::vec3(model[b][3]))-.1f));
+        }
+        SubmitPreviewFrame(fixture,"spline");
+        char file[40];std::snprintf(file,sizeof(file),"frame_%04d.ppm",frame);
+        Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output/"frames"/file)),"Native Spline capture failed");
+        if(frame%30==0)rows.push_back({{"frame",frame},{"time",t},{"growth",grow},{"twist",twist},{"actualTipModel",{tip.x,tip.y,tip.z}}});
+    }
+    Check(maxLengthError < .0001f,"Imported fiber changed bone length");
+    Check(maximumTipHeight-minimumTipHeight>1.4f,"Native fiber pose did not animate");
+    std::ofstream(output/"native_result.json")<<nlohmann::json({{"status","PASS"},{"frames",solved},{"fps",30},
+        {"producer","ForestEngine native Scene, AnimationPreview, Spline solver, skinning and final display"},
+        {"maxBoneLengthErrorMeters",maxLengthError},{"tipHeightRangeMeters",maximumTipHeight-minimumTipHeight},
+        {"rows",rows},{"growthMethod","fixed-length emergence through occluding outlet"}}).dump(2);
+    std::cout<<"SPLINE_IK_NATIVE_PASS frames="<<solved<<" maxLengthError="<<maxLengthError<<'\n';
+}
+
+void TestGameFiberSceneGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot)
+{
+    VANS_INIT_MAIN_THREAD();
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    auto owner=std::make_unique<ScenePreviewFixture>(device);
+    auto& fixture=*owner;
+    nlohmann::json manifest;
+    std::ifstream(std::filesystem::path(projectRoot)/"game_fiber_manifest.json")>>manifest;
+    fixture.Load(projectRoot,manifest.at("scene"),true,RuntimeSceneLoadMode::Editor);
+    auto view=fixture.camera.CaptureView();
+    view.pose.position={4.2f,1.8f,-.15f};
+    const auto direction=glm::normalize(glm::vec3(0,1.1f,0)-view.pose.position);
+    view.pose.rotationDegrees={glm::degrees(std::asin(direction.y)),glm::degrees(std::atan2(direction.z,direction.x)),0};
+    view.lens.fieldOfView=44;view.lens.nearClip=.1f;fixture.camera.ApplyView(view);
+    std::vector<VansAnimationNode*> nodes;
+    std::vector<VansLuaScriptComponent*> scripts;
+    std::vector<VansScriptRenderComponent*> renders;
+    for(const auto& actor:manifest.at("actors"))
+    {
+        auto* object=fixture.scene.FindObjectByGuid(actor.at("guid"));
+        Check(object!=nullptr,"Game fiber entity missing");
+        auto* script=object->GetComponent<VansLuaScriptComponent>();
+        auto* animation=object->GetComponent<VansScriptAnimationComponent>();
+        Check(script && animation && animation->m_AnimNode,"Game fiber component missing");
+        if(!script->m_IsValid)Check(script->Instantiate(),"Game fiber Lua instantiate failed");
+        script->Enable();
+        scripts.push_back(script);nodes.push_back(animation->m_AnimNode);
+        renders.push_back(object->GetComponent<VansScriptRenderComponent>());
+        Check(fixture.scene.BeginExternalAnimationEvaluation(nodes.back()),"Cannot own deterministic fiber sampling");
+    }
+    struct RestoreSampling { ScenePreviewFixture& fixture;std::vector<VansAnimationNode*>& nodes;
+        ~RestoreSampling(){for(auto* node:nodes)fixture.scene.EndExternalAnimationEvaluation(node);} } restore{fixture,nodes};
+    const std::filesystem::path output(outputRoot);std::filesystem::create_directories(output/"frames");
+    nlohmann::json rows=nlohmann::json::array();std::unordered_set<std::string> phases;
+    float maximumLengthError=0,residueMotion=0,stoppedPoseDifference=0,wrapWinding=0;std::string previousPhase;
+    glm::vec3 residueTip(0);std::vector<glm::mat4> stoppedPose;
+    for(int frame=0;frame<=768;++frame)
+    {
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+        for(auto* script:scripts)
+        {
+            script->CallUpdate(frame?1.f/24:0);
+            Check(script->m_State!=VansLuaScriptState::Faulted,"Game fiber Lua faulted");
+        }
+        for(auto* node:nodes)
+        {
+            Check(fixture.scene.EvaluateExternalAnimationStep(node,0),"Game fiber pose evaluation failed");
+            const auto* records=node->GetController()->GetProceduralDebugRecords();
+            Check(records && !records->empty(),"Game fiber solver debug missing");
+            const auto actorIndex=std::find(nodes.begin(),nodes.end(),node)-nodes.begin();
+            const auto expected=renders[actorIndex]->IsEnabled()?VansProceduralSolverStatus::Solved:VansProceduralSolverStatus::NoEffect;
+            Check(records->front().result.status==expected,
+                "frame="+std::to_string(frame)+" actor="+std::to_string(actorIndex)+": "+records->front().diagnostic);
+            const auto& skeleton=node->GetSkeleton();const auto& model=node->GetController()->GetCachedGlobalTransforms();
+            for(int joint=1;joint<25;++joint)
+            {
+                const int index=skeleton.FindBoneIndex("DEF_Fiber_"+(joint<10?std::string("0"):std::string{})+std::to_string(joint));
+                Check(index>=0,"Game fiber terminal/hierarchy lost");
+                maximumLengthError=std::max(maximumLengthError,std::abs(glm::distance(glm::vec3(model[index][3]),
+                    glm::vec3(model[skeleton.bones[index].parentIndex][3]))-.1f));
+            }
+        }
+        auto* lua=fixture.scripts.GetLuaState();lua_rawgeti(lua,LUA_REGISTRYINDEX,scripts.front()->m_InstanceRef);
+        lua_getfield(lua,-1,"phase");const std::string phase=lua_tostring(lua,-1);lua_pop(lua,2);phases.insert(phase);
+        const bool cut=phase=="root_sever";
+        Check(renders[0]->IsEnabled()!=cut && renders[1]->IsEnabled()==cut && renders[2]->IsEnabled()==cut,
+            "Cut/full mesh component state mismatch");
+        const auto& mainPose=nodes[0]->GetController()->GetCachedGlobalTransforms();
+        const auto tip=glm::vec3(mainPose[nodes[0]->GetSkeleton().FindBoneIndex("DEF_Fiber_24")][3]);
+        if(frame==576)residueTip=tip;
+        if(frame==600)residueMotion=glm::distance(residueTip,tip);
+        if(frame==696)stoppedPose=mainPose;
+        if(frame==768)for(std::size_t bone=0;bone<mainPose.size();++bone)
+            for(int column=0;column<4;++column)for(int row=0;row<4;++row)
+                stoppedPoseDifference=std::max(stoppedPoseDifference,std::abs(mainPose[bone][column][row]-stoppedPose[bone][column][row]));
+        if(frame==216)
+        {
+            const auto& skeleton=nodes[0]->GetSkeleton();const auto& model=nodes[0]->GetController()->GetCachedGlobalTransforms();int aroundArm=0;float previousAngle=0;
+            for(int i=0;i<25;++i)
+            {
+                const auto p=glm::vec3(model[skeleton.FindBoneIndex("DEF_Fiber_"+(i<10?std::string("0"):std::string{})+std::to_string(i))][3]);
+                if(std::abs(glm::length(glm::vec2(p.x-.8f,p.z-.95f))-.18f)<.06f)
+                {
+                    const float angle=std::atan2(p.z-.95f,p.x-.8f);
+                    if(aroundArm)wrapWinding+=std::remainder(angle-previousAngle,2*glm::pi<float>());
+                    previousAngle=angle;++aroundArm;
+                }
+            }
+            Check(aroundArm>=5 && wrapWinding>4.8f,"Actual fiber did not wind around the authored arm path");
+            auto close=view;close.pose.position={1.5f,1.4f,.65f};
+            const auto look=glm::normalize(glm::vec3(-.2f,.97f,0)-close.pose.position);
+            close.pose.rotationDegrees={glm::degrees(std::asin(look.y)),glm::degrees(std::atan2(look.z,look.x)),0};
+            fixture.camera.ApplyView(close);SubmitPreviewFrame(fixture,"game-fiber-wrap-closeup");
+            Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output/"wrap_closeup.ppm")),"Wrap closeup capture failed");
+            fixture.camera.ApplyView(view);
+        }
+        SubmitPreviewFrame(fixture,"game-fiber");char name[40];std::snprintf(name,sizeof(name),"frame_%04d.ppm",frame);
+        Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output/"frames"/name)),"Game fiber capture failed");
+        if(phase!=previousPhase || frame%24==0)
+        {
+            rows.push_back({{"frame",frame},{"time",float(frame)/24},{"phase",phase},{"intactVisible",renders[0]->IsEnabled()},
+                {"rootVisible",renders[1]->IsEnabled()},{"distalVisible",renders[2]->IsEnabled()}});
+            previousPhase=phase;
+        }
+    }
+    Check(phases.size()==10 && maximumLengthError<.0001f,"Game fiber phases/length failed");
+    Check(residueMotion>.0001f && stoppedPoseDifference<.000001f,"Residue micro-motion/main shutdown behavior failed");
+    std::ofstream(output/"native_result.json")<<nlohmann::json({{"status","PASS"},{"frames",769},{"fps",24},
+        {"phases",phases},{"maxBoneLengthErrorMeters",maximumLengthError},{"residueTipMotionMeters",residueMotion},
+        {"stoppedPoseMaxDifference",stoppedPoseDifference},{"wrapWindingRadians",wrapWinding},{"rows",rows},
+        {"scope","project Lua -> existing component enable + Spline IK -> ordinary skinning; no physics or gameplay hit testing"}}).dump(2);
+    std::cout<<"GAME_FIBER_NATIVE_PASS frames=769 phases="<<phases.size()<<" lengthError="<<maximumLengthError<<'\n';
+}
+
+// 项目级验收：同一 Scene loader、运行调度器、Lua、CCT、Combat、动画与显示读回。
+void TestLightGoesOnLightingGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot)
+{
+    // The explicit off/blackout stages may correctly produce an all-black image.
+    // Keep the generic Editor acceptance capture's non-black guard unchanged.
+    class CaptureLightingFrame final : public VansGraphics::IVansRenderThreadTransaction
+    {
+    public:
+        explicit CaptureLightingFrame(std::filesystem::path path):path(std::move(path)){}
+        bool Execute(VansGraphics::VansGraphicsDevice& backend) override
+        {
+            VansGraphics::VansDisplayCapture capture;std::string error;
+            Check(backend.CaptureFinalDisplay(capture,error),error);
+            Check(capture.width&&capture.height&&capture.rgb.size()==size_t(capture.width)*capture.height*3,"Invalid lighting capture dimensions");
+            std::ofstream file(path,std::ios::binary);file<<"P6\n"<<capture.width<<' '<<capture.height<<"\n255\n";
+            file.write(reinterpret_cast<const char*>(capture.rgb.data()),std::streamsize(capture.rgb.size()));
+            Check(bool(file),"Lighting image write failed");
+            // Read the accepted backend publication, without modifying renderer
+            // state: distinguish stale caster bounds from atlas/draw problems.
+            if(auto* device=dynamic_cast<VansVKDevice*>(&backend))
+            {
+                // The offscreen contract starts with a square device. Project
+                // output can be widescreen, so prove the submitted projection
+                // matches the captured pixels before using them for art review.
+                const auto& camera=device->GetCameraData();
+                const float submittedAspect=std::abs(camera.projectionMatrix[1][1]/camera.projectionMatrix[0][0]);
+                const float displayAspect=float(capture.width)/float(capture.height);
+                Check(std::abs(submittedAspect-displayAspect)<0.001f,"Lighting capture projection/display aspect mismatch");
+                auto cameraPath=path;cameraPath.replace_extension(".camera.json");
+                auto projection=nlohmann::json::array(),view=nlohmann::json::array();
+                for(int column=0;column<4;++column)
+                {
+                    const auto p=camera.projectionMatrix[column],v=camera.viewMatrix[column];
+                    projection.push_back({p.x,p.y,p.z,p.w});view.push_back({v.x,v.y,v.z,v.w});
+                }
+                std::ofstream(cameraPath)<<nlohmann::json({{"submittedAspect",submittedAspect},{"displayWidth",capture.width},{"displayHeight",capture.height},
+                    {"projectionColumnMajor",projection},{"viewColumnMajor",view},{"scope","Actual accepted GPU camera, not authoring camera intent"}}).dump(2);
+                const auto& s=device->GetCurrentRenderSceneSnapshot();
+                auto casters=nlohmann::json::array(),transforms=nlohmann::json::array();
+                auto draws=nlohmann::json::array(),jobs=nlohmann::json::array();
+                const auto vec=[](const glm::vec3& v){return nlohmann::json::array({v.x,v.y,v.z});};
+                for(const auto& c:s.shadowCasters)casters.push_back({{"proxy",MakeRenderProxyStableId(c.proxy)},
+                    {"min",vec(c.bounds.aabb.min)},{"max",vec(c.bounds.aabb.max)},{"hasBounds",c.hasBounds},
+                    {"contentRevision",c.contentRevision},{"updateRevision",c.updateRevision},{"dynamic",c.dynamic}});
+                for(const auto& t:s.transforms)transforms.push_back({{"proxy",MakeRenderProxyStableId(t.proxy)},
+                    {"slot",t.transformSlot},{"position",vec(glm::vec3(t.position))},{"scale",vec(glm::vec3(t.scale))}});
+                for(const auto& d:s.shadowDraws)draws.push_back({{"proxy",MakeRenderProxyStableId(d.proxy)},
+                    {"casterIndex",d.casterIndex},{"transformIndex",d.transformIndex},{"order",d.stableOrder},
+                    {"punctualBinding",d.punctualResourceBinding!=nullptr},{"worldStatic",d.worldStaticEligible}});
+                for(const auto& j:s.punctualShadowJobs)
+                {auto handles=nlohmann::json::array();for(const auto h:j.casterHandles)handles.push_back(MakeRenderProxyStableId(h));
+                    jobs.push_back({{"gpuLightIndex",j.gpuLightIndex},{"face",j.faceIndex},{"casters",std::move(handles)}});}
+                auto diagnostic=path;diagnostic.replace_extension(".publication.json");
+                std::ofstream(diagnostic)<<nlohmann::json({{"sceneEpoch",s.sceneEpoch},{"casters",std::move(casters)},
+                    {"transforms",std::move(transforms)},{"draws",std::move(draws)},{"jobs",std::move(jobs)}}).dump(2);
+            }
+            return true;
+        }
+    private:
+        std::filesystem::path path;
+    };
+    VANS_INIT_MAIN_THREAD();
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    auto owner=std::make_unique<ScenePreviewFixture>(device);auto& fixture=*owner;
+    fixture.Load(projectRoot,"Scenes/LightingVerification.json",true,RuntimeSceneLoadMode::Runtime);
+    fixture.camera.SetAspectRatio(device.GetAspectRatio());
+    fixture.services.StartSimulation();VansTimer::SetTimePaused(false);VansTimer::Reset();
+    Vans::VansSceneRuntimeFramePort port(&fixture.scene,&fixture.scripts);
+    const Vans::VansRuntimeFramePolicy policy{true,true,true,true};
+    const std::filesystem::path output(outputRoot);std::filesystem::create_directories(output);
+    auto* lua=fixture.scripts.GetLuaState();std::string stage,previous,capturedStage,failure;int frames=0;bool done=false;
+    nlohmann::json samples=nlohmann::json::array(),shadowDebug=nlohmann::json::object();
+    const auto start=std::chrono::steady_clock::now();auto next=start;
+    try
+    {
+        while(std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()<220)
+        {
+            next+=std::chrono::milliseconds(42);std::this_thread::sleep_until(next);VansTimer::Update();
+            Vans::VansRuntimeFrameScheduler::RunGameplay(port,nullptr,policy,{VansTimer::GetDeltaTime()});
+            Check(fixture.renderer.BeginFrame(fixture.camera)&&bool(fixture.renderer.SubmitFrame())&&fixture.renderer.WaitForIdle(),"Lighting render failed");
+            for(auto* object:fixture.scene.GetSceneObjects())for(auto* component:object->GetComponents())
+                if(auto* script=dynamic_cast<VansLuaScriptComponent*>(component))Check(script->m_State!=VansLuaScriptState::Faulted,"Lighting script fault: "+object->m_ObjectName);
+            Check(luaL_dostring(lua,"return __sliceLighting.stage, __sliceLighting.done, __sliceLighting.captureReady")==LUA_OK,"Lighting observation failed");
+            stage=lua_tostring(lua,-3);done=lua_toboolean(lua,-2)!=0;const bool captureReady=lua_toboolean(lua,-1)!=0;lua_pop(lua,3);
+            if(stage!=previous){std::cout<<"[SliceLightingNative] "<<stage<<'\n';previous=stage;}
+            // One settled readback per stage. Repeated full-display drains were
+            // extending the capture wall time without adding distinct evidence.
+            if(captureReady&&capturedStage!=stage&&!done)
+            {
+                Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<CaptureLightingFrame>(output/(stage+".ppm"))),"Lighting capture failed");
+                samples.push_back({{"frame",frames},{"stage",stage}});
+                capturedStage=stage;
+                const auto debug=fixture.api.GetPunctualShadowDebugSnapshot();
+                if(debug.available)
+                {
+                    auto lights=nlohmann::json::array();
+                    for(const auto& light:debug.lights)lights.push_back({{"gpuIndex",light.gpuLightIndex},{"kind",static_cast<int>(light.lightKind)},
+                        {"state",light.runtimeState},{"displayMode",static_cast<int>(light.displayMode)},{"policy",light.policy},
+                        {"activeResolution",light.activeResolution},{"validFaces",light.validFaceMask},{"staleFrames",light.staleFrames},
+                        {"atlasIndex",light.atlasViews.empty()?-1:static_cast<int>(light.atlasViews.front().atlasIndex)},
+                        {"lastRenderedFrame",light.lastRenderedFrame}});
+                    shadowDebug[stage]={{"frame",debug.frameIndex},{"residentLights",debug.residentLights},{"fallbackLights",debug.fallbackLights},{"lights",std::move(lights)}};
+                }
+            }
+            ++frames;if(done)break;
+        }
+        Check(done,"Lighting sequence timed out");
+    }
+    catch(const std::exception& error){failure=error.what();}
+    std::ofstream(output/"native_result.json")<<nlohmann::json({{"status",failure.empty()?"CAPTURED":"FAIL"},{"error",failure},{"frames",frames},{"samples",samples},{"shadowDebug",shadowDebug},
+        {"scope","production Script/Transform/frame publication and GPU images; image difference checks and visual review are separate"}}).dump(2);
+    fixture.services.PauseSimulation();Check(failure.empty(),failure);
+    std::cout<<"LIGHT_GOES_ON_LIGHTING_NATIVE_CAPTURED frames="<<frames<<'\n';
+}
+
+void TestLightGoesOnSliceGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot)
+{
+    VANS_INIT_MAIN_THREAD();
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    auto owner=std::make_unique<ScenePreviewFixture>(device);auto& fixture=*owner;
+    fixture.Load(projectRoot,"Scenes/Verification.json",true,RuntimeSceneLoadMode::Runtime);
+    fixture.services.StartSimulation();VansTimer::SetTimePaused(false);VansTimer::Reset();
+    Vans::VansSceneRuntimeFramePort port(&fixture.scene,&fixture.scripts);
+    const Vans::VansRuntimeFramePolicy policy{true,true,true,true};
+    const std::filesystem::path output(outputRoot);std::filesystem::create_directories(output/"frames");
+    auto* lua=fixture.scripts.GetLuaState();
+    auto stringValue=[&](const char* expression){Check(luaL_dostring(lua,expression)==LUA_OK,"Slice state observation failed");
+        const std::string value=lua_tostring(lua,-1)?lua_tostring(lua,-1):"";lua_pop(lua,1);return value;};
+    auto boolValue=[&](const char* expression){Check(luaL_dostring(lua,expression)==LUA_OK,"Slice boolean observation failed");
+        const bool value=lua_toboolean(lua,-1)!=0;lua_pop(lua,1);return value;};
+    const auto started=std::chrono::steady_clock::now();auto nextFrame=started;
+    nlohmann::json rows=nlohmann::json::array();std::unordered_set<std::string> phases;
+    std::string previousPhase,previousStage;std::string failure;bool done=false;int frame=0,captures=0;
+    float maximumLengthError=0;std::vector<glm::mat4> stoppedPose;float stoppedDifference=0;
+    try
+    {
+        while(std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count()<300)
+        {
+            nextFrame+=std::chrono::milliseconds(42);std::this_thread::sleep_until(nextFrame);
+            VansTimer::Update();const auto dt=VansTimer::GetDeltaTime();
+            Vans::VansRuntimeFrameScheduler::RunGameplay(port,nullptr,policy,{dt});
+            Check(fixture.renderer.BeginFrame(fixture.camera)&&bool(fixture.renderer.SubmitFrame())&&fixture.renderer.WaitForIdle(),"Slice render submission failed");
+            const auto phase=stringValue("return require('slice_state').phase");
+            const auto stage=stringValue("return __sliceVerify and __sliceVerify.stage or 'starting'");
+            Check(boolValue("return not __sliceVerify or not __sliceVerify.observe_post_frame or __sliceVerify.observe_post_frame()"),"Post-frame fiber observation failed");
+            phases.insert(phase);
+            for(auto* object:fixture.scene.GetSceneObjects())
+                for(auto* component:object->GetComponents())
+                    if(auto* script=dynamic_cast<VansLuaScriptComponent*>(component))
+                        Check(script->m_State!=VansLuaScriptState::Faulted,"Lua fault in "+object->m_ObjectName);
+            for(auto* node:fixture.scene.GetAnimationNodes())
+            {
+                const bool palm = node->GetSkeleton().FindBoneIndex("Fiber_00") >= 0;
+                if(!palm && node->GetSkeleton().FindBoneIndex("DEF_Fiber_00")<0)continue;
+                const auto* debug=node->GetController()->GetProceduralDebugRecords();
+                if(debug)for(const auto& record:*debug)
+                    Check((record.result.status==VansProceduralSolverStatus::Solved || record.result.status==VansProceduralSolverStatus::NoEffect) && record.diagnostic.empty(),"Fiber solve did not commit: "+record.diagnostic);
+                const auto& pose=node->GetController()->GetCachedGlobalTransforms();const auto& skeleton=node->GetSkeleton();
+                for(int joint=1;joint<(palm?61:25);++joint)
+                {
+                    char a[32],b[32];std::snprintf(a,sizeof(a),palm?"Fiber_%02d":"DEF_Fiber_%02d",joint-1);std::snprintf(b,sizeof(b),palm?"Fiber_%02d":"DEF_Fiber_%02d",joint);
+                    const int ia=skeleton.FindBoneIndex(a),ib=skeleton.FindBoneIndex(b);
+                    if(ia>=0&&ib>=0)maximumLengthError=std::max(maximumLengthError,std::abs(glm::length(glm::vec3(pose[ib][3]-pose[ia][3]))-(palm?.04f:.1f)));
+                }
+                if(stage=="stopped")
+                {
+                    if(stoppedPose.empty())stoppedPose=pose;
+                    else if(stoppedPose.size()==pose.size())for(size_t i=0;i<pose.size();++i)
+                        for(int c=0;c<4;++c)for(int r=0;r<4;++r)stoppedDifference=std::max(stoppedDifference,std::abs(stoppedPose[i][c][r]-pose[i][c][r]));
+                    break;
+                }
+            }
+            const double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+            if(frame%2==0)
+            {
+                char name[64];std::snprintf(name,sizeof(name),"frame_%05d.ppm",captures++);
+                Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output/"frames"/name)),"Slice capture failed");
+                rows.push_back({{"time",elapsed},{"phase",phase},{"stage",stage},{"image",name}});
+            }
+            if(phase!=previousPhase||stage!=previousStage)
+            {
+                Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output/(std::to_string(frame)+"_"+phase+"_"+stage+".ppm"))),"Slice phase capture failed");
+                std::cout<<"[SliceNative] frame="<<frame<<" phase="<<phase<<" stage="<<stage<<'\n';
+                previousPhase=phase;previousStage=stage;
+            }
+            ++frame;done=boolValue("return __sliceVerify and __sliceVerify.done");if(done)break;
+        }
+        Check(done,"Slice verification did not complete its real input/shot/reset sequence");
+        for(const char* phase:{"attack","wrap","tear","escape","body_recoil","root_sever","reconnect","cover","lever","invert","residue_alive","failed"})
+            Check(phases.count(phase)!=0,std::string("Missing actual encounter phase: ")+phase);
+        Check(maximumLengthError<.001f,"Slice changed fixed fiber bone length");
+        Check(boolValue("return __sliceVerify.rootFirstProtected and __sliceVerify.rootShots==2"),"Supply did not require two actual root impacts");
+        Check(boolValue("return __sliceVerify.multiInstances==6 and __sliceVerify.socketMaxError<.005"),"Palm instances lost their hand attachment");
+        Check(boolValue("return __sliceVerify.targetLossPass and __sliceVerify.failureRetry"),"Target loss or failure retry was not accepted");
+        Check(boolValue("return __sliceVerify.missPass and __sliceVerify.hands.l and __sliceVerify.hands.r"),"Miss or both palm attacks were not accepted");
+        Check(boolValue("return (__sliceVerify.wrapRadians or 0)>5 and (__sliceVerify.wrapJoints or 0)>10"),"Fixed-length fibers did not coil around the forearm");
+    }
+    catch(const std::exception& error){failure=error.what();}
+    std::ofstream(output/"native_result.json")<<nlohmann::json({{"status",failure.empty()?"PASS":"FAIL"},{"error",failure},
+        {"frames",frame},{"captures",captures},{"phases",phases},{"maximumBoneLengthErrorMeters",maximumLengthError},
+        {"stoppedPoseDifference",stoppedDifference},{"rows",rows},
+        {"scope","production runtime scheduler and project Lua; synthetic controller inputs and isolated checkpoint teleports, actual Combat hits; not a continuous manual playthrough"}}).dump(2);
+    fixture.services.PauseSimulation();Check(failure.empty(),failure);
+    std::cout<<"LIGHT_GOES_ON_SLICE_NATIVE_PASS frames="<<frame<<" captures="<<captures<<'\n';
 }

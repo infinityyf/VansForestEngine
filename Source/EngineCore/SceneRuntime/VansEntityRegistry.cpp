@@ -4,6 +4,10 @@
 
 namespace Vans
 {
+void VansEntityRegistry::PublishSourceChange(VansRuntimeSourceChangeKind kind, VansEntityHandle entity)
+{
+    if (m_SourceChangeObserver) m_SourceChangeObserver({kind, entity, {}});
+}
 VansEntityHandle VansEntityRegistry::CreateEntity(const VansEntityCreateDesc& desc)
 {
 	std::uint32_t index = VansInvalidRuntimeIndex;
@@ -34,6 +38,7 @@ VansEntityHandle VansEntityRegistry::CreateEntity(const VansEntityCreateDesc& de
 
 	if (desc.parent.IsValid())
 		SetParent(handle, desc.parent);
+	PublishSourceChange(VansRuntimeSourceChangeKind::EntityCreated, handle);
 	return handle;
 }
 
@@ -67,6 +72,7 @@ bool VansEntityRegistry::DestroyEntity(VansEntityHandle entity, VansDestroyChild
 	m_FreeSlots.push_back(entity.index);
 	--m_AliveCount;
 	++m_LookupRevision;
+	PublishSourceChange(VansRuntimeSourceChangeKind::EntityDestroyed, entity);
 	return true;
 }
 
@@ -111,6 +117,7 @@ bool VansEntityRegistry::SetParent(VansEntityHandle child, VansEntityHandle pare
 	if (parent.IsValid())
 		Edit(parent)->children.push_back(child);
 	RefreshHierarchyActive(child);
+	PublishSourceChange(VansRuntimeSourceChangeKind::EntityHierarchy, child);
 	return true;
 }
 
@@ -119,6 +126,7 @@ bool VansEntityRegistry::SetSelfActive(VansEntityHandle entity, bool active)
 	VansEntityRecord* record = Edit(entity);
 	if (!record)
 		return false;
+	if (record->selfActive == active) return true;
 	record->selfActive = active;
 	RefreshHierarchyActive(entity);
 	return true;
@@ -173,6 +181,7 @@ void VansEntityRegistry::Clear()
 		m_FreeSlots.push_back(static_cast<std::uint32_t>(index - 1));
 	}
 	m_AliveCount = 0;
+	PublishSourceChange(VansRuntimeSourceChangeKind::EntitiesCleared);
 }
 
 void VansEntityRegistry::RemoveFromParent(VansEntityHandle entity)
@@ -195,7 +204,10 @@ void VansEntityRegistry::RefreshHierarchyActive(VansEntityHandle entity)
 	if (!record)
 		return;
 	const VansEntityRecord* parent = Get(record->parent);
-	record->hierarchyActive = record->selfActive && (!parent || parent->hierarchyActive);
+	const bool active = record->selfActive && (!parent || parent->hierarchyActive);
+    const bool changed = record->hierarchyActive != active;
+    record->hierarchyActive = active;
+    if (changed) PublishSourceChange(VansRuntimeSourceChangeKind::EntityActivity, entity);
 	const std::vector<VansEntityHandle> children = record->children;
 	for (VansEntityHandle child : children)
 		RefreshHierarchyActive(child);

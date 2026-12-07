@@ -21,6 +21,7 @@
 #include <array>
 #include <filesystem>
 #include <memory>
+#include <limits>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -205,10 +206,13 @@ bool VansSceneProjectResourceBuilder::LoadShadersFromRegistry(VansScene& scene,
 	const bool loaded = manager.LoadAll(pathPrefix, shaderCache.path, device);
 	if (!loaded)
 		return false;
+    std::string worldShadowError;
+    if(!scene.PrepareWorldShadowShaders(worldShadowError))
+    {
+        VANS_LOG_ERROR("[SceneResources] " << worldShadowError);
+        return false;
+    }
 
-    // Populate VansScene shader assets for backward compatibility with
-    // scene shader lookups used by material-pass binding.
-    scene.SyncShaderAssetsFromShaderManager();
 	return true;
 }
 
@@ -221,13 +225,10 @@ bool VansSceneProjectResourceBuilder::RegisterTextureStream(VansScene& scene, Va
     if (!location || request.streamFallback == Fallback::None)
         return false;
 
-    const char* name = request.streamFallback == Fallback::Normal ? "defaultNormal" :
-        request.streamFallback == Fallback::Black ? "defaultMetal" : "defaultAlbedo";
-    auto* fallback = static_cast<VansTexture*>(scene.GetTextureAsset(name));
     const auto address = ParseSamplerAddressMode(request.addressMode, VK_SAMPLER_ADDRESS_MODE_REPEAT);
-    return device.RegisterTextureStream(texture, fallback,
+    return device.RegisterTextureStream(texture,
         { location->locator, location->artifactPath, request.maxResidentDimension },
-        request.srgb, request.useCompress, request.importChannel, address);
+        request.srgb, request.useCompress, request.importChannel, address, *scene.GetMaterialManager());
 }
 
 void VansSceneProjectResourceBuilder::AdmitResidentTextureStreamsAtIdle(VansScene& scene,
@@ -497,28 +498,15 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
         std::unique_ptr<VansTexture> texture;
         VansTexture* promote = nullptr;
         std::string assetGuid;
+        const Vans::VansSceneTextureResourceRequest* streamRequest = nullptr;
         std::vector<std::uint8_t> storage;
         VansTextureMipChainUpload upload{};
     };
-    struct CancelUnpublishedStream
-    {
-        VansVKDevice* device;
-        void operator()(VansTexture* texture) const
-        {
-            device->UnregisterTextureStream(*texture);
-            delete texture;
-        }
-    };
-    struct PendingStream
-    {
-        std::unique_ptr<VansTexture, CancelUnpublishedStream> texture;
-        const std::string& guid;
-    };
     std::vector<std::unique_ptr<PendingCookedTexture>> pendingCookedTextures;
-    std::vector<PendingStream> pendingStreams;
     pendingCookedTextures.reserve(textures.size());
     VkDeviceSize cookedAllocationBytes = 0;
     std::size_t sourceFallbackCount = 0;
+    std::size_t streamCount = 0;
 
     if (includeDefaultTextureSet)
     {
@@ -533,19 +521,7 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
         auto* existing = dynamic_cast<VansTexture*>(scene.FindPlannedTextureAssetByGuid(sceneTexture.assetGuid));
         const bool promote = existing && VansVKDevice::GetTextureStreamHandle(*existing) &&
             sceneTexture.streamFallback == Fallback::None;
-        if (sceneTexture.streamFallback != Fallback::None)
-        {
-            auto texture = std::make_unique<VansTexture>();
-            texture->m_TextureType = TEXTURE_2D;
-            texture->SetName(sceneTexture.name);
-            if (RegisterTextureStream(scene, *texture, sceneTexture, loadContext, device))
-            {
-                std::unique_ptr<VansTexture, CancelUnpublishedStream> pending(
-                    texture.release(), { &device });
-                pendingStreams.push_back({ std::move(pending), sceneTexture.assetGuid });
-                continue;
-            }
-        }
+        const bool stream = sceneTexture.streamFallback != Fallback::None;
         Vans::VansResolvedSceneResourcePath resolved = loadContext.ResolveTexture(sceneTexture);
 		if (!resolved.valid)
 		{
@@ -573,6 +549,14 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
 				sceneTexture.retainRgba8Pixels,
 				sceneTexture.maxResidentDimension);
             desc.cookedFile = std::move(resolved.artifactFile);
+            // 首次发布必须已有原纹理的语义尾链，不能让世界 GI 先捕获默认白图。
+            // 流送注册仍使用作者原始上限，后续可见时能够升级完整细节。
+            if (stream)
+            {
+                const auto tail = VansTextureStreamingLimits{}.tailDimension;
+                desc.maxResidentDimension = sceneTexture.maxResidentDimension
+                    ? (std::min)(sceneTexture.maxResidentDimension, tail) : tail;
+            }
             if (promote && desc.cookedFile && desc.needMip && !desc.retainRgba8Pixels && desc.precision == LOW_PRES_8)
             {
                 const auto file = desc.cookedFile.Metadata();
@@ -585,6 +569,7 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
             }
             auto pending = std::make_unique<PendingCookedTexture>();
             pending->assetGuid = sceneTexture.assetGuid;
+            pending->streamRequest = stream ? &sceneTexture : nullptr;
 			VansVKImageCreationOptions imageOptions;
 			bool budgetDenied = false;
 			if (promote)
@@ -601,7 +586,7 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
                 pendingCookedTextures.push_back(std::move(pending));
                 continue;
             }
-			if (resolved.cookedOnly || promote)
+			if (resolved.cookedOnly || promote || stream)
 			{
 				VANS_LOG_ERROR("[SceneResource] " << (budgetDenied ? "Texture exceeds available heap budget: " :
 					"Could not prepare required cooked texture: ") << sceneTexture.name);
@@ -610,6 +595,7 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
             desc.cookedFile = {};
             desc.cookedPath.clear();
             LoadTexture2DFromDesc(*texture, device, desc);
+            texture->GetImage().SetAllocationDiagnosticName(("Texture/Source2D/" + sceneTexture.assetGuid).c_str());
             ++sourceFallbackCount;
             break;
         }
@@ -648,19 +634,23 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
                 residency.m_Replacements.push_back({pending->promote, std::move(pending->texture)});
             else
             {
+                if (pending->streamRequest)
+                {
+                    if (!RegisterTextureStream(scene, *pending->texture, *pending->streamRequest, loadContext, device))
+                    {
+                        VANS_LOG_ERROR("[TextureStreaming] Could not admit prepared tail: " << pending->assetGuid);
+                        return false;
+                    }
+                    ++streamCount;
+                }
                 scene.AddTextureAsset(pending->texture.get(), pending->assetGuid);
                 pending->texture.release();
             }
         }
     }
 
-    for (auto& pending : pendingStreams)
-    {
-        scene.AddTextureAsset(pending.texture.get(), pending.guid);
-        pending.texture.release();
-    }
     VANS_LOG("[TextureBatchUpload] Prepared " << pendingCookedTextures.size()
-        << " cooked 2D textures, fallback=" << sourceFallbackCount << ", streamed=" << pendingStreams.size()
+        << " cooked 2D textures, fallback=" << sourceFallbackCount << ", streamed=" << streamCount
         << ", cookedAllocationBytes=" << cookedAllocationBytes);
 	return true;
 }
@@ -694,7 +684,7 @@ VansSceneTextureUsageCollector::VansSceneTextureUsageCollector(const VansScene& 
         m_Frustum.emplace(view.projection * view.view);
 }
 
-void VansSceneTextureUsageCollector::Observe(const VansRenderNode& node,const VansMesh* mesh,
+void VansSceneTextureUsageCollector::Observe(const VansRenderNode& node,
     VansMainCameraCullClass cullClass, const VansRenderBounds& bounds) const
 {
     if (!m_Frustum || cullClass != VansMainCameraCullClass::Opaque ||
@@ -709,11 +699,10 @@ void VansSceneTextureUsageCollector::Observe(const VansRenderNode& node,const Va
             handles[count++] = handle;
     if (count == 0)
         return;
-    const auto dimension = EstimateTextureStreamDimension(bounds, m_View, *m_Frustum,
-        mesh ? mesh->GetPrimaryUvSpan() : 1.0f);
-    if (dimension != 0)
+    const auto importance = TextureStreamImportanceForBounds(bounds, m_View, *m_Frustum);
+    if (importance > 0.0f)
         for (std::size_t i = 0; i < count; ++i)
-            m_Output.push_back({handles[i], dimension});
+            m_Output.push_back({handles[i], (std::numeric_limits<std::uint32_t>::max)(), importance});
 }
 
 namespace

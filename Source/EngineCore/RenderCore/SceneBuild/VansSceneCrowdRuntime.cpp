@@ -9,11 +9,14 @@
 #include "../VansCamera.h"
 #include "../VulkanCore/VansMesh.h"
 #include "../VulkanCore/VansVKCrowdDraw.h"
+#include "../VulkanCore/VansVKDevice.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <limits>
 #include <cmath>
+#include <algorithm>
+#include <array>
 
 namespace VansGraphics
 {
@@ -45,26 +48,41 @@ bool VansScene::ConfigureCrowd(VansVKDevice& device, const Vans::VansSceneCrowdC
     auto runtime = std::make_unique<VansSceneCrowdRuntime>();
     if (!runtime->Initialize(config, error))
         return false;
-    std::vector<std::unique_ptr<VansVKCrowdDraw>> draws;
-    for (const auto& type : config.representations)
+    auto drawBatch = std::make_unique<VansVKCrowdDrawBatch>(device.GetConfiguredFramesInFlight());
+    for (std::size_t representation = 0; representation < config.representations.size(); ++representation)
     {
+        const auto& type = config.representations[representation];
         auto* mesh = dynamic_cast<VansMesh*>(FindMeshAsset(type.model.ToString()));
-        const auto idle = assets.ResolveLatest<VansAnimationClipAsset>(type.idleClip);
-        const auto walk = assets.ResolveLatest<VansAnimationClipAsset>(type.walkClip);
-        if (!mesh || !idle || !walk)
+        std::vector<std::shared_ptr<const VansAnimationClipAsset>> animationAssets;
+        std::vector<VansCrowdAnimationSource> animations;
+        animationAssets.reserve(type.animations.size());
+        animations.reserve(type.animations.size());
+        if (!mesh)
         {
-            error = "Missing crowd model or animation for " + type.id;
+            error = "Missing crowd model for " + type.id;
             return false;
         }
-        if (!runtime->AddRepresentation(type, *mesh, *idle, *walk, error))
+        for (const auto& definition : type.animations)
+        {
+            auto asset = assets.ResolveLatest<VansAnimationClipAsset>(definition.clip);
+            if (!asset)
+            {
+                error = "Missing crowd animation for " + type.id + "." + definition.id;
+                return false;
+            }
+            animations.push_back({definition.id, asset.get(), definition.cycleMeters,
+                definition.loop, definition.motionBound});
+            animationAssets.push_back(std::move(asset));
+        }
+        if (!runtime->AddRepresentation(type, *mesh, animations, error))
         {
             error = type.id + ": " + error;
             return false;
         }
-        auto& draw = draws.emplace_back();
-        const auto count = runtime->RepresentationCount(draws.size() - 1);
+        const auto count = runtime->RepresentationCount(representation);
         if (!count)
         {
+            drawBatch->AddRepresentation(nullptr);
             runtime->ReleaseBakedMatrices();
             continue;
         }
@@ -134,18 +152,19 @@ bool VansScene::ConfigureCrowd(VansVKDevice& device, const Vans::VansSceneCrowdC
                 return false;
             }
         }
-        draw = std::make_unique<VansVKCrowdDraw>();
+        auto draw = std::make_unique<VansVKCrowdDraw>();
         const auto& locomotion = runtime->Locomotion();
         if (!draw->Initialize(device, type.id, materials, count, locomotion.boneCount, locomotion.matrices, lods, error))
             return false;
+        drawBatch->AddRepresentation(std::move(draw));
         runtime->ReleaseBakedMatrices();
         VANS_LOG("[Crowd] Representation " << type.id << ": " << count << " agents, " << locomotion.boneCount
             << " bones, " << mesh->m_SubMeshes.size() << " base sections, " << lods.size() << " geometry levels, "
             << materials.size() << " material sets");
     }
-    VANS_LOG("[Crowd] Initialized " << runtime->Count() << " agents in " << draws.size() << " representations");
+    VANS_LOG("[Crowd] Initialized " << runtime->Count() << " agents in " << config.representations.size() << " representations");
     m_CrowdRuntime = std::move(runtime);
-    m_CrowdDraws = std::move(draws);
+    m_CrowdDrawBatch = config.representations.empty() ? nullptr : std::move(drawBatch);
     return true;
 }
 
@@ -169,6 +188,69 @@ Vans::VansCrowdMotionState VansScene::GetCrowdMotionState() const
     VANS_ASSERT_MAIN_THREAD();
     return m_CrowdRuntime && GetLoadMode() == VansSceneLoadMode::Runtime
         ? m_CrowdRuntime->MotionState() : Vans::VansCrowdMotionState{};
+}
+
+std::uint32_t VansScene::GetCrowdCount() const
+{
+    VANS_ASSERT_MAIN_THREAD();
+    return m_CrowdRuntime && GetLoadMode() == VansSceneLoadMode::Runtime ? m_CrowdRuntime->Count() : 0u;
+}
+
+VansCrowdRuntimeStatistics VansScene::GetCrowdStatistics() const
+{
+    VANS_ASSERT_MAIN_THREAD();
+    return m_CrowdRuntime ? m_CrowdRuntime->CaptureStatistics() : VansCrowdRuntimeStatistics{};
+}
+
+bool VansScene::SubmitCrowdMotionCommands(const std::vector<Vans::VansCrowdMotionCommand>& commands,
+    std::vector<Vans::VansCrowdMotionReceipt>& receipts, std::string& error)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if (!m_CrowdRuntime || GetLoadMode() != VansSceneLoadMode::Runtime)
+    {
+        receipts.clear();
+        error = "Crowd motion requires an active runtime scene.";
+        return false;
+    }
+    return m_CrowdRuntime->SubmitMotionCommands(commands, receipts, error);
+}
+
+bool VansScene::ReadCrowdMotionStatuses(const std::vector<std::uint32_t>& ids,
+    std::vector<Vans::VansCrowdMotionStatus>& output, std::string& error) const
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if (!m_CrowdRuntime || GetLoadMode() != VansSceneLoadMode::Runtime)
+    {
+        output.clear();
+        error = "Crowd motion requires an active runtime scene.";
+        return false;
+    }
+    return m_CrowdRuntime->ReadMotionStatuses(ids, output, error);
+}
+
+bool VansScene::SubmitCrowdPlaybackCommands(const std::vector<VansCrowdPlaybackCommand>& commands,
+    std::string& error)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if (!m_CrowdRuntime || GetLoadMode() != VansSceneLoadMode::Runtime)
+    {
+        error = "Crowd playback requires an active runtime scene.";
+        return false;
+    }
+    return m_CrowdRuntime->SubmitPlaybackCommands(commands, error);
+}
+
+bool VansScene::ReadCrowdPlaybackStatuses(const std::vector<std::uint32_t>& ids,
+    std::vector<VansCrowdPlaybackStatus>& output, std::string& error) const
+{
+    VANS_ASSERT_MAIN_THREAD();
+    if (!m_CrowdRuntime || GetLoadMode() != VansSceneLoadMode::Runtime)
+    {
+        output.clear();
+        error = "Crowd playback requires an active runtime scene.";
+        return false;
+    }
+    return m_CrowdRuntime->ReadPlaybackStatuses(ids, output, error);
 }
 
 void VansScene::FindNearbyCrowdResidents(const glm::vec3& origin, float rangeMeters, std::size_t limit,
@@ -213,10 +295,13 @@ std::string_view VansScene::GetCrowdRepresentation(std::uint32_t id, std::uint32
 
 bool VansSceneCrowdRuntime::Initialize(const Vans::VansSceneCrowdConfig& config, std::string& error)
 {
-    if (!m_World.Initialize(config.routes, {}, error, config.independentLimit))
+    if (!m_World.Initialize(config.routes, {}, error, config.independentLimit, config.spawns, config.initialMotion))
         return false;
     m_MaxActiveDistanceMeters = config.maxActiveDistanceMeters;
-    m_Counts.resize(config.representations.size());
+    m_Types.clear();
+    m_Assignments.clear();
+    m_Players.clear();
+    m_Counts.assign(config.representations.size(), 0u);
     double totalWeight = 0.0;
     for (const auto& type : config.representations)
         totalWeight += type.weight;
@@ -247,14 +332,22 @@ std::string_view VansSceneCrowdRuntime::Representation(std::uint32_t id, std::ui
 }
 
 bool VansSceneCrowdRuntime::AddRepresentation(const Vans::VansSceneCrowdConfig::Representation& config,
-    const VansMesh& mesh, const VansAnimationClipAsset& idle, const VansAnimationClipAsset& walk, std::string& error)
+    const VansMesh& mesh, const std::vector<VansCrowdAnimationSource>& animations, std::string& error)
 {
     auto& type = m_Types.emplace_back();
     type.id = config.id;
     auto& locomotion = type.locomotion;
-    if (!BakeCrowdLocomotion(mesh.m_AnimImportResult.skeleton, idle, walk, config.scale,
-        locomotion, error, config.walkCycleMeters))
+    if (!BakeCrowdLocomotion(mesh.m_AnimImportResult.skeleton, animations, locomotion, error))
         return false;
+    type.idle = locomotion.FindClip(config.idleAnimation);
+    type.walk = locomotion.FindClip(config.walkAnimation);
+    type.run = locomotion.FindClip(config.runAnimation);
+    type.runThreshold = config.runThresholdMetersPerSecond;
+    if (type.idle == InvalidCrowdAnimation || type.walk == InvalidCrowdAnimation)
+    {
+        error = "Crowd locomotion aliases are missing from the animation bank.";
+        return false;
+    }
     if (mesh.m_SubMeshes.empty() || mesh.m_SubMeshes.size() != mesh.m_SubMeshBoneData.size())
     {
         error = "Crowd model requires weighted mesh sections";
@@ -310,11 +403,21 @@ bool VansSceneCrowdRuntime::AddRepresentation(const Vans::VansSceneCrowdConfig::
 void VansSceneCrowdRuntime::Advance(double seconds, const glm::vec3& cameraPosition)
 {
     VANS_PROFILE_SCOPE("Crowd::Advance", Vans::ProfileCategory::Script);
+    if (!std::isfinite(seconds) || seconds < 0.0)
+        return;
     m_World.Advance(seconds, {cameraPosition, m_MaxActiveDistanceMeters});
+    const auto& motion = m_World.Motion();
+    for (std::size_t i = 0; i < motion.size(); ++i)
+    {
+        const auto& type = m_Types[m_Assignments[i].type];
+        m_Players[i].Advance(type.locomotion, type.idle, type.walk, type.run,
+            type.runThreshold, seconds, motion[i].activeSeconds, motion[i].speed,
+            !m_World.IsCrowdControlled(motion[i].id));
+    }
 }
 
 void VansSceneCrowdRuntime::Capture(const glm::vec3& cameraPosition,
-    std::vector<std::vector<VansCrowdRenderInstance>>& output)
+    std::vector<std::vector<VansCrowdRenderInstance>>& output) const
 {
     VANS_PROFILE_SCOPE("Crowd::Capture", Vans::ProfileCategory::RenderPrepare);
     const Vans::VansCrowdActivityRange range{cameraPosition, m_MaxActiveDistanceMeters};
@@ -338,9 +441,118 @@ void VansSceneCrowdRuntime::Capture(const glm::vec3& cameraPosition,
         }
         const glm::mat4 model = glm::translate(glm::mat4(1.0f), agent.position) *
             glm::rotate(glm::mat4(1.0f), agent.heading, glm::vec3(0.0f, 1.0f, 0.0f)) * type.basis;
-        const auto pose = m_Players[i].Sample(type.locomotion, agent.activeSeconds, agent.distance, agent.speed);
+        const auto pose = m_Players[i].Sample(type.locomotion, type.idle, agent.distance);
         instances.push_back({model, glm::vec4(glm::vec3(model * glm::vec4(type.boundsCenter, 1.0f)), type.radius),
             pose.frames, glm::vec4(pose.weights, 1.0f), assignment.materialSet});
     }
+}
+
+
+VansCrowdRuntimeStatistics VansSceneCrowdRuntime::CaptureStatistics() const
+{
+    VansCrowdRuntimeStatistics result;
+    result.residentCount = m_World.Count();
+    result.independentCount = m_World.IndependentCount();
+    result.representationCount = static_cast<std::uint32_t>(m_Types.size());
+    result.residentStateBytesPerAgent = m_World.ResidentStateBytesPerAgent();
+    result.agentCapacityBytes = m_World.AgentCapacityBytes();
+    result.requestCapacityBytes = m_World.RequestCapacityBytes();
+    result.motionCapacityBytes = m_World.MotionCapacityBytes();
+    result.pathCapacityBytes = m_World.PathCapacityBytes();
+    result.playerStateBytesPerAgent = sizeof(VansCrowdLocomotionPlayer);
+    result.playerCapacityBytes = m_Players.capacity() * sizeof(VansCrowdLocomotionPlayer);
+    for (std::size_t i = 0; i < m_Types.size(); ++i)
+    {
+        const auto& bank = m_Types[i].locomotion;
+        result.animationCount += static_cast<std::uint32_t>(bank.clips.size());
+        if (i >= m_Counts.size() || m_Counts[i] == 0)
+            continue;
+        ++result.activeRepresentationCount;
+        for (const auto& clip : bank.clips)
+            result.bakedMatrixBytes += static_cast<std::uint64_t>(clip.frameCount) *
+                bank.boneCount * sizeof(glm::mat4);
+    }
+    return result;
+}
+
+bool VansSceneCrowdRuntime::SubmitPlaybackCommands(
+    const std::vector<VansCrowdPlaybackCommand>& commands, std::string& error)
+{
+    if (commands.size() > MaximumCrowdPlaybackBatch)
+    {
+        error = "Crowd playback batch exceeds its fixed capacity.";
+        return false;
+    }
+    std::array<std::uint32_t, MaximumCrowdPlaybackBatch> clips{};
+    std::array<std::uint32_t, MaximumCrowdPlaybackBatch> ids{};
+    for (std::size_t i = 0; i < commands.size(); ++i)
+    {
+        const auto& command = commands[i];
+        if (command.generation != m_World.PopulationGeneration() || !command.id ||
+            command.id > m_Players.size() || !m_World.IsCrowdControlled(command.id) ||
+            !command.sequence || command.sequence <= m_Players[command.id - 1u].Sequence() ||
+            !std::isfinite(command.playRate) || command.playRate <= 0.0f || command.playRate > 8.0f ||
+            !std::isfinite(command.blendSeconds) || command.blendSeconds < 0.0f || command.blendSeconds > 5.0f)
+        {
+            error = "Crowd playback command has a stale identity, sequence, lease or invalid timing.";
+            return false;
+        }
+        const auto& type = m_Types[m_Assignments[command.id - 1u].type];
+        clips[i] = type.locomotion.FindClip(command.animation);
+        if ((!command.stop && clips[i] == InvalidCrowdAnimation) || (command.stop && !command.animation.empty()))
+        {
+            error = "Crowd playback command references an unavailable animation.";
+            return false;
+        }
+        ids[i] = command.id;
+    }
+    std::sort(ids.begin(), ids.begin() + commands.size());
+    if (std::adjacent_find(ids.begin(), ids.begin() + commands.size()) != ids.begin() + commands.size())
+    {
+        error = "A Crowd playback batch may only write each resident once.";
+        return false;
+    }
+    // 完整预检后才写入，拒绝批次不会留下部分播放状态。
+    for (std::size_t i = 0; i < commands.size(); ++i)
+    {
+        const auto& command = commands[i];
+        auto& player = m_Players[command.id - 1u];
+        if (command.stop)
+            player.Stop(command.sequence, command.blendSeconds);
+        else
+            player.Play(clips[i], command.sequence, command.blendSeconds, command.playRate);
+    }
+    error.clear();
+    return true;
+}
+
+bool VansSceneCrowdRuntime::ReadPlaybackStatuses(const std::vector<std::uint32_t>& ids,
+    std::vector<VansCrowdPlaybackStatus>& output, std::string& error) const
+{
+    output.clear();
+    if (ids.size() > MaximumCrowdPlaybackBatch)
+    {
+        error = "Crowd playback status query exceeds its fixed capacity.";
+        return false;
+    }
+    for (const auto id : ids)
+        if (!id || id > m_Players.size())
+        {
+            error = "Crowd playback status query contains an invalid resident.";
+            return false;
+        }
+    output.reserve(ids.size());
+    for (const auto id : ids)
+    {
+        const auto& assignment = m_Assignments[id - 1u];
+        const auto& type = m_Types[assignment.type];
+        const auto& player = m_Players[id - 1u];
+        const auto& clip = type.locomotion.clips[player.Clip(type.idle)];
+        output.push_back({m_World.PopulationGeneration(), id, player.Sequence(),
+            player.State(!m_World.IsCrowdControlled(id)), clip.id,
+            player.NormalizedTime(type.locomotion, type.idle, m_World.Motion()[id - 1u].distance), clip.loop});
+    }
+    error.clear();
+    return true;
 }
 }

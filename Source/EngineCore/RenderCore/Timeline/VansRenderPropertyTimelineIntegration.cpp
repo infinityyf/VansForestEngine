@@ -469,8 +469,8 @@ public:
 			m_Node.SetNodeType(m_NodeType);
 			m_Scene.RegistRenderNode(&m_Node, m_NodeType);
 		}
-		m_Node.m_Material = m_Material;
-		m_Node.m_RayTracingEnabled = m_RayTracingEnabled;
+		m_Node.SetMaterial(m_Material);
+		m_Node.SetRayTracingEnabled(m_RayTracingEnabled);
 		m_Node.RecreateDescriptorSets(
 			m_Scene.GetCamera(),
 			*m_Scene.GetLightManager(),

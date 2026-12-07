@@ -2,7 +2,7 @@
 #include "../PcgCore/VansPcgSplineFieldResources.h"
 #include "VansWaterFFT.h"
 #include "../../Util/VansLog.h"
-#include "../../ProjectSystem/VansProjectManager.h"
+#include "../../Util/VansProfiler.h"
 #include "../VansShaderManager.h"
 #include "../VulkanCore/VansVKDevice.h"
 #include "../VulkanCore/VansVKCommandBuffer.h"
@@ -14,7 +14,6 @@
 #include "../VulkanCore/VansTexture.h"
 #include "../VulkanCore/VansVKSampler.h"
 #include <cmath>
-#include <string>
 #include <algorithm>
 #include <cstddef>
 
@@ -44,6 +43,11 @@ VansWaterSystem::ResourceImages VansWaterSystem::GetResourceImages()
 
 namespace
 {
+    VkDescriptorImageInfo ReadOnlyImageDescriptor(VansVKImage& image)
+    {
+        return {image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
+
     float ComputeMaxMipLevel(std::uint32_t width, std::uint32_t height)
     {
         const std::uint32_t largestExtent = (std::max)(width, height);
@@ -111,58 +115,6 @@ namespace
         return float(h & 0x00ffffffu) / float(0x01000000u);
     }
 
-    float Fract01(float value)
-    {
-        return value - std::floor(value);
-    }
-
-    struct CompactPacketStatistics
-    {
-        float meanCompensation = 0.0f;
-        float unitPhaseEnergy = 0.0f;
-    };
-
-    CompactPacketStatistics ComputeCompactPacketStatistics(float waveNumberRadius)
-    {
-        constexpr int integrationSteps = 64;
-        constexpr double PI = 3.14159265358979323846;
-        constexpr double denominator = 0.25 - 1.0 / (PI * PI);
-        double meanIntegral = 0.0;
-        for (int sample = 0; sample <= integrationSteps; ++sample)
-        {
-            const double x = double(sample) / double(integrationSteps);
-            const double envelope = 0.5 + 0.5 * std::cos(PI * x);
-            const double integrand = x * envelope
-                * std::cyl_bessel_j(0.0, double(waveNumberRadius) * x);
-            const double weight = sample == 0 || sample == integrationSteps
-                ? 1.0 : (sample & 1) != 0 ? 4.0 : 2.0;
-            meanIntegral += weight * integrand;
-        }
-        meanIntegral /= 3.0 * double(integrationSteps);
-
-        CompactPacketStatistics statistics;
-        statistics.meanCompensation = std::clamp(
-            float(meanIntegral / denominator), -1.0f, 1.0f);
-        double energyIntegral = 0.0;
-        for (int sample = 0; sample <= integrationSteps; ++sample)
-        {
-            const double x = double(sample) / double(integrationSteps);
-            const double envelope = 0.5 + 0.5 * std::cos(PI * x);
-            const double bessel = std::cyl_bessel_j(
-                0.0, double(waveNumberRadius) * x);
-            const double compensation = statistics.meanCompensation;
-            const double phaseAveragedEnergy = 0.5 * (1.0 + compensation * compensation)
-                - compensation * bessel;
-            const double integrand = x * envelope * envelope * phaseAveragedEnergy;
-            const double weight = sample == 0 || sample == integrationSteps
-                ? 1.0 : (sample & 1) != 0 ? 4.0 : 2.0;
-            energyIntegral += weight * integrand;
-        }
-        energyIntegral *= 2.0 * PI / (3.0 * double(integrationSteps));
-        statistics.unitPhaseEnergy = (std::max)(float(energyIntegral), 1e-6f);
-        return statistics;
-    }
-
     float ComputeWaterF0(float ior)
     {
         const float f = (ior - 1.0f) / (std::max)(ior + 1.0f, 0.0001f);
@@ -172,7 +124,7 @@ namespace
     void PopulateDetailNormalParams(
         WaterGBufferParamsGPU& params,
         const VansWaterConfig& config,
-        float time)
+        double time)
     {
         const VansWaterDetailNormalConfig& detail = config.m_DetailNormal;
         int activeLayerCount = 0;
@@ -189,7 +141,7 @@ namespace
                 1.0f / layer.m_TileSizeMeters,
                 layer.m_Direction.x,
                 layer.m_Direction.y,
-                layer.m_SpeedMetersPerSecond);
+                float(std::remainder(double(layer.m_SpeedMetersPerSecond) * time / layer.m_TileSizeMeters, 1.0)));
             params.detailLayerStrengthFade[layerIndex] = glm::vec4(
                 layer.m_Strength,
                 layer.m_Phase,
@@ -203,7 +155,7 @@ namespace
             static_cast<int>(detail.m_DecodeMode),
             detail.m_FlipGreen ? 1 : 0);
         params.detailNormalGlobal = glm::vec4(
-            time,
+            float(std::fmod(time, double(config.m_River.m_FlowGridSize))),
             detail.m_GlobalStrength,
             detail.m_MaxSlope,
             detail.m_MipBias);
@@ -296,105 +248,31 @@ namespace
     {
         const auto& wp = config.m_WaveParticle;
         const auto& spectrum = config.m_Spectrum;
-        const int count = std::clamp(
-            wp.m_ParticlesPerCascade, 0, VansWaterConfig::MAX_WAVE_PARTICLES_PER_CASCADE);
+        const int count = wp.m_ParticlesPerCascade;
         particles.assign(VansWaterConfig::MAX_WAVE_PARTICLE_COUNT, WaveParticleGPU{});
-        if (count == 0)
-            return;
-
-        glm::vec2 windDir = spectrum.m_WindDirection;
-        if (glm::length(windDir) < 0.001f)
-            windDir = glm::vec2(1.0f, 0.0f);
-        else
-            windDir = glm::normalize(windDir);
-
-        const float PI = 3.14159265358979323846f;
-        const float baseAngle = std::atan2f(windDir.y, windDir.x);
-        float previousCoverage = spectrum.m_MinWavelength;
+        if (count == 0) return;
+        constexpr float Pi = 3.14159265358979323846f;
+        const float windAngle = std::atan2(spectrum.m_WindDirection.y, spectrum.m_WindDirection.x);
+        // 每个粒子是一对守恒脉冲；按核面积和粒子密度维持高度 RMS。
         for (int cascade = 0; cascade < VansWaterConfig::MAX_SPECTRUM_CASCADES; ++cascade)
         {
-            const float coverage = spectrum.m_BaseCoverage
-                * std::pow(spectrum.m_CascadeScale, float(cascade));
-            const float lowerWavelength = cascade == 0
-                ? spectrum.m_MinWavelength : previousCoverage;
-            const float upperWavelength = coverage;
-            const float wavelengthRatio = lowerWavelength / upperWavelength;
-            const std::uint32_t cascadeSeed = wp.m_RandomSeed
-                ^ HashU32(std::uint32_t(cascade + 1) * 0x85ebca6bu);
-            const float seedOffsetX = Hash01(cascadeSeed, 101);
-            const float seedOffsetZ = Hash01(cascadeSeed, 102);
-            const float seedOffsetW = Hash01(cascadeSeed, 103);
-            std::vector<int> phaseOrder(count);
-            std::vector<std::uint32_t> phaseKeys(count);
-            std::vector<int> phaseStratum(count);
+            const float coverage = spectrum.m_BaseCoverage * std::pow(spectrum.m_CascadeScale, float(cascade));
+            const float radius = float(std::clamp(int(std::floor(wp.m_PacketWidth * (12-cascade) / 1.5f + .5f)),6,24));
+            const float wavelength = (std::max)(coverage * radius * 2.f / 256.f, spectrum.m_MinWavelength);
+            const float k = 2.f * Pi / wavelength;
+            const float kh = (std::min)(k * spectrum.m_Depth, 20.f), t = std::tanh(kh);
+            const float omega = std::sqrt(9.81f * k * t);
+            const float group = 9.81f * (t + kh * (1.f-t*t)) / (2.f * omega);
+            const float gain = 256.f / (std::sqrt(float(count)) * 10.f);
             for (int i = 0; i < count; ++i)
             {
-                const std::uint32_t seed = cascadeSeed
-                    ^ HashU32(std::uint32_t(i) * 747796405u + 2891336453u);
-                phaseOrder[i] = i;
-                phaseKeys[i] = HashU32(seed ^ 0xa511e9b3u);
+                const auto seed = HashU32(wp.m_RandomSeed ^ std::uint32_t(cascade*2048+i));
+                const float angles[4]={0.f,.401425728f,-.296705973f,.645771823f};
+                const float angle = windAngle + angles[cascade] + (Hash01(seed,2)*2.f-1.f)*wp.m_DirectionSpread;
+                auto& p = particles[cascade * VansWaterConfig::MAX_WAVE_PARTICLES_PER_CASCADE+i];
+                p.positionSpeed = glm::vec4(Hash01(seed,0),Hash01(seed,1), group/coverage, gain);
+                p.directionLag = glm::vec4(std::cos(angle),std::sin(angle),radius*1.5f/256.f,0.f);
             }
-            std::sort(phaseOrder.begin(), phaseOrder.end(),
-                [&phaseKeys](int lhs, int rhs)
-                {
-                    return phaseKeys[lhs] != phaseKeys[rhs]
-                        ? phaseKeys[lhs] < phaseKeys[rhs] : lhs < rhs;
-                });
-            for (int stratum = 0; stratum < count; ++stratum)
-                phaseStratum[phaseOrder[stratum]] = stratum;
-            float energySum = 0.0f;
-
-            for (int i = 0; i < count; ++i)
-            {
-                const std::uint32_t seed = cascadeSeed
-                    ^ HashU32(std::uint32_t(i) * 747796405u + 2891336453u);
-                const float index = float(i) + 0.5f;
-                const float px = Fract01(seedOffsetX + index * 0.754877666f);
-                const float pz = Fract01(seedOffsetZ + index * 0.569840291f);
-                const float wavelengthT = Fract01(seedOffsetW + index * 0.381966011f);
-                const float wavelength = upperWavelength * std::pow(wavelengthRatio, wavelengthT);
-                const float radius = (std::min)(
-                    wp.m_PacketWidth * wavelength, coverage * 0.45f);
-                const float normalizedRadius = radius / coverage;
-                const float normalizedWavelength = wavelength / coverage;
-                const float angle = baseAngle
-                    + (Hash01(seed, 4) * 2.0f - 1.0f) * wp.m_DirectionSpread;
-                const glm::vec2 dir(std::cosf(angle), std::sinf(angle));
-                // Jittered phase strata keep every cascade phase-balanced while
-                // the hashed permutation avoids correlating phase with position.
-                const float phase = 2.0f * PI
-                    * (float(phaseStratum[i]) + Hash01(seed, 5)) / float(count);
-                const float spectralWeight = std::pow(wavelength / upperWavelength, 0.65f)
-                    * (0.8f + 0.4f * Hash01(seed, 6));
-                const CompactPacketStatistics packetStatistics =
-                    ComputeCompactPacketStatistics(2.0f * PI * radius / wavelength);
-
-                const int particleIndex = cascade
-                    * VansWaterConfig::MAX_WAVE_PARTICLES_PER_CASCADE + i;
-                WaveParticleGPU& particle = particles[particleIndex];
-                particle.positionRadius = glm::vec4(
-                    px, pz, normalizedRadius, spectralWeight);
-                particle.directionWave = glm::vec4(
-                    dir.x, dir.y, normalizedWavelength, phase);
-                particle.meanCompensation = glm::vec4(
-                    packetStatistics.meanCompensation,
-                    0.0f, 0.0f, 0.0f);
-                energySum += spectralWeight * spectralWeight
-                    * normalizedRadius * normalizedRadius
-                    * packetStatistics.unitPhaseEnergy;
-            }
-
-            // 每个 cascade 的系数单独归一化，使 RmsAmplitude 的含义不随
-            // 粒子数量、波包覆盖率或半径分布变化。
-            const float unitRmsScale = 1.0f
-                / std::sqrt((std::max)(energySum, 1e-8f));
-            for (int i = 0; i < count; ++i)
-            {
-                const int particleIndex = cascade
-                    * VansWaterConfig::MAX_WAVE_PARTICLES_PER_CASCADE + i;
-                particles[particleIndex].positionRadius.w *= unitRmsScale;
-            }
-            previousCoverage = coverage;
         }
     }
 
@@ -434,7 +312,7 @@ namespace
         "WaterGBufferParamsGPU roughness offset must match std140 shader layout");
     static_assert(sizeof(WaterGBufferParamsGPU) == 560,
         "WaterGBufferParamsGPU size must match std140 shader layout");
-    static_assert(sizeof(WaveParticleGPU) == 48,
+    static_assert(sizeof(WaveParticleGPU) == 32,
         "WaveParticleGPU must match std430 shader layout");
 
 }
@@ -504,8 +382,6 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
     if (!m_GeometryClipmap->Initialize(device, geometryConfig))
         VANS_LOG_ERROR("[VansWaterSystem] geometry clipmap initialization failed");
 
-    const std::string& projectRoot =
-        Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot();
     VkDevice    logicDev    = device->GetLogicDevice();
 
     auto& shaderManager = VansShaderManager::Get();
@@ -513,7 +389,11 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
     
 
     m_WaveSimShader = shaderManager.FindComputeShader("WaterWave");
-    m_WaveParticleShader = shaderManager.FindComputeShader("WaterWaveParticle");
+    m_WaveParticleShaders = {
+        shaderManager.FindComputeShader("WaterWaveParticleSplat"),
+        shaderManager.FindComputeShader("WaterWaveParticleFilterX"),
+        shaderManager.FindComputeShader("WaterWaveParticleFilterY"),
+        shaderManager.FindComputeShader("WaterWaveParticleDerivative") };
     m_RiverWaves.Clear();
     for (FrameResources& frame : m_FrameResources)
     {
@@ -533,7 +413,7 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
     m_WaterCompositeShader = shaderManager.FindGraphicsShader("WaterComposite");
 
     if (!m_WaterGBufferShader || !m_WaterCompositeShader || !m_WaveSimShader ||
-        !m_WaveParticleShader || !m_FlowMapShader ||
+        std::any_of(m_WaveParticleShaders.begin(), m_WaveParticleShaders.end(), [](auto* shader) { return shader == nullptr; }) || !m_FlowMapShader ||
         !m_WaterSSRShader || !m_WaterRefractionShader ||
         !m_WaterThicknessShader || !m_WaterVolumeShader || !m_WaterVolumeFilterShader)
     {
@@ -547,7 +427,6 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
     VansWaterConfig initialConfig;
     if (m_WaterMaterial)
         initialConfig = m_WaterMaterial->m_Config;
-    initialConfig.Validate();
 
     VansTexture* sampledDetailNormal = m_DetailNormalTexture != nullptr
         ? m_DetailNormalTexture
@@ -618,7 +497,7 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
     gbufParams.waveParticleParams1 = glm::vec4(
         initialConfig.m_WaveParticle.m_FoamThreshold,
         initialConfig.m_WaveParticle.m_FoamSoftness,
-        0.0f,
+        initialConfig.m_WaveParticle.m_PacketWidth,
         float(initialConfig.m_WaveParticle.m_RandomSeed & 0xffffu));
     gbufParams.flowMapWorld = glm::vec4(
         initialConfig.m_FlowMap.m_WorldOrigin,
@@ -652,7 +531,7 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
         VK_FORMAT_R16G16B16A16_SFLOAT,
         1, VansWaterConfig::MAX_SPECTRUM_CASCADES,
         VK_IMAGE_TYPE_2D,
-        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         VK_SAMPLE_COUNT_1_BIT,
         false, false, true,
         VK_SAMPLER_ADDRESS_MODE_REPEAT);
@@ -664,13 +543,23 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
         VK_FORMAT_R16G16B16A16_SFLOAT,
         1, VansWaterConfig::MAX_SPECTRUM_CASCADES * 2,
         VK_IMAGE_TYPE_2D,
-        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         VK_SAMPLE_COUNT_1_BIT,
         false, false, true,
         VK_SAMPLER_ADDRESS_MODE_REPEAT);
 
+    m_WaveSplatImage.CreateVulkanImage(logicDev,
+        {WAVE_TEXTURE_SIZE,WAVE_TEXTURE_SIZE,1}, VK_FORMAT_R32_SINT,
+        1,VansWaterConfig::MAX_SPECTRUM_CASCADES,VK_IMAGE_TYPE_2D,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_SAMPLE_COUNT_1_BIT,false,false,false);
+    m_WaveFilterTempImage.CreateVulkanImage(logicDev,
+        {WAVE_TEXTURE_SIZE,WAVE_TEXTURE_SIZE,1}, VK_FORMAT_R16G16_SFLOAT,
+        1,VansWaterConfig::MAX_SPECTRUM_CASCADES,VK_IMAGE_TYPE_2D,
+        VK_IMAGE_USAGE_STORAGE_BIT,VK_SAMPLE_COUNT_1_BIT,false,false,false);
+
     m_WaterFFT = new VansWaterFFT();
-    if (!m_WaterFFT->Initialize(device, projectRoot, &m_WaveDisplacementImage, &m_WaveDerivativeImage))
+    if (!m_WaterFFT->Initialize(logicDev, &m_WaveDisplacementImage, &m_WaveDerivativeImage))
     {
         VANS_LOG_WARN("[VansWaterSystem] FFT initialize failed; FFT mode will fall back to Gerstner");
         delete m_WaterFFT;
@@ -768,6 +657,8 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
                     });
             };
 
+            initializeGeneral(m_WaveSplatImage);
+            initializeGeneral(m_WaveFilterTempImage);
             initializeGeneral(m_WaveDisplacementImage);
             initializeGeneral(m_WaveDerivativeImage);
             initializeGeneral(m_FlowMapImage);
@@ -836,7 +727,6 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
         VansWaterConfig initialConfig;
         if (m_WaterMaterial)
             initialConfig = m_WaterMaterial->m_Config;
-        initialConfig.Validate();
         const auto& spectrum = initialConfig.m_Spectrum;
         std::vector<GerstnerWaveGPU> waves;
         AutoGenerateGerstnerWaves(waves, spectrum.m_GerstnerWaveCount,
@@ -907,10 +797,8 @@ bool VansWaterSystem::SelectFrameDescriptorSets(
         auto* descriptors = VansVKDescriptorManager::GetInstance();
         if (descriptors == nullptr)
             return false;
-        VansVKImage& gbuffer2 = renderPasses->GetGbuffer2(gbufferTargetSlot);
-        const VkDescriptorImageInfo image = {
-            gbuffer2.GetSampler(), gbuffer2.GetImageView(),
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        auto& scenePosition = renderPasses->GetGbuffer2(gbufferTargetSlot);
+        const auto image = ReadOnlyImageDescriptor(scenePosition);
         descriptors->BeginDescriptorUpdate();
         descriptors->WriteImageDescriptor(frame.compPassSet,
             WATER_COMP_BINDING_SCENE_GBUF2,
@@ -929,6 +817,7 @@ bool VansWaterSystem::SelectFrameDescriptorSets(
                 WATER_SSR_BINDING_SCENE_GBUF2,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { image });
         descriptors->CommitDescriptorUpdates();
+        frame.scenePosition = &scenePosition;
         frame.boundGBufferTargetSlot = gbufferTargetSlot;
         frame.boundGBufferTargetGeneration = targetGeneration;
     }
@@ -980,10 +869,21 @@ void VansWaterSystem::SetupDescriptors(
         Shutdown();
         return;
     }
+    m_ScreenInputs = {ReadOnlyImageDescriptor(renderPassManager->GetWaterGBufNormal()),
+        ReadOnlyImageDescriptor(renderPassManager->GetWaterGBufLinearDepth()),
+        ReadOnlyImageDescriptor(renderPassManager->GetWaterBackgroundPyramid())};
+    const auto scatter = ReadOnlyImageDescriptor(renderPassManager->GetWaterGBufScatter());
+    const auto absorption = ReadOnlyImageDescriptor(renderPassManager->GetWaterGBufAbsorption());
+    const VkDescriptorImageInfo cascadeShadow{renderPassManager->GetCascadeShadowCompareSampler(),
+        renderPassManager->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    auto& initialScenePosition = renderPassManager->GetGbuffer2(0);
+    const auto scenePosition = ReadOnlyImageDescriptor(initialScenePosition);
+    const auto gbufferGeneration = renderPassManager->GetGBufferFrameTargetGeneration();
     for (FrameResources& frame : m_FrameResources)
     {
+        frame.scenePosition = &initialScenePosition;
         frame.boundGBufferTargetSlot = 0;
-        frame.boundGBufferTargetGeneration = renderPassManager->GetGBufferFrameTargetGeneration();
+        frame.boundGBufferTargetGeneration = gbufferGeneration;
     }
     const std::uint32_t frameCount = static_cast<std::uint32_t>(m_FrameResources.size());
     const auto setsReady = [this, descMgr, frameCount](
@@ -1142,6 +1042,10 @@ void VansWaterSystem::SetupDescriptors(
             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
             { { m_WaveDerivativeImage.GetSampler(), m_WaveDerivativeImage.GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
 
+        descMgr->WriteImageDescriptor(frame.waveParticleSet, WATER_WAVE_BINDING_WP_SPLAT,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {{VK_NULL_HANDLE,m_WaveSplatImage.GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+        descMgr->WriteImageDescriptor(frame.waveParticleSet, WATER_WAVE_BINDING_WP_TEMP_X,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {{VK_NULL_HANDLE,m_WaveFilterTempImage.GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
         descMgr->CommitDescriptorUpdates();
         }
     }
@@ -1186,11 +1090,11 @@ void VansWaterSystem::SetupDescriptors(
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_GBUF_NORMAL,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufNormal().GetSampler(), renderPassManager->GetWaterGBufNormal().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.normal });
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_GBUF_DEPTH,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufLinearDepth().GetSampler(), renderPassManager->GetWaterGBufLinearDepth().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.depth });
         descMgr->WriteBufferDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_PARAMS,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -1198,7 +1102,7 @@ void VansWaterSystem::SetupDescriptors(
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_SCENE_GBUF2,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetGbuffer2(frame.boundGBufferTargetSlot).GetSampler(), renderPassManager->GetGbuffer2(frame.boundGBufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { scenePosition });
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_REFLECTION,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1210,11 +1114,11 @@ void VansWaterSystem::SetupDescriptors(
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_GBUF_SCATTER,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufScatter().GetSampler(), renderPassManager->GetWaterGBufScatter().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { scatter });
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_GBUF_ABSORPTION,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufAbsorption().GetSampler(), renderPassManager->GetWaterGBufAbsorption().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { absorption });
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_VOLUME_COLOR,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1230,11 +1134,11 @@ void VansWaterSystem::SetupDescriptors(
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_SCENE_COLOR,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterBackgroundPyramid().GetSampler(), renderPassManager->GetWaterBackgroundPyramid().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.background });
         descMgr->WriteImageDescriptor(
             frame.compPassSet, WATER_COMP_BINDING_CASCADE_SHADOW,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetCascadeShadowCompareSampler(), renderPassManager->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
+            { cascadeShadow });
         descMgr->WriteBufferDescriptor(frame.compPassSet, WATER_COMP_BINDING_SSR_PARAMS,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             {{GetNativeBuffer(frame.ssrParamsBuffer,frame.ssrParamsCreated),0,sizeof(WaterSSRParamsGPU)}});
@@ -1257,15 +1161,15 @@ void VansWaterSystem::SetupDescriptors(
         descMgr->WriteImageDescriptor(
             frame.refractionSet, WATER_REFRACTION_BINDING_GBUF_NORMAL,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufNormal().GetSampler(), renderPassManager->GetWaterGBufNormal().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.normal });
         descMgr->WriteImageDescriptor(
             frame.refractionSet, WATER_REFRACTION_BINDING_GBUF_DEPTH,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufLinearDepth().GetSampler(), renderPassManager->GetWaterGBufLinearDepth().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.depth });
         descMgr->WriteImageDescriptor(
             frame.refractionSet, WATER_REFRACTION_BINDING_SCENE_GBUF2,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetGbuffer2(frame.boundGBufferTargetSlot).GetSampler(), renderPassManager->GetGbuffer2(frame.boundGBufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { scenePosition });
         descMgr->WriteImageDescriptor(
             frame.refractionSet, WATER_REFRACTION_BINDING_THICKNESS,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1297,15 +1201,11 @@ void VansWaterSystem::SetupDescriptors(
         descMgr->WriteImageDescriptor(
             frame.thicknessSet, WATER_THICKNESS_BINDING_GBUF_DEPTH,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufLinearDepth().GetSampler(),
-                renderPassManager->GetWaterGBufLinearDepth().GetImageView(),
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.depth });
         descMgr->WriteImageDescriptor(
             frame.thicknessSet, WATER_THICKNESS_BINDING_SCENE_GBUF2,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetGbuffer2(frame.boundGBufferTargetSlot).GetSampler(),
-                renderPassManager->GetGbuffer2(frame.boundGBufferTargetSlot).GetImageView(),
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { scenePosition });
         descMgr->WriteBufferDescriptor(
             frame.thicknessSet, WATER_THICKNESS_BINDING_PARAMS,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -1331,17 +1231,17 @@ void VansWaterSystem::SetupDescriptors(
         frame.volumeSet = sets[slot];
         descMgr->BeginDescriptorUpdate();
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_GBUF_NORMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufNormal().GetSampler(), renderPassManager->GetWaterGBufNormal().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.normal });
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_GBUF_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufLinearDepth().GetSampler(), renderPassManager->GetWaterGBufLinearDepth().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.depth });
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_GBUF_SCATTER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufScatter().GetSampler(), renderPassManager->GetWaterGBufScatter().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { scatter });
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_GBUF_ABSORPTION, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufAbsorption().GetSampler(), renderPassManager->GetWaterGBufAbsorption().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { absorption });
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_THICKNESS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             { { m_WaterThicknessImage.GetSampler(), m_WaterThicknessImage.GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_SCENE_GBUF2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetGbuffer2(frame.boundGBufferTargetSlot).GetSampler(), renderPassManager->GetGbuffer2(frame.boundGBufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { scenePosition });
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_REFRACTION_DATA, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             { { m_WaterRefractionImage.GetSampler(), m_WaterRefractionImage.GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
         descMgr->WriteBufferDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_PARAMS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -1353,9 +1253,9 @@ void VansWaterSystem::SetupDescriptors(
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_DEPTH_OUT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
             { { m_WaterVolumeRawDepthImage.GetSampler(), m_WaterVolumeRawDepthImage.GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_BACKGROUND_PYRAMID, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterBackgroundPyramid().GetSampler(), renderPassManager->GetWaterBackgroundPyramid().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.background });
         descMgr->WriteImageDescriptor(frame.volumeSet, WATER_VOLUME_BINDING_CASCADE_SHADOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetCascadeShadowCompareSampler(), renderPassManager->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
+            { cascadeShadow });
         descMgr->CommitDescriptorUpdates();
         }
     }
@@ -1371,7 +1271,7 @@ void VansWaterSystem::SetupDescriptors(
         frame.volumeFilterSet = sets[slot];
         descMgr->BeginDescriptorUpdate();
         descMgr->WriteImageDescriptor(frame.volumeFilterSet, WATER_VOLUME_FILTER_BINDING_GBUF_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { renderPassManager->GetWaterGBufLinearDepth().GetSampler(), renderPassManager->GetWaterGBufLinearDepth().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.depth });
         descMgr->WriteImageDescriptor(frame.volumeFilterSet, WATER_VOLUME_FILTER_BINDING_RAW_COLOR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             { { m_WaterVolumeRawColorImage.GetSampler(), m_WaterVolumeRawColorImage.GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
         descMgr->WriteImageDescriptor(frame.volumeFilterSet, WATER_VOLUME_FILTER_BINDING_RAW_TRANSMITTANCE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1391,7 +1291,7 @@ void VansWaterSystem::SetupDescriptors(
     }
     m_DescriptorsReady = true;
     if (sceneHZBImage != nullptr)
-        EnsureSSRDescriptorSet(sceneHZBImage);
+        EnsureSSRDescriptorSet(*sceneHZBImage, m_FrameResources.front());
     VANS_LOG("[VansWaterSystem] SetupDescriptors completed");
 }
 
@@ -1410,7 +1310,7 @@ void VansWaterSystem::ReinitializeResolutionResources(
     VansWaterMaterial* material = m_WaterMaterial;
     VansTexture* detailNormal = m_DetailNormalTexture;
     VansTexture* neutralNormal = m_NeutralNormalTexture;
-    const float preservedTime = m_Time;
+    const double preservedTime = m_Time;
     auto preservedRiverWaves=std::move(m_RiverWaves);
 
     Shutdown();
@@ -1515,6 +1415,8 @@ void VansWaterSystem::Shutdown()
     DestroyWaterBuffer(m_WaveParticleSSBO, m_WaveParticleSSBOCreated, dev);
     m_GBufParamsCache = {};
 
+    m_WaveSplatImage.DestroyVulkanImage(dev);
+    m_WaveFilterTempImage.DestroyVulkanImage(dev);
     m_WaveDisplacementImage.DestroyVulkanImage(dev);
     m_WaveDisplacementReady = false;
     m_WaveDerivativeImage.DestroyVulkanImage(dev);
@@ -1540,7 +1442,7 @@ void VansWaterSystem::Shutdown()
     m_WaterGBufferShader = nullptr;
     m_WaterCompositeShader = nullptr;
     m_WaveSimShader = nullptr;
-    m_WaveParticleShader = nullptr;
+    m_WaveParticleShaders.fill(nullptr);
     m_FlowMapShader = nullptr;
     m_WaterSSRShader = nullptr;
     m_WaterRefractionShader = nullptr;
@@ -1556,6 +1458,7 @@ void VansWaterSystem::Shutdown()
     m_Device           = nullptr;
     m_GlobalLayout = VK_NULL_HANDLE;
     m_GlobalSet = VK_NULL_HANDLE;
+    m_ScreenInputs = {};
     VANS_LOG("[VansWaterSystem] Shutdown");
 }
 
@@ -1568,8 +1471,7 @@ void VansWaterSystem::UpdateWaveSSBO()
     if (!m_WaterMaterial)
         return;
 
-    VansWaterConfig config = m_WaterMaterial->m_Config;
-    config.Validate();
+    const VansWaterConfig& config = m_WaterMaterial->m_Config;
     const auto& spectrum = config.m_Spectrum;
     std::vector<GerstnerWaveGPU> waves;
     AutoGenerateGerstnerWaves(waves, spectrum.m_GerstnerWaveCount,
@@ -1585,8 +1487,7 @@ void VansWaterSystem::UpdateWaveParticleSSBO()
     if (!m_Initialized || !m_WaveParticleSSBOCreated || !m_WaterMaterial)
         return;
 
-    VansWaterConfig config = m_WaterMaterial->m_Config;
-    config.Validate();
+    const VansWaterConfig& config = m_WaterMaterial->m_Config;
     std::vector<WaveParticleGPU> particles;
     AutoGenerateWaveParticles(particles, config);
     m_WaveParticleSSBO.SetBufferData(
@@ -1597,30 +1498,25 @@ void VansWaterSystem::UpdateWaveParticleSSBO()
 
 // ============================================================
 // ============================================================
-void VansWaterSystem::Update(float deltaTime, const glm::vec3& cameraPos,
+void VansWaterSystem::Update(std::uint32_t frameSlot, float deltaTime, const glm::vec3& cameraPos,
                              const glm::mat4& viewMatrix, const glm::mat4& vpMatrix,
                              const glm::vec3& mainLightDir,
                              const glm::vec3& mainLightColor)
 {
     m_Time += deltaTime;
-    VansWaterConfig config;
-    if (m_WaterMaterial)
-    {
-        config = m_WaterMaterial->m_Config;
-        config.Validate();
-        m_WaterMaterial->m_Config = config;
-    }
+    if (!m_WaterMaterial) return;
+    const VansWaterConfig& config = m_WaterMaterial->m_Config;
     const auto& geometry = config.m_Geometry;
     const auto& spectrum = config.m_Spectrum;
     const auto& particle = config.m_WaveParticle;
     const auto& flowMap = config.m_FlowMap;
-    FrameResources* frame = m_Device != nullptr
-        ? &m_FrameResources[m_Device->GetFrameResourceSlot()] : nullptr;
+    FrameResources& frame = m_FrameResources[frameSlot];
+    const auto* splineFields = m_SplineFields ? m_SplineFields->Snapshot() : nullptr;
     m_WaterLevel = config.m_WaterLevel;
-    m_RiverWaves.Update(deltaTime,m_SplineFields?m_SplineFields->Snapshot():nullptr,
+    m_RiverWaves.Update(deltaTime,splineFields,
         glm::vec2(cameraPos.x,cameraPos.z),config.m_River.m_Wavelength,config.m_River.m_Lifetime);
-    if (frame != nullptr && frame->riverWaveCreated)
-        frame->riverWaveBuffer.SetBufferData(m_RiverWaves.GpuData().data(), 0,
+    if (frame.riverWaveCreated)
+        frame.riverWaveBuffer.SetBufferData(m_RiverWaves.GpuData().data(), 0,
             m_RiverWaves.GpuData().size() * sizeof(glm::vec4));
 
     const float windLength = spectrum.m_WindSpeed * spectrum.m_WindSpeed / 9.81f;
@@ -1634,8 +1530,7 @@ void VansWaterSystem::Update(float deltaTime, const glm::vec3& cameraPos,
     {
         m_GeometryClipmap->ApplyConfig(geometry);
         m_GeometryClipmap->GeneratePatches(cameraPos);
-        const bool refined=!m_SplineFields || !m_SplineFields->Snapshot() ||
-            m_GeometryClipmap->RefineForRiverFields(*m_SplineFields->Snapshot());
+        const bool refined = !splineFields || m_GeometryClipmap->RefineForRiverFields(*splineFields);
         if (!refined && !m_RiverGeometryBudgetError)
             VANS_LOG_ERROR("[Water] River refinement exceeded its admitted patch budget; inspect the PCG field quality.");
         m_RiverGeometryBudgetError=!refined;
@@ -1643,7 +1538,7 @@ void VansWaterSystem::Update(float deltaTime, const glm::vec3& cameraPos,
     }
 
     WaterGBufferParamsGPU gbufParams = {};
-    gbufParams.riverRendering=glm::vec4(config.m_River.m_FlowGridSize,config.m_River.m_MaxHeight,config.m_River.m_FineDetailStrength,0);
+    gbufParams.riverRendering=glm::vec4(config.m_River.m_FlowGridSize,config.m_River.m_MaxHeight,config.m_River.m_FineDetailStrength,config.m_River.m_Wavelength);
     gbufParams.VPMatrix = vpMatrix;
     gbufParams.ViewMatrix = viewMatrix;
     gbufParams.cameraPosition = glm::vec4(cameraPos, 1.0f);
@@ -1664,7 +1559,7 @@ void VansWaterSystem::Update(float deltaTime, const glm::vec3& cameraPos,
         particle.m_CascadeAmplitudeFalloff, spectrum.m_Depth);
     gbufParams.waveParticleParams1 = glm::vec4(
         particle.m_FoamThreshold, particle.m_FoamSoftness,
-        0.0f, float(particle.m_RandomSeed & 0xffffu));
+        particle.m_PacketWidth, float(particle.m_RandomSeed & 0xffffu));
     gbufParams.flowMapWorld = glm::vec4(flowMap.m_WorldOrigin, flowMap.m_WorldSize);
     gbufParams.flowMapParams = glm::vec4(
         flowMap.m_Enabled ? 1.0f : 0.0f,
@@ -1713,19 +1608,24 @@ void VansWaterSystem::Update(float deltaTime, const glm::vec3& cameraPos,
         m_WaterFFT->SetParams(fp);
     }
 
+    // 流图生成核不消费时间、平流速度或世界映射；只在其实际输入变化时重建。
+    m_FlowMapDirty = m_FlowMapDirty ||
+        m_GBufParamsCache.flowMapParams.x != gbufParams.flowMapParams.x ||
+        m_GBufParamsCache.flowMapFallback != gbufParams.flowMapFallback ||
+        m_GBufParamsCache.waveParticleParams1.w != gbufParams.waveParticleParams1.w;
     m_GBufParamsCache = gbufParams;
-    if (frame != nullptr && frame->gbufParamsCreated)
-        frame->gbufParamsBuffer.SetBufferData(&m_GBufParamsCache, 0, sizeof(WaterGBufferParamsGPU));
+    if (frame.gbufParamsCreated)
+        frame.gbufParamsBuffer.SetBufferData(&m_GBufParamsCache, 0, sizeof(WaterGBufferParamsGPU));
 
-    if (frame != nullptr && frame->compParamsCreated)
+    if (frame.compParamsCreated)
     {
         PBRWaterParamsGPU compParams = BuildPBRWaterParams(
             config, cameraPos, viewMatrix, vpMatrix, mainLightDir, mainLightColor,
             ComputeMaxMipLevel(m_RenderWidth, m_RenderHeight));
-        frame->compParamsBuffer.SetBufferData(&compParams, 0, sizeof(PBRWaterParamsGPU));
+        frame.compParamsBuffer.SetBufferData(&compParams, 0, sizeof(PBRWaterParamsGPU));
     }
 
-    if (frame != nullptr && frame->ssrParamsCreated)
+    if (frame.ssrParamsCreated)
     {
         WaterSSRParamsGPU ssrParams = {};
         ssrParams.cameraPosition = glm::vec4(cameraPos, 1.0f);
@@ -1752,37 +1652,35 @@ void VansWaterSystem::Update(float deltaTime, const glm::vec3& cameraPos,
             0.0f,
             0.0f);
 
-        frame->ssrParamsBuffer.SetBufferData(&ssrParams, 0, sizeof(WaterSSRParamsGPU));
+        frame.ssrParamsBuffer.SetBufferData(&ssrParams, 0, sizeof(WaterSSRParamsGPU));
     }
 
 
-    if (frame != nullptr && frame->thicknessParamsCreated)
+    if (frame.thicknessParamsCreated)
     {
         ThicknessParamsGPU tp = {};
         tp.maxThickness = config.m_SSS.m_MaxThicknessDistance;
         tp.deepFallback = config.m_SSS.m_DeepWaterThicknessFallback;
-        frame->thicknessParamsBuffer.SetBufferData(&tp, 0, sizeof(ThicknessParamsGPU));
+        frame.thicknessParamsBuffer.SetBufferData(&tp, 0, sizeof(ThicknessParamsGPU));
     }
 
 }
 
 // ============================================================
 // ============================================================
-void VansWaterSystem::UpdateWaveSimulation(VansVKCommandBuffer& cmd, float /*deltaTime*/)
+void VansWaterSystem::UpdateWaveSimulation(VansVKCommandBuffer& cmd, std::uint32_t frameSlot)
 {
     if (!m_Initialized || !m_DescriptorsReady)
         return;
-    const FrameResources& frame = m_FrameResources[m_Device->GetFrameResourceSlot()];
+    const FrameResources& frame = m_FrameResources[frameSlot];
 
-    VansWaterConfig config;
-    if (m_WaterMaterial)
-        config = m_WaterMaterial->m_Config;
-    config.Validate();
-    const VansWaveMode mode = config.m_Spectrum.m_Mode;
-    const int cascadeCount = config.m_Spectrum.m_CascadeCount;
+    const auto mode = static_cast<VansWaveMode>(m_GBufParamsCache.geometryParams.w);
+    const int cascadeCount = m_GBufParamsCache.geometryParams.z;
 
     auto runFlowMap = [&]()
     {
+        if (m_FlowMapReady && !m_FlowMapDirty)
+            return;
         if (m_FlowMapShader == nullptr || frame.flowMapSet == VK_NULL_HANDLE)
             return;
 
@@ -1819,9 +1717,10 @@ void VansWaterSystem::UpdateWaveSimulation(VansVKCommandBuffer& cmd, float /*del
         afterCompute.subresourceRange = beforeCompute.subresourceRange;
         cmd.PipelineBarrier(
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             {}, {}, { afterCompute });
         m_FlowMapReady = true;
+        m_FlowMapDirty = false;
     };
 
     auto runSurfaceCompute = [&](VansComputeShader* shader, VkDescriptorSetLayout layout, VkDescriptorSet set)
@@ -1891,7 +1790,44 @@ void VansWaterSystem::UpdateWaveSimulation(VansVKCommandBuffer& cmd, float /*del
 
     auto runWaveParticle = [&]()
     {
-        runSurfaceCompute(m_WaveParticleShader, m_WaveParticleLayout, frame.waveParticleSet);
+        auto barrier = [&](VansVKImage& image, uint32_t layers,
+                           VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                           VkAccessFlags srcAccess, VkAccessFlags dstAccess)
+        {
+            VkImageMemoryBarrier memory{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            memory.srcAccessMask=srcAccess; memory.dstAccessMask=dstAccess;
+            memory.oldLayout=memory.newLayout=VK_IMAGE_LAYOUT_GENERAL;
+            memory.srcQueueFamilyIndex=memory.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+            memory.image=image.GetImage();
+            memory.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,layers};
+            cmd.PipelineBarrier(src,dst,{},{},{memory});
+        };
+        constexpr uint32_t layers=VansWaterConfig::MAX_SPECTRUM_CASCADES;
+        const auto compute=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        const auto read=VK_ACCESS_SHADER_READ_BIT, write=VK_ACCESS_SHADER_WRITE_BIT;
+        barrier(m_WaveSplatImage,layers,compute,VK_PIPELINE_STAGE_TRANSFER_BIT,read|write,VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkClearColorValue zero{};
+        cmd.ClearColorImage(m_WaveSplatImage,VK_IMAGE_LAYOUT_GENERAL,zero,layers);
+        barrier(m_WaveSplatImage,layers,VK_PIPELINE_STAGE_TRANSFER_BIT,compute,VK_ACCESS_TRANSFER_WRITE_BIT,read|write);
+        // 帧间 WAR/WAW 覆盖渲染采样、上次核读取和波形模式切换。
+        barrier(m_WaveFilterTempImage,layers,compute,compute,read|write,write);
+        barrier(m_WaveDisplacementImage,layers,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,compute,read|write,write);
+        barrier(m_WaveDerivativeImage,layers*2,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,compute,read|write,write);
+        const uint32_t groups=(WAVE_TEXTURE_SIZE+7)/8;
+        for (int pass=0;pass<4;++pass)
+        {
+            auto* shader=m_WaveParticleShaders[pass];
+            cmd.EnsureComputeShader(*shader,{m_WaveParticleLayout});
+            cmd.DispatchCompute(*shader,pass==0 ? uint32_t((std::max)(1,(m_GBufParamsCache.simulationParams.y+63)/64)) : groups,
+                pass==0 ? 1u : groups,uint32_t(cascadeCount),{frame.waveParticleSet});
+            if(pass==0)barrier(m_WaveSplatImage,layers,compute,compute,write,read);
+            if(pass==1)barrier(m_WaveFilterTempImage,layers,compute,compute,write,read);
+            if(pass==2)barrier(m_WaveDisplacementImage,layers,compute,compute,write,read);
+        }
+        const auto graphics=VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        barrier(m_WaveDisplacementImage,layers,compute,graphics,write,read);
+        barrier(m_WaveDerivativeImage,layers*2,compute,graphics,write,read);
+        m_WaveDisplacementReady=m_WaveDerivativeReady=true;
     };
 
     runFlowMap();
@@ -1899,7 +1835,7 @@ void VansWaterSystem::UpdateWaveSimulation(VansVKCommandBuffer& cmd, float /*del
     bool fftReady = false;
     if (mode == VansWaveMode::FFT && m_WaterFFT && m_WaterFFT->IsReady())
     {
-        m_WaterFFT->UpdateFFT(cmd, m_Time);
+        m_WaterFFT->UpdateFFT(cmd, frameSlot, m_Time);
         m_WaveDisplacementReady = true;
         m_WaveDerivativeReady = true;
         fftReady = true;
@@ -1919,7 +1855,7 @@ void VansWaterSystem::UpdateWaveSimulation(VansVKCommandBuffer& cmd, float /*del
         runGerstner();
     else if (mode == VansWaveMode::WaveParticle)
     {
-        if (m_WaveParticleShader && frame.waveParticleSet != VK_NULL_HANDLE)
+        if (frame.waveParticleSet != VK_NULL_HANDLE)
             runWaveParticle();
         else
         {
@@ -1936,7 +1872,7 @@ void VansWaterSystem::UpdateWaveSimulation(VansVKCommandBuffer& cmd, float /*del
 
 // ============================================================
 // ============================================================
-void VansWaterSystem::RenderWaterGBuffer(VansVKCommandBuffer& cmd, GlobalStateData& globalState)
+void VansWaterSystem::RenderWaterGBuffer(VansVKCommandBuffer& cmd, GlobalStateData globalState, std::uint32_t frameSlot)
 {
     static int s_DbgFrame = 0;
     bool dbgLog = (s_DbgFrame++ % 120) == 0;
@@ -1947,7 +1883,7 @@ void VansWaterSystem::RenderWaterGBuffer(VansVKCommandBuffer& cmd, GlobalStateDa
             VANS_LOG_WARN("[WaterGBuffer] EARLY RETURN: init/descReady/patches not ready");
         return;
     }
-    const FrameResources& frame = m_FrameResources[m_Device->GetFrameResourceSlot()];
+    const FrameResources& frame = m_FrameResources[frameSlot];
     if (m_WaterGBufferShader == nullptr || m_GeometryClipmap->GetVertexBuffer() == VK_NULL_HANDLE)
     {
         if (dbgLog)
@@ -2007,16 +1943,30 @@ void VansWaterSystem::RenderWaterGBuffer(VansVKCommandBuffer& cmd, GlobalStateDa
 
 // ============================================================
 // ============================================================
-void VansWaterSystem::DispatchWaterSSR(VansVKCommandBuffer& cmd)
+void VansWaterSystem::RecordPreCompute(VansVKCommandBuffer& cmd, std::uint32_t frameSlot, VansVKImage* sceneHZB)
 {
     if (!m_Initialized || !m_DescriptorsReady)
         return;
 
+    const FrameResources& frame = m_FrameResources[frameSlot];
+    {
+        VANS_GPU_SCOPE(cmd.GetVKCommandBuffer(), "Water Pre-Compute");
+        if (sceneHZB)
+            EnsureSSRDescriptorSet(*sceneHZB, frame);
+        DispatchWaterThicknessCS(cmd, frame);
+        DispatchRefractionCS(cmd, frame);
+        DispatchWaterVolumeCS(cmd, frame);
+        DispatchWaterVolumeFilterCS(cmd, frame);
+    }
+    DispatchWaterSSR(cmd, frame);
+}
+
+void VansWaterSystem::DispatchWaterSSR(VansVKCommandBuffer& cmd, const FrameResources& frame)
+{
     // Inspector optimization: SSR enable guard
     if (m_WaterMaterial && !m_WaterMaterial->m_Config.m_SSR.m_Enabled)
         return;
 
-    const FrameResources& frame = m_FrameResources[m_Device->GetFrameResourceSlot()];
     if (m_WaterSSRShader != nullptr && frame.ssrSet != VK_NULL_HANDLE)
     {
         VkImageMemoryBarrier beforeSSR = {};
@@ -2059,19 +2009,16 @@ void VansWaterSystem::DispatchWaterSSR(VansVKCommandBuffer& cmd)
 
 // ============================================================
 // ============================================================
-void VansWaterSystem::EnsureSSRDescriptorSet(VansVKImage* hzbImage)
+void VansWaterSystem::EnsureSSRDescriptorSet(VansVKImage& hzbImage, const FrameResources& recordingFrame)
 {
     if (m_FrameResources[0].ssrSet != VK_NULL_HANDLE) return;
-    if (hzbImage == nullptr) return;
-    if (!m_Initialized || !m_DescriptorsReady) return;
     if (m_WaterSSRShader == nullptr)
         return;
     for (const FrameResources& frame : m_FrameResources)
         if (!frame.ssrParamsCreated) return;
 
     auto* descMgr = VansVKDescriptorManager::GetInstance();
-    auto* rp = VansRenderPassManager::GetInstance();
-    if (descMgr == nullptr || rp == nullptr) return;
+    if (descMgr == nullptr) return;
 
     // Create layout + allocate set
     std::vector<VkDescriptorSet> sets;
@@ -2102,28 +2049,30 @@ void VansWaterSystem::EnsureSSRDescriptorSet(VansVKImage* hzbImage)
     {
         const FrameResources& frame = m_FrameResources[slot];
         const VkDescriptorSet set = frame.ssrSet;
+        // The GBuffer owner clears retired slot images in place. Seed such an inactive
+        // set with the recording slot until its own GBuffer target is selected again.
+        auto* scenePosition = frame.scenePosition->GetImage() != VK_NULL_HANDLE
+            ? frame.scenePosition : recordingFrame.scenePosition;
         descMgr->WriteImageDescriptor(
             set, WATER_SSR_BINDING_GBUF_NORMAL,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { rp->GetWaterGBufNormal().GetSampler(), rp->GetWaterGBufNormal().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.normal });
         descMgr->WriteImageDescriptor(
             set, WATER_SSR_BINDING_GBUF_DEPTH,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { rp->GetWaterGBufLinearDepth().GetSampler(), rp->GetWaterGBufLinearDepth().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.depth });
         descMgr->WriteImageDescriptor(
             set, WATER_SSR_BINDING_SCENE_HZB,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { hzbImage->GetSampler(), hzbImage->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
+            { { hzbImage.GetSampler(), hzbImage.GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
         descMgr->WriteImageDescriptor(
             set, WATER_SSR_BINDING_SCENE_GBUF2,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { rp->GetGbuffer2(frame.boundGBufferTargetSlot).GetSampler(),
-                rp->GetGbuffer2(frame.boundGBufferTargetSlot).GetImageView(),
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { ReadOnlyImageDescriptor(*scenePosition) });
         descMgr->WriteImageDescriptor(
             set, WATER_SSR_BINDING_SCENE_COLOR,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            { { rp->GetWaterBackgroundPyramid().GetSampler(), rp->GetWaterBackgroundPyramid().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
+            { m_ScreenInputs.background });
         descMgr->WriteBufferDescriptor(
             set, WATER_SSR_BINDING_PARAMS,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -2138,11 +2087,8 @@ void VansWaterSystem::EnsureSSRDescriptorSet(VansVKImage* hzbImage)
     VANS_LOG("[VansWaterSystem] SSR descriptor sets created with HZB for " << m_FrameResources.size() << " frame slots.");
 }
 
-void VansWaterSystem::DispatchRefractionCS(VansVKCommandBuffer& cmd)
+void VansWaterSystem::DispatchRefractionCS(VansVKCommandBuffer& cmd, const FrameResources& frame)
 {
-    if (!m_Initialized || !m_DescriptorsReady)
-        return;
-    const FrameResources& frame = m_FrameResources[m_Device->GetFrameResourceSlot()];
 
     // Inspector optimization: Refraction enable guard
     if (m_WaterMaterial && !m_WaterMaterial->m_Config.m_Refraction.m_Enabled)
@@ -2199,11 +2145,8 @@ void VansWaterSystem::DispatchRefractionCS(VansVKCommandBuffer& cmd)
 
 // ============================================================
 // ============================================================
-void VansWaterSystem::DispatchWaterThicknessCS(VansVKCommandBuffer& cmd)
+void VansWaterSystem::DispatchWaterThicknessCS(VansVKCommandBuffer& cmd, const FrameResources& frame)
 {
-    if (!m_Initialized || !m_DescriptorsReady)
-        return;
-    const FrameResources& frame = m_FrameResources[m_Device->GetFrameResourceSlot()];
 
     if (m_WaterThicknessShader == nullptr || frame.thicknessSet == VK_NULL_HANDLE)
         return;
@@ -2256,11 +2199,8 @@ void VansWaterSystem::DispatchWaterThicknessCS(VansVKCommandBuffer& cmd)
 // ============================================================
 // DispatchWaterVolumeCS / DispatchWaterVolumeFilterCS
 // ============================================================
-void VansWaterSystem::DispatchWaterVolumeCS(VansVKCommandBuffer& cmd)
+void VansWaterSystem::DispatchWaterVolumeCS(VansVKCommandBuffer& cmd, const FrameResources& frame)
 {
-    if (!m_Initialized || !m_DescriptorsReady)
-        return;
-    const FrameResources& frame = m_FrameResources[m_Device->GetFrameResourceSlot()];
     if (m_WaterVolumeShader == nullptr || frame.volumeSet == VK_NULL_HANDLE ||
         m_GlobalLayout == VK_NULL_HANDLE || m_GlobalSet == VK_NULL_HANDLE)
         return;
@@ -2321,11 +2261,8 @@ void VansWaterSystem::DispatchWaterVolumeCS(VansVKCommandBuffer& cmd)
 
 
 
-void VansWaterSystem::DispatchWaterVolumeFilterCS(VansVKCommandBuffer& cmd)
+void VansWaterSystem::DispatchWaterVolumeFilterCS(VansVKCommandBuffer& cmd, const FrameResources& frame)
 {
-    if (!m_Initialized || !m_DescriptorsReady)
-        return;
-    const FrameResources& frame = m_FrameResources[m_Device->GetFrameResourceSlot()];
     if (m_WaterVolumeFilterShader == nullptr || frame.volumeFilterSet == VK_NULL_HANDLE)
         return;
 
@@ -2384,11 +2321,11 @@ void VansWaterSystem::DispatchWaterVolumeFilterCS(VansVKCommandBuffer& cmd)
 }
 // ============================================================
 // ============================================================
-void VansWaterSystem::RenderWaterComposite(VansVKCommandBuffer& cmd, GlobalStateData& globalState)
+void VansWaterSystem::RenderWaterComposite(VansVKCommandBuffer& cmd, GlobalStateData globalState, std::uint32_t frameSlot)
 {
     if (!m_Initialized || !m_DescriptorsReady)
         return;
-    const FrameResources& frame = m_FrameResources[m_Device->GetFrameResourceSlot()];
+    const FrameResources& frame = m_FrameResources[frameSlot];
     if (m_WaterCompositeShader == nullptr)
         return;
 

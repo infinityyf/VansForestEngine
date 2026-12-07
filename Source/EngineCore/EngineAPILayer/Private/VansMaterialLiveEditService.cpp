@@ -437,10 +437,8 @@ bool ApplyClothTextureEdits(VansScene& scene, VansClothMaterial& cloth,
         &VansClothMaterial::m_OpacityTexture};
     static_assert(members.size() == Vans::VansClothTextureSlots.size());
     auto* manager = scene.GetMaterialManager();
-    const int index = cloth.GetGlobalMaterialIndex();
-    if (!manager || index < 0 || index >= static_cast<int>(manager->m_GlobalClothParamData.size()) ||
-        index >= static_cast<int>(manager->m_GlobalPBRParamData.size()) ||
-        !manager->HasGlobalBindlessSlot(static_cast<size_t>(index) * 5 + 4)) return false;
+    const auto textureBase = manager->GetPreparedClothTextureBase(cloth);
+    if (!textureBase) return false;
     std::array<VansTexture*, members.size()> previous{}, replacements{};
     std::array<bool, members.size()> selected{};
     for (size_t i = 0; i < members.size(); ++i) previous[i] = replacements[i] = cloth.*members[i];
@@ -501,11 +499,10 @@ bool ApplyClothTextureEdits(VansScene& scene, VansClothMaterial& cloth,
         const std::string slot = Vans::VansClothTextureSlots[i];
         const int bindless = StandardBindlessSlotIndexForMaterial(cloth, slot);
         if (bindless >= 0)
-            manager->ReplaceGlobalBindlessTexture(static_cast<size_t>(index * 5 + bindless),
+            manager->ReplaceGlobalBindlessTexture(*textureBase + static_cast<std::size_t>(bindless),
                 replacements[i]);
         if (slot == "basecolor")
-            manager->ReplaceGlobalBindlessTexture(static_cast<size_t>(index * 5 + 2),
-                replacements[i]);
+            manager->ReplaceGlobalBindlessTexture(*textureBase + 2, replacements[i]);
     }
     scene.RefreshClothLightingTextures(cloth);
     for (const auto& edit : edits)

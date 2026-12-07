@@ -18,6 +18,8 @@
 #include <cstring>
 #include <limits>
 #include <utility>
+#include <mutex>
+#include <unordered_map>
 
 #include <../../STBImge/stb_image.h>
 
@@ -85,6 +87,18 @@ namespace VansGraphics
 	{
 		switch (cookedFormat)
 		{
+		case Vans::VansCookedTextureFormat::BC1:
+			if (!useCompress || (importChannel != 3 && importChannel != 4)) return false;
+			result = isSRGB ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+			return true;
+		case Vans::VansCookedTextureFormat::BC4:
+			if (!useCompress || importChannel != 1 || isSRGB) return false;
+			result = VK_FORMAT_BC4_UNORM_BLOCK;
+			return true;
+		case Vans::VansCookedTextureFormat::BC5:
+			if (!useCompress || importChannel != 2 || isSRGB) return false;
+			result = VK_FORMAT_BC5_UNORM_BLOCK;
+			return true;
 		case Vans::VansCookedTextureFormat::BC3:
 			if (!useCompress || importChannel != 4)
 				return false;
@@ -337,8 +351,37 @@ namespace VansGraphics
 	// VansTexture 实现
 	// =====================================================================
 
+    struct VansTextureContentPublication final
+    {
+        std::mutex mutex;
+        bool alive=true;
+        std::uint64_t next=1;
+        std::unordered_map<std::uint64_t,std::function<void()>> observers;
+    };
+
+    VansTexture::VansTexture() : m_ContentPublication(std::make_shared<VansTextureContentPublication>()) {}
+    VansTextureContentSubscription::VansTextureContentSubscription(std::shared_ptr<VansTextureContentPublication> publication,std::uint64_t token)
+        :m_Publication(std::move(publication)),m_Token(token) {}
+    VansTextureContentSubscription::~VansTextureContentSubscription()
+    { std::lock_guard<std::mutex> lock(m_Publication->mutex);m_Publication->observers.erase(m_Token); }
+    std::unique_ptr<VansTextureContentSubscription> VansTexture::ObserveSampledContent(std::function<void()> observer)
+    {
+        std::lock_guard<std::mutex> lock(m_ContentPublication->mutex);
+        const auto token=m_ContentPublication->next++;m_ContentPublication->observers.emplace(token,std::move(observer));
+        return std::unique_ptr<VansTextureContentSubscription>(new VansTextureContentSubscription(m_ContentPublication,token));
+    }
+    void VansTexture::NotifySampledContentChanged()
+    {
+        std::vector<std::function<void()>> callbacks;
+        {std::lock_guard<std::mutex> lock(m_ContentPublication->mutex);if(!m_ContentPublication->alive)return;
+         for(const auto& observer:m_ContentPublication->observers)callbacks.push_back(observer.second);}
+        for(const auto& callback:callbacks)callback();
+    }
+
 	VansTexture::~VansTexture()
 	{
+        {std::lock_guard<std::mutex> lock(m_ContentPublication->mutex);
+         m_ContentPublication->alive=false;m_ContentPublication->observers.clear();}
 		if (m_SampledReference)
 			m_SampledReference->m_Texture = nullptr;
 		// 空纹理可在设备创建前或显式释放后析构，不应再访问全局设备指针。
@@ -1155,6 +1198,7 @@ namespace VansGraphics
 			return false;
 		}
 
+        m_Image.SetAllocationDiagnosticName(("Texture/Cooked/"+loadDesc.cookedPath).c_str());
 		std::vector<VkBufferImageCopy> regions;
 		regions.reserve(cooked.mips.size());
 		for (std::size_t mipIndex = 0; mipIndex < cooked.mips.size(); ++mipIndex)

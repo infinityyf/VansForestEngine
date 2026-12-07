@@ -432,8 +432,11 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
         manager->InitializeGlobalTextureBindings({defaults[0],defaults[1],defaults[0],defaults[2],defaults[3]});
         Require(manager->FlushMaterialPayload(cloth),"initial Cloth CPU payload");
         auto instance=GIInstanceMaterialGPU::ResolveCloth(0,false,.5f,false,{1,1,1},1);
-        instance.clothMaterialIndex=0;scene.GetTLASInstanceMaterials().push_back(instance);
-        for(size_t i:{0u,1u,3u,2u,3u}) scene.GetTLASInstanceTextureBindings().push_back(defaults[i]);
+        instance.clothMaterialIndex=0;
+        VansRayTracingMaterialBindings bindings;
+        bindings.instances.push_back(instance);
+        for(size_t i:{0u,1u,3u,2u,3u}) bindings.textures.push_back(defaults[i]);
+        scene.PublishRayTracingMaterialBindings(std::move(bindings));
         MaterialTransactionBackend backend(*gpu.device);NoMaterialFrameSource source;
         VansRenderSystem renderSystem(backend,source,true);
         Require(renderSystem.InitializeFrameExecution(),"material RenderThread startup");
@@ -506,7 +509,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             std::memcpy(&snapshotParameters,snapshot.cloth.bytes.data(),sizeof(snapshotParameters));
             Require(snapshotParameters.flags.x==uint32_t(masked)&&
                 snapshotParameters.flags.z==uint32_t(masked),"Cloth snapshot flags restored");
-            Require(std::get<VansTexture*>(scene.GetTLASInstanceTextureBindings()[2])->GetImage().GetImageView()==
+            Require(std::get<VansTexture*>(scene.GetRayTracingGeometry().textureBindings[2])->GetImage().GetImageView()==
                 (masked?assigned[6]:defaults[3])->GetImage().GetImageView(),"GI instance opacity/neutral texture refresh");
             return snapshot;
         };

@@ -70,23 +70,29 @@ namespace VansGraphics
             return entry;
         }
 
+		// 实际迁移名单只有这一处；编译和审计共用，不能各自维护副本。
+		constexpr const char* MigratedAsyncPasses[] = {
+			VansRenderPassNames::VegetationCompute,
+			VansRenderPassNames::MainCameraHiZCull,
+			VansRenderPassNames::TileLightBuild,
+			VansRenderPassNames::AtmosphereStaticLuts,
+			VansRenderPassNames::CloudShadow,
+			VansRenderPassNames::AtmosphereViewLuts,
+			VansRenderPassNames::HZB,
+			VansRenderPassNames::GTAODepth,
+			VansRenderPassNames::GTAOMain,
+			VansRenderPassNames::GTAODenoise,
+			VansRenderPassNames::GITrace,
+			VansRenderPassNames::GIProbeUpdate,
+			VansRenderPassNames::AmbientSkyCache,
+			VansRenderPassNames::GIData,
+		};
+
 		bool IsMigratedAsyncPass(const char* passName)
 		{
-			return std::strcmp(passName, VansRenderPassNames::VegetationCompute) == 0
-				|| std::strcmp(passName, VansRenderPassNames::MainCameraHiZCull) == 0
-				|| std::strcmp(passName, VansRenderPassNames::TileLightBuild) == 0
-				|| std::strcmp(passName, VansRenderPassNames::AtmosphereStaticLuts) == 0
-				|| std::strcmp(passName, VansRenderPassNames::CloudShadow) == 0
-				|| std::strcmp(passName, VansRenderPassNames::AtmosphereViewLuts) == 0
-				|| std::strcmp(passName, VansRenderPassNames::VolumetricCloud) == 0
-				|| std::strcmp(passName, VansRenderPassNames::HZB) == 0
-				|| std::strcmp(passName, VansRenderPassNames::GITrace) == 0
-				|| std::strcmp(passName, VansRenderPassNames::GIProbeUpdate) == 0
-				|| std::strcmp(passName, VansRenderPassNames::AmbientSkyCache) == 0
-				|| std::strcmp(passName, VansRenderPassNames::GIData) == 0
-				|| std::strcmp(passName, VansRenderPassNames::GTAODepth) == 0
-				|| std::strcmp(passName, VansRenderPassNames::GTAOMain) == 0
-				|| std::strcmp(passName, VansRenderPassNames::GTAODenoise) == 0;
+			for (const auto* migrated : MigratedAsyncPasses)
+				if (std::strcmp(passName, migrated) == 0)return true;
+			return false;
 		}
 
 		VansRenderPassNodeDesc MakeNodeDesc(
@@ -160,6 +166,14 @@ namespace VansGraphics
                 }
                 if(std::strcmp(entry.name,VansRenderPassNames::TemporalUpscale)==0)
                     for(const char* output:outputs) desc.reads.push_back({output,VansRenderResourceUsage::SampledRead});
+                if(std::strcmp(entry.name,VansRenderPassNames::DisplayPostProcess)==0)
+                {
+                    for(auto& input:desc.reads)
+                    {
+                        if(input.name=="Depth")input.name="TemporalSurfaceDepth";
+                        else if(input.name=="MotionVector")input.name="TemporalSurfaceMotion";
+                    }
+                }
             }
 			for (auto& read : desc.reads)
 			{
@@ -525,7 +539,8 @@ namespace VansGraphics
                     { { "HairDebugPreview", VansRenderResourceUsage::StorageWrite } },
                     { "On-demand Hair intermediate previews" } },
 				{ VansRenderPassNames::DepthOfFieldPrepare, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
-					{ { "SceneColor", VansRenderResourceUsage::SampledRead } },
+					{ { "SceneColor", VansRenderResourceUsage::SampledRead },
+                      { "GBuffer2", VansRenderResourceUsage::SampledRead } },
 					{ { "DepthOfField", VansRenderResourceUsage::StorageWrite } },
 					{ "Depth of field" } },
 				{ VansRenderPassNames::TransparentSceneColorPrepare, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
@@ -593,7 +608,9 @@ namespace VansGraphics
 				{ VansRenderPassNames::DisplayPostProcess, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
 					{ { "UpscalerHDRColor", VansRenderResourceUsage::SampledRead },
 					  { "Exposure", VansRenderResourceUsage::SampledRead },
-					  { "Bloom", VansRenderResourceUsage::SampledRead } },
+					  { "Bloom", VansRenderResourceUsage::SampledRead },
+                      { "Depth", VansRenderResourceUsage::SampledRead },
+                      { "MotionVector", VansRenderResourceUsage::SampledRead } },
 					{ { "FinalDisplayColor", VansRenderResourceUsage::ColorAttachmentWrite } },
 					{ "Exposure", "Bloom composite", "Tone mapping", "Color grading" } },
 				{ VansRenderPassNames::RuntimeUI, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
@@ -683,21 +700,7 @@ namespace VansGraphics
 			outErrors.emplace_back(std::string(passName) + (write ? " missing write: " : " missing read: ") + resourceName);
 		};
 
-		for (const char* passName : {
-			VansRenderPassNames::VegetationCompute,
-			VansRenderPassNames::MainCameraHiZCull,
-			VansRenderPassNames::TileLightBuild,
-			VansRenderPassNames::AtmosphereStaticLuts,
-			VansRenderPassNames::CloudShadow,
-			VansRenderPassNames::AtmosphereViewLuts,
-			VansRenderPassNames::HZB,
-			VansRenderPassNames::GTAODepth,
-			VansRenderPassNames::GTAOMain,
-			VansRenderPassNames::GTAODenoise,
-			VansRenderPassNames::GITrace,
-			VansRenderPassNames::AmbientSkyCache,
-			VansRenderPassNames::GIProbeUpdate,
-			VansRenderPassNames::GIData })
+		for (const char* passName : MigratedAsyncPasses)
 		{
 			const VansRenderPassCatalogEntry* pass = findPass(passName);
 			if (pass == nullptr || !pass->allowAsyncCompute)

@@ -1,0 +1,174 @@
+{
+  "date": "2026-12-05",
+  "scope": "Stage3 focused native Editor input/CCT/animation tests; not final continuous game route",
+  "scene": "Scenes/WarehouseInteraction_Stage3_Test.json",
+  "sharedMediaRoot": "D:/WorkSpace/ForestEngine/.scratch/WarehouseSequenceMedia",
+  "cases": [
+    {
+      "id": "front09_armed_on",
+      "spawn": [
+        31.17,
+        0.04,
+        -12.285
+      ],
+      "yaw": 180,
+      "armed": true,
+      "lamp": true,
+      "expect": "success",
+      "sessions": 1,
+      "camera": "tps_then_contact",
+      "diagnosticContactSide": true,
+      "handoffProbe": true,
+      "maxRecordSeconds": 28
+    },
+    {
+      "id": "front06_empty_off",
+      "spawn": [
+        31.17,
+        0.04,
+        -12.58
+      ],
+      "yaw": 180,
+      "armed": false,
+      "lamp": false,
+      "expect": "success",
+      "sessions": 1,
+      "camera": "tps_then_contact",
+      "maxRecordSeconds": 24
+    },
+    {
+      "id": "oblique_armed_off",
+      "spawn": [
+        31.2,
+        0.04,
+        -12.36
+      ],
+      "yaw": 135,
+      "armed": true,
+      "lamp": false,
+      "expect": "success",
+      "sessions": 1,
+      "camera": "tps_then_contact",
+      "maxRecordSeconds": 26
+    },
+    {
+      "id": "empty_on_from_real_prior_session",
+      "spawn": [
+        31.17,
+        0.04,
+        -12.285
+      ],
+      "yaw": 180,
+      "armed": true,
+      "lamp": true,
+      "expect": "success",
+      "sessions": 2,
+      "secondSession": "After first actual holster/LeverContact, original S+Alt input walks back; owner reset restores switch only; second F enters empty with original lamp still held/on.",
+      "camera": "tps_then_contact",
+      "maxRecordSeconds": 38
+    },
+    {
+      "id": "blocked_front_empty_off",
+      "spawn": [
+        31.17,
+        0.04,
+        -12.24
+      ],
+      "yaw": 180,
+      "armed": false,
+      "lamp": false,
+      "expect": "blocked",
+      "sessions": 0,
+      "blocker": {
+        "position": [
+          31.17,
+          0.65,
+          -12.67
+        ],
+        "halfExtents": [
+          0.45,
+          0.65,
+          0.04
+        ]
+      },
+      "camera": "tps",
+      "maxRecordSeconds": 18
+    },
+    {
+      "id": "side_rejected_empty_off",
+      "spawn": [
+        31.55,
+        0.04,
+        -12.35
+      ],
+      "yaw": 180,
+      "armed": false,
+      "lamp": false,
+      "expect": "refused",
+      "sessions": 0,
+      "camera": "tps",
+      "maxRecordSeconds": 14
+    },
+    {
+      "id": "cancel_before_cover_armed_on",
+      "spawn": [
+        31.17,
+        0.04,
+        -12.285
+      ],
+      "yaw": 180,
+      "armed": true,
+      "lamp": true,
+      "expect": "cancel_before_contact",
+      "sessions": 0,
+      "cancelAtCommonTime": 0.9,
+      "camera": "tps_then_contact",
+      "handoffProbe": true,
+      "maxRecordSeconds": 28
+    },
+    {
+      "id": "entry_wait_original_stop",
+      "spawn": [
+        32.0,
+        0.04,
+        -11.0
+      ],
+      "yaw": 180,
+      "armed": false,
+      "lamp": false,
+      "expect": "entry_stop",
+      "sessions": 0,
+      "camera": "tps",
+      "maxRecordSeconds": 15
+    },
+    {
+      "id": "cancel_during_left_press",
+      "spawn": [
+        31.17,
+        0.04,
+        -12.285
+      ],
+      "yaw": 180,
+      "armed": true,
+      "lamp": true,
+      "expect": "cancel_before_contact",
+      "sessions": 1,
+      "camera": "tps_then_contact",
+      "diagnosticContactSide": true,
+      "handoffProbe": true,
+      "maxRecordSeconds": 28,
+      "cancelAfterPress": true,
+      "cancelAtCommonTime": 3.065
+    }
+  ],
+  "rules": [
+    "Every F approach/turn/stop uses original TPS Follow, never an external observation camera. E1 starts only after real ContactStarted. Original TPS returns on PoseReady. One case alone keeps a whole-body contact diagnostic angle; it is not battle/operation acceptance.",
+    "Spawn and yaw are authoring initial conditions before Play; no runtime actor/capsule position writes or teleports.",
+    "H/L/F and paired S+Alt are a scoped in-engine input shim, never OS/UI input simulation.",
+    "F test request retains original DemoHall on_update/activate_interaction plus manager/viewport gates; the missing legacy HUD shell alone is bypassed in fixture. No direct begin/contact/LeverContact calls. Production SliceHUD/F routing is not accepted here.",
+    "Source original body/rig/hair/torch/gun identities and actual collision geometry are retained.",
+    "Whole-body approach/stop and close contact share the same real session and continuous recording.",
+    "Any unexpected contact, source error, Vulkan validation error or recorder failure fails the focused run.",
+    "All functional and naturalness outcomes remain OPEN until actual execution and video review."
+  ]
+}

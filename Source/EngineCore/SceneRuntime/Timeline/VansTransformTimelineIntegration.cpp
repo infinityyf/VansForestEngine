@@ -9,6 +9,7 @@
 #include "../../TimelineRuntime/VansTimelineModuleApplierState.h"
 #include "../../TimelineRuntime/VansTimelineSampleExtension.h"
 #include "../../TimelineCore/VansTimelineTrackExtensionRegistry.h"
+#include "../../CameraCore/VansCameraCore.h"
 
 #define GLM_ENABLE_EXPERIMENTAL
 #include <glm/gtx/quaternion.hpp>
@@ -330,9 +331,11 @@ public:
 				{
 					// VansCamera 直接把 Transform 的 X/Y 欧拉角解释为 pitch/yaw，
 					// 不能使用面向对象局部轴的 quatLookAt 结果。
-					desiredCameraEuler = {
-						glm::degrees(std::asin(std::clamp(normalized.y, -1.0f, 1.0f))),
-						glm::degrees(std::atan2(normalized.z, normalized.x)), 0.0f };
+					const std::string upAxis = String(reader, context.section->extensionData, 8);
+					const glm::vec3 localUp = upAxis == "Z" ? glm::vec3(0, 0, 1) :
+						(upAxis == "X" ? glm::vec3(1, 0, 0) : glm::vec3(0, 1, 0));
+					desiredCameraEuler = VansCameraLookRotation(normalized, basisRotation * localUp,
+						transform.m_Rotation);
 				}
 				else
 				{

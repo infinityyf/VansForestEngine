@@ -198,13 +198,13 @@ bool TestDirectionalSceneLightingVisualContract(const std::string& projectRoot, 
             markStage("fixed_exposure");
             auto post = fixture.api.GetPostProcessSettings();
             Check(post.available, "Directional visual post-process settings unavailable");
-            post.enableAutoExposure = false;
-            post.exposureCompensation = config.at("exposureCompensation").get<float>();
+            std::get<bool>(Vans::EditorAPI::FindPostProcessField(post,"exposure.enableAutoExposure")->value) = false;
+            std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value) = config.at("exposureCompensation").get<float>();
             fixture.api.ApplyPostProcessSettings(post);
-            Check(!fixture.api.GetPostProcessSettings().enableAutoExposure &&
-                fixture.api.GetPostProcessSettings().exposureCompensation == post.exposureCompensation,
+            Check(!std::get<bool>(Vans::EditorAPI::FindPostProcessField(fixture.api.GetPostProcessSettings(),"exposure.enableAutoExposure")->value) &&
+                std::get<float>(Vans::EditorAPI::FindPostProcessField(fixture.api.GetPostProcessSettings(),"exposure.exposureCompensation")->value) == std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value),
                 "Directional visual fixed exposure was not applied");
-            result["exposureCompensation"] = post.exposureCompensation;
+            result["exposureCompensation"] = std::get<float>(Vans::EditorAPI::FindPostProcessField(post,"exposure.exposureCompensation")->value);
             const auto rendering = fixture.api.GetUpscalerSettings();
             result["rendering"] = {{"backend", unsigned(rendering.effectiveBackend)}, {"quality", unsigned(rendering.effectiveQuality)},
                 {"renderWidth", rendering.renderWidth}, {"renderHeight", rendering.renderHeight},
@@ -280,7 +280,7 @@ bool TestDirectionalSceneLightingVisualContract(const std::string& projectRoot, 
                     Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<CaptureViews>(directory, captureFacts)),
                         "Directional visual HDR/sky capture failed");
                     captureFacts["label"] = label; captureFacts["scale"] = scale; captureFacts["completedFrame"] = completedFrames;
-                    captureFacts["exposureCompensation"] = fixture.api.GetPostProcessSettings().exposureCompensation;
+                    captureFacts["exposureCompensation"] = std::get<float>(Vans::EditorAPI::FindPostProcessField(fixture.api.GetPostProcessSettings(),"exposure.exposureCompensation")->value);
                     result["captures"].push_back(std::move(captureFacts));
                     WriteResult(output, result);
                     std::cout << "[DirectionalSceneVisual] captured=" << label << " scale=" << scale

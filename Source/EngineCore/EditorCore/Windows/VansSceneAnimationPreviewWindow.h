@@ -89,6 +89,9 @@ namespace VansGraphics
 		std::vector<Vans::EditorAPI::AnimationTargetBindingDTO> m_TargetBindings;
 		std::string m_NewChainId;
 		Vans::EditorAPI::AnimationRigChainDTO m_ChainDraft;
+		Vans::EditorAPI::AnimationRigSplineChainDTO m_SplineDraft;
+		std::string m_SplineOriginalId;
+		bool m_SplineDraftDirty = false;
 		Vans::EditorAPI::AnimationRigJointLimitDTO m_LimitDraft;
 		Vans::EditorAPI::AnimationRigRotationDistributionDTO m_RotationDraft;
 		std::string m_LimitOriginalBone, m_RotationOriginalId;

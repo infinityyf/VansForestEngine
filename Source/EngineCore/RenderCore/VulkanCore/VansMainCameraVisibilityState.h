@@ -13,7 +13,10 @@ namespace VansGraphics
 	class VansVKDevice;
 	class VansRenderWorld;
     class VansVKCommandBuffer;
+	class VansVKImage;
+	class VansComputeShader;
     struct VansFrameSubmitNode;
+	struct VansDrawSubmissionList;
 	struct VansRenderViewSnapshot;
 
 	// Vulkan backend owner for main-camera HiZ history, frame-slot GPU resources,
@@ -30,6 +33,11 @@ namespace VansGraphics
 			uint32_t frameSlotIndex,
 			uint64_t frameSerial);
 		bool UploadActiveCandidates(VansVKDevice& device);
+		void InitializeHiZCullPass();
+		void ReleaseHiZCullPassAtIdle();
+		void RecordHiZCull(VansVKDevice& device, VansVKCommandBuffer& commands, VansVKImage* hzb,
+			uint32_t mipCount, VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet,
+			uint32_t frameIndex, const glm::mat4& depthSourceView);
 		void MarkDispatched(const glm::mat4& depthSourceView);
 		void ResolveRecordedFrameSubmission(bool submitted);
 
@@ -46,7 +54,8 @@ namespace VansGraphics
         void SetGpuDrawEnabled(bool enabled);
         bool RecordGpuDrawSnapshot(VansVKDevice& device,VansVKCommandBuffer& command);
         void InitializeActiveVisibilityGpu(VansVKCommandBuffer& command);
-        glm::uvec2 GetGpuDrawDecision(VansRenderProxyHandle proxy) const;
+		const std::vector<glm::uvec2>& PrepareGpuDrawDecisions(const VansDrawSubmissionList& submission);
+		void ResolveGpuDrawPreparation(bool prepared);
         VkBuffer GetGpuDrawSnapshotBuffer() const;
         uint32_t GetGpuDrawSnapshotCount() const;
         uint64_t GetGpuDrawSnapshotSourceSerial() const;
@@ -110,9 +119,13 @@ namespace VansGraphics
 			const VansRenderClipFrustum& frustum,
 			const VansRenderSceneFrameSnapshot& sceneSnapshot,
 			const VansRenderWorld& renderWorld);
+		void RefreshPublishedSources(const VansRenderSceneFrameSnapshot& snapshot);
 		void PublishDebugSnapshot(bool publishCulledNodes);
 
 		std::array<FrameSlot, kFrameSlotCount> m_FrameSlots;
+		VansComputeShader* m_HiZCullShader = nullptr;
+		VkDescriptorSetLayout m_HiZCullLayout = VK_NULL_HANDLE;
+		std::vector<VkDescriptorSet> m_HiZCullSets;
 		VansMainCameraHiZCullSettings m_Settings;
 		VansMainCameraHiZHistoryState m_History;
 		VansMainCameraVisibilityStats m_Stats;
@@ -125,13 +138,30 @@ namespace VansGraphics
 		struct CurrentCullRecord
 		{
 			std::uint32_t generation = 0;
+			std::uint64_t visibilityGeneration = 0;
 			bool frustumVisible = true;
 			bool hasHiZCandidate = false;
 			DrawVisibilityRecord hiZ;
 		};
 		const CurrentCullRecord* FindCurrentCull(VansRenderProxyHandle proxy) const;
+		struct DrawDecision
+		{
+			glm::uvec2 gpu{ UINT32_MAX, 1u };
+			bool visible = true;
+			uint64_t statistics = 0;
+		};
+		DrawDecision EvaluateDraw(VansRenderProxyHandle proxy) const;
+		std::vector<glm::uvec2> m_GpuDrawDecisions;
+		uint64_t m_PreparedGpuDrawStatistics = 0;
+		uint64_t m_PreparedGpuDrawSerial = 0;
 		std::vector<CurrentCullRecord> m_CurrentCullBySlot;
 		std::vector<VansRenderProxyHandle> m_StaticVisibilityQuery;
+		struct RetainedSourceLocations {std::vector<std::size_t> inputs;};
+		VansRenderProxyLookup<RetainedSourceLocations> m_RetainedSourceLocations;
+		VansRenderPublishedArray<VansRenderMainCameraCullInput> m_PreviousCullInputs;
+		std::vector<std::size_t> m_DetailedSourceIndices,m_ActiveSourceIndices;
+		std::uint64_t m_SourceSceneEpoch=0;
+		std::uint64_t m_CurrentCullGeneration=0;
         VansRenderProxyLookup<DrawVisibilityRecord> m_DrawVisibilityByProxy;
 		HiZSourcePose m_RetiredSourcePose;
         bool m_GpuDrawEnabled=false;

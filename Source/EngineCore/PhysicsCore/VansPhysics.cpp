@@ -12,6 +12,8 @@
 #include <cmath>
 #include <iostream>
 #include <chrono>
+#include <unordered_map>
+#include <limits>
 #include <vehicle2/PxVehicleAPI.h>
 
 namespace VansEngine
@@ -69,6 +71,7 @@ namespace VansEngine
 		VansPhysicsPairFilterCallback pairFilterCallback;
 		VansPhysicsErrorCallback errorCallback;
 		VansPhysicsAllocator allocator;
+		std::unordered_map<const PxRigidActor*, std::uint32_t> actorTransforms;
 	};
 
 	// ============================================================================
@@ -341,6 +344,7 @@ namespace VansEngine
 	void VansPhysicsSystem::Shutdown()
 	{
 		StopSimulation();
+		m_Native->actorTransforms.clear();
 
 		VansClothSystem& clothSystem = VansClothSystem::GetInstance();
 		const bool hadResources =
@@ -597,6 +601,29 @@ namespace VansEngine
 			return glm::vec3(gravity.x, gravity.y, gravity.z);
 		}
 		return glm::vec3(0.0f, -9.81f, 0.0f);
+	}
+
+	bool VansPhysicsNativeAccess::BindActorTransformLocked(VansPhysicsSystem& system,
+		const PxRigidActor* actor, std::uint32_t transformId)
+	{
+		if (!actor || transformId == (std::numeric_limits<std::uint32_t>::max)()) return false;
+		const auto [entry, inserted] = system.m_Native->actorTransforms.emplace(actor, transformId);
+		return inserted || entry->second == transformId;
+	}
+
+	void VansPhysicsNativeAccess::UnbindActorTransformLocked(VansPhysicsSystem& system,
+		const PxRigidActor* actor)
+	{
+		system.m_Native->actorTransforms.erase(actor);
+	}
+
+	bool VansPhysicsNativeAccess::TryGetActorTransformLocked(const VansPhysicsSystem& system,
+		const PxRigidActor* actor, std::uint32_t& transformId)
+	{
+		const auto found = system.m_Native->actorTransforms.find(actor);
+		if (found == system.m_Native->actorTransforms.end()) return false;
+		transformId = found->second;
+		return true;
 	}
 
 	PxScene* VansPhysicsNativeAccess::Scene(VansPhysicsSystem& system)

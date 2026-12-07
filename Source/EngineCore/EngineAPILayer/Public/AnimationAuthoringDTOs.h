@@ -233,6 +233,12 @@ namespace Vans::EditorAPI
 		bool linearPoseBlend = false;
 	};
 
+	struct AnimationSplineIKSettingsDTO
+	{
+		AnimationSplineIKSettingsDTO();
+		float weight, rollDegrees, startTwistDegrees, endTwistDegrees, positionTolerance;
+	};
+
 	struct AnimationChainIKSettingsDTO
 	{
 		int maxIterations = 16;
@@ -376,6 +382,10 @@ namespace Vans::EditorAPI
 		std::string m_ChainId;
 		std::vector<std::string> m_ChainIds;
 		std::string m_RotationProfileId;
+		std::string m_SplineChainId;
+		std::vector<AnimationGoalDefinitionDTO> m_ControlPoints;
+		AnimationSplineIKSettingsDTO m_SplineSettings;
+		std::string m_SplineWeightParameter, m_RollParameter, m_StartTwistParameter, m_EndTwistParameter;
 		AnimationAimConstraintSettingsDTO m_AimSettings;
 		float m_TargetHalfLife = 0.08f;
 		AnimationGroundingSettingsDTO m_GroundingSettings;
@@ -659,6 +669,7 @@ namespace Vans::EditorAPI
 		case VansGraphics::VansAnimGraphNodeType::Grounding:
 		case VansGraphics::VansAnimGraphNodeType::LimbIK:
 		case VansGraphics::VansAnimGraphNodeType::RotationDistribution:
+		case VansGraphics::VansAnimGraphNodeType::SplineIK:
 		case VansGraphics::VansAnimGraphNodeType::PoseCheckpoint:
 		case VansGraphics::VansAnimGraphNodeType::SaveCachedPose:
 		case VansGraphics::VansAnimGraphNodeType::ChainIK: return { input(0, "Pose"), output(0, "Pose") };

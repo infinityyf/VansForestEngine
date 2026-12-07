@@ -3,6 +3,8 @@
 
 #include "../../Common/CameraData.glsl"
 #include "../../Common/ModelData.glsl"
+// 深度与颜色绘制共用该程序，禁止链接优化产生不同的覆盖深度。
+invariant gl_Position;
 
 // ── Vertex attributes ──────────────────────────────────────────────────────
 layout( location = 0 ) in vec3 inPosition;

@@ -1,3 +1,4 @@
+#include "PcgTileFixture.h"
 #include "NavigationAIContractTests.h"
 
 #include "../EngineCore/AICore/VansAIBlackboard.h"
@@ -47,6 +48,7 @@
 #include "../EngineCore/PhysicsCore/VansPhysicsNode.h"
 #include "../EngineCore/PhysicsCore/VansTerrainPhysicsNode.h"
 #include "../EngineCore/TerrainCore/VansTerrainBrush.h"
+#include "../EngineCore/TerrainCore/VansTerrainSurfaceQuery.h"
 #include "../EngineCore/NavigationCore/Detail/VansNavigationHeightfieldInput.h"
 #include "../EngineCore/PhysicsCore/VansCharacterControllerNode.h"
 #include "../EngineCore/RuntimeCore/VansRuntimePhaseGuard.h"
@@ -633,6 +635,14 @@ bool CheckPhysicsNavigationSourceEquivalence()
         sample.m_Rotation={rotation[0],rotation[1],rotation[2]};
         poses.push_back(sample);
     }
+    {
+        auto sample=pose;
+        const auto rotation=ProjectSceneQuaternionToEulerDegrees({0,-.906307913193009f,0,.42261799119740884f},false);
+        sample.m_Rotation={rotation[0],rotation[1],rotation[2]};
+        sample.m_Position={737.8340498223089f,37.12493234348694f,48.3265328262357f};
+        sample.m_Scale={.8106754084623919f,.9504989190800064f,.707179231458212f};
+        poses.push_back(sample);
+    }
     for(const auto& sample:poses)
     for(const auto type:{PhysicsColliderType::Box,PhysicsColliderType::Sphere,PhysicsColliderType::Capsule})
     {
@@ -713,6 +723,13 @@ bool CheckPhysicsNavigationSourceEquivalence()
         // Release caller data immediately: subsequent actor/scale updates must only use the native mesh.
         source.reset();
         if(!Expect(sourceLifetime.expired(),"Cooked node retains the caller's CPU geometry")) return false;
+        auto rounded=sample; rounded.m_Scale+=glm::vec3(2.e-7f);
+        VansTransformStore::Write(id,rounded); node.SyncActorFromTransform();
+        if(!Expect(VansPhysicsCollisionGeometry::Capture(node,.05f,4*1024*1024,captured,error) &&
+            VansPhysicsCollisionGeometry::Build(properties,rounded,sample.m_Scale,&prototypeGeometry,.05f,
+                4*1024*1024,authored,error) && captured.geometry->positions==authored.positions &&
+            captured.geometry->indices==authored.indices,
+            "Sub-threshold world scale rounding differs from the retained native mesh shape scale")) return false;
         auto changed=sample; changed.m_Position+=glm::vec3(.25f,.15f,-.5f); changed.m_Scale={1.7f,.9f,.6f};
         VansTransformStore::Write(id,changed); node.SyncActorFromTransform();
         if(!Expect(VansPhysicsCollisionGeometry::Capture(node,.05f,4*1024*1024,captured,error) &&
@@ -951,14 +968,15 @@ bool CheckCommittedPcgCollisionSources()
     mask.mask.width=mask.mask.height=2; mask.mask.pixels.assign(4,65535);
     if(!check(repository.Publish<VansPcgMaskAsset>(maskGuid,VansAssetType::PcgMask,2,
         std::make_shared<const VansPcgMaskAsset>(mask),mask.Dependencies(),error).IsValid(),"PCG collision operation")) return false;
-    layer.fixedInstances={{"wall","solid",{0,1.5f,0}}, {"visual-a","visual",{-3,0,-3}}, {"visual-b","visual",{3,0,3}}};
+    {auto tileRecords=Vans::Tests::ReadTileRecords(layer);tileRecords.fixed={{"wall","solid",{0,1.5f,0}}, {"visual-a","visual",{-3,0,-3}}, {"visual-b","visual",{3,0,3}}};Vans::Tests::SetTileRecords(layer,tileRecords);}
     region.layers={layer}; recipe.regions={region};
     VansPcgUpdatePlan update; VansPcgCollisionPlan collisions;
     if(!check(VansPcgUpdatePlanner::PlanRecipe(recipe,repository,{},std::nullopt,{},VansPcgUpdatePartition::PerLayer,update,error) &&
         BuildPcgCollisionPlan(update,collisions,error) && collisions.instances.size()==1 && collisions.noCollisionPrototype.size()==1 &&
         collisions.noCollisionPrototype.front().instanceCount==2,("Actual recipe planner lost collision or render-only exclusions: "+error).c_str())) return false;
     const auto identity=collisions.instances.front();
-    auto moved=recipe; moved.regions.front().cellSize=2; moved.regions.front().layers.front().fixedInstances.front().position[0]=4;
+    auto moved=recipe; moved.regions.front().cellSize=2; {auto& movedLayer=moved.regions.front().layers.front();auto records=Vans::Tests::ReadTileRecords(movedLayer);
+        for(auto& entry:records.fixed)if(entry.id=="wall")entry.position[0]=4;Vans::Tests::SetTileRecords(movedLayer,records);}
     VansPcgCollisionPlan movedCollisions;
     if(!check(VansPcgUpdatePlanner::PlanRecipe(moved,repository,{},std::nullopt,{},VansPcgUpdatePartition::PerLayer,update,error) &&
         BuildPcgCollisionPlan(update,movedCollisions,error) && movedCollisions.instances.front().ownerGuid==identity.ownerGuid &&
@@ -1122,6 +1140,21 @@ bool CheckNavigationSourceCollection()
     };
     if(!Expect(VansNavigationSourceCollector::Collect(snapshot,settings,"World",input,error) &&
         std::abs(area(*input.profiles.front().geometry)-12)<1.e-5,"Overlapping Surface union duplicates or loses floor coverage")) return false;
+    {
+        auto disjoint=snapshot;auto baked=settings;baked.maps.front().updateMode=VansNavigationMapUpdateMode::Baked;
+        auto door=source;door.id="DynamicDoor";door.ownerId="DoorOwner";door.hasExplicitSource=true;door.isStatic=false;
+        door.source.mode=VansNavigationSourceMode::Include;door.worldTransform=glm::translate(glm::mat4(1),glm::vec3(50,0,0));
+        door.boundsMinimum=source.boundsMinimum+glm::vec3(50,0,0);door.boundsMaximum=source.boundsMaximum+glm::vec3(50,0,0);
+        disjoint.sources.push_back(door);VansNavigationBuildInput outside;
+        if(!Expect(VansNavigationSourceCollector::Collect(disjoint,baked,"World",outside,error) &&
+            std::abs(area(*outside.profiles.front().geometry)-12)<1.e-5,
+            "A disjoint runtime door blocks an unrelated baked navigation Surface")) return false;
+        const auto preserved=outside.profiles.front().geometry;
+        disjoint.sources.back().worldTransform=glm::mat4(1);disjoint.sources.back().boundsMinimum=source.boundsMinimum;disjoint.sources.back().boundsMaximum=source.boundsMaximum;
+        if(!Expect(!VansNavigationSourceCollector::Collect(disjoint,baked,"World",outside,error) &&
+            outside.profiles.front().geometry==preserved && error.find("Runtime geometry strategy")!=std::string::npos,
+            "An intersecting dynamic source bypasses baked navigation strategy validation")) return false;
+    }
     std::uint64_t firstHash=0,secondHash=0;
     if(!ComputeNavigationBuildInputHash(input.profiles.front(),firstHash,error)) return false;
     std::reverse(snapshot.surfaces.begin(),snapshot.surfaces.end());
@@ -1139,6 +1172,11 @@ bool CheckNavigationSourceCollection()
     if(!Expect(VansNavigationSourceCollector::Collect(snapshot,settings,"World",input,error) &&
         contributionHash("source/A/Floor")==floorHash,
         "Per-source collision fingerprint depends on triangle order")) return false;
+    mesh->indices={2,3,1,2,1,0};
+    if(!Expect(VansNavigationSourceCollector::Collect(snapshot,settings,"World",input,error) &&
+        contributionHash("source/A/Floor")==floorHash &&
+        ComputeNavigationBuildInputHash(input.profiles.front(),secondHash,error) && firstHash==secondHash,
+        "Cyclic native triangle winding changes clipped polygon fans or source freshness")) return false;
     for(std::size_t vertex=0;vertex<mesh->VertexCount();++vertex) mesh->positions[vertex*3+1]=.1f;
     if(!Expect(VansNavigationSourceCollector::Collect(snapshot,settings,"World",input,error) &&
         contributionHash("source/A/Floor")!=floorHash,
@@ -1249,6 +1287,24 @@ bool CheckNavigationSourceCollection()
         liveTerrain.heightfield->spacingZ==snapshot.sources.front().heightfield->spacingZ &&
         liveTerrain.heightfield->heightScale==snapshot.sources.front().heightfield->heightScale,
         "Runtime Terrain capture differs from the offline physical samples")) return false;
+    // 真实 PhysX 顶点必须贴合同一可见像素中心表面，不能直接把纹素当作端点网格。
+    for(std::uint32_t z=0;z<terrain->height;++z) for(std::uint32_t x=0;x<terrain->width;++x)
+    {
+        const auto& field=*liveTerrain.heightfield;
+        VansTerrainSurfaceSample visible;
+        if(!Expect(VansTerrainSurfaceQuery::Sample(*terrain,field.origin.x+x*field.spacingX,
+            field.origin.z+z*field.spacingZ,visible) &&
+            std::abs(visible.height-(field.origin.y+field.samples[z*field.columns+x]*field.heightScale))<=field.heightScale*.51f+1.e-5f,
+            "Terrain physics vertices differ from visual pixel-center sampling")) return false;
+    }
+    auto invalidPhysicalSampling=*terrain;
+    invalidPhysicalSampling.settings.terrainSize=-1;
+    std::int16_t preservedPhysicalSample=1234;
+    if(!Expect(!VansTerrainSurfaceQuery::SamplePhysicsGrid(invalidPhysicalSampling,0,0,preservedPhysicalSample) &&
+        preservedPhysicalSample==1234,"Invalid Terrain physical sampling changed its output")) return false;
+    invalidPhysicalSampling=*terrain; invalidPhysicalSampling.heights.pop_back();
+    if(!Expect(!VansTerrainSurfaceQuery::SamplePhysicsGrid(invalidPhysicalSampling,0,0,preservedPhysicalSample) &&
+        preservedPhysicalSample==1234,"Incomplete Terrain pixel storage reached physical sampling")) return false;
     const auto frozenTerrain=liveTerrain.heightfield;
     if(!Expect(!physical.CaptureCollisionSurface(1,liveTerrain,error) && liveTerrain.heightfield==frozenTerrain,
         "Cached Terrain capture bypasses a reduced allocation budget")) return false;
@@ -6773,24 +6829,80 @@ bool RunCrowdSceneMovementContract(const std::filesystem::path& scene)
         !Expect(config.has_value(), "Missing crowd configuration")) return false;
     VansCrowdWorld world;
     VansCrowdMovementSettings settings;
-    if (!Expect(world.Initialize(config->routes, settings, error, config->independentLimit), error)) return false;
+    if (!Expect(world.Initialize(config->routes, settings, error, config->independentLimit,
+        config->spawns, config->initialMotion), error)) return false;
 
     struct Bounds { glm::vec3 lo, hi; };
     std::vector<Bounds> spawnBounds;
+    std::vector<Bounds> routeBounds;
     for (const auto& route : config->routes)
     {
         auto lo = route.points.front(), hi = lo;
         for (const auto& p : route.points) { lo = glm::min(lo, p); hi = glm::max(hi, p); }
         spawnBounds.insert(spawnBounds.end(), route.count, Bounds{lo - route.halfWidth, hi + route.halfWidth});
+        routeBounds.push_back({lo - route.halfWidth, hi + route.halfWidth});
     }
+    for (const auto& spawn : config->spawns) spawnBounds.push_back(routeBounds[spawn.route]);
     const auto& motion = world.Motion();
     std::vector<bool> leftSpawnRoute(motion.size());
     std::vector<glm::vec3> previous(motion.size());
+    std::vector<glm::vec3> origins, goals;
+    const bool directed = !config->spawns.empty() && config->initialMotion == VansCrowdInitialMotion::Hold;
+    double commandMilliseconds = 0.0;
+    if (directed)
+    {
+        for (std::size_t i = 0; i < motion.size(); ++i)
+        {
+            origins.push_back(motion[i].position);
+            const auto& points = config->routes[config->spawns[i].route].points;
+            goals.push_back(*std::max_element(points.begin(), points.end(), [&](const auto& a, const auto& b) {
+                return glm::distance(a, origins.back()) < glm::distance(b, origins.back());
+            }));
+        }
+    }
+    auto submitTargets = [&](const std::vector<glm::vec3>& targets, std::uint64_t sequence) {
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t first = 0; first < targets.size(); first += MaximumCrowdMotionBatch)
+        {
+            std::vector<VansCrowdMotionCommand> commands;
+            for (auto i = first; i < std::min(first + MaximumCrowdMotionBatch, targets.size()); ++i)
+            {
+                VansCrowdMotionCommand command;
+                command.generation = world.PopulationGeneration(); command.id = static_cast<std::uint32_t>(i + 1);
+                command.sequence = sequence; command.target = targets[i]; command.speed = settings.walkSpeed;
+                commands.push_back(command);
+            }
+            std::vector<VansCrowdMotionReceipt> receipts;
+            if (!Expect(world.SubmitMotionCommands(commands, receipts, error), error) ||
+                !Expect(receipts.size() == commands.size() && std::all_of(receipts.begin(), receipts.end(), [](const auto& r) {
+                    return r.result == VansCrowdMotionCommandResult::Accepted;
+                }), "Scene endpoint roundtrip rejected a movement command")) return false;
+        }
+        commandMilliseconds += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return true;
+    };
+    if (directed && !submitTargets(goals, 1)) return false;
     std::vector<double> distanceAt150s(motion.size());
     double stepMilliseconds = 0.0;
     constexpr int steps = 180 * 30;
     for (int step = 0; step < steps; ++step)
     {
+        if (directed && (step == 30 * 30 || step == 60 * 30))
+        {
+            const auto& expected = step == 30 * 30 ? goals : origins;
+            bool allArrived = true;
+            for (std::size_t i = 0; i < motion.size(); ++i)
+                if (glm::distance(motion[i].position, expected[i]) >= .02f)
+                {
+                    allArrived = false;
+                    const auto& p = motion[i].position;
+                    std::cerr << "[CrowdSceneMovement] id=" << motion[i].id << " second=" << step / 30
+                        << " position=" << p.x << ',' << p.y << ',' << p.z << " expected="
+                        << expected[i].x << ',' << expected[i].y << ',' << expected[i].z << '\n';
+                }
+            if (!Expect(allArrived, "Scene resident failed its explicit endpoint roundtrip")) return false;
+            if (step == 30 * 30 && !submitTargets(origins, 2)) return false;
+        }
         for (std::size_t i = 0; i < motion.size(); ++i) previous[i] = motion[i].position;
         const auto start = std::chrono::steady_clock::now();
         world.Advance(1.0 / 30.0);
@@ -6832,6 +6944,78 @@ bool RunCrowdSceneMovementContract(const std::filesystem::path& scene)
         << " movingLast30s=" << movingLast30s << " finalMedianWithin20m=" << density[density.size()/2]
         << " finalMaxWithin20m=" << density.back()
         << " meanAllActiveStepMs=" << stepMilliseconds / steps << '\n';
+    if (directed)
+    {
+        if (!Expect(moved == static_cast<std::ptrdiff_t>(motion.size()) && movingLast30s == 0,
+            "Explicit Hold scene did not move every resident and stop after returning")) return false;
+        std::cout << "[CrowdSceneMovement] endpointRoundtrips=" << motion.size()
+            << " totalCommandMs=" << commandMilliseconds << " residentBytes=" << world.ResidentStateBytesPerAgent()
+            << " pathCapacityBytes=" << world.PathCapacityBytes() << '\n';
+        std::cout << "[CrowdSceneMovement] topologyCapacityBytes=" << world.TopologyCapacityBytes()
+            << " sharedSearchScratchBytes=" << world.SearchScratchCapacityBytes()
+            << " agentCapacityBytes=" << world.AgentCapacityBytes()
+            << " requestCapacityBytes=" << world.RequestCapacityBytes()
+            << " motionCapacityBytes=" << world.MotionCapacityBytes() << '\n';
+        // Exercise shared authored endpoints with every other resident holding
+        // their actual spawn. This catches aisle/standing-body clearance that
+        // simultaneous same-route roundtrips cannot expose. No project rules.
+        std::uint64_t sequence = 3;
+        std::size_t tours = 0;
+        auto travelOne = [&](std::size_t index, const glm::vec3& target) {
+            VansCrowdMotionCommand command;
+            command.generation = world.PopulationGeneration(); command.id = static_cast<std::uint32_t>(index + 1);
+            command.sequence = sequence++; command.target = target; command.speed = settings.walkSpeed;
+            std::vector<VansCrowdMotionReceipt> receipts;
+            if (!Expect(world.SubmitMotionCommands({command}, receipts, error), error) ||
+                !Expect(receipts.size() == 1 && receipts.front().result == VansCrowdMotionCommandResult::Accepted,
+                    "Shared endpoint tour command rejected")) return false;
+            for (int tick = 0; tick < 120 * 30; ++tick)
+            {
+                world.Advance(1.0 / 30.0);
+                if (tick % 30 != 0) continue;
+                std::vector<VansCrowdMotionStatus> status;
+                if (!world.ReadMotionStatuses({command.id}, status, error)) return false;
+                if (status.front().state == VansCrowdMotionRequestState::Arrived) return true;
+            }
+            const auto& p = motion[index].position;
+            std::cerr << "[CrowdSceneMovement] shared endpoint blocked id=" << command.id << " position="
+                << p.x << ',' << p.y << ',' << p.z << " target=" << target.x << ',' << target.y << ',' << target.z << '\n';
+            return false;
+        };
+        for (std::size_t i = 0; i < motion.size() && tours < 128; ++i)
+        {
+            const auto source = config->spawns[i].route;
+            if (config->routes[source].junctionPoints.empty()) continue;
+            std::vector<std::size_t> component{source};
+            for (std::size_t cursor = 0; cursor < component.size(); ++cursor)
+                for (const auto marked : config->routes[component[cursor]].junctionPoints)
+                    for (std::size_t r = 0; r < config->routes.size(); ++r)
+                    {
+                        if (std::find(component.begin(), component.end(), r) != component.end()) continue;
+                        const auto& route = config->routes[r];
+                        for (const auto point : route.junctionPoints)
+                            if (route.points[point] == config->routes[component[cursor]].points[marked])
+                            { component.push_back(r); break; }
+                    }
+            for (const auto r : component)
+                for (const auto& target : config->routes[r].points)
+                {
+                    if (tours >= 128) break;
+                    bool occupied = false;
+                    for (std::size_t other = 0; other < origins.size(); ++other)
+                        if (other != i && std::abs(origins[other].y - target.y) < settings.height &&
+                            glm::length(glm::vec2(origins[other].x - target.x, origins[other].z - target.z)) <
+                                2.f * settings.radius + .1f) occupied = true;
+                    if (occupied) continue;
+                    if (!travelOne(i, target)) return false;
+                    ++tours;
+                }
+            if (!travelOne(i, origins[i])) return false;
+        }
+        std::cout << "[CrowdSceneMovement] PASS sharedEndpointTours=" << tours
+            << " searchScratchBytes=" << world.SearchScratchCapacityBytes()
+            << " pathCapacityBytes=" << world.PathCapacityBytes() << '\n';
+    }
     return true;
 }
 

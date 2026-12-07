@@ -106,6 +106,13 @@ namespace VansGraphics
 		return -1;
 	}
 
+	int VansCompiledAnimationRig::FindSplineChain(const std::string& id) const
+	{
+		for (std::size_t i = 0; i < splineChains.size(); ++i)
+			if (splineChains[i].id == id) return static_cast<int>(i);
+		return -1;
+	}
+
 	const VansCompiledRigJointLimit* VansCompiledAnimationRig::FindJointLimit(int boneIndex) const
 	{
 		const auto found = std::find_if(jointLimits.begin(), jointLimits.end(),
@@ -583,6 +590,65 @@ namespace VansGraphics
 			std::stable_sort(profile.recipients.begin(), profile.recipients.end(),
 				[&](const auto& a, const auto& b) { return depths[a.boneIndex] < depths[b.boneIndex]; });
 			outRig.rotationDistributions.push_back(std::move(profile));
+		}
+
+		if (!asset.splineChains.empty())
+		{
+			std::vector<glm::mat4> bindModel;
+			if (!VansPoseMath::BuildReferenceModelTransforms(skeleton, bindModel, &error)) return false;
+			for (const auto& source : asset.splineChains)
+			{
+				if (source.id.empty() || outRig.FindSplineChain(source.id) >= 0
+					|| source.bones.size() < 3 || source.bones.size() > VansMaxProceduralChainBones
+					|| !ValidAxis(source.rootUpAxisLocal))
+				{ error = "Spline chain requires a unique id, 3-64 joints and a valid root Up: " + source.id; return false; }
+				VansCompiledSplineChain chain;
+				chain.id = source.id;
+				std::unordered_set<int> seen;
+				for (const auto& identity : source.bones)
+				{
+					const int bone = skeleton.FindBoneIndex(identity);
+					if (bone < 0 || !seen.insert(bone).second || outRig.FindJointLimit(bone))
+					{ error = "Spline chain has a missing/duplicate bone or unsupported joint limit: " + identity; return false; }
+					chain.boneIndices.push_back(bone);
+				}
+				if (!IsContinuous(skeleton, chain.boneIndices))
+				{ error = "Spline chain must follow direct parent-child order: " + source.id; return false; }
+				const int root = chain.boneIndices.front(), parent = skeleton.bones[root].parentIndex;
+				VansBoneTransform rootRest, parentRest;
+				if (!VansPoseMath::TryDecompose(bindModel[root], rootRest)
+					|| (parent >= 0 && !VansPoseMath::TryDecompose(bindModel[parent], parentRest)))
+				{ error = "Spline root reference transform cannot be decomposed"; return false; }
+				glm::vec3 up = rootRest.rotation * glm::normalize(source.rootUpAxisLocal);
+				chain.rootUpAxisParentLocal = glm::inverse(parentRest.rotation) * up;
+				glm::vec3 previousDirection(0);
+				for (std::size_t i = 0; i + 1 < chain.boneIndices.size(); ++i)
+				{
+					const int bone = chain.boneIndices[i], child = chain.boneIndices[i + 1];
+					glm::vec3 direction = glm::vec3(bindModel[child][3] - bindModel[bone][3]);
+					if (!ValidAxis(direction))
+					{ error = "Spline chain has a zero-length bind segment: " + source.id; return false; }
+					direction = glm::normalize(direction);
+					if (i)
+					{
+						const float dot = glm::dot(previousDirection, direction);
+						if (dot < -0.9999f)
+						{ error = "Spline bind chain has an ambiguous reversed direction"; return false; }
+						const glm::vec3 cross = glm::cross(previousDirection, direction);
+						up = glm::normalize(glm::quat(1 + dot, cross.x, cross.y, cross.z)) * up;
+					}
+					up -= direction * glm::dot(up, direction);
+					if (!ValidAxis(up))
+					{ error = "Spline root Up is parallel to its bind segment; choose another local axis"; return false; }
+					up = glm::normalize(up);
+					VansBoneTransform rest;
+					if (!VansPoseMath::TryDecompose(bindModel[bone], rest))
+					{ error = "Spline bind frame cannot be decomposed"; return false; }
+					chain.referenceUpLocal.push_back(glm::inverse(rest.rotation) * up);
+					previousDirection = direction;
+				}
+				outRig.splineChains.push_back(std::move(chain));
+			}
 		}
 
 		for (const VansRigContactDefinition& source : asset.contacts)

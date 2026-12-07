@@ -98,6 +98,7 @@ struct PcgInstanceItem {
  PcgInstanceOrigin origin=PcgInstanceOrigin::Generated;
  bool locked=false,removed=false,orphan=false;
  std::array<float,3> position{},scale{1,1,1};
+ std::array<float,3> sourcePosition{};
  std::array<float,4> rotation{0,0,0,1};
 };
 struct PcgInstanceSnapshot : PcgEditorOperationResult {

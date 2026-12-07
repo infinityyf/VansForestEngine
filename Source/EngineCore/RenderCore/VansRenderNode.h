@@ -15,10 +15,17 @@
 #include <vector>
 #include <queue>
 #include <optional>
+#include <functional>
+#include <string_view>
 
 namespace VansGraphics
 {
 	struct VansDrawPacket;
+    struct VansGraphicsDrawBinding;
+    enum class VansRenderNodeChange : std::uint32_t
+    {
+        Resources=1u, DrawState=2u, Geometry=4u, Enabled=8u, MaterialParameters=16u
+    };
     class VansClothRenderBinding;
 	enum  RenderNodeType
 	{
@@ -47,32 +54,54 @@ namespace VansGraphics
 	class VansCamera;
 	class VansRenderNode : public VansNode
 	{
+        std::string m_NodeNameValue;
+        VansMesh* m_MeshValue = nullptr;
+        VansClothRenderBinding* m_ClothRenderBindingValue = nullptr;
+        std::optional<VansRenderBounds> m_ClothWorldBoundsValue;
+        VansMesh* m_DrawMeshValue = nullptr;
+        std::vector<VansMesh*> m_DrawLodMeshesValue;
+        VansMaterial* m_MaterialValue = nullptr;
+        bool m_RayTracingEnabledValue = true;
+        std::uint32_t m_GroundWeatherEffectsValue = VANS_GROUND_WEATHER_NONE;
+        uint32_t m_DecalReceiverIdValue = 0;
+        float m_DecalMinimumNormalDotValue = -1.0f;
+        VansVertexDeformationState m_VertexDeformationStateValue;
+        bool m_HasSkeletonBoneValue = false;
+        bool m_AnimationEnabledValue = false;
+        ModelDataStruct m_ModelDataValue;
+        int m_TransfromIndexValue = -1;
+        uint32_t m_TransformIDValue = UINT32_MAX;
+        bool m_OwnsTransformValue = true;
 		public:
 
 			VansRenderNode(VkDevice& device, RenderNodeType type);
+            VansRenderNode(const VansRenderNode&)=delete;
+            VansRenderNode& operator=(const VansRenderNode&)=delete;
+            VansRenderNode(VansRenderNode&&)=delete;
+            VansRenderNode& operator=(VansRenderNode&&)=delete;
 
 			virtual ~VansRenderNode();
 
-			std::string m_NodeName;
+        std::string const& m_NodeName = m_NodeNameValue;
 
 			// If non-empty, this node was auto-generated as part of a multi-mesh group.
 			// The hierarchy window uses this to group children under a parent tree node.
 			std::string m_ParentGroupKey;
 
-			VansMesh* m_Mesh = nullptr;
-            VansClothRenderBinding* m_ClothRenderBinding = nullptr;
+        VansMesh* const& m_Mesh = m_MeshValue;
+        VansClothRenderBinding* const& m_ClothRenderBinding = m_ClothRenderBindingValue;
             // Main-owned extraction bounds; consumers receive frame snapshots.
-            std::optional<VansRenderBounds> m_ClothWorldBounds;
+        std::optional<VansRenderBounds> const& m_ClothWorldBounds = m_ClothWorldBoundsValue;
 
 			// Optional visual geometry selected for the current draw submission. This
-			// is intentionally separate from m_Mesh: LOD only changes draw packets.
+			// is intentionally separate from m_MeshValue: LOD only changes draw packets.
 			// A null value keeps the source mesh as the draw geometry.
-			VansMesh* m_DrawMesh = nullptr;
+        VansMesh* const& m_DrawMesh = m_DrawMeshValue;
 			// Scene-built variants indexed by LODGroup level minus one.
-			std::vector<VansMesh*> m_DrawLodMeshes;
+        std::vector<VansMesh*> const& m_DrawLodMeshes = m_DrawLodMeshesValue;
 
 			// Original model asset and serialized submesh identity.
-			// m_Mesh may point at the current runtime slice implementation
+			// m_MeshValue may point at the current runtime slice implementation
 			// (sourceMesh->m_SubMeshes[m_SubmeshIndex]).
 			VansMesh* m_SourceMesh = nullptr;
 			uint32_t m_SubmeshIndex = UINT32_MAX;
@@ -80,16 +109,37 @@ namespace VansGraphics
 			std::string m_RenderLayer = "Default";
 			std::string m_ParentEntityGuid;
 
-			VansMesh* GetDrawMesh() const { return m_DrawMesh ? m_DrawMesh : m_Mesh; }
+			VansMesh* GetDrawMesh() const { return m_DrawMeshValue ? m_DrawMeshValue : m_MeshValue; }
 			VansMesh* ResolveDrawLod(std::uint32_t level) const;
 			std::uint32_t GetDrawSkinStream(const VansMesh* mesh) const;
 			void SetDrawMesh(VansMesh* mesh);
 
-			VansMaterial* m_Material = nullptr;
+        VansMaterial* const& m_Material = m_MaterialValue;
+            using SourceChangeObserver=std::function<void(VansRenderNode&,VansRenderNodeChange)>;
+            void SetSourceChangeObserver(SourceChangeObserver observer) { m_SourceChangeObserver=std::move(observer); }
+            void NotifySourceChanged(VansRenderNodeChange change);
+            void SetMaterial(VansMaterial* material);
+            void SetMesh(VansMesh* mesh);
+            void SetDrawLodMeshes(std::vector<VansMesh*> meshes);
+            void SetGroundWeatherEffects(std::uint32_t effects);
+            void SetRayTracingEnabled(bool enabled);
+            void SetSkeletonBoneEnabled(bool enabled);
+            void SetAnimationEnabled(bool enabled);
+            void SetVertexDeformationState(VansVertexDeformationState state);
+            void SetTransformSlot(std::int32_t slot);
+            void ShareTransform(const VansRenderNode& source);
+            void TakeTransformOwnershipFrom(VansRenderNode& previous);
+            void SetClothWorldBounds(std::optional<VansRenderBounds> bounds);
+            void SetClothRenderBinding(VansClothRenderBinding* binding);
+            void SetDecalReceiverId(std::uint32_t receiver);
+            void SetDecalMinimumNormalDot(float value);
+            void PublishMaterialDrawBindings();
+            const VansGraphicsDrawBinding* GetPublishedDrawBinding(const VansMesh* mesh,std::string_view pass) const;
+            const std::vector<VkDescriptorSet>& BorrowPrimaryDescriptorSets() const { return m_UsedDescSets; }
 
 			// Per-instance GI ray-tracing participation. Transparent/transmission
 			// materials are always disabled even when the serialized mode is "auto".
-		bool m_RayTracingEnabled = true;
+        bool const& m_RayTracingEnabled = m_RayTracingEnabledValue;
 		// PCG 道路投影使用独立 pass，避免复用普通弹坑贴花的材质语义。
 		bool m_UsesRoadDecalPass = false;
 		bool m_UsesSplineDecalPass = false;
@@ -97,49 +147,57 @@ namespace VansGraphics
 		std::optional<int> m_DecalSortPriority;
 		// 由节点渲染角色声明是否接收地表天气。参数始终来自统一帧契约，
 		// 节点不缓存 WeatherCore 或 Terrain 配置。
-		std::uint32_t m_GroundWeatherEffects = VANS_GROUND_WEATHER_NONE;
+        std::uint32_t const& m_GroundWeatherEffects = m_GroundWeatherEffectsValue;
 
 			// Position.w / Scale.w 是保留实例分量；通过帧快照携带贴花接收组与角度阈值。
-			uint32_t m_DecalReceiverId = 0;
-			float m_DecalMinimumNormalDot = -1.0f;
+        uint32_t const& m_DecalReceiverId = m_DecalReceiverIdValue;
+        float const& m_DecalMinimumNormalDot = m_DecalMinimumNormalDotValue;
 
 			// Vertex deformation state owns shader-facing skinning resources.
-			VansVertexDeformationState m_VertexDeformationState;
+        VansVertexDeformationState const& m_VertexDeformationState = m_VertexDeformationStateValue;
 
 			// Scene diagnostics retain only semantic flags. GPU resource identity lives
-			// in m_VertexDeformationState.
-			bool m_HasSkeletonBone = false;
-			bool m_AnimationEnabled = false;
+			// in m_VertexDeformationStateValue.
+        bool const& m_HasSkeletonBone = m_HasSkeletonBoneValue;
+        bool const& m_AnimationEnabled = m_AnimationEnabledValue;
 
 
 		//GPU 数据
-		ModelDataStruct m_ModelData;
+        ModelDataStruct const& m_ModelData = m_ModelDataValue;
 
 		// 共享 Transform SSBO 中的槽位索引。默认 -1 表示"未分配槽位"：
 		// PrepareInstanceTransformData 仅为 Opaque/Transparent/Decal 节点分配真实索引，
 		// 其余节点（Deferred/Terrain/Water/Vegetation 等）保持 -1，
-		// UpdateModelData 的 `m_TransfromIndex >= 0` 守卫会跳过 SSBO 写入，
+		// UpdateModelData 的 `m_TransfromIndexValue >= 0` 守卫会跳过 SSBO 写入，
 		// 避免未分配节点（如 Water）误写槽位 0 覆盖第一个不透明物体（如 Gun）的 Transform。
-		int m_TransfromIndex = -1;
+        int const& m_TransfromIndex = m_TransfromIndexValue;
 
 		// ID-based Data Access
-		uint32_t m_TransformID;
+        uint32_t const& m_TransformID = m_TransformIDValue;
 		VkDevice m_Device = VK_NULL_HANDLE;
 
 		// When false, this node shares another node's transform and must NOT free it.
-		bool m_OwnsTransform = true;
+        bool const& m_OwnsTransform = m_OwnsTransformValue;
 
 		// Make this node share another node's transform (does not allocate/free).
 		void ShareTransform(uint32_t sharedID)
 		{
-			if (m_OwnsTransform)
-				Vans::VansTransformStore::Release(m_TransformID);
-			m_TransformID = sharedID;
-			m_OwnsTransform = false;
+				const auto generation=Vans::VansTransformStore::IsAllocated(sharedID)
+                    ? Vans::VansTransformStore::GetGeneration(sharedID):0u;
+                if(m_TransformIDValue==sharedID && m_TransformBindingGeneration==generation)return;
+				if (m_OwnsTransformValue && m_TransformBindingGeneration!=0 &&
+                    Vans::VansTransformStore::GetGeneration(m_TransformIDValue)==m_TransformBindingGeneration)
+				Vans::VansTransformStore::Release(m_TransformIDValue);
+			m_TransformIDValue = sharedID;
+				m_TransformBindingGeneration=generation;
+			m_OwnsTransformValue = false;
+                m_ModelTransformId=UINT32_MAX;m_ModelTransformRevision=0;m_TransformBoundsPublished=false;
+				NotifySourceChanged(VansRenderNodeChange::Resources);
 		}
+            std::uint32_t GetTransformBindingGeneration() const { return m_TransformBindingGeneration; }
 
 		RenderNodeType GetNodeType() const { return m_NodeType; }
-		void SetNodeType(RenderNodeType type) { m_NodeType = type; }
+		void SetNodeType(RenderNodeType type) { if(m_NodeType!=type){m_NodeType=type;NotifySourceChanged(VansRenderNodeChange::Resources);} }
 
 	protected:
 
@@ -178,10 +236,35 @@ namespace VansGraphics
 			const std::vector<VkDescriptorSet>& sets) const;
 
 		// Helper function to compute model matrix from transform
-		void ComputeModelDataFromTransform();
+		bool ComputeModelDataFromTransform();
 		void UpdateWorldBoundsFromModelData();
 
-	private:
+	protected:
+        struct MaterialDrawBinding final
+        {
+            const VansMesh* mesh=nullptr;
+            std::string_view pass;
+            const VansGraphicsDrawBinding* binding=nullptr;
+        };
+        using MaterialDrawBindings=std::vector<MaterialDrawBinding>;
+        static void AppendMaterialDrawBinding(MaterialDrawBindings& prepared,VansMesh* mesh,
+            std::string_view passName,const VansMaterialPassBinding* pass,const std::vector<VkDescriptorSetLayout>& layouts);
+        virtual void CollectMaterialDrawBindings(MaterialDrawBindings& prepared);
+    private:
+		SourceChangeObserver m_SourceChangeObserver;
+        MaterialDrawBindings m_MaterialDrawBindings;
+        VansMaterial* m_DependencyMaterial=nullptr;
+        bool m_PrimaryDescriptorsPublished=false;
+        std::uint32_t m_TransformBindingGeneration=0;
+        bool m_ModelDataInitialized=false;
+        void ReleaseMaterialDrawBindings();
+        void RefreshMeshSourceObservers();
+        std::vector<std::pair<VansMesh*,std::uint64_t>> m_MeshSourceObservers;
+    protected:
+        void OnEnable() override { NotifySourceChanged(VansRenderNodeChange::Enabled); }
+        void OnDisable() override { NotifySourceChanged(VansRenderNodeChange::Enabled); }
+        void OnDestroy() override { NotifySourceChanged(VansRenderNodeChange::Enabled); }
+    private:
 		void PublishWorldBounds(const VansRenderBounds& bounds);
 		VansRenderBounds m_WorldBounds;
 		bool m_HasWorldBounds = false;
@@ -228,12 +311,17 @@ namespace VansGraphics
 			{
 				m_UsedDescSetLayouts[setIndex] = layout;
 				m_UsedDescSets[setIndex] = descriptorSet;
+                if(m_NodeType==OPAQUE_NODE)
+                {
+                    PublishMaterialDrawBindings();
+                    NotifySourceChanged(VansRenderNodeChange::Resources);
+                }
 			}
 		}
 
 		// Main 提取当前帧值，backend 只消费对应 immutable snapshot。
-		void PrepareModelDataForRenderFrame();
-		const ModelDataStruct& GetPreparedModelData() const { return m_ModelData; }
+		bool PrepareModelDataForRenderFrame();
+		const ModelDataStruct& GetPreparedModelData() const { return m_ModelDataValue; }
 		void UpdateWorldBoundsFromTransform();
 		bool HasWorldBounds() const { return m_HasWorldBounds; }
 		const VansRenderBounds& GetWorldBounds() const { return m_WorldBounds; }
@@ -291,39 +379,43 @@ namespace VansGraphics
 
 		//void DrawWithMaterial(VansMaterial* material ,VansVKCommandBuffer& cmd, GlobalStateData& global_state);
 
-		void SetName(const std::string& name)
+		void SetNodeName(std::string name)
 		{
-			m_NodeName = name;
+			if(m_NodeNameValue==name)return;
+			m_NodeNameValue = std::move(name);
+            NotifySourceChanged(VansRenderNodeChange::DrawState);
 		}
+        void SetName(const std::string& name) { SetNodeName(name); }
 
 		void SetTransformData(glm::vec3 position = glm::vec3(0, 0, 0), glm::vec3 rotation = glm::vec3(0, 0, 0), glm::vec3 scale = glm::vec3(1, 1, 1))
 		{
-			Vans::VansTransform t = Vans::VansTransformStore::Read(m_TransformID);
+            if(m_TransformBindingGeneration==0 || Vans::VansTransformStore::GetGeneration(m_TransformIDValue)!=m_TransformBindingGeneration)return;
+			Vans::VansTransform t = Vans::VansTransformStore::Read(m_TransformIDValue);
 			t.m_Position = position;
 			t.m_Rotation = rotation;
 			t.m_Scale = scale;
-			Vans::VansTransformStore::Write(m_TransformID, t);
-			Vans::VansTransformStore::MarkDirty(m_TransformID);
+			Vans::VansTransformStore::Write(m_TransformIDValue, t);
+			Vans::VansTransformStore::MarkDirty(m_TransformIDValue);
 		}
 
 		glm::vec3 GetTransformPosition()
 		{
-			return Vans::VansTransformStore::Read(m_TransformID).m_Position;
+			return Vans::VansTransformStore::Read(m_TransformIDValue).m_Position;
 		}
 
 		glm::vec3 GetTransformRotation()
 		{
-			return Vans::VansTransformStore::Read(m_TransformID).m_Rotation;
+			return Vans::VansTransformStore::Read(m_TransformIDValue).m_Rotation;
 		}
 
 		glm::vec3 GetTransformScale()
 		{
-			return Vans::VansTransformStore::Read(m_TransformID).m_Scale;
+			return Vans::VansTransformStore::Read(m_TransformIDValue).m_Scale;
 		}
 
 		glm::mat4x4 GetTransformMatrix()
 		{
-			return Vans::VansTransformStore::Read(m_TransformID).GetModelMatrix();
+			return Vans::VansTransformStore::Read(m_TransformIDValue).GetModelMatrix();
 		}
 	};
 
@@ -334,12 +426,18 @@ namespace VansGraphics
 
 	class VansCommonRenderNode : public VansRenderNode
 	{
+    private:
+        bool m_SupportShadowValue=false;
+    private:
+        uint32_t m_ShadowCasterMaskValue=0xffffffffu;
 	public:
-		bool m_SupportShadow;
-		uint32_t m_ShadowCasterMask;
+        bool const& m_SupportShadow = m_SupportShadowValue;
+        uint32_t const& m_ShadowCasterMask = m_ShadowCasterMaskValue;
+        void SetSupportShadow(bool enabled) { if(m_SupportShadowValue==enabled)return; m_SupportShadowValue=enabled; NotifySourceChanged(VansRenderNodeChange::DrawState); }
+        void SetShadowCasterMask(std::uint32_t mask) { if(m_ShadowCasterMaskValue==mask)return; m_ShadowCasterMaskValue=mask; NotifySourceChanged(VansRenderNodeChange::DrawState); }
 
 		VansCommonRenderNode(VkDevice& device, RenderNodeType type)
-			: VansRenderNode(device, type), m_SupportShadow(false), m_ShadowCasterMask(0xffffffffu) {}
+			: VansRenderNode(device, type) {}
 
 		void CreateDescriptorSets(VansCamera* camera, VansLightManager& lightManager, VansMaterialManager& materialManager) override;
 
@@ -371,8 +469,12 @@ namespace VansGraphics
 			}
 		}
 
-		// ── Per-pass descriptor set arrays ─────────────────────────────────
-		// Shadow pass: { Global, EmptyPass, Object } (3 sets — no animation, no material textures)
+    protected:
+        void CollectMaterialDrawBindings(MaterialDrawBindings& prepared) override;
+    private:
+        friend class VansScene;
+        // 资源创建/重建唯一发布合法集合；Scene backend 只按 retired slot 借用。
+        // Shadow: Global / EmptyPass / Object / Deformation，加可选 Hair/Cloth 材质集合。
 		std::vector<VkDescriptorSet>       m_ShadowDescSets;
 		std::vector<VkDescriptorSetLayout> m_ShadowDescSetLayouts;
 	};
@@ -401,6 +503,7 @@ namespace VansGraphics
 	class VansPostProcessRenderNode : public VansRenderNode
 	{
 		std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameInputSetDirty{};
+	std::array<std::array<uint64_t,2>,VansCommandRecordingConfig::MaximumFramesInFlight> m_MotionAllocations{};
 	public:
 
 		VansPostProcessRenderNode(VkDevice& device, RenderNodeType type) : VansRenderNode(device, type) {}
@@ -410,14 +513,16 @@ namespace VansGraphics
 
 		void UpdateRenderData(VansVKDevice* device, VansMaterialManager& materialManager, VansLightManager& lightManager, VansCamera* camera) override;
 
-		void UpdateDescriptorSets(VansMaterialManager& materialManager) override;
 		void MarkDescriptorSetsDirty() override;
+	private:
+		void UpdateFrameInputBindings(std::uint32_t slot,const VansVKDevice& device);
 	};
 
 	class VansDeferredRenderNode : public VansRenderNode
 	{
 		std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameInputSetDirty{};
 		std::array<VkBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_ReceiverVisibilityWriteBuffer{};
+        std::array<VkImageView,VansCommandRecordingConfig::MaximumFramesInFlight> m_SSGILightingView{};
 	public:
 
 		VansDeferredRenderNode(VkDevice& device, RenderNodeType type) : VansRenderNode(device, type) {}

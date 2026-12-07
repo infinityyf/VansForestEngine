@@ -122,13 +122,6 @@ namespace VansGraphics
 		// 与透明材质使用的最终 OpaqueSceneColor 生命周期严格分离。
 		VansVKImage m_WaterBackgroundPyramidImage;
 
-        struct TemporalSurfaceTargets
-        {
-            VansVKImage depth, motion, coverage, reactive;
-        };
-        std::array<std::unique_ptr<TemporalSurfaceTargets>,VansCommandRecordingConfig::MaximumFramesInFlight> m_TemporalSurfaceTargets;
-        VkExtent2D m_TemporalSurfaceExtent{};
-        std::uint32_t m_TemporalSurfaceTargetCount=0;
 		struct GBufferFrameTargets
 		{
 			VansVKImage depth;
@@ -438,14 +431,6 @@ namespace VansGraphics
 		VansVKImage& GetMotionVector(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).motionVector; }
         VansVKImage& GetTreeLocalVisibility(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).treeLocalVisibility; }
         VansVKImage& GetTerrainShadowHeightOffset(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).terrainShadowHeightOffset; }
-        bool HasTemporalSurfaceTargets(VkExtent2D extent,std::uint32_t slots) const;
-        bool ConfigureTemporalSurfaceTargetsAtIdle(VkExtent2D extent,std::uint32_t slots);
-        void DestroyTemporalSurfaceTargetsAtIdle();
-        std::uint32_t GetTemporalSurfaceTargetCount() const { return m_TemporalSurfaceTargetCount; }
-        VansVKImage& GetTemporalSurfaceDepth(std::uint32_t slot) { return m_TemporalSurfaceTargets.at(slot)->depth; }
-        VansVKImage& GetTemporalSurfaceMotion(std::uint32_t slot) { return m_TemporalSurfaceTargets.at(slot)->motion; }
-        VansVKImage& GetTemporalSurfaceCoverage(std::uint32_t slot) { return m_TemporalSurfaceTargets.at(slot)->coverage; }
-        VansVKImage& GetTemporalSurfaceReactive(std::uint32_t slot) { return m_TemporalSurfaceTargets.at(slot)->reactive; }
 
 
 		VansVKImage& GetFinalDisplayColor() { return m_FinalDisplayColorImage; }

@@ -33,6 +33,12 @@ struct VansTerrainHeightEncoding
 			std::clamp(normalizedHeight, 0.0f, 1.0f) * kMaximumSampleFloat));
 	}
 
+	static std::int16_t EncodePhysicsNormalized(float normalizedHeight)
+	{
+		return static_cast<std::int16_t>(std::lround(
+			std::clamp(normalizedHeight, 0.0f, 1.0f) * kMaximumPhysicsSampleFloat));
+	}
+
 	static std::int16_t EncodePhysics(std::uint16_t sample)
 	{
 		return static_cast<std::int16_t>(std::lround(

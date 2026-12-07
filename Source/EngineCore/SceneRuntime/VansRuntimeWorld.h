@@ -87,6 +87,7 @@ public:
 			return nullptr;
 		auto storage = std::make_unique<VansComponentStorage<T>>(typeId);
 		VansComponentStorage<T>* raw = storage.get();
+		raw->SetSourceChangeObserver(m_SourceChangeObserver);
 		m_ComponentStorages[typeId] = std::move(storage);
 		return raw;
 	}
@@ -132,6 +133,8 @@ public:
 			m_Entities.IsHierarchyActive(owner));
 	}
 
+	void SetSourceChangeObserver(VansRuntimeSourceChangeObserver observer);
+
 	// Scene composition can synchronize a domain after the complete command batch.
 	using PostCommitObserver = std::function<void(const VansRuntimeWorld&)>;
 	void SetPostCommitObserver(PostCommitObserver observer) { m_PostCommitObserver = std::move(observer); }
@@ -153,6 +156,7 @@ private:
 	VansEntityRegistry m_Entities;
 	VansEntityCommandBuffer m_Commands;
 	PostCommitObserver m_PostCommitObserver;
+	VansRuntimeSourceChangeObserver m_SourceChangeObserver;
 	std::unordered_map<std::uint16_t, std::unique_ptr<IVansComponentStorage>> m_ComponentStorages;
 	bool m_CommandCommitInProgress = false;
 	bool m_ComponentEffectiveEnabledDirty = false;

@@ -20,7 +20,6 @@
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/packing.hpp>
 #include <glm/gtc/matrix_transform.hpp>
-#include <filesystem>
 #include <stdexcept>
 #include <cstring>
 #include <chrono>
@@ -58,8 +57,13 @@ namespace VansGraphics
     VansGIMemoryUsage VansGIWorld::GetMemoryUsage() const
     {
         VansGIMemoryUsage usage;
+        static constexpr const char* names[] = {"Parameters", "HeightSamples", "HeightParentRanges", "Pages",
+            "DynamicAndFarVoxels", "Materials", "TerrainColors", "RayScratch"};
+        static_assert(std::size(names) == std::tuple_size<decltype(m_Buffers)>::value);
+        std::size_t index = 0;
         for (const auto& buffer : m_Buffers)
         {
+            buffer.SetAllocationDiagnosticName((std::string("GI/World/") + names[index++]).c_str(), false);
             usage.bufferCapacityBytes += buffer.GetBufferSize();
             usage.bufferAllocationBytes += buffer.GetAllocationSize();
         }
@@ -67,21 +71,9 @@ namespace VansGraphics
     }
     std::unique_ptr<VansComputeShader> VansGIWorld::LoadShader(VansGIWorldProgram program)
     {
-        const auto entry = MakeGIWorldShaderEntry(program);
-        auto shader = std::make_unique<VansComputeShader>();
-        VansPipelineProgramDesc desc{};
-        desc.name = entry.name;
-        desc.shaderPath = m_ShaderFolder;
-        desc.kind = VansPipelineProgramKind::Compute;
-        desc.pushConstantSize = entry.pushConstantSize;
-        shader->SetName(desc.name);
-        shader->SetPipelineProgramDesc(desc);
-        shader->SetArtifactRoot(m_ShaderArtifactRoot);
-        Require(shader->InitShader(m_Device->GetLogicDevice(), m_ShaderFolder, entry.explicitStageFiles),
-            "GI world shader load failed");
-        // InitShader 重置接口，加载后再发布计算管线和常量范围。
-        shader->SetPipelineProgramDesc(desc);
-        shader->SetPushConstant(entry.pushConstantSize);
+        auto shader = VansShaderManager::Get().LoadBuiltInComputeInstance(
+            MakeGIWorldShaderEntry(program), m_Device->GetLogicDevice());
+        Require(shader != nullptr, "GI world shader load failed");
         return shader;
     }
     void VansGIWorld::MakeBuffer(VansVKBuffer& buffer,const void* data,size_t bytes,VkBufferUsageFlags usage,size_t capacity)
@@ -194,9 +186,6 @@ namespace VansGraphics
         Require(settings.enabled,"Disabled GI world must not allocate resources");m_Device=&device;m_Settings=settings;
         m_MaterialInputs=materials;
         m_QueryPublication.generation=++WorldGeneration;
-        auto* base=VansShaderManager::Get().FindComputeShader("GIPointLight");Require(base,"GI base shader is missing");
-        m_ShaderFolder=(std::filesystem::path(base->GetShaderFolder()).parent_path()/VansGIWorldShaderDirectory).string();
-        m_ShaderArtifactRoot=base->GetArtifactRoot();
         m_TextureCaptureShader=LoadShader(VansGIWorldProgram::Texture);
         m_Materials.push_back(glm::vec4(.5f,.5f,.5f,1));
         std::vector<GIVoxelSource> sources;
@@ -297,13 +286,21 @@ namespace VansGraphics
             <<voxelMax.x<<","<<voxelMax.y<<","<<voxelMax.z<<")");
         Require(m_Height.levels.size()<=m_Parameters.heightLevels.size(),"GI height hierarchy exceeds supported depth");
         std::copy(m_Height.levels.begin(),m_Height.levels.end(),m_Parameters.heightLevels.begin());
+        // 叶级 min/max 可由四个现有高度样本精确重建；GPU 只存父层，CPU 局部编辑层级保持完整。
+        const uint32_t rangeFirst=m_Height.levels.size()>1?m_Height.levels[1].x:0u;
+        for(size_t level=1;level<m_Height.levels.size();++level)
+            m_Parameters.heightLevels[level].x-=rangeFirst;
+        const size_t storedRanges=m_Height.ranges.size()-rangeFirst;
         const uint32_t dynamicVoxelCount = settings.maxBricks * 512u;
         m_Parameters.farCanopyGrid = glm::vec4(farCanopy.minimum, farCanopy.voxelSize);
         m_Parameters.farCanopyPages = glm::uvec4(farCanopy.brickCounts, dynamicVoxelCount);
         MakeBuffer(m_Buffers[0],&m_Parameters,sizeof(m_Parameters),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         float zero=0;glm::vec2 empty(0);
         MakeBuffer(m_Buffers[1],m_Height.heights.empty()?&zero:m_Height.heights.data(),std::max<size_t>(1,m_Height.heights.size())*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        MakeBuffer(m_Buffers[2],m_Height.ranges.empty()?&empty:m_Height.ranges.data(),std::max<size_t>(1,m_Height.ranges.size())*8,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        MakeBuffer(m_Buffers[2],storedRanges?m_Height.ranges.data()+rangeFirst:&empty,
+            std::max<size_t>(1,storedRanges)*sizeof(glm::vec2),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        VANS_LOG("[GIWorldHeightMemory] excludedLeafRangeBytes=" << uint64_t(rangeFirst)*sizeof(glm::vec2)
+            << " storedRangeBytes=" << std::max<size_t>(1,storedRanges)*sizeof(glm::vec2));
         MakeBuffer(m_Buffers[3],m_Pages.data(),m_Pages.size()*sizeof(GIWorldPageGPU),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         const size_t dynamicBytes = size_t(dynamicVoxelCount) * sizeof(GIWorldVoxel);
         const size_t farBytes = farCanopy.words.size() * sizeof(glm::uvec2);
@@ -408,7 +405,8 @@ namespace VansGraphics
         barrier.srcAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{barrier});
-        auto upload=[&](uint32_t buffer,const void* data,uint32_t stride,std::vector<glm::uvec2>& spans,uint64_t& uploadedBytes)
+        auto upload=[&](uint32_t buffer,const void* data,uint32_t stride,std::vector<glm::uvec2>& spans,
+            uint64_t& uploadedBytes,uint32_t firstElement=0u)
         {
             const auto* bytes=static_cast<const uint8_t*>(data);
             std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.x<b.x;});
@@ -417,14 +415,17 @@ namespace VansGraphics
                 auto span=spans[first++];
                 while(first<spans.size() && spans[first].x<=span.x+span.y)
                 {span.y=std::max(span.x+span.y,spans[first].x+spans[first].y)-span.x;++first;}
+                if(span.x+span.y<=firstElement)continue;
+                if(span.x<firstElement){span.y-=firstElement-span.x;span.x=firstElement;}
                 size_t offset=size_t(span.x)*stride,end=offset+size_t(span.y)*stride;
                 while(offset<end)
-                {const size_t length=std::min<size_t>(end-offset,65536);command.UpdateBuffer(m_Buffers[buffer].GetNativeBuffer(),offset,length,bytes+offset);offset+=length;uploadedBytes+=length;++work.updateCommands;}
+                {const size_t length=std::min<size_t>(end-offset,65536);command.UpdateBuffer(m_Buffers[buffer].GetNativeBuffer(),offset-size_t(firstElement)*stride,length,bytes+offset);offset+=length;uploadedBytes+=length;++work.updateCommands;}
             }
             spans.clear();
         };
         upload(1,m_Height.heights.data(),sizeof(float),m_PendingHeightSpans,work.heightBytes);
-        upload(2,m_Height.ranges.data(),sizeof(glm::vec2),m_PendingRangeSpans,work.rangeBytes);
+        upload(2,m_Height.ranges.data(),sizeof(glm::vec2),m_PendingRangeSpans,work.rangeBytes,
+            m_Height.levels.size()>1?m_Height.levels[1].x:0u);
         upload(6,m_TerrainColors.colors.data(),sizeof(glm::vec4),m_PendingColorSpans,work.colorBytes);
         barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{barrier});

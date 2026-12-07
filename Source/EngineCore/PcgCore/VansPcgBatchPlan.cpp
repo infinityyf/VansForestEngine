@@ -7,8 +7,7 @@ namespace Vans
 {
 VansPcgUpdateScope ResolvePcgUpdateScope(const VansPcgLayer& layer)
 {
-    return layer.source==VansPcgSourceMode::Density && layer.addedInstances.empty() &&
-        layer.overrides.empty() && layer.placement.rootOffset==0
+    return layer.source!=VansPcgSourceMode::Count && layer.placement.rootOffset==0
         ? VansPcgUpdateScope::LocalCoverage : VansPcgUpdateScope::WholeRegion;
 }
 
@@ -16,7 +15,7 @@ std::optional<VansPcgBounds> PcgMaskUpdateCoverage(const VansPcgRegion& region,
     const VansPcgLayer& layer,const VansPlantTypeAsset& plant,const VansPcgMask& mask,
     const VansPcgPixelRect& changed)
 {
-    // 数量补齐、人工覆盖和偏移后的区块归属具有整层依赖，不能截断后替换局部批次。
+    // Count 补足和非零根偏移仍保留整层依赖；普通作者记录已按 tile 定位。
     if (ResolvePcgUpdateScope(layer)==VansPcgUpdateScope::WholeRegion || !mask.IsValid() ||
         changed.Empty() || !std::isfinite(region.cellSize) || region.cellSize<=0) return std::nullopt;
     const double halo=PcgMaskHalo(layer.placement,plant);
@@ -32,6 +31,7 @@ std::optional<VansPcgBounds> PcgMaskUpdateCoverage(const VansPcgRegion& region,
         bounds.min[axis]=static_cast<float>(std::floor(minimum/region.cellSize)*region.cellSize);
         bounds.max[axis]=static_cast<float>(std::ceil(maximum/region.cellSize)*region.cellSize);
     }
+    // 跨块覆盖由 Planner 补充离散端点，不能把此矩形扩成两端之间的整片空区。
     return bounds.IsValid()?std::optional<VansPcgBounds>(bounds):std::nullopt;
 }
 bool PcgCellCoordinate(float position,float cellSize,std::int64_t& cell)
@@ -46,6 +46,7 @@ bool VansPcgBatchUpdate::Contains(const VansPcgBatchKey& key) const
 {
     if (replaceAll) return true;
     if (key.region!=region || key.layer!=layer) return false;
+    if(!cells.empty())return cells.count({key.x,key.z})!=0;
     if (!coverage) return true;
     const double x=static_cast<double>(key.x)*cellSize,z=static_cast<double>(key.z)*cellSize;
     return x<coverage->max[0] && x+cellSize>coverage->min[0] &&
@@ -61,6 +62,7 @@ bool BuildPcgBatchUpdate(const VansPcgRegion& region,const VansPcgLayerResult& r
     VansPcgBatchUpdate update;
     update.region=region.id;update.layer=result.layerId;update.cellSize=region.cellSize;update.coverage=coverage;
     std::map<VansPcgBatchKey,std::shared_ptr<VansPcgBatchSource>> building;
+    std::map<VansPcgBatchKey,std::vector<VansPcgPoint>> pointPages;
     for (const auto& point : result.points)
     {
         if (point.variantIndex>=result.variantIds.size()) {error="Invalid PCG model variant index.";return false;}
@@ -76,12 +78,13 @@ bool BuildPcgBatchUpdate(const VansPcgRegion& region,const VansPcgLayerResult& r
             batch->plant=result.plant;
             batch->cellSize=region.cellSize;
         }
-        batch->points.push_back(point);
+        pointPages[key].push_back(point);
     }
     for (auto& entry : building)
     {
-        auto& points=entry.second->points;
+        auto& points=pointPages.at(entry.first);
         std::sort(points.begin(),points.end(),[](const auto& a,const auto& b){return a.id<b.id;});
+        entry.second->points.Reset(points);
         update.batches.emplace(entry.first,std::move(entry.second));
     }
     output=std::move(update);
@@ -90,11 +93,6 @@ bool BuildPcgBatchUpdate(const VansPcgRegion& region,const VansPcgLayerResult& r
 bool EqualPcgBatchSources(const VansPcgBatchSource& a,const VansPcgBatchSource& b)
 {
     if (!(a.key==b.key) || a.plant!=b.plant || a.cellSize!=b.cellSize || a.points.size()!=b.points.size()) return false;
-    for (std::size_t i=0;i<a.points.size();++i)
-    {
-        const auto& x=a.points[i];const auto& y=b.points[i];
-        if (x.id!=y.id || x.position!=y.position || x.rotation!=y.rotation || x.scale!=y.scale) return false;
-    }
-    return true;
+    return a.points.SameContent(b.points);
 }
 }

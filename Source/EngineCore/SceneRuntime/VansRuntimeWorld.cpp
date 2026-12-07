@@ -56,6 +56,13 @@ bool VansRuntimeComponentTypeMatches(
 	}
 }
 
+void VansRuntimeWorld::SetSourceChangeObserver(VansRuntimeSourceChangeObserver observer)
+{
+    m_SourceChangeObserver = std::move(observer);
+    m_Entities.SetSourceChangeObserver(m_SourceChangeObserver);
+    for (auto& entry : m_ComponentStorages) entry.second->SetSourceChangeObserver(m_SourceChangeObserver);
+}
+
 VansEntityHandle VansRuntimeWorld::CreateEntity(const VansEntityCreateDesc& desc)
 {
 	const VansEntityHandle entity = m_Entities.CreateEntity(desc);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../PostProcessCore/VansPostProcessProfile.h"
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -187,47 +188,6 @@ struct VansSceneEnvironmentSettingsConfig
 	VansSceneVolumetricCloudSettingsConfig volumetricClouds;
 };
 
-struct VansScenePostProcessSettingsConfig
-{
-	std::optional<bool> enableAutoExposure;
-	std::optional<float> exposureCompensation;
-	std::optional<float> minEV100;
-	std::optional<float> maxEV100;
-	std::optional<float> adaptationSpeedUp;
-	std::optional<float> adaptationSpeedDown;
-	std::optional<bool> enableBloom;
-	std::optional<float> bloomThreshold;
-	std::optional<float> bloomKnee;
-	std::optional<float> bloomIntensity;
-	std::optional<float> bloomScatter;
-	std::optional<float> bloomClamp;
-	std::optional<float> bloomTintR;
-	std::optional<float> bloomTintG;
-	std::optional<float> bloomTintB;
-	std::optional<int32_t> bloomShapeMode;
-	std::optional<float> bloomShapeIntensity;
-	std::optional<float> bloomShapeBlend;
-	std::optional<float> bloomShapeAngleDeg;
-	std::optional<float> bloomAnamorphicStretch;
-	std::optional<int32_t> bloomStreakCount;
-	std::optional<float> bloomStreakLength;
-	std::optional<float> bloomStreakAttenuation;
-	std::optional<bool> enableDOF;
-	std::optional<float> focusDistance;
-	std::optional<float> focalLengthMm;
-	std::optional<float> fStop;
-	std::optional<float> sensorHeightMm;
-	std::optional<float> maxCoC;
-	std::optional<bool> dofBlurTransmissionBackground;
-	std::optional<int32_t> toneMapperType;
-	std::optional<float> whitePoint;
-	std::optional<bool> enableColorGrading;
-	std::optional<float> contrast;
-	std::optional<float> saturation;
-	std::optional<float> hueShift;
-	std::optional<float> temperature;
-	std::optional<float> tint;
-};
 
 struct VansSceneGITraceSettingsConfig
 {
@@ -322,7 +282,7 @@ struct VansSceneRenderSettingsConfig
 	VansSceneEnvironmentSettingsConfig environment;
 	VansRainSettings rain;
 	VansWindSettings wind;
-	std::optional<VansScenePostProcessSettingsConfig> postProcess;
+	std::optional<VansGraphics::VansPostProcessProfile> postProcess;
 	std::optional<VansSceneGISettingsConfig> globalIllumination;
 	std::optional<VansSceneMainCameraHiZCullSettingsConfig> mainCameraHiZCulling;
 };

@@ -56,7 +56,7 @@ namespace VansGraphics
 		// 否则 VMA 断言：Unmapping allocation not previously mapped。
 		// 若 m_MappedPtr 来自 VMA_ALLOCATION_CREATE_MAPPED_BIT 持久映射，则保持 false。
 		bool m_ExplicitlyMapped = false;
-		std::shared_ptr<VansVKResourceLifetime> m_ResourceLifetime;
+		mutable std::shared_ptr<VansVKResourceLifetime> m_ResourceLifetime;
 
 	private:
 		VkBufferView m_VansVKBufferView = VK_NULL_HANDLE;
@@ -66,7 +66,7 @@ namespace VansGraphics
 		bool CreatVulkanBuffer(VkDevice& logical_device, VkDeviceSize size, VkFormat format, VkBufferUsageFlags usage, VkMemoryPropertyFlags memory_properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
 		void DestroyVulkanBuffer(VkDevice& logical_device);
-		VansVKResourceLifetime::Lease RetainNativeResources()
+		VansVKResourceLifetime::Lease RetainNativeResources() const
 		{ return VansVKResourceLifetime::Retain(m_ResourceLifetime); }
 
 		//设置buffer memory barrier
@@ -101,6 +101,8 @@ namespace VansGraphics
 
 		VkDeviceSize GetBufferSize() const { return m_BufferSize; }
 		VkDeviceSize GetAllocationSize() const;
+        // 仅设置分配器诊断标签，不改变资源使用、队列或生命周期。
+        void SetAllocationDiagnosticName(const char* name,bool overwrite = true) const;
 		// 只读诊断：返回实际分配的内存类型和属性，不发布 allocation 或 allocator。
 		bool GetAllocationMemoryProperties(uint32_t& memoryTypeIndex, VkMemoryPropertyFlags& properties) const;
 	private:

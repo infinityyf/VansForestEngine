@@ -12,6 +12,7 @@
 #include "../EngineCore/RenderCore/GICore/VansGIProbeAtlasResidency.h"
 #include "../EngineCore/RenderCore/GICore/VansGIProbeLayout.h"
 #include "../../EngineAssets/Shaders/SSGI/SSGIReconstructSplitPolicy.h"
+#include "Shaders/SSGIImportanceSamplingContract.h"
 #include <glm/gtc/packing.hpp>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -31,8 +33,9 @@ namespace
     using namespace VansGraphics;
     using DirectionalStatistics = std::array<uint32_t, VansVKSSGI::DirectionalStatisticsWordCount>;
     constexpr uint32_t Width = 17, Height = 13, Count = Width * Height;
-    enum ImageSlot { Position, Motion, Normal, Material, Raw, HistoryA, HistoryB, MomentsA, MomentsB, SurfaceA, SurfaceB, Atrous, GrassEnergy,
+    enum ImageSlot { Position, Motion, Normal, Material, Raw, HistoryA, HistoryB, SurfaceA, SurfaceB, Atrous, GrassEnergy,
         GatherDepth, GatherHiZ, GatherCache, GatherSurface, GatherSky, GatherIrradiance, GatherVisibility, RawHalf,
+        ClipmapDirection,ClipmapPreviousDirection,ClipmapFiltered,
         DirectionalCache,DirectionalPrevious,DirectionalSurface,DirectionalIdentity,DirectionalPreviousIdentity,
         DirectionalWorld,DirectionalMoments,DirectionalIrradiance,PartitionCache,PartitionLeaves,
         PartitionGuide,PartitionPreviousGuide,ImageCount };
@@ -78,9 +81,10 @@ namespace
         VkDescriptorSetLayout cameraLayout{}; VkDescriptorSet cameraSet{};
         std::array<VkDescriptorSet, 2> temporalSets{}, atrousSets{};
         std::array<VkDescriptorSet, 2> gatherSets{};
+        VkDescriptorSet clipmapFilterSet{};
         std::array<Image, ImageCount> images{};
-        std::array<Buffer, 37> buffers{}; // 33–36 为 GPU 光照历史输入、两个响应槽、待更新状态。
-        std::array<Pipeline, 15> pipelines{};
+        std::array<Buffer, 40> buffers{}; // 33–36 为 GPU 光照历史输入、两个响应槽、待更新状态。
+        std::array<Pipeline, 19> pipelines{};
         std::array<VkDescriptorSet,2> lightingHistorySets{};
         VkDeviceSize uploadOffset = 0;
         VansCameraDataGPU camera{};
@@ -237,6 +241,15 @@ namespace
             write.descriptorType = type; write.pBufferInfo = info.data();
             vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
         }
+        void BindGIProbeLayout(VkDescriptorSet set,uint32_t binding,uint32_t stateSlot)
+        {
+            const VkDescriptorBufferInfo info[]={{buffers[stateSlot].buffer,0,buffers[stateSlot].size},
+                {buffers[37].buffer,0,buffers[37].size}};
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet=set;write.dstBinding=binding;write.descriptorCount=GI_PROBE_LAYOUT_BUFFER_COUNT;
+            write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=info;
+            vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+        }
         void CreatePipeline(uint32_t index, const char* file, const std::vector<VkDescriptorType>& types, uint32_t pushBytes)
         {
             std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -274,6 +287,8 @@ namespace
         void VerifyGatherCoverage();
         void VerifyDirectionalGather();
         void VerifyAngularPartition();
+        void VerifyClipmapImportanceSampling();
+        void VerifyClipmapDirectionMath();
         void VerifyHiZFootprints();
         void VerifyLightingResponse()
         {
@@ -476,13 +491,23 @@ namespace
         for (uint32_t slot = 0; slot < ImageCount; ++slot)
         {
             auto& image = images[slot];
-            image.components = slot == MomentsA || slot == MomentsB ? 2u : 4u;
-            image.half = slot == RawHalf || slot == Raw || slot == HistoryA || slot == HistoryB || slot == MomentsA || slot == MomentsB || slot == Atrous || slot == GrassEnergy || slot == GatherCache || slot == GatherSurface || slot==DirectionalCache || slot==DirectionalPrevious || slot==DirectionalSurface || slot==DirectionalWorld || slot==DirectionalIrradiance || slot==PartitionCache;
-            image.format = image.half ? (image.components == 2 ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT) : VK_FORMAT_R32G32B32A32_SFLOAT;
+            image.components = 4u;
+            image.half = slot == RawHalf || slot == Raw || slot == HistoryA || slot == HistoryB || slot == Atrous || slot == GrassEnergy || slot == GatherCache || slot == GatherSurface || slot==DirectionalCache || slot==DirectionalPrevious || slot==DirectionalSurface || slot==DirectionalWorld || slot==DirectionalIrradiance || slot==PartitionCache;
+            image.format = image.half ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
             VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; info.imageType = VK_IMAGE_TYPE_2D; info.format = image.format;
             info.extent = {Width, Height, 1}; info.mipLevels = 1; info.arrayLayers = 1; info.samples = VK_SAMPLE_COUNT_1_BIT;
             if(slot==RawHalf) info.extent={(Width+1)/2,(Height+1)/2,1};
-            if(slot==GatherCache || slot==GatherSurface) info.extent={(Width+3)/4,(Height+3)/4,1};
+            if(slot==GatherCache || slot==GatherSurface) info.extent={
+                (Width+SSGI_CLIPMAP_TILE_SIZE-1)/SSGI_CLIPMAP_TILE_SIZE,
+                (Height+SSGI_CLIPMAP_TILE_SIZE-1)/SSGI_CLIPMAP_TILE_SIZE,1};
+            if(slot==ClipmapDirection || slot==ClipmapPreviousDirection || slot==ClipmapFiltered)
+            {
+                info.extent={(Width+SSGI_CLIPMAP_TILE_SIZE-1)/SSGI_CLIPMAP_TILE_SIZE,
+                    (Height+SSGI_CLIPMAP_TILE_SIZE-1)/SSGI_CLIPMAP_TILE_SIZE,1};
+                info.arrayLayers=slot==ClipmapFiltered?SSGI_CLIPMAP_DIRECTION_COUNT:SSGI_CLIPMAP_STATE_LAYERS;
+                info.format=image.format=VK_FORMAT_R16G16B16A16_SFLOAT;
+                image.half=true;
+            }
             if(slot>=DirectionalCache)
             {
                 info.extent={(Width+15)/16,(Height+15)/16,1};
@@ -517,7 +542,7 @@ namespace
             if(slot==GatherSky) { view.viewType=VK_IMAGE_VIEW_TYPE_CUBE; view.subresourceRange.layerCount=6; }
             if(slot==GatherIrradiance || slot==GatherVisibility) view.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             if(slot==DirectionalCache || slot==DirectionalPrevious || slot==PartitionCache || slot==PartitionLeaves ||
-                slot==PartitionGuide || slot==PartitionPreviousGuide)
+                slot==PartitionGuide || slot==PartitionPreviousGuide || slot==ClipmapDirection || slot==ClipmapPreviousDirection || slot==ClipmapFiltered)
             {view.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;view.subresourceRange.layerCount=info.arrayLayers;}
             if(slot==DirectionalWorld || slot==DirectionalMoments || slot==DirectionalIrradiance)view.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             view.subresourceRange.levelCount=image.mipLevels;
@@ -545,7 +570,7 @@ namespace
         BindImage(cameraSet,GLOBAL_BINDING_GRASS_ENERGY_LUT,GrassEnergy);
         constexpr auto texture = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         constexpr auto storage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        CreatePipeline(0, "SSGITemporal/SSGITemporalcomp.spv", {texture, texture, texture, storage, storage, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, texture, storage, texture, texture, texture, storage}, 0);
+        CreatePipeline(0, "SSGITemporal/SSGITemporalcomp.spv", {texture, texture, texture, storage, storage, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, texture, texture, texture, storage}, 0);
         CreatePipeline(1, "SSGIAtrous/SSGIAtrouscomp.spv", {texture, texture, texture, texture, storage}, sizeof(VansSSGIAtrousPushConstants));
         for (uint32_t i = 0; i < 2; ++i)
         {
@@ -556,8 +581,6 @@ namespace
             BindImage(set, SSGI_TEMPORAL_BINDING_CURRENT_GI, Raw, true);
             BindImage(set, SSGI_TEMPORAL_BINDING_ACCUMULATED_GI, i ? HistoryB : HistoryA, true);
             BindBuffer(set, SSGI_TEMPORAL_BINDING_INFO_UBO, 1);
-            BindImage(set, SSGI_TEMPORAL_BINDING_HISTORY_MOMENTS, i ? MomentsA : MomentsB);
-            BindImage(set, SSGI_TEMPORAL_BINDING_OUTPUT_MOMENTS, i ? MomentsB : MomentsA, true);
             BindImage(set, SSGI_TEMPORAL_BINDING_HISTORY_SURFACE, i ? SurfaceA : SurfaceB);
             BindImage(set, SSGI_TEMPORAL_BINDING_CURRENT_NORMAL, Normal);
             BindImage(set, SSGI_TEMPORAL_BINDING_CURRENT_MATERIAL, Material);
@@ -593,15 +616,21 @@ namespace
             {0,texture,1},{1,texture,1},{2,texture,1},{3,texture,1},{4,texture,1},
             {5,storage,1},{6,storage,1},{7,uniform,1},
             {8,texture,kGIMaximumRegionCount},{9,texture,kGIMaximumRegionCount},{10,buffer,kGIMaximumRegionCount},
-            {18,texture,1},{19,texture,1},{20,buffer,1},
-            {21,texture,1},{22,texture,1},{23,uniform,1},{24,buffer,1},{30,buffer,1}}));
+            {18,texture,1},{19,texture,1},{20,buffer,GI_PROBE_LAYOUT_BUFFER_COUNT},
+            {21,texture,1},{22,texture,1},{23,uniform,1},{24,buffer,1},{30,buffer,1},
+            {SSGI_CLIPMAP_STATE_OUTPUT_BINDING,storage,1},{SSGI_CLIPMAP_STATE_HISTORY_BINDING,texture,1},
+            {SSGI_CLIPMAP_STATISTICS_BINDING,buffer,1}}));
         CreatePipelineBindings(5, "SSGI/SSGIcomp.spv", bindings({
-            {0,texture,1},{1,texture,1},{2,texture,1},{3,texture,1},{4,texture,1},
-            {5,storage,1},{6,uniform,1},{10,texture,1},{11,texture,1},
+            {0,texture,1},{2,texture,1},{3,texture,1},{4,texture,1},
+            {5,storage,1},{6,uniform,1},{11,texture,1},
             {20,texture,kGIMaximumRegionCount},{21,texture,kGIMaximumRegionCount},{22,buffer,kGIMaximumRegionCount},
-            {23,texture,1},{24,texture,1},{25,buffer,1},{26,buffer,1},{27,buffer,1},{28,uniform,1}}));
+            {23,texture,1},{24,texture,1},{25,buffer,GI_PROBE_LAYOUT_BUFFER_COUNT},{26,buffer,1},{27,buffer,1},{28,uniform,1}}));
+        CreatePipeline(17,"SSGI/SSGIClipmapFiltercomp.spv",
+            {texture,texture,texture,texture,texture,texture,storage,uniform},0);
+        CreateBuffer(39,sizeof(uint32_t)*VansVKSSGI::ClipmapStatisticsWordCount);
         CreateBuffer(19, sizeof(VansSSGIParameters));
-        CreateBuffer(20, 4096); // 无自适应布局/接收者记录；常规区域直接读取 UBO。
+        CreateBuffer(20, 4096);
+        if(!buffers[37].buffer)CreateBuffer(37,16384); // 无自适应布局/接收者记录；常规区域直接读取 UBO。
         CreateBuffer(21, sizeof(glm::vec4) * 6); // 两个已发布 probe，各三行 GPU state。
         // 完整发布与几何贡献资格独立；本夹具的两个开放空间 Probe 均可贡献。
         static_cast<glm::vec4*>(buffers[21].mapped)[0].w = 1.0f;
@@ -623,17 +652,26 @@ namespace
         BindImage(set, 8, GatherIrradiance, false, kGIMaximumRegionCount); BindImage(set, 9, GatherVisibility, false, kGIMaximumRegionCount);
         BindBuffer(set, 10, 21, buffer, VK_WHOLE_SIZE, kGIMaximumRegionCount);
         BindImage(set, 18, HistoryA); BindImage(set, 19, GatherHiZ);
-        BindBuffer(set, 20, 20, buffer);
+        BindGIProbeLayout(set,20,20);
         BindImage(set, 21, SurfaceA); BindImage(set, 22, Motion); BindBuffer(set, 23, 1);
         BindBuffer(set, 24, 20, buffer); BindBuffer(set, 30, 20, buffer);
+        BindImage(set, SSGI_CLIPMAP_STATE_OUTPUT_BINDING, ClipmapDirection, true);
+        BindImage(set, SSGI_CLIPMAP_STATE_HISTORY_BINDING, ClipmapPreviousDirection);
+        BindBuffer(set,SSGI_CLIPMAP_STATISTICS_BINDING,39,buffer);
+        clipmapFilterSet=Allocate(pipelines[17].setLayout);
+        BindImage(clipmapFilterSet,0,ClipmapDirection);BindImage(clipmapFilterSet,1,GatherCache);
+        BindImage(clipmapFilterSet,2,GatherSurface);BindImage(clipmapFilterSet,3,Position);
+        BindImage(clipmapFilterSet,4,Normal);BindImage(clipmapFilterSet,5,Material);
+        BindImage(clipmapFilterSet,6,ClipmapFiltered,true);BindBuffer(clipmapFilterSet,7,19);
         set = gatherSets[1] = Allocate(pipelines[5].setLayout);
-        BindImage(set, 0, Normal); BindImage(set, 1, GatherDepth); BindImage(set, 2, HistoryA);
+        BindImage(set, 0, Normal); BindImage(set, 2, ClipmapFiltered);
         BindImage(set, 3, Position); BindImage(set, 4, GatherSky); BindImage(set, 5, Raw, true);
-        BindBuffer(set, 6, 19); BindImage(set, 10, GatherHiZ); BindImage(set, 11, Material);
+        BindBuffer(set, 6, 19); BindImage(set, 11, Material);
         BindImage(set, 20, GatherIrradiance, false, kGIMaximumRegionCount); BindImage(set, 21, GatherVisibility, false, kGIMaximumRegionCount);
         BindBuffer(set, 22, 21, buffer, VK_WHOLE_SIZE, kGIMaximumRegionCount);
         BindImage(set, 23, GatherCache); BindImage(set, 24, GatherSurface);
-        for (uint32_t binding : {25u, 26u, 27u}) BindBuffer(set, binding, 20, buffer);
+        BindGIProbeLayout(set,25,20);
+        for (uint32_t binding : {26u,27u}) BindBuffer(set,binding,20,buffer);
         BindBuffer(set,28,1);
 
         const auto savedCamera = camera;
@@ -646,6 +684,7 @@ namespace
         auto gather = [&](bool useCache, const std::vector<glm::vec4>* cacheOverride = nullptr,
             const std::vector<glm::vec4>* historySurfaceOverride = nullptr, ImageSlot rawOutput = Raw)
         {
+            std::memset(buffers[39].mapped,0,buffers[39].size);
             BindImage(gatherSets[1],5,rawOutput,true);
             Begin();
             Upload(Position, position); Upload(Normal, normal); Upload(Material, material); Upload(Motion, motion);
@@ -670,7 +709,7 @@ namespace
                 vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[pipeline].layout, 0, 2, sets, 0, nullptr);
                 vkCmdDispatch(command, x, y, 1);
             };
-            dispatch(4, gatherSets[0], (Width + 31) / 32, (Height + 31) / 32);
+            dispatch(4,gatherSets[0],(images[GatherCache].width+7)/8,(images[GatherCache].height+7)/8);
             Barrier();
             if (cacheOverride) { Upload(GatherCache, *cacheOverride); Barrier(); }
             if (!useCache)
@@ -680,9 +719,33 @@ namespace
                 vkCmdClearColorImage(command, images[GatherCache].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
                 Barrier();
             }
+            dispatch(17,clipmapFilterSet,images[GatherCache].width,images[GatherCache].height);
+            Barrier();
             dispatch(5, gatherSets[1], (images[rawOutput].width + 7) / 8, (images[rawOutput].height + 7) / 8);
+            Barrier();
+            VkImageCopy stateCopy{};
+            stateCopy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,SSGI_CLIPMAP_STATE_LAYERS};
+            stateCopy.dstSubresource=stateCopy.srcSubresource;
+            stateCopy.extent={images[ClipmapDirection].width,images[ClipmapDirection].height,1};
+            vkCmdCopyImage(command,images[ClipmapDirection].image,VK_IMAGE_LAYOUT_GENERAL,
+                images[ClipmapPreviousDirection].image,VK_IMAGE_LAYOUT_GENERAL,1,&stateCopy);
+            Barrier();
             Submit();
+            const auto* counters=static_cast<const uint32_t*>(buffers[39].mapped);
+            Expect(counters[2]==SSGI_CLIPMAP_RAY_COUNT && counters[3]==SSGI_CLIPMAP_DIRECTION_COUNT &&
+                counters[4]==counters[5]*SSGI_CLIPMAP_RAY_COUNT &&
+                counters[5]+counters[6]+counters[7]==images[GatherCache].width*images[GatherCache].height &&
+                counters[12]<=(counters[5]+counters[6])*SSGI_CLIPMAP_DIRECTION_COUNT,
+                "Clipmap GPU sampling counts lost refreshed/retained/background identity or actual ray budget");
             return Read(rawOutput);
+        };
+        const auto filter=[&]()
+        {
+            const VkDescriptorSet sets[]={cameraSet,clipmapFilterSet};
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[17].pipeline);
+            vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[17].layout,0,2,sets,0,nullptr);
+            vkCmdDispatch(command,images[GatherCache].width,images[GatherCache].height,1);
+            Barrier();
         };
         auto colorMatches = [](glm::vec3 actual, glm::vec3 expected)
         {
@@ -715,7 +778,8 @@ namespace
         for(auto& value:sky)value*=2.f;
         gather(true,nullptr,&stableHistorySurface);
         const auto cachePhase0=Read(GatherCache);
-        constexpr uint32_t staggerWidth=(Width+3)/4,staggerHeight=(Height+3)/4;
+        constexpr uint32_t staggerWidth=(Width+SSGI_CLIPMAP_TILE_SIZE-1)/SSGI_CLIPMAP_TILE_SIZE;
+        constexpr uint32_t staggerHeight=(Height+SSGI_CLIPMAP_TILE_SIZE-1)/SSGI_CLIPMAP_TILE_SIZE;
         for(uint32_t y=0;y<staggerHeight;++y)for(uint32_t x=0;x<staggerWidth;++x)
         {
             const auto i=y*staggerWidth+x;
@@ -751,6 +815,143 @@ namespace
         sky=savedSky;history.frameParams=glm::vec4(0);history.lightingMinimum=history.lightingMaximum=glm::vec4(0);
         std::memcpy(buffers[1].mapped,&history,sizeof(history));
         std::cout<<"SSGI staggered cache phases, surface change and strong lighting: PASS\n";
+
+        // 实际M/C历史：保留、照明响应、表面更换、过期和冷帧非有限值。
+        Plane(90);
+        const uint32_t fieldPixels=images[ClipmapDirection].width*images[ClipmapDirection].height;
+        const auto field=[&](glm::vec4 observation,glm::vec3 metadata)
+        {
+            std::vector<glm::vec4> result(fieldPixels*SSGI_CLIPMAP_STATE_LAYERS,glm::vec4(metadata,0));
+            std::fill(result.begin(),result.begin()+fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT,observation);
+            return result;
+        };
+        const auto observed=field(glm::vec4(1,2,3,.5f),glm::vec3(1,1,0));
+        Begin();Upload(ClipmapPreviousDirection,observed);Submit();
+        history.frameParams=glm::vec4(1,0,0,0);history.lightingMaximum.w=4;history.lightingMinimum=glm::vec4(0);
+        std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        gather(true,nullptr,&stableHistorySurface);
+        const auto retained=Read(ClipmapDirection);
+        for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+            for(uint32_t y=0;y<staggerHeight;++y)for(uint32_t x=0;x<staggerWidth;++x)if((x+y)&1u)
+            {
+                const auto pixel=y*staggerWidth+x;
+                if(retained[bin*fieldPixels+pixel]!=glm::vec4(1,2,3,.5f))
+                {
+                    const auto value=retained[bin*fieldPixels+pixel];
+                    const auto metadata=retained[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+pixel];
+                    std::cerr<<"Retained direction bin="<<bin<<" cache="<<x<<','<<y<<" M/C="
+                        <<value.x<<','<<value.y<<','<<value.z<<','<<value.w<<" metadata="
+                        <<metadata.x<<','<<metadata.y<<','<<metadata.z<<'\n';
+                }
+                Expect(retained[bin*fieldPixels+pixel]==glm::vec4(1,2,3,.5f),"Retained direction changed M/C");
+                const auto meta=retained[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+pixel];
+                Expect(meta.y==1.f && meta.z==1.f,"Retained direction did not advance accepted-frame age exactly once");
+            }
+        history.frameParams.w=1;history.lightingMinimum.w=.125f;
+        std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        gather(true,nullptr,&stableHistorySurface);
+        const auto weakResponse=Read(ClipmapDirection);
+        for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+            for(uint32_t y=0;y<staggerHeight;++y)for(uint32_t x=0;x<staggerWidth;++x)if((x+y)&1u)
+            {
+                const auto pixel=y*staggerWidth+x;
+                Expect(weakResponse[bin*fieldPixels+pixel]==glm::vec4(1,2,3,.5f),"Weak lighting event erased geometry-qualified direction history");
+                Expect(weakResponse[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+pixel].z==2.f,
+                    "Weak lighting advanced the direction clock faster than accepted frames and broke scheduled refresh coverage");
+            }
+        history.lightingMinimum.w=1.f;
+        std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        gather(true,nullptr,&stableHistorySurface);
+        const auto strongResponse=Read(ClipmapDirection);
+        uint32_t fresh=0,carried=0;
+        for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+        {
+            const auto meta=strongResponse[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels];
+            fresh+=meta.y>=1.f && meta.z==0.f;
+            carried+=meta.y>=1.f && meta.z>0.f && meta.z<=3.f;
+        }
+        Expect(fresh==SSGI_CLIPMAP_RAY_COUNT && carried==SSGI_CLIPMAP_DIRECTION_COUNT-SSGI_CLIPMAP_RAY_COUNT,
+            "Strong light response changed the forced ray budget or advanced unsampled history beyond accepted frames");
+        history.frameParams=glm::vec4(1,0,0,0);history.lightingMinimum=glm::vec4(0);
+        std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        gather(true,nullptr,&displacedHistory);
+        const auto displaced=Read(ClipmapDirection);
+        for(uint32_t i=0;i<fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT;++i)
+            Expect(displaced[i]==glm::vec4(0),"Direction history crossed a different world surface");
+        Begin();Upload(ClipmapPreviousDirection,field(glm::vec4(1,2,3,.5f),glm::vec3(1,1,16)));Submit();
+        gather(true,nullptr,&stableHistorySurface);
+        const auto expired=Read(ClipmapDirection);
+        for(uint32_t i=0;i<fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT;++i)
+            Expect(expired[i]==glm::vec4(0),"Expired direction energy survived a retained cache phase");
+        Begin();Upload(ClipmapPreviousDirection,std::vector<glm::vec4>(observed.size(),
+            glm::vec4(std::numeric_limits<float>::quiet_NaN())));Submit();
+        history.frameParams=glm::vec4(0);
+        std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        gather(true,nullptr,&stableHistorySurface);
+        const auto cold=Read(ClipmapDirection);
+        for(const auto value:cold)Expect(std::isfinite(value.x)&&std::isfinite(value.y)&&std::isfinite(value.z)&&std::isfinite(value.w),
+            "Cold direction cache read poisoned history");
+        for(uint32_t i=0;i<fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT;++i)
+            Expect(cold[i]==glm::vec4(0),"Cold direction cache promoted stale radiance");
+        Begin();Upload(ClipmapPreviousDirection,field(glm::vec4(0),glm::vec3(0)));Submit();
+        history={};history.screenSize=info.screenSize;
+        std::memcpy(buffers[1].mapped,&history,sizeof(history));
+        std::cout<<"SSGI_CLIPMAP_DIRECTION_HISTORY_PASS retained=1 localResponse=1 disocclusion=1 expiry=1 coldNaN=1\n";
+
+        // 相关的B/C来自同一来源；任意非负过滤权重都必须得到0.75。
+        // 分别平均B和C再相乘会错误得到约1，不能用滤波误差容忍它。
+        auto correlated=field(glm::vec4(0),glm::vec3(1,1,0));
+        std::vector<glm::vec4> baselines(fieldPixels,glm::vec4(1));
+        for(uint32_t pixel=0;pixel<fieldPixels;++pixel)
+        {
+            baselines[pixel]=glm::vec4(glm::vec3((pixel&1u)?3.f:1.f),1);
+            for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+                correlated[bin*fieldPixels+pixel].a=(pixel&1u)?.75f:.25f;
+        }
+        Begin();Upload(GatherCache,baselines);Upload(ClipmapDirection,correlated);Barrier();filter();Submit();
+        for(const auto value:Read(ClipmapFiltered))
+            Expect(glm::all(glm::lessThan(glm::abs(glm::vec3(value)-glm::vec3(.75f)),glm::vec3(.001f))) && value.a>=.25f && value.a<=.75f,
+                "Direction filtering broke correlated baseline/coverage products");
+        Begin();Upload(ClipmapDirection,field(glm::vec4(0,0,0,1),glm::vec3(1,1,0)));Barrier();filter();Submit();
+        for(const auto value:Read(ClipmapFiltered))
+            Expect(glm::vec3(value)==glm::vec3(0) && value.a==1.f,"Known black screen direction triggered world fallback");
+        Begin();Upload(GatherCache,std::vector<glm::vec4>(fieldPixels,glm::vec4(2,2,2,1)));
+        Upload(ClipmapDirection,field(glm::vec4(0),glm::vec3(0)));Barrier();filter();Submit();
+        for(const auto value:Read(ClipmapFiltered))
+            Expect(glm::vec3(value)==glm::vec3(2) && value.a==0.f,"Missing directional support lost world baseline");
+        const auto isolated=[&](glm::vec4 neighbors,glm::vec3 neighborMetadata)
+        {
+            auto values=field(neighbors,neighborMetadata);
+            for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+            {
+                values[bin*fieldPixels+1]=glm::vec4(32,32,32,1);
+                values[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+1]=glm::vec4(5,1,0,0);
+            }
+            Begin();Upload(GatherCache,std::vector<glm::vec4>(fieldPixels,glm::vec4(1)));
+            Upload(ClipmapDirection,values);Barrier();filter();Submit();
+            return Read(ClipmapFiltered)[1];
+        };
+        const auto withMiss=isolated(glm::vec4(0),glm::vec3(0,1,0));
+        // 3x2夹具顶部中点，5x5二项式核含边缘复制，中心权重为66/256。
+        Expect(std::abs(withMiss.x-(1.f+31.f*66.f/256.f))<.01f && std::abs(withMiss.a-66.f/256.f)<.001f,
+            "Known misses were treated as zero-distance geometry and isolated a bright sample");
+        Expect(std::abs(isolated(glm::vec4(0,0,0,1),glm::vec3(.5f,1,0)).x-32.f*66.f/256.f)<.001f,
+            "Stochastic source distance selected radiance samples on the same receiver plane");
+        auto separatedReceiver=position;
+        const uint32_t centerAnchor=std::min<uint32_t>(SSGI_CLIPMAP_TILE_SIZE+SSGI_CLIPMAP_ANCHOR_OFFSET,Width-1)+
+            std::min<uint32_t>(SSGI_CLIPMAP_ANCHOR_OFFSET,Height-1)*Width;
+        for(uint32_t i=0;i<Count;++i)if(i!=centerAnchor)separatedReceiver[i].z+=2.f;
+        const auto priorCacheSurface=Read(GatherSurface);
+        Begin();Upload(Position,separatedReceiver);Upload(GatherSurface,std::vector<glm::vec4>(fieldPixels,glm::vec4(0,0,1,10)));Submit();
+        const auto separatedValue=isolated(glm::vec4(0,0,0,1),glm::vec3(.5f,1,0));
+        std::cout<<"SSGI receiver boundary value="<<separatedValue.x<<" expected=32\n";
+        // RGBA16F写入允许32下方一个half ULP；不放宽跨面的照明混合。
+        Expect(std::abs(separatedValue.x-32.f)<=.015625f,
+            "Directional reuse crossed separated parallel receiver planes");
+        Begin();Upload(Position,position);Upload(GatherSurface,priorCacheSurface);Submit();
+        Expect(std::abs(isolated(glm::vec4(0),glm::vec3(0)).x-32.f)<=.015625f,
+            "Filtering promoted unknown neighbors into measured baseline samples");
+        std::cout<<"SSGI_CLIPMAP_DIRECTION_FILTER_PASS correlatedProducts=1 black=1 missing=1 knownMissDistance=1 receiverGeometryBoundary=1 stochasticDistanceIndependent=1\n";
 
         // Strong angular variation isolates the receiver normal contract.
         // Each 1x1 cube face supplies known E/pi; the tilted material normal
@@ -923,13 +1124,18 @@ namespace
         Begin();Upload(GatherIrradiance,atlas);Submit();
 
         // 一个纠正锚点只能按其实际插值权重影响邻点，不能以布尔 OR 扩散。
-        std::vector<glm::vec4> cacheOverride(cacheWidth*cacheHeight,glm::vec4(1));
-        cacheOverride[cacheWidth+1].a=-961.0f;
+        constexpr uint32_t screenCacheWidth=(Width+SSGI_CLIPMAP_TILE_SIZE-1)/SSGI_CLIPMAP_TILE_SIZE;
+        constexpr uint32_t screenCacheHeight=(Height+SSGI_CLIPMAP_TILE_SIZE-1)/SSGI_CLIPMAP_TILE_SIZE;
+        std::vector<glm::vec4> cacheOverride(screenCacheWidth*screenCacheHeight,glm::vec4(1));
+        cacheOverride[0].a=-961.0f;
         const auto weighted=gather(true,&cacheOverride);
-        Expect(response(weighted[6*Width+6].a)==1.0f &&
-            std::abs(response(weighted[6*Width+7].a)-.75f)<.034f &&
-            std::abs(response(weighted[6*Width+8].a)-.5f)<.034f &&
-            response(weighted[6*Width+10].a)==0.0f,
+        constexpr uint32_t correctionAnchor=SSGI_CLIPMAP_ANCHOR_OFFSET;
+        constexpr uint32_t correctionStep=SSGI_CLIPMAP_TILE_SIZE/4;
+        const auto correctionRow=correctionAnchor*Width+correctionAnchor;
+        Expect(response(weighted[correctionRow].a)==1.0f &&
+            std::abs(response(weighted[correctionRow+correctionStep].a)-.75f)<.034f &&
+            std::abs(response(weighted[correctionRow+2*correctionStep].a)-.5f)<.034f &&
+            response(weighted[correctionRow+4*correctionStep].a)==0.0f,
             "Reconstruction spread a weakly weighted correction as full invalidation");
         BindBuffer(gatherSets[0],24,20,buffer);BindBuffer(gatherSets[1],26,20,buffer);
         std::cout << "SSGI receiver zero-support, partial occlusion, legal black, temporal age and weighted reconstruction: PASS\n";
@@ -1024,8 +1230,8 @@ namespace
     void Fixture::VerifyGatherCoverage()
     {
         const auto savedCamera = camera;
-        constexpr uint32_t anchorX = 10, anchorY = 6, anchor = anchorY * Width + anchorX;
-        constexpr uint32_t cachePixel = (anchorY / 4) * ((Width+3)/4) + anchorX / 4;
+        constexpr uint32_t anchorX = SSGI_CLIPMAP_TILE_SIZE + SSGI_CLIPMAP_ANCHOR_OFFSET;
+        constexpr uint32_t anchorY = SSGI_CLIPMAP_ANCHOR_OFFSET, anchor = anchorY * Width + anchorX;
         constexpr double amplitude = 0.8, planeDepth = 5.0, originZ = -9.95;
         camera.viewMatrix = glm::mat4(1);
         camera.projectionMatrix = glm::perspective(glm::radians(90.0f), float(Width) / Height, 0.1f, 1000.0f);
@@ -1126,6 +1332,13 @@ namespace
         }
         float maximumTransportError = 0;
         float maximumFullFieldDifference = 0;
+        const auto dispatch=[&](uint32_t pipeline,VkDescriptorSet set,uint32_t x,uint32_t y)
+        {
+            const VkDescriptorSet sets[]={cameraSet,set};
+            vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[pipeline].pipeline);
+            vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[pipeline].layout,0,2,sets,0,nullptr);
+            vkCmdDispatch(command,x,y,1);Barrier();
+        };
         for (uint32_t test = 0; test < 10; ++test)
         {
             const bool probe = test >= 5;
@@ -1142,6 +1355,9 @@ namespace
             auto acceptedSurface = historySurface;
             for (uint32_t i = 0; i < Count; ++i)
                 if ((mode == 3 && cosine[i] < 0.8) || (mode == 4 && cosine[i] >= 0.8)) acceptedSurface[i].w = 0;
+            // mask只改变命中光源的资格。接收点本身不属于面积积分，且几何始终静止；
+            // 把它也清掉会每帧重置方向历史，测到冷启动覆盖而非稳态运输积分。
+            acceptedSurface[anchor]=historySurface[anchor];
             VansSSGIHistoryParameters history{};
             history.screenSize = info.screenSize;
             history.frameParams.x = mode == 1 ? 0.0f : 1.0f;
@@ -1159,23 +1375,41 @@ namespace
                 vkCmdClearColorImage(command, images[GatherSky].image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
             }
             Submit();
+            Begin();
+            Upload(ClipmapDirection,std::vector<glm::vec4>(images[ClipmapDirection].width*images[ClipmapDirection].height*SSGI_CLIPMAP_STATE_LAYERS,glm::vec4(0)));
+            Upload(ClipmapPreviousDirection,std::vector<glm::vec4>(images[ClipmapPreviousDirection].width*images[ClipmapPreviousDirection].height*SSGI_CLIPMAP_STATE_LAYERS,glm::vec4(0)));
+            Barrier();Submit();
+            BindImage(gatherSets[1],5,Raw,true);
             glm::dvec3 sum(0); double coverage = 0;
-            // 覆盖完整 512 个基准相位，避免射线数减少后只检测了部分方向周期。
-            for (uint32_t frame = 0; frame < 512; ++frame)
+            constexpr uint32_t warmupFrames=128u,measuredFrames=8192u;
+            // 方向历史的连续样本存在时间相关性；增加独立序列长度，保持原积分误差门限。
+            for(uint32_t frame=0;frame<warmupFrames+measuredFrames;++frame)
             {
-                camera.frameParams.x = float(frame);
-                std::memcpy(buffers[0].mapped, &camera, sizeof(camera));
+                camera.frameParams.x=float(frame);
+                std::memcpy(buffers[0].mapped,&camera,sizeof(camera));
+                history.lightingMaximum.w=float(4u+frame%SSGI_CLIPMAP_SAMPLING_PERIOD);
+                std::memcpy(buffers[1].mapped,&history,sizeof(history));
+                std::memset(buffers[39].mapped,0,buffers[39].size);
                 Begin();
-                const VkDescriptorSet sets[] = {cameraSet, gatherSets[0]};
-                vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[4].pipeline);
-                vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[4].layout, 0, 2, sets, 0, nullptr);
-                vkCmdDispatch(command, (Width + 31) / 32, (Height + 31) / 32, 1);
-                Submit();
-                const auto sample = Read(GatherCache)[cachePixel];
-                sum += glm::dvec3(sample); coverage += sample.a - 1.0;
+                dispatch(4,gatherSets[0],(images[GatherCache].width+7)/8,(images[GatherCache].height+7)/8);
+                dispatch(17,clipmapFilterSet,images[GatherCache].width,images[GatherCache].height);
+                dispatch(5,gatherSets[1],(Width+7)/8,(Height+7)/8);
+                VkImageCopy stateCopy{};
+                stateCopy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,SSGI_CLIPMAP_STATE_LAYERS};
+                stateCopy.dstSubresource=stateCopy.srcSubresource;
+                stateCopy.extent={images[ClipmapDirection].width,images[ClipmapDirection].height,1};
+                vkCmdCopyImage(command,images[ClipmapDirection].image,VK_IMAGE_LAYOUT_GENERAL,
+                    images[ClipmapPreviousDirection].image,VK_IMAGE_LAYOUT_GENERAL,1,&stateCopy);
+                Barrier();Submit();
+                if(frame>=warmupFrames)
+                {
+                    const auto sample=Read(Raw)[anchor];
+                    Expect(sample.a>=0.f && sample.a<=1.f,"Available-field fixture unexpectedly encoded a lighting correction");
+                    sum+=glm::dvec3(sample);coverage+=sample.a;
+                }
             }
-            const glm::vec3 average(sum / 512.0);
-            coverage /= 512.0;
+            const glm::vec3 average(sum / double(measuredFrames));
+            coverage /= double(measuredFrames);
             glm::dvec3 transportReference(expected);
             double acceptedMeasure = 0;
             if (mode != 1) for (uint32_t i = 0; i < Count; ++i)
@@ -1203,6 +1437,34 @@ namespace
             if (mode < 2) Expect(std::max(error.r, std::max(error.g, error.b)) < 0.002f,
                 "Constant field or cold-history gather changed reference energy");
         }
+        // 接收点保持同一表面，仅命中光源的旧位置改变；不能靠全局灯光重置掩盖源运动。
+        auto movedSource=historySurface;
+        for(uint32_t i=0;i<Count;++i)if(i!=anchor)movedSource[i].x+=4.f;
+        const uint32_t fieldPixels=images[ClipmapDirection].width*images[ClipmapDirection].height;
+        std::vector<glm::vec4> directions(fieldPixels*SSGI_CLIPMAP_STATE_LAYERS,glm::vec4(5,4,0,0));
+        std::fill(directions.begin(),directions.begin()+fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT,glm::vec4(32,32,32,1));
+        VansSSGIHistoryParameters motionHistory{};motionHistory.screenSize=info.screenSize;
+        motionHistory.frameParams.x=1;motionHistory.lightingMaximum.w=5;
+        camera.frameParams.x=19;
+        std::memcpy(buffers[0].mapped,&camera,sizeof(camera));
+        std::memcpy(buffers[1].mapped,&motionHistory,sizeof(motionHistory));
+        Begin();Upload(SurfaceA,movedSource);Upload(ClipmapPreviousDirection,directions);Barrier();
+        dispatch(4,gatherSets[0],(images[GatherCache].width+7)/8,(images[GatherCache].height+7)/8);
+        dispatch(17,clipmapFilterSet,images[GatherCache].width,images[GatherCache].height);
+        dispatch(5,gatherSets[1],(Width+7)/8,(Height+7)/8);Submit();
+        const auto changed=Read(ClipmapDirection);
+        const uint32_t cachePixel=(anchorY/SSGI_CLIPMAP_TILE_SIZE)*images[ClipmapDirection].width+anchorX/SSGI_CLIPMAP_TILE_SIZE;
+        uint32_t cleared=0,carried=0;
+        for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+        {
+            const auto value=changed[bin*fieldPixels+cachePixel];
+            const auto metadata=changed[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+cachePixel];
+            cleared+=value==glm::vec4(0) && metadata.y>=1.f && metadata.z==0.f;
+            carried+=value==glm::vec4(32,32,32,1) && metadata.z==1.f;
+        }
+        Expect(cleared>=3u && carried>0u && Read(Raw)[anchor].a<0.f,
+            "Source motion did not replace stale directional lighting and propagate its weighted correction while retaining receiver history");
+        std::cout<<"SSGI_CLIPMAP_SOURCE_MOTION_PASS cleared="<<cleared<<" carried="<<carried<<" receiverRetained=1 localCorrection=1\n";
         camera = savedCamera;
         std::cout << "SSGI full-field capability delta=" << maximumFullFieldDifference
             << " validationErrors=" << validationErrors << '\n';
@@ -1222,12 +1484,12 @@ namespace
         {std::vector<VkDescriptorSetLayoutBinding> result(list);for(auto& item:result)item.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;return result;};
         auto producerBindings=bindings({
             {0,t,1},{1,t,1},{2,t,1},{3,t,1},{4,t,1},{5,s,1},{6,s,1},{7,u,1},
-            {9,t,kGIMaximumRegionCount},{10,b,kGIMaximumRegionCount},{18,t,1},{19,t,1},{20,b,1},
+            {9,t,kGIMaximumRegionCount},{10,b,kGIMaximumRegionCount},{18,t,1},{19,t,1},{20,b,GI_PROBE_LAYOUT_BUFFER_COUNT},
             {21,t,1},{22,t,1},{23,u,1},{24,b,1},{30,b,1},{31,t,kGIMaximumRegionCount},
             {32,s,1},{33,t,1},{34,t,1},{35,b,1},{36,b,kGIMaximumRegionCount}});
         auto reconstructBindings=bindings({
             {0,t,1},{3,t,1},{4,t,1},{5,s,1},{6,u,1},{11,t,1},{21,t,kGIMaximumRegionCount},
-            {22,b,kGIMaximumRegionCount},{23,t,1},{24,t,1},{25,b,1},{26,b,1},{27,b,1},
+            {22,b,kGIMaximumRegionCount},{23,t,1},{24,t,1},{25,b,GI_PROBE_LAYOUT_BUFFER_COUNT},{26,b,1},{27,b,1},
             {20,t,kGIMaximumRegionCount},{31,t,kGIMaximumRegionCount},{35,b,1},{36,b,kGIMaximumRegionCount}});
         CreatePipelineBindings(6,"SSGIProbeCache/SSGIDirectionalProbeCachecomp.spv",producerBindings);
         CreatePipelineBindings(7,"SSGI/SSGIDirectionalReconstructcomp.spv",reconstructBindings);
@@ -1241,18 +1503,19 @@ namespace
         auto directBindings=compactReconstructBindings;
         directBindings.push_back({40u,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2u,VK_SHADER_STAGE_COMPUTE_BIT});
         CreatePipelineBindings(10,"SSGI/SSGIPartitionReconstructcomp.spv",directBindings,sizeof(uint32_t));
+        CreatePipelineBindings(15,"SSGI/SSGIPartitionIrradianceReconstructcomp.spv",directBindings,sizeof(uint32_t));
         auto splitBindings=compactReconstructBindings;
         splitBindings.push_back({SSGI_SPLIT_RECONSTRUCT_MASK_BINDING,b,1,VK_SHADER_STAGE_COMPUTE_BIT});
         CreatePipelineBindings(12,"SSGI/SSGIPartitionScreenReconstructcomp.spv",splitBindings);
         CreatePipelineBindings(13,"SSGI/SSGIPartitionWorldFallbackReconstructcomp.spv",splitBindings);
-        CreateBuffer(23,sizeof(DirectionalStatistics));CreateBuffer(24,48*256);CreateBuffer(25,16384);CreateBuffer(26,48*256);
+        CreateBuffer(23,sizeof(DirectionalStatistics));CreateBuffer(24,48*256);CreateBuffer(25,16384);if(!buffers[37].buffer)CreateBuffer(37,16384);CreateBuffer(26,48*256);
         CreateBuffer(32,VansVKSSGI::SplitReconstructMaskBytes(Width,Height));
         auto producer=Allocate(pipelines[6].setLayout),reconstruct=Allocate(pipelines[7].setLayout);
         BindImage(producer,0,Normal);BindImage(producer,1,GatherDepth);BindImage(producer,2,Position);
         BindImage(producer,3,Material);BindImage(producer,4,GatherSky);BindImage(producer,5,DirectionalCache,true);
         BindImage(producer,6,DirectionalSurface,true);BindBuffer(producer,7,19);
         BindImage(producer,9,GatherVisibility,false,kGIMaximumRegionCount);BindBuffer(producer,10,21,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);
-        BindImage(producer,18,HistoryA);BindImage(producer,19,GatherHiZ);BindBuffer(producer,20,25,b);
+        BindImage(producer,18,HistoryA);BindImage(producer,19,GatherHiZ);BindGIProbeLayout(producer,20,25);
         BindImage(producer,21,SurfaceA);BindImage(producer,22,Motion);BindBuffer(producer,23,1);
         BindBuffer(producer,24,25,b);BindBuffer(producer,30,25,b);BindImage(producer,31,GatherIrradiance,false,kGIMaximumRegionCount);
         BindImage(producer,32,DirectionalIdentity,true);BindImage(producer,33,DirectionalPreviousIdentity);
@@ -1262,10 +1525,12 @@ namespace
         BindImage(reconstruct,21,GatherVisibility,false,kGIMaximumRegionCount);BindBuffer(reconstruct,22,21,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);
         BindImage(reconstruct,23,DirectionalCache);BindImage(reconstruct,24,DirectionalSurface);
         BindImage(reconstruct,20,DirectionalIrradiance,false,kGIMaximumRegionCount);
-        for(uint32_t binding:{25u,26u,27u})BindBuffer(reconstruct,binding,25,b);
+        BindGIProbeLayout(reconstruct,25,25);
+        for(uint32_t binding:{26u,27u})BindBuffer(reconstruct,binding,25,b);
         BindImage(reconstruct,31,GatherIrradiance,false,kGIMaximumRegionCount);
         BindBuffer(reconstruct,35,23,b);BindBuffer(reconstruct,36,24,b,VK_WHOLE_SIZE,kGIMaximumRegionCount);
         VansSSGIParameters info{};info.screenSize=glm::vec4(Width,Height,1.f/Width,1.f/Height);info.regionInfo=glm::vec4(0,32,.8f,0);
+        info.directionalReconstruction.x=1.f;
         std::memcpy(buffers[19].mapped,&info,sizeof(info));
         VansSSGIHistoryParameters history{};history.screenSize=info.screenSize;std::memcpy(buffers[1].mapped,&history,sizeof(history));
         const auto savedCamera=camera;
@@ -1276,7 +1541,7 @@ namespace
         {
             VkDescriptorSet sets[]={cameraSet,set};vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[pipeline].pipeline);
             vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[pipeline].layout,0,2,sets,0,nullptr);
-            if(pipeline==9 || pipeline==10)
+            if(pipeline==9 || pipeline==10 || pipeline==15)
                 vkCmdPushConstants(command,pipelines[pipeline].layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(prepared),&prepared);
             vkCmdDispatch(command,x,y,1);
         };
@@ -1356,6 +1621,46 @@ namespace
             BindBuffer(splitWorld,SSGI_SPLIT_RECONSTRUCT_MASK_BINDING,32,b);
         };
         refreshSplitBindings();
+        uint32_t normalCases=0,normalPreparedSlots=0;
+        const auto verifyNormal=[&](uint32_t preparedSlot=0u)
+        {
+            Expect(info.directionalReconstruction.x==1.f,
+                "Normal reconstruction was dispatched without the published E/pi mode");
+            const auto execute=[&](uint32_t pipeline)
+            {
+                std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
+                Begin();Upload(Raw,std::vector<glm::vec4>(Count,glm::vec4(std::numeric_limits<float>::quiet_NaN())));Barrier();
+                dispatch(pipeline,compactReconstruct,compactGroupsX,compactGroupsY,preparedSlot);
+                vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);Submit();
+            };
+            execute(10);
+            const auto reference=Read(Raw);
+            const auto referenceStats=*static_cast<const DirectionalStatistics*>(buffers[23].mapped);
+            execute(15);
+            const auto actual=Read(Raw);
+            const auto actualStats=*static_cast<const DirectionalStatistics*>(buffers[23].mapped);
+            Expect(actualStats==referenceStats,
+                "Normal reconstruction changed same-input generic directional statistics");
+            const auto orderedHalf=[](float value)
+            {const uint32_t bits=glm::packHalf1x16(value);return int((bits&0x8000u)?0x8000u-(bits&0x7fffu):0x8000u+bits);};
+            for(uint32_t pixel=0;pixel<Count;++pixel)
+            {
+                for(uint32_t channel=0;channel<4u;++channel)
+                    Expect(std::isfinite(actual[pixel][channel]) && std::isfinite(reference[pixel][channel]),
+                        "Normal reconstruction left an unwritten/nonfinite raw pixel");
+                for(uint32_t channel=0;channel<3u;++channel)
+                    Expect(std::abs(orderedHalf(actual[pixel][channel])-orderedHalf(reference[pixel][channel]))<=1,
+                        "Normal reconstruction changed same-input generic RGB beyond one half ULP");
+                if(actual[pixel].a<0.f || reference[pixel].a<0.f)
+                    Expect(actual[pixel].a==reference[pixel].a,
+                        "Normal reconstruction changed an encoded confidence/response bucket");
+                else Expect(std::abs(orderedHalf(actual[pixel].a)-orderedHalf(reference[pixel].a))<=1,
+                    "Normal reconstruction changed positive confidence beyond one half ULP");
+            }
+            ++normalCases;
+            if(preparedSlot)normalPreparedSlots|=1u<<(preparedSlot-1u);
+            return actualStats;
+        };
         uint32_t splitCases=0;
         const auto verifySplit=[&](int maskPattern)
         {
@@ -1401,6 +1706,7 @@ namespace
             }
             Expect(masked==actualStats[14]&&validCount==actualStats[12],"Split mask population/odd group coverage differs from executed statistics");
             ++splitCases;
+            if(info.directionalReconstruction.x==1.f)verifyNormal();
         };
         std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
         Begin();Barrier();dispatch(9,compactProducer,2,1);Barrier();dispatch(10,compactReconstruct,compactGroupsX,compactGroupsY);
@@ -1431,6 +1737,9 @@ namespace
             const auto actual=*static_cast<const DirectionalStatistics*>(buffers[23].mapped);
             Expect(actual[12]==Count && actual[14]==(slot==1u?0u:Count),
                 "Direct reconstruction did not use the selected prepared coverage slot");
+            const auto normalStats=verifyNormal(slot);
+            Expect(normalStats[12]==Count && normalStats[14]==(slot==1u?0u:Count),
+                "Normal reconstruction did not consume the same selected prepared coverage slot");
         }
         Begin();Upload(SurfaceA,savedSurfaceA);Upload(SurfaceB,savedSurfaceB);
         Upload(DirectionalSurface,splitOriginalSurface);Barrier();Submit();
@@ -1570,6 +1879,11 @@ namespace
         }
         Expect(maximumError<.004,"Directional reconstruction reused anchor irradiance instead of per-pixel normal integration");
 
+        Expect(static_cast<const glm::uvec4*>(buffers[25].mapped)[0].y==0u && normalCases>0u,
+            "Normal zero-region cases did not exercise the empty world layout");
+        // The following full-angular oracle deliberately keeps mode zero on the generic programs.
+        const uint32_t normalBeforeAngularReference=normalCases;
+        info.directionalReconstruction.x=0.f;std::memcpy(buffers[19].mapped,&info,sizeof(info));
         VansSceneGeometrySnapshot geometry;std::string error;
         Expect(geometry.opaque.Build({{{-3,-3,-10},{3,-3,-10},{-3,3,-10},{0,0,1},0,true},
             {{3,-3,-10},{3,3,-10},{-3,3,-10},{0,0,1},0,true}},error),"Directional world fixture geometry failed");
@@ -1580,10 +1894,12 @@ namespace
         for(const auto& p:layout.Positions())sources[0].push_back({glm::vec3(p.positionAndSpacing),true});
         VansGIProbeAtlasResidency pool;
         Expect(pool.Configure(sources,8u*1024u*1024u,1,error,true),"Directional fixed-world fixture pool failed");
-        auto packet=BuildGIProbeLayoutGPUData({domain},&layout);const auto residency=pool.GPUData();
+        auto packed=BuildGIProbeLayoutGPUData({domain},&layout);auto& packet=packed.state;const auto residency=pool.GPUData();
         packet[4].x=uint32_t(packet.size());packet.insert(packet.end(),residency.begin(),residency.end());
         Expect(packet.size()*16<=buffers[25].size,"Directional fixture layout buffer too small");
         std::memcpy(buffers[25].mapped,packet.data(),packet.size()*16);
+        Expect(packed.topology.size()*16u<=buffers[37].size,"Directional topology fixture overflow");
+        std::memcpy(buffers[37].mapped,packed.topology.data(),packed.topology.size()*16u);
         auto* states=static_cast<glm::uvec4*>(buffers[26].mapped);
         for(uint32_t slot=0;slot<256;++slot)
         {
@@ -1698,6 +2014,8 @@ namespace
             for(uint32_t y=0;y<7;++y)for(uint32_t x=0;x<7;++x)
                 irradiance[((slot/16)*7+y)*112+(slot%16)*7+x]=glm::vec4(e,e,e,1);
         }
+        Expect(normalCases==normalBeforeAngularReference,
+            "Full-angular reference unexpectedly dispatched the normal-mode program");
         info.directionalReconstruction.x=1.f;std::memcpy(buffers[19].mapped,&info,sizeof(info));
         std::memset(buffers[23].mapped,0,sizeof(DirectionalStatistics));
         Begin();Upload(DirectionalIrradiance,irradiance);Barrier();dispatch(7,reconstruct,(Width+7)/8,(Height+7)/8);
@@ -1706,6 +2024,23 @@ namespace
         Expect(std::abs(irradianceResult[center].r-leafExpected)<.02,"Unsupported-pixel DDGI E/pi fallback lost leaf hemispheres or added world GI twice");
         Expect(static_cast<const uint32_t*>(buffers[23].mapped)[3]==Count,"DDGI E/pi fallback was not counted separately");
         copyBindings(reconstruct,compactReconstruct,reconstructBindings);refreshSplitBindings();verifySplit(1);
+        const auto normalInsidePosition=position;
+        const auto normalInsideSurface=Read(DirectionalSurface);
+        for(auto& value:position)value.x+=32.f;
+        Begin();Upload(Position,position);Upload(DirectionalSurface,std::vector<glm::vec4>(normalInsideSurface.size(),invalidProbe));Barrier();Submit();
+        const auto outsideStats=verifyNormal();
+        Expect(outsideStats[12]==Count && outsideStats[14]==Count && outsideStats[3]==0u,
+            "Normal outside-world case did not retain the generic sky fallback");
+        position=normalInsidePosition;
+        position[0]=glm::vec4(domain.volumeMin,16.f);
+        position[1]=position[0];position[1].x=std::nextafter(domain.volumeMin.x,-std::numeric_limits<float>::infinity());
+        position[2]=glm::vec4(domain.volumeMin+domain.volumeSize,8.f);
+        Begin();Upload(Position,position);Barrier();Submit();
+        const auto edgeStats=verifyNormal();
+        Expect(edgeStats[12]==Count && edgeStats[14]==Count && edgeStats[3]==Count-1u,
+            "Normal world-edge case changed the inclusive E/pi bounds");
+        position=normalInsidePosition;
+        Begin();Upload(Position,position);Upload(DirectionalSurface,normalInsideSurface);Barrier();Submit();
         const auto unavailableSurface=Read(DirectionalSurface);
         Begin();Upload(DirectionalSurface,std::vector<glm::vec4>(unavailableSurface.size(),glm::vec4(0,0,1,10)));
         Upload(PartitionCache,std::vector<glm::vec4>(64,glm::vec4(0)));
@@ -1749,6 +2084,9 @@ namespace
         verifySplit(1);
         std::cout<<"SSGI_UNSUPPORTED_IRRADIANCE_GPU_PASS leafSides=1 EdivPi=1 separateCounter=1 knownBlack=1 unpublished=1\n";
         std::cout<<"SSGI_DIRECTIONAL_WORLD_GPU_PASS fixedDirectory=1 generations=1 allScreenMiss=1 directionalL=1 knownBlack=1 unknownCoverage=1 partialRetention=1\n";
+        Expect(normalCases>=10u && normalPreparedSlots==3u,
+            "Normal same-input cases did not cover both prepared slots and fallback paths");
+        std::cout<<"SSGI_IRRADIANCE_RECONSTRUCTION_GPU_PASS sameInputGeneric=1 allStats64B=1 zeroRegion=1 outside=1 inclusiveEdges=1 thinLeaf=1 oddExtent=1 bothPreparedSlots=1 referenceModeGeneric=1 cases="<<normalCases<<'\n';
         std::cout<<"SSGI_SPLIT_RECONSTRUCTION_GPU_PASS sameInputDirect=1 oddExtent=1 staleMaskOverwrite=1 allNoneMixed=1 invalidPixel=1 singleWriterCoverage=1 EdivPi=1 stats64B=1 cases="<<splitCases<<'\n';
         camera=savedCamera;std::memcpy(buffers[0].mapped,&camera,sizeof(camera));
         std::cout<<"SSGI_DIRECTIONAL_GPU_PASS fullSphere64=1 constantL=1 perPixelNormals=221 oddExtent=1 gpuCounters=1 maxError="<<maximumError<<'\n';
@@ -1903,6 +2241,93 @@ namespace
     }
 }
 
+namespace
+{
+    void Fixture::VerifyClipmapDirectionMath()
+    {
+        struct Result {glm::vec4 lighting;glm::uvec4 flags;};
+        CreatePipeline(18,"../../Source/Tests/Shaders/SSGIClipmapDirectionContractcomp.spv",
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},0);
+        auto set=Allocate(pipelines[18].setLayout);BindBuffer(set,0,38,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        Begin();const VkDescriptorSet sets[]={cameraSet,set};
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[18].pipeline);
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[18].layout,0,2,sets,0,nullptr);
+        vkCmdDispatch(command,1,1,1);Barrier();Submit();
+        const auto* results=static_cast<const Result*>(buffers[38].mapped);
+        for(uint32_t test=0;test<16u;++test)
+        {
+            const bool known=test==1u||test==2u||test==3u||test==13u||test==14u;
+            const auto& r=results[test];
+            const glm::vec3 expected=test==2u?glm::vec3(0):test==3u?glm::vec3(2,3.5f,5):glm::vec3(2,3,4);
+            Expect(glm::all(glm::lessThan(glm::abs(glm::vec3(r.lighting)-expected),glm::vec3(1e-6f))),
+                "Conditional screen composition changed legal black, missing fallback or partial replacement");
+            Expect(r.flags.x==uint32_t(known) && r.flags.z==uint32_t(test!=13u),
+                "Direction validity accepted corrupt state or confused a tangent-frame axis change");
+            const float guide=glm::uintBitsToFloat(r.flags.y);
+            Expect(known?guide>=0.f:guide==-1.f,"Unknown directions were promoted to valid zero observations");
+            if(test==1u)Expect(guide==0.f,"A screen miss invented a replacement lighting change");
+            if(test==2u)Expect(guide>2.f,"Importance sampling ignored a valid black direction replacing bright world light");
+            Expect(r.lighting.w<2e-6f,"Cached angular centers differ from independent cosine warp");
+            Expect(std::abs(glm::uintBitsToFloat(r.flags.w)-.45f)<1e-6f,
+                "Adaptive direction update changed the expected time response when sample probability changed");
+        }
+        for(uint32_t test=16u;test<20u;++test)
+        {
+            const auto value=results[test].lighting;
+            Expect(glm::all(glm::lessThan(glm::abs(glm::vec3(value)-glm::vec3(0,0,1)),glm::vec3(1e-6f))),
+                "Normal-map detail destabilized the geometric angular frame or invalid geometry lost shading support");
+            Expect(std::isfinite(value.w) && value.w<.001f,
+                "Angular frame selection introduced a hard normal boundary");
+        }
+        std::cout<<"SSGI_CLIPMAP_DIRECTION_MATH_PASS knownZero=1 black=1 partial=1 missing=1 corruption=1 age=1 frameAxes=1 cosineCenters=1 geometricFrame=1 continuousSelection=1\n";
+    }
+
+    void Fixture::VerifyClipmapImportanceSampling()
+    {
+        struct Result { glm::vec4 estimates; glm::uvec4 metadata; };
+        constexpr uint32_t frames=SSGI_IMPORTANCE_CONTRACT_FRAMES,scenarios=SSGI_IMPORTANCE_CONTRACT_SCENARIOS;
+        CreateBuffer(38,sizeof(Result)*frames*scenarios);
+        CreatePipeline(16,"../../Source/Tests/Shaders/SSGIImportanceSamplingContractcomp.spv",
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},0);
+        auto set=Allocate(pipelines[16].setLayout);
+        BindBuffer(set,0,38,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        Begin();
+        const VkDescriptorSet sets[]={cameraSet,set};
+        vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[16].pipeline);
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[16].layout,0,2,sets,0,nullptr);
+        vkCmdDispatch(command,frames/64u,scenarios,1);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
+        Submit();
+        const auto* results=static_cast<const Result*>(buffers[38].mapped);
+        const double expected[]={3.25,7.25,7.25,2.5,7.25,7.25,3.25,2.0/3.0};
+        for(uint32_t scenario=0;scenario<scenarios;++scenario)
+        {
+            double sum=0,sum2=0,base=0,base2=0;
+            for(uint32_t frame=0;frame<frames;++frame)
+            {
+                const auto& result=results[scenario*frames+frame];
+                const auto m=result.metadata;const auto e=result.estimates;
+                Expect(m.x==0xffffu && m.y==0u && m.z>=1u && m.w<=SSGI_CLIPMAP_MAX_STRATUM_BINS,
+                    "Clipmap guide lost disjoint exhaustive nonempty hemisphere strata");
+                if(!(e.z==1.0f && std::isfinite(e.x) && std::isfinite(e.y) && e.w<2e-5f))
+                    std::cerr<<"Importance sample scenario="<<scenario<<" frame="<<frame
+                        <<" guided="<<e.x<<" cosine="<<e.y<<" measure="<<e.z<<" angularError="<<e.w<<'\n';
+                Expect(e.z==1.0f && std::isfinite(e.x) && std::isfinite(e.y) && e.w<2e-5f,
+                    "Clipmap guide lost normalized measure, finite energy or its cosine-domain frame");
+                sum+=e.x;sum2+=double(e.x)*e.x;base+=e.y;base2+=double(e.y)*e.y;
+            }
+            const double mean=sum/frames,variance=std::max(0.0,sum2/frames-mean*mean);
+            const double baseMean=base/frames,baseVariance=std::max(0.0,base2/frames-baseMean*baseMean);
+            Expect(std::abs(mean-expected[scenario])<.03,"Clipmap guided sampling changed the independent analytic integral");
+            if(scenario==0u || scenario==6u)Expect(variance<1e-12,"Directional guide made constant fallback flicker");
+            if(scenario==1u)Expect(variance<baseVariance*.05,"Directional history did not reduce small-source variance at equal ray count");
+            std::cout<<"SSGI_CLIPMAP_IMPORTANCE scenario="<<scenario<<" mean="<<mean<<" expected="<<expected[scenario]
+                <<" variance="<<variance<<" cosineVariance="<<baseVariance<<'\n';
+        }
+    }
+}
+
 bool TestSSGIGpuContract()
 {
     try
@@ -1912,6 +2337,8 @@ bool TestSSGIGpuContract()
             Fixture gpu; gpu.Initialize();
             gpu.VerifyLightingResponse();
             gpu.VerifyAngularPartition();
+            gpu.VerifyClipmapImportanceSampling();
+            gpu.VerifyClipmapDirectionMath();
             gpu.VerifyHiZFootprints();
             gpu.VerifyGather();
             gpu.VerifyDirectionalGather();
@@ -2023,9 +2450,9 @@ bool TestSSGIGpuContract()
             }
             // 用正式 Surface 输出生成历史，随后验证有方向的 jitter UV 偏移。
             gpu.Plane(90.0f); gpu.Frame(0);
-            std::vector<glm::vec4> history(Count), moments(Count, glm::vec4(1, 4, 0, 0));
+            std::vector<glm::vec4> history(Count);
             for (uint32_t i = 0; i < Count; ++i) history[i] = glm::vec4(float(i % Width + 1) * 0.1f, 1, 1, 20.0f / 255.0f);
-            gpu.Begin(); gpu.Upload(HistoryA, history); gpu.Upload(MomentsA, moments); gpu.Submit();
+            gpu.Begin(); gpu.Upload(HistoryA, history); gpu.Submit();
             gpu.Frame(1, glm::vec2(1.0f / Width, -1.0f / Height));
             auto jitter = gpu.Read(HistoryB);
             const float expectedJitter = glm::mix(float(Width / 2 + 2) * 0.1f, 1.0f, 1.0f / 21.0f);
@@ -2096,14 +2523,13 @@ bool TestSSGIGpuContract()
             auto damagedHistory=gpu.Read(HistoryA);
             damagedHistory[center].x=nan;
             damagedHistory[center+1].a=-inf;
-            auto damagedMoments=gpu.Read(MomentsA);
-            damagedMoments[center-1].y=inf;
-            gpu.Begin();gpu.Upload(HistoryA,damagedHistory);gpu.Upload(MomentsA,damagedMoments);gpu.Submit();
+            damagedHistory[center-1].z=inf;
+            gpu.Begin();gpu.Upload(HistoryA,damagedHistory);gpu.Submit();
             gpu.raw.assign(Count,glm::vec4(1));
             gpu.Frame(1);
             for(const auto& value:gpu.Filter(1,1))
-                Expect(glm::vec3(value)==glm::vec3(1), "Nonfinite history GI or moments leaked into the filtered result");
-            std::cout << "SSGI_NONFINITE_GPU_PASS rawNaN=1 rawInf=1 packedSignal=1 history=1 moments=1\n";
+                Expect(glm::vec3(value)==glm::vec3(1), "Nonfinite history GI leaked into the filtered result");
+            std::cout << "SSGI_NONFINITE_GPU_PASS rawNaN=1 rawInf=1 packedSignal=1 historyChannels=3\n";
 
             gpu.Plane(90.0f);
             gpu.Frame(0);
@@ -2206,6 +2632,18 @@ bool TestSSGIGpuContract()
             std::cout<<"SSGI lighting local/static, on/off/color, continuous noise="<<continuousNoise
                 <<" ramp lag="<<rampLag<<" active sparse mean="<<activeSparseMean<<" and failed submission recovery: PASS\n";
             gpu.VerifyGatherCoverage();
+            // 直接核验第五行历史ABI及像素最小响应，避免只在CPU赋值而GPU未消费。
+            gpu.Plane(90);
+            gpu.raw.assign(Count,glm::vec4(1));gpu.Frame(0);
+            gpu.Begin();gpu.Upload(HistoryA,std::vector<glm::vec4>(Count,glm::vec4(.5f,.5f,.5f,1)));gpu.Submit();
+            VansSSGIHistoryParameters policy{};
+            policy.screenSize=glm::vec4(Width,Height,1.f/Width,1.f/Height);policy.frameParams.x=1;
+            gpu.Frame(1,policy);const float withoutPolicy=gpu.Read(HistoryB)[center].x;
+            policy.temporalPolicy.x=SSGI_CLIPMAP_TEMPORAL_MIN_WEIGHT;
+            gpu.Frame(1,policy);const auto withPolicy=gpu.Read(HistoryB)[center];
+            Expect(std::abs(withoutPolicy-.52f)<.001f && std::abs(withPolicy.x-.55f)<.001f && withPolicy.a==1.f,
+                "Clipmap temporal minimum weight was ignored or reset the accepted surface age");
+            std::cout<<"SSGI_CLIPMAP_TEMPORAL_POLICY_PASS baseline="<<withoutPolicy<<" clipmap="<<withPolicy.x<<" age=255\n";
         }
         // CPU 上传路径必须在透视/正交及相机变换下提取同一 jitter。
         for (bool orthographic : {false, true})
@@ -2248,49 +2686,23 @@ bool TestGrassLightingGpuContract()
         {
             Fixture gpu;gpu.Initialize();
             constexpr auto texture=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            gpu.CreatePipeline(2,"../../Source/Tests/Shaders/GrassLightingContract.comp.spv",
-                {texture,texture,texture,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},4);
+            gpu.CreatePipeline(2,"../../Source/Tests/Shaders/GrassLightingContractcomp.spv",
+                {texture,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},4);
             auto set=gpu.Allocate(gpu.pipelines[2].setLayout);
-            gpu.BindImage(set,0,Position);gpu.BindImage(set,1,Material);gpu.BindImage(set,2,ImageSlot::Normal);gpu.BindImage(set,3,Raw,true);
+            gpu.BindImage(set,0,ImageSlot::Normal);gpu.BindImage(set,1,Raw,true);
             gpu.camera.viewMatrix=glm::mat4(1);
             gpu.camera.projectionMatrix=glm::perspective(glm::radians(60.0f),float(Width)/Height,0.1f,100.0f);
-            gpu.position.assign(Count,glm::vec4(0));gpu.material.assign(Count,glm::vec4(0,0,8,0));gpu.normal.assign(Count,glm::vec4(0,0,1,0));
+            gpu.normal.assign(Count,glm::vec4(0,0,1,0));
             const uint32_t center=(Height/2)*Width+Width/2;
             auto dispatch=[&](uint32_t mode) {
                 std::memcpy(gpu.buffers[0].mapped,&gpu.camera,sizeof(gpu.camera));
-                gpu.Begin();gpu.Upload(Position,gpu.position);gpu.Upload(Material,gpu.material);gpu.Upload(ImageSlot::Normal,gpu.normal);gpu.Barrier();
+                gpu.Begin();gpu.Upload(ImageSlot::Normal,gpu.normal);gpu.Barrier();
                 VkDescriptorSet sets[]={gpu.cameraSet,set};auto& p=gpu.pipelines[2];
                 vkCmdBindPipeline(gpu.command,VK_PIPELINE_BIND_POINT_COMPUTE,p.pipeline);
                 vkCmdBindDescriptorSets(gpu.command,VK_PIPELINE_BIND_POINT_COMPUTE,p.layout,0,2,sets,0,nullptr);
                 vkCmdPushConstants(gpu.command,p.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,4,&mode);
                 vkCmdDispatch(gpu.command,(Width+7)/8,(Height+7)/8,1);gpu.Submit();return gpu.Read(Raw);
             };
-            auto open=dispatch(0);Expect(open[center].x==1 && open[center].y==1,"Empty screen must leave both hemispheres open");
-            for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x) {
-                const float depth=0.8f;
-                const float nx=(float(x)+0.5f)/Width*2-1,ny=1-(float(y)+0.5f)/Height*2;
-                gpu.position[y*Width+x]=glm::vec4(nx*depth/gpu.camera.projectionMatrix[0][0],ny*depth/gpu.camera.projectionMatrix[1][1],-depth,depth);
-                gpu.material[y*Width+x].z=1;
-            }
-            auto blocked=dispatch(0);
-            Expect(blocked[center].x<0.98f,"Screen occluder must reduce front hemisphere visibility");
-            Expect(blocked[center].y>blocked[center].x,"Front and back occlusion must stay independent");
-            std::cout<<"Grass AO open="<<open[center].x<<","<<open[center].y<<" blocked="<<blocked[center].x<<","<<blocked[center].y<<'\n';
-            for(auto& m:gpu.material) m.z=8;
-            auto thin=dispatch(0);Expect(thin[center].x>=blocked[center].x,"Thin grass must not occlude more than opaque geometry");
-            for(float depth:{0.61f,0.73f,0.87f,1.0f,1.19f,1.37f,2.1f})
-            {
-                for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x)
-                {
-                    float nx=(float(x)+0.5f)/Width*2-1,ny=1-(float(y)+0.5f)/Height*2;
-                    gpu.position[y*Width+x]=glm::vec4(nx*depth/gpu.camera.projectionMatrix[0][0],ny*depth/gpu.camera.projectionMatrix[1][1],-depth,depth);
-                }
-                auto ray=dispatch(11)[center];
-                if(depth==1.0f || depth>2.0f) Expect(ray.x==0 && ray.y==0,"Grass AO self surface / out-of-range surface falsely blocks");
-                else if(depth<1.0f) Expect(ray.x>0.2f && ray.y==0,"Thin foreground missed / blocks reverse hemisphere");
-                else Expect(ray.y>0.2f && ray.x==0,"Thin background missed / blocks reverse hemisphere");
-            }
-            std::cout<<"Grass AO segment crossings, finite thickness, receiver rejection, range: PASS\n";
             auto normals=dispatch(5);
             for(uint32_t x=0;x<Width;++x) {
                 glm::vec3 expected(0.3f,0.4f,std::sqrt(0.75f));

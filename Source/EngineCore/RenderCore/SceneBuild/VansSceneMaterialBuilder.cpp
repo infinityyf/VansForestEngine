@@ -1,6 +1,7 @@
 #include "VansSceneMaterialBuilder.h"
 #include "../VansRenderNode.h"
 #include "../VansRenderThreadTransaction.h"
+#include "../VansShaderManager.h"
 #include "../VulkanCore/VansVKDevice.h"
 #include "../../SceneCore/VansSceneRenderNodeConfig.h"
 #include "../../RuntimeCore/VansThreadContract.h"
@@ -177,43 +178,118 @@ namespace VansGraphics
 		}
 	}
 
+	const std::unordered_map<std::string, std::string>& VansSceneMaterialBuilder::GetDefaultMaterialPasses(
+		VansMaterialType materialType)
+	{
+		using PassMap = std::unordered_map<std::string, std::string>;
+		static const PassMap noPasses;
+		static const std::unordered_map<VansMaterialType, PassMap> routes{
+			{ VAN_PBR, {
+				{ VansPass::GBUFFER, "Unlit" },
+				{ VansPass::SHADOW, "Shadow" },
+				{ VansPass::PUNCTUAL_SHADOW, "PunctualShadow" },
+				{ VansPass::ROAD_DECAL_MODIFIER, "RoadDecal" },
+			} },
+			{ VAN_COAT, {
+				{ VansPass::GBUFFER, "Unlit" },
+				{ VansPass::SHADOW, "Shadow" },
+				{ VansPass::PUNCTUAL_SHADOW, "PunctualShadow" },
+			} },
+			{ VAN_SKIN, {
+				{ VansPass::GBUFFER, "Skin" },
+				{ VansPass::SHADOW, "Shadow" },
+				{ VansPass::PUNCTUAL_SHADOW, "PunctualShadow" },
+			} },
+			{ VAN_CLOTH, {
+				{ VansPass::GBUFFER, "Cloth" },
+				{ VansPass::SHADOW, "ClothShadow" },
+				{ VansPass::PUNCTUAL_SHADOW, "ClothPunctualShadow" },
+			} },
+			{ VAN_HAIR, {
+				{ VansPass::TRANSPARENCY_CAPTURE, "HairCapture" },
+				{ VansPass::HAIR_QUERY_CAPTURE, "HairQueryCapture" },
+				{ VansPass::HAIR_QUERY_CAPTURE_SKY, "HairQueryCaptureSky" },
+				{ VansPass::HAIR_VISIBILITY, "HairVisibility" },
+				{ VansPass::HAIR_LIGHTING, "HairLighting" },
+				{ VansPass::HAIR_LIGHTING_SKY, "HairLightingSky" },
+				{ VansPass::HAIR_LIGHTING_MEDIA, "HairLightingMedia" },
+				{ VansPass::HAIR_LIGHTING_MEDIA_SKY, "HairLightingMediaSky" },
+				{ VansPass::SHADOW, "HairShadow" },
+				{ VansPass::PUNCTUAL_SHADOW, "HairPunctualShadow" },
+			} },
+			{ VAN_SUBSURFACE, {
+				{ VansPass::GBUFFER, "Subsurface" },
+				{ VansPass::SHADOW, "Shadow" },
+				{ VansPass::PUNCTUAL_SHADOW, "PunctualShadow" },
+			} },
+			{ VAN_GRASS, {
+				{ VansPass::GBUFFER, "GrassGBuffer" },
+			} },
+			{ VAN_TRANSPARENT, {
+				{ VansPass::FORWARD_TRANSPARENT, "TransparentSimpleColor" },
+				{ VansPass::TRANSPARENCY_CAPTURE, "SimpleColorCapture" },
+			} },
+			{ VAN_PBR_TRANSMISSION, {
+				{ VansPass::FORWARD_TRANSPARENT, "TransmissionGlass" },
+				{ VansPass::TRANSPARENCY_CAPTURE, "TransmissionGlassCapture" },
+			} },
+			{ VAN_DEFERRED, {
+				{ VansPass::DEFERRED, "Deferred" },
+			} },
+			{ VAN_POST_PROCESS, {
+				{ VansPass::POST_PROCESS, "Postprocess" },
+			} },
+			{ VAN_EMISSIVE, {
+				{ VansPass::GBUFFER, "Emissive" },
+			} },
+			{ VAN_PBR_EMISSIVE, {
+				{ VansPass::GBUFFER, "PBREmissive" },
+				{ VansPass::SHADOW, "Shadow" },
+				{ VansPass::PUNCTUAL_SHADOW, "PunctualShadow" },
+			} },
+			{ VAN_DECAL, {
+				{ VansPass::DECAL_MODIFIER, "Decal" },
+				{ VansPass::SPLINE_DECAL_MODIFIER, "SplineDecal" },
+			} },
+		};
+		const auto found = routes.find(materialType);
+		return found != routes.end() ? found->second : noPasses;
+	}
+
 	void VansSceneMaterialBuilder::PopulateMaterialPassShaders(
-		VansScene& scene,
 		VansMaterial* material,
 		VansMaterialType materialType)
 	{
 		if (!material)
 			return;
 
-		auto& shaderManager = VansShaderManager::Get();
-		const auto& passMap = shaderManager.GetMaterialPassMap(materialType);
-		for (const auto& [passName, shaderName] : passMap)
+		const auto& programs = VansShaderManager::Get();
+		for (const auto& [passName, shaderName] : GetDefaultMaterialPasses(materialType))
 		{
-			VansGraphicsShader* passShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset(shaderName));
-			if (passShader)
-				material->m_PassShaders[passName] = passShader;
+			if (auto* shader = programs.FindGraphicsShader(shaderName))
+				material->SetPassShader(passName, shader);
 		}
 	}
 
-	void VansSceneMaterialBuilder::ApplyMaterialShaderOverrides(VansScene& scene, VansMaterial* material)
+	static void ApplyMaterialShaderOverrides(VansMaterial* material)
 	{
 		if (!material)
 			return;
-
+		const auto& programs = VansShaderManager::Get();
 		const auto bindAutomaticCustomPass = [&](const std::string& shaderName,
 			VansGraphicsShader* shader)
 		{
 			if (material->m_MaterialType != VansMaterialType::VAN_CUSTOM_SHADER || !shader)
 				return;
 
-			const VansShaderEntry* entry = VansShaderManager::Get().FindShaderEntry(shaderName);
+			const VansShaderEntry* entry = programs.FindShaderEntry(shaderName);
 			material->m_CustomShaderDepthWrite = entry == nullptr || entry->depthWrite == VK_TRUE;
 			const bool declaresGBuffer = entry &&
 				std::find(entry->materialPasses.begin(), entry->materialPasses.end(), VansPass::GBUFFER) !=
 				entry->materialPasses.end();
 			if (declaresGBuffer)
 			{
-				material->m_PassShaders[VansPass::GBUFFER] = shader;
+				material->SetPassShader(VansPass::GBUFFER, shader);
 				VANS_LOG("[LoadMaterials] Custom material '" << material->m_AssetName
 					<< "' routed to '" << VansPass::GBUFFER << "' from declared shader pass");
 				return;
@@ -221,7 +297,7 @@ namespace VansGraphics
 			const char* automaticPass = material->m_CustomShaderDepthWrite
 				? VansPass::FORWARD_OPAQUE_PRE_ATMOSPHERE
 				: VansPass::FORWARD_TRANSPARENT;
-			material->m_PassShaders[automaticPass] = shader;
+			material->SetPassShader(automaticPass, shader);
 
 			VANS_LOG("[LoadMaterials] Custom material '" << material->m_AssetName
 				<< "' automatically routed to '" << automaticPass
@@ -242,16 +318,15 @@ namespace VansGraphics
 					continue;
 				}
 
-				const VansShaderEntry* entry = VansShaderManager::Get().FindShaderEntry(shaderName);
-				VansGraphicsShader* declaredPassShader =
-					static_cast<VansGraphicsShader*>(scene.FindShaderAsset(shaderName));
+				const VansShaderEntry* entry = programs.FindShaderEntry(shaderName);
+				auto* declaredPassShader = programs.FindGraphicsShader(shaderName);
 				const std::vector<std::string> passes = entry && !entry->materialPasses.empty()
 					? entry->materialPasses
 					: std::vector<std::string>{ VansPass::GBUFFER };
 				for (const std::string& declaredPass : passes)
 				{
 					if (declaredPassShader)
-						material->m_PassShaders[declaredPass] = declaredPassShader;
+						material->SetPassShader(declaredPass, declaredPassShader);
 					else
 					{
 						VANS_LOG_WARN("[LoadMaterials] Material '" << material->m_AssetName
@@ -263,7 +338,7 @@ namespace VansGraphics
 				continue;
 			}
 
-			VansGraphicsShader* passShader = static_cast<VansGraphicsShader*>(scene.FindShaderAsset(shaderName));
+			auto* passShader = programs.FindGraphicsShader(shaderName);
 			if (!passShader)
 			{
 				VANS_LOG_WARN("[LoadMaterials] Material '" << material->m_AssetName
@@ -271,7 +346,7 @@ namespace VansGraphics
 					<< "' not found: " << shaderName << ". Keeping default shader.");
 				continue;
 			}
-			material->m_PassShaders[passName] = passShader;
+			material->SetPassShader(passName, passShader);
 			// 辅助 pass 只绑定自己的出口，不能由 capture/shadow 覆盖主表面路由。
 			if (passName == VansPass::GBUFFER || passName == VansPass::FORWARD_OPAQUE_PRE_ATMOSPHERE ||
 				passName == VansPass::FORWARD_TRANSPARENT)
@@ -392,7 +467,7 @@ public:
             return false;
         // 普通 PBR 的节点描述符与材质无关，后续帧提取读取新的公共材质索引。
         for (const auto& [node, material] : changes)
-            node->m_Material = material;
+            node->SetMaterial(material);
         VANS_LOG("[MaterialLiveEdit] Committed bindless renderer materials entity=" << m_EntityGuid
             << " nodes=" << changes.size() << " default=" << m_After.material);
         return true;
@@ -686,7 +761,7 @@ bool VansSceneMaterialBuilder::ApplyShaderBindings(VansScene& scene, const std::
     VansMaterial candidate;
     candidate.SetName(guid);
     candidate.m_MaterialType = material->m_MaterialType;
-    PopulateMaterialPassShaders(scene, &candidate, candidate.m_MaterialType);
+    PopulateMaterialPassShaders(&candidate, candidate.m_MaterialType);
     ReadMaterialShaderOverrides(candidate, after);
     if (const auto* pbr = dynamic_cast<const VansPBRMaterial*>(material); pbr && pbr->m_AlphaTestEnabled)
         PopulatePbrAlphaShaderOverrides(candidate);
@@ -698,15 +773,16 @@ bool VansSceneMaterialBuilder::ApplyShaderBindings(VansScene& scene, const std::
             return false;
         }
     }
-    ApplyMaterialShaderOverrides(scene, &candidate);
-    if (candidate.m_PassShaders.size() != material->m_PassShaders.size() ||
+    ApplyMaterialShaderOverrides(&candidate);
+    if (candidate.PassShaderBindings().size() != material->PassShaderBindings().size() ||
         candidate.m_CustomShaderDepthWrite != material->m_CustomShaderDepthWrite)
     {
         error = "Shader change requires rebuilding material render routes: " + guid;
         return false;
     }
-    for (const auto& [pass, shader] : candidate.m_PassShaders)
+    for (const auto& [pass, binding] : candidate.PassShaderBindings())
     {
+        auto* shader=binding->shader;
         auto* current = material->GetPassShader(pass);
         if (!current || !shader)
         {
@@ -719,7 +795,7 @@ bool VansSceneMaterialBuilder::ApplyShaderBindings(VansScene& scene, const std::
             return false;
         }
     }
-    material->m_PassShaders.swap(candidate.m_PassShaders);
+    material->SwapPassShaders(candidate);
     material->m_PassShaderOverrides.swap(candidate.m_PassShaderOverrides);
     VANS_LOG("[MaterialLiveEdit] Committed material shader bindings material=" << guid);
     return true;
@@ -765,6 +841,12 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
         pbrColor = ReadMaterialVec3Field(sceneMaterial, "basecolor", pbrColor);
         pbrColor = ReadMaterialVec3Field(sceneMaterial, "baseColor", pbrColor);
         pbr->m_BasePBRParam.m_albedo = ReadMaterialVec3Field(sceneMaterial, "albedo", pbrColor);
+        const float specular = std::clamp(ReadMaterialFloatField(sceneMaterial, "specular", 0.5f), 0.0f, 1.0f);
+        pbr->m_BasePBRParam.m_specular = ReadMaterialBoolField(sceneMaterial, "metallicGreenIsSpecular", false)
+            ? -1.0f - specular : specular;
+        if (ReadMaterialBoolField(sceneMaterial, "subsurfaceTexture", false))
+            pbr->m_BasePBRParam.m_specular = ReadMaterialBoolField(sceneMaterial, "metallicGreenIsSpecular", false)
+                ? -6.0f - specular : -4.0f - specular;
         pbr->m_BasePBRParam.m_metallic = ReadMaterialFloatField(sceneMaterial, "metallic", 0.0f);
         pbr->m_BasePBRParam.m_roughness = ReadMaterialFloatField(sceneMaterial, "roughness", 0.5f);
         pbr->m_BasePBRParam.m_ao = ReadMaterialFloatField(sceneMaterial, "ao", 1.0f);
@@ -1076,17 +1158,33 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
         // Slot 4 is encoded into the first unused scalar so the shared custom-material
         // SSBO keeps its existing ABI while glass gains a reflection-mask texture.
         glass->m_CustomMaterialPayload.values[5].x = -1.0f;
+        const std::string specularMode = ReadMaterialStringField(sceneMaterial, "specularMode", "ior");
+        if (specularMode != "ior" && specularMode != "parameter")
+        { error = "Transmission specularMode must be ior or parameter"; return false; }
+        const float specular = std::clamp(ReadMaterialFloatField(sceneMaterial, "specular", 0.5f), 0.0f, 1.0f);
+        glass->m_CustomMaterialPayload.values[5].y = ReadMaterialBoolField(sceneMaterial, "reflectionGreenIsSpecular", false)
+            ? -1.0f - specular : specular;
+        glass->m_CustomMaterialPayload.values[5].z = specularMode == "parameter" ? 1.0f : 0.0f;
+        glass->m_CustomMaterialPayload.values[5].w = -1.0f;
+        glass->m_CustomMaterialPayload.values[7].x = ReadMaterialBoolField(sceneMaterial,"unlit",false) ? 1.0f : 0.0f;
+        glass->m_CustomMaterialPayload.values[6] = glm::vec4(
+            ReadMaterialVec3Field(sceneMaterial, "emissiveColor", glm::vec3(1.0f)),
+            std::max(ReadMaterialFloatField(sceneMaterial, "emissive_intensity", 0.0f), 0.0f));
 
         glass->m_CustomTextureSlots["baseColor"] = 0;
         glass->m_CustomTextureSlots["normal"] = 1;
         glass->m_CustomTextureSlots["roughness"] = 2;
         glass->m_CustomTextureSlots["thickness"] = 3;
         glass->m_CustomTextureSlots["reflection"] = 4;
+        glass->m_CustomTextureSlots["emissive"] = 7;
         glass->m_CustomTextures["baseColor"] = glass->m_BaseColorTexture;
         glass->m_CustomTextures["normal"] = glass->m_NormalTexture;
         glass->m_CustomTextures["roughness"] = glass->m_RoughnessTexture;
         glass->m_CustomTextures["thickness"] = glass->m_ThicknessTexture;
         glass->m_CustomTextures["reflection"] = glass->m_ReflectionTexture;
+        glass->m_CustomTextures["emissive"] = resolveTexture("emissive_texture");
+        glass->m_CustomTextureSlots["emissive"] = 7;
+        glass->m_CustomTextures["emissive"] = resolveTexture("emissive_texture");
         break;
     }
     case VansMaterialType::VAN_GRASS:
@@ -1154,6 +1252,9 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
         pbrColor = ReadMaterialVec3Field(sceneMaterial, "basecolor", pbrColor);
         pbrColor = ReadMaterialVec3Field(sceneMaterial, "baseColor", pbrColor);
         emissive->m_BasePBRParam.m_albedo = ReadMaterialVec3Field(sceneMaterial, "albedo", pbrColor);
+        const float specular = std::clamp(ReadMaterialFloatField(sceneMaterial, "specular", 0.5f), 0.0f, 1.0f);
+        emissive->m_BasePBRParam.m_specular = ReadMaterialBoolField(sceneMaterial, "metallicGreenIsSpecular", false)
+            ? -1.0f - specular : specular;
         emissive->m_BasePBRParam.m_metallic = ReadMaterialFloatField(sceneMaterial, "metallic", 1.0f);
         emissive->m_BasePBRParam.m_roughness = ReadMaterialFloatField(sceneMaterial, "roughness", 1.0f);
         emissive->m_BasePBRParam.m_ao = ReadMaterialFloatField(sceneMaterial, "ao", 1.0f);
@@ -1218,7 +1319,7 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
 				materialName);
 			VansMaterial* material = CreateMaterialForType(materialType);
 			material->m_MaterialType = materialType;
-			PopulateMaterialPassShaders(scene, material, materialType);
+			PopulateMaterialPassShaders(material, materialType);
 			if (!PopulateMaterial(scene, material, materialType, sceneMaterial, project, error))
             {
                 delete material;
@@ -1226,7 +1327,7 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
                 return false;
             }
 			material->SetName(materialName);
-			ApplyMaterialShaderOverrides(scene, material);
+			ApplyMaterialShaderOverrides(material);
 			scene.AddMaterialAsset(material);
 		}
         return true;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <string>
 
 namespace Vans
@@ -31,6 +32,9 @@ public:
 	static bool Validate(const VansTerrainAsset& terrain, std::string& error);
 	static bool Sample(const VansTerrainAsset& terrain, float worldX, float worldZ,
 		VansTerrainSurfaceSample& sample);
+	// 物理端点网格从同一像素中心表面取样；离线导航和原生高度场共用。
+	static bool SamplePhysicsGrid(const VansTerrainAsset& terrain,
+		std::uint32_t x, std::uint32_t y, std::int16_t& sample);
 	static bool Raycast(const VansTerrainAsset& terrain,
 		const std::array<float, 3>& origin,
 		const std::array<float, 3>& direction,

@@ -6,6 +6,14 @@
 
 namespace Vans
 {
+struct VansTextureMipReadSlice
+{
+    std::uint32_t mip;
+    std::uint64_t mipOffset;
+    std::size_t bufferOffset;
+    VansTextureMipSlice slice;
+};
+
 // 一个异步纹理读取事务。调用者拥有共享 service、channel 和完成轮询。
 class VansTextureMipSource
 {
@@ -36,8 +44,9 @@ public:
     // 饱和时留在原阶段，等下一次调用。一个事务最多占用一个在途请求。
     void Advance(VansIOPriority priority);
     bool Accept(VansIOCompletion& completion);
-    bool RequestMipSlice(std::size_t mip, std::uint64_t mipOffset, std::size_t budget,
-        VansTextureMipSlice& slice);
+    // 同一文件范围内合并连续小 mip；含文件对齐空隙的总读取量仍受 budget 约束。
+    bool RequestMipSlices(std::size_t mip, std::uint64_t mipOffset, std::size_t budget,
+        std::vector<VansTextureMipReadSlice>& slices);
     VansReadBufferLease TakePayload();
 
 private:

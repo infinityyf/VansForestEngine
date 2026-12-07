@@ -16,6 +16,7 @@ struct VansGIReceiverVisibility
         glm::vec4 anchor;
     };
     static_assert(sizeof(Record) == 112);
+    static constexpr uint32_t ScreenTileSize = 4u;
     static constexpr uint32_t RayBudget = 131072;
     static constexpr uint32_t FairRays = 1024 * 16;
     static constexpr uint32_t UrgentRays = RayBudget - FairRays;

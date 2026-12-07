@@ -17,10 +17,10 @@ shared uint exhaustedByLeaf[32];
 
 void main()
 {
-    uint directory=giLayout.words[4].x,frame=queueInput.value.frame.x;
-    uvec4 pool=giLayout.words[directory+1u];
+    uint directory=giLayout[GI_PROBE_LAYOUT_STATE].words[4].x,frame=queueInput.value.frame.x;
+    uvec4 pool=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+1u];
     uint requestHeader=directory+pool.z;
-    if(min(giLayout.words[requestHeader].x,pool.w)==0u)return;
+    if(min(giLayout[GI_PROBE_LAYOUT_STATE].words[requestHeader].x,pool.w)==0u)return;
 
     uint lane=gl_LocalInvocationIndex,branch=gl_WorkGroupID.x;
     uint leafWords=(pool.y+31u)/32u;
@@ -29,7 +29,7 @@ void main()
     {
         uint slot=branch*1024u+round*128u+lane;
         if(slot>=pool.y)break;
-        uvec4 old=giLayout.words[directory+pool.x+slot];
+        uvec4 old=giLayout[GI_PROBE_LAYOUT_STATE].words[directory+pool.x+slot];
         bool exhausted=old.y==0xffffffffu;
         bool available=!exhausted && (old.x==GI_INVALID_ADDRESS || (old.z!=frame && old.w!=frame));
         if(available)flags|=1u<<round;

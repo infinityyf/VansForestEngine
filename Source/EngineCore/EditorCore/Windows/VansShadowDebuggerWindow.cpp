@@ -195,7 +195,7 @@ void VansGraphics::VansShadowDebuggerWindow::ShowWindow(Vans::EditorAPI::IEngine
 	if (!snapshot.available)
 	{
 		m_DraftInitialized = false;
-		ImGui::TextDisabled("Load a scene to inspect punctual shadows.");
+		ImGui::TextDisabled("Shadow data is not available yet.");
 		ImGui::End();
 		return;
 	}

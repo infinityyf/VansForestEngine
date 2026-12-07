@@ -3,6 +3,7 @@
 #include "../../AssetCore/Serialization/VansSerializedValue.h"
 #include "../../PhysicsCore/Cloth/VansClothSettings.h"
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,9 @@ struct ClothEditorStatus
     std::uint32_t steps = 0, substeps = 0, contacts = 0, presentationCorrections = 0;
     std::uint32_t nativeIterations = 0;
     double droppedSeconds = 0;
-    float maximumStretchRatio = 1, maximumPresentationCorrection = 0;
+    float maximumPresentationCorrection = 0;
+    // 最近完成固定 tick 的最大边长比；未就绪时没有样本，不以默认值伪装测量。
+    std::optional<float> maximumStretchRatio;
     std::string diagnostic;
 };
 class IClothEditorAPI

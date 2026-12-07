@@ -12,6 +12,7 @@
 #include "../VulkanCore/VansVKDevice.h"
 #include "../../ScriptCore/VansScriptContext.h"
 #include "../../Util/VansLog.h"
+#include "../../Util/VansProfiler.h"
 
 #include <algorithm>
 #include <array>
@@ -598,6 +599,8 @@ bool VansAtmosphereSystem::RecordStaticLutUpdates(
 
 	if (m_StaticLutsDirty)
 	{
+		VANS_GPU_SCOPE_LANE(commandBuffer.GetVKCommandBuffer(), "Atmosphere.StaticLuts",
+			m_Device->IsAsyncComputeEnabled() ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics);
 		TransitionForWrite(commandBuffer, m_TransmittanceLut, m_TransmittanceReady);
 		commandBuffer.EnsureComputeShader(*m_TransmittanceShader, layouts);
 		commandBuffer.DispatchCompute(
@@ -643,27 +646,35 @@ void VansAtmosphereSystem::RecordViewLutUpdates(
 	};
 	const std::vector<VkDescriptorSet> sets = { m_GlobalSet, m_PassSets.at(m_FrameResourceSlot) };
 
-	TransitionForWrite(commandBuffer, m_SkyViewLut, m_SkyViewReady);
-	commandBuffer.EnsureComputeShader(*m_SkyViewShader, layouts);
-	commandBuffer.DispatchCompute(
-		*m_SkyViewShader,
-		DivideRoundUp(m_Quality.skyViewWidth, 8u),
-		DivideRoundUp(m_Quality.skyViewHeight, 8u), 1u, sets);
-	BarrierForSampling(commandBuffer, m_SkyViewLut);
+	{
+		VANS_GPU_SCOPE_LANE(commandBuffer.GetVKCommandBuffer(), "Atmosphere.SkyView",
+			m_Device->IsAsyncComputeEnabled() ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics);
+		TransitionForWrite(commandBuffer, m_SkyViewLut, m_SkyViewReady);
+		commandBuffer.EnsureComputeShader(*m_SkyViewShader, layouts);
+		commandBuffer.DispatchCompute(
+			*m_SkyViewShader,
+			DivideRoundUp(m_Quality.skyViewWidth, 8u),
+			DivideRoundUp(m_Quality.skyViewHeight, 8u), 1u, sets);
+		BarrierForSampling(commandBuffer, m_SkyViewLut);
+	}
 	m_SkyViewReady = true;
 
-	TransitionForWrite(commandBuffer, m_AerialScattering, m_AerialReady);
-	TransitionForWrite(commandBuffer, m_AerialClearScattering, m_AerialReady);
-	TransitionForWrite(commandBuffer, m_AerialOpticalDepth, m_AerialReady);
-	commandBuffer.EnsureComputeShader(*m_AerialPerspectiveShader, layouts);
-	commandBuffer.DispatchCompute(
-		*m_AerialPerspectiveShader,
-		DivideRoundUp(m_AerialWidth, 8u),
-		DivideRoundUp(m_AerialHeight, 8u),
-		1u, sets);
-	BarrierForSampling(commandBuffer, m_AerialScattering);
-	BarrierForSampling(commandBuffer, m_AerialClearScattering);
-	BarrierForSampling(commandBuffer, m_AerialOpticalDepth);
+	{
+		VANS_GPU_SCOPE_LANE(commandBuffer.GetVKCommandBuffer(), "Atmosphere.AerialView",
+			m_Device->IsAsyncComputeEnabled() ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics);
+		TransitionForWrite(commandBuffer, m_AerialScattering, m_AerialReady);
+		TransitionForWrite(commandBuffer, m_AerialClearScattering, m_AerialReady);
+		TransitionForWrite(commandBuffer, m_AerialOpticalDepth, m_AerialReady);
+		commandBuffer.EnsureComputeShader(*m_AerialPerspectiveShader, layouts);
+		commandBuffer.DispatchCompute(
+			*m_AerialPerspectiveShader,
+			DivideRoundUp(m_AerialWidth, 8u),
+			DivideRoundUp(m_AerialHeight, 8u),
+			1u, sets);
+		BarrierForSampling(commandBuffer, m_AerialScattering);
+		BarrierForSampling(commandBuffer, m_AerialClearScattering);
+		BarrierForSampling(commandBuffer, m_AerialOpticalDepth);
+	}
 	m_AerialReady = true;
 }
 

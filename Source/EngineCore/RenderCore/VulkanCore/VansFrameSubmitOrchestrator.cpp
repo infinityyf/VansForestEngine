@@ -13,15 +13,6 @@
 
 namespace
 {
-	struct EnumHash
-	{
-		template <typename T>
-		size_t operator()(T value) const
-		{
-			return static_cast<size_t>(value);
-		}
-	};
-
 	struct WaitEdge
 	{
 		size_t producerNode = 0;
@@ -163,6 +154,8 @@ void VansGraphics::VansFrameSubmitOrchestrator::Bind(
 	VkQueue graphicsQueue,
 	VkQueue computeQueue)
 {
+	if (m_Device != device || m_GraphicsQueue != graphicsQueue || m_ComputeQueue != computeQueue)
+		ResetValidation();
 	m_Device = device;
 	m_GraphicsQueue = graphicsQueue;
 	m_ComputeQueue = computeQueue;
@@ -174,6 +167,7 @@ void VansGraphics::VansFrameSubmitOrchestrator::Shutdown()
 		VansGraphics::vkDeviceWaitIdle(m_Device);
 	DestroySemaphorePool();
 	m_PendingFences.clear();
+	ResetValidation();
 	m_Nodes.clear();
 	m_SubmittedNodeCount = 0;
     m_OutcomeSubmittedNodeCount = 0;
@@ -192,6 +186,7 @@ void VansGraphics::VansFrameSubmitOrchestrator::Shutdown()
 void VansGraphics::VansFrameSubmitOrchestrator::Reset()
 {
 	// Reset 只开始构建下一张图，不得回收尚由 GPU 使用的同步资源。
+	ResetValidation();
 	m_Nodes.clear();
 	m_SubmittedNodeCount = 0;
     m_OutcomeSubmittedNodeCount = 0;
@@ -209,6 +204,7 @@ void VansGraphics::VansFrameSubmitOrchestrator::AddNode(VansFrameSubmitNode node
 void VansGraphics::VansFrameSubmitOrchestrator::AddExternalPrerequisite(VansQueueTimelinePoint completion)
 {
 	if (!completion) return;
+	if (m_ValidatedNodeCount > m_SubmittedNodeCount) ResetValidation();
 	for (std::size_t index = m_SubmittedNodeCount; index < m_Nodes.size(); ++index)
 	{
 		auto& node = m_Nodes[index];
@@ -221,6 +217,8 @@ void VansGraphics::VansFrameSubmitOrchestrator::AddExternalPrerequisite(VansQueu
 }
 void VansGraphics::VansFrameSubmitOrchestrator::AddQueueReadResources(VansQueueRole queue, const std::vector<VansSubmitResourceAccess>& resources)
 {
+    if (resources.empty()) return;
+    if (m_ValidatedNodeCount > m_SubmittedNodeCount) ResetValidation();
     for (std::size_t index = m_SubmittedNodeCount; index < m_Nodes.size(); ++index)
         if (m_Nodes[index].queue == queue)
             m_Nodes[index].resources.insert(m_Nodes[index].resources.end(), resources.begin(), resources.end());
@@ -231,11 +229,24 @@ bool VansGraphics::VansFrameSubmitOrchestrator::Validate(std::string* error) con
 	return ValidateRecordedNodes(true, error);
 }
 
+void VansGraphics::VansFrameSubmitOrchestrator::ResetValidation() const
+{
+	VANS_PROFILE_SCOPE("SubmitGraph::ResetValidation", Vans::ProfileCategory::VulkanSubmit);
+	m_ValidatedNodeCount = 0;
+	m_ValidatedNodeNames.clear();
+	m_ValidatedProducers.clear();
+	m_ValidationQueueTail.clear();
+	for (auto& edges : m_ValidationDependencyEdges) edges.clear();
+	m_ResourceStateTracker.ResetValidation();
+}
+
 bool VansGraphics::VansFrameSubmitOrchestrator::ValidateRecordedNodes(bool final, std::string* error) const
 {
     VANS_PROFILE_SCOPE("SubmitGraph::Validate", Vans::ProfileCategory::VulkanSubmit);
 	auto setError = [&](const std::string& message)
 	{
+		// 失败后保留实际提交事实，但不能复用任何部分成功的验证状态。
+		ResetValidation();
 		if (error != nullptr)
 			*error = message;
 		return false;
@@ -251,14 +262,13 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ValidateRecordedNodes(bool final
 	if ((HasPendingWork() && m_SubmittedNodeCount == 0) || !m_ActiveEdgeSemaphores.empty() || m_FrameFinalized)
 		return setError("previous frame still owns active sync semaphores");
 
-	std::unordered_map<VansSyncPoint, size_t, EnumHash> producers;
-	std::unordered_set<std::string> names;
-	for (size_t nodeIndex = 0; nodeIndex < m_Nodes.size(); ++nodeIndex)
+	// m_Nodes 独占输入；前缀只能追加，修改尚未提交的已验证节点会先失效缓存。
+	for (size_t nodeIndex = m_ValidatedNodeCount; nodeIndex < m_Nodes.size(); ++nodeIndex)
 	{
 		const VansFrameSubmitNode& node = m_Nodes[nodeIndex];
 		if (node.name.empty())
 			return setError("frame submit node has an empty name");
-		if (!names.emplace(node.name).second)
+		if (!m_ValidatedNodeNames.emplace(node.name).second)
 			return setError("duplicate frame submit node name: " + node.name);
 		if (ResolveQueue(node.queue) == VK_NULL_HANDLE)
 			return setError("frame submit node has no bound queue: " + node.name);
@@ -288,19 +298,19 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ValidateRecordedNodes(bool final
 		}
 		for (VansSyncPoint point : node.signals)
 		{
-			if (!producers.emplace(point, nodeIndex).second)
+			if (!m_ValidatedProducers.emplace(point, nodeIndex).second)
 				return setError(std::string("sync point has multiple producers: ") + ToString(point));
 		}
 	}
 
-	for (size_t nodeIndex = 0; nodeIndex < m_Nodes.size(); ++nodeIndex)
+	for (size_t nodeIndex = m_ValidatedNodeCount; nodeIndex < m_Nodes.size(); ++nodeIndex)
 	{
 		for (const VansSubmitSyncWait& wait : m_Nodes[nodeIndex].waits)
 		{
 			if (wait.stages == 0)
 				return setError("sync wait has an empty stage mask: " + m_Nodes[nodeIndex].name);
-			const auto producer = producers.find(wait.point);
-			if (producer == producers.end())
+			const auto producer = m_ValidatedProducers.find(wait.point);
+			if (producer == m_ValidatedProducers.end())
 				return setError(std::string("sync point has no producer: ") + ToString(wait.point));
 			if (producer->second >= nodeIndex)
 				return setError(std::string("sync dependency is not topologically ordered: ") + ToString(wait.point));
@@ -318,32 +328,33 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ValidateRecordedNodes(bool final
 	std::string resourceError;
 	{
 		VANS_PROFILE_SCOPE("SubmitGraph::ResourceValidation", Vans::ProfileCategory::VulkanSubmit);
-		if (!m_ResourceStateTracker.ValidateAndBuild(m_Nodes, &resourceError))
+		if (!m_ResourceStateTracker.ValidateAndAppend(m_Nodes, &resourceError))
 			return setError(resourceError);
 	}
 
 	// 保留图末对所有命令/边的覆盖检查；跨队列 Fence signal 的完成
 	// 另由实际提交的 Fence 全集证明，不能从图末 Fence 推断。
 	const size_t finalNodeIndex = m_Nodes.size() - 1u;
-	std::vector<std::vector<size_t>> dependencyEdges(m_Nodes.size());
-	std::unordered_map<VkQueue, size_t> previousQueueNode;
-	for (size_t nodeIndex = 0; nodeIndex < m_Nodes.size(); ++nodeIndex)
+	m_ValidationDependencyEdges.resize(m_Nodes.size());
+	for (size_t nodeIndex = m_ValidatedNodeCount; nodeIndex < m_Nodes.size(); ++nodeIndex)
 	{
+		m_ValidationDependencyEdges[nodeIndex].clear();
 		const VkQueue queue = ResolveQueue(m_Nodes[nodeIndex].queue);
-		const auto previous = previousQueueNode.find(queue);
-		if (previous != previousQueueNode.end())
-			dependencyEdges[previous->second].push_back(nodeIndex);
-		previousQueueNode[queue] = nodeIndex;
+		const auto previous = m_ValidationQueueTail.find(queue);
+		if (previous != m_ValidationQueueTail.end())
+			m_ValidationDependencyEdges[previous->second].push_back(nodeIndex);
+		m_ValidationQueueTail[queue] = nodeIndex;
 		for (const VansSubmitSyncWait& wait : m_Nodes[nodeIndex].waits)
-			dependencyEdges[producers.at(wait.point)].push_back(nodeIndex);
+			m_ValidationDependencyEdges[m_ValidatedProducers.at(wait.point)].push_back(nodeIndex);
 	}
 	for (size_t nodeIndex = 0; final && nodeIndex < finalNodeIndex; ++nodeIndex)
 	{
-		if (!HasSubmitDependencyPath(nodeIndex, finalNodeIndex, dependencyEdges))
+		if (!HasSubmitDependencyPath(nodeIndex, finalNodeIndex, m_ValidationDependencyEdges))
 			return setError("frame submit node is not covered by the final completion fence: "
 				+ m_Nodes[nodeIndex].name);
 	}
 
+	m_ValidatedNodeCount = m_Nodes.size();
 	return true;
 }
 
@@ -463,7 +474,11 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ContainsNode(const char* name) c
 
 bool VansGraphics::VansFrameSubmitOrchestrator::Execute()
 {
-    return ExecuteRecordedNodes(true);
+	const bool submitted = ExecuteRecordedNodes(true);
+	// 最终提交入队后不再验证本图。只退休 CPU 验证缓存，不触碰图节点、
+	// timeline、资源账本或待完成 fence，避免把清理推到下一帧首批提交之前。
+	if (submitted) ResetValidation();
+	return submitted;
 }
 
 bool VansGraphics::VansFrameSubmitOrchestrator::ExecuteRecordedPrefix()
@@ -482,16 +497,13 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ExecuteRecordedNodes(bool final)
     const bool timelines = m_QueueTimelines != nullptr;
     m_PendingFences.reserve(m_Nodes.size());
     m_SubmittedTimelinePoints.reserve(m_Nodes.size());
-    std::unordered_map<VansSyncPoint, size_t, EnumHash> producers;
-    for (size_t index = 0; index < m_Nodes.size(); ++index)
-        for (const auto point : m_Nodes[index].signals) producers.emplace(point, index);
     std::vector<WaitEdge> edges;
     if (!timelines)
     {
         for (size_t consumer = 0; consumer < m_Nodes.size(); ++consumer)
             for (const auto& wait : m_Nodes[consumer].waits)
             {
-                WaitEdge edge{producers.at(wait.point), consumer, wait.point, wait.stages};
+                WaitEdge edge{m_ValidatedProducers.at(wait.point), consumer, wait.point, wait.stages};
                 if (!CreateEdgeSemaphore(edge.semaphore))
                 {
                     RecycleEdgeSemaphores();
@@ -546,7 +558,7 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ExecuteRecordedNodes(bool final)
         {
             for (const auto& wait : node.waits)
             {
-                const auto completion = GetSubmittedTimelinePoint(m_Nodes[producers.at(wait.point)].name);
+                const auto completion = GetSubmittedTimelinePoint(m_Nodes[m_ValidatedProducers.at(wait.point)].name);
                 if (!completion) return abort("sync producer was not submitted: " + node.name);
                 appendWait(completion->semaphore, wait.stages, completion->value, true);
             }

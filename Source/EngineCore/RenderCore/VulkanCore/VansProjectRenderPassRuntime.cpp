@@ -82,7 +82,8 @@ VansRenderNode* SceneNodeFor(VansScene& scene, const VansProjectSceneDrawCandida
 }
 bool ValidateGeometry(VansMesh& mesh, const VansProjectPassShaderSignature& signature)
 {
-    if (!mesh.GetVertexBufferParameter().Buffer || !mesh.GetIndexBufferParameter().Buffer || !mesh.GetIndexCount()) return false;
+    const auto geometry = mesh.GetDrawGeometry();
+    if (!geometry.vertexBuffer || !geometry.indexBuffer || !geometry.indexCount) return false;
     for (const auto& input : signature.vertexInputs)
     {
         const auto found = std::find_if(mesh.m_VertexInputAttributeDescriptions.begin(),mesh.m_VertexInputAttributeDescriptions.end(),

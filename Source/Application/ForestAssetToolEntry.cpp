@@ -62,6 +62,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "ForestPcgTerrainAdaptation.h"
 
 namespace fs = std::filesystem;
 
@@ -97,6 +98,7 @@ namespace
 		ValidateLuaScript,
 		BakeNavigation,
 		BuildPcgLods,
+		AdaptFixedVegetation,
 		BuildModelLods
 	};
 
@@ -128,6 +130,7 @@ namespace
 			<< "ForestAssetTool\n"
 			<< "Usage:\n"
             << "  ForestAssetTool build-pcg-lods --project <path> --source <asset-relative-vplant> (--dry-run|--write)\n"
+            << "  ForestAssetTool adapt-fixed-vegetation --project <path> --source <asset-relative-recipe> --settings <project-relative-plan> (--dry-run|--write)\n"
 			<< "  ForestAssetTool build-model-lods --project <path> --source <asset-relative-model> --material <guid>"
 				" [--ratio <number>]... [--max-error <number>] (--dry-run|--write)\n"
 			<< "  ForestAssetTool rewrite-animation-assets --project <path> --dry-run\n"
@@ -169,6 +172,7 @@ namespace
 		else if (command == "inspect-skeleton") options.command = Command::InspectSkeleton;
 		else if (command == "validate-lua-script") options.command = Command::ValidateLuaScript;
 		else if (command == "build-pcg-lods") options.command = Command::BuildPcgLods;
+		else if (command == "adapt-fixed-vegetation") options.command = Command::AdaptFixedVegetation;
 		else if (command == "build-model-lods") options.command = Command::BuildModelLods;
 		else if (command == "bake-navigation") options.command = Command::BakeNavigation;
 		else if (command == "--help" || command == "-h") options.showHelp = true;
@@ -385,6 +389,8 @@ namespace
 		}
         if (options.command == Command::BuildPcgLods && (modeCount != 1 || options.sourcePath.empty()))
         { error = "LOD build requires --source and exactly one of --dry-run or --write."; return false; }
+        if(options.command==Command::AdaptFixedVegetation && (modeCount!=1 || options.sourcePath.empty() || options.navigationSettingsPath.empty()))
+        {error="Fixed vegetation adaptation requires --source, --settings and one write mode.";return false;}
 		if (options.command == Command::BuildModelLods && (modeCount!=1 || options.sourcePath.empty() || !options.modelLodMaterial.IsValid()))
 		{ error = "Model LOD build requires --source, --material and exactly one of --dry-run or --write."; return false; }
 		if (options.command == Command::BakeNavigation
@@ -394,10 +400,10 @@ namespace
 			error = "Navigation bake requires --source, --map, --output, and --write.";
 			return false;
 		}
-		if (options.command != Command::BakeNavigation &&
+		if (options.command != Command::BakeNavigation && options.command != Command::AdaptFixedVegetation &&
 			(!options.navigationSettingsPath.empty() || !options.navigationMapId.empty()))
 		{
-			error = "--settings is only valid for bake-navigation.";
+			error = "--settings is only valid for bake-navigation or adapt-fixed-vegetation.";
 			return false;
 		}
 		if (options.command != Command::BakeNavigation && !options.engineRoot.empty())
@@ -1723,6 +1729,8 @@ namespace
 		}
 
 		std::vector<fs::path> assets;
+        if(options.command==Command::AdaptFixedVegetation)
+            return AdaptFixedVegetation(projectRoot,options.sourcePath,options.navigationSettingsPath,database,options.write);
 		const fs::path selectedRoot = options.sourcePath.empty() ? fs::weakly_canonical(assetsRoot)
 			: fs::weakly_canonical(projectRoot / options.sourcePath);
 		if (!IsWithin(selectedRoot, fs::weakly_canonical(assetsRoot)) || !fs::exists(selectedRoot))

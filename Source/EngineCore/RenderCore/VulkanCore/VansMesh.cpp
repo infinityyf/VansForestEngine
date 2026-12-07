@@ -225,32 +225,9 @@ namespace
 	}
 }
 
-VansGraphics::VertexBufferParameters VansGraphics::VansMesh::GetVertexBufferParameter()
-{
-	VertexBufferParameters p = 
-	{ 
-		m_VertexBuffer.m_VansVKBuffer, 
-		0
-	};
-	return p;
-}
-
-
-VansGraphics::IndexBufferParameters VansGraphics::VansMesh::GetIndexBufferParameter()
-{
-	IndexBufferParameters p =
-	{
-		m_IndexBuffer.m_VansVKBuffer,
-		0,
-		m_IndexType,
-	};
-	return p;
-}
-
 void VansGraphics::VansMesh::ResetLocalBounds()
 {
 	m_HasLocalBounds = false;
-	m_PrimaryUvSpan = 1.0f;
 	m_LocalBoundsMin = glm::vec3(0.0f);
 	m_LocalBoundsMax = glm::vec3(0.0f);
 	PublishLocalOBB({});
@@ -270,6 +247,7 @@ void VansGraphics::VansMesh::PublishLocalOBB(VansMeshLocalOBB bounds)
 	// 即使 mesh 内存地址复用，已发布的有效 OBB 仍具有独立身份。
 	static std::atomic<std::uint64_t> next{1};
 	m_LocalOBBRevision = next.fetch_add(1, std::memory_order_relaxed);
+    NotifySourceChanged(SourceChange::Bounds);
 }
 
 void VansGraphics::VansMesh::ExpandLocalBounds(const glm::vec3& point)
@@ -307,9 +285,6 @@ void VansGraphics::VansMesh::RebuildLocalBoundsFromRawPositions()
 
 	std::vector<glm::vec3> positions;
 	positions.reserve(vertexCount);
-	const bool hasUv = m_MeshRawTexCoordData.size() == vertexCount * 2;
-	glm::vec2 uvMin((std::numeric_limits<float>::max)());
-	glm::vec2 uvMax(-(std::numeric_limits<float>::max)());
 	for (size_t i = 0; i < vertexCount; ++i)
 	{
 		const size_t offset = i * stride;
@@ -319,19 +294,6 @@ void VansGraphics::VansMesh::RebuildLocalBoundsFromRawPositions()
 			m_MeshRawPositionData[offset + 2]);
 		ExpandLocalBounds(position);
 		positions.push_back(position);
-		if (hasUv)
-		{
-			const glm::vec2 uv(m_MeshRawTexCoordData[i * 2], m_MeshRawTexCoordData[i * 2 + 1]);
-			uvMin = glm::min(uvMin, uv);
-			uvMax = glm::max(uvMax, uv);
-		}
-	}
-	if (hasUv)
-	{
-		const auto span = uvMax - uvMin;
-		const auto extent = (std::max)(span.x, span.y);
-		if (std::isfinite(extent) && extent > 0.0f)
-			m_PrimaryUvSpan = extent;
 	}
 	RebuildLocalOBBFromPositions(positions);
 }
@@ -614,9 +576,12 @@ bool VansGraphics::VansMesh::UploadRawMeshToGpu(
 	stagingVertexBuffer.DestroyVulkanBuffer(logic_device);
 	stagingIndexBuffer.DestroyVulkanBuffer(logic_device);
 	m_IndexType = uploadIndexType;
+    m_VertexBuffer.SetAllocationDiagnosticName(("Mesh/Vertex/" + m_AssetName).c_str());
+    m_IndexBuffer.SetAllocationDiagnosticName(("Mesh/Index/" + m_AssetName).c_str());
 
 	if (!keepImportDataAfterUpload)
 		ReleaseCpuImportDataAfterUpload();
+    NotifySourceChanged(SourceChange::GpuGeometry);
 	return true;
 }
 
@@ -800,6 +765,24 @@ void VansGraphics::VansMesh::NotifyGeometryContentChanged()
     m_VegetationWindVertexBuffer.reset();
     static std::atomic<std::uint64_t> next{1};
     m_GeometryContentRevision=next.fetch_add(1,std::memory_order_relaxed);
+    NotifySourceChanged(SourceChange::Content);
+}
+
+std::uint64_t VansGraphics::VansMesh::AddSourceChangeObserver(SourceChangeObserver observer)
+{
+    const auto token=m_NextSourceChangeObserver++;
+    m_SourceChangeObservers.emplace(token,std::move(observer));return token;
+}
+
+void VansGraphics::VansMesh::RemoveSourceChangeObserver(std::uint64_t token)
+{ m_SourceChangeObservers.erase(token); }
+
+void VansGraphics::VansMesh::NotifySourceChanged(SourceChange change)
+{
+    // 资源写入边界允许依赖者更换其订阅；仅在真实变更时复制回调。
+    std::vector<SourceChangeObserver> observers;observers.reserve(m_SourceChangeObservers.size());
+    for(const auto& observer:m_SourceChangeObservers)observers.push_back(observer.second);
+    for(const auto& observer:observers)observer(change);
 }
 
 std::shared_ptr<const VansVKBuffer> VansGraphics::VansMesh::CaptureVegetationWindVertexBuffer(VkDevice device)
@@ -821,6 +804,7 @@ std::shared_ptr<const VansVKBuffer> VansGraphics::VansMesh::CaptureVegetationWin
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
         !buffer->SetBufferData(wind.Empty()?static_cast<const void*>(&empty):wind.vertices.data(),0,bytes))
         throw std::runtime_error("Vegetation wind vertex buffer upload failed");
+    buffer->SetAllocationDiagnosticName(("Vegetation/WindVertex/" + m_AssetName).c_str());
     m_VegetationWindVertexBuffer=std::move(buffer);
     return m_VegetationWindVertexBuffer;
 }
@@ -1020,6 +1004,8 @@ void VansGraphics::VansMesh::BuildBLAS(VansVKDevice& device, VansVKCommandBuffer
 
 	const VkDeviceSize scratchAlignment = device.GetAccelerationStructureScratchAlignment();
 	const VkDeviceAddress scratchBaseAddress = m_BLASScratchBuffer.GetDeviceAddress(logic_device);
+    m_BottomLevelASBuffer.SetAllocationDiagnosticName(("AS/BLAS/Storage/"+m_AssetName).c_str());
+    m_BLASScratchBuffer.SetAllocationDiagnosticName(("AS/BLAS/BuildScratch/"+m_AssetName).c_str());
 	buildGeometryInfo.scratchData.deviceAddress =
 		(scratchBaseAddress + scratchAlignment - 1) & ~(scratchAlignment - 1);
 
@@ -1090,4 +1076,7 @@ void VansGraphics::VansMesh::InitFromRawData(
 		VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 	m_IndexBuffer.SetBufferData(indexData, 0, ibSize);
+    m_VertexBuffer.SetAllocationDiagnosticName(("Mesh/Vertex/" + m_AssetName).c_str());
+    m_IndexBuffer.SetAllocationDiagnosticName(("Mesh/Index/" + m_AssetName).c_str());
+    NotifySourceChanged(SourceChange::GpuGeometry);
 }

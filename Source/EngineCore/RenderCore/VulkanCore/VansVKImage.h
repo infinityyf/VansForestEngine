@@ -54,7 +54,6 @@ namespace VansGraphics
 		// VMA-managed allocation backing the image (replaces raw VkDeviceMemory).
 		VmaAllocation m_VansVKImageAllocation = nullptr;
 		std::shared_ptr<VansVKResourceLifetime> m_ResourceLifetime;
-		VansVKResourceLifetime::Lease m_BorrowedImage;
 
 		//defines additional metadata used for accessing the image. Through it, we can
 		//specify the parts of an image that should be accessed by the commands
@@ -96,6 +95,7 @@ namespace VansGraphics
 		{ return VansVKResourceLifetime::Retain(m_ResourceLifetime); }
 		bool HasResources() const;
 		VkDeviceSize GetAllocationSize() const;
+        void SetAllocationDiagnosticName(const char* name,bool overwrite = true) const;
 
 		void SetRawImageData(VkDevice& logical_device, void* data, int size);
 		
@@ -137,7 +137,6 @@ namespace VansGraphics
 
 	private:
 		void AddTransitionImageAccess(ImageTransition& transition);
-		void BorrowSampledImage(VansVKImage& source, std::shared_ptr<const VkSampler> sampler);
 	};
 
 }

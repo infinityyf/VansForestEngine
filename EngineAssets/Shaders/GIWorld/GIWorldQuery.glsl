@@ -91,11 +91,24 @@ float GIWorldExit2D(vec3 o,vec3 d,vec2 lo,vec2 hi,float t,float limit)
         float exitT=((d[axis]>0?hi[a]:lo[a])-o[axis])/d[axis];if(exitT>t+1e-6)limit=min(limit,exitT);}
     return limit;
 }
+vec2 GIWorldHeightCellRange(int level,uvec2 cell)
+{
+    if(level>0)
+    {
+        uvec4 info=gwHeightLevels[level];
+        return gwRanges[info.x+cell.y*info.y+cell.x];
+    }
+    // 与 CPU 叶级相同的边界钳制及保守误差；无需再保存整张叶级范围表。
+    uvec2 low=min(max(cell,uvec2(1))-1u,gwHeight.xy-1u),high=min(cell,gwHeight.xy-1u);
+    float a=gwHeights[low.y*gwHeight.x+low.x],b=gwHeights[low.y*gwHeight.x+high.x];
+    float c=gwHeights[high.y*gwHeight.x+low.x],d=gwHeights[high.y*gwHeight.x+high.x];
+    return vec2(min(min(a,b),min(c,d))-1e-4,max(max(a,b),max(c,d))+1e-4);
+}
 GIWorldHit GIWorldTraceHeight(vec3 o,vec3 d,float minimum,float maximum)
 {
     GIWorldHit hit=GIWorldMiss(maximum);
     if(gwHeight.w==0u)return hit;
-    vec2 range=gwRanges[gwHeightLevels[gwHeight.z-1u].x];
+    vec2 range=GIWorldHeightCellRange(int(gwHeight.z)-1,uvec2(0));
     float t=minimum,end=maximum,halfSize=gwTerrain.x*0.5;
     if(!GIWorldSlab(o,d,vec3(-halfSize,range.x,-halfSize),vec3(halfSize,range.y,halfSize),t,end))return hit;
     hit.checkedDistance=t;
@@ -112,7 +125,7 @@ GIWorldHit GIWorldTraceHeight(vec3 o,vec3 d,float minimum,float maximum)
             vec2 lo=max((vec2(cell)*scale-0.5)/vec2(gwHeight.xy)-0.5,vec2(-0.5))*gwTerrain.x;
             vec2 hi=min((vec2(cell+1u)*scale-0.5)/vec2(gwHeight.xy)-0.5,vec2(0.5))*gwTerrain.x;
             float nextT=GIWorldExit2D(o,d,lo,hi,t,end);
-            vec2 y=o.y+d.y*vec2(t,nextT),bounds=gwRanges[info.x+cell.y*info.y+cell.x];
+            vec2 y=o.y+d.y*vec2(t,nextT),bounds=GIWorldHeightCellRange(level,cell);
             if(min(y.x,y.y)>bounds.y || max(y.x,y.y)<bounds.x)
             {hit.checkedDistance=nextT;t=GIWorldAdvance(nextT);advanced=true;break;}
             if(level==0)

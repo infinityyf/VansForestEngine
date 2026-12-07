@@ -102,9 +102,9 @@ bool VansImpactDecalSystem::SetReceiverGroup(const ReceiverGroup& group, uint32_
     {
         if (const auto* data = storage->Get(component)) for (auto* node : Nodes(*data))
         {
-            if (id == 0) { if (node) node->m_DecalReceiverId = 0; }
+            if (id == 0) { if (node) node->SetDecalReceiverId(0); }
             else if (m_World.IsComponentEffectivelyEnabled(component) && Supported(node))
-            { node->m_DecalReceiverId = id; any = true; }
+            { node->SetDecalReceiverId(id); any = true; }
         }
     }
     return any;
@@ -138,7 +138,7 @@ void VansImpactDecalSystem::Retire(Entry& entry)
         if (group.references && --group.references == 0) { SetReceiverGroup(group, 0); group.components.clear(); }
     }
     entry.receiver = 0;
-    entry.node->m_DecalReceiverId = 0;
+    entry.node->SetDecalReceiverId(0);
     entry.node->SetEnabled(false);
 }
 
@@ -262,8 +262,8 @@ bool VansImpactDecalSystem::Spawn(const std::string& source, const Vans::VansSur
     entry.localTangent = glm::inverse(glm::mat3(anchor))*tangent;
     entry.expires = m_Time + pool->config.lifetimeSeconds;
     entry.sequence = ++m_SpawnCount;
-    entry.node->m_DecalReceiverId = receiver;
-    entry.node->m_DecalMinimumNormalDot = pool->config.minimumNormalDot;
+    entry.node->SetDecalReceiverId(receiver);
+    entry.node->SetDecalMinimumNormalDot(pool->config.minimumNormalDot);
     if (!Refresh(entry, true)) { Retire(entry); return false; }
     entry.node->SetEnabled(true);
     return true;

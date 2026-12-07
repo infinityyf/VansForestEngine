@@ -1443,6 +1443,7 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device, Va
 			pcgAPI,
 			static_cast<Vans::EditorAPI::IRenderEditorAPI&>(editorAPI),
 			sceneInteractionAPI,
+            static_cast<Vans::EditorAPI::ISceneSettingsEditorAPI&>(editorAPI),
 			terrainAPI,
 			GetSceneDocument(),
 			GetSceneEditService(),
@@ -2055,6 +2056,21 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             const auto upscale=GetMutableEditorAPI().GetUpscalerSettings();
             const auto recording=GetMutableEditorAPI().GetCommandRecordingSettings();
             const auto giMemory=GetMutableEditorAPI().GetGIMemorySnapshot();
+            const auto memoryUsage=[](const VansGIMemoryUsage& usage) {
+                return nlohmann::json{{"bufferCapacityBytes",usage.bufferCapacityBytes},
+                    {"bufferAllocationBytes",usage.bufferAllocationBytes},
+                    {"imageAllocationBytes",usage.imageAllocationBytes},
+                    {"allocationBytes",usage.AllocationBytes()}};
+            };
+            nlohmann::json memoryRegions=nlohmann::json::array();
+            for(uint32_t index=0;index<giMemory.probes.regionCount;++index)
+            {
+                const auto& region=giMemory.probes.regions[index];
+                memoryRegions.push_back({{"stableId",region.stableId},{"physicalProbes",region.physicalProbes},
+                    {"storageDimensions",{region.storageDimensions.x,region.storageDimensions.y,region.storageDimensions.z}},
+                    {"raysPerProbe",region.raysPerProbe},{"rayCapacity",region.rayCapacity},
+                    {"storage",memoryUsage(region.storage)}});
+            }
             nlohmann::json gi{{"requestedMode",VansGIModeName(giSettings.mode)},
                 {"worldEnabled",giSettings.world.enabled},
                 {"screenProbeHardwareTraceDistance",giSettings.screenProbeHardwareTraceDistance},
@@ -2075,6 +2091,12 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
                     giWork.probes.supportViewGuard.z,giWork.probes.supportViewGuard.w}},
                 {"consumerAvailable",giWork.consumers.available},{"consumerRenderFrame",giWork.consumers.renderFrameNumber},
                 {"activeAllocationBytes",giMemory.ActiveAllocationBytes()},{"retiredAllocationBytes",giMemory.retiredAllocationBytes},
+                {"memory",{{"world",memoryUsage(giMemory.probes.world)},
+                    {"shared",memoryUsage(giMemory.probes.shared)},{"frameScratch",memoryUsage(giMemory.probes.frameScratch)},
+                    {"previews",memoryUsage(giMemory.probes.previews)},{"regions",std::move(memoryRegions)},
+                    {"receiver",memoryUsage(giMemory.receiver)},{"ssgi",memoryUsage(giMemory.ssgi)},
+                    {"ambientSky",memoryUsage(giMemory.ambientSky)},
+                    {"publishedRetainedPeakBytes",giMemory.publishedRetainedPeakBytes}}},
                 {"directions",giWork.consumers.ssgi.directionCount},{"screenRays",giWork.consumers.ssgi.tracedRays},
                 {"irradianceFallbackPixels",giWork.consumers.ssgi.irradianceFallbackPixels},
                 {"splitReconstruction",giWork.consumers.ssgi.splitReconstruction},

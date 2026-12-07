@@ -24,7 +24,7 @@ namespace VansGraphics
 	using VansGroundQueryProfileResolver = std::function<bool(
 		const std::string& profile, std::uint32_t& collisionMask, std::string& error)>;
 
-	enum class VansProceduralDebugKind { Goal, Aim, Grounding, LimbIK, ChainIK, PoseCheckpoint, RotationDistribution, BoneTransform };
+	enum class VansProceduralDebugKind { Goal, Aim, Grounding, LimbIK, ChainIK, PoseCheckpoint, RotationDistribution, SplineIK, BoneTransform };
 
 	struct VansProceduralDebugRecord
 	{

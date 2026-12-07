@@ -29,7 +29,8 @@ float ComputeCoC(float linearDepth)
         (focusDistanceMm - objectDistanceMm) /
         (objectDistanceMm * focusDenominatorMm));
     float viewportHeight = uDOF.invRenderHeight > 0.0 ? 1.0 / uDOF.invRenderHeight : 0.0;
-    float cocPixels = cocMm / max(uDOF.sensorHeightMm, 1.0) * viewportHeight;
+    // 薄透镜公式得到弥散圆直径，采样偏移使用半径。
+    float cocPixels = 0.5 * cocMm / max(uDOF.sensorHeightMm, 1.0) * viewportHeight;
     return clamp(cocPixels, 0.0, uDOF.maxCoC);
 }
 

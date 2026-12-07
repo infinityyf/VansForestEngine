@@ -13,8 +13,6 @@ using SourceState = Vans::VansTextureMipSource::State;
 namespace
 {
 constexpr double ReductionHoldSeconds = 0.75;
-constexpr double IdleRetentionSeconds = 8.0;
-constexpr double TailPressureWindowSeconds = 2.0;
 
 enum class QueuedPriority { Deferred, Background, VisibleUpgrade, VisibleMiss, Reclaim, Preparation };
 
@@ -26,7 +24,8 @@ struct VansTextureStreaming::Transaction
     std::unique_ptr<Vans::VansTextureMipSource> read;
     std::unique_ptr<VansTextureStreamImage> image;
     Vans::VansReadBufferLease payload;
-    Vans::VansTextureMipSlice slice;
+    std::vector<Vans::VansTextureMipReadSlice> slices;
+    std::size_t nextSlice = 0, recordedSlices = 0;
     std::uint32_t top = 0, mip = 0, slot = 0;
     std::uint64_t offset = 0;
     State state = State::Reading;
@@ -63,7 +62,10 @@ VansTextureStreamHandle VansTextureStreaming::Register(VansTextureStreamSource s
     auto& texture = m_Textures[id];
     texture.source = std::move(source);
     texture.initialResident = std::move(resident);
-    Queue(id, texture);
+    // 已就绪尾链在首次可见升级或源替换前不必重读文件表。
+    if (!texture.initialResident ||
+        (std::max)(texture.initialResident->width, texture.initialResident->height) > m_Limits.tailDimension)
+        Queue(id, texture);
     return id;
 }
 
@@ -168,13 +170,14 @@ void VansTextureStreaming::UpdateDemand(const std::vector<VansTextureStreamDeman
         if (it == m_Textures.end() || it->second.removed || it->second.failed)
             continue;
         auto& texture = it->second;
-        texture.lastVisible = m_RenderSeconds;
         if (texture.observedFrame != m_Frame)
         {
             texture.observedFrame = m_Frame;
             texture.observedDimension = 0;
+            texture.observedImportance = 0.0f;
         }
         texture.observedDimension = (std::max)(texture.observedDimension, observation.dimension);
+        texture.observedImportance = (std::max)(texture.observedImportance, observation.importance);
         if (texture.dormant)
         {
             texture.dormant = false;
@@ -228,53 +231,6 @@ void VansTextureStreaming::UpdateDemand(const std::vector<VansTextureStreamDeman
     }), m_Demanded.end());
 }
 
-bool VansTextureStreaming::Evict(VansTextureStreamHandle id, Texture& texture)
-{
-    if (m_GPU.PublishFallback(id) != VansTextureStreamResult::Accepted)
-        return false;
-
-    texture.publishedMip.reset();
-    texture.initialResident.reset();
-    texture.dormant = true;
-    if (texture.work)
-        texture.work->cancelled = true;
-    return true;
-}
-
-void VansTextureStreaming::ReclaimInactive()
-{
-    auto remaining = m_Limits.transactions;
-    const bool tailBlocked = m_RenderSeconds < m_TailBlockedUntil;
-    VansTextureStreamHandle pressureVictim = 0;
-    double oldestUse = m_RenderSeconds;
-    for (auto& [id, texture] : m_Textures)
-    {
-        if (texture.removed || texture.failed || (!texture.publishedMip && !texture.initialResident))
-            continue;
-
-        if (!texture.lastVisible)
-            texture.lastVisible = m_RenderSeconds;
-        const auto idleSeconds = m_RenderSeconds - *texture.lastVisible;
-        if (remaining && idleSeconds >= IdleRetentionSeconds)
-        {
-            if (Evict(id, texture))
-                --remaining;
-            continue;
-        }
-        if (tailBlocked && idleSeconds >= ReductionHoldSeconds &&
-            (*texture.lastVisible < oldestUse || (*texture.lastVisible == oldestUse && id < pressureVictim)))
-        {
-            pressureVictim = id;
-            oldestUse = *texture.lastVisible;
-        }
-    }
-    if (remaining == m_Limits.transactions && pressureVictim && Evict(pressureVictim, m_Textures.at(pressureVictim)))
-    {
-        m_TailBlockedUntil = 0.0;
-        VANS_LOG("[TextureStreaming] Scheduled reclaim for a blocked tail texture=" << pressureVictim);
-    }
-}
-
 std::uint32_t VansTextureStreaming::TargetMip(const Texture& texture) const
 {
     if (texture.preparation)
@@ -302,11 +258,24 @@ void VansTextureStreaming::SolveBudget(std::uint64_t bytes)
 {
     const auto residentLimit = bytes;
     std::size_t limited = 0;
+    std::size_t demanded = 0, pending = 0;
     m_BudgetOrder.clear();
     for (const auto& [id, texture] : m_Textures)
     {
-        if (texture.preparation || texture.mipBytes.empty() || texture.removed || texture.failed || texture.dormant)
+        if (!texture.removed && !texture.failed && texture.demandTracked)
+        {
+            ++demanded;
+            if (!texture.levels || texture.refreshPending ||
+                texture.publishedMip != MipForDimension(texture, texture.demand)) ++pending;
+        }
+        if (texture.preparation || texture.removed || texture.failed || texture.dormant)
             continue;
+        if (texture.mipBytes.empty())
+        {
+            if (texture.initialResident)
+                bytes -= (std::min)(bytes, texture.initialResident->allocationBytes);
+            continue;
+        }
         m_BudgetOrder.push_back(id);
         const auto tail = texture.mipBytes[MipForDimension(texture, 0)];
         bytes -= (std::min)(bytes, tail);
@@ -314,9 +283,12 @@ void VansTextureStreaming::SolveBudget(std::uint64_t bytes)
     }
     std::sort(m_BudgetOrder.begin(), m_BudgetOrder.end(), [this](auto a, auto b)
     {
-        const auto first = m_Textures.at(a).demand;
-        const auto second = m_Textures.at(b).demand;
-        return first != second ? first > second : a < b;
+        const auto& first = m_Textures.at(a);
+        const auto& second = m_Textures.at(b);
+        const auto firstImportance = first.observedFrame == m_Frame ? first.observedImportance : 0.0f;
+        const auto secondImportance = second.observedFrame == m_Frame ? second.observedImportance : 0.0f;
+        if (firstImportance != secondImportance) return firstImportance > secondImportance;
+        return first.demand != second.demand ? first.demand > second.demand : a < b;
     });
     for (const auto id : m_BudgetOrder)
     {
@@ -340,6 +312,14 @@ void VansTextureStreaming::SolveBudget(std::uint64_t bytes)
     {
         VANS_LOG("[TextureStreaming] Budget solve residentLimit=" << residentLimit << " limitedTextures=" << limited);
         m_BudgetLimitedCount = limited;
+    }
+    const bool ready = pending == 0;
+    if (m_VisibleDemandReady != ready)
+    {
+        VANS_LOG("[TextureStreaming] Visible demand ready=" << ready << " pending=" << pending
+            << " demanded=" << demanded << " registered=" << m_Textures.size()
+            << " limitedTextures=" << limited);
+        m_VisibleDemandReady = ready;
     }
 }
 
@@ -413,8 +393,6 @@ bool VansTextureStreaming::Advance(VansTextureStreamHandle id, Texture& texture)
             texture.publishedMip = work.top;
             texture.initialResident.reset();
             texture.refreshPending = false;
-            if (!texture.lastVisible)
-                texture.lastVisible = m_RenderSeconds;
         }
         Finish(id, texture, result);
         return false;
@@ -496,20 +474,19 @@ bool VansTextureStreaming::Advance(VansTextureStreamHandle id, Texture& texture)
                 {
                     if (texture.observedFrame != m_Frame && !texture.publishedMip && !texture.initialResident)
                         texture.dormant = true;
-                    else
-                        m_TailBlockedUntil = m_RenderSeconds + TailPressureWindowSeconds;
                 }
                 Finish(id, texture, allocation == VansTextureStreamResult::Accepted
                     ? VansTextureStreamResult::Failed : allocation);
                 return false;
             }
         }
-        if (!work.read->RequestMipSlice(work.mip, work.offset,
-            m_Limits.copyBytesPerFrame / m_Limits.transactions, work.slice))
+        if (!work.read->RequestMipSlices(work.mip, work.offset,
+            m_Limits.copyBytesPerFrame / m_Limits.transactions, work.slices))
         {
             Finish(id, texture, VansTextureStreamResult::Failed);
             return false;
         }
+        work.nextSlice = work.recordedSlices = 0;
         break;
     default:
         break;
@@ -527,7 +504,6 @@ void VansTextureStreaming::PrepareFrame(const std::vector<VansTextureStreamDeman
     UpdateDemand(observations);
     if (renderSeconds >= m_NextBudgetSolve)
     {
-        ReclaimInactive();
         if (residentBudgetBytes != UINT64_MAX)
             SolveBudget(residentBudgetBytes);
         m_NextBudgetSolve = renderSeconds + 0.25;
@@ -573,13 +549,18 @@ void VansTextureStreaming::PrepareFrame(const std::vector<VansTextureStreamDeman
     {
         auto selected = m_Queue.end();
         auto bestPriority = QueuedPriority::Deferred;
+        float bestImportance = 0.0f;
         for (auto it = m_Queue.begin(); it != m_Queue.end(); ++it)
         {
-            const auto priority = queuedPriority(m_Textures.at(*it));
-            if (priority <= bestPriority)
+            const auto& texture = m_Textures.at(*it);
+            const auto priority = queuedPriority(texture);
+            const auto importance = texture.observedFrame == m_Frame ? texture.observedImportance : 0.0f;
+            if (priority == QueuedPriority::Deferred || priority < bestPriority ||
+                (priority == bestPriority && importance <= bestImportance))
                 continue;
             selected = it;
             bestPriority = priority;
+            bestImportance = importance;
             if (priority == QueuedPriority::Preparation)
                 break;
         }
@@ -611,17 +592,24 @@ void VansTextureStreaming::RecordUploads(std::uint32_t slot)
         if (texture.removed || texture.failed || work.cancelled || work.state != State::Payload)
             continue;
 
-        const auto& mip = work.read->Mips()[work.mip];
-        const auto result = m_GPU.Record(*work.image, { work.slice, work.payload.Data(),
-            work.mip - work.top, work.offset == 0, work.offset + work.slice.bytes == mip.size });
-        if (result == VansTextureStreamResult::Accepted)
+        work.recordedSlices = 0;
+        for (auto i = work.nextSlice; i < work.slices.size(); ++i)
+        {
+            const auto& part = work.slices[i];
+            const auto& mip = work.read->Mips()[part.mip];
+            const auto result = m_GPU.Record(*work.image, {part.slice, work.payload.Data() + part.bufferOffset,
+                part.mip - work.top, part.mipOffset == 0, part.mipOffset + part.slice.bytes == mip.size});
+            if (result != VansTextureStreamResult::Accepted)
+            {
+                if (result == VansTextureStreamResult::Failed) texture.failed = true;
+                break;
+            }
+            ++work.recordedSlices;
+        }
+        if (work.recordedSlices)
         {
             work.slot = slot;
             work.state = State::Recorded;
-        }
-        else if (result == VansTextureStreamResult::Failed)
-        {
-            texture.failed = true;
         }
     }
 }
@@ -635,7 +623,7 @@ void VansTextureStreaming::ResolveUploads(std::uint32_t slot, bool submitted)
         if (work.state != State::Recorded || work.slot != slot)
             continue;
         work.state = submitted ? State::Submitted : State::Payload;
-        if (submitted)
+        if (submitted && work.nextSlice + work.recordedSlices == work.slices.size())
             work.payload = {};
     }
 }
@@ -648,13 +636,17 @@ void VansTextureStreaming::RetireFrameSlot(std::uint32_t slot)
         auto& work = *m_Textures.at(id).work;
         if (work.state != State::Submitted || work.slot != slot)
             continue;
-        work.offset += work.slice.bytes;
-        if (work.offset == work.read->Mips()[work.mip].size)
+        for (std::size_t i = 0; i < work.recordedSlices; ++i)
         {
-            ++work.mip;
-            work.offset = 0;
+            work.offset += work.slices[work.nextSlice++].slice.bytes;
+            if (work.offset == work.read->Mips()[work.mip].size)
+            {
+                ++work.mip;
+                work.offset = 0;
+            }
         }
-        work.state = work.mip == work.read->Mips().size() ? State::Complete : State::Reading;
+        work.state = work.nextSlice < work.slices.size() ? State::Payload :
+            work.mip == work.read->Mips().size() ? State::Complete : State::Reading;
     }
 }
 }

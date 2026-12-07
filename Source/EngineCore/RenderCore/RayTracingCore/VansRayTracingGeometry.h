@@ -54,8 +54,9 @@ public:
         std::vector<VkAccelerationStructureInstanceKHR> instanceData;
     };
     std::array<Slot,VansCommandRecordingConfig::MaximumFramesInFlight> slots;
-    std::array<std::vector<VansVKBuffer>,VansCommandRecordingConfig::MaximumFramesInFlight> vertices;
-    std::vector<VansVKBuffer> indices;
+    // Mesh allocations stay owned by the scene for this topology's lifetime.
+    std::vector<VkDescriptorBufferInfo> vertexBindings;
+    std::vector<VkDescriptorBufferInfo> indexBindings;
     std::unordered_map<const VansRenderNode*,std::uint32_t> meshIndices;
     std::vector<std::uint32_t> instanceGeometry;
     std::vector<const VansRenderNode*> instanceNodes;

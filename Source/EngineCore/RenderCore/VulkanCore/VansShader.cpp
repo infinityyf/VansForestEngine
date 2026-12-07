@@ -4,9 +4,13 @@
 #include "VansVKCommandBuffer.h"
 #include "VansVKDescriptorManager.h"
 #include "VansVKDevice.h"
+#include "VansMesh.h"
+#include "../VansMaterial.h"
+#include "../VansShaderManager.h"
 
 #include "../../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 #include "../../Util/VansLog.h"
+#include "../../Util/VansProfiler.h"
 
 #include <spirv_cross/spirv_cross.hpp>
 
@@ -18,6 +22,27 @@
 #include <filesystem>
 #include <stdexcept>
 #include <vector>
+
+VkShaderStageFlagBits VansGraphics::ResolveVulkanShaderStage(std::string_view name)
+{
+	constexpr std::pair<std::string_view, VkShaderStageFlagBits> stages[] = {
+		{"vert", VK_SHADER_STAGE_VERTEX_BIT},
+		{"tesc", VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT},
+		{"tese", VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT},
+		{"geom", VK_SHADER_STAGE_GEOMETRY_BIT},
+		{"frag", VK_SHADER_STAGE_FRAGMENT_BIT},
+		{"comp", VK_SHADER_STAGE_COMPUTE_BIT},
+		{"rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR},
+		{"rmiss", VK_SHADER_STAGE_MISS_BIT_KHR},
+		{"rahit", VK_SHADER_STAGE_ANY_HIT_BIT_KHR},
+		{"rchit", VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR},
+		{"rint", VK_SHADER_STAGE_INTERSECTION_BIT_KHR},
+	};
+	for (const auto& [stageName, stage] : stages)
+		if (stageName == name)
+			return stage;
+	return static_cast<VkShaderStageFlagBits>(0);
+}
 
 namespace
 {
@@ -196,17 +221,10 @@ bool CompileShaderModuleData(
 	request.artifactRoot = artifactRoot;
 	const auto resolveStage = [shaderType](const std::string& name)
 	{
-		if (shaderType == VansGraphics::ShaderType::Normal)
-		{
-			const auto found = VansGraphics::m_ShaderTypeMap.find(name);
-			if (found != VansGraphics::m_ShaderTypeMap.end()) return found->second;
-		}
-		else
-		{
-			const auto found = VansGraphics::m_RayTracingShaderTypeMap.find(name);
-			if (found != VansGraphics::m_RayTracingShaderTypeMap.end()) return found->second;
-		}
-		return static_cast<VkShaderStageFlagBits>(0);
+		const auto stage = VansGraphics::ResolveVulkanShaderStage(name);
+		const bool rayTracingStage = (stage & (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT)) == 0;
+		return rayTracingStage == (shaderType == VansGraphics::ShaderType::RayTracing)
+			? stage : static_cast<VkShaderStageFlagBits>(0);
 	};
 	const bool cookedRuntime = Vans::VansShaderArtifactCache::IsCookedOnlyMode();
 	if (!cookedRuntime)
@@ -318,11 +336,6 @@ bool CreateShaderModulesFromData(VkDevice device, std::map<VkShaderStageFlagBits
 	}
 	return true;
 }
-}
-
-bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::string& shader_folder)
-{
-	return InitShader(logic_device, shader_folder, {});
 }
 
 bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::string& shader_folder,
@@ -444,11 +457,6 @@ bool VansGraphics::VansShader::ReplaceShaderModulesFromSPIRV(
 	return true;
 }
 
-bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder)
-{
-	return InitRayTracingShader(logic_device, shader_folder, {});
-}
-
 bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder,
 	const std::map<VkShaderStageFlagBits, std::string>& stageFiles, Vans::VansShaderArtifactSelection* deferredArtifact)
 {
@@ -517,6 +525,156 @@ bool VansGraphics::VansGraphicsShader::CanReplaceMaterialPass(const VansGraphics
         return false;
     }
     return ValidateMaterialPassInterface(m_ShaderModuleDataMap, current.m_ShaderModuleDataMap, error);
+}
+
+const VansGraphics::VansMaterialPassBinding& VansGraphics::VansGraphicsShader::PublishMaterialPassBinding()
+{
+    const bool builtin=m_AssetName=="Shadow";
+    const bool eligible=GetPushConstantSize()==0;
+    const bool shadowPosition=!GetPipelineProgramDesc().graphicsState.depthClamp &&
+        VansShaderManager::Get().MatchesRegisteredVertexProgram(*this,
+            {"PunctualShadow","PunctualShadowAlphaTest","HairPunctualShadow","Shadow","ShadowAlphaTest","HairShadow"});
+    if(m_MaterialPassBinding)
+    {
+        if(m_MaterialPassBinding->builtinStaticShadow==builtin && m_MaterialPassBinding->instancedDrawEligible==eligible &&
+            m_MaterialPassBinding->builtinShadowPosition==shadowPosition)return *m_MaterialPassBinding;
+        m_RetiredMaterialPassBindings.push_back(std::move(m_MaterialPassBinding));
+    }
+    m_MaterialPassBinding=std::make_unique<const VansMaterialPassBinding>(VansMaterialPassBinding{this,builtin,eligible,shadowPosition});
+    return *m_MaterialPassBinding;
+}
+
+void VansGraphics::VansGraphicsShader::RefreshMaterialPassBinding()
+{
+    const auto* before=m_MaterialPassBinding.get();const auto& binding=PublishMaterialPassBinding();
+    if(before==&binding)return;
+    const auto dependents=m_MaterialDependents;
+    for(auto* material:dependents)material->OnShaderBindingPublished(*this,binding);
+}
+
+void VansGraphics::VansGraphicsShader::RegisterMaterialDependent(VansMaterial& material)
+{
+    if(std::find(m_MaterialDependents.begin(),m_MaterialDependents.end(),&material)==m_MaterialDependents.end())
+        m_MaterialDependents.push_back(&material);
+}
+
+void VansGraphics::VansGraphicsShader::NotifyMaterialContentsChanged()
+{
+    for(auto* material:m_MaterialDependents)material->NotifyMaterialContentChanged();
+}
+
+void VansGraphics::VansGraphicsShader::UnregisterMaterialDependent(VansMaterial& material)
+{ m_MaterialDependents.erase(std::remove(m_MaterialDependents.begin(),m_MaterialDependents.end(),&material),m_MaterialDependents.end()); }
+
+VansGraphics::VansGraphicsShader::~VansGraphicsShader()
+{
+    // 结构事务已退役 GPU/帧读者；先撤销借用关系，再销毁 record 与 native owner。
+    while(!m_MaterialDependents.empty())m_MaterialDependents.back()->OnShaderRetiring(*this);
+}
+
+const VansGraphics::VansGraphicsDrawBinding& VansGraphics::VansGraphicsShader::PublishDrawBinding(
+    VansMesh& mesh,const std::vector<VkDescriptorSetLayout>& layouts)
+{
+    const auto& pass=PublishMaterialPassBinding();
+    if(layouts.empty() || std::any_of(layouts.begin(),layouts.end(),[](auto layout){return layout==VK_NULL_HANDLE;}))
+        throw std::invalid_argument("Graphics draw resource requires published descriptor layouts");
+    const auto& bindings=mesh.m_VertexInputBindingDescriptions;
+    const auto& attributes=mesh.m_VertexInputAttributeDescriptions;
+    const auto sameBindings=[](const auto& a,const auto& b)
+    { return a.binding==b.binding && a.stride==b.stride && a.inputRate==b.inputRate; };
+    const auto sameAttributes=[](const auto& a,const auto& b)
+    { return a.location==b.location && a.binding==b.binding && a.format==b.format && a.offset==b.offset; };
+    for(const auto& source:m_DrawBindings)
+        if(source->passBinding==&pass && source->layouts==layouts && source->vertexBindings.size()==bindings.size() &&
+            source->vertexAttributes.size()==attributes.size() &&
+            std::equal(bindings.begin(),bindings.end(),source->vertexBindings.begin(),sameBindings) &&
+            std::equal(attributes.begin(),attributes.end(),source->vertexAttributes.begin(),sameAttributes))
+            return *source;
+    auto source=std::unique_ptr<VansGraphicsDrawBinding>(new VansGraphicsDrawBinding());
+    source->passBinding=&pass;source->layouts=layouts;
+    source->vertexBindings=bindings;source->vertexAttributes=attributes;
+    source->bindingIndex=m_DrawBindings.size();
+    const auto* result=source.get();m_DrawBindings.push_back(std::move(source));
+    return *result;
+}
+
+VansGraphics::VansGraphicsShader::DrawBindingContext&
+VansGraphics::VansGraphicsShader::PublishDrawBindingContext(const GlobalStateData& state)
+{
+    for(auto& context:m_DrawBindingContexts)
+        if(context->key.owner==state.renderPassOwner && context->key.subpass==state.currentSubpass &&
+            context->key.samples==state.rasterizationSamples && context->key.sampleShading==state.sampleShadingEnable)
+        {
+            if(!context->key.Matches(state))
+            {
+                context->key.Adopt(state);context->preparedGeneration=0;
+                std::fill(context->bindingGenerations.begin(),context->bindingGenerations.end(),0);
+                for(auto& binding:context->bindings)if(binding)*binding={};
+            }
+            return *context;
+        }
+    auto context=std::make_unique<DrawBindingContext>();
+    context->key.Adopt(state);
+    auto* result=context.get();m_DrawBindingContexts.push_back(std::move(context));return *result;
+}
+
+const VansGraphics::VansPreparedGraphicsDrawBinding& VansGraphics::VansGraphicsShader::PublishNativeDrawBinding(
+    const VansGraphicsDrawBinding& binding,const GlobalStateData& state)
+{
+    auto& context=PublishDrawBindingContext(state);
+    context.bindings.resize(m_DrawBindings.size());context.bindingGenerations.resize(m_DrawBindings.size());
+    auto& native=context.bindings[binding.bindingIndex];
+    if(!native)
+    {
+        native=std::make_unique<VansPreparedGraphicsDrawBinding>();context.preparedGeneration=0;
+    }
+    return *native;
+}
+
+const VansGraphics::VansPreparedGraphicsDrawBinding& VansGraphics::VansGraphicsShader::PrepareNativeDrawBinding(
+    VkDevice& device,const VansGraphicsDrawBinding& source,GlobalStateData state)
+{
+    const auto& native=PublishNativeDrawBinding(source,state);
+    auto& context=PublishDrawBindingContext(state);
+    auto& generation=context.bindingGenerations[source.bindingIndex];
+    if(generation!=m_DrawPipelineGeneration)
+    {
+        VANS_PROFILE_SCOPE("GraphicsResources::PreparePipeline",Vans::ProfileCategory::RenderPrepare);
+        state.vertexInputBindingDescriptions=&source.vertexBindings;
+        state.vertexInputAttributeDescriptions=&source.vertexAttributes;
+        auto* pipeline=GetGraphicsPipeline(device,state,source.layouts);
+        if(!pipeline)throw std::runtime_error("Canonical graphics pipeline preparation failed");
+        auto& output=const_cast<VansPreparedGraphicsDrawBinding&>(native);
+        output.pipeline=pipeline->GetNativePipeline();output.pipelineLayout=pipeline->GetNativePipelineLayout();
+        output.pipelineHash=pipeline->GetDescriptorKey().hash;generation=m_DrawPipelineGeneration;
+    }
+    return native;
+}
+
+bool VansGraphics::VansGraphicsShader::PrepareDrawBindings(VkDevice& device,GlobalStateData state)
+{
+    const auto found=std::find_if(m_DrawBindingContexts.begin(),m_DrawBindingContexts.end(),
+        [&](const auto& context){return context->key.Matches(state);});
+    if(found==m_DrawBindingContexts.end())return false;
+    auto& context=**found;
+    if(context.preparedGeneration==m_DrawPipelineGeneration)return false;
+    // 只准备已被当前 context 借用的 canonical 组合；native 地址稳定，跨 pass 不覆盖。
+    for(std::size_t index=0;index<context.bindings.size();++index)
+        if(context.bindings[index] && m_DrawBindings[index]->activeNodeReferences!=0)
+            PrepareNativeDrawBinding(device,*m_DrawBindings[index],state);
+    context.preparedGeneration=m_DrawPipelineGeneration;
+    return true;
+}
+
+void VansGraphics::VansGraphicsShader::RetainDrawBinding(const VansGraphicsDrawBinding& binding)
+{
+    if(const_cast<VansGraphicsDrawBinding&>(binding).activeNodeReferences++==0)
+        for(auto& context:m_DrawBindingContexts)context->preparedGeneration=0;
+}
+
+void VansGraphics::VansGraphicsShader::ReleaseDrawBinding(const VansGraphicsDrawBinding& binding)
+{
+    --const_cast<VansGraphicsDrawBinding&>(binding).activeNodeReferences;
 }
 
 VansGraphics::VansVKGraphicsPipeline* VansGraphics::VansGraphicsShader::GetGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data,const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
@@ -651,6 +809,7 @@ void VansGraphics::VansGraphicsShader::ApplyGraphicsStateDesc(const VansGraphics
 	m_DrawStateData.additiveBlendAttachmentMask = graphicsState.additiveBlendAttachmentMask;
 	m_DrawStateData.enablePremultipliedAlphaBlend = graphicsState.enablePremultipliedAlphaBlend ? VK_TRUE : VK_FALSE;
 	m_ColorAttachmentCount = graphicsState.colorAttachmentCount;
+	m_ColorWriteMask = graphicsState.colorWriteMask;
 	m_ColorAttachmentBlends = graphicsState.colorAttachmentBlends;
 	SyncPipelineGraphicsStateDesc();
 	TriggerReCreateGraphicsPipeline();
@@ -664,6 +823,7 @@ void VansGraphics::VansGraphicsShader::SetPolygonMode(VkPolygonMode mode)
 
 void VansGraphics::VansGraphicsShader::SyncPipelineGraphicsStateDesc()
 {
+    ++m_DrawPipelineGeneration;
 	VansGraphicsPipelineStateDesc& graphicsState = m_PipelineProgramDesc.graphicsState;
 	graphicsState.depthTest = m_DrawStateData.depthTestEnable;
 	graphicsState.depthWrite = m_DrawStateData.depthWriteEnable;
@@ -690,12 +850,14 @@ void VansGraphics::VansGraphicsShader::SyncPipelineGraphicsStateDesc()
 	graphicsState.alphaToCoverage = m_DrawStateData.alphaToCoverageEnable;
 	graphicsState.alphaToOne = m_DrawStateData.alphaToOneEnable;
 	graphicsState.colorAttachmentCount = m_ColorAttachmentCount;
+	graphicsState.colorWriteMask = m_ColorWriteMask;
 	graphicsState.colorAttachmentBlends = m_ColorAttachmentBlends;
 	graphicsState.enableAlphaBlend = m_DrawStateData.enableAlphaBlend == VK_TRUE;
 	graphicsState.enableDecalBlend = m_DrawStateData.enableDecalBlend == VK_TRUE;
 	graphicsState.enableAdditiveBlend = m_DrawStateData.enableAdditiveBlend == VK_TRUE;
 	graphicsState.additiveBlendAttachmentMask = m_DrawStateData.additiveBlendAttachmentMask;
 	graphicsState.enablePremultipliedAlphaBlend = m_DrawStateData.enablePremultipliedAlphaBlend == VK_TRUE;
+    if(m_MaterialPassBinding)RefreshMaterialPassBinding();
 }
 
 void InitAttachmentBlendStates(std::vector<VkPipelineColorBlendAttachmentState>& states, bool enableDeferred, bool enableAlphaBlend = false, bool enableDecalBlend = false, bool enableAdditiveBlend = false, bool enablePremultipliedAlphaBlend = false, int explicitCount = -1, uint32_t additiveBlendAttachmentMask = 0)
@@ -937,6 +1099,8 @@ void VansGraphics::VansGraphicsShader::InitGraphicsPipelinInfo(GlobalStateData& 
 	//需要根据deferred的模式，设置每个rt的blend state，不然shader写不到对应的rt上
 	
 	InitAttachmentBlendStates(m_GraphicsPipelineCreateInfo.attachment_blend_states, enableDeferred, m_DrawStateData.enableAlphaBlend, m_DrawStateData.enableDecalBlend, m_DrawStateData.enableAdditiveBlend, m_DrawStateData.enablePremultipliedAlphaBlend, m_ColorAttachmentCount, m_DrawStateData.additiveBlendAttachmentMask);
+	for (auto& state : m_GraphicsPipelineCreateInfo.attachment_blend_states)
+		state.colorWriteMask = m_ColorWriteMask;
     for (size_t i = 0; i < m_ColorAttachmentBlends.size(); ++i)
     {
         auto& state = m_GraphicsPipelineCreateInfo.attachment_blend_states.at(i);
@@ -990,6 +1154,9 @@ bool VansGraphics::VansGraphicsShader::CreateGraphicsPipeline(VkDevice& logic_de
 void VansGraphics::VansGraphicsShader::TriggerReCreateGraphicsPipeline()
 {
 	std::lock_guard<std::mutex> lock(m_GraphicsPipelineMutex);
+    ++m_DrawPipelineGeneration;
+    for(auto& context:m_DrawBindingContexts)
+        for(auto& binding:context->bindings)if(binding)*binding={};
 	m_GraphicsPipeline.reset();
 	m_LastGraphicsPipelineVariant = nullptr;
 	m_GraphicsPipelineVariants.clear();
@@ -998,6 +1165,12 @@ void VansGraphics::VansGraphicsShader::TriggerReCreateGraphicsPipeline()
 void VansGraphics::VansGraphicsShader::RetireRenderPassPipelineVariants(VkRenderPass renderPass)
 {
 	std::lock_guard<std::mutex> lock(m_GraphicsPipelineMutex);
+    for(auto& context:m_DrawBindingContexts)if(context->key.renderPass==renderPass)
+    {
+        context->preparedGeneration=0;
+        std::fill(context->bindingGenerations.begin(),context->bindingGenerations.end(),0);
+        for(auto& binding:context->bindings)if(binding)*binding={};
+    }
 	for (auto it = m_GraphicsPipelineVariants.begin(); it != m_GraphicsPipelineVariants.end();)
 	{
 		if (it->second.identity.runtimeDesc.renderPass != renderPass) { ++it; continue; }

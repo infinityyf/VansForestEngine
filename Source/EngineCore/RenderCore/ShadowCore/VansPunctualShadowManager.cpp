@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace
@@ -390,15 +391,36 @@ namespace VansGraphics
 		}
 	}
 
+    void VansPunctualShadowManager::MarkCasterDirty(Runtime& runtime, std::uint32_t reason)
+    {
+        if ((reason & VansShadowDirty_ResourceContents) != 0u)
+        {
+            // 旧六面组整体过期，不再作为有效 Atlas 供消费者采样。
+            // 复用既有失效投影的原子重建/失败重试路径，成功提交后才重新发布。
+            runtime.projectionValid = false;
+            runtime.validFaceMask = 0;
+        }
+        runtime.dirtyFaceMask |= runtime.requiredFaceMask;
+        runtime.dirtyReasons |= reason;
+    }
+
+    bool VansPunctualShadowManager::InvalidateLightContents(uint32_t stableLightId)
+    {
+        const auto found = m_Runtimes.find(stableLightId);
+        if (found == m_Runtimes.end() || found->second.activeResolution == 0) return false;
+        MarkCasterDirty(found->second, VansShadowDirty_ResourceContents);
+        return true;
+    }
+
 	void VansPunctualShadowManager::InvalidateAllCasters(uint32_t dirtyReason)
 	{
 		for (auto& pair : m_Runtimes)
 		{
 			Runtime& runtime = pair.second;
-			if (runtime.activeResolution == 0 || IsSecondaryPointResident(runtime))
+			if (runtime.activeResolution == 0 || (IsSecondaryPointResident(runtime) &&
+                (dirtyReason & VansShadowDirty_ResourceContents) == 0u))
 				continue;
-			runtime.dirtyFaceMask |= runtime.requiredFaceMask;
-			runtime.dirtyReasons |= dirtyReason;
+            MarkCasterDirty(runtime, dirtyReason);
 		}
 	}
 
@@ -410,13 +432,13 @@ namespace VansGraphics
 		for (auto& pair : m_Runtimes)
 		{
 			Runtime& runtime = pair.second;
-			if (runtime.activeResolution == 0 || IsSecondaryPointResident(runtime))
+			if (runtime.activeResolution == 0 || (IsSecondaryPointResident(runtime) &&
+                (dirtyReason & VansShadowDirty_ResourceContents) == 0u))
 				continue;
 			if (IntersectsSphere(oldBounds, runtime.input.position, runtime.input.radius) ||
 				IntersectsSphere(newBounds, runtime.input.position, runtime.input.radius))
 			{
-				runtime.dirtyFaceMask |= runtime.requiredFaceMask;
-				runtime.dirtyReasons |= dirtyReason;
+                MarkCasterDirty(runtime, dirtyReason);
 			}
 		}
 	}
@@ -452,6 +474,7 @@ namespace VansGraphics
 		snapshot.basePageSize = m_AtlasAllocators[0].GetBasePageSize();
 		snapshot.gutter = m_AtlasAllocators[0].GetGutter();
 		snapshot.budget = m_Budget;
+		snapshot.totalPages = GetTotalAtlasPages();
 		snapshot.statistics = m_Statistics;
 		snapshot.lights.reserve(m_Runtimes.size());
 
@@ -1092,18 +1115,19 @@ namespace VansGraphics
 			job.shadowMetaIndex = metaIndex;
 			const auto runtimeIt = m_Runtimes.find(job.stableLightId);
 			if (runtimeIt == m_Runtimes.end())
-				continue;
+				throw std::logic_error("Punctual shadow allocation lost its runtime");
 			Runtime& runtime = runtimeIt->second;
+			if (job.faceIndex >= ViewCount(runtime.input.type))
+				throw std::logic_error("Punctual shadow allocation has an invalid face");
 			const uint8_t faceBit = static_cast<uint8_t>(1u << job.faceIndex);
 
 			if (job.rendersPendingAllocation)
 			{
-				if (job.faceIndex >= ViewCount(runtime.input.type) ||
-					m_GPUShadowViews.size() >= VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
+				if (m_GPUShadowViews.size() >= VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
 					continue;
 				const VansShadowAtlasBlock& block = runtime.pendingBlocks[job.faceIndex];
 				if (!ValidateBlock(block) || block.atlasIndex != job.atlasIndex)
-					continue;
+					throw std::logic_error("Punctual shadow pending allocation is no longer valid");
 				job.shadowViewIndex = static_cast<uint32_t>(m_GPUShadowViews.size());
 				m_GPUShadowViews.push_back(BuildGPUView(runtime, block, job.worldToShadow));
 				runtime.queuedWorldToShadow[job.faceIndex] = job.worldToShadow;
@@ -1113,27 +1137,34 @@ namespace VansGraphics
 				m_GPUShadowData[metaIndex].firstView != VANS_INVALID_SHADOW_INDEX)
 			{
 				const uint32_t viewIndex = m_GPUShadowData[metaIndex].firstView + job.faceIndex;
-				if (viewIndex < m_GPUShadowViews.size())
-				{
-					job.shadowViewIndex = viewIndex;
-					runtime.queuedWorldToShadow[job.faceIndex] = job.worldToShadow;
-					runtime.queuedActiveFaceMask |= faceBit;
-				}
+				if (viewIndex >= m_GPUShadowViews.size())
+					throw std::logic_error("Punctual shadow resident metadata lost its GPU view");
+				job.shadowViewIndex = viewIndex;
+				runtime.queuedWorldToShadow[job.faceIndex] = job.worldToShadow;
+				runtime.queuedActiveFaceMask |= faceBit;
 			}
-			else if (job.faceIndex < ViewCount(runtime.input.type) &&
-				m_GPUShadowViews.size() < VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
+			else if (m_GPUShadowViews.size() < VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
 			{
 				// 投影变化时旧 handle 不可采样，但写入 pass 仍需要本次更新矩阵。
 				const VansShadowAtlasBlock& block = runtime.activeBlocks[job.faceIndex];
-				if (ValidateBlock(block) && block.atlasIndex == job.atlasIndex)
-				{
-					job.shadowViewIndex = static_cast<uint32_t>(m_GPUShadowViews.size());
-					m_GPUShadowViews.push_back(BuildGPUView(runtime, block, job.worldToShadow));
-					runtime.queuedWorldToShadow[job.faceIndex] = job.worldToShadow;
-					runtime.queuedActiveFaceMask |= faceBit;
-				}
+				if (!ValidateBlock(block) || block.atlasIndex != job.atlasIndex)
+					throw std::logic_error("Punctual shadow active allocation is no longer valid");
+				job.shadowViewIndex = static_cast<uint32_t>(m_GPUShadowViews.size());
+				m_GPUShadowViews.push_back(BuildGPUView(runtime, block, job.worldToShadow));
+				runtime.queuedWorldToShadow[job.faceIndex] = job.worldToShadow;
+				runtime.queuedActiveFaceMask |= faceBit;
 			}
 		}
+		// 只发布实际获得本帧 GPU view 的任务。容量不足保留 runtime 的 pending/dirty
+		// 状态，下一帧继续准备；已赋值却越过真实资源表属于协议错误，不能吞掉。
+		m_RenderJobs.erase(std::remove_if(m_RenderJobs.begin(), m_RenderJobs.end(),
+			[this](const VansPunctualShadowRenderJob& job)
+			{
+				if (job.shadowViewIndex == VANS_INVALID_SHADOW_INDEX) return true;
+				if (job.shadowViewIndex >= m_GPUShadowViews.size())
+					throw std::logic_error("Punctual shadow job references an unpublished GPU view");
+				return false;
+			}), m_RenderJobs.end());
 	}
 
 	glm::mat4 BuildPunctualShadowMatrix(

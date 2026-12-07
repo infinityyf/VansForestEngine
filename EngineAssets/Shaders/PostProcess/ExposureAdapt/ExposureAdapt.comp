@@ -1,71 +1,76 @@
 #version 450
-
-// Reduces the logarithmic luminance buffer and advances the persistent EV state.
-// The state image remains in GENERAL layout because it is both read and written here
-// and sampled by the final composite pass.
-layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
-
-layout(set = 1, binding = 0) uniform sampler2D lumIn;
-layout(set = 1, binding = 1, r16f) uniform image2D exposureState;
-layout(set = 1, binding = 3, r32f) uniform image2D fsrExposureMultiplier;
-layout(set = 1, binding = 2) uniform ExposureAdaptParams
+// 单工作组并行测光；统计和适配保留在 GPU，不引入 CPU 回读。
+layout(local_size_x=256,local_size_y=1,local_size_z=1) in;
+layout(set=1,binding=0) uniform sampler2D lumIn;
+layout(set=1,binding=1,r16f) uniform image2D exposureState;
+layout(set=1,binding=3,r32f) uniform image2D fsrExposureMultiplier;
+layout(set=1,binding=2) uniform ExposureAdaptParams
 {
-    float minEV;
-    float maxEV;
-    float adaptSpeedUp;
-    float adaptSpeedDown;
-    float deltaTime;
-    float exposureCompensation;
-    int   enableAutoExposure;
+    float minEV,maxEV,adaptSpeedUp,adaptSpeedDown;
+    float deltaTime,exposureCompensation;
+    int enableAutoExposure;
     float _pad1;
+    float lowPercentile,highPercentile;
+    int resetHistory;
+    float _padHistogram;
 } uAdapt;
-
+shared uint bins[256];
+shared float logSum[256];
+shared uint validCount[256];
 void main()
 {
-    if (uAdapt.enableAutoExposure == 0)
+    uint lane=gl_LocalInvocationIndex;
+    if(uAdapt.enableAutoExposure==0)
     {
-        imageStore(exposureState, ivec2(0), vec4(0.0, 0.0, 0.0, 1.0));
-		imageStore(fsrExposureMultiplier, ivec2(0),
-			vec4(exp2(uAdapt.exposureCompensation), 0.0, 0.0, 1.0));
+        if(lane==0)
+        {
+            imageStore(exposureState,ivec2(0),vec4(0,0,0,1));
+            imageStore(fsrExposureMultiplier,ivec2(0),vec4(exp2(uAdapt.exposureCompensation),0,0,1));
+        }
         return;
     }
-
-    ivec2 luminanceSize = textureSize(lumIn, 0);
-    float logLuminanceSum = 0.0;
-    int validSampleCount = 0;
-    for (int y = 0; y < luminanceSize.y; ++y)
+    bins[lane]=0u;logSum[lane]=0.0;validCount[lane]=0u;
+    barrier();
+    ivec2 extent=textureSize(lumIn,0);
+    for(uint index=lane;index<uint(extent.x*extent.y);index+=256u)
     {
-        for (int x = 0; x < luminanceSize.x; ++x)
+        float value=texelFetch(lumIn,ivec2(index%uint(extent.x),index/uint(extent.x)),0).r;
+        if(isnan(value)||isinf(value))continue;
+        float stops=value*1.44269504089;
+        uint bin=uint(clamp((stops+20.0)*(256.0/36.0),0.0,255.0));
+        atomicAdd(bins[bin],1u);
+        logSum[lane]+=stops;validCount[lane]++;
+    }
+    barrier();
+    for(uint stride=128u;stride>0u;stride>>=1u)
+    {
+        if(lane<stride){logSum[lane]+=logSum[lane+stride];validCount[lane]+=validCount[lane+stride];}
+        barrier();
+    }
+    if(lane!=0u)return;
+    float count=float(validCount[0]),mean=log2(0.18);
+    if(count>0.0)
+    {
+        mean=logSum[0]/count;
+        if(uAdapt.lowPercentile>0.0 || uAdapt.highPercentile<1.0)
         {
-            float sampleValue = texelFetch(lumIn, ivec2(x, y), 0).r;
-            if (!isnan(sampleValue) && !isinf(sampleValue))
+            float low=count*uAdapt.lowPercentile,high=count*uAdapt.highPercentile;
+            float cumulative=0.0,weighted=0.0,included=0.0;
+            for(int i=0;i<256;++i)
             {
-                logLuminanceSum += sampleValue;
-                ++validSampleCount;
+                float next=cumulative+float(bins[i]);
+                float weight=max(min(next,high)-max(cumulative,low),0.0);
+                weighted+=weight*(-20.0+(float(i)+0.5)*(36.0/256.0));
+                included+=weight;cumulative=next;
             }
+            if(included>0.0)mean=weighted/included;
         }
     }
-
-    float averageLuminance = 0.18;
-    if (validSampleCount > 0)
-        averageLuminance = exp(logLuminanceSum / float(validSampleCount));
-
-    // The final composite multiplies HDR by exp2(EV), so the middle-grey target
-    // is key / measured luminance (not measured luminance / key).
-    float targetEV = log2(0.18 / max(averageLuminance, 1e-6));
-    targetEV = clamp(targetEV, uAdapt.minEV, uAdapt.maxEV);
-
-    float currentEV = imageLoad(exposureState, ivec2(0)).r;
-    if (isnan(currentEV) || isinf(currentEV)
-        || currentEV < uAdapt.minEV || currentEV > uAdapt.maxEV)
-    {
-        currentEV = 0.0;
-    }
-
-    float speed = targetEV > currentEV ? uAdapt.adaptSpeedUp : uAdapt.adaptSpeedDown;
-    float blend = 1.0 - exp(-max(speed, 0.0) * clamp(uAdapt.deltaTime, 0.0, 0.25));
-    float nextEV = mix(currentEV, targetEV, clamp(blend, 0.0, 1.0));
-    imageStore(exposureState, ivec2(0), vec4(nextEV, 0.0, 0.0, 1.0));
-	imageStore(fsrExposureMultiplier, ivec2(0),
-		vec4(exp2(nextEV + uAdapt.exposureCompensation), 0.0, 0.0, 1.0));
+    float target=clamp(log2(0.18)-mean,uAdapt.minEV,uAdapt.maxEV);
+    float current=imageLoad(exposureState,ivec2(0)).r;
+    if(uAdapt.resetHistory!=0 || isnan(current)||isinf(current))current=target;
+    float speed=target>current?uAdapt.adaptSpeedUp:uAdapt.adaptSpeedDown;
+    float result=mix(current,target,1.0-exp(-speed*uAdapt.deltaTime));
+    imageStore(exposureState,ivec2(0),vec4(result,0,0,1));
+    imageStore(fsrExposureMultiplier,ivec2(0),vec4(exp2(result+uAdapt.exposureCompensation),0,0,1));
 }

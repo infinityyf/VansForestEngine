@@ -6,6 +6,7 @@
 
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,6 @@ struct VansClothDiagnostics
     std::uint32_t contacts = 0;
     std::uint32_t presentationCorrections = 0;
     float maximumPresentationCorrection = 0;
-    float maximumStretchRatio = 1;
     std::string diagnostic;
 };
 
@@ -86,6 +86,8 @@ public:
     bool HasPendingAdvance() const;
     const std::vector<glm::vec3>* PresentationPositions(VansClothInstanceHandle instance) const;
     const VansClothDiagnostics* Diagnostics(VansClothInstanceHandle instance) const;
+    // 显式诊断读取：只扫描最近完成的固定 tick，不进入模拟／渲染发布的每帧路径。
+    std::optional<float> MeasureStretchRatio(VansClothInstanceHandle instance) const;
     const VansClothWorldDiagnostics& Diagnostics() const;
     std::size_t InstanceCount() const;
     void Clear();

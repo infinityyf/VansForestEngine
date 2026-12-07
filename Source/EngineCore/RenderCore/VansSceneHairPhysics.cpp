@@ -59,9 +59,9 @@ void Restore(VansSceneHairPhysicsRuntime& runtime, VansCamera* camera,
 {
     if (!runtime.bound || !runtime.renderNode) return;
     auto& node = *runtime.renderNode;
-    node.m_VertexDeformationState = runtime.sourceDeformation;
-    node.m_HasSkeletonBone = runtime.sourceHasSkeleton;
-    node.m_AnimationEnabled = runtime.sourceAnimationEnabled;
+    node.SetVertexDeformationState(runtime.sourceDeformation);
+    node.SetSkeletonBoneEnabled(runtime.sourceHasSkeleton);
+    node.SetAnimationEnabled(runtime.sourceAnimationEnabled);
     // Static geometry does not refresh skinning descriptors during ordinary
     // frames. Restore descriptor ownership at this existing idle boundary.
     node.RecreateDescriptorSets(camera, lights, materials);
@@ -327,13 +327,15 @@ void VansScene::UpdateHairPhysics(float gameplayDelta, float previewDelta, const
             { r.status.simulating = false; r.status.diagnostic = "Hair binding transition could not reach the render idle boundary"; continue; }
             auto& binding = *m_AnimationRenderBindings.at(r.poseNode);
             auto& node = *r.renderNode;
-            node.m_VertexDeformationState = {};
-            node.m_VertexDeformationState.poseSource = r.poseNode;
-            node.m_VertexDeformationState.gpuBinding = &binding;
-            node.m_VertexDeformationState.boneIDBuffer = &binding.GetBoneIdBuffer(0);
-            node.m_VertexDeformationState.boneWeightBuffer = &binding.GetBoneWeightBuffer(0);
-            node.m_VertexDeformationState.featureMask = VANS_VERTEX_FEATURE_SKELETAL_SKINNING;
-            node.m_HasSkeletonBone = node.m_AnimationEnabled = true;
+            VansVertexDeformationState deformation;
+            deformation.poseSource = r.poseNode;
+            deformation.gpuBinding = &binding;
+            deformation.boneIDBuffer = &binding.GetBoneIdBuffer(0);
+            deformation.boneWeightBuffer = &binding.GetBoneWeightBuffer(0);
+            deformation.featureMask = VANS_VERTEX_FEATURE_SKELETAL_SKINNING;
+            node.SetVertexDeformationState(deformation);
+            node.SetSkeletonBoneEnabled(true);
+            node.SetAnimationEnabled(true);
             node.MarkAnimationDescriptorDirty();
             r.bound = true;
         }

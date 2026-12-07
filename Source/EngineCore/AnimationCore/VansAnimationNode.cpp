@@ -1,5 +1,6 @@
 #include "VansAnimationNode.h"
 #include "MotionMatching/VansMotionMatching.h"
+#include "MotionMatching/VansRootMotionYaw.h"
 #include "VansPoseMath.h"
 #include "../PhysicsCore/VansRagdollSystem.h"
 #include "../RuntimeCore/VansCharacterMotion.h"
@@ -411,12 +412,10 @@ void VansAnimationNode::Play(VansAnimationFrameContext context)
 void VansAnimationNode::Play(
 	const std::string& stateName, VansAnimationFrameContext context)
 {
-	if (m_Controller)
-	{
-		m_Controller->Play(stateName);
-	}
-	if (m_RetargetEnabled && m_SourceController)
-		m_SourceController->Play(stateName);
+	// A named state belongs to the currently selected graph owner. Sending it
+	// to both controllers can restart an unrelated source/target state machine.
+	if (auto* controller = GetCharacterMotionController())
+		controller->Play(stateName);
 	if (m_Controller)
 	{
 		context.deltaTime = 0.0f;
@@ -1202,11 +1201,20 @@ void VansAnimationNode::ApplyRootMotionToTransform(const glm::vec3& deltaPos, co
 
 	Vans::VansTransform transform = Vans::VansTransformStore::Read(m_TransformID);
 
-	const Vans::VansRootMotionOwnerDelta ownerDelta =
-		Vans::ResolveAnimationRootMotionOwnerDelta(
-			deltaPos, deltaRot, transform.m_Rotation.y, transform.m_Scale);
-	transform.m_Position += ownerDelta.translationWorld;
-	transform.m_Rotation.y += ownerDelta.yawDegrees;
+	// Non-CCT root motion follows the owner's complete model basis. A driver
+	// attached to a pitched/rolled vehicle cannot use the upright CCT yaw basis.
+	const glm::mat4 ownerMatrix = transform.GetModelMatrix();
+	transform.m_Position += glm::mat3(ownerMatrix) * deltaPos;
+	const float yaw = ExtractRootMotionYawDegrees(deltaRot);
+	if (std::abs(yaw) > 1.0e-6f)
+	{
+		glm::mat3 basis(ownerMatrix);
+		for (int axis = 0; axis < 3; ++axis)
+			basis[axis] /= transform.m_Scale[axis];
+		const glm::quat rotation = glm::normalize(glm::quat_cast(basis) *
+			glm::angleAxis(glm::radians(yaw), glm::vec3(0, 0, 1)));
+		transform.m_Rotation = glm::degrees(glm::eulerAngles(rotation));
+	}
 
 	Vans::VansTransformStore::Write(m_TransformID, transform);
 	Vans::VansTransformStore::MarkDirty(m_TransformID);

@@ -49,13 +49,6 @@ namespace VansGraphics
 		return FindAndBackfill(m_SceneSubMeshes, m_SceneSubMeshAssetLookup, name);
 	}
 
-	VansAsset* VansSceneAssetRegistry::FindShader(const std::string& name)
-	{
-		if (auto* shader = FindInLookup(m_ShaderAssetLookup, name))
-			return shader;
-		return FindAndBackfill(m_Shaders, m_ShaderAssetLookup, name);
-	}
-
 	VansAsset* VansSceneAssetRegistry::FindTexture(const std::string& name)
 	{
 		auto* texture = static_cast<VansTexture*>(LookupTexture(name));
@@ -122,12 +115,6 @@ namespace VansGraphics
 		RegisterSceneSubMesh(asset);
 	}
 
-	void VansSceneAssetRegistry::AddShader(VansAsset* asset)
-	{
-		m_Shaders.push_back(asset);
-		RegisterShader(asset);
-	}
-
 	void VansSceneAssetRegistry::AddTexture(VansAsset* asset, const std::string& text)
 	{
 		m_Textures.push_back(asset);
@@ -151,11 +138,6 @@ namespace VansGraphics
 	void VansSceneAssetRegistry::RegisterSceneSubMesh(VansAsset* asset)
 	{
 		RegisterByName(m_SceneSubMeshAssetLookup, asset);
-	}
-
-	void VansSceneAssetRegistry::RegisterShader(VansAsset* asset)
-	{
-		RegisterByName(m_ShaderAssetLookup, asset);
 	}
 
 	void VansSceneAssetRegistry::RegisterTexture(VansAsset* asset)
@@ -189,7 +171,6 @@ namespace VansGraphics
 		m_MeshAssetLookup.clear();
 		m_SceneSubMeshAssetLookup.clear();
 		m_TextureAssetLookup.clear();
-		m_ShaderAssetLookup.clear();
 		m_MaterialAssetLookup.clear();
 
 		for (auto* mesh : m_Meshes)
@@ -198,8 +179,6 @@ namespace VansGraphics
 			RegisterSceneSubMesh(mesh);
 		for (auto* texture : m_Textures)
 			RegisterTexture(texture);
-		for (auto* shader : m_Shaders)
-			RegisterShader(shader);
 		for (auto* material : m_Materials)
 			RegisterMaterial(material);
 	}
@@ -220,12 +199,6 @@ namespace VansGraphics
 	{
 		m_SceneSubMeshes.clear();
 		m_SceneSubMeshAssetLookup.clear();
-	}
-
-	void VansSceneAssetRegistry::ClearShaders()
-	{
-		m_Shaders.clear();
-		m_ShaderAssetLookup.clear();
 	}
 
 	void VansSceneAssetRegistry::ClearTextures()

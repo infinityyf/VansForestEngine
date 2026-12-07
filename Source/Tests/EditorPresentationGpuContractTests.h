@@ -9,3 +9,5 @@ bool RunEditorTimelineDomainsGpuContractTests();
 bool RunEditorTimelineAssetsGpuContractTests();
 bool RunEditorTimelineControlGpuContractTests();
 bool RunEditorAnimationScenePreviewGpuContractTests();
+
+bool RunWaterSimulationGpuContractTests(const char* projectPath,const char* outputPath);

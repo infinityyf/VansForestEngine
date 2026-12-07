@@ -94,6 +94,7 @@ VansSerializedValue CreatePbrMaterialAuthoringParameters(
             VansSerializedValue::Float(albedoG),
             VansSerializedValue::Float(albedoB) }) },
         { "metallic", VansSerializedValue::Float(metallic) },
+        { "specular", VansSerializedValue::Float(0.5f) },
         { "roughness", VansSerializedValue::Float(roughness) },
         { "ao", VansSerializedValue::Float(ao) }
     });

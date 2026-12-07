@@ -257,7 +257,7 @@ bool RunModelLodContractTests()
         Collection::CellSources cells;auto shared=std::make_shared<VansPlantTypeAsset>(plant);
         for(int cell=0;cell<256;++cell)for(const auto* species:{"pine","oak"}){
             auto data=std::make_shared<VansPcgBatchSource>();data->plant=shared;
-            data->key={"region","layer",species,cell,0};data->points.resize(10);
+            data->key={"region","layer",species,cell,0};data->points.Reset(std::vector<VansPcgPoint>(10));
             cells.emplace(data->key,std::move(data));
         }
         const auto groups=Collection::GroupTreeBatches(cells);

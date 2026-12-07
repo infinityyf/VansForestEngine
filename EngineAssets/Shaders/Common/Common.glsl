@@ -30,6 +30,9 @@
 #define MATERIAL_ID_SUBSURFACE  7
 #define MATERIAL_ID_GRASS       8
 #define MATERIAL_ID_TREE        10  // 树木接收 GI，并可参与 SSGI；probe SH 更新阶段暂不纳入。
+#define MATERIAL_ID_STATIC_LEAF 11  // Authored thin foliage: separate sampled subsurface RGB.
+bool VansIsThinFoliageMaterial(float id)
+{ return int(round(id)) == MATERIAL_ID_TREE || int(round(id)) == MATERIAL_ID_STATIC_LEAF; }
 #define MATERIAL_ID_EMISSIVE    9   // 自发光：albedo × intensity 直通，无 BRDF
 
 #define DEPTH_BIAS 0.001
@@ -50,15 +53,7 @@
 #define SSGI_MAX_COUNT 32
 #define SSGI_MAX_STEP 4
 
-#define SSR_DEPTH_TOLERANCE 0.01      // base depth tolerance (fraction of scene depth)
-#define SSR_NUM_RESOLVER 24            // spatial resolve samples (was 9 — more needed for rough)
-#define SSR_REFINE_STEPS 16            // binary-search refinement iterations
 #define SSR_START_BIAS 0.05            // world-space bias along normal to avoid self-hit
-#define SSR_RESOLVE_BASE_RADIUS 2.0    // min gather radius in pixels (tight for mirrors)
-#define SSR_RESOLVE_MAX_RADIUS  20.0   // max gather radius (reached at roughness=1)
-#define SSR_FIREFLY_CLAMP 4.0          // max luminance for firefly suppression in resolve
-#define SSR_ROUGHNESS_FADE_START 0.4   // roughness below this: full SSR trust
-#define SSR_ROUGHNESS_FADE_END   0.7   // roughness above this: SSR fully faded out
 
 
 
